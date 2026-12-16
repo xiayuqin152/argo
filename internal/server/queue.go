@@ -124,6 +124,8 @@ type pastedMark struct {
 	Offset  int64     `json:"offset,omitempty"`
 	Launch  string    `json:"launch,omitempty"`
 	Session string    `json:"session,omitempty"`
+	// The transcript can be created after the first paste.
+	File transcriptID `json:"file,omitzero"`
 	// Placeholder is the "[Pasted text #N +M lines]" Claude Code folded this
 	// paste into, read the first time the box showed it (the dialog that held
 	// the Enter covers it at paste time): another paste of as many lines gets
@@ -1696,7 +1698,7 @@ func (s *Server) deliverContext(ctx context.Context, run, text string, opt Deliv
 		}
 		// On success the run's queue stays marked interrupting until the
 		// write below, so nothing else goes into the stopped turn's gap.
-		if t, interrupted, err = h.interrupt(ctx, run, q, terms, t); err != nil {
+		if t, interrupted, err = h.interrupt(ctx, run, q, terms, t, it); err != nil {
 			return DeliverResult{}, err
 		}
 		if interrupted {
@@ -2027,7 +2029,7 @@ func interruptKey(engine string) string {
 // the message goes as "now". On success with a key sent, q is left marked
 // interrupting (the caller clears it under q.mu together with its write) and
 // the fresh target is returned.
-func (h *queueHub) interrupt(ctx context.Context, run string, q *runQueue, terms map[string]ptyd.Info, t target) (target, bool, error) {
+func (h *queueHub) interrupt(ctx context.Context, run string, q *runQueue, terms map[string]ptyd.Info, t target, it queueItem) (target, bool, error) {
 	m, err := store.Manifest(run)
 	if err != nil {
 		return t, false, markNotSent(errNoAgent)
@@ -2069,6 +2071,7 @@ func (h *queueHub) interrupt(ctx context.Context, run string, q *runQueue, terms
 			return t, false, markNotSent(err)
 		}
 	}
+	mark := pastedMarkOf(t)
 	if h.s.composerIdleContext(ctx, t.info.ID, m.Profile) {
 		unlockSubmit()
 		q.mu.Unlock()
@@ -2080,7 +2083,9 @@ func (h *queueHub) interrupt(ctx context.Context, run string, q *runQueue, terms
 		q.mu.Unlock()
 		return t, false, markNotSent(errDialog)
 	}
-	err = h.s.writeAgentInputContext(ctx, t.info, []byte(key), true)
+	err = h.s.writeAgentChecked(ctx, t.info, []byte(key), true, func() error {
+		return h.checkPTYOrigin(q, t, it, mark, false)
+	})
 	q.interrupting = err == nil
 	unlockSubmit()
 	q.mu.Unlock()
@@ -2116,5 +2121,9 @@ func (h *queueHub) interrupt(ctx context.Context, run string, q *runQueue, terms
 	if err := nowHoldErr(fresh); err != nil {
 		return fail(err)
 	}
+	if err := mark.checkCurrent(run); err != nil {
+		return fail(err)
+	}
+	fresh.interruptOrigin = mark
 	return fresh, true, nil
 }

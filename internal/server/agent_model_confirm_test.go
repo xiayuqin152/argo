@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -148,6 +149,57 @@ func TestConfirmClaudeModelSwitchGuardsScreenAndSendsSingleEnter(t *testing.T) {
 	msg, confirmed = s.confirmClaudeModelSwitch(t.Context(), "term-1", modelSwitchTarget{}, true)
 	if msg != "" || confirmed {
 		t.Fatalf("idle screen = (%q, %v), want empty/false", msg, confirmed)
+	}
+}
+
+func TestModelConfirmationRechecksPromptAfterHello(t *testing.T) {
+	for _, mode := range []string{"managed", "manual"} {
+		t.Run(mode, func(t *testing.T) {
+			s, m, term := managedInputFixture(t)
+			s.submitLocks = map[string]*submitLock{term.ID: {}}
+			command := newModelSwitchTarget(managedOrigin(m), m.LaunchID, providers.RunTranscript(m))
+			want := "计费"
+			lines := []string{"Opus now runs on usage credits. Switch models?", "❯ 1. Continue with usage credits", "  2. Stay on Sonnet"}
+			var gotTerminal, hello atomic.Bool
+			var checked, scanned bool
+			if mode == "manual" {
+				origin := stubManualModel(t)
+				term.Agent, term.PID = nil, origin.PID
+				_, _, _, _, path := chatLiveUnmanagedIdentity(s, term)
+				command = newModelSwitchTarget(origin, "", path)
+				// The foreground lookup itself can outlive the cache prompt.
+				foreground := chatForegroundProcesses
+				chatForegroundProcesses = func(pid int) []providers.ForegroundProcess {
+					scanned = checked
+					return foreground(pid)
+				}
+				want = "PreModelSwitch"
+				lines = []string{"Switch model?", "A PreModelSwitch hook asked you to confirm", "❯ 1. Yes, switch to Opus", "  2. No, go back"}
+			}
+			stubModelCachePrompt(t)
+			cache := modelSwitchScreen
+			modelSwitchScreen = func(c *ptyd.Client, ctx context.Context, id string) (ptyd.Screen, error) {
+				checked = hello.Load()
+				if checked && (mode == "managed" || scanned) {
+					return ptyd.Screen{Lines: lines}, nil
+				}
+				return cache(c, ctx, id)
+			}
+			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+				hello.Store(gotTerminal.Load())
+				return &ptyd.Response{OK: true, Version: ptyd.Version}
+			}, func(req ptyd.Request) ptyd.Response {
+				if req.Op != "get" {
+					t.Errorf("unexpected %s %q", req.Op, req.Data)
+				}
+				gotTerminal.Store(true)
+				return ptyd.Response{OK: true, Terminal: &term}
+			})
+			msg, confirmed := s.confirmClaudeModelSwitch(t.Context(), term.ID, command, true)
+			if confirmed || !strings.Contains(msg, want) {
+				t.Fatalf("confirmation = (%q, %v), want %s notice", msg, confirmed, want)
+			}
+		})
 	}
 }
 
@@ -698,7 +750,17 @@ done
 }
 
 func TestModelCommandAckMatchesSubmissionAcrossReload(t *testing.T) {
-	s, m, _ := openingQueueFixture(t)
+	s, m, _ := managedInputFixture(t)
+	path := providers.RunTranscript(m)
+	command := newModelSwitchTarget(managedOrigin(m), m.LaunchID, path)
+	write(t, path, "")
+	if !command.matchesRecord(path) {
+		t.Fatal("first transcript rejected")
+	}
+	appendQueueTranscript(t, path, "{}\n")
+	if !command.matchesRecord(path) {
+		t.Fatal("normal append changed transcript identity")
+	}
 	now := time.Now().UTC()
 	q, err := s.queue.get(m.ID)
 	if err != nil {
@@ -714,8 +776,19 @@ func TestModelCommandAckMatchesSubmissionAcrossReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	reloadQueueHub(t, s)
+	write(t, path+".new", "{}\n")
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	command.submittedAt = now
+	if err := s.queue.ackCommand(command); !errors.Is(err, errWakeOrigin) {
+		t.Fatalf("replacement transcript acknowledged submission: %v", err)
+	}
+	command = newModelSwitchTarget(managedOrigin(m), m.LaunchID, path)
 	for _, at := range []time.Time{now.Add(-time.Second), now} {
-		if err := s.queue.ackCommand(m.ID, at); err != nil {
+		command.submittedAt = at
+		if err := s.queue.ackCommand(command); err != nil {
 			t.Fatal(err)
 		}
 		var doc queueDoc

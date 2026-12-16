@@ -19,7 +19,7 @@ import (
 
 var errPTYInFlight = errors.New("终端输入可能已开始，尚未保存完成回执")
 
-var queueWriteAgentInput = (*Server).writeAgentInputContext
+var queueWriteAgentInput = (*Server).writeAgentChecked
 
 // claimPTY commits the no-replay state before any bytes may reach the PTY.
 // The existing session queue keeps it away from legacy queue.json readers.
@@ -103,16 +103,27 @@ func (q *runQueue) syncPastedOwner(t *target) (bool, error) {
 	}
 	origin, binding := managedBinding(m)
 	t.session = origin.Session
-	if _, err := q.codexClearing(m, binding); err != nil {
+	clearing, err := q.codexClearing(m, binding)
+	if err != nil {
 		return false, err
 	}
-	mark := it.Pasted
+	before := *it.Pasted
+	mark := before
 	newLaunch := mark.Launch != "" && m.LaunchID != "" && mark.Launch != m.LaunchID
 	newSession := mark.Session != "" && origin.Session != "" && mark.Session != origin.Session
-	if !newLaunch && !newSession && !mark.changedHome(m, binding) {
-		return false, nil
+	if newLaunch || newSession || !clearing && !mark.matchTranscript(m, binding, false) {
+		return true, q.parkPasted(t.run)
 	}
-	return true, q.parkPasted(t.run)
+	// A draft can predate its first record. Persist that binding even if
+	// a manual send stops before Enter or a poll finds no prompt yet.
+	if mark != before {
+		*it.Pasted = mark
+		if err := q.save(t.run); err != nil {
+			*it.Pasted = before
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 // Both callers hold q.mu and have identified the pasted head.
@@ -125,27 +136,6 @@ func (q *runQueue) parkPasted(run string) error {
 		return err
 	}
 	return nil
-}
-
-// resolveTranscriptCursor lazily resolves the run's current transcript path
-// when curPath is empty or switched (e.g., rollout bound later or /clear
-// created a new transcript). On file switch or truncation, offset resets to 0.
-func resolveTranscriptCursor(run, curPath string, curOffset int64, engine *string) (path string, offset int64) {
-	path, offset = curPath, curOffset
-	if manifest, err := store.Manifest(run); err == nil {
-		if engine != nil && *engine == "" {
-			*engine = manifest.Profile.Engine
-		}
-		if resolved := providers.RunTranscript(manifest); resolved != "" && !sameQueueTranscript(resolved, path) {
-			path, offset = providers.SessionDir(resolved), 0
-		}
-	}
-	if path != "" && offset > 0 {
-		if st, err := os.Stat(path); err == nil && st.Size() < offset {
-			offset = 0
-		}
-	}
-	return path, offset
 }
 
 // refreshRev forces an incremental snapshot refresh outside q.mu so callers
@@ -224,7 +214,7 @@ func (q *runQueue) pastedSent(ctx context.Context, t target) (check pastedCheck,
 		return pastedCheck{}, true
 	}
 	check.sent, check.edited = seen, edited
-	check.changed = mark.Path != scanned.Path || mark.Offset != scanned.Offset || mark.Session != scanned.Session
+	check.changed = mark.Offset != scanned.Offset
 	*cur.Pasted = scanned
 	return check, true
 }
@@ -252,16 +242,9 @@ func (q *runQueue) scanPasted(ctx context.Context, t target, mark pastedMark, te
 	if mark.Launch != "" && mark.Launch != t.manifest.LaunchID || mark.Session != "" && mark.Session != t.session {
 		return mark, false, false, nil
 	}
-	previous := mark
-	mark.Path, mark.Offset = resolveTranscriptCursor(t.run, mark.Path, mark.Offset, &mark.Engine)
-	if previous.Launch != "" && previous.Path != "" && (previous.Path != mark.Path || mark.Offset < previous.Offset) {
-		return previous, false, false, nil
-	}
-	if mark.Path == "" || mark.Engine == "" {
+	// syncPastedOwner pins the first available record under q.mu.
+	if st := statStamp(mark.Path); !st.ok || st.transcriptID() != mark.File || st.size < mark.Offset {
 		return mark, false, false, nil
-	}
-	if mark.Launch != "" && mark.Session == "" {
-		mark.Session = t.session
 	}
 	var seen, edited bool
 	var next int64
@@ -294,6 +277,10 @@ func (q *runQueue) scanPasted(ctx context.Context, t target, mark pastedMark, te
 // the queue view; q is locked. A submission timestamp in the same save lets
 // callers with a stale pre-Enter target wait for the new turn to settle.
 func (q *runQueue) pastedOut(run string, it queueItem, edited, markSubmitted bool) error {
+	// The scan and screen read may have run outside q.mu.
+	if err := it.Pasted.checkCurrent(run); err != nil {
+		return err
+	}
 	before := q.doc
 	if markSubmitted {
 		q.submitted(time.Now(), nil)
@@ -313,20 +300,47 @@ func pastedMarkOf(t target) *pastedMark {
 	if m, err := store.Manifest(t.run); err == nil {
 		origin, binding := managedBinding(m)
 		mark.Session, mark.Path = origin.Session, providers.SessionDir(providers.RunTranscriptFor(m, binding))
-		if st, err := os.Stat(mark.Path); err == nil {
-			mark.Offset = st.Size()
-		}
+		st := statStamp(mark.Path)
+		mark.File, mark.Offset = st.transcriptID(), st.size
 	}
 	return mark
 }
 
-func (mark *pastedMark) changedHome(m model.Manifest, b providers.Binding) bool {
-	home := providers.TranscriptHome(mark.Engine, mark.Path)
-	return home != "" && !providers.SameSessionDir(home, providers.RunSessionHomeFor(m, b))
+func (mark *pastedMark) matchTranscript(m model.Manifest, b providers.Binding, firstPaste bool) bool {
+	// Resolve only the live path. A directory in the saved path may now
+	// be a symlink to another home containing a copy of this session.
+	path := providers.SessionDir(providers.RunTranscriptFor(m, b))
+	if mark.Path == "" {
+		mark.Path, mark.Offset = path, 0
+	} else if mark.Path != path {
+		return false
+	}
+	// The path can precede the file. Bind the first record, then allow
+	// appends but never a replacement or a lost cursor.
+	st := statStamp(path)
+	if st.size < mark.Offset || mark.File != (transcriptID{}) && mark.File != st.transcriptID() {
+		return false
+	}
+	mark.File = st.transcriptID()
+	if firstPaste {
+		// A prompt appended during the first handshake predates this paste.
+		mark.Offset = st.size
+	}
+	if mark.Engine == "" {
+		mark.Engine = m.Profile.Engine
+	}
+	if mark.Session == "" && mark.Launch != "" {
+		mark.Session = b.SessionID
+	}
+	return true
 }
 
 func (mark *pastedMark) checkCurrent(run string) error {
-	if mark == nil || (mark.Launch == "" && mark.Session == "") {
+	return mark.bindCurrent(run, nil, false)
+}
+
+func (mark *pastedMark) bindCurrent(run string, clear *codexClear, firstPaste bool) error {
+	if mark.Launch == "" && mark.Session == "" && mark.Path == "" {
 		return nil
 	}
 	m, err := store.Manifest(run)
@@ -334,11 +348,25 @@ func (mark *pastedMark) checkCurrent(run string) error {
 		return err
 	}
 	origin, binding := managedBinding(m)
-	if (mark.Launch != "" && mark.Launch != m.LaunchID) ||
-		(mark.Session != "" && mark.Session != origin.Session) || mark.changedHome(m, binding) {
+	if mark.Launch != "" && mark.Launch != m.LaunchID || mark.Session != "" && mark.Session != origin.Session {
+		return errWakeOrigin
+	}
+	if mark.Path == "" && clear != nil && clear.blocks(m, binding) {
+		return nil // The cleared rollout cannot own a new paste.
+	}
+	if !mark.matchTranscript(m, binding, firstPaste) {
 		return errWakeOrigin
 	}
 	return nil
+}
+
+func (h *queueHub) checkPTYOrigin(q *runQueue, t target, it queueItem, mark *pastedMark, firstPaste bool) error {
+	if it.Target != nil {
+		if err := h.checkIdentity(q, t, it); err != nil {
+			return err
+		}
+	}
+	return mark.bindCurrent(t.run, q.doc.CodexClear, firstPaste)
 }
 
 // target is where run's messages go right now.
@@ -381,6 +409,8 @@ type target struct {
 	// transcriptPath is lazily resolved on the first actual PTY write.
 	transcriptPath     string
 	transcriptResolved bool
+	// An accepted Esc binds the follow-up paste, including native fallback.
+	interruptOrigin *pastedMark
 }
 
 // noHooks reports a CLI whose state comes from terminal signals only.
@@ -892,6 +922,16 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 		}
 		defer unlock() // one writer from paste to Enter
 	}
+	// Pin one composer before reading the screen, including paste-only
+	// attachments. Each input has its own daemon handshake.
+	mark := t.interruptOrigin
+	if mark == nil {
+		mark = pastedMarkOf(t)
+	}
+	if q.doc.CodexClear.covers(mark.Launch, mark.Session, providers.TranscriptHome(mark.Engine, mark.Path)) {
+		// The first paste into the fresh composer has no transcript yet.
+		mark.Session, mark.Path, mark.File, mark.Offset = "", "", transcriptID{}, 0
+	}
 	if it.Target != nil {
 		if err := h.checkIdentity(q, t, it); err != nil {
 			return markNotSent(err)
@@ -933,14 +973,7 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 	if err := ctx.Err(); err != nil {
 		return markNotSent(err)
 	}
-	var mark *pastedMark
-	if it.Submit {
-		mark = pastedMarkOf(t)
-		if q.doc.CodexClear.covers(mark.Launch, mark.Session, providers.TranscriptHome(mark.Engine, mark.Path)) {
-			// The first paste into the fresh composer has no transcript yet.
-			mark.Session, mark.Path, mark.Offset = "", "", 0
-		}
-	}
+	pasted := false
 	checkPastedOrigin := func() error {
 		if opt.modelSwitch != nil {
 			m, err := store.Manifest(t.run)
@@ -952,15 +985,8 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 			}
 			return nil
 		}
-		if err := mark.checkCurrent(t.run); err != nil {
-			return err
-		}
-		if it.Target != nil {
-			return h.checkIdentity(q, t, it)
-		}
-		return nil
+		return h.checkPTYOrigin(q, t, it, mark, !pasted)
 	}
-	pasted := false
 	if persist {
 		queued, claimErr := q.claimPTY(t.run, it)
 		if claimErr != nil {
@@ -1000,11 +1026,6 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 			}
 		}()
 	}
-	if it.Target != nil || opt.modelSwitch != nil {
-		if err := checkPastedOrigin(); err != nil {
-			return markNotSent(err)
-		}
-	}
 	chipCount := 0
 	if len(it.Images) > 0 && (t.engine == "claude" || t.engine == "codex") && termID != "" {
 		if screen, serr := h.s.screenContext(ctx, termID); serr == nil {
@@ -1015,10 +1036,10 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 		// Mid-paste (more images or text remain): any dialog aborts without
 		// falsely marking the incomplete paste as errPasted (ready for Enter).
 		perm, dialog := h.screenDialogBlockContext(ctx, t, hooked, false)
-		if err := checkPastedOrigin(); err != nil {
-			return markMaybeSent(err)
-		}
 		if perm || dialog {
+			if err := checkPastedOrigin(); err != nil {
+				return markMaybeSent(err)
+			}
 			return markMaybeSent(errNoEnter{msg: dialogNoEnter, dialog: true})
 		}
 		return nil
@@ -1027,7 +1048,7 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 		if err := ctx.Err(); err != nil {
 			return markNotSent(err)
 		}
-		err := queueWriteAgentInput(h.s, ctx, t.info, data, true)
+		err := queueWriteAgentInput(h.s, ctx, t.info, data, true, checkPastedOrigin)
 		if err == nil && !opt.RefuseWorking {
 			// An ordinary queue delivery owns the whole message after
 			// its first paste. Synchronous /model may still stop at a draft.
@@ -1105,7 +1126,10 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 		if dialog {
 			return markMaybeSent(errNoEnter{msg: dialogNoEnter, dialog: true})
 		}
-		if err := h.submitPTY(ctx, q, t, it); err != nil {
+		if err := h.submitPTY(ctx, q, t, it, checkPastedOrigin); err != nil {
+			if errors.Is(err, errWakeOrigin) {
+				return markMaybeSent(err)
+			}
 			if err == errPasted || isNotSent(err) {
 				if err := checkPastedOrigin(); err != nil {
 					return markMaybeSent(err)
@@ -1121,14 +1145,14 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 
 // A clear can take effect even if loomd dies before the Enter acknowledgement.
 // Save its fence at the existing queue checkpoint before writing the key.
-func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queueItem) error {
+func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queueItem, check func() error) error {
 	if t.engine != "codex" || !it.clearsSession(t.engine) {
 		input := q.submissionInput(it.ID, queueInputOf(t.manifest, it.Text, q.doc.CodexClear))
 		if ctx.Err() != nil {
 			return errPasted
 		}
 		at := time.Now()
-		if err := queueWriteAgentInput(h.s, ctx, t.info, []byte("\r"), true); err != nil {
+		if err := queueWriteAgentInput(h.s, ctx, t.info, []byte("\r"), true, check); err != nil {
 			return err
 		}
 		q.submitted(at, input)
@@ -1148,10 +1172,13 @@ func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queu
 			return fmt.Errorf("保存会话切换状态失败，没有按回车：%w", err)
 		}
 	}
-	if err := queueWriteAgentInput(h.s, ctx, t.info, []byte("\r"), true); err != nil {
-		if q.doc.CodexClear != before.CodexClear && !errors.Is(err, errAgentInputUnknown) {
-			fenced := q.doc
-			q.doc = before
+	// The durable fence protects later writes. The check for this Enter
+	// must still see the conversation to which /clear itself was pasted.
+	fenced := q.doc
+	q.doc = before
+	err := queueWriteAgentInput(h.s, ctx, t.info, []byte("\r"), true, check)
+	if err != nil && !errors.Is(err, errAgentInputUnknown) {
+		if fenced.CodexClear != before.CodexClear {
 			if saveErr := q.writeOrdinaryDoc(t.run); saveErr != nil {
 				q.doc = fenced
 				return errors.Join(err, saveErr)
@@ -1159,8 +1186,9 @@ func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queu
 		}
 		return err
 	}
+	q.doc = fenced
 	q.submitted(time.Time{}, nil)
-	return nil
+	return err
 }
 
 // waitImagePaste pauses after pasting a native image path into a CLI so async
@@ -1292,16 +1320,11 @@ func (h *queueHub) submitPasted(ctx context.Context, q *runQueue, t target, it q
 		defer unlock()
 	}
 	checkDraftOwner := func() error {
-		if err := it.Pasted.checkCurrent(t.run); err != nil {
-			if errors.Is(err, errWakeOrigin) {
-				return errHeld{detachedQueueHold}
-			}
-			return err
+		err := h.checkPTYOrigin(q, t, it, it.Pasted, false)
+		if errors.Is(err, errWakeOrigin) {
+			return errHeld{detachedQueueHold}
 		}
-		if it.Target != nil {
-			return h.checkIdentity(q, t, it)
-		}
-		return nil
+		return err
 	}
 	if err := checkDraftOwner(); err != nil {
 		return false, markNotSent(err)
@@ -1337,15 +1360,14 @@ func (h *queueHub) submitPasted(ctx context.Context, q *runQueue, t target, it q
 	if err != nil {
 		return false, markNotSent(err)
 	}
-	if err := checkDraftOwner(); err != nil {
-		if rerr := q.refusePTY(t.run, it, queued); rerr != nil {
-			return false, markMaybeSent(errors.Join(err, rerr))
-		}
-		return false, markNotSent(err)
-	}
-	if err := h.submitPTY(ctx, q, t, it); err != nil {
+	if err := h.submitPTY(ctx, q, t, it, checkDraftOwner); err != nil {
 		if !errors.Is(err, errAgentInputUnknown) {
-			err = errors.Join(err, q.refusePTY(t.run, it, queued))
+			if rerr := q.refusePTY(t.run, it, queued); rerr != nil {
+				return false, markMaybeSent(errors.Join(err, rerr))
+			}
+			if isNotSent(err) {
+				return false, err
+			}
 		}
 		return false, markMaybeSent(err)
 	}

@@ -788,14 +788,14 @@ func (c *Client) Input(id string, data []byte) error {
 // input. false is for terminal-generated replies (DA/DSR/color) that must not
 // cancel a startup trust confirmation.
 func (c *Client) InputOrigin(id string, data []byte, user bool) error {
-	_, err := c.InputOriginContext(context.Background(), id, data, user)
+	_, err := c.InputOriginContext(context.Background(), id, data, user, nil)
 	return err
 }
 
 // InputOriginContext reports whether the input exchange started. A failed
 // hello can return the same transport error as a lost input acknowledgement.
-func (c *Client) InputOriginContext(ctx context.Context, id string, data []byte, user bool) (bool, error) {
-	return c.inputContext(ctx, Request{Op: "input", ID: id, Data: data, User: &user})
+func (c *Client) InputOriginContext(ctx context.Context, id string, data []byte, user bool, check func() error) (bool, error) {
+	return c.inputContext(ctx, Request{Op: "input", ID: id, Data: data, User: &user}, check)
 }
 
 // ErrAgentInputUnsupported is an older daemon's explicit refusal of guarded input.
@@ -804,25 +804,32 @@ var ErrAgentInputUnsupported = errors.New("终端服务版本旧，自动投递�
 // InputAgent never falls back to ordinary input: an older daemon can keep
 // terminals alive across upgrades without understanding launch guards.
 func (c *Client) InputAgent(id, run, launch string, data []byte, user bool) error {
-	_, err := c.InputAgentContext(context.Background(), id, run, launch, data, user)
+	_, err := c.InputAgentContext(context.Background(), id, run, launch, data, user, nil)
 	return err
 }
 
 // InputAgentContext is the launch-bound counterpart of InputOriginContext.
-func (c *Client) InputAgentContext(ctx context.Context, id, run, launch string, data []byte, user bool) (bool, error) {
-	started, err := c.inputContext(ctx, Request{Op: "input-agent", ID: id, Run: run, Launch: launch, Data: data, User: &user})
+func (c *Client) InputAgentContext(ctx context.Context, id, run, launch string, data []byte, user bool, check func() error) (bool, error) {
+	started, err := c.inputContext(ctx, Request{Op: "input-agent", ID: id, Run: run, Launch: launch, Data: data, User: &user}, check)
 	if started && err != nil && strings.Contains(err.Error(), `unknown op "input-agent"`) {
 		return true, ErrAgentInputUnsupported
 	}
 	return started, err
 }
 
-func (c *Client) inputContext(ctx context.Context, req Request) (started bool, err error) {
+// check runs after the handshake, when the caller can still refuse to send
+// if the foreground session or the prompt changed while connecting.
+func (c *Client) inputContext(ctx context.Context, req Request, check func() error) (started bool, err error) {
 	conn, hello, err := c.dialDaemonContext(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer conn.Close()
+	if check != nil {
+		if err := check(); err != nil {
+			return false, err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}

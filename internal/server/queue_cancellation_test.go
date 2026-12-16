@@ -216,8 +216,8 @@ func TestQueueCanceledAfterAcceptance(t *testing.T) {
 				})
 			} else {
 				send := queueWriteAgentInput
-				queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool) error {
-					err := send(s, ctx, info, data, user)
+				queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
+					err := send(s, ctx, info, data, user, check)
 					cancel()
 					return err
 				}

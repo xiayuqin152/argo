@@ -212,3 +212,33 @@ func TestAdoptRejectsReplacedRecordBeforeEnter(t *testing.T) {
 		t.Fatalf("takeover reached the replacement record: status=%d keys=%q", code, r.read(log))
 	}
 }
+
+func TestAdoptRechecksRecordAtLaunch(t *testing.T) {
+	s, action, id, m, p := savedLaunchFixture(t, "claude")
+	bound := providers.ManualSession{Engine: "claude", ID: id, CWD: m.CWD, Transcript: m.Transcript}
+	plan, refused := s.prepareAdoptSession(t.Context(), action, p.Command, bound)
+	if refused != nil {
+		t.Fatalf("adopt refused: %+v", refused)
+	}
+	path := m.Transcript
+	plan.adoptRecord = takeoverRecordAt(path)
+	appendQueueTranscript(t, path, "{\"type\":\"summary\"}\n")
+	if takeoverRecordAt(path) != plan.adoptRecord {
+		t.Fatal("normal CLI flush changed the record identity")
+	}
+	// Replace the file during the last holder check, after the CLI exited.
+	write(t, path+".new", readFile(t, path))
+	prev := providers.RegisterExternalSessionOwner(func(string, string, string, func(int) bool) (providers.ExternalSessionError, bool) {
+		if err := os.Rename(path+".new", path); err != nil {
+			t.Fatal(err)
+		}
+		return providers.ExternalSessionError{}, false
+	})
+	t.Cleanup(func() { providers.RegisterExternalSessionOwner(prev) })
+	if _, refused := s.launchPlan(plan); refused == nil || !errors.Is(refused.err, sessions.ErrSourceChanged) {
+		t.Fatalf("resume after replacement: %+v", refused)
+	}
+	if _, err := store.Manifest(plan.m.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no resume manifest, got %v", err)
+	}
+}

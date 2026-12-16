@@ -1087,7 +1087,8 @@ type sessionPlan struct {
 	carryLedger string // the earlier run whose ledger and conclusions the resumed run continues
 	fork        bool
 	cols, rows  int
-	opening     queueItem // a fork's handoff text and/or instruction
+	opening     queueItem      // a fork's handoff text and/or instruction
+	adoptRecord takeoverRecord // original CLI's record, only for a takeover
 
 	profileOrigin  string
 	trustedRunID   string
@@ -1528,6 +1529,11 @@ func (s *Server) launchPlan(p *sessionPlan) (ptyd.Info, *sessionRefusal) {
 			var err error
 			if running, err = s.sessionHolder(p.sess); err != nil {
 				return err
+			}
+			// The CLI exit and the holder lookup can both take time. Check
+			// the original record under the launch lock before persisting.
+			if p.adoptRecord.path != "" && takeoverRecordAt(p.m.Transcript) != p.adoptRecord {
+				return sessions.ErrSourceChanged
 			}
 		}
 		if err := store.Create(p.m); err != nil {

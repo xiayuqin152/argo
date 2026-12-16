@@ -1734,6 +1734,23 @@ func writeTerminalInputErr(w http.ResponseWriter, r *http.Request, err error) {
 // Tests can supply the live CLI identity without inspecting host processes.
 var terminalInputUnmanaged = (*Server).readUnmanagedTerminal
 
+func (s *Server) checkManualModelPaste(ctx context.Context, id string, u *terminalUnmanaged) error {
+	if screen, err := s.screenContext(ctx, id); err == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
+		return dialogRefusal(errAgentWaiting)
+	}
+	if u.State == string(state.Waiting) || u.Ask != nil {
+		return errHeld{"Agent 正在等你回答，回答后再切换模型"}
+	}
+	idle := s.composerIdleContext(ctx, id, model.Profile{Engine: u.Engine, Command: u.Process})
+	if u.State == string(state.Working) && (u.hasNative || !idle) {
+		return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
+	}
+	if !idle {
+		return errHeld{"终端输入框里有你还没发出的内容或正显示对话框，请先处理后再切换模型"}
+	}
+	return nil
+}
+
 // Deferred origin messages have no HTTP request lifetime.
 func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 	return s.writeTerminalInputContext(context.Background(), id, body)
@@ -1851,14 +1868,8 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 				if u.Engine != "claude" {
 					return invalid("这个 CLI 的 /model 不带模型名，请用「打开 /model」在终端里选")
 				}
-				if screen, serr := s.screenContext(ctx, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
-					return dialogRefusal(errAgentWaiting)
-				}
-				if u.State == string(state.Waiting) || u.Ask != nil {
-					return errHeld{"Agent 正在等你回答，回答后再切换模型"}
-				}
-				if u.State == string(state.Working) && (u.hasNative || !s.composerIdleContext(ctx, id, model.Profile{Engine: u.Engine, Command: u.Process})) {
-					return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
+				if err := s.checkManualModelPaste(ctx, id, u); err != nil {
+					return err
 				}
 			}
 			if body.automatic && !body.waitAfter.IsZero() && !u.StateAt.After(body.waitAfter) {
@@ -1880,15 +1891,9 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					return errHeld{why}
 				}
 			}
-			if body.automatic && !s.composerIdleContext(ctx, id, model.Profile{Engine: u.Engine, Command: u.Process}) {
+			if body.automatic && body.modelSwitch == nil && !s.composerIdleContext(ctx, id, model.Profile{Engine: u.Engine, Command: u.Process}) {
 				if body.compact {
 					return errHeld{compactDraftHeld}
-				}
-				if body.modelSwitch != nil {
-					if screen, serr := s.screenContext(ctx, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || (u.Engine == "claude" && providers.ClaudePermissionShown(screen.Lines))) {
-						return dialogRefusal(errAgentWaiting)
-					}
-					return errHeld{"终端输入框里有你还没发出的内容或正显示对话框，请先处理后再切换模型"}
 				}
 				return errHeld{automaticInputUnavailable}
 			}
@@ -1953,7 +1958,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 	}
 	if body.automatic {
 		guarded := write
-		write = func(data []byte, stage error) error {
+		check := func(stage error) error {
 			// Recheck before both paste and Enter while still holding the
 			// submit lock: the CLI may exit or /resume during enterDelay.
 			info, err := s.PTY.GetContext(ctx, id)
@@ -1988,28 +1993,28 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					return errWakeOrigin
 				}
 			}
-			if body.modelSwitch == nil {
-				if why := s.pageDraftHold(id); why != "" {
-					if !body.errorAt.IsZero() {
-						why = automaticInputUnavailable
+			if command := body.modelSwitch; command != nil {
+				if stage == errAgentWaiting {
+					if err := s.checkManualModelPaste(ctx, id, u); err != nil {
+						return err
 					}
-					return guardRefusal(stage, why)
 				}
+				checkScreen := func() error {
+					return s.screenTakesInputContext(ctx, id, engine, stage, false, true)
+				}
+				if err := s.verifyModelSource(ctx, info, *command, checkScreen); err != nil {
+					return err
+				}
+				if stage == errAgentWaitingEnter {
+					command.submittedAt = time.Now()
+				}
+				return nil
 			}
-			if body.modelSwitch != nil && stage == errAgentWaiting {
-				if screen, serr := s.screenContext(ctx, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
-					return dialogRefusal(stage)
+			if why := s.pageDraftHold(id); why != "" {
+				if !body.errorAt.IsZero() {
+					why = automaticInputUnavailable
 				}
-				if u.State == string(state.Waiting) || u.Ask != nil {
-					return errHeld{"Agent 正在等你回答，回答后再切换模型"}
-				}
-				idle := s.composerIdleContext(ctx, id, model.Profile{Engine: u.Engine, Command: u.Process})
-				if u.State == string(state.Working) && (u.hasNative || !idle) {
-					return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
-				}
-				if !idle {
-					return errHeld{"终端输入框里有你还没发出的内容或正显示对话框，请先处理后再切换模型"}
-				}
+				return guardRefusal(stage, why)
 			}
 			if body.compact && stage == errAgentWaiting {
 				// The first lock-time checks may have gone stale while the user
@@ -2035,7 +2040,16 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					return guardRefusal(stage, "Agent 输入框有内容或有对话框，已停止自动续跑")
 				}
 			}
-			err = guarded(data, stage)
+			return nil
+		}
+		write = func(data []byte, stage error) error {
+			if body.modelSwitch != nil {
+				return s.writeOriginChecked(ctx, id, data, user, func() error { return check(stage) })
+			}
+			if err := check(stage); err != nil {
+				return err
+			}
+			err := guarded(data, stage)
 			if pending != nil {
 				s.noteCompactWrite(id, pending, stage, err)
 			}
@@ -2152,11 +2166,6 @@ func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, 
 	atInput := func() error {
 		if err := s.screenTakesInputContext(ctx, info.ID, engine, stage, !body.Submit && !body.automatic, body.Submit); err != nil {
 			return err
-		}
-		if body.modelSwitch != nil {
-			if err := s.verifyManualModel(ctx, info.ID, *body.modelSwitch); err != nil {
-				return err
-			}
 		}
 		if !body.errorAt.IsZero() {
 			ms, err := s.verifyManualInput(ctx, info.ID, body.origin, body.retryDest)

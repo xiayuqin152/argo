@@ -206,11 +206,11 @@ func TestAdoptBusyFollowsTheCLIRecords(t *testing.T) {
 		return &terminalUnmanaged{Engine: "claude", State: string(st), Session: &unmanagedSession{Engine: "claude", ID: "s"}}
 	}
 	for _, st := range []state.State{state.Working, state.Waiting} {
-		if adoptBusy(u(st), idleScreen, nil) == "" {
+		if adoptBusy(u(st), &idleScreen) == "" {
 			t.Errorf("%s: not busy", st)
 		}
 	}
-	if why := adoptBusy(u(state.Done), idleScreen, nil); why != "" {
+	if why := adoptBusy(u(state.Done), &idleScreen); why != "" {
 		t.Errorf("done at its prompt: %s", why)
 	}
 }
@@ -239,16 +239,21 @@ func TestAdoptRechecksForeground(t *testing.T) {
 			f.agent.identity.PID = f.wrapper.PID // learned during the preflight
 		}},
 		{"working", "lock", "busy", func(f *takeoverForeground) { f.agent.State = "working" }},
+		{"shell during hello", "hello", "no_session", func(f *takeoverForeground) { f.agent = nil }},
 		{"shell during screen", "screen", "no_session", func(f *takeoverForeground) { f.agent = nil }},
 		{"shell before Enter", "enter", "no_session", func(f *takeoverForeground) { f.agent = nil }},
 		{"same CLI new session", "enter", "no_session", func(f *takeoverForeground) {
 			f.agent.identity.Session, f.agent.Session.ID = "other", "other"
 		}},
 		{"same ID new source", "enter", "no_session", func(f *takeoverForeground) { f.agent.Session.Source = "other" }},
-		{"same source new file", "enter", "no_session", func(f *takeoverForeground) { f.file = "other" }},
+		{"same source new file", "enter", "no_session", func(f *takeoverForeground) { f.record.file.Ino++ }},
+		{"same file new path", "enter", "no_session", func(f *takeoverForeground) { f.record.path = "other" }},
+		{"working before Enter", "enter", "busy", func(f *takeoverForeground) { f.agent.State = "working" }},
+		{"waiting before Enter", "enter", "busy", func(f *takeoverForeground) { f.agent.State = "waiting" }},
 		{"new inner CLI", "enter", "no_session", func(f *takeoverForeground) { f.pid++ }},
 		{"canceled while waiting", "lock", "canceled", nil},
-		{"canceled before Enter", "enter", "canceled", nil},
+		{"canceled before Enter", "paste", "canceled", nil},
+		{"canceled after Enter", "submitted", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := ptyd.Info{ID: "term", PID: 1, Alive: true}
@@ -265,15 +270,15 @@ func TestAdoptRechecksForeground(t *testing.T) {
 			}
 			current, session := before, *before.Session
 			current.Session = &session
-			original := takeoverForeground{agent: &before, file: "file"}
-			fg := takeoverForeground{agent: &current, file: original.file, pid: origin.PID, start: origin.Start}
+			original := takeoverForeground{agent: &before, record: takeoverRecord{path: "record", file: transcriptID{Ino: 1}}}
+			fg := takeoverForeground{agent: &current, record: original.record, pid: origin.PID, start: origin.Start}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			change := func(stage string) {
 				if stage != tc.stage {
 					return
 				}
-				if tc.code == "canceled" {
+				if tc.change == nil {
 					cancel()
 				} else {
 					tc.change(&fg)
@@ -287,12 +292,20 @@ func TestAdoptRechecksForeground(t *testing.T) {
 			}
 			read := func(context.Context, ptyd.Info) (takeoverForeground, error) { return fg, nil }
 			var keys []string
-			write := func(_ context.Context, id string, data []byte, user bool) error {
+			write := func(_ context.Context, id string, data []byte, user bool, check func() error) error {
 				if id != info.ID || user || !s.isAdopting(id) {
 					t.Errorf("unguarded write to %q: %q", id, data)
 				}
+				hello, ack := "hello", "paste"
+				if string(data) == "\r" {
+					hello, ack = "enter", "submitted"
+				}
+				change(hello)
+				if err := check(); err != nil {
+					return markNotSent(err)
+				}
 				keys = append(keys, string(data))
-				change("enter")
+				change(ack)
 				return nil
 			}
 			w := httptest.NewRecorder()
@@ -317,14 +330,17 @@ func TestAdoptRechecksForeground(t *testing.T) {
 			var want []string
 			if tc.code == "" {
 				want = []string{cmd, "\r"}
-			} else if tc.stage == "enter" {
+			} else if tc.stage == "enter" || tc.stage == "paste" {
 				want = []string{cmd}
 			}
-			if ok != (tc.code == "") || s.isAdopting(info.ID) != ok || !slices.Equal(keys, want) {
+			if ok != (tc.code == "") || s.isAdopting(info.ID) != ok || !slices.Equal(keys, want) || s.submitLocks[info.ID].waiters != 0 {
 				t.Fatalf("ok=%v keys=%q adopting=%v: %s", ok, keys, s.isAdopting(info.ID), w.Body)
 			}
 			if !ok && tc.code != "canceled" && (w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"`+tc.code+`"`)) {
 				t.Fatalf("refusal: %d %s", w.Code, w.Body)
+			}
+			if len(keys) == 1 && strings.Contains(w.Body.String(), `"notSent":true`) {
+				t.Fatalf("lost partial input receipt: %s", w.Body)
 			}
 		})
 	}

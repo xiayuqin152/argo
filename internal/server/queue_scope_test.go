@@ -62,7 +62,10 @@ func queueScopeFixture(t *testing.T) (*Server, model.Manifest, map[string]ptyd.I
 	stubScreen(t, ptyd.Screen{Lines: []string{"› ", "", "  ? for shortcuts"}, CursorX: 2}, nil)
 	writes := make(chan string, 12)
 	writeInput := queueWriteAgentInput
-	queueWriteAgentInput = func(_ *Server, _ context.Context, _ ptyd.Info, data []byte, _ bool) error {
+	queueWriteAgentInput = func(_ *Server, _ context.Context, _ ptyd.Info, data []byte, _ bool, check func() error) error {
+		if err := check(); err != nil {
+			return markNotSent(err)
+		}
 		writes <- string(data)
 		return nil
 	}
@@ -340,7 +343,8 @@ func rebindQueueHome(t *testing.T, s *Server, m *model.Manifest, change string) 
 
 func TestQueueClearFenceKeepsOnlyTheClearedHome(t *testing.T) {
 	s, m, _, writes := queueScopeFixture(t)
-	if _, err := s.Deliver(m.ID, "/clear", DeliverOptions{When: "now", Submit: true, User: true}); err != nil {
+	original := managedOrigin(m)
+	if _, err := s.Deliver(m.ID, "/clear", DeliverOptions{When: "now", Submit: true, User: true, Target: &original}); err != nil {
 		t.Fatal(err)
 	}
 	if len(writes) != 2 || <-writes != string(bracketedPaste("/clear")) || <-writes != "\r" {
@@ -597,6 +601,66 @@ func TestQueueRebindKeepsUnknownHandoffAndUnboundSchedule(t *testing.T) {
 	}
 }
 
+func TestQueueChecksTranscriptAfterEachHello(t *testing.T) {
+	for n, stage := range []string{"first-image", "second-image", "caption", "enter"} {
+		t.Run(stage, func(t *testing.T) {
+			s, m, _, writes := queueScopeFixture(t)
+			s.ctx = t.Context()
+			write(t, m.Transcript+".new", readFile(t, m.Transcript))
+			send := queueWriteAgentInput
+			queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
+				// Replace the file during this handshake, before the input check.
+				if len(writes) == n {
+					if err := os.Rename(m.Transcript+".new", m.Transcript); err != nil {
+						t.Error(err)
+						return err
+					}
+				}
+				return send(s, ctx, info, data, user, check)
+			}
+			res, err := s.Deliver(m.ID, "caption", DeliverOptions{When: "now", Submit: true, User: true, Images: []string{"a.png", "b.png"}})
+			doc := loadSavedQueue(t, m.ID).doc
+			if len(writes) != n || res.Delivered || len(doc.Sent) != 0 {
+				t.Fatalf("writes=%d delivered=%v sent=%v err=%v", len(writes), res.Delivered, doc.Sent, err)
+			}
+			if n == 0 {
+				if !errors.Is(err, errWakeOrigin) || !isNotSent(err) || len(doc.Items) != 0 {
+					t.Fatalf("first paste was not refused cleanly: %v %+v", err, doc.Items)
+				}
+			} else if len(doc.Items) != 1 || doc.Items[0].DeliveryUnknown == "" || doc.Items[0].Text != "caption" || len(doc.Items[0].Images) != 2 {
+				t.Fatalf("partial paste lost its receipt: %+v", doc.Items)
+			}
+		})
+	}
+}
+
+func TestQueuePastedEchoRequiresOriginalFileAfterReload(t *testing.T) {
+	s, m, terms, writes := queueScopeFixture(t)
+	send := queueWriteAgentInput
+	queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
+		if string(data) == "\r" {
+			return markNotSent(errDialog)
+		}
+		// This identical prompt predates the first byte of the new paste.
+		appendQueueTranscript(t, m.Transcript, queuePromptRecords("same", "earlier", time.Time{}))
+		return send(s, ctx, info, data, user, check)
+	}
+	res, err := s.Deliver(m.ID, "same", DeliverOptions{When: "now", Submit: true, User: true})
+	if err != nil || !res.Pasted || res.Delivered || len(writes) != 1 || <-writes != string(bracketedPaste("same")) {
+		t.Fatalf("expected one unsubmitted paste: %+v err=%v", res, err)
+	}
+	reloadQueueHub(t, s)
+	write(t, m.Transcript+".new", readFile(t, m.Transcript)+queuePromptRecords("same", "other", time.Time{}))
+	if err := os.Rename(m.Transcript+".new", m.Transcript); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.queue.deliverReady(m.ID, terms)
+	doc := loadSavedQueue(t, m.ID).doc
+	if err != nil || n != 0 || len(writes) != 0 || doc.PastedOut != nil || len(doc.Sent) != 0 || len(doc.Items) != 1 || !doc.Items[0].detached() {
+		t.Fatalf("replacement acknowledged the draft: n=%d err=%v doc=%+v", n, err, doc)
+	}
+}
+
 func TestQueueRebindAfterPasteKeepsOriginalBody(t *testing.T) {
 	for _, scope := range []string{"session", "run"} {
 		t.Run(scope, func(t *testing.T) {
@@ -607,8 +671,11 @@ func TestQueueRebindAfterPasteKeepsOriginalBody(t *testing.T) {
 				origin := managedOrigin(m)
 				item.Target = &origin
 			}
-			queueWriteAgentInput = func(_ *Server, _ context.Context, _ ptyd.Info, data []byte, _ bool) error {
-				writes <- string(data)
+			send := queueWriteAgentInput
+			queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
+				if err := send(s, ctx, info, data, user, check); err != nil {
+					return err
+				}
 				if string(data) != "\r" {
 					return store.Write(m.ID, "binding.json", providers.Binding{SessionID: "synthetic-moved"})
 				}

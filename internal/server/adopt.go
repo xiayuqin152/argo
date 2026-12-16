@@ -83,6 +83,7 @@ func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 		refused.write(w)
 		return
 	}
+	plan.adoptRecord = original.record
 	if running, err := s.heldByArgo(plan.sess); err != nil {
 		if errors.Is(err, providers.ErrTaskSessionBusy) {
 			writeSessionBusy(w, err, running)
@@ -103,7 +104,7 @@ func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cmd := exitCommand[bound.Engine]
-	if !s.submitTakeover(w, r, info, original, cmd, s.readTakeoverForeground, s.writeOriginInput) {
+	if !s.submitTakeover(w, r, info, original, cmd, s.readTakeoverForeground, s.writeOriginChecked) {
 		return
 	}
 	defer s.setAdopting(id, false)
@@ -163,10 +164,26 @@ type adoptView struct {
 // session. Check both identities, and wait for the innermost CLI to exit.
 type takeoverForeground struct {
 	agent   *terminalUnmanaged
-	file    string // device/inode, independent of the indexed source path
+	record  takeoverRecord
 	pid     int
 	start   string
 	wrapper providers.ForegroundProcess
+}
+
+// A CLI can append while exiting. A replacement at the same path or a
+// different home sharing the same inode is a different resume target.
+type takeoverRecord struct {
+	path string
+	file transcriptID
+}
+
+func takeoverRecordAt(path string) takeoverRecord {
+	path = providers.SessionDir(path)
+	st := statStamp(path)
+	if !st.ok || !st.mode.IsRegular() || st.size == 0 {
+		return takeoverRecord{}
+	}
+	return takeoverRecord{path: path, file: st.transcriptID()}
 }
 
 // Neither the original plan nor a later write may use a cached binding. Under
@@ -180,10 +197,7 @@ func (s *Server) takeoverAgent(ctx context.Context, info ptyd.Info, locked bool)
 	if native == nil || !u.identity.Valid() {
 		return takeoverForeground{}, providers.ManualSession{}
 	}
-	fg := takeoverForeground{agent: u, file: nativeSource(native.Session.Transcript)}
-	if fg.file == "" {
-		return takeoverForeground{}, providers.ManualSession{}
-	}
+	fg := takeoverForeground{agent: u}
 	if locked {
 		fg.pid, fg.start = cliProcess(info, u.Engine, procs)
 		fg.wrapper = sessionWrapper(info, procs, u.Engine, fg.pid, u.Session.Source)
@@ -192,6 +206,10 @@ func (s *Server) takeoverAgent(ctx context.Context, info ptyd.Info, locked bool)
 		if p, ok := procid.StatMeta(fg.pid); !ok || p.Start != fg.start || p.Zombie || p.PGID != p.TPGID {
 			return takeoverForeground{}, providers.ManualSession{}
 		}
+	}
+	fg.record = takeoverRecordAt(native.Session.Transcript)
+	if fg.record.path == "" {
+		return takeoverForeground{}, providers.ManualSession{}
 	}
 	return fg, native.Session
 }
@@ -202,13 +220,13 @@ func (s *Server) readTakeoverForeground(ctx context.Context, original ptyd.Info)
 		return takeoverForeground{}, err
 	}
 	fg, _ := s.takeoverAgent(ctx, info, true)
-	return fg, nil
+	return fg, ctx.Err()
 }
 
-// Hold the submit lock through both writes and recheck the original CLI,
-// wrapper and record after each potentially blocking observation.
+// Hold the submit lock through both writes. Each check runs after that
+// write's hello, including the one after the paste-to-Enter delay.
 func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info ptyd.Info, before takeoverForeground, cmd string,
-	read func(context.Context, ptyd.Info) (takeoverForeground, error), write func(context.Context, string, []byte, bool) error) (ok bool) {
+	read func(context.Context, ptyd.Info) (takeoverForeground, error), write func(context.Context, string, []byte, bool, func() error) error) bool {
 	ctx, id := r.Context(), info.ID
 	unlock, err := s.lockSubmitContext(ctx, id)
 	if err != nil {
@@ -220,61 +238,53 @@ func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info pty
 		adoptRefuse(w, "busy", "它正在转为托管")
 		return false
 	}
-	// Screen IO can itself outlast the CLI. Check the live binding after it.
-	// Only the first write needs an empty prompt: Enter submits our own text.
-	screen, screenErr := s.screenContext(ctx, id)
-	original := before.agent
-	origin := original.identity
-	for i, key := range []string{cmd, "\r"} {
-		if i == 1 {
-			if err := s.sleepContext(ctx, s.timing.enterDelay(origin.Engine)); err != nil {
-				fail(w, err)
-				return false
-			}
-		}
-		fg, err := read(ctx, info)
-		if err != nil {
-			fail(w, err)
-			return false
-		}
-		// Discovery may just have identified the parent as a CLI. When it
-		// also names the session it will still hold it after its child exits.
-		if wrapper := fg.wrapper; wrapper.PID != 0 {
-			adoptRefuse(w, "wrapper", fmt.Sprintf("它由 %s（进程 %d）启动，%s 的参数里也带着这个会话；CLI 退出后会话仍被它占着，无法转托管。请在终端里退出 %s 后，从会话库「恢复」", wrapper.Name, wrapper.PID, wrapper.Name, wrapper.Name))
-			return false
-		}
-		u := fg.agent
-		if u == nil || !origin.Matches(u.identity) || before.file != fg.file || original.Session.Source != u.Session.Source ||
-			original.ownerPID != u.ownerPID || original.ownerStart != u.ownerStart {
-			adoptRefuse(w, "no_session", "原终端的前台进程或会话已变化，已停止转托管")
-			return false
-		}
-		if fg.pid != origin.PID || fg.start != origin.Start {
-			adoptRefuse(w, "no_session", "找不到原会话的前台进程，已停止转托管")
-			return false
-		}
-		if err := ctx.Err(); err != nil {
-			fail(w, err)
-			return false
-		}
-		if i == 0 {
-			if busy := adoptBusy(u, screen, screenErr); busy != "" {
-				adoptRefuse(w, "busy", busy)
-				return false
-			}
-			s.setAdopting(id, true)
-			defer func() {
-				if !ok {
-					s.setAdopting(id, false)
+	s.setAdopting(id, true)
+	body := terminalInput{Data: &cmd, Submit: true}
+	err = s.writeTerminalParts(ctx, id, before.agent.Engine, body, func(data []byte, stage error) error {
+		return write(ctx, id, data, false, func() error {
+			// Only the command needs an empty prompt. Screen IO can itself
+			// outlast the CLI, so read the foreground afterwards.
+			var prompt *ptyd.Screen
+			if stage == errAgentWaiting {
+				screen, err := s.screenContext(ctx, id)
+				if err != nil {
+					return refusal{stage: stage, code: "busy", msg: "无法读取终端画面，已停止转托管"}
 				}
-			}()
-		}
-		if err := write(ctx, id, []byte(key), false); err != nil {
-			fail(w, err)
-			return false
-		}
+				prompt = &screen
+			}
+			fg, err := read(ctx, info)
+			if err != nil {
+				return err
+			}
+			return before.check(fg, prompt, stage)
+		})
+	})
+	if err != nil {
+		s.setAdopting(id, false)
+		writeTerminalInputErr(w, r, err)
+		return false
 	}
 	return true
+}
+
+func (before takeoverForeground) check(fg takeoverForeground, prompt *ptyd.Screen, stage error) error {
+	// A wrapper naming the session will still hold it after its child exits.
+	if wrapper := fg.wrapper; wrapper.PID != 0 {
+		return refusal{stage: stage, code: "wrapper", msg: fmt.Sprintf("它由 %s（进程 %d）启动，%s 的参数里也带着这个会话；CLI 退出后会话仍被它占着，无法转托管。请在终端里退出 %s 后，从会话库「恢复」", wrapper.Name, wrapper.PID, wrapper.Name, wrapper.Name)}
+	}
+	original, u := before.agent, fg.agent
+	origin := original.identity
+	if u == nil || !origin.Matches(u.identity) || before.record != fg.record || original.Session.Source != u.Session.Source ||
+		original.ownerPID != u.ownerPID || original.ownerStart != u.ownerStart {
+		return refusal{stage: stage, code: "no_session", msg: "原终端的前台进程或会话已变化，已停止转托管"}
+	}
+	if fg.pid != origin.PID || fg.start != origin.Start {
+		return refusal{stage: stage, code: "no_session", msg: "找不到原会话的前台进程，已停止转托管"}
+	}
+	if busy := adoptBusy(u, prompt); busy != "" {
+		return refusal{stage: stage, code: "busy", msg: busy}
+	}
+	return nil
 }
 
 // shellAlone reports that terminal info's foreground is its shell alone
@@ -293,15 +303,16 @@ func (s *Server) shellAlone(info ptyd.Info) bool {
 	}
 }
 
-// adoptBusy is why the CLI may not get its exit command now: a turn runs or
-// waits on the user (its own records), or its prompt is not empty on screen
-// (a draft, a dialog). "" at an empty prompt.
-func adoptBusy(u *terminalUnmanaged, screen ptyd.Screen, err error) string {
+// A nil prompt means the exit command is already in the input box.
+func adoptBusy(u *terminalUnmanaged, prompt *ptyd.Screen) string {
 	switch state.State(u.State) {
 	case state.Working, state.Waiting:
+		if prompt == nil {
+			return "它正在工作或等你回答，已输入退出命令，没有按回车；请在终端里查看"
+		}
 		return "它正在工作或等你回答，没有发送任何按键；等它停下后再转"
 	}
-	if err != nil || !providers.ComposerIdle(u.Session.Engine, screen.Lines, screen.CursorX, screen.CursorY) {
+	if prompt != nil && !providers.ComposerIdle(u.Session.Engine, prompt.Lines, prompt.CursorX, prompt.CursorY) {
 		return "它的输入框里有内容或停在对话框上，没有发送任何按键；等它停在空输入框时再转"
 	}
 	return ""

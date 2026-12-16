@@ -21,7 +21,11 @@ func inputUnconfirmed(err error) bool {
 }
 
 func (s *Server) writeOriginInput(ctx context.Context, id string, data []byte, user bool) error {
-	started, err := s.PTY.InputOriginContext(ctx, id, data, user)
+	return s.writeOriginChecked(ctx, id, data, user, nil)
+}
+
+func (s *Server) writeOriginChecked(ctx context.Context, id string, data []byte, user bool, check func() error) error {
+	started, err := s.PTY.InputOriginContext(ctx, id, data, user, check)
 	if !started {
 		return markNotSent(err)
 	}
@@ -38,11 +42,15 @@ func (s *Server) writeAgentInput(info ptyd.Info, data []byte, user bool) error {
 }
 
 func (s *Server) writeAgentInputContext(ctx context.Context, info ptyd.Info, data []byte, user bool) error {
+	return s.writeAgentChecked(ctx, info, data, user, nil)
+}
+
+func (s *Server) writeAgentChecked(ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
 	m := agentOf(info)
 	if m == nil || m.Launch == "" {
 		return errHeld{"无法确认原 Agent 的启动身份，自动投递暂停；可手动在终端输入"}
 	}
-	started, err := s.PTY.InputAgentContext(ctx, info.ID, m.Run, m.Launch, data, user)
+	started, err := s.PTY.InputAgentContext(ctx, info.ID, m.Run, m.Launch, data, user, check)
 	if !started {
 		return markNotSent(err)
 	}
@@ -53,4 +61,15 @@ func (s *Server) writeAgentInputContext(ctx context.Context, info ptyd.Info, dat
 		return fmt.Errorf("%w: %w", errAgentInputUnknown, err)
 	}
 	return err
+}
+
+// transcriptID stays stable across normal appends, unlike a full fileStamp.
+// Keep the path separately because two homes can use the same session ID.
+type transcriptID struct {
+	Dev uint64 `json:"dev"`
+	Ino uint64 `json:"ino"`
+}
+
+func (st fileStamp) transcriptID() transcriptID {
+	return transcriptID{Dev: st.dev, Ino: st.ino}
 }
