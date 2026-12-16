@@ -107,16 +107,36 @@ func TestRestoreLinkRejectsReplacedTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A later install takes precedence even when our old target is broken.
-	if changed, err := l.RestoreLink(failed+".superseded", old); err != nil || changed || target(t, l) != failed {
+	if changed, err := l.RestoreLink(failed+".superseded", old, func() error {
+		t.Fatal("restored state over a superseding install")
+		return nil
+	}); err != nil || changed || target(t, l) != failed {
 		t.Fatalf("superseded rollback: changed=%v err=%v", changed, err)
 	}
-	if changed, err := l.RestoreLink(failed, old); err == nil || changed || target(t, l) != failed {
+	if changed, err := l.RestoreLink(failed, old, nil); err == nil || changed || target(t, l) != failed {
 		t.Fatalf("rollback would create a link cycle: changed=%v err=%v", changed, err)
 	}
 	if err := os.Rename(previous+".saved", previous); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := l.RestoreLink(failed, old); err != nil || !changed || target(t, l) != previous {
+	// Neither a failed restore nor an overlapping install may expose an
+	// older binary to incompatible state.
+	stateErr := errors.New("state unavailable")
+	prepare := func() error {
+		lock, err := os.Open(filepath.Join(l.Base, ".install.lock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+			t.Errorf("concurrent install during restore: %v", err)
+		}
+		return stateErr
+	}
+	if changed, err := l.RestoreLink(failed, old, prepare); !errors.Is(err, stateErr) || changed || target(t, l) != failed {
+		t.Fatalf("failed restore changed link: changed=%v err=%v", changed, err)
+	}
+	if changed, err := l.RestoreLink(failed, old, nil); err != nil || !changed || target(t, l) != previous {
 		t.Fatalf("restore: changed=%v err=%v", changed, err)
 	}
 }
