@@ -374,6 +374,30 @@ func (s *Service) drop(ids map[string]bool) error {
 	})
 }
 
+// Repeated disconnects can leave several PTYs for a run, oldest first.
+// Give the current launch the run's first slot before session deduplication.
+// The launch is still checked under the manifest lock when reopening.
+func preferCurrentLaunch(chosen []ptyd.ManifestEntry) {
+	first := map[string]int{}
+	for i, e := range chosen {
+		a := agentOf(e)
+		if a == nil {
+			continue
+		}
+		j, ok := first[a.Run]
+		if !ok {
+			first[a.Run] = i
+			continue
+		}
+		if a.Launch == "" || a.Launch == agentOf(chosen[j]).Launch {
+			continue
+		}
+		if m, err := store.ManifestReadOnly(a.Run); err == nil && m.LaunchID == a.Launch {
+			chosen[j], chosen[i] = e, chosen[j]
+		}
+	}
+}
+
 // reopen restores the chosen entries in order, Gap apart.
 func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []ptyd.ManifestEntry, cols, rows int, viewer ...bool) result {
 	res := result{Restored: []Restored{}, Skipped: []Skipped{}, Failed: []Failed{}}
@@ -385,6 +409,7 @@ func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []p
 			}
 		}
 	}
+	preferCurrentLaunch(chosen)
 	seen := map[string]string{} // dedup key -> first entry
 	launched := 0
 	for _, e := range chosen {

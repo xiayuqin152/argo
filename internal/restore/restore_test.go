@@ -510,6 +510,81 @@ func TestFailedItemSplitsTheLaunchError(t *testing.T) {
 	}
 }
 
+// After repeated disconnects the pending list can contain several launches
+// of the same run. Only the selected terminal for the current launch can win.
+func TestRestorePrefersCurrentLaunch(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	root := t.TempDir()
+	s, st, paths := newTestService(t, root)
+	ws, err := workspacetest.Create(st, "restore", []workspace.Root{{Path: root, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().Add(-time.Hour)
+	for _, run := range []string{"a", "b"} {
+		m := model.Manifest{Version: 1, ID: run, CWD: root, WorkspaceID: ws.ID, Created: start,
+			LaunchID: "L-" + run, RootSessionID: store.UUID(),
+			Profile: model.Profile{Engine: "codex", Command: "/bin/false"}}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := func(run, id, launch string, offset time.Duration) ptyd.ManifestEntry {
+		meta, _ := json.Marshal(agentMeta{Run: run, Launch: launch, Engine: "codex"})
+		return ptyd.ManifestEntry{ID: id, WS: ws.ID, CWD: root, Context: "task:" + id, Agent: meta, Created: start.Add(offset)}
+	}
+	if err := ptyd.UpdateRestorable(paths, func([]ptyd.ManifestEntry) []ptyd.ManifestEntry {
+		return []ptyd.ManifestEntry{
+			entry("a", "old-a", "prior-a", 0), entry("b", "current-b", "L-b", time.Minute),
+			entry("a", "current-a", "L-a", 2*time.Minute), entry("b", "old-b", "prior-b", 3*time.Minute),
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.o.PTY = func() *ptyd.Client { return &ptyd.Client{Socket: filepath.Join(root, "absent.sock")} }
+	s.o.Gap = -1
+	var launched []string
+	fail := true
+	s.o.Launch = func(m model.Manifest, _, _, _, context string, _, _ int, _ ...bool) (ptyd.Info, error) {
+		launched = append(launched, context)
+		if fail && m.ID == "b" {
+			return ptyd.Info{}, errors.New("fixture launch failed")
+		}
+		return ptyd.Info{ID: "new-" + m.ID}, nil
+	}
+	post := func(status int, ids ...string) result {
+		t.Helper()
+		body, _ := json.Marshal(request{WS: ws.ID, IDs: ids})
+		w := do(t, s, bytes.NewReader(body))
+		var got result
+		if w.Code != status || (status == http.StatusOK && json.Unmarshal(w.Body.Bytes(), &got) != nil) {
+			t.Fatalf("restore %v: %d %s", ids, w.Code, w.Body)
+		}
+		return got
+	}
+	if got := post(http.StatusOK, "old-a"); len(launched) != 0 || len(got.Failed) != 1 || got.Failed[0].From != "old-a" {
+		t.Fatalf("stale selection: launched=%v result=%+v", launched, got)
+	}
+	got := post(http.StatusOK, "old-b", "current-a", "current-b", "old-a")
+	if !reflect.DeepEqual(launched, []string{"task:current-a", "task:current-b"}) ||
+		len(got.Restored) != 1 || got.Restored[0].From != "current-a" || got.Restored[0].ID != "new-a" || !got.Restored[0].Resumed ||
+		len(got.Failed) != 1 || got.Failed[0].From != "current-b" || len(got.Skipped) != 2 {
+		t.Fatalf("mixed batch: launched=%v result=%+v", launched, got)
+	}
+	if pending, err := ptyd.Restorable(paths); err != nil || len(pending) != 1 || pending[0].ID != "current-b" {
+		t.Fatalf("pending after failure: %+v %v", pending, err)
+	}
+	fail = false
+	if got := post(http.StatusOK, "current-b"); len(got.Restored) != 1 || got.Restored[0].From != "current-b" {
+		t.Fatalf("retry: %+v", got)
+	}
+	post(http.StatusNotFound, "current-b")
+	if got := post(http.StatusOK); len(got.Restored)+len(got.Skipped)+len(got.Failed) != 0 || len(launched) != 3 {
+		t.Fatalf("repeat: launched=%v result=%+v", launched, got)
+	}
+}
+
 func TestRestoreDropsStaleEndedAgent(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	root := t.TempDir()

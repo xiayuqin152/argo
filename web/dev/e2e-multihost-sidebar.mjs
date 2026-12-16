@@ -172,10 +172,12 @@ try {
   fs.mkdirSync(gammaDir, { recursive: true });
   await ev(page, `(() => { const s = document.querySelector('#np-host'); s.value = ${J(REMOTE_ID)}; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
   const mark = rec.length;
-  await ev(page, `document.querySelector('.path-field button').click()`);
+  await ev(page, `document.querySelector('#np-path').value = ${J(gammaDir)}; document.querySelector('.path-field button').click()`);
   await wait(() => ev(page, `!!document.querySelector('.browse-list')`), 'browser dialog');
-  await wait(() => rec.slice(mark).some((r) => new URL(r.url).pathname === `/api/hosts/${REMOTE_ID}/browse`), 'the folder browser asked the remote');
-  ok(!rec.slice(mark).some((r) => new URL(r.url).pathname === '/api/browse'), 'browsing the remote\'s folders sent nothing to the local daemon');
+  // The local sidebar can concurrently discover repositories (repos=1).
+  const browseRequests = () => rec.slice(mark).map((r) => new URL(r.url)).filter((u) => u.pathname.endsWith('/browse'));
+  await wait(() => browseRequests().some((u) => u.pathname === `/api/hosts/${REMOTE_ID}/browse` && u.searchParams.get('path') === gammaDir), 'remote folder browser opened the requested directory');
+  ok(!browseRequests().some((u) => u.pathname === '/api/browse' && (u.searchParams.get('repos') !== '1' || u.searchParams.get('path') === gammaDir)), 'the folder picker sent no local browse request');
   ok(await ev(page, `[...document.querySelectorAll('.dialog h2, .dialog .title, .modal h2, [role="dialog"] h2')].map((e) => e.textContent).join('|').includes('远端开发机')`), 'the browser says whose folders they are');
   await ev(page, `[...document.querySelectorAll('.dialog button, .modal button')].filter((b) => b.textContent.trim() === '取消').pop().click()`);
   await wait(() => ev(page, `!document.querySelector('.browse-list')`), 'browser closed');
@@ -397,24 +399,25 @@ try {
   // the shell's authoritative host list no longer has the host. Another host's
   // keys and window-wide settings stay.
   const DEV5 = '55555555-5555-4555-8555-555555555555';
-  const hostKeys = [`loom.ws.${DEV5}.w1`, `loom.lastWs.${DEV5}`, `loom.layout.savedAt.${DEV5}.w1`, `loom.closed.${DEV5}.w1`, `loom.hostCatalog.${DEV5}`, `loom.layout.stash.${DEV5}`];
+  const hostKeys = [`loom.ws.${DEV5}.w1`, `loom.lastWs.${DEV5}`, `loom.layout.savedAt.${DEV5}.w1`, `loom.closed.${DEV5}.w1`, `loom.hostCatalog.${DEV5}`, `loom.layout.stash.${DEV5}`, `loom.sidebar.repoHint.off.${DEV5}`];
   await ev(sp, `window.dispatchEvent(new CustomEvent('loom:native', { detail: { type: 'hosts', hosts: ${J([...shellHosts(), { id: DEV5, name: '待删除开发机', kind: 'remote', state: 'online' }])} } }))`);
   await wait(() => ev(sp, `__loom.hosts.views().some((v) => v.id === '${DEV5}')`), 'the extra saved host is listed');
-  await ev(sp, `(() => {
+  const storageAfterRemove = await ev(sp, `(() => {
     for (const key of ${J(hostKeys)}) localStorage.setItem(key, 'x');
     localStorage.setItem('loom.layout.owner', '${DEV5}');
     localStorage.setItem('loom.ws.${LOCAL_ID}.keep', 'keep');
     localStorage.setItem('loom.settings', '{"termFont":15}');
-    return true;
+    // The shell event applies the removal synchronously. Snapshot in this
+    // turn so an unrelated settings save cannot replace the fixture record.
+    window.dispatchEvent(new CustomEvent('loom:native', { detail: { type: 'hosts', hosts: ${J(shellHosts())} } }));
+    return {
+      gone: ${J(hostKeys)}.map((k) => localStorage.getItem(k)),
+      owner: localStorage.getItem('loom.layout.owner'),
+      keptKey: localStorage.getItem('loom.ws.${LOCAL_ID}.keep'),
+      settings: localStorage.getItem('loom.settings'),
+    };
   })()`);
-  await ev(sp, `window.dispatchEvent(new CustomEvent('loom:native', { detail: { type: 'hosts', hosts: ${J(shellHosts())} } }))`);
-  await wait(() => ev(sp, `!__loom.hosts.views().some((v) => v.id === '${DEV5}')`), 'the extra host is gone from the shell list');
-  const storageAfterRemove = await ev(sp, `({
-    gone: ${J(hostKeys)}.map((k) => localStorage.getItem(k)),
-    owner: localStorage.getItem('loom.layout.owner'),
-    keptKey: localStorage.getItem('loom.ws.${LOCAL_ID}.keep'),
-    settings: localStorage.getItem('loom.settings'),
-  })`);
+  ok(await ev(sp, `!__loom.hosts.views().some((v) => v.id === '${DEV5}')`), 'the extra host is gone from the shell list');
   ok(storageAfterRemove.gone.every((v) => v === null), 'the removed host\'s layout, recents and cached catalog are gone');
   ok(storageAfterRemove.owner === null, 'the removed host no longer owns the origin\'s layout');
   ok(storageAfterRemove.keptKey === 'keep' && storageAfterRemove.settings === '{"termFont":15}', 'another host\'s key and window settings are untouched');

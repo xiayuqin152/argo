@@ -225,6 +225,10 @@ assert_no_download
 run_installer 'Argo on PATH' 1
 grep -Fq 'argo update' "$work/stderr" || fail 'missing update guidance'
 grep -Fq 'update --check --binary ./argo-linux-amd64' "$work/stderr" || fail 'missing migration preflight'
+# On a stopped host, checking the default link can approve a downgrade of
+# the custom install. Explain --link before the first preflight example.
+sed '/update --check --binary/q' "$work/stderr" | grep -Fq -- '--link' ||
+    fail 'missing --link guidance before migration preflight'
 grep -Fq './argo-linux-amd64 install' "$work/stderr" || fail 'missing migration fallback'
 assert_no_download
 rm "$work/bin/argo"

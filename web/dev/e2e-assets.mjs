@@ -142,7 +142,7 @@ try {
     });
 
     await check('modules loaded later bring hashed stylesheets that apply', async () => {
-      const lazy = ['review', 'checkpoints', 'fork', 'worktrees', 'race', 'delivery', 'code-context', 'quickcommands', 'vscode', 'ext/state'];
+      const lazy = ['review', 'checkpoints', 'fork', 'worktrees', 'race', 'delivery', 'code-context', 'quickcommands', 'vscode', 'ext-api'];
       const failedImports = await page.evaluate(async (names) => {
         const bad = [];
         for (const n of names) { try { await import(`/js/${n}.js`); } catch (e) { bad.push(`${n}: ${e.message}`); } }
@@ -227,6 +227,8 @@ try {
             if (el.tagName === 'LINK') document.head.append(el);
           });
         }
+        // A cached stylesheet's load event may precede its Resource Timing entry.
+        await new Promise(requestAnimationFrame);
         return paths.map((p) => {
           const e = performance.getEntriesByType('resource').filter((r) => new URL(r.name).pathname === p).pop();
           return `${p} ${e ? e.transferSize : 'none'}`;

@@ -8,6 +8,7 @@ import * as subagents from '../../js/sidebar-subagents-model.js';
 import * as states from '../../js/agentstate.js';
 import * as times from '../../js/time-text.js';
 import * as insight from '../../js/agent-insight-model.js';
+import { repoHintFolders, repoHintText } from '../../js/contexts.js';
 import { HostScopedMap } from '../../js/host-client.js';
 import { workspaceLineage, visibleLineage } from '../../js/workspace-lineage-model.js';
 import { orderedProjects, pinnedItems } from '../../js/project-layout-model.js';
@@ -35,7 +36,7 @@ const noop = () => null;
 
 // The existing DOM fixture and complete production util/sidebar scripts run in
 // one isolated page. Only platform APIs and unrelated views are substituted.
-function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null } = {}) {
+function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null, deps = {} } = {}) {
   const dom = createDOM(), counts = {}, timers = new Map(), calls = [], removed = [];
   let nextTimer = 0, created = 0, lineageCalls = 0;
   // patchChildren needs DOM equality, attributes and sibling insertion; the
@@ -82,8 +83,8 @@ function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null } = 
   app.ws = app.workspaces[0];
   const sandbox = { ...dom, ...model, ...subagents, ...states, ...times, ...insight, app, console,
     navigator: { platform: 'Linux' }, localStorage: dom.storage,
-    HostScopedMap: class extends HostScopedMap { constructor() { super(() => 'host'); } },
-    activeHostID: () => 'host', hostFocused: () => true, stampHost: rows => rows,
+    HostScopedMap: class extends HostScopedMap { constructor() { super(() => sandbox.activeHostID()); } },
+    activeHostID: () => 'host', hostFocused: id => sandbox.activeHostID() === id, stampHost: rows => rows,
     hostViews: () => hosts || [{ id: 'host', name: 'Local', kind: 'local', online: true }],
     catalogOf: id => catalogs?.get(id) || null,
     catalogIssue: () => null, authFailed: () => false, stateText: () => '', ageText: () => '',
@@ -110,14 +111,14 @@ function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null } = 
     initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], bgTasksOpen: () => false, ...taskModel, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
-    openFocusPicker: noop,
+    openFocusPicker: noop, repoHintFolders, repoHintText, ...deps,
   };
   const context = vm.createContext(sandbox);
   vm.runInContext(script(read('util.js')) + '\n' + script(statusSource) + '\n' + script(read('sidebar.js')) + `
     this.fixture = {
       init: () => { const node = h('aside'); document.body.append(node); initSidebar(node, { pick: (...args) => calls.push(args) }); },
       render, getTree: () => treeEl, getSearch: () => searchEl, bus,
-      addAgentRowExtra, refreshAgentExtras,
+      addAgentRowExtra, refreshAgentExtras, refreshRepoHints, chooseProjectRepos,
       collapse: id => toggleWorkspace(id), toggleProj: id => toggleProject(id), setQuery: value => { q = value; render(); },
       terminals: rows => agentTerminalCache.set('all', rows),
     };
@@ -699,4 +700,54 @@ test('self-notes.js caches parsed notes by raw localStorage string and invalidat
   storageHandler({ key: 'loom.selfNotes' });
   assert.equal(navFns[0]({ run: 'r1', title: 'Agent' })?.label, '留言：from other tab');
   assert.equal(parseCount, 3);
+});
+
+test('delayed repository hints and dismissals belong to the originating host', async () => {
+  let host = 'local';
+  const local = Promise.withResolvers();
+  const p = page({ workspaces: 1, deps: {
+    activeHostID: () => host,
+    hostViews: () => [{ id: host, name: host, online: true }],
+    apiFor: id => ({ browse: () => id === 'local' ? local.promise : { repos: [{ path: '/repo/other' }] } }),
+  } });
+  p.app.projects[0].roots = [{ path: '/repo', kind: 'folder' }];
+  const pending = p.refreshRepoHints();
+  host = 'other';
+  await p.refreshRepoHints();
+  local.resolve({ repos: [{ path: '/repo/local' }] });
+  await pending;
+  const hint = () => p.getTree().querySelector('.project-repo-hint');
+  p.render();
+  assert.equal(hint().getAttribute('title'), '/repo/other');
+  hint().querySelectorAll('button').at(-1).click();
+  assert.equal(hint(), null);
+  host = 'local';
+  p.render();
+  assert.equal(hint().getAttribute('title'), '/repo/local');
+  host = 'other';
+  p.render();
+  assert.equal(hint(), null);
+});
+
+test('a host change during folder selection cannot mix either the write or the existing focus paths', async () => {
+  let host = 'original';
+  const picker = Promise.withResolvers(), calls = [];
+  const p = page({ workspaces: 1, deps: {
+    activeHostID: () => host,
+    hostViews: () => [{ id: host, name: host, online: true }],
+    pickFolder: ({ hostID }) => { calls.push(['pick', hostID]); return picker.promise; },
+    apiFor: id => ({
+      addProjectRoots: async (pid, paths) => { calls.push(['add', id, pid, ...paths]); return { selectedRoots: paths }; },
+      workspaces: async () => [{ id: 'w0', projectId: 'p', roots: [{ path: '/repo' }, { path: '/original' }] }],
+      updateWorkspace: async (ws, { focus }) => calls.push(['focus', id, ws, ...focus]),
+    }),
+    toast: noop, toastError: (_msg, err) => { throw err; },
+  } });
+  const pending = p.chooseProjectRepos({ id: 'p', name: 'same', roots: [{ path: '/repo', kind: 'folder' }] });
+  host = 'other';
+  p.app.workspaces[0].roots = [{ path: '/repo' }, { path: '/foreign' }];
+  picker.resolve(['/repo/new']);
+  await pending;
+  assert.deepEqual(calls, [['pick', 'original'], ['add', 'original', 'p', '/repo/new'],
+    ['focus', 'original', 'w0', '/repo', '/original', '/repo/new']]);
 });

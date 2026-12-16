@@ -26,20 +26,27 @@
   --editor-surface: #ffffff;
   --pane: #ffffff;
   --chat-surface: var(--pane);
-  --persona-sidebar: #f0f3f1;
-  --argo-action: #335740;
+  --persona-sidebar: #f2f2f2;
+  --nav-ink: #414141;
+  --nav-selected: #e6e6e6;
+  --nav-card: #fcfcfc;
+  --nav-active-border: #adadad;
+  --nav-host: #e6e6e6;
+  --nav-host-ink: #434343;
+  --nav-seam: #d9d9d9;
+  --argo-action: #383838;
   --shadow-entry: 0 5px 18px #00000009;
   --shadow-mode: 0 1px 4px #0001;
   --argo-on-action: #ffffff;
   --secondary: #eaebf0;
-  --message-user-bg: #d8e1ee;
+  --message-user-bg: #dfdfdf;
   --accent: #e2e3e9;
   --border: #00000014;
   --input: #00000024;
   --ring: #6b6b73;
   /* text */
   --foreground: #171717;
-  --muted-foreground: #585860;
+  --muted-foreground: #585858;
   --sidebar-current: #52525b;
   --sidebar-current-muted: #50505a;
   --accent-half: #f1f1f4;
@@ -47,9 +54,10 @@
   --primary-foreground: #fafafa;
   /* interaction */
   --destructive: #b42318;
-  --link: #475569;
+  --link: #515151;
   /* status: agent */
   --agent-working: #7e3b00;
+  --cli-agy: #5b5ce6;
   --agent-question: #c9410b;
   --agent-question-text: #802b05;
   --agent-done: #005b46;
@@ -123,14 +131,15 @@
 
 :root[data-theme='light'][data-workspace-mode='session'] {
   --session-running: #ed9b12;
-  --session-meta: #676e7d;
-  --session-hint: #757b88;
-  --session-meter: #159bd7;
-  --session-canvas: #fff;
-  --session-user: #e5eefc;
-  --session-entry: #fff;
-  --persona-sidebar: #eff2f0;
-  --argo-action: #285b48;
+  --session-meta: #686868;
+  --session-hint: #747474;
+  --session-meter: #606060;
+  --session-canvas: #ffffff;
+  --session-bar: #f8f8f8;
+  --session-tabs: #ebebeb;
+  --session-tab: #ffffff;
+  --session-user: #e6e6e6;
+  --session-entry: #ffffff;
 }
 :root[data-theme='light'] .sb-mode[aria-pressed="true"] { background: #fff; }
-:root[data-theme='light'] .start-sail { filter: saturate(1.1) brightness(.94); }
+:root[data-theme='light'] .start-sail { filter: brightness(.94); }

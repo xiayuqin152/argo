@@ -860,35 +860,27 @@ const P = {
   stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>',
   keyboard: '<rect x="2.5" y="6" width="19" height="12.5" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/>',
 };
-const ICON_PROTOS = new Map();
-export function icon(name, cls = '') {
-  const key = P[name] ? name : 'dot';
-  let proto = ICON_PROTOS.get(key);
-  if (!proto && typeof document !== 'undefined') {
-    const p = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    p.setAttribute('viewBox', '0 0 24 24');
-    p.setAttribute('aria-hidden', 'true');
-    p.innerHTML = P[key];
-    if (typeof p.cloneNode === 'function') {
-      ICON_PROTOS.set(key, p);
-      proto = p;
-    }
+const iconTemplates = new Map();
+function svgIcon(signature, paths, cls) {
+  let template = iconTemplates.get(signature);
+  if (!template) {
+    template = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    template.setAttribute('viewBox', '0 0 24 24');
+    template.setAttribute('aria-hidden', 'true');
+    template.innerHTML = paths;
+    if (template.cloneNode) iconTemplates.set(signature, template);
   }
-  const s = proto ? proto.cloneNode(true) : (() => {
-    const p = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    p.setAttribute('viewBox', '0 0 24 24');
-    p.setAttribute('aria-hidden', 'true');
-    p.innerHTML = P[key];
-    return p;
-  })();
-  s.setAttribute('class', 'i ' + cls);
-  s._childrenSignature = 'icon:' + key;
-  return s;
+  const svg = template.cloneNode ? template.cloneNode(true) : template;
+  svg.setAttribute('class', cls);
+  svg._childrenSignature = signature;
+  return svg;
 }
 
-// Agent CLI logos (from magpie, MIT; see vendor/icons/LICENSE), matched by
-// display name or command (clis.js). A CLI of another engine without its own
-// logo gets the terminal icon; an unknown one the Claude Code logo.
+export function icon(name, cls = '') {
+  const key = Object.hasOwn(P, name) ? name : 'dot';
+  return svgIcon('icon:' + key, P[key], 'i ' + cls);
+}
+
 const LABELS = {
   claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', opencode: 'OpenCode',
   'cursor-agent': 'Cursor CLI', amp: 'Amp', qwen: 'Qwen Code', copilot: 'GitHub Copilot CLI',
@@ -896,41 +888,12 @@ const LABELS = {
   'kiro-cli': 'Kiro CLI', agy: 'Antigravity',
 };
 export const cliLabel = (name) => LABELS[name] || name;
-const BRAND_PROTOS = new Map();
 export function cliLogo(name, engine = '') {
-  const file = cliIcon(name) || (engine === 'codex' ? 'codex-color' : engine === 'other' ? '' : 'claudecode-color');
-  if (!file) return icon('terminal', 'logo');
-  if (CLI_BRAND_PATHS[file]) {
-    let proto = BRAND_PROTOS.get(file);
-    if (!proto && typeof document !== 'undefined') {
-      const p = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      p.setAttribute('viewBox', '0 0 24 24');
-      p.setAttribute('class', 'logo cli-brand');
-      p.setAttribute('aria-hidden', 'true');
-      p.dataset.cli = file === 'codex-color' ? 'codex' : 'claude';
-      p.innerHTML = CLI_BRAND_PATHS[file];
-      if (typeof p.cloneNode === 'function') {
-        BRAND_PROTOS.set(file, p);
-        proto = p;
-      }
-    }
-    if (proto) {
-      const clone = proto.cloneNode(true);
-      clone._childrenSignature = 'brand:' + file;
-      return clone;
-    }
-    const logo = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    logo.setAttribute('viewBox', '0 0 24 24');
-    logo.setAttribute('class', 'logo cli-brand');
-    logo.setAttribute('aria-hidden', 'true');
-    logo.dataset.cli = file === 'codex-color' ? 'codex' : 'claude';
-    logo.innerHTML = CLI_BRAND_PATHS[file];
-    logo._childrenSignature = 'brand:' + file;
-    return logo;
-  }
-  const logo = h('img.logo', { src: asset(`/vendor/icons/${file}.svg`), alt: '', 'aria-hidden': 'true' });
-  logo.addEventListener('error', () => logo.replaceWith(icon('terminal', 'logo')), { once: true });
-  return logo;
+  const brand = cliIcon(name) || cliIcon(engine);
+  if (!brand) return icon('terminal', 'logo');
+  const svg = svgIcon('brand:' + brand, CLI_BRAND_PATHS[brand], 'logo cli-brand');
+  svg.dataset.cli = brand;
+  return svg;
 }
 
 // The URL a shipped file is requested at. loomd serves /js, /css and /vendor

@@ -9,7 +9,7 @@ import { h, icon, bus } from './util.js';
 import { app, hostIdentity } from './state.js';
 import { api } from './api.js';
 import { modal, toast, toastError } from './ui.js';
-import { paneChips, allPanes } from './terminals.js';
+import { paneChips, addPaneMenuItem, allPanes } from './terminals.js';
 import { requirementsQuote } from './quote-model.js';
 import { placeQuote } from './quote-to.js';
 import { normalizeUserTurns } from './agentrail-model.js';
@@ -47,6 +47,12 @@ paneChips.push((pane) => {
   pane.onHeadUpdate?.(() => paint(pane));
   paint(pane);
   return box;
+});
+
+// Conversation mode already marks each compaction in the transcript.
+addPaneMenuItem(pane => {
+  if (!pane.agent || !pane.chat?.active || app.settings.workspaceMode !== 'session') return null;
+  return { label: '回顾我的要求…', onClick: () => openRecall(pane) };
 });
 
 function dismiss(run) {

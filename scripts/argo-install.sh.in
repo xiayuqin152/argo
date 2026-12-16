@@ -25,10 +25,10 @@ show_migration() {
         "从 $releases/tag/$version 下载对应架构的文件并核对 SHA256。" \
         "  argo-linux-amd64  $amd64_sha256" \
         "  argo-linux-arm64  $arm64_sha256" \
-        '先给新程序执行权限，记录原启动参数和链接路径。选择对应架构执行预检。' \
+        '记录原启动参数，选择对应架构预检。自定义安装须在预检和安装时都加 --link PATH，指向同一入口。' \
         '  chmod +x argo-linux-amd64 && ./argo-linux-amd64 update --check --binary ./argo-linux-amd64' \
         '  chmod +x argo-linux-arm64 && ./argo-linux-arm64 update --check --binary ./argo-linux-arm64' \
-        '预检通过后，按原管理方式停服并执行对应架构的安装命令。自定义入口请加 --link PATH。' \
+        '预检通过后，按原管理方式停服并安装。' \
         '  ./argo-linux-amd64 install' \
         '  ./argo-linux-arm64 install' \
         '按原方式启动后用 argo status 核对版本。' >&2

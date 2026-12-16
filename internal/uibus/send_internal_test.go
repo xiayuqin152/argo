@@ -5,9 +5,30 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"loom/internal/control"
 )
+
+func TestExpiredPresenceLosesPriority(t *testing.T) {
+	b := New(nil)
+	now := time.Now()
+	b.now = func() time.Time { return now }
+	old, current := &page{seq: 1, ws: "a", present: now}, &page{seq: 2, ws: "b"}
+	b.pages[old], b.pages[current] = struct{}{}, struct{}{}
+	now = now.Add(2 * time.Minute)
+	if b.shownLocked([]string{"a", "b"}) != "a" {
+		t.Fatal("fresh presence lost priority")
+	}
+	now = now.Add(time.Minute)
+	if b.shownLocked([]string{"a", "b"}) != "b" {
+		t.Error("expired presence chose the wrong workspace")
+	}
+	current.ws = old.ws
+	if b.rankLocked(old.ws)[0] != current {
+		t.Fatal("expired presence outranked the newest page")
+	}
+}
 
 type cancelingSink func()
 

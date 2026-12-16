@@ -680,8 +680,8 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   --session-line: color-mix(in srgb, var(--foreground) 10%, transparent);
 }
 [data-workspace-mode="session"] .pane-term.chat-active .pane-head {
-  background: var(--chat-surface);
-  border-bottom-color: var(--session-line);
+  background: var(--session-bar);
+  border-bottom-color: var(--nav-seam);
   padding-inline: 16px 10px;
   height: 36px;
   gap: 8px;
@@ -697,13 +697,29 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 [data-workspace-mode="session"] .chat-active .pane-agent-state[data-kind="waiting"]:has(~ .bw-busy.ask),
 [data-workspace-mode="session"] .agent-row[aria-selected="true"] :is(.bw-busy:not(.ask), .mc-busy),
 [data-workspace-mode="session"] .chat-active .chat-stop .i,
-[data-workspace-mode="session"] :is(.agent-row,.pane-head) :is(.bw-busy,.mc-busy) svg,
+[data-workspace-mode="session"] .pane-head :is(.bw-busy,.mc-busy) svg,
+[data-workspace-mode="session"] .agent-row :is(.bw-busy.ask,.mc-busy) svg,
 [data-workspace-mode="session"] .chat-active .pane-link > .i,
 [data-workspace-mode="session"] .chat-active .agent-chat-toggle [aria-pressed="true"] { display: none; }
-[data-workspace-mode="session"] .chat-active .pane-head::before {
-  content: "";
-  margin-inline-end: auto;
-  order: -1;
+/* Separate the workspace actions from the tools that control the view.
+   The single-tab overlay already names its context. */
+[data-workspace-mode="session"] .chat-active .pane-head {
+  & > :is(.pane-recall,.pane-check) { display: none; }
+  & > .pane-link { font-size: var(--fs-md); padding: 0 7px; height: 26px; border-radius: 7px; }
+  &::after { content: ""; flex: 1; }
+  & > :is(.chat-navigation-actions,.agent-chat-toggle,.bw-busy,.mc-busy,.acts,.pane-more,.pane-close-x) { order: 1; }
+}
+@container pane (min-width: 600px) {
+  [data-workspace-mode="session"] .term-tabview.single > .chat-active .pane-scope:not(:empty) {
+    display: block; max-width: min(23%, 220px); overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; font-size: var(--fs-md); font-weight: 580; padding-inline-end: 14px;
+    border-right: 1px solid var(--nav-seam); line-height: 16px;
+    color: var(--foreground);
+  }
+  [data-workspace-mode="session"] .chat-active .pane-scope:hover { color: var(--argo-action); }
+}
+@container workarea (min-width: 760px) {
+  [data-workspace-mode="session"] .tabbar.solo-chat + .term-body .term-tabview.single > .chat-active .pane-scope:not(:empty) { display: none; }
 }
 [data-workspace-mode="session"] .chat-active .agent-chat-toggle { border: 0; padding: 0; }
 @container pane (max-width: 460px) {

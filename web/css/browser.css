@@ -123,6 +123,13 @@
 .bw-busy, .mc-busy { flex: none; display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 6px; border-radius: var(--radius-xs); font-size: var(--fs-sm); font-weight: 600;
   color: var(--agent-working); background: color-mix(in srgb, var(--agent-working) 15%, transparent); letter-spacing: 0; }
 .bw-busy svg, .mc-busy svg { width: 11px; height: 11px; }
+#sidebar .agent-row .bw-busy:not(.ask) {
+  width: 24px; height: 24px; padding: 0; justify-content: center;
+  border-radius: 7px; background: transparent; color: var(--nav-ink);
+}
+#sidebar .agent-row .bw-busy.idle { color: var(--muted-foreground); }
+#sidebar .agent-row .bw-busy:not(.ask) svg { width: 15px; height: 15px; }
+#sidebar .agent-row .bw-busy:not(.ask):hover { background: var(--secondary); color: var(--foreground); box-shadow: none; }
 /* B-01: an Agent waiting for you in a browser tab uses the question colors, like 「等你回答」. */
 .bw-busy.ask { color: var(--agent-question-text); background: color-mix(in srgb, var(--agent-question) 15%, transparent); }
 .bw-busy.ask:hover { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--agent-question) 55%, transparent); }

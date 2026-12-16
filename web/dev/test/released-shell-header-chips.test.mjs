@@ -94,7 +94,7 @@ async function loadChipModules() {
   const stubMap = {
     './util.js': { h, icon: (name) => h('svg', { 'data-icon': name }), bus, store, cliLogo: () => h('svg'), cliLabel: (s) => s || 'CLI', isMac: true, modKey: '⌘', asset: (x) => x, ensureStylesheet: noop, debounce: (fn) => fn, stamp: (n) => n },
     './terminals.js': {
-      paneChips, paneActions,
+      paneChips, paneActions, addPaneMenuItem: () => {},
       allPanes: () => panesList,
       paneOf: (id) => panesList.find((p) => p.id === id) || null,
       contextTerminals: () => [],

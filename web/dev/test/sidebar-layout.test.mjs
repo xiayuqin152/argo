@@ -280,7 +280,7 @@ test('one sidebar keeps tree semantics and all nodes on a hot redraw', () => {
   assert.deepEqual(root.querySelectorAll('.sb-nav .sb-nav-item').map((item) => item.textContent), ['历史会话', '后台任务', '']);
   assert.equal(root.querySelector('.sb-more').getAttribute('aria-label'), '更多工具');
   assert.equal(root.querySelector('.sb-style-toggle'), null);
-  assert.equal(p.row('t-work').querySelector('.logo'), null);
+  assert.equal(p.row('t-work').querySelector('.logo').dataset.cli, 'claude');
   assert.equal(root.dataset.multiHost, 'false');
   assert.equal(p.card('w0').querySelector('.ws-agents-toggle span').textContent, '2');
 
@@ -917,9 +917,9 @@ test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignmen
   const sshDropsTw = rule(`${P} .ws-card > .t-row.ssh-drops-row > .tw`);
   const agentSublist = rule(`${P} .ws-card > .agent-sublist`);
 
-  // A borderless workspace keeps the card origin at 12px; .ws-row > .tw is out of flex flow, hidden without .has-children, and .ssh-drops-row > .tw is hidden.
+  // An inset frame keeps the card origin at 12px; .ws-row > .tw is out of flex flow, hidden without .has-children, and .ssh-drops-row > .tw is hidden.
   assert.equal(prop(wsCard, 'border'), '0');
-  assert.equal(prop(wsCard, 'box-shadow'), 'none');
+  assert.match(prop(wsCard, 'box-shadow'), /^inset 0 0 0 1px/);
   assert.doesNotMatch(css, /#sidebar \.ws-card\[data-active="true"\]\s*\{[^}]*box-shadow:\s*0 /);
   assert.equal(prop(wsTw, 'position'), 'absolute');
   assert.equal(prop(wsNoChildrenTw, 'display'), 'none');
@@ -934,11 +934,11 @@ test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignmen
   assert.equal(wsCardPadL, 4);
   const cardOrigin = sbTreePadL + wsCardPadL; // 12px from #sidebar left edge
 
-  // The project name anchors the hierarchy. Its disclosure shares the trailing action area.
+  // The project disclosure is always visible, to the left of the workspace group.
   const projPadL = evalCalc(fourthOrLeft(prop(projectRow, 'padding')), { '--lvl': 0 });
-  const projNameAbs = sbTreePadL + 1 + projPadL;
-  assert.equal(projNameAbs, 15);
-  assert.equal(prop(projectTw, 'right'), '32px');
+  const projectStart = sbTreePadL + 1 + projPadL;
+  assert.equal(projectStart, 11);
+  assert.doesNotMatch(projectTw, /position:\s*absolute|opacity:\s*0/);
 
   const agentPadL = evalCalc(fourthOrLeft(prop(agentRow, 'padding')), {});
   const sshPadL = evalCalc(fourthOrLeft(prop(sshDropsRow, 'padding')), {});
@@ -976,7 +976,7 @@ test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignmen
     assert.equal(agentCheckAbs, wsMetaAbs, `D=${depth} .agent-row .st.sm shares exact vertical rail with .ws-meta`);
     assert.equal(sshBoxAbs, agentBoxAbs, `D=${depth} .ssh-drops-row aligns with .agent-row`);
     assert.equal(sublistRailAbs, agentCheckAbs + 5, `D=${depth} .agent-sublist rail centered on 10px .agent-row .st.sm`);
-    assert.ok(projNameAbs < wsCheckAbs && wsCheckAbs < agentCheckAbs && agentCheckAbs < sublistRailAbs, `D=${depth} strictly monotonic visual tree`);
+    assert.ok(projectStart < wsCheckAbs && wsCheckAbs < agentCheckAbs && agentCheckAbs < sublistRailAbs, `D=${depth} strictly monotonic visual tree`);
   }
   // Level 2 child workspace check shares the exact vertical rail of Level 1 .ws-meta & .agent-row .st.sm (43px).
   assert.equal(cardOrigin + evalCalc(fourthOrLeft(prop(wsRow, 'padding')), { '--lvl': 2 }), cardOrigin + evalCalc(fourthOrLeft(prop(wsMeta, 'margin')), { '--lineage-depth': 0 }));

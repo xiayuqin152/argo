@@ -5,17 +5,20 @@ import { cliIcon, groupProfiles, lastCLI, rememberCLI, cliLoad, checkoutNote, sa
 
 const P = (name, engine, extra = {}) => ({ name, engine, command: name.toLowerCase(), available: true, source: 'path', hidden: false, ...extra });
 
-test('CLI icons match public names and commands', () => {
-  assert.equal(cliIcon('Gemini CLI'), 'gemini-color');
-  assert.equal(cliIcon('gemini'), 'gemini-color');
-  assert.equal(cliIcon('Kiro CLI'), 'kiro-color');
-  assert.equal(cliIcon('kiro-cli'), 'kiro-color');
-  assert.equal(cliIcon('Codex'), 'codex-color');
-  assert.equal(cliIcon('Claude Code'), 'claudecode-color');
-  assert.equal(cliIcon('OpenCode'), '');
-  assert.equal(cliIcon('Antigravity'), 'gemini-color');
-  assert.equal(cliIcon('agy'), 'gemini-color');
-  assert.equal(cliIcon(''), '');
+test('CLI icons resolve commands, display names and wrappers independently of the engine', () => {
+  for (const [brand, names] of Object.entries({
+    gemini: ['Gemini CLI', 'gemini', 'gemini-custom'],
+    kiro: ['Kiro CLI', 'kiro-cli'],
+    codex: ['Codex', 'openai', 'codex-alt'],
+    claude: ['Claude Code', 'anthropic', 'claude-dev'],
+    opencode: ['OpenCode'], cursor: ['cursor-agent'],
+    agy: ['agy', 'Antigravity', '/bin/agy-real', 'AGY CLI', 'sandbox.agy'],
+    trae: ['TraeX', 'trae-work', 'trae-ide'], kimi: ['kimi', 'Moonshot'],
+    deepseek: ['DeepSeek CLI', 'dsh'], copilot: ['GitHub Copilot CLI'],
+    '': ['', 'unmarked', 'stAGY', '/home/claude/bin/custom', 'toString'],
+  })) {
+    for (const name of names) assert.equal(cliIcon(name), brand, name);
+  }
 });
 
 test('source labels are compact Chinese', () => {
