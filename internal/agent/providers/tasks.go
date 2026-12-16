@@ -370,7 +370,6 @@ func readTask(id string, readOnly bool, limit int64) (TaskMeta, int64, error) {
 var errTaskIDMismatch = errors.New("任务 ID 与保存目录不一致")
 
 func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.Doc, int64, error) {
-	var t TaskMeta
 	var doc statefile.Doc
 	var n int64
 	var err error
@@ -382,14 +381,19 @@ func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.
 		doc, err = taskKind.Load(path)
 	}
 	if err != nil {
-		return t, doc, n, err
+		return TaskMeta{}, doc, n, err
 	}
+	t, err := decodeTaskMeta(path, doc, readOnly)
+	return t, doc, n, err
+}
+
+func decodeTaskMeta(path string, doc statefile.Doc, readOnly bool) (TaskMeta, error) {
 	if doc.Data == nil {
-		return t, doc, n, os.ErrNotExist
+		return TaskMeta{}, os.ErrNotExist
 	}
 	var record taskFile
-	err = json.Unmarshal(doc.Data, &record)
-	t = record.TaskMeta
+	err := json.Unmarshal(doc.Data, &record)
+	t := record.TaskMeta
 	t.missingSince = record.MissingSince
 	if err == nil && t.ID != filepath.Base(filepath.Dir(path)) {
 		err = errTaskIDMismatch
@@ -400,10 +404,10 @@ func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.
 		err = errors.New("任务提问缺少问题内容")
 	}
 	if err != nil {
-		return TaskMeta{}, doc, n, &statefile.UnreadableError{Kind: taskKind, Path: path, Err: err, ReadOnly: readOnly}
+		return TaskMeta{}, &statefile.UnreadableError{Kind: taskKind, Path: path, Err: err, ReadOnly: readOnly}
 	}
 	t.Outcome = taskOutcome(t)
-	return t, doc, n, nil
+	return t, nil
 }
 
 type taskMetaCacheEntry struct {
