@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,7 +29,6 @@ import (
 	"loom/internal/gitx"
 	"loom/internal/ide"
 	"loom/internal/workspace"
-	"strings"
 )
 
 const (
@@ -51,25 +51,26 @@ const (
 
 // Event is one page event (EVENTS.md).
 type Event struct {
-	Type           string `json:"type"` // always "ui"
-	ID             string `json:"id"`
-	Op             string `json:"op"` // open | diff | editor.diff | changed | notify | terminal.new | url | review.replied (Post, one-way)
-	WS             string `json:"ws,omitempty"`
-	Path           string `json:"path,omitempty"`
-	Line           int    `json:"line,omitempty"`
-	Column         int    `json:"column,omitempty"`
-	Repo           string `json:"repo,omitempty"`
-	Title          string `json:"title,omitempty"`
-	Body           string `json:"body,omitempty"`
-	Key            string `json:"key,omitempty"`
-	Cwd            string `json:"cwd,omitempty"`
-	Focus          bool   `json:"focus,omitempty"`
-	Run            string `json:"run,omitempty"`
-	Terminal       string `json:"terminal,omitempty"`
-	TargetTerminal string `json:"targetTerminal,omitempty"`
-	Direction      string `json:"direction,omitempty"`
-	Note           string `json:"note,omitempty"` // review.replied: the note id
-	URL            string `json:"url,omitempty"`  // url: an http(s) link to open
+	Type           string      `json:"type"` // always "ui"
+	ID             string      `json:"id"`
+	Op             string      `json:"op"` // open | diff | editor.diff | changed | review.open | notify | terminal.new | url | review.replied (Post, one-way)
+	WS             string      `json:"ws,omitempty"`
+	Path           string      `json:"path,omitempty"`
+	Line           int         `json:"line,omitempty"`
+	Column         int         `json:"column,omitempty"`
+	Repo           string      `json:"repo,omitempty"`
+	Title          string      `json:"title,omitempty"`
+	Body           string      `json:"body,omitempty"`
+	Key            string      `json:"key,omitempty"`
+	Cwd            string      `json:"cwd,omitempty"`
+	Focus          bool        `json:"focus,omitempty"`
+	Run            string      `json:"run,omitempty"`
+	Terminal       string      `json:"terminal,omitempty"`
+	TargetTerminal string      `json:"targetTerminal,omitempty"`
+	Direction      string      `json:"direction,omitempty"`
+	Review         *Comparison `json:"review,omitempty"`
+	Note           string      `json:"note,omitempty"` // review.replied: the note id
+	URL            string      `json:"url,omitempty"`  // url: an http(s) link to open
 	// Claim is the one-time token of a link its identifiable caller expects a
 	// tab for: the page puts it on the native open, the shell on its adopt
 	// message, and only that adoption becomes the caller's (internal/browser).
@@ -498,6 +499,21 @@ func (b *Bus) sendFile(ctx context.Context, req control.Request, ev Event) (Resu
 	}
 	ev.Path = r.Path
 	return b.send(ctx, to.event(ev), req)
+}
+
+// Comparison contains only the parameters of an already resolved review.
+// The page does not need an MR's raw provider response or its credentials.
+type Comparison struct {
+	Mode        string `json:"mode"`
+	Base        string `json:"base,omitempty"`
+	Head        string `json:"head,omitempty"`
+	CompareMode string `json:"compareMode,omitempty"`
+	MR          string `json:"mr,omitempty"`
+}
+
+func (b *Bus) OpenReview(ctx context.Context, req control.Request, ws, repo, title string, comparison Comparison) error {
+	_, err := b.send(ctx, Event{Op: "review.open", WS: ws, Repo: repo, Title: title, Review: &comparison}, req)
+	return err
 }
 
 func (b *Bus) changed(ctx context.Context, req control.Request) (any, error) {

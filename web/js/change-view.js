@@ -359,6 +359,7 @@ class GitChanges extends ChangeView {
     const { review } = this.source;
     if (review?.base) this.params.base = review.base;
     if (review?.head) this.params.head = review.head;
+    if (review?.compareMode) this.params.mode = review.compareMode;
     if (commit) Object.assign(this.params, { base: `${commit}^`, head: commit });
     try {
       const [data, note, sent] = await Promise.all([

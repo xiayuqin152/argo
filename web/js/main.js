@@ -933,7 +933,7 @@ async function presentChanges(msg) {
   if (msg.type === 'editor.diff') {
     const { openSnapshot } = await import('./change-view.js');
     await openSnapshot(msg);
-  } else if (!await showChanges({ repo: msg.repo, path: msg.path })) {
+  } else if (!await showChanges({ repo: msg.repo, path: msg.path, title: msg.title, review: msg.review })) {
     throw new Error('无法打开文件改动');
   }
 }

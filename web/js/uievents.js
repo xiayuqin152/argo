@@ -207,6 +207,10 @@ async function perform(ev, hostID) {
     case 'preview':
       if (previewKind(ev.path) === 'markdown') return hooks.file({ ws: app.wsId, path: ev.path, ctx: ctxFor(ev, ev.path), terminal: ev.terminal, hostID });
       return previewArtifact({ ws: ev.ws || app.wsId, path: ev.path, terminal: ev.terminal, ctx: ev.terminal ? hooks.paneCtx?.(ev.terminal) : contextOf(app.ws, ev.path) });
+    case 'review.open': {
+      const ctx = ev.repo ? ctxFor(ev, ev.repo) : app.ui.ctx;
+      return hooks.code({ hostID, ws: app.wsId, ctx, repo: ev.repo, title: ev.title, type: ev.op, review: ev.review });
+    }
     case 'open': case 'diff': case 'editor.diff': case 'changed': {
       const path = ev.op === 'changed' ? ev.repo : ev.path;
       if (!str(path)) throw new Error(ev.op === 'changed' ? '缺少 repo' : '缺少 path');

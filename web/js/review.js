@@ -621,7 +621,7 @@ export async function sendReviewNotes({ ctx, repo, notes, mode, current }) {
     }));
   if (!target || !valid()) return null;
   const { hostID, wsID: ws } = origin;
-  const data = { ws, ids: notes.map(n => n.id), mode };
+  const data = { ws, ids: notes.map(n => n.id), mode, requestId: newAttemptID() };
   const host = apiFor(hostID);
   if (target.newTask) {
     const result = await host.sendReviewNotes({ ...data, target: 'new', cli: target.newTask.cli });
@@ -637,7 +637,7 @@ export async function sendReviewNotes({ ctx, repo, notes, mode, current }) {
     return live && live.alive !== false && (run ? live.agent?.run === run : session && live.unmanaged?.session === session);
   };
   const to = { terminal, run, name: target.name };
-  return dispatchNotes({ ...data, to, requestId: newAttemptID() }, {
+  return dispatchNotes({ ...data, to }, {
     host, valid: sameTarget,
     send: text => deliver({ hostID, terminal, run, text, source: 'reference', submit: true, focus: false, notify: false, valid: sameTarget }),
   });

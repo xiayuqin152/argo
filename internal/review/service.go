@@ -33,10 +33,8 @@ type Service struct {
 	// MR is the optional code-host backend of MR review (nil: no MR review).
 	MR  MRBackend
 	Exe string // loomd, for read-only answer tasks
-	// Open delivers an 「打开审阅视图」 request to the Loom client. nil uses
-	// the review event stream; either way, no listener means the Mac app is
-	// not connected (control.CodeDisconnected).
-	Open func(ctx context.Context, ev Event) error
+	// Open asks one workspace page to show a review and waits for its receipt.
+	Open func(context.Context, control.Request, Event) error
 	// StartTask starts a background task (startReadonlyTask by default).
 	StartTask func(cli, name, workdir, prompt, executable string) (providers.TaskMeta, error)
 	// CheckSendTarget validates a terminal selection against the live workspace.
@@ -126,9 +124,13 @@ func (h *hub) publish(ev Event) int {
 	return n
 }
 
-func (s *Service) open(ctx context.Context, ev Event) error {
+func (s *Service) open(ctx context.Context, req control.Request, ev Event) error {
 	if s.Open != nil {
-		return s.Open(ctx, ev)
+		// Independent review listeners can handle the request when there
+		// was no page. Never redeliver a rejected or unconfirmed action.
+		if err := s.Open(ctx, req, ev); control.ExitCode(err) != control.CodeDisconnected {
+			return err
+		}
 	}
 	if s.hub.publish(ev) == 0 {
 		return control.Disconnected("审阅视图")

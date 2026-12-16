@@ -157,6 +157,17 @@ try {
   await until(`!![...document.querySelectorAll('.dialog footer button')].find(b => b.textContent === '删除')`, 'delete confirmation');
   await ev(`[...document.querySelectorAll('.dialog footer button')].find(b => b.textContent === '删除').click()`);
   await until(`document.querySelectorAll('.change-thread').length === 1`, 'delete just one note');
+  await click('.change-dialog .dlg-close');
+  await until(`!document.querySelector('.change-dialog')`, 'close native comparison before invoking the CLI');
+  const before = seen.filter(u => u.pathname.endsWith('/review/files')).length;
+  const reply = execFileSync(loomdBinary(argv), ['review', 'open', '--repo', '.', '--base', 'HEAD', '--mode', 'direct', '--title', '核对工作区'],
+    { env: host.env, cwd, encoding: 'utf8', timeout: 16000 });
+  await until(`document.querySelector('.change-dialog header')?.innerText.includes('核对工作区') &&
+    document.querySelectorAll('.change-file').length > 0`, 'direct CLI review rendered');
+  const opened = seen.filter(u => u.pathname.endsWith('/review/files')).slice(before);
+  ok(reply.includes(cwd) && opened.length === 1 && opened[0].searchParams.get('kind') === 'branch' &&
+    opened[0].searchParams.get('mode') === 'direct' && opened[0].searchParams.get('base') === 'HEAD',
+    'relative CLI review reaches the workspace once and preserves its comparison mode');
   ok(!seen.some(u => u.pathname.includes('/api/vscode/')), 'no requests to a full IDE');
   ok(index.equals(fs.readFileSync(path.join(cwd,'.git/index'))), 'original index is byte-identical');
   ok(!errors.length, errors.join('\n') || 'no page errors');

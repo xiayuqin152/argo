@@ -139,6 +139,15 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 	f.ui.Snapshot = f.health.Snapshot
 	f.health.OnPush(func(frame []byte) { f.ui.Broadcast(frame) })
 	handleTextRewritten(f.control)
+	rv.Open = func(ctx context.Context, req control.Request, ev review.Event) error {
+		var c uibus.Comparison
+		if ev.MR != nil {
+			c.Mode, c.MR = review.KindMR, ev.MR.Ref.URL
+		} else {
+			c.Mode, c.Base, c.Head, c.CompareMode = ev.Spec.Kind, ev.Spec.Base, ev.Spec.Head, ev.Spec.Mode
+		}
+		return f.ui.OpenReview(ctx, req, ev.WS, ev.Repo, ev.Title, c)
+	}
 	// WF-08: an Agent's answer to a review note is noted once on its pane
 	// head; the page finds the pane by run, in whichever workspace shows it.
 	rv.OnAgentReply = func(run string, n review.Note) {

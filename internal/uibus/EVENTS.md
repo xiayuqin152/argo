@@ -1,6 +1,6 @@
 # `loomd ui` page events (docs/api.md v1.10)
 
-Agent → `loomd ui …` → control socket `ui.*` → loomd → page → (VS Code bridge | page itself) → `POST /api/ui/ack`.
+Agent → `argo ui …` or `argo review open …` → control socket → loomd → workspace page → `POST /api/ui/ack`.
 
 ## Page connection
 
@@ -27,7 +27,7 @@ Agent → `loomd ui …` → control socket `ui.*` → loomd → page → (VS Co
 - An event goes to **one** page (BG3-02: every page used to run it, so a Mac window plus a browser tab made two
   terminals; one-way `Bus.Post` notices such as `review.replied` still go to every page): among the pages on the event's `ws` (every page when none is, or for `notify`), the one with the latest
   presence report (a `leave` clears it until the next `present`), else the newest connection; a page whose queue is full is skipped. That page switches to
-  `ws` first only for `open`/`diff`/`changed`/`preview` and a `terminal.new` with `focus`. If it disconnects before its receipt the call fails at once (`可能没有执行`, exit 1) instead of waiting
+  `ws` first only for `open`/`diff`/`editor.diff`/`changed`/`review.open`/`preview` and a `terminal.new` with `focus`. If it disconnects before its receipt the call fails at once (`可能没有执行`, exit 1) instead of waiting
   10 s. No page connected → the CLI exits 3. `loomd ui status --json` shows each page's `present`.
 - With several `candidates`, the one shown by the best-ranked page among them wins.
 - `preview` (artifact service, `ui.preview`) follows the same rules: a caller terminal binds it to the terminal's
@@ -107,16 +107,17 @@ Every path is absolute, already checked to lie inside a root of `ws` (of every c
 
 | op | fields | what the page does |
 |-|-|-|
-| `open` | `path`, `line?`, `column?` (1-based) | bridge `{type:"open", path, line, column}` in the context owning `path`; open/activate that VS Code first |
-| `diff` | `path` (may no longer exist: deleted file) | bridge `{type:"diff", path}` |
-| `changed` | `repo` (git top level) | bridge `vscode.changes` with every uncommitted change of `repo` (new bridge message `{type:"changed", repo}`) |
+| `open` | `path`, `line?`, `column?` (1-based) | show the file and position in the workspace’s code area, reusing its preview tab |
+| `diff` | `path` (may no longer exist: deleted file) | open the file’s working-tree patch in the changes view |
+| `changed` | `repo` (git top level) | list uncommitted changes in the repository |
+| `review.open` | `repo`, `title?`, `review: {mode, base?, head?, compareMode?, mr?}` | open the requested comparison in the changes view. `mode` selects the comparison kind, `compareMode` is the ref comparison strategy and `mr` is the merge request URL. The page acknowledges after opening the view |
 | `notify` | `title`, `body?`, `key?` | native bridge `notify` (Notification API in a browser); use `key` as the notification tag |
 | `terminal.new` | `cwd`, `title?`, `focus` (absent = false) | `POST /api/terminals {ws, cwd, title, context}` in the context owning `cwd`; do **not** switch workspaces, tabs or take focus unless `focus` (BG481-01: in a workspace the page does not show, it is made there and a toast offers 「查看」). Agent control calls receive the existing creation approval receipt before this event is sent; task calls are refused |
 | `terminal.split` | `targetTerminal`, `direction` (`right` or `down`) | focus that terminal and reuse the page's split action, which creates a new PTY/shell; Agent CLI and control calls go through the existing terminal creation approval before this event is sent; task UI split is refused |
 | `terminal.focus` | `targetTerminal` | focus that terminal through the existing tab/context action |
 | `terminal.set-title` | `targetTerminal`, `title` (empty clears) | persist the title through the normal terminal API and update the pane |
 | `url` | `url` (http(s) with a host, ≤ 8 KiB, no whitespace) | open it like a ⌘/Ctrl+click on a link in the caller's terminal: native shell → the primary destination (Argo browser beside `terminal`, or the system browser with 终端链接打开方式对调); plain Web → a toast with 「打开」 (a new tab needs a user gesture); ack `{"opened":"argo"\|"system"\|"offer"}`; for an identifiable Agent caller the event also carries `claim` (loomd's one-time token), which the page hands to the native `open` and the shell to its `adopt`, so loomd takes only that page as the Agent's tab and answers with `browserActivity {op:"open", claim, …}` that tells the page which pane shows it (docs/api.md, internal/browser/PROTOCOL.md). With a page of its own the Agent's link is not opened in a new tab: the event then also carries `reuse` (the Agent's own tab that loomd would navigate), and a page that opens the link in Argo answers `{"opened":"argo","reused":true}` without any native open — loomd navigates that tab, replies with `reused:true, reason, navigation`, and announces it with the same `claim`. A page that does not answer `reused` (older page, system browser, offer) never has its tab moved. Sent by `loomd ui url`, the `$BROWSER` of Argo's terminals and Agents (FT64-02) |
-| `review.replied` | `run`, `note`, `repo`, `path` (absolute), `line?` | WF-08, one-way (`Bus.Post`, sent to every page, **no receipt**, no workspace switch): an Agent answered a review note with `loomd review reply`; the page shows 「回复了你的评论 · 查看」 on that run's pane head until clicked, which opens `path:line` in VS Code |
+| `review.replied` | `run`, `note`, `repo`, `path` (absolute), `line?` | WF-08, one-way (`Bus.Post`, sent to every page, **no receipt**, no workspace switch): an Agent answered a review note with `loomd review reply`; the page shows 「回复了你的评论 · 查看」 on that run's pane head until clicked, which opens `path:line` in the code area |
 
 ## Receipt
 
@@ -124,7 +125,8 @@ Every path is absolute, already checked to lie inside a root of `ws` (of every c
 
 - Answer within 10 s, after the action is done (or failed). Late or unknown ids → 404.
 - `result` is passed back to the agent verbatim in `--json` output as `page`; for `terminal.new` return `{"terminal":"<id>"}`.
-- `error` is shown to the agent and the CLI exits 1, e.g. `"该上下文的 VS Code 还没打开"` if it could not be opened.
+- `error` is shown to the agent and the CLI exits 1, e.g. `"无法打开文件改动"` if the comparison could not be opened.
+- `review.open` can also reach an independent review event listener if no page received the request. A failed or missing page receipt never triggers a second delivery.
 
 ## Server-side rules (no page action needed)
 

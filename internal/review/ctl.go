@@ -232,7 +232,7 @@ func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams
 			return OpenResult{}, err
 		}
 		ev := Event{Type: "open", WS: ws.ID, Repo: mr.Repo, Spec: mr.Spec, Title: firstNonEmpty(p.Title, mr.Info.Title), MR: &mr, From: fromRun(req.Run)}
-		if err := s.open(ctx, ev); err != nil {
+		if err := s.open(ctx, req, ev); err != nil {
 			return OpenResult{}, err
 		}
 		return OpenResult{WS: ws.ID, Repo: mr.Repo, Spec: mr.Spec, MR: ref.URL, NeedFetch: mr.NeedFetch}, nil
@@ -257,7 +257,7 @@ func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams
 		return OpenResult{}, err
 	}
 	ev := Event{Type: "open", WS: ws.ID, Repo: top, Spec: &spec, Title: p.Title, From: fromRun(req.Run)}
-	if err := s.open(ctx, ev); err != nil {
+	if err := s.open(ctx, req, ev); err != nil {
 		return OpenResult{}, err
 	}
 	return OpenResult{WS: ws.ID, Repo: top, Spec: &spec}, nil
