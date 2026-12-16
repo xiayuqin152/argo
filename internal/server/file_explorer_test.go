@@ -633,6 +633,18 @@ func TestQuickFileListCacheAndRefresh(t *testing.T) {
 	}
 }
 
+func TestQuickFileListLateWalkKeepsRefresh(t *testing.T) {
+	var cache quickListCache
+	refresh := time.Now()
+	cache.store("root", refresh, explorerResult{Items: []explorerEntry{{Name: "new.go"}}})
+	// The earlier walk saw an empty directory and finished last.
+	got := cache.store("root", refresh.Add(-time.Second), explorerResult{})
+	cached := cache.entries["root"].result
+	if len(got.Items) != 1 || len(cached.Items) != 1 {
+		t.Fatalf("late walk lost the new file: returned %+v, cached %+v", got, cached)
+	}
+}
+
 func TestSearchSkipsBinaryWithLateNUL(t *testing.T) {
 	ws, root := searchTestScope(t)
 	// Place a NUL byte between offsets 4096 and 8191 (past bufio's default 4 KiB

@@ -260,9 +260,9 @@ type quickListCache struct {
 }
 
 type quickListEntry struct {
-	items     []explorerEntry
-	truncated bool
-	at        time.Time
+	result  explorerResult
+	started time.Time
+	at      time.Time // TTL starts when the list is ready
 }
 
 func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, refresh bool) (explorerResult, error) {
@@ -271,12 +271,12 @@ func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root
 		s.quickFiles.mu.Lock()
 		if e, ok := s.quickFiles.entries[key]; ok && time.Since(e.at) < effectiveQuickCacheTTL() {
 			// Cached items are immutable; callers only JSON-serialize them.
-			out := explorerResult{Items: e.items, Truncated: e.truncated}
 			s.quickFiles.mu.Unlock()
-			return out, nil
+			return e.result, nil
 		}
 		s.quickFiles.mu.Unlock()
 	}
+	started := time.Now()
 	out, err := searchWorkspaceFilesMode(ctx, ws, root, "", "quick")
 	if err != nil {
 		return explorerResult{Items: []explorerEntry{}}, err
@@ -286,23 +286,32 @@ func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root
 	if ctx.Err() != nil {
 		return out, nil
 	}
-	s.quickFiles.mu.Lock()
-	if s.quickFiles.entries == nil {
-		s.quickFiles.entries = map[string]quickListEntry{}
+	return s.quickFiles.store(key, started, out), nil
+}
+
+func (c *quickListCache) store(key string, started time.Time, out explorerResult) explorerResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]quickListEntry{}
 	}
-	if _, exists := s.quickFiles.entries[key]; !exists && len(s.quickFiles.entries) >= effectiveQuickCacheRoots() {
+	if e, exists := c.entries[key]; exists {
+		// A slow walk can finish after a later refresh of the same root.
+		if e.started.After(started) {
+			return e.result
+		}
+	} else if len(c.entries) >= effectiveQuickCacheRoots() {
 		var oldestKey string
 		var oldest time.Time
-		for k, e := range s.quickFiles.entries {
+		for k, e := range c.entries {
 			if oldestKey == "" || e.at.Before(oldest) {
 				oldestKey, oldest = k, e.at
 			}
 		}
-		delete(s.quickFiles.entries, oldestKey)
+		delete(c.entries, oldestKey)
 	}
-	s.quickFiles.entries[key] = quickListEntry{items: out.Items, truncated: out.Truncated, at: time.Now()}
-	s.quickFiles.mu.Unlock()
-	return out, nil
+	c.entries[key] = quickListEntry{result: out, started: started, at: time.Now()}
+	return out
 }
 
 // budgetReader charges every byte actually read from a file to the shared
