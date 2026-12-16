@@ -542,6 +542,40 @@ func (s *Service) read(ctx context.Context, tf *tailFile, now, cutoff time.Time)
 	if len(events) > 0 {
 		s.meter.Apply(tf.path, tf.engine, tf.cli, events, now)
 	}
+	if st := s.meter.sources[tf.path]; st != nil {
+		// Publish the scanner's version, not the earlier directory entry.
+		// Even an append with no rate events changes the page's stamp.
+		st.stamp = tf.scanner.Stamp()
+	}
+}
+
+// Performance contains independent native measurements from one transcript.
+type Performance struct {
+	OutputPerSecond float64 `json:"outputPerSecond,omitempty"`
+	TTFTMs          int64   `json:"ttftMs,omitempty"`
+}
+
+// Performance reads only the already collected version of a chat page.
+// A poll never starts discovery, waits for a scan, or consults other sources.
+func (s *Service) Performance(engine, path string, stamp providers.TranscriptStamp) (Performance, bool) {
+	if stamp == (providers.TranscriptStamp{}) || !s.mu.TryLock() {
+		return Performance{}, false
+	}
+	defer s.mu.Unlock()
+	st := s.meter.sources[path]
+	if s.closed || st == nil || st.engine != engine || st.stamp != stamp {
+		return Performance{}, false
+	}
+	now := s.now()
+	cutoff := now.Add(-Retention)
+	var p Performance
+	if r := st.latest; r != nil && !r.End.Before(cutoff) && !r.End.After(now) {
+		p.OutputPerSecond = float64(r.Output) / r.End.Sub(r.Start).Seconds()
+	}
+	if !st.ttftAt.Before(cutoff) && !st.ttftAt.After(now) {
+		p.TTFTMs = st.ttftMs
+	}
+	return p, p != (Performance{})
 }
 
 func (s *Service) refresh(ctx context.Context) {

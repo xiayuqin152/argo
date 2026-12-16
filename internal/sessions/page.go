@@ -118,6 +118,9 @@ type Page struct {
 	Start   int64
 	End     int64
 	Size    int64
+	// Stamp identifies the opened transcript for latest and incremental reads.
+	// Its physical size can include an incomplete line beyond Size.
+	Stamp providers.TranscriptStamp `json:"-"`
 	// Skipped counts records too large to decode (over 8 MiB).
 	Skipped int
 	// SkippedEnd is the latest skipped record's byte end, or zero. A
@@ -229,7 +232,7 @@ func readPageBudget(ctx context.Context, engine, path string, before int64, mess
 }
 
 func (s Session) readPage(ctx context.Context, before int64, messages int, chat bool, budget int64) (Page, error) {
-	f, _, size, err := s.openTranscript(ctx)
+	f, stamp, size, err := s.openTranscript(ctx)
 	if err != nil {
 		return Page{}, err
 	}
@@ -241,7 +244,7 @@ func (s Session) readPage(ctx context.Context, before int64, messages int, chat 
 	if err := checkCursor(f, before, size); err != nil {
 		return Page{}, err
 	}
-	p := Page{Start: before, End: before, Size: size, chat: chat, scanLimit: budget}
+	p := Page{Start: before, End: before, Size: size, Stamp: stamp, chat: chat, scanLimit: budget}
 	if err := readBackward(ctx, f, engine, &p, messages); err != nil {
 		return Page{}, err
 	}
@@ -269,7 +272,7 @@ func readPageAfterBudget(ctx context.Context, engine, path string, after int64, 
 }
 
 func (s Session) readPageAfter(ctx context.Context, after int64, messages int, chat bool, budget int64) (Page, error) {
-	f, _, size, err := s.openTranscript(ctx)
+	f, stamp, size, err := s.openTranscript(ctx)
 	if err != nil {
 		return Page{}, err
 	}
@@ -278,7 +281,7 @@ func (s Session) readPageAfter(ctx context.Context, after int64, messages int, c
 	if err := checkCursor(f, after, size); err != nil {
 		return Page{}, err
 	}
-	p := Page{Start: after, End: after, Size: size, chat: chat, scanLimit: budget}
+	p := Page{Start: after, End: after, Size: size, Stamp: stamp, chat: chat, scanLimit: budget}
 	if err := readForward(ctx, f, engine, &p, messages); err != nil {
 		return Page{}, err
 	}

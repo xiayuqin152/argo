@@ -237,6 +237,11 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 	}
 	source := sessionSourceOf(origin.Engine, providers.Binding{SessionID: origin.Session, Transcript: path})
 	resp := map[string]any{"identity": origin, "source": source, "items": items, "start": page.Start, "end": page.End, "size": page.Size, "older": page.Start > 0, "newer": page.End < page.Size, "skipped": page.Skipped}
+	if s.TPS != nil && !navigation && !query.Has("before") && !hasAround {
+		if p, ok := s.TPS.Performance(origin.Engine, path, page.Stamp); ok {
+			resp["performance"] = p
+		}
+	}
 	lc.applyMap(resp)
 	writeJSON(w, http.StatusOK, resp)
 }
