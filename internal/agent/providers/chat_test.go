@@ -12,6 +12,25 @@ import (
 	"loom/internal/agent/model"
 )
 
+func TestChatReadingPhase(t *testing.T) {
+	for _, tc := range []struct{ role, phase, want string }{
+		{"assistant", "commentary", "commentary"},
+		{"assistant", "final_answer", "final_answer"},
+		{"assistant", "unknown", ""},
+		{"user", "commentary", ""},
+	} {
+		block := map[string]any{"type": "message", "role": tc.role, "phase": tc.phase,
+			"content": []any{map[string]any{"type": "output_text", "text": "test"}}}
+		if tc.role == "user" {
+			block["content"] = []any{map[string]any{"type": "input_text", "text": "test"}}
+		}
+		items := chatRecord("codex", map[string]any{"type": "response_item", "payload": block}, nil)
+		if len(items) != 1 || items[0].Phase != tc.want {
+			t.Fatalf("%s/%s: got %+v, want phase %q", tc.role, tc.phase, items, tc.want)
+		}
+	}
+}
+
 func TestChatNativeBlocks(t *testing.T) {
 	for _, tt := range []struct {
 		engine, raw string

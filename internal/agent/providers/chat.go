@@ -36,6 +36,7 @@ type ChatItem struct {
 	Offset      int64        `json:"offset"`
 	Type        string       `json:"type"`
 	Role        string       `json:"role,omitempty"`
+	Phase       string       `json:"phase,omitempty"`
 	Text        string       `json:"text"`
 	Name        string       `json:"name,omitempty"`
 	Call        string       `json:"call,omitempty"`
@@ -839,6 +840,9 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 					return nil
 				}
 				add(id, "message", role, text, "", "", "", imgs)
+				if phase := str(p["phase"]); role == "assistant" && len(items) != 0 && (phase == "commentary" || phase == "final_answer") {
+					items[0].Phase = phase
+				}
 			case "reasoning":
 				var parts []string
 				for _, c := range arr(p["summary"]) {
