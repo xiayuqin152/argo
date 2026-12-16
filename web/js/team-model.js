@@ -562,12 +562,17 @@ export function progressCheckCell(tasks, root) {
 // FT30-03: a worktree task's distance from its base's current local tip
 // (`worktree.distance` of GET /api/tasks and the team card). '' when the task
 // has none (it works on its base, or its worktree was removed).
-export function baseLine(w) {
+export function baseLine(w, { compact = false } = {}) {
   const d = w?.distance;
   if (!d) return '';
-  if (d.error) return `无法与 ${w.base} 比较：${d.error}`;
-  const behind = d.behind > 0 ? `落后 ${w.base} ${d.behind}` : `已包含 ${w.base} 最新`;
-  return d.ahead > 0 ? `${behind} · 领先 ${d.ahead}` : behind;
+  const pinned = (w.baseCommit && w.base === w.baseCommit) || /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(w.base);
+  const base = pinned ? `提交 ${w.base.slice(0, 8)}` : w.base;
+  if (d.error) return compact ? '分支比较失败' : `无法与 ${base} 比较：${d.error}`;
+  const parts = [];
+  if (d.behind > 0) parts.push(`落后 ${pinned && compact ? '' : base + ' '}${d.behind}`);
+  else if (!compact) parts.push(pinned ? `基于${base}` : `已包含 ${base} 最新`);
+  if (d.ahead > 0) parts.push(`领先 ${d.ahead}`);
+  return parts.join(' · ');
 }
 
 // What 「让 Lead 同步到最新 base」 queues for the task's Lead: the Lead
