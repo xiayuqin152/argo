@@ -382,6 +382,51 @@ try {
   ok(await ev(checkSides), '多条连续消息和无空格长文本靠右，转发内容独立靠左');
   await size(1080, 975);
   ok(await ev(sharedTitle) && await ev(titleControls), '单个会话与浏览器活动并排时仍只有一行标题');
+  const previewAtRight = `(() => {
+    const c = testPane.chat, bubble = c.receipts.querySelector('summary').getBoundingClientRect();
+    return c.receiptPreview.checkVisibility() && Math.abs(bubble.right - c.list.getBoundingClientRect().right) < 1
+      && c.receipts.scrollWidth <= c.receipts.clientWidth;
+  })()`;
+  await ev(`(() => {
+    const c = testPane.chat;
+    window.pendingSample = {id:'receipt',kind:'sending',text:'把这几项一起加到回归用例里。',boundaryOffset:160,
+      context:{identity:c.identity, source:c.source, hostID:c.p.hostID, ws:c.p.ws, terminal:c.p.id, run:c.p.agent.run}};
+    c.pending = [pendingSample];
+    c.renderPending();
+  })()`);
+  await until(previewAtRight, '原生记录写入前，本人消息仍靠右显示');
+  await shot('sending');
+  ok(await ev(`(() => {
+    const c = testPane.chat;
+    c.receipts.open = true;
+    const one = !c.receiptPreview.checkVisibility() && c.receiptList.querySelector('summary').innerText === pendingSample.text;
+    c.receipts.open = false;
+    c.pending.push({...pendingSample, id:'second'});
+    c.renderPending();
+    return one && !c.receiptPreview.checkVisibility() && c.receiptCount.innerText === '2 条发送记录';
+  })()`), '展开时只显示一份预览，多条待发送时保留计数');
+  ok(await ev(`(() => {
+    const c = testPane.chat;
+    for (const extra of [{failed:'失败'}, {unknown:true}, {context:{...pendingSample.context,source:'other'}}]) {
+      c.pending = [{...pendingSample, ...extra}];
+      c.renderPending();
+      c.receipts.open = false;
+      if (c.receiptPreview.textContent) return false;
+    }
+    c.pending = [{...pendingSample,text:'',images:['a','b']}];
+    c.renderPending();
+    return c.receiptPreview.innerText === '[2 张图片]';
+  })()`), '失败、未确认和其他来源不显示发送气泡，纯图片显示张数');
+  await ev(`testPane.chat.pending = [{...pendingSample, text:'workspace/changes/'.repeat(20)}]; testPane.chat.renderPending()`);
+  await size(520, 720);
+  await until(previewAtRight, '窄窗长消息预览不超出右边界');
+  ok(await ev(`(() => {
+    const c = testPane.chat, it = c.pending[0];
+    it.kind = 'delivered';
+    c.reconcilePending([{type:'message',role:'user',id:'echo',offset:160,text:it.text}]);
+    c.renderPending();
+    return c.receipts.hidden && !c.receiptPreview.textContent && c.input.value === ${JSON.stringify(draft)};
+  })()`), '入库后预览消失，后续草稿不受影响');
   await size(760, 680);
   await until(checkSides, '小屏换行不改变左右归属');
   await ev(`testPane.chat.list.lastElementChild.scrollIntoView({block:'end'}); 0`);

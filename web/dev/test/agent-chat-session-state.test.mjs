@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import { ChatWindow } from '../../js/agent-chat-window.js';
 import { askChoices, askLabels } from '../../js/ask-model.js';
-import { cleanText, draftKey, isImageType, loadDrafts, setDraft, UNKNOWN_DELIVERY_MESSAGE } from '../../js/delivery-model.js';
+import { cleanText, preview, draftKey, isImageType, loadDrafts, setDraft, UNKNOWN_DELIVERY_MESSAGE } from '../../js/delivery-model.js';
 import { checkFiles, mention, safeForTerminal } from '../../js/drop-format.js';
 import { quoteDraftFits } from '../../js/agent-chat-quote.js';
 import { projectChat } from '../../js/agent-chat-tools-model.js';
@@ -30,7 +30,7 @@ function fixture() {
   const values = new Map(), cards = new Map(), answered = [], events = [];
   const storage = { getItem: key => values.get(key) || null, setItem: (key, value) => values.set(key, value) };
   const context = { window: { localStorage: storage, removeEventListener() {} }, document: { querySelector: () => true, removeEventListener() {} }, ChatWindow, AbortController, clearTimeout, setTimeout, projectChat,
-    FormData, createImeGuard, bindImeGuard, askChoices, askLabels, cleanText, draftKey, isImageType, loadDrafts, setDraft, UNKNOWN_DELIVERY_MESSAGE, quoteDraftFits, checkFiles, mention, safeForTerminal,
+    FormData, createImeGuard, bindImeGuard, askChoices, askLabels, cleanText, preview, draftKey, isImageType, loadDrafts, setDraft, UNKNOWN_DELIVERY_MESSAGE, quoteDraftFits, checkFiles, mention, safeForTerminal,
     activeHostID: () => 'host', visiblePane: () => true, app: { wsId: 'workspace', agents: { bound: () => cards } }, bus: { emit: (...args) => events.push(args) },
     h: element, icon: () => element(), chatElapsed: () => '1 秒', newAttemptID: () => 'attempt', LINK_WAIT_MS: 1, chatReceiptStatus: () => 'sent',
     questionAnswered: (...args) => answered.push(args) };
@@ -917,7 +917,7 @@ test('UX-07: session_changed / page.waiting / session invalidation never turn se
   const copied = [];
   context.copyText = (text, msg) => copied.push({ text, msg });
   context.capChatReceipts = list => list;
-  c.receipts = element(); c.receiptStatus = element(); c.receiptCount = element(); c.receiptList = element();
+  c.receipts = element(); c.receiptStatus = element(); c.receiptPreview = element(); c.receiptCount = element(); c.receiptList = element();
   c.emptyTitle = { textContent: '' };
   c.focus = c.poll = () => {};
   c.renderPending = context.AgentChat.prototype.renderPending;

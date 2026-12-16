@@ -142,6 +142,13 @@ function dispatchDisclosureToggle(det) {
     for (const l of [...(det.listeners.get('toggle') || [])]) (typeof l === 'function' ? l : l.fn)(ev);
   }
 }
+function chatImageSummary(it) {
+  const count = it.images?.length || 0;
+  return count > 1 ? `[${count} 张图片]` : count ? '[图片]' : '';
+}
+function outgoingPreview(it) {
+  return preview(it.text, 120) || chatImageSummary(it);
+}
 function isUserNotice(row) {
   return row?.type === 'tool' && row.kind === 'user-notice';
 }
@@ -495,11 +502,12 @@ export class AgentChat {
     this.next = h('button.btn.sm.chat-next', { type: 'button', hidden: true, onclick: () => this.load('after') }, '加载下一页');
     this.scroller = h('div.chat-scroll', { role: 'region', 'aria-label': '聊天记录', tabindex: '0' }, this.earlier, this.clearedBar, this.empty, this.list, this.next);
     this.queuePanel = h('div.chat-queue', { hidden: true, role: 'region', 'aria-label': '排队消息' });
+    this.receiptPreview = h('span.chat-receipt-preview');
     this.receiptStatus = h('span.chat-receipt-status', { role: 'status' });
     this.receiptCount = h('span.chat-receipt-count');
     this.receiptList = h('div.chat-pending-list');
     this.receipts = h('details.chat-pending', { 'aria-label': '发送记录', hidden: true },
-      h('summary.chat-pending-summary', icon('send'), this.receiptStatus, this.receiptCount, icon('chevronDown')),
+      h('summary.chat-pending-summary', icon('send'), this.receiptPreview, this.receiptStatus, this.receiptCount, icon('chevronDown')),
       this.receiptList);
     this.jump = h('button.btn.sm.chat-jump', { type: 'button', hidden: true, onclick: () => this.latest() }, icon('chevronDown'), '新消息 · 回到底部');
     this.inlineCardHost = h('div.chat-inline-card-host', { hidden: true });
@@ -3317,6 +3325,7 @@ export class AgentChat {
       if (this.receipts.open) this.receipts.open = false;
       if (this.receipts.dataset && this.receipts.dataset.failed !== 'false') this.receipts.dataset.failed = 'false';
       if (this.receipts.dataset && this.receipts.dataset.warn !== 'false') this.receipts.dataset.warn = 'false';
+      this.receiptPreview.textContent = '';
       this.receiptStatus.textContent = '正在发送…';
       this.receiptCount.textContent = '0 条发送记录';
       this.failedReceipts = new Set();
@@ -3339,7 +3348,9 @@ export class AgentChat {
       ? this.pending.filter((it) => !((it.kind === 'queued' || it.kind === 'pasted') && !it.failed && !it.unknown && it.queueItemId && liveQueueIds.has(it.queueItemId)))
       : this.pending;
     const canRetryRow = (it) => !this.isDead() && !this.input?.disabled && this.canRetry(it);
-    const key = JSON.stringify(visible.map((it) => [it, canRetryRow(it), this.canCopyDraft(it)]));
+    const last = visible.at(-1);
+    const own = visible.length === 1 && this.canRetry(last) && (last.context.source || '') === (this.source || '');
+    const key = JSON.stringify([own, visible.map((it) => [it, canRetryRow(it), this.canCopyDraft(it)])]);
     if (key === this.pendingKey) return;
     this.pendingKey = key;
     this.receipts.hidden = !visible.length;
@@ -3347,7 +3358,10 @@ export class AgentChat {
     const failed = visible.filter((it) => it.failed);
     const warnOnly = visible.filter((it) => !it.failed && (it.unknown || it.kind === 'pasted'));
     const attention = [...failed, ...warnOnly];
-    const last = visible.at(-1);
+    // Reuse the receipt while the CLI is still writing this message.
+    // It stays outside the transcript so search, reply links and scroll anchors
+    // only address native records.
+    this.receiptPreview.textContent = own && !attention.length ? outgoingPreview(last) : '';
     if (this.receipts.dataset) {
       this.receipts.dataset.failed = String(!!failed.length);
       this.receipts.dataset.warn = String(!failed.length && !!warnOnly.length);
@@ -3372,8 +3386,7 @@ export class AgentChat {
         || (it.note && it.status && !it.status.includes(it.note) ? `${it.status}（${it.note}）` : it.status)
         || '正在发送…';
       const imgCount = Array.isArray(it.images) ? it.images.length : 0;
-      const imgFallback = imgCount > 1 ? `[${imgCount} 张图片]` : imgCount === 1 ? '[图片]' : '';
-      const summaryText = (it.text || '').replace(/\s+/g, ' ').trim().slice(0, 100) || imgFallback;
+      const summaryText = outgoingPreview(it);
       const preText = it.text || (imgCount ? it.images.join('\n') : '');
       return h('div.chat-pending-item', { dataset: { attempt: it.id, failed: String(!!it.failed), warn: String(warn) } },
         h('details.chat-receipt-message', h('summary', summaryText), h('pre', preText)),
@@ -4374,11 +4387,6 @@ export class AgentChat {
       h('span.chat-queue-title', summaryText),
       headActs);
     const holdBar = reason ? h('div.chat-queue-hold', { role: 'status' }, reason) : null;
-    const imageFallback = (it) => (it?.images?.length > 1 ? `[${it.images.length} 张图片]` : it?.images?.length === 1 ? '[图片]' : '');
-    const previewOf = (it) => {
-      const p = typeof preview === 'function' ? preview(it?.text, 120) : String(it?.text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-      return p || imageFallback(it);
-    };
     const srcOf = (source) => (typeof sourceLabel === 'function' ? sourceLabel(source) : source || '');
     const rowModels = [
       ...pendingItems.map((it) => ({ kind: 'pending', it })),
@@ -4398,7 +4406,7 @@ export class AgentChat {
         if (src) badges.push(h('span.chat-queue-src', src));
         return h('div.chat-queue-row', { dataset: { id: it.id } },
           h('div.chat-queue-main',
-            h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
+            h('span.chat-queue-text', { title: it.text || chatImageSummary(it) }, outgoingPreview(it)),
             badges.length ? h('div.chat-queue-meta', ...badges) : null),
           h('div.chat-queue-row-acts',
             act.detached ? null : h('button.btn.sm.chat-queue-send-now', {
@@ -4417,7 +4425,7 @@ export class AgentChat {
         const whenLabel = typeof laterText === 'function' ? laterText(it.not_before) : '定时发送';
         return h('div.chat-queue-row.is-later', { dataset: { id: it.id } },
           h('div.chat-queue-main',
-            h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
+            h('span.chat-queue-text', { title: it.text || chatImageSummary(it) }, outgoingPreview(it)),
             h('div.chat-queue-meta', h('span.chat-queue-badge', whenLabel), ...(it.images?.length ? [h('span.chat-queue-badge', `附图 ${it.images.length} 张`)] : []), it.source ? h('span.chat-queue-src', srcOf(it.source)) : null)),
           h('div.chat-queue-row-acts',
             h('button.btn.sm.chat-queue-withdraw', {
@@ -4428,7 +4436,7 @@ export class AgentChat {
       }
       return h('div.chat-queue-row.is-unknown', { dataset: { id: it.id } },
         h('div.chat-queue-main',
-          h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
+          h('span.chat-queue-text', { title: it.text || chatImageSummary(it) }, outgoingPreview(it)),
           h('div.chat-queue-meta', h('span.chat-queue-badge.is-warn', it.native ? '接收结果未知' : '终端接收结果未知'), ...(it.images?.length ? [h('span.chat-queue-badge', `附图 ${it.images.length} 张`)] : []))),
         h('div.chat-queue-row-acts',
           typeof chatQueueActions?.openQueue === 'function' ? h('button.btn.sm.chat-queue-detail', {
