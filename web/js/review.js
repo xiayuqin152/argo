@@ -37,6 +37,9 @@ export async function openReview(ctx, fields) {
   try { msg = F.reviewMessage({ context: ctx, ...fields }); } catch (e) { toastError('', e, { kind: 'warn' }); return false; }
   if (ctx !== app.ui.ctx) bus.emit('want-context', ctx);
   if (ctx !== app.ui.ctx) return false;
+  // Checkpoint snapshots can be siblings. Comparing via their merge base
+  // would silently discard changes made in the first snapshot.
+  if (msg.mode === 'refs') msg.compareMode = 'direct';
   return showChanges({ review: msg, repo: msg.repo, run: msg.run, title: fields.taskBase ? '任务改动' : compareTitles[msg.mode] });
 }
 // a single-root context reviews that root; a task reviews all of its repos (repo omitted)
