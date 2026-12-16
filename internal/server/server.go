@@ -742,9 +742,11 @@ func FindRG() string { return rgdist.Find() }
 func (s *Server) Handler() http.Handler {
 	s.handlerOnce.Do(func() {
 		s.handler = s.build()
-		// The daemon installs the login snapshot and launch callbacks
-		// between construction and exposing the API.
-		s.launches.start()
+		// Only a daemon owns pending launches. The login snapshot and
+		// launch callbacks are installed before the API becomes available.
+		if s.launches != nil {
+			s.launches.start()
+		}
 	})
 	return s.handler
 }
