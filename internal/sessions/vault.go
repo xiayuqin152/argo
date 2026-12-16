@@ -25,8 +25,9 @@ type ScanStatus struct {
 }
 
 type scanCompletion struct {
-	done chan struct{}
-	err  error // read after done closes
+	done  chan struct{}
+	err   error // read after done closes
+	dirty bool  // pending changes this scan set out to publish
 }
 
 func (scan *scanCompletion) finish(err error) {
@@ -164,8 +165,8 @@ func (ix *Index) SnapshotGeneration() uint64 {
 func (ix *Index) beginVaultScan() {
 	ix.vaultMu.Lock()
 	defer ix.vaultMu.Unlock()
+	ix.vaultScan = &scanCompletion{done: make(chan struct{}), dirty: ix.vaultDirty}
 	ix.vaultDirty = false
-	ix.vaultScan = &scanCompletion{done: make(chan struct{})}
 	ix.vaultStatus.Scanning, ix.vaultStatus.Scanned, ix.vaultStatus.Total, ix.vaultStatus.Error = true, 0, 0, ""
 	ix.vaultStatus.SourceErrors = nil
 }
@@ -176,7 +177,9 @@ func (ix *Index) endVaultScan(err error) {
 	// the gap between an invalidated pass and its coalesced follow-up.
 	ix.vaultStatus.Scanning = ix.vaultRefresh != nil
 	if err != nil {
-		ix.vaultDirty = true
+		// Retry unpublished turns on the next read. A failed manual scan
+		// alone must not make every page read rescan a still-warm vault.
+		ix.vaultDirty = ix.vaultDirty || ix.vaultScan.dirty
 		ix.vaultStatus.Error = err.Error()
 	} else {
 		ix.vaultStatus.Updated = time.Now().UTC()

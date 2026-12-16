@@ -190,3 +190,17 @@ func TestNativeTurnDuringScanExpiresOnlyTheNextRead(t *testing.T) {
 		t.Fatal("coalesced invalidations expired more than one read")
 	}
 }
+
+func TestFailedVaultScanPreservesPendingInvalidation(t *testing.T) {
+	ix, _, _ := newIndex(t)
+	if err := ix.Warm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ix.InvalidateVault()
+	ix.beginVaultScan()
+	ix.endVaultScan(context.Canceled)
+	awaitVaultRefresh(t, ix.Refresh(t.Context(), false))
+	if ix.Refresh(t.Context(), false) != nil {
+		t.Fatal("a successful retry did not consume the pending invalidation")
+	}
+}
