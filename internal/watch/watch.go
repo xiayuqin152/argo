@@ -73,6 +73,8 @@ type Hub struct {
 	gitDirs     map[string]map[*root]bool      // watched git directory → roots
 	wt          map[string]*wtWatch            // worktree list watches by common directory
 	wtDirs      map[string]*wtWatch            // their watched directory → watch
+	fileDirs    map[string]*fileDir            // direct parents of WatchFiles targets
+	fileTimers  map[*fileWatch]*time.Timer     // pending or running WatchFiles callbacks
 	subs        map[*Sub]struct{}
 	recent      []*Sub // closed context subscriptions, most recently used first
 	sequence    uint64
@@ -156,6 +158,8 @@ func NewHub() *Hub {
 		gitDirs:     map[string]map[*root]bool{},
 		wt:          map[string]*wtWatch{},
 		wtDirs:      map[string]*wtWatch{},
+		fileDirs:    map[string]*fileDir{},
+		fileTimers:  map[*fileWatch]*time.Timer{},
 		subs:        map[*Sub]struct{}{},
 		ctx:         ctx,
 		cancel:      cancel,
@@ -420,6 +424,10 @@ func (h *Hub) Close() error {
 	for _, w := range h.wt {
 		h.stopTimerLocked(w.timer)
 	}
+	for _, timer := range h.fileTimers {
+		h.stopTimerLocked(timer)
+	}
+	h.fileDirs, h.fileTimers = nil, nil
 	h.dirs = map[string]map[*root]bool{}
 	h.dirChildren = map[string]map[string]struct{}{}
 	h.gitDirs = map[string]map[*root]bool{}
@@ -598,9 +606,9 @@ func (h *Hub) removeTreeLocked(dir string, owner *root, remove *[]string) {
 	}
 }
 
-// removeWatches removes unshared kernel watches outside h.mu. fsMu serializes
-// Add/Remove with own() so a delayed Remove can never drop a watch that a
-// concurrent Subscribe/own just re-added.
+// removeWatches releases unshared kernel watches and reattaches file readers
+// whose parent was replaced. Recheck ownership under fsMu so delayed cleanup
+// can't remove or invalidate a watch a concurrent subscription just installed.
 func (h *Hub) removeWatches(dirs []string) {
 	if len(dirs) == 0 {
 		return
@@ -612,6 +620,13 @@ func (h *Hub) removeWatches(dirs []string) {
 		if h.closed || h.fs == nil {
 			h.mu.Unlock()
 			return
+		}
+		if d := h.fileDirs[dir]; d != nil && d.info == nil {
+			if _, err := h.attachFileDirLocked(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Printf("watch: %v", err)
+			}
+			h.mu.Unlock()
+			continue
 		}
 		shouldRemove := !h.sharedLocked(dir) && h.wtDirs[dir] == nil
 		w := h.fs
@@ -676,12 +691,15 @@ func (h *Hub) own(git bool, dir string, r *root) bool {
 		h.mu.Unlock()
 		return false
 	}
-	if h.sharedLocked(dir) || h.wtDirs[dir] != nil {
+	// A file-only watch may have followed an unwatched ancestor's move.
+	// Verify its identity under fsMu before sharing it with a tree.
+	shared := h.sharedLocked(dir) || h.wtDirs[dir] != nil
+	if shared && h.fileDirs[dir] == nil {
 		h.attachOwnerLocked(git, dir, r)
 		h.mu.Unlock()
 		return true
 	}
-	if h.atLimitLocked() {
+	if !shared && h.atLimitLocked() {
 		h.truncateQuotaLocked(r, "目录监听数量已达上限")
 		h.mu.Unlock()
 		return false
@@ -695,6 +713,15 @@ func (h *Hub) own(git bool, dir string, r *root) bool {
 	if !eligible() || h.fs == nil {
 		h.mu.Unlock()
 		return false
+	}
+	if h.fileDirs[dir] != nil {
+		if _, err := h.attachFileDirLocked(dir); err != nil {
+			h.mu.Unlock()
+			if !errors.Is(err, os.ErrNotExist) {
+				h.failRoot(r, err)
+			}
+			return false
+		}
 	}
 	if h.sharedLocked(dir) || h.wtDirs[dir] != nil {
 		h.attachOwnerLocked(git, dir, r)
@@ -1068,6 +1095,14 @@ func (h *Hub) watchError(err error) {
 	overflow := errors.Is(err, fsnotify.ErrEventOverflow)
 	var remove []string
 	h.mu.Lock()
+	for dir, d := range h.fileDirs {
+		if overflow {
+			d.info = nil
+			remove = append(remove, dir)
+		} else {
+			h.invalidateFilesLocked(d)
+		}
+	}
 	for _, r := range h.roots {
 		if quota {
 			h.truncateQuotaLocked(r, err.Error())
@@ -1102,6 +1137,9 @@ func (h *Hub) handle(ev fsnotify.Event) {
 	var toRemove []string
 	var refreshGit []*root
 	h.mu.Lock()
+	if d := h.fileDirs[dir]; d != nil && d.info != nil && ev.Has(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) {
+		h.changedFilesLocked(d, ev.Name)
+	}
 	reattachWT := h.handleWorktreesLocked(ev, dir, base, &toRemove)
 	if owners := h.gitDirs[dir]; owners != nil {
 		for r := range owners {
@@ -1119,6 +1157,13 @@ func (h *Hub) handle(ev fsnotify.Event) {
 		}
 	}
 	if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
+		// Moving a subtree doesn't produce a self-rename for its descendants.
+		for path, d := range h.fileDirs {
+			if rest, ok := strings.CutPrefix(path, ev.Name); ok && (rest == "" || rest[0] == filepath.Separator) {
+				d.info = nil
+				toRemove = append(toRemove, path)
+			}
+		}
 		if gitOwners := h.gitDirs[ev.Name]; gitOwners != nil {
 			refreshGit = make([]*root, 0, len(gitOwners))
 			for r := range gitOwners {
