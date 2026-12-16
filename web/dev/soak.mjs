@@ -804,18 +804,29 @@ async function doTeardown() {
     try { process.kill(pids.ptyd, 'SIGTERM'); } catch { /* gone */ }
     for (let i = 0; i < 100 && fs.existsSync(`/proc/${pids.ptyd}`); i++) await sleep(100);
   }
-  await sleep(500);
-  const left = runProcesses();
-  for (const p of left) {
-    if (readProc(p.pid, 'environ')?.includes(`SOAK_MARK=${runId}\0`)) {
-      try { process.kill(p.pid, 'SIGKILL'); } catch { /* already gone */ }
+  // The shared core and its holder survive ptyd restarts. Only stop
+  // processes belonging to this isolated run, and give them time to exit.
+  const tagged = ({ pid }) => readProc(pid, 'environ')?.includes(`SOAK_MARK=${runId}\0`);
+  const stop = (processes, signal) => {
+    for (const p of processes) {
+      if (!tagged(p)) continue;
+      try { process.kill(p.pid, signal); }
+      catch (err) { if (err.code !== 'ESRCH') problem(`${signal} ${p.pid} 失败，${err.message}`); }
     }
+  };
+  const detached = runProcesses();
+  stop(detached, 'SIGTERM');
+  const deadline = now() + 3000;
+  while (detached.some(tagged) && now() < deadline) await sleep(100);
+  const forced = runProcesses();
+  if (forced.length) {
+    stop(forced, 'SIGKILL');
+    await sleep(500);
   }
-  await sleep(500);
   if (chrome) fs.rmSync(chrome.profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   const remaining = runProcesses();
-  fs.writeFileSync(path.join(cfg.out, 'cleanup.json'), JSON.stringify({ runId, base, pids, chromePid: chrome?.proc.pid, forced: left, remaining }, null, 2));
-  return remaining;
+  fs.writeFileSync(path.join(cfg.out, 'cleanup.json'), JSON.stringify({ runId, base, pids, chromePid: chrome?.proc.pid, detached, forced, remaining }, null, 2));
+  return { detached, forced, remaining };
 }
 
 const onSignal = async (sig) => {
@@ -826,7 +837,7 @@ const onSignal = async (sig) => {
 process.on('SIGINT', () => onSignal('SIGINT'));
 process.on('SIGTERM', () => onSignal('SIGTERM'));
 
-let leftover = [];
+let detached = [], forced = [], leftover = [];
 try {
   log(`配置：${JSON.stringify({ ...cfg, bin: undefined })}`);
   log(`私有目录 ${base}，端口 ${port}，标记 SOAK_MARK=${runId}`);
@@ -952,7 +963,7 @@ try {
   exitCode = 1;
   problem(`压测中断：${e.stack || e.message}`);
 } finally {
-  leftover = await teardown();
+  ({ detached, forced, remaining: leftover } = await teardown());
 }
 
 // ---------------------------------------------------------------- report
@@ -1016,7 +1027,7 @@ const summary = [
   '',
   groupsText,
   '',
-  `残留进程：${leftover.length ? `有 ${leftover.length} 个（已按 pid 清理）` : '无'}（核对方法：遍历 /proc/*/environ 查找 SOAK_MARK=${runId}）`,
+  `独立进程 ${detached.length} 个，强制结束 ${forced.length} 个，最终残留 ${leftover.length} 个。按本次压测的 SOAK_MARK 核对。`,
   '',
 ].join('\n');
 fs.writeFileSync(path.join(cfg.out, 'summary.md'), summary);
