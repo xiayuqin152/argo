@@ -1,8 +1,8 @@
 import { h, icon, bus, basename, debounce, morph, memoChildren } from './util.js';
-import { app, saveSettings } from './state.js';
+import { app, ctxUi, saveSettings, saveUi } from './state.js';
 import { activeHostID } from './host-client.js';
 import { apiFor } from './api.js';
-import { contextRoots } from './contexts.js';
+import { containingRoot, contextRoots, launchRoot } from './contexts.js';
 import { openFileView } from './file-view.js';
 import { openPathMenu } from './path-menu.js';
 import { fileApiErrorMessage } from './file-api-error.js';
@@ -17,7 +17,17 @@ export function setRightPanel(mode) {
 let el, rootSelect, search, list, hint, nameBtn, contentBtn;
 let root = '', scope = '', mode = 'name', selected = '', generation = 0, directoryEpoch = 0, paintSeq = 0, lastRootsKey = null, ctl = null, refreshNeeded = false, rootRefreshNeeded = false;
 const directories = new Map(), expanded = new Set(), loading = new Map();
-const inRoot = (p, r) => p === r || p.startsWith(r.endsWith('/') ? r : r + '/');
+function chooseRoot(path) {
+  root = path;
+  rootSelect.value = root;
+  rootSelect.title = root;
+  // File navigation must not change where the next terminal starts.
+  if (contextRoots(app.ws, app.ui.ctx).length > 1) {
+    const context = ctxUi(app.ui.ctx);
+    if (context.filesRoot !== path) { context.filesRoot = path; saveUi(); }
+  }
+  reset();
+}
 const file = (entry) => ({ ...entry, ws: app.wsId, ctx: app.ui.ctx, hostID: activeHostID() });
 
 export function initFileExplorer(node) {
@@ -25,7 +35,7 @@ export function initFileExplorer(node) {
   lastRootsKey = null;
   const searchIme = createImeGuard();
   const searchLater = debounce((seq) => { if (seq === generation) refreshFiles(); }, 200);
-  rootSelect = h('select.files-root', { 'aria-label': '文件搜索范围', onchange: () => { root = rootSelect.value; reset(); refreshFiles(); } });
+  rootSelect = h('select.files-root', { 'aria-label': '文件搜索范围', onchange: () => { chooseRoot(rootSelect.value); refreshFiles(); } });
   search = h('input.text.files-search', { type: 'search', placeholder: '查找文件…', 'aria-label': '查找工作区文件', spellcheck: 'false', oninput: () => {
     // Retire the old intent at input time; only launching its replacement waits.
     const seq = ++generation; ctl?.abort(); ctl = null; refreshNeeded = true; hint.textContent = '';
@@ -60,7 +70,12 @@ export function initFileExplorer(node) {
   bus.on('host', () => { root = ''; reset(); });
   bus.on('workspace', renderFiles); bus.on('context', renderFiles); bus.on('workspace-updated', renderFiles);
   bus.on('file-selected', (f) => {
-    if (f.ws !== app.wsId || selected === f.path) return;
+    if (f.ws !== app.wsId || f.hostID && f.hostID !== activeHostID() || f.ctx && f.ctx !== app.ui.ctx || selected === f.path) return;
+    const repository = containingRoot(contextRoots(app.ws, app.ui.ctx), f.path);
+    if (repository && repository !== root && !search.value.trim()) {
+      chooseRoot(repository);
+      if (rightPanel() === 'files') refreshFiles();
+    }
     selected = f.path;
     // A selection changes no directory entry. Keep the pressed row and its
     // scroll position: rebuilding the tree between two clicks could move a
@@ -74,17 +89,23 @@ export function initFileExplorer(node) {
     // the replacement host/workspace/context; callers without identity keep
     // the original current-scope behavior.
     if (path && ((file.hostID && file.hostID !== activeHostID()) || (file.ws && file.ws !== app.wsId) || (file.ctx && file.ctx !== app.ui.ctx))) return;
-    setRightPanel('files'); renderFiles(); if (!path) return;
-    const targetRoot = (contextRoots(app.ws, app.ui.ctx) || []).filter((r) => inRoot(path, r)).sort((a, b) => b.length - a.length)[0];
+    if (rightPanel() !== 'files') setRightPanel('files');
+    if (!path) return;
+    const targetRoot = containingRoot(contextRoots(app.ws, app.ui.ctx), path);
     if (!targetRoot) { hint.textContent = '请先切换到这个文件夹所在的仓库'; return; }
-    root = targetRoot; rootSelect.value = root; search.value = ''; reset();
+    search.value = ''; chooseRoot(targetRoot);
+    selected = path;
     const epoch = directoryEpoch;
     await readDirectory(root, scope, false, false);
     const parts = path.slice(root.length).split('/').filter(Boolean);
     let current = root;
     for (const part of parts) {
       if (epoch !== directoryEpoch) return;
-      current = current.replace(/\/$/, '') + '/' + part; expanded.add(current); await readDirectory(current, scope, false, false);
+      const child = current.replace(/\/$/, '') + '/' + part;
+      if (child === path && !directories.get(current)?.items.some(entry => entry.path === child && entry.dir)) break;
+      current = child;
+      expanded.add(current);
+      await readDirectory(current, scope, false, false);
     }
     if (epoch === directoryEpoch) { paintTree(); list.querySelector(`[data-path="${CSS.escape(path)}"]`)?.scrollIntoView({ block: 'nearest' }); }
   });
@@ -118,7 +139,8 @@ export function focusFileSearch(next = 'name') {
 export function renderFiles() {
   if (!el) return;
   const roots = contextRoots(app.ws, app.ui.ctx) || [];
-  if (!roots.includes(root)) root = roots[0] || '';
+  const context = app.ui.contexts?.[app.ui.ctx];
+  root = roots.length > 1 ? launchRoot(app.ws, app.ui.ctx, context?.filesRoot || context?.lastRoot) : roots[0] || '';
   const nextScope = `${activeHostID()}|${app.wsId}|${app.ui.ctx}|${root}`;
   // Navigation retires the previous scope even while another panel is shown.
   if (nextScope !== scope) reset();
@@ -131,7 +153,13 @@ export function renderFiles() {
   const rootsKey = roots.join('\0');
   if (rootsKey !== lastRootsKey) {
     lastRootsKey = rootsKey;
-    rootSelect.replaceChildren(...roots.map((r) => h('option', { value: r }, basename(r))));
+    const names = new Map();
+    for (const path of roots) names.set(basename(path), (names.get(basename(path)) || 0) + 1);
+    rootSelect.replaceChildren(...roots.map(path => {
+      const name = basename(path);
+      const label = names.get(name) > 1 ? app.ws.roots.find(r => r.path === path)?.name || path : name;
+      return h('option', { value: path, title: path }, label);
+    }));
   }
   if (rootSelect.value !== root) rootSelect.value = root;
   if (rootSelect.title !== root) rootSelect.title = root;

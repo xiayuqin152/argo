@@ -22,6 +22,13 @@ export function parseKey(key) {
 export const kindOf = (r) => r.kind || (r.worktree ? 'worktree' : 'repo');
 const within = (p, root) => p === root || p.startsWith(root.endsWith('/') ? root : root + '/');
 
+// Contexts may include both a project directory and a checkout under it.
+export function containingRoot(roots, path) {
+  let best = '';
+  for (const root of roots) if (root.length > best.length && within(path, root)) best = root;
+  return best;
+}
+
 const TRUNK_KINDS = new Set(['main', 'repo', 'folder']);
 export function contextRoots(ws, key) {
   const k = parseKey(key);

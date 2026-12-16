@@ -13,10 +13,10 @@ function extractMethod(name, endMarker) {
   return source.slice(start, end);
 }
 
-test('BUG-06: superseded FilePane.load() after save() does not poison markdownEtag', async () => {
+test('BUG-06: superseded FilePane.load() after save() does not poison textEtag', async () => {
   let resolveFetch;
   const fetchPromise = new Promise((r) => { resolveFetch = r; });
-  const loadSrc = extractMethod('  async load(', '\n  // probe identifies');
+  const loadSrc = extractMethod('  readText(', '\n  // probe identifies');
   const ctx = vm.createContext({
     AbortController,
     URL: { revokeObjectURL() {} },
@@ -29,15 +29,15 @@ test('BUG-06: superseded FilePane.load() after save() does not poison markdownEt
     'const { TextEditModel, applySourceInput } = __model;',
   );
   ctx.__model = { TextEditModel, applySourceInput };
-  const { load } = vm.runInContext(`(class { ${patchedLoad} }).prototype`, ctx);
+  const { load, readText } = vm.runInContext(`(class { ${patchedLoad} }).prototype`, ctx);
 
   const pane = {
     file: { hostID: 'h1', ws: 'w1', path: '/repo/doc.md' },
-    markdown: true,
-    readonlyMarkdown: false,
+    readText, markdown: true,
+    readonlyText: false,
     disposed: false,
     diskGeneration: 1,
-    markdownEtag: 'etag-v1',
+    textEtag: 'etag-v1',
     statusEl: { textContent: '' },
     body: { scrollTop: 0, firstChild: null, replaceChildren() {} },
     edit: new TextEditModel({ text: 'v1', revision: 'r1' }),
@@ -48,19 +48,19 @@ test('BUG-06: superseded FilePane.load() after save() does not poison markdownEt
   };
 
   const loading = load.call(pane);
-  // Simulate save() clearing markdownEtag and bumping diskGeneration while load() is in flight.
-  pane.markdownEtag = '';
+  // Simulate save() clearing textEtag and bumping diskGeneration while load() is in flight.
+  pane.textEtag = '';
   pane.diskGeneration = 2;
 
   resolveFetch({ notModified: false, etag: 'etag-stale', data: { text: 'v1', revision: 'r1' } });
   const ok = await loading;
   assert.equal(ok, false);
-  assert.equal(pane.markdownEtag, '', 'stale load() must not overwrite markdownEtag after diskGeneration bumped');
+  assert.equal(pane.textEtag, '', 'stale load() must not overwrite textEtag after diskGeneration bumped');
   assert.equal(pane.renders || 0, 0);
 });
 
 test('BUG-06: FilePane.load() preserves active dirty editor on same/conflict snapshots and re-renders only on reload', async () => {
-  const loadSrc = extractMethod('  async load(', '\n  // probe identifies');
+  const loadSrc = extractMethod('  readText(', '\n  // probe identifies');
   const patchedLoad = loadSrc.replace(
     "const { TextEditModel, applySourceInput } = await import('./text-edit-model.js');",
     'const { TextEditModel, applySourceInput } = __model;',
@@ -73,7 +73,7 @@ test('BUG-06: FilePane.load() preserves active dirty editor on same/conflict sna
     h: () => ({}),
     __model: { TextEditModel, applySourceInput },
   });
-  const { load } = vm.runInContext(`(class { ${patchedLoad} }).prototype`, ctx);
+  const { load, readText } = vm.runInContext(`(class { ${patchedLoad} }).prototype`, ctx);
 
   const editorNode = { tag: 'textarea' };
   const edit = new TextEditModel({ text: 'hello', revision: 'r1' });
@@ -81,11 +81,11 @@ test('BUG-06: FilePane.load() preserves active dirty editor on same/conflict sna
 
   const pane = {
     file: { hostID: 'h1', ws: 'w1', path: '/repo/doc.md' },
-    markdown: true,
-    readonlyMarkdown: false,
+    readText, markdown: true,
+    readonlyText: false,
     disposed: false,
     diskGeneration: 0,
-    markdownEtag: '',
+    textEtag: '',
     statusEl: { textContent: '' },
     body: { scrollTop: 0, firstChild: editorNode, replaceChildren() {} },
     sourceInput: editorNode,
@@ -101,7 +101,7 @@ test('BUG-06: FilePane.load() preserves active dirty editor on same/conflict sna
   // Unchanged disk snapshot ('same') must NOT call render() or destroy editorNode.
   nextResponse = { notModified: false, etag: 'etag-1', data: { text: 'hello', revision: 'r1' } };
   assert.equal(await load.call(pane), true);
-  assert.equal(pane.markdownEtag, 'etag-1');
+  assert.equal(pane.textEtag, 'etag-1');
   assert.equal(pane.renders, 0, 'unchanged snapshot preserves active dirty editor');
   assert.equal(pane.uiUpdates, 1);
   assert.equal(pane.sourceInput, editorNode);
@@ -109,7 +109,7 @@ test('BUG-06: FilePane.load() preserves active dirty editor on same/conflict sna
   // Conflicting disk snapshot ('conflict') must preserve editorNode and update conflict UI.
   nextResponse = { notModified: false, etag: 'etag-2', data: { text: 'disk changed', revision: 'r2' } };
   assert.equal(await load.call(pane), true);
-  assert.equal(pane.markdownEtag, 'etag-2');
+  assert.equal(pane.textEtag, 'etag-2');
   assert.equal(pane.renders, 0, 'conflict snapshot preserves active dirty editor and cursor');
   assert.equal(pane.uiUpdates, 2);
   assert.equal(pane.edit.remote.revision, 'r2');

@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { contextRoots } from '../../../js/contexts.js';
+import { containingRoot, contextRoots, launchRoot } from '../../../js/contexts.js';
 import { TextEditModel, applySourceInput } from '../../../js/text-edit-model.js';
 
 const sourceRoot = process.env.ARGO_FILE_BROWSER_SOURCE_ROOT || fileURLToPath(new URL('../../../js/', import.meta.url));
@@ -105,7 +105,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
   const timers = new Map(), intervals = new Map(), reads = [], opened = [], toasts = [], panes = [], types = new Map();
   const urls = [], revoked = [], recent = [], events = [], menus = [];
   const workspaces = [{ id: 'ws-a', roots: [{ path: '/fixture/repo-a' }] }, { id: 'ws-b', roots: [{ path: '/fixture/repo-b' }] }];
-  const app = { wsId: 'ws-a', ui: { ctx: 'root:/fixture/repo-a' }, settings: { rightPanel: 'files' }, workspaces };
+  const app = { wsId: 'ws-a', ui: { ctx: 'root:/fixture/repo-a', contexts: {} }, settings: { rightPanel: 'files' }, workspaces };
   Object.defineProperty(app, 'ws', { get: () => app.workspaces.find(w => w.id === app.wsId) });
   const request = (kind, args) => {
     const d = deferred(), read = { kind, hostID, ...args, ...d };
@@ -161,7 +161,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     allPanes: () => panes, revealPane: noop, notePaneFocus: noop, closePane: noop,
   };
   const stubs = {
-    'state.js': { app, saveSettings: noop },
+    'state.js': { app, ctxUi: key => app.ui.contexts[key] ||= {}, saveSettings: noop, saveUi: noop },
     'host-client.js': { activeHostID: () => hostID, clientFor },
     'api.js': { apiFor }, 'terminals.js': terminal,
     'path-menu.js': { openPathMenu: (...args) => menus.push(args), downloadFile: noop }, 'caps.js': { hasCap: () => false, CAP: { editor: 'editor' } },
@@ -181,7 +181,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     'agentstate.js': { uiStatus: noop, maxAttention: noop, topAgent: noop, freshSince: noop, isUnread: noop, isNeedsYou: noop },
     'skills-model.js': { skillHex: noop },
   };
-  Object.assign(context, ...Object.values(stubs), { contextRoots });
+  Object.assign(context, ...Object.values(stubs), { containingRoot, contextRoots, launchRoot });
   const strip = source => source.replace(/^import .*;\n/gm, '').replace(/^export \{[^}]+\} from .*;\n/gm, '').replace(/^export /gm, '');
   const evaluate = async (name, exports) => {
     const source = (await fs.readFile(path.join(sourceRoot, name), 'utf8')).replace("import('./text-edit-model.js')", 'loadTextEditModel()');
