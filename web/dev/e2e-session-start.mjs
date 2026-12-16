@@ -401,8 +401,8 @@ try {
   await ev(`(async () => {
     const { CAP, hasCap, setCaps, boot } = await import('/js/caps.js');
     const caps = (boot.capabilities || []).filter(hasCap);
-    const f = window.gitFixture = { get:window.fetch, caps, setCaps, calls:[], fail:true, old:() => setCaps(caps.filter(c=>c!==CAP.reviewPatch && c!==CAP.editor)) };
-    setCaps([...caps.filter(c=>c!==CAP.editor), CAP.reviewPatch]);
+    const f = window.gitFixture = { get:window.fetch, caps, setCaps, calls:[], fail:true, old:false };
+    setCaps(caps.filter(c=>c!==CAP.editor));
     window.fetch = async (input, options) => {
       const url = new URL(input.url || input, location.href);
       if (url.pathname.includes('/api/vscode/')) f.calls.push({route:'vscode'});
@@ -422,6 +422,7 @@ try {
         return Response.json({compare:{kind:q.kind,inferred:'snapshot'},files,totals:files.length===1 ? {added:1,removed:0} : {added:5,removed:2}});
       }
       if (route === 'patch') {
+        if (f.old) return new Response('404 page not found', {status:404});
         if (q.path==='cmd/check.go' && f.fail) { f.fail=false; return Response.json({error:'无法读取这个文件的差异'}, {status:500}); }
         if (q.path==='src/client.js') await new Promise(resolve => {f.release=resolve});
         return Response.json({patch:'@@ -9,2 +9,3 @@  '+q.path+'\\n func main() {\\n-  restore()\\n+  go restore()\\n+  watch(root)\\n'});
@@ -452,7 +453,7 @@ try {
   await ev(`gitFixture.release(); 0`);
   await sleep(50);
   ok(await ev(`!document.querySelector('.change-code') && gitFixture.calls.some(q=>q.route==='files' && q.repo==='/work/client' && q.kind==='worktree' && !q.run)`), '迟到的上一仓库结果不能覆盖当前范围');
-  await ev(`gitFixture.old(); document.querySelector('.change-modes [data-kind=agent]').click(); 0`);
+  await ev(`gitFixture.old=true; document.querySelector('.change-modes [data-kind=agent]').click(); 0`);
   await until(`document.querySelector('.change-detail').innerText.includes('升级 Argo 服务端')`, '旧服务器仍可列出文件和打开原文');
   ok(await ev(`!gitFixture.calls.some(q=>q.route==='vscode') && !!document.querySelector('.change-file-head button')`), '打开 Git 改动不启动嵌入式 IDE');
   await ev(`document.querySelector('.change-dialog .dlg-close').click(); window.fetch=gitFixture.get; gitFixture.setCaps(gitFixture.caps); delete window.gitFixture; 0`);

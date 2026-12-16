@@ -239,7 +239,7 @@ test('2. Multi-phase turn keeps EVERY non-empty assistant prose visible in order
   assert.equal(procs.length, 3, 'each contiguous activity run gets its own chronological .chat-process');
   assert.deepEqual(
     turnBody.children.map((el) => el.dataset.id),
-    ['process:th1', 'm1', 'process:th2', 'm2', 'process:th3', 'm3'],
+    ['process:th1', 'm1', 'process:th2', 'm2', 'process:th3', 'm3', 'turn-changes:turn:th1'],
     'all prose messages stay directly in .chat-turn-body in original chronological order',
   );
   assert.equal(turnBody.querySelector('.chat-process .chat-message'), null, 'assistant prose never folds inside .chat-process');

@@ -11,7 +11,6 @@
 import { bus } from './util.js';
 
 export const CAP = {
-  reviewPatch: 'review.patch',    // file-at-a-time Git diffs, including standalone servers
   editor: 'editor',              // server has a local VS Code editor (not D39 local Mac)
   desktopRouter: 'desktop.router', // this daemon is the Mac app's local serve: GET /api/hosts and /api/hosts/{id}/…
 };

@@ -2,7 +2,6 @@ import { asset, basename, bus, ensureStylesheet, h, icon, joinPath } from './uti
 import { activeHostID } from './host-client.js';
 import { app } from './state.js';
 import { apiFor } from './api.js';
-import { hasCap, CAP } from './caps.js';
 import { modal } from './ui.js';
 import { openLocalPath } from './file-links.js';
 import { changeLines } from './change-lines.js';
@@ -307,10 +306,6 @@ class GitChanges extends ChangeView {
   }
   async loadPatch(file, body, render) {
     if (file.binary) { render([file]); return; }
-    if (!hasCap(CAP.reviewPatch)) {
-      body.append(status('此主机还不支持逐文件差异。升级 Argo 服务端后即可查看。'));
-      return;
-    }
     const read = this.fileRead = new AbortController();
     body.append(status('正在读取差异…'));
     try {
@@ -319,7 +314,10 @@ class GitChanges extends ChangeView {
       render([{ ...data, message: '没有文本差异，文件名或权限可能已改变。' }]);
     } catch (error) {
       if (read.signal.aborted || !this.current()) return;
-      body.replaceChildren(status(error.message, () => this.select(file)));
+      // A separately updated remote host may predate the patch route.
+      // Missing routes have no API error body. Preserve real file errors.
+      if (error.status === 404 && !error.body) body.replaceChildren(status('此主机还不支持逐文件差异。升级 Argo 服务端后即可查看。'));
+      else body.replaceChildren(status(error.message, () => this.select(file)));
     }
   }
 }

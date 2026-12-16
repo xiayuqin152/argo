@@ -132,7 +132,7 @@ async function createHarness(hidden, { search = false, mac = true, scrollback = 
   };
   const routing = new vm.SourceTextModule(`
     const {panes, spaces, tab, document} = globalThis.routing;
-    const floating = null, cur = () => 'ctx', T = () => ({active: tab.id, tabs: [tab]});
+    const pendingNewTab = null, floating = null, cur = () => 'ctx', T = () => ({active: tab.id, tabs: [tab]});
     const activeTab = () => tab, zoomKey = () => null, isFloating = () => false;
     const tabOf = () => tab, saveUiNow = () => {}, renderTabs = () => {};
     const $$ = (selector, root) => root.querySelectorAll(selector), bus = {emit() {}};

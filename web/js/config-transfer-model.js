@@ -30,6 +30,7 @@ export const PAGE_SETTINGS = Object.freeze({
   termFoldEdits: { label: '折叠终端代码改动', ok: (v) => typeof v === 'boolean' },
   chatWidth: { label: '会话行宽', ok: v => CHAT_WIDTHS.some(([w]) => v === w) },
   chatTextSize: { label: '会话字号', ok: v => CHAT_SIZES.some(([s]) => v === s) },
+  chatContinuous: { label: '连续阅读', ok: v => typeof v === 'boolean' },
   chatFoldPrompts: { label: '折叠长提问', ok: v => typeof v === 'boolean' },
   termMinContrast: { label: '自动提亮看不清的文字', ok: (v) => typeof v === 'boolean' },
   workingEnterMode: { label: '工作中按回车', ok: (v) => v === 'cli' || v === 'queue' },

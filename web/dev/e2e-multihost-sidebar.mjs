@@ -213,7 +213,11 @@ try {
   ok(await clickWs(page, REMOTE_ID, rshared.workspace.id), 'a cached remote workspace can be opened while the remote is down');
   await wait(() => ev(page, `__loom.activeHostID() === ${J(REMOTE_ID)} && __loom.app.wsId === ${J(rshared.workspace.id)}`), 'cached remote workspace focused');
   await sleep(800);
-  ok(!rec.slice(fallbackMark).some((r) => !r.url.includes(REMOTE_ID) && /\/api\/(terminals|workspaces\/|agents)/.test(new URL(r.url).pathname) && new URL(r.url).pathname !== '/api/workspaces'), 'while the remote is the focused host and down, no terminal or agent request went to the local daemon in its place');
+  const misplaced = rec.slice(fallbackMark).filter(r => !r.url.includes(REMOTE_ID) &&
+    /\/api\/(terminals|workspaces\/|agents)/.test(new URL(r.url).pathname))
+    .map(r => `${r.method} ${new URL(r.url).pathname}`);
+  ok(misplaced.length === 0, 'while the remote is the focused host and down, no terminal or agent request went to the local daemon in its place' +
+    (misplaced.length ? ' ' + misplaced.join(', ') : ''));
   // the dialog refuses a host that is down
   await openDialog();
   ok(await ev(page, `document.querySelector('#np-host').value === ${J(REMOTE_ID)} && document.querySelector('.path-field button').disabled === true`), 'a host that is down stays selected, with browsing disabled');
@@ -461,7 +465,8 @@ try {
   await setEgress(false);
   await ev(sp, `__loom.term.paneOf(${J(beta.terminal.id)}).focus(); __loom.term.refitAll(); true`);
   await ev(sp, `__loom.term.paneOf(${J(beta.terminal.id)}).term.input('echo ${LINK_URL}\\r', true)`);
-  await wait(async () => (await bufferText(sp, beta.terminal.id)).includes(LINK_URL), 'the dev machine terminal shows a loopback link with a path');
+  // The command echo can arrive a frame before the line we actually click.
+  await wait(() => linkPoint(LINK_URL, 1), 'the dev machine terminal displays the echoed link');
   const linkOpenBefore = await ev(sp, `window.__posts.filter((m) => m.type === 'browser' && m.op === 'open').length`);
   await clickPoint(await linkPoint(LINK_URL, 1), 2); // Ctrl+click: Argo on Linux
   await wait(() => ev(sp, `document.querySelector('.dialog h2')?.textContent === 'Argo 浏览器打不开这个端口'`), 'egress off: the terminal link explains the boundary');
