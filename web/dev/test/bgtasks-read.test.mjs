@@ -160,7 +160,7 @@ test('workspace sequence discards an older same-host read after a fresh list, in
   assert.equal(bg.bgTasks(app.wsId).length, 0);
 });
 
-test('visibility and collapsed polling stay intact, and unchanged keepFull capacity repaints reminders', async (t) => {
+test('visibility and background polling stay intact, and unchanged keepFull capacity repaints reminders', async (t) => {
   reset();
   const value = data('first', { capacity: { rows: [{ keepFull: true, free: 2 }] } });
   const fetch = t.mock.method(globalThis, 'fetch', async () => answer(value));
@@ -169,7 +169,7 @@ test('visibility and collapsed polling stay intact, and unchanged keepFull capac
   assert.equal(bg.intervals.length, 1); assert.equal(bg.intervals[0].ms, 10000);
   await bg.intervals[0].fn(); assert.equal(fetch.mock.callCount(), 0);
   bg.document.hidden = false; bg.visible(); await flush();
-  assert.equal(bg.bgTasksOpen(app.wsId), false); assert.equal(fetch.mock.callCount(), 1, 'collapsed group still polls');
+  assert.equal(fetch.mock.callCount(), 1, 'visible workspaces still poll');
   fetch.mock.mockImplementation(async () => answer(null, '"v1"', 304));
   await bg.intervals[0].fn();
   assert.equal(bg.events.filter((x) => x === 'bgtasks').length, 2, 'unchanged capacity still drives timed reminders');

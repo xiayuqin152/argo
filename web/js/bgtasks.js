@@ -7,8 +7,6 @@ import { addPane, revealPane, allPanes } from './terminals.js';
 import { toast, toastError } from './ui.js';
 
 const REFRESH_MS = 10000;
-// Expanded rows are local to the view. Never write run IDs to settings.
-const expanded = new Set();
 
 // One in-memory representation, scoped to the bound host and the complete
 // tasks query (currently only ws). Switching scope discards its validator too.
@@ -20,11 +18,6 @@ export const bgTasks = (wsId) => (matches(wsId) ? current.data.tasks : []);
 // FT89-01: the machine-wide task limits that came with the list.
 export const bgCapacity = () => matches(app.wsId) ? current.data.capacity || null : null;
 export const bgTasksMore = (wsId) => (matches(wsId) ? Number(current.data.more) || 0 : 0);
-export const bgTasksOpen = (key) => expanded.has(key);
-export function toggleBgTasks(key) {
-  if (expanded.has(key)) expanded.delete(key); else expanded.add(key);
-  bus.emit('bgtasks');
-}
 
 async function refresh() {
   const ws = app.wsId;
@@ -65,8 +58,8 @@ export function openBgTask(id) {
 }
 
 export function initBgTasks() {
-  bus.on('workspace', () => { ++seq; expanded.clear(); current = null; refresh(); });
-  bus.on('host', () => { ++seq; expanded.clear(); current = null; });
+  bus.on('workspace', () => { ++seq; current = null; refresh(); });
+  bus.on('host', () => { ++seq; current = null; });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   setInterval(refresh, REFRESH_MS);
   refresh();

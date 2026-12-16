@@ -18,7 +18,7 @@ const DISPLAY = new Set(['.us-big', '.hm-kpi-value', '.hm-kpi.unsupported .hm-kp
 
 test('type scale for chrome, standard titles, sessions and page headings', () => {
   const tokens = Object.fromEntries([...app.matchAll(/(--fs-[a-z]+):\s*([\d.]+px)/g)].map((m) => [m[1], m[2]]));
-  assert.deepEqual(tokens, { '--fs-xs': '10px', '--fs-sm': '11px', '--fs-md': '12px', '--fs-lg': '13px', '--fs-xl': '14px', '--fs-reading': '15px', '--fs-brand': '19px', '--fs-title': '20px' });
+  assert.deepEqual(tokens, { '--fs-xs': '10px', '--fs-sm': '11px', '--fs-md': '12px', '--fs-lg': '13px', '--fs-xl': '14px', '--fs-reading': '15px', '--fs-brand': '16px', '--fs-title': '20px' });
 });
 
 // 14 px for page and dialog titles; the page body stays at 13 px.

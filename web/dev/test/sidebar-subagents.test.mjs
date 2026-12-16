@@ -29,7 +29,6 @@ import { createDOM } from './support/overlay-dom.mjs';
 
 const {
   projectSubagents, subagentStableKey, subagentAgeSig,
-  MAX_VISIBLE_SUBAGENTS, MAX_EXPANDED_DONE,
 } = subagents;
 const {
   agentRows, agentBusy, agentDisplayStatus, agentDisplayText,
@@ -79,10 +78,9 @@ test('projectSubagents: active workflows appear first with their subagents, then
       ],
     },
   };
-  const view = projectSubagents(row, { now });
+  const view = projectSubagents(row, { now, limit: 4 });
   assert.ok(view);
   assert.equal(view.mode, 'active');
-  assert.equal(view.summary, null);
   assert.equal(view.workflowCount, 1);
   assert.equal(view.activeCount, 3);
   assert.equal(view.hiddenCount, 0);
@@ -98,8 +96,7 @@ test('projectSubagents: active workflows appear first with their subagents, then
   assert.equal(view.items[3].meta, '2m');
 });
 
-test('projectSubagents: caps visible active subagents at MAX_VISIBLE_SUBAGENTS=5 with one overflow item', () => {
-  assert.equal(MAX_VISIBLE_SUBAGENTS, 5);
+test('projectSubagents: caps the whole team at three rows and reserves room for waiting members', () => {
   const members = Array.from({ length: 12 }, (_, i) => ({
     id: `sub-${i}`, name: `worker-${i}`, status: 'active', started: ago((i + 1) * 60e3), ended: ZERO,
   }));
@@ -110,11 +107,14 @@ test('projectSubagents: caps visible active subagents at MAX_VISIBLE_SUBAGENTS=5
   const view = projectSubagents({ terminalId: 't1', members }, { now });
   assert.equal(view.mode, 'active');
   assert.equal(view.activeCount, 12);
-  assert.equal(view.hiddenCount, 7);
-  assert.equal(view.items.length, 6);
-  assert.deepEqual(view.items.slice(0, 5).map((x) => x.label), ['worker-0', 'worker-1', 'worker-2', 'worker-3', 'worker-4']);
-  assert.equal(view.items[5].kind, 'overflow');
-  assert.equal(view.items[5].label, '+7 更多运行中');
+  assert.equal(view.hiddenCount, 9);
+  assert.deepEqual(view.items.map(x => x.label), ['worker-0', 'worker-1', 'worker-2']);
+  members[11].status = 'waiting';
+  const clipped = projectSubagents({ terminalId: 't1', members }, { now, limit: 2 });
+  assert.deepEqual(clipped.items.map(x => x.label), ['worker-0', 'worker-11']);
+  assert.deepEqual(projectSubagents({ members }, { limit: 0 }).items, []);
+  const workflows = Array.from({ length: 8 }, (_, i) => ({ id: 'w' + i, name: 'wf' + i, status: 'running' }));
+  assert.deepEqual(projectSubagents({ members, workflows }).items.map(x => x.label), ['wf7', 'wf6', 'worker-11']);
 });
 
 test('projectSubagents: supports depth indentation fallback and protects against cyclic parentId', () => {
@@ -129,7 +129,6 @@ test('projectSubagents: supports depth indentation fallback and protects against
 });
 
 test('projectSubagents: hides completed-only subagents and workflows (returns null when 0 active)', () => {
-  assert.equal(MAX_EXPANDED_DONE, 8);
   const doneMembers = Array.from({ length: 11 }, (_, i) => ({
     id: `done-${i}`,
     name: `task-${i}`,
@@ -137,14 +136,13 @@ test('projectSubagents: hides completed-only subagents and workflows (returns nu
     started: ago((20 - i) * 60e3),
     ended: ago((15 - i) * 60e3),
   }));
-  assert.equal(projectSubagents({ terminalId: 't-done', members: doneMembers }, { now, expanded: false }), null);
-  assert.equal(projectSubagents({ terminalId: 't-done', members: doneMembers }, { now, expanded: true }), null);
+  assert.equal(projectSubagents({ terminalId: 't-done', members: doneMembers }, { now }), null);
 
   assert.equal(projectSubagents({
     terminalId: 't-wf',
     workflows: [{ id: 'wf-done', name: 'release', status: 'completed', phases: ['A', 'B'], phase: 2, agents: 4, done: 4, started: ago(10 * 60e3) }],
     members: [],
-  }, { now, expanded: false }), null);
+  }, { now }), null);
 
   assert.equal(projectSubagents({
     terminalId: 't-wf-multi',
@@ -153,7 +151,7 @@ test('projectSubagents: hides completed-only subagents and workflows (returns nu
       { id: 'wf-b', name: 'b', status: 'completed', agents: 2, done: 2, failed: 0, started: ago(10 * 60e3) },
     ],
     members: [],
-  }, { now, expanded: false }), null);
+  }, { now }), null);
 
   assert.equal(projectSubagents({
     terminalId: 't-clean',
@@ -161,7 +159,7 @@ test('projectSubagents: hides completed-only subagents and workflows (returns nu
       { id: 'c1', name: 'one', status: 'complete', ended: ago(60e3) },
       { id: 'c2', name: 'two', status: 'complete', ended: ago(30e3) },
     ],
-  }, { now, expanded: false }), null);
+  }, { now }), null);
 });
 
 // ---------- 2. manual-agents & sidebar-model integration ----------
@@ -242,7 +240,7 @@ test('sidebarGroupItem and subagentStableKey stay stable across updated ticks an
   assert.equal(JSON.stringify(sidebarGroupItem(r1)), JSON.stringify(sidebarGroupItem(r2)), 'unstable m.updated must not invalidate W8 cache');
   assert.notEqual(JSON.stringify(sidebarGroupItem(r1)), JSON.stringify(sidebarGroupItem(r3)), 'status change must invalidate W8 cache');
   assert.equal(subagentStableKey([], [{ id: 'task:x', status: 'active', task: { id: 'x' } }]), '');
-  assert.equal(subagentAgeSig({ run: 'plain', agent: { workflows: [], members: [] } }, false, now), null);
+  assert.equal(subagentAgeSig({ run: 'plain', agent: { workflows: [], members: [] } }, now), null);
 });
 
 // ---------- 3. Sidebar DOM rendering, W8 caching, click & keyboard ----------
@@ -311,7 +309,7 @@ function sidebarFixture({ managed = [], terminals = [] } = {}) {
     focusPaths: (w) => w.roots.map((r) => r.path), opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
     hasDetails, detailsText, workspaceStatusMark: noop,
     planOf: noop, continueChip: noop, scheduledText: noop,
-    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], bgTasksOpen: () => false, ...taskModel, awayTip: noop, shortcutOf: () => '',
+    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], ...taskModel, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => terminals }),
     openFocusPicker: noop, toastError: (msg, e) => { throw new Error(`${msg} ${e}`); },
@@ -406,17 +404,17 @@ test('sidebar renders independently cached sublists, background icon on unmanage
   assert.ok(uSublist);
   assert.equal(uSublist.querySelectorAll('.subagent-row').length, 1);
 
-  // 4. Managed active workflow + 6 subagents -> workflow header + 5 subagent rows + 1 overflow row (all passive non-button divs)
+  // 4. Managed active workflow + 6 subagents -> workflow header + 2 subagent rows (all passive non-button divs)
   const leadSublist = p.sublist('t-lead');
   assert.ok(leadSublist);
   assert.equal(leadSublist.querySelectorAll('button').length, 0, 'subagent/workflow rows are passive display rows, not clickable buttons');
   const leadItems = leadSublist.querySelectorAll('.subagent-row');
-  assert.equal(leadItems.length, 7);
+  assert.equal(leadItems.length, 3);
   assert.equal(leadItems[0].dataset.subKind, 'workflow');
   assert.equal(leadItems[1].dataset.subKind, 'subagent');
   assert.equal(leadItems[1].dataset.memberId, 'm1');
-  assert.equal(leadItems[6].dataset.subKind, 'overflow');
-  assert.equal(leadItems[6].textContent, '+1 更多运行中');
+  assert.equal(leadRow.querySelector('.agent-team-count').textContent, '7');
+  assert.equal(leadItems[2].querySelector('.task-total'), null);
 
   // 5. W8 caching: updating sibling session does NOT reallocate unrelated sublist DOM!
   const beforeLeadSublist = p.sublist('t-lead');
@@ -438,7 +436,7 @@ test('sidebar renders independently cached sublists, background icon on unmanage
   p.app.agentsByWs.get('w0')[0].title = 'Managed Lead';
   p.render();
 
-  // 6. Clicking any subagent/workflow/overflow row behaves identically to clicking its parent Agent row (jumps to parent terminal, never opens a subagent detail view)
+  // 6. Clicking any subagent/workflow row behaves identically to clicking its parent Agent row (jumps to parent terminal, never opens a subagent detail view)
   const plainCalls = () => p.calls.map((c) => [...c]);
   p.events.length = 0; p.calls.length = 0;
   p.sublist('t-lead').querySelector('[data-member-id="m1"]').click();

@@ -137,7 +137,7 @@ try {
     if (await ev(`__loom.app.wsId !== ${JSON.stringify(ws.id)}`)) await ev(`__loom.switchWorkspace(${JSON.stringify(ws.id)})`);
     await until(`__loom.app.wsId === ${JSON.stringify(ws.id)}`, '切到测试工作区');
   };
-  const taskRows = `[...document.querySelectorAll('.t-row.session-task:not(.task-more)')]`;
+  const taskRows = `[...document.querySelectorAll('.t-row.session-task')]`;
   const taskRow = id => `document.querySelector('.session-task[data-id="task:${id}"]')`;
   const historyEntry = id => `document.querySelector('.history-entry[data-execution="${id}"]')`;
   const openHistory = () => ev(`document.querySelector('.sb-nav-item[title="后台任务"]').click()`);

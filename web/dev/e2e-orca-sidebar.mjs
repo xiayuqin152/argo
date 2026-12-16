@@ -399,6 +399,14 @@ try {
   const readTitle = await wsTitleStyle(`.ws-row[data-id="ws:${twin.id}"]`);
   ok(unreadTitle.unread && unreadTitle.weight === '600' && unreadTitle.lh === '22px' && unreadTitle.color === 'rgb(250, 250, 250)', `有未读 Agent 的工作区标题：600、行高 22px、foreground 不透明（${JSON.stringify(unreadTitle)}）`);
   ok(!readTitle.unread && readTitle.weight === '500' && readTitle.lh === '22px' && readTitle.color !== unreadTitle.color, `已读工作区标题：500、行高 22px、与未读有区分（${JSON.stringify(readTitle)}）`);
+  ok(await ev(`(() => {
+    const unread = document.querySelector('.agent-row.is-unread-done .st.unread-done');
+    const label = document.querySelector('.agent-row.is-unread-done .agent-trailing[data-tone=unseen]');
+    const read = document.querySelector('.agent-row > .st.seen');
+    const color = el => el && getComputedStyle(el).color;
+    return unread && label && color(unread) === color(label) && color(unread) !== color(read) &&
+      color(unread) !== getComputedStyle(document.querySelector('.sb-title')).color;
+  })()`), '未读圆点与未看文字同色，区别于已读和次要文字');
   const pinnedOrder = await sidebarAgentOrder();
   await ev(`__loom.app.settings.sidebarFollowOnPress=false; __loom.term.focusTerminal(${JSON.stringify(term2)})`);
   await until(`__loom.term.currentTerminalId() === ${JSON.stringify(term2)}`, '先打开另一 Agent');

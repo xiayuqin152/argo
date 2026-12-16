@@ -58,7 +58,7 @@ import { askText, unmanagedAgents } from './manual-agents.js';
 import { acknowledgeWaiting } from './agentstate.js';
 import { requirementLine } from './taskflow-model.js';
 import { answerable, answerMenuItems } from './agent-answer.js';
-import { initBgTasks, bgTasks, openBgTask, bgTasksOpen, toggleBgTasks } from './bgtasks.js';
+import { initBgTasks, bgTasks, openBgTask } from './bgtasks.js';
 import { sidebarTasks, VISIBLE_TASKS, rowDetail, rowState, rowTone } from './bgtasks-model.js';
 import { agentNotifyItems, workspaceNotifyItems } from './agentnotify.js';
 import { agentBudgetItems } from './agentbudget.js';
@@ -261,8 +261,6 @@ function unpress() {
 // another host is another row. Each host's set is read from its storage key once.
 const COLLAPSED_PROJECTS = 'loom.sidebar.projects.collapsed';
 const COLLAPSED_WORKSPACES = 'loom.sidebar.workspaces.collapsed';
-const expandedSublists = new Set(); // session keys (run || terminalId) whose completed subagent summary is expanded
-const sublistToggleKey = (item) => item?.run || item?.terminalId || '';
 const sidebarSets = new Map(); // host-scoped storage key -> Set
 function sidebarSet(base, hostID = activeHostID()) {
   const key = storageSlot(base, hostID);
@@ -511,7 +509,7 @@ export function initSidebar(node, hk) {
   bus.on('settings', syncMode);
   el.append(
     h('div.sb-mast',
-      h('div.sb-brand', h('img', { src: asset('/favicon.svg'), alt: '', width: 22, height: 22 }), 'Argo'),
+      h('div.sb-brand', h('img', { src: asset('/favicon.svg'), alt: '', width: 19, height: 19 }), 'Argo'),
       h('div.sb-modes', { role: 'group', 'aria-label': '工作模式' }, session, terminal)),
     h('nav.sb-nav', { 'aria-label': '全局导航' },
       h('button.sb-nav-item', { type: 'button', title: '历史会话', onclick: () => bus.emit('run', 'sessionLibrary') }, '历史会话'),
@@ -1387,13 +1385,10 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         if (navSigs) navSigs[i] = nx;
         groupItems[i] = gi;
         cacheTexts[i] = ct;
-        itemWords[i] = [wd?.text || '', ag, ind, tr?.text || '', tr?.tone || '', rowModel(it), showDelegates && subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))];
+        itemWords[i] = [wd?.text || '', ag, ind, tr?.text || '', tr?.tone || '', rowModel(it), showDelegates && subagentAgeSig(it)];
       }
       d.rowMeta = rowMeta;
-      const taskSig = [...d.tasks].map(([run, list]) => {
-        const expanded = bgTasksOpen(taskGroupKey(ws, run));
-        return [run, expanded, list.length, (expanded ? list : list.slice(0, VISIBLE_TASKS)).map(taskSigOf)];
-      });
+      const taskSig = [...d.tasks].map(([run, list]) => [run, list.length, list.slice(0, VISIBLE_TASKS).map(taskSigOf)]);
       d.key = groupSig([focused, showDelegates, needle, activeFilter, projectHit, navigationSig, hostSig, project.path, project.name, d.origin,
         wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navSigs, cacheTexts, itemWords, taskSig, wsHit, hits.length, collapsed.has(ws.id), activityOf(ws),
         focused && ws.id === app.wsId && !filtering ? sshDrops() : null,
@@ -1508,12 +1503,19 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       if (agentOpen) for (const item of visible) {
         drawnItems.push(item);
         const selected = focused && (pickedAgent?.ws === ws.id || ws.id === app.wsId) && item.terminalId === currentAgent;
-        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item)));
-        const sublist = showDelegates && agentSublistEl(ws, item, previousSublists.get(item.terminalId));
-        if (sublist) cardRows.push(sublist);
-        if (item.run && tasks.has(item.run)) cardRows.push(...taskRows(ws, item.run, tasks.get(item.run), 3 + entry.depth));
+        const preview = showDelegates && delegatePreview(item, item.run && tasks.get(item.run), filtering);
+        const badge = item.agent?.leader ? preview?.total || 0 : 0;
+        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item), badge));
+        if (!preview) continue;
+        const { view, visible, total } = preview;
+        const count = badge ? 0 : total;
+        if (view?.items.length) cardRows.push(agentSublistEl(ws, item, previousSublists.get(item.terminalId), view, visible.length ? 0 : count));
+        if (visible.length) cardRows.push(...taskRows(ws, visible, 3 + entry.depth, count));
       }
-      if (workspaceOpen && tasks.has('')) cardRows.push(...taskRows(ws, '', tasks.get(''), 2 + entry.depth));
+      if (workspaceOpen && tasks.has('')) {
+        const list = tasks.get('');
+        cardRows.push(...taskRows(ws, list.slice(0, VISIBLE_TASKS), 2 + entry.depth, list.length));
+      }
       const card = stamp(h('div.ws-card', { role: 'presentation', dataset: { wsCard: ws.id, wsCardHost: hostID, active: String(focused && ws.id === app.wsId), lineageDepth: String(entry.depth), parent: ws.parentId || '' }, style: { '--lineage-depth': entry.depth } }),
         hostID, wsSigOf(ws), focused && ws.id === app.wsId, cardRows.map((r) => r._sig));
       card._sidebarKey = key;
@@ -1624,7 +1626,7 @@ const SIDEBAR_MODELS = {
   'claude-sonnet-4-6': 'sonnet 4.6', 'claude-sonnet-5-5': 'sonnet 5.5',
   'claude-haiku-4-5': 'haiku 4.5',
 };
-function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null) {
+function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null, total = 0) {
   const sessionMode = app.settings?.workspaceMode === 'session';
   const showDelegates = !sessionMode;
   const gi = pre ? pre.gi : sidebarGroupItem(item, { showDelegates });
@@ -1634,7 +1636,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const indicator = pre ? pre.ind : sidebarRowIndicator(item);
   const trailing = pre ? pre.tr : rowTrailingSignal({ word, cache, indicator, age });
   const nx = pre ? pre.nx : navExtraItemSig(item, ws.id);
-  const key = groupSig([ws.id, ws.hostID || '', showDelegates, gi, lvl, selected, cache, word?.text || '', age, indicator, trailing?.text || '', trailing?.tone || '', nx]);
+  const key = groupSig([ws.id, ws.hostID || '', showDelegates, gi, lvl, selected, total, cache, word?.text || '', age, indicator, trailing?.text || '', trailing?.tone || '', nx]);
   if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarAgentKept'); return previous; }
   const title = agentTitle(item);
   const parts = titleParts(title);
@@ -1660,6 +1662,8 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const engine = cliLabel(item.engine === 'other' ? item.profile : item.engine || item.profile) || 'Agent';
   const plan = planOf({ plan: item.agent?.plan });
   const lead = showDelegates ? leadBadge(item.agent) : null;
+  const countText = total || lead?.count;
+  const leadTitle = total && total !== lead?.count ? `共 ${total} 项，侧栏显示前 ${VISIBLE_TASKS} 项，查看完整列表` : lead?.title;
   // Keep the existing detail formatters, without competing with the name.
   const hasBg = (item.status === 'done' || item.status === 'interrupted') && bgCount > 0;
   const details = [
@@ -1673,7 +1677,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     ...extra.map((x) => x.label),
   ].map((x) => typeof x === 'string' ? x : x?.title || x?.textContent).filter(Boolean);
   const status = [item.stateText || '状态未知', word?.text, age && `状态已持续 ${age}`].filter(Boolean).join('，');
-  const aria = [title, tag, engine, model || '模型未知', lead?.title, status, ...details, hook && HOOK_FAILURE_TEXT, end?.long, stamp, !managed && '手动启动'].filter(Boolean).join('，');
+  const aria = [title, tag, engine, model || '模型未知', leadTitle, status, ...details, hook && HOOK_FAILURE_TEXT, end?.long, stamp, !managed && '手动启动'].filter(Boolean).join('，');
   const titleNode = h('span.nm.agent-title' + (tag ? '.tagged' : ''),
     parts.type ? h('span.agent-title-field', parts.type) : null,
     parts.type ? h('span.agent-title-sep', ' | ') : null,
@@ -1687,7 +1691,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' ? ' is-working' : ''),
     selected,
     label: aria,
-    title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, lead?.title, status, ...details, ...(showDelegates ? childRunLines(managed ? item.agent : item) : []), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
+    title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, leadTitle, status, ...details, ...(showDelegates ? childRunLines(managed ? item.agent : item) : []), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
     kids: [statusEl(indicator, { sm: true, label: status }),
       cliLogo(item.profile, item.engine),
       titleNode,
@@ -1695,9 +1699,9 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
       timer,
       trailing && !(timer && trailing.tone === 'age') ? h('span.agent-trailing', { dataset: { tone: trailing.tone }, title: trailingTitle }, trailing.text) : null,
       managed && lead ? h('button.agent-team-entry', {
-        type: 'button', tabindex: '-1', title: `查看子代理：${title}\n${lead.title}\n${status}`, 'aria-label': `查看子代理：${title}，${lead.title}，${status}`,
+        type: 'button', tabindex: '-1', title: `查看子代理：${title}\n${leadTitle}\n${status}`, 'aria-label': `查看子代理：${title}，${leadTitle}，${status}`,
         onclick: (e) => { e.stopPropagation(); openDelegates(ws, item); },
-      }, icon('agents'), lead.count ? h('span.agent-team-count', { 'aria-hidden': 'true' }, lead.count > 99 ? '99+' : lead.count) : null) : null,
+      }, icon('agents'), countText ? h('span.agent-team-count', { 'aria-hidden': 'true' }, countText > 99 ? '99+' : countText) : null) : null,
       ...extra.map((x) => x.node)],
     onClick: (e) => {
       if (!app.settings.sidebarFollowOnPress && e?.detail === 1) {
@@ -1726,21 +1730,32 @@ async function openDelegates(ws, item) {
 
 const RETRY_FORK = '用同样的上下文重试';
 
-const taskGroupKey = (ws, run) => JSON.stringify([ws.hostID, ws.id, run]);
 const taskSigOf = (t) => [t.id, t.name, t.state, t.outcome, rowDetail(t), t.ask];
 
-function taskRows(ws, run, list, level) {
-  const group = taskGroupKey(ws, run);
-  const expanded = bgTasksOpen(group);
-  const visible = expanded ? list : list.slice(0, VISIBLE_TASKS);
-  const rows = visible.map((t) => {
+// The search result or a blocked task always gets a slot. Otherwise show
+// at least one task alongside active native members when both are present.
+function delegatePreview(item, list, filtering) {
+  const tasks = list ? list.slice(0, VISIBLE_TASKS) : [];
+  const reserved = filtering || !tasks.length ? tasks.length : Math.max(1, tasks.filter(t => t.outcome === 'blocked').length);
+  const view = projectSubagents(item, { limit: VISIBLE_TASKS - reserved });
+  if (!view && !tasks.length) return null;
+  const rows = view?.items.length || 0;
+  const total = rows + (view?.hiddenCount || 0) + (list?.length || 0);
+  return { view, visible: tasks.slice(0, VISIBLE_TASKS - rows), total: total > VISIBLE_TASKS ? total : 0 };
+}
+
+const taskTotal = n => n > VISIBLE_TASKS ? h('span.task-total', `共 ${n} 项`) : null;
+
+function taskRows(ws, visible, level, total) {
+  return visible.map((t, i) => {
+    const count = i === visible.length - 1 ? total : 0;
     const title = [rowDetail(t), t.ask].filter(Boolean).join('\n');
     const state = rowState(t);
     const tone = rowTone(t);
     return row({
       id: `task:${t.id}`, kind: 'task', ws: ws.id, lvl: level, cls: 'session-task task-' + tone,
-      title, label: `后台任务 ${t.name}，${state}，查看执行过程`, sig: [group, taskSigOf(t)],
-      kids: [h('span.task-name', t.name || t.id), h('span.task-state', { class: t.state === 'running' && !t.autoRound ? 'task-live' : '' }, state)],
+      title, label: `后台任务 ${t.name}，${state}，查看执行过程`, sig: [ws.hostID, ws.id, taskSigOf(t), count],
+      kids: [h('span.task-name', t.name || t.id), h('span.task-state', { class: t.state === 'running' && !t.autoRound ? 'task-live' : '' }, state), taskTotal(count)],
       onClick: async () => {
         const intent = beginNavigation();
         if (!isFocusedWs(ws)) await hooks.pick(ws.id, null, ws.hostID, { intent });
@@ -1748,21 +1763,11 @@ function taskRows(ws, run, list, level) {
       },
     });
   });
-  if (list.length > VISIBLE_TASKS) {
-    const label = expanded ? '收起任务' : `展开其余 ${list.length - VISIBLE_TASKS} 个任务`;
-    rows.push(row({
-      id: `task-more:${group}`, kind: 'task', ws: ws.id, lvl: level, cls: 'session-task task-more',
-      sig: [group, label], label, expanded, kids: [h('span', label)], onClick: () => toggleBgTasks(group),
-    }));
-  }
-  return rows;
 }
 
-function agentSublistEl(ws, item, previous = null) {
-  const view = projectSubagents(item);
-  if (!view) return null;
+function agentSublistEl(ws, item, previous, view, total) {
   const ownerTitle = agentTitle(item);
-  const key = groupSig([ws.id, ws.hostID || '', item.terminalId, item.run, item.context, ownerTitle, view]);
+  const key = groupSig([ws.id, ws.hostID || '', item.terminalId, item.run, item.context, ownerTitle, view, total]);
   if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarSublistKept'); return previous; }
   const children = [];
   for (const entry of view.items) {
@@ -1774,12 +1779,6 @@ function agentSublistEl(ws, item, previous = null) {
         statusEl(entry.status, { sm: true }),
         h('span.subagent-name', entry.label),
         entry.meta ? h('span.subagent-meta', entry.meta) : null));
-    } else if (entry.kind === 'overflow') {
-      children.push(h('div.subagent-row.subagent-overflow', {
-        title: entry.title,
-        dataset: { key: `submore:${item.terminalId}`, subKind: 'overflow' },
-      },
-        h('span.subagent-name', entry.label)));
     } else {
       const cls = 'div.subagent-row' + (entry.status === 'waiting' ? '.subagent-waiting' : entry.status === 'error' ? '.subagent-error' : '');
       children.push(h(cls, {
@@ -1792,6 +1791,7 @@ function agentSublistEl(ws, item, previous = null) {
         entry.meta ? h('span.subagent-meta', entry.meta) : null));
     }
   }
+  if (total) children.at(-1).append(taskTotal(total));
   const node = stamp(h('div.agent-sublist', {
     role: 'group',
     'aria-label': `${ownerTitle} 子 Agent 与工作流`,
