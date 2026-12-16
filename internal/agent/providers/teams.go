@@ -42,7 +42,7 @@ func RecordedTranscriptHome(ctx context.Context, engine, transcript string, cano
 	if !filepath.IsAbs(transcript) || !strings.HasSuffix(transcript, ".jsonl") || strings.HasPrefix(filepath.Base(transcript), ".") {
 		return ""
 	}
-	path, err := CleanSessionPath(ctx, transcript)
+	path, err := paths.CleanParentPath(ctx, transcript)
 	if err != nil || paths.ValidatePath(path) != nil {
 		return ""
 	}
@@ -84,7 +84,7 @@ func recordedTeamSession(m model.Manifest) (teamSession, bool, error) {
 
 func recordedTeamSessionWithRead(ctx context.Context, m model.Manifest, read func(string, string, any) error) (teamSession, bool, error) {
 	return teamRecordedSession(ctx, m, read, func(path string) (string, error) {
-		clean, err := CleanSessionPath(ctx, path)
+		clean, err := paths.CleanParentPath(ctx, path)
 		if err != nil {
 			return "", err
 		}
@@ -149,7 +149,7 @@ func ClaudeLaunchTranscripts(ctx context.Context, home, cwd, id string) []string
 	if !filepath.IsAbs(cwd) {
 		return nil
 	}
-	cwd, err := CleanSessionPath(ctx, cwd)
+	cwd, err := paths.CleanParentPath(ctx, cwd)
 	if err != nil {
 		return nil
 	}
@@ -276,7 +276,7 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 		if c, ok := canonical[path]; ok {
 			return c, nil
 		}
-		clean, err := CleanSessionPath(ctx, path)
+		clean, err := paths.CleanParentPath(ctx, path)
 		if err != nil {
 			return "", err
 		}

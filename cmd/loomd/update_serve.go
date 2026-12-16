@@ -146,7 +146,7 @@ func stoppedUpdateLayout(requested string) (install.Layout, error) {
 	if err != nil && !errors.Is(err, exec.ErrDot) {
 		return l, nil
 	}
-	link, err := filepath.Abs(invoked)
+	link, err := updatePath(invoked)
 	if err != nil {
 		return l, err
 	}
@@ -155,7 +155,11 @@ func stoppedUpdateLayout(requested string) (install.Layout, error) {
 		return l, nil
 	}
 	if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(link), target)
+		target = filepath.Dir(link) + "/" + target
+	}
+	target, err = updatePath(target)
+	if err != nil {
+		return l, err
 	}
 	info, err := os.Lstat(target)
 	if err == nil && (info.Mode().IsRegular() || install.SameLink(canonicalLink(target), link)) && sameFile(target, "/proc/self/exe") {

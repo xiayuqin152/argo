@@ -17,6 +17,7 @@ import (
 	"loom/internal/control"
 	"loom/internal/corerelease"
 	"loom/internal/install"
+	"loom/internal/paths"
 	"loom/internal/preflight"
 	"loom/internal/supervise"
 )
@@ -42,6 +43,26 @@ type updateResult struct {
 	Restarted bool          `json:"restarted"`
 }
 
+// Abs and Join collapse symlink/.. before the filesystem follows the link.
+// Resolve parent traversals but keep the final installation link replaceable.
+func updatePath(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		path = cwd + "/" + path
+	}
+	// Check search permissions and the kernel's link limit on the full path.
+	// Leave a missing file to the normal update checks.
+	if filepath.Clean(path) != path {
+		if _, err := os.Stat(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+	return paths.CleanParentPath(context.Background(), path)
+}
+
 func updateCommand(args []string, stdout io.Writer) error {
 	f := flag.NewFlagSet("argo update", flag.ContinueOnError)
 	jsonOutput := jsonWanted(args)
@@ -59,7 +80,7 @@ func updateCommand(args []string, stdout io.Writer) error {
 				return fmt.Errorf("--%s 需要本地文件路径", name)
 			}
 			var err error
-			path, err = filepath.Abs(value)
+			path, err = updatePath(value)
 			return err
 		})
 		return &path

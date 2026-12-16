@@ -104,7 +104,7 @@ func TestUpdateFromExternalBinaryWhenStopped(t *testing.T) {
 		t.Fatalf("explicit preflight: %s, %v", out, err)
 	}
 	refuse(control.CodeUsage, "-force", "--force")
-	refuse(control.CodeFailed, "missing-argo", "--binary", filepath.Join(home, "missing-argo"), "--link", link)
+	refuse(control.CodeFailed, "missing-argo", "--binary", filepath.Dir(link)+"/../missing-argo", "--link", link)
 	// A self-comparison used to return current before checking the state.
 	newer := statefiletest.WithVersion(t, statefiletest.A2(t, "config/workspaces.json"), 9)
 	statefiletest.Write(t, filepath.Join(e.base, "config/loom/workspaces.json"), newer)
@@ -122,14 +122,27 @@ func testStoppedPrivateUpdate(t *testing.T, legacy bool) {
 	statefiletest.Write(t, user, []byte("unrelated"))
 	mustLocalLoomd(t, e, "install", "--link", private)
 	original := resolves(t, private)
+	if err := os.Mkdir(filepath.Join(home, "private/bin/child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("private/bin/child", filepath.Join(home, "step")); err != nil {
+		t.Fatal(err)
+	}
+	invoked := private
 	old := filepath.Join(filepath.Dir(private), "loomd")
 	if legacy {
 		if err := os.Rename(private, old); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink("loomd", private); err != nil {
+		if err := os.Symlink("../../step/../loomd", private); err != nil {
 			t.Fatal(err)
 		}
+	} else {
+		// Both links name the same image. Only argv[0] identifies the install.
+		if err := os.Symlink(original, filepath.Join(home, "argo")); err != nil {
+			t.Fatal(err)
+		}
+		invoked = home + "/step/../argo"
 	}
 	next := updateFile(t, updateBuild("1.0.90", 90, "new"))
 	for _, status := range []string{"available", "installed"} {
@@ -137,7 +150,7 @@ func testStoppedPrivateUpdate(t *testing.T, legacy bool) {
 		if status == "available" {
 			args = append(args, "--check")
 		}
-		cmd := exec.CommandContext(t.Context(), private, args...)
+		cmd := exec.CommandContext(t.Context(), invoked, args...)
 		cmd.Env = e.env
 		out, err := cmd.Output()
 		var r updateResult
