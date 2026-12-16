@@ -434,9 +434,10 @@ func (s *Service) catchUp(ctx context.Context, homes []usagestats.Home, discover
 		if ctx.Err() != nil {
 			break
 		}
-		s.read(ctx, tf, now, cutoff)
+		s.read(ctx, tf, cutoff)
 	}
 	if discover || len(targets) > 0 || len(retired) > 0 || s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= 15*time.Second || now.Before(s.lastPrune) {
+		now = s.now()
 		s.mu.Lock()
 		// A later split can move a call's completion into retention. Keep
 		// its earlier counters until the interrupted scan has caught up.
@@ -494,7 +495,7 @@ func (s *Service) drop(paths ...string) {
 	s.mu.Unlock()
 }
 
-func (s *Service) read(ctx context.Context, tf *tailFile, now, cutoff time.Time) {
+func (s *Service) read(ctx context.Context, tf *tailFile, cutoff time.Time) {
 	var events []providers.RateEvent
 	var err error
 	var before int64
@@ -531,6 +532,8 @@ func (s *Service) read(ctx context.Context, tf *tailFile, now, cutoff time.Time)
 		s.drop(tf.path)
 		return
 	}
+	// The CLI may have finished a call while discovery was running.
+	now := s.now()
 	// ReadContext advances through complete lines even on cancellation.
 	// Apply exactly those events before releasing the scan lock.
 	s.mu.Lock()
