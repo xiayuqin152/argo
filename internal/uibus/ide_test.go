@@ -75,13 +75,23 @@ func TestIDEFileEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := New(store)
-	out := make(chanSink, 1)
-	sub, err := b.Open(events.Request{WS: ws.ID}, out)
+	connect := func(id string) (chanSink, events.Subscription) {
+		t.Helper()
+		out := make(chanSink, 1)
+		sub, err := b.Open(events.Request{WS: id}, out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-out // hello
+		return out, sub
+	}
+	twin, err := store.Create("twin", ws.ProjectID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sub.Close()
-	<-out // hello
+	out, sub := connect(ws.ID)
+	other, second := connect(twin.ID)
+	defer second.Close()
 	done := make(chan error, 1)
 	next := func() Event {
 		t.Helper()
@@ -91,6 +101,8 @@ func TestIDEFileEvents(t *testing.T) {
 			if err := json.Unmarshal(data, &ev); err != nil {
 				t.Fatal(err)
 			}
+		case <-other:
+			t.Fatal("IDE event reached the other workspace on the same root")
 		case err := <-done:
 			t.Fatalf("returned before delivery: %v", err)
 		case <-time.After(2 * time.Second):
@@ -140,8 +152,28 @@ func TestIDEFileEvents(t *testing.T) {
 		t.Fatal("new file lost its empty before snapshot")
 	}
 	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) || ack(Ack{ID: ev.ID, OK: true}) != 404 {
-		t.Fatalf("canceled request still active: %v", err)
+	// The receipt can arrive before the waiting goroutine runs its cleanup.
+	code := ack(Ack{ID: ev.ID, OK: true})
+	if err := <-done; !errors.Is(err, context.Canceled) || code != 404 {
+		t.Errorf("ack after cancellation: HTTP %d, call: %v", code, err)
+	}
+
+	go func() { done <- b.IDEOpen(t.Context(), ws.ID, "ctx", path, false, false, 0, 0) }()
+	lost := next()
+	sub.Close()
+	code = ack(Ack{ID: lost.ID, OK: true})
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "断开") || code != 404 {
+		t.Errorf("ack after disconnect: HTTP %d, call: %v", code, err)
+	}
+	if err := diff(t.Context(), ws.ID, path, "x", "y"); control.ExitCode(err) != control.CodeDisconnected || len(other) != 0 {
+		t.Fatalf("diff crossed workspace boundary: %v", err)
+	}
+	out, sub = connect(ws.ID)
+	defer sub.Close()
+	go func() { done <- b.IDEOpen(t.Context(), ws.ID, "ctx", path, false, false, 0, 0) }()
+	ev = next()
+	if ack(Ack{ID: lost.ID, OK: true}) != 404 || ack(Ack{ID: ev.ID, OK: true}) != 200 || <-done != nil {
+		t.Fatal("reconnected window did not own its receipt")
 	}
 
 	link := filepath.Join(root, "outside")
@@ -160,15 +192,8 @@ func TestIDEFileEvents(t *testing.T) {
 		diff(t.Context(), ws.ID, path, limit+"x", ""),
 		diff(t.Context(), ws.ID, path, "", limit+"x"),
 	} {
-		if err == nil || len(out) != 0 {
+		if err == nil || len(out) != 0 || len(other) != 0 {
 			t.Fatalf("invalid request was delivered: %v", err)
 		}
-	}
-	twin, err := store.Create("twin", ws.ProjectID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := diff(t.Context(), twin.ID, path, "x", "y"); control.ExitCode(err) != control.CodeDisconnected || len(out) != 0 {
-		t.Fatalf("diff crossed workspace boundary: %v", err)
 	}
 }

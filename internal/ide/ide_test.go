@@ -211,6 +211,13 @@ func TestNativeMCPFileAndCancellation(t *testing.T) {
 	defer cancel()
 	cl := &client{}
 	cl.calls.Store("7", cancel)
+	textCtx, cancelText := context.WithCancel(t.Context())
+	defer cancelText()
+	cl.calls.Store(`"7"`, cancelText)
+	s.notify(rpcRequest{Method: "notifications/cancelled", Params: json.RawMessage(`{"requestId":"\u0037"}`)}, cl)
+	if textCtx.Err() != context.Canceled || ctx.Err() != nil {
+		t.Fatal("escaped string ID must cancel only the string request")
+	}
 	s.notify(rpcRequest{Method: "notifications/cancelled", Params: json.RawMessage(`{"requestId":7}`)}, cl)
 	if r := s.request(ctx, req); !errors.Is(ctx.Err(), context.Canceled) || r.Error == nil || len(b.opens) != 1 {
 		t.Fatal("canceled request reached the page")
@@ -776,7 +783,7 @@ func TestSelectionMultiSessionManualContextAndSymlinkRetarget(t *testing.T) {
 	c3 := dialInitialized(t, s3, s3.Token)
 
 	// Put run2 into manualContext and drain its clearing notification.
-	if err := s2.useManualContext(fileA); err != nil {
+	if err := s2.useManualContext(t.Context(), fileA); err != nil {
 		t.Fatal(err)
 	}
 	if msg := read(t, c2); msg["method"] != "selection_changed" {

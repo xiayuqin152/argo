@@ -95,6 +95,14 @@ type Ack struct {
 	Result json.RawMessage `json:"result,omitempty"`
 }
 
+type pendingAck struct {
+	reply chan Ack
+	// Only IDE calls are tied to the original subscription and MCP request.
+	editor   *page
+	ctx      context.Context
+	deadline time.Time
+}
+
 // Params of the control methods (what `loomd ui` sends). Paths are absolute.
 type (
 	OpenParams struct {
@@ -255,14 +263,14 @@ type Bus struct {
 	mu      sync.Mutex
 	pages   map[*page]struct{}
 	seq     uint64
-	pending map[string]chan Ack
+	pending map[string]pendingAck
 	notices []time.Time            // sent notifications inside the window
 	keys    map[string]time.Time   // notification id → when it was sent
 	urls    map[string][]time.Time // caller → links sent inside the window
 }
 
 func New(store *workspace.Store) *Bus {
-	return &Bus{store: store, Timeout: AckTimeout, now: time.Now, pages: map[*page]struct{}{}, pending: map[string]chan Ack{}, keys: map[string]time.Time{}}
+	return &Bus{store: store, Timeout: AckTimeout, now: time.Now, pages: map[*page]struct{}{}, pending: map[string]pendingAck{}, keys: map[string]time.Time{}}
 }
 
 // Target is where path belongs for req's caller, by the rules of every ui
@@ -905,8 +913,13 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 			break
 		}
 	}
+	pending := pendingAck{reply: reply}
 	if to != nil {
-		b.pending[ev.ID] = reply
+		if ev.IDEOptions != nil {
+			pending.editor, pending.ctx = to, ctx
+			pending.deadline = time.Now().Add(b.Timeout)
+		}
+		b.pending[ev.ID] = pending
 	}
 	b.mu.Unlock()
 	if to == nil {
@@ -924,6 +937,9 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 		b.mu.Unlock()
 	}()
 	wait := b.Timeout
+	if ev.IDEOptions != nil {
+		wait = time.Until(pending.deadline)
+	}
 	if ev.Op == terminalDiagnosticsOp && wait > AckTimeout {
 		wait = AckTimeout
 	}
@@ -943,6 +959,16 @@ waitForAck:
 	case <-timer.C:
 		if ev.Op == terminalDiagnosticsOp {
 			return Result{}, errDiagnosticsTimeout
+		}
+		if ev.IDEOptions != nil {
+			// A timely receipt can be queued before the timer wins select.
+			// Only acceptAck can have removed the entry and published it.
+			b.mu.Lock()
+			_, waiting := b.pending[ev.ID]
+			b.mu.Unlock()
+			if !waiting {
+				return b.result(ev, <-reply)
+			}
 		}
 		return Result{}, failed("Argo 页面 %v 内没有回应", b.Timeout)
 	case <-to.gone:
@@ -1163,16 +1189,27 @@ func (b *Bus) ack(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "回执必须是 {id, ok, error?, result?}")
 		return
 	}
-	b.mu.Lock()
-	reply, ok := b.pending[a.ID]
-	if ok {
-		delete(b.pending, a.ID) // the first receipt wins
-		reply <- a              // buffered: publish before Close can signal a disconnect
-	}
-	b.mu.Unlock()
-	if !ok {
+	if !b.acceptAck(a) {
 		writeError(w, http.StatusNotFound, "没有等待这个回执的操作（可能已超时）")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *Bus) acceptAck(a Ack) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	p, ok := b.pending[a.ID]
+	if !ok {
+		return false
+	}
+	// Close, cancellation or timeout can precede the sender's cleanup.
+	if p.editor != nil {
+		if _, open := b.pages[p.editor]; !open || p.ctx.Err() != nil || !time.Now().Before(p.deadline) {
+			return false
+		}
+	}
+	delete(b.pending, a.ID) // the first receipt wins
+	p.reply <- a            // buffered: publish before Close can signal a disconnect
+	return true
 }

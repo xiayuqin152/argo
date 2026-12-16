@@ -325,11 +325,15 @@ func (m *Manager) open(sv saved, ln net.Listener, lockDir string) (*Session, err
 		s.close()
 		return nil, errors.New("这个 Agent 已有 IDE 会话")
 	}
+	// Serialize the initial record with manual context changes for this run.
+	s.manualMu.Lock()
 	m.sessions[sv.Run] = s
 	m.mu.Unlock()
 	b, _ := json.Marshal(sv)
 	s.saved = filepath.Join(sdir, sv.Run+".json")
-	if err := writeAtomic(s.saved, b); err != nil {
+	err = writeAtomic(s.saved, b)
+	s.manualMu.Unlock()
+	if err != nil {
 		m.StopSession(sv.Run)
 		return nil, err
 	}
@@ -412,11 +416,18 @@ func writeAtomic(path string, b []byte) error {
 func (m *Manager) StopSession(run string) {
 	m.mu.Lock()
 	s := m.sessions[run]
-	delete(m.sessions, run)
+	if s != nil {
+		// Wake a pending clear before waiting for the last record write.
+		// A replacement must not reuse the record until it is removed.
+		s.signalClose()
+		s.manualMu.Lock()
+		s.forget()
+		s.manualMu.Unlock()
+		delete(m.sessions, run)
+	}
 	m.mu.Unlock()
 	if s != nil {
 		s.close()
-		s.forget()
 	}
 }
 
@@ -600,8 +611,12 @@ func (s *Session) showLock() {
 	}
 }
 
-func (s *Session) close() {
+func (s *Session) signalClose() {
 	s.closing.Do(func() { close(s.done) })
+}
+
+func (s *Session) close() {
+	s.signalClose()
 	if s.srv != nil {
 		_ = s.srv.Close()
 	}
@@ -761,7 +776,11 @@ func (m *Manager) Register(mux *http.ServeMux) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "路径不在 Agent 工作区根目录内"})
 			return
 		}
-		if err := s.useManualContext(filepath.Clean(v.Path)); err != nil {
+		if err := s.useManualContext(r.Context(), filepath.Clean(v.Path)); err != nil {
+			if err == r.Context().Err() {
+				writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "切换上下文的请求已取消"})
+				return
+			}
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -774,9 +793,19 @@ func (m *Manager) Register(mux *http.ServeMux) {
 	})
 }
 
-func (s *Session) useManualContext(path string) error {
+var errSessionClosed = errors.New("Agent IDE 会话已关闭")
+
+func (s *Session) useManualContext(ctx context.Context, path string) error {
 	s.manualMu.Lock()
 	defer s.manualMu.Unlock()
+	// The request may have been canceled while another clear was in flight.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		return errSessionClosed
+	default:
+	}
 	record := s.record
 	record.ManualContext, record.ContextPath = true, path
 	b, err := json.Marshal(record)
@@ -802,7 +831,7 @@ func (s *Session) useManualContext(path string) error {
 	case err := <-ack:
 		return err
 	case <-s.done:
-		return errors.New("Agent IDE 会话已关闭")
+		return errSessionClosed
 	}
 }
 

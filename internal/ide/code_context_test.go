@@ -1,6 +1,7 @@
 package ide
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -18,19 +19,19 @@ func TestManualCodeContextChecksSessionRoots(t *testing.T) {
 	m := &Manager{sessions: map[string]*Session{"run": s}}
 	mux := http.NewServeMux()
 	m.Register(mux)
-	post := func(path string, source bool) int {
+	post := func(ctx context.Context, path string, source bool) int {
 		body := map[string]any{"ws": s.WS, "context": s.Context, "path": path}
 		if source {
 			body["source"] = map[string]any{"ws": s.WS, "folders": []string{filepath.Dir(path)}}
 		}
 		b, _ := json.Marshal(body)
 		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/agents/run/ide/manual-context", strings.NewReader(string(b))))
+		mux.ServeHTTP(w, httptest.NewRequestWithContext(ctx, "POST", "/api/agents/run/ide/manual-context", strings.NewReader(string(b))))
 		return w.Code
 	}
 	file := filepath.Join(root, "file.go")
 	outside := filepath.Join(t.TempDir(), "other.go")
-	if post(outside, false) != 403 || post(outside, true) != 400 || post("relative", false) != 403 {
+	if post(t.Context(), outside, false) != 403 || post(t.Context(), outside, true) != 400 || post(t.Context(), "relative", false) != 403 {
 		t.Fatal("manual context accepted another root or a stale editor source")
 	}
 	m.Selection(Selection{Workspaces: []string{"w"}, Path: file, Text: "selected", StartLine: 2, EndLine: 3})
@@ -38,9 +39,22 @@ func TestManualCodeContextChecksSessionRoots(t *testing.T) {
 		t.Fatal("selection did not reach the session")
 	}
 	go s.selectionLoop()
-	defer close(s.done)
-	if post(file, false) != 200 || !s.isManualContext() {
+	defer m.StopSession("run")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if post(ctx, file, false) != http.StatusRequestTimeout || s.isManualContext() {
+		t.Fatal("canceled request adopted the session")
+	}
+	if post(t.Context(), file, false) != 200 || !s.isManualContext() {
 		t.Fatal("native code reference did not adopt the session")
+	}
+	m.StopSession("run")
+	// A handler may already have looked up s before the session stopped.
+	if err := s.useManualContext(t.Context(), file); err != errSessionClosed {
+		t.Fatalf("late adoption: %v", err)
+	}
+	if _, err := os.Stat(s.saved); !os.IsNotExist(err) {
+		t.Fatal("late adoption recreated the stopped session's record")
 	}
 }
 
@@ -149,7 +163,7 @@ func TestFirstManualAdoptionAfterDaemonRestoreClearsRememberedNativeSelection(t 
 	// There has been no post-restart editor selection. Adoption must still
 	// clear the native client's pre-restart context using a current valid path.
 	newPath := filepath.Join(root, "current-file.go")
-	if err := s.useManualContext(newPath); err != nil {
+	if err := s.useManualContext(t.Context(), newPath); err != nil {
 		t.Fatal(err)
 	}
 	got := read(t, c)["params"].(map[string]any)
@@ -192,7 +206,7 @@ func TestSlowNativeClientDoesNotBlockSelectionProducer(t *testing.T) {
 		t.Fatal("slow native writer blocked the bridge producer")
 	}
 	adopted := make(chan error, 1)
-	go func() { adopted <- s.useManualContext(sel.Path) }()
+	go func() { adopted <- s.useManualContext(t.Context(), sel.Path) }()
 	peer.wmu.Unlock()
 	locked = false
 	for {

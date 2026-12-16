@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -104,6 +105,14 @@ func (s *Session) serve(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}()
 	s.mu.Lock()
+	// The session can close after HTTP hijacks the socket but before this
+	// connection joins the set that close shuts down.
+	select {
+	case <-s.done:
+		s.mu.Unlock()
+		return
+	default:
+	}
 	s.conns[cl] = struct{}{}
 	s.hideLock()
 	s.mu.Unlock()
@@ -125,7 +134,7 @@ func (s *Session) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		// Register before dispatch so the very next frame can cancel the call.
 		callCtx, stop := context.WithTimeout(ctx, toolTimeout)
-		id := string(req.ID)
+		id := requestKey(req.ID)
 		if _, busy := cl.calls.LoadOrStore(id, stop); busy {
 			stop()
 			_ = cl.send(rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcErrorBody{Code: -32600, Message: "请求 ID 正在使用"}})
@@ -140,6 +149,16 @@ func (s *Session) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
+}
+
+// Match string IDs by value across JSON spellings, keeping "7" distinct
+// from 7 and preserving the original ID in the response.
+func requestKey(id json.RawMessage) string {
+	var text string
+	if len(id) > 0 && id[0] == '"' && json.Unmarshal(id, &text) == nil {
+		return strconv.Quote(text)
+	}
+	return string(id)
 }
 
 func isNotification(id json.RawMessage) bool {
@@ -205,7 +224,7 @@ func (s *Session) notify(req rpcRequest, cl *client) {
 			RequestID json.RawMessage `json:"requestId"`
 		}
 		if json.Unmarshal(req.Params, &p) == nil {
-			if stop, ok := cl.calls.Load(string(p.RequestID)); ok {
+			if stop, ok := cl.calls.Load(requestKey(p.RequestID)); ok {
 				stop.(context.CancelFunc)()
 			}
 		}
