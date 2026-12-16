@@ -27,6 +27,7 @@ type TaskDiskGroup struct {
 	ActiveBytes int64          `json:"active_bytes"`
 	EndedBytes  int64          `json:"ended_bytes"`
 	Unavailable int            `json:"unavailable"`
+	Missing     int            `json:"missing"`
 }
 
 type TaskDiskItem struct {
@@ -35,6 +36,7 @@ type TaskDiskItem struct {
 	Active  bool     `json:"active"`
 	Adopted bool     `json:"adopted,omitempty"`
 	Bytes   *int64   `json:"bytes"`
+	Missing bool     `json:"missing,omitempty"`
 	Error   string   `json:"error,omitempty"`
 }
 
@@ -93,8 +95,8 @@ func ReadTaskDiskUsage(run string) (TaskDiskUsage, error) {
 		if w == nil || w.RemovedAt != nil {
 			continue
 		}
-		// Do not clean away a possible symlink before "..". The no-follow
-		// walker rejects parent components instead of opening another path.
+		// Leave parent components intact for openDiskDir to reject. Cleaning
+		// them away could hide a symlink and open a different path.
 		key := w.Path
 		if !strings.Contains(key+"/", "/../") {
 			key = resolveState(resolveHome(filepath.Clean(key)))
@@ -135,7 +137,10 @@ func (g *TaskDiskGroup) sort() {
 }
 
 func (g *TaskDiskGroup) add(item TaskDiskItem, size int64, err error) {
-	if err != nil {
+	if err == errMissingWorktreeRoot && !item.Active {
+		g.Missing++
+		item.Missing = true
+	} else if err != nil {
 		g.Unavailable++
 		item.Error = err.Error()
 	} else {
@@ -156,7 +161,8 @@ func openDiskDir(parent *os.File, name string) (*os.File, error) {
 	var fd int
 	var err error
 	if parent == nil {
-		if !filepath.IsAbs(name) || name == "/" {
+		// Reject ".." before a missing earlier component can mask it.
+		if !filepath.IsAbs(name) || name == "/" || filepath.Clean(name) != name {
 			return nil, errors.New("无效目录")
 		}
 		fd, err = openDirNoFollow("/")
@@ -216,8 +222,15 @@ func (g *TaskDiskGroup) readRecord(root *os.File, id, run string) (TaskMeta, err
 	return t, nil
 }
 
+var errMissingWorktreeRoot = errors.New("工作树目录不存在")
+
 func worktreeDiskBytes(path string, measured map[string]bool) (int64, error) {
 	dir, err := openDiskDir(nil, path)
+	// A missing .git or a file disappearing during the walk is a scan
+	// failure. Only opening the checkout root can establish its absence.
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, errMissingWorktreeRoot
+	}
 	if err != nil {
 		return 0, err
 	}

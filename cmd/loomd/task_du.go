@@ -48,9 +48,16 @@ func taskDU(args []string) error {
 }
 
 func printDiskGroup(title string, group providers.TaskDiskGroup) {
-	fmt.Printf("%s %d · 已统计 %s · 进行中 %s · 已结束 %s · 无法统计 %d\n",
-		title, len(group.Items), humanSize(group.Bytes), humanSize(group.ActiveBytes), humanSize(group.EndedBytes), group.Unavailable)
+	fmt.Printf("%s %d · 已统计 %s · 进行中 %s · 已结束 %s · 无法统计 %d",
+		title, len(group.Items)-group.Missing, humanSize(group.Bytes), humanSize(group.ActiveBytes), humanSize(group.EndedBytes), group.Unavailable)
+	if group.Missing != 0 {
+		fmt.Printf(" · 缺失 %d", group.Missing)
+	}
+	fmt.Println()
 	for _, item := range group.Items {
+		if item.Missing {
+			continue
+		}
 		state := "已结束"
 		if item.Active {
 			state = "进行中"
