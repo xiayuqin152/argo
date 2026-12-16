@@ -102,10 +102,14 @@ func TestGeneratedFilesAtLimit(t *testing.T) {
 	writeFiles(t, root, map[string]string{
 		".gitignore": "gen/\n",
 		"main.go":    "package p\n",
+		"gen/0.go":   "package p\n",
 		"gen/a.go":   "package p\nfunc First() {}\n",
 		"gen/b.go":   "package p\nfunc Extra() {}\n",
 	})
-	m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), Include: []string{"gen"}, MaxFiles: 1, MaxGenerated: 1})
+	// An unstaged deletion must free a slot even when ordinary files
+	// alone fall below MaxFiles.
+	git(t, root, "add", "main.go")
+	m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), Include: []string{"gen"}, MaxFiles: 2, MaxGenerated: 2})
 	defer m.Close()
 	build(t, m, root)
 	notify := func(p string, truncated bool) Status {
@@ -115,7 +119,7 @@ func TestGeneratedFilesAtLimit(t *testing.T) {
 		}
 		waitRoots(t, m, root)
 		st := m.Status([]string{root})[0]
-		if st.State != StateReady || st.Generated != 1 || st.GeneratedTruncated != truncated || !has(names(m, root), "First") {
+		if st.State != StateReady || st.Generated != 2 || st.GeneratedTruncated != truncated || !has(names(m, root), "First") {
 			t.Fatalf("after notifying %s: %+v %v", p, st, names(m, root))
 		}
 		return st

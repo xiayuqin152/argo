@@ -565,10 +565,14 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []stri
 	if err != nil {
 		return nil, nil, limits, err
 	}
+	var maxGenerated int
+	if len(x.cfg.include) > 0 {
+		maxGenerated = x.cfg.maxGen
+	}
 	// Replacing a directory (or retargeting its alias) can preserve every
 	// relative path, size and mtime. Only reuse files from the same root.
 	if paths == nil || dir != x.dir {
-		l, err := listFiles(ctx, x.root, x.cfg.maxFiles, nil)
+		l, err := listFiles(ctx, x.root, x.cfg.maxFiles, maxGenerated, nil)
 		if err != nil {
 			return nil, nil, limits, err
 		}
@@ -678,7 +682,7 @@ nextPath:
 	room := x.cfg.maxFiles - len(x.files) + len(stale)
 	if len(toList) > 0 && (room > 0 || x.overflow == "") {
 		var err error
-		l, err = listFiles(ctx, x.root, room, toList)
+		l, err = listFiles(ctx, x.root, room, maxGenerated, toList)
 		if errors.Is(err, syscall.E2BIG) {
 			// Long pathspecs or a large environment can still exceed ARG_MAX.
 			return x.plan(ctx, nil)

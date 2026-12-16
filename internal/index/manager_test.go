@@ -617,7 +617,7 @@ func TestListFilesForeignWorktreeColonPathAndOperationalErrors(t *testing.T) {
 		if err := os.RemoveAll(pinnedGitDir); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := gitListFiles(context.Background(), toctouChild, pinnedGitDir, 100, nil); err == nil || !isNotWorkTreeGitErr(err) {
+		if _, err := gitListFiles(context.Background(), toctouChild, pinnedGitDir, 100, 0, nil); err == nil || !isNotWorkTreeGitErr(err) {
 			t.Fatalf("gitListFiles after TOCTOU .git removal = %v, want non-worktree error (must not climb)", err)
 		}
 	})
@@ -1815,6 +1815,42 @@ func TestIncrementalAtFileLimit(t *testing.T) {
 	writeFiles(t, root, map[string]string{"spill": "now a regular file\n"})
 	if st := update("spill"); st.Truncated || st.Files != 1 {
 		t.Errorf("overflow directory replaced by file: %+v", st)
+	}
+}
+
+func TestLookupAfterTrackedDeletionAtFileLimit(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"a.go":   "package p\nfunc Open() {}\n",
+		"alt.go": "package p\nfunc open() {}\n",
+		"b.go":   "package p\ntype Z struct{ Open int }; type A struct{ Open int }\n",
+	})
+	git(t, root, "init", "-q")
+	git(t, root, "add", ".")
+	m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), MaxFiles: 2})
+	defer m.Close()
+	build(t, m, root)
+	roots := []string{root}
+	batch, err := m.LookupBatch(t.Context(), []string{"Open"}, roots, 1)
+	if err != nil || len(batch["Open"]) != 1 || batch["Open"][0].Path != filepath.Join(root, "a.go") {
+		t.Fatalf("initial lookup: %+v, %v", batch, err)
+	}
+
+	// The unstaged deletion still appears in git ls-files --cached.
+	if err := os.Remove(filepath.Join(root, "a.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Invalidate(root, "a.go"); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+	hits, total, err := m.Lookup(t.Context(), "Open", nil, roots)
+	if err != nil || total != 2 || len(hits) != 2 || hits[0].Container != "Z" || hits[1].Container != "A" {
+		t.Fatalf("after deletion: got %d matches %+v, %v; want both fields in b.go in source order", total, hits, err)
+	}
+	if st := m.Status(roots)[0]; st.Files != 2 || st.Truncated {
+		t.Errorf("only alt.go and b.go remain: %+v", st)
 	}
 }
 

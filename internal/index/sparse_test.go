@@ -45,7 +45,7 @@ func TestListFilesSkipsFilesOutsideAPartialCheckout(t *testing.T) {
 	gitIndex(t, wt, "sparse-checkout", "set", "--cone", "--", "src")
 	gitIndex(t, wt, "checkout")
 
-	l, err := listFiles(context.Background(), wt, 100, nil)
+	l, err := listFiles(context.Background(), wt, 100, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestListFilesSkipsFilesOutsideAPartialCheckout(t *testing.T) {
 	// A full checkout still lists both.
 	full := filepath.Join(base, "full")
 	gitIndex(t, repo, "worktree", "add", "-q", "-b", "full", full)
-	l, err = listFiles(context.Background(), full, 100, nil)
+	l, err = listFiles(context.Background(), full, 100, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
