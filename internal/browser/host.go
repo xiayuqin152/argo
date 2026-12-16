@@ -32,13 +32,41 @@ func (g *grant) covers(ws string) bool {
 }
 
 type pendingCall struct {
-	id        int64
-	epoch     string
-	tab, op   string
-	workspace string
-	token     string
-	ch        chan hostReply
-	caller    Caller
+	id         int64
+	epoch      string
+	tab, op    string
+	token      string
+	ch         chan hostReply
+	caller     Caller
+	cancel     context.CancelCauseFunc
+	agentWrite bool
+}
+
+func (h *Hub) checkCallPageLocked(p *pendingCall) error {
+	if p.op == "open" {
+		return nil // The reserved tab joins the catalog after the reply.
+	}
+	t, err := h.commandPageLocked(p.caller, p.tab, p.op)
+	if err != nil {
+		return err
+	}
+	if p.agentWrite && (t.Takeover || h.asks[p.tab]) {
+		return faultFor("takeover", ErrTakeover)
+	}
+	return nil
+}
+
+// Only committed page changes and ask-user reservations affect pending work.
+func (h *Hub) cancelInvalidCallsLocked() {
+	if h.host == nil {
+		return
+	}
+	for id, p := range h.host.pending {
+		if err := h.checkCallPageLocked(p); err != nil {
+			delete(h.host.pending, id)
+			p.cancel(err)
+		}
+	}
 }
 
 // hostMutex is a zero-value outbound lock. Callers can leave the queue before
@@ -103,12 +131,9 @@ type host struct {
 }
 
 type hostReply struct {
-	ID     int64           `json:"id"`
-	OK     bool            `json:"ok"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  string          `json:"error,omitempty"`
-	Code   string          `json:"code,omitempty"`
-	parsed map[string]any
+	OK          bool
+	Code, Error string
+	result      hostResult
 }
 
 type hostResult struct {
@@ -448,28 +473,10 @@ func (h *Hub) detachLocked(hs *host, reason, code string) bool {
 }
 
 func failPendingLocked(hs *host, code, msg string) {
-	ids := make([]int64, 0, len(hs.pending))
 	for id, p := range hs.pending {
 		delete(hs.pending, id)
-		ids = append(ids, id)
-		select {
-		case p.ch <- hostReply{ID: id, Error: msg, Code: code}:
-		default:
-		}
+		p.cancel(faultFor(code, msg))
 	}
-	if len(ids) == 0 {
-		return
-	}
-	// Tell the native host to abort the tasks. The callers already have their
-	// failure; this is best-effort and runs outside h.mu.
-	epoch := hs.epoch
-	go func() {
-		for _, id := range ids {
-			hs.outMu.Lock()
-			_ = hs.send(context.Background(), map[string]any{"type": "cancel", "id": id, "epoch": epoch, "reason": "revoked", "message": msg})
-			hs.outMu.Unlock()
-		}
-	}()
 }
 
 func (h *Hub) readyTimeout(hs *host) {
@@ -1173,99 +1180,88 @@ func (h *Hub) handleEvent(hs *host, m hostMessage) {
 	h.publishEvent(ws, out)
 }
 
+func decodeHostReply(op string, m *hostMessage) hostReply {
+	if !m.OK {
+		return hostReply{Code: m.Code, Error: m.Error}
+	}
+	// Success requires a result and no contradictory error fields.
+	if m.Error != "" || m.Code != "" || len(m.Result) == 0 || string(m.Result) == "null" {
+		msg := m.Error
+		if msg == "" {
+			msg = "本地浏览器 reply 缺少有效 result 或包含矛盾错误字段"
+		}
+		return hostReply{Code: m.Code, Error: msg}
+	}
+	var result hostResult
+	if op == "open" {
+		result.raw = m.Result // open decodes directly into its typed tabState.
+	} else if json.Unmarshal(m.Result, &result.obj) != nil || result.obj == nil {
+		return hostReply{Code: "failed", Error: "本地浏览器 reply result 不是 JSON 对象"}
+	}
+	return hostReply{OK: true, result: result}
+}
+
 func (h *Hub) handleReply(hs *host, m hostMessage) {
 	id, err := intID(m.ID)
 	if err != nil {
 		return
 	}
-	var (
-		obj    map[string]any
-		objErr error
-	)
-	if m.OK && m.Error == "" && m.Code == "" && len(m.Result) > 0 && string(m.Result) != "null" {
-		objErr = json.Unmarshal(m.Result, &obj)
-	}
+	// A late capture can be several MiB. Drop it before decoding, then
+	// recheck the request because it can end while we decode without mu.
 	h.mu.Lock()
-	if h.host != hs {
-		h.mu.Unlock()
+	p := hs.pending[id]
+	h.mu.Unlock()
+	if p == nil {
 		return
 	}
-	p := hs.pending[id]
-	if p != nil {
-		delete(hs.pending, id)
-	}
-	if p == nil {
+	rep := decodeHostReply(p.op, &m)
+	h.mu.Lock()
+	if h.host != hs || hs.pending[id] != p {
 		h.mu.Unlock()
 		return
 	}
 	// A success is valid only for the exact grant/scope/epoch that issued the
 	// command. A revoke/regrant between send and reply must not deliver a
 	// success or allow its caller to commit catalog state.
-	if m.OK && (p.epoch != hs.epoch || hs.grant == nil || hs.grant.token != p.token ||
-		!hs.grant.covers(p.workspace) || !h.now().Before(hs.grant.expiresAt)) {
-		m.OK = false
-		m.Code = "control_revoked"
-		m.Error = "浏览器操作授权已撤销或过期"
+	if m.OK && (p.epoch != hs.epoch || !h.grantStillValidLocked(hs, p.token, p.caller.WS)) {
+		rep = hostReply{Code: "control_revoked", Error: "浏览器操作授权已撤销或过期"}
 	}
-	if m.OK {
-		// The host reply contract distinguishes a successful empty object from
-		// a missing/null/contradictory result.
-		if m.Error != "" || m.Code != "" || len(m.Result) == 0 || string(m.Result) == "null" {
-			m.OK = false
-			if m.Code == "" {
-				m.Code = "failed"
-			}
-			if m.Error == "" {
-				m.Error = "本地浏览器 reply 缺少有效 result 或包含矛盾错误字段"
-			}
-		} else if objErr != nil || obj == nil {
-			m.OK = false
-			m.Code = "failed"
-			m.Error = "本地浏览器 reply result 不是 JSON 对象"
-		}
-	} else {
-		if m.Code == "" {
-			m.Code = "failed"
-		}
-		if m.Error == "" {
-			m.Error = "本地浏览器命令失败"
-		}
-	}
-	if m.OK {
+	if page, ok := rep.result.obj["page"].(map[string]any); ok {
 		t := h.findLocked(p.tab)
-		if t != nil && t.WS == p.workspace && h.canOperateLocked(p.caller, t) {
-			if page, ok := obj["page"].(map[string]any); ok {
-				urlStr, _ := page["url"].(string)
-				navigated, _ := page["navigated"].(bool)
-				if urlStr != "" && (navigates(p.op) || navigated) {
-					action := p.caller.auditAction
-					if action == "" {
-						action = "navigate"
-					}
-					h.auditLocked(hs, p.caller, p.tab, action, urlStr)
-				}
+		urlStr, _ := page["url"].(string)
+		navigated, _ := page["navigated"].(bool)
+		if urlStr != "" && (navigates(p.op) || navigated) &&
+			t != nil && t.WS == p.caller.WS && h.canOperateLocked(p.caller, t) {
+			action := p.caller.auditAction
+			if action == "" {
+				action = "navigate"
 			}
+			h.auditLocked(hs, p.caller, p.tab, action, urlStr)
 		}
 	}
-	auditDirty := h.auditDirtySeq > h.auditFlushedSeq
-	h.mu.Unlock()
-	if auditDirty {
+	if h.auditDirtySeq > h.auditFlushedSeq {
+		h.mu.Unlock()
 		h.flushAudit()
+		h.mu.Lock()
+		if hs.pending[id] != p {
+			h.mu.Unlock()
+			return
+		}
 	}
-	rep := hostReply{ID: id, OK: m.OK, Result: m.Result, Error: m.Error, Code: m.Code}
-	if m.OK {
-		rep.parsed = obj
-	}
-	select {
-	case p.ch <- rep:
-	default:
-	}
+	delete(hs.pending, id)
+	p.ch <- rep // buffered, exactly one reply per pending ID
+	h.mu.Unlock()
 }
 
-func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, op string, args map[string]any, timeout time.Duration, rev uint64, tabMeta *Tab) (hostResult, int64, error) {
+func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, op string, args map[string]any, timeout time.Duration, rev uint64, tabMeta *Tab) (hostResult, int64, error) {
 	if ctx.Err() != nil {
 		return hostResult{}, 0, fault(409, "cancelled", "浏览器命令已取消")
 	}
+	// One deadline covers both outbound queues, the write and the reply.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	timer := time.AfterFunc(timeout, func() { cancel(faultFor("timeout", "浏览器命令超时")) })
+	defer timer.Stop()
 	h.mu.Lock()
 	if h.host != hs || h.closed {
 		h.mu.Unlock()
@@ -1275,7 +1271,7 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, 
 		h.mu.Unlock()
 		return hostResult{}, 0, fault(503, "host_not_ready", "本地浏览器尚未就绪")
 	}
-	if !h.grantStillValidLocked(hs, token, ws) {
+	if !h.grantStillValidLocked(hs, token, c.WS) {
 		h.mu.Unlock()
 		return hostResult{}, 0, fault(409, "control_revoked", "浏览器操作授权已撤销或过期")
 	}
@@ -1285,100 +1281,82 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, 
 	if op == "reload" && args["hard"] == true {
 		c.auditAction = "hard_reload"
 	}
-	p := &pendingCall{id: id, epoch: hs.epoch, tab: tab, op: op, workspace: ws, token: token, ch: make(chan hostReply, 1), caller: c}
+	p := &pendingCall{id: id, epoch: hs.epoch, tab: tab, op: op, token: token, ch: make(chan hostReply, 1), caller: c, cancel: cancel}
+	// ask-user itself reserves the page for the user.
+	p.agentWrite = !c.User && op != "ask-user" && !commandReadOnly(op, args)
+	if err := h.checkCallPageLocked(p); err != nil {
+		h.mu.Unlock()
+		return hostResult{}, 0, err
+	}
 	hs.pending[id] = p
 	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		delete(hs.pending, id)
-		h.mu.Unlock()
-	}()
 
-	msg := map[string]any{"type": "command", "id": id, "epoch": hs.epoch, "grant": token, "workspace": ws, "tab": tab, "op": op, "args": args, "caller": map[string]any{"run": c.Run, "terminal": c.Terminal, "user": c.User}, "catalogRevision": rev, "deadlineMs": timeout.Milliseconds()}
+	msg := map[string]any{"type": "command", "id": id, "epoch": p.epoch, "grant": token, "workspace": c.WS, "tab": tab, "op": op, "args": args, "caller": map[string]any{"run": c.Run, "terminal": c.Terminal, "user": c.User}, "catalogRevision": rev, "deadlineMs": timeout.Milliseconds()}
 	if tabMeta != nil {
 		msg["tabMeta"] = tabMeta
 	}
-	// Serialize the catalog and the command on one outbound lock. A command
-	// carrying a revision the host has not seen is preceded by a full catalog.
-	if err := hs.outMu.LockContext(ctx); err != nil {
-		return hostResult{}, id, fault(409, "cancelled", "浏览器命令已取消")
+	// An in-flight socket write must finish even when its caller leaves.
+	// Only a command that made it onto the wire needs a cancel.
+	sent := make(chan bool, 1)
+	go func() {
+		err := h.sendCommand(ctx, hs, p, grantSeq, rev, msg)
+		sent <- err == nil
+		if err != nil && ctx.Err() == nil {
+			if _, ok := err.(*Fault); !ok {
+				err = faultFor("client_unavailable", "发送浏览器命令失败："+err.Error())
+			}
+			cancel(err)
+		}
+	}()
+	select {
+	case rep := <-p.ch:
+		if ctx.Err() == nil {
+			if !rep.OK {
+				return hostResult{}, id, hostError(rep)
+			}
+			return rep.result, id, nil
+		}
+	case <-ctx.Done():
 	}
+	err := context.Cause(ctx)
+	if _, ok := err.(*Fault); !ok {
+		err = faultFor("cancelled", "浏览器命令已取消")
+	}
+	h.cancelPending(hs, p, sent, err)
+	if op == "open" {
+		return hostResult{}, 0, err // cancelPending owns rollback, after cancel.
+	}
+	return hostResult{}, id, err
+}
+
+// A command carrying an unseen revision must follow its catalog on the wire.
+func (h *Hub) sendCommand(ctx context.Context, hs *host, p *pendingCall, grantSeq, rev uint64, msg map[string]any) error {
+	if err := hs.outMu.LockContext(ctx); err != nil {
+		return err
+	}
+	defer hs.outMu.Unlock()
 	h.mu.Lock()
-	connected := h.host == hs
-	current := hs.grantSeq == grantSeq && h.grantStillValidLocked(hs, token, ws)
-	sent := hs.sentRevision
+	if h.host != hs {
+		h.mu.Unlock()
+		return faultFor("client_unavailable", "本地浏览器连接已结束")
+	}
+	if hs.grantSeq != grantSeq || !h.grantStillValidLocked(hs, p.token, p.caller.WS) {
+		h.mu.Unlock()
+		return faultFor("control_revoked", "浏览器操作授权已撤销或过期")
+	}
 	latest := h.state.Revision
 	var catalogMsg map[string]any
-	if current && sent < rev {
+	if hs.sentRevision < rev {
 		catalogMsg = map[string]any{"type": "catalog", "epoch": hs.epoch, "revision": latest, "catalog": h.catalogLocked()}
 	}
 	h.mu.Unlock()
-	if !current {
-		hs.outMu.Unlock()
-		if !connected {
-			return hostResult{}, 0, fault(503, "client_unavailable", "本地浏览器连接已结束")
-		}
-		return hostResult{}, id, fault(409, "control_revoked", "浏览器操作授权已撤销或过期")
-	}
 	if catalogMsg != nil {
 		if err := hs.send(ctx, catalogMsg); err != nil {
-			hs.outMu.Unlock()
-			if err == context.Canceled || err == context.DeadlineExceeded {
-				return hostResult{}, id, fault(409, "cancelled", "浏览器命令已取消")
-			}
-			return hostResult{}, id, fault(503, "client_unavailable", "发送浏览器目录失败："+err.Error())
+			return err
 		}
 		hs.sentRevision = latest
 	}
-	if err := hs.send(ctx, msg); err != nil {
-		hs.outMu.Unlock()
-		if err == context.Canceled || err == context.DeadlineExceeded {
-			return hostResult{}, id, fault(409, "cancelled", "浏览器命令已取消")
-		}
-		return hostResult{}, id, fault(503, "client_unavailable", "发送浏览器命令失败："+err.Error())
-	}
-	hs.outMu.Unlock()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case rep := <-p.ch:
-		if !rep.OK {
-			if rep.Code == "" {
-				rep.Code = "failed"
-			}
-			if rep.Error == "" {
-				rep.Error = "本地浏览器命令失败"
-			}
-			return hostResult{}, id, hostError(rep)
-		}
-		if rep.Error != "" || rep.Code != "" {
-			if rep.Code == "" {
-				rep.Code = "failed"
-			}
-			if rep.Error == "" {
-				rep.Error = "本地浏览器命令失败"
-			}
-			return hostResult{}, id, hostError(rep)
-		}
-		if len(rep.Result) == 0 || string(rep.Result) == "null" {
-			return hostResult{}, id, fault(500, "failed", "本地浏览器 reply 缺少 result")
-		}
-		obj := rep.parsed
-		if obj == nil {
-			if json.Unmarshal(rep.Result, &obj) != nil || obj == nil {
-				return hostResult{}, id, fault(500, "failed", "本地浏览器 reply result 不是 JSON 对象")
-			}
-		}
-		return hostResult{raw: rep.Result, obj: obj}, id, nil
-	case <-hs.done:
-		return hostResult{}, id, fault(503, "client_unavailable", "本地浏览器连接已结束，命令未完成")
-	case <-ctx.Done():
-		h.cancelPending(hs, id, "timeout", "调用方已取消")
-		return hostResult{}, id, fault(409, "cancelled", "浏览器命令已取消")
-	case <-timer.C:
-		h.cancelPending(hs, id, "timeout", "浏览器命令超时")
-		return hostResult{}, id, fault(504, "timeout", "浏览器命令超时")
-	}
+	return hs.send(ctx, msg)
 }
 
 func (h *Hub) rollbackOpen(hs *host, id int64, tab, reason string) {
@@ -1388,11 +1366,29 @@ func (h *Hub) rollbackOpen(hs *host, id int64, tab, reason string) {
 	_ = hs.send(context.Background(), map[string]any{"type": "rollback", "id": id, "epoch": hs.epoch, "tab": tab, "reason": reason})
 }
 
-func (h *Hub) cancelPending(hs *host, id int64, reason, msg string) {
+func (h *Hub) cancelPending(hs *host, p *pendingCall, sent <-chan bool, err error) {
 	h.mu.Lock()
-	delete(hs.pending, id)
+	delete(hs.pending, p.id)
 	h.mu.Unlock()
-	_ = hs.send(context.Background(), map[string]any{"type": "cancel", "id": id, "epoch": hs.epoch, "reason": reason, "message": msg})
+	reason := "timeout"
+	switch faultCode(err) {
+	case "control_revoked", "forbidden", "takeover":
+		reason = "revoked"
+	case "tab_not_found":
+		reason = "closed"
+	case "client_unavailable":
+		return
+	}
+	// Don't hold the caller (or its ask-user reservation) behind a slow host.
+	go func() {
+		if !<-sent {
+			return
+		}
+		_ = hs.send(context.Background(), map[string]any{"type": "cancel", "id": p.id, "epoch": p.epoch, "reason": reason, "message": err.Error()})
+		if p.op == "open" {
+			h.rollbackOpen(hs, p.id, p.tab, "revoked")
+		}
+	}()
 }
 
 func hostError(rep hostReply) error {
@@ -1405,7 +1401,7 @@ func hostError(rep hostReply) error {
 		code, status, exit = "failed", 500, 1
 	}
 	if rep.Error == "" {
-		rep.Error = "本地浏览器执行失败"
+		rep.Error = "本地浏览器命令失败"
 	}
 	return &Fault{Message: rep.Error, Code: code, Status: status, Exit: exit}
 }

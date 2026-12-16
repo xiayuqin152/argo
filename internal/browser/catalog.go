@@ -294,6 +294,7 @@ func (h *Hub) saveLocked() (err error) {
 		return err
 	}
 	h.saved = b
+	h.cancelInvalidCallsLocked()
 	return nil
 }
 
@@ -340,12 +341,6 @@ func (h *Hub) removeTabLocked(id string) bool {
 			continue
 		}
 		if h.host != nil {
-			for callID, pending := range h.host.pending {
-				if pending.tab == id && pending.op == "ask-user" {
-					delete(h.host.pending, callID)
-					pending.ch <- hostReply{ID: callID, Code: "client_unavailable", Error: "浏览器当前不可用：标签已关闭"}
-				}
-			}
 			delete(h.host.seq, id)
 			delete(h.host.idle, id)
 		}

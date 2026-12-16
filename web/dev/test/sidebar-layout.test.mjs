@@ -154,7 +154,7 @@ function createSidebarPage({ agentsByWs = null, pinnedWorkspaces = [], pinnedPro
       getRoot: () => sideNode,
       getTree: () => treeEl,
       getSearch: () => searchEl,
-      getStatusFilter, setStatusFilter,
+      getStatusFilter, setStatusFilter, revealWorkspace,
       collapse: (id) => toggleWorkspace(id),
       toggleProj: (id) => toggleProject(id),
       setQuery: (value) => { q = value; searchEl.value = value; render(); },
@@ -480,6 +480,20 @@ test('quick status filters narrow tree with live counts, transiently expand coll
   assert.equal(pill('working').querySelector('.sb-agent-filter-count').textContent, '1');
   assert.equal(pill('attention').querySelector('.sb-agent-filter-count').textContent, '2');
   assert.equal(pill('pinned').querySelector('.sb-agent-filter-count').textContent, '1');
+
+  const direct = filterBar.querySelector('.sb-scope');
+  assert.equal(direct.querySelector('[data-filter="working"]'), pill('working'));
+  assert.equal(direct.querySelector('[data-filter="all"]'), pill('all'));
+  assert.equal(filterBar.querySelector('.sb-filter-hint'), null);
+  pill('working').click();
+  p.revealWorkspace('w1', { preserveFilter: true });
+  p.render();
+  assert.equal(p.getStatusFilter(), 'working');
+  assert.equal(pill('working').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(JSON.parse(p.storage.getItem('loom.sidebar.workspaces.collapsed:host')), ['w1']);
+  pill('working').click();
+  assert.equal(p.getStatusFilter(), 'working');
+  pill('all').click();
 
   // Click 'unseen': transiently expands collapsed w1 and shows only t-unseen.
   pill('unseen').click();

@@ -76,7 +76,7 @@ import { workspacePinItems, projectPinItems, toggleProjectPin } from './project-
 import { repoImportPanel } from './repo-import.js';
 import { externalSessionsGroup } from './external-sessions.js';
 
-let el, treeEl, searchEl, hooks, filterLabel, filterHint, filterBarEl, filterButtons, seenBarEl, seenCountEl;
+let el, treeEl, searchEl, hooks, filterLabel, extraFilters, filterButtons, seenBarEl, seenCountEl;
 let loadError = null;
 // Until the first Project/Workspace list answers, an empty list is not 「暂无项目」:
 // a slow first read showed that empty state (and a 0 count) for a round trip.
@@ -120,21 +120,17 @@ function unseenFocusedCards(terminals = agentTerminals()) {
   return candidates;
 }
 function syncTriageBars(counts, pinnedCount, unseenCardCount) {
-  if (filterBarEl && filterButtons) {
-    const selected = statusFilter !== 'all';
-    const showBar = selected || counts.unseen || counts.working || counts.attention || pinnedCount;
-    filterBarEl.hidden = !showBar;
-    if (!showBar) filterBarEl.open = false;
-    const label = selected ? filterButtons[statusFilter].label : '项目';
+  if (filterButtons) {
+    const extra = statusFilter !== 'all' && statusFilter !== 'working';
+    const label = extra ? filterButtons[statusFilter].label : '项目';
     if (filterLabel.textContent !== label) filterLabel.textContent = label;
-    const hint = selected ? '' : counts.attention ? `${counts.attention} 待处理` : counts.unseen ? `${counts.unseen} 未读` : '';
-    if (filterHint.textContent !== hint) filterHint.textContent = hint;
-    const tone = counts.attention ? 'attention' : 'unseen';
-    if (filterHint.dataset.tone !== tone) filterHint.dataset.tone = tone;
+    const enabled = !!(extra || counts.unseen || counts.attention || pinnedCount);
+    if (!enabled) extraFilters.open = false;
+    extraFilters.hidden = !enabled;
     const spec = [
       ['all', null, true],
       ['unseen', counts.unseen, counts.unseen > 0 || statusFilter === 'unseen'],
-      ['working', counts.working, counts.working > 0 || statusFilter === 'working'],
+      ['working', counts.working, true],
       ['attention', counts.attention, counts.attention > 0 || statusFilter === 'attention'],
       ['pinned', pinnedCount, pinnedCount > 0 || statusFilter === 'pinned'],
     ];
@@ -414,7 +410,6 @@ export function initSidebar(node, hk) {
     }
   });
   filterLabel = h('span.sb-filter-label', '项目');
-  filterHint = h('span.sb-filter-hint');
   const makeFilterBtn = (id, label, short = label) => {
     const countEl = id === 'all' ? null : h('span.sb-agent-filter-count', { 'aria-hidden': 'true' });
     const btn = h('button.sb-agent-filter', {
@@ -422,11 +417,14 @@ export function initSidebar(node, hk) {
       dataset: { filter: id },
       'aria-pressed': id === 'all' ? 'true' : 'false',
       'aria-label': `筛选：${label}`,
-      title: id === 'all' ? '显示全部工作区与 Agent' : `只看${label}（再次点击或按 Esc 恢复全部）`,
+      title: id === 'all' ? '显示全部项目和会话' : `只看${label}（Esc 恢复全部）`,
       onclick: () => {
-        statusFilter = statusFilter === id ? 'all' : id;
-        closeFilters();
-        render();
+        const direct = id === 'all' || id === 'working';
+        if (extraFilters.open) {
+          extraFilters.open = false;
+          if (!direct) trigger.focus();
+        }
+        setStatusFilter(!direct && statusFilter === id ? 'all' : id);
       },
     }, h('span.sb-agent-filter-label', short), countEl);
     return { id, label, btn, countEl };
@@ -439,8 +437,7 @@ export function initSidebar(node, hk) {
     pinned: makeFilterBtn('pinned', '已固定', '固定'),
   };
   // Keep the tree at a fixed height while statuses arrive under the pointer.
-  const trigger = h('summary', { title: '按状态筛选项目和会话' }, filterLabel, icon('chevron'), filterHint);
-  const closeFilters = () => { filterBarEl.open = false; trigger.focus(); };
+  const trigger = h('summary', { title: '其他筛选与已读操作' }, filterLabel, icon('chevron'));
   seenCountEl = h('span.sb-agent-seen-count.sr-only');
   seenBarEl = h('div.sb-agent-seen-bar', { hidden: true },
     h('button.sb-agent-seen-btn', {
@@ -464,21 +461,25 @@ export function initSidebar(node, hk) {
       },
     }, '全部已读'),
     seenCountEl);
-  filterBarEl = h('details.sb-agent-filters', {
+  extraFilters = h('details.sb-filter-extra', {
     hidden: true,
+    onfocusout: (e) => {
+      if (e.relatedTarget && !extraFilters.contains(e.relatedTarget)) extraFilters.open = false;
+    },
+  }, trigger, h('div.sb-filter-menu', { role: 'group', 'aria-label': '其他筛选' },
+    filterButtons.unseen.btn, filterButtons.attention.btn, filterButtons.pinned.btn, seenBarEl));
+  const filterBarEl = h('div.sb-agent-filters', {
+    hidden: false,
     onkeydown: (e) => {
-      if (e.key !== 'Escape' || !filterBarEl.open && statusFilter === 'all') return;
+      if (e.key !== 'Escape' || !extraFilters.open && statusFilter === 'all') return;
       e.preventDefault(); e.stopPropagation();
-      if (filterBarEl.open) closeFilters();
+      if (extraFilters.open) { extraFilters.open = false; trigger.focus(); }
       else setStatusFilter('all');
     },
-    onfocusout: (e) => {
-      if (e.relatedTarget && !filterBarEl.contains(e.relatedTarget)) filterBarEl.open = false;
-    },
-  }, trigger, h('div.sb-filter-menu', { role: 'group', 'aria-label': '按状态筛选 Agent' },
-    Object.values(filterButtons).map(({ btn }) => btn), seenBarEl));
+  }, extraFilters, h('span.sb-title', '项目'),
+  h('div.sb-scope', { role: 'group', 'aria-label': '会话筛选' }, filterButtons.all.btn, filterButtons.working.btn));
   document.addEventListener('pointerdown', (e) => {
-    if (filterBarEl.open && !filterBarEl.contains(e.target)) filterBarEl.open = false;
+    if (extraFilters.open && !extraFilters.contains(e.target)) extraFilters.open = false;
   });
   const openMore = ({ currentTarget: anchor }) => {
     const rect = anchor.getBoundingClientRect();
@@ -516,7 +517,7 @@ export function initSidebar(node, hk) {
       h('button.sb-nav-item', { type: 'button', title: '后台任务', onclick: () => bus.emit('run', 'taskHistory') }, '后台任务'),
       h('button.sb-nav-item.sb-more', { type: 'button', 'aria-haspopup': 'menu', 'aria-label': '更多工具', title: '更多工具', onclick: openMore }, icon('more'))),
     h('div.sb-search', icon('search'), searchEl),
-    h('div.sb-head', filterBarEl, h('span.sb-title', '项目'),
+    h('div.sb-head', filterBarEl,
       h('button.icon-btn', { type: 'button', title: '新建项目', 'aria-label': '新建项目', onclick: () => newProject() }, icon('folderPlus'))),
     awayTip(),
     treeEl,
@@ -782,9 +783,15 @@ export async function retireIdleAgents() {
   toast(parts.join('；'), r.failed.length ? 'err' : r.skipped.length ? 'warn' : undefined);
   return true;
 }
-export function revealWorkspace(id) {
+export function revealWorkspace(id, { preserveFilter = false } = {}) {
   const cancelled = !!(renaming?.composing || renaming?.cancelOnBlur);
   if (cancelled) renaming = null;
+  // The filtered tree expands matches transiently. Selecting one must not
+  // rewrite its parent collapse preferences or the user's active query.
+  if (preserveFilter && (q || statusFilter !== 'all')) {
+    if (cancelled) render();
+    return;
+  }
   const ws = app.workspaces.find((w) => w.id === id);
   const entry = ws && workspaceLineage(app.workspaces).find((e) => e.id === id);
   let changed = false;
@@ -1149,7 +1156,7 @@ function renderPinned({ view, focused, workspaces }, { projectMap, multi, needle
       label: [ws.name, multi && view.name, ws.status && `人工状态 ${workspaceStatusLabel(ws.status)}`, '已固定', entry.hasChildren && `${entry.childIds.length} 个直接子工作区`, project?.name].filter(Boolean).join('，'),
       title: `${ws.name}${multi ? `\n${view.name}` : ''}\n已固定到顶部${project ? `\n${project.name}` : ''}`,
       kids: [statusEl(status || 'idle'), icon('pin', 'ic'), h('div.ws-identity', workspaceName(ws, view.id)), workspaceStatusMark(ws), project ? h('span.br', project.name) : null],
-      onClick: (e) => { revealWorkspace(ws.id); hooks.pick(ws.id, null, view.id, { focus: !!e?.detail }); },
+      onClick: (e) => { hooks.pick(ws.id, null, view.id, { focus: !!e?.detail }); },
       onToggle: entry.hasChildren ? () => toggleWorkspace(ws.id, view.id) : null,
       menu: (x, y) => wsMenu(x, y, liveWs(ws)),
     });
@@ -1485,7 +1492,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         // FT58-03: a pointer click goes to work (the keyboard into the
         // terminal); Enter while browsing the tree (a click with detail 0)
         // keeps the keyboard in the sidebar.
-        onClick: (e) => { revealWorkspace(ws.id); hooks.pick(ws.id, null, hostID, { focus: !!e?.detail }); },
+        onClick: (e) => { hooks.pick(ws.id, null, hostID, { focus: !!e?.detail }); },
         onToggle: (items.length || tasks.size || entry.hasChildren) ? () => toggleWorkspace(ws.id, hostID) : null,
         menu: focused ? (x, y) => wsMenu(x, y, liveWs(ws)) : null,
         actions: focused ? h('div.row-actions',

@@ -407,6 +407,8 @@ try {
     return unread && label && color(unread) === color(label) && color(unread) !== color(read) &&
       color(unread) !== getComputedStyle(document.querySelector('.sb-title')).color;
   })()`), '未读圆点与未看文字同色，区别于已读和次要文字');
+  ok(await ev(`!document.querySelector('.sb-filter-hint') && !!document.querySelector('.sb-scope [data-filter=working]')?.getClientRects().length`), '未读落在对应会话，运行中无需先打开菜单');
+  await shot('project-scope-unread');
   const pinnedOrder = await sidebarAgentOrder();
   await ev(`__loom.app.settings.sidebarFollowOnPress=false; __loom.term.focusTerminal(${JSON.stringify(term2)})`);
   await until(`__loom.term.currentTerminalId() === ${JSON.stringify(term2)}`, '先打开另一 Agent');
@@ -426,6 +428,17 @@ try {
   ok(afterOrder === pinnedOrder, `OR-006：点击查看已完成的 Agent 不改变侧栏顺序（${pinnedOrder} -> ${afterOrder}）`);
   await ev(`Object.assign(window.__extra[${JSON.stringify(run1)}], { state:'working', stateText:'运行中' }); window.__extra[${JSON.stringify(run1)}].queued=2; __loom.agents.refreshWs(${JSON.stringify(wsId)})`);
   await until(`document.querySelector('.ws-row[data-id="ws:${wsId}"]').getAttribute('aria-label').includes('运行中')`, 'Workspace 运行聚合');
+  await ev(`__loom.app.settings.sidebarFollowOnPress=true; __loom.term.focusTerminal(${JSON.stringify(term2)})`);
+  await until(`__loom.term.currentTerminalId() === ${JSON.stringify(term2)}`, '切换到非运行会话');
+  await click(q('.sb-scope [data-filter="working"]'));
+  await until(`!!document.querySelector('.agent-row[data-id="agent:${term1}"]') && !document.querySelector('.agent-row[data-id="agent:${term2}"]')`, '单击运行中只保留活动会话');
+  await click(q(`.agent-row[data-id="agent:${term1}"]`));
+  await until(`__loom.term.currentTerminalId() === ${JSON.stringify(term1)}`, '打开筛选中的会话');
+  ok(await ev(`__loom.sidebar.getStatusFilter() === 'working' && document.querySelector('.sb-scope [data-filter="working"]').getAttribute('aria-pressed') === 'true' && !document.querySelector('.agent-row[data-id="agent:${term2}"]')`), '打开会话仍保持运行中筛选');
+  await shot('project-scope-working');
+  await click(q('.sb-scope [data-filter="all"]'));
+  await until(`!!document.querySelector('.agent-row[data-id="agent:${term2}"]')`, '单击全部恢复其余会话');
+  await ev(`__loom.app.settings.sidebarFollowOnPress=false`);
   ok(await ev(`document.querySelector('.project-row[data-id="project:${ws.projectId}"]').getAttribute('aria-label').includes('2 排队') && !!document.querySelector('.ws-row[data-id="ws:${wsId}"] .st.active')`), 'Project/Workspace 聚合运行与队列状态，读屏可读');
   await ev(`__loom.sidebar.openActivities(__loom.app.ws)`, { await: false });
   await until(`!!document.querySelector('.dialog [data-run="${run1}"] .dq-badge')`, '活动会话保留 delivery 队列徽标');

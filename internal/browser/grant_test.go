@@ -118,21 +118,35 @@ func grantPipeEnvWith(t *testing.T, tune func(*Options)) (*brokerEnv, *fakeHost)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(h.Close)
+	e := &brokerEnv{h: h}
+	return e, e.dialPipe(t)
+}
+
+func serveBrowserPipe(t *testing.T, handler http.Handler) net.Conn {
+	t.Helper()
 	peer, backend := net.Pipe()
 	listener := &grantPipeListener{conn: backend, done: make(chan struct{})}
-	server := &http.Server{Handler: http.HandlerFunc(h.serveHost)}
+	server := &http.Server{Handler: handler}
 	go server.Serve(listener)
 	t.Cleanup(func() {
 		_ = peer.Close()
 		_ = backend.Close()
 		_ = server.Close()
-		h.Close()
 	})
+	return peer
+}
+
+func pipeHTTPClient(peer net.Conn) *http.Client {
+	return &http.Client{Transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return peer, nil }}}
+}
+
+func (e *brokerEnv) dialPipe(t *testing.T) *fakeHost {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return peer, nil }}
 	conn, _, err := websocket.Dial(ctx, "ws://grant.test/", &websocket.DialOptions{
-		HTTPClient: &http.Client{Transport: transport},
+		HTTPClient: pipeHTTPClient(serveBrowserPipe(t, http.HandlerFunc(e.h.serveHost))),
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + brokerToken}, "Origin": {"http://grant.test"}},
 	})
 	if err != nil {
@@ -145,9 +159,8 @@ func grantPipeEnvWith(t *testing.T, tune func(*Options)) (*brokerEnv, *fakeHost)
 		t.Fatalf("hello: %+v", hello)
 	}
 	f.epoch, f.rev = hello.Epoch, hello.Revision
-	e := &brokerEnv{h: h}
 	e.waitReady(t, f)
-	return e, f
+	return f
 }
 
 func grantWithoutReadingState(t *testing.T, h *Hub, f *fakeHost) {
