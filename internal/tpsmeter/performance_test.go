@@ -1,6 +1,7 @@
 package tpsmeter
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sync"
@@ -65,7 +66,8 @@ func TestPerformanceExactTranscriptAndCopies(t *testing.T) {
 	wantPerformance(t, s, "claude", b, fork, Performance{OutputPerSecond: 22})
 }
 
-func TestPerformanceLatestMeasurements(t *testing.T) {
+func codexPerformanceRig(t *testing.T) (*Service, *clock, string) {
+	t.Helper()
 	home := usagestats.Home{Engine: "codex", Path: t.TempDir()}
 	path := filepath.Join(home.Path, "sessions", "rollout-session.jsonl")
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -73,22 +75,27 @@ func TestPerformanceLatestMeasurements(t *testing.T) {
 	}
 	clock := newClock(at(30))
 	s := New(Options{Homes: func() []usagestats.Home { return []usagestats.Home{home} }, Now: clock.now})
-	defer s.Close()
+	t.Cleanup(s.Close)
+	return s, clock, path
+}
+
+func TestPerformanceLatestMeasurements(t *testing.T) {
+	s, clock, path := codexPerformanceRig(t)
 	check := func(want Performance, lines ...line) {
 		t.Helper()
 		write(t, path, lines...)
 		stamp := performanceStamp(t, path)
-		wantPerformance(t, s, home.Engine, path, stamp, Performance{})
+		wantPerformance(t, s, "codex", path, stamp, Performance{})
 		s.Sources(time.Minute)
-		wantPerformance(t, s, home.Engine, path, stamp, want)
+		wantPerformance(t, s, "codex", path, stamp, want)
 	}
 	total := line{"total_tokens": 150}
 	usage := line{"output_tokens": 100, "input_tokens": 50}
 	check(Performance{OutputPerSecond: 25},
 		codex(0, "event_msg", line{"type": "task_started", "turn_id": "t"}),
-		codex(4, "event_msg", line{"type": "token_count", "turn_id": "t",
+		codex(4, "event_msg", line{"type": "token_count",
 			"info": line{"last_token_usage": usage, "total_token_usage": total}}))
-	// The provisional call receives its response ID and a native TTFT.
+	// The provisional call receives its turn and response IDs, then a native TTFT.
 	check(Performance{OutputPerSecond: 20, TTFTMs: 1000},
 		codex(6, "token_usage_record", line{"response_id": "first", "turn_id": "t", "usage": usage, "thread_token_usage": total}),
 		codex(7, "event_msg", line{"type": "task_complete", "turn_id": "t", "time_to_first_token_ms": 1000}))
@@ -99,15 +106,157 @@ func TestPerformanceLatestMeasurements(t *testing.T) {
 		codex(11, "response_item", line{"type": "function_call_output"}),
 		codex(12, "token_usage_record", line{"response_id": "empty", "usage": line{"total_tokens": 100}}),
 		codex(13, "token_usage_record", line{"response_id": "first", "usage": usage, "thread_token_usage": total}))
+	// A future turn end must not shorten the measured interval either.
+	check(Performance{OutputPerSecond: 30, TTFTMs: 1000},
+		codex(100, "event_msg", line{"type": "task_complete", "turn_id": "next", "time_to_first_token_ms": 1500}))
 	check(Performance{OutputPerSecond: 30, TTFTMs: 250},
 		codex(14, "event_msg", line{"type": "turn_aborted", "turn_id": "partial", "time_to_first_token_ms": 250}),
 		codex(15, "event_msg", line{"type": "task_complete", "time_to_first_token_ms": 0}))
 	// Polling an idle service must age out both values without running Prune.
 	stamp := performanceStamp(t, path)
 	clock.set(at(11).Add(Retention))
-	wantPerformance(t, s, home.Engine, path, stamp, Performance{TTFTMs: 250})
+	wantPerformance(t, s, "codex", path, stamp, Performance{TTFTMs: 250})
 	clock.set(at(15).Add(Retention))
-	wantPerformance(t, s, home.Engine, path, stamp, Performance{})
+	wantPerformance(t, s, "codex", path, stamp, Performance{})
+}
+
+func TestPerformanceCacheCorrection(t *testing.T) {
+	for _, split := range []line{{"cached_input_tokens": 20}, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 150}} {
+		s, _, path := codexPerformanceRig(t)
+		// The full thread total can supply output even on a cache-only report.
+		total := line{"total_tokens": 150, "input_tokens": 50, "output_tokens": 100}
+		write(t, path,
+			codex(0, "event_msg", line{"type": "task_started", "turn_id": "t"}),
+			codex(4, "event_msg", line{"type": "token_count", "turn_id": "t", "info": line{
+				"last_token_usage": line{"input_tokens": 50, "output_tokens": 100}, "total_token_usage": total}}))
+		s.Sources(time.Minute)
+		total["cached_input_tokens"] = 20
+		write(t, path, codex(6, "token_usage_record", line{"turn_id": "t", "response_id": "r",
+			"thread_token_usage": total, "usage": split}))
+		h := s.History(t.Context(), HistoryQuery{Range: time.Minute, Step: time.Second, Since: at(0)})
+		wantPerformance(t, s, "codex", path, performanceStamp(t, path), Performance{OutputPerSecond: 25})
+		if h.Stats.Requests != 1 || h.Usage.Output[4] != 100 || h.Usage.Input[4] != 30 || h.Usage.CacheRead[4] != 20 {
+			t.Fatalf("cache correction moved or duplicated the call: %+v", h.Usage)
+		}
+	}
+}
+
+func TestPerformanceExpiredReplay(t *testing.T) {
+	s, clock, path := codexPerformanceRig(t)
+	count := func(sec float64, total int) line {
+		return codex(sec, "event_msg", line{"type": "token_count", "info": line{
+			"last_token_usage": line{"input_tokens": 50, "output_tokens": 100}, "total_token_usage": line{"total_tokens": total}}})
+	}
+	write(t, path, codex(0, "event_msg", line{"type": "task_started"}), count(4, 150))
+	s.Sources(time.Minute)
+	clock.set(at(5).Add(Retention))
+	s.Sources(time.Minute)
+	// A new turn starts with the previous token_count, after its request
+	// has left the window. The new call is still in flight.
+	next := Retention.Seconds() + 6
+	clock.set(at(next + 2))
+	write(t, path, codex(next, "event_msg", line{"type": "task_started"}), count(next+1, 150))
+	h := s.History(t.Context(), HistoryQuery{Range: time.Minute, Step: time.Second})
+	wantPerformance(t, s, "codex", path, performanceStamp(t, path), Performance{})
+	if h.Stats.Requests != 0 || h.Stats.Output != 0 || h.Rate.InFlight != 1 {
+		t.Fatalf("expired call billed again: %+v %+v", h.Stats, h.Rate)
+	}
+	write(t, path, count(next+2, 300))
+	s.Sources(time.Minute)
+	wantPerformance(t, s, "codex", path, performanceStamp(t, path), Performance{OutputPerSecond: 50})
+}
+
+func TestPerformanceToolInSameTurn(t *testing.T) {
+	s, _, path := codexPerformanceRig(t)
+	total := line{"total_tokens": 100}
+	usage := line{"output_tokens": 100}
+	write(t, path,
+		codex(0, "event_msg", line{"type": "task_started", "turn_id": "t"}),
+		codex(4, "event_msg", line{"type": "token_count", "info": line{"last_token_usage": usage, "total_token_usage": total}}),
+		codex(6, "response_item", line{"type": "function_call_output"}),
+		codex(7, "token_usage_record", line{"response_id": "first", "turn_id": "t", "usage": usage, "thread_token_usage": total}),
+		codex(8, "response_item", line{"type": "function_call_output", "turn_id": "t"}),
+		codex(10, "token_usage_record", line{"response_id": "second", "turn_id": "t", "usage": line{"output_tokens": 60}}),
+		codex(11, "event_msg", line{"type": "task_complete", "turn_id": "t", "time_to_first_token_ms": 1000}))
+	h := s.History(t.Context(), HistoryQuery{Range: time.Minute, Step: time.Second, Since: at(0)})
+	wantPerformance(t, s, "codex", path, performanceStamp(t, path), Performance{OutputPerSecond: 30, TTFTMs: 1000})
+	if h.Usage.TTFTRequests[4] != 1 || h.Usage.TTFTRequests[10] != 0 || h.Stats.Output != 160 {
+		t.Fatalf("TTFT belongs to the first call only: %+v", h.Usage)
+	}
+}
+
+func TestPerformanceAfterTurnEnd(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.clock.set(at(20))
+	path := r.path("s.jsonl")
+	write(t, path, user(0), assistant(5, "first", "M", 50, 0), stop(6), assistant(15, "no-dispatch", "M", 200, 0))
+	h := r.svc.History(t.Context(), HistoryQuery{Range: time.Minute, Step: time.Second})
+	wantPerformance(t, r.svc, "claude", path, performanceStamp(t, path), Performance{OutputPerSecond: 10})
+	if h.Stats.Requests != 2 || h.Stats.Output != 250 {
+		t.Fatalf("unmeasured call lost its usage: %+v", h.Stats)
+	}
+}
+
+func TestPerformanceClockRollback(t *testing.T) {
+	s, clock, path := codexPerformanceRig(t)
+	write(t, path,
+		codex(0, "event_msg", line{"type": "task_started"}),
+		codex(2, "token_usage_record", line{"response_id": "first", "usage": line{"output_tokens": 10}}),
+		codex(3, "response_item", line{"type": "function_call_output"}),
+		codex(8, "token_usage_record", line{"response_id": "second", "usage": line{"output_tokens": 100}}),
+		codex(9, "event_msg", line{"type": "task_complete", "time_to_first_token_ms": 500}))
+	stamp := performanceStamp(t, path)
+	s.Sources(time.Minute)
+	wantPerformance(t, s, "codex", path, stamp, Performance{OutputPerSecond: 20, TTFTMs: 500})
+	clock.set(at(5))
+	s.Sources(time.Minute)
+	wantPerformance(t, s, "codex", path, stamp, Performance{OutputPerSecond: 5})
+	write(t, path, codex(5, "event_msg", line{"type": "task_complete", "time_to_first_token_ms": 200}))
+	s.Sources(time.Minute)
+	wantPerformance(t, s, "codex", path, performanceStamp(t, path), Performance{OutputPerSecond: 5, TTFTMs: 200})
+}
+
+func TestPerformanceWrittenDuringDiscovery(t *testing.T) {
+	s, clock, path := codexPerformanceRig(t)
+	clock.set(at(3))
+	write(t, path, codex(0, "event_msg", line{"type": "task_started", "turn_id": "t"}))
+	s.History(cancelOnProgress{t.Context(), func() {
+		if tf := s.files[path]; tf != nil && tf.scanner == nil && clock.now().Equal(at(3)) {
+			clock.set(at(5))
+			write(t, path,
+				codex(4, "token_usage_record", line{"turn_id": "t", "response_id": "r", "usage": line{"output_tokens": 60}}),
+				codex(5, "event_msg", line{"type": "task_complete", "turn_id": "t", "time_to_first_token_ms": 1000}))
+		}
+	}}, HistoryQuery{Range: time.Minute, Step: time.Second})
+	wantPerformance(t, s, "codex", path, performanceStamp(t, path), Performance{OutputPerSecond: 20, TTFTMs: 1000})
+}
+
+func TestPerformanceCancelDuringSecondFile(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.clock.set(at(10))
+	path, other := r.path("a.jsonl"), r.path("b.jsonl")
+	write(t, path, user(0), assistant(2, "first", "M", 10, 0))
+	write(t, other, user(1), assistant(3, "split", "M", 12, 0))
+	prefix := fileSize(t, other)
+	write(t, other, assistant(5, "split", "M", 40, 0))
+	stamp := performanceStamp(t, other)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	r.svc.History(cancelOnProgress{ctx, func() {
+		if tf := r.svc.files[other]; tf != nil && tf.scanner != nil && tf.scanner.Offset() == prefix {
+			cancel()
+		}
+	}}, q)
+	if ctx.Err() == nil {
+		t.Fatal("did not cancel between split records")
+	}
+	wantPerformance(t, r.svc, "claude", path, performanceStamp(t, path), Performance{OutputPerSecond: 5})
+	wantPerformance(t, r.svc, "claude", other, stamp, Performance{})
+	if h := r.svc.History(t.Context(), q); h.Stats.Output != 50 || h.Stats.Requests != 2 {
+		t.Fatalf("resumed totals: %+v", h.Stats)
+	}
+	wantPerformance(t, r.svc, "claude", other, stamp, Performance{OutputPerSecond: 10})
 }
 
 func TestPerformanceOnlyMeasuredOutput(t *testing.T) {

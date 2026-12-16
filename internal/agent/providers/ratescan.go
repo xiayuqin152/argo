@@ -58,6 +58,9 @@ type RateEvent struct {
 	// the meter uses it to count one call once whichever arrives first.
 	Total int64
 	Turn  string // Codex turn_id
+	// A Codex snapshot can outlive the meter's retention window.
+	RepeatedTotal  bool // this thread total was already accounted for
+	ReportedOutput bool // positive output on the response itself
 	UsageCounters
 	TTFT time.Duration
 }
@@ -278,8 +281,9 @@ func HasCodexModelContext(line []byte) bool {
 }
 
 func (s *RateScanner) codexUsage(e *RateEvent, last, total *codexUsageNumbers) {
-	call, incoming, _ := s.codexTotal.report(last, total, e.At, e.Model, e.CWD)
+	call, incoming, before := s.codexTotal.report(last, total, e.At, e.Model, e.CWD)
 	e.Total, e.UsageCounters = call.Total, incoming
+	e.RepeatedTotal = before.Quality != UsageUnknown
 }
 
 func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
@@ -305,6 +309,8 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 		}
 		e := ev(RateUsage)
 		e.Key = p.ResponseID
+		// A cache correction can also carry output inferred from the thread total.
+		e.ReportedOutput = numberCount(p.Usage.Output) > 0
 		s.codexUsage(&e, p.Usage, p.Thread)
 		*out = append(*out, e)
 	case "event_msg":

@@ -136,9 +136,6 @@ func (m *Meter) Apply(src, engine, cli string, events []providers.RateEvent, now
 		st = &source{engine: engine, cli: cli, turns: map[string]*Request{}}
 		m.sources[src] = st
 	}
-	// A split or late response ID can invalidate a previous completion.
-	// Publish the winner after the scan, in the existing retention pass.
-	st.latest = nil
 	for _, ev := range events {
 		at := ev.At
 		if at.After(now.Add(futureSlack)) {
@@ -149,14 +146,18 @@ func (m *Meter) Apply(src, engine, cli string, events []providers.RateEvent, now
 			st.dispatch, st.dispatchCall = at, nil
 			st.dispatchClamped = at != ev.At
 			st.open = &pending{start: at, model: ev.Model, cwd: ev.CWD}
-			if ev.Turn != "" {
+			// Tool results can repeat the turn ID after its first call.
+			if _, known := st.turns[ev.Turn]; ev.Turn != "" && !known {
 				st.turns[ev.Turn] = nil
 			}
 		case providers.RateTurnEnd:
 			st.open, st.dispatchCall = nil, nil
+			st.dispatch, st.dispatchClamped = time.Time{}, false
 			// A native measurement can arrive without matching usage (for
 			// example, when the backfill starts in the middle of a turn).
-			if ms := ev.TTFT.Milliseconds(); ms > 0 && !ev.At.Before(st.ttftAt) && !ev.At.After(now) {
+			timely := !ev.At.After(now)
+			if ms := ev.TTFT.Milliseconds(); ms > 0 && timely &&
+				(st.ttftAt.After(now) || !ev.At.Before(st.ttftAt)) {
 				st.ttftAt, st.ttftMs = ev.At, ms
 			}
 			if ev.Turn == "" {
@@ -167,7 +168,7 @@ func (m *Meter) Apply(src, engine, cli string, events []providers.RateEvent, now
 				// even when its start had to be estimated, so the usage
 				// series keeps it either way.
 				r.TTFT = ev.TTFT
-				if !r.StartEstimated && !r.TTFTKnown {
+				if timely && !r.StartEstimated && !r.TTFTKnown {
 					if start := r.Start.Add(ev.TTFT); start.Before(r.End) {
 						r.Start, r.TTFTKnown = start, true
 					}
@@ -175,7 +176,7 @@ func (m *Meter) Apply(src, engine, cli string, events []providers.RateEvent, now
 			}
 			delete(st.turns, ev.Turn)
 		case providers.RateUsage:
-			m.usage(src, engine, st, ev, at)
+			m.usage(src, engine, st, ev, at, now)
 		}
 	}
 }
@@ -188,12 +189,16 @@ func (m *Meter) add(r *Request) {
 	}
 }
 
-func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at time.Time) {
+func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at, now time.Time) {
 	key := requestKey{scope: engine, id: ev.Key}
 	assignedID := false
 	if ev.Total > 0 {
 		known := st.totals[ev.Total]
 		switch {
+		case known == nil && ev.RepeatedTotal:
+			// The scanner still knows this expired call. Replaying it at
+			// the start of a new turn must not consume the new dispatch.
+			return
 		case ev.Key == "" && known != nil:
 			key = known.key
 		case ev.Key == "":
@@ -205,6 +210,8 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 			known.key, assignedID = key, true
 			if m.requests[key].from(src) == nil {
 				m.add(known)
+			} else if st.latest == known {
+				st.latest = nil
 			}
 		}
 	}
@@ -237,7 +244,7 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 			// A late cache split can refine a charge without advancing
 			// completion or consuming a subsequent dispatch.
 			refinesTime = st.dispatchCall == r && ev.Quality >= r.Quality &&
-				(assignedID || counts.Quality > r.Quality || counts.Output > r.Output)
+				(assignedID && ev.ReportedOutput || counts.Quality > r.Quality || counts.Output > r.Output)
 			r.UsageCounters = counts
 		} else {
 			// Claude split lines report independent counters.
@@ -263,18 +270,22 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 			r.Start = d
 		}
 		m.add(r)
-		if first, ok := st.turns[ev.Turn]; ok && first == nil {
-			st.turns[ev.Turn] = r
-		}
 	}
+	st.updateLatest(r, now)
 	if ev.Total > 0 {
 		if st.totals == nil {
 			st.totals = make(map[int64]*Request)
 		}
 		st.totals[ev.Total] = r
 	}
+	// A provisional token_count can receive its turn ID with the response,
+	// even after a tool result has started the next call.
+	current := newCall || st.dispatchCall == r
+	if first, ok := st.turns[ev.Turn]; ok && first == nil && (current || assignedID) {
+		st.turns[ev.Turn] = r
+	}
 	// An older call can be refined without changing the current dispatch.
-	if !newCall && st.dispatchCall != r {
+	if !current {
 		return
 	}
 	if r.Output > 0 {
@@ -286,6 +297,22 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 	// The next call of this transcript starts no earlier than this line.
 	st.dispatch, st.dispatchCall = r.End, r
 	st.dispatchClamped = r.endClamped
+}
+
+// Update the file's measurement before publishing its stamp, even if the
+// scan is cancelled on a later file. Prune revisits earlier calls when a
+// split invalidates the latest one or the clock moves backwards.
+func (st *source) updateLatest(r *Request, now time.Time) {
+	if r.Quality != providers.UsageComponents || r.StartEstimated || r.startClamped || r.endClamped ||
+		r.Output <= 0 || !r.End.After(r.Start) || r.End.After(now) {
+		if st.latest == r {
+			st.latest = nil
+		}
+		return
+	}
+	if st.latest == nil || st.latest.End.After(now) || r.End.After(st.latest.End) {
+		st.latest = r
+	}
 }
 
 func (m *Meter) estimateStart(r *Request) time.Time {
@@ -449,13 +476,7 @@ func (m *Meter) Prune(now time.Time) {
 		if r.End.Before(cutoff) {
 			return true
 		}
-		if r.Quality == providers.UsageComponents && !r.StartEstimated && !r.startClamped && !r.endClamped &&
-			r.Output > 0 && r.End.After(r.Start) && !r.End.After(now) {
-			st := m.sources[r.Source]
-			if st.latest == nil || r.End.After(st.latest.End) {
-				st.latest = r
-			}
-		}
+		m.sources[r.Source].updateLatest(r, now)
 		return false
 	})
 	for _, st := range m.sources {
