@@ -92,8 +92,8 @@ EXEMPT_EMAIL_FILES = {
     "web/vendor/rich-markdown/LICENSES.txt",
     "web/vendor/rich-markdown/package-lock.json",
     "dev/browser-dogfood/package-lock.json",
-    "internal/server/mermaid/mermaid-LICENSE.txt",
-    "internal/server/mermaid/mermaid-NOTICE.txt",
+    "web/docs/licenses/mermaid-LICENSE.txt",
+    "web/docs/licenses/mermaid-NOTICE.txt",
 }
 
 NPM_LOCK_FILES = {"package-lock.json", "npm-shrinkwrap.json"}

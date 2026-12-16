@@ -983,3 +983,34 @@ func TestDoctorLogEdgeCases(t *testing.T) {
 		t.Fatalf("edge cases: %+v", c)
 	}
 }
+
+func TestLegacyEditorCheckFollowsLockRatherThanStalePID(t *testing.T) {
+	state := t.TempDir()
+	if c := legacyEditorCheck(state); c != nil {
+		t.Fatalf("fresh install: %+v", c)
+	}
+	dir := filepath.Join(state, "vscode")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(dir, "vscode.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := fmt.Fprintln(f, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if c := legacyEditorCheck(state); c == nil || c.Status != "warn" || !strings.Contains(c.Remedy, "vscode stop") {
+		t.Fatalf("active editor: %+v", c)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if c := legacyEditorCheck(state); c != nil {
+		t.Fatalf("old PID after exit: %+v", c)
+	}
+}

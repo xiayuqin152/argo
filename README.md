@@ -66,6 +66,8 @@ sh argo-install.sh --binary ./argo-linux-amd64
 
 ### 更新与回退
 
+从 1.0.95 及更早的 Linux 服务升级时，如果用过内嵌编辑器，请先保存其中的文件，在旧版本仍可用时执行 `argo vscode stop`，再更新服务。已经升级的主机可用 `argo doctor` 检查旧编辑器是否仍在运行。若有提示，确认所有窗口都已保存后，使用保留的旧版可执行文件运行 `vscode stop`。这一步只涉及原先的编辑器，独立的终端继续运行。
+
 在 Linux 主机上执行更新。在线检查使用 Release 的 `argo-linux.json`，安装前核对对应架构的摘要、版本、build 和提交号。
 
 ```sh
