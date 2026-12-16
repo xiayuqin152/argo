@@ -638,17 +638,15 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   background: var(--persona-sidebar); --sidebar-row-surface: var(--persona-sidebar);
   border-right: 1px solid var(--nav-seam);
 }
-.sb-agent-filters { position: relative; min-width: 0; flex: 1; margin-left: -6px; }
-.sb-agent-filters:not([hidden]) + .sb-title { display: none; }
-.sb-agent-filters > summary { display: flex; align-items: center; gap: 5px; width: fit-content; max-width: 100%; min-height: 26px; padding: 0 6px; border-radius: 9px; font-size: var(--fs-sm); color: var(--muted-foreground); cursor: pointer; }
-.sb-agent-filters > summary::-webkit-details-marker { display: none; }
-.sb-agent-filters > summary svg { width: 11px; height: 11px; transform: rotate(90deg); }
-.sb-agent-filters[open] > summary, .sb-agent-filters > summary:hover { color: var(--foreground); background: color-mix(in srgb, var(--foreground) 6%, transparent); }
-.sb-agent-filters[open] > summary svg { transform: rotate(-90deg); }
-.sb-filter-label { white-space: nowrap; flex-shrink: 0; }
-.sb-filter-hint { white-space: nowrap; color: var(--nav-unread); overflow: hidden; text-overflow: ellipsis; }
-.sb-agent-filters .sb-filter-hint[data-tone="attention"] { color: var(--agent-question-text); }
-.sb-filter-hint:empty { display: none; }
+.sb-agent-filters { display: flex; align-items: center; min-width: 0; flex: 1; gap: 6px; }
+.sb-filter-extra { position: relative; min-width: 0; margin-left: -5px; }
+.sb-filter-extra:not([hidden]) + .sb-title { display: none; }
+.sb-filter-extra > summary { display: flex; align-items: center; gap: 3px; min-height: 26px; padding: 0 5px; border-radius: 7px; font-size: var(--fs-sm); color: var(--muted-foreground); cursor: pointer; }
+.sb-filter-extra > summary::-webkit-details-marker { display: none; }
+.sb-filter-extra > summary svg { width: 10px; height: 10px; transform: rotate(90deg); flex: none; }
+.sb-filter-extra[open] > summary, .sb-filter-extra > summary:hover { color: var(--foreground); background: color-mix(in srgb, var(--foreground) 6%, transparent); }
+.sb-filter-extra[open] > summary svg { transform: rotate(-90deg); }
+.sb-filter-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sb-filter-menu { position: absolute; z-index: 6; top: calc(100% + 4px); left: 0; display: grid; gap: 2px; padding: 6px; width: min(185px, 90cqw); max-height: 45vh; overflow-y: auto; background: var(--popover); color: var(--foreground); border: 1px solid var(--border); box-shadow: var(--shadow-menu); border-radius: 14px; }
 .sb-filter-menu .sb-agent-seen-bar { border-top: 1px solid var(--border); padding-top: 4px; margin-top: 3px; }
 .sb-filter-menu .sb-agent-seen-btn { width: 100%; text-align: left; }
@@ -657,7 +655,14 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 #sidebar .sb-agent-filter[aria-pressed="true"] { font-weight: 600; }
 #sidebar .sb-agent-filter-count { font-variant-numeric: tabular-nums; font-weight: 600; }
 #sidebar .sb-agent-filter[data-filter="unseen"] .sb-agent-filter-count { color: var(--nav-unread); }
-#sidebar .sb-agent-filter[data-filter="working"] .sb-agent-filter-count { color: var(--agent-working); }
+#sidebar .sb-scope { display: flex; align-items: center; margin-left: auto; margin-right: 6px; padding: 2px; border-radius: 9px; background: color-mix(in srgb, var(--foreground) 5%, transparent); }
+#sidebar .sb-scope .sb-agent-filter { min-height: 21px; padding: 0 8px; font-weight: 500; font-size: var(--fs-sm); border-radius: 7px; }
+#sidebar .sb-scope .sb-agent-filter[aria-pressed="true"] { color: var(--foreground); background: var(--surface-canvas); box-shadow: 0 0 0 1px color-mix(in srgb, var(--foreground) 5%, transparent), 0 1px 2px #0001; }
+#sidebar .sb-scope .sb-agent-filter-count { display: none; }
+@container (max-width: 232px) {
+  #sidebar .sb-scope { margin-right: 1px; }
+  #sidebar .sb-scope .sb-agent-filter { padding: 0 5px; }
+}
 #sidebar .sb-agent-filter[data-filter="attention"] .sb-agent-filter-count { color: var(--agent-question-text); }
 #sidebar .sb-head { height: 36px; padding: 0 12px 0 16px; gap: 2px; border-top: 1px solid var(--nav-seam); }
 #sidebar .sb-head > button { color: var(--nav-ink); }
