@@ -24,16 +24,10 @@ func liveTestHC() herdrcore.Terminal {
 func attachTestHC(t *testing.T, peer *hcPipeServer) (*hcSession, *terminal, net.Conn) {
 	t.Helper()
 	peer.peers = make(chan net.Conn, 4)
-	b := newHCBackend("inst")
-	b.sockPath, b.resolved = shortTemp(t)+"/hc.sock", true
-	fc, err := herdrcore.NewFramedClient(herdrcore.ClientOptions{Socket: b.sockPath, Owned: &b.owned, DialFunc: peer.dial(t)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	b.fc = fc
+	b, _ := newHCPipeBackend(t, peer.dial(t))
 	t.Cleanup(b.CloseDetach)
 	ht := liveTestHC()
-	s, err := b.attachSession(t.Context(), fc, &ht, 80, 24, true, nil)
+	s, err := b.attachSession(t.Context(), b.fc, &ht, 80, 24, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,18 +35,22 @@ func attachTestHC(t *testing.T, peer *hcPipeServer) (*hcSession, *terminal, net.
 	term := newTestTerminal(nil, Info{Alive: true, ID: "hc-t1", External: true, Cols: 80, Rows: 24}, 1024)
 	term.sess = s
 	s.BindTerminal(term)
-	return s, term, <-peer.peers
+	return s, term, peer.nextPeer(t)
 }
 
 func (p *hcPipeServer) nextPeer(t *testing.T) net.Conn {
 	t.Helper()
+	return awaitHC(t, p.peers, "HC peer connection")
+}
+
+func awaitHC[T any](t *testing.T, ch <-chan T, what string) (value T) {
+	t.Helper()
 	select {
-	case conn := <-p.peers:
-		return conn
-	case <-time.After(2 * time.Second):
-		t.Fatal("no HC reconnect")
-		return nil
+	case value = <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
 	}
+	return value
 }
 
 func sendTestHC(t *testing.T, conn net.Conn, ch uint32, kind byte, data string) {
@@ -224,7 +222,7 @@ func TestHCReadRecoversWhileProcessLives(t *testing.T) {
 			case "channel closed":
 				sendTestHC(t, conn, 1, herdrcore.FrameClose, "{}")
 			case "read deadline":
-				if err := (<-clients).SetReadDeadline(time.Unix(1, 0)); err != nil {
+				if err := awaitHC(t, clients, "HC client connection").SetReadDeadline(time.Unix(1, 0)); err != nil {
 					t.Fatal(err)
 				}
 			case "core unavailable":
@@ -239,11 +237,10 @@ func TestHCReadRecoversWhileProcessLives(t *testing.T) {
 				}
 				done <- string(out)
 			}()
-			until := time.After(3 * time.Second)
 			select {
 			case got := <-done:
 				t.Fatalf("live reader ended on %s: %q", failure, got)
-			case <-until:
+			case <-time.After(3 * time.Second):
 				t.Fatal("reader did not reattach")
 			case <-resumed:
 			}
@@ -252,13 +249,8 @@ func TestHCReadRecoversWhileProcessLives(t *testing.T) {
 			}
 			sendTestHC(t, conn, 2, herdrcore.FrameData, "second")
 			sendTestHC(t, conn, 2, herdrcore.FrameClose, `{"signal":15}`)
-			select {
-			case got := <-done:
-				if got != "firstsecond" || s.Wait() != 143 || attaches.Load() != 2 {
-					t.Fatalf("output=%q, exit=%d attaches=%d", got, s.Wait(), attaches.Load())
-				}
-			case <-until:
-				t.Fatal("reader did not finish")
+			if got := awaitHC(t, done, "reader to finish"); got != "firstsecond" || s.Wait() != 143 || attaches.Load() != 2 {
+				t.Fatalf("output=%q, exit=%d attaches=%d", got, s.Wait(), attaches.Load())
 			}
 		})
 	}
@@ -304,11 +296,7 @@ func TestHCReadLoopResumesAfterUnavailable(t *testing.T) {
 			t.Cleanup(func() {
 				term.close()
 				waitOutputEndReader(t, term)
-				select {
-				case <-term.exited:
-				case <-time.After(2 * time.Second):
-					t.Error("waitLoop did not exit")
-				}
+				awaitHC(t, term.exited, "waitLoop to exit")
 			})
 			page := attachOutputEndClient(t, term, true, nil)
 			expect := func(want string) {
@@ -321,11 +309,7 @@ func TestHCReadLoopResumesAfterUnavailable(t *testing.T) {
 			expect("head")
 			_ = old.Close()
 			next := peer.nextPeer(t)
-			select {
-			case <-exhausted:
-			case <-time.After(2 * time.Second):
-				t.Fatal("missing second " + tc.fail)
-			}
+			awaitHC(t, exhausted, "second "+tc.fail)
 			// The original client predates this outage. Only a new event
 			// may start another round after the framed client's two tries.
 			select {
@@ -356,11 +340,7 @@ func TestHCReadLoopResumesAfterUnavailable(t *testing.T) {
 				}
 				return
 			}
-			select {
-			case <-resumed:
-			case <-time.After(2 * time.Second):
-				t.Fatal("missing resumed attach")
-			}
+			awaitHC(t, resumed, "resumed attach")
 			for _, part := range []string{"tail", "more"} {
 				sendTestHC(t, next, 2, herdrcore.FrameData, part)
 				expect(part)
@@ -411,8 +391,13 @@ func TestHCResizeAndInputReportRecoveryFailure(t *testing.T) {
 func TestHCInputCancelInterruptsStalledFrame(t *testing.T) {
 	t.Parallel()
 	stalled, release := make(chan struct{}), make(chan struct{})
+	started := make(chan struct{})
+	var armed atomic.Bool
 	var inputs atomic.Int32
 	peer := hcRPCScript{"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()})}.peer(t)
+	peer.wrap = func(c net.Conn) net.Conn {
+		return observedHCWrite{Conn: c, armed: &armed, started: started}
+	}
 	peer.frame = func(_ uint32, kind byte, _ []byte) {
 		if kind == herdrcore.FrameData && inputs.Add(1) == 1 {
 			close(stalled)
@@ -424,29 +409,45 @@ func TestHCInputCancelInterruptsStalledFrame(t *testing.T) {
 	if err := term.input([]byte("first")); err != nil {
 		t.Fatal(err)
 	}
-	<-stalled
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
+	awaitHC(t, stalled, "peer to stop reading")
+	armed.Store(true)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(context.Canceled)
 	done := make(chan error, 1)
-	go func() { done <- term.inputContext(ctx, []byte("cancel this")) }()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("input canceled during write: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("canceled input stuck behind a stalled HC peer")
+	go func() { done <- term.inputContext(hcDeadlineContext{ctx}, []byte("cancel this")) }()
+	awaitHC(t, started, "input write on stalled peer")
+	cancel(context.DeadlineExceeded)
+	if err := awaitHC(t, done, "expired input to return"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("input canceled during write: %v", err)
 	}
 	if inputs.Load() != 1 {
 		t.Fatal("replayed a canceled frame")
 	}
 }
 
+// Let the test expire the context after the write reaches the connection.
+type hcDeadlineContext struct{ context.Context }
+
+func (c hcDeadlineContext) Err() error { return context.Cause(c.Context) }
+
+type observedHCWrite struct {
+	net.Conn
+	armed   *atomic.Bool
+	started chan<- struct{}
+}
+
+func (c observedHCWrite) Write(p []byte) (int, error) {
+	if c.armed.CompareAndSwap(true, false) {
+		close(c.started)
+	}
+	return c.Conn.Write(p)
+}
+
 // A writer may report an error along with the last bytes of a frame. That
 // input may already be executing and cannot be retried on the new channel.
 type failDeliveredFrame struct {
 	net.Conn
-	fail atomic.Bool
+	fail *atomic.Bool
 }
 
 func (c *failDeliveredFrame) Write(p []byte) (int, error) {
@@ -457,35 +458,37 @@ func (c *failDeliveredFrame) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func (p *hcPipeServer) failNextWriteOnFirstConn() *atomic.Bool {
+	var wrapped, fail atomic.Bool
+	p.wrap = func(conn net.Conn) net.Conn {
+		if wrapped.CompareAndSwap(false, true) {
+			return &failDeliveredFrame{Conn: conn, fail: &fail}
+		}
+		return conn
+	}
+	return &fail
+}
+
 func TestHCInputDoesNotReplayPossiblyDeliveredFrame(t *testing.T) {
 	t.Parallel()
 	delivered := make(chan struct{})
 	var inputs atomic.Int32
-	var first atomic.Pointer[failDeliveredFrame]
 	peer := hcRPCScript{
 		"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}),
 		"terminal.get":    hcReply(liveTestHC()),
 	}.peer(t)
-	peer.wrap = func(conn net.Conn) net.Conn {
-		c := &failDeliveredFrame{Conn: conn}
-		first.CompareAndSwap(nil, c)
-		return c
-	}
+	fail := peer.failNextWriteOnFirstConn()
 	peer.frame = func(_ uint32, kind byte, _ []byte) {
 		if kind == herdrcore.FrameData && inputs.Add(1) == 1 {
 			close(delivered)
 		}
 	}
 	s, term, _ := attachTestHC(t, peer)
-	first.Load().fail.Store(true)
+	fail.Store(true)
 	if err := term.input([]byte("run once\n")); !errors.Is(err, herdrcore.ErrInputUncertain) {
 		t.Errorf("ambiguous write = %v", err)
 	}
-	select {
-	case <-delivered:
-	case <-time.After(time.Second):
-		t.Fatal("original input never reached the first peer")
-	}
+	awaitHC(t, delivered, "original input at the first peer")
 	waitForMockHCWrites(t, s)
 	if n := inputs.Load(); n != 1 {
 		t.Errorf("possibly delivered frame sent %d times", n)
@@ -594,17 +597,12 @@ func TestHCConcurrentReadInputAndResizeShareReattach(t *testing.T) {
 		results <- err
 	}()
 	for range 3 {
-		select {
-		case err := <-results:
-			if err != nil {
-				t.Fatal(err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("input, resize or display stuck during reconnect")
+		if err := awaitHC(t, results, "input, resize or display during reconnect"); err != nil {
+			t.Fatal(err)
 		}
 	}
 	sendTestHC(t, next, 2, herdrcore.FrameData, "tail")
-	if err := <-results; err != nil {
+	if err := awaitHC(t, results, "output after reconnect"); err != nil {
 		t.Fatal(err)
 	}
 	waitForMockHCWrites(t, s)
@@ -622,14 +620,15 @@ func TestHCConcurrentReadInputAndResizeShareReattach(t *testing.T) {
 func TestHCRecoveryRetriesOnlyReadAndAttach(t *testing.T) {
 	t.Parallel()
 	calls := map[string]int{}
-	s, _ := newHCReadoptServer(t, hcPipe(t, func(method string, _ json.RawMessage) any {
+	b, _ := newHCPipeBackend(t, hcPipe(t, func(method string, _ json.RawMessage) any {
 		calls[method]++
 		if method == "terminal.attach" && calls[method] == 2 {
 			return herdrcore.AttachResult{Channel: 3, Terminal: liveTestHC()}
 		}
 		return &herdrcore.Error{Kind: "unavailable", Message: "handoff"}
 	}))
-	fc := s.backend.(*hcBackend).fc
+	t.Cleanup(b.CloseDetach)
+	fc := b.fc
 	for _, method := range []string{"terminal.run", "terminal.kill", "terminal.rm", "terminal.label", "doc.set", "terminal.get"} {
 		err := fc.Call(t.Context(), time.Second, method, struct{}{}, nil)
 		want := 1
@@ -672,7 +671,7 @@ func TestHCExternalOnlyExplicitHangupRemovesTerminal(t *testing.T) {
 			// Exercise HC cleanup only, without signalling a real process.
 			exited := make(chan struct{})
 			close(exited)
-			<-s.Hangup(0, exited, nil)
+			awaitHC(t, s.Hangup(0, exited, nil), "external HC cleanup")
 			want = 1
 		}
 		_ = s.Close()
@@ -705,8 +704,8 @@ func TestHCFreshFastExitAndReusedAddress(t *testing.T) {
 			},
 			"doc.get": hcReply(herdrcore.DocGetResult{}),
 		}.peer(t)
-		s, _ := newHCReadoptServer(t, peer.dial(t))
-		b := s.backend.(*hcBackend)
+		b, _ := newHCPipeBackend(t, peer.dial(t))
+		t.Cleanup(b.CloseDetach)
 		sess, err := b.attachSession(t.Context(), b.fc, &initial, 80, 24, false, nil)
 		if reuse {
 			if !errors.Is(err, errTerminalIdentityChanged) {

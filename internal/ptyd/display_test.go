@@ -57,22 +57,58 @@ func TestDisplayJSON(t *testing.T) {
 	}
 }
 
-func displayClient(t *testing.T, server *Server) *Client {
+func displayPipe(t *testing.T, serve func(net.Conn)) (net.Conn, <-chan struct{}) {
 	t.Helper()
-	caller := peercred.Process{PID: os.Getpid(), Start: procid.Start(os.Getpid())}
-	return observationWire(t, func(c net.Conn) { server.handle(c, caller) })
+	server, page := net.Pipe()
+	page.SetDeadline(time.Now().Add(3 * time.Second))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer server.Close()
+		serve(server)
+	}()
+	t.Cleanup(func() {
+		page.Close()
+		awaitHC(t, done, "display connection handler to exit")
+	})
+	return page, done
 }
 
-func attachDisplayStream(t *testing.T, c *Client, id string) *Stream {
+func displayRequest(t *testing.T, s *Server, req Request) *Info {
 	t.Helper()
-	stream, _, err := c.AttachWith(id, AttachOptions{Flow: true})
-	if err != nil {
-		t.Fatal(err)
+	pid := os.Getpid()
+	caller := peercred.Process{PID: pid, Start: procid.Start(pid)}
+	page, _ := displayPipe(t, func(c net.Conn) { s.handle(c, caller) })
+	defer page.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, err := exchange(ctx, page, pid, Request{Op: "hello", Version: Version}); err != nil {
+		t.Fatalf("hello: %v", err)
 	}
-	t.Cleanup(func() { stream.Close() })
+	resp, err := exchange(ctx, page, pid, req)
+	if err != nil || resp.Terminal == nil {
+		t.Fatalf("%s %q: terminal=%+v, err=%v", req.Op, req.ID, resp.Terminal, err)
+	}
+	return resp.Terminal
+}
+
+func attachDisplay(t *testing.T, req Request, attach func(net.Conn, Request)) (*Stream, <-chan struct{}) {
+	t.Helper()
+	page, done := displayPipe(t, func(c net.Conn) { attach(c, req) })
+	var resp Response
+	if err := readJSON(page, &resp); err != nil || !resp.OK {
+		t.Fatalf("attach: %+v, %v", resp, err)
+	}
+	stream := &Stream{conn: page, displaySupported: resp.DisplaySupported}
 	if _, ev, err := stream.Next(); err != nil || ev == nil || ev.Type != "snapshot" {
 		t.Fatalf("snapshot: %+v, err=%v", ev, err)
 	}
+	return stream, done
+}
+
+func attachDisplayStream(t *testing.T, s *Server, id string) *Stream {
+	t.Helper()
+	stream, _ := attachDisplay(t, Request{ID: id, Flow: true}, s.attach)
 	return stream
 }
 
@@ -80,8 +116,8 @@ func TestDisplayNonHC(t *testing.T) {
 	term := newTestTerminal(nil, Info{ID: "plain", Alive: true, Cols: 80, Rows: 24}, 1024)
 	term.sess = &pipeSession{}
 	term.inq = make(chan queuedInput, 1)
-	c := displayClient(t, &Server{terms: map[string]*terminal{"plain": term}})
-	stream := attachDisplayStream(t, c, "plain")
+	s := &Server{terms: map[string]*terminal{"plain": term}}
+	stream := attachDisplayStream(t, s, "plain")
 	if stream.displaySupported {
 		t.Fatal("non-HC terminal advertised display")
 	}
@@ -91,13 +127,8 @@ func TestDisplayNonHC(t *testing.T) {
 	if err := stream.Write([]byte("next")); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case in := <-term.inq:
-		if !in.user || string(in.data) != "next" {
-			t.Fatalf("unexpected input: %+v", in)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("non-HC stream did not survive a display event")
+	if in := awaitHC(t, term.inq, "non-HC input after display event"); !in.user || string(in.data) != "next" {
+		t.Fatalf("unexpected input: %+v", in)
 	}
 }
 
@@ -122,32 +153,20 @@ func TestDisplayWriteDoesNotBlockOtherTerminals(t *testing.T) {
 	a := newTestTerminal(nil, Info{ID: "a", Alive: true, Cols: 80, Rows: 24}, 1024)
 	b := newTestTerminal(nil, Info{ID: "b", Alive: true, Cols: 80, Rows: 24}, 1024)
 	a.sess, b.sess = stalled, other
-	c := displayClient(t, &Server{terms: map[string]*terminal{"a": a, "b": b}})
-	first := attachDisplayStream(t, c, "a")
-	second := attachDisplayStream(t, c, "b")
+	s := &Server{terms: map[string]*terminal{"a": a, "b": b}}
+	first := attachDisplayStream(t, s, "a")
+	second := attachDisplayStream(t, s, "b")
 	display := decodeDisplay(t, displayColors)
 	if err := first.SetDisplay(&display, 0); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	select {
-	case <-stalled.started:
-	case <-ctx.Done():
-		t.Fatal("display did not reach session")
-	}
+	awaitHC(t, stalled.started, "first display update to stall")
 	if err := second.SetDisplay(&display, 0); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-other.started:
-	case <-ctx.Done():
-		t.Fatal("display blocked another terminal's update")
-	}
+	awaitHC(t, other.started, "second terminal's display update")
 	for _, id := range []string{"b", "a"} {
-		if _, err := c.GetContext(ctx, id); err != nil {
-			t.Fatalf("get %s during display write: %v", id, err)
-		}
+		displayRequest(t, s, Request{Op: "get", ID: id})
 	}
 }
 
@@ -212,38 +231,25 @@ func TestHCDisplayCreateAndStream(t *testing.T) {
 	}
 	checkAttach := func(resumed bool, want string) {
 		t.Helper()
-		select {
-		case p := <-attaches:
-			display, _ := json.Marshal(p.Display)
-			if string(display) != want || p.Terminal != "t1" || p.Resumed != resumed || p.Observe ||
-				p.Cols != 91 || p.Rows != 33 || !p.ResizeNotifications || p.History != hcAttachHistoryLines {
-				t.Fatalf("terminal.attach = %+v, display=%s", p, display)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("missing HC attach")
+		p := awaitHC(t, attaches, "HC attach")
+		display, _ := json.Marshal(p.Display)
+		if string(display) != want || p.Terminal != "t1" || p.Resumed != resumed || p.Observe ||
+			p.Cols != 91 || p.Rows != 33 || !p.ResizeNotifications || p.History != hcAttachHistoryLines {
+			t.Fatalf("terminal.attach = %+v, display=%s", p, display)
 		}
 	}
 	expect := func(want frame) {
 		t.Helper()
-		select {
-		case got := <-frames:
-			if got != want {
-				t.Fatalf("HC frame = %+v, want %+v", got, want)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatalf("missing HC frame %+v", want)
+		if got := awaitHC(t, frames, "HC frame"); got != want {
+			t.Fatalf("HC frame = %+v, want %+v", got, want)
 		}
 	}
 	server, _ := newHCReadoptServer(t, peer.dial(t))
-	c := displayClient(t, server)
-	info, err := c.Create(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
+	info := displayRequest(t, server, Request{Op: "create", Spec: &spec})
 	checkAttach(false, initial)
 	old := peer.nextPeer(t)
-	stream := attachDisplayStream(t, c, info.ID)
-	other := attachDisplayStream(t, c, info.ID)
+	stream := attachDisplayStream(t, server, info.ID)
+	other := attachDisplayStream(t, server, info.ID)
 	if err := stream.SetInputOrigin(false); err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +298,6 @@ func TestHCDisplayCreateAndStream(t *testing.T) {
 
 func TestHCDisplayWriteFailureDoesNotReplay(t *testing.T) {
 	t.Parallel()
-	var first atomic.Pointer[failDeliveredFrame]
 	var attaches, writes atomic.Uint32
 	peer := hcRPCScript{
 		"terminal.attach": func(raw json.RawMessage) any {
@@ -308,11 +313,7 @@ func TestHCDisplayWriteFailureDoesNotReplay(t *testing.T) {
 		},
 		"terminal.get": hcReply(liveTestHC()),
 	}.peer(t)
-	peer.wrap = func(conn net.Conn) net.Conn {
-		c := &failDeliveredFrame{Conn: conn}
-		first.CompareAndSwap(nil, c)
-		return c
-	}
+	fail := peer.failNextWriteOnFirstConn()
 	peer.frame = func(ch uint32, kind byte, data []byte) {
 		if kind != herdrcore.FrameClose && (writes.Add(1) != 1 || ch != 1 || kind != herdrcore.FrameFacts || string(data) != displayColors) {
 			t.Errorf("unexpected frame %d/%d %q", ch, kind, data)
@@ -320,7 +321,7 @@ func TestHCDisplayWriteFailureDoesNotReplay(t *testing.T) {
 	}
 	sess, _, _ := attachTestHC(t, peer)
 	d := decodeDisplay(t, displayColors)
-	first.Load().fail.Store(true)
+	fail.Store(true)
 	if err := sess.setDisplay(d); err != nil {
 		t.Fatal(err)
 	}
@@ -341,37 +342,6 @@ func (c heldDisplayConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	<-c.release
 	return n, err
-}
-
-func attachFocusWindow(t *testing.T, s *Server, gate <-chan struct{}) (*Stream, <-chan struct{}) {
-	t.Helper()
-	server, page := net.Pipe()
-	page.SetDeadline(time.Now().Add(3 * time.Second))
-	if gate != nil {
-		server = heldDisplayConn{server, gate}
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		s.attach(server, Request{ID: "term", Flow: true, FocusGroup: "local"})
-	}()
-	t.Cleanup(func() {
-		page.Close()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Error("window still attached")
-		}
-	})
-	var resp Response
-	if err := readJSON(page, &resp); err != nil || !resp.DisplaySupported {
-		t.Fatalf("attach: %+v, %v", resp, err)
-	}
-	stream := &Stream{conn: page, displaySupported: resp.DisplaySupported}
-	if _, ev, err := stream.Next(); err != nil || ev == nil || ev.Type != "snapshot" {
-		t.Fatalf("snapshot: %+v, %v", ev, err)
-	}
-	return stream, done
 }
 
 func TestHCDisplayFocusHandoff(t *testing.T) {
@@ -420,8 +390,14 @@ func TestHCDisplayFocusHandoff(t *testing.T) {
 			gate := make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(gate) })
 			defer unblock()
-			a, aDone := attachFocusWindow(t, s, gate)
-			b, bDone := attachFocusWindow(t, s, nil)
+			req := Request{ID: "term", Flow: true, FocusGroup: "local"}
+			a, aDone := attachDisplay(t, req, func(c net.Conn, req Request) {
+				s.attach(heldDisplayConn{c, gate}, req)
+			})
+			b, bDone := attachDisplay(t, req, s.attach)
+			if !a.displaySupported || !b.displaySupported {
+				t.Fatal("HC stream did not advertise display")
+			}
 			first, second := decodeDisplay(t, dark), decodeDisplay(t, light)
 			if err := a.SetDisplay(&first, 1); err != nil {
 				t.Fatal(err)
@@ -432,21 +408,16 @@ func TestHCDisplayFocusHandoff(t *testing.T) {
 			if err := b.SetDisplay(&second, 2); err != nil {
 				t.Fatal(err)
 			}
-			select {
-			case got := <-facts:
-				if got != light {
-					t.Fatalf("B facts = %s", got)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("missing B facts")
+			if got := awaitHC(t, facts, "B facts"); got != light {
+				t.Fatalf("B facts = %s", got)
 			}
 			if tc.closeB {
 				b.Close()
-				<-bDone
+				awaitHC(t, bDone, "B to detach")
 			}
 			unblock()
 			if tc.closeA {
-				<-aDone
+				awaitHC(t, aDone, "A to detach")
 			} else if err := a.Ack(1); err != nil { // next read proves the held frame was processed
 				t.Fatal(err)
 			}

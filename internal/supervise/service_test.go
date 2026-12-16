@@ -44,11 +44,8 @@ func TestReportOnlyFromOwnSupervisor(t *testing.T) {
 
 // Without a report the view falls back to the recorded events.
 func TestViewReadsRecordedEvents(t *testing.T) {
-	dir := t.TempDir()
-	f := newFixture(t, "ok")
-	f.o.StateDir = dir
-	sup := &supervisor{o: f.o}
-	sup.o.defaults()
+	sup := newRecordingSupervisor(t)
+	dir := sup.o.StateDir
 	sup.record(Event{Kind: KindRollback, Message: "rolled back"})
 	rec := httptest.NewRecorder()
 	mux := http.NewServeMux()

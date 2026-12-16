@@ -127,7 +127,6 @@ type fixture struct {
 	t      *testing.T
 	dir    string
 	state  string
-	log    *logrotate.Writer
 	o      Options
 	cancel context.CancelFunc
 	done   chan error
@@ -141,23 +140,33 @@ func probeReadyFile(dir string, pid int) string {
 	return filepath.Join(dir, "health-"+strconv.Itoa(pid))
 }
 
-func newFixture(t *testing.T, plan string, extra ...string) *fixture {
+func openTestLog(t *testing.T, dir string) *logrotate.Writer {
 	t.Helper()
-	dir := t.TempDir()
-	f := &fixture{t: t, dir: dir, state: filepath.Join(dir, "state")}
 	log, err := logrotate.Open(filepath.Join(dir, "loomd.log"), logrotate.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { log.Close() })
-	f.log = log
+	return log
+}
+
+func newRecordingSupervisor(t *testing.T) *supervisor {
+	t.Helper()
+	dir := t.TempDir()
+	return &supervisor{o: Options{StateDir: dir, Log: openTestLog(t, dir)}}
+}
+
+func newFixture(t *testing.T, plan string, extra ...string) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	f := &fixture{t: t, dir: dir, state: filepath.Join(dir, "state")}
 	env := append(os.Environ(), "FAKE_PLAN="+plan, "FAKE_DIR="+dir, "FAKE_STATE="+f.state)
 	f.o = Options{
 		Exe:      os.Args[0],
 		Args:     []string{"-test.run=^TestHelperServe$"},
 		Env:      append(env, extra...),
 		StateDir: f.state,
-		Log:      log,
+		Log:      openTestLog(t, dir),
 		Health: func(_ context.Context, pid int) error {
 			if !alive(pid) {
 				return errors.New("fake serve is not running")
@@ -275,27 +284,31 @@ func alive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
 
 // sleeper stands in for ptyd: a separate process the supervisor must
 // never stop.
-func sleeper(t *testing.T) *exec.Cmd {
+func sleeper(t *testing.T) (*os.Process, <-chan struct{}) {
+	t.Helper()
 	cmd := exec.Command("sleep", "60")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-	return cmd
+	exited := make(chan struct{})
+	go func() {
+		cmd.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() { cmd.Process.Kill(); <-exited })
+	return cmd.Process, exited
 }
 
 func TestPanicRestartsAndPTYDIsLeftAlone(t *testing.T) {
 	f := newFixture(t, "panic,ok")
-	ptyd := sleeper(t)
-	exited := make(chan struct{})
-	go func() { ptyd.Process.Wait(); close(exited) }()
+	ptyd, exited := sleeper(t)
 	f.o.PTYDPing = func() (int, error) {
 		select {
 		case <-exited:
 			return 0, errors.New("no ptyd")
 		default:
-			return ptyd.Process.Pid, nil
+			return ptyd.Pid, nil
 		}
 	}
 	f.start()
@@ -307,7 +320,7 @@ func TestPanicRestartsAndPTYDIsLeftAlone(t *testing.T) {
 		t.Fatalf("crash record: %+v", ev)
 	}
 	// ptyd ran through the crash and the restart; no alert for it.
-	if !alive(ptyd.Process.Pid) {
+	if !alive(ptyd.Pid) {
 		t.Fatal("ptyd stand-in died")
 	}
 	// The crash reaches the Mac once serve answers again.
@@ -317,7 +330,7 @@ func TestPanicRestartsAndPTYDIsLeftAlone(t *testing.T) {
 		return len(f.notified) == 1 && f.notified[0].Kind == KindCrash && len(f.reports) > 0
 	})
 	// ptyd going away is its own alert; serve keeps running.
-	ptyd.Process.Kill()
+	ptyd.Kill()
 	f.waitFor("ptyd alert", 5*time.Second, func() bool {
 		k := kinds(f.events(t))
 		return len(k) == 2 && k[1] == KindPTYDExit
@@ -741,8 +754,8 @@ func TestUpgradeWatchRollsBackACrashingBinary(t *testing.T) {
 			if c.watch > 0 {
 				f.o.UpgradeWatch = c.watch
 			}
-			ptyd := sleeper(t)
-			f.o.PTYDPing = func() (int, error) { return ptyd.Process.Pid, nil }
+			ptyd, _ := sleeper(t)
+			f.o.PTYDPing = func() (int, error) { return ptyd.Pid, nil }
 			want := strings.Split(c.exes, ",")
 			f.start()
 			f.waitFor("the last start up", 20*time.Second, func() bool { return f.up(len(want)) })
@@ -771,8 +784,8 @@ func TestUpgradeWatchRollsBackACrashingBinary(t *testing.T) {
 			if target, _ := os.Readlink(link); target != wantLink {
 				t.Fatalf("link → %s, want %s", target, wantLink)
 			}
-			if left, _ := filepath.Glob(link + ".rollback-*"); len(left) > 0 || !alive(ptyd.Process.Pid) {
-				t.Fatalf("left behind %v, ptyd alive %v", left, alive(ptyd.Process.Pid))
+			if left, _ := filepath.Glob(link + ".rollback-*"); len(left) > 0 || !alive(ptyd.Pid) {
+				t.Fatalf("left behind %v, ptyd alive %v", left, alive(ptyd.Pid))
 			}
 		})
 	}
@@ -1187,13 +1200,10 @@ func TestEventWriteNoSpaceIsReported(t *testing.T) {
 	if _, err := os.Stat("/dev/full"); err != nil {
 		t.Skip("no /dev/full")
 	}
-	f := newFixture(t, "ok")
-	os.MkdirAll(f.state, 0700)
-	if err := os.Symlink("/dev/full", EventsFile(f.state)); err != nil {
+	s := newRecordingSupervisor(t)
+	if err := os.Symlink("/dev/full", EventsFile(s.o.StateDir)); err != nil {
 		t.Fatal(err)
 	}
-	s := &supervisor{o: f.o}
-	s.o.defaults()
 	s.record(Event{Kind: KindCrash, Message: "x"})
 	k := kinds(s.status.Events)
 	if strings.Join(k, ",") != "crash,log_error" || !strings.Contains(s.status.Events[1].Message, "ENOSPC") {
@@ -1313,37 +1323,23 @@ func TestRollbackPreparesTheStateBeforeThePreviousBinaryStarts(t *testing.T) {
 }
 
 func TestWatchPTYDTransientTimeoutWhileAliveNoFalseAlert(t *testing.T) {
-	ptyd := sleeper(t)
-	exited := make(chan struct{})
-	go func() { ptyd.Process.Wait(); close(exited) }()
-
-	dir := t.TempDir()
-	logFile, err := logrotate.Open(filepath.Join(dir, "sup.log"), logrotate.Options{MaxSize: 1 << 20, Files: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer logFile.Close()
+	ptyd, exited := sleeper(t)
 
 	var timedOut atomic.Bool
 	var pings atomic.Int32
-	s := &supervisor{
-		o: Options{
-			StateDir:  dir,
-			Log:       logFile,
-			PTYDEvery: 5 * time.Millisecond,
-			PTYDPing: func() (int, error) {
-				pings.Add(1)
-				if timedOut.Load() {
-					return 0, errors.New("i/o timeout")
-				}
-				select {
-				case <-exited:
-					return 0, errors.New("connection refused")
-				default:
-					return ptyd.Process.Pid, nil
-				}
-			},
-		},
+	s := newRecordingSupervisor(t)
+	s.o.PTYDEvery = 5 * time.Millisecond
+	s.o.PTYDPing = func() (int, error) {
+		pings.Add(1)
+		if timedOut.Load() {
+			return 0, errors.New("i/o timeout")
+		}
+		select {
+		case <-exited:
+			return 0, errors.New("connection refused")
+		default:
+			return ptyd.Pid, nil
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1372,7 +1368,7 @@ func TestWatchPTYDTransientTimeoutWhileAliveNoFalseAlert(t *testing.T) {
 	waitUntil("initial ptyd pid", func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return s.status.PTYD == ptyd.Process.Pid
+		return s.status.PTYD == ptyd.Pid
 	})
 
 	// Simulate several transient health-check timeouts while ptyd stays alive.
@@ -1381,7 +1377,7 @@ func TestWatchPTYDTransientTimeoutWhileAliveNoFalseAlert(t *testing.T) {
 	waitUntil("multiple timeout ticks", func() bool { return pings.Load() >= before+5 })
 
 	s.mu.Lock()
-	if len(s.status.Events) != 0 || s.status.PTYD != ptyd.Process.Pid {
+	if len(s.status.Events) != 0 || s.status.PTYD != ptyd.Pid {
 		s.mu.Unlock()
 		t.Fatalf("transient timeout fired alert or cleared PTYD: pid=%d events=%+v", s.status.PTYD, s.status.Events)
 	}
@@ -1392,14 +1388,14 @@ func TestWatchPTYDTransientTimeoutWhileAliveNoFalseAlert(t *testing.T) {
 	before = pings.Load()
 	waitUntil("recovery ticks", func() bool { return pings.Load() >= before+3 })
 	s.mu.Lock()
-	if len(s.status.Events) != 0 || s.status.PTYD != ptyd.Process.Pid {
+	if len(s.status.Events) != 0 || s.status.PTYD != ptyd.Pid {
 		s.mu.Unlock()
 		t.Fatalf("recovery fired alert or changed PTYD: pid=%d events=%+v", s.status.PTYD, s.status.Events)
 	}
 	s.mu.Unlock()
 
 	// Real exit: emits exactly 1 KindPTYDExit and clears Status.PTYD.
-	ptyd.Process.Kill()
+	ptyd.Kill()
 	waitUntil("real ptyd exit alert", func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -1408,66 +1404,42 @@ func TestWatchPTYDTransientTimeoutWhileAliveNoFalseAlert(t *testing.T) {
 }
 
 func TestWatchPTYDEdgeCases(t *testing.T) {
-	runSteps := func(t *testing.T, steps []struct {
-		pid   int
-		err   error
-		start map[int]string
-	}) []Event {
+	type ping struct {
+		pid      int
+		err      error
+		start    map[int]string
+		alivePID int
+	}
+	timeout := errors.New("timeout")
+	runSteps := func(t *testing.T, steps []ping) []Event {
 		t.Helper()
-		dir := t.TempDir()
-		logFile, err := logrotate.Open(filepath.Join(dir, "sup.log"), logrotate.Options{MaxSize: 1 << 20, Files: 1})
-		if err != nil {
-			t.Fatal(err)
+		s := newRecordingSupervisor(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var current ping
+		next := 0
+		s.o.PTYDEvery = time.Millisecond
+		s.o.PTYDPing = func() (int, error) {
+			if next == len(steps) {
+				// The final failed ping sees the last process snapshot.
+				cancel()
+				return 0, timeout
+			}
+			current = steps[next]
+			next++
+			return current.pid, current.err
 		}
-		defer logFile.Close()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		var idx atomic.Int32
-		var mu sync.Mutex
-		curStart := map[int]string{}
-		s := &supervisor{
-			o: Options{
-				StateDir:  dir,
-				Log:       logFile,
-				PTYDEvery: time.Millisecond,
-				PTYDPing: func() (int, error) {
-					i := int(idx.Add(1)) - 1
-					if i >= len(steps) {
-						cancel()
-						return 0, errors.New("done")
-					}
-					mu.Lock()
-					curStart = steps[i].start
-					mu.Unlock()
-					return steps[i].pid, steps[i].err
-				},
-			},
-			procStart: func(pid int) string {
-				mu.Lock()
-				defer mu.Unlock()
-				return curStart[pid]
-			},
-		}
-		done := make(chan struct{})
-		go func() {
-			s.watchPTYD(ctx)
-			close(done)
-		}()
-		<-done
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return append([]Event(nil), s.status.Events...)
+		s.procStart = func(pid int) string { return current.start[pid] }
+		s.procAlive = func(pid int) bool { return pid == current.alivePID }
+		s.watchPTYD(ctx)
+		return s.status.Events
 	}
 
 	t.Run("timeout then replacement fires one alert", func(t *testing.T) {
-		ev := runSteps(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-		}{
-			{100, nil, map[int]string{100: "s1"}},
-			{0, errors.New("timeout"), map[int]string{100: "s1"}},
-			{200, nil, map[int]string{200: "s2"}},
+		ev := runSteps(t, []ping{
+			{pid: 100, start: map[int]string{100: "s1"}},
+			{err: timeout, start: map[int]string{100: "s1"}},
+			{pid: 200, start: map[int]string{200: "s2"}},
 		})
 		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 || !strings.Contains(ev[0].Message, "新的 ptyd 200") {
 			t.Fatalf("timeout+replacement events: %+v", ev)
@@ -1475,27 +1447,16 @@ func TestWatchPTYDEdgeCases(t *testing.T) {
 	})
 
 	t.Run("empty procStart still alerts on timeout", func(t *testing.T) {
-		ev := runSteps(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-		}{
-			{100, nil, map[int]string{}},
-			{0, errors.New("timeout"), map[int]string{}},
-		})
+		ev := runSteps(t, []ping{{pid: 100}, {err: timeout}})
 		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 {
 			t.Fatalf("empty procStart suppressed alert: %+v", ev)
 		}
 	})
 
 	t.Run("same PID reused with different start token alerts", func(t *testing.T) {
-		ev := runSteps(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-		}{
-			{100, nil, map[int]string{100: "s1"}},
-			{100, nil, map[int]string{100: "s2"}},
+		ev := runSteps(t, []ping{
+			{pid: 100, start: map[int]string{100: "s1"}},
+			{pid: 100, start: map[int]string{100: "s2"}},
 		})
 		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 || !strings.Contains(ev[0].Message, "新的 ptyd 100") {
 			t.Fatalf("same-PID reuse events: %+v", ev)
@@ -1503,90 +1464,22 @@ func TestWatchPTYDEdgeCases(t *testing.T) {
 	})
 
 	t.Run("empty start does not wipe existing start and late start populates", func(t *testing.T) {
-		ev := runSteps(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-		}{
-			{100, nil, map[int]string{}},
-			{100, nil, map[int]string{100: "s1"}},
-			{100, nil, map[int]string{}},
-			{0, errors.New("timeout"), map[int]string{100: "s1"}},
+		ev := runSteps(t, []ping{
+			{pid: 100},
+			{pid: 100, start: map[int]string{100: "s1"}},
+			{pid: 100},
+			{err: timeout, start: map[int]string{100: "s1"}},
 		})
 		if len(ev) != 0 {
 			t.Fatalf("unexpected alert after late start population: %+v", ev)
 		}
 	})
 
-	runStepsWithAlive := func(t *testing.T, steps []struct {
-		pid   int
-		err   error
-		start map[int]string
-		alive map[int]bool
-	}) []Event {
-		t.Helper()
-		dir := t.TempDir()
-		logFile, err := logrotate.Open(filepath.Join(dir, "sup.log"), logrotate.Options{MaxSize: 1 << 20, Files: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer logFile.Close()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		var idx atomic.Int32
-		var mu sync.Mutex
-		curStart := map[int]string{}
-		curAlive := map[int]bool{}
-		s := &supervisor{
-			o: Options{
-				StateDir:  dir,
-				Log:       logFile,
-				PTYDEvery: time.Millisecond,
-				PTYDPing: func() (int, error) {
-					i := int(idx.Add(1)) - 1
-					if i >= len(steps) {
-						cancel()
-						return 0, errors.New("done")
-					}
-					mu.Lock()
-					curStart = steps[i].start
-					curAlive = steps[i].alive
-					mu.Unlock()
-					return steps[i].pid, steps[i].err
-				},
-			},
-			procStart: func(pid int) string {
-				mu.Lock()
-				defer mu.Unlock()
-				return curStart[pid]
-			},
-			procAlive: func(pid int) bool {
-				mu.Lock()
-				defer mu.Unlock()
-				return curAlive[pid]
-			},
-		}
-		done := make(chan struct{})
-		go func() {
-			s.watchPTYD(ctx)
-			close(done)
-		}()
-		<-done
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return append([]Event(nil), s.status.Events...)
-	}
-
 	t.Run("transient empty procStart while PID still alive does not alert", func(t *testing.T) {
-		ev := runStepsWithAlive(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-			alive map[int]bool
-		}{
-			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
-			{0, errors.New("timeout"), map[int]string{}, map[int]bool{100: true}},
-			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
+		ev := runSteps(t, []ping{
+			{pid: 100, start: map[int]string{100: "s1"}, alivePID: 100},
+			{err: timeout, alivePID: 100},
+			{pid: 100, start: map[int]string{100: "s1"}, alivePID: 100},
 		})
 		if len(ev) != 0 {
 			t.Fatalf("transient /proc read error emitted false alert: %+v", ev)
@@ -1594,14 +1487,9 @@ func TestWatchPTYDEdgeCases(t *testing.T) {
 	})
 
 	t.Run("empty procStart with dead PID alerts", func(t *testing.T) {
-		ev := runStepsWithAlive(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-			alive map[int]bool
-		}{
-			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
-			{0, errors.New("timeout"), map[int]string{}, map[int]bool{100: false}},
+		ev := runSteps(t, []ping{
+			{pid: 100, start: map[int]string{100: "s1"}, alivePID: 100},
+			{err: timeout},
 		})
 		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 {
 			t.Fatalf("dead PID did not emit KindPTYDExit: %+v", ev)
@@ -1609,14 +1497,9 @@ func TestWatchPTYDEdgeCases(t *testing.T) {
 	})
 
 	t.Run("reused PID start mismatch during timeout alerts even if PID alive", func(t *testing.T) {
-		ev := runStepsWithAlive(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-			alive map[int]bool
-		}{
-			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
-			{0, errors.New("timeout"), map[int]string{100: "s2"}, map[int]bool{100: true}},
+		ev := runSteps(t, []ping{
+			{pid: 100, start: map[int]string{100: "s1"}, alivePID: 100},
+			{err: timeout, start: map[int]string{100: "s2"}, alivePID: 100},
 		})
 		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 {
 			t.Fatalf("PID reuse during timeout did not alert: %+v", ev)
@@ -1704,12 +1587,7 @@ func TestRunChildDoesNotBlockExitBehindSlowFlushAndSingleFlight(t *testing.T) {
 }
 
 func TestRecordPrunesEvictedPendingAlertIDs(t *testing.T) {
-	f := newFixture(t, "ok")
-	if err := os.MkdirAll(f.state, 0700); err != nil {
-		t.Fatal(err)
-	}
-	s := &supervisor{o: f.o}
-	s.o.defaults()
+	s := newRecordingSupervisor(t)
 
 	// Record more alerts than MaxEvents: s.pending must stay bounded to
 	// retained events only.
@@ -1718,13 +1596,10 @@ func TestRecordPrunesEvictedPendingAlertIDs(t *testing.T) {
 		s.record(Event{Kind: KindCrash, Message: fmt.Sprintf("crash-%d", i)})
 	}
 
-	s.mu.Lock()
 	if len(s.status.Events) != MaxEvents {
-		s.mu.Unlock()
 		t.Fatalf("len(Events) = %d, want %d", len(s.status.Events), MaxEvents)
 	}
 	if len(s.pending) != MaxEvents {
-		s.mu.Unlock()
 		t.Fatalf("len(pending) = %d, want %d (evicted alert IDs leaked)", len(s.pending), MaxEvents)
 	}
 	retained := make(map[string]bool, len(s.status.Events))
@@ -1733,19 +1608,15 @@ func TestRecordPrunesEvictedPendingAlertIDs(t *testing.T) {
 	}
 	for _, id := range s.pending {
 		if !retained[id] {
-			s.mu.Unlock()
 			t.Fatalf("pending retained evicted alert ID %q", id)
 		}
 	}
-	s.mu.Unlock()
 
 	// Now push MaxEvents non-alert events so every prior alert is evicted:
 	// s.pending must drain to 0.
 	for i := 0; i < MaxEvents; i++ {
 		s.record(Event{Kind: KindUpgrade, Message: fmt.Sprintf("upgrade-%d", i)})
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if len(s.pending) != 0 {
 		t.Fatalf("len(pending) after evicting all alerts = %d, want 0 (%v)", len(s.pending), s.pending)
 	}

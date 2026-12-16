@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,19 +48,22 @@ func (f *frames) all() []Frame {
 	return append([]Frame(nil), f.list...)
 }
 
-func (f *frames) waitFor(t *testing.T, what string, ok func(Frame) bool) Frame {
+func (f *frames) waitFor(t *testing.T, what string, ok func(Frame) bool) {
 	t.Helper()
+	if !await(func() bool { return slices.ContainsFunc(f.all(), ok) }) {
+		t.Fatalf("no frame %s; got %+v", what, f.all())
+	}
+}
+
+func await(ready func() bool) bool {
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		for _, fr := range f.all() {
-			if ok(fr) {
-				return fr
-			}
+	for !ready() {
+		if time.Now().After(deadline) {
+			return false
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("no frame %s; got %+v", what, f.all())
-	return Frame{}
+	return true
 }
 
 type rig struct {
@@ -136,9 +140,6 @@ func TestTailFollowsWritesOnlyWhileSubscribed(t *testing.T) {
 	if after := r.svc.Stats(); after.BytesRead != before.BytesRead || after.Ticks != before.Ticks {
 		t.Fatalf("idle service did work: %+v → %+v", before, after)
 	}
-	if n := len(got.all()); n == 0 {
-		t.Fatal("no frames")
-	}
 }
 
 // New transcripts (a new session) are picked up from the watch, without a
@@ -150,11 +151,14 @@ func TestTailPicksUpNewTranscripts(t *testing.T) {
 	cancel := r.svc.Subscribe(got.send)
 	defer cancel()
 	got.waitFor(t, "initial", func(Frame) bool { return true })
+	watched := r.hub.Watched()
 	dir := filepath.Join(r.home, "projects", "-work-new")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond) // the hub adds the new directory's watch
+	if !await(func() bool { return r.hub.Watched() > watched }) {
+		t.Fatalf("no watch added for %s", dir)
+	}
 	write(t, filepath.Join(dir, "n.jsonl"), user(0), assistant(10, "n1", "claude-opus-5-5", 2000, 0))
 	got.waitFor(t, "from the new transcript", func(f Frame) bool { return f.Rate == 200 })
 }
@@ -171,15 +175,18 @@ func TestFramesOnlyOnChange(t *testing.T) {
 	got.waitFor(t, "100", func(f Frame) bool { return f.Rate == 100 })
 	r.clock.set(at(25))
 	got.waitFor(t, "0", func(f Frame) bool { return f.Rate == 0 })
-	n := len(got.all())
-	time.Sleep(200 * time.Millisecond) // about 10 more ticks
-	if list := got.all(); len(list) != n {
-		t.Fatalf("frames while idle: %+v", list[n:])
+	ticks := r.svc.Stats().Ticks
+	if !await(func() bool { return r.svc.Stats().Ticks >= ticks+10 }) {
+		t.Fatalf("tail stopped ticking: %+v", r.svc.Stats())
 	}
-	if list := got.all(); len(list) != 2 {
-		t.Fatalf("frames: %+v", list)
+	list := got.all()
+	if len(list) != 2 {
+		t.Fatalf("want two frames after ten idle ticks, got %+v", list)
 	}
-	b, _ := json.Marshal(got.all()[0])
+	b, err := json.Marshal(list[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(b) > 150 {
 		t.Fatalf("frame is %d bytes: %s", len(b), b)
 	}
@@ -636,6 +643,20 @@ func TestHistoryCancelWaitingForReader(t *testing.T) {
 	}
 }
 
+func historyHTTP(t *testing.T, mux *http.ServeMux, query string) History {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/tps/history"+query, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("history %s: HTTP %d: %s", query, rec.Code, rec.Body.String())
+	}
+	var h History
+	if err := json.Unmarshal(rec.Body.Bytes(), &h); err != nil {
+		t.Fatalf("history %s: %v", query, err)
+	}
+	return h
+}
+
 // Drive the real scanner, meter and HTTP response together: the same native
 // model can occur in different CLIs; missing identities stay separate.
 func TestHistoryModelUsageHTTP(t *testing.T) {
@@ -662,20 +683,11 @@ func TestHistoryModelUsageHTTP(t *testing.T) {
 	r.svc.Register(mux)
 	get := func(models bool) History {
 		t.Helper()
-		rec := httptest.NewRecorder()
-		query := "/api/tps/history?range=1h&step=60s&dim=model&since=" + ts(0)
+		query := "?range=1h&step=60s&dim=model&since=" + ts(0)
 		if models {
 			query += "&models=1"
 		}
-		mux.ServeHTTP(rec, httptest.NewRequest("GET", query, nil))
-		var h History
-		if rec.Code != http.StatusOK {
-			t.Fatalf("history HTTP %d: %s", rec.Code, rec.Body.String())
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &h); err != nil {
-			t.Fatal(err)
-		}
-		return h
+		return historyHTTP(t, mux, query)
 	}
 	h := get(true)
 	if h.ByModel == nil || len(*h.ByModel) != 3 || (*h.ByModel)[0].Model != "" || (*h.ByModel)[1].Model != "vendor/model-a" || (*h.ByModel)[2].Model != "vendor/model-b" {
@@ -757,15 +769,7 @@ func TestHistoryCodexNormalizedUsageHTTP(t *testing.T) {
 			r.clock.set(at(65))
 			mux := http.NewServeMux()
 			r.svc.Register(mux)
-			response := httptest.NewRecorder()
-			mux.ServeHTTP(response, httptest.NewRequest("GET", "/api/tps/history?range=1h&step=60s&models=1", nil))
-			var history History
-			if response.Code != http.StatusOK {
-				t.Fatalf("HTTP %d: %s", response.Code, response.Body.String())
-			}
-			if err := json.Unmarshal(response.Body.Bytes(), &history); err != nil {
-				t.Fatal(err)
-			}
+			history := historyHTTP(t, mux, "?range=1h&step=60s&models=1")
 			last := len(history.Total) - 1
 			got := history.Usage
 			if got.Input[last] != 100 || got.CacheRead[last] != 400 || got.Output[last] != 300 || got.Input[last]+got.CacheRead[last]+got.Output[last] != 800 {
@@ -974,16 +978,7 @@ func TestHistoryCodexTotalOnly(t *testing.T) {
 				r.svc.Register(mux)
 				get := func() History {
 					t.Helper()
-					response := httptest.NewRecorder()
-					mux.ServeHTTP(response, httptest.NewRequest("GET", "/api/tps/history?range=1h&step=60s&models=1", nil))
-					var history History
-					if response.Code != 200 {
-						t.Fatalf("HTTP %d: %s", response.Code, response.Body.String())
-					}
-					if err := json.Unmarshal(response.Body.Bytes(), &history); err != nil {
-						t.Fatal(err)
-					}
-					return history
+					return historyHTTP(t, mux, "?range=1h&step=60s&models=1")
 				}
 				checkUsage := func(usage *TokenUsage, input, read, output, requests int64) {
 					t.Helper()
@@ -1183,16 +1178,8 @@ func TestHistoryFutureSinceHTTPAndNoDeadlock(t *testing.T) {
 		{"plus1h_60s", now.Add(time.Hour), "60s"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			url := "/api/tps/history?range=1h&step=" + tc.step + "&models=1&since=" + tc.since.Format(time.RFC3339Nano)
-			mux.ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
-			if rec.Code != http.StatusOK {
-				t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
-			}
-			var h History
-			if err := json.Unmarshal(rec.Body.Bytes(), &h); err != nil {
-				t.Fatal(err)
-			}
+			query := "?range=1h&step=" + tc.step + "&models=1&since=" + tc.since.Format(time.RFC3339Nano)
+			h := historyHTTP(t, mux, query)
 			if len(h.Total) != 1 || h.Usage == nil || len(h.Usage.Output) != 1 {
 				t.Fatalf("len(total)=%d usage=%+v, want 1 bucket", len(h.Total), h.Usage)
 			}
