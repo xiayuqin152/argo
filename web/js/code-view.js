@@ -6,10 +6,12 @@ import {
   openSearchPanel, gotoLine, highlightSelectionMatches, classHighlighter,
 } from '../vendor/code-editor/dist/editor.mjs';
 import { applySourceChanges, sourceFormat, sourceBody, positionAt, offsetAt, sourceLanguage, indentation } from './code-source-model.js';
-import { h, icon, asset, ensureStylesheet, isMac } from './util.js';
+import { h, icon, bus, basename, asset, ensureStylesheet, isMac } from './util.js';
 import { refreshNavigation, navigateSource } from './code-navigation.js';
 import { registerSource, stageCodeContext, forgetSource } from './code-context.js';
 import { apiFor } from './api.js';
+import { app } from './state.js';
+import { containingRoot, contextRoots } from './contexts.js';
 import { focusFileSearch } from './file-explorer.js';
 import { contextMenu, toastError } from './ui.js';
 
@@ -49,6 +51,18 @@ const jump = (view, line, column) => {
   const pos = offsetAt(view.state.doc, line, column);
   view.dispatch({ selection: EditorSelection.cursor(pos), effects: EditorView.scrollIntoView(pos, { y: 'center' }) });
 };
+
+function sourceLocation(file) {
+  const root = containingRoot(contextRoots(app.ws, file.ctx), file.path);
+  const name = basename(file.path);
+  const parent = file.path.slice(0, -(name.length + 1)) || '/';
+  const folder = root && root !== '/' ? basename(root) + parent.slice(root.length) : parent;
+  const reveal = path => () => bus.emit('files-reveal', { ...file, path });
+  return h('span.file-location.code-path', { title: file.path },
+    h('button.code-directory', { type: 'button', title: '在文件树中展开 ' + parent, onclick: reveal(parent) }, folder),
+    h('span.code-separator', { 'aria-hidden': 'true' }, '/'),
+    h('button.code-current', { type: 'button', title: '在文件树中定位 ' + file.path, onclick: reveal(file.path) }, name));
+}
 
 export class CodeView {
   constructor(pane, snapshot) {
@@ -156,6 +170,9 @@ export class CodeView {
     const nav = h('div.code-nav', back, forward);
     const actions = h('div.code-tools', outline, more);
     bar.prepend(nav);
+    this.locationText = bar.querySelector('.file-location');
+    this.path = sourceLocation(this.pane.file);
+    this.locationText.replaceWith(this.path);
     bar.querySelector('.file-actions').append(actions);
     return [nav, actions];
   }
@@ -224,6 +241,7 @@ export class CodeView {
     this.publishSelection(null);
     forgetSource(this.source);
     this.pane.body.classList.remove('with-code');
+    this.path.replaceWith(this.locationText);
     for (const node of this.toolbar) node.remove();
     this.view.destroy();
     this.view = null;

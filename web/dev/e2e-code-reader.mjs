@@ -85,6 +85,10 @@ try {
   await until(file('main.go', 4), 'Go source opened at line 4');
   await until(`${code}.view.hasFocus && !!document.querySelector('.cm-content .tok-keyword')`,'source focused and highlighted');
   ok(await ev(`${code}.location().column === 10`), 'quick open honors a UTF-16 column');
+  ok(await ev(`${code}.path.textContent === 'sample/main.go' && ${code}.path.title.endsWith('/sample/main.go')`), 'breadcrumb hides machine-specific parents');
+  await ev(`${code}.path.querySelector('.code-current').click()`);
+  await until(`document.querySelector('.files-row[aria-selected=true]')?.dataset.path.endsWith('/main.go')`, 'breadcrumb reveals its file in the tree');
+  await ev(`${code}.focus()`);
   await shot('01-code');
   await letter('O', 10);
   await until(`document.querySelector('.source-picker')?.textContent.includes('Serve')`, 'file outline, not overview');
@@ -107,6 +111,7 @@ try {
   await until(`${code}.view.hasFocus && ${pane}.el.checkVisibility()`, 'forward restores focus');
   await key('F12', 'F12', 123, 8);
   await until(`document.querySelectorAll('.source-picker li').length === 3`, 'references include declaration, comment and call site');
+  ok(await ev(`[...document.querySelectorAll('.source-picker li')].every(row => row.querySelector('mark')?.textContent === 'ReadLabel' && /[0-9]+:[0-9]+/.test(row.querySelector('.source-line').textContent))`), 'reference results show each token and its line and column');
   await shot('04-references');
   await esc();
   await letter('F', 10);
@@ -126,9 +131,14 @@ try {
   await until(`${pane}.edit.dirty && !${pane}.conflictBar.hidden`, 'disk conflict');
   ok(fs.readFileSync(path.join(cwd,'中文 + 空格.ts'),'utf8') === '// external\n', 'disk content preserved');
   ok(await ev(`${pane}.edit.draft.includes('local')`), 'unsaved changes preserved');
+  ok(await ev(`!${pane}.statusEl.textContent && ${pane}.saveButton.hidden`), 'one conflict bar, without a duplicate popup');
   await shot('05-conflict');
   await size(940, 690);
   await open('main.go', 3);
+  ok(await ev(`(() => {
+    const bar = ${pane}.el.querySelector('.file-bar'), current = bar.querySelector('.code-current');
+    return bar.scrollWidth <= bar.clientWidth + 1 && current.scrollWidth <= current.clientWidth + 1;
+  })()`), 'the filename is legible in a narrow pane');
   await shot('06-compact');
   ok(!seen.some(path => path.includes('/vscode/')), 'no embedded IDE requests');
   ok(!errors.length, errors.join('\n') || 'no uncaught errors');

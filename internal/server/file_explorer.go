@@ -27,13 +27,14 @@ import (
 )
 
 type explorerEntry struct {
-	Name   string `json:"name"`
-	Path   string `json:"path"`
-	Dir    bool   `json:"dir,omitempty"`
-	Size   int64  `json:"size,omitempty"`
-	Line   int    `json:"line,omitempty"`
-	Column int    `json:"column,omitempty"` // 1-based UTF-16 column for references
-	Text   string `json:"text,omitempty"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Dir       bool   `json:"dir,omitempty"`
+	Size      int64  `json:"size,omitempty"`
+	Line      int    `json:"line,omitempty"`
+	Column    int    `json:"column,omitempty"`    // 1-based UTF-16 column for references
+	MatchFrom int    `json:"matchFrom,omitempty"` // 0-based UTF-16 offset in the bounded snippet
+	Text      string `json:"text,omitempty"`
 }
 
 type explorerResult struct {
@@ -131,7 +132,7 @@ func lessFoldRunes(a, b string) bool {
 	return len(a) < len(b)
 }
 
-// Bounded literal search works without a code index or VS Code. It never
+// Bounded literal search works without a code index. It never
 // follows directory symlinks and opens text through download's no-follow path.
 // References return one location per whole, case-sensitive identifier,
 // including declarations and comments. They do not resolve declarations.
@@ -415,7 +416,9 @@ func (st *searchState) appendReferences(line []byte, hit explorerEntry, limit in
 		hit.Column += utf16Index(string(line[prev:at]), at-prev)
 		prev = at
 		before := min(searchBeforeRunes, searchWindowRunes-utf8.RuneCount(needle))
-		hit.Text = searchSnippet(line, at, before)
+		var start int
+		hit.Text, start = searchSnippet(line, at, before)
+		hit.MatchFrom = utf16Index(hit.Text, at-start)
 		st.out.Items = append(st.out.Items, hit)
 	}
 	return false
@@ -432,8 +435,8 @@ func unfoldedSearchOffset(text string, at int) int {
 	return len(text)
 }
 
-// Copy just the preview window off the scanner buffer, at rune boundaries.
-func searchSnippet(line []byte, at, before int) string {
+// Copy just the preview window off the scanner buffer and return its byte offset.
+func searchSnippet(line []byte, at, before int) (string, int) {
 	start := at
 	for i := 0; i < before && start > 0; i++ {
 		_, size := utf8.DecodeLastRune(line[:start])
@@ -444,7 +447,7 @@ func searchSnippet(line []byte, at, before int) string {
 		_, size := utf8.DecodeRune(line[end:])
 		end += size
 	}
-	return string(line[start:end])
+	return string(line[start:end]), start
 }
 
 // stop reports whether the search must end at the next checkpoint.
@@ -889,7 +892,7 @@ func (st *searchState) searchFile(relDir, dir string, d fs.DirEntry) {
 			if at < 0 {
 				continue
 			}
-			hit.Text = searchSnippet(raw, unfoldedSearchOffset(text, at), searchBeforeRunes)
+			hit.Text, _ = searchSnippet(raw, unfoldedSearchOffset(text, at), searchBeforeRunes)
 		}
 		st.out.Items = append(st.out.Items, hit)
 		if len(st.out.Items) >= hitLimit {

@@ -449,9 +449,24 @@ func TestReferenceSearchSameLine(t *testing.T) {
 	}
 	for i, column := range []int{7, 15} {
 		hit := out.Items[i]
-		if hit.Path != filepath.Join(alias, file) || hit.Line != 2 || hit.Column != column || hit.Text != line {
+		if hit.Path != filepath.Join(alias, file) || hit.Line != 2 || hit.Column != column || hit.MatchFrom != column-1 || hit.Text != line {
 			t.Errorf("reference %d: %+v, want column %d", i, hit, column)
 		}
+	}
+}
+
+func TestReferenceSnippetColumn(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	prefix := strings.Repeat("😀", searchBeforeRunes+25)
+	write(t, filepath.Join(root, "long.ts"), prefix+" Name();")
+	var out explorerResult
+	e.api("GET", "/api/files/search?ws="+ws+"&mode=references&q=Name", nil, &out)
+	if len(out.Items) != 1 {
+		t.Fatalf("matches: %+v", out.Items)
+	}
+	hit := out.Items[0]
+	if hit.Column != 2*(searchBeforeRunes+25)+2 || hit.MatchFrom != 2*(searchBeforeRunes-1)+1 {
+		t.Fatalf("incorrect file column or snippet offset: %+v", hit)
 	}
 }
 

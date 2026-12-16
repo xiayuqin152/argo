@@ -365,7 +365,9 @@ class FilePane {
   flash(text) {
     this.note = text;
     clearTimeout(this.noteTimer);
-    this.noteTimer = setTimeout(() => { this.note = ''; this.updateStatus(); }, 4000);
+    if (text) this.noteTimer = setTimeout(() => {
+      if (this.note === text) { this.note = ''; this.updateStatus(); }
+    }, 3000);
     this.updateStatus();
   }
   clearHTMLPreview() {
@@ -575,28 +577,28 @@ class FilePane {
       this.find.hidden = true;
     }
     this.sourceButton.textContent = this.source ? (this.html ? '预览 HTML' : '预览 Markdown') : '查看源文';
-    this.saveButton.hidden = !this.markdown && !draft.dirty && !draft.saving;
+    this.saveButton.hidden = !this.markdown && (!!draft.remote || !draft.dirty && !draft.saving);
     this.saveButton.disabled = !!draft.saving || !draft.dirty || !!draft.remote || draft.blocked;
     this.saveButton.textContent = draft.saving ? '保存中…' : '保存';
     this.conflictBar.hidden = !draft.remote;
     for (const b of this.conflictBar.querySelectorAll('button')) b.disabled = !!draft.saving;
     const recovery = draft.recovery ? `恢复文件保留在 ${draft.recovery}` : '';
     const note = this.markdown || draft.blocked ? status : '';
-    this.statusEl.textContent = [this.note, note, recovery].filter(Boolean).join(' · ');
+    this.statusEl.textContent = [draft.remote && !this.markdown ? '' : this.note, note, recovery].filter(Boolean).join(' · ');
     if (this.lastDirty !== draft.dirty) { this.lastDirty = draft.dirty; bus.emit('file-dirty'); }
   }
   rememberDraft(saveNote = '') {
     if (this.edit.dirty || this.edit.saving) textDrafts.set(this.draftKey, { edit: this.edit, applySourceInput: this.applySourceInput, saveNote });
     else textDrafts.delete(this.draftKey);
   }
-  notifySaveResult(note, { reloaded = false } = {}) {
+  notifySaveResult(note, { reloaded = false, transient = false } = {}) {
     // Navigation can replace the view while the same draft finishes saving.
     if (textDrafts.get(this.draftKey)?.edit === this.edit) this.rememberDraft(note);
     for (const pane of allPanes()) {
       if (pane.disposed || pane.draftKey !== this.draftKey || pane.edit !== this.edit) continue;
-      pane.note = note;
       if (reloaded) { pane.text = pane.edit.draft; pane.render(); }
-      else pane.updateEditUI();
+      if (transient || reloaded) pane.flash(note);
+      else { pane.note = note; pane.updateEditUI(); }
     }
   }
   setDraft(text) { this.edit.edit(text); this.text = text; this.note = ''; this.rememberDraft(); this.updateEditUI(); }
@@ -708,7 +710,7 @@ class FilePane {
       const api = apiFor(this.file.hostID);
       const save = this.markdown ? api.saveMarkdownContent : api.saveSourceContent;
       const snapshot = await save(this.file.ws, this.file.path, request.text, request.revision);
-      this.edit.saved(snapshot); this.notifySaveResult('已保存');
+      this.edit.saved(snapshot); this.notifySaveResult('已保存', { transient: true });
       return !this.edit.dirty;
     } catch (e) {
       const prevBase = this.edit.base;
