@@ -33,12 +33,6 @@ for (const dir of [env.HOME, env.XDG_CONFIG_HOME, env.XDG_STATE_HOME, env.XDG_DA
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 provideRipgrep(env.HOME);
-// This scenario does not open the editor; satisfy its install probe privately.
-const vscodeInstall = `${env.XDG_DATA_HOME}/loom/vscode/openvscode-server-v1.109.5-linux-x64`;
-for (const [file, mode] of [[`${vscodeInstall}/bin/openvscode-server`, 0o700], [`${vscodeInstall}/node`, 0o700], [`${vscodeInstall}/out/server-main.js`, 0o600]]) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, '# fixture only: editor is not exercised\n', { mode });
-}
 fs.writeFileSync(`${runtime}/bin/codex`, '#!/bin/sh\nif [ "$1" = --version ]; then echo "codex-cli 0.116.0"; exit 0; fi\nexit 97\n', { mode: 0o700 });
 const projA = `${runtime}/work/project-a`;
 const projB = `${runtime}/work/project-b`;
@@ -94,7 +88,9 @@ const day = (offset) => new Intl.DateTimeFormat('en-CA', {
 }).format(new Date(now.getTime() + offset * 86400000));
 const today = day(0);
 const yesterday = day(-1);
-const stamp = (date, hour = 12) => `${date}T${String(hour).padStart(2, '0')}:00:00+08:00`;
+// Today's fixtures are historical even during an early morning run.
+// A timestamp hours ahead of the daemon is deliberately clamped to now by the rate meter.
+const stamp = (date, hour = 12) => `${date}T${String(date === today ? 0 : hour).padStart(2, '0')}:00:00+08:00`;
 
 const claudeRecord = (id, date, input, output, read, write, cwd = projA, hour = 12) => JSON.stringify({
   type: 'assistant', timestamp: stamp(date, hour), cwd, uuid: 'u-' + id,
@@ -406,8 +402,8 @@ try {
   const idleText = '今日 8800 · 缓存 44%';
   await wait(() => ev(`document.querySelector('.sb-item.usage')?.textContent.includes('今日 8800')`), '状态栏今日');
   assert.match(await ev(`document.querySelector('.sb-item.usage').textContent.trim()`), /^今日 8800 · 缓存 44%/);
-  assert.equal(await statusText(), idleText, 'historical transcripts have no live speed');
   const idleBefore = await api('GET', liveHistoryURL);
+  assert.equal(await statusText(), idleText, 'historical transcripts have no live speed ' + JSON.stringify(idleBefore.rate));
   assert.equal(idleBefore.rate.rate, 0);
   assert.equal(idleBefore.rate.estimated, 0);
 
