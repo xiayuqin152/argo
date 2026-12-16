@@ -156,6 +156,8 @@ func SnapshotSender(ctx context.Context, sink Sink) func([]byte) bool {
 }
 
 // Subscription is what a feed keeps for one page subscription.
+// On successful replacement on the same connection and feed, the mux
+// calls an optional ReplacedBy(Subscription) with the successor before Close.
 type Subscription interface {
 	// Close ends the subscription and releases what it holds. The mux calls
 	// it exactly once, never with its own locks held, and a feed's Close may
@@ -464,6 +466,9 @@ func (c *conn) subscribe(src, ws string, id uint64, fd feed, raw []byte) {
 	}
 	c.mu.Unlock()
 	if old != nil && !old.dead.Swap(true) {
+		if prev, ok := old.inner.(interface{ ReplacedBy(Subscription) }); ok && err == nil && old.end.Load() == nil {
+			prev.ReplacedBy(inner)
+		}
 		old.inner.Close()
 	}
 	if err != nil {

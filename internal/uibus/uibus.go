@@ -189,8 +189,7 @@ type Status struct {
 type PageStatus struct {
 	WS    string    `json:"ws"`
 	Since time.Time `json:"since"`
-	// Present is the page's last presence report; the most recent one gets
-	// the events.
+	// Present is the page's last presence report. Only fresh reports affect routing.
 	Present time.Time `json:"present,omitzero"`
 	// Theme is attached only for the caller's workspace while presence is
 	// fresh. Nil means unknown: no active page/report, or another workspace.
@@ -204,9 +203,8 @@ type ThemeStatus struct {
 	UpdatedAt  time.Time `json:"updatedAt"` // when this serve received the report
 }
 
-// Presence reports already use this away window for user activity. Theme age
-// alone must not hide an active but unchanged theme.
-const themePresenceFresh = 2 * time.Minute
+// Use the same away window for routing, diagnostics and theme visibility.
+const presenceWindow = 2 * time.Minute
 
 type page struct {
 	ws      string
@@ -216,6 +214,14 @@ type page struct {
 	theme   *ThemeStatus
 	sink    events.Sink
 	gone    chan struct{} // closed when the subscription ends
+	next    *page         // same window's replacement, readable after gone closes
+}
+
+func (p *page) recentPresence(now time.Time) time.Time {
+	if now.Sub(p.present) > presenceWindow {
+		return time.Time{}
+	}
+	return p.present
 }
 
 // Bus connects the control methods to the pages.
@@ -768,7 +774,7 @@ func (b *Bus) status(ctx context.Context, req control.Request) (any, error) {
 	now := b.now()
 	for p := range b.pages {
 		var theme *ThemeStatus
-		if bound != "" && p.ws == bound && !p.present.IsZero() && now.Sub(p.present) <= themePresenceFresh {
+		if bound != "" && p.ws == bound && !p.recentPresence(now).IsZero() {
 			theme = p.theme
 		}
 		st.Pages = append(st.Pages, PageStatus{WS: p.ws, Since: p.since, Present: p.present.UTC(), Theme: theme})
@@ -845,7 +851,7 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 	for _, p := range b.rankLocked(ev.WS) {
 		// A read never borrows another workspace's page or wakes an inactive
 		// one. Normal UI actions retain their existing selection behavior.
-		if ev.Op == terminalDiagnosticsOp && (p.ws != ev.WS || p.present.IsZero() || b.now().Sub(p.present) > themePresenceFresh) {
+		if ev.Op == terminalDiagnosticsOp && (p.ws != ev.WS || p.recentPresence(b.now()).IsZero()) {
 			continue
 		}
 		if ctx.Err() != nil {
@@ -880,6 +886,7 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+waitForAck:
 	select {
 	case a := <-reply:
 		if ev.Op == terminalDiagnosticsOp {
@@ -896,6 +903,12 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 		}
 		return Result{}, failed("Argo 页面 %v 内没有回应", b.Timeout)
 	case <-to.gone:
+		// A page may switch to the requested workspace before it replies.
+		// Follow that one handoff without resending or restarting the timer.
+		if next := to.next; next != nil && to.ws != ev.WS && next.ws == ev.WS {
+			to = next
+			goto waitForAck
+		}
 		if ev.Op == terminalDiagnosticsOp {
 			return Result{}, errDiagnosticsDisconnected
 		}
@@ -931,8 +944,8 @@ func (b *Bus) result(ev Event, a Ack) (Result, error) {
 }
 
 // rankLocked orders the pages that may run an event on ws: those showing ws
-// (every page when none does, or when ws is empty), the one the user used
-// last first by presence reports, then the newest connection, since a reload
+// (every page when none does, or when ws is empty), the most recent fresh
+// presence report first, then the newest connection, since a reload
 // leaves the old page behind until its socket closes. b.mu is held.
 func (b *Bus) rankLocked(ws string) []*page {
 	var list []*page
@@ -946,8 +959,9 @@ func (b *Bus) rankLocked(ws string) []*page {
 			list = append(list, p)
 		}
 	}
+	now := b.now()
 	slices.SortFunc(list, func(x, y *page) int {
-		if c := y.present.Compare(x.present); c != 0 {
+		if c := y.recentPresence(now).Compare(x.recentPresence(now)); c != 0 {
 			return c
 		}
 		return cmp.Compare(y.seq, x.seq)
@@ -1018,6 +1032,12 @@ func (b *Bus) Open(req events.Request, sink events.Sink) (events.Subscription, e
 type pageSub struct {
 	b *Bus
 	p *page
+}
+
+func (s pageSub) ReplacedBy(next events.Subscription) {
+	if n, ok := next.(pageSub); ok && n.b == s.b {
+		s.p.next = n.p
+	}
 }
 
 func (s pageSub) Close() {
@@ -1104,12 +1124,12 @@ func (b *Bus) ack(w http.ResponseWriter, r *http.Request) {
 	reply, ok := b.pending[a.ID]
 	if ok {
 		delete(b.pending, a.ID) // the first receipt wins
+		reply <- a              // buffered: publish before Close can signal a disconnect
 	}
 	b.mu.Unlock()
 	if !ok {
 		writeError(w, http.StatusNotFound, "没有等待这个回执的操作（可能已超时）")
 		return
 	}
-	reply <- a
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
