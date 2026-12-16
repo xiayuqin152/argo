@@ -47,20 +47,24 @@ func TestResumeWithQueueNoEnterClearsDeliveryUnknown(t *testing.T) {
 		"❯ ",
 		"Esc to cancel",
 	}}
-	// Screen sequence:
-	// 1. claimResume composerIdle check -> idle
-	// 2. writePTY pre-paste draftHold + screenDialogBlock -> idle (2 reads)
-	// 3. writePTY post-paste screenDialogBlock before Enter -> nonPermDialog -> errNoEnter!
-	var step atomic.Int32
-	oldScreen := resumeScreen
+	// Trigger the dialog on the acknowledged paste. The draft and dialog
+	// checks may share a frame, so counting screen reads races the input.
+	var pasted atomic.Bool
+	oldScreen, write := resumeScreen, queueWriteAgentInput
+	queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
+		err := write(s, ctx, info, data, user, check)
+		if err == nil && strings.HasPrefix(string(data), pasteStart) {
+			pasted.Store(true)
+		}
+		return err
+	}
 	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
-		n := step.Add(1)
-		if n >= 4 {
+		if pasted.Load() {
 			return nonPermDialog, nil
 		}
 		return idleScreen, nil
 	}
-	t.Cleanup(func() { resumeScreen = oldScreen })
+	t.Cleanup(func() { resumeScreen, queueWriteAgentInput = oldScreen, write })
 
 	res, err := e.s.claimResume(m.ID, resumeClaim{Auto: true, Error: card.ErrorAt.UTC().Format(time.RFC3339Nano)})
 	if err != nil {
