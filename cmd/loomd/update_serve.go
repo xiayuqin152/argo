@@ -142,11 +142,11 @@ func stoppedUpdateLayout(requested string) (install.Layout, error) {
 	if !l.Manages(exe) {
 		return l, nil
 	}
-	invoked, err := exec.LookPath(os.Args[0])
+	invoked, err := install.LookupInvocation(os.Args[0])
 	if err != nil && !errors.Is(err, exec.ErrDot) {
 		return l, nil
 	}
-	link, err := updatePath(invoked)
+	link, err := install.AbsPath(invoked)
 	if err != nil {
 		return l, err
 	}
@@ -157,7 +157,7 @@ func stoppedUpdateLayout(requested string) (install.Layout, error) {
 	if !filepath.IsAbs(target) {
 		target = filepath.Dir(link) + "/" + target
 	}
-	target, err = updatePath(target)
+	target, err = install.AbsPath(target)
 	if err != nil {
 		return l, err
 	}

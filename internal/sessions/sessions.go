@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -352,19 +353,23 @@ func (ix *Index) Lookup(ctx context.Context, engine, id string, selections ...Se
 // AddHome adds a native home declared by an Agent profile (native_home). The
 // history library searches the same directories the CLIs actually write, so a
 // wrapper with its own CLAUDE_CONFIG_DIR/CODEX_HOME is not invisible here.
-// Invalid or duplicate paths are ignored; a home reached through a symlink
-// alias is stored as its canonical path (dedupe).
+// Keep distinct aliases even when they currently point at the same home.
+// homes resolves and deduplicates physical directories on each scan.
 func (ix *Index) AddHome(engine, home string) {
-	if home == "" {
+	if !filepath.IsAbs(home) {
 		return
 	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	switch engine {
 	case "claude":
-		ix.extraClaude = dedupe(append(ix.extraClaude, home))
+		if !slices.Contains(ix.extraClaude, home) {
+			ix.extraClaude = append(ix.extraClaude, home)
+		}
 	case "codex":
-		ix.extraCodex = dedupe(append(ix.extraCodex, home))
+		if !slices.Contains(ix.extraCodex, home) {
+			ix.extraCodex = append(ix.extraCodex, home)
+		}
 	}
 }
 
@@ -864,6 +869,13 @@ func (ix *Index) Homes() (claude, codex []string) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	return ix.homes()
+}
+
+// HasHome checks that a snapshot's physical home is still registered.
+func (ix *Index) HasHome(s Session) bool {
+	claude, codex := ix.Homes()
+	return s.Engine == "claude" && slices.Contains(claude, s.Home) ||
+		s.Engine == "codex" && slices.Contains(codex, s.Home)
 }
 
 func (ix *Index) homes() (claude, codex []string) {

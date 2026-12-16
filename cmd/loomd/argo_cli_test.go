@@ -26,6 +26,30 @@ import (
 	"time"
 )
 
+func TestArgoDoctorVersion(t *testing.T) {
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	for _, tc := range []struct {
+		version string
+		daemon  updateVersion
+		want    string
+	}{
+		{"v1.2.3", updateVersion{"1.2.3", 42, sha[:12]}, "ok"},
+		{"1.2.3-rc.1+test", updateVersion{"v1.2.3-rc.1+test", 42, sha}, "ok"},
+		{"dev", updateVersion{"dev", 42, sha}, "ok"},
+		{"dev", updateVersion{"vdev", 42, sha}, "warn"},
+		{"v1.2.3", updateVersion{"v1.2.3", 42, sha[:6]}, "warn"},
+		{"v1.2.3", updateVersion{"1.2.3", 42, "abcdef012345"}, "warn"},
+		{"v1.2.3", updateVersion{"1.2.3", 43, sha}, "warn"},
+		{"v1.2.3", updateVersion{"1.2.4", 42, sha}, "warn"},
+		{"v1.2.3", updateVersion{"1.2.3-rc.1", 42, sha}, "warn"},
+	} {
+		cli := updateVersion{tc.version, 42, sha}
+		if got := doctorVersion(cli, tc.daemon); got.Status != tc.want {
+			t.Errorf("%s: %s, want %s", got.Detail, got.Status, tc.want)
+		}
+	}
+}
+
 func TestArgoCLITaskLimitsRoundTrip(t *testing.T) {
 	root := cliHome(t)
 	t.Setenv("PATH", root)

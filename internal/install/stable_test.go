@@ -49,6 +49,63 @@ func TestStablePathKeepsUnmanagedExecutables(t *testing.T) {
 	}
 }
 
+func TestSameNameOutsideStoreThroughParent(t *testing.T) {
+	l := layout(t)
+	installVersion(t, l, "installed")
+	dir := filepath.Dir(binary(t, "standalone"))
+	if err := os.Symlink(dir, filepath.Join(l.Base, "step")); err != nil {
+		t.Fatal(err)
+	}
+	// Lexically a version path, but step/.. leaves the store.
+	rel := "step/../" + filepath.Base(dir) + "/argo"
+	path := l.Base + "/" + rel
+	alias := filepath.Join(l.Base, "argo")
+	if err := os.Symlink(rel, alias); err != nil {
+		t.Fatal(err)
+	}
+	if l.Manages(path) || l.RelocatedPlain(alias, filepath.Join(l.Base, "previous-12345678", "argo")) {
+		t.Error("claimed a standalone argo")
+	}
+	got, err := ResolveRecordedPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, err := os.ReadFile(got); err != nil || string(body) != "standalone" {
+		t.Fatalf("redirected standalone argo to %q: %v", body, err)
+	}
+}
+
+// The public and private links share an image until one is rebuilt.
+func TestStablePathThroughPrivateParent(t *testing.T) {
+	public := layout(t)
+	image := filepath.Join(installVersion(t, public, "v1"), "argo")
+	t.Chdir(filepath.Dir(public.Link))
+	if err := os.MkdirAll("private/child", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("private/child", "step"); err != nil {
+		t.Fatal(err)
+	}
+	private := Layout{Base: public.Base, Link: "step/../argo"}
+	installVersion(t, private, "v1")
+	if SameLink(private.Link, public.Link) || !SameLink(private.Link, "private/argo") {
+		t.Error("wrong private link identity")
+	}
+	t.Setenv("PATH", filepath.Dir(public.Link)+"/step/..")
+	for _, arg := range []string{private.Link, "step/../argo-cli", "argo", "argo-cli"} {
+		got, err := stablePath(image, arg)
+		if err != nil || !filepath.IsAbs(got) || !SameLink(got, "private/argo") {
+			t.Errorf("wrong callback for %s: %q, %v", arg, got, err)
+		}
+	}
+	if _, err := private.Install(binary(t, "rebuilt"), "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile("private/argo-cli"); err != nil || string(got) != "rebuilt" || target(t, public) != image {
+		t.Fatalf("private rebuild: %q, %v, public link %q", got, err, target(t, public))
+	}
+}
+
 // A dangling link is not a usable command; the versioned path is no worse and
 // names the binary that is actually running.
 func TestStablePathKeepsExeWhenTheLinkIsBroken(t *testing.T) {

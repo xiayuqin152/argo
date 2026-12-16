@@ -1,6 +1,8 @@
 package install
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +12,43 @@ import (
 	"loom/internal/binname"
 	"loom/internal/paths"
 )
+
+// AbsPath resolves symlink/.. before Abs or Join can select another
+// installation. Leave the last component intact so the link can be replaced.
+func AbsPath(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		path = cwd + "/" + path
+	}
+	if _, name := filepath.Split(path); name == "" || name == "." || name == ".." {
+		return "", fmt.Errorf("需要程序文件路径：%s", path)
+	}
+	if filepath.Clean(path) == path {
+		return path, nil
+	}
+	// Check search permissions and the kernel's link limit on the full
+	// path. The installation link itself may not exist yet.
+	if _, err := os.Stat(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return paths.CleanParentPath(context.Background(), path)
+}
+
+// Follow one hop, relative to the directory containing the link.
+func linkTarget(path string) (string, error) {
+	target, err := os.Readlink(path)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(target) {
+		dir, _ := filepath.Split(path)
+		target = dir + target
+	}
+	return AbsPath(target)
+}
 
 // StablePath keeps an explicit install link or standalone build. For a
 // version image, prefer the link that started it, so callbacks survive pruning.
@@ -83,12 +122,24 @@ func isLink(info os.FileInfo) bool { return info != nil && info.Mode()&os.ModeSy
 // SameLink compares directory entries, resolving aliases of their parent.
 // Two links to the same image can switch independently.
 func SameLink(a, b string) bool {
-	return a == b || filepath.Base(a) == filepath.Base(b) && paths.SameDir(filepath.Dir(a), filepath.Dir(b))
+	if a == b {
+		return true
+	}
+	if filepath.Base(a) != filepath.Base(b) {
+		return false
+	}
+	a, aerr := AbsPath(a)
+	b, berr := AbsPath(b)
+	return aerr == nil && berr == nil && paths.SameDir(filepath.Dir(a), filepath.Dir(b))
 }
 
 func (l Layout) versionPath(exe string) bool {
-	root := filepath.Dir(filepath.Dir(exe))
-	return binname.IsPath(exe) && (root == l.Base || l.inStore(root))
+	path, err := AbsPath(exe)
+	if err != nil || !binname.IsPath(path) {
+		return false
+	}
+	root := filepath.Dir(filepath.Dir(path))
+	return root == l.Base || l.inStore(root)
 }
 
 func (l Layout) stableVersion(exe, invoked string, image os.FileInfo) (string, error) {
@@ -120,32 +171,48 @@ func (l Layout) stableVersion(exe, invoked string, image os.FileInfo) (string, e
 	return l.managedBinary(exe)
 }
 
+// LookupInvocation finds argv[0] without LookPath's Join folding a PATH
+// directory such as /bin/step/.. before the kernel follows step.
+func LookupInvocation(arg string) (string, error) {
+	if strings.Contains(arg, "/") {
+		return exec.LookPath(arg)
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" {
+			dir = "."
+		}
+		path, err := exec.LookPath(dir + "/" + arg)
+		if err != nil {
+			continue
+		}
+		if !filepath.IsAbs(path) {
+			return path, exec.ErrDot
+		}
+		return path, nil
+	}
+	return "", exec.ErrNotFound
+}
+
 // Linux resolves argv[0]'s symlink in os.Executable. Only keep an invocation
 // link that still names this image. Saved tasks never use the drainer's argv.
 func (l Layout) invokedLink(arg string, image os.FileInfo) string {
 	if arg == "" || image == nil || !image.Mode().IsRegular() || filepath.Base(arg) == binname.Legacy {
 		return ""
 	}
-	path, err := exec.LookPath(arg)
+	path, err := LookupInvocation(arg)
 	if err != nil {
 		return ""
 	}
 	if filepath.Base(path) == "argo-cli" {
 		// EnsureCLI points this alias at the install link, not the image.
-		link, err := os.Readlink(path)
-		if err != nil {
-			return ""
-		}
-		if !filepath.IsAbs(link) {
-			link = filepath.Join(filepath.Dir(path), link)
-		}
-		path = link
+		path, err = linkTarget(path)
+	} else {
+		path, err = AbsPath(path)
 	}
-	if fi, err := os.Lstat(path); err != nil || !isLink(fi) {
+	if err != nil || l.versionDir(path) == "" {
 		return ""
 	}
-	path, err = filepath.Abs(path)
-	if err != nil || l.versionDir(path) == "" {
+	if fi, err := os.Lstat(path); err != nil || !isLink(fi) {
 		return ""
 	}
 	if fi, err := os.Stat(path); err != nil || !os.SameFile(fi, image) {
@@ -190,12 +257,5 @@ func (l Layout) managedBinary(path string) (string, error) {
 // so the path of an already-deleted file still names a managed version
 // (paths.Executable drops the kernel's "(deleted)" suffix for this reason).
 func (l Layout) Manages(exe string) bool {
-	if l.versionDir(exe) != "" {
-		return true
-	}
-	clean, err := filepath.Abs(strings.TrimSuffix(exe, " (deleted)"))
-	if err != nil || !binname.IsPath(clean) {
-		return false
-	}
-	return l.inStore(filepath.Dir(filepath.Dir(clean)))
+	return l.versionDir(exe) != "" || l.versionPath(strings.TrimSuffix(exe, " (deleted)"))
 }

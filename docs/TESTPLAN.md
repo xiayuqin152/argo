@@ -720,10 +720,10 @@ unprivileged overlayfs。运行前已有 loom 安装和状态；演练从当前 
 
 ### 每包连接/恢复必验
 
-每个待交付 ZIP 都需要本包的连接/恢复结果。记录 ZIP 绝对路径、SHA256、
-Info.plist 的 version/build、commit，以及包内 remote manifest 和对应架构 embedded binary 的
-size/SHA256 与 `version --json`。下列旧、新二进制都从对应实际 ZIP 提取，使用绝对可执行路径；
-报告还需绑定测试源码提交、命令、退出码、日志和清理回执。
+分别验证 Mac 客户端与独立 Linux 服务。Mac ZIP 按应用清单检查大小、SHA256、签名、
+Info.plist 的版本和构建号、提交号以及本地服务版本。Linux 发行文件分别与 `argo-linux.json`
+对应架构的摘要、`version --json` 核对。使用已核对过的两个 Linux 可执行文件的绝对路径，记录
+起止版本、测试源码提交、命令、退出码和临时进程清理结果。
 
 在第 0.3 节的隔离环境中，从仓库根目录分别启动两个独立测试进程（替换为本次提取路径）：
 
@@ -734,8 +734,9 @@ env LOOM_TEST_SHARED_LOOMD=/absolute/old-package/argo \
   go test ./cmd/loomd -run '^TestReleasedGatewayFirstMigrationViaSupportedCommands$' \
   -count=1 -parallel=1 -timeout=3m
 
-# 本包 → 本包：现有开放隧道升级回归，使用独立进程重置 shared binary
-env -u MIGRATION_NEW_BINARY LOOM_TEST_SHARED_LOOMD=/absolute/new-package/argo \
+# 支持 update 的旧版 → 当前候选。用未关闭的隧道触发升级，检查终端留存和网关恢复
+env -u MIGRATION_NEW_BINARY LOOM_TEST_SHARED_LOOMD=/absolute/old-package/argo \
+  LOOM_TEST_UPDATE_BINARY=/absolute/new-package/argo \
   go test ./cmd/loomd -run '^TestGatewayUpgradeCancelsOpenTunnelKeepsTerminal$' \
   -count=1 -parallel=1 -timeout=3m
 ```

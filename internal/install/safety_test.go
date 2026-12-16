@@ -38,7 +38,10 @@ func TestStagedInstallPreservesOwnershipAndRollback(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			l := layout(t)
 			running := installVersion(t, l, "1")
-			current := installVersion(t, l, "2")
+			current, err := l.Install(binary(t, "#!/bin/sh\nexit 0\n"), "2")
+			if err != nil {
+				t.Fatal(err)
+			}
 			src := binary(t, "3")
 			sha, err := FileSHA(src)
 			if err != nil {
@@ -79,6 +82,17 @@ func TestStagedInstallPreservesOwnershipAndRollback(t *testing.T) {
 			}
 			if prev, err := os.Readlink(filepath.Join(dir, ref)); err != nil || prev != filepath.Join("..", filepath.Base(current)) {
 				t.Fatalf("wrong rollback reference %q: %v", prev, err)
+			}
+			// Reinstalling 3 releases the extra hold on 1, but 2 is still
+			// the last distinct installation for this link.
+			if _, err := l.Install(src, "3"); err != nil {
+				t.Fatal(err)
+			}
+			if err := exec.Command(filepath.Join(current, "argo")).Run(); err != nil {
+				t.Fatalf("lost rollback after reinstall: %v", err)
+			}
+			if _, err := os.Stat(running); !os.IsNotExist(err) {
+				t.Fatalf("obsolete version survived reinstall: %v", err)
 			}
 			installVersion(t, l, "4")
 			installVersion(t, l, "5")
@@ -502,14 +516,14 @@ func TestRelativePreviousLinkStillKeepsPreviousVersion(t *testing.T) {
 	l := layout(t)
 	a := installVersion(t, l, "old")
 	b := installVersion(t, l, "previous")
-	rel, err := filepath.Rel(filepath.Dir(l.Link), filepath.Join(b, "argo"))
-	if err != nil {
-		t.Fatal(err)
+	// Following step before .. reaches B in the store. Cleaning first
+	// would select A through the identically named entry beside Link.
+	for _, name := range []string{"step", filepath.Base(b)} {
+		if err := os.Symlink(a, filepath.Join(filepath.Dir(l.Link), name)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.Remove(l.Link); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(rel, l.Link); err != nil {
+	if err := symlinkAtomic("step/../"+filepath.Base(b)+"/argo", l.Link); err != nil {
 		t.Fatal(err)
 	}
 	installVersion(t, l, "new")

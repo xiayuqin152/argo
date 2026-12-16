@@ -403,13 +403,21 @@ func generatedUnit(path, want string) (bool, error) {
 // Keep the position of a generated cron job: environment settings in the
 // surrounding crontab apply to the lines that follow them.
 func migrateCrontab(tab, legacy, exe string, haveUnit bool) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	home = strings.TrimRight(home, "/") + "/"
+	expand := strings.NewReplacer("$HOME/", home, "${HOME}/", home, "~/", home)
 	old, current := cronLine(legacy, legacyCronMarker), cronLine(exe, cronMarker)
 	var next strings.Builder
 	written := false
 	for line := range strings.Lines(tab) {
 		entry := strings.TrimSuffix(line, "\n")
-		// A hand-written job may quote the path even without spaces.
-		_, suffix, _ := strings.Cut(entry, exe)
+		// Recognise hand-written paths without evaluating the job. Only
+		// the original, literal line can match a generated entry.
+		command := expand.Replace(entry)
+		_, suffix, _ := strings.Cut(command, exe)
 		args := strings.Fields(strings.TrimLeft(suffix, `"'`))
 		switch {
 		case entry == old || entry == current:
@@ -417,7 +425,7 @@ func migrateCrontab(tab, legacy, exe string, haveUnit bool) (string, error) {
 				next.WriteString(current + "\n")
 				written = true
 			}
-		case hasMarker(entry) || strings.Contains(entry, legacy) || len(args) > 0 && args[0] == "serve":
+		case hasMarker(entry) || strings.Contains(command, legacy) || len(args) > 0 && args[0] == "serve":
 			return "", fmt.Errorf("crontab 中有非标准自启动行：%w", errManualAutostart)
 		default:
 			next.WriteString(line)

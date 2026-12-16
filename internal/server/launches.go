@@ -112,6 +112,9 @@ func newLaunchHub(s *Server) *launchHub {
 func (h *launchHub) start() {
 	h.s.goBG(func() {
 		h.ensureLoaded()
+		if h.s.waitForLoginPath(h.s.ctx) != nil {
+			return
+		}
 		for {
 			waiting := h.step()
 			var tick <-chan time.Time
@@ -316,7 +319,11 @@ func (h *launchHub) step() bool {
 	}
 	h.mu.Unlock()
 	still := false
+	ctx := h.s.launchContext()
 	for _, r := range waiting {
+		if ctx.Err() != nil {
+			return false
+		}
 		st, _ := worktreesetup.StatusForDir(r.Request.CWD)
 		next := launchLaunching
 		switch st.State {
@@ -343,7 +350,7 @@ func (h *launchHub) step() bool {
 		} else if next == launchBlocked {
 			h.changed(r.Request.WS)
 		} else {
-			_, _ = h.launch(current)
+			_, _ = h.launch(ctx, current)
 		}
 	}
 	return still
@@ -351,12 +358,12 @@ func (h *launchHub) step() bool {
 
 // launch starts a claimed record's Agent. A failure keeps the record (and
 // the user's prompt) as blocked with the reason.
-func (h *launchHub) launch(r *pendingLaunch) (terminalView, error) {
+func (h *launchHub) launch(ctx context.Context, r *pendingLaunch) (terminalView, error) {
 	req := r.Request
-	p, cli, err := h.s.resolveAgent(&req)
+	launch, err := h.s.resolveAgent(ctx, &req)
 	var view terminalView
 	if err == nil {
-		info, lerr := h.s.startAgent(r.ID, true, req, p, cli)
+		info, lerr := h.s.startAgent(ctx, r.ID, true, req, launch)
 		if err = lerr; err == nil {
 			view = h.s.terminalView(info)
 		}
@@ -525,7 +532,7 @@ func (s *Server) skipLaunch(w http.ResponseWriter, r *http.Request) {
 		fail(w, errors.Join(err, saveErr))
 		return
 	}
-	view, err := h.launch(rec)
+	view, err := h.launch(r.Context(), rec)
 	if err != nil {
 		fail(w, err)
 		return

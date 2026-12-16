@@ -52,7 +52,7 @@ func (s *Server) rgStatus() (DependencyInstallation, bool) {
 
 func (s *Server) startRGInstall() error {
 	if runtime.GOOS != "linux" {
-		return errors.New("本地依赖由 Argo 安装包自动导入")
+		return errors.New("请在服务所在的机器上安装 ripgrep，将 rg 放入 PATH 或 ~/.local/bin 后重新检测")
 	}
 	s.dependencyMu.Lock()
 	defer s.dependencyMu.Unlock()

@@ -5031,7 +5031,7 @@ function renderTabs() {
     const group = readerTab && panes.get(paneKey(readerTab.tree));
     tabsEl.reader.hidden = !group;
     if (group) {
-      if (!readerActive) group.returnTab = t.active;
+      group.returnTab = readerTab.tree.returnTab;
       const button = tabsEl.reader.firstElementChild;
       button.dataset.reader = group.key;
       button.setAttribute('aria-pressed', String(readerActive));
@@ -5586,17 +5586,23 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
     }
     if (ctx === cur()) noteTabSwitch(tab, 'reveal');
     if (ctx === cur()) bgPump(); // connects what is shown now, not on the next frame
-    if (tab._revealRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(tab._revealRaf);
-    tab._revealRaf = requestAnimationFrame(() => {
-      tab._revealRaf = 0;
-      if (ctx !== cur() || ctxUi(ctx)?.active !== tab.id) return;
-      if (space(ctx)?.tabEls.get(tab.id)?.hidden) return;
-      const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
-      for (const p of ps) p.ensureOpen?.({ refit: false });
-      for (const p of ps) p.refit?.(true);
-    });
+    refitRevealedTab(ctx, tab, el);
   }
 }
+
+// Frame IDs belong to a mounted view. Putting one on a saved tab makes
+// the restore observer treat the next paint as a user layout change.
+function refitRevealedTab(ctx, tab, el) {
+  if (el._revealRaf !== undefined) cancelAnimationFrame(el._revealRaf);
+  el._revealRaf = requestAnimationFrame(() => {
+    delete el._revealRaf;
+    if (ctx !== cur() || el.hidden || ctxUi(ctx).active !== tab.id || space(ctx)?.tabEls.get(tab.id) !== el) return;
+    const visible = leafKeys(tab.tree).map((key) => panes.get(key)).filter(Boolean);
+    for (const p of visible) p.ensureOpen?.({ refit: false });
+    for (const p of visible) p.refit?.(true);
+  });
+}
+
 function mountedNode(tab, n, node) {
   if (!n || !node) return false;
   if (n.k) {
@@ -6007,9 +6013,13 @@ function activate(tabId) {
       if (p?.unread?.()) unreadPanes.add(p);
     }
   }
+  // Switching workspaces recreates the reader. Persist the source tab in
+  // its layout so returning, closing and quoting code use the same session.
+  if (tab?.tree?.k === 'file' && t.active && t.active !== tabId) tab.tree.returnTab = t.active;
   t.active = tabId;
   const s = space(cur());
-  const wasHidden = !!s.tabEls.get(tabId)?.hidden;
+  const view = s.tabEls.get(tabId);
+  const wasHidden = !!view?.hidden;
   for (const [id, el] of s.tabEls) {
     if (id !== tabId && !el.hidden && el._tab?.tree && typeof panes !== 'undefined' && typeof leafKeys === 'function') {
       for (const k of leafKeys(el._tab.tree)) {
@@ -6019,7 +6029,7 @@ function activate(tabId) {
     }
     el.hidden = id !== tabId;
   }
-  if (tab && s.tabEls.get(tabId)?.hidden === false) {
+  if (tab && view && !view.hidden) {
     if (typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab.tree) {
       const focusedKey = tab.focus || leafKeys(tab.tree)[0];
       const zk = typeof zoomKey === 'function' ? zoomKey(tab) : null;
@@ -6040,6 +6050,9 @@ function activate(tabId) {
       }
     }
     noteTabSwitch(tab, 'reveal');
+    // A new tab can be selected before it mounts. renderTab schedules
+    // its first refit when the view exists.
+    refitRevealedTab(cur(), tab, view);
   }
   (typeof saveUi === 'function' ? saveUi : saveUiNow)();
   renderTabs();
@@ -6049,17 +6062,6 @@ function activate(tabId) {
       if (fp?.unread?.()) markSeen(fp);
     }
     bgPump(); // a hidden tab the queue has not reached connects first
-    const c = cur();
-    if (tab._revealRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(tab._revealRaf);
-    tab._revealRaf = requestAnimationFrame(() => {
-      tab._revealRaf = 0;
-      if (c !== cur() || T()?.active !== tab.id) return;
-      if (space(c)?.tabEls.get(tab.id)?.hidden) return;
-      if (typeof panes === 'undefined') return;
-      const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
-      for (const p of ps) p.ensureOpen?.({ refit: false });
-      for (const p of ps) p.refit?.(true);
-    });
   }
 }
 // ---------- deferred focus ownership ----------

@@ -575,6 +575,27 @@ func TestAttachDetachOlderPtydCompatibility(t *testing.T) {
 	}
 }
 
+func TestShellFilesKeepDiscoveredAliases(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	// serve has already discovered the login shell. ptyd's own catalog is cold.
+	if err := RefreshAutoAliases([]model.Profile{
+		{Command: "codex", Engine: "codex", Alias: true, Hidden: true},
+		{Command: "persona", Engine: "claude", Alias: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := shellIntegration(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "auto-aliases.sh"))
+	if err != nil || strings.Contains(string(b), "__argo_install_auto_alias 'codex'") || !strings.Contains(string(b), "__argo_install_auto_alias 'persona' 1") {
+		t.Fatalf("cold ptyd replaced the login aliases: %v", err)
+	}
+}
+
 func TestAutoAliasesShellIntegration(t *testing.T) {
 	t.Parallel()
 	dir := shortTemp(t)

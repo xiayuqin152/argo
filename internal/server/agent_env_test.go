@@ -52,6 +52,11 @@ func TestAgentEnvStartsFromTheLoginShell(t *testing.T) {
 	}
 }
 
+func (s *Server) fixtureLaunch(cwd string, p model.Profile, cli string) resolvedAgent {
+	env, note := s.agentEnv(cwd)
+	return resolvedAgent{profile: p, cli: cli, env: env, note: note}
+}
+
 // The session info shows the note of the run's current launch only.
 func TestEnvNoteBelongsToItsLaunch(t *testing.T) {
 	if isolate(t) {
@@ -69,7 +74,7 @@ func TestEnvNoteBelongsToItsLaunch(t *testing.T) {
 	launch := func() {
 		t.Helper()
 		// A pending launch retry reuses the run with a fresh launch ID.
-		if _, err := s.startAgent("run-env", m.ID != "", req, model.Profile{Engine: "other"}, "/bin/false"); !errors.Is(err, stop) {
+		if _, err := s.startAgent(t.Context(), "run-env", m.ID != "", req, s.fixtureLaunch(req.CWD, model.Profile{Engine: "other"}, "/bin/false")); !errors.Is(err, stop) {
 			t.Fatal(err)
 		}
 	}

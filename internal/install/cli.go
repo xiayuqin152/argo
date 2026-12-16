@@ -20,6 +20,11 @@ func (l Layout) FollowsLegacy() bool { return filepath.Base(l.Link) == binname.L
 // names Argo made for an older install (argo-cli → loomd, or argo and
 // argo-cli the other way round) are moved to follow Link.
 func (l Layout) EnsureCLI() error {
+	var err error
+	l.Link, err = AbsPath(l.Link)
+	if err != nil {
+		return err
+	}
 	names := []string{"argo-cli"}
 	if l.FollowsLegacy() {
 		names = append(names, binname.Name)

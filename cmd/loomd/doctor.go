@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -32,6 +31,7 @@ import (
 	"loom/internal/logrotate"
 	"loom/internal/paths"
 	"loom/internal/ptyd"
+	"loom/internal/rgdist"
 	"loom/internal/server"
 	"loom/internal/skills"
 	"loom/internal/statefile"
@@ -228,10 +228,7 @@ func collectDoctor(ctx context.Context, f *features) diagnosticReport {
 			cert.Detail += "；运行中网关 SHA-256 (base64url) " + g.Fingerprint()
 		}
 	}
-	rg := doctorCheck{ID: "rg", Label: "ripgrep", Status: "ok", Detail: server.FindRG()}
-	if rg.Detail == "" {
-		rg.Status, rg.Detail, rg.Remedy = "error", "未安装", "argo rg install 或 argo setup"
-	}
+	rg := doctorRG()
 
 	wg.Wait()
 	r.Checks = append(r.Checks, gw, cert, inotify, rg)
@@ -239,6 +236,20 @@ func collectDoctor(ctx context.Context, f *features) diagnosticReport {
 	r.Checks = append(r.Checks, clis...)
 	r.Checks = append(r.Checks, envChecks...)
 	return r
+}
+
+func doctorRG() doctorCheck {
+	rg := doctorCheck{ID: "rg", Label: "ripgrep", Status: "ok", Detail: server.FindRG()}
+	if rg.Detail != "" {
+		return rg
+	}
+	rg.Status, rg.Detail = "error", "未安装"
+	if _, err := rgdist.For(runtime.GOARCH); err != nil {
+		rg.Remedy = err.Error()
+	} else {
+		rg.Remedy = "argo rg install 或 argo setup"
+	}
+	return rg
 }
 
 func doctorCertificate() doctorCheck {
@@ -530,11 +541,7 @@ const doctorProbeTimeout = 5 * time.Second
 func doctorCLIOutput(parent context.Context, path string, arg string) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, doctorProbeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, arg)
-	cmd.Env = providers.ChildEnvironment(os.Environ())
-	if home, err := os.UserHomeDir(); err == nil {
-		cmd.Dir = home
-	}
+	cmd := providers.CLIProbeCommand(ctx, path, arg)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	// SIGTERM first: wrapper scripts write per-run settings (with keys) and
 	// remove them in an EXIT trap, which SIGKILL would skip. What is left of

@@ -36,7 +36,7 @@ func TestSnapshotProfilesDoesNotScheduleDiscovery(t *testing.T) {
 			var cacheBefore []byte
 			if warm {
 				profile.Engine = "" // Engine comes from this saved detector entry.
-				cacheBefore, err = json.Marshal(cliCache{Version: cliCacheVersion, Entries: map[string]cliCacheEntry{
+				cacheBefore, err = json.Marshal(cliCache{Version: cliCacheVersion, ProbeStamp: cliProbeStamp(CLIDirs()), Entries: map[string]cliCacheEntry{
 					command: {Real: command, Size: info.Size(), MTime: info.ModTime().UnixNano(), Engine: "codex", Version: "synthetic", OK: true, Hint: "codex", Source: "path", Native: true},
 				}})
 				if err != nil {

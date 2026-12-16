@@ -17,23 +17,18 @@ import (
 // "" when Link is not named like the daemon (a custom --link), which has no
 // older name.
 func (l Layout) LegacyLink() string {
-	if filepath.Base(l.Link) != binname.Name {
+	dir, name := filepath.Split(l.Link)
+	if name != binname.Name {
 		return ""
 	}
-	return filepath.Join(filepath.Dir(l.Link), binname.Legacy)
+	return dir + binname.Legacy
 }
 
 // DirectAlias checks the next link, not the final image. Separate entries
 // pointing into the same version directory can be switched independently.
 func DirectAlias(alias, link string) bool {
-	target, err := os.Readlink(alias)
-	if err != nil {
-		return false
-	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(alias), target)
-	}
-	return SameLink(target, link)
+	target, err := linkTarget(alias)
+	return err == nil && SameLink(target, link)
 }
 
 // legacyTarget is the absolute target of the legacy link when that link is
@@ -46,25 +41,11 @@ func (l Layout) legacyTarget() (string, bool) {
 	if link == "" {
 		return "", false
 	}
-	info, err := os.Lstat(link)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+	target, err := linkTarget(link)
+	if err != nil || !l.versionPath(target) {
 		return "", false
 	}
-	target, err := os.Readlink(link)
-	if err != nil {
-		return "", false
-	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(link), target)
-	}
-	target = filepath.Clean(target)
-	if !binname.IsPath(target) {
-		return "", false
-	}
-	if within := l.inStore(filepath.Dir(filepath.Dir(target))); within {
-		return target, true
-	}
-	return "", false
+	return target, true
 }
 
 // inStore reports whether root is Base, compared as written and with symlinks
@@ -136,13 +117,14 @@ func (l Layout) RetireLegacy(inUse func() bool) (Legacy, error) {
 	if DirectAlias(l.Link, link) {
 		return LegacyKept, fmt.Errorf("%s 还是 %s 的别名，不能先删它", l.Link, link)
 	}
+	// Adoption may have failed even when there was no autostart to migrate.
+	if _, err := CheckedExecutable(l.Link); err != nil {
+		return LegacyKept, fmt.Errorf("无法使用新的安装链接：%w", err)
+	}
 	if inUse != nil && inUse() {
-		current, err := os.Readlink(l.Link)
+		current, err := linkTarget(l.Link)
 		if err != nil {
 			return LegacyKept, err
-		}
-		if !filepath.IsAbs(current) {
-			current = filepath.Join(filepath.Dir(l.Link), current)
 		}
 		if old, _ := os.Readlink(link); old != current {
 			if err := symlinkAtomic(current, link); err != nil {

@@ -70,6 +70,7 @@ var errServerStarting = errors.New("Argo 正在启动")
 type features struct {
 	srv      atomic.Pointer[server.Server]
 	control  *control.Server
+	login    *loginPath
 	ide      *ide.Manager
 	ui       *uibus.Bus
 	browser  *browser.Hub
@@ -603,7 +604,8 @@ func (f *features) start(s *server.Server) error {
 		// process PATH too, so the watcher only stats the rc files. Before
 		// auto/sched/usage start and before LoginEnv/ShellEnv are published:
 		// cached login PATH seeds synchronously and every capture applies.
-		startLoginPath(snap)
+		f.login = startLoginPath(snap)
+		s.LoginPathReady = f.login.ready
 		s.LoginEnv, s.LoginEnvLast = snap.Get, snap.Last
 		s.LoginEnvPeek = snap.Peek
 		// 「跟随开发机环境」 reads the login shell's proxies (FT158-02); the
@@ -755,11 +757,7 @@ func (f *features) start(s *server.Server) error {
 	s.RegisterTerminalReadControl(f.control) // terminal.list/read/wait (FT107-01)
 	s.RegisterAutoManageControl(f.control)   // terminal.promote / terminal.promote.check
 	s.RegisterCLIControl(f.control)          // version-matched argo-cli JSON commands
-	go func() {
-		if err := ptyd.RefreshAutoAliases(); err != nil {
-			log.Printf("auto-manage: refresh shell aliases: %v", err)
-		}
-	}()
+	s.StartAutoAliases()
 	s.TerminalSplit = f.ui.SplitTerminal
 	s.TerminalNew = f.ui.NewTerminal
 	f.ui.TerminalApproval = s.ApproveUITerminal
@@ -845,6 +843,9 @@ func (r gatewayReverse) OpenReverse(ctx context.Context, name string) (io.ReadWr
 }
 
 func (f *features) close() {
+	if f.login != nil {
+		f.login.close()
+	}
 	if f.tailcat != nil {
 		f.tailcat.Close()
 	}

@@ -150,8 +150,11 @@ func (s *Snapshot) Stamp() string {
 // stamp identifies the startup files' current versions.
 func (s *Snapshot) stamp() string {
 	var b strings.Builder
-	b.WriteString(s.Shell)
 	home, _ := os.UserHomeDir()
+	// Two logins can share the cache without having any user rc files.
+	// A stable HOME spelling can also point at a different account.
+	real, _ := filepath.EvalSymlinks(home)
+	fmt.Fprintf(&b, "%q|HOME=%q|%q", s.Shell, home, real)
 	files := append([]string(nil), systemFiles...)
 	for _, f := range rcFiles {
 		files = append(files, filepath.Join(home, f))

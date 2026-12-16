@@ -86,13 +86,8 @@ func (l Layout) RelocatedPlain(recorded, actual string) bool {
 	if samePath(recorded, l.Link) || samePath(recorded, l.LegacyLink()) {
 		return true
 	}
-	if target, err := os.Readlink(recorded); err == nil {
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(recorded), target)
-		}
-		return l.Manages(target)
-	}
-	return false
+	target, err := linkTarget(recorded)
+	return err == nil && l.Manages(target)
 }
 
 // DirName is <version>-<first 8 hex of sha256>.
@@ -126,7 +121,7 @@ func (l Layout) Install(src, version string) (string, error) {
 // keep names executables a supervisor may need after its child exited.
 // Refusal leaves Link, its aliases and all previous versions untouched.
 func (l Layout) InstallChecked(src, version, sha string, check func(exe, savedPlain string) error, keep ...string) (string, error) {
-	return l.withVersion(src, version, sha, func(bin string, created bool) error {
+	return l.withVersion(src, version, sha, func(l Layout, bin string, created bool) error {
 		prev, err := l.switchChecked(bin, created, check)
 		if err != nil {
 			return err
@@ -145,7 +140,7 @@ func (l Layout) InstallChecked(src, version, sha string, check func(exe, savedPl
 // links or pruning. Only a directory we created can acquire an ownership
 // reference. publish will fill in its predecessor at the actual switch.
 func (l Layout) StageChecked(src, version, sha string, check func(exe string) error) (string, error) {
-	return l.withVersion(src, version, sha, func(bin string, created bool) error {
+	return l.withVersion(src, version, sha, func(l Layout, bin string, created bool) error {
 		if !created {
 			return check(bin)
 		}
@@ -160,8 +155,13 @@ func (l Layout) StageChecked(src, version, sha string, check func(exe string) er
 	})
 }
 
-func (l Layout) withVersion(src, version, sha string, use func(string, bool) error) (string, error) {
+func (l Layout) withVersion(src, version, sha string, use func(Layout, string, bool) error) (string, error) {
 	name, err := DirName(version, sha)
+	if err != nil {
+		return "", err
+	}
+	// Staging and publication must record the same rollback owner.
+	l.Link, err = AbsPath(l.Link)
 	if err != nil {
 		return "", err
 	}
@@ -183,7 +183,7 @@ func (l Layout) withVersion(src, version, sha string, use func(string, bool) err
 		err = copyAtomic(src, bin, sha)
 	}
 	if err == nil {
-		err = use(bin, created)
+		err = use(l, bin, created)
 		if err != nil && !exists {
 			err = errors.Join(err, os.Remove(bin))
 		}
@@ -375,7 +375,8 @@ func (l Layout) lockStore() (unlock func(), err error) {
 // finish the move to argo by itself. Nothing is pruned: the old supervisor
 // and ptyd still run from the directories next to it.
 func (l Layout) Adopt(exe string) error {
-	if !l.Manages(exe) {
+	dir := l.versionDir(exe)
+	if dir == "" {
 		return fmt.Errorf("%s 不在版本目录 %s 里", exe, l.Base)
 	}
 	unlock, err := l.lockStore()
@@ -387,7 +388,7 @@ func (l Layout) Adopt(exe string) error {
 	if err != nil {
 		return err
 	}
-	bin := filepath.Join(filepath.Dir(exe), binname.Name)
+	bin := filepath.Join(dir, binname.Name)
 	exists, err := existingVersion(bin, sha)
 	if err != nil {
 		return err
@@ -416,16 +417,14 @@ func (l Layout) Switch(target string) (string, error) {
 func (l Layout) switchChecked(target string, created bool, check func(exe, savedPlain string) error) (string, error) {
 	prev := ""
 	var savedBin string
-	if old, err := os.Readlink(l.Link); err == nil {
-		if !filepath.IsAbs(old) {
-			old = filepath.Join(filepath.Dir(l.Link), old)
-		}
-		prev = l.versionDir(old)
+	info, err := os.Lstat(l.Link)
+	if isLink(info) {
+		prev = l.versionDir(l.Link)
 	}
 	// Preserve the existing plain-file install under the same store lock as
 	// versioned installs. Moving its inode also updates a running process's
 	// executable path, so the supervisor can still name it for rollback.
-	if info, err := os.Lstat(l.Link); err == nil && info.Mode().IsRegular() {
+	if err == nil && info.Mode().IsRegular() {
 		sha, err := FileSHA(l.Link)
 		if err != nil {
 			return "", err

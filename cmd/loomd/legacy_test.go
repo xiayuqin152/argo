@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -361,6 +362,12 @@ func TestLegacyAutostartPreservesCustomLaunch(t *testing.T) {
 		{"unmarked", false, func(m *oldMachine) {
 			m.write(m.tab, "@reboot "+m.layout.LegacyLink()+" serve --port 7430\n", 0600)
 		}},
+		{"home variable", false, func(m *oldMachine) {
+			m.write(m.tab, "@reboot \"$HOME/.local/bin/loomd\" serve --port 7430\n", 0600)
+		}},
+		{"braced home target", true, func(m *oldMachine) {
+			m.write(m.tab, "@reboot \"${HOME}/.local/bin/argo\" serve --port 7430\n", 0600)
+		}},
 		{"unmarked target cron", true, func(m *oldMachine) {
 			m.write(m.tab, "@reboot "+m.layout.Link+" serve --port 7430\n", 0600)
 		}},
@@ -526,6 +533,54 @@ func TestFinishInstallLeavesTheAutostartOfAnotherLinkAlone(t *testing.T) {
 	}
 	if !exists(m.layout.LegacyLink()) {
 		t.Fatalf("a private install removed the machine's loomd link:\n%s", out.String())
+	}
+}
+
+func TestPrivateInstallThroughParent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := newOldMachine(t, true)
+	m.oldAutostart(true)
+	public := m.installNew(t)
+	t.Chdir(filepath.Dir(m.layout.Link))
+	if err := os.MkdirAll("private/child", 0700); err != nil {
+		t.Fatal(err)
+	}
+	m.symlink("private/child", "step")
+	if err := installCommand([]string{"--link", "step/../argo"}, new(bytes.Buffer)); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(m.unit) || exists(m.argoUnit) || m.systemctlCalls() != "" {
+		t.Errorf("private install migrated public autostart: %s", m.systemctlCalls())
+	}
+	if !sameFile("argo", filepath.Join(public, "argo")) || !sameFile("loomd", filepath.Join(m.version, "loomd")) {
+		t.Error("private install changed public links")
+	}
+	if !sameFile("private/argo-cli", "private/argo") {
+		t.Error("missing private CLI")
+	}
+}
+
+func TestFailedAdoptionKeepsOnlyLauncher(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := newOldMachine(t, false)
+	// A conflicting image prevents adoption. No autostart entry needs migrating.
+	m.write(filepath.Join(m.version, "argo"), "#!/bin/sh\nexit 1\n", 0755)
+	settleLinks(filepath.Join(m.version, "loomd"), m.layout.Link)
+	if exists(m.layout.Link) {
+		t.Fatal("adopted a conflicting image")
+	}
+	var out bytes.Buffer
+	finishInstall(m.layout, &out)
+	if err := exec.Command(m.layout.LegacyLink()).Run(); err != nil {
+		t.Fatalf("lost only launcher after failed adoption: %v, %s", err, out.String())
+	}
+	m.installNew(t)
+	if finishInstall(m.layout, &out) || exists(m.layout.LegacyLink()) {
+		t.Fatalf("legacy launcher survived a successful install: %s", out.String())
 	}
 }
 

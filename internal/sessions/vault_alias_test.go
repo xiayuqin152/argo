@@ -56,6 +56,20 @@ func TestAliasHomeIndexedOnceAndDeletable(t *testing.T) {
 	if list, _ := ix.Snapshot(); len(list) != 0 {
 		t.Fatalf("deleted session stays listed: %+v", list)
 	}
+	// Both spellings still matter after they stop naming the same home.
+	next, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(next, alias+".next"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(alias+".next", alias); err != nil {
+		t.Fatal(err)
+	}
+	if claude, _ := ix.Homes(); len(claude) != 2 || claude[0] != canonical || claude[1] != filepath.Join(next, ".claude") {
+		t.Fatalf("retargeted profile lost a home: %v", claude)
+	}
 }
 
 func TestTranscriptAliasIsNotDiscovered(t *testing.T) {

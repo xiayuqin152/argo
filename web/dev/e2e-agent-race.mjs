@@ -150,13 +150,13 @@ try {
   page.on('Runtime.exceptionThrown', (p) => errors.push('exception: ' + (p.exceptionDetails.exception?.description || p.exceptionDetails.text)));
   page.on('Runtime.consoleAPICalled', (p) => { if (p.type === 'error' || p.type === 'assert') errors.push('console.' + p.type + ': ' + p.args.map((a) => a.value ?? a.description).join(' ')); });
   page.on('Log.entryAdded', (p) => {
-    // The optional embedded VS Code server is not part of this feature.
-    if (p.entry.level !== 'error' || (p.entry.url || '').includes('/vscode/')) return;
+    if (p.entry.level !== 'error') return;
     // The one 409 the test provokes on purpose: picking while a loser is dirty.
     if (expectedRefusals > 0 && /status of 409/.test(p.entry.text) && /\/pick$/.test(p.entry.url || '')) { expectedRefusals--; return; }
     errors.push('log: ' + p.entry.text + ' ' + (p.entry.url || ''));
   });
   await page.send('Runtime.enable');
+  await page.send('Network.enable');
   await page.send('Log.enable');
   await page.send('Page.enable');
   const ev = (js) => page.evaluate(js);
@@ -204,7 +204,7 @@ try {
   }
   const type = (text) => page.send('Input.insertText', { text });
   const click = (sel) => ev(`document.querySelector(${JSON.stringify(sel)}).click()`);
-  const closeDialog = async () => { await ev('document.querySelector(".dialog header button")?.click()'); await sleep(250); };
+  const closeDialog = async () => { await ev('[...document.querySelectorAll(".dialog")].at(-1)?.querySelector(".dlg-close")?.click()'); await sleep(250); };
   const fill = (sel, value) => ev(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   const tick = (value) => ev(`(() => { const el = document.querySelector('.race-start-dialog input[type=checkbox][value=${JSON.stringify(value).slice(1, -1)}]'); el.checked = true; el.dispatchEvent(new Event('change', { bubbles: true })); })()`);
   const rowText = (member) => ev(`document.querySelector('.race-table tr[data-member="${member}"]')?.textContent || ''`);
@@ -218,7 +218,11 @@ try {
     await ev(`${btn}.click()`);
     await until(`document.querySelector('.dialog.race-pick-dialog')`, what);
   }
-  const paneExpr = `__loom.term.allPanes().find((p) => p.kind === 'agent-session' && p.run === ${JSON.stringify(runID)})`;
+  const openTeam = async () => {
+    await ev(`__loom.agents.openDrawer(${JSON.stringify(runID)})`);
+    await until(`document.querySelector('.session-info .agent-session-body')`, '打开会话信息');
+  };
+  const back = () => click('.session-info [data-key="member-back"]');
   const raceStatus = (id) => api('GET', `/api/tasks/race/${id}`);
 
   await page.send('Page.navigate', { url: `${BASE}/?t=${token}` });
@@ -227,8 +231,7 @@ try {
   await sleep(600);
   await ev(`__loom.agents.refreshWs(${JSON.stringify(ws.id)})`);
   await until(`__loom.app.agents.get(${JSON.stringify(runID)})?.leader === true`, '页面看到团队主 Agent');
-  await ev(`__loom.agents.openAgentSession(${JSON.stringify(runID)})`);
-  await until(`document.querySelector('.asp-title-row')`, '团队卡片打开');
+  await ev(`__loom.term.focusTerminal(${JSON.stringify(lead.id)})`);
   await setWidth(1280, 900);
 
   // ---- command palette → 同题对比… ----
@@ -285,17 +288,12 @@ try {
   ok(view.members.every((m) => m.outcome === 'reported_done'), '失败的检查不改变任务结果');
   ok(row('fakecc').total.added === 3 && row('fakecx').uncommitted.files === 1 && row('fakecx').total.files === 2, '统计：fakecc +3，fakecx 含未提交的 scratch.txt');
 
-  // The default timeline is grouped by execution state. The List view
-  // groups members of a race together and opens their detail cards.
+  // The team is a session inspector. It has no independent terminal tab.
   await closeDialog();
-  await click('.team-layout-switch [data-layout="list"]');
-  await until(`document.querySelector('.team-layout-switch [data-layout="list"][aria-pressed="true"]')`, '切换团队列表');
-  await ev(`${paneExpr}.load()`);
-  await until(`document.querySelector('.team-history-toggle')`, '已完成的任务进入历史');
-  await click('.team-history-toggle');
-  await until(`document.querySelectorAll('.team-race').length === 1 && document.querySelectorAll('.team-race .team-task').length === 3`, '三个成员在一个同题对比分组里');
-  const group = await ev(`(() => { const g = document.querySelector('.team-race'); return { label: g.getAttribute('aria-label'), head: g.querySelector('.team-race-head').textContent, id: g.querySelector('.team-race-id').textContent }; })()`);
-  ok(group.label === '同题对比 ' + raceID && group.id === raceID && group.head.includes('3 人') && group.head.includes('对比'), '分组标题显示比较名、成员数和「对比」按钮');
+  await openTeam();
+  await until(`document.querySelectorAll('.team-group .task-card.compact').length === 3`, '三个成员归在一个同题对比分组');
+  const group = await ev(`(() => { const g = document.querySelector('.team-group'); return { label: g.getAttribute('aria-label'), head: g.querySelector('.race-group-head').textContent }; })()`);
+  ok(group.label === '同题对比 ' + raceID && group.head.includes('3 个成员') && group.head.includes('对比'), '分组标题显示比较名、成员数和对比按钮');
   ok((await api('GET', '/api/agents/' + runID)).members.filter((m) => m.task?.race?.id === raceID).length === 3, '成员属于主 Agent 的团队');
 
   // FT29-01/02 on the member cards: Argo's check badge (its log tail opens
@@ -303,7 +301,7 @@ try {
   // UT-13: the list shows one line per member; the check log and the
   // crosscheck notes are in the member's detail card.
   const card = (n) => `document.querySelector('.agent-session-body .task-card.detail[aria-label="任务 ${row(n).task} 的状态与汇报"]')`;
-  const line = (n) => `document.querySelector('.team-race .team-task[data-key="member:task:${row(n).task}"]')`;
+  const line = (n) => `document.querySelector('.team-group .task-card.compact[aria-label="任务 ${row(n).task} 的状态与汇报"]')`;
   const openDetail = async (n) => {
     await ev(`${line(n)}.click()`);
     await until(`${card(n)}`, `${n} 的成员详情`);
@@ -312,7 +310,7 @@ try {
   const cardInfo = (n) => until(`(() => { const c = ${card(n)}; if (!c?.querySelector('.tc-check')) return null; return { check: c.querySelector('.tc-check')?.textContent || '', disagree: [...c.querySelectorAll('.tc-attention .tc-badge')].some((b) => b.textContent === '与复核不一致'), note: c.querySelector('.tc-v .tc-vx')?.textContent || '', expanded: c.querySelector('.tc-check')?.getAttribute('aria-expanded'), log: c.querySelector('.tc-check-log pre')?.textContent ?? null }; })()`, n + ' 的成员详情内容');
   const cc = await cardInfo('fakecc');
   ok(cc.check === 'Argo 复核：通过' && !cc.disagree && cc.note === '过程里找到 · 成功', 'fakecc 卡片：Argo 复核通过，✓ fake 后面是「过程里找到 · 成功」');
-  await ev(`${paneExpr}.back()`);
+  await back();
   await openDetail('fakecx');
   let cx = await cardInfo('fakecx');
   ok(cx.check === 'Argo 复核：失败' && cx.disagree && cx.note === '无法核对' && cx.expanded === 'false' && cx.log === null, 'fakecx 卡片：Argo 复核失败、「与复核不一致」，Codex 过程没有工具记录时写「无法核对」，日志默认收起');
@@ -324,22 +322,23 @@ try {
   cx = await cardInfo('fakecx');
   ok(cx.expanded === 'false' && cx.log === null, '再点一次收起');
   // Keep mutation actions in details; its verdict also appears on the outline.
+  await back();
   await openDetail('fakecc');
   await ev(`${card('fakecc')}.querySelector('.tc-more').click()`);
   await until(`document.querySelector('.menu [data-item-label="变异验证"]:not([aria-disabled])')`, '成员详情里的「更多」菜单有可用的「变异验证」');
-  ok(await ev(`${paneExpr}.selected === 'task:${row('fakecc').task}'`), '菜单保持当前成员');
+  ok(await ev(`!!${card('fakecc')}`), '菜单保持当前成员');
   await ev(`document.querySelector('.menu [data-item-label="变异验证"]').click()`);
   const mutationDialog = await until(`(() => { const d = [...document.querySelectorAll('.dialog')].find((x) => x.textContent.includes('去掉修复再跑 check')); return d && d.querySelector('pre')?.textContent; })()`, '变异验证确认框写出 check 命令');
   ok(mutationDialog === CHECK, '确认框里是这个任务的 check 命令');
   await ev(`[...document.querySelectorAll('.dialog footer button')].find((b) => b.textContent === '开始').click()`);
   const mutated = await until(`${card('fakecc')}?.querySelector('.tc-mutation')?.textContent.includes('测试有效') && ${card('fakecc')}.querySelector('.tc-mutation').textContent`, '详情里写出变异验证结果', 20000);
   ok(mutated === '变异验证：去掉修复后测试失败 ✓（测试有效）', 'fakecc 去掉修复后测试失败，测试有效');
-  await until(`${line('fakecc')}.textContent.includes(${JSON.stringify(mutated)})`, '列表里同样写出变异验证结果');
   await shot(page, '02-1280-mutation');
   // FT29-04: the skipped test fakecd committed, on its row and card only;
   // the detail card lists the lines.
-  await ev(`${paneExpr}.back()`);
-  await until(`document.querySelectorAll('.team-race .team-task').length === 3`, '回到团队列表');
+  await back();
+  await until(`document.querySelectorAll('.team-group .task-card.compact').length === 3`, '回到团队列表');
+  await until(`${line('fakecc')}?.textContent.includes(${JSON.stringify(mutated)})`, '列表里同样写出变异验证结果');
   const guardText = '累计工作树：待复核文本匹配';
   const guardIn = (n) => ev(`${line(n)}.textContent.includes(${JSON.stringify(guardText)})`);
   ok(await guardIn('fakecd') && !(await guardIn('fakecc')), 'fakecd 一行提示累计工作树待复核，fakecc 没有');
@@ -348,24 +347,24 @@ try {
   const rows = await ev(`[...${card('fakecd')}.querySelectorAll('.tc-guard-list .list-row')].map((r) => r.textContent)`);
   ok(rows.length === 1 && rows[0].startsWith('cd_test.go:4') && rows[0].includes('t.Skip("flaky")'), `详情里点开逐条列出文件:行号和那一行（${JSON.stringify(rows)}）`);
   await shot(page, '02-1280-guard-list');
-  await ev(`${paneExpr}.back()`);
-  await until(`document.querySelectorAll('.team-race .team-task').length === 3`, '回到团队列表');
+  await back();
+  await until(`document.querySelectorAll('.team-group .task-card.compact').length === 3`, '回到团队列表');
 
   for (const width of [1280, 900]) {
     await setWidth(width, width === 900 ? 820 : 900);
     const layout = await ev(`(() => {
-      const bar = document.querySelector('.team-toolbar');
+      const bar = document.querySelector('.race-group-head');
       const bounds = bar.getBoundingClientRect();
-      const controls = [...bar.querySelectorAll('button, input, select, h2, .team-count')].map(el => el.getBoundingClientRect()).filter(r => r.width);
+      const controls = [...bar.querySelectorAll('button, .race-title, .sub')].map(el => el.getBoundingClientRect()).filter(r => r.width);
       const collision = controls.some((a, i) => controls.slice(i + 1).some(b =>
         Math.min(a.right, b.right) > Math.max(a.left, b.left) + 1 && Math.min(a.bottom, b.bottom) > Math.max(a.top, b.top) + 1));
       return { collision, clipped: controls.some(r => r.left < bounds.left - 1 || r.right > bounds.right + 1),
-        search: bar.querySelector('input').getBoundingClientRect().width };
+        members: bar.parentElement.querySelectorAll('.task-card.compact').length };
     })()`);
-    ok(!layout.collision && !layout.clipped && layout.search >= 90, `${width}px 标题、筛选项和搜索框完整且不重叠 ${JSON.stringify(layout)}`);
+    ok(!layout.collision && !layout.clipped && layout.members === 3, `${width}px 分组标题、成员数和按钮完整且不重叠 ${JSON.stringify(layout)}`);
     if (width === 1280) await shot(page, '02-1280-team-group');
     else await shot(page, '02-900-team-group');
-    await click('.team-race .team-compare');
+    await click('.race-group-head button');
     await until(`document.querySelectorAll('.dialog.race-dialog .race-table tbody tr').length === 3`, `${width}px 对比弹层三行`);
     await until(`!document.querySelector('.dialog.race-dialog .race-status')?.textContent.includes('等所有成员')`, '对比弹层刷新到结束状态', 15000);
     const cmp = await ev(`(() => {
@@ -417,26 +416,22 @@ try {
       await tickRow('fakecx');
       await tickRow('fakecc');
       await shot(page, '03b-1280-pair');
-      // Review opens only after a usable editor URL. The fixture serves
-      // Argo without a VS Code installation, so supply just the frame.
-      await ev(`(() => {
-        __loom.code.setEditorHealth({ vscode: true });
-        const fetch = window.fetch;
-        window.fetch = (url, opts) => {
-          if (new URL(url.url || url, location.href).pathname !== '/api/vscode/url') return fetch(url, opts);
-          window.fetch = fetch;
-          return Promise.resolve(Response.json({ url: 'about:blank', scope: '/fixture/race.code-workspace', folders: [${JSON.stringify(repo)}], ready: true }));
-        };
-      })()`);
-      await ev(`window.__pairLabel = null; __loom.bus.on('review-open', (e) => { window.__pairLabel = e.label; })`);
+      const response = new Promise(resolve => page.on('Network.responseReceived', ({response}) => {
+        if (new URL(response.url).pathname === '/api/review/files') resolve(response);
+      }));
       await click('.race-dialog .race-pair');
-      const label = await until('window.__pairLabel', '点「对比这两个」打开引用对比');
-      ok(label.endsWith(`race/${raceID}/fakecc ↔ race/${raceID}/fakecd`), `打开的是成员之间的对比，按表格顺序（${label}）`);
+      await until(`document.querySelector('.change-dialog .change-file')`, '点「对比这两个」直接打开文件变更');
+      const r = await response;
+      const fields = new URL(r.url).searchParams;
+      ok(r.status === 200 && fields.get('kind') === 'refs' && fields.get('mode') === 'direct' && fields.get('repo') === repo &&
+        fields.get('base') === row('fakecc').branch && fields.get('head') === row('fakecd').branch, '按表格顺序直接比较两个成员的分支');
+      await closeDialog();
+      await until(`!document.querySelector('.change-dialog') && document.querySelector('.race-dialog')`, '关闭分支改动后回到对比表');
       // The ticks steer the view; they are not unsaved content (FT54-01 guard).
       await tickRow('fakecx');
       await closeDialog();
-      ok(await ev(`!document.querySelector('.dialog')`), '勾过成员后关闭对比框不问「放弃已填的内容？」');
-      await click('.team-race .team-compare');
+      ok(await ev(`!document.querySelector('.dialog:not(.session-info)')`), '勾过成员后关闭对比框不问「放弃已填的内容？」');
+      await click('.race-group-head button');
       await until(`document.querySelectorAll('.dialog.race-dialog .race-table tbody tr').length === 3`, `${width}px 重新打开对比弹层`);
     }
 
@@ -459,7 +454,7 @@ try {
 
   // ---- pick: first refused (fakecx is dirty), then accepted ----
   await setWidth(1280, 900);
-  await click('.team-race .team-compare');
+  await click('.race-group-head button');
   await until(`document.querySelectorAll('.dialog.race-dialog .race-table tbody tr').length === 3`, '重新打开对比弹层');
   await pickRow('fakecc', '确认对话框');
   expectedRefusals = 1;
@@ -503,6 +498,7 @@ try {
   for (let i = 0; i < 100 && !(await api('GET', '/api/tasks?ws=' + encodeURIComponent(ws.id))).tasks.find((x) => x.id === sent.id && x.state === 'done'); i++) await sleep(150);
   await closeDialog();
 
+  await closeDialog();
   // ---- second race from the palette (two CLIs, no check), picked with 合并 ticked ----
   await key('P', { ctrl: true, shift: true });
   await until(`document.querySelector('.palette')`, '命令面板再次打开');
@@ -681,8 +677,7 @@ try {
   await until(`document.querySelector('.dialog.race-dialog h2')?.textContent === ${JSON.stringify('同题对比 ' + raceID4)} && document.querySelectorAll('.dialog.race-dialog .race-table tbody tr').length === 2`, '外发链接 ?race= 打开该对比');
   ok(true, '通知外发的链接 ?ws=&race= 在页面启动后打开对应的对比弹层');
   await closeDialog();
-  await ev(`__loom.agents.openAgentSession(${JSON.stringify(runID)})`);
-  await until(`document.querySelector('.asp-title-row')`, '团队卡片重新打开');
+
 
 
   const confirmCmd = 'printf confirmed > confirmed.txt';
@@ -691,14 +686,12 @@ try {
   const plainID = (plain.stdout || '').trim().split(/\s+/)[0];
   ok(plain.status === 0 && !!plainID, `只改文件档的任务 ${plainID} 已派出`);
   ok(run('task', 'wait', plainID, '--timeout', '30').status === 0, 'task wait 不等未复核的默认命令就返回');
-  await click('.team-layout-switch [data-layout="list"]');
-  await until(`document.querySelector('.team-history-toggle')`, '含有历史的团队列表');
-  if (await ev(`document.querySelector('.team-history-toggle').getAttribute('aria-expanded') === 'false'`)) await click('.team-history-toggle');
-  const plainRow = '.team-task[data-key="member:task:' + plainID + '"]';
+  await openTeam();
+  const plainRow = '.task-card.compact[aria-label="任务 ' + plainID + ' 的状态与汇报"]';
   await until(`document.querySelector(${JSON.stringify(plainRow)})`, '默认复核任务进入列表');
   await click(plainRow);
   const plainCard = `document.querySelector('.task-card[aria-label="任务 ${plainID} 的状态与汇报"]')`;
-  const badge = async () => { await ev(`${paneExpr}.load()`); await sleep(250); return ev(`${plainCard}?.querySelector('.tc-check')?.textContent || ''`); };
+  const badge = async () => { await sleep(250); return ev(`${plainCard}?.querySelector('.tc-check')?.textContent || ''`); };
   let text = '';
   for (let i = 0; i < 60 && !text.startsWith('未复核'); i++) text = await badge();
   ok(text === '未复核（这一档不允许执行命令）' && !fs.existsSync(path.join(repo, 'confirmed.txt')), '卡片显示「未复核（这一档不允许执行命令）」，默认命令没有自己跑');

@@ -152,6 +152,11 @@ func testStoppedPrivateUpdate(t *testing.T, legacy bool) {
 		}
 		cmd := exec.CommandContext(t.Context(), invoked, args...)
 		cmd.Env = e.env
+		if !legacy && status == "available" {
+			// A shell can pass a bare argv[0] after searching this directory.
+			cmd.Args[0] = "argo"
+			cmd.Env = append(cmd.Env, "PATH="+home+"/step/..")
+		}
 		out, err := cmd.Output()
 		var r updateResult
 		if err != nil || json.Unmarshal(out, &r) != nil || r.Status != status || r.Link != private || r.Restarted {

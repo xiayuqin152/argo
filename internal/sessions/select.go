@@ -40,6 +40,16 @@ func (e *AmbiguousError) Error() string {
 	return "会话 ID 有多个来源，请用 --source 或匹配会话目录的 --profile 选择；可选 source：" + strings.Join(choices, "；")
 }
 
+// SelectSnapshot rejects a stale physical home without refreshing the index.
+// Check after selection so a stale row cannot hide a duplicate ID.
+func (ix *Index) SelectSnapshot(list []Session, engine, id string, selection Selection) (Session, bool, error) {
+	s, ok, err := Select(list, engine, id, selection)
+	if ok && !ix.HasHome(s) {
+		return Session{}, false, ErrSourceChanged
+	}
+	return s, ok, err
+}
+
 // Select uses only indexed records. Recency orders the list but never chooses
 // between physical sources. A unique source keeps the original profile/home
 // validation in its caller, including a mismatching explicit profile.

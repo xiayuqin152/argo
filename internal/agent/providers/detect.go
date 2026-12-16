@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -210,6 +211,15 @@ func screenCLI(dirs []string, name, path string, size int64, hdr *[shebangHeader
 	return hint, source, false, known
 }
 
+// CLIProbeCommand starts a non-interactive check in the user's home, with
+// PWD derived from Dir instead of the daemon's original working directory.
+func CLIProbeCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Dir, _ = os.UserHomeDir()
+	cmd.Env = ChildEnvironment(cmd.Environ())
+	return cmd
+}
+
 // probeCLI runs an official CLI itself (never a wrapper) as `<path>
 // --version` with no other arguments, no terminal and an empty stdin, in its
 // own session, killed with everything it started after probeTimeout. "Claude
@@ -218,11 +228,7 @@ func screenCLI(dirs []string, name, path string, size int64, hdr *[shebangHeader
 func probeCLI(path string) (engine, version string, ok bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "--version")
-	cmd.Env = ChildEnvironment(os.Environ())
-	if home, err := os.UserHomeDir(); err == nil {
-		cmd.Dir = home
-	}
+	cmd := CLIProbeCommand(ctx, path, "--version")
 	var out limitedBuffer
 	cmd.Stdout, cmd.Stderr = &out, &out // stdin stays /dev/null
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -280,12 +286,12 @@ type cliCacheEntry struct {
 	Native  bool   `json:"native,omitempty"` // probed with --version
 }
 
-// cliCacheVersion 3: public catalog commands may be probed; entries carry the
-// discovery source.
-const cliCacheVersion = 3
+// Version 3 reused probe results across different login paths and homes.
+const cliCacheVersion = 4
 
 type cliCache struct {
 	Version    int                      `json:"version"`
+	ProbeStamp string                   `json:"probe_stamp"`
 	Entries    map[string]cliCacheEntry `json:"entries"`
 	AliasStamp string                   `json:"alias_stamp,omitempty"`
 	Aliases    []CLI                    `json:"aliases,omitempty"`
@@ -305,15 +311,21 @@ func cliCachePath() (string, error) {
 	return filepath.Join(base, "loom", "clis.json"), nil
 }
 
-func readCLICacheFile(path string) cliCache {
+func cliProbeStamp(dirs []string) string {
+	home, _ := os.UserHomeDir()
+	return fmt.Sprintf("%s|%q", cliEnvironmentStamp(home), dirs)
+}
+
+func readCLICacheFile(path string, dirs []string) cliCache {
 	var c cliCache
-	if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &c) == nil && c.Version == cliCacheVersion {
+	stamp := cliProbeStamp(dirs)
+	if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &c) == nil && c.Version == cliCacheVersion && c.ProbeStamp == stamp {
 		if c.Entries == nil {
 			c.Entries = map[string]cliCacheEntry{}
 		}
 		return c
 	}
-	return cliCache{Version: cliCacheVersion, Entries: map[string]cliCacheEntry{}}
+	return cliCache{Version: cliCacheVersion, ProbeStamp: stamp, Entries: map[string]cliCacheEntry{}}
 }
 
 func writeCLICacheFile(path string, c cliCache) error {
@@ -348,7 +360,7 @@ func writeCLICacheFile(path string, c cliCache) error {
 }
 
 func readCLICache(path string) map[string]cliCacheEntry {
-	return readCLICacheFile(path).Entries
+	return readCLICacheFile(path, CLIDirs()).Entries
 }
 
 func detectCandidatesMatchCache(cands []Candidate, entries map[string]cliCacheEntry) bool {
@@ -365,7 +377,7 @@ func detectCandidatesMatchCache(cands []Candidate, entries map[string]cliCacheEn
 }
 
 func writeCLICache(path string, entries map[string]cliCacheEntry) error {
-	return writeCLICacheFile(path, cliCache{Version: cliCacheVersion, Entries: entries})
+	return writeCLICacheFile(path, cliCache{ProbeStamp: cliProbeStamp(CLIDirs()), Entries: entries})
 }
 
 func (e cliCacheEntry) matches(c Candidate) bool {
@@ -444,7 +456,7 @@ func RefreshCLIs(dirs []string, cachePath string) ([]CLI, error) {
 
 func refreshCLIs(dirs []string, cachePath string, forceAliases bool, configured []model.Profile) ([]CLI, error) {
 	cands := ScreenCLIs(dirs)
-	oldCache := readCLICacheFile(cachePath)
+	oldCache := readCLICacheFile(cachePath, dirs)
 	old := oldCache.Entries
 	shell := currentShell()
 	rcStamp, reusable := shellRCStamp(shell)
@@ -521,8 +533,8 @@ func refreshCLIs(dirs []string, cachePath string, forceAliases bool, configured 
 	ar := <-extras
 	clis = mergeExtraCLIs(clis, ar.aliases, dirs)
 	outCache := cliCache{
-		Version: cliCacheVersion,
-		Entries: entries,
+		ProbeStamp: oldCache.ProbeStamp,
+		Entries:    entries,
 	}
 	if ar.aliasStamp != "" {
 		outCache.AliasStamp = ar.aliasStamp
@@ -575,7 +587,8 @@ func mergeExtraCLIs(base, aliases []CLI, dirs []string) []CLI {
 // cachedCLIs is the cache as it stands, for the entries whose files have not
 // changed; it runs nothing.
 func cachedCLIs(cachePath string, configured []model.Profile) []CLI {
-	c := readCLICacheFile(cachePath)
+	dirs := CLIDirs()
+	c := readCLICacheFile(cachePath, dirs)
 	var cands []Candidate
 	for path, e := range c.Entries {
 		info, err := os.Stat(path)
@@ -589,7 +602,6 @@ func cachedCLIs(cachePath string, configured []model.Profile) []CLI {
 		cands = append(cands, Candidate{Command: filepath.Base(path), Path: path, Hint: e.Hint, Source: e.Source, Native: e.Native, real: real, size: info.Size(), mtime: info.ModTime().UnixNano()})
 	}
 	clis := buildCLIs(cands, c.Entries)
-	dirs := CLIDirs()
 	if len(c.Aliases) != 0 {
 		rcStamp, reusable := shellRCStamp(currentShell())
 		if !reusable || c.AliasStamp != aliasCacheStamp(rcStamp, dirs, configured) {
@@ -636,14 +648,32 @@ func cachedDetectedCLIs(configured []model.Profile) []CLI {
 // DetectedCLIs returns the agent CLIs found so far and starts a background
 // refresh when the last one is older than rescanEvery.
 func DetectedCLIs() []CLI {
-	return detectCLIs(false, aliasHints())
+	return detectCLIs(false, aliasHints()).clis
 }
 
-func detectCLIs(forceAliases bool, configured []model.Profile) []CLI {
+// A launch must wait for the same pass that supplied its partial catalog.
+// The process PATH can change while a login shell is running.
+type cliSnapshot struct {
+	clis    []CLI
+	pending <-chan struct{}
+	cold    bool
+}
+
+func waitCLIPass(ctx context.Context, pending <-chan struct{}) error {
+	if pending != nil {
+		select {
+		case <-pending:
+		case <-ctx.Done():
+		}
+	}
+	return ctx.Err()
+}
+
+func detectCLIs(forceAliases bool, configured []model.Profile) cliSnapshot {
 	dirs := CLIDirs()
 	cachePath, err := cliCachePath()
 	if err != nil {
-		return nil
+		return cliSnapshot{}
 	}
 	key := cliDetectionKey(dirs, cachePath, configured)
 	detector.Lock()
@@ -668,18 +698,24 @@ func detectCLIs(forceAliases bool, configured []model.Profile) []CLI {
 			}
 		}()
 	}
-	return append([]CLI(nil), detector.clis...)
+	result := cliSnapshot{clis: slices.Clone(detector.clis)}
+	if detector.running {
+		result.pending, result.cold = detector.finished, detector.scanned.IsZero()
+	}
+	return result
 }
 
 // WaitDetectedCLIs waits for any in-flight background CLI detection pass to
 // finish without starting a new one.
 func WaitDetectedCLIs() {
+	waitDetectedCLIs(context.Background())
+}
+
+func waitDetectedCLIs(ctx context.Context) error {
 	detector.Lock()
 	done := detector.finished
 	detector.Unlock()
-	if done != nil {
-		<-done
-	}
+	return waitCLIPass(ctx, done)
 }
 
 // DetectCLIsNow waits for a fresh detection pass; one already running counts
@@ -688,33 +724,20 @@ func DetectCLIsNow() {
 	detector.Lock()
 	detector.scanned = time.Time{}
 	detector.Unlock()
-	DetectedCLIs()
-	detector.Lock()
-	done := detector.finished
-	detector.Unlock()
-	if done != nil {
-		<-done
-	}
+	waitCLIPass(context.Background(), detectCLIs(false, aliasHints()).pending)
 }
 
 // RescanCLIs waits for a pass that starts after the call (FT8-02
 // 「重新检测」): one already running may have listed the directories before a
 // CLI was installed, so it is waited out first, not reused.
 func RescanCLIs() {
-	detector.Lock()
-	running, done := detector.running, detector.finished
-	detector.Unlock()
-	if running && done != nil {
-		<-done
+	RescanCLIsContext(context.Background())
+}
+
+// RescanCLIsContext lets a disconnected client leave a shared scan running.
+func RescanCLIsContext(ctx context.Context) error {
+	if err := waitDetectedCLIs(ctx); err != nil {
+		return err
 	}
-	detector.Lock()
-	detector.scanned = time.Time{}
-	detector.Unlock()
-	detectCLIs(true, aliasHints())
-	detector.Lock()
-	done = detector.finished
-	detector.Unlock()
-	if done != nil {
-		<-done
-	}
+	return waitCLIPass(ctx, detectCLIs(true, aliasHints()).pending)
 }

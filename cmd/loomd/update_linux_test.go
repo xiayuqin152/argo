@@ -369,6 +369,21 @@ func TestUpdateStoppedExplicitLink(t *testing.T) {
 		check.Target != versionOf(next) || !sameFile(private, path) {
 		t.Errorf("wrong installation or candidate at check: %+v", check)
 	}
+	t.Run("running link", func(t *testing.T) {
+		const link = "step/../custom"
+		if o, err := parseServe([]string{"--daemon", "--link", link}); err != nil || o.link != private {
+			t.Errorf("launcher link = %q, want %q: %v", o.link, private, err)
+		}
+		// An older serve can still report a link relative to its own cwd.
+		holdStartingServe(t, "--link", link)
+		t.Chdir(t.TempDir())
+		if i, err := readUpdateInstance(true, private); err != nil || i.Layout.Link != private {
+			t.Errorf("recorded link = %q, want %q: %v", i.Layout.Link, private, err)
+		}
+		if _, err := readUpdateInstance(true, filepath.Join(home, "custom")); err == nil {
+			t.Error("accepted another link to the same binary")
+		}
+	})
 	r := updateJSON(t, args...)
 	if r.Status != "installed" || r.Restarted || r.Link != private || r.Target != versionOf(next) ||
 		!sameFile(private, r.Path) || !sameFile("custom", path) ||

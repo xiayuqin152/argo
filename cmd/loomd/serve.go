@@ -93,10 +93,10 @@ func parseServe(args []string) (serveOptions, error) {
 		return o, err
 	}
 	o.tokenFile = abs
-	if o.daemon && o.link != "" {
+	if o.link != "" {
 		// The supervisor starts in HOME. Keep the install link relative
 		// to the caller, just as install and update do.
-		o.link, err = filepath.Abs(o.link)
+		o.link, err = install.AbsPath(o.link)
 		if err != nil {
 			return o, err
 		}
@@ -319,10 +319,7 @@ func serve(o serveOptions, token string, parent supervisorInfo) error {
 	if o.link != "" && !legacySupervised(o.link) && sameFile(o.link, exe) {
 		// A private install can share the default store with a different
 		// ~/.local/bin/argo. Its callbacks belong to its own stable link.
-		callExe, err = filepath.Abs(o.link)
-		if err != nil {
-			return err
-		}
+		callExe = o.link
 	}
 	// Only the process holding the PID lock and the listener owns the
 	// opener. Extensions can start in newFeatures and inherit BROWSER.
@@ -718,14 +715,17 @@ func (s liveServe) resolvePath(flag, path string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
-	if filepath.IsAbs(path) {
-		return filepath.Clean(path), nil
+	if !filepath.IsAbs(path) {
+		cwd := procid.Cwd(s.pid)
+		if cwd == "" || procid.Start(s.pid) != s.start {
+			return "", fmt.Errorf("无法解析 argo serve 的 %s 相对路径 %q", flag, path)
+		}
+		path = cwd + "/" + path
 	}
-	cwd := procid.Cwd(s.pid)
-	if cwd == "" || procid.Start(s.pid) != s.start {
-		return "", fmt.Errorf("无法解析 argo serve 的 %s 相对路径 %q", flag, path)
+	if flag == "--link" {
+		return install.AbsPath(path)
 	}
-	return filepath.Join(cwd, path), nil
+	return filepath.Clean(path), nil
 }
 
 // Read the locked record once. Status, restart and update must agree on

@@ -884,10 +884,12 @@ func EffectiveHomeError(p model.Profile, environ ...[]string) error {
 	return fmt.Errorf("该 CLI 配置的引擎「%s」无法确定默认会话目录；请在「设置 → CLI 配置」中为「%s」声明 native_home", p.Engine, name)
 }
 
-// taskHome records a declared home or the engine default, never a wrapper
-// implementation guessed from its script. Wrappers that change the native
-// environment must declare that directory explicitly in native_home.
-func taskHome(p model.Profile, environ ...[]string) (string, string, error) {
+// NativeHomePath keeps the declared or inherited spelling for the history
+// index to resolve on each scan. Use EffectiveHome for physical identity.
+func NativeHomePath(p model.Profile, environ ...[]string) (string, string) {
+	if p.NativeHome != "" {
+		return p.NativeHome, "profile.native_home"
+	}
 	getenv := os.Getenv
 	if len(environ) > 0 {
 		getenv = func(key string) string {
@@ -899,15 +901,17 @@ func taskHome(p model.Profile, environ ...[]string) (string, string, error) {
 			return os.Getenv(key)
 		}
 	}
-	path, source := p.NativeHome, "profile.native_home"
+	return defaultNativeHome(p.Engine, getenv)
+}
+
+// Wrappers that change the native environment must declare native_home.
+func taskHome(p model.Profile, environ ...[]string) (string, string, error) {
+	path, source := NativeHomePath(p, environ...)
+	if source == "unresolved-engine" {
+		return "", source, nil
+	}
 	if path == "" {
-		path, source = defaultNativeHome(p.Engine, getenv)
-		if source == "unresolved-engine" {
-			return "", source, nil
-		}
-		if path == "" {
-			return "", "", errors.New("$HOME is not defined")
-		}
+		return "", "", errors.New("$HOME is not defined")
 	}
 	if !filepath.IsAbs(path) {
 		return "", "", errors.New("native_home must be an absolute path")
@@ -1096,7 +1100,7 @@ func (t TaskMeta) ResolveProfile() (model.Profile, error) {
 	if t.Profile == "" {
 		return model.Profile{}, apierr.Wrap(errors.New("historical task has no recorded profile; start a new task"), "profile_missing", "这个历史任务没有记录用的是哪个 CLI 配置，请新开一个任务")
 	}
-	profiles, err := taskProfiles(t.ProfileAlias == nil || *t.ProfileAlias)
+	profiles, _, err := taskProfiles(context.Background(), t.ProfileAlias == nil || *t.ProfileAlias)
 	if err != nil {
 		return model.Profile{}, err
 	}

@@ -28,6 +28,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"loom/internal/corerelease"
 	"loom/internal/paths"
 )
 
@@ -182,6 +183,9 @@ func (m Manifest) Validate() error {
 	if filepath.Base(m.File) != m.File || !strings.HasSuffix(m.File, ".zip") || len(m.File) > 200 {
 		return fmt.Errorf("包文件名无效：%q", m.File)
 	}
+	if arch := normalizeArch(detectArch(m.File)); arch != "" && arch != m.Arch {
+		return fmt.Errorf("包文件名架构 %s 与 manifest %s 不一致", arch, m.Arch)
+	}
 	if err := m.LocalLoomd.validate(); err != nil {
 		return err
 	}
@@ -192,6 +196,14 @@ func (m Manifest) Validate() error {
 		return err
 	} else if notes != m.Notes {
 		return errors.New("更新说明没有规范化")
+	}
+	return m.checkCommit(m.LocalLoomd.Commit)
+}
+
+// An older package may omit the commit or record only its Git abbreviation.
+func (m Manifest) checkCommit(embedded string) error {
+	if m.Commit != "" && embedded != "" && !corerelease.SameCommit(m.Commit, embedded) {
+		return fmt.Errorf("manifest 提交 %s 与包内 loomd.commit %s 不一致", m.Commit, embedded)
 	}
 	return nil
 }
@@ -307,20 +319,12 @@ func Publish(zipPath, archOverride, commitOverride, notes string, force bool) (M
 			return Manifest{}, fmt.Errorf("%w：新包的 build %s 不大于已发布的 build %s；确认要重发或回退时加 --force", ErrNotNewer, app.build, old.Build)
 		}
 	}
-	commit := commitOverride
-	embeddedCommit := app.localLoomd.Commit
-	if commit != "" && embeddedCommit != "" && commit != embeddedCommit {
-		return Manifest{}, fmt.Errorf("--commit %s 与包内 loomd.commit %s 不一致", commit, embeddedCommit)
-	}
-	if commit == "" {
-		commit = embeddedCommit
-	}
 	name := fmt.Sprintf("Argo-macos-%s-build%s-%s.zip", arch, app.build, sum[:16])
 	m := Manifest{
 		Arch:        arch,
 		Build:       app.build,
 		Version:     app.version,
-		Commit:      commit,
+		Commit:      commitOverride,
 		Size:        size,
 		SHA256:      sum,
 		PublishedAt: time.Now().UTC().Format(time.RFC3339),
@@ -331,6 +335,10 @@ func Publish(zipPath, archOverride, commitOverride, notes string, force bool) (M
 	}
 	if err := m.Validate(); err != nil {
 		return Manifest{}, err
+	}
+	// Keep the full ID when available, leaving the bundled record verbatim.
+	if len(m.LocalLoomd.Commit) > len(m.Commit) {
+		m.Commit = m.LocalLoomd.Commit
 	}
 	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
 		return Manifest{}, fmt.Errorf("写入安装包失败：%w", err)
@@ -658,6 +666,10 @@ func inspectZip(name string) (bundleInfo, error) {
 	if err := validateZipEntries(zr.File, appDir); err != nil {
 		return bundleInfo{}, err
 	}
+	return inspectBundle(&zr.Reader, appDir)
+}
+
+func inspectBundle(zr *zip.Reader, appDir string) (bundleInfo, error) {
 	var plistEntry *zip.File
 	wantPlist := path.Join(appDir, "Contents/Info.plist")
 	for _, f := range zr.File {
@@ -730,7 +742,7 @@ func inspectZip(name string) (bundleInfo, error) {
 		info.localLoomd = doc.Loomd
 		break
 	}
-	return info, nil
+	return info, info.localLoomd.validate()
 }
 
 // zipAppDir requires exactly one top-level <name>.app and returns its name.

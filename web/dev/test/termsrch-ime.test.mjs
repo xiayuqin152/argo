@@ -39,7 +39,7 @@ async function loadWorkspaceSearchHarness() {
     console,
   });
   const modCache = new Map();
-  const realFiles = new Set(['termsrch.js', 'termsrch-model.js', 'ime.js', 'deferred-reflow.mjs']);
+  const realFiles = new Set(['termsrch.js', 'termsrch-model.js', 'dependency-error.js', 'ime.js', 'deferred-reflow.mjs']);
   const link = async (spec, referrer) => {
     const abs = path.resolve(path.dirname(referrer.identifier), spec);
     if (modCache.has(abs)) return modCache.get(abs);

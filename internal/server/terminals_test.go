@@ -335,7 +335,7 @@ func TestResolveAgentUsesContextWhenCwdIsOmitted(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := agentRequest{WS: ws.ID, CWD: tc.cwd, Context: tc.context, Profile: profile.Name}
-			if _, _, err := s.resolveAgent(&req); err != nil {
+			if _, err := s.resolveAgent(t.Context(), &req); err != nil {
 				t.Fatal(err)
 			}
 			if req.CWD != tc.want {

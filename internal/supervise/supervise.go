@@ -277,6 +277,7 @@ func ReadEvents(stateDir string, n int) ([]Event, error) {
 type supervisor struct {
 	o Options
 
+	upgradeSHA   string                 // digest at handover, before the candidate can move or replace itself
 	upgradeAt    time.Time              // cut-off for pre-upgrade snapshots
 	upgradeFiles map[string]backupStamp // retained through the upgrade watch
 
@@ -301,6 +302,18 @@ func Run(ctx context.Context, o Options) error {
 		return errors.New("supervise: Exe, Args, StateDir, Log and Health are required")
 	}
 	o.defaults()
+	if o.Link != "" {
+		// Resolve relative links from the child's directory once, before
+		// publication and rollback can see different parents.
+		if !filepath.IsAbs(o.Link) && o.Dir != "" {
+			o.Link = o.Dir + "/" + o.Link
+		}
+		link, err := install.AbsPath(o.Link)
+		if err != nil {
+			return err
+		}
+		o.Link = link
+	}
 	if err := os.MkdirAll(o.StateDir, 0700); err != nil {
 		return err
 	}
@@ -462,9 +475,6 @@ func (s *supervisor) installLayout() (install.Layout, error) {
 		return layout, err
 	}
 	layout.Link = s.o.Link
-	if !filepath.IsAbs(layout.Link) {
-		layout.Link = filepath.Join(s.o.Dir, layout.Link)
-	}
 	return layout, nil
 }
 
@@ -479,7 +489,15 @@ func (s *supervisor) acceptUpgrade(ctx context.Context, u Upgrade, pid int, prev
 	}
 	p := u.Pending
 	if p == nil {
-		return check()
+		if err := check(); err != nil {
+			return err
+		}
+		sum, err := install.FileSHA(u.Exe)
+		if err != nil {
+			return err
+		}
+		s.upgradeSHA = sum
+		return nil
 	}
 	if p.PID != pid || s.o.Link == "" {
 		return errors.New("升级交接与当前服务不符")
@@ -512,6 +530,9 @@ func (s *supervisor) acceptUpgrade(ctx context.Context, u Upgrade, pid int, prev
 		previous.link = cmp.Or(target, old)
 		return ctx.Err()
 	}, previous.exe, previous.saved)
+	if err == nil {
+		s.upgradeSHA = p.SHA256 // verified by InstallChecked under the store lock
+	}
 	return err
 }
 
@@ -882,10 +903,16 @@ func (s *supervisor) rollback(failed string, previous previousBinary, r result) 
 	if err != nil {
 		return "", err
 	}
-	if err := recordRolledBack(s.o.StateDir, failed, r.describe()); err != nil {
+	// State restoration can outlive the executable we intend to restart.
+	// RestoreLink checks the installation, which may be a different image.
+	if err := prev.Check(); err != nil {
+		return "", fmt.Errorf("%w%s", err, note)
+	}
+	record := RolledBack{SHA256: s.upgradeSHA, Exe: failed, Reason: r.describe()}
+	if err := recordRolledBack(s.o.StateDir, record); err != nil {
 		s.logf("记录已回滚的版本失败：%v", err)
 	}
-	msg := fmt.Sprintf("新版本 %s %s，已回滚到 %s", failed, r.describe(), prev.Path)
+	msg := fmt.Sprintf("新版本 %s %s，已回滚到 %s", failed, record.Reason, prev.Path)
 	msg += s.restoreLinkNote(failed, cmp.Or(previous.link, prev)) + note
 	s.mu.Lock()
 	s.status.Rollbacks++
@@ -1077,7 +1104,7 @@ func copyFile(in *os.File, dst string) error {
 }
 
 func sameLinkTarget(link, target string) bool {
-	if filepath.Clean(link) == filepath.Clean(target) {
+	if link == target {
 		return true
 	}
 	li, lerr := os.Lstat(link)
@@ -1360,22 +1387,19 @@ func ClearRolledBack(stateDir string) error {
 	return nil
 }
 
-func recordRolledBack(stateDir, exe, reason string) error {
-	sum, err := install.FileSHA(exe)
-	if err != nil {
-		return err
-	}
+func recordRolledBack(stateDir string, failed RolledBack) error {
 	history, err := LoadRolledBack(stateDir)
 	if err != nil {
 		return err
 	}
 	list := history[:0]
 	for _, r := range history {
-		if r.SHA256 != sum {
+		if r.SHA256 != failed.SHA256 {
 			list = append(list, r)
 		}
 	}
-	list = append(list, RolledBack{SHA256: sum, Exe: exe, Reason: reason, At: time.Now().UTC()})
+	failed.At = time.Now().UTC()
+	list = append(list, failed)
 	if n := len(list); n > MaxRolledBack {
 		list = list[n-MaxRolledBack:]
 	}

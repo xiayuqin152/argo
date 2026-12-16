@@ -293,7 +293,7 @@ func TestPendingLaunchActionsAfterStateChanged(t *testing.T) {
 			t.Fatalf("%s while launching: %d %s", action, w.Code, w.Body)
 		}
 	}
-	if _, err := h.launch(rec); err != nil {
+	if _, err := h.launch(t.Context(), rec); err != nil {
 		t.Fatal(err)
 	}
 	for _, action := range []string{"cancel", "skip", "retry"} {

@@ -805,7 +805,11 @@ func buildHCRunParams(instanceID string, spec sessionStartSpec, gate string) her
 		setup = `{ IFS= read -r _ < "$1"; } 2>/dev/null || true; shift; `
 	}
 	unset := []string{"NO_COLOR"}
-	keys := append(hostenv.WorktreeKeys(), "SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR")
+	// Startup files and the CLI config/cache can also belong to a different
+	// login even when HOME and PATH were explicitly replaced.
+	keys := append(hostenv.WorktreeKeys(), "SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+		"ENV", "BASH_ENV", "ZDOTDIR", "LOOM_USER_ZDOTDIR", "LOOM_DEVICE_ENV", "HISTFILE", "BROWSER",
+		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR")
 	for _, key := range keys {
 		if _, ok := env[key]; !ok {
 			unset = append(unset, key)

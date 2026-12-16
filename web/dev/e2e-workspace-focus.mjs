@@ -252,59 +252,33 @@ try {
   await ev(`(async()=>{await (await import('/js/state.js')).refreshProjectViews();})()`);
   await until(`__loom.app.workspaces.find(w=>w.id===${JSON.stringify(wsA.id)}).focus.length===3`, '恢复关注集合');
 
-  console.log('7. 编辑器专注模式保留 iframe/终端/尺寸');
-  await ev(`(async()=>{(await import('/js/file-explorer.js')).setRightPanel('editor');const m=await import('/js/vscode.js'); await m.selectRoot('root:${roots.api}','${roots.api}');})()`);
-  await until(`!!document.querySelector('#code iframe') && getComputedStyle(document.querySelector('#code')).display!=='none'`, '编辑器已打开');
-  await until(`document.querySelector('#code iframe')?.contentDocument?.title === 'VS Code (mock)'`, '编辑器文档加载');
-  await ev(`(() => { const f=document.querySelector('#code iframe'); f.dataset.marker='kept'; f.contentWindow.__dirty='keep-me'; })()`);
-  const before = await ev(`JSON.stringify({sizes:__loom.app.ui.sizes,tabs:document.querySelectorAll('#center .tab').length,panes:document.querySelectorAll('#center .pane').length,frame:document.querySelector('#code iframe').dataset.marker,dirty:document.querySelector('#code iframe').contentWindow.__dirty})`);
-  await click(q('.code-focus-toggle'));
-  await until(`document.querySelector('#main').classList.contains('code-focus')`, '进入专注模式');
-  ok(await ev(`getComputedStyle(document.querySelector('#sidebar')).display==='none' && getComputedStyle(document.querySelector('#center')).display==='none'`), '专注模式隐藏项目栏与 Agent 区');
-  ok(await ev(`(() => { const c=document.querySelector('#code').getBoundingClientRect(); return c.width>=innerWidth-2 && c.height>innerHeight*0.85; })()`), '编辑器占据内容区宽度');
-  ok(await ev(`JSON.stringify({sizes:__loom.app.ui.sizes,tabs:document.querySelectorAll('#center .tab').length,panes:document.querySelectorAll('#center .pane').length,frame:document.querySelector('#code iframe').dataset.marker,dirty:document.querySelector('#code iframe').contentWindow.__dirty})`) === before, '专注模式不销毁 iframe/dirty 状态、终端与分栏尺寸');
-  await shot('focus-mode-1440', W, H);
-  await click(q('.code-focus-toggle'));
-  await until(`!document.querySelector('#main').classList.contains('code-focus')`, '退出专注模式');
-  ok(await ev(`getComputedStyle(document.querySelector('#sidebar')).display!=='none' && getComputedStyle(document.querySelector('#center')).display!=='none' && document.querySelector('#code iframe').dataset.marker==='kept' && document.querySelector('#code iframe').contentWindow.__dirty==='keep-me'`), '还原原分栏且 iframe/dirty 缓冲区保留');
-  const sizeBefore = JSON.stringify(JSON.parse(before).sizes);
-  ok(await ev(`JSON.stringify(__loom.app.ui.sizes)===${JSON.stringify(sizeBefore)}`), '分栏尺寸未被专注模式改写');
-  // An already-open editor keeps its own directory choice: a folder outside
-  // the focus subset can still be opened without switching the terminal context.
-  const ctxBeforeCode = await ev('__loom.app.ui.ctx');
-  await ev(`(async()=>{const m=await import('/js/vscode.js'); m.selectRoot('root:${roots.webWt}','${roots.webWt}');})()`);
-  await until(`document.querySelectorAll('.code-tab').length>=2`, '编辑器可独立打开未关注目录');
-  ok(await ev('__loom.app.ui.ctx') === ctxBeforeCode, '编辑器打开其他目录不改绑终端上下文');
-  // The command must restore the exact pre-focus editor visibility, including
-  // the case where the editor was hidden before entering focus mode.
-  const sizeHidden = await ev('JSON.stringify(__loom.app.ui.sizes)');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code', false);})()`);
-  await until(`__loom.app.ui.codeHidden===true`, '编辑器先隐藏');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`document.querySelector('#main').classList.contains('code-focus') && __loom.app.ui.codeHidden===false`, '命令可从隐藏编辑器进入专注');
-  ok(await ev(`getComputedStyle(document.querySelector('#code')).display!=='none' && document.querySelector('#code iframe').dataset.marker==='kept'`), '专注模式临时显示编辑器且 iframe 保留');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`!document.querySelector('#main').classList.contains('code-focus') && __loom.app.ui.codeHidden===true`, '退出恢复原先隐藏的编辑器');
-  ok(await ev(`getComputedStyle(document.querySelector('#code')).display==='none' && getComputedStyle(document.querySelector('#sidebar')).display!=='none' && JSON.stringify(__loom.app.ui.sizes)===${JSON.stringify(sizeHidden)}`), '退出准确还原 codeHidden/sidebarHidden/分栏');
-  // Focus mode is per workspace: switching away shows the split, returning
-  // restores focus mode, and the persisted pre-focus visibility still applies.
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`document.querySelector('#main').classList.contains('code-focus')`, '隐藏编辑器时再次进入专注');
+  console.log('7. 代码区按工作区保留预览、草稿和终端焦点');
+  const nestedFile = JSON.stringify(path.join(nested, 'README.md'));
+  const group = '__loom.term.focusedPane()';
+  const source = group + '?.activeDocument';
+  const manualID = JSON.stringify(manual.id);
+  await ev(`__loom.term.focusTerminal(${manualID})`);
+  await until(`document.activeElement?.closest('.pane')?.dataset.term === ${manualID}`, '手动终端获得焦点');
+  await ev(`__loom.bus.emit('open-path', {ws: __loom.app.wsId, path: ${nestedFile}})`);
+  await until(`${source}?.file.path===${nestedFile} && ${source}.sourceInput?.isConnected`, '聚焦嵌套目录中的源码');
+  await ev(`${source}.sourceInput.focus()`);
+  await page.send('Input.insertText', { text: 'unsaved ' });
+  await until(`${source}.edit.dirty && ${source}.edit.draft.includes('unsaved ')`, '代码区草稿');
   await ev(`__loom.switchWorkspace(${JSON.stringify(wsB.id)})`);
-  await until(`__loom.app.wsId===${JSON.stringify(wsB.id)} && !document.querySelector('#main').classList.contains('code-focus')`, '切到其他工作区不继承专注模式');
+  await until(`__loom.app.wsId===${JSON.stringify(wsB.id)} && document.querySelector('.agent-row[data-id="agent:${managedB.id}"]')`, '切换到第二个工作区');
+  ok(await ev(`![...document.querySelectorAll('.file-source-input')].some(e=>e.getClientRects().length && e.value.includes('unsaved ')) && !__loom.term.allPanes().some(p=>p.activeDocument?.file.path===${nestedFile})`), '其他工作区没有上一个工作区的代码区与草稿');
   await ev(`__loom.switchWorkspace(${JSON.stringify(wsA.id)})`);
-  await until(`__loom.app.wsId===${JSON.stringify(wsA.id)} && document.querySelector('#main').classList.contains('code-focus')`, '返回原工作区恢复其专注模式');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`!document.querySelector('#main').classList.contains('code-focus') && __loom.app.ui.codeHidden===true`, '跨工作区返回后仍还原原先隐藏');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code', true);})()`);
-  await until(`__loom.app.ui.codeHidden===false`, '重新显示编辑器');
-  await ev(`__loom.term.focusTerminal(${JSON.stringify(manual.id)})`);
-  await until(`document.activeElement?.closest('.pane')?.dataset.term === ${JSON.stringify(manual.id)}`, '终端获得焦点');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`document.querySelector('#main').classList.contains('code-focus')`, '再次进入专注');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`!document.querySelector('#main').classList.contains('code-focus')`, '再次退出专注');
-  await until(`document.activeElement?.closest('.pane')?.dataset.term === ${JSON.stringify(manual.id)}`, '退出后恢复终端焦点');
+  await until(`__loom.app.wsId===${JSON.stringify(wsA.id)} && ${source}?.file.path===${nestedFile}`, '返回时重新激活原文件');
+  ok(await ev(`${source}.edit.dirty && ${source}.edit.draft.includes('unsaved ') && ${group}.files.size===1`)
+    && fs.readFileSync(path.join(nested, 'README.md'), 'utf8') === '# nested package\n', '草稿仍在，磁盘文件未改');
+  await ev(`document.querySelector('.reader-open').click()`);
+  await until(`document.activeElement?.closest('.pane')?.dataset.term === ${manualID}`, '返回手动终端，跳过同目录的其他标签');
+  await ev(`document.querySelector('.reader-open').click()`);
+  await until(`${source}?.file.path===${nestedFile} && ${source}.edit.dirty`, '再次打开保留原草稿');
+  await ev(`document.querySelector('.reader-close').click()`);
+  await click(byText('.dialog footer button', '放弃修改'));
+  await until(`!document.querySelector('.file-group') && document.activeElement?.closest('.pane')?.dataset.term === ${manualID}`, '关闭代码区后重新聚焦原终端');
+  ok((await apiGet(`/api/terminals/${manual.id}`)).alive, '切换和编辑保留原终端');
   // The original Agent remains reachable after focus changes and free editor
   // directory selection; opening the third directory never re-bound it.
   await click(q(`.agent-row[data-id="agent:${managedA.id}"]`), 2);

@@ -175,6 +175,16 @@ func (g gatewayFeature) registerHosts(mux *http.ServeMux) {
 	})
 }
 
+func doctorVersion(cli, daemon updateVersion) doctorCheck {
+	status := "ok"
+	if !cli.matches(daemon) {
+		status = "warn"
+	}
+	detail := fmt.Sprintf("CLI %s/%s build %d; daemon %s/%s build %d",
+		cli.Version, cli.Commit, cli.Build, daemon.Version, daemon.Commit, daemon.Build)
+	return doctorCheck{ID: "version", Label: "版本/build", Status: status, Detail: detail}
+}
+
 func argoDoctor(args []string, stdout, stderr io.Writer) error {
 	f := flag.NewFlagSet("argo-cli doctor", flag.ContinueOnError)
 	f.SetOutput(stderr)
@@ -188,10 +198,9 @@ func argoDoctor(args []string, stdout, stderr io.Writer) error {
 	}
 	checks := []doctorCheck{}
 	var health struct {
-		Version, Commit string
-		Build           int
-		PTYD            bool
-		Host            string
+		updateVersion
+		PTYD bool
+		Host string
 	}
 	raw, err := argoRequest("GET", "/api/health", nil)
 	if err == nil {
@@ -206,11 +215,7 @@ func argoDoctor(args []string, stdout, stderr io.Writer) error {
 			st = "error"
 		}
 		checks = append(checks, doctorCheck{ID: "ptyd", Label: "终端服务 ptyd", Status: st, Detail: fmt.Sprintf("connected=%t", health.PTYD)})
-		st = "ok"
-		if health.Version != server.Version || health.Commit != server.Commit || health.Build != server.Build {
-			st = "warn"
-		}
-		checks = append(checks, doctorCheck{ID: "version", Label: "版本/build", Status: st, Detail: fmt.Sprintf("CLI %s/%s build %d; daemon %s/%s build %d", server.Version, server.Commit, server.Build, health.Version, health.Commit, health.Build)})
+		checks = append(checks, doctorVersion(versionOf(localTarget()), health.updateVersion))
 		var hosts []argoHost
 		raw, err := argoRequest("GET", "/api/cli/hosts", nil)
 		if err == nil {

@@ -70,15 +70,30 @@ func (s *Server) updateAutoManageSettings(w http.ResponseWriter, r *http.Request
 		fail(w, err)
 		return
 	}
-	if err := ptyd.RefreshAutoAliases(); err != nil {
-		log.Printf("auto-manage: refresh shell aliases: %v", err)
-	}
+	s.StartAutoAliases()
 	v, err := autoManageSettingsAnswer()
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, v)
+}
+
+// StartAutoAliases keeps startup and settings responses independent of slow
+// probes. Only a complete catalog can apply hide-only shell overrides.
+func (s *Server) StartAutoAliases() {
+	s.goBG(func() {
+		// An older startup scan must not overwrite a later profile edit.
+		s.aliasRefreshMu.Lock()
+		defer s.aliasRefreshMu.Unlock()
+		profiles, err := s.launchProfiles(s.launchContext())
+		if err == nil {
+			err = ptyd.RefreshAutoAliases(profiles)
+		}
+		if err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("auto-manage: refresh shell aliases: %v", err)
+		}
+	})
 }
 
 type promoteRequest struct {

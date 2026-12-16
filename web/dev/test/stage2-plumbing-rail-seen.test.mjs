@@ -316,7 +316,7 @@ test('Issue 6 & 1: terminals.js syncRail lifecycle, focusAgentRail delegation, a
     pendingNewTab: null,
     noteTabSwitch() {},
     space: () => ({ tabEls: new Map([['tab1', { hidden: false }]]) }),
-    saveUiNow() {}, renderTabs() {}, bgPump() {},
+    saveUiNow() {}, renderTabs() {}, bgPump() {}, refitRevealedTab() {},
     document: { hidden: false, hasFocus: () => true },
     panes,
     leafKeys: () => [pChat.key],
