@@ -1249,11 +1249,21 @@ func claudeHarnessTurnWire(w *claudeWireRecord, contentStr string, blocks []clau
 	return false
 }
 
-func claudeUserEntryText(text string) string {
-	if isHarnessInjectedUserText(text) {
-		return text
+func addClaudeMessage(a *model.Agent, role, text, id string, at time.Time) {
+	e := model.Entry{Time: at, Role: role, Text: text, NativeID: id}
+	if role == "user" {
+		if effort := claudeEffortFromLocalCommand(text); effort != "" {
+			a.Effort = effort
+		}
+		// A pasted example can start with the same tag as a native injection.
+		// Classify the original block before removing its paste wrapper.
+		if isHarnessInjectedUserText(text) {
+			e.Origin = model.EntryHarness
+		} else {
+			e.Text = UnwrapPastedContent(text)
+		}
 	}
-	return UnwrapPastedContent(text)
+	a.Entries = model.AddEntry(a.Entries, e)
 }
 
 func claudeUserPromptWire(contentStr string, blocks []claudeContentBlockWire, directImages []model.Image) (string, []model.Image) {
@@ -1306,6 +1316,7 @@ func (f *claudeFile) personaPrompt(a *model.Agent, s *model.Snapshot, id, text s
 	a.Wakeup = nil
 	e := model.Entry{Time: stamp, Role: "user", Text: text, NativeID: id}
 	if stop {
+		e.Origin = model.EntryPersonaStop
 		f.clearAsk(a, stamp)
 	} else {
 		a.UserTurns = model.AddUserTurn(a.UserTurns, e)
@@ -1826,16 +1837,7 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		agent.Wakeup = nil
 	}
 	if contentStr != "" {
-		if w.Type == "user" {
-			if effort := claudeEffortFromLocalCommand(contentStr); effort != "" {
-				agent.Effort = effort
-			}
-			if entryText := claudeUserEntryText(contentStr); entryText != "" {
-				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: entryText, NativeID: nativeID})
-			}
-		} else {
-			agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: contentStr, NativeID: nativeID})
-		}
+		addClaudeMessage(agent, w.Type, contentStr, nativeID, stamp)
 		if titled {
 			agent.Task = promptTitle(contentStr)
 		}
@@ -1853,16 +1855,7 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		}
 		switch blk.Type {
 		case "text":
-			if w.Type == "user" {
-				if effort := claudeEffortFromLocalCommand(blk.Text); effort != "" {
-					agent.Effort = effort
-				}
-				if entryText := claudeUserEntryText(blk.Text); entryText != "" {
-					agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: entryText, NativeID: nativeID})
-				}
-			} else {
-				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: blk.Text, NativeID: nativeID})
-			}
+			addClaudeMessage(agent, w.Type, blk.Text, nativeID, stamp)
 			if w.Type == "assistant" && agent.ParentID != "" {
 				msgID := ""
 				if msg != nil {
@@ -2827,16 +2820,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		agent.Wakeup = nil // a new turn: the agreed wakeup is over (FT99-02)
 	}
 	if text := str(content); text != "" {
-		if role == "user" {
-			if effort := claudeEffortFromLocalCommand(text); effort != "" {
-				agent.Effort = effort
-			}
-			if entryText := claudeUserEntryText(text); entryText != "" {
-				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: role, Text: entryText, NativeID: nativeID})
-			}
-		} else {
-			agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: role, Text: text, NativeID: nativeID})
-		}
+		addClaudeMessage(agent, role, text, nativeID, stamp)
 		if titled {
 			agent.Task = promptTitle(text)
 		}
@@ -2854,16 +2838,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		}
 		switch str(c["type"]) {
 		case "text":
-			if role == "user" {
-				if effort := claudeEffortFromLocalCommand(str(c["text"])); effort != "" {
-					agent.Effort = effort
-				}
-				if entryText := claudeUserEntryText(str(c["text"])); entryText != "" {
-					agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: role, Text: entryText, NativeID: nativeID})
-				}
-			} else {
-				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: role, Text: str(c["text"]), NativeID: nativeID})
-			}
+			addClaudeMessage(agent, role, str(c["text"]), nativeID, stamp)
 			if role == "assistant" && agent.ParentID != "" {
 				f.reply(agent, str(message["id"]), str(c["text"]), stamp)
 			}

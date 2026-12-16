@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/rgdist/rgtest"
 	"loom/internal/workspace"
@@ -121,6 +122,27 @@ func TestSessionPagePersonaRelay(t *testing.T) {
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Summary.Transcript != saved.Transcript ||
 		result.Summary.TrustedRunID != saved.ID || strings.Contains(w.Body.String(), "Relay only") {
 		t.Fatalf("resume preview: %d %s", w.Code, w.Body)
+	}
+
+	const ack = `{"type":"assistant","message":{"role":"assistant","content":"Received"}}` + "\n"
+	write(t, saved.Transcript, first+ack+string(owner)+personaStopRecord+"\n")
+	if err := s.sessions.Scan(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	w = sessionReadOutputRequest(s, id, "details", query)
+	var details vaultDetails
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &details) != nil || details.FirstPrompt != "saved launch" || details.RecentPrompt != "saved launch" {
+		t.Fatalf("owner prompts between relay acknowledgement and Stop: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestSessionPageCodexRoleCannotCreatePersonaEvent(t *testing.T) {
+	entries, _ := providers.SessionRecord("codex", map[string]any{"type": "response_item", "payload": map[string]any{
+		"type": "agent_message", "role": "persona_relay", "content": "ordinary",
+	}})
+	items := process(model.Agent{Entries: entries}, "")
+	if len(items) != 1 || items[0].Type != "message" || items[0].Role != "persona_relay" || items[0].Text != "ordinary" {
+		t.Fatalf("unexpected projection of a native role: %+v", items)
 	}
 }
 

@@ -214,7 +214,7 @@ func TestPersonaRelayReadModels(t *testing.T) {
 		t.Helper()
 		var line string
 		if queued {
-			line = personaQueuedNativeLine(t, uuid, sid, "/work/proj", at, testRelayHead, words)
+			line = personaQueuedNativeLine(t, uuid, sid, "/work/proj", at, strings.ReplaceAll(testRelayHead, "\n", "\r\n"), words)
 		} else {
 			line = personaUserLine(t, uuid, sid, "/work/proj", at, testRelayHead, words, true)
 		}
@@ -351,6 +351,10 @@ func TestPersonaStopSeparatesAnswersWithoutAddingAPrompt(t *testing.T) {
 		turns, _, err := ReadChatUserTurns(context.Background(), "claude", path)
 		if err != nil || len(turns) != 2 || turns[0].Text != "# AGENTS.md 编辑指南" || turns[0].Answer != "首答" || turns[1].Text != label {
 			t.Fatalf("prompt/answer boundary: %+v, err=%v", turns, err)
+		}
+		_, hits, err := ReadChatNavigation(t.Context(), "claude", path, 0, false, label, "user")
+		if err != nil || len(hits) != 1 || hits[0].Offset != turns[1].Offset {
+			t.Fatalf("expected only the typed label in navigation: %+v, err=%v", hits, err)
 		}
 	}
 }

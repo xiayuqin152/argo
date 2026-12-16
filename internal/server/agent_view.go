@@ -1766,7 +1766,7 @@ func process(a model.Agent, dispatch string) []processItem {
 	}
 	for _, e := range a.Entries {
 		flush(&e.Time)
-		if e.Role == providers.PersonaRelay {
+		if e.Origin == model.EntryPersonaRelay {
 			items = append(items, processItem{Type: "event", Name: e.Role, ID: e.NativeID, At: e.Time, Role: "system", Text: e.Text})
 			continue
 		}

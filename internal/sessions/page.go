@@ -136,7 +136,7 @@ func (p Page) Entries() (entries, steps []model.Entry) {
 		var recordUserIDs []string
 		for _, e := range r.Entries {
 			// Relays were deduplicated by delivery, independent of body text.
-			if e.NativeID != "" && e.Role != providers.PersonaRelay {
+			if e.NativeID != "" && e.Origin != model.EntryPersonaRelay {
 				if e.Role == "user" {
 					if seenUserRecord[e.NativeID] {
 						continue
@@ -159,12 +159,8 @@ func (p Page) Entries() (entries, steps []model.Entry) {
 	return entries, steps
 }
 
-func (r *PageRecord) historyRelay() bool {
-	return len(r.Entries) == 1 && r.Entries[0].Role == providers.PersonaRelay
-}
-
 func (r *PageRecord) relayID() string {
-	if r.historyRelay() {
+	if len(r.Entries) == 1 && r.Entries[0].Origin == model.EntryPersonaRelay {
 		return r.Entries[0].NativeID
 	}
 	if len(r.Chat) == 1 && r.Chat[0].IsPersonaRelay() {
@@ -535,7 +531,7 @@ func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRec
 	}
 	for i := range entries {
 		entries[i].Images = nil // image data stays in the transcript
-		if entries[i].Role == providers.PersonaRelay {
+		if entries[i].Origin == model.EntryPersonaRelay {
 			entries[i].NativeID = providers.ChatItemID(engine, entries[i].NativeID, start)
 		}
 	}
@@ -630,9 +626,9 @@ func (r *PageRecord) counts() (messages, steps int) {
 		}
 		return messages, len(r.Chat)
 	}
-	// An event consumes the auxiliary record budget, not a message slot.
-	// In particular it must not displace the first prompt in session details.
-	if r.historyRelay() {
+	// Charge Persona controls to the auxiliary budget so a leading Stop
+	// or relay leaves room for the first prompt in session details.
+	if len(r.Entries) == 1 && (r.Entries[0].Origin == model.EntryPersonaRelay || r.Entries[0].Origin == model.EntryPersonaStop) {
 		return 0, 1
 	}
 	return len(r.Entries), len(r.Steps)

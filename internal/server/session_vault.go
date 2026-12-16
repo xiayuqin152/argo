@@ -634,21 +634,29 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request) {
 	// actual prompt's newlines without reading the whole transcript. The
 	// index also skips oversized records, so it cannot identify a missing edge.
 	const promptRunes = 16384
-	head, err := sessions.ReadPageAfter(r.Context(), sess.Engine, path, 0, 1)
-	if err != nil {
-		fail(w, err)
-		return
+	// A relay acknowledgement can precede the first prompt. When the
+	// preview covers the entire transcript, the prompt is already in it.
+	var firstEntries []model.Entry
+	var firstTruncated bool
+	if page.Start == 0 && page.Skipped == 0 {
+		firstEntries = entries
+	} else {
+		head, err := sessions.ReadPageAfter(r.Context(), sess.Engine, path, 0, 1)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		firstTruncated = head.Skipped > 0 || head.End < head.Size
+		if head.Skipped == 0 {
+			firstEntries, _ = head.Entries()
+		}
 	}
 	row.FirstPrompt, row.RecentPrompt = "", ""
-	firstTruncated := head.Skipped > 0 || head.End < head.Size
-	if head.Skipped == 0 {
-		firstEntries, _ := head.Entries()
-		for _, e := range firstEntries {
-			if e.Role == "user" {
-				row.FirstPrompt = model.Clip(e.Text, promptRunes)
-				firstTruncated = e.Truncated || utf8.RuneCountInString(e.Text) > promptRunes
-				break
-			}
+	for _, e := range firstEntries {
+		if e.Role == "user" && e.Origin != model.EntryPersonaStop {
+			row.FirstPrompt = model.Clip(e.Text, promptRunes)
+			firstTruncated = e.Truncated || utf8.RuneCountInString(e.Text) > promptRunes
+			break
 		}
 	}
 	recentTruncated := page.Skipped > 0 || page.Start > 0
@@ -662,7 +670,7 @@ recentPrompt:
 		}
 		for j := len(rec.Entries) - 1; j >= 0; j-- {
 			e := rec.Entries[j]
-			if e.Role == "user" {
+			if e.Role == "user" && e.Origin != model.EntryPersonaStop {
 				row.RecentPrompt = model.Clip(e.Text, promptRunes)
 				recentTruncated = e.Truncated || utf8.RuneCountInString(e.Text) > promptRunes
 				break recentPrompt

@@ -399,7 +399,6 @@ func (r *SessionReader) Record(record map[string]any) (entries, steps []model.En
 func (r *SessionReader) record(record map[string]any, exporting bool) (entries, steps []model.Entry, results []model.ToolResult, commands map[string]string) {
 	o := obj(record)
 	var a model.Agent
-	persona := false
 	switch r.engine {
 	case "claude":
 		side, _ := o["isSidechain"].(bool)
@@ -408,11 +407,11 @@ func (r *SessionReader) record(record map[string]any, exporting bool) (entries, 
 		d := claudePersonaDelivery(o)
 		if d.relay {
 			if !exporting {
-				entries = model.AddEntry(nil, model.Entry{Time: claudeRecordTime(o), Role: PersonaRelay, Text: d.text, NativeID: d.displayID(o)})
+				entries = model.AddEntry(nil, model.Entry{Time: claudeRecordTime(o), Role: PersonaRelay, Origin: model.EntryPersonaRelay, Text: d.text, NativeID: d.displayID(o)})
 			}
 			return entries, nil, nil, nil
 		}
-		_, _, persona = d.owner()
+		_, _, persona := d.owner()
 		if side || summary || (meta && !persona) {
 			return nil, nil, nil, nil
 		}
@@ -434,11 +433,7 @@ func (r *SessionReader) record(record map[string]any, exporting bool) (entries, 
 		return nil, nil, nil, nil
 	}
 	for _, e := range a.Entries {
-		if strings.TrimSpace(e.Text) == "" {
-			continue
-		}
-		// Codex already filtered the raw blocks before unwrapping pasted logs.
-		if r.engine == "claude" && e.Role == "user" && !persona && isHarnessInjectedUserText(e.Text) {
+		if e.Origin == model.EntryHarness || strings.TrimSpace(e.Text) == "" {
 			continue
 		}
 		entries = append(entries, e)

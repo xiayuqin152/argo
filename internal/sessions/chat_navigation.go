@@ -1168,7 +1168,7 @@ func (p Page) chatNavigationLower(query, role string) []providers.ChatItem {
 				item.Call = ""
 				item.Diff = ""
 				item.Output = ""
-			} else if item.Type != "message" || item.Role != "user" && item.Role != "assistant" || role != "" && item.Role != role {
+			} else if !isNavMessage(&item) || role != "" && item.Role != role {
 				continue
 			}
 			at := 0
@@ -1560,13 +1560,17 @@ func nativeChatItems(engine string, line []byte) []providers.ChatItem {
 	return providers.ChatRecord(engine, o)
 }
 
+func isNavMessage(it *providers.ChatItem) bool {
+	return it.Type == "message" && !it.PersonaStop && (it.Role == "user" || it.Role == "assistant")
+}
+
 func filterNavMessages(items []providers.ChatItem) []providers.ChatItem {
 	if len(items) == 0 {
 		return nil
 	}
 	out := items[:0]
 	for _, it := range items {
-		if it.Type == "message" && (it.Role == "user" || it.Role == "assistant") {
+		if isNavMessage(&it) {
 			out = append(out, it)
 		}
 	}

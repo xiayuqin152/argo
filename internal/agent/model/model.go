@@ -431,6 +431,16 @@ type Main struct {
 	RecordVisible bool   `json:"record_visible,omitempty"`
 }
 
+// EntryOrigin marks native controls that can also occur as ordinary roles
+// or quoted text. The zero value is an ordinary entry.
+type EntryOrigin uint8
+
+const (
+	EntryHarness EntryOrigin = iota + 1
+	EntryPersonaStop
+	EntryPersonaRelay
+)
+
 type Entry struct {
 	Time time.Time
 	Role string
@@ -451,7 +461,8 @@ type Entry struct {
 	// NativeFinalAnswer records an explicit final-answer phase from Codex.
 	NativeFinalAnswer bool `json:"-"`
 	// UnindexedPrompt starts a real turn that has no place on the user rail.
-	UnindexedPrompt bool `json:"-"`
+	UnindexedPrompt bool        `json:"-"`
+	Origin          EntryOrigin `json:"-"`
 	// Failed marks a step whose latest call returned an error (FT7-03).
 	Failed bool `json:"failed,omitempty"`
 	// Ended marks a step whose latest call has a recorded result, so a step

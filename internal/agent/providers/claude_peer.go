@@ -353,6 +353,11 @@ func personaRelayHead(head string) bool {
 func personaPeerBody(raw string) personaDelivery {
 	words := strings.TrimLeft(raw, " \t\r\n")
 	head, rest, _ := strings.Cut(words, "\n\n")
+	// A CRLF header can precede LF paragraphs. Preserve the body's line endings.
+	const crlfBreak = "\r\n\r\n"
+	if i := strings.Index(head, crlfBreak); i >= 0 {
+		head, rest = words[:i], words[i+len(crlfBreak):]
+	}
 	head = strings.TrimSpace(head)
 	relay := personaRelayHead(head)
 	wrapped := relay

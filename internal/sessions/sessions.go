@@ -35,10 +35,10 @@ import (
 )
 
 const (
-	// v10 and older could miss user prompts after the first reply when
-	// message or origin preceded type. Rebuild from the native transcript.
-	cacheVersion    = 11
-	minCacheVersion = 11
+	// v11 could count a CRLF Persona relay as the owner's first prompt.
+	// Rebuild the derived index from the unmodified native transcripts.
+	cacheVersion    = 12
+	minCacheVersion = 12
 	// maxRecord bounds one decoded JSONL record. Longer records are skipped
 	// (their bytes still advance the offset); native attachments can be large.
 	maxRecord = 8 << 20

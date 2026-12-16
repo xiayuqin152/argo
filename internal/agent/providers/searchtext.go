@@ -201,7 +201,7 @@ func searchClaudeMessageFromCommon(c *searchClaudeCommon, raw []byte, strContent
 			return SearchMessage{}, false
 		}
 		text := ClaudeUserText(strContent, blocks)
-		return searchMessage("user", text, c.UUID, searchParseTime(c.Timestamp))
+		return searchMessage("user", UnwrapPastedContent(text), c.UUID, searchParseTime(c.Timestamp))
 	case "assistant":
 		if c.IsAPIErrorMessage {
 			return SearchMessage{}, false
@@ -604,37 +604,22 @@ payload:
 }
 
 func claudeSearchMessage(o object) (SearchMessage, bool) {
-	if side, _ := o["isSidechain"].(bool); side {
-		return SearchMessage{}, false
-	}
-	switch str(o["type"]) {
-	case "attachment":
-		p, ok := claudeQueuedPrompt(o)
-		if !ok || p.stop {
+	switch kind := str(o["type"]); kind {
+	case "user", "attachment":
+		text, persona, ok := ClaudeSessionPrompt(o)
+		if !ok {
 			return SearchMessage{}, false
 		}
-		return searchMessage("user", p.text, claudePromptID(o), claudeRecordTime(o))
-	case "user":
-		if summary, _ := o["isCompactSummary"].(bool); summary {
-			return SearchMessage{}, false
+		// Persona owner text is already the body, including literal tag examples.
+		if !persona {
+			text = UnwrapPastedContent(text)
 		}
-		if claudeTaskNotification(o) {
-			return SearchMessage{}, false
+		if kind == "attachment" {
+			return searchMessage("user", text, claudePromptID(o), claudeRecordTime(o))
 		}
-		if str(nested(o["origin"], "kind")) == "peer" {
-			text, stop, ok := claudePersonaDelivery(o).owner()
-			if !ok || stop {
-				return SearchMessage{}, false
-			}
-			return searchMessage("user", text, str(o["uuid"]), when(o["timestamp"]))
-		}
-		if meta, _ := o["isMeta"].(bool); meta {
-			return SearchMessage{}, false
-		}
-		text, _ := claudeUserPrompt(obj(o["message"])["content"])
 		return searchMessage("user", text, str(o["uuid"]), when(o["timestamp"]))
 	case "assistant":
-		if errorRecord, _ := o["isApiErrorMessage"].(bool); errorRecord {
+		if o["isSidechain"] == true || o["isApiErrorMessage"] == true {
 			return SearchMessage{}, false
 		}
 		text := MessageText(obj(o["message"])["content"])
