@@ -130,8 +130,9 @@ type pastedMark struct {
 	// the Enter covers it at paste time): another paste of as many lines gets
 	// another number (BG244-02).
 	Placeholder string `json:"placeholder,omitempty"`
-	// An identical folded paste or image chip can hide a replacement.
-	Keyboard ptyd.KeyboardState `json:"keyboard,omitzero"`
+	// Preserve the first paste's identity across a held Enter and reload.
+	Keyboard   ptyd.KeyboardState `json:"keyboard,omitzero"`
+	ImageChips string             `json:"imageChips,omitempty"`
 
 	progress *pasteObservation // in-memory transcript progress
 }

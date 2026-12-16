@@ -93,6 +93,20 @@ func PastedInBoxWithImages(engine string, lines []string, text, placeholder stri
 	}
 }
 
+// PasteImageChips returns the ordered leading image markers in Claude's
+// composer. Two drafts can contain the same number of different images.
+func PasteImageChips(lines []string, count int) string {
+	raw, ok := claudeInputBox(lines)
+	if !ok {
+		return ""
+	}
+	rest, n := peelLeadingImageChips(raw, count)
+	if n != count {
+		return ""
+	}
+	return squash(strings.TrimSuffix(raw, rest))
+}
+
 func matchPastedText(raw, text, placeholder string) PasteState {
 	box := squash(raw)
 	if box == "" {

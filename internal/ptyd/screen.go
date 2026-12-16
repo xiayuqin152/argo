@@ -193,11 +193,18 @@ func evictScreenEmulators(victims []*terminalScreen) {
 	}
 }
 
-// KeyboardState belongs to one daemon. A zero PID denotes a legacy screen;
-// the first keystroke must be detectable even when the sequence is zero.
+// KeyboardState is local to one incarnation of one PTY. An empty ID is a
+// legacy screen. Seq zero is a valid snapshot before the first keystroke.
 type KeyboardState struct {
-	PID int    `json:"pid"`
+	ID  string `json:"id"`
 	Seq uint64 `json:"seq"`
+}
+
+func (t *terminal) keyboardLocked() KeyboardState {
+	if t.keyboard.ID == "" {
+		t.keyboard.ID = randomInstanceID()
+	}
+	return t.keyboard
 }
 
 // Screen is what a terminal shows now, rebuilt from its buffered output: the
@@ -824,7 +831,7 @@ func (t *terminal) screen() (result Screen) {
 	}()
 
 	t.mu.Lock()
-	// Keys can precede their echo, even on an exact screen cache hit.
+	// Input can change without an echo. Never cache it with the pixels.
 	keys := t.keyboardLocked()
 	defer func() { result.Keyboard = keys }()
 	start := t.replay.Start()

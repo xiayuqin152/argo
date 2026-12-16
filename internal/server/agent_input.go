@@ -12,7 +12,7 @@ import (
 // from a definite refusal so queue callers never replay the original text.
 var errAgentInputUnknown = errors.New("Agent 输入投递结果未知")
 
-var errKeyboardChanged = errHeld{"终端收到了新输入，没有按回车：请核对输入框后再试"}
+var errKeyboardChanged = errHeld{"终端输入已变化，没有按回车；请在终端核对输入框"}
 
 // Only classify an actual input exchange. Hello can fail with the same
 // errors before any input was attempted.
@@ -32,6 +32,9 @@ func (s *Server) writeOriginChecked(ctx context.Context, id string, data []byte,
 }
 
 func originInputResult(data []byte, started bool, err error) error {
+	if errors.Is(err, ptyd.ErrKeyboardChanged) {
+		return markNotSent(errKeyboardChanged)
+	}
 	if !started {
 		return markNotSent(err)
 	}

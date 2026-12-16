@@ -567,13 +567,16 @@ const noHookDraftWait = time.Second
 // without hooks in terminal id ("" once draft shows in its input box). A
 // dialog on screen refuses at once; a draft that does not show within
 // noHookDraftWait refuses too.
-func (s *Server) noHookEnterWait(ctx context.Context, kind, name, id, draft string) string {
+func (s *Server) noHookEnterWait(ctx context.Context, kind, name, id, draft string, keys ptyd.KeyboardState) string {
 	refused := fmt.Sprintf("已粘贴到 %s，但它的输入框不在了（可能弹出了审批框），没有按回车", name)
 	deadline := time.Now().Add(noHookDraftWait)
 	for {
 		screen, err := s.screenContext(ctx, id)
 		if err != nil || providers.ComposerBlocked(kind, screen.Lines) {
 			return refused
+		}
+		if screen.Keyboard != keys {
+			return errKeyboardChanged.msg
 		}
 		if providers.ComposerOpen(kind, screen.Lines, screen.CursorY, draft) {
 			return ""
