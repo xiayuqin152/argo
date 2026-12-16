@@ -72,6 +72,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("Cache-Control", "private, no-store")
+ w.Header().Set("X-Loom-File-Stamp", previewStamp(st))
 	// Pin the length so a growing file cannot bypass the limit. A replacement
 	// can share the same HTTP date, so don't validate cached bytes or ranges
 	// with the file's modification time.

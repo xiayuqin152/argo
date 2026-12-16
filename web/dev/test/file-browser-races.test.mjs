@@ -332,6 +332,23 @@ test('text probes belong to their load: replacement and AbortError never start f
   assert.equal(second.signal.aborted, true);
 });
 
+test('an equal-size preview replacement changes both workspace and terminal stamps', async () => {
+  const f = await fixture({ realPanes: true }), p = openTextProbe(f);
+  await finishTextProbe(f);
+  stats(f)[0].resolve({ mtime: 1, size: 11, stamp: 'first' }); await flush();
+  assert.equal(p.stamp, 'first');
+  const changed = p.probe();
+  stats(f).at(-1).resolve({ mtime: 1, size: 11, stamp: 'second' });
+  assert.equal(await changed, 'second');
+  const temp = p.probe();
+  stats(f).at(-1).reject(Object.assign(new Error('temporary file'), { status: 403 })); await flush();
+  downloads(f).at(-1).resolve({ ok: true, status: 206, headers: new Headers({
+    'x-loom-file-stamp': 'second', 'content-range': 'bytes 0-0/11', 'content-length': '1',
+  }) });
+  assert.equal(await temp, 'second');
+  p.dispose();
+});
+
 test('an active stat fallback and its HEAD share the load signal', async () => {
   const f = await fixture({ realPanes: true }), p = openTextProbe(f);
   await finishTextProbe(f);
