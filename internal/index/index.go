@@ -61,6 +61,14 @@ type entry struct {
 	kind      Kind
 }
 
+type readState byte
+
+const (
+	readComplete readState = iota // includes binary files and files without symbols
+	readTooLarge
+	readFailed // keep the previous symbols, retry when this path is next examined
+)
+
 // fileData is the immutable per-file record. A snapshot shares fileData
 // values with the next snapshot; updates replace whole records.
 type fileData struct {
@@ -68,9 +76,17 @@ type fileData struct {
 	lang     Lang
 	mtime    int64 // UnixNano
 	size     int64
+	read     readState
 	blob     string // verified Git blob oid of the extracted content; empty for dirty/untracked files
 	syms     []entry
 	symBytes uint64 // precomputed symbol estimate for O(Roots) Manager.Stats
+}
+
+func (f *fileData) reusable(limit int64, blob string) bool {
+	if f.size > limit {
+		return f.read == readTooLarge
+	}
+	return f.read == readComplete && (blob == "" || f.blob == blob)
 }
 
 // nameRef is a pointer-free index entry (16 bytes, zero GC pointer scanning)
@@ -867,11 +883,12 @@ func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncRe
 		return syncResult{path: j.path, changed: j.old != nil}
 	}
 	mtime, size := info.ModTime().UnixNano(), info.Size()
-	if j.old != nil && j.old.mtime == mtime && j.old.size == size && (j.blob == "" || j.old.blob == j.blob) {
+	if j.old != nil && j.old.mtime == mtime && j.old.size == size && j.old.reusable(x.cfg.maxFileSize, j.blob) {
 		return syncResult{path: j.path, fd: j.old}
 	}
 	fd := &fileData{path: j.path, lang: lang, mtime: mtime, size: size}
 	if size > x.cfg.maxFileSize {
+		fd.read = readTooLarge
 		return syncResult{path: j.path, fd: fd, changed: true}
 	}
 	var bufPtr *[]byte
@@ -879,11 +896,24 @@ func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncRe
 		bufPtr = &sc.readBuf
 	}
 	content, info2, ok, err := readSourceInto(abs, x.cfg.maxFileSize, bufPtr)
-	if err != nil && errors.Is(err, fs.ErrNotExist) {
-		return syncResult{path: j.path, changed: j.old != nil}
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return syncResult{path: j.path, changed: j.old != nil}
+		}
+		if j.old == nil || j.old.read == readFailed {
+			return syncResult{path: j.path, fd: j.old}
+		}
+		// A changed Git blob can be the only sign of an edit, and a
+		// subsequent path-only update won't have the blob to compare.
+		*fd = *j.old
+		fd.read = readFailed
+		return syncResult{path: j.path, fd: fd, changed: true}
 	}
 	if info2 != nil {
 		fd.mtime, fd.size = info2.ModTime().UnixNano(), info2.Size()
+		if fd.size > x.cfg.maxFileSize {
+			fd.read = readTooLarge
+		}
 	}
 	if ok {
 		var h1, h256 hash.Hash
@@ -911,8 +941,7 @@ func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncRe
 			fd.symBytes = sumSymbolBytes(fd.syms)
 		}
 	}
-	// Skipped files (too large, binary, unreadable) are kept with no symbols
-	// so they are not read again until they change.
+	// Deliberate skips (too large or binary) are cacheable.
 	return syncResult{path: j.path, fd: fd, changed: true}
 }
 

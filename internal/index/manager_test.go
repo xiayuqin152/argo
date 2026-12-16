@@ -785,10 +785,104 @@ func TestPersistence(t *testing.T) {
 	}
 }
 
+func TestReadFailureKeepsSymbolsAndRetries(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	git(t, root, "init", "-q")
+	writeFiles(t, root, map[string]string{"edited.go": "package p\nfunc Old() {}\n"})
+	git(t, root, "add", "edited.go")
+	m := newTestManager(t, "")
+	build(t, m, root)
+
+	// Only the staged blob reveals this edit. A later Update won't have it.
+	path := filepath.Join(root, "edited.go")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, root, map[string]string{
+		"edited.go": "package p\nfunc New() {}\n",
+		"new.go":    "package p\nfunc Added() {}\n",
+		"other.go":  "package p\nfunc Other() {}\n",
+	})
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "add", "edited.go")
+	blocked := []string{path, filepath.Join(root, "new.go")}
+	for _, path := range blocked {
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.ReadFile(path); err == nil {
+			t.Skip("process can read mode 000 files")
+		} else if !errors.Is(err, os.ErrPermission) {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Refresh(root); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+	if got := names(m, root); !slices.Equal(got, []string{"Old", "Other"}) {
+		t.Errorf("symbols during read failure: %v", got)
+	}
+
+	// Restore access without changing size or mtime. Only the notified
+	// path should be retried until the next full listing.
+	for _, path := range blocked {
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updateAndWait(t, m, root, "edited.go")
+	if got := names(m, root); !slices.Equal(got, []string{"New", "Other"}) {
+		t.Errorf("symbols after targeted update: %v", got)
+	}
+	if err := m.Release(root); err != nil {
+		t.Fatal(err)
+	}
+	build(t, m, root)
+	if got := names(m, root); !slices.Equal(got, []string{"Added", "New", "Other"}) {
+		t.Errorf("symbols after reopening cache: %v", got)
+	}
+}
+
+func TestMaxFileSizeCache(t *testing.T) {
+	root := t.TempDir()
+	const src = "package p\nfunc AtLimit() {}\n"
+	const size = int64(len(src))
+	writeFiles(t, root, map[string]string{"a.go": src, "b.go": "package p\nfunc B() {}\n"})
+	for _, limits := range [][2]int64{{size, size - 1}, {size - 1, size}} {
+		cache := t.TempDir()
+		m := newTestManagerWithOptions(t, Options{CacheDir: cache, MaxFileSize: limits[0]})
+		build(t, m, root)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		limit := limits[1]
+		m = newTestManagerWithOptions(t, Options{CacheDir: cache, MaxFileSize: limit})
+		// Queries can see the loaded snapshot before the first sync.
+		x := newRootIndex(root, m.cfg)
+		if ok, err := x.load(); err != nil || !ok || x.status().Symbols != 1 {
+			t.Errorf("cache at limit %d: loaded=%v err=%v status=%+v", limit, ok, err, x.status())
+		}
+		build(t, m, root)
+		if got := names(m, root); !has(got, "B") || has(got, "AtLimit") != (limit == size) {
+			t.Errorf("limit %d: symbols %v", limit, got)
+		}
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestStoreRoundTripAndValidation(t *testing.T) {
+	const limit = 1 << 20
 	files := []*fileData{
 		{path: "a.go", lang: LangGo, mtime: 123, size: 45, syms: toEntries([]Symbol{{Name: "Run", Kind: KindMethod, Container: "Node", Line: 3, Column: 7}, {Name: "Node", Kind: KindStruct, Line: 1, Column: 6}})},
-		{path: "big.go", lang: LangGo, mtime: -1, size: 2 << 20},
+		{path: "big.go", lang: LangGo, mtime: -1, size: 2 << 20, read: readTooLarge},
+		{path: "empty.go", lang: LangGo, mtime: 123, size: 10},
 	}
 	dir := directoryID{dev: 1, ino: 2}
 	var buf bytes.Buffer
@@ -796,34 +890,34 @@ func TestStoreRoundTripAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := buf.Bytes()
-	got, err := decodeIndex("/r", dir, data)
+	got, err := decodeIndex("/r", dir, limit, data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || len(got["a.go"].syms) != 2 || got["big.go"].size != 2<<20 || got["a.go"].mtime != 123 {
+	if len(got) != 3 || len(got["a.go"].syms) != 2 || got["big.go"].size != 2<<20 || got["a.go"].mtime != 123 {
 		t.Fatalf("round trip: %+v", got)
 	}
 	e := got["a.go"].syms[0]
 	if e.name != "Run" || e.container != "Node" || e.kind != KindMethod || e.line != 3 || e.col != 7 || e.mask != charMask("run") {
 		t.Fatalf("entry: %+v", e)
 	}
-	if _, err := decodeIndex("/other", dir, data); !errors.Is(err, errIncompatible) {
+	if _, err := decodeIndex("/other", dir, limit, data); !errors.Is(err, errIncompatible) {
 		t.Error("root mismatch accepted")
 	}
 	bad := bytes.Clone(data)
 	bad[len(storeMagic)] = formatVersion + 1
 	binary.LittleEndian.PutUint32(bad[len(bad)-4:], crc32.ChecksumIEEE(bad[:len(bad)-4]))
-	if _, err := decodeIndex("/r", dir, bad); !errors.Is(err, errIncompatible) {
+	if _, err := decodeIndex("/r", dir, limit, bad); !errors.Is(err, errIncompatible) {
 		t.Error("version mismatch accepted")
 	}
 	for _, cut := range []int{0, 5, len(data) / 2, len(data) - 1} {
-		if _, err := decodeIndex("/r", dir, data[:cut]); !errors.Is(err, errIncompatible) {
+		if _, err := decodeIndex("/r", dir, limit, data[:cut]); !errors.Is(err, errIncompatible) {
 			t.Errorf("truncated at %d accepted", cut)
 		}
 	}
 	flip := bytes.Clone(data)
 	flip[len(flip)/2] ^= 0xff
-	if _, err := decodeIndex("/r", dir, flip); !errors.Is(err, errIncompatible) {
+	if _, err := decodeIndex("/r", dir, limit, flip); !errors.Is(err, errIncompatible) {
 		t.Error("bit flip accepted")
 	}
 }
@@ -2101,7 +2195,7 @@ func TestCloseConcurrentDirtyRoots(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		decoded, err := decodeIndex(r, dir, data)
+		decoded, err := decodeIndex(r, dir, m.cfg.maxFileSize, data)
 		if err != nil {
 			t.Fatalf("root %d decodeIndex: %v", i, err)
 		}
