@@ -405,9 +405,13 @@ const askEditor = () => { editorAskedAt = Date.now(); };
 let stolenAt = 0;
 function reclaimFocus(prev = lastFocus, prevTarget = lastFocusTarget) {
   const a = document.activeElement;
-  if (a?.tagName !== 'IFRAME' || !codeEl.contains(a) || pointerInCode || Date.now() - lastTab < 800) return;
+  if (a?.tagName !== 'IFRAME' || !codeEl.contains(a)) return;
+  // A menu or modal owns the keyboard until dismissal, including when it
+  // opens without a pointer event and a delayed editor load takes focus.
+  const inOverlay = (menuOpen() || dialogOpen()) && overlaysEl.contains(prev);
+  if (!inOverlay && (pointerInCode || Date.now() - lastTab < 800)) return;
   stolenAt = Date.now();
-  if (!editorMustGiveBack({ now: stolenAt, inputAt, askedAt: editorAskedAt })) return;
+  if (!inOverlay && !editorMustGiveBack({ now: stolenAt, inputAt, askedAt: editorAskedAt })) return;
   // A live render may have replaced the node that held the focus with a
   // fresh copy of the same row/tab/item. Compare the logical target, not the
   // old node, so the keystrokes still have somewhere to go.
