@@ -827,7 +827,7 @@ func drainTasksLocked(ctx context.Context, tasks []TaskMeta) (*TaskMeta, time.Ti
 			return nil, time.Time{}, err
 		}
 		if t.StopRequested || automaticAncestorCancelled(t, byID) {
-			if _, err := updateTaskContext(ctx, t.ID, func(cur *TaskMeta) bool {
+			updated, err := updateTaskContext(ctx, t.ID, func(cur *TaskMeta) bool {
 				if cur.Ended() {
 					return false
 				}
@@ -836,9 +836,11 @@ func drainTasksLocked(ctx context.Context, tasks []TaskMeta) (*TaskMeta, time.Ti
 				cur.Status, cur.Finished, cur.PID, cur.RunnerPID = TaskCancelled, &finished, 0, 0
 				cur.QueueReason, cur.QueueMessage = "", ""
 				return true
-			}); err != nil {
+			})
+			if err != nil {
 				return nil, time.Time{}, err
 			}
+			byID[updated.ID] = updated
 			continue
 		}
 		// Dependencies gate a queued task. A terminal prerequisite that is not

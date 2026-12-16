@@ -99,6 +99,25 @@ func TestListTasksAfterDrainDependencyOrder(t *testing.T) {
 	}
 }
 
+func TestTaskWaitForCancelledPrerequisite(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	writeTaskFixture(t, TaskMeta{ID: "parent", Status: TaskQueued, StopRequested: true}, "")
+	writeTaskFixture(t, TaskMeta{ID: "child", Status: TaskQueued, After: []string{"parent"}, Created: time.Now()}, "")
+	// Observe the waiter's own drain, without a second pass by a queue waker.
+	lock, ok, err := tryQueueFile(".drain.lock")
+	if err != nil || !ok {
+		t.Fatalf("drain lock: %v %v", ok, err)
+	}
+	defer lock.Close()
+	rows, err := WaitTaskResults([]string{"parent", "child"}, time.Second)
+	if err != nil || len(rows) != 2 || rows[0].Outcome != OutcomeCancelled || rows[1].Outcome != OutcomeBlocked {
+		t.Fatalf("wait after queued cancellation: %v, parent=%s child=%s", err, mustRead(t, "parent").Outcome, mustRead(t, "child").Outcome)
+	}
+}
+
 func TestListTasksAfterDrainRejectsIncompleteQueue(t *testing.T) {
 	if isolate(t) {
 		return
@@ -539,7 +558,13 @@ func TestQueueDispatchAndRetryPreserveTaskLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta := TaskMeta{ID: "resume-retry", Engine: "claude", Resume: true, SessionID: "native-session", Autonomy: AutonomyReadonly}
+	meta.Report = successfulReport()
+	meta.Crosscheck = []VerifiedCrosscheck{{Cmd: meta.Report.Verified[0].Cmd, Found: CrossOK}}
+	meta.EmptySearches = 1
 	if !planTaskRetry(&meta) || meta.SessionID != "native-session" || !meta.Resume || meta.Autonomy != AutonomyReadonly {
 		t.Fatalf("retry lost continuation: %+v", meta)
+	}
+	if meta.Report != nil || len(meta.Crosscheck) != 0 || meta.EmptySearches != 0 {
+		t.Fatalf("retry retained archived results: crosscheck=%v empty_searches=%d", meta.Crosscheck, meta.EmptySearches)
 	}
 }

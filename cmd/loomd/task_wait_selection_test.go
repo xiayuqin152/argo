@@ -136,6 +136,25 @@ func TestTaskWaitNamedTeamWithBusyQueue(t *testing.T) {
 	}
 }
 
+func TestTaskWaitReportsNewlyBlockedDependency(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	summaryTestEnv(t)
+	partial := summaryTestMeta("partial")
+	partial.Report.Status = "partial"
+	writeTeamTask(t, partial)
+	writeTeamTask(t, providers.TaskMeta{ID: "dependent", ProtocolVersion: 1, Status: providers.TaskQueued, After: []string{partial.ID}})
+	out, err := capture(t, func() error {
+		return taskWait([]string{partial.ID, "dependent", "--summary", "--timeout", "1s"})
+	})
+	var rows []taskSummary
+	if control.ExitCode(err) != 3 || json.Unmarshal([]byte(out), &rows) != nil || len(rows) != 2 ||
+		rows[0].Outcome != providers.OutcomePartial || rows[1].Outcome != providers.OutcomeBlocked || rows[1].BlockedReason == "" {
+		t.Fatalf("blocked dependency must outrank partial: exit=%d, %s", control.ExitCode(err), out)
+	}
+}
+
 func TestTaskWaitActiveTeamSelectionAndReadOnly(t *testing.T) {
 	if isolate(t) {
 		return

@@ -37,6 +37,38 @@ func TestTaskWaitAndEventsRejectAMissingTask(t *testing.T) {
 	}
 }
 
+func TestTaskResultRequiresTaskRecord(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	summaryTestEnv(t)
+	const id = "worker"
+	check := func(label string, code int, want string) {
+		t.Helper()
+		out, err := capture(t, func() error { return taskCommand([]string{"result", id}) })
+		if control.ExitCode(err) != code || out != want {
+			t.Errorf("%s: exit=%d output=%q err=%v", label, control.ExitCode(err), out, err)
+		}
+	}
+	check("missing task", control.CodeUsage, "")
+	writeTeamTask(t, providers.TaskMeta{ID: id, Status: providers.TaskStarting})
+	check("no output yet", 0, "")
+	path, _ := providers.TaskFile(id, "output.md")
+	if err := os.WriteFile(path, []byte("answer"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("output so far", 0, "answer\n")
+	meta, _ := providers.TaskFile(id, "meta.json")
+	if err := os.WriteFile(meta, []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("unreadable task", control.CodeFailed, "")
+	if err := os.Remove(meta); err != nil {
+		t.Fatal(err)
+	}
+	check("orphaned output", control.CodeUsage, "")
+}
+
 func TestTaskWaitActiveSelectedTaskRemoved(t *testing.T) {
 	if isolate(t) {
 		return
