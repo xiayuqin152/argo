@@ -133,23 +133,6 @@ func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem
 	return h.nativeDeliverMode(context.Background(), run, q, t, it, false)
 }
 
-// deliverAsyncChat gives the CLI sole ownership of delivery timing for this
-// scoped Chat exception. It never steers or writes the PTY: unsupported native
-// queueing leaves the item in Argo's queue under the original waiting holds.
-// q is locked. nativeChanged tells Deliver to publish a retained handoff.
-func (h *queueHub) deliverAsyncChat(ctx context.Context, run string, q *runQueue, t target, it queueItem) (res DeliverResult, nativeChanged bool, err error) {
-	handled, changed, err := h.nativeDeliverMode(ctx, run, q, t, it, true)
-	if err != nil {
-		return DeliverResult{}, changed, err
-	}
-	if handled {
-		item := cloneQueueItem(q.doc.Items[indexOf(q.doc.Items, it.ID)])
-		return DeliverResult{Item: &item, Queue: h.viewContext(ctx, run, q, t)}, true, nil
-	}
-	res, err = h.enqueue(ctx, run, q, t, it, "")
-	return res, changed, err
-}
-
 func (h *queueHub) nativeDeliverMode(ctx context.Context, run string, q *runQueue, t target, it queueItem, asyncChat bool) (bool, bool, error) {
 	if it.Native != nil {
 		return true, false, markNotSent(errHeld{nativeReadOnly})
@@ -225,6 +208,9 @@ func (h *queueHub) nativeDeliverMode(ctx context.Context, run string, q *runQueu
 		input: queueInputAt(m.LaunchID, rollout, it.Text),
 	}
 	prepared.DeliveryUnknown = nativePreparingNote
+	if in := prepared.Native.input; in != nil {
+		q.compactInputs(t, pastedMark{Engine: t.engine, Path: in.Path, File: in.File, Offset: in.Offset})
+	}
 	i := indexOf(q.doc.Items, it.ID)
 	if i < 0 {
 		q.makeRoomFromNativeAccepted(queueMaxItems - len(q.later) - 1)
@@ -263,7 +249,12 @@ func (h *queueHub) nativeDeliverMode(ctx context.Context, run string, q *runQueu
 		if current.LaunchID != m.LaunchID {
 			return errQueueLaunchChanged
 		}
-		input = q.submissionInput(it.ID, queueInputAt(m.LaunchID, rollout, it.Text))
+		if mark := t.interruptOrigin; mark != nil {
+			if err := h.checkPTYOrigin(q, t, it, mark, false); err != nil {
+				return err
+			}
+		}
+		input = queueInputAt(m.LaunchID, rollout, it.Text)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -303,17 +294,13 @@ func (h *queueHub) nativeDeliverMode(ctx context.Context, run string, q *runQueu
 	beforeAccept.Items = slices.Clone(beforeAccept.Items)
 	beforeAcceptHidden := slices.Clone(q.hidden)
 	accepted := prepared
-	accepted.Native = &nativeHandoff{State: nativeAccepted, Note: nativeAcceptedNote, home: prepared.Native.home, terminal: prepared.Native.terminal}
-	if input != nil {
-		boundary := *input
-		boundary.Previous = nil
-		accepted.Native.input = &boundary
-	}
+	accepted.Native = &nativeHandoff{State: nativeAccepted, Note: nativeAcceptedNote, home: prepared.Native.home, terminal: prepared.Native.terminal, input: input}
 	accepted.DeliveryUnknown = ""
 	q.doc.Items[i] = accepted
 	q.pruneNativeAccepted(nativeAcceptedMax, it.ID)
 	q.doc.Native = nil
-	q.submitted(submittedAt, input)
+	q.submitted(submittedAt, q.submissionInput(it.ID, input))
+	q.releaseHold(t, false)
 	if err := q.save(run); err != nil {
 		// The pre-call unknown is durable. Keep the same conservative state
 		// in memory, so an unrelated later save cannot promote a failed ACK.

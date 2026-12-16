@@ -142,6 +142,153 @@ func TestPastedReceiptIgnoresEarlierNativeHandoff(t *testing.T) {
 	}
 }
 
+// The last poll and terminal close can fall between the two records of a
+// prompt. Only a new submission can consume the draft left without Enter.
+func TestQueueDraftAcrossResume(t *testing.T) {
+	response, prompt, _ := strings.Cut(queuePromptRecords("same", "old", time.Time{}), "\n")
+	response += "\n"
+	old := queueTurnRecord("task_started", "old")
+	image := strings.Replace(prompt, `"content":[`, `"content":[{"type":"image"},`, 1)
+	file := []string{"one.png"}
+	manual := queueTurnRecord("task_started", "manual")
+	echo := queuePromptRecords("same", "manual", time.Time{})
+	for _, tc := range []struct {
+		name, before, poll, close string
+		prior                     []queueItem
+		images                    []string
+		sent                      bool
+	}{
+		{"first-rollout", "", "{}\n", response, nil, nil, true},
+		{"split-keyboard", old + response, prompt, "", nil, nil, false},
+		{"same-pty", "", old + response + prompt, manual + echo, []queueItem{{Text: "same"}}, nil, true},
+		{"image-first", "", old + image + response, manual + echo, []queueItem{{Text: "same", Images: file}}, nil, true},
+		{"legacy-caption", "", old + image, manual + echo, []queueItem{{Text: "same", Images: file}}, nil, true},
+		{"caption-first", "", old + response + image, "", []queueItem{{Text: "same", Images: file}}, file, false},
+		{"image-only", "", old + strings.Replace(image, `"text":"same"`, `"text":""`, 1), "", []queueItem{{Images: file}}, file, false},
+		{"late-first", "", old + response + prompt + manual + echo, "", []queueItem{{Text: "same"}, {Text: "same"}}, nil, false},
+		{"manual-between-polls", "", manual, echo, nil, nil, true},
+		{"no-echo", "", "", "", nil, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m, terms, writes := queueScopeFixture(t)
+			s.ctx = t.Context()
+			opt := DeliverOptions{User: true, Submit: true, When: "now"}
+			for _, it := range tc.prior {
+				opt.Images = it.Images
+				if r, err := s.Deliver(m.ID, it.Text, opt); err != nil || !r.Delivered {
+					t.Fatalf("earlier Enter: %+v err=%v", r, err)
+				}
+			}
+			if tc.name == "legacy-caption" {
+				// The previous queue format recorded only the last caption.
+				q := loadSavedQueue(t, m.ID)
+				q.doc.inputs = nil
+				q.doc.SubmittedInput.File, q.doc.SubmittedInput.Image = transcriptID{}, false
+				if err := q.save(m.ID); err != nil {
+					t.Fatal(err)
+				}
+				reloadQueueHub(t, s)
+			}
+			if tc.name == "first-rollout" {
+				if err := os.Truncate(m.Transcript, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			appendQueueTranscript(t, m.Transcript, tc.before)
+			send := queueWriteAgentInput
+			queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
+				if string(data) == "\r" {
+					return markNotSent(ptyd.ErrUnavailable)
+				}
+				return send(s, ctx, info, data, user, check)
+			}
+			opt.ID, opt.Images = "draft", tc.images
+			text := "same"
+			if tc.name == "image-only" {
+				text = ""
+			}
+			r, err := s.Deliver(m.ID, text, opt)
+			queueWriteAgentInput = send
+			if err != nil || !r.Pasted || r.Delivered {
+				t.Fatalf("paste: %+v err=%v", r, err)
+			}
+			written := len(writes)
+			reloadQueueHub(t, s)
+			appendQueueTranscript(t, m.Transcript, tc.poll)
+			if n, err := s.queue.deliverReady(m.ID, terms); err != nil || n != 0 || loadSavedQueue(t, m.ID).pastedHead() == nil {
+				t.Fatalf("stale echo consumed draft: n=%d err=%v", n, err)
+			}
+			appendQueueTranscript(t, m.Transcript, tc.close)
+			next := m
+			next.ID, next.LaunchID, next.Resume = store.NewID(), store.NewID(), true
+			if err := store.Create(next); err != nil {
+				t.Fatal(err)
+			}
+			reloadQueueHub(t, s)
+			n, err := s.queue.adopt(next.ID, []string{m.ID})
+			src, dst := loadSavedQueue(t, m.ID).doc, loadSavedQueue(t, next.ID).doc
+			if err != nil || len(src.Items) != 0 || slices.Contains(src.Sent, "draft") != tc.sent || (n == 0) != tc.sent || n != len(dst.Items) {
+				t.Fatalf("wrong close receipt: moved=%d sent=%v err=%v", n, src.Sent, err)
+			}
+			if !tc.sent {
+				it := dst.Items[0]
+				if it.ID != "draft" || it.Text != text || !slices.Equal(it.Images, tc.images) || it.DeliveryUnknown == "" || it.Pasted != nil {
+					t.Fatalf("unconfirmed draft lost or retryable: %+v", it)
+				}
+			}
+			reloadQueueHub(t, s)
+			info := terms[m.ID]
+			info.Agent, _ = json.Marshal(agentMeta{Run: next.ID, Engine: "codex", Launch: next.LaunchID})
+			terms[next.ID] = info
+			if n, err := s.queue.deliverReady(next.ID, terms); err != nil || n != 0 || len(writes) != written {
+				t.Fatalf("replayed draft: n=%d writes=%d err=%v", n, len(writes)-written, err)
+			}
+		})
+	}
+}
+
+func TestQueueClaudePriorInputCannotClaimManualPrompt(t *testing.T) {
+	path := t.TempDir() + "/transcript.jsonl"
+	write(t, path, "{}\n")
+	in := queueInputAt("launch", path, "unfinished")
+	mark := pastedMark{Engine: "claude", Path: path, Offset: in.Offset}
+	appendQueueTranscript(t, path, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"manual\"}}\n")
+	seen, edited, _, err := mark.scanPrompt("manual", []queueInput{*in})
+	if !seen || edited || err != nil {
+		t.Fatalf("earlier input claimed the manual prompt: seen=%v edited=%v err=%v", seen, edited, err)
+	}
+}
+
+func TestQueuePendingEchoAcrossSentWindow(t *testing.T) {
+	s, m, _, writes := queueScopeFixture(t)
+	send := func(text string) {
+		t.Helper()
+		if r, err := s.Deliver(m.ID, text, DeliverOptions{Submit: true, When: "now", User: true}); err != nil || !r.Delivered || len(writes) != 2 {
+			t.Fatalf("send %s: delivered=%v writes=%d err=%v", text, r.Delivered, len(writes), err)
+		}
+		<-writes
+		<-writes
+	}
+	send("delayed")
+	for i := range sentKeep {
+		// The echo lags the writer by one more submission.
+		if i > 1 {
+			appendQueueTranscript(t, m.Transcript, queuePromptRecords("same", fmt.Sprint(i), time.Time{}))
+		}
+		send("same")
+	}
+	send("delayed")
+	doc := loadSavedQueue(t, m.ID).doc
+	if len(doc.inputs) > 4 || len(doc.SubmittedInput.Previous) != 1 {
+		t.Fatalf("continuous delivery kept %d boundaries, %d delayed", len(doc.inputs), len(doc.SubmittedInput.Previous))
+	}
+	end := func(turn string) string {
+		return queuePromptRecords("delayed", turn, time.Time{}) + queueTurnRecord("task_complete", turn)
+	}
+	checkSubmitEnded(t, m.Transcript, doc.SubmittedInput, end("old"), false, "expired echo freed the queue")
+	checkSubmitEnded(t, m.Transcript, doc.SubmittedInput, end("mine"), true, "lost new completion")
+}
+
 func TestQueueKeepsMessageWhenTerminalLaunchIsStale(t *testing.T) {
 	s, m, info := openingQueueFixture(t)
 	current := info.Agent
@@ -221,25 +368,40 @@ func TestQueueSeesCompletionBeforeNativeAck(t *testing.T) {
 
 func TestQueueSubmitMatchesOwnTurnWithoutPreciseTimestamps(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		at   time.Time
+		name  string
+		at    time.Time
+		image bool
 	}{
-		{"timestamp-missing", time.Time{}},
-		{"same-second", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{"timestamp-missing", time.Time{}, false},
+		{"same-second", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), false},
+		{"image-before-caption", time.Time{}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, m, _ := openingQueueFixture(t)
+			s, m, _, _ := queueScopeFixture(t)
+			s.ctx = t.Context()
 			const text = "first queued turn"
-			in := queueInputOf(m, text, nil)
-			if in == nil {
-				t.Fatal("missing transcript cursor")
+			for i := range 2 {
+				opt := DeliverOptions{User: true, Submit: true, When: "now"}
+				if i == 0 && tc.image {
+					opt.Images = []string{"one.png"}
+				}
+				res, err := s.Deliver(m.ID, text, opt)
+				if err != nil || !res.Delivered {
+					t.Fatalf("submit: %+v, %v", res, err)
+				}
+				reloadQueueHub(t, s)
 			}
-			in.Previous = []int64{in.Offset}
+			in := loadSavedQueue(t, m.ID).doc.SubmittedInput
 			record := func(kind, turn string) string {
 				return queueTurnRecordAt(kind, turn, tc.at)
 			}
 			prompt := func(turn string) string {
-				return record("task_started", turn) + queuePromptRecords(text, turn, tc.at)
+				lines := queuePromptRecords(text, turn, tc.at)
+				if turn == "previous" && tc.image {
+					response, item, _ := strings.Cut(lines, "\n")
+					lines = strings.Replace(item, `"content":[`, `"content":[{"type":"image"},`, 1) + response + "\n"
+				}
+				return record("task_started", turn) + lines
 			}
 			previousEnd := record("task_complete", "previous")
 			checkSubmitEnded(t, m.Transcript, in, prompt("previous")+previousEnd, false, "the earlier write of the same text released the next message")
@@ -493,8 +655,25 @@ func TestCodexSameTextNativeRetry(t *testing.T) {
 	if in == nil || len(in.Previous) != 1 || len(q.hidden) != 1 || q.hidden[0].Item.Text != "" {
 		t.Fatal("retry changed hidden native boundary")
 	}
+	// Expiring the HTTP attempt permits a new message. It does not cancel
+	// the first native input, which can still echo after the new one.
+	q.hidden[0].Attempt.ExpiresAt = time.Now().Add(-time.Second)
+	if err := q.save(m.ID); err != nil {
+		t.Fatal(err)
+	}
+	reloadQueueHub(t, s)
+	s.attempts = newAttemptCache()
+	if id := post("original-key", false); id == first || id == next || calls != 3 {
+		t.Fatalf("expired attempt did not create a new message: %s", id)
+	}
+	latest := loadSavedQueue(t, m.ID)
+	if len(latest.hidden) != 0 {
+		t.Fatal("extended the expired attempt")
+	}
 	firstEnd := queueTurnRecord("task_complete", "first")
 	checkSubmitEnded(t, m.Transcript, in, queuePromptRecords("same", "first", time.Time{})+firstEnd, false, "earlier attempt released current submit")
 	checkSubmitEnded(t, m.Transcript, in, queuePromptRecords("same", "second", time.Time{})+firstEnd, false, "unrelated end released current submit")
 	checkSubmitEnded(t, m.Transcript, in, queueTurnRecord("task_complete", "second"), true, "current attempt stayed held")
+	checkSubmitEnded(t, m.Transcript, latest.doc.SubmittedInput, "", false, "expired native echo released the third submit")
+	checkSubmitEnded(t, m.Transcript, latest.doc.SubmittedInput, queuePromptRecords("same", "third", time.Time{})+queueTurnRecord("task_complete", "third"), true, "third submit stayed held")
 }

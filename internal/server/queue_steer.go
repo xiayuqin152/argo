@@ -87,7 +87,7 @@ func steerHold(run string, q *runQueue, t target, now time.Time) string {
 	case q.starting:
 		return startingHold
 	case t.engine == "codex" && !dialogsVisible(run):
-		return "这个 Codex 会弹审批框（loom 看不到），插话会落在审批框上"
+		return "当前 Codex 可能弹出审批框，无法安全插话"
 	case t.view.State == state.Waiting:
 		return "Agent 在等你回答"
 	case t.view.State == state.Error:

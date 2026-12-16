@@ -473,13 +473,11 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	handedOff, locked := false, true
+	t.releaseHoldAt = q.doc.HeldAt
 	n, err := func() (int, error) {
-		if !q.doc.HeldAt.IsZero() {
-			// 「立即发送」 is the user's go-ahead after 「打断」.
-			i := indexOf(q.doc.Items, id)
-			q.releaseHold(t, id != "" && i >= 0 && q.doc.Items[i].clearsSession(t.engine))
-			if err := q.save(run); err != nil {
-				return 0, err
+		if id == "" {
+			if _, err := q.syncPastedOwner(&t); err != nil {
+				return 0, markNotSent(err)
 			}
 		}
 		n := 0
@@ -539,8 +537,8 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 				}
 				if out { // sent from the terminal meanwhile: already taken out
 					n++
-					if err := q.save(run); err != nil || id != "" {
-						return n, err
+					if id != "" {
+						return n, nil
 					}
 					continue
 				}
@@ -587,13 +585,13 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 					if errors.As(err, &noEnter) {
 						// Pasted without its Enter: used up, not sent again.
 						if err := q.completePTY(run, it, false, noEnter.msg); err != nil {
-							return n + 1, markMaybeSent(err)
+							return n, markMaybeSent(err)
 						}
 						heldErr := error(errHeld{noEnter.msg})
 						if noEnter.dialog {
 							heldErr = withCode(heldErr, "dialog_enter")
 						}
-						return n + 1, markMaybeSent(heldErr)
+						return n, markMaybeSent(heldErr)
 					}
 					var notAt errNotAtPrompt
 					if errors.As(err, &notAt) {
@@ -607,7 +605,7 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 				}
 			}
 			n++
-			if err := q.completePTYWithOffset(run, it, true, "", preOffset, hasPreOffset); err != nil {
+			if err := q.completePTYWithOffset(t, it, true, "", preOffset, hasPreOffset); err != nil {
 				return n, err
 			}
 			if id != "" {

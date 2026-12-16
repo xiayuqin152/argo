@@ -118,6 +118,7 @@ func SawPromptOrAny(engine, path string, offset int64, text string) (seen, edite
 }
 
 type claudePromptRecord struct {
+	UUID                      string `json:"uuid"`
 	Type                      string `json:"type"`
 	IsMeta                    bool   `json:"isMeta"`
 	IsCompactSummary          bool   `json:"isCompactSummary"`
@@ -130,6 +131,8 @@ type claudePromptRecord struct {
 		Kind string `json:"kind"`
 	} `json:"origin"`
 	Attachment struct {
+		SourceUUID  string `json:"source_uuid"`
+		DeliveryID  string `json:"delivery_id"`
 		Type        string `json:"type"`
 		IsMeta      bool   `json:"isMeta"`
 		Prompt      any    `json:"prompt"`
@@ -156,32 +159,46 @@ func claudeHumanSource(kind, source, turn string) bool {
 }
 
 func claudeMatchPrompt(line []byte, want string) (exact, anyUser bool) {
+	text, image, _ := claudeQueuePrompt(line)
+	return want != "" && (text == want || image && stripLeadingImageChipsPrompt(text) == want), text != "" || image
+}
+
+// ScanClaudePrompts visits human prompts and queued commands in file order.
+// Text excludes the image chips Claude adds when it records a caption.
+func ScanClaudePrompts(path string, offset int64, visit func(pos int64, id, text string, image bool) bool) (int64, error) {
+	return scanPromptLines(path, offset, claudePromptRelevant, func(line []byte, pos int64) bool {
+		text, image, id := claudeQueuePrompt(line)
+		if image {
+			text = stripLeadingImageChipsPrompt(text)
+		}
+		return (text != "" || image) && visit(pos, id, text, image)
+	})
+}
+
+func claudeQueuePrompt(line []byte) (string, bool, string) {
 	var o claudePromptRecord
 	if json.Unmarshal(line, &o) != nil || o.IsMeta || o.IsCompactSummary || o.IsSidechain || o.IsVisibleInTranscriptOnly || o.QueueTranscriptOnly {
-		return false, false
+		return "", false, ""
 	}
-	match := func(c any) (bool, bool) {
+	prompt := func(c any, id string) (string, bool, string) {
 		raw, hasImage, isHarness := promptContent(c)
-		got := raw
-		if !isHarness && raw != "" {
-			got = strings.TrimSpace(UnwrapPastedContent(raw))
+		if isHarness {
+			return "", false, ""
 		}
-		exactMatch := want != "" && !isHarness && (got == want || (hasImage && stripLeadingImageChipsPrompt(got) == want))
-		userTyped := !isHarness && (got != "" || hasImage)
-		return exactMatch, userTyped
+		return strings.TrimSpace(UnwrapPastedContent(raw)), hasImage, id
 	}
 	switch {
 	case o.Type == "attachment" && o.Attachment.Type == "queued_command":
 		a := o.Attachment
 		if !a.IsMeta && a.CommandMode == "prompt" && a.Origin.Kind == "human" {
-			return match(a.Prompt)
+			return prompt(a.Prompt, firstNonEmpty(a.SourceUUID, o.UUID, a.DeliveryID))
 		}
 	case o.Type == "user" && o.Message.Role == "user":
 		if claudeHumanSource(o.Origin.Kind, o.PromptSource, o.TurnOrigin) {
-			return match(o.Message.Content)
+			return prompt(o.Message.Content, o.UUID)
 		}
 	}
-	return false, false
+	return "", false, ""
 }
 
 func claudeTyped(line []byte, _ string) bool {

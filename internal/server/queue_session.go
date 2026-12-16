@@ -45,6 +45,26 @@ type sessionQueueDoc struct {
 	// Hidden is the sole expiring outcome collection for both transports.
 	// It is never part of the visible queue view.
 	Hidden []sessionQueueItem `json:"hidden,omitempty"`
+	Inputs []queueInput       `json:"inputs,omitempty"`
+}
+
+// A hidden HTTP receipt expires independently of its native echo. Keep
+// only the transcript boundary, resolving legacy aliases before the saved
+// home is discarded. Future alias changes cannot move the receipt.
+func (d *sessionQueueDoc) expireHidden(now time.Time) {
+	d.Hidden = slices.DeleteFunc(d.Hidden, func(row sessionQueueItem) bool {
+		if !queueHiddenExpired(row, now) {
+			return false
+		}
+		if row.NativeInput != nil {
+			in := *row.NativeInput
+			in.Path = providers.SessionDir(in.Path)
+			if in.Path != "" && codexHomeMatches(row.NativeHome, in.Path) {
+				d.Inputs = append(d.Inputs, in)
+			}
+		}
+		return true
+	})
 }
 
 // v4 keeps scheduled attempt bindings on the same sessionQueueItem shape.
@@ -109,7 +129,9 @@ func (q *runQueue) loadSession(run string) error {
 		q.doc.Items = slices.DeleteFunc(q.doc.Items, func(it queueItem) bool { return hidden[it.ID] })
 		q.later = slices.DeleteFunc(q.later, func(it queueItem) bool { return hidden[it.ID] })
 	}
-	q.hidden = pruneQueueHidden(f.Hidden, time.Now())
+	q.sessionPending = len(f.Items)+len(f.Later)+len(f.Hidden)+len(f.Inputs) > 0
+	f.expireHidden(time.Now())
+	q.hidden, q.doc.inputs = f.Hidden, f.Inputs
 	for _, row := range f.Items {
 		if hidden[row.Item.ID] {
 			continue
@@ -128,7 +150,6 @@ func (q *runQueue) loadSession(run string) error {
 		pos := min(max(0, row.Position), len(q.doc.Items))
 		q.doc.Items = slices.Insert(q.doc.Items, pos, row.Item)
 	}
-	q.sessionPending = len(f.Items)+len(f.Later)+len(f.Hidden) > 0
 	for _, row := range f.Later {
 		it := row.restoreItem()
 		if hidden[it.ID] || slices.Contains(q.doc.Sent, it.ID) {
@@ -145,7 +166,8 @@ func (q *runQueue) loadSession(run string) error {
 }
 
 func (q *runQueue) saveSession(run string, saveOrdinary func() error) error {
-	f := sessionQueueDoc{Version: sessionQueueState.Current, Hidden: pruneQueueHidden(q.hidden, time.Now())}
+	f := sessionQueueDoc{Version: sessionQueueState.Current, Hidden: slices.Clone(q.hidden), Inputs: q.doc.inputs}
+	f.expireHidden(time.Now())
 	for i, it := range q.doc.Items {
 		if isSessionItem(it) {
 			row := queueSessionItem(it)
@@ -158,7 +180,7 @@ func (q *runQueue) saveSession(run string, saveOrdinary func() error) error {
 			f.Later = append(f.Later, queueSessionItem(it))
 		}
 	}
-	hasSession := len(f.Items)+len(f.Later)+len(f.Hidden) > 0
+	hasSession := len(f.Items)+len(f.Later)+len(f.Hidden)+len(f.Inputs) > 0
 	if !hasSession && !q.sessionPending {
 		return saveOrdinary()
 	}
@@ -191,7 +213,7 @@ func (q *runQueue) saveSession(run string, saveOrdinary func() error) error {
 		return err
 	}
 	q.sessionPending = hasSession
-	q.hidden = f.Hidden
+	q.hidden, q.doc.inputs = f.Hidden, f.Inputs
 	return nil
 }
 
@@ -414,6 +436,17 @@ func (q *runQueue) load(run string) error {
 	plainLoaded := slices.Clone(q.later)
 	if err := q.loadSession(run); err != nil {
 		return err
+	}
+	// Older queues saved only the last submission. A native handoff also
+	// has its own entry in the restored history. Count that Enter just once.
+	if last := q.doc.SubmittedInput; last != nil && last.File == (transcriptID{}) && len(q.doc.inputs) == 0 {
+		if slices.Equal(q.submissionInput("", last).Previous, last.Previous) {
+			in := *last
+			in.Previous = nil
+			// Old cursors kept only the caption, even for image pastes.
+			in.Image = true
+			q.doc.inputs = []queueInput{in}
+		}
 	}
 	if q.laterErr == "" {
 		scrubbed := false

@@ -83,9 +83,11 @@ func TestQueueLegacyPTYDNoticeAndRecovery(t *testing.T) {
 			s.trust = newTrustNotices()
 			ready := make(chan struct{})
 			close(ready)
+			s.signalWatch = map[string]*signalWatch{"fixture-term": {ready: ready}}
 			now := time.Now()
 			s.agents.runs[run] = &agentRun{
 				manifest: manifest,
+				loader:   s.agents.teams.Loader(),
 				ready:    ready, loadedAt: now, viewAt: now, viewRev: "fixture",
 				snap:         model.Snapshot{Revision: "fixture", Agents: []model.Agent{{ID: "lead", Status: model.Done, StatusAt: now}}},
 				view:         teamView{Engine: "claude", Revision: "fixture"},

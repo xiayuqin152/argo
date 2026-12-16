@@ -573,8 +573,11 @@ func (s *Server) resumeWithQueueTracked(q *runQueue, t target) (int, bool, error
 	changed := false
 	var err error
 	for {
-		i := nextLive(q.doc.Items) // parked messages (BG68-01) wait for the user
+		i, hold := s.queue.nextAutomatic(q, t)
 		if i < 0 {
+			if hold != "" {
+				err = errHeld{hold}
+			}
 			break
 		}
 		it := q.doc.Items[i]
@@ -582,41 +585,36 @@ func (s *Server) resumeWithQueueTracked(q *runQueue, t target) (int, bool, error
 			err = errHeld{pastedHold}
 			break
 		}
-		if it.Native == nil && it.DeliveryUnknown == "" {
-			var handled, nChanged bool
-			handled, nChanged, err = s.queue.nativeDeliver(t.run, q, t, it)
-			if nChanged {
+		var handled, nChanged bool
+		handled, nChanged, err = s.queue.nativeDeliver(t.run, q, t, it)
+		if nChanged {
+			changed = true
+		}
+		if errors.Is(err, errWakeOrigin) {
+			// Pre-delivery session mismatch (isNotSent) was already rolled back
+			// and must keep the queued item for a later recovery; only a
+			// post-handoff mismatch discards it.
+			if !isNotSent(err) {
 				changed = true
-			}
-			if errors.Is(err, errWakeOrigin) {
-				// Pre-delivery session mismatch (isNotSent) was already rolled back
-				// and must keep the queued item for a later recovery; only a
-				// post-handoff mismatch discards it.
-				if !isNotSent(err) {
-					changed = true
-					if derr := s.queue.discardSession(t.run, q, it, err); derr != nil {
-						err = errors.Join(err, derr)
-					}
+				if derr := s.queue.discardSession(t.run, q, it, err); derr != nil {
+					err = errors.Join(err, derr)
 				}
+			}
+			break
+		}
+		if err != nil {
+			break
+		}
+		if handled {
+			i = indexOf(q.doc.Items, it.ID)
+			if i < 0 || !q.doc.Items[i].nativeAccepted() {
+				err = errHeld{q.nativeUnknownHold()}
 				break
 			}
-			if err != nil {
-				break
-			}
-			if handled {
-				i = indexOf(q.doc.Items, it.ID)
-				if i < 0 || !q.doc.Items[i].nativeAccepted() {
-					err = errHeld{q.nativeUnknownHold()}
-					break
-				}
-				// Accepted is only an input handoff. Keep the read-only row and
-				// do not add a PTY send receipt or claim a native turn finished.
-				n++
-				if it.Submit {
-					break
-				}
-				continue
-			}
+			// Accepted is only an input handoff. Keep the read-only row and
+			// do not add a PTY send receipt or claim a native turn finished.
+			n++
+			break
 		}
 		notice := q.doc.Notice
 		if err = s.queue.write(q, t, it); err != nil {
@@ -651,13 +649,11 @@ func (s *Server) resumeWithQueueTracked(q *runQueue, t target) (int, bool, error
 			}
 			var noEnter errNoEnter
 			if errors.As(err, &noEnter) {
+				// Consume the automatic resume claim once the paste reached
+				// the CLI, even though the message itself still lacks Enter.
 				changed = true
 				n++
 				err = q.completePTY(t.run, it, false, noEnter.msg)
-				if err != nil || it.Submit {
-					break
-				}
-				continue
 			}
 			break
 		}

@@ -142,22 +142,14 @@ func TestQueueCancelBeforeDelivery(t *testing.T) {
 func TestQueueCancelReacquiringPastedHead(t *testing.T) {
 	s, m, terms, writes := queueScopeFixture(t)
 	s.ctx = t.Context()
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := mustRunQueue(t, s.queue, m.ID)
 	defer s.queue.release(m.ID, q)
 	target, err := s.queue.targetOf(m.ID, terms)
 	if err != nil {
 		t.Fatal(err)
 	}
 	it := queueItem{ID: "draft", Text: "fixture", Submit: true, Pasted: pastedMarkOf(target)}
-	q.mu.Lock()
-	err = q.appendItem(m.ID, it)
-	q.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	appendQueueItem(t, q, m.ID, it)
 	appendQueueTranscript(t, m.Transcript, queuePromptRecords(it.Text, "typed", time.Time{}))
 	started, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -197,6 +189,139 @@ func TestQueueCancelReacquiringPastedHead(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("canceled scan waited to reacquire the queue")
+	}
+}
+
+func TestQueueWithdrawDuringPasteScan(t *testing.T) {
+	s, m, terms, writes := queueScopeFixture(t)
+	dest, err := s.queue.targetOf(m.ID, terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := mustRunQueue(t, s.queue, m.ID)
+	defer s.queue.release(m.ID, q)
+	appendQueueItem(t, q, m.ID, queueItem{ID: "draft", Text: "same", Submit: true, Pasted: pastedMarkOf(dest)})
+	appendQueueItem(t, q, m.ID, queueItem{ID: "tail", Text: "same", Submit: true})
+	appendQueueTranscript(t, m.Transcript, queuePromptRecords("same", "manual", time.Time{}))
+	mux := http.NewServeMux()
+	s.registerQueue(mux)
+	idle := resumeScreen
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var scanning atomic.Bool
+	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+		if scanning.CompareAndSwap(false, true) {
+			close(started)
+			<-release
+		}
+		return idle(s, id)
+	}
+	var n int
+	go func() {
+		defer close(done)
+		n, err = s.queue.deliverReady(m.ID, terms)
+	}()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatalf("did not scan draft: %v", err)
+	case <-time.After(time.Second):
+		close(release)
+		<-done
+		t.Fatal("no scan")
+	}
+	w := boundaryRequest(mux, "DELETE", "/api/agents/"+m.ID+"/queue/draft", nil, "")
+	close(release)
+	<-done
+	if w.Code != 200 {
+		t.Fatalf("withdraw: %d %s", w.Code, w.Body)
+	}
+	doc := loadSavedQueue(t, m.ID).doc
+	if err != nil || n != 0 || len(writes) != 0 || len(doc.Sent) != 0 || len(doc.Items) != 1 || doc.Items[0].ID != "tail" {
+		t.Fatalf("withdrawal sent another item: n=%d writes=%d sent=%v err=%v", n, len(writes), doc.Sent, err)
+	}
+}
+
+// Esc is the first side effect, even if the follow-up later fails.
+func TestQueueInterruptReceipt(t *testing.T) {
+	for _, stage := range []string{"accepted", "lost-esc", "refused-paste", "new-turn", "idle-before-esc", "question-before-esc"} {
+		t.Run(stage, func(t *testing.T) {
+			s, m, _, writes := queueScopeFixture(t)
+			s.ctx = t.Context()
+			(&codexAgent{e: &env{t: t}, transcript: m.Transcript}).working()
+			idle, send := resumeScreen, queueWriteAgentInput
+			stubScreen(t, ptyd.Screen{Lines: []string{"Working (esc to interrupt)"}}, nil)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			opt := DeliverOptions{ID: "follow", User: true, When: "interrupt", Submit: true}
+			observed := false
+			queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
+				if string(data) != "\x1b" {
+					if stage == "refused-paste" {
+						return markNotSent(ptyd.ErrUnavailable)
+					}
+					return send(s, ctx, info, data, user, check)
+				}
+				switch stage {
+				case "idle-before-esc":
+					resumeScreen = idle
+				case "question-before-esc":
+					(&codexAgent{e: &env{t: t}, transcript: m.Transcript}).askSync()
+				}
+				if err := send(s, ctx, info, data, user, check); err != nil {
+					return err
+				}
+				if q := loadSavedQueue(t, m.ID); len(q.doc.Items) != 1 || q.doc.Items[0].DeliveryUnknown == "" {
+					t.Error("Esc reached the terminal before a claim")
+				}
+				cancel()
+				if stage == "lost-esc" {
+					return errAgentInputUnknown
+				}
+				resumeScreen = idle
+				appendQueueTranscript(t, m.Transcript, queueTurnRecord("turn_aborted", "t1"))
+				if stage == "accepted" {
+					// Esc landed. A retry during the unlocked wait must see the
+					// in-flight claim and leave the follow-up to the first writer.
+					resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+						resumeScreen = idle
+						wait, stop := context.WithTimeout(t.Context(), time.Second)
+						defer stop()
+						replay, err := s.deliverContext(wait, m.ID, "follow", opt)
+						observed = err == nil && !replay.Delivered && replay.Item != nil && replay.Item.DeliveryUnknown != ""
+						return idle(s, id)
+					}
+				}
+				if stage == "new-turn" {
+					appendQueueTranscript(t, m.Transcript, queueTurnRecord("task_started", "t2"))
+				}
+				return nil
+			}
+			first, err := s.deliverContext(ctx, m.ID, "follow", opt)
+			if stage == "idle-before-esc" || stage == "question-before-esc" {
+				if !isNotSent(err) || len(writes) != 0 || len(loadSavedQueue(t, m.ID).doc.Items) != 0 {
+					t.Fatalf("interrupted changed prompt: err=%v writes=%d", err, len(writes))
+				}
+				if stage == "question-before-esc" {
+					return
+				}
+				if retry, err := s.Deliver(m.ID, "follow", opt); err != nil || !retry.Delivered || len(writes) != 2 {
+					t.Fatalf("retry after refused Esc: delivered=%v err=%v writes=%d", retry.Delivered, err, len(writes))
+				}
+				return
+			}
+			ok := stage == "accepted"
+			if (err == nil) != ok || first.Delivered != ok || ctx.Err() == nil || len(writes) == 0 || <-writes != "\x1b" {
+				t.Fatalf("wrong interrupt outcome: delivered=%v err=%v writes=%d", first.Delivered, err, len(writes))
+			}
+			if ok && (!observed || len(writes) != 2 || <-writes != string(bracketedPaste("follow")) || <-writes != "\r") {
+				t.Fatalf("follow-up ownership: observed=%v writes=%d", observed, len(writes))
+			}
+			reloadQueueHub(t, s)
+			retry, err := s.Deliver(m.ID, "follow", opt)
+			if err != nil || retry.Delivered != ok || !ok && (retry.Note == "" || retry.Pasted) || len(writes) != 0 {
+				t.Fatalf("interrupt replay: delivered=%v err=%v writes=%d", retry.Delivered, err, len(writes))
+			}
+		})
 	}
 }
 
