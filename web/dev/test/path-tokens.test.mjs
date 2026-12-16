@@ -1,19 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import { findPathTokens } from '../../js/linkage.js';
-
-// FT85-01: the page and loom-bridge share one rule set. loomd embeds web/ and
-// the extension separately, so the two files must stay byte-identical.
-test('web and loom-bridge path-tokens.js are one file', () => {
-  const web = fs.readFileSync(new URL('../../js/path-tokens.js', import.meta.url));
-  const bridgeFile = new URL('../../../vscode-ext/loom-bridge/path-tokens.js', import.meta.url);
-  assert.ok(web.equals(fs.readFileSync(bridgeFile)), 'copy vscode-ext/loom-bridge/path-tokens.js to web/js/');
-  const bridge = createRequire(import.meta.url)(bridgeFile.pathname);
-  const text = 'see `internal/a.go:5` and web/js/usage.js:176';
-  assert.deepEqual(bridge.findPathTokens(text), findPathTokens(text));
-});
 
 test('path tokens preserve raw boundaries and the existing display/path fields', () => {
   for (const [source, visible, raw, path, line, col] of [

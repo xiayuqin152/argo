@@ -18,7 +18,7 @@ import { LAYOUT_LAST_WS, storageSlot } from './host-storage.js';
 import { applyReadingSettings } from './agent-chat-navigation.js';
 import { app, loadUi, saveUi, saveUiNow, saveSettings, rememberWorkspace, retryLayoutOwnership, focusRef, stillFocused, stampHost, hostFocused, refreshProjectViews, markProjectViewsStale, projectViewsSettled, removingRoot, layoutSavedBeforeOpen } from './state.js';
 import { loadTerminalList, classifyListError, MAX_AUTO_FAILURES } from './workspace-load.js';
-import { register, installKeys, run as runCommand, shortcutOf } from './commands.js';
+import { register, installKeys, commandSource, run as runCommand, shortcutOf } from './commands.js';
 import { toast, modal, closeMenu, closeDialogs, toastError, setToastWhere, showRecentToasts, dialogOpen, menuOpen } from './ui.js';
 import { freshWarnings, applyHealthRead } from './health-warnings.js';
 import { FOCUSABLE, activeInput } from './focus.js';
@@ -1258,7 +1258,10 @@ C('quickOpen', '快速打开文件…', () => {
   return import('./quick-open.js').then((m) => m.openQuickOpen()).catch((e) => toastError('打开快速打开失败：', e));
 }, 'Mod+P', { icon: 'search', category: '视图', enabled: needCtx });
 C('focusFiles', '聚焦文件树', () => { files.focusTree(); return true; }, 'Mod+Shift+E', { icon: 'files', category: '视图', enabled: needCtx });
-C('gitPanel', '查看工作区改动', () => showChanges(), 'Mod+Shift+G', { icon: 'diff', category: '视图', enabled: needCtx });
+C('gitPanel', '查看工作区改动', () => {
+  if (commandSource() === 'key' && runCommand('browserFindPrevious')) return true;
+  return showChanges();
+}, 'Mod+Shift+G', { icon: 'diff', category: '视图', enabled: needCtx });
 C('save', '保存文件', () => term.focusedPane().save(), 'Mod+S', { category: '文件', enabled: () => !!term.focusedPane()?.edit });
 C('toggleSidebar', '显示/隐藏侧栏', () => { app.ui.sidebarHidden = !app.ui.sidebarHidden; saveUiNow(); applyLayout(); return true; }, 'Mod+Shift+B', { icon: 'sidebarLeft', category: '视图' });
 C('toggleWorkspaceMode', '切换工作模式（会话 / 终端）', () => {

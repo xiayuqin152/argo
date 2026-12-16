@@ -2941,7 +2941,7 @@ const findStep = (dir) => () => {
   return t ? stepTerminalSearch(t, dir) : false;
 };
 register('browserFindNext', { title: '查找下一个', icon: 'search', category: '浏览器', key: 'Mod+G', enabled: () => (inShell() && !!findingPane()) || !!findingTerminal(), run: findStep(1) });
-register('browserFindPrevious', { title: '查找上一个', icon: 'search', category: '浏览器', key: 'Mod+Shift+G', enabled: () => (inShell() && !!findingPane()) || !!findingTerminal(), run: findStep(-1) });
+register('browserFindPrevious', { title: '查找上一个', icon: 'search', category: '浏览器', enabled: () => (inShell() && !!findingPane()) || !!findingTerminal(), run: findStep(-1) });
 register('browserFocusAddress', { title: '聚焦地址栏', icon: 'link', category: '浏览器', key: 'Mod+L', enabled: shortcutEnabled, run: () => !!shortcutBrowser()?.focusAddress() });
 // F8: ⌘R always reloads. The toolbar button keeps its refresh/stop toggle.
 register('browserReload', { title: '刷新网页', icon: 'refresh', category: '浏览器', key: 'Mod+R', enabled: shortcutEnabled, run: () => { const p = shortcutBrowser(); if (!p) return false; p.nav('reload'); return true; } });

@@ -377,7 +377,6 @@ test('viewImage multi-image gallery: keyboard nav, clamping, title & counter, zo
   const prevBtn = m.box.querySelector('.image-nav-prev');
   const nextBtn = m.box.querySelector('.image-nav-next');
   const filmButtons = m.box.querySelectorAll('.image-filmstrip-item');
-  const openCodeBtn = [...m.box.querySelectorAll('.image-tools button')].find((b) => b.textContent === '在 VS Code 打开');
   const copyBtn = [...m.box.querySelectorAll('.image-tools button')].find((b) => b.textContent === '复制图片');
 
   assert.equal(m.heading.textContent, 'inline-shot.png');
@@ -387,13 +386,10 @@ test('viewImage multi-image gallery: keyboard nav, clamping, title & counter, zo
   assert.equal(nextBtn.disabled, false);
   assert.equal(filmButtons.length, 3);
   assert.equal(filmButtons[1].getAttribute('aria-current'), 'true');
-  // Active item 1 has no path and no loaded canvas yet -> 在 VS Code 打开 disabled until load (and re-disabled on error).
-  assert.equal(openCodeBtn.disabled, true);
   dispatch(img, 'error');
-  assert.equal(openCodeBtn.disabled, true);
   assert.match(m.box.querySelector('.error-text').textContent, /无法读取/);
 
-  // Zoom in before sliding, then ArrowRight -> steps to index 2, resets zoom & error, updates title/counter/openCode.
+  // Zoom in before sliding, then ArrowRight -> steps to index 2, resets zoom & error, updates title/counter.
   dispatch(document.body, 'keydown', { key: '=' });
   assert.equal(zoomOut.textContent, '125%');
   h.scrollCalls.length = 0;
@@ -411,19 +407,16 @@ test('viewImage multi-image gallery: keyboard nav, clamping, title & counter, zo
   assert.equal(filmButtons[2].getAttribute('aria-current'), 'true');
   assert.equal(filmButtons[1].getAttribute('aria-current'), null);
   assert.equal(h.scrollCalls.at(-1)?.node, filmButtons[2], 'goTo scrolls active filmstrip thumb into view');
-  assert.equal(openCodeBtn.disabled, false, 'path-backed active item enables VS Code open');
 
   // Clamping past end stays at 3 / 3.
   dispatch(document.body, 'keydown', { key: 'ArrowRight' });
   assert.equal(counter.textContent, '3 / 3');
 
-  // Active copy, open-path, and dragstart reflect CURRENT item (index 2: last.webp), not initial slide!
+  // Active copy and dragstart reflect CURRENT item (index 2: last.webp), not initial slide!
   copyBtn.click();
   await Promise.resolve();
   assert.equal(h.copied.at(-1).op, 'copy');
   assert.equal(h.copied.at(-1).payload.url, gallery[3].leafUrl);
-  openCodeBtn.click();
-  assert.deepEqual(JSON.parse(JSON.stringify(h.busEvents.at(-1))), { type: 'open-path', payload: { ctx: 'c1', path: '/tmp/last.webp', terminal: 't1' } });
   dispatch(img, 'dragstart');
   assert.equal(h.posts.at(-1).op, 'drag');
   assert.equal(h.posts.at(-1).url, gallery[3].leafUrl);
@@ -441,20 +434,15 @@ test('viewImage multi-image gallery: keyboard nav, clamping, title & counter, zo
   assert.equal(prevBtn.disabled, true);
   dispatch(document.body, 'keydown', { key: 'ArrowLeft' });
   assert.equal(counter.textContent, '1 / 3', 'clamped at start');
-  openCodeBtn.click();
-  assert.equal(h.busEvents.at(-1).payload.path, '/tmp/first.png');
 
   dispatch(document.body, 'keydown', { key: 'End' });
   assert.equal(counter.textContent, '3 / 3');
   filmButtons[1].click();
   assert.equal(counter.textContent, '2 / 3');
   assert.equal(m.heading.textContent, 'inline-shot.png');
-  // Once raster image loads on a path-less item, 在 VS Code 打开 enables.
-  assert.equal(openCodeBtn.disabled, true);
   img.naturalWidth = 100;
   img.naturalHeight = 80;
   dispatch(img, 'load');
-  assert.equal(openCodeBtn.disabled, false, 'loaded raster canvas enables VS Code open');
 
   // Trackpad horizontal wheel steps once and enforces 280ms cooldown.
   const w1 = dispatch(viewport, 'wheel', { deltaX: 40, deltaY: 2 });

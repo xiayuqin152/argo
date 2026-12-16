@@ -92,10 +92,10 @@
   --shadow-menu: 0 6px 24px #0000001c;
   --shadow-edge: 0 4px 12px rgba(0, 0, 0, .10);
   --image-stage: #e9e9ec;
-  --hl-kw: #8250df;
+  --hl-kw: #7643ce;
   --hl-str: #116329;
   --hl-num: #0550ae;
-  --hl-com: #6e7781;
+  --hl-com: #5c6570;
   --hl-tag: #116329;
   --hl-attr: #0550ae;
   /* chat markdown emphasis (default scheme: clean-neutral-light; overridden live by chat-scheme.js; WCAG AA >= 4.5:1) */

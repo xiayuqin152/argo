@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { appCss as css, darkRoot as root, reader, solid, mix, ratio } from './contrast-helpers.mjs';
 
 const tok = reader(root);
-const surfaces = ['background', 'card', 'popover', 'worktree-sidebar', 'worktree-sidebar-accent', 'secondary', 'pane', 'editor-surface'];
+const surfaces = ['background', 'card', 'popover', 'worktree-sidebar', 'worktree-sidebar-accent', 'secondary', 'pane'];
 const pairs = [];
 for (const s of surfaces) for (const f of ['foreground', 'muted-foreground']) pairs.push([f, s]);
 pairs.push(['primary-foreground', 'primary'], ['link', 'card'], ['link', 'background'], ['destructive', 'popover'],

@@ -40,7 +40,7 @@ public enum CommandMenu {
         WebCommandSpec(id: "newAgent", title: "新建 Agent…", key: "n", modifiers: [.command, .shift]),
         WebCommandSpec(id: "reopenClosedTerminal", title: "重新打开关闭的终端", key: "t", modifiers: [.command, .shift]),
         WebCommandSpec(id: "openFolder", title: "用文件夹新建项目…", key: "o", modifiers: [.command]),
-        WebCommandSpec(id: "save", title: "保存", key: "s", modifiers: [.command]),
+        WebCommandSpec(id: "save", title: "保存文件", key: "s", modifiers: [.command]),
     ]
 
     public static let edit: [WebCommandSpec] = [
@@ -65,7 +65,7 @@ public enum CommandMenu {
 
     public static let go: [WebCommandSpec] = [
         WebCommandSpec(id: "switchContext", title: "切换上下文…", key: "k", modifiers: [.command]),
-        WebCommandSpec(id: "quickOpen", title: "快速打开…", key: "p", modifiers: [.command]),
+        WebCommandSpec(id: "quickOpen", title: "快速打开文件…", key: "p", modifiers: [.command]),
         WebCommandSpec(id: "commandPalette", title: "命令面板…", key: "p", modifiers: [.command, .shift]),
         WebCommandSpec(id: "search", title: "在全部终端中搜索…", key: "f", modifiers: [.command, .shift]),
         WebCommandSpec(id: "gitPanel", title: "查看工作区改动", key: "g", modifiers: [.command, .shift]),

@@ -223,7 +223,8 @@ const FAST_GETS = {
   race: () => api.race('r1'),
   checkpoints: () => api.checkpoints('w1'),
   taskChanges: () => api.taskChanges('w1', 'n'),
-  vscodeUrl: () => api.vscodeUrl('w1', '', [], ''),
+  indexSymbols: () => api.indexSymbols('w1', ['/repo'], 'Name'),
+  sourceContent: () => api.sourceContent('w1', '/repo/main.go'),
   workspacePorts: () => api.workspacePorts('w1'),
 };
 
