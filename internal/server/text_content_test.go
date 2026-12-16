@@ -12,8 +12,10 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
+	"loom/internal/review"
 	"loom/internal/workspace"
 )
 
@@ -35,9 +37,9 @@ func testContentRevisionAndScope(t *testing.T, endpoint, ext string) {
 	}
 	target := func(path string) string { return endpoint + "?ws=" + ws + "&path=" + url.QueryEscape(path) }
 	match := func(revision string) reqOpt { return func(r *http.Request) { r.Header.Set("If-Match", revision) } }
-	var first markdownSnapshot
+	var first textSnapshot
 	e.api("GET", target(p), nil, &first)
-	if first.Text != original || first.Revision != markdownRevision([]byte(original)) {
+	if first.Text != original || first.Revision != textRevision([]byte(original)) {
 		t.Fatalf("non-exact read: %+v", first)
 	}
 	for _, revision := range []string{"", "*"} {
@@ -52,13 +54,16 @@ func testContentRevisionAndScope(t *testing.T, endpoint, ext string) {
 	w := e.do("PUT", target(p), map[string]string{"text": "local draft"}, bearer, match(first.Revision))
 	var conflict struct {
 		Code     string
-		Current  markdownSnapshot
+		Current  textSnapshot
 		Recovery *string
 	}
 	if w.Code != 409 || json.Unmarshal(w.Body.Bytes(), &conflict) != nil || conflict.Code != "file_changed" ||
-		conflict.Current.Text != remote || conflict.Current.Revision != markdownRevision([]byte(remote)) ||
+		conflict.Current.Text != remote || conflict.Current.Revision != textRevision([]byte(remote)) ||
 		conflict.Recovery == nil || *conflict.Recovery != "" {
 		t.Fatalf("conflict: %d %s", w.Code, w.Body)
+	}
+	if _, marked := review.SavedSince(p, time.Time{}); marked {
+		t.Fatal("a rejected save attributed the external edit to the user")
 	}
 	if b, err := os.ReadFile(p); err != nil || string(b) != remote {
 		t.Fatalf("stale save overwrote disk: %q %v", b, err)
@@ -68,7 +73,10 @@ func testContentRevisionAndScope(t *testing.T, endpoint, ext string) {
 	if w.Code != 200 {
 		t.Fatalf("save: %d %s", w.Code, w.Body)
 	}
-	var saved markdownSnapshot
+	if _, marked := review.SavedSince(p, time.Time{}); !marked {
+		t.Fatal("successful save did not update change attribution")
+	}
+	var saved textSnapshot
 	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil || saved.Text != next || saved.Revision == first.Revision {
 		t.Fatalf("save receipt: %s %v", w.Body, err)
 	}
@@ -85,17 +93,17 @@ func testContentRevisionAndScope(t *testing.T, endpoint, ext string) {
 	if w.Code != 200 || !os.SameFile(before, after) {
 		t.Fatal("unchanged save replaced the file")
 	}
-	for _, entry := range []struct{ name, text string }{{"large", strings.Repeat("x", markdownMaxBytes+1)}, {"invalid", "a\xff"}, {"binary", "a\x00b"}} {
+	for _, entry := range []struct{ name, text string }{{"large", strings.Repeat("x", textMaxBytes+1)}, {"invalid", "a\xff"}, {"binary", "a\x00b"}} {
 		path := filepath.Join(root, entry.name+ext)
 		write(t, path, entry.text)
 		for _, method := range []string{"GET", "PUT"} {
-			if w := e.do(method, target(path), map[string]string{"text": "draft"}, bearer, match(markdownRevision([]byte(entry.text)))); w.Code != 400 {
+			if w := e.do(method, target(path), map[string]string{"text": "draft"}, bearer, match(textRevision([]byte(entry.text)))); w.Code != 400 {
 				t.Fatalf("invalid %s %s: %d %s", method, entry.name, w.Code, w.Body)
 			}
 		}
 	}
 	for _, body := range []any{
-		map[string]string{"text": strings.Repeat("x", markdownMaxBytes+1)},
+		map[string]string{"text": strings.Repeat("x", textMaxBytes+1)},
 		map[string]string{"text": "\x00"},
 		json.RawMessage("{\"text\":\"\xff\"}"),
 		map[string]string{"other": "x"},
@@ -141,7 +149,7 @@ func TestTextContentPaths(t *testing.T) {
 		return "/api/files/" + endpoint + "?ws=" + ws + "&path=" + url.QueryEscape(filepath.Join(root, name))
 	}
 	const original = "existing\n"
-	match := func(r *http.Request) { r.Header.Set("If-Match", markdownRevision([]byte(original))) }
+	match := func(r *http.Request) { r.Header.Set("If-Match", textRevision([]byte(original))) }
 	for _, name := range []string{
 		"Makefile", ".gitignore", "script.js", "repo/.git/config", "repo/.git/HEAD",
 		"worktree/.git", "nested/.Git/HEAD", "bare/HEAD", "bare/refs/heads/main",
@@ -192,16 +200,16 @@ func TestTextContentPaths(t *testing.T) {
 		t.Fatalf("missing file created: %v", err)
 	}
 	for _, tc := range []struct{ path, real, next string }{
-		{"build.md", "Makefile", strings.Repeat("é", markdownMaxBytes/2)},
+		{"build.md", "Makefile", strings.Repeat("é", textMaxBytes/2)},
 		{".gitignore", ".gitignore", ""},
 	} {
 		w := e.do("PUT", target("text", tc.path), map[string]string{"text": tc.next}, bearer, match)
 		if w.Code != 200 {
 			t.Fatalf("save %s: %d %s", tc.path, w.Code, w.Body)
 		}
-		var saved markdownSnapshot
+		var saved textSnapshot
 		e.api("GET", target("text", tc.real), nil, &saved)
-		if saved.Text != tc.next || saved.Revision != markdownRevision([]byte(tc.next)) {
+		if saved.Text != tc.next || saved.Revision != textRevision([]byte(tc.next)) {
 			t.Fatalf("non-exact save: %s", tc.path)
 		}
 	}
@@ -225,7 +233,7 @@ func testConcurrentSaves(t *testing.T, endpoint string, link func(string, string
 	}
 	target := "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(p)
 	other := "/api/files/" + endpoint + "?ws=" + ws + "&path=" + url.QueryEscape(alias)
-	var first markdownSnapshot
+	var first textSnapshot
 	e.api("GET", target, nil, &first)
 	codes := make(chan int, 2)
 	var wg sync.WaitGroup
@@ -268,15 +276,15 @@ func TestMarkdownInstallDetectsLastMomentExternalWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keep, err := installMarkdown(parent, "guide.md", "candidate", markdownRevision([]byte("old base\n")), markdownRevision([]byte("local draft\n")), metadata)
-	var conflict *markdownChanged
+	keep, err := installText(parent, "guide.md", "candidate", textRevision([]byte("old base\n")), textRevision([]byte("local draft\n")), metadata)
+	var conflict *textChanged
 	if keep || !errors.As(err, &conflict) || conflict.current.Text != "external changed at the boundary\n" {
 		t.Fatalf("boundary conflict: keep=%v err=%v", keep, err)
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "guide.md")); err != nil || string(b) != "external changed at the boundary\n" {
 		t.Fatalf("external update lost: %q %v", b, err)
 	}
-	keep, err = installMarkdown(parent, "guide.md", "candidate", conflict.current.Revision, markdownRevision([]byte("local draft\n")), metadata)
+	keep, err = installText(parent, "guide.md", "candidate", conflict.current.Revision, textRevision([]byte("local draft\n")), metadata)
 	if keep || err != nil {
 		t.Fatalf("current version install: %v %v", keep, err)
 	}
@@ -301,17 +309,17 @@ func TestMarkdownLinkedContent(t *testing.T) {
 	before, _ := os.Stat(p)
 	target := func(p string) string { return "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(p) }
 	match := func(revision string) reqOpt { return func(r *http.Request) { r.Header.Set("If-Match", revision) } }
-	var snapshot markdownSnapshot
+	var snapshot textSnapshot
 	e.api("GET", target(p), nil, &snapshot)
 	for i, text := range []string{"\ufeff# longer\r\n\r\nextra rule\r\n", "# short\n", "", "restored\n"} {
 		path := []string{p, alias, link, p}[i]
 		w := e.do("PUT", target(path), map[string]string{"text": text}, bearer, match(snapshot.Revision))
-		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &snapshot) != nil || snapshot.Text != text || snapshot.Revision != markdownRevision([]byte(text)) {
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &snapshot) != nil || snapshot.Text != text || snapshot.Revision != textRevision([]byte(text)) {
 			t.Fatalf("save through %s: %d %s", path, w.Code, w.Body)
 		}
 		for _, path := range []string{p, alias, link} {
 			st, err := os.Stat(path)
-			if err != nil || !sameMarkdownFile(before, st) {
+			if err != nil || !sameTextFile(before, st) {
 				t.Fatalf("inode/ownership/mode/link count changed: %s %v %v", path, st, err)
 			}
 			if b, err := os.ReadFile(path); err != nil || string(b) != text {
@@ -324,7 +332,7 @@ func TestMarkdownLinkedContent(t *testing.T) {
 	}
 	write(t, alias, "external change through CLAUDE\n")
 	w := e.do("PUT", target(p), map[string]string{"text": "stale local draft\n"}, bearer, match(snapshot.Revision))
-	var conflict struct{ Current markdownSnapshot }
+	var conflict struct{ Current textSnapshot }
 	if w.Code != 409 || json.Unmarshal(w.Body.Bytes(), &conflict) != nil || conflict.Current.Text != "external change through CLAUDE\n" {
 		t.Fatalf("alias external conflict: %d %s", w.Code, w.Body)
 	}
@@ -396,7 +404,7 @@ func TestMarkdownContentMetadata(t *testing.T) {
 					t.Fatal(err)
 				}
 				target := "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(link)
-				w := e.do("PUT", target, map[string]string{"text": "after\n"}, bearer, func(r *http.Request) { r.Header.Set("If-Match", markdownRevision([]byte("before\n"))) })
+				w := e.do("PUT", target, map[string]string{"text": "after\n"}, bearer, func(r *http.Request) { r.Header.Set("If-Match", textRevision([]byte("before\n"))) })
 				if w.Code != 200 {
 					t.Fatalf("save: %d %s", w.Code, w.Body)
 				}
@@ -447,7 +455,7 @@ func TestMarkdownContentConditionalETag(t *testing.T) {
 	}
 }
 
-type markdownLinkedIO struct {
+type textLinkedIO struct {
 	*os.File
 	readAt   func([]byte, int64) (int, error)
 	writeAt  func([]byte, int64) (int, error)
@@ -455,25 +463,25 @@ type markdownLinkedIO struct {
 	syncFile func() error
 }
 
-func (f markdownLinkedIO) ReadAt(b []byte, off int64) (int, error) {
+func (f textLinkedIO) ReadAt(b []byte, off int64) (int, error) {
 	if f.readAt != nil {
 		return f.readAt(b, off)
 	}
 	return f.File.ReadAt(b, off)
 }
-func (f markdownLinkedIO) WriteAt(b []byte, off int64) (int, error) {
+func (f textLinkedIO) WriteAt(b []byte, off int64) (int, error) {
 	if f.writeAt != nil {
 		return f.writeAt(b, off)
 	}
 	return f.File.WriteAt(b, off)
 }
-func (f markdownLinkedIO) Truncate(size int64) error {
+func (f textLinkedIO) Truncate(size int64) error {
 	if f.truncate != nil {
 		return f.truncate(size)
 	}
 	return f.File.Truncate(size)
 }
-func (f markdownLinkedIO) Sync() error {
+func (f textLinkedIO) Sync() error {
 	if f.syncFile != nil {
 		return f.syncFile()
 	}
@@ -500,12 +508,12 @@ func TestInstallLinkedMarkdown(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer f.Close()
-			base, metadata, err := readMarkdown(f)
+			base, metadata, err := readText(f)
 			if err != nil {
 				t.Fatal(err)
 			}
 			const temp = ".argo-markdown-draft"
-			if err := stageMarkdown(parent, temp, draft, nil); err != nil {
+			if err := stageTextFile(parent, temp, draft, nil); err != nil {
 				t.Fatal(err)
 			}
 			candidate, backup := filepath.Join(root, temp), filepath.Join(root, temp+"-original")
@@ -526,7 +534,7 @@ func TestInstallLinkedMarkdown(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			file := markdownLinkedIO{File: f}
+			file := textLinkedIO{File: f}
 			switch scenario {
 			case "external-before":
 				write(t, alias, external)
@@ -580,8 +588,8 @@ func TestInstallLinkedMarkdown(t *testing.T) {
 			case "replacement-after-write":
 				file.syncFile = func() error { replace(); return f.Sync() }
 			}
-			keep, err := installLinkedMarkdown(parent, "guide.md", temp, file, base, metadata, draft)
-			var conflict *markdownChanged
+			keep, err := installLinkedText(parent, "guide.md", temp, file, base, metadata, draft)
+			var conflict *textChanged
 			switch scenario {
 			case "success":
 				if keep || err != nil {
@@ -591,7 +599,7 @@ func TestInstallLinkedMarkdown(t *testing.T) {
 					if b, err := os.ReadFile(path); err != nil || string(b) != draft {
 						t.Fatalf("linked bytes: %s %q %v", path, b, err)
 					}
-					if st, err := os.Stat(path); err != nil || !sameMarkdownFile(metadata, st) {
+					if st, err := os.Stat(path); err != nil || !sameTextFile(metadata, st) {
 						t.Fatalf("linked inode changed: %v %v", st, err)
 					}
 				}
@@ -670,7 +678,7 @@ func TestStageMarkdownPreservesOwnership(t *testing.T) {
 	defer parent.Close()
 	// An unmapped UID/GID in a user namespace makes chown return EINVAL.
 	var op *os.PathError
-	if err := stageMarkdown(parent, "candidate", "draft\n", foreign); !errors.As(err, &op) || op.Op != "chown" ||
+	if err := stageTextFile(parent, "candidate", "draft\n", foreign); !errors.As(err, &op) || op.Op != "chown" ||
 		(!errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EINVAL)) {
 		t.Fatalf("unpreservable ownership must fail: %v", err)
 	}
@@ -708,13 +716,13 @@ func TestMarkdownInstallRechecksIdentity(t *testing.T) {
 				}
 			}
 			actual, _ := os.Stat(p)
-			keep, err := installMarkdown(parent, "guide.md", "candidate", markdownRevision([]byte("base\n")), markdownRevision([]byte("draft\n")), before)
-			var conflict *markdownChanged
+			keep, err := installText(parent, "guide.md", "candidate", textRevision([]byte("base\n")), textRevision([]byte("draft\n")), before)
+			var conflict *textChanged
 			if keep || !errors.As(err, &conflict) || conflict.current.Text != "base\n" {
 				t.Fatalf("boundary metadata change: keep=%v %v", keep, err)
 			}
 			after, _ := os.Stat(p)
-			if !sameMarkdownFile(actual, after) {
+			if !sameTextFile(actual, after) {
 				t.Fatal("rollback did not preserve the actual file")
 			}
 		})
