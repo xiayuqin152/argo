@@ -49,6 +49,7 @@ type taskRow struct {
 	ErrorSummary  string            `json:"errorSummary,omitempty"` // Error for people (apierr); "" when Error is one
 	ErrorCode     string            `json:"errorCode,omitempty"`
 	Gateway       bool              `json:"gateway,omitempty"`
+	Progress      string            `json:"progress,omitempty"`
 	Summary       string            `json:"summary,omitempty"` // the worker report's summary
 	Ask           string            `json:"ask,omitempty"`     // FT20-05: the question or blockers it waits on
 	Workdir       string            `json:"workdir"`
@@ -678,6 +679,9 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		if !selected.superseded {
 			row.Ask = providers.TaskAsk(t)
+			if t.Status == providers.TaskRunning && row.Ask == "" && t.Coordination != nil && t.Coordination.Progress != nil {
+				row.Progress = model.OneLineBounded(t.Coordination.Progress.Summary, maxMemberSummaryActivity)
+			}
 		}
 		row.Worktree = taskWorktreeOf(r.Context(), &distances, t.Worktree)
 		if c := providers.TaskCheckView(t); c.State != "none" {

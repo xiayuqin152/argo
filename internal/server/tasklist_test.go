@@ -37,11 +37,12 @@ func TestListTasksByWorkspace(t *testing.T) {
 		m.ProtocolVersion, m.Engine, m.CLI, m.Autonomy = providers.TaskProtocolVersion, "claude", "claude", providers.AutonomyReadonly
 		protocolTaskFixture(t, m, "")
 	}
-	fixture(providers.TaskMeta{ID: "in-old", Name: "老任务", Workdir: filepath.Join(root, "sub"), Status: providers.TaskDone, Created: now.Add(-time.Hour), Team: "夜间",
+	progress := &providers.TaskCoordination{Progress: &providers.TaskMessage{TaskFrame: providers.TaskFrame{Kind: "progress", Summary: "构建\n" + strings.Repeat("索引", 100)}}}
+	fixture(providers.TaskMeta{ID: "in-old", Coordination: progress, Name: "老任务", Workdir: filepath.Join(root, "sub"), Status: providers.TaskDone, Created: now.Add(-time.Hour), Team: "夜间",
 		Report: &providers.TaskReport{Status: "done", Summary: "<b>完成</b>"}})
 	parent, depth := "", 1
 	fixture(providers.TaskMeta{ID: "in-new", Name: "新任务", Workdir: root, Status: providers.TaskQueued, Created: now, QueueReason: providers.QueueLoad, QueueMessage: "负载 30.0/48 超过阈值 0.50", AutoRound: 1, AutoLimit: 2, ParentTaskID: &parent, Level: &depth})
-	fixture(providers.TaskMeta{ID: "in-worktree", Name: "工作树", Workdir: filepath.Join(e.home, "elsewhere"), Worktree: &providers.TaskWorktree{Repo: root, Branch: "b", Path: filepath.Join(e.home, "elsewhere")}, Status: providers.TaskRunning, Created: now.Add(-time.Minute)})
+	fixture(providers.TaskMeta{ID: "in-worktree", Coordination: progress, Name: "工作树", Workdir: filepath.Join(e.home, "elsewhere"), Worktree: &providers.TaskWorktree{Repo: root, Branch: "b", Path: filepath.Join(e.home, "elsewhere")}, Status: providers.TaskRunning, Created: now.Add(-time.Minute)})
 	fixture(providers.TaskMeta{ID: "out", Name: "外面", Workdir: outside, Status: providers.TaskRunning, Created: now})
 	before, _ := os.ReadFile(filepath.Join(mustTasksDir(t), "in-new", "meta.json"))
 
@@ -62,6 +63,9 @@ func TestListTasksByWorkspace(t *testing.T) {
 	}
 	if r := got.Tasks[0]; r.ParentTaskID == nil || *r.ParentTaskID != "" || r.Depth == nil || *r.Depth != 1 {
 		t.Fatalf("task row lost recorded hierarchy: %+v", r)
+	}
+	if r := got.Tasks[1]; r.Progress != model.Clip("构建 "+strings.Repeat("索引", 100), maxMemberSummaryActivity) || got.Tasks[2].Progress != "" {
+		t.Fatalf("progress must be one short line only on live rows: active=%q done=%q", r.Progress, got.Tasks[2].Progress)
 	}
 	if r := got.Tasks[2]; r.ParentTaskID != nil || r.Depth != nil {
 		t.Fatalf("historical task row invented hierarchy: %+v", r)
