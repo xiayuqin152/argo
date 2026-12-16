@@ -1344,7 +1344,7 @@ func (s *Service) onTask(t providers.TaskMeta, event string) {
 	case EventTaskFailed:
 		suffix = "失败"
 	case EventTaskQuestion:
-		suffix, body = "在等你回答", providers.TaskAsk(t)+"（argo task answer "+t.ID+"）"
+		suffix, body = "受阻", ""
 	}
 	at := s.now().UTC()
 	if t.Finished != nil {

@@ -7,6 +7,7 @@ package notify
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -150,16 +151,8 @@ func knownEvent(event string) bool {
 }
 
 // HasEvent reports whether the target subscribed to event.
-// task.question is also delivered to a target that chose task.done: such a
-// question was a task.done before the event existed (BG63-01), and a target
-// configured then must not go silent after the upgrade.
 func (t Target) HasEvent(event string) bool {
-	for _, e := range t.Events {
-		if e == event || event == EventTaskQuestion && e == EventTaskDone {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(t.Events, event)
 }
 
 // AgentInfo is what the notification needs from the Agent state stream. WS and
