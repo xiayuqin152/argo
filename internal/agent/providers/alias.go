@@ -80,7 +80,16 @@ func shellBase(shell string) string {
 // interpreters see the actual PATH even when LOOM_CLI_PATH fixes the scan dirs.
 func cliEnvironmentStamp(home string) string {
 	real, _ := filepath.EvalSymlinks(home)
-	return fmt.Sprintf("HOME=%q|%q|PATH=%q", home, real, os.Getenv("PATH"))
+	config := os.Getenv("XDG_CONFIG_HOME")
+	// Creating config.json can create its parent directory. Only a link
+	// target changes the identity beyond the configured path itself.
+	var configReal string
+	if config != "" {
+		if target, err := filepath.EvalSymlinks(config); err == nil && target != filepath.Clean(config) {
+			configReal = target
+		}
+	}
+	return fmt.Sprintf("HOME=%q|%q|XDG_CONFIG_HOME=%q|%q|PATH=%q", home, real, config, configReal, os.Getenv("PATH"))
 }
 
 // shellRCStamp fingerprints startup selectors and known rc files. An ENV

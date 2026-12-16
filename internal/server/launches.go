@@ -360,10 +360,10 @@ func (h *launchHub) step() bool {
 // the user's prompt) as blocked with the reason.
 func (h *launchHub) launch(ctx context.Context, r *pendingLaunch) (terminalView, error) {
 	req := r.Request
-	p, cli, err := h.s.resolveAgent(ctx, &req)
+	launch, err := h.s.resolveAgent(ctx, &req)
 	var view terminalView
 	if err == nil {
-		info, lerr := h.s.startAgent(ctx, r.ID, true, req, p, cli)
+		info, lerr := h.s.startAgent(ctx, r.ID, true, req, launch)
 		if err = lerr; err == nil {
 			view = h.s.terminalView(info)
 		}

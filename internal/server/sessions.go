@@ -52,8 +52,8 @@ func (s *Server) WarmSessions() {
 
 // addProfileHomes adds native_home directories declared by Agent profiles
 // (v1.38). A wrapper CLI that writes elsewhere is part of the same history
-// library and its transcripts are searchable. Read once per process; a
-// profile change takes effect on the next loomd start.
+// library and its transcripts are searchable. Seed from the initial snapshot;
+// a launch adds homes discovered after the login shell becomes ready.
 func (s *Server) addProfileHomes() {
 	s.sessionHomesOnce.Do(func() {
 		profiles, err := providers.SnapshotProfiles()
@@ -1123,17 +1123,21 @@ func (s *Server) sessionLaunchInputs(ctx context.Context) (sessionPreparation, e
 	return sessionPreparation{
 		env: env, envNote: note, profiles: profiles,
 		lookup: func(ctx context.Context, engine, id, profile, source string) (sessions.Session, bool, error) {
+			// An exact source can resume with its recorded command without
+			// waiting for shell discovery or parsing a new global profile.
+			if source != "" && profile == "" {
+				sess, ok, err := s.lookupSessionWithEnv(ctx, engine, id, "", source, env, findSnapshotProfile)
+				if ok || err != nil && !errors.Is(err, sessions.ErrSourceChanged) {
+					return sess, ok, err
+				}
+			}
 			// Discovery may just have supplied a hidden alias's engine. Use
 			// the same catalog for indexing, disambiguation and launch.
-			var list []model.Profile
-			if profile != "" {
-				var err error
-				list, err = profiles()
-				if err != nil {
-					return sessions.Session{}, false, err
-				}
-				s.registerProfileHomes(list)
+			list, err := profiles()
+			if err != nil {
+				return sessions.Session{}, false, err
 			}
+			s.registerProfileHomes(list)
 			return s.lookupSessionWithEnv(ctx, engine, id, profile, source, env, func(name string) (model.Profile, error) {
 				return findProfileIn(list, name)
 			})
@@ -1466,7 +1470,21 @@ func (s *Server) sessionTarget(body sessionAction, sess sessions.Session, fork b
 			// The same session keeps its recorded model and launch arguments,
 			// even if the global profile has since changed. An explicit profile
 			// selection below uses the current configuration instead.
-			return previous.Profile, false, nil
+			saved := previous.Profile
+			if saved.Alias {
+				// The saved arguments are only valid for the original engine.
+				// Shell aliases are expanded again at each launch.
+				list, err := inputs.profiles()
+				if err != nil {
+					return model.Profile{}, false, err
+				}
+				for _, p := range list {
+					if p.Alias && p.Command == saved.Command && p.Engine != saved.Engine {
+						return model.Profile{}, false, invalid("别名 %s 已从 %s 改为 %s，请重新选择 CLI", saved.Command, saved.Engine, p.Engine)
+					}
+				}
+			}
+			return saved, false, nil
 		}
 		name := body.Profile
 		if name == "" {

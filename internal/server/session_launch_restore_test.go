@@ -114,11 +114,11 @@ func TestColdLaunchWaitsForLoginPath(t *testing.T) {
 	wait := &completionWaitPoint{Context: t.Context(), entered: make(chan struct{})}
 	result := make(chan string, 1)
 	go func() {
-		_, cli, err := s.resolveAgent(wait, &agentRequest{WS: body.WS, Profile: current.Name})
+		launch, err := s.resolveAgent(wait, &agentRequest{WS: body.WS, Profile: current.Name})
 		if err != nil {
 			t.Error(err)
 		}
-		result <- cli
+		result <- launch.cli
 	}()
 	receiveCompletion(t, wait.entered)
 	t.Setenv("PATH", login+":"+daemon)
@@ -194,7 +194,7 @@ echo "alias codex='codex --fixture'"
 			case "show":
 				_, err = s.cliRequest(wait, mux, show, cliCaller{})
 			case "launch":
-				_, _, err = s.resolveAgent(wait, &agentRequest{WS: body.WS, Profile: "persona"})
+				_, err = s.resolveAgent(wait, &agentRequest{WS: body.WS, Profile: "persona"})
 			}
 			done <- err
 		}()
@@ -266,6 +266,92 @@ func TestSessionResumeSavedLaunchDefaults(t *testing.T) {
 				t.Fatalf("preparation wrote a run: %d %v", len(runs), err)
 			}
 		})
+	}
+}
+
+func TestSessionResumeKnownSourceUsesSavedCommand(t *testing.T) {
+	s, body, id, previous, _ := savedLaunchFixture(t, "codex")
+	body.Source = sessions.SessionSource(sessions.Session{
+		ID: id, Engine: body.Engine, Home: previous.NativeHome, Transcript: previous.Transcript,
+	})
+	// A broken new profile must not prevent a known transcript from
+	// reopening with its trusted, saved executable and arguments.
+	cfg, err := providers.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	plan, refused := s.prepareSession(t.Context(), body, id, false)
+	if refused != nil {
+		t.Fatalf("saved launch unavailable: %v", refused.err)
+	}
+	if !reflect.DeepEqual(plan.m.Profile, previous.Profile) {
+		t.Fatalf("changed saved profile: %+v", plan.m.Profile)
+	}
+	body.Profile = previous.Profile.Name
+	if _, refused = s.prepareSession(t.Context(), body, id, false); refused == nil {
+		t.Fatal("an explicit selection must read the current configuration")
+	}
+}
+
+func savedAliasFixture(t *testing.T) (*Server, sessionAction, string, model.Manifest, func(string)) {
+	t.Helper()
+	s, body, id, previous, _ := savedLaunchFixture(t, "codex")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	bin := os.Getenv("LOOM_CLI_PATH")
+	t.Setenv("PATH", bin)
+	shell := filepath.Join(t.TempDir(), "fixture-shell")
+	t.Setenv("SHELL", shell)
+	t.Cleanup(providers.WaitDetectedCLIs)
+	previous.Profile = model.Profile{Name: "Local", Command: "projectcli", Engine: "codex", Alias: true, NativeHome: previous.NativeHome}
+	if err := store.Write(previous.ID, "manifest.json", previous); err != nil {
+		t.Fatal(err)
+	}
+	// Only discovery supplies the engine for this hidden override.
+	override := previous.Profile
+	override.Engine, override.Hidden = "", true
+	writeAdoptProfiles(t, override)
+	discover := func(engine string) {
+		t.Helper()
+		writeExec(t, filepath.Join(bin, engine), "#!/bin/sh\necho "+engine+"\n")
+		writeExec(t, shell, "#!/bin/sh\necho \"alias projectcli='"+engine+"'\"\n")
+		providers.DetectCLIsNow()
+		list, err := providers.SnapshotProfiles()
+		if p, ok := providers.MatchProfile(override.Name, list); err != nil || !ok || !p.Alias || p.Engine != engine {
+			t.Fatalf("alias discovery failed: %+v, %v", p, err)
+		}
+	}
+	return s, body, id, previous, discover
+}
+
+func TestSessionResumeSavedAliasAfterColdHomeScan(t *testing.T) {
+	s, body, id, previous, discover := savedAliasFixture(t)
+	// WarmSessions reads the empty catalog before the login shell responds.
+	s.sessions = sessions.New(sessions.Options{CacheDir: t.TempDir()})
+	s.addProfileHomes()
+	discover("codex")
+
+	plan, refused := s.prepareSession(t.Context(), body, id, false)
+	if refused != nil {
+		t.Fatalf("saved alias resume refused after discovery: %+v", refused)
+	}
+	if plan.trustedRunID != previous.ID || !plan.m.Profile.Alias || plan.m.NativeHome != previous.NativeHome {
+		t.Fatalf("wrong saved launch: %+v", plan.m)
+	}
+}
+
+func TestSessionResumeRejectsRetargetedAlias(t *testing.T) {
+	s, body, id, _, discover := savedAliasFixture(t)
+	discover("codex")
+	if _, refused := s.prepareSession(t.Context(), body, id, false); refused != nil {
+		t.Fatalf("unchanged alias refused: %+v", refused)
+	}
+	discover("claude")
+	if plan, refused := s.prepareSession(t.Context(), body, id, false); refused == nil {
+		t.Fatalf("accepted %s resume through alias now targeting claude", plan.m.Profile.Engine)
 	}
 }
 
@@ -403,7 +489,7 @@ func TestStartAgentCapturesLeadBeforeLaunch(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		_, err := s.startAgent(t.Context(), id, pending, agentRequest{Leader: true, CWD: previous.CWD, WS: body.WS}, previous.Profile, previous.Profile.Path)
+		_, err := s.startAgent(t.Context(), id, pending, agentRequest{Leader: true, CWD: previous.CWD, WS: body.WS}, s.fixtureLaunch(previous.CWD, previous.Profile, previous.Profile.Path))
 		if err == nil || !strings.Contains(err.Error(), "Codex 启动指令配置失败") {
 			t.Fatalf("expected launch-argument refusal before native CLI: %v", err)
 		}
@@ -437,7 +523,7 @@ func TestStartAgentRecordsHomeFromLaunchEnvironment(t *testing.T) {
 			p := previous.Profile
 			p.NativeHome = ""
 			id := store.NewID()
-			_, err := s.startAgent(t.Context(), id, false, agentRequest{CWD: previous.CWD, WS: body.WS}, p, p.Path)
+			_, err := s.startAgent(t.Context(), id, false, agentRequest{CWD: previous.CWD, WS: body.WS}, s.fixtureLaunch(previous.CWD, p, p.Path))
 			if !errors.Is(err, stop) {
 				t.Fatalf("launch did not reach the environment hook: %v", err)
 			}

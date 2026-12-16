@@ -97,6 +97,38 @@ func TestDashDynamicENVDoesNotReuseAliasDefinitions(t *testing.T) {
 	assertOnlyPersonaAlias(t, aliases)
 }
 
+func TestAliasCacheFollowsXDGConfigHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	newCLIFixture(t)
+	t.Setenv("HOME", t.TempDir())
+	fixtureAliasBash(t, ". \"$XDG_CONFIG_HOME/aliases\"\n")
+	// Two installations share the same shell, rc file, PATH and cache.
+	config := func(engine string) string {
+		dir := t.TempDir()
+		writeAliasFixture(t, filepath.Join(dir, "aliases"), "alias persona='"+engine+"'\n", 0600)
+		return dir
+	}
+	first, second := config("claude"), config("codex")
+	t.Setenv("XDG_CONFIG_HOME", first)
+	checkAliasCacheChange(t, "claude", "codex", func() { t.Setenv("XDG_CONFIG_HOME", second) })
+
+	link := filepath.Join(t.TempDir(), "current")
+	if err := os.Symlink(second, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", link)
+	checkAliasCacheChange(t, "codex", "claude", func() {
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(first, link); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestZshAliasCachesFollowZDOTDIR(t *testing.T) {
 	if isolate(t) {
 		return
