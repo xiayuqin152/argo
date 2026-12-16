@@ -210,7 +210,16 @@
 .chat-plan [data-status="in_progress"] { background: color-mix(in srgb, var(--agent-working) 9%, transparent); font-weight: 500; color: var(--foreground); }
 .chat-plan [data-status="in_progress"] .chat-plan-dot { width: 8px; height: 8px; background: var(--agent-working); box-shadow: 0 0 0 3px color-mix(in srgb, var(--agent-working) 22%, transparent); animation: chat-pulse 1.5s ease-in-out infinite; }
 .chat-plan [data-status="pending"] .chat-plan-dot { width: 10px; height: 10px; border: 1.5px solid var(--muted-foreground); }
-.chat-earlier, .chat-next { margin: 6px 0 20px; }
+.chat-page {
+  display: flex; margin: 0 auto 16px; min-height: 28px; padding: 4px 12px;
+  align-items: center; gap: 9px; background: none; border: 0; border-radius: var(--radius-sm);
+  font: inherit; font-size: var(--fs-sm); color: var(--muted-foreground); cursor: pointer;
+}
+.chat-page::before, .chat-page::after { content: ''; width: 26px; height: 1px; background: var(--border); }
+.chat-page:hover, .chat-page:focus-visible { background: var(--accent); color: var(--foreground); }
+.chat-page[aria-busy="true"] { cursor: progress; color: var(--foreground); }
+.chat-page[aria-busy="true"]::before, .chat-page[aria-busy="true"]::after { background: currentColor; }
+.chat-next { margin-block: 14px 0; }
 .chat-jump { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 8; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 13px; border-radius: 9999px; background: color-mix(in srgb, var(--popover) 88%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); box-shadow: var(--shadow-floating); transition: transform .14s ease, background-color .14s, border-color .14s; }
 .chat-jump:hover { transform: translateX(-50%) translateY(-1px); background: var(--popover); }
 .chat-jump .i { width: 13px; height: 13px; }
@@ -743,7 +752,6 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   [data-workspace-mode="session"] :is(.chat-navigation, .chat-scroll, .chat-attention, .chat-dock) {
     padding-inline: var(--chat-rail-gutter) var(--chat-gutter);
     & > :not(button) { width: min(100%, var(--chat-width)); margin-inline: auto; }
-    & > :is(.chat-earlier, .chat-next) { margin-inline-start: max(0px, calc((100% - var(--chat-width)) / 2)); }
   }
 }
 [data-workspace-mode="session"] .chat-list { gap: 9px; }

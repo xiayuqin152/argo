@@ -846,6 +846,76 @@ try {
   ok(await ev(`testPane.chat.jump.innerText.includes('有新消息') && testPane.chat.input.value === savedDraft`), '后续工具动作不覆盖未读消息或草稿');
   await ev(`testPane.chat.jump.click(); 0`);
   await until(`testPane.chat.jump.hidden && testPane.chat.list.innerText.includes('草稿恢复验证结束')`, '回到最新后呈现新消息');
+  // A long native run can have hundreds of tool steps between short
+  // messages. Cross both boundaries through the real renderer and scroller.
+  await ev(`(async () => {
+    const c = testPane.chat;
+    window.historyFixture = { api:c.api, setting:__loom.app.settings.chatContinuous, before:[], after:[], rows:[] };
+    const f = historyFixture;
+    f.rows = Array.from({length:1200}, (_, i) => {
+      const n = i % 300, id = 'scroll-' + i;
+      const base = { id, offset:i*8, at:new Date(1763210000000+i*1500).toISOString() };
+      if (n % 43 === 0) return { ...base, type:'message', role:n%86 ? 'assistant' : 'user',
+        text:'历史段落 ' + i + '，验证中英文和 emoji 🔎。' + '这段话应在加载前后保持原位。'.repeat(5) };
+      return { ...base, type:'tool', name:'read_file', call:'r'+i, text:'{"path":"src/main.go"}', completed:true };
+    });
+    c.api = { ...f.api, terminalChat: async (id, q) => {
+      const end = q.before != null ? q.before/8 : q.after != null ? Math.min(f.rows.length, q.after/8+300) : f.rows.length;
+      const start = q.after != null ? q.after/8 : Math.max(0, end-300);
+      if (q.before != null) { f.before.push(q.before); await new Promise(resolve => setTimeout(resolve, 130)); }
+      if (q.after != null) f.after.push(q.after);
+      return { ...samplePage, start:start*8, end:end*8, newer:end<f.rows.length, items:f.rows.slice(start, end) };
+    }};
+    f.wheel = deltaY => c.scroller.dispatchEvent(new WheelEvent('wheel', {deltaY, bubbles:true}));
+    f.top = id => [...c.list.querySelectorAll('.chat-message')].find(m=>m._chatIds?.includes(id))?.getBoundingClientRect().top;
+    f.up = () => { c.markUserScrollIntent({away:true}); c.scroller.scrollTop = 0; f.wheel(-50); };
+    c.bottom(); await c.load('latest');
+  })()`);
+  await until(`!testPane.chat.loading && testPane.chat.start === 7200 && testPane.chat.scroller.scrollHeight > testPane.chat.scroller.clientHeight`, '工具密集会话首屏仍保持真实分页');
+  ok(await ev(`testPane.chat.continuousHistory && testPane.chat.earlier.innerText.trim() === '更早的消息' && testPane.chat.items.size === 300`), '默认连续阅读，隐藏跨页工具配对信息');
+  await ev(`(() => {
+    const c = testPane.chat, f = historyFixture;
+    c.input.focus(); c.markUserScrollIntent({away:true}); c.scroller.scrollTop=0;
+    f.first = f.top('scroll-900');
+    f.wheel(-35); f.wheel(-50); f.wheel(-50);
+  })()`);
+  await until(`testPane.chat.start === 4800 && !testPane.chat.loading`, '滚到顶部自动补入上一页');
+  await sleep(180);
+  ok(await ev(`historyFixture.before.length === 1 && document.activeElement === testPane.chat.input && Math.abs(historyFixture.top('scroll-900') - historyFixture.first) <= 2 && testPane.chat.items.size === 600`), '反复滚轮只读取一次，相同消息位置和输入焦点不变');
+  await ev(`(async () => {
+    const f=historyFixture, c=testPane.chat;
+    f.rows.push({id:'scroll-fresh', offset:9600, type:'message', role:'assistant', text:'新的验证结果'});
+    await c.load('tail');
+  })()`);
+  ok(await ev(`testPane.chat.tailEnd === 9608 && !testPane.chat.items.has('scroll-fresh') && Math.abs(historyFixture.top('scroll-900') - historyFixture.first) <= 2`), '阅读期间的新增回复只提示，不移动当前消息');
+  await ev(`historyFixture.up()`);
+  await until(`!testPane.chat.loading && testPane.chat.mode === 'history' && !testPane.chat.next.hidden`, '继续上翻淘汰最远一侧，保留后续消息入口');
+  await ev(`(() => { const c = testPane.chat; c.scroller.scrollTop=c.scroller.scrollHeight; historyFixture.wheel(50); })()`);
+  await until(`!testPane.chat.loading && testPane.chat.mode === 'latest' && testPane.chat.items.has('scroll-fresh')`, '向下滚动可连续返回最新消息');
+  ok(await ev(`testPane.chat.items.size <= 900 && testPane.chat.windowPage.byId.size === testPane.chat.windowPage.items.length`), '跨页后缓存有界且消息不重复');
+  await ev(`(async () => {
+    const f = historyFixture, c = testPane.chat;
+    __loom.app.settings.chatContinuous = false;
+    c.bottom(); await c.load('latest'); f.before.length = 0; f.up();
+  })()`);
+  await sleep(220);
+  ok(await ev(`historyFixture.before.length === 0 && !testPane.chat.earlier.hidden`), '关闭连续阅读后保留手动翻页');
+  await ev(`testPane.chat.earlier.click(); 0`);
+  await until(`!testPane.chat.loading && testPane.chat.mode === 'history' && testPane.chat.items.size === 300`, '关闭自动加载仍能按页阅读');
+  await ev(`(async () => {
+    const f = historyFixture, c = testPane.chat;
+    __loom.app.settings.chatContinuous = true;
+    f.rows = f.rows.slice(0, 1200).map((item, n) => ({ id:item.id, offset:item.offset, type:'tool',
+      name:'read_file', text:'{"path":"src/test.go"}', call:'read-' + n, completed:true }));
+    f.before.length = 0; c.userScrollAwayUntil = 0; c.bottom(); await c.load('latest');
+  })()`);
+  await until(`historyFixture.before.length === 1 && testPane.chat.items.size === 600 && !testPane.chat.loading`, '全是折叠工具时，首屏只自动补读一次');
+  await ev(`testPane.chat.load('tail')`);
+  ok(await ev(`historyFixture.before.length === 1 && testPane.chat.stuck && testPane.chat.mode === 'latest' && testPane.chat.jump.hidden`), '短页轮询仍跟随最新，不继续翻历史');
+  await ev(`(() => {
+    const c = testPane.chat; c.api = historyFixture.api; __loom.app.settings.chatContinuous = historyFixture.setting;
+    delete window.historyFixture;
+  })()`);
   await ev(`(async () => {
     Object.assign(samplePage, savedPage);
     const c = testPane.chat;
