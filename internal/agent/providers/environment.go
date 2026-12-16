@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/store"
 	"loom/internal/agent/telemetry"
 	"loom/internal/hostenv"
@@ -31,6 +32,36 @@ func ChildEnvironment(environ []string) []string {
 		}
 	}
 	return UTF8Locale(hostenv.ToolPathEnv(result))
+}
+
+// IsNativeCommand identifies the standard executable. A shell alias can
+// share its name while selecting a different account, model or home.
+func IsNativeCommand(p model.Profile) bool {
+	return !p.Alias && (p.Engine == "claude" || p.Engine == "codex") && filepath.Base(p.Command) == p.Engine
+}
+
+// AgentHomeEnvironment keeps a standard CLI, a declared profile and a
+// verified native continuation on the selected home. An undeclared wrapper
+// starting a new conversation keeps the calling shell's environment.
+func AgentHomeEnvironment(env []string, m model.Manifest) []string {
+	p := m.Profile
+	if p.Engine != "claude" && p.Engine != "codex" {
+		return env
+	}
+	home := firstNonEmpty(m.NativeHome, p.NativeHome)
+	if p.NativeHome != "" || p.Engine == "codex" && m.ForkSourceID != "" {
+		return nativeHomeEnvironment(env, p.Engine, home)
+	}
+	if IsNativeCommand(p) {
+		// Keep an inherited alias or an implicit default when it already
+		// selects this account. Only override a different login home.
+		if current, _ := EffectiveHome(p, env); SameSessionDir(current, home) {
+			return env
+		}
+	} else if !m.Resume || !SameSessionDir(home, TranscriptHome(p.Engine, m.Transcript)) {
+		return env
+	}
+	return nativeHomeEnvironment(env, p.Engine, home)
 }
 
 // RunCLIEnvironment exposes only this run's built-in command; the executable

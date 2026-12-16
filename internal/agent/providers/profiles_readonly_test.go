@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 
 	"loom/internal/agent/model"
@@ -61,7 +62,7 @@ func TestSnapshotProfilesDoesNotScheduleDiscovery(t *testing.T) {
 			}
 			detector.Lock()
 			key, scanned, running, finished := detector.key, detector.scanned, detector.running, detector.finished
-			clis := append([]CLI(nil), detector.clis...)
+			clis := slices.Clone(detector.clis)
 			detector.Unlock()
 			for range 2 {
 				profiles, err := SnapshotProfiles()

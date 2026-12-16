@@ -192,13 +192,16 @@ func (h *queueHub) nativeDeliverMode(ctx context.Context, run string, q *runQueu
 	if m.Profile.Engine != t.engine {
 		return false, false, markNotSent(errWakeOrigin)
 	}
-	origin := managedOrigin(m)
-	if clearing, err := q.codexClearing(run, origin.Session, m.LaunchID); err != nil || clearing {
+	origin, binding := managedBinding(m)
+	if clearing, err := q.codexClearing(m, binding); err != nil || clearing {
 		return false, false, markNotSent(err)
 	}
 	if !origin.Valid() {
 		return false, false, nil
 	}
+	// A profile alias can be redirected after this receipt is persisted.
+	home := providers.SessionDir(providers.RunSessionHomeFor(m, binding))
+	rollout := providers.SessionDir(binding.Transcript)
 	if it.Source == debateSource {
 		origin, err = h.s.debate().queueIdentity(run, it.ID, true)
 		if err != nil {
@@ -207,7 +210,7 @@ func (h *queueHub) nativeDeliverMode(ctx context.Context, run string, q *runQueu
 		if !origin.Valid() {
 			return false, false, nil
 		}
-	} else if it.Target != nil && !it.Target.Matches(origin) {
+	} else if it.Target != nil && !it.matchesTarget(origin, home) {
 		return false, false, markNotSent(errWakeOrigin)
 	}
 
@@ -216,7 +219,11 @@ func (h *queueHub) nativeDeliverMode(ctx context.Context, run string, q *runQueu
 	beforeHidden := slices.Clone(q.hidden)
 	prepared := it
 	prepared.Target = &origin
-	prepared.Native = &nativeHandoff{State: nativeUnknown, Note: nativePreparingNote, home: providers.NativeHome(m), terminal: t.info.ID, input: queueInputOf(m, it.Text)}
+	prepared.Native = &nativeHandoff{
+		State: nativeUnknown, Note: nativePreparingNote, terminal: t.info.ID,
+		home:  home,
+		input: queueInputAt(m.LaunchID, rollout, it.Text),
+	}
 	prepared.DeliveryUnknown = nativePreparingNote
 	i := indexOf(q.doc.Items, it.ID)
 	if i < 0 {
@@ -256,7 +263,7 @@ func (h *queueHub) nativeDeliverMode(ctx context.Context, run string, q *runQueu
 		if current.LaunchID != m.LaunchID {
 			return errQueueLaunchChanged
 		}
-		input = q.submissionInput(m, it)
+		input = q.submissionInput(it.ID, queueInputAt(m.LaunchID, rollout, it.Text))
 		if err := ctx.Err(); err != nil {
 			return err
 		}

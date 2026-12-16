@@ -32,6 +32,40 @@ type modelSwitch struct {
 	Resume   *resumeResult `json:"resume,omitempty"`
 }
 
+// A /model command can span several screen reads and a slow API call.
+// The same CLI can select another copy of the ID in the meantime. A new
+// Claude session may create its first transcript while running the command.
+type modelSwitchTarget struct {
+	origin               terminalAgentIdentity
+	launch, path, native string
+}
+
+func newModelSwitchTarget(origin terminalAgentIdentity, launch, path string) modelSwitchTarget {
+	return modelSwitchTarget{origin: origin, launch: launch, path: providers.SessionDir(path), native: nativeSource(path)}
+}
+
+func (t modelSwitchTarget) matchesRecord(path string) bool {
+	return t.path != "" && t.path == providers.SessionDir(path) && (t.native == "" || t.native == nativeSource(path))
+}
+
+func (t modelSwitchTarget) matchesRun(m model.Manifest) bool {
+	origin, binding := managedBinding(m)
+	return m.LaunchID == t.launch && t.origin.Matches(origin) && t.matchesRecord(providers.RunTranscriptFor(m, binding))
+}
+
+func (s *Server) verifyManualModel(ctx context.Context, id string, t modelSwitchTarget) error {
+	ms, err := s.manualInputSession(ctx, id, t.origin)
+	if err != nil {
+		return err
+	}
+	if !t.matchesRecord(ms.Transcript) {
+		return errWakeOrigin
+	}
+	return nil
+}
+
+const modelSwitchMoved = "原聊天会话已变化，请在终端确认模型切换结果"
+
 func validateSwitchModelID(raw string) (string, error) {
 	id := strings.TrimSpace(raw)
 	if id == "" {
@@ -86,11 +120,14 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		fail(w, invalid("这个 CLI 的 /model 不带模型名，请用「打开 /model」在终端里选"))
 		return
 	}
-	if target != nil && (target.Run != run || !target.Matches(managedOrigin(m))) {
+	origin, binding := managedBinding(m)
+	if target != nil && (target.Run != run || !target.Matches(origin)) {
 		writeError(w, http.StatusConflict, withCode(markNotSent(errWakeOrigin), "session_changed"))
 		return
 	}
+	command := newModelSwitchTarget(origin, m.LaunchID, providers.RunTranscriptFor(m, binding))
 	deliverRes, err := s.deliverContext(ctx, run, "/model "+id, DeliverOptions{
+		modelSwitch:   &command,
 		Submit:        true,
 		Source:        "model",
 		When:          "now",
@@ -125,11 +162,11 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 	since := deliverRes.submittedAt.Truncate(time.Millisecond).Add(-time.Nanosecond)
 	var recorded bool
 	out, ok, cancelled := waitClaudeModelOutput(r, func() (string, bool) {
-		text, found := providers.ClaudeLocalCommandAfter(m, since)
+		text, found := providers.ClaudeLocalCommandAfterPath(command.path, since)
 		recorded = found
 		return text, found
 	}, func(allowConfirm bool) (string, bool) {
-		return s.confirmClaudeModelSwitch(ctx, deliverRes.terminalID, &m, target, allowConfirm)
+		return s.confirmClaudeModelSwitch(ctx, deliverRes.terminalID, command, allowConfirm)
 	})
 	if cancelled {
 		return
@@ -156,6 +193,9 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			return err
 		}
+		if !command.matchesRun(cur) {
+			return errWakeOrigin
+		}
 		updated, err := providers.WithModel(cur.Profile, id)
 		if err != nil {
 			return err
@@ -163,6 +203,10 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		cur.Profile = updated
 		return store.Write(run, "manifest.json", cur)
 	}); err != nil {
+		if errors.Is(err, errWakeOrigin) {
+			writeJSON(w, http.StatusOK, modelSwitch{Message: modelSwitchMoved})
+			return
+		}
 		log.Printf("agent %s: sync model selection: %v", run, err)
 	}
 	s.agents.publish(agentEvent{Run: run, WS: m.WorkspaceID})
@@ -254,6 +298,7 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, withCode(markNotSent(errWakeOrigin), "session_changed"))
 		return
 	}
+	command := newModelSwitchTarget(liveOrigin, "", transcriptPath)
 	since := time.Now().Add(-time.Millisecond)
 	pasted := string(bracketedPaste("/model " + id))
 	err = s.writeTerminalInputContext(r.Context(), termID, terminalInput{
@@ -261,7 +306,7 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 		Submit:      true,
 		Guard:       true,
 		automatic:   true,
-		modelSwitch: true,
+		modelSwitch: &command,
 		origin:      *body.Target,
 		Target:      body.Target,
 	})
@@ -270,9 +315,9 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, ok, cancelled := waitClaudeModelOutput(r, func() (string, bool) {
-		return providers.ClaudeLocalCommandAfterPath(transcriptPath, since)
+		return providers.ClaudeLocalCommandAfterPath(command.path, since)
 	}, func(allowConfirm bool) (string, bool) {
-		return s.confirmClaudeModelSwitch(r.Context(), termID, nil, body.Target, allowConfirm)
+		return s.confirmClaudeModelSwitch(r.Context(), termID, command, allowConfirm)
 	})
 	if cancelled {
 		keepAttempt(w)
@@ -285,6 +330,10 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 	}
 	if !strings.HasPrefix(out, "Set model to") {
 		writeJSON(w, http.StatusOK, modelSwitch{Message: out})
+		return
+	}
+	if err := s.verifyManualModel(r.Context(), termID, command); err != nil {
+		writeJSON(w, http.StatusOK, modelSwitch{Message: modelSwitchMoved})
 		return
 	}
 	s.terminalObservations.clearManualSession(termID, time.Now())
@@ -301,7 +350,7 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 // under lockSubmit when allowConfirm is true. PreModelSwitch hook asks and
 // billing consent prompts are never auto-confirmed; instead they fail fast
 // with a clear message both before and after cache confirmation.
-func (s *Server) confirmClaudeModelSwitch(ctx context.Context, termID string, managed *model.Manifest, target *terminalAgentIdentity, allowConfirm bool) (blockedMsg string, confirmed bool) {
+func (s *Server) confirmClaudeModelSwitch(ctx context.Context, termID string, command modelSwitchTarget, allowConfirm bool) (blockedMsg string, confirmed bool) {
 	if s == nil || s.PTY == nil || termID == "" {
 		return "", false
 	}
@@ -326,26 +375,6 @@ func (s *Server) confirmClaudeModelSwitch(ctx context.Context, termID string, ma
 		return "", false
 	}
 	defer unlock()
-	info, err := s.PTY.GetContext(ctx, termID)
-	if err != nil || !info.Alive {
-		return "", false
-	}
-	if managed != nil {
-		if a := agentOf(info); a == nil || a.Run != managed.ID || a.Launch != managed.LaunchID {
-			return "", false
-		}
-		if target != nil {
-			cur, merr := store.Manifest(managed.ID)
-			if merr != nil || !target.Matches(managedOrigin(cur)) {
-				return "", false
-			}
-		}
-	} else if target != nil {
-		uEngine, _, _, liveOrigin, _ := chatLiveUnmanagedIdentity(s, info)
-		if uEngine != "claude" || !liveOrigin.Valid() || !target.Matches(liveOrigin) {
-			return "", false
-		}
-	}
 	sc, err = modelSwitchScreen(s.PTY, ctx, termID)
 	if err != nil {
 		return "", false
@@ -359,12 +388,30 @@ func (s *Server) confirmClaudeModelSwitch(ctx context.Context, termID string, ma
 	default:
 		return "", false
 	}
+	// Rebind after the final screen read, immediately before the Enter.
 	if ctx.Err() != nil {
 		return "", false
 	}
-	if managed != nil {
+	if run := command.origin.Run; run != "" {
+		var info ptyd.Info
+		info, err = s.PTY.GetContext(ctx, termID)
+		if err != nil || !info.Alive {
+			return "", false
+		}
+		a := agentOf(info)
+		if a == nil || a.Run != run || a.Launch != command.launch {
+			return "", false
+		}
+		var cur model.Manifest
+		cur, err = store.Manifest(run)
+		if err != nil || !command.matchesRun(cur) {
+			return "", false
+		}
 		err = s.writeAgentInputContext(ctx, info, []byte("\r"), true)
 	} else {
+		if err := s.verifyManualModel(ctx, termID, command); err != nil {
+			return "", false
+		}
 		err = s.writeOriginInput(ctx, termID, []byte("\r"), true)
 	}
 	if err != nil {

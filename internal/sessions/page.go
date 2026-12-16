@@ -210,25 +210,31 @@ func chatUserPromptBaseID(engine string, it providers.ChatItem) string {
 // ReadPage reads the page that ends at before (0: the end of the file),
 // going back until about messages messages were found.
 func ReadPage(ctx context.Context, engine, path string, before int64, messages int) (Page, error) {
-	return readPage(ctx, engine, path, before, messages, false)
+	return Session{Engine: engine, Transcript: path}.ReadPage(ctx, before, messages)
+}
+
+func (s Session) ReadPage(ctx context.Context, before int64, messages int) (Page, error) {
+	return s.readPage(ctx, before, messages, false, pageScanBytes)
 }
 
 // ReadChatPage reuses the complete-record pagination with rich native blocks.
 // It keeps the legacy pageSteps window size so existing unbounded chat clients
 // keep their page boundary contract while bounded/around paths pass narrower limits.
 func ReadChatPage(ctx context.Context, engine, path string, before int64) (Page, error) {
-	return readPage(ctx, engine, path, before, pageSteps, true)
-}
-func readPage(ctx context.Context, engine, path string, before int64, messages int, chat bool) (Page, error) {
-	return readPageBudget(ctx, engine, path, before, messages, chat, pageScanBytes)
+	return readPageBudget(ctx, engine, path, before, pageSteps, true, pageScanBytes)
 }
 
 func readPageBudget(ctx context.Context, engine, path string, before int64, messages int, chat bool, budget int64) (Page, error) {
-	f, _, size, err := openTranscriptContext(ctx, path)
+	return Session{Engine: engine, Transcript: path}.readPage(ctx, before, messages, chat, budget)
+}
+
+func (s Session) readPage(ctx context.Context, before int64, messages int, chat bool, budget int64) (Page, error) {
+	f, _, size, err := s.openTranscript(ctx)
 	if err != nil {
 		return Page{}, err
 	}
 	defer f.Close()
+	engine := s.Engine
 	if before == 0 {
 		before = size
 	}
@@ -247,21 +253,28 @@ func readPageBudget(ctx context.Context, engine, path string, before int64, mess
 
 // ReadPageAfter reads the page that starts at after, going forward.
 func ReadPageAfter(ctx context.Context, engine, path string, after int64, messages int) (Page, error) {
-	return readPageAfter(ctx, engine, path, after, messages, false)
+	return Session{Engine: engine, Transcript: path}.ReadPageAfter(ctx, after, messages)
 }
+
+func (s Session) ReadPageAfter(ctx context.Context, after int64, messages int) (Page, error) {
+	return s.readPageAfter(ctx, after, messages, false, pageScanBytes)
+}
+
 func ReadChatPageAfter(ctx context.Context, engine, path string, after int64) (Page, error) {
-	return readPageAfter(ctx, engine, path, after, pageSteps, true)
-}
-func readPageAfter(ctx context.Context, engine, path string, after int64, messages int, chat bool) (Page, error) {
-	return readPageAfterBudget(ctx, engine, path, after, messages, chat, pageScanBytes)
+	return readPageAfterBudget(ctx, engine, path, after, pageSteps, true, pageScanBytes)
 }
 
 func readPageAfterBudget(ctx context.Context, engine, path string, after int64, messages int, chat bool, budget int64) (Page, error) {
-	f, _, size, err := openTranscriptContext(ctx, path)
+	return Session{Engine: engine, Transcript: path}.readPageAfter(ctx, after, messages, chat, budget)
+}
+
+func (s Session) readPageAfter(ctx context.Context, after int64, messages int, chat bool, budget int64) (Page, error) {
+	f, _, size, err := s.openTranscript(ctx)
 	if err != nil {
 		return Page{}, err
 	}
 	defer f.Close()
+	engine := s.Engine
 	if err := checkCursor(f, after, size); err != nil {
 		return Page{}, err
 	}
@@ -278,23 +291,28 @@ func readPageAfterBudget(ctx context.Context, engine, path string, after int64, 
 // ReadPageAround reads a page around the record at offset (a full-text hit):
 // a few messages before it and a page after it, so the hit is near the top.
 func ReadPageAround(ctx context.Context, engine, path string, offset int64) (Page, error) {
-	return readPageAround(ctx, engine, path, offset, false)
+	return Session{Engine: engine, Transcript: path}.ReadPageAround(ctx, offset)
+}
+
+func (s Session) ReadPageAround(ctx context.Context, offset int64) (Page, error) {
+	return s.readPageAround(ctx, offset, false)
 }
 
 func ReadChatPageAround(ctx context.Context, engine, path string, offset int64) (Page, error) {
-	return readPageAround(ctx, engine, path, offset, true)
+	return Session{Engine: engine, Transcript: path}.readPageAround(ctx, offset, true)
 }
 
-func readPageAround(ctx context.Context, engine, path string, offset int64, chat bool) (Page, error) {
+func (s Session) readPageAround(ctx context.Context, offset int64, chat bool) (Page, error) {
 	// Zero names the first record here; backward paging uses zero for EOF.
 	if offset == 0 {
-		return readPageAfter(ctx, engine, path, 0, PageMessages, chat)
+		return s.readPageAfter(ctx, 0, PageMessages, chat, pageScanBytes)
 	}
-	f, _, size, err := openTranscriptContext(ctx, path)
+	f, _, size, err := s.openTranscript(ctx)
 	if err != nil {
 		return Page{}, err
 	}
 	defer f.Close()
+	engine := s.Engine
 	if err := checkCursor(f, offset, size); err != nil {
 		return Page{}, err
 	}
@@ -325,15 +343,59 @@ func openTranscript(path string) (*os.File, int64, error) {
 // Every page and navigation cursor ends at a complete line. Scan an
 // unfinished tail in cancellable chunks, using the opened file's stamp.
 func openTranscriptContext(ctx context.Context, path string) (*os.File, providers.TranscriptStamp, int64, error) {
+	return Session{Transcript: path}.openTranscript(ctx)
+}
+
+// CheckRecord ties a read to the file in the published index. A live CLI
+// can append while a page is open. Reuse the index's bounded prefix check.
+func (s Session) CheckRecord(f *os.File, info os.FileInfo) error {
+	stamp := providers.StampTranscript(info)
+	if s.record.stamp == (providers.TranscriptStamp{}) || stamp == s.record.stamp {
+		return nil
+	}
+	// A full handoff has already closed its descriptor. Only growth on
+	// that same file needs a second look at the prefix.
+	if stamp.Identity != s.record.stamp.Identity || stamp.Size <= s.record.stamp.Size {
+		return ErrSourceChanged
+	}
+	if f == nil {
+		var err error
+		f, err = os.Open(s.Transcript)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		current, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(current, info) {
+			return ErrSourceChanged
+		}
+	}
+	head, err := appendedHead(f, s.record.stamp, s.record.head, stamp)
+	if err != nil {
+		return err
+	}
+	if head == "" {
+		return ErrSourceChanged
+	}
+	return nil
+}
+
+func (s Session) openTranscript(ctx context.Context) (*os.File, providers.TranscriptStamp, int64, error) {
 	var stamp providers.TranscriptStamp
 	if err := ctx.Err(); err != nil {
 		return nil, stamp, 0, err
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(s.Transcript)
 	if err != nil {
 		return nil, stamp, 0, err
 	}
 	info, err := f.Stat()
+	if err == nil {
+		err = s.CheckRecord(f, info)
+	}
 	if err != nil {
 		f.Close()
 		return nil, stamp, 0, err

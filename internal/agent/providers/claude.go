@@ -22,6 +22,7 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
+	"loom/internal/paths"
 )
 
 // claudeProjectPathMax is Claude Code's limit on a project directory name.
@@ -245,14 +246,11 @@ func ClaudeTranscriptPath(home, cwd, id string) string {
 }
 
 func claudeHome(m model.Manifest) string {
-	if m.NativeHome != "" {
-		return m.NativeHome
+	if home := firstNonEmpty(m.NativeHome, m.Profile.NativeHome); home != "" {
+		return cleanCLIPath(home)
 	}
-	if h := os.Getenv("CLAUDE_CONFIG_DIR"); h != "" {
-		return h
-	}
-	h, _ := os.UserHomeDir()
-	return filepath.Join(h, ".claude")
+	home, _ := defaultNativeHome("claude", os.Getenv)
+	return cleanCLIPath(home)
 }
 
 // claudeSession is the accumulated state of one run's native transcripts.
@@ -478,7 +476,11 @@ func ClaudeRunTranscript(m model.Manifest) string { return claudeTranscript(m, B
 
 func claudeTranscript(m model.Manifest, binding Binding) string {
 	if binding.Transcript == "" && binding.SessionID != "" {
-		return ClaudeTranscriptPath(claudeHome(m), m.CWD, binding.SessionID)
+		home := RunSessionHomeFor(m, binding)
+		if home == "" {
+			return ""
+		}
+		return ClaudeTranscriptPath(home, m.CWD, binding.SessionID)
 	}
 	// When Claude Code resumes a session from another directory (such as a git
 	// worktree), its hook payload synthesizes transcript_path from the current
@@ -486,12 +488,14 @@ func claudeTranscript(m model.Manifest, binding Binding) string {
 	// transcript. Fall back to the existing transcript for the same session ID.
 	if binding.SessionID != "" && claudeTranscriptOf(binding.SessionID, binding.Transcript) {
 		if _, err := os.Stat(binding.Transcript); errors.Is(err, os.ErrNotExist) {
-			if binding.SessionID == m.RootSessionID && claudeTranscriptOf(m.RootSessionID, m.Transcript) {
+			home := TranscriptHome("claude", binding.Transcript)
+			if binding.SessionID == m.RootSessionID && claudeTranscriptOf(m.RootSessionID, m.Transcript) &&
+				paths.SameDir(home, TranscriptHome("claude", m.Transcript)) {
 				if _, merr := os.Stat(m.Transcript); merr == nil {
 					return m.Transcript
 				}
 			}
-			resolved := ClaudeTranscriptPath(claudeHome(m), m.CWD, binding.SessionID)
+			resolved := ClaudeTranscriptPath(home, m.CWD, binding.SessionID)
 			if resolved != "" && resolved != binding.Transcript {
 				if _, rerr := os.Stat(resolved); rerr == nil {
 					return resolved
@@ -576,7 +580,12 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 		return
 	}
 	binding := BindExplicit(m)
-	path := claudeTranscript(m, binding)
+	path := binding.Transcript
+	// Only a managed hook can supply a synthetic worktree path. A history
+	// read with an explicit path must never search a sibling project.
+	if m.ID != "" || path == "" {
+		path = claudeTranscript(m, binding)
+	}
 	if path == "" {
 		s.Source = "Waiting for the native session to start"
 		return

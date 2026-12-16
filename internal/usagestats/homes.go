@@ -107,7 +107,7 @@ func discoverHomes() ([]Home, []UncoveredProfile, []string) {
 			continue
 		}
 		key := defaults[p.Engine]
-		if filepath.Base(p.Command) == p.Engine {
+		if providers.IsNativeCommand(p) {
 			add(key, name)
 			continue
 		}
@@ -122,7 +122,13 @@ func discoverHomes() ([]Home, []UncoveredProfile, []string) {
 				Reason: "包装脚本改写了 home，但 profile 未声明 native_home、脚本里的目录也无法确定；它写入其他目录的 transcript 未计入",
 			})
 		case providers.WrapperSharedHome:
-			shared[key] = append(shared[key], Wrapper{Name: name, Command: p.Command, Models: p.Models})
+			// Retain all model rules, but only offer an edit of the
+			// profile that a command-only write will actually change.
+			command := p.Command
+			if target, _ := providers.CommandProfile(profiles, command); target.Name != p.Name {
+				command = ""
+			}
+			shared[key] = append(shared[key], Wrapper{Name: name, Command: command, Models: p.Models})
 		}
 	}
 

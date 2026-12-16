@@ -96,7 +96,8 @@ type queueItem struct {
 	// (errPasted, BG129-01). The message stays first.
 	Pasted *pastedMark `json:"pasted,omitempty"`
 	// Target is server-owned; constrained items persist only in queue-session.json.
-	Target *terminalAgentIdentity `json:"target,omitempty"`
+	Target     *terminalAgentIdentity `json:"target,omitempty"`
+	targetHome string                 // captured with Target, stored privately in sessionQueueItem
 	// DeliveryUnknown survives reloads and queue reordering. The native CLI
 	// or PTY may already have accepted this text, so neither path may resend it.
 	DeliveryUnknown string `json:"deliveryUnknown,omitempty"`
@@ -183,10 +184,20 @@ type queueDoc struct {
 type codexClear struct {
 	Session string `json:"session"`
 	Launch  string `json:"launch"`
+	Home    string `json:"home,omitempty"`
 }
 
-func (c *codexClear) blocks(session, launch string) bool {
-	return c != nil && (session == "" || session == c.Session) && (launch == "" || launch == c.Launch)
+// A copied thread ID in a different home is a new conversation. An
+// unbound gap or a legacy fence without a home is not evidence of a move.
+func (c *codexClear) covers(launch, session, home string) bool {
+	if c == nil || launch != "" && launch != c.Launch {
+		return false
+	}
+	return session == "" || session == c.Session && (home == "" || c.Home == "" || providers.SameSessionDir(c.Home, home))
+}
+
+func (c *codexClear) blocks(m model.Manifest, b providers.Binding) bool {
+	return c.covers(m.LaunchID, b.SessionID, providers.TranscriptHome("codex", b.Transcript))
 }
 
 const (
@@ -268,10 +279,7 @@ func (q *runQueue) markSentWithOffset(id string, offset int64, hasOffset bool) {
 }
 
 func manifestTranscriptPath(m model.Manifest) string {
-	path := managedChatTranscriptPath(m, managedOrigin(m))
-	if path == "" {
-		path = providers.RunTranscript(m)
-	}
+	_, path := managedChatSource(m)
 	return path
 }
 
@@ -736,7 +744,8 @@ func (h *queueHub) isCodexCleared(run, session, launch string) bool {
 	if err != nil {
 		return false
 	}
-	cleared, err := q.codexClearing(run, providers.LiveCodexThread(m), m.LaunchID)
+	b := providers.LiveCodexBinding(m)
+	cleared, err := q.codexClearing(m, b)
 	if err != nil {
 		log.Printf("queue %s: save Codex rebind: %v", run, err)
 	}
@@ -745,16 +754,20 @@ func (h *queueHub) isCodexCleared(run, session, launch string) bool {
 
 // Keep the fence during an unbound rollout gap. A confirmed session or CLI
 // launch change consumes it durably, including when the old thread is resumed.
-func (q *runQueue) codexClearing(run, session, launch string) (bool, error) {
+func (q *runQueue) codexClearing(m model.Manifest, b providers.Binding) (bool, error) {
+	return q.codexClearingIn(m, b.SessionID, providers.TranscriptHome("codex", b.Transcript))
+}
+
+func (q *runQueue) codexClearingIn(m model.Manifest, session, home string) (bool, error) {
 	mark := q.doc.CodexClear
 	if mark == nil {
 		return false, nil
 	}
-	if mark.blocks(session, launch) {
+	if mark.covers(m.LaunchID, session, home) {
 		return true, nil
 	}
 	q.doc.CodexClear = nil
-	if err := q.writeOrdinaryDoc(run); err != nil {
+	if err := q.writeOrdinaryDoc(m.ID); err != nil {
 		q.doc.CodexClear = mark
 		return false, err
 	}
@@ -1228,7 +1241,7 @@ func (h *queueHub) deliverReadyContext(ctx context.Context, run string, terms ma
 		}
 		notice := q.doc.Notice
 		preOffset, hasPreOffset := t.preWriteTranscriptEOF()
-		if err := h.writePTYWith(ctx, q, t, it, true, false, false); err != nil {
+		if err := h.writePTYWith(ctx, q, t, it, true, false, DeliverOptions{}); err != nil {
 			if errors.Is(err, errWakeOrigin) {
 				return n, h.discardSession(run, q, it, err)
 			}
@@ -1448,7 +1461,8 @@ type DeliverOptions struct {
 	// Origin is kept on an automation message (FT126-04).
 	Origin *QueueOrigin
 	// Target binds deferred automatic input to its creating conversation.
-	Target *terminalAgentIdentity
+	Target      *terminalAgentIdentity
+	bindCurrent bool // bind HTTP input at enqueue, validating an explicit target
 	// UserFirst (loomd's own 「续跑」) writes nothing while the user's own
 	// messages go first (AG-04, userFirst): the check runs under the run's
 	// queue lock right before the write and fails with errUserFirst.
@@ -1461,7 +1475,8 @@ type DeliverOptions struct {
 	CheckDraft bool
 	// KeepHold prevents User:true from releasing a HeldAt interrupt hold so
 	// out-of-band commands like /model do not unblock held queued messages.
-	KeepHold bool
+	KeepHold    bool
+	modelSwitch *modelSwitchTarget // source of the synchronous /model command
 }
 
 // DeliverResult says what Deliver did.
@@ -1602,6 +1617,26 @@ func (s *Server) deliverContext(ctx context.Context, run, text string, opt Deliv
 		}
 	}
 
+	it := queueItem{ID: opt.ID, Text: text, Images: images, Submit: opt.Submit, Source: opt.Source, Origin: opt.Origin, Target: opt.Target, attempt: opt.attempt, Created: time.Now().UTC(), NotBefore: opt.NotBefore.UTC()}
+	if it.ID == "" {
+		it.ID = queueID()
+	}
+	if opt.bindCurrent || it.Target != nil && it.Source != debateSource {
+		m, err := s.agents.manifestContext(ctx, run)
+		if err != nil {
+			return DeliverResult{}, markNotSent(err)
+		}
+		origin, binding := managedBinding(m)
+		if it.Target == nil || it.Target.Matches(origin) {
+			// A scheduled self-wake for an ended run may have no native
+			// identity. Keep that constraint so no later session inherits it.
+			it.Target = &origin
+			it.targetHome = providers.SessionDir(providers.RunSessionHomeFor(m, binding))
+		} else if opt.bindCurrent {
+			return DeliverResult{}, markNotSent(errWakeOrigin)
+		}
+	}
+
 	terms, err := s.queueTerminals(ctx)
 	if err != nil {
 		return DeliverResult{}, markNotSent(err)
@@ -1613,11 +1648,6 @@ func (s *Server) deliverContext(ctx context.Context, run, text string, opt Deliv
 	if !opt.NotBefore.IsZero() {
 		// Scheduled: kept whatever the terminal does now; at its time the
 		// queue rules decide (a closed run's messages move on resume).
-		id := opt.ID
-		if id == "" {
-			id = queueID()
-		}
-		it := queueItem{ID: id, Text: text, Images: images, Submit: opt.Submit, Source: opt.Source, Origin: opt.Origin, Target: opt.Target, attempt: opt.attempt, Created: time.Now().UTC(), NotBefore: opt.NotBefore.UTC()}
 		if err := q.mu.LockContext(ctx); err != nil {
 			return DeliverResult{}, markNotSent(err)
 		}
@@ -1682,11 +1712,6 @@ func (s *Server) deliverContext(ctx context.Context, run, text string, opt Deliv
 		}
 		return markNotSent(err)
 	}
-	id := opt.ID
-	if id == "" {
-		id = queueID()
-	}
-	it := queueItem{ID: id, Text: text, Images: images, Submit: opt.Submit, Source: opt.Source, Origin: opt.Origin, Target: opt.Target, attempt: opt.attempt, Created: time.Now().UTC()}
 	queueChanged := false
 	if err := q.mu.LockContext(ctx); err != nil {
 		return DeliverResult{}, preWrite(err)

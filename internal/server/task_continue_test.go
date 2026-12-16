@@ -2,7 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +15,100 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 )
+
+// Exercise the real handler with two copies of a thread, stopping a permitted
+// launch at AgentEnv before it needs a PTY.
+func TestContinueTaskKeepsRecordedSession(t *testing.T) {
+	for _, which := range []string{"other-home", "other-dir", "other-command", "other-profile", "other-alias", "symlink", "link-parent", "outside-link", "legacy", "stricter-history"} {
+		t.Run(which, func(t *testing.T) {
+			f := newResumeOriginFixture(t, "codex")
+			s, m := f.server, f.old
+			s.Exe = "/bin/false"
+			m.Leader = false
+			m.Profile.NativeHome = ""
+			cfg, err := json.Marshal(map[string]any{"profiles": []model.Profile{m.Profile}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(cfg))
+			ended, alias := time.Now().UTC(), false
+			task := providers.TaskMeta{ID: "finished", Profile: m.Profile.Name, Engine: m.Profile.Engine, CLI: m.Profile.Command,
+				ProfileAlias: &alias, SessionID: m.RootSessionID, NativeHome: m.NativeHome, Autonomy: providers.AutonomyReadonly,
+				Workdir: m.CWD, Status: providers.TaskDone, Created: ended, Finished: &ended}
+			home, refused := m.NativeHome, true
+			switch which {
+			case "other-home":
+				home = t.TempDir()
+				b, err := os.ReadFile(m.Transcript)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rel, err := filepath.Rel(m.NativeHome, m.Transcript)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(t, filepath.Join(home, rel), string(b))
+			case "other-dir":
+				task.Workdir = t.TempDir()
+			case "other-command":
+				task.CLI = "was-another-command"
+			case "other-profile":
+				task.Profile = task.CLI // would match the current command as a fallback
+			case "other-alias":
+				alias = true
+			case "symlink":
+				task.NativeHome, refused = filepath.Join(t.TempDir(), "same-home"), false
+				if err := os.Symlink(home, task.NativeHome); err != nil {
+					t.Fatal(err)
+				}
+			case "link-parent", "outside-link":
+				parent, target := t.TempDir(), m.CWD
+				if which == "outside-link" {
+					parent, target = target, parent
+				}
+				child := filepath.Join(target, "child")
+				if err := os.Mkdir(child, 0700); err != nil {
+					t.Fatal(err)
+				}
+				link := filepath.Join(parent, "link")
+				if err := os.Symlink(child, link); err != nil {
+					t.Fatal(err)
+				}
+				task.Workdir, refused = link+"/..", which == "outside-link"
+			case "legacy":
+				task.NativeHome, task.ProfileAlias, refused = "", nil, false
+			case "stricter-history":
+				task.Autonomy, m.Autonomy, refused = providers.AutonomyFull, providers.AutonomyReadonly, false
+			}
+			if err := store.Write(m.ID, "manifest.json", m); err != nil {
+				t.Fatal(err)
+			}
+			putTaskMeta(t, task)
+			calls := 0
+			s.LoginEnv = func() ([]string, error) {
+				calls++
+				return []string{"PATH=" + os.Getenv("PATH"), "CODEX_HOME=" + home}, nil
+			}
+			var got model.Manifest
+			s.AgentEnv = func(launch model.Manifest) ([]string, error) {
+				got = launch
+				return nil, errors.New("stop before PTY")
+			}
+			req := httptest.NewRequest(http.MethodPost, "/continue", strings.NewReader(`{"ws":"`+f.request.WS+`"}`))
+			req.SetPathValue("id", task.ID)
+			w := httptest.NewRecorder()
+			s.continueTask(w, req)
+			if refused {
+				runs, err := store.List()
+				if err != nil || len(runs) != 1 || got.ID != "" || w.Code != http.StatusBadRequest {
+					t.Errorf("task fork crossed %s: runs=%d err=%v status=%d %s", which, len(runs), err, w.Code, w.Body)
+				}
+			} else if got.Autonomy != providers.AutonomyReadonly || got.NativeHome != m.NativeHome || got.ForkSourceID != task.SessionID || calls != 1 {
+				t.Errorf("task fork failed to preserve launch settings: level=%s home=%q login calls=%d %s", got.Autonomy, got.NativeHome, calls, w.Body)
+			}
+		})
+	}
+}
 
 func putTaskMeta(t *testing.T, meta providers.TaskMeta) {
 	t.Helper()

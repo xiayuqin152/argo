@@ -19,6 +19,7 @@ import (
 	"loom/internal/install"
 	"loom/internal/loginenv"
 	"loom/internal/ptyd"
+	"loom/internal/worktreesetup"
 )
 
 // profileView is one agent CLI of GET /api/agents/profiles (api.md v1.21).
@@ -65,10 +66,11 @@ func (s *Server) agentProfiles(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]profileView, 0, len(profiles))
 	now := time.Now()
+	login := s.loginEnvSnapshot()
 	for _, p := range profiles {
 		v := profileView{Name: p.Name, Engine: p.Engine, Command: p.Command, Path: p.Path, Version: p.Version, Available: p.Available, Source: p.Source, Hidden: p.Hidden, Alias: p.Alias, FallbackModels: p.FallbackModels}
 		v.Args, v.NativeHome, v.Models = p.Args, p.NativeHome, p.Models
-		v.SessionHome, v.SessionHomeSource = providers.EffectiveHome(p.Profile)
+		v.SessionHome, v.SessionHomeSource = providers.EffectiveHome(p.Profile, login)
 		if p.Available && !p.Hidden && (p.Engine == "claude" || p.Engine == "codex") {
 			if _, err := providers.LaunchAutonomy(p.Profile, "", providers.AutonomyWorkspace); err != nil {
 				v.FixedPermission = err.Error()
@@ -130,10 +132,8 @@ func findProfile(name string) (model.Profile, error) {
 }
 
 func findProfileIn(profiles []model.Profile, name string) (model.Profile, error) {
-	for _, p := range profiles {
-		if strings.EqualFold(p.Name, name) || strings.EqualFold(p.Command, name) {
-			return p, nil
-		}
+	if p, ok := providers.MatchProfile(name, profiles); ok {
+		return p, nil
 	}
 	return model.Profile{}, invalid("没有名为 %q 的 Agent 配置", name)
 }
@@ -300,11 +300,10 @@ func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.P
 	if err := providers.CaptureLeadPrompt(&m); err != nil {
 		return ptyd.Info{}, err
 	}
-	m.NativeHome, _ = providers.EffectiveHome(p)
-	if p.Engine == "claude" || p.Engine == "codex" {
-		if m.NativeHome == "" {
-			return ptyd.Info{}, providers.EffectiveHomeError(p)
-		}
+	env, note := s.agentEnv(req.CWD)
+	m.NativeHome, _ = providers.EffectiveHome(p, env)
+	if (p.Engine == "claude" || p.Engine == "codex") && m.NativeHome == "" {
+		return ptyd.Info{}, providers.EffectiveHomeError(p, env)
 	}
 	if p.Engine == "claude" {
 		m.RootSessionID = store.UUID()
@@ -318,7 +317,7 @@ func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.P
 	if err := create(m); err != nil {
 		return ptyd.Info{}, err
 	}
-	return s.launchAgent(m, cli, req.WS, req.CWD, req.Context, req.Cols, req.Rows, req.openingMessage(), awaitViewer, req.Display)
+	return s.launchAgent(m, cli, req.WS, req.CWD, req.Context, req.Cols, req.Rows, req.openingMessage(), env, note, awaitViewer, req.Display)
 }
 
 // profileExecutable resolves the file to start for a profile. An alias or
@@ -339,10 +338,11 @@ func profileExecutable(p model.Profile) (string, error) {
 // Agent run with the generic terminal state (cli_more 缺口 6): drawer, Agent
 // review, fork source and restore work as for the other runs.
 func (s *Server) LaunchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
-	return s.launchAgent(m, cli, ws, cwd, context, cols, rows, queueItem{}, len(viewer) > 0 && viewer[0], nil)
+	env, note := s.agentEnv(cwd)
+	return s.launchAgent(m, cli, ws, cwd, context, cols, rows, queueItem{}, env, note, len(viewer) > 0 && viewer[0], nil)
 }
 
-func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, opening queueItem, viewer bool, display *ptyd.Display) (info ptyd.Info, err error) {
+func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, opening queueItem, env []string, envNote string, viewer bool, display *ptyd.Display) (info ptyd.Info, err error) {
 	awaitViewer := viewer && m.Profile.Engine == "codex"
 	hasOpening := opening.hasContent()
 	if hasOpening || awaitViewer {
@@ -364,17 +364,19 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 		}()
 	}
 	p := m.Profile
-	env, envNote := s.agentEnv(cwd)
-	if p.Engine == "codex" && m.ForkSourceID != "" {
-		// codex fork addresses a thread by ID within CODEX_HOME. A login
-		// shell may point to a different copy of the selected conversation.
-		env = providers.TaskProfileEnvironment(env, model.Profile{Engine: p.Engine, NativeHome: m.NativeHome})
+	if m.Resume && (p.NativeHome != "" || !providers.IsNativeCommand(p)) {
+		// Restores may inherit a different login environment. An
+		// undeclared wrapper still needs to find the original session.
+		if err := providers.CheckNativeHome(m.NativeHome, p, env); err != nil {
+			return ptyd.Info{}, err
+		}
 	}
 	// The wrapper and the Agent outlive this serve and its version directory;
 	// pruning after an upgrade must not delete the binary they call back into.
 	exe := install.StablePath(s.Exe)
 	args := append([]string(nil), p.Args...)
 	if p.Engine == "claude" || p.Engine == "codex" {
+		env = providers.AgentHomeEnvironment(env, m)
 		var err error
 		if args, err = providers.LaunchArgs(m, exe, env); err != nil {
 			return ptyd.Info{}, err
@@ -426,7 +428,7 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 	if p.Alias {
 		// The alias/function must expand inside the user's login shell; the
 		// shell becomes the process _agent supervises.
-		inner := providers.LoginShellCommand(append([]string{p.Command}, args...))
+		inner := providers.LoginShellCommandIn(cwd, append([]string{p.Command}, args...), providers.AgentHomeEnvironment(nil, m)...)
 		command = append([]string{exe, "_agent", m.ID, "--"}, inner...)
 	}
 	// Older wrappers reject this argument before starting any child. The
@@ -459,6 +461,9 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 		ShellEnv: s.terminalEnvFor(cwd), Cols: cols, Rows: rows, Display: display,
 		AutoTitle: p.Name, Agent: meta, Context: context, Trust: trust,
 	})
+	if err == nil && s.sessions != nil {
+		s.sessions.AddHome(p.Engine, m.NativeHome)
+	}
 	if err == nil && watch != nil {
 		s.goBG(func() { s.watchTrust(watch, info.ID) })
 	}
@@ -530,13 +535,28 @@ func (s *Server) envDiff(m model.Manifest) *envView {
 // directory stays in front of the login shell's PATH. note is the reason
 // the login shell was not used, "" when it was.
 func (s *Server) agentEnv(cwd string) (env []string, note string) {
-	env, note = s.agentEnvFrom(cwd)
+	env, note = s.agentBaseEnv()
+	return append(env, worktreesetup.EnvForDir(cwd)...), note
+}
+
+// Session selection needs the launch home before the session's cwd is known.
+// Worktree-specific entries add ARGO_* values only, once the cwd is resolved.
+func (s *Server) agentBaseEnv() (env []string, note string) {
+	env, note = s.agentEnvFrom(slices.Clone(s.terminalEnv()))
 	// U175: whatever PATH the Agent gets keeps the user's tool directories.
 	return hostenv.ToolPathEnv(env), note
 }
 
-func (s *Server) agentEnvFrom(cwd string) (env []string, note string) {
-	term := slices.Clone(s.terminalEnvFor(cwd))
+func (s *Server) loginEnvSnapshot() []string {
+	if s.LoginEnvPeek != nil {
+		if env, ok := s.LoginEnvPeek(); ok {
+			return env
+		}
+	}
+	return nil
+}
+
+func (s *Server) agentEnvFrom(term []string) (env []string, note string) {
 	if s.LoginEnv == nil {
 		return term, ""
 	}

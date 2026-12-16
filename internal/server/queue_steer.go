@@ -147,7 +147,7 @@ func steerTranscript(m model.Manifest, clear *codexClear) string {
 		return providers.RunTranscript(m)
 	}
 	b := providers.BindExplicit(m)
-	if clear.blocks(b.SessionID, m.LaunchID) {
+	if clear.blocks(m, b) {
 		return ""
 	}
 	return b.Transcript

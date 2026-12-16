@@ -3,7 +3,11 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -13,7 +17,9 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/paths"
 	"loom/internal/sessions"
+	"loom/internal/testisolate"
 	"loom/internal/workspace"
 	"loom/internal/workspace/workspacetest"
 )
@@ -272,5 +278,358 @@ func TestStartAgentCapturesLeadBeforeLaunch(t *testing.T) {
 		if err != nil || strings.Contains(string(data), "private original template") || strings.Contains(string(data), "lead_prompt") {
 			t.Fatalf("team view exposed the private snapshot: %v", err)
 		}
+	}
+}
+
+func TestStartAgentRecordsHomeFromLaunchEnvironment(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			s, body, sid, previous, current := savedLaunchFixture(t, engine)
+			key := "CLAUDE_CONFIG_DIR"
+			if engine == "codex" {
+				key = "CODEX_HOME"
+			}
+			t.Setenv(key, t.TempDir())
+			loginHome := t.TempDir()
+			s.LoginEnv = func() ([]string, error) { return []string{key + "=" + loginHome}, nil }
+			stop := errors.New("stop before creating a PTY")
+			s.AgentEnv = func(model.Manifest) ([]string, error) { return nil, stop }
+			s.Exe = "/bin/false"
+			p := previous.Profile
+			p.NativeHome = ""
+			id := store.NewID()
+			_, err := s.startAgent(id, false, agentRequest{CWD: previous.CWD, WS: body.WS}, p, p.Path)
+			if !errors.Is(err, stop) {
+				t.Fatalf("launch did not reach the environment hook: %v", err)
+			}
+			m, err := store.Manifest(id)
+			if err != nil || m.NativeHome != paths.Canonical(loginHome) {
+				t.Fatalf("recorded home %q, want %q: %v", m.NativeHome, loginHome, err)
+			}
+
+			current.NativeHome, current.Path = "", ""
+			config, err := json.Marshal(map[string]any{"profiles": []model.Profile{current}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(config))
+			body.Profile, body.Mode = current.Name, "handoff"
+			plan, refused := s.prepareSession(context.Background(), body, sid, true)
+			if refused != nil {
+				t.Fatalf("handoff preparation: %v", refused.err)
+			}
+			if plan.m.NativeHome != m.NativeHome {
+				t.Fatalf("handoff home %q, want %q", plan.m.NativeHome, m.NativeHome)
+			}
+		})
+	}
+}
+
+func TestSameIDResumeAndNativeForkLaunchInSelectedHome(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			s, body, sid, previous, target := savedLaunchFixture(t, engine)
+			home, other := paths.Canonical(previous.NativeHome), t.TempDir()
+			alias := filepath.Join(t.TempDir(), "selected home")
+			if err := os.Symlink(home, alias); err != nil {
+				t.Fatal(err)
+			}
+			target.NativeHome, target.Path = alias, ""
+			config, err := json.Marshal(map[string]any{"profiles": []model.Profile{target}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(config))
+			data, err := os.ReadFile(previous.Transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rel, err := filepath.Rel(previous.NativeHome, previous.Transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(other, rel), string(data))
+			write(t, filepath.Join(other, "source-"+sid), "other")
+			write(t, filepath.Join(home, "source-"+sid), "selected")
+			s.sessions.AddHome(engine, other)
+			key := "CLAUDE_CONFIG_DIR"
+			if engine == "codex" {
+				key = "CODEX_HOME"
+			}
+			t.Setenv(key, other)
+			write(t, target.Command, `#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --resume|resume) mode=resume; session=$2; shift;;
+    fork) mode=fork; session=$2; shift;;
+    --fork-session) mode=fork;;
+  esac
+  shift
+done
+printf '%s\n' "$`+key+`" "$mode"
+exec /bin/cat "$`+key+`/source-$session"
+`)
+			body.Profile = target.Name
+			plan, refused := s.prepareSession(context.Background(), body, sid, false)
+			if refused != nil {
+				t.Fatalf("resume preparation: %v", refused.err)
+			}
+			// Claude can bind a transcript in another home. A Codex
+			// binding must stay within the original rollout's home.
+			if engine == "claude" {
+				previous.NativeHome = other
+			} else {
+				conflict := previous
+				conflict.NativeHome = other
+				if _, err := providers.ForkManifest(conflict); err == nil {
+					t.Fatal("Codex fork followed a binding outside the recorded home")
+				}
+			}
+			if err := providers.CheckForkHome(previous, target, os.Environ()); err != nil {
+				t.Fatal(err)
+			}
+			fork, err := providers.ForkManifest(previous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fork.Profile = target
+			for _, tc := range []struct {
+				mode string
+				m    model.Manifest
+			}{{"resume", plan.m}, {"fork", fork}} {
+				if tc.m.NativeHome != home {
+					t.Fatalf("%s recorded home %q, want %q", tc.mode, tc.m.NativeHome, home)
+				}
+				if err := store.Create(tc.m); err != nil {
+					t.Fatal(err)
+				}
+				env := providers.AgentHomeEnvironment(os.Environ(), tc.m)
+				args, err := providers.LaunchArgs(tc.m, "/bin/false", env)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command(target.Command, args...)
+				cmd.Env = env
+				out, err := cmd.CombinedOutput()
+				if want := home + "\n" + tc.mode + "\nselected"; err != nil || string(out) != want {
+					t.Fatalf("%s fake CLI: got %q, want %q, err %v", tc.mode, out, want, err)
+				}
+			}
+		})
+	}
+}
+
+func TestResumePreservesProfileReadonly(t *testing.T) {
+	f := newResumeOriginFixture(t, "codex")
+	m := f.old
+	m.Leader = false
+	m.Profile.Args = []string{"--sandbox", "read-only"}
+	if err := store.Write(m.ID, "manifest.json", m); err != nil {
+		t.Fatal(err)
+	}
+	f.request.Profile = ""
+	plan := f.prepare(t, false)
+	if !reflect.DeepEqual(plan.m.Profile.Args, m.Profile.Args) {
+		t.Fatalf("native sandbox lost on saved launch: %v", plan.m.Profile.Args)
+	}
+	f.request.Profile = "chosen"
+	for _, fork := range []bool{false, true} {
+		_, denied := f.server.prepareSession(t.Context(), f.request, m.RootSessionID, fork)
+		if denied == nil || !strings.Contains(denied.err.Error(), "只读权限") {
+			t.Errorf("switching history profile widened a readonly session (fork=%v): %+v", fork, denied)
+		}
+	}
+}
+
+func TestResumeRequiresInPlacePermissionEvidence(t *testing.T) {
+	f := newResumeOriginFixture(t, "claude")
+	m := f.old
+	m.Leader, m.InPlace = false, true
+	for _, full := range []bool{false, true} {
+		if full {
+			m.Profile.Args = []string{"--dangerously-skip-permissions"}
+		}
+		if err := store.Write(m.ID, "manifest.json", m); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := switchTarget(m, "", nil); full && err != nil || !full && (err == nil || !strings.Contains(err.Error(), "原位托管")) {
+			t.Errorf("restart did not check in-place permission before ending the terminal (full=%v): %v", full, err)
+		}
+		for _, fork := range []bool{false, true} {
+			_, denied := f.server.prepareSession(t.Context(), f.request, m.RootSessionID, fork)
+			if full && denied != nil || !full && (denied == nil || !strings.Contains(denied.err.Error(), "原位托管")) {
+				t.Errorf("history lost the in-place permission check (full=%v, fork=%v): %v", full, fork, denied)
+			}
+		}
+	}
+}
+
+func TestResumeChecksHomeBeforeRestartAndLaunch(t *testing.T) {
+	f := newResumeOriginFixture(t, "codex")
+	s, m := f.server, f.old
+	s.Exe = "/bin/false"
+	m.Resume, m.Profile.NativeHome = true, ""
+	env := []string{"CODEX_HOME=" + t.TempDir()}
+	s.LoginEnv = func() ([]string, error) { return env, nil }
+	reachedLaunch := errors.New("reached launch")
+	s.AgentEnv = func(model.Manifest) ([]string, error) { return nil, reachedLaunch }
+	for _, name := range []string{"", m.Profile.Name} {
+		if _, err := switchTarget(m, name, env); err == nil || !strings.Contains(err.Error(), "会话目录") {
+			t.Errorf("restart of %q missed the wrapper home change: %v", name, err)
+		}
+	}
+	launch := func() error {
+		_, err := s.LaunchAgent(m, m.Profile.Command, m.WorkspaceID, m.CWD, "", 80, 24)
+		return err
+	}
+	if err := launch(); err == nil || !strings.Contains(err.Error(), "会话目录") {
+		t.Fatalf("restore missed the wrapper home change: %v", err)
+	}
+	m.Profile.Command = "codex"
+	if to, err := switchTarget(m, "", env); err != nil || to != nil {
+		t.Fatalf("original native command should stay on its recorded home: %v, %v", to, err)
+	}
+	if err := launch(); !errors.Is(err, reachedLaunch) {
+		t.Errorf("recorded native launch stopped early: %v", err)
+	}
+	m.Profile.Args = []string{"--sandbox", "read-only"}
+	if _, err := switchTarget(m, "chosen", env); err == nil || !strings.Contains(err.Error(), "权限") {
+		t.Errorf("restart would raise the session's permissions: %v", err)
+	}
+}
+
+func TestAliasHomeSource(t *testing.T) {
+	f := newResumeOriginFixture(t, "codex")
+	write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), `{"profiles":[
+		{"name":"Shell","command":"codex","engine":"codex","alias":true},
+		{"name":"File","command":"codex","engine":"codex"}
+	]}`)
+	w := httptest.NewRecorder()
+	f.server.sessionSources(w, httptest.NewRequest(http.MethodGet, "/api/sessions/sources?ws="+f.old.WorkspaceID, nil))
+	var sources sessionSourcesView
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &sources) != nil ||
+		len(sources.Undeclared) != 1 || sources.Undeclared[0].Profile != "Shell" {
+		t.Fatalf("wrong undeclared profile for same-name alias: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestNativeResumeCommandPreservesAlias(t *testing.T) {
+	f := newResumeOriginFixture(t, "codex")
+	bin := t.TempDir()
+	// The command may be pasted into a shell with a different PATH.
+	shadow := t.TempDir()
+	writeExec(t, filepath.Join(shadow, "chosen"), "#!/bin/sh\necho wrong-file\n")
+	t.Setenv("PATH", testisolate.Path(bin))
+	shell := filepath.Join(bin, "login shell")
+	t.Setenv("SHELL", shell)
+	for name, script := range map[string]string{
+		"login shell": `[ "$CODEX_HOME" = "$EXPECTED_HOME" ] || exit 2
+export CODEX_HOME="$HOME/rc"
+cd "$HOME" || exit 3
+chosen() { printf '%s\n' alias "$CODEX_HOME" "$PWD" "$@"; }
+eval "$2"`,
+		"chosen": `printf '%s\n' file "$CODEX_HOME" "$PWD" "$@"`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	home := filepath.Join(bin, "user's home")
+	t.Setenv("EXPECTED_HOME", home)
+	sess := sessions.Session{Engine: "codex", ID: f.old.RootSessionID, CWD: f.old.CWD, Home: home}
+	for _, alias := range []bool{false, true} {
+		p := model.Profile{Name: "Test CLI", Engine: "codex", Command: "chosen", Alias: alias, NativeHome: home,
+			Args: []string{"--model", "a'b $(echo unsafe)"}}
+		config, err := json.Marshal(map[string]any{"profiles": []model.Profile{p}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(config))
+		command, err := f.server.nativeResumeCommand(sess, p.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kind := "file"
+		if alias {
+			kind = "alias"
+		}
+		want := strings.Join([]string{kind, home, sess.CWD, "--model", p.Args[1], "resume", sess.ID, ""}, "\n")
+		cmd := exec.Command("/bin/sh", "-c", command)
+		cmd.Env = append(os.Environ(), "PATH="+testisolate.Path(shadow))
+		if got, err := cmd.CombinedOutput(); err != nil || string(got) != want {
+			t.Errorf("copied %s command ran %q, want %q: %v", kind, got, want, err)
+		}
+	}
+}
+
+func TestHistoryUsesLaunchHomeForSameIDAndPreview(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			f := newResumeOriginFixture(t, engine)
+			s, old := f.server, f.old
+			key := "CLAUDE_CONFIG_DIR"
+			if engine == "codex" {
+				key = "CODEX_HOME"
+			}
+			wrapper := old.Profile
+			wrapper.NativeHome = ""
+			config, err := json.Marshal(map[string]any{"profiles": []model.Profile{wrapper}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(config))
+			other := t.TempDir()
+			data, err := os.ReadFile(old.Transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rel, err := filepath.Rel(old.NativeHome, old.Transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(other, rel), string(data))
+			if err := s.sessions.Scan(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			rows, _ := s.sessions.Snapshot()
+			var original string
+			for _, row := range rows {
+				if row.ID == old.RootSessionID && paths.SameDir(row.Home, old.NativeHome) {
+					original = sessions.SessionSource(row)
+				}
+			}
+			if original == "" {
+				t.Fatal("missing original session")
+			}
+			calls := 0
+			login := []string{"PATH=" + os.Getenv("PATH"), key + "=" + old.NativeHome, key + "=" + other}
+			s.LoginEnv = func() ([]string, error) { calls++; return login, nil }
+			s.LoginEnvPeek = func() ([]string, bool) { return login, true }
+			ctx := context.Background()
+			// The daemon indexed only its own home. A new login environment
+			// introduces the second home without a manual index registration.
+			initial, denied := s.prepareSession(ctx, f.request, old.RootSessionID, false)
+			if denied != nil || !paths.SameDir(initial.m.NativeHome, other) {
+				t.Fatalf("launch did not find the login home: %v", denied)
+			}
+			calls = 0
+			preview, refusal := s.prepareSessionPreview(ctx, f.request, old.RootSessionID)
+			if refusal != nil || calls != 0 || !paths.SameDir(preview.m.NativeHome, other) || preview.m.Leader {
+				t.Errorf("preview selected daemon home or spawned a shell: %v (calls %d)", refusal, calls)
+			}
+			for _, fork := range []bool{false, true} {
+				calls = 0
+				p, denied := s.prepareSession(ctx, f.request, old.RootSessionID, fork)
+				if denied != nil || !paths.SameDir(p.m.NativeHome, other) || p.m.Leader || calls != 1 {
+					t.Errorf("history ignored launch home (fork=%v): %v (calls %d)", fork, denied, calls)
+				}
+				req := f.request
+				req.Source = original
+				if _, denied := s.prepareSession(ctx, req, old.RootSessionID, fork); denied == nil || !strings.Contains(denied.err.Error(), "会话目录") {
+					t.Errorf("explicit source allowed an unpinned wrapper across homes (fork=%v): %v", fork, denied)
+				}
+			}
+		})
 	}
 }

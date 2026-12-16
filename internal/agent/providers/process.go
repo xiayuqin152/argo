@@ -9,7 +9,6 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
-	"loom/internal/paths"
 	"loom/internal/procid"
 )
 
@@ -211,10 +210,8 @@ func discoverCodexProcess(m model.Manifest) (Binding, error) {
 	return Binding{}, nil
 }
 
-// rebindCodexProcess follows a Codex /new (or /resume) inside a running
-// agent: when the process now holds exactly one root thread and it is not the
-// bound one, that thread is the run's session. Several open roots, or the
-// bound thread among them, keep the binding: nothing says which one is live.
+// Readers keep the saved binding unless a single open root in the launch
+// home confirms the transition, including a new path with the same ID.
 func rebindCodexProcess(m model.Manifest, bound Binding) (Binding, bool) {
 	next, confirmed := liveCodexThread(m, bound)
 	if !confirmed || next == bound {
@@ -223,20 +220,28 @@ func rebindCodexProcess(m model.Manifest, bound Binding) (Binding, bool) {
 	return next, true
 }
 
-// LiveCodexThread is the thread a message for the run's Codex must go to,
-// checked against the process now. It follows a /new (rebinding the run) and
-// returns "" when the process holds roots but not the bound one, so the caller
-// falls back to the terminal. Without a live confirmation a saved binding
-// still stands unless its rollout belongs to a different home.
-func LiveCodexThread(m model.Manifest) string {
-	b, confirmed := liveCodexThread(m, BindExplicit(m))
+// LiveCodexBinding returns the thread and rollout for native delivery from
+// the same observation. An ambiguous process falls back to the terminal.
+func LiveCodexBinding(m model.Manifest) Binding {
+	return LiveCodexBindingFor(m, BindExplicit(m))
+}
+
+// LiveCodexBindingFor observes the live thread using an already-read binding.
+func LiveCodexBindingFor(m model.Manifest, bound Binding) Binding {
+	b, confirmed := liveCodexThread(m, bound)
+	// A saved ID from another home cannot address a copy in this launch.
 	if !confirmed && b.Transcript != "" {
-		home := manualCodexHome(paths.Canonical(b.Transcript))
-		if home != "" && !paths.SameDir(home, codexHome(m)) {
-			return ""
+		home := manualCodexHome(SessionDir(b.Transcript))
+		if home != "" && !SameSessionDir(home, codexHome(m)) {
+			return Binding{}
 		}
 	}
-	return b.SessionID
+	return b
+}
+
+// LiveCodexThread is the live native queue's thread ID, empty if unknown.
+func LiveCodexThread(m model.Manifest) string {
+	return LiveCodexBinding(m).SessionID
 }
 
 // liveCodexThread reports separately whether exactly one open root confirms

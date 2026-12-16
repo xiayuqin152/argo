@@ -47,6 +47,12 @@ func TestTerminalRetryPolicy(t *testing.T) {
 	}
 }
 
+// Exercise the same local destination used by the observer without starting
+// a daemon or enabling the host-wide setting.
+func (h *terminalWakes) observeContinue(info ptyd.Info, u *terminalUnmanaged, native *unmanagedNative, now time.Time) error {
+	return h.observeContinueAt(info, u, native, now, localRetryDestination(u, native))
+}
+
 func TestTerminalContinueObserve(t *testing.T) {
 	if isolate(t) {
 		return
@@ -115,7 +121,7 @@ func TestTerminalContinueObserve(t *testing.T) {
 	native.Snap.Agents[0].Status = model.Complete
 	u.State = "done"
 	observe()
-	if s.wakes.continueView(info.ID, origin) != nil {
+	if s.wakes.continueView(info.ID, origin, deliveryDestination{}) != nil {
 		t.Fatal("completed turn kept old retry warning")
 	}
 	native.Snap.Agents[0].StatusAt = native.Snap.Agents[0].StatusAt.Add(time.Second)
@@ -131,7 +137,7 @@ func TestTerminalContinueObserve(t *testing.T) {
 	native.Snap.Agents[0].ID = "replacement"
 	observe()
 	items = s.wakes.list(info.ID)
-	if items[len(items)-2].Status != "discarded" || items[len(items)-1].Retry.AutoRound != 1 || s.wakes.continueView(info.ID, origin).Status != "discarded" {
+	if items[len(items)-2].Status != "discarded" || items[len(items)-1].Retry.AutoRound != 1 || s.wakes.continueView(info.ID, origin, deliveryDestination{}).Status != "discarded" {
 		t.Fatalf("session change: %+v", items)
 	}
 }

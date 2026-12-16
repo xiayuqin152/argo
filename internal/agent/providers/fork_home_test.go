@@ -51,6 +51,39 @@ func TestCheckForkHome(t *testing.T) {
 	if err := CheckForkHome(codex, target); err != nil {
 		t.Errorf("same Codex home through an alias: %v", err)
 	}
+	changed := []string{"CLAUDE_CONFIG_DIR=" + b}
+	if err := CheckForkHome(src, src.Profile, changed); err != nil {
+		t.Fatalf("standard CLI can still use the recorded home: %v", err)
+	}
+	for _, p := range []model.Profile{
+		{Name: "CC", Engine: "claude", Command: "wrapper"},
+		{Name: "CC", Engine: "claude", Command: "claude", Alias: true},
+	} {
+		src.Profile = p
+		if err := CheckForkHome(src, p, changed); err == nil {
+			t.Errorf("same-name unpinned fork crossed homes: %+v", p)
+		}
+		if err := CheckSwitchProfile(src, p); err != nil {
+			t.Errorf("unchanged home rejected: %v", err)
+		}
+	}
+}
+
+func TestCodexNativeForkUsesArchivedTranscriptHome(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "archived_sessions", "rollout-saved.jsonl")
+	writeLines(t, path, codexMeta("saved", "", ""))
+	source := model.Manifest{Profile: model.Profile{Engine: "codex", Command: "codex"}, Transcript: path}
+	fork, err := ForkManifest(source)
+	if err != nil || fork.NativeHome != home || fork.ForkSourceID != "saved" {
+		t.Fatalf("archived fork: source=%q home=%q, err=%v", fork.ForkSourceID, fork.NativeHome, err)
+	}
+	for _, alias := range []bool{false, true} {
+		fork.Profile = model.Profile{Engine: "codex", Command: "wrapper", Alias: alias}
+		if got := AgentHomeEnvironment([]string{"CODEX_HOME=/other"}, fork); len(got) != 1 || got[0] != "CODEX_HOME="+home {
+			t.Errorf("Codex fork through wrapper (alias=%v) lost the source home: %v", alias, got)
+		}
+	}
 }
 
 // The history library's resume/fork uses the same comparison on a session's

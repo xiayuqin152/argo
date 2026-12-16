@@ -15,7 +15,6 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
-	"loom/internal/paths"
 )
 
 type nativeHistorySource struct {
@@ -183,8 +182,8 @@ func (h *queueHub) nativeHistorySources(ctx context.Context, run string) ([]nati
 	if !m.Resume {
 		return nil, nil
 	}
-	origin, home := managedOrigin(m), providers.NativeHome(m)
-	if !origin.Valid() || home == "" {
+	origin, binding := managedBinding(m)
+	if !origin.Valid() || providers.RunSessionHomeFor(m, binding) == "" {
 		return nil, nil
 	}
 	teamsCache, err := h.loadOrGetReadOnlyTeams(ctx, m.WorkspaceID, m.Profile.Engine, m)
@@ -216,7 +215,8 @@ func (h *queueHub) nativeHistorySourcesForManifest(ctx context.Context, m model.
 	if !m.Resume {
 		return nil, nil
 	}
-	origin, home := managedOrigin(m), providers.NativeHome(m)
+	origin, binding := managedBinding(m)
+	home := providers.RunSessionHomeFor(m, binding)
 	if !origin.Valid() || home == "" {
 		return nil, nil
 	}
@@ -321,13 +321,15 @@ func (h *queueHub) nativeHistorySourcesForManifest(ctx context.Context, m model.
 			itemHome := ""
 			if it.Native != nil {
 				itemHome = it.Native.home
-			} else if it.DeliveryUnknown != "" && filepath.IsAbs(previous.NativeHome) && filepath.IsAbs(m.NativeHome) {
-				// PTY input has no Native metadata. Only captured launch homes
-				// can establish its scope, never the current CLI environment or
-				// profile defaults. Incomplete historical evidence stays unlinked.
-				itemHome = previous.NativeHome
+			} else if it.DeliveryUnknown != "" && filepath.IsAbs(m.NativeHome) {
+				itemHome = it.targetHome
+				// Legacy PTY receipts predate the per-message home. Only
+				// captured launch homes can link them to a resumed queue.
+				if itemHome == "" && filepath.IsAbs(previous.NativeHome) {
+					itemHome = previous.NativeHome
+				}
 			}
-			if itemHome != "" && paths.SameDir(itemHome, home) {
+			if itemHome != "" && providers.SameSessionDir(itemHome, home) {
 				byTarget[*it.Target]++
 			}
 		}

@@ -127,13 +127,13 @@ func TestTerminalUnmanagedBackgroundNames(t *testing.T) {
 		unmanagedBindManualSession, unmanagedEnrichManualSession, resumeScreen = origBind, origEnrich, origScreen
 	})
 	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return ptyd.Screen{}, nil }
-	unmanagedBindManualSession = func(engine string, procs []providers.ForegroundProcess, managed ...string) (providers.ManualSession, bool) {
+	unmanagedBindManualSession = func(*Server, context.Context, string, []providers.ForegroundProcess, string) (providers.ManualSession, bool, bool) {
 		return providers.ManualSession{
 			Engine:     "claude",
 			ID:         sid,
 			Transcript: transcript,
 			CWD:        dir,
-		}, true
+		}, true, false
 	}
 	unmanagedEnrichManualSession = func(ms providers.ManualSession, _ bool) providers.ManualSession {
 		return ms

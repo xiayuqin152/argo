@@ -16,7 +16,19 @@ import (
 type terminalObservations struct {
 	mu             sync.Mutex
 	terms          map[string]*terminalObservation
-	exitedSessions map[string]providers.ManualSession
+	exitedSessions map[string]manualHistory
+}
+
+type manualHistory struct {
+	providers.ManualSession
+	after *agentMeta // managed release already visible when this CLI was observed
+}
+
+func (h manualHistory) follows(release *agentMeta) bool {
+	if h.after == nil || release == nil {
+		return h.after == release
+	}
+	return h.after.Run == release.Run && sameChatLaunch(h.after.Launch, release.Launch)
 }
 
 type terminalObservation struct {
@@ -115,40 +127,58 @@ func (c *terminalObservations) noteManualSession(info ptyd.Info, engine string, 
 }
 
 func (c *terminalObservations) noteManualSessionAt(info ptyd.Info, engine string, ownerPID int, ownerStart string, ms providers.ManualSession, at time.Time) {
-	o := c.entry(info.ID)
-	o.mu.Lock()
-	noted := false
-	if !o.sessionChecked.After(at) {
-		o.sessionPID, o.sessionEngine = info.PID, engine
-		o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
-		o.sessionInput = info.InputAt
-		o.sessionChecked = time.Now()
-		o.session, o.sessionOK = ms, true
-		noted = true
-	}
-	o.mu.Unlock()
-	if noted {
-		c.noteExitedSession(info.ID, ms)
-	}
+	c.recordManualSession(c.entry(info.ID), info, engine, ownerPID, ownerStart, ms, true, at)
 }
 
-func (c *terminalObservations) noteExitedSession(id string, ms providers.ManualSession) {
-	if id == "" || ms.ProcessStart == "" || !ms.Identity().Valid() {
+func (c *terminalObservations) recordManualSession(o *terminalObservation, info ptyd.Info, engine string, ownerPID int, ownerStart string, ms providers.ManualSession, ok bool, at time.Time) {
+	if len(info.Agent) != 0 {
+		return // an unmanaged request can arrive after an in-place attach
+	}
+	keepHistory := ok && info.ID != "" && ms.Identity().Valid()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.sessionChecked.After(at) {
 		return
 	}
-	c.mu.Lock()
-	if c.exitedSessions == nil {
-		c.exitedSessions = map[string]providers.ManualSession{}
+	o.sessionPID, o.sessionEngine = info.PID, engine
+	o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
+	o.sessionInput = info.InputAt
+	o.sessionChecked = time.Now()
+	o.session, o.sessionOK = ms, ok
+
+	if !keepHistory {
+		return
 	}
-	c.exitedSessions[id] = ms
+	history := manualHistory{ms, endedAgentOf(info)}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.terms[info.ID] != o {
+		return // removed during the probe
+	}
+	if c.exitedSessions == nil {
+		c.exitedSessions = map[string]manualHistory{}
+	}
+	c.exitedSessions[info.ID] = history
+}
+
+// A successful in-place attach supersedes the last manual CLI. Invalidate
+// probes started before the handoff as well as the cached live binding.
+func (c *terminalObservations) startManagedSession(id string) {
+	o := c.entry(id)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.session, o.sessionOK = providers.ManualSession{}, false
+	o.sessionChecked = time.Now()
+	c.mu.Lock()
+	delete(c.exitedSessions, id)
 	c.mu.Unlock()
 }
 
 // lastManualSession returns the last proven manual session bound to terminal id,
 // preserved across PTY exit until the terminal itself is removed from ptyd.
-func (c *terminalObservations) lastManualSession(id string) (providers.ManualSession, bool) {
+func (c *terminalObservations) lastManualSession(id string) (manualHistory, bool) {
 	if id == "" {
-		return providers.ManualSession{}, false
+		return manualHistory{}, false
 	}
 	c.mu.Lock()
 	ms, ok := c.exitedSessions[id]
@@ -236,32 +266,10 @@ func (c *terminalObservations) manualSessionProbeContext(ctx context.Context, in
 	}
 	if !ok && degraded {
 		if preserved, pok := c.peekManualSession(info.ID, engine, ownerPID, ownerStart); pok {
-			o.mu.Lock()
-			if !o.sessionChecked.After(now) {
-				o.sessionPID, o.sessionEngine = info.PID, engine
-				o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
-				o.sessionInput = info.InputAt
-				o.sessionChecked = time.Now()
-				o.session, o.sessionOK = preserved, true
-			}
-			o.mu.Unlock()
-			return preserved, true
+			ms, ok = preserved, true
 		}
 	}
-	o.mu.Lock()
-	noted := false
-	if !o.sessionChecked.After(now) {
-		o.sessionPID, o.sessionEngine = info.PID, engine
-		o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
-		o.sessionInput = info.InputAt
-		o.sessionChecked = time.Now()
-		o.session, o.sessionOK = ms, ok
-		noted = ok
-	}
-	o.mu.Unlock()
-	if noted {
-		c.noteExitedSession(info.ID, ms)
-	}
+	c.recordManualSession(o, info, engine, ownerPID, ownerStart, ms, ok, now)
 	return ms, ok
 }
 

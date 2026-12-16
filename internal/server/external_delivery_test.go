@@ -274,7 +274,9 @@ func TestHostedWakeAndCompactShareDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	it, err := f.e.s.wakes.addDestination(externalRun(f.engine, f.sid), origin, "scheduled 中文", "wake", time.Now(), d)
+	legacy := d
+	legacy.SessionSource = ""
+	it, err := f.e.s.wakes.addDestination(externalRun(f.engine, f.sid), origin, "scheduled 中文", "wake", time.Now(), legacy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,13 +292,13 @@ func TestHostedWakeAndCompactShareDestination(t *testing.T) {
 	})
 	var receipt terminalWake
 	f.e.api("POST", f.endpoint("send"), f.sendBody(t, "/compact", "compact"), &receipt)
-	if receipt.Status != "delivered" || receipt.Source != "compact" {
+	if receipt.Status != "delivered" || receipt.Source != "compact" || receipt.Destination != d {
 		t.Fatalf("compact: %+v", receipt)
 	}
 	waitWakeText(t, f.log, pasteStart+"/compact"+pasteEnd+"\r")
 	// Receipt and destination survive a real statefile reload.
 	f.e.s.wakes.reload()
-	if got := f.e.s.wakes.list(it.Terminal); len(got) != 2 || got[0].Destination != d {
+	if got := f.e.s.wakes.list(it.Terminal); len(got) != 2 || got[0].Destination != legacy {
 		t.Fatalf("lost destination: %+v", got)
 	}
 }
@@ -314,6 +316,7 @@ func TestHostedPersonaStop(t *testing.T) {
 	home := t.TempDir()
 	proc := exec.Command("cat")
 	proc.Env = []string{"HOME=" + home}
+	proc.Dir = home
 	in, err := proc.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -327,24 +330,29 @@ func TestHostedPersonaStop(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	origin := storedWakeOrigin()
-	origin.Engine, origin.PID = "claude", proc.Process.Pid
-	origin.Start = procid.Start(origin.PID)
-	session := sessions.Session{ID: origin.Session, Engine: origin.Engine, CWD: home, Transcript: filepath.Join(home, "session.jsonl")}
-	f := hostedFixture{pid: origin.PID, root: home, registry: filepath.Join(home, ".claude", "sessions", strconv.Itoa(origin.PID)+".json")}
+	session := sessions.Session{ID: "11111111-2222-4333-8444-555555555555", Engine: "claude", CWD: home, Home: filepath.Join(home, ".claude")}
+	session.Transcript = providers.ClaudeTranscriptPath(session.Home, home, session.ID)
+	if err := os.MkdirAll(filepath.Dir(session.Transcript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ms := providers.ManualSession{Engine: session.Engine, ID: session.ID, Transcript: session.Transcript,
+		PID: proc.Process.Pid, ProcessStart: procid.Start(proc.Process.Pid)}
+	origin := ms.Identity()
+	f := hostedFixture{pid: origin.PID, root: home, registry: filepath.Join(session.Home, "sessions", strconv.Itoa(origin.PID)+".json")}
 	f.register(t, session.ID, "idle")
 	info := ptyd.Info{ID: externalRun(session.Engine, session.ID), Alive: true}
 	u := &terminalUnmanaged{identity: origin, Engine: session.Engine}
 	observe := func(records ...string) time.Time {
 		t.Helper()
 		writeNativeTranscript(t, session.Transcript, records...)
-		a, err := s.external.turns.Snapshot(t.Context(), providers.ManualSession{ID: session.ID, Engine: session.Engine, Transcript: session.Transcript})
+		a, err := s.external.turns.Snapshot(t.Context(), ms)
 		if err != nil || a.Status != model.Failed || !a.Upstream {
 			t.Fatalf("expected upstream error: status=%s upstream=%v err=%v", a.Status, a.Upstream, err)
 		}
 		u.State = string(externalTurnState(a, "idle", time.Time{}, time.Now()).State)
 		native := &unmanagedNative{Snap: &model.Snapshot{Agents: []model.Agent{a}}}
-		if err := s.wakes.observeContinueAt(info, u, native, time.Now(), deliveryDestination{Kind: "tmux"}); err != nil {
+		d := deliveryDestination{Kind: "tmux", SessionSource: sessions.SessionSource(session), Native: nativeSource(session.Transcript)}
+		if err := s.wakes.observeContinueAt(info, u, native, time.Now(), d); err != nil {
 			t.Fatal(err)
 		}
 		return a.StatusAt

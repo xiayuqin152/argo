@@ -294,7 +294,9 @@ func TestPastedDeliverReadyNotifiesSkipsRedundantSavesAndResolvesTranscript(t *t
 	sendHook(t, map[string]any{"hook_event_name": "Stop", "session_id": session})
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Done })
 
-	// Subscribe to agent SSE events before triggering errPasted in deliverReady.
+	// A subscription normally starts an immediate poll, which also kicks the
+	// queue. Let this test's deliverReady be the only writer and event source.
+	e.s.agents.close()
 	sub, unsub := e.s.agents.subscribe()
 	defer unsub()
 	now := time.Now()

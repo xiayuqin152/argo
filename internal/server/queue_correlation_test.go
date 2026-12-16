@@ -230,7 +230,7 @@ func TestQueueSubmitMatchesOwnTurnWithoutPreciseTimestamps(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, m, _ := openingQueueFixture(t)
 			const text = "first queued turn"
-			in := queueInputOf(m, text)
+			in := queueInputOf(m, text, nil)
 			if in == nil {
 				t.Fatal("missing transcript cursor")
 			}
@@ -300,9 +300,9 @@ func TestCodexPreviousEchoEndsWithItsTurn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, m, _ := openingQueueFixture(t)
-			earlier := queueInputOf(m, text)
+			earlier := queueInputOf(m, text, nil)
 			appendQueueTranscript(t, m.Transcript, tc.first+queueTurnRecord("task_complete", "old"))
-			in := queueInputOf(m, text)
+			in := queueInputOf(m, text, nil)
 			in.Previous = []int64{earlier.Offset}
 			mark := pastedMark{Path: m.Transcript, Offset: in.Offset, Engine: "codex"}
 			start := queueTurnRecord("task_started", "new") + strings.ReplaceAll(tc.second, "old", "new")
@@ -321,7 +321,7 @@ func TestCodexPreviousEchoEndsWithItsTurn(t *testing.T) {
 func TestCodexPastedEchoAcrossPolls(t *testing.T) {
 	_, m, _ := openingQueueFixture(t)
 	const text = "same"
-	in := queueInputOf(m, text)
+	in := queueInputOf(m, text, nil)
 	mark := pastedMark{Path: m.Transcript, Offset: in.Offset, Engine: "codex"}
 	response, prompt, _ := strings.Cut(queuePromptRecords(text, "native", time.Time{}), "\n")
 	check := func(lines string, wantSeen, wantEdited bool) {

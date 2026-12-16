@@ -183,7 +183,7 @@ func (s *Server) replayQueueAttempt(w http.ResponseWriter, r *http.Request) bool
 
 func queueSessionItem(it queueItem) sessionQueueItem {
 	it.Images = slices.Clone(it.Images)
-	row := sessionQueueItem{Item: it, Attempt: it.attempt}
+	row := sessionQueueItem{Item: it, Attempt: it.attempt, NativeHome: it.targetHome}
 	if it.Native != nil {
 		row.NativeHome, row.Terminal = it.Native.home, it.Native.terminal
 		row.NativeInput = it.Native.input
@@ -198,6 +198,8 @@ func (row sessionQueueItem) restoreItem() queueItem {
 	if it.Native != nil {
 		it.Native.home, it.Native.terminal = row.NativeHome, row.Terminal
 		it.Native.input = row.NativeInput
+	} else {
+		it.targetHome = row.NativeHome
 	}
 	return it
 }

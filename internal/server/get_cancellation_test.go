@@ -54,7 +54,7 @@ func TestAdoptCanceledDuringScreen(t *testing.T) {
 	done := make(chan bool, 1)
 	go func() {
 		u := &terminalUnmanaged{Session: &unmanagedSession{Engine: "claude"}}
-		_, _, ok := s.exitForTakeover(httptest.NewRecorder(), r, ptyd.Info{ID: "term"}, u, "/exit")
+		ok := s.submitTakeover(httptest.NewRecorder(), r, ptyd.Info{ID: "term"}, takeoverForeground{agent: u}, "/exit", s.readTakeoverForeground, s.writeOriginInput)
 		done <- ok
 	}()
 	timed(t, "takeover screen", time.Second, func() { <-started })
@@ -137,7 +137,7 @@ func TestManagedModelCanceledWaitingForSubmit(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				if phase == "confirm" {
-					if msg, confirmed := s.confirmClaudeModelSwitch(ctx, "term", &model.Manifest{ID: "run"}, nil, true); msg != "" || confirmed {
+					if msg, confirmed := s.confirmClaudeModelSwitch(ctx, "term", modelSwitchTarget{}, true); msg != "" || confirmed {
 						done <- errors.New("canceled confirmation acted on the dialog")
 					} else {
 						done <- ctx.Err()
@@ -145,7 +145,7 @@ func TestManagedModelCanceledWaitingForSubmit(t *testing.T) {
 					return
 				}
 				h := &queueHub{s: s}
-				done <- h.writePTYWith(ctx, &runQueue{}, target{info: ptyd.Info{ID: "term"}}, queueItem{Submit: true}, true, true, true)
+				done <- h.writePTYWith(ctx, &runQueue{}, target{info: ptyd.Info{ID: "term"}}, queueItem{Submit: true}, true, true, DeliverOptions{RefuseWorking: true})
 			}()
 			eventually(t, "model switch queued", func() bool {
 				s.submitMu.Lock()

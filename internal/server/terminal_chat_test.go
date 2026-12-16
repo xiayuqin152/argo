@@ -707,9 +707,9 @@ func TestTerminalChatCachesUnmanagedResolutionAndRefreshesOnFallback(t *testing.
 		fgCalls.Add(1)
 		return origFG(pid)
 	}
-	chatBindManualSession = func(engine string, procs []providers.ForegroundProcess, managed ...string) (providers.ManualSession, bool) {
+	chatBindManualSession = func(s *Server, ctx context.Context, engine string, procs []providers.ForegroundProcess, cwd string) (providers.ManualSession, bool, bool) {
 		bindCalls.Add(1)
-		return origBind(engine, procs, managed...)
+		return origBind(s, ctx, engine, procs, cwd)
 	}
 	chatLiveUnmanagedIdentity = func(s *Server, info ptyd.Info) (string, string, string, terminalAgentIdentity, string) {
 		liveCalls.Add(1)
@@ -792,7 +792,7 @@ func TestTerminalChatCodexTranscriptFallbackOrdering(t *testing.T) {
 		RootSessionID: session,
 		Profile:       model.Profile{Engine: "codex"},
 	}
-	origin := terminalAgentIdentity{Run: m.ID, Engine: "codex", Session: session}
+	binding := providers.Binding{SessionID: session}
 
 	touch := func(path string, at time.Time) {
 		t.Helper()
@@ -809,11 +809,11 @@ func TestTerminalChatCodexTranscriptFallbackOrdering(t *testing.T) {
 	archNew := filepath.Join(codexHome, "archived_sessions", "rollout-2026-12-09T10-00-00-"+session+".jsonl")
 	touch(archOld, baseTime)
 	touch(archNew, baseTime)
-	if got := managedChatTranscriptPath(m, origin); got != archNew {
+	if got := managedChatTranscriptPath(m, binding); got != archNew {
 		t.Fatalf("archived equal-mtime fallback = %q, want %q", got, archNew)
 	}
 	touch(archOld, baseTime.Add(time.Minute))
-	if got := managedChatTranscriptPath(m, origin); got != archOld {
+	if got := managedChatTranscriptPath(m, binding); got != archOld {
 		t.Fatalf("archived higher-mtime fallback = %q, want %q", got, archOld)
 	}
 
@@ -821,7 +821,7 @@ func TestTerminalChatCodexTranscriptFallbackOrdering(t *testing.T) {
 	activeOld := filepath.Join(codexHome, "sessions", "2026", "12", "08", "rollout-2026-12-08T10-00-00-"+session+".jsonl")
 	touch(activeOld, baseTime.Add(-time.Hour))
 	touch(archNew, baseTime.Add(2*time.Hour))
-	if got := managedChatTranscriptPath(m, origin); got != activeOld {
+	if got := managedChatTranscriptPath(m, binding); got != activeOld {
 		t.Fatalf("active vs newer archived fallback = %q, want active %q", got, activeOld)
 	}
 
@@ -829,14 +829,24 @@ func TestTerminalChatCodexTranscriptFallbackOrdering(t *testing.T) {
 	activeNew := filepath.Join(codexHome, "sessions", "2026", "12", "10", "rollout-2026-12-10T10-00-00-"+session+".jsonl")
 	touch(activeOld, baseTime)
 	touch(activeNew, baseTime)
-	if got := managedChatTranscriptPath(m, origin); got != activeNew {
+	if got := managedChatTranscriptPath(m, binding); got != activeNew {
 		t.Fatalf("active equal-mtime fallback = %q, want %q", got, activeNew)
 	}
 
 	// 4. Multiple active sessions/: strictly newer mtime wins even on an earlier-dated path.
 	touch(activeOld, baseTime.Add(5*time.Minute))
-	if got := managedChatTranscriptPath(m, origin); got != activeOld {
+	if got := managedChatTranscriptPath(m, binding); got != activeOld {
 		t.Fatalf("active higher-mtime fallback = %q, want %q", got, activeOld)
+	}
+
+	// Older manifests may only carry the home on the profile. The
+	// daemon's CODEX_HOME can contain another copy of the same thread.
+	otherHome := t.TempDir()
+	t.Setenv("CODEX_HOME", otherHome)
+	touch(filepath.Join(otherHome, "sessions", "2026", "12", "08", filepath.Base(activeOld)), baseTime)
+	m.NativeHome, m.Profile.NativeHome = "", codexHome
+	if got := managedChatTranscriptPath(m, binding); got != activeOld {
+		t.Fatalf("Codex chat fallback left the profile home: got %q, want %q", got, activeOld)
 	}
 
 	// 5. Claude fallback still selects the main transcript (files[0]), never a newer subagent file.
@@ -860,8 +870,34 @@ func TestTerminalChatCodexTranscriptFallbackOrdering(t *testing.T) {
 		RootSessionID: "other-session-to-force-fallback",
 		Profile:       model.Profile{Engine: "claude"},
 	}
-	cOrigin := terminalAgentIdentity{Run: cm.ID, Engine: "claude", Session: claudeSession}
-	if got := managedChatTranscriptPath(cm, cOrigin); got != claudeMain {
+	if got := managedChatTranscriptPath(cm, providers.Binding{SessionID: claudeSession}); got != claudeMain {
 		t.Fatalf("claude fallback = %q, want main transcript %q", got, claudeMain)
+	}
+}
+
+func TestTerminalChatCodexFallbackChecksRootIdentity(t *testing.T) {
+	_, _, id, m, _ := savedLaunchFixture(t, "codex")
+	original := m.Transcript
+	m.Transcript = ""
+	for day, meta := range map[string]map[string]any{
+		"16": {"id": id + "-copy", "cwd": m.CWD},
+		"17": {"id": id, "cwd": t.TempDir()},
+		"18": {"id": id, "cwd": m.CWD, "source": map[string]any{"subagent": map[string]any{"thread_spawn": map[string]any{}}}},
+	} {
+		path := filepath.Join(m.NativeHome, "sessions", "2026", "11", day, filepath.Base(original))
+		data, err := json.Marshal(map[string]any{"type": "session_meta", "payload": meta})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, path, string(data)+"\n")
+	}
+	if _, got := managedChatSource(m); got != original {
+		t.Fatalf("recovered %q, want original root %q", got, original)
+	}
+	if err := os.Rename(original, original+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if _, got := managedChatSource(m); got != "" {
+		t.Fatalf("unrelated rollout selected after the original moved: %q", got)
 	}
 }

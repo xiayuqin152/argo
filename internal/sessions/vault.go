@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"loom/internal/agent/providers"
 )
 
 // ScanStatus is independent of the index lock: even a cold, multi-GB scan
@@ -377,8 +379,8 @@ func InspectRecord(s Session) (RecordFingerprint, error) {
 	if err != nil {
 		return RecordFingerprint{}, err
 	}
-	fp := RecordFingerprint{Path: p, Size: st.Size(), ModTime: st.ModTime(), Head: s.recordHead}
-	if fp.Size != s.recordSize || !fp.ModTime.Equal(s.recordModTime) || fp.Head == "" {
+	fp := RecordFingerprint{Path: p, Size: st.Size(), ModTime: st.ModTime(), Head: s.record.head}
+	if providers.StampTranscript(st) != s.record.stamp || fp.Head == "" {
 		fp.Head, err = headHash(p)
 		if err != nil {
 			return RecordFingerprint{}, err

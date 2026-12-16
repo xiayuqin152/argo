@@ -249,6 +249,31 @@ func waitHolds(t *testing.T, pid int, path string) {
 	t.Fatalf("pid %d never opened %s", pid, path)
 }
 
+func TestExternalCodexUnknownSource(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process listing is Linux-only")
+	}
+	ix, home, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	cwd := t.TempDir()
+	id := "019a5f00-0000-7000-8000-000000000002"
+	rollout := filepath.Join(t.TempDir(), "rollout-"+id+".jsonl")
+	writeFile(t, rollout, `{"type":"session_meta","payload":{"id":"`+id+`","cwd":"`+cwd+`"}}`+"\n")
+	cmd := codexScript(t, cwd, rollout)
+	waitHolds(t, cmd.Process.Pid, rollout)
+	onlyProcesses(t, cmd.Process.Pid)
+	owned := []providers.ArgoSession{{Engine: "codex", ID: id, Home: filepath.Join(home, ".codex"), Active: true}}
+	rep, err := src.External(context.Background(), owned, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, found := byID(rep)[id]
+	if !found || !row.Live || row.Home != "" || row.Transcript != rollout {
+		t.Fatalf("sessions: %+v", rep.Sessions)
+	}
+}
+
 func TestExternalCodexBoundByOpenRollout(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("process listing is Linux-only")
@@ -294,13 +319,54 @@ func TestExternalCodexBoundByOpenRollout(t *testing.T) {
 		t.Fatalf("unbound: %v", rep.Unbound)
 	}
 
-	// The same CLI under an active Argo task is Argo's, not external.
-	rep, err = src.External(context.Background(), []providers.ArgoSession{{Engine: "codex", ID: id, Active: true}}, time.Now())
+	codexHome := filepath.Join(home, ".codex")
+	alias := filepath.Join(t.TempDir(), "codex-alias")
+	if err := os.Symlink(codexHome, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, ownerHome string
+		active, visible bool
+	}{
+		{"same source", codexHome, true, false},
+		{"symlink to same source", alias, true, false},
+		{"unknown owner source", "", true, true},
+		{"inactive same-source owner", codexHome, false, true},
+		{"different source", t.TempDir(), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owned := []providers.ArgoSession{{Engine: "codex", ID: id, Active: tc.active, Home: tc.ownerHome}}
+			rep, err := src.External(context.Background(), owned, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, found := byID(rep)[id]
+			if found != tc.visible || found && (!row.Live || row.Home != codexHome || row.PID != bound.Process.Pid) {
+				t.Fatalf("visible = %v, sessions = %+v", found, rep.Sessions)
+			}
+		})
+	}
+
+	if err := bound.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = bound.Wait()
+	owned := []providers.ArgoSession{{Engine: "codex", ID: id, Active: true, Home: t.TempDir()}}
+	rep, err = src.External(context.Background(), owned, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := byID(rep)[id]; ok {
-		t.Fatalf("owned codex session listed: %+v", rep.Sessions)
+	row, found := byID(rep)[id]
+	if !found || row.Live || row.EndedAt.IsZero() || row.Home != codexHome {
+		t.Fatalf("different-source owner hid the recently exited session: %+v", rep.Sessions)
+	}
+	owned[0].Home = codexHome
+	rep, err = src.External(context.Background(), owned, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found := byID(rep)[id]; found {
+		t.Fatalf("same-source owner left the recently exited session visible: %+v", rep.Sessions)
 	}
 }
 
@@ -320,7 +386,7 @@ func TestAutomationHomesDoNotLetAForeignCopyShadowTheSession(t *testing.T) {
 		if procs[0].PID == 101 {
 			file = foreign
 		}
-		return providers.ManualSession{Engine: engine, ID: sid, CWD: "/work/project", Transcript: file, Binding: "process-fd"}, true
+		return providers.ManualSession{Engine: engine, ID: sid, PID: procs[0].PID, CWD: "/work/project", Transcript: file, Binding: "process-fd"}, true
 	}
 	rep, err := NewLiveInHomes(ix).External(context.Background(), nil, time.Now())
 	if err != nil {
@@ -335,13 +401,22 @@ func TestAutomationHomesDoNotLetAForeignCopyShadowTheSession(t *testing.T) {
 	if foreignTouched {
 		t.Fatalf("NewLiveInHomes touched foreign transcript %q outside configured homes", foreign)
 	}
-	// Sidebar discovery retains its existing broad view.
-	rep, err = NewLive(ix).External(context.Background(), nil, time.Now())
+	// Sidebar discovery includes both the configured and foreign record.
+	sidebar := NewLive(ix)
+	t.Cleanup(sidebar.Close)
+	rep, err = sidebar.External(context.Background(), nil, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row := byID(rep)[sid]; row.PID != 101 || row.Transcript != foreign {
-		t.Fatalf("unscoped sidebar discovery changed: %+v", row)
+	want := map[string]int{local: 102, foreign: 101}
+	if len(rep.Sessions) != len(want) {
+		t.Fatalf("sidebar must discover both copies: %+v", rep.Sessions)
+	}
+	for _, row := range rep.Sessions {
+		if row.ID != sid || !row.Live || row.PID != want[row.Transcript] {
+			t.Fatalf("wrong PID for sidebar source: %+v", row)
+		}
+		delete(want, row.Transcript)
 	}
 }
 
@@ -382,6 +457,369 @@ func TestExternalRecentlyEnded(t *testing.T) {
 	}
 	if !got[live].Live || rep.Sessions[0].ID != live {
 		t.Fatalf("live row must come first, once: %+v", rep.Sessions)
+	}
+}
+
+func TestExternalRecordKeepsIndexedFile(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	claude := filepath.Join(home, ".claude")
+	path := liveRecord(t, claude, "/work/repo", sidBusy, "original")
+	register(t, claude, 101, map[string]any{"sessionId": sidBusy, "procStart": "s101"})
+	fakeProcesses(t, procid.Info{PID: 101, Name: "claude", Start: "s101"})
+	var cold ExternalReport
+	rep, err := src.External(t.Context(), nil, time.Now(), func(r ExternalReport) { cold = r })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	liveRecord(t, claude, "/work/repo", sidBusy, "replacement")
+	for name, report := range map[string]ExternalReport{"loaded": rep, "merged": cold.EnrichFrom(rep)} {
+		sess, ok := byID(report)[sidBusy].RecordCandidate()
+		if !ok || sess.Transcript != path {
+			t.Fatalf("%s lost the proven record", name)
+		}
+		if _, err := sess.ReadPage(t.Context(), 0, PageMessages); !errors.Is(err, ErrSourceChanged) {
+			t.Errorf("%s accepted a replacement file: %v", name, err)
+		}
+	}
+}
+
+func TestExternalRegistryProjectCollision(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	claude := filepath.Join(home, ".claude")
+	cwd, other := filepath.Join(home, "a/b/repo"), filepath.Join(home, "a-b/repo")
+	if providers.ClaudeProjectPath(cwd) != providers.ClaudeProjectPath(other) {
+		t.Fatal("fixture needs a project-path collision")
+	}
+	liveRecord(t, claude, other, sidBusy, "foreign")
+	register(t, claude, 101, map[string]any{"sessionId": sidBusy, "procStart": "s101", "cwd": cwd})
+	fakeProcesses(t, procid.Info{PID: 101, Name: "claude", Start: "s101"})
+	for range 2 {
+		rep, err := src.External(t.Context(), nil, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := byID(rep)[sidBusy]
+		if !e.Live || e.CWD != cwd || e.Title != "" || e.Transcript != "" {
+			t.Fatalf("registry picked another project's record: %+v", e)
+		}
+	}
+}
+
+func TestExternalSameIDInTwoHomes(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	first := filepath.Join(home, ".claude")
+	second := filepath.Join(home, "second")
+	ix.AddHome("claude", second)
+	now := time.Now()
+	paths := map[string]string{
+		first:  liveRecord(t, first, "/work/repo", sidBusy, "first home"),
+		second: liveRecord(t, second, "/work/repo", sidBusy, "second home"),
+	}
+	register(t, first, 101, map[string]any{"sessionId": sidBusy, "procStart": "s101"})
+	register(t, second, 102, map[string]any{"sessionId": sidBusy, "procStart": "s102"})
+	procs := fakeProcesses(t,
+		procid.Info{PID: 101, Name: "claude", Start: "s101"},
+		procid.Info{PID: 102, Name: "claude", Start: "s102"},
+	)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	check := func(rep ExternalReport, firstLive bool) {
+		t.Helper()
+		if len(rep.Sessions) != 2 {
+			t.Fatalf("want both homes for the shared ID, got %+v", rep.Sessions)
+		}
+		wantTitles := map[string]string{first: "first home", second: "second home"}
+		for _, row := range rep.Sessions {
+			if row.ID != sidBusy || row.Transcript != paths[row.Home] || row.Title != wantTitles[row.Home] || row.Live != (row.Home == second || firstLive) {
+				t.Fatalf("row crossed its home: %+v", row)
+			}
+			delete(wantTitles, row.Home)
+		}
+	}
+	ctx := context.Background()
+	rep, err := src.External(ctx, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(rep, true) // both transcripts were enriched from cold reads
+	if err := ix.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	delete(procs, 101)
+	now = now.Add(time.Second)
+	rep, err = src.External(ctx, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(rep, false)
+	for _, row := range rep.Sessions {
+		if row.Home == first && !row.EndedAt.Equal(now) {
+			t.Fatalf("first home lost its observed exit: %+v", row)
+		}
+	}
+	owned := []providers.ArgoSession{{Engine: "claude", ID: sidBusy, Home: first, Active: true}}
+	rep, err = src.External(ctx, owned, now.Add(time.Second))
+	if err != nil || len(rep.Sessions) != 1 || rep.Sessions[0].Home != second || !rep.Sessions[0].Live {
+		t.Fatalf("known owner hid another home: %+v, %v", rep.Sessions, err)
+	}
+	legacyOwner := []providers.ArgoSession{{Engine: "claude", ID: sidBusy, Active: true}}
+	rep, err = src.External(ctx, legacyOwner, now.Add(time.Second))
+	if err != nil || len(rep.Sessions) != 0 {
+		t.Fatalf("legacy owner without a home applies to both copies: %+v, %v", rep.Sessions, err)
+	}
+}
+
+// Both processes inherit the same default HOME. The descriptors, not the
+// process environment, identify which copy is held by which process.
+func TestCodexOpenRolloutOwnerByHome(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires /proc")
+	}
+	ix, home, _ := newIndex(t)
+	cwd := t.TempDir()
+	const id = "019a5f00-0000-7000-8000-000000000123"
+	first, second := filepath.Join(home, ".codex"), t.TempDir()
+	open := func(native string) int {
+		t.Helper()
+		path := filepath.Join(native, "sessions", "2026", "12", "15", "rollout-"+id+".jsonl")
+		writeFile(t, path, `{"type":"session_meta","payload":{"id":"`+id+`","cwd":"`+cwd+`"}}`+"\n")
+		cmd := codexScript(t, cwd, path)
+		waitHolds(t, cmd.Process.Pid, path)
+		return cmd.Process.Pid
+	}
+	a, b := open(first), open(second)
+	onlyProcesses(t, a, b)
+	alias := filepath.Join(home, "codex-alias")
+	if err := os.Symlink(second, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		home       string
+		skip, want int
+	}{
+		{first, 0, a}, {second, 0, b}, {alias, 0, b}, {t.TempDir(), 0, 0},
+		{first, a, 0}, {second, a, b}, {"", b, a},
+	} {
+		err := providers.CheckExternalSessionExcept("codex", tc.home, id, func(pid int) bool { return pid == tc.skip })
+		var owner providers.ExternalSessionError
+		if tc.want == 0 && err != nil || tc.want != 0 && (!errors.As(err, &owner) || owner.PID != tc.want || owner.Evidence != "process-fd") {
+			t.Errorf("rollout owner home=%q skip=%d: got %v, want PID %d", tc.home, tc.skip, err, tc.want)
+		}
+	}
+	got := ix.LiveSessions()
+	for _, native := range []string{first, second} {
+		if !slices.Contains(got, LiveSession{Engine: "codex", ID: id, Home: native}) {
+			t.Errorf("missing live rollout home %q in %+v", native, got)
+		}
+	}
+}
+
+func TestExternalCodexRolloutProcess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires /proc")
+	}
+	ix, home, _ := newIndex(t)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".codex", "sessions", "rollout-"+sidBusy+".jsonl")
+	writeFile(t, path, fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q}}`+"\n", sidBusy, cwd))
+	child := codexScript(t, cwd, path).Process.Pid
+	waitHolds(t, child, path)
+	parent := os.Getpid()
+	fakeProcesses(t,
+		procid.Info{PID: parent, Start: procid.Start(parent), Name: "codex", Argv: []string{"codex"}},
+		procid.Info{PID: child, PPID: parent, Start: procid.Start(child), Name: "codex", Argv: []string{"codex"}},
+	)
+	check := func(want int) {
+		t.Helper()
+		src := NewLive(ix)
+		defer src.Close()
+		rep, err := src.External(t.Context(), nil, time.Now())
+		row := byID(rep)[sidBusy]
+		if err != nil || !row.Live || row.PID != want || row.ProcessStart != procid.Start(want) || row.Transcript != path {
+			t.Errorf("rollout process = %d (live=%v), want %d: %v", row.PID, row.Live, want, err)
+		}
+	}
+	check(child) // wrapper itself has no open record
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	check(parent) // both hold the same record
+}
+
+// Both files are busy, but neither is a unique target for terminal input.
+func TestOneProcessHoldsTwoHomes(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires /proc")
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			ix, _, _ := newIndex(t)
+			homes := []string{t.TempDir(), t.TempDir()}
+			pid := os.Getpid()
+			start := procid.Start(pid)
+			fakeProcesses(t, procid.Info{PID: pid, Name: engine, Start: start, Argv: []string{engine}})
+			fg := []providers.ForegroundProcess{{PID: pid, Name: engine, Start: start}}
+			for _, home := range homes {
+				var path string
+				if engine == "codex" {
+					path = filepath.Join(home, "sessions", "rollout-"+sidBusy+".jsonl")
+					writeFile(t, path, fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q}}`+"\n", sidBusy, cwd))
+				} else {
+					path = liveRecord(t, home, cwd, sidBusy, "shared id")
+				}
+				file, err := os.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer file.Close()
+			}
+			if bound, ok := providers.BindManualSession(engine, fg); ok {
+				t.Errorf("ambiguous descriptors selected %s for input", bound.Transcript)
+			}
+			got := ix.LiveSessions()
+			for _, home := range homes {
+				if !slices.Contains(got, LiveSession{Engine: engine, ID: sidBusy, Home: home}) {
+					t.Errorf("missing open file in %s: %+v", home, got)
+				}
+				var owner providers.ExternalSessionError
+				if err := providers.CheckExternalSession(engine, home, sidBusy); !errors.As(err, &owner) || owner.PID != pid {
+					t.Errorf("lost owner for %s: %v", home, err)
+				}
+			}
+			if err := providers.CheckExternalSession(engine, t.TempDir(), sidBusy); err != nil {
+				t.Errorf("unrelated home blocked: %v", err)
+			}
+		})
+	}
+}
+
+// A Claude registry can appear after we cached a descriptor from another
+// home. Both sources stay occupied, but neither can identify a unique target.
+func TestClaudeRegistryConflictsWithOpenHome(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires /proc")
+	}
+	ix, home, _ := newIndex(t)
+	a, b, cwd := filepath.Join(home, ".claude"), t.TempDir(), t.TempDir()
+	ix.AddHome("claude", b)
+	pathA := liveRecord(t, a, cwd, sidBusy, "registered")
+	pathB := liveRecord(t, b, cwd, sidBusy, "open")
+	f, err := os.Open(pathB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cmd := exec.Command("cat")
+	cmd.Dir, cmd.Env, cmd.ExtraFiles = cwd, []string{"CLAUDE_CONFIG_DIR=" + a}, []*os.File{f}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		in.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+	pid := cmd.Process.Pid
+	start := procid.Start(pid)
+	fakeProcesses(t, procid.Info{PID: pid, Name: "claude", Start: start})
+	fg := []providers.ForegroundProcess{{PID: pid, Name: "claude", Start: start}}
+	cached, ok := providers.BindManualSession("claude", fg)
+	if !ok || cached.Transcript != pathB || cached.ProcessStatus != "" {
+		t.Fatalf("descriptor alone: %+v", cached)
+	}
+	session := Session{Engine: "claude", ID: sidBusy, Home: b, CWD: cwd, Transcript: pathB}
+	if status, _, err := CurrentStatus(session, pid, start); err != nil || status != "" {
+		t.Fatalf("descriptor without registry: %q %v", status, err)
+	}
+	register(t, a, pid, map[string]any{"sessionId": sidBusy, "procStart": start, "cwd": cwd})
+	if status, at, err := CurrentStatus(session, pid, start); err == nil || status != "" || !at.IsZero() {
+		t.Errorf("final status crossed homes: %q %v", status, err)
+	}
+	if ms, ok := providers.RefreshManualSessionProcess(cached); ok {
+		t.Errorf("cached descriptor survived conflicting registration: %+v", ms)
+	}
+	if ms, ok, degraded := providers.BindManualSessionProbe("claude", fg); ok || degraded {
+		t.Errorf("conflict must invalidate the binding: %+v, degraded=%v", ms, degraded)
+	}
+	// A second, stale process normally permits a cache retry. It cannot
+	// erase the first process's positive evidence of conflicting homes.
+	stale := providers.ForegroundProcess{PID: os.Getpid(), Start: "stale", Name: "claude"}
+	if _, ok, degraded := providers.BindManualSessionProbe("claude", []providers.ForegroundProcess{stale}); ok || !degraded {
+		t.Fatalf("stale probe = ok %v, degraded %v", ok, degraded)
+	}
+	if _, ok, degraded := providers.BindManualSessionProbe("claude", append(fg, stale)); ok || degraded {
+		t.Errorf("stale probe masked conflict: ok %v, degraded %v", ok, degraded)
+	}
+	held := providers.ProcessSessions("claude", fg[0])
+	status := map[string]string{}
+	for _, ms := range held {
+		status[ms.Transcript] = ms.ProcessStatus
+	}
+	if openStatus, ok := status[pathB]; len(status) != 2 || status[pathA] != "busy" || !ok || openStatus != "" {
+		t.Errorf("crossed status or missing owner: %+v", held)
+	}
+	for _, dir := range []string{a, b} {
+		var owner providers.ExternalSessionError
+		if err := providers.CheckExternalSession("claude", dir, sidBusy); !errors.As(err, &owner) || owner.PID != pid {
+			t.Errorf("lost owner for %s: %v", dir, err)
+		}
+	}
+	live := NewLive(ix)
+	defer live.Close()
+	rep, err := live.External(t.Context(), nil, time.Now())
+	if row := byID(rep)[sidBusy]; err != nil || !row.Live || row.Home != a || row.Transcript != pathA || row.Status != "busy" {
+		t.Errorf("registry observation: %+v, %v", rep, err)
+	}
+	// Aliasing just the file leaves two distinct CLI homes.
+	if err := os.Rename(pathA, pathA+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(pathB, pathA); err != nil {
+		t.Fatal(err)
+	}
+	if ms, ok := providers.BindManualSession("claude", fg); ok {
+		t.Errorf("file alias hid conflicting homes: %s", ms.Transcript)
+	}
+}
+
+func TestClaudeRegistryOwnerByHome(t *testing.T) {
+	_, home, _ := newIndex(t)
+	claude, alias := filepath.Join(home, ".claude"), filepath.Join(home, "alias")
+	register(t, claude, 101, map[string]any{"sessionId": sidBusy, "procStart": "s101"})
+	if err := os.Symlink(claude, alias); err != nil {
+		t.Fatal(err)
+	}
+	fakeProcesses(t, procid.Info{PID: 101, Name: "claude", Start: "s101"})
+	if err := providers.CheckExternalSession("claude", t.TempDir(), sidBusy); err != nil {
+		t.Fatalf("unrelated home blocked: %v", err)
+	}
+	for _, dir := range []string{alias, ""} {
+		err := providers.CheckExternalSession("claude", dir, sidBusy)
+		var owner providers.ExternalSessionError
+		if !errors.As(err, &owner) || owner.PID != 101 || owner.Evidence != "claude-registry" {
+			t.Errorf("registry owner for %q: %v", dir, err)
+		}
 	}
 }
 
@@ -679,7 +1117,7 @@ func TestLiveRebindsOnRotationOrChange(t *testing.T) {
 	old := bindSession
 	bindSession = func(engine string, procs []providers.ForegroundProcess) (providers.ManualSession, bool) {
 		calls++
-		return providers.ManualSession{Engine: engine, ID: id, Binding: "process-fd"}, true
+		return providers.ManualSession{Engine: engine, ID: id, PID: procs[0].PID, Binding: "process-fd"}, true
 	}
 	t.Cleanup(func() { bindSession = old })
 	now := time.Now()
@@ -1056,18 +1494,18 @@ func TestSessionOwnerInANestedTree(t *testing.T) {
 	)
 	// The CLI's own argv binds it; a list of several processes is what a
 	// caller must not need for the owner's pid.
-	old := bindSession
-	bindSession = func(engine string, procs []providers.ForegroundProcess) (providers.ManualSession, bool) {
-		if engine != "claude" || len(procs) != 1 {
-			t.Errorf("bind %s %+v", engine, procs)
-			return providers.ManualSession{}, false
+	old := processSessions
+	processSessions = func(engine string, proc providers.ForegroundProcess) []providers.ManualSession {
+		if engine != "claude" {
+			t.Errorf("bind %s %+v", engine, proc)
+			return nil
 		}
-		if a := procs[0].Argv; len(a) == 3 && a[1] == "--session-id" {
-			return providers.ManualSession{Engine: engine, ID: a[2], Binding: "argv-session"}, true
+		if a := proc.Argv; len(a) == 3 && a[1] == "--session-id" {
+			return []providers.ManualSession{{Engine: engine, ID: a[2], Binding: "argv-session"}}
 		}
-		return providers.ManualSession{}, false
+		return nil
 	}
-	t.Cleanup(func() { bindSession = old })
+	t.Cleanup(func() { processSessions = old })
 	ours := func(pid int) bool { return pid == 11 || pid == 12 }
 	for _, tc := range []struct {
 		name string
@@ -1127,7 +1565,7 @@ func TestExternalNamesTheCLI(t *testing.T) {
 		if engine != "codex" || len(fg) != 2 || fg[0].PID != 107 {
 			t.Errorf("bind %s %+v", engine, fg)
 		}
-		return providers.ManualSession{Engine: "codex", ID: sid(107), Binding: "process-fd"}, true
+		return providers.ManualSession{Engine: "codex", ID: sid(107), PID: 107, Binding: "process-fd"}, true
 	}
 	t.Cleanup(func() { bindSession = old })
 	ended := sid(200)
@@ -1434,20 +1872,17 @@ func TestIndexLiveSessionsRegistryAndAgentTrees(t *testing.T) {
 	)
 
 	rollout := filepath.Join(home, ".codex", "sessions", "2026", "11", "05", "rollout-"+sidCodex+".jsonl")
-	oldBind := bindSession
+	oldBind := processSessions
 	oldEnv := processEnv
-	t.Cleanup(func() { bindSession = oldBind; processEnv = oldEnv })
-	bindSession = func(engine string, procs []providers.ForegroundProcess) (providers.ManualSession, bool) {
-		if len(procs) != 1 {
-			return providers.ManualSession{}, false
-		}
-		switch procs[0].PID {
+	t.Cleanup(func() { processSessions = oldBind; processEnv = oldEnv })
+	processSessions = func(engine string, proc providers.ForegroundProcess) []providers.ManualSession {
+		switch proc.PID {
 		case 205:
-			return providers.ManualSession{Engine: "codex", ID: sidCodex, Transcript: rollout, Binding: "process-fd"}, true
+			return []providers.ManualSession{{Engine: "codex", ID: sidCodex, Transcript: rollout, Binding: "process-fd"}}
 		case 206:
-			return providers.ManualSession{Engine: "codex", ID: sidCodex2, Binding: "argv-session"}, true
+			return []providers.ManualSession{{Engine: "codex", ID: sidCodex2, Binding: "argv-session"}}
 		}
-		return providers.ManualSession{}, false
+		return nil
 	}
 	processEnv = func(pid int, start string, keys ...string) (map[string]string, bool) {
 		if pid == 206 && start == "s206" {
@@ -1500,14 +1935,14 @@ func TestIndexLiveSessionsReusesPersistentLiveAndTTLCache(t *testing.T) {
 		return baseRead(pid, wantArgv)
 	}
 	rollout := filepath.Join(home, ".codex", "sessions", "2026", "12", "03", "rollout-"+sid2+".jsonl")
-	oldBind := bindSession
-	t.Cleanup(func() { bindSession = oldBind })
-	bindSession = func(engine string, procs []providers.ForegroundProcess) (providers.ManualSession, bool) {
+	oldBind := processSessions
+	t.Cleanup(func() { processSessions = oldBind })
+	processSessions = func(engine string, proc providers.ForegroundProcess) []providers.ManualSession {
 		bindCalls++
-		if len(procs) == 1 && procs[0].PID == 302 {
-			return providers.ManualSession{Engine: "codex", ID: sid2, Transcript: rollout, Binding: "process-fd"}, true
+		if proc.PID == 302 {
+			return []providers.ManualSession{{Engine: "codex", ID: sid2, Transcript: rollout, Binding: "process-fd"}}
 		}
-		return providers.ManualSession{}, false
+		return nil
 	}
 
 	got1 := ix.LiveSessions()
@@ -1569,5 +2004,59 @@ func TestIndexLiveSessionsReusesPersistentLiveAndTTLCache(t *testing.T) {
 	_ = ix.LiveSessions()
 	if ix.live == firstLive {
 		t.Fatal("expected ix.LiveSessions to reset ix.live after >30m idle window")
+	}
+}
+
+func TestIndexHomesThroughParentOfLink(t *testing.T) {
+	base, target := t.TempDir(), t.TempDir()
+	child := filepath.Join(target, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(child, link); err != nil {
+		t.Fatal(err)
+	}
+	raw := link + "/.."
+	t.Setenv("HOME", raw)
+	t.Setenv("CLAUDE_CONFIG_DIR", raw+"/custom")
+	t.Setenv("CODEX_HOME", raw+"/custom")
+	ix := New(Options{CacheDir: t.TempDir()})
+	for _, engine := range []string{"claude", "codex"} {
+		ix.AddHome(engine, raw+"/declared")
+		ix.AddHome(engine, filepath.Join(target, "declared"))
+	}
+	claude, codex := ix.Homes()
+	for engine, homes := range map[string][]string{"claude": claude, "codex": codex} {
+		want := []string{filepath.Join(target, "."+engine), filepath.Join(target, "custom"), filepath.Join(target, "declared")}
+		if !slices.Equal(homes, want) {
+			t.Errorf("%s index homes = %q, want %q", engine, homes, want)
+		}
+	}
+}
+
+func TestLiveOwnerHomeThroughParentOfLink(t *testing.T) {
+	cwd, target := t.TempDir(), t.TempDir()
+	child := filepath.Join(target, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(child, filepath.Join(cwd, "link")); err != nil {
+		t.Fatal(err)
+	}
+	old := processEnv
+	t.Cleanup(func() { processEnv = old })
+	p := procid.Info{PID: 206, Start: "s206"}
+	for engine, key := range map[string]string{"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"} {
+		processEnv = func(pid int, start string, keys ...string) (map[string]string, bool) {
+			if pid != p.PID || start != p.Start || !slices.Contains(keys, key) {
+				return nil, false
+			}
+			return map[string]string{key: "link/.."}, true
+		}
+		m := providers.ManualSession{Engine: engine, ID: "same", CWD: cwd}
+		if home := resolveLiveSessionHome(m, p, nil, nil, nil); home != target {
+			t.Errorf("%s live home = %q, want %q", engine, home, target)
+		}
 	}
 }

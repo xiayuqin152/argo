@@ -31,11 +31,17 @@ import (
 // RunTranscript is the native record m's session writes now ("" when it is
 // not known yet): Claude's transcript, Codex's bound rollout.
 func RunTranscript(m model.Manifest) string {
+	return RunTranscriptFor(m, BindExplicit(m))
+}
+
+// RunTranscriptFor resolves the record from the same binding as the session
+// ID and home, including Claude's worktree path fallback.
+func RunTranscriptFor(m model.Manifest, b Binding) string {
 	switch m.Profile.Engine {
 	case "claude":
-		return ClaudeRunTranscript(m)
+		return claudeTranscript(m, b)
 	case "codex":
-		return BindExplicit(m).Transcript
+		return b.Transcript
 	}
 	return ""
 }

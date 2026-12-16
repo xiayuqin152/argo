@@ -122,25 +122,12 @@ func (s *Server) postQueue(w http.ResponseWriter, r *http.Request) {
 		requestID = req.Metadata.ItemID
 	}
 
-	var target *terminalAgentIdentity
-	if body.Target != nil || caller.Agent && !body.NotBefore.IsZero() {
-		m, err := s.agents.manifestContext(ctx, run)
-		if err != nil {
-			if ctx.Err() == nil {
-				queueFail(w, markNotSent(err))
-			}
-			return
-		}
-		// Even an ended run without a native session binds a scheduled
-		// Agent message. Never deliver it to a later conversation.
-		origin := managedOrigin(m)
-		if body.Target != nil && !body.Target.Matches(origin) {
-			queueFail(w, markNotSent(errWakeOrigin))
-			return
-		}
-		target = &origin
-	}
-	res, err := s.deliverContext(ctx, run, *body.Text, DeliverOptions{ID: requestID, attempt: req.Metadata, legacyAttemptID: req.LegacyID, Images: body.Images, Submit: body.Submit, Source: body.Source, When: body.When, NotBefore: body.NotBefore, Readonly: body.Readonly, User: !caller.Agent, MaxPending: limit, Target: target})
+	res, err := s.deliverContext(ctx, run, *body.Text, DeliverOptions{
+		ID: requestID, attempt: req.Metadata, legacyAttemptID: req.LegacyID,
+		Images: body.Images, Submit: body.Submit, Source: body.Source, When: body.When,
+		NotBefore: body.NotBefore, Readonly: body.Readonly, User: !caller.Agent, MaxPending: limit,
+		Target: body.Target, bindCurrent: body.Target != nil || caller.Agent && !body.NotBefore.IsZero(),
+	})
 	if ctx.Err() != nil {
 		return
 	}
@@ -585,7 +572,7 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 			}
 			if !handled {
 				preOffset, hasPreOffset = t.preWriteTranscriptEOF()
-				if err := s.queue.writePTYWith(ctx, q, t, it, true, false, false); err != nil {
+				if err := s.queue.writePTYWith(ctx, q, t, it, true, false, DeliverOptions{}); err != nil {
 					if errors.Is(err, errWakeOrigin) {
 						if serr := s.queue.discardSession(run, q, it, err); serr != nil {
 							return n, markMaybeSent(serr)

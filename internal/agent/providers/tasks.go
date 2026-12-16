@@ -77,6 +77,12 @@ type TaskMeta struct {
 	Coordination    *TaskCoordination `json:"coordination,omitempty"`
 	InReplyTo       string            `json:"in_reply_to,omitempty"`
 	Profile         string            `json:"profile,omitempty"`
+	// An alias and an executable can share a command and profile name.
+	// Older records did not capture which launch path was selected.
+	ProfileAlias *bool `json:"profile_alias,omitempty"`
+	// A hand-written alias name stays fixed even when it looks like the
+	// detector's default name or its collision suffix.
+	NamedAlias bool `json:"named_alias,omitempty"`
 	// NativeHome is the EffectiveHome used for ownership and resume checks. It
 	// does not prove which directory an undeclared wrapper actually selects.
 	// HomeSource records whether the value was declared; only a declaration or
@@ -558,6 +564,10 @@ func taskCloneMeta(t TaskMeta) TaskMeta {
 		}
 		t.Coordination = &c
 	}
+	if t.ProfileAlias != nil {
+		alias := *t.ProfileAlias
+		t.ProfileAlias = &alias
+	}
 	t.ParentTaskID = taskCloneStringPtr(t.ParentTaskID)
 	t.Level = taskCloneIntPtr(t.Level)
 	if t.Worktree != nil {
@@ -953,7 +963,8 @@ func scanTaskRecords(readOnly bool, mode taskScanMode) ([]TaskMeta, []taskReadPr
 var errNoProfile = errors.New("no such profile")
 
 // matchProfile matches cli to a profile by exact name, a unique
-// case-insensitive name, or a unique command. It never runs detection.
+// case-insensitive name, or a unique command. Bare commands prefer files
+// when a login-shell alias also exists. It never runs detection.
 func matchProfile(cli string, profiles []model.Profile) (model.Profile, error) {
 	for _, p := range profiles {
 		if p.Name == cli {
@@ -972,11 +983,18 @@ func matchProfile(cli string, profiles []model.Profile) (model.Profile, error) {
 	if len(named) > 1 {
 		return model.Profile{}, fmt.Errorf("ambiguous profile %q; use its exact case-sensitive name", cli)
 	}
-	var matches []model.Profile
+	var matches, aliases []model.Profile
 	for _, p := range profiles {
-		if strings.EqualFold(p.Command, cli) {
-			matches = append(matches, p)
+		if strings.EqualFold(p.Command, cli) || slices.ContainsFunc(p.Links, func(link string) bool { return strings.EqualFold(link, cli) }) {
+			if p.Alias {
+				aliases = append(aliases, p)
+			} else {
+				matches = append(matches, p)
+			}
 		}
+	}
+	if len(matches) == 0 {
+		matches = aliases
 	}
 	if len(matches) == 1 {
 		return matches[0], nil
@@ -1009,21 +1027,42 @@ func MatchProfile(cli string, profiles []model.Profile) (model.Profile, bool) {
 	return p, err == nil
 }
 
-// TaskProfile finds the profile a task runs on by its name or command. A
-// name not found waits for one detection pass: a task runner or a first
-// `loomd task start` may have no detection result yet. Request paths must use
-// LookupProfile instead.
+// A stale shell cache drops aliases while the detector refreshes them.
+// Wait for that pass before interpreting a legacy bare name, a recorded
+// alias, or an override that needs discovery to supply its missing fields.
+func taskProfiles(waitForShell bool) ([]model.Profile, error) {
+	configured, err := configuredProfiles()
+	if err != nil {
+		return nil, err
+	}
+	detected := detectCLIs(false, configured)
+	if !waitForShell {
+		if list, err := catalog(configured, detected); err == nil {
+			return ProfilesFromCatalog(list), nil
+		}
+	}
+	WaitDetectedCLIs()
+	list, err := catalog(configured, cachedDetectedCLIs(configured))
+	if err != nil {
+		return nil, err
+	}
+	return ProfilesFromCatalog(list), nil
+}
+
+// TaskProfile finds a launch profile by name or command. A missing name
+// or unconfirmed shell entry waits for one detection pass. Request paths
+// that just render a list use LookupProfile instead.
 func TaskProfile(cli string) (model.Profile, error) {
-	profiles, err := Profiles()
+	profiles, err := taskProfiles(false)
 	if err != nil {
 		return model.Profile{}, err
 	}
 	for pass := 0; pass < 2; pass++ {
 		p, err := matchProfile(cli, profiles)
-		if err == nil {
+		if err == nil && (pass != 0 || !p.Alias || Available(p)) {
 			return p, nil
 		}
-		if !errors.Is(err, errNoProfile) {
+		if err != nil && !errors.Is(err, errNoProfile) {
 			return model.Profile{}, err
 		}
 		if pass == 0 {
@@ -1134,27 +1173,6 @@ func checkTaskProfile(p model.Profile, cwd, autonomy string) error {
 		return err
 	}
 	return validateTaskProfile(p, autonomy)
-}
-
-// resumeHomeError keeps the home refusal while separating an unavailable
-// recorded directory from a changed effective home. Only paths and their
-// resolution sources are reported, never the native environment or credentials.
-func resumeHomeError(spec TaskSpec, currentHome, currentSource string) error {
-	recordedSource := spec.HomeSource
-	if recordedSource == "" {
-		recordedSource = "not recorded"
-	}
-	values := fmt.Sprintf("recorded=%q (home_source=%s), current=%q (home_source=%s)", spec.NativeHome, recordedSource, currentHome, currentSource)
-	info, err := os.Stat(spec.NativeHome)
-	if err == nil && !info.IsDir() {
-		err = errors.New("recorded path is not a directory")
-	}
-	if err != nil {
-		return apierr.Wrap(fmt.Errorf("native_home unavailable: %s; recorded home check: %w; restore the recorded home and its original profile or environment before resuming, or start a new task", values, err),
-			"native_home_unavailable", "任务记录的会话目录不可用，不能续跑；请按详情恢复该目录和原 home 配置，或新开任务")
-	}
-	return apierr.Wrap(fmt.Errorf("native_home changed: %s; recorded directory exists; restore the recorded home through the original profile or environment before resuming, or start a new task", values),
-		"native_home_changed", "当前有效 home 与任务记录不同，不能续跑；请按详情恢复记录的 home，或新开任务")
 }
 
 // StartTaskSpec records a task and starts its runner in the background,
@@ -1335,7 +1353,7 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 			return TaskMeta{}, err
 		}
 	}
-	nativeHome, homeSource, err := taskHome(p)
+	nativeHome, homeSource, err := taskLaunchHome(p, spec.Resume, spec.NativeHome, spec.HomeSource)
 	if err != nil {
 		return TaskMeta{}, err
 	}
@@ -1352,17 +1370,6 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 				err = errors.Join(err, rbErr)
 			}
 			return TaskMeta{}, err
-		}
-	}
-	if spec.Resume {
-		if spec.NativeHome == "" {
-			return TaskMeta{}, errors.New("native_home was not recorded for this wrapper; declare profile.native_home before starting a new task; original files are retained")
-		}
-		if nativeHome == "" {
-			return TaskMeta{}, EffectiveHomeError(p)
-		}
-		if !paths.SameDir(spec.NativeHome, nativeHome) {
-			return TaskMeta{}, resumeHomeError(spec, nativeHome, homeSource)
 		}
 	}
 	limits, err := LoadTaskLimits()
@@ -1416,7 +1423,8 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 		Status:     TaskStarting,
 		Created:    now,
 		Executable: executable,
-		Profile:    p.Name, NativeHome: nativeHome, HomeSource: homeSource, WriteRoot: writeRoot, TaskID: spec.TaskID,
+		Profile:    p.Name, ProfileAlias: &p.Alias, NamedAlias: p.NamedAlias,
+		NativeHome: nativeHome, HomeSource: homeSource, WriteRoot: writeRoot, TaskID: spec.TaskID,
 		ProtocolVersion: TaskProtocolVersion, Coordination: &TaskCoordination{Messages: []TaskMessage{}}, InReplyTo: spec.InReplyTo,
 	}
 	t.ForceShared = spec.ForceShared
@@ -1818,14 +1826,12 @@ func sendTaskNamed(id, text, question, roundName, executable string, force bool)
 	if orig.SessionID == "" {
 		return TaskMeta{}, fmt.Errorf("task %s has no native session to resume (it never started one); use --again", id)
 	}
-	if orig.Profile == "" {
-		return TaskMeta{}, errors.New("task has no recorded profile; this historical record cannot be resumed")
-	}
-	if _, err := recordedTaskProfile(orig); err != nil {
+	p, err := orig.ResolveProfile()
+	if err != nil {
 		return TaskMeta{}, err
 	}
 	return startTaskSpec(TaskSpec{
-		CLI: orig.Profile, Role: orig.Role, Model: orig.Model, Autonomy: orig.Autonomy, Name: firstNonEmpty(roundName, orig.Name), Workdir: orig.Workdir,
+		CLI: p.Name, Role: orig.Role, Model: orig.Model, Autonomy: orig.Autonomy, Name: firstNonEmpty(roundName, orig.Name), Workdir: orig.Workdir,
 		Prompt: text, Run: orig.Run, Prev: orig.ID, SessionID: orig.SessionID, Resume: true, Origin: orig.Origin,
 		TaskID: firstNonEmpty(orig.TaskID, orig.ID), NativeHome: orig.NativeHome, HomeSource: orig.HomeSource,
 		ReuseWorktree: orig.Worktree, InReplyTo: question, AddDirs: orig.AddDirs,
@@ -1854,7 +1860,14 @@ func AgainTask(id string, spec TaskSpec, executable string) (TaskMeta, error) {
 		spec.Prompt = string(b)
 	}
 	if spec.Role == "" && spec.CLI == "" && spec.Tier == "" {
-		spec.Role, spec.CLI = orig.Role, firstNonEmpty(orig.Profile, orig.CLI)
+		spec.Role, spec.CLI = orig.Role, orig.CLI
+		if orig.Profile != "" {
+			p, err := orig.ResolveProfile()
+			if err != nil {
+				return TaskMeta{}, err
+			}
+			spec.CLI = p.Name
+		}
 		if spec.Model == "" {
 			spec.Model = orig.Model
 		}
@@ -2010,8 +2023,7 @@ func RunTask(id string) error {
 		t.RunnerPID = os.Getpid()
 		t.RunnerStart = ProcessStart(t.RunnerPID)
 		if t.StopRequested {
-			finished := time.Now().UTC()
-			t.Status, t.Finished = TaskCancelled, &finished
+			t.cancelBeforeLaunch()
 		}
 		return true
 	})
@@ -2050,6 +2062,16 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	p, err := recordedTaskProfile(t)
 	if err != nil {
 		return t, failTask(t, err)
+	}
+	// The current profile also supplies the launch kind for older records.
+	t.ProfileAlias, t.NamedAlias = &p.Alias, p.NamedAlias
+	// Only a declaration or native command needs a home before building
+	// the environment. Other wrappers resolve it once, at launch below.
+	if !taskPinsNativeHome(t) && (p.NativeHome != "" || IsNativeCommand(p)) {
+		t.NativeHome, t.HomeSource, err = taskLaunchHome(p, t.Resume, t.NativeHome, t.HomeSource)
+		if err != nil {
+			return t, failTask(t, err)
+		}
 	}
 	promptPath, err := TaskFile(t.ID, "prompt.md")
 	if err != nil {
@@ -2107,15 +2129,16 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 		return t, failTask(t, err)
 	}
 	defer errFile.Close()
-	command, err := Executable(p)
-	if err != nil && !p.Alias {
-		return t, failTask(t, err)
-	}
 	var cmd *exec.Cmd
 	if p.Alias {
-		argv := LoginShellCommand(append([]string{p.Command}, args...))
+		argv := LoginShellCommand(append([]string{p.Command}, args...), taskRecordedHomeEnvironment(nil, t)...)
+		argv = headlessAliasCommand(argv, t.Workdir, usageHomeEnv(p.Engine))
 		cmd = exec.Command(argv[0], argv[1:]...)
 	} else {
+		command, err := Executable(p)
+		if err != nil {
+			return t, failTask(t, err)
+		}
 		cmd = exec.Command(command, args...)
 	}
 	cmd.Dir = t.Workdir
@@ -2131,6 +2154,8 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	if env := worktreesetup.EnvForDir(t.Workdir); len(env) > 0 {
 		cmd.Env = append(cmd.Env, env...)
 	}
+	// RC files may select the alias by home. LoginShellCommand also
+	// reapplies the declaration after any changes those files make.
 	cmd.Env = taskRecordedHomeEnvironment(cmd.Env, t)
 	cmd.Env = hostenv.StripTaskHC(cmd.Env, t.Autonomy == AutonomyFull)
 	// Its own process group, so stopping the task also ends what a wrapper
@@ -2139,11 +2164,13 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	// Its own systemd scope, which identifies the task to loomd even after
 	// a process of it was adopted (D75).
 	scope, scopeErr := inScope(cmd, taskScopeUnit(t.ID, fmt.Sprintf("r%d", t.Attempts)))
-	err = withTaskLock(t.ID, func() error {
+	launch := func(env []string) error {
 		cur, err := ReadTask(t.ID)
 		if err != nil {
 			return err
 		}
+		cur.NativeHome, cur.HomeSource, cur.ProfileAlias = t.NativeHome, t.HomeSource, t.ProfileAlias
+		cur.NamedAlias = t.NamedAlias
 		t = cur
 		if t.Ended() {
 			return nil
@@ -2157,8 +2184,7 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 			return writeTask(t)
 		}
 		if t.StopRequested {
-			finished := time.Now().UTC()
-			t.Status, t.Finished = TaskCancelled, &finished
+			t.cancelBeforeLaunch()
 			return writeTask(t)
 		}
 		// A queue delay or retry backoff can outlive the checkout validated
@@ -2166,34 +2192,65 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 		if err := checkReusableWorktree(t.Worktree); err != nil {
 			return err
 		}
-		if err := cmd.Start(); err != nil {
-			return err
+		// A directory can disappear or an inherited link can move while
+		// preparing the attempt. Resolve the worker's actual environment
+		// here. An alias supplies it only on the second call, after login.
+		pinned := taskPinsNativeHome(t)
+		if !pinned && env != nil {
+			home, source, err := taskLaunchHome(p, t.Resume, t.NativeHome, t.HomeSource, env)
+			if err != nil {
+				return err
+			}
+			t.NativeHome, t.HomeSource = home, source
+		} else if pinned && t.Resume {
+			if err := checkTaskResumeHome(t.NativeHome, t.HomeSource, t.NativeHome, t.HomeSource); err != nil {
+				return err
+			}
+		}
+		if cmd.Process == nil {
+			// An alias starts just the login shell first.
+			// startTaskAlias waits outside the lock, then comes back to
+			// publish the launch after it has checked the actual home.
+			if err := cmd.Start(); err != nil || p.Alias {
+				return err
+			}
 		}
 		started := time.Now().UTC()
 		if t.Started == nil {
 			t.Started = &started
 		}
 		t.Status, t.PID, t.RetryAt = TaskRunning, cmd.Process.Pid, nil
+		t.setError("", "", "")
 		t.Scope, t.ScopeError = scope, scopeErr
 		t.ProcessStart = ProcessStart(t.PID)
-		if err := writeTask(t); err != nil {
+		return writeTask(t)
+	}
+	if p.Alias {
+		err = startTaskAlias(ctx, cmd, &t, launch)
+	} else {
+		err = withTaskLock(t.ID, func() error { return launch(cmd.Env) })
+	}
+	if err != nil || t.Status != TaskRunning {
+		if cmd.Process != nil {
 			// No Wait has started: this owned child's PID itself reserves the
 			// original group number until this signal returns. This proof is
 			// local to launch and cannot be reconstructed from task metadata.
 			killErr := signalTaskGroup(cmd.Process.Pid, syscall.SIGKILL)
-			done := startTaskProcessWait(cmd)
-			waitErr := waitTaskCleanup(done)
-			return errors.Join(err, killErr, waitErr, (&taskCleanup{}).checkScopeEmpty(context.Background(), t))
+			waitErr := waitTaskCleanup(startTaskProcessWait(cmd))
+			var exit *exec.ExitError
+			if p.Alias && errors.As(waitErr, &exit) {
+				// A rejected login has no CLI exit status to report.
+				waitErr = nil
+			}
+			t.Scope = scope
+			cleanupErr := errors.Join(killErr, waitErr, (&taskCleanup{}).checkScopeEmpty(context.Background(), t))
+			if cleanupErr != nil || !p.Alias {
+				return t, failTaskCleanup(t.ID, errors.Join(err, cleanupErr))
+			}
 		}
-		return nil
-	})
-	if err != nil {
-		if cmd.Process != nil {
-			return t, failTaskCleanup(t.ID, err)
+		if err != nil {
+			return t, failTask(t, err)
 		}
-		return t, failTask(t, err)
-	}
-	if t.Ended() || t.Status != TaskRunning {
 		return t, nil
 	}
 	if err := waitTaskProcessContext(ctx, t, cmd, taskStopGrace, planTaskRetry); err != nil {
@@ -2315,6 +2372,14 @@ func readTaskTail(path string, max int64) []byte {
 	return b[:n]
 }
 
+// A stop before the next launch also retires the previous attempt's
+// backoff message and deadline.
+func (t *TaskMeta) cancelBeforeLaunch() {
+	finished := time.Now().UTC()
+	t.Status, t.Finished, t.RetryAt = TaskCancelled, &finished, nil
+	t.setError("", "", "")
+}
+
 // waitTaskRetry sleeps through the backoff, honoring a stop request.
 func waitTaskRetry(id string, delay time.Duration) error {
 	if delay <= 0 {
@@ -2336,8 +2401,7 @@ func waitTaskRetry(id string, delay time.Duration) error {
 				if cur.Ended() {
 					return false
 				}
-				finished := time.Now().UTC()
-				cur.Status, cur.Finished, cur.RetryAt = TaskCancelled, &finished, nil
+				cur.cancelBeforeLaunch()
 				return true
 			})
 			return err
@@ -2361,11 +2425,17 @@ func failTask(t TaskMeta, cause error) error {
 }
 
 func (t *TaskMeta) recordFailure(cause error) {
-	finished := time.Now().UTC()
-	t.Status, t.Error, t.Finished, t.RetryAt = TaskFailed, cause.Error(), &finished, nil
 	if t.StopRequested {
-		t.Status = TaskCancelled
-		t.setError("", "", "")
+		t.cancelBeforeLaunch()
+		return
+	}
+	finished := time.Now().UTC()
+	t.Status, t.Finished, t.RetryAt = TaskFailed, &finished, nil
+	var public apierr.Public
+	if errors.As(cause, &public) {
+		t.setError(cause.Error(), public.Summary(), public.Code())
+	} else {
+		t.setError(cause.Error(), "", "")
 	}
 }
 
@@ -2982,12 +3052,14 @@ func RefreshTaskContext(ctx context.Context, id string) (t TaskMeta, err error) 
 // resolveCommand finds a CLI on PATH, then in ~/.local/bin, where the
 // wrappers live but which agents' non-login shells often leave off PATH.
 func resolveCommand(name string) (string, error) {
-	if path, err := exec.LookPath(name); err == nil {
+	if strings.Contains(name, "/") {
+		return exec.LookPath(name)
+	}
+	if path := ExecutableInPath(name, os.Getenv("PATH"), ""); path != "" {
 		return path, nil
 	}
-	if home, err := os.UserHomeDir(); err == nil && !strings.Contains(name, "/") {
-		path := filepath.Join(home, ".local", "bin", name)
-		if info, err := os.Stat(path); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
+	if home, err := os.UserHomeDir(); err == nil {
+		if path, err := exec.LookPath(home + "/.local/bin/" + name); err == nil {
 			return path, nil
 		}
 	}

@@ -30,7 +30,7 @@ type restartAgent struct {
 	term        terminalView
 	hook        func(string)
 	reopen      func(ws, run, context, title string, cols, rows int, to *model.Profile) (ptyd.Info, bool, error)
-	reopenModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error)
+	reopenModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession restore.SessionKey, viewer ...bool) (ptyd.Info, bool, error)
 }
 
 func startRestartAgent(t *testing.T, stubborn bool) *restartAgent {
@@ -52,7 +52,7 @@ func startRestartAgent(t *testing.T, stubborn bool) *restartAgent {
 		return a.reopen(ws, run, context, title, cols, rows, to)
 	}
 	a.reopenModel = rs.ReopenWithContextSession
-	e.s.ReopenAgentModel = func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error) {
+	e.s.ReopenAgentModel = func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession restore.SessionKey, viewer ...bool) (ptyd.Info, bool, error) {
 		return a.reopenModel(ws, run, context, title, cols, rows, to, update, expectedSession, viewer...)
 	}
 	e.s.AgentResumable = restore.Resumable

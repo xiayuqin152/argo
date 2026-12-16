@@ -13,6 +13,7 @@ import (
 	"slices"
 	"time"
 
+	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/statefile"
 )
@@ -274,6 +275,12 @@ func onlySession(items []queueItem) []queueItem {
 	return slices.DeleteFunc(slices.Clone(items), func(it queueItem) bool { return !isSessionItem(it) })
 }
 
+// Old session queues stored just the managed identity. New drafts also
+// pin the native home, since two profiles can contain the same session ID.
+func (it queueItem) matchesTarget(origin terminalAgentIdentity, home string) bool {
+	return it.Target.Matches(origin) && (it.targetHome == "" || providers.SameSessionDir(it.targetHome, home))
+}
+
 // checkIdentity is called while the terminal submit lock is held, at each
 // side effect. Debate bootstrap has its own explicit first-task permission;
 // once bound it returns the same identity used by the native reader.
@@ -286,15 +293,15 @@ func (h *queueHub) checkIdentity(q *runQueue, t target, it queueItem) error {
 		return nil
 	}
 	// Read the persisted manifest without acquiring the agent run mutex
-	// inside the queue/submit critical section. managedOrigin resolves the
+	// inside the queue/submit critical section. managedBinding resolves the
 	// current native binding at each write.
 	man, err := store.Manifest(t.run)
 	if err != nil {
 		return err
 	}
-	origin := managedOrigin(man)
+	origin, binding := managedBinding(man)
 	if man.Profile.Engine == "codex" {
-		clearing, err := q.codexClearing(t.run, origin.Session, man.LaunchID)
+		clearing, err := q.codexClearing(man, binding)
 		if err != nil {
 			return err
 		}
@@ -302,7 +309,7 @@ func (h *queueHub) checkIdentity(q *runQueue, t target, it queueItem) error {
 			return errWakeOrigin
 		}
 	}
-	if !it.Target.Matches(origin) {
+	if !it.matchesTarget(origin, providers.RunSessionHomeFor(man, binding)) {
 		return errWakeOrigin
 	}
 	return nil

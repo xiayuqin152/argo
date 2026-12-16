@@ -189,8 +189,8 @@ func TestAutonomyArgs(t *testing.T) {
 	}
 	got, err := AutonomyArgs("claude", AutonomyReadonly, false)
 	// BG78-01: readonly has no sub-agents either, so any task may start one.
-	if err != nil || len(got) != 6 || got[4] != "--disallowedTools" || got[5] != "Agent,Task" {
-		t.Fatalf("claude readonly sub-agents: %q %v", got, err)
+	if err != nil || len(got) != 6 || got[4] != "--disallowedTools" || got[5] != "Agent,Task,Edit,MultiEdit,Write,NotebookEdit" {
+		t.Fatalf("claude readonly denied tools: %q %v", got, err)
 	}
 	if got[1] != "dontAsk" || got[2] != "--allowedTools" || !strings.Contains(got[3], "Read,") || !strings.Contains(got[3], "Bash(git diff:*)") || slices.ContainsFunc(strings.Split(got[3], ","), func(tool string) bool {
 		return tool == "Edit" || tool == "Write" || tool == "Bash" || tool == "MultiEdit"
@@ -309,6 +309,12 @@ func TestRoleTaskOnClaudeReportsAndResumes(t *testing.T) {
 	args = argList(t, rec, 1)
 	if i := slices.Index(args, "--resume"); i < 0 || args[i+1] != done.SessionID || slices.Contains(args, "--session-id") || !slices.Contains(args, "dontAsk") {
 		t.Fatalf("send args: %q", args)
+	}
+	for round := range 2 {
+		got := argList(t, rec, round)
+		if i := slices.Index(got, "--disallowedTools"); i < 0 || i+1 == len(got) || got[i+1] != "Agent,Task,Edit,MultiEdit,Write,NotebookEdit" {
+			t.Errorf("readonly round %d missing explicit write and delegation denies: %q", round, got)
+		}
 	}
 	if stdin := recorded(t, rec, "stdin", 1); !strings.Contains(stdin, "追加指令") || !strings.Contains(stdin, "修一下 go vet 的问题") || strings.Contains(stdin, "审一下") || !strings.Contains(stdin, "完成要求") {
 		t.Fatalf("send stdin: %s", stdin)

@@ -8,7 +8,6 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
-	"loom/internal/paths"
 )
 
 // CheckNativeHome refuses target when the native records of home live
@@ -16,16 +15,16 @@ import (
 // own home and would not find (or would silently restore a same-id copy of)
 // the conversation. A declared native_home wins; otherwise the target uses its
 // engine default. Only an engine without a default is rejected before comparison.
-func CheckNativeHome(home string, target model.Profile) error {
-	want, source := EffectiveHome(target)
+func CheckNativeHome(home string, target model.Profile, environ ...[]string) error {
+	want, source := EffectiveHome(target, environ...)
 	if source == HomeSourceUnknown {
-		return EffectiveHomeError(target)
+		return EffectiveHomeError(target, environ...)
 	}
 	if home == "" {
 		return nil // no recorded home: the index has nothing to compare
 	}
-	if !paths.SameDir(home, want) {
-		return fmt.Errorf("%s 的会话目录（%s）和这个会话的（%s）不同，恢复或分叉后找不到原会话；请改用同一个会话目录的 CLI", target.Name, want, paths.Canonical(home))
+	if SessionDir(home) != want {
+		return fmt.Errorf("%s 的会话目录（%s）和这个会话的（%s）不同，恢复或分叉后找不到原会话；请改用同一个会话目录的 CLI", target.Name, want, home)
 	}
 	return nil
 }
@@ -33,17 +32,21 @@ func CheckNativeHome(home string, target model.Profile) error {
 // CheckForkHome refuses a same-engine native fork into a CLI whose records
 // live elsewhere than the source's (CheckNativeHome); the online Agent fork
 // and the history library's resume/fork share the rule.
-func CheckForkHome(source model.Manifest, target model.Profile) error {
+func CheckForkHome(source model.Manifest, target model.Profile, environ ...[]string) error {
 	if source.Profile.Engine == "codex" {
-		return CheckNativeHome(codexHome(source), target)
+		return CheckNativeHome(codexHome(source), target, environ...)
 	}
-	if target.Name == source.Profile.Name {
-		if _, source := EffectiveHome(target); source == HomeSourceUnknown {
-			return EffectiveHomeError(target)
-		}
-		return nil
+	return checkProfileHome(source.Profile, RunSessionHome(source), target, environ...)
+}
+
+func checkProfileHome(from model.Profile, home string, target model.Profile, environ ...[]string) error {
+	// Only the original native command can be pinned to the recorded
+	// home without a declaration. An alias may have the same name.
+	if IsNativeCommand(target) && target.NativeHome == "" && target.Name == from.Name &&
+		target.Command == from.Command && IsNativeCommand(from) {
+		home = ""
 	}
-	return CheckNativeHome(claudeHome(source), target)
+	return CheckNativeHome(home, target, environ...)
 }
 
 func codexForkSource(m model.Manifest) (Binding, error) {
@@ -51,7 +54,7 @@ func codexForkSource(m model.Manifest) (Binding, error) {
 	active := false
 	if m.ID != "" {
 		// Only an absent binding permits the launch record to stand in.
-		if observed, err := bindingReadCached(m.ID); err == nil {
+		if observed, err := ReadBinding(m.ID); err == nil {
 			b = observed
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return Binding{}, err
@@ -72,7 +75,7 @@ func codexForkSource(m model.Manifest) (Binding, error) {
 		return Binding{}, errors.New("暂时无法确定 Codex 当前的根会话，请稍后重试分叉")
 	}
 
-	if root := savedCodexRoot(m.NativeHome, b); root.SessionID != "" {
+	if root := CodexRootBinding(m.NativeHome, "", b); root.SessionID != "" {
 		return root, nil
 	}
 	return Binding{}, errors.New("无法核实源 Codex 会话记录，请在历史会话中确认分叉来源")
@@ -122,6 +125,7 @@ func ForkManifest(source model.Manifest) (model.Manifest, error) {
 	}
 	m.ForkSourceID = b.SessionID
 	if source.Profile.Engine == "claude" {
+		m.NativeHome = SessionDir(RunSessionHomeFor(source, b))
 		m.RootSessionID = store.UUID()
 	}
 	return m, nil

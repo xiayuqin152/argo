@@ -306,8 +306,8 @@ func TestTerminalObservationCancellation(t *testing.T) {
 				})
 				orig := unmanagedBindManualSession
 				defer func() { unmanagedBindManualSession = orig }()
-				unmanagedBindManualSession = func(string, []providers.ForegroundProcess, ...string) (providers.ManualSession, bool) {
-					return providers.ManualSession{}, false
+				unmanagedBindManualSession = func(*Server, context.Context, string, []providers.ForegroundProcess, string) (providers.ManualSession, bool, bool) {
+					return providers.ManualSession{}, false, false
 				}
 			}
 			fake := newFakeSignalPTYD(t, info, info, nil)

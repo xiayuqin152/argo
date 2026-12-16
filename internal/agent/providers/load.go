@@ -244,6 +244,20 @@ func Load(m model.Manifest) model.Snapshot {
 	return loader.Load(m)
 }
 
+// LoadTranscript returns the identity of the lead record actually opened
+// for a history handoff. No run or hook can redirect this read.
+func LoadTranscript(ctx context.Context, m model.Manifest) (model.Snapshot, os.FileInfo) {
+	var loader Loader
+	snap, _, _ := loader.loadFor(ctx, m, false, "")
+	if c := loader.state.claude; c != nil {
+		return snap, c.main.jsonl.identity
+	}
+	if c := loader.state.codex; c != nil && c.files[c.rootID] != nil {
+		return snap, c.files[c.rootID].jsonl.identity
+	}
+	return snap, nil
+}
+
 // LoadAnswerTurns groups the lead's records in one pass. A prompt can still
 // receive replies after the next input and after leaving the entry window.
 func LoadAnswerTurns(m model.Manifest, source string, prompts []model.Entry) map[string]*model.Agent {

@@ -116,7 +116,11 @@ func TestPersonaStopAutoContinue(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := model.Manifest{ID: "phone-" + tc.name, Resume: true, Created: time.Now(), Profile: model.Profile{Engine: "claude"}, RootSessionID: "root", NativeHome: t.TempDir()}
-			m.Transcript = filepath.Join(m.NativeHome, "root.jsonl")
+			m.CWD = t.TempDir()
+			m.Transcript = providers.ClaudeTranscriptPath(m.NativeHome, m.CWD, m.RootSessionID)
+			if err := os.MkdirAll(filepath.Dir(m.Transcript), 0700); err != nil {
+				t.Fatal(err)
+			}
 			if err := store.Create(m); err != nil {
 				t.Fatal(err)
 			}
@@ -136,11 +140,12 @@ func TestPersonaStopAutoContinue(t *testing.T) {
 				t.Fatalf("fixture: state=%+v plan=%+v warnings=%v", raw, lead.Plan, snap.Warnings)
 			}
 			if raw.State == state.Error {
-				origin := storedWakeOrigin()
-				origin.Engine, origin.Session = "claude", m.RootSessionID
-				u := &terminalUnmanaged{identity: origin, Engine: origin.Engine, State: string(raw.State)}
-				native := &unmanagedNative{Snap: &snap}
-				need, err := s.wakes.needsContinueObserve(info, u, native)
+				ms := providers.ManualSession{Engine: m.Profile.Engine, ID: m.RootSessionID, Transcript: m.Transcript,
+					PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid())}
+				u := &terminalUnmanaged{identity: ms.Identity(), Engine: ms.Engine, State: string(raw.State),
+					Session: &unmanagedSession{Engine: ms.Engine, ID: ms.ID, Source: manualSessionSource(ms)}}
+				native := &unmanagedNative{Session: ms, Snap: &snap}
+				need, err := s.wakes.needsContinueObserve(info, u, native, localRetryDestination(u, native))
 				current := terminalContinueCurrent(u, native, raw.At)
 				want := tc.send || tc.lateStop
 				if err != nil || need != want || current != want {

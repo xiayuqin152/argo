@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -15,6 +17,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/paths"
 	"loom/internal/ptyd"
 )
 
@@ -303,6 +306,208 @@ func TestQueueDoesNotDeliverOldScheduledTargetToClearedComposer(t *testing.T) {
 	if i < 0 || !recovered.doc.Items[i].Parked || recovered.doc.Items[i].Text != message || *recovered.doc.Items[i].Target != old {
 		t.Fatalf("old scheduled body or target was lost: %+v", recovered.doc.Items)
 	}
+}
+
+func rebindQueueHome(t *testing.T, s *Server, m *model.Manifest, change string) string {
+	t.Helper()
+	home := filepath.Join(t.TempDir(), "codex")
+	rel, err := filepath.Rel(m.NativeHome, m.Transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := providers.Binding{SessionID: m.RootSessionID, Transcript: filepath.Join(home, rel)}
+	if change == "copy" {
+		data, err := os.ReadFile(m.Transcript)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, b.Transcript, string(data))
+		// A binding in another home is usable only once that home was
+		// recorded for the launch. Retain the original manifest transcript.
+		m.NativeHome = home
+		if err := store.Write(m.ID, "manifest.json", m); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.Symlink(m.NativeHome, home); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(m.ID, "binding.json", b); err != nil {
+		t.Fatal(err)
+	}
+	s.agents.refreshRev(m.ID)
+	return home
+}
+
+func TestQueueClearFenceKeepsOnlyTheClearedHome(t *testing.T) {
+	s, m, _, writes := queueScopeFixture(t)
+	if _, err := s.Deliver(m.ID, "/clear", DeliverOptions{When: "now", Submit: true, User: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 2 || <-writes != string(bracketedPaste("/clear")) || <-writes != "\r" {
+		t.Fatal("missing clear command")
+	}
+	s.queue.untext()
+	s.queue = newQueueHub(s)
+	t.Cleanup(s.queue.untext)
+	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: m.RootSessionID}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.codexSessionCleared(m.ID, m.RootSessionID, m.LaunchID) {
+		t.Fatal("a missing rollout released the old thread")
+	}
+	rebindQueueHome(t, s, &m, "alias")
+	if !s.codexSessionCleared(m.ID, m.RootSessionID, m.LaunchID) {
+		t.Fatal("an alias of the cleared thread lost its fence on reload")
+	}
+	home := rebindQueueHome(t, s, &m, "copy")
+	var delivered string
+	s.Native = nativeHandoffFunc(func(_ context.Context, msg NativeMessage) (bool, error) {
+		delivered = msg.Home
+		return true, nil
+	})
+	origin := managedOrigin(m)
+	if _, err := s.Deliver(m.ID, "new home", DeliverOptions{When: "now", Submit: true, User: true, Target: &origin}); err != nil || !paths.SameDir(delivered, home) || len(writes) != 0 {
+		t.Fatalf("another home inherited the old clear: native=%q PTY=%d err=%v", delivered, len(writes), err)
+	}
+	var recovered runQueue
+	if err := recovered.load(m.ID); err != nil || recovered.doc.CodexClear != nil {
+		t.Fatalf("stale clear after recovery: %+v, %v", recovered.doc.CodexClear, err)
+	}
+}
+
+func TestQueueScheduledTargetKeepsNativeHome(t *testing.T) {
+	for _, change := range []string{"copy", "alias"} {
+		t.Run(change, func(t *testing.T) {
+			s, m, terms, writes := queueScopeFixture(t)
+			due := time.Now().Add(time.Hour)
+			origin := managedOrigin(m)
+			const message = "scheduled for the original home"
+			res, err := s.Deliver(m.ID, message, DeliverOptions{ID: "old", Submit: true, Source: "ios", User: true, Target: &origin, NotBefore: due})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if data, err := json.Marshal(res); err != nil || bytes.Contains(data, []byte(m.NativeHome)) {
+				t.Fatalf("private home in delivery response: %s, %v", data, err)
+			}
+			home := rebindQueueHome(t, s, &m, change)
+			s.queue.untext()
+			s.queue = newQueueHub(s)
+			t.Cleanup(s.queue.untext)
+			var handoffs []NativeMessage
+			s.Native = nativeHandoffFunc(func(_ context.Context, msg NativeMessage) (bool, error) {
+				handoffs = append(handoffs, msg)
+				return true, nil
+			})
+			q, err := s.queue.get(m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q.mu.Lock()
+			n, err := s.queue.promoteDue(m.ID, q, due)
+			q.mu.Unlock()
+			s.queue.release(m.ID, q)
+			if n != 1 || err != nil {
+				t.Fatalf("scheduled promotion: n=%d err=%v", n, err)
+			}
+			if _, err := s.queue.deliverReady(m.ID, terms); err != nil || len(writes) != 0 {
+				t.Fatalf("unexpected fallback: PTY=%d err=%v", len(writes), err)
+			}
+			want := message
+			if change == "copy" {
+				var recovered runQueue
+				if err := recovered.load(m.ID); err != nil || len(recovered.doc.Items) != 1 || !recovered.doc.Items[0].detached() || recovered.doc.Items[0].Text != message {
+					t.Fatalf("old scheduled message was not parked: %+v, %v", recovered.doc.Items, err)
+				}
+				want = "for the new home"
+				if _, err := s.Deliver(m.ID, want, DeliverOptions{ID: "new", Submit: true, When: "now", Target: &origin}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(handoffs) != 1 || handoffs[0].Text != want || !paths.SameDir(handoffs[0].Home, home) || len(writes) != 0 {
+				t.Fatalf("wrong handoff: %+v PTY=%d", handoffs, len(writes))
+			}
+			if change == "alias" {
+				// The receipt must still identify the accepted home after the
+				// profile changes its directory alias.
+				var active runQueue
+				if err := active.load(m.ID); err != nil {
+					t.Fatal(err)
+				}
+				if held, known := submittedCodexHold(active.doc, target{manifest: m}); !known || !held {
+					t.Fatalf("the current alias lost its submission hold: %v, %v", held, known)
+				}
+				if err := os.Rename(home, home+"-old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(t.TempDir(), home); err != nil {
+					t.Fatal(err)
+				}
+				var saved runQueue
+				if err := saved.load(m.ID); err != nil || len(saved.doc.Items) != 1 || saved.doc.Items[0].Native == nil || !paths.SameDir(saved.doc.Items[0].Native.home, m.NativeHome) {
+					t.Fatalf("native receipt followed a replaced alias: %+v, %v", saved.doc.Items, err)
+				}
+				for _, cursor := range []*queueInput{saved.doc.Items[0].Native.input, saved.doc.SubmittedInput} {
+					if cursor == nil || !paths.SameDir(cursor.Path, m.Transcript) {
+						t.Fatalf("receipt cursor left the accepted rollout: %+v", cursor)
+					}
+				}
+				if held, known := submittedCodexHold(saved.doc, target{manifest: m}); !known || held {
+					t.Fatalf("the replaced alias inherited the submission hold: %v, %v", held, known)
+				}
+			}
+		})
+	}
+}
+
+func TestQueueLegacyNativeEchoRequiresOriginalHome(t *testing.T) {
+	home := t.TempDir()
+	origin := terminalAgentIdentity{Run: "old", Engine: "codex", Session: "one"}
+	var q runQueue
+	q.doc.Items = []queueItem{{Text: "same text", Target: &origin, Native: &nativeHandoff{State: nativeAccepted, home: home}}}
+	composer := target{session: origin.Session}
+	rollout := func(dir string) pastedMark {
+		return pastedMark{Engine: origin.Engine, Path: filepath.Join(dir, "sessions", "rollout-one.jsonl")}
+	}
+	other := t.TempDir()
+	if len(q.nativeInputs(composer, rollout(home))) != 1 || len(q.nativeInputs(composer, rollout(other))) != 0 {
+		t.Fatal("a pre-cursor handoff must suppress echoes only in the original home")
+	}
+
+	// The previous release saved the raw rollout path, including aliases.
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	item := q.doc.Items[0]
+	item.Native.input = &queueInput{Path: rollout(alias).Path, Key: queuePromptKey(item.Text)}
+	check := func(dir string, wantSeen bool, previous ...int64) {
+		t.Helper()
+		mark := rollout(dir)
+		seen, _, _, err := scanCodexPasted(&mark, item.Text, q.nativeInputs(composer, mark))
+		if err != nil || seen != wantSeen {
+			t.Errorf("paste in %s: seen=%v, err=%v", dir, seen, err)
+		}
+		in := q.submissionInput("new", queueInputAt("", mark.Path, item.Text))
+		if in == nil || !slices.Equal(in.Previous, previous) {
+			t.Errorf("submission in %s: %+v, want previous %v", dir, in, previous)
+		}
+	}
+	for _, dir := range []string{home, other} {
+		write(t, rollout(dir).Path, queuePromptRecords(item.Text, "old-turn", time.Time{}))
+	}
+	check(home, false, 0)
+	check(other, true)
+	// A changed alias must not move the old receipt to the copy.
+	if err := os.Rename(alias, alias+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, alias); err != nil {
+		t.Fatal(err)
+	}
+	check(other, true)
+	q.retainQueueAttempt(item, true, "")
+	q.doc.Items = nil
+	check(other, true)
 }
 
 func TestQueueKeepsDetachedPasteAndDeliversPendingToNewBinding(t *testing.T) {

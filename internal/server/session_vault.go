@@ -103,12 +103,16 @@ func vaultScopes(list []workspace.Workspace) []vaultScope {
 // vaultOwner chooses the deepest matching root across all workspaces. An
 // ancestor project can never steal a session from a nested worktree.
 func vaultOwner(cwd string, scopes []vaultScope) (workspace.Workspace, string) {
+	cwd = providers.SessionDir(cwd)
+	if cwd == "" {
+		return workspace.Workspace{}, ""
+	}
 	var owner workspace.Workspace
 	context, depth := "", 0
 	for _, scope := range scopes {
 		ws := scope.ws
 		for _, root := range scope.roots {
-			if workspace.Within(cwd, root.spelling) && cwd != "" && len(root.spelling) > depth {
+			if workspace.Within(cwd, root.spelling) && len(root.spelling) > depth {
 				owner, context, depth = ws, "root:"+root.path, len(root.spelling)
 			}
 		}
@@ -116,8 +120,8 @@ func vaultOwner(cwd string, scopes []vaultScope) (workspace.Workspace, string) {
 	return owner, context
 }
 
-func (idx *vaultIndex) row(sess sessions.Session) vaultRow {
-	owner, context := idx.owner(sess.CWD)
+func (idx *vaultIndex) row(sess sessions.Session, ownerOf func(string) (workspace.Workspace, string)) vaultRow {
+	owner, context := ownerOf(sess.CWD)
 	names := idx.names[owner.ID]
 	project, name := vaultProject(owner, names.project)
 	return vaultRow{
@@ -143,30 +147,42 @@ func (row *vaultRow) displayTitle(runs map[string]model.Manifest, homes *canonic
 func (s *Server) attributedVaultRows(idx *vaultIndex, list []sessions.Session, runs map[string]model.Manifest) []vaultRow {
 	var homes canonicalHomes
 	out := make([]vaultRow, len(list))
+	ownerOf := cachedVaultOwner(idx.owner)
 	for i, sess := range list {
-		out[i] = idx.row(sess)
+		out[i] = idx.row(sess, ownerOf)
 		out[i].Title = out[i].displayTitle(runs, &homes)
 	}
 	return out
 }
 
-// decorateVaultPage fills titles and CLI profiles on the returned rows only.
-// The native-home lookup is memoized across rows that share a home.
-func decorateVaultPage(rows []vaultRow, profiles []model.Profile, runs map[string]model.Manifest, homes *canonicalHomes) {
-	originMatcher := newOriginProfileMatcher(profiles, homes)
-	usableByHome := map[sessionHome][]string{} // rows commonly share a home
-	for i := range rows {
-		sess := rows[i].Session
-		home := sessionHome{engine: sess.Engine, home: sess.Home}
-		usable, seen := usableByHome[home]
-		if !seen {
-			usable = sessionHomeProfiles(profiles, sess.Engine, sess.Home)
-			usableByHome[home] = usable
+// Resolve the launch directories before a slow body search. Only the
+// returned page needs titles and profile lists, even for a very large vault.
+func (s *Server) vaultPageDecorator(profiles []model.Profile, runs map[string]model.Manifest, homes *canonicalHomes) func([]vaultRow) {
+	origin := newOriginProfileMatcher(profiles, homes)
+	login := s.loginEnvSnapshot()
+	type sessionHome struct{ engine, home string }
+	resume := make(map[sessionHome][]string)
+	for _, p := range profiles {
+		home := homes.get(p.NativeHome)
+		if p.NativeHome == "" {
+			home, _ = providers.EffectiveHome(p, login)
 		}
-		rows[i].ResumeProfiles = usable
-		run, hasRun := rows[i].lookupRun(runs, homes)
-		rows[i].Title = displaySessionTitle(sess, run, hasRun, sessionWorker{}, rows[i].ProjectName)
-		rows[i].Profile, rows[i].ProfileMissing = originMatcher.match(sess.Engine, sess.Home, run, hasRun)
+		if home != "" {
+			key := sessionHome{p.Engine, home}
+			resume[key] = append(resume[key], p.Name)
+		}
+	}
+	return func(rows []vaultRow) {
+		for i := range rows {
+			row := &rows[i]
+			row.ResumeProfiles = resume[sessionHome{row.Engine, homes.get(row.Home)}]
+			if row.ResumeProfiles == nil {
+				row.ResumeProfiles = []string{}
+			}
+			run, hasRun := row.lookupRun(runs, homes)
+			row.Title = displaySessionTitle(row.Session, run, hasRun, sessionWorker{}, row.ProjectName)
+			row.Profile, row.ProfileMissing = origin.match(row.Engine, row.Home, run, hasRun)
+		}
 	}
 }
 
@@ -372,8 +388,9 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 	var live *liveSessionSet
 	total := 0
 	filtered := make([]vaultRow, 0, capHint)
+	ownerOf := cachedVaultOwner(attribution.owner)
 	for _, sess := range list {
-		row := attribution.row(sess)
+		row := attribution.row(sess, ownerOf)
 		// Standalone workspaces and 「其他」 follow the real projects, in
 		// first-seen order across the whole snapshot, even on empty pages.
 		if !seen[row.Project] {
@@ -438,8 +455,9 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 	if !filter.favorites {
 		decorateVaultFavorites(filtered, favorites)
 	}
+	decorate := s.vaultPageDecorator(profiles, runs, &homes)
 	writePage := func(page []vaultRow, total int, truncated bool) {
-		decorateVaultPage(page, profiles, runs, &homes)
+		decorate(page)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"sessions": page, "total": total, "offset": offset, "nextOffset": nextOffset(total, offset, limit),
 			"scan": status, "truncated": truncated, "projects": projects, "workspaces": workspaces,
@@ -495,7 +513,7 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
-		markAutoMatches(&result)
+		markAutoMatches(&result, &homes)
 		entry := &vaultBodyEntry{gen: gen, rev: rev, attribution: attribution, key: key, start: offset, total: result.Total, truncated: result.Truncated}
 		for _, hit := range result.Sessions {
 			entry.hits = append(entry.hits, vaultBodyHit{source: hit.Source, matches: hit.Matches})
@@ -617,7 +635,8 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	page, err := sessions.ReadPage(r.Context(), sess.Engine, path, 0, 6)
+	sess.Transcript = path
+	page, err := sess.ReadPage(r.Context(), 0, 6)
 	if err != nil {
 		fail(w, err)
 		return
@@ -634,7 +653,7 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request) {
 	if page.Start == 0 && page.Skipped == 0 {
 		firstEntries = entries
 	} else {
-		head, err := sessions.ReadPageAfter(r.Context(), sess.Engine, path, 0, 1)
+		head, err := sess.ReadPageAfter(r.Context(), 0, 1)
 		if err != nil {
 			fail(w, err)
 			return
@@ -731,7 +750,7 @@ func (s *Server) sessionHolderReadOnly(ctx context.Context, sess sessions.Sessio
 			e.mu.Lock()
 			run.m = e.manifest
 			if len(e.snap.Agents) > 0 {
-				run.source = e.snap.Agents[0].Source
+				run.source, run.sourceID = e.snap.Agents[0].Source, e.snap.Agents[0].ID
 			}
 			e.mu.Unlock()
 		} else {
@@ -773,7 +792,7 @@ func (s *Server) vaultRowForSession(sess sessions.Session) (vaultRow, error) {
 	if err != nil {
 		return vaultRow{}, err
 	}
-	rows := []vaultRow{attribution.row(sess)}
+	rows := []vaultRow{attribution.row(sess, attribution.owner)}
 	favorites, err := s.sessions.FavoritesReadOnly()
 	if err != nil {
 		return vaultRow{}, err
@@ -784,7 +803,7 @@ func (s *Server) vaultRowForSession(sess sessions.Session) (vaultRow, error) {
 		return vaultRow{}, err
 	}
 	var homes canonicalHomes
-	decorateVaultPage(rows, profiles, runs, &homes)
+	s.vaultPageDecorator(profiles, runs, &homes)(rows)
 	return rows[0], nil
 }
 func errorString(err error) string {
@@ -813,6 +832,10 @@ func (s *Server) sessionLog(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
+		fail(w, err)
+		return
+	}
+	if err := sess.CheckRecord(f, st); err != nil {
 		fail(w, err)
 		return
 	}

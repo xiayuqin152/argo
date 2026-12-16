@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -24,7 +23,6 @@ import (
 	"loom/internal/agent/state"
 	"loom/internal/apierr"
 	"loom/internal/control"
-	"loom/internal/paths"
 	"loom/internal/procid"
 	"loom/internal/ptyd"
 	"loom/internal/redact"
@@ -203,10 +201,15 @@ type unmanagedSession struct {
 // the engine is still an unmanaged Agent; title/session/usage stay unknown
 // rather than being guessed from the directory.
 func (s *Server) unmanagedOf(info ptyd.Info) *terminalUnmanaged {
+	u, _ := s.readUnmanagedTerminal(context.Background(), info)
+	return u
+}
+
+func (s *Server) readUnmanagedTerminal(ctx context.Context, info ptyd.Info) (*terminalUnmanaged, *unmanagedNative) {
 	if !info.Alive || info.PID <= 0 {
-		return nil
+		return nil, nil
 	}
-	return s.unmanagedFrom(info, providers.ForegroundProcesses(info.PID))
+	return s.unmanagedReadWithCache(ctx, info, providers.ForegroundProcesses(info.PID), unmanagedReadOpts{wantUsage: true}, nil)
 }
 
 // unmanagedFrom is unmanagedOf on an already-read process list: the terminal
@@ -295,23 +298,19 @@ func unmanagedFallbackTitle(native *model.Snapshot) string {
 }
 
 var (
-	unmanagedBindManualSession      = providers.BindManualSessionWithManaged
-	unmanagedBindManualSessionProbe = providers.BindManualSessionProbe
-	unmanagedEnrichManualSession    = providers.EnrichManualSession
+	unmanagedBindManualSession   = (*Server).probeManualSession
+	unmanagedEnrichManualSession = providers.EnrichManualSession
 )
 
-func bindManualSessionFor(
-	custom func(string, []providers.ForegroundProcess, ...string) (providers.ManualSession, bool),
-	probe func(string, []providers.ForegroundProcess, ...string) (providers.ManualSession, bool, bool),
-	engine string,
-	procs []providers.ForegroundProcess,
-	managed ...string,
-) (providers.ManualSession, bool, bool) {
-	if reflect.ValueOf(custom).Pointer() != reflect.ValueOf(providers.BindManualSessionWithManaged).Pointer() {
-		ms, ok := custom(engine, procs, managed...)
-		return ms, ok, false
+func (s *Server) probeManualSession(ctx context.Context, engine string, procs []providers.ForegroundProcess, cwd string) (providers.ManualSession, bool, bool) {
+	var managed []providers.ArgoSession
+	if engine == "claude" {
+		managed = s.managedNativeSessionsContext(ctx, cwd)
+		if ctx.Err() != nil {
+			return providers.ManualSession{}, false, false
+		}
 	}
-	return probe(engine, procs, managed...)
+	return providers.BindManualSessionProbe(engine, procs, managed...)
 }
 
 // bindUnmanagedSession resolves the foreground CLI engine, display name, and
@@ -319,10 +318,13 @@ func bindManualSessionFor(
 // manualSessionProbe's 5-second cache) without parsing the transcript, settling
 // workflows, or replaying the VT screen.
 func (s *Server) bindUnmanagedSession(info ptyd.Info, allowDegradedFallback bool) (engine, process, name string, ms providers.ManualSession, ok bool) {
+	return s.bindUnmanagedSessionContext(context.Background(), info, allowDegradedFallback)
+}
+func (s *Server) bindUnmanagedSessionContext(ctx context.Context, info ptyd.Info, allowDegradedFallback bool) (engine, process, name string, ms providers.ManualSession, ok bool) {
 	if !info.Alive || info.PID <= 0 {
 		return "", "", "", providers.ManualSession{}, false
 	}
-	procs := providers.ForegroundProcesses(info.PID)
+	procs := chatForegroundProcesses(info.PID)
 	engine, process = providers.UnmanagedProcessEngine(procs)
 	if engine == "" {
 		return "", "", "", providers.ManualSession{}, false
@@ -335,13 +337,9 @@ func (s *Server) bindUnmanagedSession(info ptyd.Info, allowDegradedFallback bool
 			break
 		}
 	}
-	var managed []string
-	if engine == "claude" {
-		managed = s.managedNativeSessions(info.CwdNow)
-	}
 	detectStart := time.Now()
 	var degraded bool
-	ms, ok, degraded = bindManualSessionFor(unmanagedBindManualSession, unmanagedBindManualSessionProbe, engine, procs, managed...)
+	ms, ok, degraded = unmanagedBindManualSession(s, ctx, engine, procs, info.CwdNow)
 	if ok {
 		if info.ID != "" {
 			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
@@ -408,10 +406,10 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 		return nil, nil
 	}
 	u := &terminalUnmanaged{Engine: engine, Process: process, Name: unmanagedDisplayName(process), CWD: procs[0].CWD}
-	// Learn the command the user typed from the shell's own OSC 133;E line.
-	// ptyd records nothing when the shell did not report it; this never guesses.
+	// The job leader, which may wrap the recognised CLI, must confirm the
+	// command reported by the shell's OSC 133;E line.
 	if !opts.pollOnly {
-		if err := providers.LearnStartupCommand(engine, info.LastCommand); err != nil {
+		if err := providers.LearnStartupCommand(engine, info.LastCommand, procs[0]); err != nil {
 			log.Printf("agent CLI usage: %v", err)
 		}
 	}
@@ -435,14 +433,7 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 	var ms providers.ManualSession
 	var ok bool
 	bind := func() (providers.ManualSession, bool, bool) {
-		var managed []string
-		if engine == "claude" {
-			managed = s.managedNativeSessionsContext(ctx, info.CwdNow)
-			if ctx.Err() != nil {
-				return providers.ManualSession{}, false, false
-			}
-		}
-		return bindManualSessionFor(unmanagedBindManualSession, unmanagedBindManualSessionProbe, engine, procs, managed...)
+		return unmanagedBindManualSession(s, ctx, engine, procs, info.CwdNow)
 	}
 	if opts.useBindingCache {
 		ms, ok = s.terminalObservations.manualSessionProbeContext(ctx, info, engine, ownerPID, ownerStart, bind)
@@ -471,7 +462,7 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 		if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
 			u.identity = ms.Identity()
 		}
-		u.Session = &unmanagedSession{Engine: ms.Engine, ID: ms.ID, Binding: ms.Binding, Source: sessionSourceOf(ms.Engine, providers.Binding{SessionID: ms.ID, Transcript: ms.Transcript})}
+		u.Session = &unmanagedSession{Engine: ms.Engine, ID: ms.ID, Binding: ms.Binding, Source: manualSessionSource(ms)}
 		// Expose the same proven process that supplied this observation. A
 		// native ID alone can also belong to another process or native home.
 		if u.identity.Valid() {
@@ -590,18 +581,20 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 	if gs.State == state.Waiting {
 		u.Attention = state.Attention(state.Waiting, u.Unread, gs.StateAt, now)
 	}
-	u.Continue = s.wakes.continueView(info.ID, u.identity)
+	if s.wakes.hasHistory(info.ID) {
+		u.Continue = s.wakes.continueView(info.ID, u.identity, localRetryDestination(u, proven))
+	}
 	s.observeCompact(info.ID, u, now)
 	return u, proven
 }
 
 // A second managed CLI in this directory owns its own native session; its
 // new transcript must never be mistaken for a hand-started CLI's /clear.
-func (s *Server) managedNativeSessions(cwd string) []string {
+func (s *Server) managedNativeSessions(cwd string) []providers.ArgoSession {
 	return s.managedNativeSessionsContext(context.Background(), cwd)
 }
 
-func (s *Server) managedNativeSessionsContext(ctx context.Context, cwd string) []string {
+func (s *Server) managedNativeSessionsContext(ctx context.Context, cwd string) []providers.ArgoSession {
 	if s.agents == nil {
 		return nil
 	}
@@ -613,18 +606,23 @@ func (s *Server) managedNativeSessionsContext(ctx context.Context, cwd string) [
 		}
 	}
 	s.agents.mu.Unlock()
-	var ids []string
+	var managed []providers.ArgoSession
 	for _, entry := range entries {
 		if entry.mu.LockContext(ctx) != nil {
 			return nil
 		}
 		m := entry.manifest
 		entry.mu.Unlock()
-		if m.Profile.Engine == "claude" && (cwd == "" || paths.SameDir(m.CWD, cwd)) {
-			ids = append(ids, m.RootSessionID, providers.BindExplicit(m).SessionID)
+		if m.Profile.Engine != "claude" || cwd != "" && !providers.SameSessionDir(m.CWD, cwd) {
+			continue
+		}
+		for _, b := range providers.RunSessionBindings(m) {
+			managed = append(managed, providers.ArgoSession{
+				Engine: m.Profile.Engine, ID: b.SessionID, Home: providers.RunSessionHomeFor(m, b), Active: true,
+			})
 		}
 	}
-	return ids
+	return managed
 }
 
 func parseAgentMeta(raw json.RawMessage) *agentMeta {
@@ -706,23 +704,21 @@ func newExternalWorkspaceMatcherFromList(list []workspace.Workspace) externalWor
 }
 
 func (m externalWorkspaceMatcher) matchDir(dir, preferredWS string) (wsID, ctxKey string) {
-	if dir == "" || len(m.entries) == 0 {
+	dir = providers.SessionDir(dir)
+	if dir == "" {
 		return "", ""
 	}
-	spellings := paths.Spellings(dir)
 	bestDepth := -1
 	for _, entry := range m.entries {
 		for _, r := range entry.scope.roots {
-			for _, sp := range spellings {
-				if !workspace.Within(sp, r.spelling) {
-					continue
-				}
-				depth := len(r.spelling)
-				if depth > bestDepth || (depth == bestDepth && preferredWS != "" && entry.id == preferredWS) {
-					bestDepth = depth
-					wsID = entry.id
-					ctxKey = "root:" + r.path
-				}
+			if !workspace.Within(dir, r.spelling) {
+				continue
+			}
+			depth := len(r.spelling)
+			if depth > bestDepth || depth == bestDepth && entry.id == preferredWS {
+				bestDepth = depth
+				wsID = entry.id
+				ctxKey = "root:" + r.path
 			}
 		}
 	}
@@ -1642,8 +1638,9 @@ type terminalInput struct {
 	origin      terminalAgentIdentity
 	waitAfter   time.Time
 	errorAt     time.Time // automatic upstream retry; zero for ordinary wakes
-	compact     bool      // 「现在压缩」 of a hand-started CLI (terminal_compact.go)
-	modelSwitch bool      // in-place /model switch of a hand-started Claude (agent_model.go)
+	retryDest   deliveryDestination
+	compact     bool               // 「现在压缩」 of a hand-started CLI (terminal_compact.go)
+	modelSwitch *modelSwitchTarget // in-place /model switch of a hand-started Claude (agent_model.go)
 }
 
 func (in terminalInput) text() string {
@@ -1735,7 +1732,7 @@ func writeTerminalInputErr(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 // Tests can supply the live CLI identity without inspecting host processes.
-var terminalInputUnmanaged = (*Server).unmanagedOf
+var terminalInputUnmanaged = (*Server).readUnmanagedTerminal
 
 // Deferred origin messages have no HTTP request lifetime.
 func (s *Server) writeTerminalInput(id string, body terminalInput) error {
@@ -1840,9 +1837,9 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					cli = &noHookCLI{kind: providers.ComposerKind(p), name: profileName(p), engine: uEngine, byHand: true}
 				}
 			}
-		} else if u := terminalInputUnmanaged(s, info); u != nil {
+		} else if u, native := terminalInputUnmanaged(s, ctx, info); u != nil {
 			engine = u.Engine
-			if body.automatic && !body.origin.Matches(u.identity) {
+			if body.automatic && !body.matchesUnmanaged(u, native) {
 				return errWakeOrigin
 			}
 			if body.compact {
@@ -1850,7 +1847,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					return errHeld{why}
 				}
 			}
-			if body.modelSwitch {
+			if body.modelSwitch != nil {
 				if u.Engine != "claude" {
 					return invalid("这个 CLI 的 /model 不带模型名，请用「打开 /model」在终端里选")
 				}
@@ -1867,16 +1864,15 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 			if body.automatic && !body.waitAfter.IsZero() && !u.StateAt.After(body.waitAfter) {
 				return errHeld{"上一条消息还在等待 Agent 接收，下一轮结束后送达"}
 			}
-			if body.automatic && !body.modelSwitch && body.errorAt.IsZero() && (u.State != string(state.Done) || u.Ask != nil) {
+			if body.automatic && body.modelSwitch == nil && body.errorAt.IsZero() && (u.State != string(state.Done) || u.Ask != nil) {
 				return errHeld{"Agent 正忙或在等你回答，定时消息继续等待"}
 			}
 			if body.automatic && !body.errorAt.IsZero() {
-				u, native := s.unmanagedRead(info, providers.ForegroundProcesses(info.PID))
 				if !terminalContinueCurrent(u, native, body.errorAt) {
 					return errHeld{"Agent 已继续或在等你，已停止自动续跑"}
 				}
 			}
-			if body.automatic && !body.modelSwitch {
+			if body.automatic && body.modelSwitch == nil {
 				if why := s.pageDraftHold(id); why != "" {
 					if !body.errorAt.IsZero() {
 						why = automaticInputUnavailable
@@ -1888,7 +1884,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 				if body.compact {
 					return errHeld{compactDraftHeld}
 				}
-				if body.modelSwitch {
+				if body.modelSwitch != nil {
 					if screen, serr := s.screenContext(ctx, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || (u.Engine == "claude" && providers.ClaudePermissionShown(screen.Lines))) {
 						return dialogRefusal(errAgentWaiting)
 					}
@@ -1924,8 +1920,6 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 				return s.writeNoHook(ctx, *cli, id, stage, draft, allowDraft, input)
 			}
 		} else if engine != "" {
-			allowDraft := !body.Submit && !body.automatic
-			allowParkedEmpty := body.Submit
 			managedRun := ""
 			if m := agentOf(info); m != nil {
 				managedRun = m.Run
@@ -1953,7 +1947,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 						}
 					}
 				}
-				return s.quickWrite(ctx, info, engine, waiting, allowDraft, allowParkedEmpty, func() error { return send(data) })
+				return s.quickWrite(ctx, info, engine, waiting, &body, func() error { return send(data) })
 			}
 		}
 	}
@@ -1970,11 +1964,12 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 				return guardRefusal(stage, "无法核对原 Agent 身份（"+err.Error()+"）")
 			}
 			var u *terminalUnmanaged
+			var native *unmanagedNative
 			if m := agentOf(info); m != nil {
 				if body.compact {
 					return guardRefusal(stage, compactMovedWhy)
 				}
-				if body.modelSwitch {
+				if body.modelSwitch != nil {
 					return errWakeOrigin
 				}
 				man, err := s.agents.manifestContext(ctx, m.Run)
@@ -1985,15 +1980,15 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					return errWakeOrigin
 				}
 			} else {
-				u = terminalInputUnmanaged(s, info)
-				if u == nil || !body.origin.Matches(u.identity) {
+				u, native = terminalInputUnmanaged(s, ctx, info)
+				if !body.matchesUnmanaged(u, native) {
 					if body.compact {
 						return guardRefusal(stage, compactMovedWhy)
 					}
 					return errWakeOrigin
 				}
 			}
-			if !body.modelSwitch {
+			if body.modelSwitch == nil {
 				if why := s.pageDraftHold(id); why != "" {
 					if !body.errorAt.IsZero() {
 						why = automaticInputUnavailable
@@ -2001,7 +1996,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					return guardRefusal(stage, why)
 				}
 			}
-			if body.modelSwitch && stage == errAgentWaiting {
+			if body.modelSwitch != nil && stage == errAgentWaiting {
 				if screen, serr := s.screenContext(ctx, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
 					return dialogRefusal(stage)
 				}
@@ -2033,7 +2028,6 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 				pending = p
 			}
 			if !body.errorAt.IsZero() {
-				u, native := s.unmanagedRead(info, providers.ForegroundProcesses(info.PID))
 				if !terminalContinueCurrent(u, native, body.errorAt) {
 					return guardRefusal(stage, "原上游错误已不再等待续跑")
 				}
@@ -2154,10 +2148,26 @@ const automaticInputUnavailable = "Agent 输入框有内容、对话框或尚未
 // input box (Codex approvals and CLIs typed by hand leave no native record).
 // A managed run is also checked against its native record, under the hook's
 // lock.
-func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, stage error, allowMultiLineDraft, allowParkedEmptyBox bool, write func() error) error {
+func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, stage error, body *terminalInput, write func() error) error {
 	atInput := func() error {
-		if err := s.screenTakesInputContext(ctx, info.ID, engine, stage, allowMultiLineDraft, allowParkedEmptyBox); err != nil {
+		if err := s.screenTakesInputContext(ctx, info.ID, engine, stage, !body.Submit && !body.automatic, body.Submit); err != nil {
 			return err
+		}
+		if body.modelSwitch != nil {
+			if err := s.verifyManualModel(ctx, info.ID, *body.modelSwitch); err != nil {
+				return err
+			}
+		}
+		if !body.errorAt.IsZero() {
+			ms, err := s.verifyManualInput(ctx, info.ID, body.origin, body.retryDest)
+			if err != nil {
+				return err
+			}
+			// A Stop or a new turn may have landed during the screen read.
+			snap, ok := s.manualTails.SnapshotContext(ctx, ms)
+			if !ok || !sameRetryError(&snap, body.errorAt) {
+				return guardRefusal(stage, "原上游错误已不再等待续跑")
+			}
 		}
 		return write()
 	}

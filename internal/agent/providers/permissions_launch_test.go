@@ -130,13 +130,15 @@ func TestLaunchArgsRecordedAutonomy(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	readonlyArgs := []string{"--permission-mode", "dontAsk", "--allowedTools", strings.Join(claudeReadonlyTools, ","), "--disallowedTools", "Agent,Task,Edit,MultiEdit,Write,NotebookEdit"}
 	cases := []struct {
 		name   string
 		m      model.Manifest
 		want   []string
 		reject string
 	}{
-		{"claude-readonly", model.Manifest{Profile: model.Profile{Engine: "claude", Command: "claude"}, Autonomy: AutonomyReadonly}, []string{"--permission-mode", "dontAsk"}, ""},
+		{"claude-readonly", model.Manifest{Profile: model.Profile{Engine: "claude", Command: "claude"}, Autonomy: AutonomyReadonly}, readonlyArgs, ""},
+		{"claude-readonly-resume", model.Manifest{Profile: model.Profile{Engine: "claude", Command: "claude"}, Autonomy: AutonomyReadonly, Resume: true}, readonlyArgs, ""},
 		{"claude-shell-resume", model.Manifest{Profile: model.Profile{Engine: "claude", Command: "claude"}, Autonomy: AutonomyShell, Resume: true}, []string{"--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Write,Edit,Glob,Grep", "--disallowedTools", "Agent,Task"}, ""},
 		{"codex-workspace-resume", model.Manifest{Profile: model.Profile{Engine: "codex", Command: "codex"}, Autonomy: AutonomyWorkspace, Resume: true, RootSessionID: "s"}, []string{"-c", `sandbox_mode="workspace-write"`}, ""},
 		// The profile gained its own switches after the run was recorded.
@@ -145,8 +147,21 @@ func TestLaunchArgsRecordedAutonomy(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			c.m.ID, c.m.CWD = "lvl-"+c.name, t.TempDir()
+			c.m.NativeHome = t.TempDir()
 			if c.m.RootSessionID == "" {
 				c.m.RootSessionID = "uuid"
+			}
+			claudeReadonly := c.m.Profile.Engine == "claude" && c.m.Autonomy == AutonomyReadonly && c.reject == ""
+			settingsDir := filepath.Join(c.m.CWD, ".claude")
+			settingsPath := filepath.Join(settingsDir, "settings.json")
+			const projectSettings = `{"permissions":{"allow":["Edit","Write(/fixture.txt)","MultiEdit","NotebookEdit","Agent","Task"]}}`
+			if claudeReadonly {
+				if err := os.Mkdir(settingsDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(settingsPath, []byte(projectSettings), 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := store.Create(c.m); err != nil {
 				t.Fatal(err)
@@ -167,6 +182,16 @@ func TestLaunchArgsRecordedAutonomy(t *testing.T) {
 			}
 			if slices.Contains(args, "--dangerously-skip-permissions") || slices.Contains(args, "--dangerously-bypass-approvals-and-sandbox") {
 				t.Fatalf("lower level kept the bypass: %q", args)
+			}
+			if claudeReadonly {
+				perm := launchPermission(c.m)
+				if perm.Level != PermissionReadonly || perm.From != "launch" || !slices.Equal(perm.Allowed, claudeReadonlyTools) {
+					t.Fatalf("permission = %+v, want readonly launch with the readonly tools", perm)
+				}
+				b, err := os.ReadFile(settingsPath)
+				if err != nil || string(b) != projectSettings {
+					t.Fatalf("project settings = %q err=%v, want original settings", b, err)
+				}
 			}
 			dir, _ := store.Dir(c.m.ID)
 			if c.m.Profile.Engine == "claude" {

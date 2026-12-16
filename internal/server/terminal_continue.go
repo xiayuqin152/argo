@@ -37,7 +37,12 @@ type terminalContinueView struct {
 	Reason    string    `json:"reason,omitempty"`
 }
 
-func retryView(it terminalWake) *terminalContinueView {
+// Only the last matching receipt decides the view. Settling it also
+// clears the warnings from earlier attempts in the same sequence.
+func retryView(it *terminalWake) *terminalContinueView {
+	if it == nil || it.Retry.Settled {
+		return nil
+	}
 	v := &terminalContinueView{ID: it.ID, Status: it.Status, AutoRound: it.Retry.AutoRound, AutoLimit: it.Retry.AutoLimit, Reason: it.Reason}
 	if it.Status == "pending" {
 		v.WakeAt = it.NotBefore
@@ -45,7 +50,7 @@ func retryView(it terminalWake) *terminalContinueView {
 	return v
 }
 
-func (h *terminalWakes) continueView(id string, origin terminalAgentIdentity) *terminalContinueView {
+func (h *terminalWakes) continueView(id string, origin terminalAgentIdentity, destination deliveryDestination) *terminalContinueView {
 	if h == nil {
 		return nil
 	}
@@ -59,15 +64,36 @@ func (h *terminalWakes) continueView(id string, origin terminalAgentIdentity) *t
 		return nil
 	}
 	for k := len(idxs) - 1; k >= 0; k-- {
-		it := h.items[idxs[k]]
-		if it.Source == terminalContinueSource && it.Origin.Matches(origin) {
-			if it.Retry.Settled {
-				return nil
-			}
+		it := &h.items[idxs[k]]
+		if it.Source == terminalContinueSource && it.Destination == destination && it.Origin.Matches(origin) {
 			return retryView(it)
 		}
 	}
 	return nil
+}
+
+func localRetryDestination(u *terminalUnmanaged, native *unmanagedNative) deliveryDestination {
+	if u == nil || u.Session == nil || native == nil {
+		return deliveryDestination{}
+	}
+	return localInputDestination(u.Session.Source, native.Session.Transcript)
+}
+
+// Hosted copies can run concurrently. On a local PTY a different binding
+// retires pending input. An unscoped receipt or a replacement file at the
+// same source still owns the error's dedupe and budget.
+func (it *terminalWake) retryState(info ptyd.Info, u *terminalUnmanaged, d deliveryDestination) (previous, discard bool) {
+	if it.Source != terminalContinueSource || !it.Destination.sameSource(d) {
+		return false, false
+	}
+	if u == nil || !info.Alive || agentOf(info) != nil || !it.Origin.Matches(u.identity) {
+		return false, it.Status == "pending"
+	}
+	if d.Kind == "" && it.Destination != d {
+		source := it.Destination.retrySource()
+		return source == "" || source == d.retrySource(), it.Status == "pending"
+	}
+	return true, it.Status == "pending" && it.Destination.Native != d.Native
 }
 
 // Use the task runner's exponential backoff and cap. Rate limits start one
@@ -137,50 +163,48 @@ func terminalRetrySettled(prev *terminalWake, u *terminalUnmanaged, snap *model.
 		(u.State == string(state.Done) || u.State == string(state.Waiting) || madeProgressSince(*snap, state.State(u.State), prev.CreatedAt))
 }
 
-// observeContinue is called by the daemon, independently of page reads. A
-// native upstream failure and the terminal's reconciled Error must agree.
-func (h *terminalWakes) observeContinue(info ptyd.Info, u *terminalUnmanaged, native *unmanagedNative, now time.Time) error {
-	return h.observeContinueAt(info, u, native, now, deliveryDestination{})
+// The cheap observation and the locked update use the same native evidence.
+// A Stop takes effect even when its acknowledgement is another failure.
+func retryUpdate(prev *terminalWake, u *terminalUnmanaged, native *unmanagedNative) (failure *model.Agent, settle bool) {
+	if u == nil || !u.identity.Valid() || native == nil || native.Snap == nil || len(native.Snap.Agents) == 0 {
+		return nil, false
+	}
+	a := &native.Snap.Agents[0]
+	if u.State == string(state.Error) && terminalRetryable(a) && !a.StatusAt.IsZero() {
+		if prev != nil && prev.Retry.ErrorAt.Equal(a.StatusAt) {
+			return nil, false
+		}
+		return a, false
+	}
+	return nil, prev != nil && terminalRetrySettled(prev, u, native.Snap)
 }
 
 // needsContinueObserve checks under h.mu (without writeMu or cloning h.items)
 // whether observeContinueAt has any pending discard, new retry, or settlement
 // work for info.
-func (h *terminalWakes) needsContinueObserve(info ptyd.Info, u *terminalUnmanaged, native *unmanagedNative) (bool, error) {
+func (h *terminalWakes) needsContinueObserve(info ptyd.Info, u *terminalUnmanaged, native *unmanagedNative, destination deliveryDestination) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.loadErr != nil {
 		return false, h.loadErr
 	}
-	prevIdx := -1
+	var prev *terminalWake
 	for _, idx := range h.byTerminal[info.ID] {
-		it := h.items[idx]
-		if it.Source != terminalContinueSource {
-			continue
-		}
-		if u == nil || !info.Alive || agentOf(info) != nil || !it.Origin.Matches(u.identity) {
-			if it.Status == "pending" {
-				return true, nil
-			}
-			continue
-		}
-		prevIdx = idx
-	}
-	if u != nil && u.identity.Valid() && native != nil && native.Snap != nil && len(native.Snap.Agents) > 0 {
-		a := &native.Snap.Agents[0]
-		if u.State == string(state.Error) && terminalRetryable(a) && !a.StatusAt.IsZero() {
-			if prevIdx < 0 || !h.items[prevIdx].Retry.ErrorAt.Equal(a.StatusAt) {
-				return true, nil
-			}
-		} else if prevIdx >= 0 && terminalRetrySettled(&h.items[prevIdx], u, native.Snap) {
+		it := &h.items[idx]
+		previous, discard := it.retryState(info, u, destination)
+		if discard {
 			return true, nil
 		}
+		if previous {
+			prev = it
+		}
 	}
-	return false, nil
+	failure, settle := retryUpdate(prev, u, native)
+	return failure != nil || settle, nil
 }
 
 func (h *terminalWakes) observeContinueAt(info ptyd.Info, u *terminalUnmanaged, native *unmanagedNative, now time.Time, destination deliveryDestination) error {
-	need, err := h.needsContinueObserve(info, u, native)
+	need, err := h.needsContinueObserve(info, u, native, destination)
 	if err != nil || !need {
 		return err
 	}
@@ -190,50 +214,45 @@ func (h *terminalWakes) observeContinueAt(info ptyd.Info, u *terminalUnmanaged, 
 	if err != nil {
 		return err
 	}
-	dirty, prev := false, -1
+	dirty := false
+	var prev *terminalWake
 	for i := range items {
 		it := &items[i]
-		if it.Terminal != info.ID || it.Source != terminalContinueSource {
+		if it.Terminal != info.ID {
 			continue
 		}
-		if u == nil || !info.Alive || agentOf(info) != nil || !it.Origin.Matches(u.identity) {
-			if it.Status == "pending" {
-				it.Status, it.FinishedAt, it.Reason = "discarded", now.UTC(), errWakeOrigin.Error()
-				dirty = true
-			}
-			continue
+		previous, discard := it.retryState(info, u, destination)
+		if discard {
+			it.Status, it.FinishedAt, it.Reason = "discarded", now.UTC(), errWakeOrigin.Error()
+			dirty = true
 		}
-		prev = i
+		if previous {
+			prev = it
+		}
 	}
-	if u != nil && u.identity.Valid() && native != nil && native.Snap != nil && len(native.Snap.Agents) > 0 {
-		a := &native.Snap.Agents[0]
-		if u.State == string(state.Error) && terminalRetryable(a) && !a.StatusAt.IsZero() {
-			if prev < 0 || !items[prev].Retry.ErrorAt.Equal(a.StatusAt) {
-				round, limit := 1, autoResumeLimit
-				if prev >= 0 && !items[prev].Retry.Settled {
-					round, limit = items[prev].Retry.AutoRound+1, items[prev].Retry.AutoLimit
-				}
-				// New evidence supersedes an older unsubmitted retry.
-				if prev >= 0 && items[prev].Status == "pending" {
-					items[prev].Status, items[prev].FinishedAt, items[prev].Reason = "discarded", now.UTC(), "已有新的回合状态，已停止旧续跑"
-				}
-				kind := terminalRetryKind(*a)
-				it := terminalWake{ID: queueID(), Terminal: info.ID, Origin: u.identity, Destination: destination, Source: terminalContinueSource,
-					Text:      fmt.Sprintf("[Argo 自动续跑] 上一轮因上游错误中断（第 %d/%d 次）。先检查已完成的操作和当前状态，再继续原任务；需要用户决定时请提问。", min(round, limit), limit),
-					CreatedAt: now.UTC(), Status: "pending", Retry: terminalRetry{ErrorAt: a.StatusAt.UTC(), AutoRound: min(round, limit), AutoLimit: limit, Kind: kind}}
-				if round > limit {
-					it.Status, it.FinishedAt, it.Reason = "discarded", now.UTC(), fmt.Sprintf("已达到 %d 次上限，已停止自动续跑", limit)
-				} else {
-					it.NotBefore = terminalRetrySlot(items, now.Add(terminalRetryDelay(kind, round))).UTC()
-				}
-				items, dirty = append(items, it), true
-			}
-		} else if prev >= 0 && terminalRetrySettled(&items[prev], u, native.Snap) {
-			it := &items[prev]
-			it.Retry.Settled, dirty = true, true
-			if it.Status == "pending" {
-				it.Status, it.FinishedAt, it.Reason = "discarded", now.UTC(), "Agent 已继续或在等你，已停止自动续跑"
-			}
+	if a, settle := retryUpdate(prev, u, native); a != nil {
+		round, limit := 1, autoResumeLimit
+		if prev != nil && !prev.Retry.Settled {
+			round, limit = prev.Retry.AutoRound+1, prev.Retry.AutoLimit
+		}
+		// New evidence supersedes an older unsubmitted retry.
+		if prev != nil && prev.Status == "pending" {
+			prev.Status, prev.FinishedAt, prev.Reason = "discarded", now.UTC(), "已有新的回合状态，已停止旧续跑"
+		}
+		kind := terminalRetryKind(*a)
+		it := terminalWake{ID: queueID(), Terminal: info.ID, Origin: u.identity, Destination: destination, Source: terminalContinueSource,
+			Text:      fmt.Sprintf("[Argo 自动续跑] 上一轮因上游错误中断（第 %d/%d 次）。先检查已完成的操作和当前状态，再继续原任务；需要用户决定时请提问。", min(round, limit), limit),
+			CreatedAt: now.UTC(), Status: "pending", Retry: terminalRetry{ErrorAt: a.StatusAt.UTC(), AutoRound: min(round, limit), AutoLimit: limit, Kind: kind}}
+		if round > limit {
+			it.Status, it.FinishedAt, it.Reason = "discarded", now.UTC(), fmt.Sprintf("已达到 %d 次上限，已停止自动续跑", limit)
+		} else {
+			it.NotBefore = terminalRetrySlot(items, now.Add(terminalRetryDelay(kind, round))).UTC()
+		}
+		items, dirty = append(items, it), true
+	} else if settle {
+		prev.Retry.Settled, dirty = true, true
+		if prev.Status == "pending" {
+			prev.Status, prev.FinishedAt, prev.Reason = "discarded", now.UTC(), "Agent 已继续或在等你，已停止自动续跑"
 		}
 	}
 	if !dirty {
@@ -244,6 +263,18 @@ func (h *terminalWakes) observeContinueAt(info ptyd.Info, u *terminalUnmanaged, 
 	}
 	h.changed(info.ID)
 	return nil
+}
+
+// Order both local and hosted observations with disabling error retries.
+// Hosted resolution can take time, so recheck receipts after acquiring the claim.
+func (c *continueEngine) recordObservedRetry(info ptyd.Info, u *terminalUnmanaged, native *unmanagedNative, now time.Time, d deliveryDestination) error {
+	c.errorClaims.RLock()
+	defer c.errorClaims.RUnlock()
+	st, err := c.settingsSnapshot()
+	if err != nil || !st.Errors {
+		return err
+	}
+	return c.s.wakes.observeContinueAt(info, u, native, now, d)
 }
 
 // observeLocalTerminalErrors observes local unmanaged terminals for upstream
@@ -277,22 +308,12 @@ func (c *continueEngine) observeLocalTerminalErrorsWith(ctx context.Context, lis
 			}
 			polled[info.ID] = u
 		}
-		need, err := c.s.wakes.needsContinueObserve(info, u, native)
-		if err != nil {
+		if (u == nil || u.State != string(state.Error)) && !c.s.wakes.hasHistory(info.ID) {
+			continue
+		}
+		if err := c.recordObservedRetry(info, u, native, now, localRetryDestination(u, native)); err != nil {
 			log.Printf("terminal auto-continue %s: %v", info.ID, err)
-			continue
 		}
-		if !need {
-			continue
-		}
-		c.errorClaims.RLock()
-		st, serr := c.settingsSnapshot()
-		if serr == nil && st.Errors {
-			if err := c.s.wakes.observeContinue(info, u, native, now); err != nil {
-				log.Printf("terminal auto-continue %s: %v", info.ID, err)
-			}
-		}
-		c.errorClaims.RUnlock()
 	}
 	return polled
 }
@@ -334,8 +355,16 @@ func (h *terminalWakes) cancelContinues() error {
 // Called under the submit lock, against freshly read native evidence. An
 // error retry never waits behind a draft/dialog or follows a newer turn.
 func terminalContinueCurrent(u *terminalUnmanaged, native *unmanagedNative, errorAt time.Time) bool {
-	return u != nil && u.State == string(state.Error) && u.Ask == nil && native != nil && native.Snap != nil && len(native.Snap.Agents) > 0 &&
-		terminalRetryable(&native.Snap.Agents[0]) && native.Snap.Agents[0].StatusAt.Equal(errorAt)
+	return u != nil && u.State == string(state.Error) && u.Ask == nil && native != nil && sameRetryError(native.Snap, errorAt)
+}
+
+func sameRetryError(snap *model.Snapshot, errorAt time.Time) bool {
+	return snap != nil && len(snap.Agents) > 0 && terminalRetryable(&snap.Agents[0]) && snap.Agents[0].StatusAt.Equal(errorAt)
+}
+
+func (body *terminalInput) matchesUnmanaged(u *terminalUnmanaged, native *unmanagedNative) bool {
+	return u != nil && body.origin.Matches(u.identity) &&
+		(body.errorAt.IsZero() || body.retryDest == localRetryDestination(u, native))
 }
 
 func (h *terminalWakes) writeWakeInput(it terminalWake, waitAfter time.Time) error {
@@ -358,17 +387,17 @@ func (h *terminalWakes) writeWakeInput(it terminalWake, waitAfter time.Time) err
 	if it.Source == conditionSource {
 		text = pasteStart + conditionMessage(it) + pasteEnd
 	}
-	return h.s.deliveryTarget(it).writeInput(terminalInput{Data: &text, User: &user, Submit: true, Guard: true, automatic: true, origin: it.Origin, waitAfter: waitAfter, errorAt: errorAt})
+	return h.s.deliveryTarget(it).writeInput(terminalInput{Data: &text, User: &user, Submit: true, Guard: true, automatic: true, origin: it.Origin, waitAfter: waitAfter, errorAt: errorAt, retryDest: it.Destination})
 }
 
 func (s *Server) terminalContinue(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	origin, err := s.captureTerminalOrigin(id, cliCallerFrom(r.Context()).Peer)
+	u, err := s.captureTerminalUnmanaged(id, cliCallerFrom(r.Context()).Peer)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.wakes.continueView(id, origin))
+	writeJSON(w, http.StatusOK, u.Continue)
 }
 
 func (s *Server) continueTerminalNow(w http.ResponseWriter, r *http.Request) {

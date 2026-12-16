@@ -189,6 +189,14 @@ func (s *Server) profilesSection() configSection {
 			}
 			return out, omitted, nil
 		},
+		localize: func(e configxfer.Entry) configxfer.Entry {
+			// Older exports keyed unnamed aliases by the bare command.
+			var p model.Profile
+			if json.Unmarshal(e.Value, &p) == nil && p.Alias && p.Name == "" && e.Key == p.Command {
+				e.Key = providers.ProfileID(p)
+			}
+			return e
+		},
 		skip: func(e configxfer.Entry) string {
 			var p model.Profile
 			if err := json.Unmarshal(e.Value, &p); err != nil || providers.ProfileID(p) != e.Key {
@@ -1045,12 +1053,15 @@ func (s *Server) planConfig(m configxfer.Machine, selected map[string]struct{}, 
 		}
 		incoming := raw
 		if sec.localize != nil {
-			// Two file entries that land on one host key keep the file's key
-			// for the second, so neither is silently merged away.
+			// Reserve the original keys first. A localized entry must not
+			// take another entry's key, in either order.
 			incoming = make([]configxfer.Entry, len(raw))
 			seen := map[string]bool{}
+			for _, e := range raw {
+				seen[e.Key] = true
+			}
 			for i, e := range raw {
-				if l := sec.localize(e); !seen[l.Key] {
+				if l := sec.localize(e); l.Key == e.Key || !seen[l.Key] {
 					e = l
 				}
 				seen[e.Key] = true

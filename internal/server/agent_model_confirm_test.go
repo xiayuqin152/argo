@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
@@ -115,7 +114,7 @@ func TestConfirmClaudeModelSwitchGuardsScreenAndSendsSingleEnter(t *testing.T) {
 
 	// 1. PreModelSwitch hook screen fails fast without touching PTY.
 	s := &Server{PTY: &ptyd.Client{}}
-	m := &model.Manifest{ID: "run-1"}
+
 	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{
 			"Switch model?",
@@ -124,7 +123,7 @@ func TestConfirmClaudeModelSwitchGuardsScreenAndSendsSingleEnter(t *testing.T) {
 			"  2. No, go back",
 		}}, nil
 	}
-	msg, confirmed := s.confirmClaudeModelSwitch(t.Context(), "term-1", m, nil, true)
+	msg, confirmed := s.confirmClaudeModelSwitch(t.Context(), "term-1", modelSwitchTarget{}, true)
 	if confirmed || !strings.Contains(msg, "PreModelSwitch") {
 		t.Fatalf("hook screen = (%q, %v), want hook notice and confirmed=false", msg, confirmed)
 	}
@@ -137,7 +136,7 @@ func TestConfirmClaudeModelSwitchGuardsScreenAndSendsSingleEnter(t *testing.T) {
 			"  2. Stay on Sonnet",
 		}}, nil
 	}
-	msg, confirmed = s.confirmClaudeModelSwitch(t.Context(), "term-1", m, nil, true)
+	msg, confirmed = s.confirmClaudeModelSwitch(t.Context(), "term-1", modelSwitchTarget{}, true)
 	if confirmed || !strings.Contains(msg, "计费") {
 		t.Fatalf("credits screen = (%q, %v), want billing notice and confirmed=false", msg, confirmed)
 	}
@@ -146,7 +145,7 @@ func TestConfirmClaudeModelSwitchGuardsScreenAndSendsSingleEnter(t *testing.T) {
 	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"❯ "}}, nil
 	}
-	msg, confirmed = s.confirmClaudeModelSwitch(t.Context(), "term-1", m, nil, true)
+	msg, confirmed = s.confirmClaudeModelSwitch(t.Context(), "term-1", modelSwitchTarget{}, true)
 	if msg != "" || confirmed {
 		t.Fatalf("idle screen = (%q, %v), want empty/false", msg, confirmed)
 	}
@@ -231,6 +230,67 @@ done
 	confirmedRaw, err := os.ReadFile(confirmLog)
 	if err != nil || strings.TrimSpace(string(confirmedRaw)) != "confirmed" {
 		t.Fatalf("expected single Enter confirmation written to PTY, got %q (err=%v)", confirmedRaw, err)
+	}
+
+	// A late hook rebinds this same run and ID during the final screen
+	// read. Neither the cache confirmation nor the new record's output
+	// belongs to the command we just sent.
+	screen := modelSwitchScreen
+	other := providers.ClaudeTranscriptPath(t.TempDir(), root, m.RootSessionID)
+	reads := 0
+	modelSwitchScreen = func(cl *ptyd.Client, ctx context.Context, term string) (ptyd.Screen, error) {
+		sc, err := screen(cl, ctx, term)
+		if providers.ClaudeModelSwitchPrompt(sc.Lines) == providers.ModelSwitchPromptConfirmCache {
+			reads++
+			if reads == 2 {
+				write(t, other, `{"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to another model</local-command-stdout>","timestamp":"`+time.Now().UTC().Format(time.RFC3339Nano)+`"}`+"\n")
+				if err := store.Write(run, "binding.json", providers.Binding{SessionID: origin.Session, Transcript: other}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return sc, err
+	}
+	modelSwitchWait = 2 * time.Second
+	var changed modelSwitch
+	e.api(http.MethodPost, "/api/agents/"+run+"/model", map[string]any{"model": "claude-opus-4-6", "target": origin}, &changed)
+	current, err := store.Manifest(run)
+	if err != nil || reads < 2 || changed.Switched || changed.Resume != nil || providers.ProfileModel(current.Profile) != res.Model {
+		t.Errorf("model followed a different home: reads=%d result=%+v model=%q err=%v", reads, changed, providers.ProfileModel(current.Profile), err)
+	}
+	stayLog(t, confirmLog, "confirmed\n", 100*time.Millisecond)
+}
+
+func TestTerminalModelRejectsReplacedRecordBeforeEnter(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	timing := fastTiming()
+	timing.KnownEnterDelay = 500 * time.Millisecond
+	r := newHandRig(t, timing)
+	term, log := r.start(" --session-id " + r.id)
+	origin, err := r.e.s.captureTerminalOrigin(term, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := providers.ClaudeTranscriptPath(filepath.Join(r.e.home, ".claude"), r.root, r.id)
+	write(t, path+".new", readFile(t, path))
+	oldWait := modelSwitchWait
+	modelSwitchWait = 200 * time.Millisecond
+	t.Cleanup(func() { modelSwitchWait = oldWait })
+	const id = "claude-opus-4-6"
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- r.e.do(http.MethodPost, "/api/terminals/"+term+"/model", map[string]any{"model": id, "target": origin}, bearer)
+	}()
+	paste := string(bracketedPaste("/model " + id))
+	waitLog(t, log, paste)
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	w := <-done
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "session_changed") || strings.Contains(w.Body.String(), "notSent") || r.read(log) != paste {
+		t.Fatalf("model submitted to a replaced record: %d %s keys=%q", w.Code, w.Body, r.read(log))
 	}
 }
 
@@ -320,7 +380,7 @@ func TestConfirmClaudeModelSwitchChecksManagedTargetIdentity(t *testing.T) {
 		}}, nil
 	}
 
-	msg, confirmed := e.s.confirmClaudeModelSwitch(t.Context(), info.ID, &m, &staleTarget, true)
+	msg, confirmed := e.s.confirmClaudeModelSwitch(t.Context(), info.ID, newModelSwitchTarget(staleTarget, m.LaunchID, providers.RunTranscript(m)), true)
 	if msg != "" || confirmed {
 		t.Fatalf("stale managed target confirmed = (%q, %v), want (\"\", false)", msg, confirmed)
 	}
@@ -330,7 +390,7 @@ func TestConfirmClaudeModelSwitchChecksManagedTargetIdentity(t *testing.T) {
 
 	// allowConfirm=false on cache dialog must not write Enter either.
 	validTarget := managedOrigin(m)
-	msg, confirmed = e.s.confirmClaudeModelSwitch(t.Context(), info.ID, &m, &validTarget, false)
+	msg, confirmed = e.s.confirmClaudeModelSwitch(t.Context(), info.ID, newModelSwitchTarget(validTarget, m.LaunchID, providers.RunTranscript(m)), false)
 	if msg != "" || confirmed {
 		t.Fatalf("allowConfirm=false confirmed = (%q, %v), want (\"\", false)", msg, confirmed)
 	}

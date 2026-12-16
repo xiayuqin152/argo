@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -125,15 +126,14 @@ func TestTerminalAttemptAfterWriteError(t *testing.T) {
 
 func TestManagedModelConfirmationBoundToLaunch(t *testing.T) {
 	stubModelCachePrompt(t)
-	s := agentEventStreamFixture(t)
+	s, m, term := managedInputFixture(t)
 	var enters atomic.Int32
 	s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
 		switch req.Op {
 		case "get":
-			return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: "term", Alive: true,
-				Agent: []byte(`{"run":"run","launch":"current","engine":"claude"}`)}}
+			return ptyd.Response{OK: true, Terminal: &term}
 		case "input-agent":
-			if req.Run != "run" || req.Launch != "current" || string(req.Data) != "\r" {
+			if req.Run != m.ID || req.Launch != m.LaunchID || string(req.Data) != "\r" {
 				t.Errorf("unexpected confirmation: %+v", req)
 			}
 			enters.Add(1)
@@ -142,16 +142,16 @@ func TestManagedModelConfirmationBoundToLaunch(t *testing.T) {
 		}
 		return ptyd.Response{Error: "fixture: interrupted write"}
 	})
-	m := model.Manifest{ID: "run", LaunchID: "previous"}
-	if _, confirmed := s.confirmClaudeModelSwitch(t.Context(), "term", &m, nil, true); confirmed || enters.Load() != 0 {
+	command := newModelSwitchTarget(managedOrigin(m), "previous", providers.RunTranscript(m))
+	if _, confirmed := s.confirmClaudeModelSwitch(t.Context(), "term", command, true); confirmed || enters.Load() != 0 {
 		t.Fatal("pressed Enter in a different launch")
 	}
-	m.LaunchID = "current"
+	command.launch = m.LaunchID
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/agents/run/model", nil)
 	out, ok, canceled := waitClaudeModelOutput(r, func() (string, bool) { return "", false }, func(allow bool) (string, bool) {
-		return s.confirmClaudeModelSwitch(ctx, "term", &m, nil, allow)
+		return s.confirmClaudeModelSwitch(ctx, "term", command, allow)
 	})
 	if !ok || canceled || !strings.Contains(out, "核对") || enters.Load() != 1 {
 		t.Fatalf("unknown confirmation: out=%q ok=%v canceled=%v enters=%d", out, ok, canceled, enters.Load())
@@ -344,17 +344,27 @@ func TestManagedModelCanceledDelivery(t *testing.T) {
 
 func stubManualModel(t *testing.T) terminalAgentIdentity {
 	t.Helper()
-	origin := terminalAgentIdentity{Engine: "claude", PID: 42, Start: "fixture", Started: time.Now().UTC(), Session: "test"}
+	ms := providers.ManualSession{Engine: "claude", ID: "test", PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid()), Transcript: filepath.Join(t.TempDir(), "test.jsonl")}
+	write(t, ms.Transcript, `{"type":"user","sessionId":"test"}`+"\n")
+	origin := ms.Identity()
+	fg, bind := chatForegroundProcesses, unmanagedBindManualSession
+	t.Cleanup(func() { chatForegroundProcesses, unmanagedBindManualSession = fg, bind })
+	chatForegroundProcesses = func(int) []providers.ForegroundProcess {
+		return []providers.ForegroundProcess{{Name: "claude", PID: ms.PID, Start: ms.ProcessStart}}
+	}
+	unmanagedBindManualSession = func(*Server, context.Context, string, []providers.ForegroundProcess, string) (providers.ManualSession, bool, bool) {
+		return ms, true, false
+	}
 	oldLive, oldInput, oldWait := chatLiveUnmanagedIdentity, terminalInputUnmanaged, modelSwitchWait
 	t.Cleanup(func() {
 		chatLiveUnmanagedIdentity, terminalInputUnmanaged, modelSwitchWait = oldLive, oldInput, oldWait
 	})
 	modelSwitchWait = 0
 	chatLiveUnmanagedIdentity = func(*Server, ptyd.Info) (string, string, string, terminalAgentIdentity, string) {
-		return "claude", "claude", "Claude", origin, ""
+		return "claude", "claude", "Claude", origin, ms.Transcript
 	}
-	terminalInputUnmanaged = func(*Server, ptyd.Info) *terminalUnmanaged {
-		return &terminalUnmanaged{Engine: "claude", identity: origin}
+	terminalInputUnmanaged = func(*Server, context.Context, ptyd.Info) (*terminalUnmanaged, *unmanagedNative) {
+		return &terminalUnmanaged{Engine: "claude", identity: origin}, &unmanagedNative{Session: ms}
 	}
 	stubScreen(t, idleScreen, nil)
 	return origin
@@ -368,13 +378,13 @@ func TestModelConfirmationCanceledDuringHello(t *testing.T) {
 			s := &Server{ctx: t.Context(), submitLocks: map[string]*submitLock{"term": {}}}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			info := ptyd.Info{ID: "term", Alive: true}
-			var managed *model.Manifest
-			target := &origin
+			info := ptyd.Info{ID: "term", Alive: true, PID: os.Getpid()}
+			_, _, _, _, path := chatLiveUnmanagedIdentity(s, info)
+			command := newModelSwitchTarget(origin, "", path)
 			if mode == "managed" {
-				info.Agent = []byte(`{"run":"run","launch":"current","engine":"claude"}`)
-				managed = &model.Manifest{ID: "run", LaunchID: "current"}
-				target = nil
+				_, m, managed := managedInputFixture(t)
+				info = managed
+				command = newModelSwitchTarget(managedOrigin(m), m.LaunchID, providers.RunTranscript(m))
 			}
 			returned := make(chan struct{})
 			var checked atomic.Bool
@@ -396,7 +406,7 @@ func TestModelConfirmationCanceledDuringHello(t *testing.T) {
 				checked.Store(true)
 				return ptyd.Response{OK: true, Terminal: &info}
 			})
-			msg, confirmed := s.confirmClaudeModelSwitch(ctx, "term", managed, target, true)
+			msg, confirmed := s.confirmClaudeModelSwitch(ctx, "term", command, true)
 			close(returned)
 			if ctx.Err() == nil || confirmed || msg != "" || s.submitLocks["term"].waiters != 0 {
 				t.Fatalf("cancel=%v confirmed=%v msg=%q lock=%+v", ctx.Err(), confirmed, msg, s.submitLocks["term"])
@@ -436,7 +446,7 @@ func TestManualModelAttemptAfterInput(t *testing.T) {
 						}
 					}
 				}
-				return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, Alive: true}, Screen: &idleScreen}
+				return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, Alive: true, PID: os.Getpid()}, Screen: &idleScreen}
 			})
 			mux := http.NewServeMux()
 			s.registerTerminalRoutes(mux)
@@ -543,6 +553,7 @@ func TestControlKeyCanceledDuringHello(t *testing.T) {
 			manual := strings.HasPrefix(action, "manual")
 			if manual {
 				term.Agent = nil
+				term.PID = os.Getpid()
 				body["target"] = stubManualModel(t)
 			}
 			var screenRead, checked atomic.Bool

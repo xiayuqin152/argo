@@ -501,6 +501,7 @@ func agentCommand(args []string) error {
 	// HC_SCOPE for this interactive terminal while dropping stray HC_* vars.
 	cmd.Env = hostenv.PreserveAgentHC(providers.ColorEnvironment(os.Environ()))
 	if m.Profile.Engine == "claude" || m.Profile.Engine == "codex" {
+		cmd.Env = providers.AgentHomeEnvironment(cmd.Env, m)
 		cmd.Env, err = providers.RunCLIEnvironment(cmd.Env, run)
 		if err != nil {
 			return err

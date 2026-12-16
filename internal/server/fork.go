@@ -175,6 +175,11 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 		return forkView{}, invalid("%s 不能原生分叉这个 Agent，只能带交接文本", target.Name)
 	}
 	native = native && req.Mode != "handoff"
+	if native && target.Engine == "claude" {
+		// claude --resume finds the session under the project of its cwd.
+		cwd = source.CWD
+	}
+	env, note := s.agentEnv(cwd)
 	var m model.Manifest
 	var text string
 	if native {
@@ -186,7 +191,7 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 				target.NativeHome = source.NativeHome
 			}
 		}
-		if err := providers.CheckForkHome(source, target); err != nil {
+		if err := providers.CheckForkHome(source, target, env); err != nil {
 			return forkView{}, invalid("%s", err.Error())
 		}
 		// A live terminal can precede its wrapper's runtime record on restart.
@@ -200,17 +205,13 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 			return forkView{}, invalid("%s", err.Error())
 		}
 		m.Profile = target
-		if target.Engine == "claude" {
-			// claude --resume finds the session under the project of its cwd.
-			cwd = source.CWD
-		}
 		m.CWD = cwd
 	} else {
 		ws := source.WorkspaceID
 		if ws == "" {
 			ws = src.WS
 		}
-		if m, err = handoffManifest(target, cwd, ws, source.Leader); err != nil {
+		if m, err = handoffManifest(target, cwd, ws, source.Leader, env); err != nil {
 			return forkView{}, err
 		}
 		m.ForkRunID, m.Notify = run, source.Notify
@@ -222,13 +223,13 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 	}
 	// A fork keeps the source's lower permission level (FT8-03); a target
 	// that cannot apply it is refused before anything is recorded.
-	if source.InPlace && source.Autonomy == "" && !providers.InPlaceHasVerifiedBypass(source) {
-		return forkView{}, invalid("原位托管会话未记录全权限绕过，不能静默升级为全权限分叉")
-	}
 	if source.Autonomy != "" {
-		if m.Autonomy, err = s.launchAutonomy(m.Profile, m.CWD, source.Autonomy); err != nil {
+		if m.Autonomy, err = providers.LaunchAutonomy(m.Profile, m.CWD, source.Autonomy, env); err != nil {
 			return forkView{}, invalid("%s", err.Error())
 		}
+	}
+	if err := providers.CheckResumePermission(source, m, env); err != nil {
+		return forkView{}, invalid("%s", err)
 	}
 	awaitViewer, err := s.viewerIntent(m.Profile.Engine, req.AwaitViewer)
 	if err != nil {
@@ -242,7 +243,7 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 	if err := store.Create(m); err != nil {
 		return forkView{}, err
 	}
-	info, err := s.launchAgent(m, cli, src.WS, cwd, src.Context, cols, rows, opening, awaitViewer, nil)
+	info, err := s.launchAgent(m, cli, src.WS, cwd, src.Context, cols, rows, opening, env, note, awaitViewer, nil)
 	if err != nil {
 		return forkView{}, err
 	}
@@ -282,7 +283,7 @@ func (s *Server) nativeForkManifest(source model.Manifest) (model.Manifest, erro
 	if err != nil {
 		return model.Manifest{}, err
 	}
-	clearing, err := q.codexClearing(source.ID, m.ForkSourceID, source.LaunchID)
+	clearing, err := q.codexClearingIn(source, m.ForkSourceID, m.NativeHome)
 	if err != nil {
 		return model.Manifest{}, err
 	}
@@ -451,11 +452,11 @@ func checkForkMode(mode string) error {
 // handoffManifest is the run of a handoff fork: a new native session of
 // target. A Leader's fork stays a Leader only where the team prompt exists;
 // an engine without it is not given a prompt it cannot use.
-func handoffManifest(target model.Profile, cwd, ws string, leader bool) (model.Manifest, error) {
+func handoffManifest(target model.Profile, cwd, ws string, leader bool, environ ...[]string) (model.Manifest, error) {
 	m := model.Manifest{Version: 1, ID: store.NewID(), Created: time.Now().UTC(), CWD: cwd, Profile: target, WorkspaceID: ws}
-	m.NativeHome, _ = providers.EffectiveHome(target)
+	m.NativeHome, _ = providers.EffectiveHome(target, environ...)
 	if (target.Engine == "claude" || target.Engine == "codex") && m.NativeHome == "" {
-		return model.Manifest{}, providers.EffectiveHomeError(target)
+		return model.Manifest{}, providers.EffectiveHomeError(target, environ...)
 	}
 	switch target.Engine {
 	case "claude":

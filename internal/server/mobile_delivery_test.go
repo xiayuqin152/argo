@@ -59,6 +59,11 @@ func TestMobileQueuedMessageResumeRejectsChangedSession(t *testing.T) {
 	if isolate(t) {
 		return
 	}
+	t.Run("session", func(t *testing.T) { checkMobileDraftRebind(t, false) })
+	t.Run("same-id-other-home", func(t *testing.T) { checkMobileDraftRebind(t, true) })
+}
+
+func checkMobileDraftRebind(t *testing.T, changeHome bool) {
 	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
 	root, _ := e.repos()
 	ws := e.workspace(root)
@@ -69,6 +74,21 @@ func TestMobileQueuedMessageResumeRejectsChangedSession(t *testing.T) {
 	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
 		"text": "old conversation only", "submit": true, "source": "ios", "when": "auto", "target": managedOrigin(m),
 	}, nil)
+	replacement := providers.Binding{SessionID: "replacement-session"}
+	if changeHome {
+		replacement.SessionID = m.RootSessionID
+		replacement.Transcript = providers.ClaudeTranscriptPath(t.TempDir(), m.CWD, m.RootSessionID)
+		write(t, replacement.Transcript, "{}\n")
+		// The phone draft must keep its source even after a daemon reload.
+		q, err := e.s.queue.get(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.mu.Lock()
+		q.loaded = false
+		q.mu.Unlock()
+		e.s.queue.release(m.ID, q)
+	}
 	oldScreen := resumeScreen
 	t.Cleanup(func() { resumeScreen = oldScreen })
 	var switched sync.Once
@@ -76,7 +96,7 @@ func TestMobileQueuedMessageResumeRejectsChangedSession(t *testing.T) {
 		// Change the native binding during the automatic resume's idle check,
 		// after the phone message was accepted for the original conversation.
 		switched.Do(func() {
-			if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: "replacement-session"}); err != nil {
+			if err := store.Write(m.ID, "binding.json", replacement); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -104,6 +124,18 @@ func TestMobileQueuedMessageResumeRejectsChangedSession(t *testing.T) {
 	}
 	if input, err := os.ReadFile(filepath.Join(e.home, "input-"+m.ID)); err != nil || len(input) != 0 {
 		t.Fatalf("flush sent input to a replacement: %q, %v", input, err)
+	}
+	if changeHome {
+		// Bulk withdrawal uses the confirmed IDs even if another draft
+		// arrived under the same native ID after the user opened the list.
+		e.api(http.MethodPost, url, map[string]any{
+			"text": "new home only", "submit": true, "source": "ios", "when": "queue", "target": managedOrigin(m),
+		}, nil)
+		e.api(http.MethodDelete, url, map[string]any{"ids": []string{view.Items[0].ID}}, nil)
+		if after := getQueue(t, e, m.ID); len(after.Items) != 1 || after.Items[0].Text != "new home only" || after.Items[0].detached() {
+			t.Fatalf("bulk withdrawal crossed homes: %+v", after)
+		}
+		return
 	}
 	e.api(http.MethodDelete, url+"/"+view.Items[0].ID, nil, nil)
 	if after := getQueue(t, e, m.ID); len(after.Items) != 0 || after.Hold != "" || after.Notice == detachedQueueHold {

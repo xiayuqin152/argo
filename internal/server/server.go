@@ -228,7 +228,7 @@ type Server struct {
 	ReopenAgentWithContext func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, viewer ...bool) (ptyd.Info, bool, error)
 	// ReopenAgentModel also pins the native session confirmed by Chat through
 	// the old process exit and the restore transaction's manifest commit.
-	ReopenAgentModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error)
+	ReopenAgentModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession restore.SessionKey, viewer ...bool) (ptyd.Info, bool, error)
 	// ReopenAgentFreshModel restarts a verified 0-turn fresh run (Codex before
 	// its first message) with a new launch model/profile.
 	ReopenAgentFreshModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, viewer ...bool) (ptyd.Info, bool, error)

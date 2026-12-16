@@ -43,10 +43,11 @@ func (s *Server) prepareSessionPreview(ctx context.Context, body sessionAction, 
 		}
 		return findProfileIn(profiles, name)
 	}
+	login := s.loginEnvSnapshot()
 	lookup := func(_ context.Context, engine, id, profile, source string) (sessions.Session, bool, error) {
 		return lookupSessionSource(engine, profile, source, func(selection sessions.Selection) (sessions.Session, bool, error) {
 			return sessions.Select(rows, engine, id, selection)
-		}, find)
+		}, find, login)
 	}
 	var runs []model.Manifest
 	var runErr error
@@ -63,7 +64,10 @@ func (s *Server) prepareSessionPreview(ctx context.Context, body sessionAction, 
 		return runs, runErr
 	}
 	return s.prepareSessionWith(ctx, body, id, false, sessionPreparation{
-		lookup: lookup, profiles: loadProfiles, autonomy: s.previewAutonomy,
+		lookup: lookup, profiles: loadProfiles, env: login,
+		autonomy: func(p model.Profile, cwd, level string) (string, error) {
+			return s.previewAutonomy(p, cwd, level, login)
+		},
 		checkSource: func(sess sessions.Session) error { return checkNativeSessionSourceIn(rows, sess) },
 		workspace: func(id string) (workspace.Workspace, error) {
 			if id == "" {
@@ -88,14 +92,10 @@ func (s *Server) prepareSessionPreview(ctx context.Context, body sessionAction, 
 	})
 }
 
-func (s *Server) previewAutonomy(p model.Profile, cwd, level string) (string, error) {
+func (s *Server) previewAutonomy(p model.Profile, cwd, level string, login []string) (string, error) {
 	var env []string
 	if level != "" && level != providers.AutonomyFull {
-		if s.LoginEnvPeek == nil {
-			return "", invalid("无法确认恢复权限：缺少登录环境快照；只读预览不会启动 shell")
-		}
-		login, ok := s.LoginEnvPeek()
-		if !ok {
+		if login == nil {
 			return "", invalid("无法确认恢复权限：缺少登录环境快照；只读预览不会启动 shell")
 		}
 		// Wrapper permission checks consume PATH only. agentEnv's login PATH

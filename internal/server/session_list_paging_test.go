@@ -200,7 +200,7 @@ func TestSessionSourcesStayFixedDuringSearchAndStreaming(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	for _, kind := range []string{"vault", "list", "task"} {
+	for _, kind := range []string{"vault", "list", "task", "cwd"} {
 		t.Run(kind, func(t *testing.T) {
 			must := func(err error) {
 				t.Helper()
@@ -215,7 +215,12 @@ func TestSessionSourcesStayFixedDuringSearchAndStreaming(t *testing.T) {
 			alt := filepath.Join(home, "alt")
 			a, b := filepath.Join(home, ".claude"), filepath.Join(alt, ".claude")
 			s.sessions.AddHome("claude", b)
-			p := writeClaudeSession(t, home, root, "shared", "AlphaHit", "native-A")
+			cwd := root
+			if kind == "cwd" {
+				cwd = filepath.Join(home, "launch")
+				must(os.Symlink(root, cwd))
+			}
+			p := writeClaudeSession(t, home, cwd, "shared", "AlphaHit", "native-A")
 			must(os.Chtimes(p, vaultEndAt, vaultEndAt))
 			writeClaudeSession(t, alt, home, "shared", "outside", "native-B")
 			for _, pair := range [][2]string{{a, "A-title"}, {b, "B-title"}} {
@@ -227,6 +232,14 @@ func TestSessionSourcesStayFixedDuringSearchAndStreaming(t *testing.T) {
 			}
 			vaultEndScan(t, s)
 			if kind == "vault" {
+				// Only the unrelated copy in B was submitted automatically.
+				must(store.AppendAutoInput("B-title", model.AutoInput{
+					At: time.Date(2026, 10, 31, 9, 0, 0, 0, time.UTC), Text: "AlphaHit", Reason: model.AutoErrorResume,
+				}))
+				writeAdoptProfiles(t,
+					model.Profile{Name: "A-title", Engine: "claude", Command: "a-cli"},
+					model.Profile{Name: "B-title", Engine: "claude", Command: "b-cli", NativeHome: b})
+				s.LoginEnvPeek = func() ([]string, bool) { return []string{"CLAUDE_CONFIG_DIR=" + a}, true }
 				rg := filepath.Join(home, "rg-after")
 				out := filepath.Join(home, "out")
 				script := fmt.Sprintf("#!/bin/sh\nset -eu\n%q \"$@\" > %q\nmv %q %q\nln -s %q %q\ncat %q\n", rgtest.Require(t), out, a, a+".old", b, a, out)
@@ -240,6 +253,12 @@ func TestSessionSourcesStayFixedDuringSearchAndStreaming(t *testing.T) {
 				want := sessions.SessionSource(sessions.Session{Engine: "claude", ID: "shared", Home: a, Transcript: p})
 				if row.Source != want || row.Matches[0].Snippet != "AlphaHit" || row.Title != "A-title" {
 					t.Fatalf("source A got %q, snippet %q", row.Title, row.Matches[0].Snippet)
+				}
+				if !slices.Equal(row.ResumeProfiles, []string{"A-title"}) {
+					t.Errorf("resume profiles changed during search: %v", row.ResumeProfiles)
+				}
+				if row.Matches[0].By != "" {
+					t.Errorf("automatic input attributed to wrong home: %+v", row.Matches[0])
 				}
 				return
 			}
@@ -264,11 +283,24 @@ func TestSessionSourcesStayFixedDuringSearchAndStreaming(t *testing.T) {
 				}
 				query = ""
 			}
+			if kind == "cwd" {
+				query = ""
+				change = func() {
+					must(os.Symlink(alt, cwd+".new"))
+					must(os.Rename(cwd+".new", cwd))
+				}
+			}
 			// The handler resolves sources, then yields rows as the client reads.
 			rows, _, err := s.sessionViewRows(t.Context(), ws, []workspace.Workspace{ws}, false, query, true)
 			must(err)
 			change()
 			got := slices.Collect(rows)
+			if kind == "cwd" {
+				if len(got) != 1 || got[0].WS != ws.ID || got[0].Context != "root:"+root {
+					t.Fatalf("lost workspace during streaming: %+v", got)
+				}
+				return
+			}
 			if kind == "list" {
 				if len(got) != 0 {
 					t.Fatalf("matched the title of an unrelated home: %+v", got)

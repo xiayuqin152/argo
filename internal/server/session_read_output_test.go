@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"loom/internal/agent/providers"
@@ -68,6 +70,8 @@ func sessionReadOutputRequest(s *Server, id, action string, query url.Values) *h
 		s.sessionPage(w, r)
 	case "handoff":
 		s.sessionHandoffPreview(w, r)
+	case "log":
+		s.sessionLog(w, r)
 	}
 	return w
 }
@@ -251,6 +255,158 @@ func TestSessionReadOutputSourceIdentity(t *testing.T) {
 			}
 			if data, err := os.ReadFile(configPath); err != nil || string(data) != string(config) {
 				t.Fatal("read changed the profile configuration")
+			}
+		})
+	}
+}
+
+func TestSessionReadKeepsSelectedRecord(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			s, body, id, original, _ := savedPreviewFixture(t, engine)
+			rows, _ := s.sessions.Snapshot()
+			q := url.Values{"engine": {engine}, "ws": {body.WS}, "source": {sessions.SessionSource(rows[0])}}
+			other := t.TempDir()
+			writeSessionReadOutput(t, engine, original.NativeHome, other, id, "foreign copy", "next", "ok")
+			if err := s.sessions.Scan(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			check := func(want string) {
+				t.Helper()
+				for _, action := range []string{"details", "transcript", "handoff", "log"} {
+					w := sessionReadOutputRequest(s, id, action, q)
+					if want != "" {
+						if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
+							t.Fatalf("%s lost %q: %d %.300s", action, want, w.Code, w.Body.String())
+						}
+					} else if (w.Code != http.StatusNotFound && w.Code != http.StatusConflict) || strings.Contains(w.Body.String(), "foreign") {
+						t.Fatalf("%s accepted a stale source: %d %.300s", action, w.Code, w.Body.String())
+					}
+				}
+			}
+			check("saved launch")
+			line := fmt.Sprintf(`{"type":"user","sessionId":%q,"cwd":%q,"message":{"role":"user","content":"appended"}}`, id, original.CWD) + "\n"
+			if engine == "codex" {
+				line = queuePromptRecords("appended", "next", time.Time{})
+			}
+			appendQueueTranscript(t, original.Transcript, line)
+			check("appended")
+			if err := os.Rename(original.Transcript, original.Transcript+".moved"); err != nil {
+				t.Fatal(err)
+			}
+			check("")
+			for _, replacement := range []string{"other-id", id} {
+				path := writeSessionReadOutput(t, engine, t.TempDir(), other, replacement, "foreign record", "next", "ok")
+				if err := os.Rename(path, original.Transcript); err != nil {
+					t.Fatal(err)
+				}
+				check("")
+			}
+			// A rewrite that keeps the original inode and grows is not an append.
+			if err := os.Rename(original.Transcript+".moved", original.Transcript); err != nil {
+				t.Fatal(err)
+			}
+			write(t, original.Transcript, strings.Repeat(line, 3)+"foreign\n")
+			check("")
+		})
+	}
+}
+
+func TestSessionScopeUsesPhysicalLaunchDirectory(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			s, body, id, original, _ := savedLaunchFixture(t, engine)
+			other := t.TempDir()
+			outside, err := workspacetest.Create(s.WS, "other", []workspace.Root{{Path: other, Kind: workspace.KindFolder}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(t.TempDir(), "alias")
+			if err := os.Symlink(original.CWD, link); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(original.Transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := strings.ReplaceAll(string(data), original.CWD, link)
+			if engine == "claude" {
+				text += fmt.Sprintf(`{"type":"assistant","sessionId":%q,"cwd":%q,"message":{"role":"assistant","content":"after cd"}}`, id, other) + "\n"
+			}
+			write(t, original.Transcript, text)
+			if err := s.sessions.Scan(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			rows, _ := s.sessions.Snapshot()
+			if len(rows) != 1 || rows[0].CWD != link {
+				t.Fatalf("lost launch cwd: %+v", rows)
+			}
+			body.Source = sessions.SessionSource(rows[0])
+			q := url.Values{"engine": {engine}, "source": {body.Source}, "ws": {body.WS}}
+			for _, action := range []string{"details", "transcript", "handoff"} {
+				w := sessionReadOutputRequest(s, id, action, q)
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "saved launch") {
+					t.Fatalf("lost %s under real root: %d %.300s", action, w.Code, w.Body.String())
+				}
+				if action == "details" {
+					var row vaultDetails
+					if err := json.Unmarshal(w.Body.Bytes(), &row); err != nil || row.WS != body.WS {
+						t.Fatalf("vault owner %q, want %q: %v", row.WS, body.WS, err)
+					}
+				}
+			}
+			if _, refused := s.prepareSession(t.Context(), body, id, false); refused != nil {
+				t.Fatalf("resume refused: %+v", refused)
+			}
+			q.Set("ws", outside.ID)
+			if w := sessionReadOutputRequest(s, id, "transcript", q); w.Code != http.StatusNotFound {
+				t.Fatalf("outside workspace read session: %d", w.Code)
+			}
+			escape := filepath.Join(original.CWD, "escape")
+			if err := os.Symlink(other, escape); err != nil {
+				t.Fatal(err)
+			}
+			if sessionWithin(escape, original.CWD) {
+				t.Fatal("symlink leading out of the workspace matched the root")
+			}
+
+			// The link is outside the workspace, its target inside it. A
+			// lexical clean of link/.. would select the other workspace.
+			child := filepath.Join(original.CWD, "child")
+			if err := os.Mkdir(child, 0700); err != nil {
+				t.Fatal(err)
+			}
+			parentLink := filepath.Join(other, "link")
+			if err := os.Symlink(child, parentLink); err != nil {
+				t.Fatal(err)
+			}
+			write(t, original.Transcript, strings.ReplaceAll(text, link, parentLink+"/.."))
+			if err := s.sessions.Scan(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			q.Set("ws", body.WS)
+			for _, action := range []string{"transcript", "handoff"} {
+				if w := sessionReadOutputRequest(s, id, action, q); w.Code != http.StatusOK {
+					t.Errorf("%s lost physical cwd: %d %.200s", action, w.Code, w.Body.String())
+				}
+			}
+			plan, refused := s.prepareSession(t.Context(), body, id, false)
+			if refused != nil || !providers.SameSessionDir(plan.m.CWD, original.CWD) {
+				t.Errorf("resume lost physical cwd: %+v", refused)
+			}
+			body.WS = outside.ID
+			if _, refused := s.prepareSession(t.Context(), body, id, false); refused == nil || refused.status != http.StatusNotFound {
+				t.Fatalf("resume followed the lexical parent: %+v", refused)
+			}
+			rows, _ = s.sessions.Snapshot()
+			writeExec(t, original.Profile.Path, "#!/bin/sh\npwd -P\n")
+			command, err := s.nativeResumeCommand(rows[0], original.Profile.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command("/bin/sh", "-c", command).CombinedOutput()
+			if err != nil || !providers.SameSessionDir(strings.TrimSpace(string(out)), original.CWD) {
+				t.Errorf("command lost physical cwd: %q error=%v", out, err)
 			}
 		})
 	}

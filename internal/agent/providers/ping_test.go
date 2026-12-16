@@ -235,15 +235,22 @@ func TestPingCLIStartsTheProfileLikeATask(t *testing.T) {
 	}
 	dir := taskTestEnvironment(t)
 	home := filepath.Join(dir, "native")
-	record := `printf '%s\n' "$CLAUDE_CONFIG_DIR" "$@" > "$HOME/started"; cat > /dev/null; printf '%s\n' '{"type":"result","is_error":false,"result":"pong"}'`
+	inherited := filepath.Join(dir, "inherited")
+	t.Setenv("CLAUDE_CONFIG_DIR", inherited)
+	record := `printf '%s\n' "$CLAUDE_CONFIG_DIR" "$@" > "$HOME/started"; cat > "$HOME/prompt"; printf '%s\n' '{"type":"result","is_error":false,"result":"pong"}'`
 	taskTestScript(t, filepath.Join(dir, "fake-cc"), record)
 	// An alias exists only in the login shell: this one has it as a function.
-	shell := taskTestScript(t, filepath.Join(dir, "login-shell"), `fake_alias() { "`+filepath.Join(dir, "fake-cc")+`" "$@"; }
+	shell := taskTestScript(t, filepath.Join(dir, "login-shell"), `account=$CLAUDE_CONFIG_DIR
+cat >/dev/null
+echo '{"type":"result","is_error":true,"result":"RC noise"}'
+export CLAUDE_CONFIG_DIR="$HOME/rc"
+fake_alias() { "`+filepath.Join(dir, "fake-cc")+`" "$account" "$@"; }
 eval "$2"`)
 	t.Setenv("SHELL", shell)
 	config := `{"profiles":[
 		{"name":"Fake CC","engine":"claude","command":"fake-cc","args":["--settings","x.json"],"native_home":"` + home + `"},
-		{"name":"Fake Alias","engine":"claude","command":"fake_alias","alias":true}]}`
+		{"name":"Fake Alias","engine":"claude","command":"fake_alias","alias":true},
+		{"name":"Declared Alias","engine":"claude","command":"fake_alias","alias":true,"native_home":"` + home + `"}]}`
 	if err := os.WriteFile(filepath.Join(dir, "config", "loom", "config.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -259,13 +266,19 @@ eval "$2"`)
 	if lines[0] != home || lines[1] != "--settings" || lines[2] != "x.json" || lines[3] != "--print" {
 		t.Fatalf("started with native home %q and arguments %q", lines[0], lines[1:])
 	}
-	os.Remove(filepath.Join(dir, "started"))
-	res, err = PingCLI(context.Background(), "Fake Alias")
-	if err != nil || !res.OK {
-		t.Fatalf("alias: %+v %v", res, err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "started")); err != nil {
-		t.Fatalf("the alias was not started through the login shell: %v", err)
+	for name, want := range map[string]string{"Fake Alias": filepath.Join(dir, "rc") + "\n" + inherited, "Declared Alias": home + "\n" + home} {
+		if err := os.Remove(filepath.Join(dir, "started")); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := PingCLI(context.Background(), name); err != nil || !res.OK {
+			t.Fatalf("alias: %+v %v", res, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "started")); err != nil || !strings.HasPrefix(string(got), want+"\n") {
+			t.Errorf("ping alias home for %s: got %q, want %q, %v", name, got, want, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "prompt")); err != nil || string(got) != pingPrompt {
+			t.Errorf("ping prompt for %s: got %q, %v", name, got, err)
+		}
 	}
 }
 

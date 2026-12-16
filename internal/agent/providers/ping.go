@@ -64,6 +64,12 @@ func PingCLI(ctx context.Context, cli string) (PingResult, error) {
 		return PingResult{}, err
 	}
 	res := PingResult{CLI: p.Name}
+	if p.NativeHome != "" {
+		p.NativeHome, _, err = taskHome(p)
+		if err != nil {
+			return res, err
+		}
+	}
 	dir, err := os.MkdirTemp("", "loom-ping-")
 	if err != nil {
 		return res, err
@@ -88,7 +94,8 @@ func PingCLI(ctx context.Context, cli string) (PingResult, error) {
 	stream := &pingStream{engine: p.Engine, stop: stop}
 	var cmd *exec.Cmd
 	if p.Alias {
-		argv := LoginShellCommand(append([]string{p.Command}, args...))
+		argv := LoginShellCommand(append([]string{p.Command}, args...), TaskProfileEnvironment(nil, p)...)
+		argv = headlessAliasCommand(argv, dir, "")
 		cmd = exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	} else {
 		command, err := Executable(p)

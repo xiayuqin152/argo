@@ -29,40 +29,59 @@ func queuePromptKey(text string) string {
 	return hex.EncodeToString(key[:])
 }
 
-func queueInputOf(m model.Manifest, text string) *queueInput {
-	if m.Profile.Engine != "codex" || strings.TrimSpace(text) == "" || providers.CodexSlashCommand(text) {
+// Older receipts and pasted drafts can name the same rollout through a
+// profile's symlink. New cursors capture the resolved path at submission.
+func sameQueueTranscript(a, b string) bool {
+	return a == b || providers.SameSessionDir(a, b)
+}
+
+// A recorded home still constrains an old rollout alias that was retargeted.
+// Missing scope on either side leaves the existing launch/session checks.
+func codexHomeMatches(saved, transcript string) bool {
+	home := providers.TranscriptHome("codex", transcript)
+	return saved == "" || home == "" || saved == home || providers.SameSessionDir(saved, home)
+}
+
+func queueInputOf(m model.Manifest, text string, clear *codexClear) *queueInput {
+	if m.Profile.Engine != "codex" {
 		return nil
 	}
-	path := providers.RunTranscript(m)
+	b := providers.BindExplicit(m)
+	in := queueInputAt(m.LaunchID, providers.SessionDir(b.Transcript), text)
+	if in != nil && clear.blocks(m, b) {
+		// The next rollout starts with this submission, with no earlier handoffs.
+		in.Path, in.Offset = "", 0
+	}
+	return in
+}
+
+func queueInputAt(launch, path, text string) *queueInput {
+	if strings.TrimSpace(text) == "" || providers.CodexSlashCommand(text) {
+		return nil
+	}
 	if end, ok := transcriptEOF(path); ok {
-		return &queueInput{Launch: m.LaunchID, Path: path, Offset: end, Key: queuePromptKey(text)}
+		return &queueInput{Launch: launch, Path: path, Offset: end, Key: queuePromptKey(text)}
 	}
 	return nil
 }
 
-func (q *runQueue) submissionInput(m model.Manifest, it queueItem) *queueInput {
-	in := queueInputOf(m, it.Text)
+func (q *runQueue) submissionInput(id string, in *queueInput) *queueInput {
 	if in == nil {
 		return nil
 	}
-	if c := q.doc.CodexClear; c != nil && c.blocks(providers.BindExplicit(m).SessionID, m.LaunchID) {
-		// The next rollout starts with this submission. Its cursor must
-		// not include any native handoffs from the retired thread.
-		in.Path, in.Offset = "", 0
-		return in
-	}
-	add := func(previous *queueInput) {
-		if previous != nil && previous.Key == in.Key && previous.Launch == in.Launch && previous.Path == in.Path && previous.Offset <= in.Offset {
+	add := func(previous *queueInput, home string) {
+		if previous != nil && previous.Key == in.Key && previous.Launch == in.Launch &&
+			previous.Offset <= in.Offset && codexHomeMatches(home, in.Path) && sameQueueTranscript(previous.Path, in.Path) {
 			in.Previous = append(in.Previous, previous.Offset)
 		}
 	}
 	for _, earlier := range q.doc.Items {
-		if earlier.ID != it.ID && earlier.Native != nil {
-			add(earlier.Native.input)
+		if earlier.ID != id && earlier.Native != nil {
+			add(earlier.Native.input, earlier.Native.home)
 		}
 	}
 	for _, row := range q.hidden {
-		add(row.NativeInput)
+		add(row.NativeInput, row.NativeHome)
 	}
 	slices.Sort(in.Previous)
 	return in
@@ -203,8 +222,8 @@ func (q *runQueue) nativeInputs(t target, mark pastedMark) []queueInput {
 		return nil
 	}
 	var inputs []queueInput
-	add := func(it queueItem, in *queueInput) {
-		if it.Native == nil || it.Target == nil || it.Target.Session != t.session {
+	add := func(it queueItem, in *queueInput, home string) {
+		if it.Native == nil || it.Target == nil || it.Target.Session != t.session || !codexHomeMatches(home, mark.Path) {
 			return
 		}
 		if in == nil && it.Text != "" { // visible handoff saved before cursor capture
@@ -215,11 +234,11 @@ func (q *runQueue) nativeInputs(t target, mark pastedMark) []queueInput {
 	}
 	for _, it := range q.doc.Items {
 		if it.Native != nil {
-			add(it, it.Native.input)
+			add(it, it.Native.input, it.Native.home)
 		}
 	}
 	for _, row := range q.hidden {
-		add(row.Item, row.NativeInput)
+		add(row.Item, row.NativeInput, row.NativeHome)
 	}
 	return inputs
 }
@@ -246,7 +265,7 @@ func scanCodexPasted(mark *pastedMark, text string, inputs []queueInput) (seen, 
 		p.next, p.items = mark.Offset, providers.CodexQueueItems{}
 		p.earlier = map[string]codexEchoes{}
 		for _, in := range inputs {
-			if in.Path != mark.Path {
+			if !sameQueueTranscript(in.Path, mark.Path) {
 				continue
 			}
 			p.next = min(p.next, in.Offset)
@@ -296,7 +315,7 @@ func submittedCodexHold(doc queueDoc, t target) (holding, known bool) {
 	binding := providers.BindExplicit(t.manifest)
 	// Enter went to a fresh composer whose rollout is not bound yet.
 	// The retired thread cannot acknowledge it, even with identical text.
-	if doc.CodexClear.blocks(binding.SessionID, t.manifest.LaunchID) {
+	if doc.CodexClear.blocks(t.manifest, binding) {
 		return true, true
 	}
 	if in == nil {
@@ -306,8 +325,8 @@ func submittedCodexHold(doc queueDoc, t target) (holding, known bool) {
 		return false, true
 	}
 	if in.Path == "" {
-		in.Path = binding.Transcript
-	} else if binding.Transcript != "" && in.Path != binding.Transcript {
+		in.Path = providers.SessionDir(binding.Transcript)
+	} else if binding.Transcript != "" && !sameQueueTranscript(in.Path, binding.Transcript) {
 		return false, true
 	}
 	return !in.codexSubmitEnded(), true

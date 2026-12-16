@@ -16,6 +16,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/rgdist/rgtest"
+	"loom/internal/sessions"
 	"loom/internal/workspace"
 	"loom/internal/workspace/workspacetest"
 )
@@ -248,6 +249,124 @@ func TestSessionPageReadsFromTheEndAndPagesBack(t *testing.T) {
 	}
 	if w := request("/api/sessions/" + outsideID + "/transcript?ws=" + ws); w.Code != http.StatusNotFound {
 		t.Fatalf("outside session: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestExternalSessionPageSameIDInTwoHomes(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, home := newVaultBodyCacheServer(t)
+	root := sessionRoot(t, &env{home: home}, "external-sources")
+	ws, err := workspacetest.Create(s.WS, "page", []workspace.Root{{Path: root}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "5f0c6a7e-3333-4000-8000-000000000001"
+	const legacyID = "5f0c6a7e-3333-4000-8000-000000000002"
+	otherHome := filepath.Join(home, "other")
+	row := func(userHome, id, prompt string) sessions.External {
+		path := providers.ClaudeTranscriptPath(filepath.Join(userHome, ".claude"), root, id)
+		write(t, path, fmt.Sprintf(`{"type":"user","cwd":%q,"sessionId":%q,"timestamp":"2026-10-31T09:00:00Z","uuid":"user","message":{"role":"user","content":%q}}
+{"type":"assistant","cwd":%q,"sessionId":%q,"timestamp":"2026-10-31T09:00:01Z","uuid":"answer","message":{"role":"assistant","stop_reason":"end_turn","content":%q}}
+`, root, id, prompt, root, id, "reply to "+prompt))
+		return sessions.External{Engine: "claude", ID: id, CWD: root, Home: filepath.Join(userHome, ".claude"), Transcript: path}
+	}
+	indexed, external := row(home, id, "indexed transcript"), row(otherHome, id, "external transcript")
+	legacy := row(home, legacyID, "unique transcript")
+	rep := sessions.ExternalReport{Observation: 1, Supported: true, Sessions: []sessions.External{indexed, external, legacy}}
+	s.wakes = &terminalWakes{}
+	s.external = &externalWatch{s: s, observe: func(context.Context) (sessions.ExternalReport, error) { return rep, nil }}
+	answer := func(id, query string, code int, want string) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/api/sessions/"+id+"/answer?ws="+ws.ID+"&engine=claude&external=1"+query, nil)
+		r.SetPathValue("id", id)
+		w := httptest.NewRecorder()
+		s.sessionAnswer(w, r)
+		if w.Code != code || !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("answer %q: %d %s", query, w.Code, w.Body)
+		}
+	}
+	// The answer endpoint has always supported direct links on a cold index.
+	answer(legacyID, "", http.StatusOK, "reply to unique transcript")
+	list := httptest.NewRecorder()
+	s.externalSessions(list, httptest.NewRequest(http.MethodGet, "/api/sessions/external?ws="+ws.ID, nil))
+	if list.Code != http.StatusOK {
+		t.Fatalf("external list: %d %s", list.Code, list.Body)
+	}
+	source := func(row sessions.External) string {
+		return sessions.SessionSource(sessions.Session{Engine: row.Engine, ID: row.ID, Home: row.Home, Transcript: row.Transcript})
+	}
+	answer(id, "", http.StatusConflict, "session_ambiguous")
+	answer(id, "&source="+source(external), http.StatusOK, "reply to external transcript")
+	answer(id, "&source="+source(indexed), http.StatusOK, "reply to indexed transcript")
+	answer(id, "&source=stale", http.StatusConflict, "session_source_changed")
+	config, err := providers.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, config, fmt.Sprintf(`{"profiles":[{"name":"Other","engine":"claude","command":"claude","native_home":%q}]}`, external.Home))
+	request := func(id, query string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/api/sessions/"+id+"/transcript?ws="+ws.ID+"&engine=claude"+query, nil)
+		r.SetPathValue("id", id)
+		w := httptest.NewRecorder()
+		s.sessionPage(w, r)
+		return w
+	}
+	for _, tc := range []struct {
+		name, id, query, body, source string
+		status                        int
+	}{
+		{"ambiguous legacy external request", id, "&external=1", "session_ambiguous", "", http.StatusConflict},
+		{"external token", id, "&external=1&source=" + source(external), "external transcript", source(external), http.StatusOK},
+		{"index token", id, "&external=1&source=" + source(indexed), "indexed transcript", source(indexed), http.StatusOK},
+		{"profile home", id, "&external=1&profile=Other", "external transcript", source(external), http.StatusOK},
+		{"stale token", id, "&external=1&source=stale", "session_source_changed", "", http.StatusConflict},
+		{"legacy library request", id, "", "indexed transcript", source(indexed), http.StatusOK},
+		{"unique source in both snapshots", legacyID, "&external=1", "unique transcript", source(legacy), http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := request(tc.id, tc.query)
+			if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.body) {
+				t.Fatalf("transcript response: %d %s", w.Code, w.Body)
+			}
+			if tc.status == http.StatusOK {
+				var page sessionPageView
+				if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || page.Source != tc.source || !slices.Contains(pageMessages(page), tc.body) {
+					t.Fatalf("transcript content: %+v, %v", page, err)
+				}
+			}
+		})
+	}
+	for _, token := range []string{source(indexed), source(external)} {
+		if !strings.Contains(list.Body.String(), `"source":"`+token+`"`) {
+			t.Errorf("external list omitted source %s: %s", token, list.Body)
+		}
+	}
+	for _, private := range []string{indexed.Home, external.Home, `"transcript"`, `"home"`} {
+		if strings.Contains(list.Body.String(), private) {
+			t.Errorf("external list exposed %q: %s", private, list.Body)
+		}
+	}
+	// A registry row can be visible before the transcript is bound. Its
+	// old source-less link still must not return the indexed copy.
+	pending := external
+	pending.Transcript = ""
+	rep = sessions.ExternalReport{Observation: 2, Supported: true, Sessions: []sessions.External{pending}}
+	s.externalSessions(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/sessions/external?ws="+ws.ID, nil))
+	if w := request(id, "&external=1"); w.Code != http.StatusConflict || strings.Contains(w.Body.String(), "indexed transcript") {
+		t.Fatalf("unbound source must stay ambiguous: %d %s", w.Code, w.Body)
+	}
+	if w := request(id, "&external=1&profile=Other"); w.Code != http.StatusNotFound {
+		t.Fatalf("selected source has no transcript yet: %d %s", w.Code, w.Body)
+	}
+	// An earlier cold read can finish after the newer pending observation.
+	external.MetadataVersion = 1
+	rep = sessions.ExternalReport{Observation: 1, Supported: true, Sessions: []sessions.External{external}}
+	s.externalSessions(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/sessions/external?ws="+ws.ID, nil))
+	if w := request(id, "&external=1&source="+source(external)); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "external transcript") {
+		t.Fatalf("delayed transcript enrichment: %d %s", w.Code, w.Body)
 	}
 }
 

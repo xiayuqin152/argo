@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,62 @@ import (
 
 	"loom/internal/agent/providers"
 )
+
+// The command-only write targets the first file profile. Another profile of
+// the same file can have a different home and must keep its own model rules.
+func TestClaimSameCommandDifferentHomes(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", base)
+	t.Setenv("XDG_CACHE_HOME", base)
+	t.Setenv("XDG_STATE_HOME", base)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("PATH", base)
+	t.Setenv("LOOM_CLI_PATH", base)
+	t.Setenv("SHELL", "/bin/false")
+	cli := filepath.Join(base, "persona")
+	writeFile(t, cli, "#!/bin/sh\nexec claude \"$@\"\n")
+	if err := os.Chmod(cli, 0700); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(base, "loom", "config.json")
+	own := `{"name":"Own","engine":"claude","command":"persona","native_home":"` + base + `/private","models":["old"]}`
+	shared := `{"name":"Shared","engine":"claude","command":"persona"}`
+	writeFile(t, config, `{"profiles":[`+own+`,`+shared+`]}`)
+	providers.DetectCLIsNow()
+	defer providers.WaitDetectedCLIs()
+	homes, _, warnings := discoverHomes()
+	if len(warnings) != 0 {
+		t.Fatal(warnings)
+	}
+	var found bool
+	for _, h := range homes {
+		for _, w := range h.Wrappers {
+			if w.Name == "Shared" {
+				found = true
+				if w.Command != "" {
+					t.Errorf("shared profile offers a write to the private profile: %+v", w)
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("shared profile missing from %+v", homes)
+	}
+	if err := providers.SetModels("persona", []string{"new"}); !errors.Is(err, providers.ErrInvalidModels) {
+		t.Errorf("private profile accepted shared models: %v", err)
+	}
+	writeFile(t, config, `{"profiles":[`+shared+`,`+own+`]}`)
+	if err := providers.SetModels("persona", []string{"old", "new"}); err != nil {
+		t.Fatal("private profile blocked shared claim:", err)
+	}
+	profiles, err := providers.ConfiguredProfiles()
+	if err != nil || len(profiles) != 2 || profiles[0].Name != "Shared" || !slices.Equal(profiles[0].Models, []string{"old", "new"}) ||
+		profiles[1].Name != "Own" || !slices.Equal(profiles[1].Models, []string{"old"}) {
+		t.Fatalf("claim changed the wrong profile: %+v, %v", profiles, err)
+	}
+}
 
 // A wrapper with its own home is already a separate CLI bucket. It cannot
 // receive shared-home attribution, and a declaration left by an older version

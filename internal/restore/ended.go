@@ -90,20 +90,10 @@ func offered(reason string) bool {
 	return false
 }
 
-// sessionKey identifies a native conversation across runs; "" for a run
-// without one.
-func sessionKey(m model.Manifest) string {
-	sid := providers.BindExplicit(m).SessionID
-	if sid == "" {
-		return ""
-	}
-	return m.Profile.Engine + "\x00" + sid
-}
-
 type offeredEnded struct {
 	ws         string
 	run        EndedRun
-	sessionKey string
+	sessionKey SessionKey
 	created    time.Time
 }
 
@@ -155,26 +145,35 @@ func endedRunsChecked(ws string, live map[string]bool, now time.Time) ([]EndedRu
 		}
 	}
 	readableByPath := make(map[string]string, len(runs))
-	newestSessionCreated := map[string]time.Time{}
-	seen := map[string]bool{}
+	newestSessionCreated := map[SessionKey]time.Time{}
+	homes := map[string]string{} // resolve aliases once per home in this listing
+	type candidate struct {
+		key     SessionKey
+		binding providers.Binding
+	}
 	var mine []model.Manifest
-	var mineKey []string
+	var candidates []candidate
 	for _, m := range runs {
 		readableByPath[filepath.Join(cleanRoot, m.ID, "manifest.json")] = m.WorkspaceID
 		if m.Profile.Engine != "claude" && m.Profile.Engine != "codex" {
 			continue
 		}
-		key := sessionKey(m)
-		newest := key == "" || !seen[key]
-		if key != "" {
-			seen[key] = true
-			if _, ok := newestSessionCreated[key]; !ok {
-				newestSessionCreated[key] = m.Created
+		b := providers.BindExplicit(m)
+		var key SessionKey
+		if b.SessionID != "" {
+			home := providers.RunSessionHomeFor(m, b)
+			if _, ok := homes[home]; !ok {
+				homes[home] = providers.SessionDir(home)
 			}
+			key = SessionKey{m.Profile.Engine, homes[home], b.SessionID}
+			if _, seen := newestSessionCreated[key]; seen {
+				continue
+			}
+			newestSessionCreated[key] = m.Created
 		}
-		if newest && m.WorkspaceID == ws && !live[m.ID] && m.LaunchID != "" {
+		if m.WorkspaceID == ws && !live[m.ID] && m.LaunchID != "" {
 			mine = append(mine, m)
-			mineKey = append(mineKey, key)
+			candidates = append(candidates, candidate{key, b})
 		}
 	}
 	type endedItem struct {
@@ -214,11 +213,11 @@ func endedRunsChecked(ws string, live map[string]bool, now time.Time) ([]EndedRu
 			if title == "" {
 				title = m.Profile.Name
 			}
-			sid, _ := session(m)
+			sid := resumableBinding(m, candidates[i].binding).SessionID
 			er := EndedRun{Run: m.ID, launch: rt.LaunchID, Title: title, Profile: m.Profile.Name, Engine: m.Profile.Engine, Session: sid, Reason: reason, Ended: ended}
 			items = append(items, endedItem{run: er, created: m.Created})
 			path := filepath.Join(cleanRoot, m.ID, "manifest.json")
-			offeredReadable[path] = offeredEnded{ws: ws, run: er, sessionKey: mineKey[i], created: m.Created}
+			offeredReadable[path] = offeredEnded{ws: ws, run: er, sessionKey: candidates[i].key, created: m.Created}
 		}
 	}
 
@@ -255,7 +254,7 @@ func endedRunsChecked(ws string, live map[string]bool, now time.Time) ([]EndedRu
 			delete(recentEnded.byPath, path)
 			continue
 		}
-		if prev.sessionKey != "" {
+		if prev.sessionKey.ID != "" {
 			if newest, ok := newestSessionCreated[prev.sessionKey]; ok && !newest.Before(prev.created) {
 				delete(recentEnded.byPath, path)
 				continue

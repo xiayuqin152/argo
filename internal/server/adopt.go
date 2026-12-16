@@ -16,10 +16,12 @@ import (
 	"strings"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/procid"
 	"loom/internal/ptyd"
+	"loom/internal/sessions"
 )
 
 // adoptExitWait is how long Argo waits for the CLI to exit after its exit
@@ -55,12 +57,11 @@ func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 		adoptRefuse(w, "managed", "它已经是 Argo 托管的 Agent")
 		return
 	}
-	u, _ := s.takeoverAgent(r.Context(), info, false)
-	if u == nil || exitCommand[u.Session.Engine] == "" {
+	original, bound := s.takeoverAgent(r.Context(), info, false)
+	if original.agent == nil || exitCommand[bound.Engine] == "" {
 		adoptRefuse(w, "no_session", "没认出它的会话，无法转托管")
 		return
 	}
-	engine := u.Session.Engine
 	context := body.Context
 	if context == "" {
 		context = info.Context
@@ -71,16 +72,13 @@ func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	// Everything the resume needs is checked before the CLI gets a key: a
 	// refusal after its exit would leave the user with nothing (BG133-01).
-	action := sessionAction{
-		AwaitViewer: body.AwaitViewer, WS: info.WS, Engine: engine, Source: u.Session.Source,
-		Profile: typedProfile(info.LastCommand, engine), Context: context, Cols: cols, Rows: rows,
-	}
+	action := sessionAction{AwaitViewer: body.AwaitViewer, WS: info.WS, Context: context, Cols: cols, Rows: rows}
 	if info.Pinned {
 		if t := strings.TrimSpace(info.Title); t != "" {
 			action.Title = &t
 		}
 	}
-	plan, refused := s.prepareSession(r.Context(), action, u.Session.ID, false)
+	plan, refused := s.prepareAdoptSession(r.Context(), action, info.LastCommand, bound)
 	if refused != nil {
 		refused.write(w)
 		return
@@ -104,14 +102,13 @@ func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 		writeSessionBusy(w, err, s.terminalOfHolder(err))
 		return
 	}
-	cmd := exitCommand[engine]
-	pid, start, ok := s.exitForTakeover(w, r, info, u, cmd)
-	if !ok {
+	cmd := exitCommand[bound.Engine]
+	if !s.submitTakeover(w, r, info, original, cmd, s.readTakeoverForeground, s.writeOriginInput) {
 		return
 	}
 	defer s.setAdopting(id, false)
 	deadline := time.Now().Add(adoptExitWait)
-	for procid.Start(pid) == start {
+	for procid.Start(bound.PID) == bound.ProcessStart {
 		if time.Now().After(deadline) || !s.sleep(100*time.Millisecond) {
 			adoptRefuse(w, "timeout", "发出 "+cmd+" 后它没有退出，已放弃；没有强制结束它，请在终端里看一下")
 			return
@@ -127,6 +124,33 @@ func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, adoptView{terminalView: s.terminalView(view), OldTerminalFree: !info.External && s.shellAlone(info)})
 }
 
+func (s *Server) prepareAdoptSession(ctx context.Context, action sessionAction, command string, bound providers.ManualSession) (*sessionPlan, *sessionRefusal) {
+	action.Engine = bound.Engine
+	action.Source = manualSessionSource(bound)
+	if action.Source == "" {
+		return nil, &sessionRefusal{err: sessions.ErrSourceChanged}
+	}
+	inputs := s.sessionLaunchInputs()
+	if word := bound.StartupCommand(command); word != "" {
+		profiles, err := inputs.profiles()
+		if err != nil {
+			return nil, &sessionRefusal{err: err}
+		}
+		profile, err := typedProfile(word, bound, profiles, inputs.env)
+		if err != nil {
+			return nil, &sessionRefusal{err: err}
+		}
+		if profile != nil {
+			// Keep the exact match through resume. A second lookup by name
+			// alone could select a different CLI with a case-folded name.
+			action.Profile = profile.Name
+			profiles = []model.Profile{*profile}
+		}
+		inputs.profiles = func() ([]model.Profile, error) { return profiles, nil }
+	}
+	return s.prepareSessionWith(ctx, action, bound.ID, false, inputs)
+}
+
 // adoptView is the taken-over Agent's terminal. OldTerminalFree: the old
 // terminal's foreground is its shell alone, so the page may end it; a
 // wrapper script still running after the CLI keeps it (BG133-02).
@@ -135,24 +159,11 @@ type adoptView struct {
 	OldTerminalFree bool `json:"oldTerminalFree"`
 }
 
-// exitForTakeover types cmd, the CLI's exit command, and its Enter into
-// terminal info, holding its submit lock from the look to the Enter, and
-// marks the terminal as being taken over (the caller clears the mark). It
-// sends no key while the CLI works, asks or shows a draft, nor once the
-// request is gone (it may have waited for the lock). It returns the CLI's
-// process and start identity as they were before the keys; ok false:
-// refused, the response written.
-func (s *Server) exitForTakeover(w http.ResponseWriter, r *http.Request, info ptyd.Info, u *terminalUnmanaged, cmd string) (pid int, start string, ok bool) {
-	if !s.submitTakeover(w, r, info, u, cmd, s.readTakeoverForeground, s.writeOriginInput) {
-		return 0, "", false
-	}
-	return u.identity.PID, u.identity.Start, true
-}
-
 // A learned wrapper can own the foreground while its child owns the native
 // session. Check both identities, and wait for the innermost CLI to exit.
 type takeoverForeground struct {
 	agent   *terminalUnmanaged
+	file    string // device/inode, independent of the indexed source path
 	pid     int
 	start   string
 	wrapper providers.ForegroundProcess
@@ -160,16 +171,29 @@ type takeoverForeground struct {
 
 // Neither the original plan nor a later write may use a cached binding. Under
 // the submit lock skip display enrichment and waiting for signal replay.
-func (s *Server) takeoverAgent(ctx context.Context, info ptyd.Info, locked bool) (*terminalUnmanaged, []providers.ForegroundProcess) {
+func (s *Server) takeoverAgent(ctx context.Context, info ptyd.Info, locked bool) (takeoverForeground, providers.ManualSession) {
 	if !info.Alive || info.PID <= 0 {
-		return nil, nil
+		return takeoverForeground{}, providers.ManualSession{}
 	}
 	procs := providers.ForegroundProcesses(info.PID)
-	u, _ := s.unmanagedReadWithCache(ctx, info, procs, unmanagedReadOpts{pollOnly: locked, requireLiveBinding: true}, nil)
-	if u == nil || !u.identity.Valid() {
-		return nil, nil
+	u, native := s.unmanagedReadWithCache(ctx, info, procs, unmanagedReadOpts{pollOnly: locked, requireLiveBinding: true}, nil)
+	if native == nil || !u.identity.Valid() {
+		return takeoverForeground{}, providers.ManualSession{}
 	}
-	return u, procs
+	fg := takeoverForeground{agent: u, file: nativeSource(native.Session.Transcript)}
+	if fg.file == "" {
+		return takeoverForeground{}, providers.ManualSession{}
+	}
+	if locked {
+		fg.pid, fg.start = cliProcess(info, u.Engine, procs)
+		fg.wrapper = sessionWrapper(info, procs, u.Engine, fg.pid, u.Session.Source)
+		// Session and wrapper probes can block. Confirm the CLI still has
+		// the foreground without walking the process tree again.
+		if p, ok := procid.StatMeta(fg.pid); !ok || p.Start != fg.start || p.Zombie || p.PGID != p.TPGID {
+			return takeoverForeground{}, providers.ManualSession{}
+		}
+	}
+	return fg, native.Session
 }
 
 func (s *Server) readTakeoverForeground(ctx context.Context, original ptyd.Info) (takeoverForeground, error) {
@@ -177,21 +201,13 @@ func (s *Server) readTakeoverForeground(ctx context.Context, original ptyd.Info)
 	if err != nil || info.PID != original.PID || agentOf(info) != nil {
 		return takeoverForeground{}, err
 	}
-	u, procs := s.takeoverAgent(ctx, info, true)
-	if u == nil {
-		return takeoverForeground{}, nil
-	}
-	pid, start := cliProcess(info, u.Engine, procs)
-	wrapper := sessionWrapper(info, procs, u.Engine, pid, u.Session.ID)
-	// Session and wrapper probes can block. Confirm that the selected CLI
-	// still has the foreground without walking the whole process tree again.
-	if p, ok := procid.StatMeta(pid); !ok || p.Start != start || p.Zombie || p.PGID != p.TPGID {
-		return takeoverForeground{}, nil
-	}
-	return takeoverForeground{u, pid, start, wrapper}, nil
+	fg, _ := s.takeoverAgent(ctx, info, true)
+	return fg, nil
 }
 
-func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info ptyd.Info, original *terminalUnmanaged, cmd string,
+// Hold the submit lock through both writes and recheck the original CLI,
+// wrapper and record after each potentially blocking observation.
+func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info ptyd.Info, before takeoverForeground, cmd string,
 	read func(context.Context, ptyd.Info) (takeoverForeground, error), write func(context.Context, string, []byte, bool) error) (ok bool) {
 	ctx, id := r.Context(), info.ID
 	unlock, err := s.lockSubmitContext(ctx, id)
@@ -207,6 +223,7 @@ func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info pty
 	// Screen IO can itself outlast the CLI. Check the live binding after it.
 	// Only the first write needs an empty prompt: Enter submits our own text.
 	screen, screenErr := s.screenContext(ctx, id)
+	original := before.agent
 	origin := original.identity
 	for i, key := range []string{cmd, "\r"} {
 		if i == 1 {
@@ -227,7 +244,7 @@ func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info pty
 			return false
 		}
 		u := fg.agent
-		if u == nil || !origin.Matches(u.identity) || original.Session.Source != u.Session.Source ||
+		if u == nil || !origin.Matches(u.identity) || before.file != fg.file || original.Session.Source != u.Session.Source ||
 			original.ownerPID != u.ownerPID || original.ownerStart != u.ownerStart {
 			adoptRefuse(w, "no_session", "原终端的前台进程或会话已变化，已停止转托管")
 			return false
@@ -309,15 +326,15 @@ func cliProcess(info ptyd.Info, engine string, procs []providers.ForegroundProce
 }
 
 // sessionWrapper is a foreground process of terminal info other than the
-// CLI pid that carries session id too (a wrapper typed with the session's
+// CLI pid that carries the same record (a wrapper typed with the session's
 // arguments): it still holds the session once the CLI exited, so the resume
 // would be refused (BG133-01).
-func sessionWrapper(info ptyd.Info, procs []providers.ForegroundProcess, engine string, pid int, id string) providers.ForegroundProcess {
+func sessionWrapper(info ptyd.Info, procs []providers.ForegroundProcess, engine string, pid int, source string) providers.ForegroundProcess {
 	for _, p := range procs {
 		if p.PID == pid || p.PID == info.PID {
 			continue
 		}
-		if ms, ok := providers.BindManualSession(engine, []providers.ForegroundProcess{p}); ok && ms.ID == id {
+		if ms, ok := providers.BindManualSession(engine, []providers.ForegroundProcess{p}); ok && manualSessionSource(ms) == source {
 			return p
 		}
 	}
@@ -340,24 +357,53 @@ func depthUnder(pid, root int) int {
 	return 0
 }
 
-// typedProfile is the profile whose command the user typed (the shell's
-// recorded command line: the wrapper resumes with the same wrapper), "" for
-// the engine's default.
-func typedProfile(line, engine string) string {
-	for _, word := range strings.Fields(line) {
-		if strings.Contains(word, "=") && !strings.HasPrefix(word, "/") {
-			continue // VAR=value
+// Prefer the typed path, then an alias of that file, then a unique command
+// basename in the bound home. Only an unknown command defers to resume defaults.
+func typedProfile(word string, bound providers.ManualSession, profiles []model.Profile, env []string) (*model.Profile, error) {
+	const (
+		byName = iota + 1
+		byFile
+		byPath
+	)
+	base, full := filepath.Base(word), filepath.IsAbs(word)
+	home := providers.TranscriptHome(bound.Engine, bound.Transcript)
+	var selected, otherHome *model.Profile
+	var best int
+	var ambiguous bool
+	for i := range profiles {
+		p := &profiles[i]
+		if p.Engine != bound.Engine {
+			continue
 		}
-		profiles, err := providers.Profiles()
-		if err != nil {
-			return ""
+		var match int
+		switch {
+		case full && !p.Alias && (p.Command == word || p.Path == word):
+			match = byPath
+		case full && !p.Alias && best < byPath && sameFile(word, p.Path):
+			match = byFile
+		case !full && filepath.Base(p.Command) == base:
+			match = byName
+		default:
+			continue
 		}
-		for _, p := range profiles {
-			if p.Engine == engine && filepath.Base(p.Command) == filepath.Base(word) {
-				return p.Name
-			}
+		if match < best {
+			continue
 		}
-		return ""
+		if match > best {
+			best, selected, otherHome, ambiguous = match, nil, nil, false
+		}
+		if providers.CheckNativeHome(home, *p, env) != nil {
+			otherHome = p
+			continue
+		}
+		ambiguous = selected != nil
+		selected = p
 	}
-	return ""
+	if ambiguous {
+		return nil, invalid("多个 CLI 配置匹配启动命令，请选择用哪个 CLI 恢复")
+	}
+	if selected == nil {
+		return otherHome, nil // shared preparation reports the home mismatch
+	}
+	return selected, nil
 }

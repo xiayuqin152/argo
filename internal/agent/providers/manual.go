@@ -52,10 +52,10 @@ type ManualSession struct {
 	// TitleManual is true only for an explicit Claude custom-title record.
 	TitleManual bool
 	CWD         string
-	Transcript string
-	Usage      model.Usage
-	HasUsage   bool
-	Effort     string
+	Transcript  string
+	Usage       model.Usage
+	HasUsage    bool
+	Effort      string
 	// Binding names the evidence: "process-fd" (an open transcript),
 	// "process-session-file" (Claude's live PID record), "argv-session"
 	// (launch arguments), or "new-transcript" (a session change after launch).
@@ -82,6 +82,22 @@ type ManualSession struct {
 func (s ManualSession) Identity() model.TerminalAgentIdentity {
 	started, _ := procid.Started(s.ProcessStart)
 	return model.TerminalAgentIdentity{Engine: s.Engine, PID: s.PID, Start: s.ProcessStart, Started: started.UTC(), Session: s.ID}
+}
+
+// StartupCommand preserves a typed executable path, including shell quoting.
+// Relative paths belong to the foreground CLI's directory, never the daemon's.
+func (s ManualSession) StartupCommand(line string) string {
+	segment, _, _ := nextCommandSegment(line)
+	for _, word := range shellWords(segment) {
+		if assignmentWord(word) || launcherWord(word) {
+			continue
+		}
+		if strings.ContainsRune(word, filepath.Separator) && !filepath.IsAbs(word) && filepath.IsAbs(s.CWD) {
+			return s.CWD + string(filepath.Separator) + word
+		}
+		return word
+	}
+	return ""
 }
 
 const (
@@ -124,14 +140,14 @@ var classifierCache struct {
 	mu       sync.Mutex
 	valid    bool
 	cfg      classifierConfigKey
+	usage    classifierConfigKey
 	pathEnv  string
 	homeDir  string
 	detected []CLI
 	commands map[string]string
 }
 
-func classifierConfigStat() classifierConfigKey {
-	path, err := ConfigPath()
+func classifierFileStat(path string, err error) classifierConfigKey {
 	if err != nil {
 		return classifierConfigKey{}
 	}
@@ -167,14 +183,17 @@ func classifierCLIEqual(a, b []CLI) bool {
 }
 
 // classifierBuildCommands builds an immutable map from command basename to its
-// engine: configured/detected profiles first (first profile of a command wins),
+// engine: file profiles first (an alias expands before the process starts),
 // then symlink aliases of detected CLIs (unless the catalog already names them),
 // and finally agentCatalog defaults for unseen keys.
-func classifierBuildCommands(detected []CLI) (map[string]string, bool) {
+func classifierBuildCommands(configured []model.Profile, detected []CLI) (map[string]string, bool) {
 	out := map[string]string{}
-	list, err := catalog(func() []CLI { return detected })
+	list, err := catalog(configured, detected)
 	if err == nil {
 		for _, p := range list {
+			if p.Alias {
+				continue
+			}
 			name := filepath.Base(p.Command)
 			if _, seen := out[name]; !seen && p.Command != "" && p.Engine != "" {
 				out[name] = p.Engine
@@ -206,15 +225,19 @@ func classifierBuildCommands(detected []CLI) (map[string]string, bool) {
 }
 
 func classifierCachedCommands() map[string]string {
-	detected := cachedDetectedCLIs()
-	cfg := classifierConfigStat()
+	configured, err := configuredProfiles()
+	detected := cachedDetectedCLIs(configured)
+	cfg := classifierFileStat(ConfigPath())
+	usage := classifierFileStat(usagePath())
 	pathEnv := os.Getenv("PATH")
 	homeDir, _ := os.UserHomeDir()
 
-	if cfg.ok {
+	cacheable := err == nil && cfg.ok && usage.ok
+	if cacheable {
 		classifierCache.mu.Lock()
 		if classifierCache.valid &&
 			classifierCache.cfg == cfg &&
+			classifierCache.usage == usage &&
 			classifierCache.pathEnv == pathEnv &&
 			classifierCache.homeDir == homeDir &&
 			classifierCLIEqual(classifierCache.detected, detected) {
@@ -225,9 +248,11 @@ func classifierCachedCommands() map[string]string {
 		classifierCache.mu.Unlock()
 	}
 
-	cmds, catalogOK := classifierBuildCommands(detected)
+	// The foreground wrapper can be learned before the asynchronous CLI
+	// scan finishes. Takeover needs it before sending even the first key.
+	cmds, catalogOK := classifierBuildCommands(configured, mergeExtraCLIs(detected, nil, nil))
 
-	if catalogOK && cfg.ok && classifierConfigStat() == cfg {
+	if cacheable && catalogOK && classifierFileStat(ConfigPath()) == cfg && classifierFileStat(usagePath()) == usage {
 		saved := make([]CLI, len(detected))
 		for i, d := range detected {
 			d.Links = slices.Clone(d.Links)
@@ -236,6 +261,7 @@ func classifierCachedCommands() map[string]string {
 		classifierCache.mu.Lock()
 		classifierCache.valid = true
 		classifierCache.cfg = cfg
+		classifierCache.usage = usage
 		classifierCache.pathEnv = pathEnv
 		classifierCache.homeDir = homeDir
 		classifierCache.detected = saved
@@ -599,11 +625,14 @@ func packageEntrypointEngine(tok string) string {
 }
 
 // DetectManualSession binds an engine to the native conversation its
-// foreground processes prove. Multiple different sources are ambiguous
-// and yield no binding. managedSessions are already owned by managed runs:
-// they are excluded from the new-transcript discovery used for /clear.
-func DetectManualSession(engine string, procs []ForegroundProcess, managedSessions ...string) (ManualSession, bool) {
-	s, ok, _ := manualSession(engine, procs, true, managedSessions)
+// foreground processes prove. Multiple different native records are ambiguous
+// and yield no binding. Exclude managed records in the process's own home
+// from the new-transcript discovery used for /clear.
+func DetectManualSession(engine string, procs []ForegroundProcess, managedSessions ...ArgoSession) (ManualSession, bool) {
+	s, ok := BindManualSessionWithManaged(engine, procs, managedSessions...)
+	if ok {
+		s = EnrichManualSession(s, true)
+	}
 	return s, ok
 }
 
@@ -611,15 +640,14 @@ func DetectManualSession(engine string, procs []ForegroundProcess, managedSessio
 // read up to 2 MiB of the transcript tail: the binding evidence only, for a
 // caller that keeps its own incremental record index.
 func BindManualSession(engine string, procs []ForegroundProcess) (ManualSession, bool) {
-	s, ok, _ := manualSession(engine, procs, false, nil)
-	return s, ok
+	return BindManualSessionWithManaged(engine, procs)
 }
 
 // BindManualSessionWithManaged is BindManualSession while excluding
 // managedSessions from new-transcript discovery (as in DetectManualSession),
 // without performing transcript tail enrichment reads.
-func BindManualSessionWithManaged(engine string, procs []ForegroundProcess, managedSessions ...string) (ManualSession, bool) {
-	s, ok, _ := manualSession(engine, procs, false, managedSessions)
+func BindManualSessionWithManaged(engine string, procs []ForegroundProcess, managedSessions ...ArgoSession) (ManualSession, bool) {
+	s, ok, _ := BindManualSessionProbe(engine, procs, managedSessions...)
 	return s, ok
 }
 
@@ -628,8 +656,12 @@ func BindManualSessionWithManaged(engine string, procs []ForegroundProcess, mana
 // experienced a transient FD probe failure (e.g. Darwin lsof truncation or
 // timeout). Callers may use probeDegraded to preserve a live same-incarnation
 // cached binding instead of clobbering it.
-func BindManualSessionProbe(engine string, procs []ForegroundProcess, managedSessions ...string) (ManualSession, bool, bool) {
-	return manualSession(engine, procs, false, managedSessions)
+func BindManualSessionProbe(engine string, procs []ForegroundProcess, managedSessions ...ArgoSession) (ManualSession, bool, bool) {
+	found, degraded := manualSessionCandidates(engine, procs, managedSessions)
+	ms, ok := singleManualSession(found, procs)
+	// Conflicting evidence must invalidate a cached binding even if the
+	// descriptor probe of a different process failed.
+	return ms, ok, degraded && len(found) == 0
 }
 
 // EnrichManualSession attaches transcript title and (when wantUsage is true)
@@ -681,7 +713,7 @@ func RefreshManualSessionProcess(s ManualSession) (ManualSession, bool) {
 		s.ProcessStatusAt = time.Time{}
 		return s, true
 	}
-	if rec.sessionID != s.ID {
+	if !rec.matches(s.configDir, s.ID, s.Transcript) {
 		return ManualSession{}, false
 	}
 	s.ProcessStatus = rec.status
@@ -689,9 +721,16 @@ func RefreshManualSessionProcess(s ManualSession) (ManualSession, bool) {
 	return s, true
 }
 
-func manualSession(engine string, procs []ForegroundProcess, enrich bool, managedSessions []string) (ManualSession, bool, bool) {
+// ProcessSessions lists the native records a CLI holds. Each is busy even
+// when there is no single active conversation safe to bind for terminal input.
+func ProcessSessions(engine string, p ForegroundProcess) []ManualSession {
+	found, _ := manualSessionCandidates(engine, []ForegroundProcess{p}, nil)
+	return found
+}
+
+func manualSessionCandidates(engine string, procs []ForegroundProcess, managedSessions []ArgoSession) ([]ManualSession, bool) {
 	if len(procs) == 0 {
-		return ManualSession{}, false, false
+		return nil, false
 	}
 	// Only processes that themselves prove this engine are candidates. This
 	// keeps Darwin's lsof reads scoped to the confirmed CLI process instead
@@ -704,20 +743,15 @@ func manualSession(engine string, procs []ForegroundProcess, enrich bool, manage
 		}
 	}
 	if len(candidates) == 0 {
-		return ManualSession{}, false, false
+		return nil, false
 	}
-	var found map[manualSessionKey]ManualSession
-	var degraded bool
 	switch engine {
 	case "codex":
-		found, degraded = codexManualSession(candidates, enrich)
+		return codexManualSession(candidates)
 	case "claude":
-		found, degraded = claudeManualSession(candidates, enrich, managedSessions)
+		return claudeManualSession(candidates, managedSessions)
 	}
-	if ms, ok := singleManualSession(found, procs); ok {
-		return ms, true, false
-	}
-	return ManualSession{}, false, degraded
+	return nil, false
 }
 
 var observeProcessFDs = procid.ObserveFDs
@@ -739,20 +773,15 @@ func sessionFacts(p ForegroundProcess) (cwd string, fds []string, fdsOK bool) {
 	return cwd, fds, fdsOK
 }
 
-type manualSessionKey struct {
-	source string // Claude session ID or canonical Codex rollout path
-	pid    int
-}
-
-func codexManualSession(procs []ForegroundProcess, enrich bool) (map[manualSessionKey]ManualSession, bool) {
-	found := map[manualSessionKey]ManualSession{}
+func codexManualSession(procs []ForegroundProcess) ([]ManualSession, bool) {
+	var found []ManualSession
 	degraded := false
 	add := func(p ForegroundProcess, cwd, path, resumeID string) bool {
 		if cwd == "" || !strings.HasSuffix(path, ".jsonl") {
 			return false
 		}
 		meta, ok := readCodexRoot(path)
-		if !ok || !paths.SameDir(meta.CWD, cwd) {
+		if !ok || !SameSessionDir(meta.CWD, cwd) {
 			return false
 		}
 		binding := "process-fd"
@@ -769,10 +798,7 @@ func codexManualSession(procs []ForegroundProcess, enrich bool) (map[manualSessi
 		} else {
 			s.Started, _ = procid.StartedAt(p.PID)
 		}
-		if enrich {
-			s = EnrichManualSession(s, true)
-		}
-		found[manualSessionKey{path, p.PID}] = s
+		found = append(found, s)
 		return true
 	}
 	for _, p := range procs {
@@ -785,8 +811,16 @@ func codexManualSession(procs []ForegroundProcess, enrich bool) (map[manualSessi
 		}
 		if !bound && cwd != "" {
 			for _, id := range codexResumeArgs(p.Argv) {
-				if home := CodexProcessHome(p, cwd); home != "" && add(p, cwd, codexFindTranscriptFallback(home, id), id) {
-					bound = true
+				home := CodexProcessHome(p, cwd)
+				if home == "" {
+					continue
+				}
+				// An argv ID names no particular rollout. Keep every valid
+				// root so singleManualSession can reject distinct copies.
+				for _, path := range codexFallbackTranscripts(home) {
+					if strings.HasSuffix(path, id+".jsonl") && paths.SameDir(manualCodexHome(paths.Canonical(path)), home) && add(p, cwd, path, id) {
+						bound = true
+					}
 				}
 			}
 		}
@@ -797,8 +831,37 @@ func codexManualSession(procs []ForegroundProcess, enrich bool) (map[manualSessi
 	return found, degraded
 }
 
-func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions []string) (map[manualSessionKey]ManualSession, bool) {
-	found := map[manualSessionKey]ManualSession{}
+// A live PID/start/cwd registration supplies the identity until the first
+// native turn. A conflicting sessionId or cwd must never be ignored here.
+func registeredClaudePrelude(path string) bool {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	if !st.Mode().IsRegular() || st.Size() > manualProbeBytes {
+		return false
+	}
+	data, err := readFileRange(path, 0, manualProbeBytes)
+	if err != nil || int64(len(data)) != st.Size() {
+		return false
+	}
+	for line := range bytes.Lines(data) {
+		var r struct {
+			Type, Subtype, SessionID, CWD string
+			Message                       struct{ Role string }
+		}
+		if json.Unmarshal(line, &r) != nil || r.SessionID != "" || r.CWD != "" {
+			return false
+		}
+		if !(r.Type == "system" && r.Subtype == "local_command" || r.Type == "assistant" && r.Message.Role == "assistant") {
+			return false
+		}
+	}
+	return true
+}
+
+func claudeManualSession(procs []ForegroundProcess, managedSessions []ArgoSession) ([]ManualSession, bool) {
+	var found []ManualSession
 	degraded := false
 	add := func(p ForegroundProcess, id, cwd, path, binding, configDir, procStart string, rec claudeProcRecord) {
 		s := ManualSession{
@@ -819,19 +882,16 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 		} else {
 			s.Started, _ = procid.StartedAt(p.PID)
 		}
-		if enrich {
-			s = EnrichManualSession(s, true)
-		}
-		found[manualSessionKey{id, p.PID}] = s
+		found = append(found, s)
 	}
 	for _, p := range procs {
 		cwd, fds, fdsOK := sessionFacts(p)
 		procRec, config, procStart := claudeProcessSession(p, cwd)
 		id := procRec.sessionID
-		// Open descriptors and the validated live PID record both describe
-		// current activity. If they disagree, no identity is safe to bind
-		// during the transition. Neither may be overridden by launch argv.
-		held := false
+		// Coalesce corroborating evidence. On disagreement keep both owners
+		// for busy checks, with status only on the registered source.
+		beforeFD := len(found)
+		registeredFD := false
 		for _, path := range fds {
 			if !strings.HasSuffix(path, ".jsonl") || strings.Contains(filepath.ToSlash(path), "/subagents/") {
 				continue
@@ -840,21 +900,26 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 			if !ok || cwd == "" || !claudeTranscriptMatchesCWD(headCWD, tailCWD, cwd) {
 				continue
 			}
-			if id != "" && fdID != id {
-				return nil, false
+			var status claudeProcRecord
+			if procRec.matches(config, fdID, path) {
+				status = procRec
+				registeredFD = true
 			}
-			add(p, fdID, cwd, path, "process-fd", config, procStart, procRec)
-			held = true
+			add(p, fdID, cwd, path, "process-fd", config, procStart, status)
 		}
-		if held {
-			continue
-		}
-		if id != "" {
+		if id != "" && !registeredFD {
 			path := findClaudeTranscriptIn(config, id, cwd)
 			if path == "" && config != "" && cwd != "" {
-				path = ClaudeTranscriptPath(config, cwd, id)
+				// A registered process can write /model output before the
+				// first identified turn. Only its exact project path is eligible.
+				expected := filepath.Join(config, "projects", ClaudeProjectPath(cwd), id+".jsonl")
+				if registeredClaudePrelude(expected) {
+					path = expected
+				}
 			}
 			add(p, id, cwd, path, "process-session-file", config, procStart, procRec)
+		}
+		if len(found) > beforeFD {
 			continue
 		}
 		bound := false
@@ -867,21 +932,18 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 				// source it copied, not the conversation this CLI is in.
 				ids = nil
 			}
-			argvBound := ""
+			beforeArgv := len(found)
 			for _, id := range ids {
 				if path := findClaudeTranscriptIn(config, id, cwd); path != "" {
 					add(p, id, cwd, path, "argv-session", config, procStart, claudeProcRecord{})
-					argvBound = id
 					bound = true
 				}
 			}
 			if len(ids) > 0 || fork {
 				// A session this process created since it started: the fork itself, or
 				// the one /clear (or /resume) moved it to. The newest one is current.
-				if id, path := newClaudeTranscript(p, cwd, config, append(slices.Clone(argvIDs), managedSessions...)); id != "" {
-					if argvBound != "" {
-						delete(found, manualSessionKey{argvBound, p.PID})
-					}
+				if id, path := newClaudeTranscript(p, cwd, config, argvIDs, managedSessions); id != "" {
+					found = found[:beforeArgv]
 					add(p, id, cwd, path, "new-transcript", config, procStart, claudeProcRecord{})
 					bound = true
 				}
@@ -900,12 +962,33 @@ type claudeProcRecord struct {
 	statusAt  time.Time
 }
 
-// Claude Code maintains this record and subscribes to session-id changes
-// (/clear, its /new alias, and /resume). The live record takes precedence over
-// launch argv, which continues to name the original session after a switch.
-// Resolve its location from the observed process, never loomd's environment.
-// CodexProcessHome resolves Codex's native home directory from a live
-// process's own start-fenced environment (CODEX_HOME, else $HOME/.codex).
+// A descriptor may be the only evidence of a wrapper's actual native home.
+// An unrecognized layout adds no home evidence to the session ID check.
+func (r claudeProcRecord) matches(config, id, transcript string) bool {
+	if r.sessionID != id {
+		return false
+	}
+	home := TranscriptHome("claude", transcript)
+	return home == config || mayShareHome(home, config)
+}
+
+// ProcessSessionHome resolves a live CLI's own environment. Relative
+// overrides start at its cwd. Supply both keys even when unset so a missing
+// value never falls through to the daemon's account.
+func ProcessSessionHome(engine, cwd string, env map[string]string) string {
+	key := usageHomeEnv(engine)
+	dir := env[key]
+	if dir != "" && !filepath.IsAbs(dir) {
+		if !filepath.IsAbs(cwd) {
+			return ""
+		}
+		dir = cwd + string(filepath.Separator) + dir
+	}
+	home, _ := EffectiveHome(model.Profile{Engine: engine}, []string{key + "=" + dir, "HOME=" + env["HOME"]})
+	return home
+}
+
+// CodexProcessHome resolves the home from this process incarnation.
 func CodexProcessHome(p ForegroundProcess, cwd string) string {
 	if cwd == "" {
 		return ""
@@ -917,16 +1000,7 @@ func CodexProcessHome(p ForegroundProcess, cwd string) string {
 	if !ok {
 		return ""
 	}
-	home := env["CODEX_HOME"]
-	if home == "" {
-		if !filepath.IsAbs(env["HOME"]) {
-			return ""
-		}
-		home = filepath.Join(env["HOME"], ".codex")
-	} else if !filepath.IsAbs(home) {
-		home = filepath.Join(cwd, home)
-	}
-	return home
+	return ProcessSessionHome("codex", cwd, env)
 }
 
 func isCodexValueFlag(tok string) bool {
@@ -1013,18 +1087,11 @@ func ClaudeProcessHome(p ForegroundProcess, cwd string) string {
 	if !ok {
 		return ""
 	}
-	config := env["CLAUDE_CONFIG_DIR"]
-	if config == "" {
-		if !filepath.IsAbs(env["HOME"]) {
-			return ""
-		}
-		config = filepath.Join(env["HOME"], ".claude")
-	} else if !filepath.IsAbs(config) {
-		config = filepath.Join(cwd, config)
-	}
-	return config
+	return ProcessSessionHome("claude", cwd, env)
 }
 
+// The registry follows /clear and /resume. The original argv can still
+// name the previous session.
 func claudeProcessSession(p ForegroundProcess, cwd string) (claudeProcRecord, string, string) {
 	if p.Start == "" {
 		// Older callers and synthetic observations may omit Start. The kernel's
@@ -1068,7 +1135,7 @@ func readClaudeProcRecord(config string, pid int, start, cwd string) (claudeProc
 		wantStart = started.UTC().Format(time.ANSIC)
 	}
 	if json.Unmarshal(b, &record) != nil || record.PID != pid || record.ProcStart != wantStart ||
-		!manualSessionID(record.SessionID) || record.CWD == "" || (cwd != "" && !paths.SameDir(record.CWD, cwd)) {
+		!manualSessionID(record.SessionID) || record.CWD == "" || (cwd != "" && !SameSessionDir(record.CWD, cwd)) {
 		return claudeProcRecord{}, false
 	}
 	out := claudeProcRecord{sessionID: record.SessionID}
@@ -1126,10 +1193,11 @@ func claudeForksSession(argv []string) bool {
 }
 
 // newClaudeTranscript finds, in the observed process's config for cwd, the
-// newest transcript created after the process started other than those in skip.
+// newest transcript created after the process started, excluding launch
+// arguments and managed sessions that can belong to this home.
 // Without the process start time, config, project directory, or file birth times
 // there is no answer.
-func newClaudeTranscript(p ForegroundProcess, cwd, config string, skip []string) (id, path string) {
+func newClaudeTranscript(p ForegroundProcess, cwd, config string, argvIDs []string, managed []ArgoSession) (id, path string) {
 	var started time.Time
 	var ok bool
 	if p.Start != "" {
@@ -1144,14 +1212,20 @@ func newClaudeTranscript(p ForegroundProcess, cwd, config string, skip []string)
 	var newest time.Time
 	for _, f := range files {
 		name := strings.TrimSuffix(filepath.Base(f), ".jsonl")
-		if slices.Contains(skip, name) || !manualSessionID(name) {
+		if slices.Contains(argvIDs, name) || !manualSessionID(name) {
 			continue
 		}
 		born, ok := fileBirth(f)
 		if !ok || born.Before(started) {
 			continue
 		}
-		if _, headCWD, tailCWD, ok := claudeTranscriptCWDs(f); !ok || !claudeTranscriptMatchesCWD(headCWD, tailCWD, cwd) {
+		// Resolve directory aliases only for a new record with a matching ID.
+		if slices.ContainsFunc(managed, func(owner ArgoSession) bool {
+			return owner.ID == name && owner.Engine == "claude" && mayShareHome(config, owner.Home)
+		}) {
+			continue
+		}
+		if !verifyClaudeTranscript(f, name, cwd) {
 			continue
 		}
 		info, err := os.Stat(f)
@@ -1165,15 +1239,30 @@ func newClaudeTranscript(p ForegroundProcess, cwd, config string, skip []string)
 	return id, path
 }
 
-// A helper can inherit the CLI's argv and transcript fd. Only their proven
-// ancestor owns the binding, and only if all candidates agree on the source.
-func singleManualSession(found map[manualSessionKey]ManualSession, procs []ForegroundProcess) (ManualSession, bool) {
-	var source string
-	for key := range found {
-		if source != "" && key.source != source {
+// A helper can inherit the CLI's argv and transcript fd. Only a proven
+// ancestor reading that same record owns the binding. Another copy of the
+// same native ID is a different conversation, even in the same process.
+func singleManualSession(found []ManualSession, procs []ForegroundProcess) (ManualSession, bool) {
+	if len(found) == 0 {
+		return ManualSession{}, false
+	}
+	first := found[0]
+	if len(found) == 1 {
+		return first, true
+	}
+	for _, s := range found[1:] {
+		if s.ID != first.ID {
 			return ManualSession{}, false
 		}
-		source = key.source
+		if s.Transcript == first.Transcript {
+			continue
+		}
+		// A home alias is harmless. A link to just the file in a second
+		// home still gives the native CLI two different addresses.
+		if !paths.SameDir(s.Transcript, first.Transcript) ||
+			!mayShareHome(TranscriptHome(s.Engine, s.Transcript), TranscriptHome(first.Engine, first.Transcript)) {
+			return ManualSession{}, false
+		}
 	}
 	parents := make(map[int]int, len(procs))
 	for _, p := range procs {
@@ -1263,15 +1352,15 @@ func verifyClaudeTranscript(path, id, cwd string) bool {
 }
 
 func claudeTranscriptMatchesCWD(headCWD, tailCWD, cwd string) bool {
-	return (tailCWD != "" && paths.SameDir(tailCWD, cwd)) || (headCWD != "" && paths.SameDir(headCWD, cwd))
+	return (tailCWD != "" && SameSessionDir(tailCWD, cwd)) || (headCWD != "" && SameSessionDir(headCWD, cwd))
 }
 
 var (
-	manualMarkerSessionID     = []byte(`"sessionId"`)
-	manualMarkerCWD           = []byte(`"cwd"`)
-	manualMarkerAssistant     = []byte(`"assistant"`)
-	manualMarkerMessage       = []byte(`"message"`)
-	manualMarkerTurnContext   = []byte(`"turn_context"`)
+	manualMarkerSessionID          = []byte(`"sessionId"`)
+	manualMarkerCWD                = []byte(`"cwd"`)
+	manualMarkerAssistant          = []byte(`"assistant"`)
+	manualMarkerMessage            = []byte(`"message"`)
+	manualMarkerTurnContext        = []byte(`"turn_context"`)
 	manualMarkerTokenCount         = []byte(`"token_count"`)
 	manualMarkerThreadSetting      = []byte(`"thread_settings_applied"`)
 	manualMarkerSessionMeta        = []byte(`"session_meta"`)
@@ -1293,8 +1382,7 @@ func manualScanLinesReverse(b []byte, visit func(line []byte, start int) bool) {
 }
 
 type claudeTranscriptCWDCacheEntry struct {
-	size    int64
-	modNano int64
+	stamp   TranscriptStamp
 	id      string
 	headCWD string
 	tailCWD string
@@ -1311,29 +1399,20 @@ var claudeTranscriptCWDCache = struct {
 // updates the virtual shell cwd on tail records while the CLI process's OS cwd
 // and sessions/<pid>.json stay at the launch directory (headCWD).
 func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
-	statInfo, err := os.Stat(path)
-	if err != nil || statInfo.Size() <= 0 {
-		return "", "", "", false
-	}
 	claudeTranscriptCWDCache.mu.Lock()
-	if claudeTranscriptCWDCache.entries != nil {
-		if ent, hit := claudeTranscriptCWDCache.entries[path]; hit && ent.size == statInfo.Size() && ent.modNano == statInfo.ModTime().UnixNano() {
-			claudeTranscriptCWDCache.mu.Unlock()
-			return ent.id, ent.headCWD, ent.tailCWD, ent.ok
-		}
-	}
+	cached := claudeTranscriptCWDCache.entries[path]
 	claudeTranscriptCWDCache.mu.Unlock()
-
-	f, err := os.Open(path)
+	f, info, err := OpenChangedTranscript(path, cached.stamp)
 	if err != nil {
 		return "", "", "", false
+	}
+	if f == nil {
+		return cached.id, cached.headCWD, cached.tailCWD, cached.ok
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return "", "", "", false
-	}
-	size := info.Size()
+	stamp := StampTranscript(info)
+	stable := stamp.Stable()
+	size := stamp.Size
 	if size <= 0 {
 		return "", "", "", false
 	}
@@ -1342,106 +1421,86 @@ func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
 		SessionID string `json:"sessionId"`
 		CWD       string `json:"cwd"`
 	}
+	// Claude forks inherit the source's opening records. The first cwd
+	// locates the project, while the newest recorded ID names the fork.
 	scanHead := func(b []byte) {
-		for len(b) > 0 && (id == "" || headCWD == "") {
-			line := b
-			if i := bytes.IndexByte(b, '\n'); i >= 0 {
-				line, b = b[:i], b[i+1:]
-			} else {
-				b = nil
+		for len(b) > 0 && headCWD == "" {
+			var line []byte
+			line, b, _ = bytes.Cut(b, []byte{'\n'})
+			if bytes.Contains(line, manualMarkerCWD) {
+				meta.CWD = ""
+				if json.Unmarshal(line, &meta) == nil {
+					headCWD = meta.CWD
+				}
 			}
-			line = bytes.TrimSpace(line)
-			if len(line) == 0 {
-				continue
-			}
-			if !bytes.Contains(line, manualMarkerSessionID) && !bytes.Contains(line, manualMarkerCWD) {
-				continue
+		}
+	}
+	scanTail := func(b []byte) {
+		manualScanLinesReverse(b, func(line []byte, _ int) bool {
+			if !bytes.Contains(line, manualMarkerCWD) && !bytes.Contains(line, manualMarkerSessionID) {
+				return true
 			}
 			meta.SessionID, meta.CWD = "", ""
 			if json.Unmarshal(line, &meta) != nil {
-				continue
+				return true
+			}
+			if tailCWD == "" {
+				tailCWD = meta.CWD
 			}
 			if id == "" {
 				id = meta.SessionID
 			}
-			if headCWD == "" && meta.CWD != "" {
-				headCWD = meta.CWD
-			}
-		}
-	}
-	findTailCWD := func(b []byte) string {
-		var found string
-		manualScanLinesReverse(b, func(line []byte, _ int) bool {
-			if !bytes.Contains(line, manualMarkerCWD) {
-				return true
-			}
-			meta.CWD = ""
-			if json.Unmarshal(line, &meta) == nil && meta.CWD != "" {
-				found = meta.CWD
-				return false
-			}
-			return true
+			return tailCWD == "" || id == ""
 		})
-		return found
 	}
 
 	headLimit := min(size, int64(manualHeadBytes))
-	probeLen := min(headLimit, int64(manualProbeBytes))
-	head, err := manualReadAtMost(f, 0, probeLen)
+	head, err := manualReadAtMost(f, 0, min(headLimit, int64(manualProbeBytes)))
 	if err != nil {
 		return "", "", "", false
 	}
 	scanHead(head)
-
-	fullHeadLoaded := int64(len(head)) >= headLimit
-	if (id == "" || headCWD == "") && !fullHeadLoaded {
-		fullHead, err := manualReadAtMost(f, 0, headLimit)
+	if headCWD == "" && int64(len(head)) < headLimit {
+		head, err = manualReadAtMost(f, 0, headLimit)
 		if err != nil {
 			return "", "", "", false
 		}
-		head = fullHead
-		fullHeadLoaded = true
-		id, headCWD = "", ""
 		scanHead(head)
 	}
-
 	if int64(len(head)) >= size {
-		tailCWD = findTailCWD(head)
+		scanTail(head)
 	} else {
-		readTailSlice := func(limit int64) []byte {
+		// ID and cwd need not share a line or a probe window. Widen the
+		// search only for missing fields, keeping the latest of each.
+		for _, limit := range [...]int64{manualProbeBytes, headLimit} {
 			start := size - limit
-			if start < 0 {
-				start = 0
-			}
-			b, err := manualReadAtMost(f, start, size-start)
+			tail, err := manualReadAtMost(f, start, limit)
 			if err != nil {
-				return nil
+				return "", "", "", false
 			}
 			if start > 0 {
-				i := bytes.IndexByte(b, '\n')
-				if i < 0 {
-					return nil
-				}
-				b = b[i+1:]
+				_, tail, _ = bytes.Cut(tail, []byte{'\n'})
 			}
-			return b
+			scanTail(tail)
+			if id != "" && tailCWD != "" {
+				break
+			}
 		}
-		tailCWD = findTailCWD(readTailSlice(manualProbeBytes))
-		if tailCWD == "" && size > manualProbeBytes {
-			tailCWD = findTailCWD(readTailSlice(manualHeadBytes))
-		}
-		if tailCWD == "" {
-			if !fullHeadLoaded {
-				if fullHead, err := manualReadAtMost(f, 0, headLimit); err == nil {
-					head = fullHead
-					fullHeadLoaded = true
+		if size > headLimit && (tailCWD == "" || id == "") {
+			if int64(len(head)) < headLimit {
+				head, err = manualReadAtMost(f, 0, headLimit)
+				if err != nil {
+					return "", "", "", false
 				}
 			}
-			tailCWD = findTailCWD(head)
+			scanTail(head)
 		}
 	}
 
 	resOK := id != "" && (headCWD != "" || tailCWD != "")
+	if !stable {
+		return id, headCWD, tailCWD, resOK
+	}
 	claudeTranscriptCWDCache.mu.Lock()
 	if claudeTranscriptCWDCache.entries == nil {
 		claudeTranscriptCWDCache.entries = map[string]claudeTranscriptCWDCacheEntry{}
@@ -1450,8 +1509,7 @@ func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
 		clear(claudeTranscriptCWDCache.entries)
 	}
 	claudeTranscriptCWDCache.entries[path] = claudeTranscriptCWDCacheEntry{
-		size:    size,
-		modNano: info.ModTime().UnixNano(),
+		stamp:   stamp,
 		id:      id,
 		headCWD: headCWD,
 		tailCWD: tailCWD,

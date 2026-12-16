@@ -4,15 +4,160 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/creack/pty"
+
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/paths"
+	"loom/internal/ptyd"
 )
+
+func TestManualShellExportAfterCLIExit(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			s, action, id, m, _ := savedLaunchFixture(t, engine)
+			home := t.TempDir()
+			path := filepath.Join(home, strings.TrimPrefix(m.Transcript, m.NativeHome))
+			data, err := os.ReadFile(m.Transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, path, strings.ReplaceAll(string(data), "saved launch", "manual copy"))
+			s.sessions.AddHome(engine, home)
+			// Keep the shell alive while a foreground CLI switches from A to
+			// B in the same process, then exits. Only its open record changes.
+			bin := filepath.Join(t.TempDir(), engine)
+			writeExec(t, bin, `#!/bin/sh
+exec 3<"$1"
+read -r line
+exec 3<"$2"
+read -r line
+`)
+			cmd := exec.Command("/bin/sh", "-c", `"$1" "$2" "$3"; read -r finish`, "shell", bin, m.Transcript, path)
+			cmd.Dir = m.CWD
+			ptmx, err := pty.Start(cmd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { ptmx.Close(); cmd.Process.Kill(); cmd.Wait() }()
+			shell := ptyd.Info{ID: "manual-shell", Alive: true, CwdNow: m.CWD, PID: cmd.Process.Pid}
+			observe := func(file string) providers.ManualSession {
+				t.Helper()
+				var ms providers.ManualSession
+				eventually(t, "bound CLI record "+file, func() bool {
+					_, _, _, ms, _ = s.bindUnmanagedSession(shell, false)
+					return ms.ID == id && paths.SameDir(ms.Transcript, file) && ms.Identity().Valid()
+				})
+				return ms
+			}
+			next := func() {
+				t.Helper()
+				if _, err := ptmx.Write([]byte("\n")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first := observe(m.Transcript)
+			target := localInputDestination(manualSessionSource(first), first.Transcript)
+			if !target.binds(first) {
+				t.Fatal("refused the original takeover target")
+			}
+			next()
+			ms := observe(path)
+			if !first.Identity().Matches(ms.Identity()) || manualSessionSource(first) == manualSessionSource(ms) {
+				t.Fatal("fixture must switch homes without changing PID or native ID")
+			}
+			if target.binds(ms) {
+				t.Fatal("the exit command for A could reach B")
+			}
+			live, _, state, _ := s.previousChatSource(shell, id)
+			next()
+			eventually(t, "CLI returned to a live shell", func() bool {
+				procs := providers.ForegroundProcesses(shell.PID)
+				return len(procs) == 1 && procs[0].PID == shell.PID && providers.ProcessStart(ms.PID) == ""
+			})
+			if live.Valid() || !state.Alive || state.Exited {
+				t.Fatal("a temporary gap in foreground evidence revived cached history")
+			}
+			s.terminalObservations.clearManualSession(shell.ID, time.Now())
+			origin, transcript, lc, run := s.previousChatSource(shell, id)
+			if !origin.Matches(ms.Identity()) || !paths.SameDir(transcript, path) || run != "" || lc.Alive || !lc.Exited || !lc.Released {
+				t.Fatalf("manual shell lost its read-only source: %+v %q %+v %q", origin, transcript, lc, run)
+			}
+			source := sessionSourceOf(origin.Engine, providers.Binding{SessionID: origin.Session, Transcript: transcript})
+			r := httptest.NewRequest(http.MethodGet, "/api/sessions/"+id+"/export?ws="+action.WS+"&engine="+engine+"&source="+source, nil)
+			r.SetPathValue("id", id)
+			w := httptest.NewRecorder()
+			s.sessionExport(w, r)
+			var got exportView
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Run != "" || got.ID != id || len(got.Turns) != 1 || got.Turns[0].Prompt != "manual copy" {
+				t.Fatalf("wrong manual export: %d %s", w.Code, w.Body)
+			}
+			s.terminalObservations.remove(shell.ID)
+			if old, _, lc, _ := s.previousChatSource(shell, id); old.Valid() || !lc.Alive {
+				t.Fatal("terminal removal retained the old session")
+			}
+		})
+	}
+}
+
+func TestReleasedShellExportUsesObservedSession(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			s, _, id, m, _ := savedLaunchFixture(t, engine)
+			s.agents = newAgentHub(s)
+			s.loadEvery.Store(int64(time.Hour))
+			// The wrapper actually wrote B. Its launch directory A contains a
+			// different copy of the same ID.
+			body, err := os.ReadFile(m.Transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), strings.TrimPrefix(m.Transcript, m.NativeHome))
+			write(t, path, strings.ReplaceAll(string(body), "saved launch", "observed token=SECRETVALUE42"))
+			b := providers.Binding{SessionID: id, Transcript: path}
+			if err := store.Write(m.ID, "binding.json", b); err != nil {
+				t.Fatal(err)
+			}
+			now, code := time.Now().UTC(), 0
+			if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: m.LaunchID, Started: m.Created, Exited: &now, ExitCode: &code, EndReason: model.EndExit}); err != nil {
+				t.Fatal(err)
+			}
+			meta, _ := json.Marshal(agentMeta{Run: m.ID, Launch: m.LaunchID, Engine: engine})
+			shell := ptyd.Info{ID: "shell", Alive: true, WS: m.WorkspaceID, EndedAgent: meta}
+			if got := s.activeAgentsFromTerminals(t.Context(), []ptyd.Info{shell})[m.ID]; got.ID != shell.ID || agentOf(got) != nil {
+				t.Fatalf("released shell lost its read-only history: %+v", got)
+			}
+			// Keep the final snapshot loaded as it is on a released card.
+			if _, file, err := s.agents.exportSource(m.ID); err != nil || file != path {
+				t.Fatalf("released snapshot source = %q, %v", file, err)
+			}
+			if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: store.UUID()}); err != nil {
+				t.Fatal(err)
+			}
+			v, file, err := s.agents.exportSource(m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			s.writeExport(w, httptest.NewRequest(http.MethodGet, "/api/agents/"+m.ID+"/export", nil), v, file)
+			var got exportView
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Run != m.ID || got.ID != id || got.Engine != engine ||
+				!got.Masked || len(got.Turns) != 1 || got.Turns[0].Prompt != "observed token=***" {
+				t.Fatalf("export mixed the snapshot and binding: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
 
 // FT17-02: the export of a history session is its turns split at each
 // prompt, tool calls with the result the CLI recorded, the native text of

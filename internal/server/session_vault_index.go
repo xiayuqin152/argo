@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"loom/internal/agent/providers"
 	"loom/internal/paths"
 	"loom/internal/sessions"
 	"loom/internal/statefile"
@@ -39,6 +40,20 @@ type vaultNames struct {
 func (s *Server) vaultNames(ws workspace.Workspace) vaultNames {
 	project := s.projectNameForWorkspace(ws)
 	return vaultNames{project, workspaceLabel(project, ws.Name)}
+}
+
+// Resolve each native cwd once per listing. A later request must see
+// symlink changes, even for an otherwise unchanged workspace.
+func cachedVaultOwner(resolve func(string) (workspace.Workspace, string)) func(string) (workspace.Workspace, string) {
+	owners := make(map[string]vaultRootEntry)
+	return func(cwd string) (workspace.Workspace, string) {
+		entry, ok := owners[cwd]
+		if !ok {
+			entry.ws, entry.context = resolve(cwd)
+			owners[cwd] = entry
+		}
+		return entry.ws, entry.context
+	}
 }
 
 // vaultIndex is the revision-pinned workspace attribution of session cwds.
@@ -79,10 +94,10 @@ func (ix *vaultIndex) owner(cwd string) (workspace.Workspace, string) {
 }
 
 func (ix *vaultIndex) ownerMatchedDir(cwd string) (workspace.Workspace, string, string) {
-	if cwd == "" {
+	dir := providers.SessionDir(cwd)
+	if dir == "" {
 		return workspace.Workspace{}, "", ""
 	}
-	dir := filepath.Clean(cwd)
 	for {
 		if entry, ok := ix.roots[dir]; ok {
 			return entry.ws, entry.context, dir

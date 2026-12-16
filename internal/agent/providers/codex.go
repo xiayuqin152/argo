@@ -24,7 +24,6 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/usage"
-	"loom/internal/paths"
 )
 
 type codexCall struct {
@@ -779,23 +778,20 @@ func codexHome(m model.Manifest) string {
 	// A /new or /resume can change the binding, never the launch home.
 	// Older runs may have recorded it only in a rollout path.
 	if home := firstNonEmpty(m.NativeHome, m.Profile.NativeHome); home != "" {
-		return home
+		return cleanCLIPath(home)
 	}
-	home := manualCodexHome(m.Transcript)
+	home := TranscriptHome("codex", m.Transcript)
 	if home == "" && m.ID != "" {
 		// The rollout itself may be the only record of the session ID.
-		if b, err := bindingReadCached(m.ID); err == nil {
-			home = manualCodexHome(b.Transcript)
+		if b, err := ReadBinding(m.ID); err == nil {
+			home = TranscriptHome("codex", b.Transcript)
 		}
 	}
 	if home != "" {
 		return home
 	}
-	if h := os.Getenv("CODEX_HOME"); h != "" {
-		return h
-	}
-	h, _ := os.UserHomeDir()
-	return filepath.Join(h, ".codex")
+	home, _ = defaultNativeHome("codex", os.Getenv)
+	return cleanCLIPath(home)
 }
 
 type codexTitleEntry struct {
@@ -970,7 +966,7 @@ func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context
 				s.Warnings = append(s.Warnings, err.Error())
 			}
 		}
-	} else if state.exitCutoff.IsZero() && time.Since(state.rebound) >= codexRebindEvery {
+	} else if m.ID != "" && state.exitCutoff.IsZero() && time.Since(state.rebound) >= codexRebindEvery {
 		// A /new inside the running CLI opens another rollout.
 		state.rebound = time.Now()
 		b, _ = rebindCodexProcess(m, b)
@@ -987,7 +983,7 @@ func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context
 		return
 	}
 	s.Source = b.Transcript
-	s.Title = codexThreadTitle(codexHome(m), b.SessionID)
+	s.Title = codexThreadTitle(RunSessionHomeFor(m, b), b.SessionID)
 	c := state.codex
 	if c == nil || c.rootID != b.SessionID || c.agents[c.rootID].Source != b.Transcript {
 		if c != nil && state.keep {
@@ -1070,6 +1066,7 @@ func newCodexRun(m model.Manifest, root model.Agent, b Binding) *codexCollector 
 // threads discovered while reading.
 func (c *codexCollector) read(m model.Manifest, b Binding) (warnings []string, observed bool, err error) {
 	rootDir := filepath.Dir(b.Transcript)
+	home := RunSessionHomeFor(m, b)
 	var rootDirFiles []string
 	rootDirChecked := false
 	var fallbackPaths []string
@@ -1095,10 +1092,10 @@ func (c *codexCollector) read(m model.Manifest, b Binding) (warnings []string, o
 				delete(c.missing, id)
 			} else if lastMiss, missed := c.missing[id]; !missed || now.Sub(lastMiss) >= codexMissingScanTTL {
 				if fallbackMisses == 0 {
-					a.Source = codexFindTranscriptFallback(codexHome(m), id)
+					a.Source = codexFindTranscriptFallback(home, id)
 				} else {
 					if !fallbackListed {
-						fallbackPaths, fallbackListed = codexFallbackTranscripts(codexHome(m)), true
+						fallbackPaths, fallbackListed = codexFallbackTranscripts(home), true
 					}
 					a.Source = findCodexTranscript(fallbackPaths, id)
 				}
@@ -1388,14 +1385,17 @@ func readCodexRoot(path string) (codexSessionMetaWire, bool) {
 	return meta, err == nil && manualSessionID(meta.ID) && meta.ParentThreadID == "" && !meta.HasSpawn
 }
 
-// A saved rollout proves its own ID only inside the same native home.
-func savedCodexRoot(home string, b Binding) Binding {
-	path := paths.Canonical(b.Transcript)
-	if !paths.SameDir(home, manualCodexHome(path)) {
+// CodexRootBinding verifies a saved rollout in its native home. A missing
+// path binding can be recovered by ID only when the recorded cwd agrees
+// with the launch. Older rollouts may omit cwd.
+func CodexRootBinding(home, cwd string, b Binding) Binding {
+	path := SessionDir(b.Transcript)
+	if !SameSessionDir(home, manualCodexHome(path)) {
 		return Binding{}
 	}
 	meta, ok := readCodexRoot(path)
-	if !ok || b.SessionID != "" && b.SessionID != meta.ID {
+	if !ok || b.SessionID != "" && b.SessionID != meta.ID ||
+		cwd != "" && meta.CWD != "" && !SameSessionDir(meta.CWD, cwd) {
 		return Binding{}
 	}
 	return Binding{SessionID: meta.ID, Transcript: path}

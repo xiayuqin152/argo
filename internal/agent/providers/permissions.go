@@ -48,6 +48,7 @@ type permissionSwitches struct {
 	args           []string
 	mode           string
 	allowed        []string
+	disallowed     []string
 	sandbox        string
 	settings       string          // the --settings value, "" without one
 	parsedSettings *claudeSettings // parsed --settings reused by lowerPermission
@@ -94,16 +95,25 @@ func profilePermission(p model.Profile, cwd string) (permissionIntent, permissio
 				a == "--disallowedTools" || strings.HasPrefix(a, "--disallowedTools=") ||
 				a == "--disallowed-tools" || strings.HasPrefix(a, "--disallowed-tools="):
 				flag, value, inline := strings.Cut(a, "=")
-				if !inline && i+1 < len(p.Args) && !strings.HasPrefix(p.Args[i+1], "-") {
-					value = p.Args[i+1]
-					i++ // its value (Loom always passes one; a variadic list ends at the next flag)
+				values := []string{value}
+				if !inline {
+					// Claude also accepts a separate argument per tool.
+					start := i + 1
+					for i+1 < len(p.Args) && !strings.HasPrefix(p.Args[i+1], "-") {
+						i++
+					}
+					values = p.Args[start : i+1]
 				}
 				sw.args = append(sw.args, flag)
-				if value != "" {
-					sw.args = append(sw.args, value)
-				}
-				if flag == "--allowedTools" || flag == "--allowed-tools" {
-					sw.allowed = append(sw.allowed, toolList(value)...)
+				for _, v := range values {
+					if v != "" {
+						sw.args = append(sw.args, v)
+					}
+					if flag == "--allowedTools" || flag == "--allowed-tools" {
+						sw.allowed = append(sw.allowed, toolList(v)...)
+					} else {
+						sw.disallowed = append(sw.disallowed, toolList(v)...)
+					}
 				}
 				mark(true, flag)
 			case a == "--settings" || strings.HasPrefix(a, "--settings="):
@@ -369,6 +379,15 @@ func InPlaceHasVerifiedBypass(m model.Manifest, environ ...[]string) bool {
 		return true
 	}
 	return false
+}
+
+// CheckInPlaceResume guards legacy in-place launches whose empty Autonomy
+// would otherwise select Argo's full default when starting another CLI.
+func CheckInPlaceResume(m model.Manifest, environ ...[]string) error {
+	if m.InPlace && m.Autonomy == "" && !InPlaceHasVerifiedBypass(m, environ...) {
+		return errors.New("原位托管会话未记录全权限绕过，不能静默升级为全权限续接")
+	}
+	return nil
 }
 
 // ApprovalsBypassed reports that the run's CLI was launched without its own
@@ -1618,6 +1637,14 @@ func lowerPermission(m model.Manifest, sw permissionSwitches) Permission {
 			mode = l.mode
 			v.Args = append(slices.Clone(sw.args), l.source+": defaultMode "+l.mode)
 		}
+	}
+	// A whole-tool deny overrides even a scoped allow from settings. A
+	// scoped deny alone cannot remove an entire tool from the allow list.
+	if len(sw.disallowed) > 0 {
+		allowed = slices.DeleteFunc(allowed, func(rule string) bool {
+			tool, _, _ := strings.Cut(rule, "(")
+			return slices.Contains(sw.disallowed, strings.TrimSpace(tool))
+		})
 	}
 	v.Allowed = allowed
 	switch {

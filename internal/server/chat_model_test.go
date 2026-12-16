@@ -286,7 +286,7 @@ func TestChatModelMissingSessionNeverStartsFresh(t *testing.T) {
 	m, _ := store.Manifest(a.run)
 	origin := managedOrigin(m)
 	reopen := a.e.s.ReopenAgentModel
-	a.e.s.ReopenAgentModel = func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error) {
+	a.e.s.ReopenAgentModel = func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession restore.SessionKey, viewer ...bool) (ptyd.Info, bool, error) {
 		// Simulate loss after the idle/resumable check and old process exit.
 		if err := os.Remove(providers.ClaudeTranscriptPath(providers.NativeHome(m), m.CWD, origin.Session)); err != nil {
 			t.Fatal(err)

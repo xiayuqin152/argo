@@ -125,27 +125,9 @@ func (b *externalWatch) projectReply(row *sessions.External, lead model.Agent) {
 	row.Reply, row.ReplyAt = doneReply(lead), answer[len(answer)-1].Time
 }
 
-// sessionAnswer shares the same workspace/external scope as the read-only
-// transcript. Paths come from the native index, never request parameters.
 func (s *Server) sessionAnswer(w http.ResponseWriter, r *http.Request) {
-	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	engine := r.URL.Query().Get("engine")
-	if engine != "claude" && engine != "codex" {
-		fail(w, invalid("engine 只能是 claude 或 codex"))
-		return
-	}
-	s.addProfileHomes()
-	sess, ok, err := s.sessions.Lookup(r.Context(), engine, r.PathValue("id"))
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	if !ok || (newSessionScope(ws).context(sess.CWD) == "" && r.URL.Query().Get("external") != "1") {
-		writeError(w, http.StatusNotFound, errors.New("没有这个工作区的会话"))
+	sess, _, ok := s.requestedSession(w, r)
+	if !ok {
 		return
 	}
 	v, err := s.nativeAnswer(r.Context(), providers.ManualSession{Engine: sess.Engine, ID: sess.ID, Transcript: sess.Transcript})

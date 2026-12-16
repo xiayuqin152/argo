@@ -42,6 +42,8 @@ type Profile struct {
 	Args    []string `json:"args,omitempty"`
 	// Path is the executable the profile starts, when it was detected.
 	Path string `json:"path,omitempty"`
+	// Links are alternate command names of that file in this catalog only.
+	Links []string `json:"-"`
 	// NativeHome explicitly declares a wrapper's native session directory.
 	// It contains no provider credentials and is never inferred from scripts.
 	NativeHome string `json:"native_home,omitempty"`
@@ -56,9 +58,11 @@ type Profile struct {
 	FallbackModels []string `json:"fallback_models,omitempty"`
 	// Hidden profiles are left out of the ＋ menu.
 	Hidden bool `json:"hidden,omitempty"`
-	// Alias entries only exist in the login shell; they are launched through
-	// `$SHELL -ilc` so the alias or function definition expands.
+	// Alias requires a login-shell alias or function. A complete profile
+	// without it names an executable, even if the shell shadows that file.
 	Alias bool `json:"alias,omitempty"`
+	// NamedAlias distinguishes an explicit name from a detector label.
+	NamedAlias bool `json:"-"`
 }
 
 type Manifest struct {

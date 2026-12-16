@@ -362,3 +362,50 @@ func TestV11CacheWithoutIdentityRebuildsCodexMixedUserBlocks(t *testing.T) {
 		t.Fatalf("old v11 cache missed mixed prompt and reply: %+v err=%v", list, err)
 	}
 }
+
+func TestV12CacheRebuildsClaudeLaunchCWDOnly(t *testing.T) {
+	ix, home, cache := newIndex(t)
+	claude := filepath.Join(home, ".claude", "projects", "-start", "one.jsonl")
+	codex := filepath.Join(home, ".codex", "sessions", "2026", "12", "10", "rollout-two.jsonl")
+	writeFile(t, claude, `{"type":"user","sessionId":"one","cwd":"/start","message":{"content":"first"}}
+{"type":"assistant","sessionId":"one","cwd":"/after","message":{"content":"reply"}}
+`)
+	writeFile(t, codex, `{"type":"session_meta","payload":{"id":"two","cwd":"/start"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second"}]}}
+`)
+	if err := ix.Scan(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(cache, "index.json")
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old cacheFile
+	if err := json.Unmarshal(data, &old); err != nil || old.Files[claude] == nil || old.Files[codex] == nil {
+		t.Fatalf("missing indexed files: %v", err)
+	}
+	old.Version, old.Files[claude].CWD = 12, "/after"
+	data, err = json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, file, string(data))
+	orig := recordReader
+	var reads []string
+	recordReader = func(f *os.File) io.Reader {
+		reads = append(reads, f.Name())
+		return orig(f)
+	}
+	t.Cleanup(func() { recordReader = orig })
+	for range 2 {
+		fresh := New(Options{CacheDir: cache})
+		list, err := fresh.List(t.Context(), "")
+		if err != nil || len(list) != 2 || list[0].CWD != "/start" || list[1].CWD != "/start" {
+			t.Fatalf("launch directories = %+v, %v", list, err)
+		}
+		if len(reads) != 1 || reads[0] != claude {
+			t.Fatalf("upgrade reads %v, want one Claude rebuild", reads)
+		}
+	}
+}

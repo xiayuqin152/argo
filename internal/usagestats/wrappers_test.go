@@ -20,7 +20,7 @@ func TestDiscoverHomesWrapperKinds(t *testing.T) {
 	t.Setenv("CODEX_HOME_ALT", "")
 	t.Setenv("PATH", filepath.Join(base, "bin"))
 	t.Setenv("LOOM_CLI_PATH", filepath.Join(base, "noci"))
-	for _, p := range []string{"bin", "noci", "home/.claude", "home/.codex-alt", "config/loom"} {
+	for _, p := range []string{"bin", "noci", "home/.claude", "home/.codex-alt/jobs", "config/loom"} {
 		if err := os.MkdirAll(filepath.Join(base, p), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -31,11 +31,16 @@ func TestDiscoverHomesWrapperKinds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	script("codex-alt", "export CODEX_HOME=\"${CODEX_HOME_ALT:-$HOME/.codex-alt}\"\nexec codex \"$@\"\n")
+	if err := os.Symlink(filepath.Join(base, "home", ".codex-alt", "jobs"), filepath.Join(base, "home", "jobs")); err != nil {
+		t.Fatal(err)
+	}
+	script("codex-alt", "export CODEX_HOME=\"${CODEX_HOME_ALT:-$HOME/jobs/..}\"\nexec codex \"$@\"\n")
 	script("mycc", "exec claude --model kiro \"$@\"\n")
 	script("tmpcc", "export CLAUDE_CONFIG_DIR=\"$(mktemp -d)\"\nexec claude \"$@\"\n")
 	writeFile(t, filepath.Join(base, "config", "loom", "config.json"), `{"profiles":[`+
 		`{"name":"alt","engine":"codex","command":"codex-alt"},`+
+		`{"name":"Native","engine":"codex","command":"codex"},`+
+		`{"name":"Shell","engine":"codex","command":"codex","alias":true,"models":["vendor/x"]},`+
 		`{"name":"kiro","engine":"claude","command":"mycc","models":["kiro/*"]},`+
 		`{"name":"tmp","engine":"claude","command":"tmpcc"}]}`)
 
@@ -50,6 +55,13 @@ func TestDiscoverHomesWrapperKinds(t *testing.T) {
 	alt := byPath[filepath.Join(base, "home", ".codex-alt")]
 	if alt.Engine != "codex" || alt.Label != "alt" {
 		t.Fatalf("codex-alt home not scanned: %+v", homes)
+	}
+	codex := byPath[filepath.Join(base, "home", ".codex")]
+	if codex.Label != "Native" || len(codex.Wrappers) != 1 || codex.Wrappers[0].Name != "Shell" || codex.Wrappers[0].Command != "" {
+		t.Fatalf("shell alias displaced native label or offered a file edit: %+v", codex)
+	}
+	if name, declared, _ := cliOf(&fileState{Engine: "codex"}, codex, Run{}, false, "vendor/x"); name != "Shell" || !declared {
+		t.Fatalf("lost model attribution for an alias sharing the native home: %q", name)
 	}
 	claude := byPath[filepath.Join(base, "home", ".claude")]
 	if len(claude.Wrappers) != 1 || claude.Wrappers[0].Name != "kiro" || len(claude.Wrappers[0].Models) != 1 || claude.Wrappers[0].Models[0] != "kiro/*" {

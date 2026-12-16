@@ -9,7 +9,6 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/control"
-	"loom/internal/paths"
 )
 
 // Automatic continuation (UT-02). A task started with --auto-continue N
@@ -138,14 +137,14 @@ func followAutoContinue(id string) (TaskMeta, error) {
 
 // continuationIdentity is the identity StartTaskSpec requires for any resume.
 func continuationIdentity(orig, next TaskMeta) bool {
-	return next.Profile == orig.Profile && next.CLI == orig.CLI && next.Engine == orig.Engine &&
-		next.SessionID == orig.SessionID && next.Autonomy == orig.Autonomy && paths.SameDir(next.NativeHome, orig.NativeHome) &&
+	return orig.sameProfile(next.Profile, next.CLI, next.Engine, next.ProfileAlias, next.NamedAlias) &&
+		next.SessionID == orig.SessionID && next.Autonomy == orig.Autonomy && SameSessionDir(next.NativeHome, orig.NativeHome) &&
 		next.Run == orig.Run && next.Role == orig.Role && slices.Equal(next.AddDirs, orig.AddDirs)
 }
 
 func isAutomaticSuccessor(orig, next TaskMeta) bool {
 	return orig.SessionID != "" && next.Prev == orig.ID && next.AutoReason != "" && next.Resume &&
-		continuationIdentity(orig, next) && next.Team == orig.Team && paths.SameDir(next.Workdir, orig.Workdir)
+		continuationIdentity(orig, next) && next.Team == orig.Team && SameSessionDir(next.Workdir, orig.Workdir)
 }
 
 func automaticSuccessor(t TaskMeta) (TaskMeta, error) {
@@ -267,11 +266,12 @@ func startAutoContinue(t TaskMeta, reason string) (TaskMeta, error) {
 	if err != nil {
 		return TaskMeta{}, err
 	}
-	if _, err := recordedTaskProfile(t); err != nil {
+	p, err := t.ResolveProfile()
+	if err != nil {
 		return TaskMeta{}, err
 	}
 	spec := TaskSpec{
-		CLI: t.Profile, Role: t.Role, Model: t.Model, Autonomy: t.Autonomy, Name: t.Name, Workdir: t.Workdir,
+		CLI: p.Name, Role: t.Role, Model: t.Model, Autonomy: t.Autonomy, Name: t.Name, Workdir: t.Workdir,
 		Prompt: autoContinuePrompt(t, reason), Run: t.Run, Prev: t.ID, SessionID: t.SessionID, Resume: true, Origin: t.Origin,
 		TaskID: firstNonEmpty(t.TaskID, t.ID), NativeHome: t.NativeHome, HomeSource: t.HomeSource,
 		ReuseWorktree: t.Worktree, AddDirs: t.AddDirs, Team: t.Team, Priority: firstNonEmpty(t.Priority, "normal"), Check: t.CheckSpec, ForceShared: t.ForceShared,

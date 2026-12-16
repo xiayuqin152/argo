@@ -245,6 +245,7 @@ func TestAdoptRechecksForeground(t *testing.T) {
 			f.agent.identity.Session, f.agent.Session.ID = "other", "other"
 		}},
 		{"same ID new source", "enter", "no_session", func(f *takeoverForeground) { f.agent.Session.Source = "other" }},
+		{"same source new file", "enter", "no_session", func(f *takeoverForeground) { f.file = "other" }},
 		{"new inner CLI", "enter", "no_session", func(f *takeoverForeground) { f.pid++ }},
 		{"canceled while waiting", "lock", "canceled", nil},
 		{"canceled before Enter", "enter", "canceled", nil},
@@ -264,7 +265,8 @@ func TestAdoptRechecksForeground(t *testing.T) {
 			}
 			current, session := before, *before.Session
 			current.Session = &session
-			fg := takeoverForeground{agent: &current, pid: origin.PID, start: origin.Start}
+			original := takeoverForeground{agent: &before, file: "file"}
+			fg := takeoverForeground{agent: &current, file: original.file, pid: origin.PID, start: origin.Start}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			change := func(stage string) {
@@ -295,7 +297,7 @@ func TestAdoptRechecksForeground(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			r := httptest.NewRequestWithContext(ctx, "POST", "/api/terminals/term/adopt", nil)
-			submit := func() bool { return s.submitTakeover(w, r, info, &before, exitCommand[engine], read, write) }
+			submit := func() bool { return s.submitTakeover(w, r, info, original, exitCommand[engine], read, write) }
 			var ok bool
 			if tc.stage == "lock" {
 				release := s.lockSubmit(info.ID)
@@ -456,7 +458,8 @@ func TestAdoptUnderAWrapper(t *testing.T) {
 	// The shell reports the typed command, so both are learnt as ways to
 	// start claude (unmanagedOf): the wrapper reads as claude too.
 	for _, line := range []string{"mycc", "cc-loop --session-id " + r.id} {
-		if err := providers.LearnStartupCommand("claude", line); err != nil {
+		wrapper := filepath.Join(r.bin, strings.Fields(line)[0])
+		if err := providers.LearnStartupCommand("claude", line, providers.ForegroundProcess{Argv: []string{"/bin/sh", wrapper}}); err != nil {
 			t.Fatal(err)
 		}
 	}

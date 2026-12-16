@@ -35,9 +35,9 @@ import (
 )
 
 const (
-	// v11 could count Persona relays or replays as owner prompts.
-	// Rebuild the derived index from the unmodified native transcripts.
-	cacheVersion    = 12
+	// v12 fixed Persona controls. v13 reindexes Claude at the launch cwd
+	// while retaining v12 Codex offsets.
+	cacheVersion    = 13
 	minCacheVersion = 12
 	// maxRecord bounds one decoded JSONL record. Longer records are skipped
 	// (their bytes still advance the offset); native attachments can be large.
@@ -82,11 +82,15 @@ type Session struct {
 	// Home and Transcript are for the daemon only: resume/fork launches need
 	// the native config directory and record path, which must never come from
 	// an HTTP client.
-	Home          string `json:"-"`
-	Transcript    string `json:"-"`
-	recordSize    int64
-	recordModTime time.Time
-	recordHead    string
+	Home       string `json:"-"`
+	Transcript string `json:"-"`
+	record     recordVersion
+}
+
+// Keep the index's file identity with the record through live and ended views.
+type recordVersion struct {
+	stamp providers.TranscriptStamp
+	head  string
 }
 
 // Options overrides the detected native homes and cache location; all empty
@@ -865,9 +869,10 @@ func (ix *Index) Homes() (claude, codex []string) {
 func (ix *Index) homes() (claude, codex []string) {
 	claude = append([]string(nil), ix.opts.ClaudeHomes...)
 	codex = append([]string(nil), ix.opts.CodexHomes...)
+	// Leave link/.. intact until dedupe resolves the directory on disk.
 	if len(claude) == 0 {
 		if h, err := os.UserHomeDir(); err == nil {
-			claude = append(claude, filepath.Join(h, ".claude"))
+			claude = append(claude, h+"/.claude")
 		}
 		if h := os.Getenv("CLAUDE_CONFIG_DIR"); h != "" {
 			claude = append(claude, h)
@@ -875,7 +880,7 @@ func (ix *Index) homes() (claude, codex []string) {
 	}
 	if len(codex) == 0 {
 		if h, err := os.UserHomeDir(); err == nil {
-			codex = append(codex, filepath.Join(h, ".codex"))
+			codex = append(codex, h+"/.codex")
 		}
 		if h := os.Getenv("CODEX_HOME"); h != "" {
 			codex = append(codex, h)
@@ -890,13 +895,13 @@ func (ix *Index) homes() (claude, codex []string) {
 // commonly reached through a symlink alias (/home -> /real/home, a macOS
 // /tmp), and the same directory must not be indexed twice: the list would
 // collapse the duplicate rows, but Delete would then find two records for one
-// session and refuse. Canonical also resolves the nearest existing ancestor
+// session and refuse. SessionDir also resolves the nearest existing ancestor
 // for a home that does not exist yet.
 func dedupe(homes []string) []string {
 	seen := map[string]bool{}
 	out := make([]string, 0, len(homes))
 	for _, home := range homes {
-		home = paths.Canonical(home)
+		home = providers.SessionDir(home)
 		if home == "" || seen[home] {
 			continue
 		}
@@ -1060,11 +1065,15 @@ func codexFiles(ctx context.Context, home string) ([]string, error) {
 // with an intact old prefix. Equal-size edits can change any record behind
 // the offset, so a matching prefix cannot justify resuming in that case.
 func (st *fileState) appendHead(f *os.File, stamp providers.TranscriptStamp) (string, error) {
-	if st == nil || st.Identity != stamp.Identity || stamp.Size <= st.Size || stamp.Size < st.Offset {
+	if st == nil || stamp.Size < st.Offset || st.Offset < min(st.Size, headBytes) {
 		return "", nil
 	}
-	old := min(st.Size, headBytes)
-	if old == 0 || st.Offset < old {
+	return appendedHead(f, st.TranscriptStamp, st.Head, stamp)
+}
+
+func appendedHead(f *os.File, previous providers.TranscriptStamp, head string, stamp providers.TranscriptStamp) (string, error) {
+	old := min(previous.Size, headBytes)
+	if old == 0 || previous.Identity != stamp.Identity || stamp.Size <= previous.Size {
 		return "", nil
 	}
 	var b [headBytes]byte
@@ -1072,11 +1081,11 @@ func (st *fileState) appendHead(f *os.File, stamp providers.TranscriptStamp) (st
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	if int64(n) < old || hashBytes(b[:old]) != st.Head {
+	if int64(n) < old || hashBytes(b[:old]) != head {
 		return "", nil
 	}
 	if int64(n) == old {
-		return st.Head, nil
+		return head, nil
 	}
 	return hashBytes(b[:n]), nil
 }
@@ -1413,7 +1422,7 @@ func projectSession(st *fileState, native string) Session {
 		Engine: st.Engine, ID: st.ID, NativeTitle: native, FirstPrompt: st.FirstPrompt, RecentPrompt: st.RecentPrompt, FirstReply: st.FirstReply, Empty: st.Messages == 0 && st.FirstPrompt == "",
 		CWD: st.CWD, Created: st.Created, Updated: st.Updated, Messages: st.Messages,
 		Origin: st.Origin, Kind: KindOf(st.Engine, st.Origin), Home: st.Home, Transcript: st.Path,
-		recordSize: st.Size, recordModTime: st.ModTime, recordHead: st.Head,
+		record: recordVersion{st.TranscriptStamp, st.Head},
 	}
 	if st.Interactive {
 		s.Kind = KindInteractive
@@ -1677,7 +1686,8 @@ func parseClaudeWire(st *fileState, line []byte) (string, bool) {
 	if w.SessionID != "" {
 		st.ID = w.SessionID
 	}
-	if w.CWD != "" {
+	// A virtual cd changes later records, not the session's launch directory.
+	if st.CWD == "" && w.CWD != "" {
 		st.CWD = w.CWD
 	}
 	noteOrigin(st, "claude", w.Entrypoint)
@@ -2014,7 +2024,7 @@ func parseClaude(st *fileState, o map[string]any) {
 	if id := str(o["sessionId"]); id != "" {
 		st.ID = id
 	}
-	if cwd := str(o["cwd"]); cwd != "" {
+	if cwd := str(o["cwd"]); st.CWD == "" && cwd != "" {
 		st.CWD = cwd
 	}
 	noteOrigin(st, "claude", str(o["entrypoint"]))
@@ -2400,14 +2410,20 @@ func (ix *Index) cacheLocation() (string, error) {
 }
 
 // loadCache reads a reusable index. needsPersist is true for a cache written
-// by an older compatible version: its states are valid as-is but must be
-// rewritten to the current version on the next scan save. A cache below
-// minCacheVersion, or an unreadable one, yields an empty index.
+// by an older compatible version. The next scan saves retained states at
+// the new version. Unreadable and incompatible caches yield an empty index.
 func loadCache(path string) (files map[string]*fileState, needsPersist bool) {
 	var c cacheFile
 	b, err := os.ReadFile(path)
 	if err != nil || json.Unmarshal(b, &c) != nil || c.Files == nil || c.Version < minCacheVersion || c.Version > cacheVersion {
 		return map[string]*fileState{}, false
+	}
+	if c.Version == 12 {
+		for path, st := range c.Files {
+			if st == nil || st.Engine == "claude" {
+				delete(c.Files, path)
+			}
+		}
 	}
 	return c.Files, c.Version != cacheVersion
 }

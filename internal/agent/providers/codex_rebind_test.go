@@ -340,6 +340,70 @@ func TestCodexDuplicateRootFilesDoNotIdentifyAThread(t *testing.T) {
 	}
 }
 
+func TestCodexRebindStaysInBoundHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m, launch := codexRebindRun(t, "rebind-home")
+	bound := t.TempDir()
+	old, _ := codexRollout(t, bound, "old")
+	if err := store.Write(m.ID, "binding.json", Binding{SessionID: "old", Transcript: old}); err != nil {
+		t.Fatal(err)
+	}
+	copyPath, holdCopy := codexRollout(t, launch, "old")
+	holdCopy()
+	next, hold := codexRollout(t, bound, "new")
+	hold()
+	if got := LiveCodexBinding(m); got.SessionID != "old" || !sameFile(got.Transcript, copyPath) {
+		t.Fatalf("an unrelated binding overrode the launch home: %+v", got)
+	}
+	// A legacy run may have recorded its home only in binding.json.
+	m.NativeHome = ""
+	if err := store.Write(m.ID, "binding.json", Binding{SessionID: "old", Transcript: old}); err != nil {
+		t.Fatal(err)
+	}
+	if thread := LiveCodexThread(m); thread != "new" {
+		t.Fatalf("rollout from another home masked /new in bound home: %q", thread)
+	}
+	next, err := filepath.EvalSymlinks(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := BindExplicit(m); got.SessionID != "new" || got.Transcript != next {
+		t.Fatalf("wrong new binding: %+v, want %s", got, next)
+	}
+}
+
+func TestCodexSnapshotReadsBoundHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m, launch := codexRebindRun(t, "snapshot-home")
+	bound := t.TempDir()
+	root := filepath.Join(bound, "sessions", "2026", "01", "01", "rollout-root.jsonl")
+	writeLines(t, root, codexMeta("root", "", ""), activity("spawn", "started", "child", "/root/worker", 1))
+	if err := store.Write(m.ID, "binding.json", Binding{SessionID: "root", Transcript: root}); err != nil {
+		t.Fatal(err)
+	}
+	child := func(home string) string {
+		return filepath.Join(home, "sessions", "2026", "01", "02", "rollout-child.jsonl")
+	}
+	for home, title := range map[string]string{launch: "launch", bound: "bound"} {
+		writeLines(t, filepath.Join(home, "session_index.jsonl"), object{"id": "root", "thread_name": title})
+		writeLines(t, child(home), codexMeta("child", "root", "/root/worker"))
+	}
+	snap := Load(m)
+	if snap.Title != "bound" {
+		t.Errorf("Codex title from another home: %q", snap.Title)
+	}
+	if len(snap.Agents) != 2 {
+		t.Fatalf("agent count = %d, want 2", len(snap.Agents))
+	}
+	if got := snap.Agents[1].Source; got != child(bound) {
+		t.Errorf("Codex child from another home: %q, want %q", got, child(bound))
+	}
+}
+
 func TestCodexRebindNeedsOneUnambiguousRoot(t *testing.T) {
 	if isolate(t) {
 		return

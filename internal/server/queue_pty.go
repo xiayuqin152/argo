@@ -101,25 +101,30 @@ func (q *runQueue) syncPastedOwner(t *target) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	t.session = managedOrigin(m).Session
-	if _, err := q.codexClearing(t.run, t.session, m.LaunchID); err != nil {
+	origin, binding := managedBinding(m)
+	t.session = origin.Session
+	if _, err := q.codexClearing(m, binding); err != nil {
 		return false, err
 	}
 	mark := it.Pasted
 	newLaunch := mark.Launch != "" && m.LaunchID != "" && mark.Launch != m.LaunchID
-	newSession := mark.Session != "" && t.session != "" && mark.Session != t.session
-	if !newLaunch && !newSession {
+	newSession := mark.Session != "" && origin.Session != "" && mark.Session != origin.Session
+	if !newLaunch && !newSession && !mark.changedHome(m, binding) {
 		return false, nil
 	}
+	return true, q.parkPasted(t.run)
+}
+
+// Both callers hold q.mu and have identified the pasted head.
+func (q *runQueue) parkPasted(run string) error {
 	before := q.doc
-	i := indexOf(before.Items, it.ID)
 	q.doc.Items = slices.Clone(before.Items)
-	q.doc.Items[i].Parked = true
-	if err := q.save(t.run); err != nil {
+	q.pastedHead().Parked = true
+	if err := q.save(run); err != nil {
 		q.doc = before
-		return false, err
+		return err
 	}
-	return true, nil
+	return nil
 }
 
 // resolveTranscriptCursor lazily resolves the run's current transcript path
@@ -131,9 +136,8 @@ func resolveTranscriptCursor(run, curPath string, curOffset int64, engine *strin
 		if engine != nil && *engine == "" {
 			*engine = manifest.Profile.Engine
 		}
-		if resolved := providers.RunTranscript(manifest); resolved != "" && resolved != path {
-			path = resolved
-			offset = 0
+		if resolved := providers.RunTranscript(manifest); resolved != "" && !sameQueueTranscript(resolved, path) {
+			path, offset = providers.SessionDir(resolved), 0
 		}
 	}
 	if path != "" && offset > 0 {
@@ -307,13 +311,18 @@ func (q *runQueue) pastedOut(run string, it queueItem, edited, markSubmitted boo
 func pastedMarkOf(t target) *pastedMark {
 	mark := &pastedMark{At: time.Now().UTC(), Engine: t.engine, Launch: t.manifest.LaunchID, Session: t.session}
 	if m, err := store.Manifest(t.run); err == nil {
-		mark.Session = managedOrigin(m).Session
-		mark.Path = providers.RunTranscript(m)
+		origin, binding := managedBinding(m)
+		mark.Session, mark.Path = origin.Session, providers.SessionDir(providers.RunTranscriptFor(m, binding))
 		if st, err := os.Stat(mark.Path); err == nil {
 			mark.Offset = st.Size()
 		}
 	}
 	return mark
+}
+
+func (mark *pastedMark) changedHome(m model.Manifest, b providers.Binding) bool {
+	home := providers.TranscriptHome(mark.Engine, mark.Path)
+	return home != "" && !providers.SameSessionDir(home, providers.RunSessionHomeFor(m, b))
 }
 
 func (mark *pastedMark) checkCurrent(run string) error {
@@ -324,8 +333,9 @@ func (mark *pastedMark) checkCurrent(run string) error {
 	if err != nil {
 		return err
 	}
+	origin, binding := managedBinding(m)
 	if (mark.Launch != "" && mark.Launch != m.LaunchID) ||
-		(mark.Session != "" && mark.Session != managedOrigin(m).Session) {
+		(mark.Session != "" && mark.Session != origin.Session) || mark.changedHome(m, binding) {
 		return errWakeOrigin
 	}
 	return nil
@@ -755,7 +765,7 @@ func (h *queueHub) deliverPTY(ctx context.Context, q *runQueue, t target, it que
 	} else if persistPTY {
 		preOffset, hasPreOffset = t.preWriteTranscriptEOF()
 	}
-	if err := h.writePTYWith(ctx, q, t, it, persistPTY, checkDraft, opt.RefuseWorking); err != nil {
+	if err := h.writePTYWith(ctx, q, t, it, persistPTY, checkDraft, opt); err != nil {
 		if err == errPasted {
 			p := cloneQueueItem(*q.pastedHead())
 			return DeliverResult{Pasted: true, Item: &p, Note: errPasted.msg, Queue: h.viewContext(ctx, run, q, t)}, nil
@@ -843,12 +853,12 @@ func (h *queueHub) deliverPTY(ctx context.Context, q *runQueue, t target, it que
 // back when one came up after the paste (errPasted: the text is in the
 // input box; the message is kept first, marked pasted).
 func (h *queueHub) write(q *runQueue, t target, it queueItem) (err error) {
-	return h.writePTYWith(context.Background(), q, t, it, it.attempt != nil || indexOf(q.doc.Items, it.ID) >= 0, false, false)
+	return h.writePTYWith(context.Background(), q, t, it, it.attempt != nil || indexOf(q.doc.Items, it.ID) >= 0, false, DeliverOptions{})
 }
 
 // persist protects queued items, immediate user messages and numbered
 // requests. Internal unnumbered when:now calls retain their claim contract.
-func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it queueItem, persist, checkDraft, refuseWorking bool) (err error) {
+func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it queueItem, persist, checkDraft bool, opt DeliverOptions) (err error) {
 	if err := ctx.Err(); err != nil {
 		return markNotSent(err)
 	}
@@ -911,7 +921,7 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 	} else if dialog {
 		return markNotSent(errNotAtPrompt{msg: dialogWait, dialog: true})
 	}
-	if refuseWorking && (t.engine == "claude" || t.engine == "codex") {
+	if opt.RefuseWorking && (t.engine == "claude" || t.engine == "codex") {
 		if screen, serr := h.s.screenContext(ctx, termID); serr == nil {
 			if providers.ComposerRunning(t.engine, screen.Lines, screen.CursorY) ||
 				providers.ComposerRunning(t.engine, screen.Lines, -1) ||
@@ -926,16 +936,29 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 	var mark *pastedMark
 	if it.Submit {
 		mark = pastedMarkOf(t)
-		if q.doc.CodexClear.blocks(mark.Session, mark.Launch) {
+		if q.doc.CodexClear.covers(mark.Launch, mark.Session, providers.TranscriptHome(mark.Engine, mark.Path)) {
 			// The first paste into the fresh composer has no transcript yet.
 			mark.Session, mark.Path, mark.Offset = "", "", 0
 		}
 	}
 	checkPastedOrigin := func() error {
+		if opt.modelSwitch != nil {
+			m, err := store.Manifest(t.run)
+			if err != nil {
+				return err
+			}
+			if !opt.modelSwitch.matchesRun(m) {
+				return errWakeOrigin
+			}
+			return nil
+		}
+		if err := mark.checkCurrent(t.run); err != nil {
+			return err
+		}
 		if it.Target != nil {
 			return h.checkIdentity(q, t, it)
 		}
-		return mark.checkCurrent(t.run)
+		return nil
 	}
 	pasted := false
 	if persist {
@@ -977,8 +1000,8 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 			}
 		}()
 	}
-	if it.Target != nil {
-		if err := h.checkIdentity(q, t, it); err != nil {
+	if it.Target != nil || opt.modelSwitch != nil {
+		if err := checkPastedOrigin(); err != nil {
 			return markNotSent(err)
 		}
 	}
@@ -1005,7 +1028,7 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 			return markNotSent(err)
 		}
 		err := queueWriteAgentInput(h.s, ctx, t.info, data, true)
-		if err == nil && !refuseWorking {
+		if err == nil && !opt.RefuseWorking {
 			// An ordinary queue delivery owns the whole message after
 			// its first paste. Synchronous /model may still stop at a draft.
 			ctx = context.Background()
@@ -1100,7 +1123,7 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 // Save its fence at the existing queue checkpoint before writing the key.
 func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queueItem) error {
 	if t.engine != "codex" || !it.clearsSession(t.engine) {
-		input := q.submissionInput(t.manifest, it)
+		input := q.submissionInput(it.ID, queueInputOf(t.manifest, it.Text, q.doc.CodexClear))
 		if ctx.Err() != nil {
 			return errPasted
 		}
@@ -1114,8 +1137,11 @@ func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queu
 
 	before := q.doc
 	// The cached team target can still name a previous conversation.
-	if session := providers.LiveCodexThread(t.manifest); session != "" {
-		q.doc.CodexClear = &codexClear{Session: session, Launch: t.manifest.LaunchID}
+	if b := providers.LiveCodexBinding(t.manifest); b.SessionID != "" {
+		q.doc.CodexClear = &codexClear{
+			Session: b.SessionID, Launch: t.manifest.LaunchID,
+			Home: providers.SessionDir(providers.RunSessionHomeFor(t.manifest, b)),
+		}
 		q.submitted(time.Time{}, nil)
 		if err := q.writeOrdinaryDoc(t.run); err != nil {
 			q.doc = before

@@ -92,8 +92,8 @@ func (d *CodexDeliverer) DeliverNative(ctx context.Context, m NativeMessage) (bo
 	if manifest.Profile.Engine != "codex" {
 		return false, nil
 	}
-	manifest.NativeHome = providers.CodexHome(manifest)
-	if m.Home != "" && manifest.NativeHome != m.Home {
+	manifest.NativeHome = providers.SessionDir(providers.CodexHome(manifest))
+	if m.Home != "" && !providers.SameSessionDir(m.Home, manifest.NativeHome) {
 		return false, errWakeOrigin
 	}
 	// Check and send to the same observation, including a /new since enqueue.

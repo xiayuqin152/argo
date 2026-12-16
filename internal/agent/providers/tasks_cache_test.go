@@ -317,7 +317,9 @@ func TestTaskCloneMetaDeepCopyAllFields(t *testing.T) {
 		}
 	}
 	prog := makeMsg("prog")
+	alias := true
 	orig := TaskMeta{
+		ProfileAlias:    &alias,
 		ID:              "full-task",
 		TaskID:          "family-1",
 		ProtocolVersion: 1,

@@ -93,7 +93,8 @@ func usageScriptHome(script []byte, key, home string, getenv func(string) string
 	if !found || !ok || !filepath.IsAbs(value) {
 		return "", false
 	}
-	return filepath.Clean(value), true
+	// Preserve symlink/.. until the home is resolved on the filesystem.
+	return value, true
 }
 
 func usageExpandScriptValue(v, home string, getenv func(string) string) (string, bool) {

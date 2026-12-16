@@ -51,16 +51,19 @@ func backgroundProfile(name string) (model.Profile, error) {
 	if err != nil {
 		return model.Profile{}, err
 	}
+	if name != "" {
+		p, ok := providers.MatchProfile(name, providers.ProfilesFromCatalog(list))
+		if !ok || p.Engine != "claude" || p.Hidden || !slices.ContainsFunc(list, func(info providers.ProfileInfo) bool {
+			return info.Name == p.Name && info.Available
+		}) {
+			return model.Profile{}, invalid("该 CLI 不支持 Claude 后台会话或不可用")
+		}
+		return p, nil
+	}
 	var first *model.Profile
 	for _, p := range list {
-		if name != "" && (p.Name == name || p.Command == name) {
-			if p.Engine != "claude" || p.Hidden || !p.Available {
-				return model.Profile{}, invalid("该 CLI 不支持 Claude 后台会话或不可用")
-			}
-			return p.Profile, nil
-		}
-		if name == "" && p.Engine == "claude" && !p.Hidden && p.Available {
-			if filepath.Base(p.Command) == "claude" {
+		if p.Engine == "claude" && !p.Hidden && p.Available {
+			if providers.IsNativeCommand(p.Profile) {
 				return p.Profile, nil
 			}
 			if first == nil {
@@ -502,12 +505,11 @@ func (s *Server) attachBackground(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	cli, err := providers.Executable(p)
+	command, err := providers.BackgroundCommand(p, "attach", session.ID)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	command := []string{cli, "attach", session.ID}
 	terms, err := s.PTY.List()
 	if err != nil {
 		fail(w, err)
