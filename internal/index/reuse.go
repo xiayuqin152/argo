@@ -70,30 +70,23 @@ func stagedPathBytes(record []byte) (path, blob []byte) {
 
 // The index oid describes the staged file. Verify the actual bytes before
 // sharing symbols, so unstaged edits, filters and a dirty main stay correct.
-func matchesBlob(content []byte, oid string) bool {
-	return matchesBlobWith(content, oid, nil, nil)
-}
-
-func matchesBlobWith(content []byte, oid string, h1, h256 hash.Hash) bool {
+func (sc *indexWorkerScratch) matchesBlob(content []byte, oid string) bool {
 	var h hash.Hash
 	switch len(oid) {
 	case 40:
-		if h1 != nil {
-			h1.Reset()
-			h = h1
-		} else {
-			h = sha1.New()
+		if sc.h1 == nil {
+			sc.h1 = sha1.New()
 		}
+		h = sc.h1
 	case 64:
-		if h256 != nil {
-			h256.Reset()
-			h = h256
-		} else {
-			h = sha256.New()
+		if sc.h256 == nil {
+			sc.h256 = sha256.New()
 		}
+		h = sc.h256
 	default:
 		return false
 	}
+	h.Reset()
 	var hdr [32]byte
 	n := copy(hdr[:], "blob ")
 	hdrSlice := strconv.AppendInt(hdr[:n], int64(len(content)), 10)
@@ -105,32 +98,6 @@ func matchesBlobWith(content []byte, oid string, h1, h256 hash.Hash) bool {
 	var hexBuf [64]byte
 	hex.Encode(hexBuf[:len(sum)*2], sum)
 	return string(hexBuf[:len(sum)*2]) == oid
-}
-
-func needsSymbolReuse(jobs []syncJob) bool {
-	for i := range jobs {
-		j := &jobs[i]
-		if j.blob != "" && (j.old == nil || j.old.staged != j.blob) {
-			return true
-		}
-	}
-	return false
-}
-
-func shareSymbols(jobs []syncJob, main *snapshot) {
-	if main == nil {
-		return
-	}
-	byBlob := main.ensureBlobIndex()
-	if len(byBlob) == 0 {
-		return
-	}
-	for i := range jobs {
-		j := &jobs[i]
-		if j.blob != "" && (j.old == nil || j.old.staged != j.blob) {
-			j.base = byBlob[blobKey{blob: j.blob, lang: LangOf(j.path)}]
-		}
-	}
 }
 
 // mainSnapshot borrows a resident main snapshot, or loads its existing disk
@@ -149,7 +116,11 @@ func (m *Manager) mainSnapshot(root string) *snapshot {
 	r := m.roots[main]
 	m.mu.Unlock()
 	if r != nil {
-		return r.idx.snap.Load()
+		s := r.idx.snap.Load()
+		if !s.matchesRoot(main) {
+			return nil
+		}
+		return s
 	}
 	x := newRootIndex(main, m.cfg)
 	if loaded, _ := x.load(); loaded {

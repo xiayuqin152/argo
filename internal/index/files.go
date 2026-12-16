@@ -85,9 +85,10 @@ func walkPathspec(ctx context.Context, root string, maxFiles int, pathspec []str
 		return walkFiles(ctx, root, "", maxFiles)
 	}
 	var out listing
+	dirs := checkoutDirs{}
 	for _, p := range pathspec {
 		// A direct file event bypasses WalkDir's checks on its parents.
-		if hiddenPath(p) || skipComponent(p) || inNestedCheckout(root, p) {
+		if hiddenPath(p) || skipComponent(p) || dirs.nested(root, path.Dir(p)) != "" {
 			continue
 		}
 		l, err := walkFiles(ctx, root, p, maxFiles-len(out.paths))
@@ -103,13 +104,24 @@ func walkPathspec(ctx context.Context, root string, maxFiles int, pathspec []str
 	return out, nil
 }
 
-func inNestedCheckout(root, p string) bool {
-	for parent := path.Dir(p); parent != "."; parent = path.Dir(parent) {
-		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(parent), ".git")); err == nil {
-			return true
-		}
+// Cache the outermost nested checkout for each directory in one batch.
+// Git can still list tracked paths inside a nested checkout.
+type checkoutDirs map[string]string
+
+func (dirs checkoutDirs) nested(root, dir string) string {
+	if dir == "." {
+		return ""
 	}
-	return false
+	if sub, ok := dirs[dir]; ok {
+		return sub
+	}
+	sub := dirs.nested(root, path.Dir(dir))
+	var st syscall.Stat_t
+	if sub == "" && syscall.Lstat(filepath.Join(root, filepath.FromSlash(dir), ".git"), &st) == nil {
+		sub = dir
+	}
+	dirs[dir] = sub
+	return sub
 }
 
 func gitListFiles(ctx context.Context, root, gitDir string, maxFiles, maxGenerated int, pathspec []string) (listing, error) {
@@ -153,6 +165,7 @@ func gitListFiles(ctx context.Context, root, gitDir string, maxFiles, maxGenerat
 	out := listing{blobs: map[string]string{}}
 	seen := map[string]bool{}
 	validDir := gitx.NewWorktreeDirCheck(resolved)
+	dirs := checkoutDirs{}
 	// --cached includes unstaged deletions. Let workers drop them unless
 	// they could displace a live file, including a later generated file.
 	checkFiles := false
@@ -197,7 +210,8 @@ func gitListFiles(ctx context.Context, root, gitDir string, maxFiles, maxGenerat
 		pBytes, blobBytes := stagedPathBytes(rec)
 		if len(pBytes) > 0 && LangOf(string(pBytes)) != "" {
 			p := string(pBytes)
-			if !seen[p] && !skipComponent(p) && validDir(path.Dir(p)) {
+			dir := path.Dir(p)
+			if !seen[p] && !skipComponent(p) && validDir(dir) && dirs.nested(resolved, dir) == "" {
 				if !checkFiles && len(out.paths)+1 >= maxFiles-maxGenerated {
 					out.paths = slices.DeleteFunc(out.paths, missing)
 					checkFiles = true

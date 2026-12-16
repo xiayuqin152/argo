@@ -797,6 +797,39 @@ func TestRecheckSameClockTick(t *testing.T) {
 	}
 }
 
+func TestRecentReadSettlesAcrossReopens(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"x.go": "package p\nfunc Stable() {}\n"})
+	m := newTestManager(t, "")
+	x := newRootIndex(root, m.cfg)
+	if err := x.sync(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	// Model a cache saved in the same clock tick as the write.
+	f := x.files["x.go"]
+	f.read.Store(readRecent)
+	if err := writeAtomicStream(cachePath(m.cfg.cacheDir, root), func(w io.Writer) error {
+		return writeIndexStream(w, root, x.dir, x.snap.Load().files)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Second); fileClock() <= f.ctime; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Skip("no reliable file clock tick")
+		}
+	}
+	build(t, m, root)
+	if got := indexedFile(t, m, root, f.path); got.read.Load() != readComplete {
+		t.Fatal("recent read was not rechecked")
+	}
+	if err := m.Release(root); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := x.load(); err != nil || !ok || x.files[f.path].read.Load() != readComplete {
+		t.Fatalf("next open would repeat the same read: loaded=%t, err=%v", ok, err)
+	}
+}
+
 func TestPersistence(t *testing.T) {
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{"a.go": "package a\nfunc Persisted() {}\n"})
@@ -2015,6 +2048,46 @@ func TestIncrementalAtFileLimit(t *testing.T) {
 	writeFiles(t, root, map[string]string{"spill": "now a regular file\n"})
 	if st := update("spill"); st.Truncated || st.Files != 1 {
 		t.Errorf("overflow directory replaced by file: %+v", st)
+	}
+}
+
+func TestLookupAfterDocumentEntersNestedGitRoot(t *testing.T) {
+	needGit(t)
+	parent := t.TempDir()
+	child := filepath.Join(parent, "src")
+	git(t, parent, "init", "-q")
+	writeFiles(t, parent, map[string]string{
+		"src/README.md": "# Guide\n",
+		"src/lib/a.go":  "package p\nfunc Sibling() {}\n",
+		"src2/keep.go":  "package p\nfunc Keep() {}\n",
+	})
+	git(t, parent, "add", "src/lib/a.go")
+	m := newTestManager(t, "")
+	build(t, m, parent)
+	if _, n, err := m.Lookup(t.Context(), "Guide", nil, []string{parent}); err != nil || n != 1 {
+		t.Fatalf("initial heading count = %d, %v", n, err)
+	}
+
+	// The file notification can arrive before the checkout's directory event.
+	git(t, child, "init", "-q")
+	writeFiles(t, child, map[string]string{"README.md": "\n# Guide\n"})
+	git(t, child, "add", "README.md")
+	build(t, m, child)
+	updateAndWait(t, m, parent, "src/README.md")
+	hits, total, err := m.Lookup(t.Context(), "Guide", []Kind{KindHeading}, []string{parent, child})
+	if err != nil || total != 1 || len(hits) != 1 || hits[0].Root != child || hits[0].Line != 2 {
+		t.Fatalf("nested heading must belong only to the child: %v, %v", hits, err)
+	}
+	if st := m.Status([]string{parent})[0]; st.Total != 0 || !slices.Equal(names(m, parent), []string{"Keep"}) {
+		t.Fatalf("expected only the nested subtree to be dropped: %+v, %v", st, names(m, parent))
+	}
+	// A tracked path can still be returned by the parent's git ls-files.
+	if err := m.Refresh(parent); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, parent)
+	if got := names(m, parent); !slices.Equal(got, []string{"Keep"}) {
+		t.Fatalf("parent reclaimed the nested checkout on refresh: %v", got)
 	}
 }
 

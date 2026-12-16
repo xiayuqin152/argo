@@ -349,7 +349,7 @@ func (x *rootIndex) load() (bool, error) {
 	}
 	x.dir = dir
 	x.files = files
-	x.dirty = false
+	x.dirty, x.promoted = false, false
 	x.publish()
 	x.mu.Lock()
 	if x.state == StateIdle {
@@ -365,11 +365,13 @@ func (x *rootIndex) load() (bool, error) {
 // save writes the index atomically (temp file, fsync, rename) when it has
 // unsaved changes. Encoding and disk sync run outside opMu so incremental
 // file updates never stall behind index persistence.
-func (x *rootIndex) save() error {
+func (x *rootIndex) save(final bool) error {
 	x.saveMu.Lock()
 	defer x.saveMu.Unlock()
 	x.opMu.Lock()
-	if !x.dirty {
+	// A same-tick recheck alone needn't rewrite the cache on open. Fold
+	// it into the next save, or persist it once when releasing this root.
+	if !x.dirty && !(final && x.promoted) {
 		x.opMu.Unlock()
 		return nil
 	}
@@ -379,6 +381,7 @@ func (x *rootIndex) save() error {
 	root, dir := x.root, x.dir
 	x.opMu.Unlock()
 
+	x.recheckRecent(snap)
 	if err := writeAtomicStream(path, func(w io.Writer) error {
 		return writeIndexStream(w, root, dir, snap.files)
 	}); err != nil {
@@ -386,7 +389,7 @@ func (x *rootIndex) save() error {
 	}
 	x.opMu.Lock()
 	if x.dirtyGen == gen {
-		x.dirty = false
+		x.dirty, x.promoted = false, false
 	}
 	x.opMu.Unlock()
 	return nil
