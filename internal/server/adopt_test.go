@@ -292,8 +292,8 @@ func TestAdoptRechecksForeground(t *testing.T) {
 			}
 			read := func(context.Context, ptyd.Info) (takeoverForeground, error) { return fg, nil }
 			var keys []string
-			write := func(_ context.Context, id string, data []byte, user bool, check func() error) error {
-				if id != info.ID || user || !s.isAdopting(id) {
+			write := func(_ context.Context, id string, data []byte, check func() error) (bool, error) {
+				if id != info.ID || !s.isAdopting(id) {
 					t.Errorf("unguarded write to %q: %q", id, data)
 				}
 				hello, ack := "hello", "paste"
@@ -302,11 +302,11 @@ func TestAdoptRechecksForeground(t *testing.T) {
 				}
 				change(hello)
 				if err := check(); err != nil {
-					return markNotSent(err)
+					return false, err
 				}
 				keys = append(keys, string(data))
 				change(ack)
-				return nil
+				return true, nil
 			}
 			w := httptest.NewRecorder()
 			r := httptest.NewRequestWithContext(ctx, "POST", "/api/terminals/term/adopt", nil)

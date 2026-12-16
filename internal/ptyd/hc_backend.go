@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"loom/internal/herdrcore"
+	"loom/internal/hostenv"
 	"loom/internal/paths"
 	"loom/internal/procid"
 )
@@ -719,7 +720,8 @@ func buildHCRunParams(instanceID string, spec sessionStartSpec, gate string) her
 		setup = `{ IFS= read -r _ < "$1"; } 2>/dev/null || true; shift; `
 	}
 	unset := []string{"NO_COLOR"}
-	for _, key := range []string{"SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+	keys := append(hostenv.WorktreeKeys(), "SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR")
+	for _, key := range keys {
 		if _, ok := env[key]; !ok {
 			unset = append(unset, key)
 		}
@@ -1976,10 +1978,12 @@ func (s *hcSession) reattach(ctx context.Context, failedAtt *herdrcore.Attachmen
 		_ = newAtt.Close()
 		return nil, errTerminalIdentityChanged
 	}
-	if newAtt.Result.Terminal.State == "finished" {
-		_ = newAtt.Close()
+	finished := newAtt.Result.Terminal.State == "finished"
+	if finished {
+		// The final DATA may precede the attach reply. Keep it for Read,
+		// but never give a writer the finished channel.
+		_ = newAtt.Detach()
 		s.recordExitCode(exitCodeFromHCTerminal(&newAtt.Result.Terminal))
-		return nil, nil
 	}
 
 	// Stop new delivery before testing the queue. An idle reader wakes
@@ -2001,6 +2005,9 @@ func (s *hcSession) reattach(ctx context.Context, failedAtt *herdrcore.Attachmen
 	s.signalReadRetry()
 	s.attMu.Unlock()
 	s.pauseMu.Unlock()
+	if finished {
+		return nil, nil
+	}
 	return newAtt, nil
 }
 
@@ -2103,9 +2110,15 @@ func (s *hcSession) Read(p []byte) (int, error) {
 		ev, err := att.NextWithManualCredit(s.ctx)
 		if err == nil && ev.Kind == herdrcore.FrameClose {
 			if code, ok := exitCodeFromCloseInfo(ev.Close); ok {
-				s.fetchFinalScreenIfEmpty()
+				// Serialize with the switch: the old observer can confirm the
+				// exit while the new channel still has output to drain.
+				s.reattachMu.Lock()
+				s.eofReached = att == s.currentAttachment()
 				s.recordExitCode(code)
-				s.eofReached = true
+				s.reattachMu.Unlock()
+				if s.eofReached {
+					s.fetchFinalScreenIfEmpty()
+				}
 				continue
 			}
 			// Only the channel closed. Check the terminal before declaring
@@ -2126,7 +2139,7 @@ func (s *hcSession) Read(p []byte) (int, error) {
 				var next *herdrcore.Attachment
 				next, err = s.reattach(s.ctx, att, false)
 				if err == nil {
-					if next == nil {
+					if next == nil && att == s.currentAttachment() {
 						s.fetchFinalScreenIfEmpty()
 						s.eofReached = true
 					}

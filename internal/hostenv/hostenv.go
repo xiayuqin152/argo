@@ -35,6 +35,12 @@ import (
 // WezTerm, …), so an unknown name behaves exactly like the inherited "Orca".
 const Program = "Argo"
 
+// WorktreeKeys belong to the terminal's selected directory. Keep explicit
+// assignments for its children, but never copy them from a shared daemon.
+func WorktreeKeys() []string {
+	return []string{"ARGO_PORT", "ARGO_PORT_RANGE", "ARGO_ROOT_PATH", "ARGO_WORKTREE_PATH"}
+}
+
 // hostKeys are host-terminal variables by exact name.
 var hostKeys = []string{
 	// Generic emulator identity (macOS Terminal, iTerm2, VS Code, Ghostty, …).

@@ -357,6 +357,8 @@ func TestBuildServerStartEnvSanitization(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "/bad/claude")
 	t.Setenv("CODEX_HOME", "/bad/codex")
 	t.Setenv("HC_TERMINAL_ID", "t99")
+	t.Setenv("ARGO_PORT_RANGE", "30000-30009")
+	t.Setenv("ARGO_ROOT_PATH", "/other")
 
 	sock := filepath.Join(t.TempDir(), "owned.sock")
 	ownedEnv, err := buildServerStartEnv(sock, true)
@@ -393,6 +395,9 @@ func TestBuildServerStartEnvSanitization(t *testing.T) {
 		t.Fatalf("buildServerStartEnv(owned=false): %v", err)
 	}
 	for _, kv := range sharedEnv {
+		if strings.HasPrefix(kv, "ARGO_PORT_RANGE=") || strings.HasPrefix(kv, "ARGO_ROOT_PATH=") {
+			t.Errorf("shared core inherited launch worktree: %s", kv)
+		}
 		if strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") {
 			t.Fatalf("Argo LocalRuntime XDG_RUNTIME_DIR leaked into shared herdr-core env: %s", kv)
 		}

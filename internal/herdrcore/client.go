@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -828,7 +829,7 @@ func shouldStripForServerStart(key, val string, owned bool) bool {
 		upper == "LOOM_TERMINAL_ID" || upper == "LOOM_CONTEXT" || upper == "LOOM_USER_ZDOTDIR" {
 		return true
 	}
-	if hostenv.Inherited(key, val) {
+	if hostenv.Inherited(key, val) || slices.Contains(hostenv.WorktreeKeys(), key) {
 		return true
 	}
 	if upper == "HC_TERMINAL_ID" || upper == "HC_TERMINAL_SOCKET" || upper == "HC_SCOPE" || upper == "ARGO_HC_SOCKET" {

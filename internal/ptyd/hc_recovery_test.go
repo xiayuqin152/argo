@@ -74,6 +74,75 @@ func TestHCWriteReconnectDrainsPreviouslyReceivedData(t *testing.T) {
 	t.Run("observer", func(t *testing.T) { testHCChannelHandoff(t, hcObserve) })
 }
 
+func TestHCSharedExitDuringAttach(t *testing.T) {
+	t.Run("activate", func(t *testing.T) { testHCSharedExitDuringAttach(t, true) })
+	t.Run("reconnect", func(t *testing.T) { testHCSharedExitDuringAttach(t, false) })
+}
+
+func testHCSharedExitDuringAttach(t *testing.T, activate bool) {
+	var opens atomic.Uint32
+	opening, reply := make(chan struct{}), make(chan struct{})
+	peer := hcRPCScript{
+		"terminal.get": func(json.RawMessage) any {
+			if opens.Load() > 1 {
+				return &herdrcore.Error{Kind: "not_found", Message: "terminal already gone"}
+			}
+			return liveTestHC()
+		},
+		"terminal.attach": func(json.RawMessage) any {
+			ch := opens.Add(1)
+			term := liveTestHC()
+			if ch == 2 {
+				close(opening)
+				select {
+				case <-reply:
+				case <-t.Context().Done():
+					return nil
+				}
+				if !activate {
+					code := 7
+					term.State, term.PID, term.ExitCode = "finished", nil, &code
+				}
+			}
+			return herdrcore.AttachResult{Channel: ch, Terminal: term}
+		},
+	}.peer(t)
+	s, term, conn := attachTestHCMode(t, peer, hcObserve)
+	sendTestHC(t, conn, 1, herdrcore.FrameData, "old")
+	var delivery chan Response
+	if activate {
+		delivery = make(chan Response, 1)
+		srv := &Server{terms: map[string]*terminal{"hc-t1": term}}
+		go func() { delivery <- srv.request(deliveryRequest("hc-t1", []byte("/exit"))) }()
+	} else {
+		sendTestHC(t, conn, 1, herdrcore.FrameClose, `{}`)
+	}
+	done := make(chan string, 1)
+	go func() {
+		data, err := io.ReadAll(s)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- string(data)
+	}()
+	awaitHC(t, opening, "replacement attach")
+	// DATA precedes the reply. On reconnect the finished reply is
+	// the last message: there is no separate CLOSE for the new channel.
+	sendTestHC(t, conn, 2, herdrcore.FrameData, "tail")
+	if activate {
+		sendTestHC(t, conn, 1, herdrcore.FrameClose, `{"exit_code":7}`)
+		sendTestHC(t, conn, 2, herdrcore.FrameClose, `{}`)
+	}
+	close(reply)
+	if activate && awaitHC(t, delivery, "exit command").OK {
+		t.Error("takeover reported success after the channel closed")
+	}
+	awaitHC(t, s.exitDone, "exit status")
+	if data, code := awaitHC(t, done, "output"), s.Wait(); data != "oldtail" || code != 7 {
+		t.Fatalf("output across concurrent exit = %q, exit = %d", data, code)
+	}
+}
+
 func TestHCSharedDelivery(t *testing.T) {
 	t.Parallel()
 	for _, automatic := range []bool{true, false} {
@@ -109,12 +178,11 @@ func TestHCSharedDelivery(t *testing.T) {
 		}
 		user := false
 		req := Request{Op: "input", ID: "hc-t1", User: &user, Data: []byte("continue")}
-		if s.request(req).OK || opens.Load() != 1 {
-			t.Fatal("a terminal reply activated the viewer")
+		if resp, err := exchangePipeRequest(t, s, req); err == nil || resp.Error != herdrcore.ErrReadOnly.Error() || opens.Load() != 1 {
+			t.Fatalf("terminal reply on observer: %v, opens=%d", err, opens.Load())
 		}
-		req.Delivery = true
-		if resp := s.request(req); !resp.OK {
-			t.Fatalf("automatic continuation failed: %s", resp.Error)
+		if _, err := exchangePipeRequest(t, s, deliveryRequest(req.ID, req.Data)); err != nil {
+			t.Fatalf("automatic continuation failed: %v", err)
 		}
 		waitForMockHCWrites(t, sess)
 		if opens.Load() != 2 || writes.Load() != 1 || term.userInput.Load() || !term.inputAt.IsZero() {

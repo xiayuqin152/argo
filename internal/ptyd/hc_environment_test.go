@@ -41,7 +41,8 @@ func runHCChild(t *testing.T, core []string, params herdrcore.RunParams) string 
 func TestHCSharedChildEnvironment(t *testing.T) {
 	persona, home, work := t.TempDir(), t.TempDir(), t.TempDir()
 	core := []string{"SHELL=/persona/sh", "HOME=" + persona, "PATH=" + persona,
-		"PWD=" + persona, "CODEX_HOME=" + persona + "/codex", "CLAUDE_CONFIG_DIR=" + persona + "/claude", "TERM=dumb", "NO_COLOR=1", "HC_TERMINAL_ID=t42"}
+		"PWD=" + persona, "CODEX_HOME=" + persona + "/codex", "CLAUDE_CONFIG_DIR=" + persona + "/claude", "TERM=dumb", "NO_COLOR=1", "HC_TERMINAL_ID=t42",
+		"ARGO_PORT=30000", "ARGO_PORT_RANGE=30000-30009", "ARGO_ROOT_PATH=" + persona, "ARGO_WORKTREE_PATH=" + persona + "/tree"}
 	server := &Server{baseEnv: []string{"PWD=" + home, "TERM_PROGRAM=Argo"}}
 	gate := filepath.Join(home, "start gate")
 	if err := os.WriteFile(gate, []byte("\n"), 0600); err != nil {
@@ -66,6 +67,7 @@ func TestHCSharedChildEnvironment(t *testing.T) {
 		extra []string
 	}{
 		{"different", []string{"SHELL=/bin/sh", "HOME=" + home, "PATH=" + home, "CODEX_HOME=" + home + "/codex", "CLAUDE_CONFIG_DIR=" + home + "/claude", "TERM=vt100"}},
+		{"worktree", []string{"ARGO_PORT=31000", "ARGO_PORT_RANGE=31000-31009", "ARGO_ROOT_PATH=" + home, "ARGO_WORKTREE_PATH=" + work}},
 		{"partial", []string{"HOME=" + home, "PATH=" + home}},
 		{"unset", nil},
 		{"empty", []string{"SHELL=", "HOME=", "PATH=", "CODEX_HOME=", "CLAUDE_CONFIG_DIR=", "TERM="}},
@@ -77,7 +79,8 @@ func TestHCSharedChildEnvironment(t *testing.T) {
 					CWD: work, Command: []string{"/usr/bin/env"}, Env: env,
 				}, f)
 				out := strings.Split(runHCChild(t, core, params), "\n")
-				for _, key := range []string{"SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "NO_COLOR"} {
+				for _, key := range []string{"SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "NO_COLOR",
+					"ARGO_PORT", "ARGO_PORT_RANGE", "ARGO_ROOT_PATH", "ARGO_WORKTREE_PATH"} {
 					if got, want := entry(out, key), entry(tc.extra, key); got != want {
 						t.Errorf("%s: got %q, want %q", key, got, want)
 					}
@@ -111,6 +114,8 @@ func TestHCSharedLocalCLI(t *testing.T) {
 	checkPersona()
 	t.Setenv("HOME", home)
 	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("ARGO_WORKTREE_PATH", persona)
+	t.Setenv("ARGO_PORT", "30000")
 	physical, err := filepath.EvalSymlinks(work)
 	if err != nil {
 		t.Fatal(err)
@@ -124,6 +129,9 @@ func TestHCSharedLocalCLI(t *testing.T) {
 				}
 			}
 			env := NewServer().terminalEnvironment("argo-id", "ctx", nil)
+			if lookupEnv(env, "ARGO_WORKTREE_PATH") != "" || lookupEnv(env, "ARGO_PORT") != "" {
+				t.Fatal("new terminal inherited ptyd's launch worktree")
+			}
 			prog, ok := resolveExecInEnv("local-tool", work, env)
 			if !ok {
 				t.Fatal("local-tool missing from Argo PATH")

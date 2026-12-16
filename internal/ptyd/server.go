@@ -83,6 +83,9 @@ func NewServer() *Server {
 	kept := env[:0]
 	for _, e := range env {
 		key, _, _ := strings.Cut(e, "=")
+		if slices.Contains(hostenv.WorktreeKeys(), key) {
+			continue
+		}
 		switch key {
 		case "TERM", "COLORTERM", "NO_COLOR", "LOOM_TERMINAL_ID", "LOOM_CONTEXT", "LOOM_USER_ZDOTDIR":
 		default:
