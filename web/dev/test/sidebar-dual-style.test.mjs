@@ -1023,13 +1023,11 @@ test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignmen
   assert.equal(wsCardPadL, 4);
   const cardOrigin = sbTreePadL + wsCardPadL; // 12px from #sidebar left edge
 
-  // Level 0 Project: .project-ico and hover .tw align pixel-for-pixel at 15px (8 + 1 border + 6 pad).
+  // The project name anchors the hierarchy. Its disclosure shares the trailing action area.
   const projPadL = evalCalc(fourthOrLeft(prop(projectRow, 'padding')), { '--lvl': 0 });
-  const projTwL = evalCalc(prop(projectTw, 'left'), { '--lvl': 0 });
-  const projIconAbs = sbTreePadL + 1 + projPadL;
-  const projTwAbs = sbTreePadL + 1 + projTwL;
-  assert.equal(projIconAbs, 15);
-  assert.equal(projTwAbs, projIconAbs, 'Project hover chevron aligns pixel-for-pixel with folder icon');
+  const projNameAbs = sbTreePadL + 1 + projPadL;
+  assert.equal(projNameAbs, 15);
+  assert.equal(prop(projectTw, 'right'), '32px');
 
   const agentPadL = evalCalc(fourthOrLeft(prop(agentRow, 'padding')), {});
   const sshPadL = evalCalc(fourthOrLeft(prop(sshDropsRow, 'padding')), {});
@@ -1067,7 +1065,7 @@ test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignmen
     assert.equal(agentCheckAbs, wsMetaAbs, `D=${depth} .agent-row .st.sm shares exact vertical rail with .ws-meta`);
     assert.equal(sshBoxAbs, agentBoxAbs, `D=${depth} .ssh-drops-row aligns with .agent-row`);
     assert.equal(sublistRailAbs, agentCheckAbs + 5, `D=${depth} .agent-sublist rail centered on 10px .agent-row .st.sm`);
-    assert.ok(projIconAbs < wsCheckAbs && wsCheckAbs < agentCheckAbs && agentCheckAbs < sublistRailAbs, `D=${depth} strictly monotonic visual tree`);
+    assert.ok(projNameAbs < wsCheckAbs && wsCheckAbs < agentCheckAbs && agentCheckAbs < sublistRailAbs, `D=${depth} strictly monotonic visual tree`);
   }
   // Level 2 child workspace check shares the exact vertical rail of Level 1 .ws-meta & .agent-row .st.sm (43px).
   assert.equal(cardOrigin + evalCalc(fourthOrLeft(prop(wsRow, 'padding')), { '--lvl': 2 }), cardOrigin + evalCalc(fourthOrLeft(prop(wsMeta, 'margin')), { '--lineage-depth': 0 }));

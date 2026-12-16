@@ -384,7 +384,30 @@ function fillMenuItem(node, it) {
   return true;
 }
 
+function menuChoices({ label, options, value, onSelect }) {
+  const group = h('div.menu-choices', { role: 'group', 'aria-label': label }, h('span', label));
+  const buttons = options.map(([key, text, title]) => {
+    const button = h('button', { type: 'button', role: 'menuitemradio', tabindex: '-1', title,
+      'aria-checked': String(key === value), 'aria-label': label + ' ' + text, onclick: () => {
+        if (button.getAttribute('aria-checked') === 'true') return;
+        for (const other of buttons) other.setAttribute('aria-checked', String(other === button));
+        onSelect(key);
+      } }, text);
+    return button;
+  });
+  group.append(...buttons);
+  group.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const direction = e.key === 'ArrowLeft' ? -1 : 1;
+    buttons[(buttons.indexOf(e.target) + direction + buttons.length) % buttons.length].focus();
+  });
+  return group;
+}
+
 function makeMenuItem(it) {
+  if (it.options) return menuChoices(it);
   if (it === '-') return h('hr', { role: 'separator' });
   if (it.header) { const n = h('div'); fillMenuItem(n, it); return n; }
   const b = h('button', { type: 'button', tabindex: '-1' });
@@ -468,9 +491,10 @@ export function contextMenu(x, y, items, { wide = false, anchor = null, label = 
   el.addEventListener('mousedown', (e) => {
     if (!e.target?.closest?.('[role^="menuitem"]:not([aria-disabled])')) e.preventDefault();
   });
-  const firstItem = enabledButtons()[Math.min(focusIndex, enabledButtons().length - 1)];
+  const enabled = enabledButtons();
+  const firstItem = enabled[Math.min(focusIndex, enabled.length - 1)];
   // A text-only menu (status-bar details) takes the focus itself, so Esc closes it and returns the keyboard.
-  if (firstItem) firstItem.focus();
+  if (firstItem) (firstItem.closest?.('.menu-choices')?.querySelector('[aria-checked="true"]') || firstItem).focus();
   else el.focus();
   const onMenuKeyDown = (e) => {
     if (menuEl !== el || !el.isConnected || e.isComposing) return;

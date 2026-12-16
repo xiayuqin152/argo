@@ -128,7 +128,7 @@ try {
     const before = document.activeElement === t;
     // A redraw that changed nothing keeps the node (e2e-hover-stability); the
     // path under test is the one that replaces it, as a real change does.
-    t.setAttribute('data-stale', '1');
+    t.setAttribute('aria-selected', t.getAttribute('aria-selected') === 'true' ? 'false' : 'true');
     __loom.term.refreshTabs();
     const again = document.querySelector('.tab[data-tab=' + JSON.stringify(id) + ']');
     return { id, before, replaced: again !== t, after: document.activeElement?.dataset?.tab || '' };

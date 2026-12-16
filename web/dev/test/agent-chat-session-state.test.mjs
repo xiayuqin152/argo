@@ -769,7 +769,7 @@ test('a completed old-run reply does not suppress an identical question after a 
 });
 
 const navigationSource = fs.readFileSync(new URL('../../js/agent-chat-navigation.js', import.meta.url), 'utf8')
-  .replace(/^import .*;\n/gm, '').replace('export class ChatNavigation', 'class ChatNavigation');
+  .replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
 function navigationFixture() {
   const f = fixture(), { c, context } = f;
   const document = context.document;

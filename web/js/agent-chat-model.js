@@ -807,7 +807,7 @@ const isRunningSubagent = (m) => !m?.task
 
 // Summarize background activity (background shell commands, plus running
 // workflows and active non-task subagents when the main turn is not working).
-export function backgroundActivitySummary(card) {
+export function backgroundActivitySummary(card, inlineMembers = false) {
   if (!card || typeof card !== 'object') return null;
   if (card.state === 'exited' || card.state === 'closed' || card.state === 'dead'
     || card.exited === true || card.released === true || card.alive === false
@@ -822,7 +822,7 @@ export function backgroundActivitySummary(card) {
   const mainWorking = card.state === 'working';
   const wfs = !mainWorking ? runningWorkflows(card.workflows) : [];
   const hasWorkflow = wfs.length > 0;
-  const activeMemberList = !mainWorking && Array.isArray(card.members)
+  const activeMemberList = !inlineMembers && !mainWorking && Array.isArray(card.members)
     ? card.members.filter(isRunningSubagent)
     : [];
   const activeMembers = activeMemberList.length;

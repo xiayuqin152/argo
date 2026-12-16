@@ -17,7 +17,7 @@ const domSource = between(util, 'export function h(', '// put(').replace('export
 const chatMethods = between(chatSource, '  sessionContext()', '  resetSessionActions()')
   + between(chatSource, '  holdControlFocus(', '  cancelRead()')
   + between(chatSource, '  canRender()', '  schedulePoll()');
-const navigationSource = read('agent-chat-navigation').replace(/^import .*;\n/gm, '').replace('export class', 'class');
+const navigationSource = read('agent-chat-navigation').replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
 const flush = () => new Promise(setImmediate);
 const page = (identity, items = [], start = 0, end = 100, newer = false) => ({ identity, items, start, end, newer });
 const message = (id, offset = 0) => ({ id, offset, text: id, role: 'user', type: 'message' });

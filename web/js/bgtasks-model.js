@@ -4,7 +4,7 @@
 import { stateLabel, stateEnded, baseLine } from './team-model.js';
 import { uiStatus, sinceOf } from './agentstate.js';
 import { autonomyLabel } from './autonomy.js';
-import { memberTasks } from './agent-members-model.js';
+import { memberTasks, nativeMembers } from './agent-members-model.js';
 
 // Ended tasks stay listed this long; running and queued ones always do.
 export const RECENT_MS = 24 * 3600 * 1000;
@@ -18,8 +18,7 @@ const OUTCOME = {
 // The task poll covers the current workspace, including CLI-only tasks. The
 // agent feed is immediate and includes work done in a different checkout.
 // Keep ended rows while merging so a stale poll cannot revive a finished run.
-export function sidebarTasks(tasks, items, { filter = 'all', needle = '', now = Date.now() } = {}) {
-  const owners = new Set();
+export function taskHeads(tasks, members) {
   const heads = new Map();
   const add = (t) => {
     const key = t.taskID || t.id;
@@ -32,11 +31,29 @@ export function sidebarTasks(tasks, items, { filter = 'all', needle = '', now = 
     heads.set(key, t);
   };
   for (const t of tasks) add(t);
+  for (const t of members) add(t);
+  return heads;
+}
+
+// The server trims old executions, not people. An untrimmed roster can
+// still contain several rounds belonging to the same task.
+export function teamSize(agent) {
+  if (agent.memberRetention) return agent.memberRetention.total;
+  if (!agent.members?.length) return 0;
+  const native = nativeMembers(agent).length;
+  if (native === agent.members.length) return native;
+  return native + taskHeads([], memberTasks(agent)).size;
+}
+
+export function sidebarTasks(tasks, items, { filter = 'all', needle = '', now = Date.now() } = {}) {
+  const owners = new Set();
+  const fromMembers = [];
   for (const item of items) {
     if (!item.run) continue;
     owners.add(item.run);
-    for (const t of memberTasks(item.agent)) add(t);
+    for (const t of memberTasks(item.agent)) fromMembers.push(t);
   }
+  const heads = taskHeads(tasks, fromMembers);
   const byOwner = new Map();
   for (const t of heads.values()) {
     const attention = needsLead(t);

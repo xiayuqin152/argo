@@ -32,6 +32,7 @@ import { earlyEnd, endReason } from './end-reason-model.js';
 import { api, apiFor, LiveSocket, ApiError, REQUEST_TIMEOUT_MS, terminalIoPath } from './api.js';
 import { activeHostID, clientFor, HostScopedMap, HostScopedSet, resourceKey, sameHostID } from './host-client.js';
 import { activeSlot, storageSlot } from './host-storage.js';
+import { CHAT_WIDTHS, CHAT_SIZES } from './appearance-model.js';
 import { app, saveUi, saveUiNow, ctxUi, saveSettings, focusRef, stillFocused, hostFocused } from './state.js';
 import { deferRender } from './press.js';
 import { webSearchHint } from './websearch-model.js';
@@ -80,6 +81,8 @@ import { TermPool, termPoolMax, pressureBudget, webglPressureBudget } from './te
 import { nextBackground } from './termconnect-model.js';
 import { uiStatus, attention, isUnread, stateLabel } from './agentstate.js';
 import { markAgentSeen, markTerminalSeen } from './agent-seen.js';
+import { teamSize } from './bgtasks-model.js';
+import { formatCompactTokens } from './team-timeline-model.js';
 import { usageHead, usageMetrics, usageTooltip, consumptionRows, cacheChip, cacheExpiryNote } from './usage.js';
 import { handedText } from './fork-model.js';
 import { linkUnknown, linkExhausted, linkDetail, newAttemptID } from './link.js';
@@ -748,8 +751,9 @@ function openPaneMenu(pane, anchor) {
   const leader = a?.leader === true;
   const items = [interruptItem(a), restartItem(a)].filter(Boolean);
   if (app.settings.workspaceMode === 'session' && pane.chat?.active) {
-    const nav = pane.chat.navigation;
-    items.push({ label: nav.wide ? '恢复阅读宽度' : '铺满窗格', icon: nav.wide ? 'restore' : 'maximize', onClick: () => nav.toggleWide() });
+    const choices = (key, label, options) => ({ label, options, value: app.settings[key],
+      onSelect: value => { app.settings[key] = value; saveSettings(); } });
+    items.unshift(choices('chatWidth', '行宽', CHAT_WIDTHS), choices('chatTextSize', '字号', CHAT_SIZES), '-');
     const run = pane.agent?.run;
     if (run) items.push({ label: '分叉会话…', icon: 'branch', onClick: () => bus.emit('fork-open', { run }) });
   }
@@ -837,9 +841,10 @@ class TerminalPane {
     this.stopChip = h('span.pane-interrupted', { hidden: true, role: 'status' }); // 「已打断 · 撤回…」 (interrupt.js)
     this.usageFull = h('span.usage-full');
     this.usageMini = h('span.usage-mini');
+    this.usageContext = h('span.usage-context');
     this.usageMeter = ctxMeter();
     this.usageEl = h('button.pane-usage', { type: 'button', hidden: true, title: '用量详情', 'aria-label': '用量详情', 'aria-haspopup': 'dialog', 'aria-expanded': 'false',
-      onclick: (e) => toggleUsagePopover(this, e.currentTarget) }, this.usageFull, this.usageMini, this.usageMeter);
+      onclick: (e) => toggleUsagePopover(this, e.currentTarget) }, this.usageFull, this.usageMini, this.usageContext, this.usageMeter);
     // FT29-03: the agent's last test/build/lint command; a click scrolls to
     // its line in this terminal, like the user-message rail.
     this.checkEl = h('button.pane-check', { type: 'button', hidden: true, 'aria-label': '最近一次测试或构建', onclick: () => this.jumpToCheck() });
@@ -1944,6 +1949,18 @@ class TerminalPane {
       this.rail.syncSource?.();
     }
   }
+  // Keep the live usage popover and path on a single pair of controls.
+  // The session footer owns them only while it is visible.
+  placeChatDetails(chat) {
+    if (chat) {
+      this.dirEl.hidden = false;
+      chat.metaPath.append(this.dirEl);
+      chat.metaStats.before(this.usageEl);
+    } else if (this.dirEl.parentNode !== this.head) {
+      this.gitOpEl.before(this.dirEl);
+      this.checkEl.before(this.usageEl);
+    }
+  }
   label() {
     const a = this.agent && this.card();
     // A managed Agent is named by the Agent (rename goes to /api/agents), so
@@ -1985,6 +2002,7 @@ class TerminalPane {
     if (this._paneLogoKey !== logoKey) {
       this._paneLogoKey = logoKey;
       patchChildren(this.logoEl, [stamp(um ? cliLogo(um.name || um.engine, um.engine) : this.logo())]);
+      if (this.chat) this.chat.modelLogo.replaceChildren(cliLogo(um?.name || this.agent?.profile || chatEngine, chatEngine));
     }
     // herdr: the pane header names the program (agent CLI or shell); the tab carries the title
     setText(this.nameEl, this.agent ? cliLabel(this.agent.profile) : um ? cliLabel(um.name || um.engine) : basename(this.info.command?.[0] || 'shell'));
@@ -2232,7 +2250,8 @@ class TerminalPane {
     // fields that are still unknown are omitted, not dashed (OR-020).
     const head = usageHead(usage);
     const showUsage = !!usage && head.known;
-    const model = usageMetrics(usage).model;
+    const metrics = usageMetrics(usage);
+    const model = metrics.model;
     const modelHidden = !model;
     if (this.modelEl.hidden !== modelHidden) this.modelEl.hidden = modelHidden;
     setText(this.modelEl, model || '');
@@ -2261,9 +2280,14 @@ class TerminalPane {
     if (this.membersBtn.hidden !== membersHidden) this.membersBtn.hidden = membersHidden;
     if (!this.membersBtn.hidden && !this._membersBtnInit) {
       this._membersBtnInit = true;
-      patchChildren(this.membersBtn, [stamp(icon('agents')), stamp(h('span', '团队'))]);
+      this.memberCount = h('span.pane-member-count');
+      patchChildren(this.membersBtn, [stamp(icon('agents')), stamp(h('span', '团队')), stamp(this.memberCount)]);
       this.membersBtn.title = '打开团队';
       this.membersBtn.setAttribute('aria-label', '打开团队');
+    }
+    if (!membersHidden) {
+      const total = teamSize(a);
+      setText(this.memberCount, total ? String(total) : '');
     }
     interruptChip(this.stopChip, this.agent?.run);
     if (!showUsage) {
@@ -2271,6 +2295,8 @@ class TerminalPane {
       return;
     }
     setText(this.usageFull, head.text);
+    const capacity = metrics.window ? '/' + formatCompactTokens(usage.window) : '';
+    setText(this.usageContext, metrics.context ? `${head.percent === null ? '' : '· '}${formatCompactTokens(usage.context)}${capacity}` : '');
     setText(this.usageMini, head.percent === null ? '用量' : `${head.percent}%`);
     paintCtxMeter(this.usageMeter, head.percent, head.level);
     const detail = usageTooltip(usage);
@@ -2278,10 +2304,6 @@ class TerminalPane {
     const usageAria = '用量详情：' + (chip ? chip.text + '；' : '') + detail.replace(/\n/g, '；');
     if (this.usageEl.getAttribute?.('aria-label') !== usageAria) this.usageEl.setAttribute('aria-label', usageAria);
     this.usageEl.classList.toggle('warn', head.warn);
-    if (!on) {
-      if (usagePop && usagePane === this) fillUsagePopover(this);
-      return;
-    }
     if (usagePop && usagePane === this) fillUsagePopover(this);
   }
   renderCheck(last, now = Date.now()) {
@@ -4474,7 +4496,7 @@ function openTerminalMenu(pane, x, y) {
 function sessionTitleLayout(tabbar) {
   let pane, view;
   const join = tabbar.querySelector('.tile-join');
-  const notice = ':scope > :is(.pane-agent-state,.pane-tag,.pane-remote,.pane-link-state,.pane-interrupted,.pane-git-op,.pane-members,.pane-perm,.pane-check):not([hidden])';
+  const notice = ':scope > :is(.pane-agent-state,.pane-tag,.pane-remote,.pane-link-state,.pane-interrupted,.pane-git-op,.pane-perm,.pane-check):not([hidden])';
   const paint = () => {
     const merge = pane && !view.hidden && view.classList.contains('single') && join.hidden
       && pane.el.classList.contains('chat-active') && !pane.head.querySelector(notice);
@@ -4514,6 +4536,7 @@ export function initTerminals(area) {
         chat.clearPreference();
         const active = mode === 'session';
         if (chat.active !== active) chat.setActive(active, pane.el.contains(document.activeElement));
+        else if (active) pane.placeChatDetails(chat.meta);
       }
       if (chat.active) chat.updateDeliveryControls(chat.currentCard());
     }
@@ -4549,21 +4572,27 @@ export function initTerminals(area) {
     onclick: (e) => openAddMenu(e.currentTarget, { any: e.altKey }) }, icon('plus'));
   moreBtn = h('button.tab-more', { type: 'button', hidden: true, title: '更多标签', 'aria-label': '更多标签', 'aria-haspopup': 'menu', onclick: (e) => openMoreTabs(e.currentTarget) }, icon('chevronDown'));
   const tabbar = h('div.tabbar', tabsEl, moreBtn, addBtn, tileJoinButton(), h('div.fill'),
-    h('div.session-tools',
-      h('button', { type: 'button', title: '显示或隐藏工作区文件', onclick: () => bus.emit('run', 'workspaceFiles') }, icon('files'), '文件'),
-      h('button', { type: 'button', title: '新建浏览器窗格', onclick: () => bus.emit('run', 'newBrowser') }, icon('link'), '浏览器')),
     h('div.tools',
-      h('button.icon-btn', { type: 'button', title: '窗格布局', 'aria-label': '窗格布局', 'aria-haspopup': 'menu', onclick: (e) => {
-        const r = e.currentTarget.getBoundingClientRect();
+      h('button.icon-btn.workspace-tools', { type: 'button', title: '工作区工具与窗格布局', 'aria-label': '工作区工具与窗格布局', 'aria-haspopup': 'menu', onclick: (e) => {
+        const anchor = e.currentTarget;
+        const r = anchor.getBoundingClientRect();
+        const tools = app.settings.workspaceMode === 'session' ? [
+          { label: '工作区文件', icon: 'files', key: shortcutOf('workspaceFiles'), onClick: () => bus.emit('run', 'workspaceFiles') },
+          { label: '新建浏览器窗格', icon: 'link', key: shortcutOf('newBrowser'), onClick: () => bus.emit('run', 'newBrowser') },
+          { label: '新建终端或 Agent…', icon: 'plus', key: shortcutOf('newTerminal'), onClick: () => openAddMenu(anchor) },
+          !codeBtn.hidden && { label: codeBtn.getAttribute('aria-pressed') === 'true' ? '隐藏编辑器' : '显示编辑器', icon: 'sidebarRight', key: shortcutOf('toggleCode'), onClick: () => bus.emit('toggle-code') },
+          '-',
+        ] : [];
         contextMenu(r.left, r.bottom, [
+          ...tools,
           { label: '向右拆分', icon: 'splitH', key: shortcutOf('splitTerminal'), onClick: () => splitFocused('h') },
           { label: '向下拆分', icon: 'splitV', key: shortcutOf('splitTerminalDown'), onClick: () => splitFocused('v') },
           { label: '均分窗格', icon: 'layout', onClick: () => { const tab = T()?.tabs.find((t) => t.id === T().active); if (tab) equalizeTab(tab); } },
           zoomItem(layoutFocus()),
           ...(activeTab() ? [...unsplitItems(activeTab(), layoutFocus()), '-', { label: '关闭窗格', icon: 'x', key: shortcutOf('closeTab'), danger: true, onClick: () => closeFocused() }] : []),
-        ]);
+        ], { anchor, label: '工作区工具与窗格布局' });
       } }, icon('layout')),
-      codeBtn = h('button.icon-btn', { type: 'button', hidden: !hasCap(CAP.editor), title: `显示/隐藏编辑器 (${shortcutOf('toggleCode')})`, 'aria-label': 'VS Code', 'aria-pressed': 'true', onclick: () => bus.emit('toggle-code') }, icon('sidebarRight'))));
+      codeBtn = h('button.icon-btn.editor-toggle', { type: 'button', hidden: !hasCap(CAP.editor), title: `显示/隐藏编辑器 (${shortcutOf('toggleCode')})`, 'aria-label': 'VS Code', 'aria-pressed': 'true', onclick: () => bus.emit('toggle-code') }, icon('sidebarRight'))));
   bus.on('code-visibility', (shown) => codeBtn.setAttribute('aria-pressed', String(!!shown)));
   bus.on('caps', () => { codeBtn.hidden = !hasCap(CAP.editor); });
   tabsEl.addEventListener('keydown', (e) => {
@@ -5648,7 +5677,7 @@ function dedupeHeads(tab) {
       badge: !!x.head?.querySelector('.bw-busy, .mc-busy'),
     });
     x.nameEl.hidden = state.hideName;
-    x.dirEl.hidden = state.hideDir;
+    x.dirEl.hidden = state.hideDir && x.dirEl.parentNode === x.head;
     if (x.el.classList.contains('headless') !== state.headless && x.linkCurrent) relink = true;
     x.el.classList.toggle('headless', state.headless);
     prevDir = x.dirEl.textContent;
@@ -7987,7 +8016,10 @@ function sameCheckoutNote(users) {
 // contexts list their repos first (last used checked); Option/Alt+click lists
 // every root of the workspace.
 // cwd (FT12-03): launch in that directory of the current context; no repository choice.
-export async function openAddMenu(anchor = addBtn, { any = false, agentsOnly = false, cwd = null, leader: startLeader = false } = {}) {
+function addMenuAnchor() {
+  return addBtn.getClientRects().length ? addBtn : root.querySelector('.workspace-tools');
+}
+export async function openAddMenu(anchor = addMenuAnchor(), { any = false, agentsOnly = false, cwd = null, leader: startLeader = false } = {}) {
   const hostApi = apiFor(activeHostID());
   const ctx = cur();
   if (!ctx) return false;

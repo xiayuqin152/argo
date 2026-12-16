@@ -15,6 +15,7 @@ import { workspaceListFailure } from './workspace-failure-model.js';
 import { authFailed, forgetAuthFailure } from './host-auth.js';
 import { startupTarget } from './hosts-model.js';
 import { LAYOUT_LAST_WS, storageSlot } from './host-storage.js';
+import { applyReadingSettings } from './agent-chat-navigation.js';
 import { app, loadUi, saveUi, saveUiNow, saveSettings, ensureEditorTabs, rememberWorkspace, retryLayoutOwnership, focusRef, stillFocused, stampHost, hostFocused, refreshProjectViews, markProjectViewsStale, projectViewsSettled, removingRoot, layoutSavedBeforeOpen } from './state.js';
 import { loadTerminalList, classifyListError, MAX_AUTO_FAILURES } from './workspace-load.js';
 import { register, installKeys, run as runCommand, runShortcut, keyLabel, shortcutOf } from './commands.js';
@@ -156,6 +157,7 @@ const titlebar = h('div#titlebar', { 'aria-hidden': 'true' });
 setToastWhere(() => (app.ws ? titlebar.textContent : ''));
 // Keep the terminal workspace intact when switching perspectives. Panels
 // opened explicitly continue to follow the user's saved choice.
+applyReadingSettings(app.settings);
 document.documentElement.dataset.workspaceMode = app.settings.workspaceMode;
 const sideEl = h('aside#sidebar', { 'aria-label': '工作区与上下文' });
 const sashLeft = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': '调整侧栏宽度（双击复位）',
@@ -1123,8 +1125,10 @@ bus.on('restore-done', async () => {
 });
 bus.on('settings', (s) => {
   term.setFontSize(s.termFont);
+  applyReadingSettings(s);
   if (document.documentElement.dataset.workspaceMode !== s.workspaceMode) {
     document.documentElement.dataset.workspaceMode = s.workspaceMode;
+    sidebar.renderSoon();
     bus.emit('right-panel', files.rightPanel());
   }
 });

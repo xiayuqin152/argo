@@ -251,10 +251,10 @@ test('Item 2: composer drops redundant footer rail, "/" button, and enter-mode t
   assert.equal(f.chat.composer.querySelector('.chat-enter-mode'), null);
   assert.match(f.chat.attachBtn.getAttribute('title') || f.chat.attachBtn.title || '', /粘贴图片.*拖入文件/);
   const actionKids = [...f.chat.composer.querySelector('.chat-compose-actions').children];
-  assert.deepEqual(actionKids, [
-    f.chat.attachBtn, f.chat.modelBtn,
-    f.chat.keyboardHint, f.chat.interruptSendBtn, f.chat.interjectBtn, f.chat.sendBtn,
-  ]);
+  assert.deepEqual(actionKids.slice(0, 2), [f.chat.extraBtn, f.chat.attachBtn]);
+  assert.ok(actionKids.includes(f.chat.modelBtn));
+  assert.deepEqual(actionKids.slice(-2), [f.chat.stopAction, f.chat.sendBtn]);
+  assert.equal(f.chat.stopAction.hidden, true);
 
   // Typing /usage still opens inline usage card cleanly.
   f.chat.input.value = '/usage';

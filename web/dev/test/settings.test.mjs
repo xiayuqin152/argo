@@ -295,10 +295,10 @@ test('closed settings skips host-settings renders, lazily decorates on settingCo
     // Reopen and verify single-row decorateRow invalidates cmdCache so 已改 keyword appears.
     settings.openSettings('terminal');
     await settle();
-    const fontBefore = settings.settingCommands().find((c) => c.title.includes('字号'));
+    const fontBefore = settings.settingCommands().find((c) => c.title.includes('终端字号'));
     assert.ok(fontBefore && !fontBefore.keywords.includes('已改'));
     number(host, 'termFont', 18);
-    const fontAfter = settings.settingCommands().find((c) => c.title.includes('字号'));
+    const fontAfter = settings.settingCommands().find((c) => c.title.includes('终端字号'));
     assert.ok(fontAfter.keywords.includes('已改'), 'decorateRow invalidates cmdCache so 已改 keyword is immediately visible');
     number(host, 'termFont', 14);
 

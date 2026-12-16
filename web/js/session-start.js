@@ -14,22 +14,24 @@ const drafts = new Map();
 export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, done, configure }) {
   const key = JSON.stringify([hostID, wsID, ctx, cwd]);
   const draft = drafts.get(key) || { images: [] };
-  const text = h('textarea.start-input', { rows: 3, placeholder: '描述任务、提问，或粘贴一段报错…', 'aria-label': '新会话内容', spellcheck: 'false' });
+  const text = h('textarea.start-input', { rows: 1, placeholder: '描述任务、提问，或粘贴一段报错…', 'aria-label': '新会话内容', spellcheck: 'false' });
   text.value = draft.text || '';
   const cli = h('select.start-cli', { 'aria-label': '启动 CLI' });
   const level = h('select.start-level', { 'aria-label': '启动权限' },
     AUTONOMY.map((l) => h('option', { value: l.id, title: l.hint }, l.label)));
   level.value = draft.level || 'full';
   const send = h('button.start-submit', { type: 'button', title: `发送并开始会话 (${modKey}Enter)`, 'aria-label': '发送并开始会话', onclick: submit },
-    icon('send'));
+    icon('arrowUp'));
   const error = h('div.start-warning', { role: 'status' });
   const setup = h('button.start-setup', { type: 'button', onclick: configure }, '配置 CLI…');
   const strip = h('div.start-images', { 'aria-label': '首条消息的图片' });
   const picker = h('input', { type: 'file', hidden: true, multiple: true, accept: PASTE_IMAGE_TYPES.join(',') });
   const add = h('button.start-image-add', { type: 'button', title: '添加图片，也可以直接粘贴或拖入', 'aria-label': '添加图片',
-    onclick: () => picker.click() }, icon('image'));
+    onclick: () => picker.click() }, icon('paperclip'));
+  const configureCLI = h('button.start-configure', { type: 'button', title: '添加或配置 CLI', 'aria-label': '添加或配置 CLI',
+    onclick: configure }, icon('plus'));
   const box = h('div.start-box', { dataset: { draft: 'off' } }, picker, strip, text,
-    h('div.start-bar', add, cli, level, h('span.start-key', `${modKey}Enter`), send), error, setup);
+    h('div.start-bar', configureCLI, add, cli, level, send), error, setup);
   const ime = createImeGuard();
   bindImeGuard(text, ime);
   let profiles = cachedProfiles(hostID);

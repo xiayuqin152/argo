@@ -554,6 +554,7 @@ export function initSidebar(node, hk) {
     terminal.setAttribute('aria-pressed', String(term));
     session.setAttribute('aria-pressed', String(!term));
     create.hidden = !term;
+    searchEl.placeholder = term ? '搜索项目、会话或任务' : '搜索项目、工作区或会话';
   };
   syncMode();
   bus.on('settings', syncMode);
@@ -563,8 +564,8 @@ export function initSidebar(node, hk) {
       h('div.sb-modes', { role: 'group', 'aria-label': '工作模式' }, session, terminal)),
     h('nav.sb-nav', { 'aria-label': '全局导航' },
       create,
-      h('button.sb-nav-item', { type: 'button', title: '历史会话', onclick: () => bus.emit('run', 'sessionLibrary') }, icon('clock'), '历史会话'),
-      h('button.sb-nav-item', { type: 'button', title: '后台任务', onclick: () => bus.emit('run', 'taskHistory') }, icon('task'), '后台任务'),
+      h('button.sb-nav-item', { type: 'button', title: '历史会话', onclick: () => bus.emit('run', 'sessionLibrary') }, '历史会话'),
+      h('button.sb-nav-item', { type: 'button', title: '后台任务', onclick: () => bus.emit('run', 'taskHistory') }, '后台任务'),
       h('button.sb-nav-item.sb-more', { type: 'button', 'aria-haspopup': 'menu', 'aria-label': '更多工具', title: '更多工具', onclick: openMore }, icon('more'))),
     h('div.sb-search', icon('search'), searchEl),
     h('div.sb-head', filterBarEl, h('span.sb-title', '项目'),
@@ -574,7 +575,7 @@ export function initSidebar(node, hk) {
     treeEl,
     externalSessionsGroup(),
     h('div.sb-foot',
-      h('button.sb-nav-item', { type: 'button', title: `设置 (${shortcutOf('settingsPanel')})`, 'aria-label': '设置', onclick: () => bus.emit('run', 'settingsPanel') }, icon('settings'), '设置'),
+      h('button.sb-nav-item', { type: 'button', title: `设置 (${shortcutOf('settingsPanel')})`, 'aria-label': '设置', onclick: () => bus.emit('run', 'settingsPanel') }, '设置'),
       h('span.fill'),
       h('button.sb-nav-item', { type: 'button', title: `切换上下文 (${shortcutOf('switchContext')})`, 'aria-label': '切换上下文', onclick: () => bus.emit('run', 'switchContext') }, '快速切换', h('kbd', shortcutOf('switchContext')))));
   // A hidden page reads nothing; the shared request entry checks visibility
@@ -675,7 +676,7 @@ export function initSidebar(node, hk) {
   observeVisibility();
   bus.on('ssh-drops', () => renderSoon());
   bus.on('restore-pending', () => renderSoon());
-  bus.on('bgtasks', renderSoon);
+  bus.on('bgtasks', () => { if (app.settings.workspaceMode !== 'session') renderSoon(); });
   initBgTasks();
 }
 export const focusFilter = () => { searchEl?.focus(); searchEl?.select(); };
@@ -1201,6 +1202,7 @@ function renderPinned({ view, focused, projects, workspaces }, { multi, needle, 
 // last said, and opening one moves the page to that host first.
 function renderProjects({ view, focused, projects, workspaces }, { multi, needle, activeFilter = 'all', tagged, out, currentAgent, nextGroups, nextLineage, drawnItems, cards }) {
   const hostID = view.id;
+  const showDelegates = app.settings?.workspaceMode !== 'session';
   const filtering = !!needle || activeFilter !== 'all';
   const statusFiltering = activeFilter !== 'all' && activeFilter !== 'pinned';
   const remote = multi && view.kind === 'remote';
@@ -1329,7 +1331,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       const wsHit = !needle || ws.name.toLocaleLowerCase().includes(needle);
       const statusMatched = statusFiltering ? items.filter((it) => matchesStatusFilter(it, activeFilter)) : items;
       const query = !projectHit && !wsHit ? needle : '';
-      const tasks = focused ? sidebarTasks(bgTasks(ws.id), items, { filter: activeFilter, needle: query }) : new Map();
+      const tasks = focused && showDelegates ? sidebarTasks(bgTasks(ws.id), items, { filter: activeFilter, needle: query }) : new Map();
       const hits = tasks.size
         ? items.filter((it) => tasks.has(it.run) || (matchesStatusFilter(it, activeFilter) && (!query || matchesAgent(it, query))))
         : query ? statusMatched.filter((it) => matchesAgent(it, query)) : statusMatched;
@@ -1407,7 +1409,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       const navSigs = navExtras.length && agentOpen ? new Array(items.length) : null;
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
-        const gi = sidebarGroupItem(it);
+        const gi = sidebarGroupItem(it, { showDelegates });
         const ct = rowCacheText(it);
         const wd = rowWord(it);
         const ag = rowAge(it);
@@ -1420,14 +1422,14 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         if (navSigs) navSigs[i] = nx;
         groupItems[i] = gi;
         cacheTexts[i] = ct;
-        itemWords[i] = [wd?.text || '', ag, ind, tr?.text || '', tr?.tone || '', rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))];
+        itemWords[i] = [wd?.text || '', ag, ind, tr?.text || '', tr?.tone || '', rowModel(it), showDelegates && subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))];
       }
       d.rowMeta = rowMeta;
       const taskSig = [...d.tasks].map(([run, list]) => {
         const expanded = bgTasksOpen(taskGroupKey(ws, run));
         return [run, expanded, list.length, (expanded ? list : list.slice(0, VISIBLE_TASKS)).map(taskSigOf)];
       });
-      d.key = groupSig([focused, needle, activeFilter, projectHit, navigationSig, hostSig,
+      d.key = groupSig([focused, showDelegates, needle, activeFilter, projectHit, navigationSig, hostSig,
         wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navSigs, cacheTexts, itemWords, taskSig, wsHit, hits.length, collapsed.has(ws.id), activityOf(ws),
         focused && ws.id === app.wsId && !filtering ? sshDrops() : null,
         // FT30-01: the row's operation badge (git status, current workspace only).
@@ -1529,12 +1531,12 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       }, h('span', sidebarStyle === 'persona' ? String(items.length) : `${items.length} agents`), icon('chevron')), items.length, agentOpen));
       if (focused && ws.id === app.wsId && !filtering) cardRows.push(...sshDropRows(ws));
       const previousRows = new Map([...(previous?.querySelectorAll('.agent-row') || [])].map((r) => [r.dataset.id, r]));
-      const previousSublists = new Map([...(previous?.querySelectorAll('.agent-sublist') || [])].map((n) => [n.dataset.sublistFor, n]));
+      const previousSublists = showDelegates ? new Map([...(previous?.querySelectorAll('.agent-sublist') || [])].map((n) => [n.dataset.sublistFor, n])) : null;
       if (agentOpen) for (const item of visible) {
         drawnItems.push(item);
         const selected = focused && (pickedAgent?.ws === ws.id || ws.id === app.wsId) && item.terminalId === currentAgent;
         cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item)));
-        const sublist = agentSublistEl(ws, item, previousSublists.get(item.terminalId));
+        const sublist = showDelegates && agentSublistEl(ws, item, previousSublists.get(item.terminalId));
         if (sublist) cardRows.push(sublist);
         if (item.run && tasks.has(item.run)) cardRows.push(...taskRows(ws, item.run, tasks.get(item.run), 3 + entry.depth));
       }
@@ -1648,7 +1650,8 @@ const SIDEBAR_MODELS = {
   'claude-haiku-4-5': 'haiku 4.5',
 };
 function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null) {
-  const gi = pre ? pre.gi : sidebarGroupItem(item);
+  const showDelegates = app.settings?.workspaceMode !== 'session';
+  const gi = pre ? pre.gi : sidebarGroupItem(item, { showDelegates });
   const cache = pre ? pre.ct : rowCacheText(item);
   const word = pre ? pre.wd : rowWord(item);
   const age = pre ? pre.ag : rowAge(item);
@@ -1658,7 +1661,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     : (typeof rowTrailingSignal === 'function' ? rowTrailingSignal({ word, cache, indicator, age }) : null));
   const nx = pre ? pre.nx : navExtraItemSig(item, ws.id);
   const style = typeof sidebarStyle !== 'undefined' ? sidebarStyle : 'classic';
-  const key = groupSig([ws.id, ws.hostID || '', style, gi, lvl, selected, cache, word?.text || '', age, indicator, trailing?.text || '', trailing?.tone || '', nx]);
+  const key = groupSig([ws.id, ws.hostID || '', style, showDelegates, gi, lvl, selected, cache, word?.text || '', age, indicator, trailing?.text || '', trailing?.tone || '', nx]);
   if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarAgentKept'); return previous; }
   const title = agentTitle(item);
   const parts = titleParts(title);
@@ -1676,14 +1679,14 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   // FT97-01: what it said last this turn, in the tooltip only.
   const said = managed ? saidParts(item.agent?.said, item.status === 'working') : null;
   // Keep workflow progress in the complete row description.
-  const run = runningWorkflows(managed ? item.agent?.workflows : item.workflows)[0] || null;
+  const run = showDelegates && runningWorkflows(managed ? item.agent?.workflows : item.workflows)[0];
   const bgCount = managed ? (item.agent?.backgroundCommands || 0) : (item.backgroundCommands || 0);
   const tag = item.nameTag || '';
   const model = item.model || '';
   const modelText = Object.hasOwn(SIDEBAR_MODELS, model) ? SIDEBAR_MODELS[model] : model;
   const engine = cliLabel(item.engine || item.profile) || 'Agent';
   const plan = planOf({ plan: item.agent?.plan });
-  const lead = leadBadge(item.agent);
+  const lead = showDelegates ? leadBadge(item.agent) : null;
   const workers = lead ? workerCounts(item.agent) : null;
   // Keep the existing detail formatters, without competing with the name.
   const hasBg = (item.status === 'done' || item.status === 'interrupted') && bgCount > 0;
@@ -1712,7 +1715,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' ? ' is-working' : ''),
     selected,
     label: aria,
-    title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, lead?.title, status, ...details, ...childRunLines(managed ? item.agent : item), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
+    title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, lead?.title, status, ...details, ...(showDelegates ? childRunLines(managed ? item.agent : item) : []), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
     kids: [statusEl(indicator, { sm: true, label: status }),
       style === 'classic' ? cliLogo(item.profile || item.engine, item.engine) : null,
       titleNode,

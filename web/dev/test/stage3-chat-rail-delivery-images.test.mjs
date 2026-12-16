@@ -1423,7 +1423,13 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(nav1.wideBtn.getAttribute('aria-pressed'), 'false');
   assert.equal(nav1.wideBtn.title, '铺满当前窗格宽度');
   assert.equal(f.chat.el.classList.contains('chat-wide'), false);
-  assert.equal(f.storage.getItem('argo.chat.wide'), null);
+  f.document.documentElement ??= f.context.h('html');
+  f.context.app.settings = { chatWidth: 'comfortable', chatTextSize: 'standard', chatFoldPrompts: true };
+  let savedWidth;
+  f.context.saveSettings = () => {
+    savedWidth = f.context.app.settings.chatWidth;
+    vm.runInContext('applyReadingSettings(app.settings)', f.context);
+  };
 
   let resize1 = 0, resize2 = 0;
   f.chat.scheduleResizeInput = () => { resize1++; };
@@ -1435,9 +1441,9 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(vm.runInContext('liveNavs.size', f.context), 2);
   assert.equal(nav2.wideBtn.querySelector('.i').dataset.icon, 'maximize');
 
-  // Toggle ON via pane 1 -> persists '1' and syncs both panes immediately.
+  // Toggle ON via pane 1 -> persists full width and syncs both panes immediately.
   nav1.wideBtn.click();
-  assert.equal(f.storage.getItem('argo.chat.wide'), '1');
+  assert.equal(savedWidth, 'full');
   for (const [chat, nav] of [[f.chat, nav1], [chat2, nav2]]) {
     assert.equal(chat.el.classList.contains('chat-wide'), true);
     assert.equal(nav.wideBtn.getAttribute('aria-pressed'), 'true');
@@ -1447,7 +1453,7 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(resize1, 1);
   assert.equal(resize2, 1);
 
-  // A third AgentChat created while persisted 'argo.chat.wide' === '1' starts wide immediately.
+  // A third AgentChat created while full width is active starts wide immediately.
   const chat3 = new f.context.AgentChat(makePane('term-3'));
   chat3.resizeInput = () => {};
   chat3.schedulePoll = () => {};
@@ -1467,7 +1473,7 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(vm.runInContext('liveNavs.size', f.context), 2);
 
   chat3.navigation.wideBtn.click();
-  assert.equal(f.storage.getItem('argo.chat.wide'), null, 'toggling off removes argo.chat.wide key');
+  assert.equal(savedWidth, 'comfortable');
   assert.equal(nav2ApplyCalls, 0, 'disposed ChatNavigation is removed from liveNavs and never called again');
   assert.equal(chat2.el.classList.contains('chat-wide'), true, 'disposed pane DOM untouched');
   for (const [chat, nav] of [[f.chat, nav1], [chat3, chat3.navigation]]) {

@@ -631,7 +631,7 @@ try {
   await followLatest(pane);
   command(t.label, [{ type: 'busy' }]);
   await until(() => pane.locator('.chat-run').isVisible(), `${t.label} live run footer`);
-  await until(() => pane.locator('.chat-run').innerText().then((s) => s.includes('go test ./busy') && s.includes('已用时')), `${t.label} active tool and elapsed time`);
+  await until(() => pane.locator('.chat-run').evaluate(el => el.querySelector('.chat-run-text').innerText.includes('go test ./busy') && /\d+ 秒/.test(el.querySelector('time').innerText)), `${t.label} active tool and elapsed time`);
   if (t.label.endsWith('-managed')) {
    await pane.locator('.chat-input').fill('working steer check');
    ok(await pane.locator('.chat-interject').isVisible() && await pane.locator('.chat-interject').isEnabled(), `${t.label}: managed working Chat exposes enabled 插话 button`);
@@ -646,7 +646,7 @@ try {
   await runningProcess.evaluate((el) => { window.__runningProcess = el; });
   await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-running.png`) });
   await followLatest(pane);
-  await pane.locator('.chat-run').getByRole('button', { name: '打断', exact: true }).click();
+  await pane.getByRole('button', { name: '打断当前回复', exact: true }).click();
   await until(() => fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8').includes('"interrupt"'), `${t.label} CLI interrupt key`);
   ok(true, `${t.label}: running footer interrupts the owning managed or manual CLI`);
   await until(() => pane.locator('.chat-run').isHidden(), `${t.label} footer stops`);

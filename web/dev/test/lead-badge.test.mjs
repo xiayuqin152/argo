@@ -6,6 +6,7 @@ import * as sidebar from '../../js/sidebar-model.js';
 import { HostScopedMap, activeHostID, workspaceKey } from '../../js/host-client.js';
 import { Emitter } from '../../js/util.js';
 import { leadBadge, workerCounts } from '../../js/lead-badge-model.js';
+import { teamSize } from '../../js/bgtasks-model.js';
 import { prepareAgentMembers } from '../../js/agent-members-model.js';
 import { uiStatus, stateLabel } from '../../js/agentstate.js';
 import { sanitizeUi } from '../../js/layout-model.js';
@@ -83,7 +84,7 @@ function terminalTeamEntry({ leader = true, members = [{}], usage = null, manage
   app.agentsByWs.set('owner-ws', [{ ...summary, run: 'unrelated-run', leader: false, members: [] }]);
   const node = () => Object.assign(h('span'), { dataset: {}, classList: { toggle: noop } });
   const sandbox = {
-    app, h, icon: () => h('span.icon'), stamp: x => x,
+    app, h, teamSize, icon: () => h('span.icon'), stamp: x => x,
     patchChildren: (parent, children) => { parent.children = children; },
     permissionMark: () => ({ text: '只读', title: '只读', level: 'readonly' }),
     setText: (node, value) => { node.textContent = value; },
@@ -99,7 +100,7 @@ function terminalTeamEntry({ leader = true, members = [{}], usage = null, manage
     hostID: 'owner-host', ws: 'owner-ws', info: { alive: true, agent: managed ? { run: 'owner-run' } : null },
     get agent() { return this.info.agent; }, usageOf: () => usage, renderCheck: noop,
     permEl: node(), modelEl: node(), usageEl: node(), cacheEl: node(), changeBtn: node(), moreBtn: node(),
-    stopChip: node(), usageFull: node(), usageMini: node(), usageMeter: node(),
+    stopChip: node(), usageFull: node(), usageMini: node(), usageContext: node(), usageMeter: node(),
   };
   const cardMethod = terminalSource.match(/^  card\(\) \{[^\n]+/m)[0];
   pane.card = vm.runInNewContext(`({ ${cardMethod} }).card`, sandbox);
@@ -125,6 +126,17 @@ test('terminal team entry survives missing usage for a leader or an Agent with m
     assert.equal(f.pane.usageEl.hidden, true, 'unknown usage retains its existing visibility');
     assert.equal(f.pane.changeBtn.hidden, true, 'editor capability stays enforced');
   }
+});
+
+test('team entry counts task families once alongside native agents and uses server coverage', () => {
+  const f = terminalTeamEntry({ members: [
+    { id: 'child' }, { task: { id: 'task1', taskID: 'family' } }, { task: { id: 'task2', taskID: 'family' } },
+  ] });
+  f.update();
+  assert.equal(f.pane.memberCount.textContent, '2');
+  f.summary.memberRetention = { total: 12, retained: 3, omittedHistory: 32 };
+  f.update();
+  assert.equal(f.pane.memberCount.textContent, '12');
 });
 
 test('terminal team entry keeps a plain label with normal usage and 138 historical executions', () => {

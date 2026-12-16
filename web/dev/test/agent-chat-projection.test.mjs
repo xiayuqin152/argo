@@ -18,7 +18,7 @@ function harness(project = projectChat) {
     projectChat: (rows, previous) => { projections++; return project(rows, previous); }, chatElapsed: () => '1 秒',
   });
   const chat = new Chat();
-  Object.assign(chat, { items: new Map(), windowPage: { clear() {} }, list: { replaceChildren: () => { clears++; } }, empty: {}, emptyTitle: {}, emptyText: {}, earlier: {}, next: {}, agentLabel: 'Claude', runStatus: {}, sendBtn: {}, runText: {}, syncNodes: () => { renders++; } });
+  Object.assign(chat, { items: new Map(), windowPage: { clear() {} }, list: { replaceChildren: () => { clears++; } }, empty: {}, emptyTitle: {}, emptyText: {}, earlier: {}, next: {}, agentLabel: 'Claude', syncStopControl() {}, runStatus: {}, sendBtn: {}, runText: {}, syncNodes: () => { renders++; } });
   return { chat, stats: () => ({ projections, renders, clears }) };
 }
 const message = (id, text, role = 'assistant') => ({ id, type: 'message', role, text });

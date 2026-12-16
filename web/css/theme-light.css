@@ -122,6 +122,10 @@
 }
 
 :root[data-theme='light'][data-workspace-mode='session'] {
+  --session-running: #ed9b12;
+  --session-meta: #676e7d;
+  --session-hint: #757b88;
+  --session-meter: #159bd7;
   --session-canvas: #fafbf9;
   --session-entry: #fff;
   --persona-sidebar: #eff2f0;

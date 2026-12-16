@@ -49,7 +49,7 @@ import { cliEnvSettings, cliEnvFound } from './cli-env.js';
 import { configTransferFooter } from './config-transfer.js';
 import { NOTIFY_SOUND_OPTIONS, normalizeNotifySound, normalizeNotifyVolume } from './notify-bridge-model.js';
 import { openInAppSettings } from './open-in-app.js';
-import { APPEARANCE_LABELS } from './appearance-model.js';
+import { APPEARANCE_LABELS, CHAT_WIDTHS, CHAT_SIZES } from './appearance-model.js';
 import { effectiveAppearance } from './appearance.js';
 import { PERFORMANCE_MODE_LABELS } from './performance-model.js';
 import { termPoolMax } from './termpool.js';
@@ -111,7 +111,7 @@ bus.on('appearance', (mode) => {
 // External choices such as scrollback, performanceMode or an appearance with unchanged colors
 // need a settings paint even when no appearance event fires.
 bus.on('settings-external', ({ keys }) => {
-  if (open && keys.some((key) => ['workspaceMode', 'uiAppearance', 'performanceMode', 'termThemeDark', 'termThemeLight', 'chatThemeDark', 'chatThemeLight', 'termScrollback'].includes(key))) page?.render();
+  if (open && keys.some((key) => ['workspaceMode', 'chatFoldPrompts', 'chatTextSize', 'chatWidth', 'uiAppearance', 'performanceMode', 'termThemeDark', 'termThemeLight', 'chatThemeDark', 'chatThemeLight', 'termScrollback'].includes(key))) page?.render();
 });
 bus.on('performance-mode', () => { if (open) page?.render(); });
 bus.on('sidebar-style', () => { if (open) page?.render(); });
@@ -204,6 +204,9 @@ export const SETTINGS_INDEX = [
   { cat: 'appearance', sel: '[data-key="sidebarStyle"]', label: '侧栏风格', k: '侧栏 侧边栏 sidebar persona 经典 风格 样式' },
   { cat: 'appearance', sel: '[data-key="termThemeDark"]', label: '暗色外观时的终端配色', k: '终端 配色 主题 颜色 色板 theme color scheme dracula nord solarized gruvbox tokyo catppuccin' },
   { cat: 'appearance', sel: '[data-key="termThemeLight"]', label: '亮色外观时的终端配色', k: '终端 配色 主题 颜色 色板 theme color scheme solarized github one light' },
+  { cat: 'appearance', sel: '[data-key="chatWidth"]', label: '会话行宽', k: '聊天 阅读 宽度 布局 紧凑 舒适 宽屏 铺满 全屏 chat reading width wide' },
+  { cat: 'appearance', sel: '[data-key="chatTextSize"]', label: '会话字号', k: '正文 阅读 聊天 文字 大小 字体 chat font size' },
+  { cat: 'appearance', sel: '[data-key="chatFoldPrompts"]', label: '折叠长提问', k: '长消息 原文 长文本 聊天 阅读 展开 收起 chat fold' },
   { cat: 'appearance', sel: '[data-key="chatThemeDark"]', label: '暗色外观时的聊天配色', k: '聊天 chat ui markdown 配色 主题 颜色 加粗 蓝色 红色 代码 链接 引用 codex catppuccin rose pine tokyo night' },
   { cat: 'appearance', sel: '[data-key="chatThemeLight"]', label: '亮色外观时的聊天配色', k: '聊天 chat ui markdown 配色 主题 颜色 加粗 蓝色 红色 代码 链接 引用 codex catppuccin rose pine tokyo night' },
   { cat: 'terminal', sel: '[data-key="performanceMode"]', label: '性能模式', k: '性能 高性能 省内存 内存 回收 卸载 缓存 performance eco memory' },
@@ -320,6 +323,13 @@ function buildPage({ quiet = false } = {}) {
           seg('uiAppearance', [['dark', APPEARANCE_LABELS.dark], ['light', APPEARANCE_LABELS.light], ['system', APPEARANCE_LABELS.system]], '界面外观', s)),
         h('div.set-row', h('div.lbl', '侧栏风格', h('small', 'Persona 提供状态筛选和批量已读。经典布局显示 CLI 标志与模型。')),
           sidebarStyleSeg())),
+      h('div.set-group', h('h3', '会话阅读'),
+        h('div.set-row', h('div.lbl', '会话行宽', h('small', '正文和输入框同时调整。分屏时自动适应窗格。')),
+          seg('chatWidth', CHAT_WIDTHS, '会话行宽', s)),
+        h('div.set-row', h('div.lbl', '会话字号', h('small', '调整对话正文和输入框，终端字号单独设置。')),
+          seg('chatTextSize', CHAT_SIZES, '会话字号', s)),
+        h('div.set-row', h('div.lbl', '折叠长提问', h('small', '超过 12 行时先显示开头。查找、复制和引用仍可使用全文。')),
+          sw('chatFoldPrompts', '折叠长提问', s))),
       h('div.set-group', h('h3', '聊天配色'),
         h('p.settings-desc', '独立于终端配色，专门调整聊天视图里加粗文字、行内代码、链接与引用块的颜色。悬停或按 ↑↓ 先在旁边预览，点选或按回车立即生效，Esc 取消。'),
         chatThemeRow('dark', '暗色外观时用', '默认「极简中性」，也可以随时换成蓝色、珊瑚红、暖金、Catppuccin 等多种风格', s, choose, { inUse: mode === 'dark', ui: chatSchemeUi.dark, accessibleName: '暗色外观时的聊天配色' }),
@@ -343,7 +353,7 @@ function buildPage({ quiet = false } = {}) {
         h('div.set-row', h('div.lbl', '性能模式', h('small', '高性能会保留更多窗口和终端，便于快速切换。省内存会回收空闲 10 分钟的窗口和编辑器，并限制终端缓存。')),
           seg('performanceMode', [['high', PERFORMANCE_MODE_LABELS.high], ['eco', PERFORMANCE_MODE_LABELS.eco]], '性能模式', s))),
       h('div.set-group', h('h3', '文字与回看'),
-        h('div.set-row', h('div.lbl', '字号', h('small', '终端文字大小，默认 14')),
+        h('div.set-row', h('div.lbl', '终端字号', h('small', '终端文字大小，默认 14')),
           num('termFont', 10, 24, '终端字号', s)),
         h('div.set-row', h('div.lbl', '字体', h('small', '多个字体名用逗号隔开，留空使用默认字体。提示符图标需要 Nerd Font。')),
           fontFamilyInput(s)),
@@ -952,7 +962,7 @@ bus.on('host', () => {
 const labels = {}; // key -> the label of its control
 const onOff = (v) => (v ? '开' : '关');
 // How a default reads in the 「已改」 mark: a switch as 开/关, a choice by its label.
-const CHOICE_TEXT = { workingEnterMode: (v) => v === 'queue' ? '排队' : '插话', workspaceMode: (v) => v === 'terminal' ? '终端' : '会话', uiAppearance: (v) => APPEARANCE_LABELS[v], performanceMode: (v) => PERFORMANCE_MODE_LABELS[v], browserDarkMode: (v) => BROWSER_DARK_LABELS[v], termThemeDark: (v) => themeById(v)?.name, termThemeLight: (v) => themeById(v)?.name, chatThemeDark: (v) => chatThemeById(v)?.name, chatThemeLight: (v) => chatThemeById(v)?.name };
+const CHOICE_TEXT = { chatWidth: (v) => CHAT_WIDTHS.find(([id]) => id === v)?.[1], chatTextSize: (v) => CHAT_SIZES.find(([id]) => id === v)?.[1], workingEnterMode: (v) => v === 'queue' ? '排队' : '插话', workspaceMode: (v) => v === 'terminal' ? '终端' : '会话', uiAppearance: (v) => APPEARANCE_LABELS[v], performanceMode: (v) => PERFORMANCE_MODE_LABELS[v], browserDarkMode: (v) => BROWSER_DARK_LABELS[v], termThemeDark: (v) => themeById(v)?.name, termThemeLight: (v) => themeById(v)?.name, chatThemeDark: (v) => chatThemeById(v)?.name, chatThemeLight: (v) => chatThemeById(v)?.name };
 const valueText = (v, key) => (typeof v === 'boolean' ? onOff(v) : CHOICE_TEXT[key]?.(v) ?? String(v));
 const defaultOf = (key) => (sourceOf(key) ? hostState().defaults[key] : DEFAULT_SETTINGS[key]);
 
@@ -1163,8 +1173,8 @@ function sidebarStyleSeg() {
 function seg(key, opts, label, s) {
   labels[key] = label;
   // The group carries the key so FT154-03 marks a value other than the default.
-  const box = h('div.seg', { role: 'group', 'aria-label': label, dataset: { key } }, opts.map(([v, text]) =>
-    h('button', { type: 'button', 'aria-pressed': s[key] === v ? 'true' : 'false', dataset: { key: key + ':' + v },
+  const box = h('div.seg', { role: 'group', 'aria-label': label, dataset: { key } }, opts.map(([v, text, title]) =>
+    h('button', { type: 'button', title, 'aria-pressed': s[key] === v ? 'true' : 'false', dataset: { key: key + ':' + v },
       onclick: () => { s[key] = v; saveSettings(); page?.render(); } }, text)));
   return box;
 }

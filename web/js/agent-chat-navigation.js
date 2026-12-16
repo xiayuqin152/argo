@@ -3,26 +3,25 @@ import { createImeGuard, bindImeGuard } from './ime.js';
 import { ChatWindow } from './agent-chat-window.js';
 import { plainMarkdownExcerpt } from './agent-chat-rail.js';
 
-const WIDE_STORAGE_KEY = 'argo.chat.wide';
+import { app, saveSettings } from './state.js';
+
 const liveNavs = new Set();
-function wideStorage() {
-  try {
-    if (typeof window !== 'undefined' && typeof window?.localStorage?.getItem === 'function') return window.localStorage;
-    if (typeof localStorage !== 'undefined' && typeof localStorage?.getItem === 'function') return localStorage;
-  } catch { /* storage blocked */ }
-  return null;
-}
-function readWide() {
-  try { return wideStorage()?.getItem(WIDE_STORAGE_KEY) === '1'; } catch { return false; }
-}
-function writeWide(wide) {
-  try {
-    const s = wideStorage();
-    if (!s) return;
-    if (wide) s.setItem?.(WIDE_STORAGE_KEY, '1');
-    else if (typeof s.removeItem === 'function') s.removeItem(WIDE_STORAGE_KEY);
-    else s.setItem?.(WIDE_STORAGE_KEY, '');
-  } catch { /* storage blocked */ }
+export function applyReadingSettings(settings) {
+  const root = document.documentElement.dataset;
+  const fold = String(settings.chatFoldPrompts);
+  if (root.chatWidth === settings.chatWidth && root.chatTextSize === settings.chatTextSize && root.chatFoldPrompts === fold) return;
+  // Read every pane's location before changing any widths. The user may be
+  // reading an expanded step in a long answer, well away from the tail.
+  const anchors = Array.from(liveNavs, nav => [nav, nav.chat.captureScrollState()]);
+  root.chatWidth = settings.chatWidth;
+  root.chatTextSize = settings.chatTextSize;
+  root.chatFoldPrompts = fold;
+  const full = settings.chatWidth === 'full';
+  for (const nav of liveNavs) {
+    if (nav.wide !== full) nav.applyWide(full);
+    nav.chat.scheduleResizeInput();
+  }
+  for (const [nav, anchor] of anchors) nav.chat.restoreScrollState(anchor);
 }
 
 const sameItem = (a, b) => a?.id === b?.id && a?.offset === b?.offset;
@@ -56,7 +55,7 @@ export class ChatNavigation {
       title: '浏览本会话提问目录',
       onclick: () => (!this.panel.hidden && this.mode === 'questions' ? this.close(true) : this.open('questions')),
     }, icon('outline'));
-    const wide = readWide();
+    const wide = document.documentElement?.dataset?.chatWidth === 'full';
     this.wide = wide;
     this.wideIcon = icon(wide ? 'restore' : 'maximize');
     const wideTitle = wide ? '恢复自适应适中页宽' : '铺满当前窗格宽度';
@@ -131,9 +130,8 @@ export class ChatNavigation {
   }
   updateReady(ready) { this.searchBtn.disabled = this.outlineBtn.disabled = !ready; if (ready) this.resume(); }
   toggleWide() {
-    const next = !this.wide;
-    writeWide(next);
-    for (const nav of liveNavs) nav.applyWide(next);
+    app.settings.chatWidth = this.wide ? 'comfortable' : 'full';
+    saveSettings();
   }
   applyWide(wide) {
     const next = !!wide;
@@ -153,7 +151,6 @@ export class ChatNavigation {
         this.wideBtn.replaceChildren(nextIcon);
       }
     }
-    this.chat?.scheduleResizeInput?.();
   }
   rememberFocus() {
     const el = document.activeElement;

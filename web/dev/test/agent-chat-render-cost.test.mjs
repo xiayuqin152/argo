@@ -64,6 +64,7 @@ function fixture(t) {
   class Observer {
     constructor(fn) { this.fn = fn; observers.add(this); }
     observe() {}
+    unobserve() {}
     disconnect() { observers.delete(this); }
   }
   const api = {

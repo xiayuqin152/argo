@@ -741,7 +741,7 @@ async function checkChatCounts() {
   console.log({ hidden, shown, split, collapsed, otherHost, pageHidden });
   assert.deepEqual(hidden, { rows: 0, writes: 0, reads: 0 });
   assert.deepEqual(shown, { rows: 300, writes: 3, reads: 0 });
-  assert.deepEqual(split, { rows: 600, writes: 6, reads: 0 });
+  assert.deepEqual(split, { rows: 600, writes: 3, reads: 0 }, 'only the newly shown pane writes its status');
   assert.deepEqual(collapsed, { rows: 0, writes: 0, reads: 0 });
   assert.deepEqual(otherHost, { rows: 0, writes: 0, reads: 0 });
   assert.deepEqual(pageHidden, { rows: 0, writes: 0, reads: 0 });

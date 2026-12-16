@@ -11,7 +11,7 @@ import { normalizeFontFamily } from './termfont.js';
 import { isNotifySound, isNotifyVolume } from './notify-bridge-model.js';
 import { validateSpec } from './shortcuts-model.js';
 import { BROWSER_DARK_MODES, browserDarkMigrate, validBrowserDarkExceptions } from './browser-dark-model.js';
-import { validAppearance } from './appearance-model.js';
+import { CHAT_WIDTHS, CHAT_SIZES, validAppearance } from './appearance-model.js';
 import { validPerformanceMode } from './performance-model.js';
 import { validTermTheme } from './terminal-themes.js';
 import { validChatTheme } from './chat-themes.js';
@@ -28,6 +28,9 @@ export const PAGE_SETTINGS = Object.freeze({
   termFont: { label: '终端字号', ok: (v) => Number.isFinite(v) && v >= 10 && v <= 24 },
   termLineHeight: { label: '终端行距', ok: (v) => Number.isFinite(v) && v >= 0.8 && v <= 3 },
   termFoldEdits: { label: '折叠终端代码改动', ok: (v) => typeof v === 'boolean' },
+  chatWidth: { label: '会话行宽', ok: v => CHAT_WIDTHS.some(([w]) => v === w) },
+  chatTextSize: { label: '会话字号', ok: v => CHAT_SIZES.some(([s]) => v === s) },
+  chatFoldPrompts: { label: '折叠长提问', ok: v => typeof v === 'boolean' },
   termMinContrast: { label: '自动提亮看不清的文字', ok: (v) => typeof v === 'boolean' },
   workingEnterMode: { label: '工作中按回车', ok: (v) => v === 'cli' || v === 'queue' },
   workspaceMode: { label: '工作模式', ok: (v) => v === 'session' || v === 'terminal' },
