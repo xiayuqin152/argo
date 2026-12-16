@@ -605,7 +605,7 @@ test('model retry: same-session Chat disposal and reopening restores the saved l
   const selections = [];
   f.scope.modal = async options => { selections.push(field(options).value); return null; };
   f.replacement.renderModel(f.agent);
-  assert.match(f.replacement.modelBtn.textContent, /启动选择 provider\/explicit-new-model/);
+  assert.match(f.replacement.modelBtn.title, /启动选择 provider\/explicit-new-model/);
   await f.replacement.changeModel();
   f.replacement.dispose();
   const reopened = f.newChat('new-terminal');

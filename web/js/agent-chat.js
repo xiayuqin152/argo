@@ -542,7 +542,7 @@ export class AgentChat {
       this.focus();
     } });
     this.attachBtn = h('button.btn.sm.chat-attach', { type: 'button', disabled: true, title: '添加附件，也可粘贴图片或拖入文件', onclick: () => this.fileInput.click() }, icon('plus'), h('span', '添加附件'));
-    this.modelLabel = h('span.chat-model-label', '模型：读取中…');
+    this.modelLabel = h('span.chat-model-label', '选择模型');
     this.modelBtn = h('button.btn.sm.chat-model', { type: 'button', 'aria-label': '切换聊天模型', 'aria-haspopup': 'dialog', title: '查看当前模型并切换后续请求使用的模型', onclick: () => this.changeModel() }, this.modelLabel, icon('chevronDown'));
     this.keyboardHint = h('small.chat-keyboard-hint', 'Enter 发送 · Shift+Enter 换行');
     this.interruptSendBtn = h('button.btn.sm.chat-interrupt-send', { type: 'button', hidden: true, disabled: true, onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send('interrupt') }, '打断并发送');
@@ -3607,10 +3607,10 @@ export class AgentChat {
     const modelKey = `${observed || ''}\0${selected || ''}`;
     if (this.lastModelKey === modelKey) return;
     this.lastModelKey = modelKey;
-    const label = `模型：${observed || 'CLI 尚未报告'}${selected && selected !== observed ? ` · 启动选择 ${selected}` : ''}`;
-    if (this.modelLabel) this.modelLabel.textContent = label;
-    else this.modelBtn.textContent = label;
-    this.modelBtn.title = `CLI 最近报告的模型${observed ? '：' + observed : '尚未读取到'}${selected ? `；启动选择：${selected}` : ''}；点击选择后续请求的模型`;
+    const label = observed || (selected ? `预选 ${selected}` : '选择模型');
+    (this.modelLabel || this.modelBtn).textContent = label;
+    const report = observed ? `最近使用 ${observed}` : 'CLI 尚未报告当前模型';
+    this.modelBtn.title = [report, selected && `启动选择 ${selected}`, '切换后续请求的模型'].filter(Boolean).join(' · ');
     this.modelBtn.setAttribute('aria-label', this.modelBtn.title);
   }
   async changeModel(retry = null, opts = null) {

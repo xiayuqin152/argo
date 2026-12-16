@@ -170,7 +170,7 @@ test('model restart restores text and attachment drafts only into the original n
 test('model display distinguishes the CLI observation and launch choice; switching keeps input editable and pauses sending', () => {
   const { c, bindRun } = fixture(); bindRun();
   c.renderModel({ run: 'old-run', terminal: 'pane', engine: 'claude', id: 'one', usage: { model: 'reported-model' }, modelSelection: 'chosen-model' });
-  assert.match(c.modelBtn.textContent, /reported-model/); assert.match(c.modelBtn.textContent, /启动选择 chosen-model/);
+  assert.equal(c.modelBtn.textContent, 'reported-model'); assert.match(c.modelBtn.title, /最近使用 reported-model.*启动选择 chosen-model/);
   c.modelSwitching = true; c.updateComposer();
   assert.equal(c.sendBtn.disabled, true); assert.equal(c.input.disabled, false); assert.equal(c.input.value, 'private draft');
   c.modelSwitching = false; c.updateComposer(); assert.equal(c.sendBtn.disabled, false);
@@ -198,9 +198,10 @@ for (const managed of [true, false]) test(`model provenance follows the loaded n
   }
   assert.equal(c.identity.session, 'two');
   assert.doesNotMatch(c.modelBtn.textContent, /old-observed/, 'a previous native session must not supply the displayed model');
-  assert.match(c.modelBtn.textContent, /CLI 尚未报告/);
+  assert.equal(c.modelBtn.textContent, managed ? '预选 saved-launch' : '选择模型');
+  assert.match(c.modelBtn.title, /CLI 尚未报告/);
   assert.doesNotMatch(c.modelBtn.title, /old-observed/);
-  if (managed) assert.match(c.modelBtn.textContent, /启动选择 saved-launch/);
+  if (managed) assert.match(c.modelBtn.title, /启动选择 saved-launch/);
   card.usage = { model: 'new-observed' };
   if (managed) card.id = 'two'; else card.session = { ...card.session, id: 'two', identity: c.identity, source: c.source };
   c.renderQuestion(); assert.match(c.modelBtn.textContent, /new-observed/);
@@ -216,7 +217,7 @@ test('model provenance rejects a prior terminal launch after same-session restor
   cards.set('old-run', card); c.renderQuestion();
   assert.doesNotMatch(c.modelBtn.textContent, /prior-/, 'a restored terminal must wait for its own launch metadata');
   card.terminal = c.p.id; card.modelSelection = 'restored-selection';
-  c.renderQuestion(); assert.match(c.modelBtn.textContent, /启动选择 restored-selection/);
+  c.renderQuestion(); assert.match(c.modelBtn.title, /启动选择 restored-selection/);
   assert.match(c.modelBtn.textContent, /prior-observed/, 'same-session history remains the last observation, separately from the launch choice');
 });
 
@@ -226,14 +227,15 @@ test('model provenance becomes unknown as soon as the session is invalidated', (
   c.renderQuestion(); assert.match(c.modelBtn.textContent, /old-observed/);
   c.invalidateSession();
   assert.doesNotMatch(c.modelBtn.textContent, /old-observed|old-selection/, 'an invalidated binding must clear its model label immediately');
-  assert.match(c.modelBtn.textContent, /CLI 尚未报告/);
+  assert.match(c.modelBtn.textContent, /^选择模型$/);
 });
 
 test('missing model provenance stays unknown without inferring from the launch selection', () => {
   const { c, bindRun } = fixture(); bindRun();
   c.renderModel({ run: 'old-run', terminal: 'pane', engine: 'claude', usage: { model: 'unbound-observation' }, modelSelection: 'saved-selection' });
   assert.doesNotMatch(c.modelBtn.textContent, /unbound-observation/);
-  assert.match(c.modelBtn.textContent, /CLI 尚未报告.*启动选择 saved-selection/);
+  assert.equal(c.modelBtn.textContent, '预选 saved-selection');
+  assert.match(c.modelBtn.title, /CLI 尚未报告.*启动选择 saved-selection/);
 });
 
 test('model refresh leaves native history and the next send bound to the loaded session', async () => {
@@ -270,7 +272,8 @@ test('performance package member snapshots preserve Chat model provenance across
   assert.ok(Object.isFrozen(members[0].task));
   cards.set(next.run, next); c.renderQuestion();
   assert.doesNotMatch(c.modelBtn.textContent, /session-two-model/);
-  assert.match(c.modelBtn.textContent, /CLI 尚未报告.*启动选择 saved-choice/);
+  assert.equal(c.modelBtn.textContent, '预选 saved-choice');
+  assert.match(c.modelBtn.title, /CLI 尚未报告.*启动选择 saved-choice/);
   await switchSession('two'); c.renderQuestion();
   assert.match(c.modelBtn.textContent, /session-two-model/);
   const historical = Object.freeze({ id: 'history', type: 'message', role: 'assistant', text: 'native history' });
@@ -309,7 +312,7 @@ for (const engine of ['claude', 'codex']) {
     c.p.info.unmanaged = old; c.renderQuestion();
     const afterLateCard = c.modelBtn.textContent;
     t.diagnostic(JSON.stringify({ engine, afterSwitch, afterLateCard, currentPID: c.identity.pid }));
-    assert.ok([afterSwitch, afterLateCard].every(label => label.includes('CLI 尚未报告')), 'MANUAL_MODEL_SOURCE: old process/home must not supply the current model');
+    assert.ok([afterSwitch, afterLateCard].every(label => label === '选择模型'), 'MANUAL_MODEL_SOURCE: old process/home must not supply the current model');
     assert.equal(c.items.get(history.id), history); assert.equal(c.projection(), projection);
     assert.equal(Object.hasOwn(history, 'model'), false);
     const calls = []; context.setChatDelivery(async request => { calls.push(request); return { ok: true }; });
@@ -335,7 +338,7 @@ for (const engine of ['claude', 'codex']) {
       c.renderModel(candidate);
       assert.doesNotMatch(c.modelBtn.textContent, /verified-model/, 'MANUAL_MODEL_SOURCE: missing or unequal evidence must remain unknown');
     }
-    c.source = ''; c.renderModel(good); assert.match(c.modelBtn.textContent, /CLI 尚未报告/);
+    c.source = ''; c.renderModel(good); assert.match(c.modelBtn.textContent, /^选择模型$/);
     c.source = good.session.source;
     for (const key of ['pid', 'start', 'started']) {
       c.identity = { ...identity, [key]: undefined }; c.renderModel(card(c.identity, c.source, 'unproven'));
@@ -351,16 +354,16 @@ for (const engine of ['claude', 'codex']) {
     c.windowPage.read({ items: [oldMessage], start: 0, end: 10 }, 'latest'); c.showWindow('latest', true);
     c.api.terminalChat = async () => ({ identity: { ...identity }, source: 'source-home-B', items: [], start: 10, end: 10 });
     await c.load('tail');
-    assert.match(c.modelBtn.textContent, /CLI 尚未报告/, 'MANUAL_MODEL_SOURCE: native ID alone does not bind a transcript');
+    assert.match(c.modelBtn.textContent, /^选择模型$/, 'MANUAL_MODEL_SOURCE: native ID alone does not bind a transcript');
     assert.equal(c.items.has('A'), false, 'source change must clear the prior transcript window');
     c.p.info.unmanaged = card(identity, 'source-home-B', 'current-source-model');
     c.renderQuestion(); assert.match(c.modelBtn.textContent, /current-source-model/);
     c.api.terminalChat = async () => ({ identity: { ...identity }, items: [], start: 0, end: 0 });
-    await c.load('latest'); assert.match(c.modelBtn.textContent, /CLI 尚未报告/);
+    await c.load('latest'); assert.match(c.modelBtn.textContent, /^选择模型$/);
     c.api.terminalChat = async () => ({ identity: { ...identity }, source: 'source-home-B', items: [], start: 0, end: 0 });
     await c.load('latest'); assert.match(c.modelBtn.textContent, /current-source-model/);
     c.api.terminalChat = async () => ({ waiting: 'awaiting native transcript', items: [] });
-    await c.load('latest'); assert.match(c.modelBtn.textContent, /CLI 尚未报告/);
+    await c.load('latest'); assert.match(c.modelBtn.textContent, /^选择模型$/);
     c.invalidateSession(); assert.equal(c.source, '');
   });
 }
