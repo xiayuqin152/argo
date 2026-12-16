@@ -122,7 +122,7 @@ import { createResizeGate } from './ptyresize.js';
 import { optionIsMetaFor, optionMetaOnKey } from './optionmeta.js';
 import { fontFamilyFor, clampFont, zoomStep, pinchSize, zoomHint } from './termfont.js';
 import { bindXtermTheme, terminalDisplay } from './term-scheme.js';
-import { editorBootGate } from './editor-boot-gate.js';
+import { firstTerminalPaint } from './terminal-paint.js';
 import { agentNotifyItems, registerAgentNotifyCommands, workspaceLevel } from './agentnotify.js';
 import { agentBudgetItems, launchBudgetSummary, openBudgetPanel } from './agentbudget.js';
 import { createVisiblePoller, bindPageVisibility } from './polling.js';
@@ -393,7 +393,7 @@ function carryFloatingLayout() {
 // gets one again the next time it is shown. Keyed by pane key.
 export const WEBGL_MAX = 12;
 const webglPool = new TermPool({ max: WEBGL_MAX, release: (p) => p.dropWebgl() });
-let root, tabsEl, bodyEl, addBtn, moreBtn, codeBtn, syncSessionTitle;
+let root, tabsEl, bodyEl, addBtn, moreBtn, syncSessionTitle;
 let tabsSignature = ''; // what the strip last scrolled for (renderTabs)
 let workspaceState = 'idle'; // idle | loading | unknown | ready
 let workspaceIssue = null;    // {message, retry}
@@ -404,7 +404,7 @@ let settling = false;
 let settlingIds = new Set(); // the terminals it was drawn with
 let noticeEl = null;
 let blockMenu = () => null; // command-block menu, set by initTerminals
-let lastSelection = () => null; // (ctx) -> latest VS Code selection, set by main
+let lastSelection = () => null; // (ctx) -> latest code selection, set by main
 // One in-place tab rename at a time. The draft lives here (not in the input),
 // so a sidebar/agent re-render never loses what the user is typing.
 let renaming = null; // {id, key, pane, value, original, saving, error, focusPending, composing}
@@ -1669,7 +1669,7 @@ class TerminalPane {
           this._hasSnapshot = true;
           this.blocks.onSnapshot(m); // flow first: it may reset the view and blocks
           this.updateSshDrop();
-          if (this.el?.offsetParent) editorBootGate.open(); // a visible terminal has its first screen
+          if (this.el?.offsetParent) firstTerminalPaint.open(); // a visible terminal has its first screen
         }
         else if (m.type === 'viewer-request') { this.viewerLaunch = { proof: m.viewer, socket: this.sock, generation: this.sock.generation, sent: false }; this.sendViewerReady(); }
         else if (m.type === 'viewer-started') { this.viewerLaunch = null; this.info.awaitingViewer = false; this.showBanner(null); if (this.chat?.active) this.chat.onLifecycleChange?.(); }
@@ -4566,7 +4566,6 @@ export function initTerminals(area) {
         const tools = app.settings.workspaceMode === 'session' ? [
           { label: '新建浏览器窗格', icon: 'link', key: shortcutOf('newBrowser'), onClick: () => bus.emit('run', 'newBrowser') },
           { label: '新建终端或 Agent…', icon: 'plus', key: shortcutOf('newTerminal'), onClick: () => openAddMenu(anchor) },
-          !codeBtn.hidden && { label: codeBtn.getAttribute('aria-pressed') === 'true' ? '隐藏编辑器' : '显示编辑器', icon: 'sidebarRight', key: shortcutOf('toggleCode'), onClick: () => bus.emit('toggle-code') },
           '-',
         ] : [];
         contextMenu(r.left, r.bottom, [
@@ -4578,10 +4577,7 @@ export function initTerminals(area) {
           zoomItem(layoutFocus()),
           ...(activeTab() ? [...unsplitItems(activeTab(), layoutFocus()), '-', { label: '关闭窗格', icon: 'x', key: shortcutOf('closeTab'), danger: true, onClick: () => closeFocused() }] : []),
         ], { anchor, label: '工作区工具与窗格布局' });
-      } }, icon('layout')),
-      codeBtn = h('button.icon-btn.editor-toggle', { type: 'button', hidden: !hasCap(CAP.editor), title: `显示/隐藏编辑器 (${shortcutOf('toggleCode')})`, 'aria-label': 'VS Code', 'aria-pressed': 'true', onclick: () => bus.emit('toggle-code') }, icon('sidebarRight'))));
-  bus.on('code-visibility', (shown) => codeBtn.setAttribute('aria-pressed', String(!!shown)));
-  bus.on('caps', () => { codeBtn.hidden = !hasCap(CAP.editor); });
+      } }, icon('layout'))));
   tabsEl.addEventListener('keydown', (e) => {
     const tabs = T()?.tabs || [];
     const i = tabs.findIndex((t) => t.id === T().active);

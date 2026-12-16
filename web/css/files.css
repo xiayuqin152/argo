@@ -48,7 +48,7 @@
 .file-image { max-width: 100%; max-height: 100%; object-fit: contain; }
 .file-pdf, .file-html { border: 0; width: 100%; height: 100%; }
 .file-empty { padding: 32px; color: var(--muted-foreground); }
-#main.settings-active #files, #main.code-focus #files { display: none; }
+#main.settings-active #files { display: none; }
 
 /* ⌘P Quick Open (Orca's QuickOpen): the dialog is the palette's shape with a
    file list; the recent files come first and the line parsed from path:line

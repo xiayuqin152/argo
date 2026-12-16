@@ -97,3 +97,8 @@ button.change-lineno:hover { background: var(--secondary); color: var(--foregrou
   .change-modes { margin-right: auto; }
   .change-modes:not(:empty) + .change-repo { order: 1; margin-left: 0; max-width: 100%; flex-basis: 100%; }
 }
+
+.change-originals { display: grid; grid-template-columns: 1fr 1fr; min-height: 0; height: 100%; }
+.change-originals section { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 12px; }
+.change-originals section + section { border-left: 1px solid var(--border); }
+.change-originals pre { overflow: auto; white-space: pre; font: var(--fs-md)/1.6 var(--font-mono); tab-size: 4; }

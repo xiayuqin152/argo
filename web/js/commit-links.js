@@ -9,7 +9,6 @@
 import { bus } from './util.js';
 import { api } from './api.js';
 import { contextMenu } from './ui.js';
-import { hasCap, CAP } from './caps.js';
 import { copyText } from './clipboard.js';
 import { whenText } from './time-text.js';
 import { findCommitTokens } from './linkage.js';
@@ -63,7 +62,7 @@ export const commitHint = (c) => `${short(c.sha)} ${c.title}${c.author ? ` · ${
 export function commitMenuItems(commit, src) {
   return [
     { header: `${short(commit.sha)} ${commit.title}`, title: `${commit.sha}\n${commit.author} · ${commit.time}` },
-    hasCap(CAP.editor) && src.ctx ? { label: '审阅这个提交', icon: 'diff', onClick: () => { src.leave?.(); bus.emit('commit-review', { ctx: src.ctx, dir: src.dir, commit }); } } : null,
+    src.ctx ? { label: '审阅这个提交', icon: 'diff', onClick: () => { src.leave?.(); bus.emit('commit-review', { ctx: src.ctx, dir: src.dir, commit }); } } : null,
     { label: '复制完整提交号', icon: 'copy', onClick: () => copyText(commit.sha, '已复制完整提交号') },
     ...commitMenuExtras.map((x) => { try { return x.item(commit, src); } catch { return null; } }),
   ].filter(Boolean);

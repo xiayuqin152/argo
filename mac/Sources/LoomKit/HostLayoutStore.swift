@@ -287,11 +287,11 @@ public enum HostLayoutBootstrap {
 
 /// Structural whitelist shared by load and save. Top-level fields are the page
 /// UI keys; context objects are copied except for explicitly sensitive keys so
-/// feature branches can add fields such as `editor` without a second format.
+/// new pane types can add fields without a second format.
 public enum HostLayoutSanitizer {
     static let uiKeys: Set<String> = [
-        "ctx", "contexts", "sizes", "codeHidden", "codeFocused", "codeFocusRestore", "sidebarHidden", "selected", "moreOpen",
-        "moreTouched", "collapsed", "follow", "browser", "wsCollapsed", "editorState", "editorTabs",
+        "ctx", "contexts", "sizes", "sidebarHidden", "selected", "moreOpen",
+        "moreTouched", "collapsed", "follow", "browser", "wsCollapsed", "editorState",
     ]
     static let sensitiveKeys: Set<String> = [
         "token", "cookie", "cookies", "authorization", "password", "passwd", "secret",
@@ -381,11 +381,6 @@ public enum HostLayoutSanitizer {
             switch key {
             case "ctx":
                 if let s = raw[key] as? String, s.count <= maxString { out[key] = s }
-            case "editorTabs":
-                // An unusable tab list is left out; the rest of the record stays.
-                if let tabs = sanitizeEditorTabs(raw[key]) { out[key] = tabs }
-            case "codeFocusRestore":
-                if raw[key] is NSNull { out[key] = NSNull() } else if let object = raw[key] as? [String: Any], let safe = safeValue(object) { out[key] = safe }
             case "contexts":
                 guard let contexts = raw[key] as? [String: Any] else { return nil }
                 var clean: [String: Any] = [:]
@@ -398,9 +393,7 @@ public enum HostLayoutSanitizer {
             case "sizes":
                 guard let sizes = raw[key] as? [String: Any] else { return nil }
                 var clean: [String: Any] = [:]
-                for k in ["sidebar", "code"] where sizes[k] != nil {
-                    if let n = number(sizes[k]) { clean[k] = n }
-                }
+                if let n = number(sizes["sidebar"]) { clean["sidebar"] = n }
                 out[key] = clean
             case "selected", "collapsed":
                 guard let list = raw[key] as? [Any] else { return nil }
@@ -417,7 +410,7 @@ public enum HostLayoutSanitizer {
             case "browser":
                 guard let object = raw[key] as? [String: Any], let safe = safeValue(object) else { return nil }
                 out[key] = safe
-            case "codeHidden", "codeFocused", "sidebarHidden", "moreOpen", "moreTouched", "wsCollapsed":
+            case "sidebarHidden", "moreOpen", "moreTouched", "wsCollapsed":
                 if let b = raw[key] as? Bool { out[key] = b }
             case "editorState":
                 if let i = int(raw[key]) { out[key] = i }
@@ -428,29 +421,6 @@ public enum HostLayoutSanitizer {
         if out["contexts"] == nil { out["contexts"] = [String: Any]() }
         guard jsonBytes(out) <= HostLayoutStore.maxBytes else { return nil }
         return out
-    }
-
-    /// One unusable tab (or a duplicate id, or one past 12) is skipped; nil
-    /// only when the value is not a tab list at all.
-    static func sanitizeEditorTabs(_ value: Any?) -> [String: Any]? {
-        guard let raw = value as? [String: Any], let list = raw["tabs"] as? [Any] else { return nil }
-        var tabs: [[String: Any]] = [], ids = Set<String>()
-        let validText: (String, Int) -> Bool = { text, limit in
-            !text.isEmpty && text.count <= limit && !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
-        }
-        for item in list where tabs.count < 12 {
-            guard let tab = item as? [String: Any],
-                  let id = tab["id"] as? String, id.range(of: "^[A-Za-z0-9_-]{1,200}$", options: .regularExpression) != nil, !ids.contains(id),
-                  let title = tab["title"] as? String, validText(title, 200), !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let context = tab["context"] as? String, validText(context, maxString),
-                  let roots = tab["roots"] as? [String], !roots.isEmpty, roots.count <= maxArray,
-                  roots.allSatisfy({ $0.hasPrefix("/") && validText($0, maxString) }) else { continue }
-            ids.insert(id)
-            var seen = Set<String>()
-            tabs.append(["id": id, "title": title, "context": context, "roots": roots.filter { seen.insert($0).inserted }])
-        }
-        let active = raw["active"] as? String
-        return ["tabs": tabs, "active": active.flatMap { ids.contains($0) ? $0 : nil } ?? tabs.first?["id"] ?? NSNull(), "manual": raw["manual"] as? Bool ?? false]
     }
 
     static func safeValue(_ value: Any, depth: Int = 0) -> Any? {

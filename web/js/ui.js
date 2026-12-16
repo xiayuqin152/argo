@@ -538,13 +538,9 @@ export function contextMenu(x, y, items, { wide = false, anchor = null, label = 
   return el;
 }
 document.addEventListener('mousedown', (e) => { if (menuEl && !menuEl.contains(e.target)) closeMenu('outside'); }, true);
-// Window blur includes clicks into the VS Code iframe; a workbench that grabs
-// focus by itself while loading is not the user leaving (main.js decides).
-let focusStolen = () => false;
-export const setFocusStealCheck = (fn) => { focusStolen = fn; };
-window.addEventListener('blur', (event) => {
+window.addEventListener('blur', () => {
   const menu = menuEl;
-  if (menu) setTimeout(() => { if (menu === menuEl && !focusStolen(event)) closeMenu('blur'); }, 0);
+  if (menu) setTimeout(() => { if (menu === menuEl) closeMenu('blur'); }, 0);
 });
 
 // ---------- toasts ----------

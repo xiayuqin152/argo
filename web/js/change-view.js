@@ -140,7 +140,8 @@ class ChangeView {
       this.nav.append(filter, none);
     }
     this.nav.append(list);
-    choose(0);
+    const match = this.source.path && files.findIndex(f => f.absolute === this.source.path || f.path === this.source.path);
+    choose(match > 0 ? match : 0);
   }
   showStatus(message, retry) {
     this.fileRead?.abort();
@@ -196,6 +197,27 @@ class ChangeView {
   }
 }
 
+// Snapshot previews must not consult disk: the proposed contents may not
+// have been written yet, or the original path may already have changed.
+export async function openSnapshot(source) {
+  const { createPatch } = await import('../vendor/code-editor/dist/patch.mjs');
+  const view = new ChangeView(source);
+  if (!view.current()) return;
+  const { before, after, path, title } = source;
+  const patch = before !== after ? createPatch(basename(path), before, after, '', '', { timeout: 80, maxEditLength: 6000 }) : '';
+  view.show(title || '改动预览', () => {
+    if (patch === undefined) {
+      // A large rewrite can be expensive to align. Keep both exact texts.
+      view.nav.hidden = true;
+      view.summary.append('改动范围较大，分栏显示原文与建议内容');
+      view.detail.append(h('div.change-originals', ...[['改动前', before], ['改动后', after]].map(([label, text]) =>
+        h('section', h('b', label), h('pre', { tabIndex: 0 }, text)))));
+      return;
+    }
+    view.list({ files: [{ path: basename(path), edits: [{ patch, message: '两份内容相同' }] }] }, '建议内容与原文对比');
+  });
+}
+
 export function openTurnChanges(changes, source) {
   const view = new ChangeView(source);
   return view.show(changes.partial ? '这段记录中的文件改动' : '本轮文件改动', () => {
@@ -206,6 +228,8 @@ export function openTurnChanges(changes, source) {
 
 function comparisonCaption(compare) {
   if (compare.kind === 'worktree') return '包含已暂存、未暂存和未跟踪的文件';
+  if (compare.kind === 'refs') return [compare.baseRef, compare.headRef].filter(Boolean).join(' → ');
+  if (compare.kind === 'branch') return (compare.baseRef || '共同祖先') + ' → 当前工作区';
   const base = { snapshot: '会话开始时', edit: '首次编辑前', start: '会话开始时的提交', head: '当前提交' }[compare.inferred];
   return `${base || compare.baseRef || '比较起点'} → 当前工作区，可能含其他会话的修改`;
 }
@@ -216,7 +240,7 @@ class GitChanges extends ChangeView {
     this.api = apiFor(source.hostID);
     this.roots = roots;
     this.preferred = preferred;
-    this.kind = source.commit ? 'refs' : source.run ? 'agent' : 'worktree';
+    this.kind = source.review?.mode || (source.commit ? 'refs' : source.run ? 'agent' : 'worktree');
     this.picker = h('select.text.change-repo', { 'aria-label': '选择 Git 仓库', onchange: () => this.load() });
     this.modes = h('div.change-modes', { role: 'group', 'aria-label': '比较范围' });
     if (source.run) {
@@ -289,12 +313,15 @@ class GitChanges extends ChangeView {
     const { ws, run, commit } = this.source;
     this.params = { ws, repo, kind: this.kind };
     if (this.kind === 'agent') this.params.run = run;
+    const { review } = this.source;
+    if (review?.base) this.params.base = review.base;
+    if (review?.head) this.params.head = review.head;
     if (commit) Object.assign(this.params, { base: `${commit}^`, head: commit });
     try {
       const data = await this.api.reviewFiles(this.params, read.signal);
       if (read.signal.aborted || !this.current()) return;
       const files = (data.files || []).map(f => ({
-        ...f, open: !commit, absolute: joinPath(repo, f.path),
+        ...f, open: this.kind !== 'refs' && this.kind !== 'mr', absolute: joinPath(repo, f.path),
         counts: f.binary ? null : { added: f.added, removed: f.removed },
       }));
       this.list({ files, counts: files.length ? data.totals : null }, commit ? `提交 ${commit.slice(0, 10)}` : comparisonCaption(data.compare),
@@ -324,5 +351,5 @@ class GitChanges extends ChangeView {
 
 export function openGitChanges(source, repos, preferred) {
   const view = new GitChanges(source, repos, preferred);
-  return view.show(source.commit ? '提交改动' : '文件改动', () => view.discover());
+  return view.show(source.title || (source.commit ? '提交改动' : '文件改动'), () => view.discover());
 }

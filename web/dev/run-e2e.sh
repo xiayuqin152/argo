@@ -444,6 +444,7 @@ REAL_SCRIPTS=(
   e2e-overview-hosts.mjs
   e2e-statusbar-agents.mjs
   e2e-file-changes.mjs
+  e2e-code-reader.mjs
   e2e-workspace-notes.mjs
   e2e-workspace-status.mjs
   e2e-workspace-lineage.mjs

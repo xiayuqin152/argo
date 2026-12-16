@@ -68,7 +68,7 @@ public enum CommandMenu {
         WebCommandSpec(id: "quickOpen", title: "快速打开…", key: "p", modifiers: [.command]),
         WebCommandSpec(id: "commandPalette", title: "命令面板…", key: "p", modifiers: [.command, .shift]),
         WebCommandSpec(id: "search", title: "在全部终端中搜索…", key: "f", modifiers: [.command, .shift]),
-        WebCommandSpec(id: "gitPanel", title: "源代码管理", key: "g", modifiers: [.command, .shift]),
+        WebCommandSpec(id: "gitPanel", title: "查看工作区改动", key: "g", modifiers: [.command, .shift]),
         WebCommandSpec(id: "agentsPanel", title: "Agent 会话信息", key: "a", modifiers: [.command, .shift]),
         WebCommandSpec(id: "overview", title: "总览", key: "o", modifiers: [.command, .shift]),
         WebCommandSpec(id: "nextAttention", title: "下一个等你处理的 Agent", key: "j", modifiers: [.command, .control]),
@@ -87,10 +87,8 @@ public enum CommandMenu {
 
     public static let view: [WebCommandSpec] = [
         WebCommandSpec(id: "toggleSidebar", title: "显示/隐藏侧栏", key: "b", modifiers: [.command, .shift]),
-        WebCommandSpec(id: "toggleCode", title: "显示/隐藏编辑器", key: "b", modifiers: [.command]),
-        WebCommandSpec(id: "toggleCodeFocus", title: "编辑器专注模式", key: "e", modifiers: [.command, .shift]),
-        WebCommandSpec(id: "togglePanel", title: "显示/隐藏终端", key: "j", modifiers: [.command]),
-        WebCommandSpec(id: "splitEditor", title: "拆分编辑器", key: "\\", modifiers: [.command]),
+        WebCommandSpec(id: "workspaceFiles", title: "显示/隐藏文件面板", key: "b", modifiers: [.command]),
+        WebCommandSpec(id: "focusFiles", title: "聚焦文件树", key: "e", modifiers: [.command, .shift]),
         WebCommandSpec(id: "splitTerminal", title: "向右拆分终端", key: "d", modifiers: [.command]),
         WebCommandSpec(id: "splitTerminalDown", title: "向下拆分终端", key: "d", modifiers: [.command, .shift]),
         // ⌥⌘I: broadcast in a terminal tab; with a browser pane focused the page

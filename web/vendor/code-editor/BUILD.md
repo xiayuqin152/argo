@@ -5,7 +5,7 @@ the embedded application. From the repository root, run
 
 ```sh
 work="$(mktemp -d)"
-cp web/vendor/code-editor/{package.json,package-lock.json,entry.js,extra.js,build.mjs} "$work"/
+cp web/vendor/code-editor/{package.json,package-lock.json,entry.js,extra.js,patch.js,build.mjs} "$work"/
 (cd "$work" && npm ci && node build.mjs)
 diff -ru web/vendor/code-editor/dist "$work/dist"
 diff -u web/vendor/code-editor/LICENSES.txt "$work/LICENSES.txt"

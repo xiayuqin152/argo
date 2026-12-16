@@ -6,11 +6,10 @@ import { api, apiFor } from './api.js';
 import { activeHostID, hostDirectory, HostScopedMap, workspaceKey } from './host-client.js';
 import { LAYOUT_LAST_WS, LAYOUT_LAST_WS_SAVED_AT, LAYOUT_SAVED_AT, LAYOUT_WS, storageSlot } from './host-storage.js';
 import { AUTO_RESUME_DEFAULT } from './usage.js';
-import { SIDEBAR_DEFAULT_PX, UI_VERSION, sanitizeEditorTabs, sanitizeFloatingTerminal, persistableUi, staleLayoutWrite, upgradeUi } from './layout-model.js';
+import { SIDEBAR_DEFAULT_PX, UI_VERSION, sanitizeFloatingTerminal, staleLayoutWrite, upgradeUi } from './layout-model.js';
 import { hydrateNativeLayout, publishNativeLayout } from './native-layout.js';
 import { flushLayoutSync, layoutSaved } from './layout-sync.js';
 import { inNativeShell, post } from './bridge.js';
-import { editorRoots, editorDefaultRoot, editorOpensByDefault, editorUsesAllRoots } from './contexts.js';
 import { normalizeFontFamily } from './termfont.js';
 import { applyExternalSettings, changedFields, mergeSettings } from './settings-sync.js';
 import { DEFAULT_BROWSER_DARK_MODE, browserDarkMode, validBrowserDarkExceptions } from './browser-dark-model.js';
@@ -44,14 +43,10 @@ delete savedSettings.notify;
 export function defaultUi() {
   return {
     ctx: null,                 // current context key
-    contexts: {},              // key -> {tabs: [{id, tree, focus}], active, lastRoot, editor: {open, root}}
-    sizes: { sidebar: SIDEBAR_DEFAULT_PX, code: 0.46 },   // code: share of center+code width
-    codeHidden: false,         // workspace editor visibility, independent of terminal context
-    codeFocused: false,        // editor focus mode (Project/Agent areas hidden, iframes alive)
-    codeFocusRestore: null,    // pre-focus {codeHidden,sidebarHidden}, per workspace
-    editorTabs: null,          // durable {tabs:[{id,title,context,roots}], active, manual}
+    contexts: {},              // key -> {tabs: [{id, tree, focus}], active, lastRoot}
+    sizes: { sidebar: SIDEBAR_DEFAULT_PX },
     floatingTerminal: null,    // global borrowed terminal + geometry, carried to the workspace on screen
-    editorState: UI_VERSION,   // this record's schema version (layout-model.js UI_STEPS)
+    editorState: UI_VERSION,   // this record's schema version (layout-model.js upgradeUi)
     sidebarHidden: false,
     selected: [],              // trunk repo paths pinned in front ("已选仓库")
     moreOpen: false,
@@ -91,7 +86,6 @@ export const app = {
   get ws() { return this.workspaces.find((w) => w.id === this.wsId) || null; },
   settings: trackedSettings(settingsValue),
   ui: defaultUi(),
-  editorChosen: false,     // the user set editor visibility this page session; ends the narrow-window default
   terms: new HostScopedMap(),      // terminal id -> info (current workspace)
   agents: new HostScopedMap(),     // run -> summary (current workspace)
   agentsByWs: new HostScopedMap(), // wsId -> summaries
@@ -125,7 +119,7 @@ export const isFocusedWs = (ws) => !!ws && ws.id === app.wsId && (!ws.hostID || 
 export const stampHost = (rows, hostID) => rows.map((row) => ({ ...row, hostID }));
 
 // Explicit Project mutations reload authoritative derived views. Session/UI
-// state and editor instances are never recreated to propagate directory changes.
+// state and pane instances are never recreated to propagate directory changes.
 export async function refreshProjectViews() {
   const hostID = activeHostID(), api = apiFor(hostID);
   const settles = viewsStale;
@@ -256,13 +250,12 @@ export function loadUi(wsId, hostID = activeHostID()) {
   const saved = up.value;
   const ui = { ...d, ...saved, sizes: { ...d.sizes, ...(saved.sizes && typeof saved.sizes === 'object' ? saved.sizes : {}) }, contexts: saved.contexts && typeof saved.contexts === 'object' && !Array.isArray(saved.contexts) ? saved.contexts : {} };
   ui.editorState = UI_VERSION;
-  ui.editorTabs = sanitizeEditorTabs(saved.editorTabs);
   ui.floatingTerminal = sanitizeFloatingTerminal(saved.floatingTerminal);
   // Seed write state for an already up-to-date record so unchanged boots and
   // switches skip redundant localStorage writes and full-host native IPC scans.
   const wkey = workspaceKey(hostID, wsId);
   if (stored.editorState === UI_VERSION && !layoutWriteState.has(wkey)) {
-    layoutWriteState.set(wkey, { fingerprint: layoutFingerprint(persistableUi(ui)), at: storedAt });
+    layoutWriteState.set(wkey, { fingerprint: layoutFingerprint(ui), at: storedAt });
   }
   return ui;
 }
@@ -289,7 +282,6 @@ export function persistUi(hostID, wsId, ui, at = Date.now()) {
     return false;
   }
   bus.emit('layout-saving', { hostID, wsID: wsId, contexts: ui.contexts });
-  ui = persistableUi(ui);
   const fingerprint = layoutFingerprint(ui);
   const key = workspaceKey(hostID, wsId);
   const previous = layoutWriteState.get(key);
@@ -418,24 +410,6 @@ export function ctxUi(key) {
   let c = app.ui.contexts[key];
   if (!c) { c = { tabs: [], active: null, lastRoot: null }; app.ui.contexts[key] = c; }
   return c;
-}
-
-export const newEditorTabID = () => Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
-export function ensureEditorTabs(ws, key = app.ui.ctx) {
-  if (!ws) return null;
-  if (app.ui.editorTabs) return app.ui.editorTabs;
-  const state = { tabs: [], active: null, manual: true };
-  // No stored tabs: one default editor for the current context, never one per root.
-  const open = editorOpensByDefault(ws, key);
-  const root = editorDefaultRoot(ws, key, app.ui.contexts[key]?.lastRoot);
-  const roots = editorUsesAllRoots(ws, key) ? editorRoots(ws, key) : root && ws.roots.some(r => r.path === root) ? [root] : [];
-  if (open && roots.length) {
-    const tab = { id: newEditorTabID(), title: roots.length === 1 ? roots[0].split('/').filter(Boolean).pop() || '/' : key.slice(5), context: key, roots };
-    state.tabs.push(tab); state.active = tab.id;
-  }
-  app.ui.codeHidden = !open;
-  app.ui.editorTabs = state;
-  return state;
 }
 
 export const layoutBlockStatus = () => layoutBlock;

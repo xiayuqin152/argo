@@ -1,6 +1,6 @@
 // 「性能模式」: 高性能（默认） / 省内存. Pure single source of truth for
-// high vs eco resource profiles across editor unloading, terminal/WebGL pools,
-// editor tab/frame caps, and quick-open cache.
+// high vs eco resource profiles across terminal/WebGL pools
+// and the quick-open cache.
 export const PERFORMANCE_MODES = Object.freeze(['high', 'eco']);
 export const DEFAULT_PERFORMANCE_MODE = 'high';
 export const PERFORMANCE_MODE_LABELS = Object.freeze({
@@ -13,9 +13,6 @@ export const normalizePerformanceMode = (value) => (validPerformanceMode(value) 
 
 export const PERFORMANCE_PROFILES = Object.freeze({
   high: Object.freeze({
-    editorUnload: Object.freeze({ idleMs: Infinity, maxHidden: 16 }),
-    editorTabs: 32,
-    editorFrames: 24,
     termPool: Object.freeze({
       max: 128,
       warning: 128,
@@ -30,9 +27,6 @@ export const PERFORMANCE_PROFILES = Object.freeze({
     }),
   }),
   eco: Object.freeze({
-    editorUnload: Object.freeze({ idleMs: 10 * 60 * 1000, maxHidden: 3 }),
-    editorTabs: 12,
-    editorFrames: 12,
     termPool: Object.freeze({
       max: 40,
       warning: 20,

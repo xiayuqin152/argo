@@ -17,7 +17,6 @@ import { errorLine } from './error-model.js';
 import { rootKey, contextRoots, contextLabel } from './contexts.js';
 import { storageSlot, LAYOUT_WS } from './host-storage.js';
 import { upgradeUi } from './layout-model.js';
-import { hasCap, CAP } from './caps.js';
 
 const removalPlanCache = new WeakMap();
 function removalPlanOf(e) {
@@ -89,7 +88,6 @@ function localProtection() {
     return upgraded && !upgraded.newer ? { ws, ui: upgraded.value } : null;
   }).filter(Boolean);
   const terminalByPath = new Map();
-  const editorByPath = new Map();
   for (const { ws, ui } of layouts) {
     for (const [key, c] of Object.entries(ui.contexts || {})) {
       if (!Array.isArray(c?.tabs) || !c.tabs.length) continue;
@@ -98,7 +96,7 @@ function localProtection() {
       const tabs = c.tabs;
       const current = ui.ctx === key && c.active;
       const item = {
-        label: `${contextLabel(ws, key).name || key} · ${tabs.length} 个终端标签${c.active ? `（${c.active}）` : ''}${current ? ' · 当前上下文' : ''}`,
+        label: `${contextLabel(ws, key).name || key} · ${tabs.length} 个标签${c.active ? `（${c.active}）` : ''}${current ? ' · 当前上下文' : ''}`,
         stamp: JSON.stringify([ws.id, key, c.active, tabs.map((t) => [t.id, t.tree, t.focus])]),
       };
       for (const p of new Set(roots)) {
@@ -107,38 +105,19 @@ function localProtection() {
         bucket.push(item);
       }
     }
-    const editors = ui.editorTabs;
-    for (const tab of editors?.tabs || []) {
-      if (!(tab.roots?.length)) continue;
-      const item = {
-        label: `${tab.title || tab.id} · 编辑器标签${tab.id === editors.active ? ' · 当前' : ''}`,
-        stamp: JSON.stringify([ws.id, tab.id, tab.title, tab.context, tab.roots, editors.active]),
-      };
-      for (const p of new Set(tab.roots)) {
-        let bucket = editorByPath.get(p);
-        if (!bucket) { bucket = []; editorByPath.set(p, bucket); }
-        bucket.push(item);
-      }
-    }
   }
   const byLabel = (a, b) => a.label.localeCompare(b.label) || a.stamp.localeCompare(b.stamp);
   const terminalReasonByPath = new Map();
   for (const [p, items] of terminalByPath) {
     items.sort(byLabel);
-    terminalReasonByPath.set(p, { kind: 'context', label: `最近打开的 ${items.length} 个终端上下文`, items });
-  }
-  const editorReasonByPath = new Map();
-  for (const [p, items] of editorByPath) {
-    items.sort(byLabel);
-    editorReasonByPath.set(p, { kind: 'context', label: `最近打开的 ${items.length} 个编辑器上下文`, items });
+    terminalReasonByPath.set(p, { kind: 'context', label: `最近打开的 ${items.length} 个工作区上下文`, items });
   }
   return (path) => {
     const info = mrSource?.available?.() ? mrSource.info(path) : null;
     const mrReason = info?.mr ? M.mrKeepReason(info.mr) : null;
     const termReason = terminalReasonByPath.get(path);
-    const edReason = editorReasonByPath.get(path);
-    if (!mrReason && !termReason && !edReason) return { reasons: [], stamp: '[]' };
-    const reasons = [mrReason, termReason, edReason].filter(Boolean);
+    if (!mrReason && !termReason) return { reasons: [], stamp: '[]' };
+    const reasons = [mrReason, termReason].filter(Boolean);
     return { reasons, stamp: JSON.stringify(reasons) };
   };
 }
@@ -628,7 +607,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
         h('div.wt-reasons', M.rescueText(r))),
       h('td.wt-actions',
         h('button.btn.sm', { type: 'button', disabled: all, title: note || null, onclick: () => checkoutRescued(r) }, '新建 worktree…'),
-        hasCap(CAP.editor) ? h('button.btn.sm', { type: 'button', onclick: () => reviewRescued(r) }, '审阅提交') : null,
+        h('button.btn.sm', { type: 'button', onclick: () => reviewRescued(r) }, '审阅提交'),
         h('button.btn.sm.danger', { type: 'button', disabled: all, title: note || null, onclick: () => deleteRescued(r) }, '删除…')));
     const th = (t) => h('th', { scope: 'col' }, t);
     listEl.replaceChildren(h('div.wt-scroll', h('table.wt-table',

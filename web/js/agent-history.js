@@ -54,7 +54,7 @@ const availability = () => historyScopeAvailability({
 const currentScope = () => historyScope(scope, availability());
 const effectiveFilters = () => ({ ...filters, ...historyScopeFilters(currentScope(), { wsId: app.wsId, projectId: app.ws?.projectId }) });
 const visible = () => mounted && active && !document.hidden && root?.isConnected
-  && !root.closest('[hidden], #main.settings-active, #main.code-focus');
+  && !root.closest('[hidden], #main.settings-active');
 
 // A normal working/state/clock event leaves history alone. Remember only the
 // resolved title, and merge actual changes per host/workspace on the existing
@@ -749,7 +749,6 @@ export function initAgentHistoryPanel(node) {
   bus.on('right-panel', (mode) => { if (mode === 'history') show(); else pause(); });
   bus.on('settings-external', syncPanelMode);
   bus.on('settings-visibility', syncPanelMode);
-  bus.on('code-visibility', syncPanelMode);
   bus.on('hosts', () => {
     const before = panelHost;
     refreshHostChoices();

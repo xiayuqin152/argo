@@ -1,22 +1,18 @@
-// Drag files and images to agents (docs/api.md v1.17) and save VS Code
-// before an agent terminal gets the focus.
-//
+// Drag files and images to agents.
 // Drop targets: any terminal pane, a sidebar agent row, or an Agent session
-// tab (team/history). The last three mean that pane's own Agent terminal. A drag from the embedded
-// VS Code carries URIs (drop-format.js lists the measured types) and becomes
+// tab (team/history). The last three mean that pane's own Agent terminal. A drag from
+// an external editor carries URIs (drop-format.js lists the measured types) and becomes
 // `@<path relative to the terminal's cwdNow>`; a drag from the Mac carries
 // File objects, which go to POST /api/upload first and become the returned
 // dev-machine paths. Agent terminals get a bracketed paste, never Enter, through
 // delivery.js (queued while the Agent works, v1.22 #6).
 import { pageKey } from './page-key.js';
-import { h, bus, cliLabel, asset, ensureStylesheet } from './util.js';
-import { app } from './state.js';
+import { h, cliLabel, asset, ensureStylesheet } from './util.js';
 import { clientFor, pageHostID } from './host-client.js';
 import { clearAuthFailed, reportUnauthorized } from './host-auth.js';
 import { toast } from './ui.js';
-import { paneOf, captureDropTarget, writeTo, focusTerminal, setUnsavedFiles, pasteWatchers } from './terminals.js';
+import { paneOf, captureDropTarget, writeTo, focusTerminal, pasteWatchers } from './terminals.js';
 import { deliver } from './delivery.js';
-import { sendBridge, onBridge } from './vsbridge.js';
 import { hasFiles, isVscodeDrag, vscodePaths, safeForTerminal, dropText, dropPaste, overlayText, targetName, checkFiles, fmtBytes } from './drop-format.js';
 import { isRemoteDrag, readRemoteDrag, macLocalPath } from './xfer-format.js';
 import { transferDrop, pastedPathInfo, uploadPastedPath } from './xfer.js';
@@ -188,25 +184,5 @@ pasteWatchers.push(async (pane, text) => {
     else toast('上传 Mac 文件失败：' + (m?.error || 'Mac 没有回应'), 'err');
   } } });
 });
-
-// ---------- save VS Code before an agent terminal gets the focus ----------
-// `holder` is the agent pane known to hold the focus; focus moving anywhere
-// else (another pane, the VS Code iframe, the sidebar) clears it, so only a
-// real focus change into an agent terminal saves.
-let holder = null;
-document.addEventListener('focusin', (e) => { if (holder && !paneOfKey(holder)?.el.contains(e.target)) holder = null; }, true);
-function saveBeforeAgent(key) {
-  const p = paneOfKey(key);
-  if (!p?.agent || holder === key) return;
-  holder = key;
-  sendBridge({ type: 'saveAll', context: app.ui.ctx });
-}
-const paneOfKey = (key) => (typeof key === 'string' && key.startsWith('terminal:') ? paneOf(key.slice('terminal:'.length)) : null);
-bus.on('terminal-will-focus', saveBeforeAgent); // pointerdown on the pane, or focus() from code
-bus.on('terminal-focus', saveBeforeAgent);      // keyboard focus (Tab) has no "before"; already sent otherwise
-// UD-07: loomd counts the files that save could not write (on connect and on
-// every change); the Agent panes of this workspace say so in their header.
-// Only the current bridge socket delivers, so the count is app.wsId's.
-onBridge('unsaved', (m) => setUnsavedFiles(app.wsId, Number.isInteger(m.count) ? m.count : 0));
 
 export const _debug = { targetOf };

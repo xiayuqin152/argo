@@ -8,7 +8,8 @@ import { openPathMenu } from './path-menu.js';
 import { fileApiErrorMessage } from './file-api-error.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 
-export const rightPanel = () => app.settings.rightPanel || (app.settings.workspaceMode === 'session' ? 'none' : 'files');
+export const rightPanel = () => app.settings.rightPanel === 'editor' ? 'files'
+  : app.settings.rightPanel || (app.settings.workspaceMode === 'session' ? 'none' : 'files');
 export function setRightPanel(mode) {
   app.settings.rightPanel = mode; saveSettings(); bus.emit('right-panel', mode);
 }
@@ -104,7 +105,16 @@ function reset(preserveRoot = false) {
   list.replaceChildren(); hint.textContent = '';
 }
 function chooseMode(next) { mode = next; nameBtn.setAttribute('aria-pressed', String(mode === 'name')); contentBtn.setAttribute('aria-pressed', String(mode === 'content')); search.placeholder = mode === 'name' ? '查找文件…' : '搜索文件内容…'; refreshFiles(); }
-export function focusFileSearch() { setRightPanel('files'); renderFiles(); search?.focus(); }
+export function focusTree() {
+  setRightPanel('files');
+  (list?.querySelector('[aria-selected=true], [role=treeitem], .files-hit') || search)?.focus();
+}
+export function focusFileSearch(next = 'name') {
+  setRightPanel('files');
+  if (mode !== next) chooseMode(next);
+  search?.focus();
+  search?.select();
+}
 export function renderFiles() {
   if (!el) return;
   const roots = contextRoots(app.ws, app.ui.ctx) || [];

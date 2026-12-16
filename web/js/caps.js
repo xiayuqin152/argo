@@ -11,7 +11,7 @@
 import { bus } from './util.js';
 
 export const CAP = {
-  editor: 'editor',              // server has a local VS Code editor (not D39 local Mac)
+  source: 'files.source',        // text revisions and symbol navigation on this host
   desktopRouter: 'desktop.router', // this daemon is the Mac app's local serve: GET /api/hosts and /api/hosts/{id}/…
 };
 

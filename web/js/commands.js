@@ -163,6 +163,14 @@ function onKeyDown(e) {
   const captureOwned = capturingShortcut && (!captureRepeatCode || (e.repeat && e.code === captureRepeatCode));
   if (isImeOwned(e) || captureOwned) return;
   if (!(e.metaKey || e.ctrlKey || e.altKey)) return;
+  // CodeMirror handles editing and navigation in its own keymap. Keep app
+  // shortcuts (open, close, switch tabs, sidebars) outside that set.
+  if (e.target.closest?.('.cm-editor') && !dialogOpen()) {
+    const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+    if (mod && !e.altKey && (e.shiftKey ? ['KeyO', 'KeyF'] : ['KeyT', 'KeyS', 'KeyL', 'KeyF', 'KeyH', 'KeyD']).includes(e.code)) return;
+    if (e.ctrlKey && !e.metaKey && (e.code === 'KeyG' || isMac && e.code === 'Minus')) return;
+    if (!isMac && e.altKey && (e.code === 'ArrowLeft' || e.code === 'ArrowRight')) return;
+  }
   const eventKey = codeKey(e.code || '');
   if (!eventKey) return;
   const inTerminal = !!e.target.closest?.('.xterm');
@@ -182,7 +190,7 @@ function onKeyDown(e) {
 }
 
 // `entries`: more native entry points on window.loom (e.g. browser(event) for the Mac shell, v1.8)
-export function installKeys(entries = {}) {
+export function installKeys(entries = {}, paneCommand) {
   window.addEventListener('keydown', onKeyDown, true);
   // The Mac shell injects `window.loom.shell` before page scripts (D49); keep
   // it when this replaces window.loom, or every capability check would turn
@@ -191,7 +199,8 @@ export function installKeys(entries = {}) {
   window.loom = Object.freeze({
     ...(shell ? { shell } : {}),
     ...entries,
-    command: (id, source) => (typeof id === 'string' ? runShortcut(id, source) : false),
+    command: (id, source) => typeof id === 'string' &&
+      (consumeDialogShortcut(id) || paneCommand?.(id, source) || runFrom(id, source || 'command')),
     commands: () => [...cmds.keys()],
   });
 }

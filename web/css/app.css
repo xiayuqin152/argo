@@ -50,7 +50,6 @@
   --worktree-sidebar: #2a2a2a;    /* left context tree: the one "raised" column */
   --worktree-sidebar-accent: #353535;
   --worktree-sidebar-ring: #737373; /* R3b Orca 选中卡片 ring，对齐 Orca dark token */
-  --editor-surface: #1e1e1e;      /* VS Code area while loading */
   --pane: #141414;                /* derived: terminal pane card, between background and card */
   --chat-surface: var(--background); /* conversation reading canvas: dark canvas, paper-white --pane in light */
   --persona-sidebar: #1d1d1d;
@@ -120,8 +119,6 @@
   --shadow-edge: 0 4px 12px rgba(0, 0, 0, .35);
   --image-stage: #18191c;
   --hl-kw: #c792ea; --hl-str: #a5d6a7; --hl-num: #f2cc60; --hl-com: #8b949e; --hl-tag: #7ee787; --hl-attr: #79c0ff;
-  /* the VS Code frame while it loads (VS Code itself keeps its own theme) */
-  --code-skel-bg: #1f1f1f; --code-skel-rail: #181818; --code-skel-line: #2b2b2b; --code-skel-bar: #2a2a2a;
   /* marks drawn on the terminal canvas: command blocks, the Agent rail flash, link hints.
      They follow the scheme's mode (data-term-mode), not the appearance. */
   --mark-prompt: #5a7898; --mark-run: #f0c674; --mark-ok: #b5bd68; --mark-fail: #d54e53;
@@ -988,7 +985,6 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   inset: auto 13px 0; height: 2px; background: var(--nav-ink); opacity: 1;
 }
 [data-workspace-mode="session"] .tab:not(:hover,:focus-within) > .close { opacity: 0; }
-[data-workspace-mode="session"] .tabbar .editor-toggle,
 [data-workspace-mode="session"] .tabbar.solo-chat .tab-new { display: none; }
 
 /* In a single conversation the tab already carries the title and status.
@@ -1565,48 +1561,6 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 body.dragging iframe { pointer-events: none; }
 body.dragging { cursor: col-resize; user-select: none; }
 
-/* ---------- right: VS Code ---------- */
-#code { width: var(--code-w, 50%); flex: none; display: flex; flex-direction: column; background: var(--surface-canvas); border-left: 1px solid var(--seam); min-width: 0;
-  container-type: inline-size; container-name: code; }
-#code.collapsed { display: none; }
-/* Editor focus mode: hide the app's Project/Agent columns, keep the editor
-   tabs, its iframe and every native process untouched. The flag lives per
-   workspace (layout-model `codeFocused`); split sizes are never rewritten. */
-#main.code-focus #sidebar, #main.code-focus #center { display: none; }
-#main.code-focus > .col-sash { display: none; }
-#main.code-focus #code { flex: 1 1 auto; width: auto; border-left: 0; }
-/* Editor bar: same height/surface/button metrics as the terminal tab bar. */
-.code-bar { height: var(--density-chrome); flex: none; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 10px;
-  background: var(--surface-chrome); border-bottom: 1px solid var(--seam); min-width: 0; color: var(--muted-foreground); }
-.code-bar .code-title { flex: none; font-size: var(--fs-sm); font-weight: 600; letter-spacing: .05em; color: var(--muted-foreground); }
-.code-bar .fill { flex: 1; min-width: 4px; }
-.code-bar .code-dir { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; }
-.code-bar .code-dir .ic { display: inline-flex; width: 14px; height: 14px; flex: none; }
-.code-bar .code-dir .ic svg { width: 14px; height: 14px; }
-.code-bar .code-review-scope { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--foreground); font-size: var(--fs-md); }
-.code-bar .code-back { flex: none; height: 24px; }
-/* E-04: the terminal moved to another context; the editor offers the way over. */
-/* E-09: a file changed on disk under unsaved edits. */
-.code-bar .code-conflict { flex: none; height: 22px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--status-warn); }
-.code-bar .code-follow { flex: none; height: 22px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.code-bar .code-tools { display: flex; align-items: center; gap: 2px; flex: none; }
-.code-bar .icon-btn { width: 28px; height: 28px; }
-.code-body { flex: 1; min-height: 0; position: relative; }
-.code-frame { position: absolute; inset: 0; }
-.code-frame iframe { width: 100%; height: 100%; border: 0; display: block; background: var(--code-skel-bg); }
-.skeleton { position: absolute; inset: 0; display: grid; grid-template-columns: 48px 240px 1fr; background: var(--code-skel-bg); }
-.skeleton .act { background: var(--code-skel-rail); border-right: 1px solid var(--code-skel-line); }
-.skeleton .side { background: var(--code-skel-rail); border-right: 1px solid var(--code-skel-line); padding: 14px 12px; }
-.skeleton .ed { padding: 44px 24px; }
-.skeleton .bar { height: 8px; border-radius: 4px; background: var(--code-skel-bar); margin-bottom: 12px; animation: pulse 1.4s var(--ease) infinite; }
-.skeleton .msg { position: absolute; left: 0; right: 0; bottom: 18px; text-align: center; color: var(--muted-foreground); font-size: var(--fs-md); }
-@keyframes pulse { 50% { opacity: .45; } }
-.code-off { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: var(--muted-foreground); font-size: var(--fs-md); padding: 24px; }
-.skeleton .code-retry { position: absolute; left: 50%; bottom: 44px; transform: translateX(-50%); }
-/* E-03: the current context first, its repositories, then another directory. */
-.code-off .code-open { display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0; max-width: 320px; }
-.code-off .code-open p { margin: 0 0 4px; }
-.code-off .code-open .btn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dependency-install { display: grid; gap: 8px; max-width: min(560px, calc(100% - 32px)); text-align: center; }
 .dependency-summary { margin: 0; color: var(--foreground); font-size: var(--fs-md); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Shared error view (error-detail.js): summary, collapsed original text, copy. */
@@ -1619,13 +1573,9 @@ body.dragging { cursor: col-resize; user-select: none; }
 .dependency-actions { display: flex; gap: 8px; justify-content: center; }
 
 /* ---------- settings page (the sidebar stays usable) ---------- */
-#main.settings-active #center, #main.settings-active #code, #main.settings-active .col-sash { display: none; }
+#main.settings-active #center, #main.settings-active .col-sash { display: none; }
 @media (max-width: 1120px) { #main.settings-active #sidebar { display: none; } }
 #settings[hidden] { display: none; }
-
-@media (max-width: 980px) {
-  .code-bar .code-title { display: none; }
-}
 
 /* ---------- Agent session pane (team / history tab, not a fourth column) ---------- */
 .dialog.session-info { width: min(640px, 94vw); border-radius: 18px; }
@@ -2717,10 +2667,6 @@ mark.set-hit { background: var(--data-match); color: inherit; border-radius: 2px
 .ts-group-more { width: 100%; border: 0; text-align: left; font: inherit; font-size: var(--fs-sm); cursor: pointer; border-radius: var(--radius-xs); }
 .ts-group-more:hover .ts-group-count, .ts-group-more:focus-visible .ts-group-count { color: var(--link); text-decoration: underline; }
 
-.vscode-missing .strong { color: var(--foreground); font-weight: 600; font-size: var(--fs-lg); margin: 0 0 6px; }
-.vscode-missing p { margin: 4px 0; }
-.vscode-missing code { display: block; margin-top: 4px; padding: 4px 6px; background: var(--wash); border-radius: 4px; word-break: break-all; user-select: all; }
-.vscode-missing .row { display: flex; gap: 8px; justify-content: center; margin-top: 10px; }
 .no-project .brand-mark { display: block; width: 40px; height: 40px; margin: 0 auto 14px; }
 .no-project h3 { margin: 0 0 6px; font-size: var(--fs-xl); font-weight: 600; color: var(--foreground); }
 .no-project p { margin: 0 auto 16px; color: var(--muted-foreground); font-size: var(--fs-md); max-width: 360px; line-height: 1.6; }

@@ -25,7 +25,6 @@ import { errorLine } from './error-model.js';
 import { rootKey, contextRoots } from './contexts.js';
 import { openReview } from './review.js';
 import { openCheckpointComparison, snapshotPicker } from './checkpoint-compare.js';
-import { hasCap, CAP } from './caps.js';
 import { originText, sizeText, driftLines, agentMessage, stagedRefs, pruneSummary, timeText, deltaText, restoreLabel, userNote, costText, groupByDir, restorePaths, skippedDirsText, autoHintRun, untrackedText, confirmedFiles, unconfirmedReason } from './checkpoints-model.js';
 import { isDeliveryUnknown, queuedMessage, nativeLabel } from './delivery-model.js';
 
@@ -241,7 +240,7 @@ export async function openCheckpoints(ws = app.ws) {
           try { await wsApi(ws).updateCheckpointNote(ws.id, cp.id, note); await paint(); }
           catch (e) { toastError('保存备注失败：', e); }
         } }, '备注'),
-        hasCap(CAP.editor) ? h('button.btn.sm', { type: 'button', onclick: () => compare(ws, cp), title: '把检查点快照和当前工作区在内嵌 VS Code 中对比' }, icon('diff'), '与当前对比') : null,
+        h('button.btn.sm', { type: 'button', onclick: () => compare(ws, cp), title: '比较检查点快照与当前工作区' }, icon('diff'), '与当前对比'),
         h('button.btn.sm', { type: 'button', onclick: () => openPlan(ws, cp), title: '先查看将改写和删除的文件，确认后恢复' }, icon('restore'), '恢复…')));
   };
   const body = h('div.ck-dialog', picker.el, hint, autoLine, offLine, err, list, usage);

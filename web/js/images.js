@@ -195,7 +195,7 @@ export async function viewImage(file, opts = {}) {
   let zoom = 1;
   let imgFailed = false;
   let heading = null;
-  let dialogBox = null;
+  let dialogBox = null, closeViewer;
   let lastWheelStepAt = 0;
   let swipe = null;
 
@@ -219,32 +219,22 @@ export async function viewImage(file, opts = {}) {
     label.textContent = Math.round(zoom * 100) + '%';
   };
   const act = (text, fn) => h('button.btn.sm', { type: 'button', onclick: fn }, text);
-  const openCodeBtn = act('在 VS Code 打开', () => {
+  const openFileBtn = act('在标签页打开', () => {
     const f = currentFile();
-    const s = currentSrc();
-    if (f.path) bus.emit('open-path', { ctx: f.ctx, path: f.path, terminal: f.terminal });
-    else {
-      const image = s.startsWith('data:') ? s : imgDataURL(img);
-      if (image) bus.emit('code-image', { ctx: f.ctx, image });
-    }
+    if (f.path) { closeViewer(null, { restoreFocus: false }); bus.emit('open-path', f); }
   });
-  const syncOpenCode = () => {
-    const f = currentFile();
-    const s = currentSrc();
-    const canOpen = !!(f.path || s.startsWith('data:') || (!imgFailed && img.naturalWidth > 0 && img.naturalHeight > 0));
-    openCodeBtn.disabled = !canOpen;
-  };
+  const syncOpenFile = () => { openFileBtn.hidden = !currentFile().path; };
   img.addEventListener('load', () => {
     if (img.getAttribute('src') !== mediaURL(currentSrc())) return;
     imgFailed = false;
     error.textContent = '';
-    syncOpenCode();
+    syncOpenFile();
   });
   img.addEventListener('error', () => {
     if (img.getAttribute('src') !== mediaURL(currentSrc())) return;
     imgFailed = true;
     error.textContent = '图片无法读取，临时路径可能已过期或文件已移走。';
-    syncOpenCode();
+    syncOpenFile();
   });
 
   const prevBtn = multi ? h('button.image-nav.image-nav-prev', {
@@ -303,7 +293,7 @@ export async function viewImage(file, opts = {}) {
     if (heading) heading.textContent = item.title;
     if (counter) counter.textContent = `${index + 1} / ${items.length}`;
     syncNav(true);
-    syncOpenCode();
+    syncOpenFile();
     return true;
   };
   const step = (delta) => goTo(index + delta);
@@ -315,7 +305,7 @@ export async function viewImage(file, opts = {}) {
     act('适合窗口', resetZoom),
     counter,
     act('复制图片', async () => { try { await copyImage(currentFile(), currentSrc(), img); } catch (e) { toastError('', e); } }),
-    openCodeBtn,
+    openFileBtn,
     h('span.sub', inNativeShell() ? '拖动图片可导出到 Finder / 飞书' : '可拖动或下载图片'));
 
   const viewport = h('div.image-viewport', {
@@ -357,7 +347,7 @@ export async function viewImage(file, opts = {}) {
   const viewer = h('div.image-viewer', tools, error, viewportWrap, filmstrip);
 
   syncNav(false);
-  syncOpenCode();
+  syncOpenFile();
 
   const onKeyDown = (e) => {
     if (e.isComposing || e.keyCode === 229) return;
@@ -401,12 +391,13 @@ export async function viewImage(file, opts = {}) {
       title: current().title,
       body: viewer,
       center: true,
-      init: ({ box }) => {
+      init: ({ box, close }) => {
         dialogBox = box;
+        closeViewer = close;
         box.classList.add('image-dialog');
         heading = box.querySelector('header h2');
         syncNav(true);
-        syncOpenCode();
+        syncOpenFile();
       },
       onDispose: cleanup,
     });

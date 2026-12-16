@@ -7,6 +7,10 @@ import {
 } from '../vendor/code-editor/dist/editor.mjs';
 import { applySourceChanges, sourceFormat, sourceBody, positionAt, offsetAt, sourceLanguage, indentation } from './code-source-model.js';
 import { h, icon, asset, ensureStylesheet, isMac } from './util.js';
+import { refreshNavigation, navigateSource } from './code-navigation.js';
+import { registerSource, stageCodeContext, forgetSource } from './code-context.js';
+import { apiFor } from './api.js';
+import { focusFileSearch } from './file-explorer.js';
 import { contextMenu, toastError } from './ui.js';
 
 const legacy = {
@@ -50,6 +54,7 @@ export class CodeView {
   constructor(pane, snapshot) {
     ensureStylesheet('code-view', asset('/css/code-view.css'));
     this.pane = pane;
+    this.version = 1;
     this.format = sourceFormat(pane.edit.draft);
     this.baseline = pane.edit.draft;
     const name = sourceLanguage(pane.file.path);
@@ -67,6 +72,8 @@ export class CodeView {
     this.footer = h('div.code-meta', h('span', name), h('span.code-encoding', (this.format.bom ? 'UTF-8 BOM' : 'UTF-8') + ' · ' + eol), h('div.fill'), wrap, this.label);
     this.toolbar = this.makeToolbar();
     const bindings = [
+      { key: 'Mod-l', run: () => this.quote() },
+      { key: 'Mod-Shift-f', run: () => { focusFileSearch('content'); return true; } },
       { key: 'F12', run: () => jumpTo('definition') },
       { key: 'Shift-F12', run: () => jumpTo('references') },
       { key: 'Mod-Shift-o', run: () => jumpTo('outline') },
@@ -90,9 +97,11 @@ export class CodeView {
         EditorView.updateListener.of(update => {
           if (update.docChanged) {
             const draft = update.state.doc.eq(this.original) ? this.baseline : applySourceChanges(pane.edit.draft, update.changes, this.format);
+            this.version++;
             pane.setDraft(draft);
           }
           if (update.selectionSet || update.docChanged) this.updateLabel(update.state);
+          if (update.view.hasFocus && (update.selectionSet || update.docChanged || update.focusChanged)) this.changed();
         }),
         EditorView.domEventHandlers({
           mousedown: (event, view) => {
@@ -106,6 +115,8 @@ export class CodeView {
       ],
     });
     this.original = this.view.state.doc;
+    this.source = registerSource(this);
+    refreshNavigation(this);
     this.updateLabel(this.view.state);
     pane.body.replaceChildren(this.view.dom, this.footer);
     pane.body.classList.add('with-code');
@@ -130,6 +141,8 @@ export class CodeView {
       const r = more.getBoundingClientRect();
       const cmd = isMac ? '⌘' : 'Ctrl+';
       contextMenu(r.left, r.bottom + 4, [
+        { label: '引用到会话', key: cmd + 'L', onClick: () => this.quote() },
+        '-',
         { label: '转到定义', key: 'F12', onClick: () => open('definition') },
         { label: '查找引用', key: '⇧F12', onClick: () => open('references') },
         { label: '仓库符号', key: cmd + 'T', onClick: () => open('symbols') },
@@ -146,6 +159,44 @@ export class CodeView {
     bar.querySelector('.file-actions').append(actions);
     return [nav, actions];
   }
+  quote() {
+    clearTimeout(this.selectionTimer);
+    void stageCodeContext(this.source, true);
+    this.publishSelection(this.reference());
+    return true;
+  }
+  reference() {
+    const { doc, selection: { main: { from, to, empty } } } = this.view.state;
+    if (to - from > 65536) return null;
+    const text = doc.sliceString(from, to);
+    if (text.length > 16384 && new TextEncoder().encode(text).length > 65536) return null;
+    const start = positionAt(doc, from), end = positionAt(doc, to);
+    const { path } = this.pane.file;
+    return { path, text, dirty: this.pane.edit.dirty, language: sourceLanguage(path).toLowerCase(),
+      version: this.version, hasSelection: !empty, startLine: start.line,
+      endLine: !empty && end.column === 1 ? end.line - 1 : end.line, selectionEndLine: end.line,
+      startCharacter: start.column - 1, endCharacter: end.column - 1 };
+  }
+  changed() {
+    clearTimeout(this.selectionTimer);
+    const hasSelection = !this.view.state.selection.main.empty;
+    if (!hasSelection && !this.selected && !this.view.hasFocus) return;
+    this.selectionTimer = setTimeout(() => {
+      void stageCodeContext(this.source);
+      this.publishSelection(this.reference());
+    }, 140);
+  }
+  publishSelection(ref) {
+    const hasText = !!ref?.text;
+    if (!hasText && !this.selected) return;
+    this.selected = hasText;
+    const { hostID, ws, path } = this.pane.file;
+    const selection = hasText
+      ? { text: ref.text, startLine: ref.startLine, endLine: ref.selectionEndLine, startCharacter: ref.startCharacter, endCharacter: ref.endCharacter }
+      : { text: '', startLine: 1, endLine: 1, startCharacter: 0, endCharacter: 0 };
+    this.sending = (this.sending || Promise.resolve()).then(() => apiFor(hostID).codeSelection({ ws, path, ...selection }))
+      .catch(err => console.warn('同步选区失败', err.message));
+  }
   updateLabel(state) {
     const { line, column } = positionAt(state.doc, state.selection.main.head);
     this.label.textContent = `行 ${line}，列 ${column}`;
@@ -154,7 +205,7 @@ export class CodeView {
     return { ...this.pane.file, ...positionAt(this.view.state.doc, at) };
   }
   navigate(action, at) {
-    this.pane.navigateCode(action, at);
+    navigateSource(action, this.pane, at);
     return true;
   }
   find(replace = false, view = this.view) {
@@ -164,11 +215,14 @@ export class CodeView {
   }
   goToLine() { gotoLine(this.view); }
   jump(line, column = 1) { if (line) jump(this.view, line, column); }
-  focus() { this.view.focus(); }
+  focus() { refreshNavigation(this); this.view.focus(); }
   snapshot() {
     return { ...this.location(), scroll: this.view.scrollDOM.scrollTop, focused: this.view.hasFocus };
   }
   destroy() {
+    clearTimeout(this.selectionTimer);
+    this.publishSelection(null);
+    forgetSource(this.source);
     this.pane.body.classList.remove('with-code');
     for (const node of this.toolbar) node.remove();
     this.view.destroy();

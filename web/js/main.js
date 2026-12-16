@@ -1,11 +1,11 @@
 // Loom web UI entry (docs/api.md v1.3 + v1.5): Orca-style context tree on the
 // left, the current context's own terminal tabs in the middle, its VS Code on
 // the right, the agent team drawer on top. Wires commands, shortcuts, the
-// VS Code bridge, workspace and context switching.
+// file navigation, workspace and context switching.
 import { setPageErrorContext } from './pageerrors.js'; // first: catches errors in every module below (FT27-02)
 import './profile-switch.js';
 import { beginNavigation, navigationIntent } from './navigation.js';
-import { collapseEditorWhenNarrow, codeColumnVisible, sidebarDrag, sidebarWidth, SIDEBAR_WIDTH } from './layout-model.js';
+import { sidebarDrag, sidebarWidth, SIDEBAR_WIDTH } from './layout-model.js';
 import { h, bus, store, isMac, soon, debounce, icon, highlight, asset } from './util.js';
 import { api, apiFor, closeHostSockets, openEarly, terminalIoPath } from './api.js';
 import { ensureMediaKey, mediaKey, pageKey } from './page-key.js';
@@ -16,13 +16,13 @@ import { authFailed, forgetAuthFailure } from './host-auth.js';
 import { startupTarget } from './hosts-model.js';
 import { LAYOUT_LAST_WS, storageSlot } from './host-storage.js';
 import { applyReadingSettings } from './agent-chat-navigation.js';
-import { app, loadUi, saveUi, saveUiNow, saveSettings, ensureEditorTabs, rememberWorkspace, retryLayoutOwnership, focusRef, stillFocused, stampHost, hostFocused, refreshProjectViews, markProjectViewsStale, projectViewsSettled, removingRoot, layoutSavedBeforeOpen } from './state.js';
+import { app, loadUi, saveUi, saveUiNow, saveSettings, rememberWorkspace, retryLayoutOwnership, focusRef, stillFocused, stampHost, hostFocused, refreshProjectViews, markProjectViewsStale, projectViewsSettled, removingRoot, layoutSavedBeforeOpen } from './state.js';
 import { loadTerminalList, classifyListError, MAX_AUTO_FAILURES } from './workspace-load.js';
-import { register, installKeys, run as runCommand, runShortcut, keyLabel, shortcutOf } from './commands.js';
-import { toast, modal, closeMenu, closeDialogs, setFocusStealCheck, toastError, setToastWhere, showRecentToasts, dialogOpen, menuOpen } from './ui.js';
+import { register, installKeys, run as runCommand, shortcutOf } from './commands.js';
+import { toast, modal, closeMenu, closeDialogs, toastError, setToastWhere, showRecentToasts, dialogOpen, menuOpen } from './ui.js';
 import { freshWarnings, applyHealthRead } from './health-warnings.js';
-import { captureFocusTarget, findFocusTarget, restoreFocus, FOCUSABLE, editorMustGiveBack } from './focus.js';
-import { setTitle, inNativeShell, post, openExternal, shellInfo, SHELL_CAP } from './bridge.js';
+import { FOCUSABLE, activeInput } from './focus.js';
+import { setTitle, inNativeShell, post, shellInfo, SHELL_CAP } from './bridge.js';
 import { reseedNativeLayout, nativeLayoutReadOnly } from './native-layout.js';
 import { WsPrefetch, visibleTerminals } from './wsprefetch-model.js';
 import { subscribeFeed, unsubscribeFeed, eventsInfo, retireEvents } from './events.js';
@@ -36,7 +36,6 @@ import * as term from './terminals.js';
 import { closeTabSearch } from './tabsearch.js';
 import { visibleTerminalIds } from './boot-preconnect-model.js';
 import { recordPageMain } from './page-identity.js';
-import * as code from './vscode.js';
 import * as files from './file-explorer.js';
 import * as agentHistory from './agent-history.js';
 import { initDelegatesPanel } from './delegates-panel.js';
@@ -66,11 +65,10 @@ import { switcherAgentRows, attentionRank } from './switcher-agents.js';
 import { teamMemberRows, teamMemberById, teamExecutionById, teamExecutionQuery } from './team-search-model.js';
 import { shortCwd } from './sessions-model.js';
 import { marks as newMarks } from './whats-new.js';
-import { connectBridge, sendToCode, trySendToCode, selectionFor } from './vsbridge.js';
-import { stageCodeContext, resetCodeContexts, codeReferenceTarget } from './code-context.js';
+import { codeReferenceTarget, currentEditorRef } from './code-context.js';
 import { contextExists, contextRoots, contextLabel, visibleOrder, allContexts, rootKey, focusPaths, contextOf } from './contexts.js';
 import './latency-hint.js'; // FT37-02 slow-link hint toward the composer in Agent panes
-import './drop.js'; // drag files to agents, save VS Code before an agent gets the focus (docs/api.md v1.17)
+import './drop.js'; // drop files onto an agent
 import { openForkDialog } from './fork.js'; // fork a working agent (docs/api.md v1.20)
 import './quote.js'; // 「引用给 Agent」: terminal output selections as composer chips (U158)
 import './compact-recall.js'; // 「刚压缩过 · 回顾我的要求」 on the pane head (FT36-01, FT48-03)
@@ -89,7 +87,7 @@ import './task-brief.js'; // FT118-04: 「重新附上任务说明」 after /cle
 import { openRaceCompare } from './race.js'; // same-task multi-CLI comparison: team groups, compare dialog, palette entry (docs/api.md v1.36)
 import './board.js'; // review board: one line per task family of a team, 依次打开改动 (UT-07)
 import { initWorktreeProtection } from './worktrees.js'; // worktree list/cleanup dialog and repository menu entry (docs/api.md v1.44)
-import './review.js'; // review & comments entries (docs/api.md v1.9, v1.11, v1.12; web/docs/review.md)
+import { showChanges } from './review.js'; // review & comments entries (docs/api.md v1.9, v1.11, v1.12; web/docs/review.md)
 import './compact-now.js'; // FT7-02 「现在压缩」 in the usage popover
 import './agent-approvals.js'; // Agent 全局写入/删除：通知卡片确认与审计
 import './trust-notice.js'; // FT50-03 「Argo 已代你信任这个目录」 pane-head notice
@@ -125,7 +123,7 @@ import { focusAttention, attentionQueue, nextInQueue, jumpOrigin, handledNotice 
 import { openSessionView } from './session-view.js';
 import { confirmTerminals, readBootSnapshot, bootSnapshotStats, flushBootSnapshot } from './boot-snapshot.js';
 import { bootSnapshotTerminals } from './boot-snapshot-model.js';
-import { editorBootGate } from './editor-boot-gate.js';
+import { firstTerminalPaint } from './terminal-paint.js';
 import { attachBackgroundSession } from './background.js';
 import { installRegionKeys, nextRegion, regionOf } from './regions.js';
 import { isImeOwned } from './ime.js';
@@ -162,8 +160,6 @@ const sideEl = h('aside#sidebar', { 'aria-label': '工作区与上下文' });
 const sashLeft = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': '调整侧栏宽度（双击复位）',
   'aria-valuemin': String(SIDEBAR_WIDTH.min), 'aria-valuemax': String(SIDEBAR_WIDTH.max), title: '拖动调整侧栏宽度，双击复位' });
 const center = h('section#center', { 'aria-label': '终端' });
-const sashCode = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': '调整 VS Code 宽度' });
-const codeEl = h('section#code', { 'aria-label': 'VS Code' });
 // Files and session history share the header, width and close action.
 const filesPane = h('div.files-pane-body', { id: 'files-pane', role: 'tabpanel', 'aria-labelledby': 'right-tab-files' });
 const historyPane = h('div.agent-history-pane-body', { id: 'agent-history-pane', role: 'tabpanel', 'aria-labelledby': 'right-tab-history', hidden: true });
@@ -187,15 +183,14 @@ rightTabs.addEventListener('keydown', (e) => {
   files.setRightPanel(next.dataset.panel);
   next.focus();
 });
-const openEditor = h('button.icon-btn', { type: 'button', title: '打开 VS Code', 'aria-label': '打开 VS Code', onclick: () => bus.emit('toggle-code', true) }, icon('code'));
 const closePanel = h('button.icon-btn', { type: 'button', title: '收起右侧面板', 'aria-label': '收起右侧面板', onclick: () => files.setRightPanel('none') }, icon('x'));
 const fileEl = h('aside#files', { 'aria-label': '右侧面板' },
-  h('header.right-panel-head', rightTabs, openEditor, closePanel), filesPane, historyPane, delegatesPane);
+  h('header.right-panel-head', rightTabs, closePanel), filesPane, historyPane, delegatesPane);
 const sashFiles = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': '调整文件面板宽度', 'aria-valuemin': '220', 'aria-valuemax': '520' });
 // Settings is a page inside the main row (review_runtime owns its rendering):
-// the sidebar stays usable, the terminal and editor columns give it the width.
+// the sidebar stays usable, the center and files columns give it the width.
 const settingsEl = h('section#settings', { hidden: true, 'aria-label': '设置' });
-const mainEl = h('div#main', sideEl, sashLeft, center, sashCode, codeEl, sashFiles, fileEl, settingsEl);
+const mainEl = h('div#main', sideEl, sashLeft, center, sashFiles, fileEl, settingsEl);
 const statusEl = h('footer#statusbar');
 const overlaysEl = document.getElementById('overlays');
 document.getElementById('app').append(mainEl, statusEl);
@@ -206,13 +201,6 @@ function setSidebarWidth(width) {
   app.ui.sizes.sidebar = width;
   saveSettings();
 }
-let lastCodeVisible = null;
-function emitCodeVisibility(visible) {
-  visible = !!visible;
-  if (visible === lastCodeVisible) return;
-  lastCodeVisible = visible;
-  bus.emit('code-visibility', visible);
-}
 function applyLayout() {
   const u = app.ui;
   // This row keeps its width while its child columns change visibility.
@@ -221,15 +209,11 @@ function applyLayout() {
   // Keep the first displayed workspace's existing width once; subsequent
   // workspace/host layouts no longer choose the window's sidebar width.
   if (app.wsId && !Number.isFinite(app.settings.sidebarWidth)) setSidebarWidth(u.sizes.sidebar);
-  const editorOn = hasCap(CAP.editor);
-  document.body.classList.toggle('no-editor', !editorOn);
   const projects = app.projects?.length || 0;
   const panelMode = files.rightPanel();
-  const codeVisible = editorOn && codeColumnVisible(u, projects) && panelMode === 'editor';
   const fileVisible = (panelMode === 'files' && projects > 0) || (['history', 'delegates'].includes(panelMode) && !!app.wsId);
   fileEl.hidden = !fileVisible; sashFiles.hidden = !fileVisible;
   filesPane.hidden = panelMode !== 'files';
-  openEditor.hidden = !editorOn || filesPane.hidden;
   historyPane.hidden = panelMode !== 'history';
   delegatesPane.hidden = panelMode !== 'delegates';
   mainEl.dataset.rightPanel = panelMode;
@@ -240,33 +224,17 @@ function applyLayout() {
   }
   const fileWidth = Math.max(220, Math.min(520, app.settings.filesPanelWidth || 300, mainWidth - (u.sidebarHidden ? 0 : sideWidth()) - 240));
   fileEl.style.setProperty('--files-w', fileWidth + 'px'); sashFiles.setAttribute('aria-valuenow', String(Math.round(fileWidth)));
-  // Focus mode is only a frame around a visible editor; a saved record can
-  // never hide every column (defensive against mixed old state).
-  mainEl.classList.toggle('code-focus', !!u.codeFocused && codeVisible);
   sideEl.classList.toggle('collapsed', !!u.sidebarHidden);
   sashLeft.hidden = !!u.sidebarHidden;
   const sbW = sideWidth();
   sideEl.style.setProperty('--sb-w', Math.round(sbW) + 'px');
-  // With no Project there is nothing the editor could edit: do not render the
-  // right column at all (the center owns the one 「新建项目」 state). This is a
-  // view-time decision; u.codeHidden and the saved layout are untouched.
-  codeEl.hidden = projects === 0;
-  codeEl.classList.toggle('collapsed', !codeVisible);
-  emitCodeVisibility(codeVisible);
-  sashCode.hidden = !codeVisible;
-  const avail = mainWidth - (u.sidebarHidden ? 0 : sbW);
-  // Keep the terminal at its 240px minimum first; only then let the editor
-  // shrink below its usual 280px on a narrow window.
-  const minCode = Math.min(280, Math.max(200, avail - 240));
-  codeEl.style.setProperty('--code-w', Math.round(Math.max(minCode, avail * u.sizes.code)) + 'px');
   sashLeft.setAttribute('aria-valuenow', String(Math.round(sbW)));
-  sashCode.setAttribute('aria-valuenow', String(Math.round(u.sizes.code * 100)));
   syncCenterReveal();
   if (!refitRaf) refitRaf = requestAnimationFrame(() => { refitRaf = 0; term.refitAll(); });
 }
 let centerHidden = false;
 function syncCenterReveal() {
-  const hidden = !!(mainEl.classList?.contains?.('settings-active') || mainEl.classList?.contains?.('code-focus'));
+  const hidden = !!(mainEl.classList?.contains?.('settings-active'));
   const revealed = centerHidden && !hidden;
   centerHidden = hidden;
   if (revealed) term.revealVisibleChats?.();
@@ -344,15 +312,6 @@ sashLeft.addEventListener('pointerdown', (e) => {
   });
 });
 sashLeft.addEventListener('dblclick', () => { setSidebarWidth(SIDEBAR_WIDTH.reset); applyLayout(); saveUiNow(); });
-dragColumn(sashCode, (x, r) => {
-  const sbW = app.ui.sidebarHidden ? 0 : sideWidth();
-  const avail = r.width - sbW;
-  const left = r.left + sbW;
-  app.ui.sizes.code = Math.min(0.8, Math.max(0.2, (r.right - x) / Math.max(1, r.right - left)));
-  const minCode = Math.min(280, Math.max(200, avail - 240));
-  codeEl.style.setProperty('--code-w', Math.round(Math.max(minCode, avail * app.ui.sizes.code)) + 'px');
-  sashCode.setAttribute('aria-valuenow', String(Math.round(app.ui.sizes.code * 100)));
-});
 dragColumn(sashFiles, (x, r) => {
   const sbW = app.ui.sidebarHidden ? 0 : sideWidth();
   const maxW = Math.min(520, r.width - sbW - 240);
@@ -369,65 +328,17 @@ sashLeft.addEventListener('keydown', (e) => {
   setSidebarWidth(Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, sideWidth() + d)));
   applyLayout(); saveUiNow();
 });
-sashCode.addEventListener('keydown', (e) => {
-  const d = { ArrowLeft: 0.03, ArrowRight: -0.03 }[e.key];
-  if (!d) return;
-  e.preventDefault();
-  app.ui.sizes.code = Math.min(0.8, Math.max(0.2, app.ui.sizes.code + d));
-  applyLayout(); saveUiNow();
-});
 window.addEventListener('resize', () => {
   dragMainRect = null;
   if (!resizeLayoutRaf) resizeLayoutRaf = requestAnimationFrame(() => { resizeLayoutRaf = 0; applyLayout(); });
 });
 
-// A VS Code workbench focuses itself while it boots. If the pointer is not over
-// the code panel and the user did not Tab into it, that focus was not asked
-// for (menus stay open). While the user is working elsewhere it goes back to
-// where they were, so typing goes on (PS-2, focus.js editorMustGiveBack).
-let pointerInCode = false, lastTab = 0, lastFocus = null, lastFocusTarget = null, inputAt = 0, editorAskedAt = 0;
-codeEl.addEventListener('pointerenter', () => { pointerInCode = true; });
-codeEl.addEventListener('pointerleave', () => { pointerInCode = false; });
-// A key the Mac shell dispatches on window has no node target: not the editor.
-const inCode = (t) => t instanceof Node && codeEl.contains(t);
-window.addEventListener('keydown', (e) => {
-  if (e.key === 'Tab') lastTab = Date.now();
-  else if (!inCode(e.target)) inputAt = Date.now();
-}, true);
-window.addEventListener('pointerdown', (e) => { if (!inCode(e.target)) inputAt = Date.now(); }, true);
-document.addEventListener('focusin', (e) => { if (e.target !== document.body) { lastFocus = e.target; lastFocusTarget = captureFocusTarget(e.target); } });
-// The user asks the page for the editor (a file link, 「聚焦编辑器」): its
-// focus is asked for, until the user works elsewhere again. An Agent's
-// `loomd ui open` is not the user asking (BG1-10).
-const askEditor = () => { editorAskedAt = Date.now(); };
-const recoveredBlurs = new WeakSet();
-function reclaimFocus(prev = lastFocus, prevTarget = lastFocusTarget) {
-  const a = document.activeElement;
-  if (a?.tagName !== 'IFRAME' || !codeEl.contains(a)) return;
-  // A menu or modal owns the keyboard until dismissal, including when it
-  // opens without a pointer event and a delayed editor load takes focus.
-  const inOverlay = (menuOpen() || dialogOpen()) && overlaysEl.contains(prev);
-  if (!inOverlay && (pointerInCode || Date.now() - lastTab < 800)) return;
-  if (!inOverlay && !editorMustGiveBack({ now: Date.now(), inputAt, askedAt: editorAskedAt })) return;
-  // A live render may have replaced the node that held the focus with a
-  // fresh copy of the same row/tab/item. Compare the logical target, not the
-  // old node, so the keystrokes still have somewhere to go.
-  return prev && prev !== a && restoreFocus(prev, prevTarget);
-}
-// The window's blur fires inside the frame's own focus() call. A focus given
-// back right there is undone when that call completes: the page then shows the
-// terminal focused while every key goes into the iframe (PS-2). Give it back
-// once the call has returned, before the next key event is dispatched; keep
-// the element the user was on now, before the frame's focusin replaces it.
-window.addEventListener('blur', (event) => {
-  const prev = lastFocus, prevTarget = lastFocusTarget;
-  queueMicrotask(() => {
-    if (reclaimFocus(prev, prevTarget)) recoveredBlurs.add(event);
-  });
-});
-// WebKit can delay the menu's blur callback past the next paint. Recognize
-// the exact blur we handled without suppressing a later, real window switch.
-setFocusStealCheck(event => recoveredBlurs.has(event) || reclaimFocus());
+// Background opens may add a tab, but must leave an active conversation alone.
+let inputAt = 0;
+const noteInput = () => { inputAt = Date.now(); };
+window.addEventListener('keydown', noteInput, true);
+window.addEventListener('pointerdown', noteInput, true);
+const allowAgentFocus = () => !dialogOpen() && !menuOpen() && !activeInput(Date.now(), inputAt);
 
 // ---------- workspaces and contexts ----------
 let wsSeq = 0;
@@ -435,8 +346,8 @@ let initializedCtx = null;
 bus.on('context', (ctx) => { initializedCtx = ctx ? { hostID: activeHostID(), wsId: app.wsId, ctx } : null; });
 bus.on('workspace', () => { initializedCtx = null; });
 bus.on('host', () => { initializedCtx = null; });
-const bootSettled = () => document.documentElement.dataset.ready === '1' && editorBootGate.opened;
-const afterFirstTerminalPaint = (fn) => (bootSettled() ? Promise.resolve() : ready.then(() => editorBootGate.wait())).then(fn);
+const bootSettled = () => document.documentElement.dataset.ready === '1' && firstTerminalPaint.opened;
+const afterFirstTerminalPaint = (fn) => (bootSettled() ? Promise.resolve() : ready.then(() => firstTerminalPaint.wait())).then(fn);
 let listRead = null; // the terminal list read the last workspace switch started: {id, done}
 // Boot-only: the terminal list for the workspace we are about to enter, read
 // in parallel with health and the workspace list (W5). Consumed exactly once
@@ -449,7 +360,7 @@ let bootEarlyHost = null;
 function closeBootEarly() { for (const s of bootEarly) s.close(); bootEarly = []; bootEarlyHost = null; }
 // Warm-boot snapshot hydration is provisional until live /api/workspaces lands
 // for that host (listsRead.has(hostID)). While provisional, terminal reconcile
-// stays non-destructive and editor defaults wait for authoritative root.git.
+// stays non-destructive until the authoritative root list arrives.
 let bootProvisional = null;
 const isBootProvisional = (hostID, wsId) => !!bootProvisional && bootProvisional.hostID === hostID && bootProvisional.wsId === wsId && !listsRead.has(hostID);
 let termListCycle = null;
@@ -529,7 +440,7 @@ function terminalCycleFor(id, reset = false) {
 function firstContext(ws) {
   if (!ws) return null;
   const focus = focusPaths(ws);
-  // Focus only narrows requirement/editor navigation. Terminals and Agents
+  // Focus only narrows requirement navigation. Terminals and Agents
   // always keep the Project's shared directories available: a workspace that
   // has not selected repositories yet still opens its Project default so the
   // user can start a terminal/Agent immediately.
@@ -540,10 +451,6 @@ function firstContext(ws) {
   const path = ws.path && ws.roots.some((r) => r.path === ws.path) ? ws.path : ws.roots?.[0]?.path;
   return path ? rootKey(path) : null;
 }
-function initEditorStates(ws) {
-  if (hasCap(CAP.editor)) ensureEditorTabs(ws);
-}
-
 async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = false, revisit = false, keep = false, prefetched = null, savePrefetched = true, provisional = false } = {}) {
   if (!id || my !== wsSeq || app.wsId !== id) return false;
   // The list belongs to the host the switch began on: bind the request so a
@@ -662,7 +569,7 @@ async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = fa
 
 // FT28-03: another Mac saved a newer arrangement of this workspace. Offer it
 // once; only a click applies it (terminals that are gone are left out, this
-// Mac's sizes, editor and local panes stay), and the toast after it undoes it.
+// Mac's sizes and local panes stay), and the toast after it undoes it.
 async function offerOtherMacLayout(id, my) {
   const ref = focusRef();
   const offer = await checkLayoutOffer({ hostID: ref.hostID, wsId: id, since: layoutSavedBeforeOpen(id, ref.hostID), ui: () => app.ui,
@@ -715,15 +622,15 @@ function retryWorkspaceTerminals(id = app.wsId, { manual = true, keep = true } =
   return true;
 }
 
-// The page with nothing focused: an empty terminal area, no editor.
+// The page with nothing focused: an empty terminal area.
 function showNoWorkspace() {
-  term.showWorkspace([]); term.showContext(null); code.show(null); sidebar.render(); setTitle('Argo');
+  term.showWorkspace([]); term.showContext(null); sidebar.render(); setTitle('Argo');
 }
 // Moving to a host whose workspace is not in its cache yet: say that something
 // is being read, not that the machine has no projects (L2).
 function showHostLoading() {
   term.beginWorkspace({ state: 'loading', message: '正在读取这台远程的项目和工作区。' });
-  code.show(null); sidebar.render(); setTitle('Argo');
+  sidebar.render(); setTitle('Argo');
 }
 // A navigation the user asked to land in (⌘K, a clicked workspace, a picked
 // directory): the keyboard goes to the context's terminal and a screen reader
@@ -784,7 +691,6 @@ async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNa
   const prefetched = prefetch.claim(id)?.list || null;
   if (app.wsId) saveUiNow();
   term.leaveWorkspace(app.wsId);
-  codeFocusReturn = null; // per-workspace focus mode never restores another workspace's element
   app.wsId = id;
   rememberWorkspace(id);
   if (id) rememberFocus(activeHostID(), id);
@@ -803,19 +709,15 @@ async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNa
   listRead = id ? { id, done: terminalsLoading } : null;
   bus.emit('workspace');
   if (!id) { showNoWorkspace(); return; }
-  connectBridge(id, bridgeHandlers);
   connectUiEvents(id, uiHooks);
-  code.dropOtherWorkspaces(id);
   const ws = app.ws;
   const want = app.ui.ctx;
-  if (!provisional) initEditorStates(ws);
-  if (!provisional || app.ui.editorTabs) collapseEditorWhenNarrow(app.ui, window.innerWidth, app.editorChosen);
   applyLayout();
   // Show the selected context and VS Code while the terminal list is being
   // confirmed; loadWorkspaceTerminals already put the terminal area in that
   // explicit loading state, or drew a revisit's live panes.
   if (want) switchContext(want, { force: true, intent, ...(provisional ? { save: false } : {}) });
-  else { app.ui.ctx = null; term.showContext(null); code.show(); sidebar.render(); }
+  else { app.ui.ctx = null; term.showContext(null); sidebar.render(); }
   // A revisit's panes are live: the keyboard goes there now, not after the read.
   if (revisit && focus) focusHere();
   await terminalsLoading;
@@ -842,7 +744,6 @@ function switchContext(ctx, { force = false, focus = false, passive = false, int
   if (changed && save) (typeof saveUi === 'function' ? saveUi : saveUiNow)();
   touchMru(app.wsId, ctx);
   term.showContext(ctx);
-  code.show();
   sidebar.render();
   setTitle(`${contextTitle()} — Argo`);
   bus.emit('context', ctx);
@@ -1018,55 +919,23 @@ bus.on('host', () => {
 });
 
 // ---------- linkage (v1.5) ----------
-const bridgeHandlers = {
-  // Editor references require a visible managed Agent target.
-  onSend(m) {
-    const p = codeReferenceTarget();
-    if (!p) { toast('请先选择一个可见的 Agent 窗格，再引用代码', 'warn'); return; }
-    stageCodeContext(m, true);
-  },
-  onContext: (m) => stageCodeContext(m),
-  onDisconnect: resetCodeContexts,
-  onCommand(m) { runShortcut(m.id); },
-  onWindows() { bus.emit('vscode-windows'); },
-  needWindow(ctx) {
-    if (!ctx) return;
-    if (code.editorTab()?.context === ctx && !app.ui.codeHidden) code.show();
-  },
-};
-term.setSelectionSource(() => { const s = code.source(); return s ? selectionFor(s.context) : null; });
-function openInCode({ ctx, path, line, column, preview = false, passive = false, type = 'open', repo, terminal, markdown, image, agent = false }, done) {
-  if (!hasCap(CAP.editor)) {
-    // D39 local Mac: no embedded editor. File links use the Mac's default
-    // application through the existing native open channel.
-    if (type === 'open' && typeof path === 'string' && path) openExternal(path);
-    done?.(type === 'open' && !!path);
-    return;
+term.setSelectionSource((ctx) => currentEditorRef(ctx));
+function openSource(file, { focus = true } = {}) {
+  const ctx = file.ctx && contextExists(app.ws, file.ctx) ? file.ctx : app.ui.ctx;
+  if (!ctx || !file.path) return null;
+  if (focus && ctx !== app.ui.ctx) switchContext(ctx);
+  return openFileView({ ws: app.wsId, hostID: activeHostID(), ...file, ctx }, { focus });
+}
+async function presentChanges(msg) {
+  const { ctx, ws, hostID } = msg;
+  if (hostID !== activeHostID() || ws !== app.wsId || !contextExists(app.ws, ctx)) throw new Error('文件所在的工作区已切换');
+  if (app.ui.ctx !== ctx) switchContext(ctx);
+  if (msg.type === 'editor.diff') {
+    const { openSnapshot } = await import('./change-view.js');
+    await openSnapshot(msg);
+  } else if (!await showChanges({ repo: msg.repo, path: msg.path })) {
+    throw new Error('无法打开文件改动');
   }
-  const c = ctx && contextExists(app.ws, ctx) ? ctx : app.ui.ctx;
-  if (!c) { done?.(false); return; }
-  const msg = type === 'changed' ? { type, context: c, repo } : { type, context: c, path };
-  if (terminal) msg.terminal = terminal;
-  if (markdown) msg.markdown = true;
-  if (image) msg.image = image;
-  if (type === 'open') { if (line) msg.line = line; if (column) msg.column = column; if (preview) msg.preview = true; }
-  if (passive) {
-    const s = code.source();
-    const sent = !!s && s.context === c && (!path || s.folders.some(r => path === r || path.startsWith(r.endsWith('/') ? r : r + '/'))) && trySendToCode(msg);
-    done?.(sent);
-    return;
-  }
-  // Explicit activation opens the editor and points it at the file's own
-  // authorized root; only then is the message handed to that context's
-  // window. Passive follows above never reach this path.
-  code.prepareOpen(c, path).then((tab) => {
-    if (!tab) { done?.(false); return; }
-    if (files.rightPanel() !== 'editor') files.setRightPanel('editor');
-    if (!agent) askEditor();
-    applyLayout();
-    code.show();
-    sendToCode({ ...msg, context: tab.context }, done);
-  });
 }
 // loomd ui events (uievents.js)
 const uiHooks = {
@@ -1074,14 +943,12 @@ const uiHooks = {
   diagnosticsVersion: () => new URL(asset('/js/terminal-diagnostics.js'), pageOrigin()).searchParams.get('v'),
   switchWorkspace: (id) => switchWorkspace(id),
   file: (file) => {
-    // An Agent opening a file follows the same quiet-window rule as the
-    // editor bridge. Keep the live terminal on screen while the user types.
-    const focus = !editorMustGiveBack({ now: Date.now(), inputAt, askedAt: editorAskedAt });
-    if (focus && file.ctx !== app.ui.ctx) switchContext(file.ctx);
-    if (!openFileView(file, { focus })) throw new Error('无法打开文件所在的工作区或上下文');
-    return null;
+    if (!openSource(file, { focus: !file.preserveFocus && allowAgentFocus() })) throw new Error('无法打开文件所在的工作区或上下文');
   },
-  code: (msg, done) => openInCode({ ...msg, ctx: msg.context, agent: true }, done), // an Agent's loomd ui …
+  code: (msg) => {
+    if (!msg.preserveFocus && allowAgentFocus()) return presentChanges(msg);
+    toast(msg.title || '有一份新的文件改动', '', { action: { label: '查看', run: () => presentChanges(msg).catch(e => toastError('打开改动失败：', e)) } });
+  },
   addTerminal: (info, ctx, { focus }) => { if (focus && ctx !== app.ui.ctx) switchContext(ctx); term.addTab(info, ctx, { focus }); },
   // 「查看」 on a terminal an Agent made in another workspace (BG481-01).
   showTerminal: async (ws, ctx, id, hostID = activeHostID()) => {
@@ -1102,30 +969,20 @@ const uiHooks = {
   terminalTitle: (id, info) => term.applyTerminalTitle(activeHostID(), id, info.title, info.pinned === true),
   size: () => term.defaultSize(),
 };
-bus.on('code-image', (o) => openInCode({ ...o, type: 'image' }));
-bus.on('code-markdown', (o) => openInCode({ ...o, type: 'open', markdown: true }));
-bus.on('open-path', (o) => openInCode({ ...o, type: 'open' }));
+bus.on('open-path', (file) => openSource(file));
 bus.on('git-refresh', (roots) => refreshGit(roots));
-bus.on('code-open', (o) => openInCode({ ...o, type: 'open', preview: true, passive: true }));
-bus.on('code-diff', (o) => openInCode({ ...o, type: 'diff' }));
+bus.on('code-open', (file) => {
+  if (file.ctx === app.ui.ctx) openSource(file, { focus: false });
+});
+bus.on('code-diff', ({ ctx, path }) => {
+  if (ctx && ctx !== app.ui.ctx && contextExists(app.ws, ctx)) switchContext(ctx);
+  void showChanges({ path });
+});
 bus.on('want-context', (ctx, opts) => switchContext(ctx, opts));
 // FT156-02: a task row's menu tiles that task's Agents.
 sidebar.extendSidebar({ menu: (ws, it) => tileSidebarMenu(ws, it) });
-bus.on('editor-show', ({ ctx, root } = {}) => {
-  if (!hasCap(CAP.editor) || !ctx || !root) return;
-  // Review and other explicit editor actions must select the editor surface
-  // too: the right panel can currently be showing files or be closed.
-  code.selectRoot(ctx, root).then((ok) => { if (ok) toggleCode(true); });
-});
-bus.on('editor-layout', applyLayout);
 bus.on('open-agent', (run) => agents.openDrawer(run));
-bus.on('toggle-code', (force) => toggleCode(force));
-bus.on('right-panel', (mode) => {
-  if ((mode ?? files.rightPanel()) !== 'editor' && app.ui.codeFocused) clearCodeFocus();
-  applyLayout();
-  code.show();
-});
-bus.on('toggle-code-focus', (force) => toggleCodeFocus(force));
+bus.on('right-panel', applyLayout);
 bus.on('choose-focus', (id) => {
   const ws = app.workspaces.find((w) => w.id === (id || app.wsId));
   if (ws) sidebar.openFocusPicker(ws); else sidebar.newProject();
@@ -1317,105 +1174,6 @@ function showAuth() {
     .then(() => { authShown = false; });
 }
 
-function toggleCode(force) {
-  if (!hasCap(CAP.editor) || !ensureEditorTabs(app.ws)) return false;
-  const hiddenBefore = app.ui.codeHidden || files.rightPanel() !== 'editor';
-  if (app.ui.codeFocused) {
-    if (hiddenBefore) {
-      clearCodeFocus();
-    } else if (force === true) {
-      applyLayout();
-      emitCodeVisibility(true);
-      code.show();
-      return true;
-    } else {
-      // In focus mode the editor is already the whole content area: Mod+B exits
-      // focus and restores the exact pre-focus visibility instead of applying a
-      // second, ambiguous hide/show toggle.
-      return setCodeFocus(false);
-    }
-  }
-  app.editorChosen = true; app.ui.codeNarrowAuto = false;
-  const show = force === undefined ? (hiddenBefore || app.ui.codeHidden || files.rightPanel() !== 'editor') : !!force;
-  files.setRightPanel(show ? 'editor' : 'none');
-  app.ui.codeHidden = !show;
-  saveUiNow();
-  applyLayout();
-  emitCodeVisibility(show);
-  code.show();
-  return true;
-}
-
-// Editor focus mode hides the Project/Agent areas with CSS only. The editor
-// iframes, dirty buffers and terminal processes stay alive; split sizes and
-// their persisted values are never rewritten. The pre-focus codeHidden and
-// sidebarHidden values are restored on exit.
-let codeFocusReturn = null;
-function clearCodeFocus() {
-  const restore = app.ui.codeFocusRestore;
-  codeFocusReturn = null;
-  app.ui.codeFocusRestore = null;
-  app.ui.codeFocused = false;
-  if (restore?.codeHidden !== undefined) app.ui.codeHidden = restore.codeHidden;
-  if (restore?.sidebarHidden !== undefined) app.ui.sidebarHidden = restore.sidebarHidden;
-  saveUiNow();
-  bus.emit('code-focus', false);
-}
-function setCodeFocus(on) {
-  on = !!on;
-  if (on && !hasCap(CAP.editor)) return false;
-  if (on && app.ui.codeFocused && (files.rightPanel() !== 'editor' || app.ui.codeHidden)) clearCodeFocus();
-  if (on === !!app.ui.codeFocused) { bus.emit('code-focus', on); return true; }
-  if (on) {
-    if (!ensureEditorTabs(app.ws)) return false;
-    if (settings.settingsOpen()) settings.closeSettings({ focus: false });
-    app.editorChosen = true; app.ui.codeNarrowAuto = false;
-    app.ui.codeFocusRestore = { codeHidden: app.ui.codeHidden, sidebarHidden: app.ui.sidebarHidden, rightPanel: files.rightPanel() };
-    const returnEl = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
-    codeFocusReturn = { terminal: term.terminalHasFocus(), el: returnEl, target: captureFocusTarget(returnEl) };
-    app.ui.codeHidden = false; // temporary: the editor is the focus surface
-    app.ui.codeFocused = true;
-    files.setRightPanel('editor');
-    saveUiNow();
-    applyLayout();
-    emitCodeVisibility(true);
-    bus.emit('code-focus', true);
-    code.show();
-    askEditor();
-    requestAnimationFrame(() => code.focus());
-    return true;
-  }
-  // Visibility comes from the persisted per-workspace snapshot (survives a
-  // workspace switch); the element/terminal focus is session-only.
-  const back = {
-    rightPanel: app.ui.codeFocusRestore?.rightPanel,
-    terminal: codeFocusReturn?.terminal,
-    el: codeFocusReturn?.el,
-    target: codeFocusReturn?.target,
-  };
-  clearCodeFocus();
-  if (['files', 'history', 'delegates', 'editor', 'none'].includes(back.rightPanel) && files.rightPanel() === 'editor' && back.rightPanel !== 'editor') {
-    files.setRightPanel(back.rightPanel);
-  } else {
-    applyLayout();
-    code.show();
-  }
-  requestAnimationFrame(() => {
-    if (back?.terminal) { term.focusCurrent(); return; }
-    const backEl = back?.el?.isConnected ? back.el : findFocusTarget(back?.target);
-    if (backEl && backEl.offsetParent !== null) { backEl.focus(); return; }
-    term.focusCurrent();
-  });
-  return true;
-}
-function toggleCodeFocus(force) {
-  if (force === undefined) {
-    const active = !!app.ui.codeFocused && files.rightPanel() === 'editor' && !app.ui.codeHidden;
-    return setCodeFocus(!active);
-  }
-  return setCodeFocus(force);
-}
-
 // ---------- settings page (contents owned by settings.js) ----------
 function closeSettingsForNavigation() {
   if (settings.settingsOpen()) settings.closeSettings({ focus: false });
@@ -1486,7 +1244,6 @@ C('previousContext', '回到上一个上下文', () => { const t = previousTarge
   'Mod+Ctrl+-', { icon: 'back', category: '上下文', enabled: () => !!previousTarget() });
 C('nextContext', '本工作区的下一个上下文', () => cycleContext(1), undefined, { hidden: true });
 C('prevContext', '本工作区的上一个上下文', () => cycleContext(-1), undefined, { hidden: true });
-C('toggleCode', '显示/隐藏编辑器', () => toggleCode(), 'Mod+B', { icon: 'sidebarRight', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => needWs() && hasCap(CAP.editor) });
 C('taskHistory', '后台任务', () => {
   const ws = app.wsId, host = app.hostId;
   import('./task-history.js').then(({ openTaskHistory }) => {
@@ -1494,28 +1251,16 @@ C('taskHistory', '后台任务', () => {
   }).catch((e) => toastError('打开后台任务失败：', e));
   return true;
 }, undefined, { icon: 'task', category: 'Agent', enabled: needWs, keywords: '任务历史 搜索 续跑 轮次 汇报 worker task history' });
-C('workspaceFiles', '显示/隐藏文件面板', () => { files.setRightPanel(files.rightPanel() === 'files' ? 'none' : 'files'); return true; }, undefined, { icon: 'files', category: '视图', enabled: needWs });
+C('workspaceFiles', '显示/隐藏文件面板', () => { files.setRightPanel(files.rightPanel() === 'files' ? 'none' : 'files'); return true; }, 'Mod+B', { icon: 'files', category: '视图', enabled: needWs });
 C('findWorkspaceFile', '查找工作区文件…', () => { files.focusFileSearch(); return true; }, undefined, { icon: 'search', category: '视图', enabled: needCtx });
 C('quickOpen', '快速打开文件…', () => {
   if (!app.ws || !app.ui.ctx || !contextExists(app.ws, app.ui.ctx)) { toast('先打开一个有文件夹的工作区', 'warn'); return false; }
   return import('./quick-open.js').then((m) => m.openQuickOpen()).catch((e) => toastError('打开快速打开失败：', e));
 }, 'Mod+P', { icon: 'search', category: '视图', enabled: needCtx });
-C('toggleCodeFocus', '编辑器专注模式', () => toggleCodeFocus(), 'Mod+Shift+E', { icon: 'maximize', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => !!app.ws && hasCap(CAP.editor) });
-C('focusCode', '聚焦编辑器', () => { if (app.ui.codeHidden || files.rightPanel() !== 'editor') toggleCode(true); askEditor(); setTimeout(() => code.focus(), 0); return true; }, undefined, { icon: 'code', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => needWs() && hasCap(CAP.editor) });
-C('reloadCode', '重新加载编辑器', () => code.reload(), undefined, { icon: 'refresh', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => needWs() && hasCap(CAP.editor) });
-// K-04: Mac menu items that only VS Code implements. With the editor iframe
-// focused the key never gets here (VS Code takes it); anywhere else the menu
-// item used to do nothing at all. Say where it works instead; focus stays put.
-// `search` (⇧⌘F) is not here: it is the page's 「在全部终端中搜索…」 (termsrch.js).
-for (const [id, title, key] of [['gitPanel', '源代码管理', 'Mod+Shift+G'],
-  ['togglePanel', '显示/隐藏终端', 'Mod+J'], ['splitEditor', '拆分编辑器', 'Mod+\\'], ['save', '保存', 'Mod+S']]) {
-  register(id, { title, hidden: true, enabled: () => hasCap(CAP.editor), run: () => {
-    const k = keyLabel(key);
-    toast(app.ui.codeHidden || !app.ws ? `「${title}」是编辑器里的命令：先打开编辑器（${shortcutOf('toggleCode')}），在编辑器里按 ${k}` : `「${title}」是编辑器里的命令：点进编辑器后按 ${k}`, 'warn');
-    return true;
-  } });
-}
-C('toggleSidebar', '显示/隐藏侧栏', () => { if (app.ui.codeFocused) setCodeFocus(false); app.ui.sidebarHidden = !app.ui.sidebarHidden; saveUiNow(); applyLayout(); return true; }, 'Mod+Shift+B', { icon: 'sidebarLeft', category: '视图' });
+C('focusFiles', '聚焦文件树', () => { files.focusTree(); return true; }, 'Mod+Shift+E', { icon: 'files', category: '视图', enabled: needCtx });
+C('gitPanel', '查看工作区改动', () => showChanges(), 'Mod+Shift+G', { icon: 'diff', category: '视图', enabled: needCtx });
+C('save', '保存文件', () => term.focusedPane().save(), 'Mod+S', { category: '文件', enabled: () => !!term.focusedPane()?.edit });
+C('toggleSidebar', '显示/隐藏侧栏', () => { app.ui.sidebarHidden = !app.ui.sidebarHidden; saveUiNow(); applyLayout(); return true; }, 'Mod+Shift+B', { icon: 'sidebarLeft', category: '视图' });
 C('toggleWorkspaceMode', '切换工作模式（会话 / 终端）', () => {
   app.settings.workspaceMode = app.settings.workspaceMode === 'terminal' ? 'session' : 'terminal';
   saveSettings();
@@ -1536,7 +1281,7 @@ function focusPaneRegion() {
 }
 const regionHooks = {
   available: (name) => {
-    if (name === 'sidebar') return !app.ui.sidebarHidden && !app.ui.codeFocused;
+    if (name === 'sidebar') return !app.ui.sidebarHidden;
     if (name === 'tabs') return !overview.overviewOpen() && center.querySelector('.tabs .tab')?.offsetParent != null;
     if (name === 'statusbar') return !!visibleIn(statusEl);
     return true;
@@ -1553,7 +1298,6 @@ const regionHooks = {
 installRegionKeys(regionHooks);
 const cycleRegion = (dir) => { const to = nextRegion(regionOf(document.activeElement), dir, regionHooks.available); return to ? regionHooks.focus(to) : false; };
 C('focusSidebar', '聚焦侧栏', () => {
-  if (app.ui.codeFocused) setCodeFocus(false);
   if (app.ui.sidebarHidden) { app.ui.sidebarHidden = false; saveUiNow(); applyLayout(); }
   return sidebar.focusTree();
 }, 'Mod+Ctrl+S', { icon: 'sidebarLeft', category: '视图' });
@@ -1661,6 +1405,22 @@ installKeys({
     if (!intent() || target.hostID !== activeHostID()) return false;
     noteJump(target); return focusAttention(target, attentionIO, intent);
   }),
+}, (id, source) => {
+  const pane = term.focusedPane();
+  if (!pane?.el.contains(document.activeElement) || pane.kind !== 'file') return false;
+  if (id === 'find') {
+    if (pane.code) return pane.code.find();
+    pane.find.focus();
+    return true;
+  }
+  if (source !== 'key' || !pane.code) return false;
+  switch (id) {
+    case 'newTerminal': return pane.code.navigate('symbols');
+    case 'overview': return pane.code.navigate('outline');
+    case 'search': files.focusFileSearch('content'); return true;
+    case 'sendToAgent': return pane.code.quote();
+    default: return false;
+  }
 });
 agents.setBrowserHooks({ shown: browser.tabShown, open: (tab, run) => browser.showTab(tab, { run }) });
 // FT10-03: a same-file hint names an Agent of any workspace; it opens like
@@ -1741,11 +1501,14 @@ sidebar.initSidebar(sideEl, {
   prefetchLeave: () => prefetch.leave(),
   newTerminal: newTerminalIn,
   newAgent: newAgentIn,
-  openCode: async (wsId, ctx) => { await switchWorkspace(wsId, ctx); return toggleCode(true); },
+  openFiles: async (wsId, ctx) => {
+    await switchWorkspace(wsId, ctx);
+    if (app.wsId === wsId && app.ui.ctx === ctx) files.focusTree();
+  },
   workspacesChanged: (w, removed) => {
     agents.syncWorkspaces();
     if (removed && removed === app.wsId) { switchWorkspace(app.workspaces[0]?.id || null); return; }
-    applyLayout(); // the zero-project first screen renders no editor column
+    applyLayout();
     // A list/metadata update is not a Workspace identity change. Creation and
     // restoration pick explicitly; current deletion returns through switchWorkspace.
     sidebar.render();
@@ -1909,7 +1672,6 @@ async function jumpTo(target, { local = false, intent = beginNavigation() } = {}
   return openAgentCard(card, () => !intent(), intent);
 }
 browser.initBrowser();
-code.initCode(codeEl);
 files.initFileExplorer(filesPane);
 agentHistory.initAgentHistoryPanel(historyPane);
 initDelegatesPanel(delegatesPane);
@@ -2093,7 +1855,7 @@ for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, (e) => 
   if (!owner?.()) { userMoved = true; beginNavigation(); }
 }, true);
 
-// Capabilities, home directory and editor state of one host. Read when the page
+// Capabilities and home directory of one host. Read when the page
 // moves to the host and again when the host comes up after being down; a host
 // that cannot answer keeps the capabilities its registration listed.
 async function loadHostHealth(hostID) {
@@ -2101,7 +1863,7 @@ async function loadHostHealth(hostID) {
     const hl = await apiFor(hostID).health();
     if (activeHostID() !== hostID) return false;
     if (typeof hl?.home === 'string') app.home = hl.home;
-    setCaps(hl?.capabilities); code.setEditorHealth(hl);
+    setCaps(hl?.capabilities);
     return true;
   } catch {
     if (activeHostID() === hostID) setCaps(hostView(hostID)?.capabilities || []);
@@ -2202,7 +1964,6 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
   clearTimeout(termListRetryTimer); termListRetryTimer = 0;
   deepTerminalFocused = true; // a deep link names the page's own host's terminal
   unsubscribeFeed('watch'); watched = null;
-  connectBridge(null, bridgeHandlers);
   connectUiEvents(null, uiHooks);
   const cat = catalogOf(hostID);
   Object.assign(app, { projects: cat ? [...cat.projects] : [], workspaces: cat ? [...cat.workspaces] : [], projectLayout: { groups: [], pinnedWorkspaces: [] }, wsId: null, profiles: [], home: null });
@@ -2218,7 +1979,7 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
   if (!opening) showHostLoading();
   void loadCatalog(leaving); // no longer focused: its catalog is read by the catalog loop now
   const view = hostView(hostID);
-  // Capabilities and the workspace open together: the editor health must not
+  // Capabilities and the workspace open together: a health request must not
   // delay the terminal area (L2). A host that cannot answer keeps the ones its
   // registration listed.
   const health = view?.online ? loadHostHealth(hostID) : Promise.resolve(false);
@@ -2237,7 +1998,7 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
   // The empty/unknown terminal-area state of a host without a workspace is
   // settled by readWorkspaces itself, so it also updates when an offline host
   // comes online later (N4).
-  applyLayout(); sidebar.render(); // capabilities and the editor column may have changed
+  applyLayout(); sidebar.render(); // capabilities and the active panel may have changed
   agents.syncWorkspaces();
   return loaded && intent();
 }
@@ -2295,7 +2056,6 @@ bus.on('hosts-removed', (ids) => {
     agents.retireHost(id);
     term.closeHost(id);
     browser.retireHost(id);
-    code.retireHost(id);
     retireEvents(id);
     closeHostSockets(id);
     forgetAuthFailure(id);
@@ -2420,14 +2180,9 @@ const ready = (async () => {
     if (activeHostID() !== bootHost) return;
     if (typeof hl?.home === 'string') app.home = hl.home;
     if (bootHost === pageHostID() && typeof hl?.host === 'string' && hl.host) app.pageHostName = hl.host;
-    setCaps(hl?.capabilities); code.setEditorHealth(hl);
+    setCaps(hl?.capabilities);
     if (bootHost !== pageHostID()) {
-      if (app.ws) {
-        initEditorStates(app.ws);
-        collapseEditorWhenNarrow(app.ui, window.innerWidth, app.editorChosen);
-      }
       applyLayout();
-      if (app.ws) code.show();
       sidebar.render();
     }
     // Browser recovery is shown when its pane first opens, not on every boot.
@@ -2510,10 +2265,7 @@ const ready = (async () => {
     if (p.savedCtx && !userMoved && app.ui.ctx !== p.savedCtx && contextExists(app.ws, p.savedCtx)) {
       app.ui.ctx = p.savedCtx;
     }
-    initEditorStates(app.ws);
-    collapseEditorWhenNarrow(app.ui, window.innerWidth, app.editorChosen);
     applyLayout();
-    code.show();
     if (!contextExists(app.ws, app.ui.ctx)) {
       const nextCtx = firstContext(app.ws);
       if (nextCtx) switchContext(nextCtx, { force: true, passive: true });
@@ -2526,7 +2278,6 @@ const ready = (async () => {
       }
     }
     if (p.terminalsReady) term.reconcileWorkspace();
-    else if (app.ui.editorTabs) saveUi();
     sidebar.render();
     return true;
   }
@@ -2569,9 +2320,8 @@ const ready = (async () => {
   // stored override layer can now be validated against the real command ids
   // and pushed to the Mac shell's native menu.
   applyStoredShortcuts();
-  code.endBootEditorState();
-  // No visible terminal to wait for: the editor needs no head start.
-  if (!document.querySelector('.term-tabview:not([hidden]) .pane[data-term]')) editorBootGate.open();
+  // No visible terminal to wait for: the page can start background work.
+  if (!document.querySelector('.term-tabview:not([hidden]) .pane[data-term]')) firstTerminalPaint.open();
   capsReady();
   // FT56-03: an off-machine race summary links ?ws=…&race=<id> to its comparison.
   const deepRace = params.get('race');
@@ -2687,5 +2437,5 @@ bus.on('session-open', async ({ hostID, session: s, ws = s?.ws, ctx = s?.context
   openSessionView({ ...s, ws }, { ws, ctx, match, query });
 });
 
-export const _debug = { prefetch, events: eventsInfo, app, bus, term, code, agents, sidebar, browser, checkpoints, perf, perfdiag, freezewatch, switchContext, switchWorkspace, isMac, allContexts, setCaps, hasCap, focusHost, hostApi: apiFor, hostClient: client, hostDirectory, activeHostID, hosts: { views: hostViews, refresh: readRouter, catalog: catalogOf }, bootSnapshot: { stats: bootSnapshotStats, flush: flushBootSnapshot } };
+export const _debug = { prefetch, events: eventsInfo, app, bus, term, agents, sidebar, browser, checkpoints, perf, perfdiag, freezewatch, switchContext, switchWorkspace, isMac, allContexts, setCaps, hasCap, focusHost, hostApi: apiFor, hostClient: client, hostDirectory, activeHostID, hosts: { views: hostViews, refresh: readRouter, catalog: catalogOf }, bootSnapshot: { stats: bootSnapshotStats, flush: flushBootSnapshot } };
 window.__loom = _debug;

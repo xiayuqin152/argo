@@ -6,6 +6,7 @@ import "sync"
 // connected to a remote host or a separately installed client may run a
 // different version from this loomd. Names never change meaning.
 var Capabilities = []string{
+	"files.source",          // Native text editing and symbol navigation
 	"review.patch",          // GET /api/review/patch for a single changed file
 	"terminal.display",      // accept renderer colors and cell measurements at creation and on the IO socket
 	"agents.await-viewer",   // page-originated protected new Codex launch

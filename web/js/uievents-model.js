@@ -16,11 +16,11 @@ export function eventWorkspace(ev, current, known) {
 }
 
 // Whether running an event in ws first switches the window there (BG481-01).
-// Only what acts on that workspace's screen does: the VS Code actions and
+// Only what acts on that workspace's screen does: file actions and
 // preview, and terminal.new when it asks for focus. Otherwise terminal.new is
 // made in ws in the background, so a background Agent starting a server does
 // not pull the window away from what the user is typing in.
-const SHOWN = new Set(['open', 'diff', 'changed', 'preview', 'terminal.split', 'terminal.focus', 'terminal.set-title']);
+const SHOWN = new Set(['open', 'diff', 'editor.diff', 'changed', 'preview', 'terminal.split', 'terminal.focus', 'terminal.set-title']);
 export function switchesWorkspace(ev, ws, current) {
   if (ws === current) return false;
   return SHOWN.has(ev.op) || (ev.op === 'terminal.new' && ev.focus === true);

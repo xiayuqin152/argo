@@ -3169,7 +3169,7 @@ export function initBrowser() {
   // Esc in Argo's own UI also ends a pick (the page overlay handles its own).
   document.addEventListener('keydown', (e) => { if (picking && e.key === 'Escape' && !isImeOwned(e)) nativeBrowser('pick', { tab: picking, on: false }); }, true);
   document.addEventListener('visibilitychange', scheduleFrames);
-  for (const ev of ['context', 'code-visibility', 'terminals-changed']) bus.on(ev, scheduleFrames);
+  for (const ev of ['context', 'terminals-changed']) bus.on(ev, scheduleFrames);
   bus.on('pane-zoom', () => {
     const canCheckVisible = typeof visiblePane === 'function';
     for (const p of bpanes.values()) {

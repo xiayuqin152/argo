@@ -10,7 +10,6 @@ import { register, shortcutOf } from './commands.js';
 import { modal, toast, toastError } from './ui.js';
 import { errorLine } from './error-model.js';
 import { fullText } from './time-text.js';
-import { hasCap, CAP } from './caps.js';
 import { teamHeaderExtras, contextOfRun } from './agents.js';
 import { openTranscript } from './team.js';
 import { deferRender } from './press.js';
@@ -158,7 +157,7 @@ export function openBoard(p) {
   const actions = (row) => [
     h('button.btn.sm', { key: 'report', type: 'button', title: '在团队里打开最新一轮的状态与汇报', 'aria-label': `${row.name} 的汇报`,
       onclick: () => { ctl?.close(null); p.openMember('task:' + row.latest); } }, '汇报'),
-    hasCap(CAP.editor) && B.reviewable(row) ? h('button.btn.sm', { key: 'diff', type: 'button', title: '用分支对比在 VS Code 打开 base 到分支的改动', 'aria-label': `查看 ${row.name} 的改动`,
+    B.reviewable(row) ? h('button.btn.sm', { key: 'diff', type: 'button', title: '用分支对比在 VS Code 打开 base 到分支的改动', 'aria-label': `查看 ${row.name} 的改动`,
       onclick: () => { ctl?.close(null); openTarget(ctx, B.reviewTarget(row)); } }, icon('diff'), '改动') : null,
     B.mergeable(row) ? h('button.btn.sm', { key: 'merge', type: 'button', title: '把这个任务的分支合并到一个集成工作树', 'aria-label': `合并 ${row.name}`,
       onclick: async () => { const res = await mergeDialog(row); if (res?.commit) { toast(`已把 ${res.branch} 合并到 ${res.target}（${res.commit.slice(0, 8)}）`); load(); } } }, '合并到…') : null,
@@ -229,7 +228,7 @@ export function openBoard(p) {
       }
     }
     filterCount.textContent = `显示 ${visible.length}/${rows.length} 个任务族 · 已选 ${selectedCount} 个可对比任务`;
-    queueButton.disabled = !selectedCount || !hasCap(CAP.editor);
+    queueButton.disabled = !selectedCount;
     queueLabel.nodeValue = `依次打开改动（${selectedCount}）`;
     const allDisabled = !visibleReviewable.length;
     allBox.checked = visibleReviewable.length > 0 && selectedCount === visibleReviewable.length;
