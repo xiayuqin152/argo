@@ -111,7 +111,8 @@ const ctxRow = (key) => `document.querySelector('.dialog .directory-option[data-
 function openDirs() {
   return (async () => {
     if (await ev(`!!document.querySelector('.dialog .directory-option[data-ctx]')`)) return;
-    await click(q('[aria-label="选择工作目录"]'));
+    await click(q('#sidebar .sb-more'));
+    await click(byText('.menu [role=menuitem]', '选择工作目录'));
     await until(q('.dialog .directory-option[data-ctx]'), '按需工作目录选择器打开');
   })();
 }
@@ -355,7 +356,7 @@ try {
   await type('审阅');
   await sleep(150);
   const cmds = await ev(`[...document.querySelectorAll('.palette li .base')].map((x) => x.textContent)`);
-  ok(['审阅未提交改动', '审阅 Agent 改动'].every((x) => cmds.includes(x)), '命令面板里有审阅命令：' + cmds.join(' / '));
+  ok(['审阅未提交改动', '查看文件改动'].every((x) => cmds.includes(x)), '命令面板里有审阅命令：' + cmds.join(' / '));
   await key('Escape');
   await until(`!document.querySelector('.palette')`, '关闭面板');
   // MR 入口属于字节内部适配（docs/api.md v1.16），这个 mock 没开 ext：入口不出现（开了之后的流程在 e2e-ext.mjs）
@@ -364,12 +365,12 @@ try {
   await key('Escape');
   await closeDirs();
 
-  console.log('6. Agent 会话标签「审阅改动」；发给它改的评论改了几条（FT71-03）');
+  console.log('6. Agent 会话信息「审阅改动」；发给它改的评论改了几条（FT71-03）');
   const untouchedId = '0123456789abcdef-01234567';
   await apiPost('/__mock/review/sent', { run, sum: { total: 5, changed: 4, unchanged: 1, untouched: [{ id: untouchedId, repo: roots.api, path: 'src/a.go', startLine: 3 }] } });
   await ev(`__loom.agents.openDrawer(${JSON.stringify(run)})`);
-  const teamPane = `.agent-session-pane[data-run="${run}"][data-view="team"]`;
-  await until(`!!document.querySelector('${teamPane} .rv-agent')`, '会话标签里有「审阅改动」');
+  const teamPane = '.dialog.session-info .agent-session-body';
+  await until(`!!document.querySelector('${teamPane} .rv-agent')`, '会话信息里有「审阅改动」');
   await until(`document.querySelector('${teamPane} .rv-sent')?.textContent === '你发的 5 条评论：4 条对应代码已改，1 条未改'`, '会话信息一行：你发的 5 条评论：4 条对应代码已改，1 条未改');
   await shot('agent-session');
   n = (await blog()).length;
@@ -391,11 +392,11 @@ try {
     const gone = await apiPost('/api/agents', { ws: wsId, cwd: roots.api, profile: 'claude', context: K.api });
     await until(`__loom.app.agents.has(${JSON.stringify(gone.agent.run)})`, '新 Agent 进了列表');
     await ev(`__loom.agents.openDrawer(${JSON.stringify(gone.agent.run)})`);
-    const pane = `.agent-session-pane[data-run="${gone.agent.run}"]`;
-    await until(`!!document.querySelector('${pane} .rv-agent')`, '会话标签里有「审阅改动」');
+    const pane = teamPane;
+    await until(`!!document.querySelector('${pane} .rv-agent')`, '会话信息里有「审阅改动」');
     await apiPost('/api/terminals/' + gone.id, {}, 'DELETE');
     await until(`!__loom.app.agents.has(${JSON.stringify(gone.agent.run)})`, 'Agent 的终端关闭后离开列表');
-    await until(`!!document.querySelector('${pane} .rv-agent') && !document.querySelector('${pane} .asp-follow')`, '已结束 Agent 的会话标签仍有「审阅改动」');
+    await until(`!!document.querySelector('${pane} .rv-agent') && !document.querySelector('${pane} .asp-follow')`, '已结束 Agent 的会话信息仍有「审阅改动」');
     await shot('agent-ended');
     n = (await blog()).length;
     await click(q(`${pane} .rv-agent`));
@@ -417,8 +418,8 @@ try {
     await apiPost('/__mock/review/agent-loose', { run: rrun, list: { dir: roots.container, files: [{ name: 'Base.LogID', size: 0, at: leftAt }, { name: 'main.gcno', size: 7025459, at: leftAt }] } });
     await until(`__loom.app.agents.has(${JSON.stringify(rrun)})`, '工作区根的 Agent 出现在列表里');
     await ev(`__loom.agents.openDrawer(${JSON.stringify(rrun)})`);
-    const rpane = `.agent-session-pane[data-run="${rrun}"][data-view="team"]`;
-    await until(`!!document.querySelector('${rpane} .rv-agent')`, '会话标签里有「审阅改动」');
+    const rpane = teamPane;
+    await until(`!!document.querySelector('${rpane} .rv-agent')`, '会话信息里有「审阅改动」');
     // FT174-02: what it left at the root itself, each with open / delete.
     await until(`document.querySelectorAll('${rpane} .rv-loose .list-row').length === 2`, '会话信息列出仓库外新建的文件');
     ok(await ev(`[...document.querySelectorAll('${rpane} .rv-loose .list-row .nm')].map((x) => x.textContent).join('|').includes('main.gcno · 6.7 MB')`), '仓库外新建的文件：名字、大小、时间');
@@ -475,7 +476,11 @@ try {
   }
 
   console.log('7. 问 Agent：bridge pickAgent → 对话框 → pickedAgent');
-  await ev(`__loom.switchContext(${JSON.stringify(K.api)}); __loom.code.selectRoot(${JSON.stringify(K.api)}, ${JSON.stringify(roots.api)})`);
+  await ev(`(async () => {
+    __loom.switchContext(${JSON.stringify(K.api)});
+    await (await import('/js/file-explorer.js')).setRightPanel('editor');
+    await __loom.code.selectRoot(${JSON.stringify(K.api)}, ${JSON.stringify(roots.api)});
+  })()`);
   await until(`__loom.code.source()?.context === ${JSON.stringify(K.api)} && !!__loom.code.source()?.window`, '发送 pickAgent 的 svc-api 编辑器可见且在线');
   n = (await blog()).length;
   await inject({ type: 'pickAgent', requestId: 'rq-1', context: K.api });
@@ -677,10 +682,23 @@ try {
   for (const [t, r] of [[apiT2, apiT2.agent.run], [agentT, run]]) {
     await ev(`__loom.term.focusTerminal(${JSON.stringify(t.id)})`);
     await until(`document.activeElement === ${paneEl(t.id)}?.term.textarea`, `${t.id} 获得焦点`);
-    n = (await blog()).length;
+    await ev(`(() => {
+      const get=window.fetch;
+      window.fetch=(url,options) => {
+        const parsed=new URL(url,location.href);
+        if (parsed.pathname==='/api/review/files') {
+          window.fetch=get;
+          window.compared=Object.fromEntries(parsed.searchParams);
+          return Promise.resolve(Response.json({compare:{kind:'agent'},files:[]}));
+        }
+        return get(url,options);
+      };
+    })()`);
     await key('r', { ctrl: true, shift: true });
-    m = await delivered(n, (x) => x.type === 'review', 'Ctrl+Shift+R 的审阅送达');
-    ok(m.mode === 'agent' && m.run === r && m.repo === roots.api, `焦点在 ${t.agent.profile || t.id} 上按 Ctrl+Shift+R：审阅的是这个 Agent（run=${m.run}）`);
+    await until(`document.querySelector('.change-dialog .change-empty')?.textContent.includes('没有本会话')`, 'Ctrl+Shift+R 打开当前会话的文件改动');
+    ok(await ev(`compared.kind==='agent' && compared.run===${JSON.stringify(r)} && compared.repo===${JSON.stringify(roots.api)}`), `焦点在 ${t.agent.profile || t.id} 上按 Ctrl+Shift+R，比较焦点所在会话`);
+    await key('Escape');
+    await until(`!document.querySelector('.change-dialog')`, '关闭文件改动');
   }
   ok(await ev(`${paneEl(agentT.id)}.changeBtn.title.includes('Ctrl+Shift+R')`), '窗格头「改动」的提示写出快捷键');
   await ev(`__loom.term.focusTerminal(${JSON.stringify(agentT.id)})`);

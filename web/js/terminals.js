@@ -845,8 +845,8 @@ class TerminalPane {
     this.cacheEl = h('span.pane-cache', { hidden: true });
     this.scopeBtn = h('button.pane-scope', { type: 'button', title: '切换工作区', onclick: () => bus.emit('run', 'switchContext') });
     this.changeBtn = h('button.pane-link', { type: 'button', hidden: true,
-      title: `审阅这个 Agent 的改动 (${shortcutOf('reviewAgent')})：开始工作时的提交 → 当前工作区，含共享的未提交改动`,
-      onclick: () => bus.emit('agent-review', { run: this.agent?.run }) }, icon('diff'), h('span', '改动'));
+      title: `查看会话涉及的文件或工作区未提交改动 (${shortcutOf('reviewAgent')})`,
+      onclick: () => bus.emit('agent-review', { run: this.agent?.run, terminal: this.id, cwd: this.info.cwdNow || this.info.cwd }) }, icon('diff'), h('span', '文件改动'));
     this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '查看子代理和任务', 'aria-label': '查看子代理和任务', onclick: () => bus.emit('show-delegates') }, '子代理');
     this.moreBtn = h('button.icon-btn.pane-more', { type: 'button', hidden: true, title: '会话操作', 'aria-label': '会话操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
       onclick: (e) => openPaneMenu(this, e.currentTarget) }, icon('more'));
@@ -2269,7 +2269,7 @@ class TerminalPane {
       this.cacheEl.classList.toggle('warn', chip.warn);
       this.cacheEl.classList.toggle('cold', chip.cold);
     }
-    const changeHidden = !on || !hasCap(CAP.editor);
+    const changeHidden = !on && !this.info.unmanaged?.engine;
     if (this.changeBtn.hidden !== changeHidden) this.changeBtn.hidden = changeHidden;
     this.renderCheck(on ? a?.lastCheck : null);
     const moreHidden = !on && !(this.info.alive && this.info.unmanaged?.engine);

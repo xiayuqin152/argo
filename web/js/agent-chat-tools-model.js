@@ -1,5 +1,6 @@
 // Native tool arguments are data, never evaluated (including Codex code mode).
 import { chatDiffCounts } from './agent-chat-model.js';
+import { annotateTurnChanges, toolEdits } from './agent-chat-changes.js';
 const compact = (v, n = 100) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 const object = (v) => v && typeof v === 'object' && !Array.isArray(v) ? v : {};
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg)$/i;
@@ -305,7 +306,9 @@ function outputOf(it, result, key, args) {
     // A code-mode script's own outcome is separate from any command it prints.
     scriptFailed = key === 'exec' && !command && /^Script failed(?:\r?\n|$)/.test(raw);
   }
-  return { output, exit, failed: !!(it.failed || result?.failed || parsed.isError === true || hasError || userNotice && parsed.accepted === false || scriptFailed || exit !== null && exit !== 0) };
+  // Older hosts returned the literal first line of an apply_patch receipt.
+  const rejected = key === 'apply_patch' && /^(?:patch rejected by user(?:\r?\n|$)|apply_patch (?:verification failed|rejected):)/.test(raw);
+  return { output, exit, failed: !!(it.failed || result?.failed || rejected || parsed.isError === true || hasError || userNotice && parsed.accepted === false || scriptFailed || exit !== null && exit !== 0) };
 }
 // A deliberately small shell subset: classify only a single known read-only
 // executable with literal arguments. Operators/expansions keep the command
@@ -398,16 +401,23 @@ export function toolPresentation(it, result) {
     info.message = a.message;
     return info;
   }
-  const path = a.file_path || a.path || a.image_path || a.file || '';
+  // FileChange carries a dictionary keyed by path (a file may be named "path").
+  const nativeFiles = key === '文件改动';
+  const path = nativeFiles ? '' : a.file_path || a.path || a.image_path || a.file || '';
   if (typeof path !== 'string') return invalid();
-  let patch = a.patch || a.input || it.diff || '';
+  let patch = nativeFiles ? it.diff || '' : a.patch || a.input || it.diff || '';
   if (typeof patch !== 'string') return invalid();
   if (key === 'apply_patch' && !patch) patch = it.text;
   if (['edit', 'write', 'multiedit', 'apply_patch', '文件改动'].includes(key)) {
     info.kind = 'edit';
     info.paths = path ? [path] : [...String(patch).matchAll(/^(?:\*\*\* (?:Update|Add|Delete) File: |\+\+\+ b\/)(.+)$/gm)].map((m) => m[1]);
     info.paths = [...new Set(info.paths)];
+    const resultPatch = !info.failed && ['edit', 'multiedit', 'write'].includes(key)
+      && typeof result?.diff === 'string' && result.diff;
+    if (resultPatch) patch = resultPatch;
     info.diff = patch;
+    info.editFiles = toolEdits(info, key, a, resolveToolFile, resultPatch ? result : null);
+    if (info.editFiles.length && nativeFiles) info.paths = info.editFiles.map(file => file.path);
     const counts = chatDiffCounts(patch);
     info.added = counts.added;
     info.removed = counts.removed;
@@ -591,7 +601,7 @@ function pairCodexCommands(rows, previous) {
 
 // Pair before grouping: a native result may arrive in a later poll, or after
 // another call. It must update its own row instead of becoming assistant prose.
-export function projectChat(rows, previous) {
+export function projectChat(rows, previous, edges) {
   const results = new Map(), calls = new Set(), commandPairs = pairCodexCommands(rows, previous);
   for (const it of rows) {
     if (it.type === 'result' && it.call) results.set(it.call, it);
@@ -824,6 +834,7 @@ export function projectChat(rows, previous) {
     const before = reads.get(child.children[0]);
     if (before?.children.length === child.children.length && child.children.every((item, i) => item === before.children[i])) group.children[index] = before;
   }
+  annotateTurnChanges(groups, edges);
   let orphans = 0;
   for (const id of results.keys()) if (!calls.has(id)) orphans++;
   return { groups, tools, users, userBlocks, events, eventBlocks, orphans };

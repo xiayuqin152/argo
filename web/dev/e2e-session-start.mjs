@@ -298,7 +298,7 @@ try {
     { name: 'spawn_agent', args: { task_name:'验证冷启动', message:'在相同工作目录下对比改动前后的首次启动耗时，记录中位数。' }, output:'{"agent_id":"cold-runs"}' },
     { name: 'spawn_agent', args: { task_name:'检查窗口恢复', message:'检查切换工作区和断网重连时的窗口、草稿与滚动位置。' }, output:'{"agent_id":"resume"}' },
     { name: 'read_file', args: { path: 'workspace.go' } },
-    { name: 'apply_patch', args: { input: '*** Begin Patch\n*** Update File: startup.go\n@@\n- index(root)\n+ restore(root)\n+ go index(root)\n*** End Patch' } },
+    { name: 'apply_patch', args: { input: '*** Begin Patch\n*** Update File: startup.go\n@@\n- index(root)\n+ restore(root)\n+ go index(root)\n*** Add File: internal/startup_test.go\n+func TestRestore(t *testing.T) {\n+    checkWorkspace(t)\n+}\n*** End Patch' } },
     { name: 'exec_command', args: { cmd: 'go test -race ./...' } },
     { name: 'exec_command', args: { cmd: 'go test -bench BenchmarkStart ./...' } },
     { role: 'assistant', text: '首个窗口现在 **0.7 秒** 就能打开，原来需要 **2.5 秒**。\n\n在 `startup.go` 里把索引移到了后台。切换工作区时，旧索引会取消，回来后能继续之前的会话。\n\n已跑过冷启动基准和工作区切换测试，竞态检查通过。' },
@@ -365,6 +365,98 @@ try {
   ok(!await ev(sharedTitle) && await ev(titleControls), '出现中断提示时留足整行且所有操作可点击');
   await ev(`${notice}.hidden = true`);
   ok(await ev(sharedTitle), '中断提示消失后恢复单行');
+  ok(await ev(`(() => {
+    const row = document.querySelector('.chat-changes');
+    return document.querySelectorAll('.chat-changes').length === 1
+      && row === document.querySelector('.chat-turn:last-child .chat-turn-body').lastElementChild
+      && row.querySelector('.chat-changes-label').innerText === '共修改 2 个文件'
+      && row.querySelector('.added').innerText === '+5' && row.querySelector('.removed').innerText === '−1';
+  })()`), '只在有成功编辑的轮次末尾展示文件数量和增删');
+  await ev(`document.querySelector('.chat-changes').click(); 0`);
+  await until(`!!document.querySelector('.change-dialog .change-code')`, '会话内查看本轮文件差异');
+  ok(await ev(`document.querySelectorAll('.change-file').length === 2
+    && document.querySelector('.change-code').innerText.includes('go index(root)')
+    && !document.querySelector('.change-code').innerText.includes('TestRestore')`), '只渲染选中的文件');
+  await shot('turn-changes');
+  await ev(`document.querySelector('.change-file').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true})); 0`);
+  ok(await ev(`document.activeElement === document.querySelectorAll('.change-file')[1]
+    && document.querySelector('.change-code').innerText.includes('checkWorkspace(t)')`), '键盘切换文件和补丁');
+  await ev(`document.querySelector('.change-dialog .dlg-close').click(); 0`);
+  await until(`!document.querySelector('.change-dialog') && !document.querySelector('.chat-process[open]')`, '关闭差异后保持工作步骤折叠');
+  await ev(`(async () => {
+    const {openTurnChanges} = await import('/js/change-view.js');
+    const edits = Array.from({ length: 101 }, (_,i) => ({patch:'@@\\n-old\\n+new' + i}));
+    openTurnChanges({files:[{path:'repeated.go',status:'M',edits}]},{
+      hostID:testPane.hostID, ws:testPane.ws, ctx:testPane.ctx, terminal:testPane.id,
+    });
+  })()`);
+  await until(`document.querySelectorAll('.change-step').length === 4`, '长轮次分批渲染重复编辑');
+  await ev(`document.querySelector('.change-scroll > .change-more').click(); 0`);
+  ok(await ev(`document.querySelectorAll('.change-step').length === 8 &&
+    document.activeElement?.textContent.includes('第 5 次编辑') &&
+    document.querySelector('.change-scroll > .change-more').textContent.includes('93')`),
+    '同一文件上百次编辑只按需展示后续步骤，焦点跟随');
+  await ev(`document.querySelector('.change-dialog .dlg-close').click(); 0`);
+  // Same button as a real click in the title bar, with no editor service.
+  await ev(`(async () => {
+    const { CAP, hasCap, setCaps, boot } = await import('/js/caps.js');
+    const caps = (boot.capabilities || []).filter(hasCap);
+    const f = window.gitFixture = { get:window.fetch, caps, setCaps, calls:[], fail:true, old:() => setCaps(caps.filter(c=>c!==CAP.reviewPatch && c!==CAP.editor)) };
+    setCaps([...caps.filter(c=>c!==CAP.editor), CAP.reviewPatch]);
+    window.fetch = async (input, options) => {
+      const url = new URL(input.url || input, location.href);
+      if (url.pathname.includes('/api/vscode/')) f.calls.push({route:'vscode'});
+      if (!url.pathname.includes('/api/review/')) return f.get(input, options);
+      const route = url.pathname.split('/').pop(), q=Object.fromEntries(url.searchParams);
+      f.calls.push({route,...q});
+      if (route === 'agent-repos') return Response.json({repos:[
+        {repo:'/work/engine', name:'engine', files:3}, {repo:'/work/client', name:'client', files:1},
+      ]});
+      if (route === 'files') {
+        const files = q.kind==='worktree' ? [] : q.repo==='/work/client'
+          ? [{path:'src/client.js',status:'A',added:1,removed:0}] : [
+            {path:'src/main.go',status:'M',added:2,removed:1},
+            {path:'cmd/check.go',status:'R',oldPath:'cmd/list.go',added:3,removed:1},
+            {path:'icons/mark.png',status:'A',added:0,removed:0,binary:true},
+          ];
+        return Response.json({compare:{kind:q.kind,inferred:'snapshot'},files,totals:files.length===1 ? {added:1,removed:0} : {added:5,removed:2}});
+      }
+      if (route === 'patch') {
+        if (q.path==='cmd/check.go' && f.fail) { f.fail=false; return Response.json({error:'无法读取这个文件的差异'}, {status:500}); }
+        if (q.path==='src/client.js') await new Promise(resolve => {f.release=resolve});
+        return Response.json({patch:'@@ -9,2 +9,3 @@  '+q.path+'\\n func main() {\\n-  restore()\\n+  go restore()\\n+  watch(root)\\n'});
+      }
+      throw Error('意外审阅请求 '+route);
+    };
+  })()`);
+  const changePos = await ev(`(() => { const r=testPane.changeBtn.getBoundingClientRect(); return {x:r.left+r.width/2,y:r.top+r.height/2}; })()`);
+  for (const type of ['mousePressed','mouseReleased']) await page.send('Input.dispatchMouseEvent', {type,...changePos,button:'left',clickCount:1});
+  await until(`document.querySelector('.change-code')?.innerText.includes('watch(root)')`, '真实点击顶部文件改动直接展示 Git 差异');
+  ok(await ev(`document.querySelector('.change-repo').value==='/work/engine' && document.querySelector('.change-modes [aria-pressed=true]').dataset.kind==='agent'
+    && document.querySelectorAll('.change-file').length===3 && document.querySelector('.change-line[data-kind=add] button').dataset.line==='10'
+    && !document.querySelector('.change-line[data-kind=del] button')
+    && gitFixture.calls.filter(q=>q.route==='patch').length===1
+    && gitFixture.calls.find(q=>q.route==='patch' && q.ws===__loom.app.wsId && q.run===testPane.agent.run && q.path==='src/main.go' && q.status==='M' && q.kind==='agent')`),
+    '按会话定位仓库，只取选中的文件，源文件跳转使用右侧行号');
+  await shot('git-changes');
+  await ev(`document.querySelectorAll('.change-file')[1].click()`);
+  await until(`!!document.querySelector('.change-empty button')`, '读取失败显示重试操作');
+  await ev(`document.querySelector('.change-empty button').click()`);
+  await until(`document.querySelector('.change-code')?.innerText.includes('cmd/check.go') && document.querySelector('.change-path').innerText.includes('cmd/list.go')`, '重试恢复重命名文件差异');
+  await ev(`document.querySelectorAll('.change-file')[2].click()`);
+  ok(await ev(`document.querySelector('.change-detail').innerText.includes('二进制') && !gitFixture.calls.some(q=>q.path==='icons/mark.png')`), '二进制文件不读取文本');
+  await ev(`(() => { const el=document.querySelector('.change-repo'); el.value='/work/client'; el.dispatchEvent(new Event('change')); })()`);
+  await until(`!!gitFixture.release`, '选择其他仓库时读取新的比较');
+  await ev(`document.querySelector('.change-modes [data-kind=worktree]').click(); 0`);
+  await until(`document.querySelector('.change-detail').innerText.includes('没有未提交')`, '切换到整仓比较后空状态说明范围');
+  await ev(`gitFixture.release(); 0`);
+  await sleep(50);
+  ok(await ev(`!document.querySelector('.change-code') && gitFixture.calls.some(q=>q.route==='files' && q.repo==='/work/client' && q.kind==='worktree' && !q.run)`), '迟到的上一仓库结果不能覆盖当前范围');
+  await ev(`gitFixture.old(); document.querySelector('.change-modes [data-kind=agent]').click(); 0`);
+  await until(`document.querySelector('.change-detail').innerText.includes('升级 Argo 服务端')`, '旧服务器仍可列出文件和打开原文');
+  ok(await ev(`!gitFixture.calls.some(q=>q.route==='vscode') && !!document.querySelector('.change-file-head button')`), '打开 Git 改动不启动嵌入式 IDE');
+  await ev(`document.querySelector('.change-dialog .dlg-close').click(); window.fetch=gitFixture.get; gitFixture.setCaps(gitFixture.caps); delete window.gitFixture; 0`);
+  await until(`!document.querySelector('.change-dialog')`, '关闭文件改动');
   const inlineTeam = `document.querySelector('.chat-turn .delegate-group')`;
   await until(`${inlineTeam}?.querySelectorAll('.delegate-row').length === 2`, '同一批协作任务在正文中折为一行');
   ok(await ev(`detailReads.length === 0 && ${noChildren} && !${inlineTeam}.open && !testPane.chat.el.innerText.includes('采用哪次构建')
@@ -1245,6 +1337,16 @@ try {
     __loom.term.paneOf(__loom.term.currentTerminalId())?.chat?.input === document.activeElement`, '启动成功后将焦点交给新会话');
   ok(await ev(`sent.length === 4 && sent[3].prompt.endsWith('从新页发送') && sent[3].cwd === ${JSON.stringify(roots.tools)}
     && releasePane.el.isConnected && !releasePane.el.checkVisibility()`), '整页发送一次，保留原会话，继承当前目录');
+  await ev(`window.loom.command('newSession')`);
+  await until(newDraft, '重新打开新会话');
+  await page.send('Input.insertText', { text:'延迟接收' });
+  await ev(`document.querySelector('.start-page .start-submit').click(); 0`);
+  await until(`!!window.finishPost && calls === 5`, '第二个请求尚未返回');
+  await ev(`__loom.term.focusTerminal(releasePane.id); releasePane.chat.input.focus(); window.finishPost(true); 0`);
+  await until(`sent.length === 5 && __loom.app.terms.size >= 4`, '同一工作区的后台会话已经创建');
+  await settled();
+  ok(await ev(`__loom.term.currentTerminalId() === releasePane.id && document.activeElement === releasePane.chat.input
+    && !document.querySelector('.session-draft')`), '提交后主动切回同一工作区的旧会话，迟到的回执不抢焦点');
   await ev(`__loom.bus.emit('unauthorized'); __loom.bus.emit('unauthorized'); 0`);
   ok(await ev(`(() => {
     const dialogs = [...document.querySelectorAll('.dialog')].filter(d => d.querySelector('h2')?.textContent === '需要访问口令');

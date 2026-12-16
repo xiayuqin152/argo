@@ -2,8 +2,7 @@
 // End-to-end check of FT10-03 「同改文件」 against a real loomd + ptyd and fake
 // Claude CLIs that write native transcripts (no real model):
 //   - two Agents started in one checkout each edit the same file (a name with
-//     glob characters): both sidebar rows show 「同改 1」 and the agent tabs'
-//     status buttons a dot; tooltips say 「… 也被 <other> 改过」, no dialog opens
+//     glob characters): no indicator is added to the sidebar or tab
 //   - an Agent started after both edits that edits the file again worked on
 //     top of them: it shows nothing and is not added to the others
 //   - the session pane lists the file with 「也被 <other> 改过」; the other
@@ -152,8 +151,6 @@ try {
   };
   const S = JSON.stringify;
   const rowOf = (terminal) => `.t-row.agent-row[data-id="agent:${terminal}"]`;
-  const chip = (sel) => ev(`(() => { const c = document.querySelector(${S(sel + ' .overlap-chip')}); return c ? { text: c.textContent, title: c.title, label: c.getAttribute('aria-label') } : null; })()`);
-
   await page.send('Page.navigate', { url: `${BASE}/?t=${token}` });
   await until(`document.documentElement.dataset.ready === '1'`, '页面就绪', 30000);
   if (await ev(`__loom.app.wsId !== ${S(ws.id)}`)) await ev(`__loom.switchWorkspace(${S(ws.id)})`);
@@ -176,17 +173,17 @@ try {
   await sleep(300);
   drop(a.session, 'main', ...edit(SHARED));
   drop(b.session, 'main', ...edit(SHARED));
-  await until(`document.querySelectorAll('.t-row.agent-row .overlap-chip').length === 2`, '两行都出现同改 chip', 20000);
+  await until(`${S([a.run, b.run])}.every(run => __loom.app.agents.get(run)?.overlaps?.length === 1)`, '两个会话都收到文件归属信息', 20000);
   const list = await cards();
   const cardA = list.find((x) => x.run === a.run), cardB = list.find((x) => x.run === b.run);
   ok(cardA.overlaps?.length === 1 && cardA.overlaps[0].path === SHARED && cardA.overlaps[0].agents[0].run === b.run && cardA.overlaps[0].agents[0].ws === ws.id, `A 的卡片：${SHARED} 也被 B 改过`);
   ok(cardB.overlaps?.length === 1 && cardB.overlaps[0].agents[0].run === a.run, 'B 的卡片：也被 A 改过');
-  const ca = await chip(rowOf(a.terminal));
-  ok(ca.text === '同改 1' && ca.title.includes(`也被 ${cardB.title} 改过`) && ca.label.includes('a [1]*.go'), `A 行 chip：${S(ca)}`);
-  ok((await chip(rowOf(b.terminal))).title.includes(`也被 ${cardA.title} 改过`), 'B 行 chip 指向 A');
   await ev(`__loom.term.focusTerminal(${S(b.terminal)})`);
-  await until(`document.querySelector('.tab[aria-selected="true"] .st-btn.overlap')?.title.includes('也被 ' + ${S(cardA.title)} + ' 改过')`, '当前 Agent 标签页的状态按钮带同改标记');
-  ok(await ev(`document.querySelectorAll('.dialog, [role="dialog"]').length === 0`), '没有弹窗');
+  const cleanNav = `![...document.querySelectorAll('.agent-row,.tab')].some(row =>
+    row.querySelector('.overlap-chip,.st-btn.overlap') || row.innerText.includes('同改') ||
+    row.querySelector('[title*="也被"],[aria-label*="也被"]'))`;
+  ok(await ev(cleanNav), '两个会话改同一文件时，侧栏和标签只显示原有状态');
+  ok(await ev(`![...document.querySelectorAll('.dialog, [role="dialog"]')].some(el => el.checkVisibility())`), '没有弹窗');
   await shot('rows-and-tab');
 
   console.log('2. 两次改动之后才启动的 Agent 再改这个文件：不算同改');
@@ -198,32 +195,35 @@ try {
   const after = await cards();
   ok(!after.find((x) => x.run === c.run).overlaps, 'C 的卡片没有 overlaps');
   ok(after.find((x) => x.run === a.run).overlaps[0].agents.length === 1, 'A 仍只列出 B，不含 C');
-  ok(!(await chip(rowOf(c.terminal))), 'C 的侧栏行没有 chip');
 
   console.log('3. 会话页「同改文件」：点另一个 Agent 跳过去，点文件看 diff');
   await ev(`__loom.agents.openDrawer(${S(a.run)})`);
-  await until(`!!document.querySelector('.agent-session-pane .same-files .same-file[data-kind="run"]')`, 'A 的会话页有同改文件');
-  const rowText = await ev(`document.querySelector('.agent-session-pane .same-files .same-file[data-kind="run"]').textContent`);
+  await until(`!!document.querySelector('.dialog.session-info .agent-session-body .same-files .same-file[data-kind="run"]')`, 'A 的会话页有同改文件');
+  const rowText = await ev(`document.querySelector('.dialog.session-info .agent-session-body .same-files .same-file[data-kind="run"]').textContent`);
   ok(rowText.includes('a [1]*.go') && rowText.includes(`也被 ${cardB.title} 改过`), `会话页行：${rowText}`);
   await shot('session-pane');
   await ev(`(() => { window.__diffs = []; __loom.bus.on('code-diff', (d) => window.__diffs.push(d.path)); })()`);
-  await ev(`document.querySelector('.agent-session-pane .same-file[data-kind="run"] .same-file-name').click()`);
+  await ev(`document.querySelector('.dialog.session-info .agent-session-body .same-file[data-kind="run"] .same-file-name').click()`);
   ok((await ev(`window.__diffs`)).includes(SHARED), '点文件名：打开它的 diff');
-  await ev(`document.querySelector('.agent-session-pane .same-file[data-kind="run"] .same-file-who .sf-link').click()`);
-  await until(`[...document.querySelectorAll('.agent-session-pane')].some((p) => p.dataset.run === ${S(b.run)} && p.offsetParent !== null)`, '点 B 的名字：打开 B 的会话页');
-  ok(await ev(`document.querySelectorAll('.dialog, [role="dialog"]').length === 0`), '跳转没有弹窗');
+  await ev(`__loom.agents.openDrawer(${S(a.run)})`);
+  await until(`!!document.querySelector('.dialog.session-info .same-file[data-kind="run"] .same-file-who .sf-link')`, '重新打开文件信息');
+  await ev(`document.querySelector('.dialog.session-info .same-file[data-kind="run"] .same-file-who .sf-link').click()`);
+  await until(`__loom.term.currentTerminalId() === ${S(b.terminal)} &&
+    document.querySelector('.dialog.session-info .same-file-who')?.textContent.includes(${S(cardA.title)})`, '点 B 的名字切到 B 的会话信息');
+  ok(await ev(`document.querySelectorAll('.dialog.session-info').length === 1`), '会话详情保持单个窗口');
 
   console.log('4. 同一团队里两个成员改了同一个文件');
   drop(a.session, 'main', ...edit(TEAM));
   drop(a.session, 'sub', prompt('子任务：检查 team.go'), ...edit(TEAM));
   await ev(`__loom.agents.openDrawer(${S(a.run)})`);
-  await until(`!!document.querySelector('.agent-session-pane[data-run=${S(a.run)}] .same-file[data-kind="team"]')`, 'A 的会话页列出团队内同改', 20000);
-  const team = await ev(`[...document.querySelectorAll('.agent-session-pane[data-run=${S(a.run)}] .same-file[data-kind="team"] .same-file-who .sf-link')].map((x) => x.textContent)`);
+  await until(`!!document.querySelector('.dialog.session-info .agent-session-body .same-file[data-kind="team"]')`, 'A 的会话页列出团队内同改', 20000);
+  const team = await ev(`[...document.querySelectorAll('.dialog.session-info .agent-session-body .same-file[data-kind="team"] .same-file-who .sf-link')].map((x) => x.textContent)`);
   ok(team.length === 2 && team[0] === '主 Agent', `团队行列出两个成员：${team.join('、')}`);
   await shot('session-pane-team');
-  await ev(`document.querySelectorAll('.agent-session-pane[data-run=${S(a.run)}] .same-file[data-kind="team"] .same-file-who .sf-link')[1].click()`);
-  await until(`!!document.querySelector('.agent-session-pane[data-run=${S(a.run)}] .asp-back-row')`, '点成员名字：打开成员');
+  await ev(`document.querySelectorAll('.dialog.session-info .agent-session-body .same-file[data-kind="team"] .same-file-who .sf-link')[1].click()`);
+  await until(`!!document.querySelector('.dialog.session-info .agent-session-body .asp-back-row')`, '点成员名字：打开成员');
 
+  await ev(`__loom.agents.closeDrawer()`);
   console.log('5. A 的提交带走了 B 改过的文件（FT33-03）');
   const git = (...args) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: proj, env, encoding: 'utf8' }); if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`); return r.stdout.trim(); };
   const note = (term) => ev(`(() => { const n = document.querySelector('.pane-term[data-term=${S(term)}] .pane-git-note'); return n && !n.hidden ? { text: n.textContent, title: n.title, kind: n.dataset.kind } : null; })()`);
@@ -243,17 +243,16 @@ try {
   const hb = await note(b.terminal);
   ok(hb.kind === 'commit' && hb.title.includes(`的提交 ${sha.slice(0, 7)} 带走了你改过的`), `B 窗格头：${hb.text}｜${hb.title.split('\n')[0]}`);
   ok(!!(await note(a.terminal))?.title.startsWith('你的提交'), 'A 窗格头：你的提交带走了别人的文件');
-  ok(await ev(`document.querySelectorAll('.dialog, [role="dialog"]').length === 0`), '没有弹窗');
+  ok(await ev(`![...document.querySelectorAll('.dialog, [role="dialog"]')].some(el => el.checkVisibility())`), '没有弹窗');
   await ev(`__loom.term.focusTerminal(${S(b.terminal)})`);
-  // The mark costs a tab no width: its name is as wide as the tab of C,
-  // which has no overlap (the strip is crowded: five tabs beside the editor).
-  const widths = await ev(`[...document.querySelectorAll('.tab')].filter((t) => t.querySelector('.st-btn')).map((t) => ({ mark: !!t.querySelector('.st-btn.overlap'), w: Math.round(t.querySelector('.label').getBoundingClientRect().width) }))`);
-  const plain = Math.max(...widths.filter((x) => !x.mark).map((x) => x.w));
-  ok(widths.filter((x) => x.mark).length >= 2 && widths.filter((x) => x.mark).every((x) => x.w >= plain - 1), `带同改标记的标签名字不比没有标记的窄（${widths.map((x) => (x.mark ? '标记 ' : '') + x.w).join(' / ')} px）`);
+  ok(await ev(cleanNav), '提交后仍无额外状态角标');
   await shot('pane-head-commit');
-  await ev(`(() => { window.__reviews = []; __loom.bus.on('review-open', (d) => window.__reviews.push(d.label)); document.querySelector('.pane-term[data-term=${S(b.terminal)}] .pane-git-note').click(); })()`);
-  const reviews = await ev(`window.__reviews`);
-  ok(reviews.length === 1 && reviews[0].includes(`${sha}^ ↔ ${sha}`), `点提示：审阅视图打开这次提交（${reviews[0]}）`);
+  await ev(`document.querySelector('.pane-term[data-term=${S(b.terminal)}] .pane-git-note').click()`);
+  await until(`document.querySelector('.change-scope')?.textContent.includes(${S(sha.slice(0, 10))})
+    && document.querySelector('.change-code')?.textContent.includes('改到一半')`, '提交提醒打开对应提交的实际差异');
+  ok(await ev(`document.querySelectorAll('.change-file').length === 2 &&
+    !document.querySelector('.change-code button[data-line]')`), '提交差异不跳转到可能已过期的工作区行号');
+  await ev(`document.querySelector('.change-dialog .dlg-close').click(); 0`);
   ok((await note(b.terminal))?.kind !== 'commit', '点过之后这条提示不再显示');
 
   console.log('6. A 切分支，B 的窗格头写清楚（FT33-04）');

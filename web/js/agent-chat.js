@@ -2311,7 +2311,7 @@ export class AgentChat {
       return turn;
     }, (node, it) => {
       if (it.kind !== 'assistant') return false;
-      this.renderTurn(node._turnBody || node.querySelector('.chat-turn-body'), it.children, it.id, it.id === latestTurnID, it.id === latestTurnID ? turnRunning : false);
+      this.renderTurn(node._turnBody || node.querySelector('.chat-turn-body'), it.children, it.id, it.id === latestTurnID, it.id === latestTurnID ? turnRunning : false, it.changes);
     }, true);
     this.delegations?.sync(card);
     const prevLatest = this.latestProcessNodes || [];
@@ -2337,7 +2337,8 @@ export class AgentChat {
     const prev = this.projectedRows;
     // ChatWindow retains raw row objects on an empty tail poll. Reuse their
     // projection for rendering and status updates without serializing history.
-    if (prev && prev.length === this.items.size) {
+    const older = !!this.windowPage?.older, later = !!this.windowPage?.later;
+    if (prev && prev.length === this.items.size && this.projected?.older === older && this.projected?.later === later) {
       let i = 0, same = true;
       for (const row of this.items.values()) {
         if (row !== prev[i++]) { same = false; break; }
@@ -2346,7 +2347,7 @@ export class AgentChat {
     }
     const rows = [...this.items.values()];
     this.projectedRows = rows;
-    const projected = { ...projectChat(rows, this.projected), lastUser: rows.findLast(it => it.type === 'message' && it.role === 'user') };
+    const projected = { ...projectChat(rows, this.projected, { older, later }), older, later, lastUser: rows.findLast(it => it.type === 'message' && it.role === 'user') };
     const leading = projected.groups[0];
     if (leading?.kind === 'assistant') {
       // Clipping the window can remove the turn's original first block. Keep
@@ -2357,7 +2358,7 @@ export class AgentChat {
     }
     return this.projected = projected;
   }
-  renderTurn(parent, children, turnId = '', turnLive = false, turnRunning = false) {
+  renderTurn(parent, children, turnId = '', turnLive = false, turnRunning = false, changes = null) {
     const nonMsg = [];
     for (let i = 0; i < children.length; i++) {
       const child = children[i];
@@ -2425,8 +2426,23 @@ export class AgentChat {
         key: turnImages.map((e) => e.key).join('\0'),
       });
     }
+    if (changes) displayRows.push({ id: `turn-changes:${turnId}`, kind: 'turn-changes', changes });
     this.reparentTurnNodes(parent, displayRows);
     this.syncNodes(parent, displayRows, (it, previous) => {
+      if (it.kind === 'turn-changes') {
+        const button = h('button.chat-changes', {
+          type: 'button', 'aria-haspopup': 'dialog',
+          onclick: async () => {
+            const context = this.sessionContext();
+            try {
+              const { openTurnChanges } = await import('./change-view.js');
+              if (!button.isConnected || !this.sameSession(context)) return;
+              openTurnChanges(button._changes, { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id });
+            } catch (error) { toast(error.message, 'err'); }
+          },
+        }, icon('file'), h('span.chat-changes-label'), h('span.change-counts'), icon('chevron'));
+        return button;
+      }
       if (it.kind === 'delegations') return this.delegations.makeGroup();
       if (it.kind === 'process') return this.makeProcessNode();
       if (it.kind === 'turn-images') {
@@ -2438,6 +2454,21 @@ export class AgentChat {
       }
       return this.itemNode(it, previous);
     }, (node, it) => {
+      if (it.kind === 'turn-changes') {
+        const { counts, files, partial } = it.changes;
+        const previous = node._changes;
+        node._changes = it.changes;
+        if (!previous || previous.files.length !== files.length || previous.partial !== partial) {
+          node.querySelector('.chat-changes-label').textContent = `${partial ? '这段记录中修改' : '共修改'} ${files.length} 个文件`;
+          node.title = partial ? '查看已加载记录中的文件改动' : '查看本轮编辑记录';
+        }
+        if (previous?.counts?.added !== counts?.added || previous?.counts?.removed !== counts?.removed) {
+          node.querySelector('.change-counts').replaceChildren(...(counts ? [
+            h('span.added', `+${counts.added}`), h('span.removed', `−${counts.removed}`),
+          ] : []));
+        }
+        return true;
+      }
       if (it.kind === 'delegations') return this.delegations.updateGroup(node, it.children);
       if (it.kind === 'process') return this.updateProcessNode(node, it);
       if (it.kind === 'turn-images') {
@@ -2799,7 +2830,7 @@ export class AgentChat {
       const it = items[idx];
       let node = existing.get(it.id);
       const container = transcript && !!update && Array.isArray(it.children);
-      const containerSame = container && node?.chatItem?.kind === it.kind && node?.chatItem?.children?.length === it.children.length && it.children.every((child, i) => child === node.chatItem.children[i])
+      const containerSame = container && node?.chatItem?.changes === it.changes && node?.chatItem?.kind === it.kind && node?.chatItem?.children?.length === it.children.length && it.children.every((child, i) => child === node.chatItem.children[i])
         && (it.kind !== 'process' || node.chatItem.startedAt === it.startedAt && node.chatItem.endedAt === it.endedAt && node.chatItem.live === it.live && node.chatItem.running === it.running && node.chatItem.isLast === it.isLast);
       // Native rows are replaced, never mutated. Receipts remain mutable and
       // continue using the content comparison below.

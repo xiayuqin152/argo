@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { annotateTurnChanges, toolEdits } from '../../js/agent-chat-changes.js';
+import { chatDiffCounts } from '../../js/agent-chat-model.js';
 import { extractTruncatedNoticeMessage, isUserNoticeToolName, projectChat, toolPresentation } from '../../js/agent-chat-tools-model.js';
 
 const tool = (id, name, args, fields = {}) => ({
@@ -187,7 +189,7 @@ test('paired command replay reuses its view without reparsing command arguments'
   const json = { parse(text) { parses++; return JSON.parse(text); }, stringify: JSON.stringify };
   const model = fs.readFileSync(new URL('../../js/agent-chat-tools-model.js', import.meta.url), 'utf8')
     .replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
-  const project = vm.runInNewContext(`${model}; projectChat`, { JSON: json });
+  const project = vm.runInNewContext(`${model}; projectChat`, { JSON: json, annotateTurnChanges, toolEdits, chatDiffCounts });
   const call = tool('cached', 'exec_command', { cmd: 'go test ./x' });
   const command = commandExecution({ id: call.call, aggregated_output: 'ok', status: 'completed', exit_code: 0, parsed_cmd: [{ cmd: 'go test ./x' }] });
   const first = project([call, command]);

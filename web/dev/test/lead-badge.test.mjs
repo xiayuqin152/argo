@@ -124,7 +124,7 @@ test('the session roster is available for members without usage', () => {
     assert.equal(text(f.pane.membersBtn), '子代理');
     assert.equal(f.pane.membersBtn.props['aria-label'], '查看子代理和任务');
     assert.equal(f.pane.usageEl.hidden, true, 'unknown usage retains its existing visibility');
-    assert.equal(f.pane.changeBtn.hidden, true, 'editor capability stays enforced');
+    assert.equal(f.pane.changeBtn.hidden, false, 'standalone file review works without an editor');
   }
 });
 

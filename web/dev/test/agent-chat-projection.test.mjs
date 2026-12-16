@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { projectChat } from '../../js/agent-chat-tools-model.js';
+import { annotateTurnChanges, toolEdits } from '../../js/agent-chat-changes.js';
+import { chatDiffCounts } from '../../js/agent-chat-model.js';
 import { ChatWindow } from '../../js/agent-chat-window.js';
 
 const source = fs.readFileSync(new URL('../../js/agent-chat.js', import.meta.url), 'utf8');
@@ -116,7 +118,7 @@ function measuredProjection() {
   } };
   const model = fs.readFileSync(new URL('../../js/agent-chat-tools-model.js', import.meta.url), 'utf8')
     .replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
-  const project = vm.runInNewContext(`${model}; projectChat`, { JSON: json });
+  const project = vm.runInNewContext(`${model}; projectChat`, { JSON: json, annotateTurnChanges, toolEdits, chatDiffCounts });
   const { chat } = harness(project);
   const a = source.indexOf('  syncNodes('), b = source.indexOf('  itemNode(', a);
   const Sync = vm.runInNewContext(`class Sync {${source.slice(a, b)}}; Sync`, { JSON: json }), sync = new Sync();

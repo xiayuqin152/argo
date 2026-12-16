@@ -441,7 +441,9 @@ export function createApi(hostClient) {
   // FT71-01: {ref, source, label} a branch comparison uses without a base
   reviewDefaultBase: (ws, repo) => req('GET', `/api/review/default-base?${qs({ ws, repo })}`, undefined, { quiet: true }),
   reviewSent: (ws, run) => req('GET', `/api/review/sent?${qs({ ws, run })}`, undefined, { quiet: true }),
-  reviewAgentRepos: (ws, run) => req('GET', `/api/review/agent-repos?${qs({ ws, run })}`),
+  reviewAgentRepos: (ws, run, signal) => req('GET', `/api/review/agent-repos?${qs({ ws, run })}`, undefined, { signal, quiet: true }),
+  reviewFiles: (params, signal) => req('GET', `/api/review/files?${qs(params)}`, undefined, { signal, quiet: true }),
+  reviewPatch: (params, signal) => req('GET', `/api/review/patch?${qs(params)}`, undefined, { signal, quiet: true }),
   reviewLoose: (ws, run) => req('GET', `/api/review/agent-loose?${qs({ ws, run })}`, undefined, { quiet: true }),
   reviewLooseDelete: (ws, run, name) => req('POST', '/api/review/agent-loose/delete', { ws, run, name }),
   channels: () => req('GET', '/api/channels', undefined, { quiet: true }),
