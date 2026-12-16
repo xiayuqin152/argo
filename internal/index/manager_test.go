@@ -830,6 +830,36 @@ func TestRecentReadSettlesAcrossReopens(t *testing.T) {
 	}
 }
 
+func TestRecreatedIndexRoot(t *testing.T) {
+	needGit(t)
+	root := filepath.Join(t.TempDir(), "repo")
+	create := func(name string) {
+		writeFiles(t, root, map[string]string{"a.go": "package p\nfunc " + name + "() {}\n"})
+		git(t, root, "init", "-q", "--template=")
+		git(t, root, "add", "a.go")
+	}
+	create("First")
+	m := newTestManager(t, "")
+	build(t, m, root)
+
+	// Deleting a repository and recreating it in place can recycle its
+	// directory inode. The two unborn branches also have identical HEADs.
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	create("Other")
+	if loaded, err := newRootIndex(root, m.cfg).load(); err != nil || loaded {
+		t.Fatalf("previous repository cache: loaded=%v, err=%v", loaded, err)
+	}
+	if got, n, err := m.Lookup(t.Context(), "First", nil, []string{root}); err != nil || n != 0 {
+		t.Fatalf("previous repository visible on first lookup: %v, %v", got, err)
+	}
+	waitRoots(t, m, root)
+	if got := names(m, root); !slices.Equal(got, []string{"Other"}) {
+		t.Fatalf("recreated repository symbols: %v", got)
+	}
+}
+
 func TestPersistence(t *testing.T) {
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{"a.go": "package a\nfunc Persisted() {}\n"})
@@ -1021,7 +1051,7 @@ func TestStoreRoundTripAndValidation(t *testing.T) {
 	}
 	files[0].read.Store(readRecent)
 	files[1].read.Store(readTooLarge)
-	dir := directoryID{dev: 1, ino: 2}
+	dir := directoryID{dev: 1, ino: 2, birth: 3}
 	var buf bytes.Buffer
 	if err := writeIndexStream(&buf, "/r", dir, files); err != nil {
 		t.Fatal(err)
@@ -1042,6 +1072,11 @@ func TestStoreRoundTripAndValidation(t *testing.T) {
 	}
 	if _, err := decodeIndex("/other", dir, limit, data); !errors.Is(err, errIncompatible) {
 		t.Error("root mismatch accepted")
+	}
+	recreated := dir
+	recreated.birth++
+	if _, err := decodeIndex("/r", recreated, limit, data); !errors.Is(err, errIncompatible) {
+		t.Error("recycled directory inode accepted")
 	}
 	bad := bytes.Clone(data)
 	bad[len(storeMagic)] = formatVersion + 1

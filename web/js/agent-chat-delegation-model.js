@@ -103,7 +103,28 @@ function modelLabel(member, task) {
   return value === '模型未知' ? (task?.cli || member?.cli) : value;
 }
 
-export function sessionDelegates(card, tasks) {
+// Only a server that resolved the requested session may include its earlier
+// runs. Older servers use exact run IDs and may ignore unknown filters.
+export function scopedTaskRows(page, run) {
+  if (!run || (page.scopeRun && page.scopeRun !== run)) return [];
+  return page.scopeRun === run ? page.rows : page.rows.filter(t => t.run === run);
+}
+
+export function taskRoundRows(history, tasks) {
+  const live = new Map(tasks.map(t => [t.id, t]));
+  return history.map(record => {
+    const current = live.get(record.id);
+    const task = current && current.run === record.run && !stateEnded(record.state) ? current : record;
+    const tone = taskTone(task);
+    return {
+      id: 'task:' + record.id, title: `第 ${record.round} 轮`, model: modelLabel(null, task), tone, state: titles[tone],
+      started: task.started || task.created, ended: task.finished,
+      preview: tone === 'active' ? task.progress : tone === 'done' ? task.summary : '',
+    };
+  });
+}
+
+export function sessionDelegates(card, tasks, history = [], search = false) {
   if (!card) return [];
   const rows = nativeMembers(card).map(m => {
     const tone = nativeTone(m);
@@ -115,14 +136,25 @@ export function sessionDelegates(card, tasks) {
   });
   if (card.run) {
     const byId = new Map((card.members || []).filter(m => m.task).map(m => [m.task.id, m]));
-    const heads = taskHeads(tasks.filter(task => task.run === card.run), memberTasks(card));
-    for (const task of heads.values()) {
+    const live = tasks.filter(task => task.run === card.run);
+    const members = memberTasks(card);
+    const heads = taskHeads(live, history.length ? members.concat(history) : members);
+    const past = history.length ? new Map(history.map(t => [t.id, t])) : null;
+    // Search returns matching executions, including earlier rounds of a
+    // family whose newest execution is already in the live feed.
+    const matches = [];
+    if (search && past) {
+      for (const t of past.values()) if (heads.get(t.taskID || t.id)?.id !== t.id) matches.push(t);
+    }
+    for (const task of matches.length ? [...heads.values(), ...matches] : heads.values()) {
       const member = byId.get(task.id);
       const tone = taskTone(task, member);
+      const record = past?.get(task.id);
       rows.push({
+        ...(record?.rounds > 1 && { family: record.taskID, rounds: record.rounds, round: record.round }),
         id: 'task:' + task.id, title: task.name || member?.name || 'Argo Task',
         model: modelLabel(member, task),
-        tone, preview: tone === 'active' && task.progress || '', created: task.created,
+        tone, preview: tone === 'active' ? task.progress : search && tone === 'done' ? record?.summary : '', created: task.created,
         started: task.started || member?.started || task.created, ended: task.finished || member?.ended,
         workflow: member?.workflow || task.workflow, phase: member?.phase || task.phase,
       });

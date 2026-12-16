@@ -194,11 +194,10 @@ type Teams struct {
 	// The newest trusted predecessor of the manifest passed to readTeams,
 	// matched before that manifest registers its own session identities.
 	resumeSource model.Manifest
-	// The queried run's own binding failed to read, or it explicitly names
-	// a root with an unreadable binding in the same native scope.
-	bindingUnreadable bool
 	// Per-run binding/root-binding unreadability across all runs in teamsFrom.
 	bindingUnreadableRuns map[string]bool
+	// An explicit resume in this scope could not join its team.
+	unreadableResumes map[string]bool
 }
 
 // readTeams reads the team of every recorded run, and of m, which a caller
@@ -304,19 +303,20 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 		if teamScoped(run) {
 			identity, ok, readErr := sessionOf(run)
 			scope := identity.teamScope
+			explicitRoot := run.Resume && run.TeamID != "" && t.roots[run.TeamID] == run.TeamID && scopes[run.TeamID] == scope
 			if readErr != nil && scope.home != "" {
 				badBindings[run.ID] = scope
 				t.bindingUnreadableRuns[run.ID] = true
-				if run.ID == m.ID {
-					t.bindingUnreadable = true
+				if explicitRoot {
+					if t.unreadableResumes == nil {
+						t.unreadableResumes = map[string]bool{}
+					}
+					t.unreadableResumes[run.TeamID] = true
 				}
 			}
 			if ok && run.Resume && run.TeamID != "" && run.TeamID != run.ID {
 				if failed, exists := badBindings[run.TeamID]; exists && failed == scope {
 					t.bindingUnreadableRuns[run.ID] = true
-					if run.ID == m.ID {
-						t.bindingUnreadable = true
-					}
 				}
 			}
 			if ok {
@@ -327,7 +327,7 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 				resumed, complete := teamResumedSession(ctx, run, scope, identity, known, canonicalize)
 				prior := previous[resumed]
 				if run.TeamID != "" {
-					if t.roots[run.TeamID] == run.TeamID && scopes[run.TeamID] == scope {
+					if explicitRoot {
 						root = run.TeamID
 					}
 				} else if complete && prior != "" {
@@ -393,6 +393,12 @@ func TeamRuns(run string) (map[string]bool, error) {
 // broken records never grant membership or access, and unrelated broken
 // manifests are not reported.
 func TeamRunsWithDiagnostics(run string) (map[string]bool, bool, error) {
+	return WorkspaceTeamRuns(context.Background(), run, "")
+}
+
+// WorkspaceTeamRuns also checks the queried manifest's workspace. A scoped
+// listing reports unreadable explicit resumes without granting membership.
+func WorkspaceTeamRuns(ctx context.Context, run, workspace string) (map[string]bool, bool, error) {
 	if run == "" {
 		return map[string]bool{"": true}, false, nil
 	}
@@ -403,6 +409,9 @@ func TeamRunsWithDiagnostics(run string) (map[string]bool, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	if workspace != "" && m.WorkspaceID != "" && m.WorkspaceID != workspace {
+		return map[string]bool{}, false, nil
+	}
 	if !teamScoped(m) {
 		return map[string]bool{m.ID: true}, false, nil
 	}
@@ -410,15 +419,23 @@ func TeamRunsWithDiagnostics(run string) (map[string]bool, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	// Other workspaces and engines cannot provide a team root or a session
-	// predecessor. Resolve bindings and native homes for the entire matching scope.
+	// Other workspaces and engines cannot supply a team root or predecessor.
 	listed = filterTeamManifests(listed, m.WorkspaceID, m.Profile.Engine)
-	team, err := teamsFrom(context.Background(), m, listed, nil)
+	// For a Lead with only explicit resumes, only its direct claims need
+	// binding checks. A historical resume can depend on any predecessor.
+	if workspace != "" && !m.Resume && !slices.ContainsFunc(listed, func(r model.Manifest) bool {
+		return r.Resume && r.TeamID == ""
+	}) {
+		listed = slices.DeleteFunc(listed, func(r model.Manifest) bool {
+			return !r.Resume || r.TeamID != m.ID
+		})
+	}
+	team, err := teamsFrom(ctx, m, listed, nil)
 	if err != nil {
 		return nil, false, err
 	}
 	runs, _ := team.of(m.ID)
-	unreadable := team.bindingUnreadable
+	unreadable := team.bindingUnreadableRuns[m.ID] || workspace != "" && team.unreadableResumes[team.roots[m.ID]]
 	if m.Resume && m.TeamID != "" && m.TeamID != m.ID {
 		for _, record := range broken {
 			if record.Run == m.TeamID {

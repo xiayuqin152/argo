@@ -129,20 +129,31 @@ mkdir -p "$LOGDIR"
 ROWDIR="$ARGO_E2E_SUITE_ROOT/rows"
 mkdir -m 700 "$ROWDIR"
 
-# A suite-wide chunk of ports below the kernel's ephemeral range. Each script
-# gets an 8-port block from it (ARGO_E2E_PORT_BASE/COUNT), so two scripts in
-# this suite cannot be handed the same :0 port between the probe and the
-# daemon's bind. Each suite removes only the chunk it allocated.
-PORT_CHUNK_DIR="${TMPDIR:-/tmp}/loom-e2e-portchunks"
-mkdir -p "$PORT_CHUNK_DIR"
+# Share the default 400-port leases with internal/testisolate. A different
+# TMPDIR must not split a lease. The kernel also releases it on cancellation.
+# Allocate from the top, opposite Go, below hosts whose ephemeral ports start at 10000.
+PORT_CHUNK_DIR="/tmp/loom-test-ports-$UID"
+mkdir -m 700 -p "$PORT_CHUNK_DIR" || exit 1
+if [[ ! -d "$PORT_CHUNK_DIR" || -L "$PORT_CHUNK_DIR" || ! -O "$PORT_CHUNK_DIR" || $(stat -c %a "$PORT_CHUNK_DIR") != 700 ]]; then
+  echo "测试端口锁目录不属于当前用户或权限不正确" >&2
+  exit 1
+fi
 SUITE_PORT_BASE=0
-for _ in $(seq 1 24); do
-  candidate=$((2000 + (RANDOM % 19) * 400))
-  "$NODE" "$HERE/test-resources.mjs" --suite-port "$ARGO_E2E_SUITE_ROOT" "$PORT_CHUNK_DIR/$candidate"
-  claim_code=$?
-  if ((claim_code == 0)); then SUITE_PORT_BASE=$candidate; break; fi
-  ((claim_code == 3)) || exit "$claim_code"
+for ((candidate = 9200; candidate >= 2000; candidate -= 400)); do
+  exec {chunk_fd}>>"$PORT_CHUNK_DIR/chunk-$candidate" || exit 1
+  if flock -n -E 75 "$chunk_fd"; then
+    SUITE_PORT_BASE=$candidate
+    break
+  else
+    claim_code=$?
+    exec {chunk_fd}>&-
+    ((claim_code == 75)) || exit "$claim_code"
+  fi
 done
+if ((SUITE_PORT_BASE == 0)); then
+  echo "没有可用的测试端口段" >&2
+  exit 1
+fi
 # Scripts, standalone runs and this runner share one identity/exit checker.
 on_signal() {
   trap - INT TERM HUP
@@ -729,7 +740,7 @@ run_script() {
     # The marker reaches loomd/serve/ptyd/terminals/Chromium; the post-script
     # scan and a harness signal find them by it, independent of Setsid.
     export ARGO_E2E_RUN="$run_home"
-    if ((SUITE_PORT_BASE > 0 && index * 8 + 8 <= 400)); then
+    if ((index * 8 + 8 <= 400)); then
       export ARGO_E2E_PORT_BASE=$((SUITE_PORT_BASE + index * 8))
       export ARGO_E2E_PORT_COUNT=8
     fi

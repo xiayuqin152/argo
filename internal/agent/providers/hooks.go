@@ -23,6 +23,7 @@ import (
 	"loom/internal/install"
 	"loom/internal/logrotate"
 	"loom/internal/mcpconfig"
+	"loom/internal/paths"
 	"loom/internal/phone"
 	"loom/internal/uimcp"
 )
@@ -2562,16 +2563,15 @@ func ReadBinding(run string) (Binding, error) {
 		return Binding{}, err
 	}
 	path := filepath.Join(dir, "binding.json")
-	info, statErr := os.Stat(path)
+	info, statErr := os.Lstat(path)
 	if statErr != nil || !info.Mode().IsRegular() {
 		explicitBindingCache.Lock()
 		delete(explicitBindingCache.byPath, path)
 		explicitBindingCache.Unlock()
-		if errors.Is(statErr, os.ErrNotExist) {
+		if statErr != nil {
 			return Binding{}, statErr
 		}
-		var observed Binding
-		return observed, store.Read(run, "binding.json", &observed)
+		return Binding{}, paths.ErrNotRegular
 	}
 	stamp := taskFileStamp(info)
 	explicitBindingCache.Lock()
@@ -2583,7 +2583,7 @@ func ReadBinding(run string) (Binding, error) {
 	explicitBindingCache.Unlock()
 
 	var observed Binding
-	err = store.Read(run, "binding.json", &observed)
+	_, err = store.ReadLimited(run, "binding.json", &observed, max(1, info.Size()))
 	explicitBindingCache.Lock()
 	if err == nil {
 		if len(explicitBindingCache.byPath) >= 32768 {

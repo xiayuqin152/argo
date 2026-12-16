@@ -61,9 +61,9 @@ test('fixed capabilities only gate features introduced across independent host u
   const always = serverConstants();
   assert.ok(always.has('app.update') && always.has('files.transfer'), 'table parsed');
   const constant = [...pageGates().names].filter((n) => always.has(n));
-  // The Mac page can be newer than the registered Linux host. Older hosts
-  // only expose file previews, without the text and navigation endpoints.
-  assert.deepEqual(constant, ['files.source']);
+  // The local page can be newer than the paired host. Older hosts
+  // offer file previews and task history for just one exact run.
+  assert.deepEqual(constant.sort(), ['files.source', 'tasks.scoped-history']);
 });
 
 test('every gated name is reported by some argo code path', () => {

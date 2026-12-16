@@ -1,5 +1,6 @@
 import { isImage } from './images-model.js';
 import { beginNavigation } from './navigation.js';
+import { hasRunTasks } from './bgtasks.js';
 import { CODEX_RULES_NOTE, codexRulesPrompt } from './agent-kit-model.js';
 import { hoverImage, leaveImage } from './images.js';
 import { openLocalPath, pathRoutes } from './file-links.js';
@@ -840,7 +841,7 @@ class TerminalPane {
     this.changeBtn = h('button.pane-link', { type: 'button', hidden: true,
       title: `查看会话涉及的文件或工作区未提交改动 (${shortcutOf('reviewAgent')})`,
       onclick: () => bus.emit('agent-review', { run: this.agent?.run, terminal: this.id, cwd: this.info.cwdNow || this.info.cwd }) }, icon('diff'), h('span', '文件改动'));
-    this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '查看子代理和任务', 'aria-label': '查看子代理和任务', onclick: () => bus.emit('show-delegates') }, '子代理');
+    this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '查看子代理和任务', 'aria-label': '查看子代理和任务', onclick: () => bus.emit('show-delegates', { terminal: this.id, intent: beginNavigation() }) }, '子代理');
     this.moreBtn = h('button.icon-btn.pane-more', { type: 'button', hidden: true, title: '会话操作', 'aria-label': '会话操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
       onclick: (e) => openPaneMenu(this, e.currentTarget) }, icon('more'));
     // 拆分窗格头部右侧的小 ×（pane-close.js）；点击就是关闭窗格 ⌘W 的同一个函数。
@@ -2206,6 +2207,10 @@ class TerminalPane {
   // Pane-head usage and explicit session entries (T10). The usage entry
   // appears only after the first report; a manually started CLI also needs a
   // native session that proves its accounting.
+  updateMembersEntry(card = this.card()) {
+    const hidden = !this.agent || !(card?.members?.length || hasRunTasks(this.hostID, this.ws, this.agent.run));
+    if (this.membersBtn.hidden !== hidden) this.membersBtn.hidden = hidden;
+  }
   updateAgentInfo() {
     const a = this.card();
     const on = !!this.agent;
@@ -2257,7 +2262,7 @@ class TerminalPane {
     this.renderCheck(on ? a?.lastCheck : null);
     const moreHidden = !on && !(this.info.alive && this.info.unmanaged?.engine);
     if (this.moreBtn.hidden !== moreHidden) this.moreBtn.hidden = moreHidden;
-    this.membersBtn.hidden = !on || !a?.members?.length;
+    this.updateMembersEntry(a);
     interruptChip(this.stopChip, this.agent?.run);
     if (!showUsage) {
       if (usagePop && usagePane === this) closeUsagePopover();

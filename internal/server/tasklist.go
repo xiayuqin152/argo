@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,15 +18,15 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/control"
 	"loom/internal/gitx"
 	"loom/internal/workspace"
 )
 
-// GET /api/tasks?ws=<id> (UT-01) lists the background tasks whose directory
-// belongs to the workspace, newest first, so tasks started without a leader
-// run are visible too. It only reads task records: it never reconciles,
-// drains the queue or signals anything.
+// GET /api/tasks?ws=<id> lists workspace tasks, optionally restricted to a
+// Lead's team (teamRun) and direct delegating execution (parentTaskId). It only
+// reads task records and never reconciles, drains or signals anything.
 
 // taskRow is one task of GET /api/tasks.
 type taskRow struct {
@@ -74,22 +76,31 @@ type taskRowCheck struct {
 	ExitCode *int   `json:"exitCode,omitempty"`
 }
 
-// taskIndex keeps parsed task records between requests; a record is read
-// again only when its meta.json stamp changes. Old records keep stamps and
-// round identity. Confirmable checks are probed on each list, while
-// the rest of old history is probed periodically.
+// taskIndex caches recent metadata by file stamp. Old records keep just
+// round identity and stamps. Confirmable checks are probed on each list,
+// other old records periodically or for an outstanding continuation.
 type taskIndex struct {
-	mu           sync.Mutex
+	mu      sync.Mutex
+	nextGen uint64
+	taskRecords
+	where map[string]fileStamp // non-symlink entries keyed by real path and validated by parent
+
+	historyOnce sync.Once
+	historyID   string // per-server cursor namespace
+}
+
+// Once published, a scan's maps are immutable. Overlapping requests can
+// share them while reading and projecting their own results without locks.
+type taskRecords struct {
+	generation   uint64
 	dir          string
 	dirStamp     taskDirStamp
 	dirValid     bool
-	dirGen       uint64
 	known        map[string]*taskEntry // active / recent (!old) readable tasks
 	oldIDs       map[string]oldTask    // ended tasks older than recentTasks (full TaskMeta evicted)
-	oldCheckIDs  map[string]oldTask    // oldIDs whose default check can be confirmed or retried
+	oldCheckIDs  map[string]bool       // oldIDs whose default check can be confirmed or retried
 	oldRefreshAt time.Time
-	pendingIDs   map[string]struct{}  // mid-creation or broken task IDs to re-stat even without ReadDir
-	where        map[string]fileStamp // non-symlink entries keyed by real path and validated by parent
+	pendingIDs   map[string]struct{} // mid-creation or broken task IDs to re-stat even without ReadDir
 }
 
 type taskDirStamp struct {
@@ -105,9 +116,17 @@ type taskEntry struct {
 }
 
 type oldTask struct {
-	stamp   fileStamp
-	family  string
-	created time.Time
+	stamp    fileStamp
+	family   string
+	created  time.Time
+	autoPrev string // only automatic successors can be needed outside the window
+}
+
+type taskWindow struct {
+	tasks      []providers.TaskMeta
+	broken     map[string]error
+	oldIDs     map[string]oldTask
+	successors []providers.TaskMeta // includes ended successors outside the window
 }
 
 // recentTasks is how long an ended task stays in GET /api/tasks (the
@@ -145,243 +164,176 @@ func taskDirStampOf(info os.FileInfo) taskDirStamp {
 // list returns the readable task records that are active, recent or waiting
 // on the user, and the ones that could not be read.
 func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
+	window, err := x.scan(context.Background())
+	return window.tasks, slices.Collect(maps.Keys(window.broken)), err
+}
+
+func (x *taskIndex) scan(ctx context.Context) (taskWindow, error) {
 	dir, err := providers.TasksDir()
 	if err != nil {
-		return nil, nil, err
+		return taskWindow{}, err
+	}
+	x.mu.Lock()
+	x.nextGen++
+	next := taskRecords{dir: dir, generation: x.nextGen}
+	prev := x.taskRecords
+	x.mu.Unlock()
+	if prev.dir != dir {
+		prev = taskRecords{}
+	}
+
+	// Publish the entire scan, including the refresh deadline, only on
+	// success. A slow read cannot demote a newly requeued task to old.
+	publish := func(window taskWindow) (taskWindow, error) {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return taskWindow{}, err
+		}
+		if next.generation > x.generation {
+			x.taskRecords = next
+		}
+		return window, nil
 	}
 	dirInfo, err := os.Stat(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		x.mu.Lock()
-		if x.dir == dir {
-			clear(x.known)
-			clear(x.oldIDs)
-			clear(x.oldCheckIDs)
-			clear(x.pendingIDs)
-			x.dirValid = false
-			x.dirGen++
-		}
-		x.mu.Unlock()
-		return nil, nil, nil
+		return publish(taskWindow{})
 	}
 	if err != nil {
-		return nil, nil, err
+		return taskWindow{}, err
 	}
-	curDirStamp := taskDirStampOf(dirInfo)
 	now := time.Now()
-	outsideGranularity := now.Sub(dirInfo.ModTime()) >= taskListDirMtimeGuard
-
-	x.mu.Lock()
-	if x.dir != dir {
-		x.dir = dir
-		x.dirValid = false
-		x.dirGen++
-		clear(x.known)
-		clear(x.oldIDs)
-		clear(x.oldCheckIDs)
-		clear(x.pendingIDs)
-	}
-	startGen := x.dirGen
-	needReadDir := !x.dirValid || x.dirStamp != curDirStamp || !outsideGranularity
-	snapshot := maps.Clone(x.known)
-	pendingSnap := make([]string, 0, len(x.pendingIDs))
-	for id := range x.pendingIDs {
-		pendingSnap = append(pendingSnap, id)
-	}
-	var oldSnap map[string]oldTask
-	if needReadDir {
-		oldSnap = maps.Clone(x.oldIDs)
-	}
-	var probeOld map[string]oldTask
-	if !now.Before(x.oldRefreshAt) {
-		x.oldRefreshAt = now.Add(taskListOldRefreshInterval)
-		if needReadDir {
-			probeOld = oldSnap
-		} else {
-			probeOld = maps.Clone(x.oldIDs)
-		}
-	} else {
-		probeOld = maps.Clone(x.oldCheckIDs)
-	}
-	x.mu.Unlock()
-
-	var allPresent map[string]struct{}
-	var toCheck []string
-	if needReadDir {
+	stamp := taskDirStampOf(dirInfo)
+	settled := now.Sub(dirInfo.ModTime()) >= taskListDirMtimeGuard
+	refresh := !now.Before(prev.oldRefreshAt)
+	toCheck := make([]string, 0, len(prev.known)+len(prev.pendingIDs))
+	reuseOld := prev.dirValid && prev.dirStamp == stamp && settled
+	if !reuseOld {
 		entries, err := readTaskDir(dir)
 		if errors.Is(err, os.ErrNotExist) {
-			x.mu.Lock()
-			if x.dir == dir {
-				clear(x.known)
-				clear(x.oldIDs)
-				clear(x.oldCheckIDs)
-				clear(x.pendingIDs)
-				x.dirValid = false
-				x.dirGen++
-			}
-			x.mu.Unlock()
-			return nil, nil, nil
+			return publish(taskWindow{})
 		}
 		if err != nil {
-			return nil, nil, err
+			return taskWindow{}, err
 		}
-		allPresent = make(map[string]struct{}, len(entries))
-		toCheck = make([]string, 0, len(snapshot)+len(pendingSnap)+8)
+		next.oldIDs = make(map[string]oldTask, len(prev.oldIDs))
+		next.oldCheckIDs = make(map[string]bool, len(prev.oldCheckIDs))
 		for _, e := range entries {
 			if !e.IsDir() {
 				continue
 			}
 			id := e.Name()
-			allPresent[id] = struct{}{}
-			if _, isOld := oldSnap[id]; isOld {
-				if _, probe := probeOld[id]; !probe {
+			if past, ok := prev.oldIDs[id]; ok {
+				next.oldIDs[id] = past
+				if prev.oldCheckIDs[id] {
+					next.oldCheckIDs[id] = true
+				} else if !refresh {
 					continue
 				}
 			}
 			toCheck = append(toCheck, id)
 		}
 	} else {
-		toCheck = make([]string, 0, len(snapshot)+len(pendingSnap)+len(probeOld))
-		for id := range snapshot {
-			toCheck = append(toCheck, id)
+		next.oldIDs, next.oldCheckIDs = prev.oldIDs, prev.oldCheckIDs
+		toCheck = slices.AppendSeq(toCheck, maps.Keys(prev.known))
+		toCheck = slices.AppendSeq(toCheck, maps.Keys(prev.pendingIDs))
+		if refresh {
+			toCheck = slices.AppendSeq(toCheck, maps.Keys(prev.oldIDs))
+		} else {
+			toCheck = slices.AppendSeq(toCheck, maps.Keys(prev.oldCheckIDs))
 		}
-		for _, id := range pendingSnap {
-			if _, ok := snapshot[id]; !ok {
-				toCheck = append(toCheck, id)
-			}
-		}
-		for id := range probeOld {
-			toCheck = append(toCheck, id)
+	}
+	next.dirStamp, next.dirValid = stamp, settled
+	next.oldRefreshAt = prev.oldRefreshAt
+	if refresh {
+		next.oldRefreshAt = now.Add(taskListOldRefreshInterval)
+	}
+	next.known = make(map[string]*taskEntry, len(prev.known))
+	next.pendingIDs = make(map[string]struct{})
+	// A regular poll can share the evicted records until one changes.
+	editOld := func() {
+		if reuseOld {
+			next.oldIDs, next.oldCheckIDs = maps.Clone(prev.oldIDs), maps.Clone(prev.oldCheckIDs)
+			reuseOld = false
 		}
 	}
 
-	type oldEntry struct {
-		oldTask
-		confirmable bool
-	}
-	var updated map[string]*taskEntry
-	var newlyOld map[string]oldEntry
-	var stillPending map[string]struct{}
-	out := make([]providers.TaskMeta, 0, len(snapshot))
-	var broken []string
-	for _, id := range toCheck {
+	window := taskWindow{tasks: make([]providers.TaskMeta, 0, len(prev.known))}
+	pendingAuto := false
+	check := func(id string, needSuccessor bool) {
 		// IDs come from directory entries in this exact TasksDir, not a request.
-		path := filepath.Join(dir, id, "meta.json")
-		info, err := statTaskMeta(path)
-		if err != nil {
-			if stillPending == nil {
-				stillPending = map[string]struct{}{}
-			}
-			stillPending[id] = struct{}{}
-			continue // being created or temporarily unreadable
-		}
+		info, err := statTaskMeta(filepath.Join(dir, id, "meta.json"))
 		stamp := stampFromInfo(info)
-		if prev, ok := probeOld[id]; ok && prev.stamp == stamp {
-			continue
+		past, wasOld := prev.oldIDs[id]
+		if wasOld && err == nil && past.stamp == stamp && !needSuccessor {
+			return
 		}
-		entry, ok := snapshot[id]
-		changed := !ok || entry.stamp != stamp
-		if changed {
+		if wasOld {
+			editOld()
+			delete(next.oldIDs, id)
+			delete(next.oldCheckIDs, id)
+		}
+		if err != nil {
+			next.pendingIDs[id] = struct{}{}
+			return // being created or temporarily unreadable
+		}
+		entry := prev.known[id]
+		if entry == nil || entry.stamp != stamp {
 			meta, err := providers.ReadTaskReadOnly(id)
 			if err != nil {
-				broken = append(broken, id)
-				if stillPending == nil {
-					stillPending = map[string]struct{}{}
+				if window.broken == nil {
+					window.broken = make(map[string]error)
 				}
-				stillPending[id] = struct{}{}
-				continue
+				window.broken[id] = err
+				next.pendingIDs[id] = struct{}{}
+				return
 			}
 			entry = &taskEntry{stamp: stamp, meta: meta}
 		}
+		t := &entry.meta
+		var autoPrev string
+		if t.Prev != "" && t.Resume && t.AutoReason != "" {
+			autoPrev = t.Prev
+			window.successors = append(window.successors, *t)
+		}
 		// Confirming a check starts a runner with the task's original end time.
-		if old(entry.meta, now) && !providers.TaskWaitsOnUser(entry.meta) && !providers.CheckInProgress(entry.meta) {
-			if newlyOld == nil {
-				newlyOld = map[string]oldEntry{}
+		if old(*t, now) && !providers.TaskWaitsOnUser(*t) && !providers.CheckInProgress(*t) {
+			editOld()
+			next.oldIDs[id] = oldTask{stamp: stamp, family: providers.FamilyID(*t), created: t.Created, autoPrev: autoPrev}
+			if t.Outcome == providers.OutcomeReportedDone && providers.CheckAwaitsConfirm(*t) {
+				next.oldCheckIDs[id] = true
 			}
-			newlyOld[id] = oldEntry{
-				oldTask:     oldTask{stamp, providers.FamilyID(entry.meta), entry.meta.Created},
-				confirmable: entry.meta.Outcome == providers.OutcomeReportedDone && providers.CheckAwaitsConfirm(entry.meta),
-			}
-			continue
+			return
 		}
-		if changed {
-			if updated == nil {
-				updated = map[string]*taskEntry{}
-			}
-			updated[id] = entry
-		}
-		out = append(out, entry.meta)
+		pendingAuto = pendingAuto || t.AutoPending
+		next.known[id] = entry
+		window.tasks = append(window.tasks, *t)
 	}
-
-	x.mu.Lock()
-	if x.dir == dir {
-		if x.known == nil && len(updated) > 0 {
-			x.known = make(map[string]*taskEntry, len(updated))
+	for _, id := range toCheck {
+		if err := ctx.Err(); err != nil {
+			return taskWindow{}, err
 		}
-		if x.oldIDs == nil && len(newlyOld) > 0 {
-			x.oldIDs = make(map[string]oldTask, len(newlyOld))
-		}
-		if x.pendingIDs == nil && len(stillPending) > 0 {
-			x.pendingIDs = make(map[string]struct{}, len(stillPending))
-		}
-		for id, entry := range updated {
-			x.known[id] = entry
-			delete(x.oldIDs, id)
-			delete(x.oldCheckIDs, id)
-			delete(x.pendingIDs, id)
-		}
-		for id, entry := range newlyOld {
-			x.oldIDs[id] = entry.oldTask
-			if entry.confirmable {
-				if x.oldCheckIDs == nil {
-					x.oldCheckIDs = make(map[string]oldTask)
-				}
-				x.oldCheckIDs[id] = entry.oldTask
-			} else {
-				delete(x.oldCheckIDs, id)
+		check(id, false)
+	}
+	// An ended successor may have aged out. Complete only those pairs,
+	// never re-read a round already collected for the response.
+	if pendingAuto {
+		for id, past := range prev.oldIDs {
+			if past.autoPrev == "" || next.oldIDs[id].stamp != past.stamp {
+				continue
 			}
-			delete(x.known, id)
-			delete(x.pendingIDs, id)
-		}
-		for id := range stillPending {
-			x.pendingIDs[id] = struct{}{}
-			delete(x.known, id)
-			delete(x.oldIDs, id)
-			delete(x.oldCheckIDs, id)
-		}
-		if needReadDir && x.dirGen == startGen {
-			for id := range x.known {
-				if _, ok := allPresent[id]; !ok {
-					delete(x.known, id)
-				}
+			if parent := next.known[past.autoPrev]; parent != nil && parent.meta.AutoPending {
+				check(id, true)
 			}
-			for id := range x.oldIDs {
-				if _, ok := allPresent[id]; !ok {
-					delete(x.oldIDs, id)
-					delete(x.oldCheckIDs, id)
-				}
-			}
-			for id := range x.pendingIDs {
-				if _, ok := allPresent[id]; !ok {
-					delete(x.pendingIDs, id)
-				}
-			}
-			if outsideGranularity {
-				x.dirStamp = curDirStamp
-				x.dirValid = true
-			} else {
-				x.dirStamp = taskDirStamp{}
-				x.dirValid = false
-			}
-			x.dirGen++
 		}
 	}
-	x.mu.Unlock()
-	return out, broken, nil
+	window.oldIDs = next.oldIDs
+	return publish(window)
 }
 
-// statTaskMeta is os.Stat of a task's meta.json; a variable so a test can
+// statTaskMeta is os.Lstat of a task's meta.json; a variable so a test can
 // count the reads.
-var statTaskMeta = os.Stat
+var statTaskMeta = os.Lstat
 
 // readTaskDir is os.ReadDir of TasksDir; a variable so a test can verify
 // unchanged directories skip ReadDir.
@@ -404,6 +356,18 @@ type taskLocations struct {
 	seen      map[string]bool
 	last      string
 	lastMatch bool
+
+	wsID            string
+	siblings        map[string]bool
+	parent          *string         // nil: any parent, "": explicitly delegated by the Lead
+	teamRuns        map[string]bool // nil for a workspace-wide query
+	owners          map[string]taskRunOwner
+	scopeIncomplete bool
+}
+
+type taskRunOwner struct {
+	local bool
+	cwd   string
 }
 
 type taskLocationParent struct {
@@ -414,17 +378,47 @@ type taskLocationParent struct {
 
 func (x *taskIndex) locations(ws workspace.Workspace) taskLocations {
 	return taskLocations{
-		index: x, now: time.Now(), roots: resolveWorkspaceRoots(ws, nil),
+		index: x, now: time.Now(), wsID: ws.ID, roots: resolveWorkspaceRoots(ws, nil),
+		owners:  make(map[string]taskRunOwner),
 		parents: make(map[string]taskLocationParent),
 	}
 }
 
 func (l *taskLocations) includes(t *providers.TaskMeta) bool {
+	if l.parent != nil && (t.ParentTaskID == nil || *l.parent != *t.ParentTaskID) {
+		return false
+	}
+	if l.teamRuns != nil && !l.teamRuns[t.Run] {
+		return false
+	}
 	inside, _ := matchTaskWorkspace(t, func(path string) (bool, error) {
 		return l.contains(path), nil
 	})
-	return inside
+	if !inside || l.teamRuns != nil || t.Run == "" {
+		return inside
+	}
+	// A shared working directory alone cannot override a recorded owner.
+	// Legacy runs with no manifest or workspace still use directory scope.
+	owner, seen := l.owners[t.Run]
+	if !seen {
+		m, err := store.ManifestReadOnly(t.Run)
+		switch {
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			l.scopeIncomplete = true
+		case m.WorkspaceID == "" || m.WorkspaceID == l.wsID:
+			owner.local = true
+		case !l.siblings[m.WorkspaceID]:
+			owner.cwd = m.CWD
+		}
+		l.owners[t.Run] = owner
+	}
+	// A run launched in a separate checkout leaves history at the source
+	// even after removal. Sharing the source alone does not grant ownership.
+	w := t.Worktree
+	return owner.local || w != nil && filepath.IsAbs(w.Path) && workspace.Within(owner.cwd, w.Path) && l.contains(w.Repo)
 }
+
+func (l *taskLocations) scoped() bool { return l.teamRuns != nil || l.parent != nil }
 
 func matchTaskWorkspace(t *providers.TaskMeta, contains func(string) (bool, error)) (bool, error) {
 	w := t.Worktree
@@ -590,11 +584,9 @@ func taskInWorkspace(ws workspace.Workspace, t providers.TaskMeta) bool {
 
 // An answer or restart can age out while the original question is still
 // pinned. Consult only the cached round keys, never reopen old records.
-func (x *taskIndex) latestVisibleRounds(tasks []providers.TaskMeta) map[string]*providers.TaskMeta {
-	latest := providers.LatestTaskRounds(tasks)
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	for id, past := range x.oldIDs {
+func (w taskWindow) latestVisibleRounds() map[string]*providers.TaskMeta {
+	latest := providers.LatestTaskRounds(w.tasks)
+	for id, past := range w.oldIDs {
 		if t := latest[past.family]; t != nil && providers.CompareTaskRounds(past.created, id, t.Created, t.ID) > 0 {
 			delete(latest, past.family)
 		}
@@ -603,19 +595,67 @@ func (x *taskIndex) latestVisibleRounds(tasks []providers.TaskMeta) map[string]*
 }
 
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
-	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
+	ctx := r.Context()
+	if ctx.Err() != nil {
+		return
+	}
+	// URL.Query silently drops malformed values, widening a scoped request.
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(params["teamRun"]) > 1 || len(params["parentTaskId"]) > 1 {
+		fail(w, invalid("无效的任务查询参数"))
+		return
+	}
+	wsID := params.Get("ws")
+	if wsID == "" {
+		fail(w, invalid("缺少 ws 参数"))
+		return
+	}
+	ws, siblings, err := s.WS.TaskRootsReadOnly(wsID)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	if r.URL.Query().Get("history") == "1" {
-		s.taskHistory(w, r, ws)
+	locations := s.tasks.locations(ws)
+	locations.siblings = siblings
+	if params.Has("parentTaskId") {
+		parent := params.Get("parentTaskId")
+		locations.parent = &parent
+	}
+	if params.Has("teamRun") {
+		run := params.Get("teamRun")
+		if _, err := store.Dir(run); err != nil {
+			fail(w, invalid("无效的 teamRun"))
+			return
+		}
+		locations.teamRuns, locations.scopeIncomplete, err = providers.WorkspaceTeamRuns(ctx, run, ws.ID)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	if params.Get("history") == "1" {
+		s.tasks.historyOnce.Do(func() { s.tasks.historyID = store.UUID() })
+		taskHistory(ctx, w, params, &locations)
 		return
 	}
-	tasks, broken, err := s.tasks.list()
+	window, err := s.tasks.scan(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		fail(w, err)
 		return
+	}
+	tasks := window.tasks
+	broken := []string{}
+	if !locations.scoped() && len(window.broken) != 0 {
+		broken = slices.Sorted(maps.Keys(window.broken))
 	}
 	// The cap keeps unfinished tasks and those waiting on the user before
 	// ended ones (BG64-01); rows are then newest first.
@@ -626,11 +666,13 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		keep       bool
 		superseded bool
 	}
-	locations := s.tasks.locations(ws)
 	candidates := make([]candidate, 0, len(tasks))
 	var latest map[string]*providers.TaskMeta
 	now := time.Now()
 	for i := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
 		t := &tasks[i]
 		if !locations.includes(t) {
 			continue
@@ -638,7 +680,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		c := candidate{task: t, keep: !t.Ended()}
 		if providers.TaskWaitsOnUser(*t) {
 			if latest == nil {
-				latest = s.tasks.latestVisibleRounds(tasks)
+				latest = window.latestVisibleRounds()
 			}
 			c.keep = latest[providers.FamilyID(*t)] == t
 			c.superseded = !c.keep
@@ -661,10 +703,21 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	more := len(candidates) - n
 	rows := make([]taskRow, 0, n)
 	var distances gitx.BaseDistances
-	var auto providers.AutoStateLookup
+	auto := providers.AutoStateLookup{Snapshot: slices.Values(window.successors)}
 	for _, selected := range candidates[:n] {
+		if ctx.Err() != nil {
+			return
+		}
 		t := *selected.task
 		pending, autoErr := auto.State(t)
+		// Stored and computed errors can name tasks outside this scope.
+		if autoErr != "" && locations.scoped() {
+			autoErr = "自动续跑异常"
+		} else if autoErr != "" && t.AutoPending && t.AutoError == "" && len(broken) != 0 {
+			// A broken record can conceal a successor. Retain the original
+			// read error instead of declaring that no successor exists.
+			autoErr = fmt.Sprintf("读取自动续跑失败：read task %s: %v", broken[0], window.broken[broken[0]])
+		}
 		row := taskRow{
 			ID: t.ID, TaskID: providers.FamilyID(t), Name: t.Name, Team: t.Team, Priority: t.Priority, Run: t.Run,
 			CLI: t.CLI, Model: t.Model, Role: t.Role, Autonomy: t.Autonomy,
@@ -683,8 +736,8 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 				row.Progress = model.OneLineBounded(t.Coordination.Progress.Summary, maxMemberSummaryActivity)
 			}
 		}
-		row.Worktree = taskWorktreeOf(r.Context(), &distances, t.Worktree)
-		if c := providers.TaskCheckView(t); c.State != "none" {
+		row.Worktree = taskWorktreeOf(ctx, &distances, t.Worktree)
+		if c := providers.TaskCheckSnapshot(t); c.State != "none" {
 			row.Check = &taskRowCheck{State: c.State, ExitCode: c.ExitCode}
 		}
 		rows = append(rows, row)
@@ -693,11 +746,10 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		a, b := &rows[i], &rows[j]
 		return providers.CompareTaskRounds(a.Created, a.ID, b.Created, b.ID) > 0
 	})
-	sort.Strings(broken)
-	if broken == nil {
-		broken = []string{}
-	}
 	out := map[string]any{"tasks": rows, "more": more, "unreadable": broken}
+	if locations.scopeIncomplete {
+		out["scopeIncomplete"] = true
+	}
 	if c, err := taskCapacity(tasks); err != nil {
 		out["capacityError"] = model.OneLine(err.Error())
 	} else {
@@ -706,7 +758,9 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	// Validate the complete representation we just built, including capacity,
 	// visibility and ref-derived distances, rather than a task revision. This
 	// saves unchanged response bodies; it still scans and encodes the list.
-	writeConditionalJSON(w, r, out)
+	if ctx.Err() == nil {
+		writeConditionalJSON(w, r, out)
+	}
 }
 
 // taskCapacity is FT89-01's machine-wide limit use: every task counts, not

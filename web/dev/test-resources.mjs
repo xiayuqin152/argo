@@ -511,17 +511,6 @@ async function watch(root) {
     child = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!child.complete || child.errors?.length) errors.push(`descendant resource cleanup failed: ${JSON.stringify(child)}`);
   }
-  // All suite-marker producers have exited. Consume their last atomic
-  // publication now, including a claim published during fallback shutdown.
-  if (owner.pollOwner) Object.assign(owner, JSON.parse(fs.readFileSync(path.join(root, 'owner.json'), 'utf8')));
-  for (const claim of owner.suiteClaims || []) {
-    try {
-      privatePath(claim.target, { registered: true });
-      // The atomic link is the claim. A replacement belongs to its new owner.
-      const stat = fs.lstatSync(claim.lock);
-      if (stat.uid === uid && stat.isSymbolicLink() && fs.readlinkSync(claim.lock) === claim.target) fs.unlinkSync(claim.lock);
-    } catch (error) { if (!gone(error)) errors.push(String(error)); }
-  }
   const receipt = { owner, watcher: processIdentity(process.pid), errors, completion, processes: [...observed.values()] };
   writeRecord(path.join(root, 'result.json'), receipt);
   writeRecord(path.join(records, `${owner.pid}-${owner.start}.json`), { ...receipt, complete: true });
@@ -575,24 +564,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === self) {
     else if (process.argv[2] === '--init-suite') {
       const root = privatePath(process.argv[3]), identity = processIdentity(Number(process.argv[4]));
       if (!identity || !ancestorPIDs().has(identity.pid)) throw new Error('suite must be a captured ancestor');
-      writeRecord(path.join(root, 'owner.json'), { ...identity, ancestors: [...ancestorPIDs(identity.pid)].map(processIdentity).filter(Boolean), registry: root, pollOwner: true, suiteClaims: [] });
+      writeRecord(path.join(root, 'owner.json'), { ...identity, ancestors: [...ancestorPIDs(identity.pid)].map(processIdentity).filter(Boolean), registry: root, pollOwner: true });
       writeRecord(path.join(root, 'resources.json'), [{ marker: { key: 'ARGO_E2E_SUITE_RUN', value: root }, paths: [] }]);
       console.log(JSON.stringify(identity));
-    }
-    else if (process.argv[2] === '--suite-port') {
-      const root = privatePath(process.argv[3]), lock = path.resolve(process.argv[4]);
-      const owner = JSON.parse(fs.readFileSync(path.join(root, 'owner.json'), 'utf8'));
-      if (!same(owner, processIdentity(owner.pid)) || !ancestorPIDs().has(owner.pid)) throw new Error('suite owner changed before port allocation');
-      const parent = path.dirname(lock), stat = fs.statSync(parent);
-      if (!lock.startsWith(fs.realpathSync(os.tmpdir()) + path.sep) || fs.realpathSync(parent) !== parent || stat.uid !== uid) throw new Error('port lock requires an owned temp parent');
-      const target = path.join(root, 'claims', path.basename(lock));
-      fs.mkdirSync(target, { recursive: true, mode: 0o700 });
-      (owner.suiteClaims ||= []).push({ lock, target });
-      // Publish recovery before the single atomic acquisition. There is no
-      // state where a created lock has no journal record.
-      writeRecord(path.join(root, 'owner.json'), owner);
-      try { fs.symlinkSync(target, lock); }
-      catch (error) { if (error.code === 'EEXIST') process.exitCode = 3; else throw error; }
     }
     else if (process.argv[2] === '--watch') await watch(process.argv[3]);
     else if (process.argv[2] === '--ready') awaitWatcherReady(privatePath(process.argv[3]), processIdentity(Number(process.argv[4])));

@@ -12,12 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 // On-disk format (all integers are varints):
 //
-//	"LOOMIDX\n" version root device inode
+//	"LOOMIDX\n" version root device inode birth
 //	nStrings  { len bytes }...          string table, index 0 is ""
 //	nFiles    { path lang device inode mtime size ctime staged blob readState nSyms { name container kind line col }... }...
 //	crc32(IEEE) of everything before, 4 bytes little endian
@@ -26,7 +25,7 @@ import (
 // or extractor change so stale caches are rebuilt.
 const (
 	storeMagic    = "LOOMIDX\n"
-	formatVersion = 7
+	formatVersion = 8
 	storeFile     = "index.bin"
 )
 
@@ -36,19 +35,16 @@ func cachePath(cacheDir, root string) string {
 	return filepath.Join(cacheDir, hex.EncodeToString(sum[:])[:16], storeFile)
 }
 
-// Paths can be reused while an index is idle. Keep the root's physical
-// identity with its files, including across a final save and reload.
-type directoryID struct{ dev, ino uint64 }
+// A checkout recreated at the same path can reuse the previous inode.
+// Birth time, where available, survives ordinary edits to directory entries.
+type directoryID struct{ dev, ino, birth uint64 }
 
 func directoryOf(root string) (directoryID, error) {
-	var st syscall.Stat_t
-	if err := syscall.Stat(root, &st); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return directoryID{}, nil // a missing root has an empty listing
-		}
-		return directoryID{}, err
+	dir, err := statDirectory(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return directoryID{}, nil // a missing root has an empty listing
 	}
-	return directoryID{uint64(st.Dev), uint64(st.Ino)}, nil
+	return dir, err
 }
 
 type strTable struct {
@@ -126,11 +122,10 @@ func writeIndexStream(w io.Writer, root string, dir directoryID, files []*fileDa
 	if _, err := io.WriteString(mw, root); err != nil {
 		return err
 	}
-	if err := writeUvarint(dir.dev); err != nil {
-		return err
-	}
-	if err := writeUvarint(dir.ino); err != nil {
-		return err
+	for _, v := range [...]uint64{dir.dev, dir.ino, dir.birth} {
+		if err := writeUvarint(v); err != nil {
+			return err
+		}
 	}
 	if err := writeUvarint(uint64(len(list))); err != nil {
 		return err
@@ -220,7 +215,11 @@ func decodeIndex(root string, dir directoryID, maxFileSize int64, data []byte) (
 	if d.uvarint() != formatVersion {
 		return nil, errIncompatible
 	}
-	if string(d.bytes(d.uvarint())) != root || d.uvarint() != dir.dev || d.uvarint() != dir.ino || d.err != nil {
+	if string(d.bytes(d.uvarint())) != root {
+		return nil, errIncompatible
+	}
+	cached := directoryID{dev: d.uvarint(), ino: d.uvarint(), birth: d.uvarint()}
+	if d.err != nil || cached != dir {
 		return nil, errIncompatible
 	}
 	nStr := d.uvarint()

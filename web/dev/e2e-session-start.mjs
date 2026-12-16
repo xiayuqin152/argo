@@ -261,7 +261,18 @@ try {
       });
       return Promise.resolve(Response.json({ id, run, dispatch:'对比冷启动耗时，使用相同的工作目录和缓存。', result:{text:'连续运行 5 次，中位数从 2.5 秒降至 0.7 秒。'} }));
     };
-    window.fetch = (url, init) => String(url).includes('/api/tasks?ws=') ? Promise.resolve(Response.json({ tasks: fixtureRows })) : send(url, init);
+    const { CAP, hasCap, setCaps } = await import('/js/caps.js');
+    window.rosterCaps = { setCaps, CAP, was: Object.values(CAP).filter(hasCap) };
+    window.rosterReads = [];
+    window.fetch = (url, init) => {
+      const { pathname, searchParams } = new URL(url, location.href);
+      if (pathname !== '/api/tasks') return send(url, init);
+      if (!searchParams.has('history')) return Promise.resolve(Response.json({ tasks: fixtureRows }));
+      const query = Object.fromEntries(searchParams);
+      rosterReads.push({ query, signal: init.signal });
+      if (window.readRoster) return readRoster(query, init.signal);
+      return Promise.resolve(Response.json({ rows: fixtureRows.filter(t => t.run === run), scopeRun: run }));
+    };
     await (await import('/js/bgtasks.js')).refreshBgTasks();
   })()`);
   const noChildren = `!document.querySelector('.session-task, .agent-sublist, .agent-team-entry')`;
@@ -403,7 +414,6 @@ try {
     const { CAP, hasCap, setCaps, boot } = await import('/js/caps.js');
     const caps = (boot.capabilities || []).filter(hasCap);
     const f = window.gitFixture = { get:window.fetch, caps, setCaps, calls:[], fail:true, old:false };
-    setCaps(caps.filter(c=>c!==CAP.editor));
     window.fetch = async (input, options) => {
       const url = new URL(input.url || input, location.href);
       if (url.pathname.includes('/api/vscode/')) f.calls.push({route:'vscode'});
@@ -457,7 +467,7 @@ try {
   await ev(`gitFixture.old=true; document.querySelector('.change-modes [data-kind=agent]').click(); 0`);
   await until(`document.querySelector('.change-detail').innerText.includes('升级 Argo 服务端')`, '旧服务器仍可列出文件和打开原文');
   ok(await ev(`!gitFixture.calls.some(q=>q.route==='vscode') && !!document.querySelector('.change-file-head button')`), '打开 Git 改动不启动嵌入式 IDE');
-  await ev(`document.querySelector('.change-dialog .dlg-close').click(); window.fetch=gitFixture.get; gitFixture.setCaps(gitFixture.caps); delete window.gitFixture; 0`);
+  await ev(`document.querySelector('.change-dialog .dlg-close').click(); window.fetch=gitFixture.get; gitFixture.setCaps([...gitFixture.caps, rosterCaps.CAP.taskHistory]); delete window.gitFixture; 0`);
   await until(`!document.querySelector('.change-dialog')`, '关闭文件改动');
   const inlineTeam = `document.querySelector('.chat-turn .delegate-group')`;
   await until(`${inlineTeam}?.querySelectorAll('.delegate-row').length === 2`, '同一批协作任务在正文中折为一行');
@@ -469,9 +479,10 @@ try {
   await until(`!${roster}.hidden && ${roster}.innerText.includes('检查窗口恢复') && ${roster}.innerText.includes('整理发布说明')`, '右栏合并该会话原生子代理和 Argo Task');
   ok(await ev(`!${roster}.innerText.includes('重建本地索引') && !${roster}.innerText.includes('验证冷启动') && !${roster}.innerText.includes('采用哪次构建') && !testPane.membersBtn.checkVisibility() && !detailReads.length`), '进行中筛选不泄漏独立任务，不显示内部提问，不拉详情');
   ok(await ev(`${inlineTeam}.innerText.includes('2/8 完成') && ${inlineTeam}.innerText.includes('5 进行中') && ${inlineTeam}.innerText.includes('1 受阻') && ${inlineTeam}.innerText.includes('正在检查草稿') && ${inlineTeam}.innerText.includes('检查窗口恢复') && !${inlineTeam}.querySelector('.delegate-line')`), '合并脚本批量启动的任务，收起时只画进度摘要，右栏打开也保留');
+  ok(await ev(`!rosterReads.length && ${roster}.innerText.includes('正在比对更新清单和发布文件') && !${roster}.innerText.includes('采用哪次构建')`), '右栏直接读当前进度，打开时不扫描全部历史');
   await shot('session-tasks');
   await ev(`${roster}.querySelector('button:nth-child(2)').click();0`);
-  await until(`${roster}.innerText.includes('验证冷启动') && ${roster}.innerText.includes('补齐回归测试') && ${roster}.querySelectorAll('.delegates-item').length === 8`, '全部筛选保留结束记录');
+  await until(`rosterReads.length === 1 && rosterReads[0].query.teamRun === fixtureLead.run && !rosterReads[0].query.run && ${roster}.querySelector('[aria-busy=false]') && ${roster}.innerText.includes('验证冷启动') && ${roster}.innerText.includes('补齐回归测试') && ${roster}.querySelectorAll('.delegates-item').length === 8`, '全部筛选保留结束记录');
   ok(await ev(`(async () => {
     const { bus } = await import('/js/util.js'), panel = ${roster};
     const put = (card) => { __loom.app.agents.bound(testPane.hostID).set(card.run, card); bus.emit('agents'); };
@@ -491,6 +502,54 @@ try {
   })()`), '超长任务只绘首 40 项，可继续加载、筛选并保留刷新前的条件，已裁剪记录单独标记');
   await ev(`document.querySelector('[aria-label="收起右侧面板"]').click();0`);
   await until(`${roster}.hidden && testPane.membersBtn.checkVisibility()`, '收起侧栏保留当前对话');
+  await ev(`(() => {
+    const lead = fixtureLead.run;
+    const row = { ...fixtureRows.find(t => t.id === 'test'), round: 2, rounds: 2 };
+    const older = { ...row, run: 'earlier-lead', id: 'first', round: 1, summary: '早期验证已通过', created: '2026-02-12T14:25:00Z' };
+    const result = (rows, next) => Response.json({ rows, next, scopeRun: lead });
+    let refreshed = false;
+    window.readRoster = async q => {
+      if (q.teamRun !== lead || q.ws !== testPane.ws) throw new Error('incorrect task scope');
+      if (q.family) return result([row, older]);
+      if (q.before === 'old-cursor') {
+        refreshed = true;
+        return Response.json({ code:'task_history_changed', error:'请重新读取' }, { status:400 });
+      }
+      if (q.before === 'next') return result([{ ...older, id:'early', taskID:'early', name:'验证早期版本', rounds:1 }]);
+      if (q.q) return new Promise(resolve => { window.lateHistory = () => resolve(result([{ ...older, name:'过期回复' }])); });
+      return result([row], refreshed ? 'next' : 'old-cursor');
+    };
+    testPane.membersBtn.click();
+    ${roster}.querySelector('.delegates-filters button:last-child').click();
+  })()`);
+  await until(`${roster}.querySelector('.delegates-rounds')?.innerText.includes('2 轮') && ${roster}.querySelectorAll('.delegates-item').length === 8`, '历史和实时列表同一执行只显示一次，可按需查看轮次');
+  await ev(`${roster}.querySelector('.delegates-rounds').click(); 0`);
+  await until(`${roster}.innerText.includes('早期验证已通过') && ${roster}.innerText.includes('第 2 轮') && ${roster}.querySelectorAll('.delegates-item').length === 2 && rosterReads.at(-1).query.family === 'test'`, '保留原会话范围核对历史轮次，直接查看结果摘要');
+  await shot('delegate-rounds');
+  await ev(`${roster}.querySelector('.delegates-back').click(); 0`);
+  ok(await ev(`document.activeElement.matches('.delegates-rounds') && !${roster}.innerText.includes('早期验证已通过')`), '从轮次返回原列表和焦点');
+  await ev(`${roster}.querySelector('.delegates-more').click(); 0`);
+  await until(`rosterReads.at(-2).query.before === 'old-cursor' && ${roster}.querySelector('.delegates-more')?.innerText.includes('更早')`, '游标过期自动重读首页，保留已选会话');
+  await ev(`${roster}.querySelector('.delegates-more').click(); 0`);
+  await until(`${roster}.innerText.includes('验证早期版本') && rosterReads.at(-1).query.before === 'next' && ${roster}.querySelectorAll('.delegates-item').length === 9`, '翻页读取已接续会话的早期任务');
+  ok(await ev(`${roster}.querySelectorAll('.delegates-section').length === 1 && !!${roster}.querySelector('.delegates-title .delegates-rounds')
+    && !${roster}.querySelector('.delegates-item[data-tone=active] .delegates-state')
+    && !!${roster}.querySelector('.delegates-item[data-tone=active] .sr-only')`), '用一个分隔标题区分历史任务，保留辅助朗读和行内轮次入口');
+  await shot('delegates-all');
+  await ev(`(() => { const roster = ${roster}; roster.querySelector('.delegates-filters button:first-child').click();
+    roster.querySelector('.delegates-filters button:last-child').click(); })()`);
+  await until(`${roster}.querySelector('.delegates-search').checkVisibility()`, '有未读历史时提供搜索');
+  await ev(`(() => { const field = ${roster}.querySelector('.delegates-search'); field.value = '已经切走'; field.dispatchEvent(new Event('input')); })()`);
+  await until(`!!window.lateHistory && rosterReads.at(-1).query.q === '已经切走'`, '历史搜索使用当前会话');
+  await ev(`document.querySelector('[aria-label="收起右侧面板"]').click(); 0`);
+  await until(`${roster}.hidden && rosterReads.at(-1).signal.aborted`, '关闭侧栏即取消历史读取');
+  await ev(`rosterCaps.setCaps(rosterCaps.was.filter(c => c !== rosterCaps.CAP.taskHistory)); 0`);
+  await ev(`window.lateHistory(); delete window.readRoster; testPane.membersBtn.click(); 0`);
+  await until(`!${roster}.hidden && !${roster}.innerText.includes('过期回复') && ${roster}.innerText.includes('检查窗口恢复') && !detailReads.length`, '旧响应不能覆盖重新打开的实时列表，未拉取独立子任务详情');
+  await ev(`window.readRoster=async () => Response.json({ rows:fixtureRows });
+    ${roster}.querySelector('.delegates-filters button:last-child').click(); 0`);
+  await until(`rosterReads.at(-1).query.run === fixtureLead.run && !rosterReads.at(-1).query.teamRun && ${roster}.querySelector('[aria-busy=false]') && !${roster}.innerText.includes('重建本地索引')`, '旧服务沿用精确 run 范围，不混入其他任务');
+  await ev(`document.querySelector('[aria-label="收起右侧面板"]').click(); delete window.readRoster; rosterCaps.setCaps(rosterCaps.was); 0`);
   ok(await ev(`(() => {
     const group = ${inlineTeam}, turn = group.closest('.chat-turn'), summary = group.querySelector('summary');
     const answer = [...turn.querySelectorAll('.chat-message')].at(-1).querySelector('.chat-message-content');

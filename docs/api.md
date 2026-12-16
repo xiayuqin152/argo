@@ -3171,6 +3171,14 @@ Project 持久化 `{id,name,path,roots,hiddenTasks?}`，是目录成员的唯一
 
 **`task wait --any`（UT-06）**：任一任务就绪（结束，或不带 `--process-only` 时出现 question/blocker 等非 running/reported_done 的 outcome）就返回。文本输出只打印就绪的任务，末尾 `pending: <id…>`；`--json` 输出 `{"ready":[<快照>…],"pending":["<id>",…]}`。退出码按既有优先级只对就绪的任务计算；都没就绪时超时为 124。处理完 ready 后对 pending 再 `wait --any`。
 
+**会话内的任务记录**
+
+支持 `tasks.scoped-history` 的主机在 `GET /api/tasks?ws=<工作区>` 接受 `teamRun` 和 `parentTaskId`。前者按已记录的会话关联筛选，包括可核对的接续。后者限制为该次执行直接派发的任务，空值表示主会话直接派发。两个条件在排序和分页前执行。未记录父执行的旧任务不会被推定为直接派发。工作树移除后仍可从来源工作区查看，其他同项目工作区不因共享目录而获得记录。
+
+加 `history=1` 按创建时间倒序返回 `rows`、`total`、`next` 和 `unreadable`，每页最多 50 项。带 `teamRun` 的响应以 `scopeRun` 标明请求范围。记录暂时不可读而无法确认归属时，`scopeIncomplete` 为真。默认每个任务只返回最新一轮，通过 `family` 查看逐轮记录，也可用 `q` 搜索，`state` 支持 `active`、`attention`、`done` 和 `closed`。旧的 `run` 参数继续只精确筛选单次执行历史。
+
+把 `next` 原样作为同一组条件的 `before`。跨主机、服务重启或未读记录越过分页边界时返回 HTTP 400 和 `task_history_changed`，重新加载首页即可。查询不触发排队或续跑。
+
 **没有 Lead 的任务（UT-01）**：
 - `task start … --team <名字>`：一行、最多 40 个字符、不含斜杠、首尾无空白（否则退出码 2）；记进 meta `team`，send/--again/自动续跑沿用。它只是分组名，不是进程，也不需要 leader run。`task list --team <名字>` 按它过滤。
 - `GET /api/tasks?ws=<工作区 id>`：只读（不排空队列、不收敛、不发信号），与其它 `/api` 同样需要令牌；缺 ws 为 400。返回 `{"tasks":[…],"more":<N>,"unreadable":[<id>…]}`，按创建时间倒序，只含 workdir（或 Argo 工作树的来源仓库）在该工作区根目录内、且未结束或 24 小时内结束的任务，最多 200 行，`more` 是超出的条数（BG1-19）。结束超过 24 小时的记录之后不再 stat、不再判定归属；归属判定按工作区根目录和任务目录缓存。`autoPending` 只在 runner 仍存活时为真；runner 已退出而记录还写着 auto_pending 时返回 `autoPending:false` 和 `autoError:"runner 已退出，没有自动续跑"`，团队卡片与 `task status` 同样处理（BG1-18）。每行字段：`id, taskID, name, team, run, cli, role, autonomy, state, outcome, queueReason, queueMessage, blockedReason, error, gateway, summary, workdir, prev, autoLimit, autoRound, autoPending, autoNext, autoError, created, started, finished, check`。`check:{state, exitCode}` 是该任务的 Argo 复核，和团队卡片的 `check.state` 取值相同；任务没有复核时不带这个字段（FT136-03，「任务进度」的「复核」格用它，取 workdir 在这个 worktree 里的最近一个任务）。服务端按 meta.json 的 inode/大小/mtime 缓存解析结果，只重读变化的记录。

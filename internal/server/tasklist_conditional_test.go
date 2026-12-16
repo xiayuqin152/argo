@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -47,6 +48,105 @@ func conditionalTasksRead(t *testing.T, s *Server, ws, etag string) *httptest.Re
 	w := httptest.NewRecorder()
 	s.listTasks(w, r)
 	return w
+}
+
+func TestTaskListLateScan(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, task := conditionalTasksEnv(t)
+	task.Status, task.Created = providers.TaskDone, time.Now().Add(-2*recentTasks)
+	putTaskMeta(t, task)
+	putTaskMeta(t, providers.TaskMeta{ID: "z", Workdir: task.Workdir, Status: providers.TaskQueued})
+
+	// Finish another request after the first has classified the old row
+	// but before it publishes its cache. No sleeps or filesystem races.
+	stat := statTaskMeta
+	defer func() { statTaskMeta = stat }()
+	var tag string
+	statTaskMeta = func(path string) (os.FileInfo, error) {
+		if filepath.Base(filepath.Dir(path)) == "z" {
+			statTaskMeta = stat
+			task.Status = providers.TaskQueued
+			putTaskMeta(t, task)
+			w := conditionalTasksRead(t, s, ws.ID, "")
+			if w.Code != 200 || !strings.Contains(w.Body.String(), task.ID) {
+				t.Fatalf("overlapping read missed requeued task: %d %s", w.Code, w.Body)
+			}
+			tag = w.Header().Get("ETag")
+		}
+		return stat(path)
+	}
+	conditionalTasksRead(t, s, ws.ID, "")
+	if w := conditionalTasksRead(t, s, ws.ID, tag); tag == "" || w.Code != 304 {
+		t.Errorf("late scan displaced newer data: HTTP %d", w.Code)
+	}
+}
+
+func TestTaskListCheckSnapshot(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, task := conditionalTasksEnv(t)
+	task.Status, task.RunnerPID = providers.TaskDone, 1<<30
+	task.Coordination = &providers.TaskCoordination{NativeComplete: true}
+	task.Report = &providers.TaskReport{Status: "done", Verified: []providers.VerifiedStep{{Cmd: "fixture", OK: true}}}
+	task.CheckSpec = &providers.TaskCheckSpec{Command: "fixture", Source: providers.CheckSourceRepo}
+	putTaskMeta(t, task)
+
+	// A confirmation arrives after collection but before projecting the row.
+	location := taskLocation
+	defer func() { taskLocation = location }()
+	taskLocation = func(path string) (os.FileInfo, error) {
+		taskLocation = location
+		task.CheckSpec.ConfirmedAt = &task.Created
+		task.Check = &providers.TaskCheck{State: "passed", Command: "fixture"}
+		putTaskMeta(t, task)
+		return location(path)
+	}
+	for _, state := range []string{providers.CheckStateUnconfirmed, "passed"} {
+		w := conditionalTasksRead(t, s, ws.ID, "")
+		var page struct{ Tasks []taskRow }
+		if json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Tasks) != 1 || page.Tasks[0].Check == nil || page.Tasks[0].Check.State != state {
+			t.Fatalf("want check %s: HTTP %d %s", state, w.Code, w.Body)
+		}
+	}
+}
+
+func TestTaskListRefreshRetry(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, stage := range []string{"directory", "cancel"} {
+		t.Run(stage, func(t *testing.T) {
+			s, ws, task := conditionalTasksEnv(t)
+			task.Status, task.Created = providers.TaskDone, time.Now().Add(-2*recentTasks)
+			putTaskMeta(t, task)
+			first := conditionalTasksRead(t, s, ws.ID, "")
+			task.Status = providers.TaskQueued
+			putTaskMeta(t, task)
+			s.tasks.oldRefreshAt, s.tasks.dirValid = time.Time{}, false
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			read, stat := readTaskDir, statTaskMeta
+			defer func() { readTaskDir, statTaskMeta = read, stat }()
+			if stage == "directory" {
+				readTaskDir = func(string) ([]os.DirEntry, error) { return nil, os.ErrPermission }
+			} else {
+				statTaskMeta = func(path string) (os.FileInfo, error) { cancel(); return stat(path) }
+			}
+			w := httptest.NewRecorder()
+			s.listTasks(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/tasks?ws="+ws.ID, nil))
+			readTaskDir, statTaskMeta = read, stat
+			if stage == "directory" && w.Code != 500 || stage == "cancel" && (w.Body.Len() != 0 || len(s.tasks.oldIDs) != 1) {
+				t.Errorf("failed sweep: status=%d body=%d old=%d", w.Code, w.Body.Len(), len(s.tasks.oldIDs))
+			}
+			next := conditionalTasksRead(t, s, ws.ID, first.Header().Get("ETag"))
+			if next.Code != 200 || !strings.Contains(next.Body.String(), task.ID) {
+				t.Fatalf("retry missed requeued task: HTTP %d", next.Code)
+			}
+		})
+	}
 }
 
 func TestListTasksConditionalRead(t *testing.T) {
@@ -152,6 +252,10 @@ func TestListTasksAutoSuccessorFallback(t *testing.T) {
 	check("multiple automatic successors")
 	write(t, filepath.Join(mustTasksDir(t), "broken", "meta.json"), "{broken")
 	check("read task broken")
+	w := conditionalTasksRead(t, s, ws.ID+"&teamRun="+parent.Run, "")
+	if w.Code != 200 || strings.Contains(w.Body.String(), "broken") || !strings.Contains(w.Body.String(), `"autoError":"自动续跑异常"`) {
+		t.Errorf("scoped successor diagnostic: %d %s", w.Code, w.Body)
+	}
 }
 
 func TestListTasksConditionalChanges(t *testing.T) {

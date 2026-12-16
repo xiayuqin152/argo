@@ -20,7 +20,7 @@ export const SYSTEM_DIRS = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/
 
 export const SYSTEM_TOOLS = `
 Xvfb ar as awk base64 basename bash bzip2 c++ cat cc chmod cmp cp curl cut
-date dd df diff dirname du echo env false file find fish free g++ gcc getconf git
+date dd df diff dirname du echo env false file find fish flock free g++ gcc getconf git
 go gofmt grep gzip head hostname id jq kill ld ln locale ls make mkdir mkfifo mktemp
 mv netstat node nodejs nproc od perl pgrep pkill printf ps pwd python python3
 ranlib readlink realpath rm rmdir sed seq setsid sh sha256sum shasum sleep sort ss ssh stat stty tar

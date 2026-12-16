@@ -303,7 +303,7 @@ test('UX-14: TerminalPane.onHeadUpdate fires only on !!this.agent transition and
   assert.ok(start >= 0 && end > start);
   const noopFn = () => {};
   const sandbox = {
-    permissionMark: () => null, usageHead: () => ({ known: false }), usageMetrics: () => ({ model: '' }),
+    hasRunTasks: () => false, permissionMark: () => null, usageHead: () => ({ known: false }), usageMetrics: () => ({ model: '' }),
     cacheChip: () => null, hasCap: () => false, CAP: { editor: 'editor' },
     interruptChip: noopFn, setText: noopFn, usagePop: null, usagePane: null,
     switchTimings: { forget: noopFn }, bus: { emit: noopFn }, cancelAnimationFrame: noopFn,

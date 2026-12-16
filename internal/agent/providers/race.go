@@ -960,6 +960,16 @@ func TaskCheckView(t TaskMeta) RaceCheckView {
 		command, _ := t.checkCommand()
 		return RaceCheckView{State: checkError, Command: firstNonEmpty(command, specCommand(t)), Error: err.Error()}
 	}
+	return taskCheckView(t, true)
+}
+
+// TaskCheckSnapshot keeps a list row and its check on the same metadata
+// revision. A result published after collection belongs to the next poll.
+func TaskCheckSnapshot(t TaskMeta) RaceCheckView {
+	return taskCheckView(t, false)
+}
+
+func taskCheckView(t TaskMeta, recheck bool) RaceCheckView {
 	if CheckAwaitsConfirm(t) {
 		switch {
 		case !t.Ended():
@@ -972,7 +982,7 @@ func TaskCheckView(t TaskMeta) RaceCheckView {
 		return RaceCheckView{State: "skipped", Command: t.CheckSpec.Command, Error: "worker 没有 reported_done，没有运行检查"}
 	}
 	command, _ := t.checkCommand()
-	return checkViewAt(command, t, true)
+	return checkViewAt(command, t, recheck)
 }
 
 // checkViewAt renders one member's check. The caller got t from its own

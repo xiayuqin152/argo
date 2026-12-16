@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/workspace"
 )
 
@@ -176,4 +178,14 @@ func TestWorkspaceTaskHistoryWorktreeOwnership(t *testing.T) {
 			check(t, location, state.want)
 		})
 	}
+	t.Run("source-after-checkout-removal", func(t *testing.T) {
+		removeCheckout(t)
+		if err := store.Create(model.Manifest{ID: "lead", WorkspaceID: location.ID, CWD: checkout}); err != nil {
+			t.Fatal(err)
+		}
+		check(t, source, true)
+		check(t, location, false)
+		// A source can retain history without acquiring the checkout's team.
+		checkTaskLists(t, s, source.ID+"&teamRun=lead")
+	})
 }

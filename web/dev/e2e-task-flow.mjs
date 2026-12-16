@@ -443,6 +443,8 @@ try {
     await pick('b', 'Task Agent'); await pick('c', SKIP);
     await pick('a', ROLE + 'mixer');
     ok(JSON.stringify(await shown()) === JSON.stringify([ROLE + 'mixer', 'Task Agent', SKIP, ROLE + 'mixer']), '改第一行：没单独改过的 d 跟着变，b、c 保持');
+    const lastLine = '核对混选的启动目录。';
+    await ev(`document.getElementById('nt-prompt').value = ${JSON.stringify(lastLine)}`);
     await snapshot('cli-rows');
     await ev(`${byText('.dialog footer .btn', '创建')}.click()`);
     await until(`__loom.app.ui.ctx === 'task:wf-mix'`, '建任务 wf-mix', 30000);
@@ -450,8 +452,12 @@ try {
     const by = Object.fromEntries(mix.map((t) => [t.cwd, t.agent?.profile]));
     ok(by[wt('a', 'wf-mix')] === 'Mix Agent' && by[wt('b', 'wf-mix')] === 'Task Agent' && by[wt('d', 'wf-mix')] === 'Mix Agent' && !(wt('c', 'wf-mix') in by), `混选：a、d 按角色 mixer 用 Mix Agent，b 用 Task Agent，c 不启动（${JSON.stringify(by)}）`);
     ok(fs.existsSync(wt('c', 'wf-mix')), '不启动的仓库照样建 worktree');
-    const blog = await wait(() => { const s = agentLog('b'); return s.includes(`你负责 ${wt('b', 'wf-mix')}`) ? s : false; }, 'b 的首条消息', 30000);
-    ok(blog.includes(`- c: ${wt('c', 'wf-mix')}`), '不启动的仓库仍作为兄弟 worktree 写进别人的首条消息');
+    // The fixture appends one line at a time. Wait for the end of this
+    // message before asserting anything about its list of sibling roots.
+    const blog = await wait(() => { const s = agentLog('b'); return s.includes(lastLine) ? s : false; }, 'b 的完整首条消息', 30000);
+    const prompt = blog.slice(blog.indexOf(`你负责 ${wt('b', 'wf-mix')}`));
+    ok(prompt.includes(`- c: ${wt('c', 'wf-mix')}`) && prompt.includes('只读参考') && !blog.includes('每个仓库一个 Agent'),
+      '首条消息保留只读兄弟目录，不推定所有仓库都启动了 Agent');
     await sleep(1000);
     ok(!agentLog('c').includes(`cwd=${wt('c', 'wf-mix')}`), 'c 没有启动 CLI');
   }
