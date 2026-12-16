@@ -29,6 +29,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -471,16 +472,22 @@ func dedupKey(e ptyd.ManifestEntry, a *agentMeta) string {
 	return m.CWD + "\x00" + key.Engine + "\x00" + key.Home + "\x00" + key.ID
 }
 
-// dirIn returns dir when it is an existing directory inside the workspace.
-func dirIn(ws workspace.Workspace, dir string) (string, error) {
+// resolveDir keeps both the requested and physical paths for a directory
+// inside the workspace.
+func resolveDir(ws workspace.Workspace, dir string) (workspace.Resolved, error) {
 	res, err := ws.Resolve(dir)
 	if err != nil {
-		return "", err
+		return workspace.Resolved{}, err
 	}
 	if st, err := os.Stat(res.Real); err != nil || !st.IsDir() {
-		return "", fmt.Errorf("%s 不是目录", dir)
+		return workspace.Resolved{}, fmt.Errorf("%s 不是目录", dir)
 	}
-	return res.Path, nil
+	return res, nil
+}
+
+func dirIn(ws workspace.Workspace, dir string) (string, error) {
+	res, err := resolveDir(ws, dir)
+	return res.Path, err
 }
 
 func checkContext(c string) error {
@@ -558,12 +565,34 @@ func resumableBinding(m model.Manifest, b providers.Binding) providers.Binding {
 	return providers.Binding{}
 }
 
-// Resumable reports that run m has a native session to resume (Claude Code
-// with a first message on disk, Codex with a bound thread). 「重启」
-// (FT13-02) refuses before ending anything when it has none.
+func sessionDirMatches(m model.Manifest, b providers.Binding, real string) bool {
+	physical := filepath.Clean(m.CWD) == real
+	if physical && m.Resume {
+		// History can explicitly resume in a different physical directory.
+		return true
+	}
+	recorded := providers.SessionLaunchCWD(m.Profile.Engine, b)
+	if recorded == "" {
+		return physical // a session ID alone cannot verify an alias
+	}
+	// A native getcwd is historical. Resolving it again could follow a
+	// replacement link, making both paths agree on the wrong checkout.
+	return recorded == real
+}
+
+// Resumable checks the session and its directory before a restart ends the
+// old CLI. Reopening checks again at manifest commit.
 func Resumable(m model.Manifest) bool {
-	_, ok := session(m)
-	return ok
+	b := resumableBinding(m, providers.BindExplicit(m))
+	if b.SessionID == "" {
+		return false
+	}
+	real, err := filepath.EvalSymlinks(m.CWD)
+	if err != nil || !sessionDirMatches(m, b, real) {
+		return false
+	}
+	st, err := os.Stat(real)
+	return err == nil && st.IsDir()
 }
 
 // ErrSessionChanged means the native session changed before the launch could
@@ -656,10 +685,11 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 	if err := update.Apply(&m); err != nil {
 		return ptyd.Info{}, false, err
 	}
-	cwd, err := dirIn(ws, m.CWD)
+	dir, err := resolveDir(ws, m.CWD)
 	if err != nil {
 		return ptyd.Info{}, false, fmt.Errorf("原目录不可用：%w", err)
 	}
+	cwd := dir.Path
 	// Alias/function profiles are expanded by the shared launcher's login
 	// shell, just as on their first launch; only file profiles need a path.
 	cli := m.Profile.Command
@@ -739,9 +769,24 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 		}
 		// A late hook can create the first binding or select another
 		// home's copy after the check for other session owners.
-		binding = resumableBinding(cur, providers.BindExplicit(cur))
+		bound := providers.BindExplicit(cur)
+		binding = resumableBinding(cur, bound)
 		if BoundSession(cur, binding) != checked || allowFresh && cur.Profile.Engine == "codex" && providers.LiveCodexThread(cur) != "" {
 			return ErrSessionChanged
+		}
+		// A missing Claude transcript clears the resumable binding. Its
+		// recorded path still distinguishes it from an unused session ID.
+		if sid != "" || cur.Profile.Engine == "claude" && bound.Transcript != "" {
+			current, err := resolveDir(ws, cur.CWD)
+			if err != nil {
+				return fmt.Errorf("原目录不可用：%w", err)
+			}
+			if current.Real != dir.Real || !sessionDirMatches(cur, binding, current.Real) {
+				return fmt.Errorf("%w：无法确认工作目录仍是原目录，请检查目录链接后重试", ErrSessionChanged)
+			}
+			// A subsequent repoint must not redirect the launch. Keep the
+			// user's spelling in the saved manifest and context.
+			cwd = current.Real
 		}
 		previous, was = cur.LaunchID, cur.Profile
 		previousHome = cur.NativeHome

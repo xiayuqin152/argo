@@ -44,6 +44,25 @@ func RunSessionHome(m model.Manifest) string {
 	return RunSessionHomeFor(m, BindExplicit(m))
 }
 
+// SessionLaunchCWD returns the original directory recorded by the bound
+// session. A later cd in a Claude tool only changes the tail cwd.
+func SessionLaunchCWD(engine string, b Binding) string {
+	if !filepath.IsAbs(b.Transcript) {
+		return ""
+	}
+	switch engine {
+	case "codex":
+		if meta, ok := readCodexRoot(b.Transcript); ok && meta.ID == b.SessionID {
+			return meta.CWD
+		}
+	case "claude":
+		if id, head, _, ok := claudeTranscriptCWDs(b.Transcript); ok && id == b.SessionID {
+			return head
+		}
+	}
+	return ""
+}
+
 // CheckSwitchProfile refuses restarting run m on profile target when that
 // would not continue its conversation: another engine, a CLI whose session
 // home differs from the session's, or a launch whose permission differs
