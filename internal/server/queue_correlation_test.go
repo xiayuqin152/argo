@@ -27,7 +27,7 @@ func appendQueueItem(t *testing.T, q *runQueue, run string, item queueItem) {
 	}
 }
 
-func appendQueueTranscript(t *testing.T, path, lines string) {
+func appendQueueTranscript(t testing.TB, path, lines string) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
@@ -256,6 +256,118 @@ func TestQueueClaudePriorInputCannotClaimManualPrompt(t *testing.T) {
 	seen, edited, _, err := mark.scanPrompt("manual", []queueInput{*in})
 	if !seen || edited || err != nil {
 		t.Fatalf("earlier input claimed the manual prompt: seen=%v edited=%v err=%v", seen, edited, err)
+	}
+}
+
+func TestClaudePastedCommandOnce(t *testing.T) {
+	queued := `{"type":"attachment","uuid":"wrapper","attachment":{"type":"queued_command","origin":{"kind":"human"},"commandMode":"prompt","prompt":"same","source_uuid":"a"}}` + "\n"
+	user := userRecord("a", "same") + "\n"
+	for _, tc := range []struct{ name, first, second string }{
+		{"queued-first", queued, user},
+		{"user-first", user, queued},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const run = "pasted"
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			testRun(t, run)
+			path := t.TempDir() + "/claude.jsonl"
+			write(t, path, "{}\n")
+			in := queueInputAt("", path, "same")
+			var q runQueue
+			q.doc.inputs = []queueInput{*in}
+			q.doc.Items = []queueItem{{ID: "draft", Text: "same", Submit: true,
+				Pasted: &pastedMark{Engine: "claude", Path: path, File: in.File, Offset: in.Offset}}}
+			check := func(t *testing.T, q *runQueue, want bool) {
+				t.Helper()
+				it := q.pastedHead()
+				m := *it.Pasted
+				next, seen, edited, err := q.scanPasted(t.Context(), target{}, m, it.Text, q.earlierInputs(target{}, m))
+				if err != nil || seen != want || edited || next.Offset != statStamp(path).size {
+					t.Errorf("seen=%v edited=%v next=%d err=%v, want seen=%v at EOF", seen, edited, next.Offset, err, want)
+				}
+				*it.Pasted = next
+			}
+			appendQueueTranscript(t, path, tc.first)
+			check(t, &q, false)
+			if err := q.save(run); err != nil {
+				t.Fatal(err)
+			}
+			reloaded := loadSavedQueue(t, run)
+			appendQueueTranscript(t, path, tc.second)
+			t.Run("live", func(t *testing.T) { check(t, &q, false) })
+			t.Run("reloaded", func(t *testing.T) { check(t, reloaded, false) })
+			appendQueueTranscript(t, path, userRecord("b", "same")+"\n")
+			check(t, &q, true)
+			check(t, reloaded, true)
+		})
+	}
+}
+
+func TestClaudePastedSnapshot(t *testing.T) {
+	path := t.TempDir() + "/claude.jsonl"
+	write(t, path, "{}\n")
+	in := queueInputAt("launch", path, "same")
+	prior := []queueInput{*in}
+	mark := pastedMark{Engine: "claude", Path: path, File: in.File, Offset: in.Offset}
+	appendQueueTranscript(t, path, userRecord("a", "same"))
+	if seen, _, next, err := mark.scanPrompt("same", prior); err != nil || seen || next != in.Offset {
+		t.Fatalf("partial line: seen=%v next=%d err=%v", seen, next, err)
+	}
+	appendQueueTranscript(t, path, "\n"+userRecord("b", "changed")+"\n")
+	t.Cleanup(func() {
+		if mark.codex == nil || mark.codex.next != in.Offset || len(mark.codex.items) != 0 || len(mark.codex.earlier[in.Key].offsets) != 1 {
+			t.Error("a reader modified the shared snapshot")
+		}
+	})
+	for range 2 {
+		t.Run("reader", func(t *testing.T) {
+			t.Parallel()
+			m := mark
+			for range 2 { // The edited receipt waits for the composer to clear.
+				if seen, edited, _, err := m.scanPrompt("same", prior); err != nil || !seen || !edited {
+					t.Fatalf("edited receipt: seen=%v edited=%v err=%v", seen, edited, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkClaudePastedPoll(b *testing.B) {
+	row := `{"type":"response_item","payload":{"type":"function_call_output","output":"` + strings.Repeat("x", 940) + `"}}` + "\n"
+	history := []byte("{}\n" + strings.Repeat(row, 8192))
+	for _, phase := range []string{"first", "idle", "append", "append-no-prior"} {
+		b.Run(phase, func(b *testing.B) {
+			path := b.TempDir() + "/claude.jsonl"
+			if err := os.WriteFile(path, history, 0600); err != nil {
+				b.Fatal(err)
+			}
+			mark := pastedMark{Engine: "claude", Path: path, Offset: 3, File: statStamp(path).transcriptID()}
+			prior := []queueInput{{Path: path, Key: queuePromptKey("old"), Offset: 3}}
+			if phase == "append-no-prior" {
+				prior = nil
+			}
+			var q runQueue
+			end := int64(len(history))
+			poll := func() pastedMark {
+				next, seen, edited, err := q.scanPasted(b.Context(), target{}, mark, "draft", prior)
+				if err != nil || seen || edited || next.Offset != end {
+					b.Fatalf("seen=%v edited=%v next=%d, want %d, err=%v", seen, edited, next.Offset, end, err)
+				}
+				return next
+			}
+			if phase != "first" {
+				mark = poll()
+			}
+			if strings.HasPrefix(phase, "append") {
+				appendQueueTranscript(b, path, row)
+				end += int64(len(row))
+			}
+			// Each iteration starts at the same snapshot, with the same delta.
+			b.ReportAllocs()
+			for b.Loop() {
+				poll()
+			}
+		})
 	}
 }
 

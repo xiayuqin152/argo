@@ -126,7 +126,7 @@ type queueObservation struct {
 	stamp               fileStamp
 	next                int64
 	started             int64
-	items               providers.CodexQueueItems
+	items               providers.CodexQueueItems // Codex item keys or Claude IDs consumed by earlier writes
 	earlier             map[string]promptEchoes
 	active, matched     string
 	response, item      string // untagged response awaiting its UserMessage
@@ -299,11 +299,19 @@ func (o *queueObservation) scanPrompts(mark pastedMark, visit func(pos int64, id
 		})
 	}
 	next, err := providers.ScanClaudePrompts(mark.Path, o.next, func(pos int64, id, text string, image bool) bool {
+		// A queued_command's source_uuid can also appear as a user uuid.
+		// Charge that command to an earlier write only once, in either order.
+		if id != "" && o.items[id] {
+			return false
+		}
 		key := queuePromptKey(text)
 		e := o.earlier[key]
 		if len(e.offsets) > 0 && e.offsets[0] <= pos && (!image || e.image) {
 			e.offsets = e.offsets[1:]
 			o.earlier[key] = e
+			if id != "" {
+				o.items[id] = true
+			}
 			return false
 		}
 		return visit(pos, id, text)
@@ -348,18 +356,29 @@ func (mark *pastedMark) scanPrompt(text string, inputs []queueInput) (seen, edit
 	if mark.Engine != "claude" || len(inputs) == 0 {
 		return providers.SawPromptOrAny(mark.Engine, mark.Path, mark.Offset, text)
 	}
-	o := observeEarlier(mark.Offset, inputs)
-	want := strings.TrimSpace(text)
-	err = o.scanPrompts(*mark, func(pos int64, _, got string) bool {
-		if pos < mark.Offset {
-			return false
+	stamp := statStamp(mark.Path)
+	p := mark.pasteProgress(stamp, inputs)
+	if p == nil {
+		return false, false, mark.Offset, nil
+	}
+	if p.stamp != stamp && !p.confirmed {
+		want := strings.TrimSpace(text)
+		err = p.scanPrompts(*mark, func(pos int64, _, got string) bool {
+			if pos < mark.Offset {
+				return false
+			}
+			p.seen, p.edited = true, want == "" || got != want
+			p.confirmed = !p.edited
+			return p.confirmed
+		})
+		if err == nil {
+			p.stamp, mark.codex = stamp, p
 		}
-		seen, edited = true, want == "" || got != want
-		return !edited
-	})
-	return seen, edited, max(mark.Offset, o.next), err
+	}
+	return p.seen, p.edited, max(mark.Offset, p.next), err
 }
 
+// The in-memory cursor on pastedMark is shared by both transcript formats.
 type codexPaste struct {
 	queueObservation
 	boundary                int64 // original paste position, separate from the read cursor
@@ -436,27 +455,37 @@ func (q *runQueue) compactInputs(t target, mark pastedMark) {
 	q.doc.inputs = kept
 }
 
-func scanCodexPasted(mark *pastedMark, text string, inputs []queueInput) (seen, edited bool, next int64, err error) {
-	stamp := statStamp(mark.Path)
+func (mark *pastedMark) pasteProgress(stamp fileStamp, inputs []queueInput) *codexPaste {
 	if mark.codex != nil && !mark.codex.continues(stamp) {
 		mark.codex = nil
 	}
 	if !stamp.ok || stamp.size <= mark.Offset {
-		return false, false, mark.Offset, nil
+		return nil
 	}
 	p := mark.codex
 	if p == nil || !slices.EqualFunc(p.inputs, inputs, func(a, b queueInput) bool {
 		return a.Path == b.Path && a.Offset == b.Offset && a.Key == b.Key && a.Image == b.Image
 	}) {
-		p = &codexPaste{boundary: mark.Offset, inputs: inputs, queueObservation: observeEarlier(mark.Offset, inputs)}
-	} else if p.confirmed {
+		return &codexPaste{boundary: mark.Offset, inputs: inputs, queueObservation: observeEarlier(mark.Offset, inputs)}
+	}
+	if p.stamp == stamp || p.confirmed {
+		return p
+	}
+	// pastedSent releases q.mu during this scan. Keep the old snapshot
+	// immutable until the head and its cursor have been rechecked.
+	snapshot := *p
+	snapshot.items, snapshot.earlier = maps.Clone(p.items), maps.Clone(p.earlier)
+	return &snapshot
+}
+
+func scanCodexPasted(mark *pastedMark, text string, inputs []queueInput) (seen, edited bool, next int64, err error) {
+	stamp := statStamp(mark.Path)
+	p := mark.pasteProgress(stamp, inputs)
+	if p == nil {
+		return false, false, mark.Offset, nil
+	}
+	if p.confirmed {
 		return true, false, p.next, nil
-	} else if p.stamp != stamp {
-		// pastedSent releases q.mu during this scan. Keep the old snapshot
-		// immutable until the head and its cursor have been rechecked.
-		snapshot := *p
-		snapshot.items, snapshot.earlier = maps.Clone(p.items), maps.Clone(p.earlier)
-		p = &snapshot
 	}
 	want := strings.TrimSpace(text)
 	err = p.scan(mark.Path, stamp, func(e providers.CodexQueueEvent) bool {
