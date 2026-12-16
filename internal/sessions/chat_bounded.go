@@ -705,7 +705,7 @@ func chatFieldStart(line []byte, object int, field string) int {
 // Keep scalar fields, validated image metadata and tool ranges. Neither the
 // raw line nor the decoded tool graph survives the request.
 func (r *boundedChatRecord) compactForCache(ctx context.Context, line []byte) (bool, error) {
-	size := int(reflect.TypeFor[boundedChatCachedRecord]().Size()) + len(r.role) + len(r.shared.ID) + len(r.shared.At) + len(r.shared.Cwd) +
+	size := int(reflect.TypeFor[boundedChatCachedRecord]().Size()) + len(r.role) + len(r.shared.ID) + len(r.shared.At) + len(r.shared.Cwd) + len(r.shared.ChildID) +
 		cap(r.indices)*int(reflect.TypeFor[int]().Size()) + len(r.indices)*int(reflect.TypeFor[boundedChatBlock]().Size())
 	if size > maxRecord {
 		return false, nil
@@ -844,6 +844,7 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 	}
 	r := &boundedChatRecord{role: str(object["type"]), raw: blocks,
 		shared: providers.ChatItem{ID: id, At: str(object["timestamp"]), Cwd: str(object["cwd"])}}
+	r.shared.ChildID, r.shared.ChildStatus = providers.ClaudeChatChild(object, blocks)
 	// Reuse the provider's envelope filters without expanding shared fields.
 	probe := maps.Clone(object)
 	probe["uuid"], probe["timestamp"], probe["cwd"] = "", "", ""
@@ -982,6 +983,7 @@ func (r *boundedChatRecord) item(ctx context.Context, f *os.File, engine string,
 		}
 		item.ID = fmt.Sprintf("%s:%d", r.shared.ID, native)
 		item.At = r.shared.At
+		item.ChildID, item.ChildStatus = r.shared.ChildID, r.shared.ChildStatus
 		for _, field := range r.cut {
 			if field != "cwd" || item.Type == "tool" || item.Type == "message" {
 				item.TruncatedFields = append(item.TruncatedFields, field)

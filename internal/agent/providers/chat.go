@@ -32,21 +32,23 @@ type ChatImage struct {
 // Cwd is present only with a reliable absolute cwd in that native record;
 // the live terminal cwd is never substituted. No raw image bytes are exposed.
 type ChatItem struct {
-	ID        string      `json:"id"`
-	Offset    int64       `json:"offset"`
-	Type      string      `json:"type"`
-	Role      string      `json:"role,omitempty"`
-	Text      string      `json:"text"`
-	Name      string      `json:"name,omitempty"`
-	Call      string      `json:"call,omitempty"`
-	Diff      string      `json:"diff,omitempty"`
-	At        string      `json:"at,omitempty"`
-	Cwd       string      `json:"cwd,omitempty"`
-	Output    string      `json:"output,omitempty"`
-	Failed    bool        `json:"failed,omitempty"`
-	Exit      *int        `json:"exit,omitempty"`
-	Completed bool        `json:"completed,omitempty"`
-	Images    []ChatImage `json:"images,omitempty"`
+	ID          string       `json:"id"`
+	Offset      int64        `json:"offset"`
+	Type        string       `json:"type"`
+	Role        string       `json:"role,omitempty"`
+	Text        string       `json:"text"`
+	Name        string       `json:"name,omitempty"`
+	Call        string       `json:"call,omitempty"`
+	ChildID     string       `json:"childID,omitempty"`
+	ChildStatus model.Status `json:"childStatus,omitempty"`
+	Diff        string       `json:"diff,omitempty"`
+	At          string       `json:"at,omitempty"`
+	Cwd         string       `json:"cwd,omitempty"`
+	Output      string       `json:"output,omitempty"`
+	Failed      bool         `json:"failed,omitempty"`
+	Exit        *int         `json:"exit,omitempty"`
+	Completed   bool         `json:"completed,omitempty"`
+	Images      []ChatImage  `json:"images,omitempty"`
 	// PersonaStop distinguishes a displayed Stop from a user quoting its label.
 	PersonaStop  bool   `json:"-"`
 	PeerDelivery string `json:"-"`
@@ -211,6 +213,24 @@ func clipUserNoticeJSON(name, raw string, limit int) (string, bool) {
 		prefix = prefix[:len(prefix)-size]
 		suffix = "…"
 	}
+}
+
+// ClaudeChatChild reads the record-level dispatch receipt. Never assign it
+// across multiple blocks. The paged reader calls this before splitting them.
+func ClaudeChatChild(record map[string]any, blocks []any) (string, model.Status) {
+	if len(blocks) != 1 || record["type"] != "user" || record["toolUseResult"] == nil {
+		return "", ""
+	}
+	block := obj(blocks[0])
+	if block["type"] != "tool_result" || str(block["tool_use_id"]) == "" {
+		return "", ""
+	}
+	result := obj(record["toolUseResult"])
+	id := firstNonEmpty(str(result["agentId"]), str(result["agent_id"]))
+	if id == "" || len(id) > 256 {
+		return "", ""
+	}
+	return id, claudeSubagentResultStatus(str(result["status"]), block["is_error"] == true)
 }
 
 // ChatRecord keeps the full Markdown up to the explicit display limit. It
@@ -776,7 +796,9 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			case "tool_result":
 				imgs := claudeToolResultChatImages(b["content"])
 				add(bid, "result", "tool", resultText(b["content"]), "工具结果", str(b["tool_use_id"]), "", imgs)
-				items[len(items)-1].Failed = b["is_error"] == true
+				last := &items[len(items)-1]
+				last.Failed = b["is_error"] == true
+				last.ChildID, last.ChildStatus = ClaudeChatChild(o, arr(m["content"]))
 			}
 		}
 	case "codex":
