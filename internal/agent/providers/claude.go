@@ -590,7 +590,6 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 	}
 	newSession := func() *claudeSession {
 		c := newClaudeSession(path, s.Agents[0], m.Created)
-		c.main.jsonl.mark = state.mark(func() *model.Agent { return &c.root })
 		c.main.owners.index = &promptIndex{history: state.history}
 		c.main.resumePrompts = make(map[string]bool)
 		return c
@@ -2466,9 +2465,6 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 			}
 			f.seenAny = true
 			f.applyRecord(record, agent, s, links, after)
-			if f.jsonl.mark != nil {
-				f.jsonl.mark()
-			}
 			return nil
 		}
 
@@ -2482,9 +2478,6 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 			}
 			f.seenAny = true
 			f.applyRecord(record, agent, s, links, after)
-			if f.jsonl.mark != nil {
-				f.jsonl.mark()
-			}
 			return nil
 		}
 
@@ -2502,9 +2495,6 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 		}
 		if needFallback {
 			return fallback()
-		}
-		if f.jsonl.mark != nil {
-			f.jsonl.mark()
 		}
 		return nil
 	})

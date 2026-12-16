@@ -114,8 +114,6 @@ type jsonlFile struct {
 	// eof is independent of parse warnings: a completed scan can retain bad
 	// or oversized-record warnings without becoming unfinished work.
 	eof bool
-	// mark, when set, runs after each record is applied (LoadTurns).
-	mark func()
 	// deadline, when positive, bounds one readRecords call. Complete lines
 	// already advanced offset, so a later call continues where it stopped;
 	// the caller gets errScanDeadline alongside the records read so far.
@@ -149,9 +147,6 @@ func (f *jsonlFile) read(keep func([]byte) bool, visit func(object)) error {
 			return nil
 		}
 		visit(record)
-		if f.mark != nil {
-			f.mark()
-		}
 		return nil
 	})
 }

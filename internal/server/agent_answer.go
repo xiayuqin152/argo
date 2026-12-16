@@ -235,6 +235,11 @@ func (x *earlierTurns) turn(m model.Manifest, lead model.Agent, k int) (turnSpli
 		}
 		t := turnSplit{owner: p.Owner}
 		t.prompt, t.before, t.answer, t.final = splitTurn(*a, true)
+		// A split may be a small slice of a turn containing large tool
+		// attachments. Retain only the entries actually used by the rail.
+		t.before.Entries = slices.Clone(t.before.Entries)
+		t.before.Steps = slices.Clone(t.before.Steps)
+		t.answer = slices.Clone(t.answer)
 		x.turns[p.NativeID] = t
 	}
 	t, ok := x.turns[turn.NativeID]

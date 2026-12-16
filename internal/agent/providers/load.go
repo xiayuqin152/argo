@@ -85,12 +85,7 @@ type runState struct {
 	// was replaced, truncated or the run rebound to another session, it sets
 	// rebuild and returns, leaving the parser as it was (see Loader.Refresh).
 	keep, rebuild bool
-	// prompts are LoadTurns' boundaries in order; take receives the lead
-	// right after the record of prompts[taken] was applied.
-	prompts []string
-	take    func(i int, lead model.Agent)
-	taken   int
-	history map[string]*model.Agent
+	history       map[string]*model.Agent
 }
 
 func (st *runState) maxNativeTime() time.Time {
@@ -123,23 +118,6 @@ func (st *runState) maxNativeTime() time.Time {
 		}
 	}
 	return latest
-}
-
-// boundary hands take the lead once the next boundary's prompt is its
-// latest user turn. Prompts are matched by native id, never by time: two
-// prompts can share an instant (queued messages flushed together).
-func (st *runState) boundary(lead *model.Agent) {
-	for n := len(lead.UserTurns); st.taken < len(st.prompts) && n > 0 && lead.UserTurns[n-1].NativeID == st.prompts[st.taken]; st.taken++ {
-		st.take(st.taken, lead.Clone())
-	}
-}
-
-// mark is the main transcript's record hook; nil outside LoadTurns.
-func (st *runState) mark(lead func() *model.Agent) func() {
-	if st.take == nil {
-		return nil
-	}
-	return func() { st.boundary(lead()) }
 }
 
 // revision fingerprints everything a snapshot is derived from: the read
@@ -264,17 +242,6 @@ func (loader *Loader) taskMetadata() map[string]TaskMeta {
 func Load(m model.Manifest) model.Snapshot {
 	var loader Loader
 	return loader.Load(m)
-}
-
-// LoadTurns reads m's main transcript once, like Load, and hands take the
-// lead as the parser held it right after the record of each of prompts (user
-// turn native ids, in transcript order) was applied: there the bounded entry
-// and step windows end at that prompt (FT93-01 reads earlier turns this way).
-// Only transcript records are in it; hooks and telemetry are not applied yet.
-func LoadTurns(m model.Manifest, prompts []string, take func(i int, lead model.Agent)) {
-	var loader Loader
-	loader.state.prompts, loader.state.take = prompts, take
-	loader.Load(m)
 }
 
 // LoadAnswerTurns groups the lead's records in one pass. A prompt can still

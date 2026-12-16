@@ -54,7 +54,6 @@ type codexCompletion struct {
 type codexCollector struct {
 	readContext context.Context
 	readSource  func(context.Context, *os.File) io.Reader
-	mark        func() // LoadTurns' hook on the root thread's file
 	index       *promptIndex
 	agents      map[string]*model.Agent
 	order       []string
@@ -996,7 +995,6 @@ func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context
 			return
 		}
 		c = newCodexRun(m, s.Agents[0], b)
-		c.mark = state.mark(func() *model.Agent { return c.agents[c.rootID] })
 		c.index = &promptIndex{history: state.history}
 	}
 	c.before = state.exitCutoff
@@ -1013,7 +1011,6 @@ func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context
 		}
 		c = newCodexRun(m, s.Agents[0], b)
 		c.before = state.exitCutoff
-		c.mark = state.mark(func() *model.Agent { return c.agents[c.rootID] })
 		c.index = &promptIndex{history: state.history}
 		warnings, observed, _ = read()
 	}
@@ -2301,7 +2298,6 @@ func (c *codexCollector) parse(path, id string) error {
 			return err
 		}
 		if id == c.rootID {
-			f.jsonl.mark = c.mark
 			f.owners.index = c.index
 		}
 		c.files[id] = f
@@ -2336,9 +2332,6 @@ func (c *codexCollector) parse(path, id string) error {
 			return err
 		}
 		c.apply(f, id, record)
-		if f.jsonl.mark != nil {
-			f.jsonl.mark()
-		}
 		return nil
 	}
 	return f.jsonl.readRecords(keep, func(line []byte) error {
@@ -2348,9 +2341,6 @@ func (c *codexCollector) parse(path, id string) error {
 				return fallback(line)
 			}
 			return err
-		}
-		if f.jsonl.mark != nil {
-			f.jsonl.mark()
 		}
 		return nil
 	})
