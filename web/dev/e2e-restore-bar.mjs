@@ -72,7 +72,7 @@ async function until(js, msg, timeout = 15000) {
   const t0 = Date.now();
   let last;
   while (Date.now() - t0 < timeout) {
-    try { last = await ev(js); if (last) return last; } catch (e) { last = e.message; }
+    try { last = typeof js === 'function' ? await js() : await ev(js); if (last) return last; } catch (e) { last = e.message; }
     await sleep(60);
   }
   throw new Error(`等待超时：${msg}（最后结果：${JSON.stringify(last)}）`);
@@ -288,14 +288,21 @@ try {
   console.log('FT63-01 恢复：当前终端区原位补上，不清空、不丢焦点');
   await clearToasts();
   const live = `[...document.querySelectorAll('.pane[data-term]')].filter((p) => __loom.app.terms.has(p.dataset.term))`;
-  const keepId = await ev(`(() => { const p = ${live}.find((p) => !p.closest('[hidden]')); if (!p) return null; __loom.term.focusTerminal(p.dataset.term); return p.dataset.term; })()`);
-  ok(!!keepId, '当前工作区有可见的活窗格');
-  await until(`document.activeElement?.closest?.('.pane[data-term]')?.dataset.term === ${JSON.stringify(keepId)}`, '焦点在这个窗格');
-  // The restored terminal goes back into its saved tab (restore.js merges the
-  // layout before restore-done), so that tab must be drawn by the in-place pass.
   const ctx = 'root:' + cwd;
-  // The restore snapshot lives under the host-scoped key loom.restore.<host>.<ws>.
-  await ev(`localStorage.setItem('loom.restore.' + __loom.app.hostId + '.' + ${JSON.stringify(ws.id)}, JSON.stringify({ [${JSON.stringify(ctx)}]: { tabs: [{ id: 'tab-saved-s20', tree: { k: 'terminal', id: 's20' }, focus: 'terminal:s20' }], active: 'tab-saved-s20' } }))`);
+  const layout = `__loom.app.ui.contexts[${JSON.stringify(ctx)}]`;
+  // With the saved active tab pruned the normal fallback is the first
+  // surviving tab. A different selection is an edit and should be kept.
+  const keepId = await ev(`${layout}.tabs[0].tree.id`);
+  await ev(`__loom.term.focusTerminal(${JSON.stringify(keepId)})`);
+  await until(`document.activeElement?.closest?.('.pane[data-term]')?.dataset.term === ${JSON.stringify(keepId)}`, '焦点在首个活窗格');
+  const saveTab = (from) => ev(`(() => {
+    const current = ${layout};
+    const tab = { id: 'tab-saved-${from}', tree: { k: 'terminal', id: '${from}' }, focus: 'terminal:${from}' };
+    const saved = { ...current, tabs: [...current.tabs, tab], active: tab.id };
+    localStorage.setItem('loom.restore.' + __loom.app.hostId + '.' + __loom.app.wsId,
+      JSON.stringify({ [${JSON.stringify(ctx)}]: saved }));
+  })()`);
+  await saveTab('s20');
   await offer([entry('s20', 'shell', { title: 'saved' })]);
   await refresh();
   await until(`${label} === '上次有 1 个终端/Agent'`, '恢复条出现');
@@ -311,10 +318,35 @@ try {
   await until(toastHas('已恢复 1 个'), '提示「已恢复 1 个」');
   const s20 = await until(`(() => { const t = [...__loom.app.terms.values()].find((t) => t.title === 'saved'); return t && t.id; })()`, '恢复出的终端进入列表');
   await until(`__loom.term.workspaceStatus() === 'ready' && !!document.querySelector('.term-tabview:not([hidden]) .pane[data-term=' + JSON.stringify(${JSON.stringify(s20)}) + ']')`, '恢复出的终端回到保存的标签并显示');
+  ok(await ev(`${layout}.active === 'tab-saved-s20' && ${layout}.tabs.find((t) => t.id === 'tab-saved-s20')?.tree.id === ${JSON.stringify(s20)}`), '原标签 ID 和新终端对应');
   ok(await ev(`window.__kept.every((p) => p.isConnected && p === document.querySelector('.pane[data-term=' + JSON.stringify(p.dataset.term) + ']'))`), '原有窗格还是原来的元素');
   ok(await ev(`window.__notice === 0 && window.__tabsEmptied === 0`), `终端区没出现加载提示、标签栏没清空（提示 ${await ev('window.__notice')} 次，清空 ${await ev('window.__tabsEmptied')} 次）`);
   ok(await ev(`!!document.activeElement?.closest?.('.pane[data-term]') && !document.activeElement.closest('[hidden]')`), `键盘焦点在可见的终端里（${await ev(`document.activeElement?.closest?.('.pane[data-term]')?.dataset.term || document.activeElement?.tagName`)}）`);
   await ev(`window.__mo.disconnect(); 0`);
+
+  console.log('恢复请求未返回时切换终端，完成后保留新的选择');
+  await clearToasts();
+  await saveTab('s21');
+  await offer([entry('s21', 'shell', { title: 'late' })]);
+  await refresh();
+  await until(`${label} === '上次有 1 个终端/Agent'`, '再次显示恢复条');
+  let held;
+  const unsubscribe = page.on('Fetch.requestPaused', ({ requestId }) => { held = requestId; });
+  await page.send('Fetch.enable', { patterns: [{ urlPattern: BASE + '/api/restore', requestStage: 'Request' }] });
+  await ev(`${button('恢复')}.click()`);
+  await until(() => held, '拦下恢复请求');
+  await ev(`__loom.term.focusTerminal(${JSON.stringify(keepId)})`);
+  const atFirst = `document.activeElement?.closest?.('.pane[data-term]')?.dataset.term === ${JSON.stringify(keepId)}`;
+  await until(atFirst, '等待时主动选中原终端');
+  await page.send('Fetch.continueRequest', { requestId: held });
+  unsubscribe();
+  await page.send('Fetch.disable');
+  await until(toastHas('已恢复 1 个'), '第二次恢复成功');
+  const s21 = await until(`[...__loom.app.terms.values()].find((t) => t.title === 'late')?.id`, '另一个恢复出的终端进入列表');
+  ok(await ev(`${layout}.tabs.find((t) => t.id === 'tab-saved-s21')?.tree.id === ${JSON.stringify(s21)}`), '后台恢复到保存的标签');
+  ok(await ev(`__loom.term.currentTerminalId() === ${JSON.stringify(keepId)} && ${atFirst}`), '迟到的恢复保留用户选定的终端及键盘焦点');
+  await ev(`__loom.term.focusTerminal(${JSON.stringify(s21)})`);
+  await until(`document.activeElement?.closest?.('.pane[data-term]')?.dataset.term === ${JSON.stringify(s21)}`, '后台恢复的终端可以切入并接受输入');
 
   console.log('FT63-04 别的工作区「待恢复 N」');
   const ws2 = await createProjectFixture(apiPost, 'restore-2', [roots.api], { focus: [roots.api] });
