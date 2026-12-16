@@ -172,6 +172,23 @@ func TestRestartRefusesWithoutEndingAnything(t *testing.T) {
 	}
 }
 
+func TestRestartRefusesMissingSavedCLI(t *testing.T) {
+	f := newResumeOriginFixture(t, "codex")
+	f.old.Profile.Command = filepath.Join(t.TempDir(), "missing-cli")
+	if err := store.Write(f.old.ID, "manifest.json", f.old); err != nil {
+		t.Fatal(err)
+	}
+	// A missing executable must be rejected before contacting ptyd.
+	s := f.server
+	s.PTY = &ptyd.Client{Socket: filepath.Join(t.TempDir(), "offline.sock")}
+	s.AgentResumable = func(model.Manifest) bool { return true }
+	s.ReopenAgent = restore.New(restore.Options{WS: s.WS}).Reopen
+	_, err := s.restartAgent(f.old.ID, true, 80, 24, "", model.CodexContextUpdate{})
+	if !errors.Is(err, errInvalid) || !strings.Contains(err.Error(), "missing-cli") {
+		t.Fatalf("restart should reject the missing CLI before ending the terminal: %v", err)
+	}
+}
+
 // A relaunch that fails leaves the run ended as user_restart (「全部续接」
 // does not offer it) and the same call starts it; a terminal the user closed
 // is not reopened by 「重启」.

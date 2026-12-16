@@ -105,9 +105,6 @@ func switchTarget(m model.Manifest, name string, env []string) (*model.Profile, 
 	if p.Name == m.Profile.Name {
 		return nil, nil
 	}
-	if _, err := profileExecutable(p); err != nil {
-		return nil, invalid("%s 未安装或不在 PATH 中", p.Command)
-	}
 	return &p, nil
 }
 
@@ -156,20 +153,25 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 	} else if err := providers.CheckInPlaceResume(m); err != nil {
 		return restartResult{}, invalid("%s", err)
 	}
+	// Even the current CLI may have disappeared since launch. Check it
+	// before ending the old terminal, including on a fresh model switch.
+	target := m.Profile
+	if to != nil {
+		target = *to
+	}
+	if _, err := profileExecutable(target); err != nil {
+		return restartResult{}, invalid("%s 未安装或不在 PATH 中", target.Command)
+	}
 	var expectedSession restore.SessionKey
 	if selected != "" {
 		if force {
 			return restartResult{}, invalid("切换模型只能在空闲时进行，不支持强制重启")
 		}
-		p := m.Profile
-		if to != nil {
-			p = *to
-		}
-		p, err = providers.WithModel(p, selected)
+		target, err = providers.WithModel(target, selected)
 		if err != nil {
 			return restartResult{}, invalid("%s", err)
 		}
-		to = &p
+		to = &target
 		if fresh {
 			if s.ReopenAgentFreshModel == nil {
 				return restartResult{}, errors.New("这个 Argo 不支持 0 轮 Codex 模型切换")
@@ -188,9 +190,7 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 	}
 	if update.Present {
 		checked := m
-		if to != nil {
-			checked.Profile = *to
-		}
+		checked.Profile = target
 		if err := update.Apply(&checked); err != nil {
 			return restartResult{}, invalid("%s", err)
 		}
@@ -198,11 +198,7 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 			return restartResult{}, errors.New("这个 Argo 不支持修改 Codex LD 上下文选项")
 		}
 	}
-	engine := m.Profile.Engine
-	if to != nil {
-		engine = to.Engine
-	}
-	awaitViewer, err := s.viewerIntent(engine, len(viewer) > 0 && viewer[0])
+	awaitViewer, err := s.viewerIntent(target.Engine, len(viewer) > 0 && viewer[0])
 	if err != nil {
 		return restartResult{}, err
 	}

@@ -70,6 +70,12 @@ func (s *Server) continueTask(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("任务记录的 CLI 配置已变化，不能接着问"))
 		return
 	}
+	// A task's explicit model (including a tier selection) overrides the
+	// current profile's default just as it does for a background continuation.
+	if plan.m.Profile, err = providers.WithModel(plan.m.Profile, t.Model); err != nil {
+		fail(w, invalid("%s", err))
+		return
+	}
 	if t.NativeHome != "" && !providers.SameSessionDir(t.NativeHome, plan.sess.Home) {
 		fail(w, invalid("原生会话目录与任务记录不同，不能接着问"))
 		return

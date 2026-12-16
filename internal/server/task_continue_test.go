@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,14 +23,21 @@ func TestContinueTaskKeepsRecordedSession(t *testing.T) {
 	for _, which := range []string{
 		"other-home", "other-dir", "other-command", "other-profile", "other-alias",
 		"symlink", "link-parent", "outside-link", "legacy", "stricter-history",
+		"codex-model", "claude-model", "invalid-model",
 		"worktree", "removed-worktree", "removed-during-prepare", "changed-branch", "redirected-dir",
 	} {
 		t.Run(which, func(t *testing.T) {
-			f := newResumeOriginFixture(t, "codex")
+			engine, homeKey, flag := "codex", "CODEX_HOME", "-m"
+			if which == "claude-model" {
+				engine, homeKey, flag = "claude", "CLAUDE_CONFIG_DIR", "--model"
+			}
+			f := newResumeOriginFixture(t, engine)
 			s, m := f.server, f.old
 			s.Exe = "/bin/false"
 			m.Leader = false
 			m.Profile.NativeHome = ""
+			wantModel := "profile-model"
+			m.Profile.Args = []string{flag, wantModel}
 			cfg, err := json.Marshal(map[string]any{"profiles": []model.Profile{m.Profile}})
 			if err != nil {
 				t.Fatal(err)
@@ -41,6 +49,11 @@ func TestContinueTaskKeepsRecordedSession(t *testing.T) {
 				Workdir: m.CWD, Status: providers.TaskDone, Created: ended, Finished: &ended}
 			home, refused := m.NativeHome, true
 			switch which {
+			case "claude-model", "codex-model":
+				task.Model, refused = "task-model", false
+				wantModel = task.Model
+			case "invalid-model":
+				task.Model = "--bad-model"
 			case "other-home":
 				home = t.TempDir()
 				b, err := os.ReadFile(m.Transcript)
@@ -118,7 +131,7 @@ func TestContinueTaskKeepsRecordedSession(t *testing.T) {
 					}
 					git(t, task.Worktree.Repo, "worktree", "add", "-q", m.CWD, task.Worktree.Branch)
 				}
-				return []string{"PATH=" + os.Getenv("PATH"), "CODEX_HOME=" + home}, nil
+				return []string{"PATH=" + os.Getenv("PATH"), homeKey + "=" + home}, nil
 			}
 			var got model.Manifest
 			s.AgentEnv = func(launch model.Manifest) ([]string, error) {
@@ -136,6 +149,10 @@ func TestContinueTaskKeepsRecordedSession(t *testing.T) {
 				}
 			} else if got.Autonomy != providers.AutonomyReadonly || got.NativeHome != m.NativeHome || got.ForkSourceID != task.SessionID || calls != 1 {
 				t.Errorf("task fork failed to preserve launch settings: level=%s home=%q login calls=%d %s", got.Autonomy, got.NativeHome, calls, w.Body)
+			} else if got.WorkspaceID != m.WorkspaceID || !task.MatchesWorkdir(got.CWD) || !task.MatchesProfile(got.Profile) {
+				t.Errorf("continued in workspace %q, cwd %q, profile %q", got.WorkspaceID, got.CWD, got.Profile.Name)
+			} else if !slices.Equal(got.Profile.Args, []string{flag, wantModel}) {
+				t.Errorf("continued with %q, want %s %s", got.Profile.Args, flag, wantModel)
 			}
 		})
 	}
