@@ -157,10 +157,8 @@ func setupProxy(stdout io.Writer, proxy string) error {
 }
 
 func saveSetupProxy(proxy string) (fetch.NetworkSettings, error) {
-	cur, err := fetch.LoadNetworkSettings()
-	if err != nil {
-		return fetch.NetworkSettings{}, err
-	}
-	cur.Mode, cur.Proxy = fetch.NetworkModeCustom, strings.TrimSpace(proxy)
-	return fetch.SaveNetworkSettings(cur)
+	return fetch.UpdateNetworkSettings(context.Background(), func(cur fetch.NetworkSettings) (fetch.NetworkSettings, error) {
+		cur.Mode, cur.Proxy = fetch.NetworkModeCustom, proxy
+		return fetch.NormalizeNetworkSettings(cur)
+	})
 }

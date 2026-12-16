@@ -46,7 +46,7 @@ func TestSetupProxyPersistsExplicitURL(t *testing.T) {
 	setupTestHome(t)
 	path, _ := fetch.ConfigPath()
 	os.MkdirAll(filepath.Dir(path), 0700)
-	before := []byte(`{"gateway":{"listen":"127.0.0.1:0"},"profiles":[{"name":"keep"}],"custom":1234567890123456789}`)
+	before := []byte(`{"gateway":{"listen":"127.0.0.1:0"},"profiles":[{"name":"keep"}],"custom":1234567890123456789,"network":{"terminals":true,"noProxy":["local.test"]}}`)
 	os.WriteFile(path, before, 0600)
 	var out bytes.Buffer
 	if err := setupProxy(&out, "http://user:secret@proxy.example:8080"); err != nil {
@@ -66,7 +66,7 @@ func TestSetupProxyPersistsExplicitURL(t *testing.T) {
 		t.Fatalf("unrelated config changed: %s", after)
 	}
 	cur, _ := fetch.LoadNetworkSettings()
-	if cur.Mode != fetch.NetworkModeCustom || cur.Proxy != "http://user:secret@proxy.example:8080" {
+	if cur.Mode != fetch.NetworkModeCustom || cur.Proxy != "http://user:secret@proxy.example:8080" || !cur.Terminals || len(cur.NoProxy) != 1 || cur.NoProxy[0] != "local.test" {
 		t.Fatalf("saved settings: %+v", cur)
 	}
 	if strings.Contains(out.String(), "secret") {
