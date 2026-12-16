@@ -32,6 +32,7 @@ const (
 // does not stop the send; the threads then get no mark and the previous
 // review point stays. Nothing is recorded until delivery is confirmed.
 func (s *Service) fixPoint(ctx context.Context, repo string, notes []Note) *sentFix {
+	at := s.Notes.now().UTC() // a viewed mark may advance the point while git runs
 	marks, marksErr := s.Notes.Viewed(repo)
 	var sent, point string
 	var err, overErr error
@@ -46,7 +47,7 @@ func (s *Service) fixPoint(ctx context.Context, repo string, notes []Note) *sent
 	}
 	if err != nil {
 		log.Printf("review: send snapshot of %s: %v", repo, err)
-		return nil
+		return &sentFix{} // clear the previous fix's lines; only an ask keeps them
 	}
 	if overErr != nil {
 		log.Printf("review: review point of %s: %v", repo, overErr)
@@ -54,7 +55,7 @@ func (s *Service) fixPoint(ctx context.Context, repo string, notes []Note) *sent
 	}
 	fix := &sentFix{base: sent, lines: map[string]*Lines{}}
 	if point != "" {
-		fix.point = SincePoint{Commit: point, At: s.Notes.now().UTC(), Why: SinceFix}
+		fix.point = SincePoint{Commit: point, At: at, Why: SinceFix}
 	}
 	files := map[string][]string{}
 	for _, n := range notes {

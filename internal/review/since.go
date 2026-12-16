@@ -117,20 +117,37 @@ func (c Compare) diffEnv(ctx context.Context) ([]string, error) {
 	return append(cache.env, "GIT_INDEX_FILE="+cache.idx), nil
 }
 
-// markReviewed records the working tree as repo's review point. A file
-// marked 已看 keeps the content it had then (its blob, stored by the point
-// taken when it was marked) even if it changed since: the user has not seen
-// the newer one.
-func (s *Service) markReviewed(ctx context.Context, repo, why string) error {
+// A repeated mark must not move the review point past unrelated changes.
+// Snapshot outside the notes lock, then save the mark and point together.
+func (s *Service) markViewed(ctx context.Context, repo, path, blob string) error {
 	marks, err := s.Notes.Viewed(repo)
 	if err != nil {
 		return err
 	}
-	commit, err := snapshotCommit(ctx, repo, marks)
-	if err != nil {
-		return err
+	previous := marks[path]
+	if previous == blob {
+		if p, err := s.Notes.Since(repo); err != nil || p != nil && hasCommit(ctx, repo, p.Commit) {
+			return err
+		}
 	}
-	return s.Notes.SetSince(repo, SincePoint{Commit: commit, At: s.Notes.now().UTC(), Why: why})
+	marks[path] = blob
+	point := SincePoint{At: s.Notes.now().UTC(), Why: SinceViewed}
+	point.Commit, err = snapshotCommit(ctx, repo, marks)
+	if err != nil {
+		log.Printf("review: review point of %s: %v", repo, err)
+		point.Commit = "" // store the mark but keep the previous point
+	}
+	return s.Notes.update(repo, func(f *notesFile) error {
+		if current := f.Viewed[path]; current != previous {
+			if current == blob {
+				return errUnchanged
+			}
+			return invalid("文件的已看状态已变化，请刷新后重试")
+		}
+		f.setViewed(path, blob)
+		f.advance(point)
+		return nil
+	})
 }
 
 // resolve is Resolve plus the comparisons that need the service's state.

@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -247,15 +249,9 @@ func sameNotesFile(a, b os.FileInfo) bool {
 
 func cloneNote(src Note) Note {
 	dst := src
-	if src.Anchor.Before != nil {
-		dst.Anchor.Before = append([]string(nil), src.Anchor.Before...)
-	}
-	if src.Anchor.After != nil {
-		dst.Anchor.After = append([]string(nil), src.Anchor.After...)
-	}
-	if src.Messages != nil {
-		dst.Messages = append([]Message(nil), src.Messages...)
-	}
+	dst.Anchor.Before = slices.Clone(src.Anchor.Before)
+	dst.Anchor.After = slices.Clone(src.Anchor.After)
+	dst.Messages = slices.Clone(src.Messages)
 	if src.SentAt != nil {
 		v := *src.SentAt
 		dst.SentAt = &v
@@ -326,6 +322,20 @@ func (n *Notes) readView(key string) (notesFile, error) {
 		delete(n.cache, key)
 		_, err = notesKind.Reject(path, doc, err)
 		return notesFile{}, err
+	}
+	// Never edit a misplaced document or route a reply to an ambiguous
+	// thread. Keep the file intact for recovery.
+	if RepoKey(f.Repo) != key {
+		return notesFile{}, invalid("评论文件与仓库路径不匹配")
+	}
+	seen := make(map[string]bool, len(f.Notes))
+	for i, note := range f.Notes {
+		if note.Repo != f.Repo || !ValidNoteID(note.ID) || !strings.HasPrefix(note.ID, key) ||
+			seen[note.ID] || len(note.Messages) == 0 || checkRelPath(note.Path) != nil ||
+			!validLineRange(note.StartLine, note.EndLine) {
+			return notesFile{}, invalid("评论文件中第 %d 条记录无效或重复", i+1)
+		}
+		seen[note.ID] = true
 	}
 	if statErr == nil && info.Mode().IsRegular() && doc.From == notesKind.Current && !doc.ReadOnly && doc.Warning == nil {
 		if after, err := os.Stat(path); err == nil && sameNotesFile(info, after) && notesTextGen.Load() == gen {
@@ -428,7 +438,7 @@ func (n *Notes) byID(id string, fn func(*notesFile, *Note) error) (Note, error) 
 			}
 			if i < len(f.Notes) && f.Notes[i].ID == id { // not deleted
 				if contentOf(f.Notes[i]) == before {
-					f.Notes[i].Updated = out.Updated // a no-op edit is no update (UD-13)
+					return out, nil // a no-op edit is no update (UD-13)
 				}
 				out = f.Notes[i]
 			}
@@ -533,7 +543,7 @@ func (in *NewNote) check() error {
 			return err
 		}
 	}
-	if in.StartLine < 1 || in.EndLine < in.StartLine {
+	if !validLineRange(in.StartLine, in.EndLine) {
 		return invalid("行号不合法")
 	}
 	if strings.TrimSpace(in.Body) == "" || len(in.Body) > maxBody {
@@ -553,12 +563,19 @@ func checkRelPath(p string) error {
 	return nil
 }
 
-func randHex(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
+// Allocate under the store lock so a collision cannot alias another thread.
+func (f *notesFile) newID(random io.Reader) (string, error) {
+	prefix := RepoKey(f.Repo) + "-"
+	var b [4]byte
+	for {
+		if _, err := io.ReadFull(random, b[:]); err != nil {
+			return "", err
+		}
+		id := prefix + hex.EncodeToString(b[:])
+		if !slices.ContainsFunc(f.Notes, func(n Note) bool { return n.ID == id }) {
+			return id, nil
+		}
 	}
-	return hex.EncodeToString(b)
 }
 
 // Create adds a thread whose first message is from author.
@@ -568,7 +585,7 @@ func (n *Notes) Create(repo string, in NewNote, author, cli string) (Note, error
 	}
 	now := n.now().UTC()
 	note := Note{
-		ID: RepoKey(repo) + "-" + randHex(4), Repo: repo, Path: in.Path, Side: in.Side, Ref: in.Ref,
+		Repo: repo, Path: in.Path, Side: in.Side, Ref: in.Ref,
 		StartLine: in.StartLine, EndLine: in.EndLine, Anchor: in.Anchor,
 		Messages: []Message{{Author: author, CLIName: cli, Body: in.Body, At: now}},
 		Created:  now, Updated: now,
@@ -588,6 +605,11 @@ func (n *Notes) Create(repo string, in NewNote, author, cli string) (Note, error
 		if len(f.Notes) >= maxNotes {
 			return invalid("该仓库的评论已达上限 %d 条", maxNotes)
 		}
+		id, err := f.newID(rand.Reader)
+		if err != nil {
+			return err
+		}
+		note.ID = id
 		f.Notes = append(f.Notes, note)
 		return nil
 	})
@@ -645,8 +667,16 @@ type Lines struct {
 	EndLine   int `json:"endLine"`
 }
 
+func validLineRange(start, end int) bool { return start >= 1 && end >= start }
+
 // Update applies a patch. Editing the body clears the sent mark (v1.10).
 func (n *Notes) Update(id string, p Patch) (Note, error) {
+	return n.applyPatch(id, p, nil)
+}
+
+// The service reads the anchor outside the lock. Commit the entire edit
+// together so an invalid body cannot leave a thread on different lines.
+func (n *Notes) applyPatch(id string, p Patch, anchor *Anchor) (Note, error) {
 	return n.byID(id, func(_ *notesFile, note *Note) error {
 		if p.Body != nil {
 			if strings.TrimSpace(*p.Body) == "" || len(*p.Body) > maxBody {
@@ -655,9 +685,15 @@ func (n *Notes) Update(id string, p Patch) (Note, error) {
 			if note.Messages[0].Author != AuthorUser {
 				return invalid("只能编辑自己写的评论")
 			}
-			note.Messages[0].Body = *p.Body
-			note.SentToAgent, note.SentAt = false, nil
-			note.SentBase, note.SentLines = "", nil
+			if note.Messages[0].Body != *p.Body {
+				note.Messages[0].Body = *p.Body
+				note.SentToAgent, note.SentAt = false, nil
+				note.SentBase, note.SentLines, note.FixTo = "", nil, nil
+			}
+		}
+		if anchor != nil {
+			note.StartLine, note.EndLine = p.Reanchor.StartLine, p.Reanchor.EndLine
+			note.Anchor, note.Outdated = *anchor, false
 		}
 		if p.Resolved != nil {
 			note.Status = ""
@@ -681,11 +717,36 @@ type sentFix struct {
 	point SincePoint        // review point, recorded with the confirmed send
 }
 
+// An edit, a different selection or a new user turn needs its own send.
+// Agent replies and automatic line moves can arrive before confirmation.
+type sendVersion struct {
+	first, selected [sha256.Size]byte
+	lastUser        int
+}
+
+func versionForSend(note Note) sendVersion {
+	v := sendVersion{
+		first:    sha256.Sum256([]byte(note.Messages[0].Body)),
+		selected: sha256.Sum256([]byte(note.Anchor.Selected)),
+	}
+	for i := len(note.Messages) - 1; i > 0; i-- {
+		if note.Messages[i].Author == AuthorUser {
+			v.lastUser = i
+			break
+		}
+	}
+	return v
+}
+
 // MarkSent records that the notes went to an Agent; to (nil: unknown)
 // becomes the threads' follow-up target. fix (nil for an ask) records the
 // send's snapshot; an ask keeps a thread's earlier one. Notes sharing a repo
 // file are updated in one locked read-modify-write instead of per-ID fsyncs.
 func (n *Notes) MarkSent(ids []string, to *SentTo, fix *sentFix) error {
+	return n.markSent(ids, to, fix, nil)
+}
+
+func (n *Notes) markSent(ids []string, to *SentTo, fix *sentFix, versions map[string]sendVersion) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -721,6 +782,9 @@ func (n *Notes) MarkSent(ids []string, to *SentTo, fix *sentFix) error {
 					return ErrNoNote
 				}
 				note := &f.Notes[i]
+				if versions != nil && versionForSend(*note) != versions[id] {
+					return invalid("评论已修改，请刷新后核对投递结果")
+				}
 				note.SentToAgent, note.SentAt = true, &now
 				if to != nil {
 					t := *to
@@ -733,6 +797,9 @@ func (n *Notes) MarkSent(ids []string, to *SentTo, fix *sentFix) error {
 						note.FixTo = &t
 					}
 				}
+			}
+			if fix != nil {
+				f.advance(fix.point)
 			}
 			return n.write(key, f)
 		}(); err != nil {
@@ -781,6 +848,7 @@ func (n *Notes) relocate(repo string, content func(ref, path string) ([]string, 
 		return nil, err
 	}
 	type moved struct {
+		from       *Note
 		start, end int
 		outdated   bool
 	}
@@ -799,8 +867,7 @@ func (n *Notes) relocate(repo string, content func(ref, path string) ([]string, 
 			start, end = note.StartLine, note.EndLine
 		}
 		if start != note.StartLine || end != note.EndLine || note.Outdated == found {
-			note.StartLine, note.EndLine, note.Outdated = start, end, !found
-			changes[note.ID] = moved{start: start, end: end, outdated: !found}
+			changes[note.ID] = moved{from: note, start: start, end: end, outdated: !found}
 		}
 	}
 	if len(changes) == 0 {
@@ -812,13 +879,15 @@ func (n *Notes) relocate(repo string, content func(ref, path string) ([]string, 
 		for i := range cur.Notes {
 			note := &cur.Notes[i]
 			m, ok := changes[note.ID]
-			if !ok {
+			// A reanchor or another refresh may have moved this thread
+			// during the file read. Replies and read marks can merge.
+			if !ok || note.StartLine != m.from.StartLine || note.EndLine != m.from.EndLine ||
+				note.Outdated != m.from.Outdated || note.Anchor.Selected != m.from.Anchor.Selected ||
+				!slices.Equal(note.Anchor.Before, m.from.Anchor.Before) || !slices.Equal(note.Anchor.After, m.from.Anchor.After) {
 				continue
 			}
-			if note.StartLine != m.start || note.EndLine != m.end || note.Outdated != m.outdated {
-				note.StartLine, note.EndLine, note.Outdated = m.start, m.end, m.outdated
-				applied = true
-			}
+			note.StartLine, note.EndLine, note.Outdated = m.start, m.end, m.outdated
+			applied = true
 		}
 		out = append(out, cur.Notes...)
 		if !applied {
@@ -834,12 +903,12 @@ func (n *Notes) relocate(repo string, content func(ref, path string) ([]string, 
 // the occurrence whose surrounding 3 lines match best, nearest to the old
 // position on ties. Not found means the note is outdated.
 func Relocate(lines []string, note Note) (int, int, bool) {
-	if note.StartLine < 1 || note.EndLine < note.StartLine {
+	if !validLineRange(note.StartLine, note.EndLine) {
 		return note.StartLine, note.EndLine, false
 	}
 	sel := strings.Split(note.Anchor.Selected, "\n")
 	at := func(i int) bool { // sel matches lines[i:]
-		if i < 0 || i+len(sel) > len(lines) {
+		if i < 0 || i > len(lines)-len(sel) {
 			return false
 		}
 		for k, s := range sel {
@@ -888,16 +957,27 @@ func Relocate(lines []string, note Note) (int, int, bool) {
 // it was viewed at, so a changed file is no longer viewed.
 func (n *Notes) SetViewed(repo, path, blob string) error {
 	return n.update(repo, func(f *notesFile) error {
-		if f.Viewed == nil {
-			f.Viewed = map[string]string{}
-		}
-		if blob == "" {
-			delete(f.Viewed, path)
-		} else {
-			f.Viewed[path] = blob
-		}
+		f.setViewed(path, blob)
 		return nil
 	})
+}
+
+func (f *notesFile) setViewed(path, blob string) {
+	if blob == "" {
+		delete(f.Viewed, path)
+		return
+	}
+	if f.Viewed == nil {
+		f.Viewed = map[string]string{}
+	}
+	f.Viewed[path] = blob
+}
+
+// A delayed snapshot or receipt must not roll back a newer review point.
+func (f *notesFile) advance(p SincePoint) {
+	if p.Commit != "" && (f.Since == nil || p.At.After(f.Since.At)) {
+		f.Since = &p
+	}
 }
 
 // SetSince records repo's review point.
@@ -924,11 +1004,10 @@ func (n *Notes) Since(repo string) (*SincePoint, error) {
 // Reanchor moves a thread onto lines of the current content (RV-08: an
 // outdated thread re-attached by the user); it is no longer outdated.
 func (n *Notes) Reanchor(id string, start, end int, a Anchor) (Note, error) {
-	return n.byID(id, func(_ *notesFile, note *Note) error {
-		note.StartLine, note.EndLine, note.Anchor, note.Outdated = start, end, a, false
-		note.Updated = n.now().UTC()
-		return nil
-	})
+	if !validLineRange(start, end) {
+		return Note{}, invalid("行号不合法")
+	}
+	return n.applyPatch(id, Patch{Reanchor: &Lines{start, end}}, &a)
 }
 
 // Viewed returns the marked paths with their recorded blob ids.

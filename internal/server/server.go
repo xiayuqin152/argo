@@ -44,6 +44,7 @@ import (
 	"loom/internal/ptyd"
 	"loom/internal/quickcommands"
 	"loom/internal/restore"
+	"loom/internal/review"
 	"loom/internal/rgdist"
 	"loom/internal/schedule"
 	"loom/internal/sessions"
@@ -761,6 +762,9 @@ func (s *Server) build() http.Handler {
 	mux.Handle("/", s.static)
 	s.events.Register(mux)
 	for _, x := range s.extras {
+		if rv, ok := x.(*review.Service); ok {
+			rv.CheckSendTarget = s.checkReviewTarget
+		}
 		x.Register(mux)
 		if f, ok := x.(EventFeeder); ok {
 			f.Feed(s.events)
@@ -784,6 +788,33 @@ func (s *Server) build() http.Handler {
 		}
 		leaf.ServeHTTP(w, r)
 	})
+}
+
+// Check the run and pane against the same listing. After a reconnect an
+// old pane can still be listed even though the run now targets another one.
+func (s *Server) checkReviewTarget(ctx context.Context, ws string, to review.SentTo) error {
+	list, _, err := s.agents.list(ctx)
+	if err != nil {
+		return err
+	}
+	var target ptyd.Info
+	if to.Run != "" {
+		target = latestAgentTerminals(list)[to.Run]
+		if AgentRunOf(target) != to.Run || to.Terminal != "" && target.ID != to.Terminal {
+			return review.ErrSendTarget
+		}
+	} else {
+		for _, info := range list {
+			if info.ID == to.Terminal {
+				target = info
+				break
+			}
+		}
+	}
+	if !target.Alive || s.resolveExternalTerminal(target, ws).WS != ws {
+		return review.ErrSendTarget
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

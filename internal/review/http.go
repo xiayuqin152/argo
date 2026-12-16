@@ -241,6 +241,8 @@ func fail(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	extra := map[string]any{}
 	switch {
+	case errors.Is(err, ErrSendTarget):
+		status = http.StatusForbidden
 	case errors.Is(err, workspace.ErrForbidden):
 		status, err = http.StatusForbidden, apierr.Wrap(err, "forbidden", "拒绝访问：路径不在工作区内")
 	case errors.Is(err, workspace.ErrNotFound), errors.Is(err, ErrNoNote):
@@ -502,18 +504,14 @@ func (s *Service) httpSetViewed(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.Notes.SetViewed(top, req.Path, blob); err != nil {
+	if req.Viewed && req.Ref == "" {
+		err = s.markViewed(r.Context(), top, req.Path, blob)
+	} else {
+		err = s.Notes.SetViewed(top, req.Path, blob)
+	}
+	if err != nil {
 		fail(w, err)
 		return
-	}
-	if req.Viewed && req.Ref == "" {
-		// RV-01: the review point's snapshot also stores the viewed content
-		// in the object store, which a later point puts back for a file
-		// changed since. The mark is stored; a failed snapshot keeps the
-		// previous point.
-		if err := s.markReviewed(r.Context(), top, SinceViewed); err != nil {
-			log.Printf("review: review point of %s: %v", top, err)
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"path": req.Path, "viewed": req.Viewed, "blob": blob})
 }
@@ -621,6 +619,7 @@ func (s *Service) httpUpdateNote(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	var anchor *Anchor
 	if l := req.Patch.Reanchor; l != nil {
 		// RV-08: the user picked the lines of the current code this thread
 		// is about; the anchor is taken from the file as it is now.
@@ -634,12 +633,9 @@ func (s *Service) httpUpdateNote(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
-		if n, err = s.Notes.Reanchor(n.ID, l.StartLine, l.EndLine, a); err != nil {
-			fail(w, err)
-			return
-		}
+		anchor = &a
 	}
-	n, err = s.Notes.Update(n.ID, req.Patch)
+	n, err = s.Notes.applyPatch(n.ID, req.Patch, anchor)
 	if err != nil {
 		fail(w, err)
 		return
