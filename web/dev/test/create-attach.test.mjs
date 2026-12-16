@@ -144,3 +144,40 @@ test('creation sends the selected palette to the local daemon and capable remote
     (await created).socket.close();
   }
 });
+
+test('opening images require host support and upload once per draft before the launch', async t => {
+  const { apiFor } = await import('../../js/api.js');
+  const { pageHostID } = await import('../../js/host-client.js');
+  const client = apiFor(pageHostID());
+  const events = [], capabilities = ['agents.await-viewer'];
+  const openingImages = ['a', 'b'].map(text => ({ file: new Blob([text], { type:'image/png' }) }));
+  const body = Object.freeze({ ws: 'ws', cwd: '/repo', awaitViewer: true });
+  let failSecond = true, valid = true;
+  t.mock.method(globalThis, 'fetch', async (path, init) => {
+    if (path === '/api/health') return Response.json({ capabilities });
+    if (path === '/api/paste-image') {
+      const name = await init.body.text();
+      events.push(name);
+      if (name === 'b' && failSecond) return Response.json({ error:'full' }, { status:507 });
+      valid = false; // switched workspaces before the next POST
+      return Response.json({ path: '/uploads/' + name + '.png' });
+    }
+    assert.equal(path, '/api/agents');
+    events.push(JSON.parse(init.body).images);
+    return Response.json({ id: 'agent' });
+  });
+  const dispatch = () => client.createAgent(body, { openingImages, onDispatch() { if (!valid) throw Error('changed'); } });
+  await assert.rejects(dispatch(), /不支持首条消息带图/);
+  assert.deepEqual(events, []);
+  capabilities.push('agents.opening-images');
+  await assert.rejects(dispatch(), /changed/);
+  assert.deepEqual(events, ['a']);
+  valid = true;
+  await assert.rejects(dispatch(), /full/);
+  assert.deepEqual(events, ['a', 'b']);
+  failSecond = false;
+  await assert.rejects(dispatch(), /changed/);
+  valid = true;
+  await dispatch();
+  assert.deepEqual(events, ['a', 'b', 'b', ['/uploads/a.png', '/uploads/b.png']]);
+});

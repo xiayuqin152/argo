@@ -37,9 +37,8 @@ func TestHealthReportsCapabilities(t *testing.T) {
 	if h.API == nil || *h.API != apiproto.Version {
 		t.Fatalf("health api = %v, want %d", h.API, apiproto.Version)
 	}
-	// The Mac app checks these before using the routes (HostSession,
-	// AppUpdateCenter); it is installed separately and may be older or newer.
-	for _, want := range []string{"agents.attention", "agents.replies", "files.transfer", "app.update"} {
+	// Clients check these before using the corresponding features.
+	for _, want := range []string{"agents.attention", "agents.replies", "agents.opening-images", "files.transfer", "app.update"} {
 		if !slices.Contains(h.Capabilities, want) {
 			t.Fatalf("capabilities %v lack %s", h.Capabilities, want)
 		}

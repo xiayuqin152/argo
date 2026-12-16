@@ -94,6 +94,35 @@ try {
   await theme('dark');
   await ev(`document.fonts.ready.then(() => true)`);
   await shot('start-dark');
+  // The page stages a local image before creating the terminal. Count the
+  // upload separately from the eventual POST of the first message.
+  await ev(`(async () => {
+    const canvas = Object.assign(document.createElement('canvas'), {width: 280, height: 186});
+    const g = canvas.getContext('2d');
+    g.fillStyle = '#d5e8e4'; g.fillRect(0, 0, 280, 186);
+    g.fillStyle = '#1b4c49'; g.font = 'bold 23px system-ui'; g.fillText('Startup', 22, 38);
+    for (const [i,w] of [67,76,65,129,134,128,131,144].entries()) {
+      g.fillStyle = i < 3 ? '#458d79' : '#cc723c'; g.fillRect(i*30+22,162-w*.74,20,w*.74);
+    }
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([await new Promise(done => canvas.toBlob(done))], 'chart-'.repeat(30) + 'startup.png', {type:'image/png'}));
+    window.screenshot = el => el.dispatchEvent(new ClipboardEvent('paste', {bubbles:true, cancelable:true, clipboardData:transfer}));
+    window.dropChart = el => el.dispatchEvent(new DragEvent('drop', {bubbles:true, cancelable:true, dataTransfer:transfer}));
+    window.pastes = 0;
+    const fetchBeforePaste = window.fetch;
+    window.fetch = (url, init) => {
+      if (new URL(url, location.href).pathname === '/api/paste-image') pastes++;
+      return fetchBeforePaste(url, init);
+    };
+    ${input}.dispatchEvent(new ClipboardEvent('paste', { bubbles: true }));
+    screenshot(${input}); dropChart(${input});
+  })()`);
+  await until(`document.querySelectorAll('.start-image-preview img').length === 2 && [...document.querySelectorAll('.start-image-preview img')].every(el => el.naturalWidth)`, '粘贴与拖入都能看到缩略图');
+  await ev(`document.querySelector('.start-image-remove').click(); document.querySelector('.start-image-preview').click(); 0`);
+  await until(`document.querySelector('.image-dialog img')?.naturalWidth > 0`, '图片可放大');
+  await ev(`document.querySelector('.image-dialog .dlg-close').click(); 0`);
+  ok(await ev(`!pastes && document.querySelectorAll('.start-image').length === 1 && ${input}.value === ${JSON.stringify(goal)}`), '预览和移除图片保留原文，发送前不上传');
+  await shot('first-image');
   await theme('light');
   await shot('start-light');
   await size(880, 630);
@@ -110,6 +139,7 @@ try {
   ok(await ev(`!sent.length && !${start}.disabled`), '中文输入法确认候选词不发送');
   await ev(`${input}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true })); ${start}?.click(); 0`);
   await until(`sent.length && document.querySelector('.pane.chat-active') != null`, '通过快捷键启动 Codex 并进入聊天');
+  ok(await ev(`pastes === 1 && sent[0].images.length === 1 && sent[0].images[0].endsWith('.png')`), '首条消息同时带上文字和图片，上传一次');
   ok(await ev(`sent.length === 1 && sent[0].cwd === ${JSON.stringify(roots.api)} && sent[0].profile === 'codex' && sent[0].prompt === ${JSON.stringify(goal)}`), '只发送一次，自动使用工作区活动目录');
   await ev(`document.querySelector('.sb-mode[aria-pressed=false]').click()`);
   await until(`!document.querySelector('.pane.chat-active') && __loom.app.terms.size === 1`, '切到现有终端');
@@ -450,12 +480,13 @@ try {
   await until(`document.activeElement?.matches('.start-dialog .start-input')`, '已有会话时显示同一编辑器');
   await page.send('Input.insertText', { text: '列出这周还没有处理的回归问题' });
   await shot('start-over-chat');
+  await ev(`screenshot(document.activeElement); 0`);
   await ev(`document.querySelector('.start-dialog .dlg-close').click(); document.querySelector('.ws-card[data-active=true] .ws-compose').click(); 0`);
   await until(`document.activeElement?.matches('.start-dialog .start-input')`, '返回当前工作区草稿');
-  ok(await ev(`document.activeElement?.value === '列出这周还没有处理的回归问题'`), '关闭再打开会保留草稿');
+  ok(await ev(`document.activeElement?.value === '列出这周还没有处理的回归问题' && document.querySelectorAll('.start-dialog .start-image').length === 1`), '关闭再打开会保留文字和图片草稿');
   await ev(`document.querySelector('.start-dialog .dlg-close').click(); document.querySelector('.ws-card[data-ws-card="${b.id}"] .ws-compose').click(); 0`);
   await until(`__loom.app.wsId === '${b.id}' && document.activeElement === ${input}`, '在另一个工作区新建');
-  ok(await ev(`${input}.value === '' && ${input}.closest('.session-start').querySelector('.start-location').title === ${JSON.stringify(roots.tools)}`), '跨工作区自动定位目录，草稿不串用');
+  ok(await ev(`${input}.value === '' && !${input}.closest('.session-start').querySelector('.start-image') && ${input}.closest('.session-start').querySelector('.start-location').title === ${JSON.stringify(roots.tools)}`), '跨工作区自动定位目录，草稿不串用');
   await ev(`document.querySelector('.ws-card[data-ws-card="${a.id}"] .ws-compose').click(); 0`);
   await until(`__loom.app.wsId === '${a.id}' && document.activeElement?.matches('.start-dialog .start-input')`, '切回上个工作区');
   ok(await ev(`document.activeElement.value === '列出这周还没有处理的回归问题'`), '切回原工作目录保留未发的消息');
@@ -517,7 +548,7 @@ try {
   await until(`${dialog}?.readOnly`, '等待中重开保留只读状态');
   await ev(`document.querySelector('.start-dialog .start-submit').click(); window.finishPost(false); 0`);
   await until(`!document.querySelector('.start-dialog .start-submit').disabled`, '失败后新表单解锁');
-  ok(await ev(`calls === 1 && ${dialog}.value === '列出这周还没有处理的回归问题'`), '慢启动重开不会重复投递，失败后可用原文重试');
+  ok(await ev(`calls === 1 && pastes === 2 && document.querySelector('.start-dialog .start-image') && ${dialog}.value === '列出这周还没有处理的回归问题'`), '慢启动重开不会重复投递，失败后可用原文重试');
   await ev(`document.querySelector('.start-dialog .start-submit').click(); 0`);
   await until(`!!window.finishPost && calls === 2`, '明确重试');
   await ev(`document.querySelector('.start-dialog .dlg-close').click(); 0`);
@@ -530,7 +561,9 @@ try {
   ok(await ev(`__loom.app.wsId === '${b.id}' && ${input}.value === '另一个工作区的草稿' && document.activeElement === ${input}`), '迟到的回执不抢走其他工作区的输入焦点');
   await pick(a.id);
   await until(`__loom.app.wsId === '${a.id}' && ${dialog} && !${dialog}.readOnly`, '返回提交成功的会话');
-  ok(await ev(`!${dialog}.value && calls === 2`), '跨工作区成功回执清空已消费的草稿');
+  ok(await ev(`!${dialog}.value && !document.querySelector('.start-dialog .start-image') && calls === 2 && pastes === 2 && sent[1].images.length === 1`), '重试复用上传，跨工作区成功回执清空已消费的图文草稿');
+  await ev(`screenshot(${dialog}); 0`);
+  ok(await ev(`!document.querySelector('.start-dialog .start-submit').disabled && !${dialog}.value`), '纯图片也可以开始会话');
   await ev(`document.querySelector('.start-dialog .dlg-close').click();
     __loom.bus.emit('unauthorized'); __loom.bus.emit('unauthorized'); 0`);
   ok(await ev(`(() => {

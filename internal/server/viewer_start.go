@@ -36,13 +36,15 @@ func (c *cliReadyClock) started(at time.Time) {
 
 func openingPromptID(run string) string { return "opening-" + run }
 
+func (it queueItem) hasContent() bool { return it.Text != "" || len(it.Images) > 0 }
+
 // beginStart holds the queue and saves any opening prompt before ptyd publishes the terminal.
 func (q *runQueue) beginStart(run string, opening queueItem) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	// Pending worktree launches keep their run ID when a failed launch is retried.
 	id := openingPromptID(run)
-	if opening.Text != "" && indexOf(q.doc.Items, id) < 0 && !slices.Contains(q.doc.Sent, id) {
+	if opening.hasContent() && indexOf(q.doc.Items, id) < 0 && !slices.Contains(q.doc.Sent, id) {
 		opening.ID, opening.Created = id, time.Now().UTC()
 		if err := q.appendItem(run, opening); err != nil {
 			return err

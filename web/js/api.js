@@ -413,10 +413,22 @@ export function createApi(hostClient) {
       && !hostDirectory().get(hostClient.hostID)?.capabilities.includes('terminal.display'))) return body;
     return { ...body, display: terminalPalette };
   };
+  const pasteImage = (blob, options) => req('POST', '/api/paste-image', blob, options);
   const launchRequest = async (path, body, options) => {
-    if (body?.awaitViewer) {
-      const health = await req('GET', '/api/health', undefined, { quiet: true });
-      if (!health?.capabilities?.includes('agents.await-viewer')) throw new ApiError(409, '此服务不支持等待终端页面就绪，未发起启动或结束旧CLI；请升级配套Argo后重试。', null);
+    const images = options?.openingImages;
+    if (body?.awaitViewer || images?.length) {
+      const { capabilities } = await req('GET', '/api/health', undefined, { quiet: true });
+      if (body?.awaitViewer && !capabilities?.includes('agents.await-viewer')) throw new ApiError(409, '此服务不支持等待终端页面就绪，未发起启动或结束旧CLI；请升级配套Argo后重试。', null);
+      if (images?.length) {
+        if (!capabilities?.includes('agents.opening-images')) throw new ApiError(409, '当前主机不支持首条消息带图。请更新主机端 Argo，或移除图片后启动。', null);
+        for (const image of images) {
+          if (image.path) continue;
+          const uploaded = await pasteImage(image.file, options);
+          if (!uploaded?.path) throw Error('上传没有返回图片路径');
+          image.path = uploaded.path;
+        }
+        body = { ...body, images: images.map(img => img.path) };
+      }
     }
     return req('POST', path, body, options);
   };
@@ -753,7 +765,7 @@ export function createApi(hostClient) {
   terminalSeen: (id, waitingIDs) => req('POST', `/api/terminals/${enc(id)}/seen`, { waitingIDs }, { quiet: true }),
   trustNotice: (run) => req('GET', `/api/agents/${enc(run)}/trust-notice`),
   trustNoticeSeen: (run) => req('POST', `/api/agents/${enc(run)}/trust-notice/seen`, undefined, { quiet: true }),
-  pasteImage: (blob, { signal = null } = {}) => req('POST', '/api/paste-image', blob, { signal }),
+  pasteImage,
   upload: (form, { signal = null } = {}) => req('POST', '/api/upload', form, { signal }),
   redact: (text) => req('POST', '/api/redact', { text }),
   createTask: (ws, body) => req('POST', `/api/workspaces/${enc(ws)}/tasks`, body),

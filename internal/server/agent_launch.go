@@ -157,13 +157,18 @@ type agentRequest struct {
 	// workspace-shell, workspace, readonly); empty or full keeps the
 	// ordinary full-permission default. A pending launch keeps it too.
 	Autonomy string `json:"autonomy,omitempty"`
-	// Prompt is an optional opening message queued before the new terminal
-	// is visible and delivered once the CLI is ready (v1.29 launch presets).
-	Prompt string `json:"prompt,omitempty"`
+	// Prompt and Images form one optional opening message, queued before
+	// the terminal is visible and delivered once the CLI is ready.
+	Prompt string   `json:"prompt,omitempty"`
+	Images []string `json:"images,omitempty"`
 	// Budget sets the run's soft guardrail at launch (BG budget). Zero or an
 	// absent budget starts with no guardrail; the card menu can add one
 	// later.
 	Budget *budgetRequest `json:"budget,omitempty"`
+}
+
+func (r agentRequest) openingMessage() queueItem {
+	return queueItem{Text: r.Prompt, Images: r.Images, Submit: true, Source: "quick-command"}
 }
 
 func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
@@ -225,14 +230,18 @@ func (s *Server) launchAutonomy(p model.Profile, cwd, level string) (string, err
 
 // resolveAgent checks and resolves everything a launch needs except the
 // worktree initialisation: a launch that waits for it fails now, not minutes
-// later. req.CWD and req.Prompt are replaced by their checked forms.
+// later. The working directory and opening message are checked again on retry.
 func (s *Server) resolveAgent(req *agentRequest) (model.Profile, string, error) {
-	if req.Prompt != "" {
-		cleaned, err := checkQueueText(req.Prompt)
+	if req.openingMessage().hasContent() {
+		images, err := checkQueueImages(req.Images)
 		if err != nil {
 			return model.Profile{}, "", err
 		}
-		req.Prompt = cleaned
+		prompt, err := checkQueueTextFor(req.Prompt, len(images) > 0)
+		if err != nil {
+			return model.Profile{}, "", err
+		}
+		req.Prompt, req.Images = prompt, images
 	}
 	if err := checkContext(req.Context); err != nil {
 		return model.Profile{}, "", err
@@ -309,8 +318,7 @@ func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.P
 	if err := create(m); err != nil {
 		return ptyd.Info{}, err
 	}
-	opening := queueItem{Text: req.Prompt, Submit: true, Source: "quick-command"}
-	return s.launchAgent(m, cli, req.WS, req.CWD, req.Context, req.Cols, req.Rows, opening, awaitViewer, req.Display)
+	return s.launchAgent(m, cli, req.WS, req.CWD, req.Context, req.Cols, req.Rows, req.openingMessage(), awaitViewer, req.Display)
 }
 
 // profileExecutable resolves the file to start for a profile. An alias or
@@ -336,7 +344,8 @@ func (s *Server) LaunchAgent(m model.Manifest, cli, ws, cwd, context string, col
 
 func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, opening queueItem, viewer bool, display *ptyd.Display) (info ptyd.Info, err error) {
 	awaitViewer := viewer && m.Profile.Engine == "codex"
-	if opening.Text != "" || awaitViewer {
+	hasOpening := opening.hasContent()
+	if hasOpening || awaitViewer {
 		q, queueErr := s.queue.get(m.ID)
 		if queueErr != nil {
 			return ptyd.Info{}, queueErr
@@ -351,7 +360,7 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 				q.finishStart(false)
 				return
 			}
-			s.watchQueueStart(info.ID, m, q, opening.Text != "")
+			s.watchQueueStart(info.ID, m, q, hasOpening)
 		}()
 	}
 	p := m.Profile

@@ -59,6 +59,102 @@ func TestCreateAgentPersistsOpeningPromptBeforeTerminal(t *testing.T) {
 	}
 }
 
+func TestCreateAgentOpeningImages(t *testing.T) {
+	const first, second = "/tmp/one.png", "/tmp/two shots.png"
+	for _, tc := range []struct {
+		name   string
+		prompt string
+		images []string
+		want   []string
+	}{
+		{"image-only", "", []string{first}, []string{ps + first + " " + pe, "\r"}},
+		{"blank caption", " \t", []string{first}, []string{ps + first + " " + pe, "\r"}},
+		{"mixed", "\x1b[201~看看\r\n这两张", []string{first, second}, []string{ps + first + " " + pe, ps + second + " " + pe, ps + "看看\n这两张" + pe, "\r"}},
+		{"no-opening", "", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m, terms, writes := queueScopeFixture(t)
+			s.ctx, s.Exe = t.Context(), "/bin/false"
+			// Stop after the opening is persisted, before creating a real PTY.
+			var run string
+			stop := errors.New("fixture stopped before terminal creation")
+			s.AgentEnv = func(m model.Manifest) ([]string, error) {
+				run = m.ID
+				return nil, stop
+			}
+			req := agentRequest{WS: m.WorkspaceID, CWD: m.CWD, Profile: m.Profile.Name, Prompt: tc.prompt, Images: tc.images}
+			w := boundaryRequest(http.HandlerFunc(s.createAgent), http.MethodPost, "/api/agents", req, "")
+			if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), stop.Error()) || run == "" {
+				t.Fatalf("unexpected launch: %d %s", w.Code, w.Body)
+			}
+			if tc.want == nil {
+				if s.queue.hasLiveOrDiskQueue(run) {
+					t.Fatal("empty launch created a queue")
+				}
+				return
+			}
+			saved := loadSavedQueue(t, run)
+			if !saved.starting || len(saved.doc.Items) != 1 {
+				t.Fatalf("opening after restart: %+v", saved.doc)
+			}
+			it := saved.doc.Items[0]
+			if it.ID != openingPromptID(run) || !it.Submit || it.Source != "quick-command" || !slices.Equal(it.Images, tc.images) {
+				t.Fatalf("opening item: %+v", it)
+			}
+
+			reloadQueueHub(t, s)
+			terms[run] = ptyd.Info{ID: "new-terminal", Alive: true, AwaitingViewer: true}
+			if n, err := s.queue.deliverReady(run, terms); err != nil || n != 0 || len(writes) != 0 {
+				t.Fatalf("delivered before viewer: %d, %v", n, err)
+			}
+			terms[run] = ptyd.Info{ID: "new-terminal", Alive: true, CLIStartedAt: time.Now()}
+			if n, err := s.queue.deliverReady(run, terms); err != nil || n != 1 {
+				t.Fatalf("first delivery: %d, %v", n, err)
+			}
+			var got []string
+			for len(writes) > 0 {
+				got = append(got, <-writes)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("PTY writes %q, want %q", got, tc.want)
+			}
+			// A retry after a persisted receipt must not recreate the opening.
+			sent := loadSavedQueue(t, run)
+			if err := sent.beginStart(run, it); err != nil || len(sent.doc.Items) != 0 || !slices.Equal(sent.doc.Sent, []string{it.ID}) {
+				t.Fatalf("opening after retry: %+v (%v)", sent.doc, err)
+			}
+		})
+	}
+}
+
+func TestCreateAgentRejectsInvalidOpening(t *testing.T) {
+	s, m, _ := openingQueueFixture(t)
+	s.launches = newLaunchHub(s)
+	wt := failedLaunchWorktree(t, m.CWD)
+	for _, tc := range []struct {
+		name   string
+		prompt string
+		images []string
+	}{
+		{"empty path", "", []string{" "}},
+		{"paste escape", "caption", []string{"/tmp/one.png", "/tmp/" + pasteEnd + ".png"}},
+		{"too long", "", []string{strings.Repeat("a", queueMaxImagePath+1)}},
+		{"too many", "", slices.Repeat([]string{"/tmp/one.png"}, uploadMaxFiles+1)},
+		{"oversize caption", strings.Repeat("x", queueMaxText+1), []string{"/tmp/one.png"}},
+		{"blank without images", " \t", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := boundaryRequest(http.HandlerFunc(s.createAgent), http.MethodPost, "/api/agents", map[string]any{
+				"ws": m.WorkspaceID, "cwd": wt, "profile": m.Profile.Name, "afterSetup": true,
+				"prompt": tc.prompt, "images": tc.images,
+			}, "")
+			if w.Code != http.StatusBadRequest || len(s.launches.recs) != 0 {
+				t.Fatalf("invalid launch: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
 func TestCreateAgentStopsWhenOpeningPromptCannotBeSaved(t *testing.T) {
 	s, action, _, previous, p := savedLaunchFixture(t, "codex")
 	s.Exe = "/bin/false"

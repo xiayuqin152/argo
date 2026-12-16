@@ -5,12 +5,15 @@ import { groupProfiles, lastCLI, levelBlocked, profileTitle } from './clis.js';
 import { AUTONOMY, levelOf } from './autonomy.js';
 import { cachedProfiles, refreshProfiles } from './profiles-cache.js';
 import { bindImeGuard, createImeGuard } from './ime.js';
+import { PASTE_IMAGE_TYPES, PASTE_IMAGE_MAX } from './clip-model.js';
+import { cleanText } from './delivery-model.js';
+import { viewImage } from './images.js';
 
 const drafts = new Map();
 
 export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, done, configure }) {
   const key = JSON.stringify([hostID, wsID, ctx, cwd]);
-  const draft = drafts.get(key) || {};
+  const draft = drafts.get(key) || { images: [] };
   const text = h('textarea.start-input', { rows: 3, placeholder: '描述任务、提问，或粘贴一段报错…', 'aria-label': '新会话内容', spellcheck: 'false' });
   text.value = draft.text || '';
   const cli = h('select.start-cli', { 'aria-label': '启动 CLI' });
@@ -21,22 +24,27 @@ export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, do
     icon('send'));
   const error = h('div.start-warning', { role: 'status' });
   const setup = h('button.start-setup', { type: 'button', onclick: configure }, '配置 CLI…');
-  const box = h('div.start-box', { dataset: { draft: 'off' } }, text,
-    h('div.start-bar', cli, level, h('span.start-key', `${modKey}Enter`), send), error, setup);
+  const strip = h('div.start-images', { 'aria-label': '首条消息的图片' });
+  const picker = h('input', { type: 'file', hidden: true, multiple: true, accept: PASTE_IMAGE_TYPES.join(',') });
+  const add = h('button.start-image-add', { type: 'button', title: '添加图片，也可以直接粘贴或拖入', 'aria-label': '添加图片',
+    onclick: () => picker.click() }, icon('image'));
+  const box = h('div.start-box', { dataset: { draft: 'off' } }, picker, strip, text,
+    h('div.start-bar', add, cli, level, h('span.start-key', `${modKey}Enter`), send), error, setup);
   const ime = createImeGuard();
   bindImeGuard(text, ime);
   let profiles = cachedProfiles(hostID);
-  let failed = '';
+  let failed = '', warning = '';
   const profile = () => profiles?.find((p) => p.name === cli.value && !p.hidden && p.available);
   function sync() {
     const p = profile();
     const reason = !p ? failed || (profiles ? '当前 CLI 不可用' : '') : levelBlocked(p, level.value);
-    error.textContent = reason;
+    error.textContent = warning || reason;
     setup.hidden = !!p || !profiles && !failed;
     cli.title = p ? profileTitle(p) : cli.value;
     level.title = levelOf(level.value).hint;
-    text.readOnly = cli.disabled = level.disabled = !!draft.pending;
-    send.disabled = !p || !!reason || !!draft.pending || !text.value.trim();
+    text.readOnly = cli.disabled = level.disabled = add.disabled = !!draft.pending;
+    strip.inert = !!draft.pending;
+    send.disabled = !p || !!reason || !!draft.pending || (!text.value.trim() && !draft.images.length);
     send.setAttribute('aria-busy', String(!!draft.pending));
   }
   function fill() {
@@ -49,13 +57,68 @@ export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, do
     sync();
   }
   function remember() {
-    if (text.value || cli.value !== initialCLI || level.value !== 'full') drafts.set(key, draft);
+    if (text.value || draft.images.length || cli.value !== initialCLI || level.value !== 'full') drafts.set(key, draft);
     else drafts.delete(key);
     draft.text = text.value;
     draft.cli = cli.value;
     draft.level = level.value;
     sync();
   }
+  // Keep local files with this directory's draft. Upload only after submit,
+  // once the target host has confirmed it can launch with images.
+  function paintImages() {
+    strip.replaceChildren(...draft.images.map(({ file, url }, i) => {
+      const name = file.name || `图片 ${i + 1}`;
+      return h('div.start-image',
+        h('button.start-image-preview', { type: 'button', title: name, 'aria-label': `预览 ${name}`,
+          onclick: () => viewImage({ hostID }, { images: draft.images.map(img => ({ url: img.url, name: img.file.name })), index: i }) },
+          h('img', { src: url, alt: name, draggable: 'false' })),
+        h('button.start-image-remove', { type: 'button', title: '移除图片', 'aria-label': `移除 ${name}`, onclick: () => {
+          URL.revokeObjectURL(url);
+          draft.images.splice(i, 1);
+          warning = '';
+          paintImages();
+          remember();
+          text.focus();
+        } }, icon('x')));
+    }));
+  }
+  function attach(files, plain = '') {
+    if (!files.length || draft.pending) return;
+    if (plain) text.setRangeText(cleanText(plain), text.selectionStart, text.selectionEnd, 'end');
+    if (files.some(f => !PASTE_IMAGE_TYPES.includes(f.type))) warning = '请添加 PNG、JPEG、GIF 或 WebP 图片';
+    else if (files.some(f => f.size > 10 << 20)) warning = '每张图片最大 10 MiB，请先缩小';
+    else if (draft.images.length + files.length > PASTE_IMAGE_MAX) warning = `一条消息最多添加 ${PASTE_IMAGE_MAX} 张图片`;
+    else {
+      warning = '';
+      for (const file of files) draft.images.push({ file, url: URL.createObjectURL(file) });
+      paintImages();
+      strip.scrollLeft = strip.scrollWidth;
+    }
+    remember();
+    text.focus();
+  }
+  picker.addEventListener('change', () => { attach([...picker.files]); picker.value = ''; });
+  text.addEventListener('paste', e => {
+    const files = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/'));
+    if (!files.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    attach(files, e.clipboardData.getData('text/plain'));
+  });
+  box.addEventListener('dragover', e => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    box.classList.add('drop-target');
+  });
+  box.addEventListener('dragleave', e => { if (!box.contains(e.relatedTarget)) box.classList.remove('drop-target'); });
+  box.addEventListener('drop', e => {
+    if (!e.dataTransfer.files.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    box.classList.remove('drop-target');
+    attach([...e.dataTransfer.files]);
+  });
   text.addEventListener('input', remember);
   cli.addEventListener('change', remember);
   level.addEventListener('change', remember);
@@ -70,7 +133,7 @@ export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, do
   function observe() {
     draft.pending.then((started) => {
       if (!box.isConnected) return;
-      if (started) text.value = '';
+      if (started) { text.value = ''; paintImages(); }
       fill();
       if (started && valid()) done();
     });
@@ -78,10 +141,13 @@ export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, do
   function submit() {
     if (ime.composing || send.disabled || !valid()) return;
     remember();
-    draft.pending = launch(cli.value, level.value, text.value).then((started) => {
+    warning = '';
+    draft.pending = launch(cli.value, level.value, text.value, draft.images).then((started) => {
       if (started) {
         drafts.delete(key);
         draft.text = '';
+        for (const { url } of draft.images) URL.revokeObjectURL(url);
+        draft.images.length = 0;
       }
       draft.pending = null;
       return started;
@@ -89,6 +155,7 @@ export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, do
     sync();
     observe();
   }
+  paintImages();
   fill();
   const initialCLI = cli.value;
   if (draft.pending) observe();

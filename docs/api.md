@@ -685,8 +685,13 @@ Kimi, Crush, Goose, Aider, Droid, Kiro CLI, Antigravity), plus wrappers,
 login-shell aliases and commands learned from real use.
 
 - `GET  /api/agents/profiles` → `[{name, engine, command, available}]`
-- `POST /api/agents` `{ws, cwd, profile, leader?, display?}` → terminal with `agent: {run}`.
+- `POST /api/agents` `{ws, cwd, profile, leader?, display?, prompt?, images?}` → terminal with `agent: {run}`.
   The optional `display` follows the terminal creation schema above.
+  Hosts advertising `agents.opening-images` accept `images` as an array of
+  host paths returned by `POST /api/paste-image`. The images and optional
+  prompt form one opening message. A launch waiting for worktree setup
+  retains the same message through retries. Check the host capability
+  before uploading or launching with images.
   The CLI gets observer hooks (providers.LaunchArgs). The lead/team prompt is
   injected only when `leader` is true (the ＋ menu's 「团队 Leader」 toggle,
   this launch only); omitted is an ordinary agent. The chosen mode is stored

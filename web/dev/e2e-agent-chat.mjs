@@ -227,13 +227,39 @@ async function followLatest(pane) {
  }), 'tool result test follows the latest page');
 }
 async function pasteImage(pane) {
- await pane.locator('.chat-input').evaluate((el) => {
+ await pane.locator('.chat-input, .start-input').evaluate((el) => {
   const dt = new DataTransfer();
   const data = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/2ioAAAAASUVORK5CYII='), (c) => c.charCodeAt(0));
   dt.items.add(new File([data], 'sample.png', { type: 'image/png' }));
   const e = new Event('paste', { bubbles: true, cancelable: true }); Object.defineProperty(e, 'clipboardData', { value: dt }); el.dispatchEvent(e);
  });
- await until(() => pane.locator('.chat-attachment').count().then((n) => n > 0), 'pasted image chip');
+ await until(() => pane.locator('.chat-attachment, .start-image').count().then((n) => n > 0), 'pasted image chip');
+}
+async function checkOpeningImages(page, ws) {
+ await page.locator('.sb-mode[data-mode=session]').click();
+ for (const [driver, profile, text] of [['codex', 'FakeCodex', '图里哪一步耗时最长？'], ['claude', 'FakeClaude', '']]) {
+  const log = path.join(env.HOME, driver + '-managed-input');
+  const before = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').length : 0;
+  await page.locator('.ws-card[data-active=true] .ws-compose').click();
+  const box = page.locator('.start-box:visible').last();
+  await box.locator('.start-cli').selectOption(profile);
+  if (text) await box.locator('.start-input').fill(text);
+  await pasteImage(box);
+  const posted = page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/agents');
+  await box.locator('.start-submit').click();
+  const response = await posted;
+  ok(response.ok(), driver + ' launch accepted ' + response.status());
+  const req = response.request().postDataJSON();
+  const created = await response.json();
+  ok(req.images?.length === 1 && (req.prompt || '') === text && req.cwd === root && req.ws === ws.id, driver + ' opening message uses the current workspace');
+  const host = page.locator(`.pane[data-term="${created.id}"]`);
+  const logged = () => fs.readFileSync(log, 'utf8').slice(before).trim().split('\n').map(line => JSON.parse(line));
+  const own = host.locator('.chat-message[data-role=user]:has(.chat-message-images img)').last();
+  await until(() => own.locator('img').first().evaluate(img => img.complete && img.naturalWidth > 0), driver + ' native chat echoes the opening image');
+  ok(await own.evaluate(node => Math.abs(node.getBoundingClientRect().right - node.closest('.chat-list').getBoundingClientRect().right) < 1), driver + ' actual image is on the right');
+  assert.deepEqual(logged(), [{ images: req.images, text }]);
+  ok(true, driver + ' CLI received one complete opening, including the picture');
+ }
 }
 async function dropFile(pane) {
  await pane.locator('.chat-composer').evaluate((el) => {
@@ -1108,6 +1134,9 @@ try {
  }
  await page.evaluate((id) => __loom.focusHost(id), remoteID);
  await page.screenshot({ path: path.join(shots, `${engine}-remote.png`) });
+ await page.evaluate(id => __loom.focusHost(id), localHostID);
+ await page.evaluate(id => __loom.switchWorkspace(id), ws.id);
+ await checkOpeningImages(page, ws);
  }
  ok(errors.length === 0, `no page errors: ${errors.join('; ')}`);
  fs.writeFileSync(`${shots}/${engine}-result.json`, JSON.stringify({ engine, base, checks, errors, diagnostics, contrasts, queuedWrites }, null, 2));

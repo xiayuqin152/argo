@@ -1,14 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
@@ -168,9 +171,9 @@ func TestPendingLaunchFailedWritePreventsClaimAndRetry(t *testing.T) {
 	launchPersistenceRequest(t, mux, http.MethodPost, "/api/launches/"+rec.ID+"/retry", http.StatusAccepted)
 }
 
-func TestPendingLaunchRetryPersistsBeforeRestartingSetup(t *testing.T) {
-	_, rec, dir, mux := launchPersistenceFixture(t, launchBlocked)
-	wt, err := filepath.EvalSymlinks(rec.Request.CWD)
+func failedLaunchWorktree(t *testing.T, cwd string) string {
+	t.Helper()
+	wt, err := filepath.EvalSymlinks(cwd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +196,12 @@ func TestPendingLaunchRetryPersistsBeforeRestartingSetup(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, setup, string(data))
+	return wt
+}
 
+func TestPendingLaunchRetryPersistsBeforeRestartingSetup(t *testing.T) {
+	_, rec, dir, mux := launchPersistenceFixture(t, launchBlocked)
+	wt := failedLaunchWorktree(t, rec.Request.CWD)
 	restore := readOnlyLaunchDir(t, dir)
 	path := "/api/launches/" + rec.ID + "/retry"
 	launchPersistenceRequest(t, mux, http.MethodPost, path, http.StatusInternalServerError)
@@ -208,6 +216,66 @@ func TestPendingLaunchRetryPersistsBeforeRestartingSetup(t *testing.T) {
 	}
 	if disk, err := readPending(t, rec.ID); err != nil || disk.State != launchWaiting {
 		t.Fatalf("record after retry: %+v, %v", disk, err)
+	}
+}
+
+func TestPendingLaunchOpeningImagesSurviveRetry(t *testing.T) {
+	s, m, _ := openingQueueFixture(t)
+	s.ctx, s.Exe = t.Context(), "/bin/false"
+	t.Cleanup(s.bg.Wait)
+	s.launches = newLaunchHub(s)
+	mux := http.NewServeMux()
+	s.registerAgentRoutes(mux)
+	wt := failedLaunchWorktree(t, m.CWD)
+
+	up := httptest.NewRecorder()
+	s.pasteImage(up, httptest.NewRequest(http.MethodPost, "/api/paste-image", bytes.NewReader(testPNG)))
+	var image uploaded
+	if err := json.Unmarshal(up.Body.Bytes(), &image); err != nil || up.Code != http.StatusOK || image.Path == "" {
+		t.Fatalf("paste image: %d %s (%v)", up.Code, up.Body, err)
+	}
+	images := []string{image.Path}
+	w := boundaryRequest(mux, http.MethodPost, "/api/agents", map[string]any{
+		"ws": m.WorkspaceID, "cwd": wt, "profile": m.Profile.Name, "afterSetup": true,
+		"prompt": "\x1b[31mcaption", "images": images,
+	}, "")
+	var out struct{ Pending string }
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusAccepted || out.Pending == "" {
+		t.Fatalf("pending launch: %d %s (%v)", w.Code, w.Body, err)
+	}
+	id := out.Pending
+	rec, err := readPending(t, id)
+	if err != nil || rec.Version != pendingImagesVersion || rec.State != launchBlocked || rec.Request.Prompt != "caption" || !slices.Equal(rec.Request.Images, images) || s.queue.hasLiveOrDiskQueue(id) {
+		t.Fatalf("pending record before setup retry: %+v (%v)", rec, err)
+	}
+	root, err := uploadRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanUploads(root, time.Now().Add(uploadKeep+time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(image.Path); err != nil {
+		t.Fatalf("pending upload swept before startup: %v", err)
+	}
+
+	// The first retry completes setup. Both launches fail after saving the
+	// opening, so the next retry must find it even with fresh in-memory hubs.
+	stop := errors.New("fixture stopped before terminal creation")
+	s.AgentEnv = func(model.Manifest) ([]string, error) { return nil, stop }
+	for range 2 {
+		s.launches = newLaunchHub(s)
+		reloadQueueHub(t, s)
+		launchPersistenceRequest(t, mux, http.MethodPost, "/api/launches/"+id+"/retry", http.StatusAccepted)
+		s.launches.step()
+		rec, err := readPending(t, id)
+		if err != nil || rec.State != launchBlocked || !strings.Contains(rec.Error, stop.Error()) {
+			t.Fatalf("retried launch: %+v (%v)", rec, err)
+		}
+		items := loadSavedQueue(t, id).doc.Items
+		if len(items) != 1 || items[0].ID != openingPromptID(id) || items[0].Text != "caption" || !slices.Equal(items[0].Images, images) {
+			t.Fatalf("retried opening: %+v", items)
+		}
 	}
 }
 

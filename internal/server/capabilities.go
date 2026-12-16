@@ -5,18 +5,16 @@ import (
 	"sync"
 )
 
-// Capabilities is reported by GET /api/health (api.md v1.10). loomd embeds
-// the web page, so the page needs no switch for anything this binary always
-// serves; the list holds only names a separately installed client checks
-// before using a route: the Mac app (HostSession, AppUpdateCenter) may be
-// older or newer than this loomd. Names are lowercase words joined by dots
-// and never change meaning.
+// Capabilities is reported by GET /api/health (api.md v1.10). A page
+// connected to a remote host or a separately installed client may run a
+// different version from this loomd. Names never change meaning.
 var Capabilities = []string{
-	"terminal.display",    // accept renderer colors and cell measurements at creation and on the IO socket
-	"agents.await-viewer", // page-originated protected new Codex launch
-	"agents.attention",    // Mac: native attention stream (with agents.replies)
-	"agents.replies",      // Mac: replies from a notification
-	"app.update",          // Mac: 2026-11-04 /api/app/latest and /api/app/download
+	"terminal.display",      // accept renderer colors and cell measurements at creation and on the IO socket
+	"agents.await-viewer",   // page-originated protected new Codex launch
+	"agents.opening-images", // POST /api/agents accepts images with or without a prompt
+	"agents.attention",      // Mac: native attention stream (with agents.replies)
+	"agents.replies",        // Mac: replies from a notification
+	"app.update",            // Mac: 2026-11-04 /api/app/latest and /api/app/download
 }
 
 // CapDesktopRouter is reported by the Mac app's own local serve only (NewLocal):

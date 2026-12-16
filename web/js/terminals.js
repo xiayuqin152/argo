@@ -5773,10 +5773,12 @@ function startForm(ctx, dialog = null) {
         else { body.parentElement.remove(); renderEmpty(ctx); }
       }
     },
-    launch: async (profile, autonomy, text) => {
+    launch: async (profile, autonomy, text, openingImages) => {
       let accepted = false;
+      const brief = taskBrief(app.ws, cwd);
       const result = await newAgent(profile, cwd, {
-        ctx, autonomy, valid, prompt: briefPrompt(taskBrief(app.ws, cwd), text),
+        ctx, autonomy, valid, openingImages,
+        prompt: brief && !text.trim() && openingImages.length ? brief.body : briefPrompt(brief, text),
         onAccepted: () => { accepted = true; },
       });
       if (result?.id && stillFocused(focus) && ctx === cur()) panes.get(termKey(result.id))?.chat?.setActive(true, true);
@@ -7129,7 +7131,7 @@ export async function codexContextDialog({ initial = null, action = '保存', ti
 
 // An optional selection lifetime spans both the cold catalog and API preflight.
 // Task launches with an explicit ctx need not belong to the visible context.
-export async function newAgent(profile, cwd = defaultRoot(), { leader = false, prompt = '', ctx = cur(), tab = '', batch = null, note = null, autonomy = 'full', budget = null, codexContext = undefined, valid = () => true, onAccepted } = {}) {
+export async function newAgent(profile, cwd = defaultRoot(), { leader = false, prompt = '', ctx = cur(), tab = '', batch = null, note = null, autonomy = 'full', budget = null, codexContext = undefined, valid = () => true, onAccepted, openingImages } = {}) {
   const focus = focusRef();
   const ws = focus.wsID;
   if (!ws || !ctx || !cwd || !valid()) return false;
@@ -7151,7 +7153,7 @@ export async function newAgent(profile, cwd = defaultRoot(), { leader = false, p
     const chosen = profiles.find((p) => p.name.toLowerCase() === profile.toLowerCase());
     if (!chosen) throw new Error('Agent配置已变化，请刷新列表后重试。');
     body.awaitViewer = chosen.engine === 'codex';
-    const res = await apiFor(focus.hostID).createAgent(body, { onDispatch: () => {
+    const res = await apiFor(focus.hostID).createAgent(body, { openingImages, onDispatch: () => {
       if (!stillFocused(focus) || !valid()) throw Object.assign(new Error('选择已过期，没有启动 Agent'), { notSent: true });
     } });
     onAccepted?.();

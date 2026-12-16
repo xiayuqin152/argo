@@ -32,9 +32,10 @@ import (
 const (
 	pendingLaunchFile    = "launch-pending.json"
 	pendingLaunchVersion = 1
-	// Only protected pending launches use v2. Old serve leaves them untouched
-	// instead of silently dropping awaitViewer and starting without a viewer.
+	// Older servers leave unsupported records untouched instead of silently
+	// dropping the viewer requirement (v2) or opening images (v3).
 	pendingViewerVersion = 2
+	pendingImagesVersion = 3
 
 	launchWaiting   = "waiting"   // the initialisation is still running
 	launchBlocked   = "blocked"   // it failed, or the launch itself failed (Error)
@@ -163,7 +164,7 @@ func (h *launchHub) load() {
 		if err != nil {
 			continue
 		}
-		if err := json.Unmarshal(b, &rec); err != nil || (rec.Version != pendingLaunchVersion && rec.Version != pendingViewerVersion) || rec.ID != e.Name() {
+		if err := json.Unmarshal(b, &rec); err != nil || rec.Version < pendingLaunchVersion || rec.Version > pendingImagesVersion || rec.ID != e.Name() {
 			// Kept on disk untouched: a newer loomd may know it (D68).
 			log.Printf("pending launch %s: unreadable record left in place: %v", e.Name(), err)
 			continue
@@ -256,7 +257,9 @@ func (h *launchHub) add(w http.ResponseWriter, req agentRequest, p model.Profile
 		}
 	}
 	rec := &pendingLaunch{Version: pendingLaunchVersion, ID: store.NewID(), Created: time.Now().UTC(), Worktree: st.Worktree, Request: req, Engine: p.Engine, Command: p.Command, State: launchWaiting}
-	if req.AwaitViewer && p.Engine == "codex" {
+	if len(req.Images) > 0 {
+		rec.Version = pendingImagesVersion
+	} else if req.AwaitViewer && p.Engine == "codex" {
 		rec.Version = pendingViewerVersion
 	}
 	if st.State == worktreesetup.StateFailed || st.State == worktreesetup.StateUnknown {

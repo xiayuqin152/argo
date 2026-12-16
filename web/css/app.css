@@ -1419,6 +1419,19 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .start-box:focus-within { border-color: color-mix(in srgb, var(--argo-action) 44%, var(--border)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--argo-action) 5%, transparent); }
 .start-input { display: block; width: 100%; min-height: 88px; max-height: 40vh; field-sizing: content; padding: 2px 7px 16px; margin: 0; font-size: var(--fs-reading); line-height: 1.65; border: 0; resize: none; background: transparent; }
 .start-input:focus-visible { outline: none; }
+.start-box.drop-target { border-color: var(--argo-action); background: color-mix(in srgb, var(--argo-action) 7%, var(--session-entry)); }
+.start-image-add { flex: none; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border-radius: 10px; color: var(--muted-foreground); }
+.start-image-add:hover:not(:disabled) { background: var(--secondary); color: var(--foreground); }
+.start-image-add .i { width: 18px; height: 18px; }
+.start-images { display: flex; gap: 10px; padding: 5px 7px 12px; overflow: auto; }
+.start-images:empty { display: none; }
+.start-image { position: relative; flex: none; }
+.start-image-preview { display: block; width: 78px; height: 58px; border-radius: 10px; background: var(--secondary); cursor: zoom-in; overflow: hidden; padding: 0; }
+.start-image-preview img { width: 100%; height: 100%; display: block; object-fit: cover; }
+.start-image-remove { position: absolute; right: -4px; top: -4px; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; color: var(--foreground); background: var(--popover); box-shadow: 0 1px 5px #0003; padding: 0; }
+.start-image-remove .i { width: 13px; height: 13px; }
+.start-image-remove:hover { background: var(--foreground); color: var(--background); }
+.start-images[inert] { opacity: .66; }
 .start-input::placeholder { color: var(--muted-foreground); }
 .start-bar { display: flex; align-items: center; gap: 7px; }
 .start-bar select { min-width: 0; max-width: 33%; background-color: transparent; border: 0; border-radius: 9px; padding: 6px 5px; font-size: var(--fs-md); cursor: pointer; }
@@ -1454,7 +1467,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   .start-box { padding: 10px 7px; }
   .start-submit { height: 30px; width: 30px; }
   .start-bar { flex-wrap: wrap; gap: 3px; }
-  .start-bar select { max-width: 40%; font-size: var(--fs-sm); }
+  .start-bar select { max-width: calc(50% - 38px); font-size: var(--fs-sm); }
 }
 .ctx-empty h3 { margin: 0 0 6px; font-size: var(--fs-xl); font-weight: 600; }
 .ctx-empty p { margin: 0 0 14px; color: var(--muted-foreground); font-size: var(--fs-md); max-width: 420px; line-height: 1.6; }
