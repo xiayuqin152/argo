@@ -484,6 +484,10 @@ test('quick status filters narrow tree with live counts, transiently expand coll
   const direct = filterBar.querySelector('.sb-scope');
   assert.equal(direct.querySelector('[data-filter="working"]'), pill('working'));
   assert.equal(direct.querySelector('[data-filter="all"]'), pill('all'));
+  assert.deepEqual(direct.querySelectorAll('.sb-agent-filter').map(b => b.dataset.filter),
+    ['all', 'working', 'attention', 'unseen']);
+  assert.equal(direct.querySelector('[data-filter="attention"]').getAttribute('aria-label'), '筛选：需要你（2）');
+  assert.equal(direct.querySelector('[data-filter="unseen"]').getAttribute('aria-label'), '筛选：完成未看（1）');
   assert.equal(filterBar.querySelector('.sb-filter-hint'), null);
   pill('working').click();
   p.revealWorkspace('w1', { preserveFilter: true });
@@ -540,6 +544,9 @@ test('Persona mark-all-seen bar calls markSeen on unseen-done cards only and hid
 
   assert.equal(seenBar.hidden, false);
   assert.equal(seenCount.textContent, '1 个完成未看');
+  const direct = root.querySelector('.sb-scope');
+  const unseen = direct.querySelector('[data-filter="unseen"]');
+  assert.equal(unseen.hidden, false);
 
   // Clicking 「全部标为已看」 marks ONLY r-unseen (never r-wait, r-err, or r-work).
   assert.equal(p.row('t-unseen').classList.contains('is-unread-done'), true);
@@ -549,6 +556,8 @@ test('Persona mark-all-seen bar calls markSeen on unseen-done cards only and hid
   assert.deepEqual(p.markSeenCalls, [['r-unseen']]);
   p.render();
   assert.equal(seenBar.hidden, true, 'bar hides once all unseen-done cards are cleared');
+  assert.equal(unseen.hidden, false, 'clearing unread sessions keeps all four filters in place');
+  assert.equal(unseen.getAttribute('aria-label'), '筛选：完成未看');
   assert.equal(p.row('t-unseen').classList.contains('is-unread-done'), false);
   assert.equal(p.row('t-unseen').querySelector('.agent-trailing').dataset.tone, 'age');
   assert.equal(p.row('t-unseen').querySelector('.agent-trailing').textContent, '4m');
