@@ -78,7 +78,7 @@ export function harness({ terminalFactory, source = paneSource, globals = {} } =
     terminalIoPath: (id, since = null) => `/api/terminals/${encodeURIComponent(id)}/io?flow=1${since === null ? '' : '&since=' + since}`,
     termStat: () => ({ msgs: 0, bytes: 0, writes: 0, writeBytes: 0 }),
     bgPump: noop, bgNoteInput: noop, bgNoteOutput: noop, floating: null,
-    editorBootGate: { open: noop }, count: noop, bus: { emit: noop },
+    firstTerminalPaint: { open: noop }, count: noop, bus: { emit: noop },
     unmanagedSignature: () => '', renderTabs: noop, reconcileBroadcast: noop, tabOf: () => null,
     termCtx: { bound: () => new Map() },
     isFloating: () => false, visiblePane: key => [...panes].some(p => p.key === key && p.host.offsetWidth > 0),

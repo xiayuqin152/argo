@@ -1,7 +1,7 @@
-// Context tree (sidebar) and the VS Code iframe LRU. node --test web/dev/test/
+// Context tree (sidebar) and directory history. node --test web/dev/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { needsYou, repoHintFolders, repoHintText, directoryRows, buildTree, visibleOrder, allContexts, searchContexts, contextRoots, launchRoot, contextOf, rootKey, taskKey, parseKey, sortItems, topStatus, agentCwd, agentContext, contextKind, editorRoots, editorOpensByDefault, editorDefaultRoot, contextDetail, editorTabForPath } from '../../js/contexts.js';
+import { needsYou, repoHintFolders, repoHintText, directoryRows, buildTree, visibleOrder, allContexts, searchContexts, contextRoots, launchRoot, contextOf, rootKey, taskKey, parseKey, sortItems, topStatus, agentCwd, agentContext, contextDetail } from '../../js/contexts.js';
 import { LRU } from '../../js/lru.js';
 
 const C = '/h/ws/demo';
@@ -96,7 +96,6 @@ test('retired task keeps exact historical contexts and Agent mapping, only activ
   assert.deepEqual(contextRoots(retired, context), ws.tasks[0].roots);
   assert.deepEqual(contextRoots(retired, rootKey(root)), [root]);
   assert.equal(agentContext(retired, root + '/src/file.js', context), context);
-  assert.deepEqual(editorRoots(retired, context), ws.tasks[0].roots);
   assert.equal(buildTree(retired, { focus: allFocus(retired) }).tasks.length, 0);
   assert.ok(!allContexts(buildTree(retired, { focus: allFocus(retired) })).some(it => it.key === rootKey(root)));
   const history = allContexts(buildTree(retired, { includeRetired: true, focus: allFocus(retired) }));
@@ -160,29 +159,7 @@ test('effective agent cwd uses the reported cwd only inside the workspace', () =
   assert.equal(agentCwd(ws, '/tmp/elsewhere', null), null);
 });
 
-test('editor defaults: repos/tasks open, workspace and folder start terminal-only', () => {
-  const api = rootKey(C + '/repos/api/main');
-  assert.equal(contextKind(ws, api), 'main');
-  assert.equal(contextKind(ws, rootKey(C)), 'folder');
-  assert.equal(contextKind(ws, taskKey('feat-x')), 'task');
-  assert.equal(editorOpensByDefault(ws, api), true);
-  assert.equal(editorOpensByDefault(ws, taskKey('feat-x')), true);
-  assert.equal(editorOpensByDefault(ws, rootKey(C)), false);
-  assert.equal(editorOpensByDefault({ ...ws, roots: [{ path: C, name: 'x', kind: 'folder' }] }, rootKey(C)), false);
-  // A repository context offers its own root; a plain folder offers every
-  // authorized root so the user can pick a repository; a task keeps its repos.
-  assert.deepEqual(editorRoots(ws, api), [C + '/repos/api/main']);
-  assert.deepEqual(editorRoots(ws, taskKey('feat-x')), ws.tasks[0].roots);
-  assert.deepEqual(editorRoots(ws, rootKey(C)), ws.roots.map((r) => r.path));
-  assert.equal(editorDefaultRoot(ws, api, null), C + '/repos/api/main');
-  assert.equal(editorDefaultRoot(ws, rootKey(C), C + '/repos/api/main'), null);
-  // A task keeps one multi-root window; no single directory is picked.
-  assert.equal(editorDefaultRoot(ws, taskKey('feat-x'), C + '/repos/web/worktrees/feat-x'), null);
-  // A preferred directory outside the context is not adopted.
-  assert.equal(editorDefaultRoot(ws, api, C + '/repos/web/main'), C + '/repos/api/main');
-});
-
-test('workspace focus narrows requirement/editor navigation without changing root authorization', () => {
+test('workspace focus narrows directory navigation without changing root authorization', () => {
   const focused = { ...ws, focus: [C + '/repos/web/main', C + '/repos/web/worktrees/feat-x'] };
   const t = buildTree(focused, { focus: new Set(focused.focus) });
   assert.deepEqual(t.main.map((x) => x.name), ['web']);
@@ -218,34 +195,6 @@ test('an external view-only root shows in the tree even without focus selection'
   const emptyTree = buildTree(emptyFocus, { focus: new Set() });
   const emptyKeys = allContexts(emptyTree).map((x) => x.key);
   assert.deepEqual(emptyKeys, [rootKey(extPath)]);
-});
-
-test('WF-11 a terminal file link keeps the multi-root editor that already has its repository', () => {
-  const api = C + '/repos/api/worktrees/feat-x', web = C + '/repos/web/worktrees/feat-x', file = api + '/pkg/a.go';
-  const task = { id: 't-task', context: taskKey('feat-x'), roots: [api, web] };
-  const single = { id: 't-api', context: rootKey(api), roots: [api] };
-  const folder = { id: 't-ws', context: rootKey(C), roots: [C] };
-  // The task terminal's link opens in the task tab, not a new single-repo tab.
-  assert.deepEqual(editorTabForPath(ws, [task], 't-task', taskKey('feat-x'), file), { context: taskKey('feat-x'), roots: [api, web] });
-  // A task with no editor tab yet opens its multi-root editor.
-  assert.deepEqual(editorTabForPath(ws, [], null, taskKey('feat-x'), file), { context: taskKey('feat-x'), roots: [api, web] });
-  // A worktree context's link reuses the open task tab (it has that repo) over a new single-root tab.
-  assert.deepEqual(editorTabForPath(ws, [folder, task], 't-ws', rootKey(api), file).context, taskKey('feat-x'));
-  // The active tab wins, then the link's own context, then the widest.
-  assert.equal(editorTabForPath(ws, [task, single], 't-api', taskKey('feat-x'), file).context, rootKey(api));
-  assert.equal(editorTabForPath(ws, [task, single], 't-ws', rootKey(api), file).context, rootKey(api));
-  const narrowTask = { id: 't-narrow', context: taskKey('feat-x'), roots: [api] };
-  assert.deepEqual(editorTabForPath(ws, [narrowTask, task], null, taskKey('feat-x'), file).roots, [api, web]);
-  // A parent folder tab does not take a repository's link; nothing open -> the repo's own tab.
-  assert.deepEqual(editorTabForPath(ws, [folder], 't-ws', rootKey(api), file), { context: rootKey(api), roots: [api] });
-  assert.deepEqual(editorTabForPath(ws, [folder], 't-ws', rootKey(C), C + '/notes.md'), { context: rootKey(C), roots: [C] });
-  // A tab with a folder no longer in the workspace is skipped; outside every root -> null.
-  const stale = { id: 't-stale', context: taskKey('gone'), roots: [api, '/elsewhere'] };
-  assert.deepEqual(editorTabForPath(ws, [stale], 't-stale', rootKey(api), file), { context: rootKey(api), roots: [api] });
-  assert.equal(editorTabForPath(ws, [task], 't-task', taskKey('feat-x'), '/elsewhere/x.go'), null);
-  // A task link to a repo outside the task stays on that repo's own tab.
-  const tools = C + '/repos/tools';
-  assert.deepEqual(editorTabForPath(ws, [], null, taskKey('feat-x'), tools + '/x.sh'), { context: rootKey(tools), roots: [tools] });
 });
 
 test('FT79-01: a context needs the user for a question or a turn that ended with one', () => {

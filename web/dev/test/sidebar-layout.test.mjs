@@ -26,7 +26,6 @@ import { sparseRoots, sparseLabel, sparseTitle } from '../../js/sparse-model.js'
 import { hasDetails, detailsText } from '../../js/workspace-notes-model.js';
 import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import { unseenOf, markAllSeen } from '../../js/seen-all-model.js';
-import { MAX_EDITOR_TABS, MAX_EDITOR_FRAMES } from '../../js/layout-model.js';
 import { appCss, lightCss, darkRoot, lightRoot, tokenTable, reader as tokenReader, mix as colorMix, ratio as contrastRatio } from './contrast-helpers.mjs';
 import { createDOM } from './support/overlay-dom.mjs';
 
@@ -601,11 +600,7 @@ test('Persona 完成未看 count and 全部标为已看 stay in sync for managed
 
 // ---------- 6. Command palette, Part A relaxations & Part C chrome/tokens ----------
 
-test('editor caps and sidebar style tokens match the current layout', () => {
-
-  // Part A caps (backed by performance-model.js default high profile)
-  assert.equal(MAX_EDITOR_TABS, 32);
-  assert.equal(MAX_EDITOR_FRAMES, 24);
+test('quick open and sidebar styles match the current layout', () => {
   const quickOpenSrc = read('js/quick-open.js');
   assert.match(quickOpenSrc, /export const LIST_TTL = performanceProfile\(DEFAULT_PERFORMANCE_MODE\)\.quickOpen\.listTtlMs;/);
   assert.match(quickOpenSrc, /export const CACHE_MAX = performanceProfile\(DEFAULT_PERFORMANCE_MODE\)\.quickOpen\.cacheMax;/);
@@ -829,67 +824,6 @@ test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ri
       assert.ok(r >= 3.0, `${mode} ${label}: ${r.toFixed(2)} < 3.0`);
     }
   }
-});
-
-test('vscode unloadIdle backs off on un-evictable dirty overflow instead of spinning at 0ms', async () => {
-  const vscodeSrc = read('js/vscode.js');
-  const start = vscodeSrc.indexOf('async function unloadIdle()');
-  const end = vscodeSrc.indexOf('function markHidden(f)');
-  assert.ok(start > 0 && end > start);
-  const timers = [];
-  const frames = new Map();
-  for (let i = 0; i < 18; i++) {
-    frames.set(`h|w|t${i}`, { url: `http://x/${i}`, iframe: { src: `http://x/${i}` }, wrap: { hidden: i !== 0 }, hiddenAt: i === 0 ? null : 1000 + i });
-  }
-  let dirtyCalls = 0;
-  const ctx = vm.createContext({
-    frames, shown: 'h|w|t0', closing: new Set(), reviews: new Set(), cleanUnloaded: new Set(),
-    shownAt: new Map(), unloadPolicy: { idleMs: Infinity, maxHidden: 16 }, unloadTimer: 0, unloading: false,
-    isLive: (f) => !!f.url && f.iframe.src !== 'about:blank',
-    unloadView: () => [...frames].map(([key, f]) => ({ key, live: true, shown: key === 'h|w|t0', review: false, hiddenAt: f.hiddenAt ?? Infinity, lastShown: 0 })),
-    frameDirty: async () => { dirtyCalls++; return true; }, // all dirty -> 0 evictable
-    planUnload: async () => [],
-    nextUnloadAt: () => Infinity,
-    evict: () => { throw new Error('must not evict dirty frame'); },
-    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
-    clearTimeout: () => {},
-  });
-  vm.runInContext(vscodeSrc.slice(start, end) + '\nthis.run = { unloadIdle, scheduleUnload };', ctx);
-  ctx.run.scheduleUnload();
-  assert.equal(timers.length, 1);
-  assert.equal(timers[0].ms, 0, 'initial overflow check schedules immediately');
-  await ctx.run.unloadIdle();
-  assert.equal(timers.length, 2);
-  assert.ok(timers[1].ms >= 59000, `dirty overflow must back off instead of 0ms spin (got ${timers[1].ms}ms)`);
-});
-
-test('vscode ensureFrame exits silently without toast or orphan iframe if workspace switches during makeRoom(false)', async () => {
-  const vscodeSrc = read('js/vscode.js');
-  const start = vscodeSrc.indexOf('async function ensureFrame(');
-  const end = vscodeSrc.indexOf('function frameOpenError(');
-  assert.ok(start > 0 && end > start);
-  const frames = new Map([['h|w0|existing', { url: 'http://x/0' }]]);
-  const toasts = [];
-  let appended = 0;
-  const tab = { id: 't-new', title: 'New', context: 'root:/a', roots: ['/a'] };
-  const app = { wsId: 'w0', workspaces: [{ id: 'w0', roots: [{ path: '/a' }] }], ui: { codeHidden: false } };
-  const ctx = vm.createContext({
-    MAX_EDITOR_TABS: 32, MAX_EDITOR_FRAMES: 1,
-    frames, shown: null, app,
-    hasEditor: () => true, activeHostID: () => 'h', apiFor: () => ({}), clientFor: () => ({ leaf: true }),
-    allowed: () => true, frameKey: (h, w, t) => `${h}|${w}|${t.id}`,
-    state: () => ({ tabs: [tab] }),
-    makeRoom: async () => { app.wsId = 'w1'; return false; }, // workspace switched while awaiting room
-    toast: (msg, kind) => toasts.push({ msg, kind }),
-    bodyEl: { append: () => { appended++; } },
-    h: () => ({ style: {} }),
-  });
-  vm.runInContext(vscodeSrc.slice(start, end) + '\nthis.ensureFrame = ensureFrame;', ctx);
-  const res = await ctx.ensureFrame(tab, 'w0');
-  assert.equal(res, null);
-  assert.deepEqual(toasts, [], 'no false frame-cap toast after workspace switch');
-  assert.equal(appended, 0, 'no orphan iframe mounted after workspace switch');
-  assert.equal(frames.size, 1);
 });
 
 test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignment across depths D = 0, 1, 2', () => {

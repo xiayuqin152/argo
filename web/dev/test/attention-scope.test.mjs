@@ -98,7 +98,7 @@ function page({ beforeHostOpen = async () => {}, afterHostOpen = async () => {} 
     openSessionView() {}, overview: { openOverview() {} }, openSessions() {}, browser: { showTab() {} },
     openForkDialog, toast: (...args) => warnings.push(args),
   };
-  const entry = cut(main, '  attention: (target, intent = beginNavigation()) => ready.then(async () => {', '\n  }),\n});') + '\n  }),';
+  const entry = cut(main, '  attention: (target, intent = beginNavigation()) => ready.then(async () => {', '\n  }),\n}') + '\n  }),';
   const attention = vm.runInNewContext(cut(main, 'async function openWorkspace(', '\n// U133 P2:')
     + '\n' + cut(main, 'const attentionIO = {', '\ninstallKeys({')
     + '\n({' + entry + '\n}).attention;', globals);

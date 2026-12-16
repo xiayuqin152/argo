@@ -70,7 +70,7 @@ async function fixture() {
     ApiError: class extends Error {},
   });
   const terminal = read('terminals.js');
-  vm.runInContext('let userMoved = false;\n' + section(read('main.js'), "for (const ev of ['pointerdown', 'keydown'])", '// Capabilities, home directory'), p.context);
+  vm.runInContext('let userMoved = false;\n' + section(read('main.js'), "for (const ev of ['pointerdown', 'keydown'])", '// Capabilities and home directory'), p.context);
   vm.runInContext(section(terminal, 'let launchBudget =', '\n// v1.3: the new pane'), p.context);
   vm.runInContext(code(read('sessions.js')), p.context);
   vm.runInContext(code(read('restart.js')), p.context);

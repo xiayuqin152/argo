@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   makeNativeLayout, nativeRecordWins,
-  parseNativeLayout, sanitizeUi, sanitizeEditorTabs, validTerminalList,
+  parseNativeLayout, sanitizeUi, validTerminalList,
 } from '../../js/layout-model.js';
 import { LAYOUT_OWNER_KEY, LAYOUT_STASH_PREFIX } from '../../js/native-layout.js';
 import { setPageHost } from '../../js/host-client.js';
@@ -21,43 +21,6 @@ const lastKey = (h) => storageSlot(LAYOUT_LAST_WS, h);
 const lastAtKey = (h) => storageSlot(LAYOUT_LAST_WS_SAVED_AT, h);
 
 const term = (id, extra = {}) => ({ id, ws: 'w1', cwd: '/repo', context: 'root:/repo', ...extra });
-
-test('editor tab layout preserves order and names across origins without iframe identities or buffers', () => {
-  const tabs = { tabs: [
-    { id: 'tab-b', title: '资料 B', context: 'root:/b', roots: ['/b'], token: 'frame-token', scope: '/private/scope', window: 'native-b', script: 'never persist', buffer: 'unsaved code' },
-    { id: 'tab-a', title: '源代码', context: 'root:/a', roots: ['/a', '/a'] },
-  ], active: 'tab-a', manual: true, output: 'private output' };
-  const clean = sanitizeEditorTabs(tabs);
-  assert.deepEqual(clean, { tabs: [
-    { id: 'tab-b', title: '资料 B', context: 'root:/b', roots: ['/b'] },
-    { id: 'tab-a', title: '源代码', context: 'root:/a', roots: ['/a'] },
-  ], active: 'tab-a', manual: true });
-  const layout = makeNativeLayout({ hostID: 'host-a', savedAt: 10, lastWs: 'w1', workspaces: { w1: { savedAt: 10, ui: { ctx: 'root:/a', editorTabs: tabs } } } });
-  assert.deepEqual(parseNativeLayout(layout, 'host-a').workspaces.w1.ui.editorTabs, clean);
-  for (const secret of ['frame-token', '/private/scope', 'native-b', 'never persist', 'unsaved code', 'private output']) assert.equal(JSON.stringify(layout).includes(secret), false);
-  assert.deepEqual(sanitizeEditorTabs({ tabs: [], active: null, manual: true }), { tabs: [], active: null, manual: true });
-  assert.equal(sanitizeEditorTabs({ ...tabs, active: 'missing' }).active, 'tab-b');
-  // D68: one unusable tab is skipped, never the whole group.
-  const good = tabs.tabs[1];
-  for (const bad of [
-    { ...tabs.tabs[0], roots: ['relative'] },
-    { ...tabs.tabs[0], title: 'bad\nname' },
-    { ...tabs.tabs[0], id: 'path/identity' },
-    { ...good },
-    null,
-  ]) {
-    const got = sanitizeEditorTabs({ tabs: [good, bad], active: 'tab-a', manual: true });
-    assert.deepEqual(got, { tabs: [{ id: 'tab-a', title: '源代码', context: 'root:/a', roots: ['/a'] }], active: 'tab-a', manual: true }, JSON.stringify(bad));
-    assert.deepEqual(sanitizeUi({ ctx: 'root:/a', editorTabs: { tabs: [bad, good], active: 'tab-a' } }).editorTabs.tabs.map((t) => t.id), ['tab-a']);
-  }
-  const many = Array.from({ length: 36 }, (_, i) => ({ ...good, id: 't' + i }));
-  assert.deepEqual(sanitizeEditorTabs({ tabs: many }).tabs.map((t) => t.id), many.slice(0, 32).map((t) => t.id), 'past the limit only the extra tabs go');
-  // A container that is not a tab list leaves editorTabs out; the record stays.
-  for (const container of [{ tabs: 'x' }, 'x', 5]) {
-    assert.equal(sanitizeEditorTabs(container), null);
-    assert.deepEqual(sanitizeUi({ ctx: 'root:/a', editorTabs: container }), { ctx: 'root:/a' });
-  }
-});
 
 test('terminal list: only a complete array of this workspace\'s terminals is usable', () => {
   assert.deepEqual(validTerminalList([], 'w1'), []);
@@ -166,7 +129,7 @@ test('terminal loader: a delayed answer for the old workspace is stale, not appl
   assert.deepEqual(await p, { state: 'stale' });
 });
 
-test('layout sanitizer keeps split trees, editor and other pane kinds', () => {
+test('layout sanitizer keeps split trees and only the live panel widths', () => {
   const ui = {
     ctx: 'root:/repo', codeHidden: true, sizes: { sidebar: 300, code: 0.4, junk: 9 },
     contexts: {
@@ -181,8 +144,8 @@ test('layout sanitizer keeps split trees, editor and other pane kinds', () => {
   assert.deepEqual(out.contexts['root:/repo'].editor, { open: true, root: '/repo' });
   assert.deepEqual(out.contexts['root:/repo'].tabs[0].tree.b, { k: 'browser', id: 'b1' });
   assert.deepEqual(out.contexts['root:/repo'].futureField, { ok: true });
-  assert.deepEqual(out.sizes, { sidebar: 300, code: 0.4 });
-  assert.equal(out.codeHidden, true);
+  assert.deepEqual(out.sizes, { sidebar: 300 });
+  assert.equal('codeHidden' in out, false);
 });
 
 test('layout sanitizer never copies credentials, transcripts or terminal output', () => {
@@ -303,7 +266,7 @@ test('publishing includes only layout keys for the current host', async () => {
     assert.equal(msg.hostID, 'host-a');
     assert.equal(msg.snapshot.version, 1);
     assert.deepEqual(Object.keys(msg.snapshot.workspaces), ['w1']);
-    assert.equal(msg.snapshot.workspaces.w1.ui.codeHidden, true);
+    assert.equal('codeHidden' in msg.snapshot.workspaces.w1.ui, false);
     assert.ok(!JSON.stringify(msg).includes('termFont'));
     assert.ok(!JSON.stringify(msg).includes('secret'));
     assert.ok(!JSON.stringify(msg).includes('claude'));
@@ -942,4 +905,17 @@ test('ST-19: sidebar sash clamps to 200–480 and collapses below 150', async ()
   assert.deepEqual(SIDEBAR_WIDTH, { min: 200, max: 480, reset: 280, collapseBelow: 150 });
   for (const [x, want] of [[320.4, { collapse: false, width: 320 }], [170, { collapse: false, width: 200 }], [150, { collapse: false, width: 200 }],
     [149, { collapse: true }], [-5, { collapse: true }], [NaN, { collapse: true }], [900, { collapse: false, width: 480 }]]) assert.deepEqual(sidebarDrag(x), want, String(x));
+});
+
+test('old editor columns are omitted without losing the native terminal and file tabs', () => {
+  const ctx = 'root:/repo';
+  const tabs = [
+    { id: 'one', tree: { k: 'term-1' }, focus: 'term-1' },
+    { id: 'two', tree: { k: 'f1', file: { path: '/repo/main.go' } }, focus: 'f1' },
+  ];
+  const contexts = { [ctx]: { tabs, active: 'two' } };
+  const ui = { ctx, contexts, sizes: { sidebar: 300, code: 0.4 }, codeHidden: true,
+    editorTabs: { active: 'old', tabs: [{ id: 'old', title: 'repo' }] } };
+  const layout = makeNativeLayout({ hostID: 'host-a', savedAt: 10, lastWs: 'w1', workspaces: { w1: { savedAt: 10, ui } } });
+  assert.deepEqual(parseNativeLayout(layout, 'host-a').workspaces.w1.ui, { ctx, contexts, sizes: { sidebar: 300 } });
 });

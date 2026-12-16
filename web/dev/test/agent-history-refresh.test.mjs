@@ -60,13 +60,13 @@ function fixture() {
   const source = fs.readFileSync(new URL('../../js/agent-history.js', import.meta.url), 'utf8').replace(/^import [^;]*;\n/gm, '').replace(/^export /gm, '');
   vm.runInNewContext(soon + '\n' + source + '\nthis.init = initAgentHistoryPanel;', context);
   // Register main's actual settings listener before history's, matching the
-  // shipped page: open only hides; close unhides and emits code-visibility.
+  // shipped page: open and close update the panel before history reads its visibility.
   const main = fs.readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
   const settingsStart = main.indexOf("bus.on('settings-visibility',");
   const settingsListener = main.slice(settingsStart, main.indexOf('\n});', settingsStart) + '\n});'.length);
   vm.runInNewContext(settingsListener, {
     bus, mainEl: { classList: { toggle(name, on) { if (name === 'settings-active') occluded = on; } } },
-    settingsEl: {}, applyLayout: () => bus.emit('code-visibility', false),
+    settingsEl: {}, applyLayout() {},
     requestAnimationFrame: fn => fn(), term: { refitAll() {} },
   });
   const root = new Element('root');
@@ -99,7 +99,7 @@ function fixture() {
     titles: () => findAll(root, 'span.ahp-row-title').map(node => node.textContent),
     select(id) { find(root, node => node.selector === 'div.ahp-row' && node.dataset.session === id).onclick({ target: { closest: () => null } }); },
     occlude(hidden) { occluded = hidden; },
-    overlay(name, hidden) { occluded = hidden; bus.emit(name); },
+    overlay(name, hidden) { occluded = hidden; bus.emit(name, hidden); },
     settings(open) { bus.emit('settings-visibility', open); },
     open: options => context.openAgentHistory(options),
     title: () => find(root, 'span.ahp-row-title')?.textContent,
@@ -444,7 +444,7 @@ test('title changes during a two-page scan merge into one follow-up scan after c
 });
 
 for (const [change, late] of [
-  ['hidden', 'response'], ['code-visibility', 'abort'], ['settings-external', 'response'],
+  ['hidden', 'response'], ['settings-visibility', 'abort'], ['settings-external', 'response'],
   ['close', 'abort'], ['scope', 'response'], ['query', 'abort'], ['host', 'abort'], ['workspace', 'response'],
 ]) test(`a second-page title refresh survives ${change} and ignores its late ${late}`, async () => {
   const f = fixture(), all = sessions(150), updated = sessions(150, 'native latest');
@@ -456,7 +456,7 @@ for (const [change, late] of [
   assert.equal(interrupted.query.offset, 100);
   assert.equal(interrupted.query.refresh, undefined);
   if (change === 'hidden') { f.hide(true); f.hide(false); }
-  if (change === 'code-visibility' || change === 'settings-external') {
+  if (change === 'settings-visibility' || change === 'settings-external') {
     f.overlay(change, true); f.overlay(change, false);
   }
   if (change === 'close') {
@@ -481,7 +481,7 @@ for (const [change, late] of [
   assert.equal(interrupted.signal.aborted, true);
   assert.equal(f.reads.at(-1).hostID, 'a');
   assert.equal(f.reads.at(-1).query.refresh, '1', 'the replacement inherits invalidation synchronously');
-  const sameQuery = ['hidden', 'code-visibility', 'settings-external', 'close'].includes(change);
+  const sameQuery = ['hidden', 'settings-visibility', 'settings-external', 'close'].includes(change);
   await answerRange(f, updated, { scanning: false, generation: 3 }, sameQuery ? [0, 100] : [0]);
   assert.equal(f.rows().length, sameQuery ? 150 : 100);
   assert.ok(f.titles().every(title => title === 'native latest'));
@@ -505,7 +505,7 @@ test('an ignored second-page response returns title invalidation even without an
   f.occlude(true);
   await answerPage(f, all, { scanning: false, generation: 2 });
   assert.equal(ignored.signal.aborted, false, 'the hidden response exits through the per-page visibility guard');
-  f.overlay('code-visibility', false); f.advance();
+  f.overlay('settings-visibility', false); f.advance();
   assert.equal(f.reads.at(-1).query.refresh, '1', 'the early return restores ownership for the next visible load');
   await answerRange(f, sessions(150, 'native latest'), { scanning: false, generation: 3 });
   assert.equal(f.rows().length, 150);
@@ -551,7 +551,7 @@ for (const change of ['hidden', 'close', 'scope', 'host', 'workspace']) test(`a 
 
 test('unchanged layout events leave the initial history read running without aborts', async () => {
   const f = fixture(), first = f.reads[0];
-  for (let i = 0; i < 5; i++) f.bus.emit('code-visibility', false);
+  for (let i = 0; i < 5; i++) f.bus.emit('settings-visibility', false);
   assert.equal(f.reads.length, 1, 'resize and sash moves cannot restart the first read');
   assert.equal(f.reads.filter(read => read.signal.aborted).length, 0);
   assert.equal(f.reads[0], first);
@@ -597,7 +597,7 @@ test('an unannounced hidden title callback records visibility for the next actua
   f.occlude(true);
   f.bus.emit('agent-event', { run: 'run', ws: 'w1', title: 'new native title' }); f.advance();
   assert.equal(f.reads.length, 1);
-  f.overlay('code-visibility', false); f.advance();
+  f.overlay('settings-visibility', false); f.advance();
   assert.equal(f.reads.length, 2, 'the delayed callback must preserve the observed hidden transition');
   assert.equal(f.reads.at(-1).query.refresh, '1');
   await f.answer('new native title');
@@ -609,7 +609,7 @@ test('an unannounced hidden initial failure records pending recovery for the nex
   f.occlude(true);
   first.reject(new Error('offline while occluded')); await settle();
   assert.equal(f.reads.length, 1);
-  f.overlay('code-visibility', false); f.advance();
+  f.overlay('settings-visibility', false); f.advance();
   assert.equal(f.reads.length, 2, 'an invisible error cannot strand the first read behind a stale visibility cache');
   assert.equal(f.reads.at(-1).query.refresh, undefined);
   await f.answer('recovered first read');
@@ -626,7 +626,7 @@ test('an unannounced hidden second-page failure restores the full range and titl
   f.occlude(true);
   page.reject(new Error('offline while occluded')); await settle();
   const reads = f.reads.length;
-  f.overlay('code-visibility', false);
+  f.overlay('settings-visibility', false);
   assert.equal(f.reads.length, reads + 1);
   assert.equal(f.reads.at(-1).query.refresh, '1', 'the replacement takes the original host/workspace title invalidation');
   assert.equal(f.rows().length, 150, 'the mounted range survives a hidden failure');
@@ -643,18 +643,18 @@ test('unchanged layout events preserve the 700ms scan schedule and in-flight rea
   await f.answer('old', { scan: { scanning: true, generation: 1 } });
   for (let i = 0; i < 3; i++) {
     f.advance(50);
-    f.bus.emit('code-visibility', false);
+    f.bus.emit('settings-visibility', false);
     f.bus.emit('settings-external');
   }
   assert.equal(f.reads.length, 1, '150ms of visible layouts cannot advance the scan timer');
   f.advance(549);
-  f.bus.emit('code-visibility', false);
+  f.bus.emit('settings-visibility', false);
   assert.equal(f.reads.length, 1, 'the original 700ms deadline remains scheduled');
   f.advance(1);
   assert.equal(f.reads.length, 2);
   const poll = f.reads.at(-1);
   assert.equal(poll.query.refresh, undefined);
-  for (let i = 0; i < 5; i++) f.bus.emit('code-visibility', false);
+  for (let i = 0; i < 5; i++) f.bus.emit('settings-visibility', false);
   assert.equal(f.reads.length, 2, 'layout cannot abort a scan-completion read either');
   assert.equal(poll.signal.aborted, false);
   await f.answer('complete', { scan: { scanning: false, generation: 2 } });
@@ -662,7 +662,7 @@ test('unchanged layout events preserve the 700ms scan schedule and in-flight rea
   assert.equal(f.reads.length, 2);
 });
 
-for (const event of ['code-visibility', 'settings-external']) test(`layout ${event} resumes only a real hidden-to-visible unfinished read`, async () => {
+for (const event of ['settings-visibility', 'settings-external']) test(`layout ${event} resumes only a real hidden-to-visible unfinished read`, async () => {
   const f = fixture(), first = f.reads[0];
   f.overlay(event, true);
   assert.equal(first.signal.aborted, true, 'a real hide cancels the outstanding first read');
@@ -690,7 +690,7 @@ test('unchanged layouts preserve a bounded replacement timer after generation ch
   }
   const started = f.reads.length;
   f.advance(300);
-  for (let i = 0; i < 5; i++) f.bus.emit('code-visibility', false);
+  for (let i = 0; i < 5; i++) f.bus.emit('settings-visibility', false);
   assert.equal(f.reads.length, started, 'replacementPending does not turn resize into a retry');
   f.advance(399);
   assert.equal(f.reads.length, started);
@@ -705,7 +705,7 @@ for (const change of ['scope', 'query']) test(`unchanged layouts preserve title 
   await f.answer('old');
   f.bus.emit('agent-event', { run: 'run', ws: 'w1', title: 'new native title' }); f.advance();
   const interrupted = f.reads.at(-1);
-  for (let i = 0; i < 5; i++) f.bus.emit('code-visibility', false);
+  for (let i = 0; i < 5; i++) f.bus.emit('settings-visibility', false);
   assert.equal(f.reads.length, 2, 'layout leaves the title refresh in flight');
   assert.equal(interrupted.signal.aborted, false);
   if (change === 'scope') f.chooseScope('项目');
@@ -714,7 +714,7 @@ for (const change of ['scope', 'query']) test(`unchanged layouts preserve title 
   assert.equal(f.reads.length, 3);
   const replacement = f.reads.at(-1);
   assert.equal(replacement.query.refresh, '1', 'source replacement synchronously receives the title invalidation');
-  for (let i = 0; i < 5; i++) f.bus.emit('code-visibility', false);
+  for (let i = 0; i < 5; i++) f.bus.emit('settings-visibility', false);
   assert.equal(f.reads.length, 3);
   assert.equal(replacement.signal.aborted, false);
   await f.answer('new native title');
