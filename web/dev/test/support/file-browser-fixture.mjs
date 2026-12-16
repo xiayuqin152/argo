@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { contextRoots } from '../../../js/contexts.js';
-import { MarkdownEditModel, applySourceInput } from '../../../js/markdown-edit-model.js';
+import { TextEditModel, applySourceInput } from '../../../js/text-edit-model.js';
 
 const sourceRoot = process.env.ARGO_FILE_BROWSER_SOURCE_ROOT || fileURLToPath(new URL('../../../js/', import.meta.url));
 export const flush = async () => { for (let n = 0; n < 40; n++) await Promise.resolve(); };
@@ -148,7 +148,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     requestAnimationFrame(fn) { fn(); },
     getComputedStyle: () => ({ lineHeight: '16' }),
     URL: { createObjectURL: blob => { const url = 'blob:file-test-' + urls.length; urls.push({ url, blob }); return url; }, revokeObjectURL: url => revoked.push(url) },
-    loadMarkdownEditModel: async () => ({ MarkdownEditModel, applySourceInput }),
+    loadTextEditModel: async () => ({ TextEditModel, applySourceInput }),
   });
   const noop = () => {};
   const terminal = {
@@ -184,7 +184,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
   Object.assign(context, ...Object.values(stubs), { contextRoots });
   const strip = source => source.replace(/^import .*;\n/gm, '').replace(/^export \{[^}]+\} from .*;\n/gm, '').replace(/^export /gm, '');
   const evaluate = async (name, exports) => {
-    const source = (await fs.readFile(path.join(sourceRoot, name), 'utf8')).replace("import('./markdown-edit-model.js')", 'loadMarkdownEditModel()');
+    const source = (await fs.readFile(path.join(sourceRoot, name), 'utf8')).replace("import('./text-edit-model.js')", 'loadTextEditModel()');
     return vm.runInContext(`(() => { ${strip(source)}; return { ${exports} }; })()`, context, { filename: name });
   };
   // Run the complete real util module: declaration extraction breaks when a

@@ -1,6 +1,6 @@
 // File state is independent of the view, so switching modes, an async save,
 // and an Agent's disk write use the same conflict/dirty rules.
-import { diff3Merge } from '../vendor/rich-markdown/rich-markdown.mjs';
+import { diff3Merge } from '../vendor/rich-markdown/diff3.mjs';
 
 export const hasMergeMarkers = (text) => /^(?:<<<<<<< Argo|>>>>>>> 磁盘)\r?$/m.test(text);
 // A textarea normalizes line endings. Apply its one contiguous input change
@@ -19,7 +19,7 @@ export function applySourceInput(source, value) {
   return source.slice(0, offset(from)) + value.slice(from, newEnd).replace(/\n/g, eol) + source.slice(offset(oldEnd));
 }
 const lines = (text) => text.match(/[^\n]*\n|[^\n]+$/g) || [];
-export function mergeMarkdown(base, local, remote) {
+export function mergeText(base, local, remote) {
   if (local === remote || base === remote) return { text: local, conflicts: 0 };
   if (base === local) return { text: remote, conflicts: 0 };
   let conflicts = 0;
@@ -33,13 +33,13 @@ export function mergeMarkdown(base, local, remote) {
   return { text, conflicts };
 }
 
-export class MarkdownEditModel {
+export class TextEditModel {
   constructor(snapshot) {
     this.base = snapshot; this.draft = snapshot.text; this.remote = null; this.saving = null; this.mergeConflicts = 0; this.recovery = '';
   }
   get dirty() { return this.draft !== this.base.text; }
   get blocked() { return this.mergeConflicts > 0 && hasMergeMarkers(this.draft); }
-  edit(text) { this.draft = text; if (!hasMergeMarkers(text)) this.mergeConflicts = 0; }
+  edit(text) { this.draft = text; if (this.mergeConflicts && !hasMergeMarkers(text)) this.mergeConflicts = 0; }
   receive(snapshot) {
     if (snapshot.revision === this.base.revision) { this.remote = null; return 'same'; }
     if (!this.dirty && !this.saving) {
@@ -53,7 +53,7 @@ export class MarkdownEditModel {
   }
   merge() {
     if (!this.remote) return { text: this.draft, conflicts: 0 };
-    const result = mergeMarkdown(this.base.text, this.draft, this.remote.text);
+    const result = mergeText(this.base.text, this.draft, this.remote.text);
     this.base = this.remote; this.remote = null; this.draft = result.text; this.mergeConflicts = result.conflicts;
     return result;
   }

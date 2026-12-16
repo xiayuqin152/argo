@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, initialTree, entry, flush, deferred } from './support/file-browser-fixture.mjs';
-import { MarkdownEditModel, applySourceInput } from '../../js/markdown-edit-model.js';
+import { TextEditModel, applySourceInput } from '../../js/text-edit-model.js';
 
 const trees = f => f.reads.filter(r => r.kind === 'tree');
 const searches = f => f.reads.filter(r => r.kind === 'search');
@@ -306,9 +306,9 @@ async function finishTextProbe(f) {
   await flush();
 }
 async function openLifecycleMarkdown(f) {
-  const { MarkdownEditModel, applySourceInput } = await import('../../js/markdown-edit-model.js');
+  const { TextEditModel, applySourceInput } = await import('../../js/text-edit-model.js');
   const pane = f.view.openFileView({ hostID: f.hostID(), ws: f.app.wsId, ctx: f.app.ui.ctx, path: '/fixture/repo-a/lifecycle.md' });
-  pane.edit = new MarkdownEditModel({ text: 'base', revision: 'r1' });
+  pane.edit = new TextEditModel({ text: 'base', revision: 'r1' });
   pane.applySourceInput = applySourceInput; pane.updateEditUI();
   return pane;
 }
@@ -600,7 +600,7 @@ const markdownFile = f => ({ hostID: f.hostID(), ws: f.app.wsId, ctx: f.app.ui.c
 const saves = f => f.reads.filter(r => r.kind === 'save');
 function openMarkdown(f, text = 'base', revision = 'r1') {
   const pane = f.view.openFileView(markdownFile(f));
-  pane.edit = new MarkdownEditModel(snapshot(text, revision));
+  pane.edit = new TextEditModel(snapshot(text, revision));
   pane.applySourceInput = applySourceInput; pane.updateEditUI();
   return pane;
 }

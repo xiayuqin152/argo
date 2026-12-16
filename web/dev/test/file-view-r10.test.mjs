@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { MarkdownEditModel, applySourceInput } from '../../js/markdown-edit-model.js';
+import { TextEditModel, applySourceInput } from '../../js/text-edit-model.js';
 
 const source = fs.readFileSync(new URL('../../js/file-view.js', import.meta.url), 'utf8');
 
@@ -25,10 +25,10 @@ test('BUG-06: superseded FilePane.load() after save() does not poison markdownEt
   });
   // Patch dynamic import to return the real model cleanly inside vm.
   const patchedLoad = loadSrc.replace(
-    "const { MarkdownEditModel, applySourceInput } = await import('./markdown-edit-model.js');",
-    'const { MarkdownEditModel, applySourceInput } = __model;',
+    "const { TextEditModel, applySourceInput } = await import('./text-edit-model.js');",
+    'const { TextEditModel, applySourceInput } = __model;',
   );
-  ctx.__model = { MarkdownEditModel, applySourceInput };
+  ctx.__model = { TextEditModel, applySourceInput };
   const { load } = vm.runInContext(`(class { ${patchedLoad} }).prototype`, ctx);
 
   const pane = {
@@ -40,7 +40,7 @@ test('BUG-06: superseded FilePane.load() after save() does not poison markdownEt
     markdownEtag: 'etag-v1',
     statusEl: { textContent: '' },
     body: { scrollTop: 0, firstChild: null, replaceChildren() {} },
-    edit: new MarkdownEditModel({ text: 'v1', revision: 'r1' }),
+    edit: new TextEditModel({ text: 'v1', revision: 'r1' }),
     clearHTMLPreview() {},
     render() { this.renders = (this.renders || 0) + 1; },
     updateEditUI() { this.uiUpdates = (this.uiUpdates || 0) + 1; },
@@ -62,8 +62,8 @@ test('BUG-06: superseded FilePane.load() after save() does not poison markdownEt
 test('BUG-06: FilePane.load() preserves active dirty editor on same/conflict snapshots and re-renders only on reload', async () => {
   const loadSrc = extractMethod('  async load(', '\n  // probe identifies');
   const patchedLoad = loadSrc.replace(
-    "const { MarkdownEditModel, applySourceInput } = await import('./markdown-edit-model.js');",
-    'const { MarkdownEditModel, applySourceInput } = __model;',
+    "const { TextEditModel, applySourceInput } = await import('./text-edit-model.js');",
+    'const { TextEditModel, applySourceInput } = __model;',
   );
   let nextResponse = null;
   const ctx = vm.createContext({
@@ -71,12 +71,12 @@ test('BUG-06: FilePane.load() preserves active dirty editor on same/conflict sna
     URL: { revokeObjectURL() {} },
     apiFor: () => ({ markdownContent: async () => nextResponse }),
     h: () => ({}),
-    __model: { MarkdownEditModel, applySourceInput },
+    __model: { TextEditModel, applySourceInput },
   });
   const { load } = vm.runInContext(`(class { ${patchedLoad} }).prototype`, ctx);
 
   const editorNode = { tag: 'textarea' };
-  const edit = new MarkdownEditModel({ text: 'hello', revision: 'r1' });
+  const edit = new TextEditModel({ text: 'hello', revision: 'r1' });
   edit.edit('hello dirty');
 
   const pane = {

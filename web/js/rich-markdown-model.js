@@ -1,7 +1,7 @@
 // Markdown is the persisted document. ProseMirror nodes retain source ranges;
 // unchanged subtrees never pass through a Markdown serializer.
 import { Schema, tableNodes, fromMarkdown, toMarkdown, gfm, gfmFromMarkdown, gfmToMarkdown, math, mathFromMarkdown, mathToMarkdown, frontmatter, frontmatterFromMarkdown } from '../vendor/rich-markdown/rich-markdown.mjs';
-import { applySourceInput } from './markdown-edit-model.js';
+import { applySourceInput } from './text-edit-model.js';
 
 const origin = { default: null };
 const block = (spec) => ({ ...spec, attrs: { ...spec.attrs, origin } });

@@ -31,9 +31,9 @@ const removeNode = (node) => (node.remove ? node.remove() : node.replaceWith());
 const WATCH_MS = 2500;
 // File panes are disposed on workspace/host navigation. Drafts share the
 // page's lifetime, keyed by their original host and file, rather than the DOM.
-const markdownDrafts = new Map();
+const textDrafts = new Map();
 window.addEventListener('beforeunload', (e) => {
-  if ([...markdownDrafts.values()].some(({ edit }) => edit.dirty || edit.saving)) { e.preventDefault(); e.returnValue = ''; }
+  if ([...textDrafts.values()].some(({ edit }) => edit.dirty || edit.saving)) { e.preventDefault(); e.returnValue = ''; }
 });
 const PDF = (path) => /\.pdf$/i.test(path);
 export const filePaneKey = (file) => `file:${file.ws}@${file.path}`;
@@ -61,7 +61,7 @@ class FilePane {
     this.kind = 'file'; this.id = leaf.id; this.key = 'file:' + leaf.id; this.ctx = ctx;
     this.file = { ws: leaf.ws, path: leaf.path, terminal: leaf.terminal, session: leaf.session, engine: leaf.engine, source: leaf.source, skill: leaf.skill, ctx, hostID: activeHostID() };
     this.draftKey = JSON.stringify([this.file.hostID, leaf.ws, leaf.path]);
-    const parked = markdownDrafts.get(this.draftKey);
+    const parked = textDrafts.get(this.draftKey);
     if (parked) { this.edit = parked.edit; this.applySourceInput = parked.applySourceInput; }
     this.markdown = !leaf.skill && /\.(md|markdown)$/i.test(leaf.path); this.html = !leaf.skill && /\.html?$/i.test(leaf.path); this.source = !this.html;
     this.text = ''; this.targetLine = 0; this.disposed = false;
@@ -117,7 +117,7 @@ class FilePane {
     this.plainView = null; this.markdownView = null; this.loadedLines = null;
     clearInterval(this.watchTimer); clearTimeout(this.noteTimer);
     this.richEditor?.destroy();
-    if (closed || !this.edit?.dirty && !this.edit?.saving) markdownDrafts.delete(this.draftKey);
+    if (closed || !this.edit?.dirty && !this.edit?.saving) textDrafts.delete(this.draftKey);
     if (this.blob) URL.revokeObjectURL(this.blob);
   }
   syncSelectedLine() {
@@ -200,12 +200,12 @@ class FilePane {
       if (this.markdown && !this.readonlyMarkdown) {
         try {
           const res = await apiFor(this.file.hostID).markdownContent(this.file.ws, this.file.path, ctl.signal, { conditional: {} });
-          const { MarkdownEditModel, applySourceInput } = await import('./markdown-edit-model.js');
+          const { TextEditModel, applySourceInput } = await import('./text-edit-model.js');
           if (this.disposed || ctl !== this.ctl || diskGeneration !== (this.diskGeneration || 0)) return false;
           const snapshot = res && 'notModified' in res ? (this.markdownEtag = res.etag || '', res.data) : res;
           this.applySourceInput = applySourceInput;
           const hadEdit = !!this.edit;
-          const result = hadEdit ? this.edit.receive(snapshot) : (this.edit = new MarkdownEditModel(snapshot), 'reloaded');
+          const result = hadEdit ? this.edit.receive(snapshot) : (this.edit = new TextEditModel(snapshot), 'reloaded');
           this.text = this.edit.draft; this.partial = false; this.loadedLines = null;
           if (!hadEdit || result === 'reloaded' || !this.body.firstChild) {
             this.render(); this.scrollToLine(); if (keepScroll) this.body.scrollTop = top;
@@ -556,12 +556,12 @@ class FilePane {
     if (this.lastDirty !== this.edit.dirty) { this.lastDirty = this.edit.dirty; bus.emit('file-dirty'); }
   }
   rememberDraft(saveNote = '') {
-    if (this.edit.dirty || this.edit.saving) markdownDrafts.set(this.draftKey, { edit: this.edit, applySourceInput: this.applySourceInput, saveNote });
-    else markdownDrafts.delete(this.draftKey);
+    if (this.edit.dirty || this.edit.saving) textDrafts.set(this.draftKey, { edit: this.edit, applySourceInput: this.applySourceInput, saveNote });
+    else textDrafts.delete(this.draftKey);
   }
   notifySaveResult(note, { reloaded = false } = {}) {
     // Navigation can replace the view while the same draft finishes saving.
-    if (markdownDrafts.get(this.draftKey)?.edit === this.edit) this.rememberDraft(note);
+    if (textDrafts.get(this.draftKey)?.edit === this.edit) this.rememberDraft(note);
     for (const pane of allPanes()) {
       if (pane.disposed || pane.draftKey !== this.draftKey || pane.edit !== this.edit) continue;
       pane.note = note;

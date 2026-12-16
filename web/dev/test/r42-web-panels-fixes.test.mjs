@@ -19,7 +19,7 @@ import * as browserModel from '../../js/browser-model.js';
 import * as reviewFormat from '../../js/review-format.js';
 import * as contexts from '../../js/contexts.js';
 import { fixture as fileFixture, flush as fileFlush } from './support/file-browser-fixture.mjs';
-import { MarkdownEditModel, applySourceInput } from '../../js/markdown-edit-model.js';
+import { TextEditModel, applySourceInput } from '../../js/text-edit-model.js';
 
 const JS_DIR = fileURLToPath(new URL('../../js', import.meta.url));
 const readJs = (name) => fs.readFileSync(path.join(JS_DIR, name), 'utf8');
@@ -87,7 +87,7 @@ test('B26: FilePane.save skips clean non-overwrite saves and re-renders DOM when
   const f = await fileFixture({ realPanes: true });
   const pane = f.view.openFileView({ ws: 'ws-a', path: '/fixture/repo-a/doc.md', ctx: 'root:/fixture/repo-a' });
   t.after(() => pane.dispose({ closed: true }));
-  pane.edit = new MarkdownEditModel({ text: 'v1', revision: 'r1' });
+  pane.edit = new TextEditModel({ text: 'v1', revision: 'r1' });
   pane.applySourceInput = applySourceInput;
   pane.rich = false;
   pane.source = true;

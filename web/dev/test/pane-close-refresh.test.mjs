@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { removeEven } from '../../js/split-model.js';
 import { moveTo } from '../../js/tabdrag-model.js';
-import { MarkdownEditModel, applySourceInput } from '../../js/markdown-edit-model.js';
+import { TextEditModel, applySourceInput } from '../../js/text-edit-model.js';
 import { fixture as fileFixture, deferred, flush } from './support/file-browser-fixture.mjs';
 
 const read = name => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
@@ -153,7 +153,7 @@ const markdownSaves = f => f.reads.filter(r => r.kind === 'save');
 async function dirtyFileClose(modal) {
   const files = await fileFixture({ realPanes: true, modal });
   const pane = files.view.openFileView(markdownFile(files));
-  pane.edit = new MarkdownEditModel({ text: 'base', revision: 'r1' });
+  pane.edit = new TextEditModel({ text: 'base', revision: 'r1' });
   pane.applySourceInput = applySourceInput;
   pane.render(); pane.setDraft('draft'); pane.sourceInput.focus();
   return { files, pane, close: fixture('file', pane) };
