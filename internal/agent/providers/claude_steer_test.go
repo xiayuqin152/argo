@@ -168,6 +168,22 @@ func TestCodexQueuePrefilterWithLateTypes(t *testing.T) {
 	}
 }
 
+func TestCodexQueueImageOnlyResponse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	const line = `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}}` + "\n"
+	if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var events []CodexQueueEvent
+	next, err := ScanCodexQueueEvents(path, 0, func(e CodexQueueEvent) bool {
+		events = append(events, e)
+		return false
+	})
+	if err != nil || next != int64(len(line)) || len(events) != 1 || events[0].Kind != "response" || !events[0].Image || events[0].Text != "" {
+		t.Fatalf("image-only response: events=%+v next=%d err=%v", events, next, err)
+	}
+}
+
 func TestCodexMixedUserBlocksDelivery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rollout.jsonl")
 	const controls = `{"type":"response_item","metadata":{"compaction_output":true},"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"part one"},{"type":"input_text","text":"part two"}]}}` + "\n" +

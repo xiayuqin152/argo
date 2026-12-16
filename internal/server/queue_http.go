@@ -294,6 +294,16 @@ func (s *Server) putQueueItem(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (q *runQueue) withdrawItem(run string, it queueItem) {
+	q.retainQueueAttempt(it, false, "此消息的 Argo 记录已移除；没有重新发送")
+	if it.ID == openingPromptID(run) {
+		q.doc.OpeningWithdrawn = true
+	}
+	if !it.NotBefore.IsZero() && it.Target == nil && it.attempt == nil && len(it.Images) == 0 {
+		q.retireLaterID(it.ID)
+	}
+}
+
 func (s *Server) deleteQueueItem(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.editQueue(w, r, func(q *runQueue) error {
@@ -302,12 +312,8 @@ func (s *Server) deleteQueueItem(w http.ResponseWriter, r *http.Request) {
 			if q.doc.Items[i].Native != nil {
 				return errHeld{nativeReadOnly}
 			}
-			item := q.doc.Items[i]
-			q.retainQueueAttempt(item, false, "此消息的 Argo 记录已移除；没有重新发送")
+			q.withdrawItem(r.PathValue("run"), q.doc.Items[i])
 			q.doc.Items = append(append([]queueItem{}, q.doc.Items[:i]...), q.doc.Items[i+1:]...)
-			if !item.NotBefore.IsZero() && item.Target == nil && item.attempt == nil && len(item.Images) == 0 {
-				q.retireLaterID(id)
-			}
 			removedItems = true
 		}
 		if !removedItems && q.laterErr != "" {
@@ -370,11 +376,8 @@ func (s *Server) clearQueue(w http.ResponseWriter, r *http.Request) {
 		retained := map[string]bool{}
 		for _, it := range q.doc.Items {
 			if gone(it) {
-				q.retainQueueAttempt(it, false, "此消息的 Argo 记录已移除；没有重新发送")
+				q.withdrawItem(r.PathValue("run"), it)
 				retained[it.ID] = true
-				if !it.NotBefore.IsZero() && it.Target == nil && it.attempt == nil && len(it.Images) == 0 {
-					q.retireLaterID(it.ID)
-				}
 			}
 		}
 		if q.laterErr == "" {

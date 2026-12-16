@@ -317,8 +317,9 @@ func codexQueueRelevant(line []byte) bool {
 	case "":
 		return true
 	case "response_item":
+		// An image-only user message may have no input_text block.
 		return (len(payload) == 0 || string(payload) == "message") &&
-			(!complete || bytes.Contains(line, steerMarkerUser) && bytes.Contains(line, steerMarkerInputText))
+			(!complete || bytes.Contains(line, steerMarkerUser))
 	case "event_msg":
 		switch string(payload) {
 		case "", "task_started", "task_complete", "turn_aborted":

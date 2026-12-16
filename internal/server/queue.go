@@ -172,6 +172,8 @@ type queueDoc struct {
 	// items (bounded to the same sentKeep window as Sent), letting Chat UI
 	// reconcile echoed messages against the exact delivery-time boundary.
 	SentOffsets map[string]int64 `json:"sent_offsets,omitempty"`
+	// A pending launch can retry with the same run ID and original prompt.
+	OpeningWithdrawn bool `json:"opening_withdrawn,omitempty"`
 	// PastedOut: a pasted message the user sent from the terminal (BG200-02).
 	PastedOut *pastedOut `json:"pasted_out,omitempty"`
 	// Notice is an actionable delivery refusal or a paste Loom did not submit
