@@ -1,7 +1,7 @@
 // node --test web/dev/test/ — RV-02: 「把未解决评论交给 Agent」 per repository.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { handoffAgents, handoffTarget } from '../../js/review-format.js';
+import { handoffAgents } from '../../js/review-format.js';
 
 const agents = [
   { run: 'b', cwd: '/w/repos/b/main', state: 'idle' },
@@ -23,19 +23,4 @@ test('with no Agent in the repository, the others are offered for an explicit ch
   assert.deepEqual(own, []);
   assert.deepEqual(others.map((a) => a.run), ['b', 'a-old', 'a-now', 'ax']);
   assert.deepEqual(handoffAgents(agents, '', deps).own, [], 'MR threads without a local repository have no own Agent');
-});
-
-test('the dialog answer maps to the bridge target: a run, skip, or cancelled', () => {
-  assert.deepEqual(handoffTarget({ run: 'a-now' }), { run: 'a-now' });
-  assert.deepEqual(handoffTarget({ terminal: 'hand-started' }), { terminal: 'hand-started' });
-  assert.deepEqual(handoffTarget('skip'), { skip: true });
-  assert.equal(handoffTarget(null), null);
-  assert.equal(handoffTarget({ run: '' }), null);
-});
-
-test('RP-N: an outer repository\'s comments are not handed to an Agent of a repository nested in it', () => {
-  const nested = { ...deps, gitRoots: ['/w', '/w/repos/a/main'] };
-  const { own, others } = handoffAgents([...agents, { run: 'top', cwd: '/w/docs', state: 'idle' }], '/w', nested);
-  assert.deepEqual(own.map((a) => a.run), ['ax', 'b', 'top'], "/w's own Agents only; repos/a/main is a repository of its own");
-  assert.deepEqual(others, []);
 });

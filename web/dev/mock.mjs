@@ -21,7 +21,6 @@ import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { acceptUpgrade, rejectUpgrade } from './ws.mjs';
-import { createReviewMock } from './mock-review.mjs'; // bridge review/pickedAgent (web/docs/review.md)
 import { createForkMock } from './mock-fork.mjs'; // v1.20 fork an agent
 import { browserHttp, browserFeed } from './mock-browser.mjs'; // v1.8 browser pane: the "browser" feed
 import { serveEvents } from './mock-events.mjs'; // GET /api/events: the window socket
@@ -1114,7 +1113,6 @@ function windowFor(wsId, context, window, folders) {
 }
 function bridgeFromPage(w, conn, s) {
   let m; try { m = JSON.parse(s); } catch { return; }
-  if (review.bridge(w, conn, m)) return;
   if (m?.type === 'saveAll') { // v1.17: loomd asks every VS Code window of the workspace to save; no reply
     if (!bridgeLog.has(w.id)) bridgeLog.set(w.id, []);
     bridgeLog.get(w.id).push({ type: 'saveAll', context: m.context, at: Date.now(), delivered: true });
@@ -1133,7 +1131,6 @@ function bridgeFromPage(w, conn, s) {
 
 const uploads = createUploadMock({ home: HOME, sendJSON, fail });
 const forks = createForkMock({ agents, terminals, PROFILES, startAgent, getWs, termInput, viewTerminal, readBody, sendJSON, fail, fast: FAST, bumpAgent });
-const review = createReviewMock({ scopeRoots, bridgeLog, windowOnline: (wsId, ctx, window, folders) => !!windowFor(wsId, ctx, window, folders) });
 const ext = { capabilities: () => [], http: async () => false };
 
 // ---------- HTTP routing ----------

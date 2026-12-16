@@ -2,7 +2,9 @@ import { asset, basename, bus, ensureStylesheet, h, icon, joinPath } from './uti
 import { activeHostID } from './host-client.js';
 import { app } from './state.js';
 import { apiFor } from './api.js';
-import { modal } from './ui.js';
+import { modal, toastError } from './ui.js';
+import { ReviewNotes } from './review-notes.js';
+import { agentRepoLabel } from './review-format.js';
 import { openLocalPath } from './file-links.js';
 import { changeLines } from './change-lines.js';
 
@@ -13,12 +15,14 @@ function numbers(counts) {
     h('span.added', `+${counts.added}`), h('span.removed', `−${counts.removed}`));
 }
 
-function patchView(edit, open) {
+function patchView(edit, open, notes) {
   const lines = changeLines(edit.patch);
   const numbered = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(edit.patch);
   const code = h('div.change-code', { role: 'region', 'aria-label': '文件差异', tabIndex: 0,
     dataset: { numbered },
     onclick: e => {
+      const add = e.target.closest('button[data-annotate]');
+      if (add) return notes.write({ side: add.dataset.side, line: Number(add.dataset.annotate) });
       const line = e.target.closest('button[data-line]')?.dataset.line;
       if (line) open(Number(line));
     },
@@ -36,6 +40,12 @@ function patchView(edit, open) {
         : h('span.change-lineno', newLine || '');
       const node = h('div.change-line', { dataset: { kind } },
         h('span.change-lineno', oldLine || ''), line, h('span.change-text', text || ' '));
+      if (notes && (newLine || oldLine && notes.compare.base)) {
+        const side = newLine ? 'new' : 'old';
+        const label = `批注${newLine ? '新' : '原'}文件第 ${newLine || oldLine} 行`;
+        node.append(h('button.change-annotate', { type: 'button', tabIndex: -1, title: label, 'aria-label': label,
+          dataset: { side, annotate: newLine || oldLine } }, '+'));
+      }
       fragment.append(node);
       first ??= node;
     }
@@ -109,6 +119,7 @@ class ChangeView {
       this.detail.replaceChildren(status(empty));
       return;
     }
+    this.selected = null;
     const list = h('div.change-list');
     const choose = (i) => {
       this.selected?.removeAttribute('aria-current');
@@ -135,13 +146,16 @@ class ChangeView {
         for (const [i, row] of rows.entries()) row.hidden = !files[i].path.toLowerCase().includes(query);
         const match = rows.findIndex(row => !row.hidden);
         none.hidden = match >= 0;
-        if (match >= 0 && this.selected.hidden) choose(match);
+        if (match >= 0 && (!this.selected || this.selected.hidden)) choose(match);
       });
       this.nav.append(filter, none);
     }
     this.nav.append(list);
-    const match = this.source.path && files.findIndex(f => f.absolute === this.source.path || f.path === this.source.path);
-    choose(match > 0 ? match : 0);
+    this.rows = rows;
+    const path = this.requestedPath || this.source.path;
+    const match = path ? files.findIndex(f => f.absolute === path || f.path === path || f.oldPath === path) : 0;
+    if (match >= 0) choose(match);
+    else this.detail.replaceChildren(status(`${basename(path)} 在当前比较中没有改动。可以从列表选择其他文件。`));
   }
   showStatus(message, retry) {
     this.fileRead?.abort();
@@ -159,11 +173,11 @@ class ChangeView {
     } : null;
     const header = h('div.change-file-head', h('div.change-path',
       h('bdi', file.oldPath ? `${file.oldPath} → ${file.path}` : file.path),
-      h('small', [statusText[file.status], file.savedAt && '你也改过', file.alsoBy?.length && '其他会话也改过',
-        file.source === 'shell' && '由命令修改'].filter(Boolean).join(' · '))),
+      h('small', [statusText[file.status], file.source === 'shell' && '由命令修改'].filter(Boolean).join(' · '))),
       open ? h('button.btn.sm', { type: 'button', onclick: () => open() }, '打开文件') : null);
     const body = h('div.change-scroll');
     this.detail.replaceChildren(header, body);
+    const notes = this.fileTools?.(file, header);
     const render = (edits) => {
       body.replaceChildren();
       let index = 0;
@@ -175,7 +189,7 @@ class ChangeView {
           if (edit.truncated) body.append(h('div.change-note', '差异过长，仅展示已保留的部分。'));
           if (edit.write) body.append(h('div.change-note', '写入内容，未记录之前的版本。'));
           if (edit.binary) body.append(status('二进制文件没有文本差异'));
-          else if (edit.patch) body.append(patchView(edit, open));
+          else if (edit.patch) body.append(patchView(edit, open, notes));
           else body.append(status(edit.message || '只记录了文件名，没有可显示的文本差异。'));
         }
         if (index < edits.length) body.append(h('button.btn.sm.change-more', { type: 'button',
@@ -229,7 +243,8 @@ export function openTurnChanges(changes, source) {
 function comparisonCaption(compare) {
   if (compare.kind === 'worktree') return '包含已暂存、未暂存和未跟踪的文件';
   if (compare.kind === 'refs') return [compare.baseRef, compare.headRef].filter(Boolean).join(' → ');
-  if (compare.kind === 'branch') return (compare.baseRef || '共同祖先') + ' → 当前工作区';
+  if (compare.kind === 'branch') return (compare.taskBase ? '任务创建时' : compare.baseRef || '共同祖先') + ' → 当前工作区';
+  if (compare.kind === 'mr') return [compare.baseRef, compare.headRef].filter(Boolean).join(' → ');
   const base = { snapshot: '会话开始时', edit: '首次编辑前', start: '会话开始时的提交', head: '当前提交' }[compare.inferred];
   return `${base || compare.baseRef || '比较起点'} → 当前工作区，可能含其他会话的修改`;
 }
@@ -256,7 +271,7 @@ class GitChanges extends ChangeView {
       type: 'button', title: '刷新仓库和改动', 'aria-label': '刷新仓库和改动', onclick: () => this.discover(),
     }, icon('refresh')));
   }
-  async discover() {
+  async discover(fetch = false) {
     this.listRead?.abort();
     const read = this.listRead = new AbortController();
     const { ws, run } = this.source;
@@ -265,6 +280,23 @@ class GitChanges extends ChangeView {
     this.notice.textContent = '';
     this.showStatus('正在查找仓库…');
     let touched = [];
+    if (this.kind === 'mr') {
+      try {
+        const opened = await this.api.reviewMrOpen({ ws, repo: this.source.review.repo, mr: this.source.review.mr, fetch }, read.signal);
+        if (read.signal.aborted || !this.current()) return;
+        if (!opened.repo) { this.showStatus('工作区内没有匹配此 MR 的仓库。'); return; }
+        if (!opened.spec || opened.needFetch) {
+          const action = h('button.btn.sm', { type: 'button', onclick: () => this.discover(true) }, '获取远端分支');
+          this.detail.replaceChildren(status('该比较缺少本地提交。'), action);
+          return;
+        }
+        this.roots = [{ repo: opened.repo, name: basename(opened.repo) }];
+        this.mrSpec = opened.spec;
+      } catch (error) {
+        if (!read.signal.aborted && this.current()) this.showStatus(error.message, () => this.discover());
+        return;
+      }
+    }
     if (run) {
       try {
         const result = await this.api.reviewAgentRepos(ws, run, read.signal);
@@ -293,13 +325,23 @@ class GitChanges extends ChangeView {
       if (names.has(name)) duplicate.add(name);
       names.add(name);
     }
-    for (const { repo, name } of repos.values()) {
-      this.picker.append(h('option', { value: repo, title: repo }, !name || duplicate.has(name) ? repo : name));
+    for (const item of repos.values()) {
+      const { repo, name } = item;
+      const label = !name || duplicate.has(name) ? repo : name;
+      const text = repos.size > 1 && item.files != null ? agentRepoLabel({ ...item, name: label }) : label;
+      this.picker.append(h('option', { value: repo, title: repo }, text));
     }
     this.picker.hidden = false;
     this.picker.disabled = repos.size === 1;
-    this.picker.value = repos.has(previous) ? previous
-      : (touched.find(r => r.repo === this.preferred && r.files)?.repo || touched[0]?.repo || this.preferred || this.roots[0].repo);
+    const requested = this.source.path || this.source.review?.repo;
+    const preferred = this.preferred;
+    const exact = requested && repos.has(preferred) || touched.some(r => r.repo === preferred && r.files);
+    this.picker.value = repos.has(previous) ? previous : exact ? preferred : touched[0]?.repo || preferred || this.roots[0].repo;
+    const compact = repos.size === 1 && !this.modes.childElementCount;
+    if (compact) {
+      const head = this.dialog.box.querySelector('header');
+      head.insertBefore(this.bar, head.querySelector('.dlg-close'));
+    } else this.body.prepend(this.bar);
     this.load();
   }
   async load() {
@@ -311,29 +353,104 @@ class GitChanges extends ChangeView {
     const read = this.listRead = new AbortController();
     this.showStatus('正在读取改动…');
     const { ws, run, commit } = this.source;
-    this.params = { ws, repo, kind: this.kind };
+    this.params = { ws, repo, kind: this.kind, ...this.mrSpec };
     if (this.kind === 'agent') this.params.run = run;
     const { review } = this.source;
     if (review?.base) this.params.base = review.base;
     if (review?.head) this.params.head = review.head;
     if (commit) Object.assign(this.params, { base: `${commit}^`, head: commit });
     try {
-      const data = await this.api.reviewFiles(this.params, read.signal);
+      const [data, note, sent] = await Promise.all([
+        this.api.reviewFiles(this.params, read.signal),
+        review?.note ? this.api.reviewNote(ws, review.note, read.signal) : null,
+        review?.filter === 'is:untouched' && this.kind === 'agent' ? this.api.reviewSent(ws, run) : null,
+      ]);
       if (read.signal.aborted || !this.current()) return;
-      const files = (data.files || []).map(f => ({
+      this.compare = data.compare;
+      this.requestedPath = note?.path;
+      this.viewed = null;
+      this.marking = new Set();
+      this.viewedError = '';
+      this.viewedButton = null;
+      const paths = sent && new Set((sent.untouched || []).filter(n => n.repo === data.compare.repo || n.repo === repo).map(n => n.path));
+      const files = (data.files || []).filter(f => !paths || paths.has(f.path) || paths.has(f.oldPath)).map(f => ({
         ...f, open: this.kind !== 'refs' && this.kind !== 'mr', absolute: joinPath(repo, f.path),
         counts: f.binary ? null : { added: f.added, removed: f.removed },
       }));
-      this.list({ files, counts: files.length ? data.totals : null }, commit ? `提交 ${commit.slice(0, 10)}` : comparisonCaption(data.compare),
-        commit ? '这次提交没有文件改动。' : this.kind === 'agent' ? '这个仓库没有本会话涉及的文件改动。' : '工作区没有未提交的改动。');
+      const empty = paths ? '没有仍待修改的文件。' : this.kind === 'agent' ? '这个仓库没有本会话涉及的文件改动。'
+        : this.kind === 'worktree' ? '工作区没有未提交的改动。' : '此次比较没有文件改动。';
+      const caption = paths ? '从上次交给 Agent 后尚未修改' : commit ? `提交 ${commit.slice(0, 10)}` : comparisonCaption(data.compare);
+      this.list({ files, counts: files.length && !paths ? data.totals : null }, caption, empty);
+      if (files.length) this.loadViewed(read, files);
     } catch (error) {
       if (read.signal.aborted || !this.current()) return;
       this.showStatus(error.message, () => this.load());
     }
   }
+  async loadViewed(read, files) {
+    const { ws, repo } = this.params;
+    this.viewedScope = { ws, repo, ref: this.compare.head };
+    try {
+      const { paths } = await this.api.reviewViewed(this.viewedScope, read.signal);
+      if (read.signal.aborted || !this.current()) return;
+      this.viewed = new Set(paths);
+      files.forEach((file, i) => {
+        if (file.status !== 'D' && this.viewed.has(file.path)) this.rows[i].classList.add('viewed');
+      });
+      this.syncViewed();
+    } catch (error) {
+      if (read.signal.aborted || !this.current()) return;
+      this.viewedError = error.message;
+      this.syncViewed();
+    }
+  }
+  syncViewed() {
+    const b = this.viewedButton;
+    if (!b) return;
+    const done = this.viewed?.has(b.path);
+    b.disabled = !this.viewed || this.marking?.has(b.path);
+    b.title = this.viewedError || (done ? '取消已看' : '标为已看');
+    b.textContent = done ? '✓ 已看' : '标已看';
+    b.setAttribute('aria-pressed', String(!!done));
+  }
+  async markViewed(path, row) {
+    const { signal } = this.listRead;
+    const viewed = !this.viewed.has(path);
+    this.marking.add(path);
+    this.syncViewed();
+    try {
+      await this.api.setReviewViewed({ ...this.viewedScope, path, viewed });
+      if (signal.aborted || !this.current()) return;
+      if (viewed) this.viewed.add(path); else this.viewed.delete(path);
+      row.classList.toggle('viewed', viewed);
+    } catch (error) {
+      if (!signal.aborted && this.current()) toastError('更新已看状态失败：', error);
+    } finally {
+      if (!signal.aborted) {
+        this.marking.delete(path);
+        this.syncViewed();
+      }
+    }
+  }
+  fileTools(file, header) {
+    this.fileRead = new AbortController();
+    const row = this.selected;
+    this.viewedButton = null;
+    if (file.status !== 'D') {
+      const b = this.viewedButton = h('button.btn.sm.change-viewed', { type: 'button', onclick: () => this.markViewed(file.path, row) });
+      b.path = file.path;
+      header.append(b);
+      this.syncViewed();
+    }
+    if (file.binary) return;
+    const notes = new ReviewNotes(this, file, this.fileRead.signal);
+    header.append(notes.toggle);
+    this.detail.append(notes.panel);
+    return notes;
+  }
   async loadPatch(file, body, render) {
     if (file.binary) { render([file]); return; }
-    const read = this.fileRead = new AbortController();
+    const read = this.fileRead;
     body.append(status('正在读取差异…'));
     try {
       const data = await this.api.reviewPatch({ ...this.params, path: file.path, status: file.status }, read.signal);
