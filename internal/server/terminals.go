@@ -1784,20 +1784,20 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 	var managed *ptyd.Info
 	// The identity, dialog and draft checks can themselves take time. Check
 	// again after those checks, immediately before starting the PTY mutation.
-	send := func(data []byte) error {
+	send := func(data []byte, check func() error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if managed != nil {
-			return s.writeAgentInputContext(ctx, *managed, data, user)
+			return s.writeAgentChecked(ctx, *managed, data, user, check)
 		}
 		if body.automatic && !user {
-			started, err := s.PTY.InputDeliveryContext(ctx, id, data, nil)
+			started, err := s.PTY.InputDeliveryContext(ctx, id, data, check)
 			return originInputResult(data, started, err)
 		}
-		return s.writeOriginInput(ctx, id, data, user)
+		return s.writeOriginChecked(ctx, id, data, user, check)
 	}
-	write := func(data []byte, _ error) error { return send(data) }
+	write := func(data []byte, _ error) error { return send(data, nil) }
 	engine := ""
 	var pending *compactPending
 	var resolvedAlive bool
@@ -1934,11 +1934,12 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 			}
 			allowDraft := !body.Submit && !body.automatic
 			write = func(data []byte, stage error) error {
-				input := func() error { return send(data) }
-				if stage == errAgentWaitingEnter && !(len(data) == 1 && data[0] == '\r') {
-					return s.writeNoHookFollowup(ctx, *cli, id, input)
-				}
-				return s.writeNoHook(ctx, *cli, id, stage, draft, allowDraft, input)
+				return send(data, func() error {
+					if stage == errAgentWaitingEnter && !(len(data) == 1 && data[0] == '\r') {
+						return s.checkNoHookFollowup(ctx, *cli, id)
+					}
+					return s.checkNoHook(ctx, *cli, id, stage, draft, allowDraft)
+				})
 			}
 		} else if engine != "" {
 			managedRun := ""
@@ -1968,7 +1969,9 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 						}
 					}
 				}
-				return s.quickWrite(ctx, info, engine, waiting, &body, func() error { return send(data) })
+				return s.quickWrite(ctx, info, engine, waiting, &body, func(check func() error) error {
+					return send(data, check)
+				})
 			}
 		}
 	}
@@ -2176,9 +2179,9 @@ const automaticInputUnavailable = "Agent 输入框有内容、对话框或尚未
 // the paste, errAgentWaitingEnter before the Enter). The screen decides for
 // every CLI: no dialog on it, and for Claude Code / Codex the cursor in their
 // input box (Codex approvals and CLIs typed by hand leave no native record).
-// A managed run is also checked against its native record, under the hook's
-// lock.
-func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, stage error, body *terminalInput, write func() error) error {
+// A managed run keeps the hook lock through the write. Check the screen
+// after the PTY handshake, when a new dialog may have appeared.
+func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, stage error, body *terminalInput, write func(check func() error) error) error {
 	atInput := func() error {
 		if err := s.screenTakesInputContext(ctx, info.ID, engine, stage, !body.Submit && !body.automatic, body.Submit); err != nil {
 			return err
@@ -2194,13 +2197,15 @@ func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, 
 				return guardRefusal(stage, "原上游错误已不再等待续跑")
 			}
 		}
-		return write()
+		return nil
 	}
 	if m := agentOf(info); m != nil {
 		// The input time before this send: the paste is not an answer.
-		return s.writeUnlessWaiting(ctx, m.Run, info.ID, info.InputAt, dialogRefusal(stage), atInput)
+		return s.writeUnlessWaiting(ctx, m.Run, info.ID, info.InputAt, dialogRefusal(stage), func() error {
+			return write(atInput)
+		})
 	}
-	return atInput()
+	return write(atInput)
 }
 
 // screenTakesInput reads terminal id's screen before a quick command types

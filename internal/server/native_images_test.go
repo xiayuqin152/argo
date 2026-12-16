@@ -455,7 +455,12 @@ func TestNativeImagesManagedErrPastedAndPostPasteUnknown(t *testing.T) {
 	mu.Lock()
 	mode = "idle"
 	mu.Unlock()
+	// Finish the turn submitted by the manual Enter. A second Stop on
+	// the preceding turn does not acknowledge a new message.
+	notificationHook(t, m, "UserPromptSubmit", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Working })
 	notificationHook(t, m, "Stop", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Done })
 	// Kill terminal right after image 1 is written by closing it during waitImagePaste.
 	var closedOnce sync.Once
 	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {

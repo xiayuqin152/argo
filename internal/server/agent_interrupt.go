@@ -55,6 +55,9 @@ var interruptInput = func(s *Server, ctx context.Context, info ptyd.Info, data [
 func (s *Server) agentInterrupt(w http.ResponseWriter, r *http.Request) {
 	res, err := s.interruptAgent(r.Context(), r.PathValue("run"))
 	if err != nil {
+		if uncertainInput(err) {
+			keepAttempt(w)
+		}
 		queueFail(w, err)
 		return
 	}
@@ -73,7 +76,7 @@ func (s *Server) interruptAgent(ctx context.Context, run string) (interruptResul
 		return interruptResult{}, err
 	}
 	defer h.releaseContext(ctx, run, q)
-	terms, err := s.agentTerminalsContext(ctx)
+	terms, err := s.queueTerminals(ctx)
 	if err != nil {
 		return interruptResult{}, err
 	}
@@ -115,14 +118,13 @@ func (s *Server) interruptAgent(ctx context.Context, run string) (interruptResul
 		res.Reason = "idle"
 		return res, nil
 	}
-	if err := interruptInput(s, ctx, t.info, []byte(key)); err != nil {
-		unlockSubmit()
+	err = interruptInput(s, ctx, t.info, []byte(key))
+	unlockSubmit()
+	if err != nil && !uncertainInput(err) {
 		q.mu.Unlock()
 		return interruptResult{}, err
 	}
-	unlockSubmit()
-	res.Sent, res.TurnStartedAt = true, t.view.StateStartedAt
-	q.interrupting = true
+	// A lost ACK can still mean that Esc stopped the turn.
 	// Only messages already queued are held (BG38-01): with none, a later
 	// automatic one reaches the stopped Agent like any idle one.
 	if res.Held = pendingCount(q.doc.Items); res.Held > 0 {
@@ -132,6 +134,12 @@ func (s *Server) interruptAgent(ctx context.Context, run string) (interruptResul
 			log.Printf("queue: 保存打断后的暂停状态失败：%v", err)
 		}
 	}
+	if err != nil {
+		q.mu.Unlock()
+		return interruptResult{}, err
+	}
+	res.Sent, res.TurnStartedAt = true, t.view.StateStartedAt
+	q.interrupting = true
 	q.mu.Unlock()
 	defer func() {
 		q.mu.Lock()

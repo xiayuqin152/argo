@@ -734,6 +734,12 @@ try {
   ok(await ev(checkSides), '多条连续消息和无空格长文本靠右，转发内容独立靠左');
   await size(1080, 975);
   ok(await ev(sharedTitle) && await ev(titleControls), '单个会话与浏览器活动并排时仍只有一行标题');
+  ok(await ev(`(() => {
+    const groups = testPane.chat.el.querySelectorAll('.delegate-group');
+    const summary = groups[groups.length - 1].querySelector('summary');
+    return summary.querySelector('.delegate-fraction').textContent === '4 项进行中'
+      && !summary.querySelector('.delegate-count').textContent && summary.textContent.includes('核对安装包签名');
+  })()`), '同一状态的子任务只报一次数量，保留当前进展');
   const previewInRow = `(() => {
     const c = testPane.chat, bubble = c.receipts.querySelector('summary').getBoundingClientRect();
     const status = c.receiptStatus.getBoundingClientRect();

@@ -97,11 +97,7 @@ func ForkManifest(source model.Manifest) (model.Manifest, error) {
 	switch source.Profile.Engine {
 	case "claude":
 		b = BindExplicit(source)
-		path := b.Transcript
-		if path == "" {
-			path = ClaudeTranscriptPath(claudeHome(source), source.CWD, b.SessionID)
-		}
-		file, err := os.Open(path)
+		file, err := os.Open(claudeTranscript(source, b))
 		if err != nil {
 			return m, errors.New("源 Agent 还没有保存原生上下文：先让它完成一条消息再分叉")
 		}

@@ -164,6 +164,112 @@ func TestAutoContinueReason(t *testing.T) {
 	}
 }
 
+func waitAutoPair(dir, id string) (TaskMeta, TaskMeta) {
+	parent := TaskMeta{ID: id, TaskID: id, Name: "same", Status: TaskDone, Created: time.Now(),
+		Workdir: dir, NativeHome: dir, SessionID: id, AutoPending: true, AutoContinue: 1}
+	next := parent
+	next.ID, next.Prev, next.Resume, next.AutoReason = id+"-next", id, true, autoUnreported
+	next.Status, next.AutoPending, next.AutoContinue = TaskStarting, false, 0
+	return parent, next
+}
+
+func TestTaskWaitAutomaticFamily(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	parent, next := waitAutoPair(taskTestEnvironment(t), "parent")
+	parent.TaskID, next.TaskID = "family", "family"
+	other := next
+	other.ID, other.TaskID, other.Status = "other", "another-family", TaskQueued
+	writeTaskFixture(t, other, "")
+	next.Status = TaskDone
+	next.Coordination = &TaskCoordination{NativeComplete: true}
+	next.Report = &TaskReport{Status: "partial"}
+	writeTaskFixture(t, next, "")
+
+	// A conflicting family must neither obscure the real handoff before
+	// AutoNext is published nor become authoritative through a stale index.
+	for _, index := range []string{"", other.ID} {
+		parent.AutoNext = index
+		writeTaskFixture(t, parent, "")
+		rows, err := WaitTaskResults([]string{parent.ID}, time.Nanosecond)
+		if len(rows) != 1 {
+			t.Fatalf("index %q: got %d rows, err=%v", index, len(rows), err)
+		}
+		if err != nil || rows[0].ID != next.ID || rows[0].Outcome != OutcomePartial {
+			t.Errorf("index %q lost partial successor: id=%q outcome=%q err=%v", index, rows[0].ID, rows[0].Outcome, err)
+		}
+	}
+	if err := StopTask(parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustRead(t, other.ID); got.Status != TaskQueued || got.StopRequested {
+		t.Errorf("stop crossed family: %s", got.Status)
+	}
+}
+
+func TestTaskWaitInvalidIndexAfterScan(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	first, a := waitAutoPair(dir, "scan")
+	second, b := waitAutoPair(dir, "bad")
+	second.AutoNext = "invalid/index"
+	for _, m := range []TaskMeta{first, a, second, b} {
+		writeTaskFixture(t, m, "")
+	}
+	_, err := WaitAnyTask([]string{first.ID, second.ID}, time.Nanosecond, false)
+	if err == nil || !strings.Contains(err.Error(), "invalid task id") {
+		t.Fatalf("invalid index was masked by an earlier scan: %v", err)
+	}
+}
+
+// Measure one wait poll without the 100 ms sleep, including the publication
+// gap where the successor exists but its parent has no AutoNext yet.
+func BenchmarkTaskWaitAutoContinue(b *testing.B) {
+	for _, mode := range []string{"indexed", "unindexed"} {
+		b.Run(mode, func(b *testing.B) {
+			dir := b.TempDir()
+			b.Setenv("XDG_STATE_HOME", dir)
+			save := func(m TaskMeta) {
+				m.ProtocolVersion = TaskProtocolVersion
+				if _, _, err := createTaskDir(func() string { return m.ID }); err != nil {
+					b.Fatal(err)
+				}
+				if err := writeTask(m); err != nil {
+					b.Fatal(err)
+				}
+			}
+			for i := range 128 {
+				save(TaskMeta{ID: fmt.Sprintf("old-%d", i), Status: TaskDone})
+			}
+			ids := make([]string, 8)
+			for i := range ids {
+				ids[i] = fmt.Sprintf("worker-%d", i)
+				parent, next := waitAutoPair(dir, ids[i])
+				if mode == "indexed" {
+					parent.AutoNext, parent.AutoPending = next.ID, false
+				}
+				save(parent)
+				save(next)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, err := WaitAnyTask(ids, time.Nanosecond, false)
+				if err != ErrWaitTimeout || len(rows) != len(ids) {
+					b.Fatalf("wait: %d rows, err=%v", len(rows), err)
+				}
+				for i, row := range rows {
+					if row.ID != ids[i]+"-next" || row.Status != TaskStarting {
+						b.Fatalf("row %d: %s %s", i, row.ID, row.Status)
+					}
+				}
+			}
+		})
+	}
+}
+
 // A text-only round continues the same session once; the continuation's
 // result ends the chain, and wait returns it.
 func TestAutoContinueUnreported(t *testing.T) {

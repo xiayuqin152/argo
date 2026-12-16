@@ -414,7 +414,7 @@ func (s *Server) getQueueItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.queue.releaseContext(ctx, run, q)
-	v := queueItemView{Run: run, State: target.view.State, Ended: target.info.ID == "" || !target.info.Alive}
+	v := queueItemView{Run: run, State: target.view.State, Ended: target.ended()}
 	if i := indexOf(q.doc.Items, id); i >= 0 {
 		v.Item = cloneQueueItem(q.doc.Items[i])
 	} else if i := indexOf(q.later, id); i >= 0 {

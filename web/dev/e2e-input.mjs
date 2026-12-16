@@ -1114,7 +1114,7 @@ try {
   hook('UserPromptSubmit', { prompt: 'private question fixture' });
   hook('PreToolUse', { tool_use_id: 'ask-1', tool_name: 'AskUserQuestion', tool_input: askArgs });
   await until('agent asks', async () => (await queueState()) === 'waiting');
-  await ev(`__loom.agents.openAgentSession(${JSON.stringify(a.agent.run)})`);
+  await ev(`__loom.agents.openDrawer(${JSON.stringify(a.agent.run)})`);
   await untilDom(`[...document.querySelectorAll('.ask .opts .btn')].some((b) => b.textContent === '方案 B')`, 'question with options in the drawer');
   const card = (await api('/api/agents?ws=' + ws.id)).find((c) => c.run === a.agent.run);
   const qid = card.ask.questionID;
@@ -1136,13 +1136,13 @@ try {
   await untilDom(`document.querySelector('.ask .q')?.textContent.includes('还有别的要求') && !!document.querySelector('.ask .ask-reply')`, 'second question with a reply box');
   const beforeFree = inputs.length;
   await ev(`(() => { const i=document.querySelector('.ask .ask-reply'); i.focus(); i.value='加上单元测试'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-  // Agent events re-render the pane while the user types: the reply box
+  // Detail updates re-render the inspector while the user types. The reply box
   // keeps its text and the keyboard.
   await ev(`(() => {
     const i = window.__oldReply = document.querySelector('.ask .ask-reply');
     i.setSelectionRange(1, 4);
     document.querySelector('.ask .q').textContent = '正在刷新';
-    __loom.term.allPanes().find(p => p.kind === 'agent-session' && p.body.contains(i)).render();
+    __loom.agents.patchSessionDetail(${JSON.stringify(a.agent.run)}, {});
   })()`);
   await untilDom(`(() => {
     const i = document.querySelector('.ask .ask-reply');
@@ -1154,6 +1154,7 @@ try {
   await until('free-form reply posted', () => replies.at(-1)?.body.text === '加上单元测试' && replies.at(-1)?.status === 200, 5000);
   await until('free-form reply written', () => inputs.length > beforeFree, 5000);
   assert.ok(inputs.slice(beforeFree).map((x) => x.text).join('').includes('加上单元测试'));
+  await ev('void __loom.agents.closeDrawer()');
   await reset();
   results.push('AG-07: drawer options and the free-form reply go through /reply with the questionID; after the Mac answered, the drawer gets 409, says 已在别处回答 and types nothing');
   // FT118-01: "/" first completes Claude's own commands from loomd's table;

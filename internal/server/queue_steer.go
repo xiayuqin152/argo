@@ -50,7 +50,7 @@ type steerMark struct {
 	Offset int64     `json:"offset"`           // where to read on
 	Seen   bool      `json:"seen,omitempty"`
 
-	ItemKey string `json:"item_key,omitempty"` // Codex record already claimed, including after reload
+	ItemKey string `json:"item_key,omitempty"` // native record already claimed, including after reload
 }
 
 type steerView struct {
@@ -87,7 +87,7 @@ func steerHold(run string, q *runQueue, t target, now time.Time) string {
 	case q.starting:
 		return startingHold
 	case t.engine == "codex" && !dialogsVisible(run):
-		return "这个 Codex 会弹审批框（loom 看不到），插话会落在审批框上"
+		return "当前 Codex 可能弹出审批框，无法安全插话"
 	case t.view.State == state.Waiting:
 		return "Agent 在等你回答"
 	case t.view.State == state.Error:
@@ -174,7 +174,7 @@ func (q *runQueue) steerPending(now time.Time) bool {
 // Each response belongs to the oldest eligible steer with that text. Codex
 // can also log a UserMessage for it, so keep using only the response for text
 // steers and only the typed UserMessage for an image-only steer.
-func scanCodexSteers(path string, marks []steerMark, pending []int) error {
+func scanSteers(engine, path string, marks []steerMark, pending []int) error {
 	st, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -199,22 +199,35 @@ func scanCodexSteers(path string, marks []steerMark, pending []int) error {
 		}
 	}
 	left := len(pending)
-	next, err := items.Scan(path, start, func(e providers.CodexQueueEvent) bool {
-		text := e.Kind == "response" && e.Text != ""
-		imageOnly := e.Kind == "prompt" && e.Text == "" && e.Image
-		if !text && !imageOnly {
-			return false
-		}
+	claim := func(pos int64, key, text string) bool {
 		for _, i := range pending {
 			m := &marks[i]
-			if !m.Seen && e.Offset >= m.Offset && strings.TrimSpace(m.Text) == e.Text {
-				m.Seen, m.ItemKey = true, e.ItemKey()
+			if !m.Seen && pos >= m.Offset && strings.TrimSpace(m.Text) == text {
+				m.Seen, m.ItemKey = true, key
 				left--
 				break
 			}
 		}
 		return left == 0
-	})
+	}
+	var next int64
+	if engine == "claude" {
+		next, err = providers.ScanClaudePrompts(path, start, func(pos int64, id, text string, _ bool) bool {
+			if id != "" {
+				if items[id] {
+					return false
+				}
+				items[id] = true
+			}
+			return claim(pos, id, text)
+		})
+	} else {
+		next, err = items.Scan(path, start, func(e providers.CodexQueueEvent) bool {
+			text := e.Kind == "response" && e.Text != ""
+			imageOnly := e.Kind == "prompt" && e.Text == "" && e.Image
+			return (text || imageOnly) && claim(e.Offset, e.ItemKey(), e.Text)
+		})
+	}
 	if err != nil {
 		return err
 	}
@@ -248,7 +261,8 @@ func (h *queueHub) seeSteers(run string, terms map[string]ptyd.Info) {
 		}
 	}
 	marks := slices.Clone(before)
-	codex := map[string][]int{}
+	type source struct{ engine, path string }
+	groups := map[source][]int{}
 	for i := range marks {
 		m := &marks[i]
 		if m.Seen || now.Sub(m.At) >= steerWatch {
@@ -269,22 +283,14 @@ func (h *queueHub) seeSteers(run string, terms map[string]ptyd.Info) {
 		if m.Path == "" {
 			continue
 		}
-		if engine == "codex" {
-			codex[m.Path] = append(codex[m.Path], i)
+		if engine != "codex" && engine != "claude" {
 			continue
 		}
-		if strings.TrimSpace(m.Text) == "" {
-			m.Seen, m.Offset, err = providers.SawAnyPrompt(engine, m.Path, m.Offset)
-		} else {
-			m.Seen, m.Offset, err = providers.SawPrompt(engine, m.Path, m.Offset, m.Text)
-		}
-		if err != nil {
-			log.Printf("queue %s: steer transcript: %v", run, err)
-			*m = before[i]
-		}
+		key := source{engine, m.Path}
+		groups[key] = append(groups[key], i)
 	}
-	for path, pending := range codex {
-		if err := scanCodexSteers(path, marks, pending); err != nil {
+	for src, pending := range groups {
+		if err := scanSteers(src.engine, src.path, marks, pending); err != nil {
 			log.Printf("queue %s: steer transcript: %v", run, err)
 			for _, i := range pending {
 				marks[i] = before[i]

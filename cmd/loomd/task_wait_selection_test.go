@@ -156,6 +156,42 @@ func TestTaskWaitReportsNewlyBlockedDependency(t *testing.T) {
 	}
 }
 
+func TestTaskWaitUnusedAutoContinueBudget(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	summaryTestEnv(t)
+	// An unrelated damaged record must not prevent collecting a settled
+	// execution that could never have an automatic successor.
+	writeTeamTask(t, providers.TaskMeta{ID: "unrelated"})
+	path, err := providers.TaskFile("unrelated", "meta.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := summaryTestMeta("finished")
+	m.TaskID, m.Prev, m.Again = m.ID, "", ""
+	m.SessionID, m.AutoLimit, m.AutoContinue = "native", 2, 2
+	m.Report.Status = "partial"
+	writeTeamTask(t, m)
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{m.ID, "--summary"}, 4},
+		{[]string{m.ID, "--summary", "--process-only"}, 0},
+	} {
+		out, err := capture(t, func() error { return taskWait(tc.args) })
+		var rows []taskSummary
+		if control.ExitCode(err) != tc.code || json.Unmarshal([]byte(out), &rows) != nil ||
+			len(rows) != 1 || rows[0].ID != m.ID || rows[0].Outcome != providers.OutcomePartial {
+			t.Errorf("wait %v: exit=%d want=%d, output=%q err=%v", tc.args, control.ExitCode(err), tc.code, out, err)
+		}
+	}
+}
+
 func TestTaskWaitActiveTeamSelectionAndReadOnly(t *testing.T) {
 	if isolate(t) {
 		return

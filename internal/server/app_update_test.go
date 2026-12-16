@@ -99,7 +99,8 @@ func TestAppUpdateEndpointsRequireTokenAndPublish(t *testing.T) {
 			t.Errorf("%s: %d %s", target, w.Code, w.Body)
 		}
 	}
-	for _, target := range []string{"/api/app/latest?arch=arm64", "/api/app/download?arch=arm64"} {
+	targets := []string{"/api/app/latest?arch=arm64", "/api/app/download?arch=arm64"}
+	for _, target := range targets {
 		if w := e.do("GET", target, nil, bearer); w.Code != http.StatusNotFound {
 			t.Errorf("%s before publish: %d %s", target, w.Code, w.Body)
 		}
@@ -130,6 +131,21 @@ func TestAppUpdateEndpointsRequireTokenAndPublish(t *testing.T) {
 	}
 	if w.Header().Get("Cache-Control") != "private, no-store" {
 		t.Errorf("latest cache: %q", w.Header().Get("Cache-Control"))
+	}
+
+	// A valid request for a corrupt index is a server error on both routes.
+	m.Arch = "mips"
+	body, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Argo-macos-arm64.json"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range targets {
+		if w := e.do("GET", target, nil, bearer); w.Code != http.StatusInternalServerError {
+			t.Errorf("%s with corrupt arch: %d %s", target, w.Code, w.Body)
+		}
 	}
 }
 

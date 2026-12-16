@@ -417,6 +417,12 @@ func TestTaskSummaryWaitSemantics(t *testing.T) {
 	if err != nil || json.Unmarshal([]byte(out), &followed) != nil || len(followed) != 1 || followed[0].ID != next.ID || followed[0].Prev != old.ID {
 		t.Fatal("wait stopped following the original auto-next chain")
 	}
+	out, err = capture(t, func() error {
+		return taskWait([]string{old.ID, next.ID, "--summary", "--any", "--process-only", "--timeout", "1s"})
+	})
+	if err != nil || json.Unmarshal([]byte(out), &envelope) != nil || len(envelope.Ready) != 1 || envelope.Ready[0].ID != next.ID || len(envelope.Pending) != 0 {
+		t.Fatalf("overlapping automatic chain: exit=%d ready=%d pending=%v", control.ExitCode(err), len(envelope.Ready), envelope.Pending)
+	}
 	out, err = capture(t, func() error { return taskStatus([]string{old.ID, "--summary"}) })
 	var exact taskSummary
 	if err != nil || json.Unmarshal([]byte(out), &exact) != nil || exact.ID != old.ID || exact.AutoNext != next.ID {

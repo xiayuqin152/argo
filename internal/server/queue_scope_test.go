@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -487,7 +488,7 @@ func TestQueueLegacyNativeEchoRequiresOriginalHome(t *testing.T) {
 	check := func(dir string, wantSeen bool, previous ...int64) {
 		t.Helper()
 		mark := rollout(dir)
-		seen, _, _, err := scanCodexPasted(&mark, item.Text, q.nativeInputs(composer, mark))
+		seen, _, _, err := scanCodexPasted(&mark, item.Text, q.earlierInputs(composer, mark))
 		if err != nil || seen != wantSeen {
 			t.Errorf("paste in %s: seen=%v, err=%v", dir, seen, err)
 		}
@@ -501,6 +502,8 @@ func TestQueueLegacyNativeEchoRequiresOriginalHome(t *testing.T) {
 	}
 	check(home, false, 0)
 	check(other, true)
+	expired := sessionQueueDoc{Hidden: []sessionQueueItem{queueSessionItem(item)}}
+	expired.expireHidden(time.Now())
 	// A changed alias must not move the old receipt to the copy.
 	if err := os.Rename(alias, alias+"-old"); err != nil {
 		t.Fatal(err)
@@ -512,6 +515,9 @@ func TestQueueLegacyNativeEchoRequiresOriginalHome(t *testing.T) {
 	q.retainQueueAttempt(item, true, "")
 	q.doc.Items = nil
 	check(other, true)
+	q.hidden, q.doc.inputs = nil, expired.Inputs
+	check(other, true)
+	check(home, false, 0)
 }
 
 func TestQueueKeepsDetachedPasteAndDeliversPendingToNewBinding(t *testing.T) {
@@ -598,6 +604,307 @@ func TestQueueRebindKeepsUnknownHandoffAndUnboundSchedule(t *testing.T) {
 	}
 	if n, err := s.queue.deliverReady(m.ID, terms); n != 1 || err != nil || !slices.Equal(targets, []string{m.RootSessionID, replacement}) || len(writes) != 0 {
 		t.Fatalf("unbound schedule did not follow the run exactly once: n=%d native targets=%v PTY=%d err=%v", n, targets, len(writes), err)
+	}
+}
+
+func TestQueueReadAfterCLIExit(t *testing.T) {
+	s, m, _, writes := queueScopeFixture(t)
+	now := time.Now()
+	if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: m.LaunchID, Exited: &now}); err != nil {
+		t.Fatal(err)
+	}
+	q := mustRunQueue(t, s.queue, m.ID)
+	defer s.queue.release(m.ID, q)
+	appendQueueItem(t, q, m.ID, queueItem{ID: "pending", Text: "later", Submit: true})
+	mux := http.NewServeMux()
+	s.registerQueue(mux)
+	for _, suffix := range []string{"", "/pending"} {
+		w := boundaryRequest(mux, "GET", "/api/agents/"+m.ID+"/queue"+suffix, nil, "")
+		var v struct{ Ended bool }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &v) != nil || !v.Ended || len(writes) != 0 {
+			t.Fatalf("exited CLI, live PTY: %s %d %s", suffix, w.Code, w.Body)
+		}
+	}
+}
+
+func TestQueueRecheckDuringHandshake(t *testing.T) {
+	for _, stage := range []string{"resume", "before-paste", "before-enter", "dialog", "image-dialog", "partial-image"} {
+		t.Run(stage, func(t *testing.T) {
+			s, m, _, writes := queueScopeFixture(t)
+			s.ctx = t.Context()
+			send := queueWriteAgentInput
+			queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
+				switch {
+				case stage == "resume":
+					stubScreen(t, ptyd.Screen{Lines: []string{"› user edit", "", "  ? for shortcuts"}, CursorX: 11}, nil)
+				case stage == "partial-image" && len(writes) == 1:
+					return ptyd.ErrUnavailable
+				case stage == "dialog" && string(data) == "\r", stage == "image-dialog" && len(writes) == 1:
+					stubScreen(t, ptyd.Screen{Lines: []string{"› 1. Yes, proceed (y)", "  2. No (esc)"}}, nil)
+				case stage == "before-paste", stage == "before-enter" && string(data) == "\r":
+					(&codexAgent{e: &env{t: t}, transcript: m.Transcript}).askSync()
+				}
+				return send(s, ctx, info, data, user, check)
+			}
+			if stage == "resume" || stage == "before-paste" {
+				if _, err := resumeDeliver(s, m.ID, "continue", true); !isNotSent(err) || len(writes) != 0 {
+					t.Fatalf("resume wrote into occupied prompt: err=%v writes=%d", err, len(writes))
+				}
+				return
+			}
+			if stage == "image-dialog" {
+				s.attempts = newAttemptCache()
+				mux := http.NewServeMux()
+				s.registerQueue(mux)
+				body := map[string]any{"text": "first", "images": []string{"one.png", "two.png"}, "submit": true, "when": "now"}
+				w := boundaryRequest(mux, "POST", "/api/agents/"+m.ID+"/queue", body, "image-dialog")
+				if w.Code != 409 || !strings.Contains(w.Body.String(), "dialog_enter") || len(writes) != 1 || len(loadSavedQueue(t, m.ID).doc.Items) != 0 {
+					t.Fatalf("mid-image dialog: HTTP %d writes=%d body=%s", w.Code, len(writes), w.Body)
+				}
+				assertNotSent(t, w, false)
+				reloadQueueHub(t, s)
+				again := boundaryRequest(mux, "POST", "/api/agents/"+m.ID+"/queue", body, "image-dialog")
+				if again.Code != 200 || again.Header().Get("X-Loom-Duplicate") != "1" || len(writes) != 1 || <-writes != string(bracketedPaste("one.png ")) {
+					t.Fatalf("partial paste replay: HTTP %d writes=%d", again.Code, len(writes))
+				}
+				return
+			}
+			opt := DeliverOptions{ID: openingPromptID(m.ID), Submit: true, When: "queue", User: true}
+			if stage == "partial-image" {
+				opt.Images = []string{"one.png", "two.png"}
+			}
+			res, err := s.Deliver(m.ID, "first", opt)
+			if err != nil || res.Delivered || res.Pasted != (stage == "before-enter") || res.Note == "" || len(writes) != 1 {
+				t.Fatalf("wrong paste receipt: delivered=%v pasted=%v note=%q writes=%d err=%v", res.Delivered, res.Pasted, res.Note, len(writes), err)
+			}
+			if stage == "partial-image" && (res.Item == nil || res.Item.DeliveryUnknown == "" || !slices.Equal(res.Item.Images, opt.Images)) {
+				t.Fatalf("partial image lost its original body: %+v", res.Item)
+			}
+			reloadQueueHub(t, s)
+			retry, err := s.Deliver(m.ID, "first", opt)
+			if err != nil || retry.Delivered || retry.Note != res.Note || len(writes) != 1 || len(retry.Queue.Sent) != 0 {
+				t.Fatalf("paste retried or marked sent: %+v err=%v writes=%d", retry, err, len(writes))
+			}
+			if stage == "dialog" {
+				q := loadSavedQueue(t, m.ID)
+				if err := q.beginStart(m.ID, queueItem{Text: "first", Submit: true}); err != nil || len(q.doc.Items) != 0 {
+					t.Fatalf("requeued consumed opening: err=%v items=%v", err, q.doc.Items)
+				}
+			}
+		})
+	}
+}
+
+func TestQueueResumeKeepsPageDraft(t *testing.T) {
+	s, m, terms, writes := queueScopeFixture(t)
+	dest, err := s.queue.targetOf(m.ID, terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.setDebates(&debateHub{subs: map[*debateSub]bool{}})
+	clear := pageDraft(t, s, dest.info.ID)
+	q := mustRunQueue(t, s.queue, m.ID)
+	defer s.queue.release(m.ID, q)
+	origin := managedOrigin(m)
+	appendQueueItem(t, q, m.ID, queueItem{ID: "held", Text: "feedback", Target: &origin, Source: "approval", Submit: true})
+	appendQueueItem(t, q, m.ID, queueItem{ID: "user", Text: "user", Submit: true})
+	var calls []string
+	s.Native = nativeHandoffFunc(func(_ context.Context, msg NativeMessage) (bool, error) {
+		calls = append(calls, msg.Text)
+		return true, nil
+	})
+	q.mu.Lock()
+	n, err := s.resumeWithQueue(q, dest)
+	q.mu.Unlock()
+	if err != nil || n != 1 || !slices.Equal(calls, []string{"user"}) {
+		t.Fatalf("resume bypassed page draft: calls=%v n=%d err=%v", calls, n, err)
+	}
+	clear()
+	if n, err := s.queue.deliverReady(m.ID, terms); err != nil || n != 1 || !slices.Equal(calls, []string{"user", "feedback"}) || len(writes) != 0 {
+		t.Fatalf("feedback after draft cleared: calls=%v n=%d err=%v", calls, n, err)
+	}
+}
+
+func TestQueueUnknownBehindPending(t *testing.T) {
+	s, m, terms, writes := queueScopeFixture(t)
+	q := mustRunQueue(t, s.queue, m.ID)
+	defer s.queue.release(m.ID, q)
+	appendQueueItem(t, q, m.ID, queueItem{ID: "first", Text: "first", Submit: true})
+	calls := 0
+	s.Native = nativeHandoffFunc(func(context.Context, NativeMessage) (bool, error) {
+		calls++
+		return false, errors.New("lost acknowledgement")
+	})
+	opt := DeliverOptions{ID: "second", Submit: true, When: "now", User: true}
+	for range 2 {
+		res, err := s.Deliver(m.ID, "second", opt)
+		if err != nil || res.Item == nil || res.Item.DeliveryUnknown == "" || res.Note != unknownDeliveryHold(*res.Item) || res.Queue.Hold != res.Note {
+			t.Errorf("missing unknown receipt: hold=%q note=%q err=%v", res.Queue.Hold, res.Note, err)
+		}
+		n, err := s.queue.deliverReady(m.ID, terms)
+		if err != nil || n != 0 || calls != 1 || len(writes) != 0 || loadSavedQueue(t, m.ID).doc.Native != nil {
+			t.Fatalf("unknown handoff scheduled a retry: n=%d calls=%d err=%v", n, calls, err)
+		}
+	}
+}
+
+func TestQueuePauseAfterUncertainInterrupt(t *testing.T) {
+	s, m, terms, writes := queueScopeFixture(t)
+	s.attempts = newAttemptCache()
+	if res, err := s.Deliver(m.ID, "prior", DeliverOptions{User: true, Submit: true, When: "now"}); err != nil || !res.Delivered || len(writes) != 2 {
+		t.Fatalf("prior input: %+v err=%v", res, err)
+	}
+	<-writes
+	<-writes
+	(&codexAgent{e: &env{t: t}, transcript: m.Transcript}).working()
+	s.agents.refreshRev(m.ID)
+	idle, input := resumeScreen, interruptInput
+	t.Cleanup(func() { interruptInput = input })
+	stubScreen(t, busyScreen, nil)
+	keys := 0
+	interruptInput = func(*Server, context.Context, ptyd.Info, []byte) error {
+		keys++
+		return errAgentInputUnknown
+	}
+	q := mustRunQueue(t, s.queue, m.ID)
+	defer s.queue.release(m.ID, q)
+	appendQueueItem(t, q, m.ID, queueItem{ID: "first", Text: "first", Submit: true})
+	mux := http.NewServeMux()
+	s.registerAgentRoutes(mux)
+	for range 2 {
+		if w := boundaryRequest(mux, "POST", "/api/agents/"+m.ID+"/interrupt", nil, "same-interrupt"); w.Code < 400 || keys != 1 || !loadSavedQueue(t, m.ID).heldNow() {
+			t.Fatalf("lost Esc ack: HTTP %d keys=%d held=%v", w.Code, keys, q.heldNow())
+		}
+	}
+	resumeScreen = idle
+	if err := store.AppendAutoInput(m.ID, model.AutoInput{At: q.doc.HeldAt.Add(-time.Second), Text: "continue", Reason: model.AutoErrorResume}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"auto", "prior", "manual"} {
+		text := "prior"
+		if id == "auto" {
+			text = "continue"
+		}
+		records := queuePromptRecords(text, id, time.Now())
+		appendQueueTranscript(t, m.Transcript, strings.Replace(records, `"role":"user"`, `"role":"user","id":"`+id+`"`, 1))
+		s.agents.refreshRev(m.ID)
+		n, err := s.queue.deliverReady(m.ID, terms)
+		if err != nil || loadSavedQueue(t, m.ID).heldNow() != (id != "manual") || id != "manual" && (n != 0 || len(writes) != 0) {
+			t.Fatalf("pause after %s: n=%d writes=%d err=%v", id, n, len(writes), err)
+		}
+	}
+}
+
+func TestQueueConfirmAfterEdit(t *testing.T) {
+	for _, outcome := range []string{"accepted", "lost-ack"} {
+		t.Run(outcome, func(t *testing.T) {
+			s, m, info := managedInputFixture(t)
+			path := providers.ClaudeTranscriptPath(m.NativeHome, m.CWD, m.RootSessionID)
+			write(t, path, "{}\n")
+			if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: m.RootSessionID, Transcript: path}); err != nil {
+				t.Fatal(err)
+			}
+			terms := map[string]ptyd.Info{m.ID: info}
+			stubQueueTerminals(t, terms)
+			s.attempts = newAttemptCache()
+			mux := http.NewServeMux()
+			s.registerQueue(mux)
+			endpoint := "/api/agents/" + m.ID + "/queue"
+			post := func() DeliverResult {
+				t.Helper()
+				body := map[string]any{"text": "draft", "submit": true, "when": "now"}
+				w := boundaryRequest(mux, "POST", endpoint, body, "draft-attempt")
+				var r DeliverResult
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &r) != nil || r.Item == nil {
+					t.Fatalf("attempt: HTTP %d %s", w.Code, w.Body)
+				}
+				return r
+			}
+			send := queueWriteAgentInput
+			t.Cleanup(func() { queueWriteAgentInput = send })
+			var input, box string
+			refuseEnter := false
+			queueWriteAgentInput = func(_ *Server, _ context.Context, _ ptyd.Info, data []byte, _ bool, check func() error) error {
+				rule := strings.Repeat("─", 40)
+				stubScreen(t, ptyd.Screen{Lines: []string{rule, "❯ " + box, rule}, CursorX: 2 + len(box), CursorY: 1}, nil)
+				if err := check(); err != nil {
+					return markNotSent(err)
+				}
+				if string(data) == "\r" && refuseEnter {
+					return markNotSent(ptyd.ErrUnavailable)
+				}
+				input += string(data)
+				if box != "" && outcome == "lost-ack" {
+					return errAgentInputUnknown
+				}
+				return nil
+			}
+			if r, err := s.Deliver(m.ID, "draft", DeliverOptions{When: "now", User: true, Submit: true}); err != nil || !r.Delivered {
+				t.Fatalf("earlier Enter: %+v err=%v", r, err)
+			}
+			input, refuseEnter = "", true
+			draft := post()
+			if !draft.Pasted || draft.Delivered || input != string(bracketedPaste("draft")) {
+				t.Fatalf("precondition: %+v input=%q", draft, input)
+			}
+
+			// The earlier Enter echoes after the draft is pasted. The user
+			// edits the box during the handshake of the confirmation request.
+			q := loadSavedQueue(t, m.ID)
+			q.doc.HeldAt = time.Now().UTC()
+			if err := q.save(m.ID); err != nil {
+				t.Fatal(err)
+			}
+			reloadQueueHub(t, s)
+			appendQueueTranscript(t, path, userRecord("prior", "draft")+"\n")
+			input, box, refuseEnter = "", "draft edited", false
+			url := endpoint + "/" + draft.Item.ID + "/send"
+			if w := boundaryRequest(mux, "POST", url, nil, ""); w.Code != 409 || input != "" || !loadSavedQueue(t, m.ID).heldNow() {
+				t.Fatalf("edited draft acknowledged or submitted: HTTP %d input=%q", w.Code, input)
+			}
+			box = "draft"
+			w := boundaryRequest(mux, "POST", url, nil, "")
+			if outcome == "accepted" {
+				if w.Code != 200 || input != "\r" || loadSavedQueue(t, m.ID).heldNow() {
+					t.Fatalf("manual confirmation: HTTP %d input=%q", w.Code, input)
+				}
+				return
+			}
+			if w.Code != 500 || input != "\r" {
+				t.Fatalf("lost Enter: HTTP %d input=%q %s", w.Code, input, w.Body)
+			}
+			input = ""
+			reloadQueueHub(t, s)
+			s.attempts = newAttemptCache()
+			retry := post()
+			if retry.Pasted || retry.Delivered || retry.Item.Pasted != nil || retry.Item.DeliveryUnknown == "" || retry.Item.ID != draft.Item.ID {
+				t.Errorf("unknown Enter still offers confirmation: pasted=%v item=%+v", retry.Pasted, retry.Item)
+			}
+			n, err := s.queue.deliverReady(m.ID, terms)
+			if w := boundaryRequest(mux, "POST", url, nil, ""); w.Code != 409 || n != 0 || err != nil || len(input) != 0 {
+				t.Fatalf("retried unknown Enter: HTTP %d n=%d err=%v input=%q", w.Code, n, err, input)
+			}
+		})
+	}
+}
+
+func TestQueueRejectedSendKeepsPause(t *testing.T) {
+	s, m, _, writes := queueScopeFixture(t)
+	q := mustRunQueue(t, s.queue, m.ID)
+	defer s.queue.release(m.ID, q)
+	q.doc.HeldAt = time.Now().UTC()
+	appendQueueItem(t, q, m.ID, queueItem{ID: "held", Text: "held", Submit: true})
+	mux := http.NewServeMux()
+	s.registerQueue(mux)
+	url := "/api/agents/" + m.ID + "/queue/"
+	if _, err := s.Deliver(m.ID, "held", DeliverOptions{ID: "held", User: true, Submit: true}); err != nil || !loadSavedQueue(t, m.ID).heldNow() {
+		t.Errorf("duplicate released pause: %v", err)
+	}
+	if w := boundaryRequest(mux, "POST", url+"missing/send", nil, ""); w.Code != 404 || !loadSavedQueue(t, m.ID).heldNow() {
+		t.Errorf("missing item released pause: HTTP %d", w.Code)
+	}
+	if w := boundaryRequest(mux, "POST", url+"held/send", nil, ""); w.Code != 200 || loadSavedQueue(t, m.ID).heldNow() || len(writes) != 2 {
+		t.Fatalf("explicit send: HTTP %d writes=%d", w.Code, len(writes))
 	}
 }
 

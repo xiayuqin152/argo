@@ -31,10 +31,35 @@ func TestResumeQueuesUseFinalBindingInOriginalWorkspace(t *testing.T) {
 			check(old.NativeHome, id, old.ID)
 			next.Transcript = old.Transcript
 			if engine == "claude" {
+				// Before the first hook the launch ID is only evidence for
+				// Claude's project, even within a single workspace and home.
+				launch := old
+				launch.Transcript = ""
+				if err := store.Write(old.ID, "manifest.json", launch); err != nil {
+					t.Fatal(err)
+				}
+				check(old.NativeHome, id, old.ID)
+				launch.CWD = filepath.Join(old.CWD, "nested")
+				if err := os.Mkdir(launch.CWD, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Write(old.ID, "manifest.json", launch); err != nil {
+					t.Fatal(err)
+				}
+				check(old.NativeHome, id)
+				if err := store.Write(old.ID, "manifest.json", old); err != nil {
+					t.Fatal(err)
+				}
 				// A worktree hook can name a nonexistent project file even
 				// though Claude is still appending to the original transcript.
 				synthetic := filepath.Join(old.NativeHome, "projects", "worktree", id+".jsonl")
 				if err := store.Write(old.ID, "binding.json", providers.Binding{SessionID: id, Transcript: synthetic}); err != nil {
+					t.Fatal(err)
+				}
+				check(old.NativeHome, id, old.ID)
+			} else {
+				// Codex can record just the rollout path after switching threads.
+				if err := store.Write(old.ID, "binding.json", providers.Binding{Transcript: old.Transcript}); err != nil {
 					t.Fatal(err)
 				}
 				check(old.NativeHome, id, old.ID)

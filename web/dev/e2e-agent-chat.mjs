@@ -247,7 +247,9 @@ async function exerciseTaskProgress(page, pane, id) {
  }, id);
  try {
   await until(() => group.count().then(n => n === 1), 'script task progress appears in the conversation');
-  ok(await group.evaluate(el => !el.open && !el.querySelector('.delegate-line') && el.innerText.includes('0/13 完成')), 'script tasks start collapsed without per-task rendering');
+  ok(await group.evaluate(el => !el.open && !el.querySelector('.delegate-line') &&
+    el.querySelector('.delegate-fraction')?.textContent === '13 项进行中' && !el.querySelector('.delegate-count')?.textContent),
+   'script tasks start collapsed with one running count and no per-task rendering');
   const summary = group.locator(':scope > summary');
   await summary.press('Enter');
   await until(() => group.locator('.delegate-line').count().then(n => n === 12), 'one screen of task summaries on keyboard expand');

@@ -313,7 +313,8 @@ func TestPendingLaunchOpeningImagesSurviveRetry(t *testing.T) {
 	// opening, so the next retry must find it even with fresh in-memory hubs.
 	stop := errors.New("fixture stopped before terminal creation")
 	s.AgentEnv = func(model.Manifest) ([]string, error) { return nil, stop }
-	for range 2 {
+	retry := func() []queueItem {
+		t.Helper()
 		s.launches = newLaunchHub(s)
 		reloadQueueHub(t, s)
 		launchPersistenceRequest(t, mux, http.MethodPost, "/api/launches/"+id+"/retry", http.StatusAccepted)
@@ -322,10 +323,20 @@ func TestPendingLaunchOpeningImagesSurviveRetry(t *testing.T) {
 		if err != nil || rec.State != launchBlocked || !strings.Contains(rec.Error, stop.Error()) {
 			t.Fatalf("retried launch: %+v (%v)", rec, err)
 		}
-		items := loadSavedQueue(t, id).doc.Items
+		return loadSavedQueue(t, id).doc.Items
+	}
+	for range 2 {
+		items := retry()
 		if len(items) != 1 || items[0].ID != openingPromptID(id) || items[0].Text != "caption" || !slices.Equal(items[0].Images, images) {
 			t.Fatalf("retried opening: %+v", items)
 		}
+	}
+
+	// Retrying a failed launch must respect withdrawal of the saved opening.
+	stubQueueTerminals(t, nil)
+	launchPersistenceRequest(t, mux, http.MethodDelete, "/api/agents/"+id+"/queue/"+openingPromptID(id), http.StatusOK)
+	if items := retry(); len(items) != 0 {
+		t.Fatalf("launch retry restored withdrawn opening: %+v", items)
 	}
 }
 

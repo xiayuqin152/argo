@@ -44,7 +44,7 @@ func (q *runQueue) beginStart(run string, opening queueItem) error {
 	defer q.mu.Unlock()
 	// Pending worktree launches keep their run ID when a failed launch is retried.
 	id := openingPromptID(run)
-	if opening.hasContent() && indexOf(q.doc.Items, id) < 0 && !slices.Contains(q.doc.Sent, id) {
+	if opening.hasContent() && !q.doc.OpeningWithdrawn && indexOf(q.doc.Items, id) < 0 && !slices.Contains(q.doc.Sent, id) && !q.isHiddenID(id) {
 		opening.ID, opening.Created = id, time.Now().UTC()
 		if err := q.appendItem(run, opening); err != nil {
 			return err

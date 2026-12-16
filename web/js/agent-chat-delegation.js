@@ -290,18 +290,20 @@ export class ChatDelegations {
       if (group.dataset.tone !== tone) group.dataset.tone = tone;
       const focus = rows.find(row => row.preview) || rows.find(isOngoing);
       group.activeTitle = focus?.title;
+      const sharedState = rows.every(row => row.tone === rows[0].tone) ? rows[0].state : '';
       setText(group.heading, total === 1 ? rows[0].title : '子任务');
-      setText(group.fraction, total === 1 ? '' : `${done}/${total} 完成`);
+      setText(group.fraction, total === 1 ? '' : sharedState ? `${total} 项${sharedState}` : `${done}/${total} 完成`);
       const current = [total > 1 && focus?.title, focus?.preview].filter(Boolean).join(' · ');
       setText(group.current, current);
       if (!progress.since) setText(group.duration, '');
       const counts = [];
-      if (active) counts.push(`${active} 进行中`);
-      if (blocked) counts.push(`${blocked} 受阻`);
-      if (failed) counts.push(`${failed} 失败`);
-      if (stopped) counts.push(`${stopped} 停止`);
-      if (!counts.length && !done && rows.every(row => row.state === rows[0].state)) counts.push(rows[0].state);
-      setText(group.count, total === 1 ? rows[0].state : counts.join(' · '));
+      if (!sharedState) {
+        if (active) counts.push(`${active} 进行中`);
+        if (blocked) counts.push(`${blocked} 受阻`);
+        if (failed) counts.push(`${failed} 失败`);
+        if (stopped) counts.push(`${stopped} 停止`);
+      }
+      setText(group.count, total === 1 ? sharedState : counts.join(' · '));
       // One model repeated on every row adds no distinction.
       const model = rows.find(row => row.model)?.model;
       group.classList.toggle('delegate-mixed', rows.some(row => row.model && row.model !== model));

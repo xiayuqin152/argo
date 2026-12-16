@@ -19,7 +19,7 @@ import (
 func (s *Server) appLatest(w http.ResponseWriter, r *http.Request) {
 	arch := r.URL.Query().Get("arch")
 	if !appupdate.ValidArch(arch) {
-		failAppUpdate(w, appupdate.ErrInvalidArch)
+		writeError(w, http.StatusBadRequest, appupdate.ErrInvalidArch)
 		return
 	}
 	m, err := appupdate.Latest(arch)
@@ -34,7 +34,7 @@ func (s *Server) appLatest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) appDownload(w http.ResponseWriter, r *http.Request) {
 	arch := r.URL.Query().Get("arch")
 	if !appupdate.ValidArch(arch) {
-		failAppUpdate(w, appupdate.ErrInvalidArch)
+		writeError(w, http.StatusBadRequest, appupdate.ErrInvalidArch)
 		return
 	}
 	m, f, err := appupdate.Open(arch)
@@ -58,8 +58,8 @@ func (s *Server) appDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, m.File, st.ModTime(), io.NewSectionReader(f, 0, m.Size))
 }
 
-// failAppUpdate keeps the two app-update statuses out of the generic fail()
-// switch: no published package is a 404, a bad arch is the caller's mistake.
+// The query arch was already checked. An invalid arch in the published
+// manifest is a server error, like any other corrupt field.
 func failAppUpdate(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, appupdate.ErrNoRelease):
@@ -69,8 +69,6 @@ func failAppUpdate(w http.ResponseWriter, err error) {
 		// state directory, not "no package published"; the Mac must not treat
 		// it as up to date.
 		writeError(w, http.StatusInternalServerError, errors.New("更新包文件缺失，manifest 与状态目录不一致"))
-	case errors.Is(err, appupdate.ErrInvalidArch):
-		writeError(w, http.StatusBadRequest, err)
 	default:
 		fail(w, err)
 	}

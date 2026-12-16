@@ -8,6 +8,7 @@ package server
 // rules apply.
 
 import (
+	"context"
 	"errors"
 	"log"
 	"os"
@@ -48,11 +49,23 @@ func runsOfSession(m model.Manifest, home, session string) ([]string, error) {
 		} else if err != nil {
 			continue
 		}
+		if r.Profile.Engine == "codex" && b.SessionID == "" && b.Transcript != "" {
+			b = providers.CodexRootBinding(home, "", b)
+		}
 		if b.SessionID != session || !providers.SameSessionDir(providers.RunSessionHomeFor(r, b), home) {
 			continue
 		}
-		if b.Transcript != "" && m.Transcript != "" && !providers.SameSessionDir(providers.RunTranscriptFor(r, b), m.Transcript) {
-			continue
+		if m.Transcript != "" {
+			if r.Profile.Engine == "claude" && b.Transcript == "" {
+				// No hook yet. A launch only identifies this project's
+				// transcript, even when a sibling uses the same session ID.
+				files := providers.ClaudeLaunchTranscripts(context.Background(), home, r.CWD, session)
+				if !slices.ContainsFunc(files, func(path string) bool { return providers.SameSessionDir(path, m.Transcript) }) {
+					continue
+				}
+			} else if b.Transcript != "" && !providers.SameSessionDir(providers.RunTranscriptFor(r, b), m.Transcript) {
+				continue
+			}
 		}
 		out = append(out, r.ID)
 	}
@@ -82,6 +95,32 @@ func (h *queueHub) adopt(run string, from []string) (int, error) {
 	return moved, nil
 }
 
+// Enter can land between the last live poll and terminal close. With no
+// composer to check, require an exact prompt in the original transcript.
+func (q *runQueue) reconcileResumePaste(src string) error {
+	head := q.pastedHead()
+	if head == nil || !movable(*head) {
+		return nil
+	}
+	it := cloneQueueItem(*head)
+	mark := it.Pasted
+	if err := mark.bindCurrent(src, q.doc.CodexClear, false); errors.Is(err, errWakeOrigin) {
+		return q.parkPasted(src)
+	} else if err != nil || !it.Submit || mark.Path == "" || len(it.Images) != 0 {
+		return err
+	}
+	m, err := store.ManifestReadOnly(src)
+	if err != nil {
+		return err
+	}
+	t := target{run: src, manifest: m, session: mark.Session}
+	seen, edited, _, err := mark.scanPrompt(it.Text, q.earlierInputs(t, *mark))
+	if err != nil || !seen || edited || mark.Engine == "codex" && !mark.progress.confirmed {
+		return err
+	}
+	return q.pastedOut(t, it, false, false)
+}
+
 func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error) {
 	q, err := h.get(src)
 	if err != nil {
@@ -91,16 +130,8 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 	// Lock order: the source, then the new run (never a source itself).
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	// The source may have closed before its last delivery poll. Unlike
-	// a live poll, a transfer cannot wait out an unbound composer.
-	if it := q.pastedHead(); it != nil && movable(*it) {
-		if err := it.Pasted.checkCurrent(src); errors.Is(err, errWakeOrigin) {
-			if err := q.parkPasted(src); err != nil {
-				return 0, err
-			}
-		} else if err != nil {
-			return 0, err
-		}
+	if err := q.reconcileResumePaste(src); err != nil {
+		return 0, err
 	}
 	dst.mu.Lock()
 	defer dst.mu.Unlock()
@@ -145,10 +176,6 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 	}
 	room := queueMaxItems - len(dst.doc.Items) - len(dst.later)
 	take, keep, dropped := splitDedup(q.doc.Items, &room, seen)
-	take = slices.Clone(take)
-	for i := range take {
-		take[i].Pasted = nil // the new run's input box does not hold it
-	}
 	var takeLater, keepLater, droppedLater []queueItem
 	laterDropped := false
 	if q.laterErr == "" && dst.laterErr == "" {
@@ -176,7 +203,14 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 			log.Printf("queue %s: undo of a failed move from %s: %v", run, src, err)
 		}
 	}
-	dst.doc.Items = append(append([]queueItem{}, dst.doc.Items...), take...)
+	dst.doc.Items = slices.Clone(dst.doc.Items)
+	for _, it := range take {
+		if it.Pasted != nil && it.Submit {
+			it.DeliveryUnknown = "原终端关闭前已粘贴，无法确认是否手动提交，请核对会话记录"
+		}
+		it.Pasted = nil // the new run's input box does not hold it
+		dst.doc.Items = append(dst.doc.Items, it)
+	}
 	dst.later = append(append([]queueItem{}, dstLater...), takeLater...)
 	if err := saveDst(); err != nil {
 		undoDst()

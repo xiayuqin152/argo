@@ -12,16 +12,18 @@ import (
 	"loom/internal/agent/providers"
 )
 
-// queueInput is a Codex write's transcript boundary. Keep a digest so hiding
+// queueInput is a submitted prompt's transcript boundary. Keep a digest so hiding
 // an accepted handoff can erase its text without losing echo correlation.
 type queueInput struct {
-	Launch   string  `json:"launch,omitempty"`
-	Path     string  `json:"path"` // empty until the first rollout after /clear
-	Offset   int64   `json:"offset"`
-	Key      string  `json:"key"`
-	Previous []int64 `json:"previous,omitempty"` // earlier writes of the same prompt
+	Launch   string       `json:"launch,omitempty"`
+	Path     string       `json:"path"` // empty until the first rollout after /clear
+	File     transcriptID `json:"file,omitzero"`
+	Offset   int64        `json:"offset"`
+	Key      string       `json:"key"`
+	Image    bool         `json:"image,omitempty"`
+	Previous []int64      `json:"previous,omitempty"` // earlier writes of the same prompt
 
-	observation *codexObservation // in-memory only, protected by q.mu
+	observation *queueObservation // in-memory only, protected by q.mu
 }
 
 func queuePromptKey(text string) string {
@@ -42,38 +44,60 @@ func codexHomeMatches(saved, transcript string) bool {
 	return saved == "" || home == "" || saved == home || providers.SameSessionDir(saved, home)
 }
 
-func queueInputOf(m model.Manifest, text string, clear *codexClear) *queueInput {
-	if m.Profile.Engine != "codex" {
+func queueInputOf(m model.Manifest, text string, clear *codexClear, images ...string) *queueInput {
+	if noHooks(m.Profile.Engine) {
 		return nil
 	}
-	b := providers.BindExplicit(m)
-	in := queueInputAt(m.LaunchID, providers.SessionDir(b.Transcript), text)
+	_, b := managedBinding(m)
+	in := queueInputAt(m.LaunchID, providers.SessionDir(providers.RunTranscriptFor(m, b)), text, images...)
 	if in != nil && clear.blocks(m, b) {
 		// The next rollout starts with this submission, with no earlier handoffs.
-		in.Path, in.Offset = "", 0
+		in.Path, in.Offset, in.File = "", 0, transcriptID{}
 	}
 	return in
 }
 
-func queueInputAt(launch, path, text string) *queueInput {
-	if strings.TrimSpace(text) == "" || providers.CodexSlashCommand(text) {
+func queueInputAt(launch, path, text string, images ...string) *queueInput {
+	if len(images) == 0 && (strings.TrimSpace(text) == "" || providers.CodexSlashCommand(text)) {
 		return nil
 	}
-	if end, ok := transcriptEOF(path); ok {
-		return &queueInput{Launch: launch, Path: path, Offset: end, Key: queuePromptKey(text)}
+	if st, ok := transcriptBoundary(path); ok {
+		return &queueInput{Launch: launch, Path: path, File: st.transcriptID(), Offset: st.size, Key: queuePromptKey(text), Image: len(images) > 0}
 	}
 	return nil
 }
 
-func (q *runQueue) submissionInput(id string, in *queueInput) *queueInput {
-	if in == nil {
+func (in queueInput) sameRollout(path string, file transcriptID) bool {
+	return (in.File == (transcriptID{}) || in.File == file) && sameQueueTranscript(in.Path, path)
+}
+
+// The first Enter after /clear may precede the new rollout. Pin it when
+// the first subsequent submission or poll observes the new binding.
+func (doc *queueDoc) bindInputs(launch, path string, file transcriptID) {
+	for i := range doc.inputs {
+		if in := &doc.inputs[i]; in.Path == "" && in.Launch == launch {
+			in.Path, in.File = path, file
+		}
+	}
+}
+
+// Only the latest submit needs the earlier offsets. Keep the individual
+// PTY and native receipts independent of that history.
+func (q *runQueue) submissionInput(id string, boundary *queueInput) *queueInput {
+	if boundary == nil {
 		return nil
 	}
+	in := *boundary
+	in.Previous = nil
+	q.doc.bindInputs(in.Launch, in.Path, in.File)
 	add := func(previous *queueInput, home string) {
 		if previous != nil && previous.Key == in.Key && previous.Launch == in.Launch &&
-			previous.Offset <= in.Offset && codexHomeMatches(home, in.Path) && sameQueueTranscript(previous.Path, in.Path) {
+			previous.Offset <= in.Offset && codexHomeMatches(home, in.Path) && previous.sameRollout(in.Path, in.File) {
 			in.Previous = append(in.Previous, previous.Offset)
 		}
+	}
+	for i := range q.doc.inputs {
+		add(&q.doc.inputs[i], "")
 	}
 	for _, earlier := range q.doc.Items {
 		if earlier.ID != id && earlier.Native != nil {
@@ -84,31 +108,34 @@ func (q *runQueue) submissionInput(id string, in *queueInput) *queueInput {
 		add(row.NativeInput, row.NativeHome)
 	}
 	slices.Sort(in.Previous)
-	return in
+	return &in
 }
 
 // A native handoff can generate a response and a UserMessage, or just one
 // of them. An unmatched half can only pair with a record in the same turn.
-type codexEchoes struct {
+type promptEchoes struct {
 	offsets    []int64
 	kind, turn string
 	unpaired   int
+	image      bool
 }
 
 // The persisted write boundaries stay fixed. While polling, resume at the
 // last complete line with the turn and the outstanding echoes at that line.
-type codexObservation struct {
+type queueObservation struct {
 	stamp               fileStamp
 	next                int64
-	items               providers.CodexQueueItems
-	earlier             map[string]codexEchoes
+	started             int64
+	items               providers.CodexQueueItems // Codex item keys or Claude IDs consumed by earlier writes
+	earlier             map[string]promptEchoes
 	active, matched     string
+	response, item      string // untagged response awaiting its UserMessage
 	ended, legacyPrompt bool
 }
 
-func (o *codexObservation) takeEarlier(key string, record providers.CodexQueueEvent) bool {
+func (o *queueObservation) takeEarlier(key string, record providers.CodexQueueEvent) bool {
 	e, ok := o.earlier[key]
-	if !ok || record.Image {
+	if !ok || record.Image && !e.image {
 		return false
 	}
 	if record.Turn != "" && e.turn != "" && record.Turn != e.turn {
@@ -116,6 +143,10 @@ func (o *codexObservation) takeEarlier(key string, record providers.CodexQueueEv
 	}
 	if e.unpaired > 0 && e.kind != record.Kind {
 		e.unpaired--
+		if e.unpaired == 0 && len(e.offsets) == 0 {
+			delete(o.earlier, key)
+			return true
+		}
 	} else {
 		if len(e.offsets) == 0 || e.offsets[0] > record.Offset {
 			return false
@@ -128,12 +159,12 @@ func (o *codexObservation) takeEarlier(key string, record providers.CodexQueueEv
 	return true
 }
 
-func (o *codexObservation) continues(stamp fileStamp) bool {
+func (o *queueObservation) continues(stamp fileStamp) bool {
 	return o != nil && stamp.dev == o.stamp.dev && stamp.ino == o.stamp.ino &&
 		(stamp == o.stamp || stamp.size > o.stamp.size && stamp.size >= o.next)
 }
 
-func (o *codexObservation) scan(path string, stamp fileStamp, visit func(providers.CodexQueueEvent) bool) error {
+func (o *queueObservation) scan(path string, stamp fileStamp, visit func(providers.CodexQueueEvent) bool) error {
 	if o.stamp == stamp {
 		return nil
 	}
@@ -142,7 +173,7 @@ func (o *codexObservation) scan(path string, stamp fileStamp, visit func(provide
 		o.legacyPrompt = false
 		switch e.Kind {
 		case "start":
-			o.active = e.Turn
+			o.active, o.started = e.Turn, e.Offset
 		case "complete", "abort":
 			if e.Turn == o.matched && (o.matched != "" || legacyPrompt) {
 				o.ended = true
@@ -157,6 +188,7 @@ func (o *codexObservation) scan(path string, stamp fileStamp, visit func(provide
 			}
 			return visit(e)
 		}
+		o.response, o.item = "", ""
 		// A handoff may have no start record. An unrelated end must
 		// not separate its response from its UserMessage.
 		for key, pending := range o.earlier {
@@ -182,16 +214,18 @@ func (o *codexObservation) scan(path string, stamp fileStamp, visit func(provide
 // Order and turn identity work for equally stamped or unstamped records.
 func (in *queueInput) codexSubmitEnded() bool {
 	stamp := statStamp(in.Path)
-	if !stamp.ok || stamp.size <= in.Offset {
+	if !stamp.ok || stamp.size <= in.Offset || in.File != (transcriptID{}) && stamp.transcriptID() != in.File {
 		in.observation = nil
 		return false
 	}
 	o := in.observation
 	if !o.continues(stamp) {
-		o = &codexObservation{next: in.Offset, items: providers.CodexQueueItems{}}
+		o = &queueObservation{next: in.Offset, items: providers.CodexQueueItems{}}
 		if len(in.Previous) > 0 {
 			o.next = in.Previous[0]
-			o.earlier = map[string]codexEchoes{in.Key: {offsets: in.Previous}}
+			// The offsets include captions. A UserMessage carrying the image
+			// may precede its text-only response.
+			o.earlier = map[string]promptEchoes{in.Key: {offsets: in.Previous, image: true}}
 		}
 	}
 	err := o.scan(in.Path, stamp, func(e providers.CodexQueueEvent) bool {
@@ -214,9 +248,22 @@ func (in *queueInput) codexSubmitEnded() bool {
 	return o.ended && o.active == ""
 }
 
-// nativeInputs snapshots earlier accepted or uncertain handoffs for this
-// composer, including hidden receipts whose text has already been erased.
-// The caller holds q.mu; the transcript walk uses only the copied boundaries.
+// Snapshot the earlier writes under q.mu. The transcript scan can then
+// run unlocked, including for native receipts that no longer store text.
+func (q *runQueue) earlierInputs(t target, mark pastedMark) []queueInput {
+	return q.appendInputs(q.nativeInputs(t, mark), t, mark)
+}
+
+func (q *runQueue) appendInputs(inputs []queueInput, t target, mark pastedMark) []queueInput {
+	q.doc.bindInputs(t.manifest.LaunchID, mark.Path, mark.File)
+	for _, in := range q.doc.inputs {
+		if in.Launch == t.manifest.LaunchID && in.Offset <= mark.Offset && in.sameRollout(mark.Path, mark.File) {
+			inputs = append(inputs, in)
+		}
+	}
+	return inputs
+}
+
 func (q *runQueue) nativeInputs(t target, mark pastedMark) []queueInput {
 	if mark.Engine != "codex" {
 		return nil
@@ -228,7 +275,7 @@ func (q *runQueue) nativeInputs(t target, mark pastedMark) []queueInput {
 		}
 		if in == nil && it.Text != "" { // visible handoff saved before cursor capture
 			inputs = append(inputs, queueInput{Path: mark.Path, Offset: mark.Offset, Key: queuePromptKey(it.Text)})
-		} else if in != nil && (in.Launch == "" || in.Launch == t.manifest.LaunchID) {
+		} else if in != nil && (in.Launch == "" || in.Launch == t.manifest.LaunchID) && in.sameRollout(mark.Path, mark.File) {
 			inputs = append(inputs, *in)
 		}
 	}
@@ -243,64 +290,241 @@ func (q *runQueue) nativeInputs(t target, mark pastedMark) []queueInput {
 	return inputs
 }
 
-type codexPaste struct {
-	codexObservation
-	inputs       []queueInput
-	seen, edited bool
+// scanPrompts consumes the echoes owed to earlier writes. Only the native
+// records that create user turns can release a hold.
+func (o *queueObservation) scanPrompts(mark pastedMark, visit func(pos int64, id, text string) bool) error {
+	if mark.Engine == "codex" {
+		return o.scan(mark.Path, statStamp(mark.Path), func(e providers.CodexQueueEvent) bool {
+			return !o.takeEarlier(queuePromptKey(e.Text), e) && e.Kind == "response" && visit(e.Offset, e.Item, e.Text)
+		})
+	}
+	next, err := providers.ScanClaudePrompts(mark.Path, o.next, func(pos int64, id, text string, image bool) bool {
+		// A queued_command's source_uuid can also appear as a user uuid.
+		// Charge that command to an earlier write only once, in either order.
+		if id != "" && o.items[id] {
+			return false
+		}
+		key := queuePromptKey(text)
+		e := o.earlier[key]
+		if len(e.offsets) > 0 && e.offsets[0] <= pos && (!image || e.image) {
+			e.offsets = e.offsets[1:]
+			o.earlier[key] = e
+			if id != "" {
+				o.items[id] = true
+			}
+			return false
+		}
+		return visit(pos, id, text)
+	})
+	o.next = next
+	return err
+}
+
+// A late echo is itself a native user turn, even when the Enter was
+// written before Esc. Check its ID, so typing the same text again works.
+func (q *runQueue) resumedByUser(t target) (bool, error) {
+	if !q.heldNow() {
+		return false, nil
+	}
+	turns := make(map[string]bool)
+	for _, turn := range t.userTurns {
+		if turn.By == "" && turn.At.After(q.doc.HeldAt) {
+			turns[turn.NativeID] = true
+		}
+	}
+	if len(turns) == 0 {
+		return false, nil
+	}
+	mark := *pastedMarkOf(t)
+	inputs := q.earlierInputs(t, mark)
+	if len(inputs) == 0 {
+		return true, nil
+	}
+	o := observeEarlier(mark.Offset, inputs)
+	var typed bool
+	err := o.scanPrompts(mark, func(_ int64, id, _ string) bool {
+		typed = turns[id]
+		return typed
+	})
+	return typed, err
+}
+
+func (mark *pastedMark) scanPrompt(text string, inputs []queueInput) (seen, edited bool, next int64, err error) {
+	if mark.Engine == "codex" {
+		return scanCodexPasted(mark, text, inputs)
+	}
+	if mark.Engine != "claude" || len(inputs) == 0 {
+		return providers.SawPromptOrAny(mark.Engine, mark.Path, mark.Offset, text)
+	}
+	stamp := statStamp(mark.Path)
+	p := mark.pasteProgress(stamp, inputs)
+	if p == nil {
+		return false, false, mark.Offset, nil
+	}
+	if p.stamp != stamp && !p.confirmed {
+		want := strings.TrimSpace(text)
+		err = p.scanPrompts(*mark, func(pos int64, _, got string) bool {
+			if pos < mark.Offset {
+				return false
+			}
+			p.seen, p.edited = true, want == "" || got != want
+			p.confirmed = !p.edited
+			return p.confirmed
+		})
+		if err == nil {
+			p.stamp, mark.progress = stamp, p
+		}
+	}
+	return p.seen, p.edited, max(mark.Offset, p.next), err
+}
+
+// The in-memory cursor on pastedMark is shared by both transcript formats.
+type pasteObservation struct {
+	queueObservation
+	boundary                int64 // original paste position, separate from the read cursor
+	inputs                  []queueInput
+	seen, edited, confirmed bool
+}
+
+func observeEarlier(offset int64, inputs []queueInput) queueObservation {
+	o := queueObservation{next: offset, items: providers.CodexQueueItems{}, earlier: map[string]promptEchoes{}}
+	for _, in := range inputs {
+		o.next = min(o.next, in.Offset)
+		e := o.earlier[in.Key]
+		// A response may have only the caption of an image UserMessage.
+		e.image = e.image || in.Image
+		e.offsets = append(e.offsets, in.Offset)
+		o.earlier[in.Key] = e
+	}
+	for _, e := range o.earlier {
+		slices.Sort(e.offsets)
+	}
+	return o
+}
+
+// Compact in batches. An older Enter can still be missing its echo even
+// after newer submissions have fallen out of the displayed Sent window.
+func (q *runQueue) compactInputs(t target, mark pastedMark) {
+	if len(q.doc.inputs) < sentKeep || mark.Path == "" {
+		return
+	}
+	st := statStamp(mark.Path)
+	if !st.ok || st.transcriptID() != mark.File || st.size < mark.Offset {
+		return
+	}
+	mark.Offset = st.size
+	native := q.nativeInputs(t, mark)
+	inputs := q.appendInputs(native, t, mark)
+	o := observeEarlier(mark.Offset, inputs)
+	if err := o.scanPrompts(mark, func(int64, string, string) bool { return false }); err != nil {
+		return
+	}
+	// Retire the acknowledged prefix of each prompt. Keep the full
+	// history while two transports overlap or a pair is still open.
+	drop := make(map[string]int)
+	for _, in := range inputs {
+		drop[in.Key]++
+	}
+	for key, e := range o.earlier {
+		if e.unpaired > 0 {
+			delete(drop, key)
+		} else {
+			drop[key] -= len(e.offsets)
+		}
+	}
+	for _, in := range native {
+		if _, pending := o.earlier[in.Key]; pending {
+			delete(drop, in.Key)
+		}
+	}
+	kept := make([]queueInput, 0, len(q.doc.inputs))
+	for _, in := range q.doc.inputs {
+		if in.Launch != t.manifest.LaunchID {
+			continue
+		}
+		if n, ok := drop[in.Key]; ok && in.Offset <= mark.Offset && in.sameRollout(mark.Path, mark.File) {
+			if n > 0 {
+				drop[in.Key]--
+				continue
+			}
+			// A later write can predate the echo we just consumed.
+			in.Offset = o.next
+		}
+		kept = append(kept, in)
+	}
+	q.doc.inputs = kept
+}
+
+func (mark *pastedMark) pasteProgress(stamp fileStamp, inputs []queueInput) *pasteObservation {
+	if mark.progress != nil && !mark.progress.continues(stamp) {
+		mark.progress = nil
+	}
+	if !stamp.ok || stamp.size <= mark.Offset {
+		return nil
+	}
+	p := mark.progress
+	if p == nil || !slices.EqualFunc(p.inputs, inputs, func(a, b queueInput) bool {
+		return a.Path == b.Path && a.Offset == b.Offset && a.Key == b.Key && a.Image == b.Image
+	}) {
+		return &pasteObservation{boundary: mark.Offset, inputs: inputs, queueObservation: observeEarlier(mark.Offset, inputs)}
+	}
+	if p.stamp == stamp || p.confirmed {
+		return p
+	}
+	// pastedSent releases q.mu during this scan. Keep the old snapshot
+	// immutable until the head and its cursor have been rechecked.
+	snapshot := *p
+	snapshot.items, snapshot.earlier = maps.Clone(p.items), maps.Clone(p.earlier)
+	return &snapshot
 }
 
 func scanCodexPasted(mark *pastedMark, text string, inputs []queueInput) (seen, edited bool, next int64, err error) {
 	stamp := statStamp(mark.Path)
-	if mark.codex != nil && !mark.codex.continues(stamp) {
-		mark.codex = nil
-	}
-	if !stamp.ok || stamp.size <= mark.Offset {
+	p := mark.pasteProgress(stamp, inputs)
+	if p == nil {
 		return false, false, mark.Offset, nil
 	}
-	p := mark.codex
-	if p == nil || !slices.EqualFunc(p.inputs, inputs, func(a, b queueInput) bool {
-		return a.Path == b.Path && a.Offset == b.Offset && a.Key == b.Key
-	}) {
-		p = &codexPaste{inputs: inputs}
-		p.next, p.items = mark.Offset, providers.CodexQueueItems{}
-		p.earlier = map[string]codexEchoes{}
-		for _, in := range inputs {
-			if !sameQueueTranscript(in.Path, mark.Path) {
-				continue
-			}
-			p.next = min(p.next, in.Offset)
-			e := p.earlier[in.Key]
-			e.offsets = append(e.offsets, in.Offset)
-			p.earlier[in.Key] = e
-		}
-		for _, e := range p.earlier {
-			slices.Sort(e.offsets)
-		}
-	} else if p.seen && !p.edited {
+	if p.confirmed {
 		return true, false, p.next, nil
-	} else if p.stamp != stamp {
-		// pastedSent releases q.mu during this scan. Keep the old snapshot
-		// immutable until the head and its cursor have been rechecked.
-		snapshot := *p
-		snapshot.items, snapshot.earlier = maps.Clone(p.items), maps.Clone(p.earlier)
-		p = &snapshot
 	}
 	want := strings.TrimSpace(text)
 	err = p.scan(mark.Path, stamp, func(e providers.CodexQueueEvent) bool {
-		if len(p.earlier) != 0 && p.takeEarlier(queuePromptKey(e.Text), e) || e.Offset < mark.Offset {
+		key := queuePromptKey(e.Text)
+		if p.takeEarlier(key, e) || e.Offset < mark.Offset {
 			return false
+		}
+		// One half of a keyboard submission can arrive after the paste.
+		// Outside a fresh turn require both halves for an exact match.
+		fresh := e.Turn != "" && e.Turn == p.active && p.started >= p.boundary
+		if p.boundary != 0 && (!fresh || e.Kind == "response" && e.Item != "") {
+			if e.Kind == "response" {
+				if e.Turn == "" {
+					p.response, p.item = key, e.Item
+				}
+				return false
+			}
+			paired := p.response == key && (p.item == "" || p.item == e.Item)
+			p.response, p.item = "", ""
+			if !paired && (e.Turn != "" || e.Item != "" || e.Image || e.Text == want) {
+				return false
+			}
 		}
 		if want != "" && e.Text == want {
 			p.seen, p.edited = true, false
-			return true
+			p.confirmed = p.boundary == 0 || fresh && e.Kind == "prompt" && !e.Image
+			return p.confirmed
 		}
-		if e.Kind == "prompt" {
+		if e.Kind == "prompt" && !p.seen {
 			p.seen, p.edited = true, true
 		}
 		return false
 	})
 	if err == nil {
-		mark.codex = p
+		mark.progress = p
+	}
+	if !p.seen && (p.active != "" || p.response != "") {
+		// A reload must be able to recover the unfinished turn or pair.
+		return false, false, mark.Offset, err
 	}
 	return p.seen, p.edited, max(mark.Offset, p.next), err
 }
@@ -309,7 +533,7 @@ func scanCodexPasted(mark *pastedMark, text string, inputs []queueInput) (seen, 
 // belongs to this launch and transcript, and excludes prior native turns.
 func submittedCodexHold(doc queueDoc, t target) (holding, known bool) {
 	in := doc.SubmittedInput
-	if t.manifest.ID == "" || in == nil && doc.CodexClear == nil {
+	if t.manifest.Profile.Engine != "codex" || t.manifest.ID == "" || in == nil && doc.CodexClear == nil {
 		return false, false
 	}
 	binding := providers.BindExplicit(t.manifest)
@@ -326,6 +550,8 @@ func submittedCodexHold(doc queueDoc, t target) (holding, known bool) {
 	}
 	if in.Path == "" {
 		in.Path = providers.SessionDir(binding.Transcript)
+		in.File = statStamp(in.Path).transcriptID()
+		doc.bindInputs(in.Launch, in.Path, in.File)
 	} else if binding.Transcript != "" && !sameQueueTranscript(in.Path, binding.Transcript) {
 		return false, true
 	}

@@ -211,8 +211,8 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/agents/{run}/ledger/{item}/split", s.splitAgentLedger) // FT159-02
 	s.registerLedgerDispatch(mux)
 	mux.HandleFunc("POST /api/agents/{run}/reset", s.agentReset)
-	mux.HandleFunc("POST /api/agents/{run}/interrupt", s.agentInterrupt) // FT13-01
-	mux.HandleFunc("POST /api/agents/{run}/restart", s.agentRestart)     // FT13-02
+	mux.HandleFunc("POST /api/agents/{run}/interrupt", s.idempotent(s.agentInterrupt)) // FT13-01
+	mux.HandleFunc("POST /api/agents/{run}/restart", s.agentRestart)                   // FT13-02
 	mux.HandleFunc("GET /api/agents/profile-switch", s.agentProfileSwitch)
 	mux.HandleFunc("POST /api/agents/{run}/seen", s.agentSeen)
 	mux.HandleFunc("GET /api/agents/{run}/trust-notice", s.getTrustNotice)
