@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -153,6 +155,111 @@ func testContentRevisionAndScope(t *testing.T, endpoint, ext string) {
 	}
 	if paths, err := filepath.Glob(filepath.Join(root, ".argo-markdown-*")); err != nil || len(paths) != 0 {
 		t.Fatalf("staging files leaked: %v %v", paths, err)
+	}
+}
+
+// Finish reading a PUT body after the path has been resolved, before the
+// editor opens the original for the first revision check.
+type textBodyEnd func()
+
+func (change textBodyEnd) Read([]byte) (int, error) {
+	change()
+	return 0, io.EOF
+}
+
+func TestTextContentDeletedDuringSave(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path := filepath.Join(root, "edit.txt")
+	write(t, path, "original")
+	target := "/api/files/text?ws=" + ws + "&path=" + url.QueryEscape(path)
+	var base textSnapshot
+	e.api("GET", target, nil, &base)
+	w := e.do("PUT", target, map[string]string{"text": "draft"}, bearer, func(r *http.Request) {
+		r.Header.Set("If-Match", base.Revision)
+		r.Body = io.NopCloser(io.MultiReader(r.Body, textBodyEnd(func() {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		})))
+	})
+	if w.Code != http.StatusNotFound || errorBody(t, w).Code != "not_found" {
+		t.Fatalf("deleted during save: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted file recreated: %v", err)
+	}
+}
+
+func TestReadTextChangedDuringRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "edit.txt")
+	original := strings.Repeat("a", 4096)
+	current := strings.Repeat("b", len(original))
+	write(t, path, original)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var once sync.Once
+	when := time.Unix(1700000000, 0)
+	reader := textLinkedIO{File: f, readAt: func(p []byte, off int64) (int, error) {
+		n, err := f.ReadAt(p, off)
+		once.Do(func() {
+			write(t, path, current)
+			if err := os.Chtimes(path, when, when); err != nil {
+				t.Fatal(err)
+			}
+		})
+		return n, err
+	}}
+	got, info, err := readText(reader)
+	if err != nil || got.Text != current || got.Revision != textRevision([]byte(current)) || !info.ModTime().Equal(when) {
+		t.Fatalf("inconsistent snapshot: %d old bytes, %d new bytes, err=%v", strings.Count(got.Text, "a"), strings.Count(got.Text, "b"), err)
+	}
+
+	reader.readAt = func(p []byte, off int64) (int, error) {
+		n, err := f.ReadAt(p, off)
+		write(t, path, strings.Repeat("x", n+1))
+		return n, err
+	}
+	got, info, err = readText(reader)
+	if !errors.Is(err, errTextChanging) || info != nil || got != (textSnapshot{}) {
+		t.Fatalf("expected no snapshot during continuous edits, got %d bytes, %v", len(got.Text), err)
+	}
+	w := httptest.NewRecorder()
+	failText(w, err)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("continuous edits: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestTextContentRangeBoundaries(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path := filepath.Join(root, "edit.txt")
+	query := "?ws=" + ws + "&path=" + url.QueryEscape(path)
+	for _, text := range []string{"", strings.Repeat("é", textMaxBytes/2-1) + "\r\n"} {
+		write(t, path, text)
+		var snapshot textSnapshot
+		e.api("GET", "/api/files/text"+query, nil, &snapshot)
+		var info struct {
+			Size  int
+			Stamp string
+		}
+		e.api("GET", "/api/stat"+query, nil, &info)
+		if snapshot.Text != text || snapshot.Revision != textRevision([]byte(text)) || info.Size != len(text) || info.Stamp == "" {
+			t.Fatalf("text and stat disagree at %d bytes", len(text))
+		}
+		status, span := http.StatusOK, ""
+		if len(text) != 0 {
+			status, span = http.StatusPartialContent, fmt.Sprintf("bytes 0-%d/%d", len(text)-1, len(text))
+		}
+		for _, bounds := range []string{fmt.Sprintf("bytes=0-%d", textMaxBytes-1), fmt.Sprintf("bytes=-%d", textMaxBytes)} {
+			w := e.do("GET", "/api/download"+query, nil, bearer, func(r *http.Request) { r.Header.Set("Range", bounds) })
+			if w.Code != status || w.Body.String() != text || w.Header().Get("Content-Range") != span ||
+				w.Header().Get("Content-Length") != fmt.Sprint(len(text)) || w.Header().Get("X-Loom-File-Stamp") != info.Stamp {
+				t.Errorf("%s on %d bytes: %d, %d bytes, headers=%v", bounds, len(text), w.Code, w.Body.Len(), w.Header())
+			}
+		}
 	}
 }
 

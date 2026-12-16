@@ -102,6 +102,8 @@ type textReader interface {
 	Stat() (os.FileInfo, error)
 }
 
+var errTextChanging = errors.New("文件在读取期间持续变化，请重试")
+
 func readText(f textReader) (textSnapshot, os.FileInfo, error) {
 	st, err := f.Stat()
 	if err != nil {
@@ -110,17 +112,32 @@ func readText(f textReader) (textSnapshot, os.FileInfo, error) {
 	if !st.Mode().IsRegular() {
 		return textSnapshot{}, nil, workspace.ErrForbidden
 	}
-	if st.Size() > textMaxBytes {
-		return textSnapshot{}, nil, invalid("文本编辑上限为 1 MiB")
+	// An in-place edit can mix bytes from two revisions, even at the same
+	// length. Retry once on the same descriptor before reporting a conflict.
+	for range 2 {
+		if st.Size() > textMaxBytes {
+			return textSnapshot{}, nil, invalid("文本编辑上限为 1 MiB")
+		}
+		b := make([]byte, st.Size()+1)
+		n, err := f.ReadAt(b, 0)
+		if err != nil && err != io.EOF {
+			return textSnapshot{}, nil, err
+		}
+		after, err := f.Stat()
+		if err != nil {
+			return textSnapshot{}, nil, err
+		}
+		if int64(n) != st.Size() || stampFromInfo(st) != stampFromInfo(after) {
+			st = after
+			continue
+		}
+		b = b[:n]
+		if !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
+			return textSnapshot{}, nil, invalid("只支持不超过 1 MiB 的 UTF-8 文本")
+		}
+		return textSnapshot{Text: string(b), Revision: textRevision(b)}, after, nil
 	}
-	b, err := io.ReadAll(io.NewSectionReader(f, 0, textMaxBytes+1))
-	if err != nil {
-		return textSnapshot{}, nil, err
-	}
-	if len(b) > textMaxBytes || !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
-		return textSnapshot{}, nil, invalid("只支持不超过 1 MiB 的 UTF-8 文本")
-	}
-	return textSnapshot{Text: string(b), Revision: textRevision(b)}, st, nil
+	return textSnapshot{}, nil, errTextChanging
 }
 
 func (e fileEditor) content(w http.ResponseWriter, r *http.Request) {
@@ -140,7 +157,7 @@ func (e fileEditor) content(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	current, _, err := readText(f)
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
 	writeConditionalJSON(w, r, current)
@@ -230,11 +247,23 @@ func (e *textChanged) Error() string {
 }
 
 func textConflict(w http.ResponseWriter, current textSnapshot) {
-	writeTextConflict(w, &textChanged{current: current})
+	failText(w, &textChanged{current: current})
 }
 
-func writeTextConflict(w http.ResponseWriter, e *textChanged) {
-	writeJSON(w, http.StatusConflict, map[string]any{"error": e.Error(), "code": "file_changed", "current": e.current, "recovery": e.recovery})
+func failText(w http.ResponseWriter, err error) {
+	var changed *textChanged
+	switch {
+	case errors.As(err, &changed):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": changed.Error(), "code": "file_changed", "current": changed.current, "recovery": changed.recovery})
+	case errors.Is(err, errTextChanging), errors.Is(err, unix.EWOULDBLOCK):
+		writeError(w, http.StatusConflict, err)
+	case err == unix.ENOENT:
+		// openat and exchange can lose the path after resolve. Keep wrapped
+		// rollback errors intact: they may name a recovery file.
+		fail(w, os.ErrNotExist)
+	default:
+		fail(w, err)
+	}
 }
 
 // Exchange first, then inspect the actual file displaced by that atomic
@@ -445,7 +474,7 @@ func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 	name := filepath.Base(res.Real)
 	current, st, err := readTextAt(parent, name)
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
 	linked := st.Sys().(*syscall.Stat_t).Nlink > 1
@@ -473,14 +502,14 @@ func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, os.ErrPermission) {
 			writeError(w, http.StatusForbidden, fmt.Errorf("文件不可写，无法保存：%w", err))
 		} else {
-			fail(w, err)
+			failText(w, err)
 		}
 		return
 	}
 	defer f.Close()
 	opened, openedSt, err := readText(f)
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
 	if opened.Revision != expected || !sameTextFile(st, openedSt) {
@@ -509,7 +538,7 @@ func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 	}()
 	latest, latestSt, err := readTextAt(parent, name)
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
 	if latest.Revision != expected || !sameTextFile(st, latestSt) {
@@ -532,14 +561,7 @@ func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 		keepTemp, err = installText(parent, name, temp, expected, textRevision([]byte(text)), st)
 	}
 	if err != nil {
-		var changed *textChanged
-		if errors.As(err, &changed) {
-			writeTextConflict(w, changed)
-		} else if errors.Is(err, unix.EWOULDBLOCK) {
-			writeError(w, http.StatusConflict, err)
-		} else {
-			fail(w, err)
-		}
+		failText(w, err)
 		return
 	}
 	if err := parent.Sync(); err != nil {
