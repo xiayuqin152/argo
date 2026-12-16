@@ -5,6 +5,7 @@
 // scope/host, typing or a changed title on the shared Agent feed is what reads.
 import { h, icon, cliLogo, cliLabel, bus, timeTag, soon, morph } from './util.js';
 import { apiFor } from './api.js';
+import { localSearchHint } from './dependency-error.js';
 import { externalSessionsPanel } from './external-sessions.js';
 import { app } from './state.js';
 import { activeHostID, hostDirectory } from './host-client.js';
@@ -28,6 +29,7 @@ let root = null, listEl, countEl, bannerEl, moreEl, searchEl, bodyBtn, sortBtn, 
 let mounted = false;
 let active = false;
 let generation = 0, request = null, timer = 0, searchTimer = 0;
+let searchSetup = '';
 let rows = [], total = 0, nextOffset = 0, loadedOffset = 0, loading = false, error = '', scan = {};
 let rowQuery = '';
 let rowScan = {};
@@ -199,7 +201,7 @@ async function load({ offset = 0, append = false, refresh = false } = {}) {
     for (const ws of titleRefresh.splice(0)) rememberTitleChange(host, ws);
   };
   ctl.signal.addEventListener('abort', restoreTitleChanges, { once: true });
-  loading = true; error = '';
+  loading = true; error = ''; searchSetup = '';
   paintLive();
   if (!rows.length) paintRows();
   try {
@@ -274,9 +276,10 @@ async function load({ offset = 0, append = false, refresh = false } = {}) {
     if (e?.name === 'AbortError') return;
     if (mine !== generation || host !== currentHost() || !visible()) return;
     loading = false;
-    error = e?.body?.dependency === 'rg'
-      ? '搜索对话正文需要 ripgrep（rg）；可以到整页的会话库里安装。'
-      : `读取失败：${e?.message || e}`;
+    if (e?.body?.dependency === 'rg') {
+      searchSetup = e.body.installation?.managed === false ? 'local' : 'managed';
+      error = searchSetup === 'local' ? localSearchHint : '搜索对话正文需要 ripgrep（rg），可在会话库安装。';
+    } else error = `读取失败：${e?.message || e}`;
     paint();
   } finally {
     // Hidden successes, failures and AbortError share the same recovery state.
@@ -295,8 +298,8 @@ async function load({ offset = 0, append = false, refresh = false } = {}) {
 const reload = () => load({ offset: 0 });
 
 function retry() {
-  if (error.includes('ripgrep')) { bus.emit('run', 'sessionLibraryManage'); return; }
-  reload();
+  if (searchSetup === 'managed') bus.emit('run', 'sessionLibraryManage');
+  else reload();
 }
 
 // ---------- host ----------
@@ -408,8 +411,9 @@ function groupHeader(group) {
 
 function emptyNode() {
   const state = historyEmpty({ loading, error, q: filters.q, body: filters.body, hiddenEmpty: filters.hideEmpty, end: filters.end });
+  const retryLabel = searchSetup === 'managed' ? '去整页安装' : searchSetup === 'local' ? '重新检测' : '重试';
   const action = state.kind === 'error'
-    ? h('button.btn.sm', { type: 'button', onclick: retry }, error.includes('ripgrep') ? '去整页安装' : '重试')
+    ? h('button.btn.sm', { type: 'button', onclick: retry }, retryLabel)
     : state.kind === 'empty' && filters.q
       ? h('button.btn.sm', { type: 'button', onclick: () => { searchEl.value = ''; filters.q = ''; reload(); searchEl.focus(); } }, '清除搜索')
       : state.kind === 'empty' && filters.hideEmpty

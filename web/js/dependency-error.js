@@ -1,3 +1,5 @@
+export const localSearchHint = '请在运行 Argo 服务的主机上安装 ripgrep。将 rg 加入 PATH 或放到 ~/.local/bin/rg，即可搜索对话正文。';
+
 // Search tool install failures. The daemon puts the whole Go
 // error, often including a proxy suggestion, into `status.error`. The page
 // shows one short Chinese line, keeps the technical error behind a disclosure,

@@ -1,7 +1,7 @@
-// Optional daemon tools: one visible view polls health; the daemon owns installation.
+// Linux installs rg in the background. Other hosts only need a manual recheck.
 import { h } from './util.js';
 import { api } from './api.js';
-import { dependencyError } from './dependency-error.js';
+import { dependencyError, localSearchHint } from './dependency-error.js';
 import { errorDetails } from './error-detail.js';
 import { errorLine } from './error-model.js';
 
@@ -10,6 +10,7 @@ export function searchInstallView({ health = null, onReady, client = api, visibl
   const node = h('div.dependency-install', { role: 'status', 'aria-live': 'polite' });
   let running = false, timer = null, request = null, generation = 0, retrying = false, rendered = '';
   const mb = n => (Math.max(0, Number(n) || 0) / 1048576).toFixed(1);
+  const managed = () => health?.installations?.rg?.managed !== false;
   function render(error = '') {
     const status = health?.installations?.rg || { state: 'idle' };
     let text = `正在准备${title}…`;
@@ -17,7 +18,9 @@ export function searchInstallView({ health = null, onReady, client = api, visibl
       const size = status.total > 0 ? `${mb(status.done)} / ${mb(status.total)} MB` : `已下载 ${mb(status.done)} MB`;
       text = `正在安装 ${title}（${size}）…`;
     } else if (status.state === 'installing') text = `正在校验并安装 ${title}…`;
-    const failure = status.state === 'failed' ? dependencyError(status.error || '') : null;
+    const automatic = managed();
+    const failure = automatic && status.state === 'failed' ? dependencyError(status.error || '') : null;
+    if (!automatic) text = localSearchHint;
     if (failure) text = `${title} 安装失败：${failure.summary}`;
     // Polls that do not change the view must preserve keyboard focus.
     const key = JSON.stringify([text, error, status.state, retrying, failure?.detail, failure?.network]);
@@ -34,12 +37,12 @@ export function searchInstallView({ health = null, onReady, client = api, visibl
       kids.push(h('p', text));
     }
     if (error) kids.push(h('p', `读取安装状态失败：${error}`));
-    if (status.state === 'failed' || error) {
+    if (!automatic || failure || error) {
       kids.push(h('div.dependency-actions',
         h('button.btn.sm', {
           type: 'button', disabled: retrying,
-          onclick: () => status.state === 'failed' ? retry() : refresh(),
-        }, retrying ? '重试中…' : '重试'),
+          onclick: failure ? retry : refresh,
+        }, !automatic ? '重新检测' : retrying ? '重试中…' : '重试'),
         failure?.network ? h('button.btn.sm', {
           type: 'button',
           onclick: () => { void import('./settings.js').then((m) => m.openSettings('network')); },
@@ -62,7 +65,7 @@ export function searchInstallView({ health = null, onReady, client = api, visibl
       if (running && mine === generation && e.name !== 'AbortError') render(errorLine(e));
     } finally {
       if (request === controller) request = null;
-      if (running && mine === generation) timer = setTimeout(refresh, 1000);
+      if (running && mine === generation && managed()) timer = setTimeout(refresh, 1000);
     }
   }
   async function retry() {
@@ -83,7 +86,7 @@ export function searchInstallView({ health = null, onReady, client = api, visibl
     if (running) return;
     running = true; generation++;
     document.addEventListener('visibilitychange', refresh);
-    refresh();
+    if (managed()) refresh();
   }
   function stop() {
     running = false; generation++;
