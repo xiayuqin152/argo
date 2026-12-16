@@ -335,6 +335,7 @@ func TestLiveUpdateFromHotRestartKeepsShellPIDAndStreamAlive(t *testing.T) {
 	trm, err := fc.TerminalRun(ctx, RunParams{
 		Argv:     []string{"/bin/sh"},
 		Cwd:      cwd,
+		Labels:   map[string]string{"argo.owned": "1"},
 		Keep:     true,
 		NoParent: true,
 	})

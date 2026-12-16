@@ -956,7 +956,7 @@ func (fc *FramedClient) TerminalRun(ctx context.Context, params RunParams) (*Ter
 		timeout = time.Duration(*params.Timeout*float64(time.Second)) + 10*time.Second
 	}
 	var out Terminal
-	if err := fc.Call(ctx, timeout, "terminal.run", params, &out); err != nil {
+	if err := fc.Call(ctx, timeout, "terminal.run", params.withInitialSeen(), &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

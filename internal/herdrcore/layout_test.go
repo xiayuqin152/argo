@@ -118,6 +118,20 @@ func (c *layoutClientWithPeer) TerminalLabel(ctx context.Context, addr string, l
 	return c.mockLayoutStore.TerminalLabel(ctx, addr, labels)
 }
 
+func TestHerdrAppInitialSeen(t *testing.T) {
+	p := RunParams{Labels: map[string]string{"argo.owned": "1"}}
+	if got := p.withInitialSeen().Labels; got[LabelHerdrSeen] != "0" || got["argo.owned"] != "1" || len(p.Labels) != 1 {
+		t.Fatalf("initial labels = %v, caller labels = %v", got, p.Labels)
+	}
+	p.Labels[LabelHerdrSeen] = "1"
+	if got := p.withInitialSeen().Labels[LabelHerdrSeen]; got != "1" {
+		t.Fatalf("overwrote explicit seen with %q", got)
+	}
+	if got := (RunParams{}).withInitialSeen().Labels; got != nil {
+		t.Fatalf("added labels to an unowned terminal: %v", got)
+	}
+}
+
 func TestHerdrAppConcurrentPlacement(t *testing.T) {
 	ctx := t.Context()
 	peer := &mockLayoutStore{}
@@ -142,6 +156,28 @@ func TestHerdrAppConcurrentPlacement(t *testing.T) {
 	if peer.version != 2 || bytes.Count(peer.raw, []byte(`"terminal":"t1"`)) != 1 ||
 		got[LabelHerdrTab] != tab || got[LabelHerdrSeen] != "1" || got[LabelWhere] != "Project / Latest" {
 		t.Fatalf("concurrent placement: version=%d doc=%s labels=%v", peer.version, peer.raw, got)
+	}
+}
+
+func TestHerdrAppFirstPlacementKeepsPeerRead(t *testing.T) {
+	ctx := t.Context()
+	peer := &mockLayoutStore{}
+	client := &layoutClientWithPeer{mockLayoutStore: peer}
+	// The new tab is visible after doc.set, before the first terminal.label.
+	client.beforeLabel = func() {
+		if _, err := peer.TerminalLabel(ctx, "t1", map[string]string{LabelHerdrSeen: "1", "role": "shell"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := SyncHerdrAppTitle(ctx, peer, "t1", "", "Renamed"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := SyncHerdrAppPlacement(ctx, client, "/work", "Project", "Initial", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	got := peer.labelsByTrm["t1"]
+	if got[LabelHerdrSeen] != "1" || got[LabelWhere] != "Project / Renamed" || got["role"] != "shell" {
+		t.Fatalf("labels after peer read and rename: %v", got)
 	}
 }
 
@@ -218,7 +254,7 @@ func TestSyncHerdrAppPlacementNullInitAndMalformedUntouched(t *testing.T) {
 			t.Fatalf("unexpected initialized space: %+v", sp)
 		}
 		got := store.labelsByTrm["t9"]
-		if got[LabelWhere] != "proj-ws / Claude" || got[LabelHerdrSpace] != sp["id"] || got[LabelHerdrSeen] != "0" || got[LabelHerdrTab] == "" {
+		if len(got) != 3 || got[LabelWhere] != "proj-ws / Claude" || got[LabelHerdrSpace] != sp["id"] || got[LabelHerdrTab] == "" {
 			t.Fatalf("unexpected labels on initialized placement: %+v", got)
 		}
 	}
@@ -275,9 +311,10 @@ func TestSyncHerdrAppPlacementPreservesUnknownFieldsAndRetriesCAS(t *testing.T) 
 	}`
 
 	store := &mockLayoutStore{
-		raw:       json.RawMessage(initial),
-		version:   5,
-		conflicts: 3, // force 3 CAS retries (within 4 retry budget)
+		raw:         json.RawMessage(initial),
+		version:     5,
+		conflicts:   3, // force 3 CAS retries (within 4 retry budget)
+		labelsByTrm: map[string]map[string]string{"t42": {LabelHerdrSeen: "1"}},
 	}
 
 	if err := SyncHerdrAppPlacement(ctx, store, "/work/repo", "IgnoredBecauseSpaceNamed", "Agent Tab", "t42"); err != nil {
@@ -325,7 +362,7 @@ func TestSyncHerdrAppPlacementPreservesUnknownFieldsAndRetriesCAS(t *testing.T) 
 	labels := store.labelsByTrm["t42"]
 	if labels[LabelHerdrSpace] != "sp11111111111111111111111111111111" ||
 		labels[LabelHerdrTab] != tabID ||
-		labels[LabelHerdrSeen] != "0" ||
+		labels[LabelHerdrSeen] != "1" ||
 		labels[LabelWhere] != "Existing Workspace / Agent Tab" {
 		t.Fatalf("unexpected terminal labels: %+v", labels)
 	}
@@ -337,6 +374,9 @@ func TestSyncHerdrAppPlacementPreservesUnknownFieldsAndRetriesCAS(t *testing.T) 
 	parsed2, err := parseAppLayout(store.raw)
 	if err != nil || len(parsed2.spaces) != 2 {
 		t.Fatalf("expected 2 spaces, got %d (err=%v)", len(parsed2.spaces), err)
+	}
+	if parsed2.doc["activeSpaceId"] != sp["id"] {
+		t.Fatalf("placing t43 in a new space changed the active space: %s", store.raw)
 	}
 	newSp := parsed2.spaces[1].(map[string]any)
 	newSpID := newSp["id"].(string)
@@ -456,6 +496,9 @@ func TestRemoveHerdrAppTerminalsPrunesAndCollapsesContainers(t *testing.T) {
 	if len(parsed.spaces) != 2 {
 		t.Fatalf("expected 2 spaces (sp1, sp2), got %d: %s", len(parsed.spaces), string(store.raw))
 	}
+	if parsed.doc["activeSpaceId"] != "sp1" {
+		t.Fatalf("closing sp3 changed the active space: %s", store.raw)
+	}
 	sp1 := parsed.spaces[0].(map[string]any)
 	tabs1 := sp1["tabs"].([]any)
 	if len(tabs1) != 1 {
@@ -503,6 +546,36 @@ func TestRemoveHerdrAppTerminalsPrunesAndCollapsesContainers(t *testing.T) {
 	}
 	if len(parsed3.spaces) != 1 || parsed3.spaces[0].(map[string]any)["id"] != "sp2" {
 		t.Fatalf("expected only sp2 remaining, got %+v", parsed3.spaces)
+	}
+	if _, ok := parsed3.doc["activeSpaceId"]; ok {
+		t.Fatalf("activeSpaceId after closing sp1: %s", store.raw)
+	}
+}
+
+func TestHerdrAppSweepAfterSpaceSwitch(t *testing.T) {
+	const initial = `{"activeSpaceId":"a","spaces":[
+		{"id":"a","tabs":[{"id":"x","root":{"content":{"terminal":"t1"}}}]},
+		{"id":"b","tabs":[{"id":"y","root":{"content":{"terminal":"t2"}}}]}]}`
+	for _, live := range []string{"t1", "t2"} {
+		t.Run(live, func(t *testing.T) {
+			peer := &mockLayoutStore{raw: json.RawMessage(initial), terminals: []Terminal{{Address: live, State: "live"}}}
+			client := &layoutClientWithPeer{mockLayoutStore: peer}
+			client.beforeSet = func() {
+				peer.raw = bytes.Replace(peer.raw, []byte(`"activeSpaceId":"a"`), []byte(`"activeSpaceId":"b"`), 1)
+				peer.version++
+			}
+			if n, err := PruneDeadHerdrAppTerminals(t.Context(), client, nil); err != nil || n != 1 {
+				t.Fatalf("sweep removed %d, err=%v", n, err)
+			}
+			layout, err := parseAppLayout(peer.raw)
+			if err != nil || len(layout.spaces) != 1 || !layout.localTerminals()[live] {
+				t.Fatalf("expected only %s to survive: %s, err=%v", live, peer.raw, err)
+			}
+			id, selected := layout.doc["activeSpaceId"]
+			if selected != (live == "t2") || (selected && id != "b") {
+				t.Fatalf("activeSpaceId after switching to b with %s live: %s", live, peer.raw)
+			}
+		})
 	}
 }
 

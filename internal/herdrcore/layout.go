@@ -105,10 +105,8 @@ func SyncHerdrAppPlacement(ctx context.Context, client LayoutClient, cwd, wsName
 			}
 			tab = addLayoutTab(space, "tb"+randHex(16), "p"+randHex(16), tabTitle, terminalAddr)
 		}
+		// Even a new tab can be marked seen by a peer as soon as doc.set succeeds.
 		labels[terminalAddr] = tab.placement(wsName)
-		if create {
-			labels[terminalAddr][LabelHerdrSeen] = "0"
-		}
 		return create, nil
 	})
 }
@@ -519,6 +517,9 @@ func (l *appLayout) pruneTerminals(remove map[string]bool, previous map[layoutTa
 			keptTabs = append(keptTabs, t)
 		}
 		if len(tabs) != 0 && len(keptTabs) == 0 {
+			if l.doc["activeSpaceId"] == space["id"] {
+				delete(l.doc, "activeSpaceId")
+			}
 			continue
 		}
 		space["tabs"] = keptTabs

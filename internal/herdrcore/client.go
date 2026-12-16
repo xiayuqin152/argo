@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -241,6 +242,16 @@ type RunParams struct {
 	Display       *Display          `json:"display,omitempty"`
 	Wait          bool              `json:"wait,omitempty"`
 	Timeout       *float64          `json:"timeout,omitempty"`
+}
+
+// Initialize Argo's unread flag at creation, before a peer can see the
+// terminal. Placement cannot safely initialize it later without a label CAS.
+func (p RunParams) withInitialSeen() RunParams {
+	if _, set := p.Labels[LabelHerdrSeen]; !set && p.Labels["argo.owned"] == "1" {
+		p.Labels = maps.Clone(p.Labels)
+		p.Labels[LabelHerdrSeen] = "0"
+	}
+	return p
 }
 
 // ListParams are the parameters to terminal.list.
@@ -1148,7 +1159,7 @@ func (c *Client) TerminalRun(ctx context.Context, params RunParams) (*Terminal, 
 		timeout = time.Duration(*params.Timeout*float64(time.Second)) + 10*time.Second
 	}
 	var out Terminal
-	if err := c.Call(ctx, timeout, "terminal.run", params, &out); err != nil {
+	if err := c.Call(ctx, timeout, "terminal.run", params.withInitialSeen(), &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
