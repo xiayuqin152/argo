@@ -3,7 +3,6 @@ package review
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -790,7 +789,7 @@ func (c Compare) untrackedFiles(ctx context.Context) ([]File, error) {
 			continue // embedded checkout, not a file in this repository
 		}
 		f := File{Path: p, Status: "?", Test: IsTest(p)}
-		f.Added, f.Binary = cfg.countLines(filepath.Join(c.Repo, p), buf, attrs[i+2])
+		f.Added, f.Binary, f.Generated = cfg.untrackedStats(filepath.Join(c.Repo, p), buf, attrs[i+2])
 		files = append(files, f)
 	}
 	return files, nil
@@ -833,79 +832,77 @@ func untrackedDiffConfig(ctx context.Context, repo string, attrs []string) (diff
 	return cfg, nil
 }
 
-// The 1 MiB line-count cap still allows Git's 8000-byte binary probe.
-func (cfg diffConfig) countLines(p string, buf []byte, diff string) (int, bool) {
+// Reuse the first block for the generated-code header. Above the line-count
+// cap we still need the header and, unless forced text, Git's binary probe.
+func (cfg diffConfig) untrackedStats(p string, buf []byte, diff string) (lines int, binary, generated bool) {
 	binary, forced := cfg.binary[diff]
 	switch diff {
 	case "set":
 		binary, forced = false, true
 	case "unset":
-		return 0, true
+		return 0, true, false
 	case "unspecified":
 		binary, forced = false, false
 	}
 	if binary {
-		return 0, true
+		return 0, true, false
 	}
 	f, err := paths.OpenRegular(p, os.O_RDONLY, 0)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	if !forced && info.Size() > cfg.bigFileThreshold {
-		return 0, true
+		return 0, true, false
 	}
-	if len(buf) == 0 {
-		buf = make([]byte, 32<<10)
+	if len(buf) < generatedHead {
+		buf = make([]byte, generatedHead)
 	}
 	const binaryProbeBytes = 8000
-	large := info.Size() > maxCountBytes
-	if large {
+	limit := maxCountBytes + 1
+	if info.Size() > maxCountBytes {
+		limit = binaryProbeBytes
 		if forced {
-			return 0, false
+			limit = generatedHead
 		}
-		buf = buf[:min(len(buf), binaryProbeBytes)]
 	}
-	nl := []byte{'\n'}
-	var (
-		total   int64
-		checked int
-		lines   int
-		last    byte
-	)
+	var total int
+	var last byte
 	for {
-		n, rerr := f.Read(buf)
+		n, rerr := io.ReadFull(f, buf[:min(len(buf), limit-total)])
 		if n > 0 {
 			chunk := buf[:n]
-			if !forced && checked < binaryProbeBytes {
-				probe := min(n, binaryProbeBytes-checked)
+			if !forced && total < binaryProbeBytes {
+				probe := min(n, binaryProbeBytes-total)
 				if bytes.IndexByte(chunk[:probe], 0) >= 0 {
-					return 0, true
+					return 0, true, false
 				}
-				checked += probe
 			}
-			total += int64(n)
-			if total > maxCountBytes || large && total >= binaryProbeBytes {
-				return 0, false
+			if total == 0 {
+				generated = generatedMark.Match(chunk[:min(n, generatedHead)])
 			}
-			lines += bytes.Count(chunk, nl)
+			total += n
+			if total == limit {
+				return 0, false, generated
+			}
+			lines += bytes.Count(chunk, []byte{'\n'})
 			last = chunk[n-1]
 		}
 		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
+			if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 				break
 			}
-			return 0, false
+			return 0, false, generated
 		}
 	}
 	if total > 0 && last != '\n' {
 		lines++
 	}
-	return lines, false
+	return lines, false, generated
 }
 
 // Unchanged lists the files of the compared head that did not change (the

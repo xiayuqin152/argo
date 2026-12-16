@@ -64,10 +64,12 @@ func markGenerated(ctx context.Context, c Compare, files []File) {
 		case 1:
 			files[i].Generated = true
 		case -1: // linguist-generated=false: not generated, whatever the name
+			files[i].Generated = false
 		default:
 			if generatedName(files[i].Path) {
 				files[i].Generated = true
-			} else if files[i].Status != "D" && !files[i].Binary {
+			} else if files[i].Status != "D" && files[i].Status != "?" && !files[i].Binary {
+				// Untracked files already supplied their header in untrackedStats.
 				header = append(header, i)
 			}
 		}
