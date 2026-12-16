@@ -568,9 +568,13 @@ try {
   ok(await ev(checkSides), '多条连续消息和无空格长文本靠右，转发内容独立靠左');
   await size(1080, 975);
   ok(await ev(sharedTitle) && await ev(titleControls), '单个会话与浏览器活动并排时仍只有一行标题');
-  const previewAtRight = `(() => {
+  const previewInRow = `(() => {
     const c = testPane.chat, bubble = c.receipts.querySelector('summary').getBoundingClientRect();
-    return c.receiptPreview.checkVisibility() && Math.abs(bubble.right - c.list.getBoundingClientRect().right) < 1
+    const status = c.receiptStatus.getBoundingClientRect();
+    const text = c.receiptPreview.getBoundingClientRect();
+    return c.receiptPreview.checkVisibility() && status.left >= text.right
+      && Math.abs(status.top + status.height / 2 - text.top - text.height / 2) < 1
+      && bubble.width >= c.receipts.clientWidth - 1
       && c.receipts.scrollWidth <= c.receipts.clientWidth;
   })()`;
   await ev(`(() => {
@@ -580,8 +584,46 @@ try {
     c.pending = [pendingSample];
     c.renderPending();
   })()`);
-  await until(previewAtRight, '原生记录写入前，本人消息仍靠右显示');
+  await until(previewInRow, '入库前消息和发送状态同一行，正文在左、状态在右');
   await shot('sending');
+  await ev(`(() => {
+    const c = testPane.chat;
+    c.pending = [{...pendingSample, kind:'queued', queueItemId:'queued-one'}];
+    window.queueSample = {run:c.p.agent.run, state:'working', hold:'Agent 正在工作，完成后按顺序送达',
+      items:[{id:'queued-one',source:'chat',text:pendingSample.text}],later:[],sent:[]};
+    c.applyQueueView(queueSample);
+  })()`);
+  const queueRow = `(() => {
+    const c=testPane.chat, panel=c.queuePanel, row=panel.querySelector('.chat-queue-row');
+    const preview=row?.querySelector('.chat-queue-text');
+    return !!row && c.receipts.hidden && !panel.querySelector('.chat-queue-head,.chat-queue-hold,.chat-queue-src')
+      && preview?.innerText === pendingSample.text && row.querySelector('.chat-queue-send-now')
+      && row.querySelector('.chat-queue-state')?.innerText.includes('本轮结束后发送')
+      && row.scrollWidth<=row.clientWidth && panel.scrollWidth<=panel.clientWidth;
+  })()`;
+  await until(queueRow, '一条普通排队只占一行并保留立即发送和撤回');
+  ok(await ev(`(() => {
+    const r=testPane.chat.queuePanel;
+    const left=r.querySelector('.chat-queue-text').getBoundingClientRect();
+    const right=r.querySelector('.chat-queue-state').getBoundingClientRect();
+    return !testPane.head.querySelector('.dq-badge')?.checkVisibility() && left.right < right.left && left.width > 80 && Math.abs(left.top+left.height/2-right.top-right.height/2) < 1;
+  })()`), '排队正文与状态对齐');
+  await shot('one-queued');
+  await size(480, 680);
+  await until(queueRow,'窄窗排队不溢出');
+  await shot('one-queued-narrow');
+  await size(1080, 975);
+  await ev(`(() => {
+    const c = testPane.chat;
+    c.applyQueueView({...queueSample,state:'waiting',hold:'Agent 在等你回答，回答后它继续工作，完成后再送达'});
+  })()`);
+  ok(await ev(`!testPane.chat.queuePanel.querySelector('.chat-queue-send-now') && testPane.chat.queuePanel.querySelector('.chat-queue-state').textContent.includes('待你回答')`), '等待回答时不提供立即发送');
+  await ev(`(() => {
+    const c=testPane.chat;
+    c.applyQueueView({...queueSample,items:[],hold:''});
+    c.pending=[pendingSample]; c.renderPending();
+  })()`);
+
   ok(await ev(`(() => {
     const c = testPane.chat;
     c.receipts.open = true;
@@ -602,10 +644,10 @@ try {
     c.pending = [{...pendingSample,text:'',images:['a','b']}];
     c.renderPending();
     return c.receiptPreview.innerText === '[2 张图片]';
-  })()`), '失败、未确认和其他来源不显示发送气泡，纯图片显示张数');
+  })()`), '失败、未确认和其他来源不显示发送预览，纯图片显示张数');
   await ev(`testPane.chat.pending = [{...pendingSample, text:'workspace/changes/'.repeat(20)}]; testPane.chat.renderPending()`);
   await size(520, 720);
-  await until(previewAtRight, '窄窗长消息预览不超出右边界');
+  await until(previewInRow, '窄窗长消息预览不超出右边界');
   ok(await ev(`(() => {
     const c = testPane.chat, it = c.pending[0];
     it.kind = 'delivered';

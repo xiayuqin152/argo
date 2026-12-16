@@ -208,6 +208,7 @@ function render() {
       b?.remove();
       b = badge(run);
       b.dataset.n = `${n}:${history}:${unknown}:${error}`;
+      if (n && !history && !unknown && !error) b.dataset.queueOnly = '1';
       head.insertBefore(b, head.querySelector('.acts'));
     }
     const acts = head.querySelector('.acts');

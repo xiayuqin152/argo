@@ -621,7 +621,7 @@ test('RC-3: unknown and pasted receipts auto-open with data-warn="true" (without
   assert.equal(f.chat.receipts.dataset.warn, 'true');
   assert.equal(f.chat.receiptStatus.textContent, '2 条消息需到终端确认');
 
-  // 3. Queued outcome with empty result.note surfaces result.queue.hold in this.notice.
+  // 3. The queue shows its own hold once, without a second composer notice.
   f.setDeliverResult({
     ok: true, delivered: false, queued: true, note: '',
     item: { id: 'q-1', text: 'third' },
@@ -630,7 +630,8 @@ test('RC-3: unknown and pasted receipts auto-open with data-warn="true" (without
   f.chat.input.value = 'third message';
   f.chat.updateComposer();
   await f.chat.send();
-  assert.equal(f.chat.notice.textContent, '已排队：终端页面或 CLI 启动尚未确认，消息保留');
+  assert.equal(textOf(f.chat.queuePanel.querySelector('.chat-queue-hold')), '终端页面或 CLI 启动尚未确认，消息保留');
+  assert.equal(f.chat.notice.textContent, '');
 });
 
 test('RC-3: renderQueue on v.ended renders 续接并送达 + 去终端查看 and invokes resumeRun', async (t) => {

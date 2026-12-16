@@ -4137,8 +4137,8 @@ export class AgentChat {
           this.cancelQueueRead();
           this.applyQueueView(result.queue, { syncBadge: true });
         }
-        const statusNote = result.note
-          || (result.queued && result.queue?.hold ? `已排队：${result.queue.hold}` : '')
+        const note = result.note;
+        const statusNote = (note && note !== result.queue?.hold && note !== result.queue?.notice ? note : '')
           || (pending.unknown ? (typeof UNKNOWN_DELIVERY_MESSAGE === 'string' ? UNKNOWN_DELIVERY_MESSAGE : '接收结果未知 · 请查看原会话') : '')
           || (result.pasted ? '已粘贴进终端输入框但未按回车，请到终端查看' : '');
         if (statusNote) this.notice.textContent = statusNote;
@@ -4592,7 +4592,15 @@ export class AgentChat {
     const blocked = waitingBlocked || unknownBlocked;
     const totalPending = sendable + later.length;
     const saved = pendingItems.length - sendable;
-    const reason = v.hold || v.notice || (sendable ? '待本轮完成后按顺序送达' : '');
+    // Routine waits fit on the message itself. Preserve any specific hold
+    // (permission, draft, disconnection, handoff…) and its recovery actions.
+    const waiting = v.hold === 'Agent 在等你回答，回答后它继续工作，完成后再送达';
+    const busy = v.hold === 'Agent 正在工作，完成后按顺序送达';
+    const reason = (!busy && !waiting && v.hold) || v.notice || '';
+    const ordinary = !reason && !v.ended && !saved && !unknownItems.length && !later.length
+      && pendingItems.every(it => !it.parked && !it.pasted);
+    const single = ordinary && pendingItems.length === 1;
+    const waitLabel = waiting || waitingBlocked ? '待你回答' : busy || v.state === 'working' ? '本轮结束后发送' : '等待发送';
     const key = JSON.stringify({
       run, state: v.state || '', ended: !!v.ended, hold: v.hold || '', notice: v.notice || '',
       blocked, acting: !!this.queueActing, expanded: !!this.queueExpanded,
@@ -4606,12 +4614,14 @@ export class AgentChat {
     this.queueRenderKey = key;
     const summaryText = [totalPending && `排队 ${totalPending} 条`, saved && `原会话 ${saved} 条`,
       unknownItems.length && `接收状态未知 ${unknownItems.length} 条`].filter(Boolean).join(' · ');
-    const headActs = h('div.chat-queue-head-acts',
+    const openDetails = typeof chatQueueActions?.openQueue === 'function'
+      ? () => chatQueueActions.openQueue(run, { hostID: this.p.hostID }) : null;
+    const headActs = !single && h('div.chat-queue-head-acts',
       v.ended && totalPending > 0 ? h('button.btn.sm.primary.chat-queue-resume', {
         type: 'button',
         onclick: () => this.resumeOrRestart(),
       }, '续接并送达') : null,
-      (v.hold || v.notice || v.ended || unknownItems.length > 0) ? h('button.btn.sm.chat-queue-terminal', {
+      (reason || v.ended || unknownItems.length > 0) ? h('button.btn.sm.chat-queue-terminal', {
         type: 'button',
         onclick: () => this.setActive(false, true),
       }, '去终端查看') : null,
@@ -4621,11 +4631,10 @@ export class AgentChat {
         title: blocked || '按顺序立即发送全部排队消息',
         onclick: () => this.runQueueAction(() => this.api.flushQueue(run), '已发送'),
       }, '全部立即发送') : null,
-      typeof chatQueueActions?.openQueue === 'function' ? h('button.btn.sm.chat-queue-detail', {
-        type: 'button',
-        onclick: () => chatQueueActions.openQueue(run, { hostID: this.p.hostID }),
+      openDetails ? h('button.btn.sm.chat-queue-detail', {
+        type: 'button', onclick: openDetails,
       }, '队列详情') : null);
-    const head = h('div.chat-queue-head',
+    const head = !single && h('div.chat-queue-head',
       h('span.chat-queue-title', summaryText),
       headActs);
     const holdBar = reason ? h('div.chat-queue-hold', { role: 'status' }, reason) : null;
@@ -4644,24 +4653,27 @@ export class AgentChat {
         if (it.parked) badges.push(h('span.chat-queue-badge.is-warn', act.detached ? act.mark : '会话已清空'));
         if (it.pasted && !act.detached) badges.push(h('span.chat-queue-badge.is-warn', '待确认：已在输入框'));
         if (it.images?.length) badges.push(h('span.chat-queue-badge', `附图 ${it.images.length} 张`));
-        const src = it.source ? srcOf(it.source) : '';
+        const src = it.source && it.source !== 'chat' ? srcOf(it.source) : '';
         if (src) badges.push(h('span.chat-queue-src', src));
         return h('div.chat-queue-row', { dataset: { id: it.id } },
           h('div.chat-queue-main',
             h('span.chat-queue-text', { title: it.text || chatImageSummary(it) }, outgoingPreview(it)),
             badges.length ? h('div.chat-queue-meta', ...badges) : null),
           h('div.chat-queue-row-acts',
-            act.detached ? null : h('button.btn.sm.chat-queue-send-now', {
+            act.detached || (ordinary && blocked) || v.ended ? null : h('button.btn.sm.chat-queue-send-now', {
               type: 'button',
-              disabled: !!blocked || !!v.ended || !!this.queueActing,
-              title: blocked || (v.ended ? 'Agent 已退出' : act.sendTitle),
+              disabled: !!blocked || !!this.queueActing,
+              title: blocked || act.sendTitle,
               onclick: () => this.runQueueAction(() => this.api.sendQueued(run, it.id), '已发送'),
-            }, act.send || '立即发送'),
+            }, single ? icon('bolt') : null, act.send || '立即发送'),
+            single ? h(openDetails ? 'button.chat-queue-state.chat-queue-detail' : 'span.chat-queue-state',
+              openDetails ? { type: 'button', title: '查看队列详情', onclick: openDetails } : {},
+              icon('clock'), h('span', h('span.chat-queue-prefix', '已排队 · '), waitLabel)) : null,
             h('button.btn.sm.chat-queue-withdraw', {
-              type: 'button',
+              type: 'button', title: '撤回排队消息', 'aria-label': '撤回排队消息',
               disabled: !!this.queueActing,
               onclick: () => this.runQueueAction(() => this.api.withdrawQueued(run, it.id), act.withdrawn || '已撤回', { isWithdraw: true }),
-            }, '撤回')));
+            }, single ? icon('x') : '撤回')));
       }
       if (kind === 'later') {
         const whenLabel = typeof laterText === 'function' ? laterText(it.not_before) : '定时发送';
@@ -4694,7 +4706,8 @@ export class AgentChat {
       }, folded ? `还有 ${rowModels.length - 3} 条` : '收起')
       : null;
     this.queuePanel.hidden = false;
-    this.queuePanel.replaceChildren(head, ...(holdBar ? [holdBar] : []), h('div.chat-queue-rows', ...rows), ...(footer ? [footer] : []));
+    this.queuePanel.classList.toggle('is-single', single);
+    this.queuePanel.replaceChildren(...(head ? [head] : []), ...(holdBar ? [holdBar] : []), h('div.chat-queue-rows', ...rows), ...(footer ? [footer] : []));
   }
   async runQueueAction(fn, okNotice = '', { isWithdraw = false } = {}) {
     if (this.queueActing || this.disposed) return;
