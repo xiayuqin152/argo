@@ -3085,7 +3085,7 @@ Project 持久化 `{id,name,path,roots,hiddenTasks?}`，是目录成员的唯一
 ## 任务工作树（task worktree）
 
 - `argo task du [--run RUN] [--json]` 手动查看当前用户的任务记录和独立工作树，分别按大小降序列出，并按进行中、已结束汇总普通文件的逻辑字节。`--run` 精确匹配记录中的 run。只统计已登记且未标记移除的工作树（含接管项），识别 HOME 和 XDG 状态目录的别名，跳过普通工作目录和目录内的符号链接。同一路径只计一次，列出关联执行 ID，所选执行里有任一未结束就归入进行中。
-- 无法统计的目录显示 `—`（JSON 中 `bytes: null`），不计入合计。元数据不可读或超过 1 MiB 的记录归属未知，单独计数并在输出其余结果后退出 1。该命令不刷新任务、不删除文件。回收已结束任务的工作树仍须通过 `argo task worktree remove` 的检查。
+- 已结束且工作树根目录已不存在的记录单列为缺失，默认不逐项列出。JSON 保留路径和 `bytes: null`，用 `missing: true` 标记，汇总的 `missing` 是缺失数量。活跃任务目录不存在、无法访问或无法确认是工作树时，显示 `—`（JSON 中 `bytes: null`），计入 `unavailable`，不计入字节总量。元数据不可读或超过 1 MiB 的记录归属未知，单独计数并在输出其余结果后退出 1。该命令不刷新任务、不删除文件。回收已结束任务的工作树仍须通过 `argo task worktree remove` 的检查。
 
 - `argo task start … --worktree <branch> [--base <ref>] [-w <repo>]` 为任务创建独立 checkout 和新分支。`-w` 是仓库（默认当前目录）；`--base` 默认是仓库当前分支。分支名先经 `git check-ref-format --branch` 校验。
 - 位置（FT111-01）：未配置 `tasks.worktreeRoot` 时用页面「新建任务」同一条规则（`workspace.WorktreeDest`）：主检出是 `repos/<repo>/main` 时放 `repos/<repo>/worktrees/<目录名>`，其他仓库放 `<仓库>-worktrees/<目录名>`；目录名是分支名把 `/` 换成 `-`（`feat/x` → `feat-x`，race 成员 `race/<N>/<成员>` → `race-<N>-<成员>`）。所以在 WorkspaceKit 工作区里 worker 位于工作区之内，向上能读到工作区的 CLAUDE.md/AGENTS.md；侧栏按目录名把它和页面为同名分支建的检出归为同一个任务。配置了 `tasks.worktreeRoot`（config.json，必须是绝对路径）时仍按配置：`<root>/<repo>-<仓库真实路径 sha256 前 8 位>/<目录名>`，两个同名仓库（例如都叫 `main`）不会撞到同一目录。目录已存在或分支已存在都显式报错，绝不覆盖。按 U082 不做旧路径迁移：已有任务 meta 里的绝对 `path`（包括早先建在 `$XDG_DATA_HOME/loom/worktrees` 下的）原样保留，`send`/`--again`/`task worktree remove` 都按记录的路径处理；只有新建工作树使用新布局。
@@ -3174,6 +3174,8 @@ Project 持久化 `{id,name,path,roots,hiddenTasks?}`，是目录成员的唯一
 **没有 Lead 的任务（UT-01）**：
 - `task start … --team <名字>`：一行、最多 40 个字符、不含斜杠、首尾无空白（否则退出码 2）；记进 meta `team`，send/--again/自动续跑沿用。它只是分组名，不是进程，也不需要 leader run。`task list --team <名字>` 按它过滤。
 - `GET /api/tasks?ws=<工作区 id>`：只读（不排空队列、不收敛、不发信号），与其它 `/api` 同样需要令牌；缺 ws 为 400。返回 `{"tasks":[…],"more":<N>,"unreadable":[<id>…]}`，按创建时间倒序，只含 workdir（或 Argo 工作树的来源仓库）在该工作区根目录内、且未结束或 24 小时内结束的任务，最多 200 行，`more` 是超出的条数（BG1-19）。结束超过 24 小时的记录之后不再 stat、不再判定归属；归属判定按工作区根目录和任务目录缓存。`autoPending` 只在 runner 仍存活时为真；runner 已退出而记录还写着 auto_pending 时返回 `autoPending:false` 和 `autoError:"runner 已退出，没有自动续跑"`，团队卡片与 `task status` 同样处理（BG1-18）。每行字段：`id, taskID, name, team, run, cli, role, autonomy, state, outcome, queueReason, queueMessage, blockedReason, error, gateway, summary, workdir, prev, autoLimit, autoRound, autoPending, autoNext, autoError, created, started, finished, check`。`check:{state, exitCode}` 是该任务的 Argo 复核，和团队卡片的 `check.state` 取值相同；任务没有复核时不带这个字段（FT136-03，「任务进度」的「复核」格用它，取 workdir 在这个 worktree 里的最近一个任务）。服务端按 meta.json 的 inode/大小/mtime 缓存解析结果，只重读变化的记录。
+- 会话成员的完整数据和摘要通过 `task.created` 提供该轮的派发时间，旧记录缺失时省略。`started` 仍是实际启动时间。
+- 运行中的本轮任务有上报进展时，列表的 `progress` 给出最多 120 个字符的单行摘要。已结束、被新一轮取代或正在等待答复的任务不附带该字段。
 - `GET /api/tasks` 支持表示级条件 GET：服务端每次构造并编码完整 JSON，再以实际响应字节的 SHA-256 生成带引号的 `ETag`（覆盖任务内容、可见性、`more`、损坏记录、容量/配置、24 小时窗口和 refs 距离）。`If-None-Match` 命中时返回 **304、空正文**；不匹配或未带条件时仍返回原有 **200 JSON**。使用标准 HTTP 前置条件处理（包括弱标签与标签列表），响应为 `Cache-Control: private, no-cache`，`Vary: Authorization, Cookie`，认证及工作区校验保持原路径。本阶段节省无变化正文传输和客户端解析，不减少 meta stat、排序或 JSON 编码。
 - 侧栏：当前工作区下有没有 leader run 的任务（`run` 为空）时，Agent 行之后出现一行「后台任务」，**默认折叠**（U157），只显示计数与「N 需要处理，N 运行中，N 排队」；点开后按 `--team` 分组列出（没有 team 的在「未分组」），展开状态按工作区记在 `loom.sidebar.tasks.expanded`。列出未结束的任务和 24 小时内结束的任务，最多 30 行，其余显示条数。行内是状态点、CLI、名字、状态词（排队中 / 运行中 · 自动续跑 k/N / 汇报完成 / 缺少汇报 …），悬停显示排队原因、汇报、错误、目录和 id。点击只在当前上下文打开该任务的只读过程窗格，不开终端、不启动或停止任务。页面只在可见时每 10 s 和切换工作区时读一次 `GET /api/tasks`；有 leader run 的任务仍只出现在那个 Lead 的团队里。
 - 后台任务读取只在当前页面内保留当前 host/workspace 查询的完整结果与 ETag，切换范围时丢弃；收到 304 复用该结果，首次请求意外收到 304 时显示读取失败，不当作空列表。旧宿主及旧序列响应不得写入当前列表。304 仍驱动「保持满员」的定时提醒，隐藏页跳过、恢复可见即刷新、折叠组继续读取的规则不变。读取错误显式显示，下一次按现有刷新节奏重试；`api.tasks(ws)` 现有调用仍返回原始 JSON，只有显式传 `{etag}` 才返回 `{data, etag, notModified}`。
@@ -3701,8 +3703,8 @@ argo task race start --name <N> (--cli a,b,c | --role <角色> --count <k>) [-w 
 ## 没有 Lead 的任务提问（FT20-05）
 
 - `GET /api/tasks` 的行加 `ask`：本轮的阻塞问题，否则 blockers（`providers.TaskAsk`）。
-- 当前工作区里没有 leader run 的任务以提问或受阻结束本轮时，状态栏出现「N 个后台任务等你回答」，悬停列出任务名和问题，点击打开最近一个的只读过程窗格；答复仍用 `argo task answer`。
-- 外发通知新增 `task.question`（「没有 Lead 的后台任务提问或受阻」）：标题「… 在等你回答」，正文是问题和答复命令；这类任务不再发 `task.done`。勾了 `task.done` 的目标也会收到 `task.question`（升级前它就是一条 task.done，BG63-01），不需要重新配置。有 leader 的任务不变。
+- 独立任务的问题由主会话处理。没有主会话的任务可以结束为受阻，任务列表保留状态，状态栏与会话消息不提供答复入口。命令行的任务协调能力保持不变。
+- 外发通知仅对明确勾选 `task.question` 的目标发送独立任务受阻状态。通知不含问题正文或答复命令。单独订阅 `task.done` 只会收到完成事件。
 - 未做：Mac「需要你」列表和本机通知（Mac 壳从 `/api/attention` 读取，需要改 Swift 并在真机上验证）、⌃⌘J 跳转（feat/or026 还没进 next）。
 
 ## 团队角色「恢复默认」可撤销（FT46-03）
