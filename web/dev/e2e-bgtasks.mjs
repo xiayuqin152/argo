@@ -137,7 +137,7 @@ try {
     if (await ev(`__loom.app.wsId !== ${JSON.stringify(ws.id)}`)) await ev(`__loom.switchWorkspace(${JSON.stringify(ws.id)})`);
     await until(`__loom.app.wsId === ${JSON.stringify(ws.id)}`, '切到测试工作区');
   };
-  const taskRows = `[...document.querySelectorAll('.t-row.session-task:not(.task-more)')]`;
+  const taskRows = `[...document.querySelectorAll('.t-row.session-task')]`;
   const taskRow = id => `document.querySelector('.session-task[data-id="task:${id}"]')`;
   const historyEntry = id => `document.querySelector('.history-entry[data-execution="${id}"]')`;
   const openHistory = () => ev(`document.querySelector('.sb-nav-item[title="后台任务"]').click()`);
@@ -154,7 +154,7 @@ try {
   ok(list.tasks.length === 2 && byId[slow]?.team === 'nightly' && byId[fast] && !byId[far], 'GET /api/tasks 只列工作区内的任务并带 team');
   ok(byId[slow].state === 'running' && byId[fast].outcome === 'reported_done', 'GET /api/tasks 带状态与 outcome');
 
-  await until(`${taskRow(slow)}?.querySelector('.task-state')?.textContent === '运行中'`, '后台启动任务直接显示在侧栏', 25000);
+  await until(`${taskRow(slow)}?.querySelector('.st.active')?.getAttribute('aria-label') === '运行中'`, '后台启动任务直接显示在侧栏', 25000);
   ok(await ev(`${taskRows}.length === 1 && ${taskRow(slow)}.title.includes('nightly')`), '运行中的任务标明分组，已完成和目录外任务不占侧栏');
   await shot('1280-live');
   await openHistory();

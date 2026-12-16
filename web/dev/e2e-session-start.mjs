@@ -268,11 +268,20 @@ try {
   ok(await ev(noChildren), '会话模式不在侧栏展示委派任务');
   const switchMode = () => ev(`document.querySelector('.sb-mode[aria-pressed=false]').click()`);
   await switchMode();
-  await until(`document.querySelectorAll('.session-task').length === 5`, '终端侧栏保留任务树和独立任务');
-  ok(await ev(`document.querySelector('.session-task').dataset.id === 'task:build' && !document.querySelector('[data-id="task:test"]')`), '等回答优先，成功任务不挤占侧栏');
-  await ev(`document.querySelector('.task-more').click()`);
-  await until(`document.querySelectorAll('.session-task').length === 7`, '展开其余任务');
-  await until(`document.querySelector('.agent-sublist') && document.querySelector('.agent-team-entry')`, '终端模式同时保留原生协作成员');
+  await until(`document.querySelectorAll('.session-task').length === 3 && document.querySelectorAll('.subagent-row').length === 1`, '混合委派共用三行，独立任务另列');
+  ok(await ev(`document.querySelector('.session-task').dataset.id === 'task:build' && !document.querySelector('[data-id="task:test"]') && !!document.querySelector('[data-id="task:index"]')`), '受阻任务优先，成功任务不挤占侧栏');
+  ok(await ev(`document.querySelector('.agent-team-count')?.textContent === '6' && !document.querySelector('.session-task[aria-expanded], .task-more, .subagent-overflow, .task-total') && document.querySelector('.agent-team-entry').title.includes('共 6 项')`), '只标总数，没有展开和收起入口');
+  ok(await ev(`!!document.querySelector('.agent-team-entry')`), '完整成员仍可在会话详情查看');
+  ok(await ev(`(() => {
+    const first = document.querySelector('.agent-sublist');
+    const next = first.nextElementSibling;
+    return next.matches('.session-task') && Math.abs(first.getBoundingClientRect().left - next.getBoundingClientRect().left - parseFloat(getComputedStyle(next, '::before').left)) < 1;
+  })()`), '原生子代理和后台任务共用一条缩进线');
+  const searchTasks = text => ev(`(() => { const input = document.querySelector('.sb-search input'); input.value = ${JSON.stringify(text)}; input.dispatchEvent(new Event('input')); })()`);
+  await searchTasks('整理发布说明');
+  await until(`document.querySelectorAll('.session-task').length === 1 && !!document.querySelector('[data-id="task:notes"]')`, '搜索可直接定位预览以外的任务');
+  await searchTasks('');
+  await until(`document.querySelector('.agent-team-count')?.textContent === '6'`, '清空搜索后仍保持三行');
   await ev(`[...document.querySelectorAll('button')].find(el => el.textContent === '知道了' && el.checkVisibility())?.click(); 0`);
   await shot('terminal-team');
   await switchMode();

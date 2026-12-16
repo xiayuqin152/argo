@@ -136,7 +136,7 @@ function createSidebarPage({ agentsByWs = null, pinnedWorkspaces = [], pinnedPro
     focusPaths: (w) => w.roots.map((r) => r.path), opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
     hasDetails, detailsText, workspaceStatusMark: noop, workspaceStatusLabel: (st) => st,
     planOf: noop, continueChip: noop, scheduledText: noop,
-    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], bgTasksOpen: () => false, ...taskModel, awayTip: noop, shortcutOf: () => '',
+    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], ...taskModel, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
     openFocusPicker: noop,
@@ -458,7 +458,7 @@ test('Option C DOM renders .is-unread-done and unseen/interrupted pills, preserv
   assert.match(css, /#sidebar \.ws-card \.ws-row\[aria-selected="true"\]\s*\{[^}]*--sidebar-row-surface:\s*color-mix\(in srgb, var\(--foreground\) 9%, var\(--persona-sidebar\)\);[^}]*background:\s*var\(--sidebar-row-surface\);/);
   assert.match(css, /#sidebar \.t-row\.ws-row\[aria-selected="true"\] \.nm\s*\{\s*color:\s*var\(--foreground\);\s*\}/);
   assert.match(css, /#sidebar \.t-row\.agent-row > \.st\.interrupted\s*\{\s*color:\s*var\(--sidebar-current-muted\);\s*\}/);
-  assert.match(css, /#sidebar \.t-row\.agent-row \.agent-trailing\[data-tone="unseen"\]\s*\{[^}]*color:\s*var\(--agent-done\)/);
+  assert.match(css, /#sidebar \.t-row\.agent-row \.agent-trailing\[data-tone="unseen"\]\s*\{[^}]*color:\s*var\(--nav-unread\)/);
   assert.match(css, /#sidebar \.t-row\.agent-row \.agent-trailing\[data-tone="interrupted"\]\s*\{[^}]*color:\s*var\(--sidebar-current-muted\)/);
 });
 

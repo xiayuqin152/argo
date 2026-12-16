@@ -108,7 +108,7 @@ function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null, dep
     hasDetails, detailsText, workspaceStatusMark: ws => (ws.status ? dom.document.createElement('span') : null),
     workspaceStatusLabel: st => st,
     planOf: noop, continueChip: noop, scheduledText: noop,
-    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], bgTasksOpen: () => false, ...taskModel, awayTip: noop, shortcutOf: () => '',
+    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], ...taskModel, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
     openFocusPicker: noop, repoHintFolders, repoHintText, ...deps,

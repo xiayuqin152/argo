@@ -190,7 +190,7 @@ const sidebarApp = {
   projectLayout: { groups: [], pinnedWorkspaces: [] }, ui: { ctx: 'root:/repo' }, git: new Map(),
 };
 const picks = [], terminalOpens = [], entryEvents = [];
-const background = { byWs: {}, more: 0, open: true };
+const background = { byWs: {}, more: 0 };
 let pick = async (ws, ctx, host) => { picks.push([ws, ctx, host]); sidebarApp.wsId = ws; };
 const sidebar = await load('../js/sidebar.js', {
   './state.js': { app: sidebarApp, isFocusedWs: ws => sidebarApp.wsId === ws.id },
@@ -205,7 +205,6 @@ const sidebar = await load('../js/sidebar.js', {
   './bgtasks-model.js': await import('../js/bgtasks-model.js'),
   './bgtasks.js': {
     bgTasks: wsId => background.byWs[wsId] || [], bgTasksMore: () => background.more,
-    bgTasksOpen: () => background.open, toggleBgTasks: () => { background.open = !background.open; },
     openBgTask: () => { throw new Error('removed sidebar task entry must not open'); }, initBgTasks: noop,
   },
   './terminals.js': { openTerminal: (id, options) => { terminalOpens.push([id, options]); return true; }, sshDrops: () => [] },
@@ -226,9 +225,8 @@ const ws = { id: 'ws', hostID: 'self', projectId: 'p', name: '主要工作区', 
 const projects = [project, { id: 'p2', name: '其他项目', path: '/other' }];
 const workspaces = [ws, { ...ws, id: 'ws2', projectId: 'p2', name: '其他工作区', path: '/other/ws' }];
 const metrics = [];
-function renderSidebar(history, tasksByWs = {}, { active = 'ws', open = true } = {}) {
+function renderSidebar(history, tasksByWs = {}, { active = 'ws' } = {}) {
   background.byWs = tasksByWs;
-  background.open = open;
   sidebarApp.wsId = active;
   const members = Array.from({ length: history }, (_, i) => ({
     id: `task:history-${i}`, name: `历史任务 ${i} 的完整长标题保留到团队主视图`,
@@ -251,6 +249,7 @@ function renderSidebar(history, tasksByWs = {}, { active = 'ws', open = true } =
   assert.equal(tree.querySelectorAll('.bgtasks-row, .bgtask-row, .bgteam-row, .bgtasks-more').length, 0);
   assert.doesNotMatch(tree.textContent, /没有 Lead 的后台任务|另有 \d+ 个任务未显示/);
   assert.equal(tree.querySelectorAll('.team-member-row').length, 0);
+  assert.equal(tree.querySelectorAll('.subagent-row').length, 3);
   assert.doesNotMatch(tree.textContent, /父级未记录|coder|第 1 轮|历史任务/);
   assert.equal(tree.querySelectorAll('.agent-team-entry').length, 1);
   const lead = rows.find(r => r.dataset.id === 'agent:term');
@@ -267,7 +266,7 @@ function renderSidebar(history, tasksByWs = {}, { active = 'ws', open = true } =
 for (const size of [10, 20, 140]) renderSidebar(size);
 assert.equal(new Set(metrics.map(m => m.elements)).size, 1, 'sidebar DOM stays constant as history grows');
 const standalone = { id: 'standalone', name: 'standalone', cli: 'codex', state: 'running', created: new Date().toISOString() };
-for (const open of [false, true]) renderSidebar(10, { ws: [standalone] }, { open });
+renderSidebar(10, { ws: [standalone] });
 renderSidebar(10, { ws2: [{ ...standalone, id: 'other-ws-task' }] }, { active: 'ws2' });
 // An empty project/workspace collection has no background placeholder or empty card.
 sidebarApp.wsId = 'ws';
@@ -279,7 +278,7 @@ for (const node of emptyOut) if (node._sidebarChildren) node.replaceChildren(...
 tree.replaceChildren(...emptyOut);
 assert.equal(tree.querySelectorAll('.bgtasks-row, .bgtask-row, .bgteam-row, .bgtasks-more, .ws-card').length, 0);
 assert.doesNotMatch(tree.textContent, /没有 Lead 的后台任务/);
-console.log('sidebar background section: present/missing tasks, expanded/collapsed, workspace switch and empty workspaces passed');
+console.log('sidebar background section: present/missing tasks, bounded preview, workspace switch and empty workspaces passed');
 console.log('sidebar DOM:', JSON.stringify(metrics));
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const leadRow = renderSidebar(140);
