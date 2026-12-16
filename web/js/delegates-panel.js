@@ -155,7 +155,7 @@ export function initDelegatesPanel(panel) {
       if (!rounds && !ended && !isOngoing(row)) {
         ended = true;
         lastGroup = null;
-        items.push(h('div.delegates-section', { role: 'presentation' }, '已结束'));
+        items.push(h('div.delegates-section', { role: 'presentation' }, '历史任务'));
       }
       const clock = h('time', elapsed(row, now));
       if (isOngoing(row) && Date.parse(row.started) > 0 && !(Date.parse(row.ended) > 0)) clocks.push([clock, row]);

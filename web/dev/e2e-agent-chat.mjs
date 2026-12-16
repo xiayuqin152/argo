@@ -524,6 +524,9 @@ try {
    if (transcriptReads.length > 50) transcriptReads.shift();
   } catch { /* the browser may close before a response body is read */ }
  });
+ // Layout interactions keep their own deadline. WebKit also waits for
+ // document fonts on every capture, including immediately after a theme change.
+ const capture = name => page.screenshot({ path: path.join(shots, name), timeout: 20000 });
  page.setDefaultTimeout(5000);
  page.setDefaultNavigationTimeout(40000);
  // Match page-engine.mjs / e2e-port-forward.mjs: WPE's pageerror stream
@@ -699,7 +702,7 @@ try {
     if (contrast.some((v) => v.ratio < 4.5)) console.error('Low contrast', contrast);
     ok(['.chat-process > summary', '.chat-process-failure', '.chat-user-notice'].every((selector) => contrast.some((v) => v.selector === selector)) && contrast.every((v) => v.ratio >= 4.5), `${t.label}: ${theme} chat text contrast >= 4.5:1`);
     await setProcess(pane, false);
-    await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-${theme}.png`) });
+    await capture(`${engine}-${t.label}-${theme}.png`);
    }
    await setProcess(pane, true);
   }
@@ -821,7 +824,7 @@ try {
   await runningProcess.locator(':scope > summary').click();
   await runningProcess.locator(':scope > .chat-process-body > .chat-tool > summary').click();
   await runningProcess.evaluate((el) => { window.__runningProcess = el; });
-  await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-running.png`) });
+  await capture(`${engine}-${t.label}-running.png`);
   await followLatest(pane);
   await pane.getByRole('button', { name: '打断当前回复', exact: true }).click();
   await until(() => fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8').includes('"interrupt"'), `${t.label} CLI interrupt key`);
@@ -843,7 +846,7 @@ try {
   await until(() => pane.locator('.chat-attachment').count().then((n) => n === 2), `${t.label} attachments uploaded`);
   ok(await page.evaluate(async (id) => (await import('/js/delivery.js')).composerDraftTerminals().includes(id), t.id), `${t.label}: attachment-only drafts protect automatic delivery`);
   ok(fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8') === beforeAttach, `${t.label}: uploads wait for explicit send`);
-  await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-attachments.png`) });
+  await capture(`${engine}-${t.label}-attachments.png`);
   if (t.label === 'codex-manual') {
    await page.reload(); await page.waitForFunction(() => document.documentElement.dataset.ready === '1', null, { timeout: 40000 });
    await page.evaluate((id) => __loom.term.focusTerminal(id), t.id);
@@ -1032,7 +1035,7 @@ try {
   ok(layout.scrollWidth <= layout.viewport + 1 && layout.dockWidth <= Math.min(layout.width, 1362) && layout.composer.left >= layout.outer.left && layout.composer.right <= layout.outer.right + 1, `responsive ${width}px: transcript and composer fit the pane`);
   await pane.locator('.chat-input').fill('重载后恢复的草稿');
   await pane.locator('.chat-jump').isVisible().then(async (visible) => { if (visible) await pane.locator('.chat-jump').click(); });
-  await page.screenshot({ path: path.join(shots, `${engine}-responsive-${width}.png`) });
+  await capture(`${engine}-responsive-${width}.png`);
  }
  await page.setViewportSize({ width: 1600, height: 1000 });
  await pane.locator('.chat-input').evaluate((el) => { el.focus(); el.setSelectionRange(2, 7); });
@@ -1056,7 +1059,7 @@ try {
   });
   ok(bounds.receipts && bounds.input.height >= 50 && bounds.input.top >= bounds.top && bounds.send.bottom <= bounds.bottom + 1 && bounds.question.height > 0 && bounds.dockScroll <= bounds.dockHeight + 1, `short ${height}px: multiline composer and send fit with failed receipts and a question`);
   ok(await pane.locator('.chat-input').isEditable(), `short ${height}px: composer remains editable`);
-  await page.screenshot({ path: path.join(shots, `${engine}-short-${height}.png`) });
+  await capture(`${engine}-short-${height}.png`);
  }
  await page.setViewportSize({ width: 720, height: 440 });
  await pane.locator('.chat-input').evaluate(el => { el.focus(); el.setSelectionRange(2, 7); });
@@ -1071,7 +1074,7 @@ try {
   return { reachable: input.top >= outer.top && send.bottom <= outer.bottom + 1, inputHeight: input.height, scrollIndependent: scroll.scrollTop > 0 && transcript.scrollTop === before, resultVisible };
  });
  ok(navigationBounds.reachable && navigationBounds.inputHeight >= 50 && navigationBounds.scrollIndependent && navigationBounds.resultVisible, `720x440: navigation results, composer/send and independent scrolling remain available with failed receipts/question ${JSON.stringify(navigationBounds)}`);
- await page.screenshot({ path: path.join(shots, `${engine}-navigation-short-440.png`) });
+ await capture(`${engine}-navigation-short-440.png`);
  await pane.getByRole('button', { name: '关闭会话导航', exact: true }).click();
  ok(await pane.locator('.chat-input').evaluate(el => document.activeElement === el && el.selectionStart === 2 && el.selectionEnd === 7), '720x440: closing navigation restores composer focus/selection');
  await page.setViewportSize({ width: 1600, height: 1000 });
@@ -1108,7 +1111,7 @@ try {
      __loom.app.settings.uiAppearance = v;
      (await import('/js/appearance.js')).applyAppearance(false);
     }, theme);
-  await page.screenshot({ path: path.join(shots, `${engine}-${theme}.png`) });
+  await capture(`${engine}-${theme}.png`);
  }
  // A second REAL daemon owns the remote transcript and receives the input.
  const remoteBase = `${base}/remote`, remoteEnv = { ...env };
@@ -1319,7 +1322,7 @@ try {
   }
  }
  await page.evaluate((id) => __loom.focusHost(id), remoteID);
- await page.screenshot({ path: path.join(shots, `${engine}-remote.png`) });
+ await capture(`${engine}-remote.png`);
  await page.evaluate(id => __loom.focusHost(id), localHostID);
  await page.evaluate(id => __loom.switchWorkspace(id), ws.id);
  await checkOpeningImages(page, ws);
