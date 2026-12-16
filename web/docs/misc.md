@@ -1,7 +1,4 @@
-# Web misc (api.md v1.10)：页面侧约定
-
-本分支（f-web-misc）在网页里实现 v1.10 的终端协议、Agent 状态、多仓库任务、`argo ui` 事件与连接状态。
-这里记录页面依赖、但 api.md 没写死或需要集成者补一行的格式。
+# 页面功能与连接协议
 
 ## 能力名（`GET /api/health` 的 `capabilities`）
 
@@ -10,7 +7,7 @@
 
 | 名字 | 打开的页面功能 | 后端 |
 |-|-|-|
-| `editor` | 右侧 VS Code 编辑器窗格、⌘B、编辑器标签、审阅/diff 入口；没有该能力时全部隐藏，文件链接走本机默认应用 | vscode (Linux serve) |
+| `files.source` | 代码区的大纲、定义、符号和引用导航。旧版远程服务仍可浏览和保存文件 | 主机的源码索引 |
 | `ext` / `ext.tracker` | 字节内部适配（web/docs/ext.md） | ext（开关打开时注册） |
 
 ## 终端流（`web/js/termflow.js`）
@@ -80,9 +77,8 @@
 
 - 窗口事件连接（`web/js/events.js`，`/api/events`）上的 `ui` 订阅，订阅当前工作区；切工作区时对同一条连接重新订阅，不重连。事件的 `ws` 不是当前工作区时先切过去。
 - 上下文：调用者终端（`terminal`）所在上下文包含该路径时用它，否则用包含路径的最深根目录；都没有时 ack 失败「路径不在当前工作区的根目录里」。
-- `open`/`diff`/`changed` 交给 VS Code bridge 后 ack ok；8 秒内对应窗口没上线则 ack `{ok:false, error:"该上下文的 VS Code 还没打开"}`（Argo 等 10 秒）。
-  `open` 与终端链接一样会切到该上下文并展开右侧。
-- **bridge 新消息** `{type:"changed", context, repo}`（页面 → Argo → 扩展执行 vscode.changes）。Argo 的 `bridge` 订阅转发和扩展处理需要对应分支补上。
+- `open` 定位到当前主机和工作区内的代码区。`diff`、`editor.diff`、`changed` 和审阅命令使用内置改动视图。回执发回事件来源主机，失败时带具体原因。
+- 在代码区用 ⌘P 快速打开文件、⇧⌘O 查看大纲、F12 跳到定义、⌘L 引用选区、⌘W 关闭当前文件。其他平台用 Ctrl 替代 ⌘。
 - `terminal.new`：在所属上下文后台加标签（不切上下文、不改该上下文的当前标签、不抢焦点）；`focus:true` 时切过去并聚焦。ack `result: {terminal}`。
 - 同一个事件 id 只执行一次。
 

@@ -9,7 +9,6 @@
 // a log or text file, 「重新读取」 (the tail again; no follow, no polling).
 import { h, bus, basename } from './util.js';
 import { modal, toast, toastError } from './ui.js';
-import { hasCap, CAP } from './caps.js';
 import { inNativeShell } from './bridge.js';
 import { copyText } from './clipboard.js';
 import { downloadFile } from './path-menu.js';
@@ -31,7 +30,7 @@ const LOG_BYTES = 1 << 20;
 function fileActions(file, first = []) {
   return [
     ...first,
-    hasCap(CAP.editor) && { label: '在 VS Code 中打开', icon: 'code', onClick: (ctl) => { ctl.close(null); bus.emit('open-path', file); } },
+    { label: '在文件标签中打开', icon: 'code', onClick: (ctl) => { ctl.close(null); bus.emit('open-path', file); } },
     { label: inNativeShell() ? '下载到 Mac' : '下载', icon: 'file', title: inNativeShell() ? '存进 Mac 的「下载」并在 Finder 里选中' : '用浏览器下载这个文件', onClick: () => downloadFile(file) },
     { label: '复制路径', icon: 'copy', title: file.path, onClick: () => copyText(file.path, '已复制路径') },
   ].filter(Boolean);

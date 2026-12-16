@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  LAYOUT_VERSION, UI_VERSION, UI_STEPS, makeNativeLayout, nativeLayoutVersion, parseNativeLayout, upgradeUi, upgradeVersioned,
+  LAYOUT_VERSION, UI_VERSION, makeNativeLayout, nativeLayoutVersion, parseNativeLayout, upgradeUi, upgradeVersioned,
 } from '../../js/layout-model.js';
 import {
   MIRRORED_KEYS, MIRRORED_PREFIXES, PAGE_STATE_CAP, PAGE_STATE_META, mirroredKey, parseInjected, planHydrate, readMeta,
@@ -50,61 +50,58 @@ const a2ScopedUserKeys = scopedState(a2UserKeys, HOST);
 
 // ---------- workspace UI record: numbered steps ----------
 
-test('pre-A2 UI records (v0, v1) upgrade step by step to the current schema', () => {
-  const r = (ws) => JSON.parse(LEGACY.records['loom.ws.' + ws]);
-  const v0closed = upgradeUi(r('ws-v0-closed')).value;
-  assert.equal(v0closed.editorState, UI_VERSION);
-  assert.deepEqual(v0closed.editorTabs, { tabs: [], active: null, manual: true }, 'the v0 global close stays closed');
-  assert.equal(v0closed.codeHidden, true);
-  assert.deepEqual(v0closed.contexts['root:/home/u/alpha'], { tabs: [{ id: 'tab-1', tree: { k: 't1' }, focus: 't1' }], active: 'tab-1', lastRoot: '/home/u/alpha' }, 'terminal tabs untouched, no editor field left');
+function expectedLayout({ codeHidden, codeFocused, codeFocusRestore, editorTabs, sizes, ...rest }) {
+  return { ...rest, sizes: { sidebar: sizes.sidebar } };
+}
 
-  const v0open = upgradeUi(r('ws-v0-open')).value;
-  assert.equal(v0open.editorTabs, null, 'no choice recorded: the defaults decide');
-  assert.equal(v0open.codeHidden, false);
-
-  const v1open = upgradeUi(r('ws-v1-open')).value;
-  assert.deepEqual(v1open.editorTabs, { tabs: [{ id: 'v1-editor', title: 'beta', context: 'root:/home/u/beta', roots: ['/home/u/beta'] }], active: 'v1-editor', manual: true });
-  assert.equal('editor' in v1open.contexts['root:/home/u/beta'], false);
-
-  const v1closed = upgradeUi(r('ws-v1-closed')).value;
-  assert.deepEqual(v1closed.editorTabs, { tabs: [], active: null, manual: true });
-  assert.equal(v1closed.codeHidden, true);
+test('legacy layouts keep their terminal panes and lose obsolete editor fields', () => {
+  for (const ws of ['ws-v0-closed', 'ws-v0-open', 'ws-v1-open', 'ws-v1-closed']) {
+    const previous = JSON.parse(LEGACY.records['loom.ws.' + ws]);
+    const ui = upgradeUi(previous).value;
+    assert.equal(ui.editorState, UI_VERSION);
+    assert.equal('editorTabs' in ui || 'codeHidden' in ui, false);
+    for (const [key, { editor, ...rest }] of Object.entries(previous.contexts)) {
+      assert.deepEqual(ui.contexts[key], rest);
+    }
+  }
 });
 
-test('A2 UI records upgrade to v2 without any other change', () => {
+test('leaving the retired focus mode restores the original sidebar choice', () => {
+  for (const sidebarHidden of [false, true]) {
+    const saved = { editorState: 2, sidebarHidden: true, codeFocused: true, codeFocusRestore: { sidebarHidden } };
+    assert.deepEqual(upgradeUi(saved).value, { editorState: UI_VERSION, sidebarHidden });
+  }
+});
+
+test('A2 records upgrade without losing live tabs or changing the original record', () => {
   for (const ws of ['ws-alpha', 'ws-beta']) {
     const a2 = JSON.parse(A2.localStorage['loom.ws.' + ws]);
-    assert.equal(a2.editorState, 1);
     const up = upgradeUi(a2).value;
-    assert.deepEqual(up, { ...a2, editorState: 2 }, ws);
+    assert.deepEqual(up, { ...expectedLayout(a2), editorState: UI_VERSION }, ws);
+    assert.equal(a2.editorState, 1);
   }
 });
 
-test('each UI step is required: a missing step fails the upgrade instead of guessing', () => {
-  for (const n of Object.keys(UI_STEPS).map(Number)) {
-    const steps = { ...UI_STEPS };
-    delete steps[n];
-    assert.equal(upgradeVersioned({ editorState: n }, n, UI_VERSION, steps), null, `without step ${n}`);
-  }
+test('future and malformed layouts are never replaced with defaults', () => {
   assert.deepEqual(upgradeUi({ editorState: UI_VERSION + 1, ctx: 'x' }), { newer: true });
   assert.equal(upgradeUi('nope'), null);
   assert.equal(upgradeUi({ editorState: -1 }), null);
 });
 
-test('page boot: legacy and A2 records load through the steps and are written back upgraded', () => {
+test('page boot: legacy and A2 records load and are written back without the IDE', () => {
   const ls = { ...LEGACY.records, ...A2.localStorage };
   const out = boot({ pageHost: HOST, localStorage: ls, actions: [
     { do: 'loadUi', ws: 'ws-v1-open' }, { do: 'loadUi', ws: 'ws-alpha' }, { do: 'loadAndSave', ws: 'ws-v0-closed' },
   ] });
   const v0 = JSON.parse(out.localStorage[scopedKey('loom.ws.ws-v0-closed', HOST)]);
   assert.equal(v0.editorState, UI_VERSION, 'the next save writes the upgraded record');
-  assert.deepEqual(v0.editorTabs, { tabs: [], active: null, manual: true });
+  assert.equal('editorTabs' in v0, false);
   const [v1, alpha] = out.results;
   assert.equal(v1.editorState, UI_VERSION);
-  assert.deepEqual(v1.editorTabs.tabs.map((t) => t.roots), [['/home/u/beta']]);
+  assert.equal('editorTabs' in v1, false);
   const a2 = JSON.parse(A2.localStorage['loom.ws.ws-alpha']);
-  for (const k of ['ctx', 'contexts', 'sizes', 'collapsed', 'selected', 'editorTabs', 'follow', 'codeHidden', 'sidebarHidden']) {
-    assert.deepEqual(alpha[k], a2[k], k);
+  for (const k of ['ctx', 'contexts', 'sizes', 'collapsed', 'selected', 'follow', 'sidebarHidden']) {
+    assert.deepEqual(alpha[k], expectedLayout(a2)[k], k);
   }
   assert.deepEqual(out.events, []);
 });
@@ -151,7 +148,7 @@ test('A2 shell snapshot (folded layoutSave messages) reads back the same workspa
   const parsed = parseNativeLayout(folded, HOST);
   assert.deepEqual(Object.keys(parsed.workspaces).sort(), ['ws-alpha', 'ws-beta']);
   const alpha = JSON.parse(A2.localStorage['loom.ws.ws-alpha']);
-  assert.deepEqual(parsed.workspaces['ws-alpha'].ui.editorTabs, alpha.editorTabs);
+  assert.equal('editorTabs' in parsed.workspaces['ws-alpha'].ui, false);
   assert.deepEqual(parsed.workspaces['ws-alpha'].ui.contexts, alpha.contexts);
 });
 
@@ -161,7 +158,7 @@ test('A2 singular bootstrap restores both layouts and preserves them in the firs
   const out = boot({ localStorage: {}, shell, actions: [] });
   for (const ws of ['ws-alpha', 'ws-beta']) {
     const restored = JSON.parse(out.localStorage[scopedKey('loom.ws.' + ws, HOST)]);
-    assert.deepEqual(restored, snap.workspaces[ws].ui, 'bootstrap preserves the stored UI version until loadUi upgrades it');
+    assert.deepEqual(restored, expectedLayout(snap.workspaces[ws].ui), 'bootstrap preserves the stored UI version until loadUi upgrades it');
     assert.equal(out.localStorage['loom.ws.' + ws], undefined, 'legacy shell data uses current host-scoped storage');
   }
   const saved = boot({ localStorage: out.localStorage, shell, actions: [{ do: 'loadAndSave', ws: 'ws-alpha' }] });
@@ -169,9 +166,9 @@ test('A2 singular bootstrap restores both layouts and preserves them in the firs
   assert.equal(seed.hostID, HOST);
   assert.equal(seed.merge, true);
   assert.deepEqual(Object.keys(seed.snapshot.workspaces).sort(), ['ws-alpha', 'ws-beta']);
-  assert.deepEqual(seed.snapshot.workspaces['ws-beta'].ui, snap.workspaces['ws-beta'].ui);
+  assert.deepEqual(seed.snapshot.workspaces['ws-beta'].ui, expectedLayout(snap.workspaces['ws-beta'].ui));
   assert.equal(seed.snapshot.workspaces['ws-alpha'].ui.editorState, UI_VERSION);
-  assert.deepEqual(seed.snapshot.workspaces['ws-alpha'].ui.editorTabs, snap.workspaces['ws-alpha'].ui.editorTabs);
+  assert.equal('editorTabs' in seed.snapshot.workspaces['ws-alpha'].ui, false);
   assert.deepEqual(seed.snapshot.workspaces['ws-alpha'].ui.contexts, snap.workspaces['ws-alpha'].ui.contexts);
 });
 
@@ -554,4 +551,29 @@ test('a failed workspace mirror is not cleared by another workspace on the same 
   assert.equal(out.results[2], true);
   assert.equal(out.results[3], false, 'the second workspace does not repair the first');
   assert.equal(out.results[5], true, 'retrying the failed workspace clears the barrier');
+});
+
+test('file tabs migrate to one reader per context, preserving the active document and split', () => {
+  const file = path => ({ k: 'file', id: 'w@' + path, ws: 'w', path });
+  const term = { k: 'terminal', id: 't' };
+  const tabs = [
+    { id: 'one', tree: { a: term, b: file('/a'), d: 'h', r: 0.35 }, focus: 'terminal:t' },
+    { id: 'two', tree: file('/b'), focus: 'file:w@/b' },
+  ];
+  const saved = { editorState: 2, contexts: { c: { tabs, active: 'two' }, d: { tabs: [tabs[1]], active: 'two' } } };
+  const before = structuredClone(saved);
+  const { value } = upgradeUi(saved);
+  const { c, d } = value.contexts;
+  assert.equal(c.active, 'one');
+  assert.equal(c.tabs.length, 1);
+  assert.equal(c.tabs[0].tree.a, term);
+  assert.equal(c.tabs[0].tree.r, 0.35);
+  const reader = c.tabs[0].tree.b;
+  assert.equal(reader.current, '/b');
+  assert.equal(reader.id, 'w@c');
+  assert.equal(c.tabs[0].focus, 'file:w@c');
+  assert.deepEqual(reader.files.map(f => f.path), ['/a', '/b']);
+  assert.equal(d.tabs[0].tree.id, 'w@d');
+  assert.deepEqual(saved, before);
+  assert.deepEqual(upgradeUi(value).value, value);
 });

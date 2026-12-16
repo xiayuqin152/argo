@@ -144,6 +144,12 @@ func TestDoctorDoesNotCreateState(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.Schema != 1 || len(report.Checks) < 7 {
 		t.Fatalf("report: %v %s", err, out.String())
 	}
+	if c := doctorFindCheck(report, "rg"); c.Status != "error" {
+		t.Fatalf("missing ripgrep: %+v", c)
+	}
+	if c := doctorFindCheck(report, "vscode"); c.ID != "" {
+		t.Fatalf("unexpected editor check: %+v", c)
+	}
 	for _, name := range []string{"c", "s", "d", "cache"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
 			t.Fatalf("doctor created state %s: %v", name, err)
@@ -221,7 +227,7 @@ func assertDoctorE2E(t *testing.T, e *e2e, setupOutput string) {
 	if !strings.Contains(string(encoded), fingerprint) || strings.Contains(string(encoded), e.token) {
 		t.Fatalf("fingerprint absent or credential leaked: %s", encoded)
 	}
-	for _, id := range []string{"rg", "vscode", "claude", "codex", "certificate"} {
+	for _, id := range []string{"rg", "claude", "codex", "certificate"} {
 		found := false
 		for _, c := range report.Checks {
 			if c.ID == id {
@@ -608,7 +614,7 @@ func TestDoctorLog(t *testing.T) {
 	log := strings.Join([]string{
 		now.Add(-2*time.Hour).Format(time.RFC3339) + " gateway: control closed error=read: timeout", // too old
 		now.Add(-30*time.Minute).Format(time.RFC3339) + " gateway: refused: TLS handshake failed",   // not an error form
-		now.Add(-20*time.Minute).Format("2006/01/02 15:04:05") + " vscode extension upgrade: 安装失败",
+		now.Add(-20*time.Minute).Format("2006/01/02 15:04:05") + " rg: 安装失败",
 		"panic: runtime error: index out of range", // undated: the time of the line before
 		now.Add(-time.Minute).Format(time.RFC3339) + " supervise: 写入失败 " + long,
 	}, "\n") + "\n"
@@ -975,5 +981,36 @@ func TestDoctorLogEdgeCases(t *testing.T) {
 	c := doctorLog(path, now)
 	if c.Status != "warn" || !strings.HasPrefix(c.Detail, "3 行错误；最后一条（11:55:00）") || !strings.Contains(c.Detail, "fatal error: inherits std log time") {
 		t.Fatalf("edge cases: %+v", c)
+	}
+}
+
+func TestLegacyEditorCheckFollowsLockRatherThanStalePID(t *testing.T) {
+	state := t.TempDir()
+	if c := legacyEditorCheck(state); c != nil {
+		t.Fatalf("fresh install: %+v", c)
+	}
+	dir := filepath.Join(state, "vscode")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(dir, "vscode.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := fmt.Fprintln(f, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if c := legacyEditorCheck(state); c == nil || c.Status != "warn" || !strings.Contains(c.Remedy, "vscode stop") {
+		t.Fatalf("active editor: %+v", c)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if c := legacyEditorCheck(state); c != nil {
+		t.Fatalf("old PID after exit: %+v", c)
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"loom/internal/agent/providers"
@@ -48,9 +49,12 @@ func emptyTreeOID(ctx context.Context, repo string) (string, error) {
 	return gitLine(ctx, repo, "hash-object", "-t", "tree", "--stdin")
 }
 
-func isEmptyTree(ctx context.Context, repo, ref string) bool {
-	oid, err := emptyTreeOID(ctx, repo)
-	return err == nil && oid == ref
+// A shallow boundary can also hide the parent from git log. In the raw
+// commit only a root has an author line immediately after the tree line.
+func isRootCommit(ctx context.Context, repo, sha string) bool {
+	header, err := gitLimited(ctx, repo, 128, "cat-file", "commit", sha)
+	_, rest, _ := bytes.Cut(header, []byte{'\n'})
+	return err == nil && bytes.HasPrefix(rest, []byte("author "))
 }
 
 // literalPaths makes every pathspec a literal path: Agent-changed file names
@@ -69,6 +73,15 @@ func readGitCmd(ctx context.Context, dir string, env, args []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append(flags, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"), env...)
+	// A clean filter can outlive Git and keep the patch's pipes open.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err == syscall.ESRCH {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 	cmd.WaitDelay = time.Second
 	return cmd
 }

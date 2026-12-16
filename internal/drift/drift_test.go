@@ -63,7 +63,7 @@ func TestListShowsStaleComponentsFirstWithTheirBuild(t *testing.T) {
 		Source{Name: "supervise", Label: "看护进程", PIDs: pids(101), Restart: r.restarter()},
 		Source{Name: "ptyd", Label: "终端守护进程", PIDs: pids(100), Why: "重启会结束终端"},
 		Source{Name: "agents", Label: "Agent 包装", PIDs: pids(2, 100, 102), Why: "续接后用新版本"},
-		Source{Name: "vscode", Label: "编辑器", PIDs: pids()},
+		Source{Name: "stopped", Label: "未运行", PIDs: pids()},
 	)
 	got := b.List()
 	var names []string
@@ -130,8 +130,8 @@ func TestRestartWaitsForIdleAndRechecksBeforeRunning(t *testing.T) {
 func TestFailedRestartIsRetriedThenGivenUp(t *testing.T) {
 	id := fakeID{t: t, paths: map[int]string{100: "/x/0.1.0-11111111/argo"}}
 	r := &fakeRestart{idle: true, fail: errors.New("看护进程 10 秒内没有退出")}
-	b := New(id, "new", Source{Name: "vscode", Label: "编辑器", PIDs: pids(100), Restart: r.restarter()})
-	b.Request("vscode")
+	b := New(id, "new", Source{Name: "supervise", Label: "看护进程", PIDs: pids(100), Restart: r.restarter()})
+	b.Request("supervise")
 	for range MaxAttempts + 2 {
 		b.Tick(context.Background())
 	}
@@ -141,7 +141,7 @@ func TestFailedRestartIsRetriedThenGivenUp(t *testing.T) {
 	}
 	// Asking again after the board gave up starts over.
 	r.fail = nil
-	b.Request("vscode")
+	b.Request("supervise")
 	b.Tick(context.Background())
 	if r.runs != MaxAttempts+1 || b.List()[0].Pending {
 		t.Fatalf("retry after cancel: runs %d %+v", r.runs, b.List()[0])

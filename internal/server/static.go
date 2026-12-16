@@ -58,7 +58,6 @@ type staticFiles struct {
 	extImports     map[string]string
 	extStyles      []ExtWebStyle
 	extBoot        []ExtBootEntry
-	desktop        bool
 	// boot is what index.html carries for the first paint (see pageFile); nil
 	// writes an empty object.
 	boot func() map[string]any
@@ -1116,18 +1115,11 @@ func (s *staticFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := path.Clean("/" + r.URL.Path)
-	if strings.HasPrefix(p+"/", Embedded) {
-		// The embedded VS Code's own handler is not mounted: no page, and
-		// none of loomd's CSP either (Embedded responses never carry it).
-		writeError(w, http.StatusNotFound, errors.New("VS Code 未启用"))
-		return
-	}
 	if strings.HasSuffix(p, "/") || p == "/" {
 		p = strings.TrimSuffix(p, "/") + "/index.html"
 	}
 	s.mu.RLock()
 	f, ok := s.files[p]
-	desktop := s.desktop
 	var extBoot []ExtBootEntry
 	if p == "/index.html" {
 		extBoot = s.extBoot
@@ -1156,11 +1148,6 @@ func (s *staticFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The guard has set the security headers; r.Host is already a checked
 	// loopback name.
 	policy := csp(r.Host)
-	if desktop {
-		// Editor listeners have dynamic loopback ports. Only the local UI
-		// may frame them; network connections still use the same-origin API.
-		policy = strings.Replace(policy, "frame-src 'self'", "frame-src 'self' http://127.0.0.1:*", 1)
-	}
 	if f.scriptSrc != "" {
 		policy = strings.Replace(policy, "script-src 'self';", "script-src 'self' "+f.scriptSrc+";", 1)
 	}

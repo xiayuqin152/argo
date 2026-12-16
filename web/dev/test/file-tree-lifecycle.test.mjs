@@ -148,7 +148,7 @@ test('repeated file pane closes release polling and drop pending reads without a
     const read = f.reads.filter(r => r.kind === 'download').at(-1);
     assert.equal(f.intervals.size, 1);
     pane.find.input('probe');
-    pane.dispose({ closed: true }); f.panes.pop();
+    f.panes.pop().dispose({ closed: true });
     assert.equal(f.intervals.size, 0); assert.equal(read.init.signal.aborted, true);
     const contents = pane.body.textContent;
     read.resolve({ ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => new TextEncoder().encode('probe').buffer });
@@ -274,10 +274,7 @@ test('PERF-03: multi-level files-reveal paints the tree once after all directori
   // /a/b read
   trees(f).at(-1).resolve({ items: [entry(target)] });
   await flush();
-  assert.equal(treePaints, 0, 'intermediate directory /a/b does not paint yet');
-  // /a/b/c.txt (file segment treated as readDirectory in reveal loop)
-  trees(f).at(-1).resolve({ items: [] });
-  await flush();
+  assert.ok(!trees(f).some(read => read.path === target), 'a source file is never requested as a directory');
   assert.equal(treePaints, 1, 'files-reveal paints the tree exactly once at the end');
   const leaf = f.list.querySelector(`[data-path="${target}"]`);
   assert.ok(leaf);
@@ -315,4 +312,33 @@ test('PERF-03: renderFiles caches rootSelect options and handles empty roots on 
   assert.equal(emptyRebuilds, 1);
   fEmpty.explorer.renderFiles();
   assert.equal(emptyRebuilds, 1);
+});
+
+test('the file tree remembers each task’s checkout without changing its launch directory', async () => {
+  const f = await fixture();
+  const a = '/fixture/repo-a', b = '/fixture/repo-b';
+  f.app.ws.roots.push({ path: b });
+  f.app.ws.tasks = ['one', 'two'].map(name => ({ name, roots: [a, b] }));
+  const state = f.app.ui.contexts;
+  state['task:one'] = { lastRoot: b };
+  f.navigate({ ctx: 'task:one' });
+  const select = f.root.querySelector('.files-root');
+  assert.equal(select.value, b);
+  select.value = a;
+  select.fire('change');
+  assert.equal(state['task:one'].lastRoot, b);
+  assert.equal(state['task:one'].filesRoot, a);
+  f.navigate({ ctx: 'task:two' });
+  f.bus.emit('file-selected', { ws: 'ws-a', ctx: 'task:two', path: b + '/main.go' });
+  assert.equal(select.value, b);
+  f.navigate({ ctx: 'task:one' });
+  assert.equal(select.value, a);
+  f.navigate({ ctx: 'task:two' });
+  assert.equal(select.value, b);
+  f.app.ws.roots[1].missing = true;
+  f.explorer.renderFiles();
+  assert.equal(select.value, a);
+  f.app.ws.roots[1].missing = false;
+  f.explorer.renderFiles();
+  assert.equal(select.value, b);
 });

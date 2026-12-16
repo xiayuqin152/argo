@@ -2,8 +2,7 @@
 // (docs/api.md v1.10 `loomd ui`). The `loomd ui` CLI calls the control
 // methods ui.* on the running serve; the bus turns each call into a page
 // event pushed over the window socket (/api/events, feed "ui"), and waits for
-// the page's receipt on POST /api/ui/ack. The page executes the event itself or hands
-// it to the VS Code bridge. Event formats are in EVENTS.md.
+// the page's receipt on POST /api/ui/ack. Event formats are in EVENTS.md.
 package uibus
 
 import (
@@ -20,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,8 +27,8 @@ import (
 	"loom/internal/control"
 	"loom/internal/events"
 	"loom/internal/gitx"
+	"loom/internal/ide"
 	"loom/internal/workspace"
-	"strings"
 )
 
 const (
@@ -51,25 +51,26 @@ const (
 
 // Event is one page event (EVENTS.md).
 type Event struct {
-	Type           string `json:"type"` // always "ui"
-	ID             string `json:"id"`
-	Op             string `json:"op"` // open | diff | changed | notify | terminal.new | url | review.replied (Post, one-way)
-	WS             string `json:"ws,omitempty"`
-	Path           string `json:"path,omitempty"`
-	Line           int    `json:"line,omitempty"`
-	Column         int    `json:"column,omitempty"`
-	Repo           string `json:"repo,omitempty"`
-	Title          string `json:"title,omitempty"`
-	Body           string `json:"body,omitempty"`
-	Key            string `json:"key,omitempty"`
-	Cwd            string `json:"cwd,omitempty"`
-	Focus          bool   `json:"focus,omitempty"`
-	Run            string `json:"run,omitempty"`
-	Terminal       string `json:"terminal,omitempty"`
-	TargetTerminal string `json:"targetTerminal,omitempty"`
-	Direction      string `json:"direction,omitempty"`
-	Note           string `json:"note,omitempty"` // review.replied: the note id
-	URL            string `json:"url,omitempty"`  // url: an http(s) link to open
+	Type           string      `json:"type"` // always "ui"
+	ID             string      `json:"id"`
+	Op             string      `json:"op"` // open | diff | editor.diff | changed | review.open | notify | terminal.new | url | review.replied (Post, one-way)
+	WS             string      `json:"ws,omitempty"`
+	Path           string      `json:"path,omitempty"`
+	Line           int         `json:"line,omitempty"`
+	Column         int         `json:"column,omitempty"`
+	Repo           string      `json:"repo,omitempty"`
+	Title          string      `json:"title,omitempty"`
+	Body           string      `json:"body,omitempty"`
+	Key            string      `json:"key,omitempty"`
+	Cwd            string      `json:"cwd,omitempty"`
+	Focus          bool        `json:"focus,omitempty"`
+	Run            string      `json:"run,omitempty"`
+	Terminal       string      `json:"terminal,omitempty"`
+	TargetTerminal string      `json:"targetTerminal,omitempty"`
+	Direction      string      `json:"direction,omitempty"`
+	Review         *Comparison `json:"review,omitempty"`
+	Note           string      `json:"note,omitempty"` // review.replied: the note id
+	URL            string      `json:"url,omitempty"`  // url: an http(s) link to open
 	// Claim is the one-time token of a link its identifiable caller expects a
 	// tab for: the page puts it on the native open, the shell on its adopt
 	// message, and only that adoption becomes the caller's (internal/browser).
@@ -84,6 +85,7 @@ type Event struct {
 	// caller workspace when no page shows any of them; WS is empty and the
 	// page asks the user which one to use.
 	Candidates []string `json:"candidates,omitempty"`
+	*IDEOptions
 }
 
 // Ack is the page's receipt for one event.
@@ -92,6 +94,14 @@ type Ack struct {
 	OK     bool            `json:"ok"`
 	Error  string          `json:"error,omitempty"`
 	Result json.RawMessage `json:"result,omitempty"`
+}
+
+type pendingAck struct {
+	reply chan Ack
+	// Only IDE calls are tied to the original subscription and MCP request.
+	editor   *page
+	ctx      context.Context
+	deadline time.Time
 }
 
 // Params of the control methods (what `loomd ui` sends). Paths are absolute.
@@ -235,6 +245,8 @@ type Bus struct {
 	// OnLeave receives 「我先走了」 (FT23-01, {type:"leave"}): away now,
 	// until the next presence report. Same ui subscription, so page order holds.
 	OnLeave func()
+	// OnSelection forwards native editor selections to Claude Code.
+	OnSelection func(ide.Selection)
 	// Snapshot, when set, is the frame after hello on every ui subscription:
 	// the health warnings (FT16-01). Broadcast sends their changes.
 	Snapshot func() []byte
@@ -252,14 +264,14 @@ type Bus struct {
 	mu      sync.Mutex
 	pages   map[*page]struct{}
 	seq     uint64
-	pending map[string]chan Ack
+	pending map[string]pendingAck
 	notices []time.Time            // sent notifications inside the window
 	keys    map[string]time.Time   // notification id → when it was sent
 	urls    map[string][]time.Time // caller → links sent inside the window
 }
 
 func New(store *workspace.Store) *Bus {
-	return &Bus{store: store, Timeout: AckTimeout, now: time.Now, pages: map[*page]struct{}{}, pending: map[string]chan Ack{}, keys: map[string]time.Time{}}
+	return &Bus{store: store, Timeout: AckTimeout, now: time.Now, pages: map[*page]struct{}{}, pending: map[string]pendingAck{}, keys: map[string]time.Time{}}
 }
 
 // Target is where path belongs for req's caller, by the rules of every ui
@@ -280,6 +292,9 @@ func (b *Bus) Preview(ctx context.Context, req control.Request, ws string, candi
 // wraps it. The page's events arrive over the window socket: see Feed.
 func (b *Bus) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/ui/ack", b.ack)
+	if b.OnSelection != nil {
+		mux.HandleFunc("POST /api/ui/selection", b.selection)
+	}
 }
 
 // Feed adds the "ui" feed to the window socket.
@@ -375,16 +390,30 @@ func (b *Bus) callerWorkspace(req control.Request) (string, error) {
 // candidate. missingOK accepts a path that does not exist when its nearest
 // existing ancestor is inside a root (a deleted file's diff).
 func (b *Bus) resolve(req control.Request, path string, missingOK bool) (target, workspace.Resolved, error) {
+	return b.resolvePath(context.Background(), req, "", path, missingOK)
+}
+
+// IDE sessions have a trusted workspace already. Control calls obtain it
+// from their verified caller, never from command parameters.
+func (b *Bus) resolvePath(ctx context.Context, req control.Request, bound, path string, missingOK bool) (target, workspace.Resolved, error) {
+	if err := ctx.Err(); err != nil {
+		return target{}, workspace.Resolved{}, err
+	}
 	if path == "" || !filepath.IsAbs(path) {
 		return target{}, workspace.Resolved{}, usage("路径必须是绝对路径")
 	}
-	bound, err := b.callerWorkspace(req)
-	if err != nil {
-		return target{}, workspace.Resolved{}, err
+	get := b.store.GetReadOnly
+	var err error
+	if bound == "" {
+		get = b.store.Get
+		bound, err = b.callerWorkspace(req)
+		if err != nil {
+			return target{}, workspace.Resolved{}, err
+		}
 	}
 	var list []workspace.Workspace
 	if bound != "" {
-		w, err := b.store.Get(bound)
+		w, err := get(bound)
 		if err != nil {
 			return target{}, workspace.Resolved{}, failed("调用方所在的工作区读取失败：%v", err)
 		}
@@ -396,7 +425,10 @@ func (b *Bus) resolve(req control.Request, path string, missingOK bool) (target,
 	var res workspace.Resolved
 	notFound := false
 	for _, w := range list {
-		r, err := w.Resolve(path)
+		r, err := w.ResolveContext(ctx, path)
+		if canceled := ctx.Err(); canceled != nil {
+			return target{}, workspace.Resolved{}, canceled
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			notFound = true
 			if !missingOK {
@@ -431,19 +463,7 @@ func (b *Bus) open(ctx context.Context, req control.Request) (any, error) {
 	if err := decode(req, &p); err != nil {
 		return nil, err
 	}
-	if p.Line < 0 || p.Column < 0 || (p.Column > 0 && p.Line == 0) {
-		return nil, usage("行号和列号必须是正整数（有列号时必须有行号）")
-	}
-	to, r, err := b.resolve(req, p.Path, false)
-	if err != nil {
-		return nil, err
-	}
-	if info, err := os.Stat(r.Real); err != nil {
-		return nil, failed("文件不存在：%s", p.Path)
-	} else if info.IsDir() {
-		return nil, usage("%s 是目录，open 只能打开文件", p.Path)
-	}
-	return b.send(ctx, to.event(Event{Op: "open", Path: r.Path, Line: p.Line, Column: p.Column}), req)
+	return b.sendFile(ctx, req, Event{Op: "open", Path: p.Path, Line: p.Line, Column: p.Column})
 }
 
 func (b *Bus) diff(ctx context.Context, req control.Request) (any, error) {
@@ -451,16 +471,49 @@ func (b *Bus) diff(ctx context.Context, req control.Request) (any, error) {
 	if err := decode(req, &p); err != nil {
 		return nil, err
 	}
-	to, r, err := b.resolve(req, p.Path, true)
+	return b.sendFile(ctx, req, Event{Op: "diff", Path: p.Path})
+}
+
+func (b *Bus) sendFile(ctx context.Context, req control.Request, ev Event) (Result, error) {
+	if ev.IDEOptions != nil && ev.WS == "" {
+		return Result{}, failed("IDE 会话未绑定工作区")
+	}
+	if ev.Line < 0 || ev.Column < 0 || (ev.Column > 0 && ev.Line == 0) {
+		return Result{}, usage("行号和列号必须是正整数（有列号时必须有行号）")
+	}
+	to, r, err := b.resolvePath(ctx, req, ev.WS, ev.Path, ev.Op != "open")
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	if r.Real != "" {
-		if info, err := os.Stat(r.Real); err == nil && info.IsDir() {
-			return nil, usage("%s 是目录；看整个仓库的改动用 argo ui changed --repo", p.Path)
+		info, err := os.Stat(r.Real)
+		if err != nil && ev.Op == "open" {
+			return Result{}, failed("文件不存在：%s", ev.Path)
+		}
+		if err == nil && info.IsDir() {
+			if ev.Op == "open" {
+				return Result{}, usage("%s 是目录，open 只能打开文件", ev.Path)
+			}
+			return Result{}, usage("%s 是目录；看整个仓库的改动用 argo ui changed --repo", ev.Path)
 		}
 	}
-	return b.send(ctx, to.event(Event{Op: "diff", Path: r.Path}), req)
+	ev.Path = r.Path
+	return b.send(ctx, to.event(ev), req)
+}
+
+// Comparison contains only the parameters of an already resolved review.
+// The page does not need an MR's raw provider response or its credentials.
+type Comparison struct {
+	Mode        string `json:"mode"`
+	Base        string `json:"base,omitempty"`
+	Head        string `json:"head,omitempty"`
+	CompareMode string `json:"compareMode,omitempty"`
+	MR          string `json:"mr,omitempty"`
+}
+
+func (b *Bus) OpenReview(ctx context.Context, req control.Request, ws, repo, title string, comparison Comparison) error {
+	_, err := b.send(ctx, Event{Op: "review.open", WS: ws, Repo: repo, Title: title, Review: &comparison}, req)
+	return err
 }
 
 func (b *Bus) changed(ctx context.Context, req control.Request) (any, error) {
@@ -833,22 +886,36 @@ func (t target) event(ev Event) Event {
 // keeps them all and the page asks the user.
 func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, error) {
 	ev.Type, ev.ID, ev.Run, ev.Terminal = "ui", newID(), req.Run, req.Terminal
-	reply := make(chan Ack, 1)
-	b.mu.Lock()
-	if ws := b.shownLocked(ev.Candidates); ws != "" {
-		ev.WS, ev.Candidates = ws, nil
+	var msg []byte
+	var err error
+	if len(ev.Candidates) == 0 {
+		// Encoding two editor snapshots must not block other pages' receipts.
+		msg, err = json.Marshal(ev)
+		b.mu.Lock()
+	} else {
+		// Choose the workspace and its page under the same lock.
+		b.mu.Lock()
+		if ws := b.shownLocked(ev.Candidates); ws != "" {
+			ev.WS, ev.Candidates = ws, nil
+		}
+		msg, err = json.Marshal(ev)
 	}
-	msg, err := json.Marshal(ev)
 	if err != nil {
 		b.mu.Unlock()
 		return Result{}, err
 	}
+	reply := make(chan Ack, 1)
 	// One page runs the event: every page used to, so a Mac window plus a
 	// browser tab made two terminals and two notifications (BG3-02), and a
 	// link opened twice (BG121-02). A page that is not reading is skipped
 	// for the next one.
 	var to *page
 	for _, p := range b.rankLocked(ev.WS) {
+		// IDE previews can carry file contents. Never deliver them to a
+		// different workspace, even if no page shows the session's workspace.
+		if ev.IDEOptions != nil && p.ws != ev.WS {
+			continue
+		}
 		// A read never borrows another workspace's page or wakes an inactive
 		// one. Normal UI actions retain their existing selection behavior.
 		if ev.Op == terminalDiagnosticsOp && (p.ws != ev.WS || p.recentPresence(b.now()).IsZero()) {
@@ -862,8 +929,13 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 			break
 		}
 	}
+	pending := pendingAck{reply: reply}
 	if to != nil {
-		b.pending[ev.ID] = reply
+		if ev.IDEOptions != nil {
+			pending.editor, pending.ctx = to, ctx
+			pending.deadline = time.Now().Add(b.Timeout)
+		}
+		b.pending[ev.ID] = pending
 	}
 	b.mu.Unlock()
 	if to == nil {
@@ -881,6 +953,9 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 		b.mu.Unlock()
 	}()
 	wait := b.Timeout
+	if ev.IDEOptions != nil {
+		wait = time.Until(pending.deadline)
+	}
 	if ev.Op == terminalDiagnosticsOp && wait > AckTimeout {
 		wait = AckTimeout
 	}
@@ -900,6 +975,16 @@ waitForAck:
 	case <-timer.C:
 		if ev.Op == terminalDiagnosticsOp {
 			return Result{}, errDiagnosticsTimeout
+		}
+		if ev.IDEOptions != nil {
+			// A timely receipt can be queued before the timer wins select.
+			// Only acceptAck can have removed the entry and published it.
+			b.mu.Lock()
+			_, waiting := b.pending[ev.ID]
+			b.mu.Unlock()
+			if !waiting {
+				return b.result(ev, <-reply)
+			}
 		}
 		return Result{}, failed("Argo 页面 %v 内没有回应", b.Timeout)
 	case <-to.gone:
@@ -1120,16 +1205,27 @@ func (b *Bus) ack(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "回执必须是 {id, ok, error?, result?}")
 		return
 	}
-	b.mu.Lock()
-	reply, ok := b.pending[a.ID]
-	if ok {
-		delete(b.pending, a.ID) // the first receipt wins
-		reply <- a              // buffered: publish before Close can signal a disconnect
-	}
-	b.mu.Unlock()
-	if !ok {
+	if !b.acceptAck(a) {
 		writeError(w, http.StatusNotFound, "没有等待这个回执的操作（可能已超时）")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *Bus) acceptAck(a Ack) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	p, ok := b.pending[a.ID]
+	if !ok {
+		return false
+	}
+	// Close, cancellation or timeout can precede the sender's cleanup.
+	if p.editor != nil {
+		if _, open := b.pages[p.editor]; !open || p.ctx.Err() != nil || !time.Now().Before(p.deadline) {
+			return false
+		}
+	}
+	delete(b.pending, a.ID) // the first receipt wins
+	p.reply <- a            // buffered: publish before Close can signal a disconnect
+	return true
 }

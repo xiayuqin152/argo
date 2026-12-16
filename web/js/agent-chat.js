@@ -4089,6 +4089,20 @@ export class AgentChat {
     const sending = this.sending ||= new Set();
     sending.add(pending);
     try {
+      // A clean quote names a location on disk. Reject a stale range
+      // before submitting it, including after a draft or file was reopened.
+      const sources = attachments.filter(a => a.kind === 'code' && a.source);
+      if (sources.length) {
+        const revisions = new Map();
+        for (const { source: { path, revision } } of sources) {
+          if (!revisions.has(path)) {
+            const result = await this.api.sourceContent(ws, path);
+            revisions.set(path, (result.data || result).revision);
+          }
+          if (revisions.get(path) !== revision) throw new Error('引用的文件已变化，请重新选择');
+        }
+        if (!this.canRetry(pending)) throw new Error('当前会话已切换，消息未发送');
+      }
       const runForSend = identity?.run || unbound?.run || this.p?.agent?.run || '';
       const sendEngine = identity?.engine || unbound?.engine || this.currentEngine();
       const sendCmdWord = isSlash ? draft.split(/\s+/)[0].toLowerCase() : '';
@@ -5033,7 +5047,7 @@ export class AgentChat {
         }, icon('x')));
       }
       return h('span.chat-attachment', { title: a.title || a.text },
-        icon('file'), h('span', a.label), h('button', {
+        icon(a.kind === 'code' ? 'code' : 'file'), h('span', a.label), h('button', {
           type: 'button',
           'aria-label': `移除${a.kind === 'message' ? '引用' : '附件'} ${a.label}`,
           onmousedown: (e) => { if (this.editingComment) e.preventDefault(); },

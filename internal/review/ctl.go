@@ -18,7 +18,7 @@ const (
 	MethodComment = "review.comment"
 )
 
-// OpenParams is review.open: open the review view in the Loom client.
+// OpenParams is the review.open request. Relative repo paths use the CLI's CWD.
 type OpenParams struct {
 	CWD   string `json:"cwd"`
 	Repo  string `json:"repo,omitempty"`
@@ -30,7 +30,8 @@ type OpenParams struct {
 	Fetch bool   `json:"fetch,omitempty"`
 }
 
-// OpenResult tells the CLI what was opened.
+// OpenResult describes the request delivered to a review listener.
+// An MR without a local checkout can have an empty Repo and no Spec.
 type OpenResult struct {
 	WS        string `json:"ws"`
 	Repo      string `json:"repo"`
@@ -184,10 +185,13 @@ func (s *Service) RegisterControl(c *control.Server) {
 
 func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams) (OpenResult, error) {
 	scopeRun := firstNonEmpty(req.Run, req.TaskRun)
-	path := p.Repo
-	if path == "" {
-		path = p.CWD
+	if p.Repo != "" && !filepath.IsAbs(p.Repo) {
+		if !filepath.IsAbs(p.CWD) {
+			return OpenResult{}, usage("使用相对 --repo 路径时，cwd 必须是绝对路径")
+		}
+		p.Repo = filepath.Join(p.CWD, p.Repo)
 	}
+	path := firstNonEmpty(p.Repo, p.CWD)
 	if p.MR != "" {
 		_, ref, err := s.parseMR(p.MR)
 		if err != nil {
@@ -228,7 +232,7 @@ func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams
 			return OpenResult{}, err
 		}
 		ev := Event{Type: "open", WS: ws.ID, Repo: mr.Repo, Spec: mr.Spec, Title: firstNonEmpty(p.Title, mr.Info.Title), MR: &mr, From: fromRun(req.Run)}
-		if err := s.open(ctx, ev); err != nil {
+		if err := s.open(ctx, req, ev); err != nil {
 			return OpenResult{}, err
 		}
 		return OpenResult{WS: ws.ID, Repo: mr.Repo, Spec: mr.Spec, MR: ref.URL, NeedFetch: mr.NeedFetch}, nil
@@ -253,7 +257,7 @@ func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams
 		return OpenResult{}, err
 	}
 	ev := Event{Type: "open", WS: ws.ID, Repo: top, Spec: &spec, Title: p.Title, From: fromRun(req.Run)}
-	if err := s.open(ctx, ev); err != nil {
+	if err := s.open(ctx, req, ev); err != nil {
 		return OpenResult{}, err
 	}
 	return OpenResult{WS: ws.ID, Repo: top, Spec: &spec}, nil

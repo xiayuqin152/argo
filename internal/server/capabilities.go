@@ -1,14 +1,12 @@
 package server
 
-import (
-	"runtime"
-	"sync"
-)
+import "sync"
 
 // Capabilities is reported by GET /api/health (api.md v1.10). A page
 // connected to a remote host or a separately installed client may run a
 // different version from this loomd. Names never change meaning.
 var Capabilities = []string{
+	"files.source",          // Native text editing and symbol navigation
 	"review.patch",          // GET /api/review/patch for a single changed file
 	"terminal.display",      // accept renderer colors and cell measurements at creation and on the IO socket
 	"agents.await-viewer",   // page-originated protected new Codex launch
@@ -40,9 +38,6 @@ func AddCapabilities(src func() []string) {
 // CurrentCapabilities is Capabilities plus the registered sources' names now.
 func CurrentCapabilities() []string {
 	out := append([]string(nil), Capabilities...)
-	if runtime.GOOS != "darwin" {
-		out = append(out, "editor")
-	}
 	capMu.Lock()
 	list := append([]func() []string(nil), capSources...)
 	capMu.Unlock()

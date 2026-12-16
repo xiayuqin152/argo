@@ -244,8 +244,6 @@ MOCK_SCRIPTS=(
   e2e.mjs
   e2e-fork.mjs
   e2e-misc.mjs
-  e2e-editor-capability.mjs
-  e2e-editor-panel.mjs
   e2e-orca-sidebar.mjs
   e2e-agent-title.mjs
   e2e-click-loss.mjs
@@ -276,8 +274,6 @@ MOCK_SCRIPTS=(
   e2e-agent-click-loading.mjs
   e2e-browser-cookies.mjs
   e2e-workspace-focus.mjs
-  e2e-review.mjs
-  e2e-review-open.mjs
   e2e-agent-rail.mjs
   e2e-boot-parallel.mjs
   e2e-add-menu.mjs
@@ -289,7 +285,6 @@ MOCK_SCRIPTS=(
   e2e-images.mjs
   e2e-drop.mjs
   e2e-mac-clip.mjs
-  e2e-vscode-ux.mjs
   e2e-error-detail.mjs
   e2e-a11y-keys.mjs
   e2e-away-return.mjs
@@ -313,6 +308,8 @@ MOCK_SCRIPTS=(
 # Scripts that drive a real loomd + ptyd + Chromium with private state.
 REAL_SCRIPTS=(
   e2e-agent-chat.mjs
+  e2e-chat-source.mjs
+  e2e-review-handoff.mjs
   e2e-chat-message-quote.mjs
   e2e-chat-record-window.mjs
   e2e-chat-scroll-follow.mjs
@@ -370,7 +367,6 @@ REAL_SCRIPTS=(
   e2e-cleanup-protection.mjs
   e2e-ws-add.mjs
   e2e-ws-manage.mjs
-  e2e-code-context.mjs
   e2e-file-links.mjs
   e2e-files.mjs
   e2e-file-search-404.mjs
@@ -408,8 +404,6 @@ REAL_SCRIPTS=(
   e2e-multihost-sidebar.mjs
   e2e-cli-env.mjs
   e2e-keep-awake.mjs
-  e2e-editor-remote.mjs
-  e2e-editor-stub.mjs
   e2e-end-reason.mjs
   e2e-agent-exit-shell.mjs
   e2e-agent-exit-shell-legacy.mjs
@@ -444,16 +438,15 @@ REAL_SCRIPTS=(
   e2e-overview-hosts.mjs
   e2e-statusbar-agents.mjs
   e2e-file-changes.mjs
+  e2e-code-reader.mjs
+  e2e-code-hosts.mjs
   e2e-workspace-notes.mjs
   e2e-workspace-status.mjs
   e2e-workspace-lineage.mjs
-  e2e-review-vscode.mjs
   e2e-terminal-rendering.mjs
   e2e-terminal-resume-order.mjs
   e2e-ld-orchestration.mjs
   e2e-model-tiers.mjs
-  e2e-editor-tabs.mjs
-  e2e-editor-restore.mjs
   e2e-hostmon-real.mjs
   e2e-resource-kill.mjs
   e2e-resource-lifecycle.mjs
@@ -505,7 +498,7 @@ if [[ -z "$ENGINE" ]] && ((WEBKIT)) && [[ " ${SCRIPTS[*]} " != *" e2e-browser-ad
   SCRIPTS+=("e2e-browser-address.mjs")
 fi
 
-# Typing into a new terminal at once (PS-1 order, PS-2 editor focus) on real
+# Typing into a new terminal at once (ordering, timeouts and Agent opens) on real
 # loomd behind a delay proxy, in Chromium and WebKit.
 if [[ -z "$ENGINE" ]] && ((WEBKIT)) && [[ " ${SCRIPTS[*]} " != *" e2e-early-input.mjs "* ]]; then
   SCRIPTS+=("e2e-early-input.mjs")
@@ -541,21 +534,6 @@ run_script() {
   if [[ "$name" == e2e-agent-exit-shell-legacy.mjs || "$name" == e2e-agent-exit-shell-matrix.mjs ]]; then
     if [[ ! -f "${ARGO_E2E_OLD_PTYD:-}" || ! -x "${ARGO_E2E_OLD_PTYD:-}" ]]; then
       printf '%s|SKIP|0.0|需要 ARGO_E2E_OLD_PTYD 指向 release-agent 之前的可执行旧 Argo binary\n' "$name" >"$ROWDIR/$index.row"
-      return
-    fi
-  fi
-  if grep -q 'openvscode-server-v1\.109\.5-linux-x64\.tar\.gz' "$script" 2>/dev/null; then
-    local tar="${LOOM_VSCODE_TARBALL:-/tmp/ovs/openvscode-server-v1.109.5-linux-x64.tar.gz}"
-    if [[ ! -f "$tar" ]]; then
-      printf '%s|SKIP|0.0|需要 openvscode-server tarball（%s）\n' "$name" "$tar" >"$ROWDIR/$index.row"
-      return
-    fi
-  fi
-  # A real workbench also needs the pinned language pack, which is a private
-  # fixture (not downloaded by the suite).
-  if grep -q 'LOOM_VSCODE_LANGPACK' "$script" 2>/dev/null; then
-    if [[ -z "${LOOM_VSCODE_LANGPACK:-}" || ! -f "${LOOM_VSCODE_LANGPACK}/package.json" ]]; then
-      printf '%s|SKIP|0.0|需要 LOOM_VSCODE_LANGPACK（已解包的简体中文语言包）\n' "$name" >"$ROWDIR/$index.row"
       return
     fi
   fi

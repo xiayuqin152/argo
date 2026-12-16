@@ -1,7 +1,7 @@
 // Settings page: opened from the sidebar or ⌘, and shown in the workspace
 // content area (the sidebar stays visible). Categories on the left, the
 // current category's settings on the right, and an explicit way back to the
-// workspace. Editor settings still live in VS Code itself.
+// workspace.
 //
 // The page owns `host` (a section#settings created by main); main.js only
 // shows/hides it and listens to `settings-visibility`. Feature modules keep
@@ -53,7 +53,6 @@ import { APPEARANCE_LABELS, CHAT_WIDTHS, CHAT_SIZES } from './appearance-model.j
 import { effectiveAppearance } from './appearance.js';
 import { PERFORMANCE_MODE_LABELS } from './performance-model.js';
 import { termPoolMax } from './termpool.js';
-import { editorLimits } from './layout-model.js';
 import { BROWSER_DARK_LABELS } from './browser-dark-model.js';
 import { themeById } from './terminal-themes.js';
 import { termThemeRow } from './term-theme-settings.js';
@@ -343,12 +342,11 @@ function buildPage({ quiet = false } = {}) {
   const gatewayRow = tpsGatewayRow();
   add('terminal', '终端与显示', { render: (box) => {
     const poolCap = termPoolMax(s.performanceMode);
-    const edLimits = editorLimits(s.performanceMode);
     box.append(
       h('h2.settings-h', '终端与显示'),
       h('p.settings-desc', '调整终端的文字、输入和资源使用。更改会立即应用到这台电脑。'),
       h('div.set-group', h('h3', '性能'),
-        h('div.set-row', h('div.lbl', '性能模式', h('small', '高性能会保留更多窗口和终端，便于快速切换。省内存会回收空闲 10 分钟的窗口和编辑器，并限制终端缓存。')),
+        h('div.set-row', h('div.lbl', '性能模式', h('small', '高性能会保留更多窗口和终端，便于快速切换。省内存会回收闲置窗口，并限制终端缓存。')),
           seg('performanceMode', [['high', PERFORMANCE_MODE_LABELS.high], ['eco', PERFORMANCE_MODE_LABELS.eco]], '性能模式', s))),
       h('div.set-group', h('h3', '文字与回看'),
         h('div.set-row', h('div.lbl', '终端字号', h('small', '终端文字大小，默认 14')),
@@ -376,9 +374,7 @@ function buildPage({ quiet = false } = {}) {
       h('div.set-group', h('h3', '状态栏'),
         h('div.set-row', h('div.lbl', '状态栏显示今日 Token', h('small', '从当前主机的 Claude 和 Codex 记录汇总。关闭后仍可在「用量统计」中查看。')),
           sw('usageIndicator', '状态栏显示今日 Token', s)),
-        gatewayRow),
-      h('div.set-group', h('h3', 'VS Code'),
-        h('p.settings-desc', `Argo 右侧的内嵌编辑器，编辑器、快捷键、主题和插件都在它自己的设置里。编辑器标签独立于左侧终端：切换标签或工作区会保留未保存内容，关闭标签时由 VS Code 确认保存，当前模式下最多保留 ${edLimits.tabs} 个编辑器标签（同时运行最多 ${edLimits.frames} 个窗口）。`)));
+        gatewayRow));
   } });
 
   // v1.30: shell lines and Agent launch presets, global or per Project.
@@ -394,7 +390,7 @@ function buildPage({ quiet = false } = {}) {
         seg('workingEnterMode', [['cli', '插话'], ['queue', '排队']], '工作中按回车', s)),
       h('div.set-row', h('div.lbl', '侧栏点击跟随', h('small', '开启后单击 Agent 就跳到对应终端。关闭时单击选中，双击或按 Enter 打开。')),
         sw('sidebarFollowOnPress', '侧栏点击跟随', s)),
-      h('div.set-row.edit-confirm', h('div.lbl', 'Agent 改文件的确认', h('small', 'Claude 按自身权限模式处理改动。默认「完全自主」无需确认。需要确认时，请在终端答复。编辑器中的预览只供查看。')))),
+      h('div.set-row.edit-confirm', h('div.lbl', 'Agent 改文件的确认', h('small', 'Claude 按自身权限模式处理改动。默认「完全自主」无需确认。需要确认时，请在终端答复。改动预览只供查看。')))),
     h('div.set-group', h('h3', '终端托管'),
       h('div.set-row', h('div.lbl', '终端手敲 Claude / Codex 时自动托管', h('small', hostScopeNote() + '保留当前环境和权限，退出后回到原 shell。脚本、管道和单次命令直接运行。可用 ARGO_NO_AUTO_MANAGE=1 或 \\claude 临时跳过。'),
         h('small.set-scope', '对已打开终端的下一条命令生效')),

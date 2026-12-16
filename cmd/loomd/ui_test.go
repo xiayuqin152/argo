@@ -23,20 +23,48 @@ func runUI(args ...string) (int, string, string) {
 	return code, out.String(), errb.String()
 }
 
+func TestUIFileHelp(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"open": "1-based", "preview": "preview a file", "diff": "built-in review",
+		"changed": "uncommitted changes", "mcp": "ui_open",
+	} {
+		code, out, stderr := runUI(cmd, "--help")
+		if code != 0 || !strings.Contains(out, "argo ui "+cmd+" ") || !strings.Contains(out, want) {
+			t.Errorf("ui %s --help: exit %d, stdout %q, stderr %q", cmd, code, out, stderr)
+		}
+	}
+}
+
 func TestSplitLocation(t *testing.T) {
 	t.Parallel()
+	dir := t.TempDir()
+	literal := filepath.Join(dir, "中文 文件:7")
+	if err := os.WriteFile(literal, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	for in, want := range map[string][3]any{
-		"a.go":        {"a.go", 0, 0},
-		"a.go:12":     {"a.go", 12, 0},
-		"a.go:12:4":   {"a.go", 12, 4},
-		"/x/a.go:0":   {"/x/a.go:0", 0, 0},
-		"dir:x/a.go":  {"dir:x/a.go", 0, 0},
-		"a.go:1:2:3":  {"a.go:1", 2, 3},
-		"C++:notline": {"C++:notline", 0, 0},
+		literal:          {literal, 0, 0},
+		literal + ":4":   {literal, 4, 0},
+		literal + ":4:3": {literal, 4, 3},
+		"a.go":           {"a.go", 0, 0},
+		"a.go:12":        {"a.go", 12, 0},
+		"a.go:12:4":      {"a.go", 12, 4},
+		"/x/a.go:0":      {"/x/a.go:0", 0, 0},
+		"dir:x/a.go":     {"dir:x/a.go", 0, 0},
+		"a.go:1:2:3":     {"a.go:1", 2, 3},
+		"C++:notline":    {"C++:notline", 0, 0},
 	} {
-		p, l, c, _ := splitLocation(in)
+		p, l, c := splitLocation(in)
 		if p != want[0] || l != want[1] || c != want[2] {
 			t.Errorf("%s → %s %d %d, want %v", in, p, l, c, want)
+		}
+	}
+}
+
+func TestUIEmptyFilePath(t *testing.T) {
+	for _, verb := range []string{"open", "diff", "preview"} {
+		if code, _, _ := runUI(verb, ""); code != control.CodeUsage {
+			t.Errorf("%s accepted an empty path, exit %d", verb, code)
 		}
 	}
 }

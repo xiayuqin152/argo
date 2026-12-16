@@ -2,11 +2,16 @@ package review
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"loom/internal/gitx"
 )
@@ -22,6 +27,54 @@ func (e *rootEnv) preview(t *testing.T, path, status string, extra ...string) pa
 		t.Fatalf("patch %q: HTTP %d %s", path, code, got.Error)
 	}
 	return got.patchResponse
+}
+
+func TestPreviewCancelStopsGitFilter(t *testing.T) {
+	e := newRootEnv(t)
+	write(t, filepath.Join(e.pack, ".gitattributes"), "README.md filter=slow\n")
+	write(t, filepath.Join(e.pack, "README.md"), "first file\n")
+	write(t, filepath.Join(e.pack, "src/app.go"), "second file\n")
+	fifo := filepath.Join(e.pack, ".git", "filter-input")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(t, e.pack, "config", "filter.slow.clean", "cat .git/filter-input")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	query := q("ws", e.ws.ID, "repo", e.pack, "path", "README.md", "status", "M")
+	req := httptest.NewRequestWithContext(ctx, "GET", "/api/review/patch?"+query, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.mux.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+
+	// Wait until Git's filter is reading the FIFO before switching files.
+	var input *os.File
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var err error
+		input, err = os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.ENXIO) || time.Now().After(deadline) {
+			t.Fatalf("waiting for Git filter: %v", err)
+		}
+	}
+	defer input.Close()
+	cancel()
+	if got := e.preview(t, "src/app.go", "M"); !strings.Contains(got.Patch, "+second file\n") {
+		t.Fatalf("second patch: %q", got.Patch)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("canceled patch did not return")
+	}
+	if _, err := input.Write([]byte("x")); !errors.Is(err, syscall.EPIPE) {
+		t.Fatalf("Git filter still reading after patch cancellation: write error = %v", err)
+	}
 }
 
 func wantUnchangedFile(t *testing.T, path string) {
@@ -175,6 +228,30 @@ func TestPreviewDeepPathAndReplacement(t *testing.T) {
 	}
 }
 
+func TestPreviewNestedRepository(t *testing.T) {
+	e := newRootEnv(t)
+	const name = "子 仓库[1]"
+	nested := newRepo(t, filepath.Join(e.exp, name))
+	run(t, e.exp, "--literal-pathspecs", "add", "--", name)
+	write(t, filepath.Join(nested, "新 文件.txt"), "child only\n")
+
+	for _, tc := range []struct{ repo, path, status, want string }{
+		{e.exp, name, "A", "+Subproject commit " + run(t, nested, "rev-parse", "HEAD")},
+		{nested, "新 文件.txt", "?", "+child only\n"},
+	} {
+		e.pack = tc.repo
+		var list filesResponse
+		query := q("ws", e.ws.ID, "repo", tc.repo)
+		if code := e.do(t, "GET", "/api/review/files?"+query, nil, &list); code != 200 ||
+			len(list.Files) != 1 || list.Files[0].Path != tc.path || list.Files[0].Status != tc.status {
+			t.Fatalf("list for %q: HTTP %d %+v", tc.path, code, list.Files)
+		}
+		if got := e.preview(t, tc.path, tc.status); !strings.Contains(got.Patch, tc.want) {
+			t.Errorf("patch for %q: %q", tc.path, got.Patch)
+		}
+	}
+}
+
 func TestPreviewComparedVersions(t *testing.T) {
 	e := newRootEnv(t)
 	const path = "src/app.go"
@@ -201,6 +278,40 @@ func TestPreviewComparedVersions(t *testing.T) {
 		if !strings.Contains(got.Patch, "-"+tc.old+"\n") || !strings.Contains(got.Patch, "+"+tc.current+"\n") {
 			t.Errorf("%v: %q", tc.query, got.Patch)
 		}
+	}
+}
+
+func TestPreviewCommitNotice(t *testing.T) {
+	e := newRootEnv(t)
+	empty := run(t, e.pack, "hash-object", "-t", "tree", "--stdin")
+	root := run(t, e.pack, "rev-parse", "HEAD")
+	write(t, filepath.Join(e.pack, "src/app.go"), "package changed\n")
+	run(t, e.pack, "commit", "-qam", "second")
+	child := run(t, e.pack, "rev-parse", "HEAD")
+
+	// Commit notices use the same <sha>^ → <sha> request even for the first commit.
+	for _, tc := range []struct{ sha, base, files, patch string }{
+		{root, empty, "A README.md,A src/app.go", "@@ -0,0 +1,3 @@\n+package app\n"},
+		{root[:8], empty, "A README.md,A src/app.go", "+func A() {}\n"},
+		{child, root, "M src/app.go", "+package changed\n"},
+	} {
+		params := []string{"kind", KindRefs, "base", tc.sha + "^", "head", tc.sha}
+		query := q(append([]string{"ws", e.ws.ID, "repo", e.pack}, params...)...)
+		var got filesResponse
+		code := e.do(t, "GET", "/api/review/files?"+query, nil, &got)
+		if code != 200 || got.Compare.Base != tc.base || strings.Join(statusList(got.Files), ",") != tc.files {
+			t.Fatalf("commit notice %s: HTTP %d, base %q, files %v", tc.sha, code, got.Compare.Base, got.Files)
+		}
+		f := got.Files[len(got.Files)-1]
+		if got := e.preview(t, f.Path, f.Status, params...); !strings.Contains(got.Patch, tc.patch) {
+			t.Errorf("commit notice %s: %q", tc.sha, got.Patch)
+		}
+	}
+	// A shallow boundary has a parent even though Git cannot resolve <sha>^.
+	write(t, filepath.Join(e.pack, ".git/shallow"), child+"\n")
+	query := q("ws", e.ws.ID, "repo", e.pack, "kind", KindRefs, "base", child+"^", "head", child)
+	if code := e.do(t, "GET", "/api/review/files?"+query, nil, nil); code != 400 {
+		t.Errorf("shallow commit returned HTTP %d", code)
 	}
 }
 

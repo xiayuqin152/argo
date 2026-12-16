@@ -38,7 +38,6 @@ var checkExtPeerCred = peercred.Check
 type Manager struct {
 	mu          sync.RWMutex
 	exts        []*Extension
-	byID        map[string]*Extension
 	started     bool
 	closed      bool
 	startCancel context.CancelFunc
@@ -80,7 +79,7 @@ func NewFromDir(dir string) (*Manager, error) {
 }
 
 func newManagerFromList(list []Installed) *Manager {
-	m := &Manager{byID: make(map[string]*Extension, len(list))}
+	m := &Manager{}
 	for _, inst := range list {
 		ext := &Extension{Installed: inst}
 		if inst.Manifest.Contributes.Web != nil {
@@ -92,7 +91,6 @@ func newManagerFromList(list []Installed) *Manager {
 			}
 		}
 		m.exts = append(m.exts, ext)
-		m.byID[inst.Manifest.ID] = ext
 	}
 	return m
 }

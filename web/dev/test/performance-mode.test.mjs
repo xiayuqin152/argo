@@ -1,5 +1,5 @@
 // Unified Performance Mode (high default | eco) tests across model, state,
-// config transfer, TermPool/WebGL live switching, VS Code unload/cap switching,
+// config transfer, TermPool/WebGL live switching,
 // Quick Open cache pruning, Settings UI, sidebar style sync, and Mac NativeBridge sync.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,9 +9,7 @@ import {
   PERFORMANCE_MODES, DEFAULT_PERFORMANCE_MODE, PERFORMANCE_MODE_LABELS,
   validPerformanceMode, normalizePerformanceMode, performanceProfile,
 } from '../../js/performance-model.js';
-import { planUnload, nextUnloadAt, EDITOR_UNLOAD, editorUnloadPolicy } from '../../js/editor-unload-model.js';
 import { TermPool, DEFAULT_MAX, termPoolMax, pressureBudget, webglPressureBudget } from '../../js/termpool.js';
-import { MAX_EDITOR_TABS, MAX_EDITOR_FRAMES, editorLimits } from '../../js/layout-model.js';
 import * as transfer from '../../js/config-transfer-model.js';
 import {
   El, all, app, bus, settings, control, openPage, closePage, saved, settle, records,
@@ -35,38 +33,13 @@ test('performance-model: high (default) vs eco profiles and validation', () => {
 
   const high = performanceProfile('high');
   const eco = performanceProfile('eco');
-  assert.deepEqual(high.editorUnload, { idleMs: Infinity, maxHidden: 16 });
-  assert.deepEqual(eco.editorUnload, { idleMs: 10 * 60 * 1000, maxHidden: 3 });
-  assert.equal(high.editorTabs, 32);
-  assert.equal(high.editorFrames, 24);
-  assert.equal(eco.editorTabs, 12);
-  assert.equal(eco.editorFrames, 12);
   assert.deepEqual(high.termPool, { max: 128, warning: 128, critical: 40, webglMax: 12, webglWarning: 12, webglCritical: 6 });
   assert.deepEqual(eco.termPool, { max: 40, warning: 20, critical: 10, webglMax: 12, webglWarning: 6, webglCritical: 3 });
   assert.deepEqual(high.quickOpen, { listTtlMs: 300_000, cacheMax: 128 });
   assert.deepEqual(eco.quickOpen, { listTtlMs: 30_000, cacheMax: 32 });
 });
 
-test('editor-unload-model, layout-model, termpool and config-transfer honor high and eco profiles', async () => {
-  assert.deepEqual(EDITOR_UNLOAD, { idleMs: Infinity, maxHidden: 16 });
-  assert.deepEqual(editorUnloadPolicy('high'), { idleMs: Infinity, maxHidden: 16 });
-  assert.deepEqual(editorUnloadPolicy('eco'), { idleMs: 600_000, maxHidden: 3 });
-
-  const MIN = 60 * 1000;
-  const f = (key, o = {}) => ({ key, live: true, shown: false, review: false, hiddenAt: 0, lastShown: 0, ...o });
-  const frames = [f('s', { shown: true }), f('a', { hiddenAt: 0, lastShown: 1 }), f('b', { hiddenAt: 0, lastShown: 2 }),
-    f('c', { hiddenAt: 0, lastShown: 3 }), f('d', { hiddenAt: 0, lastShown: 4 })];
-  assert.deepEqual(await planUnload(frames, 15 * MIN, editorUnloadPolicy('high'), async () => false), []);
-  assert.equal(nextUnloadAt(frames, editorUnloadPolicy('high')), Infinity);
-  assert.deepEqual((await planUnload(frames, 5 * MIN, editorUnloadPolicy('eco'), async () => false)), ['a'], 'eco maxHidden=3 evicts 4th hidden frame');
-  assert.deepEqual((await planUnload(frames, 10 * MIN, editorUnloadPolicy('eco'), async () => false)).sort(), ['a', 'b', 'c', 'd'], 'eco unloads all clean hidden frames at 10m');
-  assert.equal(nextUnloadAt(frames, editorUnloadPolicy('eco')), 10 * MIN);
-
-  assert.equal(MAX_EDITOR_TABS, 32);
-  assert.equal(MAX_EDITOR_FRAMES, 24);
-  assert.deepEqual(editorLimits('high'), { tabs: 32, frames: 24 });
-  assert.deepEqual(editorLimits('eco'), { tabs: 12, frames: 12 });
-
+test('termpool and config-transfer honor high and eco profiles', async () => {
   assert.equal(DEFAULT_MAX, 128);
   assert.equal(termPoolMax('high'), 128);
   assert.equal(termPoolMax('eco'), 40);
@@ -161,71 +134,6 @@ test('terminals live pool budgets update immediately when switching performanceM
   assert.equal(webglPool.live().length, 3);
 });
 
-test('vscode unloadPolicy immediately schedules eviction on high->eco and cancels timer on eco->high', () => {
-  const src = readWeb('js/vscode.js');
-  const start = src.indexOf('const resolveUnloadPolicy = () => {');
-  const end = src.indexOf('function markHidden(', start);
-  assert.ok(start > 0 && end > start);
-
-  const timers = new Map();
-  let nextTimerId = 1;
-  let clearedCount = 0;
-  const localBus = {
-    handlers: new Map(),
-    on(ev, fn) { (this.handlers.get(ev) || this.handlers.set(ev, []).get(ev)).push(fn); },
-    emit(ev, ...args) { for (const fn of this.handlers.get(ev) || []) fn(...args); },
-  };
-  const now = 1_000_000;
-  const fakeApp = { settings: { performanceMode: 'high' } };
-  const frames = new Map([
-    ['s', { url: 'http://x/s', iframe: { src: 'http://x/s' }, wrap: { hidden: false }, hiddenAt: null }],
-    ['h1', { url: 'http://x/1', iframe: { src: 'http://x/1' }, wrap: { hidden: true }, hiddenAt: now - 60_000 }],
-    ['h2', { url: 'http://x/2', iframe: { src: 'http://x/2' }, wrap: { hidden: true }, hiddenAt: now - 30_000 }],
-  ]);
-  const ctx = vm.createContext({
-    app: fakeApp,
-    bus: localBus,
-    frames,
-    shown: 's',
-    reviews: new Map(),
-    closing: new Set(),
-    shownAt: new Map([['h1', 1], ['h2', 2]]),
-    EDITOR_UNLOAD,
-    editorUnloadPolicy,
-    planUnload,
-    nextUnloadAt,
-    apiFor: () => ({ editorWindow: async () => ({ dirty: 0 }) }),
-    evict() {},
-    Date: { now: () => now },
-    Math,
-    setTimeout: (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
-    clearTimeout: (id) => { if (id && timers.delete(id)) clearedCount++; },
-    Map, Set,
-  });
-  vm.runInContext(src.slice(start, end).replace('export function setUnloadPolicy', 'function setUnloadPolicy')
-    + '\nthis.state = () => ({ unloadPolicy, unloadTimer });', ctx);
-
-  // High mode: idleMs=Infinity, no timer scheduled.
-  assert.equal(ctx.state().unloadPolicy.idleMs, Infinity);
-  assert.equal(timers.size, 0);
-
-  // Switch high -> eco: arms 10m idle timer for earliest hidden frame (h1, 9m remaining).
-  fakeApp.settings.performanceMode = 'eco';
-  localBus.emit('performance-mode', 'eco');
-  assert.equal(ctx.state().unloadPolicy.idleMs, 600_000);
-  assert.equal(ctx.state().unloadPolicy.maxHidden, 3);
-  assert.equal(timers.size, 1);
-  assert.equal([...timers.values()][0].ms, 9 * 60_000);
-
-  // Switch eco -> high: cancels the pending idle timer immediately!
-  fakeApp.settings.performanceMode = 'high';
-  localBus.emit('performance-mode', 'high');
-  assert.equal(ctx.state().unloadPolicy.idleMs, Infinity);
-  assert.equal(ctx.state().unloadPolicy.maxHidden, 16);
-  assert.equal(clearedCount, 1);
-  assert.equal(timers.size, 0);
-});
-
 test('quick-open cache prunes stale (>30s) and excess (>32) entries immediately on high->eco', () => {
   const src = readWeb('js/quick-open.js');
   const start = src.indexOf('export const LIST_TTL =');
@@ -289,7 +197,6 @@ test('settings expose both work modes, performance presets and contextual browse
     assert.equal(control(host, 'performanceMode:high').getAttribute('aria-pressed'), 'true');
     assert.equal(control(host, 'performanceMode:eco').getAttribute('aria-pressed'), 'false');
     assert.match(host.textContent, /当前最多缓存 128 个终端/);
-    assert.match(host.textContent, /最多保留 32 个编辑器标签（同时运行最多 24 个窗口）/);
 
     // Switch to eco -> persists and updates copy + shows reset button with default label
     control(host, 'performanceMode:eco').click();
@@ -297,7 +204,6 @@ test('settings expose both work modes, performance presets and contextual browse
     assert.equal(saved().performanceMode, 'eco');
     assert.equal(control(host, 'performanceMode:eco').getAttribute('aria-pressed'), 'true');
     assert.match(host.textContent, /当前最多缓存 40 个终端/);
-    assert.match(host.textContent, /最多保留 12 个编辑器标签（同时运行最多 12 个窗口）/);
     const resetBtn = control(host, 'reset:performanceMode');
     assert.match(resetBtn.getAttribute('title'), /高性能（默认）/);
 

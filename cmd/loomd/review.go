@@ -17,11 +17,11 @@ import (
 
 const reviewHelp = `argo review — open Argo's review view and work with review comments
 
-  argo review [--repo PATH] [--base REF] [--head REF] [--mode merge-base|direct] [--title T]
-      Open the review view in Argo. No refs: uncommitted changes. --base: the
-      current branch against REF (default origin/HEAD, main or master).
-      --head: two refs.
-  argo review --mr <link|group/repo!N> [--repo PATH] [--fetch] [--title T]
+  argo review [open] [--repo PATH] [--base REF] [--head REF] [--mode merge-base|direct] [--title T]
+      With no refs or mode, review uncommitted changes. Use --base to review
+      the current branch against REF, or --head to compare two refs.
+      Without --base, --head uses the default base for this checkout.
+  argo review [open] --mr <link|group/repo!N> [--repo PATH] [--fetch] [--title T]
       Open an MR; --fetch fetches its commits when they are missing locally.
   argo review reply <id> --body TEXT | --body-file FILE(- for stdin)
       Write your answer back to a review comment.
@@ -46,6 +46,8 @@ func reviewCommand(args []string) error {
 		case "-h", "--help", "help":
 			fmt.Print(reviewHelp)
 			return nil
+		case "open":
+			return reviewOpen(args[1:])
 		case "reply":
 			return reviewReply(args[1:])
 		case "list", "ls":
@@ -118,9 +120,9 @@ func reviewOpen(args []string) error {
 	if err := control.Call(ctx, review.MethodOpen, p, &res); err != nil {
 		return err
 	}
-	fmt.Printf("已在 Argo 中打开审阅视图：%s\n", res.Repo)
+	fmt.Printf("已向 Argo 发送审阅请求：%s\n", firstNonEmptyStr(res.Repo, res.MR))
 	if res.NeedFetch {
-		fmt.Println("本地缺少 MR 的提交；加 --fetch 拉取，或在界面里点「拉取 MR 提交」。")
+		fmt.Println("本地缺少 MR 的提交，请加 --fetch 重新运行以拉取。")
 	}
 	return nil
 }

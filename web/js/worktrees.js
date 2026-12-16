@@ -17,7 +17,6 @@ import { errorLine } from './error-model.js';
 import { rootKey, contextRoots, contextLabel } from './contexts.js';
 import { storageSlot, LAYOUT_WS } from './host-storage.js';
 import { upgradeUi } from './layout-model.js';
-import { hasCap, CAP } from './caps.js';
 
 const removalPlanCache = new WeakMap();
 function removalPlanOf(e) {
@@ -72,15 +71,17 @@ function projectName(id) {
   return (app.projects || []).find((p) => p.id === id)?.name || id;
 }
 
-let mrSource = null;
-// main owns the optional integration boundary and injects the same read-only
-// badge source the overview uses. Without it, cleanup simply has no MR facet.
-export function initWorktreeProtection({ mr } = {}) { mrSource = mr || null; }
+let mrSource, draftSource;
+export function initWorktreeProtection({ mr, drafts }) {
+  mrSource = mr;
+  draftSource = drafts;
+}
 
 // Browser-owned context is read on demand from the current page and the saved
 // layouts of this host. MR badges are the sidebar's already-read cache: opening
 // cleanup never triggers a remote request or a directory scan.
 function localProtection() {
+  const drafts = draftSource(activeHostID());
   const layouts = (app.workspaces || []).map((ws) => {
     if (ws.id === app.wsId) return { ws, ui: app.ui };
     const raw = store.peek(storageSlot(LAYOUT_WS, activeHostID(), ws.id), null);
@@ -89,7 +90,6 @@ function localProtection() {
     return upgraded && !upgraded.newer ? { ws, ui: upgraded.value } : null;
   }).filter(Boolean);
   const terminalByPath = new Map();
-  const editorByPath = new Map();
   for (const { ws, ui } of layouts) {
     for (const [key, c] of Object.entries(ui.contexts || {})) {
       if (!Array.isArray(c?.tabs) || !c.tabs.length) continue;
@@ -98,7 +98,7 @@ function localProtection() {
       const tabs = c.tabs;
       const current = ui.ctx === key && c.active;
       const item = {
-        label: `${contextLabel(ws, key).name || key} · ${tabs.length} 个终端标签${c.active ? `（${c.active}）` : ''}${current ? ' · 当前上下文' : ''}`,
+        label: `${contextLabel(ws, key).name || key} · ${tabs.length} 个标签${c.active ? `（${c.active}）` : ''}${current ? ' · 当前上下文' : ''}`,
         stamp: JSON.stringify([ws.id, key, c.active, tabs.map((t) => [t.id, t.tree, t.focus])]),
       };
       for (const p of new Set(roots)) {
@@ -107,38 +107,21 @@ function localProtection() {
         bucket.push(item);
       }
     }
-    const editors = ui.editorTabs;
-    for (const tab of editors?.tabs || []) {
-      if (!(tab.roots?.length)) continue;
-      const item = {
-        label: `${tab.title || tab.id} · 编辑器标签${tab.id === editors.active ? ' · 当前' : ''}`,
-        stamp: JSON.stringify([ws.id, tab.id, tab.title, tab.context, tab.roots, editors.active]),
-      };
-      for (const p of new Set(tab.roots)) {
-        let bucket = editorByPath.get(p);
-        if (!bucket) { bucket = []; editorByPath.set(p, bucket); }
-        bucket.push(item);
-      }
-    }
   }
   const byLabel = (a, b) => a.label.localeCompare(b.label) || a.stamp.localeCompare(b.stamp);
   const terminalReasonByPath = new Map();
   for (const [p, items] of terminalByPath) {
     items.sort(byLabel);
-    terminalReasonByPath.set(p, { kind: 'context', label: `最近打开的 ${items.length} 个终端上下文`, items });
-  }
-  const editorReasonByPath = new Map();
-  for (const [p, items] of editorByPath) {
-    items.sort(byLabel);
-    editorReasonByPath.set(p, { kind: 'context', label: `最近打开的 ${items.length} 个编辑器上下文`, items });
+    terminalReasonByPath.set(p, { kind: 'context', label: `最近打开的 ${items.length} 个工作区上下文`, items });
   }
   return (path) => {
     const info = mrSource?.available?.() ? mrSource.info(path) : null;
     const mrReason = info?.mr ? M.mrKeepReason(info.mr) : null;
     const termReason = terminalReasonByPath.get(path);
-    const edReason = editorReasonByPath.get(path);
-    if (!mrReason && !termReason && !edReason) return { reasons: [], stamp: '[]' };
-    const reasons = [mrReason, termReason, edReason].filter(Boolean);
+    const reasons = [mrReason, termReason].filter(Boolean);
+    const items = drafts.filter(d => d.path.startsWith(path + '/'))
+      .map(d => ({ label: d.path.slice(path.length + 1), stamp: d.version }));
+    if (items.length) reasons.push({ kind: 'editor', label: `${items.length} 个未保存的文件`, items });
     return { reasons, stamp: JSON.stringify(reasons) };
   };
 }
@@ -628,7 +611,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
         h('div.wt-reasons', M.rescueText(r))),
       h('td.wt-actions',
         h('button.btn.sm', { type: 'button', disabled: all, title: note || null, onclick: () => checkoutRescued(r) }, '新建 worktree…'),
-        hasCap(CAP.editor) ? h('button.btn.sm', { type: 'button', onclick: () => reviewRescued(r) }, '审阅提交') : null,
+        h('button.btn.sm', { type: 'button', onclick: () => reviewRescued(r) }, '审阅提交'),
         h('button.btn.sm.danger', { type: 'button', disabled: all, title: note || null, onclick: () => deleteRescued(r) }, '删除…')));
     const th = (t) => h('th', { scope: 'col' }, t);
     listEl.replaceChildren(h('div.wt-scroll', h('table.wt-table',
@@ -890,11 +873,12 @@ export async function openWorktrees({ projectId, filter } = {}) {
     const failed = [], removed = [];
     let fresh = null;
     const paths = entries.map((e) => e.path);
-    const currentLocal = localProtection();
     await whileRemovingRoots(paths, async () => {
       for (const entry of entries) {
-        if (localChanged(entry, currentLocal)) {
-          failed.push({ path: entry.path, error: '浏览器里的 MR 或最近上下文已变化，未删除，请重新复核' });
+        // Each preceding deletion awaited the server. A later row can
+        // have acquired a new draft while this dialog was in the background.
+        if (localChanged(entry)) {
+          failed.push({ path: entry.path, error: '文件草稿、MR 或最近上下文已变化，未删除，请重新复核' });
           continue;
         }
         const pid = M.projectFor(entry, state.project);
@@ -947,7 +931,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
   async function removeOne(entry, force) {
     const pid = M.projectFor(entry, state.project);
     if (!pid) { toast('无法确定这个工作树属于哪个项目', 'err'); return; }
-    if (localChanged(entry)) { toast('MR 或最近上下文已变化，未删除，请重新复核', 'warn'); await load(); return; }
+    if (localChanged(entry)) { toast('文件草稿、MR 或最近上下文已变化，未删除，请重新复核', 'warn'); await load(); return; }
     if (!force) {
       if (!await confirmDelete(entry)) return;
       // A safe entry can still become unsafe between list and delete; the
@@ -975,7 +959,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
   async function runSafe(entries, includeIgnored, staleOnly) {
     const currentLocal = localProtection();
     if (entries.some((e) => localChanged(e, currentLocal))) {
-      toast('有工作树的 MR 或最近上下文已变化，整批未删除，请重新复核', 'warn');
+      toast('有工作树的文件草稿、MR 或最近上下文已变化，整批未删除，请重新复核', 'warn');
       await load();
       return;
     }

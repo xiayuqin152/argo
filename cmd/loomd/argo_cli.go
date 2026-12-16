@@ -32,7 +32,7 @@ const argoHelp = `argo-cli — 操作当前 Argo、工作区、会话与已连�
   terminal list|show|create|send|rename|close|read|wait|split|focus|set-title
   agent list|show|create|rename|interrupt|restart|answer|handoff|fork|wake|queue
   session list|search|show|transcript|sources|handoff|resume-check|resume|fork|location|remove
-  files tree|search                   目录树 / 名称与正文搜索
+  files tree|search                   浏览目录、列出文件、搜索路径、正文或标识符
   settings list|get|set|reset          Argo 自身设置，运行 settings --help 查看字段
   ld get|set|reset                     LD 提示词（settings 的简写）
   worker list|add|set|hide|show|fallback CLI 配置（profile 别名）
@@ -52,14 +52,17 @@ const argoHelp = `argo-cli — 操作当前 Argo、工作区、会话与已连�
   timeline [--today|--from T --to T] [--limit N] [--workspace ID] [--run ID]
                                       跨 Agent 活动时间线（默认最近 50 条精简文本，--json 原始响应）
   agent-context [--group GROUP]        机器可读命令与参数 schema（JSON）
-  skills list|show|install|rollback    技能发现、预览、安装与回滚
+  skills guides | get argo-cli [references/TOPIC.md]
+                                      查看当前版本的内置指南与示例
+  skills list|show|install|rollback|uninstall
+                                      技能发现、预览、安装、回滚与卸载
   host list                           当前 daemon 与 Mac 连接状态
   doctor                              daemon、ptyd、Mac、CLI 链接与版本自检
   version [--json]
 
-查询和修改结果默认输出 JSON，--json 也可显式指定。参数可在 ID 前后。
+资源命令默认输出 JSON，参数可在 ID 前后。index 等独立命令的输出格式见各自的 --help。
 --data 接受 JSON 或 @文件，--file 从文件读取正文（- 为标准输入）。
-在 Argo 会话内自动绑定当前工作区；外部终端需要 --workspace ID。
+files 等需要工作区的资源命令默认使用 argo-cli context 返回的工作区。未绑定时传 --workspace ID。
 本地 socket 校验进程身份；受限后台任务保留原有权限边界。
 后台验收使用原生 shell / task --check，不创建终端标签。后台任务不能新建可见终端；主 Agent 的 terminal create/split 等待用户审批。用户自己的终端创建照常执行。
 Agent 的全局写入与删除提交待用户确认 id；绑定原会话后自动回传决定与结果，否则返回不回传原因。当前 run/终端可用 api GET /api/agent-approvals/ID 查询；无 run/终端身份时由用户查看 Argo 审批卡片。
@@ -382,8 +385,15 @@ func argoResourceUsage(spec argoCommand, group string, w io.Writer) {
 		id = " <id>"
 	}
 	fmt.Fprintf(w, "argo-cli %s %s%s", group, spec.action, id)
+	fileSearch := spec.group == "files" && spec.action == "search"
+	if fileSearch {
+		fmt.Fprint(w, " (--mode name|content|references --q TEXT | --mode quick)")
+	}
 	f, _, _, _, text := argoResourceFlags(spec)
 	f.VisitAll(func(v *flag.Flag) {
+		if fileSearch && (v.Name == "mode" || v.Name == "q") {
+			return
+		}
 		if text != nil && (v.Name == "text" || v.Name == "file") {
 			return
 		}
@@ -397,6 +407,14 @@ func argoResourceUsage(spec argoCommand, group string, w io.Writer) {
 		fmt.Fprint(w, " (--text TEXT | --file FILE)")
 	}
 	fmt.Fprintln(w)
+	if fileSearch {
+		fmt.Fprintln(w, "name 搜相对路径，content 搜正文。--q 为 1–256 个字符，content 至少 2 个字符。")
+		fmt.Fprintln(w, "references 按完整标识符区分大小写匹配文本，包含声明和注释，不解析符号归属。")
+		fmt.Fprintln(w, "quick 列出文件路径，无需 --q。--path 默认为工作区的第一个根目录。结果受限时请检查 truncated。")
+		fmt.Fprintln(w, "  argo-cli files search --workspace ID --mode references --q ServeHTTP")
+		fmt.Fprintln(w, "  argo-cli files search --workspace ID --mode quick --path src")
+		fmt.Fprintln(w, "  argo-cli api GET '/api/files/search?ws=ID&mode=quick&path=src&refresh=1'  # 跳过缓存")
+	}
 	if spec.group == "session" && spec.action == "resume-check" {
 		fmt.Fprintln(w, "需要 --engine codex|claude。只读预览：不自动启动、不换模型、不保存设置；预览不冻结后续配置。")
 		fmt.Fprintln(w, "仅使用已有快照，不探测 CLI、不启动 shell、不后台刷新；缺快照明确无法确认，当前可运行状态未知。")

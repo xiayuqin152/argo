@@ -202,7 +202,7 @@ try {
   ok(await ev(`document.querySelector('.directory-option[data-ctx="${K.api}"]').textContent.includes('master')`), '选择目录时保留 Git branch');
   await click(`document.querySelector('.directory-option[data-ctx="${K.api}"]').nextElementSibling`);
   await until(q('.menu'), '目录操作菜单');
-  ok(await ev(`!!${byText('.menu [role=menuitem]', '新建终端')} && !!${byText('.menu [role=menuitem]', '在 VS Code 中打开')}`), '旧上下文菜单能力保留于按需入口');
+  ok(await ev(`!!${byText('.menu [role=menuitem]', '新建终端')} && !!${byText('.menu [role=menuitem]', '浏览工作区文件')}`), '按目录新建终端或浏览工作区文件');
   await key('Escape');
   await click(`document.querySelector('.directory-option[data-ctx="${K.api}"]')`);
   await until(`__loom.app.ui.ctx === ${JSON.stringify(K.api)}`, '选中原 root: context');
@@ -670,13 +670,9 @@ try {
   await ev(`window.fetch = window.__realFetchAgent`);
 
   console.log('4. 设置页：Argo 偏好、扩展节点与返回不销毁会话');
-  // The settings test needs a visible editor as its precondition. Contexts
-  // without an editor window legitimately start with codeHidden=true, so open
-  // one through the real command instead of assuming a default.
-  await ev(`(async () => { if (__loom.app.ui.codeHidden) window.loom.command('toggleCode'); })()`);
-  await until(`!__loom.app.ui.codeHidden && getComputedStyle(document.getElementById('code')).display !== 'none'`, '编辑器可见');
   // A loomd-owned switch (default on) set off behind the page's back.
   await fetch(BASE + '/api/browser/settings', { method: 'PUT', headers: AUTH, body: JSON.stringify({ agentTools: false }) });
+  const filesHidden = await ev(`document.getElementById('files').hidden`);
   const ctxBefore = await ev(`JSON.stringify({ tabs: __loom.app.ui.contexts[${JSON.stringify(K.web)}].tabs.map((t) => t.id), active: __loom.app.ui.contexts[${JSON.stringify(K.web)}].active })`);
   await ev(`(async () => {
     const util = await import('/js/util.js');
@@ -694,7 +690,7 @@ try {
   await click(q('#sidebar .sb-foot button[aria-label="设置"]'));
   await until(`!document.querySelector('#settings').hidden && document.querySelector('#main').classList.contains('settings-active')`, '设置整页打开');
   ok(await ev(`!document.querySelector('.backdrop') && !document.querySelector('.dialog')`), '不是居中大对话框/遮罩');
-  ok(await ev(`!!document.getElementById('sidebar').offsetParent && !!document.querySelector('#settings .settings-page') && getComputedStyle(document.getElementById('center')).display === 'none' && getComputedStyle(document.getElementById('code')).display === 'none'`), '侧栏保留，设置占内容区，终端与编辑器让位');
+  ok(await ev(`!!document.getElementById('sidebar').offsetParent && !!document.querySelector('#settings .settings-page') && getComputedStyle(document.getElementById('center')).display === 'none'`), '侧栏保留，设置占内容区，主内容让位');
 
   ok(await ev(`document.querySelector('.settings-title')?.textContent === '设置' && document.querySelector('.settings-sub')?.textContent === '本地' && !document.querySelector('.settings-page').innerText.includes('工作区设置')`), '设置标题标出所选主机，区分工作区范围');
   ok(await ev(`window.__vis.join(',') === 'true'`), 'settings-visibility=true');
@@ -724,8 +720,8 @@ try {
   await click(q('.settings-back'));
   await until(`document.querySelector('#settings').hidden && !document.querySelector('#main').classList.contains('settings-active')`, '返回工作区');
   ok(await ev(`window.__vis.join(',') === 'true,false' && document.activeElement === window.__before`), '关闭发出 false 并归还焦点');
-  const layoutAfter = await ev(`JSON.stringify({ codeHidden: __loom.app.ui.codeHidden, codeClass: document.getElementById('code').className, codeDisplay: getComputedStyle(document.getElementById('code')).display, center: getComputedStyle(document.getElementById('center')).display, sash: [...document.querySelectorAll('#main > .col-sash')].map((e) => ({ hidden: e.hidden, display: getComputedStyle(e).display })) })`);
-  ok(await ev(`getComputedStyle(document.getElementById('center')).display !== 'none' && getComputedStyle(document.getElementById('code')).display !== 'none' && [...document.querySelectorAll('#main > .col-sash')].filter((e) => !e.hidden).every((e) => getComputedStyle(e).display !== 'none') && document.getElementById('files').hidden`), '返回后终端、编辑器与分栏恢复（' + layoutAfter + '）');
+  const layoutAfter = await ev(`JSON.stringify({ center: getComputedStyle(document.getElementById('center')).display, sash: [...document.querySelectorAll('#main > .col-sash')].map((e) => ({ hidden: e.hidden, display: getComputedStyle(e).display })) })`);
+  ok(await ev(`getComputedStyle(document.getElementById('center')).display !== 'none' && [...document.querySelectorAll('#main > .col-sash')].filter((e) => !e.hidden).every((e) => getComputedStyle(e).display !== 'none') && document.getElementById('files').hidden === ${filesHidden}`), '返回后原有内容与分栏恢复（' + layoutAfter + '）');
   const ctxAfter = await ev(`JSON.stringify({ tabs: __loom.app.ui.contexts[${JSON.stringify(K.web)}].tabs.map((t) => t.id), active: __loom.app.ui.contexts[${JSON.stringify(K.web)}].active })`);
   ok(ctxAfter === ctxBefore, '设置开关/返回不销毁会话标签与活动标签');
   await until(`!document.querySelector('.toast')`, '等设置失败提示自然消失后拍返回状态');

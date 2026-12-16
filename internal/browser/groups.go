@@ -141,13 +141,7 @@ func (h *Hub) groupHasTabsLocked(id string) bool {
 }
 
 func (h *Hub) groupsForWSLocked(ws string) []Group {
-	out := []Group{}
-	for _, g := range h.state.Groups {
-		if g.WS == ws {
-			out = append(out, g)
-		}
-	}
-	return out
+	return workspaceRows(h.state.Groups, func(g *Group) bool { return g.WS == ws })
 }
 
 func (h *Hub) selectTabLocked(c Caller, t *Tab) {

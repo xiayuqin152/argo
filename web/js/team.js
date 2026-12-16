@@ -26,7 +26,6 @@ import { toast, modal, confirmDialog, contextMenu, toastError } from './ui.js';
 import { sourceLabel, sessionHomeLabel, levelBlocked } from './clis.js';
 import { addCliDialog } from './add-cli.js';
 import { refreshProfiles, editProfile } from './profiles-cache.js';
-import { hasCap, CAP } from './caps.js';
 import { previewArtifact } from './images.js';
 import { queuedMessage } from './delivery-model.js';
 import { sendSummary } from './multisend-model.js';
@@ -1082,7 +1081,7 @@ function guardList(c, ctx) {
     ...(g.hits || []).map((hit) => {
       const path = T.changedPath(hit.path, c.worktree?.path || c.workdir);
       const go = () => bus.emit('code-diff', { ctx, path });
-      return h('div.list-row', { role: 'listitem', tabindex: '0', title: `${path}\n点击在 VS Code 里查看 diff`,
+      return h('div.list-row', { role: 'listitem', tabindex: '0', title: `${path}\n查看文件改动`,
         onclick: (e) => { e.stopPropagation(); go(); }, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } } },
       h('span.nm', T.guardRowText(hit)), h('span.sub', hit.text));
     }));
@@ -1390,7 +1389,7 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
     card.append(refs);
   }
   let workspaceFiles = null;
-  if (r?.changed?.length && hasCap(CAP.editor)) {
+  if (r?.changed?.length) {
     const files = h('div.tc-list', { role: 'list', 'aria-label': '汇报的改动文件' });
     r.changed.slice(0, detail ? 100 : 8).forEach((f, i) => {
       // FT84-01: loomd says whether HEAD has the file; a new file opens as itself.
@@ -1399,7 +1398,7 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
       const go = () => openChange(ch, ctx, a.terminal);
       files.append(h('div.list-row', { role: 'listitem', tabindex: '0', 'data-open': action,
         'data-key': 'reported-file:' + JSON.stringify([sendScope.hostID, sendScope.wsID, a.run, c.id, action, ch.path]),
-        title: `${ch.path}\n${action === 'diff' ? '点击在 VS Code 里查看 diff' : action === 'markdown' ? '点击打开 Markdown 预览' : '点击打开文件'}`,
+        title: `${ch.path}\n${action === 'diff' ? '查看文件改动' : action === 'markdown' ? '点击打开 Markdown 预览' : '点击打开文件'}`,
         'aria-label': action === 'diff' ? `查看 ${f} 的 diff` : `打开 ${f}`,
         onclick: (e) => { e.stopPropagation(); go(); }, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } } },
       icon(action === 'diff' ? 'diff' : 'files'), h('span.nm', basename(f)), h('span.sub', f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '')));
@@ -1451,13 +1450,13 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
     }
     card.append(scope);
   }
-  const viewChanges = hasCap(CAP.editor) && c.worktree ? h('button.btn.sm', {
+  const viewChanges = c.worktree ? h('button.btn.sm', {
     type: 'button',
     title: '查看登记工作树当前相对基线的差量（含已提交和未提交文件）；report 交付覆盖未知',
     onclick: async (e) => {
       e.stopPropagation();
       const intent = navigationIntent();
-      const current = () => intent() && stillFocused(sendScope) && hasCap(CAP.editor);
+      const current = () => intent() && stillFocused(sendScope);
       if (!current()) { toast('当前页面或编辑器权限已变化，请重新打开成员改动', 'warn'); return; }
       if (!c.worktree.path) { toast('这个任务没有工作树路径，无法查看登记工作树差量', 'warn'); return; }
       try {

@@ -12,7 +12,6 @@ import (
 
 	"loom/internal/diskspace"
 	"loom/internal/rgdist"
-	"loom/internal/vscode"
 )
 
 // DependencyInstallation describes optional tools; it never gates HTTP or PTY readiness.
@@ -21,7 +20,7 @@ type DependencyInstallation struct {
 	Done    int64  `json:"done"`
 	Total   int64  `json:"total"` // zero until the download size is known
 	Error   string `json:"error,omitempty"`
-	Managed bool   `json:"managed"` // Darwin uses the App's bundled editor
+	Managed bool   `json:"managed"` // Only Linux installs rg in the background.
 }
 
 // StartDependencies is called once by serve, after its listeners are ready.
@@ -29,64 +28,51 @@ type DependencyInstallation struct {
 func (s *Server) StartDependencies() {
 	s.dependencyOnce.Do(func() {
 		if runtime.GOOS == "linux" {
-			for _, name := range []string{"vscode", "rg"} {
-				s.startDependency(name)
-			}
+			s.startRGInstall()
 		}
 	})
 }
 
-func (s *Server) dependencyReady(name string) bool {
-	if name == "rg" {
-		return s.RG() != ""
-	}
-	l, err := vscode.DefaultLayout()
-	return err == nil && l.Ready()
-}
-
 // The last installation result can still say "ready" after a binary has
 // disappeared. Return the live probe separately for the health flags.
-func (s *Server) dependencyStatus(name string) (DependencyInstallation, bool) {
+func (s *Server) rgStatus() (DependencyInstallation, bool) {
 	s.dependencyMu.Lock()
-	status := s.dependencies[name]
+	status := s.rgInstall
 	s.dependencyMu.Unlock()
 	status.Managed = runtime.GOOS == "linux"
 	if status.State == "" {
 		status.State = "idle"
 	}
-	ready := s.dependencyReady(name)
+	ready := s.RG() != ""
 	if ready {
 		status.State, status.Error = "ready", ""
 	}
 	return status, ready
 }
 
-func (s *Server) startDependency(name string) error {
+func (s *Server) startRGInstall() error {
 	if runtime.GOOS != "linux" {
 		return errors.New("本地依赖由 Argo 安装包自动导入")
 	}
-	if name != "vscode" && name != "rg" {
-		return errors.New("只允许重试 VS Code 或 rg")
-	}
 	s.dependencyMu.Lock()
 	defer s.dependencyMu.Unlock()
-	status := s.dependencies[name]
+	status := s.rgInstall
 	if status.State == "downloading" || status.State == "installing" {
 		return nil
 	}
-	if s.dependencyReady(name) {
-		s.dependencies[name] = DependencyInstallation{State: "ready"}
+	if s.RG() != "" {
+		s.rgInstall = DependencyInstallation{State: "ready"}
 		return nil
 	}
-	s.dependencies[name] = DependencyInstallation{State: "downloading"}
-	if !s.goBG(func() { s.installDependency(name) }) {
-		s.dependencies[name] = DependencyInstallation{State: "failed", Error: "服务正在关闭"}
+	s.rgInstall = DependencyInstallation{State: "downloading"}
+	if !s.goBG(s.installRG) {
+		s.rgInstall = DependencyInstallation{State: "failed", Error: "服务正在关闭"}
 		return errors.New("服务正在关闭")
 	}
 	return nil
 }
 
-func (s *Server) installDependency(name string) {
+func (s *Server) installRG() {
 	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Minute)
 	defer cancel()
 	progress := func(done, total int64) {
@@ -95,49 +81,35 @@ func (s *Server) installDependency(name string) {
 			state = "installing"
 		}
 		s.dependencyMu.Lock()
-		s.dependencies[name] = DependencyInstallation{State: state, Done: done, Total: total}
+		s.rgInstall = DependencyInstallation{State: state, Done: done, Total: total}
 		s.dependencyMu.Unlock()
 	}
-	var err error
-	if name == "rg" {
-		_, err = rgdist.Install(ctx, rgdist.Options{Progress: progress})
-	} else {
-		var l vscode.Layout
-		l, err = vscode.DefaultLayout()
-		if err == nil {
-			_, err = vscode.InstallRelease(ctx, l, "", progress)
-		}
-	}
+	_, err := rgdist.Install(ctx, rgdist.Options{Progress: progress})
 	s.dependencyMu.Lock()
 	defer s.dependencyMu.Unlock()
-	status := s.dependencies[name]
+	status := s.rgInstall
 	if err != nil {
 		status.State = "failed"
 		status.Error = dependencyError(err)
-		log.Printf("argo: %s 安装失败：%s", name, status.Error)
+		log.Printf("argo: rg 安装失败：%s", status.Error)
 	} else {
 		status.State, status.Error = "ready", ""
 	}
-	s.dependencies[name] = status
+	s.rgInstall = status
 }
 
-func (s *Server) retryDependency(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if name != "vscode" && name != "rg" {
-		writeError(w, http.StatusNotFound, errors.New("只允许重试 VS Code 或 rg"))
-		return
-	}
+func (s *Server) retryRGInstall(w http.ResponseWriter, r *http.Request) {
 	// There is no client-supplied URL, hash, command or argument surface.
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1))
 	if err != nil || len(body) != 0 || r.URL.RawQuery != "" {
 		writeError(w, http.StatusBadRequest, errors.New("依赖重试不接受请求参数"))
 		return
 	}
-	if err := s.startDependency(name); err != nil {
+	if err := s.startRGInstall(); err != nil {
 		writeError(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	status, _ := s.dependencyStatus(name)
+	status, _ := s.rgStatus()
 	writeJSON(w, http.StatusAccepted, status)
 }
 
@@ -153,10 +125,10 @@ func dependencyError(err error) string {
 	return fmt.Sprintf("%v。请在「设置 → 网络」里配置代理，或运行 argo setup --proxy <url> 后重试", err)
 }
 
-func (s *Server) dependencyUnavailable(w http.ResponseWriter, name string) {
-	status, _ := s.dependencyStatus(name)
+func (s *Server) rgUnavailable(w http.ResponseWriter) {
+	status, _ := s.rgStatus()
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-		"error": "所需工具尚未就绪，正在读取安装状态", "dependency": name,
+		"error": "所需工具尚未就绪，正在读取安装状态", "dependency": "rg",
 		"installation": status,
 	})
 }

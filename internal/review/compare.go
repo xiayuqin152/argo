@@ -3,7 +3,6 @@ package review
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -189,17 +188,24 @@ func resolveCompare(ctx context.Context, repo string, s Spec, sharedIdx *worktre
 		if s.Base == "" || s.Head == "" {
 			return c, invalid("需要 base 和 head")
 		}
-		baseSha, err := commitOf(ctx, repo, s.Base)
-		// FT80-01: 「审阅这个提交」 of a root commit compares it with the empty
-		// tree, which has no merge base with anything.
-		rootBase := err != nil && c.Kind == KindRefs && isEmptyTree(ctx, repo, s.Base)
-		if rootBase {
-			baseSha, err = s.Base, nil
-		}
+		headSha, err := commitOf(ctx, repo, s.Head)
 		if err != nil {
 			return c, err
 		}
-		headSha, err := commitOf(ctx, repo, s.Head)
+		baseSha, err := commitOf(ctx, repo, s.Base)
+		rootBase := false
+		if err != nil && c.Kind == KindRefs {
+			// Commit links supply the empty tree for a root commit. Commit
+			// notices always request <sha>^, even for the first commit.
+			empty, treeErr := emptyTreeOID(ctx, repo)
+			if treeErr != nil {
+				return c, treeErr
+			}
+			notice := s.Base == s.Head+"^" && len(s.Head) >= 7 && strings.HasPrefix(headSha, s.Head)
+			if s.Base == empty || notice && isRootCommit(ctx, repo, headSha) {
+				baseSha, rootBase, err = empty, true, nil
+			}
+		}
 		if err != nil {
 			return c, err
 		}
@@ -511,16 +517,17 @@ func filePathspecs(paths []string) []string {
 			}
 		}
 	}
+	escape := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[")
 	specs := make([]string, 0, 2*len(paths))
 	for _, p := range paths {
 		if !parents[p] {
-			specs = append(specs, ":(literal)"+p, ":(exclude,literal)"+p+"/")
+			// A trailing slash also excludes a gitlink at p. Match only descendants.
+			specs = append(specs, ":(literal)"+p, ":(exclude,glob)"+escape.Replace(p)+"/**")
 			continue
 		}
-		// Excluding p/ would hide a selected child too. An escaped glob
+		// Excluding p/** would hide a selected child too. An escaped glob
 		// matches the exact name, plus its own spelling as a literal. Pick
 		// a spelling we can safely exclude, even for names like [\a]bc.
-		escape := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[")
 		first, tail := "\\"+p[:1], escape.Replace(p[1:])
 		for chars := first; ; chars += first {
 			pattern := "[" + chars + "]" + tail
@@ -782,7 +789,7 @@ func (c Compare) untrackedFiles(ctx context.Context) ([]File, error) {
 			continue // embedded checkout, not a file in this repository
 		}
 		f := File{Path: p, Status: "?", Test: IsTest(p)}
-		f.Added, f.Binary = cfg.countLines(filepath.Join(c.Repo, p), buf, attrs[i+2])
+		f.Added, f.Binary, f.Generated = cfg.untrackedStats(filepath.Join(c.Repo, p), buf, attrs[i+2])
 		files = append(files, f)
 	}
 	return files, nil
@@ -825,79 +832,77 @@ func untrackedDiffConfig(ctx context.Context, repo string, attrs []string) (diff
 	return cfg, nil
 }
 
-// The 1 MiB line-count cap still allows Git's 8000-byte binary probe.
-func (cfg diffConfig) countLines(p string, buf []byte, diff string) (int, bool) {
+// Reuse the first block for the generated-code header. Above the line-count
+// cap we still need the header and, unless forced text, Git's binary probe.
+func (cfg diffConfig) untrackedStats(p string, buf []byte, diff string) (lines int, binary, generated bool) {
 	binary, forced := cfg.binary[diff]
 	switch diff {
 	case "set":
 		binary, forced = false, true
 	case "unset":
-		return 0, true
+		return 0, true, false
 	case "unspecified":
 		binary, forced = false, false
 	}
 	if binary {
-		return 0, true
+		return 0, true, false
 	}
 	f, err := paths.OpenRegular(p, os.O_RDONLY, 0)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	if !forced && info.Size() > cfg.bigFileThreshold {
-		return 0, true
+		return 0, true, false
 	}
-	if len(buf) == 0 {
-		buf = make([]byte, 32<<10)
+	if len(buf) < generatedHead {
+		buf = make([]byte, generatedHead)
 	}
 	const binaryProbeBytes = 8000
-	large := info.Size() > maxCountBytes
-	if large {
+	limit := maxCountBytes + 1
+	if info.Size() > maxCountBytes {
+		limit = binaryProbeBytes
 		if forced {
-			return 0, false
+			limit = generatedHead
 		}
-		buf = buf[:min(len(buf), binaryProbeBytes)]
 	}
-	nl := []byte{'\n'}
-	var (
-		total   int64
-		checked int
-		lines   int
-		last    byte
-	)
+	var total int
+	var last byte
 	for {
-		n, rerr := f.Read(buf)
+		n, rerr := io.ReadFull(f, buf[:min(len(buf), limit-total)])
 		if n > 0 {
 			chunk := buf[:n]
-			if !forced && checked < binaryProbeBytes {
-				probe := min(n, binaryProbeBytes-checked)
+			if !forced && total < binaryProbeBytes {
+				probe := min(n, binaryProbeBytes-total)
 				if bytes.IndexByte(chunk[:probe], 0) >= 0 {
-					return 0, true
+					return 0, true, false
 				}
-				checked += probe
 			}
-			total += int64(n)
-			if total > maxCountBytes || large && total >= binaryProbeBytes {
-				return 0, false
+			if total == 0 {
+				generated = generatedMark.Match(chunk[:min(n, generatedHead)])
 			}
-			lines += bytes.Count(chunk, nl)
+			total += n
+			if total == limit {
+				return 0, false, generated
+			}
+			lines += bytes.Count(chunk, []byte{'\n'})
 			last = chunk[n-1]
 		}
 		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
+			if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 				break
 			}
-			return 0, false
+			return 0, false, generated
 		}
 	}
 	if total > 0 && last != '\n' {
 		lines++
 	}
-	return lines, false
+	return lines, false, generated
 }
 
 // Unchanged lists the files of the compared head that did not change (the

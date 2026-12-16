@@ -5,13 +5,13 @@
 // listed in web/docs/misc.md.
 //
 // loomd writes the list into index.html when it serves the page, together with
-// the host name and the editor state (`#loom-boot`, docs/api.md 「首屏数据内联」).
+// the host name (`#loom-boot`, docs/api.md 「首屏数据内联」).
 // The first paint uses it; GET /api/health still runs and only emits `caps`
 // when its list differs.
 import { bus } from './util.js';
 
 export const CAP = {
-  editor: 'editor',              // server has a local VS Code editor (not D39 local Mac)
+  source: 'files.source',        // symbol navigation, including references and outlines
   desktopRouter: 'desktop.router', // this daemon is the Mac app's local serve: GET /api/hosts and /api/hosts/{id}/…
 };
 
@@ -25,7 +25,7 @@ function readBoot() {
     return {};
   }
 }
-// {version, commit, build, capabilities, host, vscode, installations, warnings}: the GET /api/health fields of
+// {version, commit, build, capabilities, host, installations, warnings}: the GET /api/health fields of
 // the same names at the moment loomd served the page.
 export const boot = readBoot();
 

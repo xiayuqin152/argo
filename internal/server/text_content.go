@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,16 +13,17 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 	"loom/internal/gitx"
 	"loom/internal/review"
 	"loom/internal/workspace"
-	vscodeext "loom/vscode-ext"
 )
 
 const textMaxBytes = 1 << 20
@@ -100,6 +102,8 @@ type textReader interface {
 	Stat() (os.FileInfo, error)
 }
 
+var errTextChanging = errors.New("文件在读取期间持续变化，请重试")
+
 func readText(f textReader) (textSnapshot, os.FileInfo, error) {
 	st, err := f.Stat()
 	if err != nil {
@@ -108,17 +112,32 @@ func readText(f textReader) (textSnapshot, os.FileInfo, error) {
 	if !st.Mode().IsRegular() {
 		return textSnapshot{}, nil, workspace.ErrForbidden
 	}
-	if st.Size() > textMaxBytes {
-		return textSnapshot{}, nil, invalid("文本编辑上限为 1 MiB")
+	// An in-place edit can mix bytes from two revisions, even at the same
+	// length. Retry once on the same descriptor before reporting a conflict.
+	for range 2 {
+		if st.Size() > textMaxBytes {
+			return textSnapshot{}, nil, invalid("文本编辑上限为 1 MiB")
+		}
+		b := make([]byte, st.Size()+1)
+		n, err := f.ReadAt(b, 0)
+		if err != nil && err != io.EOF {
+			return textSnapshot{}, nil, err
+		}
+		after, err := f.Stat()
+		if err != nil {
+			return textSnapshot{}, nil, err
+		}
+		if int64(n) != st.Size() || stampFromInfo(st) != stampFromInfo(after) {
+			st = after
+			continue
+		}
+		b = b[:n]
+		if !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
+			return textSnapshot{}, nil, invalid("只支持不超过 1 MiB 的 UTF-8 文本")
+		}
+		return textSnapshot{Text: string(b), Revision: textRevision(b)}, after, nil
 	}
-	b, err := io.ReadAll(io.NewSectionReader(f, 0, textMaxBytes+1))
-	if err != nil {
-		return textSnapshot{}, nil, err
-	}
-	if len(b) > textMaxBytes || !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
-		return textSnapshot{}, nil, invalid("只支持不超过 1 MiB 的 UTF-8 文本")
-	}
-	return textSnapshot{Text: string(b), Revision: textRevision(b)}, st, nil
+	return textSnapshot{}, nil, errTextChanging
 }
 
 func (e fileEditor) content(w http.ResponseWriter, r *http.Request) {
@@ -132,13 +151,13 @@ func (e fileEditor) content(w http.ResponseWriter, r *http.Request) {
 	// out-of-workspace name that resolving this path cannot check.
 	f, err := openDownload(res.Real, e.markdownOnly)
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
-	defer f.Close()
 	current, _, err := readText(f)
+	f.Close() // Release the shared lock before sending the snapshot.
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
 	writeConditionalJSON(w, r, current)
@@ -228,11 +247,23 @@ func (e *textChanged) Error() string {
 }
 
 func textConflict(w http.ResponseWriter, current textSnapshot) {
-	writeTextConflict(w, &textChanged{current: current})
+	failText(w, &textChanged{current: current})
 }
 
-func writeTextConflict(w http.ResponseWriter, e *textChanged) {
-	writeJSON(w, http.StatusConflict, map[string]any{"error": e.Error(), "code": "file_changed", "current": e.current, "recovery": e.recovery})
+func failText(w http.ResponseWriter, err error) {
+	var changed *textChanged
+	switch {
+	case errors.As(err, &changed):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": changed.Error(), "code": "file_changed", "current": changed.current, "recovery": changed.recovery})
+	case errors.Is(err, errTextChanging), errors.Is(err, unix.EWOULDBLOCK):
+		writeError(w, http.StatusConflict, err)
+	case err == unix.ENOENT:
+		// openat and exchange can lose the path after resolve. Keep wrapped
+		// rollback errors intact: they may name a recovery file.
+		fail(w, os.ErrNotExist)
+	default:
+		fail(w, err)
+	}
 }
 
 // Exchange first, then inspect the actual file displaced by that atomic
@@ -364,25 +395,67 @@ func installLinkedText(parent *os.File, name, temp string, f textLinkedFile, exp
 	return false, nil
 }
 
+// Saves and navigation accept the same draft. Each byte may occupy six
+// bytes in JSON. Check UTF-8 before encoding/json can replace invalid bytes.
+func readTextDraft(r *http.Request) (string, error) {
+	b, err := readLimited(r, 6*textMaxBytes+1024)
+	if err != nil {
+		return "", err
+	}
+	var body map[string]json.RawMessage
+	if !utf8.Valid(b) || json.Unmarshal(b, &body) != nil || len(body) != 1 {
+		return "", invalid("需要 text 字符串")
+	}
+	raw := body["text"]
+	var text string
+	if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &text) != nil {
+		return "", invalid("需要 text 字符串")
+	}
+	if len(text) > textMaxBytes || strings.IndexByte(text, 0) >= 0 ||
+		strings.ContainsRune(text, utf8.RuneError) && !validTextSurrogates(raw) {
+		return "", invalid("text 必须是不超过 1 MiB 的 UTF-8 文本")
+	}
+	return text, nil
+}
+
+// encoding/json substitutes U+FFFD for unpaired surrogates. Distinguish
+// those escapes from an intentional U+FFFD in a syntactically valid string.
+func validTextSurrogates(raw []byte) bool {
+	unit := func(digits []byte) rune {
+		n, _ := strconv.ParseUint(string(digits[:4]), 16, 16)
+		return rune(n)
+	}
+	for {
+		_, tail, ok := bytes.Cut(raw, []byte(`\`))
+		if !ok {
+			return true
+		}
+		raw = tail[1:] // Consume the escape, including an escaped backslash.
+		if tail[0] != 'u' {
+			continue
+		}
+		r := unit(raw)
+		raw = raw[4:]
+		if !utf16.IsSurrogate(r) {
+			continue
+		}
+		next, ok := bytes.CutPrefix(raw, []byte(`\u`))
+		if !ok || utf16.DecodeRune(r, unit(next)) == utf8.RuneError {
+			return false
+		}
+		raw = next[4:]
+	}
+}
+
 func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 	res, err := e.resolve(r)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	var body struct {
-		Text *json.RawMessage `json:"text"`
-	}
-	if err := decodeStrict(r, 6*textMaxBytes+1024, &body); err != nil {
+	text, err := readTextDraft(r)
+	if err != nil {
 		fail(w, err)
-		return
-	}
-	// encoding/json replaces malformed UTF-8 when decoding into a string.
-	// Reject it before decoding so a save never silently changes the draft.
-	var text string
-	if body.Text == nil || !utf8.Valid(*body.Text) || json.Unmarshal(*body.Text, &text) != nil ||
-		len(text) > textMaxBytes || strings.IndexByte(text, 0) >= 0 {
-		fail(w, invalid("text 必须是不超过 1 MiB 的 UTF-8 文本"))
 		return
 	}
 	expected := r.Header.Get("If-Match")
@@ -401,7 +474,7 @@ func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 	name := filepath.Base(res.Real)
 	current, st, err := readTextAt(parent, name)
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
 	linked := st.Sys().(*syscall.Stat_t).Nlink > 1
@@ -429,14 +502,14 @@ func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, os.ErrPermission) {
 			writeError(w, http.StatusForbidden, fmt.Errorf("文件不可写，无法保存：%w", err))
 		} else {
-			fail(w, err)
+			failText(w, err)
 		}
 		return
 	}
 	defer f.Close()
 	opened, openedSt, err := readText(f)
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
 	if opened.Revision != expected || !sameTextFile(st, openedSt) {
@@ -465,7 +538,7 @@ func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 	}()
 	latest, latestSt, err := readTextAt(parent, name)
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
 	if latest.Revision != expected || !sameTextFile(st, latestSt) {
@@ -488,14 +561,7 @@ func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 		keepTemp, err = installText(parent, name, temp, expected, textRevision([]byte(text)), st)
 	}
 	if err != nil {
-		var changed *textChanged
-		if errors.As(err, &changed) {
-			writeTextConflict(w, changed)
-		} else if errors.Is(err, unix.EWOULDBLOCK) {
-			writeError(w, http.StatusConflict, err)
-		} else {
-			fail(w, err)
-		}
+		failText(w, err)
 		return
 	}
 	if err := parent.Sync(); err != nil {
@@ -503,19 +569,18 @@ func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	review.EditorSaved(res.Path)
+	if idx := e.server.index; idx != nil {
+		idx.InvalidateFile(res.Real)
+	}
 	writeJSON(w, http.StatusOK, textSnapshot{Text: text, Revision: textRevision([]byte(text))})
 }
 
-// The file editor and loom-bridge share the exact vendored Mermaid release.
-// This serves its already-embedded bytes; no second copy or CDN is needed.
+//go:embed mermaid/mermaid.min.js
+var mermaidJS []byte
+
 func (s *Server) markdownMermaid(w http.ResponseWriter, r *http.Request) {
-	b, err := vscodeext.LoomBridge.ReadFile("loom-bridge/mermaid.min.js")
-	if err != nil {
-		fail(w, err)
-		return
-	}
 	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
-	w.Write(b)
+	w.Write(mermaidJS)
 }

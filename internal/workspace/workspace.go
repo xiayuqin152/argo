@@ -135,17 +135,26 @@ func (w Workspace) Tasks() []Task {
 	return tasks
 }
 
-// Paths lists the root paths in order.
-// RootContext maps cwd to the deepest root containing it: the root: context
-// key the web UI uses, and that root. Both are "" when no root contains it.
+// RootContext returns the saved spelling of the deepest physical root
+// containing cwd. A removed directory can still have a restore context.
 func (w Workspace) RootContext(cwd string) (string, string) {
-	if cwd == "" {
+	if len(w.Roots) == 0 || !filepath.IsAbs(cwd) {
 		return "", ""
 	}
-	best := ""
+	dir, err := paths.CleanParentPath(context.Background(), cwd)
+	if err != nil {
+		return "", ""
+	}
+	dir = paths.Canonical(dir)
+	best, depth := "", -1
 	for _, root := range w.Roots {
-		if Within(cwd, root.Path) && len(root.Path) > len(best) {
-			best = root.Path
+		real, err := evalSymlinksForLabel(root.Path)
+		if err != nil {
+			real = paths.Canonical(root.Path)
+		}
+		// Historical aliases can each own a context. Prefer cwd's spelling.
+		if within(dir, real) && (len(real) > depth || len(real) == depth && Within(cwd, root.Path)) {
+			best, depth = root.Path, len(real)
 		}
 	}
 	if best == "" {
@@ -156,10 +165,10 @@ func (w Workspace) RootContext(cwd string) (string, string) {
 
 // Within reports that path is root or below it.
 func Within(path, root string) bool {
-	path, root = filepath.Clean(path), filepath.Clean(root)
-	return path == root || strings.HasPrefix(path, root+string(filepath.Separator))
+	return within(filepath.Clean(path), filepath.Clean(root))
 }
 
+// Paths lists the root paths in order.
 func (w Workspace) Paths() []string {
 	out := make([]string, len(w.Roots))
 	for i, r := range w.Roots {
@@ -1315,14 +1324,13 @@ func dedupe(roots []Root) []Root {
 	return out
 }
 
-// within reports whether path is root or below it; both are clean absolute
-// paths.
+// within reports whether path is root or below it; both paths are clean.
 func within(path, root string) bool {
 	if path == root {
 		return true
 	}
 	if root == "/" {
-		return true
+		return filepath.IsAbs(path)
 	}
 	return strings.HasPrefix(path, root+string(filepath.Separator))
 }
@@ -1451,23 +1459,35 @@ func (w Workspace) ResolveContext(ctx context.Context, path string) (Resolved, e
 	if err := ctx.Err(); err != nil {
 		return Resolved{}, err
 	}
-	if err := paths.ValidatePath(filepath.Clean(path)); err != nil {
-		return Resolved{}, err
-	}
-	if path == "" || !filepath.IsAbs(path) {
+	if !filepath.IsAbs(path) {
 		return Resolved{}, ErrForbidden
 	}
-	path = filepath.Clean(path)
-	real, err := paths.EvalSymlinksContext(ctx, path)
+	// Resolve a symlink before taking its parent. Cleaning first can
+	// authorize a different directory from the one the caller named.
+	lookup, err := paths.CleanParentPath(ctx, path)
+	if errors.Is(err, os.ErrNotExist) {
+		// A missing component before ".." has no verifiable parent.
+		return Resolved{}, ErrForbidden
+	}
 	if err != nil {
 		return Resolved{}, w.missing(ctx, path, err)
+	}
+	real, err := paths.EvalSymlinksContext(ctx, lookup)
+	if err != nil {
+		return Resolved{}, w.missing(ctx, lookup, err)
+	}
+	// Keep the public alias for ordinary sub/../file paths when safe.
+	if clean := filepath.Clean(path); clean != lookup {
+		if target, err := paths.EvalSymlinksContext(ctx, clean); err == nil && target == real {
+			lookup = clean
+		}
 	}
 	root, ok, err := w.matchingRoot(ctx, real)
 	if err != nil {
 		return Resolved{}, err
 	}
 	if ok {
-		return Resolved{Path: path, Real: real, Root: root}, nil
+		return Resolved{Path: lookup, Real: real, Root: root}, nil
 	}
 	return Resolved{}, ErrForbidden
 }

@@ -228,14 +228,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             MainActor.assumeIsolated { self?.rescueFrame() }
         }
         HostSessionCenter.shared.onHostsChanged = { [weak self] in self?.scheduleHostsPush() }
-        // The page asks the local router for a dev machine's editor origin; the
-        // router answers the page with public metadata and this connection with
-        // the HttpOnly cookie. Installing it here is the only way a cross-origin
-        // editor iframe can authenticate.
-        HostSessionCenter.shared.onEditor = { [weak self] credentials in self?.installEditorCookie(credentials) }
-        // Removing, re-registering or losing a host retires its E_host; drop
-        // the editor cookie it may have left in the shared store.
-        HostSessionCenter.shared.onEditorOriginRetired = { [weak self] _, origin in self?.deleteEditorCookie(origin) }
         // The page host first, then every other saved host that has a session.
         bind(session)
         for other in HostSessionCenter.shared.orderedSessions where other.hostID != session.hostID { bind(other) }
@@ -1730,59 +1722,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     // MARK: Native bridge
 
-    /// Install one editor credential and tell the page only after the store
-    /// accepted it: the iframe must not start before its first request would
-    /// authenticate. The page waits for `editorCookie` with the same hostID and
-    /// origin; a failure carries a message and no credential.
-    private func installEditorCookie(_ credentials: EditorCredentials) {
-        guard credentials.origin != "http://127.0.0.1:\(session.localPort)" else {
-            evaluate(EditorCookieScript.event(hostID: credentials.hostID, credentials: nil, ok: false,
-                                              message: "编辑器来源不能是本地页面"))
-            return
-        }
-        let install = EditorCookieInstall(cookie: credentials.cookie)
-        var properties: [HTTPCookiePropertyKey: Any] = [
-            .domain: install.domain,
-            .path: install.path,
-            .name: install.name,
-            .value: install.value,
-            .expires: install.expires,
-        ]
-        if install.httpOnly { properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
-        #if os(macOS)
-        switch install.sameSite {
-        case .strict: properties[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
-        case .lax: properties[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
-        case .none: break
-        }
-        #endif
-        // `install.secure` is false, so no `.secure` key is ever set.
-        guard let cookie = HTTPCookie(properties: properties) else {
-            evaluate(EditorCookieScript.event(hostID: credentials.hostID, credentials: nil, ok: false,
-                                              message: "无法生成远程编辑器 Cookie"))
-            return
-        }
-        webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) { [weak self] in
-            DispatchQueue.main.async {
-                self?.evaluate(EditorCookieScript.event(hostID: credentials.hostID, credentials: credentials, ok: true))
-            }
-        }
-    }
-
-    /// Deletes the editor credential for one retired E_host. Cookies are not
-    /// port-scoped, so the name (which contains the port) is the identity; the
-    /// server has already invalidated the value by closing the listener.
-    private func deleteEditorCookie(_ origin: String) {
-        guard let port = URL(string: origin)?.port else { return }
-        let name = "loom_editor_\(port)"
-        let store = webView.configuration.websiteDataStore.httpCookieStore
-        store.getAllCookies { cookies in
-            for cookie in cookies where cookie.name == name && cookie.domain == "127.0.0.1" {
-                store.delete(cookie, completionHandler: nil)
-            }
-        }
-    }
-
     /// The optional sound group in notifySettings/notifySettingsQuery. New pages
     /// send all four fields together; an old page sends none and must not reset
     /// choices already stored by the shell. Malformed groups are rejected.
@@ -2013,11 +1952,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                         if let routed { reportSystemOpenRefusal(reason, hostID: routed.hostID, url: url) }
                     }
                 } else if raw == "~" || raw.hasPrefix("~/") || raw.hasPrefix("/") {
-                    // D39: local mode has no embedded editor; file links use
-                    // the Mac's default application. Only absolute/~ paths are
-                    // handed to NSWorkspace, never custom URL schemes. A path of a
-                    // dev machine is not a path on this Mac, so only the local
-                    // host's workspaces may ask.
+                    // Explicit external opens use the Mac's default app.
+                    // Only local workspaces can supply a path on this Mac.
                     guard routed?.isLocal == true else { return }
                     let expanded = (raw as NSString).expandingTildeInPath
                     if expanded.hasPrefix("/") { NSWorkspace.shared.open(URL(fileURLWithPath: expanded)) }
@@ -2248,51 +2184,22 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     private static func frameOrigin(_ frame: WKFrameInfo) -> String? {
         let origin = frame.securityOrigin
-        return EditorOrigins.origin(protocol: origin.protocol, host: origin.host, port: origin.port)
+        return WorkspaceOrigin.origin(protocol: origin.protocol, host: origin.host, port: origin.port)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let url = action.request.url else { return .cancel }
         let pageOrigin = "http://127.0.0.1:\(session.localPort)"
-        let local = EditorOrigins.canonical(pageOrigin)
-        let registered = HostSessionCenter.shared.editorFrameOrigins()
+        let local = WorkspaceOrigin.canonical(pageOrigin)
         let targetIsMain = action.targetFrame?.isMainFrame ?? true
-        // Derive origins from WKFrameInfo.securityOrigin without falling back to
-        // request.url, so about:blank children of E_host retain E_host and
-        // sandboxed / blob: frames remain opaque (nil).
-        let current = action.targetFrame.flatMap(Self.frameOrigin)
         let source = Self.frameOrigin(action.sourceFrame)
-        let sourceEditor = source.flatMap { registered.contains($0) ? $0 : nil }
-        let currentEditor = current.flatMap { registered.contains($0) ? $0 : nil }
-
         if url.scheme?.lowercased() == "about" {
-            return EditorOrigins.allowsAboutFrame(
-                url: url,
-                targetIsMainFrame: targetIsMain,
-                sourceIsMainFrame: action.sourceFrame.isMainFrame,
-                sourceOrigin: source,
-                sourceEditor: sourceEditor,
-                currentOrigin: current,
-                pageOrigin: pageOrigin
+            return WorkspaceOrigin.allowsAboutFrame(
+                url: url, targetIsMainFrame: targetIsMain, sourceIsMainFrame: action.sourceFrame.isMainFrame,
+                sourceOrigin: source, pageOrigin: pageOrigin
             ) ? .allow : .cancel
         }
-        // A dev-machine editor frame stays inside its own E_host and never
-        // navigates this page. This also keeps it from reaching the local UI.
-        if let sourceEditor {
-            guard !targetIsMain, current == nil || current == sourceEditor,
-                  let destination = EditorOrigins.origin(of: url), destination == sourceEditor else {
-                return .cancel
-            }
-            return .allow
-        }
-        // A frame already showing E_x may only stay on E_x (about: handled above).
-        if let currentEditor {
-            guard let destination = EditorOrigins.origin(of: url), destination == currentEditor else { return .cancel }
-            return .allow
-        }
-        // The local UI origin is for the main page and its own same-origin
-        // frames only. An editor frame was handled above; any other foreign or
-        // opaque frame cannot steer the page or a sibling into the local daemon.
+        // Only the main page and its same-origin frames may reach the local UI.
         if url.scheme == "http", url.host == "127.0.0.1", url.port == session.localPort {
             guard let local else { return .cancel }
             if targetIsMain && !NativeApprovalDocument.allowsNavigation(action.request, port: session.localPort, token: session.token) {
@@ -2311,13 +2218,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             }
             return sameLocal ? .allow : .cancel
         }
-        // A first `src` set by the main page may fill a fresh subframe with a
-        // registered E_host. A subframe may not create or redirect another one
-        // into a different host.
-        if !targetIsMain,
-           EditorOrigins.acceptsFrame(isMainFrame: false, url: url, registered: registered, pageOrigin: pageOrigin) {
-            return (action.sourceFrame.isMainFrame && local != nil && source == local) ? .allow : .cancel
-        }
         // The page's own <a download href="blob:…"> (保存输出为文件, v1.41)
         // becomes a WKDownload with a save panel instead of being cancelled.
         if url.scheme == "blob", action.shouldPerformDownload,
@@ -2333,7 +2233,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
         if ["http", "https"].contains(url.scheme?.lowercased() ?? ""), action.navigationType == .linkActivated,
            action.sourceFrame.isMainFrame, let local, source == local,
-           !EditorOrigins.targetsLocalPort(url, port: session.localPort) {
+           !WorkspaceOrigin.targetsLocalPort(url, port: session.localPort) {
             openLink(url, action.modifierFlags)
         }
         return .cancel
@@ -2344,8 +2244,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     /// v1.8 links: Cmd/Ctrl+click → a Loom browser tab, Cmd+Option+click (or
     /// no modifier) → the Mac's browser; `loom.browser.swapLinkModifiers` swaps them.
-    private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags, host: UUID? = nil) {
-        let targetHost = host ?? focusedHost
+    private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags) {
+        let targetHost = focusedHost
         let swap = UserDefaults.standard.bool(forKey: "loom.browser.swapLinkModifiers")
         switch LinkRule.target(command: flags.contains(.command), control: flags.contains(.control), option: flags.contains(.option), swap: swap) {
         case .loom:
@@ -2353,11 +2253,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             // (this Mac's) would resolve its localhost here.
             browsers[targetHost]?.openUserTab(url)
         case .system, .none:
-            // Links in the target host's page (Agent output, diffs) or editor
-            // follow the same rule as openExternal; a loopback the tunnel cannot
-            // forward is refused instead of reaching this Mac (N1). With no
-            // session for the target host nothing is opened rather than treating
-            // it as this Mac.
+            // Forward remote loopback links through the active host's tunnel.
             guard let routed = bound[targetHost] else { return }
             switch BrowserEgress.systemOpen(url: url, remote: !routed.isLocal) {
             case .notRemoteLoopback:
@@ -2381,7 +2277,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// every host's browser forgets it. The new page re-sends its frames.
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         approvalDocument.didCommit(navigation: navigation, url: webView.url)
-        if let origin = webView.url.flatMap(EditorOrigins.origin(of:)) {
+        if let origin = webView.url.flatMap(WorkspaceOrigin.origin(of:)) {
             committedLocalOrigin = origin
         }
         retireApprovalClients()
@@ -2544,34 +2440,21 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard let url = action.request.url,
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-              !EditorOrigins.targetsLocalPort(url, port: session.localPort) else {
+              !WorkspaceOrigin.targetsLocalPort(url, port: session.localPort) else {
             return nil
         }
-        let pageOrigin = "http://127.0.0.1:\(session.localPort)"
-        let sourceOrigin = Self.frameOrigin(action.sourceFrame)
-        switch EditorOrigins.resolvePopupHost(
-            sourceIsMainFrame: action.sourceFrame.isMainFrame,
-            sourceOrigin: sourceOrigin,
-            pageOrigin: pageOrigin,
-            editorHostID: { HostSessionCenter.shared.editorHostID(forOrigin: $0) }
-        ) {
-        case .focusedHost:
-            openLink(url, action.modifierFlags)
-        case .editorHost(let targetHost):
-            openLink(url, action.modifierFlags, host: targetHost)
-        case .reject:
-            break
-        }
+        guard trustedWorkspaceFrame(action.sourceFrame) else { return nil }
+        openLink(url, action.modifierFlags)
         return nil
     }
 
     private func jsPanelMessage(_ message: String, initiatedByFrame frame: WKFrameInfo) -> String? {
-        EditorOrigins.resolvePanelMessage(
-            message,
-            sourceOrigin: Self.frameOrigin(frame),
-            pageOrigin: "http://127.0.0.1:\(session.localPort)",
-            editorHostName: { HostSessionCenter.shared.editorHostName(forOrigin: $0) }
-        )
+        trustedWorkspaceFrame(frame) ? message : nil
+    }
+
+    private func trustedWorkspaceFrame(_ frame: WKFrameInfo) -> Bool {
+        WorkspaceOrigin.trustedMainFrame(isMainFrame: frame.isMainFrame, sourceOrigin: Self.frameOrigin(frame),
+                                         pageOrigin: "http://127.0.0.1:\(session.localPort)")
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {

@@ -30,7 +30,7 @@ import (
 // AgentRepo is one repository of TouchedRepos.
 type AgentRepo struct {
 	Repo    string `json:"repo"`  // checkout top, resolved
-	Name    string `json:"name"`  // "pack/main", "style/exp", or the directory name
+	Name    string `json:"name"`  // "pack/main", "style/exp", or the full path on collision
 	Files   int    `json:"files"` // files of its Agent comparison there
 	Commits bool   `json:"commits,omitempty"`
 	Common  string `json:"-"`
@@ -48,15 +48,19 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 		return nil, invalid("读不到 Agent %s 的记录", run)
 	}
 	byRepo := map[string]*AgentRepo{}
+	nameCounts := map[string]int{}
+	// Reuse resolved roots only for labels, never for workspace checks.
+	nameRoots := make([]string, len(ws.Roots))
 	add := func(top string) *AgentRepo {
 		if r := byRepo[top]; r != nil {
 			return r
 		}
-		r := &AgentRepo{Repo: top, Name: repoName(ws, top)}
+		r := &AgentRepo{Repo: top, Name: repoName(ws, nameRoots, top)}
 		if _, common, ok := gitx.Dirs(top); ok {
 			r.Common = gitx.RealPath(common)
 		}
 		byRepo[top] = r
+		nameCounts[r.Name]++
 		return r
 	}
 	// Check each edit directory once. Only a Git-confirmed checkout root
@@ -96,9 +100,10 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 			// inside the workspace is not an empty candidate list.
 			var gitErr *gitx.Error
 			if errors.As(err, &gitErr) {
-				return nil, fmt.Errorf("%s：%w", repoName(ws, gitErr.Dir), err)
+				return nil, fmt.Errorf("%s：%w", repoName(ws, nameRoots, gitErr.Dir), err)
 			}
-			if err == nil {
+			// core.worktree can point at a different checkout inside ws.
+			if err == nil && withinRoot(r.Real, top) {
 				repo := add(top)
 				if top == hint {
 					checked[top] = repo
@@ -106,26 +111,26 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 			}
 		}
 	}
-	spans := runSpans(m, snap, true, time.Now())
-	if len(byRepo) == 0 && len(spans) == 0 {
-		return []AgentRepo{}, nil // no edits or busy time to match against any checkout
-	}
-	for _, top := range wsCheckouts(ws) {
-		if byRepo[top] != nil && byRepo[top].Commits {
-			continue
-		}
-		if committedIn(ctx, top, spans) {
+	if spans := runSpans(m, snap, true, time.Now()); len(spans) > 0 {
+		for _, top := range wsCheckouts(ws) {
+			if !committedIn(ctx, top, spans) {
+				continue
+			}
 			// A matching commit still needs Git's core.worktree and workspace
 			// checks unless an edit already supplied them.
 			if r := checked[top]; r != nil {
 				r.Commits = true
-			} else if resolved, err := repoInContext(ctx, ws, top); err == nil {
-				add(resolved).Commits = true
+			} else if resolved, err := repoInContext(ctx, ws, top); err == nil && resolved == top {
+				add(top).Commits = true
 			}
 		}
 	}
 	out := make([]AgentRepo, 0, len(byRepo))
 	for _, r := range byRepo {
+		// As with workspace roots, use the checkout path for colliding labels.
+		if nameCounts[r.Name] > 1 {
+			r.Name = r.Repo
+		}
 		out = append(out, *r)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Repo < out[j].Repo })
@@ -210,12 +215,12 @@ func committedIn(ctx context.Context, top string, spans []span) bool {
 	if !ok {
 		return false
 	}
-	read, err := readReflog(ctx, top, gitx.RealPath(gitDir))
+	read, err := readReflogSince(ctx, top, gitx.RealPath(gitDir), spans[0].from)
 	if err != nil {
 		return false
 	}
 	for _, e := range read.entries {
-		if covers(spans, e.at) {
+		if coversMerged(spans, e.at) {
 			return true
 		}
 	}
@@ -225,13 +230,12 @@ func committedIn(ctx context.Context, top string, spans []span) bool {
 // repoName is how the review names top: <repo>/main, <repo>/<worktree>
 // in the WorkspaceKit layout, else its path below the workspace root (its
 // directory name when it is the root).
-func repoName(ws workspace.Workspace, top string) string {
-	for _, root := range ws.Roots {
-		real := root.Path
-		if r, err := filepath.EvalSymlinks(root.Path); err == nil {
-			real = r
+func repoName(ws workspace.Workspace, roots []string, top string) string {
+	for i, root := range ws.Roots {
+		if roots[i] == "" {
+			roots[i] = resolvedPath(root.Path)
 		}
-		rel, err := filepath.Rel(real, top)
+		rel, err := filepath.Rel(roots[i], top)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
 			continue
 		}

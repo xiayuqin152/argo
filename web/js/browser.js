@@ -1984,6 +1984,13 @@ function onTabs(ev) {
   if (ev.host) host = ev.host;
   snapshots.set(workspace, { ...ev, tabs: next, groups, host });
   for (const t of next) known.add(t.id);
+  // A newly opened tab can be announced before it enters the directory.
+  // Replay just the latest pending activity for this session, once.
+  for (const a of activity.values()) {
+    if (!a.awaitingTab || !nextIds.has(a.tab)) continue;
+    a.awaitingTab = false;
+    if (M.isActive(a)) applyActivity(a);
+  }
   let moved = false;
   for (const p of bpanes.values()) {
     if (p.ws !== workspace) continue;
@@ -2526,6 +2533,12 @@ function onActivity(m) {
   noteBrowserControl(m);
   activity.set(a.run || a.session || a.terminal, a);
   armExpiry();
+  a.awaitingTab = !!a.tab && a.op !== 'close' && !tabById(a.tab);
+  if (!a.awaitingTab) applyActivity(a);
+  renderAll();
+  badges();
+}
+function applyActivity(a) {
   const now = Date.now();
   for (const p of bpanes.values()) {
     const match = a.group
@@ -2554,8 +2567,6 @@ function onActivity(m) {
   }
   if (app.settings.browserAutoOpen && !activityDismissed(a)) autoOpen(a);
   if (a.claim && openedClaims.delete(a.claim)) showClaimed(a);
-  renderAll();
-  badges();
 }
 // The tab the shell opened for a link this window sent `loomd ui url` for
 // (claim): it is in its caller's own group, shown by that group's pane (made
@@ -2941,7 +2952,7 @@ const findStep = (dir) => () => {
   return t ? stepTerminalSearch(t, dir) : false;
 };
 register('browserFindNext', { title: '查找下一个', icon: 'search', category: '浏览器', key: 'Mod+G', enabled: () => (inShell() && !!findingPane()) || !!findingTerminal(), run: findStep(1) });
-register('browserFindPrevious', { title: '查找上一个', icon: 'search', category: '浏览器', key: 'Mod+Shift+G', enabled: () => (inShell() && !!findingPane()) || !!findingTerminal(), run: findStep(-1) });
+register('browserFindPrevious', { title: '查找上一个', icon: 'search', category: '浏览器', enabled: () => (inShell() && !!findingPane()) || !!findingTerminal(), run: findStep(-1) });
 register('browserFocusAddress', { title: '聚焦地址栏', icon: 'link', category: '浏览器', key: 'Mod+L', enabled: shortcutEnabled, run: () => !!shortcutBrowser()?.focusAddress() });
 // F8: ⌘R always reloads. The toolbar button keeps its refresh/stop toggle.
 register('browserReload', { title: '刷新网页', icon: 'refresh', category: '浏览器', key: 'Mod+R', enabled: shortcutEnabled, run: () => { const p = shortcutBrowser(); if (!p) return false; p.nav('reload'); return true; } });
@@ -3169,7 +3180,7 @@ export function initBrowser() {
   // Esc in Argo's own UI also ends a pick (the page overlay handles its own).
   document.addEventListener('keydown', (e) => { if (picking && e.key === 'Escape' && !isImeOwned(e)) nativeBrowser('pick', { tab: picking, on: false }); }, true);
   document.addEventListener('visibilitychange', scheduleFrames);
-  for (const ev of ['context', 'code-visibility', 'terminals-changed']) bus.on(ev, scheduleFrames);
+  for (const ev of ['context', 'terminals-changed']) bus.on(ev, scheduleFrames);
   bus.on('pane-zoom', () => {
     const canCheckVisible = typeof visiblePane === 'function';
     for (const p of bpanes.values()) {

@@ -50,8 +50,7 @@ require_fresh_install() {
 usage() {
     printf '%s\n' \
         '用法  sh argo-install.sh [--binary PATH] [--proxy URL] [--transport direct|tailcat]' \
-        '                       [--host ADDR] [--rg-tarball PATH] [--vscode-tarball PATH]' \
-        '                       [--confirm-terminals CODE]' \
+        '                       [--host ADDR] [--rg-tarball PATH] [--confirm-terminals CODE]' \
         '仅用于 Linux 首次安装，启用自启动并生成配对码。已安装的主机请使用 argo update。' \
         '--binary 指定同一版本的离线程序。--proxy 用于下载并保存为服务代理。'
 }
@@ -69,7 +68,7 @@ while [ "$remaining" -gt 0 ]; do
     case "$name" in --*) name=${name#-} ;; esac
     case "$name" in
         -h|-help) usage; exit 0 ;;
-        -binary|-proxy|-transport|-host|-rg-tarball|-vscode-tarball|-confirm-terminals) ;;
+        -binary|-proxy|-transport|-host|-rg-tarball|-confirm-terminals) ;;
         *) usage >&2; exit 2 ;;
     esac
     case "$arg" in

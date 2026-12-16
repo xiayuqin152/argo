@@ -11,7 +11,7 @@ export const rowEnded = (row) => ENDED.includes(row?.state);
 export const boardSettled = (rows) => (rows || []).every(rowEnded);
 
 // A row's changes can be opened when its family has a worktree whose
-// numbers could be read: the comparison is base → branch in VS Code.
+// numbers could be read: the comparison is base → branch.
 export const reviewable = (row) => !!row?.worktree && !row.statsError;
 
 // The changes cell: committed and uncommitted together against base.

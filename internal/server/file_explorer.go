@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -17,20 +18,24 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"loom/internal/gitx"
+	"loom/internal/index"
 	"loom/internal/perfmode"
 	"loom/internal/workspace"
 )
 
 type explorerEntry struct {
-	Name string `json:"name"`
-	Path string `json:"path"`
-	Dir  bool   `json:"dir,omitempty"`
-	Size int64  `json:"size,omitempty"`
-	Line int    `json:"line,omitempty"`
-	Text string `json:"text,omitempty"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Dir       bool   `json:"dir,omitempty"`
+	Size      int64  `json:"size,omitempty"`
+	Line      int    `json:"line,omitempty"`
+	Column    int    `json:"column,omitempty"`    // 1-based UTF-16 column in the source line
+	MatchFrom int    `json:"matchFrom,omitempty"` // 0-based UTF-16 offset in the bounded snippet
+	Text      string `json:"text,omitempty"`
 }
 
 type explorerResult struct {
@@ -41,7 +46,7 @@ type explorerResult struct {
 // The explorer reads only the requested workspace, including hidden project
 // files. Opening an entry still goes through the shared download authorization.
 func (s *Server) fileTree(w http.ResponseWriter, r *http.Request) {
-	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
+	ws, err := s.sessionWorkspaceReadOnly(r.URL.Query().Get("ws"))
 	if err != nil {
 		fail(w, err)
 		return
@@ -99,7 +104,7 @@ func lessFoldStrings(a, b string) bool {
 	for i := 0; i < n; i++ {
 		ca, cb := a[i], b[i]
 		if ca >= utf8.RuneSelf || cb >= utf8.RuneSelf {
-			return strings.ToLower(a[i:]) < strings.ToLower(b[i:])
+			return lessFoldRunes(a[i:], b[i:])
 		}
 		if ca >= 'A' && ca <= 'Z' {
 			ca |= 0x20
@@ -114,16 +119,37 @@ func lessFoldStrings(a, b string) bool {
 	return len(a) < len(b)
 }
 
-// Bounded literal search works without a code index or VS Code. It never
+// Compare lowercase runes without allocating two suffixes per comparison.
+// Equal lowercase runes can have different original widths (e.g. K and K).
+func lessFoldRunes(a, b string) bool {
+	for len(a) > 0 && len(b) > 0 {
+		ra, na := utf8.DecodeRuneInString(a)
+		rb, nb := utf8.DecodeRuneInString(b)
+		if x, y := unicode.ToLower(ra), unicode.ToLower(rb); x != y {
+			return x < y
+		}
+		a, b = a[na:], b[nb:]
+	}
+	return len(a) < len(b)
+}
+
+// Bounded literal search works without a code index. It never
 // follows directory symlinks and opens text through download's no-follow path.
-// mode=quick returns the bounded file list Quick Open ranks in the page: same
-// walk and ignore rules, no query and no file contents.
+// References return one location per whole, case-sensitive identifier,
+// including declarations and comments. They do not resolve declarations.
+// mode=quick returns paths for the page to rank, using each checkout's Git
+// listing when available. It needs no query and reads no file contents.
 func (s *Server) fileSearch(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+	// A malformed path must not silently default to the first root.
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		fail(w, invalid("查询参数无效"))
+		return
+	}
 	query := strings.TrimSpace(q.Get("q"))
 	mode := q.Get("mode")
-	if mode != "name" && mode != "content" && mode != "quick" {
-		fail(w, invalid("mode 必须是 name、content 或 quick"))
+	if mode != "name" && mode != "content" && mode != "references" && mode != "quick" {
+		fail(w, invalid("mode 必须是 name、content、references 或 quick"))
 		return
 	}
 	if mode != "quick" && (query == "" || utf8.RuneCountInString(query) > 256) {
@@ -134,7 +160,14 @@ func (s *Server) fileSearch(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("内容搜索至少需要 2 个字符"))
 		return
 	}
-	ws, err := s.workspaceOf(q.Get("ws"))
+	if mode == "references" {
+		first, size := utf8.DecodeRuneInString(query)
+		if !index.IsIdentifierStart(first) || strings.TrimLeftFunc(query[size:], index.IsIdentifierPart) != "" {
+			fail(w, invalid("引用搜索需要一个完整标识符"))
+			return
+		}
+	}
+	ws, err := s.sessionWorkspaceReadOnly(q.Get("ws"))
 	if err != nil {
 		fail(w, err)
 		return
@@ -182,7 +215,8 @@ func explorerPath(ws workspace.Workspace, path string) (workspace.Resolved, erro
 		if len(ws.Roots) == 0 {
 			return workspace.Resolved{}, invalid("工作区没有根目录")
 		}
-		path = filepath.Join(ws.Roots[0].Path, path)
+		// Join would collapse a symlink followed by ".." before Resolve.
+		path = ws.Roots[0].Path + string(filepath.Separator) + path
 	}
 	return ws.Resolve(path)
 }
@@ -194,6 +228,8 @@ const (
 	searchMaxHits     = 200
 	searchMaxFileHits = 5
 	searchDirBatch    = 256
+	searchBeforeRunes = 120
+	searchWindowRunes = 300
 
 	// Quick Open lists at most this many files. The page ranks them locally,
 	// so the walk only has to be fast and bounded; a bigger tree is reported
@@ -225,9 +261,9 @@ type quickListCache struct {
 }
 
 type quickListEntry struct {
-	items     []explorerEntry
-	truncated bool
-	at        time.Time
+	result  explorerResult
+	started time.Time
+	at      time.Time // TTL starts when the list is ready
 }
 
 func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, refresh bool) (explorerResult, error) {
@@ -236,12 +272,12 @@ func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root
 		s.quickFiles.mu.Lock()
 		if e, ok := s.quickFiles.entries[key]; ok && time.Since(e.at) < effectiveQuickCacheTTL() {
 			// Cached items are immutable; callers only JSON-serialize them.
-			out := explorerResult{Items: e.items, Truncated: e.truncated}
 			s.quickFiles.mu.Unlock()
-			return out, nil
+			return e.result, nil
 		}
 		s.quickFiles.mu.Unlock()
 	}
+	started := time.Now()
 	out, err := searchWorkspaceFilesMode(ctx, ws, root, "", "quick")
 	if err != nil {
 		return explorerResult{Items: []explorerEntry{}}, err
@@ -251,23 +287,32 @@ func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root
 	if ctx.Err() != nil {
 		return out, nil
 	}
-	s.quickFiles.mu.Lock()
-	if s.quickFiles.entries == nil {
-		s.quickFiles.entries = map[string]quickListEntry{}
+	return s.quickFiles.store(key, started, out), nil
+}
+
+func (c *quickListCache) store(key string, started time.Time, out explorerResult) explorerResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]quickListEntry{}
 	}
-	if _, exists := s.quickFiles.entries[key]; !exists && len(s.quickFiles.entries) >= effectiveQuickCacheRoots() {
+	if e, exists := c.entries[key]; exists {
+		// A slow walk can finish after a later refresh of the same root.
+		if e.started.After(started) {
+			return e.result
+		}
+	} else if len(c.entries) >= effectiveQuickCacheRoots() {
 		var oldestKey string
 		var oldest time.Time
-		for k, e := range s.quickFiles.entries {
+		for k, e := range c.entries {
 			if oldestKey == "" || e.at.Before(oldest) {
 				oldestKey, oldest = k, e.at
 			}
 		}
-		delete(s.quickFiles.entries, oldestKey)
+		delete(c.entries, oldestKey)
 	}
-	s.quickFiles.entries[key] = quickListEntry{items: out.Items, truncated: out.Truncated, at: time.Now()}
-	s.quickFiles.mu.Unlock()
-	return out, nil
+	c.entries[key] = quickListEntry{result: out, started: started, at: time.Now()}
+	return out
 }
 
 // budgetReader charges every byte actually read from a file to the shared
@@ -357,63 +402,73 @@ func isASCIIBytes(b []byte) bool {
 	return true
 }
 
-// extractSearchSnippet slices up to 300 runes of text starting up to 120 runes
-// before the byte offset `at` inside `folded` (`strings.ToLower(text)`), without
-// converting a multi-megabyte line to `[]rune` or panicking when case-folding
-// changes UTF-8 byte or rune lengths (e.g. U+0130 `İ` -> `i̇`).
-func extractSearchSnippet(text string, at int) string {
-	const (
-		beforeRunes = 120
-		windowRunes = 300
-	)
-	var ring [beforeRunes]int // byte start offsets in text of recent runes
-	seen := 0
-	foldedOff := 0
-	matchByte := len(text)
-	for bytePos, r := range text {
-		if foldedOff >= at {
-			matchByte = bytePos
+// appendReferences reports whether another match was omitted at the limit.
+func (st *searchState) appendReferences(line []byte, hit explorerEntry, limit int) bool {
+	needle := st.needleBytes
+	prev := 0
+	hit.Column = 1
+	for off := 0; off < len(line); {
+		i := bytes.Index(line[off:], needle)
+		if i < 0 {
 			break
 		}
-		ring[seen%beforeRunes] = bytePos
-		seen++
-		if r < 0x80 {
-			foldedOff++
-		} else if r == 'İ' {
-			// Latin capital I with dot above expands to two runes under strings.ToLower.
-			foldedOff += len(strings.ToLower(string(r)))
-		} else {
-			lr := unicode.ToLower(r)
-			if w := utf8.RuneLen(lr); w > 0 {
-				foldedOff += w
-			} else {
-				foldedOff += len(strings.ToLower(string(r)))
-			}
+		at := off + i
+		end := at + len(needle)
+		// Skip the rest of a partial match's identifier before searching again.
+		off = len(line) - len(bytes.TrimLeftFunc(line[end:], index.IsIdentifierPart))
+		left, _ := utf8.DecodeLastRune(line[:at])
+		if off != end || index.IsIdentifierPart(left) {
+			continue
 		}
-	}
-	startByte := matchByte
-	if seen > 0 {
-		if seen <= beforeRunes {
-			startByte = ring[0]
-		} else {
-			startByte = ring[seen%beforeRunes]
+		if len(st.out.Items) >= limit {
+			return true
 		}
+		hit.Column += utf16Index(string(line[prev:at]), at-prev)
+		prev = at
+		hit.Text, hit.MatchFrom = searchSnippet(line, at, needle)
+		st.out.Items = append(st.out.Items, hit)
 	}
-	endByte := startByte
-	for count := 0; count < windowRunes && endByte < len(text); count++ {
-		_, width := utf8.DecodeRuneInString(text[endByte:])
-		if width <= 0 {
-			break
+	return false
+}
+
+// Map a byte offset in strings.ToLower(text) to the source byte offset and
+// 1-based UTF-16 column in one pass over the original prefix.
+func unfoldedSearchPosition(text string, at int) (int, int) {
+	column := 1
+	for pos, r := range text {
+		if at <= 0 {
+			return pos, column
 		}
-		endByte += width
+		at -= utf8.RuneLen(unicode.ToLower(r))
+		column += utf16.RuneLen(r)
 	}
-	return text[startByte:endByte]
+	return len(text), column
+}
+
+// Keep the whole match in the preview and return its UTF-16 offset within it.
+func searchSnippet(line []byte, at int, needle []byte) (string, int) {
+	before := min(searchBeforeRunes, searchWindowRunes-utf8.RuneCount(needle))
+	start := at
+	for i := 0; i < before && start > 0; i++ {
+		_, size := utf8.DecodeLastRune(line[:start])
+		start -= size
+	}
+	end := start
+	for i := 0; i < searchWindowRunes && end < len(line); i++ {
+		_, size := utf8.DecodeRune(line[end:])
+		end += size
+	}
+	text := string(line[start:end])
+	return text, utf16Index(text, at-start)
 }
 
 // stop reports whether the search must end at the next checkpoint.
 func (st *searchState) stop() bool {
+	// At exactly the reference cap, look for one more match unless the
+	// result is already known to be incomplete.
 	return st.ctx.Err() != nil || st.visited >= st.maxVisited ||
-		st.bytesRead >= searchMaxBytes || len(st.out.Items) >= st.maxItems
+		st.bytesRead >= searchMaxBytes ||
+		len(st.out.Items) >= st.maxItems && (st.mode != "references" || st.out.Truncated)
 }
 
 func searchWorkspaceFiles(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, query, mode string) (explorerResult, error) {
@@ -432,22 +487,16 @@ func searchWorkspaceFilesMode(ctx context.Context, ws workspace.Workspace, root 
 }
 
 func searchWorkspaceFilesCapped(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, query, mode string, maxItems, maxVisited int) (explorerResult, error) {
-	if mode == "quick" {
-		if out, ok := quickGitFiles(ctx, root, maxItems); ok {
-			sort.Slice(out.Items, func(i, j int) bool {
-				return out.Items[i].Path < out.Items[j].Path
-			})
-			return out, nil
-		}
+	if mode != "references" {
+		query = strings.ToLower(query)
 	}
-	foldedQuery := strings.ToLower(query)
 	st := searchState{
 		ctx:         ctx,
 		ws:          ws,
 		root:        root,
-		needle:      foldedQuery,
-		needleBytes: []byte(foldedQuery),
-		asciiNeedle: isASCIIString(foldedQuery),
+		needle:      query,
+		needleBytes: []byte(query),
+		asciiNeedle: isASCIIString(query),
 		mode:        mode,
 		maxItems:    maxItems,
 		maxVisited:  maxVisited,
@@ -458,14 +507,17 @@ func searchWorkspaceFilesCapped(ctx context.Context, ws workspace.Workspace, roo
 		return st.out, err
 	}
 	// Directory enumeration is batched and follows readdir order, so the hits
-	// arrive unordered. Sort by path (then line within a file) to keep the
+	// arrive unordered. Sort by path and source position to keep the
 	// panel stable; the cap itself is applied during the walk.
 	sort.Slice(st.out.Items, func(i, j int) bool {
 		a, b := st.out.Items[i], st.out.Items[j]
 		if a.Path != b.Path {
 			return a.Path < b.Path
 		}
-		return a.Line < b.Line
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		return a.Column < b.Column
 	})
 	return st.out, nil
 }
@@ -487,11 +539,23 @@ func cleanGitChildEnv() []string {
 
 // quickGitFiles enumerates non-ignored regular files in a git work tree via
 // `git ls-files -s -t -z --cached --others --exclude-standard` so Quick Open
-// never walks gitignored build/venv/target trees. Returns ok=false outside a
+// never walks gitignored build/venv/target trees. Returns false outside a
 // git work tree or if git fails, letting the caller fall back to walkDir.
-func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (explorerResult, bool) {
-	if !maybeInGitWorkTree(root.Real) {
-		return explorerResult{}, false
+func (st *searchState) quickGitFiles(relDir string, pending *[]string) bool {
+	ctx, root := st.ctx, st.root
+	if relDir == "" {
+		if !maybeInGitWorkTree(root.Real) {
+			return false
+		}
+	} else {
+		// Only the requested root can start inside an enclosing repository.
+		// Probe descendants at their own .git markers.
+		root.Real = filepath.Join(root.Real, relDir)
+		marker, err := os.Lstat(filepath.Join(root.Real, ".git"))
+		if err != nil || !marker.IsDir() && !marker.Mode().IsRegular() {
+			return false
+		}
+		root.Path = filepath.Join(root.Path, relDir)
 	}
 	gitEnv := cleanGitChildEnv()
 	topCmd := exec.CommandContext(ctx, "git", "rev-parse", "--show-toplevel")
@@ -499,12 +563,12 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 	topCmd.Env = gitEnv
 	topOut, err := topCmd.Output()
 	if err != nil {
-		return explorerResult{}, false
+		return false
 	}
 	// Only the record terminator belongs to Git. Spaces belong to the path.
 	rawTop := strings.TrimSuffix(string(topOut), "\n")
 	if rawTop == "" {
-		return explorerResult{}, false
+		return false
 	}
 	realTop, err := filepath.EvalSymlinks(rawTop)
 	if err != nil {
@@ -516,7 +580,7 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 	}
 	relRoot, err := filepath.Rel(realTop, realRoot)
 	if err != nil || filepath.IsAbs(relRoot) || relRoot == ".." || strings.HasPrefix(relRoot, ".."+string(filepath.Separator)) {
-		return explorerResult{}, false
+		return false
 	}
 	if relRoot != "." {
 		// If an enclosing repo (such as $HOME/.git) ignores this workspace root,
@@ -525,7 +589,7 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 		ignCmd.Dir = root.Real
 		ignCmd.Env = gitEnv
 		if ignCmd.Run() == nil {
-			return explorerResult{}, false
+			return false
 		}
 	}
 
@@ -539,17 +603,24 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 	cmd.WaitDelay = 500 * time.Millisecond
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return explorerResult{}, false
+		return false
 	}
 	if err := cmd.Start(); err != nil {
-		return explorerResult{}, false
+		return false
 	}
 	br := bufio.NewReaderSize(stdout, 32*1024)
-	out := explorerResult{Items: []explorerEntry{}}
+	// Publish the appended slices only on success, so a failed Git command
+	// can fall back to the walk without duplicating partial results.
+	items, dirs := st.out.Items, *pending
+	truncated := false
 	seen := map[string]struct{}{}
 	var scratch []byte
 	var readErr error
 	for {
+		if st.visited >= st.maxVisited || ctx.Err() != nil {
+			truncated = true
+			break
+		}
 		rec, rerr := readNulRecord(br, &scratch)
 		if rerr != nil {
 			if !errors.Is(rerr, io.EOF) {
@@ -557,6 +628,7 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 			}
 			break
 		}
+		st.visited++
 		if len(rec) <= 2 || rec[1] != ' ' {
 			continue
 		}
@@ -576,10 +648,18 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 			}
 			file = p
 		}
-		rel := string(file)
+		rel, directory := strings.CutSuffix(string(file), "/")
 		// Localize validates the slash path and guarantees a local Join operand.
 		local, err := filepath.Localize(rel)
 		if err != nil || local == "." {
+			continue
+		}
+		// Git lists an untracked nested checkout as "? dir/" without its
+		// files. Visit it under its own ignore rules. Gitlinks stay excluded.
+		if directory {
+			if tag == '?' && validAncestorDir(rel) {
+				dirs = append(dirs, filepath.Join(relDir, local))
+			}
 			continue
 		}
 		if _, dup := seen[rel]; dup {
@@ -597,28 +677,24 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 			fullPath = filepath.Join(root.Path, local)
 		}
 		seen[rel] = struct{}{}
-		if len(out.Items) >= maxItems {
-			out.Truncated = true
-			cancel()
+		if len(items) >= st.maxItems {
+			truncated = true
 			break
 		}
-		out.Items = append(out.Items, explorerEntry{Name: filepath.Base(fullPath), Path: fullPath})
+		items = append(items, explorerEntry{Name: filepath.Base(fullPath), Path: fullPath})
 	}
-	if out.Truncated {
+	if truncated {
+		cancel()
 		_ = stdout.Close()
 	}
 	waitErr := cmd.Wait()
-	if ctx.Err() != nil {
-		out.Truncated = true
-		return out, true
+	if truncated || ctx.Err() != nil {
+		st.out.Truncated = true
+	} else if readErr != nil || waitErr != nil {
+		return false
 	}
-	if out.Truncated {
-		return out, true
-	}
-	if readErr != nil || waitErr != nil {
-		return explorerResult{}, false
-	}
-	return out, true
+	st.out.Items, *pending = items, dirs
+	return true
 }
 
 // walk enumerates directories depth-first in bounded batches. filepath.WalkDir
@@ -634,6 +710,9 @@ func (st *searchState) walk() error {
 		}
 		relDir := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
+		if st.mode == "quick" && st.quickGitFiles(relDir, &pending) {
+			continue
+		}
 		if err := st.walkDir(relDir, &pending); err != nil {
 			return err
 		}
@@ -669,9 +748,12 @@ func (st *searchState) walkDir(relDir string, pending *[]string) error {
 				return nil
 			}
 			st.visited++
+			if d.Name() == ".git" { // directory or worktree pointer file
+				continue
+			}
 			if d.IsDir() {
 				switch d.Name() {
-				case ".git", "node_modules", ".build", ".cache",
+				case "node_modules", ".build", ".cache",
 					"target", "dist", "build", "vendor", ".venv", "venv", "__pycache__":
 					continue
 				}
@@ -763,6 +845,12 @@ func (st *searchState) searchFile(relDir, dir string, d fs.DirEntry) {
 		return
 	}
 	scan := bufio.NewScanner(reader)
+	if st.mode == "references" && info.Size() > limit {
+		// A budget cutoff is not a token boundary. Keep complete lines only.
+		scan.Split(func(data []byte, _ bool) (int, []byte, error) {
+			return bufio.ScanLines(data, false)
+		})
+	}
 	// One byte beyond the per-file limit leaves the scanner room to observe
 	// EOF for a final line that fills the file exactly; at 2 MiB it otherwise
 	// reports "token too long" and drops the match.
@@ -770,15 +858,23 @@ func (st *searchState) searchFile(relDir, dir string, d fs.DirEntry) {
 		st.scanBuf = make([]byte, 64<<10)
 	}
 	scan.Buffer(st.scanBuf, searchMaxFileSize+1)
-	line := 0
-	hits := 0
+	hit := explorerEntry{Name: d.Name(), Path: path}
+	hitLimit := min(st.maxItems, len(st.out.Items)+searchMaxFileHits)
 	for scan.Scan() {
 		if st.ctx.Err() != nil {
 			st.out.Truncated = true
 			return
 		}
-		line++
+		hit.Line++
 		raw := scan.Bytes()
+		if st.mode == "references" {
+			if st.appendReferences(raw, hit, hitLimit) {
+				st.out.Truncated = true
+				return
+			}
+			continue
+		}
+		var at int
 		if isASCIIBytes(raw) {
 			if !st.asciiNeedle {
 				continue
@@ -795,24 +891,23 @@ func (st *searchState) searchFile(relDir, dir string, d fs.DirEntry) {
 					st.lowerScratch[i] = c
 				}
 			}
-			at := bytes.Index(st.lowerScratch, st.needleBytes)
+			at = bytes.Index(st.lowerScratch, st.needleBytes)
 			if at < 0 {
 				continue
 			}
-			start := max(0, at-120)
-			end := min(len(raw), start+300)
-			st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: path, Line: line, Text: string(raw[start:end])})
+			hit.Column = at + 1
 		} else {
 			text := string(raw)
 			folded := strings.ToLower(text)
-			at := strings.Index(folded, st.needle)
+			at = strings.Index(folded, st.needle)
 			if at < 0 {
 				continue
 			}
-			st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: path, Line: line, Text: extractSearchSnippet(text, at)})
+			at, hit.Column = unfoldedSearchPosition(text, at)
 		}
-		hits++
-		if len(st.out.Items) >= searchMaxHits || hits >= searchMaxFileHits {
+		hit.Text, hit.MatchFrom = searchSnippet(raw, at, st.needleBytes)
+		st.out.Items = append(st.out.Items, hit)
+		if len(st.out.Items) >= hitLimit {
 			st.out.Truncated = true
 			break
 		}

@@ -99,7 +99,7 @@ export function openQuickOpen() {
   let ctl = null, closed = false;
 
   const input = h('input', { type: 'text', role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'qo-list',
-    'aria-autocomplete': 'list', 'aria-label': '快速打开文件', spellcheck: 'false', placeholder: '输入文件名或路径，可加 :行号' });
+    'aria-autocomplete': 'list', 'aria-label': '快速打开文件', spellcheck: 'false', placeholder: '输入文件名或路径，可加 :行号:列号' });
   const list = h('ul.qo-list', { id: 'qo-list', role: 'listbox', 'aria-label': '文件' });
   const foot = h('div.qo-foot', { role: 'status' });
   const body = h('div.qo', h('div.qo-search', icon('search'), input), list, foot);
@@ -156,7 +156,7 @@ export function openQuickOpen() {
     }
     const more = res.total > res.items.length ? ` · 显示前 ${res.items.length} 个，继续输入缩小范围` : '';
     const trunc = roots.some((r) => cache.get(cacheKey(host, ws, r))?.truncated) ? ' · 文件太多，只列出了前 2 万个' : '';
-    const line = res.line ? ` · ↵ 在第 ${res.line} 行打开` : '';
+    const line = res.line ? ` · ↵ 在第 ${res.line} 行${res.column ? `第 ${res.column} 列` : ''}打开` : '';
     const err = errors.length ? ` · ${errors[0]}` : '';
     foot.replaceChildren(h('span.qo-count', `${res.total} 个文件${more}${trunc}${line}${err}`),
       h('span.qo-keys', '↑↓ 选择 · ↵ 打开 · Esc 关闭'));
@@ -215,8 +215,8 @@ export function openQuickOpen() {
   }
 
   function choose(it) {
-    const { line } = parseQuery(input.value);
-    const file = { ws, ctx, path: it.path, line, hostID: host, terminal: '' };
+    const { line, column } = parseQuery(input.value);
+    const file = { ws, ctx, path: it.path, line, column, hostID: host, terminal: '' };
     ctl?.close(null);
     openFileView(file);
   }

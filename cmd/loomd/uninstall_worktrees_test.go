@@ -227,7 +227,8 @@ func TestUninstallRescansCheckoutsAfterTheConfirmation(t *testing.T) {
 func TestUninstallRetriesAfterAPartialFailure(t *testing.T) {
 	home, data := privateHome(t)
 	_, dirty, _, _ := checkouts(t, home, data)
-	locked := filepath.Join(data, "vscode", "locked")
+	bin := filepath.Join(data, "bin")
+	locked := filepath.Join(bin, "locked")
 	writeFile(t, filepath.Join(locked, "f"), "x", 0600)
 	if err := os.Chmod(locked, 0500); err != nil {
 		t.Fatal(err)
@@ -247,8 +248,8 @@ func TestUninstallRetriesAfterAPartialFailure(t *testing.T) {
 	if err := uninstallCommand(nil, strings.NewReader("yes\n"), &out); err != nil {
 		t.Fatalf("rerun: %v\n%s", err, out.String())
 	}
-	if _, err := os.Stat(filepath.Join(data, "vscode")); !os.IsNotExist(err) {
-		t.Fatalf("rerun left vscode: %v", err)
+	if _, err := os.Stat(bin); !os.IsNotExist(err) {
+		t.Fatalf("rerun left %s: %v", bin, err)
 	}
 	if _, err := os.Stat(filepath.Join(dirty, "new.go")); err != nil {
 		t.Fatalf("worktree lost on rerun: %v", err)
@@ -280,21 +281,20 @@ func TestUninstallRemovesOnlyTheLinkOfASymlinkedDataDirectory(t *testing.T) {
 	}
 }
 
-// BG97-03: from a shell whose ancestor runs out of Argo's directories (the
-// built-in VS Code's terminal), and with another such process running, the
-// uninstall refuses before stopping anything.
+// BG97-03: refuse before stopping anything when the calling shell or
+// another process runs from Argo's directories.
 func TestE2EUninstallRefusesBeforeStoppingWhenArgoProgramsWouldStay(t *testing.T) {
 	e := newE2E(t)
 	e.env = append(e.env, fakeAutostartTools(t, e.base, "")...)
 	e.startDaemon()
 	serve := e.servePID()
 	data := filepath.Join(e.base, "home", ".local", "share", "loom")
-	node := filepath.Join(data, "vscode", "bin", "node")
+	shell := filepath.Join(data, "bin", "sh")
 	sh, err := os.ReadFile("/bin/sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, node, string(sh), 0700)
+	writeFile(t, shell, string(sh), 0700)
 
 	run := func(name string, args ...string) (string, error) {
 		cmd := exec.Command(name, args...)
@@ -303,15 +303,15 @@ func TestE2EUninstallRefusesBeforeStoppingWhenArgoProgramsWouldStay(t *testing.T
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
-	out, err := run(node, "-c", strconv.Quote(e.bin)+" uninstall")
-	if err == nil || !strings.Contains(out, "这个终端运行在 Argo 目录里的 "+node+" 下") {
-		t.Fatalf("ran from a VS Code terminal: %v\n%s", err, out)
+	out, err := run(shell, "-c", strconv.Quote(e.bin)+" uninstall")
+	if err == nil || !strings.Contains(out, "这个终端运行在 Argo 目录里的 "+shell+" 下。请在 Argo 之外的 SSH 终端里执行 argo uninstall") {
+		t.Fatalf("uninstall from a shell in Argo's data directory: %v\n%s", err, out)
 	}
 	if syscall.Kill(serve, 0) != nil {
 		t.Fatal("serve stopped before the refusal")
 	}
 
-	sleeper := exec.Command(node, "-c", "sleep 30")
+	sleeper := exec.Command(shell, "-c", "sleep 30")
 	sleeper.Env = e.env
 	if err := sleeper.Start(); err != nil {
 		t.Fatal(err)

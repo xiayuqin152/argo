@@ -84,14 +84,6 @@ func TestExtMgrHelperDaemon(t *testing.T) {
 	mux.HandleFunc("GET /_ext/check-login", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "cli": "/usr/local/bin/example-cli"})
 	})
-	mux.HandleFunc("GET /_ext/vscode-env", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"env": []string{"EXAMPLE_EXT=1"}})
-	})
-	mux.HandleFunc("POST /_ext/vscode/call", func(w http.ResponseWriter, r *http.Request) {
-		var req map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"echo": req["method"]}})
-	})
 	mux.HandleFunc("POST /_ext/worktree/protection", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Paths []string `json:"paths"`
@@ -189,9 +181,6 @@ func TestDummyExtensionE2E(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(extDir, "prompts"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(extDir, "vscode"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(filepath.Join(extDir, "web", "js", "entry.js"), []byte("export function activate() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -199,9 +188,6 @@ func TestDummyExtensionE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(extDir, "prompts", "lead.txt"), []byte("Use example-cli for code.example.com tasks.\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(extDir, "vscode", "index.js"), []byte("module.exports = { activate() {} };\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(extDir, "cli_rules.json"), []byte(`{"clis":[{"binary":"example-cli","help_text":"看 example-cli 帮助","rules":[{"path":["mr","status"],"text":"查示例 MR"}]}]}`), 0o644); err != nil {
@@ -243,11 +229,6 @@ func TestDummyExtensionE2E(t *testing.T) {
 				Entry:  "js/entry.js",
 				Styles: []WebStyleDef{{Path: "css/theme.css", Cap: "example-corp"}},
 			},
-			VSCode: &VSCodeSpec{
-				Dir:         "vscode",
-				Entry:       "index.js",
-				EnvEndpoint: "/_ext/vscode-env",
-			},
 			CLIRules:     "cli_rules.json",
 			AgentPrompts: &AgentPromptsSpec{LeadAppendFile: "prompts/lead.txt"},
 		},
@@ -272,7 +253,7 @@ func TestDummyExtensionE2E(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	// 1. Capabilities, doctor tools, credential checks, title scrubber, lead prompt, VSCode env & bridge call
+	// 1. Capabilities, doctor tools, credential checks, title scrubber, lead prompt
 	if caps := mgr.Capabilities(); len(caps) != 1 || caps[0] != "example-corp" {
 		t.Fatalf("Capabilities = %v", caps)
 	}
@@ -287,12 +268,6 @@ func TestDummyExtensionE2E(t *testing.T) {
 	}
 	if extra := mgr.LeadPromptExtra(); !strings.Contains(extra, "code.example.com") {
 		t.Fatalf("LeadPromptExtra = %q", extra)
-	}
-	if env := mgr.VSCodeEnv(); !strings.Contains(strings.Join(env, "\n"), "EXAMPLE_EXT=1") || !strings.Contains(strings.Join(env, "\n"), "ARGO_VSCODE_EXTENSIONS=") {
-		t.Fatalf("VSCodeEnv = %v", env)
-	}
-	if res, err := mgr.VSCodeCall(ctx, "example-corp", "mr.status", nil, []string{"/repo"}); err != nil || res.(map[string]any)["echo"] != "mr.status" {
-		t.Fatalf("VSCodeCall = %v, %v", res, err)
 	}
 
 	// 2. Worktree protection
@@ -387,6 +362,32 @@ func TestDummyExtensionE2E(t *testing.T) {
 	}
 	if err := json.NewDecoder(conn).Decode(&ctrlResp); err != nil || ctrlResp.Error != "" || ctrlResp.Result["method"] != "example.status" {
 		t.Fatalf("control call = %+v, err=%v", ctrlResp, err)
+	}
+}
+
+func TestDiscoverIgnoresUnknownContributions(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "example")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const manifest = `{"id":"example","contributes":{
+		"vscode":{"dir":"unused","entry":"index.js"},
+		"mr_backend":true,
+		"web":{"dir":"web","entry":"entry.js"},
+		"api":{"prefixes":["/api/example/"]}
+	}}`
+	if err := os.WriteFile(filepath.Join(dir, ManifestFile), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	list, err := DiscoverIn(root)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("DiscoverIn = %+v, %v", list, err)
+	}
+	c := list[0].Manifest.Contributes
+	if !c.MRBackend || c.Web == nil || c.Web.Dir != "web" || c.Web.Entry != "entry.js" ||
+		c.API == nil || !slices.Equal(c.API.Prefixes, []string{"/api/example/"}) {
+		t.Fatalf("mr_backend = %t, web = %+v, api = %+v", c.MRBackend, c.Web, c.API)
 	}
 }
 

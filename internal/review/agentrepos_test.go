@@ -130,6 +130,52 @@ func TestAgentReposOfAWorkspaceRootAgent(t *testing.T) {
 	}
 }
 
+func TestAgentReposDistinguishSameNamedWorktree(t *testing.T) {
+	e := newRootEnv(t)
+	linked := filepath.Join(filepath.Dir(e.exp), "main")
+	run(t, e.style, "worktree", "add", "-q", "--detach", linked)
+	m := model.Manifest{Version: 1, ID: "run-names", CWD: e.root, Created: time.Now()}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	// Both names shorten to style/main. Only the linked README has a diff.
+	write(t, filepath.Join(linked, "README.md"), "linked\n")
+	fakeSnapshots(t, map[string]model.Snapshot{m.ID: {Agents: []model.Agent{{Changes: []model.Change{
+		{Path: "repos/style/main/README.md"}, {Path: "repos/style/worktrees/main/README.md"},
+	}}}}})
+	var got struct{ Repos []AgentRepo }
+	path := "/api/review/agent-repos?" + q("ws", e.ws.ID, "run", m.ID)
+	if code := e.do(t, "GET", path, nil, &got); code != 200 || len(got.Repos) != 2 ||
+		got.Repos[0].Repo != linked || got.Repos[0].Files != 1 || got.Repos[1].Repo != e.style || got.Repos[1].Files != 0 {
+		t.Fatalf("worktree attribution: HTTP %d %+v", code, got.Repos)
+	}
+	if got.Repos[0].Name != linked || got.Repos[1].Name != e.style {
+		t.Errorf("ambiguous checkout labels: %+v", got.Repos)
+	}
+}
+
+func TestTouchedReposSkipsRedirectedCheckout(t *testing.T) {
+	e := newRootEnv(t)
+	now := time.Now()
+	m := model.Manifest{Version: 1, ID: "run-redirect", CWD: e.root, Created: now.Add(-time.Hour)}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	// Git now reports idle as pack's top. Neither the edit nor pack's
+	// HEAD reflog belongs to the independent checkout in idle.
+	write(t, filepath.Join(e.pack, "src/app.go"), "package pack\n")
+	run(t, e.pack, "commit", "-qam", "pack")
+	run(t, e.pack, "config", "core.worktree", e.idle)
+	fakeSnapshots(t, map[string]model.Snapshot{m.ID: {Agents: []model.Agent{{
+		Started: now.Add(-time.Minute), Status: model.Active,
+		Changes: []model.Change{{Path: "repos/pack/main/src/app.go"}},
+	}}}})
+	got, err := TouchedRepos(t.Context(), e.ws, m.ID)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("misattributed checkout: repos=%+v err=%v", got, err)
+	}
+}
+
 func TestAgentReviewEmptyAndUntracked(t *testing.T) {
 	e := newRootEnv(t)
 	m := model.Manifest{Version: 1, ID: "run-empty", CWD: e.root, Created: time.Now()}

@@ -4,8 +4,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { contextRoots } from '../../../js/contexts.js';
-import { MarkdownEditModel, applySourceInput } from '../../../js/markdown-edit-model.js';
+import { containingRoot, contextRoots, launchRoot } from '../../../js/contexts.js';
+import { TextEditModel, applySourceInput } from '../../../js/text-edit-model.js';
 
 const sourceRoot = process.env.ARGO_FILE_BROWSER_SOURCE_ROOT || fileURLToPath(new URL('../../../js/', import.meta.url));
 export const flush = async () => { for (let n = 0; n < 40; n++) await Promise.resolve(); };
@@ -28,6 +28,11 @@ class Element {
       const node = value instanceof Element ? value : new Text(value, this.ownerDocument);
       node.parentNode = this; this.childNodes.push(node);
     }
+  }
+  insertBefore(node, ref) {
+    node.remove();
+    this.childNodes.splice(this.childNodes.indexOf(ref), 0, node);
+    node.parentNode = this; node.isConnected = true;
   }
   replaceChildren(...nodes) {
     for (const old of this.childNodes) {
@@ -68,6 +73,7 @@ class Element {
   click() { return this.fire('click'); }
   input(value) { this.value = value; return this.fire('input'); }
   focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+  remove() { if (this.parentNode) this.parentNode.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1); this.parentNode = null; this.isConnected = false; }
   scrollIntoView(options) { this.scrolledIntoView = true; this.scrollBlock = options?.block; }
   matches(selector) {
     if (selector.includes(',')) return selector.split(',').some(s => this.matches(s.trim()));
@@ -105,7 +111,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
   const timers = new Map(), intervals = new Map(), reads = [], opened = [], toasts = [], panes = [], types = new Map();
   const urls = [], revoked = [], recent = [], events = [], menus = [];
   const workspaces = [{ id: 'ws-a', roots: [{ path: '/fixture/repo-a' }] }, { id: 'ws-b', roots: [{ path: '/fixture/repo-b' }] }];
-  const app = { wsId: 'ws-a', ui: { ctx: 'root:/fixture/repo-a' }, settings: { rightPanel: 'files' }, workspaces };
+  const app = { wsId: 'ws-a', ui: { ctx: 'root:/fixture/repo-a', contexts: {} }, settings: { rightPanel: 'files' }, workspaces };
   Object.defineProperty(app, 'ws', { get: () => app.workspaces.find(w => w.id === app.wsId) });
   const request = (kind, args) => {
     const d = deferred(), read = { kind, hostID, ...args, ...d };
@@ -119,6 +125,8 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     fileTree: (ws, p, signal) => request('tree', { hostID: id, ws, path: p, signal }),
     fileSearch: (ws, p, q, mode, signal) => request('search', { hostID: id, ws, path: p, q, mode, signal }),
     stat: (ws, p, signal) => request('stat', { hostID: id, ws, path: p, signal }),
+    // Simulate a pre-text endpoint so the real bounded download path runs.
+    sourceContent() { throw Object.assign(new Error('text route unavailable'), { status: 404 }); },
     markdownContent: (ws, p, signal) => request('markdown', { hostID: id, ws, path: p, signal }),
     saveMarkdownContent: (ws, p, text, revision) => request('save', { hostID: id, ws, path: p, text, revision }),
   });
@@ -148,23 +156,27 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     requestAnimationFrame(fn) { fn(); },
     getComputedStyle: () => ({ lineHeight: '16' }),
     URL: { createObjectURL: blob => { const url = 'blob:file-test-' + urls.length; urls.push({ url, blob }); return url; }, revokeObjectURL: url => revoked.push(url) },
-    loadMarkdownEditModel: async () => ({ MarkdownEditModel, applySourceInput }),
+    loadTextEditModel: async () => ({ TextEditModel, applySourceInput }),
   });
   const noop = () => {};
   const terminal = {
     registerPaneType: (kind, def) => types.set(kind, def),
     addPane: (leaf, opts) => {
-      opened.push({ hostID, ...leaf, ctx: opts.ctx });
-      const p = realPanes ? types.get(leaf.k).create(leaf, opts.ctx) : { key: `file:${leaf.id}`, jump: noop };
+      const openedFile = file => { opened.push({ hostID, ...file, ws: leaf.ws, ctx: opts.ctx }); return file; };
+      const p = realPanes ? types.get(leaf.k).create(leaf, opts.ctx) : { key: `file:${leaf.id}`, open: openedFile };
+      if (realPanes) {
+        const create = p.create;
+        p.create = (file, parent) => create(openedFile(file), parent);
+      }
       panes.push(p); return p;
     },
-    allPanes: () => panes, revealPane: noop, notePaneFocus: noop, closePane: noop,
+    allPanes: () => panes, savePaneLeaf: noop, revealPane: noop, notePaneFocus: noop, closePane: noop,
   };
   const stubs = {
-    'state.js': { app, saveSettings: noop },
+    'state.js': { app, ctxUi: key => app.ui.contexts[key] ||= {}, saveSettings: noop, saveUi: noop },
     'host-client.js': { activeHostID: () => hostID, clientFor },
     'api.js': { apiFor }, 'terminals.js': terminal,
-    'path-menu.js': { openPathMenu: (...args) => menus.push(args), downloadFile: noop }, 'caps.js': { hasCap: () => false, CAP: { editor: 'editor' } },
+    'path-menu.js': { openPathMenu: (...args) => menus.push(args), downloadFile: noop }, 'caps.js': { hasCap: () => false, CAP: { source: 'files.source' } },
     'file-api-error.js': { fileApiErrorMessage: e => e.message },
     'pane-close.js': { createPaneCloseButton: () => new Element('button') },
     'images-model.js': { isImage: p => /\.(png|jpe?g|gif|webp|svg)$/i.test(p), fileURL: f => `${f.hostID}|${f.ws}|${f.path}` },
@@ -181,10 +193,10 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     'agentstate.js': { uiStatus: noop, maxAttention: noop, topAgent: noop, freshSince: noop, isUnread: noop, isNeedsYou: noop },
     'skills-model.js': { skillHex: noop },
   };
-  Object.assign(context, ...Object.values(stubs), { contextRoots });
+  Object.assign(context, ...Object.values(stubs), { containingRoot, contextRoots, launchRoot });
   const strip = source => source.replace(/^import .*;\n/gm, '').replace(/^export \{[^}]+\} from .*;\n/gm, '').replace(/^export /gm, '');
   const evaluate = async (name, exports) => {
-    const source = (await fs.readFile(path.join(sourceRoot, name), 'utf8')).replace("import('./markdown-edit-model.js')", 'loadMarkdownEditModel()');
+    const source = (await fs.readFile(path.join(sourceRoot, name), 'utf8')).replace("import('./text-edit-model.js')", 'loadTextEditModel()');
     return vm.runInContext(`(() => { ${strip(source)}; return { ${exports} }; })()`, context, { filename: name });
   };
   // Run the complete real util module: declaration extraction breaks when a
@@ -192,6 +204,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
   Object.assign(context, await evaluate('util.js', 'h, bus, debounce, basename, icon, asset, ensureStylesheet, morph, memoChildren'));
   Object.assign(context, await evaluate('ime.js', 'createImeGuard, bindImeGuard'));
   Object.assign(context, await evaluate('file-read.js', 'readRange, lines'));
+  Object.assign(context, await evaluate('file-group.js', 'FileGroup'));
   const view = await evaluate('file-view.js', 'openFileView');
   Object.assign(context, view);
   const explorer = await evaluate('file-explorer.js', 'initFileExplorer, renderFiles, setRightPanel');

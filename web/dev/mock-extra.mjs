@@ -366,23 +366,24 @@ export function installExtra(m) {
       return sendJSON(res, 200, supported ? { repo: real, supported: true, config: {} }
         : { repo: real, supported: false, reason: 'not_git_repository', message: '这个目录不是 Git 仓库，无需工作树初始化设置。' }), true;
     }
-    // Markdown editor snapshots use their own bounded workspace endpoint;
-    // returning a route 404 here made real-file mock scenarios fail at load.
-    if (p === '/api/files/content' && (m === 'GET' || m === 'PUT')) {
-      if (!/\.(md|markdown)$/i.test(q('path'))) fail(400, '只支持工作区内的 Markdown 文件');
+    const source = p === '/api/files/text';
+    if ((source || p === '/api/files/content') && (m === 'GET' || m === 'PUT')) {
+      if (!source && !/\.(md|markdown)$/i.test(q('path'))) fail(400, '只支持工作区内的 Markdown 文件');
       const { real } = resolveIn(getWs(q('ws')), q('path'));
       let st;
       try { st = fs.statSync(real); } catch { fail(404, '文件不存在'); }
-      if (!st.isFile() || st.size > 1 << 20) fail(400, '只支持不超过 1 MiB 的 UTF-8 Markdown 文本');
+      if (!st.isFile() || st.size > 1 << 20) fail(400, '只支持不超过 1 MiB 的 UTF-8 文本');
       const bytes = fs.readFileSync(real);
-      if (!isUtf8(bytes) || bytes.includes(0)) fail(400, '只支持不超过 1 MiB 的 UTF-8 Markdown 文本');
+      if (!isUtf8(bytes) || bytes.includes(0)) fail(400, '只支持不超过 1 MiB 的 UTF-8 文本');
       const snapshot = value => ({ text: value.toString('utf8'), revision: createHash('sha256').update(value).digest('hex') });
       const current = snapshot(bytes);
       res.setHeader('Cache-Control', 'no-store');
       if (m === 'GET') return sendJSON(res, 200, current), true;
       const body = await readBody(req);
-      if (typeof body.text !== 'string' || typeof body.revision !== 'string' || body.text.includes('\0') || Buffer.byteLength(body.text) > 1 << 20) fail(400, '需要 Markdown 正文和版本');
-      if (body.revision !== current.revision) return sendJSON(res, 409, { error: '文件已变更', ...current }), true;
+      if (typeof body.text !== 'string' || body.text.includes('\0') || Buffer.byteLength(body.text) > 1 << 20) fail(400, '需要文本正文');
+      const expected = req.headers['if-match'];
+      if (!expected || expected === '*') fail(428, '需要 If-Match 指定已查看的版本');
+      if (expected !== current.revision) return sendJSON(res, 409, { error: '文件已变更', code: 'file_changed', current }), true;
       fs.writeFileSync(real, body.text);
       return sendJSON(res, 200, snapshot(Buffer.from(body.text))), true;
     }

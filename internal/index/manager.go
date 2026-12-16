@@ -186,10 +186,17 @@ func (m *Manager) EnsureContext(ctx context.Context, root string) error {
 	return err
 }
 
-func (m *Manager) ensure(ctx context.Context, root string) (*rootRunner, error) {
+func (m *Manager) ensure(ctx context.Context, root string) (*snapshot, error) {
 	r, started, err := m.runnerContext(ctx, root, true)
-	if err != nil || started {
-		return r, err
+	if err != nil {
+		return nil, err
+	}
+	snap, refresh := r.idx.currentSnapshot()
+	if refresh {
+		r.enqueue(nil)
+	}
+	if started || refresh {
+		return snap, nil
 	}
 	r.mu.Lock()
 	check := r.loaded && !r.running && !r.refresh && !r.headCheck && time.Since(r.headAt) >= m.headEvery
@@ -201,7 +208,7 @@ func (m *Manager) ensure(ctx context.Context, root string) (*rootRunner, error) 
 	if check {
 		r.signal()
 	}
-	return r, nil
+	return snap, nil
 }
 
 func (m *Manager) runner(root string, create bool) (*rootRunner, error) {
@@ -594,11 +601,11 @@ func (m *Manager) Stats() Stats {
 func (m *Manager) snapshots(ctx context.Context, roots []string) ([]rootSnap, error) {
 	snaps := make([]rootSnap, 0, len(roots))
 	for _, root := range roots {
-		r, err := m.ensure(ctx, root)
+		snap, err := m.ensure(ctx, root)
 		if err != nil {
 			return nil, err
 		}
-		snaps = append(snaps, rootSnap{root: root, snap: r.idx.snap.Load()})
+		snaps = append(snaps, rootSnap{root: root, snap: snap})
 	}
 	return snaps, nil
 }
@@ -607,22 +614,36 @@ func (m *Manager) snapshots(ctx context.Context, roots []string) ([]rootSnap, er
 // limit matches, best first. Roots not indexed yet start indexing and
 // contribute what they already have (possibly nothing).
 func (m *Manager) Symbols(ctx context.Context, query string, roots []string, limit int) ([]Match, error) {
+	return m.SymbolsResolved(ctx, query, roots, limit, nil)
+}
+
+// ResolvePath returns the physical path of an eligible indexed file, or
+// "" to skip it. Symbol search may call it concurrently across files.
+type ResolvePath func(root, path string) string
+
+// SymbolsResolved counts only distinct, eligible matches toward limit.
+func (m *Manager) SymbolsResolved(ctx context.Context, query string, roots []string, limit int, resolve ResolvePath) ([]Match, error) {
 	snaps, err := m.snapshots(ctx, roots)
 	if err != nil {
 		return nil, err
 	}
-	return searchSymbols(ctx, snaps, query, limit)
+	return searchSymbols(ctx, snaps, query, limit, resolve)
 }
 
 // Definition returns definition candidates for the identifier at the
 // 1-based line and UTF-16 column of the file at path, whose current
-// (possibly unsaved) text is content. Candidates are ordered: matching C++
-// qualifier, then same file > same directory > same root > other roots,
-// then same language family, then definitions before declarations. Go
-// "pkg.Name" is resolved through the file's imports to the package
-// directory. The cursor's own declaration is dropped when other candidates
-// exist. The caller reads the preview line itself.
+// (possibly unsaved) text is content. A matching Go import, receiver type
+// or C++ qualifier takes precedence over proximity. Otherwise prefer the
+// same file, directory, then root, breaking ties by language family and
+// definitions before declarations. The cursor's own declaration is dropped
+// when other candidates exist. The caller reads the preview line itself.
 func (m *Manager) Definition(ctx context.Context, path string, content []byte, line, column int, roots []string) ([]Match, error) {
+	return m.DefinitionResolved(ctx, path, content, line, column, roots, MaxDefinitions, nil)
+}
+
+// DefinitionResolved considers only eligible alternatives before dropping
+// the cursor's declaration. The current buffer need not exist on disk.
+func (m *Manager) DefinitionResolved(ctx context.Context, path string, content []byte, line, column int, roots []string, limit int, resolve ResolvePath) ([]Match, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("path %q must be absolute", path)
 	}
@@ -630,7 +651,7 @@ func (m *Manager) Definition(ctx context.Context, path string, content []byte, l
 	if err != nil {
 		return nil, err
 	}
-	return findDefinitions(ctx, snaps, filepath.Clean(path), content, line, column)
+	return findDefinitions(ctx, snaps, filepath.Clean(path), content, line, column, limit, resolve)
 }
 
 // Outline returns the symbols of one file from its current content, in

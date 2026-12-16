@@ -564,7 +564,7 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			// State-changing: header, or a keyed cookie with the browser's
 			// same-origin Origin.
 			if header {
-				if r.URL.Path == EditorKeyPath {
+				if len(g.embedded) > 0 && r.URL.Path == EditorKeyPath {
 					fail(w, http.StatusBadRequest, "编辑器密钥只给浏览器会话")
 					return
 				}
@@ -597,7 +597,7 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 				fail(w, http.StatusUnauthorized, "缺少页面密钥：请重新打开页面（/?t=<口令>）")
 				return
 			}
-			if r.URL.Path == EditorKeyPath {
+			if len(g.embedded) > 0 && r.URL.Path == EditorKeyPath {
 				// A page that kept only its page key (saved before editor
 				// keys) gets the editor key of its session (BG69-02).
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -695,6 +695,10 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 		q := clean.Query()
 		q.Del("t")
 		clean.RawQuery = q.Encode()
-		http.Redirect(w, r, clean.RequestURI()+"#loom-key="+g.sessions.PageKey(id)+"&loom-editor="+g.sessions.EditorKey(id), http.StatusSeeOther)
+		linkURL := clean.RequestURI() + "#loom-key=" + g.sessions.PageKey(id)
+		if len(g.embedded) > 0 {
+			linkURL += "&loom-editor=" + g.sessions.EditorKey(id)
+		}
+		http.Redirect(w, r, linkURL, http.StatusSeeOther)
 	})
 }

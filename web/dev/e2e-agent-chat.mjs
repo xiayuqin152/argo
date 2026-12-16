@@ -14,6 +14,7 @@ import { RawWebSocket } from './raw-ws.mjs';
 
 const argv = process.argv.slice(2), engine = opt(argv, '--engine', 'chromium');
 const sourceLinksOnly = argv.includes('--source-links-only');
+const reviewOnly = argv.includes('--review-only');
 const shots = opt(argv, '--shots', '/tmp/argo-agent-chat-shots'); fs.mkdirSync(shots, { recursive: true });
 const base = fs.mkdtempSync('/tmp/argo-chat-e2e-'), env = { ...process.env };
 for (const k of Object.keys(env)) if (/^(LOOM_|ORCA_|CODEX_HOME$|CLAUDE_CONFIG_DIR$|ARGO_CLI_COMMAND$|https?_proxy$|all_proxy$|HTTPS?_PROXY$|ALL_PROXY$)/.test(k)) delete env[k];
@@ -24,6 +25,13 @@ const fixtureEnvs = [env];
 let registration;
 const fake = String.raw`#!/usr/bin/env python3
 import os,sys,json,uuid,datetime,time,select,tty,re,subprocess,base64
+if 'exec' in sys.argv and '--json' in sys.argv:
+ with open(os.path.join(os.environ['HOME'],'answer-task.json'),'w') as out:
+  json.dump({'args':sys.argv[1:], 'cwd':os.getcwd()}, out)
+ print(json.dumps({'type':'thread.started','thread_id':str(uuid.uuid4())}))
+ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'Fixture answer.'}}))
+ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tokens':2}}))
+ sys.exit(0)
 if '--version' in sys.argv or '--help' in sys.argv or not os.isatty(0):
  print('Native fixture 1.0');sys.exit(0)
 engine='claude' if os.path.basename(sys.argv[0])=='fake-cc' else 'codex'
@@ -166,6 +174,16 @@ while True:
 for (const name of ['fake-cc', 'fake-cx']) fs.writeFileSync(`${base}/bin/${name}`, fake, { mode: 0o755 });
 fs.writeFileSync(`${env.XDG_CONFIG_HOME}/loom/config.json`, JSON.stringify({ ext: false, gateway: { listen: '127.0.0.1:0' }, profiles: [{ name: 'FakeClaude', engine: 'claude', command: 'fake-cc' }, { name: 'FakeCodex', engine: 'codex', command: 'fake-cx' }] }));
 const bin = loomdBinary(argv, base), port = await freePort(), root = `${base}/project`; fs.mkdirSync(root);
+if (reviewOnly) {
+ const git = (...args) => execFileSync('git', args, { cwd: root, env, stdio: 'pipe' });
+ git('init', '-q');
+ fs.writeFileSync(`${root}/example.go`, 'package example\n// old\n');
+ git('add', 'example.go');
+ git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'Initial');
+ fs.writeFileSync(`${root}/tracked.txt`, 'MR revision\n');
+ git('add', 'tracked.txt');
+ git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'For review');
+}
 fs.writeFileSync(`${root}/example.go`, 'package example\n// ++new\n');
 env.ARGO_CHAT_FIXTURE_BINARY = bin;
 const log = fs.openSync(`${base}/daemon.log`, 'a');
@@ -299,18 +317,67 @@ async function sourceLinksChecks(page, terms, ws) {
   const answer = pane.locator('.chat-message').filter({ hasText: `Source links ${t.label}` });
   await until(() => answer.count(), `${t.label} source answer`);
   const local = [['Absolute', sourcePath, 3], [sourcePath + ':7-9', sourcePath, 7]];
-  if (t.label.startsWith('claude')) local.push(['Escaped', sourcePath, 4], ['Encoded', sourcePath, 5], ['Bareline', `${root}/example.go`, 2], ['Fragment', sourcePath, 8], ['source files/a (b).go:6', sourcePath, 6]);
-  ok(await answer.locator('a.chat-source-link').count() === local.length, `${t.label}: links use recorded cwd; missing cwd leaves relative references plain`);
+  local.push(['Escaped', sourcePath, 4], ['Encoded', sourcePath, 5], ['Bareline', `${root}/example.go`, 2], ['Fragment', sourcePath, 8], ['source files/a (b).go:6', sourcePath, 6]);
+  ok(await answer.locator('a.chat-source-link').count() === local.length, `${t.label}: relative links use the recorded or rendered session directory`);
   ok(await answer.locator('pre a, a[href^="file:"], a[href^="javascript:"], a[href^="//"]').count() === 0, `${t.label}: fences and unsafe URIs are never local source links`);
   ok(await answer.getByRole('link', { name: 'Web docs', exact: true }).getAttribute('href') === 'https://example.test/docs', `${t.label}: HTTP retains its external route`);
   for (const [label, file, line] of local) {
-   await page.evaluate((id) => { __loom.term.paneOf(id).cwdNow = '/wrong-current-cwd'; }, t.id);
+   await page.evaluate((id) => { __loom.term.paneOf(id).info.cwdNow = '/wrong-current-cwd'; }, t.id);
    await answer.getByRole('link', { name: label, exact: true }).click();
-   const filePane = page.locator('.file-view-pane').filter({ has: page.locator('.file-location', { hasText: file }) });
-   await until(() => filePane.locator(`.file-line.selected[data-line="${line}"]`).count(), `${t.label} opens ${label} at line ${line}`);
+   await until(() => page.evaluate(({ file, line }) => {
+     const doc = __loom.term.focusedPane()?.activeDocument;
+     return doc?.file.path === file && doc.code?.location().line === line;
+   }, { file, line }), `${t.label} opens ${label} at line ${line}`);
    ok(true, `${t.label}: ${label} opens the source file at line ${line}`);
-   await page.evaluate(async ({ ws, file }) => (await import('/js/terminals.js')).closePane(`file:${ws}@${file}`), { ws: ws.id, file });
+   await page.locator('.reader-close').click();
    await page.evaluate((id) => __loom.term.focusTerminal(id), t.id);
+  }
+  await page.evaluate(({ id, root }) => { __loom.term.paneOf(id).info.cwdNow = root; }, { id: t.id, root });
+  const inputLog = () => fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8');
+  const input = pane.locator('.chat-input');
+  const original = fs.readFileSync(sourcePath, 'utf8');
+  const quote = async (dirty = false) => {
+   await answer.getByRole('link', { name: 'Absolute', exact: true }).click();
+   await until(() => page.evaluate(() => __loom.term.focusedPane()?.activeDocument?.code?.view.hasFocus), 'source ready to quote');
+   await page.evaluate((edit) => {
+    const code = __loom.term.focusedPane().activeDocument.code;
+    if (edit) code.view.dispatch({ changes: { from: 0, insert: '// private draft\n' } });
+    const { from, to } = code.view.state.doc.line(edit ? 1 : 3);
+    code.view.dispatch({ selection: { anchor: from, head: to } });
+    code.quote();
+   }, dirty);
+   await until(() => input.evaluate(el => el === document.activeElement && el.offsetParent !== null), t.label + ' source quote returns to originating chat');
+   await until(() => pane.locator('.chat-attachment').count().then(n => n === 1), 'chat owns one code reference');
+   await page.locator('.reader-close').click();
+   if (dirty) await page.getByRole('button', { name: '放弃修改', exact: true }).click();
+   await until(() => page.locator('.file-group').count().then(n => n === 0), 'reader closed before send');
+  };
+  const before = inputLog();
+  await quote();
+  ok(inputLog() === before && (await pane.locator('.chat-attachment').innerText()).includes('#3'), t.label + ' source selection stages line 3 without sending');
+  const message = 'Explain the quoted source ' + t.label;
+  await input.fill(message);
+  await input.press('Enter');
+  await until(() => inputLog().slice(before.length).includes(message), t.label + ' received source quote');
+  const received = JSON.parse(inputLog().slice(before.length).trim().split('\n').at(-1));
+  ok(received.includes('a (b).go"#3') && (!t.label.startsWith('codex') || received.includes('// source line 3')), t.label + ' receives a quoted path, range and native code context');
+  if (t.label === 'codex-managed') {
+   await quote();
+   const delivered = inputLog();
+   fs.writeFileSync(sourcePath, '// moved\n' + original);
+   await input.fill('STALE LINE');
+   await input.press('Enter');
+   await until(() => pane.innerText().then(s => s.includes('引用的文件已变化')), 'stale quote rejected at send time');
+   ok(inputLog() === delivered && await input.inputValue() === 'STALE LINE', 'no stale range sent, user draft restored');
+   await pane.locator('.chat-attachment button').click();
+   await input.fill('');
+   fs.writeFileSync(sourcePath, original);
+   await quote(true);
+   await input.fill('USE DRAFT');
+   await input.press('Enter');
+   await until(() => inputLog().includes('USE DRAFT'), 'unsaved quote received');
+   const last = JSON.parse(inputLog().trim().split('\n').at(-1));
+   ok(last.includes('未保存快照') && last.includes('// private draft') && fs.readFileSync(sourcePath, 'utf8') === original, 'unsaved quote carries the snapshot without touching the checkout');
   }
   await answer.locator('a.chat-source-link').first().evaluate((el) => { window.__staleSourceLink = el; });
  }
@@ -394,7 +461,10 @@ try {
  await until(async () => (await api('GET', `/api/terminals?ws=${ws.id}`)).length === 4, 'four terminals');
  await page.evaluate(() => __loom.term.refresh?.());
  await sleep(11000); // Let private fixture startup hints expire before review captures.
- if (sourceLinksOnly) {
+ if (reviewOnly) {
+  const { verifyHandoff } = await import('./review-handoff-checks.mjs');
+  await verifyHandoff({ page, terms, ws, root, env, api, ok, until });
+ } else if (sourceLinksOnly) {
   await sourceLinksChecks(page, terms, ws);
  } else {
  for (const t of terms) {

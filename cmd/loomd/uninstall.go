@@ -105,10 +105,10 @@ func uninstallCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	if plan.callerInsideArgoTerminal(os.Getpid()) {
 		return errors.New("这个终端由 Argo 的 ptyd 托管，卸载会结束它；请在 Argo 之外的 SSH 终端里执行 argo uninstall")
 	}
-	// BG97-03: the same for a shell under a program from Argo's directories
-	// (the built-in VS Code's terminal), which the stop does not end.
+	// BG97-03: the calling shell may also depend on a program in a
+	// directory we are about to remove.
 	if exe := ancestorIn(plan.dirs); exe != "" {
-		return fmt.Errorf("这个终端运行在 Argo 目录里的 %s 下（例如内置 VS Code 的终端），卸载会结束它；请在 Argo 之外的 SSH 终端里执行 argo uninstall", exe)
+		return fmt.Errorf("这个终端运行在 Argo 目录里的 %s 下。请在 Argo 之外的 SSH 终端里执行 argo uninstall", exe)
 	}
 	in := bufio.NewReader(stdin)
 	fmt.Fprint(stdout, "\n确认卸载？输入 yes 继续，其它任意输入取消：")
@@ -172,7 +172,7 @@ func planUninstall() (*uninstallPlan, error) {
 		return nil, err
 	}
 	candidates := []ownedDir{
-		{path: data, what: "Argo 各版本、内置 VS Code 与其数据"},
+		{path: data, what: "Argo 各版本和应用数据"},
 		{path: state, what: "终端与 Agent 记录、日志、浏览器数据、更新包"},
 		{path: config, what: "项目和工作区记录、配置及已有的网关证书与配对信息"},
 	}

@@ -1,8 +1,7 @@
-// Package drift shows which running loomd components are not the build that
-// serves the API (UD-03). An upgrade replaces serve only: the supervisor, the
-// editor's supervisor, ptyd and the Agent wrappers keep the binary they were
-// started from, so a fix in them does not take effect. Board lists them and
-// restarts, when nothing would be lost by it, the ones that can be.
+// Package drift compares running loomd components with the build serving
+// the API (UD-03). An upgrade replaces serve only. The supervisor, ptyd
+// and Agent wrappers keep their original binaries. Board lists them and
+// handles requested restarts when they are safe.
 package drift
 
 import (
@@ -20,7 +19,7 @@ import (
 
 // Component is one row of 设置 › 关于.
 type Component struct {
-	Name  string `json:"name"`  // serve, supervise, ptyd, vscode, agents
+	Name  string `json:"name"`  // serve, supervise, ptyd, agents
 	Label string `json:"label"` // what the user calls it
 	PIDs  []int  `json:"pids"`
 	// Build is the running binary: its install directory (<version>-<sha8>)

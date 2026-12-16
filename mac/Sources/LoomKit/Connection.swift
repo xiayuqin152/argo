@@ -10,13 +10,11 @@ public enum Health {
         /// api.md v1.10: features the daemon has; switch on these, not on versions.
         public var capabilities: [String]?
         public var rg: Bool?
-        public var vscode: Bool?
 
-        public init(version: String? = nil, capabilities: [String]? = nil, rg: Bool? = nil, vscode: Bool? = nil) {
+        public init(version: String? = nil, capabilities: [String]? = nil, rg: Bool? = nil) {
             self.version = version
             self.capabilities = capabilities
             self.rg = rg
-            self.vscode = vscode
         }
 
         public func has(_ capability: String) -> Bool { capabilities?.contains(capability) ?? false }

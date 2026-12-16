@@ -114,13 +114,13 @@ function heapSiftDown(heap, i) {
   heap[i] = item;
 }
 
-// parseQuery splits the trailing :line off a query ("src/app.js:120"). A bare
+// parseQuery splits a trailing :line or :line:column off a query. A bare
 // ":42" keeps an empty query (the recent list) and only sets the line.
 export function parseQuery(raw) {
   const s = String(raw ?? '').trim();
-  const m = /^(.*?):(\d+)$/.exec(s);
+  const m = /^(.*?):(\d+)(?::(\d+))?$/.exec(s);
   if (!m) return { q: s.replace(/\\/g, '/'), line: 0 };
-  return { q: m[1].replace(/\\/g, '/'), line: Number(m[2]) || 0 };
+  return { q: m[1].replace(/\\/g, '/'), line: Number(m[2]) || 0, ...(m[3] ? { column: Number(m[3]) } : {}) };
 }
 
 export function normalizeRoots(roots) {
@@ -199,7 +199,8 @@ export function noteRecentFile(file) {
 // match that was never opened, and the fuzzy score keeps the filename and
 // consecutive runs in front.
 export function rankFiles(query, files, { limit = QUICK_LIMIT, recent = [] } = {}) {
-  const { q, line } = parseQuery(query);
+  const parsed = parseQuery(query);
+  const { q } = parsed;
   const src = Array.isArray(files) ? files : [];
   if (!q) {
     const cap = Math.max(0, limit);
@@ -232,7 +233,7 @@ export function rankFiles(query, files, { limit = QUICK_LIMIT, recent = [] } = {
         items.push({ ...f, recent: false, score: 0, pos: [] });
       }
     }
-    return { q, line, total, items };
+    return { ...parsed, total, items };
   }
   const cap = Math.max(0, limit);
   const qNorm = q.replace(/\s+/g, '').toLowerCase();
@@ -279,5 +280,5 @@ export function rankFiles(query, files, { limit = QUICK_LIMIT, recent = [] } = {
     const m = fuzzy(q, w.f.rel || w.f.path);
     items[i] = { ...w.f, recent: w.recent, score: w.score, pos: m ? m.pos : [] };
   }
-  return { q, line, total, items };
+  return { ...parsed, total, items };
 }

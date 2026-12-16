@@ -4,7 +4,6 @@ import (
 	"context"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -30,12 +29,7 @@ func KindNames() []string { return append([]string(nil), kindNames[1:]...) }
 // the count before the cap. Roots not indexed yet start indexing and
 // contribute what they already have.
 func (m *Manager) Lookup(ctx context.Context, name string, kinds []Kind, roots []string) (matches []Match, total int, err error) {
-	qual := ""
-	if i := strings.LastIndex(name, "::"); i > 0 && i+2 < len(name) {
-		qual, name = name[:i], name[i+2:]
-	} else if i := strings.LastIndexByte(name, '.'); i > 0 && i+1 < len(name) {
-		qual, name = name[:i], name[i+1:]
-	}
+	qual, name := splitQualified(name)
 	if name == "" {
 		return nil, 0, nil
 	}
@@ -47,47 +41,52 @@ func (m *Manager) Lookup(ctx context.Context, name string, kinds []Kind, roots [
 	for _, k := range kinds {
 		want[k] = true
 	}
-	type found struct {
-		root int
-		file *fileData
-		sym  *entry
-	}
-	var all []found
-	for ri, rs := range snaps {
+	return lookupExact(ctx, snaps, name, MaxDefinitions, true, func(root string, f *fileData, e *entry) bool {
+		return (len(want) == 0 || want[e.kind]) && (qual == "" || qualifies(e.container, qual, root, f))
+	})
+}
+
+// Exact hits arrive in path and source order, including incremental updates.
+// Keep declarations only to fill this root's remaining slots after definitions.
+// Lookup needs the uncapped count, while a batch can stop at the limit.
+func lookupExact(ctx context.Context, snaps []rootSnap, name string, limit int, countAll bool, accept func(string, *fileData, *entry) bool) ([]Match, int, error) {
+	matches := []Match{}
+	var decls []location
+	total := 0
+	done := ctx.Done()
+	for _, rs := range snaps {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
+		decls = decls[:0]
 		rs.snap.forEachExactName(name, func(f *fileData, e *entry) bool {
-			if len(want) > 0 && !want[e.kind] {
+			select {
+			case <-done:
+				return false
+			default:
+			}
+			if !accept(rs.root, f, e) {
 				return true
 			}
-			if qual != "" && !qualifies(e.container, qual, rs.root, f) {
-				return true
+			total++
+			if e.kind == KindDeclaration {
+				if len(matches)+len(decls) < limit {
+					decls = append(decls, location{file: f, sym: e})
+				}
+			} else if len(matches) < limit {
+				matches = append(matches, toMatch(rs.root, f, e))
 			}
-			all = append(all, found{ri, f, e})
-			return true
+			return countAll || len(matches) < limit
 		})
+		for _, d := range decls[:min(len(decls), limit-len(matches))] {
+			matches = append(matches, toMatch(rs.root, d.file, d.sym))
+		}
+		if !countAll && len(matches) == limit {
+			break
+		}
 	}
-	sort.SliceStable(all, func(i, j int) bool {
-		a, b := all[i], all[j]
-		if a.root != b.root {
-			return a.root < b.root
-		}
-		if da, db := a.sym.kind == KindDeclaration, b.sym.kind == KindDeclaration; da != db {
-			return db
-		}
-		if a.file.path != b.file.path {
-			return a.file.path < b.file.path
-		}
-		return a.sym.line < b.sym.line
-	})
-	total = len(all)
-	if len(all) > MaxDefinitions {
-		all = all[:MaxDefinitions]
-	}
-	matches = make([]Match, len(all))
-	for i, h := range all {
-		matches[i] = toMatch(snaps[h.root].root, h.file, h.sym)
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
 	}
 	return matches, total, nil
 }
@@ -104,55 +103,19 @@ func (m *Manager) LookupBatch(ctx context.Context, names []string, roots []strin
 	if err != nil {
 		return nil, err
 	}
-	type found struct {
-		root int
-		file *fileData
-		sym  *entry
-	}
-	seenNames := make(map[string]bool, len(names))
-	var all []found
 	for _, raw := range names {
 		name := strings.TrimSpace(raw)
-		if name == "" || len(name) > 256 || seenNames[name] {
+		if name == "" || len(name) > MaxQueryBytes {
 			continue
 		}
-		seenNames[name] = true
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		all = all[:0]
-		for ri, rs := range snaps {
-			rs.snap.forEachExactName(name, func(f *fileData, e *entry) bool {
-				if e.kind == KindHeading {
-					return true
-				}
-				all = append(all, found{ri, f, e})
-				return true
-			})
-		}
-		if len(all) == 0 {
-			out[name] = []Match{}
+		if _, seen := out[name]; seen {
 			continue
 		}
-		sort.SliceStable(all, func(i, j int) bool {
-			a, b := all[i], all[j]
-			if a.root != b.root {
-				return a.root < b.root
-			}
-			if da, db := a.sym.kind == KindDeclaration, b.sym.kind == KindDeclaration; da != db {
-				return db
-			}
-			if a.file.path != b.file.path {
-				return a.file.path < b.file.path
-			}
-			return a.sym.line < b.sym.line
+		matches, _, err := lookupExact(ctx, snaps, name, perNameLimit, false, func(_ string, _ *fileData, e *entry) bool {
+			return e.kind != KindHeading
 		})
-		if len(all) > perNameLimit {
-			all = all[:perNameLimit]
-		}
-		matches := make([]Match, len(all))
-		for i, h := range all {
-			matches[i] = toMatch(snaps[h.root].root, h.file, h.sym)
+		if err != nil {
+			return nil, err
 		}
 		out[name] = matches
 	}

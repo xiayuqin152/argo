@@ -260,11 +260,10 @@ export function sources() {
   return [
     ...spans([...filesUnder('internal', ['.go']), ...filesUnder('cmd', ['.go']), ...filesUnder('.', ['.go']).filter((f) => !f.includes('/'))], goSpans),
     ...spans(filesUnder('mac/Sources', ['.swift']), swiftSpans),
-    ...spans([...filesUnder('web/js', ['.js']), ...filesUnder('vscode-ext', ['.js']).filter((f) => !f.includes('/test/'))], jsSpans),
+    ...spans(filesUnder('web/js', ['.js']), jsSpans),
     ...text(['web/index.html'].filter((f) => fs.existsSync(path.join(REPO, f))), 'html'),
     ...text(filesUnder('web/css', ['.css']), 'css'),
     ...text(['mac/Resources/Info.plist'].filter((f) => fs.existsSync(path.join(REPO, f))), 'plain'),
-    ...text(['vscode-ext/loom-bridge/package.json', 'vscode-ext/loom-bridge/package.nls.json'].filter((f) => fs.existsSync(path.join(REPO, f))), 'plain'),
     // the Agent prompts and the argo-cli reference
     ...text(filesUnder('internal/argocli/skills', ['.md', '.txt']), 'plain'),
     ...text(filesUnder('skills', ['.md']), 'plain'),

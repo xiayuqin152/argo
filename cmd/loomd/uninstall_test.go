@@ -95,6 +95,7 @@ func TestUninstallListsFirstAsksAndDeletesOnlyArgoDirectories(t *testing.T) {
 		filepath.Join(home, "Library", "Application Support", "Argo", "runtime", "state", "loom", "serve-local.json"),
 		filepath.Join(env["XDG_DATA_HOME"], "other", "keep"),
 		filepath.Join(env["XDG_CONFIG_HOME"], "other.conf"),
+		filepath.Join(env["XDG_CONFIG_HOME"], "Code", "User", "settings.json"),
 		filepath.Join(home, ".claude", "settings.json"),
 		filepath.Join(home, "repo", "main.go"),
 	}
@@ -121,7 +122,7 @@ func TestUninstallListsFirstAsksAndDeletesOnlyArgoDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	listing := out.String()
-	for _, want := range []string{"~/.local/bin/argo", "~/.local/share/loom", "~/.local/state/loom", "~/.config/loom",
+	for _, want := range []string{"~/.local/bin/argo", "~/.local/share/loom", "Argo 各版本和应用数据", "~/.local/state/loom", "~/.config/loom",
 		"~/.cache/loom", filepath.Join(env["XDG_RUNTIME_DIR"], "loom"), "systemd 用户服务", "crontab 里的 @reboot 行",
 		"~/.local/bin/rg：可能是你自己装的", "--dry-run：没有做任何改动"} {
 		if !strings.Contains(listing, want) {

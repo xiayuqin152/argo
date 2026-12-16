@@ -304,7 +304,7 @@ const attachedDom = () => page.evaluate(`(() => {
   const id = (x) => document.getElementById(x);
   const classes = {};
   for (const sel of ['.toast', '.toasts', '.palette', '.menu', '.dialog', '.backdrop',
-    '.pane', '.pane.bw-pane', '.agent-card', '.agent-row', '.ws-card', '.code-frame',
+    '.pane', '.pane.bw-pane', '.agent-card', '.agent-row', '.ws-card', '.file-group',
     '.settings-panel', '.settings-tab', '.settings-section-body', '.xterm',
     '.tab', '.bw-tab', '.pane-term']) classes[sel] = document.querySelectorAll(sel).length;
   return {
@@ -620,28 +620,8 @@ try {
   await page.send('Runtime.enable'); await page.send('Page.enable'); await page.send('Performance.enable');
   await page.send('Emulation.setFocusEmulationEnabled', { enabled: true });
   await page.send('Page.addScriptToEvaluateOnNewDocument', { source: INSTRUMENT });
-  // This soak covers terminals, Agents, panels and reconnects. Keep the
-  // separately served VS Code workbench out of it: loading three workbenches
-  // is a one-time, environment-dependent 4k-listener/80 MiB event that would
-  // swamp the page measurements. A hidden, empty editor layout makes the
-  // baseline deterministic.
-  await page.send('Page.addScriptToEvaluateOnNewDocument', {
-    source: `try {
-      for (const id of ${JSON.stringify(projects.map((p) => p.ws.id))}) {
-        const k = 'loom.ws.' + id;
-        const ui = JSON.parse(localStorage.getItem(k) || '{}');
-        ui.codeHidden = true;
-        ui.editorTabs = { tabs: [], active: null, manual: true };
-        ui.editorState = 1;
-        localStorage.setItem(k, JSON.stringify(ui));
-      }
-    } catch {}`,
-  });
   page.on('Runtime.exceptionThrown', (p) => {
     const text = p.exceptionDetails.exception?.description || p.exceptionDetails.text || '';
-    // The editor iframe is a separately served VS Code build; a failure there
-    // is not this page's leak behavior.
-    if (/\/vscode\//.test(text) || /\/vscode\//.test(p.exceptionDetails.url || '')) return;
     problem(`页面异常：${text}`);
   });
   await page.send('Page.navigate', { url: `${BASE}/?t=${token}` });

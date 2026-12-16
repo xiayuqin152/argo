@@ -61,6 +61,14 @@ type entry struct {
 	kind      Kind
 }
 
+type readState byte
+
+const (
+	readComplete readState = iota // includes binary files and files without symbols
+	readTooLarge
+	readFailed // keep the previous symbols, retry when this path is next examined
+)
+
 // fileData is the immutable per-file record. A snapshot shares fileData
 // values with the next snapshot; updates replace whole records.
 type fileData struct {
@@ -68,9 +76,17 @@ type fileData struct {
 	lang     Lang
 	mtime    int64 // UnixNano
 	size     int64
+	read     readState
 	blob     string // verified Git blob oid of the extracted content; empty for dirty/untracked files
 	syms     []entry
 	symBytes uint64 // precomputed symbol estimate for O(Roots) Manager.Stats
+}
+
+func (f *fileData) reusable(limit int64, blob string) bool {
+	if f.size > limit {
+		return f.read == readTooLarge
+	}
+	return f.read == readComplete && (blob == "" || f.blob == blob)
 }
 
 // nameRef is a pointer-free index entry (16 bytes, zero GC pointer scanning)
@@ -87,6 +103,8 @@ type blobKey struct {
 }
 
 type snapshot struct {
+	dir      directoryID // physical directory this listing belongs to
+	realRoot string      // physical path at publication, for matching overlapping roots
 	files    []*fileData // sorted by path
 	goMods   []*fileData // LangGoMod files, sorted by path
 	symbols  int
@@ -335,6 +353,26 @@ func (x *rootIndex) setState(s State, err error) {
 	x.mu.Unlock()
 }
 
+// A saved root can be replaced or its symlink retargeted without a watch
+// event or a HEAD change. Hide the old directory immediately and request
+// a full refresh only on the first query that notices the replacement.
+func (x *rootIndex) currentSnapshot() (snap *snapshot, refresh bool) {
+	snap = x.snap.Load()
+	if snap.realRoot == "" { // no listing published yet
+		return snap, false
+	}
+	if dir, err := directoryOf(x.root); err == nil && dir == snap.dir {
+		return snap, false
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	refresh = x.snap.Load() == snap && !x.updated.IsZero()
+	if refresh {
+		x.state, x.err, x.updated = StateIndexing, nil, time.Time{}
+	}
+	return &snapshot{}, refresh
+}
+
 func fileEstBytes(f *fileData) uint64 {
 	return uint64(len(f.path)) + fileEstimateBytes + f.symBytes
 }
@@ -357,7 +395,7 @@ func (x *rootIndex) publish() {
 	if len(goMods) > 1 {
 		sort.Slice(goMods, func(i, j int) bool { return goMods[i].path < goMods[j].path })
 	}
-	x.snap.Store(&snapshot{files: files, goMods: goMods, symbols: n, estBytes: est})
+	x.snap.Store(&snapshot{dir: x.dir, realRoot: gitx.RealPath(x.root), files: files, goMods: goMods, symbols: n, estBytes: est})
 }
 
 const maxIncrementalDelta = 64
@@ -452,7 +490,7 @@ func (x *rootIndex) publishDelta(changed []string) {
 	if len(goMods) == 0 {
 		goMods = nil
 	}
-	nextSnap := &snapshot{files: files, goMods: goMods, symbols: symbols, estBytes: est}
+	nextSnap := &snapshot{dir: x.dir, realRoot: gitx.RealPath(x.root), files: files, goMods: goMods, symbols: symbols, estBytes: est}
 	if base != nil && len(excluded)+len(added) <= maxIncrementalDelta {
 		nextSnap.nameBase = base
 		nextSnap.nameExcluded = excluded
@@ -500,7 +538,7 @@ func (x *rootIndex) sync(ctx context.Context, paths []string) error {
 	if len(removed) > 0 {
 		changed = append(changed, removed...)
 	}
-	if len(changed) > 0 || x.snap.Load() == nil {
+	if prev := x.snap.Load(); len(changed) > 0 || prev.realRoot == "" || prev.dir != x.dir {
 		if len(changed) > 0 && len(changed) <= maxIncrementalDelta {
 			x.publishDelta(changed)
 		} else {
@@ -536,14 +574,21 @@ func (x *rootIndex) finish(ctx context.Context, start time.Time, limits listingL
 // plan computes the files to examine. Caller holds opMu.
 func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []string, listingLimits, error) {
 	limits := x.listingLimits
+	if err := ctx.Err(); err != nil {
+		return nil, nil, limits, err
+	}
 	dir, err := directoryOf(x.root)
 	if err != nil {
 		return nil, nil, limits, err
 	}
+	var maxGenerated int
+	if len(x.cfg.include) > 0 {
+		maxGenerated = x.cfg.maxGen
+	}
 	// Replacing a directory (or retargeting its alias) can preserve every
 	// relative path, size and mtime. Only reuse files from the same root.
 	if paths == nil || dir != x.dir {
-		l, err := listFiles(ctx, x.root, x.cfg.maxFiles, nil)
+		l, err := listFiles(ctx, x.root, x.cfg.maxFiles, maxGenerated, nil)
 		if err != nil {
 			return nil, nil, limits, err
 		}
@@ -582,6 +627,9 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []stri
 	}
 	rels := make(map[string]bool, len(paths))
 	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, limits, err
+		}
 		r, ok := x.rel(p)
 		if !ok {
 			continue
@@ -600,6 +648,9 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []stri
 	validDir := gitx.NewWorktreeDirCheck(x.root)
 nextPath:
 	for r := range rels {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, limits, err
+		}
 		if underPath(rels, path.Dir(r)) {
 			continue // the parent event covers this subtree
 		}
@@ -647,7 +698,7 @@ nextPath:
 	room := x.cfg.maxFiles - len(x.files) + len(stale)
 	if len(toList) > 0 && (room > 0 || x.overflow == "") {
 		var err error
-		l, err = listFiles(ctx, x.root, room, toList)
+		l, err = listFiles(ctx, x.root, room, maxGenerated, toList)
 		if errors.Is(err, syscall.E2BIG) {
 			// Long pathspecs or a large environment can still exceed ARG_MAX.
 			return x.plan(ctx, nil)
@@ -682,6 +733,10 @@ nextPath:
 	generatedRoom = min(generatedRoom, room-len(l.paths))
 	if x.genOverflow != "" && generatedRoom > 0 {
 		return x.plan(ctx, nil)
+	}
+	// A deletion can bypass both listing and workers. Check before committing it.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, limits, err
 	}
 	if len(x.cfg.include) > 0 && l.gitDir != "" && limits.overflow == "" {
 		scope, err := generatedScope(ctx, x.root, x.cfg.include, toList, dirs, want)
@@ -828,11 +883,12 @@ func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncRe
 		return syncResult{path: j.path, changed: j.old != nil}
 	}
 	mtime, size := info.ModTime().UnixNano(), info.Size()
-	if j.old != nil && j.old.mtime == mtime && j.old.size == size && (j.blob == "" || j.old.blob == j.blob) {
+	if j.old != nil && j.old.mtime == mtime && j.old.size == size && j.old.reusable(x.cfg.maxFileSize, j.blob) {
 		return syncResult{path: j.path, fd: j.old}
 	}
 	fd := &fileData{path: j.path, lang: lang, mtime: mtime, size: size}
 	if size > x.cfg.maxFileSize {
+		fd.read = readTooLarge
 		return syncResult{path: j.path, fd: fd, changed: true}
 	}
 	var bufPtr *[]byte
@@ -840,11 +896,24 @@ func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncRe
 		bufPtr = &sc.readBuf
 	}
 	content, info2, ok, err := readSourceInto(abs, x.cfg.maxFileSize, bufPtr)
-	if err != nil && errors.Is(err, fs.ErrNotExist) {
-		return syncResult{path: j.path, changed: j.old != nil}
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return syncResult{path: j.path, changed: j.old != nil}
+		}
+		if j.old == nil || j.old.read == readFailed {
+			return syncResult{path: j.path, fd: j.old}
+		}
+		// A changed Git blob can be the only sign of an edit, and a
+		// subsequent path-only update won't have the blob to compare.
+		*fd = *j.old
+		fd.read = readFailed
+		return syncResult{path: j.path, fd: fd, changed: true}
 	}
 	if info2 != nil {
 		fd.mtime, fd.size = info2.ModTime().UnixNano(), info2.Size()
+		if fd.size > x.cfg.maxFileSize {
+			fd.read = readTooLarge
+		}
 	}
 	if ok {
 		var h1, h256 hash.Hash
@@ -872,8 +941,7 @@ func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncRe
 			fd.symBytes = sumSymbolBytes(fd.syms)
 		}
 	}
-	// Skipped files (too large, binary, unreadable) are kept with no symbols
-	// so they are not read again until they change.
+	// Deliberate skips (too large or binary) are cacheable.
 	return syncResult{path: j.path, fd: fd, changed: true}
 }
 

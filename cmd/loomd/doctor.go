@@ -36,7 +36,6 @@ import (
 	"loom/internal/skills"
 	"loom/internal/statefile"
 	"loom/internal/supervise"
-	"loom/internal/vscode"
 	"loom/internal/workspace"
 )
 
@@ -233,23 +232,9 @@ func collectDoctor(ctx context.Context, f *features) diagnosticReport {
 	if rg.Detail == "" {
 		rg.Status, rg.Detail, rg.Remedy = "error", "未安装", "argo rg install 或 argo setup"
 	}
-	vs := doctorCheck{ID: "vscode", Label: "VS Code", Status: "ok"}
-	if runtime.GOOS == "darwin" {
-		vs.Detail = "本地模式不提供内置编辑器（D39）；远程模式会自动安装"
-	} else {
-		l, err := vscode.DefaultLayout()
-		if err != nil {
-			vs.Status, vs.Detail = "error", err.Error()
-		} else {
-			vs.Detail = vscode.Version + " · " + l.Install
-			if !l.Ready() {
-				vs.Status, vs.Detail, vs.Remedy = "error", "未安装或不完整："+vs.Detail, "argo vscode install 或 argo setup"
-			}
-		}
-	}
 
 	wg.Wait()
-	r.Checks = append(r.Checks, gw, cert, inotify, rg, vs)
+	r.Checks = append(r.Checks, gw, cert, inotify, rg)
 	r.Checks = append(r.Checks, procs...)
 	r.Checks = append(r.Checks, clis...)
 	r.Checks = append(r.Checks, envChecks...)
@@ -871,14 +856,43 @@ func doctorProcesses(serving bool, warnings []statefile.Warning, loadRoots func(
 	}()
 	stateCheck := doctorStateWarnings(serving, warnings)
 	wg.Wait()
-	return append([]doctorCheck{
+	checks := []doctorCheck{
 		ptydCheck,
 		herdrCheck,
 		superviseCheck,
 		diskCheck,
 		stateCheck,
 		logCheck,
-	}, freezeChecks...)
+	}
+	if check := legacyEditorCheck(state); check != nil {
+		checks = append(checks, *check)
+	}
+	return append(checks, freezeChecks...)
+}
+
+// The old editor supervisor survived a serve restart. Its PID file also
+// survived normal exits, so only the held lock is evidence of a live editor.
+// It may still own unsaved work. Never signal it or remove its data here.
+func legacyEditorCheck(state string) *doctorCheck {
+	f, err := os.OpenFile(filepath.Join(state, "vscode", "vscode.pid"), os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err == nil {
+		defer f.Close()
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+	}
+	c := &doctorCheck{ID: "legacy-editor", Label: "旧版编辑器"}
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		c.Status, c.Detail = "warn", "旧版内嵌编辑器仍在运行"
+		c.Remedy = "保存旧窗口里的文件后，使用升级前的 Argo 程序执行 vscode stop。现有终端会保留。"
+	} else {
+		c.Status, c.Detail = "unknown", err.Error()
+	}
+	return c
 }
 
 // doctorHerdrCore reports the resolved herdr-core binary/seed version and live

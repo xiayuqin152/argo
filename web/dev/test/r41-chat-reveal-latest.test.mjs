@@ -1107,9 +1107,9 @@ test('R41-W05: FloatingTerminal.show(), terminals.revealVisibleChats(), and main
   revealVisibleChats();
   assert.deepEqual(revealed, [], 'revealVisibleChats skips while pendingNewTab hides active tab');
 
-  // Part C: main.js syncCenterReveal() fires term.revealVisibleChats() on closing Settings & exiting Code Focus.
+  // Part C: main.js syncCenterReveal() fires term.revealVisibleChats() on closing Settings.
   const mainSrc = readJS('main.js');
-  const layoutSlice = slice(mainSrc, 'let lastCodeVisible = null;', 'let refitRaf = 0;');
+  const layoutSlice = slice(mainSrc, 'function applyLayout() {', 'let refitRaf = 0;');
   const settingsStart = mainSrc.indexOf("bus.on('settings-visibility',");
   const settingsSlice = mainSrc.slice(settingsStart, mainSrc.indexOf('\n});', settingsStart) + '\n});'.length);
   const events = new Map();
@@ -1136,8 +1136,8 @@ test('R41-W05: FloatingTerminal.show(), terminals.revealVisibleChats(), and main
   const app = {
     wsId: 'ws-1',
     projects: [{ id: 'p1' }],
-    settings: { rightPanel: 'editor', sidebarWidth: 240, filesPanelWidth: 300 },
-    ui: { codeHidden: false, codeFocused: false, sidebarHidden: false, sizes: { sidebar: 240, code: 0.45 } },
+    settings: { rightPanel: 'files', sidebarWidth: 240, filesPanelWidth: 300 },
+    ui: { sidebarHidden: false, sizes: { sidebar: 240 } },
   };
   const mainEl = makeEl();
   const mainSandbox = vm.createContext({
@@ -1146,22 +1146,17 @@ test('R41-W05: FloatingTerminal.show(), terminals.revealVisibleChats(), and main
     mainEl,
     settingsEl: makeEl(),
     sideEl: makeEl(),
-    codeEl: makeEl(),
     fileEl: makeEl(),
-    openEditor: makeEl(),
     filesPane: makeEl(),
     historyPane: makeEl(), delegatesPane: makeEl(),
     sashFiles: makeEl(),
     sashLeft: makeEl(),
-    sashCode: makeEl(),
-    panelTabs: ['editor', 'history', 'delegates'].map(panel => ({ ...makeEl(), dataset: { panel } })),
+    panelTabs: ['files', 'history', 'delegates'].map(panel => ({ ...makeEl(), dataset: { panel } })),
     document: { body: makeEl() },
     files: { rightPanel: () => app.settings.rightPanel },
-    hasCap: () => true,
-    CAP: { editor: 'editor' },
-    codeColumnVisible: (u, projects) => projects > 0 && !u.codeHidden,
     setSidebarWidth() {},
-    sideWidth: () => 240,
+    sideWidth: () => 240, SIDEBAR_WIDTH: { min: 200 },
+    compactWindow: { matches: false }, sidebarDrawer: false, panelShade: makeEl(),
     term: { refitAll() {}, revealVisibleChats() { revealCalls++; } },
     refitRaf: 0,
     requestAnimationFrame: () => 1,
@@ -1179,25 +1174,6 @@ test('R41-W05: FloatingTerminal.show(), terminals.revealVisibleChats(), and main
   assert.equal(mainEl.classList.contains('settings-active'), false);
   assert.equal(revealCalls, 1, 'closing Settings synchronously calls term.revealVisibleChats()');
 
-  // Enter then exit Code Focus -> reveals once on exit.
-  app.ui.codeFocused = true;
-  applyLayout();
-  assert.equal(mainEl.classList.contains('code-focus'), true);
-  assert.equal(revealCalls, 1);
-  app.ui.codeFocused = false;
-  applyLayout();
-  assert.equal(mainEl.classList.contains('code-focus'), false);
-  assert.equal(revealCalls, 2, 'exiting Code Focus synchronously calls term.revealVisibleChats()');
-
-  // Open + close Settings while STILL in Code Focus -> waits until Code Focus exits too!
-  app.ui.codeFocused = true;
-  applyLayout();
-  bus.emit('settings-visibility', true);
-  bus.emit('settings-visibility', false);
-  assert.equal(revealCalls, 2, 'closing Settings while Code Focus still hides #center does not spuriously reveal');
-  app.ui.codeFocused = false;
-  applyLayout();
-  assert.equal(revealCalls, 3, 'exiting Code Focus after Settings closed reveals #center once');
 });
 
 test('R41-W06: ChatRail.onTrackWheel marks scroll intent with away polarity and ChatRail.activate cancels layout pin + clears stuck before scrollTop mutation', async (t) => {
@@ -2333,4 +2309,3 @@ test('CSL-6: stale pendingScrollRestore is cleared across explicit navigation/re
   probes[3].resolve({ identity: { ...identity, session: 's-4' }, source: 'src-1' });
   await Promise.all([p4, loadBeforeP]);
 });
-

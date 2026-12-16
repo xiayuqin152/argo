@@ -63,7 +63,7 @@ function rulesGroup(a, kit) {
     const inside = inWorkspace(app.ws?.roots, r.path);
     const open = inside ? () => bus.emit('open-path', { ctx: contextOfRun(a.run), path: r.path }) : () => previewRule(a.run, r.path, name);
     list.append(h('div.list-row.kit-rule', {
-      role: 'listitem', tabindex: '0', title: `${r.path}\n${inside ? '点击在 VS Code 中打开' : '不在工作区内：点击只读预览'}`,
+      role: 'listitem', tabindex: '0', title: `${r.path}\n${inside ? '在代码区打开' : '不在工作区内：点击只读预览'}`,
       'aria-label': `${inside ? '打开' : '预览'}规则文件 ${name}${mark ? '，' + mark.text : ''}`,
       dataset: { path: r.path, changed: r.changed ? '1' : '', missing: r.missing ? '1' : '' },
       onclick: open,

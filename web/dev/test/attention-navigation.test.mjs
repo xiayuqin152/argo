@@ -114,7 +114,7 @@ function page({ showTab = async () => false, attachBackground = async () => fals
     attachBackgroundSession: attachBackground, openSessionView() {}, overview: { openOverview() {} }, openSessions() {},
     browser: { showTab }, openForkDialog, toast: (...args) => warnings.push(args),
   };
-  const entry = cut(main, '  attention: (target, intent = beginNavigation()) => ready.then(async () => {', '\n  }),\n});') + '\n  }),';
+  const entry = cut(main, '  attention: (target, intent = beginNavigation()) => ready.then(async () => {', '\n  }),\n}') + '\n  }),';
   const attention = vm.runInNewContext('let userMoved = false;\n'
     + cut(main, 'async function openWorkspace(', '\n// U133 P2:')
     + '\n' + cut(main, 'const attentionIO = {', '\ninstallKeys({')
@@ -138,6 +138,7 @@ function page({ showTab = async () => false, attachBackground = async () => fals
     + 'const moveSuperseded = (seq) => seq !== moveSeq && seq !== committedSeq;\n'
     + cut(main, 'async function focusHost(', '\nlet routerWarnedAt =') + '\nfocusHost;', {
     app, beginNavigation, navigationIntent, activeHostID, setActiveHost, HostScopedMap, clearTimeout,
+    pageHostID: () => A, boot: { capabilities: [] },
     readRouter, warnRouterProblem() {}, hostDirectory: () => new Map([[A, {}], [B, {}]]),
     hostView: (id) => ({ id, online: true, capabilities: [] }), saveUiNow() {}, listsRead: new Set(), noteCatalog() {},
     catalogOf: () => ({ projects: [], workspaces: [{ id: target.ws }, { id: 'other-ws' }, { id: 'user-ws' }] }),
@@ -621,7 +622,7 @@ test('owned context changes and passive redraws keep the originating navigation 
 
 test('real user input cancels pending focus while programmatic input keeps its own intent', () => {
   const handlers = new Map();
-  vm.runInNewContext('let userMoved = false;\n' + cut(source('main.js'), "for (const ev of ['pointerdown', 'keydown'])", '// Capabilities, home directory'), {
+  vm.runInNewContext('let userMoved = false;\n' + cut(source('main.js'), "for (const ev of ['pointerdown', 'keydown'])", '// Capabilities and home directory'), {
     beginNavigation, window: { addEventListener: (type, handler) => handlers.set(type, handler) },
   });
   for (const type of ['pointerdown', 'keydown']) {

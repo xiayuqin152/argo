@@ -16,11 +16,41 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/artifact"
 	"loom/internal/ptyd"
 )
 
 func downloadURL(ws, path, terminal string) string {
 	return "/api/download?" + url.Values{"ws": {ws}, "path": {path}, "terminal": {terminal}}.Encode()
+}
+
+func TestArtifactAndDownloadRanges(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	e.s.extras = []Registrar{&artifact.Service{Store: e.s.WS}}
+	path := filepath.Join(root, "preview.html")
+	query := "?" + url.Values{"ws": {ws}, "path": {path}}.Encode()
+	for _, tc := range []struct {
+		content, bounds string
+		status          int
+		span, body      string
+	}{
+		{"", "bytes=-4", 200, "", ""},
+		{"", "bytes=0-1,-4,-1", 200, "", ""},
+		{"abcdef", "bytes=-0", 416, "bytes */6", ""},
+		{"abcdef", "bytes=0-0,-0", 206, "bytes 0-0/6", "a"},
+		{"abcdef", "bytes=9-, -00, 4-9", 206, "bytes 4-5/6", "ef"},
+		{"abcdef", "bytes=-4", 206, "bytes 2-5/6", "cdef"},
+	} {
+		write(t, path, tc.content)
+		for _, route := range []string{"/api/artifact", "/api/download"} {
+			w := e.do("GET", route+query, nil, bearer, func(r *http.Request) { r.Header.Set("Range", tc.bounds) })
+			if w.Code != tc.status || w.Header().Get("Content-Range") != tc.span ||
+				tc.status != 416 && (w.Body.String() != tc.body || w.Header().Get("Content-Length") != strconv.Itoa(len(tc.body))) {
+				t.Errorf("%s %s on %d bytes: got %d %q, length %q, body %q", route, tc.bounds, len(tc.content),
+					w.Code, w.Header().Get("Content-Range"), w.Header().Get("Content-Length"), w.Body)
+			}
+		}
+	}
 }
 
 func TestPreviewStampDetectsAtomicReplacement(t *testing.T) {

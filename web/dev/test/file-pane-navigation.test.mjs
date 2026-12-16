@@ -23,7 +23,7 @@ test('a superseded Markdown denial cannot downgrade the replacement read or its 
   assert.equal(first.signal.aborted, true);
   first.reject(denied(403)); await flush();
   assert.equal(reads(f, 'download').length, 0, 'superseded Markdown denial must not start a fallback download');
-  assert.notEqual(pane.readonlyMarkdown, true, 'superseded denial must not change the current reader mode');
+  assert.notEqual(pane.readonlyText, true, 'superseded denial must not change the current reader mode');
   reads(f, 'markdown')[1].resolve(snapshot('replacement text', 'r2'));
   assert.equal(await replacement, true);
   const next = pane.load();
@@ -42,7 +42,7 @@ test('a closed Markdown pane drops a late fallback denial without starting anoth
   pending.reject(denied(400)); await flush();
   assert.equal(pending.signal.aborted, true);
   assert.equal(reads(f, 'download').length, 0, 'closed Markdown pane must not start a fallback download');
-  assert.notEqual(pane.readonlyMarkdown, true);
+  assert.notEqual(pane.readonlyText, true);
   assert.equal(pane.statusEl.textContent, status);
 });
 
@@ -71,7 +71,7 @@ test('a current Markdown denial still loads a bounded read-only preview', async 
   fallback.resolve({ ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => bytes.buffer });
   await flush();
   assert.equal(pane.text, 'read-only Markdown');
-  assert.equal(pane.readonlyMarkdown, true);
+  assert.equal(pane.readonlyText, true);
   assert.equal(pane.edit, undefined);
   assert.equal(pane.saveButton.getAttribute('hidden'), '');
   assert.doesNotMatch(pane.statusEl.textContent, /读取中|读取失败/);

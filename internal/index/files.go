@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -39,7 +40,7 @@ func isGitRoot(root string) bool {
 // otherwise a directory walk that skips hidden directories, node_modules and
 // nested git checkouts (those are roots of their own). Only files with a known
 // language are returned. pathspec restricts git listings (nil: all).
-func listFiles(ctx context.Context, root string, maxFiles int, pathspec []string) (listing, error) {
+func listFiles(ctx context.Context, root string, maxFiles, maxGenerated int, pathspec []string) (listing, error) {
 	gitDir, hasDotGit, err := gitx.RootGitDir(ctx, root)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -52,7 +53,7 @@ func listFiles(ctx context.Context, root string, maxFiles int, pathspec []string
 		return walkPathspec(ctx, root, maxFiles, pathspec)
 	}
 	if hasDotGit {
-		l, err := gitListFiles(ctx, root, gitDir, maxFiles, pathspec)
+		l, err := gitListFiles(ctx, root, gitDir, maxFiles, maxGenerated, pathspec)
 		if err == nil {
 			l.gitDir = gitDir
 			return l, nil
@@ -111,7 +112,7 @@ func inNestedCheckout(root, p string) bool {
 	return false
 }
 
-func gitListFiles(ctx context.Context, root, gitDir string, maxFiles int, pathspec []string) (listing, error) {
+func gitListFiles(ctx context.Context, root, gitDir string, maxFiles, maxGenerated int, pathspec []string) (listing, error) {
 	// -t tags each record (H cached, S skip-worktree, ? untracked): files
 	// outside a partial checkout's directory set are in the index but not on
 	// disk, so they are not candidates.
@@ -152,6 +153,20 @@ func gitListFiles(ctx context.Context, root, gitDir string, maxFiles int, pathsp
 	out := listing{blobs: map[string]string{}}
 	seen := map[string]bool{}
 	validDir := gitx.NewWorktreeDirCheck(resolved)
+	// --cached includes unstaged deletions. Let workers drop them unless
+	// they could displace a live file, including a later generated file.
+	checkFiles := false
+	missing := func(p string) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		info, err := os.Lstat(filepath.Join(resolved, filepath.FromSlash(p)))
+		if err == nil && info.Mode().IsRegular() {
+			return false
+		}
+		delete(out.blobs, p)
+		return true
+	}
 	r := bufio.NewReaderSize(stdout, 1<<16)
 	var scratch []byte
 	for {
@@ -183,6 +198,13 @@ func gitListFiles(ctx context.Context, root, gitDir string, maxFiles int, pathsp
 		if len(pBytes) > 0 && LangOf(string(pBytes)) != "" {
 			p := string(pBytes)
 			if !seen[p] && !skipComponent(p) && validDir(path.Dir(p)) {
+				if !checkFiles && len(out.paths)+1 >= maxFiles-maxGenerated {
+					out.paths = slices.DeleteFunc(out.paths, missing)
+					checkFiles = true
+				}
+				if checkFiles && missing(p) {
+					continue
+				}
 				seen[p] = true // --cached lists unmerged files once per stage
 				if len(out.paths) >= maxFiles {
 					out.overflow = p

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -106,6 +107,8 @@ func expectClosedNow(t *testing.T, conn net.Conn, what string) {
 func TestBannedStrangerIsClosedAtAccept(t *testing.T) {
 	e := newEnv(t, nil)
 	mac := e.pair()
+	// With the clock fixed, this unrelated refusal sorts before the scanner's.
+	e.brokenHandshakes("127.0.0.1", 1)
 	const scanner = "127.0.0.2"
 	e.ban(scanner)
 
@@ -121,8 +124,11 @@ func TestBannedStrangerIsClosedAtAccept(t *testing.T) {
 	if !strings.Contains(e.log.String(), scanner+" refused: banned, closed before the TLS handshake") {
 		t.Fatalf("closing a banned stranger was not logged:\n%s", e.log.String())
 	}
-	if n := e.g.Refusals().Sources[0]; n.Address != scanner || n.Counts[RefusalBanned] < 2 || !n.Banned {
-		t.Fatalf("refusal record: %+v", n)
+	sources := e.g.Refusals().Sources
+	if !slices.ContainsFunc(sources, func(s RefusalSource) bool {
+		return s.Address == scanner && s.Counts[RefusalBanned] >= 2 && s.Banned
+	}) {
+		t.Fatalf("refusal record for %s: %+v", scanner, sources)
 	}
 
 	if o := mac.mustOpen(map[string]any{"op": "token"}); o.reply["token"] != testAPIToken {

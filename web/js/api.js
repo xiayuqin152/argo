@@ -443,6 +443,17 @@ export function createApi(hostClient) {
   reviewSent: (ws, run) => req('GET', `/api/review/sent?${qs({ ws, run })}`, undefined, { quiet: true }),
   reviewAgentRepos: (ws, run, signal) => req('GET', `/api/review/agent-repos?${qs({ ws, run })}`, undefined, { signal, quiet: true }),
   reviewFiles: (params, signal) => req('GET', `/api/review/files?${qs(params)}`, undefined, { signal, quiet: true }),
+  reviewViewed: (scope, signal) => req('GET', `/api/review/viewed?${qs(scope)}`, undefined, { signal, quiet: true }),
+  setReviewViewed: data => req('POST', '/api/review/viewed', data),
+  reviewNotes: (scope, signal) => req('GET', `/api/review/notes?${qs(scope)}`, undefined, { signal, quiet: true }),
+  reviewNote: (ws, id, signal) => req('GET', `/api/review/notes/${enc(id)}?${qs({ ws })}`, undefined, { signal, quiet: true }),
+  addReviewNote: data => req('POST', '/api/review/notes', data),
+  updateReviewNote: (id, data) => req('PUT', `/api/review/notes/${enc(id)}`, data),
+  deleteReviewNote: (ws, id) => req('DELETE', `/api/review/notes/${enc(id)}?${qs({ ws })}`),
+  replyReviewNote: (id, data) => req('POST', `/api/review/notes/${enc(id)}/reply`, data),
+  sendReviewNotes: data => req('POST', '/api/review/notes/send', data),
+  confirmReviewSend: data => req('POST', '/api/review/notes/send/confirm', data),
+  reviewMrOpen: (data, signal) => req('POST', '/api/review/mr/open', data, { signal, quiet: true }),
   reviewPatch: (params, signal) => req('GET', `/api/review/patch?${qs(params)}`, undefined, { signal, quiet: true }),
   reviewLoose: (ws, run) => req('GET', `/api/review/agent-loose?${qs({ ws, run })}`, undefined, { quiet: true }),
   reviewLooseDelete: (ws, run, name) => req('POST', '/api/review/agent-loose/delete', { ws, run, name }),
@@ -603,6 +614,14 @@ export function createApi(hostClient) {
   // FT131-03: what a directory zip would hold → {name, files, bytes, skipped, confirm}
   dirPlan: ({ ws, path, terminal }) => req('GET', `/api/download/dir/plan?${qs({ ws, path, terminal })}`, undefined, SLOW_READ),
   stat: (ws, path, signal) => req('GET', `/api/stat?${qs({ ws, path })}`, undefined, { signal, quiet: true, ...SLOW_READ }),
+  sourceContent: (ws, path, signal, { conditional } = {}) => req('GET', `/api/files/text?${qs({ ws, path })}`, undefined, { signal, quiet: true, conditional }),
+  saveSourceContent: (ws, path, text, revision) => req('PUT', `/api/files/text?${qs({ ws, path })}`, { text }, { headers: { 'If-Match': revision } }),
+  indexSymbols: (ws, roots, q, signal) => req('GET', `/api/index/symbols?${qs({ ws, roots, q })}`, undefined, { signal, quiet: true }),
+  indexDocument: (action, file, roots, text, signal) => {
+    const { ws, path, line, column } = file;
+    return req('POST', `/api/index/${action}?${qs({ ws, roots, path, line, column })}`, { text }, { signal, quiet: true });
+  },
+  codeSelection: (selection) => req('POST', '/api/ui/selection', selection, { quiet: true }),
   markdownContent: (ws, path, signal, { conditional } = {}) => req('GET', `/api/files/content?${qs({ ws, path })}`, undefined, { signal, quiet: true, ...(conditional ? { conditional } : {}) }),
   saveMarkdownContent: (ws, path, text, revision) => req('PUT', `/api/files/content?${qs({ ws, path })}`, { text }, { headers: { 'If-Match': revision } }),
   fileTree: (ws, path, signal) => req('GET', `/api/files/tree?${qs({ ws, path })}`, undefined, { signal }),
@@ -621,11 +640,7 @@ export function createApi(hostClient) {
   restoreAbortBackup: (ws, root, ref) => req('POST', '/api/git/abort/restore', { ws, root, ref }),
   gitObjects: (body) => req('POST', '/api/git/objects', body, { quiet: true, ...SLOW_READ }), // FT80-01
   indexStatus: (ws, roots) => req('GET', `/api/index/status?${qs({ ws, roots })}`, undefined, { quiet: true }),
-  vscodeUrl: (ws, context, roots, frame, options) => req('GET', `/api/vscode/url?${qs({ ws, context, roots, frame })}`, undefined, options),
-  codeContext: (body) => req('POST', '/api/vscode/context', body),
-  editorWindow: (body, options) => req('POST', '/api/vscode/editor', body, options),
-  codeImage: (body) => req('POST', '/api/vscode/image', body),
-  manualCodeContext: (run, ws, context, path, source) => req('POST', `/api/agents/${enc(run)}/ide/manual-context`, { ws, context, path, source }),
+  manualCodeContext: (run, ws, context, path) => req('POST', `/api/agents/${enc(run)}/ide/manual-context`, { ws, context, path }),
   terminals: (ws, context, opts) => waitingSeenRead(hostClient.hostID, async () => {
     const query = qs({ ws, context });
     return cloneEnvelope(await req('GET', `/api/terminals${query ? '?' + query : ''}`, undefined, opts));

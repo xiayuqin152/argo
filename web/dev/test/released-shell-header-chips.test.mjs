@@ -162,14 +162,14 @@ async function loadChipModules() {
     './fork-model.js': { groupProfiles: () => [], defaultTarget: () => '', otherTarget: () => '', contextChoices: () => [], slimWorthy: () => false, previewQuery: () => ({}), previewSummary: () => '', handOffOffered: () => false, modeLabel: () => '', forkBody: () => ({}), pushRecent: () => [], forkLabel: () => '', forksOf: () => [], pushAsked: () => [], retryBody: () => ({}), PLACEMENTS: [], CONTEXT_NOTE: '', HANDOFF_CONTEXTS: [] },
     './websearch-model.js': { webSearchHint: () => '' },
     './repo-hint.js': { noRepoToast: noop },
-    './vsbridge.js': { sendToCode: noop, onBridge: noop, sendBridge: noop },
-    './vscode.js': { editorTab: () => null, prepareReview: async () => ({ context: 'root:/repo' }) },
     './caps.js': { hasCap: () => true, CAP: { editor: 'editor' } },
     './sidebar.js': { extendSidebar: noop },
     './manual-agents.js': { deliverableAgents: () => [], targetKey: () => '' },
     './agentstate.js': { sinceOf: () => '' },
     './contexts.js': { contextRoots: () => [], contextLabel: () => ({ name: '' }), contextOf: () => '', contextExists: () => true, parseKey: () => null, editorRoots: () => [] },
-    './review-format.js': { reviewMessage: () => ({}), agentRepoLabel: () => '', pickedTarget: () => ({}), requestIdOk: () => true, followAnswer: () => null, cleanNote: (s) => s },
+    './review-format.js': { agentRepoLabel: () => '', followAnswer: () => null, cleanNote: s => s },
+    './link.js': { newAttemptID: () => 'request' },
+    './review-send.js': { dispatchNotes: noop },
   };
 
   const modules = new Map();

@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,27 +26,29 @@ import (
 
 // Service is the review feature of loomd serve: HTTP routes (Register),
 // control methods for the agent CLI (RegisterControl), and the event
-// stream the page and the VS Code bridge listen on.
+// stream the page listens on.
 type Service struct {
 	WS    *workspace.Store
 	Notes *Notes
 	// MR is the optional code-host backend of MR review (nil: no MR review).
 	MR  MRBackend
 	Exe string // loomd, for read-only answer tasks
-	// Open delivers an 「打开审阅视图」 request to the Loom client. nil uses
-	// the review event stream; either way, no listener means the Mac app is
-	// not connected (control.CodeDisconnected).
-	Open func(ctx context.Context, ev Event) error
+	// Open asks one workspace page to show a review and waits for its receipt.
+	Open func(context.Context, control.Request, Event) error
 	// StartTask starts a background task (startReadonlyTask by default).
 	StartTask func(cli, name, workdir, prompt, executable string) (providers.TaskMeta, error)
+	// CheckSendTarget validates a terminal selection against the live workspace.
+	CheckSendTarget func(ctx context.Context, ws string, to SentTo) error
 	// OnAgentReply is told when an Agent answers a note through `loomd review
 	// reply` (WF-08: the page notes it once on that Agent's pane head).
 	OnAgentReply func(run string, n Note)
 
 	hub hub
 
+	reviewWriters sync.Map // repository root → last queued writer's done channel
+
 	sendMu       sync.Mutex
-	pendingSends map[string]pendingSend // requestId → delivery prepared, not sent yet
+	pendingSends map[string]pendingSend // completed IDs keep only their expiry until the TTL
 
 	submitMu   sync.Mutex
 	submitting map[string]bool // MR URL → a submit is running
@@ -124,20 +126,18 @@ func (h *hub) publish(ev Event) int {
 	return n
 }
 
-func (s *Service) open(ctx context.Context, ev Event) error {
+func (s *Service) open(ctx context.Context, req control.Request, ev Event) error {
 	if s.Open != nil {
-		return s.Open(ctx, ev)
+		// Independent review listeners can handle the request when there
+		// was no page. Never redeliver a rejected or unconfirmed action.
+		if err := s.Open(ctx, req, ev); control.ExitCode(err) != control.CodeDisconnected {
+			return err
+		}
 	}
 	if s.hub.publish(ev) == 0 {
 		return control.Disconnected("审阅视图")
 	}
 	return nil
-}
-
-// SubscribeNotes delivers thread changes (type "notes") until cancel. After
-// an overflow it delivers type "resync": the consumer must re-read all notes.
-func (s *Service) SubscribeNotes() (<-chan Event, func()) {
-	return s.hub.subscribe("")
 }
 
 func (s *Service) notify(ws, repo, id, change string) {
@@ -221,7 +221,7 @@ func fileLines(ctx context.Context, ws workspace.Workspace, repo, ref, path stri
 		}
 		f, err := paths.OpenRegular(r.Real, os.O_RDONLY, 0)
 		if errors.Is(err, paths.ErrNotRegular) {
-			return nil, invalid("%s 不是普通文件", path)
+			return nil, fmt.Errorf("%w：%s %w", errInvalid, path, paths.ErrNotRegular)
 		}
 		if err != nil {
 			return nil, err
@@ -247,7 +247,7 @@ func fileLines(ctx context.Context, ws workspace.Workspace, repo, ref, path stri
 
 // anchorOf takes the selected lines and 3 lines of context on each side.
 func anchorOf(lines []string, start, end int) (Anchor, error) {
-	if start < 1 || end < start || end > len(lines) {
+	if !validLineRange(start, end) || end > len(lines) {
 		return Anchor{}, invalid("行号超出文件范围（共 %d 行）", len(lines))
 	}
 	a := Anchor{Selected: strings.Join(lines[start-1:end], "\n"), Before: []string{}, After: []string{}}
@@ -255,6 +255,8 @@ func anchorOf(lines []string, start, end int) (Anchor, error) {
 	a.After = append(a.After, lines[end:min(len(lines), end+3)]...)
 	return a, nil
 }
+
+var errSelectionChanged = errors.New("选中的代码已变化，请刷新差异后重新选择")
 
 // createNote fills the anchor from the file and stores the thread.
 func (s *Service) createNote(ctx context.Context, ws workspace.Workspace, repo string, in NewNote, author, cli string) (Note, error) {
@@ -274,7 +276,16 @@ func (s *Service) createNote(ctx context.Context, ws workspace.Workspace, repo s
 	if err != nil {
 		return Note{}, err
 	}
-	if in.Anchor, err = anchorOf(lines, in.StartLine, in.EndLine); err != nil {
+	in.Anchor, err = anchorOf(lines, in.StartLine, in.EndLine)
+	if in.ExpectedText != nil {
+		// Git may normalize CRLF in the diff. Keep the original bytes in
+		// the stored anchor, including whitespace on the last line.
+		lf := func(s string) string { return strings.ReplaceAll(s+"\n", "\r\n", "\n") }
+		if err != nil || lf(*in.ExpectedText) != lf(in.Anchor.Selected) {
+			return Note{}, errSelectionChanged
+		}
+	}
+	if err != nil {
 		return Note{}, err
 	}
 	n, err := s.Notes.Create(repo, in, author, cli)
@@ -298,11 +309,11 @@ func (s *Service) listNotes(ctx context.Context, ws workspace.Workspace, repo, p
 		}
 		lines, err := fileLines(ctx, ws, repo, ref, p)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, paths.ErrNotRegular) {
 				cache[k] = nil
 				return nil, false
 			}
-			lines = []string{} // deleted: every note on it is outdated
+			lines = []string{} // deleted or replaced by a non-file
 		}
 		cache[k] = lines
 		return lines, true
@@ -348,6 +359,9 @@ type SendResult struct {
 	IDs  []string            `json:"ids"`
 }
 
+// ErrSendTarget means the selected terminal no longer matches this workspace and run.
+var ErrSendTarget = errors.New("发送目标已失效或不在当前工作区，请重新选择")
+
 const (
 	sendConfirmTTL   = 10 * time.Minute
 	maxPendingSends  = 100
@@ -355,12 +369,13 @@ const (
 )
 
 type pendingSend struct {
-	ws      string
-	repo    string
-	ids     []string
-	to      *SentTo
-	fix     *sentFix
-	expires time.Time
+	ws       string
+	repo     string
+	ids      []string
+	versions map[string]sendVersion
+	to       *SentTo
+	fix      *sentFix
+	expires  time.Time
 }
 
 func (s *Service) send(ctx context.Context, ws workspace.Workspace, req SendRequest) (SendResult, error) {
@@ -368,18 +383,25 @@ func (s *Service) send(ctx context.Context, ws workspace.Workspace, req SendRequ
 		return SendResult{}, invalid("需要 1 到 100 条评论")
 	}
 	notes := make([]Note, 0, len(req.IDs))
-	checkedRepos := map[string]bool{}
+	versions := make(map[string]sendVersion, len(req.IDs))
+	var repo string
 	for _, id := range req.IDs {
+		if _, duplicate := versions[id]; duplicate {
+			return SendResult{}, invalid("不能重复发送同一条评论")
+		}
 		n, err := s.Notes.Get(id)
 		if err != nil {
 			return SendResult{}, err
 		}
-		if !checkedRepos[n.Repo] {
+		if repo == "" {
 			if err := noteInWS(ws, n); err != nil {
 				return SendResult{}, err
 			}
-			checkedRepos[n.Repo] = true
+			repo = n.Repo
+		} else if n.Repo != repo {
+			return SendResult{}, invalid("一次发送的评论必须在同一个仓库，请按仓库分别发给各自的 Agent")
 		}
+		versions[id] = versionForSend(n)
 		notes = append(notes, n)
 	}
 	var text string
@@ -395,99 +417,126 @@ func (s *Service) send(ctx context.Context, ws workspace.Workspace, req SendRequ
 	default:
 		return SendResult{}, invalid("mode 只能是 ask 或 fix")
 	}
-	// One send goes to one repository's Agent (RV-02): the extension groups
-	// comments by repository and picks a target for each group.
-	repo := notes[0].Repo
-	for _, n := range notes {
-		if n.Repo != repo {
-			return SendResult{}, invalid("一次发送的评论必须在同一个仓库，请按仓库分别发给各自的 Agent")
-		}
-	}
 	if len(text) > maxSendTextBytes {
 		return SendResult{}, invalid("一次发送的评论内容超过 512 KiB 上限，请减少评论条数或拆分后分批发送")
 	}
 	res := SendResult{Text: text, IDs: req.IDs}
-	terminal := req.Target == "" || req.Target == "terminal"
+	p := pendingSend{ws: ws.ID, repo: repo, ids: slices.Clone(req.IDs), versions: versions}
+	if req.To != nil {
+		to := *req.To
+		if err := to.check(); err != nil {
+			return SendResult{}, err
+		}
+		p.to = &to
+	}
 	switch req.Target {
 	case "", "terminal":
-		if req.RequestID == "" || len(req.RequestID) > 128 {
+		if req.RequestID == "" {
 			return SendResult{}, invalid("终端发送需要 1 到 128 字符的 requestId")
+		}
+		if p.to != nil && s.CheckSendTarget != nil {
+			if err := s.CheckSendTarget(ctx, ws.ID, *p.to); err != nil {
+				return SendResult{}, err
+			}
 		}
 	case "new":
 		if req.CLI == "" {
 			return SendResult{}, invalid("新开只读解答需要指定 cli")
 		}
-		t, err := s.StartTask(req.CLI, "解答评论 "+notes[0].Path, repo, ReadOnlyPrefix+text, s.Exe)
-		if err != nil {
-			return SendResult{}, invalid("启动只读解答失败：%v", err)
-		}
-		res.Task = &t
+		// StartTask accepts profile names as well as commands.
+		p.to = &SentTo{CLI: req.CLI, Name: "只读解答（" + req.CLI + "）"}
 	default:
 		return SendResult{}, invalid("target 只能是 terminal 或 new")
 	}
-	to := req.To
-	if err := to.check(); err != nil {
-		return SendResult{}, err
+	if req.RequestID != "" {
+		if err := s.reserveSend(req.RequestID); err != nil {
+			return SendResult{}, err
+		}
 	}
-	if req.Target == "new" {
-		to = &SentTo{CLI: req.CLI, Name: "只读解答（" + req.CLI + "）"}
-	}
-	var fix *sentFix
 	if req.Mode == SendFix {
 		// RV-01: what the user handed over is the state 「上次审阅之后」
 		// starts from; FT71-03: each thread remembers where its lines were.
 		// The snapshot is taken before delivery, but recorded only after it.
-		fix = s.fixPoint(ctx, repo, notes)
+		p.fix = s.fixPoint(ctx, repo, notes)
 	}
-	p := pendingSend{ws: ws.ID, repo: repo, ids: append([]string(nil), req.IDs...), to: to, fix: fix}
-	if terminal {
-		if err := s.holdSend(req.RequestID, p); err != nil {
-			return SendResult{}, err
+	if req.Target == "new" {
+		t, err := s.StartTask(req.CLI, "解答评论 "+notes[0].Path, repo, ReadOnlyPrefix+text, s.Exe)
+		if err != nil {
+			s.sendMu.Lock()
+			delete(s.pendingSends, req.RequestID)
+			s.sendMu.Unlock()
+			return SendResult{}, invalid("启动只读解答失败：%v", err)
 		}
+		res.Task = &t
+	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	p.expires = time.Now().Add(sendConfirmTTL)
+	if res.Task == nil {
+		s.pendingSends[req.RequestID] = p
 		return res, nil
 	}
-	// A successfully started read-only task is already the delivery receipt.
-	if err := s.completeSend(p); err != nil {
+	// Starting the read-only task already delivered the request. Even a
+	// subsequent notes write failure must not start it a second time.
+	if req.RequestID != "" {
+		s.pendingSends[req.RequestID] = pendingSend{expires: p.expires}
+	}
+	if err := s.completeSendLocked(p); err != nil {
 		return SendResult{}, err
 	}
 	return res, nil
 }
 
-func (s *Service) pruneSendsLocked(now time.Time) {
-	for id, p := range s.pendingSends {
-		if !now.Before(p.expires) {
-			delete(s.pendingSends, id)
-		}
+// Reserve before taking a snapshot or starting a task. A zero expiry is in
+// preparation and cannot be confirmed. Completed IDs hold no note data.
+func (s *Service) reserveSend(requestID string) error {
+	if len(requestID) > 128 {
+		return invalid("requestId 不能超过 128 字符")
 	}
-}
-
-func (s *Service) holdSend(requestID string, p pendingSend) error {
-	now := time.Now()
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	s.pruneSendsLocked(now)
-	if _, exists := s.pendingSends[requestID]; exists {
-		return invalid("requestId 已用于另一项待确认发送")
+	now := time.Now()
+	active := 0
+	for id, p := range s.pendingSends {
+		if p.expires.IsZero() {
+			active++
+		} else if !now.Before(p.expires) {
+			delete(s.pendingSends, id)
+		} else if len(p.ids) != 0 {
+			active++
+		}
 	}
-	if len(s.pendingSends) >= maxPendingSends {
+	if _, exists := s.pendingSends[requestID]; exists {
+		return invalid("requestId 已使用，请勿重复发送")
+	}
+	if active >= maxPendingSends {
 		return invalid("等待投递确认的发送过多，请稍后重试")
 	}
 	if s.pendingSends == nil {
 		s.pendingSends = map[string]pendingSend{}
 	}
-	p.expires = now.Add(sendConfirmTTL)
-	s.pendingSends[requestID] = p
+	s.pendingSends[requestID] = pendingSend{}
 	return nil
 }
 
-func (s *Service) completeSend(p pendingSend) error {
-	if err := s.Notes.MarkSent(p.ids, p.to, p.fix); err != nil {
+func (s *Service) completeSendLocked(p pendingSend) error {
+	if err := s.Notes.markSent(p.ids, p.to, p.fix, p.versions); err != nil {
 		return err
 	}
-	if p.fix != nil && p.fix.point.Commit != "" {
-		if err := s.Notes.SetSince(p.repo, p.fix.point); err != nil {
-			log.Printf("review: review point of %s: %v", p.repo, err)
+	// A later selection wins only for the threads it actually delivered.
+	// All pending sends have the same TTL, so expiry orders preparations.
+	for id, older := range s.pendingSends {
+		if older.repo != p.repo || !older.expires.Before(p.expires) {
+			continue
 		}
+		older.ids = slices.DeleteFunc(older.ids, func(id string) bool {
+			_, superseded := p.versions[id]
+			return superseded
+		})
+		if len(older.ids) == 0 {
+			older = pendingSend{expires: older.expires}
+		}
+		s.pendingSends[id] = older
 	}
 	for _, id := range p.ids {
 		s.notify(p.ws, p.repo, id, "sent")
@@ -501,16 +550,18 @@ func (s *Service) confirmSend(ws workspace.Workspace, requestID string) error {
 	}
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	s.pruneSendsLocked(time.Now())
-	p, ok := s.pendingSends[requestID]
-	if !ok || p.ws != ws.ID {
-		return invalid("发送确认不存在或已过期，请重新发送")
+	p := s.pendingSends[requestID]
+	if len(p.ids) == 0 || p.ws != ws.ID || !time.Now().Before(p.expires) {
+		return invalid("发送确认不存在、已处理或已过期，请核对投递结果")
 	}
-	if err := s.completeSend(p); err != nil {
-		return err
+	if r, err := ws.Resolve(p.repo); err != nil || r.Real != p.repo {
+		return workspace.ErrForbidden
 	}
-	delete(s.pendingSends, requestID)
-	return nil
+	err := s.completeSendLocked(p)
+	if err == nil || errors.Is(err, errInvalid) || errors.Is(err, ErrNoNote) {
+		s.pendingSends[requestID] = pendingSend{expires: p.expires}
+	}
+	return err
 }
 
 // viewedNow returns the paths whose recorded blob is still the current
@@ -676,10 +727,10 @@ func (c *worktreeFileChecker) check(repo, rel string) bool {
 }
 
 // treeBlobs reads the blob ids of paths in commit sha (ls-tree -z).
-func treeBlobs(ctx context.Context, repo, sha string, paths []string, out map[string]string) {
+func treeBlobs(ctx context.Context, repo, sha string, paths []string, out map[string]string) error {
 	b, err := git(ctx, repo, append([]string{"ls-tree", "-z", "--full-tree", sha, "--"}, paths...)...)
 	if err != nil {
-		return
+		return err
 	}
 	for _, rec := range strings.Split(string(b), "\x00") {
 		meta, p, ok := strings.Cut(rec, "\t")
@@ -688,12 +739,15 @@ func treeBlobs(ctx context.Context, repo, sha string, paths []string, out map[st
 			out[p] = f[2]
 		}
 	}
+	return nil
 }
 
 // worktreeBlobs hashes working-tree files as `git hash-object -- path`
 // does (same clean filters), all in one process.
 func worktreeBlobs(ctx context.Context, repo string, paths []string, out map[string]string) error {
-	b, err := gitx.Run(ctx, repo, []byte(strings.Join(paths, "\n")+"\n"), "hash-object", "--stdin-paths")
+	// A leading double quote tells --stdin-paths to unquote the name.
+	input := "./" + strings.Join(paths, "\n./") + "\n"
+	b, err := gitx.Run(ctx, repo, []byte(input), "hash-object", "--stdin-paths")
 	if err != nil {
 		return err
 	}
@@ -718,7 +772,15 @@ func blobOf(ctx context.Context, ws workspace.Workspace, repo, ref, path string)
 		if err != nil {
 			return "", err
 		}
-		return gitLine(ctx, repo, "rev-parse", "--verify", "--quiet", sha+":"+path)
+		// As in viewedNow, a tree or gitlink cannot be marked as a file.
+		blobs := map[string]string{}
+		if err := treeBlobs(ctx, repo, sha, []string{path}, blobs); err != nil {
+			return "", err
+		}
+		if id, ok := blobs[path]; ok {
+			return id, nil
+		}
+		return "", os.ErrNotExist
 	}
 	full := filepath.Join(repo, path)
 	if _, err := ws.Resolve(full); err != nil {

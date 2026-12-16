@@ -17,6 +17,11 @@ unpacked under /tmp, then copied). Source maps (`*.map`) were not copied; the
 The WebGL renderer (docs/api.md v1.7) is loaded on demand; when WebGL is not
 available or the context is lost, xterm falls back to its DOM renderer.
 
+On WebKit the WebGL atlas requests a 2D backing store with `willReadFrequently`.
+The CPU writes glyph subregions and the renderer reads the canvas for texture
+uploads. This avoids the expensive first partial writes on WebKit while
+retaining glyph warmup and the existing Chromium path.
+
 `xterm/addon-webgl.mjs` has a local patch to 0.19.0's atlas/render ordering.
 Merging atlas pages changes cached glyph texture pages and UV coordinates.
 When a merge happens during `WebglRenderer._updateModel`, vertices already
@@ -368,6 +373,11 @@ the current viewport reports that the row awaits reflow; workspace results
 remain available for preview. An actual deferred reflow invalidates the full
 reader, including cached history relocated without a resize event.
 
+The 6.0.0 linkifier clears its last buffer cell and active row on mouse
+leave. On re-entry the same cell needs a fresh lookup, including when a new
+process has replaced the text on that row. Recheck the repeated localhost
+hover in `e2e-terminal-links.mjs` on Chromium and WebKit after an upgrade.
+
 `xterm/addon-search.mjs` has a local patch to 0.16.0: the search engine
 reuses its compiled RegExp per query/case option, wraps reverse navigation to
 the start of the selected logical line (including a match on the final wrapped
@@ -379,3 +389,10 @@ repaints the retained results without rerunning a query or moving selection.
 The page uses web/js/termsrch-addon.js for deadline/cancellation and marker
 reuse. Revalidate with termsrch-worker and termsrch-theme tests when upgrading;
 the npm integrity above describes the original tarball.
+
+## CodeMirror code view
+
+The source files and locked npm tree are in [code-editor](code-editor/BUILD.md).
+CodeMirror view 6.44.3 and state 6.7.6 are bundled with esbuild 0.28.2.
+The [license list](code-editor/LICENSES.txt) gives the exact versions of the
+bundled packages. Language parsers load separately on first use.

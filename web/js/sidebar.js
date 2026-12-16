@@ -4,7 +4,6 @@ import { terminalContinueText } from './terminal-continue-model.js';
 // identities and are available on demand in the directory picker and Cmd+K.
 import { h, icon, asset, $$, bus, store, isMac, cliLabel, cliLogo, debounce, soon, stamp, patchChildren, timeTag, basename } from './util.js';
 import { fullText, whenText } from './time-text.js';
-import { hasCap, CAP } from './caps.js';
 import { api, apiFor, ApiError } from './api.js';
 import { app, saveUiNow, refreshProjectViews, hostFocused, isFocusedWs, stampHost, whileRemovingRoots } from './state.js';
 import { activeHostID, HostScopedMap, pageHostID, sameHostID } from './host-client.js';
@@ -74,7 +73,6 @@ import { initWorkspaceLineage, workspaceLineageItems } from './workspace-lineage
 import { orderedProjects, pinnedItems } from './project-layout-model.js';
 import { workspacePinItems, projectPinItems, toggleProjectPin } from './project-layout.js';
 import { repoImportPanel } from './repo-import.js';
-import { externalSessionsGroup } from './external-sessions.js';
 
 let el, treeEl, searchEl, hooks, filterLabel, extraFilters, filterButtons, seenBarEl, seenCountEl;
 let loadError = null;
@@ -523,7 +521,6 @@ export function initSidebar(node, hk) {
       h('button.icon-btn', { type: 'button', title: '新建项目', 'aria-label': '新建项目', onclick: () => newProject() }, icon('folderPlus'))),
     awayTip(),
     treeEl,
-    externalSessionsGroup(),
     h('div.sb-foot',
       h('button.sb-nav-item', { type: 'button', title: `设置 (${shortcutOf('settingsPanel')})`, 'aria-label': '设置', onclick: () => bus.emit('run', 'settingsPanel') }, '设置'),
       h('span.fill'),
@@ -1433,7 +1430,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     if (!ownMembers.length && focused) out.push(h('div.project-empty', h('button.btn.sm', { type: 'button', onclick: () => newWorkspace(project.id) }, icon('plus'), '添加工作区')));
     for (const { entry, ws, items, wsHit, hits, tasks, key, rowMeta, origin } of shown) {
       const a = activityOf(ws);
-      // Focus only narrows requirement/editor navigation; an empty focus is
+      // Focus only narrows requirement navigation; an empty focus is
       // shown as one compact "add repository" action on the selected row.
       const focus = focusPaths(ws);
       const unfocused = focus.length === 0;
@@ -2009,7 +2006,7 @@ function ctxMenu(x, y, ws, it) {
     { header: it.name },
     { label: '新建终端', icon: 'terminal', onClick: () => hooks.newTerminal(ws.id, it.key) },
     { label: '新建 Agent…', icon: 'agents', onClick: () => hooks.newAgent(ws.id, it.key) },
-    hasCap(CAP.editor) ? { label: '在 VS Code 中打开', icon: 'code', onClick: () => hooks.openCode(ws.id, it.key) } : null,
+    { label: '浏览工作区文件', icon: 'files', onClick: () => hooks.openFiles(ws.id, it.key) },
     ...(external.length ? ['-', ...external] : []),
     '-',
     { label: it.roots.length > 1 ? '复制路径（全部仓库）' : '复制路径', icon: 'copy', onClick: () => copy(it.path || it.roots.join('\n')) },
@@ -2049,7 +2046,7 @@ function projectMenu(x, y, p) {
         if (!hostFocused(hostID)) return; // deleted there; this page shows another host now
         app.projects = app.projects.filter((x) => x.id !== p.id);
         collapsedProjects().delete(p.id); saveCollapsed();
-        hooks.workspacesChanged(null); // the zero-project screen also drops the editor column
+        hooks.workspacesChanged(null);
       } catch (e) { toastError('删除项目失败：', e); }
     } },
   ], { label: `${p.name} 项目菜单` });

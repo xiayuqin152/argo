@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func TestLookup(t *testing.T) {
 	for i := range MaxDefinitions + 10 {
 		fmt.Fprintf(&many, "type T%d struct{ Many int }\n", i)
 	}
-	writeFiles(t, b, map[string]string{"split.go": "package b\n\nfunc Split() {}\n", "many.go": many.String()})
+	writeFiles(t, b, map[string]string{"split.go": "package b\n\nfunc Split() {}\nfunc Bar() {}\n", "many.go": many.String()})
 	// A root reached through a symlink (macOS /tmp is one) keeps its path.
 	link := filepath.Join(base, "link")
 	if err := os.Symlink(b, link); err != nil {
@@ -60,7 +61,7 @@ func TestLookup(t *testing.T) {
 		{"ns::Foo", []Kind{KindClass}, []string{"a/a.h:2 class ns"}},
 		{"a.Foo", nil, nil},
 		{"Foo", []Kind{KindFunction}, []string{"a/b.cc:3 function ns"}},
-		{"Bar", nil, []string{"a/b.cc:2 function ns", "a/a.h:3 declaration ns"}},
+		{"Bar", nil, []string{"a/b.cc:2 function ns", "a/a.h:3 declaration ns", "link/split.go:4 function "}},
 		{"函数", nil, []string{"a/目录/w*[?].go:3 function "}},
 		{"Spli", nil, nil}, // exact, not fuzzy
 	} {
@@ -68,8 +69,16 @@ func TestLookup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if g := loc(got); strings.Join(g, "\n") != strings.Join(c.want, "\n") || total != len(c.want) {
+		if g := loc(got); !slices.Equal(g, c.want) || total != len(c.want) {
 			t.Errorf("Lookup(%q, %v) = %d %q, want %q", c.name, c.kinds, total, g, c.want)
+		}
+		if len(c.kinds) == 0 && !strings.ContainsAny(c.name, ".:") {
+			for limit := 1; limit <= len(c.want); limit++ {
+				batch, err := m.LookupBatch(t.Context(), []string{c.name}, []string{a, link}, limit)
+				if g := loc(batch[c.name]); err != nil || !slices.Equal(g, c.want[:limit]) {
+					t.Errorf("LookupBatch(%q, %d) = %v, %v, want %v", c.name, limit, g, err, c.want[:limit])
+				}
+			}
 		}
 	}
 	got, total, err := m.Lookup(context.Background(), "Many", nil, []string{link})
@@ -307,6 +316,46 @@ func BenchmarkLookupLargeSnapshot(b *testing.B) {
 	}
 }
 
+func BenchmarkLookupCommonName(b *testing.B) {
+	const count = 10000
+	var src strings.Builder
+	src.WriteString("package p\n")
+	for i := range count {
+		fmt.Fprintf(&src, "type Row%d struct { Value int }\n", i)
+	}
+	root := b.TempDir()
+	writeFiles(b, root, map[string]string{"rows.go": src.String()})
+	m := newTestManagerWithOptions(b, Options{CacheDir: b.TempDir(), HeadCheckInterval: time.Hour})
+	defer m.Close()
+	build(b, m, root)
+	roots := []string{root}
+	m.roots[root].idx.snap.Load().ensureNameIndex()
+	b.Run("Exact", func(b *testing.B) {
+		for b.Loop() {
+			got, total, err := m.Lookup(b.Context(), "Value", nil, roots)
+			if err != nil || len(got) != MaxDefinitions || total != count {
+				b.Fatalf("got %d of %d, error %v", len(got), total, err)
+			}
+		}
+	})
+	b.Run("Batch", func(b *testing.B) {
+		for b.Loop() {
+			got, err := m.LookupBatch(b.Context(), []string{"Value"}, roots, 5)
+			if err != nil || len(got["Value"]) != 5 {
+				b.Fatalf("got %d, error %v", len(got["Value"]), err)
+			}
+		}
+	})
+	b.Run("Qualified", func(b *testing.B) {
+		for b.Loop() {
+			got, err := m.Symbols(b.Context(), "Row9999.Value", roots, 5)
+			if err != nil || len(got) != 1 {
+				b.Fatalf("got %d, error %v", len(got), err)
+			}
+		}
+	})
+}
+
 func TestLookupBatchResolvesExactDefinitionsWithoutHeadings(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package p\nfunc AlphaDef() {}\nfunc BetaDef() {}\n"), 0600); err != nil {
@@ -328,14 +377,15 @@ func TestLookupBatchResolvesExactDefinitionsWithoutHeadings(t *testing.T) {
 	if err := m.Wait(ctx, root); err != nil {
 		t.Fatal(err)
 	}
-	batch, err := m.LookupBatch(ctx, []string{"AlphaDef", "BetaDef", "MissingSym", "AlphaDef"}, []string{root}, 50)
+	names := []string{" AlphaDef ", "BetaDef", "MissingSym", "AlphaDef", "", strings.Repeat("界", 86)}
+	batch, err := m.LookupBatch(ctx, names, []string{root}, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(batch["AlphaDef"]) != 1 || batch["AlphaDef"][0].Kind != KindFunction {
 		t.Fatalf("AlphaDef batch = %+v, want 1 function (no heading)", batch["AlphaDef"])
 	}
-	if len(batch["BetaDef"]) != 1 || len(batch["MissingSym"]) != 0 {
+	if len(batch) != 3 || len(batch["BetaDef"]) != 1 || batch["MissingSym"] == nil || len(batch["MissingSym"]) != 0 {
 		t.Fatalf("unexpected batch result: %+v", batch)
 	}
 }

@@ -244,7 +244,7 @@ test('unbound personal browser pane does not steal collapsed Agent run or hide å
 test('scheduleBadges coalesces syncWorkspace, agents, terminals-changed, and context to restore terminal header badges', () => {
   const browser = read('js/browser.js');
   const syncSrc = section(browser, 'const scheduleBadges =', '\nexport function initBrowser()');
-  const initTail = section(browser, "  for (const ev of ['context', 'code-visibility', 'terminals-changed'])", '\n  bus.on(\'settings\'');
+  const initTail = section(browser, "  for (const ev of ['context', 'terminals-changed'])", '\n  bus.on(\'settings\'');
 
   const listeners = new Map();
   const timers = [];

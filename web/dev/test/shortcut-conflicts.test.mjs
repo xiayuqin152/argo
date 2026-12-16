@@ -115,12 +115,6 @@ function nativeItems() {
 
 // ---------- the guard ----------
 
-// Menu entries whose command is VS Code's own, not the page's: with the
-// editor iframe focused the key goes to VS Code and the editor acts. Focus
-// anywhere else and the item does nothing, which is why each one needs a key
-// the editor binds. Keep this list explicit and small.
-const EDITOR_FORWARDED = new Set(['save', 'quickOpen', 'gitPanel', 'togglePanel', 'splitEditor']);
-
 test('页面命令的快捷键不与 Mac 菜单或原生菜单项重复', () => {
   const regs = pageRegistrations();
   const ids = new Set(regs.map((r) => r.id));
@@ -185,22 +179,17 @@ test('页面命令的快捷键不与 Mac 菜单或原生菜单项重复', () => 
   }
 });
 
-// C1-05: a menu item that no focus can run is a dead entry. The page receives
-// keydown before the menu (WKWebView), and when the VS Code iframe has focus
-// VS Code's own shortcut wins (docs/api.md v1.5) — those items need no page
-// command. Everything else must exist in the page registry.
-test('CommandMenu 的每个 id 都在页面注册表或编辑器转发白名单里', () => {
+test('CommandMenu 的每个 id 都能在页面注册表里找到', () => {
   const registered = new Set(pageRegistrations().map((r) => r.id));
   const { reroute } = commandMenuSpecs();
   const menu = commandMenuIds();
   assert.ok(menu.length >= 35, `解析到的 CommandMenu id 太少（${menu.length}），Swift 表格式可能已变`);
   for (const id of menu) {
     const routedTo = reroute.get(id);
-    assert.ok(registered.has(id) || EDITOR_FORWARDED.has(id) || (routedTo && registered.has(routedTo)),
-      `${id} 没有页面命令，也不在编辑器转发白名单里；点它不会有任何反应`);
+    assert.ok(registered.has(id) || (routedTo && registered.has(routedTo)),
+      `${id} 没有可用的页面命令`);
   }
   const ids = new Set(menu);
-  for (const id of EDITOR_FORWARDED) assert.ok(ids.has(id), `白名单里的 ${id} 已不在菜单里，删除这条白名单`);
   assert.ok(!ids.has('toggleLayout'), 'toggleLayout 没有页面命令也没有快捷键，已从菜单删除');
 });
 
@@ -213,7 +202,6 @@ test('菜单上显示的快捷键就是页面为同一命令绑定的键', () =>
   for (const r of regs) byId.set(r.id, [...(byId.get(r.id) || []), ...r.specs.map(canon)]);
   const { out: menu, reroute } = commandMenuSpecs();
   for (const item of menu) {
-    if (EDITOR_FORWARDED.has(item.id)) continue;
     const c = canon([...item.mods, item.spec].join('+'));
     const keys = [...(byId.get(item.id) || []), ...(byId.get(reroute.get(item.id)) || [])];
     assert.ok(keys.includes(c), `菜单 ${item.id} 显示 ${c}，页面绑定的是 ${keys.join('、') || '（无）'}`);
@@ -226,12 +214,7 @@ test('菜单上显示的快捷键就是页面为同一命令绑定的键', () =>
   assert.ok(!native.some((n) => n.title === '添加远程…'), '「添加远程…」不再占用 ⌘N（MAC-13）');
 });
 
-// IA-05: one command, one name. The page command's title is the source; the
-// Mac menu item that forwards it and the loom-bridge VS Code command that
-// forwards it must say the same thing. A rerouted item (sendToAgent →
-// browserFocusAddress) is named after what it does where it is not the
-// page's own id.
-test('Mac 菜单与 VS Code 转发命令和页面命令同名', () => {
+test('Mac 菜单与页面命令同名', () => {
   const titles = new Map();
   for (const r of pageRegistrations()) if (r.title) titles.set(r.id, r.title);
   for (const id of ['newAgent', 'openFolder', 'agentsPanel', 'focusTab3', 'focusTab9', 'dailyDigest']) {
@@ -241,21 +224,9 @@ test('Mac 菜单与 VS Code 转发命令和页面命令同名', () => {
   const menu = commandMenuTitles();
   assert.ok(['focusTab3', 'focusTab9'].every((id) => menu.has(id)) && menu.size >= 35, `解析到的 CommandMenu 标题太少（${menu.size}）`);
   for (const [id, title] of menu) {
-    if (EDITOR_FORWARDED.has(id)) continue;
     const owner = titles.has(id) ? id : reroute.get(id);
     assert.ok(owner && titles.has(owner), `菜单项 ${id}「${title}」找不到页面命令标题`);
     assert.equal(title, titles.get(owner), `菜单项 ${id} 叫「${title}」，页面命令 ${owner} 叫「${titles.get(owner)}」`);
-  }
-
-  const ext = read('vscode-ext/loom-bridge/extension.js');
-  const map = ext.slice(ext.indexOf('const COMMANDS = {'), ext.indexOf('};', ext.indexOf('const COMMANDS = {')));
-  const forwarded = [...map.matchAll(/'(loom\.[\w.]+)':\s*'(\w+)'/g)].map((m) => [m[1], m[2]]);
-  assert.ok(forwarded.length >= 4, 'loom-bridge 的 COMMANDS 表解析失败');
-  const pkg = JSON.parse(read('vscode-ext/loom-bridge/package.json'));
-  for (const [cmd, id] of forwarded) {
-    const entry = pkg.contributes.commands.find((c) => c.command === cmd);
-    assert.ok(entry, `package.json 没有声明 ${cmd}`);
-    assert.equal(entry.title, titles.get(id), `VS Code 命令 ${cmd} 叫「${entry.title}」，页面命令 ${id} 叫「${titles.get(id)}」`);
   }
 });
 
@@ -278,23 +249,6 @@ test('右键菜单项与对应命令同名', () => {
   }
 });
 
-// The loom-bridge extension forwards VS Code keybindings as {type:"command",
-// id}; the page runs that id (main.js onCommand → runShortcut). A forwarded id
-// the page does not register is a key that silently does nothing in the
-// editor. (The editor keys differ from the page's on purpose: Ctrl+Cmd
-// globals such as ⌃⌘B for toggleCode, docs/api.md.)
-test('loom-bridge 转发的每个命令都是页面命令', () => {
-  const ids = new Set(pageRegistrations().map((r) => r.id));
-  const table = read('vscode-ext/loom-bridge/extension.js').match(/const COMMANDS = \{([^}]*)\}/)?.[1] || '';
-  const forwarded = [...table.matchAll(/'(loom\.[\w.]+)':\s*'(\w+)'/g)].map((m) => ({ command: m[1], id: m[2] }));
-  assert.ok(forwarded.some((f) => f.command === 'loom.reviewAgent') && forwarded.length >= 5, `转发表解析结果不对：${JSON.stringify(forwarded)}`);
-  const bound = new Set(JSON.parse(read('vscode-ext/loom-bridge/package.json')).contributes.keybindings.map((b) => b.command));
-  for (const { command, id } of forwarded) {
-    assert.ok(ids.has(id), `${command} 转发的 ${id} 不是页面命令`);
-    assert.ok(bound.has(command), `${command} 在转发表里却没有键`);
-  }
-});
-
 // FT156-03: register() replaces an existing id silently, so a second
 // registration hides the first one's title and action (equalizePanes was
 // 「等分窗格」 in main.js and 「均分窗格」 in tile.js).
@@ -306,33 +260,22 @@ test('每个页面命令 id 只注册一次', () => {
   assert.deepEqual(twice, [], '重复注册的命令 id');
 });
 
-// OR-026: 「下一个等你处理的 Agent」 is one command with one key on every
-// surface: the page, the Mac 「前往」 menu and the VS Code bridge forward.
-test('nextAttention 在页面、Mac 菜单和 VS Code 转发里是同一个 ⌃⌘J', () => {
+test('nextAttention 在页面和 Mac 菜单里是同一个 ⌃⌘J', () => {
   const page = pageRegistrations().filter((r) => r.id === 'nextAttention');
   assert.equal(page.length, 1, '页面注册了 nextAttention');
   assert.deepEqual(page[0].specs.map(canon), ['mod+ctrl+j']);
   const menu = commandMenuSpecs().out.filter((m) => m.id === 'nextAttention');
   assert.equal(menu.length, 1, 'CommandMenu 有 nextAttention');
   assert.equal(canon([...menu[0].mods, menu[0].spec].join('+')), 'mod+ctrl+j');
-  const ext = JSON.parse(read('vscode-ext/loom-bridge/package.json'));
-  const bind = ext.contributes.keybindings.find((k) => k.command === 'loom.nextAttention');
-  assert.equal(bind?.mac, 'ctrl+cmd+j');
-  assert.match(read('vscode-ext/loom-bridge/extension.js'), /'loom\.nextAttention': 'nextAttention'/);
 });
 
-// FT58-02: 「回到上一个上下文」 is one command with one key on every surface,
-// like nextAttention: the page, the Mac 「前往」 menu and the VS Code forward.
-test('previousContext 在页面、Mac 菜单和 VS Code 转发里是同一个 ⌃⌘-', () => {
+test('previousContext 在页面和 Mac 菜单里是同一个 ⌃⌘-', () => {
   const page = pageRegistrations().filter((r) => r.id === 'previousContext');
   assert.equal(page.length, 1, '页面注册了 previousContext');
   assert.deepEqual(page[0].specs.map(canon), ['mod+ctrl+-']);
   const menu = commandMenuSpecs().out.filter((m) => m.id === 'previousContext');
   assert.equal(menu.length, 1, 'CommandMenu 有 previousContext');
   assert.equal(canon([...menu[0].mods, menu[0].spec].join('+')), 'mod+ctrl+-');
-  const ext = JSON.parse(read('vscode-ext/loom-bridge/package.json'));
-  assert.equal(ext.contributes.keybindings.find((k) => k.command === 'loom.previousContext')?.mac, 'ctrl+cmd+-');
-  assert.match(read('vscode-ext/loom-bridge/extension.js'), /'loom\.previousContext': 'previousContext'/);
 });
 
 // Keys written in a less common form are still read: a backslash on both

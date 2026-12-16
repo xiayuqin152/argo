@@ -7,7 +7,7 @@
 //     name, local or remote, connecting / online / deferred / offline / stopped /
 //     needs-pairing, the recovery attempt and the one action that helps;
 //   - the local serve's router (`GET /api/hosts`) lists the hosts it can route
-//     to, with their capabilities and editor origin.
+//     to, with their capabilities.
 // A host is usable only when both agree: the shell says it is online and the
 // router has it. A plain browser has no shell, so the router alone decides.
 //
@@ -90,7 +90,7 @@ export function cleanShellHosts(list) {
 }
 
 // The router's entries, as `HostDirectory` cleans them (id, name, kind, state,
-// capabilities, editorOrigin). Passed in already cleaned.
+// capabilities). Passed in already cleaned.
 //
 // `shell` is null in a plain browser. `pageHost` is the daemon that served the
 // page: it needs no route, so it is online whenever the shell says so.
@@ -111,7 +111,6 @@ export function mergeHosts({ shell, router, pageHost }) {
       // Only the shell can connect, reconnect or pair; a plain browser has no one to ask.
       action: shell && ACTIONS[state] ? { ...ACTIONS[state] } : null,
       capabilities: entry?.capabilities || [],
-      ...(entry?.editorOrigin ? { editorOrigin: entry.editorOrigin } : {}),
     });
   };
   if (shell) {
@@ -155,7 +154,7 @@ function fromRouter(entry) {
 export function directoryOf(views) {
   return views.map((v) => ({
     id: v.id, name: v.name, kind: v.kind, state: v.online ? 'online' : 'offline',
-    capabilities: v.capabilities, ...(v.editorOrigin ? { editorOrigin: v.editorOrigin } : {}),
+    capabilities: v.capabilities,
   }));
 }
 
@@ -165,8 +164,7 @@ export function sameViews(a, b) {
   return a.every((x, i) => {
     const y = b[i];
     return x.id === y.id && x.name === y.name && x.kind === y.kind && x.state === y.state && x.message === y.message
-      && x.attempt === y.attempt && x.max === y.max && x.browserViaDevMachine === y.browserViaDevMachine
-      && x.editorOrigin === y.editorOrigin;
+      && x.attempt === y.attempt && x.max === y.max && x.browserViaDevMachine === y.browserViaDevMachine;
   });
 }
 

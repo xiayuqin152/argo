@@ -3,6 +3,8 @@
 // Wire formats live in review-format.js and web/docs/review.md.
 import { h, icon, bus, cliLabel, store, asset, ensureStylesheet, stamp } from './util.js';
 import { api, apiFor } from './api.js';
+import { newAttemptID } from './link.js';
+import { dispatchNotes } from './review-send.js';
 import { app, focusRef, stillFocused } from './state.js';
 import { refreshProfiles as loadProfiles } from './profiles-cache.js';
 import { storageSlot } from './host-storage.js';
@@ -10,16 +12,13 @@ import { noRepoToast } from './repo-hint.js';
 import { register, run as runCommand, get as getCommand, commandSource } from './commands.js';
 import { modal, toast, toastError, confirmDialog } from './ui.js';
 import { showError } from './error-detail.js';
-import { sendToCode, onBridge, sendBridge } from './vsbridge.js';
-import { editorTab, prepareReview } from './vscode.js';
-import { hasCap, CAP } from './caps.js';
 import { extendSidebar } from './sidebar.js';
 import { drawerExtras, drawerSections, endedExtras, effectiveCwd, contextOfRun } from './agents.js';
 import { contextTerminals, focusTerminal, focusedPane, statusText, paneChips, allPanes } from './terminals.js';
 import { deliverableAgents, targetKey } from './manual-agents.js';
 import { sinceOf } from './agentstate.js';
 import { deliver, draftInsert } from './delivery.js'; // v1.22 #6: terminal delivery and unsent composer drafts
-import { contextRoots, contextLabel, contextOf, contextExists, parseKey, editorRoots } from './contexts.js';
+import { contextRoots, contextLabel, contextOf, contextExists, parseKey } from './contexts.js';
 import * as F from './review-format.js';
 
 const enc = encodeURIComponent;
@@ -27,46 +26,21 @@ const rootOf = (path) => app.ws?.roots.find((r) => r.path === path) || null;
 // git roots of a context (plain folders have git: null and are not reviewable)
 const isGitRoot = (p) => !!rootOf(p)?.git;
 const gitRoots = (ctx) => contextRoots(app.ws, ctx).filter(isGitRoot);
-// RP-N: how a comment's repository is matched to Agents: its other names
-// (loomd sends the symlinked workspace-root forms) and every git root of the
-// workspace, so an Agent in a nested repository is not the outer one's.
-const repoScope = (m) => ({
-  aliases: Array.isArray(m.repoAliases) ? m.repoAliases.filter((p) => typeof p === 'string') : [],
-  gitRoots: (app.ws?.roots || []).filter((r) => r.git).map((r) => r.path),
-});
 const rootName = (p) => { const r = rootOf(p); const l = contextLabel(app.ws, 'root:' + p); return r?.kind === 'worktree' ? `${l.name} · ${l.sub}` : l.name || p; };
-const canReview = () => hasCap(CAP.editor) && !!app.ui.ctx && gitRoots(app.ui.ctx).length > 0;
-const repoLabel = (p) => (p ? rootName(p) : '全部仓库');
-// What the right-hand review bar names: explicit repo and comparison scope.
-function reviewScope(fields) {
-  const repo = repoLabel(fields.repo);
-  switch (fields.mode) {
-    case 'agent': return `Agent 改动 · ${repo} · 开始工作时的提交 → 当前工作区（含命令改动）`;
-    case 'worktree': return `未提交改动 · ${repo} · HEAD → 工作区`;
-    case 'branch': return `相对 ${fields.base || fields.baseLabel || (fields.taskBase ? '任务创建时的基线' : '默认基准')} · 当前分支 · ${repo}`;
-    case 'refs': return `引用对比 · ${repo} · ${fields.base || '基准'} ↔ ${fields.head || 'HEAD'}`;
-    case 'mr': return `MR 审阅 · ${repo}`;
-    default: return `审阅 · ${repo}`;
-  }
-}
+const canReview = () => !!app.ui.ctx && gitRoots(app.ui.ctx).length > 0;
+const compareTitles = { worktree: '未提交改动', agent: '会话改动', branch: '分支改动', refs: '引用对比', mr: 'MR 改动' };
 
-// ---------- entries → bridge {type:"review"} ----------
 export async function openReview(ctx, fields) {
   ensureStylesheet('review', asset('/css/review.css'));
-  if (!hasCap(CAP.editor)) return false;
   if (!ctx || !contextExists(app.ws, ctx)) { toast('先在左侧选一个仓库或任务', 'warn'); return false; }
   let msg;
   try { msg = F.reviewMessage({ context: ctx, ...fields }); } catch (e) { toastError('', e, { kind: 'warn' }); return false; }
-  const scope = { ctx, repo: fields.repo || '', label: reviewScope(fields),
-    tooltip: '共享工作区的未提交改动可能包含其他人的修改；Agent 范围是它开始工作时的提交到当前工作区：它编辑记录里的文件，加上它工作时段内用命令改动的文件（按修改时间推断，标「命令」）。' };
   if (ctx !== app.ui.ctx) bus.emit('want-context', ctx);
-  try {
-    const tab = await prepareReview(ctx, fields.repo, scope);
-    bus.emit('review-open', scope);
-    return sendToCode({ ...msg, context: tab.context }, (ok) => {
-      if (!ok) toast('审阅没有送达：编辑器已关闭或切换，请在原工作区重试', 'warn');
-    });
-  } catch (e) { toastError('打开审阅失败：', e); return false; }
+  if (ctx !== app.ui.ctx) return false;
+  // Checkpoint snapshots can be siblings. Comparing via their merge base
+  // would silently discard changes made in the first snapshot.
+  if (msg.mode === 'refs') msg.compareMode = 'direct';
+  return showChanges({ review: msg, repo: msg.repo, run: msg.run, title: fields.taskBase ? '任务改动' : compareTitles[msg.mode] });
 }
 // a single-root context reviews that root; a task reviews all of its repos (repo omitted)
 export const repoOf = (ctx) => { const r = gitRoots(ctx); return r.length === 1 ? r[0] : undefined; };
@@ -77,100 +51,16 @@ export const reviewWorktree = (ctx) => openReview(ctx, { mode: 'worktree', repo:
 const isTaskCtx = (ctx) => { const k = parseKey(ctx); return k?.type === 'task' || (k?.type === 'root' && rootOf(k.path)?.kind === 'worktree'); };
 export const reviewTask = (ctx) => openReview(ctx, { mode: 'branch', repo: repoOf(ctx), taskBase: true });
 
-// A workspace Agent has no implicit repository: an already chosen
-// editor directory is reused, otherwise the user picks one from the actual
-// git roots. The first root is never chosen silently.
 function cwdRepo(cwd) {
   const byCwd = cwd ? parseKey(contextOf(app.ws, cwd)) : null;
   return byCwd?.type === 'root' && isGitRoot(byCwd.path) ? byCwd.path : null;
 }
-function agentRepo(ctx, cwd) {
-  const own = cwdRepo(cwd);
-  if (own) return own;
-  const chosen = editorTab()?.roots.length === 1 ? editorTab().roots[0] : null;
-  if (isGitRoot(chosen)) return chosen;
-  const ctxRoots = gitRoots(ctx);
-  return ctxRoots.length === 1 ? ctxRoots[0] : null;
+// The comparison owns the repository picker. Do not query the same run
+// and ask for a repository a second time before opening the view.
+export function reviewAgent(run, ctx = contextOfRun(run) || app.ui.ctx, { repo, filter, note } = {}) {
+  return openReview(ctx, { mode: 'agent', run, repo, filter, note });
 }
-// FT174-01: the repositories the Agent worked in (its edit records and its
-// commits), most changed files first; null when loomd cannot say.
-async function touchedRepos(run) {
-  try { return (await api.reviewAgentRepos(app.wsId, run))?.repos || []; } catch { return null; }
-}
-async function chooseTouchedRepo(list) {
-  ensureStylesheet('review', asset('/css/review.css'));
-  const sel = h('select.text', { id: 'rv-agent-repo', 'aria-label': '审阅仓库' },
-    list.map((r, i) => h('option', { value: r.repo, selected: i === 0 ? true : undefined }, F.agentRepoLabel(r))));
-  const picked = await modal({
-    title: '选择要审阅的仓库',
-    body: h('div.rv-form',
-      h('p.hint', `这个 Agent 改过 ${list.length} 个仓库，按改动的文件数排列。`),
-      h('div.form-row', h('label', { for: 'rv-agent-repo' }, '仓库'), sel)),
-    buttons: [
-      { label: '取消', value: null },
-      { label: '打开审阅', primary: true, onClick: () => sel.value },
-    ],
-  });
-  return picked || null;
-}
-async function chooseReviewRepo(ctx) {
-  ensureStylesheet('review', asset('/css/review.css'));
-  const candidates = (editorRoots(app.ws, ctx) || []).filter(isGitRoot);
-  if (!candidates.length) { toast('这个上下文没有 Git 仓库可以审阅', 'warn'); return null; }
-  const sel = h('select.text', { id: 'rv-agent-repo', 'aria-label': '审阅仓库' },
-    h('option', { value: '' }, candidates.length > 1 ? '选择 Git 仓库…' : '选择这个 Git 仓库'),
-    candidates.map((p) => h('option', { value: p }, rootName(p))));
-  const err = h('div.error-text', { role: 'alert' });
-  const picked = await modal({
-    title: '选择要审阅的仓库',
-    body: h('div.rv-form',
-      h('p.hint', '工作区级 Agent 没有唯一的仓库。请选择它要审阅的 Git 根目录；不会使用工作区容器目录。'),
-      h('div.form-row', h('label', { for: 'rv-agent-repo' }, '仓库'), sel), err),
-    buttons: [
-      { label: '取消', value: null },
-      { label: '打开审阅', primary: true, onClick: () => {
-        if (!sel.value || !candidates.includes(sel.value)) { err.textContent = '请选择一个 Git 仓库'; sel.focus(); return false; }
-        return sel.value;
-      } },
-    ],
-  });
-  return picked || null;
-}
-// opts {repo, filter, note} (FT71-03) pick the repository and open the
-// view filtered, on one comment.
-export async function reviewAgent(run, ctx = contextOfRun(run) || app.ui.ctx, opts = {}) {
-  if (!hasCap(CAP.editor)) return false;
-  if (!ctx || !contextExists(app.ws, ctx)) { toast('先在左侧选一个仓库或任务', 'warn'); return false; }
-  const origin = focusRef(), ui = app.ui, context = ui.ctx;
-  const current = () => stillFocused(origin) && app.ui === ui && app.ui.ctx === context;
-  // RV-10: an Agent whose terminal is gone keeps its records, and loomd
-  // computes its changes from them; only its cwd is no longer known here.
-  const a = app.agents.get(run);
-  const cwd = a ? effectiveCwd(a) : null;
-  let repo = opts.repo || cwdRepo(cwd);
-  if (!repo) {
-    // FT174-01: an Agent working at a workspace root reaches repositories
-    // by path; those it worked in are the candidates, whether or not they
-    // are editor directories of the project (loomd checks they are inside).
-    const list = await touchedRepos(run);
-    if (!current()) { toast('工作区或上下文已切换，请重新打开审阅', 'warn'); return false; }
-    if (list?.length === 1) repo = list[0].repo;
-    else if (list?.length > 1) {
-      repo = await chooseTouchedRepo(list);
-      if (!repo) return false;
-    }
-  }
-  if (!current()) { toast('工作区或上下文已切换，请重新打开审阅', 'warn'); return false; }
-  if (!repo) repo = agentRepo(ctx, cwd);
-  if (!repo) {
-    repo = await chooseReviewRepo(ctx);
-    if (!repo) return false;
-  }
-  if (!current()) { toast('工作区或上下文已切换，请重新打开审阅', 'warn'); return false; }
-  // Keep the terminal/session context; only the right editor moves to the
-  // Agent's repository so the review window has the actual Git folder.
-  return openReview(ctx, { mode: 'agent', run, repo, filter: opts.filter, note: opts.note });
-}
+
 function agentOfContext(ctx, ended = false) {
   const t = ctx ? contextTerminals(ctx).find((x) => x.agent && (ended || x.alive !== false)) : null;
   return t ? reviewTargets().find((a) => a.terminal === t.id) || null : null;
@@ -185,17 +75,18 @@ const reviewTargetContext = (a) => a.run ? contextOfRun(a.run) : a.context || co
 
 // The pane button and its shortcut open the same native comparison. Capture
 // the originating host and workspace before lazy-loading any view code.
-async function showChanges({ run, terminal, cwd, commit, repo } = {}) {
+export async function showChanges({ run, terminal, cwd, commit, repo, path, review, title } = {}) {
   const { hostID, wsID: ws } = focusRef();
   const ctx = app.ui.ctx;
   if (!ctx || !ws) { toast('请先打开工作区', 'warn'); return false; }
   const card = run && app.agents.get(run);
-  const preferred = repo || cwdRepo(cwd || (card && effectiveCwd(card)));
+  const preferred = repo || cwdRepo(path || cwd || (card && effectiveCwd(card)));
   const repos = (repo ? [repo] : gitRoots(ctx)).map(repo => ({ repo, name: rootName(repo) }));
   if (preferred && !repos.some(entry => entry.repo === preferred)) repos.unshift({ repo: preferred, name: rootName(preferred) });
   try {
     const { openGitChanges } = await import('./change-view.js');
-    openGitChanges({ hostID, ws, ctx, terminal, run, commit }, repos, preferred);
+    if (!stillFocused({ hostID, wsID: ws }) || ctx !== app.ui.ctx) return false;
+    openGitChanges({ hostID, ws, ctx, terminal, run, commit, path, review, title }, repos, preferred);
     return true;
   } catch (err) { toastError('打开文件改动失败：', err); return false; }
 }
@@ -369,7 +260,7 @@ async function fetchRefs(ctx, fields, { status, err, ctl, set, hostApi = api, ws
 // context-menu review/compare entries stay.
 extendSidebar({
   menu: (ws, it) => {
-    if (!hasCap(CAP.editor) || ws.id !== app.wsId || !gitRoots(it.key).length) return [];
+    if (ws.id !== app.wsId || !gitRoots(it.key).length) return [];
     return ['-',
       ...(isTaskCtx(it.key) ? [{ label: '审阅任务改动', icon: 'diff', title: '相对任务创建时记录的基线提交，含未提交改动', onClick: () => reviewTask(it.key) }] : []),
       { label: '审阅未提交改动', icon: 'diff', onClick: () => reviewWorktree(it.key) },
@@ -379,9 +270,8 @@ extendSidebar({
 
 // ---------- sendNote: write a note into the chosen agent terminal ----------
 drawerExtras.push((a) => {
-  if (!hasCap(CAP.editor)) return h('span', { hidden: true });
   ensureStylesheet('review', asset('/css/review.css'));
-  return h('button.btn.sm.rv-agent', { type: 'button', title: '在 VS Code 里审阅这个 Agent 的改动（开始工作时的提交 → 工作区）', onclick: () => reviewAgent(a.run) }, icon('diff'), '审阅改动');
+  return h('button.btn.sm.rv-agent', { type: 'button', title: '审阅这个 Agent 的改动（开始工作时的提交 → 工作区）', onclick: () => reviewAgent(a.run) }, icon('diff'), '审阅改动');
 });
 // FT71-03: once an Agent the user sent comments to fix is done, its session
 // pane says how many of them had their code changed since; 「未改」 opens
@@ -413,7 +303,7 @@ function loadSent(scope, run) {
   return promise;
 }
 function sentSection(a) {
-  if (!hasCap(CAP.editor) || a.state !== 'done') return null;
+  if (a.state !== 'done') return null;
   ensureStylesheet('review', asset('/css/review.css'));
   const scope = focusRef();
   const key = reviewScopeKey(scope, a.run);
@@ -439,7 +329,7 @@ function sentSection(a) {
     });
     const parts = [
       l.changed ? h('span', l.changed) : null,
-      l.unchanged ? h('button.btn.sm.rv-sent-open', { type: 'button', title: '在 VS Code 审阅里只看发出后代码没动的评论', onclick: open }, l.unchanged) : null,
+      l.unchanged ? h('button.btn.sm.rv-sent-open', { type: 'button', title: '在审阅中只看发出后代码没动的评论', onclick: open }, l.unchanged) : null,
       l.unknown ? h('span', { title: '发出时没找到评论所在的代码，或发出时的快照已被 git 清理' }, l.unknown) : null,
     ].filter(Boolean);
     box.hidden = false;
@@ -488,31 +378,30 @@ function looseSection(a) {
   const box = h('div.rv-loose', { hidden: true });
   const paint = (list) => {
     const files = list?.files || [];
-    const editor = hasCap(CAP.editor);
     if (!files.length) {
       const renderSig = 'hidden';
       if (box._paintedSig === renderSig) return;
       box.hidden = true;
       box.replaceChildren();
       box._paintedSig = renderSig;
-      stamp(box, 'rv-loose', scope.hostID, scope.wsID, a.run, editor, '', []);
+      stamp(box, 'rv-loose', scope.hostID, scope.wsID, a.run, '', []);
       return;
     }
     const dir = list.dir || '';
     const baseDir = dir.replace(/\/+$/, '');
     const items = files.map((f) => ({ f, path: baseDir + '/' + f.name, label: F.looseLine(f) }));
     const tuples = items.map(({ f, label }) => [f.name, label, f.size ?? '', f.mtime ?? '']);
-    const renderSig = JSON.stringify([editor, dir, tuples]);
+    const renderSig = JSON.stringify([dir, tuples]);
     if (box._paintedSig === renderSig) return;
     box.hidden = false;
     box.replaceChildren(h('div.sec', '仓库外新建的文件', h('span.count-pill', String(files.length))),
       h('div.agent-list', { role: 'list', 'aria-label': '仓库外新建的文件' }, items.map(({ f, path, label }) =>
         h('div.list-row', { role: 'listitem', style: { cursor: 'default' } },
           h('span.nm', { title: path }, label),
-          editor ? h('button.btn.sm', { type: 'button', title: '在 VS Code 中打开 ' + path, onclick: () => bus.emit('open-path', { ctx: contextOfRun(a.run) || app.ui.ctx, path }) }, '在 VS Code 中打开') : null,
+          h('button.btn.sm', { type: 'button', title: '在文件标签中打开 ' + path, onclick: () => bus.emit('open-path', { ctx: contextOfRun(a.run) || app.ui.ctx, path }) }, '在文件标签中打开'),
           h('button.btn.sm', { type: 'button', title: '删除 ' + path, onclick: () => removeLoose(a, list, f) }, '删除…')))));
     box._paintedSig = renderSig;
-    stamp(box, 'rv-loose', scope.hostID, scope.wsID, a.run, editor, dir, tuples);
+    stamp(box, 'rv-loose', scope.hostID, scope.wsID, a.run, dir, tuples);
   };
   box._rvKey = key;
   box._paint = paint;
@@ -546,15 +435,14 @@ drawerSections.push(looseSection);
 // RV-10: the session pane of an Agent whose terminal was closed still
 // offers its changes (loomd reads them from the run's records).
 endedExtras.push((p) => {
-  if (!hasCap(CAP.editor)) return null;
   ensureStylesheet('review', asset('/css/review.css'));
-  return h('p', h('button.btn.sm.rv-agent', { type: 'button', title: '在 VS Code 里审阅这个已结束 Agent 的改动（开始工作时的提交 → 工作区）', onclick: () => reviewAgent(p.run, p.ctx || app.ui.ctx) }, icon('diff'), '审阅改动'));
+  return h('p', h('button.btn.sm.rv-agent', { type: 'button', title: '审阅这个已结束 Agent 的改动（开始工作时的提交 → 工作区）', onclick: () => reviewAgent(p.run, p.ctx || app.ui.ctx) }, icon('diff'), '审阅改动'));
 });
 
 // ---------- WF-08: an Agent answered a review note ----------
 // loomd posts {op:"review.replied"} once per answer (uievents.js). The Agent's
 // pane head says so until the user clicks it, which opens the note's file at
-// its line in VS Code (the thread is shown there) and clears the notice. No
+// its line and clears the notice. No
 // sidebar dot (removed in v2); nothing persists across a reload.
 const replied = new Map(); // run -> {note, repo, path, line}
 const repliedBtns = new WeakMap(); // pane -> button
@@ -577,7 +465,7 @@ function openReplied(pane) {
   const r = replied.get(run);
   replied.delete(run);
   for (const p of allPanes()) if (p.agent?.run === run) paintReplied(p);
-  if (!r || !hasCap(CAP.editor)) return;
+  if (!r) return;
   const ctx = (r.path && contextOf(app.ws, r.path)) || contextOfRun(run) || app.ui.ctx;
   if (!ctx || !r.path) { reviewAgent(run); return; }
   // The same explicit open as a terminal file link: the editor shows the
@@ -590,54 +478,10 @@ bus.on('review-replied', ({ run, note, repo, path, line } = {}) => {
 });
 bus.on('terminals-changed', () => { for (const p of allPanes()) if (repliedBtns.has(p)) paintReplied(p); });
 
-// ---------- 问 Agent: target picker (bridge pickAgent → pickedAgent) ----------
+// ---------- 选择接收审阅意见的 Agent ----------
 const cliSlotOf = (hostID) => storageSlot('loom.review.cli', hostID);
-const bridgeOrigin = (meta) => {
-  const current = focusRef();
-  return {
-    hostID: meta?.hostID || current.hostID,
-    wsID: meta?.wsId ?? current.wsID,
-  };
-};
-let picking = null; // {ctl}
-onBridge('pickAgent', async (m, meta) => {
-  if (!F.requestIdOk(m.requestId)) return;
-  const origin = bridgeOrigin(meta);
-  if (!stillFocused(origin)) return;
-  if (m.purpose === 'handoff') return answerHandoff(m, origin);
-  const prev = m.target && typeof m.target === 'object' ? m.target : null;
-  const reply = (target) => {
-    if (!stillFocused(origin)) return false;
-    return sendBridge({ type: 'pickedAgent', context: m.context, requestId: m.requestId, window: m.window,
-      folders: Array.isArray(m.folders) ? m.folders : undefined, target });
-  };
-  picking?.ctl?.close(null); // a newer request cancels the older picker even when answered directly
-  if (m.purpose === 'followup') {
-    // RV-04: the user replied in a thread that went to an Agent; while that
-    // Agent is still there the reply goes to it without asking.
-    const live = (id) => app.terms.has(id) && app.terms.get(id)?.alive !== false && !!app.terms.get(id)?.agent;
-    const t = F.followAnswer(prev, { agents: app.agents, live });
-    if (t) return reply(t);
-  }
-  const ctx = typeof m.context === 'string' && contextExists(app.ws, m.context) ? m.context : app.ui.ctx;
-  if (m.purpose === 'ask' && !prev) {
-    // A comment can come from an editor context different from the visible
-    // terminal. Send directly only to that context's unambiguous Agent;
-    // multiple matches and an earlier thread target keep the picker.
-    const matches = m.repo ? F.repoAgents(reviewTargets(), m.repo, {
-      cwdOf: reviewTargetCwd, alive: (a) => app.terms.has(a.terminal) && app.terms.get(a.terminal)?.alive !== false,
-      since: sinceOf, ...repoScope(m),
-    }) : null;
-    const current = matches ? (matches.length === 1 ? matches[0] : null) : agentOfContext(ctx);
-    if (current) {
-      return reply(F.pickedTarget({ kind: 'agent', run: current.run, terminal: current.terminal }));
-    }
-  }
-  const choice = await pickAgentDialog(ctx,
-    { existingOnly: m.purpose === 'checklog' || m.purpose === 'diagnostics', repo: typeof m.repo === 'string' ? m.repo : '', purpose: m.purpose, prev, scope: repoScope(m), origin });
-  reply(F.pickedTarget(choice));
-});
-async function pickAgentDialog(ctx, { existingOnly = false, repo = '', purpose = '', prev = null, scope = {}, origin = focusRef() } = {}) {
+let picking = null;
+export async function pickAgentDialog(ctx, { existingOnly = false, repo = '', purpose = '', prev = null, scope = {}, origin = focusRef() } = {}) {
   ensureStylesheet('review', asset('/css/review.css'));
   const mine = {};
   picking = mine;
@@ -728,14 +572,7 @@ async function pickAgentDialog(ctx, { existingOnly = false, repo = '', purpose =
 // RV-02: one repository's share of 「把未解决评论交给 Agent」. Only that
 // repository's live Agents are offered; with none there the user picks one
 // explicitly (nothing preselected) or skips the repository.
-async function answerHandoff(m, origin = focusRef()) {
-  picking?.ctl?.close(null);
-  const choice = await handoffDialog(typeof m.repo === 'string' ? m.repo : '', repoScope(m), origin);
-  if (!stillFocused(origin)) return false;
-  return sendBridge({ type: 'pickedAgent', context: m.context, requestId: m.requestId, window: m.window,
-    folders: Array.isArray(m.folders) ? m.folders : undefined, target: F.handoffTarget(choice) });
-}
-async function handoffDialog(repo, scope, origin = focusRef()) {
+export async function handoffDialog(repo, scope, origin = focusRef()) {
   ensureStylesheet('review', asset('/css/review.css'));
   const mine = {};
   picking = mine;
@@ -762,12 +599,11 @@ async function handoffDialog(repo, scope, origin = focusRef()) {
     onDispose: cleanup,
     buttons: [
       { label: '取消', value: null },
-      { label: '跳过这个仓库', value: 'skip' },
       { label: '发送', primary: true, onClick: () => {
         if (!stillFocused(origin)) return null;
         const selected = reviewTargets().find((a) => targetKey(a) === sel?.value);
         if (selected) return selected.run ? { run: selected.run } : { terminal: selected.terminal };
-        err.textContent = list.length ? '请选一个 Agent' : '没有可用的 Agent，请跳过';
+        err.textContent = list.length ? '请选一个 Agent' : '没有可用的 Agent';
         return false;
       } },
     ],
@@ -775,6 +611,39 @@ async function handoffDialog(repo, scope, origin = focusRef()) {
   cleanup();
   if (picking === mine) picking = null;
   return result || null;
+}
+
+export async function sendReviewNotes({ ctx, repo, notes, mode, current }) {
+  const origin = focusRef();
+  const valid = () => current() && stillFocused(origin) && ctx === app.ui.ctx;
+  const scope = { gitRoots: app.ws.roots.filter(r => r.git).map(r => r.path) };
+  const target = mode === 'fix' ? await handoffDialog(repo, scope, origin)
+    : F.pickedTarget(await pickAgentDialog(ctx, {
+      repo, purpose: mode, origin, scope,
+      prev: notes.length === 1 ? notes[0].sentTo : null,
+    }));
+  if (!target || !valid()) return null;
+  const { hostID, wsID: ws } = origin;
+  const data = { ws, ids: notes.map(n => n.id), mode, requestId: newAttemptID() };
+  const host = apiFor(hostID);
+  if (target.newTask) {
+    const result = await host.sendReviewNotes({ ...data, target: 'new', cli: target.newTask.cli });
+    return result.task ? '已创建只读解答任务' : null;
+  }
+  const terminal = agentTerminal(target);
+  const selected = app.terms.get(terminal);
+  const run = target.run || selected.agent?.run;
+  const session = selected.unmanaged?.session;
+  const sameTarget = () => {
+    if (!valid()) return false;
+    const live = app.terms.get(terminal);
+    return live && live.alive !== false && (run ? live.agent?.run === run : session && live.unmanaged?.session === session);
+  };
+  const to = { terminal, run, name: target.name };
+  return dispatchNotes({ ...data, to }, {
+    host, valid: sameTarget,
+    send: text => deliver({ hostID, terminal, run, text, source: 'reference', submit: true, focus: false, notify: false, valid: sameTarget }),
+  });
 }
 
 export async function sendTextToAgent(text, ctx = app.ui.ctx, allowed = () => true) {
@@ -803,48 +672,13 @@ export function draftTextToAgent(target, text) {
 }
 async function deliverAgentText(target, text, opts = {}) {
   const terminal = agentTerminal(target);
-  // Both the web picker and VS Code agentText arrive here. Pass the original
-  // reference to the ordinary queue; delivery owns cleanup, paste and Enter.
+  // Delivery owns cleanup, paste and Enter.
   const result = await deliver({ terminal, text, source: 'reference', ...opts });
   if (!result.ok) throw new Error(result.error || '投递失败');
   return true;
 }
-onBridge('agentText', async (m, meta) => {
-  const origin = bridgeOrigin(meta);
-  if (!stillFocused(origin)) return;
-  const reply = (r) => {
-    if (!stillFocused(origin)) return false;
-    return sendBridge({ type: 'agentTextResult', context: m.context, requestId: m.requestId,
-      window: m.window, folders: Array.isArray(m.folders) ? m.folders : undefined, ...r });
-  };
-  try {
-    await deliverAgentText(m.target, m.text, { hostID: origin.hostID, valid: () => stillFocused(origin) });
-    reply({ ok: true });
-  } catch (e) {
-    if (!stillFocused(origin)) return;
-    const error = String(e?.message || e || '投递失败');
-    toastError('发给 Agent：', e);
-    reply({ ok: false, error });
-  }
-});
-
-// ---------- sendNote: write a note into the chosen agent terminal ----------
-onBridge('sendNote', async (m, meta) => {
-  const origin = bridgeOrigin(meta);
-  if (!stillFocused(origin)) return;
-  const reply = (r) => { if (m.id !== undefined && stillFocused(origin)) sendBridge({ type: 'sendNoteResult', id: m.id, ...r }); };
-  const t = F.resolveNoteTarget(m.target, { terms: app.terms, agents: app.agents });
-  if (t.error) { toast('问 Agent：' + t.error, 'warn'); reply({ error: t.error }); return; }
-  if (!F.cleanNote(m.text)) { reply({ error: '评论内容为空' }); return; }
-  // Queued while the Agent is working (v1.22 #6); the note is a paste, no Enter.
-  const r = await deliver({ terminal: t.terminal, text: F.cleanNote(m.text), source: 'note', hostID: origin.hostID, valid: () => stillFocused(origin) });
-  if (!stillFocused(origin)) return;
-  if (r.ok) { focusTerminal(t.terminal); reply({ result: { terminal: t.terminal } }); }
-  else reply({ error: r.error || '写入终端失败' });
-});
-
 // ---------- commands ----------
-const C = (id, title, runFn, extra = {}) => register(id, { title, run: runFn, category: '审阅', hidden: () => !hasCap(CAP.editor), enabled: canReview, ...extra });
+const C = (id, title, runFn, extra = {}) => register(id, { title, run: runFn, category: '审阅', enabled: canReview, ...extra });
 C('reviewChanges', '审阅未提交改动', () => reviewWorktree(app.ui.ctx), { icon: 'diff' });
 C('compareBranches', '对比分支…', () => compareDialog(app.ui.ctx), { icon: 'branch' });
 C('reviewAgent', '查看文件改动', () => {

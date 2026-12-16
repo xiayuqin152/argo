@@ -59,7 +59,7 @@ test('BUG-6: {type: "exit"} during snapshot replay keeps syncing=true until pars
     tabOf: () => ({ id: 'tab-1', focus: 'terminal:t1', tree: { k: 'terminal', id: 't1' } }),
     leafKeys: () => ['terminal:t1'],
     bus: { emit() {} },
-    editorBootGate: { open() {} },
+    firstTerminalPaint: { open() {} },
     parseOsc52: () => ({ kind: 'write', text: 'stale-clipboard' }),
     osc52Accepted,
     count() {},
@@ -482,4 +482,3 @@ test('alignComposerToGrid applies --term-right-remainder to a recreated .dq-comp
   assert.equal(composer2.props.get('--term-right-remainder'), '5.20px', 'recreated composer gets --term-right-remainder');
   assert.equal(composer2.setCalls, 1);
 });
-

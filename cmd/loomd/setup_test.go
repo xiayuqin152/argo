@@ -18,10 +18,8 @@ import (
 	"loom/internal/rgdist"
 	"loom/internal/rgdist/rgtest"
 	"loom/internal/testisolate"
-	"loom/internal/vscode"
 )
 
-// Short paths also keep the VS Code unix sockets under sun_path's limit.
 func setupTestHome(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "loom-setup-")
@@ -135,7 +133,7 @@ func TestSetupProxyRejectsMalformedConfig(t *testing.T) {
 	}
 }
 
-// The real setup command installs itself, reuses installed dependencies,
+// The real setup command installs itself, reuses the installed rg,
 // enables a fake systemd unit and prints a QR through the real daemon.
 func TestSetupAndDoctorEndToEnd(t *testing.T) {
 	e := newE2E(t)
@@ -143,17 +141,6 @@ func TestSetupAndDoctorEndToEnd(t *testing.T) {
 	data := filepath.Join(e.base, "data")
 	e.env = append(e.env, "XDG_DATA_HOME="+data, "XDG_CACHE_HOME="+filepath.Join(e.base, "cache"),
 		"XDG_RUNTIME_DIR="+filepath.Join(e.base, "runtime"), "HTTPS_PROXY=http://127.0.0.1:1", "https_proxy=")
-	// Existing VS Code should be reused without fetching or starting it.
-	arch := "x64"
-	if runtime.GOARCH == "arm64" {
-		arch = "arm64"
-	}
-	vs := filepath.Join(data, "loom", "vscode", "openvscode-server-"+vscode.Version+"-linux-"+arch)
-	for name, body := range map[string]string{"bin/openvscode-server": "#!/bin/sh\nexit 91\n", "node": "#!/bin/sh\nexit 92\n", "out/server-main.js": "// fake\n"} {
-		path := filepath.Join(vs, name)
-		os.MkdirAll(filepath.Dir(path), 0700)
-		os.WriteFile(path, []byte(body), 0700)
-	}
 	for name, body := range map[string]string{"systemctl": "#!/bin/sh\nexit 0\n", "loginctl": "#!/bin/sh\necho yes\n"} {
 		os.WriteFile(filepath.Join(e.base, "bin", name), []byte(body), 0700)
 	}
@@ -231,19 +218,24 @@ func TestSetupOfflineRGAndInstallFailure(t *testing.T) {
 	rgdist.Releases = map[string]rgdist.Release{runtime.GOARCH: {Triple: release.Triple, SHA256: hex.EncodeToString(sum[:])}}
 	t.Cleanup(func() { rgdist.Releases = old })
 	path := filepath.Join(t.TempDir(), "rg.tar.gz")
-	os.WriteFile(path, archive.Bytes(), 0600)
-	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	if err := os.WriteFile(path, archive.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
 	var out bytes.Buffer
-	err = setupCommand([]string{"--rg-tarball", path, "--vscode-tarball", path + ".missing"}, strings.NewReader(""), &out)
-	if err == nil || !strings.Contains(err.Error(), "安装 VS Code") {
-		t.Fatalf("expected VS Code failure: %v", err)
+	if err := setupDependencies(t.Context(), &out, path); err != nil {
+		t.Fatal(err)
 	}
 	rg, _ := rgdist.Dest()
 	installed, err := os.ReadFile(rg)
 	if err != nil || string(installed) != body {
 		t.Fatalf("offline rg: %v %s", err, installed)
 	}
-	// Failed dependencies stop before writing autostart or issuing a pairing.
+	// An explicit tarball takes precedence over the installed rg.
+	out.Reset()
+	err = setupCommand([]string{"--rg-tarball", path + ".missing"}, strings.NewReader(""), &out)
+	if err == nil || !strings.Contains(err.Error(), "安装 rg") {
+		t.Fatalf("expected rg install failure: %v", err)
+	}
 	if strings.Contains(out.String(), "argo1:") || strings.Contains(out.String(), "安装完成") {
 		t.Fatal(out.String())
 	}
@@ -275,10 +267,8 @@ func TestE2EDaemonHasRipgrepWithoutDownloading(t *testing.T) {
 	}
 }
 
-// IN-02: setup installs loomd, autostart and the pairing and leaves rg and
-// VS Code to serve's background installation (D37). With no rg, no VS Code
-// and no reachable download, setup still prints the pairing code, says what
-// is installed later, and serve has taken the installations over.
+// IN-02: setup still prints the pairing code when rg is missing and serve
+// cannot download it in the background.
 func TestSetupLeavesDownloadsToServe(t *testing.T) {
 	e := newE2E(t)
 	e.env = append(e.env, "XDG_DATA_HOME="+filepath.Join(e.base, "data"), "HTTPS_PROXY=http://127.0.0.1:1", "https_proxy=",
@@ -296,7 +286,7 @@ func TestSetupLeavesDownloadsToServe(t *testing.T) {
 	if err != nil || !strings.Contains(out, "argo1:") || !strings.Contains(out, "安装完成") {
 		t.Fatalf("setup did not finish without the downloads: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "rg、VS Code 由 Argo 在后台下载安装") || strings.Contains(out, "安装 rg：") || strings.Contains(out, "安装 VS Code：") {
+	if !strings.Contains(out, "rg 由 Argo 在后台下载安装") || strings.Contains(out, "安装 rg：") {
 		t.Fatalf("setup output:\n%s", out)
 	}
 	tok, err := e.loomd("token")
@@ -313,10 +303,8 @@ func TestSetupLeavesDownloadsToServe(t *testing.T) {
 	if c := e.api("GET", "/api/health", nil, &health); c != 200 {
 		t.Fatalf("health: %d", c)
 	}
-	for _, name := range []string{"rg", "vscode"} {
-		if st := health.Installations[name].State; st == "" || st == "idle" || st == "ready" {
-			t.Fatalf("%s installation is not serve's: %+v", name, health)
-		}
+	if st := health.Installations["rg"].State; st == "" || st == "idle" || st == "ready" {
+		t.Fatalf("rg installation is not serve's: %+v", health)
 	}
 }
 

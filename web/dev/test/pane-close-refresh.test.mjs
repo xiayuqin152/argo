@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { removeEven } from '../../js/split-model.js';
 import { moveTo } from '../../js/tabdrag-model.js';
-import { MarkdownEditModel, applySourceInput } from '../../js/markdown-edit-model.js';
+import { TextEditModel, applySourceInput } from '../../js/text-edit-model.js';
 import { fixture as fileFixture, deferred, flush } from './support/file-browser-fixture.mjs';
 
 const read = name => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
@@ -104,7 +104,7 @@ test('terminal and business-effect pane closes retain Agent refresh and layout u
 });
 
 test('Delete closes the dragged tab that owns keyboard focus, not the active tab', () => {
-  const c = { active: 'A', tabs: [{ id: 'A' }, { id: 'B' }, { id: 'C' }] };
+  const c = { active: 'A', tabs: ['A', 'B', 'C'].map(id => ({ id, tree: { k: 'terminal', id } })) };
   const document = { activeElement: null, body: {} }, closed = [];
   class Tab {
     constructor(id) { this.dataset = { tab: id }; this.classList = { contains: name => name === 'tab' }; }
@@ -153,10 +153,10 @@ const markdownSaves = f => f.reads.filter(r => r.kind === 'save');
 async function dirtyFileClose(modal) {
   const files = await fileFixture({ realPanes: true, modal });
   const pane = files.view.openFileView(markdownFile(files));
-  pane.edit = new MarkdownEditModel({ text: 'base', revision: 'r1' });
+  pane.edit = new TextEditModel({ text: 'base', revision: 'r1' });
   pane.applySourceInput = applySourceInput;
   pane.render(); pane.setDraft('draft'); pane.sourceInput.focus();
-  return { files, pane, close: fixture('file', pane) };
+  return { files, pane: pane.group, close: fixture('file', pane.group) };
 }
 
 test('repeated dirty file close shares one decision and one save', async () => {
@@ -165,7 +165,7 @@ test('repeated dirty file close shares one decision and one save', async () => {
     const prompt = deferred(); prompts.push(prompt); return prompt.promise;
   });
   const first = close.close(), second = close.close(); await flush();
-  const decision = pane.closeDecision;
+  const decision = pane.closing.decision;
   assert.equal(pane.beforeClose(), decision);
   assert.equal(prompts.length, 1);
   prompts[0].resolve('save'); await flush();
@@ -179,11 +179,11 @@ test('repeated dirty file close shares one decision and one save', async () => {
 test('canceling dirty file close releases the decision for a retry', async () => {
   const choices = ['cancel', 'discard']; let prompts = 0;
   const { files, pane, close } = await dirtyFileClose(async () => { prompts++; return choices.shift(); });
-  const input = pane.sourceInput;
+  const input = pane.activeDocument.sourceInput;
   await close.close();
-  assert.equal(pane.closeDecision, null);
+  assert.equal(pane.closing, null);
   assert.equal(pane.disposed, false); assert.equal(close.panes.get(pane.key), pane);
-  assert.equal(close.tab.focus, pane.key); assert.equal(pane.edit.draft, 'draft');
+  assert.equal(close.tab.focus, pane.key); assert.equal(pane.activeDocument.edit.draft, 'draft');
   assert.equal(input.isConnected, true); assert.equal(input.focused, true);
   await close.close();
   close.assertLayout();
@@ -192,14 +192,14 @@ test('canceling dirty file close releases the decision for a retry', async () =>
 
 test('save failure during dirty file close releases the decision for a retry', async () => {
   const { files, pane, close } = await dirtyFileClose(async () => 'save');
-  const input = pane.sourceInput, closing = close.close(); await flush();
+  const input = pane.activeDocument.sourceInput, closing = close.close(); await flush();
   assert.equal(markdownSaves(files).length, 1);
   markdownSaves(files)[0].reject(new Error('EACCES close fixture'));
   await closing; await flush();
-  assert.equal(pane.closeDecision, null);
+  assert.equal(pane.closing, null);
   assert.equal(pane.disposed, false); assert.equal(close.panes.get(pane.key), pane);
-  assert.equal(pane.edit.draft, 'draft'); assert.equal(pane.edit.saving, null);
-  assert.match(pane.statusEl.textContent, /保存失败：EACCES close fixture；草稿已保留/);
+  assert.equal(pane.activeDocument.edit.draft, 'draft'); assert.equal(pane.activeDocument.edit.saving, null);
+  assert.match(pane.activeDocument.statusEl.textContent, /保存失败：EACCES close fixture；草稿已保留/);
   assert.equal(input.isConnected, true); assert.equal(input.focused, true);
   const retry = close.close(); await flush();
   assert.equal(markdownSaves(files).length, 2);
@@ -214,13 +214,13 @@ test('shared close decisions cannot remove a same-key replacement pane', async (
     const prompt = deferred(); prompts.push(prompt); return prompt.promise;
   });
   const first = close.close(), second = close.close(); await flush();
-  const decision = pane.closeDecision;
+  const decision = pane.closing.decision;
   assert.equal(pane.beforeClose(), decision); assert.equal(prompts.length, 1);
   const replacement = { kind: 'file', key: pane.key, disposed: false, dispose() { this.disposed = true; } };
   close.panes.set(pane.key, replacement);
   prompts[0].resolve('discard');
   await Promise.all([first, second]);
-  assert.equal(pane.closeDecision, null);
+  assert.equal(pane.closing, null);
   assert.equal(pane.disposed, false); assert.equal(replacement.disposed, false);
   assert.equal(close.panes.get(pane.key), replacement);
   assert.equal(close.tab.focus, pane.key); assert.equal(close.renders.length, 0);

@@ -122,7 +122,7 @@ import { createResizeGate } from './ptyresize.js';
 import { optionIsMetaFor, optionMetaOnKey } from './optionmeta.js';
 import { fontFamilyFor, clampFont, zoomStep, pinchSize, zoomHint } from './termfont.js';
 import { bindXtermTheme, terminalDisplay } from './term-scheme.js';
-import { editorBootGate } from './editor-boot-gate.js';
+import { firstTerminalPaint } from './terminal-paint.js';
 import { agentNotifyItems, registerAgentNotifyCommands, workspaceLevel } from './agentnotify.js';
 import { agentBudgetItems, launchBudgetSummary, openBudgetPanel } from './agentbudget.js';
 import { createVisiblePoller, bindPageVisibility } from './polling.js';
@@ -393,7 +393,7 @@ function carryFloatingLayout() {
 // gets one again the next time it is shown. Keyed by pane key.
 export const WEBGL_MAX = 12;
 const webglPool = new TermPool({ max: WEBGL_MAX, release: (p) => p.dropWebgl() });
-let root, tabsEl, bodyEl, addBtn, moreBtn, codeBtn, syncSessionTitle;
+let root, tabsEl, bodyEl, addBtn, moreBtn, syncSessionTitle;
 let tabsSignature = ''; // what the strip last scrolled for (renderTabs)
 let workspaceState = 'idle'; // idle | loading | unknown | ready
 let workspaceIssue = null;    // {message, retry}
@@ -404,7 +404,7 @@ let settling = false;
 let settlingIds = new Set(); // the terminals it was drawn with
 let noticeEl = null;
 let blockMenu = () => null; // command-block menu, set by initTerminals
-let lastSelection = () => null; // (ctx) -> latest VS Code selection, set by main
+let lastSelection = () => null; // (ctx) -> latest code selection, set by main
 // One in-place tab rename at a time. The draft lives here (not in the input),
 // so a sidebar/agent re-render never loses what the user is typing.
 let renaming = null; // {id, key, pane, value, original, saving, error, focusPending, composing}
@@ -421,13 +421,6 @@ const withHost = (info, hostID = info?.hostID || activeHostID()) => ({ ...info, 
 let copyOnSelectSaid = false; // FT69-04
 const activeTab = () => { const t = T(); return t?.tabs.find((x) => x.id === t.active) || null; };
 const tabPanes = (tab) => leafKeys(tab?.tree).map((k) => panes.get(k)).filter(Boolean);
-// UD-07: files VS Code could not save, per workspace (loomd's bridge count).
-const unsavedFiles = new Map(); // ws id -> count
-export function setUnsavedFiles(ws, n) {
-  if (!ws) return;
-  if (n > 0) unsavedFiles.set(ws, n); else unsavedFiles.delete(ws);
-  for (const p of panes.values()) if (p.ws === ws) p.setUnsavedHint?.(n);
-}
 const {
   broadcasts, broadcastMeta, broadcastWs, broadcastOut,
   paneBroadcastInfo, allTabInfos, broadcastPanesOf,
@@ -489,7 +482,7 @@ export function savePaneLeaf(key, fields) {
     if (value === undefined) delete leaf[field];
     else leaf[field] = value;
   }
-  saveUiNow();
+  saveUi();
   return true;
 }
 
@@ -871,7 +864,6 @@ class TerminalPane {
     // the previous command while the tab broadcasts.
     this.bcastBtn = h('button.pane-bcast', { type: 'button', hidden: true, onclick: () => { setBroadcastMember(this, this.bcastBtn.getAttribute('aria-pressed') !== 'true'); this.focus(); } }, '参与广播');
     this.bcastBusy = h('span.pane-bcast-busy', { hidden: true, title: '广播的输入会进入正在运行的程序，或排在它后面执行' }, '忙：上一条还没结束');
-    this.unsavedHint = h('span.pane-unsaved', { hidden: true, role: 'status' });
     this.host = h('div.xterm-host');
     // TM-08: shown only while the user reads scrollback and output arrives
     // below; back at the bottom (or on the alternate screen) it goes away.
@@ -908,7 +900,7 @@ class TerminalPane {
     const chipAnchor = typeof document !== 'undefined' && typeof document.createComment === 'function' ? document.createComment('pane-chips') : null;
     this._chipAnchor = chipAnchor && (typeof Node === 'undefined' || chipAnchor instanceof Node) ? chipAnchor : null;
     this._actsEl = h('div.acts');
-    this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.unsavedHint, this.stopChip, this._chipAnchor, this.cacheEl, this.usageEl, this.checkEl, this.scopeBtn, this.changeBtn, this.membersBtn,
+    this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.stopChip, this._chipAnchor, this.cacheEl, this.usageEl, this.checkEl, this.scopeBtn, this.changeBtn, this.membersBtn,
         this._actsEl, this.moreBtn, this.closeBtn);
     this.mountPanePlugins();
     this.el = h('div.pane.pane-term', { dataset: { pane: this.key, term: this.id } },
@@ -1347,14 +1339,6 @@ class TerminalPane {
     const on = this.bcastBtn?.getAttribute('aria-pressed') === 'true' && !this.bcastBtn.hidden;
     this.bcastBusy.hidden = !(on && busyState(this.blocks?.recs) === 'busy');
   }
-  // UD-07: VS Code could not save n files before this Agent got the focus.
-  setUnsavedHint(n) {
-    const show = n > 0 && this.isAgentPane;
-    this.unsavedHint.hidden = !show;
-    const text = show ? `${n} 个文件未保存，Agent 读到的是旧内容` : '';
-    if (this.unsavedHint.textContent !== text) this.unsavedHint.textContent = text;
-    this.unsavedHint.title = show ? text + '。在编辑器里保存成功后，这条提示会消失。' : '';
-  }
   // Input from this view's keyboard, paste or mouse (user), or xterm's own
   // replies, on to the terminal and any broadcast group.
   userInput(d, user = true, source = this.inputSource || 'keyboard') {
@@ -1669,7 +1653,7 @@ class TerminalPane {
           this._hasSnapshot = true;
           this.blocks.onSnapshot(m); // flow first: it may reset the view and blocks
           this.updateSshDrop();
-          if (this.el?.offsetParent) editorBootGate.open(); // a visible terminal has its first screen
+          if (this.el?.offsetParent) firstTerminalPaint.open(); // a visible terminal has its first screen
         }
         else if (m.type === 'viewer-request') { this.viewerLaunch = { proof: m.viewer, socket: this.sock, generation: this.sock.generation, sent: false }; this.sendViewerReady(); }
         else if (m.type === 'viewer-started') { this.viewerLaunch = null; this.info.awaitingViewer = false; this.showBanner(null); if (this.chat?.active) this.chat.onLifecycleChange?.(); }
@@ -1991,7 +1975,6 @@ class TerminalPane {
       this.st.hidden = !st;
       patchChildren(this.st, stIcon(indicator).map((node) => stamp(node)));
     }
-    this.setUnsavedHint(unsavedFiles.get(this.ws) || 0); // a shell can become an Agent pane
     const logoKey = um ? `um:${um.name || ''}:${um.engine || ''}` : this.agent ? `ag:${this.agent.profile || ''}` : 'term';
     if (this._paneLogoKey !== logoKey) {
       this._paneLogoKey = logoKey;
@@ -3751,7 +3734,7 @@ class TerminalPane {
         // here; say so, and show no peek or preview of the local file.
         const host = this.remoteHost();
         if (host) { this.host.title = remotePathHint(host, abs, { mac: isMac, line: t.line }); return; }
-        this.host.title = t.line && !isImage(abs) ? '' : `${isMac ? '⌘' : 'Ctrl'}+点击${route === 'preview' ? '预览' : '在 Argo 标签页打开'} ${abs}${t.line ? ':' + t.line : ''}，单击打开菜单`;
+        this.host.title = t.line && !isImage(abs) ? '' : `${isMac ? '⌘' : 'Ctrl'}+点击${route === 'preview' ? '预览' : '打开文件'} ${abs}${t.line ? ':' + t.line : ''}，单击打开菜单`;
         if (isImage(abs)) hoverImage(ev, file); else hoverPath(ev, file, route);
       },
       leave: () => { this.host.title = ''; leaveImage(); leavePath(); },
@@ -4558,7 +4541,29 @@ export function initTerminals(area) {
   addBtn = h('button.tab-new', { type: 'button', title: `新建终端、浏览器或 Agent (${shortcutOf('newTerminal')})；按住 ${isMac ? 'Option' : 'Alt'} 点击可选任意根目录`, 'aria-label': '新建终端、浏览器或 Agent', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
     onclick: (e) => openAddMenu(e.currentTarget, { any: e.altKey }) }, icon('plus'));
   moreBtn = h('button.tab-more', { type: 'button', hidden: true, title: '更多标签', 'aria-label': '更多标签', 'aria-haspopup': 'menu', onclick: (e) => openMoreTabs(e.currentTarget) }, icon('chevronDown'));
-  const tabbar = h('div.tabbar', tabsEl, moreBtn, addBtn, tileJoinButton(), h('div.fill'),
+  const reader = h('button.reader-open', { type: 'button', 'aria-pressed': 'false',
+    oncontextmenu: e => {
+      e.preventDefault();
+      const p = panes.get(reader.dataset.reader);
+      if (p) tabMenu(e.clientX, e.clientY, tabOf(p.ctx, p.key), p);
+    },
+    onclick: () => {
+      const p = panes.get(reader.dataset.reader);
+      if (!p) return;
+      const t = T();
+      if (reader.getAttribute('aria-pressed') === 'true' && t.tabs.some(tab => tab.id === p.returnTab)) {
+        activate(p.returnTab); focusActive();
+      } else revealPane(p.key, { focus: true });
+    } }, icon('code'), '代码');
+  tabsEl.reader = h('div.reader-entry', { hidden: true }, reader, h('button.reader-close', {
+    type: 'button', title: '关闭代码区及所有文件', 'aria-label': '关闭代码区及所有文件',
+    onclick: () => closePane(reader.dataset.reader),
+  }, icon('x')));
+  const showSidebar = h('button.icon-btn.show-sidebar', {
+    type: 'button', title: '打开侧栏', 'aria-label': '打开侧栏', 'aria-controls': 'sidebar',
+    onclick: () => bus.emit('run', 'focusSidebar'),
+  }, icon('sidebarLeft'));
+  const tabbar = h('div.tabbar', showSidebar, tabsEl, moreBtn, addBtn, tileJoinButton(), h('div.fill'), tabsEl.reader,
     h('div.tools',
       h('button.icon-btn.workspace-tools', { type: 'button', title: '工作区工具与窗格布局', 'aria-label': '工作区工具与窗格布局', 'aria-haspopup': 'menu', onclick: (e) => {
         const anchor = e.currentTarget;
@@ -4566,7 +4571,6 @@ export function initTerminals(area) {
         const tools = app.settings.workspaceMode === 'session' ? [
           { label: '新建浏览器窗格', icon: 'link', key: shortcutOf('newBrowser'), onClick: () => bus.emit('run', 'newBrowser') },
           { label: '新建终端或 Agent…', icon: 'plus', key: shortcutOf('newTerminal'), onClick: () => openAddMenu(anchor) },
-          !codeBtn.hidden && { label: codeBtn.getAttribute('aria-pressed') === 'true' ? '隐藏编辑器' : '显示编辑器', icon: 'sidebarRight', key: shortcutOf('toggleCode'), onClick: () => bus.emit('toggle-code') },
           '-',
         ] : [];
         contextMenu(r.left, r.bottom, [
@@ -4578,18 +4582,16 @@ export function initTerminals(area) {
           zoomItem(layoutFocus()),
           ...(activeTab() ? [...unsplitItems(activeTab(), layoutFocus()), '-', { label: '关闭窗格', icon: 'x', key: shortcutOf('closeTab'), danger: true, onClick: () => closeFocused() }] : []),
         ], { anchor, label: '工作区工具与窗格布局' });
-      } }, icon('layout')),
-      codeBtn = h('button.icon-btn.editor-toggle', { type: 'button', hidden: !hasCap(CAP.editor), title: `显示/隐藏编辑器 (${shortcutOf('toggleCode')})`, 'aria-label': 'VS Code', 'aria-pressed': 'true', onclick: () => bus.emit('toggle-code') }, icon('sidebarRight'))));
-  bus.on('code-visibility', (shown) => codeBtn.setAttribute('aria-pressed', String(!!shown)));
-  bus.on('caps', () => { codeBtn.hidden = !hasCap(CAP.editor); });
+      } }, icon('layout'))));
   tabsEl.addEventListener('keydown', (e) => {
-    const tabs = T()?.tabs || [];
-    const i = tabs.findIndex((t) => t.id === T().active);
+    const tabs = (T()?.tabs || []).filter(t => t.tree.k !== 'file');
+    const i = tabs.findIndex(t => t.id === e.target.closest('.tab')?.dataset.tab);
     // ⌘⇧←/→ (Ctrl+Shift elsewhere): the keyboard way to move a tab (ST-07).
     if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && e.shiftKey && (isMac ? e.metaKey : e.ctrlKey) && i >= 0) {
       e.preventDefault();
       const tab = tabs[i];
-      reorderTab(tab, i + (e.key === 'ArrowRight' ? 1 : -1));
+      const target = tabs[i + (e.key === 'ArrowRight' ? 1 : -1)];
+      if (target) reorderTab(tab, T().tabs.indexOf(target));
       tabsEl.querySelector(`[data-tab="${CSS.escape(tab.id)}"]`)?.focus();
       return;
     }
@@ -4964,6 +4966,7 @@ function openMoreTabs(anchor) {
     const tags = workspaceTags();
     const cur = T();
     return (cur?.tabs || []).map((tab) => {
+      if (tab.tree?.k === 'file') return null;
       const s = tabState(tab);
       if (!s) return null;
       const tag = s.p.kind === 'terminal' ? tags.get(s.p.id) || '' : '';
@@ -5021,6 +5024,22 @@ function renderTabs() {
   count('render.tabs');
   const t = T();
   syncSessionTitle(t?.tabs);
+  // Files have a stable control outside the horizontally scrolling session list.
+  const readerTab = t?.tabs.find(tab => tab.tree?.k === 'file');
+  const readerActive = readerTab && readerTab.id === t.active;
+  if (tabsEl.reader) {
+    const group = readerTab && panes.get(paneKey(readerTab.tree));
+    tabsEl.reader.hidden = !group;
+    if (group) {
+      if (!readerActive) group.returnTab = t.active;
+      const button = tabsEl.reader.firstElementChild;
+      button.dataset.reader = group.key;
+      button.setAttribute('aria-pressed', String(readerActive));
+      button.title = readerActive && group.returnTab ? '返回上个会话' : group.following ? '查看最近的改动' : group.current;
+      button.setAttribute('aria-label', group.label());
+      button.classList.toggle('dirty', group.dirty);
+    }
+  }
   if (renaming && panes.get(renaming.key || termKey(renaming.id)) !== renaming.pane) {
     renaming = null;
   }
@@ -5054,6 +5073,7 @@ function renderTabs() {
   // A forEach callback closes over prevByTab. Its nested event handlers then
   // retain every earlier strip through that map, even after the tabs detach.
   for (const [i, tab] of t.tabs.entries()) {
+    if (tab === readerTab) continue;
     // one attention order for sidebar, tabs and badge (v1.10)
     const state = tabState(tab);
     if (!state) continue;
@@ -5098,9 +5118,7 @@ function renderTabs() {
           ? `ln:${launchView?.command || p.leaf?.command || launchView?.profile || ''}:${launchView?.engine || p.leaf?.engine || ''}`
           : p.kind === 'session'
             ? `sv:${p.engine || ''}`
-            : p.kind === 'file'
-              ? `f:${p.file?.path || ''}`
-              : p.kind;
+            : p.kind;
     const tabKey = [
       tab.id, tab.focus || '', p.key, sel ? 1 : 0, bcast ? 1 : 0, isUnread ? (news || 1) : 0,
       st || '', stText || '', agentPane?.agent?.run || '', agentLeader ? 1 : 0,
@@ -5121,9 +5139,10 @@ function renderTabs() {
     }
     if (ren && (ren.focusPending || (focused && focused.id === p.id))) restore = { id: p.id, select: ren.focusPending, start: focused?.start, end: focused?.end };
     const stCls = st ? (typeof stClass === 'function' ? stClass(st) : st) : '';
+    const tabStop = sel || readerActive && !next.length;
     const tabClasses = [isUnread ? 'unread' + (news ? ' cmd-' + news : '') : '', lead ? 'has-lead' : ''].filter(Boolean).join(' ');
     const el = h('div.tab' + (ren?.error ? '.rename-error' : ''), {
-      role: 'tab', tabindex: sel ? '0' : '-1', 'aria-selected': sel ? 'true' : 'false',
+      role: 'tab', tabindex: tabStop ? '0' : '-1', 'aria-selected': sel ? 'true' : 'false',
       dataset: stCls ? { tab: tab.id, agentSt: stCls } : { tab: tab.id },
       class: tabClasses || undefined,
       'aria-label': `${label}${lead ? '，' + lead.title : ''}${rm ? '，' + rm.aria : ''}${st ? '，' + stText : ''}${link ? '，' + link.short : ''}${isUnread ? (news === 'fail' ? '，命令失败未查看' : news ? '，命令完成未查看' : '，未读') : ''}${bcast ? '，广播中' : ''}${keys.length > 1 ? `，${keys.length} 个窗格` : ''}${ren ? '，正在重命名' : ''}`,
@@ -5403,7 +5422,9 @@ function setZoom(ctx, tab, next, handoffKey = null) {
       if (el.hidden || zoomKey(tab)) return;
       const ps = leafKeys(tab.tree).filter((k) => k !== before).map((k) => panes.get(k)).filter((s) => s && !isFloating(s));
       for (const s of ps) s.ensureOpen?.({ refit: false });
-      for (const s of ps) s.refit?.(true);
+      // A restored sibling also gets a ResizeObserver delivery. Share its
+      // next frame instead of claiming the same PTY size twice.
+      for (const s of ps) s.refit?.();
     });
   }
   bus.emit('pane-zoom', { tab: tab.id, key: zoomKey(tab) });
@@ -6963,6 +6984,7 @@ export function refreshAgentState() {
   const hasVis = typeof visiblePane === 'function' && typeof cur === 'function';
   const dedupeTabs = new Set();
   for (const p of panes.values()) {
+    if (!p.update) continue;
     if (!hasVis || visiblePane(p.key) || p.chat?.active) {
       p._updateDirty = false;
       p.update({ dedupe: false });
@@ -7576,7 +7598,8 @@ function dropClosedPane(p, key, { owner, automatic = false } = {}) {
       broadcastMeta.delete(tab.id);
       broadcastWs.delete(tab.id);
       if (c.active === tab.id) {
-        c.active = (c.tabs[i] || c.tabs[i - 1])?.id || null;
+        const previous = p.kind === 'file' && c.tabs.find(t => t.id === p.returnTab);
+        c.active = (previous || c.tabs[i] || c.tabs[i - 1])?.id || null;
       }
     } else if (tab.focus === key) tab.focus = leafKeys(tab.tree)[0];
   }
@@ -7825,7 +7848,9 @@ export function closeFocused() {
   const t = T();
   const tab = t?.tabs.find((x) => x.id === t.active);
   if (!tab) return false;
-  closePane(focusedPane()?.key || tab.focus || leafKeys(tab.tree)[0]);
+  const pane = focusedPane();
+  if (pane?.kind === 'file') pane.close(pane.current);
+  else closePane(pane?.key || tab.focus || leafKeys(tab.tree)[0]);
   return true;
 }
 // R-06: xterm lifts text below 4.5:1 against its cell background (VS Code's

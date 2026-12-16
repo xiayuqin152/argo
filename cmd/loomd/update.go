@@ -85,7 +85,7 @@ func updateCommand(args []string, stdout io.Writer) error {
 		})
 		return &path
 	}
-	binary := pathFlag("binary", "trusted local Argo executable `PATH` (offline)")
+	binary := pathFlag("binary", "trusted local Argo executable `PATH` (offline, runs even with --check)")
 	link := pathFlag("link", "trusted Argo install link `PATH` (must match the running service's rollback link)")
 	if err := parseCommand(f, args); err != nil {
 		if jsonOutput && errors.Is(err, flag.ErrHelp) {

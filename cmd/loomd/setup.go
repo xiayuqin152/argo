@@ -17,14 +17,13 @@ import (
 	"loom/internal/paths"
 	"loom/internal/rgdist"
 	"loom/internal/server"
-	"loom/internal/vscode"
 )
 
 func init() {
 	featureHelp = append(featureHelp, func() string {
 		return "  argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR]\n" +
-			"             [--rg-tarball PATH] [--vscode-tarball PATH] [--confirm-terminals CODE]\n" +
-			"                       install Argo, autostart and print a pairing QR; serve installs rg and VS Code in the background\n"
+			"             [--rg-tarball PATH] [--confirm-terminals CODE]\n" +
+			"                       install Argo, autostart and print a pairing QR; serve installs rg in the background\n"
 	})
 }
 
@@ -33,7 +32,6 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	f.SetOutput(stdout)
 	proxy := f.String("proxy", "", "save this proxy for downloads and the browser (http://, https://, socks5:// or socks5h://)")
 	rgTarball := f.String("rg-tarball", "", "offline pinned ripgrep tarball")
-	vsTarball := f.String("vscode-tarball", "", "offline pinned openvscode-server tarball")
 	transport := pairTransportFlag(f)
 	host := f.String("host", "", "gateway address printed in the pairing code")
 	confirm := f.String("confirm-terminals", "", "confirmation code from a refused setup: strand exactly the terminals it listed")
@@ -41,7 +39,7 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 		return err
 	}
 	if f.NArg() != 0 {
-		return usageError(errors.New("usage: argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR] [--rg-tarball PATH] [--vscode-tarball PATH] [--confirm-terminals CODE]"))
+		return usageError(errors.New("usage: argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR] [--rg-tarball PATH] [--confirm-terminals CODE]"))
 	}
 	if err := admitUpgrade(localTarget(), *confirm); err != nil {
 		return err
@@ -65,7 +63,7 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	if err := setupProxy(stdout, *proxy); err != nil {
 		return err
 	}
-	if err := setupDependencies(ctx, stdout, *rgTarball, *vsTarball); err != nil {
+	if err := setupDependencies(ctx, stdout, *rgTarball); err != nil {
 		return err
 	}
 	// Run the installed binary, even when ~/.local/bin is not on PATH yet.
@@ -81,54 +79,24 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	return nil
 }
 
-// setupDependencies installs only what the user handed over as a tarball
-// (offline machines). Everything else is serve's background installation
-// (D37, IN-02): a slow or failing download must not keep setup from printing
-// the pairing code, and the editor page shows its progress and a retry.
-func setupDependencies(ctx context.Context, stdout io.Writer, rgTarball, vsTarball string) error {
-	var later []string
-	switch rg := server.FindRG(); {
-	case rgTarball != "":
-		installed, err := rgdist.Install(ctx, rgdist.Options{Tarball: rgTarball})
-		if err != nil {
-			return fmt.Errorf("安装 rg：%w", err)
+// Leave downloads to serve so a slow connection never delays pairing.
+// Local mode has no background installer, and explicit tarballs are offline.
+func setupDependencies(ctx context.Context, stdout io.Writer, rgTarball string) error {
+	if rgTarball == "" {
+		if rg := server.FindRG(); rg != "" {
+			fmt.Fprintln(stdout, "rg 已安装：", rg)
+			return nil
 		}
-		fmt.Fprintln(stdout, "rg 已安装：", installed)
-	case rg != "":
-		fmt.Fprintln(stdout, "rg 已安装：", rg)
-	case runtime.GOOS == "darwin":
-		// Local mode has no background installer for rg (the App imports
-		// its bundled tools), so it stays a setup step here.
-		installed, err := rgdist.Install(ctx, rgdist.Options{})
-		if err != nil {
-			return fmt.Errorf("安装 rg：%w", err)
-		}
-		fmt.Fprintln(stdout, "rg 已安装：", installed)
-	default:
-		later = append(later, "rg")
-	}
-	if runtime.GOOS == "darwin" {
-		fmt.Fprintln(stdout, "本地模式不安装内置 VS Code 编辑器（D39）")
-	} else {
-		vs, err := vscode.DefaultLayout()
-		if err != nil {
-			return err
-		}
-		switch {
-		case vsTarball != "":
-			if _, err := vscode.InstallRelease(ctx, vs, vsTarball, nil); err != nil {
-				return fmt.Errorf("安装 VS Code：%w", err)
-			}
-			fmt.Fprintln(stdout, "VS Code 已安装：", vs.Install)
-		case vs.Ready():
-			fmt.Fprintln(stdout, "VS Code 已安装：", vs.Install)
-		default:
-			later = append(later, "VS Code")
+		if runtime.GOOS != "darwin" {
+			fmt.Fprintln(stdout, "rg 由 Argo 在后台下载安装，不影响配对。没有外网时可用 --rg-tarball 离线安装。")
+			return nil
 		}
 	}
-	if len(later) > 0 {
-		fmt.Fprintf(stdout, "%s 由 Argo 在后台下载安装，不影响配对；进度和重试在 Argo 的编辑器页。没有外网时可用 --rg-tarball / --vscode-tarball 离线安装。\n", strings.Join(later, "、"))
+	installed, err := rgdist.Install(ctx, rgdist.Options{Tarball: rgTarball})
+	if err != nil {
+		return fmt.Errorf("安装 rg：%w", err)
 	}
+	fmt.Fprintln(stdout, "rg 已安装：", installed)
 	return nil
 }
 

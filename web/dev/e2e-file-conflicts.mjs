@@ -171,6 +171,7 @@ try {
   const a = await start('重构登录处理');
   const b = await start('修复登录超时');
   await sleep(300);
+  fs.appendFileSync(SHARED, '// B，改到一半\n'); // what B's (fake) edit left in the working tree
   drop(a.session, 'main', ...edit(SHARED));
   drop(b.session, 'main', ...edit(SHARED));
   await until(`${S([a.run, b.run])}.every(run => __loom.app.agents.get(run)?.overlaps?.length === 1)`, '两个会话都收到文件归属信息', 20000);
@@ -205,6 +206,8 @@ try {
   await ev(`(() => { window.__diffs = []; __loom.bus.on('code-diff', (d) => window.__diffs.push(d.path)); })()`);
   await ev(`document.querySelector('.dialog.session-info .agent-session-body .same-file[data-kind="run"] .same-file-name').click()`);
   ok((await ev(`window.__diffs`)).includes(SHARED), '点文件名：打开它的 diff');
+  await until(`document.querySelector('.change-dialog .change-path')?.textContent.includes('a [1]*.go')`, '原生改动默认定位到对应文件');
+  await ev(`document.querySelector('.change-dialog .dlg-close').click()`);
   await ev(`__loom.agents.openDrawer(${S(a.run)})`);
   await until(`!!document.querySelector('.dialog.session-info .same-file[data-kind="run"] .same-file-who .sf-link')`, '重新打开文件信息');
   await ev(`document.querySelector('.dialog.session-info .same-file[data-kind="run"] .same-file-who .sf-link').click()`);
@@ -229,7 +232,6 @@ try {
   const note = (term) => ev(`(() => { const n = document.querySelector('.pane-term[data-term=${S(term)}] .pane-git-note'); return n && !n.hidden ? { text: n.textContent, title: n.title, kind: n.dataset.kind } : null; })()`);
   drop(a.session, 'main', prompt('提交一下'), rec('assistant', { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: `bash-${++seq}`, name: 'Bash', input: { command: 'git add -A && git commit -m "A 的提交"' } }] }));
   await until(`(async () => (await (await fetch('/api/agents?ws=${ws.id}', { headers: ${S(AUTH)} })).json()).find((x) => x.run === ${S(a.run)})?.activity === 'git add')()`, 'A 正在执行 git 命令');
-  fs.appendFileSync(SHARED, '// B，改到一半\n'); // what B's (fake) edit left in the working tree
   fs.appendFileSync(path.join(proj, 'mine.go'), '// A\n');
   git('add', '-A');
   git('commit', '-qm', 'A 的提交');

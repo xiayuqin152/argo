@@ -150,7 +150,7 @@ function fixture() {
     continueBlock: () => null, saidParts, memberExtras: [], searchNote: () => null, currentStep: () => null, planOf: () => null,
     failLine: () => '', terminalAlive: () => false, sessionNotices: [], usageBlock: () => null,
     fallbackText: () => '', stuckBlock: () => null, wakeupOf: () => null, resumeRow: () => null,
-    askRiskClass: () => '', timeTag: () => null, hasCap: () => false, CAP: {},
+    askRiskClass: () => '', timeTag: () => null, drawerExtras: [],
   };
   vm.runInNewContext(`${domSource}\nglobalThis.deferRender = (() => { ${pressSource}\nreturn deferRender; })();\n${saidSource}\n${memberSaidSource}\n${clipboardSource}\n${liveStatusSource}\n${paneSource}\n${teamSource}\n${memberSource}\n${source.slice(start, end)}\nglobalThis.Pane = SessionInfo;`, context);
   const p = Object.assign(Object.create(context.Pane.prototype), {

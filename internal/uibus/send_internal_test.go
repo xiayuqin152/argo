@@ -61,10 +61,7 @@ func TestSendSkipsAPageThatIsNotReading(t *testing.T) {
 	go func() {
 		var ev Event
 		json.Unmarshal(<-out, &ev)
-		b.mu.Lock()
-		reply := b.pending[ev.ID]
-		b.mu.Unlock()
-		reply <- Ack{ID: ev.ID, OK: true}
+		b.acceptAck(Ack{ID: ev.ID, OK: true})
 	}()
 	if _, err := b.send(context.Background(), Event{Op: "notify"}, control.Request{}); err != nil {
 		t.Fatal(err)

@@ -882,7 +882,7 @@ func TestControlOpenMRBoundWorkspaceDoesNotFallbackToFirstWorkspace(t *testing.T
 	}
 
 	var opened []Event
-	e.svc.Open = func(_ context.Context, ev Event) error {
+	e.svc.Open = func(_ context.Context, _ control.Request, ev Event) error {
 		opened = append(opened, ev)
 		return nil
 	}

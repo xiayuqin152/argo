@@ -57,11 +57,13 @@ test('every hasCap argument is a known name the test can read', () => {
   assert.deepEqual(pageGates().bad, []);
 });
 
-test('the page never gates on a name argo always reports', () => {
+test('fixed capabilities only gate features introduced across independent host upgrades', () => {
   const always = serverConstants();
   assert.ok(always.has('app.update') && always.has('files.transfer'), 'table parsed');
   const constant = [...pageGates().names].filter((n) => always.has(n));
-  assert.deepEqual(constant, [], 'same binary as the page: drop the gate and its else branch');
+  // The Mac page can be newer than the registered Linux host. Older hosts
+  // only expose file previews, without the text and navigation endpoints.
+  assert.deepEqual(constant, ['files.source']);
 });
 
 test('every gated name is reported by some argo code path', () => {
@@ -73,19 +75,23 @@ test('every gated name is reported by some argo code path', () => {
 // B2: the first paint reads the list loomd wrote into index.html; health's
 // answer with the same list emits nothing, a different one emits once.
 test('boot data seeds the switches; setCaps emits only on a change', async () => {
-  globalThis.document = { getElementById: (id) => (id === 'loom-boot' ? { textContent: JSON.stringify({ capabilities: ['editor', 'ext'], host: 'dev-1' }) } : null) };
+  globalThis.document = { getElementById: (id) => (id === 'loom-boot' ? { textContent: JSON.stringify({ capabilities: ['files.source', 'ext'], host: 'dev-1' }) } : null) };
   const caps = await import('../../js/caps.js');
   const { bus } = await import('../../js/util.js');
   let events = 0;
   bus.on('caps', () => { events++; });
-  assert.equal(caps.hasCap('editor'), true);
+  assert.equal(caps.hasCap('files.source'), true);
   assert.equal(caps.hasCap('ext'), true);
   assert.equal(caps.boot.host, 'dev-1');
-  caps.setCaps(['ext', 'editor']);
+  caps.setCaps(['ext', 'files.source']);
   assert.equal(events, 0, 'the same list in another order is no change');
-  caps.setCaps(['editor']);
+  caps.setCaps(['files.source']);
   assert.equal(events, 1);
   assert.equal(caps.hasCap('ext'), false);
+  caps.setCaps(['files.transfer']);
+  assert.equal(caps.hasCap(caps.CAP.source), false);
+  caps.setCaps(['files.transfer', 'files.source']);
+  assert.equal(caps.hasCap(caps.CAP.source), true);
 });
 
 // BG45-01: with the list inline, `caps` does not fire on a normal boot; the

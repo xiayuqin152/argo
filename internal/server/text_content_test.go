@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -106,12 +108,18 @@ func testContentRevisionAndScope(t *testing.T, endpoint, ext string) {
 		map[string]string{"text": strings.Repeat("x", textMaxBytes+1)},
 		map[string]string{"text": "\x00"},
 		json.RawMessage("{\"text\":\"\xff\"}"),
+		json.RawMessage(`{"text":"\ud83d"}`),
+		json.RawMessage(`{"text":"\ude00"}`),
+		json.RawMessage(`{"text":"\uD83D\\uDE00"}`),
 		map[string]string{"other": "x"},
 		map[string]any{"text": nil},
 	} {
 		if w := e.do("PUT", target(p), body, bearer, match(saved.Revision)); w.Code != 400 {
 			t.Fatalf("invalid save: %d %s", w.Code, w.Body)
 		}
+	}
+	if b, err := os.ReadFile(p); err != nil || string(b) != next {
+		t.Fatalf("invalid save changed disk: %q %v", b, err)
 	}
 	if err := os.Chmod(p, 0444); err != nil {
 		t.Fatal(err)
@@ -138,20 +146,133 @@ func testContentRevisionAndScope(t *testing.T, endpoint, ext string) {
 	if w := e.do("PUT", target(p), map[string]string{"text": "evil"}, match(saved.Revision)); w.Code != 401 {
 		t.Fatalf("unauthenticated write: %d", w.Code)
 	}
+	body := json.RawMessage(`{"text":"中文😀\ud83D\uDE00\\ud83d�\ufffd"}`)
+	if w := e.do("PUT", target(p), body, bearer, match(saved.Revision)); w.Code != 200 {
+		t.Fatalf("valid escapes: %d %s", w.Code, w.Body)
+	}
+	if b, err := os.ReadFile(p); err != nil || string(b) != "中文😀😀\\ud83d\ufffd\ufffd" {
+		t.Fatalf("escaped save: %q %v", b, err)
+	}
 	if paths, err := filepath.Glob(filepath.Join(root, ".argo-markdown-*")); err != nil || len(paths) != 0 {
 		t.Fatalf("staging files leaked: %v %v", paths, err)
+	}
+}
+
+// Finish reading a PUT body after the path has been resolved, before the
+// editor opens the original for the first revision check.
+type textBodyEnd func()
+
+func (change textBodyEnd) Read([]byte) (int, error) {
+	change()
+	return 0, io.EOF
+}
+
+func TestTextContentDeletedDuringSave(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path := filepath.Join(root, "edit.txt")
+	write(t, path, "original")
+	target := "/api/files/text?ws=" + ws + "&path=" + url.QueryEscape(path)
+	var base textSnapshot
+	e.api("GET", target, nil, &base)
+	w := e.do("PUT", target, map[string]string{"text": "draft"}, bearer, func(r *http.Request) {
+		r.Header.Set("If-Match", base.Revision)
+		r.Body = io.NopCloser(io.MultiReader(r.Body, textBodyEnd(func() {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		})))
+	})
+	if w.Code != http.StatusNotFound || errorBody(t, w).Code != "not_found" {
+		t.Fatalf("deleted during save: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted file recreated: %v", err)
+	}
+}
+
+func TestReadTextChangedDuringRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "edit.txt")
+	original := strings.Repeat("a", 4096)
+	current := strings.Repeat("b", len(original))
+	write(t, path, original)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var once sync.Once
+	when := time.Unix(1700000000, 0)
+	reader := textLinkedIO{File: f, readAt: func(p []byte, off int64) (int, error) {
+		n, err := f.ReadAt(p, off)
+		once.Do(func() {
+			write(t, path, current)
+			if err := os.Chtimes(path, when, when); err != nil {
+				t.Fatal(err)
+			}
+		})
+		return n, err
+	}}
+	got, info, err := readText(reader)
+	if err != nil || got.Text != current || got.Revision != textRevision([]byte(current)) || !info.ModTime().Equal(when) {
+		t.Fatalf("inconsistent snapshot: %d old bytes, %d new bytes, err=%v", strings.Count(got.Text, "a"), strings.Count(got.Text, "b"), err)
+	}
+
+	reader.readAt = func(p []byte, off int64) (int, error) {
+		n, err := f.ReadAt(p, off)
+		write(t, path, strings.Repeat("x", n+1))
+		return n, err
+	}
+	got, info, err = readText(reader)
+	if !errors.Is(err, errTextChanging) || info != nil || got != (textSnapshot{}) {
+		t.Fatalf("expected no snapshot during continuous edits, got %d bytes, %v", len(got.Text), err)
+	}
+	w := httptest.NewRecorder()
+	failText(w, err)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("continuous edits: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestTextContentRangeBoundaries(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path := filepath.Join(root, "edit.txt")
+	query := "?ws=" + ws + "&path=" + url.QueryEscape(path)
+	for _, text := range []string{"", strings.Repeat("é", textMaxBytes/2-1) + "\r\n"} {
+		write(t, path, text)
+		var snapshot textSnapshot
+		e.api("GET", "/api/files/text"+query, nil, &snapshot)
+		var info struct {
+			Size  int
+			Stamp string
+		}
+		e.api("GET", "/api/stat"+query, nil, &info)
+		if snapshot.Text != text || snapshot.Revision != textRevision([]byte(text)) || info.Size != len(text) || info.Stamp == "" {
+			t.Fatalf("text and stat disagree at %d bytes", len(text))
+		}
+		status, span := http.StatusOK, ""
+		if len(text) != 0 {
+			status, span = http.StatusPartialContent, fmt.Sprintf("bytes 0-%d/%d", len(text)-1, len(text))
+		}
+		for _, bounds := range []string{fmt.Sprintf("bytes=0-%d", textMaxBytes-1), fmt.Sprintf("bytes=-%d", textMaxBytes)} {
+			w := e.do("GET", "/api/download"+query, nil, bearer, func(r *http.Request) { r.Header.Set("Range", bounds) })
+			if w.Code != status || w.Body.String() != text || w.Header().Get("Content-Range") != span ||
+				w.Header().Get("Content-Length") != fmt.Sprint(len(text)) || w.Header().Get("X-Loom-File-Stamp") != info.Stamp {
+				t.Errorf("%s on %d bytes: %d, %d bytes, headers=%v", bounds, len(text), w.Code, w.Body.Len(), w.Header())
+			}
+		}
 	}
 }
 
 func TestTextContentPaths(t *testing.T) {
 	e, root, ws := newExplorerEnv(t)
 	target := func(endpoint, name string) string {
-		return "/api/files/" + endpoint + "?ws=" + ws + "&path=" + url.QueryEscape(filepath.Join(root, name))
+		// Keep ".." in the request so the server must resolve directory links.
+		return "/api/files/" + endpoint + "?ws=" + ws + "&path=" + url.QueryEscape(root+"/"+name)
 	}
 	const original = "existing\n"
 	match := func(r *http.Request) { r.Header.Set("If-Match", textRevision([]byte(original))) }
 	for _, name := range []string{
-		"Makefile", ".gitignore", "script.js", "repo/.git/config", "repo/.git/HEAD",
+		"Makefile", ".gitignore", "script.js", "notes.txt", "repo/.git/config", "repo/.git/HEAD",
 		"worktree/.git", "nested/.Git/HEAD", "bare/HEAD", "bare/refs/heads/main",
 	} {
 		write(t, filepath.Join(root, name), original)
@@ -165,7 +286,18 @@ func TestTextContentPaths(t *testing.T) {
 	if err := unix.Mkfifo(filepath.Join(root, "pipe"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for link, dest := range map[string]string{"alias.md": "repo/.git/config", "build.md": "Makefile", ".git": ".gitignore"} {
+	// Give every notes.txt the same revision so If-Match cannot mask a wrong target.
+	outside := t.TempDir()
+	for _, dir := range []string{filepath.Join(root, "project"), outside} {
+		if err := os.MkdirAll(filepath.Join(dir, "src"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, "notes.txt"), original)
+	}
+	for link, dest := range map[string]string{
+		"alias.md": "repo/.git/config", "build.md": "Makefile", ".git": ".gitignore",
+		"current": "project/src", "escape": filepath.Join(outside, "src"),
+	} {
 		if err := os.Symlink(dest, filepath.Join(root, link)); err != nil {
 			t.Fatal(err)
 		}
@@ -178,6 +310,8 @@ func TestTextContentPaths(t *testing.T) {
 		{"content", "script.js", 400},
 		{"content", "build.md", 400},
 		{"text", "missing", 404},
+		{"text", "escape/../notes.txt", 403},
+		{"text", "missing/../notes.txt", 403},
 		{"text", "repo", 403},
 		{"text", "pipe", 403},
 		{"text", "repo/.git/config", 403},
@@ -202,15 +336,24 @@ func TestTextContentPaths(t *testing.T) {
 	for _, tc := range []struct{ path, real, next string }{
 		{"build.md", "Makefile", strings.Repeat("é", textMaxBytes/2)},
 		{".gitignore", ".gitignore", ""},
+		{"current/../notes.txt", "project/notes.txt", "edited"},
 	} {
 		w := e.do("PUT", target("text", tc.path), map[string]string{"text": tc.next}, bearer, match)
 		if w.Code != 200 {
 			t.Fatalf("save %s: %d %s", tc.path, w.Code, w.Body)
 		}
 		var saved textSnapshot
-		e.api("GET", target("text", tc.real), nil, &saved)
+		e.api("GET", target("text", tc.path), nil, &saved)
 		if saved.Text != tc.next || saved.Revision != textRevision([]byte(tc.next)) {
 			t.Fatalf("non-exact save: %s", tc.path)
+		}
+		if b, err := os.ReadFile(filepath.Join(root, tc.real)); err != nil || string(b) != tc.next {
+			t.Fatalf("wrong save target for %s: %v", tc.path, err)
+		}
+	}
+	for _, dir := range []string{root, outside} {
+		if b, err := os.ReadFile(filepath.Join(dir, "notes.txt")); err != nil || string(b) != original {
+			t.Fatalf("changed unrelated notes.txt in %s: %q %v", dir, b, err)
 		}
 	}
 }
@@ -367,6 +510,52 @@ func TestMarkdownLinkedContent(t *testing.T) {
 	}
 }
 
+type linkedDownloadRecorder struct {
+	*httptest.ResponseRecorder
+	afterFirstWrite func()
+}
+
+func (w linkedDownloadRecorder) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	if w.Body.Len() == n {
+		w.afterFirstWrite()
+	}
+	return n, err
+}
+
+func TestMarkdownLinkedDownload(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path, other := filepath.Join(root, "guide.md"), filepath.Join(root, "other.md")
+	old := strings.Repeat("A", 128<<10)
+	draft := strings.Repeat("B", len(old))
+	for _, p := range []string{path, other} {
+		write(t, p, old)
+		if err := os.Link(p, p+".txt"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save := func(p string) int {
+		target := "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(p)
+		return e.do("PUT", target, map[string]string{"text": draft}, bearer, func(r *http.Request) {
+			r.Header.Set("If-Match", textRevision([]byte(old)))
+		}).Code
+	}
+	var during int
+	w := linkedDownloadRecorder{httptest.NewRecorder(), func() {
+		during = save(path)
+		if code := save(other); code != http.StatusOK {
+			t.Errorf("PUT of unrelated file during download: %d", code)
+		}
+	}}
+	e.s.download(w, httptest.NewRequest("GET", downloadURL(ws, path+".txt", ""), nil))
+	if body := w.Body.String(); w.Code != http.StatusOK || body != old || during != http.StatusConflict {
+		t.Fatalf("download: %d, A=%d B=%d, concurrent PUT: %d", w.Code, strings.Count(body, "A"), strings.Count(body, "B"), during)
+	}
+	if code := save(path); code != http.StatusOK {
+		t.Fatalf("PUT after download: %d", code)
+	}
+}
+
 func TestMarkdownContentMetadata(t *testing.T) {
 	e, root, ws := newExplorerEnv(t)
 	for _, linked := range []bool{false, true} {
@@ -489,9 +678,10 @@ func (f textLinkedIO) Sync() error {
 }
 
 func TestInstallLinkedMarkdown(t *testing.T) {
+	e, dir, ws := newExplorerEnv(t)
 	for _, scenario := range []string{"success", "external-before", "external-after-backup", "replacement-before", "symlink-before", "readonly-before", "locked", "backup-collision", "partial-write", "truncate-error", "sync-error", "external-after-write", "replacement-after-write"} {
 		t.Run(scenario, func(t *testing.T) {
-			root := t.TempDir()
+			root := filepath.Join(dir, scenario)
 			p, alias := filepath.Join(root, "guide.md"), filepath.Join(root, "alias.md")
 			const original, draft, external = "original content to preserve\n", "draft\n", "external change\n"
 			write(t, p, original)
@@ -536,6 +726,17 @@ func TestInstallLinkedMarkdown(t *testing.T) {
 			}
 			file := textLinkedIO{File: f}
 			switch scenario {
+			case "success":
+				file.truncate = func(n int64) error {
+					// WriteAt has replaced the prefix, but the old tail is still on disk.
+					content := "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(alias)
+					for _, target := range []string{content, downloadURL(ws, alias, "")} {
+						if w := e.do("GET", target, nil, bearer); w.Code != http.StatusConflict {
+							t.Errorf("mid-save GET %s: %d %s", target, w.Code, w.Body)
+						}
+					}
+					return f.Truncate(n)
+				}
 			case "external-before":
 				write(t, alias, external)
 			case "external-after-backup":

@@ -54,7 +54,7 @@ local streams, leaving development-machine PTYs managed by Argo/ptyd.
 
 The adapter imports **github.com/tailscale/tailcat v0.7.0**, release commit
 `15ab9e68bfc6534a61797d7af28cedd42b54a3a5`, BSD-3-Clause
-([license](../tools/tailcat-helper/TAILCAT-LICENSE)). Its separate Go module and
+([license](../web/docs/licenses/tailcat.txt)). Its separate Go module and
 `go.sum` lock the complete dependency graph without changing Argo's Go module.
 The official v0.7.0 source archive SHA-256 is
 `54a97d9046d0bf2afbf99987ff630fc425ee79272c6c7ccd645a49a076d3cecb`.
@@ -89,7 +89,8 @@ it does not implement a new network stack or gateway protocol.
   tree stays valid for `go list ./...` and `go vet ./...`.
   The app's signature covers helpers, manifest and notices.
 * `scripts/build-linux-release.sh` builds both Linux architectures independently.
-  Each service includes its matching helper. The `make` build also writes `bin/tailcat-licenses`; keep these notices when
+  Each Linux service carries the matching helper and its third-party notices.
+  Read them at `/docs/licenses/tailcat.txt` on the authenticated service. The `make` build also writes `bin/tailcat-licenses`; keep these notices when
   redistributing Linux binaries (`scripts/tailcat-notices.py OUTPUT` can produce
   another copy).
 
@@ -97,8 +98,8 @@ No build or test command here deploys, pushes or changes an existing service.
 
 ## Validation
 
-`make check`; `node --test web/dev/test/*.test.mjs`;
-`node --test vscode-ext/loom-bridge/test/*.test.js`; `swift test --package-path mac`.
+Run `make check`, `node --test web/dev/test/*.test.mjs` and
+`swift test --package-path mac`.
 Use private HOME/XDG/GOCACHE and clear LOOM_* / Agent configuration variables.
 For actual Tailcat + private DERP/STUN + real TLS gateway tests, run
 `scripts/test-tailcat.sh` on Linux with Go 1.27.1 available as `TAILCAT_GO`.

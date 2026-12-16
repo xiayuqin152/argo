@@ -1,22 +1,42 @@
 import { h, icon, bus, basename, debounce, morph, memoChildren } from './util.js';
-import { app, saveSettings } from './state.js';
+import { app, ctxUi, saveSettings, saveUi } from './state.js';
 import { activeHostID } from './host-client.js';
 import { apiFor } from './api.js';
-import { contextRoots } from './contexts.js';
+import { containingRoot, contextRoots, launchRoot } from './contexts.js';
 import { openFileView } from './file-view.js';
 import { openPathMenu } from './path-menu.js';
 import { fileApiErrorMessage } from './file-api-error.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 
-export const rightPanel = () => app.settings.rightPanel || (app.settings.workspaceMode === 'session' ? 'none' : 'files');
+// A drawer in a small window is transient. Resizing or dismissing it must
+// not change the panel chosen for a full workspace.
+let drawer;
+export const rightPanel = () => drawer ?? (app.settings.rightPanel === 'editor' ? 'files'
+  : app.settings.rightPanel || (app.settings.workspaceMode === 'session' ? 'none' : 'files'));
+export function usePanelDrawer(compact) {
+  drawer = compact ? 'none' : undefined;
+  bus.emit('right-panel', rightPanel());
+}
 export function setRightPanel(mode) {
-  app.settings.rightPanel = mode; saveSettings(); bus.emit('right-panel', mode);
+  if (drawer !== undefined) drawer = mode;
+  else { app.settings.rightPanel = mode; saveSettings(); }
+  bus.emit('right-panel', mode);
 }
 
 let el, rootSelect, search, list, hint, nameBtn, contentBtn;
 let root = '', scope = '', mode = 'name', selected = '', generation = 0, directoryEpoch = 0, paintSeq = 0, lastRootsKey = null, ctl = null, refreshNeeded = false, rootRefreshNeeded = false;
 const directories = new Map(), expanded = new Set(), loading = new Map();
-const inRoot = (p, r) => p === r || p.startsWith(r.endsWith('/') ? r : r + '/');
+function chooseRoot(path) {
+  root = path;
+  rootSelect.value = root;
+  rootSelect.title = root;
+  // File navigation must not change where the next terminal starts.
+  if (contextRoots(app.ws, app.ui.ctx).length > 1) {
+    const context = ctxUi(app.ui.ctx);
+    if (context.filesRoot !== path) { context.filesRoot = path; saveUi(); }
+  }
+  reset();
+}
 const file = (entry) => ({ ...entry, ws: app.wsId, ctx: app.ui.ctx, hostID: activeHostID() });
 
 export function initFileExplorer(node) {
@@ -24,7 +44,7 @@ export function initFileExplorer(node) {
   lastRootsKey = null;
   const searchIme = createImeGuard();
   const searchLater = debounce((seq) => { if (seq === generation) refreshFiles(); }, 200);
-  rootSelect = h('select.files-root', { 'aria-label': '文件搜索范围', onchange: () => { root = rootSelect.value; reset(); refreshFiles(); } });
+  rootSelect = h('select.files-root', { 'aria-label': '文件搜索范围', onchange: () => { chooseRoot(rootSelect.value); refreshFiles(); } });
   search = h('input.text.files-search', { type: 'search', placeholder: '查找文件…', 'aria-label': '查找工作区文件', spellcheck: 'false', oninput: () => {
     // Retire the old intent at input time; only launching its replacement waits.
     const seq = ++generation; ctl?.abort(); ctl = null; refreshNeeded = true; hint.textContent = '';
@@ -59,7 +79,12 @@ export function initFileExplorer(node) {
   bus.on('host', () => { root = ''; reset(); });
   bus.on('workspace', renderFiles); bus.on('context', renderFiles); bus.on('workspace-updated', renderFiles);
   bus.on('file-selected', (f) => {
-    if (f.ws !== app.wsId || selected === f.path) return;
+    if (f.ws !== app.wsId || f.hostID && f.hostID !== activeHostID() || f.ctx && f.ctx !== app.ui.ctx || selected === f.path) return;
+    const repository = containingRoot(contextRoots(app.ws, app.ui.ctx), f.path);
+    if (repository && repository !== root && !search.value.trim()) {
+      chooseRoot(repository);
+      if (rightPanel() === 'files') refreshFiles();
+    }
     selected = f.path;
     // A selection changes no directory entry. Keep the pressed row and its
     // scroll position: rebuilding the tree between two clicks could move a
@@ -73,19 +98,30 @@ export function initFileExplorer(node) {
     // the replacement host/workspace/context; callers without identity keep
     // the original current-scope behavior.
     if (path && ((file.hostID && file.hostID !== activeHostID()) || (file.ws && file.ws !== app.wsId) || (file.ctx && file.ctx !== app.ui.ctx))) return;
-    setRightPanel('files'); renderFiles(); if (!path) return;
-    const targetRoot = (contextRoots(app.ws, app.ui.ctx) || []).filter((r) => inRoot(path, r)).sort((a, b) => b.length - a.length)[0];
+    if (rightPanel() !== 'files') setRightPanel('files');
+    if (!path) return;
+    const targetRoot = containingRoot(contextRoots(app.ws, app.ui.ctx), path);
     if (!targetRoot) { hint.textContent = '请先切换到这个文件夹所在的仓库'; return; }
-    root = targetRoot; rootSelect.value = root; search.value = ''; reset();
+    search.value = ''; chooseRoot(targetRoot);
+    selected = path;
+    const focus = file.focus && document.activeElement;
     const epoch = directoryEpoch;
     await readDirectory(root, scope, false, false);
     const parts = path.slice(root.length).split('/').filter(Boolean);
     let current = root;
     for (const part of parts) {
       if (epoch !== directoryEpoch) return;
-      current = current.replace(/\/$/, '') + '/' + part; expanded.add(current); await readDirectory(current, scope, false, false);
+      const child = current.replace(/\/$/, '') + '/' + part;
+      if (child === path && !directories.get(current)?.items.some(entry => entry.path === child && entry.dir)) break;
+      current = child;
+      expanded.add(current);
+      await readDirectory(current, scope, false, false);
     }
-    if (epoch === directoryEpoch) { paintTree(); list.querySelector(`[data-path="${CSS.escape(path)}"]`)?.scrollIntoView({ block: 'nearest' }); }
+    if (epoch !== directoryEpoch || search.value.trim() || selected !== path) return;
+    paintTree();
+    const row = list.querySelector(`[data-path="${CSS.escape(path)}"]`);
+    row?.scrollIntoView({ block: 'nearest' });
+    if (focus && document.activeElement === focus) (row || search).focus({ preventScroll: true });
   });
 }
 
@@ -104,11 +140,27 @@ function reset(preserveRoot = false) {
   list.replaceChildren(); hint.textContent = '';
 }
 function chooseMode(next) { mode = next; nameBtn.setAttribute('aria-pressed', String(mode === 'name')); contentBtn.setAttribute('aria-pressed', String(mode === 'content')); search.placeholder = mode === 'name' ? '查找文件…' : '搜索文件内容…'; refreshFiles(); }
-export function focusFileSearch() { setRightPanel('files'); renderFiles(); search?.focus(); }
+export function focusTree() {
+  setRightPanel('files');
+  const active = list?.querySelector('.files-row[aria-selected="true"]');
+  if (!active && selected && containingRoot(contextRoots(app.ws, app.ui.ctx), selected)) {
+    bus.emit('files-reveal', { path: selected, focus: true });
+    return;
+  }
+  if (search.value.trim()) { search.value = ''; refreshFiles(); }
+  (active || list.querySelector('[role=treeitem]') || search).focus();
+}
+export function focusFileSearch(next = 'name') {
+  setRightPanel('files');
+  if (mode !== next) chooseMode(next);
+  search?.focus();
+  search?.select();
+}
 export function renderFiles() {
   if (!el) return;
   const roots = contextRoots(app.ws, app.ui.ctx) || [];
-  if (!roots.includes(root)) root = roots[0] || '';
+  const context = app.ui.contexts?.[app.ui.ctx];
+  root = roots.length > 1 ? launchRoot(app.ws, app.ui.ctx, context?.filesRoot || context?.lastRoot) : roots[0] || '';
   const nextScope = `${activeHostID()}|${app.wsId}|${app.ui.ctx}|${root}`;
   // Navigation retires the previous scope even while another panel is shown.
   if (nextScope !== scope) reset();
@@ -121,7 +173,13 @@ export function renderFiles() {
   const rootsKey = roots.join('\0');
   if (rootsKey !== lastRootsKey) {
     lastRootsKey = rootsKey;
-    rootSelect.replaceChildren(...roots.map((r) => h('option', { value: r }, basename(r))));
+    const names = new Map();
+    for (const path of roots) names.set(basename(path), (names.get(basename(path)) || 0) + 1);
+    rootSelect.replaceChildren(...roots.map(path => {
+      const name = basename(path);
+      const label = names.get(name) > 1 ? app.ws.roots.find(r => r.path === path)?.name || path : name;
+      return h('option', { value: path, title: path }, label);
+    }));
   }
   if (rootSelect.value !== root) rootSelect.value = root;
   if (rootSelect.title !== root) rootSelect.title = root;
@@ -185,7 +243,7 @@ function paintTree() {
     const childSig = `${entry.dir ? (open ? 'd1' : 'd0') : 'f'}\0${entry.name}`;
     const row = h('button.files-row', { key: rowKey, type: 'button', role: 'treeitem', 'aria-level': String(level + 1), 'aria-selected': String(selected === entry.path), 'aria-expanded': entry.dir ? String(open) : undefined,
       style: { paddingLeft: (10 + level * 16) + 'px' }, dataset: { path: entry.path }, title: entry.path,
-      onclick: () => { if (epoch !== directoryEpoch || search.value.trim()) return; if (entry.dir) { open ? expanded.delete(entry.path) : expanded.add(entry.path); paintTree(); } else openFileView(target); },
+      onclick: e => { if (epoch !== directoryEpoch || search.value.trim()) return; if (entry.dir) { open ? expanded.delete(entry.path) : expanded.add(entry.path); paintTree(); } else openFileView(target, { pin: e.detail >= 2 }); },
       oncontextmenu: (e) => { e.preventDefault(); if (epoch === directoryEpoch && !search.value.trim()) openPathMenu(target, e, entry.dir ? 'dir' : 'code'); } });
     memoChildren(row, existing?.get(rowKey), childSig, () => [
       entry.dir ? icon(open ? 'chevronDown' : 'chevron') : h('span.files-indent'),
@@ -220,6 +278,17 @@ function paintTree() {
     list.querySelector(`.files-retry[data-retry="${CSS.escape(focusRetry)}"]`)?.focus({ preventScroll: true });
   }
 }
+function snippet({ text, matchFrom = 0, column }, query) {
+  if (!text) return null;
+  // The server's offset is relative to its bounded snippet, in UTF-16.
+  if (!column) return h('span.files-snippet', text.trim());
+  const end = matchFrom + query.length;
+  return h('span.files-snippet', { title: text.trim() },
+    h('span.files-before', text.slice(0, matchFrom).trimStart()),
+    h('mark', text.slice(matchFrom, end)),
+    h('span.files-after', text.slice(end).trimEnd()));
+}
+
 async function refreshFiles(reload = false) {
   refreshNeeded = true;
   if (rightPanel() !== 'files') return;
@@ -243,11 +312,13 @@ async function refreshFiles(reload = false) {
     hint.textContent = `${v.items.length} 处结果${v.truncated ? ' · 结果未全部显示，请缩小范围' : ''}${mode === 'content' ? ' · 文本文件 ≤2 MiB' : ''}`;
     list.replaceChildren(...v.items.map((entry) => {
       const target = file(entry);
+      const dir = entry.path.slice(root.length, -entry.name.length).replace(/^\/|\/$/g, '');
+      const at = entry.line && (entry.column ? `${entry.line}:${entry.column}` : entry.line);
       return h('button.files-hit', { type: 'button', role: 'listitem', title: entry.path, dataset: { path: entry.path },
-        onclick: () => { if (seq === generation && scopeAt === scope) openFileView(target); },
+        onclick: e => { if (seq === generation && scopeAt === scope) openFileView(target, { pin: e.detail >= 2 }); },
         oncontextmenu: (e) => { e.preventDefault(); if (seq === generation && scopeAt === scope) openPathMenu(target, e, 'code'); } },
-      h('span.files-hit-name', icon('file'), entry.name, entry.line ? h('span.hint', ':' + entry.line) : null),
-      h('span.files-hit-path', entry.path.slice(root.length + 1)), entry.text ? h('span.files-snippet', entry.text) : null);
+        h('span.files-hit-name', icon('file'), h('bdi', entry.name), at ? h('span.hint', at) : null),
+        dir ? h('span.files-hit-path', dir) : null, snippet(entry, query));
     }));
     if (!v.items.length) list.append(h('div.files-message', '没有匹配的文件'));
   } catch (e) { if (e.name !== 'AbortError' && seq === generation && scopeAt === scope) { hint.textContent = '搜索失败：' + fileApiErrorMessage(e, activeHostID()); list.replaceChildren(); } }

@@ -93,7 +93,7 @@ func (s *Server) searchSessions(w http.ResponseWriter, r *http.Request) {
 		rg = s.RG()
 	}
 	if rg == "" {
-		s.dependencyUnavailable(w, "rg")
+		s.rgUnavailable(w)
 		return
 	}
 

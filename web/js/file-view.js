@@ -1,11 +1,10 @@
-// Workspace files are independent tabs. File bodies stay in memory;
-// only the source identity belongs in the existing pane layout.
 import { h, icon, bus, basename, debounce, asset, ensureStylesheet } from './util.js';
 import { app } from './state.js';
 import { activeHostID, clientFor } from './host-client.js';
 import { apiFor } from './api.js';
 import { contextRoots } from './contexts.js';
 import { registerPaneType, addPane, allPanes, revealPane, notePaneFocus, closePane } from './terminals.js';
+import { FileGroup } from './file-group.js';
 import { createPaneCloseButton } from './pane-close.js';
 import { readRange } from './file-read.js';
 import { isImage, fileURL } from './images-model.js';
@@ -18,8 +17,7 @@ import { openLocalPath } from './file-links.js';
 import { openExternal } from './bridge.js';
 import { downloadFile } from './path-menu.js';
 import { copyText } from './clipboard.js';
-import { hasCap, CAP } from './caps.js';
-import { toast, modal, confirmDialog } from './ui.js';
+import { toast, confirmDialog } from './ui.js';
 
 const MAX_BYTES = 1 << 20, MAX_LINES = 10000, MAX_HTML_MIB = 20;
 const MAX_HIGHLIGHTS = 2000;
@@ -31,39 +29,68 @@ const removeNode = (node) => (node.remove ? node.remove() : node.replaceWith());
 const WATCH_MS = 2500;
 // File panes are disposed on workspace/host navigation. Drafts share the
 // page's lifetime, keyed by their original host and file, rather than the DOM.
-const markdownDrafts = new Map();
+const textDrafts = new Map();
+let draftVersion = 0;
+
+// Hidden files and other workspaces on this host can still own a draft.
+// Cleanup needs only its path and edit sequence, never the document text.
+export function fileDrafts(hostID) {
+  const files = [];
+  for (const { file, version } of textDrafts.values()) {
+    if (file.hostID === hostID) files.push({ path: file.path, version });
+  }
+  return files;
+}
 window.addEventListener('beforeunload', (e) => {
-  if ([...markdownDrafts.values()].some(({ edit }) => edit.dirty || edit.saving)) { e.preventDefault(); e.returnValue = ''; }
+  if ([...textDrafts.values()].some(({ edit }) => edit.dirty || edit.saving)) { e.preventDefault(); e.returnValue = ''; }
 });
 const PDF = (path) => /\.pdf$/i.test(path);
-export const filePaneKey = (file) => `file:${file.ws}@${file.path}`;
-export function openFileView(file, { focus = true, intent } = {}) {
+function fileIdentity({ path, terminal, session, engine, source, skill }) {
+  return { path, terminal, session, engine, source, skill };
+}
+export function openFileView(file, { focus = true, intent, pin = false, travel } = {}) {
   if (intent && !intent()) return null;
   const ctx = file.ctx || app.ui.ctx;
   if (!file.path || !ctx || file.ws !== app.wsId || file.hostID && file.hostID !== activeHostID()) {
     toast('请先切回文件所在的工作区', 'warn'); return null;
   }
-  const key = filePaneKey(file);
-  let pane = allPanes().find((p) => p.key === key);
-  if (!pane) pane = addPane({ k: 'file', id: `${file.ws}@${file.path}`, ws: file.ws, path: file.path, terminal: file.terminal || '', session: file.session || '', engine: file.engine || '', ...(file.source ? { source: file.source } : {}), ...(file.skill ? { skill: file.skill } : {}) }, { ctx, focus });
-  if (pane) {
-    pane.jump(file.line);
-    if (focus) { revealPane(key, { focus: true, intent }); bus.emit('file-selected', file); }
+  const id = `${file.ws}@${ctx}`;
+  const key = 'file:' + id;
+  const identity = fileIdentity(file);
+  let group = allPanes().find(p => p.key === key);
+  if (group && !focus) {
+    if (file.preview && group.following) group.follow(identity);
+    if (!file.preview) toast(basename(file.path), '', { action: { label: '查看', run: () => openFileView(file) } });
+    return group;
   }
-  if (pane && !file.skill) noteRecentFile({ hostID: activeHostID(), ws: file.ws, path: file.path });
-  return pane;
+  if (!group) {
+    group = addPane({ k: 'file', id, ws: file.ws, files: [identity], current: file.path, preview: pin ? undefined : file.path }, { ctx, focus: false });
+  }
+  if (!group) return null;
+  if (!focus && file.preview) {
+    // A parked follow has no document until the reader is first revealed.
+    group.following = !group.activeDocument;
+    return group;
+  }
+  const doc = group.open(identity, { pin, travel, line: file.line, column: file.column });
+  if (focus) { revealPane(key, { focus: true, intent }); bus.emit('file-selected', file); }
+  if (!file.skill) noteRecentFile({ hostID: activeHostID(), ws: file.ws, path: file.path });
+  return doc;
 }
 
 class FilePane {
-  constructor(leaf, ctx) {
+  constructor(leaf, group) {
+    const ctx = group.ctx;
+    this.group = group;
     ensureStylesheet('rich-markdown', asset('/css/rich-markdown.css'));
     ensureStylesheet('images', asset('/css/images.css'));
-    this.kind = 'file'; this.id = leaf.id; this.key = 'file:' + leaf.id; this.ctx = ctx;
+    this.key = group.key; this.ctx = ctx;
     this.file = { ws: leaf.ws, path: leaf.path, terminal: leaf.terminal, session: leaf.session, engine: leaf.engine, source: leaf.source, skill: leaf.skill, ctx, hostID: activeHostID() };
     this.draftKey = JSON.stringify([this.file.hostID, leaf.ws, leaf.path]);
-    const parked = markdownDrafts.get(this.draftKey);
+    const parked = textDrafts.get(this.draftKey);
     if (parked) { this.edit = parked.edit; this.applySourceInput = parked.applySourceInput; }
     this.markdown = !leaf.skill && /\.(md|markdown)$/i.test(leaf.path); this.html = !leaf.skill && /\.html?$/i.test(leaf.path); this.source = !this.html;
+    this.codeFile = !leaf.skill && !this.markdown && !isImage(leaf.path) && !PDF(leaf.path);
     this.text = ''; this.targetLine = 0; this.disposed = false;
     this.stamp = null; this.probing = false; this.note = parked?.saveNote || ''; this.noteTimer = 0;
     this.matchStatus = ''; this.plainView = null; this.markdownView = null; this.loadedLines = null;
@@ -74,7 +101,7 @@ class FilePane {
     this.replace = h('input.text.file-replace', { placeholder: '替换为…', 'aria-label': '替换为', hidden: true });
     this.replaceButton = h('button.btn.sm', { hidden: true, onclick: () => this.replaceDraft(false) }, '替换');
     this.replaceAllButton = h('button.btn.sm', { hidden: true, onclick: () => this.replaceDraft(true) }, '全部替换');
-    this.sourceButton = h('button.btn.sm', { type: 'button', hidden: !this.markdown && !this.html, onclick: () => { this.rich = false; this.source = !this.source; this.render(); } }, '查看源文');
+    this.sourceButton = h('button.btn.sm', { type: 'button', hidden: !this.markdown && !this.html, onclick: () => this.showSource(!this.source) }, '查看源文');
     this.richButton = h('button.btn.sm', { type: 'button', hidden: !this.markdown, disabled: true, onclick: () => { this.rich = !this.rich; this.source = true; this.render(); } }, '所见即所得');
     this.saveButton = h('button.btn.sm.primary', { type: 'button', hidden: true, disabled: true, onclick: () => this.save() }, '保存');
     this.readonlyEl = h('span.file-readonly', '只读');
@@ -84,40 +111,41 @@ class FilePane {
       h('button.btn.sm', { onclick: () => this.discardDraft() }, '放弃草稿'));
     this.body = h('div.file-body', { tabindex: '0', 'aria-label': `文件 ${basename(leaf.path)}` });
     const location = leaf.skill ? `${leaf.skill.review ? '待安装版本' : '技能文件'} / ${leaf.skill.file}` : leaf.path;
-    this.el = h('div.pane.file-view-pane', { dataset: { pane: this.key, file: leaf.path } },
+    this.el = h('div.file-view-pane', { dataset: { file: leaf.path } },
       h('div.file-bar', h('span.file-location', { title: location }, location), this.readonlyEl,
         h('div.file-actions', this.richButton, this.sourceButton, this.saveButton,
           h('button.icon-btn', { type: 'button', title: '重新读取文件', 'aria-label': '重新读取文件', onclick: () => this.load() }, icon('refresh')),
           h('button.icon-btn', { type: 'button', title: '复制文件路径', 'aria-label': '复制文件路径', onclick: () => copyText(leaf.skill?.file || leaf.path, '已复制路径') }, icon('copy')),
-          !leaf.skill ? h('button.icon-btn', { type: 'button', title: '下载文件', 'aria-label': '下载文件', onclick: () => downloadFile(this.file) }, icon('download')) : null,
-          !leaf.skill && hasCap(CAP.editor) ? h('button.btn.sm', { type: 'button', onclick: () => bus.emit('open-path', this.file) }, 'VS Code') : null),
+          !leaf.skill ? h('button.icon-btn', { type: 'button', title: '下载文件', 'aria-label': '下载文件', onclick: () => downloadFile(this.file) }, icon('download')) : null),
         createPaneCloseButton(() => closePane(this.key))),
       h('div.file-find-row', this.find, this.replace, this.replaceButton, this.replaceAllButton, this.statusEl), this.conflictBar, this.body);
     this.el.addEventListener('focusin', () => notePaneFocus(this.key));
     this.el.addEventListener('mousedown', () => notePaneFocus(this.key));
     this.el.addEventListener('keydown', (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); e.stopPropagation(); this.find.focus(); }
+      if (e.defaultPrevented) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); e.stopPropagation(); this.code ? this.code.find() : this.find.focus(); }
       if (this.edit && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); e.stopPropagation(); this.save(); }
     });
-    if (!leaf.skill) this.watchTimer = setInterval(() => this.checkChanged(), WATCH_MS);
-    if (this.edit) this.render();
-    this.load();
+    if (this.edit) {
+      this.ctl = new AbortController();
+      this.render();
+    } else if (group.preview === leaf.path) {
+      // Fast navigation can replace a preview several times in one frame.
+      // Start only the read that can reach the screen.
+      requestAnimationFrame(() => { if (!this.disposed && !this.ctl) this.load(); });
+    } else this.load();
   }
   label() { return basename(this.file.path) + (this.edit?.dirty ? ' *' : ''); }
-  logo() { return icon(isImage(this.file.path) ? 'image' : 'file'); }
-  status() { return null; }
-  update() {}
-  ensureOpen() { this.checkChanged(); }
-  refit() {}
-  focus() { if (this.richEditor) this.richEditor.focus(); else (this.sourceInput || this.body).focus({ preventScroll: true }); notePaneFocus(this.key); this.checkChanged(); }
+  refit() { this.code?.view.requestMeasure(); }
+  focus() { if (this.code) this.code.focus(); else if (this.richEditor) this.richEditor.focus(); else (this.sourceInput || this.body).focus({ preventScroll: true }); notePaneFocus(this.key); this.checkChanged(); }
   dispose({ closed = false } = {}) {
     this.disposed = true; this.ctl?.abort();
     this.cancelFindInput?.();
     this.clearHTMLPreview();
     this.plainView = null; this.markdownView = null; this.loadedLines = null;
-    clearInterval(this.watchTimer); clearTimeout(this.noteTimer);
-    this.richEditor?.destroy();
-    if (closed || !this.edit?.dirty && !this.edit?.saving) markdownDrafts.delete(this.draftKey);
+    clearTimeout(this.noteTimer);
+    this.richEditor?.destroy(); this.code?.destroy(); this.code = null;
+    if (closed || !this.edit?.dirty && !this.edit?.saving) textDrafts.delete(this.draftKey);
     if (this.blob) URL.revokeObjectURL(this.blob);
   }
   syncSelectedLine() {
@@ -129,9 +157,21 @@ class FilePane {
     if (next) next.className = 'file-line selected';
     pv.selectedLine = this.targetLine;
   }
-  jump(line) {
+  showSource(source) {
+    this.rich = false;
+    this.source = source;
+    if (this.html && source && !this.edit && !this.readonlyText) {
+      this.sourceButton.textContent = '预览 HTML';
+      // An in-flight document read will honour the latest mode when it returns.
+      if (this.htmlText !== undefined) this.load({ fromPreview: true });
+      return;
+    }
+    this.render();
+  }
+  jump(line, column) {
+    this.targetColumn = Number(column) || 1;
     this.targetLine = Number(line) || 0;
-    if (this.targetLine && (this.rich || !this.source)) { this.rich = false; this.source = true; this.render(); }
+    if (this.targetLine && (this.rich || !this.source)) this.showSource(true);
     else this.syncSelectedLine();
     this.scrollToLine();
   }
@@ -139,6 +179,7 @@ class FilePane {
     // Explicit jumps switch to source; loads preserve a later rich choice.
     if (!this.targetLine || this.rich) return;
     if (!this.source) { this.source = true; this.render(); return; }
+    if (this.code) { this.code.jump(this.targetLine, this.targetColumn); return; }
     if (this.edit && this.sourceInput) {
       const input = this.sourceInput, val = input.value, target = this.targetLine - 1;
       let start = 0;
@@ -187,25 +228,34 @@ class FilePane {
       onExternal: (href) => openExternal(href),
     });
   }
-  async load({ keepScroll = false, quiet = false } = {}) {
+  readText(signal, etag = '') {
+    const api = apiFor(this.file.hostID);
+    const read = this.markdown ? api.markdownContent : api.sourceContent;
+    return read(this.file.ws, this.file.path, signal, { conditional: etag ? { etag } : {} });
+  }
+  async load({ keepScroll = false, quiet = false, fromPreview = false } = {}) {
     if (this.edit?.saving) { this.ctl ||= new AbortController(); this.updateEditUI(); return false; }
     this.ctl?.abort(); const ctl = this.ctl = new AbortController(); this.probing = false;
     this.clearHTMLPreview();
-    if (this.html) this.htmlText = undefined;
+    if (this.html && !fromPreview) {
+      this.htmlText = undefined;
+      this.readonlyText = false;
+    }
     const diskGeneration = this.diskGeneration || 0;
     const top = keepScroll ? this.body.scrollTop : 0;
     this.statusEl.textContent = '读取中…';
     if (this.blob) { URL.revokeObjectURL(this.blob); this.blob = null; }
     try {
-      if (this.markdown && !this.readonlyMarkdown) {
+      if (!this.readonlyText && (this.edit || this.markdown || this.codeFile && this.source)) {
         try {
-          const res = await apiFor(this.file.hostID).markdownContent(this.file.ws, this.file.path, ctl.signal, { conditional: {} });
-          const { MarkdownEditModel, applySourceInput } = await import('./markdown-edit-model.js');
+          const res = await this.readText(ctl.signal);
+          const { TextEditModel, applySourceInput } = await import('./text-edit-model.js');
           if (this.disposed || ctl !== this.ctl || diskGeneration !== (this.diskGeneration || 0)) return false;
-          const snapshot = res && 'notModified' in res ? (this.markdownEtag = res.etag || '', res.data) : res;
+          if (fromPreview && !this.source) return true;
+          const snapshot = res && 'notModified' in res ? (this.textEtag = res.etag || '', res.data) : res;
           this.applySourceInput = applySourceInput;
           const hadEdit = !!this.edit;
-          const result = hadEdit ? this.edit.receive(snapshot) : (this.edit = new MarkdownEditModel(snapshot), 'reloaded');
+          const result = hadEdit ? this.edit.receive(snapshot) : (this.edit = new TextEditModel(snapshot), 'reloaded');
           this.text = this.edit.draft; this.partial = false; this.loadedLines = null;
           if (!hadEdit || result === 'reloaded' || !this.body.firstChild) {
             this.render(); this.scrollToLine(); if (keepScroll) this.body.scrollTop = top;
@@ -218,8 +268,14 @@ class FilePane {
           // Temp/terminal-only paths, invalid encodings and over-size files
           // retain the existing bounded read-only viewer. Never enable saving
           // from the download route's wider authorization scope.
-          if (!this.edit && (e.status === 403 || e.status === 400)) this.readonlyMarkdown = true;
-          else throw e;
+          if (this.edit || ![400, 403, 404, 413].includes(e.status)) throw e;
+          this.readonlyText = true;
+          if (fromPreview) {
+            this.render();
+            if (this.source) this.scrollToLine();
+            this.refreshStamp();
+            return true;
+          }
         }
       }
       if (!this.file.skill && isImage(this.file.path)) {
@@ -259,13 +315,17 @@ class FilePane {
       if (r.binary) throw new Error('此文件为二进制格式，可下载后查看');
       // HTML is a document, not a sequence of complete records. A single
       // line can hold the entire body, including all its embedded images.
-      if (this.html) this.htmlText = r.complete ? r.text : null;
+      if (this.html) {
+        this.htmlText = r.complete ? r.text : null;
+        if (!r.complete || r.prefix !== undefined) this.readonlyText = true;
+      }
       const all = (r.prefix ?? r.text).split(/\r?\n/, MAX_LINES + 2);
       if (all.at(-1) === '') all.pop();
       const bounded = all.slice(0, MAX_LINES);
       this.text = bounded.join('\n');
       this.loadedLines = bounded.length ? { text: this.text, lines: bounded } : null;
       this.partial = !r.complete || r.prefix !== undefined || all.length > MAX_LINES;
+      if (this.html && this.source && !this.readonlyText) return this.load({ fromPreview: true });
       this.render(); this.scrollToLine();
       if (keepScroll) this.body.scrollTop = top;
       this.refreshStamp();
@@ -309,20 +369,20 @@ class FilePane {
     this.probe(ctl).then((s) => { if (!this.disposed && ctl === this.ctl && s) this.stamp = s; }, () => {});
   }
   checkChanged() {
-    if (this.file.skill || this.disposed || this.probing || document.hidden) return;
+    if (!this.ctl || this.file.skill || this.disposed || this.probing || document.hidden) return;
     if (!this.el.isConnected || this.el.offsetParent === null) return;
     const ctl = this.ctl;
     if (this.edit) {
       if (this.edit.saving) return;
       const generation = this.diskGeneration || 0;
       this.probing = true;
-      apiFor(this.file.hostID).markdownContent(this.file.ws, this.file.path, ctl?.signal, { conditional: { etag: this.markdownEtag || '' } }).then((res) => {
+      this.readText(ctl?.signal, this.textEtag).then((res) => {
         if (this.disposed || ctl !== this.ctl || generation !== (this.diskGeneration || 0)) return;
         if (res?.notModified) {
-          if (res.etag) this.markdownEtag = res.etag;
+          if (res.etag) this.textEtag = res.etag;
           return;
         }
-        const snapshot = res && 'notModified' in res ? (this.markdownEtag = res.etag || '', res.data) : res;
+        const snapshot = res && 'notModified' in res ? (this.textEtag = res.etag || '', res.data) : res;
         const result = this.edit.receive(snapshot);
         if (result === 'reloaded') { this.text = this.edit.draft; this.render(); this.flash('文件已更新，已重新加载'); }
         else this.updateEditUI();
@@ -354,7 +414,9 @@ class FilePane {
   flash(text) {
     this.note = text;
     clearTimeout(this.noteTimer);
-    this.noteTimer = setTimeout(() => { this.note = ''; this.updateStatus(); }, 4000);
+    if (text) this.noteTimer = setTimeout(() => {
+      if (this.note === text) { this.note = ''; this.updateStatus(); }
+    }, 3000);
     this.updateStatus();
   }
   clearHTMLPreview() {
@@ -393,6 +455,19 @@ class FilePane {
     if (this.disposed || !this.file.skill && (isImage(this.file.path) || PDF(this.file.path))) return;
     this.renderGeneration = (this.renderGeneration || 0) + 1;
     this.richEditor?.destroy(); this.richEditor = null; this.sourceInput = null;
+    const viewState = this.code?.snapshot();
+    if (this.code) { this.code.destroy(); this.code = null; }
+    if (this.edit && !this.markdown) {
+      this.text = this.edit.draft;
+      this.updateEditUI();
+      if (this.source) { this.clearHTMLPreview(); this.renderCode(viewState); }
+      else {
+        if (this.htmlText !== this.text) this.clearHTMLPreview();
+        this.htmlText = this.text;
+        this.renderHTML();
+      }
+      return;
+    }
     if (this.edit) { this.plainView = null; this.markdownView = null; this.loadedLines = null; this.renderEditor(); return; }
     this.sourceButton.textContent = this.source ? (this.html ? '预览 HTML' : '预览 Markdown') : '查看源文';
     this.find.hidden = this.html && !this.source;
@@ -543,33 +618,70 @@ class FilePane {
   }
   updateEditUI() {
     if (!this.edit || this.disposed) return;
-    this.readonlyEl.textContent = this.edit.dirty ? '未保存' : 'Markdown';
-    this.richButton.disabled = false; this.richButton.textContent = this.rich ? '源文' : '所见即所得';
-    this.richButton.setAttribute('aria-pressed', String(!!this.rich));
-    this.sourceButton.textContent = this.source ? '预览 Markdown' : '查看源文';
-    this.saveButton.hidden = false; this.saveButton.disabled = !!this.edit.saving || !this.edit.dirty || !!this.edit.remote || this.edit.blocked;
-    this.saveButton.textContent = this.edit.saving ? '保存中…' : '保存';
-    this.conflictBar.hidden = !this.edit.remote;
-    for (const b of this.conflictBar.querySelectorAll('button')) b.disabled = !!this.edit.saving;
-    this.replace.hidden = this.replaceButton.hidden = this.replaceAllButton.hidden = false;
-    this.statusEl.textContent = [this.note, this.edit.blocked ? '请在源文中解决合并冲突后保存' : this.edit.saving ? '保存中…' : this.edit.dirty ? '未保存 · ⌘/Ctrl+S 保存' : '已与磁盘同步', this.edit.recovery ? `恢复文件保留在 ${this.edit.recovery}` : ''].filter(Boolean).join(' · ');
-    if (this.lastDirty !== this.edit.dirty) { this.lastDirty = this.edit.dirty; bus.emit('file-dirty'); }
+    const draft = this.edit;
+    const status = draft.blocked ? '请在源文中解决合并冲突后保存' : draft.saving ? '保存中…' : draft.dirty ? '未保存 · ⌘/Ctrl+S 保存' : '已与磁盘同步';
+    if (this.markdown) {
+      this.readonlyEl.textContent = draft.dirty ? '未保存' : 'Markdown';
+      this.richButton.disabled = false; this.richButton.textContent = this.rich ? '源文' : '所见即所得';
+      this.richButton.setAttribute('aria-pressed', String(!!this.rich));
+      this.replace.hidden = this.replaceButton.hidden = this.replaceAllButton.hidden = false;
+    } else {
+      this.readonlyEl.hidden = true;
+      this.find.hidden = true;
+    }
+    this.sourceButton.textContent = this.source ? (this.html ? '预览 HTML' : '预览 Markdown') : '查看源文';
+    this.saveButton.hidden = !this.markdown && (!!draft.remote || !draft.dirty && !draft.saving);
+    this.saveButton.disabled = !!draft.saving || !draft.dirty || !!draft.remote || draft.blocked;
+    this.saveButton.textContent = draft.saving ? '保存中…' : '保存';
+    this.conflictBar.hidden = !draft.remote;
+    for (const b of this.conflictBar.querySelectorAll('button')) b.disabled = !!draft.saving;
+    const recovery = draft.recovery ? `恢复文件保留在 ${draft.recovery}` : '';
+    const note = this.markdown || draft.blocked ? status : '';
+    this.statusEl.textContent = [draft.remote && !this.markdown ? '' : this.note, note, recovery].filter(Boolean).join(' · ');
+    if (this.lastDirty !== draft.dirty) {
+      const changed = this.lastDirty !== undefined || draft.dirty;
+      this.lastDirty = draft.dirty;
+      if (changed) this.group.changed(this);
+    }
   }
   rememberDraft(saveNote = '') {
-    if (this.edit.dirty || this.edit.saving) markdownDrafts.set(this.draftKey, { edit: this.edit, applySourceInput: this.applySourceInput, saveNote });
-    else markdownDrafts.delete(this.draftKey);
+    if (this.edit.dirty || this.edit.saving) textDrafts.set(this.draftKey, { file: this.file, version: ++draftVersion, edit: this.edit, applySourceInput: this.applySourceInput, saveNote });
+    else textDrafts.delete(this.draftKey);
   }
-  notifySaveResult(note, { reloaded = false } = {}) {
+  notifySaveResult(note, { reloaded = false, transient = false } = {}) {
     // Navigation can replace the view while the same draft finishes saving.
-    if (markdownDrafts.get(this.draftKey)?.edit === this.edit) this.rememberDraft(note);
-    for (const pane of allPanes()) {
-      if (pane.disposed || pane.draftKey !== this.draftKey || pane.edit !== this.edit) continue;
-      pane.note = note;
+    if (textDrafts.get(this.draftKey)?.edit === this.edit) this.rememberDraft(note);
+    for (const group of allPanes()) {
+      const pane = group.kind === 'file' && group.files.get(this.file.path)?.doc;
+      if (!pane || pane.disposed || pane.draftKey !== this.draftKey || pane.edit !== this.edit) continue;
       if (reloaded) { pane.text = pane.edit.draft; pane.render(); }
-      else pane.updateEditUI();
+      if (transient || reloaded) pane.flash(note);
+      else { pane.note = note; pane.updateEditUI(); }
     }
   }
   setDraft(text) { this.edit.edit(text); this.text = text; this.note = ''; this.rememberDraft(); this.updateEditUI(); }
+  async renderCode(viewState) {
+    const generation = this.renderGeneration;
+    this.body.replaceChildren(h('div.file-empty', '正在打开…'));
+    try {
+      const { CodeView } = await import('./code-view.js');
+      if (this.disposed || generation !== this.renderGeneration) return;
+      const focus = document.activeElement === this.body;
+      this.code = new CodeView(this, viewState);
+      if (!viewState) this.code.jump(this.targetLine, this.targetColumn);
+      if (focus) this.code.focus();
+    } catch (err) {
+      if (this.disposed || generation !== this.renderGeneration) return;
+      this.body.replaceChildren(h('div.file-empty', '代码无法显示：' + err.message));
+    }
+  }
+  fileActions() {
+    const pin = this.group.preview === this.file.path ? [{ label: '保留此文件', onClick: () => this.group.pin(this.file.path) }] : [];
+    return ['-', ...pin, { label: '在文件树中定位', onClick: () => bus.emit('files-reveal', this.file) },
+      { label: '重新读取', onClick: () => this.load() },
+      { label: '复制文件路径', onClick: () => copyText(this.file.path, '已复制路径') },
+      { label: '下载文件', onClick: () => downloadFile(this.file) }];
+  }
   async renderEditor() {
     this.text = this.edit.draft; this.find.hidden = false; this.updateEditUI();
     if (this.rich) {
@@ -639,9 +751,9 @@ class FilePane {
     // Read the latest disk version, but only discard the draft confirmed by
     // this pane. Navigation, reload, typing and saving retire that decision.
     try {
-      const res = await apiFor(this.file.hostID).markdownContent(this.file.ws, this.file.path, ctl.signal, { conditional: {} });
+      const res = await this.readText(ctl.signal);
       if (!current()) return;
-      const snapshot = res && 'notModified' in res ? (this.markdownEtag = res.etag || '', res.data) : res;
+      const snapshot = res && 'notModified' in res ? (this.textEtag = res.etag || '', res.data) : res;
       edit.receive(snapshot); edit.discard();
       this.diskGeneration = generation + 1;
       this.rememberDraft(); this.render();
@@ -653,10 +765,12 @@ class FilePane {
     if (!this.edit || this.disposed || this.edit.saving) return false;
     if (!this.edit.dirty && !options?.overwrite) return !this.edit.remote && !this.edit.blocked;
     try {
-      const request = this.edit.beginSave(options); this.note = ''; this.markdownEtag = ''; this.rememberDraft(); this.updateEditUI();
+      const request = this.edit.beginSave(options); this.note = ''; this.textEtag = ''; this.rememberDraft(); this.updateEditUI();
       this.diskGeneration = (this.diskGeneration || 0) + 1;
-      const snapshot = await apiFor(this.file.hostID).saveMarkdownContent(this.file.ws, this.file.path, request.text, request.revision);
-      this.edit.saved(snapshot); this.notifySaveResult('已保存');
+      const api = apiFor(this.file.hostID);
+      const save = this.markdown ? api.saveMarkdownContent : api.saveSourceContent;
+      const snapshot = await save(this.file.ws, this.file.path, request.text, request.revision);
+      this.edit.saved(snapshot); this.notifySaveResult('已保存', { transient: true });
       return !this.edit.dirty;
     } catch (e) {
       const prevBase = this.edit.base;
@@ -667,24 +781,22 @@ class FilePane {
       return false;
     }
   }
-  beforeClose() {
-    if (this.closeDecision) return this.closeDecision;
-    // Register before entering the modal/save path: every close entry shares
-    // this decision, and a settled cancel/failure permits a fresh retry.
-    let start;
-    const pending = new Promise(resolve => { start = resolve; });
-    const decision = pending.finally(() => { this.closeDecision = null; });
-    this.closeDecision = decision;
-    start(this.decideClose());
-    return decision;
-  }
-  async decideClose() {
-    if (this.edit?.saving) { toast('正在保存，请等待保存结果'); return false; }
-    if (!this.edit?.dirty) return true;
-    const choice = await modal({ title: `保存 ${basename(this.file.path)} 的修改？`, body: h('p', '关闭后未保存的草稿将丢弃。'), buttons: [
-      { label: '继续编辑', value: 'cancel' }, { label: '放弃修改', value: 'discard', danger: true }, { label: '保存', value: 'save', primary: true },
-    ] });
-    return choice === 'discard' || choice === 'save' && await this.save();
-  }
 }
-registerPaneType('file', { create: (leaf, ctx) => typeof leaf.ws === 'string' && typeof leaf.path === 'string' && leaf.path.startsWith('/') ? new FilePane(leaf, ctx) : null });
+registerPaneType('file', {
+  create(leaf, ctx) {
+    if (leaf.ws !== app.wsId || !Array.isArray(leaf.files) || !leaf.files.length ||
+        !leaf.files.every(f => typeof f?.path === 'string' && f.path.startsWith('/'))) return null;
+    const group = new FileGroup(leaf, ctx, (file, parent) => new FilePane({ ...file, ws: leaf.ws }, parent));
+    group.watchTimer = setInterval(() => group.activeDocument?.checkChanged(), WATCH_MS);
+    // A parked draft must participate in a close even before its tab is shown.
+    for (const [path, file] of group.files) {
+      if (textDrafts.has(JSON.stringify([activeHostID(), leaf.ws, path]))) {
+        file.doc = group.create(file, group);
+        group.el.append(file.doc.el);
+        file.doc.el.hidden = path !== group.current;
+      }
+    }
+    if (group.activeDocument) group.paint();
+    return group;
+  },
+});

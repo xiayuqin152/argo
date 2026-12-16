@@ -264,7 +264,6 @@ final class HealthTests: XCTestCase {
             let started = Date()
             let ready = await Health.wait(port: port, token: token, timeout: 1)
             XCTAssertNotNil(ready, "HTTP readiness must open the workspace even when installation is \(state)")
-            XCTAssertEqual(ready?.vscode, false)
             XCTAssertEqual(ready?.rg, false)
             XCTAssertLessThan(Date().timeIntervalSince(started), 1.8)
         }

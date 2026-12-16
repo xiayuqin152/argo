@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -102,7 +103,10 @@ func newExplorerEnv(t *testing.T) (*env, string, string) {
 }
 
 func TestWorkspaceExplorerFoldOrderMatchesLowercase(t *testing.T) {
-	names := []string{"", "A", "a", "A.", "Z", "aZb", "aK", "Ak", "a中文", "aß", "Å", "å", "İ", "i", "😀"}
+	names := []string{
+		"", "A", "a", "A.", "Z", "aZb", "aK", "Ak", "aKb", "AkC",
+		"a中文", "aß", "Å", "å", "İ", "i", "İz", "iY", "😀",
+	}
 	for _, a := range names {
 		for _, b := range names {
 			if lessFoldStrings(a, b) != (strings.ToLower(a) < strings.ToLower(b)) {
@@ -247,7 +251,7 @@ func TestFileSearchBinaryReadsConsumeBudget(t *testing.T) {
 // of failing with token too long.
 func TestFileSearchFindsLineAtSizeLimit(t *testing.T) {
 	ws, root := searchTestScope(t)
-	const needle = "needle"
+	needle := strings.Repeat("n", 256)
 	text := strings.Repeat("x", (2<<20)-len(needle)) + needle
 	if err := os.WriteFile(filepath.Join(root.Path, "minified.js"), []byte(text), 0600); err != nil {
 		t.Fatal(err)
@@ -260,8 +264,39 @@ func TestFileSearchFindsLineAtSizeLimit(t *testing.T) {
 		t.Fatalf("2 MiB single-line match: hits=%d truncated=%v, want 1 hit", len(out.Items), out.Truncated)
 	}
 	hit := out.Items[0]
-	if hit.Line != 1 || !strings.Contains(hit.Text, needle) || len([]rune(hit.Text)) > 300 {
+	before := searchWindowRunes - len(needle)
+	if hit.Line != 1 || hit.Column != len(text)-len(needle)+1 || hit.MatchFrom != before || hit.Text != strings.Repeat("x", before)+needle {
 		t.Fatalf("snippet: %+v", hit)
+	}
+}
+
+func TestFileSearchContentPositions(t *testing.T) {
+	e, root, ws := newNavigationEnv(t)
+	decl := filepath.Join(root, "a", "same.ts")
+	caller := filepath.Join(root, "b", "same.ts")
+	write(t, decl, "// header\r\n\r\nfunction Needle() {}\r\nNeedle(); Needle()")
+	// Split the emoji across the scanner's initial 64 KiB buffer. Lowercasing
+	// K changes its byte width, so the folded offset cannot index the source.
+	prefix := "/*" + strings.Repeat("x", (64<<10)-4)
+	src := prefix + "😀K*/Needle()\r\n"
+	write(t, caller, src)
+
+	var out explorerResult
+	e.api("GET", "/api/files/search?ws="+ws+"&mode=content&q=needle", nil, &out)
+	want := []explorerEntry{
+		{Name: "same.ts", Path: decl, Line: 3, Column: 10, MatchFrom: 9, Text: "function Needle() {}"},
+		{Name: "same.ts", Path: decl, Line: 4, Column: 1, Text: "Needle(); Needle()"},
+		{Name: "same.ts", Path: caller, Line: 1, Column: len(prefix) + 6, MatchFrom: 121, Text: strings.Repeat("x", 116) + "😀K*/Needle()"},
+	}
+	if out.Truncated || !slices.Equal(out.Items, want) {
+		t.Fatalf("content positions: got %+v, want %+v", out, want)
+	}
+	hit := out.Items[2]
+	cursor := fmt.Sprintf("&path=%s&line=%d&column=%d", url.QueryEscape(hit.Path), hit.Line, hit.Column)
+	var defs indexMatches
+	e.api("POST", "/api/index/definition?ws="+ws+cursor, map[string]string{"text": src}, &defs)
+	if len(defs.Matches) != 1 || defs.Matches[0].Path != decl || defs.Matches[0].Line != 3 || defs.Matches[0].Column != 10 {
+		t.Fatalf("definition from content hit: %+v", defs)
 	}
 }
 
@@ -391,6 +426,137 @@ func TestWorkspaceExplorerRelativePaths(t *testing.T) {
 	}
 }
 
+func TestExplorerReferencesThroughParent(t *testing.T) {
+	e, root, _ := newExplorerEnv(t)
+	peer := t.TempDir()
+	write(t, filepath.Join(root, "pkg", "wrong.go"), "Name")
+	write(t, filepath.Join(peer, "pkg", "sub", "use.go"), "name Name2 _Name $Name 文Name Name\u0301\n😀 Name()\n")
+	if err := os.Symlink(filepath.Join(peer, "pkg"), filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	_, ws := createTestProject(t, e.s.WS, "pair", root, peer)
+	query := "?ws=" + ws.ID + "&path=link/../pkg"
+	var tree explorerResult
+	e.api("GET", "/api/files/tree"+query, nil, &tree)
+	if len(tree.Items) != 1 || tree.Items[0].Name != "sub" {
+		t.Fatalf("tree followed lexical parent: %+v", tree)
+	}
+	var browse struct{ Entries []browseEntry }
+	e.api("GET", "/api/browse?path="+url.QueryEscape(root+"/link/../pkg"), nil, &browse)
+	if len(browse.Entries) != 1 || browse.Entries[0].Path != tree.Items[0].Path {
+		t.Errorf("browse and tree disagree: %+v, %+v", browse, tree)
+	}
+	var hits explorerResult
+	e.api("GET", "/api/files/search"+query+"&mode=references&q=Name", nil, &hits)
+	if len(hits.Items) != 1 || hits.Items[0].Name != "use.go" || hits.Items[0].Line != 2 || hits.Items[0].Column != 4 || hits.Items[0].Text != "😀 Name()" {
+		t.Errorf("whole identifier: %+v", hits)
+	}
+	if w := e.do("GET", "/api/files/search?ws="+ws.ID+"&path=%zz&mode=references&q=Name", nil, bearer); w.Code != 400 {
+		t.Errorf("malformed search path fell back to the first root: %d %s", w.Code, w.Body)
+	}
+	for _, q := range []string{"1x", "x.y", "x y", "\u200d取", "·l"} {
+		if w := e.do("GET", "/api/files/search"+query+"&mode=references&q="+url.QueryEscape(q), nil, bearer); w.Code != 400 {
+			t.Errorf("invalid identifier %q: %d", q, w.Code)
+		}
+	}
+}
+
+func TestReferenceSearchSameLine(t *testing.T) {
+	e, root, _ := newExplorerEnv(t)
+	peer := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "仓库 别名")
+	if err := os.Symlink(peer, alias); err != nil {
+		t.Fatal(err)
+	}
+	_, ws := createTestProject(t, e.s.WS, "pair", root, alias)
+	const file = "源码/同 名.ts"
+	const line = "// 😀 $读_𐐀 + $读_𐐀"
+	write(t, filepath.Join(root, file), "function $读_𐐀() {}")
+	write(t, filepath.Join(peer, file), "// _$读_𐐀 $$读_𐐀 $读_𐐀后 $读_𐐀\u0301\n"+line)
+	q := url.Values{"ws": {ws.ID}, "path": {alias}, "mode": {"references"}, "q": {"$读_𐐀"}}
+	var out explorerResult
+	e.api("GET", "/api/files/search?"+q.Encode(), nil, &out)
+	if out.Truncated || len(out.Items) != 2 {
+		t.Fatalf("same-line references: %+v", out)
+	}
+	for i, column := range []int{7, 15} {
+		hit := out.Items[i]
+		if hit.Path != filepath.Join(alias, file) || hit.Line != 2 || hit.Column != column || hit.MatchFrom != column-1 || hit.Text != line {
+			t.Errorf("reference %d: %+v, want column %d", i, hit, column)
+		}
+	}
+}
+
+func TestReferenceSnippetColumn(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	prefix := strings.Repeat("😀", searchBeforeRunes+25)
+	write(t, filepath.Join(root, "long.ts"), prefix+" Name();")
+	var out explorerResult
+	e.api("GET", "/api/files/search?ws="+ws+"&mode=references&q=Name", nil, &out)
+	if len(out.Items) != 1 {
+		t.Fatalf("matches: %+v", out.Items)
+	}
+	hit := out.Items[0]
+	if hit.Column != 2*(searchBeforeRunes+25)+2 || hit.MatchFrom != 2*(searchBeforeRunes-1)+1 {
+		t.Fatalf("incorrect file column or snippet offset: %+v", hit)
+	}
+}
+
+func TestReferenceSearchHitLimits(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	check := func(want int, truncated bool) {
+		t.Helper()
+		var out explorerResult
+		e.api("GET", "/api/files/search?ws="+ws+"&mode=references&q=Hit", nil, &out)
+		if len(out.Items) != want || out.Truncated != truncated {
+			t.Errorf("got %d references, truncated=%t, want %d, %t", len(out.Items), out.Truncated, want, truncated)
+		}
+	}
+	file := filepath.Join(root, "use.ts")
+	write(t, file, strings.Repeat("Hit\n", searchMaxFileHits))
+	check(searchMaxFileHits, false)
+	write(t, file, strings.Repeat("Hit ", searchMaxFileHits+1))
+	write(t, filepath.Join(root, "other.ts"), "Hit")
+	check(searchMaxFileHits+1, true)
+
+	write(t, file, "Hit")
+	for i := 2; i < searchMaxHits; i++ {
+		write(t, filepath.Join(root, fmt.Sprintf("%d.ts", i)), "Hit")
+	}
+	check(searchMaxHits, false)
+	write(t, filepath.Join(root, "extra.ts"), "Hit")
+	check(searchMaxHits, true)
+}
+
+func TestReferenceSearchByteLimit(t *testing.T) {
+	ws, root := searchTestScope(t)
+	write(t, filepath.Join(root.Path, "use.txt"), "x\nxSuffix\n")
+	// The budget cuts off after the x in xSuffix. Only the first x is a hit.
+	st := searchState{
+		ctx: t.Context(), ws: ws, root: root, mode: "references", needleBytes: []byte("x"),
+		maxItems: searchMaxHits, maxVisited: searchMaxEntries, bytesRead: searchMaxBytes - 3,
+	}
+	if err := st.walk(); err != nil || !st.out.Truncated || len(st.out.Items) != 1 || st.out.Items[0].Line != 1 {
+		t.Fatalf("partial token at byte limit: %+v, %v", st.out, err)
+	}
+}
+
+func TestReferenceSearchLongIdentifier(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	name := strings.Repeat("长", 256)
+	write(t, filepath.Join(root, "use.ts"), strings.Repeat("😀", 150)+name+"()")
+	target := "/api/files/search?ws=" + ws + "&mode=references&q=" + url.QueryEscape(name)
+	var out explorerResult
+	e.api("GET", target, nil, &out)
+	// The preview stays within 300 runes and retains the complete name.
+	if len(out.Items) != 1 || out.Items[0].Column != 301 || out.Items[0].Text != strings.Repeat("😀", 44)+name {
+		t.Fatalf("long reference: %+v", out)
+	}
+	if w := e.do("GET", target+"x", nil, bearer); w.Code != 400 {
+		t.Errorf("oversized reference: HTTP %d", w.Code)
+	}
+}
+
 func TestFileSearchKeepsWorkspacePathUnderSymlink(t *testing.T) {
 	ws, root := searchTestScope(t)
 	rel := filepath.Join("Sources", "nested", "entry.txt")
@@ -404,7 +570,7 @@ func TestFileSearchKeepsWorkspacePathUnderSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ mode, query string }{
-		{"name", filepath.Join("sources", "nested")}, {"content", "needle"}, {"quick", ""},
+		{"name", filepath.Join("sources", "nested")}, {"content", "needle"}, {"references", "needle"}, {"quick", ""},
 	} {
 		out, err := searchWorkspaceFiles(context.Background(), ws, alias, tc.query, tc.mode)
 		wantPath := filepath.Join(link, rel)
@@ -496,6 +662,18 @@ func TestQuickFileListCacheAndRefresh(t *testing.T) {
 	s.quickFiles.mu.Unlock()
 	if gotEntries != quickCacheRoots {
 		t.Fatalf("refreshing existing root at cap evicted unrelated entry: len=%d want %d", gotEntries, quickCacheRoots)
+	}
+}
+
+func TestQuickFileListLateWalkKeepsRefresh(t *testing.T) {
+	var cache quickListCache
+	refresh := time.Now()
+	cache.store("root", refresh, explorerResult{Items: []explorerEntry{{Name: "new.go"}}})
+	// The earlier walk saw an empty directory and finished last.
+	got := cache.store("root", refresh.Add(-time.Second), explorerResult{})
+	cached := cache.entries["root"].result
+	if len(got.Items) != 1 || len(cached.Items) != 1 {
+		t.Fatalf("late walk lost the new file: returned %+v, cached %+v", got, cached)
 	}
 }
 
@@ -637,6 +815,81 @@ func TestQuickFileListGitRespectsGitignoreAndFiltersNonRegular(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkList(alias, true, ".gitignore", "notes renamed.txt")
+}
+
+func TestQuickFileListNestedGit(t *testing.T) {
+	ws, root := searchTestScope(t)
+	write(t, filepath.Join(root.Path, "notes.md"), "")
+	for _, repo := range []string{"alpha", "项目"} {
+		dir := filepath.Join(root.Path, "repos", repo)
+		write(t, filepath.Join(dir, ".gitignore"), "generated/\n")
+		write(t, filepath.Join(dir, "generated", "noise.go"), "")
+		write(t, filepath.Join(dir, "src", "入口.go"), "")
+		git(t, dir, "init", "-q")
+		git(t, dir, "add", "src")
+	}
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root.Path, link); err != nil {
+		t.Fatal(err)
+	}
+	alias, err := ws.Resolve(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"notes.md", "repos/alpha/.gitignore", "repos/alpha/src/入口.go",
+		"repos/项目/.gitignore", "repos/项目/src/入口.go",
+	}
+	check := func() {
+		t.Helper()
+		out, err := searchWorkspaceFiles(t.Context(), ws, alias, "", "quick")
+		if err != nil || out.Truncated || len(out.Items) != len(want) {
+			t.Fatalf("nested Git listing: %+v, %v, want %v", out, err, want)
+		}
+		for i, rel := range want {
+			if got := out.Items[i].Path; got != filepath.Join(link, rel) {
+				t.Errorf("item %d: got %q, want %q under alias", i, got, rel)
+			}
+		}
+	}
+	check()
+	// A Git parent reports the untracked checkouts as directories.
+	git(t, root.Path, "init", "-q")
+	check()
+	// The loose file and both repositories share the same result budget.
+	capped, err := searchWorkspaceFilesCapped(t.Context(), ws, alias, "", "quick", 4, quickMaxVisited)
+	if err != nil || !capped.Truncated || len(capped.Items) != 4 {
+		t.Fatalf("nested Git item cap: %+v, %v", capped, err)
+	}
+}
+
+func TestQuickFileListGitVisitLimit(t *testing.T) {
+	ws, root := searchTestScope(t)
+	git(t, root.Path, "init", "-q")
+	write(t, filepath.Join(root.Path, "a.go"), "")
+	write(t, filepath.Join(root.Path, "b.go"), "")
+	git(t, root.Path, "add", "a.go", "b.go")
+	if err := os.Remove(filepath.Join(root.Path, "a.go")); err != nil {
+		t.Fatal(err)
+	}
+	// The deleted index entry is still a visit, even though it yields no file.
+	out, err := searchWorkspaceFilesCapped(t.Context(), ws, root, "", "quick", quickMaxFiles, 1)
+	if err != nil || !out.Truncated || len(out.Items) != 0 {
+		t.Fatalf("Git visit limit: %+v, %v", out, err)
+	}
+}
+
+func TestFileSearchSkipsGitPointerFile(t *testing.T) {
+	ws, root := searchTestScope(t)
+	write(t, filepath.Join(root.Path, ".git"), "gitdir: ../metadata\n")
+	write(t, filepath.Join(root.Path, ".gitignore"), "")
+	t.Setenv("PATH", t.TempDir()) // exercise the directory walk without Git
+	for _, mode := range []string{"name", "quick"} {
+		out, err := searchWorkspaceFiles(t.Context(), ws, root, ".git", mode)
+		if err != nil || out.Truncated || len(out.Items) != 1 || out.Items[0].Name != ".gitignore" {
+			t.Fatalf("%s search: %+v, %v", mode, out, err)
+		}
+	}
 }
 
 func TestQuickFileListNonGitSkipsExpandedBuildDirs(t *testing.T) {

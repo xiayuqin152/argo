@@ -3,8 +3,11 @@ package index
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"io/fs"
 	"math"
 	"math/rand"
@@ -16,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -40,7 +44,7 @@ func newTestManagerWithOptions(t testing.TB, opts Options) *Manager {
 	return m
 }
 
-func writeFiles(t *testing.T, root string, files map[string]string) {
+func writeFiles(t testing.TB, root string, files map[string]string) {
 	t.Helper()
 	for p, content := range files {
 		abs := filepath.Join(root, filepath.FromSlash(p))
@@ -53,7 +57,7 @@ func writeFiles(t *testing.T, root string, files map[string]string) {
 	}
 }
 
-func waitRoots(t *testing.T, m *Manager, roots ...string) {
+func waitRoots(t testing.TB, m *Manager, roots ...string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -62,7 +66,7 @@ func waitRoots(t *testing.T, m *Manager, roots ...string) {
 	}
 }
 
-func build(t *testing.T, m *Manager, roots ...string) {
+func build(t testing.TB, m *Manager, roots ...string) {
 	t.Helper()
 	for _, r := range roots {
 		if err := m.Ensure(r); err != nil {
@@ -613,7 +617,7 @@ func TestListFilesForeignWorktreeColonPathAndOperationalErrors(t *testing.T) {
 		if err := os.RemoveAll(pinnedGitDir); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := gitListFiles(context.Background(), toctouChild, pinnedGitDir, 100, nil); err == nil || !isNotWorkTreeGitErr(err) {
+		if _, err := gitListFiles(context.Background(), toctouChild, pinnedGitDir, 100, 0, nil); err == nil || !isNotWorkTreeGitErr(err) {
 			t.Fatalf("gitListFiles after TOCTOU .git removal = %v, want non-worktree error (must not climb)", err)
 		}
 	})
@@ -735,6 +739,13 @@ func TestPersistence(t *testing.T) {
 	if filepath.Dir(filepath.Dir(path)) != cache || len(filepath.Base(filepath.Dir(path))) != 16 {
 		t.Errorf("cache path layout %s", path)
 	}
+	// A canceled write must leave only the previously published cache.
+	if err := writeAtomicStream(path, func(io.Writer) error { return context.Canceled }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled cache write: %v", err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 || entries[0].Name() != storeFile {
+		t.Fatalf("cache after cancellation: %v, %v", entries, err)
+	}
 
 	// Same size and mtime with different content: a reloaded index keeps
 	// the cached symbols, proving the file is not read again.
@@ -753,21 +764,125 @@ func TestPersistence(t *testing.T) {
 	}
 	m2.Close()
 
-	// A corrupt cache is rebuilt from the files.
-	if err := os.WriteFile(path, []byte("garbage"), 0o600); err != nil {
+	// A previous extractor version must trigger a rebuild even with a
+	// valid checksum and unchanged file metadata.
+	old, err := os.ReadFile(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	m3 := newTestManager(t, cache)
-	build(t, m3, root)
-	if got := names(m3, root); !has(got, "Rewritten") {
-		t.Fatalf("corrupt cache not rebuilt: %v", got)
+	old[len(storeMagic)] = formatVersion - 1
+	binary.LittleEndian.PutUint32(old[len(old)-4:], crc32.ChecksumIEEE(old[:len(old)-4]))
+	for kind, data := range map[string][]byte{"old": old, "corrupt": []byte("garbage")} {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m := newTestManager(t, cache)
+		build(t, m, root)
+		if got := names(m, root); !has(got, "Rewritten") {
+			t.Fatalf("%s cache not rebuilt: %v", kind, got)
+		}
+		m.Close()
+	}
+}
+
+func TestReadFailureKeepsSymbolsAndRetries(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	git(t, root, "init", "-q")
+	writeFiles(t, root, map[string]string{"edited.go": "package p\nfunc Old() {}\n"})
+	git(t, root, "add", "edited.go")
+	m := newTestManager(t, "")
+	build(t, m, root)
+
+	// Only the staged blob reveals this edit. A later Update won't have it.
+	path := filepath.Join(root, "edited.go")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, root, map[string]string{
+		"edited.go": "package p\nfunc New() {}\n",
+		"new.go":    "package p\nfunc Added() {}\n",
+		"other.go":  "package p\nfunc Other() {}\n",
+	})
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "add", "edited.go")
+	blocked := []string{path, filepath.Join(root, "new.go")}
+	for _, path := range blocked {
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.ReadFile(path); err == nil {
+			t.Skip("process can read mode 000 files")
+		} else if !errors.Is(err, os.ErrPermission) {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Refresh(root); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+	if got := names(m, root); !slices.Equal(got, []string{"Old", "Other"}) {
+		t.Errorf("symbols during read failure: %v", got)
+	}
+
+	// Restore access without changing size or mtime. Only the notified
+	// path should be retried until the next full listing.
+	for _, path := range blocked {
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updateAndWait(t, m, root, "edited.go")
+	if got := names(m, root); !slices.Equal(got, []string{"New", "Other"}) {
+		t.Errorf("symbols after targeted update: %v", got)
+	}
+	if err := m.Release(root); err != nil {
+		t.Fatal(err)
+	}
+	build(t, m, root)
+	if got := names(m, root); !slices.Equal(got, []string{"Added", "New", "Other"}) {
+		t.Errorf("symbols after reopening cache: %v", got)
+	}
+}
+
+func TestMaxFileSizeCache(t *testing.T) {
+	root := t.TempDir()
+	const src = "package p\nfunc AtLimit() {}\n"
+	const size = int64(len(src))
+	writeFiles(t, root, map[string]string{"a.go": src, "b.go": "package p\nfunc B() {}\n"})
+	for _, limits := range [][2]int64{{size, size - 1}, {size - 1, size}} {
+		cache := t.TempDir()
+		m := newTestManagerWithOptions(t, Options{CacheDir: cache, MaxFileSize: limits[0]})
+		build(t, m, root)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		limit := limits[1]
+		m = newTestManagerWithOptions(t, Options{CacheDir: cache, MaxFileSize: limit})
+		// Queries can see the loaded snapshot before the first sync.
+		x := newRootIndex(root, m.cfg)
+		if ok, err := x.load(); err != nil || !ok || x.status().Symbols != 1 {
+			t.Errorf("cache at limit %d: loaded=%v err=%v status=%+v", limit, ok, err, x.status())
+		}
+		build(t, m, root)
+		if got := names(m, root); !has(got, "B") || has(got, "AtLimit") != (limit == size) {
+			t.Errorf("limit %d: symbols %v", limit, got)
+		}
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
 func TestStoreRoundTripAndValidation(t *testing.T) {
+	const limit = 1 << 20
 	files := []*fileData{
 		{path: "a.go", lang: LangGo, mtime: 123, size: 45, syms: toEntries([]Symbol{{Name: "Run", Kind: KindMethod, Container: "Node", Line: 3, Column: 7}, {Name: "Node", Kind: KindStruct, Line: 1, Column: 6}})},
-		{path: "big.go", lang: LangGo, mtime: -1, size: 2 << 20},
+		{path: "big.go", lang: LangGo, mtime: -1, size: 2 << 20, read: readTooLarge},
+		{path: "empty.go", lang: LangGo, mtime: 123, size: 10},
 	}
 	dir := directoryID{dev: 1, ino: 2}
 	var buf bytes.Buffer
@@ -775,33 +890,34 @@ func TestStoreRoundTripAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := buf.Bytes()
-	got, err := decodeIndex("/r", dir, data)
+	got, err := decodeIndex("/r", dir, limit, data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || len(got["a.go"].syms) != 2 || got["big.go"].size != 2<<20 || got["a.go"].mtime != 123 {
+	if len(got) != 3 || len(got["a.go"].syms) != 2 || got["big.go"].size != 2<<20 || got["a.go"].mtime != 123 {
 		t.Fatalf("round trip: %+v", got)
 	}
 	e := got["a.go"].syms[0]
 	if e.name != "Run" || e.container != "Node" || e.kind != KindMethod || e.line != 3 || e.col != 7 || e.mask != charMask("run") {
 		t.Fatalf("entry: %+v", e)
 	}
-	if _, err := decodeIndex("/other", dir, data); !errors.Is(err, errIncompatible) {
+	if _, err := decodeIndex("/other", dir, limit, data); !errors.Is(err, errIncompatible) {
 		t.Error("root mismatch accepted")
 	}
 	bad := bytes.Clone(data)
 	bad[len(storeMagic)] = formatVersion + 1
-	if _, err := decodeIndex("/r", dir, bad); !errors.Is(err, errIncompatible) {
+	binary.LittleEndian.PutUint32(bad[len(bad)-4:], crc32.ChecksumIEEE(bad[:len(bad)-4]))
+	if _, err := decodeIndex("/r", dir, limit, bad); !errors.Is(err, errIncompatible) {
 		t.Error("version mismatch accepted")
 	}
 	for _, cut := range []int{0, 5, len(data) / 2, len(data) - 1} {
-		if _, err := decodeIndex("/r", dir, data[:cut]); !errors.Is(err, errIncompatible) {
+		if _, err := decodeIndex("/r", dir, limit, data[:cut]); !errors.Is(err, errIncompatible) {
 			t.Errorf("truncated at %d accepted", cut)
 		}
 	}
 	flip := bytes.Clone(data)
 	flip[len(flip)/2] ^= 0xff
-	if _, err := decodeIndex("/r", dir, flip); !errors.Is(err, errIncompatible) {
+	if _, err := decodeIndex("/r", dir, limit, flip); !errors.Is(err, errIncompatible) {
 		t.Error("bit flip accepted")
 	}
 }
@@ -836,6 +952,19 @@ func TestCancelAndResume(t *testing.T) {
 	}
 	if st := x.status(); st.State != StateReady || st.Files != 1500 || st.Symbols != 1500 {
 		t.Fatalf("after resume: %+v", st)
+	}
+
+	// A deletion-only batch has no worker jobs to observe cancellation.
+	before := x.snap.Load()
+	deleted := before.files[0].path
+	if err := os.Remove(filepath.Join(root, deleted)); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.sync(ctx, []string{deleted}); !errors.Is(err, context.Canceled) || x.snap.Load() != before {
+		t.Fatalf("canceled deletion: %v, files=%d", err, x.status().Files)
+	}
+	if err := x.sync(t.Context(), []string{deleted}); err != nil || x.status().Files != 1499 {
+		t.Fatalf("resumed deletion: %v, files=%d", err, x.status().Files)
 	}
 
 	// Close while a manager is indexing returns promptly.
@@ -1182,6 +1311,73 @@ func TestFuzzyScoreLongQueryPruningAndNegativeSubseq(t *testing.T) {
 	}
 }
 
+func TestSearchSymbolsBatches(t *testing.T) {
+	// Equal scores in two roots, with a partial final batch and an empty root.
+	const count = 137
+	s := &snapshot{symbols: count}
+	for i := range count {
+		s.files = append(s.files, &fileData{
+			path: fmt.Sprintf("%03d.go", i),
+			syms: []entry{newEntry("Shared", "", KindFunction, 1, 1)},
+		})
+	}
+	snaps := []rootSnap{{"/z", s}, {"/empty", &snapshot{}}, {"/a", s}}
+	got, err := searchSymbols(t.Context(), snaps, "Shared", 2*count, nil)
+	if err != nil || len(got) != 2*count {
+		t.Fatalf("got %d matches, want %d: %v", len(got), 2*count, err)
+	}
+	for i, file := range s.files {
+		for j, root := range []string{"/z", "/a"} {
+			if path, want := got[2*i+j].Path, filepath.Join(root, file.path); path != want {
+				t.Fatalf("hit %d = %q, want %q", 2*i+j, path, want)
+			}
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err = searchSymbols(ctx, snaps, "Shared", 1, func(_, path string) string {
+		cancel()
+		return path
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel during search: %v", err)
+	}
+}
+
+func TestSearchSymbolsResolveFinalFiles(t *testing.T) {
+	s := &snapshot{symbols: 4, files: []*fileData{
+		{path: "a.go", syms: []entry{newEntry("HitZ", "", KindFunction, 1, 1)}},
+		{path: "b.go", syms: []entry{newEntry("HitB", "", KindFunction, 1, 1)}},
+		{path: "c.go", syms: []entry{newEntry("HitA", "", KindFunction, 1, 1), newEntry("HitC", "", KindFunction, 2, 1)}},
+	}}
+	// Two winners share c.go. Only a stale b.go should bring a.go back.
+	for _, tc := range []struct {
+		missing string
+		want    []string
+		calls   int32
+	}{
+		{"", []string{"HitA", "HitB", "HitC"}, 2},
+		{"/r/b.go", []string{"HitA", "HitC", "HitZ"}, 3},
+	} {
+		var calls atomic.Int32
+		got, err := searchSymbols(t.Context(), []rootSnap{{"/r", s}}, "Hit", 3, func(_, path string) string {
+			calls.Add(1)
+			if path == tc.missing {
+				return ""
+			}
+			return path
+		})
+		var names []string
+		for _, m := range got {
+			names = append(names, m.Name)
+		}
+		if err != nil || !slices.Equal(names, tc.want) || calls.Load() != tc.calls {
+			t.Errorf("missing=%q: got %v, %d checks, %v; want %v, %d checks", tc.missing, names, calls.Load(), err, tc.want, tc.calls)
+		}
+	}
+}
+
 func TestSearchSymbolsTieBreakingAndUnicodeContainer(t *testing.T) {
 	root := t.TempDir()
 	// Create many equal-score prefix matches across files so pruning hits the
@@ -1234,6 +1430,13 @@ func TestSearchSymbolsTieBreakingAndUnicodeContainer(t *testing.T) {
 }
 
 func TestSearchSymbolsUnicodeQueriesAndSubsequenceBounds(t *testing.T) {
+	// The bytes of 中 are a subsequence of 一语, but its rune isn't.
+	if _, ok := fuzzyScore("一语", "中", "中"); ok {
+		t.Error("matched bytes across different Chinese characters")
+	}
+	if _, ok := fuzzyScore("获取中文名", "取名", "取名"); !ok {
+		t.Error("lost a valid Chinese subsequence")
+	}
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{
 		"notes.md": "# Ⱥ Heading\n# Ⱦ Heading\n# İ Heading\n# K Heading\n# Über Alles\n# CAFÉ Menu\n# prefix_ⱥ_subseq\n# prefix_ⱦ_subseq\n",
@@ -1252,7 +1455,7 @@ func TestSearchSymbolsUnicodeQueriesAndSubsequenceBounds(t *testing.T) {
 		{"İ", []string{"İFunc", "İ Heading"}},
 		{"K", []string{"K Heading"}},
 		{"Über", []string{"ÜberFunc", "Über Alles"}},
-		{"über", nil}, // ASCII folding only: does not panic
+		{"über", nil}, // Only ASCII letters fold in symbol names.
 		{"CAFÉ", []string{"CAFÉFunc", "CAFÉ Menu"}},
 		{"cafÉ", []string{"CAFÉFunc", "CAFÉ Menu"}},
 	} {
@@ -1264,10 +1467,8 @@ func TestSearchSymbolsUnicodeQueriesAndSubsequenceBounds(t *testing.T) {
 		for i, r := range res {
 			got[i] = r.Name
 		}
-		for _, w := range tc.want {
-			if !has(got, w) {
-				t.Errorf("Symbols(%q) = %v, missing %q", tc.query, got, w)
-			}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("Symbols(%q) = %v, want %v", tc.query, got, tc.want)
 		}
 	}
 
@@ -1357,6 +1558,39 @@ func TestDefinitionOrdering(t *testing.T) {
 	}
 }
 
+func TestDefinitionLimitKeepsLateMatchesAndStableTies(t *testing.T) {
+	// The early candidates tie on every ranking key, including path and line.
+	// Two late hits win by absolute path and directory proximity. The
+	// declaration under the cursor must not consume a result slot.
+	far := &fileData{path: "a/far.go", lang: LangGo}
+	for i := range MaxDefinitions + 1 {
+		far.syms = append(far.syms, newEntry("Open", "", KindFunction, 1, i+1))
+	}
+	near := &fileData{path: "z/near.go", lang: LangGo, syms: []entry{newEntry("Open", "", KindFunction, 2, 6)}}
+	snaps := []rootSnap{
+		{root: "/b", snap: &snapshot{files: []*fileData{far}}},
+		{root: "/a", snap: &snapshot{files: []*fileData{near}}},
+		{root: "/r", snap: &snapshot{files: []*fileData{near}}},
+	}
+	resolved := 0
+	resolve := func(_, path string) string {
+		resolved++
+		return path
+	}
+	got, err := findDefinitions(t.Context(), snaps, "/r/z/use.go", []byte("package z\nfunc Open() {}\n"), 2, 6, MaxDefinitions, resolve)
+	if err != nil || len(got) != MaxDefinitions || got[0].Path != "/r/z/near.go" || got[1].Path != "/a/z/near.go" {
+		t.Fatalf("definitions: %+v, %v", got, err)
+	}
+	if resolved != 3 {
+		t.Errorf("resolved %d paths, want one per indexed file", resolved)
+	}
+	for i, m := range got[2:] {
+		if m.Path != "/b/a/far.go" || m.Column != i+1 {
+			t.Fatalf("tie %d: %+v", i, m)
+		}
+	}
+}
+
 func TestDefinitionGoPackages(t *testing.T) {
 	app, lib := t.TempDir(), t.TempDir()
 	writeFiles(t, app, map[string]string{
@@ -1436,7 +1670,120 @@ func main() {
 	}
 }
 
+func TestDefinitionGoSelectors(t *testing.T) {
+	app, lib := t.TempDir(), t.TempDir()
+	writeFiles(t, app, map[string]string{
+		"cmd/go.mod":    "module example.org/app\n",
+		"cmd/a.go":      "package app\ntype Client struct{ Enabled bool }\nfunc (Client) Open() {}\n",
+		"cmd/b.go":      "package app\ntype Store struct{ TLS *struct { Enabled bool } }\nfunc (Store) Open() {}\n",
+		"store/fake.go": "package store\nfunc New() {}\n", // suffix only
+	})
+	writeFiles(t, lib, map[string]string{
+		"go.mod":            "module example.org/mono\n",
+		"v/go.mod":          "\ufeffmodule example.org/sdk/v2\n",
+		"v/store/a_test.go": "package store_test\nfunc New() {}\ntype Result struct{ Value int }\n",
+		"v/store/api.go":    "package store\ntype Client[K,V any] struct{}\nfunc (Client[K,V]) Open() {}\nfunc New() {}\ntype Result struct{ Value int }\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, app, lib)
+	file := filepath.Join(app, "cmd/use.go")
+	src := "\ufeff" + `package app
+import api "example.org/sdk/v2/store"
+func shadow(api *Store) { api.Open() }
+func create() { api.New() }
+func use(客户 *api.Client[int,string]) { 客户.Open() }
+func (s *Store) use() { s.Open() }
+func local() { c := &Store{}; c.Open() }
+func unknown() { client := getClient(); client.Open() }
+func chain(x struct{ api Store }) { x.
+    api.Open() }
+func global() { late.Open() }
+var late api.Client[int,string]
+func before(c *Alias) { c.Open() }
+type Alias = api.Client[int,string]
+func aliased(c *Alias) { c.Open() }
+func nested(s Store) { _ = s.TLS.Enabled }
+`
+	check := func(line int, want string, count int) {
+		t.Helper()
+		l := strings.Split(src, "\n")[line-1]
+		col := utf16Len([]byte(l[:strings.LastIndexByte(l, '.')+1])) + 1
+		got, err := m.Definition(t.Context(), file, []byte(src), line, col, []string{app, lib})
+		if err != nil || len(got) != count || got[0].Path != want {
+			t.Errorf("%s line %d: want %s first of %d, got %+v, %v", file, line, want, count, got, err)
+		}
+	}
+	store, client := filepath.Join(app, "cmd/b.go"), filepath.Join(app, "cmd/a.go")
+	api := filepath.Join(lib, "v/store/api.go")
+	check(3, store, 3)
+	check(4, api, 3)
+	check(5, api, 3)
+	check(6, store, 3)
+	check(7, store, 3)
+	check(8, client, 3)  // unknown type keeps the name heuristic
+	check(10, client, 3) // a field named api is not an import
+	check(11, api, 3)
+	check(13, api, 3)
+	check(15, api, 3)
+	check(16, store, 2)
+
+	file = filepath.Join(lib, "v/store/use_test.go")
+	src = `package store_test
+import api "example.org/sdk/v2/store"
+func use() { var c api.Client[int,string]; c.Open() }
+func create() { api.New() }
+type Client struct{}
+func (Client) Open() {}
+func local(c Client) { c.Open() }
+func field(r api.Result) { _ = r.Value }
+`
+	check(3, api, 4)
+	check(4, api, 3)
+	check(7, file, 4)
+	check(8, api, 2)
+	// The imported receiver is visited after a full page of local names.
+	writeFiles(t, app, map[string]string{"cmd/many.go": "package app\n" + strings.Repeat("func (Store) Open() {}\n", MaxDefinitions)})
+	updateAndWait(t, m, app, "cmd/many.go")
+	check(3, api, MaxDefinitions)
+	writeFiles(t, lib, map[string]string{"v/go.mod": "module example.org/changed\n"})
+	updateAndWait(t, m, lib, "v/go.mod")
+	check(4, filepath.Join(app, "store/fake.go"), 1)
+}
+
+func TestDefinitionAcrossLanguagesAfterUpdate(t *testing.T) {
+	app, lib := t.TempDir(), t.TempDir()
+	const decl = "\ufeffinterface 仓库<\r\n  T extends { id: number },\r\n> {\r\n  保存(\r\n    value: T,\r\n  ): void;\r\n}\r\n"
+	writeFiles(t, lib, map[string]string{
+		"store.ts": decl,
+		"a.py":     "class 仓库:\n    def 保存(self): pass\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, app, lib)
+	check := func(name string, lang Lang, count int) {
+		t.Helper()
+		got, err := m.Definition(t.Context(), filepath.Join(app, "use.js"), []byte("\ufeff仓库."+name+"()"), 1, 5, []string{app, lib})
+		if err != nil || len(got) != count || count > 0 && (got[0].Lang != lang || got[0].Container != "仓库") {
+			t.Errorf("%s: want %s first of %d, got %+v, %v", name, lang, count, got, err)
+		}
+	}
+	check("保存", LangTypeScript, 2)
+	check("value", "", 0)
+	writeFiles(t, lib, map[string]string{"store.ts": strings.Replace(decl, "保存", "更新", 1)})
+	updateAndWait(t, m, lib, "store.ts")
+	check("保存", LangPython, 1)
+	check("更新", LangTypeScript, 1)
+
+	buf := []byte("仓库.保存()\n" + strings.Repeat(strings.TrimPrefix(decl, "\ufeff"), MaxDefinitions+1))
+	got, err := m.Definition(t.Context(), filepath.Join(app, "use.ts"), buf, 1, 4, []string{app, lib})
+	if err != nil || len(got) != MaxDefinitions || got[len(got)-1].Root != app {
+		t.Errorf("expected %d local definitions from unsaved text, got %d, %v", MaxDefinitions, len(got), err)
+	}
+}
+
 func TestIdentAtCursor(t *testing.T) {
+	if id, ok := identAtCursor([]byte("\ufeff仓库.保存()"), 1, 2); !ok || id.name != "仓库" || id.col != 2 || id.start != 3 {
+		t.Errorf("identifier after BOM: %+v %v", id, ok)
+	}
 	src := []byte("  x := pkg.Name(a)\n  A::B::f(); p->m; ~Foo(); obj?.prop\n")
 	for _, c := range []struct {
 		line, col int
@@ -1562,6 +1909,42 @@ func TestIncrementalAtFileLimit(t *testing.T) {
 	writeFiles(t, root, map[string]string{"spill": "now a regular file\n"})
 	if st := update("spill"); st.Truncated || st.Files != 1 {
 		t.Errorf("overflow directory replaced by file: %+v", st)
+	}
+}
+
+func TestLookupAfterTrackedDeletionAtFileLimit(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"a.go":   "package p\nfunc Open() {}\n",
+		"alt.go": "package p\nfunc open() {}\n",
+		"b.go":   "package p\ntype Z struct{ Open int }; type A struct{ Open int }\n",
+	})
+	git(t, root, "init", "-q")
+	git(t, root, "add", ".")
+	m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), MaxFiles: 2})
+	defer m.Close()
+	build(t, m, root)
+	roots := []string{root}
+	batch, err := m.LookupBatch(t.Context(), []string{"Open"}, roots, 1)
+	if err != nil || len(batch["Open"]) != 1 || batch["Open"][0].Path != filepath.Join(root, "a.go") {
+		t.Fatalf("initial lookup: %+v, %v", batch, err)
+	}
+
+	// The unstaged deletion still appears in git ls-files --cached.
+	if err := os.Remove(filepath.Join(root, "a.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Invalidate(root, "a.go"); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+	hits, total, err := m.Lookup(t.Context(), "Open", nil, roots)
+	if err != nil || total != 2 || len(hits) != 2 || hits[0].Container != "Z" || hits[1].Container != "A" {
+		t.Fatalf("after deletion: got %d matches %+v, %v; want both fields in b.go in source order", total, hits, err)
+	}
+	if st := m.Status(roots)[0]; st.Files != 2 || st.Truncated {
+		t.Errorf("only alt.go and b.go remain: %+v", st)
 	}
 }
 
@@ -1812,7 +2195,7 @@ func TestCloseConcurrentDirtyRoots(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		decoded, err := decodeIndex(r, dir, data)
+		decoded, err := decodeIndex(r, dir, m.cfg.maxFileSize, data)
 		if err != nil {
 			t.Fatalf("root %d decodeIndex: %v", i, err)
 		}
@@ -2109,7 +2492,7 @@ func TestFindDefinitionsParallelTieBreakingAndGoFallback(t *testing.T) {
 	// Non-Go-import parallel lookup: run multiple times and verify exact deterministic order
 	// including stable tie-breaking between symbols sharing path+line.
 	src := []byte("package main\nfunc caller() { SharedTarget() }\n")
-	want, err := findDefinitions(context.Background(), snaps, "/bigroot/caller.go", src, 2, 18)
+	want, err := findDefinitions(context.Background(), snaps, "/bigroot/caller.go", src, 2, 18, MaxDefinitions, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2117,7 +2500,7 @@ func TestFindDefinitionsParallelTieBreakingAndGoFallback(t *testing.T) {
 		t.Fatalf("got %d matches, want >= 9", len(want))
 	}
 	for iter := 0; iter < 5; iter++ {
-		got, err := findDefinitions(context.Background(), snaps, "/bigroot/caller.go", src, 2, 18)
+		got, err := findDefinitions(context.Background(), snaps, "/bigroot/caller.go", src, 2, 18, MaxDefinitions, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2131,25 +2514,30 @@ func TestFindDefinitionsParallelTieBreakingAndGoFallback(t *testing.T) {
 		}
 	}
 
-	// Go import fallback across > 4096 files (multiple chunks), including when own file is in fallback dir.
+	// Package fallback can use a sibling's declaration, but never the
+	// on-disk copy of a declaration removed from the current draft.
 	fbSrc := []byte("package main\nimport \"example.org/ext/mystd\"\nfunc main() { mystd.FallbackFn() }\n")
-	fbRes, err := findDefinitions(context.Background(), snaps, "/bigroot/vendor_like/mystd/a.go", fbSrc, 3, 22)
+	const saved = "/bigroot/vendor_like/mystd/a.go"
+	fbRes, err := findDefinitions(t.Context(), snaps, "/bigroot/vendor_like/mystd/b.go", fbSrc, 3, 22, MaxDefinitions, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fbRes) != 1 || fbRes[0].Path != "/bigroot/vendor_like/mystd/a.go" || fbRes[0].Line != 5 {
+	if len(fbRes) != 1 || fbRes[0].Path != saved || fbRes[0].Line != 5 {
 		t.Fatalf("go fallback = %+v, want single package-level match at line 5", fbRes)
+	}
+	if got, err := findDefinitions(t.Context(), snaps, saved, fbSrc, 3, 22, MaxDefinitions, nil); err != nil || len(got) != 0 {
+		t.Fatalf("go fallback after removal in draft = %+v, %v", got, err)
 	}
 
 	// Context cancellation before/during parallel scan returns ctx.Err().
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := findDefinitions(canceled, snaps, "/bigroot/caller.go", src, 2, 18); !errors.Is(err, context.Canceled) {
+	if _, err := findDefinitions(canceled, snaps, "/bigroot/caller.go", src, 2, 18, MaxDefinitions, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled err = %v, want context.Canceled", err)
 	}
 }
 
-func BenchmarkFindDefinitions(b *testing.B) {
+func benchmarkSymbolSnapshots() []rootSnap {
 	const nFiles = 10000
 	files := make([]*fileData, 0, nFiles+1)
 	for i := 0; i < nFiles; i++ {
@@ -2173,14 +2561,36 @@ func BenchmarkFindDefinitions(b *testing.B) {
 	}
 	files = append(files, goMod)
 	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
-	snap := &snapshot{files: files, goMods: []*fileData{goMod}}
-	snaps := []rootSnap{{root: "/bench", snap: snap}}
+	snap := &snapshot{files: files, goMods: []*fileData{goMod}, symbols: nFiles*10 + 1}
+	return []rootSnap{{root: "/bench", snap: snap}}
+}
+
+func BenchmarkSearchSymbols(b *testing.B) {
+	snaps := benchmarkSymbolSnapshots()
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{{"S", 100}, {"Tar", 1}} {
+		b.Run(tc.query, func(b *testing.B) {
+			ctx := b.Context()
+			for b.Loop() {
+				if got, err := searchSymbols(ctx, snaps, tc.query, 100, nil); err != nil || len(got) != tc.want {
+					b.Fatalf("got %d matches, want %d: %v", len(got), tc.want, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkFindDefinitions(b *testing.B) {
+	snaps := benchmarkSymbolSnapshots()
+	snaps[0].snap.ensureNameIndex()
 
 	b.Run("Unqualified", func(b *testing.B) {
 		src := []byte("package main\nfunc main() { TargetFunc() }\n")
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			if _, err := findDefinitions(context.Background(), snaps, "/bench/main.go", src, 2, 16); err != nil {
+			if _, err := findDefinitions(context.Background(), snaps, "/bench/main.go", src, 2, 16, MaxDefinitions, nil); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -2189,7 +2599,7 @@ func BenchmarkFindDefinitions(b *testing.B) {
 		src := []byte("package main\nimport \"example.com/bench/pkg100\"\nfunc main() { pkg100.TargetFunc() }\n")
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			if _, err := findDefinitions(context.Background(), snaps, "/bench/main.go", src, 3, 24); err != nil {
+			if _, err := findDefinitions(context.Background(), snaps, "/bench/main.go", src, 3, 24, MaxDefinitions, nil); err != nil {
 				b.Fatal(err)
 			}
 		}

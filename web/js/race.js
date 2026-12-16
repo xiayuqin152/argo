@@ -14,7 +14,6 @@ import { webSearchHint } from './websearch-model.js';
 import { register } from './commands.js';
 import { modal, toast, toastError } from './ui.js';
 import { showError } from './error-detail.js';
-import { hasCap, CAP } from './caps.js';
 import { memberOrder, memberGroups, contextOfRun } from './agents.js';
 import { AUTONOMY, AUTONOMY_FIELD, LAST_AUTONOMY_KEY, initialAutonomy, rememberAutonomy, validAutonomy } from './autonomy.js';
 import * as R from './race-model.js';
@@ -123,7 +122,7 @@ function raceRow(view, m, openPick, pair) {
     h('td', h('span.tc-badge.' + check.tone, { title: R.checkTitle(m.check) }, check.text)),
     h('td.sum', { title: m.error ? '出错：' + m.error : m.summary || '' }, m.error ? h('span.bad', '出错：' + m.error) : (m.summary || '—')),
     h('td', h('div.acts',
-      hasCap(CAP.editor) ? h('button.btn.sm', { type: 'button', title: '用分支对比在 VS Code 打开 base 到该分支的改动', 'aria-label': `查看 ${m.name} 的改动`, onclick: () => viewChanges(view, m) }, icon('diff'), '查看改动') : null,
+      h('button.btn.sm', { type: 'button', title: '对比基准提交和当前分支', 'aria-label': `查看 ${m.name} 的改动`, onclick: () => viewChanges(view, m) }, icon('diff'), '查看改动'),
       m.commits > 0 && view.members.length > 1 ? h('button.btn.sm', { type: 'button', title: '把它已提交的改动（可按路径筛选）发给另一个成员作参考', 'aria-label': `把 ${m.name} 的改动发给另一个成员作参考`, onclick: () => shareDialog(view, m) }, '参考…') : null,
       pick)));
 }
@@ -141,7 +140,7 @@ export function openRaceCompare(id, hostID = activeHostID()) {
     const f = R.pairReview(view, picked);
     return h('button.btn.sm.race-pair' + (f ? '' : '.off'), {
       key: 'pair', type: 'button', disabled: !f || undefined,
-      title: f ? `用分支对比在 VS Code 打开 ${f.base} ↔ ${f.head}` : '', 'aria-label': f ? `对比 ${picked.join(' 和 ')}` : '对比这两个',
+      title: f ? `对比 ${f.base} ↔ ${f.head}` : '', 'aria-label': f ? `对比 ${picked.join(' 和 ')}` : '对比这两个',
       onclick: () => { const g = R.pairReview(view, picked); if (g) openRefs(view, g); },
     }, icon('diff'), '对比这两个');
   };
@@ -158,14 +157,14 @@ export function openRaceCompare(id, hostID = activeHostID()) {
     const head = h('div.race-meta', { key: 'meta' },
       h('span', `base ${view.base}（${view.baseCommit.slice(0, 8)}）`), h('span', { title: view.repo }, view.repoName || basename(view.repo)),
       view.check ? h('span', { title: view.check }, '检查：' + view.check) : h('span', '未设置检查'),
-      hasCap(CAP.editor) ? pairButton() : null);
+      pairButton());
     const status = h('div.race-status', { key: 'status', role: 'status', 'aria-live': 'polite' },
       view.winner ? `已选择 ${view.winner}${view.merged ? `，已合并到 ${view.base}（${view.merged.commit.slice(0, 8)}）` : '；没有合并，你的仓库检出没动过'}` : blocker);
     const th = (t) => h('th', { scope: 'col' }, t);
     // The ticks steer which diff opens; they are not content to keep (FT54-01).
     const table = h('table.race-table', { key: 'table', dataset: { draft: 'off' } }, h('caption.sr-only', `同题对比 ${view.id}`),
-      h('thead', h('tr', hasCap(CAP.editor) ? h('th', { scope: 'col', title: '勾两个成员，对比它们之间的差异' }, h('span.sr-only', '两两对比')) : null, th('成员'), th('状态'), th('用时'), th('Token / 费用'), th('提交'), th('文件'), th('+/−'), th('已提交'), th('未提交'), th('检查'), th('汇报'), th('操作'))),
-      h('tbody', view.members.map((m) => raceRow(view, m, openPick, hasCap(CAP.editor) ? pair : null))));
+      h('thead', h('tr', h('th', { scope: 'col', title: '勾两个成员，对比它们之间的差异' }, h('span.sr-only', '两两对比')), th('成员'), th('状态'), th('用时'), th('Token / 费用'), th('提交'), th('文件'), th('+/−'), th('已提交'), th('未提交'), th('检查'), th('汇报'), th('操作'))),
+      h('tbody', view.members.map((m) => raceRow(view, m, openPick, pair))));
     morph(body, [head, h('div.race-scroll', { key: 'scroll' }, table), status, error ? h('div.error-text', { key: 'error', role: 'alert' }, error) : null], { freeze: 'all' }); // a centred dialog
     // A ticked box is the user's state (morph never writes .checked): the
     // ticks follow `picked`, which may drop a member that is no longer there.

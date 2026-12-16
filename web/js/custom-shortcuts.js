@@ -398,7 +398,7 @@ function fill(box) {
     ]));
   box.replaceChildren(...[
     h('h2.settings-h', '键盘快捷键'),
-    h('p.settings-desc', '列出 Argo 全局命令和当前快捷键，可改键、清除或恢复默认；修改随页面设置一起保存，并同步到 Mac 原生菜单。内嵌 VS Code 自己的快捷键不在这里。'),
+    h('p.settings-desc', '可改键、清除或恢复默认快捷键。更改会自动保存，并同步到 Mac 菜单。'),
     shellNote,
     group,
   ].filter(Boolean));

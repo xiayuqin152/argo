@@ -25,7 +25,6 @@ import { prepareAgentMembers } from './agent-members-model.js';
 import { confirmAgents } from './boot-snapshot.js';
 import { catalogOf } from './hosts.js';
 import { displayName } from './agent-name.js';
-import { hasCap, CAP } from './caps.js';
 import { setBadge, publishVisibleAgents, publishNotifySettings, queryNotifySettings, agentNotice } from './bridge.js';
 import { modal, toast, promptDialog, contextMenu, toastError, ctxMeter, paintCtxMeter } from './ui.js';
 import { copyText } from './clipboard.js';
@@ -120,7 +119,7 @@ document.addEventListener('visibilitychange', () => {
   publishVisible(true);
 });
 for (const event of ['agents', 'agents-changed', 'terminal-focus', 'terminal-will-focus', 'choose-focus',
-                     'context', 'workspace', 'workspace-updated', 'terminals-changed', 'toggle-code', 'code-visibility',
+                     'context', 'workspace', 'workspace-updated', 'terminals-changed',
                      'browser-shown', 'pane-zoom']) {
   bus.on(event, (detail) => {
     if (event === 'agents' && detail?.wsID && detail.wsID !== app.wsId) return;
@@ -1281,10 +1280,10 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
           a.terminal ? h('button.btn.sm', { type: 'button', dataset: { key: 'ask-terminal' }, onclick: () => p.toTerminal(a) }, labels.go) : null),
         a.terminal && a.ask.questionID && !choices.note && !choices.plan ? askReply(p, a) : null));
     }
-    const following = !!app.ui.follow?.[a.run] && hasCap(CAP.editor);
-    if (hasCap(CAP.editor)) body.append(h('div.asp-follow',
-      h('div.switch', { role: 'switch', tabindex: '0', 'aria-checked': following ? 'true' : 'false', 'aria-label': '跟随：Agent 改动的文件自动在 VS Code 里以预览打开',
-        title: '开启后，这个 Agent 改动的文件会自动在 VS Code 里以预览标签打开',
+    const following = !!app.ui.follow?.[a.run];
+    body.append(h('div.asp-follow',
+      h('div.switch', { role: 'switch', tabindex: '0', 'aria-checked': following ? 'true' : 'false', 'aria-label': '跟随：Agent 改动的文件自动在后台标签中打开',
+        title: '开启后，这个 Agent 改动的文件会自动在后台文件标签中打开',
         onclick: () => setFollow(a.run, !following, p.detail), onkeydown: (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); setFollow(a.run, !following, p.detail); } } },
       h('span.knob'), '跟随'), ...drawerExtras.map((fn) => fn(a))));
   }
@@ -1784,8 +1783,8 @@ function commitMenu(cm, repo, ctx, anchor) {
   const refs = reviewRefs(cm);
   contextMenu(r.left, r.bottom + 2, [
     { label: '复制完整提交号', icon: 'copy', onClick: () => copyText(cm.sha, '已复制提交号') },
-    hasCap(CAP.editor) ? { label: '审阅这个提交', icon: 'diff', disabled: !refs, title: refs ? `${refs.base} → ${refs.head}` : '首个提交没有父提交可对比',
-      onClick: () => bus.emit('commit-review', { ctx, repo, ...refs }) } : null,
+    { label: '审阅这个提交', icon: 'diff', disabled: !refs, title: refs ? `${refs.base} → ${refs.head}` : '首个提交没有父提交可对比',
+      onClick: () => bus.emit('commit-review', { ctx, repo, ...refs }) },
   ].filter(Boolean), { anchor, label: `提交 ${shortSHA(cm.sha)}` });
 }
 bus.on('agents-changed', () => app.wsId && refreshWs(app.wsId));

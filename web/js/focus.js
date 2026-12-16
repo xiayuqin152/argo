@@ -73,15 +73,8 @@ export function sameLogicalFocusTarget(a, b) {
   return !!ia && ia === ib;
 }
 
-// PS-2: the editor's iframe took the focus by itself (VS Code's workbench
-// focuses itself while it boots; an Agent's IDE open does too), without the
-// pointer over the code panel or a Tab into it. It may keep the keyboard only
-// when the user is not working somewhere else: the user's last key or click
-// on the page (any key, a chord like ⌘V included, BG1-10) was within
-// EDITOR_QUIET_MS and the user has not asked for the editor since (a file
-// link, 「聚焦编辑器」). Same quiet window as the editor bridge's
-// FOLLOW_QUIET_MS (vscode-ext/loom-bridge/extension.js).
-export const EDITOR_QUIET_MS = 2000;
-export function editorMustGiveBack({ now, inputAt, askedAt }) {
-  return inputAt > askedAt && now - inputAt < EDITOR_QUIET_MS;
+// An unsolicited file request may not interrupt a key sequence or a click.
+export const FILE_OPEN_QUIET_MS = 2000;
+export function activeInput(now, inputAt) {
+  return inputAt > 0 && now - inputAt < FILE_OPEN_QUIET_MS;
 }

@@ -436,7 +436,7 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 	}
 	if body {
 		if s.RG == nil || s.RG() == "" {
-			s.dependencyUnavailable(w, "rg")
+			s.rgUnavailable(w)
 			return
 		}
 		select {
