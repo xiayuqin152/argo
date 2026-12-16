@@ -573,8 +573,11 @@ func (e *e2e) api(method, path string, body, out any) int {
 		return 0
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(resp.Body)
 	if out != nil && resp.StatusCode == http.StatusOK {
+		if err != nil {
+			e.t.Fatalf("%s %s: read response: %v", method, path, err)
+		}
 		if err := json.Unmarshal(b, out); err != nil {
 			e.t.Fatalf("%s %s: %v %s", method, path, err, b)
 		}

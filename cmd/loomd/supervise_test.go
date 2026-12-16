@@ -105,6 +105,11 @@ func TestUpgradeThatDiesAfterHealthRollsBack(t *testing.T) {
 		} `json:"status"`
 	}
 	deadline := time.Now().Add(60 * time.Second)
+	// SIGABRT can leave the dying serve partway through a response. Wait
+	// for the previous binary to answer before reading the rollback report.
+	e.waitServe(time.Until(deadline), func(pid int) bool {
+		return sameFile(e.bin, serveImage(pid))
+	})
 	for {
 		sv.Status = nil
 		e.api(http.MethodGet, "/api/supervise", nil, &sv)
