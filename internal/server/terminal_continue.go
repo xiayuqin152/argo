@@ -79,21 +79,22 @@ func localRetryDestination(u *terminalUnmanaged, native *unmanagedNative) delive
 	return localInputDestination(u.Session.Source, native.Session.Transcript)
 }
 
-// Hosted copies can run concurrently. On a local PTY a different binding
-// retires pending input. An unscoped receipt or a replacement file at the
-// same source still owns the error's dedupe and budget.
+// Dedupe and budget follow the native conversation at its source across
+// CLI restarts and file replacements. Pending input stays bound to the
+// original process and file. Hosted copies can run concurrently.
 func (it *terminalWake) retryState(info ptyd.Info, u *terminalUnmanaged, d deliveryDestination) (previous, discard bool) {
 	if it.Source != terminalContinueSource || !it.Destination.sameSource(d) {
 		return false, false
 	}
-	if u == nil || !info.Alive || agentOf(info) != nil || !it.Origin.Matches(u.identity) {
+	if u == nil || !info.Alive || agentOf(info) != nil ||
+		it.Origin.Engine != u.identity.Engine || it.Origin.Session != u.identity.Session {
 		return false, it.Status == "pending"
 	}
 	if d.Kind == "" && it.Destination != d {
 		source := it.Destination.retrySource()
 		return source == "" || source == d.retrySource(), it.Status == "pending"
 	}
-	return true, it.Status == "pending" && it.Destination.Native != d.Native
+	return true, it.Status == "pending" && (!it.Origin.Matches(u.identity) || it.Destination.Native != d.Native)
 }
 
 // Use the task runner's exponential backoff and cap. Rate limits start one
@@ -171,7 +172,8 @@ func retryUpdate(prev *terminalWake, u *terminalUnmanaged, native *unmanagedNati
 	}
 	a := &native.Snap.Agents[0]
 	if u.State == string(state.Error) && terminalRetryable(a) && !a.StatusAt.IsZero() {
-		if prev != nil && prev.Retry.ErrorAt.Equal(a.StatusAt) {
+		// A stale snapshot must not supersede a newer retry.
+		if prev != nil && !a.StatusAt.After(prev.Retry.ErrorAt) {
 			return nil, false
 		}
 		return a, false
