@@ -157,6 +157,7 @@ try {
   await until(`!![...document.querySelectorAll('.dialog footer button')].find(b => b.textContent === '删除')`, 'delete confirmation');
   await ev(`[...document.querySelectorAll('.dialog footer button')].find(b => b.textContent === '删除').click()`);
   await until(`document.querySelectorAll('.change-thread').length === 1`, 'delete just one note');
+  const note = await ev(`document.querySelector('.change-thread').dataset.note`);
   await click('.change-dialog .dlg-close');
   await until(`!document.querySelector('.change-dialog')`, 'close native comparison before invoking the CLI');
   const before = seen.filter(u => u.pathname.endsWith('/review/files')).length;
@@ -168,6 +169,17 @@ try {
   ok(reply.includes(cwd) && opened.length === 1 && opened[0].searchParams.get('kind') === 'branch' &&
     opened[0].searchParams.get('mode') === 'direct' && opened[0].searchParams.get('base') === 'HEAD',
     'relative CLI review reaches the workspace once and preserves its comparison mode');
+  await click('.change-dialog .dlg-close');
+  await until(`!document.querySelector('.change-dialog')`, 'close the CLI comparison');
+  const nested = path.join(cwd, 'nested');
+  git('init', '-q', nested);
+  git('-C', nested, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-qm', 'Initial');
+  put('nested/first.txt', 'new\n');
+  put('nested/source.go', 'package nested\n');
+  await ev(`__loom.bus.emit('agent-review', ${JSON.stringify({repo: nested, review: {note}})})`);
+  await until(`document.querySelector('.change-file[aria-current]')`, 'review a nested repository');
+  ok(await ev(`document.querySelector('.change-file[aria-current]').title === 'first.txt'`),
+    'a note from another repository cannot select a namesake in the current comparison');
   ok(!seen.some(u => u.pathname.includes('/api/vscode/')), 'no requests to a full IDE');
   ok(index.equals(fs.readFileSync(path.join(cwd,'.git/index'))), 'original index is byte-identical');
   ok(!errors.length, errors.join('\n') || 'no page errors');

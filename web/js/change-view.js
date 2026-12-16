@@ -369,12 +369,13 @@ class GitChanges extends ChangeView {
       ]);
       if (read.signal.aborted || !this.current()) return;
       this.compare = data.compare;
-      this.requestedPath = note?.path;
+      const inRepo = n => n.repo === data.compare.repo || n.repo === repo;
+      this.requestedPath = note && inRepo(note) ? note.path : undefined;
       this.viewed = null;
       this.marking = new Set();
       this.viewedError = '';
       this.viewedButton = null;
-      const paths = sent && new Set((sent.untouched || []).filter(n => n.repo === data.compare.repo || n.repo === repo).map(n => n.path));
+      const paths = sent && new Set((sent.untouched || []).filter(inRepo).map(n => n.path));
       const files = (data.files || []).filter(f => !paths || paths.has(f.path) || paths.has(f.oldPath)).map(f => ({
         ...f, open: this.kind !== 'refs' && this.kind !== 'mr', absolute: joinPath(repo, f.path),
         counts: f.binary ? null : { added: f.added, removed: f.removed },
