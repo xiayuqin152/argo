@@ -111,7 +111,6 @@ import { planOf, chipText } from './agentplan-model.js';
 import { continueChip } from './agentcontinue.js';
 import { interruptItem, interruptChip } from './interrupt.js';
 import { restartItem } from './restart.js';
-import { overlapSummary } from './overlap-model.js';
 import { unmanagedAgents as manualAgentsOf, askText, targetKey } from './manual-agents.js';
 import { takeoverOffer, takeoverHint, takeoverWhenIdle, takeoverConfirmText } from './takeover-model.js';
 import { createImeGuard, bindImeGuard, isImeOwned } from './ime.js';
@@ -5063,7 +5062,6 @@ function renderTabs() {
     const agentCard = agentPane ? app.agents.get(agentPane.agent.run) : null;
     const agentLeader = agentCard?.leader === true;
     const lead = p.kind === 'terminal' ? leadBadge(p.card()) : null;
-    const overlap = agentPane ? overlapSummary(agentCard) : null;
     const sel = tab.id === t.active && !(pendingNewTab?.selected && pendingNewTab.ctx === cur());
     const bcast = broadcasts.has(tab.id);
     const isUnread = state.unread;
@@ -5105,7 +5103,7 @@ function renderTabs() {
               : p.kind;
     const tabKey = [
       tab.id, tab.focus || '', p.key, sel ? 1 : 0, bcast ? 1 : 0, isUnread ? (news || 1) : 0,
-      st || '', stText || '', agentPane?.agent?.run || '', agentLeader ? 1 : 0, overlap?.label || '',
+      st || '', stText || '', agentPane?.agent?.run || '', agentLeader ? 1 : 0,
       logoKey, lead ? `${lead.count ?? '?'}\x1f${lead.title}` : '', planKey, continueKey,
       rawLabel, tag,
       rm ? `${rm.short}\x1f${rm.title}\x1f${rm.aria}` : '',
@@ -5144,11 +5142,8 @@ function renderTabs() {
       oncontextmenu: (e) => { e.preventDefault(); tabMenu(e.clientX, e.clientY, tab, p); },
     },
       bcast ? h('span.bcast-badge', { title: '广播输入已开启：输入会发送到本标签的其它终端' }, '广播') : null,
-      // FT10-03: a tab has no room for the 「同改」 chip; its status button
-      // carries a dot and the sentence, and opens the pane that lists them.
-      st && agentPane ? h('button.st-btn' + (overlap ? '.overlap' : ''), { type: 'button', tabindex: '-1',
-        title: `${stText}：查看 Agent 会话信息${overlap ? '\n' + overlap.label : ''}`,
-        'aria-label': `查看 Agent 会话信息（${stText}${overlap ? '，' + overlap.label : ''}）`,
+      st && agentPane ? h('button.st-btn', { type: 'button', tabindex: '-1',
+        title: `${stText}：查看 Agent 会话信息`, 'aria-label': `查看 Agent 会话信息（${stText}）`,
         onclick: (e) => { e.stopPropagation(); bus.emit('open-agent', agentPane.agent.run); } }, statusEl(st)) : st ? statusEl(st) : null,
       st ? null : p.logo(),
       lead ? h('span.agent-lead', { title: lead.title, 'aria-hidden': 'true' },

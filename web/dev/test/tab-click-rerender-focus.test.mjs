@@ -59,7 +59,7 @@ function renderTabsFixture() {
     cur: () => 'root:/repo',
     renaming: null,
     panes: new Map([[pane.key, pane]]),
-    workspaceTags: () => new Map(), overlapSummary: noop,
+    workspaceTags: () => new Map(),
     pendingNewTab: null, pendingNewTabs: new Map(), broadcasts: new Set(),
     canRename: () => true, digitForTab: noop, h, icon: () => h('svg'),
     statusEl: (st) => h('span.st.' + st), planChip: noop, continueChip: noop,

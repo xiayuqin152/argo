@@ -173,7 +173,7 @@ function tabPage(initial, createPane = null) {
   const sandbox = {
     app, activeHostID: () => host, leadBadge, tabsEl, paintTileJoin: noop, syncSessionTitle: noop, deferRender: () => false, count: noop,
     T: () => ({ active: tab.id, tabs: [tab] }), renaming: null, panes: new Map([[pane.key, pane]]),
-    document: { activeElement: null }, workspaceTags: () => new Map(), overlapSummary: noop,
+    document: { activeElement: null }, workspaceTags: () => new Map(),
     pendingNewTab: null, pendingNewTabs: new Map(), broadcasts: new Set(), canRename: () => false,
     digitForTab: noop, h, icon: noop, statusEl: (st) => h('span.st.' + st), planChip: noop, continueChip: noop,
     stamp: (node) => node, patchChildren: (parent, children) => { parent.children = children; },

@@ -96,7 +96,6 @@ import './trust-notice.js'; // FT50-03 「Argo 已代你信任这个目录」 pa
 import './patrol.js'; // FT173-01 「巡视中」 pane-head notice + 「停止巡视」
 import './checkout-notice.js'; // FT33-03/04 commits, discards, branch switches in a shared checkout
 import './budget-chip.js'; // 预算护栏的窗格头 chip 与一次性提醒（只提醒，不停止）
-import './overlap-row.js'; // FT10-03 「同改 N」 on the Agent's navigation rows
 import * as checkpoints from './checkpoints.js'; // workspace checkpoints (docs/api.md v1.31)
 import * as perf from './perf.js';
 import * as freezewatch from './freezewatch.js'; // answers the Mac shell's hang watchdog; reports a saturated main thread

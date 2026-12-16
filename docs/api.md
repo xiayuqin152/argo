@@ -6459,7 +6459,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
   开始时间取 run 的审阅基准快照 `review-base.json` 的 `at`（RV-07），没有时取 `runtime.json` 的启动时间，再没有取 manifest 创建时间。在别人改完之后才启动的 Agent 不算。
 - `GET /api/agents/{run}` 返回 `overlaps:[{path, rel, agents:[{run, ws, title}]}]`（没有时为 `[]`）；`GET /api/agents` 卡片在有时带同一字段。
   另一个 run 的改动让本 run 的 `overlaps` 变化时，本 run 也收到一个 `/api/agents/events` 事件（revision 可以不变）。
-- 页面：Agent 侧栏行与终端标签显示「同改 N」，悬停写「<文件> 也被 <Agent> 改过」，点击切到该 Agent 的终端和会话页；会话页「同改文件」列出文件（点开 diff）和「也被 <Agent> 改过」（点名字跳到那个 Agent，可跨工作区）。不弹窗、不通知。
+- 文件归属只在会话详情中按需查看，支持打开差异和跨工作区跳转。侧栏、活动列表和终端标签只展示会话状态。
 - 审阅视图「某个 Agent 的改动」：`file.alsoBy:[{run, ws, title}]`，判定同上，本 Agent 一侧用编辑记录时间，命令改动用文件修改时间；文件行写「· 也被 X 改过」。
 
 # 共享检出里的提交与切分支（FT33-03、FT33-04，2026-11-06）

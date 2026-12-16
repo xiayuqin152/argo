@@ -8,26 +8,6 @@ const fileName = (o) => {
   const p = o?.rel || o?.path || '';
   return p.slice(p.lastIndexOf('/') + 1) || p;
 };
-const agentName = (a) => a?.title || 'Agent';
-
-// 「也被 B、C 改过」
-export const alsoText = (agents) => `也被 ${(agents || []).map(agentName).join('、')} 改过`;
-
-// The compact chip of a row or tab, or null without overlaps.
-export function overlapSummary(card) {
-  const list = (card?.overlaps || []).filter((o) => o?.agents?.length);
-  if (!list.length) return null;
-  const lines = list.map((o) => `${o.rel || o.path} ${alsoText(o.agents)}`);
-  const shown = lines.slice(0, 8);
-  if (lines.length > shown.length) shown.push(`另有 ${lines.length - shown.length} 个文件`);
-  const first = list[0];
-  return {
-    count: list.length,
-    short: `同改 ${list.length}`,
-    title: shown.join('\n') + '\n点击查看',
-    label: list.length === 1 ? `${fileName(first)} ${alsoText(first.agents)}` : `${list.length} 个文件也被其他 Agent 改过`,
-  };
-}
 
 // Rows of the session pane: team conflicts first (members of this run),
 // then the other runs' overlaps; each names the file and who else changed it.
