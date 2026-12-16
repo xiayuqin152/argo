@@ -685,14 +685,14 @@ func TestChatEventProjection(t *testing.T) {
 
 	// ChatClaudeLocalCommandWanted exact parity
 	for text, want := range map[string]bool{
-		"<command-name>/compact</command-name>":                     true,
-		"<local-command-stdout>Compacted</local-command-stdout>":    true,
-		"<local-command-stderr>Failed</local-command-stderr>":       true,
-		"<local-command-stdout>   </local-command-stdout>":          false,
-		"<local-command-caveat>caveat</local-command-caveat>":       false,
-		"<system-reminder>sys</system-reminder>":                    false,
-		"ordinary prompt":                                           false,
-		"# AGENTS.md\nrules":                                        false,
+		"<command-name>/compact</command-name>":                  true,
+		"<local-command-stdout>Compacted</local-command-stdout>": true,
+		"<local-command-stderr>Failed</local-command-stderr>":    true,
+		"<local-command-stdout>   </local-command-stdout>":       false,
+		"<local-command-caveat>caveat</local-command-caveat>":    false,
+		"<system-reminder>sys</system-reminder>":                 false,
+		"ordinary prompt":                                        false,
+		"# AGENTS.md\nrules":                                     false,
 	} {
 		if got := ChatClaudeLocalCommandWanted(text); got != want {
 			t.Fatalf("ChatClaudeLocalCommandWanted(%q) = %v, want %v", text, got, want)
@@ -973,5 +973,24 @@ func TestCodexCompactionOutputFilteredAcrossReadersAndNegativeControl(t *testing
 	cMap.apply(fMap, sid, negativeControl)
 	if len(cMap.agents[sid].Entries) != 1 || !strings.Contains(cMap.agents[sid].Entries[0].Text, "USER_REQUESTED_HANDOFF_VISIBLE") {
 		t.Fatalf("apply dropped negative control: %+v", cMap.agents[sid].Entries)
+	}
+}
+
+func TestLiveChatPatchTruncation(t *testing.T) {
+	prefix := "*** Begin Patch\n*** Add File: a\n+"
+	suffix := "\n*** End Patch"
+	for _, over := range []int{0, 1} {
+		patch := prefix + strings.Repeat("文", chatFieldRunes-len(prefix)-len(suffix)+over) + suffix
+		record := map[string]any{
+			"type":    "response_item",
+			"payload": map[string]any{"type": "custom_tool_call", "name": "apply_patch", "call_id": "p", "input": patch},
+		}
+		got := ChatRecord("codex", record)
+		if len(got) != 1 || got[0].Diff == "" || got[0].Diff != got[0].Text || utf8.RuneCountInString(got[0].Diff) != chatFieldRunes {
+			t.Fatalf("wrong patch or projection at limit + %d", over)
+		}
+		if got[0].Truncated != (over > 0) || over > 0 && strings.Join(got[0].TruncatedFields, ",") != "text,diff" {
+			t.Fatalf("clipping at limit + %d = %v %v", over, got[0].Truncated, got[0].TruncatedFields)
+		}
 	}
 }

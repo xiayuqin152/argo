@@ -68,8 +68,6 @@ func boolJSONBytes(v bool) int {
 type BoundedChatItem struct {
 	providers.ChatItem
 	Cursor           string              `json:"cursor"`
-	Truncated        bool                `json:"truncated,omitempty"`
-	TruncatedFields  []string            `json:"truncatedFields,omitempty"`
 	FileRefs         []ChatFileReference `json:"fileRefs,omitempty"`
 	referenceSources *chatReferenceSources
 	key              messageKey

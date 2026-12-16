@@ -32,24 +32,26 @@ type ChatImage struct {
 // Cwd is present only with a reliable absolute cwd in that native record;
 // the live terminal cwd is never substituted. No raw image bytes are exposed.
 type ChatItem struct {
-	ID          string       `json:"id"`
-	Offset      int64        `json:"offset"`
-	Type        string       `json:"type"`
-	Role        string       `json:"role,omitempty"`
-	Phase       string       `json:"phase,omitempty"`
-	Text        string       `json:"text"`
-	Name        string       `json:"name,omitempty"`
-	Call        string       `json:"call,omitempty"`
-	ChildID     string       `json:"childID,omitempty"`
-	ChildStatus model.Status `json:"childStatus,omitempty"`
-	Diff        string       `json:"diff,omitempty"`
-	At          string       `json:"at,omitempty"`
-	Cwd         string       `json:"cwd,omitempty"`
-	Output      string       `json:"output,omitempty"`
-	Failed      bool         `json:"failed,omitempty"`
-	Exit        *int         `json:"exit,omitempty"`
-	Completed   bool         `json:"completed,omitempty"`
-	Images      []ChatImage  `json:"images,omitempty"`
+	ID              string       `json:"id"`
+	Offset          int64        `json:"offset"`
+	Type            string       `json:"type"`
+	Role            string       `json:"role,omitempty"`
+	Phase           string       `json:"phase,omitempty"`
+	Text            string       `json:"text"`
+	Name            string       `json:"name,omitempty"`
+	Call            string       `json:"call,omitempty"`
+	ChildID         string       `json:"childID,omitempty"`
+	ChildStatus     model.Status `json:"childStatus,omitempty"`
+	Diff            string       `json:"diff,omitempty"`
+	At              string       `json:"at,omitempty"`
+	Cwd             string       `json:"cwd,omitempty"`
+	Output          string       `json:"output,omitempty"`
+	Failed          bool         `json:"failed,omitempty"`
+	Exit            *int         `json:"exit,omitempty"`
+	Completed       bool         `json:"completed,omitempty"`
+	Images          []ChatImage  `json:"images,omitempty"`
+	Truncated       bool         `json:"truncated,omitempty"`
+	TruncatedFields []string     `json:"truncatedFields,omitempty"`
 	// PersonaStop distinguishes a displayed Stop from a user quoting its label.
 	PersonaStop  bool   `json:"-"`
 	PeerDelivery string `json:"-"`
@@ -605,12 +607,21 @@ func IsCodexImageFramingBlock(i, n int, blockType func(int) string, blockText fu
 
 const chatFieldRunes = 65536
 
-func chatToolField(s string, paged bool) string {
+func (item *ChatItem) recordCut(field string) {
+	item.Truncated = true
+	item.TruncatedFields = append(item.TruncatedFields, field)
+}
+
+func (item *ChatItem) toolField(field, s string, paged bool) string {
 	s = model.Clean(s)
 	if paged {
 		return s
 	}
-	return model.ClipMasked(s, chatFieldRunes)
+	clipped := model.ClipMasked(s, chatFieldRunes)
+	if clipped != s {
+		item.recordCut(field)
+	}
+	return clipped
 }
 
 func chatRecord(engine string, record map[string]any, source func(int, string) [][2]int, paged bool) []ChatItem {
@@ -627,17 +638,21 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			limit = 256 << 10
 		}
 		sameDiff := diff != "" && diff == text
-		if paged && (kind == "tool" || kind == "result") {
-			text = model.Clean(text)
-		} else if kind == "tool" && IsUserNoticeToolName(name) {
+		item := ChatItem{ID: id, Type: kind, Role: role, Name: name, Call: call, At: recordAt, Images: imgs}
+		if !paged && kind == "tool" && IsUserNoticeToolName(name) {
 			cleaned := model.Clean(text)
 			if len(cleaned) <= limit || utf8.RuneCountInString(cleaned) <= limit {
 				text = cleaned
-			} else if clipped, ok := clipUserNoticeJSON(name, text, limit); ok {
-				text = clipped
 			} else {
-				text = model.ClipMasked(cleaned, limit)
+				item.recordCut("text")
+				if clipped, ok := clipUserNoticeJSON(name, text, limit); ok {
+					text = clipped
+				} else {
+					text = model.ClipMasked(cleaned, limit)
+				}
 			}
+		} else if kind == "tool" || kind == "result" {
+			text = item.toolField("text", text, paged)
 		} else {
 			var spans [][2]int
 			if source != nil && kind == "message" {
@@ -648,11 +663,14 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			text, mapped = model.ClipMaskedWithSpans(text, limit, mapped)
 			copy(spans, mapped)
 		}
-		item := ChatItem{ID: id, Type: kind, Role: role, Text: text, Name: name, Call: call, At: recordAt, Images: imgs}
+		item.Text = text
 		if sameDiff {
 			item.Diff = text
+			if item.Truncated {
+				item.recordCut("diff")
+			}
 		} else if diff != "" {
-			item.Diff = chatToolField(diff, paged)
+			item.Diff = item.toolField("diff", diff, paged)
 		}
 		if kind == "tool" || kind == "message" {
 			item.Cwd = recordCwd
@@ -909,7 +927,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				}
 				add(id, "result", "tool", text, "工具结果", str(p["call_id"]), "", imgs)
 				last := &items[len(items)-1]
-				last.Output = chatToolField(output, paged)
+				last.Output = last.toolField("output", output, paged)
 				last.Failed, last.Exit = failed, exit
 			}
 		} else if str(o["type"]) == "event_msg" {
@@ -922,7 +940,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 					add(str(it["id"]), "tool", "assistant", string(raw), "exec_command", str(it["id"]), "", nil)
 					last := &items[len(items)-1]
 					last.Completed = true
-					last.Output = chatToolField(str(it["aggregated_output"]), paged)
+					last.Output = last.toolField("output", str(it["aggregated_output"]), paged)
 					last.Failed = str(it["status"]) == "failed"
 					if code, ok := it["exit_code"].(float64); ok {
 						n := int(code)
@@ -1078,7 +1096,7 @@ func (item *ChatItem) claudeReceipt(record, block object, paged bool) {
 	status := chatToolStatus(result)
 	item.Failed = status == model.Failed
 	if status == model.Complete && result["structuredPatch"] != nil && (result["success"] == nil || result["success"] == true) {
-		item.Diff = chatToolField(claudePatchDiff(result), paged)
+		item.Diff = item.toolField("diff", claudePatchDiff(result), paged)
 	}
 }
 
