@@ -15,7 +15,8 @@ test('team rows and details show recorded models and distinguish unknown models 
   const p = f.createPane({ memberId: members[0].id }); await settle(); await settle();
   assert.equal(row(p, members[0].id).querySelector('.team-task-model')?.textContent, 'gpt-6.1-terra');
   assert.equal(row(p, members[1].id).querySelector('.team-task-model')?.textContent, 'kimi-k2.5');
-  assert.equal(row(p, members[2].id).querySelector('.team-task-model')?.textContent, '模型未知');
+  assert.equal(row(p, members[2].id).querySelector('.team-task-model'), null, 'no repeated placeholders on the outline');
+  assert.match(row(p, members[2].id).getAttribute('aria-label'), /模型：模型未知/);
   assert.equal(row(p, members[2].id).querySelector('.team-task-owner').textContent, 'Codex');
   const headingModel = (pane) => selected(pane).querySelector('.team-detail-heading').querySelectorAll('.team-task-model')[0].textContent;
   assert.equal(headingModel(p), 'gpt-6.1-terra');
