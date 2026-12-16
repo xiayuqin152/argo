@@ -5,10 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -143,7 +147,34 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request, imageOnly bool) 
 	}
 	// Every conditional request is authorized and validated above; caches
 	// cannot extend a temporary file's ten-minute permission.
-	http.ServeContent(w, r, f.Name, time.Time{}, bytes.NewReader(f.Data))
+	ServeContent(w, r, f.Name, bytes.NewReader(f.Data), int64(len(f.Data)))
+}
+
+var zeroSuffix = regexp.MustCompile(`^[ \t]*-[ \t]*\+?0+[ \t]*$`)
+
+// ServeContent serves a fixed-size preview or download. Go 1.24 can emit
+// an inverted Content-Range when a suffix selects no bytes.
+func ServeContent(w http.ResponseWriter, r *http.Request, name string, src io.ReaderAt, size int64) {
+	if h := r.Header.Get("Range"); h != "" && size == 0 {
+		r = r.Clone(r.Context())
+		r.Header.Del("Range")
+	} else if list, ok := strings.CutPrefix(h, "bytes="); ok {
+		// Treat -0 as starting at EOF so ServeContent skips it in a list
+		// or returns 416 if nothing overlaps, after checking preconditions.
+		parts := strings.Split(list, ",")
+		changed := false
+		for i, part := range parts {
+			if zeroSuffix.MatchString(part) {
+				parts[i] = strconv.FormatInt(size, 10) + "-"
+				changed = true
+			}
+		}
+		if changed {
+			r = r.Clone(r.Context())
+			r.Header.Set("Range", "bytes="+strings.Join(parts, ","))
+		}
+	}
+	http.ServeContent(w, r, name, time.Time{}, io.NewSectionReader(src, 0, size))
 }
 
 func (s *Service) list(w http.ResponseWriter, r *http.Request) {

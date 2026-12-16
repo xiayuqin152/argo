@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"golang.org/x/sys/unix"
-	"io"
 	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"loom/internal/artifact"
 	"loom/internal/gitx"
@@ -73,16 +71,10 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Loom-File-Stamp", previewStamp(st))
-	// ServeContent ignores a prefix range on an empty file, but a suffix
-	// range can produce 206 with "bytes 0--1/0". Serve both as an empty 200.
-	if st.Size() == 0 && r.Header.Get("Range") != "" {
-		r = r.Clone(r.Context())
-		r.Header.Del("Range")
-	}
 	// Pin the length so a growing file cannot bypass the limit. A replacement
 	// can share the same HTTP date, so don't validate cached bytes or ranges
 	// with the file's modification time.
-	http.ServeContent(w, r, st.Name(), time.Time{}, io.NewSectionReader(f, 0, st.Size()))
+	artifact.ServeContent(w, r, st.Name(), f, st.Size())
 }
 
 func (s *Server) downloadPath(ws workspace.Workspace, path, terminal string) (string, bool, error) {
