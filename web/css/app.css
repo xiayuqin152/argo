@@ -657,7 +657,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 #sidebar .sb-agent-filter[data-filter="unseen"] .sb-agent-filter-count { color: var(--nav-unread); }
 #sidebar .sb-scope { display: flex; align-items: center; margin-left: auto; margin-right: 6px; padding: 2px; border-radius: 9px; background: color-mix(in srgb, var(--foreground) 5%, transparent); }
 #sidebar .sb-scope .sb-agent-filter { min-height: 21px; padding: 0 8px; font-weight: 500; font-size: var(--fs-sm); border-radius: 7px; }
-#sidebar .sb-scope .sb-agent-filter[aria-pressed="true"] { color: var(--foreground); background: var(--surface-canvas); box-shadow: 0 0 0 1px color-mix(in srgb, var(--foreground) 5%, transparent), 0 1px 2px #0001; }
+#sidebar .sb-scope .sb-agent-filter[aria-pressed="true"] { color: var(--foreground); background: var(--surface-canvas); box-shadow: 0 0 0 1px color-mix(in srgb, var(--foreground) 5%, transparent), var(--shadow-mode); }
 #sidebar .sb-scope .sb-agent-filter-count { display: none; }
 @container (max-width: 232px) {
   #sidebar .sb-scope { margin-right: 1px; }
