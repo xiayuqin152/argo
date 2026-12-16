@@ -307,7 +307,11 @@ func taskCommand(args []string) error {
 		if err != nil {
 			return err
 		}
-		return printOutput(ids[0])
+		t, err := readRequiredTask(ids[0])
+		if err != nil {
+			return err
+		}
+		return printOutput(t)
 	case "status":
 		return taskStatus(args[1:])
 	case "compare-reports":
@@ -712,12 +716,20 @@ func usageError(err error) error {
 	return &control.Error{Msg: err.Error(), Code: control.CodeUsage}
 }
 
-// requireTasks fails with a usage-class error for an id that has no task
+// readRequiredTask fails with a usage-class error for an id that has no task
 // (never created, or already cleaned up), without the task directory's path.
+func readRequiredTask(id string) (providers.TaskMeta, error) {
+	t, err := providers.ReadTaskReadOnly(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return t, &control.Error{Msg: "任务不存在：" + model.OneLine(id), Code: control.CodeUsage}
+	}
+	return t, err
+}
+
 func requireTasks(ids []string) error {
 	for _, id := range ids {
-		if _, err := providers.ReadTaskReadOnly(id); errors.Is(err, os.ErrNotExist) {
-			return &control.Error{Msg: "任务不存在：" + model.OneLine(id), Code: control.CodeUsage}
+		if _, err := readRequiredTask(id); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -859,7 +871,7 @@ func taskWait(args []string) error {
 			if *active {
 				printActiveWaitTask(t)
 			} else {
-				if err := printOutputWithMeta(t.ID, &t); err != nil {
+				if err := printOutput(t); err != nil {
 					return err
 				}
 				printStatus(t)
@@ -900,7 +912,7 @@ func printWaitAny(tasks []providers.TaskMeta, asJSON, summary, processOnly, time
 			if frozen {
 				printActiveWaitTask(t)
 			} else {
-				if err := printOutputWithMeta(t.ID, &t); err != nil {
+				if err := printOutput(t); err != nil {
 					return err
 				}
 				printStatus(t)
@@ -1269,12 +1281,8 @@ func writeTailLines(w io.StringWriter, text string, lines int) {
 	_, _ = w.WriteString("\n")
 }
 
-func printOutput(id string) error {
-	return printOutputWithMeta(id, nil)
-}
-
-func printOutputWithMeta(id string, meta *providers.TaskMeta) error {
-	path, err := providers.TaskFile(id, "output.md")
+func printOutput(t providers.TaskMeta) error {
+	path, err := providers.TaskFile(t.ID, "output.md")
 	if err != nil {
 		return err
 	}
@@ -1291,14 +1299,8 @@ func printOutputWithMeta(id string, meta *providers.TaskMeta) error {
 			_, _ = os.Stdout.WriteString("\n")
 		}
 	}
-	emptySearches := 0
-	if meta != nil {
-		emptySearches = meta.EmptySearches
-	} else if t, err := providers.ReadTask(id); err == nil {
-		emptySearches = t.EmptySearches
-	}
-	if emptySearches > 0 {
-		fmt.Println(providers.EmptySearchNote(emptySearches))
+	if t.EmptySearches > 0 {
+		fmt.Println(providers.EmptySearchNote(t.EmptySearches))
 	}
 	return nil
 }

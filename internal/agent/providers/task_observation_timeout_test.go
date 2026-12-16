@@ -314,12 +314,18 @@ func TestTaskWaitReadyPeerSettlesQueuedStop(t *testing.T) {
 	writeTaskFixture(t, TaskMeta{ID: "peer", Status: TaskDone, Report: successfulReport(),
 		Coordination: &TaskCoordination{NativeComplete: true}}, "fixture")
 	writeTaskFixture(t, TaskMeta{ID: "queued", Status: TaskQueued, StopRequested: true}, "fixture")
+	// An interrupted drain can already have published the first cancellation.
+	writeTaskFixture(t, TaskMeta{ID: "later", Status: TaskQueued, StopRequested: true, Created: time.Now()}, "fixture")
+	holdTranscriptLock(t, "later", syscall.LOCK_EX)
 	rows, err := WaitAnyTask([]string{"peer", "queued"}, time.Second, false)
 	if err != nil || len(rows) != 2 || rows[0].Outcome != OutcomeReportedDone {
 		t.Fatalf("ready peer: %v %v", rows, err)
 	}
 	if got := mustRead(t, "queued"); got.Status != TaskCancelled || got.Dispatched != nil {
 		t.Fatalf("ready peer skipped queued cancellation: %s", got.Status)
+	}
+	if rows[1].Status != TaskCancelled || rows[1].Outcome != OutcomeCancelled || !TaskReady(rows[1], false) {
+		t.Fatalf("wait returned pre-cancellation snapshot: %s/%s", rows[1].Status, rows[1].Outcome)
 	}
 }
 

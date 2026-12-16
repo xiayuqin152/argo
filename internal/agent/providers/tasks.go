@@ -2302,6 +2302,7 @@ func planTaskRetry(t *TaskMeta) bool {
 	t.Scope, t.ScopeError, t.ProcessStart, t.StopSignaled = "", "", "", nil
 	t.StopKilled = nil
 	t.Report, t.ReportError, t.Gateway = nil, "", false
+	t.Crosscheck, t.EmptySearches = nil, 0
 	if t.Coordination != nil {
 		t.Coordination.Progress = nil
 		t.Coordination.NativeComplete = false
@@ -2906,17 +2907,20 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 		read, isReady = readExecutionForWait, TaskExecutionReady
 	}
 	var drained time.Time
+	var rereadOnly bool
 	tasks := make([]TaskMeta, len(ids))
 	for {
 		// A peer may have finished while a later refresh or drain was
 		// blocked. At expiry take one last snapshot without queue work.
 		now := time.Now()
 		final := timeout > 0 && !now.Before(deadline)
+		refresh := !frozen && !final && !rereadOnly
+		rereadOnly = false
 		scan := taskWaitContext{Context: ctx, nextPoll: now.Add(taskWaitPoll)}
 		pending, queued, wake := false, false, false
 		for i, id := range ids {
 			t, busy, err := read(id, processOnly)
-			if err == nil && !frozen && !final && !t.Ended() && t.Status != TaskQueued {
+			if err == nil && refresh && !t.Ended() && t.Status != TaskQueued {
 				var missing time.Time
 				t, err = reconcileTaskContext(scan, t, &missing)
 				// A writer may have handed off the execution or still be
@@ -2942,7 +2946,7 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 				wake = true
 				// Finish uncontended work, but don't hold a ready peer
 				// through another writer, slow cleanup or a cold sample.
-				if !frozen && !final {
+				if refresh {
 					var cancel context.CancelFunc
 					scan.Context, cancel = context.WithDeadline(ctx, scan.nextPoll)
 					defer cancel()
@@ -2953,14 +2957,19 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 		if !final && ctx.Err() != nil {
 			continue
 		}
-		if !frozen && !final && queued && scan.Err() == nil && time.Since(drained) >= 2*time.Second {
+		if refresh && queued && scan.Err() == nil && time.Since(drained) >= 2*time.Second {
 			didDrain, err := tryDrainQueue(scan)
 			if err != nil {
 				return tasks, err
 			}
-			if didDrain && !wake {
+			if didDrain {
 				drained = time.Now()
-				continue // observe dispatch, cancellation or a blocked dependency
+			}
+			if didDrain || wake {
+				// Even a partial drain can publish a cancellation or block
+				// that outranks a ready peer. Recheck without more lock waits.
+				rereadOnly = wake
+				continue
 			}
 		}
 		if !pending || wake {
