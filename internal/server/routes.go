@@ -18,7 +18,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 func (s *Server) registerSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
-	mux.HandleFunc("POST /api/dependencies/{name}/retry", s.retryDependency)
+	mux.HandleFunc("POST /api/dependencies/rg/retry", s.retryRGInstall)
 
 	// Managed device-bridge tools (R9): status + in-settings self-update.
 	mux.HandleFunc("GET /api/device-tools", s.handleDeviceTools)

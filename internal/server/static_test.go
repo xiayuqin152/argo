@@ -57,7 +57,7 @@ func TestThePageCarriesTheImportMapAndHashedLinks(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := newHandlerEnv(t, New)
 	w := e.do(http.MethodGet, "/", nil, e.pageCookie())
 	page := w.Body.String()
 	raw, imports := importMap(t, page)

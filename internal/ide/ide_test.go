@@ -3,6 +3,7 @@ package ide
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,17 +21,19 @@ import (
 )
 
 type fakeBridge struct {
-	mu    sync.Mutex
-	opens []string
-	diffs []string
-	diag  []byte
-	err   error
+	mu                     sync.Mutex
+	opens                  []string
+	diffs                  []string
+	err                    error
+	line, column           int
+	preview, preserveFocus bool
 }
 
 func (b *fakeBridge) IDEOpen(ctx context.Context, ws, context, path string, preview, preserveFocus bool, line, column int) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.opens = append(b.opens, path)
+	b.line, b.column, b.preview, b.preserveFocus = line, column, preview, preserveFocus
 	return b.err
 }
 
@@ -40,17 +43,6 @@ func (b *fakeBridge) IDEDiff(ctx context.Context, ws, context, path, oldContent,
 	b.diffs = append(b.diffs, path+"\x00"+oldContent+"\x00"+newContent+"\x00"+title)
 	return b.err
 }
-
-func (b *fakeBridge) IDEDiagnostics(ctx context.Context, ws, context, path string) ([]byte, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.diag == nil {
-		return []byte(`[{"uri":"` + path + `","diagnostics":[]}]`), b.err
-	}
-	return b.diag, b.err
-}
-
-func (b *fakeBridge) IDECloseTab(ctx context.Context, ws, context, name string) error { return b.err }
 
 func (b *fakeBridge) diffCount() int {
 	b.mu.Lock()
@@ -197,6 +189,77 @@ func firstText(t *testing.T, res map[string]any) string {
 	return list[0].(map[string]any)["text"].(string)
 }
 
+func TestNativeMCPFileAndCancellation(t *testing.T) {
+	_, root := testEnv(t)
+	b := &fakeBridge{}
+	s := Session{m: newTestManager(t, b, nil), Roots: []Root{{Path: root}}}
+	res := s.request(t.Context(), rpcRequest{Method: "tools/list"})
+	list := res.Result.(map[string]any)["tools"].([]map[string]any)
+	if len(list) != 2 || list[0]["name"] != "openFile" || list[1]["name"] != "openDiff" {
+		t.Fatalf("IDE tools: %v", list)
+	}
+	path := filepath.Join(root, "a.go")
+	params, _ := json.Marshal(map[string]any{"name": "openFile", "arguments": map[string]any{
+		"filePath": path, "line": 3, "column": 2, "preview": true, "makeFrontmost": false,
+	}})
+	req := rpcRequest{Method: "tools/call", ID: json.RawMessage("7"), Params: params}
+	if r := s.request(t.Context(), req); r.Error != nil || len(b.opens) != 1 || b.opens[0] != path ||
+		b.line != 3 || b.column != 2 || !b.preview || !b.preserveFocus {
+		t.Fatalf("openFile: %+v, bridge: %+v", r, b)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cl := &client{}
+	cl.calls.Store("7", cancel)
+	s.notify(rpcRequest{Method: "notifications/cancelled", Params: json.RawMessage(`{"requestId":7}`)}, cl)
+	if r := s.request(ctx, req); !errors.Is(ctx.Err(), context.Canceled) || r.Error == nil || len(b.opens) != 1 {
+		t.Fatal("canceled request reached the page")
+	}
+}
+
+func TestOpenDiffScopeAndReceipt(t *testing.T) {
+	_, root := testEnv(t)
+	file := filepath.Join(root, "a.go")
+	b := &fakeBridge{err: errors.New("preview rejected")}
+	followed := &atomic.Bool{}
+	s := Session{m: newTestManager(t, b, followed), Roots: []Root{{Path: root}}}
+	call := func(old, newPath, text string) error {
+		args, err := json.Marshal(map[string]string{"old_file_path": old, "new_file_path": newPath, "new_file_contents": text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.callTool(t.Context(), "openDiff", args)
+		return err
+	}
+	if err := call(file, file, "new"); err == nil || b.diffCount() != 0 {
+		t.Fatalf("unfollowed edit: %v", err)
+	}
+	followed.Store(true)
+	outside := filepath.Join(t.TempDir(), "outside.go")
+	limit := strings.Repeat("x", 1<<20)
+	if err := os.WriteFile(file, []byte(limit+"x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := call(file, file, ""); err == nil || b.diffCount() != 0 {
+		t.Fatalf("oversized original: %v", err)
+	}
+	if err := os.WriteFile(file, []byte(limit), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{call(file, file, limit+"x"), call(outside, file, ""), call(file, outside, "")} {
+		if err == nil || b.diffCount() != 0 {
+			t.Fatalf("invalid preview: %v", err)
+		}
+	}
+	if err := call(file, file, limit); !errors.Is(err, b.err) || b.diffCount() != 1 {
+		t.Fatalf("missing page rejection for valid snapshots: %v", err)
+	}
+	b.err = nil
+	if err := call(file, file, ""); err == nil || !strings.Contains(err.Error(), "终端") || b.diffCount() != 2 {
+		t.Fatalf("a preview receipt must leave approval to the terminal: %v", err)
+	}
+}
+
 func TestSessionLockAndMCP(t *testing.T) {
 	home, root := testEnv(t)
 	file := filepath.Join(root, "main.go")
@@ -248,10 +311,8 @@ func TestSessionLockAndMCP(t *testing.T) {
 	for _, x := range tools {
 		names[x.(map[string]any)["name"].(string)] = true
 	}
-	for _, want := range []string{"openFile", "openDiff", "getDiagnostics", "close_tab"} {
-		if !names[want] {
-			t.Fatalf("missing tool %s in %v", want, names)
-		}
+	if len(tools) != 2 || !names["openFile"] || !names["openDiff"] {
+		t.Fatalf("unexpected tools: %v", names)
 	}
 
 	// openFile goes through the bridge.
@@ -287,27 +348,21 @@ func TestSessionLockAndMCP(t *testing.T) {
 	if diff["error"] == nil {
 		t.Fatalf("followed openDiff answered for the user: %v", diff)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for b.diffCount() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
 	if b.diffCount() != 1 {
 		t.Fatalf("follow on did not show a diff")
 	}
 	b.mu.Lock()
 	gotDiff := b.diffs[0]
 	b.mu.Unlock()
-	// The old side is the file before the edit, not whatever is on disk when
-	// VS Code renders it, and the title is not Claude's tab_name (Claude
-	// closes that tab right after the reply).
+	// The old side is captured before the edit. The preview has its own title.
 	if gotDiff != file+"\x00package main\n\x00package main\n// followed\n\x00Argo：main.go（Agent 改动）" {
 		t.Fatalf("diff %q", gotDiff)
 	}
 
-	// Diagnostics.
-	diag := callTool(t, c, 6, "getDiagnostics", map[string]any{"uri": "file://" + file})
-	if !strings.Contains(firstText(t, diag), `"diagnostics"`) {
-		t.Fatalf("diagnostics %v", diag)
+	for _, name := range []string{"getDiagnostics", "close_tab"} {
+		if r := callTool(t, c, 6, name, map[string]any{}); r["error"] == nil || r["result"] != nil {
+			t.Fatalf("unavailable tool %s: %v", name, r)
+		}
 	}
 
 	// Selection is pushed to the connected fake Claude.

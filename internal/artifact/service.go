@@ -49,20 +49,6 @@ func (s *Service) Register(m *http.ServeMux) {
 
 func (s *Service) RegisterControl(c *control.Server) { c.Handle("ui.preview", s.preview) }
 
-// CheckImage lets VS Code open the same scoped temporary images as the
-// viewer; it returns the canonical path that passed the checks.
-func (s *Service) CheckImage(ws, terminal, path string) (string, error) {
-	scope, err := s.scope(ws, terminal)
-	if err != nil {
-		return "", err
-	}
-	f, err := Read(path, scope, true)
-	if err != nil {
-		return "", err
-	}
-	return f.Path, nil
-}
-
 func (s *Service) scope(ws, terminal string) (Scope, error) {
 	w, err := s.Store.Get(ws)
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -114,12 +115,7 @@ func (h *harness) command(m message) reply {
 	if err := h.native.Write(h.ctx, websocket.MessageText, b); err != nil {
 		h.t.Fatal(err)
 	}
-	return h.receive()
-}
-
-func (h *harness) receive() reply {
-	h.t.Helper()
-	_, b, err := h.native.Read(h.ctx)
+	_, b, err = h.native.Read(h.ctx)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -152,10 +148,7 @@ func (h *harness) bind(id, target, token string) {
 
 func (h *harness) request(method, target string, header http.Header) (*http.Response, []byte) {
 	h.t.Helper()
-	if strings.HasPrefix(target, "/") {
-		target = h.srv.URL + target
-	}
-	r, err := http.NewRequestWithContext(h.ctx, method, target, nil)
+	r, err := http.NewRequestWithContext(h.ctx, method, h.srv.URL+target, nil)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -187,7 +180,7 @@ func (h *harness) checkFault(path string, status int, code, id string) {
 
 func upstream(t testing.TB, token string, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
-	s := httptest.NewServer(auth.New(token, auth.MemorySessions(token)).Embed("/vscode/").Wrap(handler))
+	s := httptest.NewServer(auth.New(token, auth.MemorySessions(token)).Wrap(handler))
 	t.Cleanup(s.Close)
 	return s
 }
@@ -281,6 +274,54 @@ func TestRegistrationRequiresExactOrigin(t *testing.T) {
 	h.bindLocal() // exact Origin plus Bearer succeeds
 }
 
+func TestDesktopHostSwitchAndRetiredRoutes(t *testing.T) {
+	d := New(Options{Token: mainToken})
+	defer d.Close()
+	const local = "127.0.0.1:3430"
+	owner := &session{origin: "http://" + local}
+	for _, m := range []message{
+		{Op: "register", HostID: localID, Name: "local", Kind: "local", Endpoint: local, Bearer: mainToken},
+		{Op: "register", HostID: hostA, Name: "A", Kind: "remote", Endpoint: "127.0.0.1:3431", Bearer: tokenA},
+		{Op: "register", HostID: hostB, Name: "B", Kind: "remote", Endpoint: "127.0.0.1:3432", Bearer: tokenB},
+	} {
+		if err := d.apply(owner, m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Kind == "remote" {
+			// Model a remote still serving the old endpoints, without opening sockets.
+			d.hosts[m.HostID].transport.RegisterProtocol("http", http.NewFileTransportFS(fstest.MapFS{
+				"api/projects":   {Data: []byte(m.HostID)},
+				"api/editor":     {Data: []byte("retired")},
+				"api/vscode/url": {Data: []byte("retired")},
+			}))
+		}
+	}
+	handler := d.Handler(auth.MemorySessions(mainToken), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, localID)
+	}))
+	for _, id := range []string{hostA, localID, hostB, hostA} {
+		for _, tc := range []struct {
+			method, rest string
+			status       int
+		}{
+			{"GET", "projects", 200},
+			{"POST", "editor?refresh=1", 404},
+			{"GET", "vscode/url", 404},
+			{"POST", "auth/editor-key", 404},
+			{"POST", "dependencies/vscode/retry", 404},
+		} {
+			r := httptest.NewRequest(tc.method, prefix+"/"+id+"/"+tc.rest, nil)
+			r.Host = local
+			r.Header.Set("Authorization", "Bearer "+mainToken)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != tc.status || (w.Code == 200 && w.Body.String() != id) {
+				t.Fatalf("%s %s: %d %s", tc.method, r.URL.Path, w.Code, w.Body)
+			}
+		}
+	}
+}
+
 func TestRemoteRoutingHeadersAndBusinessErrors(t *testing.T) {
 	h := newHarness(t, Options{})
 	h.bindLocal()
@@ -316,6 +357,9 @@ func TestRemoteRoutingHeadersAndBusinessErrors(t *testing.T) {
 	a, b := makeUpstream("A", tokenA), makeUpstream("B", tokenB)
 	h.bind(hostA, a.URL, tokenA)
 	h.bind(hostB, b.URL, tokenB)
+	if out := h.command(message{Op: "editor", HostID: hostA}); out.Type != "result" || out.OK || out.Message == "" {
+		t.Fatal("retired registration operation was not rejected")
+	}
 	for _, tc := range []struct{ id, owner, address, token string }{{hostA, "A", a.URL, tokenA}, {hostB, "B", b.URL, tokenB}} {
 		for _, leaf := range []string{"projects", "workspaces/w1", "terminals/t1/input"} {
 			header := http.Header{"Authorization": {"Bearer " + mainToken}, "Cookie": {"main=secret; other=secret"},
@@ -390,7 +434,7 @@ func TestProxyRedirectsStayWithinHost(t *testing.T) {
 		w.WriteHeader(302)
 	})
 	h.bind(hostA, a.URL, tokenA)
-	for _, value := range []string{"https://evil.example/", a.URL + "/api/projects", "//evil.example/api/projects", "/api/hosts/" + hostB + "/projects", "../../api/hosts/register", "/", "/vscode/"} {
+	for _, value := range []string{"https://evil.example/", a.URL + "/api/projects", "//evil.example/api/projects", "/api/hosts/" + hostB + "/projects", "../../api/hosts/register", "/", "/vscode/", "/api/vscode/url"} {
 		h.checkFault(prefix+"/"+hostA+"/redirect?target="+url.QueryEscape(value), 502, "host_redirect_rejected", hostA)
 	}
 	for _, tc := range []struct{ target, want string }{
@@ -810,15 +854,10 @@ func TestRequestIsNotReplayed(t *testing.T) {
 	}
 }
 
-// F4 (uxload1): a local serve wraps the leaf API with the desktop router, so
-// the embedded VS Code's requests pass two guards. The workbench's own
-// WebSocket upgrades carry the editor key in their path, and both guards must
-// mark /vscode/ as embedded; otherwise the outer guard asks for the page key
-// and every workbench socket is 401 while the same path's GETs are 200.
-func TestEditorWebSocketPassesTheDesktopGuard(t *testing.T) {
+func TestDesktopWebSocketRequiresPageKey(t *testing.T) {
 	const host = "127.0.0.1:3430"
 	sessions := auth.MemorySessions(mainToken)
-	leaf := auth.New(mainToken, sessions).Embed(Embedded).Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	leaf := auth.New(mainToken, sessions).Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	handler := New(Options{Token: mainToken}).Handler(sessions, leaf)
@@ -826,33 +865,22 @@ func TestEditorWebSocketPassesTheDesktopGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	upgrade := func(path, query, key string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodGet, path+"?"+query, nil)
+	upgrade := func(query string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/api/terminals/t1/io"+query, nil)
 		r.Host = host
 		r.Header.Set("Connection", "Upgrade")
 		r.Header.Set("Upgrade", "websocket")
 		r.Header.Set("Origin", "http://"+host)
 		r.AddCookie(&http.Cookie{Name: auth.CookieName(host), Value: cookie})
-		if key != "" {
-			r.Header.Set(auth.PageKeyHeader, key)
-		}
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		return w
 	}
-	editor := "/vscode/~" + sessions.EditorKey(cookie) + "/stable/socket"
-	if w := upgrade(editor, "", ""); w.Code != http.StatusOK {
-		t.Fatalf("editor WebSocket through the desktop guard: %d %s", w.Code, w.Body.String())
-	}
-	// The page key is not the editor key, and a socket outside the embedded
-	// application still needs the page key in pk: the prefix only changes
-	// which key is read, never whether one is.
-	page := "/vscode/~" + sessions.PageKey(cookie) + "/stable/socket"
-	if w := upgrade(page, "", ""); w.Code != http.StatusUnauthorized {
-		t.Fatalf("editor WebSocket with only the page key: %d %s", w.Code, w.Body.String())
-	}
-	if w := upgrade("/api/terminals/t1/io", "", ""); w.Code != http.StatusUnauthorized {
+	if w := upgrade(""); w.Code != http.StatusUnauthorized {
 		t.Fatalf("plain socket without the page key: %d %s", w.Code, w.Body.String())
+	}
+	if w := upgrade("?" + auth.PageKeyQuery + "=" + sessions.PageKey(cookie)); w.Code != http.StatusOK {
+		t.Fatalf("socket with the page key: %d %s", w.Code, w.Body.String())
 	}
 }
 
@@ -961,7 +989,7 @@ func TestFaultContractErrorAndNotSent(t *testing.T) {
 	h.d.mu.Unlock()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/projects", nil)
-	closedRoute.proxy(rec, req, false)
+	closedRoute.proxy(rec, req)
 	var direct map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &direct); err != nil {
 		t.Fatalf("direct closed route decode: %v", err)

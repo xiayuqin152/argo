@@ -47,10 +47,7 @@ type SessionInfo struct {
 
 // Options configures a Manager.
 type Options struct {
-	// AuthorizeContext checks a current exact editor source, whose context may
-	// differ from the target Agent. It does not extend the session's IDE roots.
-	AuthorizeContext func(ws, context, window string, folders []string, path string) error
-	// Bridge forwards tool calls to loom-bridge. Required.
+	// Bridge forwards tool calls to the workspace's editor. Required.
 	Bridge Bridge
 	// Live lists the runs whose agent terminal still exists; sessions of
 	// other runs are stopped. An error (ptyd briefly unreachable) keeps
@@ -119,7 +116,7 @@ type Session struct {
 	conns map[*client]struct{}
 
 	// Selections are coalesced and sent from one goroutine so a slow
-	// Claude never blocks loom-bridge's read loop; only the latest counts.
+	// Claude never blocks the editor; only the latest counts.
 	selMu         sync.Mutex
 	selNext       *Selection
 	selAck        chan error
@@ -181,6 +178,7 @@ type client struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wmu     sync.Mutex
+	calls   sync.Map // request ID -> context.CancelFunc, local to this client
 	closing sync.Once
 }
 
@@ -661,19 +659,21 @@ func processAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// Selection is one selection change in a VS Code window. Lines are 1-based
+// Selection is one selection change in an editor window. Lines are 1-based
 // and EndLine/EndChar are the raw selection end (a selection ending at
 // column 0 keeps that line); characters are 0-based. Empty Text clears the
 // selection.
 type Selection struct {
-	Workspaces         []string // workspaces the window is bound to
-	Path               string
-	StartLine, EndLine int
-	StartChar, EndChar int
-	Text               string
+	Workspaces []string `json:"-"` // Set by the sender after checking the workspace.
+	Path       string   `json:"path"`
+	StartLine  int      `json:"startLine"`
+	EndLine    int      `json:"endLine"`
+	StartChar  int      `json:"startCharacter"`
+	EndChar    int      `json:"endCharacter"`
+	Text       string   `json:"text"`
 }
 
-// Selection reports a selection from loom-bridge to the agents of the
+// Selection reports an editor selection to the agents of the
 // window's workspaces whose roots contain the file.
 func (m *Manager) Selection(sel Selection) {
 	if !filepath.IsAbs(sel.Path) || len(sel.Workspaces) == 0 {
@@ -743,14 +743,10 @@ func (m *Manager) Register(mux *http.ServeMux) {
 			WS      string `json:"ws"`
 			Context string `json:"context"`
 			Path    string `json:"path"`
-			Source  *struct {
-				WS      string   `json:"ws"`
-				Context string   `json:"context"`
-				Window  string   `json:"window"`
-				Folders []string `json:"folders"`
-			} `json:"source"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&v); err != nil || v.WS == "" || v.Context == "" {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&v); err != nil || v.WS == "" || v.Context == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "需要工作区和上下文"})
 			return
 		}
@@ -761,11 +757,7 @@ func (m *Manager) Register(mux *http.ServeMux) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "Agent IDE 会话不属于当前上下文"})
 			return
 		}
-		authorized := filepath.IsAbs(v.Path) && s.contains(v.Path)
-		if v.Source != nil {
-			authorized = v.Source.WS == v.WS && m.opts.AuthorizeContext != nil && m.opts.AuthorizeContext(v.WS, v.Source.Context, v.Source.Window, v.Source.Folders, v.Path) == nil
-		}
-		if !authorized {
+		if _, err := s.checkPath(v.Path); err != nil {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "路径不在 Agent 工作区根目录内"})
 			return
 		}
@@ -818,16 +810,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-// contains reports whether path is inside one of the session's roots. A path
-// that does not exist yet resolves through its nearest existing parent.
-func (s *Session) contains(path string) bool {
-	real, err := resolveExisting(path)
-	if err != nil {
-		return false
-	}
-	return s.containsResolved(real, nil)
 }
 
 func (s *Session) containsResolved(real string, resolvedRoots map[string]string) bool {

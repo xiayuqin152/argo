@@ -1,9 +1,6 @@
 package server
 
-import (
-	"runtime"
-	"sync"
-)
+import "sync"
 
 // Capabilities is reported by GET /api/health (api.md v1.10). A page
 // connected to a remote host or a separately installed client may run a
@@ -40,9 +37,6 @@ func AddCapabilities(src func() []string) {
 // CurrentCapabilities is Capabilities plus the registered sources' names now.
 func CurrentCapabilities() []string {
 	out := append([]string(nil), Capabilities...)
-	if runtime.GOOS != "darwin" {
-		out = append(out, "editor")
-	}
 	capMu.Lock()
 	list := append([]func() []string(nil), capSources...)
 	capMu.Unlock()

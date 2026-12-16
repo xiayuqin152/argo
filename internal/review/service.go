@@ -26,7 +26,7 @@ import (
 
 // Service is the review feature of loomd serve: HTTP routes (Register),
 // control methods for the agent CLI (RegisterControl), and the event
-// stream the page and the VS Code bridge listen on.
+// stream the page listens on.
 type Service struct {
 	WS    *workspace.Store
 	Notes *Notes
@@ -132,12 +132,6 @@ func (s *Service) open(ctx context.Context, ev Event) error {
 		return control.Disconnected("审阅视图")
 	}
 	return nil
-}
-
-// SubscribeNotes delivers thread changes (type "notes") until cancel. After
-// an overflow it delivers type "resync": the consumer must re-read all notes.
-func (s *Service) SubscribeNotes() (<-chan Event, func()) {
-	return s.hub.subscribe("")
 }
 
 func (s *Service) notify(ws, repo, id, change string) {

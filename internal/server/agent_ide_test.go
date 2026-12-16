@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,21 +12,8 @@ import (
 	"time"
 
 	"loom/internal/ide"
+	"loom/internal/uibus"
 )
-
-// noopBridge satisfies ide.Bridge for the lock/env lifecycle test.
-type noopBridge struct{}
-
-func (noopBridge) IDEOpen(context.Context, string, string, string, bool, bool, int, int) error {
-	return nil
-}
-func (noopBridge) IDEDiff(context.Context, string, string, string, string, string, string, bool, bool) error {
-	return nil
-}
-func (noopBridge) IDEDiagnostics(context.Context, string, string, string) ([]byte, error) {
-	return []byte("[]"), nil
-}
-func (noopBridge) IDECloseTab(context.Context, string, string, string) error { return nil }
 
 // TestAgentIDESessionLifecycle drives the real createAgent path: a Claude
 // profile gets a lock file and session environment, and the lock is removed
@@ -49,7 +35,7 @@ func TestAgentIDESessionLifecycle(t *testing.T) {
 	// until the test has read the lock, and judges only after that.
 	var judging atomic.Bool
 	m, err := ide.New(ide.Options{
-		Bridge: noopBridge{},
+		Bridge: uibus.New(e.s.WS),
 		Live: func() (map[string]bool, error) {
 			if !judging.Load() {
 				return nil, errors.New("terminal not confirmed yet")

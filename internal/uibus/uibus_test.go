@@ -197,9 +197,9 @@ func TestPageErrorsAndTimeouts(t *testing.T) {
 		if ev.Op == "diff" {
 			return nil, false // never answers
 		}
-		return &uibus.Ack{ID: ev.ID, OK: false, Error: "该上下文的 VS Code 还没打开"}, true
+		return &uibus.Ack{ID: ev.ID, OK: false, Error: "文件预览还没打开"}, true
 	})
-	if _, err := call("ui.open", uibus.OpenParams{Path: file}); err == nil || !strings.Contains(err.Error(), "VS Code 还没打开") {
+	if _, err := call("ui.open", uibus.OpenParams{Path: file}); err == nil || !strings.Contains(err.Error(), "文件预览还没打开") {
 		t.Fatalf("page error: %v", err)
 	}
 	if _, err := call("ui.diff", uibus.DiffParams{Path: file}); err == nil || !strings.Contains(err.Error(), "没有回应") || control.ExitCode(err) != control.CodeFailed {

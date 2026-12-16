@@ -20,7 +20,6 @@ import (
 	"loom/internal/ptyd"
 	"loom/internal/statefile"
 	"loom/internal/supervise"
-	"loom/internal/vscode"
 )
 
 // superviseDir is the supervisor's state: supervisor.pid, upgrade.json,
@@ -168,11 +167,12 @@ func supervisorHealth(v serveOptions, token string) func(context.Context, int) e
 	}
 }
 
-const logsHelp = `usage: argo logs [-f] [-n 200] [--component argo|ptyd|vscode|supervise]
+const logComponents = "argo|ptyd|supervise"
+
+const logsHelp = `usage: argo logs [-f] [-n 200] [--component ` + logComponents + `]
 
   argo       argo serve and its supervisor (loomd.log)
   ptyd       the terminal daemon (ptyd.log)
-  vscode     the embedded openvscode-server (vscode.log)
   supervise  crash, upgrade and rollback records (events.jsonl)
 `
 
@@ -185,9 +185,6 @@ func logFile(component string) (string, logrotate.Options, error) {
 	case "ptyd":
 		p, err := paths.State("ptyd.log")
 		return p, logrotate.Options{}, err
-	case "vscode":
-		l, err := vscode.DefaultLayout()
-		return l.LogFile, logrotate.Options{}, err
 	case "supervise":
 		dir, err := superviseDir()
 		return supervise.EventsFile(dir), supervise.EventsLog, err
@@ -199,14 +196,14 @@ func logsCommand(args []string) error {
 	f := flag.NewFlagSet("argo logs", flag.ContinueOnError)
 	follow := f.Bool("f", false, "keep printing new lines")
 	n := f.Int("n", 200, "lines to print first")
-	component := f.String("component", binname.Name, "argo, ptyd, vscode or supervise")
+	component := f.String("component", binname.Name, logComponents)
 	f.Usage = func() { fmt.Fprint(os.Stderr, logsHelp) }
 	if err := parseCommand(f, args); err != nil {
 		return err
 	}
 	if f.NArg() > 0 || *n < 0 {
 		fmt.Fprint(os.Stderr, logsHelp)
-		return usageError(errors.New("usage: argo logs [-f] [-n N] [--component argo|ptyd|vscode|supervise]"))
+		return usageError(errors.New("usage: argo logs [-f] [-n N] [--component " + logComponents + "]"))
 	}
 	path, o, err := logFile(*component)
 	if err != nil {

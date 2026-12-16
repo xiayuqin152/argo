@@ -22,7 +22,6 @@ import (
 	"loom/internal/procid"
 	"loom/internal/server"
 	"loom/internal/statefile"
-	"loom/internal/vscode"
 )
 
 // stackArgs are the serve flags a restarted serve stack starts with.
@@ -34,8 +33,7 @@ type stackArgs struct {
 
 // newDrift is the 设置 › 关于 component board (UD-03): serve itself, its
 // supervisor (restartable with serve when nothing is in flight), ptyd
-// (restartable when it has no terminal), the editor's supervisor
-// (restartable when no editor window is open) and the Agent wrappers (never:
+// (restartable when it has no terminal) and the Agent wrappers (never:
 // they end with their Agent).
 func (f *features) newDrift(args stackArgs) (*drift.Board, error) {
 	id, err := drift.NewProc()
@@ -55,12 +53,6 @@ func (f *features) newDrift(args stackArgs) (*drift.Board, error) {
 		{Name: "agents", Label: "Agent 包装进程", PIDs: liveWrapperPIDs,
 			Why: "包装进程随 Agent 一起运行，不能单独重启；结束这个 Agent 并续接后，它会用新版本启动"},
 	}
-	if f.vscode != nil {
-		sources = append(sources, drift.Source{Name: "vscode", Label: "编辑器守护进程",
-			PIDs: func() []int { return pidList(vscode.SupervisorPID(f.vscode.Layout())) },
-			Restart: &drift.Restarter{Idle: f.editorIdle, Run: func(context.Context) error { return f.vscode.RestartIfIdle() },
-				Why: "没有打开的编辑器窗口时才重启；下次打开编辑器时用新版本启动"}})
-	}
 	return drift.New(id, drift.SelfLabel(server.Version, server.Commit), sources...), nil
 }
 
@@ -77,23 +69,16 @@ func (a stackArgs) supervisorPIDs() []int {
 	return []int{a.supervisor}
 }
 
-func pidList(pid int) []int {
-	if pid <= 0 {
-		return nil
-	}
-	return []int{pid}
-}
-
 func (f *features) ptydPIDs() []int {
 	s := f.srv.Load()
 	if s == nil || s.PTY == nil {
 		return nil
 	}
 	pid, err := s.PTY.PingWithin(time.Second, time.Second)
-	if err != nil {
+	if err != nil || pid <= 0 {
 		return nil
 	}
-	return pidList(pid)
+	return []int{pid}
 }
 
 func (f *features) ptydIdle() (bool, string) {
@@ -122,13 +107,6 @@ func (f *features) restartPTYD(context.Context) error {
 		}
 		return syscall.Kill(pid, syscall.SIGTERM)
 	})
-}
-
-func (f *features) editorIdle() (bool, string) {
-	if n := f.vscode.OpenWindows(); n > 0 {
-		return false, fmt.Sprintf("%d 个编辑器窗口开着", n)
-	}
-	return true, ""
 }
 
 // stackIdle: nothing would notice serve going away for a few seconds. Agents

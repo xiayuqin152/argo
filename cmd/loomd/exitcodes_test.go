@@ -47,9 +47,8 @@ func TestCLIUsageErrorsExitTwo(t *testing.T) {
 		{"mac", "nope"},
 		{"agent"},
 		{"agent", "nope"},
-		{"vscode"},
-		{"vscode", "nope"},
-		{"vscode", "status", "--no-such-flag"},
+		{"vscode", "--help"},
+		{"vscode", "install", "--help"},
 		{"browser"},
 		{"browser", "nope"},
 		{"terminal"},
@@ -68,6 +67,7 @@ func TestCLIUsageErrorsExitTwo(t *testing.T) {
 		{"serve", "--port", "0"},
 		{"serve", "--no-such-flag"},
 		{"setup", "--no-such-flag"},
+		{"setup", "--vscode-tarball", "unused", "--help"},
 		{"doctor", "--no-such-flag"},
 		{"logs", "--no-such-flag"},
 		{"adb"},
@@ -79,8 +79,6 @@ func TestCLIUsageErrorsExitTwo(t *testing.T) {
 		{"version", "extra"},
 		{"token", "extra"},
 		{"rg", "status", "extra"},
-		{"vscode", "status", "extra"},
-		{"vscode", "stop", "extra"},
 		{"channel", "list", "extra"},
 		{"phone", "enable", "extra"},
 		{"phone", "disable", "extra"},
@@ -149,7 +147,6 @@ func TestCLIHelpAndSuccessExitZero(t *testing.T) {
 		{"channel", "help"},
 		{"phone", "-h"},
 		{"mac", "--help"},
-		{"vscode", "-h"},
 		{"terminal", "--help"},
 		{"terminal", "wait", "-h"},
 		{"index", "--help"},
@@ -223,7 +220,7 @@ func TestLinuxServiceCLIHelp(t *testing.T) {
 		command string
 		want    []string
 	}{
-		{"", []string{"\n  argo tailcat enable|disable|status|code", "[--vscode-tarball PATH] [--confirm-terminals CODE]", "argo install [--link PATH] [--confirm-terminals CODE] [--json]", "legacy autostart entries with argo serve --daemon"}},
+		{"", []string{"\n  argo tailcat enable|disable|status|code", "[--rg-tarball PATH] [--confirm-terminals CODE]", "argo install [--link PATH] [--confirm-terminals CODE] [--json]", "legacy autostart entries with argo serve --daemon"}},
 		{"serve --daemon --local", []string{"Usage of argo serve:", "TLS gateway, pairing and Tailcat", "3430", "-link", "-token-file"}},
 		{"stop", []string{"argo stop [--if-local PORT PID START", "terminals keep running"}},
 		{"stop --if-local 3430 424242", []string{"argo stop [--if-local PORT PID START"}},
@@ -238,7 +235,7 @@ func TestLinuxServiceCLIHelp(t *testing.T) {
 		{"tailcat code", []string{"code action enables the relay"}},
 		{"rollbacks", []string{"argo rollbacks [clear]"}},
 		{"rollbacks clear", []string{"argo rollbacks [clear]"}},
-		{"setup", []string{"argo setup", "-confirm-terminals", "-vscode-tarball"}},
+		{"setup", []string{"argo setup", "-confirm-terminals", "-rg-tarball"}},
 		{"install", []string{"argo install", "-json"}},
 		{"pair --transport tailcat", []string{"argo pair", "-no-qr"}},
 		{"status --json", []string{"argo status"}},
@@ -246,7 +243,7 @@ func TestLinuxServiceCLIHelp(t *testing.T) {
 		{"version", []string{"argo version"}},
 		{"update", []string{"argo update", "-check", "-binary", "-link", "-json"}},
 		{"update --json", []string{"argo update", "-check", "-binary", "-link", "-json"}},
-		{"logs -f", []string{"argo logs", "supervise"}},
+		{"logs -f", []string{"argo logs", "argo|ptyd|supervise"}},
 		{"uninstall", []string{"argo uninstall", "--delete-worktrees"}},
 	} {
 		for _, helpFlag := range []string{"-h", "--help"} {

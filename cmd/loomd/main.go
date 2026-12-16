@@ -46,7 +46,7 @@ Usage:
   ` + stopUsage + `
                        stop serve and its supervisor (terminals keep running in ptyd)
                        --if-local requires the same verified local processes as status --json
-  argo logs [-f] [-n 200] [--component argo|ptyd|vscode|supervise]
+  argo logs [-f] [-n 200] [--component ` + logComponents + `]
                        print (and follow) a log across its rotated files
   argo status [--json]
                        show whether argo serve and ptyd run; --json is
@@ -288,8 +288,6 @@ func run(args []string) error {
 		return loginenv.Dump(os.Stdout)
 	case "agent":
 		return agentCLI(args[1:], os.Stdout)
-	case "vscode":
-		return VscodeMain(args[1:])
 	case "ui":
 		os.Exit(uiMain(args[1:], os.Stdout, os.Stderr))
 	case "terminal":

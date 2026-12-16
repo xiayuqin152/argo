@@ -36,7 +36,6 @@ import (
 	"loom/internal/skills"
 	"loom/internal/statefile"
 	"loom/internal/supervise"
-	"loom/internal/vscode"
 	"loom/internal/workspace"
 )
 
@@ -233,23 +232,9 @@ func collectDoctor(ctx context.Context, f *features) diagnosticReport {
 	if rg.Detail == "" {
 		rg.Status, rg.Detail, rg.Remedy = "error", "未安装", "argo rg install 或 argo setup"
 	}
-	vs := doctorCheck{ID: "vscode", Label: "VS Code", Status: "ok"}
-	if runtime.GOOS == "darwin" {
-		vs.Detail = "本地模式不提供内置编辑器（D39）；远程模式会自动安装"
-	} else {
-		l, err := vscode.DefaultLayout()
-		if err != nil {
-			vs.Status, vs.Detail = "error", err.Error()
-		} else {
-			vs.Detail = vscode.Version + " · " + l.Install
-			if !l.Ready() {
-				vs.Status, vs.Detail, vs.Remedy = "error", "未安装或不完整："+vs.Detail, "argo vscode install 或 argo setup"
-			}
-		}
-	}
 
 	wg.Wait()
-	r.Checks = append(r.Checks, gw, cert, inotify, rg, vs)
+	r.Checks = append(r.Checks, gw, cert, inotify, rg)
 	r.Checks = append(r.Checks, procs...)
 	r.Checks = append(r.Checks, clis...)
 	r.Checks = append(r.Checks, envChecks...)

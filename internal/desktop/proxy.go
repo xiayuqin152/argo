@@ -31,7 +31,6 @@ type route struct {
 	bearer  string
 	closed  bool
 	conns   map[*routeConn]struct{}
-	editor  *editor
 }
 
 func newRoute(d *Router, owner *session, m message, address string) *route {
@@ -61,14 +60,11 @@ func newRoute(d *Router, owner *session, m message, address string) *route {
 func (rt *route) public() Host {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	state, origin := "online", ""
+	state := "online"
 	if rt.closed {
 		state = "offline"
 	}
-	if rt.editor != nil {
-		origin = rt.editor.origin
-	}
-	return Host{ID: rt.id, Name: rt.name, Kind: rt.kind, State: state, Capabilities: append([]string{}, rt.caps...), EditorOrigin: origin}
+	return Host{ID: rt.id, Name: rt.name, Kind: rt.kind, State: state, Capabilities: append([]string{}, rt.caps...)}
 }
 
 func (rt *route) online() bool {
@@ -89,14 +85,7 @@ func (rt *route) close() {
 	for conn := range rt.conns {
 		connections = append(connections, conn)
 	}
-	ed := rt.editor
-	rt.editor = nil
 	rt.mu.Unlock()
-	// Stop the editor origin before ending its streams: once a client sees a
-	// stream end, that origin must already refuse new connections.
-	if ed != nil {
-		ed.close()
-	}
 	rt.cancel()
 	for _, conn := range connections {
 		conn.Close()
@@ -163,35 +152,28 @@ func stripCredentials(r *http.Request) {
 
 var errLocation = errors.New("上游重定向超出当前宿主")
 
-// location only accepts relative references inside the same host API/editor.
+// location only accepts relative references inside the same host API.
 // Relative API redirects get the host prefix, so a redirect cannot hit the
 // local leaf API after leaving a remote host's route.
-func location(value string, request *http.Request, hostID string, editor bool) (string, error) {
+func location(value string, request *http.Request, hostID string) (string, error) {
 	u, err := url.Parse(value)
 	if err != nil || u.IsAbs() || u.Host != "" || u.User != nil || u.Opaque != "" || strings.ContainsAny(value, "\\\r\n") {
 		return "", errLocation
 	}
 	resolved := request.URL.ResolveReference(u)
 	path := resolved.Path
-	if editor {
-		if !strings.HasPrefix(path, "/vscode/") {
-			return "", errLocation
-		}
-	} else {
-		if !strings.HasPrefix(path, "/api/") || IsPath(path) {
-			return "", errLocation
-		}
-		path = prefix + "/" + hostID + strings.TrimPrefix(path, "/api")
+	if !strings.HasPrefix(path, "/api/") || IsPath(path) || IsRetiredPath(path) {
+		return "", errLocation
 	}
 	resolved.Scheme, resolved.Host = "", ""
-	resolved.Path, resolved.RawPath = path, ""
+	resolved.Path, resolved.RawPath = prefix+"/"+hostID+strings.TrimPrefix(path, "/api"), ""
 	q := resolved.Query()
 	q.Del("t")
 	resolved.RawQuery = q.Encode()
 	return resolved.String(), nil
 }
 
-func (rt *route) proxy(w http.ResponseWriter, r *http.Request, isEditor bool) {
+func (rt *route) proxy(w http.ResponseWriter, r *http.Request) {
 	rt.mu.Lock()
 	if rt.closed {
 		rt.mu.Unlock()
@@ -223,7 +205,7 @@ func (rt *route) proxy(w http.ResponseWriter, r *http.Request, isEditor bool) {
 				info.Conn.Close()
 				cancel(errors.New("禁止自动重放宿主请求"))
 			}
-			if slowResponse(r, isEditor) {
+			if slowResponse(r) {
 				headerTimer.Stop()
 			}
 		},
@@ -251,14 +233,11 @@ func (rt *route) proxy(w http.ResponseWriter, r *http.Request, isEditor bool) {
 				resp.Header.Set("X-Loom-Remote-Host", rt.id)
 			}
 			if v := resp.Header.Get("Location"); v != "" {
-				v, err := location(v, resp.Request, rt.id, isEditor)
+				v, err := location(v, resp.Request, rt.id)
 				if err != nil {
 					return err
 				}
 				resp.Header.Set("Location", v)
-			}
-			if isEditor {
-				framePolicy(resp.Header, rt.owner.origin)
 			}
 			return nil
 		},

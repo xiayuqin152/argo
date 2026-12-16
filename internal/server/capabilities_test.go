@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"testing"
 
@@ -43,15 +42,9 @@ func TestHealthReportsCapabilities(t *testing.T) {
 			t.Fatalf("capabilities %v lack %s", h.Capabilities, want)
 		}
 	}
-	if slices.Contains(h.Capabilities, "app.publish") {
-		t.Fatalf("capabilities still advertise app.publish: %v", h.Capabilities)
-	}
-}
-
-// D39: only the Linux dev machine runs the editor; the Mac's local serve
-// must not advertise it, or the page shows editor entries that cannot work.
-func TestEditorCapabilityFollowsPlatform(t *testing.T) {
-	if got, want := slices.Contains(CurrentCapabilities(), "editor"), runtime.GOOS != "darwin"; got != want {
-		t.Fatalf("editor capability on %s = %v, want %v", runtime.GOOS, got, want)
+	for _, retired := range []string{"app.publish", "editor"} {
+		if slices.Contains(h.Capabilities, retired) {
+			t.Fatalf("capabilities still advertise %s: %v", retired, h.Capabilities)
+		}
 	}
 }

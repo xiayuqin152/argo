@@ -23,6 +23,18 @@ func runUI(args ...string) (int, string, string) {
 	return code, out.String(), errb.String()
 }
 
+func TestUIFileHelp(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"open": "1-based", "preview": "preview a file", "diff": "built-in review",
+		"changed": "uncommitted changes", "mcp": "ui_open",
+	} {
+		code, out, stderr := runUI(cmd, "--help")
+		if code != 0 || !strings.Contains(out, "argo ui "+cmd+" ") || !strings.Contains(out, want) {
+			t.Errorf("ui %s --help: exit %d, stdout %q, stderr %q", cmd, code, out, stderr)
+		}
+	}
+}
+
 func TestSplitLocation(t *testing.T) {
 	t.Parallel()
 	for in, want := range map[string][3]any{

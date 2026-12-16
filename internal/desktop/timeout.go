@@ -9,10 +9,10 @@ import (
 // rather than just the Tunnel connection. Do not flush a fictitious 200 before
 // that work: its eventual status and error body must reach the caller intact.
 // See docs/api.md and the P1-Go supplement's endpoint audit for leaf deadlines.
-func slowResponse(r *http.Request, editor bool) bool {
+func slowResponse(r *http.Request) bool {
 	// Upload speed and mutations (Git, Agent/CLI startup, repair, restore,
 	// notifications) have no common 15-second application deadline.
-	if editor || (r.Method != http.MethodGet && r.Method != http.MethodHead) || (r.Body != nil && r.Body != http.NoBody) {
+	if (r.Method != http.MethodGet && r.Method != http.MethodHead) || (r.Body != nil && r.Body != http.NoBody) {
 		return true
 	}
 	p := r.URL.Path
@@ -23,7 +23,7 @@ func slowResponse(r *http.Request, editor bool) bool {
 		"/api/download/dir/plan", "/api/download/dir":
 		return true
 	}
-	for _, namespace := range []string{"/api/ext/", "/api/review/", "/api/vscode/", "/api/terminals", "/api/agents", "/api/tasks/", "/api/checkpoints", "/api/workspaces/"} {
+	for _, namespace := range []string{"/api/ext/", "/api/review/", "/api/terminals", "/api/agents", "/api/tasks/", "/api/checkpoints", "/api/workspaces/"} {
 		if p == strings.TrimSuffix(namespace, "/") || strings.HasPrefix(p, strings.TrimSuffix(namespace, "/")+"/") {
 			return true
 		}

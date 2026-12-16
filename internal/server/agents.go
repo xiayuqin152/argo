@@ -238,7 +238,7 @@ func newAgentHub(s *Server) *agentHub {
 	return h
 }
 
-// setFollow records whether an agent's changes open previews in VS Code.
+// setFollow records whether an agent's changes open previews in Argo.
 func (h *agentHub) setFollow(run string, on bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

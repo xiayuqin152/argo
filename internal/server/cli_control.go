@@ -442,7 +442,7 @@ func (s *Server) dispatchCLIRequest(r *http.Request, p argocli.Request, handler 
 		}
 	}))
 	ctx := context.WithValue(r.Context(), cliCallerKey{}, caller)
-	auth.New(s.Token, s.BrowserSessions).Embed(Embedded).Wrap(mux).ServeHTTP(w, r.WithContext(ctx))
+	auth.New(s.Token, s.BrowserSessions).Wrap(mux).ServeHTTP(w, r.WithContext(ctx))
 	if w.err != nil {
 		return argocli.Response{}, w.err
 	}

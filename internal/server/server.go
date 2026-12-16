@@ -17,9 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/user"
-	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -104,12 +102,6 @@ type EventFeeder interface {
 type mediaSSEProvider interface {
 	MediaSSEPaths() []string
 }
-
-// Embedded is the path prefix of the embedded VS Code: loomd adds no CSP to
-// its responses, leaves their caching headers alone and lets the page frame
-// them (X-Frame-Options SAMEORIGIN). It is the same prefix the desktop guard
-// marks, so both guards treat the workbench's editor key alike.
-const Embedded = desktop.Embedded
 
 // Server holds the daemon's state.
 type Server struct {
@@ -357,7 +349,7 @@ type Server struct {
 	apiMux         *http.ServeMux // exact API patterns, shared with the CLI transport
 	dependencyMu   sync.Mutex
 	dependencyOnce sync.Once
-	dependencies   map[string]DependencyInstallation
+	rgInstall      DependencyInstallation
 
 	// timing is fixed at construction: tests shorten it through newServer,
 	// nothing writes it afterwards, so background loops read it race-free.
@@ -556,24 +548,14 @@ func New(token string, ws *workspace.Store, pty *ptyd.Client, web fs.FS, exe str
 	return newServer(DefaultTiming(), token, ws, pty, web, exe, extras...)
 }
 
-// NewLocal adds the native-owned desktop router and isolated editor origins.
+// NewLocal adds the native-owned desktop router.
 // Ordinary New keeps the desktop namespace absent, including its subpaths.
 func NewLocal(token string, ws *workspace.Store, pty *ptyd.Client, web fs.FS, exe string, extras ...Registrar) (*Server, error) {
 	s, err := New(token, ws, pty, web, exe, extras...)
 	if err != nil {
 		return nil, err
 	}
-	opts := desktop.Options{Token: token, Capabilities: CurrentCapabilities, MediaSSE: s.mediaSSEPaths()}
-	// Test entry: an e2e can shorten the editor credential lifetime to observe
-	// one renewal without waiting five minutes. Invalid or non-positive values
-	// keep the production default.
-	if raw := os.Getenv("LOOM_EDITOR_TTL_MS"); raw != "" {
-		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
-			opts.EditorTTL = time.Duration(ms) * time.Millisecond
-		}
-	}
-	s.desktop = desktop.New(opts)
-	s.static.desktop = true
+	s.desktop = desktop.New(desktop.Options{Token: token, Capabilities: CurrentCapabilities, MediaSSE: s.mediaSSEPaths()})
 	return s, nil
 }
 
@@ -622,7 +604,6 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 		s.StartupWarnings = append(s.StartupWarnings, statefile.Warning{Component: "index", Reason: "config",
 			Message: "生成代码目录没有纳入索引：" + includeErr.Error()})
 	}
-	s.dependencies = make(map[string]DependencyInstallation)
 	static.boot = func() map[string]any {
 		boot, _ := s.pageBootBase()
 		return boot
@@ -743,27 +724,11 @@ func (s *Server) StartAutoContinue() { s.continues.Start() }
 // (WorkspaceRoots, discover.ParseRoots).
 func (s *Server) Index() *index.Manager { return s.index }
 
-// RootInfo is one root of a workspace, for the feature packages.
-type RootInfo struct {
-	Path     string
-	Name     string
-	Repo     string
-	Kind     string // main | worktree | repo | folder
-	Worktree string // worktree (task) name of kind "worktree"
-}
-
 // WorkspaceRoots lists the roots of workspace ws in order; the error wraps
 // workspace.ErrNotFound for an unknown id.
-func (s *Server) WorkspaceRoots(ws string) ([]RootInfo, error) {
+func (s *Server) WorkspaceRoots(ws string) ([]workspace.Root, error) {
 	w, err := s.workspaceOf(ws)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]RootInfo, len(w.Roots))
-	for i, r := range w.Roots {
-		out[i] = RootInfo{Path: r.Path, Name: r.Name, Repo: r.Repo, Kind: r.Kind, Worktree: r.Worktree}
-	}
-	return out, nil
+	return w.Roots, err
 }
 
 // FindRG locates ripgrep: on PATH, then ~/.local/bin/rg. "" when missing.
@@ -801,7 +766,14 @@ func (s *Server) build() http.Handler {
 			f.Feed(s.events)
 		}
 	}
-	leaf := auth.New(s.Token, s.BrowserSessions).Embed(Embedded).AllowMediaSSE(s.mediaSSEPaths()...).Wrap(mux)
+	guard := auth.New(s.Token, s.BrowserSessions).AllowMediaSSE(s.mediaSSEPaths()...)
+	leaf := guard.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if desktop.IsRetiredPath(r.URL.Path) {
+			writeError(w, http.StatusNotFound, errors.New("没有这个接口"))
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 	if s.desktop != nil {
 		return s.desktop.Handler(s.BrowserSessions, leaf)
 	}
@@ -1229,19 +1201,13 @@ func (s *Server) SetExtensionWeb(imports map[string]string, styles []ExtWebStyle
 // no ptyd ping, no network. Only health uses the live rg probe separately.
 func (s *Server) pageBootBase() (map[string]any, bool) {
 	host, _ := os.Hostname()
-	rg, rgReady := s.dependencyStatus("rg")
-	installations := map[string]DependencyInstallation{"rg": rg}
-	var vsReady bool
-	if runtime.GOOS != "darwin" {
-		installations["vscode"], vsReady = s.dependencyStatus("vscode")
-	}
+	rg, rgReady := s.rgStatus()
 	return map[string]any{
 		"version":       Version,
 		"commit":        Commit,
 		"build":         Build,
 		"host":          host,
-		"vscode":        vsReady,
-		"installations": installations,
+		"installations": map[string]DependencyInstallation{"rg": rg},
 		// v1.10: clients switch features on capabilities, never on versions.
 		"capabilities": s.healthCapabilities(),
 		"warnings":     s.warnings(),

@@ -24,13 +24,13 @@ import (
 	"loom/internal/uimcp"
 )
 
-const uiHelp = `argo ui — drive the Argo window from the dev machine (docs/api.md v1.10)
+const uiHelp = `argo ui — show files and review changes in the Argo window
 
 Usage:
-  argo ui preview <file>              preview an artifact in Argo; drag it to Finder or another app
-  argo ui open <path[:line[:col]]>     open a file in the Argo VS Code
-  argo ui diff <path>                  open the file's diff (HEAD ↔ working tree)
-  argo ui changed [--repo <dir>]       open every uncommitted change of the repository (default: cwd)
+  argo ui open <path[:line[:col]]>     open a file in Argo at an optional 1-based line and column
+  argo ui preview <file>               preview a file in Argo (HTML, image, PDF, CSV, ...)
+  argo ui diff <path>                  show one file in Argo's built-in review (HEAD ↔ working tree)
+  argo ui changed [--repo <dir>]       show uncommitted changes in Argo's built-in review (default: current repo)
   argo ui notify <title> [body] [--id <key>]
                                         show a notification; the same --id within a minute is sent once;
                                         at most 6 notifications a minute
@@ -46,11 +46,11 @@ Usage:
                                         moves). --json reports the tab (tab, reused, reason:
                                         same_url | current_page | tab_limit); a new tab belongs to the
                                         calling Agent (it can close it)
-  argo ui status                       whether a Argo window is connected, plus the caller-workspace's reported current theme
+  argo ui status                       whether an Argo window is connected, plus the caller-workspace's reported current theme
   argo ui mcp [--print-config]         serve open / diff / preview as MCP tools (ui_open, ui_diff,
                                         ui_preview) over stdio; Argo registers it for its Agents
 
-Every command takes --json. Exit status: 0 ok, 1 failed, 2 usage, 3 Argo not connected.
+All commands except mcp take --json. Exit status: 0 ok, 1 failed, 2 usage, 3 Argo not connected.
 `
 
 // uiMain runs `loomd ui` and returns the exit status (control.ExitCode).
@@ -335,6 +335,9 @@ func uiStatus(stdout io.Writer, asJSON bool) error {
 // uiMCP runs `loomd ui mcp`: the ui tools for an Agent's MCP client
 // (FT169-01). Every tool is the control method `loomd ui` itself calls.
 func uiMCP(args []string, stdout io.Writer) error {
+	if serviceHelpRequested(args) {
+		return flag.ErrHelp
+	}
 	printConfig := false
 	for _, a := range args {
 		if a != "--print-config" {
