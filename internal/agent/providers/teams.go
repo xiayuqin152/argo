@@ -201,40 +201,6 @@ type Teams struct {
 	bindingUnreadableRuns map[string]bool
 }
 
-var sharedCanonicalParentCache struct {
-	mu      sync.Mutex
-	resetAt time.Time
-	entries map[string]string
-}
-
-func cachedCanonicalParent(ctx context.Context, parent string) (string, bool, error) {
-	now := time.Now()
-	sharedCanonicalParentCache.mu.Lock()
-	if sharedCanonicalParentCache.entries != nil && now.Sub(sharedCanonicalParentCache.resetAt) < 5*time.Second {
-		if real, ok := sharedCanonicalParentCache.entries[parent]; ok {
-			sharedCanonicalParentCache.mu.Unlock()
-			return real, true, nil
-		}
-	}
-	sharedCanonicalParentCache.mu.Unlock()
-
-	realParent, err := paths.CanonicalContext(ctx, parent)
-	if err != nil {
-		if ctx.Err() != nil {
-			return "", false, err
-		}
-		return "", false, nil
-	}
-	sharedCanonicalParentCache.mu.Lock()
-	if sharedCanonicalParentCache.entries == nil || now.Sub(sharedCanonicalParentCache.resetAt) >= 5*time.Second || len(sharedCanonicalParentCache.entries) >= 4096 {
-		sharedCanonicalParentCache.entries = map[string]string{}
-		sharedCanonicalParentCache.resetAt = now
-	}
-	sharedCanonicalParentCache.entries[parent] = realParent
-	sharedCanonicalParentCache.mu.Unlock()
-	return realParent, true, nil
-}
-
 // readTeams reads the team of every recorded run, and of m, which a caller
 // may be about to record.
 func readTeams(m model.Manifest) (*Teams, error) {
@@ -290,16 +256,15 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 			if parent != clean && base != "" && base != "." && base != ".." {
 				realParent, ok := canonical[parent]
 				if !ok {
-					var err error
-					realParent, ok, err = cachedCanonicalParent(ctx, parent)
+					// Reuse only within this reading. A CLI home can switch
+					// to another directory between two actions on the team.
+					realParent, err = paths.CanonicalContext(ctx, parent)
 					if err != nil {
 						return "", err
 					}
-					if ok {
-						canonical[parent] = realParent
-					}
+					canonical[parent] = realParent
 				}
-				if ok && realParent != "" {
+				if realParent != "" {
 					leaf := filepath.Join(realParent, base)
 					info, lerr := os.Lstat(leaf)
 					if (lerr == nil && info.Mode()&os.ModeSymlink == 0) || errors.Is(lerr, os.ErrNotExist) {

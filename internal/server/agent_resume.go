@@ -396,8 +396,13 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 		}
 		return resumeResult{Reason: d.reason, Error: id, RetryAfterMS: d.retryAfter.Milliseconds(), Message: msg}, nil
 	}
-	profile := e.manifest.Profile
-	session := providers.BindExplicit(e.manifest).SessionID
+	manifest := e.manifest
+	if queueLaunchChanged(info, manifest) {
+		e.mu.Unlock()
+		return resumeResult{Reason: "stale", Error: id, Message: "Agent 已重新启动"}, nil
+	}
+	profile := manifest.Profile
+	session := providers.BindExplicit(manifest).SessionID
 	rev := shortRevision(e.snap.Revision)
 	var text string
 	if len(e.snap.Agents) > 0 {
@@ -463,7 +468,7 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 			return resumeResult{}, err
 		}
 		q.mu.Lock()
-		t := target{run: run, info: info, view: state.View{State: result.State, StateStartedAt: result.At}, rev: rev, engine: profile.Engine, session: session}
+		t := target{run: run, info: info, manifest: manifest, view: state.View{State: result.State, StateStartedAt: result.At}, rev: rev, engine: profile.Engine, session: session}
 		if noHooks(profile.Engine) {
 			t.prompt = providers.ComposerKind(profile)
 			t.name = firstText(profile.Name, profile.Command)

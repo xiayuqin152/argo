@@ -37,6 +37,47 @@ func queuedResumeFixture(t *testing.T) (*env, terminalView, model.Manifest, agen
 	return e, term, m, card
 }
 
+func TestQueuedResumeKeepsCodexLaunch(t *testing.T) {
+	for _, text := range []string{"continue task", "/new"} {
+		t.Run(strings.TrimPrefix(text, "/"), func(t *testing.T) {
+			s, m, terms, writes := queueScopeFixture(t)
+			old := resumeTerminal
+			current := terms[m.ID]
+			resumeTerminal = func(*Server, string) (ptyd.Info, error) { return current, nil }
+			t.Cleanup(func() { resumeTerminal = old })
+			now := time.Now().UTC()
+			appendQueueTranscript(t, m.Transcript, queueTurnRecordAt("task_started", "failed", now)+
+				`{`+queueTimestamp(now)+`"type":"event_msg","payload":{"type":"task_complete","turn_id":"failed","error":{"codex_error_info":"server_overloaded","message":"overloaded"}}}`+"\n")
+			item := queueItem{ID: "queued", Text: text, Submit: true, Source: "composer"}
+			if err := store.Write(m.ID, queueFileName, queueDoc{Items: []queueItem{item}}); err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := json.Marshal(agentMeta{Run: m.ID, Engine: "codex", Launch: m.LaunchID + "-other"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			current.Agent = restarted
+			res, err := s.claimResume(m.ID, resumeClaim{Auto: true})
+			if err != nil || res.Sent || res.Reason != "stale" || len(writes) > 0 {
+				t.Fatalf("stale error reached a new launch: %+v, err=%v", res, err)
+			}
+			current = terms[m.ID]
+			res, err = s.claimResume(m.ID, resumeClaim{Auto: true})
+			if err != nil || !res.Sent || res.Reason != "queued" || len(writes) != 2 || <-writes != string(bracketedPaste(text)) || <-writes != "\r" {
+				t.Fatalf("queued resume: %+v, err=%v", res, err)
+			}
+			doc := loadSavedQueue(t, m.ID).doc
+			if text == "/new" {
+				if fork, err := s.nativeForkManifest(m); err == nil || !strings.Contains(err.Error(), "正在切换会话") {
+					t.Fatalf("queued /new allowed a fork of the retired thread %q: %v", fork.ForkSourceID, err)
+				}
+			} else if in := doc.SubmittedInput; in == nil || in.Launch != m.LaunchID || !providers.SameSessionDir(in.Path, m.Transcript) {
+				t.Fatalf("queued resume lost the submission boundary: %+v", in)
+			}
+		})
+	}
+}
+
 func resumeResponse(t *testing.T, ch <-chan *httptest.ResponseRecorder) resumeResult {
 	t.Helper()
 	select {

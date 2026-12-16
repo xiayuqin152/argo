@@ -122,6 +122,9 @@ func TestClaudeResumedInWorktreeResolvesOriginalProjectTranscript(t *testing.T) 
 	if s := Load(m); s.Source != realTranscript || !s.Observed {
 		t.Fatalf("Load source=%q observed=%v, want %q", s.Source, s.Observed, realTranscript)
 	}
+	if fork, err := ForkManifest(m); err != nil || fork.ForkSourceID != id || !SameSessionDir(fork.NativeHome, home) {
+		t.Fatalf("worktree fork lost the resumed transcript: source=%q home=%q err=%v", fork.ForkSourceID, fork.NativeHome, err)
+	}
 }
 
 func TestClaudeWorktreeFallbackStaysInBoundHome(t *testing.T) {

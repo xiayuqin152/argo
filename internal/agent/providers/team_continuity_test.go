@@ -339,6 +339,46 @@ func TestHistoricalDefaultHomeTeamsUseRecordedTranscript(t *testing.T) {
 	}
 }
 
+func TestResumedTeamRechecksHomeAliasBeforeTaskHandoff(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	alias := filepath.Join(dir, "current")
+	a, b := t.TempDir(), t.TempDir()
+	for _, home := range []string{a, b} {
+		writeLines(t, filepath.Join(home, ".codex", "sessions", "native.jsonl"), codexMeta("native", "", ""))
+	}
+	if err := os.Symlink(a, alias); err != nil {
+		t.Fatal(err)
+	}
+	lead := model.Manifest{ID: "lead", Created: time.Now().Add(-time.Hour), WorkspaceID: "ws", CWD: dir,
+		Profile: model.Profile{Engine: "codex"}, NativeHome: filepath.Join(a, ".codex"), RootSessionID: "native",
+		Transcript: filepath.Join(a, ".codex", "sessions", "native.jsonl")}
+	next := lead
+	next.ID, next.Created, next.Resume, next.TeamID = "resumed", lead.Created.Add(time.Minute), true, lead.ID
+	next.NativeHome = filepath.Join(alias, ".codex")
+	next.Transcript = filepath.Join(next.NativeHome, "sessions", "native.jsonl")
+	for _, m := range []model.Manifest{lead, next} {
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := TaskMeta{ID: "worker", Run: lead.ID}
+	if err := taskRunMatches(task, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(b, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := taskRunMatches(task, next.ID); err == nil || !strings.Contains(err.Error(), "belongs to run") {
+		t.Fatalf("retargeted HOME retained the original team's task access: %v", err)
+	}
+}
+
 func TestResumedTeamFiltersAndInteractiveWriterExemption(t *testing.T) {
 	if isolate(t) {
 		return

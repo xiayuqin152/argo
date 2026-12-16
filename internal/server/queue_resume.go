@@ -8,6 +8,7 @@ package server
 // rules apply.
 
 import (
+	"context"
 	"errors"
 	"log"
 	"os"
@@ -48,11 +49,23 @@ func runsOfSession(m model.Manifest, home, session string) ([]string, error) {
 		} else if err != nil {
 			continue
 		}
+		if r.Profile.Engine == "codex" && b.SessionID == "" && b.Transcript != "" {
+			b = providers.CodexRootBinding(home, "", b)
+		}
 		if b.SessionID != session || !providers.SameSessionDir(providers.RunSessionHomeFor(r, b), home) {
 			continue
 		}
-		if b.Transcript != "" && m.Transcript != "" && !providers.SameSessionDir(providers.RunTranscriptFor(r, b), m.Transcript) {
-			continue
+		if m.Transcript != "" {
+			if r.Profile.Engine == "claude" && b.Transcript == "" {
+				// No hook yet. A launch only identifies this project's
+				// transcript, even when a sibling uses the same session ID.
+				files := providers.ClaudeLaunchTranscripts(context.Background(), home, r.CWD, session)
+				if !slices.ContainsFunc(files, func(path string) bool { return providers.SameSessionDir(path, m.Transcript) }) {
+					continue
+				}
+			} else if b.Transcript != "" && !providers.SameSessionDir(providers.RunTranscriptFor(r, b), m.Transcript) {
+				continue
+			}
 		}
 		out = append(out, r.ID)
 	}
