@@ -379,9 +379,10 @@ type unmanagedNative struct {
 }
 
 type unmanagedReadOpts struct {
-	pollOnly        bool
-	useBindingCache bool
-	wantUsage       bool
+	pollOnly           bool
+	useBindingCache    bool
+	requireLiveBinding bool // a takeover must stop even on a transient probe failure
+	wantUsage          bool
 }
 
 // unmanagedRead is unmanagedFrom that also returns the native evidence, for
@@ -450,12 +451,10 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 		ms, ok, degraded = bind()
 		if ok {
 			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
-		} else if degraded {
-			if preserved, pok := s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart); pok {
-				ms, ok = preserved, true
-			}
-		} else {
+		} else if !degraded {
 			s.terminalObservations.clearManualSession(info.ID, detectStart)
+		} else if !opts.requireLiveBinding {
+			ms, ok = s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart)
 		}
 	}
 	if ok && ms.CWD != "" {

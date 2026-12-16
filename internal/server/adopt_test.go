@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -200,18 +202,128 @@ func TestAdoptHandStartedClaude(t *testing.T) {
 // Its own records say a turn runs or it waits on the user: no key, whatever
 // the screen shows (the busy screen above covers a draft or a dialog).
 func TestAdoptBusyFollowsTheCLIRecords(t *testing.T) {
-	s := &Server{}
-	stubScreen(t, idleScreen, nil)
 	u := func(st state.State) *terminalUnmanaged {
 		return &terminalUnmanaged{Engine: "claude", State: string(st), Session: &unmanagedSession{Engine: "claude", ID: "s"}}
 	}
 	for _, st := range []state.State{state.Working, state.Waiting} {
-		if s.adoptBusy(ptyd.Info{}, u(st)) == "" {
+		if adoptBusy(u(st), idleScreen, nil) == "" {
 			t.Errorf("%s: not busy", st)
 		}
 	}
-	if why := s.adoptBusy(ptyd.Info{}, u(state.Done)); why != "" {
+	if why := adoptBusy(u(state.Done), idleScreen, nil); why != "" {
 		t.Errorf("done at its prompt: %s", why)
+	}
+}
+
+// A learned wrapper can identify the engine while its child owns the session.
+// Change the in-memory foreground during the submit wait, screen read or delay.
+func TestAdoptRechecksForeground(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage, code string
+		change            func(*takeoverForeground)
+	}{
+		{"plain wrapper", "", "", nil},
+		{"direct Codex", "", "", nil},
+		{"replacement", "lock", "no_session", func(f *takeoverForeground) {
+			f.pid++
+			f.agent.identity.PID = f.pid
+		}},
+		{"PID reused", "lock", "no_session", func(f *takeoverForeground) {
+			f.start = "new"
+			f.agent.identity.Start = f.start
+		}},
+		{"new wrapper", "lock", "no_session", func(f *takeoverForeground) { f.agent.ownerStart = "new" }},
+		{"unproven binding", "lock", "no_session", func(f *takeoverForeground) { f.agent.identity = terminalAgentIdentity{} }},
+		{"session-bearing wrapper", "lock", "wrapper", func(f *takeoverForeground) {
+			f.wrapper = providers.ForegroundProcess{PID: 2, Name: "cc-loop"}
+		}},
+		{"working", "lock", "busy", func(f *takeoverForeground) { f.agent.State = "working" }},
+		{"shell during screen", "screen", "no_session", func(f *takeoverForeground) { f.agent = nil }},
+		{"shell before Enter", "enter", "no_session", func(f *takeoverForeground) { f.agent = nil }},
+		{"same CLI new session", "enter", "no_session", func(f *takeoverForeground) {
+			f.agent.identity.Session, f.agent.Session.ID = "other", "other"
+		}},
+		{"same ID new source", "enter", "no_session", func(f *takeoverForeground) { f.agent.Session.Source = "other" }},
+		{"new inner CLI", "enter", "no_session", func(f *takeoverForeground) { f.pid++ }},
+		{"canceled while waiting", "lock", "canceled", nil},
+		{"canceled before Enter", "enter", "canceled", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := ptyd.Info{ID: "term", PID: 1, Alive: true}
+			s := &Server{ctx: t.Context(), submitLocks: map[string]*submitLock{info.ID: {}}}
+			engine, prompt, cmd := "claude", "❯ ", "/exit"
+			if tc.name == "direct Codex" {
+				engine, prompt, cmd = "codex", "› ", "/quit"
+			}
+			origin := terminalAgentIdentity{Engine: engine, PID: 3, Start: "cli", Started: time.Unix(100, 0), Session: "original"}
+			before := terminalUnmanaged{Engine: engine, ownerPID: 2, ownerStart: "wrapper", identity: origin,
+				Session: &unmanagedSession{Engine: engine, ID: origin.Session, Source: "source"}}
+			if engine == "codex" {
+				before.ownerPID, before.ownerStart = origin.PID, origin.Start
+			}
+			current, session := before, *before.Session
+			current.Session = &session
+			fg := takeoverForeground{agent: &current, pid: origin.PID, start: origin.Start}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			change := func(stage string) {
+				if stage != tc.stage {
+					return
+				}
+				if tc.code == "canceled" {
+					cancel()
+				} else {
+					tc.change(&fg)
+				}
+			}
+			old := resumeScreen
+			t.Cleanup(func() { resumeScreen = old })
+			resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+				change("screen")
+				return ptyd.Screen{Lines: []string{"", prompt}, CursorX: 2, CursorY: 1}, nil
+			}
+			read := func(ptyd.Info) (takeoverForeground, error) { return fg, nil }
+			var keys []string
+			write := func(id string, data []byte, user bool) error {
+				if id != info.ID || user || !s.isAdopting(id) {
+					t.Errorf("unguarded write to %q: %q", id, data)
+				}
+				keys = append(keys, string(data))
+				change("enter")
+				return nil
+			}
+			w := httptest.NewRecorder()
+			r := httptest.NewRequestWithContext(ctx, "POST", "/api/terminals/term/adopt", nil)
+			submit := func() bool { return s.submitTakeover(w, r, info, &before, exitCommand[engine], read, write) }
+			var ok bool
+			if tc.stage == "lock" {
+				release := s.lockSubmit(info.ID)
+				done := make(chan bool, 1)
+				go func() { done <- submit() }()
+				eventually(t, "takeover waiting for submit", func() bool {
+					s.submitMu.Lock()
+					defer s.submitMu.Unlock()
+					return s.submitLocks[info.ID].waiters == 2
+				})
+				change("lock")
+				release()
+				ok = <-done
+			} else {
+				ok = submit()
+			}
+			var want []string
+			if tc.code == "" {
+				want = []string{cmd, "\r"}
+			} else if tc.stage == "enter" {
+				want = []string{cmd}
+			}
+			if ok != (tc.code == "") || s.isAdopting(info.ID) != ok || !slices.Equal(keys, want) {
+				t.Fatalf("ok=%v keys=%q adopting=%v: %s", ok, keys, s.isAdopting(info.ID), w.Body)
+			}
+			if !ok && tc.code != "canceled" && (w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"`+tc.code+`"`)) {
+				t.Fatalf("refusal: %d %s", w.Code, w.Body)
+			}
+		})
 	}
 }
 
@@ -282,7 +394,7 @@ func TestAdoptChecksTheResumeBeforeAnyKey(t *testing.T) {
 	}
 	// The holder named is that CLI itself (BG199-01), also when both
 	// terminals' CLIs sit under one claude (the test run inside Claude Code).
-	holder, _ := cliProcess(otherInfo, "claude")
+	holder, _ := cliProcess(otherInfo, "claude", providers.ForegroundProcesses(otherInfo.PID))
 	if code, body := r.adopt(term, nil); code != http.StatusConflict || holder == 0 || !strings.Contains(body, "进程 "+strconv.Itoa(holder)) {
 		t.Fatalf("held in another terminal (pid %d): %d %s", holder, code, body)
 	}
