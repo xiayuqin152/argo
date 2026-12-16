@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
@@ -92,13 +93,30 @@ func TestWaitClaudeModelOutputRespectsContextCancel(t *testing.T) {
 	}
 }
 
+func TestWaitClaudeModelOutputCancelDuringPollSkipsConfirmation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/agents/run-1/model", nil)
+	_, ok, cancelled := waitClaudeModelOutput(req, func() (string, bool) {
+		cancel()
+		return "", false
+	}, func(bool) (string, bool) {
+		t.Fatal("cancelled model request attempted confirmation")
+		return "", false
+	})
+	if !cancelled || ok {
+		t.Fatalf("waitClaudeModelOutput returned ok=%v cancelled=%v", ok, cancelled)
+	}
+}
+
 func TestConfirmClaudeModelSwitchGuardsScreenAndSendsSingleEnter(t *testing.T) {
 	oldScreen := modelSwitchScreen
 	t.Cleanup(func() { modelSwitchScreen = oldScreen })
 
 	// 1. PreModelSwitch hook screen fails fast without touching PTY.
 	s := &Server{PTY: &ptyd.Client{}}
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	m := &model.Manifest{ID: "run-1"}
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{
 			"Switch model?",
 			"A PreModelSwitch hook asked you to confirm",
@@ -106,29 +124,29 @@ func TestConfirmClaudeModelSwitchGuardsScreenAndSendsSingleEnter(t *testing.T) {
 			"  2. No, go back",
 		}}, nil
 	}
-	msg, confirmed := s.confirmClaudeModelSwitch("term-1", "run-1", nil, true)
+	msg, confirmed := s.confirmClaudeModelSwitch(t.Context(), "term-1", m, nil, true)
 	if confirmed || !strings.Contains(msg, "PreModelSwitch") {
 		t.Fatalf("hook screen = (%q, %v), want hook notice and confirmed=false", msg, confirmed)
 	}
 
 	// 2. Usage credits consent fails fast without touching PTY.
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{
 			"Opus now runs on usage credits. Switch models?",
 			"❯ 1. Continue with usage credits",
 			"  2. Stay on Sonnet",
 		}}, nil
 	}
-	msg, confirmed = s.confirmClaudeModelSwitch("term-1", "run-1", nil, true)
+	msg, confirmed = s.confirmClaudeModelSwitch(t.Context(), "term-1", m, nil, true)
 	if confirmed || !strings.Contains(msg, "计费") {
 		t.Fatalf("credits screen = (%q, %v), want billing notice and confirmed=false", msg, confirmed)
 	}
 
 	// 3. Normal idle screen returns empty/false.
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"❯ "}}, nil
 	}
-	msg, confirmed = s.confirmClaudeModelSwitch("term-1", "run-1", nil, true)
+	msg, confirmed = s.confirmClaudeModelSwitch(t.Context(), "term-1", m, nil, true)
 	if msg != "" || confirmed {
 		t.Fatalf("idle screen = (%q, %v), want empty/false", msg, confirmed)
 	}
@@ -171,7 +189,7 @@ done
 `
 	writeExec(t, filepath.Join(bin, "fakecc"), fakeCC)
 
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		if _, err := os.Stat(dialogFlag); err == nil {
 			return ptyd.Screen{Lines: []string{
 				"Switch model?",
@@ -293,7 +311,7 @@ func TestConfirmClaudeModelSwitchChecksManagedTargetIdentity(t *testing.T) {
 	staleTarget := managedOrigin(m)
 	staleTarget.Session = "stale-session-id"
 
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{
 			"Switch model?",
 			"This conversation is cached for the current model. Switching to claude-sonnet-4-6 means the full history gets re-read.",
@@ -302,7 +320,7 @@ func TestConfirmClaudeModelSwitchChecksManagedTargetIdentity(t *testing.T) {
 		}}, nil
 	}
 
-	msg, confirmed := e.s.confirmClaudeModelSwitch(info.ID, run, &staleTarget, true)
+	msg, confirmed := e.s.confirmClaudeModelSwitch(t.Context(), info.ID, &m, &staleTarget, true)
 	if msg != "" || confirmed {
 		t.Fatalf("stale managed target confirmed = (%q, %v), want (\"\", false)", msg, confirmed)
 	}
@@ -312,7 +330,7 @@ func TestConfirmClaudeModelSwitchChecksManagedTargetIdentity(t *testing.T) {
 
 	// allowConfirm=false on cache dialog must not write Enter either.
 	validTarget := managedOrigin(m)
-	msg, confirmed = e.s.confirmClaudeModelSwitch(info.ID, run, &validTarget, false)
+	msg, confirmed = e.s.confirmClaudeModelSwitch(t.Context(), info.ID, &m, &validTarget, false)
 	if msg != "" || confirmed {
 		t.Fatalf("allowConfirm=false confirmed = (%q, %v), want (\"\", false)", msg, confirmed)
 	}
@@ -359,7 +377,7 @@ done
 	idle := idleScreen
 	currentScreen.Store(&idle)
 	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
 
 	root, _ := e.repos()
 	ws := e.workspace(root)
@@ -487,7 +505,7 @@ done
 	idle := idleScreen
 	currentScreen.Store(&idle)
 	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
 
 	root, _ := e.repos()
 	ws := e.workspace(root)

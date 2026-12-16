@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -702,7 +703,11 @@ func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (te
 
 // verifyChatTarget runs under the existing submit lock before each PTY write.
 func (s *Server) verifyChatTarget(id string, expected terminalAgentIdentity) error {
-	info, err := s.PTY.Get(id)
+	return s.verifyChatTargetContext(context.Background(), id, expected)
+}
+
+func (s *Server) verifyChatTargetContext(ctx context.Context, id string, expected terminalAgentIdentity) error {
+	info, err := s.PTY.GetContext(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -710,7 +715,7 @@ func (s *Server) verifyChatTarget(id string, expected terminalAgentIdentity) err
 		return errWakeClosed
 	}
 	if a := agentOf(info); a != nil {
-		m, err := s.agents.manifest(a.Run)
+		m, err := s.agents.manifestContext(ctx, a.Run)
 		if err != nil {
 			return err
 		}
@@ -737,6 +742,10 @@ func chatTargetRefusal(stage error, err error) refusal {
 // input. It never clears a draft or guesses that displayed text is disposable.
 // A real user draft stays untouched and returns the same explicit refusal.
 func (s *Server) waitChatDraft(id string, expected terminalAgentIdentity) error {
+	return s.waitChatDraftContext(context.Background(), id, expected)
+}
+
+func (s *Server) waitChatDraftContext(ctx context.Context, id string, expected terminalAgentIdentity) error {
 	deadline := time.Now().Add(time.Second)
 	repainted := false
 	eval := func(screen ptyd.Screen) (dialog, hasDraft bool) {
@@ -750,17 +759,17 @@ func (s *Server) waitChatDraft(id string, expected terminalAgentIdentity) error 
 		return false, draft
 	}
 	for {
-		if err := s.verifyChatTarget(id, expected); err != nil {
+		if err := s.verifyChatTargetContext(ctx, id, expected); err != nil {
 			return chatTargetRefusal(errAgentWaiting, err)
 		}
-		screen, err := resumeScreen(s, id)
+		screen, err := s.screenContext(ctx, id)
 		if err != nil {
 			return guardRefusal(errAgentWaiting, "读不到终端画面（"+err.Error()+"）")
 		}
 		dialog, hasDraft := eval(screen)
 		if !repainted && ((dialog && screenNeedsRepaint(expected.Engine, screen)) || (hasDraft && (screenNeedsRepaint(expected.Engine, screen) || screen.CursorHidden))) {
 			repainted = true
-			if fresh, ok := s.repaintAndRescreen(id, screen); ok {
+			if fresh, ok := s.repaintAndRescreenContext(ctx, id, screen); ok {
 				dialog, hasDraft = eval(fresh)
 			}
 		}
@@ -773,7 +782,10 @@ func (s *Server) waitChatDraft(id string, expected terminalAgentIdentity) error 
 		if !time.Now().Before(deadline) {
 			return guardRefusal(errAgentWaiting, "终端输入框里有你还没发出的内容，请先发出或清空")
 		}
-		if !s.sleep(25 * time.Millisecond) {
+		if err := s.sleepContext(ctx, 25*time.Millisecond); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return guardRefusal(errAgentWaiting, "Argo 正在退出，消息未发送")
 		}
 	}
@@ -795,7 +807,12 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	defer s.lockSubmit(id)()
+	ctx := r.Context()
+	unlock, err := s.lockSubmitContext(ctx, id)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	writeTargetConflict := func(err error) {
 		if errors.Is(err, errWakeClosed) {
 			writeError(w, http.StatusConflict, withCode(markNotSent(err), "terminal_exited"))
@@ -807,11 +824,11 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusConflict, err)
 	}
-	if err := s.verifyChatTarget(id, body.Target); err != nil {
+	if err := s.verifyChatTargetContext(ctx, id, body.Target); err != nil {
 		writeTargetConflict(err)
 		return
 	}
-	screen, err := resumeScreen(s, id)
+	screen, err := s.screenContext(ctx, id)
 	if err != nil {
 		fail(w, err)
 		return
@@ -821,11 +838,14 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Reading a screen can race a process exit or /resume too.
-	if err := s.verifyChatTarget(id, body.Target); err != nil {
+	if err := s.verifyChatTargetContext(ctx, id, body.Target); err != nil {
 		writeTargetConflict(err)
 		return
 	}
-	if err := interruptInput(s, ptyd.Info{ID: id}, []byte(interruptKey(body.Target.Engine))); err != nil {
+	if ctx.Err() != nil {
+		return
+	}
+	if err := interruptInput(s, ctx, ptyd.Info{ID: id}, []byte(interruptKey(body.Target.Engine))); err != nil {
 		fail(w, err)
 		return
 	}
@@ -834,7 +854,7 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 	stopped := false
 	deadline := time.Now().Add(interruptWait)
 	for {
-		fresh, err := resumeScreen(s, id)
+		fresh, err := s.screen(id)
 		if err != nil {
 			break // the key was already sent; its acknowledgement is unknown
 		}
@@ -913,14 +933,19 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	defer s.lockSubmit(id)()
-	info, err := s.PTY.Get(id)
+	ctx := r.Context()
+	unlock, err := s.lockSubmitContext(ctx, id)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	info, err := s.PTY.GetContext(ctx, id)
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	if body.Target != nil {
-		if err := s.verifyChatTarget(id, *body.Target); err != nil {
+		if err := s.verifyChatTargetContext(ctx, id, *body.Target); err != nil {
 			writeError(w, http.StatusConflict, err)
 			return
 		}
@@ -937,7 +962,7 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 	} else if info.PID > 0 {
 		engine, _ = providers.UnmanagedProcessEngine(providers.ForegroundProcesses(info.PID))
 	}
-	screen, err := resumeScreen(s, id)
+	screen, err := s.screenContext(ctx, id)
 	if err != nil {
 		fail(w, err)
 		return
@@ -947,26 +972,22 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Target != nil {
-		if err := s.verifyChatTarget(id, *body.Target); err != nil {
+		if err := s.verifyChatTargetContext(ctx, id, *body.Target); err != nil {
 			writeError(w, http.StatusConflict, err)
 			return
 		}
 	}
-	if agentOf(info) != nil {
-		if err := s.writeAgentInput(info, []byte("\x1b"), true); err != nil {
-			var held errHeld
-			if errors.As(err, &held) {
-				writeError(w, http.StatusConflict, err)
-				return
-			}
-			fail(w, err)
+	if ctx.Err() != nil {
+		return
+	}
+	if err := interruptInput(s, ctx, info, []byte("\x1b")); err != nil {
+		var held errHeld
+		if errors.As(err, &held) {
+			writeError(w, http.StatusConflict, err)
 			return
 		}
-	} else {
-		if err := s.PTY.InputOrigin(id, []byte("\x1b"), true); err != nil {
-			fail(w, err)
-			return
-		}
+		fail(w, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sent": true})
 }

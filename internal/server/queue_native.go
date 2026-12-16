@@ -126,45 +126,31 @@ func (q *runQueue) nativeUnknownHold() string {
 	return ""
 }
 
-// native wraps nativeDeliver for callers that do not track the changed flag
-// directly (such as agent_resume.go, which notifies after releasing q.mu).
-func (h *queueHub) native(run string, q *runQueue, t target, it queueItem) (bool, error) {
-	handled, _, err := h.nativeDeliver(run, q, t, it)
-	return handled, err
-}
-
 // nativeDeliver is shared by idle, working, explicit send and flush. q is locked.
 // handled means the item is retained as accepted/unknown, not delivered chat.
 // changed reports that callers must invoke h.changed after unlocking q.mu.
 func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem) (bool, bool, error) {
-	return h.nativeDeliverMode(run, q, t, it, false)
-}
-
-// nativeAsyncChatDeliver is the narrow exception for Server.Deliver after it
-// has verified a user's ordinary Chat UI auto-send. All other callers retain
-// nativeHold's waiting-question refusal, including queued automatic sources.
-func (h *queueHub) nativeAsyncChatDeliver(run string, q *runQueue, t target, it queueItem) (bool, bool, error) {
-	return h.nativeDeliverMode(run, q, t, it, true)
+	return h.nativeDeliverMode(context.Background(), run, q, t, it, false)
 }
 
 // deliverAsyncChat gives the CLI sole ownership of delivery timing for this
 // scoped Chat exception. It never steers or writes the PTY: unsupported native
 // queueing leaves the item in Argo's queue under the original waiting holds.
 // q is locked. nativeChanged tells Deliver to publish a retained handoff.
-func (h *queueHub) deliverAsyncChat(run string, q *runQueue, t target, it queueItem) (res DeliverResult, nativeChanged bool, err error) {
-	handled, changed, err := h.nativeAsyncChatDeliver(run, q, t, it)
+func (h *queueHub) deliverAsyncChat(ctx context.Context, run string, q *runQueue, t target, it queueItem) (res DeliverResult, nativeChanged bool, err error) {
+	handled, changed, err := h.nativeDeliverMode(ctx, run, q, t, it, true)
 	if err != nil {
 		return DeliverResult{}, changed, err
 	}
 	if handled {
 		item := cloneQueueItem(q.doc.Items[indexOf(q.doc.Items, it.ID)])
-		return DeliverResult{Item: &item, Queue: h.view(run, q, t)}, true, nil
+		return DeliverResult{Item: &item, Queue: h.viewContext(ctx, run, q, t)}, true, nil
 	}
-	res, err = h.enqueue(run, q, t, it, "")
+	res, err = h.enqueue(ctx, run, q, t, it, "")
 	return res, changed, err
 }
 
-func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queueItem, asyncChat bool) (bool, bool, error) {
+func (h *queueHub) nativeDeliverMode(ctx context.Context, run string, q *runQueue, t target, it queueItem, asyncChat bool) (bool, bool, error) {
 	if it.Native != nil {
 		return true, false, markNotSent(errHeld{nativeReadOnly})
 	}
@@ -185,7 +171,11 @@ func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queue
 	if err := q.queueAttemptRoomFor(key); err != nil {
 		return false, false, err
 	}
-	defer h.s.lockSubmit(t.info.ID)()
+	unlock, err := h.s.lockSubmitContext(ctx, t.info.ID)
+	if err != nil {
+		return false, false, markNotSent(err)
+	}
+	defer unlock()
 	if err := h.checkIdentity(q, t, it); err != nil {
 		return false, false, markNotSent(err)
 	}
@@ -249,21 +239,33 @@ func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queue
 
 	// Keep manifest replacement ordered with the native request. The PTY
 	// submit lock only covers the terminal that was selected earlier.
-	unlockLaunch := h.s.agents.lockRun(run)
-	current, launchErr := store.Manifest(run)
 	var submittedAt time.Time
 	var input *queueInput
 	var handled bool
 	var callErr error
-	if launchErr == nil && current.LaunchID != m.LaunchID {
-		launchErr = errQueueLaunchChanged
-	}
-	if launchErr == nil {
+	launchErr := func() error {
+		unlockLaunch, err := h.s.agents.lockRunContext(ctx, run)
+		if err != nil {
+			return err
+		}
+		defer unlockLaunch()
+		current, err := store.Manifest(run)
+		if err != nil {
+			return err
+		}
+		if current.LaunchID != m.LaunchID {
+			return errQueueLaunchChanged
+		}
 		input = q.submissionInput(m, it)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Once started, the native call owns the outcome even after
+		// the HTTP request has gone away.
 		submittedAt = time.Now()
 		handled, callErr = h.s.Native.DeliverNative(context.Background(), NativeMessage{Run: run, Text: it.Text, Submit: true, Target: prepared.Target, Home: prepared.Native.home})
-	}
-	unlockLaunch()
+		return nil
+	}()
 	if launchErr != nil || !handled && callErr == nil || errors.Is(callErr, errWakeOrigin) {
 		// Unsupported or definitely unstarted: persist removal of the marker
 		// before the old PTY path can receive any input.
@@ -479,12 +481,11 @@ func (h *queueHub) cardSummaryContextChecked(ctx context.Context, run string, ma
 	}
 	h.mu.Unlock()
 	if active != nil {
-		defer h.release(run, active)
-		active.mu.Lock()
-		defer active.mu.Unlock()
-		if err := ctx.Err(); err != nil {
+		defer h.releaseContext(ctx, run, active)
+		if err := active.mu.LockContext(ctx); err != nil {
 			return 0, 0, 0, nil, err
 		}
+		defer active.mu.Unlock()
 		if !active.loaded {
 			if err := active.load(run); err != nil {
 				return 0, 0, 0, nil, err
@@ -541,12 +542,11 @@ func (h *queueHub) cardSummaryContextChecked(ctx context.Context, run string, ma
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
-	defer h.release(run, q)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	defer h.releaseContext(ctx, run, q)
+	if err := q.mu.LockContext(ctx); err != nil {
 		return 0, 0, 0, nil, err
 	}
+	defer q.mu.Unlock()
 	pending, history, unknown, sched, err = summarizeRunQueueLocked(q)
 	if err == nil && dirErr == nil && q.laterErr == "" && !q.laterDirty && q.doc.SubmittedAt.IsZero() && !q.starting {
 		postDir := statAnyStamp(dir)

@@ -192,6 +192,26 @@ type AgentInfo struct {
 	Reset       bool
 }
 
+// AgentQuestion keeps a member's question and its own evidence time together.
+type AgentQuestion struct {
+	ID      string
+	At      time.Time
+	Text    string
+	Browser bool
+	Async   bool
+}
+
+// AgentStateEvidence carries the questions, completion or failure from the view that
+// published the state event. The run may have moved on by delivery time.
+type AgentStateEvidence struct {
+	Questions    []AgentQuestion // read-only, shared by hub subscribers
+	NativeAt     time.Time       // completion or failure before display debounce
+	Reply        string
+	Error        string
+	Text         string
+	SuppressDone bool // the observed turn was interrupted or the card was reset
+}
+
 // Message is one notification before it is rendered for a target.
 type Message struct {
 	// ID is the logical event identity (deterministic from the event and

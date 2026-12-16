@@ -422,7 +422,7 @@ func (h *debateHub) deliverTerminal(side debate.Side, o debate.Out) (bool, strin
 	}
 	// The user's own words in the input box are never sent together with a
 	// message (CMP-Q): hold until they are sent or cleared.
-	if screen, err := resumeScreen(s, snap.Info.ID); err == nil && providers.ComposerDraft(snap.Engine, screen.Lines, screen.CursorX, screen.CursorY) {
+	if screen, err := s.screen(snap.Info.ID); err == nil && providers.ComposerDraft(snap.Engine, screen.Lines, screen.CursorX, screen.CursorY) {
 		return false, who + "的输入框里有你还没发出的内容；发出或清空后再送达", nil
 	}
 	data, user := string(bracketedPaste(o.Text)), false

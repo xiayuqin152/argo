@@ -155,19 +155,19 @@ func TestPermissionWorkingReplayKeepsNotificationAndBlocksWrite(t *testing.T) {
 	}
 	writes := 0
 	write := func() error { writes++; return nil }
-	if err := s.writeUnlessWaiting(m.ID, info.ID, input, errAgentWaiting, write); !errors.Is(err, errAgentWaiting) || writes != 0 {
+	if err := s.writeUnlessWaiting(t.Context(), m.ID, info.ID, input, errAgentWaiting, write); !errors.Is(err, errAgentWaiting) || writes != 0 {
 		t.Fatalf("replay allowed a write: err=%v writes=%d", err, writes)
 	}
 	showScreen(t, permissionScreen)
-	if err := s.writeUnlessWaiting(m.ID, info.ID, time.Now(), errAgentWaiting, write); !errors.Is(err, errAgentWaiting) || writes != 0 {
+	if err := s.writeUnlessWaiting(t.Context(), m.ID, info.ID, time.Now(), errAgentWaiting, write); !errors.Is(err, errAgentWaiting) || writes != 0 {
 		t.Fatalf("key on an open dialog allowed a write: err=%v writes=%d", err, writes)
 	}
 	stubScreen(t, ptyd.Screen{}, ptyd.ErrNoAnswer)
-	if err := s.writeUnlessWaiting(m.ID, info.ID, time.Now(), errAgentWaiting, write); !errors.Is(err, errAgentWaiting) || writes != 0 {
+	if err := s.writeUnlessWaiting(t.Context(), m.ID, info.ID, time.Now(), errAgentWaiting, write); !errors.Is(err, errAgentWaiting) || writes != 0 {
 		t.Fatalf("unreadable dialog allowed a write: err=%v writes=%d", err, writes)
 	}
 	showScreen(t, promptScreen)
-	if err := s.writeUnlessWaiting(m.ID, info.ID, time.Now(), errAgentWaiting, write); err != nil || writes != 1 {
+	if err := s.writeUnlessWaiting(t.Context(), m.ID, info.ID, time.Now(), errAgentWaiting, write); err != nil || writes != 1 {
 		t.Fatalf("fresh input did not release the write: err=%v writes=%d", err, writes)
 	}
 }

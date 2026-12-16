@@ -405,7 +405,7 @@ func TestInterruptSerializesWithLockSubmit(t *testing.T) {
 		done := make(chan interruptResult, 1)
 		errCh := make(chan error, 1)
 		go func() {
-			res, err := e.s.interruptAgent(run)
+			res, err := e.s.interruptAgent(t.Context(), run)
 			if err != nil {
 				errCh <- err
 				return

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -275,7 +276,7 @@ func TestNativeImagesManagedClaudeAtomicDeliveryQueueSteerInterruptAndResume(t *
 	imgInt := "/tmp/interrupt.png"
 	oldInterrupt := interruptInput
 	t.Cleanup(func() { interruptInput = oldInterrupt })
-	interruptInput = func(s *Server, info ptyd.Info, data []byte) error {
+	interruptInput = func(s *Server, _ context.Context, info ptyd.Info, data []byte) error {
 		notificationHook(t, m, "Stop", nil)
 		return nil
 	}

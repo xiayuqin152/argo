@@ -551,7 +551,7 @@ func TestPastedQueueWaitsForEditedPromptToLeaveComposer(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.mu.Lock()
-	lockedSent, _ := q.pastedSentLocked(target)
+	lockedSent, _ := q.pastedSentLocked(t.Context(), target)
 	q.mu.Unlock()
 	if lockedSent {
 		t.Fatal("the Enter-only path also saw an unrelated confirmation")

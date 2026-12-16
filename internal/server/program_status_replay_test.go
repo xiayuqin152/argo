@@ -149,6 +149,8 @@ type fakeSignalPTYD struct {
 	live      chan fakeStreamFrame
 	conns     map[net.Conn]bool
 	mu        sync.Mutex
+	stall     string
+	blocked   chan struct{}
 	closed    bool
 	wg        sync.WaitGroup
 }
@@ -184,6 +186,14 @@ func newFakeSignalPTYD(t *testing.T, attachInfo, currentInfo ptyd.Info, replay [
 		f.wg.Wait()
 	})
 	return f
+}
+
+// Withhold one reply, then keep reading until the client closes the connection.
+func (f *fakeSignalPTYD) stallNext(op string) <-chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stall, f.blocked = op, make(chan struct{})
+	return f.blocked
 }
 
 func (f *fakeSignalPTYD) serve() {
@@ -225,7 +235,23 @@ func (f *fakeSignalPTYD) handle(conn net.Conn) {
 		if json.Unmarshal(b, &req) != nil {
 			return
 		}
+		f.mu.Lock()
+		if f.stall == req.Op {
+			f.stall = ""
+			close(f.blocked)
+			f.mu.Unlock()
+			continue
+		}
+		f.mu.Unlock()
 		switch req.Op {
+		case "list":
+			if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Terminals: []ptyd.Info{f.currentInfo}}) != nil {
+				return
+			}
+		case "screen":
+			if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Screen: &ptyd.Screen{Lines: []string{"fresh"}}}) != nil {
+				return
+			}
 		case "attach":
 			if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Terminal: &f.attachInfo}) != nil {
 				return

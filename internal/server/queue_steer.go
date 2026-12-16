@@ -16,6 +16,7 @@ package server
 // paste and take the Enter as an approval (BG29-01).
 
 import (
+	"context"
 	"errors"
 	"log"
 	"os"
@@ -106,14 +107,17 @@ func steerHold(run string, q *runQueue, t target, now time.Time) string {
 // of any transient post-Enter echo, or falls back to an Argo queue hold if a
 // permission dialog, TUI dialog, or user draft stays present past
 // steerDraftWait. Returns "" immediately on the fast path when clear.
-func (h *queueHub) waitSteerDraft(t target) string {
+func (h *queueHub) waitSteerDraft(ctx context.Context, t target) string {
 	if (t.engine != "claude" && t.engine != "codex") || t.info.ID == "" {
 		return ""
 	}
 	deadline := time.Now().Add(steerDraftWait)
 	for {
-		unlock := h.s.lockSubmit(t.info.ID)
-		screen, err := resumeScreen(h.s, t.info.ID)
+		unlock, err := h.s.lockSubmitContext(ctx, t.info.ID)
+		if err != nil {
+			return err.Error()
+		}
+		screen, err := h.s.screenContext(ctx, t.info.ID)
 		unlock()
 		if err != nil {
 			return ""
@@ -130,8 +134,8 @@ func (h *queueHub) waitSteerDraft(t target) string {
 		if !time.Now().Before(deadline) {
 			return "终端输入框里有你还没发出的内容；发出或清空后再自动送达"
 		}
-		if !h.s.sleep(25 * time.Millisecond) {
-			return "Argo 正在退出"
+		if err := h.s.sleepContext(ctx, 25*time.Millisecond); err != nil {
+			return err.Error()
 		}
 	}
 }
@@ -149,52 +153,12 @@ func steerTranscript(m model.Manifest, clear *codexClear) string {
 	return b.Transcript
 }
 
-// steer writes it into t's working CLI and remembers where its transcript
-// ends, so a later look can tell when the model got the text; q is locked.
-func (h *queueHub) steer(run string, q *runQueue, t target, it queueItem) (DeliverResult, error) {
-	m, err := store.Manifest(run)
-	if err != nil {
-		return DeliverResult{}, markNotSent(errNoAgent)
-	}
-	path := steerTranscript(m, q.doc.CodexClear)
-	var offset int64
-	if st, err := os.Stat(path); err == nil {
-		offset = st.Size()
-	}
-	if err := h.writePTY(q, t, it, it.attempt != nil || indexOf(q.doc.Items, it.ID) >= 0, true); err != nil {
-		if err == errPasted {
-			return DeliverResult{Pasted: true, Item: q.pastedHead(), Note: errPasted.msg, Queue: h.view(run, q, t)}, nil
-		}
-		if errors.Is(err, errDialog) {
-			// The dialog came up meanwhile: no Enter went out, the message waits.
-			return h.enqueue(run, q, t, it, "没有插话：终端里有权限框还没回答，已排队")
-		}
-		var notAt errNotAtPrompt
-		if errors.As(err, &notAt) { // another dialog on screen (D69): nothing written
-			return h.enqueue(run, q, t, it, "没有插话："+notAt.msg+"，已排队")
-		}
-		var noEnter errNoEnter
-		if errors.As(err, &noEnter) { // pasted, then a dialog: no Enter, not sent again
-			q.doc.Notice = noEnter.msg
-			if err := q.completePTY(run, it, false, noEnter.msg); err != nil {
-				return DeliverResult{}, markMaybeSent(err)
-			}
-			heldErr := error(errHeld{noEnter.msg})
-			if noEnter.dialog {
-				heldErr = withCode(heldErr, "dialog_enter")
-			}
-			return DeliverResult{}, markMaybeSent(heldErr)
-		}
-		return DeliverResult{}, err
-	}
-	q.doc.Steers = append(q.doc.Steers, steerMark{ID: it.ID, Text: it.Text, At: time.Now().UTC(), Engine: m.Profile.Engine, Path: path, Offset: offset})
+// Record the transcript boundary only after the complete steer was written.
+func (q *runQueue) recordSteer(it queueItem, engine, path string, offset int64) {
+	q.doc.Steers = append(q.doc.Steers, steerMark{ID: it.ID, Text: it.Text, At: time.Now().UTC(), Engine: engine, Path: path, Offset: offset})
 	if n := len(q.doc.Steers); n > steerKeep {
 		q.doc.Steers = q.doc.Steers[n-steerKeep:]
 	}
-	if err := q.completePTYWithOffset(run, it, true, "", offset, path != ""); err != nil {
-		return DeliverResult{}, err
-	}
-	return DeliverResult{Delivered: true, Steered: true, Item: &it, Queue: h.view(run, q, t)}, nil
 }
 
 // steerPending reports a mark still looked for; q is locked.

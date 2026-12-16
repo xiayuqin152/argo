@@ -158,18 +158,16 @@ func (s *Server) replayQueueAttempt(w http.ResponseWriter, r *http.Request) bool
 	if req == nil || req.Metadata == nil {
 		return false
 	}
-	run := r.PathValue("run")
-	q, t, _, err := s.queueOf(run)
-	if err != nil {
-		queueFail(w, markNotSent(err))
+	ctx, run := r.Context(), r.PathValue("run")
+	q, t, _ := s.lockRequestQueue(w, r)
+	if q == nil {
 		return true
 	}
-	defer s.queue.release(run, q)
-	q.mu.Lock()
+	defer s.queue.releaseContext(ctx, run, q)
 	row, found, err := q.lookupQueueAttempt(req.Metadata, req.LegacyID, time.Now())
 	var res DeliverResult
 	if found && err == nil {
-		res = row.attemptResultMeta(s.queue.view(run, q, t), req.Metadata)
+		res = row.attemptResultMeta(s.queue.viewContext(ctx, run, q, t), req.Metadata)
 	}
 	q.mu.Unlock()
 	if err != nil {

@@ -146,6 +146,8 @@ type askView struct {
 	Count int             `json:"count,omitempty"`
 	items []model.AskItem // every question when there are several
 	async bool            // the native Ask.Async, after the turn too (/reply refuses it)
+	// state.Of excludes runners outside the lead's CLI from its waiting state.
+	ownsRunner bool
 	// Preview: options with previews (no free-text row); Questions: how
 	// many questions the request asks. FT76-03 reads both.
 	Preview   bool `json:"preview,omitempty"`
@@ -1273,6 +1275,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 			continue
 		}
 		ask := askView{QuestionID: questionIdentity(m, a), Run: m.ID, Name: memberName(a), Kind: a.Ask.Kind, Text: model.Clean(a.Ask.Text), Options: a.Ask.Options, OptionNotes: a.Ask.OptionNotes, Multi: a.Ask.Multi, Risk: a.Ask.Risk, Plan: a.Ask.Plan, Preview: a.Ask.Preview, Questions: a.Ask.Questions, At: a.Ask.At, items: a.Ask.Items, async: a.Ask.Async, Async: a.Ask.Async && a.Status == model.Active}
+		ask.ownsRunner = a.OwnsRunner()
 		if a.ParentID != "" {
 			ask.Agent = a.ID
 		}

@@ -1356,15 +1356,15 @@ func TestOneCorruptTaskDoesNotStopNotifications(t *testing.T) {
 	}
 }
 
-// fakeAgentSource stands in for server.OnAgentState: it keeps the handler the
+// fakeAgentSource stands in for server.OnAgentNotification: it keeps the handler the
 // Service subscribes with, so a test can deliver the hub's snapshot.
 type fakeAgentSource struct {
 	mu      sync.Mutex
-	handler func(ws, run, state string, at time.Time)
+	handler func(ws, run, state string, at time.Time, evidence AgentStateEvidence)
 	subs    int
 }
 
-func (f *fakeAgentSource) OnAgentState(fn func(ws, run, state string, at time.Time)) func() {
+func (f *fakeAgentSource) OnAgentNotification(fn func(ws, run, state string, at time.Time, evidence AgentStateEvidence)) func() {
 	f.mu.Lock()
 	f.handler = fn
 	f.subs++
@@ -1376,7 +1376,7 @@ func (f *fakeAgentSource) deliver(ws, run, state string, at time.Time) {
 	f.mu.Lock()
 	fn := f.handler
 	f.mu.Unlock()
-	fn(ws, run, state, at)
+	fn(ws, run, state, at, AgentStateEvidence{})
 }
 
 // The Agent stream is only subscribed once a target exists. A daemon that ran

@@ -486,17 +486,67 @@ func (s *Server) goBG(fn func()) bool {
 	return true
 }
 
+// contextMutex is a zero-value mutex for run, queue and terminal operations.
+// A canceled waiter leaves without interrupting the current writer.
+type contextMutex struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (m *contextMutex) gate() chan struct{} {
+	m.once.Do(func() { m.held = make(chan struct{}, 1) })
+	return m.held
+}
+
+func (m *contextMutex) Lock()   { m.gate() <- struct{}{} }
+func (m *contextMutex) Unlock() { <-m.held }
+
+func (m *contextMutex) TryLock() bool {
+	select {
+	case m.gate() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *contextMutex) LockContext(ctx context.Context) error {
+	select {
+	case m.gate() <- struct{}{}:
+		// Cancellation and the previous writer's release can race.
+		if err := ctx.Err(); err != nil {
+			m.Unlock()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // sleep waits d, or less when the Server closes; it reports whether the full
 // time passed.
 func (s *Server) sleep(d time.Duration) bool {
+	return s.sleepContext(context.Background(), d) == nil
+}
+
+// sleepContext also ends the delay when the originating request goes away.
+func (s *Server) sleepContext(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-t.C:
-		return true
+	case <-ctx.Done():
 	case <-s.ctx.Done():
-		return false
 	}
+	// A cancellation and the timer may both be ready.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.ctx.Err() != nil {
+		return errors.New("Argo 正在退出")
+	}
+	return nil
 }
 
 // New returns a server. extras add their routes to the same mux, behind the
@@ -972,7 +1022,9 @@ func isNotSent(err error) bool {
 		return false
 	}
 	var notSent errNotSent
-	return errors.As(err, &notSent)
+	// A failed handshake for a later part only rules out that part.
+	var pasted postPasteErr
+	return errors.As(err, &notSent) && !errors.As(err, &pasted)
 }
 
 // writeError is the one error body of the server package: {error, detail,

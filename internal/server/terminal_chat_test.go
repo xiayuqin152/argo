@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -98,7 +99,7 @@ func TestTerminalChatManualInterrupt(t *testing.T) {
 	originalScreen, originalInput := resumeScreen, interruptInput
 	defer func() { resumeScreen, interruptInput = originalScreen, originalInput }()
 	var writes int
-	interruptInput = func(s *Server, info ptyd.Info, data []byte) error {
+	interruptInput = func(s *Server, _ context.Context, info ptyd.Info, data []byte) error {
 		if info.ID != term.ID || string(data) != "\x1b" {
 			t.Errorf("wrong interrupt: %s %q", info.ID, data)
 		}

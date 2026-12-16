@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -43,7 +44,7 @@ func TestCodexForkAcrossClearEnter(t *testing.T) {
 			// The cached target predates the conversation in the composer.
 			rebindQueueScope(t, s, m, "before-enter")
 			var writes []string
-			queueWriteAgentInput = func(_ *Server, _ ptyd.Info, data []byte, _ bool) error {
+			queueWriteAgentInput = func(_ *Server, _ context.Context, _ ptyd.Info, data []byte, _ bool) error {
 				writes = append(writes, string(data))
 				if string(data) == "\r" {
 					var doc queueDoc

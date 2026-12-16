@@ -3,6 +3,7 @@ package server
 // Hand-started CLIs have no run directory. Their bounded error-retry state
 // lives with the deferred input receipt, bound to the original native session.
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -249,10 +250,10 @@ func (h *terminalWakes) observeContinueAt(info ptyd.Info, u *terminalUnmanaged, 
 // errors using pollOnly=true cached bindings and returns the per-terminal
 // unmanaged observations so agentHub.poll can reuse them on the same tick.
 func (c *continueEngine) observeLocalTerminalErrors(list []ptyd.Info) map[string]*terminalUnmanaged {
-	return c.observeLocalTerminalErrorsWith(list, nil)
+	return c.observeLocalTerminalErrorsWith(context.Background(), list, nil)
 }
 
-func (c *continueEngine) observeLocalTerminalErrorsWith(list []ptyd.Info, fg func(int) []providers.ForegroundProcess) map[string]*terminalUnmanaged {
+func (c *continueEngine) observeLocalTerminalErrorsWith(ctx context.Context, list []ptyd.Info, fg func(int) []providers.ForegroundProcess) map[string]*terminalUnmanaged {
 	st, err := c.settingsSnapshot()
 	if err != nil || !st.Errors {
 		return nil
@@ -267,7 +268,10 @@ func (c *continueEngine) observeLocalTerminalErrorsWith(list []ptyd.Info, fg fun
 		var u *terminalUnmanaged
 		var native *unmanagedNative
 		if info.Alive && info.PID > 0 && agentOf(info) == nil {
-			u, native = c.s.unmanagedReadWith(info, c.s.terminalObservations.foreground(info, fg), true)
+			u, native = c.s.unmanagedPollRead(ctx, info, c.s.terminalObservations.foreground(info, fg))
+			if ctx.Err() != nil {
+				return nil
+			}
 			if polled == nil {
 				polled = make(map[string]*terminalUnmanaged)
 			}

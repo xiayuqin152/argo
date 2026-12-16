@@ -503,6 +503,10 @@ func (h *agentHub) forkTitle(f *forkRef) {
 }
 
 func (h *agentHub) forkTitleFor(f *forkRef, selfRun string) {
+	h.forkTitleForContext(context.Background(), f, selfRun)
+}
+
+func (h *agentHub) forkTitleForContext(ctx context.Context, f *forkRef, selfRun string) {
 	if f == nil || f.Title != "" {
 		return
 	}
@@ -526,7 +530,7 @@ func (h *agentHub) forkTitleFor(f *forkRef, selfRun string) {
 		live := e != nil && !e.closed.Load()
 		h.mu.Unlock()
 		if live {
-			if e, lerr := h.load(f.Run); lerr == nil {
+			if e, lerr := h.loadContext(ctx, f.Run); lerr == nil {
 				lead := model.Agent{}
 				if len(e.snap.Agents) > 0 {
 					lead = e.snap.Agents[0]
@@ -540,6 +544,9 @@ func (h *agentHub) forkTitleFor(f *forkRef, selfRun string) {
 				if f.Title == "" {
 					f.Title = profName
 				}
+				return
+			}
+			if ctx.Err() != nil {
 				return
 			}
 		}

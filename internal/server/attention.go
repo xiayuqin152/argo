@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -166,15 +167,15 @@ func (s *Server) attentionWSLookup(wsMap map[string]workspace.Workspace, wsID, o
 // The presentation key matches the web overview. Every action must resolve
 // this key back to its terminal; managed run APIs never receive it.
 func (s *Server) manualAttention(info ptyd.Info) (attentionAgent, []attentionQuestion, bool) {
-	return s.manualAttentionWithTitles(info, nil, nil)
+	return s.manualAttentionWithTitles(context.Background(), info, nil, nil)
 }
 
 func (s *Server) manualAttentionWith(info ptyd.Info, wsMap map[string]workspace.Workspace) (attentionAgent, []attentionQuestion, bool) {
-	return s.manualAttentionWithTitles(info, wsMap, nil)
+	return s.manualAttentionWithTitles(context.Background(), info, wsMap, nil)
 }
 
-func (s *Server) manualAttentionWithTitles(info ptyd.Info, wsMap map[string]workspace.Workspace, runTitles *manualRunTitles) (attentionAgent, []attentionQuestion, bool) {
-	u, native := s.unmanagedReadWithCache(info, s.terminalObservations.foreground(info, runTitles.foregroundReader()), unmanagedReadOpts{useBindingCache: true}, runTitles)
+func (s *Server) manualAttentionWithTitles(ctx context.Context, info ptyd.Info, wsMap map[string]workspace.Workspace, runTitles *manualRunTitles) (attentionAgent, []attentionQuestion, bool) {
+	u, native := s.unmanagedReadWithCache(ctx, info, s.terminalObservations.foreground(info, runTitles.foregroundReader()), unmanagedReadOpts{useBindingCache: true}, runTitles)
 	if u == nil {
 		return attentionAgent{}, nil, false
 	}
@@ -498,7 +499,11 @@ func currentMembers(members []memberView, snap model.Snapshot, engine string, re
 // stop the Mac notification channel. A whole-snapshot read failure still
 // errors rather than reporting a false zero.
 func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
-	list, pid, err := s.PTY.ListWithPID()
+	ctx := r.Context()
+	list, pid, err := s.PTY.ListWithPIDContext(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -573,7 +578,10 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out.ObservingTerminals = true
-		a, questions, ok := s.manualAttentionWithTitles(info, wsMap, &runTitles)
+		a, questions, ok := s.manualAttentionWithTitles(ctx, info, wsMap, &runTitles)
+		if ctx.Err() != nil {
+			return
+		}
 		if !ok {
 			continue
 		}
@@ -593,17 +601,23 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if endedAgentOf(info) != nil || !info.Alive {
-			s.agents.ptyExited(run)
+			s.agents.ptyExitedContext(ctx, run)
 		}
 		terms[run] = info
 	}
 	wait := time.Now().Add(listLoadWait)
 	for run, info := range terms {
-		if !s.agents.ensureLoadedBy(run, wait) {
+		if !s.agents.ensureLoadedByContext(ctx, run, wait) {
+			if ctx.Err() != nil {
+				return
+			}
 			out.Loading++
 			continue
 		}
-		v, _, err := s.agents.teamWithInfo(run, info.ID, &info, pid, false)
+		v, _, err := s.agents.teamWithEvent(ctx, run, info.ID, &info, pid, false, nil)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			if errors.Is(err, errNoAgent) {
 				continue
@@ -686,11 +700,17 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		if _, here := allTerms[run]; here {
 			continue
 		}
-		if !s.agents.ensureLoadedBy(run, wait) {
+		if !s.agents.ensureLoadedByContext(ctx, run, wait) {
+			if ctx.Err() != nil {
+				return
+			}
 			out.Loading++
 			continue
 		}
-		a, ok, err := s.lostAttentionWith(run, ws, wsMap)
+		a, ok, err := s.lostAttentionWith(ctx, run, ws, wsMap)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			// Not knowing is not deletion (BG105-03).
 			log.Printf("attention: lost run %s: %v", run, err)
@@ -759,7 +779,9 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		}
 		return a.Run < b.Run
 	})
-	writeConditionalJSON(w, r, out)
+	if ctx.Err() == nil {
+		writeConditionalJSON(w, r, out)
+	}
 }
 
 // lostAttention is a lost run's entry while it is still lost (its wrapper
@@ -768,10 +790,10 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 // (BG105-03). It stays unseen until the user looks at it (POST …/seen,
 // which the session library sends for the lost Agents it lists, BG105-02).
 func (s *Server) lostAttention(run, wsID string) (attentionAgent, bool, error) {
-	return s.lostAttentionWith(run, wsID, nil)
+	return s.lostAttentionWith(context.Background(), run, wsID, nil)
 }
 
-func (s *Server) lostAttentionWith(run, wsID string, wsMap map[string]workspace.Workspace) (attentionAgent, bool, error) {
+func (s *Server) lostAttentionWith(ctx context.Context, run, wsID string, wsMap map[string]workspace.Workspace) (attentionAgent, bool, error) {
 	m, err := store.Manifest(run)
 	if err != nil {
 		return attentionAgent{}, false, err
@@ -787,7 +809,7 @@ func (s *Server) lostAttentionWith(run, wsID string, wsMap map[string]workspace.
 	if reason, _ := rt.End(note); reason != model.EndPTYDLost || note.Dismissed {
 		return attentionAgent{}, false, nil
 	}
-	v, err := s.agents.team(run, "")
+	v, _, err := s.agents.teamWithEvent(ctx, run, "", nil, 0, false, nil)
 	if err != nil {
 		return attentionAgent{}, false, err
 	}

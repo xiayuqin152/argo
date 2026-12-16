@@ -59,7 +59,7 @@ func queueScopeFixture(t *testing.T) (*Server, model.Manifest, map[string]ptyd.I
 	stubScreen(t, ptyd.Screen{Lines: []string{"› ", "", "  ? for shortcuts"}, CursorX: 2}, nil)
 	writes := make(chan string, 12)
 	writeInput := queueWriteAgentInput
-	queueWriteAgentInput = func(_ *Server, _ ptyd.Info, data []byte, _ bool) error {
+	queueWriteAgentInput = func(_ *Server, _ context.Context, _ ptyd.Info, data []byte, _ bool) error {
 		writes <- string(data)
 		return nil
 	}
@@ -210,7 +210,7 @@ func TestQueueClearPasteWaitsForNewRollout(t *testing.T) {
 			appendQueueTranscript(t, providers.RunTranscript(m), queuePromptRecords(draft.Text, "fresh", time.Time{}))
 			if action == "enter" {
 				q.mu.Lock()
-				sent, err := s.queue.enterPasted(q, stale, q.doc.Items[0])
+				sent, _, err := s.queue.enterPasted(context.Background(), q, stale, q.doc.Items[0])
 				q.mu.Unlock()
 				if !sent || err != nil {
 					t.Fatalf("manual send missed the new receipt: sent=%v err=%v", sent, err)
@@ -402,7 +402,7 @@ func TestQueueRebindAfterPasteKeepsOriginalBody(t *testing.T) {
 				origin := managedOrigin(m)
 				item.Target = &origin
 			}
-			queueWriteAgentInput = func(_ *Server, _ ptyd.Info, data []byte, _ bool) error {
+			queueWriteAgentInput = func(_ *Server, _ context.Context, _ ptyd.Info, data []byte, _ bool) error {
 				writes <- string(data)
 				if string(data) != "\r" {
 					return store.Write(m.ID, "binding.json", providers.Binding{SessionID: "synthetic-moved"})

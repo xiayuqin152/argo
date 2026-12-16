@@ -408,13 +408,12 @@ func (s *Server) getQueueItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	run, id := r.PathValue("run"), r.PathValue("id")
-	q, target, _, err := s.queueOf(run)
-	if err != nil {
-		queueFail(w, err)
+	ctx := r.Context()
+	q, target, _ := s.lockRequestQueue(w, r)
+	if q == nil {
 		return
 	}
-	defer s.queue.release(run, q)
-	q.mu.Lock()
+	defer s.queue.releaseContext(ctx, run, q)
 	v := queueItemView{Run: run, State: target.view.State, Ended: target.info.ID == "" || !target.info.Alive}
 	if i := indexOf(q.doc.Items, id); i >= 0 {
 		v.Item = cloneQueueItem(q.doc.Items[i])
@@ -423,6 +422,7 @@ func (s *Server) getQueueItem(w http.ResponseWriter, r *http.Request) {
 	}
 	laterErr := q.laterErr
 	q.mu.Unlock()
+	var err error
 	v.queueReadBinding, err = readQueueBinding(run)
 	if err != nil {
 		queueFail(w, err)

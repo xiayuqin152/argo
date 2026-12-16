@@ -28,7 +28,7 @@ type Client struct {
 	// this single lifecycle hook to reap per-terminal state for every caller.
 	OnRemoved func(id string)
 
-	spawnMu sync.Mutex
+	spawnMu writeLock
 	// gate: Create holds it shared, RestartIfIdle exclusively, so no
 	// terminal is created while an idle daemon is being replaced.
 	gate          sync.RWMutex
@@ -151,7 +151,9 @@ func (c *Client) dialDaemonContext(ctx context.Context) (net.Conn, Response, err
 	if c.Spawn == nil {
 		return nil, Response{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
-	c.spawnMu.Lock()
+	if err := c.spawnMu.LockContext(ctx, nil); err != nil {
+		return nil, Response{}, err
+	}
 	defer c.spawnMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, Response{}, err
@@ -211,7 +213,12 @@ func (c *Client) dialDaemonContext(ctx context.Context) (net.Conn, Response, err
 
 // Ping connects without spawning and returns the daemon's pid.
 func (c *Client) Ping() (int, error) {
-	return c.PingWithin(2*time.Second, 5*time.Second)
+	return c.PingContext(context.Background())
+}
+
+// PingContext lets a subscriber cancel the confirmation of a daemon generation.
+func (c *Client) PingContext(ctx context.Context) (int, error) {
+	return c.PingWithinContext(ctx, 2*time.Second, 5*time.Second)
 }
 
 // PingWithin is Ping with its own limits for the connect and for the hello. A
@@ -226,6 +233,9 @@ func (c *Client) PingWithin(dial, hello time.Duration) (int, error) {
 func (c *Client) PingWithinContext(ctx context.Context, dial, hello time.Duration) (int, error) {
 	conn, reply, err := c.dialWithinContext(ctx, dial, hello)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		return 0, err
 	}
 	conn.Close()
@@ -654,16 +664,18 @@ func (c *Client) Get(id string) (Info, error) {
 
 // GetContext reads metadata within the caller's lifetime, including queued IO.
 func (c *Client) GetContext(ctx context.Context, id string) (Info, error) {
-	resp, err := c.observeContext(ctx, Request{Op: "get", ID: id})
-	if err != nil {
-		return Info{}, err
-	}
-	return *resp.Terminal, nil
+	info, _, err := c.GetWithPIDContext(ctx, id)
+	return info, err
 }
 
 // GetWithPID binds a terminal observation to its daemon's handshake.
 func (c *Client) GetWithPID(id string) (Info, int, error) {
-	resp, err := c.observe(Request{Op: "get", ID: id})
+	return c.GetWithPIDContext(context.Background(), id)
+}
+
+// GetWithPIDContext binds the same observation to the caller's lifetime.
+func (c *Client) GetWithPIDContext(ctx context.Context, id string) (Info, int, error) {
+	resp, err := c.observeContext(ctx, Request{Op: "get", ID: id})
 	if err != nil {
 		return Info{}, 0, err
 	}
@@ -776,8 +788,14 @@ func (c *Client) Input(id string, data []byte) error {
 // input. false is for terminal-generated replies (DA/DSR/color) that must not
 // cancel a startup trust confirmation.
 func (c *Client) InputOrigin(id string, data []byte, user bool) error {
-	_, err := c.call(Request{Op: "input", ID: id, Data: data, User: &user})
+	_, err := c.InputOriginContext(context.Background(), id, data, user)
 	return err
+}
+
+// InputOriginContext reports whether the input exchange started. A failed
+// hello can return the same transport error as a lost input acknowledgement.
+func (c *Client) InputOriginContext(ctx context.Context, id string, data []byte, user bool) (bool, error) {
+	return c.inputContext(ctx, Request{Op: "input", ID: id, Data: data, User: &user})
 }
 
 // ErrAgentInputUnsupported is an older daemon's explicit refusal of guarded input.
@@ -786,11 +804,32 @@ var ErrAgentInputUnsupported = errors.New("终端服务版本旧，自动投递�
 // InputAgent never falls back to ordinary input: an older daemon can keep
 // terminals alive across upgrades without understanding launch guards.
 func (c *Client) InputAgent(id, run, launch string, data []byte, user bool) error {
-	_, err := c.call(Request{Op: "input-agent", ID: id, Run: run, Launch: launch, Data: data, User: &user})
-	if err != nil && strings.Contains(err.Error(), `unknown op "input-agent"`) {
-		return ErrAgentInputUnsupported
-	}
+	_, err := c.InputAgentContext(context.Background(), id, run, launch, data, user)
 	return err
+}
+
+// InputAgentContext is the launch-bound counterpart of InputOriginContext.
+func (c *Client) InputAgentContext(ctx context.Context, id, run, launch string, data []byte, user bool) (bool, error) {
+	started, err := c.inputContext(ctx, Request{Op: "input-agent", ID: id, Run: run, Launch: launch, Data: data, User: &user})
+	if started && err != nil && strings.Contains(err.Error(), `unknown op "input-agent"`) {
+		return true, ErrAgentInputUnsupported
+	}
+	return started, err
+}
+
+func (c *Client) inputContext(ctx context.Context, req Request) (started bool, err error) {
+	conn, hello, err := c.dialDaemonContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// After the first possible input byte, collect the actual receipt under
+	// the normal exchange deadline even if the HTTP client has gone away.
+	_, err = exchange(context.Background(), conn, hello.PID, req)
+	return true, err
 }
 
 // Resize changes a terminal's size.
@@ -802,7 +841,12 @@ func (c *Client) Resize(id string, cols, rows int) error {
 // Repaint asks ptyd to send a non-destructive same-size SIGWINCH to the
 // terminal's foreground process group so full-screen TUIs repaint.
 func (c *Client) Repaint(id string) error {
-	_, err := c.call(Request{Op: "repaint", ID: id})
+	return c.RepaintContext(context.Background(), id)
+}
+
+// RepaintContext stops waiting for the reply if the screen reader leaves.
+func (c *Client) RepaintContext(ctx context.Context, id string) error {
+	_, err := c.callContext(ctx, Request{Op: "repaint", ID: id})
 	return err
 }
 

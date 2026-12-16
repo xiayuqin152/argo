@@ -302,10 +302,13 @@ func (h *queueHub) nativeHistorySourcesForManifest(ctx context.Context, m model.
 				unreadable = true
 				continue
 			}
-			q.mu.Lock()
+			if err := q.mu.LockContext(ctx); err != nil {
+				h.releaseContext(ctx, id, q)
+				return nil, err
+			}
 			items = slices.Clone(q.doc.Items)
 			q.mu.Unlock()
-			h.release(id, q)
+			h.releaseContext(ctx, id, q)
 		}
 		byTarget := map[terminalAgentIdentity]int{}
 		for _, it := range items {

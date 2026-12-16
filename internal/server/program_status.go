@@ -18,6 +18,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"maps"
@@ -222,6 +223,10 @@ func (w *signalWatch) markReady() { w.readyOnce.Do(func() { close(w.ready) }) }
 // the first call wait (bounded) for a new reader's replay; a caller holding a
 // lock passes false and gets !ok until the replay is read.
 func (s *Server) terminalSignals(id, owner string, wait bool) termSignals {
+	return s.terminalSignalsContext(context.Background(), id, owner, wait)
+}
+
+func (s *Server) terminalSignalsContext(ctx context.Context, id, owner string, wait bool) termSignals {
 	s.signalMu.Lock()
 	w := s.signalWatch[id]
 	if w == nil {
@@ -244,11 +249,11 @@ func (s *Server) terminalSignals(id, owner string, wait bool) termSignals {
 		if !wait {
 			return termSignals{}
 		}
-		t := time.NewTimer(signalReplayWait)
 		select {
 		case <-w.ready:
-			t.Stop()
-		case <-t.C:
+		case <-ctx.Done():
+			return termSignals{}
+		case <-time.After(signalReplayWait):
 			return termSignals{}
 		}
 	}

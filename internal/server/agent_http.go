@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"slices"
@@ -16,10 +17,14 @@ import (
 )
 
 func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
-	if r.Context().Err() != nil {
+	ctx := r.Context()
+	if ctx.Err() != nil {
 		return
 	}
-	terms, pid, err := s.activeAgentCardTerminalsWithPID()
+	terms, pid, err := s.activeAgentCardTerminalsWithPID(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -62,10 +67,10 @@ func (s *Server) writeAgentList(w http.ResponseWriter, r *http.Request, terms ma
 			return
 		}
 		info := terms[run]
-		if !s.agents.ensureLoadedBy(run, wait) {
+		if !s.agents.ensureLoadedByContext(ctx, run, wait) {
 			continue // the first read is in flight; an event follows it
 		}
-		v, m, err := s.agents.teamWithInfo(run, info.ID, &info, pid, false)
+		v, m, err := s.agents.teamWithEvent(ctx, run, info.ID, &info, pid, false, nil)
 		if ctx.Err() != nil {
 			return
 		}
@@ -163,7 +168,11 @@ func unreadableAgentCard(run string, info ptyd.Info, err error) agentCard {
 // agentTerminal finds the live terminal of a run; runs without one are not
 // served.
 func (s *Server) agentTerminal(run string) (ptyd.Info, error) {
-	terms, err := s.agentTerminals()
+	return s.agentTerminalContext(context.Background(), run)
+}
+
+func (s *Server) agentTerminalContext(ctx context.Context, run string) (ptyd.Info, error) {
+	terms, err := s.agentTerminalsContext(ctx)
 	if err != nil {
 		return ptyd.Info{}, err
 	}
@@ -179,7 +188,11 @@ func (s *Server) agentTerminal(run string) (ptyd.Info, error) {
 // started the new one, the old one still names the run, so pages see no 404
 // gap. Writes use agentTerminal and never select a released shell.
 func (s *Server) agentViewTerminal(run string) (ptyd.Info, error) {
-	terms, err := s.agentCardTerminals()
+	return s.agentViewTerminalContext(context.Background(), run)
+}
+
+func (s *Server) agentViewTerminalContext(ctx context.Context, run string) (ptyd.Info, error) {
+	terms, _, err := s.agentCardTerminalsWithPID(ctx)
 	if err != nil {
 		return ptyd.Info{}, err
 	}
@@ -195,18 +208,25 @@ func (s *Server) agentViewTerminal(run string) (ptyd.Info, error) {
 
 func (s *Server) agentTeam(w http.ResponseWriter, r *http.Request) {
 	run := r.PathValue("run")
-	info, err := s.agentViewTerminal(run)
+	ctx := r.Context()
+	info, err := s.agentViewTerminalContext(ctx, run)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		agentFail(w, err)
 		return
 	}
-	v, err := s.agents.teamDetail(run, info.ID)
+	v, err := s.agents.teamDetailWithEvent(ctx, run, info.ID, nil)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		agentFail(w, err)
 		return
 	}
 	if r.URL.Query().Get("kit") == "1" {
-		k, err := s.agents.kit(run)
+		k, err := s.agents.kit(ctx, run)
 		if err != nil {
 			agentFail(w, err)
 			return
@@ -236,7 +256,7 @@ func (s *Server) agentTeam(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) agentMember(w http.ResponseWriter, r *http.Request) {
 	run := r.PathValue("run")
-	if _, err := s.agentViewTerminal(run); err != nil {
+	if _, err := s.agentViewTerminalContext(r.Context(), run); err != nil {
 		agentFail(w, err)
 		return
 	}
@@ -289,7 +309,7 @@ func agentFail(w http.ResponseWriter, err error) {
 // agentFollow serves PUT /api/agents/{run}/follow {on}.
 func (s *Server) agentFollow(w http.ResponseWriter, r *http.Request) {
 	run := r.PathValue("run")
-	if _, err := s.agentViewTerminal(run); err != nil {
+	if _, err := s.agentViewTerminalContext(r.Context(), run); err != nil {
 		agentFail(w, err)
 		return
 	}

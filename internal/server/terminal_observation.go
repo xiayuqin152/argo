@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"time"
@@ -207,6 +208,10 @@ func (c *terminalObservations) peekManualSession(id, engine string, ownerPID int
 // probeDegraded, a previously proven binding for the exact same live process
 // incarnation is preserved instead of being clobbered.
 func (c *terminalObservations) manualSessionProbe(info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool, bool)) (providers.ManualSession, bool) {
+	return c.manualSessionProbeContext(context.Background(), info, engine, ownerPID, ownerStart, load)
+}
+
+func (c *terminalObservations) manualSessionProbeContext(ctx context.Context, info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool, bool)) (providers.ManualSession, bool) {
 	o := c.entry(info.ID)
 	now := time.Now()
 	o.mu.Lock()
@@ -226,6 +231,9 @@ func (c *terminalObservations) manualSessionProbe(info ptyd.Info, engine string,
 		}
 	}
 	ms, ok, degraded := load()
+	if ctx.Err() != nil {
+		return providers.ManualSession{}, false
+	}
 	if !ok && degraded {
 		if preserved, pok := c.peekManualSession(info.ID, engine, ownerPID, ownerStart); pok {
 			o.mu.Lock()
@@ -324,20 +332,51 @@ func (s *Server) peekManualScreen(info ptyd.Info) (ptyd.Screen, bool) {
 	return ptyd.Screen{}, false
 }
 
+// Tests can supply a synthetic screen for both requests and background reads.
+var resumeScreen func(*Server, string) (ptyd.Screen, error)
+
+func (s *Server) screen(id string) (ptyd.Screen, error) {
+	return s.screenContext(context.Background(), id)
+}
+
+func (s *Server) screenContext(ctx context.Context, id string) (ptyd.Screen, error) {
+	if resumeScreen != nil {
+		return resumeScreen(s, id)
+	}
+	return s.PTY.ScreenContext(ctx, id)
+}
+
 func (s *Server) manualScreen(info ptyd.Info) (ptyd.Screen, error) {
+	return s.manualScreenContext(context.Background(), info)
+}
+
+func (s *Server) manualScreenContext(ctx context.Context, info ptyd.Info) (ptyd.Screen, error) {
 	o := s.terminalObservations.entry(info.ID)
 	key := terminalScreenKey{PID: info.PID, Cols: info.Cols, Rows: info.Rows, Input: info.InputAt.UTC(), Output: info.OutputAt.UTC()}
-	o.mu.Lock()
-	if !info.OutputAt.IsZero() && o.screen != nil && o.screenKey == key {
-		sc := *o.screen
-		o.mu.Unlock()
-		return sc, nil
-	}
-	if o.screenFlight != nil && o.screenFlight.key == key {
+	for {
+		if err := ctx.Err(); err != nil {
+			return ptyd.Screen{}, err
+		}
+		o.mu.Lock()
+		if !info.OutputAt.IsZero() && o.screen != nil && o.screenKey == key {
+			sc := *o.screen
+			o.mu.Unlock()
+			return sc, nil
+		}
 		flight := o.screenFlight
+		if flight == nil || flight.key != key {
+			break
+		}
 		o.mu.Unlock()
-		<-flight.done
-		return flight.res, flight.err
+		select {
+		case <-ctx.Done():
+			return ptyd.Screen{}, ctx.Err()
+		case <-flight.done:
+			// The previous reader's cancellation belongs to that caller.
+			if flight.err != context.Canceled && flight.err != context.DeadlineExceeded {
+				return flight.res, flight.err
+			}
+		}
 	}
 	flight := &screenFlight{done: make(chan struct{}), key: key}
 	if o.screenFlight == nil || compareScreenKey(key, o.screenFlight.key) >= 0 {
@@ -345,7 +384,10 @@ func (s *Server) manualScreen(info ptyd.Info) (ptyd.Screen, error) {
 	}
 	o.mu.Unlock()
 
-	screen, err := resumeScreen(s, info.ID)
+	screen, err := s.screenContext(ctx, info.ID)
+	if ctx.Err() != nil {
+		screen, err = ptyd.Screen{}, ctx.Err()
+	}
 	flight.res, flight.err = screen, err
 
 	o.mu.Lock()

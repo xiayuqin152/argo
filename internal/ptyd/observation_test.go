@@ -257,25 +257,21 @@ func TestCreateExchangeKeepsCommittedReply(t *testing.T) {
 }
 
 func TestCallContextCancellation(t *testing.T) {
-	for _, stage := range []string{"hello", "response"} {
+	for _, stage := range []string{"hello", "response", "ping", "repaint"} {
 		t.Run(stage, func(t *testing.T) {
 			entered := make(chan net.Conn, 1)
 			closed := make(chan struct{})
 			c := observationWire(t, func(conn net.Conn) {
 				defer close(closed)
-				if stage == "hello" {
-					var req Request
-					if readJSON(conn, &req) != nil {
-						return
-					}
-				} else {
-					if !observationHello(conn, 101) {
-						return
-					}
-					var req Request
-					if readJSON(conn, &req) != nil {
-						return
-					}
+				if (stage == "response" || stage == "repaint") && !observationHello(conn, 101) {
+					return
+				}
+				var req Request
+				if readJSON(conn, &req) != nil {
+					return
+				}
+				if stage == "repaint" && req.Op != "repaint" {
+					t.Errorf("repaint sent %q", req.Op)
 				}
 				entered <- conn
 				ReadFrame(conn)
@@ -283,7 +279,22 @@ func TestCallContextCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { _, err := c.callContext(ctx, Request{Op: "get", ID: "fixture"}); done <- err }()
+			go func() {
+				var err error
+				switch stage {
+				case "ping":
+					var pid int
+					pid, err = c.PingContext(ctx)
+					if pid != 0 {
+						t.Errorf("canceled ping returned pid %d", pid)
+					}
+				case "repaint":
+					err = c.RepaintContext(ctx, "fixture")
+				default:
+					_, err = c.callContext(ctx, Request{Op: "get", ID: "fixture"})
+				}
+				done <- err
+			}()
 			conn := <-entered
 			cancel()
 			select {
@@ -305,8 +316,45 @@ func TestCallContextCancellation(t *testing.T) {
 	}
 }
 
+func TestObservationCanceledWaitingForStartup(t *testing.T) {
+	c := &Client{Socket: filepath.Join(t.TempDir(), "missing.sock"), Spawn: func() error {
+		t.Error("canceled reader tried to start another daemon")
+		return ErrUnavailable
+	}}
+	c.spawnMu.Lock()
+	defer c.spawnMu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.GetWithPIDContext(ctx, "term")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("get during startup: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("reader is still waiting for the other caller's daemon startup")
+	}
+	if _, err := c.PingContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired PID confirmation: %v", err)
+	}
+}
+
+type observationWaitContext struct {
+	context.Context
+	waiting func()
+}
+
+func (ctx observationWaitContext) Done() <-chan struct{} {
+	ctx.waiting()
+	return ctx.Context.Done()
+}
+
 func TestObservationCallerCancellation(t *testing.T) {
-	for _, op := range []string{"get", "screen"} {
+	for _, op := range []string{"get", "screen", "list"} {
 		t.Run("active/"+op, func(t *testing.T) {
 			var hellos atomic.Int32
 			entered := make(chan net.Conn, 1)
@@ -338,10 +386,18 @@ func TestObservationCallerCancellation(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				var err error
-				if op == "get" {
+				switch op {
+				case "get":
 					_, err = c.GetContext(ctx, "fixture")
-				} else {
+				case "screen":
 					_, err = c.ScreenContext(ctx, "fixture")
+				case "list":
+					var list []Info
+					var pid int
+					list, pid, err = c.ListWithPIDContext(ctx)
+					if list != nil || pid != 0 {
+						t.Errorf("canceled list returned %v, pid %d", list, pid)
+					}
 				}
 				done <- err
 			}()
@@ -374,28 +430,34 @@ func TestObservationCallerCancellation(t *testing.T) {
 				return
 			}
 			var req Request
-			if readJSON(conn, &req) != nil {
+			if readJSON(conn, &req) != nil || req.Op != "list" {
 				return
 			}
 			close(entered)
 			<-release
 			WriteJSON(conn, Response{OK: true, Terminals: []Info{}})
+			observationReplies(conn, 101)
 		})
 		stop, err := c.Observe()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer stop()
-		o := c.observationSession()
 		active := make(chan error, 1)
-		go func() { _, err := o.call(context.Background(), c, Request{Op: "list"}); active <- err }()
+		go func() { _, err := c.List(); active <- err }()
 		<-entered
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		queued := make(chan error, 1)
 		started := make(chan struct{})
-		go func() { close(started); _, err := o.call(ctx, c, Request{Op: "get", ID: "fixture"}); queued <- err }()
-		<-started
+		wait := observationWaitContext{ctx, sync.OnceFunc(func() { close(started) })}
+		go func() { _, _, err := c.ListWithPIDContext(wait); queued <- err }()
+		select {
+		case <-started: // Done was evaluated while the active call owns ioGate.
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("list never checked queue cancellation")
+		}
 		cancel()
 		returned := false
 		select {
@@ -413,6 +475,9 @@ func TestObservationCallerCancellation(t *testing.T) {
 		}
 		if !returned {
 			<-queued
+		}
+		if info, err := c.Get("next"); err != nil || info.Title != "101" {
+			t.Errorf("queued cancellation lost the active connection: %+v %v", info, err)
 		}
 	})
 	t.Run("reconnect", func(t *testing.T) {

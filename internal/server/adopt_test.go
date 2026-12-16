@@ -283,9 +283,9 @@ func TestAdoptRechecksForeground(t *testing.T) {
 				change("screen")
 				return ptyd.Screen{Lines: []string{"", prompt}, CursorX: 2, CursorY: 1}, nil
 			}
-			read := func(ptyd.Info) (takeoverForeground, error) { return fg, nil }
+			read := func(context.Context, ptyd.Info) (takeoverForeground, error) { return fg, nil }
 			var keys []string
-			write := func(id string, data []byte, user bool) error {
+			write := func(_ context.Context, id string, data []byte, user bool) error {
 				if id != info.ID || user || !s.isAdopting(id) {
 					t.Errorf("unguarded write to %q: %q", id, data)
 				}

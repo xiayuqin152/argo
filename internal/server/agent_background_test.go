@@ -152,7 +152,7 @@ func TestTerminalUnmanagedBackgroundNames(t *testing.T) {
 	var u *terminalUnmanaged
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		u, _ = s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{pollOnly: true}, nil)
+		u, _ = s.unmanagedReadWithCache(context.Background(), info, procs, unmanagedReadOpts{pollOnly: true}, nil)
 		if u != nil && u.hasNative {
 			break
 		}
@@ -207,7 +207,7 @@ func TestTerminalUnmanagedBackgroundNames(t *testing.T) {
 	}
 	f.Close()
 
-	uDone, _ := s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{pollOnly: true}, nil)
+	uDone, _ := s.unmanagedReadWithCache(context.Background(), info, procs, unmanagedReadOpts{pollOnly: true}, nil)
 	if uDone.BackgroundCommands != 0 || len(uDone.BackgroundNames) != 0 {
 		t.Fatalf("after completion: BackgroundCommands=%d BackgroundNames=%#v, want 0/empty", uDone.BackgroundCommands, uDone.BackgroundNames)
 	}

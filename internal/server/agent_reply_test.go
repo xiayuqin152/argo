@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -651,7 +652,7 @@ func claudeDialog(t *testing.T, e *env, run string, frozen *bool) {
 	var last []string
 	old := askScreen
 	t.Cleanup(func() { askScreen = old })
-	askScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		if *frozen && last != nil {
 			return ptyd.Screen{Lines: last}, nil
 		}
@@ -1033,7 +1034,7 @@ func TestAgentReplyAndWriteUnlessWaitingSyncMetadataAndReleaseLocksOnRebuild(t *
 	notificationHook(t, m, "UserPromptSubmit", nil)
 	writeTaskMeta("reply-w1", "write-refresh", providers.TaskRunning)
 	wrote := false
-	if err := e.s.writeUnlessWaiting(m.ID, term.ID, time.Time{}, errAgentWaiting, func() error {
+	if err := e.s.writeUnlessWaiting(t.Context(), m.ID, term.ID, time.Time{}, errAgentWaiting, func() error {
 		wrote = true
 		return nil
 	}); err != nil || !wrote {
@@ -1065,7 +1066,7 @@ func TestAgentReplyAndWriteUnlessWaitingSyncMetadataAndReleaseLocksOnRebuild(t *
 	writeErrCh := make(chan error, 1)
 	wrote2 := false
 	go func() {
-		writeErrCh <- e.s.writeUnlessWaiting(m.ID, term.ID, time.Time{}, errAgentWaiting, func() error {
+		writeErrCh <- e.s.writeUnlessWaiting(t.Context(), m.ID, term.ID, time.Time{}, errAgentWaiting, func() error {
 			wrote2 = true
 			return nil
 		})

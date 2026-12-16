@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -18,7 +19,7 @@ import (
 
 var errPTYInFlight = errors.New("终端输入可能已开始，尚未保存完成回执")
 
-var queueWriteAgentInput = (*Server).writeAgentInput
+var queueWriteAgentInput = (*Server).writeAgentInputContext
 
 // claimPTY commits the no-replay state before any bytes may reach the PTY.
 // The existing session queue keeps it away from legacy queue.json readers.
@@ -61,7 +62,7 @@ func (q *runQueue) refusePTY(run string, it queueItem, queued bool) error {
 
 // pastedHold is why nothing goes in behind a pasted message: the next paste
 // would join the text waiting in the CLI's input box (BG129-01).
-const pastedHold = "第一条已粘进 Agent 的输入框，但终端里弹出了权限框，没有按回车：回答权限框后点「发送（回车）」，或在终端里清掉输入框后撤回它；在这之前后面的消息不送达"
+const pastedHold = "第一条已粘进 Agent 的输入框，没有按回车。请先在终端核对，确认后点「发送（回车）」，或清空输入框后撤回它。在这之前后面的消息不送达"
 
 // keepPasted puts a message whose text is now in the CLI's input box
 // (errPasted) first in the queue, marked pasted: it is not sent, and nothing
@@ -147,20 +148,26 @@ func resolveTranscriptCursor(run, curPath string, curOffset int64, engine *strin
 // that just detected a user-submitted prompt via pastedSent can observe the
 // fresh revision and whether a whole-transcript reload is in flight.
 func (h *agentHub) refreshRev(run string) (rev string, loading bool) {
+	return h.refreshRevContext(context.Background(), run)
+}
+
+func (h *agentHub) refreshRevContext(ctx context.Context, run string) (rev string, loading bool) {
 	if h == nil {
 		return "", false
 	}
-	e, err := h.entry(run)
+	e, err := h.entryContext(ctx, run)
 	if err != nil {
 		return "", false
 	}
 	if !e.loaded() {
 		return "", true
 	}
-	e.mu.Lock()
+	if e.mu.LockContext(ctx) != nil {
+		return "", false
+	}
 	h.refresh(e)
 	rev = shortRevision(e.snap.Revision)
-	loading = e.loading.Load()
+	loading = e.loading.Load() != nil
 	e.mu.Unlock()
 	return rev, loading
 }
@@ -174,53 +181,59 @@ func (q *runQueue) observablePaste() *queueItem {
 	return it
 }
 
-// pastedSent reports that the pasted head left the input box for the model.
-// An edited submission needs both a user prompt in the transcript and an
-// empty composer. changed says Path or Offset advanced.
-// When seen is true, rev and loading carry the refreshed agentHub revision so
-// callers can detect whether their pre-lock target is stale.
-// q.mu must be held on entry and is held on return; transcript I/O and
-// refreshRev run outside q.mu so slow files never stall queue operations and
-// s.agents is never locked under q.mu.
-func (q *runQueue) pastedSent(t target) (sent, edited, changed bool, rev string, loading bool) {
+type pastedCheck struct {
+	sent, edited, changed bool
+	rev                   string
+	loading               bool
+}
+
+func (c pastedCheck) needsSubmission(t target) bool {
+	return c.loading || c.rev != "" && c.rev != t.rev
+}
+
+// pastedSent scans the pasted head outside q.mu. On cancellation while
+// reacquiring the lock, locked is false: the caller must leave the queue
+// untouched, including its lock. Otherwise revalidate the same draft before
+// advancing its cursor, even if the history scan found a matching prompt.
+func (q *runQueue) pastedSent(ctx context.Context, t target) (check pastedCheck, locked bool) {
 	it := q.observablePaste()
 	if it == nil {
-		return false, false, false, "", false
+		return check, true
 	}
-	itemID := it.ID
-	itemText := it.Text
-	mark := *it.Pasted
+	itemID, itemText, mark := it.ID, it.Text, *it.Pasted
 	inputs := q.nativeInputs(t, mark)
 
 	q.mu.Unlock()
-	scanned, seen, anyEdited, err := q.scanPasted(t, mark, itemText, inputs)
-	if err == nil && seen && q.hub != nil && q.hub.s != nil && q.hub.s.agents != nil {
-		rev, loading = q.hub.s.agents.refreshRev(t.run)
+	scanned, seen, edited, err := q.scanPasted(ctx, t, mark, itemText, inputs)
+	if err == nil && seen && q.hub != nil && q.hub.s != nil {
+		check.rev, check.loading = q.hub.s.agents.refreshRevContext(ctx, t.run)
 	}
-	q.mu.Lock()
-
+	if q.mu.LockContext(ctx) != nil {
+		return pastedCheck{}, false
+	}
 	if err != nil {
 		log.Printf("queue %s: pasted message transcript: %v", t.run, err)
-		return false, false, false, "", false
+		return pastedCheck{}, true
 	}
 	cur := q.observablePaste()
 	if cur == nil || cur.ID != itemID || *cur.Pasted != mark {
-		return false, false, false, "", false
+		return pastedCheck{}, true
 	}
-	changed = mark.Path != scanned.Path || mark.Offset != scanned.Offset || mark.Session != scanned.Session
+	check.sent, check.edited = seen, edited
+	check.changed = mark.Path != scanned.Path || mark.Offset != scanned.Offset || mark.Session != scanned.Session
 	*cur.Pasted = scanned
-	return seen, anyEdited, changed, rev, loading
+	return check, true
 }
 
 // pastedSentLocked performs the same check without releasing q.mu (used only
 // while holding lockSubmit, to preserve q.mu -> lockSubmit lock ordering).
-func (q *runQueue) pastedSentLocked(t target) (sent, edited bool) {
+func (q *runQueue) pastedSentLocked(ctx context.Context, t target) (sent, edited bool) {
 	it := q.observablePaste()
 	if it == nil {
 		return false, false
 	}
 	m := it.Pasted
-	scanned, seen, anyEdited, err := q.scanPasted(t, *m, it.Text, q.nativeInputs(t, *m))
+	scanned, seen, anyEdited, err := q.scanPasted(ctx, t, *m, it.Text, q.nativeInputs(t, *m))
 	if err != nil {
 		log.Printf("queue %s: pasted message transcript: %v", t.run, err)
 		return false, false
@@ -231,7 +244,7 @@ func (q *runQueue) pastedSentLocked(t target) (sent, edited bool) {
 	return seen, anyEdited
 }
 
-func (q *runQueue) scanPasted(t target, mark pastedMark, text string, inputs []queueInput) (pastedMark, bool, bool, error) {
+func (q *runQueue) scanPasted(ctx context.Context, t target, mark pastedMark, text string, inputs []queueInput) (pastedMark, bool, bool, error) {
 	if mark.Launch != "" && mark.Launch != t.manifest.LaunchID || mark.Session != "" && mark.Session != t.session {
 		return mark, false, false, nil
 	}
@@ -256,7 +269,7 @@ func (q *runQueue) scanPasted(t target, mark pastedMark, text string, inputs []q
 	}
 	if err == nil && seen && (edited || mark.Engine == "codex") {
 		// Keep a candidate through a pending redraw while the draft is present.
-		screen, screenErr := resumeScreen(q.hub.s, t.info.ID)
+		screen, screenErr := q.hub.s.screenContext(ctx, t.info.ID)
 		empty := screenErr == nil &&
 			(mark.Engine == "claude" && providers.ClaudeInputBoxEmptyWithDim(screen.Lines, screen.DimRows) ||
 				mark.Engine == "codex" && providers.CodexInputBoxEmptyWithDim(screen.Lines, screen.DimRows))
@@ -394,11 +407,11 @@ const (
 // promptWait is why t's CLI (without hooks) may not be typed into now;
 // settle as noHookWait's.
 func (h *queueHub) promptWait(t target, settle bool) string {
-	return h.promptWaitFor(t, settle, false)
+	return h.promptWaitFor(context.Background(), t, settle, false)
 }
 
-func (h *queueHub) promptWaitFor(t target, settle, allowDraft bool) string {
-	return h.s.noHookWaitFor(t.prompt, t.name, t.info.ID, settle, allowDraft)
+func (h *queueHub) promptWaitFor(ctx context.Context, t target, settle, allowDraft bool) string {
+	return h.s.noHookWait(ctx, t.prompt, t.name, t.info.ID, settle, allowDraft)
 }
 
 var errQueueLaunchChanged = errHeld{"Agent 已再次启动，等当前终端就绪后再发送"}
@@ -411,6 +424,13 @@ func queueLaunchChanged(info ptyd.Info, m model.Manifest) bool {
 // targetOf finds run's live terminal and its state; terms is the
 // agentTerminals listing.
 func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, error) {
+	return h.targetOfContext(context.Background(), run, terms)
+}
+
+func (h *queueHub) targetOfContext(ctx context.Context, run string, terms map[string]ptyd.Info) (target, error) {
+	if err := ctx.Err(); err != nil {
+		return target{}, err
+	}
 	info, ok := terms[run]
 	if !ok {
 		return target{hold: "Agent 的终端已关闭"}, errNoAgent
@@ -425,7 +445,7 @@ func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, err
 		t.hold = "终端页面或 CLI 启动尚未确认，消息保留"
 		return t, nil
 	}
-	v, m, err := h.s.agents.teamWithManifest(run, info.ID, false)
+	v, m, err := h.s.agents.teamWithEvent(ctx, run, info.ID, nil, 0, false, nil)
 	if err != nil {
 		return t, err
 	}
@@ -451,7 +471,7 @@ func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, err
 		if t.name == "" {
 			t.name = p.Command
 		}
-		t.wait = h.promptWait(t, false)
+		t.wait = h.s.noHookWait(ctx, t.prompt, t.name, info.ID, false, false)
 	}
 	// The CLI exited (loomd _agent recorded it) while the PTY still lives for
 	// a moment: nothing reads the input as a prompt any more. Not the
@@ -564,11 +584,11 @@ func dialogsVisible(run string) bool {
 // codexInputBoxOpen checks positive screen evidence that a working Codex CLI
 // is currently focused inside its input box (never on an approval dialog).
 // Fails closed on unreadable screens.
-func (h *queueHub) codexInputBoxOpen(t target) bool {
+func (h *queueHub) codexInputBoxOpen(ctx context.Context, t target) bool {
 	if t.engine != "codex" || t.info.ID == "" {
 		return false
 	}
-	screen, err := resumeScreen(h.s, t.info.ID)
+	screen, err := h.s.screenContext(ctx, t.info.ID)
 	if err != nil {
 		return false
 	}
@@ -584,11 +604,7 @@ func (h *queueHub) codexInputBoxOpen(t target) bool {
 // than holding the queue forever. The loop looks again every QueueEvery, so
 // the message goes out once the draft is sent or cleared.
 func (h *queueHub) draftHold(t target) string {
-	return h.draftHoldWithRepaint(t, true)
-}
-
-func (h *queueHub) draftHoldView(t target) string {
-	return h.draftHoldWithRepaint(t, false)
+	return h.draftHoldWithRepaint(context.Background(), t, true)
 }
 
 func screenHasDraft(engine string, screen ptyd.Screen) bool {
@@ -608,19 +624,19 @@ func screenHasDraft(engine string, screen ptyd.Screen) bool {
 	}
 }
 
-func (h *queueHub) draftHoldWithRepaint(t target, allowRepaint bool) string {
+func (h *queueHub) draftHoldWithRepaint(ctx context.Context, t target, allowRepaint bool) string {
 	if t.engine != "claude" && t.engine != "codex" {
 		return ""
 	}
-	screen, err := resumeScreen(h.s, t.info.ID)
+	screen, err := h.s.screenContext(ctx, t.info.ID)
 	if err != nil {
 		return ""
 	}
 	if !screenHasDraft(t.engine, screen) {
 		return ""
 	}
-	if allowRepaint {
-		if fresh, ok := h.s.repaintAndRescreen(t.info.ID, screen); ok {
+	if allowRepaint && ctx.Err() == nil {
+		if fresh, ok := h.s.repaintAndRescreenContext(ctx, t.info.ID, screen); ok {
 			if !screenHasDraft(t.engine, fresh) {
 				return ""
 			}
@@ -632,19 +648,19 @@ func (h *queueHub) draftHoldWithRepaint(t target, allowRepaint bool) string {
 // errorChatPromptIdle confirms that a live managed Claude/Codex terminal in
 // state.Error is currently sitting cleanly at an idle, dialog-free prompt so
 // an interactive Chat UI send can resume the conversation directly.
-func (h *queueHub) errorChatPromptIdle(t target) bool {
+func (h *queueHub) errorChatPromptIdle(ctx context.Context, t target) bool {
 	if t.hold != "" || !t.info.Alive || t.info.AwaitingViewer || t.info.ID == "" {
 		return false
 	}
 	if t.engine != "claude" && t.engine != "codex" {
 		return false
 	}
-	screen, err := resumeScreen(h.s, t.info.ID)
+	screen, err := h.s.screenContext(ctx, t.info.ID)
 	if err != nil {
 		return false
 	}
 	if screenNeedsRepaint(t.engine, screen) {
-		if fresh, ok := h.s.repaintAndRescreen(t.info.ID, screen); ok {
+		if fresh, ok := h.s.repaintAndRescreenContext(ctx, t.info.ID, screen); ok {
 			screen = fresh
 		}
 	}
@@ -682,12 +698,11 @@ func nativeHold(t target) string {
 // (BG86-01): an Enter there picks the highlighted option (often "Yes").
 var errDialog = errHeld{"终端里有权限框还没回答（画面上有对话框）：请先在终端里批准或拒绝，消息没有发送"}
 
-// errPasted is a write whose paste went in before a permission dialog came
-// up: the text waits in the CLI's input box, which keeps it after the dialog
-// (measured, report r9), and no Enter was pressed. The message stays first
+// errPasted is a write whose Enter was blocked by a permission dialog or
+// cancellation. The text waits in the CLI's input box. The message stays first
 // in the queue, marked pasted (keepPasted, BG129-01); it is never pasted
 // again — a second paste would double it (BG103-04).
-var errPasted = errHeld{"已写进 Agent 的输入框，但终端里弹出了权限框，没有按回车：回答权限框后在排队消息里点「发送（回车）」，或在终端里按回车；在这之前后面的消息不送达"}
+var errPasted = errHeld{"已写进 Agent 的输入框，没有按回车。请先核对终端并处理可能的权限框，再在排队消息里点「发送（回车）」或在终端里按回车"}
 
 // permissionShown reports that t's Claude terminal shows a permission dialog
 // now, whatever loomd's state says: the hook may still be on its way, or the
@@ -697,27 +712,120 @@ func (h *queueHub) permissionShown(t target) bool {
 	if t.engine != "claude" {
 		return false
 	}
-	screen, err := resumeScreen(h.s, t.info.ID)
+	screen, err := h.s.screen(t.info.ID)
 	return err == nil && providers.ClaudePermissionShown(screen.Lines)
 }
 
 func (h *queueHub) screenDialogBlock(t target, hooked, allowRepaint bool) (perm, dialog bool) {
+	return h.screenDialogBlockContext(context.Background(), t, hooked, allowRepaint)
+}
+
+func (h *queueHub) screenDialogBlockContext(ctx context.Context, t target, hooked, allowRepaint bool) (perm, dialog bool) {
 	if t.engine != "claude" && !hooked {
 		return false, false
 	}
-	screen, err := resumeScreen(h.s, t.info.ID)
+	screen, err := h.s.screenContext(ctx, t.info.ID)
 	if err != nil {
 		return false, false
 	}
 	perm = t.engine == "claude" && providers.ClaudePermissionShown(screen.Lines)
 	dialog = hooked && providers.DialogShown(t.engine, screen.Lines)
-	if allowRepaint && (perm || dialog) && screenNeedsRepaint(t.engine, screen) {
-		if fresh, ok := h.s.repaintAndRescreen(t.info.ID, screen); ok {
+	if allowRepaint && ctx.Err() == nil && (perm || dialog) && screenNeedsRepaint(t.engine, screen) {
+		if fresh, ok := h.s.repaintAndRescreenContext(ctx, t.info.ID, screen); ok {
 			perm = t.engine == "claude" && providers.ClaudePermissionShown(fresh.Lines)
 			dialog = hooked && providers.DialogShown(t.engine, fresh.Lines)
 		}
 	}
 	return perm, dialog
+}
+
+// deliverPTY shares the pre-input claim and final receipt between ordinary
+// sends and steers. Only unnumbered internal "now" calls own their own claim.
+// The caller holds q.mu.
+func (h *queueHub) deliverPTY(ctx context.Context, q *runQueue, t target, it queueItem, opt DeliverOptions) (DeliverResult, error) {
+	run, steering := t.run, opt.When == "steer"
+	persistPTY := opt.When != "now" || opt.User || opt.attempt != nil
+	checkDraft := steering || (opt.When != "now" || opt.CheckDraft) && opt.Submit
+	var path string
+	var preOffset int64
+	var hasPreOffset bool
+	if steering {
+		path = steerTranscript(t.manifest, q.doc.CodexClear)
+		preOffset, hasPreOffset = transcriptEOF(path)
+	} else if persistPTY {
+		preOffset, hasPreOffset = t.preWriteTranscriptEOF()
+	}
+	if err := h.writePTYWith(ctx, q, t, it, persistPTY, checkDraft, opt.RefuseWorking); err != nil {
+		if err == errPasted {
+			p := cloneQueueItem(*q.pastedHead())
+			return DeliverResult{Pasted: true, Item: &p, Note: errPasted.msg, Queue: h.viewContext(ctx, run, q, t)}, nil
+		}
+		var notAt errNotAtPrompt
+		var noEnter errNoEnter
+		switch {
+		case errors.Is(err, errAgentInputUnknown) && persistPTY:
+			it = q.markUnknown(it, err)
+			if err := q.save(run); err != nil {
+				return DeliverResult{}, markMaybeSent(err)
+			}
+			return DeliverResult{Item: &it, Queue: h.viewContext(ctx, run, q, t), Note: unknownDeliveryHold(it)}, nil
+		case errors.As(err, &notAt):
+			if steering {
+				return h.enqueue(ctx, run, q, t, it, "没有插话："+notAt.msg+"，已排队")
+			}
+			if opt.When != "now" {
+				// The box disappeared. Wait for it unless the queue is full,
+				// in which case report the original on-screen refusal.
+				res, err := h.enqueue(ctx, run, q, t, it, "")
+				if !errors.Is(err, errQueueFull) {
+					return res, err
+				}
+			}
+			heldErr := error(errHeld{notAt.msg + "，没有写入"})
+			if notAt.dialog {
+				heldErr = withCode(heldErr, "dialog")
+			}
+			return DeliverResult{}, markNotSent(heldErr)
+		case errors.As(err, &noEnter):
+			q.doc.Notice = noEnter.msg
+			var saveErr error
+			if persistPTY {
+				saveErr = q.completePTY(run, it, false, noEnter.msg)
+			} else {
+				saveErr = q.save(run)
+			}
+			if err := saveErr; err != nil {
+				return DeliverResult{}, markMaybeSent(err)
+			}
+			heldErr := error(errHeld{noEnter.msg})
+			if noEnter.dialog {
+				heldErr = withCode(heldErr, "dialog_enter")
+			}
+			return DeliverResult{}, markMaybeSent(heldErr)
+		case errors.Is(err, errDialog) && steering:
+			return h.enqueue(ctx, run, q, t, it, "没有插话：终端里有权限框还没回答，已排队")
+		case errors.Is(err, errDialog) && opt.When != "now":
+			return h.enqueue(ctx, run, q, t, it, "终端里有权限框，没有写入，已排队")
+		}
+		return DeliverResult{}, err
+	}
+	if steering {
+		q.recordSteer(it, t.engine, path, preOffset)
+	}
+	if persistPTY {
+		if err := q.completePTYWithOffset(run, it, true, "", preOffset, hasPreOffset); err != nil {
+			return DeliverResult{}, markMaybeSent(err)
+		}
+	} else if it.Submit {
+		if err := q.save(run); err != nil {
+			return DeliverResult{}, markMaybeSent(err)
+		}
+	}
+	res := DeliverResult{Delivered: true, submittedAt: q.doc.SubmittedAt, terminalID: t.info.ID, Queue: h.viewContext(ctx, run, q, t)}
+	if steering {
+		res.Steered, res.Item = true, &it
+	}
+	return res, nil
 }
 
 // write pastes one message into t's terminal; q is locked. A CLI without
@@ -729,16 +837,15 @@ func (h *queueHub) screenDialogBlock(t target, hooked, allowRepaint bool) (perm,
 // back when one came up after the paste (errPasted: the text is in the
 // input box; the message is kept first, marked pasted).
 func (h *queueHub) write(q *runQueue, t target, it queueItem) (err error) {
-	return h.writePTY(q, t, it, it.attempt != nil || indexOf(q.doc.Items, it.ID) >= 0, false)
+	return h.writePTYWith(context.Background(), q, t, it, it.attempt != nil || indexOf(q.doc.Items, it.ID) >= 0, false, false)
 }
 
-// persist also protects an immediate user message that has not joined the
-// queue yet. Fresh internal when:now calls retain their existing claim contract.
-func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkDraft bool) (err error) {
-	return h.writePTYWith(q, t, it, persist, checkDraft, false)
-}
-
-func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, checkDraft, refuseWorking bool) (err error) {
+// persist protects queued items, immediate user messages and numbered
+// requests. Internal unnumbered when:now calls retain their claim contract.
+func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it queueItem, persist, checkDraft, refuseWorking bool) (err error) {
+	if err := ctx.Err(); err != nil {
+		return markNotSent(err)
+	}
 	if it.Native != nil {
 		return markNotSent(errHeld{nativeReadOnly})
 	}
@@ -763,7 +870,11 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 	}
 	termID := t.info.ID
 	if termID != "" {
-		defer h.s.lockSubmit(termID)() // one writer from paste to Enter
+		unlock, err := h.s.lockSubmitContext(ctx, termID)
+		if err != nil {
+			return markNotSent(err)
+		}
+		defer unlock() // one writer from paste to Enter
 	}
 	if it.Target != nil {
 		if err := h.checkIdentity(q, t, it); err != nil {
@@ -775,12 +886,12 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 		// the same submit lock as the paste, including the direct auto path.
 		// Paste-only items (submit=false, such as paste-image or dropped file
 		// paths) are meant to append into the user's active input box.
-		if hold := h.draftHold(t); hold != "" {
+		if hold := h.draftHoldWithRepaint(ctx, t, true); hold != "" {
 			return markNotSent(errNotAtPrompt{msg: hold})
 		}
 	}
 	if noHooks(t.engine) {
-		if wait := h.promptWaitFor(t, true, !it.Submit); wait != "" {
+		if wait := h.s.noHookWait(ctx, t.prompt, t.name, termID, true, !it.Submit); wait != "" {
 			return markNotSent(errNotAtPrompt{msg: wait})
 		}
 	}
@@ -789,19 +900,22 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 	// Code / Codex the state rules miss the ones without a native record
 	// (Codex approvals). A CLI without hooks is only typed into at its
 	// recognised empty box, checked above and before the Enter.
-	if perm, dialog := h.screenDialogBlock(t, hooked, true); perm {
+	if perm, dialog := h.screenDialogBlockContext(ctx, t, hooked, true); perm {
 		return markNotSent(errDialog)
 	} else if dialog {
 		return markNotSent(errNotAtPrompt{msg: dialogWait, dialog: true})
 	}
 	if refuseWorking && (t.engine == "claude" || t.engine == "codex") {
-		if screen, serr := resumeScreen(h.s, termID); serr == nil {
+		if screen, serr := h.s.screenContext(ctx, termID); serr == nil {
 			if providers.ComposerRunning(t.engine, screen.Lines, screen.CursorY) ||
 				providers.ComposerRunning(t.engine, screen.Lines, -1) ||
 				providers.ComposerBusy(t.engine, screen.Lines) {
 				return markNotSent(errHeld{"Agent 正在运行，等这一轮结束后再切换模型"})
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return markNotSent(err)
 	}
 	var mark *pastedMark
 	if it.Submit {
@@ -864,14 +978,14 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 	}
 	chipCount := 0
 	if len(it.Images) > 0 && (t.engine == "claude" || t.engine == "codex") && termID != "" {
-		if screen, serr := resumeScreen(h.s, termID); serr == nil {
+		if screen, serr := h.s.screenContext(ctx, termID); serr == nil {
 			chipCount = providers.CountComposerImageChips(t.engine, screen.Lines)
 		}
 	}
 	recheckAfterPaste := func() error {
 		// Mid-paste (more images or text remain): any dialog aborts without
 		// falsely marking the incomplete paste as errPasted (ready for Enter).
-		perm, dialog := h.screenDialogBlock(t, hooked, false)
+		perm, dialog := h.screenDialogBlockContext(ctx, t, hooked, false)
 		if err := checkPastedOrigin(); err != nil {
 			return markMaybeSent(err)
 		}
@@ -880,13 +994,25 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 		}
 		return nil
 	}
+	paste := func(data []byte) error {
+		if err := ctx.Err(); err != nil {
+			return markNotSent(err)
+		}
+		err := queueWriteAgentInput(h.s, ctx, t.info, data, true)
+		if err == nil && !refuseWorking {
+			// An ordinary queue delivery owns the whole message after
+			// its first paste. Synchronous /model may still stop at a draft.
+			ctx = context.Background()
+		}
+		return err
+	}
 	for _, img := range it.Images {
 		if pasted {
 			if err = recheckAfterPaste(); err != nil {
 				return err
 			}
 		}
-		if err = queueWriteAgentInput(h.s, t.info, bracketedPaste(img+" "), true); err != nil {
+		if err = paste(bracketedPaste(img + " ")); err != nil {
 			if pasted {
 				return markMaybeSent(err)
 			}
@@ -894,10 +1020,9 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 		}
 		// A later image, text, identity, or Enter failure must not replay earlier pastes.
 		pasted = true
-		var ok bool
-		chipCount, ok = h.s.waitImagePaste(termID, t.engine, chipCount)
-		if !ok {
-			return markMaybeSent(errors.New("Argo 正在退出"))
+		chipCount, err = h.s.waitImagePaste(ctx, termID, t.engine, chipCount)
+		if err != nil {
+			return markMaybeSent(err)
 		}
 	}
 	if it.Text != "" {
@@ -906,7 +1031,7 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 				return err
 			}
 		}
-		if err = queueWriteAgentInput(h.s, t.info, bracketedPaste(it.Text), true); err != nil {
+		if err = paste(bracketedPaste(it.Text)); err != nil {
 			if pasted {
 				return markMaybeSent(err)
 			}
@@ -916,29 +1041,48 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 		pasted = true
 	}
 	if it.Submit {
-		time.Sleep(h.s.timing.enterDelay(t.engine))
+		// Only a fully acknowledged paste can be recovered with Enter alone.
+		keepPasted := func() error {
+			if err := q.keepPasted(t.run, it, mark); err != nil {
+				return markMaybeSent(err)
+			}
+			return errPasted
+		}
+		delay := h.s.timing.enterDelay(t.engine)
+		if ctx.Done() == nil {
+			time.Sleep(delay)
+		} else if h.s.sleepContext(ctx, delay) != nil {
+			if err := checkPastedOrigin(); err != nil {
+				return markMaybeSent(err)
+			}
+			return keepPasted()
+		}
 		if noHooks(t.engine) {
 			draft := it.Text
 			if draft == "" && len(it.Images) > 0 {
 				draft = it.Images[len(it.Images)-1]
 			}
-			if wait := h.s.noHookEnterWait(t.prompt, t.name, termID, draft); wait != "" {
+			if wait := h.s.noHookEnterWait(ctx, t.prompt, t.name, termID, draft); wait != "" {
 				return markMaybeSent(errNoEnter{msg: wait + "；在终端里处理后自己按回车"})
 			}
 		}
-		perm, dialog := h.screenDialogBlock(t, hooked, false)
+		perm, dialog := h.screenDialogBlockContext(ctx, t, hooked, false)
 		if err := checkPastedOrigin(); err != nil {
 			return markMaybeSent(err)
 		}
-		if perm {
-			if err := q.keepPasted(t.run, it, mark); err != nil {
-				return markMaybeSent(err)
-			}
-			return errPasted
-		} else if dialog {
+		if perm || ctx.Err() != nil {
+			return keepPasted()
+		}
+		if dialog {
 			return markMaybeSent(errNoEnter{msg: dialogNoEnter, dialog: true})
 		}
-		if err := h.submitPTY(q, t, it); err != nil {
+		if err := h.submitPTY(ctx, q, t, it); err != nil {
+			if err == errPasted || isNotSent(err) {
+				if err := checkPastedOrigin(); err != nil {
+					return markMaybeSent(err)
+				}
+				return keepPasted()
+			}
 			return markMaybeSent(err)
 		}
 	}
@@ -948,11 +1092,14 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 
 // A clear can take effect even if loomd dies before the Enter acknowledgement.
 // Save its fence at the existing queue checkpoint before writing the key.
-func (h *queueHub) submitPTY(q *runQueue, t target, it queueItem) error {
+func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queueItem) error {
 	if t.engine != "codex" || !it.clearsSession(t.engine) {
 		input := q.submissionInput(t.manifest, it)
+		if ctx.Err() != nil {
+			return errPasted
+		}
 		at := time.Now()
-		if err := queueWriteAgentInput(h.s, t.info, []byte("\r"), true); err != nil {
+		if err := queueWriteAgentInput(h.s, ctx, t.info, []byte("\r"), true); err != nil {
 			return err
 		}
 		q.submitted(at, input)
@@ -969,7 +1116,7 @@ func (h *queueHub) submitPTY(q *runQueue, t target, it queueItem) error {
 			return fmt.Errorf("保存会话切换状态失败，没有按回车：%w", err)
 		}
 	}
-	if err := queueWriteAgentInput(h.s, t.info, []byte("\r"), true); err != nil {
+	if err := queueWriteAgentInput(h.s, ctx, t.info, []byte("\r"), true); err != nil {
 		if q.doc.CodexClear != before.CodexClear && !errors.Is(err, errAgentInputUnknown) {
 			fenced := q.doc
 			q.doc = before
@@ -987,46 +1134,46 @@ func (h *queueHub) submitPTY(q *runQueue, t target, it queueItem) error {
 // waitImagePaste pauses after pasting a native image path into a CLI so async
 // disk reads render an [Image #N] chip before the next image, text, or Enter.
 // Exits immediately once the chip count increases or a dialog takes the screen;
-// returns ok=false if the server is shutting down.
-func (s *Server) waitImagePaste(termID, engine string, beforeCount int) (int, bool) {
-	if !s.sleep(s.timing.ImagePasteGap) {
-		return beforeCount + 1, false
+// the caller retains the partial paste on cancellation or shutdown.
+func (s *Server) waitImagePaste(ctx context.Context, termID, engine string, beforeCount int) (int, error) {
+	if err := s.sleepContext(ctx, s.timing.ImagePasteGap); err != nil {
+		return beforeCount + 1, err
 	}
 	if (engine != "claude" && engine != "codex") || termID == "" {
-		return beforeCount + 1, true
+		return beforeCount + 1, nil
 	}
 	deadline := time.Now().Add(s.timing.ImagePasteSettle)
 	for {
-		screen, err := resumeScreen(s, termID)
+		screen, err := s.screenContext(ctx, termID)
 		if err != nil {
-			return beforeCount + 1, true
+			return beforeCount + 1, nil
 		}
 		if providers.DialogShown(engine, screen.Lines) || (engine == "claude" && providers.ClaudePermissionShown(screen.Lines)) {
-			return beforeCount, true
+			return beforeCount, nil
 		}
 		if n := providers.CountComposerImageChips(engine, screen.Lines); n > beforeCount {
-			return n, true
+			return n, nil
 		}
 		if !time.Now().Before(deadline) {
-			return beforeCount + 1, true
+			return beforeCount + 1, nil
 		}
 		wait := 25 * time.Millisecond
 		if rem := time.Until(deadline); rem < wait {
 			wait = rem
 		}
-		if wait > 0 && !s.sleep(wait) {
-			return beforeCount + 1, false
+		if err := s.sleepContext(ctx, wait); err != nil {
+			return beforeCount + 1, err
 		}
 	}
 }
 
 // notePlaceholder records the placeholder a folded paste got, at the first
 // look that sees the box holding only it.
-func (h *queueHub) notePlaceholder(t target, it *queueItem) {
+func (h *queueHub) notePlaceholder(ctx context.Context, t target, it *queueItem) {
 	if it.Pasted.Placeholder != "" || t.engine != "claude" || !strings.Contains(it.Text, "\n") || t.info.ID == "" {
 		return
 	}
-	screen, err := resumeScreen(h.s, t.info.ID)
+	screen, err := h.s.screenContext(ctx, t.info.ID)
 	if err != nil {
 		return
 	}
@@ -1036,31 +1183,36 @@ func (h *queueHub) notePlaceholder(t target, it *queueItem) {
 	it.Pasted.Placeholder = providers.PastePlaceholderWithImages(t.engine, screen.Lines, it.Text, len(it.Images))
 }
 
-// enterPasted is 「发送（回车）」 of the pasted head it: only the Enter its
-// paste is missing, once the dialog is gone and the input box holds exactly
-// this message (never a second paste, never the user's own draft: BG200-01);
-// q is locked. sent says the user sent it in the terminal meanwhile.
-func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, err error) {
+// enterPasted sends only the missing Enter. As in pastedSent, a false
+// locked result means the caller no longer owns q.mu.
+func (h *queueHub) enterPasted(ctx context.Context, q *runQueue, t target, it queueItem) (sent, locked bool, err error) {
 	if it.Target != nil {
 		if err := h.checkIdentity(q, t, it); err != nil {
-			return false, markNotSent(err)
+			return false, true, markNotSent(err)
 		}
 	}
 	if why := h.debateHold(t, it); why != "" {
-		return false, markNotSent(errHeld{why})
+		return false, true, markNotSent(errHeld{why})
 	}
-	// Scan the transcript outside q.mu before acquiring lockSubmit to avoid
-	// stalling queue operations and preserve q.mu -> lockSubmit lock ordering.
-	var out, edited, loading bool
-	var freshRev string
+	var scan pastedCheck
 	if p := q.pastedHead(); p != nil && p.ID == it.ID {
 		if parked, err := q.syncPastedOwner(&t); err != nil {
-			return false, markNotSent(err)
+			return false, true, markNotSent(err)
 		} else if parked {
-			return false, markNotSent(errHeld{detachedQueueHold})
+			return false, true, markNotSent(errHeld{detachedQueueHold})
 		}
-		out, edited, _, freshRev, loading = q.pastedSent(t)
+		scan, locked = q.pastedSent(ctx, t)
+		if !locked {
+			return false, false, ctx.Err()
+		}
 	}
+	sent, err = h.submitPasted(ctx, q, t, it, scan)
+	return sent, true, err
+}
+
+// Recheck the queue after scanning outside its lock. Only submit an exact
+// match in the original composer, never an edited draft or a new session.
+func (h *queueHub) submitPasted(ctx context.Context, q *runQueue, t target, it queueItem, scan pastedCheck) (sent bool, err error) {
 	if q.interrupting {
 		return false, markNotSent(errHeld{"「打断并发送」还在进行，稍后再试"})
 	}
@@ -1093,16 +1245,19 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 	if p := q.pastedHead(); p != nil && p.ID != cur.ID {
 		return false, markNotSent(errHeld{pastedHold})
 	}
-	if out {
-		mark := loading || (freshRev != "" && freshRev != t.rev)
-		return true, q.pastedOut(t.run, cur, edited, mark)
+	if scan.sent {
+		return true, q.pastedOut(t.run, cur, scan.edited, scan.needsSubmission(t))
 	}
 	it = cur
 	if it.Parked {
 		return false, markNotSent(errHeld{detachedQueueHold})
 	}
 	if t.info.ID != "" {
-		defer h.s.lockSubmit(t.info.ID)()
+		unlock, err := h.s.lockSubmitContext(ctx, t.info.ID)
+		if err != nil {
+			return false, markNotSent(err)
+		}
+		defer unlock()
 	}
 	checkDraftOwner := func() error {
 		if err := it.Pasted.checkCurrent(t.run); err != nil {
@@ -1123,14 +1278,14 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 		return false, markNotSent(errHeld{why})
 	}
 	if p := q.pastedHead(); p != nil && p.ID == it.ID {
-		if out, edited := q.pastedSentLocked(t); out {
+		if out, edited := q.pastedSentLocked(ctx, t); out {
 			return true, q.pastedOut(t.run, it, edited, true)
 		}
 	}
-	if perm, dialog := h.screenDialogBlock(t, true, true); perm || dialog {
+	if perm, dialog := h.screenDialogBlockContext(ctx, t, true, true); perm || dialog {
 		return false, markNotSent(errDialog)
 	}
-	screen, err := resumeScreen(h.s, t.info.ID)
+	screen, err := h.s.screenContext(ctx, t.info.ID)
 	state := providers.PasteUnknown
 	if err == nil {
 		state = providers.PastedInBoxWithImages(t.engine, screen.Lines, it.Text, it.Pasted.Placeholder, len(it.Images))
@@ -1156,7 +1311,7 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 		}
 		return false, markNotSent(err)
 	}
-	if err := h.submitPTY(q, t, it); err != nil {
+	if err := h.submitPTY(ctx, q, t, it); err != nil {
 		if !errors.Is(err, errAgentInputUnknown) {
 			err = errors.Join(err, q.refusePTY(t.run, it, queued))
 		}

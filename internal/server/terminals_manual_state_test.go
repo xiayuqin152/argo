@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -83,7 +84,7 @@ func TestTerminalUnmanagedClaudeNativeState(t *testing.T) {
 	// item, shared by Web and Mac, must rearm after item 1 was viewed.
 	screen := "claude-q1.txt"
 	oldScreen := askScreen
-	askScreen = func(*Server, string) (ptyd.Screen, error) {
+	askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		b, err := os.ReadFile(filepath.Join("..", "agent", "providers", "testdata", "dialogs", screen))
 		return ptyd.Screen{Lines: strings.Split(string(b), "\n")}, err
 	}
@@ -212,7 +213,7 @@ func TestManualInputState(t *testing.T) {
 			prev := resumeScreen
 			defer func() { resumeScreen = prev }()
 			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return tc.screen, tc.err }
-			got, ask := new(Server).manualInputState(tc.engine, ptyd.Info{InputAt: tc.input, OutputAt: now}, tc.current, tc.ask, true)
+			got, ask := new(Server).manualInputState(context.Background(), tc.engine, ptyd.Info{InputAt: tc.input, OutputAt: now}, tc.current, tc.ask, true)
 			if got.State != tc.want || (ask != nil) != tc.keepAsk {
 				t.Fatalf("state = %+v ask = %+v, want %s keepAsk=%v", got, ask, tc.want, tc.keepAsk)
 			}
@@ -227,7 +228,7 @@ func TestManualInputState(t *testing.T) {
 		resumeScreen = func(*Server, string) (ptyd.Screen, error) { return busy, nil }
 		info := ptyd.Info{InputAt: old, OutputAt: old.Add(time.Second)}
 		gs := genericTerminalState(info, termSignals{}, now)
-		got, _ := new(Server).manualInputState("codex", info, gs, nil, false)
+		got, _ := new(Server).manualInputState(context.Background(), "codex", info, gs, nil, false)
 		if got.State != state.Working {
 			t.Fatalf("quiet CLI with a live Working indicator: %+v", got)
 		}

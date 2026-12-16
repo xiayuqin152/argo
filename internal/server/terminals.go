@@ -389,22 +389,17 @@ type unmanagedReadOpts struct {
 // callers that read the conversation itself (the adversarial review). The
 // second result is nil without a proven session.
 func (s *Server) unmanagedRead(info ptyd.Info, procs []providers.ForegroundProcess) (*terminalUnmanaged, *unmanagedNative) {
-	return s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{wantUsage: true}, nil)
+	return s.unmanagedReadWithCache(context.Background(), info, procs, unmanagedReadOpts{wantUsage: true}, nil)
 }
 
 // unmanagedPollRead is the read-only observation used by agentHub.poll(): it
 // reuses terminalObservations' cached manual session binding and never blocks
 // on initial OSC replay or triggers side effects such as compact observation.
-func (s *Server) unmanagedPollRead(info ptyd.Info, procs []providers.ForegroundProcess) *terminalUnmanaged {
-	u, _ := s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{pollOnly: true, useBindingCache: true}, nil)
-	return u
+func (s *Server) unmanagedPollRead(ctx context.Context, info ptyd.Info, procs []providers.ForegroundProcess) (*terminalUnmanaged, *unmanagedNative) {
+	return s.unmanagedReadWithCache(ctx, info, procs, unmanagedReadOpts{pollOnly: true, useBindingCache: true}, nil)
 }
 
-func (s *Server) unmanagedReadWith(info ptyd.Info, procs []providers.ForegroundProcess, pollOnly bool) (*terminalUnmanaged, *unmanagedNative) {
-	return s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{pollOnly: pollOnly, useBindingCache: pollOnly, wantUsage: !pollOnly}, nil)
-}
-
-func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.ForegroundProcess, opts unmanagedReadOpts, runTitles *manualRunTitles) (*terminalUnmanaged, *unmanagedNative) {
+func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, procs []providers.ForegroundProcess, opts unmanagedReadOpts, runTitles *manualRunTitles) (*terminalUnmanaged, *unmanagedNative) {
 	if runTitles == nil {
 		runTitles = &manualRunTitles{}
 	}
@@ -433,22 +428,31 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 	var proven *unmanagedNative
 	var session providers.ManualSession
 	now := time.Now()
-	seen := s.terminalSignals(info.ID, owner, !opts.pollOnly)
+	seen := s.terminalSignalsContext(ctx, info.ID, owner, !opts.pollOnly)
+	if ctx.Err() != nil {
+		return nil, nil
+	}
 	var ms providers.ManualSession
 	var ok bool
 	bind := func() (providers.ManualSession, bool, bool) {
 		var managed []string
 		if engine == "claude" {
-			managed = s.managedNativeSessions(info.CwdNow)
+			managed = s.managedNativeSessionsContext(ctx, info.CwdNow)
+			if ctx.Err() != nil {
+				return providers.ManualSession{}, false, false
+			}
 		}
 		return bindManualSessionFor(unmanagedBindManualSession, unmanagedBindManualSessionProbe, engine, procs, managed...)
 	}
 	if opts.useBindingCache {
-		ms, ok = s.terminalObservations.manualSessionProbe(info, engine, ownerPID, ownerStart, bind)
+		ms, ok = s.terminalObservations.manualSessionProbeContext(ctx, info, engine, ownerPID, ownerStart, bind)
 	} else {
 		detectStart := time.Now()
 		var degraded bool
 		ms, ok, degraded = bind()
+		if ctx.Err() != nil {
+			return nil, nil
+		}
 		if ok {
 			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
 		} else if !degraded {
@@ -475,8 +479,8 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 		}
 		// The bound transcript is read by the managed parsers; until its first
 		// read finished the terminal signals stand alone.
-		if snap, snapOK := s.manualTails.SnapshotContext(s.ctx, ms); snapOK {
-			settled := s.settleManualWorkflows(snap, ms, info, seen, now)
+		if snap, snapOK := s.manualTails.SnapshotContext(ctx, ms); snapOK {
+			settled := s.settleManualWorkflows(ctx, snap, ms, info, seen, now)
 			native = &settled
 			if len(native.Agents) > 0 {
 				lead := native.Agents[0]
@@ -491,6 +495,9 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 					u.Effort = lead.Effort
 				}
 			}
+		}
+		if ctx.Err() != nil {
+			return nil, nil
 		}
 		if !opts.pollOnly {
 			ms = unmanagedEnrichManualSession(ms, opts.wantUsage)
@@ -565,7 +572,7 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 	}
 	recorded := native != nil && len(native.Agents) > 0 && !native.Agents[0].StatusAt.IsZero()
 	u.hasNative = recorded
-	gs, u.Ask = s.manualInputState(engine, info, gs, u.Ask, recorded)
+	gs, u.Ask = s.manualInputState(ctx, engine, info, gs, u.Ask, recorded)
 	if opts.pollOnly {
 		u.State, u.StateText, u.StateAt, u.Attention = string(gs.State), gs.StateText, gs.StateAt, gs.Attention
 		return u, proven
@@ -577,9 +584,9 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 		}
 	}
 	u.State, u.StateText, u.StateAt, u.Attention = string(gs.State), gs.StateText, gs.StateAt, gs.Attention
-	u.waitingCurrent = s.manualWaitingIDs(info, u, owner, native)
-	u.WaitingIDs = s.terminalObservations.waiting(info.ID, u.waitingCurrent, nil)
-	u.Unread = len(u.WaitingIDs) > 0
+	if !s.observeManualWaiting(ctx, info, u, native) {
+		return nil, nil
+	}
 	if gs.State == state.Waiting {
 		u.Attention = state.Attention(state.Waiting, u.Unread, gs.StateAt, now)
 	}
@@ -591,6 +598,10 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 // A second managed CLI in this directory owns its own native session; its
 // new transcript must never be mistaken for a hand-started CLI's /clear.
 func (s *Server) managedNativeSessions(cwd string) []string {
+	return s.managedNativeSessionsContext(context.Background(), cwd)
+}
+
+func (s *Server) managedNativeSessionsContext(ctx context.Context, cwd string) []string {
 	if s.agents == nil {
 		return nil
 	}
@@ -604,7 +615,9 @@ func (s *Server) managedNativeSessions(cwd string) []string {
 	s.agents.mu.Unlock()
 	var ids []string
 	for _, entry := range entries {
-		entry.mu.Lock()
+		if entry.mu.LockContext(ctx) != nil {
+			return nil
+		}
 		m := entry.manifest
 		entry.mu.Unlock()
 		if m.Profile.Engine == "claude" && (cwd == "" || paths.SameDir(m.CWD, cwd)) {
@@ -644,7 +657,11 @@ func AgentRunOf(info ptyd.Info) string {
 }
 
 func (s *Server) terminalView(info ptyd.Info) terminalView {
-	return s.terminalViewCached(info, nil, time.Now().Add(listLoadWait))
+	return s.terminalViewContext(context.Background(), info)
+}
+
+func (s *Server) terminalViewContext(ctx context.Context, info ptyd.Info) terminalView {
+	return s.terminalViewCachedWithPID(ctx, info, 0, nil, time.Now().Add(listLoadWait))
 }
 
 type externalWorkspaceEntry struct {
@@ -849,11 +866,14 @@ const agentLoadingText = "正在读取"
 // whose first transcript read has not finished by wait is returned as 「正在读取」
 // instead of making the listing wait for it.
 func (s *Server) terminalViewCached(info ptyd.Info, cache *setupSummaryCache, wait time.Time) terminalView {
-	return s.terminalViewCachedWithPID(info, 0, cache, wait)
+	return s.terminalViewCachedWithPID(context.Background(), info, 0, cache, wait)
 }
 
-func (s *Server) terminalViewCachedWithPID(info ptyd.Info, pid int, cache *setupSummaryCache, wait time.Time) terminalView {
-	v := s.terminalViewBase(info, pid, cache, wait)
+func (s *Server) terminalViewCachedWithPID(ctx context.Context, info ptyd.Info, pid int, cache *setupSummaryCache, wait time.Time) terminalView {
+	v := s.terminalViewBase(ctx, info, pid, cache, wait)
+	if ctx.Err() != nil {
+		return terminalView{}
+	}
 	if cache == nil {
 		cache = &setupSummaryCache{}
 	}
@@ -863,7 +883,7 @@ func (s *Server) terminalViewCachedWithPID(info ptyd.Info, pid int, cache *setup
 
 // terminal.list uses the same foreground state and titles as the HTTP view
 // without resolving worktree setup, which isn't part of its response.
-func (s *Server) terminalViewBase(info ptyd.Info, pid int, cache *setupSummaryCache, wait time.Time) terminalView {
+func (s *Server) terminalViewBase(ctx context.Context, info ptyd.Info, pid int, cache *setupSummaryCache, wait time.Time) terminalView {
 	if info.External && info.WS == "" {
 		info = s.resolveExternalTerminal(info, "")
 	}
@@ -886,7 +906,7 @@ func (s *Server) terminalViewBase(info ptyd.Info, pid int, cache *setupSummaryCa
 		// authoritative (old launch metadata has no Leader); the launch-time
 		// metadata and the terminal's own creation time are the fallback when
 		// the run is unreadable.
-		if man, err := s.agents.manifest(m.Run); err == nil {
+		if man, err := s.agents.manifestContext(ctx, m.Run); err == nil {
 			binding := providers.BindExplicit(man)
 			a.Session = binding.SessionID
 			a.Source = sessionSourceOf(man.Profile.Engine, binding)
@@ -898,9 +918,9 @@ func (s *Server) terminalViewBase(info ptyd.Info, pid int, cache *setupSummaryCa
 				v.Title = man.Title
 			}
 		}
-		if !s.agents.ensureLoadedBy(m.Run, wait) {
+		if !s.agents.ensureLoadedByContext(ctx, m.Run, wait) {
 			a.View = state.View{Text: agentLoadingText}
-		} else if team, _, err := s.agents.teamWithInfo(m.Run, info.ID, &info, pid, false); err == nil {
+		} else if team, _, err := s.agents.teamWithEvent(ctx, m.Run, info.ID, &info, pid, false, nil); err == nil {
 			if !v.Pinned {
 				v.Title = team.Title
 			}
@@ -922,7 +942,11 @@ func (s *Server) terminalViewBase(info ptyd.Info, pid int, cache *setupSummaryCa
 			opts.useBindingCache = true
 		}
 		procs := s.terminalObservations.foreground(info, runTitles.foregroundReader())
-		if u, _ := s.unmanagedReadWithCache(info, procs, opts, runTitles); u != nil {
+		u, _ := s.unmanagedReadWithCache(ctx, info, procs, opts, runTitles)
+		if ctx.Err() != nil {
+			return terminalView{}
+		}
+		if u != nil {
 			v.Unmanaged = u
 		} else {
 			r, proc := remoteOf(procs)
@@ -968,8 +992,11 @@ func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if (ws == "" || info.WS == ws) && (!q.Has("context") || info.Context == ctxName) {
-			out = append(out, s.terminalViewCachedWithPID(info, pid, setupCache, wait))
+			out = append(out, s.terminalViewCachedWithPID(r.Context(), info, pid, setupCache, wait))
 		}
+	}
+	if r.Context().Err() != nil {
+		return
 	}
 	s.remotes.keep(alive)
 	s.terminalObservations.keep(alive)
@@ -977,14 +1004,18 @@ func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getTerminal(w http.ResponseWriter, r *http.Request) {
-	info, err := s.PTY.GetContext(r.Context(), r.PathValue("id"))
+	ctx := r.Context()
+	info, pid, err := s.PTY.GetWithPIDContext(ctx, r.PathValue("id"))
 	if err != nil {
-		if r.Context().Err() == nil {
+		if ctx.Err() == nil {
 			fail(w, err)
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, s.terminalView(info))
+	v := s.terminalViewCachedWithPID(ctx, info, pid, nil, time.Now().Add(listLoadWait))
+	if ctx.Err() == nil {
+		writeJSON(w, http.StatusOK, v)
+	}
 }
 
 // searchTerminals searches the replay buffers of every terminal of one
@@ -1615,36 +1646,58 @@ type terminalInput struct {
 	modelSwitch bool      // in-place /model switch of a hand-started Claude (agent_model.go)
 }
 
+func (in terminalInput) text() string {
+	if in.Data == nil {
+		return ""
+	}
+	return *in.Data
+}
+
 func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
 	var body terminalInput
 	if err := decode(r, 1<<20, &body); err != nil {
 		fail(w, markNotSent(err))
 		return
 	}
-	images, err := checkQueueImages(body.Images)
-	if err != nil {
-		fail(w, markNotSent(err))
+	if body.Data == nil && len(body.Images) == 0 {
+		fail(w, markNotSent(invalid("缺少 data")))
 		return
 	}
-	body.Images = images
-	if body.Data == nil {
-		if len(body.Images) == 0 {
-			fail(w, markNotSent(invalid("缺少 data")))
-			return
-		}
-		empty := ""
-		body.Data = &empty
+	if err := s.writeTerminalInputContext(r.Context(), r.PathValue("id"), body); err != nil {
+		writeTerminalInputErr(w, r, err)
+		return
 	}
-	err = s.writeTerminalInput(r.PathValue("id"), body)
-	// A dialog seen tells the page what was typed (FT142-02): "dialog"
-	// nothing, the command may still go later; "dialog_enter" the paste,
-	// without Enter. Any other refusal of the guard is "guard" (BG205-01);
-	// the page shows error as it is either way.
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func uncertainInput(err error) bool {
+	var maybe errMaybeSent
+	return errors.As(err, &maybe) || errors.Is(err, errAgentInputUnknown)
+}
+
+// /input and manual /model share the same guarded paste and Enter. A
+// refusal before any paste permits another attempt, a partial write does not.
+func writeTerminalInputErr(w http.ResponseWriter, r *http.Request, err error) {
+	var postPaste postPasteErr
+	pasted := errors.As(err, &postPaste)
+	if uncertainInput(err) {
+		keepAttempt(w)
+		writeError(w, http.StatusConflict, withCode(errors.New("终端写入结果未确认，请先在终端核对并手动处理，不要重复发送"), "guard"))
+		return
+	}
+	if pasted {
+		keepAttempt(w)
+		if errors.Is(err, r.Context().Err()) {
+			err = guardRefusal(errAgentWaitingEnter, "请求已取消，请勿重复粘贴")
+		}
+	} else if errors.Is(err, r.Context().Err()) {
+		return
+	}
 	var refused refusal
 	if errors.As(err, &refused) {
-		code := "guard"
-		if refused.code != "" {
-			code = refused.code
+		code := refused.code
+		if code == "" {
+			code = "guard"
 		}
 		if refused.dialog {
 			code = "dialog"
@@ -1653,64 +1706,68 @@ func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		resp := map[string]any{"error": refused.Error(), "code": code}
-		if refused.stage == errAgentWaiting {
+		if !pasted && refused.stage == errAgentWaiting {
 			resp["notSent"] = true
 		}
 		writeJSON(w, http.StatusConflict, resp)
 		return
 	}
-	if err != nil {
-		var held errHeld
-		var postPaste postPasteErr
-		if errors.As(err, &held) {
-			if errors.As(err, &postPaste) {
-				writeError(w, http.StatusConflict, err)
-				return
-			}
-			apierr.WriteBody(w, http.StatusConflict, apierr.BodyOf(err), map[string]any{"notSent": true})
+	var held errHeld
+	var remote *ptyd.RemoteError
+	switch {
+	case errors.Is(err, errWakeOrigin):
+		err = withCode(err, "session_changed")
+	case errors.Is(err, errWakeClosed):
+		err = withCode(err, "terminal_exited")
+	case errors.Is(err, errProgramInput):
+		err = withCode(err, "program_input")
+	case errors.As(err, &held), errors.As(err, &remote) && remote.Code() == "terminal_exited":
+	default:
+		if !pasted {
+			fail(w, err)
 			return
 		}
-		if errors.Is(err, errProgramInput) {
-			if errors.As(err, &postPaste) {
-				writeError(w, http.StatusConflict, err)
-				return
-			}
-			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errProgramInput.Error(), Code: "program_input"}, map[string]any{"notSent": true})
-			return
-		}
-		var remote *ptyd.RemoteError
-		if errors.As(err, &remote) && remote.Code() == "terminal_exited" {
-			if errors.As(err, &postPaste) {
-				writeError(w, http.StatusConflict, err)
-				return
-			}
-			writeError(w, http.StatusConflict, markNotSent(err))
-			return
-		}
-		fail(w, err)
-		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	if !pasted {
+		err = markNotSent(err)
+	}
+	writeError(w, http.StatusConflict, err)
 }
 
-// writeTerminalInput is shared by page input and deferred origin messages.
-// The submit lock covers both the state check and the existing read-before-write guards.
+// Tests can supply the live CLI identity without inspecting host processes.
+var terminalInputUnmanaged = (*Server).unmanagedOf
+
+// Deferred origin messages have no HTTP request lifetime.
 func (s *Server) writeTerminalInput(id string, body terminalInput) error {
+	return s.writeTerminalInputContext(context.Background(), id, body)
+}
+
+// The submit lock covers both the state check and the existing read-before-write guards.
+func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body terminalInput) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(body.Images) > 0 {
 		images, err := checkQueueImages(body.Images)
 		if err != nil {
-			return err
+			return markNotSent(err)
 		}
 		body.Images = images
 	}
-	raw := ""
-	if body.Data != nil {
-		raw = *body.Data
-	}
 	user := body.User == nil || *body.User
-	write := func(data []byte, _ error) error {
-		return s.PTY.InputOrigin(id, data, user)
+	var managed *ptyd.Info
+	// The identity, dialog and draft checks can themselves take time. Check
+	// again after those checks, immediately before starting the PTY mutation.
+	send := func(data []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if managed != nil {
+			return s.writeAgentInputContext(ctx, *managed, data, user)
+		}
+		return s.writeOriginInput(ctx, id, data, user)
 	}
+	write := func(data []byte, _ error) error { return send(data) }
 	engine := ""
 	var pending *compactPending
 	var resolvedAlive bool
@@ -1718,21 +1775,23 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 	if body.Submit || body.Guard || body.Program || body.automatic || body.Target != nil || len(body.Images) > 0 {
 		// One submit at a time per terminal, from the paste to its Enter
 		// (BG57-02), and none while its CLI is taken over (BG138-01).
-		defer s.lockSubmit(id)()
+		unlock, err := s.lockSubmitContext(ctx, id)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		if s.isAdopting(id) {
 			return errHeld{"这个终端里的 CLI 正在转为托管，没有发送"}
 		}
 		// Capture this semantic input's target once under the submit lock.
 		// Plain HTTP data is the keyboard fallback and stays raw, like WS.
-		info, err := s.PTY.Get(id)
+		info, err := s.PTY.GetContext(ctx, id)
 		if err != nil {
 			return err
 		}
 		resolvedAlive = info.Alive
 		if agentOf(info) != nil {
-			write = func(data []byte, _ error) error {
-				return s.writeAgentInput(info, data, user)
-			}
+			managed = &info
 		}
 		var cli *noHookCLI
 		if body.automatic && !info.Alive {
@@ -1740,33 +1799,33 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 		}
 		if m := agentOf(info); m != nil {
 			if body.automatic {
-				man, err := s.agents.manifest(m.Run)
+				man, err := s.agents.manifestContext(ctx, m.Run)
 				if err != nil {
 					return err
 				}
 				if !body.origin.Matches(managedOrigin(man)) {
 					return errWakeOrigin
 				}
-				v, err := s.agents.team(m.Run, id)
+				v, _, err := s.agents.teamWithEvent(ctx, m.Run, id, &info, 0, false, nil)
 				if err != nil {
 					return err
 				}
-				if v.State != state.Done || len(v.Asks) > 0 || !s.composerIdle(id, man.Profile) {
+				if v.State != state.Done || len(v.Asks) > 0 || !s.composerIdleContext(ctx, id, man.Profile) {
 					return errHeld{"源 Agent 正忙、有草稿或在等你，条件结果继续等待"}
 				}
 			} else if body.Target != nil && info.Alive {
-				if man, err := s.agents.manifest(m.Run); err == nil {
+				if man, err := s.agents.manifestContext(ctx, m.Run); err == nil {
 					origin := managedOrigin(man)
 					resolvedTarget = &origin
 				}
 			}
 			engine = m.Engine
 			if noHooks(m.Engine) {
-				p, err := s.runProfile(m.Run)
+				man, err := s.agents.manifestContext(ctx, m.Run)
 				if err != nil {
 					return err
 				}
-				cli = &noHookCLI{kind: providers.ComposerKind(p), name: profileName(p), engine: m.Engine, managed: &info}
+				cli = &noHookCLI{kind: providers.ComposerKind(man.Profile), name: profileName(man.Profile), engine: m.Engine}
 			}
 		} else if !body.automatic && !body.compact {
 			uEngine, uProcess, uName, uIdentity, _ := s.unmanagedIdentity(info)
@@ -1781,7 +1840,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 					cli = &noHookCLI{kind: providers.ComposerKind(p), name: profileName(p), engine: uEngine, byHand: true}
 				}
 			}
-		} else if u := s.unmanagedOf(info); u != nil {
+		} else if u := terminalInputUnmanaged(s, info); u != nil {
 			engine = u.Engine
 			if body.automatic && !body.origin.Matches(u.identity) {
 				return errWakeOrigin
@@ -1795,13 +1854,13 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 				if u.Engine != "claude" {
 					return invalid("这个 CLI 的 /model 不带模型名，请用「打开 /model」在终端里选")
 				}
-				if screen, serr := resumeScreen(s, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
+				if screen, serr := s.screenContext(ctx, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
 					return dialogRefusal(errAgentWaiting)
 				}
 				if u.State == string(state.Waiting) || u.Ask != nil {
 					return errHeld{"Agent 正在等你回答，回答后再切换模型"}
 				}
-				if u.State == string(state.Working) && (u.hasNative || !s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process})) {
+				if u.State == string(state.Working) && (u.hasNative || !s.composerIdleContext(ctx, id, model.Profile{Engine: u.Engine, Command: u.Process})) {
 					return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
 				}
 			}
@@ -1825,12 +1884,12 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 					return errHeld{why}
 				}
 			}
-			if body.automatic && !s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process}) {
+			if body.automatic && !s.composerIdleContext(ctx, id, model.Profile{Engine: u.Engine, Command: u.Process}) {
 				if body.compact {
 					return errHeld{compactDraftHeld}
 				}
 				if body.modelSwitch {
-					if screen, serr := resumeScreen(s, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || (u.Engine == "claude" && providers.ClaudePermissionShown(screen.Lines))) {
+					if screen, serr := s.screenContext(ctx, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || (u.Engine == "claude" && providers.ClaudePermissionShown(screen.Lines))) {
 						return dialogRefusal(errAgentWaiting)
 					}
 					return errHeld{"终端输入框里有你还没发出的内容或正显示对话框，请先处理后再切换模型"}
@@ -1852,16 +1911,17 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 		}
 		if cli != nil {
 			// A CLI without hooks: its recognised input box (BG32-01).
-			draft := strings.TrimSuffix(strings.TrimPrefix(raw, pasteStart), pasteEnd)
+			draft := strings.TrimSuffix(strings.TrimPrefix(body.text(), pasteStart), pasteEnd)
 			if draft == "" && len(body.Images) > 0 {
 				draft = body.Images[len(body.Images)-1]
 			}
 			allowDraft := !body.Submit && !body.automatic
 			write = func(data []byte, stage error) error {
+				input := func() error { return send(data) }
 				if stage == errAgentWaitingEnter && !(len(data) == 1 && data[0] == '\r') {
-					return s.writeNoHookFollowup(*cli, id, data, user)
+					return s.writeNoHookFollowup(ctx, *cli, id, input)
 				}
-				return s.writeNoHook(*cli, id, data, user, stage, draft, allowDraft)
+				return s.writeNoHook(ctx, *cli, id, stage, draft, allowDraft, input)
 			}
 		} else if engine != "" {
 			allowDraft := !body.Submit && !body.automatic
@@ -1872,7 +1932,10 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 			}
 			write = func(data []byte, waiting error) error {
 				if waiting == errAgentWaitingEnter && body.Target == nil && !body.automatic {
-					fresh, gerr := s.PTY.Get(info.ID)
+					fresh, gerr := s.PTY.GetContext(ctx, info.ID)
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
 					if gerr != nil || !fresh.Alive {
 						return guardRefusal(waiting, "终端已退出")
 					}
@@ -1890,7 +1953,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 						}
 					}
 				}
-				return s.quickWrite(info, engine, data, user, waiting, allowDraft, allowParkedEmpty)
+				return s.quickWrite(ctx, info, engine, waiting, allowDraft, allowParkedEmpty, func() error { return send(data) })
 			}
 		}
 	}
@@ -1899,8 +1962,11 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 		write = func(data []byte, stage error) error {
 			// Recheck before both paste and Enter while still holding the
 			// submit lock: the CLI may exit or /resume during enterDelay.
-			info, err := s.PTY.Get(id)
+			info, err := s.PTY.GetContext(ctx, id)
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return guardRefusal(stage, "无法核对原 Agent 身份（"+err.Error()+"）")
 			}
 			var u *terminalUnmanaged
@@ -1911,7 +1977,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 				if body.modelSwitch {
 					return errWakeOrigin
 				}
-				man, err := s.agents.manifest(m.Run)
+				man, err := s.agents.manifestContext(ctx, m.Run)
 				if err != nil {
 					return err
 				}
@@ -1919,7 +1985,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 					return errWakeOrigin
 				}
 			} else {
-				u = s.unmanagedOf(info)
+				u = terminalInputUnmanaged(s, info)
 				if u == nil || !body.origin.Matches(u.identity) {
 					if body.compact {
 						return guardRefusal(stage, compactMovedWhy)
@@ -1936,13 +2002,13 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 				}
 			}
 			if body.modelSwitch && stage == errAgentWaiting {
-				if screen, serr := resumeScreen(s, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
+				if screen, serr := s.screenContext(ctx, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
 					return dialogRefusal(stage)
 				}
 				if u.State == string(state.Waiting) || u.Ask != nil {
 					return errHeld{"Agent 正在等你回答，回答后再切换模型"}
 				}
-				idle := s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process})
+				idle := s.composerIdleContext(ctx, id, model.Profile{Engine: u.Engine, Command: u.Process})
 				if u.State == string(state.Working) && (u.hasNative || !idle) {
 					return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
 				}
@@ -1957,7 +2023,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 				if why := compactHold(u); why != "" {
 					return errHeld{why}
 				}
-				if !s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process}) {
+				if !s.composerIdleContext(ctx, id, model.Profile{Engine: u.Engine, Command: u.Process}) {
 					return errHeld{compactDraftHeld}
 				}
 				p, why := s.beginCompact(id, u, time.Now())
@@ -1971,7 +2037,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 				if !terminalContinueCurrent(u, native, body.errorAt) {
 					return guardRefusal(stage, "原上游错误已不再等待续跑")
 				}
-				if stage == errAgentWaiting && !s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process}) {
+				if stage == errAgentWaiting && !s.composerIdleContext(ctx, id, model.Profile{Engine: u.Engine, Command: u.Process}) {
 					return guardRefusal(stage, "Agent 输入框有内容或有对话框，已停止自动续跑")
 				}
 			}
@@ -1993,23 +2059,35 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 					err = errWakeOrigin
 				}
 			} else {
-				err = s.verifyChatTarget(id, *body.Target)
+				err = s.verifyChatTargetContext(ctx, id, *body.Target)
 			}
 			if err != nil {
 				return chatTargetRefusal(stage, err)
 			}
 			if stage == errAgentWaiting && body.Submit {
-				if err := s.waitChatDraft(id, *body.Target); err != nil {
+				if err := s.waitChatDraftContext(ctx, id, *body.Target); err != nil {
 					return err
 				}
 			}
 			return guarded(data, stage)
 		}
 	}
+	return s.writeTerminalParts(ctx, id, engine, body, write)
+}
+
+// The caller holds the submit lock across all parts of a submission.
+func (s *Server) writeTerminalParts(ctx context.Context, id, engine string, body terminalInput, guarded func([]byte, error) error) error {
+	write := func(data []byte, stage error) error {
+		// Cancellation can race the timer or arrive while waiting for a previous part.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return guarded(data, stage)
+	}
 	wroteAny := false
 	chipCount := 0
 	if len(body.Images) > 0 && (engine == "claude" || engine == "codex") {
-		if screen, serr := resumeScreen(s, id); serr == nil {
+		if screen, serr := s.screenContext(ctx, id); serr == nil {
 			chipCount = providers.CountComposerImageChips(engine, screen.Lines)
 		}
 	}
@@ -2025,36 +2103,41 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 		}
 		return err
 	}
-	for _, img := range body.Images {
+	raw := body.text()
+	writeText := len(body.Images) == 0 || (raw != "" && raw != pasteStart+pasteEnd)
+	for i, img := range body.Images {
 		if err := write(bracketedPaste(img+" "), stage()); err != nil {
 			return wrapErr(err)
 		}
 		wroteAny = true
-		var ok bool
-		chipCount, ok = s.waitImagePaste(id, engine, chipCount)
-		if !ok {
-			return wrapErr(errors.New("Argo 正在退出"))
+		var err error
+		chipCount, err = s.waitImagePaste(ctx, id, engine, chipCount)
+		if err != nil {
+			if i == len(body.Images)-1 && !writeText && !body.Submit {
+				return nil // the copy completed before the settling wait
+			}
+			return wrapErr(err)
 		}
 	}
-	if len(body.Images) == 0 || (raw != "" && raw != pasteStart+pasteEnd) {
+	if writeText {
 		if err := write([]byte(raw), stage()); err != nil {
 			return wrapErr(err)
 		}
-		wroteAny = true
+		wroteAny = wroteAny || raw != ""
 	}
 	if body.Submit {
-		if !s.sleep(s.timing.enterDelay(engine)) {
-			return wrapErr(errors.New("Argo 正在退出"))
+		if err := s.sleepContext(ctx, s.timing.enterDelay(engine)); err != nil {
+			return wrapErr(err)
 		}
 		if err := write([]byte("\r"), errAgentWaitingEnter); err != nil {
-			return postPasteErr{err}
+			return wrapErr(err)
 		}
 	}
 	return nil
 }
 
-// postPasteErr marks an error from the Enter write after the paste bytes were
-// already sent, so HTTP callers omit notSent while non-HTTP callers unwrapping
+// postPasteErr marks a failure after paste bytes were already sent,
+// so HTTP callers omit notSent while non-HTTP callers unwrapping
 // errHeld or refusal stay unaffected.
 type postPasteErr struct{ err error }
 
@@ -2071,19 +2154,16 @@ const automaticInputUnavailable = "Agent 输入框有内容、对话框或尚未
 // input box (Codex approvals and CLIs typed by hand leave no native record).
 // A managed run is also checked against its native record, under the hook's
 // lock.
-func (s *Server) quickWrite(info ptyd.Info, engine string, data []byte, user bool, stage error, allowMultiLineDraft, allowParkedEmptyBox bool) error {
+func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, stage error, allowMultiLineDraft, allowParkedEmptyBox bool, write func() error) error {
 	atInput := func() error {
-		if err := s.screenTakesInputFor(info.ID, engine, stage, allowMultiLineDraft, allowParkedEmptyBox); err != nil {
+		if err := s.screenTakesInputContext(ctx, info.ID, engine, stage, allowMultiLineDraft, allowParkedEmptyBox); err != nil {
 			return err
 		}
-		if agentOf(info) != nil {
-			return s.writeAgentInput(info, data, user)
-		}
-		return s.PTY.InputOrigin(info.ID, data, user)
+		return write()
 	}
 	if m := agentOf(info); m != nil {
 		// The input time before this send: the paste is not an answer.
-		return s.writeUnlessWaiting(m.Run, info.ID, info.InputAt, dialogRefusal(stage), atInput)
+		return s.writeUnlessWaiting(ctx, m.Run, info.ID, info.InputAt, dialogRefusal(stage), atInput)
 	}
 	return atInput()
 }
@@ -2098,8 +2178,15 @@ func (s *Server) screenTakesInput(id, engine string, stage error) error {
 }
 
 func (s *Server) screenTakesInputFor(id, engine string, stage error, allowMultiLineDraft, allowParkedEmptyBox bool) error {
-	screen, err := resumeScreen(s, id)
+	return s.screenTakesInputContext(context.Background(), id, engine, stage, allowMultiLineDraft, allowParkedEmptyBox)
+}
+
+func (s *Server) screenTakesInputContext(ctx context.Context, id, engine string, stage error, allowMultiLineDraft, allowParkedEmptyBox bool) error {
+	screen, err := s.screenContext(ctx, id)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return guardRefusal(stage, "读不到终端画面（"+err.Error()+"）")
 	}
 	eval := func(sc ptyd.Screen) (dialog, atInput bool) {
@@ -2130,7 +2217,7 @@ func (s *Server) screenTakesInputFor(id, engine string, stage error, allowMultiL
 	dialog, atInput := eval(screen)
 	if stage == errAgentWaiting && (engine == "claude" || engine == "codex") {
 		if (dialog && screenNeedsRepaint(engine, screen)) || (!dialog && !atInput) {
-			if fresh, ok := s.repaintAndRescreen(id, screen); ok {
+			if fresh, ok := s.repaintAndRescreenContext(ctx, id, screen); ok {
 				dialog, atInput = eval(fresh)
 			}
 		}
@@ -2150,7 +2237,11 @@ func (s *Server) screenTakesInputFor(id, engine string, stage error, allowMultiL
 // A screen ptyd cannot give (a ptyd from before the screen op) is no dialog
 // seen: those writers keep their state rules alone, as before.
 func (s *Server) dialogOnScreen(id, engine string) bool {
-	screen, err := resumeScreen(s, id)
+	return s.dialogOnScreenContext(context.Background(), id, engine)
+}
+
+func (s *Server) dialogOnScreenContext(ctx context.Context, id, engine string) bool {
+	screen, err := s.screenContext(ctx, id)
 	return err == nil && providers.DialogShown(engine, screen.Lines)
 }
 

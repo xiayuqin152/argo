@@ -8,6 +8,7 @@ package server
 // terminal where the old one was.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -44,7 +45,7 @@ func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	info, err := s.PTY.Get(id)
+	info, err := s.PTY.GetContext(r.Context(), id)
 	if err != nil {
 		fail(w, err)
 		return
@@ -54,7 +55,7 @@ func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 		adoptRefuse(w, "managed", "它已经是 Argo 托管的 Agent")
 		return
 	}
-	u, _ := s.takeoverAgent(info, false)
+	u, _ := s.takeoverAgent(r.Context(), info, false)
 	if u == nil || exitCommand[u.Session.Engine] == "" {
 		adoptRefuse(w, "no_session", "没认出它的会话，无法转托管")
 		return
@@ -142,7 +143,7 @@ type adoptView struct {
 // process and start identity as they were before the keys; ok false:
 // refused, the response written.
 func (s *Server) exitForTakeover(w http.ResponseWriter, r *http.Request, info ptyd.Info, u *terminalUnmanaged, cmd string) (pid int, start string, ok bool) {
-	if !s.submitTakeover(w, r, info, u, cmd, s.readTakeoverForeground, s.PTY.InputOrigin) {
+	if !s.submitTakeover(w, r, info, u, cmd, s.readTakeoverForeground, s.writeOriginInput) {
 		return 0, "", false
 	}
 	return u.identity.PID, u.identity.Start, true
@@ -159,24 +160,24 @@ type takeoverForeground struct {
 
 // Neither the original plan nor a later write may use a cached binding. Under
 // the submit lock skip display enrichment and waiting for signal replay.
-func (s *Server) takeoverAgent(info ptyd.Info, locked bool) (*terminalUnmanaged, []providers.ForegroundProcess) {
+func (s *Server) takeoverAgent(ctx context.Context, info ptyd.Info, locked bool) (*terminalUnmanaged, []providers.ForegroundProcess) {
 	if !info.Alive || info.PID <= 0 {
 		return nil, nil
 	}
 	procs := providers.ForegroundProcesses(info.PID)
-	u, _ := s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{pollOnly: locked, requireLiveBinding: true}, nil)
+	u, _ := s.unmanagedReadWithCache(ctx, info, procs, unmanagedReadOpts{pollOnly: locked, requireLiveBinding: true}, nil)
 	if u == nil || !u.identity.Valid() {
 		return nil, nil
 	}
 	return u, procs
 }
 
-func (s *Server) readTakeoverForeground(original ptyd.Info) (takeoverForeground, error) {
-	info, err := s.PTY.Get(original.ID)
+func (s *Server) readTakeoverForeground(ctx context.Context, original ptyd.Info) (takeoverForeground, error) {
+	info, err := s.PTY.GetContext(ctx, original.ID)
 	if err != nil || info.PID != original.PID || agentOf(info) != nil {
 		return takeoverForeground{}, err
 	}
-	u, procs := s.takeoverAgent(info, true)
+	u, procs := s.takeoverAgent(ctx, info, true)
 	if u == nil {
 		return takeoverForeground{}, nil
 	}
@@ -191,27 +192,30 @@ func (s *Server) readTakeoverForeground(original ptyd.Info) (takeoverForeground,
 }
 
 func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info ptyd.Info, original *terminalUnmanaged, cmd string,
-	read func(ptyd.Info) (takeoverForeground, error), write func(string, []byte, bool) error) (ok bool) {
-	id := info.ID
-	defer s.lockSubmit(id)()
+	read func(context.Context, ptyd.Info) (takeoverForeground, error), write func(context.Context, string, []byte, bool) error) (ok bool) {
+	ctx, id := r.Context(), info.ID
+	unlock, err := s.lockSubmitContext(ctx, id)
+	if err != nil {
+		fail(w, err)
+		return false
+	}
+	defer unlock()
 	if s.isAdopting(id) {
 		adoptRefuse(w, "busy", "它正在转为托管")
 		return false
 	}
-	if err := r.Context().Err(); err != nil {
-		fail(w, err)
-		return false
-	}
 	// Screen IO can itself outlast the CLI. Check the live binding after it.
 	// Only the first write needs an empty prompt: Enter submits our own text.
-	screen, screenErr := resumeScreen(s, id)
+	screen, screenErr := s.screenContext(ctx, id)
 	origin := original.identity
 	for i, key := range []string{cmd, "\r"} {
-		if i == 1 && !s.sleep(s.timing.enterDelay(origin.Engine)) {
-			fail(w, errors.New("Argo 正在退出"))
-			return false
+		if i == 1 {
+			if err := s.sleepContext(ctx, s.timing.enterDelay(origin.Engine)); err != nil {
+				fail(w, err)
+				return false
+			}
 		}
-		fg, err := read(info)
+		fg, err := read(ctx, info)
 		if err != nil {
 			fail(w, err)
 			return false
@@ -232,7 +236,7 @@ func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info pty
 			adoptRefuse(w, "no_session", "找不到原会话的前台进程，已停止转托管")
 			return false
 		}
-		if err := r.Context().Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			fail(w, err)
 			return false
 		}
@@ -248,7 +252,7 @@ func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info pty
 				}
 			}()
 		}
-		if err := write(id, []byte(key), false); err != nil {
+		if err := write(ctx, id, []byte(key), false); err != nil {
 			fail(w, err)
 			return false
 		}
