@@ -473,6 +473,9 @@ func (s *Server) dispatch(ctx context.Context, peer peercred.Process, req Reques
 			err = checkPeerProcess(peer)
 		}
 	}
+	if err == nil {
+		err = ctx.Err() // the caller may have disconnected during the gate
+	}
 	var v any
 	if err == nil {
 		req.Peer = peer.PID
@@ -594,6 +597,9 @@ func callStream(ctx context.Context, conn net.Conn, method string, params, out a
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	defer conn.Close() // interrupt a pending ACK before joining the consumer
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	if deadline, ok := ctx.Deadline(); ok {
 		conn.SetDeadline(deadline)
 	} else {
@@ -622,6 +628,9 @@ func callStream(ctx context.Context, conn net.Conn, method string, params, out a
 		})
 	}
 	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
 		return err
 	}
 	bufPtr := scannerBufPool.Get().(*[]byte)

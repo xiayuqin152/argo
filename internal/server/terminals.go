@@ -1202,74 +1202,80 @@ func (s *Server) createTerminal(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if body.SplitDirection != "" {
-		if _, err := s.splitTerminalSource(body); err != nil {
-			fail(w, err)
-			return
-		}
-		if s.TerminalSplit == nil {
-			fail(w, invalid("终端拆分 UI 不可用"))
-			return
-		}
-		caller := cliCallerFrom(r.Context())
-		result, err := s.TerminalSplit(r.Context(), control.Caller{Run: caller.Run, Terminal: caller.Terminal}, body.SourceTerminal, body.SplitDirection)
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, result)
-		return
-	}
-	if body.UI {
-		cwd, err := s.terminalCWD(body.WS, body.CWD)
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		if s.TerminalNew == nil {
-			fail(w, invalid("新建终端 UI 不可用"))
-			return
-		}
-		caller := cliCallerFrom(r.Context())
-		result, err := s.TerminalNew(r.Context(), control.Caller{Run: caller.Run, Terminal: caller.Terminal}, body.WS, cwd, body.Title, body.Focus)
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, result)
-		return
-	}
-	info, err := s.startTerminal(body, cliCallerFrom(r.Context()).Creator)
+	result, err := s.createTerminalForCaller(r.Context(), body)
 	if err != nil {
-		fail(w, err)
+		if r.Context().Err() == nil {
+			fail(w, err)
+		}
 		return
 	}
-	writeJSON(w, http.StatusOK, s.terminalView(info))
+	writeJSON(w, http.StatusOK, result)
 }
 
-// A CLI split creates a new shell through the page's existing split consumer.
-// Its source stays inside the same creation approval as an ordinary terminal.
-func (s *Server) splitTerminalSource(body terminalRequest) (ptyd.Info, error) {
+func (s *Server) createTerminalForCaller(ctx context.Context, body terminalRequest) (any, error) {
+	caller := cliCallerFrom(ctx)
+	if body.SplitDirection == "" && !body.UI {
+		info, err := s.startTerminal(ctx, body, caller.Creator)
+		if err != nil {
+			return nil, err
+		}
+		return s.terminalView(info), nil
+	}
+	if err := s.prepareTerminalAction(ctx, &body); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	from := control.Caller{Run: caller.Run, Terminal: caller.Terminal}
+	if body.SplitDirection != "" {
+		if s.TerminalSplit == nil {
+			return nil, invalid("终端拆分 UI 不可用")
+		}
+		return s.TerminalSplit(ctx, from, body.SourceTerminal, body.SplitDirection)
+	}
+	if s.TerminalNew == nil {
+		return nil, invalid("新建终端 UI 不可用")
+	}
+	return s.TerminalNew(ctx, from, body.WS, body.CWD, body.Title, body.Focus)
+}
+
+// Validate new/split both when requesting approval and at dispatch. Only
+// the local copy gets a resolved cwd; the stored request stays unchanged.
+func (s *Server) prepareTerminalAction(ctx context.Context, body *terminalRequest) error {
+	if body.SplitDirection == "" {
+		if body.UI {
+			cwd, err := s.terminalCWD(body.WS, body.CWD)
+			if err != nil {
+				return err
+			}
+			body.CWD = cwd
+		}
+		return nil
+	}
 	if body.SplitDirection != "right" && body.SplitDirection != "down" {
-		return ptyd.Info{}, invalid("splitDirection 必须是 right 或 down")
+		return invalid("splitDirection 必须是 right 或 down")
 	}
 	if body.SourceTerminal == "" {
-		return ptyd.Info{}, invalid("拆分需要 sourceTerminal")
+		return invalid("拆分需要 sourceTerminal")
 	}
-	info, err := s.PTY.Get(body.SourceTerminal)
+	info, err := s.PTY.GetContext(ctx, body.SourceTerminal)
 	if err != nil {
-		return ptyd.Info{}, err
+		return err
 	}
 	info = s.resolveExternalTerminal(info, body.WS)
 	if info.WS != body.WS {
-		return ptyd.Info{}, invalid("目标终端不在创建请求的工作区")
+		return invalid("目标终端不在创建请求的工作区")
 	}
-	return info, nil
+	return nil
 }
 
 // startTerminal creates the terminal a POST or the create socket (N8) asks
 // for; its errors are the page's text (fail/statusOf).
-func (s *Server) startTerminal(body terminalRequest, creator *ptyd.TerminalCreator) (ptyd.Info, error) {
+func (s *Server) startTerminal(ctx context.Context, body terminalRequest, creator *ptyd.TerminalCreator) (ptyd.Info, error) {
+	if err := ctx.Err(); err != nil {
+		return ptyd.Info{}, err
+	}
 	if err := checkContext(body.Context); err != nil {
 		return ptyd.Info{}, err
 	}
@@ -1278,7 +1284,10 @@ func (s *Server) startTerminal(body terminalRequest, creator *ptyd.TerminalCreat
 	// trip. As with the old split GET, an unavailable/out-of-workspace current
 	// directory falls back to the supplied starting directory.
 	if body.SourceTerminal != "" {
-		source, err := s.PTY.Get(body.SourceTerminal)
+		source, err := s.PTY.GetContext(ctx, body.SourceTerminal)
+		if err := ctx.Err(); err != nil {
+			return ptyd.Info{}, err
+		}
 		if err == nil {
 			source = s.resolveExternalTerminal(source, body.WS)
 		}
@@ -1298,7 +1307,7 @@ func (s *Server) startTerminal(body terminalRequest, creator *ptyd.TerminalCreat
 	if len(body.Command) > 0 && body.Command[0] == "" {
 		return ptyd.Info{}, invalid("command 不能为空")
 	}
-	return s.PTY.Create(ptyd.CreateSpec{
+	return s.PTY.CreateContext(ctx, ptyd.CreateSpec{
 		WS: body.WS, WSName: s.workspaceName(body.WS), CWD: cwd, Command: body.Command, Env: s.terminalEnvFor(cwd),
 		Cols: body.Cols, Rows: body.Rows, Display: body.Display, Title: body.Title, Context: body.Context, Creator: creator,
 	})
@@ -1352,16 +1361,19 @@ func (s *Server) createTerminalIO(w http.ResponseWriter, r *http.Request) {
 			}
 			body.Display = &display
 		}
-		info, err = s.startTerminal(body, nil)
+		info, err = s.startTerminal(r.Context(), body, nil)
 		if err != nil {
 			return err
 		}
-		stream, _, err = s.PTY.AttachWith(info.ID, opts)
+		stream, _, err = s.PTY.AttachWithContext(r.Context(), info.ID, opts)
 		return err
 	}()
 	if err != nil {
 		if info.ID != "" {
 			s.PTY.Kill(info.ID)
+		}
+		if r.Context().Err() != nil {
+			return
 		}
 		// POST's answer: fail's status and apierr body (507 for a refused
 		// disk write, as apierr.WriteBody does), plus type and status.
@@ -2180,7 +2192,7 @@ func (s *Server) terminalIO(w http.ResponseWriter, r *http.Request) {
 		}
 		opts.Since = &n
 	}
-	stream, _, err := s.PTY.AttachWith(r.PathValue("id"), opts)
+	stream, _, err := s.PTY.AttachWithContext(r.Context(), r.PathValue("id"), opts)
 	if err != nil {
 		if ptyd.NotFound(err) {
 			// Upgrade first so the page sees a close code (4004: gone, no

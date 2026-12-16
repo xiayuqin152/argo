@@ -301,7 +301,7 @@ func TestDeferredOriginNewerStateBoot(t *testing.T) {
 						t.Fatal("future pending data was interpreted for delivery")
 					}
 				} else {
-					_, err := e.s.approvals.create(argocli.Request{Method: "POST", Path: "/api/workspaces", Body: json.RawMessage(`{}`)}, argocli.Route{Pattern: "POST /api/workspaces", Capability: argocli.WriteGlobal}, cliCaller{Run: "fixture-run", Agent: true})
+					_, err := e.s.approvals.create(t.Context(), argocli.Request{Method: "POST", Path: "/api/workspaces", Body: json.RawMessage(`{}`)}, argocli.Route{Pattern: "POST /api/workspaces", Capability: argocli.WriteGlobal}, cliCaller{Run: "fixture-run", Agent: true})
 					if !errors.As(err, &ro) {
 						t.Fatalf("future approval store accepted a write: %v", err)
 					}

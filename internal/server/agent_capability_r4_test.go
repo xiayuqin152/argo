@@ -101,7 +101,7 @@ func TestApprovalDetailsCoverEverySensitiveRouteAndRedact(t *testing.T) {
 			method, routePath, _ := strings.Cut(route.Pattern, " ")
 			routePath = strings.NewReplacer("{id}", "x1", "{name}", "x1", "{linkId}", "x1", "{run}", "x1").Replace(routePath)
 			body, _ := json.Marshal(map[string]any{"value": marker, "url": marker, "prompt": marker, "command": marker, "roots": []string{marker}})
-			item, err := e.s.approvals.create(argocli.Request{Method: method, Path: routePath + "?q=" + marker, Body: body}, route, caller)
+			item, err := e.s.approvals.create(t.Context(), argocli.Request{Method: method, Path: routePath + "?q=" + marker, Body: body}, route, caller)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -115,7 +115,7 @@ func TestApprovalDetailsCoverEverySensitiveRouteAndRedact(t *testing.T) {
 	const token = "SECRET-TOKEN"
 	body, _ := json.Marshal(map[string]any{"url": "https://user:" + password + "@example.test/hook?token=" + token, "password": password, "note": "APPROVAL-MARKER", "long": strings.Repeat("x", 3000)})
 	route, _ := argocli.LookupRoute("PUT /api/network/proxy")
-	item, err := e.s.approvals.create(argocli.Request{Method: "PUT", Path: "/api/network/proxy?token=" + token + "&q=APPROVAL-MARKER", Body: body}, route, caller)
+	item, err := e.s.approvals.create(t.Context(), argocli.Request{Method: "PUT", Path: "/api/network/proxy?token=" + token + "&q=APPROVAL-MARKER", Body: body}, route, caller)
 	if err != nil {
 		t.Fatal(err)
 	}

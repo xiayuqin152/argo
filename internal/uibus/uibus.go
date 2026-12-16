@@ -848,6 +848,9 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 		if ev.Op == terminalDiagnosticsOp && (p.ws != ev.WS || p.present.IsZero() || b.now().Sub(p.present) > themePresenceFresh) {
 			continue
 		}
+		if ctx.Err() != nil {
+			break
+		}
 		if p.sink.Send(msg) {
 			to = p
 			break
@@ -858,6 +861,9 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 	}
 	b.mu.Unlock()
 	if to == nil {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 		if ev.Op == terminalDiagnosticsOp {
 			return Result{}, errDiagnosticsNoPage
 		}
@@ -893,14 +899,20 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 		if ev.Op == terminalDiagnosticsOp {
 			return Result{}, errDiagnosticsDisconnected
 		}
-		select {
-		case a := <-reply: // answered just before it closed
-			return b.result(ev, a)
-		default:
-		}
-		return Result{}, failed("Argo 页面在回执前断开，这个操作可能没有执行")
+		err = failed("Argo 页面在回执前断开，这个操作可能没有执行")
 	case <-ctx.Done():
-		return Result{}, ctx.Err()
+		err = ctx.Err()
+		if ev.Op != "terminal.new" && ev.Op != "terminal.split" {
+			return Result{}, err
+		}
+	}
+	// The receipt may already have arrived when cancellation or disconnect
+	// won the select. Do not lose a confirmed creation or wait for a new ACK.
+	select {
+	case a := <-reply:
+		return b.result(ev, a)
+	default:
+		return Result{}, err
 	}
 }
 

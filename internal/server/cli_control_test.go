@@ -73,6 +73,81 @@ func TestCLIRequestRoutes(t *testing.T) {
 	}
 }
 
+func TestCLICancellationBeforeDispatch(t *testing.T) {
+	s := &Server{Token: testToken}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/terminals", func(http.ResponseWriter, *http.Request) {
+		t.Fatal("dispatched a canceled request")
+	})
+	p := argocli.Request{Method: "POST", Path: "/api/terminals", Body: json.RawMessage(`{"ws":"w"}`)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r, handler, route, err := s.prepareCLIRequest(ctx, mux, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel() // caller resolution can finish after the request was prepared
+	for _, agent := range []bool{false, true} {
+		caller := cliCaller{Agent: agent, Workspace: "w", taskUnowned: true}
+		out, err := s.cliRequestPrepared(r, handler, route, p, caller)
+		if !errors.Is(err, context.Canceled) || out.Status != 0 || len(out.Body) != 0 {
+			t.Fatalf("agent=%v: got %+v, %v", agent, out, err)
+		}
+	}
+}
+
+func TestCLICancellationBeforeApprovalSave(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := &Server{Token: testToken}
+	path := filepath.Join(t.TempDir(), "agent-approvals.json")
+	s.approvals = &agentApprovals{server: s, path: path, now: func() time.Time {
+		cancel() // origin lookup finished and the approval lock is held
+		return time.Now()
+	}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/terminals", s.createTerminal)
+	p := argocli.Request{Method: "POST", Path: "/api/terminals", Body: json.RawMessage(`{"ws":"w"}`)}
+	out, err := s.cliRequest(ctx, mux, p, cliCaller{Agent: true, Workspace: "w", taskUnowned: true})
+	if !errors.Is(err, context.Canceled) || out.Status != 0 || len(s.approvals.items) != 0 {
+		t.Fatalf("canceled approval: %+v, %v", out, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unexpected approval file: %v", err)
+	}
+}
+
+func TestCLICancellationAfterDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		status int
+	}{
+		{"GET", http.StatusOK},
+		{"POST", 0},
+		{"POST", http.StatusCreated},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		mux := http.NewServeMux()
+		mux.HandleFunc(tc.method+" /api/terminals", func(w http.ResponseWriter, r *http.Request) {
+			cancel()
+			if tc.status != 0 {
+				writeJSON(w, tc.status, map[string]string{"id": "t1"})
+			}
+		})
+		s := &Server{Token: testToken}
+		p := argocli.Request{Method: tc.method, Path: "/api/terminals"}
+		out, err := s.cliRequest(ctx, mux, p, cliCaller{taskUnowned: true})
+		cancel()
+		if tc.status == http.StatusCreated {
+			if err != nil || out.Status != tc.status || strings.TrimSpace(string(out.Body)) != `{"id":"t1"}` {
+				t.Fatalf("lost committed receipt: %+v, %v", out, err)
+			}
+		} else if !errors.Is(err, context.Canceled) || out.Status != 0 || len(out.Body) != 0 {
+			t.Fatalf("%s status=%d: got %+v, %v", tc.method, tc.status, out, err)
+		}
+	}
+}
+
 func TestCLIControlRouteBoundary(t *testing.T) {
 	if isolate(t) {
 		return

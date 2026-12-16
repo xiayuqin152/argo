@@ -245,8 +245,7 @@ func (c *Client) call(req Request) (Response, error) {
 	return c.callContext(context.Background(), req)
 }
 
-// callContext is call bound to ctx: when ctx ends the connection is closed
-// and the call returns ctx's error.
+// callContext is call bound to ctx. Creation keeps the reply once sent.
 func (c *Client) callContext(ctx context.Context, req Request) (Response, error) {
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
@@ -261,6 +260,14 @@ func (c *Client) callContext(ctx context.Context, req Request) (Response, error)
 
 // exchange is one complete request/response, never a replay of a mutation.
 func exchange(ctx context.Context, conn net.Conn, pid int, req Request) (Response, error) {
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
+	if req.Op == "create" || req.Op == "create-await-viewer" {
+		// Sending create is the point of no return. Keep the bounded reply
+		// wait so the caller gets the terminal ID, including for cleanup.
+		ctx = context.WithoutCancel(ctx)
+	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	deadline := time.Now().Add(15 * time.Second)
@@ -727,8 +734,16 @@ func (c *Client) RestartIfIdle(stop func(pid int) error) error {
 
 // Create starts a terminal.
 func (c *Client) Create(spec CreateSpec) (Info, error) {
+	return c.CreateContext(context.Background(), spec)
+}
+
+// CreateContext honors cancellation up to dispatch of the create request.
+func (c *Client) CreateContext(ctx context.Context, spec CreateSpec) (Info, error) {
 	c.gate.RLock()
 	defer c.gate.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return Info{}, err
+	}
 	// The daemon may predate hostenv and still hold the terminal it was
 	// started from (D56); the caller's own entries come later and win.
 	spec.Env = append(hostenv.Overrides(LoginShell(), hostenv.OwnBrowser()), spec.Env...)
@@ -742,7 +757,7 @@ func (c *Client) Create(spec CreateSpec) (Info, error) {
 		}
 		op = "create-await-viewer"
 	}
-	resp, err := c.call(Request{Op: op, Spec: &spec})
+	resp, err := c.callContext(ctx, Request{Op: op, Spec: &spec})
 	if err != nil {
 		if spec.AwaitViewer && strings.Contains(err.Error(), `unknown op "create-await-viewer"`) {
 			return Info{}, ErrViewerUnsupported

@@ -3,10 +3,30 @@ package uibus
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"loom/internal/control"
 )
+
+type cancelingSink func()
+
+func (c cancelingSink) Send([]byte) bool { c(); return false }
+func (cancelingSink) End(string, string) {}
+
+func TestCanceledNewTerminalDoesNotEnqueue(t *testing.T) {
+	b := New(nil)
+	out := make(chanSink, 1)
+	b.pages[&page{ws: "w", sink: out, gone: make(chan struct{})}] = struct{}{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// The first queue is full. Cancellation must stop delivery to the next.
+	b.pages[&page{seq: 1, ws: "w", sink: cancelingSink(cancel)}] = struct{}{}
+	_, err := b.NewTerminal(ctx, control.Caller{}, "w", t.TempDir(), "fixture", false)
+	if !errors.Is(err, context.Canceled) || len(out) != 0 {
+		t.Fatalf("canceled terminal.new: queued=%d err=%v", len(out), err)
+	}
+}
 
 // The page ranked first is skipped when it is not reading (its queue is
 // full); the next one runs the event. No page able to take it is the

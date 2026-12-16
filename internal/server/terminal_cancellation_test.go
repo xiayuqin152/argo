@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os/exec"
@@ -15,6 +16,43 @@ import (
 	"loom/internal/ptyd"
 	"loom/internal/workspace"
 )
+
+func TestTerminalCreationCancellationDuringPreparation(t *testing.T) {
+	for _, mode := range []string{"ordinary", "new"} {
+		t.Run(mode, func(t *testing.T) {
+			s := &Server{Token: testToken, WS: workspace.OpenAt(filepath.Join(t.TempDir(), "workspaces.json"))}
+			_, ws, err := s.WS.CreateProject("fixture", t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if mode == "ordinary" {
+				s.TerminalEnv = func() []string { cancel(); return nil }
+				s.PTY = &ptyd.Client{Spawn: func() error {
+					t.Fatal("tried to start ptyd after cancellation")
+					return nil
+				}}
+			} else {
+				s.WS.SetLinked(func(p workspace.Project) []workspace.Root { cancel(); return p.Roots })
+				s.TerminalNew = func(context.Context, control.Caller, string, string, string, bool) (any, error) {
+					t.Fatal("sent terminal.new after cancellation")
+					return nil, nil
+				}
+			}
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /api/terminals", s.createTerminal)
+			body, err := json.Marshal(terminalRequest{WS: ws.ID, UI: mode == "new"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := s.cliRequest(ctx, mux, argocli.Request{Method: "POST", Path: "/api/terminals", Body: body}, cliCaller{taskUnowned: true})
+			if !errors.Is(err, context.Canceled) || out.Status != 0 {
+				t.Fatalf("got %+v, %v", out, err)
+			}
+		})
+	}
+}
 
 func TestTerminalReadCancellation(t *testing.T) {
 	for _, method := range []string{"read", "wait"} {

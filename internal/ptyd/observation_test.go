@@ -231,6 +231,31 @@ func TestSubscribeContextCancellation(t *testing.T) {
 	}
 }
 
+func TestCreateExchangeKeepsCommittedReply(t *testing.T) {
+	client, daemon := net.Pipe()
+	defer client.Close()
+	defer daemon.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		var req Request
+		if err := readJSON(daemon, &req); err != nil {
+			done <- err
+			return
+		}
+		cancel() // the daemon already received create and allocated the ID
+		done <- WriteJSON(daemon, Response{OK: true, Terminal: &Info{ID: "created"}})
+	}()
+	resp, err := exchange(ctx, client, 1, Request{Op: "create", Spec: &CreateSpec{}})
+	if err != nil || resp.Terminal == nil || resp.Terminal.ID != "created" {
+		t.Fatalf("lost terminal after dispatch: %+v, %v", resp, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCallContextCancellation(t *testing.T) {
 	for _, stage := range []string{"hello", "response"} {
 		t.Run(stage, func(t *testing.T) {

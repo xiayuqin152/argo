@@ -210,6 +210,9 @@ func callerRestrictedAutonomy(caller cliCaller) (string, error) {
 type repoCloneCLIKey struct{}
 
 func (s *Server) prepareCLIRequest(ctx context.Context, mux *http.ServeMux, p argocli.Request) (*http.Request, http.Handler, argocli.Route, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, argocli.Route{}, err
+	}
 	bad := func(msg string) (*http.Request, http.Handler, argocli.Route, error) {
 		return nil, nil, argocli.Route{}, &control.Error{Msg: msg, Code: control.CodeUsage}
 	}
@@ -299,14 +302,13 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 		if err == nil {
 			var input terminalRequest
 			if err = json.Unmarshal(p.Body, &input); err == nil {
-				if input.SplitDirection != "" {
-					_, err = s.splitTerminalSource(input)
-				} else if input.UI {
-					_, err = s.terminalCWD(input.WS, input.CWD)
-				}
+				err = s.prepareTerminalAction(r.Context(), &input)
 			}
 		}
 		if err != nil {
+			if canceled := r.Context().Err(); canceled != nil {
+				return argocli.Response{}, canceled
+			}
 			body, marshalErr := json.Marshal(map[string]string{"error": err.Error()})
 			return argocli.Response{Status: http.StatusForbidden, Body: body}, marshalErr
 		}
@@ -339,10 +341,13 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 		}
 	}
 	if needsApproval {
+		if err := r.Context().Err(); err != nil {
+			return argocli.Response{}, err
+		}
 		if s.approvals == nil {
 			return argocli.Response{}, errors.New("Agent 审批存储不可用")
 		}
-		approval, err := s.approvals.create(p, route, caller)
+		approval, err := s.approvals.create(r.Context(), p, route, caller)
 		if err != nil {
 			return argocli.Response{}, err
 		}
@@ -432,14 +437,18 @@ func (s *Server) dispatchCLIRequest(r *http.Request, p argocli.Request, handler 
 				return
 			}
 		}
-		handler.ServeHTTP(w, routed)
+		if routed.Context().Err() == nil {
+			handler.ServeHTTP(w, routed)
+		}
 	}))
 	ctx := context.WithValue(r.Context(), cliCallerKey{}, caller)
 	auth.New(s.Token, s.BrowserSessions).Embed(Embedded).Wrap(mux).ServeHTTP(w, r.WithContext(ctx))
 	if w.err != nil {
 		return argocli.Response{}, w.err
 	}
-	if err := r.Context().Err(); err != nil {
+	// A successful mutation has a receipt even if the caller canceled while
+	// it was committing. Never turn an unwritten response into an implicit 200.
+	if err := r.Context().Err(); err != nil && (route.Capability == argocli.Read || w.status/100 != 2) {
 		return argocli.Response{}, err
 	}
 	if w.status == 0 {
