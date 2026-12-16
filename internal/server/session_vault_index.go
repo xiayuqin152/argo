@@ -31,6 +31,16 @@ type vaultRootEntry struct {
 	context string // "root:<saved root path>"
 }
 
+// Both labels are shared by all sessions attributed to a workspace.
+type vaultNames struct {
+	project, workspace string
+}
+
+func (s *Server) vaultNames(ws workspace.Workspace) vaultNames {
+	project := s.projectNameForWorkspace(ws)
+	return vaultNames{project, workspaceLabel(project, ws.Name)}
+}
+
 // vaultIndex is the revision-pinned workspace attribution of session cwds.
 // Every root is indexed under each of its spellings (the saved path and its
 // symlink-resolved form), so an owner lookup walks the cwd's ancestors
@@ -54,9 +64,7 @@ type vaultIndex struct {
 	// roots (usually zero or one, e.g. /home → /real/home) and rebuilds when
 	// any target changed. Roots without an alias need no filesystem calls.
 	aliases map[string]string
-	// projectName maps workspace id to its project display name ("" for a
-	// standalone workspace).
-	projectName map[string]string
+	names   map[string]vaultNames // by workspace ID
 	// workspaces is the workspace filter options, in Store.List order.
 	workspaces []vaultOption
 	// projects is the real-project filter options, in Store.List order.
@@ -208,25 +216,25 @@ func (s *Server) newVaultIndex() (*vaultIndex, error) {
 		return nil, err
 	}
 	idx := &vaultIndex{
-		revision:    rev,
-		linkedRev:   linkedRev,
-		textRev:     textRev,
-		wsStamp:     wsStamp,
-		roots:       map[string]vaultRootEntry{},
-		aliases:     map[string]string{},
-		projectName: map[string]string{},
-		workspaces:  []vaultOption{},
-		projects:    []vaultOption{},
+		revision:   rev,
+		linkedRev:  linkedRev,
+		textRev:    textRev,
+		wsStamp:    wsStamp,
+		roots:      map[string]vaultRootEntry{},
+		aliases:    map[string]string{},
+		names:      map[string]vaultNames{},
+		workspaces: []vaultOption{},
+		projects:   []vaultOption{},
 	}
 	seenProjects := map[string]bool{}
 	rootSpellings := map[string][]string{}
 	for _, ws := range list {
-		name := s.projectNameForWorkspace(ws)
-		idx.projectName[ws.ID] = name
-		idx.workspaces = append(idx.workspaces, vaultOption{ID: ws.ID, Name: workspaceLabel(name, ws.Name)})
+		names := s.vaultNames(ws)
+		idx.names[ws.ID] = names
+		idx.workspaces = append(idx.workspaces, vaultOption{ID: ws.ID, Name: names.workspace})
 		if ws.ProjectID != "" && !seenProjects[ws.ProjectID] {
 			seenProjects[ws.ProjectID] = true
-			idx.projects = append(idx.projects, vaultOption{ID: ws.ProjectID, Name: name})
+			idx.projects = append(idx.projects, vaultOption{ID: ws.ProjectID, Name: names.project})
 		}
 		for _, root := range ws.Roots {
 			// Workspaces can share a saved root. Resolve it once for the whole

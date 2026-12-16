@@ -5,9 +5,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"iter"
 	"log"
 	"net/http"
 	"os"
@@ -96,23 +100,14 @@ type sessionWorker struct{ name, worktree string }
 // damaged task record only loses its own label (lenient read).
 func sessionWorkers() map[string]sessionWorker {
 	tasks, _ := providers.ListTasksReadOnly()
-	return sessionWorkersFrom(tasks)
+	return sessionWorkersFrom(tasks, &canonicalHomes{})
 }
 
-func sessionWorkersFrom(tasks []providers.TaskMeta) map[string]sessionWorker {
+func sessionWorkersFrom(tasks []providers.TaskMeta, homes *canonicalHomes) map[string]sessionWorker {
 	out := map[string]sessionWorker{}
 	defaultHomes := map[string]string{}
-	canon := map[string]string{}
-	canonical := func(home string) string {
-		if c, ok := canon[home]; ok {
-			return c
-		}
-		c := paths.Canonical(home)
-		canon[home] = c
-		return c
-	}
 	for _, t := range tasks { // newest first
-		if t.SessionID == "" || t.Name == "" {
+		if t.SessionID == "" {
 			continue
 		}
 		home := t.NativeHome
@@ -123,7 +118,11 @@ func sessionWorkersFrom(tasks []providers.TaskMeta) map[string]sessionWorker {
 				defaultHomes[t.Engine] = home
 			}
 		}
-		key := sessionTitleKey(t.Engine, t.SessionID) + "\x00" + canonical(home)
+		// An unnamed task still participates in live-session matching.
+		key := homes.key(t.Engine, t.SessionID, home)
+		if t.Name == "" {
+			continue
+		}
 		if _, seen := out[key]; !seen {
 			w := sessionWorker{name: t.Name}
 			if t.Worktree != nil {
@@ -202,19 +201,50 @@ func readSessionRuns(includeEnd bool) sessionRuns {
 // with the first workspace (in list order) that contains its cwd; sessions
 // in no workspace stay out.
 func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
-	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
+	q := r.URL.Query()
+	ws, err := s.workspaceOf(q.Get("ws"))
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	allWorkspaces := r.URL.Query().Get("all") == "1"
-	scopes := []workspace.Workspace{ws}
-	out, err := s.sessionViewsWithAll(r.Context(), ws, scopes, allWorkspaces, r.URL.Query().Get("q"), true)
+	rows, _, err := s.sessionViewRows(r.Context(), ws, []workspace.Workspace{ws}, q.Get("all") == "1", q.Get("q"), true)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, out)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if err := writeSessionViews(w, rows); err != nil {
+		log.Printf("write response: %v", err)
+	}
+}
+
+// The legacy list is unpaged. Encode one row at a time and batch writes so
+// neither the projected rows nor the JSON buffer grow with the whole list.
+func writeSessionViews(w io.Writer, rows iter.Seq[sessionView]) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	buf.WriteByte('[')
+	first := true
+	var row sessionView
+	for row = range rows {
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		if err := enc.Encode(&row); err != nil {
+			return err
+		}
+		buf.Truncate(buf.Len() - 1) // Keep the encoder's newline only after the array.
+		if buf.Len() >= 32<<10 {
+			if _, err := buf.WriteTo(w); err != nil {
+				return err
+			}
+		}
+	}
+	buf.WriteString("]\n")
+	_, err := buf.WriteTo(w)
+	return err
 }
 
 // liveSessionSet indexes native sessions that are actively running right now
@@ -225,22 +255,7 @@ type liveSessionSet struct {
 	byHome   map[string]struct{}
 	anyHome  map[string]struct{}
 	wildcard map[string]struct{}
-	canon    map[string]string
-}
-
-func (l *liveSessionSet) canonical(home string) string {
-	if home == "" {
-		return ""
-	}
-	if l.canon == nil {
-		l.canon = map[string]string{}
-	}
-	if c, ok := l.canon[home]; ok {
-		return c
-	}
-	c := paths.Canonical(home)
-	l.canon[home] = c
-	return c
+	canon    canonicalHomes
 }
 
 func (l *liveSessionSet) add(engine, id, home string) {
@@ -261,7 +276,7 @@ func (l *liveSessionSet) add(engine, id, home string) {
 	if l.anyHome == nil {
 		l.anyHome = map[string]struct{}{}
 	}
-	l.byHome[base+"\x00"+l.canonical(home)] = struct{}{}
+	l.byHome[base+"\x00"+l.canon.get(home)] = struct{}{}
 	l.anyHome[base] = struct{}{}
 }
 
@@ -280,7 +295,7 @@ func (l *liveSessionSet) has(sess sessions.Session) bool {
 	if len(l.byHome) == 0 {
 		return false
 	}
-	_, ok := l.byHome[base+"\x00"+l.canonical(sess.Home)]
+	_, ok := l.byHome[base+"\x00"+l.canon.get(sess.Home)]
 	return ok
 }
 
@@ -312,11 +327,11 @@ func manualSessionHome(ms providers.ManualSession) string {
 // persisted state.
 func (s *Server) liveSessionSet() *liveSessionSet {
 	tasks, _ := providers.ListTasksReadOnly()
-	return s.liveSessionSetWithTasks(tasks)
+	return s.liveSessionSetWithTasks(tasks, canonicalHomes{})
 }
 
-func (s *Server) liveSessionSetWithTasks(tasks []providers.TaskMeta) *liveSessionSet {
-	set := &liveSessionSet{}
+func (s *Server) liveSessionSetWithTasks(tasks []providers.TaskMeta, homes canonicalHomes) *liveSessionSet {
+	set := &liveSessionSet{canon: homes}
 
 	// 1. Live CLI processes (Claude registries + /proc agent trees).
 	if s.sessions != nil {
@@ -414,19 +429,21 @@ func (s *Server) liveSessionSetWithTasks(tasks []providers.TaskMeta) *liveSessio
 // one of scopes (ws first), matching q in the displayed title or the first
 // prompt; used by the composer's @ sessions (FT177-01) without end metadata.
 func (s *Server) sessionViews(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, q string) ([]sessionView, error) {
-	return s.sessionViewsWith(ctx, ws, scopes, q, false)
-}
-
-func (s *Server) sessionViewsWith(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, q string, includeEnd bool) ([]sessionView, error) {
-	return s.sessionViewsWithAll(ctx, ws, scopes, false, q, includeEnd)
-}
-
-func (s *Server) sessionViewsWithAll(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, allWorkspaces bool, q string, includeEnd bool) ([]sessionView, error) {
-	out, _, err := s.sessionViewsWithList(ctx, ws, scopes, allWorkspaces, q, includeEnd)
+	out, _, err := s.sessionViewsWithList(ctx, ws, scopes, false, q, false)
 	return out, err
 }
 
 func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, allWorkspaces bool, q string, includeEnd bool) ([]sessionView, []sessions.Session, error) {
+	rows, list, err := s.sessionViewRows(ctx, ws, scopes, allWorkspaces, q, includeEnd)
+	if err != nil {
+		return nil, nil, err
+	}
+	return slices.AppendSeq([]sessionView{}, rows), list, nil
+}
+
+// Resolve the index, runs and profiles before sending a successful response.
+// Completion callers also need the unscoped list for source disambiguation.
+func (s *Server) sessionViewRows(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, allWorkspaces bool, q string, includeEnd bool) (iter.Seq[sessionView], []sessions.Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -455,18 +472,19 @@ func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspac
 			}
 		}
 	}
-	projects := map[string]string{}
-	project := func(w workspace.Workspace) string {
+	localNames := map[string]vaultNames{}
+	namesFor := func(w workspace.Workspace) vaultNames {
 		if vaultIdx != nil {
-			if name, ok := vaultIdx.projectName[w.ID]; ok {
-				return name
+			if names, ok := vaultIdx.names[w.ID]; ok {
+				return names
 			}
 		}
-		if name, ok := projects[w.ID]; ok {
-			return name
+		if names, ok := localNames[w.ID]; ok {
+			return names
 		}
-		projects[w.ID] = s.projectNameForWorkspace(w)
-		return projects[w.ID]
+		names := s.vaultNames(w)
+		localNames[w.ID] = names
+		return names
 	}
 	s.addProfileHomes()
 	if err := ctx.Err(); err != nil {
@@ -478,13 +496,16 @@ func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspac
 	type workersResult struct {
 		workers map[string]sessionWorker
 		tasks   []providers.TaskMeta
+		homes   canonicalHomes
 	}
 	runsDone := make(chan sessionRuns, 1)
 	go func() { runsDone <- readSessionRuns(includeEnd) }()
 	workersDone := make(chan workersResult, 1)
 	go func() {
 		tasks, _ := providers.ListTasksReadOnly()
-		workersDone <- workersResult{workers: sessionWorkersFrom(tasks), tasks: tasks}
+		result := workersResult{tasks: tasks}
+		result.workers = sessionWorkersFrom(tasks, &result.homes)
+		workersDone <- result
 	}()
 	var list []sessions.Session
 	var err error
@@ -519,74 +540,89 @@ func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspac
 	}
 	workers := wt.workers
 	q = strings.ToLower(strings.TrimSpace(q))
-	out := []sessionView{}
 	newest := runs.newest
 	profiles, err := providers.Profiles()
 	if err != nil {
 		return nil, nil, err
 	}
-	var homes canonicalHomes
+	homes := wt.homes
 	originMatcher := newOriginProfileMatcher(profiles, &homes)
+	// Resolve source homes before streaming. A slow reader may span a
+	// change of profile or task symlink, including one with the same session ID.
+	if includeEnd {
+		for i := range list {
+			homes.get(list[i].Home)
+		}
+	}
 	// Roots match in their saved and their symlink-resolved spelling
 	// (sessionScope, sessions_ux S3).
 	var spelled []vaultScope
 	if vaultIdx == nil {
 		spelled = vaultScopes(scopes)
 	}
-	var live *liveSessionSet
-	for _, sess := range list {
-		var owner workspace.Workspace
-		var context string
-		if vaultIdx != nil {
-			var matchedDir string
-			owner, context, matchedDir = vaultIdx.ownerMatchedDir(sess.CWD)
-			if context == "" {
-				continue
-			}
-			if wsSharedRoots != nil && owner.ID != ws.ID {
-				if wsCtx, ok := wsSharedRoots[matchedDir]; ok {
-					owner, context = ws, wsCtx
+	return func(yield func(sessionView) bool) {
+		var live *liveSessionSet
+		for _, sess := range list {
+			var owner workspace.Workspace
+			var context string
+			if vaultIdx != nil {
+				var matchedDir string
+				owner, context, matchedDir = vaultIdx.ownerMatchedDir(sess.CWD)
+				if context == "" {
+					continue
 				}
-			}
-		} else {
-			owner, context = vaultOwner(sess.CWD, spelled)
-			if context == "" {
-				continue
-			}
-		}
-		homeKey := homes.key(sess.Engine, sess.ID, sess.Home)
-		run, hasRun := newest[homeKey]
-		// A background task on the session only names it: whether a person
-		// typed into it is the transcript's to say (BG120-01).
-		worker := workers[homeKey]
-		sess.Title = displaySessionTitle(sess, run, hasRun, worker, project(owner))
-		// Search the displayed title (including a manual name) and the first
-		// prompt, not only the native source title.
-		if q != "" && !strings.Contains(strings.ToLower(sess.Title), q) && !strings.Contains(strings.ToLower(sess.FirstPrompt), q) {
-			continue
-		}
-		v := sessionView{Session: sess, Source: sessions.SessionSource(sess), Context: context, WS: owner.ID, Worker: worker.name}
-		if owner.ID != ws.ID {
-			v.WSName = workspaceLabel(project(owner), owner.Name)
-		}
-		if includeEnd {
-			if end, ok := runs.ended[run.ID]; hasRun && ok {
-				suppress := false
-				if end.reason != model.EndPTYDLost {
-					if live == nil {
-						live = s.liveSessionSetWithTasks(wt.tasks)
+				if wsSharedRoots != nil && owner.ID != ws.ID {
+					if wsCtx, ok := wsSharedRoots[matchedDir]; ok {
+						owner, context = ws, wsCtx
 					}
-					suppress = live.has(sess)
 				}
-				if !suppress {
-					v.Run, v.EndReason, v.ExitCode, v.EndMemory, v.Ended = run.ID, end.reason, end.code, hostres.View(end.memory), end.at
+			} else {
+				owner, context = vaultOwner(sess.CWD, spelled)
+				if context == "" {
+					continue
 				}
 			}
+			// A background task on the session only names it: whether a person
+			// typed into it is the transcript's to say (BG120-01).
+			var run model.Manifest
+			var hasRun bool
+			var worker sessionWorker
+			if len(newest) != 0 || len(workers) != 0 {
+				homeKey := homes.key(sess.Engine, sess.ID, sess.Home)
+				run, hasRun = newest[homeKey]
+				worker = workers[homeKey]
+			}
+			names := namesFor(owner)
+			sess.Title = displaySessionTitle(sess, run, hasRun, worker, names.project)
+			// Search the displayed title (including a manual name) and the first
+			// prompt, not only the native source title.
+			if q != "" && !strings.Contains(strings.ToLower(sess.Title), q) && !strings.Contains(strings.ToLower(sess.FirstPrompt), q) {
+				continue
+			}
+			v := sessionView{Session: sess, Source: sessions.SessionSource(sess), Context: context, WS: owner.ID, Worker: worker.name}
+			if owner.ID != ws.ID {
+				v.WSName = names.workspace
+			}
+			if includeEnd {
+				if end, ok := runs.ended[run.ID]; hasRun && ok {
+					suppress := false
+					if end.reason != model.EndPTYDLost {
+						if live == nil {
+							live = s.liveSessionSetWithTasks(wt.tasks, homes)
+						}
+						suppress = live.has(sess)
+					}
+					if !suppress {
+						v.Run, v.EndReason, v.ExitCode, v.EndMemory, v.Ended = run.ID, end.reason, end.code, hostres.View(end.memory), end.at
+					}
+				}
+			}
+			v.Profile, v.ProfileMissing = originMatcher.match(sess.Engine, sess.Home, run, hasRun)
+			if !yield(v) {
+				return
+			}
 		}
-		v.Profile, v.ProfileMissing = originMatcher.match(sess.Engine, sess.Home, run, hasRun)
-		out = append(out, v)
-	}
-	return out, list, nil
+	}, list, nil
 }
 
 // sessionTitleNeedsWorker reports whether displaySessionTitle consults worker
@@ -707,21 +743,19 @@ func (m originProfileMatcher) match(engine, home string, run model.Manifest, has
 		}
 		return "", run.Profile.Name
 	}
-	ch := ""
-	if home != "" {
-		ch = m.homes.get(home)
-	}
-	var byHome []string
-	for _, p := range entries {
-		if ch != "" && p.canonHome != "" && p.canonHome == ch {
-			byHome = append(byHome, p.name)
-		}
-	}
-	if len(byHome) == 1 {
-		return byHome[0], ""
-	}
 	if len(entries) == 1 {
 		return entries[0].name, ""
+	}
+	ch := m.homes.get(home)
+	matches := 0
+	for _, p := range entries {
+		if ch != "" && p.canonHome == ch {
+			name = p.name
+			matches++
+		}
+	}
+	if matches == 1 {
+		return name, ""
 	}
 	return "", ""
 }
