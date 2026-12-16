@@ -42,7 +42,7 @@
 .file-documents { display: flex; align-items: center; overflow-x: auto; flex: 1; min-width: 0; gap: 3px; scrollbar-width: none; }
 .file-documents::-webkit-scrollbar { display: none; }
 .file-bar .file-documents:not([hidden]) + .file-location { display: none; }
-.file-doc { display: flex; align-items: center; padding: 3px 4px; flex: none; border-radius: 7px; color: var(--muted-foreground); }
+.file-doc { display: flex; align-items: center; max-width: 100%; padding: 3px 4px; flex: none; border-radius: 7px; color: var(--muted-foreground); }
 .file-doc:has([aria-pressed=true]) { background: color-mix(in srgb, var(--foreground) 8%, transparent); color: var(--foreground); }
 .file-doc .file-doc-name { display: block; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 7px; }
 .file-doc.preview .file-doc-name { font-style: italic; }

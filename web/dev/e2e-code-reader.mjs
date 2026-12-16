@@ -16,7 +16,7 @@ const cwd = path.join(host.work, 'sample');
 const git = (...args) => execFileSync('git', args, { cwd, env: host.env, stdio: 'pipe' });
 const put = (file, text) => fs.writeFileSync(path.join(cwd, file), text);
 let page;
-const errors = [], seen = [];
+const errors = [], seen = [], textRequests = [];
 const ev = source => page.evaluate(source);
 const until = (source, label) => wait(() => ev(source), label);
 const group = '__loom.term.focusedPane()';
@@ -69,7 +69,13 @@ try {
   const { workspace, terminal } = await project(host, 'Sample', cwd, { terminal: true });
   page = await openPage(await launchBrowser());
   page.on('Runtime.exceptionThrown', ({ exceptionDetails: d }) => errors.push(d.exception?.description || d.text));
-  page.on('Network.requestWillBeSent', ({ request }) => seen.push(new URL(request.url).pathname));
+  page.on('Network.requestWillBeSent', ({ request }) => {
+    const url = new URL(request.url);
+    seen.push(url.pathname);
+    if (url.pathname.endsWith('/api/files/text')) textRequests.push({
+      file: path.basename(url.searchParams.get('path')), probe: Object.keys(request.headers || {}).some(k => k.toLowerCase() === 'if-none-match'),
+    });
+  });
   for (const group of ['Runtime', 'Network', 'Page']) await page.send(group + '.enable');
   const size = (width, height) => page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
   await size(1390, 864);
@@ -100,7 +106,7 @@ try {
   const noExtraTabs = `[...document.querySelectorAll('.tabs .tab')].map(tab => tab.dataset.tab).join('|') === ${JSON.stringify(originalTabs)}`;
   await ev(`${row('examples')}.click()`);
   await until(`!!${row('view15.go')}`, 'browse the example folder');
-  const reads = () => seen.filter(path => path.endsWith('/api/files/text')).length;
+  const reads = () => textRequests.length;
   const beforePreview = reads();
   await ev(`(() => {
     for (let i = 0; i < 16; i++) document.querySelector('.files-row[data-path$="/view' + i + '.go"]').click();
@@ -192,6 +198,15 @@ try {
   await shot('06-compact');
   const prefs = 'JSON.stringify([__loom.app.ui.sidebarHidden, __loom.app.settings.rightPanel, __loom.app.settings.sidebarWidth, __loom.app.settings.filesPanelWidth])';
   const wide = await ev(prefs);
+  await size(720, 684);
+  await until(`!document.querySelector('#files').hidden && document.querySelector('#center').clientWidth >= 278 &&
+    document.querySelector('#main').scrollWidth <= innerWidth`, 'at 720px both panels leave room for the reader');
+  await until(`(() => {
+    const strip = ${group}.strip.getBoundingClientRect();
+    const item = ${group}.strip.querySelector('[aria-pressed=true]').parentElement.getBoundingClientRect();
+    return item.left >= strip.left - 1 && item.right <= strip.right + 1;
+  })()`, 'selected document and its close action stay in view after a resize');
+  await shot('06-both');
   await size(480, 684);
   await until(`document.querySelector('#main').classList.contains('compact-panels') &&
     document.querySelector('#center').clientWidth === innerWidth && document.querySelector('#files').hidden`, 'narrow window prioritizes the active file');
@@ -266,6 +281,46 @@ try {
   await chooseClose('放弃修改');
   await until(`!document.querySelector('.file-group') && ${group}?.id === ${term}`, 'return from HTML');
   ok(fs.readFileSync(path.join(cwd, 'page.html'), 'utf8') === '<!doctype html><h1>Argo</h1><p>Updated</p>', 'no write when previewing an HTML draft');
+  const follow = name => ev(`__loom.bus.emit('code-open', {ctx: __loom.app.ui.ctx, path: ${JSON.stringify(cwd + '/')} + ${JSON.stringify(name)}, preview:true})`);
+  const reader = `__loom.term.allPanes().find(p => p.kind === 'file')`;
+  const beforeFollow = reads();
+  await follow('label.go');
+  await follow('main.go');
+  await until(`${reader}?.current.endsWith('/main.go') && ${group}?.id === ${term}`, 'background follow keeps the terminal active');
+  ok(await ev(`!${reader}.activeDocument && ${reader}.files.size === 1`) && reads() === beforeFollow,
+    'inactive follow stores the last location without fetching documents');
+  const toggleReader = () => ev(`document.querySelector('.reader-open').click()`);
+  await toggleReader();
+  await until(file('main.go', 1), 'reveal latest followed location');
+  await toggleReader();
+  await until(`${group}?.id === ${term}`, 'back in the shell');
+  await follow('label.go');
+  ok(await ev(`${reader}.current.endsWith('/main.go')`), 'returning to a shell protects the document just read');
+  const keep = async name => {
+    await ev(`${row(name)}.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }))`);
+    await until(file(name, 1), 'keep ' + name);
+  };
+  await keep('main.go');
+  await keep('label.go');
+  await open('offset.ts');
+  await toggleReader();
+  await until(`${group}?.id === ${term}`, 'back to terminal with a manual preview');
+  await follow('examples/view2.go');
+  ok(await ev(`${reader}.current.endsWith('/offset.ts') && ${reader}.files.size === 3`), 'a follow event cannot replace a manual preview');
+  await toggleReader();
+  await until(file('offset.ts', 1), 'manual preview restored');
+  const beforeReload = reads();
+  await ev(`window.__readerBefore = true`);
+  await page.send('Page.navigate', { url: host.base + '/?t=' + host.token });
+  await until(`!window.__readerBefore && document.documentElement.dataset.ready === '1' && ${file('offset.ts', 1)}`, 'active preview restored on page reload');
+  // The previous page can finish a conditional disk check as it unloads.
+  const restored = () => textRequests.slice(beforeReload).filter(r => !r.probe).map(r => r.file);
+  ok(await ev(`${group}.files.size === 3 && [...${group}.files.values()].filter(f => f.doc).length === 1`) &&
+    restored().join() === 'offset.ts' && textRequests.slice(beforeReload).every(r => r.file === 'offset.ts'),
+    'restore loads the active file only');
+  await ev(`document.querySelector('.file-doc-name').click()`);
+  await until(file('main.go', 1), 'open the first parked file');
+  ok(restored().join() === 'offset.ts,main.go', 'selecting a parked file makes one additional read');
   ok(!seen.some(path => path.includes('/vscode/')), 'no embedded IDE requests');
   ok(!errors.length, errors.join('\n') || 'no uncaught errors');
 } catch (error) {

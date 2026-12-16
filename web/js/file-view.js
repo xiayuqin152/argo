@@ -59,9 +59,7 @@ export function openFileView(file, { focus = true, intent, pin = false, travel }
   const identity = fileIdentity(file);
   let group = allPanes().find(p => p.key === key);
   if (group && !focus) {
-    if (file.preview && !group.el.getClientRects().length && group.preview === group.current) {
-      return group.open(identity, { line: file.line, column: file.column });
-    }
+    if (file.preview && group.following) group.follow(identity);
     if (!file.preview) toast(basename(file.path), '', { action: { label: '查看', run: () => openFileView(file) } });
     return group;
   }
@@ -69,6 +67,11 @@ export function openFileView(file, { focus = true, intent, pin = false, travel }
     group = addPane({ k: 'file', id, ws: file.ws, files: [identity], current: file.path, preview: pin ? undefined : file.path }, { ctx, focus: false });
   }
   if (!group) return null;
+  if (!focus && file.preview) {
+    // A parked follow has no document until the reader is first revealed.
+    group.following = !group.activeDocument;
+    return group;
+  }
   const doc = group.open(identity, { pin, travel, line: file.line, column: file.column });
   if (focus) { revealPane(key, { focus: true, intent }); bus.emit('file-selected', file); }
   if (!file.skill) noteRecentFile({ hostID: activeHostID(), ws: file.ws, path: file.path });

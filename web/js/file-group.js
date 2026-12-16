@@ -37,7 +37,13 @@ export class FileGroup {
     if (!this.activeDocument) this.show(this.current);
     else this.activeDocument.checkChanged();
   }
-  refit() { this.activeDocument?.refit(); }
+  refit() {
+    this.activeDocument?.refit();
+    this.revealButton();
+  }
+  revealButton() {
+    if (!this.strip.hidden) this.buttons.get(this.current)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
   focus() { this.ensureOpen(); this.activeDocument.focus(); }
   dispose(options) {
     this.disposed = true;
@@ -76,7 +82,15 @@ export class FileGroup {
     doc.code?.refreshNavigation();
     return doc;
   }
+  follow(file) {
+    if (file.path === this.current) return;
+    this.files.delete(this.current);
+    this.files.set(file.path, file);
+    this.preview = this.current = file.path;
+    this.saveLayout();
+  }
   show(path) {
+    this.following = false;
     const prev = this.activeDocument;
     if (prev && prev.file.path !== path) {
       prev.code?.deactivate();
@@ -120,7 +134,6 @@ export class FileGroup {
       if (names.has(name)) repeated.add(name);
       names.add(name);
     }
-    let active;
     for (const [path, f] of this.files) {
       const name = basename(path);
       const preview = this.preview === path;
@@ -149,9 +162,8 @@ export class FileGroup {
       button.setAttribute('aria-pressed', String(selected));
       item.classList.toggle('preview', preview);
       item.classList.toggle('dirty', !!dirty);
-      if (selected) active = item;
     }
-    active?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    this.revealButton();
   }
   remove(path) {
     const doc = this.files.get(path).doc;

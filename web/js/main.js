@@ -241,6 +241,13 @@ function applyLayout() {
     tab.setAttribute('aria-selected', String(panelMode === mode));
     tab.tabIndex = mode === panelMode ? 0 : -1;
   }
+  sideEl.classList.toggle('collapsed', !sidebarVisible);
+  sashLeft.hidden = compact || !sidebarVisible;
+  sizePanels(mainWidth, compact, sidebarVisible, fileVisible);
+  syncCenterReveal();
+  if (!refitRaf) refitRaf = requestAnimationFrame(() => { refitRaf = 0; term.refitAll(); });
+}
+function sizePanels(mainWidth, compact, sidebarVisible, fileVisible) {
   // Leave a readable center even when a wider display saved both panels
   // at their maximum width. Only the rendered sizes change on resize.
   const available = mainWidth - 280;
@@ -249,12 +256,8 @@ function applyLayout() {
   const fileWidth = compact ? Math.min(350, mainWidth - 44)
     : Math.max(220, Math.min(520, app.settings.filesPanelWidth || 300, available - (sidebarVisible ? sbW : 0)));
   fileEl.style.setProperty('--files-w', fileWidth + 'px'); sashFiles.setAttribute('aria-valuenow', String(Math.round(fileWidth)));
-  sideEl.classList.toggle('collapsed', !sidebarVisible);
-  sashLeft.hidden = compact || !sidebarVisible;
   sideEl.style.setProperty('--sb-w', Math.round(sbW) + 'px');
   sashLeft.setAttribute('aria-valuenow', String(Math.round(sbW)));
-  syncCenterReveal();
-  if (!refitRaf) refitRaf = requestAnimationFrame(() => { refitRaf = 0; term.refitAll(); });
 }
 let centerHidden = false;
 function syncCenterReveal() {
@@ -300,8 +303,8 @@ function dragColumn(sash, onMove, onEnd) {
     });
   });
 }
-// ST-19: a move only changes --sb-w (the terminals refit once, on release);
-// past 150 px the sidebar collapses and the drag ends with it.
+// Drag sizes both columns without refitting the terminals until release.
+// Past 150 px the sidebar collapses and the drag ends with it.
 sashLeft.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   sashLeft.classList.add('drag');
@@ -318,8 +321,7 @@ sashLeft.addEventListener('pointerdown', (e) => {
     if (d.collapse) { collapsed = true; app.ui.sidebarHidden = true; applyLayout(); return; }
     app.settings.sidebarWidth = d.width;
     app.ui.sizes.sidebar = d.width;
-    sideEl.style.setProperty('--sb-w', d.width + 'px');
-    sashLeft.setAttribute('aria-valuenow', String(d.width));
+    sizePanels(getDragMainRect().width, false, true, !fileEl.hidden);
   };
   trackPointer(sashLeft, e, {
     move: (ev) => {
@@ -328,8 +330,8 @@ sashLeft.addEventListener('pointerdown', (e) => {
       if (!moveRaf) moveRaf = requestAnimationFrame(applyLeftMove);
     },
     end: () => {
+      if (moveRaf) { cancelAnimationFrame(moveRaf); applyLeftMove(); }
       ended = true;
-      if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; if (!collapsed) applyLeftMove(); }
       dragMainRect = null;
       sashLeft.classList.remove('drag'); document.body.classList.remove('dragging'); term.endResizeDrag(); setSidebarWidth(sideWidth()); applyLayout(); saveUiNow();
     },
@@ -337,12 +339,8 @@ sashLeft.addEventListener('pointerdown', (e) => {
 });
 sashLeft.addEventListener('dblclick', () => { setSidebarWidth(SIDEBAR_WIDTH.reset); applyLayout(); saveUiNow(); });
 dragColumn(sashFiles, (x, r) => {
-  const sbW = app.ui.sidebarHidden ? 0 : sideWidth();
-  const maxW = Math.min(520, r.width - sbW - 240);
-  const w = Math.max(220, Math.min(maxW, r.right - x));
-  app.settings.filesPanelWidth = w;
-  fileEl.style.setProperty('--files-w', Math.round(w) + 'px');
-  sashFiles.setAttribute('aria-valuenow', String(Math.round(w)));
+  app.settings.filesPanelWidth = Math.max(220, Math.min(520, r.right - x));
+  sizePanels(r.width, false, !app.ui.sidebarHidden, true);
 }, () => { saveSettings(); });
 sashFiles.addEventListener('keydown', (e) => { const d = { ArrowLeft: 16, ArrowRight: -16 }[e.key]; if (!d) return; e.preventDefault(); app.settings.filesPanelWidth = Math.max(220, Math.min(520, (app.settings.filesPanelWidth || 300) + d)); saveSettings(); applyLayout(); });
 sashLeft.addEventListener('keydown', (e) => {

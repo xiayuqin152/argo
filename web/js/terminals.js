@@ -5035,7 +5035,7 @@ function renderTabs() {
       const button = tabsEl.reader.firstElementChild;
       button.dataset.reader = group.key;
       button.setAttribute('aria-pressed', String(readerActive));
-      button.title = readerActive && group.returnTab ? '返回上个会话' : group.current;
+      button.title = readerActive && group.returnTab ? '返回上个会话' : group.following ? '查看最近的改动' : group.current;
       button.setAttribute('aria-label', group.label());
       button.classList.toggle('dirty', group.dirty);
     }
