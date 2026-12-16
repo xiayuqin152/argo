@@ -438,7 +438,12 @@ func TestManifestValidate(t *testing.T) {
 		"sha":     func(m *Manifest) { m.SHA256 = strings.Repeat("A", 64) },
 		"time":    func(m *Manifest) { m.PublishedAt = "yesterday" },
 		"file":    func(m *Manifest) { m.File = "../escape.zip" },
+		"zipCPU":  func(m *Manifest) { m.File = "Argo-macos-amd64.zip" },
 		"commit":  func(m *Manifest) { m.Commit = "a b" },
+		"conflicting commits": func(m *Manifest) {
+			m.Commit = "0123456789ab"
+			m.LocalLoomd = LoomdInfo{Version: "0.2.0", PTYD: 2, Commit: "abcdef012345"}
+		},
 	} {
 		m := good
 		mutate(&m)

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"loom/internal/corerelease"
 )
 
 const (
@@ -22,8 +24,8 @@ type Verification struct {
 	Entries   int
 }
 
-// Verify checks the published index, the ZIP's actual size and SHA-256, and
-// every ZIP entry's CRC. A release check is strictly read-only.
+// Verify checks the published index against the bundle, the ZIP's size and
+// SHA-256, and every entry's CRC. A release check is strictly read-only.
 func Verify(arch string) (Verification, error) {
 	if !ValidArch(arch) {
 		return Verification{}, ErrInvalidArch
@@ -90,5 +92,33 @@ func Verify(arch string) (Verification, error) {
 			return Verification{}, fmt.Errorf("ZIP 条目 %q 关闭失败：%w", entry.Name, closeErr)
 		}
 	}
+	// Inspect the same open file whose digest and CRCs we just checked.
+	app, err := inspectBundle(zr, appDir)
+	if err != nil {
+		return Verification{}, err
+	}
+	switch {
+	case m.Arch != app.arch:
+		return Verification{}, fmt.Errorf("更新包架构 %s 与 manifest %s 不一致", app.arch, m.Arch)
+	case m.Version != app.version || m.Build != app.build:
+		return Verification{}, fmt.Errorf("更新包版本 %s（build %s）与 manifest %s（build %s）不一致", app.version, app.build, m.Version, m.Build)
+	case m.Signer != "" && m.Signer != app.signer:
+		return Verification{}, fmt.Errorf("更新包签名者与 manifest 不一致")
+	case !m.LocalLoomd.matchesBundle(app.localLoomd):
+		return Verification{}, fmt.Errorf("包内 loomd 与 manifest 的 localLoomd 不一致")
+	}
+	if err := m.checkCommit(app.localLoomd.Commit); err != nil {
+		return Verification{}, err
+	}
 	return Verification{Manifest: m, Directory: dir, Entries: len(zr.File)}, nil
+}
+
+// Older indexes can omit localLoomd or its optional build and commit.
+func (l LoomdInfo) matchesBundle(actual LoomdInfo) bool {
+	if l == (LoomdInfo{}) {
+		return true
+	}
+	return l.Version == actual.Version && l.PTYD == actual.PTYD &&
+		(l.Build == 0 || l.Build == actual.Build) &&
+		(l.Commit == "" || corerelease.SameCommit(l.Commit, actual.Commit))
 }
