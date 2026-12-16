@@ -404,6 +404,73 @@ func TestChatNavigationCodexUserNoticeSearch(t *testing.T) {
 	}
 }
 
+func TestReadChatUserTurnsClaudeBranches(t *testing.T) {
+	const at = "2026-11-29T10:00:03Z"
+	const prompt = `{"type":"user","uuid":"a","message":{"content":"First"}}` + "\n"
+	const follow = `{"type":"user","uuid":"b","message":{"content":"Second"}}` + "\n"
+	const bridge = `{"data":{},"type":"system","message":"step","uuid":"link","parentUuid":"a"}` + "\n"
+	const linked = `{"type":"assistant","parentUuid":"link","message":{"content":"First reply"}}` + "\n"
+	const orphan = `{"type":"assistant","parentUuid":"missing","message":{"content":"Receipt"}}` + "\n"
+	const first = `{"type":"assistant","message":{"content":"First reply"}}` + "\n"
+	const second = `{"type":"assistant","message":{"content":"Second reply"}}` + "\n"
+	queue := humanQueuedNativeLine(t, "b", "s", "/w", at, "Second")
+	stop := personaUserLine(t, "stop", "s", "/w", at, "", testPersonaStop, false)
+	relay := personaQueuedNativeLine(t, "relay", "s", "/w", at, testRelayHead, "Forwarded")
+	for _, tc := range []struct{ name, body, wantSecond string }{
+		{"late via system bridge", prompt + follow + stop + bridge + linked, ""},
+		{"orphan after relay", prompt + queue + first + relay + orphan, ""},
+		{"broken link", prompt + queue + first + orphan, ""},
+		{"queue only", humanQueuedNativeLine(t, "a", "s", "/w", at, "First") + first + queue + second, "Second reply"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "chat.jsonl")
+			writeFile(t, path, tc.body)
+			got, _, err := ReadChatUserTurns(t.Context(), "claude", path)
+			if err != nil || len(got) != 2 || got[0].Answer != "First reply" || got[1].Answer != tc.wantSecond {
+				t.Fatalf("turns=%+v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestReadChatUserTurnsClaudeParentOutsideWindow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chat.jsonl")
+	var body strings.Builder
+	for i := range maxChatUserTurns + 1 {
+		fmt.Fprintf(&body, `{"type":"user","uuid":"u%d","message":{"content":"Ask"}}`+"\n", i)
+	}
+	body.WriteString(`{"type":"assistant","parentUuid":"u0","message":{"content":"Late"}}` + "\n")
+	writeFile(t, path, body.String())
+	got, _, err := ReadChatUserTurns(t.Context(), "claude", path)
+	if err != nil || len(got) != maxChatUserTurns || got[0].NativeID != "u1" {
+		t.Fatalf("turns=%d err=%v", len(got), err)
+	}
+	for _, turn := range got {
+		if turn.Answer != "" {
+			t.Errorf("late reply assigned to %s", turn.NativeID)
+		}
+	}
+}
+
+func TestReadChatUserTurnsCodexLateAnswer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chat.jsonl")
+	writeFile(t, path, `{"type":"event_msg","payload":{"type":"task_started","turn_id":"one"}}
+{"type":"response_item","payload":{"type":"message","role":"user","id":"a","content":"First"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":"First reply"}}
+{"type":"response_item","payload":{"type":"message","role":"user","id":"b","content":"Follow-up"}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"one"}}
+{"type":"turn_context","payload":{"turn_id":"two"}}
+{"type":"response_item","payload":{"type":"message","role":"user","id":"c","content":"Second"}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"two","item":{"type":"AgentMessage","content":"Old **format**"}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"one","item":{"type":"AgentMessage","phase":"final_answer","content":"Late"}}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"two"}}
+`)
+	got, _, err := ReadChatUserTurns(t.Context(), "codex", path)
+	if err != nil || len(got) != 3 || got[0].Answer != "First reply" || got[1].Answer != "Late" || got[2].Answer != "Old format" {
+		t.Fatalf("turns=%+v err=%v", got, err)
+	}
+}
+
 func TestReadChatUserTurnsCodexFinalAgentMessage(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "codex-answers.jsonl")
 	writeFile(t, path, strings.Join([]string{

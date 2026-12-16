@@ -41,9 +41,8 @@ type ChatUserTurn struct {
 }
 
 type turnAnswer struct {
-	offset           int64
-	text             string
-	fallback, queued int // nearest ordinary prompt and queue marker, indices plus one
+	offset int64
+	text   string
 }
 
 type claudeTurnLine struct {
@@ -55,16 +54,20 @@ type claudeTurnLine struct {
 }
 
 func (r *claudeTurnLine) decode(line []byte, message bool) bool {
-	*r = claudeTurnLine{}
 	if message {
-		return json.Unmarshal(line, r) == nil
+		*r = claudeTurnLine{}
+		if json.Unmarshal(line, r) == nil {
+			return true
+		}
 	}
-	// System and progress rows can have a different message schema.
+	// A nested field before type can hide a system or progress row from
+	// the prefix filter. Its message schema is independent of its links.
 	var link struct{ UUID, ParentUUID string }
 	if json.Unmarshal(line, &link) != nil {
 		return false
 	}
-	r.UUID, r.ParentUUID = link.UUID, link.ParentUUID
+	*r = claudeTurnLine{ParentUUID: link.ParentUUID}
+	r.UUID = link.UUID
 	return true
 }
 
@@ -72,6 +75,7 @@ func (r *claudeTurnLine) decode(line []byte, message bool) bool {
 // The empty key holds the most recent answer without a native link.
 type claudeTurnAnswers struct {
 	pending map[string]turnAnswer
+	queued  map[int]turnAnswer // unlinked replies since the last ordinary prompt
 	chosen  [maxChatUserTurns]turnAnswer
 }
 
@@ -94,23 +98,22 @@ func (a *claudeTurnAnswers) claim(idx int, row *claudeTurnLine, queued bool) {
 	if answered || queued && a.chosen[idx].text != "" {
 		return
 	}
-	if !queued {
-		a.assign(idx, a.pending[""])
-		delete(a.pending, "")
-	}
-	// A link may still resolve to an earlier, in-flight prompt. Remember
-	// the nearest marker before deduplication moves its display offset.
-	for parent, reply := range a.pending {
-		if reply.fallback != 0 {
-			continue
+	// Only replies without a native link can follow transcript order.
+	// Keep one per queue marker until we find the in-flight user prompt
+	// or reach the beginning of a queue-only transcript.
+	reply := a.pending[""]
+	delete(a.pending, "")
+	if queued {
+		if reply.offset > a.queued[idx].offset {
+			a.queued[idx] = reply
 		}
-		if !queued {
-			reply.fallback = idx + 1
-		} else if reply.queued == 0 {
-			reply.queued = idx + 1
-		}
-		a.pending[parent] = reply
+		return
 	}
+	a.assign(idx, reply)
+	for _, candidate := range a.queued {
+		a.assign(idx, candidate)
+	}
+	clear(a.queued)
 }
 
 // A skipped record can bridge a chain only if it has a parentUuid field.
@@ -136,15 +139,12 @@ func mayHaveChatParent(fragment []byte) bool {
 // the whole run belongs to that prompt. A branch or a queue needs the full
 // decoder instead. Nothing from these skipped bodies is projected.
 func (a *claudeTurnAnswers) claimOrdinary(idx int, prompt string, chunk []byte, starts []uint32) bool {
-	if prompt == "" || len(a.pending) != 1 || a.chosen[idx].text != "" {
+	if prompt == "" || len(a.pending) != 1 || len(a.queued) != 0 || a.chosen[idx].text != "" {
 		return false
 	}
 	var parent []byte
 	var reply turnAnswer
 	for id, candidate := range a.pending {
-		if candidate.fallback != 0 {
-			return false
-		}
 		parent, reply = []byte(id), candidate
 	}
 	for i := len(starts) - 1; i > 0; i-- {
@@ -186,12 +186,13 @@ func (a *claudeTurnAnswers) observe(start int64, row *claudeTurnLine, wantAssist
 	// Follow tool results, calls and system records to the previous parent.
 	if reply, ok := a.pending[row.UUID]; row.UUID != "" && ok {
 		delete(a.pending, row.UUID)
-		if row.ParentUUID == "" && reply.fallback != 0 {
-			a.assign(reply.fallback-1, reply)
-		} else if prev, ok := a.pending[row.ParentUUID]; !ok || reply.offset > prev.offset {
-			a.pending[row.ParentUUID] = reply
+		// A broken chain must never become an unlinked fallback.
+		if row.ParentUUID != "" {
+			if reply.offset > a.pending[row.ParentUUID].offset {
+				a.pending[row.ParentUUID] = reply
+			}
+			return
 		}
-		return
 	}
 	if !wantAssistant || a.pending[row.ParentUUID].text != "" {
 		return
@@ -223,7 +224,15 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 	var rev []ChatUserTurn
 	seenIdx := map[string]int{}
 	var codex codexTurnAnswers
-	answers := claudeTurnAnswers{pending: make(map[string]turnAnswer)}
+	var answers claudeTurnAnswers
+	switch engine {
+	case "codex":
+		codex.promptTurns = make(map[string]string)
+		codex.waiting = make(map[string]int)
+	case "claude":
+		answers.pending = make(map[string]turnAnswer)
+		answers.queued = make(map[int]turnAnswer)
+	}
 	end := size
 	pos := size
 	scanStart := max(0, size-userTurnsScanBudget)
@@ -350,6 +359,7 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 						return err
 					}
 					delete(answers.pending, "")
+					clear(answers.queued)
 					delete(answers.pending, row.UUID)
 					delete(answers.pending, row.Attachment.SourceUUID)
 					return nil
@@ -370,7 +380,7 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 				}
 				rev[idx] = turn // earliest occurrence supplies the display offset
 				if engine == "codex" {
-					codex.next = providers.CodexAnswer{}
+					codex.prompt(turn.NativeID, codex.wire.Payload.TurnID)
 					return nil
 				}
 				queued := row.Type == "attachment" || row.QueueTranscriptOnly || row.IsVisibleInTranscriptOnly
@@ -451,17 +461,13 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 		return []ChatUserTurn{}, size, nil
 	}
 	if engine == "claude" {
-		var last turnAnswer
-		for _, reply := range answers.pending {
-			if reply.fallback != 0 {
-				answers.assign(reply.fallback-1, reply)
-			} else if reply.queued != 0 && reply.offset > last.offset {
-				last = reply
-			}
-		}
 		// Only reaching the file start rules out an earlier in-flight owner.
-		if scanStart == 0 && !stopped && last.queued != 0 && answers.chosen[last.queued-1].text == "" {
-			answers.assign(last.queued-1, last)
+		if scanStart == 0 && !stopped {
+			for idx, reply := range answers.queued {
+				if answers.chosen[idx].text == "" {
+					answers.assign(idx, reply)
+				}
+			}
 		}
 		for i := range rev {
 			rev[i].Answer = answers.chosen[i].text
@@ -722,11 +728,13 @@ type codexTurnAnswer struct {
 }
 
 type codexTurnAnswers struct {
-	reversed []codexTurnAnswer
-	next     providers.CodexAnswer
-	bound    int // candidates already attributed to a turn_context or task
-	ends     []codexTurnEnd
-	wire     navCodexBlocks // reused for each candidate
+	reversed    []codexTurnAnswer
+	next        providers.CodexAnswer
+	bound       int // candidates already attributed to a turn_context or task
+	ends        []codexTurnEnd
+	promptTurns map[string]string // prompt native ID to turn ID
+	waiting     map[string]int    // prompts awaiting context, with the number of newer ends
+	wire        navCodexBlocks    // reused for each candidate
 }
 
 type codexTurnEnd struct {
@@ -734,16 +742,34 @@ type codexTurnEnd struct {
 	id string
 }
 
+func (c *codexTurnAnswers) prompt(nativeID, turnID string) {
+	c.next = providers.CodexAnswer{}
+	if len(c.reversed) == 0 {
+		return // No later reply needs this prompt's context.
+	}
+	// Like the display offset, the earliest occurrence owns the binding.
+	c.promptTurns[nativeID] = turnID
+	if turnID == "" {
+		c.waiting[nativeID] = len(c.ends)
+	} else {
+		delete(c.waiting, nativeID)
+	}
+}
+
 // In the reverse scan the native context follows its messages. Explicit
 // per-message turn IDs take precedence. Resolve intervening completions
 // in transcript order, once we know which turn they could have ended.
 func (c *codexTurnAnswers) context(id string) {
+	active, firstEnd := id, -1
 	for i := len(c.reversed); i >= c.bound; i-- {
 		for len(c.ends) > 0 && c.ends[len(c.ends)-1].at == i {
 			end := c.ends[len(c.ends)-1]
 			c.ends = c.ends[:len(c.ends)-1]
 			if !providers.CodexCompatibleTurns(id, end.id) {
 				continue
+			}
+			if id != "" {
+				firstEnd = len(c.ends)
 			}
 			id = ""
 			if i == len(c.reversed) {
@@ -756,6 +782,14 @@ func (c *codexTurnAnswers) context(id string) {
 			c.reversed[i-1].turnID = id
 		}
 	}
+	// A prompt preceding the first matching completion saw that end on
+	// the way back. Prompts after it have no inherited turn ID.
+	for prompt, newerEnds := range c.waiting {
+		if newerEnds > firstEnd {
+			c.promptTurns[prompt] = active
+		}
+	}
+	clear(c.waiting)
 	c.bound = len(c.reversed)
 }
 
@@ -769,16 +803,17 @@ func (c *codexTurnAnswers) assign(turns []ChatUserTurn) {
 		notice bool
 	}
 	seen := map[identity]bool{}
-	index, final := -1, false
+	byTurn := map[string]int{}
+	var answered [maxChatUserTurns]bool
+	index := -1
 	for i := len(c.reversed) - 1; i >= 0; i-- {
 		answer := c.reversed[i]
 		// Take pairs in the same order as the collector. A named pair
 		// followed by a third, anonymous message leaves that message intact.
 		if answer.pairNext && providers.CodexCompatibleTurns(answer.turnID, c.reversed[i-1].turnID) {
 			i--
-			if answer.id == "" {
-				answer.id = c.reversed[i].id
-			}
+			answer.id = cmp.Or(answer.id, c.reversed[i].id)
+			answer.turnID = cmp.Or(answer.turnID, c.reversed[i].turnID)
 		}
 		if answer.id != "" {
 			key := identity{answer.id, answer.notice}
@@ -789,11 +824,25 @@ func (c *codexTurnAnswers) assign(turns []ChatUserTurn) {
 		}
 		for index+1 < len(turns) && turns[index+1].Offset < answer.offset {
 			index++
-			final = false
+			if id := c.promptTurns[turns[index].NativeID]; id != "" {
+				byTurn[id] = index
+			}
 		}
-		if index >= 0 && (!final || !answer.notice) {
-			turns[index].Answer = answer.text
-			final = !answer.notice
+		if index < 0 {
+			continue
+		}
+		// A late message belongs to the last prompt in its own native
+		// turn. Within a turn, each new user input still splits the answers.
+		owner, known := byTurn[answer.turnID]
+		if !known {
+			if !providers.CodexCompatibleTurns(answer.turnID, c.promptTurns[turns[index].NativeID]) {
+				continue
+			}
+			owner = index
+		}
+		if !answered[owner] || !answer.notice {
+			turns[owner].Answer = answer.text
+			answered[owner] = !answer.notice
 		}
 	}
 }
@@ -844,14 +893,15 @@ func collectCodexAnswer[T any](c *codexTurnAnswers, start int64, r *navCodexLine
 			}
 			return
 		}
-		progress = it.Phase != "final_answer" && it.Phase != "final"
+		// Legacy AgentMessage events, like older response items, omit phase.
+		progress = it.Phase != "" && it.Phase != "final_answer" && it.Phase != "final"
 		id, content = it.ID, it.Content
 	case "response_item":
 		if p.Type == "function_call" || p.Type == "custom_tool_call" {
 			c.next = providers.CodexAnswer{}
 			if raw, ok := r.notice(); ok {
 				if text := chatAnswerExcerpt(raw, maxChatAnswerRunes); text != "" {
-					c.reversed = append(c.reversed, codexTurnAnswer{offset: start, id: p.CallID, text: text, notice: true})
+					c.reversed = append(c.reversed, codexTurnAnswer{offset: start, id: p.CallID, text: text, turnID: p.TurnID, notice: true})
 				}
 			}
 			return
@@ -1245,7 +1295,7 @@ func codexNavRoles(head []byte, turns *codexTurnAnswers) (user, assistant bool) 
 	if turns != nil {
 		// In reverse order a context or completion can only affect newer
 		// messages still waiting for a turn ID or a second representation.
-		pending := turns.next.Source != "" || turns.bound < len(turns.reversed)
+		pending := turns.next.Source != "" || turns.bound < len(turns.reversed) || len(turns.waiting) != 0
 		switch string(topType) {
 		case "":
 			return true, true
@@ -1483,7 +1533,12 @@ func decodeNavCodex(r *navCodexBlocks, wantRole string, line []byte) []providers
 	*r = navCodexBlocks{}
 	if err := json.Unmarshal(line, r); err != nil {
 		if _, ok := err.(*json.UnmarshalTypeError); ok {
-			items := filterNavMessages(nativeChatItems("codex", line))
+			// Legacy string content may precede turn_id. Use the complete
+			// object for both the message and its native context.
+			record := navRecordObject(line)
+			payload, _ := record["payload"].(map[string]any)
+			r.Payload.TurnID, _ = payload["turn_id"].(string)
+			items := filterNavMessages(providers.ChatRecord("codex", record))
 			if len(items) > 0 && (wantRole == "" || items[0].Role == wantRole) {
 				return items
 			}
@@ -1553,11 +1608,15 @@ func decodeNavCodex(r *navCodexBlocks, wantRole string, line []byte) []providers
 }
 
 func nativeChatItems(engine string, line []byte) []providers.ChatItem {
+	return providers.ChatRecord(engine, navRecordObject(line))
+}
+
+func navRecordObject(line []byte) map[string]any {
 	var o map[string]any
 	if json.Unmarshal(line, &o) != nil {
 		return nil
 	}
-	return providers.ChatRecord(engine, o)
+	return o
 }
 
 func isNavMessage(it *providers.ChatItem) bool {
