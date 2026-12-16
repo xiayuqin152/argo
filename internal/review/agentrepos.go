@@ -59,7 +59,13 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 		byRepo[top] = r
 		return r
 	}
-	dirTop := map[string]string{}
+	// Check each edit directory once. Only a Git-confirmed checkout root
+	// can answer for sibling directories or a matching reflog below.
+	checked := map[string]*AgentRepo{}
+	cwd := m.CWD
+	if cwd != "" {
+		cwd = gitx.RealPath(cwd) // resolve before "..", as in agentPaths
+	}
 	for _, a := range snap.Agents {
 		for _, ch := range a.Changes {
 			p := ch.Path
@@ -67,25 +73,36 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 				continue
 			}
 			if !filepath.IsAbs(p) {
-				if m.CWD == "" {
+				if cwd == "" {
 					continue
 				}
-				p = filepath.Join(m.CWD, p)
+				p = filepath.Join(cwd, p)
 			}
 			dir := filepath.Dir(filepath.Clean(p))
-			top, seen := dirTop[dir]
-			if !seen {
-				top, err = repoInContext(ctx, ws, existingDir(dir))
-				// Edits may be outside Git or this workspace. A Git failure
-				// inside the workspace is not an empty candidate list.
-				var gitErr *gitx.Error
-				if errors.As(err, &gitErr) {
-					return nil, fmt.Errorf("%s：%w", repoName(ws, gitErr.Dir), err)
-				}
-				dirTop[dir] = top
+			if _, seen := checked[dir]; seen {
+				continue
 			}
-			if top != "" {
-				add(top)
+			checked[dir] = nil
+			r, err := ws.Resolve(existingDir(dir))
+			if err != nil {
+				continue
+			}
+			hint := checkoutHint(r.Real, r.Root)
+			if checked[hint] != nil {
+				continue
+			}
+			top, err := repoInContext(ctx, ws, r.Real)
+			// Edits may be outside Git or this workspace. A Git failure
+			// inside the workspace is not an empty candidate list.
+			var gitErr *gitx.Error
+			if errors.As(err, &gitErr) {
+				return nil, fmt.Errorf("%s：%w", repoName(ws, gitErr.Dir), err)
+			}
+			if err == nil {
+				repo := add(top)
+				if top == hint {
+					checked[top] = repo
+				}
 			}
 		}
 	}
@@ -98,10 +115,11 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 			continue
 		}
 		if committedIn(ctx, top, spans) {
-			// Metadata discovery is only a prefilter. A matching commit still
-			// needs Git's authoritative worktree and workspace check (notably
-			// core.worktree); unrelated checkouts need no discovery subprocess.
-			if resolved, err := repoInContext(ctx, ws, top); err == nil {
+			// A matching commit still needs Git's core.worktree and workspace
+			// checks unless an edit already supplied them.
+			if r := checked[top]; r != nil {
+				r.Commits = true
+			} else if resolved, err := repoInContext(ctx, ws, top); err == nil {
 				add(resolved).Commits = true
 			}
 		}
@@ -112,6 +130,21 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Repo < out[j].Repo })
 	return out, nil
+}
+
+// A previously verified root also covers its descendants up to the next
+// .git (including gitfiles), possible bare repo (HEAD) or uncertain lookup.
+func checkoutHint(dir, root string) string {
+	for dir != root {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); !os.IsNotExist(err) {
+			break
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "HEAD")); !os.IsNotExist(err) {
+			break
+		}
+		dir = filepath.Dir(dir)
+	}
+	return dir
 }
 
 // existingDir is dir or its nearest existing ancestor (a file the Agent

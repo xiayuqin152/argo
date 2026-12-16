@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -351,17 +352,33 @@ func (c *Compare) startHead(ctx context.Context) string {
 	return ""
 }
 
-// commandChanges adds the Agent's command changes to c.Paths/c.Shell and
-// counts what it leaves out (rules at the top of this file).
+// commandChanges keeps the Agent's edits with a current diff, adds command
+// changes to c.Paths/c.Shell and counts what it leaves out.
 func commandChanges(ctx context.Context, c *Compare, m model.Manifest, rt model.Runtime, hasRT bool, snap model.Snapshot) error {
 	changed, err := c.changedFiles(ctx, nil, "--no-renames")
 	if err != nil {
 		return err
 	}
 	now := time.Now()
-	recorded := map[string]bool{}
-	for _, p := range c.Paths {
-		recorded[p] = true
+	// A parent can track files inside another checkout. Match TouchedRepos
+	// by the nearest worktree, including linked worktrees with a gitfile.
+	root := gitx.RealPath(c.Repo)
+	dirs := map[string]bool{root: true}
+	inRepo := func(rel string) (bool, error) {
+		dir := filepath.Join(root, filepath.Dir(rel))
+		if own, ok := dirs[dir]; ok {
+			return own, nil
+		}
+		hint := checkoutHint(dir, root)
+		if _, ok := dirs[hint]; !ok {
+			top, err := gitx.TopLevel(ctx, existingDir(hint))
+			if err != nil && !errors.Is(err, gitx.ErrNotWorkTree) {
+				return false, err
+			}
+			dirs[hint] = err == nil && gitx.RealPath(top) == root
+		}
+		dirs[dir] = dirs[hint]
+		return dirs[dir], nil
 	}
 	mine := runSpansWithRuntime(m, rt, hasRT, snap, true, now)
 	type cand struct {
@@ -370,11 +387,28 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, rt model.
 		mtime time.Time
 	}
 	var cands []cand
+	seen := map[string]bool{}
+	validDir := gitx.NewWorktreeDirCheck(root)
 	for _, rel := range changed {
-		if recorded[rel] {
+		if seen[rel] {
+			continue // D and ? can share a path, but attribution is per path
+		}
+		_, recorded := c.changedAt[rel]
+		if !recorded && (len(mine) == 0 || !validDir(filepath.Dir(rel))) {
+			continue // Lstat follows a replacement symlink in a parent directory
+		}
+		own, err := inRepo(rel)
+		if err != nil {
+			return err
+		}
+		if !own {
 			continue
 		}
-		abs := filepath.Join(c.Repo, rel)
+		seen[rel] = true
+		if recorded {
+			continue
+		}
+		abs := filepath.Join(root, rel)
 		info, err := os.Lstat(abs)
 		if err != nil || info.IsDir() {
 			continue // a replacement directory has no timestamp for the deleted file
@@ -383,9 +417,10 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, rt model.
 		if !coversMerged(mine, t) {
 			continue
 		}
-		recorded[rel] = true // a path listed twice by git counts once
 		cands = append(cands, cand{rel, abs, t})
 	}
+	// A move or revert can leave an edit record with no corresponding diff.
+	c.Paths = slices.DeleteFunc(c.Paths, func(p string) bool { return !seen[p] })
 	if len(cands) == 0 {
 		return nil
 	}
@@ -404,24 +439,25 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, rt model.
 	if len(cands) == 0 {
 		return nil
 	}
-	var earliest time.Time
-	for _, f := range cands {
-		if earliest.IsZero() || f.mtime.Before(earliest) {
-			earliest = f.mtime
-		}
-	}
 	// RF-2: files that came in with commits after the start (a pull, a
 	// checkout, a rebase, a commit) are not the Agent's command changes.
-	viaCommits := map[string]bool{}
 	if start := c.startHead(ctx); start != "" {
 		out, err := git(ctx, c.Repo, "diff", "--no-renames", "--name-only", "-z", start, "HEAD", "--")
 		if err != nil {
 			return err
 		}
-		for _, p := range strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+		viaCommits := map[string]bool{}
+		for p := range strings.SplitSeq(string(out), "\x00") {
 			if p != "" {
 				viaCommits[p] = true
 			}
+		}
+		// Commit attribution takes precedence over other runs' activity.
+		n := len(cands)
+		cands = slices.DeleteFunc(cands, func(f cand) bool { return viaCommits[f.rel] })
+		c.ViaCommits = n - len(cands)
+		if len(cands) == 0 {
+			return nil
 		}
 	}
 	var others, unknown []span
@@ -447,8 +483,10 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, rt model.
 		}
 		ort, ortErr := store.ReadWrapperProcess(o.ID)
 		hasORT := ortErr == nil
-		if hasORT && ort.Exited != nil && ort.Exited.Add(busySlack).Before(earliest) {
-			continue // ended before any candidate was written
+		// An exit ends the busy span, but a later touch can leave that
+		// run's edit intact. Only a snapshot covers edits before this run.
+		if c.snapshotBase && hasORT && ort.Exited != nil && ort.Exited.Add(busySlack).Before(c.started) {
+			continue
 		}
 		snap, ok := snapshotOf(o, max(time.Until(deadline), time.Millisecond))
 		// RF-1: an Agent working elsewhere counts once its edit records
@@ -456,10 +494,18 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, rt model.
 		// whose record is not read yet is taken into account on a later
 		// refresh.
 		touched, _ := agentPaths(c.Repo, o.CWD, snap)
+		touchedRepo := false
 		for _, p := range touched {
-			edited[p] = true
+			own, err := inRepo(p)
+			if err != nil {
+				return err
+			}
+			if own {
+				edited[p] = true
+				touchedRepo = true
+			}
 		}
-		if overlaps(o.CWD, c.Repo) || len(touched) > 0 {
+		if touchedRepo || overlaps(o.CWD, root) {
 			others = append(others, runSpansWithRuntime(o, ort, hasORT, snap, ok, now)...)
 		}
 	}
@@ -468,8 +514,6 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, rt model.
 	sort.Slice(cands, func(i, j int) bool { return cands[i].rel < cands[j].rel })
 	for _, f := range cands {
 		switch {
-		case viaCommits[f.rel]:
-			c.ViaCommits++
 		case edited[f.rel] || coversMerged(others, f.mtime):
 			c.Unlisted++
 		case coversMerged(unknown, f.mtime):

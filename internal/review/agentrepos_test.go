@@ -227,6 +227,95 @@ func TestAgentReviewReadErrors(t *testing.T) {
 	}
 }
 
+func TestAgentCompareKeepsNestedCheckoutsSeparate(t *testing.T) {
+	e := newRootEnv(t)
+	// Both repositories track src/app.go. The linked checkout shares
+	// objects with the parent, but has a separate working tree.
+	nested := newRepo(t, filepath.Join(e.pack, "src"))
+	linked := filepath.Join(e.pack, "linked")
+	run(t, e.pack, "worktree", "add", "-q", "-b", "linked", linked)
+	m := model.Manifest{Version: 1, ID: "run-a", Created: time.Now().Add(-time.Hour), CWD: e.pack}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	RecordAgentStart(t.Context(), m.ID, e.pack)
+	write(t, filepath.Join(linked, "earlier"), "present before the run\n")
+	RecordAgentStart(t.Context(), m.ID, linked)
+	want := map[string]string{e.pack: "README.md", nested: "app.go", linked: "README.md"}
+	for repo, name := range want {
+		write(t, filepath.Join(repo, name), "edited\n")
+	}
+	snaps := map[string]model.Snapshot{m.ID: {Agents: []model.Agent{{
+		Started: m.Created, Status: model.Active,
+		Changes: []model.Change{{Path: "README.md"}, {Path: "src/app.go"}, {Path: filepath.Join(linked, "README.md")}},
+	}}}}
+	fakeSnapshots(t, snaps)
+	var got struct{ Repos []AgentRepo }
+	if code := e.do(t, "GET", "/api/review/agent-repos?"+q("ws", e.ws.ID, "run", m.ID), nil, &got); code != 200 || len(got.Repos) != len(want) {
+		t.Fatalf("agent-repos %d: %+v", code, got.Repos)
+	}
+	for _, repo := range got.Repos {
+		c, err := Resolve(t.Context(), repo.Repo, Spec{Kind: KindAgent, Run: m.ID})
+		if err != nil || repo.Files != 1 || len(c.Paths) != 1 || c.Paths[0] != want[repo.Repo] || len(c.Shell) != 0 ||
+			(repo.Repo == linked || repo.Repo == e.pack) && c.Inferred != InferredSnapshot {
+			t.Errorf("checkout %s: base=%s files=%d paths=%v shell=%v err=%v", repo.Name, c.Inferred, repo.Files, c.Paths, c.Shell, err)
+		}
+	}
+	// A run elsewhere editing only the child must not hide the parent's
+	// command change, or make the child's change a parent candidate.
+	other := model.Manifest{Version: 1, ID: "run-b", Created: m.Created, CWD: e.idle}
+	if err := store.Create(other); err != nil {
+		t.Fatal(err)
+	}
+	snaps[m.ID].Agents[0].Changes = nil
+	snaps[other.ID] = model.Snapshot{Agents: []model.Agent{{Started: m.Created, Status: model.Active,
+		Changes: []model.Change{{Path: filepath.Join(nested, "app.go")}}}}}
+	c, err := Resolve(t.Context(), e.pack, Spec{Kind: KindAgent, Run: m.ID})
+	if err != nil || strings.Join(c.Shell, ",") != "README.md" || c.Unlisted != 0 {
+		t.Errorf("parent shell=%v unlisted=%d err=%v", c.Shell, c.Unlisted, err)
+	}
+}
+
+func TestAgentReplacementAndRenameViaLinkedCWD(t *testing.T) {
+	e := newRootEnv(t)
+	e.pack = e.exp
+	alias := filepath.Join(e.base, "alias")
+	if err := os.Symlink(filepath.Join(e.pack, "src"), alias); err != nil {
+		t.Fatal(err)
+	}
+	m := model.Manifest{Version: 1, ID: "run-link", Created: time.Now(), CWD: alias}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	run(t, e.pack, "rm", "-q", "--cached", "README.md")
+	write(t, filepath.Join(e.pack, "README.md"), "replacement\n")
+	run(t, e.pack, "mv", "src/app.go", "moved.go")
+	fakeSnapshots(t, map[string]model.Snapshot{m.ID: {Agents: []model.Agent{{Changes: []model.Change{
+		{Path: "../README.md"}, {Path: "../src/app.go"}, {Path: "../moved.go"},
+	}}}}})
+	var got struct{ Repos []AgentRepo }
+	if code := e.do(t, "GET", "/api/review/agent-repos?"+q("ws", e.ws.ID, "run", m.ID), nil, &got); code != 200 ||
+		len(got.Repos) != 1 || got.Repos[0].Repo != e.pack || got.Repos[0].Files != 3 {
+		t.Fatalf("agent-repos %d: %+v", code, got.Repos)
+	}
+	query := q("ws", e.ws.ID, "repo", e.pack, "kind", KindAgent, "run", m.ID)
+	var list filesResponse
+	if code := e.do(t, "GET", "/api/review/files?"+query, nil, &list); code != 200 ||
+		strings.Join(statusList(list.Files), ",") != "? README.md,D README.md,R moved.go" || len(list.Compare.Shell) != 0 {
+		t.Fatalf("files %d: %+v", code, list)
+	}
+	if code := e.do(t, "GET", "/api/review/patch?"+query+"&path=README.md", nil, nil); code != 400 {
+		t.Errorf("ambiguous path: HTTP %d", code)
+	}
+	want := map[string]string{"D": "-hello\n", "?": "+replacement\n", "R": "rename from src/app.go\n"}
+	for _, f := range list.Files {
+		got := e.preview(t, f.Path, f.Status, "kind", KindAgent, "run", m.ID)
+		if !strings.Contains(got.Patch, want[f.Status]) {
+			t.Errorf("%s %s: %q", f.Status, f.Path, got.Patch)
+		}
+	}
+}
+
 // FT174-01 ②: Claude's PreToolUse hook for a file edit snapshots that
 // file's repository before the first edit of the run there (one record per
 // repository, the start one kept); the Agent review then starts from it
