@@ -102,14 +102,10 @@ func absPath(p string) (string, error) {
 	return filepath.Abs(p)
 }
 
-// splitLocation splits path[:line[:col]]. A path that exists as written
-// (a file named "a:1") is taken whole.
-func splitLocation(arg string) (path string, line, col int, err error) {
-	if _, err := os.Stat(arg); err == nil {
-		return arg, 0, 0, nil
-	}
+// splitLocation splits path[:line[:col]]. An existing literal path wins.
+// For a:1:2, keep line 1, column 2 on a unless only a:1 exists.
+func splitLocation(arg string) (path string, line, col int) {
 	path = arg
-	nums := []int{}
 	for range 2 {
 		i := strings.LastIndexByte(path, ':')
 		if i <= 0 {
@@ -119,16 +115,17 @@ func splitLocation(arg string) (path string, line, col int, err error) {
 		if convErr != nil || n <= 0 {
 			break
 		}
-		nums = append([]int{n}, nums...)
-		path = path[:i]
+		if _, err := os.Stat(path); err == nil {
+			if line == 0 {
+				break
+			}
+			if _, err := os.Stat(path[:i]); os.IsNotExist(err) {
+				break
+			}
+		}
+		path, line, col = path[:i], n, line
 	}
-	switch len(nums) {
-	case 1:
-		line = nums[0]
-	case 2:
-		line, col = nums[0], nums[1]
-	}
-	return path, line, col, nil
+	return path, line, col
 }
 
 func uiRun(args []string, stdout io.Writer) error {
@@ -178,17 +175,17 @@ func uiRun(args []string, stdout io.Writer) error {
 	var params any
 	switch cmd {
 	case "open":
-		if len(pos) != 1 {
+		if len(pos) != 1 || pos[0] == "" {
 			return uiUsage("用法：argo ui open <path[:line[:col]]>")
 		}
-		p, line, col, _ := splitLocation(pos[0])
+		p, line, col := splitLocation(pos[0])
 		abs, err := absPath(p)
 		if err != nil {
 			return err
 		}
 		method, params = "ui.open", uibus.OpenParams{Path: abs, Line: line, Column: col}
 	case "diff", "preview":
-		if len(pos) != 1 {
+		if len(pos) != 1 || pos[0] == "" {
 			return uiUsage("用法：argo ui %s <path>", cmd)
 		}
 		abs, err := absPath(pos[0])
