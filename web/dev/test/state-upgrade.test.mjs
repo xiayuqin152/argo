@@ -552,3 +552,28 @@ test('a failed workspace mirror is not cleared by another workspace on the same 
   assert.equal(out.results[3], false, 'the second workspace does not repair the first');
   assert.equal(out.results[5], true, 'retrying the failed workspace clears the barrier');
 });
+
+test('file tabs migrate to one reader per context, preserving the active document and split', () => {
+  const file = path => ({ k: 'file', id: 'w@' + path, ws: 'w', path });
+  const term = { k: 'terminal', id: 't' };
+  const tabs = [
+    { id: 'one', tree: { a: term, b: file('/a'), d: 'h', r: 0.35 }, focus: 'terminal:t' },
+    { id: 'two', tree: file('/b'), focus: 'file:w@/b' },
+  ];
+  const saved = { editorState: 2, contexts: { c: { tabs, active: 'two' }, d: { tabs: [tabs[1]], active: 'two' } } };
+  const before = structuredClone(saved);
+  const { value } = upgradeUi(saved);
+  const { c, d } = value.contexts;
+  assert.equal(c.active, 'one');
+  assert.equal(c.tabs.length, 1);
+  assert.equal(c.tabs[0].tree.a, term);
+  assert.equal(c.tabs[0].tree.r, 0.35);
+  const reader = c.tabs[0].tree.b;
+  assert.equal(reader.current, '/b');
+  assert.equal(reader.id, 'w@c');
+  assert.equal(c.tabs[0].focus, 'file:w@c');
+  assert.deepEqual(reader.files.map(f => f.path), ['/a', '/b']);
+  assert.equal(d.tabs[0].tree.id, 'w@d');
+  assert.deepEqual(saved, before);
+  assert.deepEqual(upgradeUi(value).value, value);
+});

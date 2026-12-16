@@ -175,7 +175,7 @@ async function runEngine(pw, engine) {
     await page.screenshot({ path: path.join(SHOTS, `${engine}-01-quick-open.png`) });
     await page.keyboard.press('Enter');
     await until(() => page.evaluate(`!!document.querySelector('.file-view-pane .cm-content')`), 'Quick Open opens a file tab');
-    ok(await page.evaluate(`document.querySelectorAll('.file-view-pane').length === 1 && !document.querySelector('#code iframe')`), 'the file opened as an Argo tab, not in VS Code');
+    ok(await page.evaluate(`document.querySelectorAll('.file-view-pane').length === 1 && !document.querySelector('#code iframe')`), 'quick open reuses the native file reader');
 
     // Recent files first on the next open.
     await page.locator('#files .files-search').press('Control+p');
@@ -190,7 +190,7 @@ async function runEngine(pw, engine) {
     await page.keyboard.type('app.js:12');
     await until(() => page.evaluate(`document.querySelector('.qo-foot .qo-count')?.textContent.includes('第 12 行')`), 'path:line footer');
     await page.keyboard.press('Enter');
-    await until(() => page.evaluate(`__loom.term.focusedPane()?.code?.location().line === 12`), 'path:line selects line 12');
+    await until(() => page.evaluate(`__loom.term.focusedPane()?.activeDocument?.code?.location().line === 12`), 'path:line selects line 12');
     ok(true, 'path:line opens the source at that line');
 
     // ---- Terminal path click: Markdown opens in Argo ----
@@ -206,7 +206,7 @@ async function runEngine(pw, engine) {
     })()`), 'terminal path link');
     void link;
     const menu = await page.evaluate(`(() => { const l = window.__guideLink; l.activate(new MouseEvent('click', { clientX: 200, clientY: 200, bubbles: true })); return [...document.querySelectorAll('[role=menu] [role=menuitem]')].map((x) => x.textContent.trim()); })()`);
-    ok(menu[0] === '在 Argo 标签页打开', 'the file menu\'s first action is the Argo tab: ' + menu.join('|'));
+    ok(menu[0]?.startsWith('打开文件') && menu[1] === '打开并保留', 'the file menu offers preview and pin: ' + menu.join('|'));
     await page.keyboard.press('Escape');
     await until(() => page.evaluate(`!document.querySelector('[role=menu]')`), 'file menu closed');
     await page.evaluate(`window.__guideLink.activate(new MouseEvent('click', { clientX: 200, clientY: 200, ctrlKey: true, metaKey: true, bubbles: true }))`);
@@ -300,7 +300,9 @@ async function runEngine(pw, engine) {
     await until(() => page.evaluate(`!!document.querySelector('.quick-open-dialog')`), 'quick open for refresh');
     await page.keyboard.type('guide.md');
     await page.keyboard.press('Enter');
-    await until(() => page.evaluate(`[...document.querySelectorAll('.file-view-pane')].some((p) => p.querySelector('.file-markdown') && p.querySelector('.file-location').textContent.endsWith('docs/guide.md'))`), 'guide.md tab active');
+    const guide = page.locator('.file-view-pane:visible[data-file$="/docs/guide.md"]');
+    await guide.getByRole('button', { name: '预览 Markdown' }).click();
+    await guide.locator('.file-markdown').waitFor();
     fs.appendFileSync(guidePath, '\n\n更新于 E2E 的段落。\n');
     const visibleMarkdown = `[...document.querySelectorAll('.file-view-pane')].filter((p) => p.offsetParent !== null && p.querySelector('.file-location').textContent.endsWith('docs/guide.md'))[0]`;
     await until(() => page.evaluate(`${visibleMarkdown}?.querySelector('.file-markdown')?.textContent.includes('更新于 E2E 的段落')`), 'preview refreshes after the file changed', 12000);

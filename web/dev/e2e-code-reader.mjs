@@ -19,7 +19,8 @@ let page;
 const errors = [], seen = [];
 const ev = source => page.evaluate(source);
 const until = (source, label) => wait(() => ev(source), label);
-const pane = '__loom.term.focusedPane()';
+const group = '__loom.term.focusedPane()';
+const pane = group + '?.activeDocument';
 const code = pane + '?.code';
 const file = (name, line) => `${code}?.pane.file.path.endsWith(${JSON.stringify('/'+name)}) && ${code}.location().line === ${line}`;
 async function shot(name) {
@@ -46,7 +47,7 @@ async function open(name, line = 1) {
   await until(`document.querySelector('.qo-search input') === document.activeElement`, 'quick open');
   await query(name + ':' + line);
   await choose(name);
-  await until(file(name, line), 'open ' + name + ':' + line);
+  await until(`${file(name, line)} && ${code}.view.hasFocus`, 'open ' + name + ':' + line);
 }
 try {
   fs.mkdirSync(cwd, { recursive: true });
@@ -54,6 +55,8 @@ try {
   const caller = 'package sample\n\nfunc Serve() string {\n\treturn ReadLabel("界")\n}\n';
   const definition = 'package sample\n\n// ReadLabel returns a short label.\nfunc ReadLabel(key string) string {\n\treturn "标签 · " + key\n}\n';
   put('main.go', caller);
+  fs.mkdirSync(path.join(cwd, 'examples'));
+  for (let i = 0; i < 16; i++) put('examples/view' + i + '.go', 'package examples\n\nconst Item = ' + i + '\n');
   put('label.go', definition);
   put('中文 + 空格.ts', '\ufeffexport const name = "项目";\r\nconst icon = "✨";\r\n');
   put('large.go', 'package sample\n' + '// comment '.repeat(100) + '\n' + '// 字符串\n'.repeat(89000));
@@ -90,6 +93,24 @@ try {
   await until(`document.querySelector('.files-row[aria-selected=true]')?.dataset.path.endsWith('/main.go')`, 'breadcrumb reveals its file in the tree');
   await ev(`${code}.focus()`);
   await shot('01-code');
+  const row = name => `[...document.querySelectorAll('.files-row')].find(el => el.dataset.path.endsWith('/' + ${JSON.stringify(name)}))`;
+  const groupCount = `document.querySelectorAll('.file-group').length === 1 && document.querySelectorAll('.reader-entry:not([hidden])').length === 1`;
+  const originalTabs = await ev(`[...document.querySelectorAll('.tabs .tab')].map(tab => tab.dataset.tab).join('|')`);
+  const noExtraTabs = `[...document.querySelectorAll('.tabs .tab')].map(tab => tab.dataset.tab).join('|') === ${JSON.stringify(originalTabs)}`;
+  await ev(`${row('examples')}.click()`);
+  await until(`!!${row('view15.go')}`, 'browse the example folder');
+  await ev(`(() => {
+    for (let i = 0; i < 16; i++) document.querySelector('.files-row[data-path$="/view' + i + '.go"]').click();
+  })()`);
+  await until(file('view15.go', 1), 'the last rapid preview wins');
+  ok(await ev(`${groupCount} && ${noExtraTabs} && ${group}.files.size === 1 && document.querySelectorAll('.file-view-pane').length === 1`), 'sixteen files leave one preview and the original session strip');
+  await ev(`${code}.back.click()`);
+  await until(file('view14.go', 1), 'back through ordinary file previews');
+  await ev(`${code}.forward.click()`);
+  await until(file('view15.go', 1), 'return to the following file');
+  await ev(`${row('examples')}.click(); ${row('main.go')}.click()`);
+  await until(file('main.go', 1), 'return to caller');
+  await ev(`${code}.jump(4, 10); ${code}.focus()`);
   await letter('O', 10);
   await until(`document.querySelector('.source-picker')?.textContent.includes('Serve')`, 'file outline, not overview');
   await shot('02-outline');
@@ -102,10 +123,11 @@ try {
   await shot('03-symbols');
   await esc();
   await key('F12', 'F12', 123);
-  await until(file('label.go', 4), 'definition in second file');
+  await until(`${file('label.go', 4)} && ${code}.view.hasFocus`, 'definition in second file');
   ok(await ev(`${code}.location().column === 6`), 'definition lands on its identifier');
+  ok(await ev(`${group}.files.size === 1 && ${noExtraTabs}`), 'a definition jump also reuses the preview');
   await key('ArrowLeft', 'ArrowLeft', 37, 1);
-  await until(file('main.go', 4), 'back');
+  await until(`${file('main.go', 4)} && ${code}.view.hasFocus`, 'back restores source and keyboard focus');
   await key('ArrowRight', 'ArrowRight', 39, 1);
   await until(file('label.go', 4), 'forward');
   await until(`${code}.view.hasFocus && ${pane}.el.checkVisibility()`, 'forward restores focus');
@@ -125,6 +147,20 @@ try {
   await letter('s');
   await until(`!${pane}.edit.dirty && !${pane}.edit.saving`, 'save via shortcut');
   ok(fs.readFileSync(path.join(cwd,'中文 + 空格.ts'),'utf8') === '\ufeff// 文字\r\nexport const name = "项目";\r\nconst icon = "✨";\r\n', 'BOM and CRLF survive an edit');
+  await open('label.go', 3);
+  ok(await ev(`${group}.files.size === 2 && document.querySelectorAll('.file-documents .file-doc').length === 2`), 'an edited document stays open after saving');
+  await ev(`${row('label.go')}.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }))`);
+  await open('main.go', 4);
+  ok(await ev(`${group}.files.size === 3 && ${noExtraTabs} && document.querySelectorAll('.file-doc.preview').length === 1`), 'double-click holds the file inside the reader only');
+  await shot('05-documents');
+  await ev(`document.querySelector('.reader-open').click()`);
+  await until(`${group}?.id === ${term}`, 'one click returns to the originating terminal');
+  await ev(`document.querySelector('.reader-open').click()`);
+  await until(file('main.go', 4), 'the same document is restored');
+  await ev(`document.querySelector('.file-doc-close[aria-label="关闭 label.go"]').click()`);
+  await until(`${group}.files.size === 2`, 'close a background document');
+  await ev(`document.querySelector('.file-doc-name').click()`);
+  await until(file('中文 + 空格.ts', 3), 'select the previously edited file');
   await ev(`${code}.view.dispatch({ changes: { from: 0, insert: '// local\\n' } })`);
   put('中文 + 空格.ts','// external\n');
   await letter('s');
@@ -136,10 +172,41 @@ try {
   await size(940, 690);
   await open('main.go', 3);
   ok(await ev(`(() => {
-    const bar = ${pane}.el.querySelector('.file-bar'), current = bar.querySelector('.code-current');
+    const bar = ${pane}.el.querySelector('.file-bar'), current = bar.querySelector('.file-doc-name[aria-pressed=true]');
     return bar.scrollWidth <= bar.clientWidth + 1 && current.scrollWidth <= current.clientWidth + 1;
   })()`), 'the filename is legible in a narrow pane');
   await shot('06-compact');
+  await ev(`${code}.view.dispatch({ changes: { from: 0, insert: '// second\\n' } })`);
+  const close = () => ev(`document.querySelector('.reader-close').click()`);
+  const chooseClose = label => ev(`[...document.querySelectorAll('.dialog footer button')].find(b => b.textContent === '${label}').click()`);
+  await close();
+  await until(`document.querySelectorAll('.file-close-list li').length === 2`, 'one prompt for all drafts');
+  await chooseClose('继续编辑');
+  ok(await ev(`document.querySelectorAll('.file-doc.dirty').length === 2`), 'cancel leaves all documents dirty');
+  await close();
+  await chooseClose('全部保存');
+  await until(`${pane}.file.path.endsWith('.ts') && !${pane}.conflictBar.hidden && !${group}.closing`, 'failed save selects the conflicted file');
+  ok(await ev(`document.querySelectorAll('.file-doc.dirty').length === 2`) &&
+    fs.readFileSync(path.join(cwd,'中文 + 空格.ts'),'utf8') === '// external\n', 'save all stops on conflict and retains both drafts');
+  await close();
+  await chooseClose('放弃修改');
+  await until(`!document.querySelector('.file-group') && ${group}?.id === ${term}`, 'close the whole reader and restore the session');
+  ok(await ev(noExtraTabs) && fs.readFileSync(path.join(cwd, 'main.go'), 'utf8') === caller, 'group close preserves all original tabs and unmodified disk files');
+  const insert = text => ev(`${code}.view.dispatch({changes: {from: 0, insert: ${JSON.stringify(text)}}})`);
+  await ev(`${row('main.go')}.click()`);
+  await until(file('main.go', 1), 'new reader for bulk save');
+  await insert('// first\n');
+  await open('label.go');
+  await insert('// other\n');
+  await open('中文 + 空格.ts');
+  await ev(`${code}.focus()`);
+  await letter('w');
+  await until(`${group}?.files?.size === 2 && ${code}?.view.hasFocus`, 'close shortcut closes only the preview and focuses its neighbour');
+  await close();
+  await chooseClose('全部保存');
+  await until(`!document.querySelector('.file-group') && ${group}?.id === ${term}`, 'close after both saves');
+  ok(fs.readFileSync(path.join(cwd, 'main.go'),'utf8') === '// first\n' + caller &&
+    fs.readFileSync(path.join(cwd,'label.go'),'utf8') === '// other\n' + definition, 'both files saved exactly once');
   ok(!seen.some(path => path.includes('/vscode/')), 'no embedded IDE requests');
   ok(!errors.length, errors.join('\n') || 'no uncaught errors');
 } catch (error) {

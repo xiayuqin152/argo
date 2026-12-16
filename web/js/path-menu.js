@@ -83,9 +83,10 @@ export function openPathMenu(file, ev, route, focusTerminal) {
   const external = openInAppItems({ hostID: file.hostID || activeHostID(), paths: [file.path], isDir: route === 'dir', line: file.line });
   const items = [
     { header: tilde(where(file)), title: where(file) },
-    { label: route === 'dir' ? '浏览文件夹' : '在 Argo 标签页打开', icon: route === 'dir' ? 'folder' : 'file', onClick: () => openLocalPath(file) },
+    { label: route === 'dir' ? '浏览文件夹' : '打开文件', icon: route === 'dir' ? 'folder' : 'file',
+      key: `${isMac ? '⌘' : 'Ctrl'}+点击`, onClick: () => openLocalPath(file) },
+    route !== 'dir' ? { label: '打开并保留', onClick: () => openLocalPath(file, { pin: true }) } : null,
     route !== 'dir' ? { label: '在文件树中定位', icon: 'files', onClick: () => bus.emit('files-reveal', file) } : null,
-    route === 'preview' ? { label: '预览', icon: 'eye', key: `${isMac ? '⌘' : 'Ctrl'}+点击`, onClick: () => openLocalPath(file) } : null,
     route === 'dir'
       ? { label: inNativeShell() ? '打包下载到 Mac' : '打包下载', icon: 'file', title: '打成 zip 下载；指向目录外的软链接不打包', onClick: () => downloadDir(file) }
       : { label: inNativeShell() ? '下载到 Mac' : '下载', icon: 'file', title: inNativeShell() ? '存进 Mac 的「下载」并在 Finder 里选中' : '用浏览器下载这个文件', onClick: () => downloadFile(file) },

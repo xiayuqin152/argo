@@ -223,7 +223,7 @@ function paintTree() {
     const childSig = `${entry.dir ? (open ? 'd1' : 'd0') : 'f'}\0${entry.name}`;
     const row = h('button.files-row', { key: rowKey, type: 'button', role: 'treeitem', 'aria-level': String(level + 1), 'aria-selected': String(selected === entry.path), 'aria-expanded': entry.dir ? String(open) : undefined,
       style: { paddingLeft: (10 + level * 16) + 'px' }, dataset: { path: entry.path }, title: entry.path,
-      onclick: () => { if (epoch !== directoryEpoch || search.value.trim()) return; if (entry.dir) { open ? expanded.delete(entry.path) : expanded.add(entry.path); paintTree(); } else openFileView(target); },
+      onclick: e => { if (epoch !== directoryEpoch || search.value.trim()) return; if (entry.dir) { open ? expanded.delete(entry.path) : expanded.add(entry.path); paintTree(); } else openFileView(target, { pin: e.detail >= 2 }); },
       oncontextmenu: (e) => { e.preventDefault(); if (epoch === directoryEpoch && !search.value.trim()) openPathMenu(target, e, entry.dir ? 'dir' : 'code'); } });
     memoChildren(row, existing?.get(rowKey), childSig, () => [
       entry.dir ? icon(open ? 'chevronDown' : 'chevron') : h('span.files-indent'),
@@ -282,7 +282,7 @@ async function refreshFiles(reload = false) {
     list.replaceChildren(...v.items.map((entry) => {
       const target = file(entry);
       return h('button.files-hit', { type: 'button', role: 'listitem', title: entry.path, dataset: { path: entry.path },
-        onclick: () => { if (seq === generation && scopeAt === scope) openFileView(target); },
+        onclick: e => { if (seq === generation && scopeAt === scope) openFileView(target, { pin: e.detail >= 2 }); },
         oncontextmenu: (e) => { e.preventDefault(); if (seq === generation && scopeAt === scope) openPathMenu(target, e, 'code'); } },
       h('span.files-hit-name', icon('file'), entry.name, entry.line ? h('span.hint', ':' + entry.line) : null),
       h('span.files-hit-path', entry.path.slice(root.length + 1)), entry.text ? h('span.files-snippet', entry.text) : null);

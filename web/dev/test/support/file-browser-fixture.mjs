@@ -29,6 +29,11 @@ class Element {
       node.parentNode = this; this.childNodes.push(node);
     }
   }
+  insertBefore(node, ref) {
+    node.remove();
+    this.childNodes.splice(this.childNodes.indexOf(ref), 0, node);
+    node.parentNode = this; node.isConnected = true;
+  }
   replaceChildren(...nodes) {
     for (const old of this.childNodes) {
       if (this.ownerDocument && old.contains(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = this.ownerDocument.body;
@@ -68,6 +73,7 @@ class Element {
   click() { return this.fire('click'); }
   input(value) { this.value = value; return this.fire('input'); }
   focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+  remove() { if (this.parentNode) this.parentNode.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1); this.parentNode = null; this.isConnected = false; }
   scrollIntoView(options) { this.scrolledIntoView = true; this.scrollBlock = options?.block; }
   matches(selector) {
     if (selector.includes(',')) return selector.split(',').some(s => this.matches(s.trim()));
@@ -154,11 +160,15 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
   const terminal = {
     registerPaneType: (kind, def) => types.set(kind, def),
     addPane: (leaf, opts) => {
-      opened.push({ hostID, ...leaf, ctx: opts.ctx });
-      const p = realPanes ? types.get(leaf.k).create(leaf, opts.ctx) : { key: `file:${leaf.id}`, jump: noop };
+      const openedFile = file => { opened.push({ hostID, ...file, ws: leaf.ws, ctx: opts.ctx }); return file; };
+      const p = realPanes ? types.get(leaf.k).create(leaf, opts.ctx) : { key: `file:${leaf.id}`, open: openedFile };
+      if (realPanes) {
+        const create = p.create;
+        p.create = (file, parent) => create(openedFile(file), parent);
+      }
       panes.push(p); return p;
     },
-    allPanes: () => panes, revealPane: noop, notePaneFocus: noop, closePane: noop,
+    allPanes: () => panes, savePaneLeaf: noop, revealPane: noop, notePaneFocus: noop, closePane: noop,
   };
   const stubs = {
     'state.js': { app, ctxUi: key => app.ui.contexts[key] ||= {}, saveSettings: noop, saveUi: noop },
@@ -192,6 +202,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
   Object.assign(context, await evaluate('util.js', 'h, bus, debounce, basename, icon, asset, ensureStylesheet, morph, memoChildren'));
   Object.assign(context, await evaluate('ime.js', 'createImeGuard, bindImeGuard'));
   Object.assign(context, await evaluate('file-read.js', 'readRange, lines'));
+  Object.assign(context, await evaluate('file-group.js', 'FileGroup'));
   const view = await evaluate('file-view.js', 'openFileView');
   Object.assign(context, view);
   const explorer = await evaluate('file-explorer.js', 'initFileExplorer, renderFiles, setRightPanel');

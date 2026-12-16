@@ -306,10 +306,12 @@ async function sourceLinksChecks(page, terms, ws) {
   for (const [label, file, line] of local) {
    await page.evaluate((id) => { __loom.term.paneOf(id).cwdNow = '/wrong-current-cwd'; }, t.id);
    await answer.getByRole('link', { name: label, exact: true }).click();
-   const filePane = page.locator('.file-view-pane').filter({ has: page.locator('.file-location', { hasText: file }) });
-   await until(() => filePane.locator(`.file-line.selected[data-line="${line}"]`).count(), `${t.label} opens ${label} at line ${line}`);
+   await until(() => page.evaluate(({ file, line }) => {
+     const doc = __loom.term.focusedPane()?.activeDocument;
+     return doc?.file.path === file && doc.code?.location().line === line;
+   }, { file, line }), `${t.label} opens ${label} at line ${line}`);
    ok(true, `${t.label}: ${label} opens the source file at line ${line}`);
-   await page.evaluate(async ({ ws, file }) => (await import('/js/terminals.js')).closePane(`file:${ws}@${file}`), { ws: ws.id, file });
+   await page.locator('.reader-close').click();
    await page.evaluate((id) => __loom.term.focusTerminal(id), t.id);
   }
   await answer.locator('a.chat-source-link').first().evaluate((el) => { window.__staleSourceLink = el; });

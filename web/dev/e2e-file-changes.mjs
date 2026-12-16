@@ -95,7 +95,7 @@ try {
   await size(1270, 820);
   await shot('worktree');
   await ev(`document.querySelector('.change-code button[data-line="3"]').click()`);
-  await until(`!document.querySelector('.change-dialog') && __loom.term.focusedPane()?.code?.location().line === 3
+  await until(`!document.querySelector('.change-dialog') && __loom.term.focusedPane()?.activeDocument?.code?.location().line === 3
     && document.querySelector('.cm-activeLine')?.textContent.includes('42')`,
     'selected source line opens in the file pane');
   ok(!seen.some(u => u.pathname.includes('/api/vscode/')), 'no requests to a full IDE');

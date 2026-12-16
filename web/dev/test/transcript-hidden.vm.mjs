@@ -213,8 +213,9 @@ async function createHarness(hidden, { search = false, mac = true, scrollback = 
   let commands, termsrch;
   if (search) {
     const browserSource = await fs.readFile(root + 'browser.js', 'utf8');
+    const main = await fs.readFile(root + 'main.js', 'utf8');
     const entry = new vm.SourceTextModule(`
-      import {isMac} from './util.js'; import {register} from './commands.js';
+      import {isMac} from './util.js'; import {register, commandSource, run as runCommand} from './commands.js';
       import {focusedPane} from './terminals.js';
       import {openTerminalSearch, canStepTerminalSearch, stepTerminalSearch} from './termsrch.js';
       const settingsOpen = () => false, focusSettingsSearch = () => false, inShell = () => false;
@@ -222,6 +223,9 @@ async function createHarness(hidden, { search = false, mac = true, scrollback = 
       ${section(browserSource, 'const focusedBrowser =', 'const shortcutEnabled =')}
       ${section(browserSource, "register('find',", '// K-05:')}
       ${section(browserSource, 'const findingPane =', "register('browserFocusAddress',")}
+      const needCtx = () => true, showChanges = () => { throw new Error('unexpected diff'); };
+      ${main.split('\n').find(line => line.startsWith('const C = '))}
+      ${section(main, "C('gitPanel',", "C('save',")}
     `, { context, identifier: root + '__transcript_command_fixture__.js' });
     await entry.link(link); await entry.evaluate();
     commands = (await modules.get(root + 'commands.js')).namespace;

@@ -763,7 +763,7 @@ test('Markdown save: parked failure without a live pane survives reopening and a
   first.setDraft('first');
   const saving = first.save();
   f.navigate({ host: 'host-b' });
-  assert.equal(f.panes.some(p => p.edit === first.edit && !p.disposed), false);
+  assert.equal(f.panes.some(p => p.activeDocument?.edit === first.edit && !p.disposed), false);
   saves(f)[0].reject(new Error('away EACCES'));
   assert.equal(await saving, false);
   f.navigate({ host: 'host-a' });

@@ -148,7 +148,7 @@ test('repeated file pane closes release polling and drop pending reads without a
     const read = f.reads.filter(r => r.kind === 'download').at(-1);
     assert.equal(f.intervals.size, 1);
     pane.find.input('probe');
-    pane.dispose({ closed: true }); f.panes.pop();
+    f.panes.pop().dispose({ closed: true });
     assert.equal(f.intervals.size, 0); assert.equal(read.init.signal.aborted, true);
     const contents = pane.body.textContent;
     read.resolve({ ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => new TextEncoder().encode('probe').buffer });

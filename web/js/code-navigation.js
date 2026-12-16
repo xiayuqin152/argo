@@ -10,42 +10,13 @@ import { openFileView } from './file-view.js';
 import { focusedPane } from './terminals.js';
 import { openQuickOpen } from './quick-open.js';
 
-const past = [], future = [];
 let request;
-const same = (a, b) => a?.path === b.path && a.line === b.line && a.column === b.column;
 const inWorkspace = file => file.ws === app.wsId && file.hostID === activeHostID();
 function abort() {
   request?.abort();
   request = null;
 }
-for (const event of ['host', 'workspace']) bus.on(event, () => {
-  abort();
-  past.length = future.length = 0;
-});
-function remember(stack, location) {
-  if (!location || same(stack.at(-1), location)) return;
-  stack.push(location);
-  if (stack.length > 80) stack.shift();
-}
-export function refreshNavigation(view) {
-  view.back.disabled = !past.length;
-  view.forward.disabled = !future.length;
-}
-function reveal(view, target, travel) {
-  if (!inWorkspace(target)) return;
-  const from = view?.location();
-  const pane = openFileView(target);
-  if (!pane || same(from, target)) return;
-  if (travel) {
-    const back = travel === 'back';
-    (back ? past : future).pop();
-    remember(back ? future : past, from);
-  } else {
-    remember(past, from);
-    future.length = 0;
-  }
-  if (pane.code) refreshNavigation(pane.code);
-}
+for (const event of ['host', 'workspace', 'context']) bus.on(event, abort);
 
 const labels = { outline: '文件大纲', symbols: '仓库符号', references: '查找引用', definition: '转到定义' };
 const kindName = { function: '函数', method: '方法', class: '类', type: '类型', interface: '接口', variable: '变量',
@@ -150,8 +121,8 @@ export async function navigateSource(action, pane, at) {
   if (action === 'files') return openQuickOpen();
   const view = pane?.code;
   if (action === 'back' || action === 'forward') {
-    const target = (action === 'back' ? past : future).at(-1);
-    if (target) reveal(view, target, action);
+    const target = (action === 'back' ? pane.group.past : pane.group.future).at(-1);
+    if (target && inWorkspace(target)) openFileView(target, { travel: action });
     return;
   }
   if (!view && action !== 'symbols') { toast('先打开一个代码文件'); return; }
@@ -160,13 +131,13 @@ export async function navigateSource(action, pane, at) {
   if (!roots.length || !inWorkspace(file)) return;
   const pick = match => {
     const ctx = containingRoot(roots, match.path) ? file.ctx : contextOf(app.ws, match.path);
-    reveal(view, { ws: file.ws, ctx, hostID: file.hostID, path: match.path, line: match.line, column: match.column });
+    openFileView({ ws: file.ws, ctx, hostID: file.hostID, path: match.path, line: match.line, column: match.column });
   };
   if (action === 'symbols') { picker(action, file, pick); return; }
   const ctrl = request = new AbortController();
   const api = apiFor(file.hostID);
   const text = pane.edit.draft;
-  const current = () => !ctrl.signal.aborted && pane.code === view && inWorkspace(file) && pane.edit.draft === text && focusedPane() === pane;
+  const current = () => !ctrl.signal.aborted && pane.code === view && inWorkspace(file) && pane.edit.draft === text && focusedPane()?.activeDocument === pane;
   const pending = setTimeout(() => { if (current()) pane.flash('正在查找…'); }, 350);
   try {
     const name = identifierAt(view.view.state.doc, at ?? view.view.state.selection.main.head);

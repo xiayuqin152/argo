@@ -6,10 +6,12 @@ import { toast, toastError, contextMenu, modal } from './ui.js';
 import { allPanes, paneOf, contextTerminals, visiblePane, focusTerminal } from './terminals.js';
 import { contextExists, contextRoots, contextLabel } from './contexts.js';
 import { CodeContexts, contextReference, matchesCodeSelection, hasRealSelection, MAX_CODE_CONTEXTS, needsCodeText } from './code-context-model.js';
+import { selectionReporter } from './code-selection.js';
 import { codeMention } from './linkage.js';
 import { grantPageTo } from './browser-page-grant.js';
 
 const contexts = new CodeContexts();
+const publishSelection = selectionReporter((host, selection) => apiFor(host).codeSelection(selection));
 const updates = new Map(), adopted = new Map(), busy = new Map();
 let ensureComposer;
 export const setCodeContextComposer = (fn) => { ensureComposer = fn; };
@@ -21,34 +23,58 @@ export function codeReferenceTarget() {
 }
 export const codeContextFor = (id) => {
   const p = paneOf(id), entry = validPane(p) ? contexts.get(scopeOf(p)) : null;
-  return entry && sourceCurrent(entry.source) ? entry : null;
+  return entry && entryCurrent(entry) ? entry : null;
 };
-// Keep source identities small: closed tabs never retain editor instances,
-// draft contents or DOM nodes in a pending reference.
+// A live selection belongs to its view. Explicit references keep an
+// immutable snapshot, so replacing the preview never drops a pending chip.
 const buffers = new Map();
 let lastSource;
-const sourceCurrent = s => !!s && s.ws === app.wsId && s.hostID === activeHostID() && buffers.has(s);
+const inWorkspace = s => s.ws === app.wsId && s.hostID === activeHostID();
+const sourceCurrent = s => buffers.has(s) && inWorkspace(s);
+const entryCurrent = entry => entry.frozen ? inWorkspace(entry.source) : sourceCurrent(entry.source);
 export function currentEditorRef(ctx = app.ui.ctx) {
   return sourceCurrent(lastSource) && lastSource.context === ctx ? buffers.get(lastSource).reference() : null;
 }
 export function registerSource(view) {
-  const { ws, hostID, ctx: context } = view.pane.file;
-  const source = { ws, hostID, context, tabID: view.pane.key };
+  const { ws, hostID, ctx: context, path } = view.pane.file;
+  const source = { ws, hostID, context, path, tabID: JSON.stringify([context, path]) };
   buffers.set(source, view);
   return source;
+}
+export function focusSource(source) { lastSource = source; }
+export function deactivateSource(source) {
+  publishSelection(source, null);
+  updates.delete(source);
+  let changed = false;
+  for (const [key, entry] of contexts.entries) {
+    if (entry.source === source && !entry.frozen) { contexts.entries.delete(key); changed = true; }
+  }
+  if (changed) renderCodeContexts();
 }
 export function forgetSource(source) {
   buffers.delete(source);
   if (lastSource === source) lastSource = null;
-  for (const [key, entry] of contexts.entries) if (entry.source === source) contexts.entries.delete(key);
-  for (const [key, current] of updates) if (current.source === source) updates.delete(key);
-  renderCodeContexts();
+  deactivateSource(source);
 }
-function sourceSnapshot(entry) {
+function snapshotOf(view, ref) {
+  const { dirty, draft, base } = view.pane.edit;
+  const mode = ref.hasSelection ? 'selection' : 'file';
+  return { ...ref, mode, dirty, revision: base.revision, text: mode === 'file' ? draft : ref.text, full: draft };
+}
+async function sourceSnapshot(entry) {
   const view = buffers.get(entry.source);
+  if (entry.frozen) {
+    const snapshot = entry.frozen;
+    // A clean reference names lines on disk. Recheck a closed or reloaded
+    // file before using those line numbers. Dirty references carry their text.
+    if (!snapshot.dirty && view?.pane.edit.base.revision !== snapshot.revision) {
+      const res = await apiFor(entry.source.hostID).sourceContent(entry.ws, snapshot.path);
+      if ((res.data || res).revision !== snapshot.revision) throw new Error('引用的文件已变化，请重新选择');
+    }
+    return snapshot;
+  }
   if (!view || view.version !== entry.ref.version) throw new Error('引用的代码已变化，请重新选择');
-  const { dirty, draft } = view.pane.edit;
-  return { ...entry.ref, mode: entry.mode, dirty, text: entry.mode === 'file' ? draft : entry.ref.text, full: draft };
+  return snapshotOf(view, entry.ref);
 }
 
 // The compact text shown in the composer chip and in the last-sent summary.
@@ -106,11 +132,18 @@ async function chooseRecipient() {
 
 export async function stageCodeContext(source, explicit = false) {
   if (!sourceCurrent(source)) return;
-  const msg = buffers.get(source).reference();
-  if (!msg) { if (explicit) toast('当前选区超过 64 KiB，请缩小范围再引用', 'warn'); return; }
+  const view = buffers.get(source), msg = view.reference();
+  if (!msg) {
+    deactivateSource(source);
+    if (explicit) toast('当前选区超过 64 KiB，请缩小范围再引用', 'warn');
+    return;
+  }
   lastSource = source;
-  const ws = source.ws, stamp = { source }, key = source.tabID;
+  if (!explicit && !hasRealSelection(msg)) { deactivateSource(source); return; }
+  const frozen = explicit ? snapshotOf(view, msg) : null;
+  const ws = source.ws, stamp = {}, key = source;
   updates.set(key, stamp);
+  publishSelection(source, msg);
   const bound = !explicit && contexts.bound(source, msg);
   let p = bound ? paneOf(bound.terminal) : codeReferenceTarget();
   if (!p && explicit) {
@@ -121,15 +154,14 @@ export async function stageCodeContext(source, explicit = false) {
   ensureStylesheet('code-context', asset('/css/code-context.css'));
   const target = scopeOf(p);
   try {
-    // Passive file opens/focus changes without a real selection must not
-    // adopt or attach anything; only explicit sends and selections do.
-    if (explicit || hasRealSelection(msg)) await adopt(p, msg.path);
+    await adopt(p, msg.path);
     if (updates.get(key) !== stamp || !targetCurrent(p, target) || app.wsId !== ws || !sourceCurrent(source)) return;
     const entry = contexts.stage(target, msg, explicit, source);
     for (const old of contexts.displaced) keepPin(old);
     // Saving may change dirty without changing the buffer version/signature.
     if (entry) {
-      entry.ref.dirty = msg.dirty === true;
+      if (frozen) entry.frozen = frozen;
+      if (!entry.frozen) entry.ref.dirty = msg.dirty === true;
       if (explicit) focusTerminal(entry.terminal);
       ensureComposer?.(entry.terminal);
     }
@@ -158,17 +190,19 @@ function keepPin(entry) {
 async function freeze(entry, upload = true) {
   const hostApi = apiFor(activeHostID());
   const p = paneOf(entry.terminal);
-  const stale = () => !validPane(p) || p.agent.run !== entry.run || !sourceCurrent(entry.source);
+  const stale = () => !targetCurrent(p, entry) || !entryCurrent(entry);
   if (stale()) throw new Error('代码上下文已变化，请重新选择');
   await adopt(p, entry.ref.path);
   if (stale()) throw new Error('代码上下文已变化，请重新选择');
   const r = entry.ref;
-  const snapshot = sourceSnapshot(entry);
+  const snapshot = await sourceSnapshot(entry);
+  if (stale()) throw new Error('代码上下文已变化，请重新选择');
   let snapshotPath;
   if (snapshot.dirty && upload) {
     const form = new FormData();
     form.append('file', new Blob([snapshot.full], { type: 'text/plain' }), basename(r.path));
     const [uploaded] = await hostApi.upload(form);
+    if (stale()) throw new Error('代码上下文已变化，请重新选择');
     snapshotPath = uploaded.path;
   }
   const range = entry.mode === 'selection' ? { startLine: r.startLine, endLine: r.endLine } : {};
@@ -233,7 +267,7 @@ export function finishPins(pins, ok) {
 
 export function resetCodeContexts() {
   lastSource = null;
-  contexts.invalidate(); updates.clear(); adopted.clear();
+  contexts.invalidate(); updates.clear(); adopted.clear(); busy.clear();
   renderCodeContexts();
 }
 
@@ -241,26 +275,28 @@ export async function prepareCodeContext(id, entry = codeContextFor(id)) {
   if (!entry) return null;
   const p = paneOf(id);
   const hostApi = apiFor(p.hostID); // the pane's own host for every request below
-  const current = () => targetCurrent(p, entry) && contexts.current(entry) && sourceCurrent(entry.source);
+  const current = () => targetCurrent(p, entry) && contexts.current(entry) && entryCurrent(entry);
   if (!current()) throw new Error('代码上下文已变化，请重新选择');
   if (busy.has(id)) throw new Error('代码上下文正在引用');
   busy.set(id, entry); renderCodeContexts();
   try {
     await adopt(p, entry.ref.path);
     if (!current()) throw new Error('代码上下文已变化，请重新选择');
-    const snapshot = sourceSnapshot(entry);
+    const snapshot = await sourceSnapshot(entry);
+    if (!current()) throw new Error('代码上下文已变化，请重新选择');
     let snapshotPath;
     if (snapshot.dirty) {
       const form = new FormData();
       form.append('file', new Blob([snapshot.full], { type: 'text/plain' }), basename(snapshot.path));
       const [uploaded] = await hostApi.upload(form);
-      if (!current() || buffers.get(entry.source).version !== snapshot.version) throw new Error('代码上下文已变化，请重新选择');
+      if (!current() || !entry.frozen && buffers.get(entry.source).version !== snapshot.version) throw new Error('代码上下文已变化，请重新选择');
       snapshotPath = uploaded.path;
     }
     const cwd = p.info.cwdNow || p.info.cwd;
     return { entry, text: contextReference(snapshot, cwd, snapshotPath, needsCodeText(p.agent.engine) ? snapshot.text : ''), snapshot, snapshotPath };
   } catch (e) {
-    busy.delete(id); renderCodeContexts();
+    if (busy.get(id) === entry) busy.delete(id);
+    renderCodeContexts();
     throw e;
   }
 }
@@ -374,6 +410,7 @@ export function renderCodeContexts() {
   }
 }
 
+bus.on('host', resetCodeContexts);
 bus.on('workspace', resetCodeContexts);
 bus.on('context', renderCodeContexts);
 bus.on('terminals-changed', soon(renderCodeContexts));

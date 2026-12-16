@@ -374,7 +374,7 @@ mockStart = processStart(mock.pid);
   console.log('11. Menu Argo row opens an embedded pane, only on demand');
   // The current layout may have gained a browser pane from the previous direct
   // action; close it so the menu row is tested as a fresh action.
-  await ev(`(() => { for (const p of [...__loom.browser._debug.panes.values()]) __loom.term.closePane(p.key); })()`);
+  await ev(`Promise.all([...__loom.browser._debug.panes.values()].map(p => __loom.term.closePane(p.key, { keepBrowser: true })))`);
   await sleep(120);
   const argoMenuBefore = await counts();
   const m11 = await openLinkMenuAt('BARE https', { offset: 5 }, RAW_LINK);
@@ -386,7 +386,7 @@ mockStart = processStart(mock.pid);
   check((await ev(`__loom.browser._debug.panes.size`)) > argoMenuBefore.browserPanes, 'menu Argo creates the embedded pane');
   // Return the terminal to full geometry before coordinate-based path/drag
   // checks; the browser split and focus fixtures above intentionally resized it.
-  await ev(`(() => { for (const p of [...__loom.browser._debug.panes.values()]) __loom.term.closePane(p.key); })()`);
+  await ev(`Promise.all([...__loom.browser._debug.panes.values()].map(p => __loom.term.closePane(p.key, { keepBrowser: true })))`);
   await ev(`__loom.term.refitAll()`);
   await sleep(120);
 
@@ -432,7 +432,7 @@ mockStart = processStart(mock.pid);
   }
 
   console.log('14. Narrow viewport clamps the menu and screenshot');
-  await ev(`(() => { for (const p of [...__loom.browser._debug.panes.values()]) __loom.term.closePane(p.key); })()`);
+  await ev(`Promise.all([...__loom.browser._debug.panes.values()].map(p => __loom.term.closePane(p.key, { keepBrowser: true })))`);
   await sleep(120);
   await page.send('Emulation.setDeviceMetricsOverride', { width: 480, height: 800, deviceScaleFactor: 1, mobile: false });
   await sleep(120);
@@ -569,7 +569,7 @@ mockStart = processStart(mock.pid);
   check(pathOpen.path.endsWith('/cmd/server/main.go') && pathOpen.line === 1, 'Cmd/Ctrl path click opens the Argo file tab at the source path and line');
   check(!(await menu()), 'path modifier click opens no URL menu');
   check(JSON.stringify(await counts()) === JSON.stringify(pathCount), 'path modifier click sends no browser action');
-  check(await ev(`__loom.term.allPanes().some((p) => p.kind === 'file' && p.file.path.endsWith('/cmd/server/main.go') && p.targetLine === 1)`), 'the path has its own Argo file pane');
+  check(await ev(`__loom.term.allPanes().some((p) => p.kind === 'file' && p.current.endsWith('/cmd/server/main.go') && p.activeDocument?.targetLine === 1)`), 'the path has its own Argo file pane');
   await ev(`__loom.term.focusTerminal(${JSON.stringify(termId)})`);
   await until(() => ev(`__loom.term.paneOf(${JSON.stringify(termId)})?.el.offsetParent !== null`), 'return to the terminal for the next link cases');
 

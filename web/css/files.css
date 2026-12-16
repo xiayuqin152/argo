@@ -21,7 +21,29 @@
 .files-hit { display: flex; flex-direction: column; width: 100%; gap: 3px; padding: 7px 10px; border: 0; background: transparent; color: var(--foreground); font: var(--fs-md) var(--app-font-family); text-align: left; cursor: pointer; }
 .files-hit-name { display: flex; align-items: center; gap: 5px; }
 .files-hit-path, .files-snippet { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-size: var(--fs-sm); }
-.file-view-pane { min-height: 0; overflow: hidden; }
+.reader-entry { display: flex; flex: none; align-self: center; align-items: center; gap: 1px; padding: 2px; border-radius: 8px; color: var(--muted-foreground); }
+.reader-entry:has([aria-pressed=true]) { background: color-mix(in srgb, var(--foreground) 9%, transparent); color: var(--foreground); }
+.reader-entry button, .file-doc button { display: inline-flex; align-items: center; gap: 5px; border: 0; background: none; font: var(--fs-md) var(--app-font-family); color: inherit; cursor: pointer; border-radius: 5px; }
+.reader-open { padding: 0 6px; height: 26px; white-space: nowrap; }
+.reader-open[aria-pressed=true] { font-weight: 600; }
+.reader-entry svg { width: 16px; height: 16px; }
+.reader-close, .file-doc-close { padding: 0; justify-content: center; width: 22px; height: 22px; flex: none; }
+.reader-close svg, .file-doc-close svg { width: 13px; height: 13px; }
+.reader-entry button:hover, .file-doc button:hover { background: color-mix(in srgb, var(--foreground) 8%, transparent); color: var(--foreground); }
+.reader-open.dirty::after, .file-doc.dirty .file-doc-close:not(:hover)::after { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.file-doc.dirty .file-doc-close:not(:hover) svg { display: none; }
+.file-group { overflow: hidden; }
+.file-documents { display: flex; align-items: center; overflow-x: auto; flex: 1; min-width: 0; gap: 3px; scrollbar-width: none; }
+.file-documents::-webkit-scrollbar { display: none; }
+.file-bar .file-documents:not([hidden]) + .file-location { display: none; }
+.file-doc { display: flex; align-items: center; padding: 3px 4px; flex: none; border-radius: 7px; color: var(--muted-foreground); }
+.file-doc:has([aria-pressed=true]) { background: color-mix(in srgb, var(--foreground) 8%, transparent); color: var(--foreground); }
+.file-doc .file-doc-name { display: block; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 7px; }
+.file-doc.preview .file-doc-name { font-style: italic; }
+.file-doc:not(.dirty,:hover,:focus-within,:has([aria-pressed=true])) .file-doc-close { opacity: 0; }
+.file-close-list { max-height: 30vh; padding-left: 20px; overflow: auto; overflow-wrap: anywhere; }
+.file-view-pane { flex: 1; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; position: relative; }
+.reader-entry[hidden], .file-documents[hidden], .file-view-pane[hidden] { display: none; }
 .file-bar { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 12px; border-bottom: 1px solid var(--border); }
 .file-location { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--fs-md) var(--font-mono); color: var(--muted-foreground); }
 .file-readonly, .file-status { color: var(--muted-foreground); font-size: var(--fs-sm); }

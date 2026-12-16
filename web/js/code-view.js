@@ -7,9 +7,9 @@ import {
 } from '../vendor/code-editor/dist/editor.mjs';
 import { applySourceChanges, sourceFormat, sourceBody, positionAt, offsetAt, sourceLanguage, indentation } from './code-source-model.js';
 import { h, icon, bus, basename, asset, ensureStylesheet, isMac } from './util.js';
-import { refreshNavigation, navigateSource } from './code-navigation.js';
-import { registerSource, stageCodeContext, forgetSource } from './code-context.js';
-import { apiFor } from './api.js';
+import { navigateSource } from './code-navigation.js';
+import { registerSource, focusSource, deactivateSource, stageCodeContext, forgetSource } from './code-context.js';
+import { sourceReference } from './code-selection.js';
 import { app } from './state.js';
 import { containingRoot, contextRoots } from './contexts.js';
 import { focusFileSearch } from './file-explorer.js';
@@ -130,7 +130,7 @@ export class CodeView {
     });
     this.original = this.view.state.doc;
     this.source = registerSource(this);
-    refreshNavigation(this);
+    this.refreshNavigation();
     this.updateLabel(this.view.state);
     pane.body.replaceChildren(this.view.dom, this.footer);
     pane.body.classList.add('with-code');
@@ -179,40 +179,22 @@ export class CodeView {
   quote() {
     clearTimeout(this.selectionTimer);
     void stageCodeContext(this.source, true);
-    this.publishSelection(this.reference());
     return true;
   }
   reference() {
-    const { doc, selection: { main: { from, to, empty } } } = this.view.state;
-    if (to - from > 65536) return null;
-    const text = doc.sliceString(from, to);
-    if (text.length > 16384 && new TextEncoder().encode(text).length > 65536) return null;
-    const start = positionAt(doc, from), end = positionAt(doc, to);
-    const { path } = this.pane.file;
-    return { path, text, dirty: this.pane.edit.dirty, language: sourceLanguage(path).toLowerCase(),
-      version: this.version, hasSelection: !empty, startLine: start.line,
-      endLine: !empty && end.column === 1 ? end.line - 1 : end.line, selectionEndLine: end.line,
-      startCharacter: start.column - 1, endCharacter: end.column - 1 };
+    return sourceReference(this.view.state, this.pane.file.path, this.version, this.pane.edit.dirty);
   }
   changed() {
+    if (!this.source) return;
+    focusSource(this.source);
     clearTimeout(this.selectionTimer);
-    const hasSelection = !this.view.state.selection.main.empty;
-    if (!hasSelection && !this.selected && !this.view.hasFocus) return;
-    this.selectionTimer = setTimeout(() => {
-      void stageCodeContext(this.source);
-      this.publishSelection(this.reference());
-    }, 140);
-  }
-  publishSelection(ref) {
-    const hasText = !!ref?.text;
-    if (!hasText && !this.selected) return;
-    this.selected = hasText;
-    const { hostID, ws, path } = this.pane.file;
-    const selection = hasText
-      ? { text: ref.text, startLine: ref.startLine, endLine: ref.selectionEndLine, startCharacter: ref.startCharacter, endCharacter: ref.endCharacter }
-      : { text: '', startLine: 1, endLine: 1, startCharacter: 0, endCharacter: 0 };
-    this.sending = (this.sending || Promise.resolve()).then(() => apiFor(hostID).codeSelection({ ws, path, ...selection }))
-      .catch(err => console.warn('同步选区失败', err.message));
+    if (this.view.state.selection.main.empty) {
+      if (this.selected) deactivateSource(this.source);
+      this.selected = false;
+      return;
+    }
+    this.selected = true;
+    this.selectionTimer = setTimeout(() => stageCodeContext(this.source), 140);
   }
   updateLabel(state) {
     const { line, column } = positionAt(state.doc, state.selection.main.head);
@@ -220,6 +202,10 @@ export class CodeView {
   }
   location(at = this.view.state.selection.main.head) {
     return { ...this.pane.file, ...positionAt(this.view.state.doc, at) };
+  }
+  refreshNavigation() {
+    this.back.disabled = !this.pane.group.past.length;
+    this.forward.disabled = !this.pane.group.future.length;
   }
   navigate(action, at) {
     navigateSource(action, this.pane, at);
@@ -232,13 +218,16 @@ export class CodeView {
   }
   goToLine() { gotoLine(this.view); }
   jump(line, column = 1) { if (line) jump(this.view, line, column); }
-  focus() { refreshNavigation(this); this.view.focus(); }
+  focus() { focusSource(this.source); this.refreshNavigation(); this.view.focus(); }
   snapshot() {
     return { ...this.location(), scroll: this.view.scrollDOM.scrollTop, focused: this.view.hasFocus };
   }
+  deactivate() {
+    clearTimeout(this.selectionTimer);
+    deactivateSource(this.source);
+  }
   destroy() {
     clearTimeout(this.selectionTimer);
-    this.publishSelection(null);
     forgetSource(this.source);
     this.pane.body.classList.remove('with-code');
     this.path.replaceWith(this.locationText);

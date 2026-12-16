@@ -1005,7 +1005,7 @@ try {
   ok(a1?.ok === true, 'VS Code 窗口上线后发出 open，并 POST /api/ui/ack ok');
   let log = (await apiGet(`/__mock/bridge/log?ws=${wsId}`)).log;
   // ui open now uses a file tab; diff and changed below still use VS Code.
-  await until(`__loom.term.allPanes().some((p) => p.kind === 'file' && p.file.path === ${JSON.stringify(roots.web + '/src/app.js')} && p.ctx === ${JSON.stringify(K.web)} && p.targetLine === 3)`, 'ui open 在来源上下文的 Argo 文件标签跳到第 3 行');
+  await until(`__loom.term.allPanes().some((p) => p.kind === 'file' && p.current === ${JSON.stringify(roots.web + '/src/app.js')} && p.ctx === ${JSON.stringify(K.web)} && p.activeDocument?.targetLine === 3)`, 'ui open 在来源上下文的 Argo 文件标签跳到第 3 行');
   ok(!log.some((m) => m.type === 'open' && m.delivered), 'ui open 已由 Argo 文件标签处理，不向 VS Code 重复发 open');
   const e2 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'diff', path: roots.web + '/src/app.js' });
   const e3 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'changed', repo: roots.web });

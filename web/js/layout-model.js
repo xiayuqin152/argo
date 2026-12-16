@@ -13,7 +13,7 @@ export const LAYOUT_VERSION = 1;
 // written by a newer Argo: it is not read and must not be overwritten.
 //   LAYOUT_STEPS: the native snapshot ({version, hostID, workspaces, …}).
 export const LAYOUT_STEPS = Object.freeze({});
-export const UI_VERSION = 2;
+export const UI_VERSION = 3;
 const plainObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
 // Runs steps[from] … steps[to-1]. {value} on success; {newer: true} for a
 // version above `to`; null when a step is missing or fails.
@@ -30,6 +30,48 @@ export function upgradeVersioned(value, from, to, steps) {
   return { value: v };
 }
 
+// Older layouts put each file in the same strip as terminals. Keep the
+// location of the first file pane, including a split, and retain the rest
+// as named documents so restoring a layout never loses an open file.
+function groupFileTabs(context, ctx) {
+  if (!Array.isArray(context?.tabs)) return context;
+  let group, owner, active = context.active;
+  function visit(node, tab) {
+    if (!node || node.k && node.k !== 'file' || node.t) return node;
+    if (!node.k) {
+      const a = visit(node.a, tab), b = visit(node.b, tab);
+      if (a === node.a && b === node.b) return node;
+      return a && b ? { ...node, a, b } : a || b;
+    }
+    const { ws, path, terminal, session, engine, source, skill } = node;
+    if (typeof ws !== 'string' || typeof path !== 'string' || !path.startsWith('/')) return null;
+    const first = !group;
+    if (first) {
+      owner = tab.id;
+      group = { k: 'file', id: ws + '@' + ctx, ws, files: [], current: path };
+    }
+    if (ws !== group.ws) return null;
+    group.files.push({ path, terminal, session, engine, source, skill });
+    if (tab.id === context.active && (tab.tree === node || tab.focus === 'file:' + node.id)) {
+      group.current = path;
+      active = owner;
+    }
+    return first ? group : null;
+  }
+  const tabs = [];
+  for (const tab of context.tabs) {
+    const tree = visit(tab?.tree, tab);
+    if (tree === tab?.tree) tabs.push(tab);
+    else if (tree) {
+      const focus = tab.id === owner && tab.focus?.startsWith('file:') ? 'file:' + group.id : tab.focus;
+      tabs.push({ ...tab, tree, focus });
+    }
+  }
+  if (!group) return context;
+  if (active === owner && context.active !== owner) tabs.find(t => t.id === owner).focus = 'file:' + group.id;
+  return { ...context, tabs, active };
+}
+
 // One workspace UI record as stored, upgraded to UI_VERSION.
 export function upgradeUi(saved) {
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return null;
@@ -42,13 +84,12 @@ export function upgradeUi(saved) {
   ui.editorState = UI_VERSION;
   if (codeFocused && typeof codeFocusRestore?.sidebarHidden === 'boolean') ui.sidebarHidden = codeFocusRestore.sidebarHidden;
   if (ui.sizes) ui.sizes = Number.isFinite(ui.sizes.sidebar) ? { sidebar: ui.sizes.sidebar } : {};
-  if (from < 2 && ui.contexts && typeof ui.contexts === 'object' && !Array.isArray(ui.contexts)) {
+  if (from < 3 && ui.contexts && typeof ui.contexts === 'object' && !Array.isArray(ui.contexts)) {
     ui.contexts = { ...ui.contexts };
     for (const [key, context] of Object.entries(ui.contexts)) {
-      if (context?.editor) {
-        const { editor, ...rest } = context;
-        ui.contexts[key] = rest;
-      }
+      const clean = context?.editor ? { ...context } : context;
+      if (clean?.editor) delete clean.editor;
+      ui.contexts[key] = groupFileTabs(clean, key);
     }
   }
   return { value: ui };

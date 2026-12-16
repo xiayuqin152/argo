@@ -1127,10 +1127,6 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .pane-head .pane-bcast:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .pane-head .pane-bcast-busy { flex: none; font-size: var(--fs-sm); color: var(--status-warn); white-space: nowrap; }  /* FT160-02 */
 .sb-bcast-note { color: var(--status-warn); }
-/* UD-07: VS Code could not save files the Agent is about to read. */
-.pane-head .pane-unsaved { flex: 0 1 auto; min-width: 0; max-width: 300px; padding: 0 4px; border-radius: var(--radius-xs); color: var(--status-warn);
-  background: color-mix(in srgb, var(--status-warn) 14%, transparent); font-size: var(--fs-sm); line-height: 16px; white-space: nowrap;
-  overflow: hidden; text-overflow: ellipsis; }
 /* Keep action hit areas intact; the name, directory and usage text yield first. */
 .pane-head .acts { flex: none; display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity .15s var(--ease); }
 .pane-head:hover .acts, .pane-head:focus-within .acts { opacity: 1; }
@@ -1285,7 +1281,6 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   .pane-trust { max-width: 120px; }
   .pane-patrol-text { max-width: 100px; }
   .pane-link-state { max-width: 92px; padding: 0 4px; }
-  .pane-head .pane-unsaved { max-width: 120px; padding: 0 3px; font-size: var(--fs-xs); }
   .pane-ppe { max-width: 96px; padding: 0 3px; }
   .pane-head .pane-members, .pane-head .pane-ck-hint { display: none; }
   .pane-head .acts > .icon-btn:not([aria-label="关闭终端"]) { display: none; }

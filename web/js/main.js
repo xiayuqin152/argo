@@ -1262,7 +1262,7 @@ C('gitPanel', '查看工作区改动', () => {
   if (commandSource() === 'key' && runCommand('browserFindPrevious')) return true;
   return showChanges();
 }, 'Mod+Shift+G', { icon: 'diff', category: '视图', enabled: needCtx });
-C('save', '保存文件', () => term.focusedPane().save(), 'Mod+S', { category: '文件', enabled: () => !!term.focusedPane()?.edit });
+C('save', '保存文件', () => term.focusedPane().activeDocument.save(), 'Mod+S', { category: '文件', enabled: () => !!term.focusedPane()?.activeDocument?.edit });
 C('toggleSidebar', '显示/隐藏侧栏', () => { app.ui.sidebarHidden = !app.ui.sidebarHidden; saveUiNow(); applyLayout(); return true; }, 'Mod+Shift+B', { icon: 'sidebarLeft', category: '视图' });
 C('toggleWorkspaceMode', '切换工作模式（会话 / 终端）', () => {
   app.settings.workspaceMode = app.settings.workspaceMode === 'terminal' ? 'session' : 'terminal';
@@ -1409,8 +1409,8 @@ installKeys({
     noteJump(target); return focusAttention(target, attentionIO, intent);
   }),
 }, (id, source) => {
-  const pane = term.focusedPane();
-  if (!pane?.el.contains(document.activeElement) || pane.kind !== 'file') return false;
+  const pane = term.focusedPane()?.activeDocument;
+  if (!pane?.el.contains(document.activeElement)) return false;
   if (id === 'find') {
     if (pane.code) return pane.code.find();
     pane.find.focus();
