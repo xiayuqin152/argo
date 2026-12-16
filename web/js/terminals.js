@@ -2920,7 +2920,10 @@ class TerminalPane {
       g.fit = null;
       if (this.released || this.term !== term || this.flow !== flow || flow?.epoch !== epoch || this.syncing || !this.canClaimGeometry()) return;
       const current = this.measuredGrid();
-      if (!current) return;
+      if (!current) {
+        if (g.waiter) this.claimOnActivity();
+        return;
+      }
       // This existing parser fence follows the reveal's queued output. Observe
       // it without adding a write, parser fence, resize or rendering request.
       // Queued fences retain a primitive token, not an evicted timing record.
@@ -3041,8 +3044,17 @@ class TerminalPane {
   claimOnActivity() {
     if (this.released || !this.term || !this.canClaimGeometry() || !this.opened) return;
     const proposed = this.measuredGrid();
-    if (!proposed) return;
     const g = this.inputGeometry();
+    if (!proposed) {
+      // A visible split can shrink to just its header while a fit is
+      // queued. It has no grid to claim. Keep the confirmed PTY size
+      // instead of blocking broadcast on an obsolete measurement.
+      if (g.wanted && g.known && !g.fit && !g.remote && !this.syncing && this.sock?.open && this.isOnScreen()) {
+        g.wanted = null;
+        g.waiter?.check();
+      }
+      return;
+    }
     g.wanted = proposed;
     if (this.syncing) return;
     // A sent request can authorize input while its inbound boundary is still

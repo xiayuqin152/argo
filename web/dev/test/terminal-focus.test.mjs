@@ -58,6 +58,20 @@ test('two windows reclaim the same PTY with the same colors and grid, including 
   assert.equal(a.h.wire.at(-1).focusSeq, 4);
 });
 
+test('a header-only split accepts a broadcast without resizing another focused view', async t => {
+  const { h, pane, settle } = await openWindow(t, origin());
+  h.wire.length = 0;
+  pane.host.offsetHeight = 10;
+  pane.applyMeasuredGrid();
+  pane.host.offsetHeight = 0;
+  h.focus();
+  h.parse();
+  pane.sendInput(new TextEncoder().encode('K'));
+  await settle();
+  assert.deepEqual(h.wire.map(e => e.kind), ['ws-input']);
+  assert.deepEqual(h.inputs().map(e => e.text), ['K']);
+});
+
 test('a queued claim cannot overtake a hidden window or replacement socket', async t => {
   const browser = origin();
   const { h, pane, settle } = await openWindow(t, browser);
