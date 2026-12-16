@@ -129,6 +129,7 @@ mkdir -p "$LOGDIR"
 ROWDIR="$ARGO_E2E_SUITE_ROOT/rows"
 mkdir -m 700 "$ROWDIR"
 
+# Stay above the Go fixtures' 2000–9899 range (internal/testisolate).
 # A suite-wide chunk of ports below the kernel's ephemeral range. Each script
 # gets an 8-port block from it (ARGO_E2E_PORT_BASE/COUNT), so two scripts in
 # this suite cannot be handed the same :0 port between the probe and the
@@ -137,7 +138,7 @@ PORT_CHUNK_DIR="${TMPDIR:-/tmp}/loom-e2e-portchunks"
 mkdir -p "$PORT_CHUNK_DIR"
 SUITE_PORT_BASE=0
 for _ in $(seq 1 24); do
-  candidate=$((2000 + (RANDOM % 19) * 400))
+  candidate=$((10000 + (RANDOM % 19) * 400))
   "$NODE" "$HERE/test-resources.mjs" --suite-port "$ARGO_E2E_SUITE_ROOT" "$PORT_CHUNK_DIR/$candidate"
   claim_code=$?
   if ((claim_code == 0)); then SUITE_PORT_BASE=$candidate; break; fi
