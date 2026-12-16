@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -125,7 +126,7 @@ func TestDisplayWriteDoesNotBlockOtherTerminals(t *testing.T) {
 	first := attachDisplayStream(t, c, "a")
 	second := attachDisplayStream(t, c, "b")
 	display := decodeDisplay(t, displayColors)
-	if err := first.SetDisplay(&display); err != nil {
+	if err := first.SetDisplay(&display, 0); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -135,7 +136,7 @@ func TestDisplayWriteDoesNotBlockOtherTerminals(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("display did not reach session")
 	}
-	if err := second.SetDisplay(&display); err != nil {
+	if err := second.SetDisplay(&display, 0); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -248,12 +249,12 @@ func TestHCDisplayCreateAndStream(t *testing.T) {
 	}
 	const changedCell = `{"fg":"#ffffff","bg":"#000000","cursor":"#112233","cell":[9,18]}`
 	update := decodeDisplay(t, changedCell)
-	if err := stream.SetDisplay(&update); err != nil {
+	if err := stream.SetDisplay(&update, 0); err != nil {
 		t.Fatal(err)
 	}
 	expect(frame{1, herdrcore.FrameFacts, changedCell})
 	update = decodeDisplay(t, displayColors)
-	if err := stream.SetDisplay(&update); err != nil {
+	if err := stream.SetDisplay(&update, 0); err != nil {
 		t.Fatal(err)
 	}
 	expect(frame{1, herdrcore.FrameFacts, displayColors})
@@ -283,7 +284,7 @@ func TestHCDisplayCreateAndStream(t *testing.T) {
 	}
 	old.Close()
 	checkAttach(true, strings.TrimSuffix(displayColors, "}")+`,"cell":[9,18]}`)
-	if err := other.SetDisplay(spec.Display); err != nil {
+	if err := other.SetDisplay(spec.Display, 0); err != nil {
 		t.Fatal(err)
 	}
 	expect(frame{2, herdrcore.FrameFacts, initial})
@@ -333,4 +334,208 @@ func TestHCDisplayWriteFailureDoesNotReplay(t *testing.T) {
 	if attaches.Load() != 2 || writes.Load() != 1 {
 		t.Fatalf("attaches=%d writes=%d", attaches.Load(), writes.Load())
 	}
+}
+
+// Hold delivery after net.Pipe has accepted the frame. The sender can even
+// close its end before readClient sees the report followed by EOF.
+type heldDisplayConn struct {
+	net.Conn
+	release <-chan struct{}
+}
+
+func (c heldDisplayConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	<-c.release
+	return n, err
+}
+
+func attachFocusWindow(t *testing.T, s *Server, gate <-chan struct{}) (*Stream, <-chan struct{}) {
+	t.Helper()
+	server, page := net.Pipe()
+	page.SetDeadline(time.Now().Add(3 * time.Second))
+	if gate != nil {
+		server = heldDisplayConn{server, gate}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.attach(server, Request{ID: "term", Flow: true, FocusGroup: "local"})
+	}()
+	t.Cleanup(func() {
+		page.Close()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("window still attached")
+		}
+	})
+	var resp Response
+	if err := readJSON(page, &resp); err != nil || !resp.DisplaySupported {
+		t.Fatalf("attach: %+v, %v", resp, err)
+	}
+	stream := &Stream{conn: page, displaySupported: resp.DisplaySupported}
+	if _, ev, err := stream.Next(); err != nil || ev == nil || ev.Type != "snapshot" {
+		t.Fatalf("snapshot: %+v, %v", ev, err)
+	}
+	return stream, done
+}
+
+func TestHCDisplayFocusHandoff(t *testing.T) {
+	const dark = `{"fg":"#eeeeee","bg":"#121212","cursor":"#11ddff","cell":[8,16]}`
+	const light = `{"fg":"#223344","bg":"#ffffee","cursor":"#6600cc","cell":[12,25]}`
+	for _, tc := range []struct {
+		name           string
+		closeA, closeB bool
+	}{
+		{"live", false, false}, {"before-EOF", true, false},
+		{"winner-detached", false, true}, {"both-closed", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var channel atomic.Uint32
+			facts := make(chan string, 4)
+			peer := &hcPipeServer{
+				reply: func(method string, raw json.RawMessage) any {
+					switch method {
+					case "terminal.get":
+						return liveTestHC()
+					case "terminal.attach":
+						ch := channel.Add(1)
+						var p herdrcore.AttachParams
+						if err := json.Unmarshal(raw, &p); err != nil {
+							t.Error(err)
+						}
+						if ch == 2 {
+							if data, _ := json.Marshal(p.Display); string(data) != light || !p.Resumed {
+								t.Errorf("reattach lost B: %s", raw)
+							}
+						}
+						return herdrcore.AttachResult{Terminal: liveTestHC(), Channel: ch}
+					}
+					t.Errorf("unexpected RPC %q", method)
+					return nil
+				},
+				frame: func(_ uint32, kind byte, data []byte) {
+					if kind == herdrcore.FrameFacts {
+						facts <- string(data)
+					}
+				},
+			}
+			sess, term, old := attachTestHC(t, peer)
+			term.clients = make(map[*client]struct{})
+			s := &Server{terms: map[string]*terminal{"term": term}}
+			gate := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(gate) })
+			defer unblock()
+			a, aDone := attachFocusWindow(t, s, gate)
+			b, bDone := attachFocusWindow(t, s, nil)
+			first, second := decodeDisplay(t, dark), decodeDisplay(t, light)
+			if err := a.SetDisplay(&first, 1); err != nil {
+				t.Fatal(err)
+			}
+			if tc.closeA {
+				a.Close()
+			}
+			if err := b.SetDisplay(&second, 2); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case got := <-facts:
+				if got != light {
+					t.Fatalf("B facts = %s", got)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("missing B facts")
+			}
+			if tc.closeB {
+				b.Close()
+				<-bDone
+			}
+			unblock()
+			if tc.closeA {
+				<-aDone
+			} else if err := a.Ack(1); err != nil { // next read proves the held frame was processed
+				t.Fatal(err)
+			}
+			waitForMockHCWrites(t, sess)
+			if len(facts) != 0 {
+				t.Fatalf("A overwrote B: %s", <-facts)
+			}
+			old.Close()
+			if err := term.resize(91, 36); err != nil || channel.Load() != 2 {
+				t.Fatalf("reattach on resize: %v, count=%d", err, channel.Load())
+			}
+		})
+	}
+}
+
+type focusSession struct {
+	pipeSession
+	reported  bool
+	resizeErr error
+}
+
+func (s *focusSession) Resize(int, int) error { return s.resizeErr }
+
+func (s *focusSession) setDisplay(Display) error {
+	s.reported = true
+	return nil
+}
+
+func TestDisplayFocusAndResize(t *testing.T) {
+	sess := &focusSession{}
+	term := newTestTerminal(nil, Info{Alive: true, Cols: 80, Rows: 24}, 1024)
+	term.sess = sess
+	attach := func(group string) *client {
+		c := &client{focus: term.focusGroupLocked(group)}
+		term.clients[c] = struct{}{}
+		return c
+	}
+	a, b := attach("local"), attach("local")
+	d := decodeDisplay(t, displayColors)
+	display := func(c *client, seq uint64, want bool) {
+		t.Helper()
+		sess.reported = false
+		term.updateView(c, &Event{Type: "display", Display: &d, FocusSeq: seq})
+		if sess.reported != want {
+			t.Fatalf("focus %d: reported=%t, want %t", seq, sess.reported, want)
+		}
+	}
+	resize := func(c *client, seq uint64, cols int) {
+		term.updateView(c, &Event{Type: "resize", Cols: cols, Rows: 24, FocusSeq: seq})
+	}
+	display(a, 1, true)
+	resize(b, 2, 80) // even unchanged dimensions signal a handoff
+	display(a, 0, false)
+	display(a, 1, false)
+	display(a, 2, false) // only the claiming connection can reuse the number
+	display(b, 2, true)
+	resize(b, 2, 100)
+	resize(a, 1, 120)
+	resize(a, 0, 90)
+	if term.meta.Cols != 100 {
+		t.Fatalf("stale resize changed the grid to %d cols", term.meta.Cols)
+	}
+
+	resize(a, 10, 0)
+	term.updateView(a, &Event{Type: "display", FocusSeq: 10})
+	display(a, 1<<53, false)
+	display(b, 2, true) // invalid events did not claim focus
+	display(attach("other"), 1, true)
+	display(a, 1, false)
+	display(a, 3, true) // A genuinely regained focus
+	replacement := attach("local")
+	display(replacement, 3, false)
+	display(replacement, 4, true)
+	term.detach(replacement)
+	display(replacement, 5, false)
+	display(a, 3, false)
+	display(b, 5, true)
+
+	sess.resizeErr = os.ErrClosed
+	resize(a, 6, 110) // losing the HC channel does not return focus to B
+	display(b, 5, false)
+	display(a, 6, true)
+	term.detach(a)
+	term.detach(b)
+	display(attach("local"), 1, true) // no remaining stream can deliver an old frame
 }

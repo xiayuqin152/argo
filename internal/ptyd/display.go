@@ -47,15 +47,66 @@ type displaySession interface {
 	setDisplay(Display) error
 }
 
-func (t *terminal) updateDisplay(c *client, display Display) {
+// MaxFocusGroupLen bounds the opaque identifier retained for an attachment.
+const MaxFocusGroupLen = 64
+
+// Share the high-water mark for as long as any stream in this group is
+// attached. In particular, disconnecting the winner cannot make an older
+// frame eligible again, even if it is another stream's first report.
+type focusGroup struct {
+	id  string
+	seq uint64 // guarded by terminal.viewMu
+}
+
+func (t *terminal) focusGroupLocked(id string) *focusGroup {
+	if id == "" {
+		return nil
+	}
+	for c := range t.clients {
+		if c.focus != nil && c.focus.id == id {
+			return c.focus
+		}
+	}
+	return &focusGroup{id: id}
+}
+
+func (t *terminal) updateView(c *client, ev *Event) {
+	g := c.focus
+	if g != nil {
+		// Keep admission and the write ordered, including across HC reattach.
+		// Neither a slow write nor a waiting viewer may hold t.mu.
+		t.viewMu.Lock()
+		defer t.viewMu.Unlock()
+		const maxFocusSeq = 1<<53 - 1 // largest safe integer on the page
+		n := ev.FocusSeq
+		if n == 0 || n > maxFocusSeq || n < g.seq || (n == g.seq && n != c.focusSeq) {
+			return
+		}
+	}
 	t.mu.Lock()
 	sess, ok := t.sess.(displaySession)
 	live := t.meta.Alive && !t.closedClients && !c.gone
 	t.mu.Unlock()
-	if !live || !ok {
+	if !live {
 		return
 	}
-	if err := sess.setDisplay(display); err != nil && !errors.Is(err, os.ErrClosed) {
-		log.Printf("ptyd: update display: %v", err)
+	var err error
+	if ev.Type == "resize" {
+		err = t.resize(ev.Cols, ev.Rows)
+		if errors.Is(err, errInvalidSize) {
+			return
+		}
+	} else {
+		if !ok || ev.Display == nil {
+			return
+		}
+		err = sess.setDisplay(*ev.Display)
+	}
+	// A valid focus change survives a no-op resize or a failed HC write.
+	if g != nil {
+		g.seq, c.focusSeq = ev.FocusSeq, ev.FocusSeq
+	}
+	if err != nil && !errors.Is(err, os.ErrClosed) {
+		log.Printf("ptyd: update %s: %v", ev.Type, err)
 	}
 }

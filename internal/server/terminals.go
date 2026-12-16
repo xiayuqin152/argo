@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1329,6 +1330,10 @@ func (s *Server) createTerminalIO(w http.ResponseWriter, r *http.Request) {
 	var info ptyd.Info
 	var stream *ptyd.Stream
 	err = func() error {
+		opts, err := terminalAttachOptions(q)
+		if err != nil {
+			return err
+		}
 		for _, f := range []struct {
 			name string
 			dst  *int
@@ -1352,7 +1357,7 @@ func (s *Server) createTerminalIO(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		stream, _, err = s.PTY.AttachWith(info.ID, ptyd.AttachOptions{Flow: q.Get("flow") == "1"})
+		stream, _, err = s.PTY.AttachWith(info.ID, opts)
 		return err
 	}()
 	if err != nil {
@@ -2145,16 +2150,29 @@ var errProgramInput = errors.New("Agent 终端不接受页面直接写入；请�
 // exist (the page's LiveSocket treats 4004 as final).
 const closeTerminalGone websocket.StatusCode = 4004
 
+func terminalAttachOptions(q url.Values) (ptyd.AttachOptions, error) {
+	opts := ptyd.AttachOptions{Flow: q.Get("flow") == "1", FocusGroup: q.Get("focusGroup")}
+	if len(opts.FocusGroup) > ptyd.MaxFocusGroupLen {
+		return opts, invalid("focusGroup 过长")
+	}
+	return opts, nil
+}
+
 // terminalIO bridges a WebSocket to the terminal: binary frames are output
 // (server → page) and input (page → server); text frames carry control
 // JSON. ?flow=1 turns on acknowledgement flow control ({type:"ack", n} from
 // the page); ?since=N resumes a view that already shows the stream up to
-// offset N. The page gets {type:"snapshot"} (with "blocks"), {type:"gap"},
+// offset N. With ?focusGroup=G, windows sharing a focus counter send its
+// focusSeq on both resize and display. The page gets {type:"snapshot"} (with "blocks"), {type:"gap"},
 // {type:"title"}, {type:"block"} (command blocks, ptyd/blocks.go) and
 // {type:"exit"}. It sends {type:"resize"}, {type:"display"} and {type:"ack"}.
 func (s *Server) terminalIO(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	opts := ptyd.AttachOptions{Flow: q.Get("flow") == "1"}
+	opts, err := terminalAttachOptions(q)
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	if v := q.Get("since"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {
@@ -2214,13 +2232,14 @@ func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stre
 				continue
 			}
 			var msg struct {
-				Type    string            `json:"type"`
-				User    *bool             `json:"user"`
-				Cols    int               `json:"cols"`
-				Rows    int               `json:"rows"`
-				N       int               `json:"n"`
-				Viewer  *ptyd.ViewerReady `json:"viewer"`
-				Display *ptyd.Display     `json:"display"`
+				Type     string            `json:"type"`
+				User     *bool             `json:"user"`
+				Cols     int               `json:"cols"`
+				Rows     int               `json:"rows"`
+				N        int               `json:"n"`
+				Viewer   *ptyd.ViewerReady `json:"viewer"`
+				Display  *ptyd.Display     `json:"display"`
+				FocusSeq uint64            `json:"focusSeq"`
 			}
 			if json.Unmarshal(data, &msg) != nil {
 				continue
@@ -2229,9 +2248,9 @@ func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stre
 			case msg.Type == "input-origin":
 				inputUser = msg.User == nil || *msg.User
 			case msg.Type == "resize":
-				err = stream.Resize(msg.Cols, msg.Rows)
+				err = stream.Resize(msg.Cols, msg.Rows, msg.FocusSeq)
 			case msg.Type == "display":
-				err = stream.SetDisplay(msg.Display)
+				err = stream.SetDisplay(msg.Display, msg.FocusSeq)
 			case msg.Type == "viewer-ready":
 				err = stream.ViewerReady(msg.Viewer)
 			case msg.Type == "ack" && msg.N > 0 && msg.N <= 1<<30:

@@ -34,7 +34,7 @@ type queuedEvent struct {
 	ev  Event
 }
 
-// client is one attached stream; every field is guarded by terminal.mu.
+// client is one attached stream. terminal.mu guards it unless noted.
 type client struct {
 	conn          net.Conn
 	flow          bool
@@ -52,6 +52,8 @@ type client struct {
 	notify        chan struct{}
 	viewer        string
 	viewerReady   bool
+	focus         *focusGroup // fixed at attach
+	focusSeq      uint64      // guarded by terminal.viewMu
 }
 
 func (c *client) ensureNotifyLocked() chan struct{} {
@@ -209,6 +211,10 @@ func (t *terminal) snapshotLocked(c *client) (Event, []byte) {
 }
 
 func (s *Server) attach(conn net.Conn, req Request) {
+	if len(req.FocusGroup) > MaxFocusGroupLen {
+		WriteJSON(conn, errResponse(errors.New("focus group too long")))
+		return
+	}
 	t, err := s.lookup(req.ID)
 	if err != nil {
 		WriteJSON(conn, errResponse(err))
@@ -248,6 +254,7 @@ func (s *Server) attach(conn net.Conn, req Request) {
 	if t.outputError != "" {
 		c.queueLocked(t.replay.End(), Event{Type: "output-error", Reason: t.outputError})
 	}
+	c.focus = t.focusGroupLocked(req.FocusGroup)
 	t.clients[c] = struct{}{}
 	needPauseSync := false
 	if c.flow {
@@ -351,12 +358,8 @@ func (t *terminal) readClient(c *client) {
 			switch ev.Type {
 			case "input-origin":
 				nextUser = ev.User == nil || *ev.User
-			case "resize":
-				t.resize(ev.Cols, ev.Rows)
-			case "display":
-				if ev.Display != nil {
-					t.updateDisplay(c, *ev.Display)
-				}
+			case "resize", "display":
+				t.updateView(c, &ev)
 			case "viewer-ready":
 				t.readyViewer(c, ev.Viewer)
 			case "ack":

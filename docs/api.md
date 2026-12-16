@@ -473,6 +473,13 @@ Terminals live in the daemon and survive the window closing (reattach).
   no input origin or output credit. herdr-core uses the colors for OSC 10,
   11 and 12. In 0.1.22, OSC 4 still reports the core's indexed palette.
   The page draws ANSI colors using the selected theme.
+  Windows sharing a focus counter can attach with `focusGroup=G` (an opaque
+  ID of up to 64 bytes) on both the new and existing terminal IO endpoints.
+  They include the same positive, safe-integer `focusSeq` in `resize` and
+  `display` until another window takes focus or the connection changes.
+  A new claim advances the counter. For each terminal, older claims in
+  that group are ignored while any of its connections remain. Ungrouped
+  viewers retain arrival order.
   `end` is its exclusive byte cursor, captured with the snapshot;
   short frames and idle time do not mark its end. `cols/rows` apply at the
   replay start; `sizes` records subsequent PTY size changes at byte offsets.

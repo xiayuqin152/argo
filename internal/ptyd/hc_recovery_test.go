@@ -354,7 +354,7 @@ func TestHCReadLoopResumesAfterUnavailable(t *testing.T) {
 					t.Fatalf("resume: %+v", page.snap)
 				}
 			case "resize":
-				if err := page.stream.Resize(100, 30); err != nil {
+				if err := page.stream.Resize(100, 30, 0); err != nil {
 					t.Fatal(err)
 				}
 				page.event(t, "resize")

@@ -41,6 +41,7 @@ import { installTile, confirmTileClose, isTileTab, untileTab, tileJoinButton, pa
 import { trackPointer } from './pointer-drag.js';
 import { sameLogicalFocusTarget } from './focus.js';
 import { count, termStat, forgetTerm } from './perf.js';
+import { terminalFocus } from './terminal-focus.js';
 import { switchTimings } from './terminal-switch-timing.js';
 import { validTerminalList, sanitizeFloatingTerminal } from './layout-model.js';
 import { FloatingTerminal } from './floating-terminal.js';
@@ -320,6 +321,7 @@ function noteTitle(pane, title) {
 // window is the one the user is working in. The shell's key state is the
 // honest "this client is active" signal for geometry ownership.
 let nativeWindowKey = null;
+let windowFocus = 0;
 // every live pane of every workspace; the evicted ones of the current
 // workspace are released (revived when shown), the others are dropped
 // One status poller per Argo worktree, shared by every pane showing it. The
@@ -1641,6 +1643,8 @@ class TerminalPane {
       core: true,
       adopt,
       onOpen: () => {
+        this.viewFocus = terminalFocus;
+        this.viewClaim = null;
         this.viewerLaunch = null;
         this.displaySupported = false;
         this.sentDisplay = null;
@@ -2831,13 +2835,40 @@ class TerminalPane {
   canClaimGeometry() {
     return document.visibilityState === 'visible' && (document.hasFocus() || nativeWindowKey === true);
   }
+  // Returning to a pane hidden during a focus change needs a new number too.
+  sendView(frame) {
+    const focus = this.viewFocus;
+    if (!focus) return this.sock.sendJSON(frame);
+    if (!this.canClaimGeometry()) return false;
+    if (this.viewClaim?.focus === windowFocus) {
+      if (!this.viewClaim.seq) return false;
+      frame.focusSeq = this.viewClaim.seq;
+      return this.sock.sendJSON(frame);
+    }
+    const claim = this.viewClaim = { focus: windowFocus };
+    const current = () => this.viewClaim === claim && this.sock?.open
+      && windowFocus === claim.focus && !this.released && this.canClaimGeometry();
+    focus.next(current).then(seq => {
+      if (!seq || !current()) {
+        if (this.viewClaim === claim) this.viewClaim = null;
+        return;
+      }
+      claim.seq = seq;
+      this.sendDisplay(true);
+      this.refit(true);
+    }, () => {
+      if (current()) this.showBanner('无法同步多个窗口的终端尺寸，请重新载入窗口。');
+      if (this.viewClaim === claim) this.viewClaim = null;
+    });
+    return false;
+  }
   sendDisplay(reclaim = false) {
     if (!this.displaySupported || !this.sock?.open || this.syncing || this.released || !this.opened || this.info.alive === false
       || this.chat?.active || !this.canClaimGeometry() || !this.host.offsetWidth || !this.host.offsetHeight) return;
     const display = terminalDisplay(this.term), prev = this.sentDisplay;
     if (!reclaim && prev && display.fg === prev.fg && display.bg === prev.bg && display.cursor === prev.cursor
       && display.cell?.[0] === prev.cell?.[0] && display.cell?.[1] === prev.cell?.[1]) return;
-    if (this.sock.sendJSON({ type: 'display', display })) this.sentDisplay = display;
+    if (this.sendView({ type: 'display', display })) this.sentDisplay = display;
   }
   measuredGrid() {
     if (!this.term) return null;
@@ -2944,6 +2975,7 @@ class TerminalPane {
     // emit none, and consecutive requests may share one boundary).
     // A later different server grid makes the next activity claim ours again.
     const sized = this.flow?.outputEndSupported ? (!g.known || same(g.known)) : same(this.term);
+    if (this.viewFocus && this.canClaimGeometry() && (this.viewClaim?.focus !== windowFocus || !this.viewClaim.seq)) return false;
     return !this.syncing && sized && g.sent?.socket === this.sock && g.sent.generation === this.sock.generation && same(g.sent);
   }
   sendResize(grid = this.flow?.outputEndSupported ? this.measuredGrid() : this.term) {
@@ -2953,7 +2985,7 @@ class TerminalPane {
     g.wanted = { cols, rows };
     const socket = this.sock;
     if (this.released || this.syncing || !socket?.open) return false;
-    if (!socket.sendJSON({ type: 'resize', cols, rows })) return false;
+    if (!this.sendView({ type: 'resize', cols, rows })) return false;
     // An older daemon report cannot confirm a size changed by this send.
     if (g.known?.cols !== cols || g.known?.rows !== rows) g.known = null;
     g.sent = { socket, generation: socket.generation, cols, rows };
@@ -8470,6 +8502,7 @@ for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) document.
 // window that was refitted while another view owned the terminal would stay
 // at the other view's grid until its layout happened to change.
 function reclaimDisplay() {
+  windowFocus++;
   // A different window may have reported its palette while this one was away.
   for (const p of shownPanes()) p.sendDisplay(true);
   refitAll();

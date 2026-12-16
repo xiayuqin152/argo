@@ -945,8 +945,9 @@ type Stream struct {
 
 // AttachOptions are the optional parts of an attach.
 type AttachOptions struct {
-	Flow  bool   // acknowledge output with Stream.Ack
-	Since *int64 // resume after this stream offset when still buffered
+	Flow       bool   // acknowledge output with Stream.Ack
+	Since      *int64 // resume after this stream offset when still buffered
+	FocusGroup string // windows sharing a focus counter
 }
 
 // Attach connects to a terminal's output: the replay first, then live.
@@ -975,7 +976,7 @@ func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOp
 		return nil, Info{}, err
 	}
 	conn.SetDeadline(time.Now().Add(15 * time.Second))
-	if err := WriteJSON(conn, Request{Op: "attach", ID: id, Flow: opts.Flow, Since: opts.Since}); err != nil {
+	if err := WriteJSON(conn, Request{Op: "attach", ID: id, Flow: opts.Flow, Since: opts.Since, FocusGroup: opts.FocusGroup}); err != nil {
 		return fail(noAnswer(err))
 	}
 	var resp Response
@@ -1039,20 +1040,20 @@ func (s *Stream) SetInputOrigin(user bool) error {
 }
 
 // Resize asks for a new size.
-func (s *Stream) Resize(cols, rows int) error {
+func (s *Stream) Resize(cols, rows int, focusSeq uint64) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	return WriteJSON(s.conn, Event{Type: "resize", Cols: cols, Rows: rows})
+	return WriteJSON(s.conn, Event{Type: "resize", Cols: cols, Rows: rows, FocusSeq: focusSeq})
 }
 
 // SetDisplay only sends the control event on a stream that advertised it.
-func (s *Stream) SetDisplay(display *Display) error {
+func (s *Stream) SetDisplay(display *Display, focusSeq uint64) error {
 	if !s.displaySupported || display == nil {
 		return nil
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	return WriteJSON(s.conn, Event{Type: "display", Display: display})
+	return WriteJSON(s.conn, Event{Type: "display", Display: display, FocusSeq: focusSeq})
 }
 
 // Ack acknowledges n bytes of output processed (flow control).

@@ -37,7 +37,7 @@ test('BUG-6: {type: "exit"} during snapshot replay keeps syncing=true until pars
   }
 
   const sandbox = {
-    LiveSocket: FakeLiveSocket,
+    terminalFocus: null, LiveSocket: FakeLiveSocket,
     clientFor: () => ({}),
     terminalIoPath: (id) => `/api/terminals/${id}/io`,
     termStat: () => ({ msgs: 0, bytes: 0 }),

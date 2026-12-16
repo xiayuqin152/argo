@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -89,18 +90,32 @@ func (w *displaySocket) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
+func TestDisplayFocusGroupLimit(t *testing.T) {
+	q := url.Values{"focusGroup": {strings.Repeat("g", ptyd.MaxFocusGroupLen)}}
+	if _, err := terminalAttachOptions(q); err != nil {
+		t.Fatal(err)
+	}
+	q.Set("focusGroup", q.Get("focusGroup")+"g")
+	if _, err := terminalAttachOptions(q); err == nil {
+		t.Fatal("oversized group accepted")
+	}
+}
+
 func TestDisplayTerminalWS(t *testing.T) {
-	for _, supported := range []bool{false, true} {
-		t.Run(fmt.Sprintf("supported=%t", supported), func(t *testing.T) {
+	for _, tc := range []struct {
+		supported bool
+		group     string
+	}{{false, ""}, {true, ""}, {false, "local"}, {true, "local"}} {
+		t.Run(fmt.Sprintf("supported=%t/group=%s", tc.supported, tc.group), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
 			frames := make(chan string, 10)
 			peer := viewerWirePeer(t, false, func(conn net.Conn, req ptyd.Request) {
-				if req.Op != "attach" || !req.Flow {
+				if req.Op != "attach" || !req.Flow || req.FocusGroup != tc.group {
 					t.Errorf("unexpected request: %+v", req)
 					return
 				}
-				ptyd.WriteJSON(conn, ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID}, DisplaySupported: supported})
+				ptyd.WriteJSON(conn, ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID}, DisplaySupported: tc.supported})
 				for {
 					kind, payload, err := ptyd.ReadFrame(conn)
 					if err != nil {
@@ -109,7 +124,11 @@ func TestDisplayTerminalWS(t *testing.T) {
 					frames <- string(kind) + string(payload)
 				}
 			})
-			stream, _, err := peer.AttachWithContext(ctx, "term", ptyd.AttachOptions{Flow: true})
+			opts, err := terminalAttachOptions(url.Values{"flow": {"1"}, "focusGroup": {tc.group}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, _, err := peer.AttachWithContext(ctx, "term", opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -126,11 +145,18 @@ func TestDisplayTerminalWS(t *testing.T) {
 				defer close(done)
 				(&Server{PTY: peer}).pipeTerminal(ctx, pipe.accepted, stream, "term", nil)
 			}()
+			seq := ""
+			if tc.group != "" {
+				seq = `,"focusSeq":17`
+			}
+			resize := `{"type":"resize","cols":90,"rows":30` + seq + "}"
+			display := `{"type":"display","display":` + viewerDisplayJSON + seq + "}"
 			for _, payload := range []string{
 				`{"type":"input-origin","user":false}`,
 				`{"type":"display","display":{"fg":"#bad"}}`,
 				`{"type":"display"}`,
-				`{"type":"display","display":` + viewerDisplayJSON + `}`,
+				`{"type":"display","display":` + viewerDisplayJSON + `,"focusSeq":-1}`,
+				resize, display,
 				`{"type":"ack","n":19}`,
 			} {
 				if err := page.Write(ctx, websocket.MessageText, []byte(payload)); err != nil {
@@ -142,10 +168,11 @@ func TestDisplayTerminalWS(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			want := []string{`J{"type":"ack","n":19}`, `J{"type":"input-origin","user":false}`, "Dauto", "Dhuman"}
-			if supported {
-				want = append([]string{`J{"type":"display","display":` + viewerDisplayJSON + `}`}, want...)
+			want := []string{"J" + resize}
+			if tc.supported {
+				want = append(want, "J"+display)
 			}
+			want = append(want, `J{"type":"ack","n":19}`, `J{"type":"input-origin","user":false}`, "Dauto", "Dhuman")
 			for _, expected := range want {
 				select {
 				case got := <-frames:

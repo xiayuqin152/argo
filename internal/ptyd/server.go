@@ -1761,6 +1761,7 @@ type terminal struct {
 	oscCwd        string   // the shell's latest OSC 7 directory
 	blocks        blockLog // command blocks (blocks.go)
 	clients       map[*client]struct{}
+	viewMu        sync.Mutex // orders focused resize/display through the backend write
 	closedClients bool
 	closing       atomic.Bool
 	detaching     atomic.Bool
@@ -1872,6 +1873,7 @@ type ctxInputSession interface {
 
 var (
 	errTerminalExited    = errors.New("terminal has exited")
+	errInvalidSize       = errors.New("invalid size")
 	errInputAlreadyStart = errors.New("terminal input already started")
 	errStartupStage      = errors.New("startup trust stage mismatch")
 	errSnapshotStale     = errors.New("startup trust snapshot changed")
@@ -2625,7 +2627,7 @@ func (t *terminal) startupInput(stage int, data []byte, path, run string, output
 
 func (t *terminal) resize(cols, rows int) error {
 	if cols < 2 || cols > 1000 || rows < 1 || rows > 1000 {
-		return errors.New("invalid size")
+		return errInvalidSize
 	}
 	t.mu.Lock()
 	if !t.meta.Alive {

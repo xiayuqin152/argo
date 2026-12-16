@@ -78,7 +78,7 @@
 //
 // Two requests turn the connection into a stream:
 //
-//	{"op":"attach","id":ID,"flow"?:true,"since"?:N} → {"ok":true,"terminal":Info,"displaySupported"?:true},
+//	{"op":"attach","id":ID,"flow"?:true,"since"?:N,"focusGroup"?:G} → {"ok":true,"terminal":Info,"displaySupported"?:true},
 //	    then a 'J' {"type":"snapshot","modes":{"1049":bool,…},"cols","rows",
 //	    "offset":O,"end":E,"sizes":[{offset,cols,rows}],"prefix":P,"resume":bool,
 //	    "outputEndSupported":true}, then 'D' frames: when prefix > 0
@@ -115,6 +115,10 @@
 //	    {"type":"ack","n":bytes} for 'D' payload bytes it has processed.
 //	    Only with displaySupported may it send {"type":"display","display":Display}.
 //	    This control frame does not consume an input-origin or output credit.
+//	    Windows sharing a focus counter opt in with the same focusGroup.
+//	    Include its positive focusSeq on both display and resize. Advance it
+//	    on focus gain and on replacing a focused connection. Only that same
+//	    connection can reuse the number for further updates in this focus.
 //	    Before a 'D' frame the client may send
 //	    {"type":"input-origin","user":false} for a terminal-generated reply;
 //	    the next frame defaults back to user input.
@@ -330,6 +334,9 @@ type Request struct {
 	Title  string    `json:"title,omitempty"`
 	Flow   bool      `json:"flow,omitempty"`  // attach: acknowledgement flow control
 	Since  *int64    `json:"since,omitempty"` // attach: resume after this stream offset
+
+	FocusGroup string `json:"focusGroup,omitempty"` // attach: windows sharing a focus counter
+
 	// kill-verified: the resource snapshot's exact shell incarnation. An
 	// older ptyd rejects the unknown op instead of ignoring this guard.
 	PID       int    `json:"pid,omitempty"`
@@ -395,7 +402,8 @@ type Event struct {
 	Rows    int          `json:"rows,omitempty"`
 	N       int          `json:"n,omitempty"` // ack
 
-	Display *Display `json:"display,omitempty"` // live viewer facts
+	Display  *Display `json:"display,omitempty"`  // live viewer facts
+	FocusSeq uint64   `json:"focusSeq,omitempty"` // inbound display and resize
 
 	// snapshot and gap
 	Modes   map[string]bool `json:"modes,omitempty"`

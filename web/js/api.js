@@ -3,6 +3,7 @@
 // GET /?t=<token>; it rides along on same-origin fetch and WebSocket upgrades.
 // No periodic polling (v1.7): the connection state comes from request results
 // and the long-lived sockets.
+import { terminalFocus } from './terminal-focus.js';
 import { keyHeaders, keyURL } from './page-key.js';
 import { bus, paintTimes } from './util.js';
 import { linkState, linkUnknown, waitLinkLive } from './link.js';
@@ -970,7 +971,7 @@ export const api = Object.fromEntries(Object.keys(createApi(null)).map((name) =>
 // The one definition of a page WebSocket URL and of a terminal's io path;
 // every other module imports these (BG391-01: a second top-level copy
 // merges silently and stops the module from loading).
-export const terminalIoPath = (id, since = null) => `/api/terminals/${enc(id)}/io?flow=1${since !== null && since !== undefined ? '&since=' + since : ''}`;
+export const terminalIoPath = (id, since = null) => `/api/terminals/${enc(id)}/io?${qs({ flow: 1, since, focusGroup: terminalFocus?.group })}`;
 
 // A WebSocket opened before the LiveSocket that will use it exists: the
 // boot's visible terminals (N2), a hover prefetch (N5), the create-and-attach
@@ -1051,7 +1052,7 @@ function createTerminalIO(hostClient, body) {
   const detail = 'GET /api/terminals/new/io';
   return new Promise((resolve, reject) => {
     let ws;
-    try { ws = hostClient.openSocket(keyURL(`/api/terminals/new/io?${qs({ ...body, display: JSON.stringify(body.display), flow: 1 })}`)); }
+    try { ws = hostClient.openSocket(keyURL(`/api/terminals/new/io?${qs({ ...body, display: JSON.stringify(body.display), flow: 1, focusGroup: terminalFocus?.group })}`)); }
     catch { reject(noted(new ApiError(0, '无法连接 Argo', null, detail))); return; }
     ws.binaryType = 'arraybuffer';
     let refused = null, settled = false;
