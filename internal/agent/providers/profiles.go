@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,7 +39,8 @@ func Catalog() ([]ProfileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return catalog(configured, detectCLIs(false, configured))
+	snap := detectCLIs(false, configured)
+	return mergeCatalog(configured, snap.clis, snap.cold)
 }
 
 // CachedCatalog reads configured profiles and the existing detector result.
@@ -82,6 +84,10 @@ func (d CLI) profile(p model.Profile, configured []model.Profile) ProfileInfo {
 }
 
 func catalog(configured []model.Profile, detected []CLI) ([]ProfileInfo, error) {
+	return mergeCatalog(configured, detected, false)
+}
+
+func mergeCatalog(configured []model.Profile, detected []CLI, cold bool) ([]ProfileInfo, error) {
 	used := make([]bool, len(detected))
 	var out []ProfileInfo
 	for _, p := range configured {
@@ -91,9 +97,9 @@ func catalog(configured []model.Profile, detected []CLI) ([]ProfileInfo, error) 
 			continue
 		}
 		if p.Name == "" || p.Engine == "" {
-			// A hide override has no CLI of its own. Leave it on disk until
-			// discovery finishes or the command is installed again.
-			if p.Hidden {
+			// Discovery supplies missing fields. Unmatched hide overrides
+			// also survive uninstallation after discovery has finished.
+			if cold || p.Hidden {
 				continue
 			}
 			return nil, fmt.Errorf("profile %q is not a detected CLI, so it requires name and engine", p.Command)
@@ -473,19 +479,35 @@ func invalidProfile(format string, args ...any) error {
 //
 // The file is rewritten atomically under the shared config.json lock.
 func EditProfile(action, command string, patch ProfileEdit) error {
+	return EditProfileContext(context.Background(), action, command, patch)
+}
+
+// EditProfileContext lets the caller leave discovery before taking the config lock.
+func EditProfileContext(ctx context.Context, action, command string, patch ProfileEdit) error {
 	command = strings.TrimSpace(command)
 	if err := validateProfiles([]model.Profile{{Command: command}}); err != nil {
 		return invalidProfile("%v", err)
 	}
+	// An existing file and a shell alias can share a name. Resolve their
+	// order before editing either one. A manual addition needs no discovery.
+	var detected []CLI
+	if action == "hide" || action == "show" || action == "set" {
+		snap := detectCLIs(false, aliasHints())
+		detected = snap.clis
+		if snap.pending != nil && (snap.cold || matchCLI(detected, nil, command) < 0) {
+			if err := waitCLIPass(ctx, snap.pending); err != nil {
+				return err
+			}
+			detected = cachedDetectedCLIs(aliasHints())
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	switch action {
 	case "hide", "show":
-		return setProfileHidden(command, action == "hide")
+		return setProfileHidden(command, action == "hide", detected)
 	case "add", "set":
-		// Adding a complete file profile must not edit a same-name alias.
-		var detected []CLI
-		if action == "set" {
-			detected = DetectedCLIs()
-		}
 		i := matchCLI(detected, nil, command)
 		alias := i >= 0 && detected[i].Alias
 		return editProfiles(func(list []model.Profile, index int) ([]model.Profile, error) {
@@ -527,16 +549,8 @@ func EditProfile(action, command string, patch ProfileEdit) error {
 
 // setProfileHidden only changes hidden. Keep extension fields on this entry
 // and every other profile, including fields this version does not understand.
-func setProfileHidden(command string, hidden bool) error {
-	// The first detector read may be empty. Finish any pending pass outside
-	// the config lock before deciding that the command is unknown.
-	detected := DetectedCLIs()
+func setProfileHidden(command string, hidden bool, detected []CLI) error {
 	target := matchCLI(detected, nil, command)
-	if target < 0 {
-		WaitDetectedCLIs()
-		detected = cachedDetectedCLIs(aliasHints())
-		target = matchCLI(detected, nil, command)
-	}
 	alias := target >= 0 && detected[target].Alias
 	return updateProfileJSON(command, target >= 0 && !alias, func(list []model.Profile, index int, raw json.RawMessage) (json.RawMessage, error) {
 		if err := validateProfiles(list); err != nil {

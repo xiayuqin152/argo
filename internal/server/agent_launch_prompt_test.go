@@ -54,7 +54,7 @@ func TestCreateAgentPersistsOpeningPromptBeforeTerminal(t *testing.T) {
 	}
 	// A pending worktree launch reuses the run ID on retry.
 	req := agentRequest{WS: launched.WorkspaceID, CWD: launched.CWD, Prompt: want}
-	if _, err := s.startAgent(launched.ID, true, req, launched.Profile, launched.Profile.Command); !errors.Is(err, stop) {
+	if _, err := s.startAgent(t.Context(), launched.ID, true, req, launched.Profile, launched.Profile.Command); !errors.Is(err, stop) {
 		t.Fatalf("launch retry: %v", err)
 	}
 }
@@ -182,7 +182,7 @@ func TestCreateAgentStopsWhenOpeningPromptCannotBeSaved(t *testing.T) {
 		t.Fatal("launch continued after the opening prompt save failed")
 		return nil, nil
 	}
-	if _, err := s.startAgent(id, true, agentRequest{WS: action.WS, CWD: m.CWD, Prompt: "keep the opening prompt"}, p, p.Path); err == nil || len(q.doc.Items) != 0 || q.starting {
+	if _, err := s.startAgent(t.Context(), id, true, agentRequest{WS: action.WS, CWD: m.CWD, Prompt: "keep the opening prompt"}, p, p.Path); err == nil || len(q.doc.Items) != 0 || q.starting {
 		t.Fatalf("failed save left a live startup or queued item: %v", err)
 	}
 }

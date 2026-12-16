@@ -176,9 +176,10 @@ func TestProbeAgentLoginDoesNotInventWrapperProtocol(t *testing.T) {
 
 func TestProbeAgentLoginUsesDeclaredNativeHome(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
 	log := filepath.Join(dir, "home")
 	exe := filepath.Join(dir, "claude")
-	script := "#!/bin/sh\nprintf '%s' \"$CLAUDE_CONFIG_DIR\" > " + log + "\n"
+	script := "#!/bin/sh\n[ . -ef \"$HOME\" ] || exit 1\nprintf '%s' \"$CLAUDE_CONFIG_DIR\" > " + shellQuote(log) + "\n"
 	if err := os.WriteFile(exe, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}

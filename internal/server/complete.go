@@ -1042,6 +1042,10 @@ func (s *Server) completeSessionRef(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("没有这个会话"))
 		return
 	}
+	if !s.sessions.HasHome(sess) {
+		fail(w, sessions.ErrSourceChanged)
+		return
+	}
 	selected := sessions.SessionSource(sess)
 	i := slices.IndexFunc(views, func(v sessionView) bool { return v.Source == selected })
 	v := views[i]

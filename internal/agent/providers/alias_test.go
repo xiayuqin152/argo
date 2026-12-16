@@ -25,7 +25,7 @@ func TestDashShellAliasRefreshesPreFixCache(t *testing.T) {
 	shell := fixtureDashShell(t)
 	cache := filepath.Join(t.TempDir(), "clis.json")
 	stamp, _ := shellRCStamp(shell)
-	if err := writeCLICacheFile(cache, cliCache{AliasStamp: stamp + "||"}); err != nil {
+	if err := writeCLICacheFile(cache, cliCache{ProbeStamp: cliProbeStamp(nil), AliasStamp: stamp + "||"}); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := RefreshCLIs(nil, cache)

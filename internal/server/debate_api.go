@@ -465,11 +465,11 @@ func (s *Server) startReviewer(ctx context.Context, d debate.Debate) (debate.Sid
 		return debate.Side{}, debateConflict("%s 无法限制为只读，不能作为审阅方：%s。请使用支持只读档的 CLI 配置", p.Name, err)
 	}
 	req := agentRequest{WS: d.WS, CWD: cwd, Profile: p.Name, Context: info.Context, Cols: info.Cols, Rows: info.Rows, Autonomy: providers.AutonomyReadonly}
-	p, cli, err := s.resolveAgent(&req)
+	p, cli, err := s.resolveAgent(ctx, &req)
 	if err != nil {
 		return debate.Side{}, err
 	}
-	started, err := s.startAgent(store.NewID(), false, req, p, cli)
+	started, err := s.startAgent(ctx, store.NewID(), false, req, p, cli)
 	if errors.Is(err, providers.ErrNotReadonly) {
 		return debate.Side{}, debateConflict("%s 的有效权限不是只读，请检查项目和 CLI 配置是否可读、是否含可写工具", p.Name)
 	}

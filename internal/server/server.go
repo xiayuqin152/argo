@@ -168,6 +168,9 @@ type Server struct {
 	// internal/loginenv): the base of a new Agent's environment, so rc
 	// changes apply without a ptyd restart. nil or an error keeps ptyd's.
 	LoginEnv func() ([]string, error)
+	// LoginPathReady closes after the first login PATH check. A valid
+	// synchronous seed (or a server without a watcher) needs no wait.
+	LoginPathReady <-chan struct{}
 	// LoginEnvLast is LoginEnv's latest result without running the shell
 	// (the session info's environment line, FT64-04); nil: none.
 	LoginEnvLast func() ([]string, bool)
@@ -312,6 +315,7 @@ type Server struct {
 	// sessionSearchSlots bounds concurrent ripgrep children (v1.38).
 	sessionSearchSlots chan struct{}
 	sessionHomesOnce   sync.Once
+	aliasRefreshMu     sync.Mutex
 	// portScanner discovers listening TCP ports of this workspace's terminals.
 	portScanner *ports.Scanner
 	// signalWatch holds the program-status readers (program_status.go).
@@ -628,7 +632,6 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	s.queue = newQueueHub(s)
 	s.attempts = newAttemptCache()
 	s.launches = newLaunchHub(s)
-	s.launches.start()
 	s.initWatches()
 	s.events = events.New()
 	s.events.Add("watch", watchFeed{s}, events.Options{Queue: watchQueue})
@@ -737,7 +740,12 @@ func FindRG() string { return rgdist.Find() }
 
 // Handler is the full API behind the auth guard; it is built once.
 func (s *Server) Handler() http.Handler {
-	s.handlerOnce.Do(func() { s.handler = s.build() })
+	s.handlerOnce.Do(func() {
+		s.handler = s.build()
+		// The daemon installs the login snapshot and launch callbacks
+		// between construction and exposing the API.
+		s.launches.start()
+	})
 	return s.handler
 }
 

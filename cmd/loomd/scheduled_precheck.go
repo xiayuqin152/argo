@@ -254,8 +254,8 @@ func probeAgentLogin(ctx context.Context, profile model.Profile) schedule.Preche
 	}
 	pctx, cancel := context.WithTimeout(ctx, scheduleLoginProbeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(pctx, exe, args...)
-	cmd.Env = append(providers.TaskProfileEnvironment(providers.ChildEnvironment(os.Environ()), profile), "NO_COLOR=1", "CI=1", "GIT_TERMINAL_PROMPT=0")
+	cmd := providers.CLIProbeCommand(pctx, exe, args...)
+	cmd.Env = append(providers.TaskProfileEnvironment(cmd.Env, profile), "NO_COLOR=1", "CI=1", "GIT_TERMINAL_PROMPT=0")
 	var out statusProbeOutput
 	cmd.Stdout, cmd.Stderr = &out, &out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

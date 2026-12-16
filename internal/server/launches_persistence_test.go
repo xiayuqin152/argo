@@ -89,6 +89,56 @@ func assertLaunchList(t *testing.T, mux *http.ServeMux, states ...string) {
 	}
 }
 
+func TestPendingLaunchCloseDuringStartup(t *testing.T) {
+	fixture, body, _, _, current := savedLaunchFixture(t, "codex")
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	rec := pendingLaunch{ID: store.NewID(), Version: pendingLaunchVersion, State: launchWaiting,
+		Request: agentRequest{WS: body.WS, Profile: current.Name}}
+	if err := store.CreatePending(rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePending(&rec); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *Server {
+		s, err := NewLocal(testToken, fixture.WS, nil, nil, "/bin/false")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	s := open()
+	s.LoginPathReady = make(chan struct{})
+	s.StartAutoAliases()
+	s.Handler()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readPending(t, rec.ID); err != nil || got.State != launchWaiting {
+		t.Fatalf("shutdown claimed the launch before PATH was ready: %+v, %v", got, err)
+	}
+
+	s = open()
+	entered := make(chan struct{})
+	s.LoginEnv = func() ([]string, error) {
+		close(entered)
+		<-s.ctx.Done()
+		return nil, s.ctx.Err()
+	}
+	s.Handler()
+	receiveCompletion(t, entered)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Manifest(rec.ID); !os.IsNotExist(err) {
+		t.Fatalf("shutdown promoted the pending launch: %v", err)
+	}
+	if got, err := readPending(t, rec.ID); err != nil || got.State != launchBlocked {
+		t.Fatalf("interrupted launch: %+v, %v", got, err)
+	}
+}
+
 func TestPendingLaunchCancelPersistsBeforeSuccess(t *testing.T) {
 	s, rec, dir, mux := launchPersistenceFixture(t, launchWaiting)
 	path := "/api/launches/" + rec.ID + "/cancel"
@@ -302,7 +352,7 @@ func TestPendingLaunchFailedAttemptRemainsCancelable(t *testing.T) {
 	}
 	restore := readOnlyLaunchDir(t, dir)
 	// The request has no workspace, so resolution fails before any PTY call.
-	if _, err := h.launch(claimed); !errors.Is(err, os.ErrPermission) {
+	if _, err := h.launch(t.Context(), claimed); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("failed attempt must report the state write error: %v", err)
 	}
 	assertLaunchList(t, mux, launchBlocked)

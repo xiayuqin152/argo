@@ -23,7 +23,7 @@ import (
 // line, see blocks.go). The user's files are
 // never changed; Loom's live in its private state directory.
 
-// Only ptyd refreshes installed scripts. An older _agent handing off
+// Only ptyd refreshes installed hooks. An older _agent handing off
 // to the first login shell can still supply missing files.
 func shellIntegration(refresh bool) (string, error) {
 	dir, err := shellDir()
@@ -180,16 +180,16 @@ func writeShellFiles(dir string, refresh bool) error {
 		}
 	}
 	aliases := filepath.Join(dir, "auto-aliases.sh")
-	if !refresh {
-		if err := existingShellFile(aliases); !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+	// serve owns the login catalog. A ptyd with a different PATH can fill
+	// a missing file, but must not replace the server's discovered aliases.
+	if err := existingShellFile(aliases); !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	// Aliases are optional. A bad profile must not disable the prompt hooks
 	// or replace the last good aliases with an empty script.
 	profiles, err := providers.SnapshotProfiles()
 	if err == nil {
-		err = writeShellFileAtomic(aliases, autoAliasesContent(profiles), refresh)
+		err = writeShellFileAtomic(aliases, autoAliasesContent(profiles), false)
 	}
 	if err != nil {
 		log.Printf("auto-manage: cannot install shell aliases: %v", err)
@@ -200,7 +200,7 @@ func writeShellFiles(dir string, refresh bool) error {
 // RefreshAutoAliases regenerates <state>/shell/auto-aliases.sh atomically from
 // the current profile catalog (called on daemon startup and after profile or
 // auto-manage setting edits).
-func RefreshAutoAliases() error {
+func RefreshAutoAliases(profiles []model.Profile) error {
 	dir, err := shellDir()
 	if err != nil {
 		return err
@@ -210,11 +210,7 @@ func RefreshAutoAliases() error {
 			return err
 		}
 	}
-	catalog, err := providers.Catalog()
-	if err != nil {
-		return err
-	}
-	return writeShellFileAtomic(filepath.Join(dir, "auto-aliases.sh"), autoAliasesContent(providers.ProfilesFromCatalog(catalog)), true)
+	return writeShellFileAtomic(filepath.Join(dir, "auto-aliases.sh"), autoAliasesContent(profiles), true)
 }
 
 var validAutoAliasName = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
@@ -511,7 +507,7 @@ func writeShellFileAtomic(path, content string, refresh bool) error {
 	if refresh {
 		return os.Rename(tmp, path)
 	}
-	// Publish only if ptyd hasn't installed a newer file since the check.
+	// Publish only if no newer file has been installed since the check.
 	if err := os.Link(tmp, path); !errors.Is(err, os.ErrExist) {
 		return err
 	}

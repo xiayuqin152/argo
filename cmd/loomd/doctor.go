@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -542,11 +541,7 @@ const doctorProbeTimeout = 5 * time.Second
 func doctorCLIOutput(parent context.Context, path string, arg string) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, doctorProbeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, arg)
-	cmd.Env = providers.ChildEnvironment(os.Environ())
-	if home, err := os.UserHomeDir(); err == nil {
-		cmd.Dir = home
-	}
+	cmd := providers.CLIProbeCommand(ctx, path, arg)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	// SIGTERM first: wrapper scripts write per-run settings (with keys) and
 	// remove them in an EXIT trap, which SIGKILL would skip. What is left of

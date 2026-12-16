@@ -76,13 +76,20 @@ func shellBase(shell string) string {
 	return strings.TrimSuffix(strings.ToLower(filepath.Base(shell)), ".exe")
 }
 
+// A list can run before login PATH is ready. Both rc files and executable
+// interpreters see the actual PATH even when LOOM_CLI_PATH fixes the scan dirs.
+func cliEnvironmentStamp(home string) string {
+	real, _ := filepath.EvalSymlinks(home)
+	return fmt.Sprintf("HOME=%q|%q|PATH=%q", home, real, os.Getenv("PATH"))
+}
+
 // shellRCStamp fingerprints startup selectors and known rc files. An ENV
 // expression or ZDOTDIR we cannot resolve still identifies a live scan, but
 // its definitions must be reread on refresh instead of reused.
 func shellRCStamp(shell string) (string, bool) {
 	home, _ := os.UserHomeDir()
 	var b strings.Builder
-	fmt.Fprintf(&b, "%q|HOME=%q", shell, home)
+	fmt.Fprintf(&b, "%q|%s", shell, cliEnvironmentStamp(home))
 	if info, err := os.Stat(shell); err == nil {
 		fmt.Fprintf(&b, "|%d %d", info.Size(), info.ModTime().UnixNano())
 	}
@@ -350,6 +357,7 @@ func readShellDefinitions(shell string) (shellDefinitions, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), aliasTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, shell, "-ilc", script)
+	cmd.Dir, _ = os.UserHomeDir()
 	cmd.Stdin = nil // /dev/null: never wait for terminal input
 	var out limitedBuffer
 	out.limit = aliasOutput

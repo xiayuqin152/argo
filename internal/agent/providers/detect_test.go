@@ -133,6 +133,10 @@ func TestRefreshCLIsProbesAndCaches(t *testing.T) {
 	}
 	f := newCLIFixture(t)
 	f.standardSet()
+	f.nodeScript("claude", `
+if (process.cwd() !== fs.realpathSync(process.env.HOME) || process.env.PWD !== process.env.HOME) process.exit(1)
+console.log("2.1.0 (Claude Code)")
+`)
 	cache, _ := cliCachePath()
 	clis, err := RefreshCLIs(CLIDirs(), cache)
 	if err != nil {
@@ -334,7 +338,11 @@ func TestCatalogAppliesConfigOverDetection(t *testing.T) {
 		{"name":"Gem","command":"gemcc","args":["--model","m"]},
 		{"command":"`+filepath.Join(f.dir, "opencode")+`","hidden":true}
 	]}`), 0600)
-	DetectCLIsNow()
+	cold, err := Catalog()
+	WaitDetectedCLIs()
+	if err != nil || len(cold) != 1 || cold[0].Name != "Manual" {
+		t.Fatalf("catalog before discovery: %+v, %v", cold, err)
+	}
 	list, err := Catalog()
 	if err != nil {
 		t.Fatal(err)
@@ -427,12 +435,98 @@ func TestProfilesShareDetectedExecutable(t *testing.T) {
 		{"name":"First","command":"persona","engine":"claude","native_home":"/one"},
 		{"name":"Second","command":"persona","engine":"claude","native_home":"/two"}
 	]}`, 0600)
-	DetectCLIsNow()
+	t.Cleanup(WaitDetectedCLIs)
 	for name, home := range map[string]string{"First": "/one", "Second": "/two"} {
 		p, err := TaskProfile(name)
 		if err != nil || p.Path != filepath.Join(f.dir, "persona") || p.NativeHome != home || p.Alias {
 			t.Errorf("%s lost its detected file or home: %+v, %v", name, p, err)
 		}
+	}
+}
+
+func TestColdRecordedFileProfile(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newCLIFixture(t)
+	f.script("persona", "exec codex \"$@\"\n")
+	alias := false
+	saved := TaskMeta{CLI: "persona", Engine: "codex", Profile: "persona", ProfileAlias: &alias}
+	p, err := saved.ResolveProfile()
+	WaitDetectedCLIs()
+	if err != nil || p.Alias || p.Path != filepath.Join(f.dir, "persona") {
+		t.Fatalf("cold file restore: %+v, %v", p, err)
+	}
+}
+
+func TestColdProfileMissScansOnce(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newCLIFixture(t)
+	f.shell(`echo scan >> "$FAKE_LOG"; exit 1`)
+	f.script("persona", "exec codex \"$@\"\n")
+	config, err := ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(config), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeAliasFixture(t, config, `{"profiles":[{"command":"persona","name":"Local"}]}`, 0600)
+	if _, err := TaskProfile("missing"); err == nil || len(f.runs()) != 1 {
+		t.Fatalf("cold miss: %v, runs %v", err, f.runs())
+	}
+	f.script("missing", "exec codex \"$@\"\n")
+	if p, err := TaskProfile("missing"); err != nil || p.Path != filepath.Join(f.dir, "missing") {
+		t.Fatalf("installed after first scan: %+v, %v", p, err)
+	}
+}
+
+func TestAliasCacheFollowsHomeTarget(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newCLIFixture(t)
+	f.shell(`[ . -ef "$HOME" ] && cat "$HOME/aliases"`)
+	link := filepath.Join(t.TempDir(), "home")
+	t.Setenv("HOME", link)
+	point := func(engine string) {
+		home := t.TempDir()
+		writeAliasFixture(t, filepath.Join(home, "aliases"), "alias persona='"+engine+"'\n", 0600)
+		if err := os.Symlink(home, link+".next"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(link+".next", link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	point("claude")
+	checkAliasCacheChange(t, "claude", "codex", func() { point("codex") })
+}
+
+func TestCLIListDropsPreviousHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	newCLIFixture(t)
+	t.Setenv("LOOM_CLI_PATH", "")
+	t.Setenv("PATH", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeAliasFixture(t, filepath.Join(bin, "persona"), "#!/bin/sh\nexec codex \"$@\"\n", 0700)
+	DetectCLIsNow()
+	if list := DetectedCLIs(); len(list) != 1 || list[0].Command != "persona" {
+		t.Fatalf("first home: %+v", list)
+	}
+	t.Setenv("HOME", t.TempDir())
+	defer WaitDetectedCLIs()
+	if list := DetectedCLIs(); len(list) != 0 {
+		t.Fatalf("previous user's CLI remained in the cold list: %+v", list)
 	}
 }
 

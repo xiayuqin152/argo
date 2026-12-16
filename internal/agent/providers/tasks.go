@@ -1034,50 +1034,55 @@ func MatchProfile(cli string, profiles []model.Profile) (model.Profile, bool) {
 	return p, err == nil
 }
 
-// A stale shell cache drops aliases while the detector refreshes them.
-// Wait for that pass before interpreting a legacy bare name, a recorded
-// alias, or an override that needs discovery to supply its missing fields.
-func taskProfiles(waitForShell bool) ([]model.Profile, error) {
+// LaunchProfiles waits for initial discovery before selecting a command.
+// List requests use Profiles so they never wait on a shell or CLI probe.
+func LaunchProfiles(ctx context.Context) ([]model.Profile, error) {
+	profiles, _, err := taskProfiles(ctx, false)
+	return profiles, err
+}
+
+// On a cold path even a fully named profile can resolve to the wrong file.
+// Return whether we waited so a miss doesn't trigger the same scan twice.
+func taskProfiles(ctx context.Context, waitForShell bool) ([]model.Profile, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	configured, err := configuredProfiles()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	detected := detectCLIs(false, configured)
-	if !waitForShell {
-		if list, err := catalog(configured, detected); err == nil {
-			return ProfilesFromCatalog(list), nil
+	snap := detectCLIs(false, configured)
+	if snap.pending == nil || !snap.cold && !waitForShell {
+		list, err := catalog(configured, snap.clis)
+		if err == nil || snap.pending == nil {
+			return ProfilesFromCatalog(list), false, err
 		}
 	}
-	WaitDetectedCLIs()
-	list, err := catalog(configured, cachedDetectedCLIs(configured))
-	if err != nil {
-		return nil, err
+	if err := waitCLIPass(ctx, snap.pending); err != nil {
+		return nil, false, err
 	}
-	return ProfilesFromCatalog(list), nil
+	list, err := catalog(configured, cachedDetectedCLIs(configured))
+	return ProfilesFromCatalog(list), true, err
 }
 
 // TaskProfile finds a launch profile by name or command. A missing name
 // or unconfirmed shell entry waits for one detection pass. Request paths
 // that just render a list use LookupProfile instead.
 func TaskProfile(cli string) (model.Profile, error) {
-	profiles, err := taskProfiles(false)
+	profiles, fresh, err := taskProfiles(context.Background(), false)
 	if err != nil {
 		return model.Profile{}, err
 	}
-	for pass := 0; pass < 2; pass++ {
-		p, err := matchProfile(cli, profiles)
-		if err == nil && (pass != 0 || !p.Alias || Available(p)) {
-			return p, nil
-		}
-		if err != nil && !errors.Is(err, errNoProfile) {
+	p, err := matchProfile(cli, profiles)
+	if !fresh && (errors.Is(err, errNoProfile) || p.Alias && !Available(p)) {
+		DetectCLIsNow()
+		if profiles, err = Profiles(); err != nil {
 			return model.Profile{}, err
 		}
-		if pass == 0 {
-			DetectCLIsNow()
-			if profiles, err = Profiles(); err != nil {
-				return model.Profile{}, err
-			}
-		}
+		p, err = matchProfile(cli, profiles)
+	}
+	if !errors.Is(err, errNoProfile) {
+		return p, err
 	}
 	var names []string
 	for _, p := range profiles {

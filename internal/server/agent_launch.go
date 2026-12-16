@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -58,7 +59,15 @@ func (s *Server) agentProfiles(w http.ResponseWriter, r *http.Request) {
 	// ?rescan=1 (「重新检测」, FT8-02) waits for a detection pass that starts
 	// now; otherwise the last pass answers and a stale one refreshes behind.
 	if r.URL.Query().Get("rescan") == "1" {
-		providers.RescanCLIs()
+		if err := s.waitForLoginPath(r.Context()); err != nil {
+			fail(w, err)
+			return
+		}
+		if err := providers.RescanCLIsContext(r.Context()); err != nil {
+			fail(w, err)
+			return
+		}
+		s.StartAutoAliases()
 	}
 	profiles, err := providers.Catalog()
 	if err != nil {
@@ -109,7 +118,12 @@ func (s *Server) editAgentProfile(w http.ResponseWriter, r *http.Request) {
 	case "models":
 		err = providers.SetModels(body.Command, body.Models)
 	default:
-		err = providers.EditProfile(body.Action, body.Command, body.ProfileEdit)
+		if body.Action == "hide" || body.Action == "show" || body.Action == "set" {
+			err = s.waitForLoginPath(r.Context())
+		}
+		if err == nil {
+			err = providers.EditProfileContext(r.Context(), body.Action, body.Command, body.ProfileEdit)
+		}
 	}
 	if err != nil {
 		fail(w, err)
@@ -118,9 +132,7 @@ func (s *Server) editAgentProfile(w http.ResponseWriter, r *http.Request) {
 	if body.Action == "models" && s.UsageProfilesChanged != nil {
 		s.UsageProfilesChanged()
 	}
-	if err := ptyd.RefreshAutoAliases(); err != nil {
-		log.Printf("auto-manage: refresh shell aliases: %v", err)
-	}
+	s.StartAutoAliases()
 	s.agentProfiles(w, r)
 }
 
@@ -130,6 +142,32 @@ func findProfile(name string) (model.Profile, error) {
 		return model.Profile{}, err
 	}
 	return findProfileIn(profiles, name)
+}
+
+func (s *Server) launchContext() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
+}
+
+// Only explicit selection, rescan and alias registration need a login PATH.
+// Ordinary catalog and snapshot readers never wait for the login shell.
+func (s *Server) waitForLoginPath(ctx context.Context) error {
+	if s.LoginPathReady != nil {
+		select {
+		case <-s.LoginPathReady:
+		case <-ctx.Done():
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *Server) launchProfiles(ctx context.Context) ([]model.Profile, error) {
+	if err := s.waitForLoginPath(ctx); err != nil {
+		return nil, err
+	}
+	return providers.LaunchProfiles(ctx)
 }
 
 func findProfileIn(profiles []model.Profile, name string) (model.Profile, error) {
@@ -190,7 +228,7 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := body.agentRequest
-	p, cli, err := s.resolveAgent(&req)
+	p, cli, err := s.resolveAgent(r.Context(), &req)
 	if err != nil {
 		fail(w, err)
 		return
@@ -211,7 +249,7 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "setup": st})
 		return
 	}
-	info, err := s.startAgent(store.NewID(), false, req, p, cli)
+	info, err := s.startAgent(r.Context(), store.NewID(), false, req, p, cli)
 	if err != nil {
 		fail(w, err)
 		return
@@ -232,7 +270,7 @@ func (s *Server) launchAutonomy(p model.Profile, cwd, level string) (string, err
 // resolveAgent checks and resolves everything a launch needs except the
 // worktree initialisation: a launch that waits for it fails now, not minutes
 // later. The working directory and opening message are checked again on retry.
-func (s *Server) resolveAgent(req *agentRequest) (model.Profile, string, error) {
+func (s *Server) resolveAgent(ctx context.Context, req *agentRequest) (model.Profile, string, error) {
 	if req.openingMessage().hasContent() {
 		images, err := checkQueueImages(req.Images)
 		if err != nil {
@@ -252,7 +290,11 @@ func (s *Server) resolveAgent(req *agentRequest) (model.Profile, string, error) 
 		return model.Profile{}, "", err
 	}
 	req.CWD = cwd
-	p, err := findProfile(req.Profile)
+	profiles, err := s.launchProfiles(ctx)
+	if err != nil {
+		return model.Profile{}, "", err
+	}
+	p, err := findProfileIn(profiles, req.Profile)
 	if err != nil {
 		return model.Profile{}, "", err
 	}
@@ -276,12 +318,12 @@ func (s *Server) resolveAgent(req *agentRequest) (model.Profile, string, error) 
 	if err != nil {
 		return model.Profile{}, "", invalid("%s 未安装或不在 PATH 中", p.Command)
 	}
-	return p, cli, nil
+	return p, cli, ctx.Err()
 }
 
 // startAgent creates run id and starts its CLI. pending: the run directory
 // already exists (a pending launch's record, CreatePending).
-func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.Profile, cli string) (ptyd.Info, error) {
+func (s *Server) startAgent(ctx context.Context, id string, pending bool, req agentRequest, p model.Profile, cli string) (ptyd.Info, error) {
 	awaitViewer, err := s.viewerIntent(p.Engine, req.AwaitViewer)
 	if err != nil {
 		return ptyd.Info{}, err
@@ -319,6 +361,10 @@ func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.P
 	create := store.Create
 	if pending {
 		create = store.Promote
+	}
+	// A request can disconnect while the login environment is being read.
+	if err := ctx.Err(); err != nil {
+		return ptyd.Info{}, err
 	}
 	if err := create(m); err != nil {
 		return ptyd.Info{}, err
@@ -381,6 +427,7 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 	// pruning after an upgrade must not delete the binary they call back into.
 	exe := install.StablePath(s.Exe)
 	args := append([]string(nil), p.Args...)
+	indexHome, _ := providers.NativeHomePath(p, env)
 	if p.Engine == "claude" || p.Engine == "codex" {
 		env = providers.AgentHomeEnvironment(env, m)
 		var err error
@@ -462,13 +509,17 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 	defer s.ends.lockRun(m.ID)()
 	// 终端 Title 是 ptyd 的用户固定名。AutoTitle 标识被包装的真实 CLI，
 	// 不阻止 OSC 回写；managed 名称仍使用 Agent 的 resolved title。
-	info, err = s.PTY.Create(ptyd.CreateSpec{
+	info, err = s.PTY.CreateContext(s.launchContext(), ptyd.CreateSpec{
 		AwaitViewer: awaitViewer, WS: ws, WSName: s.workspaceName(ws), CWD: cwd, Command: command, Env: env,
 		ShellEnv: s.terminalEnvFor(cwd), Cols: cols, Rows: rows, Display: display,
 		AutoTitle: p.Name, Agent: meta, Context: context, Trust: trust,
 	})
 	if err == nil && s.sessions != nil {
-		s.sessions.AddHome(p.Engine, m.NativeHome)
+		// A saved native launch may pin a different home after login changes.
+		if !providers.SameSessionDir(indexHome, m.NativeHome) {
+			indexHome = m.NativeHome
+		}
+		s.sessions.AddHome(p.Engine, indexHome)
 	}
 	if err == nil && watch != nil {
 		s.goBG(func() { s.watchTrust(watch, info.ID) })

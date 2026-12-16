@@ -260,6 +260,53 @@ func TestSessionReadOutputSourceIdentity(t *testing.T) {
 	}
 }
 
+func TestSessionReadRechecksHomeAlias(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			s := newSearchTestServer(t)
+			link := filepath.Join(t.TempDir(), "login home")
+			s.LoginEnvPeek = func() ([]string, bool) { return []string{"HOME=" + link}, true }
+			const id = "same-id"
+			cwd := t.TempDir()
+			point := func(mark string) {
+				home := t.TempDir()
+				writeSessionReadOutput(t, engine, filepath.Join(home, "."+engine), cwd, id, mark, "recent", "answer")
+				if err := os.Symlink(home, link+".new"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(link+".new", link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			point("first")
+			first, ok, err := s.lookupSession(t.Context(), engine, id, "", "")
+			if err != nil || !ok || first.FirstPrompt != "first" {
+				t.Fatalf("initial lookup: %+v, %v", first, err)
+			}
+			generation := s.sessions.SnapshotGeneration()
+			point("second")
+			for _, source := range []string{"", sessions.SessionSource(first)} {
+				if _, ok, err := s.lookupSessionReadOnly(t.Context(), engine, id, "", source); ok || err != sessions.ErrSourceChanged {
+					t.Errorf("stale home selected: ok=%v, error=%v", ok, err)
+				}
+			}
+			if _, _, ok, _ := s.lookupExternalSessionReadOnly(engine, id, "", ""); ok {
+				t.Error("stale index authorized an external record")
+			}
+			if s.sessions.SnapshotGeneration() != generation {
+				t.Fatal("read changed the index")
+			}
+			if err := s.sessions.Scan(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			next, ok, err := s.lookupSessionReadOnly(t.Context(), engine, id, "", "")
+			if err != nil || !ok || next.FirstPrompt != "second" {
+				t.Fatalf("refreshed lookup: %+v, %v", next, err)
+			}
+		})
+	}
+}
+
 func TestSessionReadKeepsSelectedRecord(t *testing.T) {
 	for _, engine := range []string{"claude", "codex"} {
 		t.Run(engine, func(t *testing.T) {

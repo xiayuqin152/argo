@@ -131,7 +131,10 @@ func (s *Server) prepareAdoptSession(ctx context.Context, action sessionAction, 
 	if action.Source == "" {
 		return nil, &sessionRefusal{err: sessions.ErrSourceChanged}
 	}
-	inputs := s.sessionLaunchInputs()
+	inputs, err := s.sessionLaunchInputs(ctx)
+	if err != nil {
+		return nil, &sessionRefusal{err: err}
+	}
 	if word := bound.StartupCommand(command); word != "" {
 		profiles, err := inputs.profiles()
 		if err != nil {

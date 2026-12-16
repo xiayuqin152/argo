@@ -60,12 +60,14 @@ func (s *Server) addProfileHomes() {
 		if err != nil {
 			return
 		}
-		for _, p := range profiles {
-			if p.NativeHome != "" && (p.Engine == "claude" || p.Engine == "codex") {
-				s.sessions.AddHome(p.Engine, p.NativeHome)
-			}
-		}
+		s.registerProfileHomes(profiles)
 	})
+}
+
+func (s *Server) registerProfileHomes(profiles []model.Profile) {
+	for _, p := range profiles {
+		s.sessions.AddHome(p.Engine, p.NativeHome)
+	}
 }
 
 type sessionView struct {
@@ -1102,22 +1104,46 @@ type sessionPlan struct {
 // refusal it can give comes before anything is created or typed (BG133-01:
 // a takeover sends the CLI its exit command only after this passed).
 func (s *Server) prepareSession(ctx context.Context, body sessionAction, id string, fork bool) (*sessionPlan, *sessionRefusal) {
-	return s.prepareSessionWith(ctx, body, id, fork, s.sessionLaunchInputs())
+	inputs, err := s.sessionLaunchInputs(ctx)
+	if err != nil {
+		return nil, &sessionRefusal{err: err}
+	}
+	return s.prepareSessionWith(ctx, body, id, fork, inputs)
 }
 
-func (s *Server) sessionLaunchInputs() sessionPreparation {
+func (s *Server) sessionLaunchInputs(ctx context.Context) (sessionPreparation, error) {
+	if err := s.waitForLoginPath(ctx); err != nil {
+		return sessionPreparation{}, err
+	}
 	env, note := s.agentBaseEnv()
+	if err := ctx.Err(); err != nil {
+		return sessionPreparation{}, err
+	}
+	profiles := sync.OnceValues(func() ([]model.Profile, error) { return providers.LaunchProfiles(ctx) })
 	return sessionPreparation{
-		env: env, envNote: note, profiles: providers.Profiles,
+		env: env, envNote: note, profiles: profiles,
 		lookup: func(ctx context.Context, engine, id, profile, source string) (sessions.Session, bool, error) {
-			return s.lookupSessionWithEnv(ctx, engine, id, profile, source, env)
+			// Discovery may just have supplied a hidden alias's engine. Use
+			// the same catalog for indexing, disambiguation and launch.
+			var list []model.Profile
+			if profile != "" {
+				var err error
+				list, err = profiles()
+				if err != nil {
+					return sessions.Session{}, false, err
+				}
+				s.registerProfileHomes(list)
+			}
+			return s.lookupSessionWithEnv(ctx, engine, id, profile, source, env, func(name string) (model.Profile, error) {
+				return findProfileIn(list, name)
+			})
 		},
 		autonomy: func(p model.Profile, cwd, level string) (string, error) {
 			return providers.LaunchAutonomy(p, cwd, level, env)
 		},
 		checkSource: s.checkNativeSessionSource,
 		workspace:   s.workspaceOf, resume: providers.ResolveResume, runs: newestRunsBySession,
-	}
+	}, nil
 }
 
 type sessionLookup func(context.Context, string, string, string, string) (sessions.Session, bool, error)
