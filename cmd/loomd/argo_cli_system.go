@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"strings"
 
@@ -176,12 +175,9 @@ func (g gatewayFeature) registerHosts(mux *http.ServeMux) {
 	})
 }
 
-// Only a semantic version can use the release tag's optional v prefix.
-var doctorSemver = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
-
 func doctorVersion(cli, daemon updateVersion) doctorCheck {
 	status := "ok"
-	if !cli.matches(daemon) || (cli.Version != daemon.Version && !doctorSemver.MatchString(cli.Version)) {
+	if !cli.matches(daemon) {
 		status = "warn"
 	}
 	detail := fmt.Sprintf("CLI %s/%s build %d; daemon %s/%s build %d",

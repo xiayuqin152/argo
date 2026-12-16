@@ -232,7 +232,7 @@ func probeUpdate(path string) (preflight.Target, error) {
 // The release tag has a v prefix, while older servers report a plain
 // version and a short git commit. Make builds also use git --short.
 func (v updateVersion) matches(other updateVersion) bool {
-	return v.Build == other.Build && strings.TrimPrefix(v.Version, "v") == strings.TrimPrefix(other.Version, "v") &&
+	return v.Build == other.Build && corerelease.SameVersion(v.Version, other.Version) &&
 		corerelease.SameCommit(v.Commit, other.Commit)
 }
 

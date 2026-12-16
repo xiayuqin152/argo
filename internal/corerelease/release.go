@@ -132,22 +132,33 @@ func SameCommit(a, b string) bool {
 	return len(a) >= 7 && validHex(b, 40) && strings.EqualFold(a, b[:len(a)])
 }
 
+// SameVersion tolerates the release tag prefix without treating arbitrary
+// build labels as tags or discarding a prerelease suffix.
+func SameVersion(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return strings.TrimPrefix(a, "v") == strings.TrimPrefix(b, "v") && releaseNumber(a) != ""
+}
+
+func releaseNumber(s string) string {
+	if n := strings.IndexAny(s, "-+"); n >= 0 {
+		s = s[:n]
+	}
+	if !versionPattern.MatchString(s) {
+		return ""
+	}
+	return strings.TrimPrefix(s, "v")
+}
+
 // Older compares release numbers, including those in the Makefile's
 // git-describe output. Non-release labels such as "dev" have only a build.
 func Older(candidate, current string) bool {
-	parts := func(s string) []string {
-		if n := strings.IndexAny(s, "-+"); n >= 0 {
-			s = s[:n]
-		}
-		if !versionPattern.MatchString(s) {
-			return nil
-		}
-		return strings.Split(strings.TrimPrefix(s, "v"), ".")
-	}
-	a, b := parts(candidate), parts(current)
-	if a == nil || b == nil {
+	next, prev := releaseNumber(candidate), releaseNumber(current)
+	if next == "" || prev == "" {
 		return false
 	}
+	a, b := strings.Split(next, "."), strings.Split(prev, ".")
 	for i := range a {
 		x, y := strings.TrimLeft(a[i], "0"), strings.TrimLeft(b[i], "0")
 		if len(x) != len(y) {
