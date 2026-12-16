@@ -73,7 +73,7 @@ public enum CommandMenu {
         WebCommandSpec(id: "overview", title: "总览", key: "o", modifiers: [.command, .shift]),
         WebCommandSpec(id: "nextAttention", title: "下一个等你处理的 Agent", key: "j", modifiers: [.command, .control]),
         // EX1-07: the pane head's 「改动」 for the current Agent.
-        WebCommandSpec(id: "reviewAgent", title: "审阅 Agent 改动", key: "r", modifiers: [.command, .shift]),
+        WebCommandSpec(id: "reviewAgent", title: "查看文件改动", key: "r", modifiers: [.command, .shift]),
         // K-06 / A-01: page shortcuts that had no menu entry. The menu also
         // carries them while the native browser view holds the keyboard.
         WebCommandSpec(id: "sessionLibrary", title: "历史会话…", key: "h", modifiers: [.command, .shift]),

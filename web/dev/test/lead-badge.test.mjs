@@ -124,7 +124,7 @@ test('the session roster is available for members without usage', () => {
     assert.equal(text(f.pane.membersBtn), '子代理');
     assert.equal(f.pane.membersBtn.props['aria-label'], '查看子代理和任务');
     assert.equal(f.pane.usageEl.hidden, true, 'unknown usage retains its existing visibility');
-    assert.equal(f.pane.changeBtn.hidden, true, 'editor capability stays enforced');
+    assert.equal(f.pane.changeBtn.hidden, false, 'standalone file review works without an editor');
   }
 });
 
@@ -173,7 +173,7 @@ function tabPage(initial, createPane = null) {
   const sandbox = {
     app, activeHostID: () => host, leadBadge, tabsEl, paintTileJoin: noop, syncSessionTitle: noop, deferRender: () => false, count: noop,
     T: () => ({ active: tab.id, tabs: [tab] }), renaming: null, panes: new Map([[pane.key, pane]]),
-    document: { activeElement: null }, workspaceTags: () => new Map(), overlapSummary: noop,
+    document: { activeElement: null }, workspaceTags: () => new Map(),
     pendingNewTab: null, pendingNewTabs: new Map(), broadcasts: new Set(), canRename: () => false,
     digitForTab: noop, h, icon: noop, statusEl: (st) => h('span.st.' + st), planChip: noop, continueChip: noop,
     stamp: (node) => node, patchChildren: (parent, children) => { parent.children = children; },

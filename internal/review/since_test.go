@@ -262,9 +262,6 @@ func TestFileListsWriteNoObjects(t *testing.T) {
 	fakeSnapshots(t, map[string]model.Snapshot{"run-o": {Agents: []model.Agent{{Status: model.Active,
 		UserTurns: []model.Entry{{Time: time.Now().Add(-time.Minute)}},
 		Changes:   []model.Change{{Path: filepath.Join(e.repo, "src/app.go")}}}}}})
-	// The first comparison may write git's empty blob once (the intent-to-add
-	// entries of the private index); after that nothing more.
-	e.files(t, KindSince)
 	before := looseObjects(t, e.repo)
 	for i := range 5 {
 		write(t, filepath.Join(e.repo, "src/app.go"), "package app\n\nfunc A() { /* "+strings.Repeat("x", i+1)+" */ }\n")

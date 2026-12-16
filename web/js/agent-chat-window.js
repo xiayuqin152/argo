@@ -6,9 +6,23 @@ function userPromptBaseId(it) {
   return colon >= 0 ? it.id.slice(0, colon) : it.id;
 }
 
+// Scroll by half a window so the reader's current text stays mounted.
+// A folded step costs a third of a full message. Even a run made
+// entirely of tools retains at most three ordinary pages of visible blocks.
+const budget = CHAT_WINDOW * 3;
+function walk(rows, edge, direction, remaining) {
+  while (direction < 0 ? edge > 0 : edge < rows.length) {
+    const type = rows[direction < 0 ? edge - 1 : edge].type;
+    remaining -= type === 'tool' || type === 'result' || type === 'thinking' ? 1 : 3;
+    if (remaining < 0) break;
+    edge += direction;
+  }
+  return edge;
+}
+
 // Server cursors address whole JSONL records, never individual content blocks.
-// Keep one bounded server page and page its blocks locally before crossing a
-// record boundary. Only visible blocks are projected into the DOM.
+// Keep all blocks in the two boundary records reachable locally, including
+// records that are larger than a window by themselves.
 export class ChatWindow {
   constructor() { this.rev = 0; this.clear(); }
   clear() {
@@ -24,6 +38,12 @@ export class ChatWindow {
   get visible() { return this.items.slice(this.from, this.to); }
   get older() { return this.from > 0 || this.start > 0; }
   get later() { return this.to < this.items.length || this.newer; }
+  // Don't fetch another record page if it would evict what we just showed.
+  // Large image and tool payloads are still available by scrolling.
+  get canFill() {
+    return this.start > 0 && !this.from && !this.later && this.end - this.start < 4 * 1024 * 1024
+      && walk(this.items, this.to, -1, budget - CHAT_WINDOW / 3) === 0;
+  }
   seek(id, offset) {
     const at = this.items.findIndex(it => it.id === id && it.offset === offset);
     if (at < 0) return false;
@@ -32,8 +52,12 @@ export class ChatWindow {
     if (from !== this.from || to !== this.to) { this.from = from; this.to = to; this.rev++; }
     return true;
   }
-  move(dir) {
-    if (dir === 'before' && this.from > 0) {
+  move(dir, continuous = false) {
+    if (continuous) {
+      if (dir === 'before' && this.from > 0) this.slide(dir, this.from);
+      else if (dir === 'after' && this.to < this.items.length) this.slide(dir, this.to);
+      else return false;
+    } else if (dir === 'before' && this.from > 0) {
       this.to = this.from;
       this.from = Math.max(0, this.to - CHAT_WINDOW);
     } else if (dir === 'after' && this.to < this.items.length) {
@@ -43,23 +67,20 @@ export class ChatWindow {
     this.rev++;
     return true;
   }
-  read(page, dir) {
-    const tail = dir === 'tail';
-    if (tail && !page.items.length) {
-      this.end = page.end; this.newer = page.newer;
-      return false;
+  slide(dir, edge) {
+    if (dir === 'before') {
+      this.from = walk(this.items, edge, -1, budget / 2);
+      this.to = walk(this.items, this.from, 1, budget);
+    } else {
+      this.to = walk(this.items, edge, 1, budget / 2);
+      this.from = walk(this.items, this.to, -1, budget);
     }
-    if (!tail) {
-      this.items = [];
-      this.slotOffsets = [];
-      this.byId.clear();
-      this.userPromptBases.clear();
-      this.base = 0;
-    }
+  }
+  merge(rows, dedupe, offsets) {
     let applied = false;
-    for (const it of page.items) {
+    for (const [i, it] of rows.entries()) {
       const promptBase = userPromptBaseId(it);
-      if (tail && promptBase) {
+      if (dedupe && promptBase) {
         const seen = this.userPromptBases.get(promptBase);
         if (seen && seen.offset !== it.offset) continue;
       }
@@ -69,7 +90,6 @@ export class ChatWindow {
         const prev = this.items[slot];
         const prevBase = userPromptBaseId(prev);
         this.items[slot] = it;
-        if (this.slotOffsets[slot] === undefined) this.slotOffsets[slot] = it.offset;
         if (prevBase !== promptBase) {
           if (prevBase) {
             const oldSeen = this.userPromptBases.get(prevBase);
@@ -88,7 +108,7 @@ export class ChatWindow {
       } else {
         this.byId.set(it.id, this.base + this.items.length);
         this.items.push(it);
-        this.slotOffsets.push(it.offset);
+        this.slotOffsets.push(offsets ? offsets[i] : it.offset);
         if (promptBase) {
           const seen = this.userPromptBases.get(promptBase);
           if (seen) seen.count++;
@@ -97,43 +117,73 @@ export class ChatWindow {
         applied = true;
       }
     }
-    if (tail && !applied) {
-      this.end = page.end; this.newer = page.newer;
-      return false;
+    return applied;
+  }
+  read(page, dir, continuous = false) {
+    const tail = dir === 'tail';
+    const fill = dir === 'fill';
+    const prepend = fill || (continuous && dir === 'before');
+    const append = continuous && dir === 'after';
+    const previous = prepend && { items: this.items, offsets: this.slotOffsets, end: this.end, newer: this.newer };
+    if (!tail && !append) {
+      this.items = [];
+      this.slotOffsets = [];
+      this.byId.clear();
+      this.userPromptBases.clear();
+      this.base = 0;
+      this.start = page.start;
     }
-    if (!tail) this.start = page.start;
+    let edge = this.items.length;
+    const applied = this.merge(page.items, tail || append);
     this.end = page.end;
     this.newer = page.newer;
-    this.from = dir === 'after' ? 0 : Math.max(0, this.items.length - CHAT_WINDOW);
-    this.to = Math.min(this.items.length, this.from + CHAT_WINDOW);
-    if (tail && this.from > 0) {
-      // Polling must not accumulate old pages. Drop only complete records;
-      // retain the prefix of a record straddling the visible window so every
-      // block remains reachable, even when that one record has >300 blocks.
-      const offset = this.slotOffsets[this.from];
-      const cut = this.slotOffsets.indexOf(offset);
+    if (tail && !applied) return false;
+    if (prepend) {
+      edge = this.items.length;
+      this.merge(previous.items, true, previous.offsets);
+      this.end = previous.end;
+      this.newer = previous.newer;
+    }
+    if ((prepend && !fill) || append) {
+      this.slide(dir, edge);
+    } else {
+      this.to = dir === 'after' ? Math.min(this.items.length, CHAT_WINDOW) : this.items.length;
+      this.from = continuous && dir !== 'after'
+        ? walk(this.items, this.to, -1, budget) : Math.max(0, this.to - CHAT_WINDOW);
+    }
+    // Evict only complete records at the far edge. The next request in the
+    // opposite direction resumes at the first byte of the discarded record.
+    if (prepend && this.to < this.items.length) {
+      const cut = this.slotOffsets.lastIndexOf(this.slotOffsets[this.to - 1]) + 1;
+      if (cut < this.items.length) {
+        this.end = this.slotOffsets[cut];
+        this.newer = true;
+        this.discard(cut, this.items.length);
+      }
+    } else if ((tail || append || fill) && this.from > 0) {
+      const cut = this.slotOffsets.indexOf(this.slotOffsets[this.from]);
       if (cut > 0) {
-        for (let i = 0; i < cut; i++) {
-          const dropped = this.items[i];
-          this.byId.delete(dropped.id);
-          const promptBase = userPromptBaseId(dropped);
-          if (promptBase) {
-            const seen = this.userPromptBases.get(promptBase);
-            if (seen) {
-              seen.count--;
-              if (seen.count <= 0) this.userPromptBases.delete(promptBase);
-            }
-          }
-        }
-        this.items = this.items.slice(cut);
-        this.slotOffsets = this.slotOffsets.slice(cut);
+        this.start = this.slotOffsets[cut];
+        this.discard(0, cut);
         this.base += cut;
-        this.start = offset;
         this.from -= cut;
         this.to -= cut;
       }
     }
     this.rev++;
     return true;
+  }
+  discard(from, to) {
+    for (let i = from; i < to; i++) {
+      const dropped = this.items[i];
+      this.byId.delete(dropped.id);
+      const base = userPromptBaseId(dropped);
+      if (base) {
+        const seen = this.userPromptBases.get(base);
+        if (--seen.count === 0) this.userPromptBases.delete(base);
+      }
+    }
+    this.items.splice(from, to - from);
+    this.slotOffsets.splice(from, to - from);
   }
 }

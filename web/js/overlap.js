@@ -1,26 +1,14 @@
-// Same-file hints (FT10-03): a compact chip on the Agent's sidebar row and
-// terminal tab, and the 「同改文件」 section of its session pane. No popup:
-// the chip opens the Agent (its terminal and session pane), the section
-// links each file to its diff and each other Agent to its own pane.
+// File attribution is available on demand in session details.
 import { h, icon, bus, basename } from './util.js';
 import { app } from './state.js';
 import { toast } from './ui.js';
-import { overlapSummary, sameFileRows, cardOf } from './overlap-model.js';
+import { sameFileRows, cardOf } from './overlap-model.js';
 
 // Opens a run in any workspace: its terminal, then its session pane.
 export function gotoAgent(run) {
   const a = cardOf(app.agentsByWs, run);
   if (!a?.terminal) { toast('这个 Agent 已经不在了', 'warn'); return; }
   bus.emit('goto-agent', { ws: a.ws, run: a.run, terminal: a.terminal });
-}
-
-export function overlapChip(card) {
-  const s = overlapSummary(card);
-  if (!s) return null;
-  return h('button.overlap-chip', {
-    type: 'button', tabindex: '-1', title: s.title, 'aria-label': `${s.label}，查看`,
-    onclick: (e) => { e.stopPropagation(); gotoAgent(card.run); },
-  }, s.short);
 }
 
 // ctx: the context whose editor opens the diffs; openMember(id) opens a

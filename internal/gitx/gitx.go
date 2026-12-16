@@ -24,6 +24,12 @@ import (
 
 const timeout = 20 * time.Second
 
+// WithoutHooks disables both ordinary hooks (including post-index-change)
+// and the separate fsmonitor hook that Git can run even on index reads.
+func WithoutHooks(args ...string) []string {
+	return append([]string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)
+}
+
 // Run runs git in dir with optional locks off, so loomd's own reads never
 // rewrite the index (which loomd watches) or contend with the user's git.
 func Run(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, error) {

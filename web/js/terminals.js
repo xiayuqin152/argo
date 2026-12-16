@@ -111,10 +111,9 @@ import { planOf, chipText } from './agentplan-model.js';
 import { continueChip } from './agentcontinue.js';
 import { interruptItem, interruptChip } from './interrupt.js';
 import { restartItem } from './restart.js';
-import { overlapSummary } from './overlap-model.js';
 import { unmanagedAgents as manualAgentsOf, askText, targetKey } from './manual-agents.js';
 import { takeoverOffer, takeoverHint, takeoverWhenIdle, takeoverConfirmText } from './takeover-model.js';
-import { createImeGuard, bindImeGuard } from './ime.js';
+import { createImeGuard, bindImeGuard, isImeOwned } from './ime.js';
 import { noteFocus, forget, previousOf, landed } from './lastterm-model.js';
 import { tabIndexForDigit, digitForTab } from './tabkeys-model.js';
 import { agentNewline, agentCtrlEnter, isShiftEnter, isCtrlEnter } from './shiftenter.js';
@@ -846,8 +845,8 @@ class TerminalPane {
     this.cacheEl = h('span.pane-cache', { hidden: true });
     this.scopeBtn = h('button.pane-scope', { type: 'button', title: '切换工作区', onclick: () => bus.emit('run', 'switchContext') });
     this.changeBtn = h('button.pane-link', { type: 'button', hidden: true,
-      title: `审阅这个 Agent 的改动 (${shortcutOf('reviewAgent')})：开始工作时的提交 → 当前工作区，含共享的未提交改动`,
-      onclick: () => bus.emit('agent-review', { run: this.agent?.run }) }, icon('diff'), h('span', '改动'));
+      title: `查看会话涉及的文件或工作区未提交改动 (${shortcutOf('reviewAgent')})`,
+      onclick: () => bus.emit('agent-review', { run: this.agent?.run, terminal: this.id, cwd: this.info.cwdNow || this.info.cwd }) }, icon('diff'), h('span', '文件改动'));
     this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '查看子代理和任务', 'aria-label': '查看子代理和任务', onclick: () => bus.emit('show-delegates') }, '子代理');
     this.moreBtn = h('button.icon-btn.pane-more', { type: 'button', hidden: true, title: '会话操作', 'aria-label': '会话操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
       onclick: (e) => openPaneMenu(this, e.currentTarget) }, icon('more'));
@@ -2270,7 +2269,7 @@ class TerminalPane {
       this.cacheEl.classList.toggle('warn', chip.warn);
       this.cacheEl.classList.toggle('cold', chip.cold);
     }
-    const changeHidden = !on || !hasCap(CAP.editor);
+    const changeHidden = !on && !this.info.unmanaged?.engine;
     if (this.changeBtn.hidden !== changeHidden) this.changeBtn.hidden = changeHidden;
     this.renderCheck(on ? a?.lastCheck : null);
     const moreHidden = !on && !(this.info.alive && this.info.unmanaged?.engine);
@@ -3996,6 +3995,7 @@ function onFocus(key) {
 // The pane the shortcuts act on: the focused one, else the current tab's.
 export function focusedPane() {
   if (floating?.hasFocus()) return floating.pane;
+  if (pendingNewTab?.selected && pendingNewTab.ctx === cur()) return null;
   const side = panes.get(spaces.get(cur())?.order[0]);
   // The native view owns the keyboard without moving the page's DOM focus.
   if (side?.hasNativeFocus?.()) return side;
@@ -5062,7 +5062,6 @@ function renderTabs() {
     const agentCard = agentPane ? app.agents.get(agentPane.agent.run) : null;
     const agentLeader = agentCard?.leader === true;
     const lead = p.kind === 'terminal' ? leadBadge(p.card()) : null;
-    const overlap = agentPane ? overlapSummary(agentCard) : null;
     const sel = tab.id === t.active && !(pendingNewTab?.selected && pendingNewTab.ctx === cur());
     const bcast = broadcasts.has(tab.id);
     const isUnread = state.unread;
@@ -5104,7 +5103,7 @@ function renderTabs() {
               : p.kind;
     const tabKey = [
       tab.id, tab.focus || '', p.key, sel ? 1 : 0, bcast ? 1 : 0, isUnread ? (news || 1) : 0,
-      st || '', stText || '', agentPane?.agent?.run || '', agentLeader ? 1 : 0, overlap?.label || '',
+      st || '', stText || '', agentPane?.agent?.run || '', agentLeader ? 1 : 0,
       logoKey, lead ? `${lead.count ?? '?'}\x1f${lead.title}` : '', planKey, continueKey,
       rawLabel, tag,
       rm ? `${rm.short}\x1f${rm.title}\x1f${rm.aria}` : '',
@@ -5143,11 +5142,8 @@ function renderTabs() {
       oncontextmenu: (e) => { e.preventDefault(); tabMenu(e.clientX, e.clientY, tab, p); },
     },
       bcast ? h('span.bcast-badge', { title: '广播输入已开启：输入会发送到本标签的其它终端' }, '广播') : null,
-      // FT10-03: a tab has no room for the 「同改」 chip; its status button
-      // carries a dot and the sentence, and opens the pane that lists them.
-      st && agentPane ? h('button.st-btn' + (overlap ? '.overlap' : ''), { type: 'button', tabindex: '-1',
-        title: `${stText}：查看 Agent 会话信息${overlap ? '\n' + overlap.label : ''}`,
-        'aria-label': `查看 Agent 会话信息（${stText}${overlap ? '，' + overlap.label : ''}）`,
+      st && agentPane ? h('button.st-btn', { type: 'button', tabindex: '-1',
+        title: `${stText}：查看 Agent 会话信息`, 'aria-label': `查看 Agent 会话信息（${stText}）`,
         onclick: (e) => { e.stopPropagation(); bus.emit('open-agent', agentPane.agent.run); } }, statusEl(st)) : st ? statusEl(st) : null,
       st ? null : p.logo(),
       lead ? h('span.agent-lead', { title: lead.title, 'aria-hidden': 'true' },
@@ -5190,9 +5186,19 @@ function renderTabs() {
   }
   for (const pending of pendingNewTabs.values()) {
     if (pending.ctx !== cur()) continue;
+    if (pending.draft) {
+      next.push(h('div.tab.session-draft', { role: 'tab', tabindex: '0', 'aria-selected': 'true',
+        dataset: { tab: pending.id }, title: pending.cwd, onclick: () => pending.input.focus(),
+        onauxclick: e => { if (e.button === 1) { e.preventDefault(); pending.close(); } } },
+        h('span.label', '新会话'),
+        h('button.close', { type: 'button', 'aria-label': '关闭新会话', title: '关闭新会话 (Esc)',
+          onclick: e => { e.stopPropagation(); pending.close(); } }, icon('x'))));
+      sig.push(pending.id);
+      continue;
+    }
     next.push(h('div.tab', { role: 'tab', tabindex: '0', 'aria-selected': pending.selected ? 'true' : 'false',
       dataset: { tab: pending.id }, 'aria-label': '正在新建终端',
-      onclick: () => { if (pendingNewTab) pendingNewTab.selected = false; pendingNewTab = pending; pending.selected = true; renderContext(pending.ctx); pending.input.focus(); } },
+      onclick: () => { pendingNewTab?.drop?.(); if (pendingNewTab) pendingNewTab.selected = false; pendingNewTab = pending; pending.selected = true; renderContext(pending.ctx); pending.input.focus(); } },
       icon('terminal'), h('span.label', basename(pending.cwd))));
     sig.push([pending.id, pending.selected ? 1 : 0].join(':'));
   }
@@ -5769,18 +5775,17 @@ export function sessionDirectory(ctx = cur()) {
   if (active && dirs.some((p) => within(active, p) && !app.ws.roots.find(r => r.path === p)?.missing)) return active;
   return defaultRoot(ctx);
 }
-function startForm(ctx, dialog = null) {
+function startForm(ctx, cwd, draft = null) {
   const focus = focusRef();
   const dirs = contextRoots(app.ws, ctx);
-  const cwd = dialog ? sessionDirectory(ctx) : defaultRoot(ctx);
-  const valid = () => body.isConnected && stillFocused(focus) && ctx === cur() && contextRoots(app.ws, ctx).some((p) => within(cwd, p));
+  const valid = () => body.isConnected && !body.closest('[hidden]') && stillFocused(focus) && ctx === cur() && contextRoots(app.ws, ctx).some((p) => within(cwd, p));
   const start = sessionStart({
     ...focus, ctx, cwd, recent: recentCLIs(), valid,
     configure: async () => {
       if (!valid()) return;
       const { addCliDialog } = await import('./add-cli.js');
       if (valid() && await addCliDialog() && valid()) {
-        if (dialog) { dialog.close(); openSession(); }
+        if (draft) { draft.refresh(); }
         else { body.parentElement.remove(); renderEmpty(ctx); }
       }
     },
@@ -5792,11 +5797,13 @@ function startForm(ctx, dialog = null) {
         prompt: brief && !text.trim() && openingImages.length ? brief.body : briefPrompt(brief, text),
         onAccepted: () => { accepted = true; },
       });
-      if (result?.id && stillFocused(focus) && ctx === cur()) panes.get(termKey(result.id))?.chat?.setActive(true, true);
+      if (result?.id && stillFocused(focus) && ctx === cur() && focusedPane()?.id === result.id) {
+        panes.get(termKey(result.id))?.chat?.setActive(true, true);
+      }
       return accepted;
     },
     done: () => {
-      dialog?.close(true, { restoreFocus: false });
+      draft?.close(false);
       if (stillFocused(focus) && ctx === cur()) focusActive();
     },
   });
@@ -5806,24 +5813,67 @@ function startForm(ctx, dialog = null) {
   const directory = root ? basename(root) + cwd.slice(root.length) : cwd;
   const trail = [...new Set([project, app.ws.name, name, sub, directory].filter(Boolean))];
   const body = h('section.session-start',
-    !dialog ? h('div.start-sail', { 'aria-hidden': 'true' }) : null,
+    h('div.start-sail', { 'aria-hidden': 'true' }),
     h('div.start-location', { title: cwd }, trail.map((part) => h('span', part))),
-    !dialog ? h('h2', '今天想完成什么？') : null, start);
+    h('h2', '今天想完成什么？'), start);
   return body;
 }
 
-// Cmd+N shares the empty workspace's composer. From an existing tab, keep
-// its layout and focus target intact until the new session is accepted.
+// Keep the draft in a transient tab. The saved tab tree changes only when the
+// session is accepted. A directory owns its draft even after this view closes.
 export function openSession() {
   const ctx = cur();
   if (!ctx || !defaultRoot(ctx)) return false;
-  const input = spaces.get(ctx)?.el.querySelector(':scope > .ctx-empty .start-input');
+  if (pendingNewTab?.draft && pendingNewTab.ctx === ctx) { pendingNewTab.input.focus(); return true; }
+  const s = space(ctx);
+  const input = s.el.querySelector(':scope > .ctx-empty .start-input');
   if (input && !ctxUi(ctx).tabs.length) { input.focus(); return true; }
-  const body = h('div');
-  modal({ title: '新会话', center: true, body, init(ctl) {
-    ctl.box.classList.add('start-dialog');
-    body.append(startForm(ctx, ctl));
-  } });
+
+  const cwd = sessionDirectory(ctx);
+  const hostID = activeHostID();
+  const own = pendingNewTabs.bound(hostID);
+  const page = h('div.ctx-empty.start-home.start-page');
+  const draft = {
+    id: 'draft-' + (++pendingNewSerial), hostID, ctx, cwd, selected: true, draft: true,
+    el: h('div.term-tabview', { role: 'tabpanel', 'aria-label': '新会话' }, page),
+    refresh() {
+      page.replaceChildren(startForm(ctx, cwd, draft));
+      draft.input = page.querySelector('.start-input');
+      draft.input.focus();
+    },
+    drop() {
+      own.delete(draft.id);
+      draft.el.remove();
+      if (pendingNewTab === draft) pendingNewTab = null;
+    },
+    close(restore = true) {
+      draft.drop();
+      if (!stillFocused(focus) || ctx !== cur()) return;
+      renderContext(ctx);
+      if (restore && !focusActive()) focusEmpty(ctx);
+    },
+  };
+  const focus = focusRef();
+  page.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || isImeOwned(e) || e.defaultPrevented || e.target.tagName === 'SELECT') return;
+    e.preventDefault();
+    e.stopPropagation();
+    draft.close();
+  });
+  if (pendingNewTab) {
+    pendingNewTab.selected = false;
+    pendingNewTab.drop?.();
+  }
+  for (const el of s.tabEls.values()) {
+    if (!el.hidden && el._tab) {
+      for (const key of leafKeys(el._tab.tree)) panes.get(key)?.chat?.parkScrollState?.();
+    }
+  }
+  own.set(draft.id, draft);
+  pendingNewTab = draft;
+  s.el.append(draft.el);
+  renderContext(ctx);
+  draft.refresh();
   return true;
 }
 
@@ -5862,7 +5912,7 @@ function terminalStart(ctx, cwd, profile) {
 function renderEmpty(ctx) {
   const s = space(ctx);
   const prev = s.el.querySelector(':scope > .ctx-empty');
-  if (ctxUi(ctx).tabs.length || ctx !== cur()) { prev?.remove(); return; }
+  if (ctxUi(ctx).tabs.length || ctx !== cur() || pendingNewTab?.draft && pendingNewTab.ctx === ctx) { prev?.remove(); return; }
   const [closed] = groupClosed(readClosed());
   const terminalMode = app.settings.workspaceMode === 'terminal';
   const cwd = defaultRoot(ctx);
@@ -5877,7 +5927,7 @@ function renderEmpty(ctx) {
   prev?.remove();
   const open = (title, run, command, cls = '') => h('button.btn.start-link' + cls, { type: 'button', title, onclick: run },
     title, command ? h('kbd', shortcutOf(command)) : null);
-  const form = terminalMode ? terminalStart(ctx, cwd, profile) : startForm(ctx);
+  const form = terminalMode ? terminalStart(ctx, cwd, profile) : startForm(ctx, cwd);
   form.append(h('div.start-actions',
     terminalMode ? open('新会话', openSession, 'newSession') : open('新建终端', () => newTerminal(), 'newTerminal', '.start-terminal'),
     open('高级启动', (e) => openAddMenu(e.currentTarget, { agentsOnly: true }), 'newAgent'),
@@ -5924,7 +5974,11 @@ function activate(tabId) {
   const t = T();
   const tab = t.tabs.find((x) => x.id === tabId);
   if (tab && (t.active !== tabId || pendingNewTab?.selected && pendingNewTab.ctx === cur())) noteTabSwitch(tab, 'request');
-  if (pendingNewTab?.ctx === cur()) { pendingNewTab.selected = false; pendingNewTab.el.hidden = true; }
+  if (pendingNewTab?.ctx === cur()) {
+    pendingNewTab.selected = false;
+    pendingNewTab.el.hidden = true;
+    pendingNewTab.drop?.();
+  }
   const unreadPanes = new Set();
   if (tab && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab.tree) {
     for (const k of leafKeys(tab.tree)) {
@@ -6014,6 +6068,7 @@ function focusNextFrame(fn, { owner, valid } = {}) {
 // True between a terminal focus request and its animation frame.
 export const terminalFocusPending = () => pendingFocusFrames.length > 0;
 function focusActive({ owner } = {}) {
+  if (pendingNewTab?.selected && pendingNewTab.ctx === cur()) { pendingNewTab.input?.focus(); return true; }
   const t = T();
   const tab = t?.tabs.find((x) => x.id === t.active);
   if (!tab) return false;
@@ -6935,6 +6990,7 @@ export function visiblePane(key) {
   const floatPane = floating?.pane || null;
   if (floatPane?.hostID === hostID && floatPane.key === key) return floating.visible(floatPane);
   const ctxId = cur();
+  if (pendingNewTab?.selected && pendingNewTab.ctx === ctxId) return false;
   const c = ctxId != null ? app.ui?.contexts?.[ctxId] : null;
   const tabs = c?.tabs;
   if (!tabs) { visibleCache.tabRef = null; return false; }
@@ -7044,6 +7100,7 @@ export async function newTerminal(cwd = defaultRoot(), { source } = {}) {
       el: h('div.term-tabview', { role: 'tabpanel', tabindex: '-1', 'aria-label': '正在新建终端' },
         h('div.pane.pane-term', { role: 'status', 'aria-label': '正在新建终端' }, h('div.xterm-host'), input)) };
     if (pendingNewTab) pendingNewTab.selected = false;
+    pendingNewTab?.drop?.();
     ownNewTabs.set(pending.id, pending);
     pendingNewTab = pending;
     const s = space(ctx);
@@ -7764,6 +7821,7 @@ export function closeTerminal(id) {
 }
 export function closeFocused() {
   if (floating?.hasFocus()) return floating.close();
+  if (pendingNewTab?.draft && pendingNewTab.ctx === cur()) { pendingNewTab.close(); return true; }
   const t = T();
   const tab = t?.tabs.find((x) => x.id === t.active);
   if (!tab) return false;

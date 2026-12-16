@@ -190,6 +190,7 @@ const quoteShell = { id: 'shell-B', key: 'shell-B', kind: 'terminal', blocks: tr
   term: quoteFocusTerm('NEW-SHELL-B 中文新选区'), label: () => 'Shell B', hasNativeFocus: () => false };
 const quoteFocusStaged = [], quoteFocusStore = new Map();
 const quoteFocusContext = vm.createContext({
+  pendingNewTab: null,
   console, QuoteFocusElement, quoteFocusBody, quoteAgent, quoteShell, quoteShellText, quoteFloatingEl,
   document: { body: quoteFocusBody, activeElement: quoteFocusBody, removeEventListener() {}, querySelectorAll() { return []; } },
   window: {}, dialog: { remove() {} }, // 208's close() also owns a dialog handle.

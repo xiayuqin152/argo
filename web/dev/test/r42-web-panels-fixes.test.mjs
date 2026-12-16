@@ -498,7 +498,8 @@ test('B31: hiddenDownloads is scoped per host and workspace so clearing d1/seq:1
 // ---------------- B28 & B32: review.js ----------------
 
 function makeReviewHarness() {
-  const original = readJs('review.js');
+  const original = readJs('review.js').replace("import('./change-view.js')", "Promise.resolve(changeView)");
+  const changes = [];
   const code = original.replace(/^import .*$/gm, '').replace(/^export /gm, '');
   let currentHost = 'host-a';
   const workspaces = {
@@ -563,6 +564,7 @@ function makeReviewHarness() {
   const stillFocused = (ref) => !!ref && ref.hostID === currentHost && ref.wsID === app.wsId;
 
   const sandbox = {
+    changeView: { openGitChanges: (source, repos) => changes.push({source, repos}) },
     console, setTimeout, clearTimeout,
     document: { querySelector: () => null, querySelectorAll: () => [], head: { append: noop } },
     h: makeEl,
@@ -650,7 +652,7 @@ function makeReviewHarness() {
 
   return {
     api: sandbox.__review,
-    app, bus, bridgeHandlers, sentBridge, sentCode, toasts, storeData, fetchCalls, defaultBaseCalls, focusedTerms, openInWsEvents, modals,
+    app, bus, bridgeHandlers, sentBridge, sentCode, changes, toasts, storeData, fetchCalls, defaultBaseCalls, focusedTerms, openInWsEvents, modals,
     setDeliver: (fn) => { deliverImpl = fn; },
     setReviewFetch: (fn) => { reviewFetchImpl = fn; },
     switchHost: (hostID, wsId, ctx) => {
@@ -768,16 +770,18 @@ test('B32: pane-head commit notice click opens commit review without spurious re
   h.bus.emit('commit-review', { repo: '/repo/a', commit: '1234abc' });
   await settle();
   assert.deepEqual(h.toasts, [], 'pane-head commit notice must not trigger false warning toast');
-  assert.equal(h.sentCode.length, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(h.sentCode[0])), {
-    type: 'review', context: 'root:/repo/a', mode: 'refs', repo: '/repo/a', base: '1234abc^', head: '1234abc',
+  assert.equal(h.sentCode.length, 0);
+  assert.equal(h.changes.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.changes[0].source)), {
+    hostID:'host-a', ws:'ws-a', ctx:'root:/repo/a', commit:'1234abc',
   });
+  assert.equal(h.changes[0].repos[0].repo, '/repo/a');
 
   // Commit link object payload still resolves repo and warns when repo is outside context.
   h.bus.emit('commit-review', { ctx: 'root:/repo/a', dir: '/repo/a/sub', commit: { base: 'deadbee^', sha: 'deadbee' } });
   await settle();
-  assert.equal(h.sentCode.length, 2);
-  assert.equal(h.sentCode[1].head, 'deadbee');
+  assert.equal(h.sentCode.length, 1);
+  assert.equal(h.sentCode[0].head, 'deadbee');
   assert.equal(h.toasts.length, 0);
 
   h.bus.emit('commit-review', { ctx: 'root:/repo/a', dir: '/outside/other', commit: { base: 'deadbee^', sha: 'deadbee' } });
@@ -788,6 +792,6 @@ test('B32: pane-head commit notice click opens commit review without spurious re
   // Drawer payload { ctx, repo, base, head } opens cleanly once.
   h.bus.emit('commit-review', { ctx: 'root:/repo/a', repo: '/repo/a', base: 'abc1234^', head: 'abc1234' });
   await settle();
-  assert.equal(h.sentCode.length, 3);
-  assert.equal(h.sentCode[2].head, 'abc1234');
+  assert.equal(h.sentCode.length, 2);
+  assert.equal(h.sentCode[1].head, 'abc1234');
 });

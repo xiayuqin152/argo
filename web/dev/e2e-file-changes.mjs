@@ -1,0 +1,108 @@
+#!/usr/bin/env node
+// Native file changes against a real worktree, without an IDE connection.
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createFixture } from './multihost-fixture.mjs';
+import { loomdBinary, shotsDir } from './e2e-args.mjs';
+
+const argv = process.argv.slice(2);
+const out = shotsDir(argv, '/tmp/argo-file-changes');
+fs.mkdirSync(out, { recursive: true });
+const fixture = createFixture({ binary: loomdBinary(argv), out, prefix: 'argo-file-changes-' });
+const { ok, wait, envFor, startHost, project, launchBrowser, openPage, cleanup, token } = fixture;
+const host = envFor('local');
+const cwd = path.join(host.work, 'sample');
+const git = (...args) => execFileSync('git', args, { cwd, env: host.env, stdio: 'pipe' });
+const put = (file, text) => fs.writeFileSync(path.join(cwd, file), text);
+let page;
+const ev = source => page.evaluate(source);
+const until = (source, label) => wait(() => ev(source), label);
+async function shot(name) {
+  const { data } = await page.send('Page.captureScreenshot', { format:'png' });
+  fs.writeFileSync(path.join(out, name + '.png'), Buffer.from(data, 'base64'));
+}
+try {
+  fs.mkdirSync(cwd, { recursive: true });
+  git('init', '-q');
+  put('source.go', 'package sample\n\nconst answer = 40\n');
+  put('before.txt', 'identical\n');
+  git('add', '.');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '-qm', 'Initial');
+  git('mv', 'before.txt', 'after.txt');
+  put('source.go', 'package sample\n\nconst answer = 42\n');
+  put('中文 + 空格.txt', 'new\nsecond\n');
+  put('binary.dat', Buffer.from([0, 1, 2]));
+  put('long.txt', 'row\n'.repeat(698)); // file mode, hunk coordinates, then rows in two batches
+  for (let i = 0; i < 5; i++) put('another-' + i + '.txt', 'entry\n');
+
+  host.token = token('a');
+  await startHost(host, { local: true });
+  const { workspace, terminal } = await project(host, 'Test', cwd, { terminal: true });
+  const index = fs.readFileSync(path.join(cwd, '.git/index'));
+  const seen = [], errors = [];
+  page = await openPage(await launchBrowser());
+  page.on('Runtime.exceptionThrown', ({ exceptionDetails: d }) => errors.push(d.exception?.description || d.text));
+  page.on('Network.requestWillBeSent', ({ request }) => {
+    const u = new URL(request.url);
+    if (u.pathname.includes('/api/review/') || u.pathname.includes('/api/vscode/')) seen.push(u);
+  });
+  for (const group of ['Runtime', 'Network', 'Page']) await page.send(group + '.enable');
+  const size = (width, height) => page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+  await size(1270, 820);
+  await page.send('Page.navigate', { url: host.base + '/?t=' + host.token });
+  await until(`document.documentElement.dataset.ready === '1'`, 'page ready');
+  await ev(`__loom.switchWorkspace(${JSON.stringify(workspace.id)})`);
+  const term = JSON.stringify(terminal.id);
+  await until(`__loom.term.paneOf(${term})?.term?.textarea && __loom.app.ws?.roots?.some(r => r.git)`, 'repository and terminal');
+  await ev(`__loom.term.focusTerminal(${term})`);
+  await until(`document.activeElement === __loom.term.paneOf(${term}).term.textarea`, 'shell focused');
+  for (const type of ['keyDown','keyUp']) {
+    await page.send('Input.dispatchKeyEvent', { type, key:'R', code:'KeyR', modifiers:10, windowsVirtualKeyCode:82 });
+  }
+  const row = '.change-file';
+  await until(`document.querySelectorAll('.change-file').length === 10 && !document.querySelector('.change-detail').innerText.includes('正在读取')`, 'read Git files');
+  ok(await ev(`!document.querySelector('.change-modes button') && document.querySelector('.change-summary').textContent.includes('10 个文件')`),
+    'A plain shell opens worktree changes without an agent picker');
+  const files = seen.find(u => u.pathname.endsWith('/review/files'));
+  ok(files?.searchParams.get('kind') === 'worktree' && files.searchParams.get('repo') === cwd && !files.searchParams.has('run'),
+    'Shortcut compares the focused shell’s repository');
+  await until(`document.querySelector('.change-file[title="after.txt"]')?.dataset.status==='R'`, 'tracked rename');
+  const choose = (name) => ev(`document.querySelector(${JSON.stringify(row + '[title="' + name + '"]')}).click()`);
+  await choose('after.txt');
+  await until(`document.querySelector('.change-path').innerText.includes('before.txt → after.txt')`, 'rename detail');
+  await choose('中文 + 空格.txt');
+  await until(`document.querySelector('.change-code')?.innerText.includes('second')`, 'untracked UTF-8 file');
+  await choose('binary.dat');
+  ok(await ev(`document.querySelector('.change-detail').innerText.includes('二进制')`), 'binary change with no text request');
+  await choose('long.txt');
+  await until(`document.querySelectorAll('.change-line').length === 350 && !document.querySelector('.change-more').hidden`, 'bounded initial rendering');
+  await ev(`document.querySelector('.change-more').click()`);
+  ok(await ev(`document.querySelectorAll('.change-line').length === 700 && document.querySelector('.change-more').hidden`),
+    'exact final batch has no empty load-more action');
+  await size(415, 735);
+  await ev(`(() => {
+    const input = document.querySelector('.change-search');
+    input.value = 'go'; input.dispatchEvent(new Event('input', {bubbles:true}));
+  })()`);
+  await until(`document.querySelector('.change-code')?.innerText.includes('answer = 42')`, 'filtered file patch');
+  ok(await ev(`document.querySelectorAll('.change-file:not([hidden])').length===1
+    && !document.querySelector('.change-code').innerText.includes('diff --git')
+    && document.querySelector('.change-dialog').getBoundingClientRect().right <= innerWidth + 1
+    && Math.abs(document.querySelector('.change-repo').getBoundingClientRect().y - document.querySelector('.change-refresh').getBoundingClientRect().y) < 6
+    && document.querySelector('.change-code button[data-line="3"]').getBoundingClientRect().width > 0`), 'narrow comparison keeps the filter and source navigation');
+  await shot('narrow');
+  await size(1270, 820);
+  await shot('worktree');
+  await ev(`document.querySelector('.change-code button[data-line="3"]').click()`);
+  await until(`!document.querySelector('.change-dialog') && document.querySelector('.file-line.selected[data-line="3"]')?.textContent.includes('42')`,
+    'selected source line opens in the file pane');
+  ok(!seen.some(u => u.pathname.includes('/api/vscode/')), 'no requests to a full IDE');
+  ok(index.equals(fs.readFileSync(path.join(cwd,'.git/index'))), 'original index is byte-identical');
+  ok(!errors.length, errors.join('\n') || 'no page errors');
+} catch (error) {
+  if (page) await shot('failure').catch(() => {});
+  throw error;
+} finally {
+  await cleanup();
+}

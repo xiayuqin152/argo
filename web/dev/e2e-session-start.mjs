@@ -298,7 +298,7 @@ try {
     { name: 'spawn_agent', args: { task_name:'验证冷启动', message:'在相同工作目录下对比改动前后的首次启动耗时，记录中位数。' }, output:'{"agent_id":"cold-runs"}' },
     { name: 'spawn_agent', args: { task_name:'检查窗口恢复', message:'检查切换工作区和断网重连时的窗口、草稿与滚动位置。' }, output:'{"agent_id":"resume"}' },
     { name: 'read_file', args: { path: 'workspace.go' } },
-    { name: 'apply_patch', args: { input: '*** Begin Patch\n*** Update File: startup.go\n@@\n- index(root)\n+ restore(root)\n+ go index(root)\n*** End Patch' } },
+    { name: 'apply_patch', args: { input: '*** Begin Patch\n*** Update File: startup.go\n@@\n- index(root)\n+ restore(root)\n+ go index(root)\n*** Add File: internal/startup_test.go\n+func TestRestore(t *testing.T) {\n+    checkWorkspace(t)\n+}\n*** End Patch' } },
     { name: 'exec_command', args: { cmd: 'go test -race ./...' } },
     { name: 'exec_command', args: { cmd: 'go test -bench BenchmarkStart ./...' } },
     { role: 'assistant', text: '首个窗口现在 **0.7 秒** 就能打开，原来需要 **2.5 秒**。\n\n在 `startup.go` 里把索引移到了后台。切换工作区时，旧索引会取消，回来后能继续之前的会话。\n\n已跑过冷启动基准和工作区切换测试，竞态检查通过。' },
@@ -321,6 +321,13 @@ try {
         return Promise.resolve(Response.json({...page,items}));
       }
       if (!p.pathname.endsWith('/chat')) return send(url, init);
+      const id = p.pathname.split('/').at(-2);
+      if (id !== pane.id) {
+        const run = __loom.term.paneOf(id)?.agent?.run;
+        if (!run || window.waitForRecord) return send(url, init);
+        return Promise.resolve(Response.json({ alive: true, engine: 'codex', run, identity: { engine:'codex', run, session:id },
+          source:id, start:0, end:0, items:[] }));
+      }
       const cursor = p.searchParams.get('after');
       return Promise.resolve(Response.json(cursor != null ? {...page, items:page.items.filter(it => it.offset >= +cursor)} : page));
     };
@@ -358,6 +365,99 @@ try {
   ok(!await ev(sharedTitle) && await ev(titleControls), '出现中断提示时留足整行且所有操作可点击');
   await ev(`${notice}.hidden = true`);
   ok(await ev(sharedTitle), '中断提示消失后恢复单行');
+  ok(await ev(`(() => {
+    const row = document.querySelector('.chat-changes');
+    return document.querySelectorAll('.chat-changes').length === 1
+      && row === document.querySelector('.chat-turn:last-child .chat-turn-body').lastElementChild
+      && row.querySelector('.chat-changes-label').innerText === '共修改 2 个文件'
+      && row.querySelector('.added').innerText === '+5' && row.querySelector('.removed').innerText === '−1';
+  })()`), '只在有成功编辑的轮次末尾展示文件数量和增删');
+  await ev(`document.querySelector('.chat-changes').click(); 0`);
+  await until(`!!document.querySelector('.change-dialog .change-code')`, '会话内查看本轮文件差异');
+  ok(await ev(`document.querySelectorAll('.change-file').length === 2
+    && document.querySelector('.change-code').innerText.includes('go index(root)')
+    && !document.querySelector('.change-code').innerText.includes('TestRestore')`), '只渲染选中的文件');
+  await shot('turn-changes');
+  await ev(`document.querySelector('.change-file').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true})); 0`);
+  ok(await ev(`document.activeElement === document.querySelectorAll('.change-file')[1]
+    && document.querySelector('.change-code').innerText.includes('checkWorkspace(t)')`), '键盘切换文件和补丁');
+  await ev(`document.querySelector('.change-dialog .dlg-close').click(); 0`);
+  await until(`!document.querySelector('.change-dialog') && !document.querySelector('.chat-process[open]')`, '关闭差异后保持工作步骤折叠');
+  await ev(`(async () => {
+    const {openTurnChanges} = await import('/js/change-view.js');
+    const edits = Array.from({ length: 101 }, (_,i) => ({patch:'@@\\n-old\\n+new' + i}));
+    openTurnChanges({files:[{path:'repeated.go',status:'M',edits}]},{
+      hostID:testPane.hostID, ws:testPane.ws, ctx:testPane.ctx, terminal:testPane.id,
+    });
+  })()`);
+  await until(`document.querySelectorAll('.change-step').length === 4`, '长轮次分批渲染重复编辑');
+  await ev(`document.querySelector('.change-scroll > .change-more').click(); 0`);
+  ok(await ev(`document.querySelectorAll('.change-step').length === 8 &&
+    document.activeElement?.textContent.includes('第 5 次编辑') &&
+    document.querySelector('.change-scroll > .change-more').textContent.includes('93')`),
+    '同一文件上百次编辑只按需展示后续步骤，焦点跟随');
+  await ev(`document.querySelector('.change-dialog .dlg-close').click(); 0`);
+  // Same button as a real click in the title bar, with no editor service.
+  await ev(`(async () => {
+    const { CAP, hasCap, setCaps, boot } = await import('/js/caps.js');
+    const caps = (boot.capabilities || []).filter(hasCap);
+    const f = window.gitFixture = { get:window.fetch, caps, setCaps, calls:[], fail:true, old:false };
+    setCaps(caps.filter(c=>c!==CAP.editor));
+    window.fetch = async (input, options) => {
+      const url = new URL(input.url || input, location.href);
+      if (url.pathname.includes('/api/vscode/')) f.calls.push({route:'vscode'});
+      if (!url.pathname.includes('/api/review/')) return f.get(input, options);
+      const route = url.pathname.split('/').pop(), q=Object.fromEntries(url.searchParams);
+      f.calls.push({route,...q});
+      if (route === 'agent-repos') return Response.json({repos:[
+        {repo:'/work/engine', name:'engine', files:3}, {repo:'/work/client', name:'client', files:1},
+      ]});
+      if (route === 'files') {
+        const files = q.kind==='worktree' ? [] : q.repo==='/work/client'
+          ? [{path:'src/client.js',status:'A',added:1,removed:0}] : [
+            {path:'src/main.go',status:'M',added:2,removed:1},
+            {path:'cmd/check.go',status:'R',oldPath:'cmd/list.go',added:3,removed:1},
+            {path:'icons/mark.png',status:'A',added:0,removed:0,binary:true},
+          ];
+        return Response.json({compare:{kind:q.kind,inferred:'snapshot'},files,totals:files.length===1 ? {added:1,removed:0} : {added:5,removed:2}});
+      }
+      if (route === 'patch') {
+        if (f.old) return new Response('404 page not found', {status:404});
+        if (q.path==='cmd/check.go' && f.fail) { f.fail=false; return Response.json({error:'无法读取这个文件的差异'}, {status:500}); }
+        if (q.path==='src/client.js') await new Promise(resolve => {f.release=resolve});
+        return Response.json({patch:'@@ -9,2 +9,3 @@  '+q.path+'\\n func main() {\\n-  restore()\\n+  go restore()\\n+  watch(root)\\n'});
+      }
+      throw Error('意外审阅请求 '+route);
+    };
+  })()`);
+  const changePos = await ev(`(() => { const r=testPane.changeBtn.getBoundingClientRect(); return {x:r.left+r.width/2,y:r.top+r.height/2}; })()`);
+  for (const type of ['mousePressed','mouseReleased']) await page.send('Input.dispatchMouseEvent', {type,...changePos,button:'left',clickCount:1});
+  await until(`document.querySelector('.change-code')?.innerText.includes('watch(root)')`, '真实点击顶部文件改动直接展示 Git 差异');
+  ok(await ev(`document.querySelector('.change-repo').value==='/work/engine' && document.querySelector('.change-modes [aria-pressed=true]').dataset.kind==='agent'
+    && document.querySelectorAll('.change-file').length===3 && document.querySelector('.change-line[data-kind=add] button').dataset.line==='10'
+    && !document.querySelector('.change-line[data-kind=del] button')
+    && gitFixture.calls.filter(q=>q.route==='patch').length===1
+    && gitFixture.calls.find(q=>q.route==='patch' && q.ws===__loom.app.wsId && q.run===testPane.agent.run && q.path==='src/main.go' && q.status==='M' && q.kind==='agent')`),
+    '按会话定位仓库，只取选中的文件，源文件跳转使用右侧行号');
+  await shot('git-changes');
+  await ev(`document.querySelectorAll('.change-file')[1].click()`);
+  await until(`!!document.querySelector('.change-empty button')`, '读取失败显示重试操作');
+  await ev(`document.querySelector('.change-empty button').click()`);
+  await until(`document.querySelector('.change-code')?.innerText.includes('cmd/check.go') && document.querySelector('.change-path').innerText.includes('cmd/list.go')`, '重试恢复重命名文件差异');
+  await ev(`document.querySelectorAll('.change-file')[2].click()`);
+  ok(await ev(`document.querySelector('.change-detail').innerText.includes('二进制') && !gitFixture.calls.some(q=>q.path==='icons/mark.png')`), '二进制文件不读取文本');
+  await ev(`(() => { const el=document.querySelector('.change-repo'); el.value='/work/client'; el.dispatchEvent(new Event('change')); })()`);
+  await until(`!!gitFixture.release`, '选择其他仓库时读取新的比较');
+  await ev(`document.querySelector('.change-modes [data-kind=worktree]').click(); 0`);
+  await until(`document.querySelector('.change-detail').innerText.includes('没有未提交')`, '切换到整仓比较后空状态说明范围');
+  await ev(`gitFixture.release(); 0`);
+  await sleep(50);
+  ok(await ev(`!document.querySelector('.change-code') && gitFixture.calls.some(q=>q.route==='files' && q.repo==='/work/client' && q.kind==='worktree' && !q.run)`), '迟到的上一仓库结果不能覆盖当前范围');
+  await ev(`gitFixture.old=true; document.querySelector('.change-modes [data-kind=agent]').click(); 0`);
+  await until(`document.querySelector('.change-detail').innerText.includes('升级 Argo 服务端')`, '旧服务器仍可列出文件和打开原文');
+  ok(await ev(`!gitFixture.calls.some(q=>q.route==='vscode') && !!document.querySelector('.change-file-head button')`), '打开 Git 改动不启动嵌入式 IDE');
+  await ev(`document.querySelector('.change-dialog .dlg-close').click(); window.fetch=gitFixture.get; gitFixture.setCaps(gitFixture.caps); delete window.gitFixture; 0`);
+  await until(`!document.querySelector('.change-dialog')`, '关闭文件改动');
   const inlineTeam = `document.querySelector('.chat-turn .delegate-group')`;
   await until(`${inlineTeam}?.querySelectorAll('.delegate-row').length === 2`, '同一批协作任务在正文中折为一行');
   ok(await ev(`detailReads.length === 0 && ${noChildren} && !${inlineTeam}.open && !testPane.chat.el.innerText.includes('采用哪次构建')
@@ -568,9 +668,13 @@ try {
   ok(await ev(checkSides), '多条连续消息和无空格长文本靠右，转发内容独立靠左');
   await size(1080, 975);
   ok(await ev(sharedTitle) && await ev(titleControls), '单个会话与浏览器活动并排时仍只有一行标题');
-  const previewAtRight = `(() => {
+  const previewInRow = `(() => {
     const c = testPane.chat, bubble = c.receipts.querySelector('summary').getBoundingClientRect();
-    return c.receiptPreview.checkVisibility() && Math.abs(bubble.right - c.list.getBoundingClientRect().right) < 1
+    const status = c.receiptStatus.getBoundingClientRect();
+    const text = c.receiptPreview.getBoundingClientRect();
+    return c.receiptPreview.checkVisibility() && status.left >= text.right
+      && Math.abs(status.top + status.height / 2 - text.top - text.height / 2) < 1
+      && bubble.width >= c.receipts.clientWidth - 1
       && c.receipts.scrollWidth <= c.receipts.clientWidth;
   })()`;
   await ev(`(() => {
@@ -580,8 +684,46 @@ try {
     c.pending = [pendingSample];
     c.renderPending();
   })()`);
-  await until(previewAtRight, '原生记录写入前，本人消息仍靠右显示');
+  await until(previewInRow, '入库前消息和发送状态同一行，正文在左、状态在右');
   await shot('sending');
+  await ev(`(() => {
+    const c = testPane.chat;
+    c.pending = [{...pendingSample, kind:'queued', queueItemId:'queued-one'}];
+    window.queueSample = {run:c.p.agent.run, state:'working', hold:'Agent 正在工作，完成后按顺序送达',
+      items:[{id:'queued-one',source:'chat',text:pendingSample.text}],later:[],sent:[]};
+    c.applyQueueView(queueSample);
+  })()`);
+  const queueRow = `(() => {
+    const c=testPane.chat, panel=c.queuePanel, row=panel.querySelector('.chat-queue-row');
+    const preview=row?.querySelector('.chat-queue-text');
+    return !!row && c.receipts.hidden && !panel.querySelector('.chat-queue-head,.chat-queue-hold,.chat-queue-src')
+      && preview?.innerText === pendingSample.text && row.querySelector('.chat-queue-send-now')
+      && row.querySelector('.chat-queue-state')?.innerText.includes('本轮结束后发送')
+      && row.scrollWidth<=row.clientWidth && panel.scrollWidth<=panel.clientWidth;
+  })()`;
+  await until(queueRow, '一条普通排队只占一行并保留立即发送和撤回');
+  ok(await ev(`(() => {
+    const r=testPane.chat.queuePanel;
+    const left=r.querySelector('.chat-queue-text').getBoundingClientRect();
+    const right=r.querySelector('.chat-queue-state').getBoundingClientRect();
+    return !testPane.head.querySelector('.dq-badge')?.checkVisibility() && left.right < right.left && left.width > 80 && Math.abs(left.top+left.height/2-right.top-right.height/2) < 1;
+  })()`), '排队正文与状态对齐');
+  await shot('one-queued');
+  await size(480, 680);
+  await until(queueRow,'窄窗排队不溢出');
+  await shot('one-queued-narrow');
+  await size(1080, 975);
+  await ev(`(() => {
+    const c = testPane.chat;
+    c.applyQueueView({...queueSample,state:'waiting',hold:'Agent 在等你回答，回答后它继续工作，完成后再送达'});
+  })()`);
+  ok(await ev(`!testPane.chat.queuePanel.querySelector('.chat-queue-send-now') && testPane.chat.queuePanel.querySelector('.chat-queue-state').textContent.includes('待你回答')`), '等待回答时不提供立即发送');
+  await ev(`(() => {
+    const c=testPane.chat;
+    c.applyQueueView({...queueSample,items:[],hold:''});
+    c.pending=[pendingSample]; c.renderPending();
+  })()`);
+
   ok(await ev(`(() => {
     const c = testPane.chat;
     c.receipts.open = true;
@@ -602,10 +744,10 @@ try {
     c.pending = [{...pendingSample,text:'',images:['a','b']}];
     c.renderPending();
     return c.receiptPreview.innerText === '[2 张图片]';
-  })()`), '失败、未确认和其他来源不显示发送气泡，纯图片显示张数');
+  })()`), '失败、未确认和其他来源不显示发送预览，纯图片显示张数');
   await ev(`testPane.chat.pending = [{...pendingSample, text:'workspace/changes/'.repeat(20)}]; testPane.chat.renderPending()`);
   await size(520, 720);
-  await until(previewAtRight, '窄窗长消息预览不超出右边界');
+  await until(previewInRow, '窄窗长消息预览不超出右边界');
   ok(await ev(`(() => {
     const c = testPane.chat, it = c.pending[0];
     it.kind = 'delivered';
@@ -846,6 +988,90 @@ try {
   ok(await ev(`testPane.chat.jump.innerText.includes('有新消息') && testPane.chat.input.value === savedDraft`), '后续工具动作不覆盖未读消息或草稿');
   await ev(`testPane.chat.jump.click(); 0`);
   await until(`testPane.chat.jump.hidden && testPane.chat.list.innerText.includes('草稿恢复验证结束')`, '回到最新后呈现新消息');
+  // A long native run can have hundreds of tool steps between short
+  // messages. Cross both boundaries through the real renderer and scroller.
+  await ev(`(async () => {
+    const c = testPane.chat;
+    window.historyFixture = { api:c.api, setting:__loom.app.settings.chatContinuous, before:[], after:[], rows:[] };
+    const f = historyFixture;
+    f.rows = Array.from({length:1200}, (_, i) => {
+      const n = i % 300, id = 'scroll-' + i;
+      const base = { id, offset:i*8, at:new Date(1763210000000+i*1500).toISOString() };
+      if (n % 13 === 0) return { ...base, type:'message', role:n%26 ? 'assistant' : 'user',
+        text:'历史段落 ' + i + '，验证中英文和 emoji 🔎。' + '这段话应在加载前后保持原位。'.repeat(5) };
+      return { ...base, type:'tool', name:'read_file', call:'r'+i, text:'{"path":"src/main.go"}', completed:true };
+    });
+    c.api = { ...f.api, terminalChat: async (id, q) => {
+      const end = q.before != null ? q.before/8 : q.after != null ? Math.min(f.rows.length, q.after/8+300) : f.rows.length;
+      const start = q.after != null ? q.after/8 : Math.max(0, end-300);
+      if (q.before != null) { f.before.push(q.before); await new Promise(resolve => setTimeout(resolve, 130)); }
+      if (q.after != null) f.after.push(q.after);
+      return { ...samplePage, start:start*8, end:end*8, newer:end<f.rows.length, items:f.rows.slice(start, end) };
+    }};
+    f.wheel = deltaY => c.scroller.dispatchEvent(new WheelEvent('wheel', {deltaY, bubbles:true}));
+    f.top = id => [...c.list.querySelectorAll('.chat-message')].find(m=>m._chatIds?.includes(id))?.getBoundingClientRect().top;
+    f.up = () => { c.markUserScrollIntent({away:true}); c.scroller.scrollTop = 0; f.wheel(-50); };
+    c.bottom(); await c.load('latest');
+  })()`);
+  await until(`!testPane.chat.loading && testPane.chat.start === 7200 && testPane.chat.scroller.scrollHeight > testPane.chat.scroller.clientHeight`, '工具密集会话首屏仍保持真实分页');
+  ok(await ev(`testPane.chat.continuousHistory && testPane.chat.earlier.innerText.trim() === '更早的消息' && testPane.chat.items.size === 300`), '默认连续阅读，隐藏跨页工具配对信息');
+  await ev(`(() => {
+    const c = testPane.chat, f = historyFixture;
+    c.input.focus(); c.markUserScrollIntent({away:true}); c.scroller.scrollTop=0;
+    f.first = f.top('scroll-900');
+    f.wheel(-35); f.wheel(-50); f.wheel(-50);
+  })()`);
+  await until(`testPane.chat.start === 4800 && !testPane.chat.loading`, '滚到顶部自动补入上一页');
+  await sleep(180);
+  ok(await ev(`historyFixture.before.length === 1 && document.activeElement === testPane.chat.input && Math.abs(historyFixture.top('scroll-900') - historyFixture.first) <= 2 && testPane.chat.items.size === 600`), '反复滚轮只读取一次，相同消息位置和输入焦点不变');
+  await ev(`(async () => {
+    const f=historyFixture, c=testPane.chat;
+    f.rows.push({id:'scroll-fresh', offset:9600, type:'message', role:'assistant', text:'新的验证结果'});
+    await c.load('tail');
+  })()`);
+  ok(await ev(`testPane.chat.tailEnd === 9608 && !testPane.chat.items.has('scroll-fresh') && Math.abs(historyFixture.top('scroll-900') - historyFixture.first) <= 2`), '阅读期间的新增回复只提示，不移动当前消息');
+  await ev(`historyFixture.up()`);
+  await until(`!testPane.chat.loading && testPane.chat.mode === 'history' && !testPane.chat.next.hidden`, '继续上翻淘汰最远一侧，保留后续消息入口');
+  await ev(`(() => { const c = testPane.chat; c.scroller.scrollTop=c.scroller.scrollHeight; historyFixture.wheel(50); })()`);
+  await until(`!testPane.chat.loading && testPane.chat.mode === 'latest' && testPane.chat.items.has('scroll-fresh')`, '向下滚动可连续返回最新消息');
+  ok(await ev(`testPane.chat.items.size <= 900 && testPane.chat.windowPage.byId.size === testPane.chat.windowPage.items.length`), '跨页后缓存有界且消息不重复');
+  await ev(`(async () => {
+    const f = historyFixture, c = testPane.chat;
+    __loom.app.settings.chatContinuous = false;
+    c.bottom(); await c.load('latest'); f.before.length = 0; f.up();
+  })()`);
+  await sleep(220);
+  ok(await ev(`historyFixture.before.length === 0 && !testPane.chat.earlier.hidden`), '关闭连续阅读后保留手动翻页');
+  await ev(`testPane.chat.earlier.click(); 0`);
+  await until(`!testPane.chat.loading && testPane.chat.mode === 'history' && testPane.chat.items.size === 300`, '关闭自动加载仍能按页阅读');
+  await ev(`(async () => {
+    const f = historyFixture, c = testPane.chat;
+    __loom.app.settings.chatContinuous = true;
+    f.rows = f.rows.slice(0, 1200).map((item, n) => ({ id:item.id, offset:item.offset, type:'tool',
+      name:'read_file', text:'{"path":"src/test.go"}', call:'read-' + n, completed:true }));
+    f.before.length = 0; c.userScrollAwayUntil = 0; c.bottom(); await c.load('latest');
+  })()`);
+  await until(`historyFixture.before.length === 2 && testPane.chat.items.size === 900 && !testPane.chat.loading`, '全是折叠工具时，首屏补读到有界窗口上限');
+  await ev(`testPane.chat.load('tail')`);
+  ok(await ev(`historyFixture.before.length === 2 && testPane.chat.stuck && testPane.chat.mode === 'latest' && testPane.chat.jump.hidden`), '短页轮询仍跟随最新，不继续翻历史');
+  await ev(`(async () => {
+    const f = historyFixture, c = testPane.chat;
+    for (let i = 0; i < f.rows.length; i += 30) {
+      const row = f.rows[i], role = i % 150 ? 'assistant' : 'user';
+      f.rows[i] = { id:row.id, offset:row.offset, type:'message', role,
+        text:'历史正文 ' + i + '，' + '这是一个比较长的段落。'.repeat(70) };
+    }
+    f.before.length = 0; c.bottom(); await c.load('latest');
+  })()`);
+  ok(await ev(`historyFixture.before.join(',') === '7200,4800' && testPane.chat.stuck && testPane.chat.mode === 'latest'
+    && testPane.chat.items.has('scroll-1199') && testPane.chat.items.has('scroll-450')
+    && testPane.chat.scroller.scrollHeight > 3 * testPane.chat.scroller.clientHeight
+    && testPane.chat.items.size <= 900 && testPane.chat.windowPage.byId.size === testPane.chat.items.size`),
+    '300 条里只有两条提问时，即使内容已经铺满多屏也自动补历史，并保留最新消息与可见游标');
+  await ev(`(() => {
+    const c = testPane.chat; c.api = historyFixture.api; __loom.app.settings.chatContinuous = historyFixture.setting;
+    delete window.historyFixture;
+  })()`);
   await ev(`(async () => {
     Object.assign(samplePage, savedPage);
     const c = testPane.chat;
@@ -854,21 +1080,75 @@ try {
   })()`);
   await theme('dark');
   await size(1440, 900);
-  await ev(`document.querySelector('.ws-card[data-active=true] .ws-compose').click()`);
-  await until(`document.activeElement?.matches('.start-dialog .start-input')`, '已有会话时显示同一编辑器');
+  const newDraft = `document.activeElement?.matches('.start-page .start-input')`;
+  const settled = () => ev(`document.fonts.ready.then(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))`);
+  await settled();
+  await ev(`(() => {
+    const c = testPane.chat;
+    c.cancelLayoutPin();
+    c.scroller.scrollTop = Math.floor((c.scroller.scrollHeight - c.scroller.clientHeight) / 4);
+  })()`);
+  await settled();
+  await ev(`window.originTab = document.querySelector('.tab[aria-selected=true]').dataset.tab;
+    window.originSize = __loom.app.terms.size;
+    window.oldScroll = testPane.chat.scroller.scrollTop; window.oldPlace = testPane.chat.captureScrollState();
+    document.querySelector('.ws-card[data-active=true] .ws-compose').click()`);
+  await until(newDraft, '已有会话时显示同一编辑器');
+  ok(await ev(`(() => {
+    const page = document.querySelector('.start-page'), panel = page.closest('.ctx-space');
+    const sail = page.querySelector('.start-sail');
+    return !page.closest('.dialog') && sail.checkVisibility()
+      && getComputedStyle(sail).backgroundImage.includes('argo-horizon.svg')
+      && ['width','height','top','left'].every(key => Math.abs(page.getBoundingClientRect()[key] - panel.getBoundingClientRect()[key]) < 1)
+      && !testPane.el.checkVisibility() && !!document.querySelector('.session-draft[aria-selected=true]');
+  })()`), '新会话铺满会话区并显示帆船，原会话仍在后台');
+  await ev(`window.oldInput = document.activeElement;
+    document.querySelector('.start-page .start-cli').focus(); window.loom.command('newSession'); 0`);
+  ok(await ev(`oldInput === document.activeElement && document.querySelectorAll('.session-draft').length === 1
+    && __loom.app.terms.size === originSize && sent.length === 1`), '重复新建聚焦同一张草稿，发送前不创建终端');
+  const cancelDraft = (ime) => ev(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+    { key:'Escape', code:'Escape', bubbles:true, cancelable:true, isComposing:${ime} })); 0`);
+  await cancelDraft(true);
+  ok(await ev(newDraft), 'Esc 先退出中文输入法，不关闭草稿');
+  await cancelDraft(false);
+  await until(`!document.querySelector('.session-draft') && testPane.el.checkVisibility()`, 'Esc 回到原会话');
+  await settled();
+  ok(await ev(`document.querySelector('.tab[aria-selected=true]').dataset.tab === originTab
+    && !oldPlace.stuck && Math.abs(testPane.chat.scroller.scrollTop - oldScroll) < 2 && __loom.app.terms.size === originSize`), '草稿关闭后原会话选择与阅读位置保持不变');
+  await ev(`window.loom.command('newSession')`);
+  await until(newDraft, '快捷键进入当前目录的新会话');
   await page.send('Input.insertText', { text: '列出这周还没有处理的回归问题' });
   await shot('start-over-chat');
+  await size(745, 630);
+  await settled();
+  ok(await ev(`(() => {
+    const panel = document.querySelector('.start-page'), box = panel.querySelector('.session-start');
+    return box.clientWidth < 520 && panel.scrollWidth <= panel.clientWidth && box.scrollWidth <= box.clientWidth
+      && box.querySelector('.start-sail').getBoundingClientRect().bottom < box.querySelector('h2').getBoundingClientRect().top;
+  })()`), '窄窗帆船移到标题上方，输入框不溢出');
+  await shot('start-over-chat-narrow');
+  await size(1440, 900);
+  await ev(`document.querySelector('.tab[data-tab="' + CSS.escape(originTab) + '"]').click(); 0`);
+  await until(`!document.querySelector('.session-draft') && testPane.el.checkVisibility()`, '点旧标签退出新会话');
+  await ev(`window.loom.command('newSession')`);
+  await until(newDraft, '切回草稿页');
+  ok(await ev(`document.activeElement.value === '列出这周还没有处理的回归问题' && window.loom.command('closeTab')
+    && !document.querySelector('.start-page') && __loom.app.terms.size === originSize && testPane.el.checkVisibility()`),
+    '切回保留文字，用关闭窗格快捷键只关闭草稿');
+  await ev(`window.loom.command('newSession')`);
+  await until(newDraft, '重新打开草稿页');
   await ev(`screenshot(document.activeElement); 0`);
-  await ev(`document.querySelector('.start-dialog .dlg-close').click(); document.querySelector('.ws-card[data-active=true] .ws-compose').click(); 0`);
-  await until(`document.activeElement?.matches('.start-dialog .start-input')`, '返回当前工作区草稿');
-  ok(await ev(`document.activeElement?.value === '列出这周还没有处理的回归问题' && document.querySelectorAll('.start-dialog .start-image').length === 1`), '关闭再打开会保留文字和图片草稿');
-  await ev(`document.querySelector('.start-dialog .dlg-close').click(); document.querySelector('.ws-card[data-ws-card="${b.id}"] .ws-compose').click(); 0`);
+  await ev(`document.querySelector('.session-draft .close').click(); document.querySelector('.ws-card[data-active=true] .ws-compose').click(); 0`);
+  await until(`document.activeElement?.matches('.start-page .start-input')`, '返回当前工作区草稿');
+  ok(await ev(`document.activeElement?.value === '列出这周还没有处理的回归问题' && document.querySelectorAll('.start-page .start-image').length === 1`), '关闭再打开会保留文字和图片草稿');
+  await ev(`document.querySelector('.session-draft .close').click(); document.querySelector('.ws-card[data-ws-card="${b.id}"] .ws-compose').click(); 0`);
   await until(`__loom.app.wsId === '${b.id}' && document.activeElement === ${input}`, '在另一个工作区新建');
   ok(await ev(`${input}.value === '' && !${input}.closest('.session-start').querySelector('.start-image') && ${input}.closest('.session-start').querySelector('.start-location').title === ${JSON.stringify(roots.tools)}`), '跨工作区自动定位目录，草稿不串用');
   await ev(`document.querySelector('.ws-card[data-ws-card="${a.id}"] .ws-compose').click(); 0`);
-  await until(`__loom.app.wsId === '${a.id}' && document.activeElement?.matches('.start-dialog .start-input')`, '切回上个工作区');
+  await until(`__loom.app.wsId === '${a.id}' && document.activeElement?.matches('.start-page .start-input')`, '切回上个工作区');
   ok(await ev(`document.activeElement.value === '列出这周还没有处理的回归问题'`), '切回原工作目录保留未发的消息');
-  await ev(`document.querySelector('.start-dialog .dlg-close').click();
+  await ev(`document.querySelector('.session-draft .close').click();
     window.queries = [];
     window.failPage = true;
     const sendTasks = window.fetch;
@@ -929,7 +1209,7 @@ try {
   await until(`!!document.querySelector('.tr-pane[data-pane="transcript:earlier"]')`, '定位历史轮次');
   ok(await ev(`queries.at(-1).q === '初稿' && !document.querySelector('.task-history-dialog')`), '命中上一轮时直接打开对应执行');
   const pick = id => ev(`document.querySelector('.ws-card[data-ws-card="${id}"] .ws-compose').click(); 0`);
-  const dialog = `document.querySelector('.start-dialog .start-input')`;
+  const dialog = `document.querySelector('.start-page .start-input')`;
   await pick(a.id);
   await until(`${dialog}?.value === '列出这周还没有处理的回归问题'`, '提交已有草稿');
   await ev(`(() => {
@@ -943,18 +1223,18 @@ try {
         resolve(answer ? send(url, init) : Response.json({ error: '合成启动失败' }, { status: 409 }));
       }; });
     };
-    document.querySelector('.start-dialog .start-submit').click();
+    document.querySelector('.start-page .start-submit').click();
   })()`);
   await until(`!!window.finishPost`, '等待模拟慢响应');
-  await ev(`document.querySelector('.start-dialog .dlg-close').click(); 0`);
+  await ev(`document.querySelector('.session-draft .close').click(); 0`);
   await pick(a.id);
   await until(`${dialog}?.readOnly`, '等待中重开保留只读状态');
-  await ev(`document.querySelector('.start-dialog .start-submit').click(); window.finishPost(false); 0`);
-  await until(`!document.querySelector('.start-dialog .start-submit').disabled`, '失败后新表单解锁');
-  ok(await ev(`calls === 1 && pastes === 2 && document.querySelector('.start-dialog .start-image') && ${dialog}.value === '列出这周还没有处理的回归问题'`), '慢启动重开不会重复投递，失败后可用原文重试');
-  await ev(`document.querySelector('.start-dialog .start-submit').click(); 0`);
+  await ev(`document.querySelector('.start-page .start-submit').click(); window.finishPost(false); 0`);
+  await until(`!document.querySelector('.start-page .start-submit').disabled`, '失败后新表单解锁');
+  ok(await ev(`calls === 1 && pastes === 2 && document.querySelector('.start-page .start-image') && ${dialog}.value === '列出这周还没有处理的回归问题'`), '慢启动重开不会重复投递，失败后可用原文重试');
+  await ev(`document.querySelector('.start-page .start-submit').click(); 0`);
   await until(`!!window.finishPost && calls === 2`, '明确重试');
-  await ev(`document.querySelector('.start-dialog .dlg-close').click(); 0`);
+  await ev(`document.querySelector('.session-draft .close').click(); 0`);
   await pick(b.id);
   await until(`__loom.app.wsId === '${b.id}' && document.activeElement === ${input}`, '慢回执期间切到另一个工作区');
   await page.send('Input.insertText', { text: '另一个工作区的草稿' });
@@ -964,10 +1244,10 @@ try {
   ok(await ev(`__loom.app.wsId === '${b.id}' && ${input}.value === '另一个工作区的草稿' && document.activeElement === ${input}`), '迟到的回执不抢走其他工作区的输入焦点');
   await pick(a.id);
   await until(`__loom.app.wsId === '${a.id}' && ${dialog} && !${dialog}.readOnly`, '返回提交成功的会话');
-  ok(await ev(`!${dialog}.value && !document.querySelector('.start-dialog .start-image') && calls === 2 && pastes === 2 && sent[1].images.length === 1`), '重试复用上传，跨工作区成功回执清空已消费的图文草稿');
+  ok(await ev(`!${dialog}.value && !document.querySelector('.start-page .start-image') && calls === 2 && pastes === 2 && sent[1].images.length === 1`), '重试复用上传，跨工作区成功回执清空已消费的图文草稿');
   await ev(`screenshot(${dialog}); 0`);
-  ok(await ev(`!document.querySelector('.start-dialog .start-submit').disabled && !${dialog}.value`), '纯图片也可以开始会话');
-  await ev(`document.querySelector('.start-dialog .dlg-close').click(); 0`);
+  ok(await ev(`!document.querySelector('.start-page .start-submit').disabled && !${dialog}.value`), '纯图片也可以开始会话');
+  await ev(`document.querySelector('.session-draft .close').click(); 0`);
   await pick(b.id);
   await until(`__loom.app.wsId === '${b.id}' && !!${input}`, '切回未启动的工作区');
   await ev(`document.querySelector('.sb-mode[data-mode=terminal]').click(); 0`);
@@ -1045,6 +1325,29 @@ try {
   await until(`${toggle}.getAttribute('aria-expanded') === 'true' && ${card}.contains(document.activeElement)`, '方向键展开后保留工作区焦点');
   ok(await ev(`__loom.term.currentTerminalId() === releasePane.id && calls === 3`), '工作区收放不切换或新建终端');
   await shot('workspace-tabs-narrow');
+  await ev(`window.loom.command('newSession')`);
+  await until(newDraft, '从多个会话打开新一页');
+  await page.send('Input.insertText', { text:'从新页发送' });
+  await ev(`document.querySelector('.start-page .start-submit').click(); 0`);
+  await until(`!!window.finishPost && calls === 4`, '新页请求等待接收');
+  await ev(`window.waitForRecord = true; window.finishPost(true); 0`);
+  await until(`sent.length === 4 && __loom.app.terms.size >= 3 && document.activeElement.matches('.chat-composer')
+    && __loom.term.paneOf(__loom.term.currentTerminalId())?.chat?.waiting`, '收到新会话的终端，等待会话记录时焦点留在编辑区域');
+  await ev(`window.waitForRecord = false; __loom.term.paneOf(__loom.term.currentTerminalId()).chat.load('latest')`);
+  await until(`!document.querySelector('.session-draft') && __loom.term.currentTerminalId() !== releasePane.id &&
+    __loom.term.paneOf(__loom.term.currentTerminalId())?.chat?.input === document.activeElement`, '启动成功后将焦点交给新会话');
+  ok(await ev(`sent.length === 4 && sent[3].prompt.endsWith('从新页发送') && sent[3].cwd === ${JSON.stringify(roots.tools)}
+    && releasePane.el.isConnected && !releasePane.el.checkVisibility()`), '整页发送一次，保留原会话，继承当前目录');
+  await ev(`window.loom.command('newSession')`);
+  await until(newDraft, '重新打开新会话');
+  await page.send('Input.insertText', { text:'延迟接收' });
+  await ev(`document.querySelector('.start-page .start-submit').click(); 0`);
+  await until(`!!window.finishPost && calls === 5`, '第二个请求尚未返回');
+  await ev(`__loom.term.focusTerminal(releasePane.id); releasePane.chat.input.focus(); window.finishPost(true); 0`);
+  await until(`sent.length === 5 && __loom.app.terms.size >= 4`, '同一工作区的后台会话已经创建');
+  await settled();
+  ok(await ev(`__loom.term.currentTerminalId() === releasePane.id && document.activeElement === releasePane.chat.input
+    && !document.querySelector('.session-draft')`), '提交后主动切回同一工作区的旧会话，迟到的回执不抢焦点');
   await ev(`__loom.bus.emit('unauthorized'); __loom.bus.emit('unauthorized'); 0`);
   ok(await ev(`(() => {
     const dialogs = [...document.querySelectorAll('.dialog')].filter(d => d.querySelector('h2')?.textContent === '需要访问口令');

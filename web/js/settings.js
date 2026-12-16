@@ -110,7 +110,7 @@ bus.on('appearance', (mode) => {
 // External choices such as scrollback, performanceMode or an appearance with unchanged colors
 // need a settings paint even when no appearance event fires.
 bus.on('settings-external', ({ keys }) => {
-  if (open && keys.some((key) => ['workspaceMode', 'chatFoldPrompts', 'chatTextSize', 'chatWidth', 'uiAppearance', 'performanceMode', 'termThemeDark', 'termThemeLight', 'chatThemeDark', 'chatThemeLight', 'termScrollback'].includes(key))) page?.render();
+  if (open && keys.some((key) => ['workspaceMode', 'chatFoldPrompts', 'chatContinuous', 'chatTextSize', 'chatWidth', 'uiAppearance', 'performanceMode', 'termThemeDark', 'termThemeLight', 'chatThemeDark', 'chatThemeLight', 'termScrollback'].includes(key))) page?.render();
 });
 bus.on('performance-mode', () => { if (open) page?.render(); });
 
@@ -203,6 +203,7 @@ export const SETTINGS_INDEX = [
   { cat: 'appearance', sel: '[data-key="termThemeLight"]', label: '亮色外观时的终端配色', k: '终端 配色 主题 颜色 色板 theme color scheme solarized github one light' },
   { cat: 'appearance', sel: '[data-key="chatWidth"]', label: '会话行宽', k: '聊天 阅读 宽度 布局 紧凑 舒适 宽屏 铺满 全屏 chat reading width wide' },
   { cat: 'appearance', sel: '[data-key="chatTextSize"]', label: '会话字号', k: '正文 阅读 聊天 文字 大小 字体 chat font size' },
+  { cat: 'appearance', sel: '[data-key="chatContinuous"]', label: '连续阅读', k: '聊天 滚动 自动加载 更早 历史 消息 翻页 分页 chat scroll history' },
   { cat: 'appearance', sel: '[data-key="chatFoldPrompts"]', label: '折叠长提问', k: '长消息 原文 长文本 聊天 阅读 展开 收起 chat fold' },
   { cat: 'appearance', sel: '[data-key="chatThemeDark"]', label: '暗色外观时的聊天配色', k: '聊天 chat ui markdown 配色 主题 颜色 加粗 蓝色 红色 代码 链接 引用 codex catppuccin rose pine tokyo night' },
   { cat: 'appearance', sel: '[data-key="chatThemeLight"]', label: '亮色外观时的聊天配色', k: '聊天 chat ui markdown 配色 主题 颜色 加粗 蓝色 红色 代码 链接 引用 codex catppuccin rose pine tokyo night' },
@@ -323,6 +324,8 @@ function buildPage({ quiet = false } = {}) {
           seg('chatWidth', CHAT_WIDTHS, '会话行宽', s)),
         h('div.set-row', h('div.lbl', '会话字号', h('small', '调整对话正文和输入框，终端字号单独设置。')),
           seg('chatTextSize', CHAT_SIZES, '会话字号', s)),
+        h('div.set-row', h('div.lbl', '连续阅读', h('small', '会话模式下滚到边缘自动加载相邻消息，关闭后手动翻页。')),
+          sw('chatContinuous', '连续阅读', s)),
         h('div.set-row', h('div.lbl', '折叠长提问', h('small', '超过 12 行时先显示开头。查找、复制和引用仍可使用全文。')),
           sw('chatFoldPrompts', '折叠长提问', s))),
       h('div.set-group', h('h3', '聊天配色'),
@@ -356,7 +359,7 @@ function buildPage({ quiet = false } = {}) {
           num('termLineHeight', 0.8, 3, '终端行距（行高倍数）', s, 0.05)),
         h('div.set-row', h('div.lbl', '折叠终端代码改动', h('small', 'Codex 和 Claude 的代码改动只显示文件名和增删统计。点击展开，向上滚动或搜索时查看原文。')),
           sw('termFoldEdits', '折叠终端代码改动', s)),
-        h('div.set-row', h('div.lbl', '回看行数', h('small', `每个终端保留的历史行数，包含自动换行。120 列时，5000 行约占 7 MB。当前最多缓存 ${poolCap} 个终端。`)),
+        h('div.set-row', h('div.lbl', '回看行数', h('small', `仅影响终端，包含自动换行。聊天记录单独加载。120 列时，5000 行约占 7 MB。当前最多缓存 ${poolCap} 个终端。`)),
           seg('termScrollback', [[5000, '5000'], [10000, '1 万'], [20000, '2 万']], '回看行数', s)),
         isMac ? h('div.set-row', h('div.lbl', 'Option 作为 Meta 键', h('small', '开启后 ⌥B、⌥F、⌥D 等发送 Meta 键（shell 里按词移动、删除）；选「左 Option」时右 Option 仍输入 ™、£ 等特殊字符')),
           seg('termOptionMeta', [['off', '关'], ['left', '左 Option'], ['both', '两侧']], 'Option 作为 Meta 键', s)) : null,

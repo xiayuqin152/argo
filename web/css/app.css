@@ -214,9 +214,9 @@ kbd { font: var(--fs-sm) var(--font-mono); color: var(--muted-foreground); backg
 
 /* ---------- frame ---------- */
 #app { display: flex; flex-direction: column; height: 100vh; }
-#titlebar { height: var(--titlebar-h); flex: none; display: none; align-items: center; justify-content: center; background: var(--surface-chrome);
-  border-bottom: 1px solid var(--seam); font-size: var(--fs-md); color: var(--muted-foreground); padding-left: 78px; user-select: none; }
-html.loom-mac #titlebar { display: flex; }
+/* The native traffic lights and drag target occupy the first 28px.
+   In full screen the shell removes both, so tabs can use the whole height. */
+html.loom-mac:not(.loom-fullscreen) #app::before { content: ''; flex: none; height: var(--titlebar-h); background: var(--surface-chrome); }
 /* MAC-04: the shell's reconnect strip over the title bar row; same colours as
    the status bar's link item (reconnecting = warn, stopped = bad). */
 #link-strip { position: fixed; top: 0; left: 78px; right: 0; height: var(--titlebar-h); z-index: 60; display: flex; align-items: center;
@@ -250,6 +250,10 @@ html.loom-mac #titlebar { display: flex; }
 .sb-search { margin: 5px 12px 10px; position: relative; flex: none; }
 /* The workspace switch remains visible in either perspective. */
 .sb-mast { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: none; height: 46px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--nav-seam); }
+/* WebKit resolves an external SVG's preferred scheme against the OS in
+   some versions. Match the in-app theme even when it differs from the OS. */
+.sb-brand img, .no-project .brand-mark { filter: brightness(0) invert(.97); }
+:root[data-theme='light'] :is(.sb-brand img, .no-project .brand-mark) { filter: brightness(0) invert(.12); }
 .sb-brand { display: flex; align-items: center; gap: 7px; font-size: var(--fs-brand); font-weight: 620; letter-spacing: -.025em; }
 .sb-modes { display: inline-flex; align-items: stretch; padding: 2px; background: color-mix(in srgb, var(--foreground) 6%, transparent); border-radius: 9px; }
 .sb-mode { min-height: 24px; border-radius: 7px; padding: 0 11px; color: var(--muted-foreground); font-size: var(--fs-md); font-weight: 500; white-space: nowrap; }
@@ -450,14 +454,6 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 /* FT68-01: the run's own status hook fails; a click restarts it on its session. */
 .agent-hook-fail { flex: none; display: inline-flex; align-items: center; gap: 2px; height: 14px; padding: 0 4px; box-sizing: border-box; color: var(--status-warn); font-size: var(--fs-xs); line-height: 1; white-space: nowrap; background: none; border: 1px solid color-mix(in srgb, var(--status-warn) 45%, var(--border)); border-radius: var(--radius-xs); cursor: pointer; }
 .agent-hook-fail svg { width: 10px; height: 10px; }
-/* FT10-03 同改文件: another Agent changed the same file (warning, not an error). */
-.overlap-chip { flex: none; display: inline-flex; align-items: center; height: 14px; padding: 0 4px; margin: 0 1px; box-sizing: border-box; color: var(--status-warn); background: none; font: var(--fs-xs)/1 var(--font-mono); white-space: nowrap; cursor: pointer;
-  border: 1px solid color-mix(in srgb, var(--status-warn) 45%, var(--border)); border-radius: var(--radius-xs); }
-.overlap-chip:hover { border-color: var(--status-warn); }
-.overlap-chip:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
-/* A tab has no room for the chip: its status button carries a dot instead. */
-.tab .st-btn.overlap { position: relative; }
-.tab .st-btn.overlap::after { content: ""; position: absolute; top: 0; right: 0; width: 5px; height: 5px; border-radius: 50%; background: var(--status-warn); box-shadow: 0 0 0 1px var(--card); }
 .same-files .list-row.same-file { cursor: default; }
 .same-files .list-row.same-file:hover { background: none; }
 .sf-link { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
@@ -1534,10 +1530,6 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .start-actions .btn.start-link { display: flex; border: 0; background: none; box-shadow: none; border-radius: 12px; font-weight: 450; font-size: var(--fs-md); color: var(--muted-foreground); max-width: 100%; gap: 8px; padding: 0 10px; }
 .start-actions .btn.start-link:hover { background: var(--secondary); color: var(--foreground); }
 .start-actions .reopen-closed { text-overflow: ellipsis; overflow: hidden; }
-.dialog.start-dialog { width: min(94vw, 666px); border-radius: 23px; }
-.start-dialog > header { padding: 17px 18px 0 24px; }
-.start-dialog > .body { padding: 9px 22px 22px; }
-.start-dialog > footer { display: none; }
 @container start (max-width: 520px) {
   .start-sail { position: static; height: clamp(68px, 22cqi, 118px); width: 100%; margin: 0 0 16px; }
   .session-start:has(.start-sail) .start-location { max-width: none; }

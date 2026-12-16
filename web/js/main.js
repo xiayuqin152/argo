@@ -96,7 +96,6 @@ import './trust-notice.js'; // FT50-03 「Argo 已代你信任这个目录」 pa
 import './patrol.js'; // FT173-01 「巡视中」 pane-head notice + 「停止巡视」
 import './checkout-notice.js'; // FT33-03/04 commits, discards, branch switches in a shared checkout
 import './budget-chip.js'; // 预算护栏的窗格头 chip 与一次性提醒（只提醒，不停止）
-import './overlap-row.js'; // FT10-03 「同改 N」 on the Agent's navigation rows
 import * as checkpoints from './checkpoints.js'; // workspace checkpoints (docs/api.md v1.31)
 import * as perf from './perf.js';
 import * as freezewatch from './freezewatch.js'; // answers the Mac shell's hang watchdog; reports a saturated main thread
@@ -154,8 +153,7 @@ initAppearance();
 initPerformanceMode();
 initTermScheme();
 initChatScheme();
-const titlebar = h('div#titlebar', { 'aria-hidden': 'true' });
-setToastWhere(() => (app.ws ? titlebar.textContent : ''));
+setToastWhere(contextTitle);
 // Keep the terminal workspace intact when switching perspectives. Panels
 // opened explicitly continue to follow the user's saved choice.
 applyReadingSettings(app.settings);
@@ -200,7 +198,7 @@ const settingsEl = h('section#settings', { hidden: true, 'aria-label': '设置' 
 const mainEl = h('div#main', sideEl, sashLeft, center, sashCode, codeEl, sashFiles, fileEl, settingsEl);
 const statusEl = h('footer#statusbar');
 const overlaysEl = document.getElementById('overlays');
-document.getElementById('app').append(titlebar, mainEl, statusEl);
+document.getElementById('app').append(mainEl, statusEl);
 
 const sideWidth = () => sidebarWidth(app.settings.sidebarWidth ?? app.ui.sizes.sidebar, window.innerWidth);
 function setSidebarWidth(width) {
@@ -719,13 +717,13 @@ function retryWorkspaceTerminals(id = app.wsId, { manual = true, keep = true } =
 
 // The page with nothing focused: an empty terminal area, no editor.
 function showNoWorkspace() {
-  term.showWorkspace([]); term.showContext(null); code.show(null); sidebar.render(); setTitle('Argo'); titlebar.textContent = 'Argo';
+  term.showWorkspace([]); term.showContext(null); code.show(null); sidebar.render(); setTitle('Argo');
 }
 // Moving to a host whose workspace is not in its cache yet: say that something
 // is being read, not that the machine has no projects (L2).
 function showHostLoading() {
   term.beginWorkspace({ state: 'loading', message: '正在读取这台远程的项目和工作区。' });
-  code.show(null); sidebar.render(); setTitle('Argo'); titlebar.textContent = 'Argo';
+  code.show(null); sidebar.render(); setTitle('Argo');
 }
 // A navigation the user asked to land in (⌘K, a clicked workspace, a picked
 // directory): the keyboard goes to the context's terminal and a screen reader
@@ -846,16 +844,21 @@ function switchContext(ctx, { force = false, focus = false, passive = false, int
   term.showContext(ctx);
   code.show();
   sidebar.render();
-  const { name, sub } = contextLabel(app.ws, ctx);
-  const title = `${name}${sub ? ' · ' + sub : ''} — ${app.ws.name}`;
-  setTitle(`${title} — Argo`);
-  titlebar.textContent = title;
+  setTitle(`${contextTitle()} — Argo`);
   bus.emit('context', ctx);
   watchContext(ctx);
   refreshIndex(ctx);
   if (focus) focusHere();
   window.__loomLastSwitchMs = performance.now() - t0;
   return true;
+}
+// The OS window list and diagnostic history need the context even though
+// the status bar is the only place that displays it inside the window.
+function contextTitle() {
+  if (!app.ws) return '';
+  if (!app.ui.ctx) return app.ws.name;
+  const { name, sub } = contextLabel(app.ws, app.ui.ctx);
+  return `${name}${sub ? ' · ' + sub : ''} — ${app.ws.name}`;
 }
 function cycleContext(d) {
   const t = sidebar.currentTree(app.ws);
@@ -2516,10 +2519,7 @@ const ready = (async () => {
       if (nextCtx) switchContext(nextCtx, { force: true, passive: true });
       else { app.ui.ctx = null; term.showContext(null); }
     } else if (app.ui.ctx) {
-      const { name, sub } = contextLabel(app.ws, app.ui.ctx);
-      const title = `${name}${sub ? ' · ' + sub : ''} — ${app.ws.name}`;
-      setTitle(`${title} — Argo`);
-      titlebar.textContent = title;
+      setTitle(`${contextTitle()} — Argo`);
       watchContext(app.ui.ctx);
       if (p.savedCtx && !userMoved && app.ui.ctx === p.savedCtx) {
         term.showContext(app.ui.ctx);
@@ -2541,10 +2541,7 @@ const ready = (async () => {
       if (nextCtx) switchContext(nextCtx, { force: true, passive: true });
       else { app.ui.ctx = null; term.showContext(null); }
     } else if (app.ui.ctx) {
-      const { name, sub } = contextLabel(app.ws, app.ui.ctx);
-      const title = `${name}${sub ? ' · ' + sub : ''} — ${app.ws.name}`;
-      setTitle(`${title} — Argo`);
-      titlebar.textContent = title;
+      setTitle(`${contextTitle()} — Argo`);
       watchContext(app.ui.ctx);
     }
     if (listsLoaded) sidebar.render();

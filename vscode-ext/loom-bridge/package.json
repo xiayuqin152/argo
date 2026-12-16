@@ -110,7 +110,7 @@
       { "command": "loom.terminalHere", "title": "在 Argo 终端打开此目录", "category": "Argo" },
       { "command": "loom.agentHere", "title": "在此目录新建 Agent…", "category": "Argo" },
       { "command": "loom.previousContext", "title": "回到上一个上下文", "category": "Argo" },
-      { "command": "loom.reviewAgent", "title": "审阅 Agent 改动", "category": "Argo" },
+      { "command": "loom.reviewAgent", "title": "查看文件改动", "category": "Argo" },
       { "command": "loom.review.compareBranch", "title": "选择审阅范围…", "category": "Argo", "icon": "$(git-compare)" },
       { "command": "loom.review.openMR", "title": "打开 MR…", "category": "Argo", "icon": "$(git-pull-request)" },
       { "command": "loom.review.pickTarget", "title": "选择审阅范围", "category": "Argo", "icon": "$(git-compare)" },

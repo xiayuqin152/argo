@@ -1808,7 +1808,7 @@ async function api(req, res, url) {
     editorActions.push({ action: b.action, folders: b.folders });
     if (b.action === 'close' && b.folders.some((f) => closeRefused.has(f))) return sendJSON(res, 200, { dirty: 1, closed: false });
     const dirty = editorContexts.get(JSON.stringify([b.ws, b.window]))?.dirty ? 1 : 0;
-    return sendJSON(res, 200, { dirty, closed: b.action === 'close' && dirty === 0 });
+    return sendJSON(res, 200, { dirty, appearance: b.appearance, closed: b.action === 'close' && dirty === 0 });
   }
   if (p === '/__mock/editor/close-refuse' && m === 'POST') {
     const b = await readBody(req);

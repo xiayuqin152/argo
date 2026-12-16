@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"time"
+	"unicode/utf8"
 
 	"loom/internal/apierr"
 	"loom/internal/workspace"
@@ -20,6 +21,7 @@ import (
 // integrator notes). The mux sits behind loomd's auth guard.
 func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/review/files", s.httpFiles)
+	mux.HandleFunc("GET /api/review/patch", s.httpPatch)
 	mux.HandleFunc("GET /api/review/grep", s.httpGrep)
 	mux.HandleFunc("GET /api/review/default-base", s.httpDefaultBase)
 	mux.HandleFunc("GET /api/review/agent-repos", s.httpAgentRepos)
@@ -293,7 +295,7 @@ func (s *Service) wsRepo(r *http.Request) (workspace.Workspace, string, error) {
 	if err != nil {
 		return ws, "", err
 	}
-	top, err := repoIn(ws, q.Get("repo"))
+	top, err := repoInContext(r.Context(), ws, q.Get("repo"))
 	return ws, top, err
 }
 
@@ -309,15 +311,28 @@ type filesResponse struct {
 	Unchanged []string `json:"unchanged,omitempty"`
 }
 
-func (s *Service) httpFiles(w http.ResponseWriter, r *http.Request) {
+func (s *Service) requestCompare(r *http.Request, idxCache *worktreeIndexCache) (Compare, error) {
 	_, top, err := s.wsRepo(r)
 	if err != nil {
-		fail(w, err)
-		return
+		return Compare{}, err
 	}
+	return s.resolveWithCache(r.Context(), top, specOf(r), idxCache)
+}
+
+// JSON replaces invalid bytes with U+FFFD, which can name a different file.
+func checkUTF8Paths(paths ...string) error {
+	for _, p := range paths {
+		if !utf8.ValidString(p) {
+			return invalid("文件路径 %q 不是有效的 UTF-8", p)
+		}
+	}
+	return nil
+}
+
+func (s *Service) httpFiles(w http.ResponseWriter, r *http.Request) {
 	idxCache := &worktreeIndexCache{}
 	defer idxCache.close()
-	c, err := s.resolveWithCache(r.Context(), top, specOf(r), idxCache)
+	c, err := s.requestCompare(r, idxCache)
 	if err != nil {
 		fail(w, err)
 		return
@@ -334,7 +349,36 @@ func (s *Service) httpFiles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	for _, f := range files {
+		if err := checkUTF8Paths(f.Path, f.OldPath); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	for _, paths := range [][]string{c.Paths, c.Shell, resp.Unchanged} {
+		if err := checkUTF8Paths(paths...); err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Service) httpPatch(w http.ResponseWriter, r *http.Request) {
+	idxCache := &worktreeIndexCache{}
+	defer idxCache.close()
+	c, err := s.requestCompare(r, idxCache)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	q := r.URL.Query()
+	res, err := filePatch(r.Context(), c, q.Get("path"), q.Get("status"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // httpDefaultBase is the base a branch comparison of repo uses when none is

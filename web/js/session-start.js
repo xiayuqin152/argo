@@ -1,5 +1,5 @@
 // A draft belongs to the visible workspace context. Opening a shell, closing
-// the dialog or repainting tabs leaves it in memory. Only a launch consumes it.
+// the draft tab or repainting tabs leaves it in memory. Only a launch consumes it.
 import { h, cliLabel, modKey, icon } from './util.js';
 import { groupProfiles, lastCLI, levelBlocked, profileTitle } from './clis.js';
 import { AUTONOMY, levelOf } from './autonomy.js';

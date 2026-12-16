@@ -9,6 +9,7 @@ import (
 // connected to a remote host or a separately installed client may run a
 // different version from this loomd. Names never change meaning.
 var Capabilities = []string{
+	"review.patch",          // GET /api/review/patch for a single changed file
 	"terminal.display",      // accept renderer colors and cell measurements at creation and on the IO socket
 	"agents.await-viewer",   // page-originated protected new Codex launch
 	"agents.opening-images", // POST /api/agents accepts images with or without a prompt

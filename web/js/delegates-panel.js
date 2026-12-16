@@ -19,8 +19,8 @@ function elapsed(row, now) {
 export function initDelegatesPanel(panel) {
   let scope, members, tasks, timer, filter, coverage, limit = PAGE;
   let rows = [], clocks = [];
-  const running = h('button', { type: 'button', onclick: () => choose('running') });
-  const all = h('button', { type: 'button', onclick: () => choose('all') });
+  const running = h('button', { type: 'button', onclick: () => choose('running') }, '进行中');
+  const all = h('button', { type: 'button', onclick: () => choose('all') }, '全部');
   const tabs = h('div.delegates-filters', { role: 'group', 'aria-label': '筛选子代理' }, running, all);
   const list = h('div.delegates-list', { role: 'list', 'aria-label': '当前会话的子代理和任务', tabindex: '0' });
   const more = h('button.delegates-more', { type: 'button', onclick: () => {

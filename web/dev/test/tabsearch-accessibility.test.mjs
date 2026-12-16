@@ -228,6 +228,7 @@ async function multiPaneCloseFixture() {
   };
   const scope = {
     document: page.document, bus: page.bus, panes, removeEven, sameLogicalFocusTarget,
+    pendingNewTab: null,
     app: { wsId: 'ws', terms: new Map() }, termCtx: new Map(),
     spaces: new Map([[ctx, { order: [...panes.keys()], el: { querySelector: () => emptyButton } }]]),
     paneKey: leaf => `${leaf.k}:${leaf.id}`, cur: () => ctx, T: () => layout, ctxUi: () => layout,

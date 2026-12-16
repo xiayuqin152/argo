@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"unicode/utf8"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/redact"
 )
@@ -60,7 +61,7 @@ func boundedUserNoticeJSON(ctx context.Context, name, raw string, cap int) (stri
 	if !ok {
 		return "", false, false
 	}
-	masked := redact.Text(msg)
+	masked := redact.Text(model.Clean(msg))
 	type userNoticeEnvelope struct {
 		Message string `json:"message"`
 	}
@@ -171,29 +172,34 @@ func (p *BoundedJSONText) bound(ctx context.Context, cap int) (string, bool, [][
 	if err := ctx.Err(); err != nil {
 		return "", false, nil, err
 	}
-	if p.originalBytes == 0 {
+	// JSON escaping cannot shorten the string. Leave its exact size unknown
+	// until a cap large enough to hold the unescaped bytes needs it.
+	if p.originalBytes == 0 && len(p.original)+2 <= cap {
 		n, err := jsonStringBytes(ctx, p.original)
 		if err != nil {
 			return "", false, nil, err
 		}
 		p.originalBytes = n
 	}
-	if p.originalBytes <= cap {
+	if p.originalBytes != 0 && p.originalBytes <= cap {
 		return p.original, false, p.originalSpans, nil
 	}
-	if p.maskedBytes == 0 {
+	if p.maskedBytes == 0 && p.masked == "" {
 		// Mask the whole credential before a prefix can make it unrecognizable.
 		s, spans, err := redact.TextWithSpansContext(ctx, p.original, p.originalSpans)
 		if err != nil {
 			return "", false, nil, err
 		}
-		n, err := jsonStringBytes(ctx, s)
+		p.masked, p.maskedSpans = s, spans
+	}
+	if p.maskedBytes == 0 && len(p.masked)+2 <= cap {
+		n, err := jsonStringBytes(ctx, p.masked)
 		if err != nil {
 			return "", false, nil, err
 		}
-		p.masked, p.maskedSpans, p.maskedBytes = s, spans, n
+		p.maskedBytes = n
 	}
-	if p.maskedBytes <= cap {
+	if p.maskedBytes != 0 && p.maskedBytes <= cap {
 		return p.masked, true, p.maskedSpans, nil
 	}
 	text, err := jsonStringPrefix(ctx, p.masked, cap)

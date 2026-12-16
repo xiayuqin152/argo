@@ -340,11 +340,7 @@ public enum NativeBridge {
     /// FT45-03: the 「等 Agent 都空闲时提醒我」 reminder fired; the page shows
     /// `message` once as a toast.
     public static func appUpdateIdle(_ message: String) -> String {
-        let fields: [String: Any] = ["type": "appUpdateIdle", "message": message]
-        guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else {
-            return script(#"{"type":"appUpdateIdle","message":""}"#)
-        }
-        return script(object(fields))
+        script(object(["type": "appUpdateIdle", "message": message]))
     }
 
     /// Whether this window is the key window. The page treats it like

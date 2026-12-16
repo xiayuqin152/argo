@@ -1,15 +1,6 @@
-// Review & comments, web side (docs/api.md v1.9, v1.11, v1.12). The review
-// itself (branch compare view, comments, MR) lives in the loom-bridge VS Code
-// extension; the page only provides the entries and the glue:
-//   - sidebar context menu 「审阅未提交改动」/「对比分支…」, the agent
-//     pane-head's 「改动」, the agent drawer's 「审阅改动」 and palette commands:
-//     switch to that context's VS Code, then bridge {type:"review", …} to it
-//     (queued until its visible window is online);
-//   - the 「问 Agent」 target picker the extension asks for (bridge pickAgent →
-//     pickedAgent) and writing a note into the chosen agent terminal (sendNote).
-// Message and data formats: review-format.js and web/docs/review.md.
-// MR (v1.11) is site-specific: its 「打开 MR…」 entry lives in the optional
-// site module (docs/api.md v1.16), which calls openReview(ctx, {mode:"mr", mr}).
+// Header, shortcut and checkout notices use the native single-file view.
+// The extended review commands also handle comments, agent questions and MRs.
+// Wire formats live in review-format.js and web/docs/review.md.
 import { h, icon, bus, cliLabel, store, asset, ensureStylesheet, stamp } from './util.js';
 import { api, apiFor } from './api.js';
 import { app, focusRef, stillFocused } from './state.js';
@@ -24,7 +15,7 @@ import { editorTab, prepareReview } from './vscode.js';
 import { hasCap, CAP } from './caps.js';
 import { extendSidebar } from './sidebar.js';
 import { drawerExtras, drawerSections, endedExtras, effectiveCwd, contextOfRun } from './agents.js';
-import { contextTerminals, focusTerminal, statusText, paneChips, allPanes } from './terminals.js';
+import { contextTerminals, focusTerminal, focusedPane, statusText, paneChips, allPanes } from './terminals.js';
 import { deliverableAgents, targetKey } from './manual-agents.js';
 import { sinceOf } from './agentstate.js';
 import { deliver, draftInsert } from './delivery.js'; // v1.22 #6: terminal delivery and unsent composer drafts
@@ -192,11 +183,23 @@ export function reviewTargets() {
 const reviewTargetCwd = (a) => a.run ? effectiveCwd(a) : a.cwd;
 const reviewTargetContext = (a) => a.run ? contextOfRun(a.run) : a.context || contextOf(app.ws, a.cwd);
 
-// Pane-head 「改动」 is an explicit bus event: it keeps the current session
-// context and only moves the shared right-side editor into review.
-bus.on('agent-review', ({ run } = {}) => {
-  if (typeof run === 'string' && run) reviewAgent(run, app.ui.ctx);
-});
+// The pane button and its shortcut open the same native comparison. Capture
+// the originating host and workspace before lazy-loading any view code.
+async function showChanges({ run, terminal, cwd, commit, repo } = {}) {
+  const { hostID, wsID: ws } = focusRef();
+  const ctx = app.ui.ctx;
+  if (!ctx || !ws) { toast('请先打开工作区', 'warn'); return false; }
+  const card = run && app.agents.get(run);
+  const preferred = repo || cwdRepo(cwd || (card && effectiveCwd(card)));
+  const repos = (repo ? [repo] : gitRoots(ctx)).map(repo => ({ repo, name: rootName(repo) }));
+  if (preferred && !repos.some(entry => entry.repo === preferred)) repos.unshift({ repo: preferred, name: rootName(preferred) });
+  try {
+    const { openGitChanges } = await import('./change-view.js');
+    openGitChanges({ hostID, ws, ctx, terminal, run, commit }, repos, preferred);
+    return true;
+  } catch (err) { toastError('打开文件改动失败：', err); return false; }
+}
+bus.on('agent-review', showChanges);
 bus.on('commit-review', ({ ctx, repo, base, head, dir, commit } = {}) => {
   // FT87-01: a commit of the drawer's 提交 list, refs mode against its parent,
   // in the run's checkout.
@@ -214,7 +217,7 @@ bus.on('commit-review', ({ ctx, repo, base, head, dir, commit } = {}) => {
   }
   // FT33-03: a pane-head commit notice opens that commit against its parent.
   if (typeof commit === 'string' && /^[0-9a-f]{7,40}$/.test(commit)) {
-    openReview(app.ui.ctx, { mode: 'refs', base: `${commit}^`, head: commit, repo });
+    showChanges({ repo, commit });
   }
 });
 
@@ -844,12 +847,11 @@ onBridge('sendNote', async (m, meta) => {
 const C = (id, title, runFn, extra = {}) => register(id, { title, run: runFn, category: '审阅', hidden: () => !hasCap(CAP.editor), enabled: canReview, ...extra });
 C('reviewChanges', '审阅未提交改动', () => reviewWorktree(app.ui.ctx), { icon: 'diff' });
 C('compareBranches', '对比分支…', () => compareDialog(app.ui.ctx), { icon: 'branch' });
-C('reviewAgent', '审阅 Agent 改动', () => {
+C('reviewAgent', '查看文件改动', () => {
   // Only the page keydown ⇧⌘R follows browser focus into hard reload.
   // The Mac menu and the command palette are explicit review requests.
   if (commandSource() === 'key' && runCommand('browserHardReload')) return true;
-  const a = agentOfContext(app.ui.ctx) || agentOfContext(app.ui.ctx, true); // RV-10: an ended one still has changes
-  if (!a) { toast('当前上下文还没有 Agent', 'warn'); return true; }
-  if (!a.run) { toast('手动启动的 Agent 未记录起始提交，请使用「审阅未提交改动」', 'warn'); return true; }
-  return reviewAgent(a.run, app.ui.ctx);
-}, { icon: 'agents', key: 'Mod+Shift+R', enabled: () => !!getCommand('browserHardReload')?.enabled?.() || canReview(), keywords: '改动 diff 变更 审阅 review agent' }); // EX1-07: the pane head's 「改动」 from the keyboard
+  const p = focusedPane();
+  if (p?.kind === 'terminal') return showChanges({ run: p.agent?.run, terminal: p.id, cwd: p.info.cwdNow || p.info.cwd });
+  return showChanges({ run: agentOfContext(app.ui.ctx, true)?.run });
+}, { icon: 'diff', key: 'Mod+Shift+R', hidden: () => false, enabled: () => !!getCommand('browserHardReload')?.enabled?.() || !!app.ui.ctx, keywords: '改动 diff 变更 审阅 review agent' }); // EX1-07: the pane head's 「改动」 from the keyboard

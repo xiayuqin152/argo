@@ -57,7 +57,7 @@ func markGenerated(ctx context.Context, c Compare, files []File) {
 	if len(files) == 0 {
 		return
 	}
-	attrs := generatedAttrs(ctx, c.Repo, files)
+	attrs := generatedAttrs(ctx, c, files)
 	var header []int // files left for the header rule
 	for i := range files {
 		switch attrs[files[i].Path] {
@@ -86,13 +86,14 @@ func markGenerated(ctx context.Context, c Compare, files []File) {
 
 // generatedAttrs reads linguist-generated and diff for the files in one git
 // process: 1 generated, -1 explicitly not, 0 no say.
-func generatedAttrs(ctx context.Context, repo string, files []File) map[string]int {
+func generatedAttrs(ctx context.Context, c Compare, files []File) map[string]int {
 	var in bytes.Buffer
 	for _, f := range files {
 		in.WriteString(f.Path)
 		in.WriteByte(0)
 	}
-	out, err := gitx.Run(ctx, repo, in.Bytes(), "check-attr", "-z", "--stdin", "linguist-generated", "diff")
+	args := gitx.WithoutHooks("check-attr", "-z", "--stdin", "linguist-generated", "diff")
+	out, err := gitx.RunEnv(ctx, c.Repo, c.sharedIdx.env, in.Bytes(), args...)
 	res := map[string]int{}
 	if err != nil {
 		return res

@@ -2401,6 +2401,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         pageRecovery.didLoad()
         pageStatusHosts.removeAll() // a new document has no strip
         if pageRecovery.reloadPending { load(); return }
+        syncTitlebarInset()
         attention.ready(webView)
         for call in pageCalls.ready() { perform(call) }
         flushShellNavigation()
@@ -2649,6 +2650,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         invalidateMismatchedOcclusionSnapshot()
     }
 
+    private func syncTitlebarInset() {
+        let fullScreen = window?.styleMask.contains(.fullScreen) == true
+        evaluate("document.documentElement.classList.toggle('loom-fullscreen', \(fullScreen))")
+    }
+
     func windowWillEnterFullScreen(_ notification: Notification) {
         // No title bar in full screen: give the strip back to the page.
         dragLeft.isHidden = true
@@ -2661,6 +2667,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        syncTitlebarInset()
         UserDefaults.standard.set(true, forKey: WindowPlacement.fullScreenKey(host: hostID))
         clearOcclusionSnapshot()
         if !closed && window?.occlusionState.contains(.visible) == true {
@@ -2670,6 +2677,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        syncTitlebarInset()
         dragLeft.isHidden = false
         dragMiddle.isHidden = false
         // Leaving full screen on the way to closing still counts as the user's choice.

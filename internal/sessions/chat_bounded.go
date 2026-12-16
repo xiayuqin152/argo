@@ -68,8 +68,6 @@ func boolJSONBytes(v bool) int {
 type BoundedChatItem struct {
 	providers.ChatItem
 	Cursor           string              `json:"cursor"`
-	Truncated        bool                `json:"truncated,omitempty"`
-	TruncatedFields  []string            `json:"truncatedFields,omitempty"`
 	FileRefs         []ChatFileReference `json:"fileRefs,omitempty"`
 	referenceSources *chatReferenceSources
 	key              messageKey
@@ -377,7 +375,10 @@ func boundedChatItem(raw BoundedChatItem, at chatCursor, cap int) BoundedChatIte
 	} {
 		var value string
 		var cut bool
-		if field.name == "text" && item.referenceSources != nil {
+		if field.name == "diff" && raw.Diff != "" && raw.Diff == raw.Text {
+			// A raw apply_patch call carries the same payload in both fields.
+			value, cut = item.Text, item.Text != raw.Text
+		} else if field.name == "text" && item.referenceSources != nil {
 			value, cut, item.referenceSources.spans = boundedChatStringWithSpans(*field.value, cap, item.referenceSources.spans)
 		} else if field.name == "text" && item.Type == "tool" && providers.IsUserNoticeToolName(item.Name) {
 			var handled bool
@@ -705,7 +706,7 @@ func chatFieldStart(line []byte, object int, field string) int {
 // Keep scalar fields, validated image metadata and tool ranges. Neither the
 // raw line nor the decoded tool graph survives the request.
 func (r *boundedChatRecord) compactForCache(ctx context.Context, line []byte) (bool, error) {
-	size := int(reflect.TypeFor[boundedChatCachedRecord]().Size()) + len(r.role) + len(r.shared.ID) + len(r.shared.At) + len(r.shared.Cwd) + len(r.shared.ChildID) +
+	size := int(reflect.TypeFor[boundedChatCachedRecord]().Size()) + len(r.role) + len(r.shared.ID) + len(r.shared.At) + len(r.shared.Cwd) +
 		cap(r.indices)*int(reflect.TypeFor[int]().Size()) + len(r.indices)*int(reflect.TypeFor[boundedChatBlock]().Size())
 	if size > maxRecord {
 		return false, nil
@@ -844,13 +845,18 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 	}
 	r := &boundedChatRecord{role: str(object["type"]), raw: blocks,
 		shared: providers.ChatItem{ID: id, At: str(object["timestamp"]), Cwd: str(object["cwd"])}}
-	r.shared.ChildID, r.shared.ChildStatus = providers.ClaudeChatChild(object, blocks)
 	// Reuse the provider's envelope filters without expanding shared fields.
 	probe := maps.Clone(object)
 	probe["uuid"], probe["timestamp"], probe["cwd"] = "", "", ""
 	probe["message"] = map[string]any{"content": "bounded envelope probe"}
 	if len(providers.ChatRecord("claude", probe)) == 0 {
 		return &boundedChatRecord{}, ctx.Err()
+	}
+	// Only an unsplit tool_result owns the record's dispatch or edit receipt.
+	// Reuse the decoded envelope without copying it into each projected block.
+	if len(blocks) == 1 && obj(blocks[0])["type"] == "tool_result" {
+		probe["message"] = message
+		r.record = probe
 	}
 	for i, raw := range blocks {
 		if err := ctx.Err(); err != nil {
@@ -973,7 +979,9 @@ func (r *boundedChatRecord) item(ctx context.Context, f *os.File, engine string,
 				r.textBlock["type"], r.textBlock[kind] = kind, b.text
 				block = r.textBlock
 			}
-			r.content[0] = block
+			if r.content != nil {
+				r.content[0] = block
+			}
 			if projected := boundedChatRecordItems("claude", r.record); len(projected) > 0 {
 				item = projected[0]
 			}
@@ -983,7 +991,6 @@ func (r *boundedChatRecord) item(ctx context.Context, f *os.File, engine string,
 		}
 		item.ID = fmt.Sprintf("%s:%d", r.shared.ID, native)
 		item.At = r.shared.At
-		item.ChildID, item.ChildStatus = r.shared.ChildID, r.shared.ChildStatus
 		for _, field := range r.cut {
 			if field != "cwd" || item.Type == "tool" || item.Type == "message" {
 				item.TruncatedFields = append(item.TruncatedFields, field)
@@ -1001,7 +1008,7 @@ func (r *boundedChatRecord) item(ctx context.Context, f *os.File, engine string,
 
 func boundedChatRecordItems(engine string, object map[string]any) []BoundedChatItem {
 	sources := map[int]*chatReferenceSources{}
-	items := providers.ChatRecordWithSource(engine, object, func(index int, text string) [][2]int {
+	items := providers.ChatPageRecord(engine, object, func(index int, text string) [][2]int {
 		sources[index] = chatFileReferenceSources(text)
 		return sources[index].spans
 	})

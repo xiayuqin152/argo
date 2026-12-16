@@ -98,7 +98,7 @@ async function loadChipModules() {
       allPanes: () => panesList,
       paneOf: (id) => panesList.find((p) => p.id === id) || null,
       contextTerminals: () => [],
-      focusTerminal: noop,
+      focusedPane: () => null, focusTerminal: noop,
       statusText: () => '',
       adoptTerminal: noop,
       endTerminal: async () => true,
