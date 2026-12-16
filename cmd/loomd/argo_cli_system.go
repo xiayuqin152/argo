@@ -417,13 +417,13 @@ func argoAgentContext(args []string, stdout, stderr io.Writer) error {
 	}
 	// Custom parsers keep their concise authoritative usage in this same document.
 	help := map[string]string{}
-	for _, g := range []string{"terminal", "session", "workspace", "settings", "skills", "agent-context", "doctor", "open-url", "status", "context", "ld", "version", "api", "recipe", "timeline"} {
+	for _, g := range []string{"terminal", "session", "files", "workspace", "settings", "skills", "agent-context", "doctor", "open-url", "status", "context", "ld", "version", "api", "recipe", "timeline"} {
 		if canonical != "" && canonical != g {
 			continue
 		}
 		var b strings.Builder
 		switch g {
-		case "terminal", "session":
+		case "terminal", "session", "files":
 			argoGroupHelp(g, &b)
 		case "workspace":
 			b.WriteString("argo-cli workspace current [--json]\n")
@@ -455,7 +455,8 @@ func argoAgentContext(args []string, stdout, stderr io.Writer) error {
 	}
 	for g, h := range argoNativeHelp {
 		if canonical == "" || canonical == g {
-			help[g] = strings.ReplaceAll(h, "argo ", "argo-cli ")
+			// Related commands such as "argo adb install" may be exclusive to argo.
+			help[g] = strings.ReplaceAll(h, "argo "+g+" ", "argo-cli "+g+" ")
 		}
 	}
 	if canonical != "" && len(commands) == 0 && len(help) == 0 {

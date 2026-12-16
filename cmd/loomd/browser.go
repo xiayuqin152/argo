@@ -127,8 +127,9 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
                                后面的步骤依赖前面时加 --bail：失败即停止并报告未执行的条数（有依赖的 fill → click 序列应加）
   replay <demo.json|demo:<id|名称>> [--from N] [--to N] [--var name=value]… [--dry-run]
                                按语义定位回放用户演示；变量须全部提供。dry-run 只定位；首次失败停止，报告步骤与快照 diff
-  mcp [--print-config]         以 stdio MCP server 提供同样的命令（browser_snapshot、browser_click…）；
-                               Argo 启动的 Claude/Codex 已按会话自动注册，--print-config 打印手动注册用的参数
+  mcp [--print-config]         通过 stdio 提供 browser_snapshot、browser_click 等 MCP 工具。
+                               开启自动注册后，Argo 启动 Claude/Codex 时按会话注册。
+                               启动服务时可在 mcp 前传 --workspace id 和 --grant-wait 秒。--print-config 只打印默认注册参数。
 ref 可写 @e12、e12、ref=e12，iframe 里的写 @f2e15。本地客户端未连接、用户拒绝或等待授权超时、授权已被撤销时退出码 3，绝不回退到 server 浏览器；用户接管标签时写命令失败（只读命令仍可用）。`
 
 // browserStep is one parsed command; shot/pdf is where its file goes.
@@ -400,7 +401,7 @@ func toolConnected(name string) func() {
 	}
 }
 
-const browserMCPConfig = `# Argo 启动的 Claude Code / Codex 已按会话自动注册这些工具（设置 › 浏览器 › 为 Agent 自动注册浏览器工具）。
+const browserMCPConfig = `# 开启「设置 › 浏览器 › 为 Agent 自动注册浏览器工具」后，Argo 启动 Claude Code / Codex 时会为该会话注册这些工具。
 # 其他启动方式可用下面的会话级参数；不会写入任何配置文件。
 # Claude Code：claude --mcp-config '<下一行>' …
 %s

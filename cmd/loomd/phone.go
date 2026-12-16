@@ -42,7 +42,7 @@ Usage:
                                reach a port on the phone through the private channel socket alias
   argo phone mcp [--print-config]
                                stdio MCP server (phone_devices, phone_screenshot, phone_tap…);
-                               Argo 启动的 Claude/Codex 已按会话自动注册，--print-config 打印手动注册参数
+                               开启自动注册后，Argo 启动 Claude/Codex 时按会话注册。--print-config 只打印手动注册参数。
 
   argo adb install [--zip FILE]
                                install the pinned platform-tools ` + adbtools.Version + ` (sha256 verified)
@@ -307,7 +307,7 @@ func phoneMCP(ctx context.Context, args []string) error {
 	return m.Serve(ctx, os.Stdin, os.Stdout)
 }
 
-const phoneMCPConfig = `# Argo 启动的 Claude Code / Codex 已按会话自动注册这些工具（设置 › 手机 › 为 Agent 自动注册手机工具）。
+const phoneMCPConfig = `# 开启「设置 › 手机 › 为 Agent 自动注册手机工具」后，Argo 启动 Claude Code / Codex 时会为该会话注册这些工具。
 # 其他启动方式可用下面的会话级参数；不会写入任何配置文件。
 # Claude Code：claude --mcp-config '<下一行>' …
 %s

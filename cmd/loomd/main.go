@@ -51,6 +51,7 @@ Usage:
   argo status [--json]
                        show whether argo serve and ptyd run; --json is
                        machine-readable and never prints the token
+  argo cli …          run argo-cli commands with this binary (argo cli --help)
   argo token [--revoke-sessions]
                        print the access token; --revoke-sessions ends every
                        browser session (pages open with ?t= again)
@@ -74,7 +75,7 @@ Usage:
   argo ledger …       the team run's requirement ledger (argo ledger --help)
   argo digest …       the daily review: print or send (argo digest --help)
   argo browser …      drive the browser in the Argo Mac app (argo browser --help)
-  argo ui …           drive the Argo window: open/diff/changed/notify/terminal new/status (argo ui --help)
+  argo ui …           open/preview/diff/changed/notify/terminal new/url/status/mcp (argo ui --help)
   argo index def <name> | symbols <query>
                        where a symbol is defined, from Argo's code index (argo index --help)
   argo agent fork [--prompt TEXT] [--cli NAME] [--readonly] [--placement right|down|tab]
@@ -85,7 +86,8 @@ Usage:
   argo device bridge list|enable|disable adb|hdc|usbmux
   argo phone …        the phone on the Mac through adb (argo phone --help)
   argo channel …      port channels to and from the Mac (argo channel --help)
-  argo adb install    install the pinned platform-tools
+  argo adb install [--zip FILE]
+                       install the pinned platform-tools
   argo hook           agent hook entry (reads the hook JSON on stdin)
   argo statusline     session statusLine entry: records usage for the run in
                        LOOM_RUN_ID and prints one status line (stdin JSON)
@@ -102,9 +104,9 @@ Usage:
                        Use --check to check availability. Supervised updates keep terminals running.
   argo rg install [--tarball PATH] [--progress] | argo rg status
                        install the pinned ripgrep to ~/.local/bin/rg
-  argo uninstall [--dry-run]
-                       stop argo and delete Argo's own directories after
-                       listing them and asking for "yes" (argo uninstall --help)
+  argo uninstall [--dry-run] [--delete-worktrees]
+                       --dry-run only lists the plan. Otherwise, confirm with "yes".
+                       Deleting worktrees requires a second confirmation (argo uninstall --help)
   argo install [--link PATH] [--confirm-terminals CODE] [--json]
                        Install this binary in the version store and switch the
                        selected link (default ~/.local/bin/argo). A default install

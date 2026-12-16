@@ -47,8 +47,11 @@ Usage:
                                         same_url | current_page | tab_limit); a new tab belongs to the
                                         calling Agent (it can close it)
   argo ui status                       whether an Argo window is connected, plus the caller-workspace's reported current theme
-  argo ui mcp [--print-config]         serve open / diff / preview as MCP tools (ui_open, ui_diff,
-                                        ui_preview) over stdio; Argo registers it for its Agents
+  argo ui mcp                          serve ui_open, ui_diff and ui_preview over stdio
+                                        All require path. ui_open accepts optional line and column
+                                        (both 1-based). A column requires a line.
+  argo ui mcp --print-config           print session arguments for Claude Code and Codex
+                                        Argo registers the tools at launch when enabled.
 
 All commands except mcp take --json. Exit status: 0 ok, 1 failed, 2 usage, 3 Argo not connected.
 `
@@ -371,7 +374,7 @@ func uiMCP(args []string, stdout io.Writer) error {
 	return m.Serve(ctx, os.Stdin, stdout)
 }
 
-const uiMCPConfig = `# Argo 启动的 Claude Code / Codex 已按会话自动注册这些工具（设置 › Agent › 为 Agent 自动注册界面工具）。
+const uiMCPConfig = `# 开启「设置 › Agent › 为 Agent 自动注册界面工具」后，Argo 启动 Claude Code / Codex 时会为该会话注册这些工具。
 # 其他启动方式可用下面的会话级参数；不会写入任何配置文件。
 # Claude Code：claude --mcp-config '<下一行>' …
 %s
