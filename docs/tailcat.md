@@ -97,8 +97,8 @@ No build or test command here deploys, pushes or changes an existing service.
 
 ## Validation
 
-`make check`; `node --test web/dev/test/*.test.mjs`;
-`node --test vscode-ext/loom-bridge/test/*.test.js`; `swift test --package-path mac`.
+Run `make check`, `node --test web/dev/test/*.test.mjs` and
+`swift test --package-path mac`.
 Use private HOME/XDG/GOCACHE and clear LOOM_* / Agent configuration variables.
 For actual Tailcat + private DERP/STUN + real TLS gateway tests, run
 `scripts/test-tailcat.sh` on Linux with Go 1.27.1 available as `TAILCAT_GO`.

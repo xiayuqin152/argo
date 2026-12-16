@@ -60,7 +60,7 @@ sh argo-install.sh
 sh argo-install.sh --binary ./argo-linux-amd64
 ```
 
-Linux 服务启动后会在后台下载缺少的 rg 和内置 VS Code。离线环境可加 `--rg-tarball PATH` 和 `--vscode-tarball PATH`。
+如果主机上缺少 ripgrep（`rg`），Linux 服务启动后会在后台下载安装，不影响配对。离线时可在上面的命令后加 `--rg-tarball PATH`，指定与主机架构匹配的官方 musl 压缩包。固定版本和 SHA-256 见 [rgdist](internal/rgdist/rgdist.go)。
 
 自启动优先使用已开启 lingering 的 systemd 用户服务，其次使用 crontab。两者都不可用时，安装会在配对前停下。如果安装链接已经建立，修复问题后执行 `~/.local/bin/argo setup`，重新传入原来的代理、连接方式、主机地址和离线依赖参数，省略 `--binary` 及其路径。
 
@@ -119,15 +119,13 @@ argo-cli settings get limits
 argo-cli skills get argo-cli references/browser.md
 ```
 
-也可用 `argo cli …` 调用相同命令。CLI 与界面共用配置存储、校验和后台任务权限；浏览器使用 Argo 已连接的 Mac，Agent 操作默认显示在其终端右侧。文件树、文件搜索与 `ui open` 在 Argo 标签中打开文件，VS Code 保留为显式编辑入口。
+也可用 `argo cli …` 调用相同命令。CLI 与界面共用配置存储、校验和后台任务权限；浏览器使用 Argo 已连接的 Mac，Agent 操作默认显示在其终端右侧。文件树、文件搜索与 `ui open` 在 Argo 标签中打开文件。
 
 ## 代码导航的范围
 
-内嵌编辑器里的跳转定义、符号搜索和文件大纲来自 Argo 自己的名字索引（开发机上不装 gopls、clangd，也不装需要它们的第三方 VS Code 扩展）。所以：
+Argo 自带工作区代码索引。用 `argo index def <name>` 按名称查找定义，用 `argo index symbols <query>` 模糊搜索符号。
 
-- 跳转定义按名字找，候选按同文件 > 同目录 > 同仓库 > 其他仓库排序，重名时可能要在候选里选；
-- 没有「查找引用」「调用层级」「类型层级」和重命名重构，C++ 的虚函数、模板实例化也不能精确跳转；需要这些时用本地 IDE；
-- 被 gitignore 的生成代码（kitex_gen 等）默认不进索引，可在 `~/.config/loom/config.json` 里用 `"index": {"include": ["kitex_gen"]}` 加进来（见 docs/api.md 的符号索引一节）。
+被 Git 忽略的生成代码默认不进索引。要包含 `kitex_gen` 目录，可在 `~/.config/loom/config.json` 里设置 `"index": {"include": ["kitex_gen"]}`（见 docs/api.md 的符号索引一节）。
 
 ## 旧版看护进程
 
@@ -145,7 +143,7 @@ argo serve --daemon                  # 新版启动看护进程和 serve，写�
 ## 磁盘满
 
 - Linux 更新会在版本目录中暂存下载文件。若空间不足，请先清理无关文件，保留当前运行版本和回退所需的版本。
-- 内置 VS Code、rg 后台安装时磁盘满，编辑器页显示「开发机磁盘空间不足：<目录> 所在分区只剩 N MB」，清理后点「重试」。
+- 若 `rg` 后台安装因磁盘空间不足而失败，清理空间后运行 `argo rg install` 重试，再用 `argo rg status` 核对安装路径。离线重试用 `argo rg install --tarball PATH`。
 
 ## 卸载开发机上的 Argo
 
@@ -159,7 +157,7 @@ argo uninstall --delete-worktrees   # 连 Argo 目录里的 git 工作树一起�
 
 **这些目录里的 git 工作树默认保留。** 没有配置 `tasks.worktreeRoot` 时，`argo task --worktree` 和同题比较的工作树建在 `~/.local/share/loom/worktrees/` 里。卸载清单会逐个列出这些工作树（以及这些目录里的独立仓库）：分支、未提交的改动数、被 .gitignore 忽略的文件（如 .env、构建产物）、不在任何远程上的提交数、分离 HEAD 上不在任何分支的提交数，会丢东西的标红。默认只删 Argo 自己的数据，工作树原样留下，主仓库的 `git worktree list` 也不变；不再需要时自己 `git worktree remove`。确实要一起删时加 `--delete-worktrees`，确认 yes 之后还要再输入 `delete-worktrees`；删除前会再扫一遍，和你确认时的清单不一致就停下、什么都不删。数据目录本身是符号链接时只删链接。
 
-会先停止 serve、看护进程和 ptyd（终端和其中的 Agent 随之结束）；任一步失败就不删文件，修好后重新执行即可。还有别的进程在运行这些目录里的程序（例如内置 VS Code）时，在停止任何进程之前就拒绝并列出它们。要在 Argo 之外的 SSH 终端里执行（在 Argo 的终端或内置 VS Code 的终端里执行会被拒绝，因为卸载会结束这个终端）。卸载后在 Mac 的「管理开发机…」里删除这台开发机。
+请在 Argo 之外的 SSH 终端里执行卸载。Argo 会拒绝从它托管的终端或由其目录下的程序启动的终端卸载。若有其他进程在运行这些目录里的程序，卸载命令会先列出它们并退出。检查通过后，命令会停止 serve、看护进程和 ptyd，终端及其中的 Agent 随之结束。停止失败时不会删除文件，修好后可重试。卸载后可在 Mac 上移除这台主机的配对。
 
 ## 本地构建
 
@@ -173,7 +171,7 @@ LOOM_ARCH=amd64 mac/build.sh     # Linux 上交叉构建 amd64
 
 产物为 `dist/Argo-macos-<arch>.zip`，Mac 原生构建另有 DMG。Linux 默认使用 Swift 6.2.4 和 macOS SDK 26.2。应用版本按该架构已发布版本的末位自动加一，例如 `1.0.1 → 1.0.2 → 1.0.3`；尚未发布时从 `1.0.1` 开始，切换主版本时可用 `LOOM_VERSION=1.1.0` 明确指定。失败的构建不会推进已发布版本。
 
-内部 build 号取仓库提交数与已发布 build 的下一号中的较大值，同一提交重新编译也能识别为新版本；可用 `LOOM_BUILD=<正整数>` 指定。该值同时写进 Mac 包的 `CFBundleVersion`、包内 Argo 和 manifest，应用版本同时写进 `CFBundleShortVersionString` 及本地、远程 Argo。固定签名证书、bundle id 与原地安装路径保持连续。
+内部 build 号取仓库提交数与已发布 build 的下一号中的较大值，同一提交重新编译也能识别为新版本；可用 `LOOM_BUILD=<正整数>` 指定。该值同时写进 Mac 包的 `CFBundleVersion`、包内 Argo 和 manifest，应用版本同时写进 `CFBundleShortVersionString` 及本地 Argo。固定签名证书、bundle id 与原地安装路径保持连续。
 
 成功的本地签名构建会自动归档到 `argo app dir` 输出的专用目录（默认 `~/.local/state/loom/app-updates/`）。每个版本保存带架构、build 和摘要的 ZIP 与 JSON；`Argo-macos-arm64.json` 指向最新 Apple Silicon 包，旧版本保留。Mac 点击「检查更新」后下载、校验并原地安装，不会自动强制安装。`LOOM_UPDATE_NOTES_FILE=<文件>` 提供本次更新说明；只编译而不发布时用 `LOOM_PUBLISH_UPDATE=0`。临时签名包 `LOOM_SIGNING=adhoc` 不自动发布。
 
