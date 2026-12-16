@@ -130,10 +130,20 @@ func autoWaiting(t TaskMeta) bool {
 // followAutoContinue reads id and, while it ended and was continued
 // automatically, the continuation instead.
 func followAutoContinue(id string) (TaskMeta, error) {
+	return followAutoContinueWith(id, nil)
+}
+
+func followAutoContinueWith(id string, lookup *AutoStateLookup) (TaskMeta, error) {
 	t, err := ReadTask(id)
 	for seen := 0; err == nil && t.Ended() && seen <= maxAutoContinue; seen++ {
+		// An explicit index can postdate the shared scan. Read it directly
+		// so a malformed ID or a read error is never treated as a miss.
+		fallback := lookup
+		if t.AutoNext != "" {
+			fallback = nil
+		}
 		var next TaskMeta
-		if next, err = automaticSuccessor(t); err != nil || next.ID == "" {
+		if next, err = findAutomaticSuccessor(t, fallback); err != nil || next.ID == "" {
 			break
 		}
 		t = next
@@ -149,7 +159,10 @@ func continuationIdentity(orig, next TaskMeta) bool {
 }
 
 func isAutomaticSuccessor(orig, next TaskMeta) bool {
+	// Legacy rounds may both lack a task ID. A new continuation of a
+	// legacy root inherits the root's execution ID as its family.
 	return orig.SessionID != "" && next.Prev == orig.ID && next.AutoReason != "" && next.Resume &&
+		(next.TaskID == FamilyID(orig) || orig.TaskID == "" && next.TaskID == "") &&
 		continuationIdentity(orig, next) && next.Team == orig.Team && SameSessionDir(next.Workdir, orig.Workdir)
 }
 

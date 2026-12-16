@@ -1504,7 +1504,7 @@ func TestWaitReturnsAfterTheRunnerIsDone(t *testing.T) {
 	// ended, and the wait holds for it too.
 	done := time.Now()
 	writeTaskFixture(t, TaskMeta{ID: "chain-1", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull, Workdir: dir, Status: TaskDone, Created: done, Finished: &done, AutoNext: "chain-2", AutoContinue: 1, SessionID: "chain-native", NativeHome: filepath.Join(dir, ".claude")}, "p")
-	writeTaskFixture(t, TaskMeta{ID: "chain-2", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull, Workdir: dir, Status: TaskCancelled, Created: done, Finished: &done, Prev: "chain-1", AutoReason: autoUnreported, Resume: true, SessionID: "chain-native", NativeHome: filepath.Join(dir, ".claude")}, "p")
+	writeTaskFixture(t, TaskMeta{ID: "chain-2", TaskID: "chain-1", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull, Workdir: dir, Status: TaskCancelled, Created: done, Finished: &done, Prev: "chain-1", AutoReason: autoUnreported, Resume: true, SessionID: "chain-native", NativeHome: filepath.Join(dir, ".claude")}, "p")
 	first, err := taskRunnerLock("chain-1")
 	if err != nil {
 		t.Fatal(err)

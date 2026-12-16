@@ -2968,10 +2968,6 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
-	read, isReady := readForWait, TaskReady
-	if frozen {
-		read, isReady = readExecutionForWait, TaskExecutionReady
-	}
 	var drained time.Time
 	var rereadOnly bool
 	tasks := make([]TaskMeta, len(ids))
@@ -2983,6 +2979,13 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 		refresh := !frozen && !final && !rereadOnly
 		rereadOnly = false
 		scan := taskWaitContext{Context: ctx, nextPoll: now.Add(taskWaitPoll)}
+		// Share one strict fallback scan for unpublished AutoNext links.
+		// Discard it on the next poll or when reconciliation needs a reread.
+		var auto AutoStateLookup
+		read, isReady := auto.readForWait, TaskReady
+		if frozen {
+			read, isReady = readExecutionForWait, TaskExecutionReady
+		}
 		pending, queued, wake := false, false, false
 		for i, id := range ids {
 			t, busy, err := read(id, processOnly)
@@ -2992,6 +2995,7 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 				// A writer may have handed off the execution or still be
 				// settling it. Reapply both checks after a lock wait.
 				if waitInterrupted(scan, err) || err == nil && t.Ended() {
+					auto = AutoStateLookup{}
 					t, busy, err = read(id, processOnly)
 				}
 			}
@@ -3057,8 +3061,8 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 // check or the continuation, and it still drains the queue. Once the runner
 // let go, the record is read again so it includes everything it wrote. A
 // process-only waiter does not wait for a running check.
-func readForWait(id string, processOnly bool) (TaskMeta, bool, error) {
-	t, err := followAutoContinue(id)
+func (lookup *AutoStateLookup) readForWait(id string, processOnly bool) (TaskMeta, bool, error) {
+	t, err := followAutoContinueWith(id, lookup)
 	for err == nil && t.Ended() {
 		if runnerSettling(t, processOnly) || t.ID != id && chainRunnerBusy(id, t.ID) {
 			return t, true, nil
