@@ -24,7 +24,7 @@ func TestChatReadingPhase(t *testing.T) {
 		if tc.role == "user" {
 			block["content"] = []any{map[string]any{"type": "input_text", "text": "test"}}
 		}
-		items := chatRecord("codex", map[string]any{"type": "response_item", "payload": block}, nil)
+		items := ChatRecord("codex", map[string]any{"type": "response_item", "payload": block})
 		if len(items) != 1 || items[0].Phase != tc.want {
 			t.Fatalf("%s/%s: got %+v, want phase %q", tc.role, tc.phase, items, tc.want)
 		}
@@ -75,6 +75,87 @@ func TestChatNativeBlocks(t *testing.T) {
 	}
 }
 
+func TestChatClaudeEditRequestAndReceipt(t *testing.T) {
+	// The call is a preview. Keep its original arguments, even when a result
+	// later reports different changes or the old client supplies no patch.
+	in := object{"file_path": "x.go", "edits": []any{
+		object{"old_string": "one", "new_string": "requested", "replace_all": true},
+		object{"old_string": "two", "new_string": "\n"},
+	}}
+	wantText, _ := json.MarshalIndent(in, "", "  ")
+	call := claudeTool("edit", "MultiEdit", in, 1)
+	for range 2 {
+		items := ChatRecord("claude", call)
+		if len(items) != 1 || items[0].Text != string(wantText) || items[0].Completed ||
+			!strings.Contains(items[0].Diff, "-one\n+requested\n") || !strings.Contains(items[0].Diff, "-two\n+\n") {
+			t.Fatalf("changed tool input or preview: %+v", items)
+		}
+	}
+	result := object{"filePath": "/x.go", "originalFile": "private", "content": "private", "structuredPatch": []any{
+		object{"oldStart": 2, "oldLines": 4, "newStart": 2, "newLines": 5, "lines": []any{" ctx", "", "-", "+actual", "+", " "}},
+		object{"oldStart": 20, "oldLines": 1, "newStart": 21, "newLines": 1, "lines": []any{"-old", "+new", `\ No newline at end of file`}},
+	}}
+	receipt := claudeResult("edit", false, result, 2)
+	const want = "--- a/x.go\n+++ b/x.go\n@@ -2,4 +2,5 @@\n ctx\n \n-\n+actual\n+\n \n@@ -20,1 +21,1 @@\n-old\n+new\n\\ No newline at end of file\n"
+	got := ChatRecord("claude", receipt)
+	if len(got) != 1 || got[0].Type != "result" || got[0].Call != "edit" || got[0].Text != "Tool result" ||
+		got[0].Failed || got[0].Diff != want || strings.Contains(js(got), "private") {
+		t.Fatalf("unexpected edit receipt: %+v", got)
+	}
+	for _, blockError := range []bool{true, false} {
+		result["success"] = blockError // conflicting flags: either failure wins
+		items := ChatRecord("claude", claudeResult("edit", blockError, result, 2))
+		if len(items) != 1 || !items[0].Failed || items[0].Diff != "" || items[0].Text != "Tool result" {
+			t.Fatalf("failed edit: %+v", items)
+		}
+	}
+}
+
+func TestChatClaudePatchOwnership(t *testing.T) {
+	record := transcriptRecordFixture(t)
+	if got := ChatRecord("claude", record); len(got) != 1 || got[0].Diff != "--- a/repo/docs/api.md\n+++ b/repo/docs/api.md\n@@ -1,1 +1,1 @@\n-old\n+new\n" {
+		t.Fatalf("stream result: %+v", got)
+	}
+	hunk := object{"oldStart": 0, "oldLines": 0, "newStart": 1, "newLines": 1, "lines": []any{"+created"}}
+	result := object{"filePath": "x.go", "type": "create", "structuredPatch": []any{hunk}}
+	got := ChatRecord("claude", claudeResult("c", false, result, 1))
+	if len(got) != 1 || got[0].Diff != "--- /dev/null\n+++ b/x.go\n@@ -0,0 +1,1 @@\n+created\n" {
+		t.Fatalf("create: %+v", got)
+	}
+	ambiguous := claudeResult("c", false, result, 1)
+	msg := obj(ambiguous["message"])
+	msg["content"] = append(arr(msg["content"]), object{"type": "tool_result", "tool_use_id": "d"})
+	child := claudeResult("c", false, result, 1)
+	child["parent_tool_use_id"] = "other"
+	for _, rec := range []object{
+		ambiguous, child, claudeResult(" ", false, result, 1), claudeResult("c", false, nil, 1),
+		claudeResult("c", false, object{"filePath": "x.go", "tool_use_id": "other", "structuredPatch": []any{hunk}}, 1),
+		claudeResult("c", false, object{"filePath": "x.go", "structuredPatch": []any{hunk, nil}}, 1),
+		claudeResult("c", false, object{"filePath": "x.go\n+++ bad", "structuredPatch": []any{hunk}}, 1),
+		claudeResult("c", false, object{"filePath": "x.go", "structuredPatch": []any{
+			object{"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": []any{"-missing replacement"}},
+		}}, 1),
+	} {
+		items := ChatRecord("claude", rec)
+		if len(items) == 0 || strings.Contains(js(items), `"diff":`) {
+			t.Fatalf("unexpected patch: %+v", items)
+		}
+	}
+}
+
+func TestChatClaudePatchLimit(t *testing.T) {
+	rec := transcriptRecordFixture(t)
+	hunk := obj(arr(obj(rec["tool_use_result"])["structuredPatch"])[0])
+	const prefix = "--- a/repo/docs/api.md\n+++ b/repo/docs/api.md\n@@ -1,1 +1,1 @@\n-old\n+"
+	line := "+\x1b[31m" + strings.Repeat("界", 65536-len(prefix)-10) + " sk-abcdefghijkLMNOPQRST0123456789 " + strings.Repeat("z", 100)
+	hunk["lines"] = []any{"-old", line}
+	items := ChatRecordWithSource("claude", rec, nil)
+	if len(items) != 1 || !strings.HasPrefix(items[0].Diff, prefix+"界") || strings.Contains(items[0].Diff, "sk-") ||
+		utf8.RuneCountInString(items[0].Diff) != 65536 || !strings.HasSuffix(items[0].Diff, "…") {
+		t.Fatal("applied patch was not cleaned, masked and clipped at the legacy limit")
+	}
+}
+
 func TestChatToolOutcomeShapes(t *testing.T) {
 	for _, raw := range []string{
 		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":""}]}}`,
@@ -117,6 +198,8 @@ func TestChatToolNativeObjectOutcomes(t *testing.T) {
 		{raw: `{"isError":false,"content":[{"type":"text","text":"opened"},{"type":"image","data":"private-image-bytes"},{"type":"text","text":"Exit code: 2"}]}`, output: "opened\nExit code: 2"},
 		{raw: `{"isError":false,"content":[]}`},
 		{raw: `{"isError":true,"content":[]}`, failed: true},
+		{raw: `{"success":false,"output":"refused"}`, output: "refused", failed: true},
+		{raw: `{"status":"unknown","output":"legacy"}`, output: "legacy"},
 		{raw: `{"error":"cell not found"}`, output: "cell not found", failed: true},
 		{raw: `{"error":{"code":-32602,"message":"cell not found"}}`, output: "cell not found", failed: true},
 		{raw: `{"output":"FAIL","metadata":{"exit_code":2}}`, output: "FAIL", failed: true, exit: 2, hasExit: true},
@@ -250,7 +333,7 @@ func TestChatCommandExecutionCompletedWire(t *testing.T) {
 }
 
 func TestChatFileChangeCompletedWire(t *testing.T) {
-	for _, status := range []string{"", "completed", "declined", "failed"} {
+	for _, status := range []string{"", "completed", "declined", "failed", "rejected", "in_progress"} {
 		name := status
 		if name == "" {
 			name = "missing status"
@@ -266,8 +349,9 @@ func TestChatFileChangeCompletedWire(t *testing.T) {
 			items := ChatRecord("codex", map[string]any{"type": "event_msg", "payload": map[string]any{
 				"type": "item_completed", "item": item,
 			}})
-			wantFailed := status == "failed"
-			if len(items) != 1 || !items[0].Completed || items[0].Failed != wantFailed {
+			wantFailed := status == "failed" || status == "declined" || status == "rejected"
+			wantCompleted := status != "in_progress"
+			if len(items) != 1 || items[0].Completed != wantCompleted || items[0].Failed != wantFailed {
 				t.Fatalf("completed FileChange = %+v", items)
 			}
 			if !strings.Contains(items[0].Text, "unified_diff") || !strings.Contains(items[0].Diff, "+new") {
@@ -281,8 +365,8 @@ func TestChatFileChangeCompletedWire(t *testing.T) {
 			if err := json.Unmarshal(raw, &out); err != nil {
 				t.Fatal(err)
 			}
-			if out["completed"] != true {
-				t.Fatalf("completed missing from FileChange wire: %v", out)
+			if done, ok := out["completed"]; ok != wantCompleted || ok && done != true {
+				t.Fatalf("incorrect FileChange completion: %v", out)
 			}
 			if failed, ok := out["failed"]; ok != wantFailed || ok && failed != true {
 				t.Fatalf("failed wire value = %v, present=%v", failed, ok)
@@ -291,6 +375,50 @@ func TestChatFileChangeCompletedWire(t *testing.T) {
 				t.Fatalf("FileChange output was fabricated: %v", out)
 			}
 		})
+	}
+}
+
+func TestChatCodexPatchRecords(t *testing.T) {
+	const patch = "*** Begin Patch\n*** Add File: a\n+line\n*** End Patch"
+	args := js(object{"patch": patch, "extra": "kept"})
+	for _, tc := range []struct {
+		name, status, want string
+		failed             bool
+	}{
+		{"apply_patch", "completed", patch, false}, {"functions.apply_patch", "declined", patch, true},
+		{"other.apply_patch", "", "", false}, {"not_apply_patch", "", "", false},
+	} {
+		items := ChatRecord("codex", native("response_item", object{
+			"type": "function_call", "name": tc.name, "arguments": args, "status": tc.status, "call_id": "p",
+		}, 1))
+		if len(items) != 1 || items[0].Text != args || items[0].Diff != tc.want || items[0].Failed != tc.failed || items[0].Completed != tc.failed {
+			t.Errorf("%s: %+v", tc.name, items)
+		}
+	}
+	for _, tc := range []struct {
+		output any
+		failed bool
+	}{
+		{"Script completed\nOutput:\npatch rejected by user", false},
+		{"Script failed\nOutput:\n", true},
+		{"patch rejected by user", true}, {"apply_patch verification failed: no match", true},
+		{object{"status": "declined", "output": ""}, true}, {object{"success": false, "output": ""}, true},
+	} {
+		var items []ChatItem
+		for _, rec := range []object{
+			native("response_item", object{"type": "custom_tool_call", "call_id": "p", "name": "apply_patch", "input": patch}, 1),
+			native("event_msg", object{"type": "patch_apply_end", "call_id": "p", "success": !tc.failed}, 2),
+			native("response_item", object{"type": "custom_tool_call_output", "call_id": "p", "output": tc.output}, 3),
+		} {
+			items = append(items, ChatRecord("codex", rec)...)
+		}
+		if len(items) != 2 || items[0].Diff != patch || items[0].Completed || items[0].Call != items[1].Call ||
+			items[1].Type != "result" || items[1].Failed != tc.failed || items[1].Diff != "" {
+			t.Errorf("%v: %+v", tc.output, items)
+		}
+	}
+	if items := ChatRecord("codex", decodeObj(t, rawScriptOutput(1, "p", "Script running with cell ID 7"))); len(items) != 0 {
+		t.Fatalf("running script closed the patch call: %+v", items)
 	}
 }
 
@@ -405,6 +533,7 @@ func TestChatRecordWanted(t *testing.T) {
 		{"codex turn_context", "codex", `{"type":"turn_context","payload":{"model":"gpt-5"}}`, false},
 		{"codex response_item agent_message", "codex", `{"type":"response_item","payload":{"type":"agent_message","role":"assistant"}}`, false},
 		{"codex event_msg token_count", "codex", `{"type":"event_msg","payload":{"type":"token_count","info":{}}}`, false},
+		{"codex patch mirror", "codex", `{"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"p"}}`, false},
 		{"codex event_msg task_started", "codex", `{"type":"event_msg","payload":{"type":"task_started"}}`, false},
 		{"codex event_msg task_complete", "codex", `{"type":"event_msg","payload":{"type":"task_complete"}}`, false},
 		{"codex event_msg turn_aborted", "codex", `{"type":"event_msg","payload":{"type":"turn_aborted"}}`, false},

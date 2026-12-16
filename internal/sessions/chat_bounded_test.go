@@ -117,6 +117,37 @@ func TestClaudeChildReceiptRequiresOneResult(t *testing.T) {
 	}
 }
 
+func TestBoundedChatClaudeEditReceipts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "edits.jsonl")
+	call := func(id string) any {
+		return claudeBlocks("assistant", id, map[string]any{"type": "tool_use", "id": id, "name": "Write",
+			"input": map[string]any{"file_path": "x", "content": "proposed\n"}})
+	}
+	block := func(id string) any {
+		return map[string]any{"type": "tool_result", "tool_use_id": id, "content": "done"}
+	}
+	applied := claudeBlocks("user", "applied", block("new"))
+	applied["tool_use_result"] = map[string]any{"filePath": "x", "type": "update", "structuredPatch": []any{
+		map[string]any{"oldStart": 9, "oldLines": 1, "newStart": 9, "newLines": 1, "lines": []any{"-before", "+after"}},
+	}}
+	ambiguous := claudeBlocks("user", "mixed", block("a"), block("b"))
+	ambiguous["toolUseResult"] = applied["tool_use_result"]
+	writeFile(t, path, claudeJSONL(t, call("old"), claudeBlocks("user", "legacy", block("old")), call("new"), applied, ambiguous))
+	const want = "--- a/x\n+++ b/x\n@@ -9,1 +9,1 @@\n-before\n+after\n"
+	legacy, err := ReadChatPageAfter(t.Context(), "claude", path, 0)
+	if err != nil || len(legacy.Records) != 5 || len(legacy.Records[3].Chat) != 1 || legacy.Records[3].Chat[0].Diff != want {
+		t.Fatalf("legacy record projection: %+v, %v", legacy.Records, err)
+	}
+	for _, forward := range []bool{false, true} {
+		items, pages := walkBounded(t, "claude", path, forward)
+		if pages != 1 || len(items) != 6 || !strings.Contains(items[0].Text, "proposed") || !strings.Contains(items[0].Diff, "+proposed") ||
+			items[1].Diff != "" || items[2].Text != items[0].Text || items[3].Call != "new" || items[3].Diff != want ||
+			items[4].Diff != "" || items[5].Diff != "" {
+			t.Fatalf("forward=%v: %+v", forward, items)
+		}
+	}
+}
+
 func TestBoundedChatLargeUserHistoryAndTail(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "native.jsonl")
 	f, err := os.Create(path)
@@ -219,6 +250,33 @@ func TestBoundedChatOversizedRecordAndToolMetadata(t *testing.T) {
 	items, _ := walkBounded(t, "codex", path, true)
 	if len(items) != 3 || !slices.Contains(items[0].TruncatedFields, "text") || !slices.Contains(items[0].TruncatedFields, "diff") || !slices.Contains(items[1].TruncatedFields, "output") || !items[1].Failed || items[1].Exit == nil || *items[1].Exit != 17 || items[2].Text != "next block" {
 		t.Fatalf("tool semantics/continuation lost: count=%d", len(items))
+	}
+}
+
+func TestBoundedChatToolFieldTruncation(t *testing.T) {
+	// The reader masks a long hex run before clipping. The preview then
+	// fits the byte cap, but the affected fields must still be reported.
+	long := strings.Repeat("a", 65537)
+	path := filepath.Join(t.TempDir(), "fields.jsonl")
+	writeFile(t, path, claudeJSONL(t,
+		map[string]any{"type": "response_item", "payload": map[string]any{"type": "custom_tool_call", "name": "apply_patch", "input": "+ " + long + "\n"}},
+		map[string]any{"type": "response_item", "payload": map[string]any{"type": "function_call_output", "output": map[string]any{"output": long, "exit_code": 3}}},
+	))
+	items := boundedPage(t, "codex", path, "", "before").Items
+	if len(items) != 2 || items[0].Text != "+ ***\n" || items[0].Diff != items[0].Text || !items[0].Truncated ||
+		!slices.Equal(items[0].TruncatedFields, []string{"text", "diff"}) || !items[1].Failed || items[1].Output != "***" ||
+		!slices.Equal(items[1].TruncatedFields, []string{"output"}) {
+		t.Fatal("lost field truncation or tool failure")
+	}
+	result := claudeBlocks("user", "edit", map[string]any{"type": "tool_result", "tool_use_id": "c", "content": "ok"})
+	result["toolUseResult"] = map[string]any{"filePath": "x", "structuredPatch": []any{
+		map[string]any{"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": []any{"-old", "+ " + long}},
+	}}
+	writeFile(t, path, claudeJSONL(t, result))
+	items = boundedPage(t, "claude", path, "", "before").Items
+	if len(items) != 1 || items[0].Text != "ok" || !strings.HasSuffix(items[0].Diff, "+ ***\n") ||
+		!items[0].Truncated || !slices.Equal(items[0].TruncatedFields, []string{"diff"}) {
+		t.Fatal("expected only the applied diff to be shortened")
 	}
 }
 

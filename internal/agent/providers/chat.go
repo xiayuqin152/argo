@@ -216,35 +216,24 @@ func clipUserNoticeJSON(name, raw string, limit int) (string, bool) {
 	}
 }
 
-// ClaudeChatChild reads the record-level dispatch receipt. Never assign it
-// across multiple blocks. The paged reader calls this before splitting them.
-func ClaudeChatChild(record map[string]any, blocks []any) (string, model.Status) {
-	if len(blocks) != 1 || record["type"] != "user" || record["toolUseResult"] == nil {
-		return "", ""
-	}
-	block := obj(blocks[0])
-	if block["type"] != "tool_result" || str(block["tool_use_id"]) == "" {
-		return "", ""
-	}
-	result := obj(record["toolUseResult"])
-	id := firstNonEmpty(str(result["agentId"]), str(result["agent_id"]))
-	if id == "" || len(id) > 256 {
-		return "", ""
-	}
-	return id, claudeSubagentResultStatus(str(result["status"]), block["is_error"] == true)
-}
-
 // ChatRecord keeps the full Markdown up to the explicit display limit. It
 // shares native envelope filtering and text cleaning with the live collector.
 func ChatRecord(engine string, record map[string]any) []ChatItem {
-	return chatRecord(engine, record, nil)
+	return ChatRecordWithSource(engine, record, nil)
 }
 
 // ChatRecordWithSource admits source spans before message cleaning/clipping.
 // The index addresses the returned item. Returned spans are updated in place
 // to output coordinates; a changed span becomes {-1, -1}.
 func ChatRecordWithSource(engine string, record map[string]any, source func(index int, text string) [][2]int) []ChatItem {
-	return chatRecord(engine, record, source)
+	return chatRecord(engine, record, source, false)
+}
+
+// ChatPageRecord defers clipping tool fields to the bounded reader. Its JSON
+// byte cap is stricter than the rune cap and must see the complete field to
+// mask it once and report truncation even when masking makes it fit.
+func ChatPageRecord(engine string, record map[string]any, source func(index int, text string) [][2]int) []ChatItem {
+	return chatRecord(engine, record, source, true)
 }
 
 // ChatRecordCWD returns the record's recorded absolute working directory (or
@@ -614,7 +603,17 @@ func IsCodexImageFramingBlock(i, n int, blockType func(int) string, blockText fu
 	return false
 }
 
-func chatRecord(engine string, record map[string]any, source func(int, string) [][2]int) []ChatItem {
+const chatFieldRunes = 65536
+
+func chatToolField(s string, paged bool) string {
+	s = model.Clean(s)
+	if paged {
+		return s
+	}
+	return model.ClipMasked(s, chatFieldRunes)
+}
+
+func chatRecord(engine string, record map[string]any, source func(int, string) [][2]int, paged bool) []ChatItem {
 	o := obj(record)
 	recordCwd := chatCWD(o)
 	recordAt := firstNonEmpty(str(o["timestamp"]), str(nested(o, "attachment", "timestamp")))
@@ -623,11 +622,14 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		if text == "" && diff == "" && len(imgs) == 0 && kind != "result" {
 			return
 		}
-		limit := 65536
+		limit := chatFieldRunes
 		if kind == "message" && role == "user" {
 			limit = 256 << 10
 		}
-		if kind == "tool" && IsUserNoticeToolName(name) {
+		sameDiff := diff != "" && diff == text
+		if paged && (kind == "tool" || kind == "result") {
+			text = model.Clean(text)
+		} else if kind == "tool" && IsUserNoticeToolName(name) {
 			cleaned := model.Clean(text)
 			if len(cleaned) <= limit || utf8.RuneCountInString(cleaned) <= limit {
 				text = cleaned
@@ -646,7 +648,12 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			text, mapped = model.ClipMaskedWithSpans(text, limit, mapped)
 			copy(spans, mapped)
 		}
-		item := ChatItem{ID: id, Type: kind, Role: role, Text: text, Name: name, Call: call, Diff: model.ClipMasked(model.Clean(diff), 65536), At: recordAt, Images: imgs}
+		item := ChatItem{ID: id, Type: kind, Role: role, Text: text, Name: name, Call: call, At: recordAt, Images: imgs}
+		if sameDiff {
+			item.Diff = text
+		} else if diff != "" {
+			item.Diff = chatToolField(diff, paged)
+		}
 		if kind == "tool" || kind == "message" {
 			item.Cwd = recordCwd
 		}
@@ -772,7 +779,8 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				add(id, "message", role, s, "", "", "", nil)
 			}
 		}
-		for i, raw := range arr(m["content"]) {
+		blocks := arr(m["content"])
+		for i, raw := range blocks {
 			b := obj(raw)
 			bid := fmt.Sprintf("%s:%d", id, i)
 			switch str(b["type"]) {
@@ -799,7 +807,10 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				add(bid, "result", "tool", resultText(b["content"]), "工具结果", str(b["tool_use_id"]), "", imgs)
 				last := &items[len(items)-1]
 				last.Failed = b["is_error"] == true
-				last.ChildID, last.ChildStatus = ClaudeChatChild(o, arr(m["content"]))
+				// A record-level receipt cannot be assigned across blocks.
+				if role == "user" && len(blocks) == 1 && strings.TrimSpace(last.Call) != "" {
+					last.claudeReceipt(o, b, paged)
+				}
 			}
 		}
 	case "codex":
@@ -855,10 +866,19 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 					name = namespace + "." + name
 				}
 				diff := ""
-				if strings.HasSuffix(name, "apply_patch") {
+				patch := name == "apply_patch" || name == "functions.apply_patch"
+				if patch {
 					diff = args
+					if strings.HasPrefix(strings.TrimSpace(args), "{") {
+						in := codexCallResultObject(args)
+						diff = firstNonEmpty(str(in["patch"]), str(in["input"]))
+					}
 				}
 				add(id, "tool", "assistant", args, name, str(p["call_id"]), diff, nil)
+				// A completed request is not a receipt for the edit.
+				if patch && len(items) != 0 && chatToolStatus(p) == model.Failed {
+					items[0].Completed, items[0].Failed = true, true
+				}
 			case "function_call_output", "custom_tool_call_output":
 				text := resultText(p["output"])
 				var output string
@@ -879,9 +899,17 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				} else if list, ok := p["output"].([]any); ok {
 					imgs = codexOutputChatImages(list)
 				}
+				if !failed {
+					switch codexChatResultStatus(p, out, text) {
+					case model.Failed:
+						failed = true
+					case model.Pending:
+						return nil // A result would close a running call.
+					}
+				}
 				add(id, "result", "tool", text, "工具结果", str(p["call_id"]), "", imgs)
 				last := &items[len(items)-1]
-				last.Output = model.ClipMasked(model.Clean(output), 65536)
+				last.Output = chatToolField(output, paged)
 				last.Failed, last.Exit = failed, exit
 			}
 		} else if str(o["type"]) == "event_msg" {
@@ -894,7 +922,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 					add(str(it["id"]), "tool", "assistant", string(raw), "exec_command", str(it["id"]), "", nil)
 					last := &items[len(items)-1]
 					last.Completed = true
-					last.Output = model.ClipMasked(model.Clean(str(it["aggregated_output"])), 65536)
+					last.Output = chatToolField(str(it["aggregated_output"]), paged)
 					last.Failed = str(it["status"]) == "failed"
 					if code, ok := it["exit_code"].(float64); ok {
 						n := int(code)
@@ -905,8 +933,8 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 					raw, _ := json.Marshal(it["changes"])
 					add(str(it["id"]), "tool", "assistant", string(raw), "文件改动", str(it["id"]), codexChatDiff(obj(it["changes"])), nil)
 					last := &items[len(items)-1]
-					last.Completed = true
-					last.Failed = str(it["status"]) == "failed"
+					status := chatToolStatus(it)
+					last.Completed, last.Failed = status.Ended(), status == model.Failed
 				case "ContextCompaction":
 					add(str(it["id"]), "event", "system", "已压缩上下文", "compact", "", "", nil)
 				}
@@ -916,6 +944,49 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		}
 	}
 	return items
+}
+
+// Older receipts omit status. Explicit failures take precedence over completion.
+func chatToolStatus(o object) model.Status {
+	if _, bad := codexResultError(o); bad || o["success"] == false || o["is_error"] == true || o["isError"] == true {
+		return model.Failed
+	}
+	switch o["status"] {
+	case nil, "", "completed", "success":
+		return model.Complete
+	case "failed", "error", "declined", "rejected", "denied", "cancelled", "canceled":
+		return model.Failed
+	case "pending", "running", "in_progress":
+		return model.Pending
+	}
+	return model.Unknown
+}
+
+func codexChatResultStatus(p, out object, text string) model.Status {
+	status := chatToolStatus(p)
+	if status == model.Failed {
+		return status
+	}
+	if out != nil {
+		if s := chatToolStatus(out); s == model.Failed || s == model.Pending && p["type"] == "custom_tool_call_output" {
+			return s
+		}
+		return status
+	}
+	if p["type"] != "custom_tool_call_output" {
+		return status
+	}
+	// Only inspect a native custom tool's first line, never script output.
+	line, _, _ := strings.Cut(text, "\n")
+	line = strings.TrimSuffix(line, "\r")
+	if line == "Script failed" || line == "patch rejected by user" ||
+		strings.HasPrefix(line, "apply_patch rejected:") || strings.HasPrefix(line, "apply_patch verification failed:") {
+		return model.Failed
+	}
+	if strings.HasPrefix(line, string(scriptRunning)) {
+		return model.Pending
+	}
+	return status
 }
 
 // formatCompactPreTokens formats pre-compaction token counts concisely in
@@ -981,27 +1052,129 @@ func chatCWD(record map[string]any) string {
 	return filepath.Clean(cwd)
 }
 
+// The tool's diff remains a preview. Only the matching successful result
+// supplies the applied hunks, which can differ from the requested edit.
+func (item *ChatItem) claudeReceipt(record, block object, paged bool) {
+	item.Failed = item.Failed || record["is_error"] == true
+	result := obj(record["toolUseResult"])
+	if id := firstNonEmpty(str(result["agentId"]), str(result["agent_id"])); id != "" {
+		if len(id) <= 256 {
+			item.ChildID = id
+			item.ChildStatus = claudeSubagentResultStatus(str(result["status"]), item.Failed)
+		}
+		return
+	}
+	if result == nil {
+		result = obj(record["tool_use_result"])
+	}
+	if item.Failed || result == nil || block["is_error"] != nil && block["is_error"] != false || str(record["parent_tool_use_id"]) != "" {
+		return
+	}
+	for _, key := range []string{"tool_use_id", "toolUseId"} {
+		if id, ok := result[key]; ok && id != item.Call {
+			return
+		}
+	}
+	status := chatToolStatus(result)
+	item.Failed = status == model.Failed
+	if status == model.Complete && result["structuredPatch"] != nil && (result["success"] == nil || result["success"] == true) {
+		item.Diff = chatToolField(claudePatchDiff(result), paged)
+	}
+}
+
+func patchInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case float64:
+		if n == float64(int(n)) {
+			return int(n)
+		}
+	}
+	return -1
+}
+
+func claudePatchDiff(result object) string {
+	hunks := arr(result["structuredPatch"])
+	path := strings.TrimPrefix(str(result["filePath"]), "/")
+	if len(hunks) == 0 || strings.TrimSpace(path) == "" || strings.IndexFunc(path, unicode.IsControl) >= 0 {
+		return ""
+	}
+	from := "a/" + path
+	if result["type"] == "create" {
+		from = "/dev/null"
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "--- %s\n+++ b/%s\n", from, path)
+	for _, raw := range hunks {
+		h := obj(raw)
+		oldStart, oldLines := patchInt(h["oldStart"]), patchInt(h["oldLines"])
+		newStart, newLines := patchInt(h["newStart"]), patchInt(h["newLines"])
+		if min(oldStart, oldLines, newStart, newLines) < 0 || result["type"] == "create" && oldLines != 0 {
+			return ""
+		}
+		fmt.Fprintf(&out, "@@ -%d,%d +%d,%d @@\n", oldStart, oldLines, newStart, newLines)
+		changed := false
+		for _, rawLine := range arr(h["lines"]) {
+			line, ok := rawLine.(string)
+			if !ok || strings.ContainsRune(line, '\n') {
+				return ""
+			}
+			if line == "" {
+				line = " " // an empty context line still consumes both counts
+			}
+			switch line[0] {
+			case ' ':
+				oldLines--
+				newLines--
+			case '-':
+				oldLines--
+				changed = true
+			case '+':
+				newLines--
+				changed = true
+			default:
+				if line != `\ No newline at end of file` {
+					return ""
+				}
+			}
+			out.WriteString(line)
+			out.WriteByte('\n')
+		}
+		if !changed || oldLines != 0 || newLines != 0 {
+			return ""
+		}
+	}
+	return out.String()
+}
+
 func chatEditDiff(name string, in object) string {
 	path := firstNonEmpty(str(in["file_path"]), str(in["path"]))
+	var edits []any
 	switch name {
 	case "Edit":
-		return "--- a/" + path + "\n+++ b/" + path + "\n" + chatDiffLines("-", str(in["old_string"])) + chatDiffLines("+", str(in["new_string"]))
+		edits = []any{in}
 	case "Write":
 		return "--- /dev/null\n+++ b/" + path + "\n" + chatDiffLines("+", str(in["content"]))
 	case "MultiEdit":
-		var out strings.Builder
-		for _, edit := range arr(in["edits"]) {
-			e := obj(edit)
-			if e == nil {
-				return ""
-			} // raw tool input remains visible when its edits are malformed
-			e["file_path"] = path
-			out.WriteString(chatEditDiff("Edit", e))
-		}
-		return out.String()
+		edits = arr(in["edits"])
+	default:
+		return ""
 	}
-	return ""
+	header := "--- a/" + path + "\n+++ b/" + path + "\n"
+	var out strings.Builder
+	for _, edit := range edits {
+		e := obj(edit)
+		if e == nil {
+			return "" // The original tool arguments remain visible.
+		}
+		out.WriteString(header)
+		out.WriteString(chatDiffLines("-", str(e["old_string"])))
+		out.WriteString(chatDiffLines("+", str(e["new_string"])))
+	}
+	return out.String()
 }
+
 func chatDiffLines(prefix, s string) string {
 	if s == "" {
 		return ""
