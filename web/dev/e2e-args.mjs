@@ -5,9 +5,8 @@
 // LOOM_CHROME names the Chromium executable. Without --loomd a script builds
 // this worktree's loomd once; run-e2e.sh builds it once for the whole run and
 // passes it down, so a suite does not rebuild per script.
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import { writeLangpackFixture } from './vscode-langpack-fixture.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,47 +53,6 @@ export function chromePath() {
     throw new Error('LOOM_CHROME 必须指向 Chromium 可执行文件（或安装到 Playwright 默认路径）');
   }
   return found;
-}
-
-// installVSCode installs the pinned openvscode-server release into the
-// script's private XDG data dir, so /api/health reports vscode:true and the
-// editor iframe path runs without touching a user installation.
-//
-// Offline (no marketplace access and no cached language pack VSIX):
-// LOOM_VSCODE_DATA_SEED=<dir> names a tree laid out like XDG_DATA_HOME with
-// loom/vscode/<pinned release> and loom/vscode-data/extensions/<pinned zh-hans
-// pack> (e.g. a read-only copy of a real install); it is copied (not linked,
-// so the run cannot change the seed) instead of installing.
-export function installVSCode(binary, env, tarball = process.env.LOOM_VSCODE_TARBALL || '/tmp/ovs/openvscode-server-v1.109.5-linux-x64.tar.gz') {
-  const seed = process.env.LOOM_VSCODE_DATA_SEED;
-  if (seed) {
-    const data = path.join(env.XDG_DATA_HOME, 'loom');
-    fs.mkdirSync(path.join(data, 'vscode-data', 'extensions'), { recursive: true, mode: 0o700 });
-    fs.cpSync(path.join(seed, 'loom', 'vscode'), path.join(data, 'vscode'), { recursive: true, verbatimSymlinks: true });
-    for (const name of fs.readdirSync(path.join(seed, 'loom', 'vscode-data', 'extensions')).filter((n) => n.startsWith('ms-ceintl.vscode-language-pack-zh-hans-'))) {
-      fs.cpSync(path.join(seed, 'loom', 'vscode-data', 'extensions', name), path.join(data, 'vscode-data', 'extensions', name), { recursive: true });
-    }
-    return seed;
-  }
-  if (!tarball || !fs.existsSync(tarball)) throw new Error('缺少 openvscode-server tarball：' + (tarball || '未设置 LOOM_VSCODE_TARBALL'));
-  // loomd vscode install also installs the pinned zh-hans language pack. Use
-  // the already verified VSIX from the real user cache when present, so the
-  // test does not depend on marketplace network access.
-  const downloads = env.XDG_CACHE_HOME ? path.join(env.XDG_CACHE_HOME, 'loom', 'downloads') : '';
-  const source = process.env.LOOM_VSCODE_LANGPACK_VSIX || path.join(os.userInfo().homedir, '.cache/loom/downloads/vspackage');
-  if (downloads && fs.existsSync(source)) {
-    fs.mkdirSync(downloads, { recursive: true, mode: 0o700 });
-    const dest = path.join(downloads, 'vspackage');
-    if (!fs.existsSync(dest)) fs.copyFileSync(source, dest);
-  }
-  // Without that VSIX, a private fixture pack in the run's data dir lets
-  // `vscode install` find the pinned pack in place instead of downloading.
-  if (!(downloads && fs.existsSync(path.join(downloads, 'vspackage')))) {
-    writeLangpackFixture(path.join(env.XDG_DATA_HOME, 'loom', 'vscode-data', 'extensions'));
-  }
-  const r = spawnSync(binary, ['vscode', 'install', '--tarball', tarball], { env, encoding: 'utf8', timeout: 120000 });
-  if (r.status !== 0) throw new Error('argo vscode install 失败：' + (r.stderr || r.stdout || ('exit ' + r.status)));
-  return tarball;
 }
 
 // loomdBinary returns the --loomd path, or builds this worktree's loomd into
