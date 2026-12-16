@@ -17,6 +17,11 @@ unpacked under /tmp, then copied). Source maps (`*.map`) were not copied; the
 The WebGL renderer (docs/api.md v1.7) is loaded on demand; when WebGL is not
 available or the context is lost, xterm falls back to its DOM renderer.
 
+On WebKit the WebGL atlas requests a 2D backing store with `willReadFrequently`.
+The CPU writes glyph subregions and the renderer reads the canvas for texture
+uploads. This avoids the expensive first partial writes on WebKit while
+retaining glyph warmup and the existing Chromium path.
+
 `xterm/addon-webgl.mjs` has a local patch to 0.19.0's atlas/render ordering.
 Merging atlas pages changes cached glyph texture pages and UV coordinates.
 When a merge happens during `WebglRenderer._updateModel`, vertices already
