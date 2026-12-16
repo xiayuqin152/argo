@@ -81,7 +81,6 @@ import { TermPool, termPoolMax, pressureBudget, webglPressureBudget } from './te
 import { nextBackground } from './termconnect-model.js';
 import { uiStatus, attention, isUnread, stateLabel } from './agentstate.js';
 import { markAgentSeen, markTerminalSeen } from './agent-seen.js';
-import { teamSize } from './bgtasks-model.js';
 import { formatCompactTokens } from './team-timeline-model.js';
 import { usageHead, usageMetrics, usageTooltip, consumptionRows, cacheChip, cacheExpiryNote } from './usage.js';
 import { handedText } from './fork-model.js';
@@ -747,8 +746,6 @@ function openPaneMenu(pane, anchor) {
   const r = anchor.getBoundingClientRect();
   anchor.setAttribute('aria-expanded', 'true');
   const a = pane.card();
-  const members = Array.isArray(a?.members) ? a.members : [];
-  const leader = a?.leader === true;
   const items = [interruptItem(a), restartItem(a)].filter(Boolean);
   if (app.settings.workspaceMode === 'session' && pane.chat?.active) {
     const choices = (key, label, options) => ({ label, options, value: app.settings[key],
@@ -756,10 +753,6 @@ function openPaneMenu(pane, anchor) {
     items.unshift(choices('chatWidth', '行宽', CHAT_WIDTHS), choices('chatTextSize', '字号', CHAT_SIZES), '-');
     const run = pane.agent?.run;
     if (run) items.push({ label: '分叉会话…', icon: 'branch', onClick: () => bus.emit('fork-open', { run }) });
-  }
-  if (leader || members.length) {
-    items.push({ label: '团队', icon: 'agents',
-      onClick: () => bus.emit('agent-session-view', { run: pane.agent?.run, view: 'team' }) });
   }
   if ((pane.agent && answerable(a)) || (!pane.agent && pane.info.unmanaged?.session?.id)) items.push(...answerMenuItems(answerSource(pane)));
   // FT81-01: a narrow pane hides the 「未托管」 tag; its entry stays here.
@@ -853,7 +846,7 @@ class TerminalPane {
     this.changeBtn = h('button.pane-link', { type: 'button', hidden: true,
       title: `审阅这个 Agent 的改动 (${shortcutOf('reviewAgent')})：开始工作时的提交 → 当前工作区，含共享的未提交改动`,
       onclick: () => bus.emit('agent-review', { run: this.agent?.run }) }, icon('diff'), h('span', '改动'));
-    this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '打开团队', 'aria-label': '打开团队', onclick: () => bus.emit('agent-session-view', { run: this.agent?.run, view: 'team' }) });
+    this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '查看子代理和任务', 'aria-label': '查看子代理和任务', onclick: () => bus.emit('show-delegates') }, '子代理');
     this.moreBtn = h('button.icon-btn.pane-more', { type: 'button', hidden: true, title: '会话操作', 'aria-label': '会话操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
       onclick: (e) => openPaneMenu(this, e.currentTarget) }, icon('more'));
     // 拆分窗格头部右侧的小 ×（pane-close.js）；点击就是关闭窗格 ⌘W 的同一个函数。
@@ -2273,22 +2266,7 @@ class TerminalPane {
     this.renderCheck(on ? a?.lastCheck : null);
     const moreHidden = !on && !(this.info.alive && this.info.unmanaged?.engine);
     if (this.moreBtn.hidden !== moreHidden) this.moreBtn.hidden = moreHidden;
-    // Team navigation is available before the first usage report. Only the
-    // owning managed Agent's explicit leadership or members creates the entry.
-    const members = Array.isArray(a?.members) ? a.members : [];
-    const membersHidden = !on || (a?.leader !== true && members.length === 0);
-    if (this.membersBtn.hidden !== membersHidden) this.membersBtn.hidden = membersHidden;
-    if (!this.membersBtn.hidden && !this._membersBtnInit) {
-      this._membersBtnInit = true;
-      this.memberCount = h('span.pane-member-count');
-      patchChildren(this.membersBtn, [stamp(icon('agents')), stamp(h('span', '团队')), stamp(this.memberCount)]);
-      this.membersBtn.title = '打开团队';
-      this.membersBtn.setAttribute('aria-label', '打开团队');
-    }
-    if (!membersHidden) {
-      const total = teamSize(a);
-      setText(this.memberCount, total ? String(total) : '');
-    }
+    this.membersBtn.hidden = !on || !a?.members?.length;
     interruptChip(this.stopChip, this.agent?.run);
     if (!showUsage) {
       if (usagePop && usagePane === this) closeUsagePopover();

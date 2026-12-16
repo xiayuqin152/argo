@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { projectDelegations } from '../../js/agent-chat-delegation-model.js';
+import { projectDelegations, sessionDelegates, delegationProgress, isOngoing } from '../../js/agent-chat-delegation-model.js';
 import { toolPresentation } from '../../js/agent-chat-tools-model.js';
 
 const run = 'lead';
@@ -82,4 +82,35 @@ test('a failed dispatch does not show the raw receipt or bind another worker', (
   assert.equal(projected.id, '');
   assert.equal(projected.tone, 'error');
   assert.equal(projected.reply, 'worker unavailable');
+});
+
+test('the session list includes one row per task family, scoped to this run', () => {
+  const started = '2026-12-16T01:02:03Z';
+  const member = { id: 'native', name: 'read', status: 'active', workflow: 'review', phase: '检查', started };
+  const card = { run, members: [
+    member, { id: 'task:first', task: { taskID: 'family', id: 'first', latest: 'next', state: 'running' } },
+    { id: 'task:next', name: 'compile', started, task: { taskID: 'family', id: 'next', latest: 'next', state: 'running' } },
+    { id: 'task:third', task: { id: 'third', state: 'done', outcome: 'cancelled' } },
+  ] };
+  const old = { run, id: 'first', taskID: 'family', name: 'old batch', state: 'running', created: '2026-12-16T01:02:01Z' };
+  const rows = sessionDelegates(card, [old, { ...old, id: 'next', created: started, name: 'compile' },
+    { ...old, id: 'other', run: 'other', created: '2026-12-16T03:01:00Z' }, { id: 'solo' }]);
+  assert.deepEqual(rows.map(r => r.id), ['native:native', 'task:next', 'task:third']);
+  assert.equal(rows[0].phase, '检查');
+  assert.equal(rows[2].state, '已停止');
+  assert.deepEqual(delegationProgress(rows), { active: 2, since: started, total: 3, done: 0, failed: 0 });
+  assert.deepEqual(sessionDelegates(null, [old]), []);
+  assert.deepEqual(sessionDelegates({ members: [member] }, [old]), rows.slice(0, 1));
+});
+
+test('active totals exclude old receipts, failed calls and incomplete timestamps', () => {
+  const manual = sessionDelegates({ members: [
+    { id: 'n', status: 'waiting', ask: 'internal question', started: '0001-01-01T00:00:00Z' },
+    { id: 'x', status: 'failed' },
+    { id: 'y', status: 'complete' },
+  ] }, []);
+  assert.equal(manual[0].state, '等待主会话');
+  assert.doesNotMatch(JSON.stringify(manual), /internal question/);
+  assert.equal(manual.filter(isOngoing).length, 1);
+  assert.deepEqual(delegationProgress([...manual, { tone: 'starting' }]), { active: 1, since: '', total: 4, failed: 1, done: 1 });
 });

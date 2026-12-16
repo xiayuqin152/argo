@@ -687,18 +687,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   gap: 8px;
 }
 [data-workspace-mode="session"] .pane-term.chat-active :is(.pane-logo, .fork-btn, .chat-wide-toggle, .chat-outline-toggle) { display: none; }
-[data-workspace-mode="session"] .tabs .tab .agent-lead, .pane-member-count { display: none; }
-[data-workspace-mode="session"] .chat-active .pane-member-count:not(:empty) {
-  display: inline-flex;
-  justify-content: center;
-  min-width: 1.5em;
-  border-radius: 1em;
-  background: color-mix(in srgb, var(--foreground) 7%, transparent);
-  font-size: var(--fs-xs);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.55;
-  padding-inline: 4px;
-}
+[data-workspace-mode="session"] .tabs .tab .agent-lead { display: none; }
 [data-workspace-mode="session"] .chat-active .chat-navigation-actions { border-left: none; padding-left: 0; }
 [data-workspace-mode="session"] .chat-active .chat-navigation-actions .btn { width: 26px; height: 26px; }
 [data-workspace-mode="session"] .chat-active .chat-navigation-actions svg.i { width: 15px; height: 15px; }
@@ -820,7 +809,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 /* CLI transcripts without an explicit phase have an intermediate update
    when more actions follow in the same turn. Never demote a final answer. */
 [data-workspace-mode="session"] .chat-turn-body > .chat-message[data-role="assistant"]:not([data-notice]):is(
-    [data-phase="commentary"], :not([data-phase]):has(~ .chat-process)) {
+    [data-phase="commentary"], :not([data-phase]):has(~ :is(.chat-process, .delegate-group))) {
   & .chat-message-content {
     border-inline-start: 2px solid var(--session-line);
     padding: 4px 0 4px 13px;
@@ -1020,6 +1009,55 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 }
 
 
+.delegate-group, .delegate-jump {
+  --delegation-ink: var(--argo-action, var(--foreground));
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--secondary) 27%, transparent);
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+}
+.delegate-group[data-tone="active"], .delegate-jump {
+  border-color: color-mix(in srgb, var(--delegation-ink) 35%, var(--border));
+}
+.delegate-group > summary, .delegate-jump {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 15px;
+  list-style: none;
+  cursor: pointer;
+  &:hover { background: color-mix(in srgb, var(--foreground) 4%, transparent); }
+  &:focus-visible { outline: 2px solid var(--ring); }
+  &::-webkit-details-marker { display: none; }
+  & .i { width: 13px; height: 13px; flex: none; color: var(--muted-foreground); }
+}
+.delegate-group > summary { border-radius: inherit; }
+.delegate-heading, .delegate-jump > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.delegate-count, .delegate-jump time { margin-inline-start: auto; color: var(--muted-foreground); white-space: nowrap; font-size: var(--fs-sm); }
+.delegate-light, .delegate-jump::before {
+  content: ''; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted-foreground);
+}
+.delegate-group[data-tone="active"] .delegate-light, .delegate-jump::before {
+  background: var(--delegation-ink);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--delegation-ink) 13%, transparent);
+}
+.delegate-group[data-tone="error"] .delegate-light { background: var(--status-bad); }
+#main[data-right-panel="delegates"] .delegate-group:not([open]) {
+  border-color: transparent;
+  background: transparent;
+  & > summary { padding: 4px 0; color: var(--session-meta, var(--muted-foreground)); }
+  & .delegate-light, & .delegate-count { display: none; }
+  & > summary .i { margin-inline-start: auto; }
+}
+.delegate-group[open] > summary .i { transform: rotate(90deg); }
+.delegate-list { border-top: 1px solid var(--border); padding: 5px 16px; }
+.delegate-row + .delegate-row { border-top: 1px solid var(--border); }
+.delegate-jump { width: 100%; padding-block: 7px; margin-block-end: 7px; }
+.delegate-jump > span:last-child { white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }
+#main[data-right-panel="delegates"] :is(.pane-members, .delegate-jump) { display: none; }
 .delegate-row {
   container: delegation / inline-size;
   min-width: 0;
@@ -1043,7 +1081,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   & .delegate-state { margin-inline-start: auto; white-space: nowrap; font-size: var(--fs-sm); }
   &[data-tone="active"] .delegate-state { color: var(--argo-action); }
   &[data-tone="error"] .delegate-state { color: var(--status-bad); }
-  & .delegate-detail { padding: 8px 0 10px 22px; }
+  & .delegate-detail { padding: 8px 0 10px; }
   & .delegate-text { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
   & .delegate-text:has(section:first-child:not([hidden])) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   & .delegate-text section > span { color: var(--muted-foreground); font-size: var(--fs-sm); }

@@ -232,7 +232,7 @@ try {
   await until(footerOwnsDetails, '再次切回会话只移动已有的目录与用量控件');
   await ev(`(async () => {
     const run = [...__loom.app.terms.values()][0].agent.run;
-    const row = (id, name, opts) => ({ id, taskID: id, run, name, cli: 'Codex', autonomy: 'readonly', state: 'running', created: new Date().toISOString(), ...opts });
+    const row = (id, name, opts) => ({ id, taskID: id, run, name, cli: 'Codex', autonomy: 'readonly', state: 'running', created: new Date(Date.now() - (id.length * 13000 + 75000)).toISOString(), ...opts });
     window.fixtureRows = [
       row('notes', '整理发布说明'), row('pkg', '核对安装包签名'),
       row('layout', '检查多窗口恢复'), row('arm', '验证 arm64 构建'),
@@ -242,7 +242,7 @@ try {
     ];
     const members = [
       { id: 'cold-runs', name:'验证冷启动', status:'complete', model:'Codex', activity:'基准测试通过' },
-      { id: 'resume', name:'检查窗口恢复', status:'active', model:'Codex' },
+      { id: 'resume', name:'检查窗口恢复', status:'active', model:'Codex', started:new Date(Date.now() - 25000).toISOString() },
     ];
     window.fixtureLead = { ...testPane.chat.currentCard(), run, leader:true, members };
     __loom.app.agents.bound(testPane.hostID).set(run, fixtureLead);
@@ -349,13 +349,32 @@ try {
   ok(!await ev(sharedTitle) && await ev(titleControls), '出现中断提示时留足整行且所有操作可点击');
   await ev(`${notice}.hidden = true`);
   ok(await ev(sharedTitle), '中断提示消失后恢复单行');
-  const inlineTeam = `document.querySelector('.chat-turn .chat-process:has(.delegate-row)')`;
-  await until(`${inlineTeam}?.querySelectorAll('.delegate-row').length === 2`, '同批委派属于原始执行步骤');
+  const inlineTeam = `document.querySelector('.chat-turn .delegate-group')`;
+  await until(`${inlineTeam}?.querySelectorAll('.delegate-row').length === 2`, '同一批协作任务在正文中折为一行');
   ok(await ev(`detailReads.length === 0 && ${noChildren} && !${inlineTeam}.open && !testPane.chat.el.innerText.includes('采用哪次构建')
     && !testPane.chat.el.innerText.includes('验证冷启动') && !testPane.chat.el.innerText.includes('待答复')`), '默认只显示步骤摘要，不把子任务问题交给用户');
-  ok(await ev(`testPane.membersBtn.checkVisibility() && testPane.membersBtn.innerText.includes('2')`), '会话标题保留团队入口和数量');
+  ok(await ev(`testPane.membersBtn.checkVisibility() && testPane.membersBtn.innerText.includes('子代理')`), '会话标题保留子代理概览入口');
+  await ev(`testPane.membersBtn.click(); 0`);
+  const roster = `document.querySelector('.delegates-pane')`;
+  await until(`!${roster}.hidden && ${roster}.innerText.includes('检查窗口恢复') && ${roster}.innerText.includes('整理发布说明')`, '右栏合并该会话原生子代理和 Argo Task');
+  ok(await ev(`!${roster}.innerText.includes('重建本地索引') && !${roster}.innerText.includes('验证冷启动') && !${roster}.innerText.includes('采用哪次构建') && !testPane.membersBtn.checkVisibility() && !detailReads.length`), '进行中筛选不泄漏独立任务，不显示内部提问，不拉详情');
   await shot('session-tasks');
-  await ev(`${inlineTeam}.querySelector('summary').click(); 0`);
+  await ev(`${roster}.querySelector('button:nth-child(2)').click();0`);
+  await until(`${roster}.innerText.includes('验证冷启动') && ${roster}.innerText.includes('补齐回归测试') && ${roster}.querySelectorAll('.delegates-item').length === 8`, '全部筛选保留结束记录');
+  await ev(`document.querySelector('[aria-label="收起右侧面板"]').click();0`);
+  await until(`${roster}.hidden && testPane.membersBtn.checkVisibility()`, '收起侧栏保留当前对话');
+  await ev(`(() => {
+    const pad = document.createElement('div');
+    pad.id = 'scroll-distance';
+    pad.style.minHeight = '1200px';
+    testPane.chat.list.append(pad);
+    testPane.chat.bottom();
+  })()`);
+  const jump = `testPane.chat.el.querySelector('.delegate-jump')`;
+  await until(`${jump}.checkVisibility() && ${jump}.innerText.includes('检查窗口恢复')`, '仅在任务滚出视口后出现底部定位');
+  await ev(`${jump}.click(); 0`);
+  await until(`${inlineTeam}.open && ${jump}.hidden && !detailReads.length`, '定位后展开名单、收起底部提示且不读详情');
+  await ev(`document.getElementById('scroll-distance').remove(); testPane.chat.bottom(); 0`);
   await until(`${inlineTeam}.innerText.includes('验证冷启动') && ${inlineTeam}.innerText.includes('检查窗口恢复')`, '展开过程后才看到协作列表');
   ok(await ev(`detailReads.length === 0 && !${inlineTeam}.querySelector('.delegate-detail')`), '成员列表无需下载任务详情');
   await ev(`[...${inlineTeam}.querySelectorAll('.delegate-row-head')].find(el => el.textContent.includes('验证冷启动')).click(); 0`);

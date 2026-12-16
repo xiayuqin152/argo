@@ -1673,8 +1673,8 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
       timer,
       trailing && !(timer && trailing.tone === 'age') ? h('span.agent-trailing', { dataset: { tone: trailing.tone }, title: trailingTitle }, trailing.text) : null,
       managed && lead ? h('button.agent-team-entry', {
-        type: 'button', tabindex: '-1', title: `查看团队：${title}\n${lead.title}\n${status}`, 'aria-label': `查看团队：${title}，${lead.title}，${status}`,
-        onclick: (e) => { e.stopPropagation(); openTeam(ws, item); },
+        type: 'button', tabindex: '-1', title: `查看子代理：${title}\n${lead.title}\n${status}`, 'aria-label': `查看子代理：${title}，${lead.title}，${status}`,
+        onclick: (e) => { e.stopPropagation(); openDelegates(ws, item); },
       }, icon('agents'), lead.count ? h('span.agent-team-count', { 'aria-hidden': 'true' }, lead.count > 99 ? '99+' : lead.count) : null) : null,
       ...extra.map((x) => x.node)],
     onClick: (e) => {
@@ -1693,14 +1693,13 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   return node;
 }
 
-// Open the existing team pane at its root (or a named member when provided).
-async function openTeam(ws, item, member = null) {
+async function openDelegates(ws, item) {
   const seq = ++navSeq;
   const intent = beginNavigation();
   try { await hooks.pick(ws.id, item.context || null, ws.hostID, { intent }); }
-  catch (e) { toastError('打开团队失败：', e); return; }
+  catch (e) { toastError('打开子代理失败：', e); return; }
   if (seq !== navSeq || !intent() || !isFocusedWs(ws)) return;
-  bus.emit('agent-session-view', { run: item.run, view: 'team', member, intent });
+  bus.emit('show-delegates', { run: item.run, terminal: item.terminalId, intent });
 }
 
 const RETRY_FORK = '用同样的上下文重试';

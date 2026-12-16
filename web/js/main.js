@@ -39,6 +39,7 @@ import { recordPageMain } from './page-identity.js';
 import * as code from './vscode.js';
 import * as files from './file-explorer.js';
 import * as agentHistory from './agent-history.js';
+import { initDelegatesPanel } from './delegates-panel.js';
 import { openSkills } from './skills.js';
 import { openFileView } from './file-view.js';
 import * as agents from './agents.js';
@@ -168,25 +169,30 @@ const codeEl = h('section#code', { 'aria-label': 'VS Code' });
 // Files and session history share the header, width and close action.
 const filesPane = h('div.files-pane-body', { id: 'files-pane', role: 'tabpanel', 'aria-labelledby': 'right-tab-files' });
 const historyPane = h('div.agent-history-pane-body', { id: 'agent-history-pane', role: 'tabpanel', 'aria-labelledby': 'right-tab-history', hidden: true });
+const delegatesPane = h('div.delegates-pane', { id: 'delegates-pane', role: 'tabpanel', 'aria-labelledby': 'right-tab-delegates', hidden: true });
 const rightPanelTab = (mode, id, label) => h('button.right-panel-tab', {
   type: 'button', role: 'tab', id, title: label, 'aria-label': label, 'aria-selected': String(files.rightPanel() === mode),
-  'aria-controls': mode === 'files' ? 'files-pane' : 'agent-history-pane', dataset: { panel: mode },
+  'aria-controls': mode === 'history' ? 'agent-history-pane' : mode + '-pane', dataset: { panel: mode },
   onclick: () => files.setRightPanel(mode),
 }, label);
 const fileTab = rightPanelTab('files', 'right-tab-files', '文件');
 const historyTab = rightPanelTab('history', 'right-tab-history', '会话历史');
-const rightTabs = h('div.right-panel-tabs', { role: 'tablist', 'aria-label': '右侧面板' }, fileTab, historyTab);
+const delegatesTab = rightPanelTab('delegates', 'right-tab-delegates', '子代理');
+const panelTabs = [fileTab, historyTab, delegatesTab];
+const rightTabs = h('div.right-panel-tabs', { role: 'tablist', 'aria-label': '右侧面板' }, ...panelTabs);
 rightTabs.addEventListener('keydown', (e) => {
-  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const at = panelTabs.indexOf(e.target);
+  const offset = { ArrowLeft: -1, ArrowRight: 1, Home: -at, End: panelTabs.length - 1 - at }[e.key];
+  if (at < 0 || offset == null) return;
   e.preventDefault();
-  const next = files.rightPanel() === 'history' ? 'files' : 'history';
-  files.setRightPanel(next);
-  (next === 'files' ? fileTab : historyTab).focus();
+  const next = panelTabs[(at + offset + panelTabs.length) % panelTabs.length];
+  files.setRightPanel(next.dataset.panel);
+  next.focus();
 });
 const openEditor = h('button.icon-btn', { type: 'button', title: '打开 VS Code', 'aria-label': '打开 VS Code', onclick: () => bus.emit('toggle-code', true) }, icon('code'));
 const closePanel = h('button.icon-btn', { type: 'button', title: '收起右侧面板', 'aria-label': '收起右侧面板', onclick: () => files.setRightPanel('none') }, icon('x'));
 const fileEl = h('aside#files', { 'aria-label': '右侧面板' },
-  h('header.right-panel-head', rightTabs, openEditor, closePanel), filesPane, historyPane);
+  h('header.right-panel-head', rightTabs, openEditor, closePanel), filesPane, historyPane, delegatesPane);
 const sashFiles = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': '调整文件面板宽度', 'aria-valuemin': '220', 'aria-valuemax': '520' });
 // Settings is a page inside the main row (review_runtime owns its rendering):
 // the sidebar stays usable, the terminal and editor columns give it the width.
@@ -222,15 +228,17 @@ function applyLayout() {
   const projects = app.projects?.length || 0;
   const panelMode = files.rightPanel();
   const codeVisible = editorOn && codeColumnVisible(u, projects) && panelMode === 'editor';
-  const fileVisible = (panelMode === 'files' && projects > 0) || (panelMode === 'history' && !!app.wsId);
+  const fileVisible = (panelMode === 'files' && projects > 0) || (['history', 'delegates'].includes(panelMode) && !!app.wsId);
   fileEl.hidden = !fileVisible; sashFiles.hidden = !fileVisible;
   filesPane.hidden = panelMode !== 'files';
   openEditor.hidden = !editorOn || filesPane.hidden;
   historyPane.hidden = panelMode !== 'history';
-  const shownTab = panelMode === 'history' ? 'history' : 'files';
-  for (const [tab, mode] of [[fileTab, 'files'], [historyTab, 'history']]) {
+  delegatesPane.hidden = panelMode !== 'delegates';
+  mainEl.dataset.rightPanel = panelMode;
+  for (const tab of panelTabs) {
+    const mode = tab.dataset.panel;
     tab.setAttribute('aria-selected', String(panelMode === mode));
-    tab.tabIndex = mode === shownTab ? 0 : -1;
+    tab.tabIndex = mode === panelMode ? 0 : -1;
   }
   const fileWidth = Math.max(220, Math.min(520, app.settings.filesPanelWidth || 300, mainWidth - (u.sidebarHidden ? 0 : sideWidth()) - 240));
   fileEl.style.setProperty('--files-w', fileWidth + 'px'); sashFiles.setAttribute('aria-valuenow', String(Math.round(fileWidth)));
@@ -1377,7 +1385,7 @@ function setCodeFocus(on) {
     target: codeFocusReturn?.target,
   };
   clearCodeFocus();
-  if (['files', 'history', 'editor', 'none'].includes(back.rightPanel) && files.rightPanel() === 'editor' && back.rightPanel !== 'editor') {
+  if (['files', 'history', 'delegates', 'editor', 'none'].includes(back.rightPanel) && files.rightPanel() === 'editor' && back.rightPanel !== 'editor') {
     files.setRightPanel(back.rightPanel);
   } else {
     applyLayout();
@@ -1896,6 +1904,7 @@ browser.initBrowser();
 code.initCode(codeEl);
 files.initFileExplorer(filesPane);
 agentHistory.initAgentHistoryPanel(historyPane);
+initDelegatesPanel(delegatesPane);
 initStatusbar(statusEl);
 initLeave();
 initPorts();

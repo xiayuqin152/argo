@@ -4,7 +4,7 @@
 import { stateLabel, stateEnded, baseLine } from './team-model.js';
 import { uiStatus, sinceOf } from './agentstate.js';
 import { autonomyLabel } from './autonomy.js';
-import { memberTasks, nativeMembers } from './agent-members-model.js';
+import { memberTasks } from './agent-members-model.js';
 
 // Ended tasks stay listed this long; running and queued ones always do.
 export const RECENT_MS = 24 * 3600 * 1000;
@@ -33,16 +33,6 @@ export function taskHeads(tasks, members) {
   for (const t of tasks) add(t);
   for (const t of members) add(t);
   return heads;
-}
-
-// The server trims old executions, not people. An untrimmed roster can
-// still contain several rounds belonging to the same task.
-export function teamSize(agent) {
-  if (agent.memberRetention) return agent.memberRetention.total;
-  if (!agent.members?.length) return 0;
-  const native = nativeMembers(agent).length;
-  if (native === agent.members.length) return native;
-  return native + taskHeads([], memberTasks(agent)).size;
 }
 
 export function sidebarTasks(tasks, items, { filter = 'all', needle = '', now = Date.now() } = {}) {

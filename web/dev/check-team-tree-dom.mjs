@@ -217,7 +217,7 @@ export function mountFixtureTree(tree) {
 }
 `);
 context.fixturePick = (...args) => pick(...args);
-util.bus.on('agent-session-view', event => entryEvents.push(event));
+util.bus.on('show-delegates', event => entryEvents.push(event));
 const tree = new Element('div');
 sidebar.namespace.mountFixtureTree(tree);
 tree.addEventListener('keydown', sidebar.namespace.onTreeKey);
@@ -284,14 +284,14 @@ console.log('sidebar DOM:', JSON.stringify(metrics));
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const leadRow = renderSidebar(140);
 const teamButton = leadRow.querySelector('.agent-team-entry');
-assert.equal(teamButton.getAttribute('aria-label'), '查看团队：argo，主 Agent（Lead），主数字仅统计运行中成员，不含启动中、排队或待回复；运行中12个，启动中0个，排队0个，待回复0个，运行中，状态已持续 1d');
+assert.equal(teamButton.getAttribute('aria-label'), '查看子代理：argo，主 Agent（Lead），主数字仅统计运行中成员，不含启动中、排队或待回复；运行中12个，启动中0个，排队0个，待回复0个，运行中，状态已持续 1d');
 assert.equal(teamButton.getAttribute('type'), 'button');
 assert.equal(teamButton.getAttribute('tabindex'), '-1', 'one row-level Tab stop; ArrowRight reaches the team action');
 teamButton.click();
 await flush();
 assert.deepEqual(picks, [['ws', 'root:/repo', 'self']]);
 assert.equal(terminalOpens.length, 0, 'team click does not open a terminal');
-assert.deepEqual(entryEvents.map(({ run, view, member }) => ({ run, view, member })), [{ run: 'lead', view: 'team', member: null }]);
+assert.deepEqual(entryEvents.map(({ run, terminal }) => ({ run, terminal })), [{ run: 'lead', terminal: 'term' }]);
 assert.equal(typeof entryEvents[0].intent, 'function');
 assert.equal(entryEvents[0].intent(), true, 'the team entry carries its live navigation intent');
 function key(target, name) {

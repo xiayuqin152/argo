@@ -6,7 +6,6 @@ import * as sidebar from '../../js/sidebar-model.js';
 import { HostScopedMap, activeHostID, workspaceKey } from '../../js/host-client.js';
 import { Emitter } from '../../js/util.js';
 import { leadBadge, workerCounts } from '../../js/lead-badge-model.js';
-import { teamSize } from '../../js/bgtasks-model.js';
 import { prepareAgentMembers } from '../../js/agent-members-model.js';
 import { uiStatus, stateLabel } from '../../js/agentstate.js';
 import { sanitizeUi } from '../../js/layout-model.js';
@@ -61,7 +60,7 @@ function assertWorkers(rendered, count) {
       assert.equal(number, null, 'do not repeat a zero or a question mark next to the team icon');
     }
     assert.doesNotMatch(text(entry), /LD|Lead|×/);
-    assert.ok(entry.getAttribute('aria-label').startsWith('查看团队：'));
+    assert.ok(entry.getAttribute('aria-label').startsWith('查看子代理：'));
     for (const label of [entry.getAttribute('aria-label'), entry.getAttribute('title')]) {
       assert.ok(label.includes(rendered.querySelector(':scope > .st').getAttribute('aria-label')));
       assert.match(label, count == null ? /成员统计待同步/ : new RegExp(`运行中${count}个，启动中\\d+个，排队\\d+个，待回复\\d+个`));
@@ -87,7 +86,7 @@ function terminalTeamEntry({ leader = true, members = [{}], usage = null, manage
   app.agentsByWs.set('owner-ws', [{ ...summary, run: 'unrelated-run', leader: false, members: [] }]);
   const node = () => Object.assign(h('span'), { dataset: {}, classList: { toggle: noop } });
   const sandbox = {
-    app, h, teamSize, icon: () => h('span.icon'), stamp: x => x,
+    app, h, icon: () => h('span.icon'), stamp: x => x,
     patchChildren: (parent, children) => { parent.children = children; },
     permissionMark: () => ({ text: '只读', title: '只读', level: 'readonly' }),
     setText: (node, value) => { node.textContent = value; },
@@ -119,27 +118,16 @@ function terminalTeamEntry({ leader = true, members = [{}], usage = null, manage
     menu: () => menu(pane, { getBoundingClientRect: () => ({ left: 0, bottom: 10 }), setAttribute: noop }) };
 }
 
-test('terminal team entry survives missing usage for a leader or an Agent with members', () => {
+test('the session roster is available for members without usage', () => {
   // The audit's original negative: leader=true, members=[{}], usage=null.
-  for (const options of [{}, { leader: true, members: [] }, { leader: false, members: [{}] }]) {
+  for (const options of [{}, { leader: false, members: [{}] }]) {
     const f = terminalTeamEntry(options); f.update();
     assert.equal(f.pane.membersBtn.hidden, false);
-    assert.equal(text(f.pane.membersBtn), '团队');
-    assert.equal(f.pane.membersBtn.props['aria-label'], '打开团队');
+    assert.equal(text(f.pane.membersBtn), '子代理');
+    assert.equal(f.pane.membersBtn.props['aria-label'], '查看子代理和任务');
     assert.equal(f.pane.usageEl.hidden, true, 'unknown usage retains its existing visibility');
     assert.equal(f.pane.changeBtn.hidden, true, 'editor capability stays enforced');
   }
-});
-
-test('team entry counts task families once alongside native agents and uses server coverage', () => {
-  const f = terminalTeamEntry({ members: [
-    { id: 'child' }, { task: { id: 'task1', taskID: 'family' } }, { task: { id: 'task2', taskID: 'family' } },
-  ] });
-  f.update();
-  assert.equal(f.pane.memberCount.textContent, '2');
-  f.summary.memberRetention = { total: 12, retained: 3, omittedHistory: 32 };
-  f.update();
-  assert.equal(f.pane.memberCount.textContent, '12');
 });
 
 test('terminal team entry keeps a plain label with normal usage and 138 historical executions', () => {
@@ -149,9 +137,8 @@ test('terminal team entry keeps a plain label with normal usage and 138 historic
     assert.equal(f.pane.membersBtn.hidden, false);
     assert.equal(f.pane.usageEl.hidden, false);
     assert.equal(f.pane.changeBtn.hidden, false);
-    assert.equal(text(f.pane.membersBtn), '团队');
-    assert.equal(f.pane.membersBtn.title, '打开团队');
-    assert.equal(f.menus[0][0].label, '团队');
+    assert.equal(text(f.pane.membersBtn), '子代理');
+    assert.equal(f.menus.length, 0);
   }
 });
 
@@ -165,14 +152,13 @@ test('terminal team entry stays hidden without explicit leadership or members', 
   }
 });
 
-test('terminal team entry clicks keep the owning pane run in the header and menu', () => {
+test('the roster button switches the right panel without opening a team tab', () => {
   const f = terminalTeamEntry(); f.update();
   f.pane.membersBtn.props.onclick();
-  f.menu(); f.menus[0][0].onClick();
-  assert.deepEqual(f.events.map(({ name, payload }) => ({ name, payload: { ...payload } })), [
-    { name: 'agent-session-view', payload: { run: 'owner-run', view: 'team' } },
-    { name: 'agent-session-view', payload: { run: 'owner-run', view: 'team' } },
-  ]);
+  assert.deepEqual(f.events.map(e => e.name), ['show-delegates']);
+  const idle = terminalTeamEntry({ leader: true, members: [] });
+  idle.update();
+  assert.equal(idle.pane.membersBtn.hidden, true);
 });
 
 function tabPage(initial, createPane = null) {
@@ -344,7 +330,7 @@ test('a Lead row keeps its name and opens the owning team once from its icon but
   assert.equal(buttons.length, 1);
   assertWorkers(rendered, 20);
   for (const label of [buttons[0].getAttribute('aria-label'), buttons[0].getAttribute('title')]) {
-    assert.ok(label.includes('查看团队：argo'));
+    assert.ok(label.includes('查看子代理：argo'));
     assert.ok(label.includes(leadBadge(agent).title));
     assert.match(label, /等你回答/);
   }
@@ -356,11 +342,10 @@ test('a Lead row keeps its name and opens the owning team once from its icon but
   assert.equal(page.calls.length, 1, 'the button never opens the terminal row');
   assert.deepEqual(page.calls[0].slice(0, 4), ['pick', 'w', null, 'owner-host']);
   assert.equal(page.events.length, 1);
-  assert.equal(page.events[0][0], 'agent-session-view');
+  assert.equal(page.events[0][0], 'show-delegates');
   const target = page.events[0][1];
   assert.equal(target.run, 'lead');
-  assert.equal(target.view, 'team');
-  assert.equal(target.member, null);
+  assert.equal(target.terminal, agent.terminal);
   assert.equal(target.intent(), true);
 });
 
@@ -674,7 +659,7 @@ test('published latest and blocked summaries update both surfaces and keep the o
     await new Promise(setImmediate);
     assert.deepEqual(row.calls[0].slice(0, 4), ['pick', 'w', null, 'owner-host']);
     assert.equal(row.events[0][1].run, next.run);
-    assert.equal(row.events[0][1].view, 'team');
+    assert.equal(row.events[0][0], 'show-delegates');
     assert.equal(next.members.length, 2, 'the original history remains available to the team');
     previous = next;
   }

@@ -235,6 +235,13 @@ function foldTurnProcessRows(rows, turnId = '', turnLive = false, turnRunning = 
   };
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
+    if (row.delegate) {
+      flush(row.at);
+      const group = out.at(-1);
+      if (group?.kind === 'delegations') group.children.push(row);
+      else out.push({ id: `delegations:${row.id}`, kind: 'delegations', children: [row] });
+      continue;
+    }
     if (isTurnActivity(row)) {
       seg.push(row);
       continue;
@@ -2369,6 +2376,7 @@ export class AgentChat {
     }
     this.reparentTurnNodes(parent, displayRows);
     this.syncNodes(parent, displayRows, (it, previous) => {
+      if (it.kind === 'delegations') return this.delegations.makeGroup();
       if (it.kind === 'process') return this.makeProcessNode();
       if (it.kind === 'turn-images') {
         const { gallery, indexOf } = this.buildImageGallery(it.images);
@@ -2379,6 +2387,7 @@ export class AgentChat {
       }
       return this.itemNode(it, previous);
     }, (node, it) => {
+      if (it.kind === 'delegations') return this.delegations.updateGroup(node, it.children);
       if (it.kind === 'process') return this.updateProcessNode(node, it);
       if (it.kind === 'turn-images') {
         if (node._turnImagesKey === it.key) return true;
@@ -2540,7 +2549,6 @@ export class AgentChat {
       const programmatic = !!(this._revealingDisclosures || (e && this._suppressedProgrammaticToggle === e));
       if (e && this._suppressedProgrammaticToggle === e) this._suppressedProgrammaticToggle = null;
       this.revealProcessReads(proc, { programmatic });
-      for (const el of procBody.querySelectorAll('.delegate-row[open]')) el.entry.show();
     });
     return proc;
   }
@@ -2620,9 +2628,7 @@ export class AgentChat {
     if (failure.textContent !== failureText) failure.textContent = failureText;
     const failedStr = String(state.failed > 0);
     if (node.dataset.failed !== failedStr) node.dataset.failed = failedStr;
-    this.syncNodes(procBody, it.children, (child, previous) =>
-      child.delegate ? this.delegations.makeRow() : this.itemNode(child, previous), (childNode, child) => {
-      if (child.delegate || childNode.entry) return !!child.delegate && !!childNode.entry;
+    this.syncNodes(procBody, it.children, (child, previous) => this.itemNode(child, previous), (childNode, child) => {
       if (child.type === 'message') {
         return this.updateMessageNode(childNode, child);
       }
@@ -4280,6 +4286,7 @@ export class AgentChat {
   }
   renderRun(card) {
     this.renderBackgroundStatus?.(card);
+    this.delegations?.tick();
     const working = card?.state === 'working';
     const compacting = !!card?.compacting;
     const busy = working || compacting;
@@ -4297,7 +4304,7 @@ export class AgentChat {
     }
     const restore = !busy && (this.stopFocus || (typeof this.holdControlFocus === 'function' ? this.holdControlFocus(this.stopBtn) : null));
     if (!busy) {
-      this.stopRunTick?.();
+      this.syncRunTick?.(!!this.delegations?.timing);
       if (!this.runStatus.hidden) this.runStatus.hidden = true;
       this.syncStopControl();
       if (this.sendBtn.title !== '发送消息 · Enter') this.sendBtn.title = '发送消息 · Enter';
