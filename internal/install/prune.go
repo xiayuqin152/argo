@@ -141,7 +141,8 @@ func (l Layout) prune(previous, current string, keep ...string) error {
 	if err != nil {
 		return err
 	}
-	protected := map[string]bool{previous: true, filepath.Join(base, filepath.Base(current)): true}
+	current = filepath.Join(base, filepath.Base(current))
+	protected := map[string]bool{previous: true, current: true}
 	for _, exe := range keep {
 		protected[l.versionDir(exe)] = true
 	}
@@ -181,6 +182,11 @@ func (l Layout) prune(previous, current string, keep ...string) error {
 		if len(files) != 0 && !protected[dir] {
 			candidates[dir] = files
 		}
+	}
+	// On reinstall both link targets are current. Its recorded predecessor
+	// is still needed for rollback, even when nothing is running.
+	if previous == current {
+		delete(candidates, rollback[current])
 	}
 	for dir, old := range rollback {
 		if _, ok := candidates[old]; !ok {

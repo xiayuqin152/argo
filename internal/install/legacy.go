@@ -117,6 +117,10 @@ func (l Layout) RetireLegacy(inUse func() bool) (Legacy, error) {
 	if DirectAlias(l.Link, link) {
 		return LegacyKept, fmt.Errorf("%s 还是 %s 的别名，不能先删它", l.Link, link)
 	}
+	// Adoption may have failed even when there was no autostart to migrate.
+	if _, err := CheckedExecutable(l.Link); err != nil {
+		return LegacyKept, fmt.Errorf("无法使用新的安装链接：%w", err)
+	}
 	if inUse != nil && inUse() {
 		current, err := linkTarget(l.Link)
 		if err != nil {

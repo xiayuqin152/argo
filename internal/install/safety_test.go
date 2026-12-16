@@ -38,7 +38,10 @@ func TestStagedInstallPreservesOwnershipAndRollback(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			l := layout(t)
 			running := installVersion(t, l, "1")
-			current := installVersion(t, l, "2")
+			current, err := l.Install(binary(t, "#!/bin/sh\nexit 0\n"), "2")
+			if err != nil {
+				t.Fatal(err)
+			}
 			src := binary(t, "3")
 			sha, err := FileSHA(src)
 			if err != nil {
@@ -79,6 +82,17 @@ func TestStagedInstallPreservesOwnershipAndRollback(t *testing.T) {
 			}
 			if prev, err := os.Readlink(filepath.Join(dir, ref)); err != nil || prev != filepath.Join("..", filepath.Base(current)) {
 				t.Fatalf("wrong rollback reference %q: %v", prev, err)
+			}
+			// Reinstalling 3 releases the extra hold on 1, but 2 is still
+			// the last distinct installation for this link.
+			if _, err := l.Install(src, "3"); err != nil {
+				t.Fatal(err)
+			}
+			if err := exec.Command(filepath.Join(current, "argo")).Run(); err != nil {
+				t.Fatalf("lost rollback after reinstall: %v", err)
+			}
+			if _, err := os.Stat(running); !os.IsNotExist(err) {
+				t.Fatalf("obsolete version survived reinstall: %v", err)
 			}
 			installVersion(t, l, "4")
 			installVersion(t, l, "5")

@@ -903,6 +903,11 @@ func (s *supervisor) rollback(failed string, previous previousBinary, r result) 
 	if err != nil {
 		return "", err
 	}
+	// State restoration can outlive the executable we intend to restart.
+	// RestoreLink checks the installation, which may be a different image.
+	if err := prev.Check(); err != nil {
+		return "", fmt.Errorf("%w%s", err, note)
+	}
 	record := RolledBack{SHA256: s.upgradeSHA, Exe: failed, Reason: r.describe()}
 	if err := recordRolledBack(s.o.StateDir, record); err != nil {
 		s.logf("记录已回滚的版本失败：%v", err)

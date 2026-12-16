@@ -1188,14 +1188,20 @@ func TestRollbackKeepsAMovedLink(t *testing.T) {
 	}
 }
 
+func newRemovablePrevious(t *testing.T) *fixture {
+	t.Helper()
+	f := newUpgradeProbeFixture(t)
+	f.o.Exe = filepath.Join(f.dir, "old")
+	writeScript(t, f.o.Exe, `exec "$FAKE_TEST_EXE" "$@"`)
+	f.o.Env = append(f.o.Env, "FAKE_TEST_EXE="+os.Args[0])
+	return f
+}
+
 // A later install has switched the link to C and removed A while B is
 // under observation. Restart B without restoring state for A or starting C.
 func TestRollbackMissingPreviousRestartsCurrent(t *testing.T) {
-	f := newUpgradeProbeFixture(t)
-	old := filepath.Join(f.dir, "old")
-	writeScript(t, old, `exec "$FAKE_TEST_EXE" "$@"`)
-	f.o.Exe = old
-	f.o.Env = append(f.o.Env, "FAKE_TEST_EXE="+os.Args[0])
+	f := newRemovablePrevious(t)
+	old := f.o.Exe
 	f.o.BeforeRollback = func(string, os.FileInfo) (string, error) {
 		t.Error("attempted to restore state for a missing binary")
 		return "", nil
@@ -1267,12 +1273,33 @@ func TestRollbackUsesRelocatedOriginalOnly(t *testing.T) {
 
 func TestRollbackProbeErrorKeepsCandidate(t *testing.T) {
 	f := newUpgradeProbeFixture(t)
-	f.o.Env = append(f.o.Env, "FAKE_PLAN=upgrade,fail,ok")
 	f.o.BeforeRollback = func(string, os.FileInfo) (string, error) {
 		return "", errors.New("version --json failed")
 	}
+	checkFailedRollback(t, f, "version --json failed")
+}
+
+func TestRollbackLosesPreviousDuringStateRestore(t *testing.T) {
+	f := newRemovablePrevious(t)
+	f.o.BeforeRollback = func(string, os.FileInfo) (string, error) {
+		return "", os.Remove(f.o.Exe)
+	}
+	checkFailedRollback(t, f, f.o.Exe)
+	if _, err := os.Stat(f.o.Exe); !os.IsNotExist(err) {
+		t.Fatalf("old executable was not removed: %v", err)
+	}
+}
+
+func checkFailedRollback(t *testing.T, f *fixture, reason string) {
+	t.Helper()
+	f.o.Env = append(f.o.Env, "FAKE_PLAN=upgrade,fail,ok")
 	f.start()
-	f.waitFor("retry after failed rollback", 5*time.Second, func() bool { return f.up(3) })
+	f.waitFor("retry after failed rollback", 5*time.Second, func() bool {
+		return f.up(3) || len(mustReadRollbacks(t, f.state)) != 0
+	})
+	if history := mustReadRollbacks(t, f.state); len(history) != 0 {
+		t.Fatalf("recorded a failed rollback: %+v", history)
+	}
 	exes := f.exes()
 	if target, err := os.Readlink(f.o.Link); err != nil || target != exes[1] || exes[2] != target {
 		t.Fatalf("starts %v, link → %q, %v", exes, target, err)
@@ -1280,8 +1307,8 @@ func TestRollbackProbeErrorKeepsCandidate(t *testing.T) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	st := f.reports[len(f.reports)-1]
-	if st.Rollbacks != 0 || len(mustReadRollbacks(t, f.state)) != 0 || strings.Join(kinds(st.Events), ",") != "upgrade,crash" ||
-		!strings.Contains(st.Events[1].Message, "version --json failed") {
+	if st.Rollbacks != 0 || strings.Join(kinds(st.Events), ",") != "upgrade,crash" ||
+		!strings.Contains(st.Events[1].Message, reason) {
 		t.Fatalf("failed rollback: %+v", st)
 	}
 }
