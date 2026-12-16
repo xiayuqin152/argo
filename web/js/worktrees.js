@@ -71,15 +71,17 @@ function projectName(id) {
   return (app.projects || []).find((p) => p.id === id)?.name || id;
 }
 
-let mrSource = null;
-// main owns the optional integration boundary and injects the same read-only
-// badge source the overview uses. Without it, cleanup simply has no MR facet.
-export function initWorktreeProtection({ mr } = {}) { mrSource = mr || null; }
+let mrSource, draftSource;
+export function initWorktreeProtection({ mr, drafts }) {
+  mrSource = mr;
+  draftSource = drafts;
+}
 
 // Browser-owned context is read on demand from the current page and the saved
 // layouts of this host. MR badges are the sidebar's already-read cache: opening
 // cleanup never triggers a remote request or a directory scan.
 function localProtection() {
+  const drafts = draftSource(activeHostID());
   const layouts = (app.workspaces || []).map((ws) => {
     if (ws.id === app.wsId) return { ws, ui: app.ui };
     const raw = store.peek(storageSlot(LAYOUT_WS, activeHostID(), ws.id), null);
@@ -116,8 +118,10 @@ function localProtection() {
     const info = mrSource?.available?.() ? mrSource.info(path) : null;
     const mrReason = info?.mr ? M.mrKeepReason(info.mr) : null;
     const termReason = terminalReasonByPath.get(path);
-    if (!mrReason && !termReason) return { reasons: [], stamp: '[]' };
     const reasons = [mrReason, termReason].filter(Boolean);
+    const items = drafts.filter(d => d.path.startsWith(path + '/'))
+      .map(d => ({ label: d.path.slice(path.length + 1), stamp: d.version }));
+    if (items.length) reasons.push({ kind: 'editor', label: `${items.length} 个未保存的文件`, items });
     return { reasons, stamp: JSON.stringify(reasons) };
   };
 }
@@ -869,11 +873,12 @@ export async function openWorktrees({ projectId, filter } = {}) {
     const failed = [], removed = [];
     let fresh = null;
     const paths = entries.map((e) => e.path);
-    const currentLocal = localProtection();
     await whileRemovingRoots(paths, async () => {
       for (const entry of entries) {
-        if (localChanged(entry, currentLocal)) {
-          failed.push({ path: entry.path, error: '浏览器里的 MR 或最近上下文已变化，未删除，请重新复核' });
+        // Each preceding deletion awaited the server. A later row can
+        // have acquired a new draft while this dialog was in the background.
+        if (localChanged(entry)) {
+          failed.push({ path: entry.path, error: '文件草稿、MR 或最近上下文已变化，未删除，请重新复核' });
           continue;
         }
         const pid = M.projectFor(entry, state.project);
@@ -926,7 +931,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
   async function removeOne(entry, force) {
     const pid = M.projectFor(entry, state.project);
     if (!pid) { toast('无法确定这个工作树属于哪个项目', 'err'); return; }
-    if (localChanged(entry)) { toast('MR 或最近上下文已变化，未删除，请重新复核', 'warn'); await load(); return; }
+    if (localChanged(entry)) { toast('文件草稿、MR 或最近上下文已变化，未删除，请重新复核', 'warn'); await load(); return; }
     if (!force) {
       if (!await confirmDelete(entry)) return;
       // A safe entry can still become unsafe between list and delete; the
@@ -954,7 +959,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
   async function runSafe(entries, includeIgnored, staleOnly) {
     const currentLocal = localProtection();
     if (entries.some((e) => localChanged(e, currentLocal))) {
-      toast('有工作树的 MR 或最近上下文已变化，整批未删除，请重新复核', 'warn');
+      toast('有工作树的文件草稿、MR 或最近上下文已变化，整批未删除，请重新复核', 'warn');
       await load();
       return;
     }

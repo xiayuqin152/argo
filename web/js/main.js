@@ -36,7 +36,7 @@ import * as files from './file-explorer.js';
 import * as agentHistory from './agent-history.js';
 import { initDelegatesPanel } from './delegates-panel.js';
 import { openSkills } from './skills.js';
-import { openFileView } from './file-view.js';
+import { openFileView, fileDrafts } from './file-view.js';
 import * as agents from './agents.js';
 import { refreshLaunches } from './launches.js';
 import * as overview from './overview.js';
@@ -1583,7 +1583,7 @@ setMrProvider((root) => {
 // WN: the workspace details popover reads an internal MR link's state and
 // opens the existing MR detail through the same adapter boundary.
 initWorkspaceNotes({ mr: workspaceNoteMR });
-initWorktreeProtection({ mr: overviewMrSource });
+initWorktreeProtection({ mr: overviewMrSource, drafts: fileDrafts });
 // OR-026 / D81: one key walks the Agents that need the user (waiting, error,
 // stuck, finished unseen; attention.js). Inside a Mac shell that owns the
 // queue (attention.next) the shell picks the target across every connected

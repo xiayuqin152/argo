@@ -30,6 +30,17 @@ const WATCH_MS = 2500;
 // File panes are disposed on workspace/host navigation. Drafts share the
 // page's lifetime, keyed by their original host and file, rather than the DOM.
 const textDrafts = new Map();
+let draftVersion = 0;
+
+// Hidden files and other workspaces on this host can still own a draft.
+// Cleanup needs only its path and edit sequence, never the document text.
+export function fileDrafts(hostID) {
+  const files = [];
+  for (const { file, version } of textDrafts.values()) {
+    if (file.hostID === hostID) files.push({ path: file.path, version });
+  }
+  return files;
+}
 window.addEventListener('beforeunload', (e) => {
   if ([...textDrafts.values()].some(({ edit }) => edit.dirty || edit.saving)) { e.preventDefault(); e.returnValue = ''; }
 });
@@ -631,7 +642,7 @@ class FilePane {
     }
   }
   rememberDraft(saveNote = '') {
-    if (this.edit.dirty || this.edit.saving) textDrafts.set(this.draftKey, { edit: this.edit, applySourceInput: this.applySourceInput, saveNote });
+    if (this.edit.dirty || this.edit.saving) textDrafts.set(this.draftKey, { file: this.file, version: ++draftVersion, edit: this.edit, applySourceInput: this.applySourceInput, saveNote });
     else textDrafts.delete(this.draftKey);
   }
   notifySaveResult(note, { reloaded = false, transient = false } = {}) {
