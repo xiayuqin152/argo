@@ -407,12 +407,7 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.Op == "find" && a["scroll"] == true {
-		spec.readOnly = false
-	}
-	if p.Op == "screenshot" && screenshotMutates(a) {
-		spec.readOnly = false
-	}
+	spec.readOnly = commandReadOnly(p.Op, a)
 	if p.Op == "tabs" {
 		h.mu.Lock()
 		v := h.callerTabsStateLocked(c)
@@ -429,16 +424,11 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 			// A tab filter must not reveal another session's or the user's
 			// downloads; without a tab the workspace-wide list is unchanged.
 			h.mu.Lock()
-			t := h.findLocked(tab)
-			if t == nil || t.WS != c.WS {
-				h.mu.Unlock()
-				return nil, fault(404, "tab_not_found", "找不到本 workspace 的标签")
-			}
-			if !h.canOperateLocked(c, t) {
-				h.mu.Unlock()
-				return nil, foreignPageFault()
-			}
+			_, err := h.commandPageLocked(c, tab, p.Op)
 			h.mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
 		}
 		return h.listDownloads(ctx, c.WS, tab, a)
 	}
@@ -448,17 +438,13 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 			return nil, usage("标签 id 应形如 t1")
 		}
 		h.mu.Lock()
-		t := h.findLocked(id)
-		if t == nil || t.WS != c.WS {
+		t, err := h.commandPageLocked(c, id, p.Op)
+		if err != nil {
 			h.mu.Unlock()
-			return nil, fault(404, "tab_not_found", "找不到本 workspace 的标签")
-		}
-		if !h.canOperateLocked(c, t) {
-			h.mu.Unlock()
-			return nil, foreignPageFault()
+			return nil, err
 		}
 		changed := h.activateLocked(c, t)
-		err := h.saveLocked()
+		err = h.saveLocked()
 		tab := *t
 		h.mu.Unlock()
 		if err != nil {
@@ -537,18 +523,10 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 			return nil, usage("标签 id 应形如 t1")
 		}
 	}
-	t := h.findLocked(id)
-	if t == nil || t.WS != c.WS {
+	t, err := h.commandPageLocked(c, id, p.Op)
+	if err != nil {
 		h.mu.Unlock()
-		return nil, fault(404, "tab_not_found", "找不到本 workspace 的标签")
-	}
-	if !h.canOperateLocked(c, t) {
-		h.mu.Unlock()
-		return nil, foreignPageFault()
-	}
-	if !c.User && c.owner() != "user" && p.Op == "close" && t.Owner != c.owner() {
-		h.mu.Unlock()
-		return nil, fault(403, "forbidden", "只能关闭你自己打开的标签")
+		return nil, err
 	}
 	if p.Op == "ask-user" && h.asks[id] {
 		h.mu.Unlock()
@@ -648,6 +626,29 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 		h.notePage(c, id, obj)
 	}
 	return obj, nil
+}
+
+// A page hand-off allows operation but not closing another owner's page.
+func (h *Hub) commandPageLocked(c Caller, id, op string) (*Tab, error) {
+	t := h.findLocked(id)
+	if t == nil || t.WS != c.WS {
+		return nil, faultFor("tab_not_found", "找不到本 workspace 的标签")
+	}
+	if !h.canOperateLocked(c, t) {
+		return nil, foreignPageFault()
+	}
+	if op == "close" && !c.User {
+		if owner := c.owner(); owner != "user" && t.Owner != owner {
+			return nil, faultFor("forbidden", "只能关闭你自己打开的标签")
+		}
+	}
+	return t, nil
+}
+
+// Apply the same takeover rules before and during dispatch.
+func commandReadOnly(op string, args map[string]any) bool {
+	return ops[op].readOnly && !(op == "find" && args["scroll"] == true) &&
+		!(op == "screenshot" && screenshotMutates(args))
 }
 
 // commandTimeout covers the operation's own wait and the work before its reply.
@@ -797,7 +798,7 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 	if timeout, ok := a["timeout"]; ok {
 		openArgs["timeout"] = timeout
 	}
-	res, commandID, err := h.callHost(ctx, c, hs, token, id, c.WS, "open", openArgs, commandTimeout(p, a), rev, &pending)
+	res, commandID, err := h.callHost(ctx, c, hs, token, id, "open", openArgs, commandTimeout(p, a), rev, &pending)
 	if err != nil {
 		h.rollbackOpen(hs, commandID, id, "revoked")
 		return nil, err
@@ -887,17 +888,20 @@ func (h *Hub) activity(c Caller, tab, op string) { h.activityClaim(c, tab, op, "
 // carries the claim token the page that opened the link holds.
 func (h *Hub) activityClaim(c Caller, tab, op, claim string) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
 	group := ""
 	if t := h.findLocked(tab); t != nil {
 		group = t.Group
-		h.used[tab] = h.now()
+		h.used[tab] = now
 	}
-	h.mu.Unlock()
-	ev := map[string]any{"type": "browserActivity", "run": c.Run, "terminal": c.Terminal, "session": c.key(), "group": group, "tab": tab, "op": op, "at": h.now().UTC().Format(time.RFC3339Nano)}
-	if claim != "" {
-		ev["claim"] = claim
-	}
-	h.publishEvent(c.WS, ev)
+	h.publishWSLocked(c.WS, func() []byte {
+		ev := map[string]any{"type": "browserActivity", "run": c.Run, "terminal": c.Terminal, "session": c.key(), "group": group, "tab": tab, "op": op, "at": now.UTC().Format(time.RFC3339Nano)}
+		if claim != "" {
+			ev["claim"] = claim
+		}
+		return eventBytes(c.WS, ev)
+	})
 }
 
 func (h *Hub) command(ctx context.Context, c Caller, tab, op string, args map[string]any, dur time.Duration) (map[string]any, *host, string, int64, error) {
@@ -909,7 +913,7 @@ func (h *Hub) command(ctx context.Context, c Caller, tab, op string, args map[st
 	}
 	rev := h.state.Revision
 	h.mu.Unlock()
-	res, id, err := h.callHost(ctx, c, hs, token, tab, c.WS, op, args, dur, rev, nil)
+	res, id, err := h.callHost(ctx, c, hs, token, tab, op, args, dur, rev, nil)
 	return res.obj, hs, token, id, err
 }
 

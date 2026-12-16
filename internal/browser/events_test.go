@@ -2,10 +2,12 @@ package browser
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"loom/internal/auth"
 	"loom/internal/events"
 	"loom/internal/events/eventstest"
 )
@@ -25,39 +27,68 @@ func tabsOf(t *testing.T, f eventstest.Frame) []Tab {
 	return d.Tabs
 }
 
-// Subscribing is how a page gets a workspace's directory: the snapshot is the
-// current one, so a directory that changed while the page showed another
-// workspace is fresh when it comes back, and a workspace the page left no
-// longer sends it anything.
+// Both windows share a host. One stays on w1 while the other leaves and
+// returns. A host reconnect keeps the directory but drops the old grant.
 func TestBrowserFeedSnapshotIsCurrentWhenSwitchingBack(t *testing.T) {
 	t.Parallel()
-	e := newBrokerEnv(t)
-	f := e.dial(t)
-	defer f.conn.CloseNow()
-	e.waitReady(t, f)
-	c := e.window(t)
+	e, f := grantPipeEnv(t)
+	feeds := events.New()
+	t.Cleanup(feeds.Close)
+	e.h.Feed(feeds)
+	mux := http.NewServeMux()
+	feeds.Register(mux)
+	handler := auth.New(brokerToken, auth.MemorySessions(brokerToken)).Wrap(mux)
+	window := func() *eventstest.Client {
+		return eventstest.Dial(t, "127.0.0.1", eventstest.Header("127.0.0.1", brokerToken), pipeHTTPClient(serveBrowserPipe(t, handler)))
+	}
+	c, other := window(), window()
+	other.Subscribe("browser", "w1", nil)
+	other.NextData("browser", "tabs", 5*time.Second)
 	c.Subscribe("browser", "w1", nil)
 	if first := c.NextData("browser", "tabs", 5*time.Second); len(tabsOf(t, first)) != 0 || first.WS != "w1" {
 		t.Fatalf("w1 starts empty: %+v %s", first, first.Data)
 	}
-	c.Subscribe("browser", "w2", nil)
-	if second := c.NextData("browser", "tabs", 5*time.Second); second.WS != "w2" {
+	sub := c.Subscribe("browser", "w2", nil)
+	if second := c.NextData("browser", "tabs", 5*time.Second); second.WS != "w2" || second.Sub != sub {
 		t.Fatalf("w2 snapshot: %+v", second)
 	}
-	// While the page shows w2, a tab appears in w1.
-	f.adoptTab("w1", "https://a/")
-	c.Quiet(200 * time.Millisecond) // nothing about w1 reaches a window showing w2
+	tab := f.adoptTab("w1", "https://a/")
+	f.readType("catalog")
+	if live := other.Next(5 * time.Second); live.WS != "w1" || len(tabsOf(t, live)) != 1 {
+		t.Fatalf("stationary window: %+v", live)
+	}
+	f.adoptTab("w2", "https://b/")
+	f.readType("catalog")
+	if live := c.Next(5 * time.Second); live.WS != "w2" || live.Sub != sub || len(tabsOf(t, live)) != 1 {
+		t.Fatalf("switched window: %+v", live)
+	}
 	c.Subscribe("browser", "w1", nil)
 	back := c.NextData("browser", "tabs", 5*time.Second)
 	if back.WS != "w1" || len(tabsOf(t, back)) != 1 || tabsOf(t, back)[0].URL != "https://a/" {
 		t.Fatalf("w1 after switching back: %+v %s", back, back.Data)
 	}
-	// Live events of the current workspace keep coming; the other one's do not.
-	f.adoptTab("w2", "https://b/")
-	c.Quiet(200 * time.Millisecond)
-	f.adoptTab("w1", "https://c/")
-	if live := c.NextData("browser", "tabs", 5*time.Second); live.WS != "w1" || len(tabsOf(t, live)) != 2 {
-		t.Fatalf("live w1: %+v %s", live, live.Data)
+	checkHost := func(connected, ready, available bool) {
+		t.Helper()
+		for _, win := range []*eventstest.Client{c, other} {
+			frame := win.Next(5 * time.Second)
+			host, _ := decodeActivity(t, frame.Data)["host"].(map[string]any)
+			if frame.DataType() != "host" || frame.WS != "w1" || host["connected"] != connected || host["ready"] != ready || host["available"] != available {
+				t.Fatalf("host: %+v %s", frame, frame.Data)
+			}
+		}
+	}
+	f.grant("w1")
+	checkHost(true, true, true)
+	f.conn.CloseNow()
+	checkHost(false, false, false)
+	f = e.dialPipe(t)
+	checkHost(true, false, false)
+	checkHost(true, true, false)
+	f.send(map[string]any{"type": "notice", "tab": tab.ID, "message": "back"})
+	for _, win := range []*eventstest.Client{c, other} {
+		if live := win.Next(5 * time.Second); live.WS != "w1" || live.DataType() != "notice" || decodeActivity(t, live.Data)["tab"] != tab.ID {
+			t.Fatalf("after reconnect: %+v %s", live, live.Data)
+		}
 	}
 }
 

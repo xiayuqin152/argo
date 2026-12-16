@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"loom/internal/artifact"
 	"loom/internal/gitx"
@@ -71,9 +72,11 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("Cache-Control", "private, no-store")
-	// SectionReader pins the response length: a growing log cannot bypass
-	// the size limit. ServeContent also supports HEAD and bounded ranges.
-	http.ServeContent(w, r, st.Name(), st.ModTime(), io.NewSectionReader(f, 0, st.Size()))
+ w.Header().Set("X-Loom-File-Stamp", previewStamp(st))
+	// Pin the length so a growing file cannot bypass the limit. A replacement
+	// can share the same HTTP date, so don't validate cached bytes or ranges
+	// with the file's modification time.
+	http.ServeContent(w, r, st.Name(), time.Time{}, io.NewSectionReader(f, 0, st.Size()))
 }
 
 func (s *Server) downloadPath(ws workspace.Workspace, path, terminal string) (string, bool, error) {

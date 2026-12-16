@@ -765,7 +765,7 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 
 async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNavigation(), valid = () => true, bootPrefetched = null, provisional = false } = {}) {
   if (!intent() || !valid()) return false;
-  sidebar.revealWorkspace(id);
+  sidebar.revealWorkspace(id, { preserveFilter: true });
   closeMenu();
   closeTabSearch();
   closeSettingsForNavigation();
