@@ -168,10 +168,11 @@ await mod.link(async (path) => {
 await mod.evaluate();
 
 const attack = '<img src=x onerror="throw 1"><script>throw 2</script>';
+const sessionInfo = { toTerminal: a => focused.push(a.terminal) };
 const card = extras[0]({ task: { id: 't1', state: 'running', outcome: 'blocked', autonomy: 'readonly', workdir: '/repo',
   progress: attack, question: { id: 't1:r0:2', question: { text: attack } }, unacked: 1,
   artifacts: [{ path: 'notes.md', label: attack }], report: null,
-} }, { run: 'lead', terminal: 'term1' }, { detail: true, open() {} });
+} }, { run: 'lead', terminal: 'term1' }, { pane: sessionInfo, detail: true, open() {} });
 assert.ok(card.textContent.includes(attack));
 assert.ok(walk(card).some((n) => n.attrs?.title === '权限级别' && n.textContent === '只读'), 'the level badge uses the shared name');
 assert.ok(card.textContent.includes('未确认 1'));
@@ -232,7 +233,7 @@ assert.equal(opened, 'task:t9');
 // focuses that terminal and does not open the member.
 opened = null;
 const asked = extras[0]({ task: { id: 't8', state: 'running', outcome: 'running', autonomy: 'full', workdir: '/repo', question: { id: 'q8', question: { text: 'Q' } }, report: null } },
-  { run: 'lead', terminal: 'term8' }, { detail: false, open: (id) => { opened = id; } });
+  { run: 'lead', terminal: 'term8' }, { pane: sessionInfo, detail: false, open: (id) => { opened = id; } });
 const focusedBefore = focused.length;
 walk(asked).find((n) => n.tagName === 'button' && n.textContent === '切到 Lead').events.click({ stopPropagation() {} });
 assert.deepEqual([focused.slice(focusedBefore), opened], [['term8'], null]);

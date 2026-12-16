@@ -697,11 +697,22 @@ export function openDrawer(run, { member = null, intent = beginNavigation(), val
 bus.on('agent-session-view', ({ run, view, member, intent } = {}) => {
   if (!openDrawer(run, { member, intent })) return;
   const selector = { error: '.dr-fail, .heal', ask: '.ask' }[view];
-  if (selector) inspector.body.querySelector(selector)?.scrollIntoView({ block: 'nearest' });
+  if (selector) inspector.reveal(selector);
 });
 
+export function closeDrawer(restoreFocus = true) {
+  if (!inspector) return false;
+  inspector.close(restoreFocus);
+  return true;
+}
+
+// A clicked artifact can open a file tab or a native preview. Only leave
+// session info for the actual workspace navigation.
+bus.on('file-selected', () => closeDrawer(false));
+bus.on('code-diff', () => closeDrawer(false));
+
 export function toggleDrawer() {
-  if (inspector) { inspector.close(); return true; }
+  if (closeDrawer()) return true;
   const ctx = app.ui.ctx;
   const list = [...app.agents.values()];
   const current = focusedPane()?.agent;
@@ -784,6 +795,15 @@ class SessionInfo {
   }
   close(restoreFocus = true) {
     this.dialog.close(null, { restoreFocus });
+  }
+  reveal(selector) {
+    const target = this.body.querySelector(selector);
+    this.revealAfterLoad = !target && this.loading ? selector : null;
+    target?.scrollIntoView({ block: 'nearest' });
+  }
+  toTerminal(a) {
+    this.close(false);
+    return openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws });
   }
   detailVisible() { return !this.disposed && !document.hidden && this.body.isConnected; }
   ensureOpen() {
@@ -1168,6 +1188,7 @@ class SessionInfo {
         || this.body.querySelector('[data-key="member-list"]') || this.body;
       next.focus({ preventScroll: true });
     }
+    if (this.revealAfterLoad && !this.loading) this.reveal(this.revealAfterLoad);
     startClock();
   }
 }
@@ -1199,10 +1220,7 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
       ], { anchor, label: '会话操作' });
     };
     body.append(h('div.asp-actions',
-      a.terminal ? h('button.btn.sm', { type: 'button', title: '切到这个 Agent 的终端', onclick: () => {
-        p.close(false);
-        openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws });
-      } }, '切到终端') : null,
+      a.terminal ? h('button.btn.sm', { type: 'button', title: '切到这个 Agent 的终端', onclick: () => p.toTerminal(a) }, '切到终端') : null,
       h('button.btn.sm', { type: 'button', title: '重命名这个 Agent', onclick: () => renameAgentFromPane(p) }, '重命名'),
       ...(leader ? teamHeaderExtras.map(fn => fn(p, d)).filter(Boolean) : []),
       h('button.btn.sm', { type: 'button', 'aria-label': '更多会话操作', 'aria-haspopup': 'menu', onclick: sessionOptions }, '更多')));
@@ -1242,7 +1260,7 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
       // B-01: answered on the page (log in, then 「完成」), never by typing here.
       body.append(h('div.ask', { role: 'alert' },
         h('b', icon('question'), '等你在浏览器里操作'), h('div.q', a.ask.text || '等你在浏览器里操作'),
-        h('div.opts', h('button.btn.sm', { type: 'button', onclick: async () => { if (!(await showTab(a.ask.tab, a.run))) toast('这个浏览器标签已经关闭', 'warn'); } }, '打开标签'))));
+        h('div.opts', h('button.btn.sm', { type: 'button', onclick: async () => { if (await showTab(a.ask.tab, a.run)) p.close(false); else toast('这个浏览器标签已经关闭', 'warn'); } }, '打开标签'))));
     } else if (a.state === 'waiting' && a.ask) {
       const choices = askChoices(a.ask), labels = askLabels(a.ask);
       const risk = askRiskClass(a.ask);
@@ -1259,8 +1277,8 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
         h('div.opts' + (choices.options.some((o) => o.note) ? '.with-notes' : ''),
           ...(a.terminal ? choices.options.map((o) => h('button.btn.sm.ask-opt', { type: 'button', title: o.note || o.label, dataset: { key: 'ask:' + o.label }, onclick: async () => { if (await answerAsk(a, o.label, p) && p.selected === null) focusTerminal(a.terminal); } },
             h('span.ask-opt-label', o.label), o.note ? h('span.ask-opt-note', o.note) : null)) : []),
-          choices.plan ? h('button.btn.sm', { type: 'button', title: '只读查看 Agent 写好的计划；批准仍在终端里', onclick: () => openPlan({ run: a.run, ws: a.ws, terminal: a.terminal, ctx: a.context, plan: choices.plan, toTerminal: () => openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws }) }) }, icon('eye'), '查看计划') : null,
-          a.terminal ? h('button.btn.sm', { type: 'button', dataset: { key: 'ask-terminal' }, onclick: () => openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws }) }, labels.go) : null),
+          choices.plan ? h('button.btn.sm', { type: 'button', title: '只读查看 Agent 写好的计划；批准仍在终端里', onclick: () => openPlan({ run: a.run, ws: a.ws, terminal: a.terminal, ctx: a.context, plan: choices.plan, toTerminal: () => p.toTerminal(a) }) }, icon('eye'), '查看计划') : null,
+          a.terminal ? h('button.btn.sm', { type: 'button', dataset: { key: 'ask-terminal' }, onclick: () => p.toTerminal(a) }, labels.go) : null),
         a.terminal && a.ask.questionID && !choices.note && !choices.plan ? askReply(p, a) : null));
     }
     const following = !!app.ui.follow?.[a.run] && hasCap(CAP.editor);
@@ -1351,7 +1369,7 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
   }
   const commits = a ? commitsList(a, d) : null;
   if (commits) body.append(commits);
-  const same = sameFileSection(d, { ctx: contextOfRun(p.run), openMember: (id) => p.openMember(id) });
+  const same = sameFileSection(d, { ctx: contextOfRun(p.run), leave: () => p.close(false), openMember: (id) => p.openMember(id) });
   if (same) body.append(same);
   const fx = effectsSection(p, d, a);
   if (fx) body.append(fx);
@@ -1389,7 +1407,7 @@ function effectsSection(p, d, a) {
   const rows = h('div.agent-list', { role: 'list', 'aria-label': '对外操作' });
   for (const e of list) {
     const r = effectRow(e);
-    const open = () => { if (e.agent) p.openMember(e.agent); else if (a?.terminal) return openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws }); else toast('这个 Agent 没有可打开的终端', 'warn'); };
+    const open = () => { if (e.agent) p.openMember(e.agent); else if (a?.terminal) return p.toTerminal(a); else toast('这个 Agent 没有可打开的终端', 'warn'); };
     rows.append(h('div.list-row.effect-row', {
       role: 'listitem', tabindex: '0', dataset: { kind: r.kind }, title: [r.text, r.failed ? '执行失败' : '', e.agent ? '查看这个成员' : '切到终端查看'].filter(Boolean).join('\n'),
       'aria-label': [r.time, r.who, r.what, r.failed ? '失败' : '', r.text].filter(Boolean).join('，'),
@@ -1712,7 +1730,7 @@ export function openChange(ch, ctx, terminal) {
     const file = { hostID: activeHostID(), ws: app.wsId, ctx: agentContext(app.ws, ch.path, ctx), path: ch.path, terminal };
     import('./file-links.js').then((m) => m.openLocalPath(file, { intent }), (e) => toastError('打开文件失败：', e));
   }
-  else bus.emit('open-path', { ctx, path: ch.path, terminal });
+  else { closeDrawer(false); bus.emit('open-path', { ctx, path: ch.path, terminal }); }
 }
 function changeRow(a, ch, ctx, rel) {
   const action = openAction(ch);

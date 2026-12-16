@@ -110,7 +110,7 @@ try {
       let buffer = ''; peer.setEncoding('utf8'); peer.on('data', (b) => { buffer += b; let i; while ((i = buffer.indexOf('\n')) >= 0) {
         const msg = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1);
         if (msg.type === 'open') opened.push({ root, ...msg });
-        if (msg.id) peer.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
+        if (msg.id) peer.write(JSON.stringify({ id: msg.id, result: msg.type === 'editor_status' ? { dirty: 0, appearance: msg.appearance } : {} }) + '\n');
       } });
       peer.write(JSON.stringify({ type: 'hello', workspaceFile, folders }) + '\n');
       connections.set(workspaceFile, peer);
@@ -153,7 +153,7 @@ try {
   await ev(`pane.focus(); links.find(l=>l.text===${JSON.stringify(pdf)}).activate(new MouseEvent('click',{clientX:200,clientY:200}))`);
   assert.equal(await ev('!!document.querySelector(".artifact-frame")'), false, 'a plain click does not preview');
   const items = await until('file menu', async () => { const m = await menuItems(); return m.length ? m : false; });
-  assert.deepEqual(items.map((x) => x.replace(/(Ctrl|⌘)\+点击$/, '')), ['在 Argo 标签页打开', '预览', '在 VS Code 中打开', '下载', '在所在目录新建终端', '复制路径', '复制相对路径'], 'file menu: ' + items.join('|'));
+  assert.deepEqual(items.map((x) => x.replace(/(Ctrl|⌘)\+点击$/, '')), ['在 Argo 标签页打开', '在文件树中定位', '预览', '在 VS Code 中打开', '下载', '在所在目录新建终端', '复制路径', '复制相对路径'], 'file menu: ' + items.join('|'));
   await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
   await until('menu closed, keys back in the terminal', () => ev(`!document.querySelector('[role=menu]') && document.activeElement === pane.term.textarea`));
   // 复制相对路径 is relative to the deepest workspace root.

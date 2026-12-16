@@ -498,8 +498,8 @@ try {
   await until(`!document.querySelector('${infoDialog}')`, '关闭会话信息');
   await ev(`window.__details['${run1}'] = { ...window.__details['${run1}'], members: [] }; __emitSession('${run1}', 'team')`);
   await until(`!document.querySelector('.session-info .agent-list') && [...document.querySelectorAll('.session-info .list-row')].some(e => e.textContent.includes('app.js') && e.querySelector('.plus'))`, '没有子代理时显示自己的改动');
-  await key('Escape');
-  await until(`!document.querySelector('${infoDialog}')`, '返回会话');
+  await ev(`document.querySelector('.session-info [data-loom-path$="app.js"]').click()`);
+  await until(`!document.querySelector('${infoDialog}')`, '打开文件时会话信息让出工作区');
   await ev(`window.__details['${run1}'] = ${JSON.stringify(detail1)}`);
   ok(await ev(noTabs), '反复打开和关闭不改变标签布局');
   console.log('3. 终端标签原位重命名：保存/取消/空值/IME/刷新与 blur 焦点');

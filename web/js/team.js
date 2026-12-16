@@ -20,7 +20,7 @@ import { addSettingsSection } from './settings.js';
 import { memberExtras, memberOrder, teamHeaderExtras, contextOfRun, openChange } from './agents.js';
 import { memberModel, teamMembers, teamExecutionById } from './team-search-model.js';
 import { openAction, reportedScope } from './changes-model.js';
-import { registerPaneType, addPane, revealPane, notePaneFocus, paneOf, allPanes, focusTerminal, openTerminal, visiblePane, closePane } from './terminals.js';
+import { registerPaneType, addPane, revealPane, notePaneFocus, paneOf, allPanes, focusTerminal, visiblePane, closePane } from './terminals.js';
 import { createPaneCloseButton } from './pane-close.js';
 import { toast, modal, confirmDialog, contextMenu, toastError } from './ui.js';
 import { sourceLabel, sessionHomeLabel, levelBlocked } from './clis.js';
@@ -1277,7 +1277,7 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
       mutation ? h('span.tc-badge.tc-mutation.' + mutation.tone, { title: mutation.title }, mutation.text) : null,
       h('button.btn.sm.tc-more', { type: 'button', title: '更多操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (e) => { e.stopPropagation(); taskMoreMenu(c, e.currentTarget); } }, '更多'),
       // AG-21 (next's list card): the question is the Lead's to answer.
-      c.question && a.terminal ? h('button.btn.sm', { type: 'button', title: '由 Lead 回答（argo task reply）：切到 Lead 的终端', onclick: (e) => { e.stopPropagation(); return openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws }); } }, '切到 Lead') : null,
+      c.question && a.terminal ? h('button.btn.sm', { type: 'button', title: '由 Lead 回答（argo task reply）：切到 Lead 的终端', onclick: (e) => { e.stopPropagation(); return pane.toTerminal(a); } }, '切到 Lead') : null,
       h('span.tc-line' + (line.tone ? '.' + line.tone : ''), line.text),
       c.model ? h('span.tc-badge', { title: '任务选择的模型' }, c.model) : null,
       historyToggle(m, a, refresh),
@@ -1349,7 +1349,7 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
   // AG-21: a worker's question is the Lead's to answer (loomd task reply).
   if (c.question) card.append(h('div.tc-hint', { title: c.question.id }, '待答复：' + c.question.question.text),
     h('div.tc-hint.tc-who', '由 Lead 回答（argo task reply）',
-      a.terminal ? h('button.btn.sm', { type: 'button', title: '切到 Lead 的终端', onclick: (e) => { e.stopPropagation(); return openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws }); } }, '切到 Lead') : null));
+      a.terminal ? h('button.btn.sm', { type: 'button', title: '切到 Lead 的终端', onclick: (e) => { e.stopPropagation(); return pane.toTerminal(a); } }, '切到 Lead') : null));
   if (c.blockers?.length) card.append(h('div.tc-hint', '阻塞：' + c.blockers.join('；')));
   if (c.blockedReason) card.append(h('div.tc-hint', '依赖阻塞：' + c.blockedReason));
   if (c.queueMessage && !c.blockedReason) card.append(h('div.tc-hint', '排队：' + c.queueMessage));

@@ -25,7 +25,7 @@ export function overlapChip(card) {
 
 // ctx: the context whose editor opens the diffs; openMember(id) opens a
 // member of this team inside the pane.
-export function sameFileSection(d, { ctx, openMember }) {
+export function sameFileSection(d, { ctx, leave, openMember }) {
   const rows = sameFileRows(d);
   if (!rows.length) return null;
   const list = h('div.agent-list', { role: 'list', 'aria-label': '同改文件' });
@@ -36,7 +36,7 @@ export function sameFileSection(d, { ctx, openMember }) {
       ? [...r.members.flatMap((m, i) => [i ? '、' : null, m.id === null || m.id === undefined ? h('span', m.name)
         : h('button.sf-link', { type: 'button', title: `查看 ${m.name}`, onclick: () => openMember(m.id) }, m.name)]), ' 都改过']
       : ['也被 ', ...r.agents.flatMap((a, i) => [i ? '、' : null,
-        h('button.sf-link', { type: 'button', title: `切到 ${a.title || 'Agent'}`, onclick: () => gotoAgent(a.run) }, a.title || 'Agent')]), ' 改过'];
+        h('button.sf-link', { type: 'button', title: `切到 ${a.title || 'Agent'}`, onclick: () => { leave(); gotoAgent(a.run); } }, a.title || 'Agent')]), ' 改过'];
     list.append(h('div.list-row.same-file', { role: 'listitem', dataset: { kind: r.kind } },
       h('button.sf-link.same-file-name', { type: 'button', title: `${r.path}\n点击查看 diff`, 'aria-label': `查看 ${r.rel || r.name} 的 diff`, onclick: diff },
         icon('diff'), basename(r.path) || r.name),

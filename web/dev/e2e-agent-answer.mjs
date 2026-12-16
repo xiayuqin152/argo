@@ -529,7 +529,7 @@ async function runEngine(pw, engine) {
       // lists that job's calls of the workspace's Agents by time, each with its
       // Agent. FT40-04: a row copies its Bash command verbatim and puts it into
       // a new shell terminal without running it (bash: bracketed paste).
-      await ev(`__loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
+      await ev(`__loom.agents.closeDrawer(false); __loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
       fs.rmSync(path.join(HOME, 'ran-mark'), { force: true });
       await ev(`new Promise((r) => __loom.term.paneOf(${JSON.stringify(claude.id)}).term.write('\\r\\n$ extcli gpcp sdp command execute --job-id 1605069 --command uptime\\r\\n', r))`);
       await until(() => ev(`(async () => { const p = __loom.term.paneOf(${JSON.stringify(claude.id)}), b = p.term.buffer.active, all = [];
@@ -592,7 +592,7 @@ async function runEngine(pw, engine) {
     }
 
     // 8. FT17-03: a terminal path's menu and peek copy its Codebase link (loomd builds it).
-    await ev(`__loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
+    await ev(`__loom.agents.closeDrawer(false); __loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
     await ev(`new Promise((r) => __loom.term.paneOf(${JSON.stringify(claude.id)}).term.write('\\r\\n问题在 src/rate.go:3\\r\\n', r))`);
     const linkOf = async () => until(() => ev(`(async () => { const p = __loom.term.paneOf(${JSON.stringify(claude.id)}), b = p.term.buffer.active, all = [];
       for (let y = 1; y <= b.length; y++) all.push(...await p.linksOf(y));
@@ -781,7 +781,7 @@ async function runEngine(pw, engine) {
     // 11. FT93-01: step back through the turns, mark conclusions (one only the
     // selected part), list them in the session pane, copy all, jump back.
     const transcriptBefore = fs.readFileSync(claudeTranscript(), 'utf8');
-    await ev(`__loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
+    await ev(`__loom.agents.closeDrawer(false); __loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
     await clickEl(`__loom.term.paneOf(${JSON.stringify(claude.id)}).moreBtn`);
     await page.getByRole('menuitem', { name: '查看本轮回答' }).click();
     await until(() => ev(`!!document.querySelector('.answer-dialog .answer-nav')`), '回答层有上一轮/下一轮');
@@ -850,11 +850,11 @@ async function runEngine(pw, engine) {
     // BG122-01: a broken conclusions file is set aside with a notice; marking works again at once.
     const ccFile = path.join(env.XDG_STATE_HOME, 'loom', 'sessions', claude.run, 'conclusions.json');
     fs.writeFileSync(ccFile, '{broken');
-    await ev(`__loom.term.allPanes().find((p) => p.kind === 'agent-session' && p.run === ${JSON.stringify(claude.run)}).load()`);
+    await ev(`__loom.agents.closeDrawer(); __loom.agents.openDrawer(${JSON.stringify(claude.run)})`);
     await until(() => ev(`[...document.querySelectorAll('.cc-notice')].some((x) => x.offsetParent && x.textContent.includes('已隔离') && x.textContent.includes('argo state'))`), '结论文件坏了：提示已隔离与恢复办法');
     ok(fs.readdirSync(path.dirname(ccFile)).some((f) => f.startsWith('conclusions.json.invalid-')), '坏文件原样隔离在旁边');
     await shot('conclusions-notice');
-    await ev(`__loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
+    await ev(`__loom.agents.closeDrawer(false); __loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
     await clickEl(`__loom.term.paneOf(${JSON.stringify(claude.id)}).moreBtn`);
     await page.getByRole('menuitem', { name: '查看本轮回答' }).click();
     await until(() => ev(`!!document.querySelector('.answer-dialog .answer-keep')`), '回答层');
@@ -864,6 +864,7 @@ async function runEngine(pw, engine) {
     await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(claude.run)})`);
     await until(async () => (await ccRows())?.length === 1 && await ev(`![...document.querySelectorAll('.cc-notice')].some((x) => x.offsetParent)`), '新列表出现、提示消失');
     ok(true, '结论文件坏了不会卡住：隔离、提示、之后照常记');
+    await page.keyboard.press('Escape');
     // FT36-01 / FT48-03: a compaction grows the card's Usage.Compactions, Claude
     // (compact_boundary) and Codex (ContextCompaction) alike, no hook; the pane
     // head says so once; the list holds the user's own words, newest first;
@@ -982,7 +983,8 @@ async function runEngine(pw, engine) {
     const preview = () => ev(`document.querySelector('.export-preview')?.value || ''`);
     const openExportFromPane = async () => {
       await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(claude.run)})`);
-      await clickEl(`[...document.querySelectorAll('.asp-actions button')].find((b) => b.offsetParent && b.textContent.includes('导出会话'))`);
+      await page.locator('.session-info .asp-actions').getByRole('button', { name: '更多会话操作' }).click();
+      await page.getByRole('menuitem', { name: '导出会话…' }).click();
       await until(preview, '导出预览');
     };
     await openExportFromPane();
@@ -1020,6 +1022,8 @@ async function runEngine(pw, engine) {
     ok(true, 'Mac 拿到文件后 Argo 上的副本删掉');
     await ev(`delete window.webkit; delete window.loom.shell; void 0`);
     // A history row exports the same way.
+    await page.keyboard.press('Escape');
+    await until(() => ev(`!document.querySelector('.dialog.session-info')`), '关闭会话信息，回到工作区');
     await ev(`import('/js/sessions.js').then((m) => m.openSessionsPage({ focus: true }))`);
     await historyHits('看看实例日志');
     await page.locator('.vault-details').getByRole('button', { name: '更多操作', exact: true }).click();

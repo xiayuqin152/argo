@@ -116,7 +116,7 @@ try {
   })()`), 'both projects named shared are under the right heading');
   const workspaces = list.filter((r) => r.ws);
   ok(workspaces.length === 4 && workspaces.every((r) => r.label.includes(hostName(r)) && !r.meta), 'workspace rows keep their accessible host without repeating their project name or host on a second line');
-  ok(await ev(page, `document.querySelectorAll('#files .right-panel-tab').length === 2 && document.querySelectorAll('#files > header button[aria-label="收起右侧面板"]').length === 1 && !document.querySelector('.files-toolbar')`), 'files and history share one toolbar and collapse action');
+  ok(await ev(page, `document.querySelectorAll('#files .right-panel-tab').length === 3 && document.querySelectorAll('#files > header button[aria-label="收起右侧面板"]').length === 1 && !document.querySelector('.files-toolbar')`), 'files, history and delegates share one toolbar and collapse action');
   ok(!list.some((r) => r.text.includes('暂无项目')) && !list.some((r) => r.row), 'no 「暂无项目」 and no host status row while every host is up and has projects');
   ok(await ev(page, `document.querySelector('.hosts-item')?.textContent.trim() === '1 台远程'`), 'the status bar shows how many dev machines are up');
   await shot(page, 'A-both-hosts');
@@ -200,7 +200,7 @@ try {
   list = await rows(page);
   ok(['beta', 'shared', 'gamma'].every((n) => list.some((r) => r.project && r.host === REMOTE_ID && r.name === n)), 'the remote\'s projects stay listed while it is down (cached)');
   ok(list.find((r) => r.row).text.includes('缓存'), 'the status row says the projects are a cache and how old');
-  ok(await ev(page, `document.querySelector('.hosts-item')?.textContent.trim() === '远程 0/1'`), 'the status bar host item counts it as down');
+  await wait(() => ev(page, `document.querySelector('.hosts-item')?.textContent.trim() === '远程 0/1'`), 'the status bar host item counts it as down');
   await ev(page, `__loom.term.paneOf(${J(alpha.terminal.id)}).term.input('echo STILL_$((6*7))\\r', true)`);
   await wait(async () => (await bufferText(page, alpha.terminal.id)).includes('STILL_42'), 'local echo while the remote is down');
   await sleep(600);

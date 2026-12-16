@@ -249,7 +249,7 @@ try {
     assert.equal(await close.evaluate(el => document.activeElement === el), true);
     const geometry = await page.locator('.agent-chat').evaluate(el => {
       const rect = node => { const r = node.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
-      const panel = el.querySelector('.chat-find-panel'), controls = el.querySelector('.chat-find-controls'), close = controls.querySelector('.icon-btn'), style = getComputedStyle(close);
+      const panel = el.querySelector('.chat-find-panel'), controls = el.querySelector('.chat-find-controls'), close = controls.querySelector('[aria-label="关闭会话导航"]'), style = getComputedStyle(close);
       return { chat: rect(el), panel: rect(panel), controls: rect(controls), clientWidth: panel.clientWidth, scrollWidth: panel.scrollWidth,
         buttons: [...controls.children].map(rect), outline: parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset), outlineStyle: style.outlineStyle, closeFocusVisible: close.matches(':focus-visible'), close: rect(close) };
     });
