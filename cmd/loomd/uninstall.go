@@ -150,7 +150,7 @@ func planUninstall() (*uninstallPlan, error) {
 	inMacRuntime := func(path string) bool { return within(path, macRoot) || within(path, realMacRoot) }
 	p.macRuntime = inMacRuntime(data)
 	if p.macRuntime != inMacRuntime(state) {
-		return nil, errors.New("Mac 本机运行时的数据目录和状态目录不属于同一套安装，拒绝卸载")
+		return nil, errors.New("Mac 本地运行时的数据目录和状态目录不属于同一套安装，拒绝卸载")
 	}
 	p.serve, _, _, err = readServeRecord()
 	if err != nil {
@@ -395,7 +395,7 @@ func (p *uninstallPlan) print(w io.Writer) {
 		fmt.Fprintln(w, "    "+k)
 	}
 	if p.macRuntime {
-		fmt.Fprintln(w, "  仅卸载这台 Mac 的本机运行时，保留独立安装的命令行工具和远程主机上的服务。")
+		fmt.Fprintln(w, "  仅卸载 Mac 应用的本地运行时，保留独立安装的命令行工具和远程服务。")
 	} else {
 		fmt.Fprintln(w, "  如果这台主机已与 Mac 配对，删除配对凭据后 Mac 将无法再连接。可在 Mac 的「管理远程…」里移除这台主机。")
 	}
