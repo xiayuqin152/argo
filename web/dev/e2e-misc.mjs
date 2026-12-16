@@ -391,8 +391,10 @@ try {
   ok(await ev(`${macToast}.textContent.includes('1 KiB') && !!${macToast}.querySelector('.toast-action')`), '提示写明大小并给「上传到远程并插入路径」');
   await ev(`window.__shellUpload = { phase: 'done', file: { path: '/run/u/ab/crash 1.log', name: 'crash 1.log', size: 1234 } }`);
   await click(`${macToast}.querySelector('.toast-action')`);
-  for (let i = 0; i < 50 && (await inputLog(sh1)).slice(b0) === macPath; i++) await sleep(100);
-  ok((await inputLog(sh1)).slice(b0) === macPath + "'/run/u/ab/crash 1.log' ", '点了才上传，插入引号包好的开发机路径');
+  const expectedPaste = macPath + "'/run/u/ab/crash 1.log' ";
+  for (let i = 0; i < 50 && (await inputLog(sh1)).length < b0 + expectedPaste.length; i++) await sleep(100);
+  const pastedPath = (await inputLog(sh1)).slice(b0);
+  ok(pastedPath === expectedPaste, '点了才上传，插入引号包好的开发机路径' + (pastedPath === expectedPaste ? '' : JSON.stringify(pastedPath)));
   ok(await ev(`__shellPosts.map((m) => m.type).join() === 'pastedPath,pastedPathUpload' && __shellBad.length === 0`), '壳收到一次查询、一次上传，参数正确');
   // The shell refuses (clipboard changed since the paste, cancelled on the Mac): nothing is inserted.
   for (const [answer, says] of [[{ phase: 'error', error: '剪贴板里已经不是这个文件的路径，或 Mac 上没有这个文件；没有上传' }, '剪贴板里已经不是这个文件的路径'], [{ phase: 'cancelled' }, '已取消上传']]) {
@@ -817,7 +819,9 @@ try {
   await until(`${trustBtn}?.checkVisibility() && ${trustBtn}.textContent === '目录信任记录读取失败 · 查看'`, '记录读不出时窗格头说明');
   await click(trustBtn);
   await until(`[...document.querySelectorAll('.toasts .toast')].some((t) => t.textContent.includes('trust-notice.json') && t.textContent.includes('原样保留'))`, '点开给出读取失败的原因');
-  const settingsFile = '/repo/web/.claude/settings.json';
+  const settingsFile = path.join(roots.web, '.claude', 'settings.json');
+  fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+  fs.writeFileSync(settingsFile, '{}\n');
   await apiPost(`/__mock/agents/${run}/trust`, { path: '/repo', cwd: '/repo/web', items: [
     { kind: 'hook', file: settingsFile, name: 'PostToolUse · Bash', command: './scripts/after.sh --flag "引号"' },
     { kind: 'env', file: settingsFile, name: 'ANTHROPIC_BASE_URL', command: 'https://gw.example' },
@@ -991,27 +995,25 @@ try {
   ok(await ev(`[...document.querySelectorAll('.toasts .toast')].some((t) => t.textContent.includes('已取消退役「feat-billing-2」'))`), '取消退役：任务回来，提示一次');
   await closeDirs();
 
-  console.log('13. argo ui 事件：open/diff/changed 经 bridge，notify，terminal.new 不抢焦点，执行后 ack');
+  console.log('13. Argo 文件和改动回执、通知及后台终端焦点');
   await ev(`__loom.switchContext(${JSON.stringify(K.api)})`);
   await ev(`__loom.term.focusTerminal(${JSON.stringify(sh1)})`);
   await sleep(200);
   const acks = () => apiGet('/__mock/ui/acks');
   let e1 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'open', path: roots.web + '/src/app.js', line: 3, column: 2, run, terminal: agentTerm });
   ok(e1.delivered === 1, 'Argo → 页面（窗口事件连接的 ui 订阅）');
-  // File tabs retain the source context; diff/changed below still address
-  // its VS Code window (docs/api.md file panes).
-  await apiPost('/__mock/bridge/windows', { ws: wsId, context: K.web, online: true });
   let a1 = await (async () => { for (let i = 0; i < 50; i++) { const a = (await acks()).find((x) => x.id === e1.id); if (a) return a; await sleep(100); } return null; })();
-  ok(a1?.ok === true, 'VS Code 窗口上线后发出 open，并 POST /api/ui/ack ok');
-  let log = (await apiGet(`/__mock/bridge/log?ws=${wsId}`)).log;
-  // ui open now uses a file tab; diff and changed below still use VS Code.
+  ok(a1?.ok === true, '代码区打开文件后确认 ui open');
   await until(`__loom.term.allPanes().some((p) => p.kind === 'file' && p.current === ${JSON.stringify(roots.web + '/src/app.js')} && p.ctx === ${JSON.stringify(K.web)} && p.activeDocument?.targetLine === 3)`, 'ui open 在来源上下文的 Argo 文件标签跳到第 3 行');
-  ok(!log.some((m) => m.type === 'open' && m.delivered), 'ui open 已由 Argo 文件标签处理，不向 VS Code 重复发 open');
-  const e2 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'diff', path: roots.web + '/src/app.js' });
-  const e3 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'changed', repo: roots.web });
+  const e2 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'diff', preserveFocus: true, path: roots.web + '/src/app.js' });
+  const e3 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'changed', preserveFocus: true, repo: roots.web });
   await until(`(async () => { const j = await (await fetch('/__mock/ui/acks', { headers: ${JSON.stringify(AUTH)} })).json(); return [${JSON.stringify(e2.id)}, ${JSON.stringify(e3.id)}].every((id) => j.some((a) => a.id === id && a.ok)); })()`, 'diff / changed ack');
-  log = (await apiGet(`/__mock/bridge/log?ws=${wsId}`)).log;
-  ok(log.some((m) => m.type === 'diff' && m.delivered) && log.some((m) => m.type === 'changed' && m.path === roots.web && m.delivered), 'bridge diff 与 {type:"changed", repo}');
+  const offered = `[...document.querySelectorAll('.toast')].filter(t => t.textContent.includes('有一份新的文件改动'))`;
+  ok(await ev(`${offered}.length === 2 && !document.querySelector('.change-dialog')`), '保留输入焦点的改动各给出一个查看入口');
+  await ev(`${offered}.at(-1).querySelector('button').click()`);
+  await until(`!!document.querySelector('.change-dialog .change-empty')`, '在代码区手动查看当前仓库的改动');
+  await ev(`document.querySelector('.change-dialog .dlg-close').click()`);
+  await until(`!document.querySelector('.change-dialog')`, '关闭改动');
   await ev(`window.__posts.length = 0`);
   const e4 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'notify', title: '构建完成', body: '可以看了', key: 'build-1' });
   await until(`window.__posts.some((m) => m.type === 'notify' && m.title === '构建完成' && m.tag === 'build-1')`, 'notify 经原生桥（tag = key）');
@@ -1044,7 +1046,7 @@ try {
   const aBg = await ackOf(eBg);
   ok(aBg?.ok && (await apiGet(`/api/terminals?ws=${ws2.id}`)).some((t) => t.id === aBg.result.terminal && t.cwd === roots.notes), '另一工作区的 terminal.new：建在那个工作区');
   ok(await here(), '不切工作区、焦点仍在原终端');
-  await click(byText('.toasts .toast button', '查看'));
+  await click(`${byText('.toasts .toast', '新建了终端「bg-server」')}.querySelector('.toast-action')`);
   await until(`__loom.app.wsId === ${JSON.stringify(ws2.id)} && document.activeElement.closest('.pane')?.dataset.term === ${JSON.stringify(aBg.result.terminal)}`, '「查看」切过去并聚焦新终端');
   await ev(`__loom.switchWorkspace(${JSON.stringify(wsId)})`);
   await until(`__loom.app.wsId === ${JSON.stringify(wsId)}`, '切回 demo');
@@ -1122,7 +1124,9 @@ try {
   await until(`!__loom.term.paneOf(${JSON.stringify(sh1)}).el.closest('.split')`, '独立终端已离开浏览器分栏');
   // Step 14 is about the link only: put sh1 back in plain-shell state so its
   // tab dot reflects the link and not the hand-started CLI's unknown state.
+  await focusTerm(sh1);
   await apiPost(`/__mock/terminals/${sh1}/foreground`, { process: 'bash' });
+  await until(`!__loom.term.paneOf(${JSON.stringify(sh1)}).refreshing`, '终端更新完毕');
   await ev(`__loom.term.paneOf(${JSON.stringify(sh1)}).refreshCwd()`);
   await until(`__loom.term.paneOf(${JSON.stringify(sh1)}).tagEl.hidden`, '回到普通 shell 状态');
   console.log('14. 连接状态与 RTT（原生桥 loom:native）');
