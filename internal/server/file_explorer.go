@@ -194,7 +194,7 @@ func (s *Server) fileSearch(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var out explorerResult
 	if mode == "quick" {
-		out, err = s.quickFileList(ctx, ws, root, q.Get("refresh") == "1")
+		out, err = s.quickFileList(ctx, ws, root, st, q.Get("refresh") == "1")
 	} else {
 		out, err = searchWorkspaceFiles(ctx, ws, root, query, mode)
 	}
@@ -261,16 +261,18 @@ type quickListCache struct {
 }
 
 type quickListEntry struct {
+	root    os.FileInfo
 	result  explorerResult
 	started time.Time
 	at      time.Time // TTL starts when the list is ready
 }
 
-func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, refresh bool) (explorerResult, error) {
+func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, info os.FileInfo, refresh bool) (explorerResult, error) {
 	key := ws.ID + "\x00" + root.Path + "\x00" + root.Real
 	if !refresh {
 		s.quickFiles.mu.Lock()
-		if e, ok := s.quickFiles.entries[key]; ok && time.Since(e.at) < effectiveQuickCacheTTL() {
+		// A different checkout can replace a directory at the same resolved path.
+		if e, ok := s.quickFiles.entries[key]; ok && os.SameFile(e.root, info) && time.Since(e.at) < effectiveQuickCacheTTL() {
 			// Cached items are immutable; callers only JSON-serialize them.
 			s.quickFiles.mu.Unlock()
 			return e.result, nil
@@ -287,10 +289,10 @@ func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root
 	if ctx.Err() != nil {
 		return out, nil
 	}
-	return s.quickFiles.store(key, started, out), nil
+	return s.quickFiles.store(key, quickListEntry{root: info, started: started, result: out}), nil
 }
 
-func (c *quickListCache) store(key string, started time.Time, out explorerResult) explorerResult {
+func (c *quickListCache) store(key string, next quickListEntry) explorerResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
@@ -298,21 +300,26 @@ func (c *quickListCache) store(key string, started time.Time, out explorerResult
 	}
 	if e, exists := c.entries[key]; exists {
 		// A slow walk can finish after a later refresh of the same root.
-		if e.started.After(started) {
+		if e.started.After(next.started) {
 			return e.result
 		}
 	} else if len(c.entries) >= effectiveQuickCacheRoots() {
-		var oldestKey string
-		var oldest time.Time
+		// Keep the most recently started walks, including this candidate.
+		// An older walk must not reinsert a key whose refresh was evicted.
+		oldestKey, oldest := key, next.started
 		for k, e := range c.entries {
-			if oldestKey == "" || e.at.Before(oldest) {
-				oldestKey, oldest = k, e.at
+			if e.started.Before(oldest) {
+				oldestKey, oldest = k, e.started
 			}
+		}
+		if oldestKey == key {
+			return next.result
 		}
 		delete(c.entries, oldestKey)
 	}
-	c.entries[key] = quickListEntry{result: out, started: started, at: time.Now()}
-	return out
+	next.at = time.Now()
+	c.entries[key] = next
+	return next.result
 }
 
 // budgetReader charges every byte actually read from a file to the shared
