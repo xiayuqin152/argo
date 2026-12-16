@@ -297,7 +297,7 @@ func readManifest(id string, readOnly bool) (model.Manifest, error) {
 	}
 	load := manifestKind.Load
 	if readOnly {
-		load = manifestKind.LoadReadOnly
+		load = manifestKind.LoadReadOnlyRegular
 	}
 	doc, err := load(filepath.Join(dir, "manifest.json"))
 	return decodeManifest(id, dir, doc, err, readOnly)
@@ -689,7 +689,7 @@ func cachedManifestFrom(cache *manifestCache, path, id string, seen map[string]b
 	if seen != nil {
 		seen[path] = true
 	}
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		cache.RLock()
 		_, had := cache.runs[path]

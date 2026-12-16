@@ -899,6 +899,10 @@ func (s *Store) get(id string, readOnly bool) (Workspace, error) {
 	if err != nil {
 		return Workspace{}, err
 	}
+	return f.get(id, readOnly)
+}
+
+func (f file) get(id string, readOnly bool) (Workspace, error) {
 	i := workspaceIndex(f.Workspaces, id)
 	if i < 0 {
 		return Workspace{}, ErrNotFound
@@ -968,32 +972,37 @@ func (s *Store) GetReadOnly(id string) (Workspace, error) {
 	return s.get(id, true)
 }
 
+// GetRootsReadOnly resolves saved and linked roots without consulting manual
+// worktree groups. Background task ownership depends only on the roots.
+func (s *Store) GetRootsReadOnly(id string) (Workspace, error) {
+	f, err := s.readOnlyWorkspaceFile()
+	if err != nil {
+		return Workspace{}, err
+	}
+	return f.get(id, true)
+}
+
 // ExistsReadOnly checks a diagnostic's scope without migrating or quarantining
 // workspace state, reading task groups, or resolving linked repository roots.
 func (s *Store) ExistsReadOnly(id string) (bool, error) {
-	has := func(f file) bool {
-		for _, w := range f.Workspaces {
-			if w.ID == id {
-				return true
-			}
-		}
-		return false
-	}
+	f, err := s.readOnlyWorkspaceFile()
+	return workspaceIndex(f.Workspaces, id) >= 0, err
+}
+
+func (s *Store) readOnlyWorkspaceFile() (file, error) {
 	s.mu.RLock()
 	if f, ok := s.wsCacheHitRLocked(); ok {
-		found := has(f)
+		f.linked = s.linked
 		s.mu.RUnlock()
-		return found, nil
+		return f, nil
 	}
 	s.mu.RUnlock()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, present, err := s.loadWorkspaces(workspaceReadOnly)
-	if err != nil || !present {
-		return false, err
-	}
-	return has(f), nil
+	f, _, err := s.loadWorkspaces(workspaceReadOnly)
+	f.linked = s.linked
+	return f, err
 }
 
 func newID() string {

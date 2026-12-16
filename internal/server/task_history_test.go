@@ -1,18 +1,217 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	"loom/internal/workspace"
 )
+
+// Both views must apply the same scope before their respective row limits.
+func checkTaskLists(t *testing.T, s *Server, query string, want ...string) {
+	t.Helper()
+	for _, suffix := range []string{"", "&history=1"} {
+		w := conditionalTasksRead(t, s, query+suffix, "")
+		var page struct {
+			Tasks, Rows []taskRow
+			Total, More int
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &page); w.Code != 200 || err != nil {
+			t.Fatalf("query %s: %d %s", query+suffix, w.Code, w.Body)
+		}
+		rows := page.Tasks
+		if suffix != "" {
+			rows = page.Rows
+		}
+		var ids []string
+		for _, row := range rows {
+			ids = append(ids, row.ID)
+		}
+		if rows == nil || !slices.Equal(ids, want) || page.More != 0 || suffix != "" && page.Total != len(want) {
+			t.Errorf("query %s: got %d rows %v, total=%d more=%d, want %v", query+suffix, len(ids), ids[:min(5, len(ids))], page.Total, page.More, want)
+		}
+	}
+}
+
+func TestTaskListsIgnoreUnreadableWorktreeGroups(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := taskMetadataEnv(t)
+	ws := e.workspace(sessionRoot(t, e, "project"))
+	linked := sessionRoot(t, e, "linked")
+	e.s.WS.SetLinked(func(p workspace.Project) []workspace.Root {
+		return append(p.Roots, workspace.Root{Path: linked, Linked: p.Path})
+	})
+	putTaskMeta(t, providers.TaskMeta{ID: "linked", Workdir: linked, Status: providers.TaskQueued, Created: time.Now()})
+	path := filepath.Join(e.home, "task-groups.json")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	checkTaskLists(t, e.s, ws, "linked")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, "{")
+	checkTaskLists(t, e.s, ws, "linked")
+	if data, err := os.ReadFile(path); err != nil || string(data) != "{" {
+		t.Errorf("task query changed manual groups: %q %v", data, err)
+	}
+}
+
+func TestTaskListRunScope(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, task, lead := reviewScopedSearch(t)
+	sibling, err := s.WS.Create("other", ws.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resume := reviewResume(t, lead, "resume")
+	foreign, fork, home, engine := resume, lead, resume, resume
+	foreign.ID, foreign.WorkspaceID = "foreign", sibling.ID
+	fork.ID, fork.ForkSourceID = "fork", lead.RootSessionID
+	home.ID, home.NativeHome = "home", t.TempDir()
+	engine.ID, engine.Profile.Engine = "engine", "claude"
+	for _, m := range []model.Manifest{foreign, fork, home, engine} {
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, run := range []string{lead.ID, resume.ID, fork.ID, foreign.ID, home.ID, engine.ID, "legacy"} {
+		task.ID, task.Run, task.Team = run, run, "same-name"
+		task.Created = time.Now().Add(-time.Hour + time.Duration(i)*time.Minute)
+		putTaskMeta(t, task)
+	}
+	checkTaskLists(t, s, ws.ID, "conditional", "legacy", "engine", "home", "fork", "resume", lead.ID)
+	checkTaskLists(t, s, sibling.ID, "conditional", "legacy", "foreign")
+	checkTaskLists(t, s, ws.ID+"&run="+lead.ID, "resume", lead.ID)
+	checkTaskLists(t, s, ws.ID+"&run=resume", "resume", lead.ID)
+	checkTaskLists(t, s, ws.ID+"&run=foreign")
+	checkTaskLists(t, s, ws.ID+"&run=legacy", "legacy")
+	dir, err := store.Dir(resume.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "binding.json"), `{"session_id":"review-session"}`)
+	query := ws.ID + "&run=" + lead.ID
+	checkTaskLists(t, s, query, "resume", lead.ID)
+	// Replacing a warm record with a link to exactly the cached bytes
+	// must not preserve its authority. A repair is visible immediately.
+	for _, path := range []string{filepath.Join(dir, "binding.json"), filepath.Join(dir, "manifest.json"), filepath.Join(mustTasksDir(t), resume.ID, "meta.json")} {
+		if err := os.Rename(path, path+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(path+".saved", path); err != nil {
+			t.Fatal(err)
+		}
+		checkTaskLists(t, s, query, lead.ID)
+		for _, suffix := range []string{"", "&history=1"} {
+			w := conditionalTasksRead(t, s, query+suffix, "")
+			if strings.Contains(w.Body.String(), `"scopeIncomplete":true`) != (filepath.Base(path) == "binding.json") {
+				t.Errorf("wrong scope diagnostic for %s%s", filepath.Base(path), suffix)
+			}
+		}
+		if err := os.Rename(path+".saved", path); err != nil {
+			t.Fatal(err)
+		}
+		checkTaskLists(t, s, query, "resume", lead.ID)
+	}
+	for _, suffix := range []string{"", "&history=1"} {
+		if w := conditionalTasksRead(t, s, ws.ID+"&run=bad+id"+suffix, ""); w.Code != 400 {
+			t.Errorf("invalid run%s: %d", suffix, w.Code)
+		}
+	}
+}
+
+func TestTaskListParentExecution(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, task := conditionalTasksEnv(t)
+	parent, other, lead, depth := "round-one", "round-two", "", 2
+	task.ID, task.ParentTaskID, task.Level = "child", &parent, &depth
+	task.Created = task.Created.Add(-time.Hour)
+	putTaskMeta(t, task)
+	task.ID, task.ParentTaskID = "direct", &lead
+	putTaskMeta(t, task)
+	checkTaskLists(t, s, ws.ID, "conditional", "direct", "child")
+	checkTaskLists(t, s, ws.ID+"&parentTaskId=", "direct")
+	for i := range maxTaskRows + 5 {
+		task.ID, task.ParentTaskID = fmt.Sprintf("other-%03d", i), &other
+		task.Created = time.Now()
+		putTaskMeta(t, task)
+	}
+	query := ws.ID + "&parentTaskId=" + parent
+	checkTaskLists(t, s, query, "child")
+	w := conditionalTasksRead(t, s, query+"&history=1", "")
+	var page struct{ Rows []taskRow }
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || len(page.Rows) != 1 ||
+		page.Rows[0].ParentTaskID == nil || *page.Rows[0].ParentTaskID != parent ||
+		page.Rows[0].Depth == nil || *page.Rows[0].Depth != depth {
+		t.Error("history lost recorded parent execution or depth")
+	}
+}
+
+func TestTaskHistoryCursorScopeAndDistantChanges(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, task := conditionalTasksEnv(t)
+	lead := ""
+	task.ParentTaskID = &lead
+	for i := range 160 {
+		task.ID = fmt.Sprintf("row-%03d", i)
+		putTaskMeta(t, task)
+	}
+	query := ws.ID + "&history=1&state=active"
+	get := func(cursor string) taskHistoryPage {
+		t.Helper()
+		w := conditionalTasksRead(t, s, query+"&before="+url.QueryEscape(cursor), "")
+		var p taskHistoryPage
+		if err := json.Unmarshal(w.Body.Bytes(), &p); w.Code != 200 || err != nil {
+			t.Fatalf("page: %d %s", w.Code, w.Body)
+		}
+		return p
+	}
+	first := get("")
+	if len(first.Rows) != 50 || first.Next == "" {
+		t.Fatalf("first page: %d, next=%q", len(first.Rows), first.Next)
+	}
+	for _, extra := range []string{"&parentTaskId=", "&run=legacy", "&q=row", "&family=row-000"} {
+		w := conditionalTasksRead(t, s, query+extra+"&before="+url.QueryEscape(first.Next), "")
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "task_history_changed") {
+			t.Errorf("cursor used with %s: HTTP %d", extra, w.Code)
+		}
+	}
+	// Updates on page four must not force a restart from page one.
+	task.Status = providers.TaskDone
+	task.ID = "row-000"
+	putTaskMeta(t, task)
+	second := get(first.Next)
+	if second.Total != 160 || len(second.Rows) != 50 || second.Rows[0].ID != "row-109" || second.Rows[49].ID != "row-060" {
+		t.Fatalf("wrong continuation: %+v", second)
+	}
+	// A new round can also reorder two unread families without crossing
+	// the boundary. Neither has appeared in the client's list yet.
+	task.ID, task.TaskID, task.Status = "row-007-next", "row-000", providers.TaskQueued
+	putTaskMeta(t, task)
+	if page := get(first.Next); page.Total != 161 || !slices.EqualFunc(page.Rows, second.Rows, func(a, b taskHistoryRow) bool { return a.ID == b.ID }) {
+		t.Fatal("unread-only reorder changed the next page")
+	}
+}
 
 func TestWorkspaceTaskHistory(t *testing.T) {
 	if isolate(t) {
@@ -47,10 +246,10 @@ func TestWorkspaceTaskHistory(t *testing.T) {
 		return page
 	}
 	page := get("")
-	if len(page.Rows) != 50 || page.Total != 52 || page.Next != "row-01" || page.Unreadable != 1 {
+	if len(page.Rows) != 50 || page.Total != 52 || page.Rows[49].ID != "row-01" || page.Next == "" || page.Unreadable != 1 {
 		t.Fatalf("first len=%d total=%d next=%q unreadable=%d", len(page.Rows), page.Total, page.Next, page.Unreadable)
 	}
-	before := page.Next
+	last, before := page.Rows[49].ID, url.QueryEscape(page.Next)
 	page = get("&before=" + before)
 	if len(page.Rows) != 2 || page.Next != "" || page.Rows[0].ID != "row-00" || page.Rows[1].ID != "new" || page.Rows[1].Rounds != 2 {
 		t.Fatalf("last page: %+v", page)
@@ -77,10 +276,19 @@ func TestWorkspaceTaskHistory(t *testing.T) {
 	if page := get("&q=nightly"); page.Total != 53 || page.Rows[0].Team != "nightly" {
 		t.Fatalf("team search: %d rows", page.Total)
 	}
-	save("successor", before, root, "本族的新一轮", 4)
+	save("successor", last, root, "本族的新一轮", 4)
 	page = get("&before=" + before)
 	if page.Total != 52 || page.Next != "" || len(page.Rows) != 2 || page.Rows[0].ID != "row-00" || page.Rows[1].ID != "new" {
 		t.Fatalf("page after a new round supersedes the cursor: %+v", page)
+	}
+	// Promoting an unread family across the boundary keeps total unchanged.
+	save("row-02-new", "row-00", root, "未读的新一轮", 3)
+	w := e.do(http.MethodGet, path+"&before="+before, nil, bearer)
+	if w.Code != 400 || !strings.Contains(w.Body.String(), `"code":"task_history_changed"`) {
+		t.Errorf("unread family moved past cursor: HTTP %d", w.Code)
+	}
+	if p := get(""); p.Total != 52 || len(p.Rows) != 50 || p.Rows[49].ID != "row-02-new" || p.Rows[49].Round != 2 {
+		t.Fatalf("refreshed history: %+v", p)
 	}
 
 	protocolTaskFixture(t, providers.TaskMeta{
@@ -116,19 +324,34 @@ func TestTaskListAndHistoryAutoRounds(t *testing.T) {
 		ProtocolVersion: 1, Created: at, Status: providers.TaskQueued}
 	protocolTaskFixture(t, first, "")
 	protocolTaskFixture(t, next, "")
+	// Finish the successor between collecting the records and projecting
+	// the rows. This response must show the queued snapshot on both sides.
+	location := taskLocation
+	defer func() { taskLocation = location }()
+	changed := false
+	taskLocation = func(path string) (os.FileInfo, error) {
+		taskLocation = location
+		finished := next
+		finished.Status, finished.Finished = providers.TaskDone, &at
+		putTaskMeta(t, finished)
+		changed = true
+		return location(path)
+	}
 	var list struct {
 		Tasks []struct {
 			ID, TaskID  string
+			State       string
 			Model       *string
 			AutoPending bool
 		}
 	}
 	e.api(http.MethodGet, path, nil, &list)
-	if len(list.Tasks) != 2 || list.Tasks[0].ID != next.ID || list.Tasks[0].TaskID != first.ID ||
+	if !changed || len(list.Tasks) != 2 || list.Tasks[0].State != providers.TaskQueued || list.Tasks[0].ID != next.ID || list.Tasks[0].TaskID != first.ID ||
 		list.Tasks[0].Model == nil || *list.Tasks[0].Model != next.Model || list.Tasks[1].TaskID != first.ID ||
 		list.Tasks[1].Model != nil || !list.Tasks[1].AutoPending {
 		t.Errorf("queued successor and legacy family: %+v", list.Tasks)
 	}
+	putTaskMeta(t, next)
 	history := func(query string) taskHistoryPage {
 		var page taskHistoryPage
 		e.api(http.MethodGet, path+"&history=1"+query, nil, &page)

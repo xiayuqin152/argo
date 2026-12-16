@@ -376,7 +376,7 @@ func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.
 	if limit > 0 {
 		doc, n, err = taskKind.LoadReadOnlyLimit(path, limit)
 	} else if readOnly {
-		doc, err = taskKind.LoadReadOnly(path)
+		doc, err = taskKind.LoadReadOnlyRegular(path)
 	} else {
 		doc, err = taskKind.Load(path)
 	}
@@ -486,7 +486,7 @@ func taskCachedMeta(path string, readOnly bool, seen map[string]bool) (TaskMeta,
 	if seen != nil {
 		seen[path] = true
 	}
-	info, statErr := os.Stat(path)
+	info, statErr := os.Lstat(path)
 	stamp := ""
 	if statErr == nil && info.Mode().IsRegular() {
 		stamp = taskFileStamp(info)
