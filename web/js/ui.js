@@ -542,9 +542,9 @@ document.addEventListener('mousedown', (e) => { if (menuEl && !menuEl.contains(e
 // focus by itself while loading is not the user leaving (main.js decides).
 let focusStolen = () => false;
 export const setFocusStealCheck = (fn) => { focusStolen = fn; };
-window.addEventListener('blur', () => {
+window.addEventListener('blur', (event) => {
   const menu = menuEl;
-  if (menu) setTimeout(() => { if (menu === menuEl && !focusStolen()) closeMenu('blur'); }, 0);
+  if (menu) setTimeout(() => { if (menu === menuEl && !focusStolen(event)) closeMenu('blur'); }, 0);
 });
 
 // ---------- toasts ----------

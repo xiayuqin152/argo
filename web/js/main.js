@@ -402,7 +402,7 @@ document.addEventListener('focusin', (e) => { if (e.target !== document.body) { 
 // focus is asked for, until the user works elsewhere again. An Agent's
 // `loomd ui open` is not the user asking (BG1-10).
 const askEditor = () => { editorAskedAt = Date.now(); };
-let stolenAt = 0;
+const recoveredBlurs = new WeakSet();
 function reclaimFocus(prev = lastFocus, prevTarget = lastFocusTarget) {
   const a = document.activeElement;
   if (a?.tagName !== 'IFRAME' || !codeEl.contains(a)) return;
@@ -410,23 +410,26 @@ function reclaimFocus(prev = lastFocus, prevTarget = lastFocusTarget) {
   // opens without a pointer event and a delayed editor load takes focus.
   const inOverlay = (menuOpen() || dialogOpen()) && overlaysEl.contains(prev);
   if (!inOverlay && (pointerInCode || Date.now() - lastTab < 800)) return;
-  stolenAt = Date.now();
-  if (!inOverlay && !editorMustGiveBack({ now: stolenAt, inputAt, askedAt: editorAskedAt })) return;
+  if (!inOverlay && !editorMustGiveBack({ now: Date.now(), inputAt, askedAt: editorAskedAt })) return;
   // A live render may have replaced the node that held the focus with a
   // fresh copy of the same row/tab/item. Compare the logical target, not the
   // old node, so the keystrokes still have somewhere to go.
-  if (prev && prev !== a) restoreFocus(prev, prevTarget);
+  return prev && prev !== a && restoreFocus(prev, prevTarget);
 }
 // The window's blur fires inside the frame's own focus() call. A focus given
 // back right there is undone when that call completes: the page then shows the
 // terminal focused while every key goes into the iframe (PS-2). Give it back
 // once the call has returned, before the next key event is dispatched; keep
 // the element the user was on now, before the frame's focusin replaces it.
-window.addEventListener('blur', () => {
+window.addEventListener('blur', (event) => {
   const prev = lastFocus, prevTarget = lastFocusTarget;
-  queueMicrotask(() => reclaimFocus(prev, prevTarget));
+  queueMicrotask(() => {
+    if (reclaimFocus(prev, prevTarget)) recoveredBlurs.add(event);
+  });
 });
-setFocusStealCheck(() => { reclaimFocus(); return Date.now() - stolenAt < 500; });
+// WebKit can delay the menu's blur callback past the next paint. Recognize
+// the exact blur we handled without suppressing a later, real window switch.
+setFocusStealCheck(event => recoveredBlurs.has(event) || reclaimFocus());
 
 // ---------- workspaces and contexts ----------
 let wsSeq = 0;
