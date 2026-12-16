@@ -46,6 +46,11 @@ func (h *Hub) Status(path string) Status {
 	return st
 }
 
+// Ownership maps can overlap. Only count shared paths near the limit.
+func (h *Hub) atLimitLocked() bool {
+	return len(h.dirs)+len(h.gitDirs)+len(h.wtDirs) >= MaxWatches && h.watchedLocked() >= MaxWatches
+}
+
 func (h *Hub) watchedLocked() int {
 	n := len(h.dirs)
 	for dir := range h.gitDirs {
@@ -119,10 +124,58 @@ func (h *Hub) broadcastLocked(r *root, kind string) {
 			continue
 		}
 		if s.roots[r.path] == r {
-			select {
-			case s.c <- Event{Type: kind, Root: r.path}:
-			default:
-			}
+			s.sendLocked(Event{Type: kind, Root: r.path})
 		}
+	}
+}
+
+func (s *Sub) sendLocked(ev Event) {
+	if s.pending != nil {
+		s.pending[ev] = struct{}{}
+		return
+	}
+	select {
+	case s.c <- ev:
+	default:
+		s.pending = make(map[Event]struct{})
+		s.stop = make(chan struct{})
+		go s.drain(ev)
+	}
+}
+
+// Until pending is nil again, this is the only sender and owns closing c.
+// A path-only subscription may never read c, so Close must unblock it.
+func (s *Sub) drain(ev Event) {
+	for {
+		select {
+		case <-s.stop:
+			close(s.c)
+			return
+		case s.c <- ev:
+		}
+		s.hub.mu.Lock()
+		if s.closed || len(s.pending) == 0 {
+			if s.closed {
+				close(s.c)
+			}
+			s.pending = nil
+			s.hub.mu.Unlock()
+			return
+		}
+		for ev = range s.pending {
+			delete(s.pending, ev)
+			break
+		}
+		s.hub.mu.Unlock()
+	}
+}
+
+func (s *Sub) closeLocked() {
+	s.closed = true
+	if s.pending != nil {
+		close(s.stop)
+		s.pending = nil
+	} else {
+		close(s.c)
 	}
 }

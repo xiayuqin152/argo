@@ -5,12 +5,36 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
 )
 
 const maxGitFileBytes = 4 << 10 // 4 KiB
+
+// NewWorktreeDirCheck checks slash-separated, root-relative directories
+// without following symlinks below root. A tracked file may still appear in
+// ls-files after its parent is replaced. Cache only for one listing or batch.
+func NewWorktreeDirCheck(root string) func(string) bool {
+	checked := map[string]bool{".": true}
+	var check func(string) bool
+	check = func(dir string) bool {
+		if ok, seen := checked[dir]; seen {
+			return ok
+		}
+		local := filepath.FromSlash(dir)
+		if !filepath.IsLocal(local) || !check(path.Dir(dir)) {
+			checked[dir] = false
+			return false
+		}
+		info, err := os.Lstat(filepath.Join(root, local))
+		ok := err == nil && info.IsDir()
+		checked[dir] = ok
+		return ok
+	}
+	return check
+}
 
 // ReadGitFileWithError is ReadGitFile with I/O errors preserved for callers
 // that distinguish a missing metadata file from an unreadable one.

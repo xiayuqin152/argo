@@ -47,7 +47,7 @@ func GitInfo(paths []string) map[string]GitHead {
 
 // ReadHead reads HEAD of the checkout at dir.
 func ReadHead(dir string) (GitHead, error) {
-	gd, err := gitDir(dir)
+	gd, _, err := gitDir(dir)
 	if err != nil {
 		return GitHead{}, err
 	}
@@ -73,41 +73,35 @@ func readHeadFromGitDir(gd, dir string) (GitHead, error) {
 	return GitHead{}, fmt.Errorf("无法解析 HEAD: %s", dir)
 }
 
-// gitDir returns the git directory of the checkout at dir.
-func gitDir(dir string) (string, error) {
+// gitDir returns the Git directory and the original filesystem lookup path.
+func gitDir(dir string) (string, string, error) {
 	dotGit := filepath.Join(dir, ".git")
 	fi, err := os.Lstat(dotGit)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if fi.IsDir() {
-		return dotGit, nil
+		return dotGit, dotGit, nil
 	}
 	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("%w: %s", ErrNotCheckout, dir)
+		return "", "", fmt.Errorf("%w: %s", ErrNotCheckout, dir)
 	}
-	return gitDirFromFile(dir)
-}
-
-// gitDirFromFile parses <dir>/.git as a "gitdir: <path>" file; a relative
-// path is relative to dir. The target must be an existing directory.
-func gitDirFromFile(dir string) (string, error) {
-	raw, err := gitx.ReadGitFileWithError(filepath.Join(dir, ".git"))
+	raw, err := gitx.ReadGitFileWithError(dotGit)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	target, ok := gitx.ParseGitFile(dir, raw)
+	target, lookup, ok := gitx.ParseGitPath(dir, raw, "gitdir: ")
 	if !ok {
-		return "", fmt.Errorf("%w: %s", ErrNotCheckout, dir)
+		return "", "", fmt.Errorf("%w: %s", ErrNotCheckout, dir)
 	}
-	fi, err := os.Stat(target)
+	fi, err = os.Stat(target)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !fi.IsDir() {
-		return "", fmt.Errorf("gitdir 不是目录: %s", target)
+		return "", "", fmt.Errorf("gitdir 不是目录: %s", target)
 	}
-	return target, nil
+	return target, lookup, nil
 }
 
 func isHex(s string) bool {

@@ -2,27 +2,130 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"loom/internal/events"
 	"loom/internal/workspace"
 )
 
-func TestWorkspaceExplorerTreeAndSearch(t *testing.T) {
-	if isolate(t) {
-		return
+func BenchmarkExplorerRefresh(b *testing.B) {
+	if _, err := exec.LookPath("git"); err != nil {
+		b.Skip("git not installed")
 	}
-	e := newEnv(t)
-	root := sessionRoot(t, e, "files")
-	ws := e.workspace(root)
+	b.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	b.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	b.Setenv("XDG_CONFIG_HOME", b.TempDir())
+	root := b.TempDir()
+	const total, atRoot = 18000, 1600
+	for i := 0; i < total; i++ {
+		dir := root
+		if i >= atRoot {
+			dir = filepath.Join(root, fmt.Sprintf("pkg-%02d", i%64), "internal", "source")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				b.Fatal(err)
+			}
+		}
+		name := fmt.Sprintf("Generated-Implementation-%05d.go", (i*7919)%total)
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	store := workspace.OpenAt(filepath.Join(b.TempDir(), "workspaces.json"))
+	_, ws, err := store.CreateProject("benchmark", root)
+	if err != nil {
+		b.Fatal(err)
+	}
+	s := &Server{WS: store}
+	params := "?" + url.Values{"ws": {ws.ID}, "path": {root}}.Encode()
+	run := func(name, target string, handler http.HandlerFunc, want int) {
+		b.Run(name, func(b *testing.B) {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			first := httptest.NewRecorder()
+			handler(first, req)
+			var result explorerResult
+			if first.Code != http.StatusOK {
+				b.Fatalf("status %d: %s", first.Code, first.Body)
+			}
+			if err := json.Unmarshal(first.Body.Bytes(), &result); err != nil {
+				b.Fatal(err)
+			}
+			if len(result.Items) != want || result.Truncated {
+				b.Fatalf("items=%d truncated=%v, want %d items", len(result.Items), result.Truncated, want)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				rec := httptest.NewRecorder()
+				rec.Body = nil
+				handler(rec, req)
+				if rec.Code != http.StatusOK {
+					b.Fatalf("status %d", rec.Code)
+				}
+			}
+		})
+	}
+	quick := "/api/files/search" + params + "&mode=quick&refresh=1"
+	run("Tree", "/api/files/tree"+params, s.fileTree, atRoot+64)
+	run("QuickWalk", quick, s.fileSearch, total)
+	run("NameMiss", "/api/files/search"+params+"&mode=name&q=absent", s.fileSearch, 0)
+	for _, args := range [][]string{{"init", "-q", "--template="}, {"add", "--", "pkg-*"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			b.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	// This extra file distinguishes Git's listing from a filesystem fallback.
+	if err := os.MkdirAll(filepath.Join(root, ".git", "info"), 0700); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".git", "info", "exclude"), []byte("git-only-ignored.txt\n"), 0600); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "git-only-ignored.txt"), nil, 0600); err != nil {
+		b.Fatal(err)
+	}
+	run("QuickGit", quick, s.fileSearch, total)
+}
+
+// File explorer requests need a workspace store and the API routes. The
+// in-process HTTP fixture can exercise both without a terminal daemon.
+func newExplorerEnv(t *testing.T) (*env, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	store := workspace.OpenAt(filepath.Join(t.TempDir(), "workspaces.json"))
+	_, ws, err := store.CreateProject("files", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Token: testToken, WS: store, static: &staticFiles{}, events: events.New()}
+	return &env{t: t, s: s, host: "127.0.0.1"}, root, ws.ID
+}
+
+func TestWorkspaceExplorerFoldOrderMatchesLowercase(t *testing.T) {
+	names := []string{"", "A", "a", "A.", "Z", "aZb", "aK", "Ak", "a中文", "aß", "Å", "å", "İ", "i", "😀"}
+	for _, a := range names {
+		for _, b := range names {
+			if lessFoldStrings(a, b) != (strings.ToLower(a) < strings.ToLower(b)) {
+				t.Errorf("folded comparison of %q and %q disagrees with lowercase order", a, b)
+			}
+		}
+	}
+}
+
+func TestWorkspaceExplorerTreeAndSearch(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
 	write(t, filepath.Join(root, ".claude", "config.json"), "{\"name\":\"hidden project config\"}\n")
 	write(t, filepath.Join(root, "docs", "中文说明.md"), "# 中文说明\nneedle-资源 located here\n")
 	write(t, filepath.Join(root, "code.go"), "package demo\n// needle-资源 in source\n")
@@ -94,6 +197,38 @@ func TestWorkspaceExplorerTreeAndSearch(t *testing.T) {
 	}
 	if w := e.do(http.MethodGet, query("/api/files/search", root)+"&mode=other&q=x", nil, bearer); w.Code != http.StatusBadRequest {
 		t.Fatalf("unknown mode: %d", w.Code)
+	}
+
+	if err := os.Remove(filepath.Join(root, "code.go")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, "A-notes.txt"), "new\n")
+	write(t, filepath.Join(root, "Keys.txt"), "unicode case fold\n")
+	write(t, filepath.Join(root, "Nord.txt"), "new\n")
+	const resized = "overwritten with a different size\n"
+	write(t, filepath.Join(root, "binary.dat"), resized)
+	e.api(http.MethodGet, query("/api/files/tree", root), nil, &tree)
+	names = names[:0]
+	for _, item := range tree.Items {
+		names = append(names, item.Name)
+		if item.Name == "binary.dat" && item.Size != int64(len(resized)) {
+			t.Errorf("refreshed size = %d, want %d", item.Size, len(resized))
+		}
+	}
+	wantOrder = []string{".claude", "docs", "node_modules", "A-notes.txt", "binary.dat", "Keys.txt", "Nord.txt"}
+	if !slices.Equal(names, wantOrder) {
+		t.Fatalf("refreshed tree order: got %v, want %v", names, wantOrder)
+	}
+	e.api(http.MethodGet, query("/api/files/search", root)+"&mode=quick&refresh=1", nil, &quick)
+	quickPaths = quickPaths[:0]
+	for _, item := range quick.Items {
+		quickPaths = append(quickPaths, item.Path)
+	}
+	wantQuick = []string{filepath.Join(root, ".claude", "config.json"), filepath.Join(root, "A-notes.txt"),
+		filepath.Join(root, "Nord.txt"), filepath.Join(root, "binary.dat"), filepath.Join(root, "docs", "中文说明.md"),
+		filepath.Join(root, "Keys.txt")}
+	if !slices.Equal(quickPaths, wantQuick) || quick.Truncated {
+		t.Fatalf("refreshed quick list: got %v (truncated=%v), want %v", quickPaths, quick.Truncated, wantQuick)
 	}
 }
 
@@ -250,12 +385,7 @@ func TestFileSearchResultsAreSortedByPath(t *testing.T) {
 }
 
 func TestWorkspaceExplorerRelativePaths(t *testing.T) {
-	if isolate(t) {
-		return
-	}
-	e := newEnv(t)
-	root := sessionRoot(t, e, "relative-files")
-	ws := e.workspace(root)
+	e, root, ws := newExplorerEnv(t)
 	write(t, filepath.Join(root, "src", "needle.txt"), "needle content\n")
 	outside := t.TempDir()
 	write(t, filepath.Join(outside, "needle.txt"), "secret\n")
@@ -283,6 +413,29 @@ func TestWorkspaceExplorerRelativePaths(t *testing.T) {
 			if w := e.do("GET", "/api/files/"+route+"?"+q.Encode(), nil, bearer); w.Code != http.StatusForbidden {
 				t.Errorf("%s outside %q: %d %s", route, path, w.Code, w.Body)
 			}
+		}
+	}
+}
+
+func TestFileSearchKeepsWorkspacePathUnderSymlink(t *testing.T) {
+	ws, root := searchTestScope(t)
+	rel := filepath.Join("Sources", "nested", "entry.txt")
+	write(t, filepath.Join(root.Real, rel), "needle\n")
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root.Real, link); err != nil {
+		t.Fatal(err)
+	}
+	alias, err := ws.Resolve(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ mode, query string }{
+		{"name", filepath.Join("sources", "nested")}, {"content", "needle"}, {"quick", ""},
+	} {
+		out, err := searchWorkspaceFiles(context.Background(), ws, alias, tc.query, tc.mode)
+		wantPath := filepath.Join(link, rel)
+		if err != nil || out.Truncated || len(out.Items) != 1 || out.Items[0].Path != wantPath {
+			t.Errorf("%s: %+v, %v, want %s", tc.mode, out, err, wantPath)
 		}
 	}
 }
@@ -396,6 +549,22 @@ func TestSearchSkipsBinaryWithLateNUL(t *testing.T) {
 	}
 }
 
+func TestQuickFileListGitRootWithTrailingSpace(t *testing.T) {
+	ws, base := searchTestScope(t)
+	dir := filepath.Join(base.Path, "checkout ")
+	write(t, filepath.Join(dir, ".gitignore"), "ignored/\n")
+	write(t, filepath.Join(dir, "ignored", "skip.go"), "package skip\n")
+	git(t, dir, "init", "-q")
+	root, err := ws.Resolve(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := searchWorkspaceFiles(t.Context(), ws, root, "", "quick")
+	if err != nil || out.Truncated || len(out.Items) != 1 || out.Items[0].Name != ".gitignore" {
+		t.Fatalf("Git root with trailing space lost its ignore rules: %+v, %v", out, err)
+	}
+}
+
 func TestQuickFileListGitRespectsGitignoreAndFiltersNonRegular(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
@@ -426,6 +595,7 @@ func TestQuickFileListGitRespectsGitignoreAndFiltersNonRegular(t *testing.T) {
 	write(".gitignore", "target/\n.venv/\ncustom-ignored/\n")
 	write("README.md", "hello\n")
 	write("src/main.go", "package main\n")
+	write("src/tab\tname.go", "package main\n")
 	write("skipped.go", "package skip\n")
 	write("notes.txt", "untracked regular\n")
 	for i := 0; i < 60; i++ {
@@ -442,7 +612,7 @@ func TestQuickFileListGitRespectsGitignoreAndFiltersNonRegular(t *testing.T) {
 	if err := os.Symlink("src", filepath.Join(root.Real, "dir_link")); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", ".gitignore", "README.md", "src/main.go", "skipped.go", "tracked_link")
+	runGit("add", ".gitignore", "README.md", "src", "skipped.go", "tracked_link")
 	runGit("commit", "-qm", "init")
 	head := runGit("rev-parse", "HEAD")
 	// Add a gitlink (160000) and mark skipped.go as skip-worktree (S).
@@ -452,27 +622,33 @@ func TestQuickFileListGitRespectsGitignoreAndFiltersNonRegular(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, err := searchWorkspaceFilesMode(context.Background(), ws, root, "", "quick")
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root.Real, link); err != nil {
+		t.Fatal(err)
+	}
+	alias, err := ws.Resolve(link)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Truncated {
-		t.Fatalf("unexpected truncation: %+v", out)
-	}
-	got := make([]string, len(out.Items))
-	for i, it := range out.Items {
-		rel, err := filepath.Rel(root.Path, it.Path)
-		if err != nil {
-			t.Fatal(err)
+	s := &Server{}
+	checkList := func(scope workspace.Resolved, refresh bool, want ...string) {
+		t.Helper()
+		out, err := s.quickFileList(t.Context(), ws, scope, refresh)
+		if err != nil || out.Truncated || len(out.Items) != len(want) {
+			t.Fatalf("quick list: %+v, %v, want %v", out, err, want)
 		}
-		got[i] = filepath.ToSlash(rel)
+		for i, rel := range want {
+			path := filepath.Join(scope.Path, filepath.FromSlash(rel))
+			if item := out.Items[i]; item.Path != path || item.Name != filepath.Base(path) {
+				t.Errorf("quick item %d: %+v, want %s", i, item, path)
+			}
+		}
 	}
-	want := []string{".gitignore", "README.md", "notes.txt", "src/main.go"}
-	if strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Fatalf("git quick list: got %v, want %v", got, want)
+	for _, scope := range []workspace.Resolved{root, alias} {
+		checkList(scope, false, ".gitignore", "README.md", "notes.txt", "src/main.go", "src/tab\tname.go")
 	}
 
-	capped, err := searchWorkspaceFilesCapped(context.Background(), ws, root, "", "quick", 2, quickMaxVisited)
+	capped, err := searchWorkspaceFilesCapped(context.Background(), ws, alias, "", "quick", 2, quickMaxVisited)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -482,6 +658,29 @@ func TestQuickFileListGitRespectsGitignoreAndFiltersNonRegular(t *testing.T) {
 	if !sort.SliceIsSorted(capped.Items, func(i, j int) bool { return capped.Items[i].Path < capped.Items[j].Path }) {
 		t.Fatalf("git quick capped list not sorted: %+v", capped.Items)
 	}
+
+	if err := os.Rename(filepath.Join(root.Real, "notes.txt"), filepath.Join(root.Real, "notes renamed.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root.Real, "README.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("src/main.go", filepath.Join(root.Real, "README.md")); err != nil {
+		t.Fatal(err)
+	}
+	checkList(alias, true, ".gitignore", "notes renamed.txt", "src/main.go", "src/tab\tname.go")
+	outside := t.TempDir()
+	writeOutside := filepath.Join(outside, "main.go")
+	if err := os.WriteFile(writeOutside, []byte("package outside\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(root.Real, "src")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root.Real, "src")); err != nil {
+		t.Fatal(err)
+	}
+	checkList(alias, true, ".gitignore", "notes renamed.txt")
 }
 
 func TestQuickFileListNonGitSkipsExpandedBuildDirs(t *testing.T) {

@@ -327,6 +327,83 @@ released:
 	}
 }
 
+func TestOverlappingContextsShareCatchUpInReadyOrder(t *testing.T) {
+	h, _ := setup(t)
+	shared := t.TempDir()
+	both, err := h.SubscribeContext([]string{shared, t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer both.Close()
+	single, err := h.SubscribeContext([]string{shared})
+	single = watchReady(t, single, err)
+	defer single.Close()
+	// The second context can become ready before the first has finished
+	// waiting for its unrelated root.
+	if single.ContinuouslyCovered(shared) {
+		t.Fatal("an earlier subscription has not scheduled a refresh yet")
+	}
+	var calls int
+	refresh := func() { calls++ }
+	single.CatchUp(t.Context(), shared, refresh)
+	watchReady(t, both, nil)
+	both.CatchUp(t.Context(), shared, refresh)
+	if calls != 1 || !both.ContinuouslyCovered(shared) {
+		t.Fatalf("shared root refreshes = %d, want one and continuous coverage", calls)
+	}
+}
+
+func TestFileSubscriptionsLeaveRecentContextsIntact(t *testing.T) {
+	h, rec := setup(t)
+	root := t.TempDir()
+	roots := []string{root}
+	for _, active := range []bool{false, true} {
+		s, err := h.SubscribeContext(roots)
+		s = watchReady(t, s, err)
+		if !active {
+			s.Close()
+		}
+		files, err := h.SubscribeFiles(roots)
+		files = watchReady(t, files, err)
+		s.Close()
+		files.Close()
+		if h.Status(root).Watched == 0 {
+			t.Fatalf("file subscription evicted a retained context (active=%v)", active)
+		}
+	}
+	file := filepath.Join(root, "later.go")
+	write(t, file, "package p")
+	eventually(t, "retained edits after a file subscriber leaves", func() bool { return rec.has(root, file) })
+}
+
+func TestFileEventInvalidatesBeforeItIsBroadcast(t *testing.T) {
+	h, _ := setup(t)
+	root := t.TempDir()
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	h.OnFiles = func(string, []string) {
+		entered <- struct{}{}
+		<-release
+	}
+	sub, err := h.SubscribeFiles([]string{root})
+	sub = watchReady(t, sub, err)
+	defer sub.Close()
+	write(t, filepath.Join(root, "file.go"), "package p\n")
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnFiles never ran")
+	}
+	select {
+	case ev := <-sub.C:
+		t.Fatalf("event delivered before file invalidation: %+v", ev)
+	default:
+	}
+	unblock()
+	waitEvent(t, sub, "files", root)
+}
+
 // WF-06: the review view asks for working-tree changes of its repositories.
 // A file subscription gets one {type:"files"} per batch (also with no OnFiles
 // hook installed), an ordinary or context subscription of the same root does
@@ -480,6 +557,78 @@ func TestSubscribePathsReportsChangedFiles(t *testing.T) {
 	}
 }
 
+func TestRecreatedDirectoryUsesCurrentIgnoreRules(t *testing.T) {
+	old := MaxWatches
+	t.Cleanup(func() { MaxWatches = old })
+	repo := t.TempDir()
+	git(t, repo, "init", "-q")
+	rules := filepath.Join(repo, ".gitignore")
+	write(t, rules, "rebuilt/src/\nempty/ignored/\n")
+	// Git may report the allowed parent as well as the ignored child
+	// when no other files exist in the parent.
+	write(t, filepath.Join(repo, "empty", "ignored", "file.go"), "package ignored\n")
+	rebuilt := filepath.Join(repo, "rebuilt")
+	write(t, filepath.Join(rebuilt, "keep.go"), "package keep\n")
+	write(t, filepath.Join(rebuilt, "src", "old.go"), "package old\n")
+
+	h, rec := setup(t)
+	sub, err := h.Subscribe([]string{repo})
+	sub = watchReady(t, sub, err)
+	defer sub.Close()
+	r := sub.roots[repo]
+	watches := func(path string) bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		_, ok := r.dirs[filepath.Join(r.real, path)]
+		return ok
+	}
+	if !watches("rebuilt") || watches("rebuilt/src") {
+		t.Fatal("initial watches did not apply the original ignore rules")
+	}
+	if !watches("empty") || watches("empty/ignored") {
+		t.Fatal("initial listing confused an allowed parent with its ignored child")
+	}
+	visible := filepath.Join(repo, "empty", "new.go")
+	write(t, visible, "package visible\n")
+	eventually(t, "new file below allowed parent", func() bool { return rec.has(repo, visible) })
+	if err := os.RemoveAll(rebuilt); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "removed directory watch released", func() bool { return !watches("rebuilt") })
+	write(t, rules, "rebuilt/discard/\n")
+	staged := filepath.Join(t.TempDir(), "rebuilt")
+	write(t, filepath.Join(staged, "src", "first.go"), "package visible\n")
+	write(t, filepath.Join(staged, "discard", "first.go"), "package ignored\n")
+	if err := os.Rename(staged, rebuilt); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(rebuilt, "src", "first.go")
+	eventually(t, "existing file reported after directory recreation", func() bool { return rec.has(repo, first) })
+	if !watches("rebuilt/src") || watches("rebuilt/discard") {
+		t.Fatal("recreated tree did not apply the current ignore rules")
+	}
+	later := filepath.Join(rebuilt, "src", "later.go")
+	write(t, later, "package visible\n")
+	eventually(t, "later write in formerly ignored directory", func() bool { return rec.has(repo, later) })
+
+	// A rule change may also reveal a directory without recreating it.
+	eventually(t, "previously ignored child now watched", func() bool { return watches("empty/ignored") })
+	revealed := filepath.Join(repo, "empty", "ignored", "revealed.go")
+	write(t, revealed, "package visible\n")
+	eventually(t, "edit after rules changed", func() bool { return rec.has(repo, revealed) })
+	// At capacity the tree that became ignored must free its slot first.
+	h.mu.Lock()
+	MaxWatches = h.watchedLocked()
+	h.mu.Unlock()
+	write(t, rules, "empty/ignored/\n")
+	eventually(t, "watch moved to the newly visible child", func() bool {
+		return watches("rebuilt/discard") && !watches("empty/ignored")
+	})
+	if st := h.Status(repo); st.Truncated {
+		t.Fatalf("switching ignore rules exhausted the watch budget: %+v", st)
+	}
+}
+
 func TestBulkDirCreateBatchesCheckIgnoreAndDeliversRapidFiles(t *testing.T) {
 	base := t.TempDir()
 	repo := filepath.Join(base, "repo")
@@ -552,14 +701,18 @@ func TestBulkDirCreateBatchesCheckIgnoreAndDeliversRapidFiles(t *testing.T) {
 		t.Fatal("ignored directory file was reported")
 	}
 	rawLog, _ := os.ReadFile(logPath)
-	checkIgnores := 0
+	ignoreQueries := 0
 	for _, line := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
+		if strings.Contains(line, "ls-files") {
+			t.Fatalf("new directories triggered another checkout listing: %s", line)
+		}
 		if strings.Contains(line, "check-ignore") {
-			checkIgnores++
+			ignoreQueries++
 		}
 	}
-	if checkIgnores >= dirCount/2 {
-		t.Fatalf("expected batched check-ignore calls << %d dirs, got %d", dirCount, checkIgnores)
+	t.Logf("%d new directories, %d batched ignore checks, no checkout listings", dirCount, ignoreQueries)
+	if ignoreQueries == 0 || ignoreQueries >= dirCount/2 {
+		t.Fatalf("expected batched Git ignore queries for %d dirs, got %d", dirCount, ignoreQueries)
 	}
 }
 
@@ -567,8 +720,8 @@ func TestReleaseLockedScalesWithReleasedRoot(t *testing.T) {
 	h := NewHub()
 	defer h.Close()
 
-	big := &root{path: "/big", real: "/big", refs: 1, ignored: map[string]bool{}, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
-	small := &root{path: "/small", real: "/small", refs: 1, ignored: map[string]bool{}, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
+	big := &root{path: "/big", real: "/big", refs: 1, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
+	small := &root{path: "/small", real: "/small", refs: 1, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
 	h.roots[big.path] = big
 	h.roots[small.path] = small
 
@@ -1116,18 +1269,53 @@ func TestTrailingSpaceRepoWatchesWithoutGitError(t *testing.T) {
 func BenchmarkReleaseSmallRootAmong50kDirs(b *testing.B) {
 	h := NewHub()
 	defer h.Close()
-	big := &root{path: "/big", real: "/big", refs: 1, ignored: map[string]bool{}, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
+	big := &root{path: "/big", real: "/big", refs: 1, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
 	h.roots[big.path] = big
 	for i := 0; i < 50000; i++ {
 		h.attachOwnerLocked(false, fmt.Sprintf("/big/d%05d", i), big)
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		small := &root{path: "/small", real: "/small", refs: 1, ignored: map[string]bool{}, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
+		small := &root{path: "/small", real: "/small", refs: 1, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
 		h.roots[small.path] = small
 		h.attachOwnerLocked(false, "/small/a", small)
 		h.attachOwnerLocked(false, "/small/b", small)
 		var toRemove []string
 		h.releaseLocked(small, &toRemove)
+	}
+}
+
+func BenchmarkDirectoryBurst(b *testing.B) {
+	rootPath := b.TempDir()
+	dirs := make([]string, 1024)
+	for i := range dirs {
+		dirs[i] = filepath.Join(rootPath, fmt.Sprintf("pkg%05d", i))
+		if err := os.Mkdir(dirs[i], 0700); err != nil {
+			b.Fatal(err)
+		}
+	}
+	h := NewHub()
+	defer h.Close()
+	sub, err := h.Subscribe([]string{rootPath})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sub.Close()
+	if err := sub.Ready(b.Context()); err != nil {
+		b.Fatal(err)
+	}
+	if n := h.Watched(); n != len(dirs)+1 {
+		b.Fatalf("warm-up watched %d paths", n)
+	}
+	jobs := make(map[string]bool, len(dirs))
+	for _, dir := range dirs {
+		jobs[dir] = true
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		h.processDirs(sub.roots[rootPath], jobs)
+	}
+	if n := h.Watched(); n != len(dirs)+1 {
+		b.Fatalf("after repeated batches watched %d paths", n)
 	}
 }

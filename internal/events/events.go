@@ -129,6 +129,32 @@ type Sink interface {
 	End(code, msg string)
 }
 
+// SnapshotSender is set up once in Open for a feed with one background
+// sender. The returned function waits for the writer to take the frame,
+// leaving the live queue available even for very large snapshots. Call it
+// only on the sender goroutine (the writer cannot start until Open returns)
+// and cancel ctx on Close.
+func SnapshotSender(ctx context.Context, sink Sink) func([]byte) bool {
+	s, ok := sink.(*sub)
+	if !ok {
+		return sink.Send
+	}
+	s.drained = make(chan struct{}, 1)
+	return func(data []byte) bool {
+		if ctx.Err() != nil || !s.Send(data) {
+			return false
+		}
+		for len(s.q) != 0 {
+			select {
+			case <-s.drained:
+			case <-ctx.Done():
+				return false
+			}
+		}
+		return true
+	}
+}
+
 // Subscription is what a feed keeps for one page subscription.
 type Subscription interface {
 	// Close ends the subscription and releases what it holds. The mux calls
@@ -271,20 +297,21 @@ type conn struct {
 
 	mu      sync.Mutex
 	closed  bool
-	subs    map[string]*sub       // by feed name
+	subs    map[string]*sub        // by feed name
 	list    atomic.Pointer[[]*sub] // copy-on-write snapshot of subs for lock-free writeLoop rounds
 	closeWG sync.WaitGroup
 }
 
 // sub is one subscription and its Sink.
 type sub struct {
-	c      *conn
-	src    string
-	ws     string
-	id     uint64 // the page's sub
-	prefix []byte // {"src":…,"ws":…,"sub":…,"data":
-	q      chan []byte
-	inner  Subscription
+	c       *conn
+	src     string
+	ws      string
+	id      uint64 // the page's sub
+	prefix  []byte // {"src":…,"ws":…,"sub":…,"data":
+	q       chan []byte
+	drained chan struct{} // optional wake-up for the snapshot sender
+	inner   Subscription
 
 	dead atomic.Bool               // replaced, unsubscribed or ended: write nothing more
 	end  atomic.Pointer[endReason] // End was called; the writer finishes the subscription
@@ -303,6 +330,21 @@ func (s *sub) Send(data []byte) bool {
 	default:
 		s.End(CodeOverflow, "页面没有及时读取，请重新订阅")
 		return false
+	}
+}
+
+func (s *sub) next() ([]byte, bool) {
+	select {
+	case data := <-s.q:
+		if s.drained != nil && len(s.q) == 0 {
+			select {
+			case s.drained <- struct{}{}:
+			default:
+			}
+		}
+		return data, true
+	default:
+		return nil, false
 	}
 }
 
@@ -593,8 +635,7 @@ func (c *conn) writeLoop() {
 					progress = true
 					continue
 				}
-				select {
-				case data := <-s.q:
+				if data, ok := s.next(); ok {
 					if s.dead.Load() {
 						continue
 					}
@@ -604,7 +645,6 @@ func (c *conn) writeLoop() {
 						return
 					}
 					progress = true
-				default:
 				}
 			}
 		}

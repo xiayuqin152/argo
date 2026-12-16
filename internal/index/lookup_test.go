@@ -52,9 +52,13 @@ func TestLookup(t *testing.T) {
 	}{
 		{"Split", nil, []string{"a/ledger/ledger.go:3 function ", "a/other/other.go:3 function ", "link/split.go:3 function "}},
 		{"ledger.Split", nil, []string{"a/ledger/ledger.go:3 function "}},
+		{"link.Split", nil, []string{"link/split.go:3 function "}},
+		{"b.Split", nil, nil},
+		{"a.Split", nil, nil},
 		{"nope.Split", nil, nil},
 		{"Manager.Lookup", nil, []string{"a/ledger/ledger.go:8 method Manager"}},
 		{"ns::Foo", []Kind{KindClass}, []string{"a/a.h:2 class ns"}},
+		{"a.Foo", nil, nil},
 		{"Foo", []Kind{KindFunction}, []string{"a/b.cc:3 function ns"}},
 		{"Bar", nil, []string{"a/b.cc:2 function ns", "a/a.h:3 declaration ns"}},
 		{"函数", nil, []string{"a/目录/w*[?].go:3 function "}},
@@ -71,6 +75,14 @@ func TestLookup(t *testing.T) {
 	got, total, err := m.Lookup(context.Background(), "Many", nil, []string{link})
 	if err != nil || len(got) != MaxDefinitions || total != MaxDefinitions+10 {
 		t.Errorf("cap: %d of %d, %v", len(got), total, err)
+	}
+	if err := m.Release(link); err != nil {
+		t.Fatal(err)
+	}
+	build(t, m, link)
+	got, total, err = m.Lookup(context.Background(), "link::Split", nil, []string{link})
+	if err != nil || total != 1 || strings.Join(loc(got), "\n") != "link/split.go:3 function " {
+		t.Errorf("Lookup after reloading cache = %d %q, %v", total, loc(got), err)
 	}
 }
 

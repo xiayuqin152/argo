@@ -597,7 +597,7 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	s.attempts = newAttemptCache()
 	s.launches = newLaunchHub(s)
 	s.launches.start()
-	s.watches = watch.NewHub()
+	s.initWatches()
 	s.events = events.New()
 	s.events.Add("watch", watchFeed{s}, events.Options{Queue: watchQueue})
 	s.events.Add("background", backgroundFeed{s}, events.Options{Queue: backgroundQueue})
@@ -621,18 +621,6 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 		return nil, err
 	}
 	s.events.Add("review-debates", debateFeed{s.debates}, events.Options{Window: true})
-	s.gitCache = newGitStatusCache()
-	s.headCache = newGitHeadCache()
-	s.watches.OnGit = func(root string) {
-		idx.Invalidate(root)
-		s.gitCache.invalidate(root)
-		s.headCache.invalidate(root)
-		s.linked.touch(root)
-	}
-	s.watches.OnFiles = func(root string, paths []string) { s.gitCache.invalidate(root); s.linked.filesChanged(root) }
-	s.linked = newLinkedWorktrees(ws, s.watches)
-	s.linked.onRefresh = s.headCache.invalidateAll
-	s.watches.OnWorktrees = s.linked.refresh
 	sessionsIdx := s.sessions
 	s.goBG(func() {
 		for {

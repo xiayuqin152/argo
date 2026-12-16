@@ -18,6 +18,9 @@ var ErrNotCheckout = errors.New("不是 Git 检出")
 type Checkout struct {
 	Path, GitDir, Common, Primary string
 	Linked, HasWorktrees          bool
+	// A symlink in a metadata pointer can change the checkout's identity
+	// without changing the pointer or any files in its previous target.
+	Indirect bool `json:"-"`
 }
 
 // Inspect recognises only a checkout's own .git entry. Directory names never
@@ -32,7 +35,7 @@ func Inspect(path string) (Checkout, error) {
 // in a single pass without opening .git/gitdir twice.
 func InspectWithHead(path string) (Checkout, GitHead, error) {
 	c := Checkout{Path: path}
-	gd, err := gitDir(path)
+	gd, lookup, err := gitDir(path)
 	if err != nil {
 		return c, GitHead{}, err
 	}
@@ -49,10 +52,11 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 		return c, GitHead{}, err
 	}
 	c.GitDir, c.Common = gd, gd
+	c.Indirect = indirectGitPath(path, lookup, gd)
 	c.Primary = path
 	b, err := gitx.ReadGitFileWithError(filepath.Join(gd, "commondir"))
 	if err == nil {
-		common, _, ok := gitx.ParseGitPath(gd, b, "")
+		common, commonLookup, ok := gitx.ParseGitPath(gd, b, "")
 		if !ok {
 			return c, GitHead{}, fmt.Errorf("无效的 commondir: %s", gd)
 		}
@@ -66,7 +70,7 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 		if err != nil {
 			return c, GitHead{}, err
 		}
-		target, _, ok := gitx.ParseGitPath(gd, backlink, "")
+		target, backLookup, ok := gitx.ParseGitPath(gd, backlink, "")
 		if !ok {
 			return c, GitHead{}, fmt.Errorf("无效的 worktree gitdir: %s", gd)
 		}
@@ -82,6 +86,7 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 			return c, GitHead{}, fmt.Errorf("worktree gitdir 不匹配: %s", path)
 		}
 		c.Common, c.Linked = common, true
+		c.Indirect = c.Indirect || indirectGitPath(gd, commonLookup, common) || indirectGitPath(gd, backLookup, own)
 		c.Primary = common
 		if filepath.Base(common) == ".git" {
 			c.Primary = filepath.Dir(common)
@@ -97,6 +102,17 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 		c.HasWorktrees = err == nil && fi.IsDir()
 	}
 	return c, head, nil
+}
+
+// Accept the direct absolute and relative spellings (usually "../.." for
+// commondir). Cleaning the lookup first would erase a symlink followed by
+// ".." that currently leads to the same directory but can be repointed.
+func indirectGitPath(base, lookup, resolved string) bool {
+	if lookup == resolved {
+		return false
+	}
+	rel, err := filepath.Rel(base, resolved)
+	return err != nil || lookup != base+string(filepath.Separator)+rel
 }
 
 // Root describes only the selected checkout. Repository identity is an

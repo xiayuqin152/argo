@@ -818,14 +818,14 @@ func (c *gitStatusCache) get(ctx context.Context, root string, cacheable bool, c
 }
 
 // gitStatusCacheable reports whether a cached answer for this root can be
-// proven current between watch events. A repository with submodules has
-// changes inside nested checkouts the hub does not watch, and a root the hub
-// is not watching has no event stream at all.
+// proven current between watch events. The hub needs both Git metadata and
+// full working-tree coverage. Repositories with submodules can change inside
+// nested checkouts the hub does not watch.
 func (s *Server) gitStatusCacheable(root string) bool {
 	if _, err := os.Stat(filepath.Join(root, ".gitmodules")); err == nil {
 		return false
 	}
-	return s.watches.Watching(root)
+	return s.watches.CoversGitStatus(root)
 }
 
 // gitStatus reports the selected repeated roots values (omitted means all) in a

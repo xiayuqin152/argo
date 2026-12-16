@@ -1,7 +1,10 @@
 package index
 
 import (
+	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -25,6 +28,14 @@ func TestIdleReleaseIgnoresStatusAndBackgroundInvalidation(t *testing.T) {
 	_ = m.Status([]string{cold})
 	_ = m.Invalidate(cold)
 	waitRoots(t, m, cold)
+	writeFiles(t, cold, map[string]string{"a.go": "package p\nfunc Kept() {}\nfunc Added() {}\n"})
+	if err := m.Invalidate(cold, "a.go"); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, cold)
+	if st := m.Status([]string{cold})[0]; st.Symbols != 2 {
+		t.Fatalf("background edit was not indexed: %+v", st)
+	}
 	m.releaseIdle(time.Now())
 	status := m.Status([]string{cold, hot})
 	if status[0].State != StateIdle || status[1].State != StateReady {
@@ -34,6 +45,7 @@ func TestIdleReleaseIgnoresStatusAndBackgroundInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = m.Invalidate(cold)
+	_ = m.Invalidate(cold, "a.go")
 	if st := m.Status([]string{cold})[0]; st.State != StateIdle {
 		t.Fatal("background notification resurrected an idle index")
 	}
@@ -106,5 +118,80 @@ func TestEnsureWaitsForReleaseSave(t *testing.T) {
 	waitRoots(t, m, root)
 	if got := names(m, root); !has(got, "AfterRelease") || has(got, "Before") {
 		t.Fatalf("new generation lost changes: %v", got)
+	}
+}
+
+func TestSnapshotQueriesRespectContextDuringRelease(t *testing.T) {
+	root := t.TempDir()
+	content := []byte("package p\nfunc Kept() {}\n")
+	writeFiles(t, root, map[string]string{"a.go": string(content)})
+	m := newTestManager(t, "")
+	build(t, m, root)
+	r := m.roots[root]
+	r.idx.opMu.Lock() // keep Release at its final save until queries return
+	released := make(chan error, 1)
+	go func() { released <- m.Release(root) }()
+	t.Cleanup(func() {
+		r.idx.opMu.Unlock()
+		if err := <-released; err != nil {
+			t.Error(err)
+		}
+	})
+	select {
+	case <-r.exited:
+	case <-time.After(time.Second):
+		t.Fatal("Release did not stop the root runner")
+	}
+
+	roots := []string{root}
+	lookup := func(ctx context.Context) error {
+		_, _, err := m.Lookup(ctx, "Kept", nil, roots)
+		return err
+	}
+	check := func(t *testing.T, ctx context.Context, query func(context.Context) error, want error) {
+		t.Helper()
+		result := make(chan error, 1)
+		go func() { result <- query(ctx) }()
+		select {
+		case err := <-result:
+			if !errors.Is(err, want) {
+				t.Errorf("query returned %v, want %v", err, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("query remained blocked on Release after %v", want)
+		}
+	}
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		check(t, ctx, lookup, context.Canceled)
+	})
+	t.Run("watch invalidation", func(t *testing.T) {
+		check(t, t.Context(), func(context.Context) error { return m.Invalidate(root, "a.go") }, nil)
+	})
+	for _, query := range []struct {
+		name string
+		run  func(context.Context) error
+	}{
+		{"Lookup", lookup},
+		{"LookupBatch", func(ctx context.Context) error {
+			_, err := m.LookupBatch(ctx, []string{"Kept"}, roots, 1)
+			return err
+		}},
+		{"Symbols", func(ctx context.Context) error {
+			_, err := m.Symbols(ctx, "Kept", roots, 1)
+			return err
+		}},
+		{"Definition", func(ctx context.Context) error {
+			_, err := m.Definition(ctx, filepath.Join(root, "a.go"), content, 2, 6, roots)
+			return err
+		}},
+		{"Wait", func(ctx context.Context) error { return m.Wait(ctx, root) }},
+	} {
+		t.Run(query.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			check(t, ctx, query.run, context.DeadlineExceeded)
+		})
 	}
 }

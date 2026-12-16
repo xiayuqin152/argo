@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -156,6 +157,48 @@ func TestCheckoutMoveAndReuseRefreshBothCaches(t *testing.T) {
 	}
 }
 
+func TestLinkedListRechecksAdminAlias(t *testing.T) {
+	base := gitx.RealPath(t.TempDir())
+	root := filepath.Join(base, "topic")
+	alias := filepath.Join(base, "first", "admin")
+	// Initially the physical path and filepath.Clean agree. After a
+	// repoint, ".." follows the link into the second repository.
+	write(t, filepath.Join(root, ".git"), "gitdir: ../first/admin/../.git/worktrees/topic\n")
+	l := newLinkedWorktrees(nil, nil)
+	defer l.close()
+	var first string
+	for _, name := range []string{"first", "second"} {
+		repo := filepath.Join(base, name)
+		git(t, base, "init", "-q", "--template=", repo)
+		common := filepath.Join(repo, ".git")
+		admin := filepath.Join(common, "worktrees", "topic")
+		write(t, filepath.Join(admin, "HEAD"), "ref: refs/heads/topic\n")
+		write(t, filepath.Join(admin, "commondir"), "../..\n")
+		write(t, filepath.Join(admin, "gitdir"), filepath.Join(root, ".git")+"\n")
+		// Repoint the alias without touching either the gitfile or the old
+		// registration. Only the new repository owns this checkout now.
+		if err := os.Symlink(common, alias+".next"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(alias+".next", alias); err != nil {
+			t.Fatal(err)
+		}
+		if got := git(t, root, "rev-parse", "--absolute-git-dir"); got != admin {
+			t.Fatalf("Git resolved the registration to %q, want %q", got, admin)
+		}
+		got, err := l.list(t.Context(), common)
+		if err != nil || len(got.checkouts) != 2 || got.checkouts[1].root.Repo != repo {
+			t.Fatalf("list %s after alias switch = %+v, %v", name, got, err)
+		}
+		if first == "" {
+			first = common
+		}
+	}
+	if got, err := l.list(t.Context(), first); err != nil || len(got.checkouts) != 1 {
+		t.Fatalf("previous repository retained checkout = %+v, %v", got, err)
+	}
+}
+
 func TestWorkspaceGitReadersSkipNamedPipes(t *testing.T) {
 	for _, name := range []string{".git", "admin/commondir"} {
 		root := t.TempDir()
@@ -182,6 +225,10 @@ func TestWorkspaceGitReadersSkipNamedPipes(t *testing.T) {
 			}
 		}
 		check("status", func() bool { return !newGitStatusCache().stampOf(root).known })
+		check("linked checkout", func() bool {
+			_, err := discover.Inspect(root)
+			return err != nil
+		})
 		check("write paths", func() bool {
 			got := gitx.WritePaths(root, nil)
 			return len(got) == 1 && got[0] == root
@@ -237,8 +284,30 @@ func TestLinkedSyncFindsGitInitializedInSavedFolder(t *testing.T) {
 	if !l.known(common) {
 		t.Fatalf("linked sync did not register %q", common)
 	}
-	if got := adminDir(linked); got != admin {
-		t.Fatalf("linked administrative directory = %q, want %q", got, admin)
+	if c, err := discover.Inspect(linked); err != nil || c.GitDir != admin {
+		t.Fatalf("linked administrative directory = %q, want %q, err=%v", c.GitDir, admin, err)
+	}
+	sub, err := hub.Subscribe([]string{linked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := sub.Ready(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The space at the end of commondir is significant for loose refs too.
+	write(t, filepath.Join(common, "refs", "heads", "feature"), git(t, repo, "rev-parse", "HEAD")+"\n")
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Type == "git" && ev.Root == linked {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatalf("no Git event from %q, watch status %+v", common, hub.Status(linked))
+		}
 	}
 }
 
@@ -323,24 +392,58 @@ func TestWorkspaceGitOperationUsesTheExactGitDirectory(t *testing.T) {
 	}
 }
 
-func BenchmarkLinkedAdminDirectory(b *testing.B) {
-	base := b.TempDir()
-	path := filepath.Join(base, "linked")
-	admin := filepath.Join(base, "main", ".git", "worktrees", "linked")
-	for _, dir := range []string{path, admin} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
+// Read a Git worktree list repeatedly, including the registration of each checkout.
+func BenchmarkLinkedRelist(b *testing.B) {
+	base := gitx.RealPath(b.TempDir())
+	main := filepath.Join(base, "main")
+	common := filepath.Join(main, ".git")
+	if _, err := gitx.Run(b.Context(), base, nil, "init", "-q", "--template=", "-b", "main", main); err != nil {
+		b.Fatal(err)
+	}
+	const count = 64
+	for i := range count {
+		name := fmt.Sprintf("linked-%02d", i)
+		path, admin := filepath.Join(base, name), filepath.Join(common, "worktrees", name)
+		for _, dir := range []string{path, admin} {
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				b.Fatal(err)
+			}
+		}
+		for file, data := range map[string]string{
+			filepath.Join(path, ".git"):       "gitdir: " + admin + "\n",
+			filepath.Join(admin, "commondir"): "../..\n",
+			filepath.Join(admin, "gitdir"):    filepath.Join(path, ".git") + "\n",
+			filepath.Join(admin, "HEAD"):      "ref: refs/heads/" + name + "\n",
+		} {
+			if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	hub := watch.NewHub()
+	defer hub.Close()
+	l := newLinkedWorktrees(nil, hub)
+	defer l.close()
+	if err := hub.WatchWorktrees([]string{common}); err != nil {
+		b.Fatal(err)
+	}
+	read := func() {
+		repo, err := l.list(b.Context(), common)
+		if err != nil {
 			b.Fatal(err)
 		}
-	}
-	if err := os.WriteFile(filepath.Join(path, ".git"), []byte("gitdir: "+admin+"\n"), 0600); err != nil {
-		b.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(admin, "commondir"), []byte("../..\n"), 0600); err != nil {
-		b.Fatal(err)
-	}
-	for b.Loop() {
-		if got := adminDir(path); got != admin {
-			b.Fatalf("adminDir = %q, want %q", got, admin)
+		if len(repo.checkouts) != count+1 {
+			b.Fatalf("got %d checkouts", len(repo.checkouts))
 		}
+		for _, co := range repo.checkouts[1:] {
+			if co.root.Repo != main || co.root.Worktree != filepath.Base(co.root.Path) || co.activity.IsZero() {
+				b.Fatalf("invalid label or activity: %+v", co)
+			}
+		}
+	}
+	read()
+	b.ReportAllocs()
+	for b.Loop() {
+		read()
 	}
 }

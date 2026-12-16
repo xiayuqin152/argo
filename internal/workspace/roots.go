@@ -256,7 +256,7 @@ func (r Root) currentCheckout() (discover.Checkout, bool) {
 	if err != nil {
 		return discover.Checkout{}, false
 	}
-	c, err := inspectCached(real)
+	c, err := InspectCheckout(real)
 	return c, err == nil && (!r.savedWorktree() || r.matchesWorktree(c))
 }
 
@@ -372,7 +372,9 @@ func evalSymlinksForLabel(path string) (string, error) {
 	return real, nil
 }
 
-func inspectCached(real string) (discover.Checkout, error) {
+// InspectCheckout inspects a canonical checkout path, sharing the metadata
+// cache between saved roots and linked worktree refreshes. It grants no access.
+func InspectCheckout(real string) (discover.Checkout, error) {
 	stamp := gitStamp(real)
 	inspectMu.RLock()
 	hit, ok := inspectCache[real]
@@ -381,6 +383,9 @@ func inspectCached(real string) (discover.Checkout, error) {
 		return hit.c, hit.err
 	}
 	c, err := inspect(real)
+	if c.Indirect {
+		return c, err // the stamps below would only cover the old targets
+	}
 	var admin *worktreeAdminFiles
 	if err == nil && c.Linked {
 		// Changes to the registration don't rewrite the checkout's .git file.

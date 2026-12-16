@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,26 @@ import (
 	"loom/internal/index"
 	"loom/internal/ptyd"
 )
+
+func TestCanceledIndexQueryLeavesWorkspaceIdle(t *testing.T) {
+	s := newWatchTestServer(t)
+	root := t.TempDir()
+	if _, _, err := s.WS.CreateProject("idle", root); err != nil {
+		t.Fatal(err)
+	}
+	params, err := json.Marshal(indexParams{Cwd: root, Name: "Foo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.indexQuery(ctx, control.Request{Params: params}, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled query returned %v", err)
+	}
+	if n := s.index.Stats().Roots; n != 0 {
+		t.Fatalf("canceled query started %d indexes", n)
+	}
+}
 
 // indexClient serves RegisterIndexControl on the env's control socket and
 // returns a call that sends one index.* request as the given terminal.
