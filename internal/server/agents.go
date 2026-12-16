@@ -1783,7 +1783,8 @@ func (h *agentHub) member(ctx context.Context, run, id string) (memberDetail, bo
 	// An explicit task read does not need every other task's transcript.
 	// Keep the partial projection private to this call; only readAll closes
 	// ready and installs a complete snapshot for team/list/poll consumers.
-	if strings.HasPrefix(id, "task:") {
+	taskID, isTask := strings.CutPrefix(id, "task:")
+	if isTask {
 		e, err := h.entryContext(ctx, run)
 		if err != nil {
 			return memberDetail{}, false, err
@@ -1814,17 +1815,20 @@ func (h *agentHub) member(ctx context.Context, run, id string) (memberDetail, bo
 	}
 	defer e.mu.Unlock()
 	snap := e.snap
-	if len(snap.Agents) > 1 {
-		now := time.Now()
+	i := 1
+	for i < len(snap.Agents) && snap.Agents[i].ID != id {
+		i++
+	}
+	if i < len(snap.Agents) {
 		activeWfs := activeWorkflowSet(snap, e.track.ResetAt)
-		for i := 1; i < len(snap.Agents); i++ {
-			if snap.Agents[i].ID == id {
-				if reconciled, changed := reconcileMember(snap, snap.Agents[i], activeWfs, e.track.ResetAt, now); changed {
-					agents := slices.Clone(snap.Agents)
-					agents[i] = reconciled
-					snap.Agents = agents
-				}
-				break
+		if reconciled, changed := reconcileMember(snap, snap.Agents[i], activeWfs, e.track.ResetAt, time.Now()); changed {
+			snap.Agents = slices.Clone(snap.Agents)
+			snap.Agents[i] = reconciled
+		}
+	} else if isTask && snap.MemberRetention != nil {
+		if meta, ok := e.metadata[taskID]; ok {
+			if a, found := e.loader.CachedTaskMember(meta); found {
+				snap.Agents = append(slices.Clip(snap.Agents), a)
 			}
 		}
 	}

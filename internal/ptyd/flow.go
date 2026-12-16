@@ -269,8 +269,9 @@ func (s *Server) attach(conn net.Conn, req Request) {
 	// A view that cannot resume replays the raw output buffer; a full-screen
 	// program that updates cells in place (vim, htop) has lost its first paint
 	// by then. Ask it to repaint once the client is registered: its output
-	// lands after the snapshot's end, so it follows the replay.
-	repaint := !c.awaitBoundary && c.flow && !snap.Resume && t.vt.modes&altModes != 0 && t.meta.Alive
+	// lands after the snapshot's end, so it follows the replay. A passive
+	// view of someone else's terminal must not signal its foreground job.
+	repaint := !info.External && !c.awaitBoundary && c.flow && !snap.Resume && t.vt.modes&altModes != 0 && info.Alive
 	t.mu.Unlock()
 	if sess, ok := t.sess.(*hcSession); ok && info.Alive {
 		sess.signalReadRetry()

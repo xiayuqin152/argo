@@ -1791,6 +1791,10 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 		if managed != nil {
 			return s.writeAgentInputContext(ctx, *managed, data, user)
 		}
+		if body.automatic && !user {
+			started, err := s.PTY.InputDeliveryContext(ctx, id, data, nil)
+			return originInputResult(data, started, err)
+		}
 		return s.writeOriginInput(ctx, id, data, user)
 	}
 	write := func(data []byte, _ error) error { return send(data) }

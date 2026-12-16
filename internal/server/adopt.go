@@ -104,7 +104,7 @@ func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cmd := exitCommand[bound.Engine]
-	if !s.submitTakeover(w, r, info, original, cmd, s.readTakeoverForeground, s.writeOriginChecked) {
+	if !s.submitTakeover(w, r, info, original, cmd, s.readTakeoverForeground, s.PTY.InputDeliveryContext) {
 		return
 	}
 	defer s.setAdopting(id, false)
@@ -224,9 +224,10 @@ func (s *Server) readTakeoverForeground(ctx context.Context, original ptyd.Info)
 }
 
 // Hold the submit lock through both writes. Each check runs after that
-// write's hello, including the one after the paste-to-Enter delay.
+// write's hello, including the one after the paste-to-Enter delay. The exit
+// command can activate a passive viewer without counting as human input.
 func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info ptyd.Info, before takeoverForeground, cmd string,
-	read func(context.Context, ptyd.Info) (takeoverForeground, error), write func(context.Context, string, []byte, bool, func() error) error) bool {
+	read func(context.Context, ptyd.Info) (takeoverForeground, error), write func(context.Context, string, []byte, func() error) (bool, error)) bool {
 	ctx, id := r.Context(), info.ID
 	unlock, err := s.lockSubmitContext(ctx, id)
 	if err != nil {
@@ -241,7 +242,7 @@ func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info pty
 	s.setAdopting(id, true)
 	body := terminalInput{Data: &cmd, Submit: true}
 	err = s.writeTerminalParts(ctx, id, before.agent.Engine, body, func(data []byte, stage error) error {
-		return write(ctx, id, data, false, func() error {
+		started, err := write(ctx, id, data, func() error {
 			// Only the command needs an empty prompt. Screen IO can itself
 			// outlast the CLI, so read the foreground afterwards.
 			var prompt *ptyd.Screen
@@ -258,6 +259,7 @@ func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info pty
 			}
 			return before.check(fg, prompt, stage)
 		})
+		return originInputResult(data, started, err)
 	})
 	if err != nil {
 		s.setAdopting(id, false)

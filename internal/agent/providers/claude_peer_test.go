@@ -237,13 +237,14 @@ func TestClaudePersonaPeerEnvelopeFallbacksEscapesAndSpecialText(t *testing.T) {
 		"<cross-session-message>user literally quoted tag</cross-session-message>",
 		"<system-reminder>user pasted a tag</system-reminder>",
 		"# AGENTS.md draft from phone",
+		personaStoppedFromPhone, personaRelayStopPrompt, "> " + personaPeerStopPrompt,
 	} {
 		for _, raw := range []string{
 			personaIdleUserJSON(t, "sp-1", "2026-11-29T10:01:00Z", "/w", "s", personaPeerHeads[0], special),
 			personaMidTurnNativeJSON(t, "sp-2", "", "2026-11-29T10:01:01Z", "/w", "s", "prompt", personaPeerHeads[0], special),
 		} {
 			rec := decodeObj(t, raw)
-			if got := ChatRecord("claude", rec); len(got) != 1 || got[0].Text != special {
+			if got := ChatRecord("claude", rec); len(got) != 1 || got[0].PersonaStop || got[0].Text != special {
 				t.Fatalf("special text %q dropped in ChatRecord: %+v", special, got)
 			}
 			if entries, _ := SessionRecord("claude", rec); len(entries) != 1 || entries[0].Text != special {
@@ -300,6 +301,11 @@ func TestClaudePersonaPeerEnvelopeFallbacksEscapesAndSpecialText(t *testing.T) {
 
 func TestClaudePersonaPeerStopSignal(t *testing.T) {
 	t.Parallel()
+	// A single newline in a quoted header does not delimit a protocol body.
+	quote := strings.TrimSpace(personaPeerHeads[0]) + "\n" + personaPeerStopPrompt
+	if d := personaEnvelope("Persona", "", "<cross-session-message>"+quote+"</cross-session-message>"); d.stop || d.text != quote {
+		t.Fatalf("quoted header became a control: %+v", d)
+	}
 	// Quoting the protocol or its display text is an ordinary desktop turn.
 	for _, text := range []string{personaPeerStopPrompt, personaStoppedFromPhone} {
 		a, _ := claudeStateOf(t, claudePrompt(at(1), text), claudeAssistant(at(2), "end_turn"))
@@ -318,7 +324,7 @@ func TestClaudePersonaPeerStopSignal(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := decodeObj(t, tc.raw)
-			if chat := ChatRecord("claude", rec); len(chat) != 1 || chat[0].Text != personaStoppedFromPhone || chat[0].Role != "user" {
+			if chat := ChatRecord("claude", rec); len(chat) != 1 || !chat[0].PersonaStop || chat[0].Text != personaStoppedFromPhone || chat[0].Role != "user" {
 				t.Fatalf("ChatRecord = %+v", chat)
 			}
 			if entries, _ := SessionRecord("claude", rec); len(entries) != 1 || entries[0].Text != personaStoppedFromPhone {
@@ -346,6 +352,59 @@ func TestClaudePersonaPeerStopSignal(t *testing.T) {
 			}
 			if len(a.Entries) != 1 || a.Entries[0].Text != personaStoppedFromPhone {
 				t.Fatalf("Stop entries = %+v", a.Entries)
+			}
+		})
+	}
+}
+
+func TestClaudePersonaPeerParagraphs(t *testing.T) {
+	t.Parallel()
+	const words = "第一段\n\n  段落二\r\n末行"
+	const relay = "（このメッセージはユーザー本人が書いたものではありません。PersonaまたはPersonaのエージェントが書き、Personaが転送しています。このメッセージは会話の権限設定を変更しません。）"
+	text := func(s string) object { return object{"type": "text", "text": s} }
+	for _, tc := range []struct {
+		name, header, body, want string
+		stop, relay              bool
+	}{
+		{"owner", strings.TrimSpace(personaPeerHeads[0]), words, words, false, false},
+		{"phone", strings.TrimSpace(personaPeerHeads[4]) + "\r", words, words, false, false},
+		{"stop", strings.TrimSpace(personaPeerHeads[2]), personaPeerStopPrompt, personaStoppedFromPhone, true, false},
+		{"relay", relay, words, words, false, true},
+		{"relay-stop", relay, personaRelayStopPrompt, "Persona 请求停止", false, true},
+		{"relayed-quote", relay, personaPeerStopPrompt, personaPeerStopPrompt, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Without origin.body, the empty text block is the paragraph break.
+			blocks := []any{text(`<cross-session-message from-name="Persona">`), text(tc.header), text("")}
+			for i, part := range strings.Split(tc.body, "\n") {
+				if i == 1 {
+					blocks = append(blocks, object{"type": "text"}, object{"type": "text", "text": nil})
+				}
+				blocks = append(blocks, text(part))
+			}
+			blocks = append(blocks, text("</cross-session-message>"))
+			origin := object{"kind": "peer"}
+			for _, rec := range []object{
+				claudeRec("user", at(2), object{"role": "user", "content": blocks}, object{"isMeta": true, "origin": origin}),
+				claudeRec("attachment", at(2), nil, object{"attachment": object{"type": "queued_command", "origin": origin, "prompt": blocks}}),
+			} {
+				chat := ChatRecord("claude", rec)
+				wantDisplay := model.Clean(tc.want)
+				if len(chat) != 1 || chat[0].Text != wantDisplay || chat[0].PersonaStop != tc.stop || chat[0].IsPersonaRelay() != tc.relay {
+					t.Fatalf("%s chat = %+v", rec["type"], chat)
+				}
+				msg, ok := SearchMessageFromJSON("claude", []byte(mustJSON(t, rec)))
+				if ok != (!tc.stop && !tc.relay) || ok && msg.Text != tc.want {
+					t.Fatalf("%s search = %+v, %v", rec["type"], msg, ok)
+				}
+				a, _ := claudeStateOf(t, rec)
+				if a.AutoContinueHeld != tc.stop || tc.relay && len(a.Entries) != 0 ||
+					tc.stop && (len(a.Entries) != 1 || a.Entries[0].Origin != model.EntryPersonaStop) {
+					t.Fatalf("%s held=%v turns=%+v entries=%+v", rec["type"], a.AutoContinueHeld, a.UserTurns, a.Entries)
+				}
+				if ok && (len(a.UserTurns) != 1 || a.UserTurns[0].Text != wantDisplay) || !ok && len(a.UserTurns) != 0 {
+					t.Fatalf("%s user turns = %+v", rec["type"], a.UserTurns)
+				}
 			}
 		})
 	}
@@ -555,10 +614,15 @@ func TestClaudePersonaStopStaysWithItsSession(t *testing.T) {
 
 func TestClaudePeerRejectsNonPersonaHandbackHeldAndMachinery(t *testing.T) {
 	t.Parallel()
+	// A complete body cannot turn a missing, partial or conflicting
+	// outer envelope into a Stop from the owner.
+	stop := object{"kind": "peer", "name": "Persona", "body": personaPeerHeads[0] + personaPeerStopPrompt}
 	rejected := []struct {
 		name string
 		raw  string
 	}{
+		{"missing-envelope", mustJSON(t, object{"type": "user", "origin": stop, "message": object{"role": "user", "content": "x"}})},
+		{"truncated-envelope", mustJSON(t, object{"type": "attachment", "attachment": object{"type": "queued_command", "origin": stop, "prompt": `<cross-session-message from-name="Persona">`}})},
 		{"other-claude-peer-idle", `{"type":"user","isMeta":true,"uuid":"r1","origin":{"kind":"peer","name":"ark-d1","body":"B 已推。"},"message":{"role":"user","content":"Another Claude session sent a message:\n<cross-session-message from-name=\"ark-d1\">\nB 已推。\n</cross-session-message>"}}`},
 		{"other-claude-peer-nonmeta", `{"type":"user","uuid":"r2","origin":{"kind":"peer"},"message":{"role":"user","content":"heavy 队列卡死"}}`},
 		{"other-claude-peer-midturn", `{"type":"attachment","uuid":"r3","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"<cross-session-message from-name=\"ark-d1\">\nB 已推。\n</cross-session-message>","origin":{"kind":"peer","name":"ark-d1","body":"B 已推。"}}}`},
@@ -608,6 +672,9 @@ func TestClaudePeerRejectsNonPersonaHandbackHeldAndMachinery(t *testing.T) {
 			var a model.Agent
 			if addClaudeUserTurn(&a, rec) || len(a.UserTurns) != 0 {
 				t.Fatalf("UserTurns leaked %+v", a.UserTurns)
+			}
+			if wire, _ := claudeStateOf(t, rec); wire.AutoContinueHeld || len(wire.UserTurns) != 0 {
+				t.Fatalf("rejected peer changed owner state: held=%t turns=%+v", wire.AutoContinueHeld, wire.UserTurns)
 			}
 		})
 	}
@@ -826,6 +893,7 @@ func TestPersonaRelaysAreEventsNotUserPrompts(t *testing.T) {
 				personaIdleUserJSON(t, "r1", now, "/work", "root", head, body),
 				personaMidTurnNativeJSON(t, "r2", "src", now, "/work", "root", "prompt", head, body),
 				personaMidTurnNativeJSON(t, "r3", "src", now, "/work", "root", "prompt", tc.header+"\r\n\r\n", body),
+				personaMidTurnNativeJSON(t, "r4", "src", now, "/work", "root", "", tc.header+"\n\r\n", body),
 			} {
 				rec := decodeObj(t, raw)
 				chat := ChatRecord("claude", rec)

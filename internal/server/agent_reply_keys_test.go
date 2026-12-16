@@ -79,6 +79,8 @@ func TestRemoteRefusal(t *testing.T) {
 		{"permission before the reset", claude, []model.Agent{lead(question, &model.Ask{Kind: "permission", At: reset.Add(-time.Second)})}, question, nil},
 		{"ended member's permission", claude, []model.Agent{lead(question, nil), {ID: "w", ParentID: "root", Status: model.Complete, Ask: &model.Ask{Kind: "permission", At: now}}}, question, nil},
 		{"two questions", claude, []model.Agent{lead(question, nil), {ID: "w", ParentID: "root", Ask: question}}, question, errQueuedDialogs},
+		{"external runner permission", claude, []model.Agent{lead(question, nil), {ID: "w", ParentID: "root", Kind: "external:cli", Permission: &model.Ask{Kind: "permission", At: now}}}, question, nil},
+		{"native member permission", claude, []model.Agent{lead(question, nil), {ID: "w", ParentID: "root", Permission: &model.Ask{Kind: "permission", At: now}}}, question, errRemotePermission},
 		{"multiSelect", claude, []model.Agent{lead(question, nil)}, &model.Ask{Multi: true}, errMultiSelect},
 		{"codex showing approvals", model.Manifest{Profile: model.Profile{Engine: "codex", Args: []string{"--full-auto"}}}, []model.Agent{lead(question, nil)}, question, errCodexApprovals},
 		{"codex default launch", model.Manifest{Profile: model.Profile{Engine: "codex"}}, []model.Agent{lead(question, nil)}, question, nil},

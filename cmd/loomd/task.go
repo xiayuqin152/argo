@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -742,34 +743,35 @@ func requireTasks(ids []string) error {
 func taskStop(args []string) error {
 	f := flag.NewFlagSet("task stop", flag.ContinueOnError)
 	active := f.Bool("active", false, "stop every active execution of the explicit verified --run team once")
-	refs := addTaskRefs(f)
+	var run *string // An explicit --run= also conflicts with an execution ID.
+	f.Func("run", "team to stop with --active", func(value string) error {
+		run = &value
+		return nil
+	})
 	ids, err := collectIDs(f, args)
 	if err != nil {
 		return err
 	}
-	if *active {
-		ids, err = activeStopIDs(f, refs, ids)
+	switch {
+	case *active && run != nil && len(ids) == 0:
+		ids, err := providers.StopActiveTasks(*run)
+		for _, id := range ids {
+			fmt.Printf("stopped %s\n", id)
+		}
 		if err != nil {
 			return err
 		}
 		if len(ids) == 0 {
-			fmt.Printf("No active executions in run %s; nothing to stop\n", refs.run)
+			fmt.Printf("No active executions in run %s; nothing to stop\n", *run)
 			return nil
 		}
-		for _, id := range ids {
-			if err := providers.StopTask(id); err != nil {
-				return err
-			}
-			fmt.Printf("stopped %s\n", id)
-		}
-		fmt.Printf("stopped %d active execution(s) in run %s\n", len(ids), refs.run)
-	} else {
-		if len(ids) != 1 {
-			return usageError(errors.New("usage: argo task stop <id>（或 --active --run RUN）"))
-		}
+		fmt.Printf("stopped %d active execution(s) in run %s\n", len(ids), *run)
+	case !*active && run == nil && len(ids) == 1:
 		if err := providers.StopTask(ids[0]); err != nil {
 			return err
 		}
+	default:
+		return usageError(errors.New("usage: argo task stop <id>（或 --active --run RUN）"))
 	}
 	// A queued task can stop at once; a running one frees its slot when its
 	// runner exits (and drains the queue itself).
@@ -800,6 +802,14 @@ func taskWait(args []string) error {
 		*asJSON = true
 	}
 	if !*active {
+		// A name, family and positional ID can select the same execution.
+		// Observe it once, preserving the caller's first-occurrence order.
+		seen := make(map[string]bool, len(ids))
+		ids = slices.DeleteFunc(ids, func(id string) bool {
+			duplicate := seen[id]
+			seen[id] = true
+			return duplicate
+		})
 		if err := requireTasks(ids); err != nil {
 			return err
 		}
@@ -1088,6 +1098,9 @@ func printStatus(t providers.TaskMeta) {
 		for _, m := range c.Messages {
 			if m.Seq > c.AckedThrough {
 				fmt.Printf("unacknowledged: %s %s %s\n", m.ID, m.Kind, model.Clean(m.Summary))
+			}
+			if m.Source.Retry != t.Attempts {
+				continue
 			}
 			if m.Question != nil {
 				fmt.Println("question:", model.Clean(m.Question.Text))

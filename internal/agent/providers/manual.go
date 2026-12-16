@@ -1079,13 +1079,17 @@ func codexResumeArgs(argv []string) []string {
 
 // ClaudeProcessHome resolves the native registry home from a live process's
 // own start-fenced environment. Identity binding and delivery share it.
+// With no supplied cwd, resolve relative overrides against the process cwd.
 func ClaudeProcessHome(p ForegroundProcess, cwd string) string {
-	if cwd == "" {
-		return ""
-	}
 	env, ok := procid.Env(p.PID, p.Start, "CLAUDE_CONFIG_DIR", "HOME")
 	if !ok {
 		return ""
+	}
+	if dir := env["CLAUDE_CONFIG_DIR"]; cwd == "" && dir != "" && !filepath.IsAbs(dir) {
+		cwd = procid.Cwd(p.PID)
+		if procid.Start(p.PID) != p.Start {
+			return ""
+		}
 	}
 	return ProcessSessionHome("claude", cwd, env)
 }
@@ -1097,6 +1101,9 @@ func claudeProcessSession(p ForegroundProcess, cwd string) (claudeProcRecord, st
 		// Older callers and synthetic observations may omit Start. The kernel's
 		// current token still lets Env fence both sides of its read.
 		p.Start = procid.Start(p.PID)
+	}
+	if cwd == "" {
+		return claudeProcRecord{}, "", p.Start
 	}
 	config := ClaudeProcessHome(p, cwd)
 	if config == "" {

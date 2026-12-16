@@ -2,7 +2,7 @@
 // can resolve an earlier round without opening another tab.
 import { groupFamilies, taskAsk, memberLifecycle, reportBadge } from './team-model.js';
 
-const lifeLabel = { running: '执行中', starting: '启动中', queued: '排队中', waiting: '待回复' };
+const lifeLabel = { running: '执行中', starting: '启动中', queued: '排队中', waiting: '等待主会话' };
 const reviewStates = {
   unconfirmed: { text: '待复核', tone: 'warn' },
   failed: { text: '复核失败', tone: 'bad' },

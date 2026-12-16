@@ -74,7 +74,7 @@ func displayPipe(t *testing.T, serve func(net.Conn)) (net.Conn, <-chan struct{})
 	return page, done
 }
 
-func displayRequest(t *testing.T, s *Server, req Request) *Info {
+func exchangePipeRequest(t *testing.T, s *Server, req Request) (Response, error) {
 	t.Helper()
 	pid := os.Getpid()
 	caller := peercred.Process{PID: pid, Start: procid.Start(pid)}
@@ -85,7 +85,12 @@ func displayRequest(t *testing.T, s *Server, req Request) *Info {
 	if _, err := exchange(ctx, page, pid, Request{Op: "hello", Version: Version}); err != nil {
 		t.Fatalf("hello: %v", err)
 	}
-	resp, err := exchange(ctx, page, pid, req)
+	return exchange(ctx, page, pid, req)
+}
+
+func displayRequest(t *testing.T, s *Server, req Request) *Info {
+	t.Helper()
+	resp, err := exchangePipeRequest(t, s, req)
 	if err != nil || resp.Terminal == nil {
 		t.Fatalf("%s %q: terminal=%+v, err=%v", req.Op, req.ID, resp.Terminal, err)
 	}
@@ -110,6 +115,31 @@ func attachDisplayStream(t *testing.T, s *Server, id string) *Stream {
 	t.Helper()
 	stream, _ := attachDisplay(t, Request{ID: id, Flow: true}, s.attach)
 	return stream
+}
+
+type repaintProbe struct {
+	pipeSession
+	lookups atomic.Int32
+}
+
+func (p *repaintProbe) ForegroundPGRP() int {
+	p.lookups.Add(1)
+	return 0 // never signal a real process
+}
+
+func TestSharedAltScreenPassiveAttach(t *testing.T) {
+	for _, external := range []bool{true, false} {
+		probe := &repaintProbe{}
+		term := newTestTerminal(nil, Info{Alive: true, External: external, Cols: 80, Rows: 24}, 1024)
+		term.sess = probe
+		term.vt.modes = modeBit(1049)
+		s := &Server{terms: map[string]*terminal{"term": term}}
+		attachDisplayStream(t, s, "term")
+		attachDisplayStream(t, s, "term")
+		if n := probe.lookups.Load(); external && n != 0 || !external && n != 2 {
+			t.Errorf("external=%t: %d automatic repaint attempts for two viewers", external, n)
+		}
+	}
 }
 
 func TestDisplayNonHC(t *testing.T) {

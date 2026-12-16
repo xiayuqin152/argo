@@ -18,12 +18,21 @@ func TestHerdrCoreHostLabelAndWorkspaceDeduplication(t *testing.T) {
 		sidPersonaWS = "22222222-0000-4000-8000-000000000002"
 		sidPersonaEx = "22222222-0000-4000-8000-000000000003"
 		sidPersonaBg = "22222222-0000-4000-8000-000000000004"
+		sidClassic   = "22222222-0000-4000-8000-000000000005"
 	)
 
 	register(t, claude, 201, map[string]any{"sessionId": sidArgoOwned, "cwd": "/work/ws", "procStart": "s201"})
 	register(t, claude, 202, map[string]any{"sessionId": sidPersonaWS, "cwd": "/work/ws", "procStart": "s202"})
 	register(t, claude, 203, map[string]any{"sessionId": sidPersonaEx, "cwd": "/tmp/scratch", "procStart": "s203"})
 	register(t, claude, 204, map[string]any{"sessionId": sidPersonaBg, "cwd": "/work/ws", "procStart": "s204"})
+	register(t, claude, 205, map[string]any{"sessionId": sidClassic, "cwd": "/work/ws", "procStart": "s205"})
+
+	// An indexed foreground conversation is still live, even when its
+	// terminal is already shown in the workspace.
+	liveRecord(t, claude, "/work/ws", sidPersonaWS, "workspace session")
+	if err := ix.Scan(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 
 	fakeProcesses(t,
 		procid.Info{PID: 50, PPID: 1, Name: "herdr-core", Argv: []string{"herdr-core", "hold"}, Start: "s50"},
@@ -37,6 +46,8 @@ func TestHerdrCoreHostLabelAndWorkspaceDeduplication(t *testing.T) {
 		// 3. Herdr terminal outside Argo workspaces (/tmp/scratch, HC_TERMINAL_ID=t8)
 		procid.Info{PID: 103, PPID: 50, PGID: 103, Session: 103, TPGID: 203, Name: "zsh", Start: "s103"},
 		procid.Info{PID: 203, PPID: 103, PGID: 203, Session: 103, TPGID: 203, Name: "claude", Argv: []string{"claude"}, Start: "s203"},
+		// A classic Herdr pane can inherit the enclosing core terminal ID.
+		procid.Info{PID: 205, PGID: 205, Session: 205, TPGID: 205, Name: "claude", Start: "s205"},
 	)
 
 	oldEnv := processEnv
@@ -46,6 +57,7 @@ func TestHerdrCoreHostLabelAndWorkspaceDeduplication(t *testing.T) {
 		202: {"HC_TERMINAL_ID": "t7"},
 		203: {"HC_TERMINAL_ID": "t8"},
 		204: {"HC_TERMINAL_ID": "t7"},
+		205: {"HC_TERMINAL_ID": "t7", "HERDR_PANE_ID": "p5"},
 	}
 	processEnv = func(pid int, _ string, _ ...string) (map[string]string, bool) {
 		return envs[pid], true
@@ -75,6 +87,9 @@ func TestHerdrCoreHostLabelAndWorkspaceDeduplication(t *testing.T) {
 	bg, ok := got[sidPersonaBg]
 	if !ok || bg.Host != "Herdr (t7)" {
 		t.Fatalf("background job in herdr-core terminal = %+v (ok=%v), want Host 'Herdr (t7)'", bg, ok)
+	}
+	if classic := got[sidClassic]; !classic.Live || classic.Host != "Herdr (p5)" {
+		t.Errorf("classic pane lost its identity: %q", classic.Host)
 	}
 }
 

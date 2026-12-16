@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"loom/internal/herdrcore"
+	"loom/internal/hostenv"
 	"loom/internal/paths"
 	"loom/internal/procid"
 )
@@ -34,7 +35,6 @@ const (
 	hcUnreadHighWater      = 1024
 	hcInputWaitMin         = 2 * time.Millisecond
 	hcInputWaitMax         = 50 * time.Millisecond
-	maxSelfDocVersions     = 64
 )
 
 var (
@@ -139,12 +139,9 @@ type hcBackend struct {
 	closeOnce sync.Once
 	retained  bool
 
-	docMu           sync.Mutex
-	selfDocVersions map[uint64]struct{}
-	selfDocOrder    []uint64
-	lastDocTitle    map[string]string
-	titleSyncing    map[string]int
-	titleSyncMinVer map[string]uint64
+	docMu        sync.Mutex
+	lastDocTitle map[string]string
+	titleSyncing map[string]*hcTitleSync
 
 	docWatchOnce   sync.Once
 	docWatchCancel context.CancelFunc
@@ -174,118 +171,177 @@ func (b *hcBackend) setInstanceID(id string) {
 	b.mu.Unlock()
 }
 
-func (b *hcBackend) noteSelfDocVersion(ver uint64, addr string) {
-	if ver == 0 {
-		return
+type hcDocTitle struct {
+	addr, title       string
+	version           uint64
+	present, seedOnly bool
+}
+
+// A snapshot can arrive before doc.set replies. Keep the last observation
+// for this address until we know which version our edit committed.
+type hcTitleSync struct {
+	active     int
+	minVersion uint64
+	pending    *hcDocTitle
+}
+
+func (s *hcSession) beginTitleSync(title string) *scopedLayoutClient {
+	c := s.layoutClient()
+	c.title = strings.TrimSpace(title)
+	b := s.backend
+	if b == nil {
+		return c
 	}
 	b.docMu.Lock()
 	defer b.docMu.Unlock()
-	if addr != "" {
-		if b.titleSyncMinVer == nil {
-			b.titleSyncMinVer = map[string]uint64{}
-		}
-		if ver > b.titleSyncMinVer[addr] {
-			b.titleSyncMinVer[addr] = ver
-		}
-	}
-	if b.selfDocVersions == nil {
-		b.selfDocVersions = make(map[uint64]struct{}, maxSelfDocVersions)
-	}
-	if _, exists := b.selfDocVersions[ver]; exists {
-		return
-	}
-	if len(b.selfDocOrder) >= maxSelfDocVersions {
-		old := b.selfDocOrder[0]
-		b.selfDocOrder = b.selfDocOrder[1:]
-		delete(b.selfDocVersions, old)
-	}
-	b.selfDocVersions[ver] = struct{}{}
-	b.selfDocOrder = append(b.selfDocOrder, ver)
-}
-
-func (b *hcBackend) isSelfDocVersion(ver uint64) bool {
-	if ver == 0 {
-		return false
-	}
-	b.docMu.Lock()
-	_, ok := b.selfDocVersions[ver]
-	b.docMu.Unlock()
-	return ok
-}
-
-func (b *hcBackend) beginTitleSync(addr, title string) {
-	if addr == "" {
-		return
-	}
-	b.docMu.Lock()
 	if b.lastDocTitle == nil {
 		b.lastDocTitle = map[string]string{}
 	}
 	if b.titleSyncing == nil {
-		b.titleSyncing = map[string]int{}
+		b.titleSyncing = map[string]*hcTitleSync{}
 	}
-	b.lastDocTitle[addr] = title
-	b.titleSyncing[addr]++
-	b.docMu.Unlock()
+	if b.titleSyncing[s.addr] == nil {
+		b.titleSyncing[s.addr] = &hcTitleSync{}
+	}
+	b.titleSyncing[s.addr].active++
+	return c
 }
 
-func (b *hcBackend) endTitleSync(addr string) {
-	if addr == "" {
+func (c *scopedLayoutClient) endTitleSync() {
+	b, addr := c.session.backend, c.session.addr
+	if b == nil {
 		return
 	}
 	b.docMu.Lock()
-	if b.titleSyncing[addr] <= 1 {
-		delete(b.titleSyncing, addr)
-	} else {
-		b.titleSyncing[addr]--
+	state := b.titleSyncing[addr]
+	state.active--
+	if state.active != 0 {
+		b.docMu.Unlock()
+		return
 	}
+	pending := state.pending
+	state.pending = nil
+	if state.minVersion == 0 {
+		delete(b.titleSyncing, addr)
+	}
+	publish := pending != nil && b.updateDocTitleLocked(*pending)
 	b.docMu.Unlock()
+	if publish {
+		b.publishDocTitle(*pending)
+	}
 }
 
-type recordingLayoutClient struct {
-	b      *hcBackend
-	client herdrcore.LayoutClient
-	addr   string
+type hcLayoutClient interface {
+	herdrcore.LayoutClient
+	TerminalGet(context.Context, string) (*herdrcore.Terminal, error)
 }
 
-func (r recordingLayoutClient) DocGet(ctx context.Context, name string) (*herdrcore.DocGetResult, error) {
-	return r.client.DocGet(ctx, name)
+type scopedLayoutClient struct {
+	hcLayoutClient
+	instanceID string
+	session    *hcSession
+	title      string
+	version    uint64
+	recorded   bool
 }
 
-func (r recordingLayoutClient) DocSet(ctx context.Context, name string, value any, version uint64) (*herdrcore.DocSetResult, error) {
-	res, err := r.client.DocSet(ctx, name, value, version)
-	if err == nil && res != nil && r.b != nil {
-		r.b.noteSelfDocVersion(res.Version, r.addr)
+func (c *scopedLayoutClient) DocGet(ctx context.Context, name string) (*herdrcore.DocGetResult, error) {
+	doc, err := c.hcLayoutClient.DocGet(ctx, name)
+	if err == nil {
+		c.version = doc.Version
+	}
+	return doc, err
+}
+
+// Cache only a confirmed edit, never a failed attempt at a recycled address.
+// A matching title needs no doc.set. Reads during label repair must not
+// advance the version of the local title.
+func (c *scopedLayoutClient) recordTitle(version uint64) {
+	s := c.session
+	if c.recorded || s == nil || s.backend == nil {
+		return
+	}
+	c.recorded = true
+	b := s.backend
+	b.docMu.Lock()
+	defer b.docMu.Unlock()
+	if state := b.titleSyncing[s.addr]; state != nil && version >= state.minVersion {
+		state.minVersion = version
+		b.lastDocTitle[s.addr] = c.title
+	}
+}
+
+func (s *hcSession) checkLayoutTerminal(ctx context.Context) error {
+	got, err := s.fc.TerminalGet(ctx, s.addr)
+	if err != nil {
+		return err
+	}
+	if s.closed.Load() || got.State != "live" || !s.matchesTerminal(got) {
+		return errTerminalIdentityChanged
+	}
+	return nil
+}
+
+// The document version does not cover terminal identity. Recheck it on
+// every CAS attempt, including retries after another client's edit.
+func (c *scopedLayoutClient) DocSet(ctx context.Context, name string, value any, version uint64) (*herdrcore.DocSetResult, error) {
+	s := c.session
+	if s != nil {
+		if err := s.checkLayoutTerminal(ctx); err != nil {
+			return nil, err
+		}
+	}
+	res, err := c.hcLayoutClient.DocSet(ctx, name, value, version)
+	if err == nil {
+		c.recordTitle(res.Version)
 	}
 	return res, err
 }
 
-func (r recordingLayoutClient) TerminalLabel(ctx context.Context, terminal string, labels map[string]string) (*herdrcore.Terminal, error) {
-	return r.client.TerminalLabel(ctx, terminal, labels)
-}
-
-type recordingLayoutListClient struct {
-	recordingLayoutClient
-	list herdrcore.LayoutListClient
-}
-
-func (r recordingLayoutListClient) TerminalList(ctx context.Context, params herdrcore.ListParams) (*herdrcore.ListResult, error) {
-	return r.list.TerminalList(ctx, params)
-}
-
-func (b *hcBackend) layoutClient(cl herdrcore.LayoutClient) herdrcore.LayoutClient {
-	return recordingLayoutClient{b: b, client: cl}
-}
-
-func (b *hcBackend) layoutClientForAddr(cl herdrcore.LayoutClient, addr string) herdrcore.LayoutClient {
-	return recordingLayoutClient{b: b, client: cl, addr: addr}
-}
-
-func (b *hcBackend) layoutListClient(cl herdrcore.LayoutListClient) herdrcore.LayoutListClient {
-	return recordingLayoutListClient{
-		recordingLayoutClient: recordingLayoutClient{b: b, client: cl},
-		list:                  cl,
+func (c *scopedLayoutClient) TerminalLabel(ctx context.Context, addr string, labels map[string]string) (*herdrcore.Terminal, error) {
+	// Explicit renames can target a Persona terminal. Bulk changes and
+	// split siblings are limited to live terminals in our own instance.
+	if s := c.session; s != nil && s.addr == addr {
+		if err := s.checkLayoutTerminal(ctx); err != nil {
+			return nil, err
+		}
+		// An existing placement belongs to the peer that created it.
+		if labels[herdrcore.LabelHerdrTab] == "" {
+			c.recordTitle(c.version)
+		}
+	} else {
+		got, err := c.TerminalGet(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		if got.Address != addr || got.State != "live" || c.instanceID == "" || ownedHCID(got, c.instanceID) == "" {
+			return got, nil
+		}
 	}
+	return c.hcLayoutClient.TerminalLabel(ctx, addr, labels)
+}
+
+func (c scopedLayoutClient) removeTerminals(ctx context.Context, addrs []string) error {
+	// A removed terminal must still be absent. Natural exits may leave
+	// the original finished terminal listed.
+	s := c.session
+	c.session = nil
+	return herdrcore.RemoveHerdrAppTerminalsIf(ctx, &c, addrs, func(addr string) (bool, error) {
+		got, err := c.TerminalGet(ctx, addr)
+		if herdrcore.IsKind(err, "not_found") {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return s != nil && got.State == "finished" && s.matchesTerminal(got), nil
+	})
+}
+
+func (b *hcBackend) layoutClient(cl hcLayoutClient) *scopedLayoutClient {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return &scopedLayoutClient{hcLayoutClient: cl, instanceID: b.instanceID}
 }
 
 func (b *hcBackend) startDocWatchLocked(fc *herdrcore.FramedClient) {
@@ -359,31 +415,29 @@ func (b *hcBackend) watchHerdrAppDoc(ctx context.Context, fc *herdrcore.FramedCl
 			continue
 		}
 		backoff = 200 * time.Millisecond
-		if !seeded {
-			b.applyHerdrAppDocTitles(ctx, fc, true)
-			seeded = true
-		} else {
-			b.applyHerdrAppDocTitles(ctx, fc, false)
-		}
+		b.applyHerdrAppDocTitles(ctx, fc, !seeded)
+		seeded = true
 		for {
 			ev, err := sub.Next(ctx)
 			if err != nil {
 				_ = sub.Close()
+				// A restarted core may reuse earlier document versions.
 				b.docMu.Lock()
-				b.titleSyncMinVer = nil
+				for addr, state := range b.titleSyncing {
+					state.minVersion, state.pending = 0, nil
+					if state.active == 0 {
+						delete(b.titleSyncing, addr)
+					}
+				}
 				b.docMu.Unlock()
 				break
 			}
 			switch ev.Type {
 			case "doc":
 				var d struct {
-					Name    string `json:"name"`
-					Version uint64 `json:"version"`
+					Name string `json:"name"`
 				}
 				if json.Unmarshal(ev.Data, &d) == nil && d.Name == herdrcore.HerdrAppDocName {
-					if b.isSelfDocVersion(d.Version) {
-						continue
-					}
 					b.applyHerdrAppDocTitles(ctx, fc, false)
 				}
 			case "missed":
@@ -400,52 +454,60 @@ func (b *hcBackend) applyHerdrAppDocTitles(ctx context.Context, fc *herdrcore.Fr
 	if err != nil || doc == nil {
 		return
 	}
-	if !seedOnly && b.isSelfDocVersion(doc.Version) {
-		return
-	}
+	// One coalesced snapshot may contain both our edit and a peer's
+	// changes to other tabs or panes. Compare titles per address.
 	titles := herdrcore.ExtractHerdrAppTabTitles(doc.Value)
 	if titles == nil {
 		return
 	}
-
-	type titleChange struct {
-		addr  string
-		title string
-	}
-	var changes []titleChange
-
+	var changes []hcDocTitle
 	b.docMu.Lock()
 	if b.lastDocTitle == nil {
 		b.lastDocTitle = map[string]string{}
 	}
 	for addr, title := range titles {
-		if b.titleSyncing[addr] > 0 {
-			continue
+		ch := hcDocTitle{addr: addr, title: title, version: doc.Version, present: true, seedOnly: seedOnly}
+		if b.updateDocTitleLocked(ch) {
+			changes = append(changes, ch)
 		}
-		if minVer := b.titleSyncMinVer[addr]; minVer > 0 {
-			if doc.Version < minVer {
-				continue
-			}
-			delete(b.titleSyncMinVer, addr)
-		}
-		prev, seen := b.lastDocTitle[addr]
-		b.lastDocTitle[addr] = title
-		if !seedOnly && (!seen || prev != title) {
-			changes = append(changes, titleChange{addr: addr, title: title})
+	}
+	for addr := range b.titleSyncing {
+		if _, ok := titles[addr]; !ok {
+			b.updateDocTitleLocked(hcDocTitle{addr: addr, version: doc.Version})
 		}
 	}
 	for addr := range b.lastDocTitle {
-		if _, ok := titles[addr]; !ok && b.titleSyncing[addr] == 0 {
+		if _, ok := titles[addr]; !ok && b.titleSyncing[addr] == nil {
 			delete(b.lastDocTitle, addr)
-			delete(b.titleSyncMinVer, addr)
 		}
 	}
 	b.docMu.Unlock()
-
-	if seedOnly || len(changes) == 0 {
-		return
+	for _, ch := range changes {
+		b.publishDocTitle(ch)
 	}
+}
 
+func (b *hcBackend) updateDocTitleLocked(ch hcDocTitle) bool {
+	if state := b.titleSyncing[ch.addr]; state != nil {
+		if ch.version < state.minVersion {
+			return false
+		}
+		if state.active != 0 {
+			state.pending = &ch
+			return false
+		}
+		delete(b.titleSyncing, ch.addr)
+	}
+	if !ch.present {
+		delete(b.lastDocTitle, ch.addr)
+		return false
+	}
+	prev, seen := b.lastDocTitle[ch.addr]
+	b.lastDocTitle[ch.addr] = ch.title
+	return (!seen || prev != ch.title) && (!ch.seedOnly || ch.title != "")
+}
+
+func (b *hcBackend) publishDocTitle(ch hcDocTitle) {
 	b.mu.Lock()
 	s := b.server
 	b.mu.Unlock()
@@ -453,10 +515,17 @@ func (b *hcBackend) applyHerdrAppDocTitles(ctx context.Context, fc *herdrcore.Fr
 		return
 	}
 
-	for _, ch := range changes {
-		s.mu.Lock()
-		var target *terminal
-		if !s.closed {
+	// A Persona tab may be discovered before or after the first snapshot.
+	// Owned terminals seed from the manifest.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	target := s.terms[externalTermIDPrefix+ch.addr]
+	if target == nil || !target.meta.External || target.removing {
+		target = nil
+		if !ch.seedOnly {
 			for _, t := range s.terms {
 				if !t.removing && t.meta.HCAddr == ch.addr {
 					target = t
@@ -464,34 +533,55 @@ func (b *hcBackend) applyHerdrAppDocTitles(ctx context.Context, fc *herdrcore.Fr
 				}
 			}
 		}
-		s.mu.Unlock()
-		if target == nil {
-			continue
-		}
-		title := cleanTitle(ch.title)
-		emit := true
-		target.mu.Lock()
-		isAgent := len(target.meta.Agent) > 0
-		if !isAgent {
-			if (title == "" && !target.pinned) || (title != "" && target.pinned && target.meta.Title == title) {
-				emit = false
-			} else {
-				target.meta.Title, target.pinned = title, title != ""
-				if title == "" {
-					target.meta.Title = target.autoTitle
-				}
-				resolved := target.meta.Title
-				target.titleSig = titleSignature(resolved)
-				target.queueLocked(Event{Type: "title", Title: resolved})
+	}
+	s.mu.Unlock()
+	if target == nil {
+		return
+	}
+
+	// Check the binding across address reuse, without holding local locks
+	// over an RPC. A newer snapshot or rename can win while it is in flight.
+	sess, ok := target.sess.(*hcSession)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(sess.ctx, 2*time.Second)
+	err := sess.checkLayoutTerminal(ctx)
+	cancel()
+	s.mu.Lock()
+	current := !s.closed && !target.removing && s.terms[target.meta.ID] == target
+	s.mu.Unlock()
+	b.docMu.Lock()
+	if latest, present := b.lastDocTitle[ch.addr]; !present || latest != ch.title || b.titleSyncing[ch.addr] != nil {
+		b.docMu.Unlock()
+		return
+	}
+	if err != nil || !current {
+		delete(b.lastDocTitle, ch.addr) // retry on the next snapshot
+		b.docMu.Unlock()
+		return
+	}
+	title := cleanTitle(ch.title)
+	emit := true
+	target.mu.Lock()
+	if len(target.meta.Agent) == 0 {
+		if (title == "" && !target.pinned) || (target.pinned && (ch.seedOnly || target.meta.Title == title)) {
+			emit = false
+		} else {
+			target.meta.Title, target.pinned = title, title != ""
+			if title == "" {
+				target.meta.Title = target.autoTitle
 			}
+			resolved := target.meta.Title
+			target.titleSig = titleSignature(resolved)
+			target.queueLocked(Event{Type: "title", Title: resolved})
 		}
-		termID := target.meta.ID
-		target.mu.Unlock()
-		if emit {
-			// Emit with Source="herdr-app" so server updates managed runs or broadcasts
-			// plain/external titles without echoing back to DocSet.
-			s.publish(Event{Type: "title", ID: termID, Title: title, Source: herdrcore.HerdrAppDocName})
-		}
+	}
+	termID := target.meta.ID
+	target.mu.Unlock()
+	b.docMu.Unlock()
+	if emit {
+		s.publish(Event{Type: "title", ID: termID, Title: title, Source: herdrcore.HerdrAppDocName})
 	}
 }
 
@@ -715,7 +805,8 @@ func buildHCRunParams(instanceID string, spec sessionStartSpec, gate string) her
 		setup = `{ IFS= read -r _ < "$1"; } 2>/dev/null || true; shift; `
 	}
 	unset := []string{"NO_COLOR"}
-	for _, key := range []string{"SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+	keys := append(hostenv.WorktreeKeys(), "SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR")
+	for _, key := range keys {
 		if _, ok := env[key]; !ok {
 			unset = append(unset, key)
 		}
@@ -812,7 +903,7 @@ func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 		return nil, errTerminalIdentityChanged
 	}
 
-	sess, err := b.attachSession(ctx, fc, hcTerm, spec.Cols, spec.Rows, false, params.Display)
+	sess, err := b.attachSession(ctx, fc, hcTerm, spec.Cols, spec.Rows, hcFresh, params.Display)
 	if err != nil {
 		return nil, err
 	}
@@ -829,28 +920,34 @@ func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 	addr := hcTerm.Address
 	cwd, wsName, title := spec.CWD, strings.TrimSpace(spec.WSName), spec.Title
 	sess.SetWSName(wsName)
-	b.beginTitleSync(addr, strings.TrimSpace(title))
+	layout := sess.beginTitleSync(title)
 	placementDone := make(chan struct{})
 	sess.placementDone = placementDone
 	go func() {
-		defer func() {
-			b.endTitleSync(addr)
-			close(placementDone)
-		}()
+		defer close(placementDone)
+		defer layout.endTitleSync()
 		placeCtx, placeCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer placeCancel()
-		_ = herdrcore.SyncHerdrAppPlacement(placeCtx, b.layoutClientForAddr(fc, addr), cwd, wsName, title, addr)
+		_ = herdrcore.SyncHerdrAppPlacement(placeCtx, layout, cwd, wsName, title, addr)
 	}()
 
 	return sess, nil
 }
+
+type hcAttachMode int
+
+const (
+	hcFresh hcAttachMode = iota
+	hcResume
+	hcObserve
+)
 
 func (b *hcBackend) attachSession(
 	ctx context.Context,
 	fc *herdrcore.FramedClient,
 	hcTerm *herdrcore.Terminal,
 	cols, rows int,
-	resumed bool,
+	mode hcAttachMode,
 	display *herdrcore.Display,
 ) (*hcSession, error) {
 	var pid int
@@ -861,6 +958,7 @@ func (b *hcBackend) attachSession(
 	if pid > 0 {
 		startToken = procid.Start(pid)
 	}
+	resumed := mode != hcFresh
 	if resumed && (hcTerm.State != "live" || startToken == "") {
 		return nil, errors.New("cannot confirm live PID")
 	}
@@ -878,7 +976,7 @@ func (b *hcBackend) attachSession(
 		cols:       cols,
 		rows:       rows,
 		display:    display,
-		fresh:      !resumed,
+		mode:       mode,
 		firstFrame: true,
 		ctx:        sessCtx,
 		cancel:     sessCancel,
@@ -966,7 +1064,7 @@ func (b *hcBackend) pruneDeadLayout() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, _ = herdrcore.PruneDeadHerdrAppTerminals(ctx, b.layoutListClient(probe), func(ht herdrcore.Terminal) bool {
+	_, _ = herdrcore.PruneDeadHerdrAppTerminals(ctx, probe, func(ht herdrcore.Terminal) bool {
 		return ht.State == "finished" && ownedHCID(&ht, instanceID) != ""
 	})
 }
@@ -1135,7 +1233,7 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	sess, err := b.attachSession(ctx, fc, &ht, cols, rows, true, nil)
+	sess, err := b.attachSession(ctx, fc, &ht, cols, rows, hcResume, nil)
 	if err != nil {
 		return err
 	}
@@ -1268,8 +1366,13 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 	b.syncMu.Lock()
 	defer b.syncMu.Unlock()
 
-	if targetID == "" && !b.lastExternalSync.IsZero() && time.Since(b.lastExternalSync) < 200*time.Millisecond {
-		return
+	// A targeted lookup only discovers one address. Only a full scan can
+	// satisfy another list, including callers waiting for a long scan.
+	if targetID == "" {
+		if time.Since(b.lastExternalSync) < 200*time.Millisecond {
+			return
+		}
+		defer func() { b.lastExternalSync = time.Now() }()
 	}
 
 	b.mu.Lock()
@@ -1296,7 +1399,6 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 	if fc != nil && fc.ReconnectGeneration() > 0 {
 		res, err := fc.TerminalList(ctx, herdrcore.ListParams{All: false})
 		if err != nil || res == nil {
-			b.lastExternalSync = time.Now()
 			return
 		}
 		terminals = res.Terminals
@@ -1305,27 +1407,33 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 			var err error
 			sock, owned, err = herdrcore.ResolveSocketReadOnly()
 			if err != nil || sock == "" {
-				b.lastExternalSync = time.Now()
 				return
 			}
 		} else if sock == "" {
-			b.lastExternalSync = time.Now()
 			return
 		}
 		probe, err := b.probeForSocket(sock, owned)
 		if err != nil {
-			b.lastExternalSync = time.Now()
 			return
 		}
 		res, err := probe.TerminalList(ctx, herdrcore.ListParams{All: false})
 		if err != nil || res == nil {
-			b.lastExternalSync = time.Now()
 			return
 		}
 		terminals = res.Terminals
 	}
-	b.lastExternalSync = time.Now()
-
+	// A successful list can wake readers parked during a core restart.
+	// Include missing addresses: a terminal closed while offline will be
+	// absent from the live list, but terminal.get can confirm its exit.
+	s.mu.Lock()
+	for id, t := range s.terms {
+		if (targetID == "" || targetID == id) && t.meta.External && !t.removing {
+			if sess, ok := t.sess.(*hcSession); ok {
+				sess.signalReadRetry()
+			}
+		}
+	}
+	s.mu.Unlock()
 	for _, ht := range terminals {
 		if ht.Address == "" || ht.Remote() || ht.State != "live" || ht.Labels["argo.owned"] != "" {
 			continue
@@ -1343,18 +1451,20 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 			return
 		}
 		existing := s.terms[id]
+		if existing != nil && (existing.removing || !existing.meta.External) {
+			s.mu.Unlock()
+			continue
+		}
+		s.mu.Unlock()
 		if existing != nil {
 			existing.mu.Lock()
-			same := existing.meta.Alive && existing.meta.PID == *ht.PID &&
-				(ht.CreatedMs == 0 || existing.meta.Created.UnixMilli() == ht.CreatedMs)
-			skip := existing.removing || !existing.meta.External || (same && existing.outputError == "")
+			attached := existing.meta.Alive && existing.outputError == ""
+			old, ok := existing.sess.(*hcSession)
 			existing.mu.Unlock()
-			if skip {
-				s.mu.Unlock()
+			if attached && ok && old.matchesTerminal(&ht) {
 				continue
 			}
 		}
-		s.mu.Unlock()
 		_ = s.adoptExternalHCTerminal(b, ht, existing)
 	}
 }
@@ -1368,7 +1478,7 @@ func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal, st
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 
-	sess, err := b.attachSession(ctx, fc, &ht, cols, rows, true, nil)
+	sess, err := b.attachSession(ctx, fc, &ht, cols, rows, hcObserve, nil)
 	if err != nil {
 		return err
 	}
@@ -1409,7 +1519,6 @@ func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal, st
 			Title:    title,
 		},
 		autoTitle:  autoTitle,
-		oscCwd:     ht.Cwd,
 		sess:       sess,
 		loginShell: true,
 		replay:     newRing(ReplaySize),
@@ -1421,7 +1530,6 @@ func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal, st
 		inq:        make(chan queuedInput, inputQueueLen),
 	}
 	t.vt.Resize(cols, rows)
-	t.titleSig = titleSignature(t.meta.Title)
 	t.cond = sync.NewCond(&t.mu)
 	sess.BindTerminal(t)
 
@@ -1437,6 +1545,24 @@ func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal, st
 		_ = sess.Close()
 		return nil
 	}
+	// The document watcher can also win the race with discovery. Never
+	// transfer a local override to another process reusing the address.
+	if stale == nil {
+		b.docMu.Lock()
+		name := b.lastDocTitle[ht.Address]
+		b.docMu.Unlock()
+		if title := cleanTitle(name); title != "" {
+			t.meta.Title, t.pinned = title, true
+		}
+	} else if old, ok := stale.sess.(*hcSession); ok &&
+		old.pid == sess.pid && old.startToken == sess.startToken && old.createdMs == sess.createdMs {
+		stale.mu.Lock()
+		if stale.pinned {
+			t.meta.Title, t.pinned = stale.meta.Title, true
+		}
+		stale.mu.Unlock()
+	}
+	t.titleSig = titleSignature(t.meta.Title)
 	s.terms[id] = t
 	s.mu.Unlock()
 	if stale != nil {
@@ -1551,7 +1677,7 @@ func (b *hcBackend) SyncWorkspaceName(s *Server, ws, wsName string, folders []st
 	defer cancel()
 
 	// Sync matching space names in herdr-app (which also refreshes "where" for
-	// all terminals inside those spaces).
+	// our terminals inside those spaces).
 	for _, folder := range allFolders {
 		_ = herdrcore.SyncHerdrAppSpaceName(ctx, lc, folder, wsName)
 	}
@@ -1639,7 +1765,7 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 				}
 			}
 			if len(addrs) > 0 {
-				_ = herdrcore.RemoveHerdrAppTerminals(cctx, cleanClient, addrs)
+				_ = b.layoutClient(cleanClient).removeTerminals(cctx, addrs)
 			}
 		}
 	})
@@ -1657,6 +1783,7 @@ type hcSession struct {
 	pid           int
 	startToken    string
 	external      bool
+	mode          hcAttachMode // initial attach and background reconnect policy
 	wsName        string
 	placementDone <-chan struct{}
 	releaseGate   func()
@@ -1666,7 +1793,7 @@ type hcSession struct {
 
 	attMu    sync.Mutex
 	att      *herdrcore.Attachment
-	draining []*herdrcore.Attachment // already received frames on disconnected channels, in order
+	draining []*herdrcore.Attachment // frames received on previous channels, in order
 	cols     int
 	rows     int
 	term     *terminal
@@ -1679,7 +1806,6 @@ type hcSession struct {
 	readBuf    []byte
 	readOff    int
 	readBufAtt *herdrcore.Attachment // credit for a split data frame belongs to its original channel
-	fresh      bool
 	firstFrame bool
 	sawOutput  bool
 	eofReached bool
@@ -1762,11 +1888,13 @@ func (s *hcSession) getWSName() string {
 	return name
 }
 
-func (s *hcSession) layoutClient() herdrcore.LayoutClient {
-	if s.backend != nil {
-		return s.backend.layoutClient(s.fc)
+func (s *hcSession) layoutClient() *scopedLayoutClient {
+	if s.backend == nil {
+		return &scopedLayoutClient{hcLayoutClient: s.fc, instanceID: s.instanceID, session: s}
 	}
-	return s.fc
+	c := s.backend.layoutClient(s.fc)
+	c.session = s
+	return c
 }
 
 func (s *hcSession) removeFromHerdrAppLayout() {
@@ -1782,15 +1910,7 @@ func (s *hcSession) removeFromHerdrAppLayout() {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		got, err := s.fc.TerminalGet(ctx, s.addr)
-		if err == nil {
-			if !s.matchesTerminal(got) || got.State != "finished" {
-				return
-			}
-		} else if !herdrcore.IsKind(err, "not_found") {
-			return
-		}
-		_ = herdrcore.RemoveHerdrAppTerminal(ctx, s.layoutClient(), s.addr)
+		_ = s.layoutClient().removeTerminals(ctx, []string{s.addr})
 	})
 }
 
@@ -1801,8 +1921,8 @@ func (s *hcSession) currentAttachment() *herdrcore.Attachment {
 	return att
 }
 
-// A writer can reconnect before Read has drained the old channel. A
-// disconnected attachment no longer receives data, so retire it once empty.
+// A writer can switch channels before Read has drained the previous one.
+// Detached channels receive no more frames, so retire them once empty.
 func (s *hcSession) readAttachment() *herdrcore.Attachment {
 	s.attMu.Lock()
 	defer s.attMu.Unlock()
@@ -1831,7 +1951,7 @@ func (s *hcSession) fetchFinalScreenIfEmpty() {
 	rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer rcancel()
 	got, err := s.fc.TerminalGet(rctx, s.addr)
-	if err != nil || !s.matchesTerminal(got) {
+	if err != nil || !s.matchesTerminal(got) || (s.external && got.State != "finished") {
 		return
 	}
 	s.loadFinalScreen(rctx, got)
@@ -1862,7 +1982,7 @@ func (s *hcSession) loadFinalScreen(ctx context.Context, got *herdrcore.Terminal
 func (s *hcSession) attachParams(resumed bool) herdrcore.AttachParams {
 	s.attMu.Lock()
 	defer s.attMu.Unlock()
-	return herdrcore.AttachParams{
+	p := herdrcore.AttachParams{
 		Terminal:            s.addr,
 		Cols:                uint16(s.cols),
 		Rows:                uint16(s.rows),
@@ -1872,22 +1992,29 @@ func (s *hcSession) attachParams(resumed bool) herdrcore.AttachParams {
 		ManualCredit:        true,
 		Display:             s.display,
 	}
+	if s.mode == hcObserve {
+		p.Observe, p.History, p.Display = true, 0, nil
+	}
+	return p
 }
 
-func (s *hcSession) reattachAfterDisconnect(ctx context.Context, failedAtt *herdrcore.Attachment) (bool, error) {
+// Background reconnects return discovered terminals to observation. Only an
+// explicit interaction can switch a live observer to an interactive channel.
+func (s *hcSession) reattach(ctx context.Context, failedAtt *herdrcore.Attachment, activate bool) (*herdrcore.Attachment, error) {
 	if err := s.reattachMu.LockContext(ctx, s.ctx.Done()); err != nil {
-		return false, err
+		return nil, err
 	}
 	defer s.reattachMu.Unlock()
 	if s.closed.Load() {
-		return false, os.ErrClosed
+		return nil, os.ErrClosed
 	}
-	if cur := s.currentAttachment(); cur != failedAtt {
-		return cur != nil, nil
+	cur := s.currentAttachment()
+	if cur == nil || (cur != failedAtt && (!activate || !cur.Observing())) {
+		return cur, nil
 	}
 	select {
 	case <-s.exitDone:
-		return false, nil
+		return nil, nil
 	default:
 	}
 
@@ -1898,53 +2025,67 @@ func (s *hcSession) reattachAfterDisconnect(ctx context.Context, failedAtt *herd
 
 	got, err := s.fc.TerminalGet(rctx, s.addr)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if !s.matchesTerminal(got) {
-		return false, errTerminalIdentityChanged
+		return nil, errTerminalIdentityChanged
 	}
 	if got.State == "finished" {
 		s.recordExitCode(exitCodeFromHCTerminal(got))
-		return false, nil
+		return nil, nil
 	}
 
-	newAtt, err := s.fc.Attach(rctx, s.attachParams(true))
+	params := s.attachParams(true)
+	if activate && params.Observe {
+		params.Observe, params.Display = false, s.display
+		cols, rows := clampSize(got.Cols, got.Rows)
+		params.Cols, params.Rows = uint16(cols), uint16(rows)
+	}
+	newAtt, err := s.fc.Attach(rctx, params)
 	if err != nil {
 		if herdrcore.IsKind(err, "finished") || herdrcore.IsKind(err, "not_found") {
 			if fin, gerr := s.fc.TerminalGet(rctx, s.addr); gerr == nil && s.matchesTerminal(fin) && fin.State == "finished" {
 				s.recordExitCode(exitCodeFromHCTerminal(fin))
-				return false, nil
+				return nil, nil
 			}
 		}
-		return false, err
+		return nil, err
 	}
 	if !s.matchesTerminal(&newAtt.Result.Terminal) {
 		_ = newAtt.Close()
-		return false, errTerminalIdentityChanged
+		return nil, errTerminalIdentityChanged
 	}
-	if newAtt.Result.Terminal.State == "finished" {
-		_ = newAtt.Close()
+	finished := newAtt.Result.Terminal.State == "finished"
+	if finished {
+		// The final DATA may precede the attach reply. Keep it for Read,
+		// but never give a writer the finished channel.
+		_ = newAtt.Detach()
 		s.recordExitCode(exitCodeFromHCTerminal(&newAtt.Result.Terminal))
-		return false, nil
 	}
 
+	// Stop new delivery before testing the queue. An idle reader wakes
+	// on EOF and, under reattachMu, picks up the new channel.
+	_ = cur.Detach()
 	s.pauseMu.Lock()
 	s.attMu.Lock()
 	if s.closed.Load() {
 		s.attMu.Unlock()
 		s.pauseMu.Unlock()
 		_ = newAtt.Close()
-		return false, os.ErrClosed
+		return nil, os.ErrClosed
 	}
-	if failedAtt.HasQueued() {
-		s.draining = append(s.draining, failedAtt)
+	if cur.HasQueued() {
+		s.draining = append(s.draining, cur)
 	}
 	s.att = newAtt
 	s.deferredCredit = 0
 	s.signalReadRetry()
 	s.attMu.Unlock()
 	s.pauseMu.Unlock()
-	return true, nil
+	if finished {
+		return nil, nil
+	}
+	return newAtt, nil
 }
 
 func retryableHCReattach(err error) bool {
@@ -2046,9 +2187,15 @@ func (s *hcSession) Read(p []byte) (int, error) {
 		ev, err := att.NextWithManualCredit(s.ctx)
 		if err == nil && ev.Kind == herdrcore.FrameClose {
 			if code, ok := exitCodeFromCloseInfo(ev.Close); ok {
-				s.fetchFinalScreenIfEmpty()
+				// Serialize with the switch: the old observer can confirm the
+				// exit while the new channel still has output to drain.
+				s.reattachMu.Lock()
+				s.eofReached = att == s.currentAttachment()
 				s.recordExitCode(code)
-				s.eofReached = true
+				s.reattachMu.Unlock()
+				if s.eofReached {
+					s.fetchFinalScreenIfEmpty()
+				}
 				continue
 			}
 			// Only the channel closed. Check the terminal before declaring
@@ -2066,10 +2213,10 @@ func (s *hcSession) Read(p []byte) (int, error) {
 				case <-s.readRetry:
 				default:
 				}
-				var reconnected bool
-				reconnected, err = s.reattachAfterDisconnect(s.ctx, att)
+				var next *herdrcore.Attachment
+				next, err = s.reattach(s.ctx, att, false)
 				if err == nil {
-					if !reconnected {
+					if next == nil && att == s.currentAttachment() {
 						s.fetchFinalScreenIfEmpty()
 						s.eofReached = true
 					}
@@ -2094,7 +2241,7 @@ func (s *hcSession) Read(p []byte) (int, error) {
 			}
 			isFirst := s.firstFrame
 			s.firstFrame = false
-			if isFirst && s.fresh && isBlankInitialRedraw(ev.Data) {
+			if isFirst && s.mode == hcFresh && isBlankInitialRedraw(ev.Data) {
 				creditLen := len(ev.Data)
 				ev.Release()
 				s.grantCredit(att, uint32(creditLen))
@@ -2183,10 +2330,12 @@ func (s *hcSession) writeChunkNoReconnect(ctx context.Context, data []byte, user
 }
 
 func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint64, check func() error) error {
-	return s.WriteInputContext(context.Background(), t, data, user, handoff, t.interruptSeq.Load(), check)
+	return s.WriteInputContext(context.Background(), t, queuedInput{data: data, user: user, handoff: handoff, intSeq: t.interruptSeq.Load()}, check)
 }
 
-func (s *hcSession) WriteInputContext(ctx context.Context, t *terminal, data []byte, user bool, handoff uint64, startIntSeq uint64, check func() error) error {
+func (s *hcSession) WriteInputContext(ctx context.Context, t *terminal, in queuedInput, check func() error) error {
+	data, user, handoff, startIntSeq := in.data, in.user, in.handoff, in.intSeq
+	activate := user || in.delivery
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2387,18 +2536,19 @@ func (s *hcSession) WriteInputContext(ctx context.Context, t *terminal, data []b
 		att, err := s.writeChunkNoReconnect(ctx, chunk, user)
 		if err != nil {
 			t.inputMu.Unlock()
-			if !reattachedForChunk && (errors.Is(err, herdrcore.ErrDisconnected) || errors.Is(err, net.ErrClosed)) && !s.closed.Load() {
+			retry := errors.Is(err, herdrcore.ErrDisconnected) || errors.Is(err, net.ErrClosed) || (activate && errors.Is(err, herdrcore.ErrReadOnly))
+			if !reattachedForChunk && retry && !s.closed.Load() {
 				if cerr := ctx.Err(); cerr != nil {
 					return cerr
 				}
 				if multiChunk && t.interruptSeq.Load() != startIntSeq {
 					return errInputInterrupted
 				}
-				ok, rerr := s.reattachAfterDisconnect(ctx, att)
+				next, rerr := s.reattach(ctx, att, activate)
 				if rerr != nil {
 					return rerr
 				}
-				if !ok {
+				if next == nil {
 					return exitedErr()
 				}
 				reattachedForChunk = true
@@ -2538,11 +2688,16 @@ func (s *hcSession) setDisplay(d Display) error {
 		latest.Cell = s.display.Cell
 	}
 	s.display = &latest
+	if att.Observing() {
+		// Keep the viewer's facts for activation without taking ownership.
+		s.reattachMu.Unlock()
+		return nil
+	}
 	err := att.Facts(facts)
 	s.reattachMu.Unlock()
 	if errors.Is(err, herdrcore.ErrDisconnected) {
 		// The resumed attach carries the latest facts. Never replay the frame.
-		_, err = s.reattachAfterDisconnect(s.ctx, att)
+		_, err = s.reattach(s.ctx, att, false)
 	}
 	return err
 }
@@ -2553,13 +2708,12 @@ func (s *hcSession) Resize(cols, rows int) error {
 		return os.ErrClosed
 	}
 	err := att.Resize(uint16(cols), uint16(rows))
-	if errors.Is(err, herdrcore.ErrDisconnected) {
-		ok, rerr := s.reattachAfterDisconnect(s.ctx, att)
-		if rerr != nil {
-			return rerr
+	if errors.Is(err, herdrcore.ErrDisconnected) || errors.Is(err, herdrcore.ErrReadOnly) {
+		att, err = s.reattach(s.ctx, att, true)
+		if err != nil {
+			return err
 		}
-		att = s.currentAttachment()
-		if !ok || att == nil {
+		if att == nil {
 			return errTerminalExited
 		}
 		err = att.Resize(uint16(cols), uint16(rows))
@@ -2732,15 +2886,12 @@ func (s *hcSession) OnRename(title string) {
 		select {
 		case <-s.placementDone:
 		case <-ctx.Done():
+			return
 		}
 	}
-	var lc herdrcore.LayoutClient = s.fc
-	if s.backend != nil {
-		s.backend.beginTitleSync(s.addr, strings.TrimSpace(title))
-		defer s.backend.endTitleSync(s.addr)
-		lc = s.backend.layoutClientForAddr(s.fc, s.addr)
-	}
-	_ = herdrcore.SyncHerdrAppTitle(ctx, lc, s.addr, s.getWSName(), title)
+	layout := s.beginTitleSync(title)
+	defer layout.endTitleSync()
+	_ = herdrcore.SyncHerdrAppTitle(ctx, layout, s.addr, s.getWSName(), title)
 }
 
 func (s *hcSession) OnAttachAgent(run, launch string) error {

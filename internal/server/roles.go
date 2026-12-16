@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -290,6 +291,7 @@ type taskCard struct {
 	ID            string                   `json:"id"`
 	TaskID        string                   `json:"taskID"`
 	Run           string                   `json:"run,omitempty"` // the member's Agent run (terminal.agent.run)
+	Created       time.Time                `json:"created,omitzero"`
 	Outcome       string                   `json:"outcome"`
 	Progress      string                   `json:"progress,omitempty"`
 	Question      *providers.TaskMessage   `json:"question,omitempty"`
@@ -336,10 +338,9 @@ type taskCard struct {
 	// among the team's members, Rounds how many the family has, and Latest
 	// the family's newest execution (UT-03: the team shows one line per
 	// family).
-	Round   int    `json:"round"`
-	Rounds  int    `json:"rounds"`
-	Latest  string `json:"latest"`
-	created time.Time
+	Round  int    `json:"round"`
+	Rounds int    `json:"rounds"`
+	Latest string `json:"latest"`
 	// D75: why the task's CLI runs without its own systemd scope.
 	ScopeError string `json:"scopeError,omitempty"`
 	// FT29-01: Argo's own check (state none when the task has none) and
@@ -431,11 +432,14 @@ func taskCards(snap model.Snapshot) map[string]*taskCard {
 func taskCardsWithMetadata(snap model.Snapshot, metadata map[string]providers.TaskMeta) map[string]*taskCard {
 	cards := map[string]*taskCard{}
 	var distances gitx.BaseDistances
+	var auto providers.AutoStateLookup
 	// Paired metadata covers the full roster, including pruned executions.
 	// Round numbers/latest must keep that identity when only a window is shown.
 	familyMetadata := metadata
 	if familyMetadata == nil {
 		familyMetadata = map[string]providers.TaskMeta{}
+	} else {
+		auto.Snapshot = maps.Values(metadata)
 	}
 	for _, a := range snap.Agents {
 		id, ok := strings.CutPrefix(a.ID, "task:")
@@ -448,19 +452,19 @@ func taskCardsWithMetadata(snap model.Snapshot, metadata map[string]providers.Ta
 				continue
 			}
 			var err error
-			t, err = providers.ReadTask(id)
+			t, err = providers.ReadTaskReadOnly(id)
 			if err != nil {
 				continue
 			}
 			familyMetadata[id] = t
 		}
 		cards[id] = &taskCard{
-			ID: t.ID, TaskID: t.TaskID, Run: t.Run, Outcome: t.Outcome, State: t.Status, Role: t.Role, CLI: t.CLI, SessionID: t.SessionID, Profile: t.Profile, Engine: t.Engine, Model: t.Model, Autonomy: t.Autonomy, Workdir: t.Workdir,
+			ID: t.ID, TaskID: providers.FamilyID(t), Run: t.Run, Created: t.Created, Outcome: t.Outcome, State: t.Status, Role: t.Role, CLI: t.CLI, SessionID: t.SessionID, Profile: t.Profile, Engine: t.Engine, Model: t.Model, Autonomy: t.Autonomy, Workdir: t.Workdir,
 			Error: model.Clean(t.Error), ErrorSummary: t.ErrorSummary, ErrorCode: t.ErrorCode, Gateway: t.Gateway, Report: t.Report, ReportError: t.ReportError, BlockedReason: model.Clean(t.BlockedReason), After: t.After,
-			Prev: t.Prev, Again: t.Again, Next: []string{}, Retries: []string{}, ExitCode: t.ExitCode, created: t.Created, ReportFile: providers.ReportPath(t),
+			Prev: t.Prev, Again: t.Again, Next: []string{}, Retries: []string{}, ExitCode: t.ExitCode, ReportFile: providers.ReportPath(t),
 			AutoLimit: t.AutoLimit, AutoRound: t.AutoRound, AutoNext: t.AutoNext, ScopeError: model.Clean(t.ScopeError),
 		}
-		pending, autoErr := providers.AutoState(t)
+		pending, autoErr := auto.State(t)
 		cards[id].AutoPending, cards[id].AutoError = pending, model.Clean(autoErr)
 		if t.Status == providers.TaskQueued {
 			cards[id].QueueMessage = model.Clean(t.QueueMessage)
@@ -508,26 +512,34 @@ func taskCardsWithMetadata(snap model.Snapshot, metadata map[string]providers.Ta
 	if len(cards) == 0 {
 		return cards
 	}
-	for id, c := range cards {
-		if p := cards[c.Prev]; p != nil {
+	// Keep links through omitted rounds, but only sort IDs in visible families.
+	families := make(map[string][]string, len(cards))
+	for _, c := range cards {
+		families[c.TaskID] = nil
+	}
+	for id, t := range familyMetadata {
+		if p := cards[t.Prev]; p != nil {
 			p.Next = append(p.Next, id)
 		}
-		if p := cards[c.Again]; p != nil {
+		if p := cards[t.Again]; p != nil {
 			p.Retries = append(p.Retries, id)
+		}
+		family := providers.FamilyID(t)
+		if rounds, ok := families[family]; ok {
+			families[family] = append(rounds, id)
 		}
 	}
 	for _, c := range cards {
 		slices.Sort(c.Next)
 		slices.Sort(c.Retries)
 	}
-	tasks := make([]providers.TaskMeta, 0, len(familyMetadata))
-	for _, t := range familyMetadata {
-		tasks = append(tasks, t)
-	}
-	for _, rounds := range providers.TaskFamilies(tasks) {
-		for i, t := range rounds {
-			if c := cards[t.ID]; c != nil {
-				c.Round, c.Rounds, c.Latest = i+1, len(rounds), rounds[len(rounds)-1].ID
+	for _, rounds := range families {
+		slices.SortFunc(rounds, func(a, b string) int {
+			return providers.CompareTaskRounds(familyMetadata[a].Created, a, familyMetadata[b].Created, b)
+		})
+		for i, id := range rounds {
+			if c := cards[id]; c != nil {
+				c.Round, c.Rounds, c.Latest = i+1, len(rounds), rounds[len(rounds)-1]
 			}
 		}
 	}

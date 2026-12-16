@@ -198,7 +198,7 @@ func (x *taskRunIndex) refreshDir(ctx context.Context, dir string, info os.FileI
 			continue
 		}
 		metaPath := filepath.Join(dir, id, "meta.json")
-		meta, err := taskCachedMeta(metaPath, false, nil)
+		meta, err := taskCachedMeta(metaPath, true, nil)
 		if err != nil {
 			stillPending[id] = struct{}{}
 			continue
@@ -318,6 +318,18 @@ type taskMember struct {
 // TaskMemberID is the team member ID of a background task.
 func TaskMemberID(id string) string { return "task:" + id }
 
+// CachedTaskMember returns a task pruned from the roster only if the loader
+// still holds the generation paired with the published metadata.
+func (loader *Loader) CachedTaskMember(meta TaskMeta) (model.Agent, bool) {
+	loader.state.Lock()
+	defer loader.state.Unlock()
+	t := loader.state.tasks.tasks[meta.ID]
+	if t == nil || !reflect.DeepEqual(t.meta, meta) {
+		return model.Agent{}, false
+	}
+	return t.agent.Clone(), true
+}
+
 // loadTasks adds the run's background tasks to its team.
 func loadTasks(m model.Manifest, s *model.Snapshot, members *taskMembers) {
 	// A native-only transcript has no Argo run to own background tasks.
@@ -381,7 +393,7 @@ func loadTasks(m model.Manifest, s *model.Snapshot, members *taskMembers) {
 		}
 		t := members.tasks[id]
 		if t == nil {
-			meta, err := ReadTask(id)
+			meta, err := ReadTaskReadOnly(id)
 			if err != nil {
 				taskRunIdx.markPending(dir, id)
 				continue // being created
@@ -393,6 +405,9 @@ func loadTasks(m model.Manifest, s *model.Snapshot, members *taskMembers) {
 			t = &taskMember{meta: meta}
 			members.tasks[id] = t
 		}
+		// A private detail read observes the whole team's published metadata.
+		// Only a full team refresh owns reconciliation.
+		t.readOnly = members.detail != ""
 		if err := t.refreshContents(members.ctx, id, s.Agents[0].ID, members.detail == "" || members.detail == TaskMemberID(id)); err != nil {
 			if members.ctx != nil && members.ctx.Err() != nil {
 				return
@@ -517,7 +532,7 @@ func (t *taskMember) readMeta(id, path string) error {
 		return nil
 	}
 	t.stamp = "" // a failed or changing read must be retried, never cached
-	meta, err := ReadTask(id)
+	meta, _, err := readTask(id, t.readOnly, 0)
 	if err != nil {
 		return err
 	}
@@ -552,7 +567,6 @@ func (t *taskMember) resetAgent(id, parent string) {
 		Kind:             "task:" + t.meta.CLI,
 		Profile:          t.meta.Profile,
 		Status:           model.Active,
-		Started:          t.meta.Created,
 		StatusAt:         t.meta.Created,
 		Task:             t.prompt,
 	}
@@ -722,9 +736,12 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 
 	// The runner's own record decides the lifecycle.
 	if status := taskStatus(t.meta.Status); status != model.Unknown {
+		// Creation records entry into the queue, not the first CLI launch.
+		a.Started = time.Time{}
 		at := t.meta.Created
 		if t.meta.Started != nil {
 			at = *t.meta.Started
+			a.Started = at
 		}
 		if t.meta.Finished != nil {
 			at = *t.meta.Finished

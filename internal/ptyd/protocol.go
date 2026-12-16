@@ -33,9 +33,10 @@
 //	    viewer:{run,launch,connection}; only that live
 //	    stream may send {type:"viewer-ready",viewer:{…}} after parser/color/reply
 //	    initialization. Disconnect/timeout/close never acts as ready.
-//	{"op":"input","id":ID,"data":base64,"user":bool?} → {"ok":true}
-//	    user defaults to true. false is a terminal-generated reply (DA/DSR/
-//	    color) and does not count as user/model interaction.
+//	{"op":"input","id":ID,"data":base64,"user":bool?,"delivery":bool?} → {"ok":true}
+//	    user defaults to true. With user=false, only an explicit Argo
+//	    delivery may activate an observer. Terminal replies (DA/DSR/color)
+//	    stay passive. Neither counts as a user's keystroke.
 //	{"op":"input-agent","id":ID,"run":RUN,"launch":LAUNCH,"data":base64,"user":bool?}
 //	    writes only to that managed launch, atomically with shell handoff;
 //	    older daemons reject this operation instead of ignoring its guards.
@@ -322,6 +323,8 @@ type Request struct {
 	Spec    *CreateSpec `json:"spec,omitempty"`
 	Data    []byte      `json:"data,omitempty"`
 	User    *bool       `json:"user,omitempty"` // input: ordinary user/model input; nil means true
+	// Delivery distinguishes an Argo wake or continuation from a terminal reply.
+	Delivery bool `json:"delivery,omitempty"`
 	// input-agent / attach-agent / detach-agent: distinct operations so older
 	// daemons refuse rather than ignoring these guards.
 	Run       string          `json:"run,omitempty"`

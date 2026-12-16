@@ -116,6 +116,13 @@ func TestTaskWaitForCancelledPrerequisite(t *testing.T) {
 	if err != nil || len(rows) != 2 || rows[0].Outcome != OutcomeCancelled || rows[1].Outcome != OutcomeBlocked {
 		t.Fatalf("wait after queued cancellation: %v, parent=%s child=%s", err, mustRead(t, "parent").Outcome, mustRead(t, "child").Outcome)
 	}
+	if err := StopTask("child"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = WaitTaskResults([]string{"child"}, time.Second)
+	if err != nil || len(rows) != 1 || rows[0].Outcome != OutcomeCancelled || rows[0].BlockedReason != "" {
+		t.Fatalf("cancelled dependent still blocked: %+v, %v", rows, err)
+	}
 }
 
 func TestListTasksAfterDrainRejectsIncompleteQueue(t *testing.T) {
@@ -136,6 +143,55 @@ func TestListTasksAfterDrainRejectsIncompleteQueue(t *testing.T) {
 	}
 	if len(tasks) != 1 || tasks[0].ID != "a" || tasks[0].Status != TaskQueued || mustRead(t, "a").Status != TaskQueued {
 		t.Fatalf("partial scan changed or hid the queued task: %+v", tasks)
+	}
+}
+
+func TestQueueRejectedBeforeDispatch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	writeTaskFixture(t, TaskMeta{ID: "queued", Status: TaskQueued, Workdir: dir, WriteRoot: dir, Executable: "/bin/false",
+		Prev: "missing", QueueReason: QueueLimitTotal, QueueMessage: "waiting"}, "")
+	if err := DrainQueue(); err != nil {
+		t.Fatal(err)
+	}
+	m := mustRead(t, "queued")
+	if m.Status != TaskFailed || m.Error == "" || m.Dispatched != nil || m.QueueReason != "" || m.QueueMessage != "" {
+		t.Fatalf("rejected task: status=%s err=%q queue=%q %q", m.Status, m.Error, m.QueueReason, m.QueueMessage)
+	}
+}
+
+func TestStopActiveTasksExcludesDrain(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	for _, id := range []string{"a", "b"} {
+		writeTaskFixture(t, TaskMeta{ID: id, Run: "team", Status: TaskRunning}, "")
+	}
+	writeTaskFixture(t, TaskMeta{ID: "queued", Run: "team", Status: TaskQueued, Workdir: dir, Executable: "/bin/false"}, "")
+	stopped := make(chan error, 1)
+	// Pause after the first stop, before the batch reaches "queued".
+	err := withTaskLock("b", func() error {
+		go func() {
+			_, err := StopActiveTasks("team")
+			stopped <- err
+		}()
+		awaitTaskCondition(t, func() bool { return mustRead(t, "a").StopRequested })
+		if drained, err := tryDrainQueue(t.Context()); drained || err != nil {
+			t.Errorf("drain during batch: %v, %v", drained, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if m := mustRead(t, "queued"); !m.StopRequested || m.Dispatched != nil {
+		t.Fatalf("queued member: stopped=%v dispatched=%v", m.StopRequested, m.Dispatched)
 	}
 }
 
@@ -380,10 +436,14 @@ func TestStopQueuedTaskDoesNotLaunch(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	taskTestEnvironment(t)
-	dir := writeTaskFixture(t, TaskMeta{ID: "queued", CLI: "dscc", Engine: "claude", Name: "q", Workdir: "/tmp", Status: "queued", Created: time.Now()}, "prompt")
+	root := taskTestEnvironment(t)
+	dir := writeTaskFixture(t, TaskMeta{ID: "queued", CLI: "dscc", Engine: "claude", Name: "q", Workdir: root, WriteRoot: root, Status: TaskQueued, Created: time.Now()}, "prompt")
 	if err := StopTask("queued"); err != nil {
 		t.Fatal(err)
+	}
+	// A later drain may be unavailable. No runner owns a queued checkout.
+	if err := checkTaskOwnership([]TaskMeta{mustRead(t, "queued")}, TaskMeta{ID: "next", WriteRoot: root}); err != nil {
+		t.Fatalf("queued stop retained its checkout: %v", err)
 	}
 	if err := DrainQueue(); err != nil {
 		t.Fatal(err)
@@ -459,6 +519,7 @@ func TestTaskRetriesCodexCapacity(t *testing.T) {
 	dir := taskTestEnvironment(t)
 	counter := filepath.Join(dir, "attempts")
 	t.Setenv("COUNTER", counter)
+	result := protocolFrame(t, TaskFrame{Kind: "result", Report: successfulReport()})
 	taskTestScript(t, filepath.Join(dir, "codex"), `n=$(cat "$COUNTER" 2>/dev/null || echo 0)
 n=$((n+1))
 echo "$n" > "$COUNTER"
@@ -472,16 +533,22 @@ EOF
 fi
 cat <<'EOF'
 {"type":"thread.started","thread_id":"capacity-thread"}
-{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
+`+jsonLines(t, evidenceText("codex", "result", result))+`{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
 EOF`)
 	meta := TaskMeta{ID: "codex-capacity-retry", CLI: "codex", Engine: "codex", Autonomy: AutonomyReadonly, SessionID: "capacity-thread", Workdir: dir, Status: TaskStarting, Created: time.Now()}
 	writeTaskFixture(t, meta, "prompt")
-	if err := RunTask(meta.ID); err != nil {
-		t.Fatal(err)
+	done := make(chan error, 1)
+	go func() { done <- RunTask(meta.ID) }()
+	rows, err := WaitTaskResults([]string{meta.ID}, 5*time.Second)
+	if runErr := <-done; runErr != nil {
+		t.Fatal(runErr)
 	}
-	cur, err := ReadTask(meta.ID)
-	if err != nil || cur.Status != TaskDone || cur.Attempts != 1 {
-		t.Fatalf("容量错误后的任务：%+v, %v", cur, err)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("wait after capacity retry returned %d rows: %v", len(rows), err)
+	}
+	cur := rows[0]
+	if cur.Status != TaskDone || cur.Attempts != 1 || cur.Outcome != OutcomeReportedDone || cur.Report == nil || cur.Report.Summary != successfulReport().Summary || cur.RetryAt != nil || cur.Error != "" {
+		t.Fatalf("wait after capacity retry: %+v", cur)
 	}
 	if attempts, _ := os.ReadFile(counter); strings.TrimSpace(string(attempts)) != "2" {
 		t.Fatalf("CLI 执行次数 = %q，想要 2", attempts)
@@ -539,6 +606,10 @@ func TestQueueDispatchAndRetryPreserveTaskLifecycle(t *testing.T) {
 	}
 	taskTestEnvironment(t)
 	now := time.Now()
+	dispatched := TaskMeta{Status: TaskStarting, Created: now.Add(-time.Hour), Dispatched: &now}
+	if !dispatched.Busy(now) || !taskActive(dispatched, now) {
+		t.Fatal("queue time consumed the startup grace")
+	}
 	for _, tc := range []struct {
 		name              string
 		dispatched, retry *time.Time

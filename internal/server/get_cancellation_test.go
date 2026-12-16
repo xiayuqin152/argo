@@ -55,7 +55,7 @@ func TestAdoptCanceledDuringScreen(t *testing.T) {
 	go func() {
 		u := &terminalUnmanaged{Session: &unmanagedSession{Engine: "claude"}}
 		// Complete the input hello so the absent daemon stalls the screen read.
-		write := func(_ context.Context, _ string, _ []byte, _ bool, check func() error) error { return check() }
+		write := func(_ context.Context, _ string, _ []byte, check func() error) (bool, error) { return false, check() }
 		ok := s.submitTakeover(httptest.NewRecorder(), r, ptyd.Info{ID: "term"}, takeoverForeground{agent: u}, "/exit", s.readTakeoverForeground, write)
 		done <- ok
 	}()

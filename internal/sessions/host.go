@@ -155,7 +155,7 @@ func (t procTable) hostOf(ctx context.Context, p procid.Info, engine, entrypoint
 		}
 		cur = parent
 	}
-	env, _ := processEnv(p.PID, p.Start, "TMUX", "TMUX_PANE", "STY", "ORCA_TERMINAL_HANDLE", "TERM_PROGRAM", "ZELLIJ", "HC_TERMINAL_ID")
+	env, _ := processEnv(p.PID, p.Start, "TMUX", "TMUX_PANE", "STY", "ORCA_TERMINAL_HANDLE", "TERM_PROGRAM", "ZELLIJ", "HERDR_PANE_ID", "HC_TERMINAL_ID")
 	switch {
 	case env["TMUX"] != "":
 		return tmuxHost(ctx, env["TMUX"], env["TMUX_PANE"])
@@ -167,6 +167,8 @@ func (t procTable) hostOf(ctx context.Context, p procid.Info, engine, entrypoint
 		return ancestorHost
 	case env["ORCA_TERMINAL_HANDLE"] != "" || strings.EqualFold(env["TERM_PROGRAM"], "orca"):
 		return "Orca 终端"
+	case env["HERDR_PANE_ID"] != "":
+		return "Herdr (" + hostText(env["HERDR_PANE_ID"]) + ")"
 	case env["HC_TERMINAL_ID"] != "":
 		return "Herdr (" + hostText(env["HC_TERMINAL_ID"]) + ")"
 	default:

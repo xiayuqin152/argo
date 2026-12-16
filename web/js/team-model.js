@@ -229,7 +229,7 @@ export const canResumeAfterFailure = (c) => stateEnded(c?.state)
 export function bulkResumeReason(c) {
   if (!c || !['failed', 'crashed'].includes(c.state)) return '只支持失败或崩溃的原执行';
   if (!c.latest || c.latest !== c.id) return '不是可确认的最新执行';
-  if (c.question || taskAsk(c)) return '请先处理问题或受阻原因';
+  if (c.question || taskAsk(c)) return '等待主会话处理';
   if (!canResumeAfterFailure(c)) return '已有或正在等待后继执行';
   if (c.check?.state === 'checking' || c.mutation?.state === 'running') return '复核或变异验证仍在运行';
   if (c.race) return '竞速成员不参与批量续跑';
@@ -245,7 +245,7 @@ export function followupItem(c) {
   let off = '';
   if (!c.latest) off = '无法确认最新轮次';
   else if (c.latest !== c.id) off = '这是历史轮次，请查看最新执行';
-  else if (c.question || taskAsk(c)) off = '任务有待答问题，请先处理';
+  else if (c.question || taskAsk(c)) off = '等待主会话处理';
   else if (c.autoPending || c.autoNext || c.next?.length || c.retries?.length) off = '任务已有或正在等待后继执行';
   else if (c.check && !['none', 'passed'].includes(c.check.state)) off = ['checking', 'unconfirmed'].includes(c.check.state) ? '复核尚未结束' : '请先处理复核结果';
   return { label: '继续这项任务…', disabled: !!off, sub: off, title: off || '补充要求，在这个任务的原会话继续' };
@@ -424,7 +424,7 @@ function clipSummary(text) {
 // merge-preflight lines (board-model preflightLines). {text, tone}.
 export function compactLine(c, preflight = []) {
   if (!c) return { text: '', tone: '' };
-  if (c.question) return { text: '待答复：' + c.question.question.text, tone: 'warn' };
+  if (c.question) return { text: '等待主会话处理', tone: '' };
   if (c.blockers?.length) return { text: '阻塞：' + c.blockers.join('；'), tone: 'warn' };
   if (c.blockedReason) return { text: '依赖阻塞：' + c.blockedReason, tone: 'warn' };
   // The summary for people when loomd has one; the raw text is in the detail.

@@ -32,7 +32,7 @@ function roster() {
   return { all, retained };
 }
 
-test('retention, ongoing rows and current-family lifecycle counts agree for 400 executions', () => {
+test('400 executions retain blocked reports for the lead without counting them as running jobs', () => {
   const { all, retained } = roster();
   assert.equal(all.length, 400); assert.equal(retained.length, 136);
   const card = { run: 'lead', members: retained, memberRetention: coverage };
@@ -49,8 +49,9 @@ test('retention, ongoing rows and current-family lifecycle counts agree for 400 
     const rows = sessionDelegates(card, []);
     assert.deepEqual(workerCounts(card), { running, starting, queued, waiting });
     assert.equal(rows.length, coverage.retained);
-    assert.equal(rows.filter(isOngoing).length, running + starting + queued + waiting);
-    assert.equal(rows.filter(row => row.tone === 'waiting').length, waiting);
+    assert.equal(rows.filter(isOngoing).length, running + starting + queued);
+    assert.equal(rows.filter(row => row.tone === 'blocked').length, waiting);
+    assert.equal(rows.filter(row => row.tone === 'waiting').length, 0);
     assert.equal(rows.filter(row => row.tone === 'starting').length, starting);
     assert.equal(rows.filter(row => row.tone === 'queued').length, queued);
     assert.ok(!rows.some(row => row.id.endsWith('-old')));

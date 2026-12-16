@@ -41,6 +41,8 @@ type taskHistoryPage struct {
 
 func taskHistoryStatus(t *providers.TaskMeta) string {
 	switch {
+	case t.Outcome == providers.OutcomeBlocked:
+		return "attention"
 	case !t.Ended() || t.AutoPending:
 		return "active"
 	case t.Outcome == providers.OutcomeReportedDone:
@@ -54,6 +56,9 @@ func taskHistoryStatus(t *providers.TaskMeta) string {
 
 func taskHistoryText(t *providers.TaskMeta) string {
 	if t.Outcome == providers.OutcomeBlocked {
+		if t.BlockedReason != "" {
+			return t.BlockedReason
+		}
 		if ask := providers.TaskAsk(*t); ask != "" {
 			return ask
 		}
@@ -98,10 +103,7 @@ func (s *Server) taskHistory(w http.ResponseWriter, r *http.Request, ws workspac
 		counts[id]++
 	}
 	slices.SortFunc(ordered, func(a, b *providers.TaskMeta) int {
-		if order := b.Created.Compare(a.Created); order != 0 {
-			return order
-		}
-		return strings.Compare(b.ID, a.ID)
+		return providers.CompareTaskRounds(b.Created, b.ID, a.Created, a.ID)
 	})
 	page := taskHistoryPage{Rows: []taskHistoryRow{}, Unreadable: unreadable}
 	seen := make(map[string]int)

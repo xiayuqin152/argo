@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,6 +27,7 @@ type TaskDiskGroup struct {
 	ActiveBytes int64          `json:"active_bytes"`
 	EndedBytes  int64          `json:"ended_bytes"`
 	Unavailable int            `json:"unavailable"`
+	Missing     int            `json:"missing"`
 }
 
 type TaskDiskItem struct {
@@ -34,7 +36,20 @@ type TaskDiskItem struct {
 	Active  bool     `json:"active"`
 	Adopted bool     `json:"adopted,omitempty"`
 	Bytes   *int64   `json:"bytes"`
+	Missing bool     `json:"missing,omitempty"`
 	Error   string   `json:"error,omitempty"`
+}
+
+// Resolve only the trusted prefix. Links in the remaining path must still
+// pass the no-follow walk.
+func diskAlias(prefix string) func(string) string {
+	real := paths.Canonical(prefix)
+	return func(name string) string {
+		if filepath.IsAbs(prefix) && prefix != real && strings.HasPrefix(name, prefix+"/") {
+			return filepath.Join(real, name[len(prefix):])
+		}
+		return name
+	}
 }
 
 // ReadTaskDiskUsage is a synchronous, explicit inventory. Use the saved run
@@ -46,23 +61,12 @@ func ReadTaskDiskUsage(run string) (TaskDiskUsage, error) {
 	if err != nil {
 		return usage, err
 	}
-	// HOME and the configured state root can be aliases (including /home
-	// and /var on macOS). Resolve those trusted prefixes once. Never resolve
-	// links from task metadata or entries found under either inventory root.
-	home := filepath.Clean(os.Getenv("HOME"))
-	realHome := paths.Canonical(home)
-	resolveHome := func(name string) string {
-		if filepath.IsAbs(home) && home != realHome && strings.HasPrefix(name, home+"/") {
-			return realHome + name[len(home):]
-		}
-		return name
-	}
+	// TasksDir is <state home>/loom/tasks. Derive the state prefix after
+	// resolving HOME, since the two can be the same alias.
+	resolveHome := diskAlias(filepath.Clean(os.Getenv("HOME")))
 	path = resolveHome(path)
-	if state := os.Getenv("XDG_STATE_HOME"); state != "" {
-		state = resolveHome(filepath.Clean(state))
-		path = paths.Canonical(state) + strings.TrimPrefix(path, state)
-	}
-	root, err := openDiskDir(nil, path)
+	resolveState := diskAlias(filepath.Dir(filepath.Dir(path)))
+	root, err := openDiskDir(nil, resolveState(path))
 	if errors.Is(err, os.ErrNotExist) {
 		return usage, nil
 	}
@@ -91,11 +95,11 @@ func ReadTaskDiskUsage(run string) (TaskDiskUsage, error) {
 		if w == nil || w.RemovedAt != nil {
 			continue
 		}
-		// Do not clean away a possible symlink before "..". The no-follow
-		// walker rejects parent components instead of opening another path.
-		key := resolveHome(w.Path)
+		// Leave parent components intact for openDiskDir to reject. Cleaning
+		// them away could hide a symlink and open a different path.
+		key := w.Path
 		if !strings.Contains(key+"/", "/../") {
-			key = filepath.Clean(key)
+			key = resolveState(resolveHome(filepath.Clean(key)))
 		}
 		if trees[key] == nil {
 			trees[key] = &TaskDiskItem{Path: key}
@@ -105,9 +109,14 @@ func ReadTaskDiskUsage(run string) (TaskDiskUsage, error) {
 		tree.Active = tree.Active || !t.Ended()
 		tree.Adopted = tree.Adopted || w.Adopted
 	}
-	for _, tree := range trees {
+	// Visit descendants before their parents. Only successfully measured
+	// checkouts in this selection have their own share of the total.
+	measured := make(map[string]bool)
+	for _, path := range slices.Backward(slices.Sorted(maps.Keys(trees))) {
+		tree := trees[path]
 		slices.Sort(tree.IDs)
-		n, err := worktreeDiskBytes(tree.Path)
+		n, err := worktreeDiskBytes(path, measured)
+		measured[path] = err == nil
 		usage.Worktrees.add(*tree, n, err)
 	}
 	usage.Records.sort()
@@ -128,7 +137,10 @@ func (g *TaskDiskGroup) sort() {
 }
 
 func (g *TaskDiskGroup) add(item TaskDiskItem, size int64, err error) {
-	if err != nil {
+	if err == errMissingWorktreeRoot && !item.Active {
+		g.Missing++
+		item.Missing = true
+	} else if err != nil {
 		g.Unavailable++
 		item.Error = err.Error()
 	} else {
@@ -149,7 +161,8 @@ func openDiskDir(parent *os.File, name string) (*os.File, error) {
 	var fd int
 	var err error
 	if parent == nil {
-		if !filepath.IsAbs(name) || name == "/" {
+		// Reject ".." before a missing earlier component can mask it.
+		if !filepath.IsAbs(name) || name == "/" || filepath.Clean(name) != name {
 			return nil, errors.New("无效目录")
 		}
 		fd, err = openDirNoFollow("/")
@@ -204,13 +217,20 @@ func (g *TaskDiskGroup) readRecord(root *os.File, id, run string) (TaskMeta, err
 	if err != nil || run != "" && t.Run != run {
 		return TaskMeta{}, err
 	}
-	n, err := diskBytes(dir)
+	n, err := diskBytes(dir, "", nil)
 	g.add(TaskDiskItem{Path: filepath.Dir(path), IDs: []string{id}, Active: !t.Ended()}, n, err)
 	return t, nil
 }
 
-func worktreeDiskBytes(path string) (int64, error) {
+var errMissingWorktreeRoot = errors.New("工作树目录不存在")
+
+func worktreeDiskBytes(path string, measured map[string]bool) (int64, error) {
 	dir, err := openDiskDir(nil, path)
+	// A missing .git or a file disappearing during the walk is a scan
+	// failure. Only opening the checkout root can establish its absence.
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, errMissingWorktreeRoot
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -228,12 +248,12 @@ func worktreeDiskBytes(path string) (int64, error) {
 	if st.Uid != uint32(os.Getuid()) {
 		return 0, os.ErrPermission
 	}
-	return diskBytes(dir)
+	return diskBytes(dir, path, measured)
 }
 
 // Count logical lengths without opening file contents. A failed walk has
 // unknown size, even when some entries were already counted.
-func diskBytes(dir *os.File) (int64, error) {
+func diskBytes(dir *os.File, path string, measured map[string]bool) (int64, error) {
 	var size int64
 	uid := uint32(os.Getuid())
 	for {
@@ -256,11 +276,18 @@ func diskBytes(dir *os.File) (int64, error) {
 				}
 				size += st.Size
 			case unix.S_IFDIR:
+				var childPath string
+				if len(measured) != 0 {
+					childPath = filepath.Join(path, name)
+					if measured[childPath] {
+						continue
+					}
+				}
 				child, err := openDiskDir(dir, name)
 				if err != nil {
 					return 0, err
 				}
-				n, err := diskBytes(child)
+				n, err := diskBytes(child, childPath, measured)
 				child.Close()
 				if err != nil {
 					return 0, err

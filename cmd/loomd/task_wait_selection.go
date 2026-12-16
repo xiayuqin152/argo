@@ -15,16 +15,6 @@ func activeWaitIDs(f *flag.FlagSet, refs *taskRefs, ids []string, processOnly bo
 	return providers.SelectActiveTaskIDs(refs.run, processOnly)
 }
 
-// activeStopIDs shares the wait path's explicit-run verification and frozen
-// team selection. A batch stop never takes positional ids or family/name/team
-// refs, and selects every unfinished or settling execution once.
-func activeStopIDs(f *flag.FlagSet, refs *taskRefs, ids []string) ([]string, error) {
-	if err := rejectActiveRefs(f, refs, ids, "task stop --active"); err != nil {
-		return nil, err
-	}
-	return providers.SelectActiveTaskIDs(refs.run, false)
-}
-
 func rejectActiveRefs(f *flag.FlagSet, refs *taskRefs, ids []string, what string) error {
 	// Presence, not value: an explicit --team= / --team "" still mixes an
 	// incompatible ref even though its value is empty and indistinguishable

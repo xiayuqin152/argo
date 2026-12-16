@@ -26,6 +26,10 @@ func (s *Server) writeOriginInput(ctx context.Context, id string, data []byte, u
 
 func (s *Server) writeOriginChecked(ctx context.Context, id string, data []byte, user bool, check func() error) error {
 	started, err := s.PTY.InputOriginContext(ctx, id, data, user, check)
+	return originInputResult(data, started, err)
+}
+
+func originInputResult(data []byte, started bool, err error) error {
 	if !started {
 		return markNotSent(err)
 	}

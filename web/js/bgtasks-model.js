@@ -68,24 +68,6 @@ export function needsLead(t) {
   return stateEnded(t.state) && t.outcome !== 'reported_done' && t.outcome !== 'cancelled';
 }
 
-// FT20-05: tasks without a lead that ended their round waiting on the user
-// (a question or blockers), newest first. They have nobody else to answer.
-export function waitingTasks(tasks) {
-  return (tasks || []).filter((t) => !t.run && t.ask && stateEnded(t.state) && t.outcome === 'blocked' && !t.autoPending && !t.autoNext)
-    .sort((a, b) => Date.parse(b.finished || b.created) - Date.parse(a.finished || a.created));
-}
-
-// The status bar item for them: {text, title}, null when there are none.
-export function waitingItem(tasks) {
-  const list = waitingTasks(tasks);
-  if (!list.length) return null;
-  return {
-    text: `${list.length} 个后台任务等你回答`,
-    title: list.map((t) => `${t.name}：${t.ask}`).join('\n') + '\n点击打开最近一个的过程；答复：argo task answer <id>',
-    first: list[0].id,
-  };
-}
-
 // The short state text on a row.
 export function rowState(t) {
   if (t.autoPending) return '即将自动续跑';

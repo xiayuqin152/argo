@@ -64,7 +64,7 @@ const (
 	DefaultUpstreamErrors   = 5
 	DefaultUpstreamSessions = 3
 	DefaultUpstreamHold     = 10 * time.Minute
-	// taskStartupGrace keeps a just-created task counted while its runner is
+	// taskStartupGrace keeps a just-dispatched task counted while its runner is
 	// being spawned (the runner publishes its PID under the task lock).
 	taskStartupGrace = 2 * time.Second
 )
@@ -687,7 +687,7 @@ func taskActive(t TaskMeta, now time.Time) bool {
 	if taskOwnerAlive(t) {
 		return true
 	}
-	return now.Sub(t.Created) < taskStartupGrace
+	return now.Sub(taskStartupTime(t)) < taskStartupGrace
 }
 
 func activeTasks(tasks []TaskMeta, now time.Time) []TaskMeta {
@@ -828,13 +828,10 @@ func drainTasksLocked(ctx context.Context, tasks []TaskMeta) (*TaskMeta, time.Ti
 		}
 		if t.StopRequested || automaticAncestorCancelled(t, byID) {
 			updated, err := updateTaskContext(ctx, t.ID, func(cur *TaskMeta) bool {
-				if cur.Ended() {
+				if cur.Status != TaskQueued {
 					return false
 				}
-				finished := time.Now().UTC()
-				cur.StopRequested = true
-				cur.Status, cur.Finished, cur.PID, cur.RunnerPID = TaskCancelled, &finished, 0, 0
-				cur.QueueReason, cur.QueueMessage = "", ""
+				cur.cancelBeforeLaunch()
 				return true
 			})
 			if err != nil {
@@ -1089,10 +1086,10 @@ func claimAndSpawn(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	if err := ctx.Err(); err != nil {
 		return cur, err
 	}
+	cur.QueueReason, cur.QueueMessage = "", ""
 	if launchErr == nil {
 		now := time.Now().UTC()
 		cur.Status, cur.Dispatched = TaskStarting, &now
-		cur.QueueReason, cur.QueueMessage = "", ""
 		started, err := spawnTaskRunnerLocked(cur)
 		if err == nil {
 			return started, nil

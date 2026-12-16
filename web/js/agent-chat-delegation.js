@@ -4,7 +4,7 @@ import { app } from './state.js';
 import { activeHostID } from './host-client.js';
 import { bgTasks, openBgTask } from './bgtasks.js';
 import { chatElapsed } from './agent-chat-tools-model.js';
-import { projectDelegations, delegationProgress, isOngoing } from './agent-chat-delegation-model.js';
+import { projectDelegations, delegationProgress, isOngoing, sessionDelegates, delegateBatches } from './agent-chat-delegation-model.js';
 
 function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
@@ -16,9 +16,11 @@ class DelegateRow {
   constructor(chat) {
     this.chat = chat;
     this.title = h('span.delegate-title');
+    this.preview = h('span.delegate-preview');
     this.state = h('span.delegate-state');
+    this.label = h('span.delegate-model');
     this.el = h('details.delegate-row',
-      h('summary.delegate-row-head', this.title, this.state, icon('chevron')));
+      h('summary.delegate-row-head', h('span.delegate-copy', this.title, this.preview), this.label, this.state, icon('chevron')));
     this.el.entry = this;
     this.el.addEventListener('toggle', () => this.show());
   }
@@ -33,7 +35,9 @@ class DelegateRow {
       this.detail = this.error = null;
     }
     this.row = row;
-    if (old?.title !== row.title) setText(this.title, row.title);
+    if (old?.title !== row.title) { setText(this.title, row.title); this.title.title = row.title; }
+    if (old?.preview !== row.preview) setText(this.preview, row.preview || '');
+    if (old?.model !== row.model) setText(this.label, row.model || '');
     if (old?.tone !== row.tone) {
       setText(this.state, row.state);
       this.el.dataset.tone = row.tone;
@@ -44,7 +48,6 @@ class DelegateRow {
     this.instructions = h('p');
     this.report = h('p');
     this.step = h('span');
-    this.model = h('span.delegate-model');
     const task = h('section', { hidden: true }, h('span', '原任务'), this.instructions);
     this.compare = h('button.delegate-more.delegate-compare', { type: 'button', 'aria-pressed': 'false', onclick: () => {
       task.hidden = !task.hidden;
@@ -61,7 +64,7 @@ class DelegateRow {
     this.retry = h('button.delegate-more', { type: 'button', onclick: () => { this.error = null; this.show(); } }, '重试');
     this.body = h('div.delegate-detail',
       h('div.delegate-text', task, h('section', this.step, this.report)),
-      h('div.delegate-actions', this.model, this.retry, this.compare, this.more));
+      h('div.delegate-actions', this.retry, this.compare, this.more));
     this.el.append(this.body);
   }
   canRead() {
@@ -74,18 +77,21 @@ class DelegateRow {
     if (!this.body) this.build();
     const row = this.row, canRead = this.canRead();
     const prompt = row.prompt || this.detail?.dispatch || this.detail?.assigned;
-    const reply = this.detail?.result?.text || this.detail?.task?.report?.summary || row.reply || this.detail?.said?.text || this.detail?.activity;
+    const waiting = row.tone === 'waiting' || row.tone === 'blocked';
+    const reply = waiting ? row.state : this.detail?.result?.text || this.detail?.task?.report?.summary || row.reply || this.detail?.said?.text || this.detail?.activity;
     const compare = this.compare.getAttribute('aria-pressed') === 'true';
     const pending = canRead && !this.detail && !this.error && (!reply || compare && !prompt || row.tone === 'done' && !row.tool.delegate.reply);
     setText(this.instructions, prompt || this.error || (pending ? '正在读取…' : '未记录任务内容'));
     setText(this.step, row.tone === 'done' ? '执行结果' : row.tone === 'error' ? '失败原因' : '当前进展');
     setText(this.report, reply || this.error || (pending ? '正在读取…' : row.tone === 'done' ? '未记录独立结果' : row.state));
-    setText(this.model, row.model || '');
     this.retry.hidden = !this.error;
     this.compare.hidden = !prompt && !canRead;
     this.more.hidden = !canRead;
     setText(this.more, row.task ? '查看执行过程' : '查看全部子代理');
-    if (this.raw?.chatItem !== row.tool) {
+    if (waiting) {
+      this.raw?.remove();
+      this.raw = null;
+    } else if (this.raw?.chatItem !== row.tool) {
       const raw = this.chat.itemNode(row.tool, this.raw);
       if (this.raw) this.raw.replaceWith(raw); else this.body.append(raw);
       this.raw = raw;
@@ -114,8 +120,10 @@ export class ChatDelegations {
   constructor(chat) {
     this.chat = chat;
     this.rows = [];
+    this.roster = [];
     this.groups = new Set();
-    this.off = bus.on('bgtasks', () => { if (this.hasTasks) this.sync(); });
+    this.standalone = new Map();
+    this.off = bus.on('bgtasks', () => this.sync());
     this.jumpText = h('span');
     this.time = h('time');
     this.jump = h('button.delegate-jump', { hidden: true, type: 'button', onclick: () => this.reveal() },
@@ -130,26 +138,63 @@ export class ChatDelegations {
   }
   makeGroup() {
     const title = h('span.delegate-heading');
+    const current = h('span.delegate-current');
+    const duration = h('time.delegate-elapsed');
+    const fraction = h('span.delegate-fraction');
     const count = h('span.delegate-count');
+    const extra = h('div.delegate-extra', { hidden: true });
     const body = h('div.delegate-list');
     const group = h('details.delegate-group',
-      h('summary', h('span.delegate-light', { 'aria-hidden': 'true' }), title, count, icon('chevron')), body);
+      h('summary', h('span.delegate-light', { 'aria-hidden': 'true' }),
+        title, fraction, count, duration, icon('chevron'), current), body, extra);
+    group.duration = duration;
+    group.fraction = fraction;
     group.heading = title;
     group.count = count;
     group.roster = body;
+    group.current = current;
+    group.extra = extra;
+    group.limit = 12;
+    group.more = h('button.delegate-more', { type: 'button', onclick: () => {
+      group.limit += 12;
+      this.showExtra(group);
+      if (group.more.hidden) group.querySelector('summary').focus({ preventScroll: true });
+    } }, '显示更多任务');
+    group.more.hidden = true;
+    group.append(group.more);
     group.addEventListener('toggle', () => {
+      if (group.open) this.showExtra(group);
       for (const el of body.querySelectorAll('.delegate-row[open]')) el.entry.show();
     });
     return group;
+  }
+  showExtra(group) {
+    const rows = group.additional || [];
+    group.extra.hidden = !rows.length;
+    if (rows.length || group.extra.childElementCount) {
+      this.chat.syncNodes(group.extra, rows.slice(0, group.limit), row =>
+        h('div.delegate-line', { dataset: { tone: row.tone } },
+          h('span.delegate-copy', h('span.delegate-title', { title: row.title }, row.title),
+            row.preview ? h('span.delegate-preview', { title: row.preview }, row.preview) : null),
+          row.model ? h('span.delegate-model', row.model) : null,
+          h('span.delegate-state', row.state)));
+    }
+    const left = rows.length - group.limit;
+    group.more.hidden = left <= 0;
+    if (left > 0) setText(group.more, `再显示 ${Math.min(12, left)} 项`);
   }
   updateGroup(group, children) {
     this.chat.syncNodes(group.roster, children, () => new DelegateRow(this.chat).el, () => true, true);
     return true;
   }
   updateJump() {
-    let active = 0, since = '', target;
+    let active = 0, since = '', target, timing = false;
     for (const group of this.groups) {
-      if (group.inView !== false || !group.progress.active) continue;
+      if (!group.progress.active) continue;
+      if (group.inView !== false) {
+        if (group.progress.since) timing = true;
+        continue;
+      }
       target = group;
       active += group.progress.active;
       const start = group.progress.since;
@@ -157,14 +202,17 @@ export class ChatDelegations {
     }
     this.target = target;
     this.jump.hidden = !target;
-    this.timing = since;
-    if (!target) return;
-    setText(this.jumpText, active === 1 ? target.activeTitle + ' · 进行中' : `${active} 个协作任务进行中`);
+    this.jumpSince = since;
+    this.timing = timing || !!since;
+    if (target) setText(this.jumpText, active === 1 ? target.activeTitle + ' · 进行中' : `${active} 项进行中 · ${target.activeTitle}`);
     this.tick();
-    if (since) this.chat.syncRunTick(true);
+    if (this.timing) this.chat.syncRunTick(true);
   }
   tick() {
-    if (!this.jump.hidden) setText(this.time, this.timing ? chatElapsed(this.timing) : '');
+    for (const group of this.groups) {
+      if (group.inView !== false && group.progress.since) setText(group.duration, chatElapsed(group.progress.since));
+    }
+    if (!this.jump.hidden) setText(this.time, this.jumpSince ? chatElapsed(this.jumpSince) : '');
   }
   reveal() {
     const group = this.target;
@@ -179,43 +227,84 @@ export class ChatDelegations {
     const chat = this.chat;
     if (!chat.canPoll() || !chat.renderedProjection) return;
     const changed = this.projection !== chat.renderedProjection;
+    const live = chat.mode === 'latest' && !chat.p.exited && chat.p.hostID === app.hostId && chat.p.ws === app.wsId;
+    const run = live ? chat.p.agent?.run || '' : '';
+    if (!live || card?.run !== chat.p.agent?.run || card?.ws && card.ws !== chat.p.ws) card = null;
+    const tasks = run ? bgTasks(chat.p.ws) : null;
+    const sameRoster = this.run === run && this.members === card?.members && this.tasks === tasks;
+    if (!changed && sameRoster) return;
+    if (!sameRoster) this.roster = sessionDelegates(card || (run ? { run } : null), tasks || []);
+    this.run = run;
+    this.members = card?.members;
+    this.tasks = tasks;
     if (changed) {
       this.projection = chat.renderedProjection;
-      const groups = new Set(chat.list.querySelectorAll('.delegate-group'));
-      for (const group of this.groups) if (!groups.has(group)) this.observer.unobserve(group);
-      for (const group of groups) if (!this.groups.has(group)) this.observer.observe(group);
-      this.groups = groups;
       const rows = Array.from(chat.list.querySelectorAll('.delegate-row'), el => el.entry);
       const keep = new Set(rows);
       for (const row of this.rows) if (!keep.has(row)) row.cancel();
       this.rows = rows;
-      this.hasTasks = rows.some(row => row.el.chatItem.delegate.task);
+      this.calls = Array.from(chat.list.querySelectorAll('.chat-turn-body > .delegate-group'));
     }
-    if (!this.rows.length) {
-      if (changed) this.updateJump();
-      return;
-    }
-    const run = chat.mode === 'latest' ? chat.p.agent?.run || '' : '';
-    if (card?.run !== run || card.ws && card.ws !== chat.p.ws) card = null;
-    const tasks = run && this.hasTasks && chat.p.hostID === app.hostId && chat.p.ws === app.wsId ? bgTasks(chat.p.ws) : null;
-    if (!changed && this.run === run && this.members === card?.members && this.tasks === tasks) return;
-    this.run = run;
-    this.members = card?.members;
-    this.tasks = tasks;
     const projected = projectDelegations(this.rows.map(row => row.el.chatItem), card, tasks || [], run);
     this.rows.forEach((row, i) => row.update(projected[i]));
-    for (const group of this.groups) {
-      const rows = Array.from(group.roster.children, el => el.entry.row);
-      const progress = delegationProgress(rows);
-      const { active, done, failed, total } = progress;
-      group.progress = progress;
-      group.dataset.tone = active ? 'active' : failed ? 'error' : 'idle';
-      const current = rows.find(isOngoing);
-      group.activeTitle = current?.title;
-      setText(group.heading, total === 1 ? rows[0].title : '并行任务');
-      setText(group.count, total === 1 ? rows[0].state
-        : `${done}/${total} 已完成` + (failed ? ` · ${failed} 失败` : ''));
+    const linked = new Set(projected.filter(row => row.id).map(row => row.task ? row.id : 'native:' + row.id));
+    const batches = delegateBatches(this.roster, linked, this.projection.groups);
+    const groups = new Set(this.calls);
+    for (const group of this.calls) group.additional = [];
+    for (const [id, rows] of batches) {
+      const turn = id && Array.from(chat.list.children).find(node => node.dataset.id === id);
+      let group = turn && this.calls.findLast(g => turn.contains(g));
+      if (!group) {
+        group = this.standalone.get(id);
+        if (!group) {
+          group = this.makeGroup();
+          group.classList.add('delegate-batch');
+          this.standalone.set(id, group);
+        }
+        if (turn) {
+          if (group.parentNode !== turn) turn._turnBody.before(group);
+        } else if (!group.isConnected) chat.list.after(group);
+        groups.add(group);
+      }
+      group.additional = rows;
     }
+    for (const [id, group] of this.standalone) {
+      if (groups.has(group)) continue;
+      group.remove();
+      this.standalone.delete(id);
+    }
+    for (const group of this.groups) if (!groups.has(group)) this.observer.unobserve(group);
+    for (const group of groups) {
+      if (!this.groups.has(group)) this.observer.observe(group);
+      const rows = Array.from(group.roster.children, el => el.entry.row).concat(group.additional);
+      const progress = delegationProgress(rows);
+      const { active, done, failed, blocked, stopped, total } = progress;
+      if (group.progress?.done !== done || group.progress?.total !== total) {
+        group.style.setProperty('--delegate-progress', `${100 * done / total}%`);
+      }
+      group.progress = progress;
+      const tone = active ? 'active' : failed ? 'error' : 'idle';
+      if (group.dataset.tone !== tone) group.dataset.tone = tone;
+      const focus = rows.find(row => row.preview) || rows.find(isOngoing);
+      group.activeTitle = focus?.title;
+      setText(group.heading, total === 1 ? rows[0].title : '并行任务');
+      setText(group.fraction, total === 1 ? '' : `${done}/${total} 完成`);
+      const current = [total > 1 && focus?.title, focus?.preview].filter(Boolean).join(' · ');
+      setText(group.current, current);
+      if (!progress.since) setText(group.duration, '');
+      const counts = [];
+      if (active) counts.push(`${active} 进行中`);
+      if (blocked) counts.push(`${blocked} 受阻`);
+      if (failed) counts.push(`${failed} 失败`);
+      if (stopped) counts.push(`${stopped} 停止`);
+      if (!counts.length && !done && rows.every(row => row.state === rows[0].state)) counts.push(rows[0].state);
+      setText(group.count, total === 1 ? rows[0].state : counts.join(' · '));
+      // One model repeated on every row adds no distinction.
+      const model = rows.find(row => row.model)?.model;
+      group.classList.toggle('delegate-mixed', rows.some(row => row.model && row.model !== model));
+      if (group.open) this.showExtra(group);
+    }
+    this.groups = groups;
     this.updateJump();
   }
   pause() {
@@ -228,8 +317,11 @@ export class ChatDelegations {
   reset() {
     this.pause();
     this.rows = [];
-    this.members = this.tasks = null;
-    this.hasTasks = false;
+    this.roster = [];
+    this.members = this.tasks = this.run = null;
+    for (const group of this.standalone.values()) group.remove();
+    this.standalone.clear();
+    this.calls = [];
   }
   dispose() { this.off(); this.reset(); }
 }

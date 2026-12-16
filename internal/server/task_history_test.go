@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 )
 
@@ -90,5 +91,73 @@ func TestWorkspaceTaskHistory(t *testing.T) {
 	page = get("&family=group")
 	if page.Total != 2 || page.Unreadable != 2 || len(page.Rows) != 2 || page.Rows[0].ID != "new" || page.Rows[0].Rounds != 2 {
 		t.Fatalf("family with a damaged question: %+v", page)
+	}
+	protocolTaskFixture(t, providers.TaskMeta{ID: "dependent", Workdir: root, ProtocolVersion: providers.TaskProtocolVersion,
+		Status: providers.TaskQueued, Created: now, BlockedReason: "failed prerequisite"}, "")
+	if page := get("&state=attention"); page.Total != 1 || page.Rows[0].ID != "dependent" || page.Rows[0].Summary != "failed prerequisite" {
+		t.Fatalf("blocked dependency missing from attention: %+v", page)
+	}
+}
+
+func TestTaskListAndHistoryAutoRounds(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := taskMetadataEnv(t)
+	root := sessionRoot(t, e, "auto")
+	path := "/api/tasks?ws=" + e.workspace(root)
+	at := time.Now().UTC()
+	// The runner exited after publishing its successor but before updating
+	// the legacy first round. A timestamp tie is broken by execution ID.
+	first := providers.TaskMeta{ID: "first", Workdir: root, NativeHome: root, SessionID: "session", Autonomy: providers.AutonomyReadonly,
+		ProtocolVersion: 1, Created: at, Status: providers.TaskDone, Finished: &at, AutoContinue: 1, AutoPending: true}
+	next := providers.TaskMeta{ID: "next", TaskID: first.ID, Prev: first.ID, Resume: true, AutoReason: "unreported",
+		Workdir: root, NativeHome: root, SessionID: first.SessionID, Model: "selected", Autonomy: first.Autonomy,
+		ProtocolVersion: 1, Created: at, Status: providers.TaskQueued}
+	protocolTaskFixture(t, first, "")
+	protocolTaskFixture(t, next, "")
+	var list struct {
+		Tasks []struct {
+			ID, TaskID  string
+			Model       *string
+			AutoPending bool
+		}
+	}
+	e.api(http.MethodGet, path, nil, &list)
+	if len(list.Tasks) != 2 || list.Tasks[0].ID != next.ID || list.Tasks[0].TaskID != first.ID ||
+		list.Tasks[0].Model == nil || *list.Tasks[0].Model != next.Model || list.Tasks[1].TaskID != first.ID ||
+		list.Tasks[1].Model != nil || !list.Tasks[1].AutoPending {
+		t.Errorf("queued successor and legacy family: %+v", list.Tasks)
+	}
+	history := func(query string) taskHistoryPage {
+		var page taskHistoryPage
+		e.api(http.MethodGet, path+"&history=1"+query, nil, &page)
+		return page
+	}
+	if p := history("&family=first"); len(p.Rows) != 2 || p.Rows[0].ID != next.ID || p.Rows[0].Round != 2 || !p.Rows[1].AutoPending {
+		t.Fatalf("queued rounds: %+v", p)
+	}
+	paired := map[string]providers.TaskMeta{next.ID: next}
+	next.Status, next.Finished = providers.TaskDone, &at
+	next.Coordination = &providers.TaskCoordination{NativeComplete: true}
+	next.Report = &providers.TaskReport{Status: "done", Verified: []providers.VerifiedStep{{Cmd: "fixture", OK: true}}}
+	protocolTaskFixture(t, next, "")
+	snap := model.Snapshot{Agents: []model.Agent{{ID: providers.TaskMemberID(first.ID)}}}
+	for _, index := range []string{"", next.ID} {
+		first.AutoNext = index
+		paired[first.ID] = first
+		if c := taskCardsWithMetadata(snap, paired)[first.ID]; c == nil || !c.AutoPending || c.Latest != next.ID {
+			t.Errorf("queued snapshot mixed with later successor: %+v", c)
+		}
+	}
+	if p := history("&family=first&state=active"); p.Total != 0 {
+		t.Errorf("completed successor still active: %+v", p)
+	}
+	if p := history("&state=done"); len(p.Rows) != 1 || p.Rows[0].ID != next.ID || p.Rows[0].Rounds != 2 {
+		t.Errorf("completed family: %+v", p)
+	}
+	rows, err := providers.TaskBoard(providers.BoardFilter{IDs: []string{first.ID}}, false)
+	if err != nil || len(rows) != 1 || rows[0].Latest != next.ID || rows[0].Rounds != 2 || rows[0].Outcome != providers.OutcomeReportedDone {
+		t.Errorf("review board disagrees with history: %+v, %v", rows, err)
 	}
 }

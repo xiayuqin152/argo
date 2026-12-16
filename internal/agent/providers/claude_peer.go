@@ -313,10 +313,10 @@ func claudeEnvelopeText(v any) string {
 	var parts []string
 	for _, raw := range arr(v) {
 		b := obj(raw)
-		if str(b["type"]) == "text" {
-			if t := str(b["text"]); t != "" {
-				parts = append(parts, t)
-			}
+		// Explicit empty lines separate the preface and body, and paragraphs
+		// in the body. Missing and null fields contribute no line.
+		if text, ok := b["text"].(string); ok && str(b["type"]) == "text" {
+			parts = append(parts, text)
 		}
 	}
 	return strings.Join(parts, "\n")
@@ -374,8 +374,9 @@ func personaRelayHead(head string) bool {
 func personaPeerBody(raw string) personaDelivery {
 	words := strings.TrimLeft(raw, " \t\r\n")
 	head, rest, _ := strings.Cut(words, "\n\n")
-	// A CRLF header can precede LF paragraphs. Preserve the body's line endings.
-	const crlfBreak = "\r\n\r\n"
+	// Each line can end in LF or CRLF. TrimSpace removes a trailing CR
+	// from the header without normalizing any newlines in the body.
+	const crlfBreak = "\n\r\n"
 	if i := strings.Index(head, crlfBreak); i >= 0 {
 		head, rest = words[:i], words[i+len(crlfBreak):]
 	}

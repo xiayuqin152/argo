@@ -328,6 +328,74 @@ func TestAgentNotificationMemberQuestions(t *testing.T) {
 	}
 }
 
+func TestDetachedTaskQuestionDoesNotOccupyLeadDialogs(t *testing.T) {
+	s, m, term := openingQueueFixture(t)
+	s.setLoadEvery(0)
+	lead := codexAgent{e: &env{t: t}, transcript: m.Transcript}
+	lead.working()
+	// The task asks the same question with the same call ID in a separate CLI.
+	parent := ""
+	protocolTaskFixture(t, providers.TaskMeta{
+		ID: "child", Run: m.ID, Name: m.Title, ParentTaskID: &parent,
+		CLI: "claude", Engine: "claude", ProtocolVersion: providers.TaskProtocolVersion,
+		Status: providers.TaskRunning, RunnerPID: os.Getpid(), Created: m.Created, Started: &m.Created,
+	}, `{"type":"assistant","timestamp":"`+m.Created.Format(time.RFC3339Nano)+`","message":{"content":[{"type":"tool_use","id":"ask-1","name":"AskUserQuestion","input":{"questions":[{"question":"要继续吗？"}]}}]}}`+"\n")
+	view := func() teamView {
+		t.Helper()
+		v, err := s.agents.team(m.ID, "")
+		if err != nil || len(v.Members) != 1 || !v.Members[0].Ask {
+			t.Fatalf("missing task question on member: %+v, %v", v.Members, err)
+		}
+		return v
+	}
+	if v := view(); v.State != state.Working || summarize(v).Ask != nil {
+		t.Errorf("task question on working lead: %s, %+v", v.State, v.Asks)
+	}
+
+	lead.ask()
+	v := view()
+	notice := newAgentEvent(m.ID, m.WorkspaceID, v).notice
+	if v.State != state.Waiting || len(v.Asks) != 1 || len(v.WaitingIDs) != 1 || v.Asks[0].QuestionID != v.WaitingIDs[0] {
+		t.Fatalf("expected only the lead's question: asks=%+v unread=%v", v.Asks, v.WaitingIDs)
+	}
+	if notice == nil || len(notice.Questions) != 1 || !notice.Questions[0].Async || notice.Questions[0].ID != v.WaitingIDs[0] {
+		t.Errorf("async notification disagrees with the waiting question: %+v", notice)
+	}
+	if target, err := s.queue.targetOf(m.ID, map[string]ptyd.Info{m.ID: term}); err != nil || !target.asyncAskOnly {
+		t.Errorf("task dialog blocked async chat: %v", err)
+	}
+
+	lead.done()
+	if ended := view(); ended.State != state.Waiting || len(ended.Asks) != 1 || ended.Asks[0].Async || ended.Asks[0].QuestionID != v.Asks[0].QuestionID {
+		t.Fatalf("unanswered lead question after the turn: %+v", ended.Asks)
+	}
+	lead.record("event_msg", map[string]any{"type": "task_started", "turn_id": "t2"})
+	lead.askSync()
+	v = view()
+	if v.State != state.Waiting || len(v.Asks) != 1 || v.Asks[0].Agent != "" || v.Asks[0].Async || v.Asks[0].TerminalOnly != "" {
+		t.Fatalf("expected one answerable lead dialog: %+v", v.Asks)
+	}
+	if err := s.writeUnlessWaiting(t.Context(), m.ID, term.ID, time.Time{}, errAgentWaiting, func() error { return nil }); err != errAgentWaiting {
+		t.Errorf("blocking lead question let ordinary input through: %v", err)
+	}
+
+	// A client could still hold a task question ID from a previous view.
+	if err := s.agents.withFreshHookLock(t.Context(), m.ID, func(e *agentRun) error {
+		child := e.snap.Agents[1]
+		if e.matchQuestion(child.ID, questionIdentity(m, child)) != nil || e.matchQuestion("", v.Asks[0].QuestionID) == nil {
+			t.Error("only the lead's question should match a reply")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lead.record("response_item", map[string]any{"type": "function_call_output", "call_id": "ask-sync-1", "output": "ok"})
+	lead.done()
+	if v := view(); v.State != state.Done || len(v.Asks) != 0 || len(v.WaitingIDs) != 0 {
+		t.Errorf("finished lead retained a question: %s, %+v", v.State, v.Asks)
+	}
+}
+
 func TestAgentNotificationNonLeadingQuestionChange(t *testing.T) {
 	v := teamView{Revision: "same", View: state.View{State: state.Waiting},
 		Asks: []askView{{QuestionID: "lead"}, {QuestionID: "private-id", Text: "private-text"}}}

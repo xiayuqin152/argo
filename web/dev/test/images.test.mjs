@@ -95,6 +95,15 @@ test('imagePathTokens strips leading @ on mentions without dropping internal @ o
   assert.deepEqual(referencedFiles('请看 @/abs/path.png 和 @"/dir/a b.jpg"', '/repo'), ['/dir/a b.jpg', '/abs/path.png']);
 });
 
+test('chat attachment lines compact only exact Argo references outside code fences', () => {
+  const keep = ['查看附件', '请查看 文件引用：@/tmp/notes.txt', '文件引用：@relative',
+    '文件引用：@/tmp/a.txt 正文', '文件引用："/tmp/line\\nbreak"', '~~~', '文件引用：@/tmp/example', '~~~'].join('\n');
+  const files = ['/tmp/notes.txt', '/资料/有 空格.pdf', '/tmp/引号"文件.csv'];
+  const text = [keep, '文件引用：@/tmp/notes.txt', '文件引用：@"/资料/有 空格.pdf"', '文件引用："/tmp/引号\\"文件.csv"'].join('\n');
+  assert.deepEqual(extractChatImagePaths(text), { displayText: keep, files, paths: [] });
+  assert.deepEqual(extractChatImagePaths('文件引用："/tmp/only"'), { displayText: '', files: ['/tmp/only'], paths: [] });
+});
+
 test('extractChatImagePaths parses Argo attachment lines, Persona attached_images, and local/Markdown paths while stripping only extracted boilerplate', () => {
   const argoText = [
     '帮我看看这两张截图',

@@ -299,7 +299,7 @@ var argoCustomSchema = []struct{ command, positionals, flags string }{
 	{"task du", "", "run json:b"},
 	{"task status", "[id]", "family name run team json:b summary:b"},
 	{"task wait", "[id…]", "family name run team timeout json:b summary:b process-only:b any:b active:b"},
-	{"task stop", "[id]", "family name run team active:b"},
+	{"task stop", "[id]", "run active:b"},
 	{"task read", "[id]", "family name run team n:n f:b report:b"},
 	{"agent wake", "[消息|list|cancel id]", "in at json:b"},
 	{"agent queue list", "", "run json:b"},

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -1006,7 +1007,7 @@ func checkViewAt(command string, t TaskMeta, recheck bool) RaceCheckView {
 	case c == nil:
 		return RaceCheckView{State: "skipped", Command: command, Error: "worker 没有 reported_done，没有运行检查"}
 	}
-	v := RaceCheckView{State: c.State, Command: c.Command, ExitCode: c.ExitCode, DurationMs: c.DurationMs, Tail: c.Tail, Log: c.Log, Error: c.Error}
+	v := RaceCheckView{State: c.State, Command: c.Command, ExitCode: c.ExitCode, DurationMs: c.DurationMs, Tail: slices.Clone(c.Tail), Log: c.Log, Error: c.Error}
 	for i, l := range v.Tail {
 		v.Tail[i] = model.Clean(l)
 	}
@@ -1038,7 +1039,7 @@ func checkViewAt(command string, t TaskMeta, recheck bool) RaceCheckView {
 // changed decides whether the new record is worth rendering; an unreadable
 // record keeps the interruption report.
 func recheckAfterRunnerExit(t TaskMeta, changed func(TaskMeta) bool) (TaskMeta, bool) {
-	cur, err := RefreshTask(t.ID)
+	cur, err := ReadTaskReadOnly(t.ID)
 	if err != nil || !changed(cur) {
 		return TaskMeta{}, false
 	}

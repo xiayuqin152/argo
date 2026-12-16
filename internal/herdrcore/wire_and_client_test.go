@@ -246,6 +246,7 @@ func TestFramedInitialHelloDuringStop(t *testing.T) {
 	for _, autoStart := range []bool{false, true} {
 		var dials atomic.Int32
 		fc, err := NewFramedClient(ClientOptions{
+			Socket:    t.TempDir() + "/hello.sock",
 			AutoStart: autoStart,
 			DialFunc: func(context.Context, string) (net.Conn, error) {
 				client, server := net.Pipe()
@@ -356,6 +357,8 @@ func TestBuildServerStartEnvSanitization(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "/bad/claude")
 	t.Setenv("CODEX_HOME", "/bad/codex")
 	t.Setenv("HC_TERMINAL_ID", "t99")
+	t.Setenv("ARGO_PORT_RANGE", "30000-30009")
+	t.Setenv("ARGO_ROOT_PATH", "/other")
 
 	sock := filepath.Join(t.TempDir(), "owned.sock")
 	ownedEnv, err := buildServerStartEnv(sock, true)
@@ -392,6 +395,9 @@ func TestBuildServerStartEnvSanitization(t *testing.T) {
 		t.Fatalf("buildServerStartEnv(owned=false): %v", err)
 	}
 	for _, kv := range sharedEnv {
+		if strings.HasPrefix(kv, "ARGO_PORT_RANGE=") || strings.HasPrefix(kv, "ARGO_ROOT_PATH=") {
+			t.Errorf("shared core inherited launch worktree: %s", kv)
+		}
 		if strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") {
 			t.Fatalf("Argo LocalRuntime XDG_RUNTIME_DIR leaked into shared herdr-core env: %s", kv)
 		}
@@ -1399,8 +1405,140 @@ func (discardConn) Write(p []byte) (int, error)      { return len(p), nil }
 func (discardConn) Close() error                     { return nil }
 func (discardConn) SetWriteDeadline(time.Time) error { return nil }
 
+type recordingFrameConn struct {
+	discardConn
+	wire     bytes.Buffer
+	onWrite  func()
+	detached chan struct{}
+}
+
+func (c *recordingFrameConn) Write(p []byte) (int, error) {
+	if fn := c.onWrite; fn != nil {
+		c.onWrite = nil
+		fn()
+	}
+	n, err := c.wire.Write(p)
+	if c.detached != nil && len(p) == FrameHeaderSize && p[4] == FrameClose {
+		close(c.detached)
+	}
+	return n, err
+}
+
+func TestFramedSharedObserver(t *testing.T) {
+	conn := &recordingFrameConn{}
+	fc := &framedConn{
+		conn: conn, seq: &atomic.Int64{}, done: make(chan struct{}), writeSlot: make(chan struct{}, 1),
+		pending: map[string]*pendingRPC{}, stashed: map[uint32][]rawFrame{}, channels: map[uint32]channelSink{},
+	}
+	client := &FramedClient{active: fc}
+	defer client.Close()
+	active := &Attachment{conn: fc, Result: AttachResult{Channel: 7}}
+	fc.channels[7] = active
+	open := func(ch uint32, early ...rawFrame) (*Attachment, error) {
+		conn.wire.Reset()
+		// Deliver the paint and reply before the request write returns.
+		conn.onWrite = func() {
+			for _, f := range early {
+				fc.dispatch(f)
+			}
+			reply, _ := json.Marshal(map[string]any{"id": fc.seq.Load(), "result": AttachResult{Channel: ch, ResizeNotifications: true}})
+			fc.dispatch(rawFrame{kind: FrameData, payload: reply})
+		}
+		return client.Attach(t.Context(), AttachParams{Terminal: "t1", Cols: 1, Rows: 1, Observe: true, ResizeNotifications: true})
+	}
+	for _, ch := range []uint32{0, 7} {
+		if _, err := open(ch); err == nil {
+			t.Errorf("accepted reserved or occupied channel %d", ch)
+		}
+	}
+	// A maximum-size DATA must fit. A larger burst must fail the open
+	// because the reader cannot return credit for missing bytes.
+	full := rawFrame{channel: 8, kind: FrameData, payload: make([]byte, MaxFrameSize)}
+	large, err := open(8, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, ok := large.TryNextDataEventWithManualCredit()
+	if !ok || len(ev.Data) != MaxFrameSize {
+		t.Fatalf("early DATA length = %d, want %d", len(ev.Data), MaxFrameSize)
+	}
+	ev.Release()
+	if err := large.Close(); err != nil {
+		t.Fatal(err)
+	}
+	conn.detached = make(chan struct{})
+	if _, err := open(8, full, rawFrame{channel: 8, kind: FrameData, payload: []byte("x")}); err == nil || fc.stashedBytes != 0 {
+		t.Fatalf("overflow: err=%v, retained=%d", err, fc.stashedBytes)
+	}
+	select {
+	case <-conn.detached:
+		conn.detached = nil
+	case <-time.After(time.Second):
+		t.Fatal("overflow did not detach")
+	}
+	if !bytes.HasSuffix(conn.wire.Bytes(), encodeTestFrame(8, FrameClose, nil)) {
+		t.Fatalf("overflow closed the wrong channel: %x", conn.wire.Bytes())
+	}
+	paint := []byte("\x1b]2;东标题\x07\x1b[31m共享\x1b[0m")
+	a, err := open(8, rawFrame{channel: 8, kind: FrameResize, payload: []byte{143, 0, 40, 0}},
+		rawFrame{channel: 8, kind: FrameData, payload: paint[:6]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, req, err := readTestFrame(&conn.wire)
+	if err != nil || !bytes.Contains(req, []byte(`"history":0`)) || !bytes.Contains(req, []byte(`"observe":true`)) ||
+		!bytes.Contains(req, []byte(`"resize_notifications":true`)) {
+		t.Fatalf("observer request %s: %v", req, err)
+	}
+	fc.dispatch(rawFrame{channel: 8, kind: FrameData, payload: paint[6:]})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if ev, err := a.Next(ctx); err != nil || ev.Kind != FrameResize || ev.Cols != 143 || ev.Rows != 40 {
+		t.Fatalf("observer resize: %+v, %v", ev, err)
+	}
+	for _, want := range [][]byte{paint[:6], paint[6:]} {
+		ev, err := a.Next(ctx)
+		if err != nil || ev.Kind != FrameData || !bytes.Equal(ev.Data, want) {
+			t.Fatalf("split title and paint: %q, %v", ev.Data, err)
+		}
+		ev.Release()
+	}
+	for _, err := range []error{a.WriteInput(paint, true), a.WriteInput(paint, false), a.Focus(true), a.Resize(45, 20), a.Facts(Display{})} {
+		if !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("observer write: %v", err)
+		}
+	}
+	fc.dispatch(rawFrame{channel: 8, kind: FrameData, payload: []byte("tail")})
+	if err := a.Detach(); err != nil {
+		t.Fatal(err)
+	}
+	var first [1]byte
+	if _, err := io.ReadFull(a, first[:]); err != nil || first[0] != 't' {
+		t.Fatalf("first detached byte: %q, %v", first, err)
+	}
+	if rest, err := io.ReadAll(a); err != nil || string(rest) != "ail" {
+		t.Fatalf("lost detached frame suffix: %q, %v", rest, err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := active.Resize(45, 20); err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Join([][]byte{
+		encodeTestFrame(8, FrameCredit, []byte{6, 0, 0, 0}),
+		encodeTestFrame(8, FrameCredit, []byte{byte(len(paint) - 6), 0, 0, 0}),
+		encodeTestFrame(8, FrameClose, nil),
+		encodeTestFrame(7, FrameResize, []byte{45, 0, 20, 0}),
+	}, nil)
+	if !bytes.Equal(conn.wire.Bytes(), want) {
+		t.Fatalf("viewer frames = %x, want %x", conn.wire.Bytes(), want)
+	}
+}
+
 func TestAttachmentCannotWriteToReusedChannel(t *testing.T) {
-	fc := &framedConn{conn: discardConn{}, done: make(chan struct{}), writeSlot: make(chan struct{}, 1)}
+	conn := &recordingFrameConn{}
+	fc := &framedConn{conn: conn, done: make(chan struct{}), writeSlot: make(chan struct{}, 1)}
 	old := &Attachment{conn: fc, Result: AttachResult{Channel: 7}}
 	next := &Attachment{conn: fc, Result: AttachResult{Channel: 7}}
 	fc.channels = map[uint32]channelSink{7: next}
@@ -1408,6 +1546,21 @@ func TestAttachmentCannotWriteToReusedChannel(t *testing.T) {
 		if !errors.Is(err, ErrDisconnected) {
 			t.Fatalf("stale attachment write: %v", err)
 		}
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sub := &Subscription{conn: fc, chID: 7, events: []Event{{Type: "pending"}}, pendingCredit: 3}
+	sub.flushCredit(3)
+	if err := sub.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if sub.events != nil || sub.pendingCredit != 0 {
+		t.Fatal("closed subscription retained unread events or credit")
+	}
+	fc.reapOpenedChannel(rpcEnvelope{Result: json.RawMessage(`{"channel":7}`)})
+	if conn.wire.Len() != 0 {
+		t.Fatalf("stale frames sent to replacement: %x", conn.wire.Bytes())
 	}
 	if err := next.WriteInput([]byte("ok"), true); err != nil {
 		t.Fatalf("replacement channel: %v", err)

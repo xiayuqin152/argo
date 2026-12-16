@@ -28,7 +28,9 @@ export function projectDelegations(calls, card, tasks, run) {
   for (const m of nativeMembers(card)) {
     const call = last.get('native:' + m.id);
     if (!call) continue;
-    live.set(call, { id: m.id, model: m.model || m.cli, started: m.started, tone: nativeTone(m), reply: m.activity });
+    const tone = nativeTone(m);
+    live.set(call, { id: m.id, model: modelLabel(m), started: m.started, tone, reply: m.activity,
+      preview: tone === 'active' && m.activity || '' });
   }
   if (run && calls.some(c => c.delegate.task)) {
     const heads = taskHeads(tasks.filter(t => t.run === run), memberTasks(card));
@@ -37,23 +39,24 @@ export function projectDelegations(calls, card, tasks, run) {
       if (!call?.delegate.task) continue;
       const tone = taskTone(task);
       live.set(call, { id: 'task:' + task.id, task: task.id, title: task.name, model: task.model || task.cli, started: task.started || task.created,
-        tone, reply: task.summary || task.errorSummary || task.queueMessage });
+        tone, preview: tone === 'active' && task.progress || '',
+        reply: task.progress || task.summary || task.errorSummary || task.queueMessage });
     }
   }
   return calls.map(tool => {
     const d = tool.delegate, match = live.get(tool);
     const tone = match?.tone || d.tone;
     return { ...d, tool, tone, state: titles[tone], id: match?.id || '', task: match?.task,
-      started: match?.started, title: match?.title || d.title, model: match?.model || d.model, reply: d.reply || match?.reply || '' };
+      started: match?.started, title: match?.title || d.title, model: match?.model || d.model, preview: match?.preview,
+      reply: tone === 'waiting' || tone === 'blocked' ? '' : d.reply || match?.reply || '' };
   });
 }
 
 function taskTone(task, member) {
-  if (task.outcome === 'cancelled') return 'stopped';
+  if (task.state === 'cancelled' || task.outcome === 'cancelled') return 'stopped';
   if (task.state === 'failed' || task.outcome === 'failed') return 'error';
-  const asking = task.ask ?? taskAsk(member?.task);
-  if (task.outcome === 'blocked' && stateEnded(task.state) && !task.autoPending && !task.autoNext) return asking ? 'waiting' : 'blocked';
-  if (asking && !stateEnded(task.state)) return 'waiting';
+  if (task.outcome === 'blocked' && stateEnded(task.state) && !task.autoPending && !task.autoNext) return 'blocked';
+  if (!stateEnded(task.state) && (task.ask ?? taskAsk(member?.task))) return 'waiting';
   if (task.state === 'starting') return 'starting';
   return rowTone(task);
 }
@@ -61,16 +64,18 @@ function taskTone(task, member) {
 export const isOngoing = row => !!row.id && ['active', 'waiting', 'queued', 'starting'].includes(row.tone);
 
 export function delegationProgress(rows) {
-  let active = 0, done = 0, failed = 0, since = '';
+  let active = 0, done = 0, failed = 0, blocked = 0, stopped = 0, since = '';
   for (const row of rows) {
     if (row.tone === 'done') done++;
     else if (row.tone === 'error') failed++;
+    else if (row.tone === 'blocked') blocked++;
+    else if (row.tone === 'stopped') stopped++;
     else if (isOngoing(row)) {
       active++;
       if (Date.parse(row.started) > 0 && (!since || Date.parse(row.started) < Date.parse(since))) since = row.started;
     }
   }
-  return { active, since, done, failed, total: rows.length };
+  return { active, since, done, failed, blocked, stopped, total: rows.length };
 }
 
 // A CLI name can stand in when no model is known. Keep observed usage
@@ -82,20 +87,24 @@ function modelLabel(member, task) {
 
 export function sessionDelegates(card, tasks) {
   if (!card) return [];
-  const rows = nativeMembers(card).map(m => ({
-    id: 'native:' + m.id, title: m.name || '子代理', model: modelLabel(m),
-    tone: nativeTone(m), started: m.started, ended: m.ended,
-    workflow: m.workflow, phase: m.phase,
-  }));
+  const rows = nativeMembers(card).map(m => {
+    const tone = nativeTone(m);
+    return {
+      id: 'native:' + m.id, title: m.name || '子代理', model: modelLabel(m),
+      tone, started: m.started, ended: m.ended, preview: tone === 'active' && m.activity || '',
+      workflow: m.workflow, phase: m.phase,
+    };
+  });
   if (card.run) {
     const byId = new Map((card.members || []).filter(m => m.task).map(m => [m.task.id, m]));
     const heads = taskHeads(tasks.filter(task => task.run === card.run), memberTasks(card));
     for (const task of heads.values()) {
       const member = byId.get(task.id);
+      const tone = taskTone(task, member);
       rows.push({
         id: 'task:' + task.id, title: task.name || member?.name || 'Argo Task',
         model: modelLabel(member, task),
-        tone: taskTone(task, member),
+        tone, preview: tone === 'active' && task.progress || '', created: task.created,
         started: task.started || member?.started || task.created, ended: task.finished || member?.ended,
         workflow: member?.workflow || task.workflow, phase: member?.phase || task.phase,
       });
@@ -104,6 +113,36 @@ export function sessionDelegates(card, tasks) {
   for (const row of rows) row.state = titles[row.tone];
   return rows.sort((a, b) => Number(isOngoing(b)) - Number(isOngoing(a))
     || (Date.parse(b.started) || 0) - (Date.parse(a.started) || 0));
+}
+
+// The task list also contains dispatches made in scripts, without a
+// recognizable tool call. Match by execution ID first. For the remaining
+// rows, use successive user messages as the boundaries of visible turns.
+// A live task outside that window belongs to the session, not the last turn.
+export function delegateBatches(rows, linked, groups) {
+  const batches = new Map();
+  if (!rows.length) return batches;
+  const turns = [];
+  for (const group of groups) {
+    if (group.kind === 'user') {
+      // An undated prompt ends the previous reliable range. Do not reach
+      // across it to attach queued work to an earlier conversation.
+      const start = Date.parse(group.at);
+      if (turns.length) turns.at(-1).end = start;
+      turns.push({ start, end: Infinity, id: '' });
+    }
+    if (group.kind === 'assistant' && turns.length) turns.at(-1).id ||= group.id;
+  }
+  for (const row of rows) {
+    if (linked.has(row.id)) continue;
+    const at = Date.parse(row.created || row.started);
+    const turn = at > 0 && turns.findLast(t => t.start > 0 && t.start <= at && at < t.end);
+    const key = turn?.id || '';
+    if (!key && !isOngoing(row)) continue;
+    if (!batches.has(key)) batches.set(key, []);
+    batches.get(key).push(row);
+  }
+  return batches;
 }
 
 export function delegateCoverage(coverage) {

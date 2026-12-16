@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -242,6 +244,16 @@ type RunParams struct {
 	Timeout       *float64          `json:"timeout,omitempty"`
 }
 
+// Initialize Argo's unread flag at creation, before a peer can see the
+// terminal. Placement cannot safely initialize it later without a label CAS.
+func (p RunParams) withInitialSeen() RunParams {
+	if _, set := p.Labels[LabelHerdrSeen]; !set && p.Labels["argo.owned"] == "1" {
+		p.Labels = maps.Clone(p.Labels)
+		p.Labels[LabelHerdrSeen] = "0"
+	}
+	return p
+}
+
 // ListParams are the parameters to terminal.list.
 type ListParams struct {
 	All    bool              `json:"all,omitempty"`
@@ -295,8 +307,8 @@ type AttachParams struct {
 	Terminal            string   `json:"terminal"`
 	Cols                uint16   `json:"cols"`
 	Rows                uint16   `json:"rows"`
-	History             uint     `json:"history,omitempty"`
-	Observe             bool     `json:"observe,omitempty"`
+	History             uint     `json:"history"`           // zero requests no scrollback
+	Observe             bool     `json:"observe,omitempty"` // read-only viewer, sends only CREDIT and CLOSE
 	ResizeNotifications bool     `json:"resize_notifications,omitempty"`
 	Resumed             bool     `json:"resumed,omitempty"`
 	Display             *Display `json:"display,omitempty"`
@@ -828,7 +840,7 @@ func shouldStripForServerStart(key, val string, owned bool) bool {
 		upper == "LOOM_TERMINAL_ID" || upper == "LOOM_CONTEXT" || upper == "LOOM_USER_ZDOTDIR" {
 		return true
 	}
-	if hostenv.Inherited(key, val) {
+	if hostenv.Inherited(key, val) || slices.Contains(hostenv.WorktreeKeys(), key) {
 		return true
 	}
 	if upper == "HC_TERMINAL_ID" || upper == "HC_TERMINAL_SOCKET" || upper == "HC_SCOPE" || upper == "ARGO_HC_SOCKET" {
@@ -1147,7 +1159,7 @@ func (c *Client) TerminalRun(ctx context.Context, params RunParams) (*Terminal, 
 		timeout = time.Duration(*params.Timeout*float64(time.Second)) + 10*time.Second
 	}
 	var out Terminal
-	if err := c.Call(ctx, timeout, "terminal.run", params, &out); err != nil {
+	if err := c.Call(ctx, timeout, "terminal.run", params.withInitialSeen(), &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

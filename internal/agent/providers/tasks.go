@@ -250,7 +250,7 @@ func (t TaskMeta) Busy(now time.Time) bool {
 	case TaskQueued:
 		return t.Outcome != OutcomeBlocked
 	case TaskStarting:
-		return now.Sub(t.Created) < StartTimeout || t.RunnerPID > 0 && taskRunnerAlive(t)
+		return now.Sub(taskStartupTime(t)) < StartTimeout || t.RunnerPID > 0 && taskRunnerAlive(t)
 	case TaskRunning:
 		return t.RunnerPID > 0 && taskRunnerAlive(t)
 	}
@@ -353,7 +353,7 @@ func ReadTaskLimited(id string, limit int64) (TaskMeta, int64, error) {
 	if limit <= 0 {
 		return TaskMeta{}, 0, fmt.Errorf("invalid task read limit")
 	}
-	return readTask(id, false, limit)
+	return readTask(id, true, limit)
 }
 
 // All three reads share version decoding and outcome projection. Inbox uses
@@ -373,10 +373,10 @@ func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.
 	var doc statefile.Doc
 	var n int64
 	var err error
-	if readOnly {
+	if limit > 0 {
+		doc, n, err = taskKind.LoadReadOnlyLimit(path, limit)
+	} else if readOnly {
 		doc, err = taskKind.LoadReadOnly(path)
-	} else if limit > 0 {
-		doc, n, err = taskKind.LoadLimit(path, limit)
 	} else {
 		doc, err = taskKind.Load(path)
 	}
@@ -911,7 +911,10 @@ func listTaskRecords(readOnly bool) ([]TaskMeta, []taskReadProblem, error) {
 }
 
 func sortTasksNewest(tasks []TaskMeta) {
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
+	sort.Slice(tasks, func(i, j int) bool {
+		a, b := &tasks[i], &tasks[j]
+		return CompareTaskRounds(a.Created, a.ID, b.Created, b.ID) > 0
+	})
 }
 
 type taskScanMode uint8
@@ -2417,9 +2420,13 @@ func readTaskTail(path string, max int64) []byte {
 	return b[:n]
 }
 
-// A stop before the next launch also retires the previous attempt's
-// backoff message and deadline.
+// A stop before launch retires any queue or retry diagnostics.
 func (t *TaskMeta) cancelBeforeLaunch() {
+	t.StopRequested = true
+	if t.Status == TaskQueued {
+		t.PID, t.RunnerPID = 0, 0
+		t.QueueReason, t.QueueMessage, t.BlockedReason = "", "", ""
+	}
 	finished := time.Now().UTC()
 	t.Status, t.Finished, t.RetryAt = TaskCancelled, &finished, nil
 	t.setError("", "", "")
@@ -2493,6 +2500,12 @@ func StopTask(id string) error {
 
 func stopTaskLocked(id string) error {
 	t, err := updateTask(id, func(t *TaskMeta) bool {
+		// The queue lock excludes dispatch. A queued task can release its
+		// checkout now, without waiting for another drain.
+		if t.Status == TaskQueued {
+			t.cancelBeforeLaunch()
+			return true
+		}
 		if t.Ended() {
 			// Stopping an ended execution stops its automatic continuation
 			// (UT-02): the pending one is never started, a started one stops.
@@ -2515,7 +2528,7 @@ func stopTaskLocked(id string) error {
 		t.StopRequested = true
 		return true
 	})
-	if err != nil || !t.Ended() {
+	if err != nil || !t.Ended() || t.Status == TaskCancelled {
 		return err
 	}
 	next, err := automaticSuccessor(t)
@@ -2786,10 +2799,21 @@ func reconcileTaskContext(ctx context.Context, t TaskMeta, missingSince *time.Ti
 		*missingSince = time.Time{}
 		return t, nil
 	}
-	if t.Status == TaskStarting && t.RetryAt == nil && time.Since(taskStartupTime(t)) > StartTimeout {
+	// A stop remains a request while a runner can still claim startup.
+	// Recheck ownership under the same lock used to publish the runner.
+	settleStartup := func(t *TaskMeta) bool {
+		return t.Status == TaskStarting && t.RetryAt == nil &&
+			(time.Since(taskStartupTime(*t)) > StartTimeout ||
+				t.StopRequested && t.RunnerPID == 0 && t.ProcessOwnerPID == 0 && t.PID == 0)
+	}
+	if settleStartup(&t) {
 		return updateTaskContext(ctx, t.ID, func(t *TaskMeta) bool {
-			if t.Status != TaskStarting || t.RetryAt != nil || time.Since(taskStartupTime(*t)) <= StartTimeout {
+			if !settleStartup(t) {
 				return false
+			}
+			if t.StopRequested {
+				t.cancelBeforeLaunch()
+				return true
 			}
 			finished := time.Now().UTC()
 			t.Status, t.Finished = TaskCrashed, &finished
@@ -2797,8 +2821,8 @@ func reconcileTaskContext(ctx context.Context, t TaskMeta, missingSince *time.Ti
 			return true
 		})
 	}
-	// A creator writes starting before it publishes the runner. Only the
-	// startup deadline above can conclude that it never launched.
+	// A creator writes starting before it publishes the runner. Without
+	// a stop, allow the whole startup window.
 	if t.Status == TaskStarting && t.RunnerPID <= 0 && t.RetryAt == nil {
 		*missingSince = time.Time{}
 		return t, nil
@@ -2871,7 +2895,7 @@ func RereadSettledCheck(t TaskMeta) (TaskMeta, error) {
 	if t.CheckSpec == nil && t.Race == nil || !t.Ended() || t.Outcome != OutcomeReportedDone || t.Check != nil && t.Check.State != checkRunning || t.RunnerPID <= 0 || taskRunnerAlive(t) {
 		return t, nil
 	}
-	cur, err := ReadTask(t.ID)
+	cur, err := ReadTaskReadOnly(t.ID)
 	if err != nil {
 		return t, fmt.Errorf("读取任务记录失败：%w", err)
 	}

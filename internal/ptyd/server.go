@@ -83,6 +83,9 @@ func NewServer() *Server {
 	kept := env[:0]
 	for _, e := range env {
 		key, _, _ := strings.Cut(e, "=")
+		if slices.Contains(hostenv.WorktreeKeys(), key) {
+			continue
+		}
 		switch key {
 		case "TERM", "COLORTERM", "NO_COLOR", "LOOM_TERMINAL_ID", "LOOM_CONTEXT", "LOOM_USER_ZDOTDIR":
 		default:
@@ -698,10 +701,11 @@ func (s *Server) request(req Request) Response {
 		t.queueLocked(Event{Type: "title", Title: title})
 		sess := t.session()
 		t.mu.Unlock()
+		// OnRename can publish a newer peer title before it returns.
+		s.publish(Event{Type: "title", ID: t.meta.ID, Title: title})
 		if sess != nil {
 			sess.OnRename(title)
 		}
-		s.publish(Event{Type: "title", ID: t.meta.ID, Title: title})
 		return Response{OK: true}
 	case "sync-title":
 		t, err := s.lookup(req.ID)
@@ -1868,7 +1872,7 @@ func (l *writeLock) Unlock() {
 }
 
 type ctxInputSession interface {
-	WriteInputContext(ctx context.Context, t *terminal, data []byte, user bool, handoff uint64, startIntSeq uint64, check func() error) error
+	WriteInputContext(ctx context.Context, t *terminal, in queuedInput, check func() error) error
 }
 
 var (
@@ -2401,10 +2405,11 @@ func (t *terminal) detach(c *client) {
 const inputQueueLen = 256
 
 type queuedInput struct {
-	data    []byte
-	user    bool
-	handoff uint64
-	intSeq  uint64
+	data     []byte
+	user     bool
+	delivery bool
+	handoff  uint64
+	intSeq   uint64
 }
 
 // inputWatched runs an input or input-agent RPC while watching its connection,
@@ -2447,6 +2452,8 @@ func (s *Server) inputRequest(ctx context.Context, req Request) Response {
 	case "input":
 		if user {
 			inputErr = t.inputContext(ctx, req.Data)
+		} else if req.Delivery {
+			inputErr = t.writeInputContext(ctx, queuedInput{data: req.Data, delivery: true}, nil)
 		} else {
 			inputErr = t.inputAutoContext(ctx, req.Data)
 		}
@@ -2513,7 +2520,7 @@ func (t *terminal) inputLoop() {
 	for {
 		select {
 		case in := <-t.inq:
-			t.writeInputAtContext(context.Background(), in.data, in.user, in.handoff, in.intSeq, nil)
+			t.writeInputAtContext(context.Background(), in, nil)
 		case <-t.exited:
 			return
 		}
@@ -2533,7 +2540,7 @@ func (t *terminal) inputContext(ctx context.Context, data []byte) error {
 	if isInterruptInput(data) {
 		t.signalInterrupt()
 	}
-	return t.writeInputContext(ctx, data, true, nil)
+	return t.writeInputContext(ctx, queuedInput{data: data, user: true}, nil)
 }
 
 // inputAuto is terminal-generated input (DA/DSR/color replies from the real
@@ -2552,7 +2559,7 @@ func (t *terminal) inputAutoContext(ctx context.Context, data []byte) error {
 	if isInterruptInput(data) {
 		t.signalInterrupt()
 	}
-	return t.writeInputContext(ctx, data, false, nil)
+	return t.writeInputContext(ctx, queuedInput{data: data}, nil)
 }
 
 // inputAgent binds every partial write to the captured launch. PID/start
@@ -2585,34 +2592,30 @@ func (t *terminal) inputAgentContext(ctx context.Context, run, launch string, da
 			t.signalInterrupt()
 		}
 	}
-	return t.writeInputContext(ctx, data, user, check)
+	return t.writeInputContext(ctx, queuedInput{data: data, user: user, delivery: true}, check)
 }
 
 func (t *terminal) writeInput(data []byte, user bool, check func() error) error {
-	return t.writeInputContext(context.Background(), data, user, check)
+	return t.writeInputContext(context.Background(), queuedInput{data: data, user: user}, check)
 }
 
-func (t *terminal) writeInputContext(ctx context.Context, data []byte, user bool, check func() error) error {
+func (t *terminal) writeInputContext(ctx context.Context, in queuedInput, check func() error) error {
 	t.inputMu.Lock()
-	handoff := t.inputHandoff
+	in.handoff = t.inputHandoff
 	t.inputMu.Unlock()
-	startIntSeq := t.interruptSeq.Load()
-	return t.writeInputAtContext(ctx, data, user, handoff, startIntSeq, check)
+	in.intSeq = t.interruptSeq.Load()
+	return t.writeInputAtContext(ctx, in, check)
 }
 
-func (t *terminal) writeInputAt(data []byte, user bool, handoff uint64, check func() error) error {
-	return t.writeInputAtContext(context.Background(), data, user, handoff, t.interruptSeq.Load(), check)
-}
-
-func (t *terminal) writeInputAtContext(ctx context.Context, data []byte, user bool, handoff uint64, startIntSeq uint64, check func() error) error {
+func (t *terminal) writeInputAtContext(ctx context.Context, in queuedInput, check func() error) error {
 	sess := t.session()
 	if sess == nil {
 		return errTerminalExited
 	}
 	if cs, ok := sess.(ctxInputSession); ok {
-		return cs.WriteInputContext(ctx, t, data, user, handoff, startIntSeq, check)
+		return cs.WriteInputContext(ctx, t, in, check)
 	}
-	return sess.WriteInput(t, data, user, handoff, check)
+	return sess.WriteInput(t, in.data, in.user, in.handoff, check)
 }
 
 // startupInput is the daemon-side atomic staged confirmation. Its snapshot

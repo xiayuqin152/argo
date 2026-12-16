@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { projectDelegations, sessionDelegates, delegationProgress, isOngoing } from '../../js/agent-chat-delegation-model.js';
+import { projectDelegations, sessionDelegates, delegationProgress, isOngoing, delegateBatches } from '../../js/agent-chat-delegation-model.js';
 import { toolPresentation } from '../../js/agent-chat-tools-model.js';
 
 const run = 'lead';
@@ -40,6 +40,7 @@ test('only the newest follow-up reflects live status, including an internal ques
   assert.equal(before.id, '');
   assert.equal(after.id, 'a');
   assert.equal(after.state, '等待主会话');
+  assert.equal(after.reply, '');
   assert.equal(after.prompt, 'test again');
 });
 
@@ -98,7 +99,7 @@ test('the session list includes one row per task family, scoped to this run', ()
   assert.deepEqual(rows.map(r => r.id), ['native:native', 'task:next', 'task:third']);
   assert.equal(rows[0].phase, '检查');
   assert.equal(rows[2].state, '已停止');
-  assert.deepEqual(delegationProgress(rows), { active: 2, since: started, total: 3, done: 0, failed: 0 });
+  assert.deepEqual(delegationProgress(rows), { active: 2, since: started, total: 3, done: 0, failed: 0, blocked: 0, stopped: 1 });
   assert.deepEqual(sessionDelegates(null, [old]), []);
   assert.deepEqual(sessionDelegates({ members: [member] }, [old]), rows.slice(0, 1));
 });
@@ -112,5 +113,58 @@ test('active totals exclude old receipts, failed calls and incomplete timestamps
   assert.equal(manual[0].state, '等待主会话');
   assert.doesNotMatch(JSON.stringify(manual), /internal question/);
   assert.equal(manual.filter(isOngoing).length, 1);
-  assert.deepEqual(delegationProgress([...manual, { tone: 'starting' }]), { active: 1, since: '', total: 4, failed: 1, done: 1 });
+  assert.deepEqual(delegationProgress([...manual, { tone: 'starting' }]), { active: 1, since: '', total: 4, failed: 1, done: 1, blocked: 0, stopped: 0 });
+});
+
+test('batch workers use visible prompt boundaries and never duplicate a dispatch receipt', () => {
+  const groups = [
+    { kind: 'user', at: '2026-12-16T01:00:00Z' }, { kind: 'assistant', id: 'before' },
+    { kind: 'user', at: '2026-12-16T02:00:00Z' }, { kind: 'assistant', id: 'now' },
+  ];
+  const rows = sessionDelegates({ run, members: [
+    { id: 'other', name: 'before', started: '2026-12-16T01:30:00Z', status: 'active' },
+    { id: 'first', name: 'one', started: '2026-12-16T02:00:00Z', status: 'active' },
+    { id: 'orphan', name: 'unknown', status: 'active' },
+    { id: 'old', name: 'prior', status: 'complete' },
+  ] }, [
+    { run: 'another', id: 'independent', state: 'running' },
+    { run, id: 'first', name: 'two', state: 'running', created: '2026-12-16T02:00:00Z' },
+    { run, id: 'second', name: 'three', state: 'done', created: '2026-12-16T02:10:00Z' },
+  ]);
+  const batches = delegateBatches(rows, new Set(['native:first', 'task:second']), groups);
+  assert.deepEqual(batches.get('before').map(r => r.id), ['native:other']);
+  assert.deepEqual(batches.get('now').map(r => r.id), ['task:first']);
+  assert.deepEqual(batches.get('').map(r => r.id), ['native:orphan']);
+  assert.deepEqual([...delegateBatches(rows, new Set(), []).values()].flat().map(r => r.id).sort(),
+    ['native:first', 'native:orphan', 'native:other', 'task:first']);
+});
+
+test('dispatch time owns queued work and an undated prompt cannot transfer its rows to the previous turn', () => {
+  const before = '2026-12-16T02:00:00Z', after = '2026-12-16T03:00:00Z';
+  const rows = sessionDelegates({ run }, [
+    { id: 'late', run, state: 'running', created: before, started: after, progress: 'checking files' },
+    { id: 'blocked', run, state: 'done', created: before, outcome: 'blocked', ask: 'internal', progress: 'old' },
+  ]);
+  const a = [{ kind: 'user', at: before }, { kind: 'assistant', id: 'a' }];
+  const b = [{ kind: 'user', at: after }, { kind: 'assistant', id: 'b' }];
+  assert.equal(rows[0].preview, 'checking files');
+  assert.equal(rows[1].state, '受阻');
+  assert.doesNotMatch(JSON.stringify(rows), /internal|old/);
+  const batches = groups => delegateBatches(rows, new Set(), groups);
+  assert.deepEqual([...batches([...a, ...b])], [['a', rows]]);
+  const queued = sessionDelegates({ run, members: [{ name: 'pending', started: '0001-01-01T00:00:00Z',
+    task: { id: 'q', created: before, state: 'queued' } }] }, []);
+  assert.equal(queued[0].created, before);
+  assert.equal(delegationProgress(queued).since, '');
+  assert.deepEqual([...delegateBatches(queued, new Set(), [...a, ...b])], [['a', queued]]);
+  assert.deepEqual([...batches([...a, { kind: 'user' }, ...b])], [['', [rows[0]]]]);
+  assert.deepEqual(delegationProgress(rows), { active: 1, since: after, total: 2, failed: 0, done: 0, blocked: 1, stopped: 0 });
+});
+
+test('live question text cannot become the activity preview or a detail reply', () => {
+  const task = { id: exec, run, state: 'done', outcome: 'blocked', ask: 'internal question', summary: 'internal report' };
+  const card = { run, members: [{ id: 'a', status: 'active', ask: true, activity: 'internal' }] };
+  const projected = projectDelegations([spawn('a'), command('argo-cli task start --name check hello')], card, [task], run);
+  assert.deepEqual(projected.map(r => [r.tone, r.preview, r.reply]), [['waiting', '', ''], ['blocked', '', '']]);
+  assert.doesNotMatch(JSON.stringify(sessionDelegates(card, [task])), /internal/);
 });

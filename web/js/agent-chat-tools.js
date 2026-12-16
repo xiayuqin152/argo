@@ -304,7 +304,7 @@ function toolNode(it, pane, views, opts = null) {
         } }, path));
       } else {
         summary.append(h('span.chat-file-name', path));
-        summary.append(h('button.chat-file-copy', { type: 'button', title: '无法确定工具调用目录，仅复制路径', dataset: { chatFocus: `copy:${path}` }, onclick: () => copyText(path) }, '复制'));
+        summary.append(h('button.chat-file-copy', { type: 'button', title: '无法确定工具调用目录，仅复制路径', dataset: { chatFocus: `copy:${path}` }, onclick: () => copyText(path, '已复制文件路径') }, '复制'));
         summary.append(h('small.chat-file-unresolved', '目录未知'));
       }
     }

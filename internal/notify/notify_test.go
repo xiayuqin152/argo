@@ -685,7 +685,7 @@ func TestTaskDoneAndFailedTransitions(t *testing.T) {
 }
 
 // FT20-05: a task without a leader that ends its round with a question
-// sends task.question with the question; one with a leader keeps task.done.
+// sends only the blocked status to opted-in targets. A led task keeps task.done.
 func TestTaskQuestionWithoutALead(t *testing.T) {
 	f := newFake(t)
 	h := fakeHarness(t, f, nil)
@@ -700,7 +700,7 @@ func TestTaskQuestionWithoutALead(t *testing.T) {
 	h.s.opts.Tasks = func() ([]providers.TaskMeta, error) { return append([]providers.TaskMeta(nil), tasks...), nil }
 	h.s.PollTasksOnce()
 	for i := range tasks {
-		tasks[i].Status = providers.TaskDone
+		tasks[i].Status, tasks[i].Outcome = providers.TaskDone, providers.OutcomeBlocked
 	}
 	h.s.PollTasksOnce()
 	got := map[string]string{}
@@ -708,29 +708,34 @@ func TestTaskQuestionWithoutALead(t *testing.T) {
 		c := waitOne(t, f.ch)
 		got[fmt.Sprint(c.raw["event"])] = fmt.Sprint(c.raw["title"]) + " | " + fmt.Sprint(c.raw["body"])
 	}
-	if q := got[EventTaskQuestion]; !strings.Contains(q, "夜间任务") || !strings.Contains(q, "在等你回答") || !strings.Contains(q, "要不要改公共接口？") || !strings.Contains(q, "task answer solo") {
+	if q := got[EventTaskQuestion]; !strings.Contains(q, "夜间任务") || !strings.Contains(q, "受阻") || strings.Contains(q, "要不要改公共接口？") || strings.Contains(q, "task answer") {
 		t.Fatalf("task.question: %q (all %v)", q, got)
 	}
 	if d := got[EventTaskDone]; !strings.Contains(d, "Lead 的任务") {
 		t.Fatalf("a led task keeps task.done: %v", got)
 	}
+	// A protocol error retains the question as evidence. A different
+	// question already got a reply before the next poll.
+	at := h.now().Add(time.Second)
+	tasks = append(tasks,
+		providers.TaskMeta{ID: "invalid", Status: providers.TaskDone, Finished: &at,
+			Outcome: providers.OutcomeProtocolError, Coordination: &providers.TaskCoordination{Messages: ask.Messages, Error: "invalid frame"}},
+		providers.TaskMeta{ID: "answered", Status: providers.TaskDone, Finished: &at, Outcome: providers.OutcomeBlocked, Coordination: ask},
+		providers.TaskMeta{ID: "reply", TaskID: "answered", Prev: "answered", Created: at, Status: providers.TaskQueued})
+	h.s.PollTasksOnce()
+	h.s.PollTasksOnce()
+	if c := waitOne(t, f.ch); c.raw["event"] != EventTaskDone || strings.Contains(fmt.Sprint(c.raw["body"]), "task answer") {
+		t.Fatalf("protocol error announced as a question: %s", c.body)
+	}
+	if total := h.s.History("", "", 0, time.Time{}).Total; total != 3 {
+		t.Fatalf("got %d notifications, want only solo, led and invalid", total)
+	}
 }
 
-// BG63-01: a target configured before task.question existed subscribed to
-// task.done; a lead-less task's question used to arrive as task.done, so it
-// must still arrive there after the upgrade.
-func TestTaskQuestionReachesTaskDoneTargets(t *testing.T) {
-	f := newFake(t)
-	h := fakeHarness(t, f, nil)
-	h.targets(t, "", target(f.url+"/hook", KindJSON, EventTaskDone))
-	ask := &providers.TaskCoordination{Messages: []providers.TaskMessage{{TaskFrame: providers.TaskFrame{Kind: "question", Question: &providers.TaskQuestion{Text: "改不改？", Blocking: true}}}}}
-	tasks := []providers.TaskMeta{{ID: "solo", Name: "夜间任务", Status: providers.TaskRunning, Coordination: ask}}
-	h.s.opts.Tasks = func() ([]providers.TaskMeta, error) { return append([]providers.TaskMeta(nil), tasks...), nil }
-	h.s.PollTasksOnce()
-	tasks[0].Status = providers.TaskDone
-	h.s.PollTasksOnce()
-	if c := waitOne(t, f.ch); c.raw["event"] != EventTaskQuestion {
-		t.Fatalf("event %v", c.raw["event"])
+func TestBlockedTaskRequiresExplicitSubscription(t *testing.T) {
+	tgt := Target{Events: []string{EventTaskDone}}
+	if tgt.HasEvent(EventTaskQuestion) {
+		t.Fatal("completion-only target subscribed to worker questions")
 	}
 }
 
@@ -1518,8 +1523,8 @@ func TestPreview(t *testing.T) {
 		{"stuck bare", PreviewRequest{Kind: KindLark, Event: EventAgentStuck}, []string{"Argo · Agent 疑似卡住"}, []string{"示例工作区", "go test"}},
 		{"done body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventAgentDone}, []string{"示例工作区 · 修复登录页报错 做完了", "token=***"}, []string{"abc123"}},
 		{"task bare", PreviewRequest{Kind: KindJSON, Event: EventTaskDone}, []string{`"title": "Argo · 后台任务 完成了"`, `"body": ""`}, []string{"修复登录页报错"}},
-		{"task question bare", PreviewRequest{Kind: KindLark, Event: EventTaskQuestion}, []string{"Argo · 后台任务 在等你回答"}, []string{"修复登录页报错", "token", "abc123"}},
-		{"task question body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventTaskQuestion}, []string{`"event": "task.question"`, "Argo · 修复登录页报错 在等你回答", "token=***", "argo task answer task-example"}, []string{"示例工作区", "abc123"}},
+		{"task question bare", PreviewRequest{Kind: KindLark, Event: EventTaskQuestion}, []string{"Argo · 后台任务 受阻"}, []string{"修复登录页报错", "token", "abc123", "等你回答"}},
+		{"task question body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventTaskQuestion}, []string{`"event": "task.question"`, "Argo · 修复登录页报错 受阻"}, []string{"示例工作区", "abc123", "task answer", "等你回答"}},
 		{"scm result bare", PreviewRequest{Kind: KindLark, Event: EventSCMResult}, []string{"Argo · SCM example/app · fix-login 编译失败"}, []string{"1.0.0.1", "token", "abc123"}},
 		{"scm result body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventSCMResult}, []string{`"event": "scm.result"`, "Argo · SCM example/app · fix-login 编译失败", "1.0.0.1：拉取 https://scm.example.com?token=*** 失败"}, []string{"abc123"}},
 		{"scm passed bare", PreviewRequest{Kind: KindLark, Event: EventSCMPassed}, []string{"Argo · SCM example/app · fix-login 编译通过"}, []string{"1.0.0.1", "："}},

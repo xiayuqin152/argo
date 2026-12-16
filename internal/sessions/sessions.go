@@ -35,9 +35,9 @@ import (
 )
 
 const (
-	// v12 fixed Persona controls. v13 reindexes Claude at the launch cwd
-	// while retaining v12 Codex offsets.
-	cacheVersion    = 13
+	// Rebuild Claude for launch cwd (v13), replayed prompts and rename
+	// timestamps (v14). Codex offsets remain valid from v12.
+	cacheVersion    = 14
 	minCacheVersion = 12
 	// maxRecord bounds one decoded JSONL record. Longer records are skipped
 	// (their bytes still advance the offset); native attachments can be large.
@@ -667,7 +667,7 @@ func (ix *Index) Touch(ctx context.Context, engine, home, path string) (Session,
 	// while a cold record read blocks. Other observers can still read homes
 	// and published metadata; peek/recent remain non-blocking as before.
 	ix.mu.Unlock()
-	st, changed, readErr := ix.update(ctx, engine, home, path, prev)
+	st, changed, readErr := ix.updateDirect(ctx, engine, home, path, prev)
 	ix.mu.Lock()
 	if readErr != nil {
 		return Session{}, false, readErr
@@ -740,7 +740,7 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 				if st == nil || st.Engine != "codex" || st.ID != sessionID {
 					continue
 				}
-				if home != "" && !paths.SameDir(st.Home, home) {
+				if home != "" && !providers.SameSessionDir(st.Home, home) {
 					continue
 				}
 				if titlesByHome == nil {
@@ -765,18 +765,18 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 			var prev *fileState
 			if st := ix.states[transcript]; st != nil {
 				key, prev = transcript, st
-			} else if canon := paths.Canonical(transcript); canon != "" {
+			} else if canon := providers.SessionDir(transcript); canon != "" {
 				for k, st := range ix.states {
-					if st != nil && st.Engine == "claude" && paths.Canonical(k) == canon {
+					if st != nil && st.Engine == "claude" && st.ID == sessionID && providers.SessionDir(k) == canon {
 						key, prev = k, st
 						break
 					}
 				}
 			}
-			if prev != nil {
+			if prev != nil && prev.Engine == engine && prev.ID == sessionID && (home == "" || providers.SameSessionDir(prev.Home, home)) {
 				homeDir, path := prev.Home, prev.Path
 				ix.mu.Unlock()
-				st, ch, err := ix.update(ctx, "claude", homeDir, path, prev)
+				st, ch, err := ix.updateDirect(ctx, "claude", homeDir, path, prev)
 				ix.mu.Lock()
 				if err == nil && st != nil {
 					ix.states[key] = st
@@ -1090,6 +1090,18 @@ func appendedHead(f *os.File, previous providers.TranscriptStamp, head string, s
 	return hashBytes(b[:n]), nil
 }
 
+// Direct lookups bypass the directory scan's filtering of aliases. In
+// particular a predicted registry path can point into a different home.
+func (ix *Index) updateDirect(ctx context.Context, engine, home, path string, prev *fileState) (*fileState, bool, error) {
+	if _, _, err := localRecordPath(home, path); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrUnownedRecord) {
+			return nil, prev != nil, nil
+		}
+		return prev, false, err
+	}
+	return ix.update(ctx, engine, home, path, prev)
+}
+
 // update returns path's state after reading what was appended since prev.
 // It parses into a copy: prev is the published state (ix.states), and a read
 // that fails midway (a cancelled scan, an I/O error) must not leave records
@@ -1135,7 +1147,6 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 	}
 	hadUpdated := !st.Updated.IsZero()
 	startOffset := st.Offset
-	sawTitle := false
 	sawNonTitle := false
 	lastType := ""
 	if stamp.Size > st.Offset {
@@ -1145,17 +1156,21 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 		}
 		// Prompt IDs are absent after a restart or a scan too large to
 		// cache. Rebuild them only when another prompt can change the count.
-		needIDs := engine == "codex" && st.Messages > 0 && st.seenPrompts == nil
+		needIDs := st.Messages > 0 && st.seenPrompts == nil
 		var replayErr error
 		offset, err := consumeFileHead(ctx, f, st.Offset, hr, func(line []byte) {
-			if needIDs && navRecordWanted("codex", "user", line) {
-				st.seenPrompts, replayErr = priorCodexPrompts(ctx, f, startOffset)
+			if needIDs && navRecordWanted(engine, "user", line) {
+				st.seenPrompts, replayErr = priorPrompts(ctx, engine, f, startOffset)
 				needIDs = false
 			}
+			created, updated := st.Created, st.Updated
 			recType := parseLine(engine, st, line)
 			lastType = recType
 			if engine == "claude" && isClaudeTitleType(recType) {
-				sawTitle = true
+				// A timestamped rename preserves conversation activity times.
+				if !updated.IsZero() {
+					st.Created, st.Updated = created, updated
+				}
 			} else {
 				sawNonTitle = true
 			}
@@ -1184,9 +1199,11 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 			st.ID = codexMetaIDFile(f)
 		}
 	}
-	titleOnlyAppend := hadUpdated && st.Offset > startOffset && sawTitle && !sawNonTitle
+	// Until a non-title record is complete, the new mtime may belong
+	// entirely to a rename, including the first half of a split write.
+	noNewActivity := engine == "claude" && hadUpdated && stamp.Size > startOffset && !sawNonTitle
 	coldTrailingCustomTitle := !hadUpdated && engine == "claude" && !st.Updated.IsZero() && lastType == "custom-title"
-	if !titleOnlyAppend && !coldTrailingCustomTitle && (st.Updated.IsZero() || info.ModTime().After(st.Updated)) {
+	if !noNewActivity && !coldTrailingCustomTitle && (st.Updated.IsZero() || info.ModTime().After(st.Updated)) {
 		st.Updated = info.ModTime()
 	}
 	// Codex titles come from a different file. Keep the last good title
@@ -1198,11 +1215,11 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 	return st, true, nil
 }
 
-func priorCodexPrompts(ctx context.Context, f *os.File, end int64) (*promptSet, error) {
+func priorPrompts(ctx context.Context, engine string, f *os.File, end int64) (*promptSet, error) {
 	var prior fileState
-	want := func(line []byte) bool { return navRecordWanted("codex", "user", line) }
+	want := func(line []byte) bool { return navRecordWanted(engine, "user", line) }
 	err := walkReplay(ctx, f, max(0, end-maxRecord), end, maxRecord, want, func(_, _ int64, line []byte) (bool, error) {
-		parseLine("codex", &prior, line)
+		parseLine(engine, &prior, line)
 		return true, nil
 	})
 	return prior.seenPrompts, err
@@ -2418,7 +2435,7 @@ func loadCache(path string) (files map[string]*fileState, needsPersist bool) {
 	if err != nil || json.Unmarshal(b, &c) != nil || c.Files == nil || c.Version < minCacheVersion || c.Version > cacheVersion {
 		return map[string]*fileState{}, false
 	}
-	if c.Version == 12 {
+	if c.Version < 14 {
 		for path, st := range c.Files {
 			if st == nil || st.Engine == "claude" {
 				delete(c.Files, path)

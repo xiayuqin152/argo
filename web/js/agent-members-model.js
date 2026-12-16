@@ -50,7 +50,7 @@ export function memberTasks(agent) {
     if (!t || t.latest && t.latest !== t.id || t.run && t.run !== agent.run) continue;
     tasks.push({ id: t.id, taskID: t.taskID, name: member.name, run: agent.run, cli: t.cli, model: t.model || member.model,
       state: t.state, outcome: t.outcome, autoNext: t.autoNext, autoPending: t.autoPending,
-      created: member.started, finished: member.ended, ask: taskAsk(t), summary: t.report?.summary });
+      created: t.created || member.started, started: member.started, finished: member.ended, ask: taskAsk(t), progress: t.progress, summary: t.report?.summary });
   }
   if (snapshot) snapshot.tasks = tasks;
   return tasks;

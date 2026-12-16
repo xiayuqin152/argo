@@ -26,7 +26,6 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/binname"
-	"loom/internal/paths"
 	"loom/internal/perfmode"
 	"loom/internal/procid"
 )
@@ -213,11 +212,12 @@ type procTermEnv struct {
 }
 
 type liveProc struct {
-	info    procid.Info
-	ok      bool         // false: gone or a zombie when first read
-	engine  string       // claude | codex when this process is an agent CLI
-	host    string       // lazy display label, scoped to this process incarnation
-	termEnv *procTermEnv // cached launch-time terminal env keys, scoped to this process incarnation
+	info       procid.Info
+	ok         bool         // false: gone or a zombie when first read
+	engine     string       // claude | codex when this process is an agent CLI
+	host       string       // lazy display label, scoped to this process incarnation
+	termEnv    *procTermEnv // cached launch-time terminal env keys, scoped to this process incarnation
+	claudeHome string       // resolved from the process, independent of copied registry files
 	// young is until when the process is re-read every round: procYoung
 	// after its start.
 	young time.Time
@@ -324,7 +324,9 @@ func (l *Live) touch(engine, id, home, path string, used map[string]bool, cold *
 	if !cached {
 		return Session{}, false, 0
 	}
-	if info, err := os.Stat(path); err == nil && info.ModTime().After(t.session.Updated) {
+	// Only unscanned writes need an mtime estimate. The index excludes
+	// title-only edits from the time of the last conversation activity.
+	if info, err := os.Stat(path); err == nil && info.ModTime().After(t.session.record.stamp.ModTime) && info.ModTime().After(t.session.Updated) {
 		t.session.Updated = info.ModTime()
 	}
 	return t.session, t.ok, t.version
@@ -436,15 +438,14 @@ func (l *Live) refresh(now time.Time, hot map[int]bool, c providers.ProcessClass
 	read := func(pid int, cur liveProc, turn bool) liveProc {
 		same := false
 		p, ok := readProcess(pid, func(p procid.Info) bool {
-			same = !turn && cur.ok && cur.info.Argv != nil && p.Name == cur.info.Name
+			same = !turn && cur.ok && cur.info.Argv != nil && p.Start == cur.info.Start && p.Name == cur.info.Name
 			return !same && (binname.Is(p.Name) || p.Name == "herdr-core" || p.Name == "hc" || c.MayBeAgent(p.Name) || isShell(p.Name))
 		})
 		if same {
 			p.Argv = cur.info.Argv
 		}
 		if cur.info.Start != p.Start || cur.info.Name != p.Name {
-			cur.host = ""
-			cur.termEnv = nil
+			cur = liveProc{}
 		}
 		cur.info, cur.ok, cur.engine = p, ok, ""
 		if cur.young.IsZero() {
@@ -532,6 +533,21 @@ type liveClaude struct {
 	home string
 }
 
+// A copied profile can include a matching PID and start token. Use the
+// process's home when known, retaining registry-only discovery otherwise.
+func (l *Live) registeredClaude(table procTable, c liveClaude) (procid.Info, bool) {
+	p, ok := table.byPID[*c.reg.PID]
+	if !ok || p.Start != *c.reg.ProcStart || table.engines[p.PID] == "codex" {
+		return procid.Info{}, false
+	}
+	cur := l.procs[p.PID]
+	if cur.claudeHome == "" {
+		cur.claudeHome = providers.ClaudeProcessHome(providers.ForegroundProcess{PID: p.PID, Start: p.Start}, "")
+		l.procs[p.PID] = cur
+	}
+	return p, cur.claudeHome == "" || cur.claudeHome == c.home
+}
+
 // registryFile is one registry file as last read, by size and mtime.
 type registryFile struct {
 	size int64
@@ -608,7 +624,9 @@ func CurrentStatus(s Session, pid int, start string) (string, time.Time, error) 
 	if s.Engine != "claude" {
 		return "", time.Time{}, nil
 	}
-	home := providers.ClaudeProcessHome(providers.ForegroundProcess{PID: pid, Start: start}, s.CWD)
+	// A relative CLAUDE_CONFIG_DIR belongs to the process, not a candidate
+	// transcript which could come from a different checkout.
+	home := providers.ClaudeProcessHome(providers.ForegroundProcess{PID: pid, Start: start}, "")
 	if home == "" {
 		return "", time.Time{}, errors.New("无法核实原生会话登记来源")
 	}
@@ -625,7 +643,7 @@ func CurrentStatus(s Session, pid int, start string) (string, time.Time, error) 
 	if boundHome == "" {
 		boundHome = providers.TranscriptHome(s.Engine, s.Transcript)
 	}
-	if boundHome != "" && boundHome != home && !paths.SameDir(boundHome, home) {
+	if boundHome != "" && boundHome != home && !providers.SameSessionDir(boundHome, home) {
 		return "", time.Time{}, ErrSourceChanged
 	}
 	if !ok || *r.ProcStart != start || *r.SessionID != s.ID || !providers.SameSessionDir(*r.CWD, s.CWD) || procid.Start(pid) != start {
@@ -786,14 +804,22 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 		owners[k] = append(owners[k], o)
 	}
 
+	// A workspace job can also appear via the recent index or a prior
+	// observation. Exclude only its own source and launch directory.
+	inWorkspace := map[sourceKey]string{}
 	isOwned := func(e External, live bool) bool {
+		if !live {
+			if dir, ok := inWorkspace[e.sourceKey()]; ok && matchesLaunchCWD(e.CWD, dir) {
+				return true
+			}
+		}
 		for _, o := range owners[sessionKey{e.Engine, e.ID}] {
 			if live && !o.Active {
 				continue
 			}
 			// Legacy Claude owners have only an ID. Codex needs positive
 			// home evidence, including for wrappers with an unknown home.
-			if e.Engine == "claude" && o.Home == "" || paths.SameDir(o.Home, e.Home) {
+			if e.Engine == "claude" && o.Home == "" || providers.SameSessionDir(o.Home, e.Home) {
 				return true
 			}
 		}
@@ -851,12 +877,12 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 		}
 		for _, c := range entries {
 			r := c.reg
-			p, alive := table.byPID[*r.PID]
-			if !alive || p.Start != *r.ProcStart {
-				continue // exited, or the pid now belongs to another process
+			p, ok := l.registeredClaude(table, c)
+			if !ok {
+				continue
 			}
 			registered[p.PID] = true
-			if *r.Kind != "interactive" || table.inArgoTerminal(p, func() string { return *r.CWD }, argoHC, l.termEnvOf) || table.startedByArgo(p) {
+			if *r.Kind != "interactive" || table.startedByArgo(p) {
 				continue // --bg jobs are Argo's background group
 			}
 			e := External{
@@ -874,6 +900,10 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 			// directory; a session that has not written yet has none.
 			path := filepath.Join(home, "projects", providers.ClaudeProjectPath(e.CWD), e.ID+".jsonl")
 			e.recordPath = path
+			if table.inArgoTerminal(p, func() string { return e.CWD }, argoHC, l.termEnvOf) {
+				inWorkspace[e.sourceKey()] = e.CWD
+				continue
+			}
 			if row, ok := add(e); ok {
 				if s, ok, version := l.touch("claude", e.ID, home, path, touchedNow, &cold); ok && s.ID == e.ID {
 					rep.Sessions[row].enrich(s, version)
@@ -896,12 +926,12 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 		session providers.ManualSession
 	}
 	for _, group := range trees {
-		if group.registered(registered) || table.inArgoTerminal(group.top, func() string { return procid.Cwd(group.top.PID) }, argoHC, l.termEnvOf) || table.startedByArgo(group.top) {
+		if group.registered(registered) || table.startedByArgo(group.top) {
 			continue
 		}
 		m, ok := l.bind(group, boundNow)
 		if !ok || !safeID(m.ID) {
-			if !group.interactive() {
+			if !group.interactive() || table.inArgoTerminal(group.top, func() string { return procid.Cwd(group.top.PID) }, argoHC, l.termEnvOf) {
 				continue
 			}
 			if rep.Unbound == nil {
@@ -924,6 +954,10 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 			touchHome, touchPath = home, path
 		} else {
 			e.Transcript = m.Transcript
+		}
+		if table.inArgoTerminal(table.byPID[m.PID], func() string { return m.CWD }, argoHC, l.termEnvOf) {
+			inWorkspace[e.sourceKey()] = e.CWD
+			continue
 		}
 		if row, ok := add(e); ok {
 			if touchPath != "" {
@@ -1054,12 +1088,16 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 	return rep, nil
 }
 
+func matchesLaunchCWD(observed, launch string) bool {
+	return observed == "" || observed == launch || providers.SameSessionDir(observed, launch)
+}
+
 // enrich fills a live row from its index entry: the library's title and the
 // record times.
 func (e *External) enrich(s Session, version uint64) {
 	// Registry paths are predicted from a lossy project name. A different
 	// launch cwd can encode to the same directory, even for the same ID.
-	if e.Evidence == "claude-registry" && s.CWD != "" && s.CWD != e.CWD && !providers.SameSessionDir(s.CWD, e.CWD) {
+	if e.Evidence == "claude-registry" && !matchesLaunchCWD(s.CWD, e.CWD) {
 		return
 	}
 	e.Title, e.Transcript, e.record, e.MetadataVersion = s.Title, s.Transcript, s.record, version
@@ -1210,6 +1248,14 @@ func (l *Live) mergeRecentLocked(rep *ExternalReport, round int, now time.Time, 
 			// Keep the actual CLI/home/record identity, even if the library's last
 			// scan did not include this file or it was idle longer than 30 minutes.
 			if i := slices.IndexFunc(rep.Sessions, func(r External) bool { return r.sourceKey() == key }); i >= 0 {
+				// A final rename may have reached the index after the last
+				// live observation. Keep the observed exit for that same file.
+				indexed := rep.Sessions[i]
+				if indexed.Title != old.Title && indexed.record.stamp.Identity == old.record.stamp.Identity {
+					s, _ := indexed.RecordCandidate()
+					old.enrich(s, uint64(round))
+					l.recent[key] = old
+				}
 				rep.Sessions[i] = old
 			} else {
 				rep.Sessions = append(rep.Sessions, old)
@@ -1246,12 +1292,12 @@ func isHerdrHolder(p procid.Info) bool {
 }
 
 func readProcTermEnv(p procid.Info) (procTermEnv, bool) {
-	env, ok := processEnv(p.PID, p.Start, "LOOM_TERMINAL_ID", "HC_TERMINAL_ID", "TMUX", "STY")
+	env, ok := processEnv(p.PID, p.Start, "LOOM_TERMINAL_ID", "HC_TERMINAL_ID", "HERDR_PANE_ID", "TMUX", "STY")
 	if !ok {
 		return procTermEnv{}, false
 	}
 	return procTermEnv{
-		inMux:  env["TMUX"] != "" || env["STY"] != "",
+		inMux:  env["TMUX"] != "" || env["STY"] != "" || env["HERDR_PANE_ID"] != "",
 		loomID: env["LOOM_TERMINAL_ID"],
 		hcID:   env["HC_TERMINAL_ID"],
 	}, true
@@ -1571,8 +1617,8 @@ func (ix *Index) LiveSessions() []LiveSession {
 	for _, reg := range registries {
 		for _, e := range reg.entries {
 			r := e.reg
-			p, alive := table.byPID[*r.PID]
-			if !alive || p.Start != *r.ProcStart {
+			p, ok := l.registeredClaude(table, e)
+			if !ok {
 				continue
 			}
 			registered[p.PID] = true
@@ -1683,7 +1729,12 @@ func (ix *Index) sessionOwner(engine, home, id string, skip func(pid int) bool) 
 	if skip == nil {
 		skip = func(int) bool { return false }
 	}
-	home = paths.Canonical(home)
+	if home != "" {
+		home = providers.SessionDir(home)
+		if home == "" {
+			return Owner{}, false
+		}
+	}
 	c := providers.NewProcessClassifier()
 	live := NewLive(ix)
 	defer live.Close()
@@ -1705,7 +1756,7 @@ func (ix *Index) sessionOwner(engine, home, id string, skip func(pid int) bool) 
 				if *r.SessionID != id {
 					continue
 				}
-				if p, alive := table.byPID[*r.PID]; alive && p.Start == *r.ProcStart && !skip(p.PID) {
+				if p, ok := live.registeredClaude(table, e); ok && !skip(p.PID) {
 					return table.owner(p, "claude-registry"), true
 				}
 			}
@@ -1728,7 +1779,7 @@ func (ix *Index) sessionOwner(engine, home, id string, skip func(pid int) bool) 
 				if home != "" {
 					ownerHome := resolveLiveSessionHome(m, p, nil, nil, spelled)
 					// An unresolved owner could still be writing in the requested home.
-					if ownerHome != "" && paths.Canonical(ownerHome) != home {
+					if ownerHome != "" && providers.SessionDir(ownerHome) != home {
 						continue
 					}
 				}
@@ -1801,7 +1852,7 @@ func (t procTable) argoShell(p procid.Info) (int, bool) {
 			return cur.PID, true
 		}
 		if isHerdrHolder(parent) {
-			if env, ok := processEnv(p.PID, p.Start, "LOOM_TERMINAL_ID", "TMUX", "STY"); ok && env["LOOM_TERMINAL_ID"] != "" && env["TMUX"] == "" && env["STY"] == "" {
+			if env, ok := readProcTermEnv(p); ok && env.loomID != "" && !env.inMux {
 				return cur.PID, true
 			}
 			return 0, false

@@ -878,6 +878,43 @@ func TestStopTask(t *testing.T) {
 	}
 }
 
+func TestWaitStoppedBeforeLaunch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	root := taskTestEnvironment(t)
+	m := TaskMeta{ID: "unclaimed", Status: TaskStarting, Created: time.Now(), Workdir: root, WriteRoot: root}
+	writeTaskFixture(t, m, "")
+	if err := StopTask(m.ID); err != nil {
+		t.Fatal(err)
+	}
+	// An already published stop must also win when startup times out.
+	m.ID, m.Created, m.StopRequested = "expired", m.Created.Add(-StartTimeout-time.Second), true
+	writeTaskFixture(t, m, "")
+	rows, err := WaitTasks([]string{"unclaimed", "expired"}, time.Second)
+	if err != nil || len(rows) != 2 {
+		t.Errorf("wait for stop before launch: %v, %d rows", err, len(rows))
+	}
+	for _, row := range rows {
+		if row.Outcome != OutcomeCancelled || row.ErrorCode != "" || row.Started != nil {
+			t.Errorf("%s: stop before launch returned %s/%s", row.ID, row.Status, row.ErrorCode)
+		}
+	}
+	if err := checkTaskOwnership(rows, TaskMeta{ID: "next", WriteRoot: root}); err != nil {
+		t.Errorf("cancelled task retained its checkout: %v", err)
+	}
+	// A published runner still owns the checkout until it handles the stop.
+	m.ID, m.Created, m.RunnerPID = "claimed", time.Now(), os.Getpid()
+	writeTaskFixture(t, m, "")
+	got, err := RefreshTask(m.ID)
+	if err != nil || got.Status != TaskStarting || !got.StopRequested {
+		t.Fatalf("stop preempted the runner: %s, %v", got.Status, err)
+	}
+	if err := checkTaskOwnership([]TaskMeta{got}, TaskMeta{ID: "next", WriteRoot: root}); err == nil {
+		t.Fatal("published runner lost its checkout before stopping")
+	}
+}
+
 func TestWaitTasksSingleTask(t *testing.T) {
 	if isolate(t) {
 		return
@@ -1362,6 +1399,8 @@ func TestMissingCLIErrorIsActionable(t *testing.T) {
 func TestListTasksLenientKeepsReadableRecords(t *testing.T) {
 	dir := taskTestEnvironment(t)
 	writeTaskFixture(t, TaskMeta{ID: "good-task", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull, Workdir: dir, Status: TaskDone}, "p")
+	// The list must agree with the latest round and history on a timestamp tie.
+	writeTaskFixture(t, TaskMeta{ID: "next", TaskID: "good-task", Prev: "good-task", Workdir: dir, Status: TaskDone}, "p")
 	tasksRoot, err := TasksDir()
 	if err != nil {
 		t.Fatal(err)
@@ -1377,8 +1416,8 @@ func TestListTasksLenientKeepsReadableRecords(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "broken-task") {
 		t.Fatalf("broken record error = %v", err)
 	}
-	if len(tasks) != 1 || tasks[0].ID != "good-task" {
-		t.Fatalf("readable tasks lost: %+v", tasks)
+	if len(tasks) != 2 || tasks[0].ID != "next" || tasks[1].ID != "good-task" {
+		t.Fatalf("readable tasks lost or out of round order: %+v", tasks)
 	}
 }
 

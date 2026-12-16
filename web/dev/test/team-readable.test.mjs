@@ -45,7 +45,8 @@ test('session report, decisions and verification precede folded instructions and
   assert.ok(card.children.indexOf(verify) < card.children.indexOf(files));
   const visible = visibleText(detail);
   assert.equal(content.querySelector('.dr-assigned'), null, 'workspace has one copy of the assigned goal');
-  for (const expected of ['worker 汇报：' + member.task.report.summary, '请 Lead 决定 P1 修复范围',
+  assert.ok(!visible.includes(member.task.question.question.text));
+  for (const expected of ['worker 汇报：' + member.task.report.summary, '等待主会话处理',
     'P2：等待上游答复', 'P2 报告阻塞未解决', 'Argo 复核：失败', '累计工作树：待复核文本匹配',
     '未确认 2', '自报与过程不一致 1 条', 'node offline-check.mjs', 'node original-red.mjs',
     '无法核对', '过程里找到 · 失败', '报告文件', '结果产物']) assert.ok(visible.includes(expected), expected);

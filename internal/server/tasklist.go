@@ -37,6 +37,7 @@ type taskRow struct {
 	ParentTaskID  *string           `json:"parentTaskId"`       // delegating execution; empty: Lead, null: unrecorded
 	Depth         *int              `json:"depth"`
 	CLI           string            `json:"cli"`
+	Model         string            `json:"model,omitempty"`
 	Role          string            `json:"role,omitempty"`
 	Autonomy      string            `json:"autonomy"`
 	State         string            `json:"state"`
@@ -48,6 +49,7 @@ type taskRow struct {
 	ErrorSummary  string            `json:"errorSummary,omitempty"` // Error for people (apierr); "" when Error is one
 	ErrorCode     string            `json:"errorCode,omitempty"`
 	Gateway       bool              `json:"gateway,omitempty"`
+	Progress      string            `json:"progress,omitempty"`
 	Summary       string            `json:"summary,omitempty"` // the worker report's summary
 	Ask           string            `json:"ask,omitempty"`     // FT20-05: the question or blockers it waits on
 	Workdir       string            `json:"workdir"`
@@ -73,8 +75,8 @@ type taskRowCheck struct {
 }
 
 // taskIndex keeps parsed task records between requests; a record is read
-// again only when its meta.json changed (inode, size, mtime). Old records
-// keep only file stamps. Confirmable checks are probed on each list, while
+// again only when its meta.json stamp changes. Old records keep stamps and
+// round identity. Confirmable checks are probed on each list, while
 // the rest of old history is probed periodically.
 type taskIndex struct {
 	mu           sync.Mutex
@@ -82,9 +84,9 @@ type taskIndex struct {
 	dirStamp     taskDirStamp
 	dirValid     bool
 	dirGen       uint64
-	known        map[string]*taskEntry    // active / recent (!old) readable tasks
-	oldIDs       map[string]taskMetaStamp // ended tasks older than recentTasks (full TaskMeta evicted)
-	oldCheckIDs  map[string]taskMetaStamp // oldIDs whose default check can be confirmed or retried
+	known        map[string]*taskEntry // active / recent (!old) readable tasks
+	oldIDs       map[string]oldTask    // ended tasks older than recentTasks (full TaskMeta evicted)
+	oldCheckIDs  map[string]oldTask    // oldIDs whose default check can be confirmed or retried
 	oldRefreshAt time.Time
 	pendingIDs   map[string]struct{}  // mid-creation or broken task IDs to re-stat even without ReadDir
 	where        map[string]fileStamp // non-symlink entries keyed by real path and validated by parent
@@ -97,15 +99,15 @@ type taskDirStamp struct {
 	mode os.FileMode
 }
 
-type taskMetaStamp struct {
-	ino  uint64
-	size int64
-	mod  int64
+type taskEntry struct {
+	stamp fileStamp
+	meta  providers.TaskMeta
 }
 
-type taskEntry struct {
-	stamp taskMetaStamp
-	meta  providers.TaskMeta
+type oldTask struct {
+	stamp   fileStamp
+	family  string
+	created time.Time
 }
 
 // recentTasks is how long an ended task stays in GET /api/tasks (the
@@ -122,9 +124,7 @@ const taskListOldRefreshInterval = 30 * time.Second
 
 // old reports a task that ended longer than recentTasks ago.
 func old(t providers.TaskMeta, now time.Time) bool {
-	// A lead-less task waiting on the user's answer stays until it is
-	// answered: nobody else will (BG64-01).
-	if !t.Ended() || t.AutoPending || providers.TaskWaitsOnUser(t) {
+	if !t.Ended() || t.AutoPending {
 		return false
 	}
 	end := t.Created
@@ -187,11 +187,11 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 	for id := range x.pendingIDs {
 		pendingSnap = append(pendingSnap, id)
 	}
-	var oldSnap map[string]taskMetaStamp
+	var oldSnap map[string]oldTask
 	if needReadDir {
 		oldSnap = maps.Clone(x.oldIDs)
 	}
-	var probeOld map[string]taskMetaStamp
+	var probeOld map[string]oldTask
 	if !now.Before(x.oldRefreshAt) {
 		x.oldRefreshAt = now.Add(taskListOldRefreshInterval)
 		if needReadDir {
@@ -255,7 +255,7 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 	}
 
 	type oldEntry struct {
-		stamp       taskMetaStamp
+		oldTask
 		confirmable bool
 	}
 	var updated map[string]*taskEntry
@@ -274,11 +274,8 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			stillPending[id] = struct{}{}
 			continue // being created or temporarily unreadable
 		}
-		stamp := taskMetaStamp{size: info.Size(), mod: info.ModTime().UnixNano()}
-		if sys, ok := info.Sys().(*syscall.Stat_t); ok && sys != nil {
-			stamp.ino = uint64(sys.Ino)
-		}
-		if prev, ok := probeOld[id]; ok && prev == stamp {
+		stamp := stampFromInfo(info)
+		if prev, ok := probeOld[id]; ok && prev.stamp == stamp {
 			continue
 		}
 		entry, ok := snapshot[id]
@@ -296,12 +293,12 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			entry = &taskEntry{stamp: stamp, meta: meta}
 		}
 		// Confirming a check starts a runner with the task's original end time.
-		if old(entry.meta, now) && !providers.CheckInProgress(entry.meta) {
+		if old(entry.meta, now) && !providers.TaskWaitsOnUser(entry.meta) && !providers.CheckInProgress(entry.meta) {
 			if newlyOld == nil {
 				newlyOld = map[string]oldEntry{}
 			}
 			newlyOld[id] = oldEntry{
-				stamp:       stamp,
+				oldTask:     oldTask{stamp, providers.FamilyID(entry.meta), entry.meta.Created},
 				confirmable: entry.meta.Outcome == providers.OutcomeReportedDone && providers.CheckAwaitsConfirm(entry.meta),
 			}
 			continue
@@ -321,7 +318,7 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			x.known = make(map[string]*taskEntry, len(updated))
 		}
 		if x.oldIDs == nil && len(newlyOld) > 0 {
-			x.oldIDs = make(map[string]taskMetaStamp, len(newlyOld))
+			x.oldIDs = make(map[string]oldTask, len(newlyOld))
 		}
 		if x.pendingIDs == nil && len(stillPending) > 0 {
 			x.pendingIDs = make(map[string]struct{}, len(stillPending))
@@ -333,12 +330,12 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			delete(x.pendingIDs, id)
 		}
 		for id, entry := range newlyOld {
-			x.oldIDs[id] = entry.stamp
+			x.oldIDs[id] = entry.oldTask
 			if entry.confirmable {
 				if x.oldCheckIDs == nil {
-					x.oldCheckIDs = make(map[string]taskMetaStamp)
+					x.oldCheckIDs = make(map[string]oldTask)
 				}
-				x.oldCheckIDs[id] = entry.stamp
+				x.oldCheckIDs[id] = entry.oldTask
 			} else {
 				delete(x.oldCheckIDs, id)
 			}
@@ -591,6 +588,20 @@ func taskInWorkspace(ws workspace.Workspace, t providers.TaskMeta) bool {
 	return inside
 }
 
+// An answer or restart can age out while the original question is still
+// pinned. Consult only the cached round keys, never reopen old records.
+func (x *taskIndex) latestVisibleRounds(tasks []providers.TaskMeta) map[string]*providers.TaskMeta {
+	latest := providers.LatestTaskRounds(tasks)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for id, past := range x.oldIDs {
+		if t := latest[past.family]; t != nil && providers.CompareTaskRounds(past.created, id, t.Created, t.ID) > 0 {
+			delete(latest, past.family)
+		}
+	}
+	return latest
+}
+
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
 	if err != nil {
@@ -611,16 +622,31 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	// Filter before ordering. A task can hold thousands of bytes of protocol
 	// state. Sort pointers, and compute the priority just once per record.
 	type candidate struct {
-		task *providers.TaskMeta
-		keep bool
+		task       *providers.TaskMeta
+		keep       bool
+		superseded bool
 	}
 	locations := s.tasks.locations(ws)
 	candidates := make([]candidate, 0, len(tasks))
+	var latest map[string]*providers.TaskMeta
+	now := time.Now()
 	for i := range tasks {
 		t := &tasks[i]
-		if locations.includes(t) {
-			candidates = append(candidates, candidate{t, !t.Ended() || providers.TaskWaitsOnUser(*t)})
+		if !locations.includes(t) {
+			continue
 		}
+		c := candidate{task: t, keep: !t.Ended()}
+		if providers.TaskWaitsOnUser(*t) {
+			if latest == nil {
+				latest = s.tasks.latestVisibleRounds(tasks)
+			}
+			c.keep = latest[providers.FamilyID(*t)] == t
+			c.superseded = !c.keep
+			if c.superseded && old(*t, now) {
+				continue
+			}
+		}
+		candidates = append(candidates, c)
 	}
 	slices.SortFunc(candidates, func(a, b candidate) int {
 		if a.keep != b.keep {
@@ -629,10 +655,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 			}
 			return 1
 		}
-		if c := b.task.Created.Compare(a.task.Created); c != 0 {
-			return c
-		}
-		return strings.Compare(b.task.ID, a.task.ID)
+		return providers.CompareTaskRounds(b.task.Created, b.task.ID, a.task.Created, a.task.ID)
 	})
 	n := min(maxTaskRows, len(candidates))
 	more := len(candidates) - n
@@ -643,7 +666,8 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		t := *selected.task
 		pending, autoErr := auto.State(t)
 		row := taskRow{
-			ID: t.ID, TaskID: t.TaskID, Name: t.Name, Team: t.Team, Priority: t.Priority, Run: t.Run, CLI: t.CLI, Role: t.Role, Autonomy: t.Autonomy,
+			ID: t.ID, TaskID: providers.FamilyID(t), Name: t.Name, Team: t.Team, Priority: t.Priority, Run: t.Run,
+			CLI: t.CLI, Model: t.Model, Role: t.Role, Autonomy: t.Autonomy,
 			ParentTaskID: t.ParentTaskID, Depth: t.Level,
 			State: t.Status, Outcome: t.Outcome, QueueReason: t.QueueReason, QueueMessage: model.Clean(t.QueueMessage),
 			BlockedReason: model.Clean(t.BlockedReason), Error: model.Clean(t.Error), ErrorSummary: t.ErrorSummary, ErrorCode: t.ErrorCode, Gateway: t.Gateway, Workdir: t.Workdir, Prev: t.Prev,
@@ -653,7 +677,12 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		if t.Report != nil {
 			row.Summary = model.Clean(t.Report.Summary)
 		}
-		row.Ask = providers.TaskAsk(t)
+		if !selected.superseded {
+			row.Ask = providers.TaskAsk(t)
+			if t.Status == providers.TaskRunning && row.Ask == "" && t.Coordination != nil && t.Coordination.Progress != nil {
+				row.Progress = model.OneLineBounded(t.Coordination.Progress.Summary, maxMemberSummaryActivity)
+			}
+		}
 		row.Worktree = taskWorktreeOf(r.Context(), &distances, t.Worktree)
 		if c := providers.TaskCheckView(t); c.State != "none" {
 			row.Check = &taskRowCheck{State: c.State, ExitCode: c.ExitCode}
@@ -661,10 +690,8 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		rows = append(rows, row)
 	}
 	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].Created.Equal(rows[j].Created) {
-			return rows[i].ID > rows[j].ID
-		}
-		return rows[i].Created.After(rows[j].Created)
+		a, b := &rows[i], &rows[j]
+		return providers.CompareTaskRounds(a.Created, a.ID, b.Created, b.ID) > 0
 	})
 	sort.Strings(broken)
 	if broken == nil {

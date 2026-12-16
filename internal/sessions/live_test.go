@@ -499,7 +499,12 @@ func TestExternalRegistryProjectCollision(t *testing.T) {
 	}
 	liveRecord(t, claude, other, sidBusy, "foreign")
 	register(t, claude, 101, map[string]any{"sessionId": sidBusy, "procStart": "s101", "cwd": cwd})
-	fakeProcesses(t, procid.Info{PID: 101, Name: "claude", Start: "s101"})
+	fakeProcesses(t, procid.Info{PID: 101, PGID: 101, TPGID: 101, Name: "claude", Start: "s101"})
+	old := processEnv
+	t.Cleanup(func() { processEnv = old })
+	processEnv = func(int, string, ...string) (map[string]string, bool) {
+		return map[string]string{"HC_TERMINAL_ID": "t7"}, true
+	}
 	for range 2 {
 		rep, err := src.External(t.Context(), nil, time.Now())
 		if err != nil {
@@ -509,6 +514,11 @@ func TestExternalRegistryProjectCollision(t *testing.T) {
 		if !e.Live || e.CWD != cwd || e.Title != "" || e.Transcript != "" {
 			t.Fatalf("registry picked another project's record: %+v", e)
 		}
+	}
+	src.SetArgoHCTerminal(func(id, dir string, pid int) bool { return id == "t7" && dir == cwd })
+	rep, err := src.External(t.Context(), nil, time.Now())
+	if err != nil || len(rep.Sessions) != 1 || rep.Sessions[0].Live || rep.Sessions[0].CWD != other {
+		t.Errorf("workspace hid a different project with the same encoded path: %d rows, %v", len(rep.Sessions), err)
 	}
 }
 
@@ -536,6 +546,9 @@ func TestExternalSameIDInTwoHomes(t *testing.T) {
 			t.Fatalf("want both homes for the shared ID, got %+v", rep.Sessions)
 		}
 		wantTitles := map[string]string{first: "first home", second: "second home"}
+		if !firstLive {
+			wantTitles[first] = "renamed at exit"
+		}
 		for _, row := range rep.Sessions {
 			if row.ID != sidBusy || row.Transcript != paths[row.Home] || row.Title != wantTitles[row.Home] || row.Live != (row.Home == second || firstLive) {
 				t.Fatalf("row crossed its home: %+v", row)
@@ -549,6 +562,7 @@ func TestExternalSameIDInTwoHomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(rep, true) // both transcripts were enriched from cold reads
+	appendFile(t, paths[first], `{"type":"custom-title","sessionId":"`+sidBusy+`","customTitle":"renamed at exit"}`+"\n")
 	if err := ix.Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -801,6 +815,25 @@ func TestClaudeRegistryConflictsWithOpenHome(t *testing.T) {
 	if ms, ok := providers.BindManualSession("claude", fg); ok {
 		t.Errorf("file alias hid conflicting homes: %s", ms.Transcript)
 	}
+	if s, ok, err := ix.Touch(t.Context(), "claude", a, pathA); ok || err != nil {
+		t.Errorf("registry path read another home's title: %q, %v", s.Title, err)
+	}
+}
+
+func TestTouchReadsLinkedTranscriptWithoutGrantingOwnership(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	native := filepath.Join(home, ".claude")
+	path := liveRecord(t, native, "/w", sidBusy, "linked")
+	if err := os.Link(path, filepath.Join(home, "copy")); err != nil {
+		t.Fatal(err)
+	}
+	s, ok, err := ix.Touch(t.Context(), "claude", native, path)
+	if err != nil || !ok || s.Title != "linked" {
+		t.Fatalf("direct read lost a regular transcript: ok=%t, err=%v", ok, err)
+	}
+	if _, err := LocalRecord(s); !errors.Is(err, ErrUnownedRecord) {
+		t.Fatalf("shared inode granted exclusive ownership: %v", err)
+	}
 }
 
 func TestClaudeRegistryOwnerByHome(t *testing.T) {
@@ -820,6 +853,134 @@ func TestClaudeRegistryOwnerByHome(t *testing.T) {
 		if !errors.As(err, &owner) || owner.PID != 101 || owner.Evidence != "claude-registry" {
 			t.Errorf("registry owner for %q: %v", dir, err)
 		}
+	}
+}
+
+// Keep a real, private process for start, cwd and environment checks. Only
+// the synthetic process table sees a CLI, and only this PID is visible.
+func personaProcess(t *testing.T, cwd, homeEnv string, argv ...string) int {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("requires /proc")
+	}
+	if err := os.MkdirAll(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("cat")
+	cmd.Dir, cmd.Env = cwd, []string{homeEnv, "HC_TERMINAL_ID=t7"}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		in.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+	pid := cmd.Process.Pid
+	fakeProcesses(t, procid.Info{PID: pid, PGID: pid, TPGID: pid, Session: pid, Name: argv[0], Start: procid.Start(pid), Argv: argv})
+	return pid
+}
+
+func TestPersonaClaudeResumeUsesProcessHome(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	cwd := filepath.Join(home, "work", "repo")
+	native, other := filepath.Join(cwd, "config"), filepath.Join(home, ".claude")
+	pid := personaProcess(t, cwd, "CLAUDE_CONFIG_DIR=config", "claude", "--resume", sidIdle)
+	ix.AddHome("claude", native)
+	// A profile copy carries the same PID, start token and native ID.
+	for _, dir := range []string{native, other} {
+		register(t, dir, pid, map[string]any{"sessionId": sidBusy, "procStart": procid.Start(pid), "cwd": cwd})
+	}
+	path := liveRecord(t, native, cwd, sidBusy, "renamed")
+	liveRecord(t, other, cwd, sidBusy, "foreign")
+	src := NewLive(ix)
+	defer src.Close()
+	rep, err := src.External(t.Context(), nil, time.Now())
+	if err != nil || len(rep.Sessions) != 1 || rep.Sessions[0].Transcript != path || rep.Sessions[0].Host != "Herdr (t7)" {
+		t.Errorf("expected only the resumed registration, got %d rows, %v", len(rep.Sessions), err)
+	}
+	if got := ix.LiveSessions(); len(got) != 1 || got[0] != (LiveSession{"claude", sidBusy, native}) {
+		t.Errorf("expected one live home, got %d", len(got))
+	}
+	if _, ok := ix.sessionOwner("claude", other, sidBusy, nil); ok {
+		t.Error("copied registration claimed the other home")
+	}
+	if owner, ok := ix.sessionOwner("claude", native, sidBusy, nil); !ok || owner.PID != pid {
+		t.Errorf("missing resumed owner: %+v", owner)
+	}
+	if _, ok := ix.sessionOwner("claude", "config", sidBusy, nil); ok {
+		t.Error("invalid profile home matched all homes")
+	}
+	// The same relative override in a different checkout must not resolve
+	// the process's home from the candidate's cwd.
+	wrong := filepath.Join(home, "other", "repo")
+	copyHome := filepath.Join(wrong, "config")
+	start := procid.Start(pid)
+	register(t, copyHome, pid, map[string]any{"sessionId": sidBusy, "procStart": start, "cwd": wrong})
+	s := Session{Engine: "claude", ID: sidBusy, Home: copyHome, CWD: wrong}
+	if status, _, err := CurrentStatus(s, pid, start); err == nil || status != "" {
+		t.Errorf("copied checkout supplied status %q", status)
+	}
+}
+
+func TestPersonaCodexResumeMatchesProfile(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	other, native := filepath.Join(home, ".codex"), t.TempDir()
+	cwd := filepath.Join(native, "repo")
+	pid := personaProcess(t, cwd, "CODEX_HOME="+native, "fixture-cx", "-p", "work", "resume", sidBusy)
+	if err := os.MkdirAll(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(other, "link")
+	if err := os.Symlink(cwd, link); err != nil {
+		t.Fatal(err)
+	}
+	declared := link + "/.."
+	t.Setenv("XDG_CONFIG_HOME", home)
+	writeFile(t, filepath.Join(home, "loom", "config.json"), fmt.Sprintf(
+		`{"profiles":[{"name":"work","engine":"codex","command":"fixture-cx","native_home":%q}]}`, declared))
+	ix.AddHome("codex", declared)
+	for _, dir := range []string{native, other} {
+		path := filepath.Join(dir, "sessions", "2026", "12", "15", "rollout-"+sidBusy+".jsonl")
+		writeFile(t, path, fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q}}
+{"type":"response_item","payload":{"type":"message","role":"user","id":"two","content":"follow up"}}
+`, sidBusy, filepath.Join(dir, "repo")))
+	}
+	ctx := t.Context()
+	s, ok, err := ix.Lookup(ctx, "codex", sidBusy, Selection{Engine: "codex", Home: declared})
+	if err != nil || !ok || s.Home != native || s.CWD != cwd || s.RecentPrompt != "follow up" {
+		t.Errorf("profile selected wrong project or latest prompt: %v", err)
+	}
+	writeFile(t, filepath.Join(native, "session_index.jsonl"), `{"id":"`+sidBusy+`","thread_name":"renamed"}`+"\n")
+	ix.SyncNativeTitle(ctx, "codex", declared, sidBusy, "")
+	src := NewLive(ix)
+	defer src.Close()
+	rep, err := src.External(ctx, nil, time.Now())
+	if err != nil || len(rep.Sessions) != 2 {
+		t.Fatalf("expected two sources, got %d, %v", len(rep.Sessions), err)
+	}
+	row := rep.Sessions[0]
+	if !row.Live || row.PID != pid || row.CLI != "fixture-cx" || row.Host != "Herdr (t7)" || row.Home != native || row.CWD != cwd || row.Title != "renamed" {
+		t.Errorf("resumed row: live=%v cli=%q host=%q title=%q", row.Live, row.CLI, row.Host, row.Title)
+	}
+	if owner, ok := ix.sessionOwner("codex", declared, sidBusy, nil); !ok || owner.PID != pid {
+		t.Error("profile missed the resumed owner")
+	}
+	rep, err = src.External(ctx, []providers.ArgoSession{{Engine: "codex", ID: sidBusy, Home: declared, Active: true}}, time.Now())
+	if err != nil || len(rep.Sessions) != 1 || rep.Sessions[0].Home != other {
+		t.Errorf("owner hid the wrong home: %v", err)
+	}
+	src.SetArgoHCTerminal(func(hcID, dir string, shellPID int) bool {
+		return hcID == "t7" && dir == cwd && shellPID == pid
+	})
+	rep, err = src.External(ctx, nil, time.Now())
+	if err != nil || len(rep.Sessions) != 1 || rep.Sessions[0].Home != other {
+		t.Errorf("workspace terminal appeared as external, got %d rows: %v", len(rep.Sessions), err)
 	}
 }
 
@@ -1038,8 +1199,9 @@ func TestLiveTakesRecordsFromTheIndex(t *testing.T) {
 		return byID(rep)[sidBusy]
 	}
 	// Never scanned: the first round reads the file itself.
-	if e := row(); e.Title != "第一版" {
-		t.Fatalf("first round: %+v", e)
+	first := row()
+	if first.Title != "第一版" {
+		t.Fatalf("first round: %+v", first)
 	}
 	appendFile(t, path, `{"type":"custom-title","sessionId":"`+sidBusy+`","customTitle":"改名了"}`+"\n")
 	later := time.Now().Add(time.Minute)
@@ -1058,7 +1220,11 @@ func TestLiveTakesRecordsFromTheIndex(t *testing.T) {
 	// After it, the file's turn picks the new title up.
 	seen := false
 	for i := 0; i < recordRotation && !seen; i++ {
-		seen = row().Title == "改名了"
+		e := row()
+		seen = e.Title == "改名了"
+		if seen && !e.Updated.Equal(first.Updated) {
+			t.Errorf("scanned rename changed live activity time from %v to %v", first.Updated, e.Updated)
+		}
 	}
 	if !seen {
 		t.Fatalf("scanned title not looked up within %d rounds", recordRotation)
@@ -1228,6 +1394,13 @@ func TestLiveReadsArgvOncePerName(t *testing.T) {
 	round()
 	if argv != 3 || len(src.procs[50].info.Argv) != 2 || src.procs[50].engine != "codex" {
 		t.Fatalf("exec'd CLI's argv not read: %d %+v", argv, src.procs[50])
+	}
+	p := table[50]
+	p.Start, p.Argv = "new", []string{"codex", "resume", sidReused}
+	table[50] = p
+	round()
+	if !slices.Equal(src.procs[50].info.Argv, p.Argv) {
+		t.Fatalf("new process reused stale resume arguments: %q", src.procs[50].info.Argv)
 	}
 }
 

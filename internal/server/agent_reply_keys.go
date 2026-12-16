@@ -142,7 +142,7 @@ func itemAsk(ask *model.Ask, k int) *model.Ask {
 func remoteRefusal(m model.Manifest, snap model.Snapshot, reset time.Time, ask *model.Ask) error {
 	open := 0
 	for _, a := range snap.Agents {
-		if a.Status.Ended() {
+		if a.OwnsRunner() || a.Status.Ended() {
 			continue
 		}
 		for _, p := range []*model.Ask{a.Ask, a.Permission} {

@@ -720,6 +720,7 @@ type taskSummary struct {
 	ID            string               `json:"id"`
 	TaskID        string               `json:"taskID"`
 	Run           string               `json:"run,omitempty"`
+	Created       time.Time            `json:"created,omitzero"`
 	Outcome       string               `json:"outcome"`
 	State         string               `json:"state"`
 	Role          string               `json:"role,omitempty"`
@@ -926,7 +927,8 @@ func summarizeMemberViews(members []memberView) []memberSummary {
 			Status: m.Status, CLI: m.CLI, Model: m.Usage.Model, Started: m.Started, Ended: m.Ended, Ask: m.Ask,
 			Workflow: m.Workflow, Phase: m.Phase, Activity: memberViewActivity(m)}
 		if c := m.Task; c != nil {
-			task := &taskSummary{ID: c.ID, TaskID: c.TaskID, Run: c.Run, Outcome: c.Outcome, State: c.State, Role: c.Role, CLI: c.CLI, Model: c.Model,
+			task := &taskSummary{ID: c.ID, TaskID: c.TaskID, Run: c.Run, Created: c.Created,
+				Outcome: c.Outcome, State: c.State, Role: c.Role, CLI: c.CLI, Model: c.Model,
 				Blockers: c.Blockers, ProtocolError: c.ProtocolError, ReportError: c.ReportError,
 				AutoPending: c.AutoPending, AutoNext: c.AutoNext, Round: c.Round, Rounds: c.Rounds, Latest: c.Latest}
 			if c.Question != nil {
@@ -1110,9 +1112,9 @@ func agentBusyStuck(a model.Agent, now time.Time) (*busyView, *stuckView) {
 	return busy, stuck
 }
 
-// ended is when an agent last changed state, zero while it still runs.
+// Only a finished turn or a terminal state has an end time.
 func ended(a model.Agent) time.Time {
-	if a.Status == model.Active || a.StatusAt.Before(a.Started) {
+	if (!a.Status.Ended() && a.Status != model.Done) || a.StatusAt.Before(a.Started) {
 		return time.Time{}
 	}
 	return a.StatusAt
@@ -1700,7 +1702,7 @@ func buildMember(m model.Manifest, snap model.Snapshot, id string) (memberDetail
 }
 
 func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, metadata map[string]providers.TaskMeta) (memberDetail, bool) {
-	for _, a := range snap.Agents {
+	for i, a := range snap.Agents {
 		if a.ID != id {
 			continue
 		}
@@ -1736,7 +1738,14 @@ func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, m
 			v.Changes = append(v.Changes, changeView{Path: absolute(c.Path, cwd), Rel: projectPath(c.Path, roots), Kind: c.Kind, Added: c.Added, Removed: c.Removed, Edits: c.Edits, At: c.At})
 		}
 		v.Process = process(a, v.Dispatch)
-		v.Task = taskCardOf(taskCardsWithMetadata(snap, metadata), a)
+		if taskID, ok := strings.CutPrefix(id, "task:"); ok {
+			// Paired metadata supplies the family links. Only the requested
+			// execution needs its check and worktree projected.
+			if metadata != nil {
+				snap.Agents = snap.Agents[i : i+1]
+			}
+			v.Task = taskCardsWithMetadata(snap, metadata)[taskID]
+		}
 		v.Result = memberResult(a)
 		v.Said = saidLine(a)
 		v.Workflow, v.Phase = a.Workflow, a.Phase

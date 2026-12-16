@@ -215,6 +215,48 @@ func TestAgentListMemberSummaryHandler(t *testing.T) {
 	}
 }
 
+func TestTaskMemberCreated(t *testing.T) {
+	created := time.Date(2026, 11, 14, 9, 0, 0, 123456789, time.UTC)
+	started := created.Add(3 * time.Hour)
+	for _, tc := range []struct {
+		state            string
+		created, started time.Time
+	}{
+		{providers.TaskQueued, created, time.Time{}},
+		{providers.TaskCancelled, created, time.Time{}},
+		{providers.TaskRunning, created, started},
+		{providers.TaskDone, time.Time{}, started}, // legacy metadata
+	} {
+		snap := model.Snapshot{Agents: []model.Agent{{ID: "lead"}, {ID: "task:next", ParentID: "lead", Started: tc.started}}}
+		metadata := map[string]providers.TaskMeta{
+			"first": {ID: "first", Created: created.Add(-time.Hour)},
+			"next":  {ID: "next", TaskID: "first", Status: tc.state, Created: tc.created},
+		}
+		team := buildTeamWithMetadata(model.Manifest{}, "", snap, started, "", metadata)
+		for _, member := range []any{team.Members[0], summarizeMemberViews(team.Members)[0]} {
+			data, err := json.Marshal(member)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Started string
+				Task    map[string]any
+			}
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Started != tc.started.Format(time.RFC3339Nano) {
+				t.Errorf("%T %s: started=%q, want %v", member, tc.state, got.Started, tc.started)
+			}
+			value, present := got.Task["created"]
+			wantCreated := !tc.created.IsZero()
+			if present != wantCreated || present && value != tc.created.Format(time.RFC3339Nano) {
+				t.Errorf("%T %s: task.created=%v, execution created=%v", member, tc.state, value, tc.created)
+			}
+		}
+	}
+}
+
 func TestAgentListMemberSummaryBlockedReport(t *testing.T) {
 	report := &providers.TaskReport{Status: "blocked", Summary: "report summary", Blockers: []string{"report blocker"},
 		Changed: []string{"detail.go"}, Commits: []string{"detail-commit"}}
