@@ -57,22 +57,25 @@ type session struct {
 // readers/writers. Log transport errors only, never a control frame or token.
 func (ss *session) closeControl(reason string, err error) {
 	ss.closeOnce.Do(func() {
-		ss.g.mu.Lock()
+		g := ss.g
+		g.mu.Lock()
 		serverClosed := ss.s.serverClosed
-		ss.g.mu.Unlock()
-		if ss.g.ctx.Err() != nil || serverClosed {
+		since := ss.info.Since
+		// Stop routing new opens before logging or transport cleanup can block.
+		if i := slices.Index(g.controls, ss); i >= 0 {
+			g.controls = slices.Delete(g.controls, i, i+1)
+		}
+		g.mu.Unlock()
+		if g.ctx.Err() != nil || serverClosed {
 			reason, err = "server_close", nil
 		}
 		detail := ""
 		if err != nil {
 			detail = " error=" + strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\n", " "), "\r", " ")
 		}
-		ss.g.o.Logf("gateway: device %s control closed reason=%s%s", ss.dev.ID, reason, detail)
+		g.o.Logf("gateway: device %s control closed reason=%s%s", ss.dev.ID, reason, detail)
 		ss.s.Conn.Close()
-		ss.g.mu.Lock()
-		since := ss.info.Since
-		ss.g.mu.Unlock()
-		ss.g.drops.closed(ss.dev.ID, reason, since, ss.g.o.Now())
+		g.drops.closed(ss.dev.ID, reason, since, g.o.Now())
 	})
 }
 
@@ -134,15 +137,8 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 	g.controls = append(g.controls, ss)
 	g.mu.Unlock()
 	g.o.Logf("gateway: device %s control connected", dev.ID)
-	defer func() {
-		close(ss.done)
-		g.mu.Lock()
-		if i := slices.Index(g.controls, ss); i >= 0 {
-			g.controls = slices.Delete(g.controls, i, i+1)
-		}
-		g.mu.Unlock()
-		ss.closeControl("server_close", nil)
-	}()
+	defer ss.closeControl("server_close", nil)
+	defer close(ss.done)
 	writeHandshake := func() error {
 		defer ss.wmu.Release(1)
 		if g.o.beforeControlAck != nil {
@@ -158,22 +154,21 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 			ss.closeControl("write_error", err)
 			return err
 		}
+		// Retire earlier registrations for this device before a queued open
+		// can fail and remove this session. Handshakes may finish out of order.
+		// Pending opens and attached streams keep their original lifetime.
+		g.mu.Lock()
+		for i := slices.Index(g.controls, ss) - 1; i >= 0; i-- {
+			if g.controls[i].dev.ID == dev.ID {
+				g.controls = slices.Delete(g.controls, i, i+1)
+			}
+		}
+		g.mu.Unlock()
 		return nil
 	}
 	if err := writeHandshake(); err != nil {
 		return
 	}
-	// A successful reconnect must not fall back to a half-open control.
-	// Handshakes can finish out of order, so retire only earlier registrations
-	// for this device. Their pending opens and attached streams keep their
-	// original session lifetime.
-	g.mu.Lock()
-	for i := slices.Index(g.controls, ss) - 1; i >= 0; i-- {
-		if g.controls[i].dev.ID == dev.ID {
-			g.controls = slices.Delete(g.controls, i, i+1)
-		}
-	}
-	g.mu.Unlock()
 	if err := g.devices.Touch(dev.ID, remoteIP(s.Conn), g.o.Now()); err != nil {
 		g.o.Logf("gateway: recording last seen of %s: %v", dev.ID, err)
 	}

@@ -240,11 +240,30 @@ func TestControlReconnectKeepsParallelChannelsAndOtherDevice(t *testing.T) {
 	checkNew := attach(open(next))
 	checkPending := attach(pending)
 	checkNew()
-	next.disconnect()
-	if info, ok := g.Connected(); !ok || info.Device != other.ID {
-		t.Fatalf("expected the other Mac after disconnect, got %+v %v", info, ok)
+
+	// A slow disconnect log must not leave the closed control routable.
+	openDuringDisconnect := func() request {
+		t.Helper()
+		g.mu.Lock()
+		ss := g.controls[len(g.controls)-1]
+		g.mu.Unlock()
+		g.drops.mu.Lock()
+		defer g.drops.mu.Unlock()
+		go ss.closeControl("heartbeat_timeout", nil)
+		if _, err := next.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("waiting for control close: %v", err)
+		}
+		if info, ok := g.Connected(); !ok || info.Device != other.ID {
+			t.Fatalf("expected the other Mac after disconnect, got %+v %v", info, ok)
+		}
+		if views, err := g.DeviceViews(); err != nil || len(views) != 2 || views[0].Connected || !views[1].Connected {
+			t.Fatalf("expected only the second device online, got %+v %v", views, err)
+		}
+		return open(backup)
 	}
-	checkOther := attach(open(backup))
+	otherOpen := openDuringDisconnect()
+	next.disconnect()
+	checkOther := attach(otherOpen)
 	checkOld()
 	checkPending()
 	checkOther()
