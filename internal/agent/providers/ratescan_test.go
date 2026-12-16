@@ -36,6 +36,9 @@ func TestRateScannerCancelInsideImage(t *testing.T) {
 		s.Offset() != int64(len(first)) || s.BytesRead() != s.Offset()+(512<<10) {
 		t.Fatalf("interrupted read: events=%+v err=%v", got, err)
 	}
+	if stamp := s.Stamp(); stamp != (TranscriptStamp{}) {
+		t.Fatalf("interrupted read published %+v", stamp)
+	}
 
 	s.file.reader = source
 	got, err = s.Read()
@@ -45,6 +48,28 @@ func TestRateScannerCancelInsideImage(t *testing.T) {
 	}
 	if more, err := s.Read(); err != nil || len(more) != 0 || s.BytesRead() != 0 {
 		t.Fatalf("warm: events=%+v bytes=%d err=%v", more, s.BytesRead(), err)
+	}
+	if info, err := os.Stat(path); err != nil || s.Stamp() != StampTranscript(info) {
+		t.Fatalf("resumed scan has wrong stamp: %+v, %v", s.Stamp(), err)
+	}
+}
+
+func TestRateScannerStampDuringAppend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rate.jsonl")
+	mustWrite(t, path, encoded(t, kiroLine("first", 1, 10, 20, 0, 0)))
+	s := NewRateScanner("claude", path, 0)
+	source := s.file.reader
+	s.file.reader = func(ctx context.Context, f *os.File) io.Reader {
+		// The descriptor's initial stat predates the second complete line.
+		appendRaw(t, path, encoded(t, kiroLine("second", 2, 10, 30, 0, 0)))
+		return source(ctx, f)
+	}
+	if events, err := s.Read(); err != nil || len(events) != 2 || s.Stamp() != (TranscriptStamp{}) {
+		t.Fatalf("growing scan: %v, %v, stamp %+v", events, err, s.Stamp())
+	}
+	s.file.reader = source
+	if events, err := s.Read(); err != nil || len(events) != 0 || s.Stamp().Size != s.Offset() || s.BytesRead() != 0 {
+		t.Fatalf("caught up: %v, %v, stamp %+v, read %d", events, err, s.Stamp(), s.BytesRead())
 	}
 }
 

@@ -107,12 +107,20 @@ func (s *RateScanner) BytesRead() int64 { return s.read }
 // CaughtUp also covers an unchanged, unterminated last record. A cancelled
 // scan must resume even when no more bytes have arrived.
 func (s *RateScanner) CaughtUp(info os.FileInfo) bool {
-	prev := s.file.identity
-	return s.file.eof && os.SameFile(prev, info) && prev.Size() == info.Size() && prev.ModTime().Equal(info.ModTime())
+	return s.Stamp() == StampTranscript(info)
 }
 
 // Offset is the byte position after the last complete record read.
 func (s *RateScanner) Offset() int64 { return s.file.offset }
+
+// Stamp identifies the descriptor read through EOF. An interrupted read or
+// one that consumed records appended after opening has no complete snapshot.
+func (s *RateScanner) Stamp() TranscriptStamp {
+	if !s.file.eof || s.file.offset > s.file.identity.Size() {
+		return TranscriptStamp{}
+	}
+	return StampTranscript(s.file.identity)
+}
 
 // Read returns the events appended since the previous read. Malformed lines
 // are skipped and reported through the error while the later records are

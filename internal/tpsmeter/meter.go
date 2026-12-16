@@ -71,6 +71,8 @@ type Request struct {
 	// TTFTKnown: Start was moved past the first token (Codex reports the
 	// turn's time to first token for its first call).
 	TTFTKnown bool
+	// Clock skew is clamped for the aggregate, never for a measured speed.
+	startClamped, endClamped bool
 
 	// Only the first transcript's request enters the aggregates. A fork
 	// keeps its own timings and counters in case that transcript goes away.
@@ -96,14 +98,22 @@ type pending struct {
 }
 
 type source struct {
-	cli          string
-	dispatch     time.Time // the latest point after which the CLI waits for the model
-	dispatchCall *Request  // the usage that set dispatch, if any
-	open         *pending  // the call being waited for, if any
+	engine          string
+	cli             string
+	stamp           providers.TranscriptStamp
+	dispatch        time.Time // the latest point after which the CLI waits for the model
+	dispatchClamped bool
+	dispatchCall    *Request // the usage that set dispatch, if any
+	open            *pending // the call being waited for, if any
 	// The first call keeps its TTFT when a later event gives it a response id.
 	turns map[string]*Request
 	// Codex thread totals are meaningful only within this transcript.
 	totals map[int64]*Request
+	// Latest independent measurements, including this transcript's own
+	// timing and counters when a fork owns the aggregate.
+	latest *Request
+	ttftAt time.Time
+	ttftMs int64
 }
 
 // Meter holds the model calls of the last Retention. It is not safe for
@@ -123,9 +133,12 @@ func NewMeter() *Meter {
 func (m *Meter) Apply(src, engine, cli string, events []providers.RateEvent, now time.Time) {
 	st := m.sources[src]
 	if st == nil {
-		st = &source{cli: cli, turns: map[string]*Request{}}
+		st = &source{engine: engine, cli: cli, turns: map[string]*Request{}}
 		m.sources[src] = st
 	}
+	// A split or late response ID can invalidate a previous completion.
+	// Publish the winner after the scan, in the existing retention pass.
+	st.latest = nil
 	for _, ev := range events {
 		at := ev.At
 		if at.After(now.Add(futureSlack)) {
@@ -134,12 +147,18 @@ func (m *Meter) Apply(src, engine, cli string, events []providers.RateEvent, now
 		switch ev.Kind {
 		case providers.RateDispatch:
 			st.dispatch, st.dispatchCall = at, nil
+			st.dispatchClamped = at != ev.At
 			st.open = &pending{start: at, model: ev.Model, cwd: ev.CWD}
 			if ev.Turn != "" {
 				st.turns[ev.Turn] = nil
 			}
 		case providers.RateTurnEnd:
 			st.open, st.dispatchCall = nil, nil
+			// A native measurement can arrive without matching usage (for
+			// example, when the backfill starts in the middle of a turn).
+			if ms := ev.TTFT.Milliseconds(); ms > 0 && !ev.At.Before(st.ttftAt) && !ev.At.After(now) {
+				st.ttftAt, st.ttftMs = ev.At, ms
+			}
 			if ev.Turn == "" {
 				continue
 			}
@@ -228,13 +247,14 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 			r.CacheWrite = max(r.CacheWrite, ev.CacheWrite)
 		}
 		if refinesTime && at.After(r.End) {
-			r.End = at
+			r.End, r.endClamped = at, at != ev.At
 		}
 		if r.StartEstimated && (refinesTime || r.Output != output) {
 			r.Start = m.estimateStart(r)
 		}
 	} else {
 		r = &Request{key: key, Source: src, Model: ev.Model, CWD: ev.CWD, End: at,
+			startClamped: st.dispatchClamped, endClamped: at != ev.At,
 			UsageCounters: counts}
 		if d := st.dispatch; d.IsZero() || d.After(at) || at.Sub(d) > maxGap {
 			r.StartEstimated = true
@@ -265,6 +285,7 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 	}
 	// The next call of this transcript starts no earlier than this line.
 	st.dispatch, st.dispatchCall = r.End, r
+	st.dispatchClamped = r.endClamped
 }
 
 func (m *Meter) estimateStart(r *Request) time.Time {
@@ -420,10 +441,23 @@ func (m *Meter) Drop(sources ...string) {
 	m.removeRequests(func(r *Request) bool { return m.sources[r.Source] == nil })
 }
 
-// Prune forgets calls that completed before now − Retention.
+// Prune forgets calls that completed before now − Retention. The same pass
+// visits every retained copy, so chat lookups never search calls or forks.
 func (m *Meter) Prune(now time.Time) {
 	cutoff := now.Add(-Retention)
-	m.removeRequests(func(r *Request) bool { return r.End.Before(cutoff) })
+	m.removeRequests(func(r *Request) bool {
+		if r.End.Before(cutoff) {
+			return true
+		}
+		if r.Quality == providers.UsageComponents && !r.StartEstimated && !r.startClamped && !r.endClamped &&
+			r.Output > 0 && r.End.After(r.Start) && !r.End.After(now) {
+			st := m.sources[r.Source]
+			if st.latest == nil || r.End.After(st.latest.End) {
+				st.latest = r
+			}
+		}
+		return false
+	})
 	for _, st := range m.sources {
 		for total, r := range st.totals {
 			if r.End.Before(cutoff) {
@@ -440,6 +474,12 @@ func (m *Meter) Prune(now time.Time) {
 		}
 		if st.dispatchCall != nil && st.dispatchCall.End.Before(cutoff) {
 			st.dispatchCall = nil
+		}
+		if st.latest != nil && st.latest.End.Before(cutoff) {
+			st.latest = nil
+		}
+		if st.ttftAt.Before(cutoff) {
+			st.ttftAt, st.ttftMs = time.Time{}, 0
 		}
 	}
 }
