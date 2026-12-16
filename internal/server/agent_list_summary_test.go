@@ -292,10 +292,9 @@ func TestAgentTeamConditionalHandler(t *testing.T) {
 	assemblies, reads := 0, 0
 	e.s.PhoneWaits = func(string) []phone.AgentWait { assemblies++; return nil }
 	url := "/api/agents/" + run
-	read := func(path, etag string, options ...reqOpt) *httptest.ResponseRecorder {
+	read := func(path, etag string) *httptest.ResponseRecorder {
 		t.Helper()
-		opts := []reqOpt{bearer, func(r *http.Request) { r.Header.Set("If-None-Match", etag) }}
-		w := e.do(http.MethodGet, path, nil, append(opts, options...)...)
+		w := conditionalAgentsRead(t, e, path, etag)
 		reads++
 		if assemblies != reads {
 			t.Fatalf("team assembled %d times for %d reads", assemblies, reads)
@@ -348,10 +347,17 @@ func TestAgentTeamConditionalHandler(t *testing.T) {
 	changed(url, "saved.txt")
 	review.EditorSaved(file)
 	changed(url, `"savedAt":`)
-	ctx, cancel := context.WithCancel(context.Background())
+	// A request canceled before terminal lookup must stop before assembly.
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if w := read(url, "*", func(r *http.Request) { *r = *r.WithContext(ctx) }); w.Code < 400 || w.Header().Get("ETag") != "" || !strings.Contains(w.Body.String(), "context canceled") {
-		t.Fatalf("cancel must not validate old content: %d %s", w.Code, w.Body)
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req.Host = e.host
+	bearer(req)
+	req.Header.Set("If-None-Match", "*")
+	var canceled httptest.ResponseRecorder // Code stays zero until WriteHeader or Write.
+	e.s.Handler().ServeHTTP(&canceled, req)
+	if assemblies != reads || canceled.Code != 0 || canceled.Header().Get("ETag") != "" {
+		t.Fatalf("pre-canceled read: %d extra assemblies, status %d, ETag %q", assemblies-reads, canceled.Code, canceled.Header().Get("ETag"))
 	}
 	entry.view.Usage.Cache = &cacheView{HitRatio: math.NaN()}
 	if w := read(url, "*"); w.Code != 500 || w.Header().Get("ETag") != "" {

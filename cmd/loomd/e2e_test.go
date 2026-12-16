@@ -56,7 +56,7 @@ func newE2E(t *testing.T, buildFlags ...string) *e2e {
 	e := &e2e{t: t, base: base, bin: filepath.Join(base, "bin", "argo")}
 	t.Cleanup(e.cleanup)
 	home := filepath.Join(base, "home")
-	os.MkdirAll(home, 0700)
+	testisolate.CreateNativeHomes(t, home)
 	// serve merges its login shell's PATH in front of its own (loginpath.go),
 	// and that shell reads HOME's startup files. A private rc keeps the test
 	// daemon independent of the developer's real rc and keeps this test's bin

@@ -101,13 +101,7 @@ func taskTestEnvironment(t *testing.T) string {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	t.Setenv("HOME", dir)
-	// The fake CLIs return resumable session IDs without creating their
-	// usual config directories. Supply the two homes in the private store.
-	for _, name := range []string{".claude", ".codex"} {
-		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
+	testisolate.CreateNativeHomes(t, dir)
 	// Only the test's own fakes and the system tools: a CLI the developer
 	// has installed (~/.local/bin/dscc, claude) must not stand in for a fake
 	// a test forgot to write.
