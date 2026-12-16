@@ -236,7 +236,8 @@ async function exerciseTaskProgress(page, pane, id) {
   const created = new Date().toISOString();
   const rows = names.map((name, i) => ({ id: 'bulk-' + i, run, name, created, model: 'Codex', state: 'running' }));
   rows.push({ ...rows[0], id: 'sibling', run: 'other', name: '隔壁会话' });
-  window.fetch = (url, init) => String(url).includes('/api/tasks?ws=') ? Promise.resolve(Response.json({ tasks: rows })) : raw(url, init);
+  window.fetch = (url, init) => String(url).includes('/api/tasks?ws=') && !String(url).includes('history=')
+   ? Promise.resolve(Response.json({ tasks: rows })) : raw(url, init);
   window.testTaskProgress = { async finish() {
    rows[0] = { ...rows[0], state: 'done', outcome: 'reported_done' };
    rows[1] = { ...rows[1], state: 'done', outcome: 'blocked', ask: '子任务内部提问' };
@@ -260,10 +261,72 @@ async function exerciseTaskProgress(page, pane, id) {
     el.innerText.includes('1 受阻') && el.innerText.includes('已完成第 3 次重连') && !/子任务内部提问|隔壁会话/.test(el.innerText)), 'task updates keep the open state and exclude sibling jobs and worker questions');
   await summary.press('Space');
   await until(() => group.evaluate(el => !el.open), 'space collapses task progress');
+  await exerciseTaskHistory(page, pane, id);
  } finally {
   await page.evaluate(() => window.testTaskProgress.clear());
  }
  await until(() => group.count().then(n => n === 0), 'retired tasks leave no empty group');
+}
+
+// Exercise actual provider metadata, session scoping and both page sizes.
+async function exerciseTaskHistory(page, pane, id) {
+ const { run, ws, panel } = await page.evaluate(async id => {
+  const p = __loom.term.paneOf(id);
+  return { run: p.agent.run, ws: p.ws, panel: (await import('/js/file-explorer.js')).rightPanel() };
+ }, id);
+ const dirs = [], roster = page.locator('.delegates-pane');
+ const seed = (i, family, name, summary, owner = run) => {
+  const key = 'archive-' + i, dir = path.join(env.XDG_STATE_HOME, 'loom', 'tasks', key);
+  const stamp = Date.now() - 3 * 86400000 + 60000 * i;
+  const created = new Date(stamp).toISOString(), finished = new Date(stamp + 12000).toISOString();
+  fs.mkdirSync(dir, { recursive: true });
+  dirs.push(dir);
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({
+   id: key, task_id: family || key, protocol_version: 1, name, cli: 'codex', engine: 'codex', autonomy: 'full', run: owner,
+   workdir: root, status: 'done', outcome: 'reported_done', created, started: created, finished,
+   report: { status: 'done', summary, changed: [], commits: [], verified: [{ cmd: 'make test', ok: true }], assumptions: [], blockers: [] },
+   coordination: { sequence: 0, acked_through: 0, messages: [], native_complete: true },
+  }));
+ };
+ try {
+  const entry = pane.locator('.pane-members');
+  await until(() => entry.isVisible(), 'only script tasks still provide the header entry');
+  await entry.click();
+  await until(() => roster.getByText('已完成第 3 次重连').isVisible(), 'header selects the originating session');
+  ok(!/子任务内部提问|隔壁会话/.test(await roster.innerText()), 'running roster excludes worker questions and siblings');
+  for (let i = 0; i < 52; i++) seed(i, '', '检查构建 ' + i, '完成构建 ' + i);
+  seed(52, 'archive-52', '早期检查', '旧版的首次验证通过');
+  seed(53, 'archive-52', '二次检查', '最新版本通过');
+  seed(54, '', '同目录其他会话', '其他结果', 'sibling-run');
+  const scope = '/api/tasks?' + new URLSearchParams({ ws, history: '1', teamRun: run });
+  const first = await api('GET', scope), next = await api('GET', scope + '&before=' + encodeURIComponent(first.next));
+  const history = first.rows.concat(next.rows).filter(row => row.id.startsWith('archive-'));
+  ok(first.scopeRun === run && first.rows.length === 50 && history.length === 53 && !next.next &&
+    history.every(row => row.run === run) && history[0].rounds === 2 && history[0].id === 'archive-53', 'real history has one head per family across two pages in this run');
+  await roster.locator('.delegates-filters button').last().click();
+  const more = roster.locator('.delegates-more');
+  await until(() => roster.getByText('二次检查', { exact: true }).isVisible(), 'live tasks and archive merge');
+  await more.click();
+  await until(() => more.innerText().then(t => t.includes('更早')), 'local render limit is independent of server cursor');
+  await more.click();
+  await until(() => roster.getByText('检查构建 0', { exact: true }).isVisible(), 'last item on the next server page');
+  ok(!/同目录其他会话|子任务内部提问/.test(await roster.innerText()) && await roster.locator('.delegates-section').count() === 1,
+    'all tasks have one divider for finished work and no unrelated text');
+  const search = roster.locator('.delegates-search');
+  await search.fill('首次验证');
+  await until(() => roster.getByText('旧版的首次验证通过').isVisible(), 'matching older round survives a newer head');
+  await roster.locator('.delegates-rounds').click();
+  await until(() => roster.getByText('最新版本通过').isVisible(), 'family view contains both saved summaries');
+  ok(await roster.getByText('旧版的首次验证通过').isVisible() && await roster.getByText('12 秒').count() === 2,
+    'elapsed time is fixed for completed rounds');
+  await roster.locator('.delegates-back').click();
+  await until(() => search.isVisible(), 'return to filtered archive');
+  ok(await search.inputValue() === '首次验证' && await roster.locator('.delegates-rounds').evaluate(el => el === document.activeElement),
+    'the match retains keyboard focus and its query');
+ } finally {
+  await page.evaluate(async panel => (await import('/js/file-explorer.js')).setRightPanel(panel), panel);
+  for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+ }
 }
 
 async function setProcess(pane, open) {

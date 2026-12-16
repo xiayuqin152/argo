@@ -200,3 +200,20 @@ test('hide/restore bursts and polling ticks share one pending background task re
   assert.equal(bg.errors.length, 0);
   assert.equal(bg.intervals.length, 1);
 });
+
+test('the task entry follows the active host, workspace and session after feed replacement', async t => {
+  reset();
+  const fetch = t.mock.method(globalThis, 'fetch', async () => answer(data('first', { tasks: [{ id: 'active', run: 'lead' }, { id: 'solo' }] })));
+  const bg = await background();
+  await bg.refreshBgTasks();
+  assert.equal(bg.hasRunTasks(A, app.wsId, 'lead'), true);
+  assert.equal(bg.hasRunTasks(B, app.wsId, 'lead'), false);
+  assert.equal(bg.hasRunTasks(A, 'elsewhere', 'lead'), false);
+  assert.equal(bg.hasRunTasks(A, app.wsId, ''), false);
+  setActiveHost(B);
+  assert.equal(bg.hasRunTasks(A, app.wsId, 'lead'), false);
+  setActiveHost(A);
+  fetch.mock.mockImplementation(async () => answer(data('next'), '"v2"'));
+  await bg.refreshBgTasks();
+  assert.equal(bg.hasRunTasks(A, app.wsId, 'lead'), false);
+});

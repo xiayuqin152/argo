@@ -15,6 +15,7 @@ let seq = 0;
 const matches = (wsId) => current?.host === app.hostId && current?.ws === wsId;
 
 export const bgTasks = (wsId) => (matches(wsId) ? current.data.tasks : []);
+export const hasRunTasks = (host, ws, run) => !!run && app.hostId === host && matches(ws) && current.runs.has(run);
 // FT89-01: the machine-wide task limits that came with the list.
 export const bgCapacity = () => matches(app.wsId) ? current.data.capacity || null : null;
 export const bgTasksMore = (wsId) => (matches(wsId) ? Number(current.data.more) || 0 : 0);
@@ -39,7 +40,7 @@ async function refresh() {
       if (short) bus.emit('bgtasks');
       return;
     }
-    current = { host, ws, data, etag: r.etag };
+    current = { host, ws, data, etag: r.etag, runs: new Set(data.tasks.map(t => t.run)) };
     if (!short && cached && Number(cached.data.more || 0) === Number(data.more || 0) && JSON.stringify(cached.data.tasks) === JSON.stringify(data.tasks) && JSON.stringify(cached.data.capacity || null) === JSON.stringify(cap)) return;
     bus.emit('bgtasks');
   } catch (e) {

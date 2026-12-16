@@ -84,7 +84,8 @@ function terminalTeamEntry({ leader = true, members = [{}], usage = null, manage
   app.agentsByWs.set('owner-ws', [{ ...summary, run: 'unrelated-run', leader: false, members: [] }]);
   const node = () => Object.assign(h('span'), { dataset: {}, classList: { toggle: noop } });
   const sandbox = {
-    app, h, icon: () => h('span.icon'), stamp: x => x,
+    app, h, icon: () => h('span.icon'), stamp: x => x, beginNavigation: () => () => true,
+    hasRunTasks: (host, ws, run) => host === 'owner-host' && ws === 'owner-ws' && run === summary.taskOwner,
     patchChildren: (parent, children) => { parent.children = children; },
     permissionMark: () => ({ text: '只读', title: '只读', level: 'readonly' }),
     setText: (node, value) => { node.textContent = value; },
@@ -106,7 +107,9 @@ function terminalTeamEntry({ leader = true, members = [{}], usage = null, manage
   pane.card = vm.runInNewContext(`({ ${cardMethod} }).card`, sandbox);
   const button = terminalSource.split('\n').find(line => line.trimStart().startsWith('this.membersBtn = '));
   vm.runInNewContext(`(function () { ${button} })`, sandbox).call(pane);
+  const entry = terminalSource.indexOf('  updateMembersEntry(');
   const start = terminalSource.indexOf('  updateAgentInfo() {');
+  pane.updateMembersEntry = vm.runInNewContext(`({ ${terminalSource.slice(entry, start)} }).updateMembersEntry`, sandbox);
   const end = terminalSource.indexOf('\n  renderCheck(', start);
   const update = vm.runInNewContext(`({ ${terminalSource.slice(start, end)} }).updateAgentInfo`, sandbox);
   const menuStart = terminalSource.indexOf('function openPaneMenu(');
@@ -148,6 +151,16 @@ test('terminal team entry stays hidden without explicit leadership or members', 
     assert.equal(f.pane.membersBtn.hidden, true);
     assert.equal(f.menus.length, 0, 'a title never creates a team menu');
   }
+});
+
+test('a script-only task enables the roster on its own pane', () => {
+  const f = terminalTeamEntry({ members: [] });
+  f.summary.taskOwner = 'owner-run';
+  f.update();
+  assert.equal(f.pane.membersBtn.hidden, false);
+  f.pane.ws = 'other';
+  f.update();
+  assert.equal(f.pane.membersBtn.hidden, true);
 });
 
 test('the roster button switches the right panel without opening a team tab', () => {

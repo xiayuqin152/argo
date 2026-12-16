@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { delegationThreads, projectDelegations, sessionDelegates, delegationProgress, isOngoing, delegateBatches } from '../../js/agent-chat-delegation-model.js';
+import { delegationThreads, projectDelegations, sessionDelegates, scopedTaskRows, taskRoundRows, delegationProgress, isOngoing, delegateBatches } from '../../js/agent-chat-delegation-model.js';
 import { toolPresentation } from '../../js/agent-chat-tools-model.js';
 
 const run = 'lead';
@@ -184,4 +184,40 @@ test('live question text cannot become the activity preview or a detail reply', 
   const projected = projectDelegations([spawn('a'), command('argo-cli task start --name check hello')], card, [task], run);
   assert.deepEqual(projected.map(r => [r.tone, r.preview, r.reply]), [['waiting', '', ''], ['blocked', '', '']]);
   assert.doesNotMatch(JSON.stringify(sessionDelegates(card, [task])), /internal/);
+});
+
+test('only the requested session can provide a previous run, even if an old service ignored the filter', () => {
+  const rows = [{ id: 'new', run }, { id: 'old', run: 'before' }, { id: 'unowned' }];
+  assert.deepEqual(scopedTaskRows({ rows }, run), rows.slice(0, 1));
+  assert.deepEqual(scopedTaskRows({ rows, scopeRun: run }, run), rows);
+  assert.deepEqual(scopedTaskRows({ rows, scopeRun: 'another' }, run), []);
+  assert.deepEqual(scopedTaskRows({ rows }, ''), []);
+});
+
+test('search keeps the matching historical execution alongside the live family head', () => {
+  const old = { id: 'one', taskID: 'one', round: 1, rounds: 2, created: '2026-12-10T09:00:00Z', run: 'earlier',
+    name: 'original check', state: 'done', outcome: 'reported_done', summary: 'exact match' };
+  const latest = { ...old, id: 'two', name: 'second check', round: 2, created: '2026-12-10T09:05:00Z', run,
+    state: 'running', outcome: '', progress: 'compiling' };
+  assert.deepEqual(sessionDelegates({ run }, [latest], [old]).map(t => t.id), ['task:two']);
+  const matches = sessionDelegates({ run }, [latest], [old, old, latest], true);
+  assert.deepEqual(matches.map(t => [t.id, t.round, t.preview]), [['task:two', 2, 'compiling'], ['task:one', 1, 'exact match']]);
+  assert.equal(matches[1].family, 'one');
+  const blocked = { ...old, outcome: 'blocked', summary: 'private question' };
+  assert.doesNotMatch(JSON.stringify(sessionDelegates({ run }, [latest], [blocked], true)), /private question/);
+});
+
+test('prior rounds keep their timestamps, exclude other runs and never show worker questions', () => {
+  const active = { id: 'a', run, round: 3, state: 'running', created: '2026-12-10T10:00:00Z' };
+  const stale = { ...active, run: 'elsewhere', progress: 'another run' };
+  const done = { ...active, id: 'b', round: 2, state: 'done', outcome: 'reported_done', summary: 'complete', finished: '2026-12-10T10:05:00Z' };
+  const blocked = { ...done, id: 'c', round: 1, outcome: 'blocked', summary: 'worker question' };
+  const rows = taskRoundRows([active, done, blocked], [stale, { ...done, state: 'running' }]);
+  assert.deepEqual(rows.map(t => t.tone), ['active', 'done', 'blocked']);
+  assert.equal(rows[1].ended, done.finished);
+  assert.equal(rows[1].preview, 'complete');
+  assert.doesNotMatch(JSON.stringify(rows), /another run|worker question/);
+  const waiting = taskRoundRows([active], [{ ...active, ask: 'question', progress: 'question' }]);
+  assert.equal(waiting[0].tone, 'waiting');
+  assert.equal(waiting[0].preview, '');
 });
