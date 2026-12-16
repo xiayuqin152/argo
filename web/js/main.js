@@ -186,7 +186,10 @@ const sashFiles = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-or
 // Settings is a page inside the main row (review_runtime owns its rendering):
 // the sidebar stays usable, the center and files columns give it the width.
 const settingsEl = h('section#settings', { hidden: true, 'aria-label': '设置' });
-const mainEl = h('div#main', sideEl, sashLeft, center, sashFiles, fileEl, settingsEl);
+const compactWindow = window.matchMedia('(max-width: 719px)');
+let sidebarDrawer = false;
+const panelShade = h('button.panel-shade', { type: 'button', hidden: true, 'aria-label': '收起面板', onclick: dismissPanel });
+const mainEl = h('div#main', sideEl, sashLeft, center, sashFiles, fileEl, settingsEl, panelShade);
 const statusEl = h('footer#statusbar');
 const overlaysEl = document.getElementById('overlays');
 document.getElementById('app').append(mainEl, statusEl);
@@ -196,6 +199,21 @@ function setSidebarWidth(width) {
   app.settings.sidebarWidth = width;
   app.ui.sizes.sidebar = width;
   saveSettings();
+}
+function showSidebar(visible) {
+  if (compactWindow.matches) {
+    sidebarDrawer = visible;
+    if (visible && files.rightPanel() !== 'none') { files.setRightPanel('none'); return; }
+  } else {
+    app.ui.sidebarHidden = !visible;
+    saveUiNow();
+  }
+  applyLayout();
+}
+function dismissPanel() {
+  if (panelShade.hidden) return;
+  if (sidebarDrawer) showSidebar(false);
+  else files.setRightPanel('none');
 }
 function applyLayout() {
   const u = app.ui;
@@ -208,7 +226,12 @@ function applyLayout() {
   const projects = app.projects?.length || 0;
   const panelMode = files.rightPanel();
   const fileVisible = (panelMode === 'files' && projects > 0) || (['history', 'delegates'].includes(panelMode) && !!app.wsId);
-  fileEl.hidden = !fileVisible; sashFiles.hidden = !fileVisible;
+  const compact = compactWindow.matches;
+  if (fileVisible || !compact) sidebarDrawer = false;
+  const sidebarVisible = compact ? sidebarDrawer : !u.sidebarHidden;
+  mainEl.classList.toggle('compact-panels', compact);
+  panelShade.hidden = !compact || !(sidebarVisible || fileVisible);
+  fileEl.hidden = !fileVisible; sashFiles.hidden = compact || !fileVisible;
   filesPane.hidden = panelMode !== 'files';
   historyPane.hidden = panelMode !== 'history';
   delegatesPane.hidden = panelMode !== 'delegates';
@@ -218,11 +241,16 @@ function applyLayout() {
     tab.setAttribute('aria-selected', String(panelMode === mode));
     tab.tabIndex = mode === panelMode ? 0 : -1;
   }
-  const fileWidth = Math.max(220, Math.min(520, app.settings.filesPanelWidth || 300, mainWidth - (u.sidebarHidden ? 0 : sideWidth()) - 240));
+  // Leave a readable center even when a wider display saved both panels
+  // at their maximum width. Only the rendered sizes change on resize.
+  const available = mainWidth - 280;
+  const sbW = compact ? Math.min(308, mainWidth - 44)
+    : Math.min(sideWidth(), Math.max(SIDEBAR_WIDTH.min, available - (fileVisible ? 220 : 0)));
+  const fileWidth = compact ? Math.min(350, mainWidth - 44)
+    : Math.max(220, Math.min(520, app.settings.filesPanelWidth || 300, available - (sidebarVisible ? sbW : 0)));
   fileEl.style.setProperty('--files-w', fileWidth + 'px'); sashFiles.setAttribute('aria-valuenow', String(Math.round(fileWidth)));
-  sideEl.classList.toggle('collapsed', !!u.sidebarHidden);
-  sashLeft.hidden = !!u.sidebarHidden;
-  const sbW = sideWidth();
+  sideEl.classList.toggle('collapsed', !sidebarVisible);
+  sashLeft.hidden = compact || !sidebarVisible;
   sideEl.style.setProperty('--sb-w', Math.round(sbW) + 'px');
   sashLeft.setAttribute('aria-valuenow', String(Math.round(sbW)));
   syncCenterReveal();
@@ -979,6 +1007,14 @@ bus.on('want-context', (ctx, opts) => switchContext(ctx, opts));
 sidebar.extendSidebar({ menu: (ws, it) => tileSidebarMenu(ws, it) });
 bus.on('open-agent', (run) => agents.openDrawer(run));
 bus.on('right-panel', applyLayout);
+compactWindow.addEventListener('change', event => files.usePanelDrawer(event.matches));
+for (const event of ['file-selected', 'workspace', 'context', 'settings-visibility']) bus.on(event, dismissPanel);
+mainEl.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.defaultPrevented || panelShade.hidden || dialogOpen() || menuOpen()) return;
+  event.preventDefault();
+  dismissPanel();
+  focusPaneRegion();
+});
 bus.on('choose-focus', (id) => {
   const ws = app.workspaces.find((w) => w.id === (id || app.wsId));
   if (ws) sidebar.openFocusPicker(ws); else sidebar.newProject();
@@ -1259,7 +1295,7 @@ C('gitPanel', '查看工作区改动', () => {
   return showChanges();
 }, 'Mod+Shift+G', { icon: 'diff', category: '视图', enabled: needCtx });
 C('save', '保存文件', () => term.focusedPane().activeDocument.save(), 'Mod+S', { category: '文件', enabled: () => !!term.focusedPane()?.activeDocument?.edit });
-C('toggleSidebar', '显示/隐藏侧栏', () => { app.ui.sidebarHidden = !app.ui.sidebarHidden; saveUiNow(); applyLayout(); return true; }, 'Mod+Shift+B', { icon: 'sidebarLeft', category: '视图' });
+C('toggleSidebar', '显示/隐藏侧栏', () => { showSidebar(sideEl.classList.contains('collapsed')); return true; }, 'Mod+Shift+B', { icon: 'sidebarLeft', category: '视图' });
 C('toggleWorkspaceMode', '切换工作模式（会话 / 终端）', () => {
   app.settings.workspaceMode = app.settings.workspaceMode === 'terminal' ? 'session' : 'terminal';
   saveSettings();
@@ -1280,7 +1316,7 @@ function focusPaneRegion() {
 }
 const regionHooks = {
   available: (name) => {
-    if (name === 'sidebar') return !app.ui.sidebarHidden;
+    if (name === 'sidebar') return !sideEl.classList.contains('collapsed');
     if (name === 'tabs') return !overview.overviewOpen() && center.querySelector('.tabs .tab')?.offsetParent != null;
     if (name === 'statusbar') return !!visibleIn(statusEl);
     return true;
@@ -1297,7 +1333,7 @@ const regionHooks = {
 installRegionKeys(regionHooks);
 const cycleRegion = (dir) => { const to = nextRegion(regionOf(document.activeElement), dir, regionHooks.available); return to ? regionHooks.focus(to) : false; };
 C('focusSidebar', '聚焦侧栏', () => {
-  if (app.ui.sidebarHidden) { app.ui.sidebarHidden = false; saveUiNow(); applyLayout(); }
+  if (sideEl.classList.contains('collapsed')) showSidebar(true);
   return sidebar.focusTree();
 }, 'Mod+Ctrl+S', { icon: 'sidebarLeft', category: '视图' });
 C('focusTabs', '聚焦终端标签栏', () => term.focusTabStrip(), undefined, { icon: 'terminal', category: '视图', enabled: () => regionHooks.available('tabs') });
@@ -1345,7 +1381,7 @@ C('retryWorkspaceTerminals', '重试读取当前工作区终端', () => retryWor
 C('newProject', '新建项目…', () => sidebar.newProject(), undefined, { icon: 'folderPlus', category: '项目' });
 C('openFolder', '用文件夹新建项目…', () => sidebar.newProject(), 'Mod+O', { icon: 'folderPlus', category: '项目' });
 C('newTask', '新建任务…', () => newTaskDialog(app.ws), undefined, { icon: 'branch', category: '工作区', enabled: canCreateTask });
-C('filterContexts', '筛选侧栏', () => { if (app.ui.sidebarHidden) { app.ui.sidebarHidden = false; applyLayout(); } sidebar.focusFilter(); return true; }, undefined, { icon: 'search', category: '上下文' });
+C('filterContexts', '筛选侧栏', () => { if (sideEl.classList.contains('collapsed')) showSidebar(true); sidebar.focusFilter(); return true; }, undefined, { icon: 'search', category: '上下文' });
 for (let n = 1; n <= 9; n++) C(`focusTab${n}`, n < 9 ? `切到第 ${n} 个终端标签` : '切到最后一个终端标签', () => term.focusTab(n), `Mod+${n}`, { hidden: n > 1 && n < 9, category: '终端', icon: 'terminal', enabled: needCtx });
 C('nextTab', '下一个标签', () => term.cycleTab(1), ['Mod+Shift+]', 'Ctrl+Tab'], { category: '终端', icon: 'chevron', enabled: needCtx });
 C('prevTab', '上一个标签', () => term.cycleTab(-1), ['Mod+Shift+[', 'Ctrl+Shift+Tab'], { category: '终端', icon: 'back', enabled: needCtx });
@@ -1426,7 +1462,6 @@ agents.setBrowserHooks({ shown: browser.tabShown, open: (tab, run) => browser.sh
 // FT10-03: a same-file hint names an Agent of any workspace; it opens like
 // a 「等你回答」 target (workspace, terminal, session pane).
 bus.on('goto-agent', (target) => focusAttention(target, attentionIO).catch((e) => toast(e.message, 'warn')));
-// Escape closes the drawer when nothing else wants it
 
 // ---------- boot ----------
 setPicker((wsId, ctx, target) => target
@@ -1496,7 +1531,10 @@ addContextProvider(({ q, checkTarget }) => {
 });
 sidebar.initSidebar(sideEl, {
   sessionDirectory: term.sessionDirectory,
-  pick: (wsId, ctx, hostID, opts) => openWorkspace(wsId, ctx, typeof hostID === 'string' ? hostID : activeHostID(), typeof hostID === 'object' ? hostID : opts),
+  pick: (wsId, ctx, hostID, opts) => {
+    dismissPanel();
+    return openWorkspace(wsId, ctx, typeof hostID === 'string' ? hostID : activeHostID(), typeof hostID === 'object' ? hostID : opts);
+  },
   prefetch: (t) => prefetch.hover(t),
   prefetchLeave: () => prefetch.leave(),
   newTerminal: newTerminalIn,
@@ -1672,6 +1710,7 @@ async function jumpTo(target, { local = false, intent = beginNavigation() } = {}
   return openAgentCard(card, () => !intent(), intent);
 }
 browser.initBrowser();
+if (compactWindow.matches) files.usePanelDrawer(true);
 files.initFileExplorer(filesPane);
 agentHistory.initAgentHistoryPanel(historyPane);
 initDelegatesPanel(delegatesPane);

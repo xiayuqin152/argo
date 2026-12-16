@@ -8,10 +8,19 @@ import { openPathMenu } from './path-menu.js';
 import { fileApiErrorMessage } from './file-api-error.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 
-export const rightPanel = () => app.settings.rightPanel === 'editor' ? 'files'
-  : app.settings.rightPanel || (app.settings.workspaceMode === 'session' ? 'none' : 'files');
+// A drawer in a small window is transient. Resizing or dismissing it must
+// not change the panel chosen for a full workspace.
+let drawer;
+export const rightPanel = () => drawer ?? (app.settings.rightPanel === 'editor' ? 'files'
+  : app.settings.rightPanel || (app.settings.workspaceMode === 'session' ? 'none' : 'files'));
+export function usePanelDrawer(compact) {
+  drawer = compact ? 'none' : undefined;
+  bus.emit('right-panel', rightPanel());
+}
 export function setRightPanel(mode) {
-  app.settings.rightPanel = mode; saveSettings(); bus.emit('right-panel', mode);
+  if (drawer !== undefined) drawer = mode;
+  else { app.settings.rightPanel = mode; saveSettings(); }
+  bus.emit('right-panel', mode);
 }
 
 let el, rootSelect, search, list, hint, nameBtn, contentBtn;

@@ -4559,7 +4559,11 @@ export function initTerminals(area) {
     type: 'button', title: '关闭代码区及所有文件', 'aria-label': '关闭代码区及所有文件',
     onclick: () => closePane(reader.dataset.reader),
   }, icon('x')));
-  const tabbar = h('div.tabbar', tabsEl, moreBtn, addBtn, tileJoinButton(), h('div.fill'), tabsEl.reader,
+  const showSidebar = h('button.icon-btn.show-sidebar', {
+    type: 'button', title: '打开侧栏', 'aria-label': '打开侧栏', 'aria-controls': 'sidebar',
+    onclick: () => bus.emit('run', 'focusSidebar'),
+  }, icon('sidebarLeft'));
+  const tabbar = h('div.tabbar', showSidebar, tabsEl, moreBtn, addBtn, tileJoinButton(), h('div.fill'), tabsEl.reader,
     h('div.tools',
       h('button.icon-btn.workspace-tools', { type: 'button', title: '工作区工具与窗格布局', 'aria-label': '工作区工具与窗格布局', 'aria-haspopup': 'menu', onclick: (e) => {
         const anchor = e.currentTarget;

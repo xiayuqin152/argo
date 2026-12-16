@@ -190,6 +190,26 @@ try {
     return bar.scrollWidth <= bar.clientWidth + 1 && current.scrollWidth <= current.clientWidth + 1;
   })()`), 'the filename is legible in a narrow pane');
   await shot('06-compact');
+  const prefs = 'JSON.stringify([__loom.app.ui.sidebarHidden, __loom.app.settings.rightPanel, __loom.app.settings.sidebarWidth, __loom.app.settings.filesPanelWidth])';
+  const wide = await ev(prefs);
+  await size(480, 684);
+  await until(`document.querySelector('#main').classList.contains('compact-panels') &&
+    document.querySelector('#center').clientWidth === innerWidth && document.querySelector('#files').hidden`, 'narrow window prioritizes the active file');
+  await shot('07-small');
+  await ev(`document.querySelector('.show-sidebar').click()`);
+  await until(`document.querySelector('#sidebar').clientWidth >= 240 && !document.querySelector('.panel-shade').hidden`, 'temporary workspace switcher');
+  await shot('08-projects');
+  await ev(`document.querySelector('.panel-shade').click()`);
+  await ev(`${code}.focus()`);
+  await letter('E', 10);
+  await until(`document.querySelector('#files').offsetWidth > 0 && document.querySelector('#files').getBoundingClientRect().right <= innerWidth + 1`, 'file tree opens without narrowing the document');
+  await shot('09-tree');
+  await ev(`${row('label.go')}.click()`);
+  await until(`${file('label.go', 1)} && document.querySelector('#files').hidden`, 'choosing a file dismisses the temporary panel');
+  await size(940, 690);
+  await until(`document.querySelector('#sidebar').offsetWidth && !document.querySelector('#files').hidden`, 'both columns restored after widening');
+  ok(await ev(prefs) === wide, 'temporary panel changes do not overwrite saved preferences');
+  await open('main.go', 3);
   await ev(`${code}.view.dispatch({ changes: { from: 0, insert: '// second\\n' } })`);
   const close = () => ev(`document.querySelector('.reader-close').click()`);
   const chooseClose = label => ev(`[...document.querySelectorAll('.dialog footer button')].find(b => b.textContent === '${label}').click()`);
