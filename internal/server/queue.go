@@ -1687,7 +1687,7 @@ func (s *Server) deliverContext(ctx context.Context, run, text string, opt Deliv
 		id = queueID()
 	}
 	it := queueItem{ID: id, Text: text, Images: images, Submit: opt.Submit, Source: opt.Source, Origin: opt.Origin, Target: opt.Target, attempt: opt.attempt, Created: time.Now().UTC()}
-	nativeChanged := false
+	queueChanged := false
 	if err := q.mu.LockContext(ctx); err != nil {
 		return DeliverResult{}, preWrite(err)
 	}
@@ -1776,12 +1776,12 @@ func (s *Server) deliverContext(ctx context.Context, run, text string, opt Deliv
 					// hold and promoted items) to disk; keep held in sync so a
 					// later enqueue error cannot roll back the committed promotion.
 					held = q.doc
-					nativeChanged = true
+					queueChanged = true
 				}
 			}
 			if pendingCount(q.doc.Items) == 0 && !q.laterDue(now) {
 				res, changed, err := h.deliverAsyncChat(ctx, run, q, t, it)
-				nativeChanged = nativeChanged || changed
+				queueChanged = queueChanged || changed
 				return res, err
 			}
 		}
@@ -1864,7 +1864,7 @@ func (s *Server) deliverContext(ctx context.Context, run, text string, opt Deliv
 			}
 			handled, changed, nativeErr := h.nativeDeliverMode(ctx, run, q, t, it, false)
 			if changed {
-				nativeChanged = true
+				queueChanged = true
 			}
 			if nativeErr != nil {
 				return DeliverResult{}, nativeErr
@@ -1884,7 +1884,9 @@ func (s *Server) deliverContext(ctx context.Context, run, text string, opt Deliv
 		// A native handoff, an input claim or a successful write must survive
 		// a failed receipt save. Restoring any of them would permit replay.
 		claimed := indexOf(q.doc.Items, it.ID)
-		if !slices.Contains(q.doc.Sent, it.ID) && (claimed < 0 || q.doc.Items[claimed].DeliveryUnknown == "" && q.doc.Items[claimed].Native == nil) {
+		if slices.Contains(q.doc.Sent, it.ID) || claimed >= 0 && (q.doc.Items[claimed].DeliveryUnknown != "" || q.doc.Items[claimed].Native != nil) {
+			queueChanged = true
+		} else {
 			q.doc.HeldAt, q.doc.HeldSession, q.doc.Items = held.HeldAt, held.HeldSession, held.Items
 		}
 		if interrupted {
@@ -1895,7 +1897,7 @@ func (s *Server) deliverContext(ctx context.Context, run, text string, opt Deliv
 	}
 	q.mu.Unlock()
 	if err != nil {
-		if nativeChanged {
+		if queueChanged {
 			h.changed(run, terms)
 		}
 		return res, err

@@ -768,6 +768,12 @@ func (h *queueHub) deliverPTY(ctx context.Context, q *runQueue, t target, it que
 			if err := q.save(run); err != nil {
 				return DeliverResult{}, markMaybeSent(err)
 			}
+			// An immediate send can lose its launch between the paste and
+			// Enter. The caller needs the refusal as well as a durable receipt.
+			var held errHeld
+			if opt.When == "now" && errors.As(err, &held) {
+				return DeliverResult{}, err
+			}
 			return DeliverResult{Item: &it, Queue: h.viewContext(ctx, run, q, t), Note: unknownDeliveryHold(it)}, nil
 		case errors.As(err, &notAt):
 			if steering {
