@@ -19,9 +19,9 @@ import (
 
 const (
 	// cacheVersion invalidates an index written by an incompatible scanner.
-	// Version 7 lost pending Codex splits and counted inherited calls.
-	// Its Claude entries remain valid.
-	cacheVersion = 8
+	// Versions 7 and 8 missed Codex cache corrections. Their Claude
+	// entries remain valid.
+	cacheVersion = 9
 	// headBytes bounds the prefix hash used to detect a replaced transcript
 	// without hashing a growing file on every scan.
 	headBytes = 4096
@@ -116,8 +116,7 @@ type fileState struct {
 	// Duplicates are messages skipped because another transcript owns them.
 	Duplicates []fileID
 	Errors     []UpstreamError
-	// Codex carries the last cumulative identity and its per-call charge
-	// so appended detail can adjust the original bucket after a restart.
+	// Codex carries the last charge even while the next split is pending.
 	Codex *providers.CodexTotal
 	// Claude is the last keyed message read from this transcript. It carries
 	// the counters needed to process split lines after an incremental read.
@@ -367,22 +366,18 @@ func appendFileState(dst []byte, f *fileState, rawIDs []byte) ([]byte, []byte, e
 		dst = append(dst, ']')
 	}
 	if c := f.Codex; c != nil {
-		dst = append(dst, `,"ct":{"t":`...)
-		dst = strconv.AppendInt(dst, c.Total, 10)
+		dst = append(dst, `,"ct":{"last":`...)
 		var err error
-		dst, err = appendCharge(dst, c.At, c.Model, c.CWD, c.Input, c.Output, c.CacheRead, c.CacheWrite)
+		dst, err = appendCodexCall(dst, &c.CodexCall)
 		if err != nil {
 			return dst, rawIDs, err
 		}
-		dst = append(dst, `,"q":`...)
-		dst = strconv.AppendUint(dst, uint64(c.Quality), 10)
-		if c.PendingRead != 0 {
-			dst = append(dst, `,"pr":`...)
-			dst = strconv.AppendInt(dst, c.PendingRead, 10)
-		}
-		if c.PendingWrite != 0 {
-			dst = append(dst, `,"pw":`...)
-			dst = strconv.AppendInt(dst, c.PendingWrite, 10)
+		if c.Charged != nil {
+			dst = append(dst, `,"b":`...)
+			dst, err = appendCodexCall(dst, c.Charged)
+			if err != nil {
+				return dst, rawIDs, err
+			}
 		}
 		dst = append(dst, '}')
 	}
@@ -400,6 +395,32 @@ func appendFileState(dst []byte, f *fileState, rawIDs []byte) ([]byte, []byte, e
 	return dst, rawIDs, nil
 }
 
+func appendCounter(dst []byte, key string, value int64) []byte {
+	if value == 0 {
+		return dst
+	}
+	return strconv.AppendInt(append(dst, key...), value, 10)
+}
+
+func appendCodexCall(dst []byte, c *providers.CodexCall) ([]byte, error) {
+	dst = append(dst, `{"t":`...)
+	dst = strconv.AppendInt(dst, c.Total, 10)
+	var err error
+	dst, err = appendCharge(dst, c.At, c.Model, c.CWD, c.Input, c.Output, c.CacheRead, c.CacheWrite)
+	if err != nil {
+		return dst, err
+	}
+	dst = append(dst, `,"q":`...)
+	dst = strconv.AppendUint(dst, uint64(c.Quality), 10)
+	dst = appendCounter(dst, `,"pr":`, c.PendingRead)
+	dst = appendCounter(dst, `,"pw":`, c.PendingWrite)
+	dst = appendCounter(dst, `,"bt":`, c.BaseTotal)
+	dst = appendCounter(dst, `,"bi":`, c.BaseInput)
+	dst = appendCounter(dst, `,"br":`, c.BaseRead)
+	dst = appendCounter(dst, `,"bw":`, c.BaseWrite)
+	return append(dst, '}'), nil
+}
+
 func appendCharge(dst []byte, at time.Time, model, cwd string, input, output, read, write int64) ([]byte, error) {
 	dst = append(dst, `,"at":`...)
 	dst, err := appendJSONTime(dst, at)
@@ -414,22 +435,10 @@ func appendCharge(dst []byte, at time.Time, model, cwd string, input, output, re
 		dst = append(dst, `,"c":`...)
 		dst = appendJSONString(dst, cwd)
 	}
-	if input != 0 {
-		dst = append(dst, `,"i":`...)
-		dst = strconv.AppendInt(dst, input, 10)
-	}
-	if output != 0 {
-		dst = append(dst, `,"o":`...)
-		dst = strconv.AppendInt(dst, output, 10)
-	}
-	if read != 0 {
-		dst = append(dst, `,"r":`...)
-		dst = strconv.AppendInt(dst, read, 10)
-	}
-	if write != 0 {
-		dst = append(dst, `,"w":`...)
-		dst = strconv.AppendInt(dst, write, 10)
-	}
+	dst = appendCounter(dst, `,"i":`, input)
+	dst = appendCounter(dst, `,"o":`, output)
+	dst = appendCounter(dst, `,"r":`, read)
+	dst = appendCounter(dst, `,"w":`, write)
 	return dst, nil
 }
 

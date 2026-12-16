@@ -122,6 +122,12 @@ func TestBudgetProgressCodexSparseTotals(t *testing.T) {
 	const b = `{"input_tokens":10000,"cached_input_tokens":8,"cache_write_input_tokens":4,"output_tokens":2,"total_tokens":10002}`
 	const sparse = `{"input_tokens":10000,"output_tokens":2}`
 	appendRecord(`{"type":"session_meta","payload":{"id":"root","model":"A"}}`)
+	count(`{"cached_input_tokens":12,"cache_write_input_tokens":4}`, `{"total_tokens":10002}`)
+	if v, err := s.agents.team(m.ID, ""); err != nil || v.Budget == nil || v.Budget.TokensKnown || v.Budget.CostKnown {
+		t.Fatalf("cache split before measured input: budget=%+v err=%v", v.Budget, err)
+	}
+	count(sparse, `{"total_tokens":10002}`)
+	check(1, 9990, 10002, 9997, 0)
 	count(a, a)
 	check(1, 9990, 10002, 9997, 0)
 	appendRecord(`{"type":"turn_context","payload":{"model":"B"}}`)
@@ -142,6 +148,18 @@ func TestBudgetProgressCodexSparseTotals(t *testing.T) {
 	saved, err := store.Manifest(m.ID)
 	if err != nil || saved.Budget == nil || saved.Budget.Notice == nil || saved.Budget.Notice.Kind != model.BudgetCost || saved.Budget.Notice.Value != 29997 {
 		t.Fatalf("persisted budget=%+v, err=%v", saved.Budget, err)
+	}
+	// Only B is corrected. Removing its cache write reduces the cost by
+	// four. Clearing its read moves eight tokens across the fresh limit.
+	count(`{"cache_write_input_tokens":0}`, `{"total_tokens":20004}`)
+	check(2, 19984, 20004, 29993, 1)
+	count(`{"cached_input_tokens":0}`, `{"total_tokens":20004}`)
+	check(2, 19992, 20004, 30005, 2)
+	s.agents.forget(nil)
+	check(2, 19992, 20004, 30005, 2)
+	saved, err = store.Manifest(m.ID)
+	if err != nil || saved.Budget == nil || saved.Budget.Notice == nil || saved.Budget.Notice.Kind != model.BudgetTokens || saved.Budget.Notice.Value != 19992 {
+		t.Fatalf("corrected budget=%+v, err=%v", saved.Budget, err)
 	}
 }
 

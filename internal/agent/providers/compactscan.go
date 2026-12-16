@@ -85,9 +85,7 @@ func (s *CompactionScanner) Read() (CompactionCount, error) {
 func (s *CompactionScanner) readMetadata() (manualMetadata, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var start int64
 	err := s.file.readRecords(func(line []byte) bool {
-		start = s.file.offset
 		if s.engine == "codex" {
 			return codexMetadataRelevant(line)
 		}
@@ -95,12 +93,12 @@ func (s *CompactionScanner) readMetadata() (manualMetadata, error) {
 	}, func(line []byte) error {
 		switch s.engine {
 		case "codex":
-			if bytes.Contains(line, []byte("ContextCompaction")) && isCodexCompaction(line) {
+			if bytes.Contains(line, []byte("ContextCompaction")) && isCodexCompaction(line, s.usage.startOrdinal) {
 				s.count++
 				return nil
 			}
-			if s.usage.readCodex(line) {
-				s.contextStart = start
+			if s.usage.readCodex(line, s.file.recordStart == 0) {
+				s.contextStart = s.file.recordStart
 			}
 		case "claude":
 			if isClaudeCompaction(line) {
@@ -162,7 +160,8 @@ func claudeCompactionRelevant(line []byte) bool {
 // codexRecordKinds decodes the same levels as codexLeadingTypes when
 // record fields appear in a different order.
 type codexRecordKinds struct {
-	Type    string `json:"type"`
+	Type    string  `json:"type"`
+	Ordinal float64 `json:"ordinal"`
 	Payload struct {
 		Type string `json:"type"`
 		Item struct {
@@ -173,9 +172,9 @@ type codexRecordKinds struct {
 
 // isCodexCompaction recognises event_msg/item_completed whose item is a
 // ContextCompaction, the same record codexCollector.apply counts.
-func isCodexCompaction(line []byte) bool {
+func isCodexCompaction(line []byte, start codexHistoryStart) bool {
 	var r codexRecordKinds
-	if json.Unmarshal(line, &r) != nil {
+	if json.Unmarshal(line, &r) != nil || start.inherited(r.Ordinal) {
 		return false
 	}
 	return r.Type == "event_msg" && r.Payload.Type == "item_completed" && r.Payload.Item.Type == "ContextCompaction"

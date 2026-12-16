@@ -240,8 +240,12 @@ func TestWriteCacheFileParityAndRoundTrip(t *testing.T) {
 			Offset:   4096,
 			Size:     4096,
 			MTime:    ts2,
-			Codex: &providers.CodexTotal{Total: 1300, At: ts2, Model: "A", CWD: "/work/a",
-				UsageCounters: providers.UsageCounters{Input: 700, CacheRead: 200, CacheWrite: 100, Output: 300, Quality: providers.UsageComponents}},
+			Codex: &providers.CodexTotal{
+				CodexCall: providers.CodexCall{Total: 1800, BaseTotal: 1300, BaseInput: 1000, BaseRead: 200, BaseWrite: 100, At: ts2, Model: "B", CWD: "/work/b",
+					UsageCounters: providers.UsageCounters{PendingRead: 30, PendingWrite: 10}},
+				Charged: &providers.CodexCall{Total: 1300, At: ts2, Model: "A", CWD: "/work/a",
+					UsageCounters: providers.UsageCounters{Input: 700, CacheRead: 200, CacheWrite: 100, Output: 300, Quality: providers.UsageComponents}},
+			},
 		},
 		"/work/expired/zero.jsonl": {
 			Engine: "claude",

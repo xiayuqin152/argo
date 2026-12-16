@@ -1693,6 +1693,7 @@ type manualUsagePatch struct {
 	hasWindow    bool
 	window       int
 	balances     manualCodexBalances
+	startOrdinal codexHistoryStart
 }
 
 // Keep the balance before the last measured call so repeats can refine
@@ -1706,23 +1707,24 @@ func (b *manualCodexBalances) advance(total, last codexTokens) {
 		return
 	}
 	base, prev := b.total, b.pending
-	if b.pending.Gross == 0 && total.replayOf(b.total) {
+	replay := total.replayOf(b.total)
+	if replay {
 		base, prev = b.base, b.total
-		total = total.withAmounts(prev)
 	}
-	total, matched := total.withLast(base, last)
-	if total.replayOf(prev) {
-		total = total.withReplay(prev)
-	}
+	total, matched := total.withLast(base, last, prev)
 	if !total.hasInput {
 		b.pending = total
 		return
 	}
 	// A bounded tail can carry an older split only across a known gain.
 	if matched {
-		total = total.withCache(base).normalized()
+		total = total.withCache(base)
 	}
-	b.base, b.total, b.pending = base, total, codexTokens{}
+	b.base, b.total = base, total.normalized()
+	// Refining the last charge must leave the next split available.
+	if !replay {
+		b.pending = codexTokens{}
+	}
 }
 
 type manualClaudeUsageRecord struct {
@@ -1750,11 +1752,13 @@ type manualCodexSettings struct {
 }
 
 type manualCodexUsageRecord struct {
-	Type      string `json:"type"`
-	Timestamp string `json:"timestamp"`
+	Type      string  `json:"type"`
+	Ordinal   float64 `json:"ordinal"`
+	Timestamp string  `json:"timestamp"`
 	Payload   *struct {
 		Type string `json:"type"`
 		manualCodexSettings
+		HistoryStart   codexHistoryStart    `json:"subagent_history_start_ordinal"`
 		ThreadSettings *manualCodexSettings `json:"thread_settings"`
 		Info           *struct {
 			codexModelFields
@@ -1790,9 +1794,14 @@ func manualCodexUsageRelevant(line []byte) bool {
 }
 
 // readCodex reports whether this record supplied the current context.
-func (p *manualUsagePatch) readCodex(line []byte) (contextUpdated bool) {
+func (p *manualUsagePatch) readCodex(line []byte, first bool) (contextUpdated bool) {
 	var rec manualCodexUsageRecord
 	if json.Unmarshal(line, &rec) != nil || rec.Payload == nil {
+		return false
+	}
+	if first && rec.Type == "session_meta" {
+		p.startOrdinal = rec.Payload.HistoryStart
+	} else if p.startOrdinal.inherited(rec.Ordinal) {
 		return false
 	}
 	if rec.Type != "event_msg" || rec.Payload.Type != "token_count" {
@@ -1827,20 +1836,30 @@ func (p *manualUsagePatch) readCodex(line []byte) (contextUpdated bool) {
 	return contextUpdated
 }
 
-func (s *manualUsageState) applyRecords(engine string, b []byte) {
+// Report whether this tail itself declared a model. The child's header is
+// a fallback, so it must not prevent widening the tail to find a later pick.
+func (s *manualUsageState) applyRecords(engine string, b []byte, prefix *manualUsagePatch) bool {
 	patch := manualUsagePatch{balances: s.balances}
-	patch.readRecords(engine, b)
+	if prefix != nil {
+		patch.startOrdinal = prefix.startOrdinal
+	}
+	patch.readRecords(engine, b, prefix == nil)
+	declared := patch.hasModel
+	if prefix != nil && prefix.startOrdinal > 0 && prefix.hasModel && !declared && !s.modelDeclared {
+		patch.hasModel, patch.model = true, prefix.model
+	}
 	s.applyUsagePatch(patch)
+	return declared
 }
 
-func (patch *manualUsagePatch) readRecords(engine string, b []byte) {
+func (patch *manualUsagePatch) readRecords(engine string, b []byte, fromStart bool) {
 	switch engine {
 	case "codex":
 		// The bounded tail needs the same preceding balance as the
 		// metadata scanner. Process both in transcript order.
 		remaining := len(b)
 		for line := range bytes.Lines(b) {
-			if manualCodexUsageRelevant(line) && patch.readCodex(line) {
+			if manualCodexUsageRelevant(line) && patch.readCodex(line, fromStart && remaining == len(b)) {
 				patch.contextBytes = int64(remaining)
 			}
 			remaining -= len(line)
@@ -1936,14 +1955,9 @@ func (s *manualUsageState) applyUsagePatch(p manualUsagePatch) {
 // Compactions starts unknown: manualAnalysis fills it from the incremental
 // CompactionScanner, which can prove the whole session's count unlike a tail.
 func usageFromRecords(engine string, b []byte) (model.Usage, bool) {
-	s := usageAndEffortFromRecords(engine, b)
-	return s.usage, s.hasUsage
-}
-
-func usageAndEffortFromRecords(engine string, b []byte) manualUsageState {
 	s := manualUsageState{usage: model.Usage{Compactions: -1}}
-	s.applyRecords(engine, b)
-	return s
+	s.applyRecords(engine, b, nil)
+	return s.usage, s.hasUsage
 }
 
 // The Codex pass keeps the session's usage. The Claude title pass saves
@@ -2006,7 +2020,7 @@ func (r *manualTitleReader) read() (string, bool, manualMetadata, error) {
 				return false
 			}
 			var p manualUsagePatch
-			p.readRecords("claude", line)
+			p.readRecords("claude", line, false)
 			if p.hasContext {
 				r.meta.patch, r.meta.imageEnd = p, end
 			}
@@ -2082,7 +2096,7 @@ func (e *manualFileEntry) readUsageTail(engine string, f *os.File, meta manualMe
 		if e.hasUsage {
 			e.contextBytes += int64(len(delta))
 		}
-		e.applyRecords(engine, delta)
+		e.applyRecords(engine, delta, &meta.patch)
 		return nil
 	}
 
@@ -2104,12 +2118,15 @@ func (e *manualFileEntry) readUsageTail(engine string, f *os.File, meta manualMe
 		copy(buf[n:], tail)
 		tail = buf
 		data := e.completeUsageLines(buf, start)
+		var prefix *manualUsagePatch
 		if start > 0 {
 			// Discard the leading fragment of a record.
 			data = data[bytes.IndexByte(data, '\n')+1:]
+			prefix = &meta.patch
 		}
-		e.manualUsageState = usageAndEffortFromRecords(engine, data)
-		if start == floor || e.hasUsage && (meta.Known || engine != "codex" || e.modelDeclared) {
+		e.manualUsageState = manualUsageState{usage: model.Usage{Compactions: -1}}
+		declared := e.applyRecords(engine, data, prefix)
+		if start == floor || e.hasUsage && (meta.Known || engine != "codex" || declared) {
 			break
 		}
 	}

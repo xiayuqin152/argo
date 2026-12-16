@@ -1133,7 +1133,7 @@ func readItem(ctx context.Context, it scanItem) scanReadResult {
 	reset := false
 	scanner := providers.NewUsageScanner(it.home.Engine, it.path, offset, model, cwd)
 	if codex != nil {
-		scanner.ResumeCodexTotal(*codex, true)
+		scanner.ResumeCodexTotal(*codex, codex.Total > 0)
 	}
 	if claude != nil {
 		scanner.ResumeClaudeMessage(*claude)
@@ -1154,11 +1154,21 @@ func readItem(ctx context.Context, it scanItem) scanReadResult {
 	res.offset = scanner.Offset()
 	res.model = scanner.Model()
 	res.cwd = scanner.CWD()
-	if total, ok := scanner.CodexTotal(); ok {
+	if it.home.Engine == "codex" {
+		// Preserve a scanned zero balance too. An append after just the
+		// header has a known prefix, unlike a tail read at an arbitrary offset.
+		total, ok := scanner.CodexTotal()
 		// Match mergeItem's fallback now. A later append changes the mtime
 		// and must not move a signed adjustment to a different day.
-		if total.At.IsZero() && res.info != nil {
-			total.At = res.info.ModTime()
+		if ok && res.info != nil {
+			if total.At.IsZero() {
+				total.At = res.info.ModTime()
+			}
+			if c := total.Charged; c != nil && c.At.IsZero() {
+				charge := *c
+				charge.At = res.info.ModTime()
+				total.Charged = &charge
+			}
 		}
 		res.codex = &total
 	}
@@ -1510,7 +1520,7 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 	if json.Unmarshal(b, &c) != nil || c.Files == nil {
 		return map[string]*fileState{}
 	}
-	if c.Version != cacheVersion && c.Version != 7 {
+	if c.Version != cacheVersion && c.Version != 7 && c.Version != 8 {
 		return map[string]*fileState{}
 	}
 	if c.TZ != tz {
@@ -1526,8 +1536,8 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 		}
 	}
 	for path, st := range c.Files {
-		// The v7 aggregates cannot identify which Codex calls were affected.
-		if st == nil || c.Version == 7 && st.Engine == "codex" {
+		// Older aggregates cannot identify which Codex calls were affected.
+		if st == nil || c.Version != cacheVersion && st.Engine == "codex" {
 			delete(c.Files, path)
 			continue
 		}

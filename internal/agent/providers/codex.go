@@ -381,31 +381,40 @@ func (t codexTokens) withAmounts(older codexTokens) codexTokens {
 	return t
 }
 
-// Fill only missing fields. The input can arrive after the cache split.
-func (t codexTokens) withReplay(older codexTokens) codexTokens {
-	return t.withAmounts(older).withCache(older).measured()
+// The last call must account for the whole increase. A cache-only
+// update has no size of its own, so the thread total identifies it.
+func (t codexTokens) matches(base, last codexTokens) bool {
+	gain := t.Gross - base.Gross
+	split := last.Gross == 0 && !last.hasInput && !last.hasOutput && (last.Cached || last.Written)
+	return gain > 0 && (split || gain == last.Gross || gain == last.Input+last.Output) &&
+		(!t.hasInput || !last.hasInput || t.Input-base.Input == last.Input) &&
+		(!t.hasOutput || !last.hasOutput || t.Output-base.Output == last.Output)
 }
 
-// Only a call accounting for the entire increase can fill missing fields
-// on the cumulative report. A cache-only split must wait for its input.
-func (t codexTokens) withLast(base, last codexTokens) (codexTokens, bool) {
-	gain := t.Gross - base.Gross
-	if gain <= 0 || gain != last.Gross && gain != last.Input+last.Output {
-		return t, false
+// Combine the current fields before carrying forward omitted ones. Bound
+// late splits against this call's input so they cannot consume older calls.
+func (t codexTokens) withLast(base, last, prev codexTokens) (codexTokens, bool) {
+	replay := t.replayOf(prev)
+	if replay {
+		t = t.withAmounts(prev)
 	}
-	if t.hasInput && last.hasInput && t.Input-base.Input != last.Input ||
-		t.hasOutput && last.hasOutput && t.Output-base.Output != last.Output {
-		return t, false
+	matched := t.matches(base, last)
+	if matched {
+		last.Input += base.Input
+		last.Output += base.Output
+		last.Read += base.Read
+		last.Write += base.Write
+		t = t.withAmounts(last).withCache(last)
 	}
-	if !last.hasInput && t.hasInput {
-		last.Input = max(0, t.Input-base.Input)
-		last = last.normalized()
+	if replay {
+		t = t.withCache(prev)
 	}
-	last.Input += base.Input
-	last.Output += base.Output
-	last.Read += base.Read
-	last.Write += base.Write
-	return t.withReplay(last), true
+	if matched && t.hasInput {
+		input := max(0, t.Input-base.Input)
+		t.Read = min(t.Read, base.Read+input)
+		t.Write = min(t.Write, base.Write+input-max(0, t.Read-base.Read))
+	}
+	return t, matched
 }
 
 func (s *codexSpend) observe(u *model.Usage, total, last codexTokens, infoModel string) {
@@ -413,21 +422,15 @@ func (s *codexSpend) observe(u *model.Usage, total, last codexTokens, infoModel 
 		return // no call to attribute, including an empty last_token_usage
 	}
 	replay := total.replayOf(s.total)
-	base, name := s.total, s.lastModel
-	miss := last.miss()
+	hasRead := total.Cached || last.Cached
+	base, prev, name := s.total, s.pendingTotal, s.lastModel
 	if replay {
-		base = s.base
-		total = total.withAmounts(s.total)
-		if !last.Cached || last.Input == 0 {
-			// A partial replay has no new per-call hit ratio.
-			miss = s.lastMiss
-		}
+		base, prev = s.base, s.total
 	}
-	total, _ = total.withLast(base, last)
+	total, matched := total.withLast(base, last, prev)
 	if !replay {
 		if s.pending && total.replayOf(s.pendingTotal) {
 			name = s.pendingModel // detail can arrive after a picker change
-			total = total.withReplay(s.pendingTotal)
 		} else {
 			name = s.chargeModel(u, infoModel)
 		}
@@ -436,6 +439,15 @@ func (s *codexSpend) observe(u *model.Usage, total, last codexTokens, infoModel 
 			s.pendingModel, s.pendingTotal = name, total
 			return
 		}
+		s.pendingTotal = codexTokens{}
+	}
+	miss := last.miss()
+	if matched && total.Cached && (!replay || hasRead) {
+		// A late read refines the miss. A carried thread balance alone
+		// says nothing about this call's cache hit rate.
+		miss = (codexTokens{Input: total.Input - base.Input, Read: total.Read - base.Read, Cached: true}).miss()
+	} else if replay && (!last.Cached || last.Input == 0) {
+		miss = s.lastMiss
 	}
 	if total.Gross >= s.total.Gross {
 		total = total.withCache(s.total)
@@ -2392,10 +2404,11 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		f.created = at
 	}
 	pb, hasPayload := codexTrimObject(env.Payload)
+	inherited := f.startOrdinal.inherited(env.Ordinal)
 
 	switch env.Type {
 	case "turn_context":
-		if hasPayload {
+		if hasPayload && !inherited {
 			var tc struct {
 				codexModelFields
 				TurnID            string `json:"turn_id"`
@@ -2467,7 +2480,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		}
 		return nil
 	case "event_msg":
-		if hasPayload {
+		if hasPayload && !inherited {
 			pt, err := codexPayloadType(pb)
 			if err != nil {
 				return err
@@ -2509,11 +2522,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 
 	// Apply startOrdinal and rootAfter cuts before decoding Payload; on cut
 	// records only inspect response_item user messages carrying AGENTS.md rules.
-	cut := f.startOrdinal.inherited(env.Ordinal)
-	if !cut && id == c.rootID && !c.rootAfter.IsZero() && (at.IsZero() || at.Before(c.rootAfter)) {
-		cut = true
-	}
-	if cut {
+	if inherited || id == c.rootID && !c.rootAfter.IsZero() && (at.IsZero() || at.Before(c.rootAfter)) {
 		if env.Type == "response_item" && !env.Metadata.CompactionOutput && hasPayload && bytes.Contains(pb, codexAgentsHeaderBytes) {
 			var msg struct {
 				Type    string      `json:"type"`
@@ -3135,17 +3144,22 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 	if id == c.rootID && !at.IsZero() && (c.rootAfter.IsZero() || !at.Before(c.rootAfter)) && (f.created.IsZero() || at.Before(f.created)) {
 		f.created = at
 	}
-	f.spend.setModel(&a.Usage, codexCurrentModel(o))
-	if effort := codexCurrentEffort(o); effort != "" {
-		a.Effort = effort
-	}
+	ordinal, _ := o["ordinal"].(float64)
+	inherited := f.startOrdinal.inherited(ordinal)
 	// Model settings are metadata, not Agent activity. In particular, picking a
 	// model after task_complete must leave the session's done state untouched.
-	if kind == "turn_context" && str(p["turn_id"]) != "" {
-		f.answerTurn = str(p["turn_id"])
-		f.identifyTurn(f.answerTurn)
-	}
 	if kind == "turn_context" || kind == "event_msg" && str(p["type"]) == "thread_settings_applied" {
+		if inherited {
+			return
+		}
+		f.spend.setModel(&a.Usage, codexCurrentModel(o))
+		if effort := codexCurrentEffort(o); effort != "" {
+			a.Effort = effort
+		}
+		if kind == "turn_context" && str(p["turn_id"]) != "" {
+			f.answerTurn = str(p["turn_id"])
+			f.identifyTurn(f.answerTurn)
+		}
 		return
 	}
 	if kind == "session_meta" {
@@ -3187,8 +3201,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			f.rules = r
 		}
 	}
-	ordinal, _ := o["ordinal"].(float64)
-	if f.startOrdinal.inherited(ordinal) {
+	if inherited {
 		return
 	}
 	if id == c.rootID && !c.rootAfter.IsZero() && (at.IsZero() || at.Before(c.rootAfter)) {

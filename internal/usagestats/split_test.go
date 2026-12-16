@@ -107,7 +107,7 @@ func TestOldCacheRebuildsAllFiles(t *testing.T) {
 	c := readCacheFile(t, state)
 	day := dayNumber(fixedNow(), time.Local)
 	c.Version = 6
-	c.Files[xf].Codex = &providers.CodexTotal{Total: 1100}
+	c.Files[xf].Codex = &providers.CodexTotal{CodexCall: providers.CodexCall{Total: 1100}}
 	c.Files[cf].Claude = nil
 	c.Files[cf].Buckets = []aggregate{{Day: day, Model: "kiro/claude-opus-5-5", CWD: "/work/proj-a", Input: 10, CacheRead: 1000, Requests: 1}}
 	c.Files[xf].Buckets = []aggregate{{Day: day, Model: "gpt-5-codex", CWD: "/work/proj-b", Input: 777777, Requests: 1}}

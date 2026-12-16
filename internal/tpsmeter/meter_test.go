@@ -938,3 +938,50 @@ func TestCodexCacheReplayKeepsCall(t *testing.T) {
 		t.Fatalf("replay replaced the later dispatch: %+v", p)
 	}
 }
+
+func TestCodexCacheBeforeInputAndCumulativeCorrection(t *testing.T) {
+	count := func(sec float64, last, total line) line {
+		return codex(sec, "event_msg", line{"type": "token_count", "info": line{
+			"last_token_usage": last, "total_token_usage": total}})
+	}
+	path := transcript(t, "rollout.jsonl", codex(0, "session_meta", line{"id": "root"}))
+	header, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A backfill starts at a turn. The first measured call accounts for
+	// the entire thread balance, so later cache deltas have a known base.
+	write(t, path, codex(0, "turn_context", line{"model": "A"}),
+		count(1, line{"cached_input_tokens": 4, "cache_write_input_tokens": 3}, line{"total_tokens": 23}))
+	m := NewMeter()
+	scanner := providers.NewRateScanner("codex", path, header.Size())
+	poll := func() History {
+		t.Helper()
+		events, err := scanner.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Apply(path, "codex", "codex", events, at(10))
+		return m.History(at(0), at(10), time.Minute, DimNone, nil)
+	}
+	if h := poll(); h.Stats.Requests != 0 || h.Usage.Requests[0] != 0 || len(m.Sources(at(0), at(10))) != 0 {
+		t.Errorf("pending split counted as a request: %+v", h.Usage)
+	}
+	last := line{"input_tokens": 10, "output_tokens": 7}
+	write(t, path, codex(2, "turn_context", line{"model": "B"}),
+		count(3, line{"input_tokens": 16, "output_tokens": 7}, line{"total_tokens": 23}),
+		count(4, last, line{"total_tokens": 40, "cached_input_tokens": 9, "cache_write_input_tokens": 5}))
+	check := func(input, read int64) {
+		t.Helper()
+		h := poll()
+		a, b := m.sources[path].totals[23], m.sources[path].totals[40]
+		if h.Stats.Requests != 2 || h.Usage.Requests[0] != 2 || a == nil || a.Model != "A" || a.Input != 9 ||
+			a.CacheRead != 4 || a.CacheWrite != 3 || b == nil || b.Model != "B" || b.Input != input || b.CacheRead != read || b.CacheWrite != 2 {
+			t.Fatalf("usage=%+v A=%+v B=%+v", h.Usage, a, b)
+		}
+	}
+	check(3, 5)
+	// The thread retains A's four cache reads. Only B's read is cleared.
+	write(t, path, codex(5, "turn_context", line{"model": "C"}), count(6, last, line{"total_tokens": 40, "cached_input_tokens": 4}))
+	check(8, 0)
+}

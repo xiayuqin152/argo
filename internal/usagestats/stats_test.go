@@ -409,15 +409,6 @@ func TestCodexSubagentCacheUpgrade(t *testing.T) {
 	s := newTestService(t, claude, home, "")
 	scan(t, s)
 	s.Close()
-	// Recreate v7's double charge with unchanged transcript stamps.
-	old := readCacheFile(t, s.statePath)
-	old.Version = 7
-	old.Files[child].Buckets, old.Files[child].Codex = old.Files[root].Buckets, old.Files[root].Codex
-	b, err := json.Marshal(old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeFile(t, s.statePath, string(b))
 	reopen := func() *Service {
 		t.Helper()
 		svc, err := New(s.opts)
@@ -427,13 +418,31 @@ func TestCodexSubagentCacheUpgrade(t *testing.T) {
 		t.Cleanup(svc.Close)
 		return svc
 	}
-	upgraded := reopen()
-	if cached := upgraded.loadCache(upgraded.loc, upgraded.tz); cached[other] == nil || cached[child] != nil {
-		t.Fatalf("expected to reuse only the Claude cursor, got %v", cached)
-	}
-	scan(t, upgraded)
-	if got := upgraded.Summary(1).Totals; got.Requests != 2 || got.Total != 27 || len(upgraded.files[child].Buckets) != 0 {
-		t.Fatalf("inherited request survived rebuild: %+v", got)
+	// With unchanged stamps, v7 may contain a copied parent charge and
+	// v8 may omit a cache split. Both need a fresh Codex scan.
+	for _, version := range []int{7, 8} {
+		old := readCacheFile(t, s.statePath)
+		old.Version = version
+		if version == 7 {
+			old.Files[child].Buckets, old.Files[child].Codex = old.Files[root].Buckets, old.Files[root].Codex
+		} else {
+			b := &old.Files[root].Buckets[0]
+			b.Input, b.CacheRead = b.Input+b.CacheRead, 0
+		}
+		data, err := json.Marshal(old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, s.statePath, string(data))
+		upgraded := reopen()
+		if cached := upgraded.loadCache(upgraded.loc, upgraded.tz); cached[other] == nil || cached[child] != nil || cached[root] != nil {
+			t.Fatalf("v%d: expected to reuse only the Claude cursor, got %v", version, cached)
+		}
+		scan(t, upgraded)
+		if got := upgraded.Summary(1).Totals; got.Requests != 2 || got.Total != 27 || got.CacheRead != 8 || len(upgraded.files[child].Buckets) != 0 {
+			t.Fatalf("v%d: stale charge survived rebuild: %+v", version, got)
+		}
+		upgraded.Close()
 	}
 	resumed := reopen()
 	scan(t, resumed)
@@ -453,6 +462,105 @@ func TestCodexSubagentCacheUpgrade(t *testing.T) {
 	}
 }
 
+func codexUsageRecord(stamp, last, total string) string {
+	return `{"type":"event_msg","timestamp":"` + stamp + `","payload":{"type":"token_count","info":{"last_token_usage":` + last + `,"total_token_usage":` + total + `}}}` + "\n"
+}
+
+func TestCodexFlatCursorUpgrade(t *testing.T) {
+	s := newTestService(t, t.TempDir(), t.TempDir(), "")
+	defer s.Close()
+	// Early v8 can have an extra charge even when the final call is complete.
+	writeFile(t, s.statePath, `{"version":8,"tz":"CST","files":{
+		"old":{"e":"codex","ct":{"t":40,"q":2}},
+		"noTotal":{"e":"codex"},
+		"other":{"e":"claude"}
+	}}`)
+	if c := s.loadCache(s.loc, s.tz); c["old"] != nil || c["noTotal"] != nil || c["other"] == nil {
+		t.Fatalf("unexpected cursors after upgrade: %v", c)
+	}
+}
+
+func TestCodexReplayWhileNextCallPending(t *testing.T) {
+	const before = "2026-11-01T23:59:52+08:00"
+	const after = "2026-11-02T00:00:02+08:00"
+	const first = `{"input_tokens":16,"output_tokens":7,"cached_input_tokens":4,"cache_write_input_tokens":3,"total_tokens":23}`
+	const total = `{"total_tokens":40}`
+	a := codexUsageRecord(before, first, first)
+	pending := codexUsageRecord(after, `{"cached_input_tokens":6,"cache_write_input_tokens":2}`, total)
+	b := codexUsageRecord(after, `{"input_tokens":13,"output_tokens":4}`, total)
+	home := t.TempDir()
+	path := filepath.Join(home, "sessions", "2026", "11", "01", "rollout-root.jsonl")
+	pad := line(map[string]string{"type": "response_item", "data": strings.Repeat("x", headBytes)})
+	writeFile(t, path, codexMeta(before, "/a", "A")+pad+a+codexTurn(after, "/b", "B")+pending)
+	cfg := writePriceConfig(t, `{"usage":{"pricing":{
+		"A":{"input":1000000,"output":2000000,"cache_read":3000000,"cache_write":5000000},
+		"B":{"input":11000000,"output":13000000,"cache_read":17000000,"cache_write":19000000}
+	}}}`)
+	s := newTestService(t, t.TempDir(), home, cfg)
+	check := func(requests, tokens int64, yesterday, today float64) {
+		t.Helper()
+		scan(t, s)
+		got := s.Summary(2)
+		session, err := s.SessionUsage("codex", home, "", "root")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, g := range []Bucket{got.Totals, session.Bucket} {
+			if g.Requests != requests || g.Total != tokens || g.Cost == nil || *g.Cost != yesterday+today || g.CostPartial {
+				t.Fatalf("want requests=%d tokens=%d cost=%g, got %+v", requests, tokens, yesterday+today, g)
+			}
+		}
+		if d := got.Daily[0]; d.Requests != 1 || d.Total != 23 || d.Cost == nil || *d.Cost != yesterday {
+			t.Fatalf("previous charge moved: %+v", got.Daily)
+		}
+	}
+	check(1, 23, 50, 0)
+	s.Close()
+	var err error
+	s, err = New(s.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	check(1, 23, 50, 0)
+	if !s.lastCacheSave.IsZero() {
+		t.Fatal("unchanged pending cursor was rebuilt")
+	}
+	appendFile(t, path, a+pending+a+codexTurn(after, "/c", "A"))
+	check(1, 23, 50, 0)
+	// A provisional estimate and output still leave B's input pending.
+	appendFile(t, path, codexUsageRecord(after, `{"total_tokens":17}`, total)+a)
+	check(2, 40, 50, 187)
+	clearSplit := codexUsageRecord(after, `{"cached_input_tokens":0,"cache_write_input_tokens":0}`, total)
+	appendFile(t, path, clearSplit+a+pending+codexUsageRecord(after, `{"output_tokens":4}`, total)+a)
+	check(2, 27, 50, 52)
+	// A late correction belongs to yesterday's A. B still owns its split.
+	previous := s.files[path].Codex
+	appendFile(t, path, codexUsageRecord(after, `{"cached_input_tokens":0}`, `{"total_tokens":23}`))
+	check(2, 27, 42, 52)
+	if previous.Charged == nil || previous.Charged.CacheRead != 4 {
+		t.Fatal("correction changed the previous index snapshot")
+	}
+	// Restore A's split, then finish B without repeating either charge.
+	appendFile(t, path, a+b+b)
+	check(2, 40, 50, 247)
+	if s.files[path].Codex.Charged != nil {
+		t.Fatal("completed call retained the preceding charge")
+	}
+	for _, bucket := range s.files[path].Buckets {
+		if bucket.Model == "A" && bucket.CWD != "/a" || bucket.Model == "B" && bucket.CWD != "/b" {
+			t.Fatalf("wrong directory: %+v", bucket)
+		}
+	}
+	// Clear B's split, then charge and refine a new call under A.
+	appendFile(t, path, clearSplit)
+	check(2, 40, 50, 195)
+	appendFile(t, path, codexTokensCumulative(after, 3, 1, 2, 32, 5, 13))
+	check(3, 45, 50, 204)
+	appendFile(t, path, codexTokensCumulative(after, 3, 0, 2, 32, 4, 13))
+	check(3, 45, 50, 202)
+}
+
 func TestCodexLateDetailAcrossScans(t *testing.T) {
 	const before = "2026-11-01T23:59:59+08:00"
 	const after = "2026-11-02T00:00:01+08:00"
@@ -461,9 +569,6 @@ func TestCodexLateDetailAcrossScans(t *testing.T) {
 	const partial = `{"input_tokens":10,"cached_input_tokens":5,"output_tokens":7,"total_tokens":17}`
 	const split = `{"cached_input_tokens":5,"cache_write_input_tokens":2}`
 	const measured = `{"input_tokens":10,"output_tokens":7,"total_tokens":17}`
-	count := func(stamp, last, total string) string {
-		return `{"type":"event_msg","timestamp":"` + stamp + `","payload":{"type":"token_count","info":{"last_token_usage":` + last + `,"total_token_usage":` + total + `}}}` + "\n"
-	}
 	for _, tc := range []struct {
 		name, first, firstTotal, detail, total string
 		initialRequests                        int64
@@ -472,22 +577,32 @@ func TestCodexLateDetailAcrossScans(t *testing.T) {
 		{"expanded", compact, compact, full, full, 1},
 		{"cache_write", partial, partial, full, full, 1},
 		{"cache_before_input", split, compact, measured, measured, 0},
+		{"cache_with_measured_total", split, measured, measured, measured, 1},
+		{"write_from_total", `{"cached_input_tokens":5}`, compact, measured, full, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			path := filepath.Join(home, "sessions", "2026", "11", "02", "rollout-s1.jsonl")
 			pad := line(map[string]string{"type": "response_item", "data": strings.Repeat("x", headBytes)})
-			writeFile(t, path, pad+codexTurn(before, "/work/proj-a", "A")+count(before, tc.first, tc.firstTotal))
+			writeFile(t, path, pad+codexTurn(before, "/work/proj-a", "A"))
 			cfg := writePriceConfig(t, `{"usage":{"pricing":{"A":{"input":1000000,"output":2000000,"cache_read":3000000,"cache_write":5000000},"B":{"input":11000000}}}}`)
-			warm := newTestService(t, t.TempDir(), home, cfg)
+			// A restart can separate the initial selection from the first call.
+			seed := newTestService(t, t.TempDir(), home, cfg)
+			scan(t, seed)
+			seed.Close()
+			warm, err := New(seed.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer warm.Close()
+			appendFile(t, path, codexUsageRecord(before, tc.first, tc.firstTotal))
 			scan(t, warm)
 			if initial, err := warm.SessionUsage("codex", home, "", "s1"); err != nil || initial.Total != 17*tc.initialRequests || initial.Requests != tc.initialRequests ||
 				warm.Summary(2).Totals.Requests != tc.initialRequests {
-				t.Fatalf("initial session: %+v err=%v", initial, err)
+				t.Fatalf("initial session: %+v history=%+v err=%v", initial, warm.Summary(2).Totals, err)
 			}
 			// Persist a cursor after the model and cwd changed, inside an unfinished replay.
-			detail := count(after, tc.detail, tc.total)
+			detail := codexUsageRecord(after, tc.detail, tc.total)
 			appendFile(t, path, codexTurn(after, "/work/proj-b", "B")+detail[:20])
 			scan(t, warm)
 			if err := warm.Flush(); err != nil {
@@ -502,7 +617,7 @@ func TestCodexLateDetailAcrossScans(t *testing.T) {
 			if !resumed.lastCacheSave.IsZero() || resumed.files[path].Offset != warm.files[path].Offset {
 				t.Fatal("restart did not reuse the cursor before the partial line")
 			}
-			appendFile(t, path, detail[20:]+count(after, partial, compact)+detail)
+			appendFile(t, path, detail[20:]+codexUsageRecord(after, partial, compact)+detail)
 			info, err := os.Stat(path)
 			if err != nil || classify(path, warm.files[path], info, fixedNow().AddDate(0, 0, -30)) != actionAppend {
 				t.Fatalf("expected incremental read: %v", err)
@@ -604,6 +719,47 @@ func TestCodexCacheReplayAcrossRestarts(t *testing.T) {
 			if b.Total != 17 || b.Requests != 1 || [4]int64{b.Input, b.Output, b.CacheRead, b.CacheWrite} != step.want {
 				t.Fatalf("%s: %+v want=%v", step.usage, b, step.want)
 			}
+		}
+	}
+}
+
+func TestCodexCumulativeCacheAcrossRestarts(t *testing.T) {
+	const before = "2026-11-01T23:59:59+08:00"
+	const after = "2026-11-02T00:00:01+08:00"
+	const first = `{"input_tokens":16,"output_tokens":7,"cached_input_tokens":4,"cache_write_input_tokens":3,"total_tokens":23}`
+	const last = `{"input_tokens":10,"output_tokens":7,"total_tokens":17}`
+	count := func(at, usage, total string) string {
+		return `{"type":"event_msg","timestamp":"` + at + `","payload":{"type":"token_count","info":{"last_token_usage":` + usage + `,"total_token_usage":` + total + `}}}` + "\n"
+	}
+	home := t.TempDir()
+	path := filepath.Join(home, "sessions", "2026", "11", "02", "rollout-root.jsonl")
+	writeFile(t, path, codexMeta(before, "/a", "A")+line(map[string]string{"type": "response_item", "data": strings.Repeat("x", headBytes)})+
+		count(before, first, first)+codexTurn(after, "/b", "B")+count(after, last, `{"total_tokens":40}`)+codexTurn(after, "/c", "C"))
+	svc := newTestService(t, t.TempDir(), home, "")
+	scan(t, svc)
+	svc.Close()
+	for _, tc := range []struct {
+		total string
+		want  [4]int64
+	}{
+		{`{"total_tokens":40,"cached_input_tokens":9,"cache_write_input_tokens":5}`, [4]int64{3, 7, 5, 2}},
+		{`{"total_tokens":40,"cached_input_tokens":4}`, [4]int64{8, 7, 0, 2}},
+		{`{"total_tokens":40,"cache_write_input_tokens":3}`, [4]int64{10, 7, 0, 0}},
+	} {
+		appendFile(t, path, count(after, last, tc.total))
+		reopened, err := New(svc.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scan(t, reopened)
+		got := reopened.Summary(2)
+		session, err := reopened.SessionUsage("codex", home, "", "root")
+		reopened.Close()
+		b := got.Today
+		if err != nil || got.Totals.Requests != 2 || got.Totals.Total != 40 || len(got.ByModel) != 2 ||
+			b.Requests != 1 || [4]int64{b.Input, b.Output, b.CacheRead, b.CacheWrite} != tc.want ||
+			session.Input != 9+b.Input || session.CacheRead != 4+b.CacheRead || session.CacheWrite != 3+b.CacheWrite {
+			t.Fatalf("replay %s: day=%+v models=%+v session=%+v err=%v", tc.total, b, got.ByModel, session, err)
 		}
 	}
 }

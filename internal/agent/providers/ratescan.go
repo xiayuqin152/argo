@@ -68,9 +68,10 @@ type RateEvent struct {
 // repairs a native file.
 type RateScanner struct {
 	meterAttribution
-	engine string
-	file   jsonlFile
-	read   int64
+	engine     string
+	file       jsonlFile
+	read       int64
+	codexTotal CodexTotal
 }
 
 // NewRateScanner starts at offset, which must be the start of a record.
@@ -79,6 +80,9 @@ func NewRateScanner(engine, path string, offset int64) *RateScanner {
 		engine:           engine,
 		file:             newMeterFile(engine, path, offset),
 		meterAttribution: newMeterAttribution(engine, path, offset, "", ""),
+	}
+	if engine == "codex" && offset > 0 {
+		s.codexTotal.BaseTotal = -1
 	}
 	s.file.reader = func(_ context.Context, f *os.File) io.Reader {
 		return rateReader{f, &s.read}
@@ -248,7 +252,7 @@ type codexRatePayload struct {
 	ResponseID string             `json:"response_id"`
 	TTFT       json.Number        `json:"time_to_first_token_ms"`
 	Usage      *codexUsageNumbers `json:"usage"`
-	Thread     *codexUsageTotal   `json:"thread_token_usage"`
+	Thread     *codexUsageNumbers `json:"thread_token_usage"`
 	Info       *codexCountInfo    `json:"info"`
 }
 
@@ -263,6 +267,11 @@ func HasCodexModelContext(line []byte) bool {
 		Payload codexModelContext `json:"payload"`
 	}
 	return json.Unmarshal(line, &r) == nil && r.Payload.declaredModel(r.Type) != ""
+}
+
+func (s *RateScanner) codexUsage(e *RateEvent, last, total *codexUsageNumbers) {
+	call, incoming, _ := s.codexTotal.report(last, total, e.At, e.Model, e.CWD)
+	e.Total, e.UsageCounters = call.Total, incoming
 }
 
 func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
@@ -288,8 +297,7 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 		}
 		e := ev(RateUsage)
 		e.Key = p.ResponseID
-		e.UsageCounters = p.Usage.counters()
-		e.Total = p.Thread.cumulative()
+		s.codexUsage(&e, p.Usage, p.Thread)
 		*out = append(*out, e)
 	case "event_msg":
 		switch p.Type {
@@ -308,8 +316,7 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 			e := ev(RateUsage)
 			e.CallModel = p.Info.name()
 			e.Model = firstString(e.Model, e.CallModel)
-			e.UsageCounters = p.Info.Last.counters()
-			e.Total = p.Info.Total.cumulative()
+			s.codexUsage(&e, p.Info.Last, p.Info.Total)
 			if e.Total == 0 {
 				return nil
 			}

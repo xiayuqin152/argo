@@ -106,6 +106,11 @@ func TestCodexBudgetSparseReplay(t *testing.T) {
 				}
 			}
 			// An explicit zero is a measured correction, including the miss.
+			call(object{"cached_input_tokens": 0}, object{"total_tokens": 30010})
+			if u := a.Usage; u.Cache.Misses != 1 || u.Cache.Requests != 1 ||
+				!slices.Equal(u.ByModel, model.UsageByModel{{Model: "A", Input: 29000, CacheWrite: 1000, Output: 10}}) {
+				t.Fatalf("read-only correction: cache=%+v charges=%+v", u.Cache, u.ByModel)
+			}
 			zero := object{"input_tokens": 30000, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 10}
 			call(zero, zero)
 			call(object{"cached_input_tokens": 0, "total_tokens": 30010}, object{"total_tokens": 30010})
@@ -141,6 +146,18 @@ func TestCodexBudgetSparseReplay(t *testing.T) {
 			want = append(want, model.ModelTokens{Model: "C", Input: 3, Output: 7, CacheRead: 5, CacheWrite: 2})
 			if u := a.Usage; !slices.Equal(u.ByModel, want) || u.Telemetry.Requests != 3 {
 				t.Fatalf("growth with a sparse total: %+v", u.ByModel)
+			}
+			// The previous calls had known reads. They don't establish a miss
+			// for a new prompt whose read field is still absent.
+			level := object{"total_tokens": 60054}
+			call(sparse, level)
+			call(object{"cache_write_input_tokens": 10}, level)
+			if u := a.Usage; u.Cache.Misses != 0 || u.Cache.Requests != 4 {
+				t.Fatalf("unreported read became a miss: %+v", u.Cache)
+			}
+			call(object{"cached_input_tokens": 0}, level)
+			if u := a.Usage; u.Cache.Misses != 1 || u.Cache.Requests != 4 {
+				t.Fatalf("explicit zero read on a later call: %+v", u.Cache)
 			}
 		})
 	}
@@ -202,6 +219,48 @@ func TestManualUsageCodexSparseGrowth(t *testing.T) {
 	// Exact growth without a new split keeps the observed cache ratio.
 	check(encoded(t, codexCount(object{"input_tokens": 1}, object{"input_tokens": 21, "output_tokens": 9})),
 		model.TelemetryUsage{Requests: -1, InputTokens: 13, OutputTokens: 9, CacheReadTokens: 5, CacheCreationTokens: 3, CacheHitRate: 5.0 / 21})
+	// Late cache fields are bounded by the new call's ten input tokens.
+	level := object{"total_tokens": 47}
+	check(encoded(t, codexCount(object{"cached_input_tokens": 20, "cache_write_input_tokens": 9}, level),
+		codexCount(object{"input_tokens": 10, "output_tokens": 7}, level)),
+		model.TelemetryUsage{Requests: -1, InputTokens: 13, OutputTokens: 16, CacheReadTokens: 15, CacheCreationTokens: 3, CacheHitRate: 15.0 / 31})
+}
+
+func TestCodexReplayKeepsPendingBalance(t *testing.T) {
+	first := object{"input_tokens": 16, "output_tokens": 7, "cached_input_tokens": 4, "cache_write_input_tokens": 3, "total_tokens": 23}
+	a := codexCount(first, first)
+	pending := codexCount(object{"cached_input_tokens": 6, "cache_write_input_tokens": 2},
+		object{"total_tokens": 40, "cached_input_tokens": 10, "cache_write_input_tokens": 5})
+	b := codexCount(object{"input_tokens": 13, "output_tokens": 4, "total_tokens": 17}, object{"input_tokens": 29, "output_tokens": 11})
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	wire, applyWire := codexUsageReader(t, "wire")
+	generic, applyGeneric := codexUsageReader(t, "generic")
+	mustWrite(t, path, "")
+	var warm model.Usage
+	var records []byte
+	for _, event := range []object{native("turn_context", object{"model": "A"}, 0), a,
+		native("turn_context", object{"model": "B"}, 1), pending, a, native("turn_context", object{"model": "C"}, 3), b, b} {
+		applyWire(event)
+		applyGeneric(event)
+		delta := encoded(t, event)
+		records = append(records, delta...)
+		appendRaw(t, path, delta)
+		warm, _ = manualUsage("codex", path)
+	}
+	cold, _ := usageFromRecords("codex", records)
+	want := model.TelemetryUsage{Requests: -1, InputTokens: 14, OutputTokens: 11, CacheReadTokens: 10, CacheCreationTokens: 5, CacheHitRate: 10.0 / 29}
+	for _, u := range []model.Usage{warm, cold} {
+		if u.Telemetry == nil || *u.Telemetry != want {
+			t.Errorf("manual replay lost the pending split: %+v", u.Telemetry)
+		}
+	}
+	want.Requests = 2
+	parts := model.UsageByModel{{Model: "A", Input: 9, Output: 7, CacheRead: 4, CacheWrite: 3}, {Model: "B", Input: 5, Output: 4, CacheRead: 6, CacheWrite: 2}}
+	for _, u := range []model.Usage{wire.Usage, generic.Usage} {
+		if u.Telemetry == nil || *u.Telemetry != want || !slices.Equal(u.ByModel, parts) {
+			t.Errorf("managed replay changed the bill: %+v %+v", u.Telemetry, u.ByModel)
+		}
+	}
 }
 
 func TestCodexCacheFieldsAcrossReplays(t *testing.T) {
@@ -237,6 +296,9 @@ func TestCodexCacheFieldsAcrossReplays(t *testing.T) {
 		{read, read, 5, 0},
 		{write, write, 5, 2},
 		{compact, compact, 5, 2},
+		{object{"cache_write_input_tokens": 0}, compact, 5, 0},
+		{object{"cached_input_tokens": 0}, compact, 0, 0},
+		{object{"cached_input_tokens": 5, "cache_write_input_tokens": 2}, compact, 5, 2},
 		{zero, sparse, 0, 0},
 	} {
 		if i == 1 {
@@ -274,6 +336,105 @@ func TestCodexCacheFieldsAcrossReplays(t *testing.T) {
 				v.CacheReadTokens != step.read || v.CacheCreationTokens != step.write || u.Cache == nil || u.Cache.HitRatio != float64(step.read)/10 {
 				t.Errorf("%s step %d: model=%q telemetry=%+v cache=%+v", source, i, u.Model, v, u.Cache)
 			}
+		}
+	}
+}
+
+func TestCodexSubagentModelAfterCopiedSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout-child.jsonl")
+	header := codexMeta("child", "root", "/root/sub")
+	obj(header["payload"])["model"] = "B"
+	obj(header["payload"])["subagent_history_start_ordinal"] = 20
+	turn := native("turn_context", object{"model": "A", "effort": "high"}, 1)
+	turn["ordinal"] = 3
+	settings := native("event_msg", object{"type": "thread_settings_applied", "thread_settings": object{"model": "A"}}, 2)
+	writeLines(t, path, header, turn, settings, codexTokenEvent(3, 100, 0, 0, 100, 0, 0), codexCompactionRecord("copied"))
+	wire := newCodexCollector(model.Agent{ID: "child"})
+	ref := newCodexCollector(model.Agent{ID: "child"})
+	check := func(name string, input int64, parts model.UsageByModel) {
+		t.Helper()
+		if err := wire.parse(path, "child"); err != nil {
+			t.Fatal(err)
+		}
+		if err := codexParseReference(ref, path, "child"); err != nil {
+			t.Fatal(err)
+		}
+		manual := manualAnalysis("codex", path)
+		for source, u := range map[string]model.Usage{"wire": wire.agents["child"].Usage, "generic": ref.agents["child"].Usage, "manual": manual.usage} {
+			if u.Model != name || u.Compactions != 0 || (u.Telemetry == nil) != (input == 0) ||
+				u.Telemetry != nil && u.Telemetry.InputTokens != input || source != "manual" && !slices.Equal(u.ByModel, parts) {
+				t.Errorf("%s: model=%q compactions=%d tokens=%+v charges=%+v, want %q %d %+v", source, u.Model, u.Compactions, u.Telemetry, u.ByModel, name, input, parts)
+			}
+		}
+	}
+	check("B", 0, nil)
+	local := codexTokenEvent(4, 10, 0, 0, 10, 0, 0)
+	local["ordinal"] = 20
+	appendRaw(t, path, encoded(t, local))
+	check("B", 10, model.UsageByModel{{Model: "B", Input: 10}})
+	turn["ordinal"], obj(turn["payload"])["model"] = 21, "C"
+	next := codexTokenEvent(5, 7, 0, 0, 17, 0, 0)
+	next["ordinal"] = 22
+	appendRaw(t, path, encoded(t, turn, settings, next))
+	check("C", 17, model.UsageByModel{{Model: "B", Input: 10}, {Model: "C", Input: 7}})
+}
+
+func TestManualUsageCodexChildBoundedTail(t *testing.T) {
+	header := codexMeta("child", "root", "/root/sub")
+	obj(header["payload"])["model"] = "B"
+	obj(header["payload"])["subagent_history_start_ordinal"] = 20
+	local := codexTokenEvent(3, 10, 0, 0, 10, 0, 0)
+	local["ordinal"] = 21
+	for _, tc := range []struct {
+		size int
+		want string
+	}{{0, "B"}, {manualWideTailBytes + 1, "B"}, {manualTailBytes + 1, "C"}} {
+		path := filepath.Join(t.TempDir(), "rollout-child.jsonl")
+		records := encoded(t, header)
+		if tc.want == "C" {
+			pick := native("turn_context", object{"model": "C"}, 1)
+			pick["ordinal"] = 20
+			records += encoded(t, pick)
+		}
+		mustWrite(t, path, records+encoded(t, object{"type": "response_item", "data": strings.Repeat("x", tc.size)},
+			native("turn_context", object{"model": "A"}, 1), codexTokenEvent(2, 20, 0, 0, 20, 0, 0), local))
+		// Only the header has reached the metadata scanner. The tail may
+		// include the header itself or start inside the inherited region.
+		manualCache.Lock()
+		manualCache.files["codex\x00"+path] = &manualFileEntry{scanner: newCompactionScannerWith("codex", path, 0, 1, compactScanDeadline)}
+		manualCache.Unlock()
+		e := manualAnalysis("codex", path)
+		if e.scanComplete || !e.hasUsage || e.usage.Model != tc.want || e.usage.Telemetry == nil || e.usage.Telemetry.InputTokens != 10 {
+			t.Fatalf("padding=%d: tail=%+v, want model %s", tc.size, e.usage, tc.want)
+		}
+	}
+}
+
+func TestUsageScannerCodexCumulativeRequiresMatchingPrefix(t *testing.T) {
+	header := encoded(t, codexMeta("root", "", ""))
+	last := object{"input_tokens": 10, "output_tokens": 7}
+	total := object{"input_tokens": 26, "output_tokens": 14, "cached_input_tokens": 9, "cache_write_input_tokens": 5}
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	mustWrite(t, path, header+encoded(t, codexCount(last, total), codexCount(object{"cached_input_tokens": 5}, total)))
+	// Neither an incomplete file nor a backfill has the earlier 23 tokens.
+	// Only the 17-token call and its own late read can be charged.
+	for _, offset := range []int64{0, int64(len(header))} {
+		scan := NewUsageScanner("codex", path, offset, "", "")
+		if _, err := scan.Read(); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := scan.CodexTotal()
+		events, err := NewRateScanner("codex", path, offset).Read()
+		if !ok || err != nil || len(events) != 2 {
+			t.Fatalf("offset=%d: snapshot=%v events=%+v err=%v", offset, ok, events, err)
+		}
+		var live UsageCounters
+		for _, event := range events {
+			live = live.MergeCodex(event.UsageCounters)
+		}
+		want := UsageCounters{Quality: UsageComponents, Input: 5, Output: 7, CacheRead: 5}
+		if got.UsageCounters != want || live != want {
+			t.Fatalf("offset=%d: history=%+v live=%+v want=%+v", offset, got.UsageCounters, live, want)
 		}
 	}
 }

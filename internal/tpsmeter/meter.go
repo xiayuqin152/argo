@@ -463,7 +463,7 @@ type SourceStat struct {
 func (m *Meter) Sources(from, now time.Time) []SourceStat {
 	by := map[string]*SourceStat{}
 	for _, r := range m.requests {
-		if r.End.Before(from) || r.End.After(now) {
+		if r.Quality == providers.UsageUnknown || r.End.Before(from) || r.End.After(now) {
 			continue
 		}
 		st := by[r.Source]
@@ -824,6 +824,11 @@ func (m *Meter) history(from, now time.Time, step time.Duration, dim Dimension, 
 	}
 
 	for _, r := range m.requests {
+		// A cache-only Codex report reserves the identity and model for
+		// later input. It has no charge or completed request yet.
+		if r.Quality == providers.UsageUnknown {
+			continue
+		}
 		cli := m.sources[r.Source].cli
 		if !r.End.Before(start) && !r.Start.After(end) {
 			var line []float64
