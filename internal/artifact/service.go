@@ -25,8 +25,8 @@ import (
 )
 
 type Service struct {
-	Store   *workspace.Store
-	PTY     func() *ptyd.Client
+	Store *workspace.Store
+	PTY   func() *ptyd.Client
 	// Target resolves a caller without a terminal (uibus.Bus.Target): the
 	// run's workspace, else the workspaces containing the path.
 	Target  func(req control.Request, path string) (ws string, candidates []string, err error)
@@ -239,8 +239,20 @@ func (s *Service) preview(ctx context.Context, req control.Request) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		if f, err = Read(p.Path, scope, false); err != nil {
+		if f == nil {
+			if f, err = Read(p.Path, scope, false); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		// Share the validated file only when every workspace authorizes
+		// the same target. A link may move between checks.
+		real, err := scope.Check(p.Path)
+		if err != nil {
 			return nil, err
+		}
+		if real != f.Path {
+			return nil, ErrForbidden
 		}
 	}
 	at := time.Now().UTC()

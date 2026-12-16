@@ -621,13 +621,39 @@ func (m *Manager) Symbols(ctx context.Context, query string, roots []string, lim
 // "" to skip it. Symbol search may call it concurrently across files.
 type ResolvePath func(root, path string) string
 
+type resolveFile func(root string, f *fileData) string
+
+// A save can arrive before its watch event. Validate the version that
+// supplied these locations and queue just the changed file for reindexing.
+func (m *Manager) checkedFiles(resolve ResolvePath) resolveFile {
+	if resolve == nil {
+		return nil
+	}
+	return func(root string, f *fileData) string {
+		path := filepath.Join(root, filepath.FromSlash(f.path))
+		real := resolve(root, path)
+		if real == "" {
+			return ""
+		}
+		st, err := os.Lstat(path)
+		if err != nil || !st.Mode().IsRegular() {
+			return ""
+		}
+		if versionOf(st) != f.fileVersion {
+			m.Invalidate(root, f.path)
+			return ""
+		}
+		return real
+	}
+}
+
 // SymbolsResolved counts only distinct, eligible matches toward limit.
 func (m *Manager) SymbolsResolved(ctx context.Context, query string, roots []string, limit int, resolve ResolvePath) ([]Match, error) {
 	snaps, err := m.snapshots(ctx, roots)
 	if err != nil {
 		return nil, err
 	}
-	return searchSymbols(ctx, snaps, query, limit, resolve)
+	return searchSymbols(ctx, snaps, query, limit, m.checkedFiles(resolve))
 }
 
 // Definition returns definition candidates for the identifier at the
@@ -651,7 +677,7 @@ func (m *Manager) DefinitionResolved(ctx context.Context, path string, content [
 	if err != nil {
 		return nil, err
 	}
-	return findDefinitions(ctx, snaps, filepath.Clean(path), content, line, column, limit, resolve)
+	return findDefinitions(ctx, snaps, filepath.Clean(path), content, line, column, limit, m.checkedFiles(resolve))
 }
 
 // Outline returns the symbols of one file from its current content, in

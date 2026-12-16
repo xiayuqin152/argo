@@ -211,7 +211,7 @@ func TestWorkspaceExplorerTreeAndSearch(t *testing.T) {
 	checkQuick("&refresh=1", ".claude/config.json", "A-notes.txt", "Nord.txt", "binary.dat", "docs/中文说明.md", "Keys.txt")
 }
 
-func searchTestScope(t *testing.T) (workspace.Workspace, workspace.Resolved) {
+func searchTestScope(t testing.TB) (workspace.Workspace, workspace.Resolved) {
 	t.Helper()
 	dir := t.TempDir()
 	ws := workspace.Workspace{Roots: []workspace.Root{{Path: dir}}}
@@ -220,6 +220,40 @@ func searchTestScope(t *testing.T) (workspace.Workspace, workspace.Resolved) {
 		t.Fatal(err)
 	}
 	return ws, root
+}
+
+func BenchmarkSearchChineseContent(b *testing.B) {
+	ws, root := searchTestScope(b)
+	src := strings.Repeat("// 中文内容 Abcd 业务说明 例子\n", 32000) + "/*中文😀*/读取资料()\n"
+	if err := os.WriteFile(filepath.Join(root.Real, "入口.go"), []byte(src), 0600); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		out, err := searchWorkspaceFiles(b.Context(), ws, root, "读取资料", "content")
+		if err != nil || out.Truncated || len(out.Items) != 1 || out.Items[0].Line != 32001 || out.Items[0].Column != 9 {
+			b.Fatalf("content: %+v, %v", out, err)
+		}
+	}
+}
+
+func TestFileSearchChineseColumns(t *testing.T) {
+	ws, root := searchTestScope(t)
+	write(t, filepath.Join(root.Path, "报告.txt"), "K😀中文K\r\n\xff资料\n")
+	for _, tc := range []struct {
+		query        string
+		line, column int
+	}{
+		{"中文", 1, 4},
+		{"中文k", 1, 4},
+		{"资料", 2, 2},
+		{"�资料", 2, 1},
+	} {
+		out, err := searchWorkspaceFiles(t.Context(), ws, root, tc.query, "content")
+		if err != nil || len(out.Items) != 1 || out.Items[0].Line != tc.line || out.Items[0].Column != tc.column || out.Items[0].MatchFrom != tc.column-1 {
+			t.Errorf("%q: %+v, %v", tc.query, out, err)
+		}
+	}
 }
 
 // The header peek of a binary file reads real bytes; those reads must draw on

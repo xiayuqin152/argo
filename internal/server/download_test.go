@@ -24,6 +24,50 @@ func downloadURL(ws, path, terminal string) string {
 	return "/api/download?" + url.Values{"ws": {ws}, "path": {path}, "terminal": {terminal}}.Encode()
 }
 
+func TestPreviewThroughSymlinkParent(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	e.s.extras = []Registrar{&artifact.Service{Store: e.s.WS}}
+	const name = "报告 + 结果.html"
+	const image = "../图/示例.svg"
+	const html = `<img src="` + image + `">`
+	const svg = `<svg width="4" height="3"/>`
+	dir := filepath.Join(root, "输出", "页面")
+	write(t, filepath.Join(dir, name), html)
+	write(t, filepath.Join(dir, image), svg)
+	write(t, filepath.Join(root, "页面", name), "同名文件")
+	if err := os.Symlink(filepath.Join(t.TempDir(), name), filepath.Join(dir, "outside.html")); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "当前")
+	if err := os.Symlink(filepath.Join(root, "输出", "图"), link); err != nil {
+		t.Fatal(err)
+	}
+	base := link + "/../页面/"
+	query := func(file string) string {
+		return "?" + url.Values{"ws": {ws}, "path": {base + file}}.Encode()
+	}
+	var src textSnapshot
+	e.api("GET", "/api/files/text"+query(name), nil, &src)
+	if src.Text != html {
+		t.Fatalf("source: %q", src.Text)
+	}
+	check := func(route, file string, status int, body string) {
+		t.Helper()
+		w := e.do("GET", route+query(file), nil, bearer)
+		if w.Code != status || status == http.StatusOK && w.Body.String() != body {
+			t.Errorf("%s %s: got %d %q, want %d %q", route, file, w.Code, w.Body, status, body)
+		}
+	}
+	check("/api/image", image, http.StatusOK, svg)
+	for _, route := range []string{"/api/artifact", "/api/download"} {
+		check(route, name, http.StatusOK, src.Text)
+		check(route, "missing.html", http.StatusNotFound, "")
+		check(route, "outside.html", http.StatusForbidden, "")
+		check(route, "missing/../"+name, http.StatusForbidden, "")
+	}
+	check("/api/files/text", "missing/../"+name, http.StatusForbidden, "")
+}
+
 func TestArtifactAndDownloadRanges(t *testing.T) {
 	e, root, ws := newExplorerEnv(t)
 	e.s.extras = []Registrar{&artifact.Service{Store: e.s.WS}}
@@ -53,10 +97,22 @@ func TestArtifactAndDownloadRanges(t *testing.T) {
 	}
 }
 
+func replaceAtFixedTime(t *testing.T, path, text string) {
+	t.Helper()
+	tmp := path + ".next"
+	write(t, tmp, text)
+	when := time.Unix(1700000000, 500000000)
+	if err := os.Chtimes(tmp, when, when); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPreviewStampDetectsAtomicReplacement(t *testing.T) {
 	e, root, ws := newExplorerEnv(t)
 	path := filepath.Join(root, "same.html")
-	when := time.Unix(1700000000, 500000000)
 	read := func() string {
 		t.Helper()
 		w := e.do("HEAD", downloadURL(ws, path, ""), nil, bearer)
@@ -70,23 +126,12 @@ func TestPreviewStampDetectsAtomicReplacement(t *testing.T) {
 		}
 		return stamp
 	}
-	replace := func(text string) {
-		t.Helper()
-		tmp := path + ".next"
-		write(t, tmp, text)
-		if err := os.Chtimes(tmp, when, when); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(tmp, path); err != nil {
-			t.Fatal(err)
-		}
-	}
-	replace("old")
+	replaceAtFixedTime(t, path, "old")
 	before := read()
 	if read() != before {
 		t.Fatal("unchanged file got a different stamp")
 	}
-	replace("new")
+	replaceAtFixedTime(t, path, "new")
 	if read() == before {
 		t.Fatal("new file retained the old preview stamp")
 	}

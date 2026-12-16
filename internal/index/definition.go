@@ -162,7 +162,7 @@ func (c defCand) insert(list []defCand, limit int, last *matchFile) []defCand {
 
 // findDefinitions resolves the identifier at the cursor of the file at
 // path (absolute, with the given current content) against the snapshots.
-func findDefinitions(ctx context.Context, snaps []rootSnap, filePath string, content []byte, line, column, limit int, resolve ResolvePath) ([]Match, error) {
+func findDefinitions(ctx context.Context, snaps []rootSnap, filePath string, content []byte, line, column, limit int, resolve resolveFile) ([]Match, error) {
 	id, ok := identAtCursor(content, line, column)
 	if !ok || limit <= 0 {
 		return nil, nil
