@@ -127,7 +127,7 @@ func (w Workspace) Tasks() []Task {
 			if req, ok := w.TaskRequirements[name]; ok {
 				tasks[i].Requirement = &req
 			}
-			tasks[i].Nonce = w.TaskNonces[r.Worktree]
+			tasks[i].Nonce = w.TaskNonces[name]
 		}
 		tasks[i].Roots = append(tasks[i].Roots, r.Path)
 	}

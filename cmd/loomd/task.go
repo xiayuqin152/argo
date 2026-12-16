@@ -743,16 +743,18 @@ func requireTasks(ids []string) error {
 func taskStop(args []string) error {
 	f := flag.NewFlagSet("task stop", flag.ContinueOnError)
 	active := f.Bool("active", false, "stop every active execution of the explicit verified --run team once")
-	refs := addTaskRefs(f)
+	var run *string // An explicit --run= also conflicts with an execution ID.
+	f.Func("run", "team to stop with --active", func(value string) error {
+		run = &value
+		return nil
+	})
 	ids, err := collectIDs(f, args)
 	if err != nil {
 		return err
 	}
-	if *active {
-		if err := rejectActiveRefs(f, refs, ids, "task stop --active"); err != nil {
-			return err
-		}
-		ids, err := providers.StopActiveTasks(refs.run)
+	switch {
+	case *active && run != nil && len(ids) == 0:
+		ids, err := providers.StopActiveTasks(*run)
 		for _, id := range ids {
 			fmt.Printf("stopped %s\n", id)
 		}
@@ -760,17 +762,16 @@ func taskStop(args []string) error {
 			return err
 		}
 		if len(ids) == 0 {
-			fmt.Printf("No active executions in run %s; nothing to stop\n", refs.run)
+			fmt.Printf("No active executions in run %s; nothing to stop\n", *run)
 			return nil
 		}
-		fmt.Printf("stopped %d active execution(s) in run %s\n", len(ids), refs.run)
-	} else {
-		if len(ids) != 1 {
-			return usageError(errors.New("usage: argo task stop <id>（或 --active --run RUN）"))
-		}
+		fmt.Printf("stopped %d active execution(s) in run %s\n", len(ids), *run)
+	case !*active && run == nil && len(ids) == 1:
 		if err := providers.StopTask(ids[0]); err != nil {
 			return err
 		}
+	default:
+		return usageError(errors.New("usage: argo task stop <id>（或 --active --run RUN）"))
 	}
 	// A queued task can stop at once; a running one frees its slot when its
 	// runner exits (and drains the queue itself).
