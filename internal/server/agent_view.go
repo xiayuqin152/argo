@@ -720,6 +720,7 @@ type taskSummary struct {
 	ID            string               `json:"id"`
 	TaskID        string               `json:"taskID"`
 	Run           string               `json:"run,omitempty"`
+	Created       time.Time            `json:"created,omitzero"`
 	Outcome       string               `json:"outcome"`
 	State         string               `json:"state"`
 	Role          string               `json:"role,omitempty"`
@@ -926,7 +927,8 @@ func summarizeMemberViews(members []memberView) []memberSummary {
 			Status: m.Status, CLI: m.CLI, Model: m.Usage.Model, Started: m.Started, Ended: m.Ended, Ask: m.Ask,
 			Workflow: m.Workflow, Phase: m.Phase, Activity: memberViewActivity(m)}
 		if c := m.Task; c != nil {
-			task := &taskSummary{ID: c.ID, TaskID: c.TaskID, Run: c.Run, Outcome: c.Outcome, State: c.State, Role: c.Role, CLI: c.CLI, Model: c.Model,
+			task := &taskSummary{ID: c.ID, TaskID: c.TaskID, Run: c.Run, Created: c.Created,
+				Outcome: c.Outcome, State: c.State, Role: c.Role, CLI: c.CLI, Model: c.Model,
 				Blockers: c.Blockers, ProtocolError: c.ProtocolError, ReportError: c.ReportError,
 				AutoPending: c.AutoPending, AutoNext: c.AutoNext, Round: c.Round, Rounds: c.Rounds, Latest: c.Latest}
 			if c.Question != nil {

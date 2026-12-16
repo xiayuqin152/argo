@@ -291,6 +291,7 @@ type taskCard struct {
 	ID            string                   `json:"id"`
 	TaskID        string                   `json:"taskID"`
 	Run           string                   `json:"run,omitempty"` // the member's Agent run (terminal.agent.run)
+	Created       time.Time                `json:"created,omitzero"`
 	Outcome       string                   `json:"outcome"`
 	Progress      string                   `json:"progress,omitempty"`
 	Question      *providers.TaskMessage   `json:"question,omitempty"`
@@ -458,7 +459,7 @@ func taskCardsWithMetadata(snap model.Snapshot, metadata map[string]providers.Ta
 			familyMetadata[id] = t
 		}
 		cards[id] = &taskCard{
-			ID: t.ID, TaskID: providers.FamilyID(t), Run: t.Run, Outcome: t.Outcome, State: t.Status, Role: t.Role, CLI: t.CLI, SessionID: t.SessionID, Profile: t.Profile, Engine: t.Engine, Model: t.Model, Autonomy: t.Autonomy, Workdir: t.Workdir,
+			ID: t.ID, TaskID: providers.FamilyID(t), Run: t.Run, Created: t.Created, Outcome: t.Outcome, State: t.Status, Role: t.Role, CLI: t.CLI, SessionID: t.SessionID, Profile: t.Profile, Engine: t.Engine, Model: t.Model, Autonomy: t.Autonomy, Workdir: t.Workdir,
 			Error: model.Clean(t.Error), ErrorSummary: t.ErrorSummary, ErrorCode: t.ErrorCode, Gateway: t.Gateway, Report: t.Report, ReportError: t.ReportError, BlockedReason: model.Clean(t.BlockedReason), After: t.After,
 			Prev: t.Prev, Again: t.Again, Next: []string{}, Retries: []string{}, ExitCode: t.ExitCode, ReportFile: providers.ReportPath(t),
 			AutoLimit: t.AutoLimit, AutoRound: t.AutoRound, AutoNext: t.AutoNext, ScopeError: model.Clean(t.ScopeError),
