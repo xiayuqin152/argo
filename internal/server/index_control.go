@@ -48,7 +48,7 @@ type indexRootError struct {
 }
 
 // maxIndexQuery bounds a name or query (the bridge's limit).
-const maxIndexQuery = 256
+const maxIndexQuery = index.MaxQueryBytes
 
 // RegisterIndexControl adds index.def and index.symbols to the control socket.
 func (s *Server) RegisterIndexControl(c *control.Server) {

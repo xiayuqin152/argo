@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -74,18 +75,10 @@ func (f goFile) emit(e *emitter) {
 
 func goTypeSpec(e *emitter, s *ast.TypeSpec, off func(token.Pos) int) {
 	name := s.Name.Name
-	switch t := s.Type.(type) {
+	switch t := ast.Unparen(s.Type).(type) {
 	case *ast.StructType:
 		e.add(name, KindStruct, "", off(s.Name.Pos()))
-		if t.Fields != nil {
-			for _, fld := range t.Fields.List {
-				for _, n := range fld.Names {
-					if n.Name != "_" {
-						e.add(n.Name, KindField, name, off(n.Pos()))
-					}
-				}
-			}
-		}
+		goStructFields(e, name, t, off)
 	case *ast.InterfaceType:
 		e.add(name, KindInterface, "", off(s.Name.Pos()))
 		if t.Methods != nil {
@@ -100,6 +93,43 @@ func goTypeSpec(e *emitter, s *ast.TypeSpec, off func(token.Pos) int) {
 		}
 	default:
 		e.add(name, KindType, "", off(s.Name.Pos()))
+	}
+}
+
+func goStructFields(e *emitter, container string, t *ast.StructType, off func(token.Pos) int) {
+	if t.Fields == nil {
+		return
+	}
+	e.syms = slices.Grow(e.syms, len(t.Fields.List))
+	for _, field := range t.Fields.List {
+		for _, n := range field.Names {
+			if n.Name != "_" {
+				e.add(n.Name, KindField, container, off(n.Pos()))
+			}
+		}
+		// A, B struct{...} has no unique path for its inner fields.
+		if len(field.Names) == 1 && field.Names[0].Name != "_" {
+			if nested := goFieldStruct(field.Type); nested != nil {
+				goStructFields(e, container+"."+field.Names[0].Name, nested, off)
+			}
+		}
+	}
+}
+
+func goFieldStruct(x ast.Expr) *ast.StructType {
+	for {
+		switch t := ast.Unparen(x).(type) {
+		case *ast.StarExpr:
+			x = t.X
+		case *ast.ArrayType:
+			x = t.Elt
+		case *ast.MapType:
+			x = t.Value
+		case *ast.StructType:
+			return t
+		default:
+			return nil
+		}
 	}
 }
 

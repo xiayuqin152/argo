@@ -79,6 +79,9 @@ func (s *Server) indexNavigation(query func(*http.Request, url.Values, []string)
 			return
 		}
 		ws, err := s.sessionWorkspaceReadOnly(q.Get("ws"))
+		if r.Context().Err() != nil {
+			return
+		}
 		if err != nil {
 			fail(w, err)
 			return
@@ -200,18 +203,35 @@ func readIndexDocument(r *http.Request, path string, roots []string) (indexDocum
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return doc, err
 	}
-	// Prefer the requested spelling when historical aliases have equal
-	// depth. Verify the chosen root against the resolved file below.
-	_, root := ws.RootContext(path)
-	dir, err := paths.EvalSymlinksContext(ctx, root)
-	if err != nil {
-		return doc, err
+	// A parent link can move without changing a root's cached display label.
+	// Choose the deepest live root, then the longest alias in the request.
+	var depth, prefix int
+	for _, root := range roots {
+		dir, err := paths.EvalSymlinksContext(ctx, root)
+		if canceled := ctx.Err(); canceled != nil {
+			return indexDocument{}, canceled
+		}
+		if err != nil || len(dir) < depth {
+			continue
+		}
+		rel, err := filepath.Rel(dir, file.Real)
+		if err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		match := 0
+		if workspace.Within(file.Path, root) {
+			match = len(root)
+		}
+		if len(dir) > depth || match > prefix {
+			doc.root, doc.path = root, filepath.Join(root, rel)
+			depth, prefix = len(dir), match
+		}
 	}
-	rel, err := filepath.Rel(dir, file.Real)
-	if err != nil || !filepath.IsLocal(rel) {
+	if doc.root == "" {
 		return doc, workspace.ErrForbidden
 	}
-	return indexDocument{path: filepath.Join(root, rel), root: root, real: file.Real, text: []byte(text)}, nil
+	doc.real, doc.text = file.Real, []byte(text)
+	return doc, nil
 }
 
 // A snapshot may predate a deletion, replacement or escaping symlink.

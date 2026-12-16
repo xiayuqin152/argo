@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -43,7 +44,7 @@ func newTestManagerWithOptions(t testing.TB, opts Options) *Manager {
 	return m
 }
 
-func writeFiles(t *testing.T, root string, files map[string]string) {
+func writeFiles(t testing.TB, root string, files map[string]string) {
 	t.Helper()
 	for p, content := range files {
 		abs := filepath.Join(root, filepath.FromSlash(p))
@@ -56,7 +57,7 @@ func writeFiles(t *testing.T, root string, files map[string]string) {
 	}
 }
 
-func waitRoots(t *testing.T, m *Manager, roots ...string) {
+func waitRoots(t testing.TB, m *Manager, roots ...string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -65,7 +66,7 @@ func waitRoots(t *testing.T, m *Manager, roots ...string) {
 	}
 }
 
-func build(t *testing.T, m *Manager, roots ...string) {
+func build(t testing.TB, m *Manager, roots ...string) {
 	t.Helper()
 	for _, r := range roots {
 		if err := m.Ensure(r); err != nil {
@@ -859,6 +860,19 @@ func TestCancelAndResume(t *testing.T) {
 		t.Fatalf("after resume: %+v", st)
 	}
 
+	// A deletion-only batch has no worker jobs to observe cancellation.
+	before := x.snap.Load()
+	deleted := before.files[0].path
+	if err := os.Remove(filepath.Join(root, deleted)); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.sync(ctx, []string{deleted}); !errors.Is(err, context.Canceled) || x.snap.Load() != before {
+		t.Fatalf("canceled deletion: %v, files=%d", err, x.status().Files)
+	}
+	if err := x.sync(t.Context(), []string{deleted}); err != nil || x.status().Files != 1499 {
+		t.Fatalf("resumed deletion: %v, files=%d", err, x.status().Files)
+	}
+
 	// Close while a manager is indexing returns promptly.
 	m := newTestManager(t, "")
 	_ = m.Ensure(root)
@@ -1237,6 +1251,39 @@ func TestSearchSymbolsBatches(t *testing.T) {
 	}
 }
 
+func TestSearchSymbolsResolveFinalFiles(t *testing.T) {
+	s := &snapshot{symbols: 4, files: []*fileData{
+		{path: "a.go", syms: []entry{newEntry("HitZ", "", KindFunction, 1, 1)}},
+		{path: "b.go", syms: []entry{newEntry("HitB", "", KindFunction, 1, 1)}},
+		{path: "c.go", syms: []entry{newEntry("HitA", "", KindFunction, 1, 1), newEntry("HitC", "", KindFunction, 2, 1)}},
+	}}
+	// Two winners share c.go. Only a stale b.go should bring a.go back.
+	for _, tc := range []struct {
+		missing string
+		want    []string
+		calls   int32
+	}{
+		{"", []string{"HitA", "HitB", "HitC"}, 2},
+		{"/r/b.go", []string{"HitA", "HitC", "HitZ"}, 3},
+	} {
+		var calls atomic.Int32
+		got, err := searchSymbols(t.Context(), []rootSnap{{"/r", s}}, "Hit", 3, func(_, path string) string {
+			calls.Add(1)
+			if path == tc.missing {
+				return ""
+			}
+			return path
+		})
+		var names []string
+		for _, m := range got {
+			names = append(names, m.Name)
+		}
+		if err != nil || !slices.Equal(names, tc.want) || calls.Load() != tc.calls {
+			t.Errorf("missing=%q: got %v, %d checks, %v; want %v, %d checks", tc.missing, names, calls.Load(), err, tc.want, tc.calls)
+		}
+	}
+}
+
 func TestSearchSymbolsTieBreakingAndUnicodeContainer(t *testing.T) {
 	root := t.TempDir()
 	// Create many equal-score prefix matches across files so pruning hits the
@@ -1314,7 +1361,7 @@ func TestSearchSymbolsUnicodeQueriesAndSubsequenceBounds(t *testing.T) {
 		{"İ", []string{"İFunc", "İ Heading"}},
 		{"K", []string{"K Heading"}},
 		{"Über", []string{"ÜberFunc", "Über Alles"}},
-		{"über", nil}, // ASCII folding only: does not panic
+		{"über", nil}, // Only ASCII letters fold in symbol names.
 		{"CAFÉ", []string{"CAFÉFunc", "CAFÉ Menu"}},
 		{"cafÉ", []string{"CAFÉFunc", "CAFÉ Menu"}},
 	} {
@@ -1326,10 +1373,8 @@ func TestSearchSymbolsUnicodeQueriesAndSubsequenceBounds(t *testing.T) {
 		for i, r := range res {
 			got[i] = r.Name
 		}
-		for _, w := range tc.want {
-			if !has(got, w) {
-				t.Errorf("Symbols(%q) = %v, missing %q", tc.query, got, w)
-			}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("Symbols(%q) = %v, want %v", tc.query, got, tc.want)
 		}
 	}
 
@@ -1535,8 +1580,8 @@ func TestDefinitionGoSelectors(t *testing.T) {
 	app, lib := t.TempDir(), t.TempDir()
 	writeFiles(t, app, map[string]string{
 		"cmd/go.mod":    "module example.org/app\n",
-		"cmd/a.go":      "package app\ntype Client struct{}\nfunc (Client) Open() {}\n",
-		"cmd/b.go":      "package app\ntype Store struct{}\nfunc (Store) Open() {}\n",
+		"cmd/a.go":      "package app\ntype Client struct{ Enabled bool }\nfunc (Client) Open() {}\n",
+		"cmd/b.go":      "package app\ntype Store struct{ TLS *struct { Enabled bool } }\nfunc (Store) Open() {}\n",
 		"store/fake.go": "package store\nfunc New() {}\n", // suffix only
 	})
 	writeFiles(t, lib, map[string]string{
@@ -1563,6 +1608,7 @@ var late api.Client[int,string]
 func before(c *Alias) { c.Open() }
 type Alias = api.Client[int,string]
 func aliased(c *Alias) { c.Open() }
+func nested(s Store) { _ = s.TLS.Enabled }
 `
 	check := func(line int, want string, count int) {
 		t.Helper()
@@ -1585,6 +1631,7 @@ func aliased(c *Alias) { c.Open() }
 	check(11, api, 3)
 	check(13, api, 3)
 	check(15, api, 3)
+	check(16, store, 2)
 
 	file = filepath.Join(lib, "v/store/use_test.go")
 	src = `package store_test

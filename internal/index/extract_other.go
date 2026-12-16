@@ -322,21 +322,31 @@ var (
 	rsMacro   = regexp.MustCompile(`^macro_rules!\s*(` + unicodeID + `)` + declEnd)
 	rsField   = regexp.MustCompile(`^` + rsVis + `(` + unicodeID + `)\s*:[^:]`)
 	rsVariant = regexp.MustCompile(`^(` + unicodeID + `)\s*(?:\(|\{|,|=|$)`)
+	rsFor     = regexp.MustCompile(`\sfor\s+`)
+	rsRef     = regexp.MustCompile(`^(?:&\s*(?:'` + unicodeID + `\s*)?(?:mut\s+)?|\*\s*(?:mut|const)\s+)*(?:dyn\s+)?`)
 )
 
 func extractRust(e *emitter, src []byte) {
 	clean := blank(src, rustSyntax)
 	b := braceTracker{sep: "::"}
+	parens := 0
 	for i, start := range e.lineStarts {
 		raw := e.line(clean, i)
-		if b.canDeclare() {
+		// Tuple variant arguments and the rest of a multiline header
+		// (including const parameters) are not separate declarations.
+		if parens == 0 && !b.hasPending && b.canDeclare() {
 			l, ind := trimIndent(raw)
 			if len(l) > 0 && l[0] == '#' {
 				n := len(rsAttr.Find(l))
 				l, ind = l[n:], ind+n
 			}
-			rustLine(e, &b, l, start+ind)
+			if name, impl := rustImplTarget(clean[start+ind:]); impl {
+				b.expect(name, KindClass, name != "")
+			} else {
+				rustLine(e, &b, l, start+ind)
+			}
 		}
+		parens = max(0, parens+bytes.Count(raw, []byte("("))-bytes.Count(raw, []byte(")")))
 		b.feed(raw)
 	}
 }
@@ -380,10 +390,6 @@ func rustLine(e *emitter, b *braceTracker, l []byte, base int) {
 		}
 		return
 	}
-	if name, ok := rustImplTarget(l); ok {
-		b.expect(name, KindClass, true) // impl blocks: methods get the type as container
-		return
-	}
 	if m := rsConst.FindSubmatchIndex(l); m != nil {
 		kind := KindConstant
 		if string(l[m[2]:m[3]]) == "static" {
@@ -409,26 +415,25 @@ func rustLine(e *emitter, b *braceTracker, l []byte, base int) {
 }
 
 // rustImplTarget parses "impl<T> Trait<X> for path::Type<T> where ..." and
-// returns "Type".
-func rustImplTarget(l []byte) (string, bool) {
-	s := l
-	if bytes.HasPrefix(s, []byte("unsafe ")) {
-		s = bytes.TrimLeft(s[len("unsafe "):], " ")
-	}
+// returns "Type". Even an unfinished impl owns the rest of the header,
+// so its continuation lines never rescan the same suffix.
+func rustImplTarget(src []byte) (string, bool) {
+	s, _ := skipRE2Word(src, "unsafe")
 	if !bytes.HasPrefix(s, []byte("impl")) || len(s) > 4 && isIdentByte(s[4]) {
 		return "", false
 	}
-	s = bytes.TrimLeft(s[4:], " ")
+	// A trait and its target may appear on different lines.
+	if end := bytes.IndexAny(s, "{;"); end >= 0 {
+		s = s[:end]
+	}
+	s = bytes.TrimSpace(s[4:])
 	if len(s) > 0 && s[0] == '<' {
-		s = bytes.TrimLeft(s[skipAngles(s, 0):], " ")
+		s = bytes.TrimSpace(s[skipAngles(s, 0):])
 	}
-	if k := bytes.Index(s, []byte(" for ")); k >= 0 {
-		s = bytes.TrimLeft(s[k+5:], " ")
+	if m := rsFor.FindIndex(s); m != nil {
+		s = s[m[1]:]
 	}
-	s = bytes.TrimLeft(s, "&*")
-	if bytes.HasPrefix(s, []byte("dyn ")) || bytes.HasPrefix(s, []byte("mut ")) {
-		s = s[4:]
-	}
+	s = s[len(rsRef.Find(s)):]
 	name := ""
 	for i := 0; i < len(s); {
 		id, at := identAt(s, i)
@@ -443,7 +448,7 @@ func rustImplTarget(l []byte) (string, bool) {
 		}
 		break
 	}
-	return name, name != ""
+	return name, true
 }
 
 // ---- Thrift ----------------------------------------------------------------

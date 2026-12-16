@@ -12,6 +12,11 @@ const jsID = `[` + idStartChars + jsExtra + `][` + idPartChars + jsExtra + `\x{2
 // An arrow in a TypeScript function annotation precedes the assignment.
 const jsAssign = `\s*(?::(?:[^=;]|=>)+)?=\s*`
 
+const jsVarName = `^(?:export\s+)?(?:declare\s+)?(const|let|var)\s+(` + jsID + `)`
+const jsMemberName = `^(?:(?:public|private|protected|static|readonly|async|abstract|override|declare|get|set|accessor)\s+)*\*?\s*(#?` + jsID + `)\s*\??\s*`
+
+const jsGenericInit = `(?:` + jsAssign + `(?:async)?|\s*:\s*` + jsID + `(?:\.` + jsID + `)*)`
+
 var (
 	jsFunction  = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?function(?:\s*\*\s*|\s+)(` + jsID + `)` + declEnd)
 	jsClass     = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?class\s+(` + jsID + `)` + declEnd)
@@ -19,9 +24,11 @@ var (
 	jsType      = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?type\s+(` + jsID + `)\s*[<=]`)
 	jsEnum      = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s+(` + jsID + `)` + declEnd)
 	jsNamespace = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?(?:namespace|module)\s+(` + jsID + `(?:\.` + jsID + `)*)` + declEnd)
-	jsVar       = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?(const|let|var)\s+(` + jsID + `)(?:(` + jsAssign + `)|[\s:,;!]|$)`)
+	jsVar       = regexp.MustCompile(jsVarName + `(?:(` + jsAssign + `)|[\s:,;!]|$)`)
 	jsArrowHead = regexp.MustCompile(`^` + jsID + `\s*=>`)
-	jsMember    = regexp.MustCompile(`^(?:(?:public|private|protected|static|readonly|async|abstract|override|declare|get|set|accessor)\s+)*\*?\s*(#?` + jsID + `)\s*\??\s*(?:<.*>)?\s*\(`)
+	jsMember    = regexp.MustCompile(jsMemberName + `(?:<.*>)?\s*\(`)
+	jsGenVar    = regexp.MustCompile(jsVarName + jsGenericInit + `$`)
+	jsGenMember = regexp.MustCompile(jsMemberName + jsGenericInit + `?$`)
 	jsProperty  = regexp.MustCompile(`^(?:(?:public|private|protected|static|readonly|override|declare|abstract)\s+)*(#?` + jsID + `)\s*[?!]?(?:(` + jsAssign + `)|\s*(?::|;|$))`)
 	jsEnumMem   = regexp.MustCompile(`^(` + jsID + `)\s*(?:=|,|$)`)
 )
@@ -33,24 +40,68 @@ var jsNotMethod = map[string]bool{
 	"import": true, "export": true, "case": true, "default": true, "with": true, "this": true,
 }
 
-type jsScope struct {
-	braceTracker
-	angles int // nesting in a class or interface header
+// An apostrophe inside a JSX word (It's) does not open a string. JS/TS
+// keywords can directly precede a string literal, as in typeof'x'.
+func jsApostrophe(src []byte, i int) bool {
+	if i == 0 || i+1 == len(src) || !isIdentByte(src[i-1]) || !isIdentByte(src[i+1]) {
+		return false
+	}
+	start := len(bytes.TrimRightFunc(src[:i], IsIdentifierPart))
+	switch string(src[start:i]) {
+	case "", "as", "await", "case", "default", "delete", "do", "else", "extends", "from", "import",
+		"in", "instanceof", "is", "keyof", "module", "new", "of", "return", "satisfies", "throw", "typeof", "void", "yield":
+		return false
+	}
+	return true
 }
 
-func extractJS(e *emitter, src []byte) {
+type jsScope struct {
+	braceTracker
+	angles  int // nesting in a class or interface header
+	scanned int // end of last signature scan, even for an unmatched '<'
+}
+
+func extractJS(e *emitter, src []byte, lang Lang) {
 	clean := blank(src, jsSyntax)
 	foldJS(clean)
 	var b jsScope
-	base := 0
-	for raw := range bytes.SplitSeq(clean, nlBytes) {
+	for base := 0; base < len(clean); {
+		raw, _, _ := bytes.Cut(clean[base:], nlBytes)
 		if b.canDeclare() {
+			if lang == LangTypeScript && base >= b.scanned {
+				raw = b.foldSignature(raw, clean, base)
+			}
 			l, ind := trimIndent(raw)
 			jsLine(e, &b, l, base+ind)
 		}
 		b.feed(b.body(raw))
 		base += len(raw) + 1
 	}
+}
+
+// Fold generic methods and initializers without treating a comparison as
+// the start of a type parameter list. Keep byte offsets into the source.
+func (b *jsScope) foldSignature(line, src []byte, base int) []byte {
+	open := bytes.IndexByte(line, '<')
+	if open < 0 {
+		return line
+	}
+	head := jsGenVar
+	if kind := b.topKind(); kind == KindClass || kind == KindInterface {
+		head = jsGenMember
+	}
+	if !head.Match(bytes.TrimSpace(line[:open])) {
+		return line
+	}
+	open += base
+	end := skipAngles(src, open)
+	b.scanned = end
+	tail := bytes.TrimLeft(src[end:], " \t")
+	if len(tail) > 0 && (tail[0] == '(' || tail[0] == '=') {
+		clear(src[open+1 : end-1])
+		line, _, _ = bytes.Cut(src[base:], nlBytes)
+	}
+	return line
 }
 
 // A type constraint may span lines. Only braces outside its angle brackets

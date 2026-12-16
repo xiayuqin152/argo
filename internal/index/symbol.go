@@ -143,6 +143,7 @@ var langByExt = map[string]Lang{
 	".mm":       LangObjC,
 	".py":       LangPython,
 	".pyi":      LangPython,
+	".pyw":      LangPython,
 	".js":       LangJavaScript,
 	".jsx":      LangJavaScript,
 	".mjs":      LangJavaScript,
@@ -211,7 +212,7 @@ func extractLang(lang Lang, content []byte) []Symbol {
 	case LangPython:
 		extractPython(e, content)
 	case LangJavaScript, LangTypeScript:
-		extractJS(e, content)
+		extractJS(e, content, lang)
 	case LangJava, LangKotlin:
 		extractJVM(e, content, lang)
 	case LangRust:
@@ -247,10 +248,12 @@ type emitter struct {
 	lineStarts []int
 	syms       []Symbol
 	interned   map[string]string
+	colOff     int // previous byte offset and its UTF-16 units from line start
+	colUnits   int
 }
 
 func newEmitter(src []byte) *emitter {
-	starts := make([]int, 1, len(src)/32+1)
+	starts := make([]int, 1, bytes.Count(src, nlBytes)+1)
 	for i, c := range src {
 		if c == '\n' {
 			starts = append(starts, i+1)
@@ -294,7 +297,14 @@ func (e *emitter) pos(off int) (int, int) {
 			hi = mid
 		}
 	}
-	return lo + 1, utf16Len(e.src[e.lineStarts[lo]:off]) + 1
+	// Avoid rescanning the entire line for each field in generated code.
+	start, units := e.lineStarts[lo], 0
+	if start < e.colOff && e.colOff < off && utf8.RuneStart(e.src[e.colOff]) {
+		start, units = e.colOff, e.colUnits
+	}
+	units += utf16Len(e.src[start:off])
+	e.colOff, e.colUnits = off, units
+	return lo + 1, units + 1
 }
 
 func (e *emitter) add(name string, kind Kind, container string, off int) {

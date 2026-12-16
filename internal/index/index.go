@@ -558,6 +558,9 @@ func (x *rootIndex) finish(ctx context.Context, start time.Time, limits listingL
 // plan computes the files to examine. Caller holds opMu.
 func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []string, listingLimits, error) {
 	limits := x.listingLimits
+	if err := ctx.Err(); err != nil {
+		return nil, nil, limits, err
+	}
 	dir, err := directoryOf(x.root)
 	if err != nil {
 		return nil, nil, limits, err
@@ -604,6 +607,9 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []stri
 	}
 	rels := make(map[string]bool, len(paths))
 	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, limits, err
+		}
 		r, ok := x.rel(p)
 		if !ok {
 			continue
@@ -622,6 +628,9 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []stri
 	validDir := gitx.NewWorktreeDirCheck(x.root)
 nextPath:
 	for r := range rels {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, limits, err
+		}
 		if underPath(rels, path.Dir(r)) {
 			continue // the parent event covers this subtree
 		}
@@ -704,6 +713,10 @@ nextPath:
 	generatedRoom = min(generatedRoom, room-len(l.paths))
 	if x.genOverflow != "" && generatedRoom > 0 {
 		return x.plan(ctx, nil)
+	}
+	// A deletion can bypass both listing and workers. Check before committing it.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, limits, err
 	}
 	if len(x.cfg.include) > 0 && l.gitDir != "" && limits.overflow == "" {
 		scope, err := generatedScope(ctx, x.root, x.cfg.include, toList, dirs, want)

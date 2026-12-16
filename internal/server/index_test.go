@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -27,6 +28,28 @@ func newNavigationEnv(t *testing.T) (*env, string, string) {
 	e.s.index = idx // No watcher or daemon.
 	e.s.timing.IndexSettle = 5 * time.Second
 	return e, root, ws
+}
+
+func TestNavigationCanceledDuringWorkspaceLookup(t *testing.T) {
+	e, root, ws := newNavigationEnv(t)
+	q := "?ws=" + ws + "&path=" + url.QueryEscape(filepath.Join(root, "draft.go"))
+	for _, tc := range []struct{ method, target, body string }{
+		{"POST", "outline" + q, `{"text":"package p"}`},
+		{"GET", "symbols?ws=" + ws + "&q=Find&roots=" + url.QueryEscape(root+"-old"), ""},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		e.s.WS.SetLinked(func(p workspace.Project) []workspace.Root { cancel(); return p.Roots })
+		body := strings.NewReader(tc.body)
+		r := httptest.NewRequestWithContext(ctx, tc.method, "/api/index/"+tc.target, body)
+		r.Host = e.host
+		bearer(r)
+		w := &recorder{header: make(http.Header)}
+		e.s.Handler().ServeHTTP(w, r)
+		if ctx.Err() == nil || body.Len() != len(tc.body) || w.status != 0 || w.body.Len() != 0 {
+			t.Errorf("%s: canceled=%v, read %d bytes, wrote %d %s", tc.target, ctx.Err(), len(tc.body)-body.Len(), w.status, w.body.String())
+		}
+	}
 }
 
 func TestNavigationAfterTextSave(t *testing.T) {
@@ -205,6 +228,55 @@ func TestNavigationLegacyAlias(t *testing.T) {
 	if b, err := os.ReadFile(state); err != nil || string(b) != saved {
 		t.Errorf("navigation changed legacy workspace: %v", err)
 	}
+}
+
+func TestNavigationNestedAlias(t *testing.T) {
+	e, root, _ := newNavigationEnv(t)
+	alias := filepath.Join(root, "当前 仓库")
+	entry := filepath.Join(alias, "entry.go")
+	write(t, entry, "package p\nfunc EntryOld() {}\n")
+	_, ws := createTestProject(t, e.s.WS, "nested", root, alias)
+	checkSymbol := func(want string) {
+		t.Helper()
+		var out indexMatches
+		e.api("GET", "/api/index/symbols?ws="+ws.ID+"&q=Entry", nil, &out)
+		if len(out.Matches) != 1 || out.Matches[0].Name != want || out.Matches[0].Root != alias || out.Matches[0].Path != entry {
+			t.Fatalf("want %s under nested root, got %+v", want, out)
+		}
+	}
+	checkSymbol("EntryOld")
+	// This path becomes stale under the parent but valid under the nested root.
+	if err := os.Rename(alias, filepath.Join(t.TempDir(), "old")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, "entry.go"), "package p\nfunc EntryNew() {}\n")
+	if err := os.Symlink(".", alias); err != nil {
+		t.Fatal(err)
+	}
+	checkSymbol("EntryNew")
+	path := filepath.Join(alias, "新 文件.go")
+	checkDraft := func(roots ...string) {
+		t.Helper()
+		q := url.Values{"ws": {ws.ID}, "path": {path}, "roots": roots, "line": {"2"}, "column": {"6"}}
+		for _, endpoint := range []string{"outline", "definition"} {
+			var out indexMatches
+			e.api("POST", "/api/index/"+endpoint+"?"+q.Encode(), map[string]string{"text": "package p\nfunc Find() {}\n"}, &out)
+			if len(out.Matches) != 1 || out.Matches[0].Root != alias || out.Matches[0].Path != path {
+				t.Errorf("%s with roots %v: %+v", endpoint, roots, out)
+			}
+		}
+	}
+	checkDraft(alias, root)
+	checkDraft(root, alias)
+	// Moving the parent changes the target without changing the alias inode.
+	moved := filepath.Join(t.TempDir(), "moved")
+	if err := os.Rename(root, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, root); err != nil {
+		t.Fatal(err)
+	}
+	checkDraft(alias)
 }
 
 func TestNavigationAfterWorkspaceAliasSwitch(t *testing.T) {
