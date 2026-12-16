@@ -8,22 +8,23 @@ import (
 	"time"
 )
 
+func newLiveViewer(t *testing.T, iso isolatedHCEnv, start bool) *FramedClient {
+	t.Helper()
+	c, err := NewFramedClient(ClientOptions{Socket: iso.sock, AutoStart: start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
 // Use distinct client connections as two applications do. Only the first
 // viewer should control the shell, even when the second attaches and leaves.
 func TestLiveSharedObserver(t *testing.T) {
 	iso := newIsolatedHC(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	client := func(start bool) *FramedClient {
-		t.Helper()
-		c, err := NewFramedClient(ClientOptions{Socket: iso.sock, AutoStart: start})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { c.Close() })
-		return c
-	}
-	owner := client(true)
+	owner := newLiveViewer(t, iso, true)
 	term, err := owner.TerminalRun(ctx, RunParams{
 		Argv:     []string{"/bin/sh", "-c", `stty -echo; printf 'READY\n'; while read -r line; do printf 'RX:%s\n' "$line"; done`},
 		NoParent: true,
@@ -66,7 +67,7 @@ func TestLiveSharedObserver(t *testing.T) {
 		}
 	}
 	checkOwner()
-	other := client(false)
+	other := newLiveViewer(t, iso, false)
 	for _, word := range []string{"before", "after"} {
 		observer := attach(other, AttachParams{Observe: true, Cols: 64, Rows: 18})
 		for _, err := range []error{
