@@ -941,32 +941,11 @@ func defaultNativeHome(engine string, getenv func(string) string) (string, strin
 	return home, "native-default"
 }
 
-// CleanSessionPath preserves ordinary aliases for PATH, homes and saved
-// records. Resolve through the last parent traversal before Join or Dir
-// can erase a symlink. Only the suffix beyond it may be missing.
-func CleanSessionPath(ctx context.Context, path string) (string, error) {
-	if err := ctx.Err(); err != nil || path == "" {
-		return "", err
-	}
-	i := strings.LastIndex(path, "/../")
-	if strings.HasSuffix(path, "/..") {
-		i = len(path) - 3
-	}
-	if i < 0 {
-		return filepath.Clean(path), nil
-	}
-	parent, err := paths.EvalSymlinksContext(ctx, path[:i+3])
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(parent, path[i+3:]), nil
-}
-
 func cleanCLIPath(path string) string {
 	if !filepath.IsAbs(path) {
 		return ""
 	}
-	clean, _ := CleanSessionPath(context.Background(), path)
+	clean, _ := paths.CleanParentPath(context.Background(), path)
 	return clean
 }
 
@@ -997,7 +976,7 @@ func nativeDirectory(path string) (string, error) {
 		// Keep the original spelling for the structured resume diagnostic.
 		return path, err
 	}
-	clean, err := CleanSessionPath(context.Background(), path)
+	clean, err := paths.CleanParentPath(context.Background(), path)
 	if err != nil {
 		return path, err
 	}

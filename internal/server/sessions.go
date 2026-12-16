@@ -1603,7 +1603,7 @@ func inspectSessionHistory(ctx context.Context, sess sessions.Session, targetWS 
 		if got, ok := canonCache[p]; ok {
 			return got, nil
 		}
-		clean, err := providers.CleanSessionPath(ctx, p)
+		clean, err := paths.CleanParentPath(ctx, p)
 		if err != nil {
 			return "", err
 		}

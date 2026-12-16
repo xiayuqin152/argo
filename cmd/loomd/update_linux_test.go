@@ -342,25 +342,42 @@ func TestUpdateStoppedExplicitLink(t *testing.T) {
 	private := filepath.Join(home, "other bin", "custom")
 	old := updateBuild("1.0.89", 89, "old")
 	path := updateFile(t, old)
-	if err := os.MkdirAll(filepath.Dir(private), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(path, private); err != nil {
-		t.Fatal(err)
-	}
 	t.Chdir(home)
-	args := []string{"--binary", target, "--link", "other bin/custom"}
+	if err := os.MkdirAll("other bin/child", 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Cleaning step/.. before following step would pick both names in HOME.
+	for name, dest := range map[string]string{
+		"step":              "other bin/child",
+		"other bin/release": target,
+		"release":           def.Path,
+		private:             path,
+		"custom":            path,
+	} {
+		if err := os.Symlink(dest, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The final release symlink also counts toward Linux's 40-link limit.
+	tooMany := strings.Repeat("step/../../", 40) + "release"
+	if err := updateCommand([]string{"--check", "--binary", tooMany, "--json"}, io.Discard); err == nil {
+		t.Error("accepted an executable beyond the symlink limit")
+	}
+	args := []string{"--binary", "step/../release", "--link", home + "/step/../custom"}
 	check := updateJSON(t, append(args, "--check")...)
-	if check.Status != "available" || check.Link != private || check.Current != versionOf(old) || !sameFile(private, path) {
-		t.Fatalf("check used the default installation: %+v", check)
+	if check.Status != "available" || check.Link != private || check.Current != versionOf(old) ||
+		check.Target != versionOf(next) || !sameFile(private, path) {
+		t.Errorf("wrong installation or candidate at check: %+v", check)
 	}
 	r := updateJSON(t, args...)
-	if r.Status != "installed" || r.Restarted || r.Link != private || !sameFile(private, r.Path) ||
+	if r.Status != "installed" || r.Restarted || r.Link != private || r.Target != versionOf(next) ||
+		!sameFile(private, r.Path) || !sameFile("custom", path) ||
 		!sameFile(filepath.Join(filepath.Dir(private), "argo-cli"), r.Path) || !sameFile(def.Link, def.Path) {
 		t.Fatalf("wrong installation after switch: %+v", r)
 	}
-	if r := updateJSON(t, args...); r.Status != "current" || r.Link != private || r.Current != versionOf(next) {
-		t.Fatalf("repeat: %+v", r)
+	repeat := updateJSON(t, "--binary", target, "--link", "other bin/custom")
+	if repeat.Status != "current" || repeat.Link != private || repeat.Current != versionOf(next) {
+		t.Fatalf("repeat: %+v", repeat)
 	}
 	broken := filepath.Join(home, "broken")
 	if err := os.Symlink("missing", broken); err != nil {

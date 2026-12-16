@@ -20,6 +20,7 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/apierr"
+	"loom/internal/paths"
 	"loom/internal/sessions"
 	"loom/internal/usagestats"
 )
@@ -313,7 +314,7 @@ func (s *Server) liveSearchCandidates(liveIdx *liveRunIndex, wsID, engine string
 // Preserve ordinary path aliases and keep the index lookup free of file
 // system calls for every already-clean transcript in the history.
 func liveTranscriptPath(path string) string {
-	clean, _ := providers.CleanSessionPath(context.Background(), path)
+	clean, _ := paths.CleanParentPath(context.Background(), path)
 	return clean
 }
 
