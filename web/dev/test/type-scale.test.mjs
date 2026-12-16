@@ -22,7 +22,7 @@ test('type scale for chrome, standard titles, sessions and page headings', () =>
 });
 
 // 14 px for page and dialog titles; the page body stays at 13 px.
-const TITLES = ['.dialog header h2', '.asp-title', '.ctx-empty h3', '.no-project h3', '.ov-empty h3', '.bw-start h3', '.consult-form h2, .consult-record h2', '.team-detail-heading h2'];
+const TITLES = ['.dialog header h2', '.asp-title', '.ctx-empty h3', '.no-project h3', '.ov-empty h3', '.bw-start h3', '.consult-form h2, .consult-record h2'];
 // Chat transcript reading uses the same 14 px tier.
 // Page/dialog body copy below retains the independent 13 px requirement.
 const CHAT_READING = ['.agent-chat', '.chat-empty h3'];

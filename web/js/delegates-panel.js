@@ -3,7 +3,7 @@ import { app } from './state.js';
 import { rightPanel, setRightPanel } from './file-explorer.js';
 import { focusedPane, openTerminal } from './terminals.js';
 import { bgTasks } from './bgtasks.js';
-import { sessionDelegates, isOngoing } from './agent-chat-delegation-model.js';
+import { delegateCoverage, sessionDelegates, isOngoing } from './agent-chat-delegation-model.js';
 
 const PAGE = 40;
 function elapsed(row, now) {
@@ -17,7 +17,7 @@ function elapsed(row, now) {
 // The pane is a projection of the current session. It never reads per-worker
 // transcripts or owns a separate poller for the task list.
 export function initDelegatesPanel(panel) {
-  let scope, members, tasks, timer, filter, limit = PAGE;
+  let scope, members, tasks, timer, filter, coverage, limit = PAGE;
   let rows = [], clocks = [];
   const running = h('button', { type: 'button', onclick: () => choose('running') });
   const all = h('button', { type: 'button', onclick: () => choose('all') });
@@ -28,10 +28,14 @@ export function initDelegatesPanel(panel) {
     paint();
     (more.isConnected ? more : list).focus({ preventScroll: true });
   } });
-  panel.append(tabs, list);
+  const search = h('input.text.delegates-search', { type: 'search', placeholder: '筛选任务、模型或阶段',
+    'aria-label': '筛选子代理和任务', oninput: () => { limit = PAGE; list.scrollTop = 0; paint(); } });
+  const note = h('div.delegates-coverage');
+  panel.append(tabs, search, list, note);
 
   function choose(next) {
     filter = next;
+    search.value = '';
     limit = PAGE;
     list.scrollTop = 0;
     paint();
@@ -48,27 +52,36 @@ export function initDelegatesPanel(panel) {
     clocks = [];
     const live = rows.filter(isOngoing);
     const active = filter || (live.length ? 'running' : 'all');
-    const visible = active === 'running' ? live : rows;
+    const pool = active === 'running' ? live : rows;
+    search.hidden = pool.length <= PAGE && !search.value;
+    const query = search.value.trim().toLocaleLowerCase();
+    const visible = !query ? pool : pool.filter(row => [row.title, row.model, row.id, row.workflow, row.phase]
+      .some(value => value?.toLocaleLowerCase().includes(query)));
+    note.textContent = active === 'all' ? coverage : '';
+    note.hidden = !note.textContent;
     running.textContent = `进行中 ${live.length}`;
     all.textContent = `全部 ${rows.length}`;
     tabs.hidden = !rows.length;
     running.setAttribute('aria-pressed', String(active === 'running'));
     all.setAttribute('aria-pressed', String(active === 'all'));
     if (!visible.length) {
-      list.replaceChildren(h('div.delegates-empty', rows.length ? '当前没有进行中的任务' : '当前会话没有子代理或任务'));
+      list.replaceChildren(h('div.delegates-empty', query ? '没有匹配的任务' : rows.length ? '当前没有进行中的任务' : '当前会话没有子代理或任务'));
       return;
     }
     const now = Date.now();
-    const items = visible.slice(0, limit).map(row => {
+    const items = [];
+    let lastGroup;
+    for (const row of visible.slice(0, limit)) {
       const timer = h('time', elapsed(row, now));
       if (isOngoing(row) && Date.parse(row.started) > 0 && !(Date.parse(row.ended) > 0)) clocks.push([timer, row]);
       const path = [row.workflow, row.phase].filter(Boolean).join(' › ');
-      return h('div.delegates-item', { role: 'listitem', dataset: { tone: row.tone } },
-        path ? h('div.delegates-path', path) : null,
+      if (path && lastGroup !== path) items.push(h('div.delegates-path', { role: 'presentation' }, path));
+      lastGroup = path;
+      items.push(h('div.delegates-item', { role: 'listitem', dataset: { tone: row.tone } },
         h('div.delegates-name', { title: row.title }, row.title),
         h('div.delegates-info', h('span.delegates-state', row.state),
-          row.model ? h('span.delegates-model', { title: row.model }, row.model) : null, timer));
-    });
+          row.model ? h('span.delegates-model', { title: row.model }, row.model) : null, timer)));
+    }
     if (limit < visible.length) {
       more.textContent = `再显示 ${Math.min(PAGE, visible.length - limit)} 项`;
       items.push(more);
@@ -77,7 +90,12 @@ export function initDelegatesPanel(panel) {
     if (clocks.length) timer = setInterval(tick, 1000);
   }
   function refresh() {
-    if (rightPanel() !== 'delegates' || document.hidden || !app.wsId) {
+    if (document.hidden) {
+      clearInterval(timer);
+      tasks = null;
+      return;
+    }
+    if (rightPanel() !== 'delegates' || !app.wsId) {
       if (!scope) return;
       clearInterval(timer);
       clocks = [];
@@ -92,12 +110,15 @@ export function initDelegatesPanel(panel) {
     const card = pane?.ws === app.wsId && pane.hostID === app.hostId && (!source?.ws || source.ws === app.wsId) ? source : null;
     const key = JSON.stringify([app.hostId, app.wsId, run, pane?.id]);
     const next = bgTasks(app.wsId);
-    if (scope === key && members === card?.members && next === tasks) return;
+    const hint = delegateCoverage(card?.memberRetention);
+    if (scope === key && members === card?.members && next === tasks && coverage === hint) return;
+    coverage = hint;
     if (scope !== key) {
       scope = key;
       list.scrollTop = 0;
       limit = PAGE;
       filter = null;
+      search.value = '';
     }
     members = card?.members;
     tasks = next;

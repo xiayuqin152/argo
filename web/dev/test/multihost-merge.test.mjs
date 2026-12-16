@@ -125,7 +125,7 @@ test('the cached Agent catalog is kept per host', () => {
 // a terminal signal under the pane's own host.
 test('visible runs follow the host on screen and terminal signals name their host', () => {
   const agents = read('agents.js');
-  assert.match(agents, /bus\.on\('host', \(\) => \{ expireResultVisits\(\); publishVisible\(true\); \}\);/);
+  assert.match(agents, /bus\.on\('host', \(\) => \{ closeForeignInspector\(\); publishVisible\(true\); \}\);/);
   assert.match(agents, /agentNotice\('autoResumeStopped', a\.run, n\.key, a\.hostID \|\| activeHostID\(\)\)/);
   assert.match(read('terminals.js'), /terminalSignal\(\{ \.\.\.message, hostID: this\.hostID \}\)/);
 });

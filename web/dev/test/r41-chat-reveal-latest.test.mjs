@@ -1122,6 +1122,7 @@ test('R41-W05: FloatingTerminal.show(), terminals.revealVisibleChats(), and main
     return {
       hidden: false,
       clientWidth: 1200,
+      dataset: {},
       style: { setProperty() {} },
       classList: {
         contains: (k) => classes.has(k),
@@ -1149,12 +1150,11 @@ test('R41-W05: FloatingTerminal.show(), terminals.revealVisibleChats(), and main
     fileEl: makeEl(),
     openEditor: makeEl(),
     filesPane: makeEl(),
-    historyPane: makeEl(),
+    historyPane: makeEl(), delegatesPane: makeEl(),
     sashFiles: makeEl(),
     sashLeft: makeEl(),
     sashCode: makeEl(),
-    fileTab: makeEl(),
-    historyTab: makeEl(),
+    panelTabs: ['editor', 'history', 'delegates'].map(panel => ({ ...makeEl(), dataset: { panel } })),
     document: { body: makeEl() },
     files: { rightPanel: () => app.settings.rightPanel },
     hasCap: () => true,

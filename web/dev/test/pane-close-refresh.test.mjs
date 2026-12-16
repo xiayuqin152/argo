@@ -80,14 +80,12 @@ function fixture(kind, instance = null) {
   };
 }
 
-test('closing pure Agent and transcript views starts no Agent list GET', async t => {
-  for (const kind of ['agent-session', 'transcript']) await t.test(kind, async () => {
-    const f = fixture(kind);
+test('closing a transcript starts no Agent list GET', async () => {
+    const f = fixture('transcript');
     await f.close();
     assert.equal(f.reads.length, 0);
     assert.deepEqual(f.events(), [['terminals-changed', false]]);
     f.assertLayout();
-  });
 });
 
 test('terminal and business-effect pane closes retain Agent refresh and layout updates', async t => {

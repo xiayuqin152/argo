@@ -1811,7 +1811,7 @@ function agentMenu(x, y, ws, item, title) {
     { header: title },
     { label: '打开', icon: 'terminal', onClick: () => openAgentRow(ws, item) },
     card && earlyEnd(card) ? { label: RETRY_FORK, icon: 'branch', onClick: () => bus.emit('fork-retry', { card }) } : null,
-    card ? { label: card.leader === true ? '查看团队会话' : '查看 Agent 会话信息', icon: 'agents', onClick: () => there(() => bus.emit('open-agent', item.run)) } : null,
+    card ? { label: '查看会话信息', icon: 'agents', onClick: () => there(() => bus.emit('open-agent', item.run)) } : null,
     card ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', item.run) } : null,
     card ? interruptItem(card) : null,
     // A failed status hook has its own restart entry (FT68-01, below); one

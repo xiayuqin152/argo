@@ -35,8 +35,7 @@ test('no page code writes a second name for a state', () => {
   // file-and-line specific so another 「已结束」 still fails this guard.
   const accepted = {
     'agent-history.js': /^\s*\.\.\.\[\['', '全部结束状态'\], \['any', '已结束'\], \['exit', '正常退出（exit 0）'\]\]\.map/,
-    'team-board-model.js': /^\s*return \{ text: m\.status === 'error' \? '失败' : m\.status === 'complete' \? '已完成' : '已结束',/,
-    'team-workspace.js': /^\s*: filter === 'blocked' \? '已结束且汇报受阻、需要人工处理的最新任务'/,
+    'team-search-model.js': /^\s*return \{ text: m\.status === 'error' \? '失败' : m\.status === 'complete' \? '已完成' : '已结束',/,
   };
   const hits = [];
   for (const f of fs.readdirSync(JS, { recursive: true }).filter((x) => x.endsWith('.js') && x !== 'status-words.js')) {

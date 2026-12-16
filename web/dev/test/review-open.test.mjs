@@ -169,7 +169,7 @@ test('member button delivers a canonical worktree review through its registered 
   team.state.hostID = 'local'; team.state.stat = async () => sample.stat;
   team.app.wsId = f.app.wsId; team.app.ws = f.app.ws; team.app.ui.ctx = f.ctx;
   team.card.ws = f.app.wsId; team.app.agentsByWs.set(f.app.wsId, [team.card]);
-  const pane = team.createPane(); await settle(); await settle();
+  const pane = team.createPane({ memberId: member.id }); await settle(); await settle();
   const button = pane.body.querySelectorAll('button').find(el => el.textContent === '查看登记工作树改动');
   await team.dispatch(button, 'click');
   assert.equal(f.reads.length, 1, JSON.stringify(f.warnings));

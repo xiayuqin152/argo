@@ -29,10 +29,8 @@ function targetOf(el) {
   let termId = null, host = null;
   const paneEl = el.closest('.pane[data-term]');
   const row = !paneEl && el.closest('.t-row.agent-row');
-  const session = !paneEl && !row && el.closest('.agent-session-pane');
   if (paneEl) { termId = paneEl.dataset.term; host = paneEl; }
   else if (row) { termId = row.dataset.id.slice('agent:'.length); host = row; }
-  else if (session) { termId = app.agents.get(session.dataset.run)?.terminal; host = session; }
   const pane = termId && paneOf(termId);
   return pane && pane.kind === 'terminal' ? { termId, host, pane } : null;
 }

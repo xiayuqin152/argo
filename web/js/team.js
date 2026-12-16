@@ -1,3 +1,4 @@
+import { copyText } from './clipboard.js';
 // Team orchestration (docs/api.md v1.23, borrowed from herdr-hybrid):
 // 「设置 › Agent › 团队角色」 edits the role table and checks CLI connectivity; the
 // Agents drawer shows each background task as a card (process state, the
@@ -17,7 +18,7 @@ import { navigationIntent } from './navigation.js';
 import { bindXtermTheme } from './term-scheme.js';
 import { addSettingsSection } from './settings.js';
 import { memberExtras, memberOrder, teamHeaderExtras, contextOfRun, openChange } from './agents.js';
-import { memberModel, teamMembers, teamExecutionById } from './team-workspace.js';
+import { memberModel, teamMembers, teamExecutionById } from './team-search-model.js';
 import { openAction, reportedScope } from './changes-model.js';
 import { registerPaneType, addPane, revealPane, notePaneFocus, paneOf, allPanes, focusTerminal, openTerminal, visiblePane, closePane } from './terminals.js';
 import { createPaneCloseButton } from './pane-close.js';
@@ -1326,7 +1327,8 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
       c.role ? h('span.tc-badge', { title: '角色' }, c.role) : null,
       c.model ? h('span.tc-badge', { title: '任务选择的模型' }, c.model) : null,
       h('span.tc-badge', { title: T.autonomyTitle(c) }, autonomyLabel(c.autonomy) + (T.unisolated(c) ? ' · 未隔离' : '')),
-      h('span.tc-badge', { title: '任务 id' }, c.id),
+      h('button.tc-badge.team-id-copy', { type: 'button', title: '复制执行 ID', 'aria-label': '复制执行 ID ' + c.id,
+        onclick: () => copyText(c.id, '已复制执行 ID：' + c.id) }, c.id),
       base ? h('span.tc-badge' + (c.worktree.distance.behind > 0 || c.worktree.distance.error ? '.warn' : ''), { title: '与任务基线的距离：只比本地引用，不 fetch' }, base) : null));
   if (workspace) {
     card.replaceChildren(h('details.tc-execution', { dataset: { key: 'execution:' + c.id } },

@@ -14,8 +14,6 @@ import * as deliveryModel from '../../js/delivery-model.js';
 import * as multisendModel from '../../js/multisend-model.js';
 import * as timeText from '../../js/time-text.js';
 import * as brandIcons from '../../js/cli-brand-icons.js';
-import * as teamBoardModel from '../../js/team-board-model.js';
-import * as teamTimelineModel from '../../js/team-timeline-model.js';
 import * as drafts from '../../js/draft.js';
 import * as failureDiagnostics from '../../js/failure-diagnostics-model.js';
 import { workspaceKey } from '../../js/host-client.js';
@@ -122,7 +120,7 @@ async function fixture() {
     './delivery-model.js': deliveryModel, './multisend-model.js': multisendModel, './board-model.js': boardModel, './ledger-model.js': ledgerModel,
     './sessions.js': { openSessions() {} }, './delivery.js': { deliver() {} }, './autonomy.js': autonomy,
     './error-model.js': errorModel, './tasks.js': { progressExtras: [] }, './seen-all.js': { unseenIn: () => [], markSeen() {} },
-    './team-board-model.js': teamBoardModel, './team-timeline-model.js': teamTimelineModel, './draft.js': drafts, './failure-diagnostics-model.js': failureDiagnostics,
+    './draft.js': drafts, './failure-diagnostics-model.js': failureDiagnostics,
     './polling.js': { createVisiblePoller() {}, bindPageVisibility() {} }, './model-tiers.js': {},
     './clipboard.js': { copyText: async () => true },
   };
@@ -132,7 +130,7 @@ async function fixture() {
   const counts = new SourceTextModule(await source('lead-badge-model.js'), { context });
   await counts.link((path) => path === './agent-members-model.js' ? memberSnapshots : assert.fail('unexpected dependency ' + path));
   await counts.evaluate();
-  const workspace = new SourceTextModule(await source('team-workspace.js'), { context });
+  const workspace = new SourceTextModule(await source('team-search-model.js'), { context });
   await workspace.link((path) => path === './util.js' ? util : path === './team-model.js' ? model : path === './lead-badge-model.js' ? counts
     : synthetic(deps[path] || assert.fail('unexpected dependency ' + path)));
   await workspace.evaluate();
@@ -141,7 +139,7 @@ async function fixture() {
     : synthetic(deps[path] || assert.fail('unexpected dependency ' + path)));
   await comparison.evaluate();
   const team = new SourceTextModule(await source('team.js'), { context });
-  await team.link((path) => path === './team-model.js' ? model : path === './team-workspace.js' ? workspace : path === './error-detail.js' ? errors
+  await team.link((path) => path === './team-model.js' ? model : path === './team-search-model.js' ? workspace : path === './error-detail.js' ? errors
     : path === './task-report-comparison.js' ? comparison : synthetic(deps[path] || assert.fail('unexpected dependency ' + path)));
   await team.evaluate();
   const owner = { hostID: 'A', ws: 'ws1', run: 'lead', terminal: 'term' };

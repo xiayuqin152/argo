@@ -1,10 +1,11 @@
 import { nativeMembers, memberTasks } from './agent-members-model.js';
+import { memberModel } from './team-search-model.js';
 import { taskHeads, rowTone } from './bgtasks-model.js';
-import { memberLifecycle, stateEnded } from './team-model.js';
+import { memberLifecycle, stateEnded, taskAsk } from './team-model.js';
 
 const titles = {
   waiting: '等待主会话', error: '执行失败', active: '进行中', starting: '启动中', queued: '排队中',
-  sent: '已派发', stopped: '已停止', done: '已完成',
+  blocked: '受阻', sent: '已派发', stopped: '已停止', done: '已完成',
 };
 
 function nativeTone(member) {
@@ -47,10 +48,12 @@ export function projectDelegations(calls, card, tasks, run) {
   });
 }
 
-function taskTone(task) {
+function taskTone(task, member) {
   if (task.outcome === 'cancelled') return 'stopped';
   if (task.state === 'failed' || task.outcome === 'failed') return 'error';
-  if (task.ask && !stateEnded(task.state)) return 'waiting';
+  const asking = task.ask ?? taskAsk(member?.task);
+  if (task.outcome === 'blocked' && stateEnded(task.state) && !task.autoPending && !task.autoNext) return asking ? 'waiting' : 'blocked';
+  if (asking && !stateEnded(task.state)) return 'waiting';
   if (task.state === 'starting') return 'starting';
   return rowTone(task);
 }
@@ -70,10 +73,17 @@ export function delegationProgress(rows) {
   return { active, since, done, failed, total: rows.length };
 }
 
+// A CLI name can stand in when no model is known. Keep observed usage
+// ahead of requested models, especially after a fallback.
+function modelLabel(member, task) {
+  const value = memberModel(member, task);
+  return value === '模型未知' ? (task?.cli || member?.cli) : value;
+}
+
 export function sessionDelegates(card, tasks) {
   if (!card) return [];
   const rows = nativeMembers(card).map(m => ({
-    id: 'native:' + m.id, title: m.name || '子代理', model: m.model || m.cli,
+    id: 'native:' + m.id, title: m.name || '子代理', model: modelLabel(m),
     tone: nativeTone(m), started: m.started, ended: m.ended,
     workflow: m.workflow, phase: m.phase,
   }));
@@ -84,13 +94,21 @@ export function sessionDelegates(card, tasks) {
       const member = byId.get(task.id);
       rows.push({
         id: 'task:' + task.id, title: task.name || member?.name || 'Argo Task',
-        model: task.model || member?.model || task.cli,
-        tone: taskTone(task), started: task.started || member?.started || task.created, ended: task.finished || member?.ended,
-        workflow: member?.workflow, phase: member?.phase,
+        model: modelLabel(member, task),
+        tone: taskTone(task, member),
+        started: task.started || member?.started || task.created, ended: task.finished || member?.ended,
+        workflow: member?.workflow || task.workflow, phase: member?.phase || task.phase,
       });
     }
   }
   for (const row of rows) row.state = titles[row.tone];
   return rows.sort((a, b) => Number(isOngoing(b)) - Number(isOngoing(a))
     || (Date.parse(b.started) || 0) - (Date.parse(a.started) || 0));
+}
+
+export function delegateCoverage(coverage) {
+  if (!coverage) return '';
+  const { total, retained, omittedHistory } = coverage;
+  return [total > retained && `任务摘要保留 ${retained}/${total} 项`,
+    omittedHistory > 0 && `已省略 ${omittedHistory} 个历史轮次`].filter(Boolean).join('，');
 }

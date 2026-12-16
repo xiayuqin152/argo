@@ -10,7 +10,7 @@
 //     Mac's local-only panes in their own tabs.
 
 // Leaves whose identity lives on the remote host.
-export const SYNC_LEAF_KINDS = new Set(['terminal', 'agent-session', 'transcript']);
+export const SYNC_LEAF_KINDS = new Set(['terminal', 'transcript']);
 const MAX_DEPTH = 24;
 const MAX_TABS = 200;
 const MAX_CONTEXTS = 200;

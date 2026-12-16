@@ -81,7 +81,7 @@ import { TermPool, termPoolMax, pressureBudget, webglPressureBudget } from './te
 import { nextBackground } from './termconnect-model.js';
 import { uiStatus, attention, isUnread, stateLabel } from './agentstate.js';
 import { markAgentSeen, markTerminalSeen } from './agent-seen.js';
-import { formatCompactTokens } from './team-timeline-model.js';
+import { formatCompactTokens } from './usage.js';
 import { usageHead, usageMetrics, usageTooltip, consumptionRows, cacheChip, cacheExpiryNote } from './usage.js';
 import { handedText } from './fork-model.js';
 import { linkUnknown, linkExhausted, linkDetail, newAttemptID } from './link.js';
@@ -472,9 +472,6 @@ function removeLeaf(n, key) {
 function migrate(n) {
   if (!n || typeof n !== 'object') return null;
   if (n.t) return { k: 'terminal', id: n.t };
-  // The old 会话记录 history pane is gone. Drop its saved leaves through this
-  // existing restore cleanup; its PTY (a separate terminal leaf) is untouched.
-  if (n.k === 'agent-session' && n.view === 'history') return null;
   if (n.k) return PANE_TYPES.has(n.k) ? n : null;
   const a = migrate(n.a), b = migrate(n.b);
   if (!a) return b;
@@ -4962,7 +4959,7 @@ function openMoreTabs(anchor) {
       return {
         id: tab.id,
         title: s.p.label(),
-        type: s.p.kind === 'agent-session' ? 'agent' : s.p.kind === 'terminal' ? (s.p.isAgentPane ? 'agent' : 'shell') : '',
+        type: s.p.kind === 'terminal' ? (s.p.isAgentPane ? 'agent' : 'shell') : '',
         tag,
         words,
         active: tab.id === cur?.active,
@@ -5013,10 +5010,7 @@ function renderTabs() {
   const t = T();
   syncSessionTitle(t?.tabs);
   if (renaming && panes.get(renaming.key || termKey(renaming.id)) !== renaming.pane) {
-    // Keep one owner for a retired team's pending composition-blur save.
-    // Esc or a new edit replaces it, invalidating every old input callback.
-    const owner = renaming.pane;
-    if (owner.kind !== 'agent-session' || !owner.disposed || !renaming.saveAfterComposition) renaming = null;
+    renaming = null;
   }
   if (renaming) renaming.rendering = true; // removing the input must not count as a user blur
   // A full re-render replaces the focused input; remember its selection so the
@@ -5055,7 +5049,6 @@ function renderTabs() {
     const agentPane = ps.find((x) => x.agent);
     const agentCard = agentPane ? app.agents.get(agentPane.agent.run) : null;
     const agentLeader = agentCard?.leader === true;
-    const sessionLabel = p.kind === 'agent-session' ? p.labelParts() : null;
     const lead = p.kind === 'terminal' ? leadBadge(p.card()) : null;
     const overlap = agentPane ? overlapSummary(agentCard) : null;
     const sel = tab.id === t.active && !(pendingNewTab?.selected && pendingNewTab.ctx === cur());
@@ -5090,8 +5083,6 @@ function renderTabs() {
     const launchView = p.kind === 'launch' ? p.view?.() : null;
     const logoKey = p.kind === 'terminal'
       ? (p.agent ? `ag:${p.agent.profile || ''}` : 'term')
-      : p.kind === 'agent-session'
-        ? `as:${sessionLabel?.prefix ? 1 : 0}:${p.agent?.profile || ''}`
         : p.kind === 'launch'
           ? `ln:${launchView?.command || p.leaf?.command || launchView?.profile || ''}:${launchView?.engine || p.leaf?.engine || ''}`
           : p.kind === 'session'
@@ -5103,7 +5094,7 @@ function renderTabs() {
       tab.id, tab.focus || '', p.key, sel ? 1 : 0, bcast ? 1 : 0, isUnread ? (news || 1) : 0,
       st || '', stText || '', agentPane?.agent?.run || '', agentLeader ? 1 : 0, overlap?.label || '',
       logoKey, lead ? `${lead.count ?? '?'}\x1f${lead.title}` : '', planKey, continueKey,
-      sessionLabel ? `${sessionLabel.prefix}\x1f${sessionLabel.name}` : '', rawLabel, tag,
+      rawLabel, tag,
       rm ? `${rm.short}\x1f${rm.title}\x1f${rm.aria}` : '',
       link ? `${link.kind}\x1f${link.short}\x1f${link.title || ''}` : '',
       keys.length, cwd, creatorTitle.length ? creatorTitle.join('\n') : '', shortcut,
@@ -5143,17 +5134,15 @@ function renderTabs() {
       // FT10-03: a tab has no room for the 「同改」 chip; its status button
       // carries a dot and the sentence, and opens the pane that lists them.
       st && agentPane ? h('button.st-btn' + (overlap ? '.overlap' : ''), { type: 'button', tabindex: '-1',
-        title: `${stText}：查看${agentLeader ? '团队会话' : 'Agent 会话信息'}${overlap ? '\n' + overlap.label : ''}`,
-        'aria-label': `查看${agentLeader ? '团队会话' : 'Agent 会话信息'}（${stText}${overlap ? '，' + overlap.label : ''}）`,
+        title: `${stText}：查看 Agent 会话信息${overlap ? '\n' + overlap.label : ''}`,
+        'aria-label': `查看 Agent 会话信息（${stText}${overlap ? '，' + overlap.label : ''}）`,
         onclick: (e) => { e.stopPropagation(); bus.emit('open-agent', agentPane.agent.run); } }, statusEl(st)) : st ? statusEl(st) : null,
       st ? null : p.logo(),
       lead ? h('span.agent-lead', { title: lead.title, 'aria-hidden': 'true' },
         h('span.agent-lead-label', 'Lead'), h('span.agent-lead-count', lead.count ?? '?')) : null,
       agentPane ? planChip(agPlan, 'tab:' + agentPane.agent.run, () => app.agents.get(agentPane.agent.run)?.plan) : null,
       agentPane ? continueChip(agentCard?.continue) : null,
-      ren ? tabRenameInput(ren, p) : sessionLabel?.prefix
-        ? h('span.label.prefixed', h('span.label-prefix', sessionLabel.prefix), h('span.label-title', sessionLabel.name))
-        : tag ? h('span.label.tagged', h('span.label-title', rawLabel), h('span.label-tag', '· ' + tag)) : h('span.label', rawLabel),
+      ren ? tabRenameInput(ren, p) : tag ? h('span.label.tagged', h('span.label-title', rawLabel), h('span.label-tag', '· ' + tag)) : h('span.label', rawLabel),
       rm && !ren ? h('span.tab-remote', { title: rm.title, 'aria-hidden': 'true' }, rm.short) : null,
       link ? tabLinkState(link) : null,
       keys.length > 1 ? h('span.n', { 'aria-hidden': 'true' }, `×${keys.length}`) : null,
@@ -7516,12 +7505,7 @@ function dropClosedPane(p, key, { owner, automatic = false } = {}) {
       broadcastMeta.delete(tab.id);
       broadcastWs.delete(tab.id);
       if (c.active === tab.id) {
-        // Dismissing a session detail should return to the conversation it
-        // describes, even with unrelated tabs between the two.
-        const source = p.kind === 'agent-session' && p.agent?.terminal && panes.get(termKey(p.agent.terminal));
-        const origin = source && source.agent?.run === p.run && tabOf(ctx, source.key);
-        if (origin) origin.focus = source.key;
-        c.active = (origin || c.tabs[i] || c.tabs[i - 1])?.id || null;
+        c.active = (c.tabs[i] || c.tabs[i - 1])?.id || null;
       }
     } else if (tab.focus === key) tab.focus = leafKeys(tab.tree)[0];
   }
@@ -7539,7 +7523,7 @@ function dropClosedPane(p, key, { owner, automatic = false } = {}) {
   // preserves owners that arrive before its deferred callback runs.
   if (ctx === cur() && restoreFocus && (!automatic || canRestoreFocus()) && !focusActive({ owner })) focusEmpty(ctx, { owner });
   // Closing these views does not change Agent state; other pane kinds retain the refresh.
-  if (p.kind !== 'agent-session' && p.kind !== 'transcript') bus.emit('agents-changed');
+  if (p.kind !== 'transcript') bus.emit('agents-changed');
   bus.emit('terminals-changed', { terminalListChanged: p.kind === 'terminal' });
 }
 // FT16-02: what is still queued for the Agents being closed. A card of this
@@ -7918,10 +7902,7 @@ async function commitRename(p, { refocus = false, state = renaming } = {}) {
     if (refocus) focusTabEl(tabIdOf(p), focusOwner);
     return true;
   } catch (e) {
-    if (renaming !== st) {
-      if (p.kind === 'agent-session' && p.disposed) toastError('重命名失败：', e);
-      return false;
-    }
+    if (renaming !== st) return false;
     st.saving = false;
     st.error = e?.message || String(e); // keep the draft and the original title
     st.focusPending = refocus;
@@ -7964,7 +7945,7 @@ function tabMenu(x, y, tab, p) {
       disabled: !broadcasting(tab) && broadcastPanesOf(tab).length < 2,
       onClick: () => toggleBroadcast(tab) },
     '-',
-    p.agent ? { label: app.agents.get(p.agent.run)?.leader === true ? '查看团队会话' : '查看 Agent 会话信息', icon: 'agents', onClick: () => bus.emit('open-agent', p.agent.run) } : null,
+    p.agent ? { label: '查看会话信息', icon: 'agents', onClick: () => bus.emit('open-agent', p.agent.run) } : null,
     p.agent ? interruptItem(app.agents.get(p.agent.run)) : null,
     p.agent ? restartItem(app.agents.get(p.agent.run)) : null,
     p.agent ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', p.agent.run) } : null,

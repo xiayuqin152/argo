@@ -3,8 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import * as sidebar from '../../js/sidebar-model.js';
-import { HostScopedMap, activeHostID, workspaceKey } from '../../js/host-client.js';
-import { Emitter } from '../../js/util.js';
+import { HostScopedMap } from '../../js/host-client.js';
 import { leadBadge, workerCounts } from '../../js/lead-badge-model.js';
 import { prepareAgentMembers } from '../../js/agent-members-model.js';
 import { uiStatus, stateLabel } from '../../js/agentstate.js';
@@ -23,7 +22,6 @@ import { captureFocusTarget, findFocusTarget } from '../../js/focus.js';
 const terminalSource = fs.readFileSync(new URL('../../js/terminals.js', import.meta.url), 'utf8');
 const sidebarSource = fs.readFileSync(new URL('../../js/sidebar.js', import.meta.url), 'utf8');
 const mainSource = fs.readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
-const agentsSource = fs.readFileSync(new URL('../../js/agents.js', import.meta.url), 'utf8');
 const utilSource = fs.readFileSync(new URL('../../js/util.js', import.meta.url), 'utf8');
 const noop = () => null;
 const live = (id) => ({ id, status: 'active', ended: '0001-01-01T00:00:00Z' });
@@ -213,28 +211,6 @@ function tabPage(initial, createPane = null) {
   return { app, pane, tab, sandbox, render: () => { render(); return tabsEl.children[0]; },
     event() { app.agentsByWs.bound(host).set(app.wsId, [...app.agents.values()]); onAgents(); return [tabsEl.children[0], renderedRow]; },
     switchHost(id) { host = pane.hostID = id; } };
-}
-
-// Fresh opens and saved layouts both use the registered production factory.
-function sessionFactory(app, host = activeHostID) {
-  let create;
-  const sandbox = { app, h: (...args) => Object.assign(h(...args), { isConnected: true, offsetParent: {} }),
-    uiStatus, displayName: (run) => app.agents.get(run)?.title || run,
-    activeHostID: host, workspaceKey, bus: new Emitter(), document: { hidden: false },
-    icon: (name, cls = '') => h(`svg.${cls}`, { icon: name }), cliLogo: (name) => h('svg.logo', { cli: name }),
-    createPaneCloseButton: noop, stClass: (st) => st, stIcon: () => [],
-    registerPaneType: (_kind, def) => { create = def.create; },
-  };
-  const constants = agentsSource.slice(agentsSource.indexOf("const SESSION_VIEW = 'team';"), agentsSource.indexOf('function activeSessionPane()'));
-  const start = agentsSource.indexOf('class AgentSessionPane {');
-  const registration = agentsSource.indexOf("\nregisterPaneType('agent-session'", start);
-  const end = agentsSource.indexOf('\n', registration + 1);
-  assert.ok(start >= 0 && registration > start && end > registration);
-  const Pane = vm.runInNewContext(constants + agentsSource.slice(start, end) + '\nAgentSessionPane', sandbox);
-  Pane.prototype.load = noop; // Rendering a title needs no server or body.
-  Pane.prototype.renderSummary = noop;
-  Pane.prototype.scheduleReload = noop;
-  return create;
 }
 
 function sidebarPage(agent, terminal = null, selected = false, nameTag = '') {
@@ -681,92 +657,6 @@ test('host and workspace switches never aggregate workers from another Agent car
   page.app.agents.set(other.run, other);
   page.app.agents.set('unrelated', card(9, { run: 'unrelated' }));
   for (const rendered of page.event()) assertWorkers(rendered, 1);
-});
-
-test('team tabs put their type first and reuse the team icon without renaming argo', () => {
-  const agent = card(9, { title: 'argo', profile: 'codex' });
-  const page = tabPage(agent, (app, host) => sessionFactory(app, host)({ k: 'agent-session', id: 'lead@team', run: 'lead' }, 'root:/repo'));
-  assert.equal(page.pane.label(), '团队 · argo');
-  assert.equal(page.pane.logo().props.icon, 'agents');
-  assert.equal(page.pane.nameEl.textContent, 'argo');
-  assert.equal(page.pane.el.props['aria-label'], '团队 · argo');
-  assert.equal(agent.title, 'argo');
-  const rendered = page.render();
-  assert.match(rendered.props['aria-label'], /^团队 · argo/);
-  assert.match(rendered.props.title, /^团队 · argo/);
-  assert.equal(text(nodes(rendered).find((n) => n.selector?.includes('label-prefix'))), '团队 · ');
-  assert.equal(text(nodes(rendered).find((n) => n.selector?.includes('label-title'))), 'argo');
-  assert.equal(marker(rendered), undefined, 'the team view is identified by its prefix; Lead stays on the terminal');
-  const terminal = tabPage(agent).render();
-  assert.match(terminal.props['aria-label'], /^argo，/);
-  assertWorkers(terminal, 9);
-});
-
-test('ordinary Agent session tabs keep their name, CLI logo and session-info label', () => {
-  const agent = card(1, { title: 'argo', profile: 'codex', leader: false });
-  const page = tabPage(agent, (app, host) => sessionFactory(app, host)({ k: 'agent-session', id: 'lead@team', run: 'lead' }, 'root:/repo'));
-  assert.equal(page.pane.label(), 'argo · 会话信息');
-  assert.equal(page.pane.logo().props.cli, 'codex');
-  const rendered = page.render();
-  assert.match(rendered.props.title, /^argo · 会话信息/);
-  assert.equal(nodes(rendered).some((n) => n.selector?.includes('label-prefix')), false);
-  assert.equal(marker(rendered), undefined);
-});
-
-test('Agent title updates reach team tab/header while detail titles never replace a manual name', () => {
-  const agent = card(1, { title: 'argo', profile: 'codex' });
-  const page = tabPage(agent, (app, host) => sessionFactory(app, host)({ k: 'agent-session', id: 'lead@team', run: 'lead' }, 'root:/repo'));
-  page.pane.detail = { leader: true, title: '自动生成的旧标题' };
-  page.pane.onAgents(new Set(['lead']));
-  assert.equal(page.pane.label(), '团队 · argo');
-  assert.equal(page.pane.nameEl.title, '团队 · argo');
-  assert.equal(agent.title, 'argo');
-  const renamed = { ...agent, title: 'argo 手动更新' };
-  page.app.agents.set('lead', renamed);
-  const [rendered] = page.event();
-  assert.equal(page.pane.label(), '团队 · argo 手动更新');
-  assert.equal(page.pane.nameEl.textContent, renamed.title);
-  assert.equal(page.pane.nameEl.title, page.pane.label());
-  assert.equal(page.pane.el.props['aria-label'], page.pane.label());
-  assert.equal(page.pane.logoEl.children[0].props.icon, 'agents');
-  assert.match(rendered.props.title, /^团队 · argo 手动更新/);
-  assert.equal(page.app.agents.get('lead').title, renamed.title);
-});
-
-test('saved team leaves restore through the same factory with a separate prefix and full long name', () => {
-  const name = 'argo ' + '很长的会话名称'.repeat(20);
-  for (const leaf of [
-    { k: 'agent-session', id: 'lead@team', run: 'lead', view: 'team' },
-    { k: 'agent-session', id: 'lead@team', view: 'team', title: 'argo · 团队' },
-  ]) {
-    const layout = sanitizeUi({ contexts: { 'root:/repo': { tabs: [{ id: 'saved', tree: leaf }] } } });
-    const saved = layout.contexts['root:/repo'].tabs[0].tree;
-    const before = JSON.stringify(layout);
-    const page = tabPage(card(9, { title: name }), (app, host) => {
-      app.ui = layout;
-      return sessionFactory(app, host)(saved, 'root:/repo');
-    });
-    assert.equal(page.pane.label(), `团队 · ${name}`);
-    const rendered = page.render();
-    const label = nodes(rendered).find((n) => n.selector === 'span.label.prefixed');
-    assert.ok(label, 'the prefix has its own flex item outside the ellipsized name');
-    assert.equal(text(label.children[0]), '团队 · ');
-    assert.equal(text(label.children[1]), name);
-    assert.ok(rendered.props['aria-label'].startsWith(`团队 · ${name}`));
-    assert.ok(rendered.props.title.startsWith(`团队 · ${name}`));
-    assert.equal(JSON.stringify(layout), before, 'restoring only derives a display name');
-  }
-});
-
-test('a restored session receives the team prefix as soon as its Agent summary arrives', () => {
-  const app = { wsId: 'w', ui: sanitizeUi({ contexts: { 'root:/repo': { tabs: [] } } }), agents: new Map() };
-  const pane = sessionFactory(app)({ k: 'agent-session', id: 'lead@team', view: 'team' }, 'root:/repo');
-  app.agents.set('lead', card(1, { title: 'argo' }));
-  pane.onAgents(new Set(['lead']));
-  assert.equal(pane.label(), '团队 · argo');
-  assert.equal(pane.nameEl.title, '团队 · argo');
-  assert.equal(pane.logoEl.children[0].props.icon, 'agents');
-  assert.equal(app.agents.get('lead').title, 'argo');
 });
 
 test('split tab badges, tooltip and aria follow the named focused pane in either tree order', () => {

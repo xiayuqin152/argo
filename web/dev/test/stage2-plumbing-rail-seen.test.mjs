@@ -78,11 +78,12 @@ test('agents.js forwards terminal-state event with hostID and marks >30m unread 
   const A = 'host-a';
   const seenCalls = [];
   const feeds = new Map();
+  const dom = createDOM();
   const context = vm.createContext({
     console,
     navigator: { platform: 'Linux', userAgent: 'Node' },
     window: { loomNative: { hostID: A }, addEventListener() {} },
-    document: { visibilityState: 'visible', hidden: false, hasFocus: () => true, addEventListener() {} },
+    Node: dom.Node, document: Object.assign(dom.document, { visibilityState: 'visible', hidden: false, hasFocus: () => true }),
     setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
   });
   const noop = () => {};
@@ -111,7 +112,7 @@ test('agents.js forwards terminal-state event with hostID and marks >30m unread 
       unsubscribeFeed: noop,
     },
     './api.js': { apiFor: () => ({ agents: async () => ({ notModified: false, etag: '', data: [] }) }) },
-    './terminals.js': { allPanes: () => [], addPane: () => ({ key: 'agent-session:r-old@team' }), revealPane: noop, paneOf: () => null },
+    './terminals.js': { allPanes: () => [], paneOf: () => null },
     './agent-seen.js': { markAgentSeen: (card, hostID) => seenCalls.push({ run: card.run, hostID }) },
     './seen-all.js': { keepUnread: (list) => list },
     './hosts.js': { catalogOf: () => ({ workspaces: context.__app.workspaces }) },
@@ -170,7 +171,7 @@ test('agents.js forwards terminal-state event with hostID and marks >30m unread 
   const oldDone = { run: 'r-old', ws: 'w1', hostID: A, state: 'done', unread: true, stateStartedAt: new Date(Date.now() - UNREAD_FOR - 60_000).toISOString() };
   assert.equal(isUnread(oldDone), false);
   context.__app.agents.set('r-old', oldDone);
-  agentsMod.namespace.openAgentSession('r-old');
+  agentsMod.namespace.openDrawer('r-old', { intent: () => true });
   assert.deepEqual(seenCalls, [{ run: 'r-old', hostID: A }]);
 });
 

@@ -361,6 +361,23 @@ try {
   await shot('session-tasks');
   await ev(`${roster}.querySelector('button:nth-child(2)').click();0`);
   await until(`${roster}.innerText.includes('验证冷启动') && ${roster}.innerText.includes('补齐回归测试') && ${roster}.querySelectorAll('.delegates-item').length === 8`, '全部筛选保留结束记录');
+  ok(await ev(`(async () => {
+    const { bus } = await import('/js/util.js'), panel = ${roster};
+    const put = (card) => { __loom.app.agents.bound(testPane.hostID).set(card.run, card); bus.emit('agents'); };
+    const members = Array.from({ length: 142 }, (_, i) => ({ id: 'long-' + i, status: 'complete', name: '索引校验 ' + i, workflow: '构建', phase: '检查' }));
+    const next = { ...fixtureLead, members, memberRetention: { total: 150, retained: 142, omittedHistory: 12 } };
+    put(next);
+    try {
+      const size = () => panel.querySelectorAll('.delegates-item').length;
+      if (size() !== 40 || panel.querySelectorAll('.delegates-path').length !== 1) return false;
+      panel.querySelector('.delegates-more').click();
+      if (size() !== 80 || !panel.innerText.includes('142/150')) return false;
+      const search = panel.querySelector('.delegates-search');
+      search.value = '索引校验 113'; search.dispatchEvent(new Event('input'));
+      put({ ...next, members: [...members] });
+      return size() === 1 && panel.innerText.includes('索引校验 113') && !detailReads.length;
+    } finally { panel.querySelector('.delegates-filters button').click(); put(fixtureLead); }
+  })()`), '超长任务只绘首 40 项，可继续加载、筛选并保留刷新前的条件，已裁剪记录单独标记');
   await ev(`document.querySelector('[aria-label="收起右侧面板"]').click();0`);
   await until(`${roster}.hidden && testPane.membersBtn.checkVisibility()`, '收起侧栏保留当前对话');
   await ev(`(() => {
@@ -646,6 +663,23 @@ try {
   await until(`${progress}.length === 6 && testPane.chat.runStatus.checkVisibility()`, '长任务显示阶段更新和当前工作');
   ok(await ev(`getComputedStyle(${progress}[4].querySelector('.chat-message-content')).borderLeftWidth === '2px'
     && testPane.chat.runText.innerText.includes('TestRestoreImages') && !document.querySelector('.chat-process[open]')`), '阶段进展有浅竖线，步骤收拢，当前命令在输入区旁');
+  ok(await ev(`(async () => {
+    const c = testPane.chat;
+    const active = () => c.list.querySelector('.chat-process[data-running=true]');
+    const node = active();
+    if (!node || node.open) return false;
+    node.querySelector('summary').click();
+    if (!node.open) return false;
+    const last = samplePage.items.at(-1);
+    samplePage.items = [...samplePage.items, { ...last, id: 'next-step', offset: samplePage.end, text: JSON.stringify({cmd:'go test ./next'}) }];
+    samplePage.end += 8;
+    await c.load('latest');
+    const kept = active()?.open;
+    if (kept) active().querySelector('summary').click();
+    samplePage.items = samplePage.items.slice(0, -1); samplePage.end -= 8;
+    await c.load('latest'); c.bottom();
+    return kept && !active()?.open;
+  })()`), '正在工作默认收起，追加步骤时保留手动展开或收起状态');
   await shot('progress');
   ok(await ev(`testPane.chat.modelBtn.innerText.includes('gpt-6.2-sol') && testPane.chat.effortBtn.innerText.includes('超高')
     && testPane.chat.access.innerText.includes('完全自主') && testPane.chat.speed.innerText.includes('161 tok/s')

@@ -126,12 +126,6 @@ const K = { api: 'root:' + roots.api, web: 'root:' + roots.web, tools: 'root:' +
 const tabEl = (id) => `document.querySelector(${JSON.stringify(`.tab[data-tab="tab-${id}"]`)})`;
 const tabLabel = (id) => q(`.tab[data-tab="tab-${id}"] .label`);
 const renameInput = '.tab-rename';
-const paneFor = (run, view) => q(`.agent-session-pane[data-run="${run}"][data-view="${view}"]`);
-const paneVisible = (run, view) => `(() => { const e = ${paneFor(run, view)}; return !!e && e.offsetParent !== null; })()`;
-const paneReady = (run, view) => `(() => { const e = ${paneFor(run, view)}; return !!e && e.offsetParent !== null && !!e.querySelector('.asp-title, .asp-empty'); })()`;
-const reveal = (key) => ev(`__loom.term.revealPane(${JSON.stringify(key)}, { focus: true })`);
-const sessionKey = (run, view) => `agent-session:${run}@${view}`;
-
 let failed = null;
 let wsId;
 try {
@@ -247,7 +241,7 @@ try {
   ok(rows1 - rows0 <= 2, `12 次轮流切换 Workspace 后没有留住被替换的侧栏行（脱离文档的行 ${rows0} → ${rows1}）`);
   await shot('project-workspaces');
 
-  console.log('2. 会话团队标签：没有第四栏，没有 history 记录页');
+  console.log('2. 按需查看会话信息，团队不占标签');
   await ev(`__loom.switchContext(${JSON.stringify(K.web)})`);
   const had = new Set((await apiGet(`/api/terminals?ws=${wsId}`)).map((t) => t.id));
   await ev(`__loom.term.newAgent('claude')`);
@@ -433,35 +427,31 @@ try {
   await ev(`document.querySelector('.project-row[data-id="project:${ws.projectId}"]').click()`);
   await ev(`Object.assign(window.__extra[${JSON.stringify(run1)}], { state:'done', stateText:'已完成' }); window.__extra[${JSON.stringify(run1)}].queued=0; __loom.agents.refreshWs(${JSON.stringify(wsId)})`);
   ok(await ev(`document.querySelector('.tab[data-tab="tab-${term1}"] .st-btn')?.getAttribute('aria-label')?.includes('Agent 会话信息') && !document.querySelector('.tab[data-tab="tab-${term1}"] .st-btn')?.getAttribute('aria-label')?.includes('团队')`), '普通 Agent 的终端状态按钮写会话信息');
-  ok(await ev(`document.querySelector('.tab[data-tab="tab-${term2}"] .st-btn')?.getAttribute('aria-label')?.includes('团队会话')`), '显式 Leader 的终端状态按钮写团队会话');
+  ok(await ev(`document.querySelector('.tab[data-tab="tab-${term2}"] .st-btn')?.getAttribute('aria-label')?.includes('Agent 会话信息')`), 'Leader 和普通 Agent 共用会话信息入口');
   // ordinary sidebar click focuses the terminal and opens no other surface
   await focusAgent(run1);
   await until(`document.activeElement?.closest('.pane')?.dataset.term === ${JSON.stringify(term1)}`, '总览选择 Agent 聚焦其终端');
   ok(await ev(`!document.querySelector('#drawer') && !document.querySelector('aside#drawer') && document.querySelectorAll('.agent-session-pane').length === 0`), '默认点击不创建旧第四栏或会话标签');
-  // open team; second identical event must reuse the tab
-  await ev(`__emitSession(${JSON.stringify(run1)}, 'team')`);
-  await until(paneReady(run1, 'team'), 'Agent One 团队/信息标签打开');
-  await ev(`__emitSession(${JSON.stringify(run1)}, 'team')`);
-  await sleep(400);
-  ok(await ev(`__countSessionTabs(${JSON.stringify(run1)}, 'team') === 1`), '同一 run+view 复用已开标签');
-  ok(await ev(`!document.querySelector('#drawer') && !document.querySelector('aside#drawer')`), '没有 aside#drawer，也没有第四栏');
-  ok(await ev(`document.querySelector('.agent-session-pane[data-run="${run1}"] .asp-title')?.textContent === '会话信息'`), '普通 Agent 的入口叫「会话信息」，不冒充团队');
-  ok(await ev(`!document.querySelector('.agent-session-pane[data-run="${run1}"]').textContent.includes('主 Agent')`), '缺省 leader 不显示「主 Agent」');
-  // A history event from an older caller must not open a transcript page;
-  // the live team view remains the only session surface.
-  await ev(`__emitSession(${JSON.stringify(run1)}, 'history')`);
-  await sleep(300);
-  ok(await ev(`__countSessionTabs(${JSON.stringify(run1)}, 'history') === 0 && !document.querySelector('.agent-session-pane[data-view="history"]')`), 'history 事件不创建会话记录标签');
-  ok(await ev(`__countSessionTabs(${JSON.stringify(run1)}, 'team') === 1`), 'team 标签保持唯一会话视图');
-  // explicit Leader can use team wording
-  await ev(`__emitSession(${JSON.stringify(run2)}, 'team')`);
-  await until(paneReady(run2, 'team'), 'Lead Two 团队标签打开');
-  ok(await ev(`document.querySelector('.agent-session-pane[data-run="${run2}"] .team-layout-switch')?.getAttribute('aria-label') === '团队视图'`), '显式 Leader 打开团队视图');
-  await until(`!!${byText(`.agent-session-pane[data-run="${run2}"] .team-tl-label`, 'Lead Two')}`, '团队时间线标注主会话');
-  ok(true, '显式 Leader 的主会话在时间线可定位');
+  const infoDialog = '.dialog.session-info';
+  const infoTitle = (title) => `document.querySelector('.dialog.session-info header > h2')?.textContent.includes('${title}')`;
+  const noTabs = `!document.querySelector('.agent-session-pane') && !__countSessionTabs('${run1}', 'team') && !__countSessionTabs('${run2}', 'team')`;
+  await click(`${tabEl(term1)}.querySelector('.st-btn')`);
+  await until(infoTitle('Agent One'), '从状态按钮打开会话信息');
+  await ev(`__emitSession('${run1}', 'team')`);
+  await until(`!!document.querySelector('.session-info .agent-list')`, '显示子代理记录');
+  ok(await ev(`${noTabs} && document.querySelectorAll('${infoDialog}').length === 1`), '重复打开会复用对话框，不产生团队标签');
+  await click(byText('.session-info .agent-list .list-row', '子任务 A'));
+  await until(`!!document.querySelector('.session-info .asp-back-row')`, '按需打开子任务');
+  await until(`[...document.querySelectorAll('.session-info .list-row')].some(e => e.textContent.includes('app.js') && e.querySelector('.plus'))`, '成员改动以结构化列表显示');
+  ok(await ev(`!document.querySelector('.session-info .timeline, .session-info .tl-msg, .session-info .tl-step')`), '成员详情不复制工具和消息日志');
+  await click(q('.session-info .asp-back-row button'));
+  await until(`!!${byText('.session-info .agent-list .list-row', '子任务 A')}`, '返回成员列表');
+  await ev(`__emitSession('${run2}', 'team')`);
+  await until(infoTitle('Lead Two'), '切换到 Leader');
+  ok(await ev(`${noTabs} && document.querySelectorAll('${infoDialog}').length === 1 && !document.querySelector('.session-info .asp-back-row')`), '切换时关闭前一个会话的信息，不串成员选择');
   await shot('agent-leader');
 
-  console.log('2b. 团队标签与主 Agent 同名：双击/菜单入口、IME 与实时刷新');
+  console.log('2b. 从会话信息重命名主 Agent，保留中文输入与实时刷新');
   // Keep the fixture's pushed card in step with the real PUT, as the production
   // socket would, so a stale read cannot overwrite the optimistic local title.
   await ev(`(() => {
@@ -474,102 +464,44 @@ try {
       return window.__realTeamRenameFetch(u, o);
     };
   })()`);
-  await dblclick(q('.tab[aria-selected="true"] .label'));
-  await until(`${q(renameInput)} && document.activeElement === ${q(renameInput)}`, '团队标签双击进入重命名');
-  ok(await ev(`${q(renameInput)}.value === 'Lead Two'`), '团队重命名只编辑主 Agent 的会话名，不带团队前缀');
+  await click(q(`.session-info button[title="重命名这个 Agent"]`));
+  await until(`!!document.querySelector('.dialog:not(.session-info) input.text')`, '会话信息重命名按钮打开共享对话框');
+  ok(await ev(`document.querySelector('.dialog:not(.session-info) input.text').value === 'Lead Two'`), '会话信息对话框也使用主 Agent 会话名');
   await ev(`(() => {
-    const i = ${q(renameInput)};
-    window.__teamRenameInput = i;
-    i.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
-    i.value = '中文团队';
-    i.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: '中文团队' }));
-    i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229, isComposing: true, bubbles: true, cancelable: true }));
-  })()`);
-  ok(await ev(`!!${q(renameInput)} && ${q(renameInput)}.value === '中文团队'`), '组字 Escape 只取消候选，不退出团队重命名');
-  await ev(`${q(renameInput)}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, isComposing: true, bubbles: true, cancelable: true }))`);
-  await ev(`window.__extra[${JSON.stringify(run2)}].activity = '实时刷新'; __loom.agents.refreshWs(${JSON.stringify(wsId)})`);
-  await until(`__loom.app.agents.get(${JSON.stringify(run2)})?.activity === '实时刷新'`, '组字中的 Agent 实时推送');
-  await ev(`__loom.term.refreshAgentState()`);
-  await sleep(250);
-  ok(await ev(`${q(renameInput)} === window.__teamRenameInput && ${q(renameInput)}.isConnected && document.activeElement === ${q(renameInput)} && ${q(renameInput)}.value === '中文团队'`), '实时刷新不替换组字输入框、不吞焦点或草稿');
-  ok(await ev(`window.__extra[${JSON.stringify(run2)}].title === 'Lead Two'`), '选字 Enter 与刷新都没有提交旧名之外的标题');
-  await ev(`(() => {
-    const i = ${q(renameInput)};
-    i.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '中文团队' }));
-    window.__teamRedispatchPrevented = !i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, isComposing: false, bubbles: true, cancelable: true }));
-  })()`);
-  ok(await ev(`window.__teamRedispatchPrevented && ${q(renameInput)} === window.__teamRenameInput`), 'WebKit compositionend 后的裸 Enter 重派发被吞掉');
-  await key('Enter');
-  await until(`!${q(renameInput)} && __loom.app.agents.get(${JSON.stringify(run2)})?.title === '中文团队'`, '候选结束后正常 Enter 保存团队会话名');
-  await until(`__loom.term.paneOf(${JSON.stringify(term2)})?.label() === '中文团队'`, '主 Agent 标签同步为同一个中文名');
-  ok(await ev(`document.querySelector('.tab[aria-selected="true"] .label')?.textContent.includes('中文团队')`), '团队标签显示同一个中文名');
-
-  const teamMenuRename = async () => {
-    await ev(`(() => { const t = document.querySelector('.tab[aria-selected="true"]'); const r = t.getBoundingClientRect(); t.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 30, clientY: r.top + 10 })); })()`);
-    await until(`!!document.querySelector('.menu')`, '团队标签右键菜单');
-    ok(await ev(`!!${byText('.menu [role=menuitem]', '重命名')}`), '团队标签菜单有明确的重命名入口');
-    await click(byText('.menu [role=menuitem]', '重命名'));
-    await until(`!!${q(renameInput)}`, '菜单进入团队重命名');
-  };
-  await teamMenuRename();
-  await ev(`(() => { const i = ${q(renameInput)}; i.value = '不应保存'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-  await key('Escape');
-  await until(`!${q(renameInput)}`, '普通 Escape 取消团队重命名');
-  ok(await ev(`__loom.app.agents.get(${JSON.stringify(run2)})?.title === '中文团队'`), '普通 Escape 保留已经保存的中文名');
-  await teamMenuRename();
-  await ev(`(() => { const i = ${q(renameInput)}; i.value = 'Lead Two'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-  await key('Enter');
-  await until(`!${q(renameInput)} && __loom.app.agents.get(${JSON.stringify(run2)})?.title === 'Lead Two'`, '普通 Enter 保存并恢复夹具原名');
-  await click(q(`.agent-session-pane[data-run="${run2}"] button[title="重命名这个 Agent"]`));
-  await until(`!!document.querySelector('.dialog input.text')`, '团队内重命名按钮打开共享对话框');
-  ok(await ev(`document.querySelector('.dialog input.text').value === 'Lead Two'`), '团队内对话框也使用主 Agent 会话名');
-  await ev(`(() => {
-    const i = document.querySelector('.dialog input.text');
+    const i = document.querySelector('.dialog:not(.session-info) input.text');
     i.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
     i.value = '对话中文名';
     i.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: '对话中文名' }));
     for (const key of ['Escape', 'Enter']) i.dispatchEvent(new KeyboardEvent('keydown', { key, keyCode: 229, isComposing: true, bubbles: true, cancelable: true }));
   })()`);
-  ok(await ev(`!!document.querySelector('.dialog input.text') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === 'Lead Two'`), '共享重命名对话框的组字 Escape/Enter 不取消也不提交');
+  ok(await ev(`!!document.querySelector('.dialog:not(.session-info) input.text') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === 'Lead Two'`), '共享重命名对话框的组字 Escape/Enter 不取消也不提交');
   await ev(`(() => {
-    const i = document.querySelector('.dialog input.text');
+    const i = document.querySelector('.dialog:not(.session-info) input.text');
     i.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '对话中文名' }));
     window.__dialogRedispatchPrevented = !i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, isComposing: false, bubbles: true, cancelable: true }));
   })()`);
-  ok(await ev(`window.__dialogRedispatchPrevented && !!document.querySelector('.dialog input.text')`), '共享对话框吞掉 WebKit 裸 Enter 重派发');
+  ok(await ev(`window.__dialogRedispatchPrevented && !!document.querySelector('.dialog:not(.session-info) input.text')`), '共享对话框吞掉 WebKit 裸 Enter 重派发');
   await key('Enter');
-  await until(`!document.querySelector('.dialog') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === '对话中文名'`, '共享对话框候选结束后正常 Enter 保存');
-  await click(q(`.agent-session-pane[data-run="${run2}"] button[title="重命名这个 Agent"]`));
-  await until(`!!document.querySelector('.dialog input.text')`, '再次打开共享重命名对话框');
-  await ev(`(() => { const i = document.querySelector('.dialog input.text'); i.value = 'Lead Two'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  await until(`!document.querySelector('.dialog:not(.session-info)') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === '对话中文名'`, '共享对话框候选结束后正常 Enter 保存');
+  await click(q(`.session-info button[title="重命名这个 Agent"]`));
+  await until(`!!document.querySelector('.dialog:not(.session-info) input.text')`, '再次打开共享重命名对话框');
+  await ev(`(() => { const i = document.querySelector('.dialog:not(.session-info) input.text'); i.value = 'Lead Two'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   await key('Enter');
-  await until(`!document.querySelector('.dialog') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === 'Lead Two'`, '共享对话框普通 Enter 保存并恢复夹具原名');
-  await click(q(`.agent-session-pane[data-run="${run2}"] button[title="重命名这个 Agent"]`));
-  await until(`!!document.querySelector('.dialog input.text')`, '普通 Escape 用例打开共享对话框');
+  await until(`!document.querySelector('.dialog:not(.session-info)') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === 'Lead Two'`, '共享对话框普通 Enter 保存并恢复夹具原名');
+  await click(q(`.session-info button[title="重命名这个 Agent"]`));
+  await until(`!!document.querySelector('.dialog:not(.session-info) input.text')`, '普通 Escape 用例打开共享对话框');
   await key('Escape');
-  await until(`!document.querySelector('.dialog')`, '共享重命名对话框普通 Escape 正常取消');
+  await until(`!document.querySelector('.dialog:not(.session-info)')`, '共享重命名对话框普通 Escape 正常取消');
   await ev(`window.fetch = window.__realTeamRenameFetch`);
 
-  // member detail + back, with two panes kept separate
-  await reveal(sessionKey(run1, 'team'));
-  await click(`${byText(`.agent-session-pane[data-run="${run1}"][data-view="team"] .agent-list .list-row`, '子任务 A')}`);
-  await until(`!!document.querySelector('.agent-session-pane[data-run="${run1}"] .asp-back-row')`, '成员详情在标签内打开');
-  ok(await ev(`document.querySelector('.agent-session-pane[data-run="${run1}"][data-view="team"]').textContent.includes('子任务 A')`), '成员详情显示真实成员信息');
-  ok(await ev(`document.querySelector('.agent-session-pane[data-run="${run1}"][data-view="team"]').querySelectorAll('.timeline,.tl-msg,.tl-step').length === 0`), '成员详情不复制原生回复/skill/工具日志');
-  await until(`!![...document.querySelectorAll('.agent-session-pane[data-run="${run1}"][data-view="team"] .list-row')].find((b) => b.textContent.includes('app.js') && b.querySelector('.plus'))`, '成员改动以结构化列表显示');
-  ok(true, '成员改动仍以结构化列表保留');
-  await reveal(sessionKey(run2, 'team'));
-  ok(await ev(`!document.querySelector('.agent-session-pane[data-run="${run2}"] .asp-back-row')`), '另一个 run 的标签不串成员详情');
-  await reveal(sessionKey(run1, 'team'));
-  ok(await ev(`!!document.querySelector('.agent-session-pane[data-run="${run1}"] .asp-back-row')`), '切回原 run 后详情状态仍在');
-  await click(`document.querySelector('.agent-session-pane[data-run="${run1}"][data-view="team"] .asp-back-row button')`);
-  await until(`!!${byText(`.agent-session-pane[data-run="${run1}"][data-view="team"] .agent-list .list-row`, '子任务 A')}`, '返回成员列表');
-  // AG-19: an Agent without members still lists its own changes.
-  await ev(`window.__details[${JSON.stringify(run1)}] = { ...window.__details[${JSON.stringify(run1)}], members: [] }; __loom.agents.refreshWs(${JSON.stringify(wsId)}); __emitSession(${JSON.stringify(run1)}, 'team')`);
-  await until(`(() => { const p = document.querySelector('.agent-session-pane[data-run="${run1}"][data-view="team"]'); return !!p && !p.querySelector('.agent-list') && !![...p.querySelectorAll('.list-row')].find((b) => b.textContent.includes('app.js') && b.querySelector('.plus')); })()`, '无子 Agent 时显示自己的改动');
-  ok(true, 'AG-19：没有子 Agent 时，会话信息里列出这个 Agent 自己的改动');
-  await ev(`window.__details[${JSON.stringify(run1)}] = ${JSON.stringify(detail1)}; __loom.agents.refreshWs(${JSON.stringify(wsId)}); __emitSession(${JSON.stringify(run1)}, 'team')`);
-  await until(`!!${byText(`.agent-session-pane[data-run="${run1}"][data-view="team"] .agent-list .list-row`, '子任务 A')}`, '恢复成员列表');
+  await key('Escape');
+  await until(`!document.querySelector('${infoDialog}')`, '关闭会话信息');
+  await ev(`window.__details['${run1}'] = { ...window.__details['${run1}'], members: [] }; __emitSession('${run1}', 'team')`);
+  await until(`!document.querySelector('.session-info .agent-list') && [...document.querySelectorAll('.session-info .list-row')].some(e => e.textContent.includes('app.js') && e.querySelector('.plus'))`, '没有子代理时显示自己的改动');
+  await key('Escape');
+  await until(`!document.querySelector('${infoDialog}')`, '返回会话');
+  await ev(`window.__details['${run1}'] = ${JSON.stringify(detail1)}`);
+  ok(await ev(noTabs), '反复打开和关闭不改变标签布局');
   console.log('3. 终端标签原位重命名：保存/取消/空值/IME/刷新与 blur 焦点');
   await ev(`__loom.switchContext(${JSON.stringify(K.api)})`);
   const beforeShells = new Set((await apiGet(`/api/terminals?ws=${wsId}`)).map((t) => t.id));
@@ -665,7 +597,7 @@ try {
   ok(true, '失败也不抢走当前标签焦点');
   ok((await ev(`__loom.term.paneOf(${JSON.stringify(shell1)}).label()`)) === 'focus safe', '原名直到成功才更新');
   await ev(`window.fetch = window.__realFetchRename`);
-  await reveal('terminal:' + shell1);
+  await ev(`__loom.term.revealPane('terminal:' + ${JSON.stringify(shell1)}, { focus: true })`);
   await until(`${q(renameInput)}`, '切回后 draft 仍在');
   ok(await ev(`${q(renameInput)}.value === 'blur failed' && ${q(renameInput)}.getAttribute('aria-invalid') === 'true'`), '失败后 draft 可恢复且标记错误');
   await click(q(renameInput));

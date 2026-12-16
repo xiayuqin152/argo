@@ -107,7 +107,7 @@
 #main[data-right-panel="delegates"] #files { background: var(--surface-chrome); }
 .delegates-filters { display: flex; align-self: start; gap: 2px; margin: 12px 12px 6px; background: var(--secondary); border-radius: 9px; padding: 3px; }
 .delegates-filters button, .delegates-more { color: var(--muted-foreground); border-radius: 7px; padding: 5px 10px; cursor: pointer; font-size: var(--fs-md); font-variant-numeric: tabular-nums; }
-.delegates-filters button[aria-pressed=true] { background: var(--card); box-shadow: 0 1px 3px #0001; color: var(--foreground); font-weight: 550; }
+.delegates-filters button[aria-pressed=true] { background: var(--card); box-shadow: 0 1px 3px color-mix(in srgb, var(--foreground) 7%, transparent); color: var(--foreground); font-weight: 550; }
 .delegates-filters button:hover, .delegates-more:hover { color: var(--foreground); }
 .delegates-list { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; padding: 0 15px 16px; }
 .delegates-item { --state: var(--muted-foreground); padding: 13px 0; }
@@ -121,7 +121,16 @@
 .delegates-state { display: inline-flex; align-items: center; gap: 6px; color: var(--state); }
 .delegates-state::before { content: ''; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
 .delegates-info time { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
-.delegates-path { color: var(--muted-foreground); font-size: var(--fs-sm); margin-block-end: 4px; overflow-wrap: anywhere; }
+.delegates-path { color: var(--muted-foreground); font-size: var(--fs-sm); margin-block-start: 14px; overflow-wrap: anywhere; }
+.delegates-item[data-tone="blocked"] { --state: var(--status-warn); }
+.delegates-search { width: auto; margin: 3px 12px 5px; min-width: 0; font-size: var(--fs-md); }
+.delegates-coverage { color: var(--muted-foreground); font-size: var(--fs-sm); margin: 8px 15px 12px; line-height: 1.5; }
+.delegates-pane { container-type: inline-size; }
+@container (max-width: 275px) {
+  .delegates-info { flex-wrap: wrap; gap: 4px 8px; }
+  .delegates-model { order: 3; width: 100%; }
+  .delegates-filters { max-width: calc(100% - 24px); flex-wrap: wrap; }
+}
 .delegates-empty { color: var(--muted-foreground); font-size: var(--fs-md); margin-block: 28px; text-align: center; }
 .delegates-more { display: block; margin: auto; }
 @container (max-width: 265px) { .right-panel-tab { padding-inline: 5px; } }

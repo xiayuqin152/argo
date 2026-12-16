@@ -63,7 +63,7 @@ import { openPalette, setPicker, touchMru, paletteOpen, closePalette, addContext
 import { draftInsert, composerHasFocus } from './delivery.js';
 import { previousContext } from './palette-model.js';
 import { switcherAgentRows, attentionRank } from './switcher-agents.js';
-import { teamMemberRows, teamMemberById, teamExecutionById, teamExecutionQuery } from './team-workspace.js';
+import { teamMemberRows, teamMemberById, teamExecutionById, teamExecutionQuery } from './team-search-model.js';
 import { shortCwd } from './sessions-model.js';
 import { marks as newMarks } from './whats-new.js';
 import { connectBridge, sendToCode, trySendToCode, selectionFor } from './vsbridge.js';
@@ -632,7 +632,6 @@ async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = fa
     // the context is not force-rebuilt, so background Agent session panes are
     // not reconstructed. Reload the hidden team boards once so they carry the
     // freshly read state instead of what the disconnect cleared.
-    agents.reloadHiddenSessionPanes();
   } else if (app.ui.ctx) {
     if (initializedCtx?.hostID === hostID && initializedCtx?.wsId === id && initializedCtx?.ctx === app.ui.ctx) {
       term.showContext(app.ui.ctx);
@@ -1658,7 +1657,6 @@ agents.setBrowserHooks({ shown: browser.tabShown, open: (tab, run) => browser.sh
 // a 「等你回答」 target (workspace, terminal, session pane).
 bus.on('goto-agent', (target) => focusAttention(target, attentionIO).catch((e) => toast(e.message, 'warn')));
 // Escape closes the drawer when nothing else wants it
-window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !isImeOwned(e) && agents.drawerOpen() && !paletteOpen() && !e.defaultPrevented && !e.target.closest?.('.xterm, .dialog, .menu')) agents.closeDrawer(); }); // Esc in a terminal belongs to the program
 
 // ---------- boot ----------
 setPicker((wsId, ctx, target) => target
@@ -1694,7 +1692,7 @@ addContextProvider(({ q, checkTarget, workspaceLabel }) => {
   }));
 });
 // Workers of the current workspace's already loaded teams. Searching only reads
-// summaries; choosing one opens its exact execution in the existing team pane.
+// summaries; choosing one opens the matching execution in session info.
 addContextProvider(({ q, checkTarget }) => {
   const hostID = activeHostID(), wsID = app.wsId;
   if (!wsID) return [];
@@ -1721,7 +1719,7 @@ addContextProvider(({ q, checkTarget }) => {
         group: `${team} · 团队成员`, check,
         aria: `${r.title}，${meta}，${team}${exact ? '，' + memberID : ''}`,
         render: () => [icon('agents'), h('span.base', { title: exact ? memberID : undefined }, highlight(r.title, r.pos)), h('span.dir', meta)],
-        run: () => agents.openDrawer(lead.run, { member: memberID, askQuery: r.askMatch ? q : '', intent: beginNavigation() }),
+        run: () => agents.openDrawer(lead.run, { member: memberID, intent: beginNavigation() }),
       };
     });
   }).slice(0, 40);

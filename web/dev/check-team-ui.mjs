@@ -108,8 +108,6 @@ const deps = {
   './tasks.js': { progressExtras: progress },
   './seen-all.js': { unseenIn: (list) => seenModel.unseenOf(list, (run) => leadAgents.get(run)), markSeen: async (list) => { seenCalls.push(list.map((a) => a.run)); return list.length; } }, // FT51-02
   './board-model.js': await import('../js/board-model.js'),
-  './team-board-model.js': await import('../js/team-board-model.js'),
-  './team-timeline-model.js': await import('../js/team-timeline-model.js'),
   './settings.js': { addSettingsSection: (cat, fn) => sections.push(fn) }, './agents.js': { memberExtras: extras, memberOrder: orders, teamHeaderExtras: teamHeaders, contextOfRun: () => 'root:/repo', openChange: (ch, ctx, terminal) => openedChanges.push([ch.path, ctx, terminal]) },
   './changes-model.js': await import('../js/changes-model.js'),
   './navigation.js': await import('../js/navigation.js'),
@@ -147,7 +145,7 @@ await memberSnapshots.evaluate();
 const counts = new SourceTextModule(await readFile(new URL('../js/lead-badge-model.js', import.meta.url), 'utf8'), { context });
 await counts.link((path) => path === './agent-members-model.js' ? memberSnapshots : assert.fail('unexpected dependency ' + path));
 await counts.evaluate();
-const workspace = new SourceTextModule(await readFile(new URL('../js/team-workspace.js', import.meta.url), 'utf8'), { context });
+const workspace = new SourceTextModule(await readFile(new URL('../js/team-search-model.js', import.meta.url), 'utf8'), { context });
 await workspace.link((path) => path === './util.js' ? util : path === './lead-badge-model.js' ? counts
   : deps[path] ? synthetic(deps[path]) : assert.fail('unexpected dependency ' + path));
 await workspace.evaluate();
@@ -160,7 +158,7 @@ await comparison.evaluate();
 const mod = new SourceTextModule(await readFile(new URL('../js/team.js', import.meta.url), 'utf8'), { context });
 await mod.link(async (path) => {
   if (path === './profiles-cache.js') return catalogModule;
-  if (path === './team-workspace.js') return workspace;
+  if (path === './team-search-model.js') return workspace;
   if (path === './error-detail.js') return errors;
   if (path === './task-report-comparison.js') return comparison;
   if (path === './polling.js') return new SourceTextModule(await readFile(new URL('../js/polling.js', import.meta.url), 'utf8'), { context });

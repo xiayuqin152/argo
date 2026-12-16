@@ -106,7 +106,7 @@ function onPointer(e) {
 }
 function agentPane(target) {
   if (!target?.closest) return false;
-  if (target.closest('.agent-session-pane')) return true;
+  if (target.closest('.session-info')) return true;
   const term = target.closest('.pane-term')?.dataset.term;
   return !!term && cards().some((a) => a.terminal === term);
 }

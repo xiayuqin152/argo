@@ -13,7 +13,7 @@ async function fixture(w = worktree, editor = true, report) {
   if (report) member.task.report = report;
   const f = await teamFixture({ members: [member], editor });
   f.app.ws.roots = [{ path: metadata.repo }];
-  const p = f.createPane(); await settle(); await settle();
+  const p = f.createPane({ memberId: member.id }); await settle(); await settle();
   const button = p.body.querySelectorAll('button').find((el) => el.textContent === '查看登记工作树改动');
   return { ...f, p, button, open: () => f.dispatch(button, 'click') };
 }
