@@ -227,6 +227,14 @@ func TestTaskWaitDeadlineReread(t *testing.T) {
 				}
 			}
 			if scenario == "ancestor-settling" {
+				// A direct wait on the successor is already ready. The same ID
+				// reached via the busy ancestor must not also appear in pending.
+				out, err := capture(t, func() error {
+					return taskWait([]string{parent.ID, peer.ID, next.ID, "--any", "--json", "--process-only", "--timeout", "1ns"})
+				})
+				if err != nil || json.Unmarshal([]byte(out), &envelope) != nil || len(envelope.Ready) != 1 || envelope.Ready[0].ID != next.ID || !reflect.DeepEqual(envelope.Pending, []string{peer.ID}) {
+					t.Fatalf("overlapping wait with busy ancestor: %s %v", out, err)
+				}
 				// Also cover busy on the initial read. Releasing the ancestor
 				// cannot retroactively turn that observation into a ready one.
 				rows, err := providers.WaitAnyTask([]string{parent.ID, peer.ID}, time.Nanosecond, false)
@@ -234,7 +242,7 @@ func TestTaskWaitDeadlineReread(t *testing.T) {
 					t.Fatalf("initial-read busy snapshot: %+v %v", rows, err)
 				}
 				runner.Close()
-				out, err := capture(t, func() error { return printWaitAny(rows, true, false, false, true, nil, false) })
+				out, err = capture(t, func() error { return printWaitAny(rows, true, false, false, true, nil, false) })
 				if control.ExitCode(err) != 124 || json.Unmarshal([]byte(out), &envelope) != nil || len(envelope.Ready) != 0 || !reflect.DeepEqual(envelope.Pending, []string{next.ID, peer.ID}) {
 					t.Fatalf("CLI forgot the observed busy classification after release: %s %v", out, err)
 				}

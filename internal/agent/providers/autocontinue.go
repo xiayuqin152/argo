@@ -173,6 +173,10 @@ func findAutomaticSuccessor(t TaskMeta, lookup *AutoStateLookup) (TaskMeta, erro
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return TaskMeta{}, err
 		}
+	} else if !t.AutoPending && autoContinueReason(t) == "" {
+		// An unused budget alone cannot produce a successor. Don't make a
+		// settled result depend on reading every unrelated task record.
+		return TaskMeta{}, nil
 	}
 	tasks, err := lookup.candidates(t.ID)
 	if err != nil {

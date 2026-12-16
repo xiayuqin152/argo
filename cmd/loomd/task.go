@@ -845,6 +845,9 @@ func taskWait(args []string) error {
 	if err != nil && !errors.Is(err, providers.ErrWaitTimeout) {
 		return err
 	}
+	if !*active && len(tasks) > 1 {
+		tasks = uniqueWaitExecutions(tasks, *processOnly)
+	}
 	if !*active && *asJSON && !*summary {
 		for i := range tasks { // FT29-05: a dead runner's record reads as an error
 			tasks[i].Mutation = providers.MutationView(tasks[i])
