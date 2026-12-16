@@ -1,7 +1,3 @@
-// Loom web UI entry (docs/api.md v1.3 + v1.5): Orca-style context tree on the
-// left, the current context's own terminal tabs in the middle, its VS Code on
-// the right, the agent team drawer on top. Wires commands, shortcuts, the
-// file navigation, workspace and context switching.
 import { setPageErrorContext } from './pageerrors.js'; // first: catches errors in every module below (FT27-02)
 import './profile-switch.js';
 import { beginNavigation, navigationIntent } from './navigation.js';
@@ -713,7 +709,7 @@ async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNa
   const ws = app.ws;
   const want = app.ui.ctx;
   applyLayout();
-  // Show the selected context and VS Code while the terminal list is being
+  // Show the selected context while the terminal list is being
   // confirmed; loadWorkspaceTerminals already put the terminal area in that
   // explicit loading state, or drew a revisit's live panes.
   if (want) switchContext(want, { force: true, intent, ...(provisional ? { save: false } : {}) });
@@ -723,7 +719,7 @@ async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNa
   await terminalsLoading;
   if (focus && !revisit && intent() && my === wsSeq && app.wsId === id) focusHere();
 }
-// Same-workspace switch: no terminal rebuild, no VS Code reload (v1.7: < 100 ms).
+// Same-workspace switch: reuse live terminals.
 // `passive` marks a redraw after a data refresh (the terminal list arrived, the
 // current context vanished): the user asked to go nowhere, so the settings page
 // they may have opened in the meantime stays.

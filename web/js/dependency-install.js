@@ -5,13 +5,13 @@ import { dependencyError } from './dependency-error.js';
 import { errorDetails } from './error-detail.js';
 import { errorLine } from './error-model.js';
 
-export function dependencyInstallView(name, { health = null, onReady, client = api, visible = () => !document.hidden } = {}) {
-  const title = name === 'vscode' ? 'VS Code' : '搜索工具 rg';
+export function searchInstallView({ health = null, onReady, client = api, visible = () => !document.hidden } = {}) {
+  const title = '搜索工具 rg';
   const node = h('div.dependency-install', { role: 'status', 'aria-live': 'polite' });
   let running = false, timer = null, request = null, generation = 0, retrying = false, rendered = '';
   const mb = n => (Math.max(0, Number(n) || 0) / 1048576).toFixed(1);
   function render(error = '') {
-    const status = health?.installations?.[name] || { state: 'idle' };
+    const status = health?.installations?.rg || { state: 'idle' };
     let text = `正在准备${title}…`;
     if (status.state === 'downloading') {
       const size = status.total > 0 ? `${mb(status.done)} / ${mb(status.total)} MB` : `已下载 ${mb(status.done)} MB`;
@@ -56,7 +56,7 @@ export function dependencyInstallView(name, { health = null, onReady, client = a
     try {
       health = await client.health({ quiet: true, signal: controller.signal });
       if (!running || mine !== generation) return;
-      if (health?.[name] === true) { stop(); await onReady?.(); return; }
+      if (health?.rg === true) { stop(); await onReady?.(); return; }
       render();
     } catch (e) {
       if (running && mine === generation && e.name !== 'AbortError') render(errorLine(e));
@@ -70,7 +70,7 @@ export function dependencyInstallView(name, { health = null, onReady, client = a
     retrying = true; render();
     const mine = generation;
     try {
-      await client.retryDependency(name);
+      await client.retryDependency('rg');
       if (running && mine === generation) { health = null; render(); }
     } catch (e) {
       if (running && mine === generation) render(errorLine(e));

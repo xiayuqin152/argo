@@ -1081,7 +1081,7 @@ function guardList(c, ctx) {
     ...(g.hits || []).map((hit) => {
       const path = T.changedPath(hit.path, c.worktree?.path || c.workdir);
       const go = () => bus.emit('code-diff', { ctx, path });
-      return h('div.list-row', { role: 'listitem', tabindex: '0', title: `${path}\n点击在 VS Code 里查看 diff`,
+      return h('div.list-row', { role: 'listitem', tabindex: '0', title: `${path}\n查看文件改动`,
         onclick: (e) => { e.stopPropagation(); go(); }, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } } },
       h('span.nm', T.guardRowText(hit)), h('span.sub', hit.text));
     }));
@@ -1398,7 +1398,7 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
       const go = () => openChange(ch, ctx, a.terminal);
       files.append(h('div.list-row', { role: 'listitem', tabindex: '0', 'data-open': action,
         'data-key': 'reported-file:' + JSON.stringify([sendScope.hostID, sendScope.wsID, a.run, c.id, action, ch.path]),
-        title: `${ch.path}\n${action === 'diff' ? '点击在 VS Code 里查看 diff' : action === 'markdown' ? '点击打开 Markdown 预览' : '点击打开文件'}`,
+        title: `${ch.path}\n${action === 'diff' ? '查看文件改动' : action === 'markdown' ? '点击打开 Markdown 预览' : '点击打开文件'}`,
         'aria-label': action === 'diff' ? `查看 ${f} 的 diff` : `打开 ${f}`,
         onclick: (e) => { e.stopPropagation(); go(); }, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } } },
       icon(action === 'diff' ? 'diff' : 'files'), h('span.nm', basename(f)), h('span.sub', f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '')));

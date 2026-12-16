@@ -157,7 +157,7 @@ export function openBoard(p) {
   const actions = (row) => [
     h('button.btn.sm', { key: 'report', type: 'button', title: '在团队里打开最新一轮的状态与汇报', 'aria-label': `${row.name} 的汇报`,
       onclick: () => { ctl?.close(null); p.openMember('task:' + row.latest); } }, '汇报'),
-    B.reviewable(row) ? h('button.btn.sm', { key: 'diff', type: 'button', title: '用分支对比在 VS Code 打开 base 到分支的改动', 'aria-label': `查看 ${row.name} 的改动`,
+    B.reviewable(row) ? h('button.btn.sm', { key: 'diff', type: 'button', title: '查看任务分支相对基线的改动', 'aria-label': `查看 ${row.name} 的改动`,
       onclick: () => { ctl?.close(null); openTarget(ctx, B.reviewTarget(row)); } }, icon('diff'), '改动') : null,
     B.mergeable(row) ? h('button.btn.sm', { key: 'merge', type: 'button', title: '把这个任务的分支合并到一个集成工作树', 'aria-label': `合并 ${row.name}`,
       onclick: async () => { const res = await mergeDialog(row); if (res?.commit) { toast(`已把 ${res.branch} 合并到 ${res.target}（${res.commit.slice(0, 8)}）`); load(); } } }, '合并到…') : null,
@@ -175,7 +175,7 @@ export function openBoard(p) {
     openNext();
   } }, icon('diff'), queueLabel);
   const queueFoot = h('div.board-foot', { key: 'queue-foot' }, queueButton,
-    h('span.hint', `按顺序在 VS Code 打开选中任务的分支改动；之后用 ${shortcutOf('commandPalette')}「审阅台：打开下一个改动」继续。`));
+    h('span.hint', `依次查看所选任务的分支改动。用 ${shortcutOf('commandPalette')}「审阅台：打开下一个改动」继续。`));
   // FT30-02: on demand only — a preflight runs one git merge-tree per
   // branch and per pair of branches.
   const into = h('input.text.board-into', { type: 'text', spellcheck: 'false', placeholder: '目标分支（默认各自的 base）', 'aria-label': '合并预检的目标分支' });

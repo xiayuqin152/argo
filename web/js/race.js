@@ -140,7 +140,7 @@ export function openRaceCompare(id, hostID = activeHostID()) {
     const f = R.pairReview(view, picked);
     return h('button.btn.sm.race-pair' + (f ? '' : '.off'), {
       key: 'pair', type: 'button', disabled: !f || undefined,
-      title: f ? `用分支对比在 VS Code 打开 ${f.base} ↔ ${f.head}` : '', 'aria-label': f ? `对比 ${picked.join(' 和 ')}` : '对比这两个',
+      title: f ? `对比 ${f.base} ↔ ${f.head}` : '', 'aria-label': f ? `对比 ${picked.join(' 和 ')}` : '对比这两个',
       onclick: () => { const g = R.pairReview(view, picked); if (g) openRefs(view, g); },
     }, icon('diff'), '对比这两个');
   };

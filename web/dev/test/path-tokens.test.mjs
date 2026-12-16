@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { codePath } from '../../js/path-tokens.js';
 import { findPathTokens } from '../../js/linkage.js';
 
 test('path tokens preserve raw boundaries and the existing display/path fields', () => {
@@ -20,7 +21,6 @@ test('path tokens preserve raw boundaries and the existing display/path fields',
 });
 
 test('codePath: a whole code span with an optional line range', () => {
-  const { codePath } = globalThis.loomPathTokens;
   for (const [text, want] of [
     ['internal/agent/state/stuck.go:57-67', ['internal/agent/state/stuck.go', 57, 67]],
     ['web/js/usage.js:176', ['web/js/usage.js', 176, 176]],

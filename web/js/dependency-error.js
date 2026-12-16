@@ -1,4 +1,4 @@
-// Optional-tool install failures (VS Code / rg). The daemon puts the whole Go
+// Search tool install failures. The daemon puts the whole Go
 // error, often including a proxy suggestion, into `status.error`. The page
 // shows one short Chinese line, keeps the technical error behind a disclosure,
 // and removes the repeated proxy advice because the same panel offers the

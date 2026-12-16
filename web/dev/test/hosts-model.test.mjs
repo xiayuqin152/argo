@@ -87,17 +87,6 @@ test('the shell egress flag is kept only when it is a boolean, and a flip is vis
   assert.equal(sameViews(off, on), false, 'turning egress on/off is a redraw');
 });
 
-test('a changed editor origin is a visible host change', () => {
-  const view = (origin) => mergeHosts({
-    shell: cleanShellHosts([shellHost(LOCAL, 'online'), shellHost(DEV, 'online')]),
-    router: [{ ...routed(DEV), editorOrigin: origin }], pageHost: LOCAL,
-  });
-  const a = view('http://127.0.0.1:52001');
-  assert.equal(a[1].editorOrigin, 'http://127.0.0.1:52001');
-  assert.equal(sameViews(a, view('http://127.0.0.1:52001')), true);
-  assert.equal(sameViews(a, view('http://127.0.0.1:52002')), false, 'a re-registered host gets a new E_host');
-});
-
 test('the status bar summary counts remote hosts only and picks the worst state worth showing', () => {
   const mk = (...states) => mergeHosts({ shell: cleanShellHosts([shellHost(LOCAL, 'online'), ...states.map((s, i) => shellHost(`h${i}`, s))]), router: states.map((_, i) => routed(`h${i}`)), pageHost: LOCAL });
   assert.equal(summarize(mk()), null, 'no remote host, nothing to show');

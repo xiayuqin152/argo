@@ -8,7 +8,7 @@ import { sessionCliChoice, engineLabel, shortCwd, originTag, snippetParts, match
 import { VAULT_PAGE, vaultKey, vaultQuery, vaultPageRows, vaultResumeTarget, vaultDetailFields, staleVaultFilters } from './session-vault-model.js';
 import { openFileView } from './file-view.js';
 import { autoLabel } from './agentrail-model.js';
-import { dependencyInstallView } from './dependency-install.js';
+import { searchInstallView } from './dependency-install.js';
 import { openSessionView } from './session-view.js';
 import { parseKey, taskKey, contextRoots } from './contexts.js';
 import { openSessionExport } from './session-export.js';
@@ -382,7 +382,7 @@ function createSessionVault(leaf, ctx) {
       if (e.name !== 'AbortError' && safe() && mine === generation) {
         refresh.disabled = false;
         if (e.body?.dependency === 'rg') {
-          installView = dependencyInstallView('rg', {
+          installView = searchInstallView({
             health: { installations: { rg: e.body.installation } }, client: hostApi, visible,
             onReady: () => { if (safe() && mine === generation && visible()) return load({ skipRestore: true }); },
           });

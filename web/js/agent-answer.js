@@ -332,7 +332,7 @@ function withPaths(text, link) {
   return pathSegments(text, link.cwd, app.home).flatMap((seg) => {
     const route = seg.abs && link.routes.get(seg.abs);
     if (!route) return withCommits(seg.text, link);
-    return h('a.answer-path', { href: '#', title: `${route === 'preview' ? '预览' : '在 VS Code 中打开'} ${seg.abs}`,
+    return h('a.answer-path', { href: '#', title: `${route === 'preview' ? '预览' : '在代码区打开'} ${seg.abs}`,
       onclick: (e) => { e.preventDefault(); link.open({ path: seg.abs, line: seg.line, column: seg.col }); } }, seg.text);
   });
 }

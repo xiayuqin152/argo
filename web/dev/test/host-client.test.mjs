@@ -417,29 +417,6 @@ test('focusRef/stillFocused compare host and workspace', () => {
   state.app.wsId = null;
 });
 
-test('a remote editor session is asked from the local router, never through a host prefix', async (t) => {
-  reset();
-  const expiresAt = new Date(Date.now() + 300_000).toISOString();
-  const calls = t.mock.method(globalThis, 'fetch', async () =>
-    ({ ok: true, status: 200, text: async () => JSON.stringify({ origin: 'http://127.0.0.1:52002', expiresAt }) }));
-  assert.deepEqual(await client(A).editor(false, { 'X-Loom-Session': 'page-key-one' }), { origin: 'http://127.0.0.1:52002', expiresAt });
-  assert.equal(calls.mock.calls[0].arguments[0], `/api/hosts/${A}/editor`);
-  assert.equal(calls.mock.calls[0].arguments[1].method, 'POST');
-  assert.equal(calls.mock.calls[0].arguments[1].credentials, 'same-origin');
-  assert.deepEqual(calls.mock.calls[0].arguments[1].headers, { Accept: 'application/json', 'X-Loom-Session': 'page-key-one' });
-  await client(A).editor(true, { 'X-Loom-Session': 'page-key-two' });
-  assert.equal(calls.mock.calls[1].arguments[0], `/api/hosts/${A}/editor?refresh=1`, 'renewal asks for a rotation');
-  assert.deepEqual(calls.mock.calls[1].arguments[1].headers, { Accept: 'application/json', 'X-Loom-Session': 'page-key-two' }, 'renewal uses its supplied current key');
-
-  for (const [id, code] of [[SELF_HOST, 'host_missing'], [MAC, 'host_missing']]) {
-    await assert.rejects(client(id).editor(), (e) => e instanceof HostError && e.code === code, `${id} has no E_host`);
-  }
-  setHostDirectory([entry(A, { state: 'offline' })]);
-  await assert.rejects(client(A).editor(), (e) => e instanceof HostError && e.code === 'host_offline');
-  setHostDirectory([entry(B)]);
-  await assert.rejects(client(A).editor(), (e) => e instanceof HostError && e.code === 'host_unknown');
-});
-
 test('HostScopedMap/HostScopedSet cache bound views while keeping live data and validating host IDs', () => {
   reset();
   const m = new HostScopedMap();
@@ -545,14 +522,7 @@ test('Bug #09: HostClient injects X-Loom-Session on fetch/fetchRouted/editor/dis
   assert.equal(calls.mock.calls[5].arguments[0], '/api/hosts');
   assert.deepEqual(calls.mock.calls[5].arguments[1].headers, { Accept: 'application/json', 'X-Loom-Session': K });
 
-  // 5. editor() includes X-Loom-Session when not supplied, and preserves caller's when supplied
-  calls.mock.mockImplementation(async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ origin: 'http://127.0.0.1:52002', expiresAt: new Date().toISOString() }) }));
-  await client(A).editor(false);
-  assert.deepEqual(calls.mock.calls[6].arguments[1].headers, { Accept: 'application/json', 'X-Loom-Session': K });
-  await client(A).editor(true, { 'X-Loom-Session': 'override-key' });
-  assert.deepEqual(calls.mock.calls[7].arguments[1].headers, { Accept: 'application/json', 'X-Loom-Session': 'override-key' });
-
-  // 6. openEventSource wraps routed path with ?mk=
+  // 5. openEventSource wraps routed path with ?mk=
   const opened = [];
   class FakeES { constructor(url) { opened.push(url); } }
   const savedES = globalThis.EventSource;

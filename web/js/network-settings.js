@@ -27,7 +27,7 @@ export function networkSettings(box) {
   const body = h('div');
   box.append(gateway,
     h('h3.net-h', '出网代理'),
-    h('p.settings-desc', '用于下载 VS Code、rg 等依赖。终端和 Agent 默认沿用 shell 的网络设置。' +
+    h('p.settings-desc', '用于下载搜索工具 rg。终端和 Agent 默认沿用 shell 的网络设置。' +
       (inNativeShell() ? '启用「浏览器经远程出网」后，浏览器也会使用此代理。' : '')),
     body);
   gatewaySection(gateway, hostApi);
