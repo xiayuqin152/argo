@@ -185,7 +185,8 @@ try {
   ok(await ev(`__loom.app.wsId === ${J(emptyWs.id)} && ${noAgentsItem}`), 'background question preserves selected workspace and compact bar');
 
   // The sidebar remains the regular overview entry after removing the bar's summary.
-  await ev(`[...document.querySelectorAll('#sidebar button')].find((n) => n.getAttribute('aria-label') === '总览' || n.textContent.trim() === '总览').click()`);
+  await ev(`document.querySelector('#sidebar .sb-more').click()`);
+  await ev(`[...document.querySelectorAll('.menu [role="menuitem"]')].find(n => n.textContent.trim() === '总览').click()`);
   await until(`!document.querySelector('#overview').hidden && document.querySelectorAll('#overview .ov-card').length === 3`, 'sidebar opens overview with three deduplicated current-host cards');
   await screenshot('sidebar-overview');
   await ev(`document.querySelector('#overview [aria-label="关闭总览"]').click()`);
@@ -215,10 +216,15 @@ try {
   // Delay an actual pre-seen response without changing its payload. Leaving
   // the terminal before releasing it prevents visible-pane auto-seen from
   // hiding a resurrection in the all-project cache.
-  await ev(`(() => { const real = window.fetch.bind(window); const target = '/api/agents?ws=' + encodeURIComponent(${J(beta.workspace.id)}); let hold = true;
+  await ev(`(() => { const real = window.fetch.bind(window); const target = ${J(beta.workspace.id)}; let hold = true;
     window.fetch = async (u, o) => {
-      if (hold && String(u) === target && o?.method === 'GET') {
-        hold = false; const response = await real(u, o); const text = await response.text();
+      const url = new URL(u, location.href);
+      if (hold && url.pathname.endsWith('/api/agents') && url.searchParams.get('ws') === target && o?.method === 'GET') {
+        hold = false;
+        const headers = new Headers(o.headers);
+        headers.delete('If-None-Match');
+        const response = await real(u, { ...o, headers });
+        const text = await response.text();
         window.__lateWaitingPayload = JSON.parse(text);
         await new Promise((resolve) => { window.__releaseLateWaiting = resolve; });
         return new Response(text, { status: response.status, headers: response.headers });
@@ -269,8 +275,20 @@ try {
   await until(`!!__loom.term.paneOf(${J(b.id)})`, 'chat target restored');
   await ev(`__loom.term.paneOf(${J(b.id)}).chat.setActive(true, true)`);
   await untilWaiting(0, 'entering chat acknowledges without hiding the question', `!!document.querySelector('.pane[data-term="${b.id}"] .chat-question')`);
-  await ev(`(() => { const input = document.querySelector('.pane[data-term="${b.id}"] .chat-input'); input.value = 'A later queued message'; input.dispatchEvent(new Event('input', {bubbles:true})); input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true})); })()`);
-  await until(`document.querySelector('.pane[data-term="${b.id}"] .chat-receipt-status')?.textContent.includes('已排队')`, 'ordinary chat message remains queued behind question');
+  await until(`(() => {
+    const chat = __loom.term.paneOf(${J(b.id)}).chat;
+    return chat.identity && !chat.loading && !chat.input.disabled && chat.input.offsetHeight;
+  })()`, 'chat has bound the transcript and enabled input before queuing');
+  // Enter answers the current question. Mod+Enter explicitly queues a follow-up.
+  await ev(`(async () => {
+    const { isMac } = await import('/js/util.js');
+    const input = document.querySelector('.pane[data-term="${b.id}"] .chat-input');
+    input.focus();
+    input.value = 'A later queued message';
+    input.dispatchEvent(new Event('input', { bubbles:true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', metaKey:isMac, ctrlKey:!isMac, bubbles:true, cancelable:true}));
+  })()`);
+  await until(`document.querySelector('.pane[data-term="${b.id}"] .chat-queue:not([hidden]) .chat-queue-text')?.textContent === 'A later queued message'`, 'ordinary chat message remains queued behind question');
   const chatWaiting = (await call(local, 'GET', '/api/agents')).find((c) => c.run === b.agent.run);
   ok(chatWaiting.state === 'waiting' && !chatWaiting.unread && chatWaiting.ask?.text === 'Continue the private fixture?', 'typing and sending reads the question without answering or clearing its native guard');
   await screenshot('waiting-acknowledged');
@@ -283,7 +301,12 @@ try {
   await untilWaiting(1, 'remote restored', `__loom.activeHostID() === ${J(REMOTE)}`);
   await command(reg, { op: 'offline', hostID: REMOTE });
   await ev(`__loom.hosts.refresh()`);
-  await until(`__loom.hosts.views().find((v) => v.id === ${J(REMOTE)})?.state === 'offline' && !!document.querySelector('#statusbar [data-key="reconnect"]')`, 'offline host retains its connection recovery action');
+  await until(`__loom.hosts.views().find((v) => v.id === ${J(REMOTE)})?.state === 'offline' && document.querySelector('#statusbar').innerText.includes('连接中断')`, 'router shows the offline host');
+  ok(!await ev(`!!document.querySelector('#statusbar [data-key="reconnect"]')`), 'plain browsers do not offer native-only recovery');
+  await ev(`window.dispatchEvent(new CustomEvent('loom:native', { detail: {
+    type:'hosts', hosts:__loom.hosts.views().map(({id,name,kind,state}) => ({id,name,kind,state}))
+  } }))`);
+  await until(`document.querySelector('#statusbar [data-key="reconnect"]')?.innerText.includes('重连')`, 'offline host retains its connection recovery action in the native shell');
   ok(await ev(noAgentsItem), 'offline host keeps the all-project entry absent');
   await screenshot('remote-offline');
   ok(errors.length === 0, 'no uncaught page errors');

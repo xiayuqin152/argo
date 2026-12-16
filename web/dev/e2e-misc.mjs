@@ -118,7 +118,8 @@ const press = (selector) => until(`(() => { const b = ${selector}; if (!b || b.d
 const ctxRow = (k) => `document.querySelector('.dialog .directory-option[data-ctx=' + CSS.escape(${JSON.stringify(k)}) + ']')`;
 async function openDirs() {
   if (await ev(`!!document.querySelector('.dialog .directory-option[data-ctx]')`)) return;
-  await click(q('[aria-label="选择工作目录"]'));
+  await click(q('#sidebar .sb-more'));
+  await click(byText('.menu [role=menuitem]', '选择工作目录'));
   await until(q('.dialog .directory-option[data-ctx]'), '工作目录选择器打开');
 }
 async function closeDirs() {
@@ -136,7 +137,7 @@ async function ctxMenu(k) {
 async function focusAllRoots() {
   const w = (await apiGet('/api/workspaces')).find((x) => x.id === wsId);
   await apiPost(`/api/workspaces/${wsId}`, { focus: w.roots.map((r) => r.path) }, 'PUT');
-  await ev(`(async () => { __loom.app.workspaces = await (await fetch('/api/workspaces')).json(); })()`);
+  await ev(`(async () => { __loom.app.workspaces = await __loom.hostApi(__loom.activeHostID()).workspaces(); })()`);
 }
 const inputLog = async (id) => (await apiGet(`/__mock/terminals/${id}/input-log`)).data;
 const termText = (id) => `(() => { const p = __loom.term.paneOf(${JSON.stringify(id)}); const b = p.term.buffer.active; let s = ''; for (let i = 0; i < b.length; i++) s += b.getLine(i).translateToString(true) + '\\n'; return s; })()`;
@@ -149,7 +150,7 @@ async function newShell(ctx) {
   await ev(`__loom.switchContext(${JSON.stringify(ctx)})`);
   const had = new Set((await apiGet(`/api/terminals?ws=${wsId}`)).map((t) => t.id));
   await ev(`__loom.term.newTerminal()`);
-  const list = await until(`(async () => { const j = await (await fetch('/api/terminals?ws=${wsId}')).json(); return j.length > ${had.size} && j; })()`, '新终端');
+  const list = await until(`(async () => { const j = await __loom.hostApi(__loom.activeHostID()).terminals('${wsId}'); return j.length > ${had.size} && j; })()`, '新终端');
   const t = list.find((x) => !had.has(x.id));
   await until(`${termText(t.id)}.includes('@mock:')`, '提示符出现');
   return t.id;
@@ -197,7 +198,7 @@ try {
   await until(`${termText(sh1)}.includes('MARK-ONE\\n')`, 'MARK-ONE 输出');
   const before = await pageFlow(sh1);
   await ev(`__loom.term.paneOf(${JSON.stringify(sh1)}).sock.ws.close()`);
-  await until(`(async () => (await (await fetch('/__mock/terminals/${sh1}/flow')).json()).attaches === 2)()`, '自动重连');
+  await until(`(async () => (await (await fetch('/__mock/terminals/${sh1}/flow', { headers: ${JSON.stringify(AUTH)} })).json()).attaches === 2)()`, '自动重连');
   fs1 = await flowStats(sh1);
   ok(fs1.resumes === 1 && fs1.sinceSeen[1] > 0, `重连带 since=${fs1.sinceSeen[1]}，服务端 resume:true`);
   await type('echo MARK-TWO');
@@ -268,7 +269,7 @@ try {
 
   console.log('7. 切工作区不释放 xterm：回来时不重放');
   const ws2 = await createProjectFixture(apiPost, 'notes', [roots.notes]);
-  await ev(`(async () => { __loom.app.workspaces = await (await fetch('/api/workspaces')).json(); })()`);
+  await ev(`(async () => { __loom.app.workspaces = await __loom.hostApi(__loom.activeHostID()).workspaces(); })()`);
   await ev(`void (window.__keep = __loom.term.paneOf(${JSON.stringify(sh1)}))`);
   await ev(`__loom.switchWorkspace(${JSON.stringify(ws2.id)})`);
   await until(`__loom.app.wsId === ${JSON.stringify(ws2.id)}`, '切到 notes 工作区');
@@ -308,7 +309,7 @@ try {
   console.log('8. 粘贴：Agent 多行一律 bracketed；截图粘贴；普通 shell 未开 2004 时多行先确认');
   await ev(`__loom.switchContext(${JSON.stringify(K.api)})`);
   await ev(`__loom.term.newAgent('claude')`);
-  const agentTerm = (await until(`(async () => { const j = await (await fetch('/api/terminals?ws=${wsId}')).json(); return j.find((t) => t.agent); })()`, 'Agent 终端')).id;
+  const agentTerm = (await until(`(async () => { const j = await __loom.hostApi(__loom.activeHostID()).terminals('${wsId}'); return j.find((t) => t.agent); })()`, 'Agent 终端')).id;
   const run = (await apiGet(`/api/terminals/${agentTerm}`)).agent.run;
   await until(`${termText(agentTerm)}.includes('mock agent')`, 'Agent 启动');
   await out(agentTerm, '\x1b[?2004l'); // this CLI did not turn on bracketed paste
@@ -442,26 +443,26 @@ try {
   await until(`__loom.term.paneOf(${JSON.stringify(sh1)}).bracketedMode === false`, '2004 关闭');
   b0 = (await inputLog(agentTerm)).length;
   await paste(agentTerm, `dt.items.add(new File([new Uint8Array(${JSON.stringify([...pngBytes])})], 'shot.png', { type: 'image/png' }))`);
-  const pasted = await until(`(async () => { const j = await (await fetch('/__mock/terminals/${agentTerm}/input-log')).json(); const s = j.data.slice(${b0}); return s.includes('.png ') && s; })()`, '截图路径贴进终端');
+  const pasted = await until(`(async () => { const j = await (await fetch('/__mock/terminals/${agentTerm}/input-log', { headers: ${JSON.stringify(AUTH)} })).json(); const s = j.data.slice(${b0}); return s.includes('.png ') && s; })()`, '截图路径贴进终端');
   // BG222-01: an Agent gets the path through deliver() (one bracketed paste,
   // queued behind a dialog), never as bare keys.
   const imgPath = pasted.replace(/^\x1b\[200~/, '').replace(/\x1b\[201~$/, '').trim();
   ok(pasted === `\x1b[200~${imgPath} \x1b[201~` && imgPath.includes('/paste/paste-') && fs.readFileSync(imgPath).equals(pngBytes), `截图粘贴：POST /api/paste-image → ${path.basename(imgPath)} 内容一致，路径作为一次粘贴发给 Agent`);
   b0 = (await inputLog(sh1)).length;
   await paste(sh1, `dt.items.add(new File([new Uint8Array(${JSON.stringify([...pngBytes])})], 'shot.png', { type: 'image/png' }))`);
-  const shPasted = await until(`(async () => { const j = await (await fetch('/__mock/terminals/${sh1}/input-log')).json(); const s = j.data.slice(${b0}); return s.includes('.png ') && s; })()`, '截图路径贴进普通 shell');
+  const shPasted = await until(`(async () => { const j = await (await fetch('/__mock/terminals/${sh1}/input-log', { headers: ${JSON.stringify(AUTH)} })).json(); const s = j.data.slice(${b0}); return s.includes('.png ') && s; })()`, '截图路径贴进普通 shell');
   ok(/^\/\S+\/paste\/paste-\S+\.png $/.test(shPasted), `普通 shell 截图粘贴：路径原样写入（${JSON.stringify(shPasted)}）`);
 
   console.log('9. alt-screen 下滚轮按动画帧合并');
-  await out(sh1, '\x1b[?1049h');
+  await out(sh1, '\x1b[?1049h\x1b[?1000h\x1b[?1006h');
   await until(`__loom.term.paneOf(${JSON.stringify(sh1)}).term.buffer.active.type === 'alternate'`, '进入备用屏');
   b0 = (await inputLog(sh1)).length;
-  await ev(`(() => { const p = __loom.term.paneOf(${JSON.stringify(sh1)}); p.wheel.events = 0; p.wheel.sends = 0; const el = p.host.querySelector('.xterm-screen') || p.host; for (let i = 0; i < 8; i++) el.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, deltaMode: 0, bubbles: true, cancelable: true })); })()`);
+  await ev(`(() => { const p = __loom.term.paneOf(${JSON.stringify(sh1)}); p.wheel.events = 0; p.wheel.sends = 0; const el = p.host.querySelector('.xterm-screen') || p.host; const box = el.getBoundingClientRect(); for (let i = 0; i < 8; i++) el.dispatchEvent(new WheelEvent('wheel', { clientX: box.x + 20, clientY: box.y + 20, deltaY: 120, deltaMode: 0, bubbles: true, cancelable: true })); })()`);
   await sleep(200);
   const wh = JSON.parse(await ev(`JSON.stringify(__loom.term.paneOf(${JSON.stringify(sh1)}).wheel)`));
   const sent = (await inputLog(sh1)).slice(b0);
   ok(wh.events === 8 && wh.sends === 1 && sent.length > 0, `8 次滚轮 → 1 帧发送（${JSON.stringify(sent).slice(0, 40)}…）`);
-  await out(sh1, '\x1b[?1049l');
+  await out(sh1, '\x1b[?1006l\x1b[?1000l\x1b[?1049l');
 
   console.log('10. Agent 状态：注意力顺序、上游出错、通知、未读、角标、重置');
   await ev(`__loom.switchContext(${JSON.stringify(K.web)})`); // look elsewhere
@@ -471,10 +472,12 @@ try {
   await apiPost(`/__mock/agents/${run}/state`, { state: 'error', upstream: true });
   await until(`!!document.querySelector('.t-row.agent-row .st.error') && !!document.querySelector('.ws-row .st.error')`, '侧栏 Agent 行显示红色状态点，工作区汇总错误');
   ok(await ev(`document.querySelector('.t-row.agent-row').getAttribute('aria-label').includes('上游出错')`), 'error 显示「上游出错」（不是黄色「等你回答」）');
-  // 8124a2a replaced the permanent per-context sidebar rows with Project →
-  // Workspace → Agent; the old "erroring context sorts first" ordering is
-  // gone, and the Project row now aggregates the same error state.
-  ok(await ev(`!!document.querySelector('.project-row .st.error')`), '项目行汇总错误状态');
+  const projectRow = `document.querySelector('.project-row.contains-active')`;
+  ok(await ev(`${projectRow}.getAttribute('aria-label').includes('1 出错') && !${projectRow}.querySelector('.st.error')`), '项目展开时保留错误计数的无障碍描述，不重复显示状态点');
+  await ev(`${projectRow}.click()`);
+  await until(`${projectRow}.querySelector('.st.error')`, '折叠后项目行接替显示错误状态');
+  await ev(`${projectRow}.click()`);
+  await until(`document.querySelector('.agent-row .st.error')`, '重新展开恢复会话错误状态');
   // OR-002/D54: the error reaches the shell through /api/attention; the page
   // itself no longer posts an Agent notification.
   await sleep(200);
@@ -493,7 +496,8 @@ try {
   ok(await ev(`!${sbAgents}`), '900 px 窄窗口下不再出现全项目统计入口');
   await shot('statusbar-compact-900');
   await page.send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: false });
-  await ev(`[...document.querySelectorAll('#sidebar button')].find((n) => n.getAttribute('aria-label') === '总览' || n.textContent.trim() === '总览').click()`);
+  await ev(`document.querySelector('#sidebar .sb-more').click()`);
+  await ev(`[...document.querySelectorAll('.menu [role="menuitem"]')].find(n => n.textContent.trim() === '总览').click()`);
   await until(`!document.querySelector('#overview').hidden && !!document.querySelector('#overview .ov-card[data-run="${run}"]')`, '左栏总览仍可打开并显示等你的 Agent');
   await ev(`import('/js/overview.js').then((m) => m.closeOverview())`);
   await apiPost(`/__mock/agents/${run}/state`, { state: 'working' });
@@ -509,7 +513,7 @@ try {
   // above and the Agent rows themselves are attention-sorted.
   await shot('unread-done');
   await ev(`__loom.switchContext(${JSON.stringify(K.api)})`);
-  ok(await ev(`!!document.querySelector('#center .tab.unread .st.complete')`), '终端标签：绿色对勾 + 未读');
+  ok(await ev(`!!document.querySelector('#center .tab.unread .st.complete')`), '终端标签保留完成和未读状态');
   await ev(`__loom.term.focusTerminal(${JSON.stringify(agentTerm)})`);
   await until(`!document.querySelector('#center .tab.unread') && !document.querySelector('.t-row.agent-row.unread')`, '聚焦后未读清除（POST /seen）');
   ok((await apiGet('/api/agents?ws=' + wsId)).find((a) => a.run === run).unread === false, '服务端也记为已看');
@@ -529,9 +533,9 @@ try {
       { at: new Date().toISOString(), kind: 'destructive', what: '强制推送', text: 'git push --force origin feat/x', failed: true },
       { at: new Date(Date.now() - 60000).toISOString(), kind: 'external', what: '创建 MR', text: 'gh pr create --fill' },
     ] });
-  await until(`(document.querySelector('.t-row.agent-row .agent-risk')?.title || '').includes('强制推送（失败） · git push --force origin feat/x')`, '侧栏 Agent 行有不可逆标记，悬停列出命令');
+  await until(`(document.querySelector('.t-row.agent-row[data-id="agent:${agentTerm}"]')?.title || '').includes('强制推送（失败） · git push --force origin feat/x')`, '侧栏悬停说明列出不可逆操作和失败结果');
   await ev(`__loom.agents.openDrawer(${JSON.stringify(run)})`);
-  const riskPane = `.agent-session-pane[data-run="${run}"][data-view="team"]`;
+  const riskPane = '.dialog.session-info .agent-session-body';
   await until(`document.querySelector('${riskPane} .ask.risk-destructive .q')?.textContent === ${JSON.stringify(riskText)}`, '权限请求写清要执行的命令并标为危险');
   ok(await ev(`getComputedStyle(document.querySelector('${riskPane} .ask.risk-destructive .q')).color !== getComputedStyle(document.querySelector('${riskPane} .ask b')).color`), '危险权限请求的正文用醒目颜色');
   await until(`[...document.querySelectorAll('${riskPane} .effect-row')].map((r) => r.dataset.kind + ':' + r.querySelector('.effect-what').textContent).join() === 'destructive:强制推送,external:创建 MR'`, '抽屉「对外操作」按时间列出，新的在前');
@@ -541,11 +545,11 @@ try {
   await until(`document.querySelector('.ov-card[data-run="${run}"] .ov-ask.risk-destructive')?.textContent === ${JSON.stringify(riskText)}`, '总览卡片的权限请求也标为危险');
   await ev(`(async () => (await import('/js/overview.js')).closeOverview())()`);
   await until(`document.querySelector('#overview')?.hidden !== false`, '关掉总览');
-  ok(await ev(`__loom.term.focusedPane() !== __loom.term.paneOf(${JSON.stringify(agentTerm)})`), '会话信息标签有焦点');
+  await until(`document.querySelector('.dialog.session-info')?.contains(document.activeElement)`, '会话信息弹窗有焦点');
   await click(q(`${riskPane} .effect-row`));
-  await until(`__loom.term.focusedPane() === __loom.term.paneOf(${JSON.stringify(agentTerm)})`, '点一条对外操作切到 Agent 的终端');
+  await until(`!document.querySelector('.dialog.session-info') && __loom.term.focusedPane() === __loom.term.paneOf(${JSON.stringify(agentTerm)})`, '点一条对外操作切到 Agent 的终端');
   await apiPost(`/__mock/agents/${run}/effects`, { ask: null, effects: [] });
-  await until(`!document.querySelector('.t-row.agent-row .agent-risk')`, '没有不可逆操作时不显示标记');
+  await until(`!document.querySelector('.t-row.agent-row[data-id="agent:${agentTerm}"]')?.title.includes('不可逆操作')`, '没有不可逆操作时不显示标记');
   // FT4-04: the pane head says when the Agent lacks full permission.
   ok(await ev(`!!document.querySelector('.pane[data-term="${agentTerm}"] .pane-interrupted')`), '合并后窗格头保留打断状态位');
   const permEl = `document.querySelector('.pane[data-term="${agentTerm}"] .pane-perm')`;
@@ -565,8 +569,8 @@ try {
   // or when, on the row and in the session tab.
   await apiPost('/api/heal/rules', { rules: [{ id: 'relay', match: 'no eligible upstream', command: ['true'] }] }, 'PUT');
   await ev(`__loom.agents.openDrawer(${JSON.stringify(run)})`);
-  const teamPane = `.agent-session-pane[data-run="${run}"][data-view="team"]`;
-  await until(`!!document.querySelector('${teamPane}')`, '会话信息标签打开');
+  const teamPane = '.dialog.session-info .agent-session-body';
+  await until(`!!document.querySelector('${teamPane}')`, '会话信息弹窗打开');
   for (const [body, label, line] of [
     [{ failKind: 'policy', failNote: '被模型安全策略拦下，原样继续通常还会被拦；可以改写上一句或换模型' }, '被安全策略拦下', '被模型安全策略拦下，原样继续通常还会被拦；可以改写上一句或换模型'],
     [{ failKind: 'model', failNote: '模型不可用：gemini-4-argon-high' }, '模型不可用', '模型不可用：gemini-4-argon-high'],
@@ -575,14 +579,19 @@ try {
     [{ upstream: true, quota: true, quotaResetsAt: new Date(Date.now() + 3600_000).toISOString(), resetsClock: '19:22' }, '额度用尽 · 19:22 重置', ''],
   ]) {
     await apiPost(`/__mock/agents/${run}/state`, { state: 'error', ...body });
-    await until(line ? `document.querySelector('${teamPane} .dr-fail')?.textContent === ${JSON.stringify(line)}` : `!document.querySelector('${teamPane} .dr-fail') && document.querySelector('.t-row.agent-row').getAttribute('aria-label').includes(${JSON.stringify(label)})`, `会话标签写明：${line || label}`);
+    await until(line ? `document.querySelector('${teamPane} .dr-fail')?.textContent === ${JSON.stringify(line)}` : `!document.querySelector('${teamPane} .dr-fail') && document.querySelector('.t-row.agent-row').getAttribute('aria-label').includes(${JSON.stringify(label)})`, `会话信息写明：${line || label}`);
     ok(await ev(`document.querySelector('.t-row.agent-row').getAttribute('aria-label').includes(${JSON.stringify(label)})`), `侧栏行显示「${label}」，不是「上游出错」`);
   }
   await shot('fail-reason');
   await apiPost(`/__mock/agents/${run}/state`, { state: 'waiting' });
   await until(`!document.querySelector('${teamPane} .dr-fail')`, '回到需要你：原因行消失');
   // reset
-  await until(byText(`${teamPane} .btn`, '重置状态'), '会话标签里有「重置状态」');
+  const moreSessionActions = `document.querySelector('${teamPane} .asp-actions button[aria-label="更多会话操作"]')`;
+  const sessionAction = async (label) => {
+    await click(moreSessionActions);
+    await click(byText('.menu [role=menuitem]', label));
+  };
+  await until(moreSessionActions, '会话信息里有更多操作');
   // FT44-01/02: the question card says how long it waited, 隔夜 after 8 h,
   // and what changed since; the overview card says the same; a later day
   // rewrites the text without a re-render.
@@ -615,7 +624,7 @@ try {
   await until(`/^隔夜 · 等了 14 小时（/.test(document.querySelector('.ov-card[data-run="${run}"] .ov-ask-when')?.textContent || '')`, '总览卡片显示等了多久');
   await ev(`(async () => (await import('/js/overview.js')).closeOverview())()`);
   await shot('agent-session-reset');
-  await click(byText(`${teamPane} .btn`, '重置状态'));
+  await sessionAction('重置状态');
   await until(`__loom.app.agents.get(${JSON.stringify(run)})?.state === 'done' && !document.querySelector('${teamPane} .ask')`, '重置后显示已完成，问题不再算数');
   ok(await ev(`window.__posts.filter((m) => m.type === 'badge').at(-1).count === 0`), '重置后角标清零');
   // FT17-01 复制摘要: editable preview, copies what the user left there; an
@@ -623,7 +632,7 @@ try {
   await apiPost(`/__mock/agents/${run}/turn`, { text: '修复 😀 登录失败 key sk-abcdefghijklmnopqrstu' });
   await apiPost(`/__mock/agents/${run}/files`, { commits: [{ sha: 'abcdef0123456789abcdef0123456789abcdef01', subject: 'fix(auth): retry', action: 'commit', at: new Date().toISOString() }] });
   await ev(`window.__copied = null; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (s) => { window.__copied = s; } } })`);
-  await click(byText(`${teamPane} .btn`, '复制摘要'));
+  await sessionAction('复制工作摘要');
   await until(`!!document.querySelector('.dialog textarea.ws-summary')`, '复制摘要：可编辑预览');
   const summary = await ev(`document.querySelector('.dialog textarea.ws-summary').value`);
   ok(summary.startsWith('# ') && summary.includes('😀 登录失败') && summary.includes('- `abcdef012` fix(auth): retry'), '预览里有目标和提交' + (summary.includes('fix(auth)') ? '' : ' ' + JSON.stringify(summary)));
@@ -634,7 +643,7 @@ try {
   await until(`typeof window.__copied === 'string' && !document.querySelector('.dialog textarea.ws-summary')`, '复制后关闭');
   ok(await ev(`window.__copied.startsWith('# 已改标题 ') && window.__copied.includes('fix(auth): retry')`), '复制的是编辑后的文本');
   await apiPost(`/__mock/agents/${run}/files`, { commits: [], commitsError: '读不到 git 目录' });
-  await click(byText(`${teamPane} .btn`, '复制摘要'));
+  await sessionAction('复制工作摘要');
   await until(`document.querySelector('.dialog textarea.ws-summary')?.value.includes('- 提交记录读取失败：读不到 git 目录')`, '提交读取失败写成一行');
   await ev(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => { throw new Error('denied'); } } })`);
   await click(byText('.dialog footer .btn', '复制'));
@@ -644,7 +653,7 @@ try {
   await apiPost(`/__mock/agents/${run}/files`, { commits: [], commitsError: '' });
   // Without redaction there is no preview: the raw text is never shown.
   await apiPost('/__mock/redact', { fail: '脱敏不可用' });
-  await click(byText(`${teamPane} .btn`, '复制摘要'));
+  await sessionAction('复制工作摘要');
   await until(byText('.toast', '脱敏不可用'), '脱敏失败时提示原因');
   ok(await ev(`!document.querySelector('.dialog textarea.ws-summary')`), '脱敏失败不打开预览');
   await apiPost('/__mock/redact', { fail: '' });
@@ -658,18 +667,13 @@ try {
   await apiPost(`/__mock/agents/${run}/state`, { state: 'waiting' });
   await apiPost(`/__mock/agents/${run}/cache`, { cache: { warm: true, observed: true, hitRatio: 0.9, expiresAt: new Date(Date.now() + 61_500).toISOString() } });
   await until(`${cacheChip} && !${cacheChip}.hidden && ${cacheChip}.textContent === '缓存 2 分'`, '等你回答时窗格头显示「缓存 2 分」');
-  // FT129-03: the sidebar's waiting row says the same, from the same field.
-  const rowCache = `document.querySelector('.agent-row[data-id="agent:${agentTerm}"] .agent-cache')`;
-  await until(`${rowCache}?.textContent === '缓存 2 分'`, '侧栏等待行也显示「缓存 2 分」');
-  ok(await ev(`document.querySelector('.agent-row[data-id="agent:${agentTerm}"]').getAttribute('aria-label').includes('缓存 2 分')`), '侧栏行的读屏名带上缓存剩余');
+  ok(await ev(`!document.querySelector('.agent-row[data-id="agent:${agentTerm}"] .agent-cache')`), '缓存只在窗格头显示，侧栏不重复');
   ok(await ev(`!${cacheChip}.classList.contains('warn') && /过期/.test(${cacheChip}.title)`), '还剩两分钟不提醒，悬停写过期时刻');
   await until(`${cacheChip}.textContent === '缓存 1 分' && ${cacheChip}.classList.contains('warn')`, '跨过分钟边界自己刷新成「缓存 1 分」并提醒', 4000);
-  await until(`${rowCache}?.textContent === '缓存 1 分'`, '侧栏行跟窗格头一起跨过分钟边界', 2000);
   ok(await ev(`getComputedStyle(${cacheChip}).color === getComputedStyle(document.documentElement).getPropertyValue('--status-warn').trim() || getComputedStyle(${cacheChip}).color === 'rgb(249, 248, 113)'`), '最后一分钟用 --status-warn');
   await shot('cache-chip');
   await apiPost(`/__mock/agents/${run}/state`, { state: 'working' });
   await until(`${cacheChip}.hidden`, '工作中不显示缓存提示');
-  await until(`!${rowCache}`, '工作中侧栏行也不显示');
   await apiPost(`/__mock/agents/${run}/cache`, { cache: null });
   await apiPost(`/__mock/agents/${run}/state`, { state: 'done' });
   console.log('10b2. 上下文快满且空闲时「现在压缩」（FT7-02）');
@@ -787,7 +791,7 @@ try {
   // (FT118-02 keeps slash commands off `codex queue`, internal/server
   // TestCodexCompactWhileIdleGoesToTheTUI).
   await ev(`__loom.term.newAgent('codex')`);
-  const codexTerm = (await until(`(async () => { const j = await (await fetch('/api/terminals?ws=${wsId}')).json(); return j.find((t) => t.agent?.engine === 'codex'); })()`, 'Codex Agent 终端')).id;
+  const codexTerm = (await until(`(async () => { const j = await __loom.hostApi(__loom.activeHostID()).terminals('${wsId}'); return j.find((t) => t.agent?.engine === 'codex'); })()`, 'Codex Agent 终端')).id;
   const codexRun = (await apiGet(`/api/terminals/${codexTerm}`)).agent.run;
   await apiPost(`/__mock/agents/${codexRun}/usage`, { context: 172000, percent: 86 });
   await apiPost(`/__mock/agents/${codexRun}/state`, { state: 'done' });
@@ -827,7 +831,7 @@ try {
   await until(`!!${dlg}`, '点开列出详情');
   ok(await ev(`(() => { const d = ${dlg}; const t = d.textContent; return t.includes('信任记录在 /repo') && t.includes('环境变量ANTHROPIC_BASE_URL') && [...d.querySelectorAll('.tn-path')].map((e) => e.textContent).join('|') === '${settingsFile}|/repo/web/.mcp.json' && d.querySelector('.tn-cmd').textContent === './scripts/after.sh --flag "引号"' && d.querySelector('.tn-auto')?.textContent === '无需确认即启用'; })()`), '按文件列出 hook 命令原文、MCP 服务与「无需确认即启用」');
   await shot('trust-notice-dialog');
-  await until(`(async () => (await (await fetch('/__mock/agents/${run}/trust-seen')).json()).calls === 1)()`, '打开即记为已查看（POST seen 一次）');
+  await until(`(async () => (await (await fetch('/__mock/agents/${run}/trust-seen', { headers: ${JSON.stringify(AUTH)} })).json()).calls === 1)()`, '打开即记为已查看（POST seen 一次）');
   await until(`${trustBtn}.hidden === true`, '已查看后窗格头不再显示');
   await ev(`window.__opened = []; __loom.bus.on('open-path', (o) => window.__opened.push(o.path))`);
   await click(`[...${dlg}.querySelectorAll('.tn-file .btn')][0]`);
@@ -840,14 +844,14 @@ try {
   // Last use of these Agents' state: the typed line starts a new turn in the
   // fake CLI.
   await ev(`__loom.term.newAgent('claude')`);
-  const twin = await until(`(async () => { const j = await (await fetch('/api/terminals?ws=${wsId}')).json(); return j.find((t) => t.agent && t.id !== ${JSON.stringify(agentTerm)}); })()`, '第二个 Agent 终端');
+  const twin = await until(`(async () => { const j = await __loom.hostApi(__loom.activeHostID()).terminals('${wsId}'); return j.find((t) => t.agent && t.id !== ${JSON.stringify(agentTerm)}); })()`, '第二个 Agent 终端');
   const twinRun = (await apiGet(`/api/terminals/${twin.id}`)).agent.run;
   await until(`${termText(twin.id)}.includes('mock agent')`, '第二个 Agent 启动');
   const error = 'API Error: 503 no eligible upstream account';
   const twinText = '上一轮在 17:04 因「API Error: 503 no eligible upstream account」中断（不是我让你停的），请从中断处接着做；中断前最后一步若是命令或改文件，先确认它是否已完成';
   await apiPost(`/__mock/agents/${twinRun}/state`, { state: 'error', upstream: true, error, resumeText: twinText });
   await ev(`__loom.agents.openDrawer(${JSON.stringify(run)})`);
-  await until(`!!document.querySelector('${teamPane}')`, '会话信息标签打开');
+  await until(`!!document.querySelector('${teamPane}')`, '会话信息弹窗打开');
   const resumeText = '上一轮在 17:05 因「API Error: 503 no eligible upstream account」中断（不是我让你停的），请从中断处接着做；中断前最后一步若是命令或改文件，先确认它是否已完成';
   await apiPost(`/__mock/agents/${run}/state`, { state: 'error', upstream: true, error, resumeText });
   await until(byText(`${teamPane} .heal-rule .btn`, '执行'), '自愈卡片列出匹配的规则');
@@ -899,6 +903,8 @@ try {
   await ev(`__loom.agents.closeDrawer()`);
 
   console.log('11. 未托管 Agent');
+  await ev(`__loom.term.focusTerminal(${JSON.stringify(sh1)})`);
+  await until(`!__loom.term.paneOf(${JSON.stringify(sh1)}).refreshing`, '切回独立终端后首次刷新已完成');
   const fg = await apiPost(`/__mock/terminals/${sh1}/foreground`, { process: 'claude' });
   ok(fg.unmanaged?.engine === 'claude', 'Argo 侧：terminal.unmanaged {engine:"claude"}');
   await ev(`__loom.term.paneOf(${JSON.stringify(sh1)}).refreshCwd()`);
@@ -1003,13 +1009,13 @@ try {
   ok(!log.some((m) => m.type === 'open' && m.delivered), 'ui open 已由 Argo 文件标签处理，不向 VS Code 重复发 open');
   const e2 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'diff', path: roots.web + '/src/app.js' });
   const e3 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'changed', repo: roots.web });
-  await until(`(async () => { const j = await (await fetch('/__mock/ui/acks')).json(); return [${JSON.stringify(e2.id)}, ${JSON.stringify(e3.id)}].every((id) => j.some((a) => a.id === id && a.ok)); })()`, 'diff / changed ack');
+  await until(`(async () => { const j = await (await fetch('/__mock/ui/acks', { headers: ${JSON.stringify(AUTH)} })).json(); return [${JSON.stringify(e2.id)}, ${JSON.stringify(e3.id)}].every((id) => j.some((a) => a.id === id && a.ok)); })()`, 'diff / changed ack');
   log = (await apiGet(`/__mock/bridge/log?ws=${wsId}`)).log;
   ok(log.some((m) => m.type === 'diff' && m.delivered) && log.some((m) => m.type === 'changed' && m.path === roots.web && m.delivered), 'bridge diff 与 {type:"changed", repo}');
   await ev(`window.__posts.length = 0`);
   const e4 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'notify', title: '构建完成', body: '可以看了', key: 'build-1' });
   await until(`window.__posts.some((m) => m.type === 'notify' && m.title === '构建完成' && m.tag === 'build-1')`, 'notify 经原生桥（tag = key）');
-  await until(`(async () => (await (await fetch('/__mock/ui/acks')).json()).some((a) => a.id === ${JSON.stringify(e4.id)} && a.ok))()`, 'notify ack');
+  await until(`(async () => (await (await fetch('/__mock/ui/acks', { headers: ${JSON.stringify(AUTH)} })).json()).some((a) => a.id === ${JSON.stringify(e4.id)} && a.ok))()`, 'notify ack');
   ok(true, 'notify 已 ack');
   await ev(`__loom.switchContext(${JSON.stringify(K.api)})`);
   await ev(`__loom.term.focusTerminal(${JSON.stringify(sh1)})`);
@@ -1047,7 +1053,7 @@ try {
   await ev(`__loom.switchWorkspace(${JSON.stringify(wsId)})`);
   await until(`__loom.app.wsId === ${JSON.stringify(wsId)}`, '切回 demo');
   const e6 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'open', path: '/etc/passwd' });
-  await until(`(async () => (await (await fetch('/__mock/ui/acks')).json()).some((a) => a.id === ${JSON.stringify(e6.id)} && a.ok === false))()`, '工作区外的路径 ack ok:false');
+  await until(`(async () => (await (await fetch('/__mock/ui/acks', { headers: ${JSON.stringify(AUTH)} })).json()).some((a) => a.id === ${JSON.stringify(e6.id)} && a.ok === false))()`, '工作区外的路径 ack ok:false');
   ok(((await acks()).find((a) => a.id === e6.id).error || '').includes('不在'), '错误信息说明原因');
   // FT64-02: `loomd ui url` ($BROWSER in Argo) opens like ⌘+click on a link
   // in the caller's terminal when that terminal's context is in view: the
@@ -1081,15 +1087,15 @@ try {
   const a10 = await ackOf(e10);
   ok(a10?.ok && a10.result?.opened === 'offer' && await ev(`__loom.app.wsId === ${JSON.stringify(wsId)}`), `其他工作区的 url 只提示，不切工作区 {opened:"${a10?.result?.opened}"}`);
   const e8 = await apiPost('/__mock/ui/emit', { ws: wsId, op: 'url', url: 'javascript:alert(1)' });
-  await until(`(async () => (await (await fetch('/__mock/ui/acks')).json()).some((a) => a.id === ${JSON.stringify(e8.id)} && a.ok === false))()`, '非 http(s) 链接 ack ok:false');
+  await until(`(async () => (await (await fetch('/__mock/ui/acks', { headers: ${JSON.stringify(AUTH)} })).json()).some((a) => a.id === ${JSON.stringify(e8.id)} && a.ok === false))()`, '非 http(s) 链接 ack ok:false');
   // BG3-01: a call from outside any workspace whose cwd lies in two
   // workspaces, neither shown: the page asks instead of switching, and checks
   // the choice again after the dialog.
   const wsB = await apiPost('/api/workspaces', { name: 'notes-b', projectId: ws2.projectId });
-  await ev(`(async () => { __loom.app.workspaces = await (await fetch('/api/workspaces')).json(); })()`);
+  await ev(`(async () => { __loom.app.workspaces = await __loom.hostApi(__loom.activeHostID()).workspaces(); })()`);
   const askUi = async () => {
     const e = await apiPost('/__mock/ui/emit', { op: 'terminal.new', cwd: roots.notes, candidates: [ws2.id, wsB.id] });
-    await until(`(async () => (await (await fetch('/__mock/ui/acks')).json()).some((a) => a.id === ${JSON.stringify(e.id)} && a.ok && a.result?.asked?.length === 2))()`, '先回执 {asked}');
+    await until(`(async () => (await (await fetch('/__mock/ui/acks', { headers: ${JSON.stringify(AUTH)} })).json()).some((a) => a.id === ${JSON.stringify(e.id)} && a.ok && a.result?.asked?.length === 2))()`, '先回执 {asked}');
     await until(`!!document.querySelector('.dialog') && document.querySelector('.dialog h2').textContent === '在哪个工作区打开？'`, '弹出工作区选择');
   };
   await askUi();
@@ -1098,17 +1104,22 @@ try {
   await click(byText('.dialog footer .btn', 'notes-b'));
   await until(`[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('这个工作区已经不在了'))`, '选择后工作区已被删：提示，不执行');
   ok((await apiGet(`/api/terminals?ws=${wsB.id}`)).length === 0 && await ev(`__loom.app.wsId === ${JSON.stringify(wsId)}`), '没有建终端、没有切换');
-  await ev(`(async () => { __loom.app.workspaces = await (await fetch('/api/workspaces')).json(); })()`);
+  await ev(`(async () => { __loom.app.workspaces = await __loom.hostApi(__loom.activeHostID()).workspaces(); })()`);
   await askUi();
   await click(byText('.dialog footer .btn', 'notes-b'));
-  await until(`(async () => (await (await fetch('/api/terminals?ws=${wsB.id}')).json()).some((t) => t.cwd === ${JSON.stringify(roots.notes)}))()`, '终端建在选中的工作区');
+  await until(`(async () => (await __loom.hostApi(__loom.activeHostID()).terminals('${wsB.id}')).some((t) => t.cwd === ${JSON.stringify(roots.notes)}))()`, '终端建在选中的工作区');
   ok(await ev(`__loom.app.wsId === ${JSON.stringify(wsId)}`), '没要求 focus：选完也不切工作区（BG481-01）');
   // 「查看」 after the workspace went away: says so, stays.
   await ev(`void (__loom.app.workspaces = __loom.app.workspaces.filter((w) => w.id !== ${JSON.stringify(wsB.id)}))`);
   await click(byText('.toasts .toast button', '查看'));
   await until(`[...document.querySelectorAll('.toast')].filter((t) => t.textContent.includes('这个工作区已经不在了')).length && __loom.app.wsId === ${JSON.stringify(wsId)}`, '「查看」时工作区已不在：提示，不切换');
-  await ev(`(async () => { __loom.app.workspaces = await (await fetch('/api/workspaces')).json(); })()`);
+  await ev(`(async () => { __loom.app.workspaces = await __loom.hostApi(__loom.activeHostID()).workspaces(); })()`);
 
+  // The URL scenario leaves a browser in a split. Close that pane before
+  // checking the distinct link indicator for a single standalone shell.
+  const besideShell = `__loom.term.paneOf(${JSON.stringify(sh1)}).el.closest('.split')?.querySelector('.pane.bw-pane')`;
+  await ev(`(async () => { const pane = ${besideShell}; if (pane) await __loom.term.closePane(pane.dataset.pane, { ask: false, keepBrowser: true }); })()`);
+  await until(`!__loom.term.paneOf(${JSON.stringify(sh1)}).el.closest('.split')`, '独立终端已离开浏览器分栏');
   // Step 14 is about the link only: put sh1 back in plain-shell state so its
   // tab dot reflects the link and not the hand-started CLI's unknown state.
   await apiPost(`/__mock/terminals/${sh1}/foreground`, { process: 'bash' });
@@ -1222,7 +1233,7 @@ try {
   const kinds = paths.map((u) => LOW_FREQUENCY.findIndex((re) => re.test(u)));
   const polling = paths.filter((u, i) => kinds[i] < 0 || kinds.indexOf(kinds[i]) !== i);
   ok(polling.length === 0, `空闲 8 秒没有高频轮询（${paths.length} 个请求${paths.length ? '：' + paths.join(', ') : ''}；允许文档里 10 秒及更慢的低频读取各一次）`);
-  const unnamed = await ev(`[...document.querySelectorAll('button')].filter((b) => !(b.getAttribute('aria-label') || b.textContent.trim() || b.title)).map((b) => b.outerHTML.slice(0, 80))`);
+  const unnamed = await ev(`[...document.querySelectorAll('button')].filter((b) => !(b.getAttribute('aria-label') || b.textContent.trim() || b.title)).map((b) => b.parentElement.outerHTML.slice(0, 205))`);
   ok(unnamed.length === 0, '所有按钮都有可读名称' + (unnamed.length ? '：' + unnamed.join(' ') : ''));
   ok(await ev(`[...document.querySelectorAll('.t-row.agent-row')].every((r) => r.getAttribute('aria-label').includes('，'))`), 'Agent 行的状态有文字替代（aria-label）');
 } catch (e) {
