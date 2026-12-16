@@ -656,9 +656,12 @@ try {
   ok(await ev(`testPane.chat.effortBtn.getAttribute('aria-label') === '推理强度 · 超高'
     && testPane.chat.access.getAttribute('aria-label') === '启动权限 · 完全自主'`), '读屏可读出当前推理强度和权限');
   ok(await ev(`[...${progress}].every(m => {
-    const a = m.getBoundingClientRect(), b = m.previousElementSibling.getBoundingClientRect();
-    return a.width > 500 && Math.abs(a.y - b.y) < 2 && a.right <= b.left && !m.previousElementSibling.open;
-  })`), '宽屏上每次阶段进展与自己的步骤同行');
+    const a = m.getBoundingClientRect(), step = m.previousElementSibling;
+    const b = step.getBoundingClientRect(), caret = step.querySelector('summary > .i');
+    return a.width > 500 && a.y >= b.bottom && Math.abs(a.x - b.x) < 2 && !step.open
+      && /^已完成 [0-9]+ 步 · /.test(step.innerText) && caret.checkVisibility({visibilityProperty:true})
+      && Math.abs(a.right - caret.getBoundingClientRect().right) < 3;
+  })`), '步骤独立整行，步数和耗时在左，展开箭头靠右，与下方进展对齐');
   await shot('running');
   await ev(`testPane.chat.renderPerformance(null); 0`);
   ok(await ev(checkFooter + ' && !testPane.chat.metaStats.checkVisibility()'), '没有速度数据时上下文自动靠右');

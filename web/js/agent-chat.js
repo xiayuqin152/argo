@@ -197,11 +197,11 @@ function processState(items) {
   const steps = reads + searches + edits + commands + other;
   return { failed, running: pending > 0, steps, summary };
 }
-function stepSummary(state, active, elapsed, commentary) {
+function stepSummary(state, active, elapsed) {
   const { steps } = state;
   if (!steps) return '';
   if (active) return state.summary;
-  const status = commentary ? `${steps} 步` : state.running || state.failed ? `共 ${steps} 步` : `已完成 ${steps} 步`;
+  const status = state.running || state.failed ? `共 ${steps} 步` : `已完成 ${steps} 步`;
   return elapsed ? `${status} · ${elapsed}` : status;
 }
 // Null retains pending native tools as the fallback for waiting/unknown states.
@@ -214,7 +214,7 @@ function processTurnRunning(card) {
 function foldTurnProcessRows(rows, turnId = '', turnLive = false, turnRunning = null) {
   const out = [];
   let seg = [];
-  const flush = (endAt = '', commentary = false) => {
+  const flush = (endAt = '') => {
     if (!seg.length) return;
     const firstRow = seg[0];
     const firstNative = firstRow?.kind === 'reads' ? firstRow.children?.[0] : firstRow;
@@ -227,7 +227,6 @@ function foldTurnProcessRows(rows, turnId = '', turnLive = false, turnRunning = 
       children: seg,
       startedAt,
       endedAt,
-      commentary,
       live: turnLive,
       running: null,
       isLast: false,
@@ -242,7 +241,7 @@ function foldTurnProcessRows(rows, turnId = '', turnLive = false, turnRunning = 
     }
     if (row?.type === 'message' && !isVisibleTurnMessage(row)) continue;
     if (isVisibleTurnMessage(row) || isPinnedTurnItem(row)) {
-      flush(row.at, row.phase === 'commentary');
+      flush(row.at);
       out.push(row);
       continue;
     }
@@ -2530,7 +2529,7 @@ export class AgentChat {
     const failure = h('span.chat-process-failure');
     const procBody = h('div.chat-process-body');
     const proc = h('details.chat-process',
-      h('summary', { tabindex: '0' }, dot, activity, label, elapsed, failure, icon('chevron')),
+      h('summary', { tabindex: '0' }, dot, h('span.chat-process-icon', icon('layers')), activity, label, elapsed, failure, icon('chevron')),
       procBody);
     proc._procSummary = activity;
     proc._procLabel = label;
@@ -2591,7 +2590,7 @@ export class AgentChat {
       }
       const text = node._procRunning ? '进行中' : elapsed ? `已工作 ${elapsed}` : '工作过程';
       const elapsedText = node._procRunning ? elapsed : '';
-      const summary = stepSummary(state, node._procRunning, elapsed, it.commentary);
+      const summary = stepSummary(state, node._procRunning, elapsed);
       if (node._procSummary.textContent !== summary) node._procSummary.textContent = summary;
       if (label.textContent !== text) label.textContent = text;
       if (elapsedNode.textContent !== elapsedText) elapsedNode.textContent = elapsedText;

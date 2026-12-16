@@ -126,7 +126,8 @@
   --session-meta: #676e7d;
   --session-hint: #757b88;
   --session-meter: #159bd7;
-  --session-canvas: #fafbf9;
+  --session-canvas: #fff;
+  --session-user: #e5eefc;
   --session-entry: #fff;
   --persona-sidebar: #eff2f0;
   --argo-action: #285b48;

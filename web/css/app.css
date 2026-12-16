@@ -906,10 +906,11 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   --session-hint: #a4abb6;
   --session-meter: #4fb1fa;
   --session-canvas: #101618;
+  --session-user: #24394f;
   --session-entry: #1d2528;
   --argo-action: #bce0c4;
 }
-[data-workspace-mode="session"] :is(.agent-chat, .sv-list) { --message-user-bg: color-mix(in srgb, var(--argo-action) 18%, var(--session-canvas)); }
+[data-workspace-mode="session"] :is(.agent-chat, .sv-list) { --message-user-bg: var(--session-user); }
 [data-workspace-mode="session"] #center { --solo-title: clamp(128px, 16cqw, 192px); background: var(--session-canvas); container: workarea / inline-size; }
 [data-workspace-mode="session"] .tabbar { padding: 8px 10px; height: 48px; align-items: stretch; background: var(--session-canvas); border: none; gap: 5px; }
 [data-workspace-mode="session"] .tabs:empty + .tab-more[hidden] + .tab-new { display: none; }

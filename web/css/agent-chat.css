@@ -674,7 +674,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 
 /* The session view has a single reading column. Keep transcript colors from
    the selected Markdown theme, and align the input with the same measure. */
-.chat-process-summary { display: none; }
+.chat-process-summary, .chat-process-icon { display: none; }
 [data-workspace-mode="session"] .pane-term.chat-active {
   --chat-surface: var(--session-canvas);
   --session-line: color-mix(in srgb, var(--foreground) 10%, transparent);
@@ -787,7 +787,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 [data-workspace-mode="session"] .agent-chat .chat-message[data-role="user"] .chat-message-content {
   color: var(--foreground);
   padding: 12px 18px;
-  border-radius: 18px 18px 5px 18px;
+  border-radius: 18px;
   border: 0;
   font-weight: 500;
   line-height: 1.75;
@@ -804,29 +804,16 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   white-space: nowrap;
 }
 [data-workspace-mode="session"] .chat-turn-body { gap: 10px; }
-/* A completed tool group and the update that explains it share a row.
-   Expanded steps, failures and narrow panes retain full reading width. */
-@container pane (min-width: 641px) {
-  [data-workspace-mode="session"] .chat-turn-body:has(> [data-phase="commentary"]) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) fit-content(34%);
-    grid-auto-flow: dense;
-    align-items: start;
-    & > * { grid-column: 1 / -1; }
-    & > .chat-process[data-running="false"][data-failed="false"]:not([open]):has(+ [data-phase="commentary"]) {
-      grid-column: 2;
-      justify-self: end;
-      font-size: var(--fs-md);
-      & > summary { min-height: calc(1.78 * var(--fs-reading) + 10px); color: var(--session-meta); }
-      & > summary:hover, & > summary:focus-visible { color: var(--foreground); }
-      & > summary > .i { margin-inline-end: -2px; }
-      & + .chat-message { grid-column: 1; }
-    }
-  }
-}
 [data-workspace-mode="session"] .chat-message .sv-text {
-  line-height: 1.78;
+  line-height: 1.66;
   & p { margin-block: .55em; }
+  & :not(pre) > code {
+    color: inherit;
+    font-size: .9em;
+    background: color-mix(in srgb, var(--foreground) 3%, transparent);
+    border-color: color-mix(in srgb, var(--foreground) 9%, transparent);
+    padding: 1px 5px;
+  }
   & > :first-child { margin-top: 0; }
   & > :last-child { margin-bottom: 0; }
 }
@@ -835,22 +822,21 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 [data-workspace-mode="session"] .chat-turn-body > .chat-message[data-role="assistant"]:not([data-notice]):is(
     [data-phase="commentary"], :not([data-phase]):has(~ .chat-process)) {
   & .chat-message-content {
-    border-inline-start: 2px solid color-mix(in srgb, var(--foreground) 12%, transparent);
-    padding: 5px 0 5px 13px;
-    color: color-mix(in srgb, var(--foreground) 65%, var(--muted-foreground));
+    border-inline-start: 2px solid var(--session-line);
+    padding: 4px 0 4px 13px;
+    font-size: calc(var(--fs-reading) - 1px);
+    color: color-mix(in srgb, var(--foreground) 44%, var(--session-meta));
   }
-  & .chat-message-actions { margin: 0 0 -7px 12px; }
+  & .chat-message-actions { margin: 0 0 -14px 12px; }
 }
 [data-workspace-mode="session"] .chat-process {
   margin: 0;
   font-size: max(var(--fs-md), calc(var(--fs-reading) - 2px));
-  & > summary { width: 100%; padding: 5px 0; gap: 9px; color: var(--muted-foreground); }
+  & > summary { width: 100%; padding: 4px 0; gap: 8px; color: var(--session-meta); min-height: 28px; }
   & > summary:hover, &[open] > summary { color: var(--foreground); }
-  & > summary > .i { margin-left: 0; width: 12px; height: 12px; }
-  @media not (pointer: coarse) {
-    &:not([open]) > summary:not(:hover,:focus-visible) > .i { visibility: hidden; }
-    & > summary:hover .chat-process-summary { text-decoration: underline; text-underline-offset: 3px; }
-  }
+  & > summary > .i { margin-inline-start: auto; width: 14px; height: 14px; }
+  & .chat-process-icon { display: inline-flex; flex: none; }
+  & .chat-process-icon .i { width: 1.06em; height: 1.06em; }
   & .chat-process-summary:not(:empty) {
     display: inline;
     overflow: hidden;
