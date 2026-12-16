@@ -19,7 +19,11 @@ import (
 // Exercise the real handler with two copies of a thread, stopping a permitted
 // launch at AgentEnv before it needs a PTY.
 func TestContinueTaskKeepsRecordedSession(t *testing.T) {
-	for _, which := range []string{"other-home", "other-dir", "other-command", "other-profile", "other-alias", "symlink", "link-parent", "outside-link", "legacy", "stricter-history"} {
+	for _, which := range []string{
+		"other-home", "other-dir", "other-command", "other-profile", "other-alias",
+		"symlink", "link-parent", "outside-link", "legacy", "stricter-history",
+		"worktree", "removed-worktree", "removed-during-prepare", "changed-branch", "redirected-dir",
+	} {
 		t.Run(which, func(t *testing.T) {
 			f := newResumeOriginFixture(t, "codex")
 			s, m := f.server, f.old
@@ -50,6 +54,25 @@ func TestContinueTaskKeepsRecordedSession(t *testing.T) {
 				write(t, filepath.Join(home, rel), string(b))
 			case "other-dir":
 				task.Workdir = t.TempDir()
+			case "redirected-dir":
+				if err := os.Rename(m.CWD, m.CWD+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(t.TempDir(), m.CWD); err != nil {
+					t.Fatal(err)
+				}
+			case "worktree", "removed-worktree", "removed-during-prepare", "changed-branch":
+				repo := t.TempDir()
+				git(t, repo, "init", "-q")
+				git(t, repo, "commit", "--allow-empty", "-qm", "base")
+				git(t, repo, "worktree", "add", "-qb", "original", m.CWD)
+				task.Worktree = &providers.TaskWorktree{Repo: repo, Path: m.CWD, Branch: "original"}
+				refused = which != "worktree"
+				if which == "removed-worktree" {
+					task.Worktree.RemovedAt = &ended
+				} else if which == "changed-branch" {
+					git(t, m.CWD, "checkout", "-qb", "other")
+				}
 			case "other-command":
 				task.CLI = "was-another-command"
 			case "other-profile":
@@ -87,6 +110,14 @@ func TestContinueTaskKeepsRecordedSession(t *testing.T) {
 			calls := 0
 			s.LoginEnv = func() ([]string, error) {
 				calls++
+				if which == "removed-during-prepare" {
+					// Removal and recreation can finish while resolving the session.
+					git(t, task.Worktree.Repo, "worktree", "remove", m.CWD)
+					if _, err := providers.MarkWorktreeRemoved(m.CWD); err != nil {
+						t.Fatal(err)
+					}
+					git(t, task.Worktree.Repo, "worktree", "add", "-q", m.CWD, task.Worktree.Branch)
+				}
 				return []string{"PATH=" + os.Getenv("PATH"), "CODEX_HOME=" + home}, nil
 			}
 			var got model.Manifest

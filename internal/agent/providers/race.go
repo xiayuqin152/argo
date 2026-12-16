@@ -459,11 +459,8 @@ func startRaceLocked(spec RaceSpec, executable string) (RaceRecord, error) {
 			return RaceRecord{}, raceInvalid("%v", err)
 		}
 	}
-	workdir, err := filepath.Abs(firstNonEmpty(spec.Workdir, "."))
+	workdir, err := resolveTaskWorkdir(spec.Workdir)
 	if err != nil {
-		return RaceRecord{}, err
-	}
-	if workdir, err = filepath.EvalSymlinks(workdir); err != nil {
 		return RaceRecord{}, raceInvalid("仓库目录：%v", err)
 	}
 	root, err := LoadTaskWorktreeRoot()

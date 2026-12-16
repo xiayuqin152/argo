@@ -1188,6 +1188,30 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 	return startTaskSpec(spec, executable, nil)
 }
 
+// Abs and Join clean away "link/.." before following the link. Resolve the
+// directory the worker would enter, including for a relative -w.
+func resolveTaskWorkdir(dir string) (string, error) {
+	if !filepath.IsAbs(dir) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		dir = cwd + string(filepath.Separator) + dir
+	}
+	return filepath.EvalSymlinks(dir)
+}
+
+// MatchesWorkdir checks a launch against the recorded directory. An ordinary
+// -w stores a physical path, so resolving both sides would follow a replacement
+// symlink. A managed worktree may have an alias in its configured root.
+func (t TaskMeta) MatchesWorkdir(dir string) bool {
+	if t.Worktree != nil {
+		return SameSessionDir(t.Workdir, dir)
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	return err == nil && real == cleanCLIPath(t.Workdir)
+}
+
 // Only send/answer supplies an original execution for review-note delivery.
 func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, error) {
 	// Refuse a forbidden caller before creating worktrees or other launch
@@ -1270,13 +1294,19 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 			return TaskMeta{}, err
 		}
 	}
-	workdir, err := filepath.Abs(spec.Workdir)
-	if err != nil {
-		return TaskMeta{}, err
-	}
-	workdir, err = filepath.EvalSymlinks(workdir)
+	workdir, err := resolveTaskWorkdir(spec.Workdir)
 	if err != nil {
 		return TaskMeta{}, fmt.Errorf("task workdir: %w", err)
+	}
+	// Ordinary tasks store a physical -w. Reject a new symlink there on
+	// continuation, while allowing --again to select a different -w.
+	if spec.ReuseWorktree == nil && workdir != spec.Workdir {
+		from := firstNonEmpty(spec.Prev, spec.Again)
+		if from != "" && slices.ContainsFunc(callers, func(t TaskMeta) bool {
+			return t.ID == from && t.Workdir == spec.Workdir
+		}) {
+			return TaskMeta{}, fmt.Errorf("任务的工作目录已变化：%s", spec.Workdir)
+		}
 	}
 	if spec.Worktree != "" && spec.ReuseWorktree != nil {
 		return TaskMeta{}, errors.New("--worktree 不能和复用已有工作树同时使用")
@@ -1652,6 +1682,10 @@ func recordTaskParent(next *TaskMeta, tasks []TaskMeta, continuation string) err
 			if err := taskRunMatches(*orig, lead); err != nil {
 				return err
 			}
+		}
+		// Removal can finish while a continuation waits for the repo lock.
+		if orig.Worktree != nil && orig.Worktree.RemovedAt != nil {
+			return fmt.Errorf("任务的工作树已删除：%s", orig.Worktree.Path)
 		}
 		next.ParentTaskID, next.Level = orig.ParentTaskID, orig.Level
 		next.Run, next.Team = orig.Run, orig.Team
@@ -2198,6 +2232,9 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 		// at submission. Check again before each worker gets the directory.
 		if err := checkReusableWorktree(t.Worktree); err != nil {
 			return err
+		}
+		if !t.MatchesWorkdir(cmd.Dir) {
+			return fmt.Errorf("任务的工作目录已变化：%s", t.Workdir)
 		}
 		// A directory can disappear or an inherited link can move while
 		// preparing the attempt. Resolve the worker's actual environment

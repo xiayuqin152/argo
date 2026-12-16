@@ -263,6 +263,10 @@ func TestTaskWorktreeReuseRequiresTheSameCheckout(t *testing.T) {
 	if err := checkReusableWorktree(plan); err != nil {
 		t.Fatalf("fresh worktree: %v", err)
 	}
+	primary := &TaskWorktree{Repo: repo, Path: repo, Branch: gitFixture(t, repo, "branch", "--show-current")}
+	if err := checkReusableWorktree(primary); err == nil {
+		t.Fatal("primary checkout accepted in place of a linked worktree")
+	}
 	// A tag with the same name must not change the recorded branch.
 	gitFixture(t, repo, "tag", plan.Branch)
 	if adopted, err := planAdoptedWorktree(gitx.RealPath(plan.Path), "HEAD"); err != nil || adopted.Branch != plan.Branch {
@@ -300,6 +304,69 @@ func TestTaskWorktreeReuseRequiresTheSameCheckout(t *testing.T) {
 	plan.RemovedAt = &now
 	if err := checkReusableWorktree(plan); err == nil || !strings.Contains(err.Error(), "已删除") {
 		t.Fatalf("removed worktree: %v", err)
+	}
+}
+
+func TestTaskWorktreeRemovalAppliesToEveryRound(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	first, wt := newRemovableTaskWorktree(t, "original")
+	next := first
+	next.ID, next.TaskID, next.Prev = "next", first.ID, first.ID
+	writeTaskFixture(t, next, "more")
+
+	gitFixture(t, wt.Path, "checkout", "-qb", "replacement")
+	if _, err := RemoveTaskWorktree(first.ID, RemoveOptions{}); err == nil || !strings.Contains(err.Error(), "replacement") {
+		t.Fatalf("removal did not reject the other branch: %v", err)
+	}
+	gitFixture(t, wt.Path, "checkout", "-q", wt.Branch)
+	if _, err := RemoveTaskWorktree(first.ID, RemoveOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Even the original branch and path no longer belong to these rounds.
+	gitFixture(t, wt.Repo, "worktree", "add", "-q", wt.Path, wt.Branch)
+	if _, err := AgainTask(next.ID, TaskSpec{}, "/bin/false"); err == nil || !strings.Contains(err.Error(), "已删除") {
+		t.Fatalf("retry after removal through an older round: %v", err)
+	}
+}
+
+func TestTaskWorkdirRedirectWhileQueued(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	writeTaskConfig(t, `{"tasks":{"limit":1}}`)
+	taskTestScript(t, filepath.Join(dir, "claude"), "exit 0")
+	runner := testRunner(t, dir)
+	holder := TaskMeta{ID: "holder", Status: TaskRunning, Autonomy: AutonomyReadonly, RunnerPID: os.Getpid(), Created: time.Now()}
+	writeTaskFixture(t, holder, "hold")
+	original := filepath.Join(gitx.RealPath(dir), "original")
+	link := filepath.Join(dir, "link")
+	if err := os.MkdirAll(filepath.Join(original, "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(original, "sub"), link); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := StartTaskSpec(TaskSpec{CLI: "claude", Workdir: link + "/..", Autonomy: AutonomyShell, Prompt: "work"}, runner)
+	if err != nil || queued.Status != TaskQueued || queued.Workdir != original || queued.WriteRoot != original {
+		t.Fatalf("queued in %q, write root %q, status %q: %v", queued.Workdir, queued.WriteRoot, queued.Status, err)
+	}
+	if err := os.Rename(original, original+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), original); err != nil {
+		t.Fatal(err)
+	}
+	holder.Status = TaskDone
+	writeTaskFixture(t, holder, "hold")
+	done, err := waitTask(queued.ID, 10*time.Second)
+	if err != nil || done.Status != TaskFailed || done.PID != 0 || !strings.Contains(done.Error, "工作目录已变化") {
+		t.Fatalf("redirected launch: %s, pid=%d, %s, %v", done.Status, done.PID, done.Error, err)
+	}
+	if _, err := SendTask(done.ID, "more", runner); err == nil || !strings.Contains(err.Error(), "工作目录已变化") {
+		t.Fatalf("send after redirection: %v", err)
 	}
 }
 

@@ -364,9 +364,8 @@ eval "$2"`))
 
 func TestTaskAliasRechecksWorktreeAfterLogin(t *testing.T) {
 	taskAliasLoginCases(t, func(t *testing.T, dir string, p model.Profile) {
-		repo := t.TempDir()
-		gitFixture(t, repo, "init", "-q")
-		gitFixture(t, repo, "symbolic-ref", "HEAD", "refs/heads/expected")
+		primary, repo := newGitRepo(t), filepath.Join(dir, "linked")
+		gitFixture(t, primary, "worktree", "add", "-qb", "expected", repo)
 		// Simulate the checkout changing while the login shell is starting.
 		t.Setenv("SHELL", taskTestScript(t, filepath.Join(dir, "shell"), `
 if [ -n "$LOOM_TASK_ID" ]; then
@@ -377,7 +376,7 @@ eval "$2"`))
 		meta := TaskMeta{ID: "checkout-drift", CLI: p.Command, Profile: p.Name, Engine: p.Engine,
 			ProfileAlias: &p.Alias, NamedAlias: true, NativeHome: p.NativeHome,
 			Status: TaskStarting, Workdir: repo, Autonomy: AutonomyFull,
-			Worktree: &TaskWorktree{Repo: repo, Path: repo, Branch: "expected"}}
+			Worktree: &TaskWorktree{Repo: primary, Path: repo, Branch: "expected"}}
 		if p.NativeHome != "" {
 			meta.HomeSource = "profile.native_home"
 		}
