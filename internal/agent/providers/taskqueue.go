@@ -713,11 +713,8 @@ func DrainQueue() error {
 
 // A waiter can still observe results while another process owns the queue.
 func tryDrainQueue(ctx context.Context) (bool, error) {
-	f, err := flockQueue(".queue.lock", syscall.LOCK_EX|syscall.LOCK_NB)
-	if errors.Is(err, syscall.EWOULDBLOCK) {
-		return false, nil
-	}
-	if err != nil {
+	f, ok, err := tryQueueFile(".queue.lock")
+	if err != nil || !ok {
 		return false, err
 	}
 	defer f.Close()
@@ -958,10 +955,9 @@ func noteQueueReason(ctx context.Context, t TaskMeta, reason, message string) er
 	return err
 }
 
-// tryDrainLock takes the queue waker's lock without waiting; ok is false
-// when another waker holds it.
-func tryDrainLock() (f *os.File, ok bool, err error) {
-	f, err = flockQueue(".drain.lock", syscall.LOCK_EX|syscall.LOCK_NB)
+// tryQueueFile returns ok=false on contention without waiting.
+func tryQueueFile(name string) (*os.File, bool, error) {
+	f, err := flockQueue(name, syscall.LOCK_EX|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return nil, false, nil
 	}
@@ -974,7 +970,7 @@ func tryDrainLock() (f *os.File, ok bool, err error) {
 // will see it. Two wakers started back to back settle on one: the second
 // cannot take the lock and exits.
 func ensureQueueWaker(t TaskMeta) error {
-	f, ok, err := tryDrainLock()
+	f, ok, err := tryQueueFile(".drain.lock")
 	if err != nil || !ok {
 		return err
 	}
@@ -1012,7 +1008,7 @@ func ensureQueueWaker(t TaskMeta) error {
 // while a task is still recorded as waiting for time (TA-1). Only one runs
 // per tasks directory.
 func RunQueueWaker() error {
-	f, ok, err := tryDrainLock()
+	f, ok, err := tryQueueFile(".drain.lock")
 	if err != nil || !ok {
 		return err
 	}

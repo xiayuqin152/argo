@@ -200,12 +200,6 @@ func (l *linkedWorktrees) projectSignal(projectID, common string) (uint64, bool)
 	return 0, false
 }
 
-func (l *linkedWorktrees) fullSignalSeq(common string) uint64 {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.fullSeq[common]
-}
-
 func (l *linkedWorktrees) markFullSignalLocked(common string) {
 	l.fullSeq[common]++
 }

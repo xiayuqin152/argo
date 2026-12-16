@@ -733,7 +733,7 @@ printf "%s\n" "$input"`)
 		return task
 	}
 	wakerRunning := func() bool {
-		f, ok, err := tryDrainLock()
+		f, ok, err := tryQueueFile(".drain.lock")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1041,7 +1041,7 @@ func TestFailedDrainStillStartsAWaker(t *testing.T) {
 		t.Fatal("the broken record was not reported")
 	}
 	awaitTaskCondition(t, func() bool {
-		f, ok, err := tryDrainLock()
+		f, ok, err := tryQueueFile(".drain.lock")
 		if ok {
 			f.Close()
 		}

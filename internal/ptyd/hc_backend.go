@@ -1631,7 +1631,7 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 				"argo.owned":    "1",
 				"argo.instance": instanceID,
 			},
-		}); lerr == nil && listRes != nil {
+		}); lerr == nil {
 			addrs := make([]string, 0, len(listRes.Terminals))
 			for _, ht := range listRes.Terminals {
 				if removeListedHC(cctx, cleanClient, &ht, instanceID) {

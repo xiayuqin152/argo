@@ -39,16 +39,9 @@ func (s *Server) worktreeSetupGet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) worktreeSetupPut(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Repo            string                            `json:"repo"`
-		Copy            []string                          `json:"copy"`
-		CopyModes       map[string]worktreesetup.CopyMode `json:"copyModes"`
-		SharedConfirmed []string                          `json:"sharedConfirmed"`
-		Init            string                            `json:"init"`
-		Archive         string                            `json:"archive"`
-		TimeoutSeconds  int                               `json:"timeoutSeconds"`
-		Check           string                            `json:"check"`
-		PortBase        *int                              `json:"portBase"`
-		SparsePresets   []worktreesetup.SparsePreset      `json:"sparsePresets"`
+		Repo     string `json:"repo"`
+		PortBase *int   `json:"portBase"`
+		worktreesetup.Config
 	}
 	if err := decode(r, 1<<20, &body); err != nil {
 		fail(w, err)
@@ -59,11 +52,7 @@ func (s *Server) worktreeSetupPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view, err := worktreesetup.UpdateConfig(body.Repo, body.PortBase, func(cfg *worktreesetup.Config) {
-		*cfg = worktreesetup.Config{
-			Copy: body.Copy, CopyModes: body.CopyModes, SharedConfirmed: body.SharedConfirmed,
-			Init: body.Init, Archive: body.Archive, TimeoutSeconds: body.TimeoutSeconds, Check: body.Check,
-			SparsePresets: body.SparsePresets,
-		}
+		*cfg = body.Config
 	})
 	if err != nil {
 		fail(w, err)

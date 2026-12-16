@@ -63,8 +63,9 @@ func TestLinkedNewestListWins(t *testing.T) {
 	close(release)
 	<-done
 	<-done
-	if roots := l.roots(p); len(roots) != 2 || roots[1].Path != "3" || l.fullSignalSeq(common) != 1 {
-		t.Fatalf("obsolete list published: roots=%+v full=%d", roots, l.fullSignalSeq(common))
+	seq, registered := l.projectSignal(p.ID, common)
+	if roots := l.roots(p); len(roots) != 2 || roots[1].Path != "3" || !registered || seq != 1 {
+		t.Fatalf("obsolete list published: roots=%+v full=%d", roots, seq)
 	}
 	if rev != l.Revision() || invalidations.Load() != 1 {
 		t.Fatalf("stale read invalidated newer view: revision %d -> %d, invalidations %d", rev, l.Revision(), invalidations.Load())
@@ -86,16 +87,23 @@ func TestLinkedCheckoutMetadataLifecycle(t *testing.T) {
 
 	// Finish the metadata after the first directory event has already
 	// refreshed an empty list, and the checkout after that second event.
-	before := l.fullSignalSeq(common)
+	seq := func() uint64 {
+		n, registered := l.projectSignal(p.ID, common)
+		if !registered {
+			t.Fatal("project did not register the common checkout")
+		}
+		return n
+	}
+	before := seq()
 	if err := os.MkdirAll(admin, 0700); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "empty registration seen", func() bool { return l.fullSignalSeq(common) > before })
-	before = l.fullSignalSeq(common)
+	eventually(t, "empty registration seen", func() bool { return seq() > before })
+	before = seq()
 	write(t, filepath.Join(admin, "gitdir"), dotGit+"\n")
 	write(t, filepath.Join(admin, "commondir"), "../..\n")
 	write(t, filepath.Join(admin, "HEAD"), "ref: refs/heads/peer\n")
-	eventually(t, "incomplete checkout seen", func() bool { return l.fullSignalSeq(common) > before })
+	eventually(t, "incomplete checkout seen", func() bool { return seq() > before })
 	if roots := l.roots(p); len(roots) != 1 {
 		t.Fatalf("incomplete checkout was visible: %+v", roots)
 	}

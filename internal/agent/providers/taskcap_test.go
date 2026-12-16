@@ -1046,7 +1046,7 @@ exec "`+realRunner+`" "$@"`)
 	}
 
 	// Simulate an existing sleeping waker holding .drain.lock.
-	lockFile, ok, err := tryDrainLock()
+	lockFile, ok, err := tryQueueFile(".drain.lock")
 	if err != nil || !ok {
 		t.Fatalf("tryDrainLock failed: ok=%v err=%v", ok, err)
 	}

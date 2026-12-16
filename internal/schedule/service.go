@@ -674,13 +674,16 @@ func statusReadFailure(run Run, failures int, readErr error) error {
 // unknown and the caller must keep the round and its concurrency slot until a
 // later retry. Shell adapters already translate a missing terminal into an
 // Alive:false state instead of an error.
-func (s *Service) observeRound(r Run) (liveness, finishedRound, error) {
+func (s *Service) observeRound(r Run, resuming bool) (liveness, finishedRound, error) {
 	result := finishedRound{runID: r.ID}
 	if r.TaskID != "" && s.opts.Agent != nil {
 		st, err := s.opts.Agent.Status(r.TaskID)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			result.status, result.failure = RunFailed, errors.New("重启后任务或终端记录已不存在")
+			result.status, result.failure = RunFailed, errors.New("任务记录已不存在")
+			if resuming {
+				result.failure = errors.New("重启后任务或终端记录已不存在")
+			}
 			return livenessGone, result, nil
 		case err != nil:
 			return livenessUnknown, result, err
@@ -732,7 +735,7 @@ func (s *Service) resumeRounds() {
 	// then settle results and missed slots together.
 	for i := range observed {
 		o := &observed[i]
-		o.live, o.result, _ = s.observeRound(o.run)
+		o.live, o.result, _ = s.observeRound(o.run, true)
 	}
 	s.mu.Lock()
 	if s.closed {
@@ -763,11 +766,7 @@ func (s *Service) resolveRoundLocked(run Run, live liveness, result finishedRoun
 		return
 	}
 	s.wg.Add(1)
-	if run.TaskID != "" {
-		go s.watchAgent(run.ID, run.TaskID)
-	} else {
-		go s.watchShell(run.ID, run.TerminalID)
-	}
+	go s.watchRound(run)
 }
 
 func waitPoll(ctx context.Context, timer *time.Timer, d time.Duration) bool {
@@ -805,7 +804,7 @@ func (s *Service) reconcileUnknown(run Run) {
 	timer := newStoppedTimer()
 	defer timer.Stop()
 	for failures := 0; waitPoll(s.ctx, timer, statusBackoff(s.opts.PollInterval, failures)); failures++ {
-		live, result, probeErr := s.observeRound(run)
+		live, result, probeErr := s.observeRound(run, true)
 		s.mu.Lock()
 		if s.closed || s.unknown[run.ItemID] != run.ID {
 			s.mu.Unlock()
@@ -869,7 +868,7 @@ func (s *Service) start(item Item, runID string) {
 			log.Printf("schedule: 记录任务 %s 失败", id)
 		}
 		s.wg.Add(1)
-		go s.watchAgent(runID, id)
+		go s.watchRound(Run{ID: runID, TaskID: id})
 	case ModeShell:
 		if s.opts.Shell == nil {
 			s.finish(runID, RunFailed, "", errors.New("终端执行器未接入"), s.opts.Now())
@@ -884,7 +883,7 @@ func (s *Service) start(item Item, runID string) {
 			log.Printf("schedule: 记录终端 %s 失败", id)
 		}
 		s.wg.Add(1)
-		go s.watchShell(runID, id)
+		go s.watchRound(Run{ID: runID, TerminalID: id})
 	default:
 		s.finish(runID, RunFailed, "", errors.New("未知执行方式："+string(item.Mode)), s.opts.Now())
 	}
@@ -904,36 +903,27 @@ func (s *Service) setRunTarget(runID, taskID, terminalID string) bool {
 	return false
 }
 
-func (s *Service) watchAgent(runID, taskID string) {
+// A cancellation leaves the round running in the ledger for resumeRounds.
+func (s *Service) watchRound(run Run) {
 	defer s.wg.Done()
 	timer := newStoppedTimer()
 	defer timer.Stop()
 	failures := 0
-	for {
-		if !waitPoll(s.ctx, timer, statusBackoff(s.opts.PollInterval, failures)) {
-			return // the ledger keeps "running"; resume reconciles next start
-		}
-		st, err := s.opts.Agent.Status(taskID)
-		if errors.Is(err, os.ErrNotExist) {
-			// The task record is gone for good: an authoritative ending.
-			s.finish(runID, RunFailed, "", errors.New("任务记录已不存在"), s.opts.Now())
-			return
-		}
-		if err != nil {
+	for waitPoll(s.ctx, timer, statusBackoff(s.opts.PollInterval, failures)) {
+		live, result, err := s.observeRound(run, false)
+		if live == livenessUnknown {
 			failures++
-			if failure := statusReadFailure(Run{ID: runID, TaskID: taskID}, failures, err); failure != nil {
-				s.finish(runID, RunUnknown, "", failure, s.opts.Now())
+			if failure := statusReadFailure(run, failures, err); failure != nil {
+				s.finish(run.ID, RunUnknown, "", failure, s.opts.Now())
 				return
 			}
 			continue
 		}
-		failures = 0
-		if !st.Ended {
-			continue
+		if live != livenessAlive {
+			s.finish(run.ID, result.status, result.summary, result.failure, s.opts.Now())
+			return
 		}
-		status, summary, failure := agentOutcome(st)
-		s.finish(runID, status, summary, failure, s.opts.Now())
-		return
+		failures = 0
 	}
 }
 
@@ -967,36 +957,6 @@ func (s *Service) cleanupShellTerminals(itemID, currentRunID string) {
 		if err := s.opts.Shell.Kill(id); err != nil {
 			log.Printf("schedule: 清理旧终端 %s 失败: %v", id, err)
 		}
-	}
-}
-
-func (s *Service) watchShell(runID, terminalID string) {
-	defer s.wg.Done()
-	timer := newStoppedTimer()
-	defer timer.Stop()
-	failures := 0
-	for {
-		if !waitPoll(s.ctx, timer, statusBackoff(s.opts.PollInterval, failures)) {
-			return
-		}
-		st, err := s.opts.Shell.Status(terminalID)
-		if err != nil {
-			// A missing terminal already arrives as Alive:false; an error here
-			// proves neither survival nor termination.
-			failures++
-			if failure := statusReadFailure(Run{ID: runID, TerminalID: terminalID}, failures, err); failure != nil {
-				s.finish(runID, RunUnknown, "", failure, s.opts.Now())
-				return
-			}
-			continue
-		}
-		failures = 0
-		if st.Alive {
-			continue
-		}
-		status, summary, failure := shellOutcome(st)
-		s.finish(runID, status, summary, failure, s.opts.Now())
-		return
 	}
 }
 
