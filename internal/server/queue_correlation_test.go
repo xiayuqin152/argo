@@ -677,3 +677,96 @@ func TestCodexSameTextNativeRetry(t *testing.T) {
 	checkSubmitEnded(t, m.Transcript, latest.doc.SubmittedInput, "", false, "expired native echo released the third submit")
 	checkSubmitEnded(t, m.Transcript, latest.doc.SubmittedInput, queuePromptRecords("same", "third", time.Time{})+queueTurnRecord("task_complete", "third"), true, "third submit stayed held")
 }
+
+func TestQueueClaudeSteerClaimsEachPromptOnce(t *testing.T) {
+	s, m, _ := managedInputFixture(t)
+	path := providers.ClaudeTranscriptPath(m.NativeHome, m.CWD, m.RootSessionID)
+	write(t, path, "{}\n")
+	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: m.RootSessionID, Transcript: path}); err != nil {
+		t.Fatal(err)
+	}
+	q := mustRunQueue(t, s.queue, m.ID)
+	for _, it := range []queueItem{{ID: "a", Text: "same"}, {ID: "b", Text: "same"}, {ID: "p", Images: []string{"i.png"}}, {ID: "d", Text: "different"}} {
+		q.recordSteer(it, "claude", path, 3)
+	}
+	if err := q.save(m.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.queue.release(m.ID, q)
+	check := func(line string, want ...string) {
+		t.Helper()
+		appendQueueTranscript(t, path, line+"\n")
+		reloadQueueHub(t, s)
+		s.queue.seeSteers(m.ID, nil)
+		var got []string
+		for _, m := range loadSavedQueue(t, m.ID).doc.Steers {
+			if m.Seen {
+				got = append(got, m.ID)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got=%v want=%v", got, want)
+		}
+	}
+	check(`{"type":"attachment","uuid":"wrapper","attachment":{"type":"queued_command","origin":{"kind":"human"},"commandMode":"prompt","prompt":"same","source_uuid":"a"}}`, "a")
+	check(userRecord("a", "same"), "a")
+	check(userRecord("d", "different"), "a", "d")
+	check(`{"type":"user","uuid":"p","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"AA=="}}]}}`, "a", "p", "d")
+	check(userRecord("b", "same"), "a", "b", "p", "d")
+}
+
+func TestQueueUnconfirmedEnterOwnsItsLateEcho(t *testing.T) {
+	s, m, _, writes := queueScopeFixture(t)
+	mux := http.NewServeMux()
+	s.registerQueue(mux)
+	send := queueWriteAgentInput
+	queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
+		if err := send(s, ctx, info, data, user, check); err != nil {
+			return err
+		}
+		if string(data) == "\r" {
+			return errAgentInputUnknown
+		}
+		return nil
+	}
+	opt := DeliverOptions{When: "now", User: true, Submit: true}
+	first, err := s.Deliver(m.ID, "same", opt)
+	if err != nil || first.Item == nil || first.Item.DeliveryUnknown == "" || len(writes) != 2 {
+		t.Fatalf("missing uncertain delivery: %+v writes=%d err=%v", first, len(writes), err)
+	}
+	queueWriteAgentInput = send
+	reloadQueueHub(t, s)
+	if w := boundaryRequest(mux, "DELETE", "/api/agents/"+m.ID+"/queue/"+first.Item.ID, nil, ""); w.Code != 200 {
+		t.Fatalf("dismiss uncertain receipt: %d %s", w.Code, w.Body)
+	}
+	reloadQueueHub(t, s)
+	if r, err := s.Deliver(m.ID, "same", opt); err != nil || !r.Delivered || len(writes) != 4 {
+		t.Fatalf("second message: %+v writes=%d err=%v", r, len(writes), err)
+	}
+	in := loadSavedQueue(t, m.ID).doc.SubmittedInput
+	turn := func(id string) string {
+		return queueTurnRecord("task_started", id) + queuePromptRecords("same", id, time.Time{}) + queueTurnRecord("task_complete", id)
+	}
+	checkSubmitEnded(t, m.Transcript, in, turn("first"), false, "uncertain delivery completed the second message")
+	checkSubmitEnded(t, m.Transcript, in, turn("second"), true, "lost second completion")
+}
+
+func TestQueueRestoresLegacySubmitAlongsideExpiredNativeInput(t *testing.T) {
+	_, m, _, _ := queueScopeFixture(t)
+	in := queueInputAt(m.LaunchID, m.Transcript, "last")
+	in.File = transcriptID{}
+	q := runQueue{doc: queueDoc{SubmittedInput: in}}
+	// A previously hidden native handoff leaves a different boundary
+	// in the session file when its HTTP receipt expires.
+	q.doc.inputs = []queueInput{*queueInputAt(m.LaunchID, m.Transcript, "other")}
+	for range 3 {
+		if err := q.save(m.ID); err != nil {
+			t.Fatal(err)
+		}
+		reloaded := loadSavedQueue(t, m.ID)
+		if got := reloaded.submissionInput("new", in).Previous; !slices.Equal(got, []int64{in.Offset}) {
+			t.Fatalf("expected one legacy submission, got %v", got)
+		}
+		q.doc = reloaded.doc
+	}
+}

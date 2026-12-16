@@ -439,13 +439,14 @@ func (q *runQueue) load(run string) error {
 	}
 	// Older queues saved only the last submission. A native handoff also
 	// has its own entry in the restored history. Count that Enter just once.
-	if last := q.doc.SubmittedInput; last != nil && last.File == (transcriptID{}) && len(q.doc.inputs) == 0 {
+	if last := q.doc.SubmittedInput; last != nil && last.File == (transcriptID{}) {
 		if slices.Equal(q.submissionInput("", last).Previous, last.Previous) {
 			in := *last
 			in.Previous = nil
 			// Old cursors kept only the caption, even for image pastes.
 			in.Image = true
-			q.doc.inputs = []queueInput{in}
+			// Expired native receipts may already have added boundaries.
+			q.doc.inputs = append(q.doc.inputs, in)
 		}
 	}
 	if q.laterErr == "" {

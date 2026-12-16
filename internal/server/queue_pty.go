@@ -1209,14 +1209,15 @@ func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queu
 			at = time.Now()
 			return nil
 		})
-		if err != nil {
-			return err
+		if err == nil {
+			q.submitted(at, q.submissionInput(it.ID, input))
 		}
-		q.submitted(at, q.submissionInput(it.ID, input))
-		if input != nil {
+		// A lost acknowledgement may still be followed by an echo.
+		// Reserve it even after the user dismisses the unknown receipt.
+		if input != nil && (err == nil || errors.Is(err, errAgentInputUnknown)) {
 			q.doc.inputs = append(q.doc.inputs, *input)
 		}
-		return nil
+		return err
 	}
 
 	before := q.doc
