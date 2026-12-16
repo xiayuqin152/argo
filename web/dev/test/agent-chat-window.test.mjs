@@ -676,3 +676,38 @@ test('continuous reading deduplicates replayed prompts while preserving their se
   assert.deepEqual(w.visible.map(it => it.id), ['p:1', 'p:2', 'q:1', 'r:1']);
   assert.equal(w.userPromptBases.get('p').count, 2);
 });
+
+test('conversation backfill keeps the newest reply and does not detach the live cursor even when the third page overflows', () => {
+  const w = new ChatWindow();
+  const rows = Array.from({ length: 1200 }, (_, i) => ({
+    id: 'b-' + i, offset: 8 * i,
+    type: i % 30 ? i % 2 ? 'thinking' : 'tool' : 'message',
+    role: i % 150 === 0 ? 'user' : 'assistant',
+  }));
+  const batch = end => page(rows.slice(end - 300, end), 8 * (end - 300), end * 8, end < 1200);
+  w.read(batch(1200), 'latest', true);
+  assert.ok(w.canFill);
+  w.read(batch(900), 'fill', true);
+  assert.ok(w.canFill);
+  w.read(batch(600), 'fill', true);
+  assert.equal(w.canFill, false);
+  assert.equal(w.later, false);
+  assert.equal(w.visible.at(-1), rows.at(-1));
+  assert.ok(w.visible.includes(rows[450]));
+  assert.equal(w.end, 9600);
+  assert.equal(w.start, w.visible[0].offset);
+  assert.equal(w.byId.size, w.visible.length);
+  assert.equal(w.items.length, w.visible.length);
+  const more = rows.filter(it => it.offset < w.start);
+  w.read(page(more, 0, w.start, true), 'before', true);
+  assert.equal(w.visible[0], rows[0]);
+  assert.equal(w.older, false);
+});
+
+test('do not backfill full text pages or huge raw records', () => {
+  const w = new ChatWindow();
+  w.read(page(blocks(300, 42), 42, 60), 'latest', true);
+  assert.equal(w.canFill, false);
+  w.read(page([{ id: 'image', type:'message', offset: 60 }], 60, 5 * 1024 * 1024), 'latest', true);
+  assert.equal(w.canFill, false);
+});

@@ -897,7 +897,7 @@ try {
     f.rows = Array.from({length:1200}, (_, i) => {
       const n = i % 300, id = 'scroll-' + i;
       const base = { id, offset:i*8, at:new Date(1763210000000+i*1500).toISOString() };
-      if (n % 43 === 0) return { ...base, type:'message', role:n%86 ? 'assistant' : 'user',
+      if (n % 13 === 0) return { ...base, type:'message', role:n%26 ? 'assistant' : 'user',
         text:'历史段落 ' + i + '，验证中英文和 emoji 🔎。' + '这段话应在加载前后保持原位。'.repeat(5) };
       return { ...base, type:'tool', name:'read_file', call:'r'+i, text:'{"path":"src/main.go"}', completed:true };
     });
@@ -951,9 +951,23 @@ try {
       name:'read_file', text:'{"path":"src/test.go"}', call:'read-' + n, completed:true }));
     f.before.length = 0; c.userScrollAwayUntil = 0; c.bottom(); await c.load('latest');
   })()`);
-  await until(`historyFixture.before.length === 1 && testPane.chat.items.size === 600 && !testPane.chat.loading`, '全是折叠工具时，首屏只自动补读一次');
+  await until(`historyFixture.before.length === 2 && testPane.chat.items.size === 900 && !testPane.chat.loading`, '全是折叠工具时，首屏补读到有界窗口上限');
   await ev(`testPane.chat.load('tail')`);
-  ok(await ev(`historyFixture.before.length === 1 && testPane.chat.stuck && testPane.chat.mode === 'latest' && testPane.chat.jump.hidden`), '短页轮询仍跟随最新，不继续翻历史');
+  ok(await ev(`historyFixture.before.length === 2 && testPane.chat.stuck && testPane.chat.mode === 'latest' && testPane.chat.jump.hidden`), '短页轮询仍跟随最新，不继续翻历史');
+  await ev(`(async () => {
+    const f = historyFixture, c = testPane.chat;
+    for (let i = 0; i < f.rows.length; i += 30) {
+      const row = f.rows[i], role = i % 150 ? 'assistant' : 'user';
+      f.rows[i] = { id:row.id, offset:row.offset, type:'message', role,
+        text:'历史正文 ' + i + '，' + '这是一个比较长的段落。'.repeat(70) };
+    }
+    f.before.length = 0; c.bottom(); await c.load('latest');
+  })()`);
+  ok(await ev(`historyFixture.before.join(',') === '7200,4800' && testPane.chat.stuck && testPane.chat.mode === 'latest'
+    && testPane.chat.items.has('scroll-1199') && testPane.chat.items.has('scroll-450')
+    && testPane.chat.scroller.scrollHeight > 3 * testPane.chat.scroller.clientHeight
+    && testPane.chat.items.size <= 900 && testPane.chat.windowPage.byId.size === testPane.chat.items.size`),
+    '300 条里只有两条提问时，即使内容已经铺满多屏也自动补历史，并保留最新消息与可见游标');
   await ev(`(() => {
     const c = testPane.chat; c.api = historyFixture.api; __loom.app.settings.chatContinuous = historyFixture.setting;
     delete window.historyFixture;

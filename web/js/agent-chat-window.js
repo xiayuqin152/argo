@@ -7,13 +7,13 @@ function userPromptBaseId(it) {
 }
 
 // Scroll by half a window so the reader's current text stays mounted.
-// A collapsed call or result costs a third of a full message. Even a run made
+// A folded step costs a third of a full message. Even a run made
 // entirely of tools retains at most three ordinary pages of visible blocks.
 const budget = CHAT_WINDOW * 3;
 function walk(rows, edge, direction, remaining) {
   while (direction < 0 ? edge > 0 : edge < rows.length) {
     const type = rows[direction < 0 ? edge - 1 : edge].type;
-    remaining -= type === 'tool' || type === 'result' ? 1 : 3;
+    remaining -= type === 'tool' || type === 'result' || type === 'thinking' ? 1 : 3;
     if (remaining < 0) break;
     edge += direction;
   }
@@ -38,6 +38,12 @@ export class ChatWindow {
   get visible() { return this.items.slice(this.from, this.to); }
   get older() { return this.from > 0 || this.start > 0; }
   get later() { return this.to < this.items.length || this.newer; }
+  // Don't fetch another record page if it would evict what we just showed.
+  // Large image and tool payloads are still available by scrolling.
+  get canFill() {
+    return this.start > 0 && !this.from && !this.later && this.end - this.start < 4 * 1024 * 1024
+      && walk(this.items, this.to, -1, budget - CHAT_WINDOW / 3) === 0;
+  }
   seek(id, offset) {
     const at = this.items.findIndex(it => it.id === id && it.offset === offset);
     if (at < 0) return false;
@@ -115,7 +121,8 @@ export class ChatWindow {
   }
   read(page, dir, continuous = false) {
     const tail = dir === 'tail';
-    const prepend = continuous && dir === 'before';
+    const fill = dir === 'fill';
+    const prepend = fill || (continuous && dir === 'before');
     const append = continuous && dir === 'after';
     const previous = prepend && { items: this.items, offsets: this.slotOffsets, end: this.end, newer: this.newer };
     if (!tail && !append) {
@@ -137,13 +144,12 @@ export class ChatWindow {
       this.end = previous.end;
       this.newer = previous.newer;
     }
-    if (prepend || append) {
+    if ((prepend && !fill) || append) {
       this.slide(dir, edge);
     } else {
-      this.from = dir === 'after' ? 0 : tail && continuous
-        ? walk(this.items, this.items.length, -1, budget)
-        : Math.max(0, this.items.length - CHAT_WINDOW);
-      this.to = tail ? this.items.length : Math.min(this.items.length, this.from + CHAT_WINDOW);
+      this.to = dir === 'after' ? Math.min(this.items.length, CHAT_WINDOW) : this.items.length;
+      this.from = continuous && dir !== 'after'
+        ? walk(this.items, this.to, -1, budget) : Math.max(0, this.to - CHAT_WINDOW);
     }
     // Evict only complete records at the far edge. The next request in the
     // opposite direction resumes at the first byte of the discarded record.
@@ -154,7 +160,7 @@ export class ChatWindow {
         this.newer = true;
         this.discard(cut, this.items.length);
       }
-    } else if ((tail || append) && this.from > 0) {
+    } else if ((tail || append || fill) && this.from > 0) {
       const cut = this.slotOffsets.indexOf(this.slotOffsets[this.from]);
       if (cut > 0) {
         this.start = this.slotOffsets[cut];

@@ -1862,7 +1862,7 @@ export class AgentChat {
     if (!this.continuousHistory || !this.canPoll() || (up ? this.earlier : this.next).hidden) return;
     const s = this.scroller;
     const gap = up ? s.scrollTop : s.scrollHeight - s.clientHeight - s.scrollTop;
-    if (gap <= 96) this.readEdge(up ? 'before' : 'after');
+    if (gap <= Math.min(480, s.clientHeight / 2)) this.readEdge(up ? 'before' : 'after');
   }
   async readEdge(dir) {
     if (this.loading && this.loadingDir !== 'tail') return;
@@ -2065,7 +2065,7 @@ export class AgentChat {
         const located = new ChatWindow(); located.read(page, dir);
         if (!located.seek(location.id, location.offset)) throw Error('原消息位置已变化，请重新查找');
         this.windowPage = located; this.mode = located.later ? 'history' : 'latest';
-      } else changed = this.windowPage.read(page, dir, this.continuousHistory);
+      } else changed = this.windowPage.read(page, fill && dir === 'before' ? 'fill' : dir, this.continuousHistory);
       this.showWindow(dir, replace, changed, fill);
       if (location) {
         const node = [...this.list.querySelectorAll('.chat-message')].find(
@@ -2116,12 +2116,16 @@ export class AgentChat {
         else this.schedulePoll(nextPollMs);
       }
     }
-    // One lookback is enough to fill a short first screen of folded tools.
-    // A poll, manual page or a second short page must not walk the whole log.
-    if (dir === 'latest' && this.continuousHistory && !this.earlier.hidden && this.next.hidden
-        && this.stuck && !this.hasRecentUserScrollAwayIntent() && this.canRender()
-        && this.scroller.clientHeight > 0 && this.scroller.scrollHeight <= this.scroller.clientHeight) {
+    // Render the newest page immediately. A single tool-heavy turn can be
+    // taller than the viewport, so measure actual prompts as well as height.
+    if (dir !== 'latest' || fill) return;
+    for (let extra = 0; extra < 2 && this.continuousHistory && this.windowPage.canFill; extra++) {
+      if (!this.stuck || this.hasRecentUserScrollAwayIntent() || !this.canRender() || !this.scroller.clientHeight) break;
+      if (this.scroller.scrollHeight > this.scroller.clientHeight
+          && this.projection().groups.filter(group => group.kind === 'user').length >= 12) break;
+      const start = this.start;
       await this.load('before', null, true);
+      if (this.start >= start || this.seq !== seq + extra + 1) break;
     }
   }
   resetWindow() {
