@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -13,6 +14,100 @@ import (
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
 )
+
+func TestTerminalSubmitRefusesInterveningKey(t *testing.T) {
+	for _, mode := range []string{"plain", "cli-send", "manual", "managed", "no-hook"} {
+		paste := pasteStart + "original" + pasteEnd
+		if mode == "cli-send" {
+			paste = "original"
+		}
+		for _, edit := range []bool{false, true} {
+			name, status, want := "own-paste", http.StatusOK, paste+"\r"
+			if edit {
+				name, status, want = "edited", http.StatusConflict, paste
+			}
+			t.Run(mode+"/"+name, func(t *testing.T) {
+				s, m, term := managedInputFixture(t)
+				body := map[string]any{"data": paste, "submit": true, "guard": true}
+				before, after := idleScreen, ptyd.Screen{Lines: []string{"❯ original"}, CursorX: 10}
+				switch mode {
+				case "plain":
+					term.Agent = nil
+				case "cli-send":
+					term.Agent = nil
+					body["user"] = false // argo-cli terminal send --submit
+				case "manual":
+					term.Agent, term.PID = nil, os.Getpid()
+					body["target"] = stubManualModel(t)
+				case "managed":
+					s.signalWatch = map[string]*signalWatch{term.ID: {}}
+				case "no-hook":
+					m.Profile.Engine, m.Profile.Command = "other", "gemini"
+					if err := store.Promote(m); err != nil {
+						t.Fatal(err)
+					}
+					meta, err := json.Marshal(agentMeta{Run: m.ID, Launch: m.LaunchID, Engine: "other"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					term.Agent = meta
+					box := newGeminiScreens(t, "1-empty")
+					before, after = box.read(), box.read()
+					after.Lines[after.CursorY] = " > original"
+				}
+				// Read both frames from the fake daemon, including for the CLI fixtures.
+				old := resumeScreen
+				t.Cleanup(func() { resumeScreen = old })
+				resumeScreen = nil
+				var mu sync.Mutex
+				var got string
+				keys := ptyd.KeyboardState{ID: "terminal-generation"}
+				s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+					return &ptyd.Response{OK: true, Version: ptyd.Version, PID: 42, KeyboardGuard: true}
+				}, func(req ptyd.Request) ptyd.Response {
+					mu.Lock()
+					defer mu.Unlock()
+					switch req.Op {
+					case "get":
+						snapshot := term
+						snapshot.Keyboard = keys
+						return ptyd.Response{OK: true, Terminal: &snapshot}
+					case "screen":
+						sc := before
+						if got != "" {
+							sc = after // the paste is visible, the intervening key isn't yet
+						}
+						sc.Keyboard = keys
+						return ptyd.Response{OK: true, Screen: &sc}
+					case "input", "input-agent":
+						if req.Keyboard.ID != "" && req.Keyboard != keys {
+							return ptyd.Response{Error: ptyd.ErrKeyboardChanged.Error()}
+						}
+						if req.Op == "input" && !req.Delivery && (req.User == nil || *req.User) {
+							keys.Seq++ // only raw user frames count
+						}
+						got += string(req.Data)
+						if edit && string(req.Data) == paste {
+							keys.Seq++
+						}
+					default:
+						t.Errorf("unexpected PTY request %q", req.Op)
+					}
+					return ptyd.Response{OK: true}
+				})
+				mux := http.NewServeMux()
+				s.registerTerminalRoutes(mux)
+				w := boundaryRequest(mux, "POST", "/api/terminals/"+term.ID+"/input", body, "")
+				mu.Lock()
+				defer mu.Unlock()
+				if w.Code != status || got != want {
+					t.Fatalf("HTTP %d writes=%q, want %d writes=%q", w.Code, got, status, want)
+				}
+				assertNotSent(t, w, false)
+			})
+		}
+	}
+}
 
 func TestGuardedInputDialogDuringHello(t *testing.T) {
 	const paste = "\x1b[200~继续\x1b[201~"
