@@ -2,6 +2,8 @@ package review
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -73,7 +75,13 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 			dir := filepath.Dir(filepath.Clean(p))
 			top, seen := dirTop[dir]
 			if !seen {
-				top, _ = repoIn(ws, existingDir(dir))
+				top, err = repoInContext(ctx, ws, existingDir(dir))
+				// Edits may be outside Git or this workspace. A Git failure
+				// inside the workspace is not an empty candidate list.
+				var gitErr *gitx.Error
+				if errors.As(err, &gitErr) {
+					return nil, fmt.Errorf("%s：%w", repoName(ws, gitErr.Dir), err)
+				}
 				dirTop[dir] = top
 			}
 			if top != "" {
@@ -82,6 +90,9 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 		}
 	}
 	spans := runSpans(m, snap, true, time.Now())
+	if len(byRepo) == 0 && len(spans) == 0 {
+		return []AgentRepo{}, nil // no edits or busy time to match against any checkout
+	}
 	for _, top := range wsCheckouts(ws) {
 		if byRepo[top] != nil && byRepo[top].Commits {
 			continue
@@ -90,7 +101,7 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 			// Metadata discovery is only a prefilter. A matching commit still
 			// needs Git's authoritative worktree and workspace check (notably
 			// core.worktree); unrelated checkouts need no discovery subprocess.
-			if resolved, err := repoIn(ws, top); err == nil {
+			if resolved, err := repoInContext(ctx, ws, top); err == nil {
 				add(resolved).Commits = true
 			}
 		}
@@ -206,6 +217,19 @@ func repoName(ws workspace.Workspace, top string) string {
 	return filepath.Base(top)
 }
 
+// Count the same paths as Files, including renames and excluding reverted
+// edits, without reading untracked contents or computing line statistics.
+func agentFileCount(ctx context.Context, repo, run string) (int, error) {
+	var idx worktreeIndexCache
+	defer idx.close()
+	c, err := resolveCompare(ctx, repo, Spec{Kind: KindAgent, Run: run}, &idx)
+	if err != nil || len(c.Paths) == 0 {
+		return 0, err
+	}
+	files, err := c.changedFiles(ctx, c.Paths, "-M")
+	return len(files), err
+}
+
 // httpAgentRepos is GET /api/review/agent-repos?ws&run: the candidates of
 // 「审阅改动」 for an Agent, with the files of its comparison in each, most
 // first (FT174-01).
@@ -226,8 +250,10 @@ func (s *Service) httpAgentRepos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i := range list {
-		if c, err := Resolve(r.Context(), list[i].Repo, Spec{Kind: KindAgent, Run: run}); err == nil {
-			list[i].Files = len(c.Paths)
+		list[i].Files, err = agentFileCount(r.Context(), list[i].Repo, run)
+		if err != nil {
+			fail(w, fmt.Errorf("%s：%w", list[i].Name, err))
+			return
 		}
 	}
 	sort.SliceStable(list, func(i, j int) bool {

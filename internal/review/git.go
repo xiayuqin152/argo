@@ -43,14 +43,14 @@ func checkRef(ref string) error {
 	return nil
 }
 
-// emptyTree is git's empty tree, the base of a repository without commits.
-const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+// hash-object without -w uses the repository's object format (SHA-1 or SHA-256).
+func emptyTreeOID(ctx context.Context, repo string) (string, error) {
+	return gitLine(ctx, repo, "hash-object", "-t", "tree", "--stdin")
+}
 
-// isEmptyTree reports whether ref is the empty tree of repo's object format
-// (SHA-1 or SHA-256).
 func isEmptyTree(ctx context.Context, repo, ref string) bool {
-	out, err := gitx.Run(ctx, repo, []byte{}, "hash-object", "-t", "tree", "--stdin")
-	return err == nil && strings.TrimSpace(string(out)) == ref
+	oid, err := emptyTreeOID(ctx, repo)
+	return err == nil && oid == ref
 }
 
 // literalPaths makes every pathspec a literal path: Agent-changed file names
@@ -62,20 +62,32 @@ func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	return gitx.Run(ctx, dir, nil, append([]string{literalPaths}, args...)...)
 }
 
+// Both bounded readers can stop Git mid-command. Even with optional locks
+// off, an auto-refresh interrupted on the way out can leave index.lock.
+func readGitCmd(ctx context.Context, dir string, env, args []string) *exec.Cmd {
+	flags := gitx.WithoutHooks("--no-optional-locks", "-c", "diff.autoRefreshIndex=false")
+	cmd := exec.CommandContext(ctx, "git", append(flags, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"), env...)
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
 // gitLimited runs a read-only git command and reads at most maxBytes+1 bytes of
 // stdout, cancelling git immediately if the output exceeds maxBytes so huge
 // blobs never allocate hundreds of megabytes in memory before checking size.
 func gitLimited(ctx context.Context, dir string, maxBytes int64, args ...string) ([]byte, error) {
+	return gitLimitedEnv(ctx, dir, nil, maxBytes, append([]string{literalPaths}, args...)...)
+}
+
+// gitLimitedEnv accepts a private index and explicit pathspecs.
+func gitLimitedEnv(ctx context.Context, dir string, env []string, maxBytes int64, args ...string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	fullArgs := append([]string{literalPaths}, args...)
-	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
-	cmd.WaitDelay = time.Second
+	cmd := readGitCmd(cmdCtx, dir, env, args)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -92,24 +104,22 @@ func gitLimited(ctx context.Context, dir string, maxBytes int64, args ...string)
 		cancel()
 	}
 	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if exceeded {
 		return b, nil
+	}
+	if cmdCtx.Err() != nil {
+		return nil, cmdCtx.Err()
 	}
 	if readErr != nil {
 		return nil, readErr
 	}
 	if waitErr != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, &gitx.Error{Args: fullArgs, Err: waitErr, Stderr: strings.TrimSpace(stderr.String())}
+		return nil, &gitx.Error{Dir: dir, Args: args, Err: waitErr, Stderr: strings.TrimSpace(stderr.String())}
 	}
 	return b, nil
-}
-
-// gitEnv is git with env added (a private GIT_INDEX_FILE).
-func gitEnv(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
-	return gitx.RunEnv(ctx, dir, env, nil, append([]string{literalPaths}, args...)...)
 }
 
 // gitLine runs git and returns its trimmed output.
@@ -260,12 +270,9 @@ func streamGit(ctx context.Context, dir string, sep byte, fn func([]byte) bool, 
 }
 
 func streamGitEnv(ctx context.Context, dir string, env []string, sep byte, fn func([]byte) bool, args ...string) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", literalPaths}, args...)...)
-	cmd.Dir = dir
-	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"), env...)
-	cmd.WaitDelay = time.Second
+	cmd := readGitCmd(cmdCtx, dir, env, append([]string{literalPaths}, args...))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.StdoutPipe()
@@ -337,14 +344,17 @@ func streamGitEnv(ctx context.Context, dir string, env []string, sep byte, fn fu
 		_ = out.Close()
 		cancel()
 		_ = cmd.Wait()
-		return nil
+		return ctx.Err()
 	}
 	if err := cmd.Wait(); err != nil {
+		if cmdCtx.Err() != nil {
+			return cmdCtx.Err()
+		}
 		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 && stderr.Len() == 0 {
+		if len(args) > 0 && args[0] == "grep" && errors.As(err, &exit) && exit.ExitCode() == 1 && stderr.Len() == 0 {
 			return nil // git grep: no match
 		}
-		return &gitx.Error{Args: args, Err: err, Stderr: strings.TrimSpace(stderr.String())}
+		return &gitx.Error{Dir: dir, Args: args, Err: err, Stderr: strings.TrimSpace(stderr.String())}
 	}
 	return nil
 }

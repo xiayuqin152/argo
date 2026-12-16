@@ -94,7 +94,7 @@ func (h hunk) touches(l Lines) bool {
 	return h.start <= l.EndLine && h.start+h.count-1 >= l.StartLine
 }
 
-var hunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@`)
+var hunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 
 // changedHunks are the hunks of path between commit and the working tree,
 // read through env's private index. A binary change is one hunk over the

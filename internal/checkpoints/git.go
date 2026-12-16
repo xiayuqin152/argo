@@ -233,7 +233,7 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 		}
 	}
 
-	excludes, err := s.pickUntracked(ctx, top, &snap)
+	excludes, err := s.pickUntracked(ctx, top, nil, &snap)
 	if err != nil {
 		return snap, err
 	}
@@ -271,8 +271,9 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 // untracked files can be skipped for size; a tracked large file is always
 // part of the snapshot. WorktreeIndex uses the same choice, so a comparison
 // through it lines up with the snapshot.
-func (s *Service) pickUntracked(ctx context.Context, top string, snap *snapshot) ([]string, error) {
-	untracked, err := s.git(ctx, top, nil, nil, "ls-files", "-z", "--others", "--exclude-standard")
+func (s *Service) pickUntracked(ctx context.Context, top string, env []string, snap *snapshot) ([]string, error) {
+	args := gitx.WithoutHooks("ls-files", "-z", "--others", "--exclude-standard")
+	untracked, err := s.git(ctx, top, env, nil, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +308,7 @@ func (s *Service) pickUntracked(ctx context.Context, top string, snap *snapshot)
 	sort.Strings(snap.Oversize)
 	maxBytes, maxFiles := s.untrackedLimits()
 	if restBytes > maxBytes || len(rest) > maxFiles {
-		dirs, err := s.git(ctx, top, nil, nil, "ls-files", "-z", "--others", "--exclude-standard", "--directory")
+		dirs, err := s.git(ctx, top, env, nil, append(args, "--directory")...)
 		if err != nil {
 			return nil, err
 		}

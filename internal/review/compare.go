@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -16,6 +17,8 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
+	"loom/internal/gitx"
+	"loom/internal/paths"
 )
 
 // Kinds of comparison (docs/api.md v1.12「对比对象」).
@@ -96,8 +99,8 @@ type Compare struct {
 	// Agent comparison's, for File.AlsoBy.
 	run       string
 	changedAt map[string]time.Time
-	// sharedIdx, when set by httpFiles, reuses one prepared WorktreeIndex
-	// across resolve/changedFiles and Files within the same HTTP request.
+	// sharedIdx reuses one WorktreeIndex for attribution and the file list
+	// or candidate count within a request.
 	sharedIdx *worktreeIndexCache
 }
 
@@ -126,8 +129,13 @@ func resolveCompare(ctx context.Context, repo string, s Spec, sharedIdx *worktre
 			return sha, nil
 		}
 		sha, err := gitLine(ctx, repo, "rev-parse", "--verify", "--quiet", "HEAD")
-		if err != nil || sha == "" {
-			return emptyTree, nil // unborn branch
+		// An unborn HEAD still names a branch. A broken ref can also
+		// make rev-parse exit 1, but symbolic-ref fails in that case.
+		if gitx.ExitCode(err) == 1 && c.Branch != "" {
+			return emptyTreeOID(ctx, repo)
+		}
+		if err != nil {
+			return "", fmt.Errorf("无法读取 HEAD：%w", err)
 		}
 		if _, err := git(ctx, repo, "cat-file", "commit", sha); err != nil {
 			return "", err
@@ -485,18 +493,81 @@ func IsTest(p string) bool {
 	return false
 }
 
+// A literal pathspec also matches descendants. Limit the inputs before
+// Git pairs renames, so a file replaced by a directory cannot bring its
+// unrelated children into an Agent comparison or a single-file patch.
+func filePathspecs(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	parents := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		parents[p] = false
+	}
+	for _, p := range paths {
+		for i := range p {
+			if p[i] == '/' {
+				parents[p[:i]] = true
+			}
+		}
+	}
+	specs := make([]string, 0, 2*len(paths))
+	for _, p := range paths {
+		if !parents[p] {
+			specs = append(specs, ":(literal)"+p, ":(exclude,literal)"+p+"/")
+			continue
+		}
+		// Excluding p/ would hide a selected child too. An escaped glob
+		// matches the exact name, plus its own spelling as a literal. Pick
+		// a spelling we can safely exclude, even for names like [\a]bc.
+		escape := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[")
+		first, tail := "\\"+p[:1], escape.Replace(p[1:])
+		for chars := first; ; chars += first {
+			pattern := "[" + chars + "]" + tail
+			if _, used := parents[pattern]; !used {
+				specs = append(specs, ":(glob)"+pattern, ":(exclude,literal)"+pattern)
+				break
+			}
+		}
+	}
+	return specs
+}
+
+func (c Compare) diffRange() []string {
+	if c.Head != "" {
+		return []string{c.Base, c.Head}
+	}
+	return []string{c.Base}
+}
+
+func (c Compare) separateUntracked() bool { return c.Head == "" && !c.snapshotBase }
+
+// Keep Git from collapsing private intent-to-add entries into sparse trees.
+// The single-file preview has only the empty blob in its object directory.
+func diffArgs(revs []string, flags ...string) []string {
+	args := []string{"--no-literal-pathspecs", "-c", "index.sparse=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color"}
+	args = append(args, flags...)
+	args = append(args, revs...)
+	return append(args, "--")
+}
+
+func (c Compare) listDiff(ctx context.Context, paths []string, flags ...string) ([]byte, error) {
+	env, err := c.diffEnv(ctx)
+	if err != nil {
+		return nil, err
+	}
+	args := gitx.WithoutHooks("-c", "diff.autoRefreshIndex="+strconv.FormatBool(c.Head == ""), "-c", "core.splitIndex=false")
+	args = append(args, diffArgs(c.diffRange(), flags...)...)
+	return gitx.RunEnv(ctx, c.Repo, env, nil, append(args, filePathspecs(paths)...)...)
+}
+
 // Files lists the changed files of c (one raw+numstat diff run, plus the
 // untracked files concurrently when the working tree is compared).
 func Files(ctx context.Context, c Compare) ([]File, Totals, error) {
-	rng := []string{c.Base}
-	if c.Head != "" {
-		rng = append(rng, c.Head)
-	}
-	tail := append([]string{"--"}, c.Paths...)
 	if c.Kind == KindAgent && len(c.Paths) == 0 {
 		return []File{}, Totals{}, nil
 	}
-	env, done, err := c.diffEnv(ctx)
+	done, err := c.prepareIndex(ctx)
 	if err != nil {
 		return nil, Totals{}, err
 	}
@@ -507,17 +578,17 @@ func Files(ctx context.Context, c Compare) ([]File, Totals, error) {
 		untracked       []File
 		uErr            error
 	)
-	if c.Head == "" && !c.snapshotBase {
+	if c.separateUntracked() {
 		var uCtx context.Context
 		uCtx, cancelUntracked = context.WithCancel(ctx)
 		defer cancelUntracked()
 		uDone = make(chan struct{})
 		go func() {
 			defer close(uDone)
-			untracked, uErr = untrackedFiles(uCtx, c.Repo, c.Paths)
+			untracked, uErr = c.untrackedFiles(uCtx)
 		}()
 	}
-	raw, diffErr := gitEnv(ctx, c.Repo, env, append(append([]string{"diff", "-M", "--raw", "--numstat", "-z"}, rng...), tail...)...)
+	raw, diffErr := c.listDiff(ctx, c.Paths, "-M", "--raw", "--numstat", "-z")
 	if diffErr != nil {
 		if uDone != nil {
 			cancelUntracked()
@@ -672,53 +743,125 @@ func parseRawNumstat(b []byte) []File {
 // maxCountBytes bounds the untracked files whose lines are counted.
 const maxCountBytes = 1 << 20
 
-func untrackedFiles(ctx context.Context, repo string, only []string) ([]File, error) {
-	args := append([]string{"ls-files", "--others", "--exclude-standard", "-z", "--"}, only...)
-	out, err := git(ctx, repo, args...)
+func (c Compare) untrackedNames(ctx context.Context, only []string) ([]byte, error) {
+	args := gitx.WithoutHooks("--no-literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--")
+	return gitx.RunEnv(ctx, c.Repo, c.sharedIdx.env, nil, append(args, filePathspecs(only)...)...)
+}
+
+func (c Compare) untrackedFiles(ctx context.Context) ([]File, error) {
+	out, err := c.untrackedNames(ctx, c.Paths)
 	if err != nil {
 		return nil, err
 	}
 	if len(out) == 0 {
 		return []File{}, nil
 	}
-	s := string(out)
-	files := make([]File, 0, strings.Count(s, "\x00"))
+	// Match the empty index used by untrackedPatch. A staged attributes
+	// file missing on disk must not supply a different diff driver here.
+	dir, err := os.MkdirTemp("", "loom-review-attrs-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
+	raw, err := gitx.RunEnv(ctx, c.Repo, env, out, gitx.WithoutHooks("check-attr", "-z", "--stdin", "diff")...)
+	if err != nil {
+		return nil, err
+	}
+	// check-attr emits path NUL attribute NUL value NUL for each input.
+	attrs := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+	cfg, err := untrackedDiffConfig(ctx, c.Repo, attrs)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]File, 0, len(attrs)/3)
 	buf := make([]byte, 32<<10)
-	for rem := s; len(rem) > 0; {
-		var p string
-		if i := strings.IndexByte(rem, 0); i >= 0 {
-			p = rem[:i]
-			rem = rem[i+1:]
-		} else {
-			p = rem
-			rem = ""
-		}
-		if p == "" {
-			continue
+	for i := 0; i+2 < len(attrs); i += 3 {
+		p := attrs[i]
+		if strings.HasSuffix(p, "/") {
+			continue // embedded checkout, not a file in this repository
 		}
 		f := File{Path: p, Status: "?", Test: IsTest(p)}
-		f.Added, f.Binary = countLines(filepath.Join(repo, p), buf)
+		f.Added, f.Binary = cfg.countLines(filepath.Join(c.Repo, p), buf, attrs[i+2])
 		files = append(files, f)
 	}
 	return files, nil
 }
 
-// countLines counts the lines of a regular file (never following a
-// symlink); binary or large files count 0.
-func countLines(p string, buf []byte) (int, bool) {
-	info, err := os.Lstat(p)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxCountBytes {
-		return 0, false
+type diffConfig struct {
+	bigFileThreshold int64
+	binary           map[string]bool
+}
+
+// Let Git parse its size units and named drivers' boolean values, once per
+// list. The diff and -diff attributes directly force text and binary.
+func untrackedDiffConfig(ctx context.Context, repo string, attrs []string) (diffConfig, error) {
+	var cfg diffConfig
+	size, err := gitLine(ctx, repo, "config", "--type=int", "--default=512m", "--get", "core.bigFileThreshold")
+	if err != nil {
+		return cfg, err
 	}
-	f, err := os.Open(p)
+	if cfg.bigFileThreshold, err = strconv.ParseInt(size, 10, 64); err != nil {
+		return cfg, err
+	}
+	for i := 2; i < len(attrs); i += 3 {
+		switch attrs[i] {
+		case "set", "unset", "unspecified":
+			continue
+		}
+		out, err := git(ctx, repo, "config", "--type=bool", "-z", "--get-regexp", "^diff\\..*\\.binary$")
+		if err != nil && gitx.ExitCode(err) != 1 { // 1 means no matching settings
+			return cfg, err
+		}
+		cfg.binary = make(map[string]bool)
+		for entry := range strings.SplitSeq(string(out), "\x00") {
+			if key, val, ok := strings.Cut(entry, "\n"); ok {
+				driver := strings.TrimSuffix(strings.TrimPrefix(key, "diff."), ".binary")
+				cfg.binary[driver] = val == "true"
+			}
+		}
+		break
+	}
+	return cfg, nil
+}
+
+// The 1 MiB line-count cap still allows Git's 8000-byte binary probe.
+func (cfg diffConfig) countLines(p string, buf []byte, diff string) (int, bool) {
+	binary, forced := cfg.binary[diff]
+	switch diff {
+	case "set":
+		binary, forced = false, true
+	case "unset":
+		return 0, true
+	case "unspecified":
+		binary, forced = false, false
+	}
+	if binary {
+		return 0, true
+	}
+	f, err := paths.OpenRegular(p, os.O_RDONLY, 0)
 	if err != nil {
 		return 0, false
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, false
+	}
+	if !forced && info.Size() > cfg.bigFileThreshold {
+		return 0, true
+	}
 	if len(buf) == 0 {
 		buf = make([]byte, 32<<10)
 	}
 	const binaryProbeBytes = 8000
+	large := info.Size() > maxCountBytes
+	if large {
+		if forced {
+			return 0, false
+		}
+		buf = buf[:min(len(buf), binaryProbeBytes)]
+	}
 	nl := []byte{'\n'}
 	var (
 		total   int64
@@ -730,7 +873,7 @@ func countLines(p string, buf []byte) (int, bool) {
 		n, rerr := f.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
-			if checked < binaryProbeBytes {
+			if !forced && checked < binaryProbeBytes {
 				probe := min(n, binaryProbeBytes-checked)
 				if bytes.IndexByte(chunk[:probe], 0) >= 0 {
 					return 0, true
@@ -738,7 +881,7 @@ func countLines(p string, buf []byte) (int, bool) {
 				checked += probe
 			}
 			total += int64(n)
-			if total > maxCountBytes {
+			if total > maxCountBytes || large && total >= binaryProbeBytes {
 				return 0, false
 			}
 			lines += bytes.Count(chunk, nl)
@@ -763,7 +906,12 @@ func Unchanged(ctx context.Context, c Compare, changed []File) ([]string, error)
 	var out []byte
 	var err error
 	if c.Head == "" {
-		out, err = git(ctx, c.Repo, "ls-files", "-z")
+		done, prepareErr := c.prepareIndex(ctx)
+		if prepareErr != nil {
+			return nil, prepareErr
+		}
+		defer done()
+		out, err = gitx.RunEnv(ctx, c.Repo, c.sharedIdx.env, nil, gitx.WithoutHooks("ls-files", "-z")...)
 	} else {
 		out, err = git(ctx, c.Repo, "ls-tree", "-r", "--name-only", "-z", c.Head)
 	}

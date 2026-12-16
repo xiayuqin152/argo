@@ -18,6 +18,8 @@ import (
 	"loom/internal/workspace"
 )
 
+const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904" // SHA-1 fixtures
+
 // isolate points HOME and XDG_* at a temp dir.
 func isolate(t *testing.T) string {
 	t.Helper()
@@ -206,25 +208,26 @@ func TestParseNumstatNames(t *testing.T) {
 
 func TestCountLinesStreaming(t *testing.T) {
 	dir := t.TempDir()
+	cfg := diffConfig{bigFileThreshold: 512 << 20}
 	// Small buffer forces multiple Read() calls to exercise cross-read binary probe and last-byte tracking.
 	smallBuf := make([]byte, 128)
 
 	// Empty file.
 	pEmpty := filepath.Join(dir, "empty.txt")
 	write(t, pEmpty, "")
-	if n, bin := countLines(pEmpty, smallBuf); n != 0 || bin {
+	if n, bin := cfg.countLines(pEmpty, smallBuf, ""); n != 0 || bin {
 		t.Fatalf("empty = (%d, %v), want (0, false)", n, bin)
 	}
 
 	// Trailing newline vs no trailing newline across chunk boundary.
 	pTrail := filepath.Join(dir, "trail.txt")
 	write(t, pTrail, strings.Repeat("abcd\n", 100))
-	if n, bin := countLines(pTrail, smallBuf); n != 100 || bin {
+	if n, bin := cfg.countLines(pTrail, smallBuf, ""); n != 100 || bin {
 		t.Fatalf("trail = (%d, %v), want (100, false)", n, bin)
 	}
 	pNoTrail := filepath.Join(dir, "notrail.txt")
 	write(t, pNoTrail, strings.Repeat("abcd\n", 100)+"tail")
-	if n, bin := countLines(pNoTrail, smallBuf); n != 101 || bin {
+	if n, bin := cfg.countLines(pNoTrail, smallBuf, ""); n != 101 || bin {
 		t.Fatalf("notrail = (%d, %v), want (101, false)", n, bin)
 	}
 
@@ -235,7 +238,7 @@ func TestCountLinesStreaming(t *testing.T) {
 	if err := os.WriteFile(pBinEdge, bEdge, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if n, bin := countLines(pBinEdge, smallBuf); n != 0 || !bin {
+	if n, bin := cfg.countLines(pBinEdge, smallBuf, ""); n != 0 || !bin {
 		t.Fatalf("nul at 7999 = (%d, %v), want (0, true)", n, bin)
 	}
 
@@ -246,7 +249,7 @@ func TestCountLinesStreaming(t *testing.T) {
 	if err := os.WriteFile(pAfterProbe, bAfter, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if n, bin := countLines(pAfterProbe, smallBuf); n != 1 || bin {
+	if n, bin := cfg.countLines(pAfterProbe, smallBuf, ""); n != 1 || bin {
 		t.Fatalf("nul at 8000 = (%d, %v), want (1, false)", n, bin)
 	}
 
@@ -255,7 +258,7 @@ func TestCountLinesStreaming(t *testing.T) {
 	if err := os.WriteFile(pLarge, bytes.Repeat([]byte("a"), maxCountBytes+1), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if n, bin := countLines(pLarge, smallBuf); n != 0 || bin {
+	if n, bin := cfg.countLines(pLarge, smallBuf, ""); n != 0 || bin {
 		t.Fatalf("large = (%d, %v), want (0, false)", n, bin)
 	}
 
@@ -264,7 +267,7 @@ func TestCountLinesStreaming(t *testing.T) {
 	if err := os.Symlink(pTrail, pLink); err != nil {
 		t.Fatal(err)
 	}
-	if n, bin := countLines(pLink, smallBuf); n != 0 || bin {
+	if n, bin := cfg.countLines(pLink, smallBuf, ""); n != 0 || bin {
 		t.Fatalf("symlink = (%d, %v), want (0, false)", n, bin)
 	}
 }

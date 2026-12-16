@@ -147,6 +147,10 @@ func (s *Service) notify(ws, repo, id, change string) {
 // repoIn resolves p (any path in a repository) to the repository's top
 // level, which must itself lie inside one of the workspace's roots.
 func repoIn(ws workspace.Workspace, p string) (string, error) {
+	return repoInContext(context.Background(), ws, p)
+}
+
+func repoInContext(ctx context.Context, ws workspace.Workspace, p string) (string, error) {
 	if p == "" {
 		return "", invalid("缺少 repo")
 	}
@@ -158,9 +162,12 @@ func repoIn(ws workspace.Workspace, p string) (string, error) {
 	if info, err := os.Stat(dir); err == nil && !info.IsDir() {
 		dir = filepath.Dir(dir)
 	}
-	top := gitx.Toplevel(dir)
-	if top == "" {
+	top, err := gitx.TopLevel(ctx, dir)
+	if errors.Is(err, gitx.ErrNotWorkTree) {
 		return "", invalid("%s 不在 git 仓库里", p)
+	}
+	if err != nil {
+		return "", err
 	}
 	if filepath.Clean(top) == r.Real {
 		return r.Real, nil

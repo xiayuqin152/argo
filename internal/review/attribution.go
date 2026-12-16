@@ -307,38 +307,27 @@ func overlaps(a, b string) bool {
 // changedFiles lists the files that differ between c's base and the working
 // tree, untracked ones included (repo-relative). A snapshot base is read
 // through the private index that holds the untracked files too.
-func changedFiles(ctx context.Context, c *Compare) ([]string, error) {
-	repo := c.Repo
-	if c.snapshotBase {
-		env, done, err := c.diffEnv(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer done()
-		diff, err := gitEnv(ctx, repo, env, "diff", "--no-renames", "--name-only", "-z", c.Base, "--")
-		if err != nil {
-			return nil, err
-		}
-		var out []string
-		for _, p := range strings.Split(strings.TrimSuffix(string(diff), "\x00"), "\x00") {
-			if p != "" {
-				out = append(out, p)
-			}
-		}
-		return out, nil
-	}
-	diff, err := git(ctx, repo, "diff", "--no-renames", "--name-only", "-z", c.Base, "--")
+func (c Compare) changedFiles(ctx context.Context, only []string, renames string) ([]string, error) {
+	done, err := c.prepareIndex(ctx)
 	if err != nil {
 		return nil, err
 	}
-	others, err := git(ctx, repo, "ls-files", "--others", "--exclude-standard", "-z")
+	defer done()
+	diff, err := c.listDiff(ctx, only, renames, "--name-only", "-z")
 	if err != nil {
 		return nil, err
+	}
+	var others []byte
+	if c.separateUntracked() {
+		others, err = c.untrackedNames(ctx, only)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var out []string
 	for _, b := range [][]byte{diff, others} {
-		for _, p := range strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00") {
-			if p != "" {
+		for p := range strings.SplitSeq(string(b), "\x00") {
+			if p != "" && !strings.HasSuffix(p, "/") {
 				out = append(out, p)
 			}
 		}
@@ -365,7 +354,7 @@ func (c *Compare) startHead(ctx context.Context) string {
 // commandChanges adds the Agent's command changes to c.Paths/c.Shell and
 // counts what it leaves out (rules at the top of this file).
 func commandChanges(ctx context.Context, c *Compare, m model.Manifest, rt model.Runtime, hasRT bool, snap model.Snapshot) error {
-	changed, err := changedFiles(ctx, c)
+	changed, err := c.changedFiles(ctx, nil, "--no-renames")
 	if err != nil {
 		return err
 	}
@@ -387,8 +376,8 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, rt model.
 		}
 		abs := filepath.Join(c.Repo, rel)
 		info, err := os.Lstat(abs)
-		if err != nil {
-			continue // deleted: no modification time
+		if err != nil || info.IsDir() {
+			continue // a replacement directory has no timestamp for the deleted file
 		}
 		t := info.ModTime()
 		if !coversMerged(mine, t) {
