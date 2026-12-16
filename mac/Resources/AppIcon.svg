@@ -1,1 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><rect width="256" height="256" rx="57" fill="#C4D9B3"/><g transform="translate(38 38) scale(.703125)"><path d="M128 24 228 82 128 140 28 82Z" fill="#1A2D36"/><path d="M28 108 108 154V232L28 186Z" fill="#1A2D36"/><path d="M148 154 228 108V186L148 232Z" fill="#1A2D36"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 320 320">
+  <defs>
+    <linearGradient id="plate" x2=".34" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".5" stop-color="#efeeee"/>
+      <stop offset="1" stop-color="#d3d3d3"/>
+    </linearGradient>
+    <linearGradient id="edge" x2=".34" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#aaa9a8"/>
+    </linearGradient>
+    <linearGradient id="ink" x2=".34" y2="1">
+      <stop stop-color="#383839"/>
+      <stop offset=".5" stop-color="#202021"/>
+      <stop offset="1" stop-color="#131314"/>
+    </linearGradient>
+    <linearGradient id="fold" x2=".34" y2="1">
+      <stop stop-color="#606061"/>
+      <stop offset="1" stop-color="#303031"/>
+    </linearGradient>
+    <filter id="shadow" x="-12%" y="-12%" width="124%" height="124%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-opacity=".22"/>
+      <feDropShadow dx="0" dy="1" stdDeviation="1" flood-opacity=".12"/>
+    </filter>
+  </defs>
+  <g transform="translate(32 32)">
+    <path fill="url(#plate)" stroke="url(#edge)" stroke-width="1.8" filter="url(#shadow)"
+      d="M128 1C183 1 210 1 228 13C235 17.5 239 21 243 28C255 46 255 73 255 128C255 183 255 210 243 228C239 235 235 239 228 243C210 255 183 255 128 255C73 255 46 255 28 243C21 239 17 235 13 228C1 210 1 183 1 128C1 73 1 46 13 28C17 21 21 17 28 13C46 1 73 1 128 1Z"/>
+    <path fill="url(#ink)" d="M33 199L107 61Q115 46 130 46H152L71 199Z"/>
+    <path fill="url(#ink)" d="M155 61L222 199H181L134 101Z"/>
+    <path fill="url(#fold)" d="M124 134L145 177H101Z"/>
+  </g>
+</svg>

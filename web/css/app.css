@@ -250,6 +250,10 @@ html.loom-mac:not(.loom-fullscreen) #app::before { content: ''; flex: none; heig
 .sb-search { margin: 5px 12px 10px; position: relative; flex: none; }
 /* The workspace switch remains visible in either perspective. */
 .sb-mast { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: none; height: 46px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--nav-seam); }
+/* WebKit resolves an external SVG's preferred scheme against the OS in
+   some versions. Match the in-app theme even when it differs from the OS. */
+.sb-brand img, .no-project .brand-mark { filter: brightness(0) invert(.97); }
+:root[data-theme='light'] :is(.sb-brand img, .no-project .brand-mark) { filter: brightness(0) invert(.12); }
 .sb-brand { display: flex; align-items: center; gap: 7px; font-size: var(--fs-brand); font-weight: 620; letter-spacing: -.025em; }
 .sb-modes { display: inline-flex; align-items: stretch; padding: 2px; background: color-mix(in srgb, var(--foreground) 6%, transparent); border-radius: 9px; }
 .sb-mode { min-height: 24px; border-radius: 7px; padding: 0 11px; color: var(--muted-foreground); font-size: var(--fs-md); font-weight: 500; white-space: nowrap; }
