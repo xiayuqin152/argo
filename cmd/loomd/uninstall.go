@@ -21,6 +21,7 @@ import (
 	"loom/internal/binname"
 	"loom/internal/gitx"
 	"loom/internal/herdrcore"
+	"loom/internal/install"
 	"loom/internal/paths"
 	"loom/internal/procid"
 	"loom/internal/ptyd"
@@ -42,32 +43,37 @@ const uninstallHelp = `Usage:
                        "yes"; --dry-run only lists. Deletes Argo's own
                        directories (~/.local/share/loom, ~/.local/state/loom,
                        ~/.config/loom, ~/.cache/loom, $XDG_RUNTIME_DIR/loom)
-                       and the ~/.local/bin/argo link; keeps ~/.local/bin/rg,
-                       repositories and the CLIs' own data. Git worktrees and
-                       repositories inside those directories (task worktrees
-                       by default) are kept; --delete-worktrees deletes them
-                       too after a second confirmation.
+                       and its install links. The Mac app's private runtime
+                       leaves the public CLI and its autostart in place.
+                       Keeps ~/.local/bin/rg and the CLIs' own data. Git
+                       worktrees and repositories inside Argo's directories
+                       are kept unless you pass --delete-worktrees and
+                       confirm a second time.
 `
 
 type uninstallPlan struct {
 	serve, supervisor, ptydPID int
+	ptydStart                  string
+	macRuntime                 bool     // the Mac app's private installation
 	terminalPIDs               []int    // leader PIDs of live terminals in ptyd
 	terminals                  []string // still running in ptyd
 	units                      []string // systemd unit files (argo.service, and loomd.service of 1.0.9)
 	cron                       bool     // crontab @reboot line present (either marker)
-	links                      []string // ~/.local/bin/argo and the 1.0.9 loomd, each when it points into the data dir
-	cliLink                    string   // owned argo-cli alias beside those links
+	links                      []string // owned argo, legacy loomd and argo-cli links
 	aliases                    []string // /tmp/loom-<uid>-* socket aliases into owned dirs
 	dirs                       []ownedDir
 	checkouts                  []checkout // git work inside dirs (BG97-01)
 	deleteCheckouts            bool
 	keep                       []string
+
+	entries map[string]fs.FileInfo // roots and links shown at confirmation
 }
 
 type ownedDir struct {
 	path, what string
 	size       int64  // what would be deleted: kept checkouts excluded
 	link       string // the target when the root itself is a symlink
+	real       string // resolved directory for matching running images
 }
 
 func uninstallCommand(args []string, stdin io.Reader, stdout io.Writer) error {
@@ -122,7 +128,7 @@ func uninstallCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 }
 
 func planUninstall() (*uninstallPlan, error) {
-	p := &uninstallPlan{}
+	p := &uninstallPlan{entries: make(map[string]fs.FileInfo)}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -134,6 +140,17 @@ func planUninstall() (*uninstallPlan, error) {
 	state, err := paths.StateDir()
 	if err != nil {
 		return nil, err
+	}
+	// The Mac app installs into its own store with a private link. A public
+	// install can also run serve --local, so the mode alone cannot select it.
+	const macRuntimeDir = "Library/Application Support/Argo/runtime"
+	macRoot := filepath.Join(home, macRuntimeDir)
+	realMacRoot := filepath.Join(paths.Canonical(home), macRuntimeDir)
+	// pinStateHome may already have resolved a symlink in HOME.
+	inMacRuntime := func(path string) bool { return within(path, macRoot) || within(path, realMacRoot) }
+	p.macRuntime = inMacRuntime(data)
+	if p.macRuntime != inMacRuntime(state) {
+		return nil, errors.New("Mac 本机运行时的数据目录和状态目录不属于同一套安装，拒绝卸载")
 	}
 	p.serve, _, _, err = readServeRecord()
 	if err != nil {
@@ -157,9 +174,14 @@ func planUninstall() (*uninstallPlan, error) {
 	candidates := []ownedDir{
 		{path: data, what: "Argo 各版本、内置 VS Code 与其数据"},
 		{path: state, what: "终端与 Agent 记录、日志、浏览器数据、更新包"},
-		{path: config, what: "配置、网关证书与已配对的 Mac"},
+		{path: config, what: "项目和工作区记录、配置及已有的网关证书与配对信息"},
 	}
-	if cache, err := os.UserCacheDir(); err == nil {
+	// os.UserCacheDir ignores the app's XDG_CACHE_HOME on Darwin.
+	cache := os.Getenv("XDG_CACHE_HOME")
+	if cache == "" {
+		cache, _ = os.UserCacheDir()
+	}
+	if filepath.IsAbs(cache) {
 		candidates = append(candidates, ownedDir{path: filepath.Join(cache, "loom"), what: "下载缓存、会话索引"})
 	}
 	if run := os.Getenv("XDG_RUNTIME_DIR"); run != "" && filepath.IsAbs(run) {
@@ -167,20 +189,36 @@ func planUninstall() (*uninstallPlan, error) {
 	}
 	for _, d := range candidates {
 		d.path = filepath.Clean(d.path)
+		if inMacRuntime(d.path) != p.macRuntime {
+			continue
+		}
 		// Every owned root is ".../loom"; anything else is a bug, never a
 		// directory to delete.
 		if filepath.Base(d.path) != "loom" || d.path == filepath.Clean(home) {
 			return nil, fmt.Errorf("内部错误：%s 不是 Argo 自己的目录", d.path)
 		}
 		info, err := os.Lstat(d.path)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
+		if err != nil {
+			return nil, err
+		}
+		// A redirected XDG parent could otherwise select the other
+		// installation's PID locks and files. Never resolve the leaf link.
+		parent := paths.Canonical(filepath.Dir(d.path))
+		if within(parent, realMacRoot) != p.macRuntime {
+			return nil, fmt.Errorf("%s 指向另一套 Argo 安装，拒绝卸载", filepath.Dir(d.path))
+		}
+		p.entries[d.path] = info
 		if info.Mode()&os.ModeSymlink != 0 {
-			// RemoveAll removes the link only; what it points at stays.
-			d.link, _ = os.Readlink(d.path)
+			d.link, err = os.Readlink(d.path)
+			if err != nil {
+				return nil, err
+			}
 		} else {
-			found := findCheckouts(d.path)
+			d.real = filepath.Join(parent, "loom")
+			found := findCheckouts(d.path, true)
 			p.checkouts = append(p.checkouts, found...)
 			d.size = treeSize(d.path, checkoutPaths(found))
 		}
@@ -188,8 +226,15 @@ func planUninstall() (*uninstallPlan, error) {
 	}
 
 	// The link is argo now; an Argo 1.0.9 installation left a loomd one.
+	binDir := filepath.Join(home, ".local", "bin")
+	if p.macRuntime {
+		binDir = filepath.Join(macRoot, "bin")
+	}
+	if within(paths.Canonical(binDir), realMacRoot) != p.macRuntime {
+		return nil, fmt.Errorf("%s 指向另一套 Argo 安装，拒绝卸载", binDir)
+	}
 	for _, name := range []string{binname.Name, binname.Legacy} {
-		link := filepath.Join(home, ".local", "bin", name)
+		link := filepath.Join(binDir, name)
 		if target, err := os.Readlink(link); err == nil {
 			if !filepath.IsAbs(target) {
 				target = filepath.Join(filepath.Dir(link), target)
@@ -203,18 +248,36 @@ func planUninstall() (*uninstallPlan, error) {
 			p.keep = append(p.keep, tilde(link, home)+"：不是 argo install 建的链接")
 		}
 	}
-	if len(p.links) > 0 {
-		alias := filepath.Join(home, ".local", "bin", "argo-cli")
-		if target, err := os.Readlink(alias); err == nil && (binname.Is(target) || slices.Contains(p.links, target)) {
-			p.cliLink = alias
-		}
+	alias := filepath.Join(binDir, "argo-cli")
+	if slices.ContainsFunc(p.links, func(link string) bool { return install.DirectAlias(alias, link) }) {
+		p.links = append(p.links, alias)
 	}
 	p.aliases = socketAliases(p.dirs)
+	for _, link := range slices.Concat(p.links, p.aliases) {
+		info, err := os.Lstat(link)
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return nil, fmt.Errorf("%s 已不再是符号链接，拒绝卸载", link)
+		}
+		p.entries[link] = info
+	}
 
-	if socket, err := ptyd.SocketPath(); err == nil {
+	// Preview must not create the state directory or a short socket alias.
+	// Only contact the daemon through an alias of this installation's state.
+	raw := filepath.Join(state, ptyd.SocketName)
+	if info, err := os.Lstat(raw); err == nil {
+		socket, err := paths.ResolveSocketPath(raw)
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSocket == 0 || !paths.SameDir(filepath.Dir(socket), state) {
+			return nil, fmt.Errorf("无法确认 %s 属于当前安装，拒绝卸载", socket)
+		}
 		c := &ptyd.Client{Socket: socket}
 		if list, pid, err := c.ListWithPID(); err == nil {
-			p.ptydPID = pid
+			p.ptydPID, p.ptydStart = pid, procid.Start(pid)
 			for _, t := range list {
 				if t.Alive && !t.External {
 					p.terminals = append(p.terminals, terminalLabel(t))
@@ -223,18 +286,24 @@ func planUninstall() (*uninstallPlan, error) {
 					}
 				}
 			}
+		} else if !errors.Is(err, ptyd.ErrUnavailable) {
+			return nil, err
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 
-	for _, name := range []string{unitName, legacyUnitName} {
-		if unit, err := unitFile(name); err == nil {
-			if _, err := os.Stat(unit); err == nil {
-				p.units = append(p.units, unit)
+	if !p.macRuntime {
+		for _, name := range []string{unitName, legacyUnitName} {
+			if unit, err := unitFile(name); err == nil {
+				if _, err := os.Stat(unit); err == nil {
+					p.units = append(p.units, unit)
+				}
 			}
 		}
-	}
-	if tab, err := readCrontabIfAny(); err == nil {
-		p.cron = hasMarker(tab)
+		if tab, err := readCrontabIfAny(); err == nil {
+			p.cron = hasMarker(tab)
+		}
 	}
 
 	if rg := filepath.Join(home, ".local", "bin", "rg"); fileExists(rg) {
@@ -287,9 +356,6 @@ func (p *uninstallPlan) print(w io.Writer) {
 	for _, link := range p.links {
 		fmt.Fprintf(w, "    %-28s 安装链接\n", tilde(link, home))
 	}
-	if p.cliLink != "" {
-		fmt.Fprintf(w, "    %-28s Argo CLI 链接\n", tilde(p.cliLink, home))
-	}
 	for _, a := range p.aliases {
 		fmt.Fprintf(w, "    %-28s socket 短路径链接\n", a)
 	}
@@ -328,14 +394,18 @@ func (p *uninstallPlan) print(w io.Writer) {
 	for _, k := range p.keep {
 		fmt.Fprintln(w, "    "+k)
 	}
-	fmt.Fprintln(w, "  Mac 上：配对凭据随 ~/.config/loom 一起删除，Mac 之后连不上这台远程；在 Argo 的「管理远程…」里删除它即可。")
+	if p.macRuntime {
+		fmt.Fprintln(w, "  仅卸载这台 Mac 的本机运行时，保留独立安装的命令行工具和远程主机上的服务。")
+	} else {
+		fmt.Fprintln(w, "  如果这台主机已与 Mac 配对，删除配对凭据后 Mac 将无法再连接。可在 Mac 的「管理远程…」里移除这台主机。")
+	}
 }
 
 func (p *uninstallPlan) run(w io.Writer) error {
 	// BG97-03: a program from Argo's directories that the stop below does
 	// not end would make the deletion refuse after loomd is already down.
-	if left := processesIn(p.dirs, p.stopping()); len(left) > 0 {
-		return fmt.Errorf("没有停止任何进程、没有删除任何文件：这些进程在运行 Argo 目录里的程序，先结束它们再重试：%s", strings.Join(left, "；"))
+	if err := p.checkRemoval(true); err != nil {
+		return err
 	}
 	// Stop first and keep every file when anything refuses: a half-removed
 	// install under a running serve is worse than no change.
@@ -345,26 +415,25 @@ func (p *uninstallPlan) run(w io.Writer) error {
 		}
 	}
 	if p.ptydPID > 0 {
-		if err := stopPTYD(p.ptydPID); err != nil {
+		if err := stopPTYDStarted(p.ptydPID, p.ptydStart); err != nil {
 			return fmt.Errorf("没有删除任何文件：%w", err)
 		}
 		fmt.Fprintf(w, "已停止 ptyd（pid %d）\n", p.ptydPID)
 	}
 	stopOwnedOrIdleDataDirHerdrCore(p.dirs)
-	if left := processesIn(p.dirs, nil); len(left) > 0 {
-		return fmt.Errorf("没有删除任何文件：这些进程仍在运行 Argo 目录里的程序，先结束它们再重试：%s", strings.Join(left, "；"))
+	if err := p.checkRemoval(false); err != nil {
+		return err
 	}
-	// Nothing Argo runs can touch the checkouts any more: look again. A
-	// default uninstall keeps whatever is there now; a deleting one must
-	// delete exactly what the user confirmed.
+	// Rescan for checkouts created since the prompt. Only deletion needs
+	// to compare their Git state with what the user confirmed.
 	var now []checkout
 	for _, d := range p.dirs {
 		if d.link == "" {
-			now = append(now, findCheckouts(d.path)...)
+			now = append(now, findCheckouts(d.path, p.deleteCheckouts)...)
 		}
 	}
 	if p.deleteCheckouts && !sameCheckouts(now, p.checkouts) {
-		return errors.New("工作树在确认后有变化（新出现的或改动有变化），没有删除任何文件；Argo 已停止，重新执行 argo uninstall 查看最新清单，或 argo serve --daemon 恢复")
+		return errors.New("工作树在确认后有变化（新出现的或改动有变化），没有删除任何文件；Argo 已停止，重新执行 argo uninstall 查看最新清单，或沿用原启动参数恢复服务")
 	}
 	keep := checkoutPaths(now)
 	if p.deleteCheckouts {
@@ -387,18 +456,15 @@ func (p *uninstallPlan) run(w io.Writer) error {
 			failed = append(failed, fmt.Sprintf("%s：%v", path, err))
 		}
 	}
-	for _, link := range p.links {
-		remove(link, false)
-	}
-	if p.cliLink != "" {
-		remove(p.cliLink, false)
-	}
-	for _, a := range p.aliases {
-		remove(a, false) // the symlink, never its target
+	for _, link := range slices.Concat(p.links, p.aliases) {
+		remove(link, false) // the symlink, never its target
 	}
 	for _, d := range p.dirs {
-		if d.link != "" || len(keep) == 0 {
-			remove(d.path, true) // RemoveAll on a symlinked root removes the link only
+		if slices.Contains(keep, d.path) {
+			continue
+		}
+		if d.link != "" || !slices.ContainsFunc(keep, func(k string) bool { return within(k, d.path) }) {
+			remove(d.path, d.link == "")
 			continue
 		}
 		failed = append(failed, removeExcept(d.path, keep)...)
@@ -432,22 +498,17 @@ func (p *uninstallPlan) callerInsideArgoTerminal(caller int) bool {
 	return false
 }
 
-// stopping is every process the stop ends: serve, the supervisor, ptyd, its
-// live terminals, and any owned/idle herdr-core running inside Argo's data dir.
-func (p *uninstallPlan) stopping() map[int]bool {
-	out := map[int]bool{}
-	roots := append([]int{p.serve, p.supervisor, p.ptydPID}, p.terminalPIDs...)
-	for _, root := range roots {
-		for _, pid := range procid.Tree(root) {
-			out[pid] = true
+// Match the actual image, including programs started via a link outside
+// the data directory. A symlinked root loses only its link, not its target.
+func imageIn(pid int, dirs []ownedDir) string {
+	if exe := procid.ImagePath(pid); exe != "" {
+		for _, d := range dirs {
+			if d.real != "" && within(exe, d.real) {
+				return exe
+			}
 		}
 	}
-	for _, pid := range ownedHerdrCorePIDsInDirs(p.dirs) {
-		for _, child := range procid.Tree(pid) {
-			out[child] = true
-		}
-	}
-	return out
+	return ""
 }
 
 func ownedHerdrCorePIDsInDirs(dirs []ownedDir) []int {
@@ -482,12 +543,8 @@ func ownedHerdrCorePIDsInDirs(dirs []ownedDir) []int {
 	// owned dirs (e.g. extracted seed) and will be idle once Argo terminals stop.
 	var matched []int
 	for _, pid := range candidatePIDs {
-		exe := procid.Executable(pid)
-		for _, d := range dirs {
-			if exe != "" && within(exe, d.path) {
-				matched = append(matched, pid)
-				break
-			}
+		if imageIn(pid, dirs) != "" {
+			matched = append(matched, pid)
 		}
 	}
 	return matched
@@ -513,12 +570,8 @@ func stopOwnedOrIdleDataDirHerdrCore(dirs []ownedDir) {
 	if err != nil || st == nil || st.Live > 0 {
 		return
 	}
-	exe := procid.Executable(int(st.PID))
-	for _, d := range dirs {
-		if exe != "" && within(exe, d.path) {
-			_, _ = cl.ServerStop(ctx)
-			return
-		}
+	if imageIn(int(st.PID), dirs) != "" {
+		_, _ = cl.ServerStop(ctx)
 	}
 }
 
@@ -526,12 +579,8 @@ func stopOwnedOrIdleDataDirHerdrCore(dirs []ownedDir) {
 // from an owned directory, "" when none does.
 func ancestorIn(dirs []ownedDir) string {
 	for pid, seen := os.Getppid(), 0; pid > 1 && seen < 64; seen++ {
-		if exe := procid.Executable(pid); exe != "" {
-			for _, d := range dirs {
-				if within(exe, d.path) {
-					return exe
-				}
-			}
+		if exe := imageIn(pid, dirs); exe != "" {
+			return exe
 		}
 		st, ok := procid.Stat(pid)
 		if !ok {
@@ -565,14 +614,7 @@ func removeExcept(root string, keep []string) []string {
 	return failed
 }
 
-// stopPTYD ends this user's verified `loomd ptyd`; its SIGTERM hangs up the
-// terminals and waits for them, so the wait covers their kill grace.
-func stopPTYD(pid int) error {
-	return stopPTYDStarted(pid, procid.Start(pid))
-}
-
-// stopPTYDStarted also requires the incarnation the restart caller confirmed.
-// Keep the same verified-stop/wait path as uninstall, without its deletion.
+// Uninstall and restart must stop the same ptyd incarnation the user confirmed.
 func stopPTYDStarted(pid int, start string) error {
 	if start == "" || !isLoomdSubcommand(pid, "ptyd") || procid.Start(pid) != start {
 		return fmt.Errorf("ptyd（pid %d）身份或启动代次无法验证，没有结束它", pid)
@@ -588,30 +630,53 @@ func stopPTYDStarted(pid int, start string) error {
 	return fmt.Errorf("ptyd（pid %d）30 秒内没有退出", pid)
 }
 
-// processesIn lists this user's processes (other than this one and those in
-// skip) whose executable lives in an owned directory: VS Code server, an
-// Agent wrapper, a loomd the stop above could not see.
-func processesIn(dirs []ownedDir, skip map[int]bool) []string {
-	entries, _ := os.ReadDir("/proc")
-	var out []string
-	for _, e := range entries {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid == os.Getpid() || skip[pid] {
-			continue
+// A changed XDG parent can redirect both stop and removal to another install.
+// Check the listed roots before each step, including symlink roots as links.
+func (p *uninstallPlan) checkRemoval(beforeStop bool) error {
+	for path, confirmed := range p.entries {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
 		}
-		exe := procid.Executable(pid)
-		if exe == "" {
-			continue
-		}
-		for _, d := range dirs {
-			if within(exe, d.path) {
-				out = append(out, fmt.Sprintf("pid %d %s", pid, exe))
-				break
-			}
+		if !os.SameFile(info, confirmed) {
+			return fmt.Errorf("%s 在确认后已变化，没有删除任何文件，请重新执行 argo uninstall", path)
 		}
 	}
-	sort.Strings(out)
-	return out
+	// One snapshot per check on both Darwin and Linux. Before stopping,
+	// exclude just the process trees that the stop will end.
+	var roots []int
+	if beforeStop {
+		roots = append([]int{p.serve, p.supervisor, p.ptydPID}, p.terminalPIDs...)
+		roots = append(roots, ownedHerdrCorePIDsInDirs(p.dirs)...)
+	}
+	tree := procid.TakeTreeSnapshot()
+	pids, ok := tree.PIDs()
+	if !ok {
+		return errors.New("无法读取进程列表，没有删除任何文件")
+	}
+	skip := map[int]bool{os.Getpid(): true}
+	for _, root := range roots {
+		for _, pid := range tree.Tree(root) {
+			skip[pid] = true
+		}
+	}
+	var left []string
+	for _, pid := range pids {
+		if skip[pid] {
+			continue
+		}
+		if exe := imageIn(pid, p.dirs); exe != "" {
+			left = append(left, fmt.Sprintf("pid %d %s", pid, exe))
+		}
+	}
+	if len(left) == 0 {
+		return nil
+	}
+	sort.Strings(left)
+	if beforeStop {
+		return fmt.Errorf("没有停止任何进程、没有删除任何文件：这些进程在运行 Argo 目录里的程序，先结束它们再重试：%s", strings.Join(left, "；"))
+	}
+	return fmt.Errorf("没有删除任何文件：这些进程仍在运行 Argo 目录里的程序，先结束它们再重试：%s", strings.Join(left, "；"))
 }
 
 // socketAliases are the /tmp/loom-<uid>-<hash> symlinks paths.EnsureSocketPath
@@ -759,7 +824,7 @@ func (c checkout) describe() string {
 
 // findCheckouts walks root without following symlinks and stops descending
 // at the first directory that holds a .git entry.
-func findCheckouts(root string) []checkout {
+func findCheckouts(root string, inspect bool) []checkout {
 	var out []checkout
 	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
@@ -769,7 +834,11 @@ func findCheckouts(root string) []checkout {
 		if err != nil {
 			return nil
 		}
-		out = append(out, readCheckout(path, info.Mode().IsRegular()))
+		c := checkout{path: path, linked: info.Mode().IsRegular()}
+		if inspect {
+			c = readCheckout(path, c.linked)
+		}
+		out = append(out, c)
 		return fs.SkipDir
 	})
 	return out

@@ -80,6 +80,13 @@ func checkouts(t *testing.T, home, data string) (repo, dirty, clean, alone strin
 func TestUninstallKeepsCheckoutsInTheDataDirectory(t *testing.T) {
 	home, data := privateHome(t)
 	repo, dirty, clean, alone := checkouts(t, home, data)
+	// The owned directory itself can be a checkout, for instance a
+	// version-controlled configuration directory.
+	config := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom")
+	writeFile(t, filepath.Join(config, "settings"), "mine", 0600)
+	git(t, config, "init", "-q")
+	cache := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "loom")
+	writeFile(t, filepath.Join(cache, "index"), "cached", 0600)
 
 	var out bytes.Buffer
 	if err := uninstallCommand([]string{"--dry-run"}, strings.NewReader(""), &out); err != nil {
@@ -107,7 +114,8 @@ func TestUninstallKeepsCheckoutsInTheDataDirectory(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(dirty, "a.go")); err != nil || string(b) != "package a // edited by an Agent\n" {
 		t.Fatalf("uncommitted change lost: %q %v", b, err)
 	}
-	for _, p := range []string{filepath.Join(dirty, "new.go"), filepath.Join(clean, "a.go"), filepath.Join(alone, "b")} {
+	for _, p := range []string{filepath.Join(dirty, "new.go"), filepath.Join(clean, "a.go"), filepath.Join(alone, "b"),
+		filepath.Join(config, ".git"), filepath.Join(config, "settings")} {
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("%s lost: %v", p, err)
 		}
@@ -115,10 +123,12 @@ func TestUninstallKeepsCheckoutsInTheDataDirectory(t *testing.T) {
 	if list := git(t, repo, "worktree", "list", "--porcelain"); strings.Contains(list, "prunable") || !strings.Contains(list, dirty) {
 		t.Fatalf("main repository lost its worktrees:\n%s", list)
 	}
-	if _, err := os.Stat(filepath.Join(data, "bin")); !os.IsNotExist(err) {
-		t.Fatalf("Argo's own data stayed: %v", err)
+	for _, path := range []string{filepath.Join(data, "bin"), cache} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("Argo's own data stayed at %s: %v", path, err)
+		}
 	}
-	if !strings.Contains(out.String(), "保留了 3 个工作树/仓库") {
+	if !strings.Contains(out.String(), "保留了 4 个工作树/仓库") {
 		t.Fatalf("output:\n%s", out.String())
 	}
 }
@@ -183,9 +193,12 @@ func TestUninstallRescansCheckoutsAfterTheConfirmation(t *testing.T) {
 			home, data := privateHome(t)
 			repo, _, _, _ := checkouts(t, home, data)
 			late := filepath.Join(data, "worktrees", "repo-1234abcd", "late")
+			trace := filepath.Join(t.TempDir(), "git.trace")
+			writeFile(t, trace, "", 0600)
 			in := &onRead{r: strings.NewReader(c.answer), fn: func() {
 				git(t, repo, "worktree", "add", "-q", "-b", "late", late)
 				writeFile(t, filepath.Join(late, "wip"), "wip", 0600)
+				t.Setenv("GIT_TRACE", trace)
 			}}
 			var out bytes.Buffer
 			err := uninstallCommand(c.args, in, &out)
@@ -194,6 +207,16 @@ func TestUninstallRescansCheckoutsAfterTheConfirmation(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(late, "wip")); err != nil {
 				t.Fatalf("late worktree lost: %v", err)
+			}
+			b, err := os.ReadFile(trace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(c.args) == 0 && len(b) > 0 {
+				t.Fatalf("default uninstall reran Git after confirmation:\n%s", b)
+			}
+			if len(c.args) != 0 && !bytes.Contains(b, []byte("git status ")) {
+				t.Fatalf("delete mode did not recheck worktree status:\n%s", b)
 			}
 		})
 	}

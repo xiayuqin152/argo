@@ -6,11 +6,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"loom/internal/install"
 	"loom/internal/testisolate"
 )
 
@@ -90,6 +92,7 @@ func TestUninstallListsFirstAsksAndDeletesOnlyArgoDirectories(t *testing.T) {
 	// Not Argo's: must survive.
 	kept := []string{
 		filepath.Join(home, ".local", "bin", "rg"),
+		filepath.Join(home, "Library", "Application Support", "Argo", "runtime", "state", "loom", "serve-local.json"),
 		filepath.Join(env["XDG_DATA_HOME"], "other", "keep"),
 		filepath.Join(env["XDG_CONFIG_HOME"], "other.conf"),
 		filepath.Join(home, ".claude", "settings.json"),
@@ -161,29 +164,16 @@ func TestUninstallListsFirstAsksAndDeletesOnlyArgoDirectories(t *testing.T) {
 	}
 }
 
-// A ~/.local/bin/loomd that points outside Argo's data directory (a source
-// build, someone else's binary) is listed as kept and survives.
+// A foreign argo and its CLI alias must survive even beside an owned loomd.
 func TestUninstallKeepsAForeignLoomdLink(t *testing.T) {
 	testisolate.RequirePrivate(t)
-	base := t.TempDir()
-	home := filepath.Join(base, "home")
-	for k, v := range map[string]string{"HOME": home, "XDG_DATA_HOME": filepath.Join(home, ".local", "share"),
-		"XDG_STATE_HOME": filepath.Join(home, ".local", "state"), "XDG_CONFIG_HOME": filepath.Join(home, ".config"),
-		"XDG_CACHE_HOME": filepath.Join(home, ".cache"), "XDG_RUNTIME_DIR": filepath.Join(base, "run")} {
-		t.Setenv(k, v)
-	}
-	for _, kv := range fakeAutostartTools(t, base, "") {
-		k, v, _ := strings.Cut(kv, "=")
-		t.Setenv(k, v)
-	}
-	foreign := filepath.Join(home, "src", "loom", "argo")
-	os.MkdirAll(filepath.Dir(foreign), 0700)
-	os.WriteFile(foreign, []byte("#!/bin/sh\n"), 0700)
-	link := filepath.Join(home, ".local", "bin", "argo")
-	os.MkdirAll(filepath.Dir(link), 0700)
-	if err := os.Symlink(foreign, link); err != nil {
-		t.Fatal(err)
-	}
+	m := newOldMachine(t, false)
+	foreign := filepath.Join(m.home, "src", "loom", "argo")
+	m.write(foreign, "#!/bin/sh\n", 0700)
+	link := m.layout.Link
+	alias := filepath.Join(filepath.Dir(link), "argo-cli")
+	m.symlink(foreign, link)
+	m.symlink("argo", alias)
 	var out bytes.Buffer
 	if err := uninstallCommand(nil, strings.NewReader("yes\n"), &out); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
@@ -193,6 +183,107 @@ func TestUninstallKeepsAForeignLoomdLink(t *testing.T) {
 	}
 	if target, err := os.Readlink(link); err != nil || target != foreign {
 		t.Fatalf("foreign link changed: %q %v", target, err)
+	}
+	if target, err := os.Readlink(alias); err != nil || target != "argo" {
+		t.Fatalf("foreign alias changed: %q %v", target, err)
+	}
+}
+
+func TestUninstallMacRuntimeKeepsIndependentServe(t *testing.T) {
+	testisolate.RequirePrivate(t)
+	m := newOldMachine(t, true)
+	m.oldAutostart(false)
+	m.symlink("loomd", m.layout.Link)
+	publicAlias := filepath.Join(filepath.Dir(m.layout.Link), "argo-cli")
+	m.symlink("argo", publicAlias)
+	pairing := filepath.Join(m.home, ".config", "loom", "gateway", "devices.json")
+	m.write(pairing, "{}", 0600)
+	tab := m.crontab()
+	bin := fakeLoomdBinary(t)
+	port := strconv.Itoa(fakeLocalPort)
+	other := fakeLocalStatus(startFakeLoomd(t, bin, "serve", "--port", port), nil, fakeLocalPort)
+	otherPID := writeFakeServeIdentity(t, other)
+
+	root := filepath.Join(m.home, "Library", "Application Support", "Argo", "runtime")
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	if _, err := planUninstall(); err == nil || !strings.Contains(err.Error(), "不属于同一套安装") {
+		t.Fatalf("private data with public state: %v", err)
+	}
+	state := filepath.Join(root, "state")
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(root, "run"))
+	m.symlink(filepath.Dir(m.state), state)
+	if _, err := planUninstall(); err == nil || !strings.Contains(err.Error(), "指向另一套 Argo 安装") {
+		t.Fatalf("redirected state: %v", err)
+	}
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := uninstallCommand([]string{"--dry-run"}, strings.NewReader(""), &out); err != nil {
+		t.Fatal(err)
+	}
+	if exists(state) || strings.Contains(out.String(), "关闭自启动") {
+		t.Fatalf("preview created state or targeted public autostart:\n%s", &out)
+	}
+	// A state link is also followed when reading the service PID. Removing
+	// just the link must never stop the installation on its other end.
+	stateLeaf := filepath.Join(state, "loom")
+	m.symlink(m.state, stateLeaf)
+	if _, err := planUninstall(); err == nil || !strings.Contains(err.Error(), stateLeaf) {
+		t.Fatalf("redirected state leaf: %v", err)
+	}
+	if err := os.Remove(stateLeaf); err != nil {
+		t.Fatal(err)
+	}
+	layout := install.Layout{Base: filepath.Join(root, "data", "loom", "bin"), Link: filepath.Join(root, "bin", "argo")}
+	if _, err := layout.Install(bin, "local"); err != nil {
+		t.Fatal(err)
+	}
+	local := fakeLocalStatus(startFakeLoomd(t, layout.Link, "serve", "--local", "--port", port), nil, fakeLocalPort)
+	writeFakeServeIdentity(t, local)
+	if err := writeLocalStatus(local); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(root, "cache", "loom", "loginpath.json")
+	writeFile(t, cache, "{}", 0600)
+	// Neither a redirected state home nor a redirected bin directory after
+	// the prompt should stop a process or remove a link.
+	for dir, public := range map[string]string{state: filepath.Dir(m.state), filepath.Dir(layout.Link): filepath.Dir(m.layout.Link)} {
+		out.Reset()
+		in := &onRead{r: strings.NewReader("yes\n"), fn: func() {
+			if err := os.Rename(dir, dir+".saved"); err != nil {
+				t.Fatal(err)
+			}
+			m.symlink(public, dir)
+		}}
+		if err := uninstallCommand(nil, in, &out); err == nil || !strings.Contains(err.Error(), "在确认后已变化") ||
+			processGone(other.PID, other.Start) || processGone(local.PID, local.Start) {
+			t.Fatalf("uninstall followed changed %s: %v\n%s", dir, err, &out)
+		}
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(dir+".saved", dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out.Reset()
+	if err := uninstallCommand(nil, strings.NewReader("yes\n"), &out); err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	if !processGone(local.PID, local.Start) || processGone(other.PID, other.Start) {
+		t.Fatalf("expected only the local serve to stop:\n%s", &out)
+	}
+	if _, err := os.Stat(publicAlias); err != nil || !exists(otherPID) || !exists(pairing) || m.crontab() != tab {
+		t.Errorf("changed the independent install:\n%s", &out)
+	}
+	for _, path := range []string{layout.Link, filepath.Join(root, "bin", "argo-cli"), layout.Base, filepath.Join(root, "state", "loom"), cache} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("local runtime path %s survived: %v", path, err)
+		}
 	}
 }
 
