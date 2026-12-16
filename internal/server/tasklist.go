@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,7 +25,7 @@ import (
 )
 
 // GET /api/tasks?ws=<id> lists workspace tasks, optionally restricted to a
-// Lead's team (run) and direct delegating execution (parentTaskId). It only
+// Lead's team (teamRun) and direct delegating execution (parentTaskId). It only
 // reads task records and never reconciles, drains or signals anything.
 
 // taskRow is one task of GET /api/tasks.
@@ -83,6 +84,9 @@ type taskIndex struct {
 	nextGen uint64
 	taskRecords
 	where map[string]fileStamp // non-symlink entries keyed by real path and validated by parent
+
+	historyOnce sync.Once
+	historyID   string // per-server cursor namespace
 }
 
 // Once published, a scan's maps are immutable. Overlapping requests can
@@ -354,10 +358,16 @@ type taskLocations struct {
 	lastMatch bool
 
 	wsID            string
+	siblings        map[string]bool
 	parent          *string         // nil: any parent, "": explicitly delegated by the Lead
 	teamRuns        map[string]bool // nil for a workspace-wide query
-	runInWS         map[string]bool
+	owners          map[string]taskRunOwner
 	scopeIncomplete bool
+}
+
+type taskRunOwner struct {
+	local bool
+	cwd   string
 }
 
 type taskLocationParent struct {
@@ -369,7 +379,7 @@ type taskLocationParent struct {
 func (x *taskIndex) locations(ws workspace.Workspace) taskLocations {
 	return taskLocations{
 		index: x, now: time.Now(), wsID: ws.ID, roots: resolveWorkspaceRoots(ws, nil),
-		runInWS: make(map[string]bool),
+		owners:  make(map[string]taskRunOwner),
 		parents: make(map[string]taskLocationParent),
 	}
 }
@@ -381,11 +391,6 @@ func (l *taskLocations) includes(t *providers.TaskMeta) bool {
 	if l.teamRuns != nil && !l.teamRuns[t.Run] {
 		return false
 	}
-	// The recorded source retains the history even if the run belonged
-	// to a checkout that has since disappeared.
-	if t.Worktree != nil && l.contains(t.Worktree.Repo) {
-		return true
-	}
 	inside, _ := matchTaskWorkspace(t, func(path string) (bool, error) {
 		return l.contains(path), nil
 	})
@@ -394,17 +399,23 @@ func (l *taskLocations) includes(t *providers.TaskMeta) bool {
 	}
 	// A shared working directory alone cannot override a recorded owner.
 	// Legacy runs with no manifest or workspace still use directory scope.
-	if ok, seen := l.runInWS[t.Run]; seen {
-		return ok
+	owner, seen := l.owners[t.Run]
+	if !seen {
+		m, err := store.ManifestReadOnly(t.Run)
+		switch {
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			l.scopeIncomplete = true
+		case m.WorkspaceID == "" || m.WorkspaceID == l.wsID:
+			owner.local = true
+		case !l.siblings[m.WorkspaceID]:
+			owner.cwd = m.CWD
+		}
+		l.owners[t.Run] = owner
 	}
-	m, err := store.ManifestReadOnly(t.Run)
-	ok := m.WorkspaceID == "" || m.WorkspaceID == l.wsID
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		l.scopeIncomplete = true
-		ok = false
-	}
-	l.runInWS[t.Run] = ok
-	return ok
+	// A run launched in a separate checkout leaves history at the source
+	// even after removal. Sharing the source alone does not grant ownership.
+	w := t.Worktree
+	return owner.local || w != nil && filepath.IsAbs(w.Path) && workspace.Within(owner.cwd, w.Path) && l.contains(w.Repo)
 }
 
 func (l *taskLocations) scoped() bool { return l.teamRuns != nil || l.parent != nil }
@@ -584,8 +595,14 @@ func (w taskWindow) latestVisibleRounds() map[string]*providers.TaskMeta {
 }
 
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
-	ctx, params := r.Context(), r.URL.Query()
+	ctx := r.Context()
 	if ctx.Err() != nil {
+		return
+	}
+	// URL.Query silently drops malformed values, widening a scoped request.
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(params["teamRun"]) > 1 || len(params["parentTaskId"]) > 1 {
+		fail(w, invalid("无效的任务查询参数"))
 		return
 	}
 	wsID := params.Get("ws")
@@ -593,7 +610,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("缺少 ws 参数"))
 		return
 	}
-	ws, err := s.WS.GetRootsReadOnly(wsID)
+	ws, siblings, err := s.WS.TaskRootsReadOnly(wsID)
 	if ctx.Err() != nil {
 		return
 	}
@@ -602,13 +619,15 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	locations := s.tasks.locations(ws)
+	locations.siblings = siblings
 	if params.Has("parentTaskId") {
 		parent := params.Get("parentTaskId")
 		locations.parent = &parent
 	}
-	if run := params.Get("run"); run != "" {
+	if params.Has("teamRun") {
+		run := params.Get("teamRun")
 		if _, err := store.Dir(run); err != nil {
-			fail(w, invalid("无效的 run"))
+			fail(w, invalid("无效的 teamRun"))
 			return
 		}
 		locations.teamRuns, locations.scopeIncomplete, err = providers.WorkspaceTeamRuns(ctx, run, ws.ID)
@@ -621,6 +640,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if params.Get("history") == "1" {
+		s.tasks.historyOnce.Do(func() { s.tasks.historyID = store.UUID() })
 		taskHistory(ctx, w, params, &locations)
 		return
 	}

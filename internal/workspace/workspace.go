@@ -972,14 +972,24 @@ func (s *Store) GetReadOnly(id string) (Workspace, error) {
 	return s.get(id, true)
 }
 
-// GetRootsReadOnly resolves saved and linked roots without consulting manual
-// worktree groups. Background task ownership depends only on the roots.
-func (s *Store) GetRootsReadOnly(id string) (Workspace, error) {
+// TaskRootsReadOnly resolves the roots and identifies other workspaces
+// sharing those roots from the same snapshot, without manual task groups.
+func (s *Store) TaskRootsReadOnly(id string) (Workspace, map[string]bool, error) {
 	f, err := s.readOnlyWorkspaceFile()
 	if err != nil {
-		return Workspace{}, err
+		return Workspace{}, nil, err
 	}
-	return f.get(id, true)
+	ws, err := f.get(id, true)
+	if err != nil {
+		return Workspace{}, nil, err
+	}
+	siblings := make(map[string]bool)
+	for _, other := range f.Workspaces {
+		if other.ProjectID == ws.ProjectID && other.ID != id {
+			siblings[other.ID] = true
+		}
+	}
+	return ws, siblings, nil
 }
 
 // ExistsReadOnly checks a diagnostic's scope without migrating or quarantining

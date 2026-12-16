@@ -99,6 +99,8 @@ func taskHistoryText(t *providers.TaskMeta) string {
 
 func taskHistory(ctx context.Context, w http.ResponseWriter, params url.Values, locations *taskLocations) {
 	const pageSize = 50
+	// The original history filter selects one exact run, including after exit.
+	run := params.Get("run")
 	family, q, state := params.Get("family"), strings.ToLower(strings.TrimSpace(params.Get("q"))), params.Get("state")
 	switch state {
 	case "", "active", "attention", "done", "closed":
@@ -119,7 +121,7 @@ func taskHistory(ctx context.Context, w http.ResponseWriter, params url.Values, 
 		}
 		t := &tasks[i]
 		id := providers.FamilyID(*t)
-		if family != "" && family != id || !locations.includes(t) {
+		if run != "" && t.Run != run || family != "" && family != id || !locations.includes(t) {
 			continue
 		}
 		ordered = append(ordered, t)
@@ -130,12 +132,21 @@ func taskHistory(ctx context.Context, w http.ResponseWriter, params url.Values, 
 	})
 	page := taskHistoryPage{Rows: []taskHistoryRow{}, Unreadable: unreadable, ScopeIncomplete: locations.scopeIncomplete}
 	seen := make(map[string]int)
-	query := url.Values{"ws": {locations.wsID}, "run": {params.Get("run")}, "family": {family}, "q": {q}, "state": {state}}
+	// Copied workspaces can share task IDs across servers.
+	query := url.Values{
+		"server": {locations.index.historyID}, "ws": {locations.wsID},
+		"run": {run}, "teamRun": {params.Get("teamRun")},
+		"family": {family}, "q": {q}, "state": {state},
+	}
 	if locations.parent != nil {
 		query.Set("parentTaskId", *locations.parent)
 	}
 	before := params.Get("before")
-	_, boundary, _ := strings.Cut(before, ".")
+	_, boundary, cursor := strings.Cut(before, ".")
+	// Older servers returned a bare execution ID for these queries.
+	if !cursor && !locations.scoped() {
+		boundary = before
+	}
 	past := before == ""
 	byFamily := family == "" && q == ""
 	remaining := make([]string, 0, len(ordered))
@@ -193,7 +204,7 @@ func taskHistory(ctx context.Context, w http.ResponseWriter, params url.Values, 
 	if ctx.Err() != nil {
 		return
 	}
-	if !past || before != "" && before != taskHistoryCursor(query.Encode(), boundary, remaining) {
+	if !past || cursor && before != taskHistoryCursor(query.Encode(), boundary, remaining) {
 		apierr.WriteBody(w, http.StatusBadRequest, apierr.Body{Code: "task_history_changed", Error: "任务列表已变化，请刷新"})
 		return
 	}

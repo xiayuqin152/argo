@@ -82,6 +82,7 @@ func TestTaskListRunScope(t *testing.T) {
 	resume := reviewResume(t, lead, "resume")
 	foreign, fork, home, engine := resume, lead, resume, resume
 	foreign.ID, foreign.WorkspaceID = "foreign", sibling.ID
+	foreign.CWD = filepath.Join(t.TempDir(), "gone")
 	fork.ID, fork.ForkSourceID = "fork", lead.RootSessionID
 	home.ID, home.NativeHome = "home", t.TempDir()
 	engine.ID, engine.Profile.Engine = "engine", "claude"
@@ -91,22 +92,38 @@ func TestTaskListRunScope(t *testing.T) {
 		}
 	}
 	for i, run := range []string{lead.ID, resume.ID, fork.ID, foreign.ID, home.ID, engine.ID, "legacy"} {
-		task.ID, task.Run, task.Team = run, run, "same-name"
-		task.Created = time.Now().Add(-time.Hour + time.Duration(i)*time.Minute)
-		putTaskMeta(t, task)
+		row := task
+		row.ID, row.Run, row.Team = run, run, "same-name"
+		row.Created = time.Now().Add(-time.Hour + time.Duration(i)*time.Minute)
+		if run == foreign.ID {
+			// Sharing a project does not make this sibling the owner.
+			row.Worktree = &providers.TaskWorktree{Repo: row.Workdir, Path: foreign.CWD, RemovedAt: &row.Created}
+			row.Workdir = row.Worktree.Path
+		}
+		putTaskMeta(t, row)
 	}
 	checkTaskLists(t, s, ws.ID, "conditional", "legacy", "engine", "home", "fork", "resume", lead.ID)
 	checkTaskLists(t, s, sibling.ID, "conditional", "legacy", "foreign")
-	checkTaskLists(t, s, ws.ID+"&run="+lead.ID, "resume", lead.ID)
-	checkTaskLists(t, s, ws.ID+"&run=resume", "resume", lead.ID)
-	checkTaskLists(t, s, ws.ID+"&run=foreign")
-	checkTaskLists(t, s, ws.ID+"&run=legacy", "legacy")
+	checkTaskLists(t, s, ws.ID+"&teamRun="+lead.ID, "resume", lead.ID)
+	checkTaskLists(t, s, ws.ID+"&teamRun=resume", "resume", lead.ID)
+	checkTaskLists(t, s, ws.ID+"&teamRun=foreign")
+	checkTaskLists(t, s, ws.ID+"&teamRun=legacy", "legacy")
+	// Legacy run only filters history and never includes other resumed runs.
+	legacy := ws.ID + "&run=" + lead.ID
+	if w := conditionalTasksRead(t, s, legacy, ""); w.Body.String() != conditionalTasksRead(t, s, ws.ID, "").Body.String() {
+		t.Error("run changed the ordinary task list")
+	}
+	w := conditionalTasksRead(t, s, legacy+"&history=1", "")
+	var exact taskHistoryPage
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &exact) != nil || exact.Total != 1 || len(exact.Rows) != 1 || exact.Rows[0].ID != lead.ID {
+		t.Errorf("exact run history: %d %s", w.Code, w.Body)
+	}
 	dir, err := store.Dir(resume.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(dir, "binding.json"), `{"session_id":"review-session"}`)
-	query := ws.ID + "&run=" + lead.ID
+	query := ws.ID + "&teamRun=" + lead.ID
 	checkTaskLists(t, s, query, "resume", lead.ID)
 	// Replacing a warm record with a link to exactly the cached bytes
 	// must not preserve its authority. A repair is visible immediately.
@@ -130,8 +147,10 @@ func TestTaskListRunScope(t *testing.T) {
 		checkTaskLists(t, s, query, "resume", lead.ID)
 	}
 	for _, suffix := range []string{"", "&history=1"} {
-		if w := conditionalTasksRead(t, s, ws.ID+"&run=bad+id"+suffix, ""); w.Code != 400 {
-			t.Errorf("invalid run%s: %d", suffix, w.Code)
+		for _, bad := range []string{"&teamRun=bad+id", "&teamRun=", "&teamRun=legacy&teamRun=foreign", "&parentTaskId=%zz", "&parentTaskId=&parentTaskId=other"} {
+			if w := conditionalTasksRead(t, s, ws.ID+bad+suffix, ""); w.Code != 400 {
+				t.Errorf("invalid query %s%s: %d", bad, suffix, w.Code)
+			}
 		}
 	}
 }
@@ -190,7 +209,11 @@ func TestTaskHistoryCursorScopeAndDistantChanges(t *testing.T) {
 	if len(first.Rows) != 50 || first.Next == "" {
 		t.Fatalf("first page: %d, next=%q", len(first.Rows), first.Next)
 	}
-	for _, extra := range []string{"&parentTaskId=", "&run=legacy", "&q=row", "&family=row-000"} {
+	other := &Server{WS: s.WS}
+	if w := conditionalTasksRead(t, other, query+"&before="+url.QueryEscape(first.Next), ""); w.Code != 400 || !strings.Contains(w.Body.String(), "task_history_changed") {
+		t.Errorf("another server accepted the same task IDs: HTTP %d", w.Code)
+	}
+	for _, extra := range []string{"&parentTaskId=", "&run=legacy", "&teamRun=legacy", "&q=row", "&family=row-000"} {
 		w := conditionalTasksRead(t, s, query+extra+"&before="+url.QueryEscape(first.Next), "")
 		if w.Code != 400 || !strings.Contains(w.Body.String(), "task_history_changed") {
 			t.Errorf("cursor used with %s: HTTP %d", extra, w.Code)
@@ -250,6 +273,9 @@ func TestWorkspaceTaskHistory(t *testing.T) {
 		t.Fatalf("first len=%d total=%d next=%q unreadable=%d", len(page.Rows), page.Total, page.Next, page.Unreadable)
 	}
 	last, before := page.Rows[49].ID, url.QueryEscape(page.Next)
+	if old := get("&run=parent&before=" + url.QueryEscape(last)); old.Total != 52 || len(old.Rows) != 2 || old.Rows[0].ID != "row-00" {
+		t.Errorf("legacy execution cursor: %+v", old)
+	}
 	page = get("&before=" + before)
 	if len(page.Rows) != 2 || page.Next != "" || page.Rows[0].ID != "row-00" || page.Rows[1].ID != "new" || page.Rows[1].Rounds != 2 {
 		t.Fatalf("last page: %+v", page)

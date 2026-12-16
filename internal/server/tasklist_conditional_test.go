@@ -252,7 +252,7 @@ func TestListTasksAutoSuccessorFallback(t *testing.T) {
 	check("multiple automatic successors")
 	write(t, filepath.Join(mustTasksDir(t), "broken", "meta.json"), "{broken")
 	check("read task broken")
-	w := conditionalTasksRead(t, s, ws.ID+"&run="+parent.Run, "")
+	w := conditionalTasksRead(t, s, ws.ID+"&teamRun="+parent.Run, "")
 	if w.Code != 200 || strings.Contains(w.Body.String(), "broken") || !strings.Contains(w.Body.String(), `"autoError":"自动续跑异常"`) {
 		t.Errorf("scoped successor diagnostic: %d %s", w.Code, w.Body)
 	}

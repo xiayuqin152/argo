@@ -186,6 +186,6 @@ func TestWorkspaceTaskHistoryWorktreeOwnership(t *testing.T) {
 		check(t, source, true)
 		check(t, location, false)
 		// A source can retain history without acquiring the checkout's team.
-		checkTaskLists(t, s, source.ID+"&run=lead")
+		checkTaskLists(t, s, source.ID+"&teamRun=lead")
 	})
 }
