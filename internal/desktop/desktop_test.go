@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -320,6 +321,75 @@ func TestDesktopHostSwitchAndRetiredRoutes(t *testing.T) {
 			}
 		}
 	}
+}
+
+type inProcessHost http.HandlerFunc
+
+func (h inProcessHost) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	h(w, r)
+	return w.Result(), nil
+}
+
+func TestRemoteFileCapabilitiesOnReregister(t *testing.T) {
+	const local, old, current = "127.0.0.1:3430", "127.0.0.1:3431", "127.0.0.1:3432"
+	d := New(Options{Token: mainToken})
+	defer d.Close()
+	owner := &session{origin: "http://" + local}
+	if err := d.apply(owner, message{Op: "register", HostID: localID, Kind: "local", Name: "local", Endpoint: local, Bearer: mainToken}); err != nil {
+		t.Fatal(err)
+	}
+	handler := d.Handler(auth.MemorySessions(mainToken), http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("remote file request reached the local handler")
+	}))
+	get := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "http://"+local+path, nil)
+		r.Header.Set("Authorization", "Bearer "+mainToken)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+
+	const source = `{"text":"package main"}`
+	remote := inProcessHost(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/api/files/text" || q.Get("ws") != "w1" || q.Get("path") != "/repo/main.go" {
+			t.Errorf("unexpected file request: %s", r.URL)
+		}
+		bearer := r.Header.Get("Authorization")
+		switch {
+		case r.URL.Host == old && bearer == "Bearer "+tokenA:
+			http.NotFound(w, r)
+		case r.URL.Host == current && bearer == "Bearer "+tokenB:
+			io.WriteString(w, source)
+		default:
+			t.Errorf("unexpected endpoint or credential for %s", r.URL.Host)
+		}
+	})
+
+	// Keep the host ID, workspace and file fixed across registrations.
+	check := func(endpoint, token string, caps []string, status int) {
+		t.Helper()
+		m := message{Op: "register", HostID: hostA, Kind: "remote", Name: "remote", Endpoint: endpoint, Bearer: token, Capabilities: caps}
+		if err := d.apply(owner, m); err != nil {
+			t.Fatal(err)
+		}
+		d.hosts[hostA].transport.RegisterProtocol("http", remote)
+		var hosts []Host
+		w := get(prefix)
+		if err := json.Unmarshal(w.Body.Bytes(), &hosts); err != nil || w.Code != 200 || len(hosts) != 2 ||
+			hosts[1].ID != hostA || hosts[1].State != "online" || hosts[1].Capabilities == nil || !slices.Equal(hosts[1].Capabilities, caps) {
+			t.Fatalf("directory after registering %s with %v: %d %s", endpoint, caps, w.Code, w.Body)
+		}
+		w = get(prefix + "/" + hostA + "/files/text?ws=w1&path=/repo/main.go")
+		if w.Code != status || (w.Code == 200 && w.Body.String() != source) {
+			t.Fatalf("file after registering %s with %v: %d %s", endpoint, caps, w.Code, w.Body)
+		}
+	}
+	check(old, tokenA, []string{"editor"}, 404)
+	check(current, tokenB, []string{"files.source"}, 200)
+	check(current, tokenB, nil, 200) // Same endpoint, capability omitted by the registrar.
+	check(old, tokenA, nil, 404)
 }
 
 func TestRemoteRoutingHeadersAndBusinessErrors(t *testing.T) {
