@@ -4,7 +4,7 @@ import { hasCap, CAP } from './caps.js';
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { containingRoot, contextRoots, contextOf } from './contexts.js';
-import { h, bus, basename, icon } from './util.js';
+import { h, bus, basename, fileRootLabels, icon } from './util.js';
 import { modal, toast, toastError } from './ui.js';
 import { identifierAt } from './code-source-model.js';
 import { openFileView } from './file-view.js';
@@ -30,6 +30,7 @@ function snippet(hit, symbol) {
 }
 
 function picker(action, file, onPick, symbol) {
+  const scopes = fileRootLabels(contextRoots(app.ws, file.ctx), app.ws.roots);
   const list = h('ul.qo-list', { id: 'symbols-list', role: 'listbox', 'aria-label': labels[action] });
   const status = h('div.qo-foot', { role: 'status' });
   const input = h('input', { type: 'text', role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'symbols-list',
@@ -56,7 +57,7 @@ function picker(action, file, onPick, symbol) {
     const hits = needle ? items.filter(m => [m.name, m.container, m.path, m.text].some(v => v?.toLowerCase().includes(needle))) : items;
     rows = hits.slice(0, 200);
     list.replaceChildren(...rows.map((m, i) => {
-      const scope = m.root && m.path.startsWith(m.root + '/') ? basename(m.root) + m.path.slice(m.root.length) : m.path;
+      const scope = m.root && m.path.startsWith(m.root + '/') ? (scopes.get(m.root) || basename(m.root)) + m.path.slice(m.root.length) : m.path;
       const detail = action === 'outline' ? m.container : scope;
       const kind = m.kind ? (kindName[m.kind] || m.kind) : '';
       return h('li.qo-row', { role: 'option', 'aria-selected': 'false', id: 'source-hit-' + i, title: m.path + ':' + m.line,
@@ -136,6 +137,7 @@ export async function navigateSource(action, pane, at) {
     openFileView({ ws: file.ws, ctx, hostID: file.hostID, path: match.path, line: match.line, column: match.column });
   };
   if (action === 'symbols') { picker(action, file, pick); return; }
+  if (!pane.edit) { pane.flash('只读预览可用仓库符号查找'); return; }
   const ctrl = request = new AbortController();
   const api = apiFor(file.hostID);
   const text = pane.edit.draft;

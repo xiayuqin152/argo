@@ -60,13 +60,14 @@ try {
   put('label.go', definition);
   put('中文 + 空格.ts', '\ufeffexport const name = "项目";\r\nconst icon = "✨";\r\n');
   put('offset.ts', '// 🦄 ' + 'ab'.repeat(90) + 'MarkerLabel → 完成\n');
-  put('large.go', 'package sample\n' + '// comment '.repeat(100) + '\n' + '// 字符串\n'.repeat(89000));
+  const largeText = 'package sample\n' + '// comment '.repeat(100) + '\n' + '// 字符串\n'.repeat(89000);
+  put('large.go', largeText);
   put('page.html', '<!doctype html><h1>Argo</h1>');
   git('add', '.');
   git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '-qm', 'Initial');
   host.token = token('a');
   await startHost(host, { local: true });
-  const { workspace, terminal } = await project(host, 'Sample', cwd, { terminal: true });
+  const { project: activeProject, workspace, terminal } = await project(host, 'Sample', cwd, { terminal: true });
   page = await openPage(await launchBrowser());
   page.on('Runtime.exceptionThrown', ({ exceptionDetails: d }) => errors.push(d.exception?.description || d.text));
   page.on('Network.requestWillBeSent', ({ request }) => {
@@ -88,8 +89,34 @@ try {
   ok(await ev(`!document.querySelector('#code, .editor-toggle, .code-frame')`), 'no IDE column or empty toggle');
   await ev(`__loom.term.focusTerminal(${term})`);
   // Plain Ctrl+P belongs to shell history on Linux. Open the picker with the app command there.
+  await ev(`(() => {
+    const send = window.fetch;
+    const log = window.quickReads = { send, status: [] };
+    window.fetch = async (url, init) => {
+      const response = await send(url, init);
+      const parsed = new URL(url, location.href);
+      if (parsed.pathname.endsWith('/api/files/search') && parsed.searchParams.get('mode') === 'quick') {
+        log.status.push(response.status);
+      }
+      return response;
+    };
+  })()`);
   await ev(`window.loom.command('quickOpen')`);
   await until(`document.querySelector('.qo-search input') === document.activeElement`, 'quick open in shell');
+  await query('main.go:4:10');
+  const selectedFile = `document.querySelector('.qo-row[aria-selected=true]')`;
+  await until(`${selectedFile}?.title.endsWith('/main.go') && quickReads.status.length === 1`, 'one listing after typing');
+  await ev(`quickReads.first = ${selectedFile}; document.querySelector('.qo-reload').click(); 0`);
+  await until(`quickReads.status.length === 2 && !document.querySelector('.qo-reload').disabled`, 'refresh completed');
+  ok(await ev(`quickReads.status.join() === '200,304' && quickReads.first === ${selectedFile}
+    && document.activeElement?.value === 'main.go:4:10'`), 'unchanged repository refresh keeps selection and skips download');
+  put('new-中文.go', 'package sample\n');
+  await ev(`document.querySelector('.qo-reload').click(); 0`);
+  await until(`quickReads.status.length === 3 && !document.querySelector('.qo-reload').disabled`, 'second refresh');
+  await query('new-中文.go');
+  await until(`${selectedFile}?.title.endsWith('/new-中文.go')`, 'new files appear after an explicit refresh');
+  ok(await ev(`quickReads.status.join() === '200,304,200'`), 'typing queries stays local after the listing changed');
+  await ev(`window.fetch = quickReads.send; delete window.quickReads; 0`);
   await query('main.go:4:10');
   await choose('main.go');
   await until(file('main.go', 4), 'Go source opened at line 4');
@@ -256,10 +283,48 @@ try {
   await until(`!document.querySelector('.file-group') && ${group}?.id === ${term}`, 'close after both saves');
   ok(fs.readFileSync(path.join(cwd, 'main.go'),'utf8') === '// first\n' + caller &&
     fs.readFileSync(path.join(cwd,'label.go'),'utf8') === '// other\n' + definition, 'both files saved exactly once');
-  await ev(`${row('large.go')}.click()`);
-  await until(`${pane}?.readonlyText && ${pane}.partial && ${pane}.text?.startsWith('package sample')`, 'large text is readable, with a bounded prefix');
-  ok(await ev(`!${pane}.edit && !${pane}.code && ${pane}.saveButton.hidden && ${pane}.statusEl.textContent.includes('开头部分')`),
+  await ev(`window.largeStart = performance.now(); ${row('large.go')}.click()`);
+  await until(`${pane}?.readonlyText && ${pane}.partial && ${code}?.view && ${pane}.text?.startsWith('package sample')`, 'large text is readable, with a bounded prefix');
+  ok(await ev(`!${pane}.edit && ${code}.view.state.readOnly && ${pane}.saveButton.hidden && ${pane}.readonlyEl.textContent === '只读 · 前 1 MiB' && !${pane}.statusEl.textContent`),
     'bounded reads cannot save a truncated file');
+  const large = await ev(`(async () => {
+    const pane = ${pane};
+    const body = pane.code.view.scrollDOM;
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    await frame(); await frame();
+    const result = { ready: Math.round(performance.now() - largeStart), nodes: pane.body.getElementsByTagName('*').length };
+    const dt = [];
+    for (let i = 0; i <= 30; i++) {
+      const before = performance.now();
+      body.scrollTop = (body.scrollHeight - body.clientHeight) * i / 30;
+      await frame();
+      dt.push(performance.now() - before);
+    }
+    await frame();
+    result.bottom = Math.round(body.scrollHeight - body.scrollTop - body.clientHeight);
+    result.p95 = Math.round(dt.sort((a,b) => a-b)[29]);
+    result.lines = pane.code.view.state.doc.lines;
+    return result;
+  })()`);
+  console.log('read-only scroll', JSON.stringify(large));
+  ok(large.lines > 60000 && large.nodes < 2000 && Math.abs(large.bottom) < 100, 'the full prefix is scrollable without mounting every line');
+  await ev(`${code}.jump(55000, 4); ${code}.focus()`);
+  await until(`${code}.location().line === 55000 && ${code}.view.hasFocus`, 'jump through a long read-only file');
+  await letter('f');
+  await until(`!!${code}.view.dom.querySelector('.cm-search input[name=search]')`, 'find in read-only file');
+  ok(await ev(`!${code}.view.dom.querySelector('input[name=replace]')`), 'truncated documents never offer replacement');
+  await esc();
+  await shot('06-read-only');
+  await letter('s');
+  ok(await ev(`!${pane}.edit && !${code}.source && !${pane}.statusEl.textContent && !${group}.dirty`)
+    && fs.readFileSync(path.join(cwd, 'large.go'), 'utf8') === largeText, 'a read-only prefix cannot be saved or attached as a complete source document');
+  fs.unlinkSync(path.join(cwd, 'large.go'));
+  ok(!await ev(`${pane}.load()`) && await ev(`${code}.view.dom.isConnected && ${code}.location().line === 55000
+    && ${pane}.statusEl.textContent.includes('读取失败')`), 'an unavailable revision keeps the visible read-only view and reports the failure');
+  put('large.go', 'package sample\nconst Shrunk = true\n');
+  await ev(`${pane}.load()`);
+  await until(`!!${pane}.edit && !${pane}.partial && ${code}?.view.state.doc.toString().includes('Shrunk')`, 'reread a replaced file at the same path');
+  ok(await ev(`!${code}.view.state.readOnly && !${pane}.readonlyText`), 'changing to a small revision restores editing');
   await ev(`${row('page.html')}.click()`);
   const frame = `${pane}?.body.querySelector('iframe.file-html')`;
   await until(`${frame}?.srcdoc.includes('<h1>Argo</h1>')`, 'HTML opens as a document');
@@ -321,6 +386,53 @@ try {
   await ev(`document.querySelector('.file-doc-name').click()`);
   await until(file('main.go', 1), 'open the first parked file');
   ok(restored().join() === 'offset.ts,main.go', 'selecting a parked file makes one additional read');
+  // Two checkouts of one task have the same final directory and filenames.
+  const another = path.join(host.work, 'services', 'server');
+  fs.mkdirSync(another, { recursive: true });
+  const siblingGit = (...args) => git('-C', another, ...args);
+  siblingGit('init', '-q', '-b', 'master');
+  fs.writeFileSync(path.join(another, 'main.go'), 'package server\nfunc Serve() {}\n');
+  siblingGit('add', '.');
+  siblingGit('-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '-qm', 'Initial');
+  await fixture.call(host, 'POST', `/api/projects/${activeProject.id}/roots`, { path: another });
+  const task = await fixture.call(host, 'POST', `/api/workspaces/${workspace.id}/tasks`,
+    { name: 'review-pair', repos: [cwd, another] });
+  const [a, b] = [cwd, another].map(repo => task.repos.find(item => item.repo === repo).path);
+  const ctx = 'task:review-pair';
+  const scope = `document.querySelector('.files-root')`;
+  const state = `__loom.app.ui.contexts['${ctx}']`;
+  const switchTo = path => ev(`__loom.switchContext(${JSON.stringify(path)})`);
+  await until(`__loom.app.ws.tasks?.some(t => t.name === 'review-pair' && t.roots.length === 2)`, 'two worktrees attached');
+  await switchTo(ctx);
+  await ev(`(async () => {
+    const { ctxUi } = await import('/js/state.js');
+    ctxUi('${ctx}').lastRoot = ${JSON.stringify(a)};
+    (await import('/js/file-explorer.js')).setRightPanel('files');
+  })()`);
+  await until(`${scope}?.options.length === 2 && ${scope}.value === ${JSON.stringify(a)}`, 'file tree follows the active task');
+  ok(await ev(`[...${scope}.options].map(o => o.text).sort().join() === 'sample,server'`), 'named repositories replace identical worktree names');
+  await ev(`(() => { const s = ${scope}; s.value = ${JSON.stringify(b)}; s.dispatchEvent(new Event('change')); })()`);
+  await until(`${row('main.go')}?.dataset.path === ${JSON.stringify(b + '/main.go')}`, 'tree only lists the chosen checkout');
+  await switchTo('root:' + cwd);
+  await until(`${scope}.value === ${JSON.stringify(cwd)}`, 'return to a single root');
+  await switchTo(ctx);
+  await until(`${scope}.value === ${JSON.stringify(b)} && ${state}.lastRoot === ${JSON.stringify(a)}`, 'returning restores the file scope and retains the terminal root');
+  await ev(`window.loom.command('quickOpen')`);
+  await until(`document.querySelector('.qo-search input') === document.activeElement`, 'multi-repository picker');
+  await query('main.go');
+  const mains = `[...document.querySelectorAll('.qo-row')].filter(el => el.title.endsWith('/main.go'))`;
+  await until(`${mains}.length === 2`, 'identical files are both available');
+  ok(await ev(`${mains}.map(el => el.getAttribute('aria-label')).sort().join() === 'sample/main.go,server/main.go'`), 'quick open distinguishes the repository before opening a file');
+  await ev(`${mains}.find(el => el.title === ${JSON.stringify(a + '/main.go')}).click()`);
+  await until(`${code}?.path.textContent === 'sample/main.go' && ${scope}.value === ${JSON.stringify(a)}`, 'tree and breadcrumb follow quick open to the other root');
+  await letter('t');
+  await until(`document.activeElement.matches('.source-picker input')`, 'multi-root symbols');
+  await query('Serve');
+  await until(`document.querySelectorAll('.source-picker .qo-row').length >= 2`, 'symbols in both worktrees');
+  ok(await ev(`['sample/main.go', 'server/main.go'].every(name => document.querySelector('.source-picker').innerText.includes(name))`),
+    'workspace symbol matches keep the same distinct paths');
+  await shot('07-repositories');
+  await esc();
   ok(!seen.some(path => path.includes('/vscode/')), 'no embedded IDE requests');
   ok(!errors.length, errors.join('\n') || 'no uncaught errors');
 } catch (error) {

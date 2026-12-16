@@ -237,8 +237,9 @@ class FilePane {
     if (this.edit?.saving) { this.ctl ||= new AbortController(); this.updateEditUI(); return false; }
     this.ctl?.abort(); const ctl = this.ctl = new AbortController(); this.probing = false;
     this.clearHTMLPreview();
-    if (this.html && !fromPreview) {
-      this.htmlText = undefined;
+    if (!fromPreview) {
+      if (this.html) this.htmlText = undefined;
+      // A large file can be replaced with an editable one at the same path.
       this.readonlyText = false;
     }
     const diskGeneration = this.diskGeneration || 0;
@@ -256,7 +257,7 @@ class FilePane {
           this.applySourceInput = applySourceInput;
           const hadEdit = !!this.edit;
           const result = hadEdit ? this.edit.receive(snapshot) : (this.edit = new TextEditModel(snapshot), 'reloaded');
-          this.text = this.edit.draft; this.partial = false; this.loadedLines = null;
+          this.text = this.edit.draft; this.partial = false; this.loadedLines = null; this.readOnlyCode = false;
           if (!hadEdit || result === 'reloaded' || !this.body.firstChild) {
             this.render(); this.scrollToLine(); if (keepScroll) this.body.scrollTop = top;
           } else {
@@ -321,6 +322,17 @@ class FilePane {
       }
       const all = (r.prefix ?? r.text).split(/\r?\n/, MAX_LINES + 2);
       if (all.at(-1) === '') all.pop();
+      // Beyond the DOM line cap, keep the whole bounded source range.
+      // Its read-only view mounts only the visible lines.
+      this.readOnlyCode = this.codeFile && !this.html && all.length > MAX_LINES;
+      if (this.readOnlyCode) {
+        this.text = r.text;
+        this.loadedLines = null;
+        this.partial = !r.complete;
+        this.render();
+        this.refreshStamp();
+        return true;
+      }
       const bounded = all.slice(0, MAX_LINES);
       this.text = bounded.join('\n');
       this.loadedLines = bounded.length ? { text: this.text, lines: bounded } : null;
@@ -333,7 +345,8 @@ class FilePane {
     } catch (e) {
       if (e.name === 'AbortError' || this.disposed || ctl !== this.ctl) return false;
       if (quiet) { this.statusEl.textContent = `文件已更新，但读取失败：${e.message}`; return false; }
-      if (!this.edit) { this.plainView = null; this.markdownView = null; this.loadedLines = null; this.body.replaceChildren(h('div.file-empty', e.message)); }
+      // Keep an already open document usable when a refresh fails.
+      if (!this.edit && !this.code) { this.plainView = null; this.markdownView = null; this.loadedLines = null; this.body.replaceChildren(h('div.file-empty', e.message)); }
       this.statusEl.textContent = `读取失败：${e.message}`;
       return false;
     }
@@ -409,7 +422,7 @@ class FilePane {
       else if (this.htmlPreview) this.statusEl.textContent = [this.note, '静态预览（不执行脚本）', ...this.htmlPreview.warnings].filter(Boolean).join(' · ');
       return;
     }
-    this.statusEl.textContent = [this.note, this.partial ? '显示文件开头部分' : '', this.matchStatus].filter(Boolean).join(' · ');
+    this.statusEl.textContent = [this.note, this.partial && !this.readOnlyCode ? '显示文件开头部分' : '', this.matchStatus].filter(Boolean).join(' · ');
   }
   flash(text) {
     this.note = text;
@@ -457,6 +470,15 @@ class FilePane {
     this.richEditor?.destroy(); this.richEditor = null; this.sourceInput = null;
     const viewState = this.code?.snapshot();
     if (this.code) { this.code.destroy(); this.code = null; }
+    if (this.readOnlyCode) {
+      this.readonlyEl.textContent = this.partial ? '只读 · 前 1 MiB' : '只读';
+      this.find.hidden = true;
+      this.plainView = null;
+      this.matchStatus = '';
+      this.updateStatus();
+      this.renderCode(viewState);
+      return;
+    }
     if (this.edit && !this.markdown) {
       this.text = this.edit.draft;
       this.updateEditUI();
@@ -470,6 +492,7 @@ class FilePane {
     }
     if (this.edit) { this.plainView = null; this.markdownView = null; this.loadedLines = null; this.renderEditor(); return; }
     this.sourceButton.textContent = this.source ? (this.html ? '预览 HTML' : '预览 Markdown') : '查看源文';
+    this.readonlyEl.textContent = '只读';
     this.find.hidden = this.html && !this.source;
     if (this.html && !this.source) {
       this.plainView = null; this.markdownView = null; this.matchStatus = '';
