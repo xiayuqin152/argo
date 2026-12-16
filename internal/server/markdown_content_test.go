@@ -18,19 +18,22 @@ import (
 )
 
 func TestMarkdownContentRevisionAndScope(t *testing.T) {
-	if isolate(t) {
-		return
-	}
-	e := newEnv(t)
-	root := sessionRoot(t, e, "markdown")
-	ws := e.workspace(root)
-	p := filepath.Join(root, "guide.md")
+	testContentRevisionAndScope(t, "/api/files/content", ".md")
+}
+
+func TestTextContentRevisionAndScope(t *testing.T) {
+	testContentRevisionAndScope(t, "/api/files/text", ".go")
+}
+
+func testContentRevisionAndScope(t *testing.T, endpoint, ext string) {
+	e, root, ws := newExplorerEnv(t)
+	p := filepath.Join(root, "guide"+ext)
 	original := "\ufeff# Title\r\n\r\n+ [X] Task\r\n\r\n~~~~js\r\nx\r\n~~~~\r\n"
 	write(t, p, original)
 	if err := os.Chmod(p, 0640); err != nil {
 		t.Fatal(err)
 	}
-	target := func(path string) string { return "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(path) }
+	target := func(path string) string { return endpoint + "?ws=" + ws + "&path=" + url.QueryEscape(path) }
 	match := func(revision string) reqOpt { return func(r *http.Request) { r.Header.Set("If-Match", revision) } }
 	var first markdownSnapshot
 	e.api("GET", target(p), nil, &first)
@@ -47,8 +50,14 @@ func TestMarkdownContentRevisionAndScope(t *testing.T) {
 	remote := original + "\r\nAgent changed\r\n"
 	write(t, p, remote)
 	w := e.do("PUT", target(p), map[string]string{"text": "local draft"}, bearer, match(first.Revision))
-	var conflict struct{ Current markdownSnapshot }
-	if w.Code != 409 || json.Unmarshal(w.Body.Bytes(), &conflict) != nil || conflict.Current.Text != remote {
+	var conflict struct {
+		Code     string
+		Current  markdownSnapshot
+		Recovery *string
+	}
+	if w.Code != 409 || json.Unmarshal(w.Body.Bytes(), &conflict) != nil || conflict.Code != "file_changed" ||
+		conflict.Current.Text != remote || conflict.Current.Revision != markdownRevision([]byte(remote)) ||
+		conflict.Recovery == nil || *conflict.Recovery != "" {
 		t.Fatalf("conflict: %d %s", w.Code, w.Body)
 	}
 	if b, err := os.ReadFile(p); err != nil || string(b) != remote {
@@ -76,14 +85,22 @@ func TestMarkdownContentRevisionAndScope(t *testing.T) {
 	if w.Code != 200 || !os.SameFile(before, after) {
 		t.Fatal("unchanged save replaced the file")
 	}
-	for _, entry := range []struct{ name, text string }{{"large.md", strings.Repeat("x", markdownMaxBytes+1)}, {"invalid.md", "a\xff"}, {"binary.md", "a\x00b"}, {"script.js", "x"}} {
-		path := filepath.Join(root, entry.name)
+	for _, entry := range []struct{ name, text string }{{"large", strings.Repeat("x", markdownMaxBytes+1)}, {"invalid", "a\xff"}, {"binary", "a\x00b"}} {
+		path := filepath.Join(root, entry.name+ext)
 		write(t, path, entry.text)
-		if w := e.do("GET", target(path), nil, bearer); w.Code != 400 {
-			t.Fatalf("invalid read %s: %d %s", entry.name, w.Code, w.Body)
+		for _, method := range []string{"GET", "PUT"} {
+			if w := e.do(method, target(path), map[string]string{"text": "draft"}, bearer, match(markdownRevision([]byte(entry.text)))); w.Code != 400 {
+				t.Fatalf("invalid %s %s: %d %s", method, entry.name, w.Code, w.Body)
+			}
 		}
 	}
-	for _, body := range []any{map[string]string{"text": strings.Repeat("x", markdownMaxBytes+1)}, map[string]string{"text": "\x00"}, map[string]string{"other": "x"}, map[string]any{"text": nil}} {
+	for _, body := range []any{
+		map[string]string{"text": strings.Repeat("x", markdownMaxBytes+1)},
+		map[string]string{"text": "\x00"},
+		json.RawMessage("{\"text\":\"\xff\"}"),
+		map[string]string{"other": "x"},
+		map[string]any{"text": nil},
+	} {
 		if w := e.do("PUT", target(p), body, bearer, match(saved.Revision)); w.Code != 400 {
 			t.Fatalf("invalid save: %d %s", w.Code, w.Body)
 		}
@@ -97,15 +114,15 @@ func TestMarkdownContentRevisionAndScope(t *testing.T) {
 	if err := os.Chmod(p, 0640); err != nil {
 		t.Fatal(err)
 	}
-	outside := filepath.Join(t.TempDir(), "outside.md")
+	outside := filepath.Join(t.TempDir(), "outside"+ext)
 	write(t, outside, "outside secret")
-	link := filepath.Join(root, "escape.md")
+	link := filepath.Join(root, "escape"+ext)
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{outside, link} {
 		for _, method := range []string{"GET", "PUT"} {
-			if w := e.do(method, target(path), map[string]string{"text": "evil"}, bearer, match(saved.Revision)); w.Code != 403 {
+			if w := e.do(method, target(path)+"&terminal=unrelated", map[string]string{"text": "evil"}, bearer, match(saved.Revision)); w.Code != 403 {
 				t.Fatalf("scope %s %s: %d %s", method, path, w.Code, w.Body)
 			}
 		}
@@ -118,31 +135,107 @@ func TestMarkdownContentRevisionAndScope(t *testing.T) {
 	}
 }
 
-func TestMarkdownConcurrentSaves(t *testing.T) {
-	if isolate(t) {
-		return
+func TestTextContentPaths(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	target := func(endpoint, name string) string {
+		return "/api/files/" + endpoint + "?ws=" + ws + "&path=" + url.QueryEscape(filepath.Join(root, name))
 	}
-	e := newEnv(t)
-	root := sessionRoot(t, e, "markdown-concurrent")
-	ws := e.workspace(root)
+	const original = "existing\n"
+	match := func(r *http.Request) { r.Header.Set("If-Match", markdownRevision([]byte(original))) }
+	for _, name := range []string{
+		"Makefile", ".gitignore", "script.js", "repo/.git/config", "repo/.git/HEAD",
+		"worktree/.git", "nested/.Git/HEAD", "bare/HEAD", "bare/refs/heads/main",
+	} {
+		write(t, filepath.Join(root, name), original)
+	}
+	if err := os.Mkdir(filepath.Join(root, "bare/objects"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(root, "repo/.git/HEAD"), filepath.Join(root, "linked.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(root, "pipe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for link, dest := range map[string]string{"alias.md": "repo/.git/config", "build.md": "Makefile", ".git": ".gitignore"} {
+		if err := os.Symlink(dest, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		endpoint, name string
+		status         int
+	}{
+		{"content", "Makefile", 400},
+		{"content", "script.js", 400},
+		{"content", "build.md", 400},
+		{"text", "missing", 404},
+		{"text", "repo", 403},
+		{"text", "pipe", 403},
+		{"text", "repo/.git/config", 403},
+		{"text", "worktree/.git", 403},
+		{"text", "nested/.Git/HEAD", 403},
+		{"text", "bare/refs/heads/main", 403},
+		{"text", "linked.txt", 403},
+		{"text", ".git", 403},
+		{"text", "alias.md", 403},
+		{"content", "alias.md", 403},
+	} {
+		for _, method := range []string{"GET", "PUT"} {
+			w := e.do(method, target(tc.endpoint, tc.name), map[string]string{"text": "draft"}, bearer, match)
+			if w.Code != tc.status {
+				t.Fatalf("%s %s %s: %d %s", method, tc.endpoint, tc.name, w.Code, w.Body)
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file created: %v", err)
+	}
+	for _, tc := range []struct{ path, real, next string }{
+		{"build.md", "Makefile", strings.Repeat("é", markdownMaxBytes/2)},
+		{".gitignore", ".gitignore", ""},
+	} {
+		w := e.do("PUT", target("text", tc.path), map[string]string{"text": tc.next}, bearer, match)
+		if w.Code != 200 {
+			t.Fatalf("save %s: %d %s", tc.path, w.Code, w.Body)
+		}
+		var saved markdownSnapshot
+		e.api("GET", target("text", tc.real), nil, &saved)
+		if saved.Text != tc.next || saved.Revision != markdownRevision([]byte(tc.next)) {
+			t.Fatalf("non-exact save: %s", tc.path)
+		}
+	}
+}
+
+func TestMarkdownConcurrentSaves(t *testing.T) {
+	testConcurrentSaves(t, "content", os.Link)
+}
+
+func TestTextContentConcurrentSaves(t *testing.T) {
+	testConcurrentSaves(t, "text", os.Symlink)
+}
+
+func testConcurrentSaves(t *testing.T, endpoint string, link func(string, string) error) {
+	e, root, ws := newExplorerEnv(t)
 	p := filepath.Join(root, "a.md")
 	alias := filepath.Join(root, "alias.md")
 	write(t, p, "base\n")
-	if err := os.Link(p, alias); err != nil {
+	if err := link(p, alias); err != nil {
 		t.Fatal(err)
 	}
-	target := func(p string) string { return "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(p) }
+	target := "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(p)
+	other := "/api/files/" + endpoint + "?ws=" + ws + "&path=" + url.QueryEscape(alias)
 	var first markdownSnapshot
-	e.api("GET", target(p), nil, &first)
+	e.api("GET", target, nil, &first)
 	codes := make(chan int, 2)
 	var wg sync.WaitGroup
-	for i, text := range []string{"one\n", "two\n"} {
+	for path, text := range map[string]string{target: "one\n", other: "two\n"} {
 		wg.Add(1)
-		go func(path, text string) {
+		go func() {
 			defer wg.Done()
-			w := e.do("PUT", target(path), map[string]string{"text": text}, bearer, func(r *http.Request) { r.Header.Set("If-Match", first.Revision) })
+			w := e.do("PUT", path, map[string]string{"text": text}, bearer, func(r *http.Request) { r.Header.Set("If-Match", first.Revision) })
 			codes <- w.Code
-		}([]string{p, alias}[i], text)
+		}()
 	}
 	wg.Wait()
 	a, b := <-codes, <-codes
@@ -193,12 +286,7 @@ func TestMarkdownInstallDetectsLastMomentExternalWrite(t *testing.T) {
 }
 
 func TestMarkdownLinkedContent(t *testing.T) {
-	if isolate(t) {
-		return
-	}
-	e := newEnv(t)
-	root := sessionRoot(t, e, "markdown-links")
-	ws := e.workspace(root)
+	e, root, ws := newExplorerEnv(t)
 	p, alias, link := filepath.Join(root, "AGENTS.md"), filepath.Join(root, "CLAUDE.md"), filepath.Join(root, "link.md")
 	write(t, p, "# shared rules\r\n")
 	if err := os.Link(p, alias); err != nil {
@@ -272,12 +360,7 @@ func TestMarkdownLinkedContent(t *testing.T) {
 }
 
 func TestMarkdownContentMetadata(t *testing.T) {
-	if isolate(t) {
-		return
-	}
-	e := newEnv(t)
-	root := sessionRoot(t, e, "markdown-metadata")
-	ws := e.workspace(root)
+	e, root, ws := newExplorerEnv(t)
 	for _, linked := range []bool{false, true} {
 		for _, mode := range []os.FileMode{0640, 0755, os.ModeSetuid | os.ModeSetgid | os.ModeSticky | 0640} {
 			name := fmt.Sprintf("linked-%t-mode-%o", linked, mode)
@@ -290,7 +373,10 @@ func TestMarkdownContentMetadata(t *testing.T) {
 				}
 				for _, group := range groups {
 					if group != os.Getegid() {
-						if err := os.Chown(p, -1, group); err != nil {
+						// Supplementary groups can be unmapped in a user namespace.
+						if err := os.Chown(p, -1, group); errors.Is(err, syscall.EINVAL) {
+							continue
+						} else if err != nil {
 							t.Fatal(err)
 						}
 						break
@@ -331,12 +417,7 @@ func TestMarkdownContentMetadata(t *testing.T) {
 }
 
 func TestMarkdownContentConditionalETag(t *testing.T) {
-	if isolate(t) {
-		return
-	}
-	e := newEnv(t)
-	root := sessionRoot(t, e, "md-etag")
-	ws := e.workspace(root)
+	e, root, ws := newExplorerEnv(t)
 	p := filepath.Join(root, "notes.md")
 	write(t, p, "# Title\nhello\n")
 	target := "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(p)
@@ -349,11 +430,13 @@ func TestMarkdownContentConditionalETag(t *testing.T) {
 	if etag == "" {
 		t.Fatal("missing ETag header on GET /api/files/content")
 	}
-	second := e.do("GET", target, nil, bearer, func(r *http.Request) {
-		r.Header.Set("If-None-Match", etag)
-	})
-	if second.Code != http.StatusNotModified || second.Body.Len() != 0 {
-		t.Fatalf("conditional GET unchanged: code=%d body=%d", second.Code, second.Body.Len())
+	for _, endpoint := range []string{target, "/api/files/text?ws=" + ws + "&path=" + url.QueryEscape(p)} {
+		second := e.do("GET", endpoint, nil, bearer, func(r *http.Request) {
+			r.Header.Set("If-None-Match", etag)
+		})
+		if second.Code != http.StatusNotModified || second.Body.Len() != 0 {
+			t.Fatalf("conditional GET %s unchanged: code=%d body=%d", endpoint, second.Code, second.Body.Len())
+		}
 	}
 	write(t, p, "# Title\nupdated\n")
 	third := e.do("GET", target, nil, bearer, func(r *http.Request) {
@@ -585,7 +668,10 @@ func TestStageMarkdownPreservesOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer parent.Close()
-	if err := stageMarkdown(parent, "candidate", "draft\n", foreign); !errors.Is(err, os.ErrPermission) {
+	// An unmapped UID/GID in a user namespace makes chown return EINVAL.
+	var op *os.PathError
+	if err := stageMarkdown(parent, "candidate", "draft\n", foreign); !errors.As(err, &op) || op.Op != "chown" ||
+		(!errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EINVAL)) {
 		t.Fatalf("unpreservable ownership must fail: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "candidate")); !errors.Is(err, os.ErrNotExist) {
