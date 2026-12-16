@@ -2,9 +2,11 @@ package restore
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"loom/internal/agent/model"
@@ -15,6 +17,114 @@ import (
 	"loom/internal/workspace"
 	"loom/internal/workspace/workspacetest"
 )
+
+func TestReopenWorkspaceAlias(t *testing.T) {
+	for _, engine := range []string{"codex", "claude"} {
+		t.Run(engine, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			root, other, home := paths.Canonical(t.TempDir()), paths.Canonical(t.TempDir()), t.TempDir()
+			alias := filepath.Join(t.TempDir(), "checkout")
+			point := func(target string) {
+				t.Helper()
+				must(os.Symlink(target, alias+".new"))
+				must(os.Rename(alias+".new", alias))
+			}
+			point(root)
+			s, st, _ := newTestService(t, alias)
+			ws, err := workspacetest.Create(st, "linked", []workspace.Root{{Path: alias}})
+			must(err)
+			id := store.UUID()
+			file := filepath.Join(home, "sessions", "rollout-"+id+".jsonl")
+			record := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q}}`, id, root)
+			if engine == "claude" {
+				file = providers.ClaudeTranscriptPath(home, root, id)
+				// A tool can change the tail cwd without moving the CLI.
+				record = fmt.Sprintf(`{"sessionId":%q,"cwd":%q}
+{"sessionId":%q,"cwd":%q}`, id, root, id, other)
+			}
+			must(os.MkdirAll(filepath.Dir(file), 0700))
+			must(os.WriteFile(file, []byte(record+"\n"), 0600))
+			m := model.Manifest{Version: 2, ID: store.NewID(), WorkspaceID: ws.ID, CWD: alias, NativeHome: home,
+				LaunchID: "original", Profile: model.Profile{Engine: engine, Command: "sh", Path: "/bin/sh"}}
+			must(store.Create(m))
+			must(store.Write(m.ID, "binding.json", providers.Binding{SessionID: id, Transcript: file}))
+			var launched string
+			s.o.Launch = func(got model.Manifest, _, _, cwd, context string, _, _ int, _ ...bool) (ptyd.Info, error) {
+				if got.CWD != cwd || got.RootSessionID != id || got.Transcript != file || context != "root:"+alias {
+					t.Fatalf("wrong launch: %+v cwd=%q context=%q", got, cwd, context)
+				}
+				launched = cwd
+				return ptyd.Info{ID: "fixture"}, nil
+			}
+			refuse := func(want error) {
+				t.Helper()
+				_, resumed, err := s.Reopen(ws.ID, m.ID, "", "", 80, 24, nil)
+				if !errors.Is(err, want) || resumed || launched != "" {
+					t.Fatalf("unsafe restore: launched=%q resumed=%t err=%v", launched, resumed, err)
+				}
+				if saved, err := store.Manifest(m.ID); err != nil || !reflect.DeepEqual(saved, m) {
+					t.Fatalf("refusal changed manifest: %+v %v", saved, err)
+				}
+			}
+			point(other)
+			refuse(ErrSessionChanged)
+			if Resumable(m) {
+				t.Fatal("restart preflight accepted a different checkout")
+			}
+			must(os.Remove(alias))
+			must(os.Mkdir(alias, 0700))
+			refuse(ErrSessionChanged) // regular directory replacing the link
+			must(os.Remove(alias))
+			point(root)
+			must(os.Rename(root, root+".offline"))
+			refuse(os.ErrNotExist)
+			if Resumable(m) {
+				t.Fatal("restart preflight accepted an offline workspace")
+			}
+			// Resolving the historical path again would follow this new link too.
+			must(os.Symlink(other, root))
+			refuse(ErrSessionChanged)
+			must(os.Remove(root))
+			must(os.Rename(root+".offline", root))
+			must(os.Remove(file))
+			refuse(ErrSessionChanged) // losing a bound transcript must not start fresh through the alias
+			must(os.WriteFile(file, []byte("{}\n"), 0600))
+			refuse(ErrSessionChanged)
+			must(os.WriteFile(file, []byte(strings.ReplaceAll(record, id, store.UUID())+"\n"), 0600))
+			refuse(ErrSessionChanged)
+			must(os.WriteFile(file, []byte(record+"\n"), 0600))
+			explicit := m
+			explicit.Resume, explicit.CWD = true, other
+			if !Resumable(m) || !Resumable(explicit) {
+				t.Fatal("lost original checkout or explicitly selected resume directory")
+			}
+			lock := s.o.WithManifest
+			s.o.WithManifest = func(run string, f func() error) error {
+				point(other)
+				return lock(run, f)
+			}
+			refuse(ErrSessionChanged)
+			point(root)
+			s.o.WithManifest = func(run string, f func() error) error {
+				err := lock(run, f)
+				point(other) // between commit and launch
+				return err
+			}
+			if _, resumed, err := s.Reopen(ws.ID, m.ID, "", "", 80, 24, nil); err != nil || !resumed || launched != root {
+				t.Fatalf("reconnected restore: launched=%q resumed=%t err=%v", launched, resumed, err)
+			}
+			if saved, err := store.Manifest(m.ID); err != nil || saved.CWD != alias {
+				t.Fatalf("restore lost saved workspace spelling: %q err=%v", saved.CWD, err)
+			}
+		})
+	}
+}
 
 func TestReopenUsesCheckedBinding(t *testing.T) {
 	for _, engine := range []string{"claude", "codex"} {
