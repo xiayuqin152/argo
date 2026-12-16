@@ -56,20 +56,12 @@ test('row words: queue, auto-continue, outcome, attention', () => {
   assert.match(detail, /dscc · 改文件 \+ 跑命令/, 'the level by its shared name, not the raw id');
 });
 
-test('tasks without a lead waiting on the user reach the status bar (FT20-05)', () => {
-  const { waitingTasks, waitingItem } = B;
-  const t = (id, extra) => ({ id, name: id, state: 'done', outcome: 'blocked', ask: '选哪个？', created: '2026-11-06T00:00:00Z', ...extra });
-  const tasks = [
-    t('older', { finished: '2026-11-06T01:00:00Z' }), t('newer', { finished: '2026-11-06T02:00:00Z' }),
-    t('led', { run: 'lead' }), t('dep', { state: 'queued', ask: '' }), t('running', { state: 'running' }),
-    t('auto', { autoPending: true }), t('done', { outcome: 'reported_done', ask: '' }),
-  ];
-  assert.deepEqual(waitingTasks(tasks).map((x) => x.id), ['newer', 'older']);
-  const item = waitingItem(tasks);
-  assert.equal(item.text, '2 个后台任务等你回答');
-  assert.equal(item.first, 'newer');
-  assert.match(item.title, /^newer：选哪个？\nolder：选哪个？\n/);
-  assert.equal(waitingItem([t('led', { run: 'x' })]), null);
+test('blocked tasks show status without a question or a reply command', () => {
+  for (const run of ['lead', '']) {
+    const t = task('blocked', { run, state: 'done', outcome: 'blocked', ask: '选哪个？' });
+    assert.equal(B.rowState(t), '受阻');
+    assert.doesNotMatch(B.rowDetail(t), /选哪个|task answer/);
+  }
 });
 
 // FT89-01: 「mycc 17/30 · dscc 6/6」; CLIs without a limit merge into one count.

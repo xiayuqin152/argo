@@ -27,8 +27,8 @@ import { digestHintItem } from './digest.js';
 import { contextMenu, toast, backgroundJobs } from './ui.js';
 import { gitOpBadge } from './git-op.js';
 import { manualReconnect } from './reconnect.js';
-import { bgTasks, openBgTask, bgCapacity } from './bgtasks.js';
-import { waitingItem, capacityText } from './bgtasks-model.js';
+import { bgCapacity } from './bgtasks.js';
+import { capacityText } from './bgtasks-model.js';
 import { leaveItem } from './leave.js';
 import { createAnnouncer } from './announce-model.js';
 import { presenting, setPresenting } from './presentation.js';
@@ -52,7 +52,7 @@ const SLOT_ORDER = [
   'presentation', 'keepAwake', 'context', 'branch', 'gitOp', 'conn', 'leave',
   'rtt', 'cap', 'hostmon', 'broadcast',
   'health', 'digest', 'background', 'fill', 'usage',
-  'watchIssue', 'indexWarning', 'index', 'hosts', 'ports', 'bgtasks',
+  'watchIssue', 'indexWarning', 'index', 'hosts', 'ports',
 ];
 const EVENT_SLOTS = {
   conn: ['conn'],
@@ -62,7 +62,7 @@ const EVENT_SLOTS = {
   host: 'all',
   leave: ['leave'],
   git: ['branch', 'gitOp'],
-  workspace: ['context', 'branch', 'gitOp', 'cap', 'broadcast', 'ports', 'bgtasks'],
+  workspace: ['context', 'branch', 'gitOp', 'cap', 'broadcast', 'ports'],
   context: ['context', 'branch', 'gitOp', 'broadcast', 'ports'],
   link: ['conn', 'rtt'],
   rtt: ['rtt'],
@@ -78,7 +78,7 @@ const EVENT_SLOTS = {
   background: ['background'],
   presentation: ['presentation'],
   'keep-awake': ['keepAwake'],
-  bgtasks: ['cap', 'bgtasks'],
+  bgtasks: ['cap'],
 };
 const slotCache = new Map(); // slotKey -> { sig, node }
 const dirtySlots = new Set();
@@ -464,14 +464,6 @@ function renderSlot(key, shared) {
       if (node) stamp(node, 'sb:' + key);
       slotCache.set(key, { sig: null, node: node || null });
       return node || null;
-    }
-    case 'bgtasks': {
-      const w = waitingItem(bgTasks(app.wsId));
-      const sig = w?.text ? `${w.text}\0${w.title || ''}\0${w.first?.id || ''}` : '';
-      return updateSlot(key, sig, () => (w?.text ? h('button.sb-item', {
-        type: 'button', dataset: { key: 'bgtasks-waiting' }, title: w.title, 'aria-label': w.text,
-        onclick: () => openBgTask(w.first),
-      }, h('span.wait', w.text)) : null));
     }
     default: return null;
   }

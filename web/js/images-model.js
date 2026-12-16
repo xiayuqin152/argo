@@ -1,5 +1,6 @@
 import { findPathTokens, resolveTermPath } from './linkage.js';
 import { clientFor } from './host-client.js';
+import { mention, safeForTerminal } from './drop-format.js';
 import { skillFilePath } from './skills-model.js';
 
 export const isImage = (path) => /\.(png|jpe?g|gif|webp|svg)$/i.test(path || '');
@@ -513,7 +514,7 @@ function replaceOutsideFences(text, fn) {
 
 export function extractChatImagePaths(text, cwd = '', home = '') {
   const rawText = String(text || '');
-  const paths = [];
+  const paths = [], files = [];
   const seen = new Set();
   const addPath = (abs) => {
     if (abs && !seen.has(abs)) { seen.add(abs); paths.push(abs); }
@@ -569,6 +570,18 @@ export function extractChatImagePaths(text, cwd = '', home = '') {
       continue;
     }
     const trimmed = stripped.trim();
+    // Only collapse the exact attachment lines emitted by the composer.
+    // Examples inside code fences and ordinary mentions stay in the prose.
+    if (stripped.startsWith('文件引用：')) {
+      const ref = stripped.slice('文件引用：'.length);
+      const path = parseExplicitAttachmentPath(ref);
+      if (path?.startsWith('/') && !path.endsWith('/') && safeForTerminal(path)
+        && (ref === mention(path) || ref === JSON.stringify(path))) {
+        files.push(path);
+        strippedAny = true;
+        continue;
+      }
+    }
     const prefix = CHAT_IMAGE_PREFIXES.find((p) => trimmed.startsWith(p));
     if (prefix) {
       const cand = parseExplicitAttachmentPath(trimmed.slice(prefix.length));
@@ -600,7 +613,7 @@ export function extractChatImagePaths(text, cwd = '', home = '') {
       .replace(/^\s*\n+|\n+\s*$/g, '');
     if (!displayText.trim()) displayText = '';
   }
-  return { paths, displayText };
+  return files.length ? { paths, displayText, files } : { paths, displayText };
 }
 
 export function chatImageURL({ hostID, terminal, session, offset, item, index, path } = {}, { leaf = false } = {}) {

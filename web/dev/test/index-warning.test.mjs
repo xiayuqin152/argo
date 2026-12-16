@@ -236,7 +236,7 @@ test('statusbar renders indexWarning as a warn detailItem button with clickable 
     './git-op.js': { gitOpBadge: () => null },
     './reconnect.js': { manualReconnect: noop },
     './bgtasks.js': { bgTasks: () => [], openBgTask: noop, bgCapacity: () => null },
-    './bgtasks-model.js': { waitingItem: () => null, capacityText: () => '' },
+    './bgtasks-model.js': { capacityText: () => '' },
     './leave.js': { leaveItem: () => null },
     './announce-model.js': { createAnnouncer: () => () => [] },
     './presentation.js': { presenting: () => false, setPresenting: noop },

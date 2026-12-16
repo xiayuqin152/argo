@@ -1738,7 +1738,7 @@ async function openDelegates(ws, item) {
 
 const RETRY_FORK = '用同样的上下文重试';
 
-const taskSigOf = (t) => [t.id, t.name, t.state, t.outcome, rowDetail(t), t.ask];
+const taskSigOf = (t) => [t.id, t.name, t.state, t.outcome, rowDetail(t)];
 
 // The search result or a blocked task always gets a slot. Otherwise show
 // at least one task alongside active native members when both are present.
@@ -1757,7 +1757,7 @@ const taskTotal = n => n > VISIBLE_TASKS ? h('span.task-total', `共 ${n} 项`) 
 function taskRows(ws, visible, level, total) {
   return visible.map((t, i) => {
     const count = i === visible.length - 1 ? total : 0;
-    const title = [rowDetail(t), t.ask].filter(Boolean).join('\n');
+    const title = rowDetail(t);
     const state = rowState(t);
     const tone = rowTone(t);
     return row({

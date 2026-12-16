@@ -254,7 +254,7 @@ test('task card auto-continue line (UT-02)', () => {
 test('a member\'s one line shows the most urgent thing first (UT-13)', () => {
   const base = { state: 'done', report: { summary: '做完了' } };
   for (const [card, pre, want] of [
-    [{ ...base, question: { question: { text: 'Q' } }, blockers: ['B'] }, [], ['待答复：Q', 'warn']],
+    [{ ...base, question: { question: { text: 'Q' } }, blockers: ['B'] }, [], ['等待主会话处理', '']],
     [{ ...base, blockers: ['B1', 'B2'] }, [], ['阻塞：B1；B2', 'warn']],
     [{ ...base, state: 'failed', error: '503' }, [], ['503', 'bad']],
     [{ ...base, state: 'failed', error: 'exit status 1: 503', errorSummary: '模型服务暂时不可用' }, [], ['模型服务暂时不可用', 'bad']],

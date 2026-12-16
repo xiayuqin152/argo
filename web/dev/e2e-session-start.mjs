@@ -234,7 +234,7 @@ try {
     const run = [...__loom.app.terms.values()][0].agent.run;
     const row = (id, name, opts) => ({ id, taskID: id, run, name, cli: 'Codex', autonomy: 'readonly', state: 'running', created: new Date(Date.now() - (id.length * 13000 + 75000)).toISOString(), ...opts });
     window.fixtureRows = [
-      row('notes', '整理发布说明'), row('pkg', '核对安装包签名'),
+      row('notes', '整理发布说明'), row('pkg', '核对安装包签名', { progress: '正在比对更新清单和发布文件' }),
       row('layout', '检查多窗口恢复'), row('arm', '验证 arm64 构建'),
       row('build', '比较两次构建的耗时', { state:'done', outcome:'blocked', ask:'采用哪次构建？' }),
       row('test', '补齐回归测试', { state:'done', outcome:'reported_done' }),
@@ -242,7 +242,7 @@ try {
     ];
     const members = [
       { id: 'cold-runs', name:'验证冷启动', status:'complete', model:'Codex', activity:'基准测试通过' },
-      { id: 'resume', name:'检查窗口恢复', status:'active', model:'Codex', started:new Date(Date.now() - 25000).toISOString() },
+      { id: 'resume', name:'检查窗口恢复', status:'active', model:'Codex', activity:'已恢复 3 个窗口，正在检查草稿', started:new Date(Date.now() - 25000).toISOString() },
     ];
     window.fixtureLead = { ...testPane.chat.currentCard(), run, leader:true, members };
     __loom.app.agents.bound(testPane.hostID).set(run, fixtureLead);
@@ -467,6 +467,7 @@ try {
   const roster = `document.querySelector('.delegates-pane')`;
   await until(`!${roster}.hidden && ${roster}.innerText.includes('检查窗口恢复') && ${roster}.innerText.includes('整理发布说明')`, '右栏合并该会话原生子代理和 Argo Task');
   ok(await ev(`!${roster}.innerText.includes('重建本地索引') && !${roster}.innerText.includes('验证冷启动') && !${roster}.innerText.includes('采用哪次构建') && !testPane.membersBtn.checkVisibility() && !detailReads.length`), '进行中筛选不泄漏独立任务，不显示内部提问，不拉详情');
+  ok(await ev(`${inlineTeam}.innerText.includes('2/8 完成') && ${inlineTeam}.innerText.includes('5 进行中') && ${inlineTeam}.innerText.includes('1 受阻') && ${inlineTeam}.innerText.includes('正在检查草稿') && ${inlineTeam}.innerText.includes('检查窗口恢复') && !${inlineTeam}.querySelector('.delegate-line')`), '合并脚本批量启动的任务，收起时只画进度摘要，右栏打开也保留');
   await shot('session-tasks');
   await ev(`${roster}.querySelector('button:nth-child(2)').click();0`);
   await until(`${roster}.innerText.includes('验证冷启动') && ${roster}.innerText.includes('补齐回归测试') && ${roster}.querySelectorAll('.delegates-item').length === 8`, '全部筛选保留结束记录');
@@ -503,6 +504,37 @@ try {
   await ev(`document.getElementById('scroll-distance').remove(); testPane.chat.bottom(); 0`);
   await until(`${inlineTeam}.innerText.includes('验证冷启动') && ${inlineTeam}.innerText.includes('检查窗口恢复')`, '展开过程后才看到协作列表');
   ok(await ev(`detailReads.length === 0 && !${inlineTeam}.querySelector('.delegate-detail')`), '成员列表无需下载任务详情');
+  await until(`${inlineTeam}.querySelectorAll('.delegate-line').length === 6 && ${inlineTeam}.innerText.includes('整理发布说明')`, '展开同一组下没有单条派发命令的任务');
+  ok(await ev(`!${inlineTeam}.innerText.includes('采用哪次构建') && !${inlineTeam}.innerText.includes('重建本地索引') && !detailReads.length`), '不带入其他会话的任务或子任务的内部问题');
+  ok(await ev(`${inlineTeam}.innerText.includes('正在比对更新清单') && ${inlineTeam}.innerText.includes('正在检查草稿') && !${inlineTeam}.innerText.includes('等待主会话')`), '两类任务直接展示进展，已结束的受阻轮次不计为运行');
+  await shot('batch-progress');
+  await size(760, 720);
+  await theme('light');
+  await page.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+  await ev(`document.documentElement.style.setProperty('--fs-reading','21px');0`);
+  const touchSummary = async () => {
+    const hit = await ev(`(() => {
+      const summary = ${inlineTeam}.querySelector(':scope > summary');
+      summary.scrollIntoView({ block: 'center', behavior: 'instant' });
+      const { left, top, width, height } = summary.getBoundingClientRect();
+      return { x: left + 26, y: top + height / 2, height, width, coarse: matchMedia('(pointer: coarse)').matches };
+    })()`);
+    ok(hit.coarse && hit.height >= 44 && hit.width > 100, '触屏下整行进度都可以点按');
+    await page.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: hit.x, y: hit.y }] });
+    await page.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  };
+  await until(`matchMedia('(pointer: coarse)').matches && ${inlineTeam}.checkVisibility()`, '启用触摸模拟');
+  await touchSummary();
+  await until(`!${inlineTeam}.open`, '触摸收起进度');
+  ok(await ev(`${inlineTeam}.scrollWidth <= ${inlineTeam}.clientWidth && ${inlineTeam}.innerText.includes('2/8 完成')`), '窄窗大字号仍能阅读任务进度');
+  await sleep(270);
+  await shot('batch-touch');
+  await touchSummary();
+  await until(`${inlineTeam}.open && ${inlineTeam}.querySelector('.delegate-extra').checkVisibility()`, '触摸展开任务');
+  await page.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await ev(`document.documentElement.style.removeProperty('--fs-reading');0`);
+  await size(1440, 900);
+  await theme('dark');
   await ev(`[...${inlineTeam}.querySelectorAll('.delegate-row-head')].find(el => el.textContent.includes('验证冷启动')).click(); 0`);
   await until(`${inlineTeam}.innerText.includes('连续运行 5 次')`, '展开后按需读取对应成员的结果');
   ok(await ev(`detailReads.join(',') === 'cold-runs' && !${inlineTeam}.innerText.includes('在相同工作目录下') && !${inlineTeam}.innerText.includes('agent_id')`), '默认只显示执行结果');
@@ -523,7 +555,15 @@ try {
   await until(`${inlineTeam}.innerText.includes('agent_id')`, '可以核对原始工具调用');
   const second = `${inlineTeam}.querySelectorAll('.delegate-row')[1]`;
   await ev(`${inlineTeam}.querySelector('.delegate-row-head').click(); ${second}.open = true; 0`);
-  await until(`heldReads.length === 1`, '读取第二个成员');
+  await until(`${second}.querySelector('.delegate-detail')?.innerText.includes('正在检查草稿')`, '已有进度直接可读');
+  ok(await ev(`heldReads.length === 0 && detailReads.length === 1`), '读取当前进度不额外发请求');
+  await ev(`(() => {
+    const next = { ...fixtureLead, members: fixtureLead.members.map(m => m.id === 'resume' ? { ...m, activity: '' } : m) };
+    __loom.app.agents.bound(testPane.hostID).set(next.run, next);
+    __loom.app.agentsByWs.set(testPane.ws, [next]);
+    testPane.updateAgentInfo();
+  })()`);
+  await until(`heldReads.length === 1`, '进展缺失时按需读取第二个成员');
   await ev(`${inlineTeam}.open = false; 0`);
   await until(`heldReads[0].signal.aborted`, '收起整个过程取消读取');
   await ev(`${inlineTeam}.open = true; 0`);

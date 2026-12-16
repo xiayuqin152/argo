@@ -2742,7 +2742,10 @@ export class AgentChat {
       if (node._noticeFailure) node._noticeFailure.hidden = !it.failed;
     }
     const effectiveCwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
-    if (node._msgText === it.text && node._msgCwd === effectiveCwd && this.sameTranscriptValue(node._msgRawImages, it.images)) return true;
+    if ((node._msgRawPrompt ?? node._msgText) === it.text && node._msgCwd === effectiveCwd && this.sameTranscriptValue(node._msgRawImages, it.images)) return true;
+    // A corrected prompt needs its attachment strip and fold state rebuilt.
+    // Only assistant Markdown is incrementally patched below.
+    if (it.role === 'user') return false;
     const body = node._msgBody || node.querySelector('.sv-text');
     if (!body) return false;
     node._msgText = it.text;
@@ -2951,7 +2954,7 @@ export class AgentChat {
       const effectiveCwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
       let displayText = it.text || '';
       let copyRawText = it.text;
-      let imageEntries = [];
+      let imageEntries = [], files = [];
       let mdOpts = {
         source: { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd: effectiveCwd, home: this.hostHome() },
         openFile: openLocalPath,
@@ -2965,6 +2968,7 @@ export class AgentChat {
       if (isUser) {
         const media = this.userBubbleMedia(it);
         imageEntries = media.entries;
+        files = media.files;
         displayText = media.displayText;
         copyRawText = media.copyText;
       } else {
@@ -2978,7 +2982,15 @@ export class AgentChat {
       if (!isUser) imageEntries = this.assistantExtraImages(it, inlinePaths);
       const { gallery, indexOf } = this.buildImageGallery(imageEntries, msgGallery);
       const content = h('div.chat-message-content', body, ...(noticeFailure ? [noticeFailure] : []));
-      if (isUser && imageEntries.length > 0 && !displayText.trim()) content.hidden = true;
+      if (isUser && (imageEntries.length || files.length) && !displayText.trim()) content.hidden = true;
+      const fileBar = files.length ? h('div.chat-message-files', { role: 'group', 'aria-label': '发送的文件' },
+        ...files.map((path) => {
+          const name = path.slice(path.lastIndexOf('/') + 1);
+          return h('button.chat-message-file', {
+            type: 'button', title: `${path}\n点击复制完整路径`, 'aria-label': `复制 ${name} 的完整路径`,
+            onclick: () => copyText(path, '已复制文件路径'),
+          }, icon('file'), h('span', name));
+        })) : null;
       const imagesBar = imageEntries.length
         ? bindChatImageStrip(h('div.chat-message-images', { role: 'group', 'aria-label': isUser ? '发送的图片' : '消息中的图片' },
           ...imageEntries.map((e) => this.makeImageTile(e, { gallery, index: indexOf.get(e) ?? 0 }))))
@@ -2990,7 +3002,7 @@ export class AgentChat {
       const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, icon('quote'));
       const actions = h('div.chat-message-actions', copyBtn, quote);
       const parts = isUser
-        ? [...(imagesBar ? [imagesBar] : []), content, actions]
+        ? [imagesBar, fileBar, content, actions].filter(Boolean)
         : [content, ...(imagesBar ? [imagesBar] : []), actions];
       const article = h('article.sv-msg.chat-message', {
         dataset: { role: it.role, ...(it.phase ? { phase: it.phase } : {}), ...(userNotice ? { notice: 'user', failed: String(!!it.failed) } : {}), ...(it.offset !== undefined && it.offset !== null ? { offset: String(it.offset) } : {}) },
@@ -3001,6 +3013,7 @@ export class AgentChat {
         article._userNotice = true;
         article._noticeFailure = noticeFailure;
       }
+      if (isUser) article._msgRawPrompt = it.text;
       article._msgText = copyRawText;
       article._msgCwd = effectiveCwd;
       article._msgRawImages = it.images;
@@ -3238,7 +3251,8 @@ export class AgentChat {
         push({ key: `path:${p}`, offset: it.offset, path: p, name: p.split('/').pop() });
       }
     }
-    return { entries, displayText: entries.length ? extracted.displayText : cleaned, copyText: cleaned };
+    const files = extracted.files || [];
+    return { entries, files, displayText: entries.length || files.length ? extracted.displayText : cleaned, copyText: cleaned };
   }
   openHttpLink(url, ev) {
     const origin = typeof document !== 'undefined' ? document.activeElement : null;

@@ -224,6 +224,46 @@ async function openReceipts(pane) {
  const receipts = pane.locator('.chat-pending');
  if (!await receipts.evaluate((el) => el.open)) await receipts.locator(':scope > summary').click();
 }
+// A script can dispatch tasks without a matching command in the transcript.
+// Exercise the real task feed, suppressing only the workspace list response.
+async function exerciseTaskProgress(page, pane, id) {
+ const group = pane.locator('.delegate-batch');
+ await page.evaluate(async id => {
+  const run = __loom.term.paneOf(id).agent.run;
+  const raw = window.fetch, { refreshBgTasks } = await import('/js/bgtasks.js');
+  const names = ['检查窗口恢复', '核对目录归属', '验证共享终端', '检查断线续传', '对比索引速度', '复现输入延迟', '测试回放边界', '复核未读状态',
+   '检查批量取消', '比较安装包', '验证离线升级', '检查更新回退', '复测后台启动'];
+  const created = new Date().toISOString();
+  const rows = names.map((name, i) => ({ id: 'bulk-' + i, run, name, created, model: 'Codex', state: 'running' }));
+  rows.push({ ...rows[0], id: 'sibling', run: 'other', name: '隔壁会话' });
+  window.fetch = (url, init) => String(url).includes('/api/tasks?ws=') ? Promise.resolve(Response.json({ tasks: rows })) : raw(url, init);
+  window.testTaskProgress = { async finish() {
+   rows[0] = { ...rows[0], state: 'done', outcome: 'reported_done' };
+   rows[1] = { ...rows[1], state: 'done', outcome: 'blocked', ask: '子任务内部提问' };
+   rows[2] = { ...rows[2], progress: '已完成第 3 次重连' };
+   return refreshBgTasks();
+  }, async clear() { window.fetch = raw; delete window.testTaskProgress; return refreshBgTasks(); } };
+  await refreshBgTasks();
+ }, id);
+ try {
+  await until(() => group.count().then(n => n === 1), 'script task progress appears in the conversation');
+  ok(await group.evaluate(el => !el.open && !el.querySelector('.delegate-line') && el.innerText.includes('0/13 完成')), 'script tasks start collapsed without per-task rendering');
+  const summary = group.locator(':scope > summary');
+  await summary.press('Enter');
+  await until(() => group.locator('.delegate-line').count().then(n => n === 12), 'one screen of task summaries on keyboard expand');
+  await group.locator(':scope > button.delegate-more').click();
+  await page.evaluate(() => window.testTaskProgress.finish());
+  await until(() => group.locator('.delegate-count').textContent().then(s => s.includes('1/13 完成')), 'task completion updates the open disclosure');
+  ok(await group.evaluate(el => el.open && el.querySelectorAll('.delegate-line').length === 13 &&
+    el.innerText.includes('1 受阻') && el.innerText.includes('已完成第 3 次重连') && !/子任务内部提问|隔壁会话/.test(el.innerText)), 'task updates keep the open state and exclude sibling jobs and worker questions');
+  await summary.press('Space');
+  await until(() => group.evaluate(el => !el.open), 'space collapses task progress');
+ } finally {
+  await page.evaluate(() => window.testTaskProgress.clear());
+ }
+ await until(() => group.count().then(n => n === 0), 'retired tasks leave no empty group');
+}
+
 async function setProcess(pane, open) {
  for (const summary of await pane.locator('.chat-process > summary').all()) {
   if (await summary.evaluate((el) => el.parentElement.open) !== open) await summary.click();
@@ -482,6 +522,7 @@ try {
    chat.observer.chatCallback([{ isIntersecting: false }, { isIntersecting: true }]);
    return chat.visible && chat.canPoll();
   }, t.id), `${t.label}: batched visibility uses the final observation`);
+  if (t.label === 'codex-managed') await exerciseTaskProgress(page, pane, t.id);
   const processEntries = pane.locator('.chat-process');
   const processEntry = processEntries.first();
   ok(await processEntries.count() === 3 && await pane.locator('.chat-activity').count() === 0, `${t.label}: contiguous activity runs fold into chronological process entries with no nested activity layer`);
@@ -617,6 +658,7 @@ try {
   await page.evaluate(() => { window.__copiedPath = ''; navigator.clipboard.writeText = async (text) => { window.__copiedPath = text; }; });
   await missingCwd.locator('.chat-file-copy').evaluate((el) => el.click());
   ok(await page.evaluate(() => window.__copiedPath) === 'other.go', 'missing cwd copies path without opening a guessed file');
+  ok(await page.locator('.toasts .toast').evaluateAll(nodes => nodes.some(el => el.textContent === '已复制文件路径') && !nodes.some(el => el.textContent === 'undefined')), 'path copy has meaningful feedback');
   await page.evaluate((id) => __loom.term.focusTerminal(id), t.id);
   const answer = pane.locator('.chat-message').filter({ hasText: 'Markdown works' });
   await answer.locator('.chat-copy').focus();
@@ -768,6 +810,15 @@ try {
   await until(() => fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8').includes('查看附件'), `${t.label} attachment input`);
   await until(() => pane.locator('.chat-pending').isHidden(), `${t.label}: echoed attachment send auto-clears delivery receipt`);
   await until(() => pane.locator('.chat-message[data-role="user"] .chat-message-images img').last().evaluate((img) => img.complete && img.naturalWidth > 0 && img.src.includes('/chat/image')), `${t.label}: echoed image attachment renders loaded thumbnail via /chat/image`);
+  const sent = pane.locator('.chat-message[data-role="user"]').last();
+  const fileChip = sent.locator('.chat-message-file');
+  ok((await fileChip.locator('span').textContent()) === 'notes.txt' && await fileChip.isVisible() && !(await sent.innerText()).includes('文件引用：'), `${t.label}: file reference shows a short name instead of an upload path`);
+  await page.evaluate(() => { navigator.clipboard.writeText = async (text) => { window.__copiedPath = text; }; });
+  await fileChip.click();
+  const copiedFile = await page.evaluate(() => window.__copiedPath);
+  ok(copiedFile.startsWith('/') && copiedFile.endsWith('/notes.txt') && fs.readFileSync(copiedFile, 'utf8') === 'file attachment body', `${t.label}: click copies the original file path`);
+  await sent.locator('.chat-copy').click();
+  ok((await page.evaluate(() => window.__copiedPath)).includes(copiedFile), `${t.label}: copying the whole message retains the attachment reference`);
   const rawAfterAttach = decodeRawLog(fs.readFileSync(`${env.HOME}/${t.label}-raw`, 'utf8'));
   const inputAfterAttach = fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8');
   ok(imgAttachPath && rawAfterAttach.includes(`\x1b[200~${imgAttachPath} \x1b[201~`) && rawAfterAttach.includes('\x1b[200~查看附件'), `${t.label}: CLI receives separate native bracketed pastes for image path and text`);
@@ -1213,7 +1264,7 @@ try {
  console.log(`PASS ${checks.length} checks, screenshots ${shots}`);
 } catch (e) {
  const p = browser?.contexts()[0]?.pages()[0];
- if (p) {
+ if (p && !p.isClosed() && !errors.includes('browser page crashed')) {
   await p.screenshot({ path: path.join(shots, `${engine}-failure.png`) }).catch(() => {});
   const chatState = await p.evaluate(() => [...document.querySelectorAll('.pane-term')].map((el) => {
    const pane = __loom.term.paneOf(el.dataset.term), chat = pane?.chat;

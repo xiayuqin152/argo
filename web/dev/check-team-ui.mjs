@@ -184,10 +184,9 @@ await Promise.resolve();
 assert.equal(previews.length, 1);
 assert.equal(previews[0].path, '/repo/notes.md');
 assert.equal(previews[0].ctx, 'root:/repo', 'preview retains existing context authorization');
-// AG-21: the question says who answers it and goes to the Lead's terminal.
-assert.ok(card.textContent.includes('由 Lead 回答（argo task reply）'));
-walk(card).find((n) => n.tagName === 'button' && n.textContent === '切到 Lead').events.click({ stopPropagation() {} });
-assert.deepEqual(focused, ['term1']);
+assert.ok(card.textContent.includes('等待主会话处理'));
+assert.ok(!card.textContent.includes('待答复') && !card.textContent.includes('切到 Lead'));
+assert.deepEqual(focused, []);
 
 // UT-03: a family shows its round, and its history button expands the
 // older rounds through the team's member order.
@@ -219,24 +218,16 @@ assert.ok(old.textContent.includes('第 1 轮') && !walk(old).some((n) => n.tagN
 assert.doesNotMatch(walk(old).find((n) => n.textContent === '第 1 轮').attrs.title, /原任务：/);
 assert.ok(!walk(extras[0](expanded[1], { run: 'lead' }, { detail: true, open() {} })).some((n) => n.tagName === 'button' && /历史/.test(n.textContent)));
 
-// UT-13: in the list a task is one line: the question comes first, task data
-// stays text, and a click opens the member.
+// A blocked worker remains inspectable without asking the reader for a reply.
 let opened = null;
 const compact = extras[0]({ task: { id: 't9', state: 'running', outcome: 'blocked', autonomy: 'full', workdir: '/repo', progress: 'p',
   question: { id: 'q', question: { text: attack } }, report: null } }, { run: 'lead' }, { detail: false, open: (id) => { opened = id; } });
-assert.ok(walk(compact).some((n) => n.textContent === '待答复：' + attack), 'the question is the line');
+assert.ok(walk(compact).some((n) => n.textContent === '等待主会话处理'));
 assert.equal(walk(compact).filter((n) => ['img', 'script'].includes(n.tagName)).length, 0);
 assert.deepEqual(walk(compact).filter((n) => n.tagName === 'button').map((n) => n.textContent), ['更多'], 'only 「更多」 (FT29-05, a menu, not the member) in the one-line view');
 compact.events.click();
 assert.equal(opened, 'task:t9');
-// AG-21: with the Lead's terminal known, the line keeps 「切到 Lead」; it
-// focuses that terminal and does not open the member.
-opened = null;
-const asked = extras[0]({ task: { id: 't8', state: 'running', outcome: 'running', autonomy: 'full', workdir: '/repo', question: { id: 'q8', question: { text: 'Q' } }, report: null } },
-  { run: 'lead', terminal: 'term8' }, { pane: sessionInfo, detail: false, open: (id) => { opened = id; } });
-const focusedBefore = focused.length;
-walk(asked).find((n) => n.tagName === 'button' && n.textContent === '切到 Lead').events.click({ stopPropagation() {} });
-assert.deepEqual([focused.slice(focusedBefore), opened], [['term8'], null]);
+assert.ok(!compact.textContent.includes(attack) && !compact.textContent.includes('切到 Lead'));
 
 // FT51-02: the team header offers 「全部标为已看」 only while the team's
 // workspace has a finished-unseen Agent, and hands it the workspace's cards.
@@ -511,7 +502,7 @@ focusedHost = 'self'; pageState.ws = null; delete pageState.wsId; profilesNow = 
 // sends the edited lines, and refuses a done item before any request.
 {
   const jumps = [];
-  focused.length = 0; // AG-21 above focused the Lead's terminal already
+  focused.length = 0;
   const rail = { turnsLoaded: true, turns: [{ nativeId: 'u1' }, { nativeId: 'u2' }], locate: (i) => (i === 0 ? 7 : null), jumpTo: (row) => jumps.push(row), notFoundText: () => '这条用户消息已不在终端的回滚记录中', loadTurns: async () => {} };
   railPanes.leadterm = { rail };
   leadAgents.set('ld', { run: 'ld', terminal: 'leadterm' });

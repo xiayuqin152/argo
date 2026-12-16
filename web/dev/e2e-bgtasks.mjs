@@ -194,16 +194,12 @@ try {
   await ev(`${historyEntry(wt)}.querySelector('.history-open').click()`);
   await until(`!!document.querySelector('[data-pane="transcript:${wt}"]')`, '历史条目打开对应轮次');
 
-  // FT20-05: a task without a lead that asks reaches the status bar.
+  // A task without a lead can finish blocked. It is not a user prompt.
   const asking = task('--team', 'nightly', '-w', proj, '--name', '提问', '问我一个问题');
   ok(run('task', 'wait', asking, '--timeout', '20').status === 3, '提问的任务结束本轮（wait 退出码 3）');
-  const waitingItem = `document.querySelector('[data-key="bgtasks-waiting"]')`;
-  await until(`${waitingItem}?.textContent === '1 个后台任务等你回答'`, '状态栏显示 1 个后台任务等你回答', 25000);
-  ok(await ev(`${waitingItem}.title.includes('提问：要不要改公共接口？')`), '悬停写出任务名和问题');
-  ok(await ev(`${taskRows}.length === 1 && ${taskRow(asking)}.title.includes('要不要改公共接口？')`), '需回答的任务留在侧栏并提供问题原文');
-  await shot('1280-statusbar-waiting');
-  await ev(`${waitingItem}.click()`);
-  await until(`!!document.querySelector('[data-pane="transcript:${asking}"]')`, '点状态栏打开提问任务的过程窗格');
+  await until(`!!${taskRow(asking)} && ${taskRow(asking)}.innerText.includes('受阻')`, '没有主会话的独立任务标记受阻', 25000);
+  ok(await ev(`!document.querySelector('[data-key="bgtasks-waiting"]') && !${taskRow(asking)}.title.includes('要不要改公共接口？')`), '状态栏与任务列表不要求用户回答');
+  await shot('1280-task-blocked');
 
   ok(errors.length === 0, '页面没有 JS 异常' + (errors.length ? '：' + errors.join(' | ') : ''));
   console.log('全部通过');
