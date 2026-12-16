@@ -569,8 +569,8 @@ type Stats struct {
 // the strings themselves, once per index entry. Shared symbol slices (the
 // f-watch blob-oid reuse) are counted per root, not deduplicated.
 const (
-	fileEstimateBytes   = 80 // fileData + its slice/map slots
-	symbolEstimateBytes = 64 // entry + its slice slot
+	fileEstimateBytes   = 120 // fileData + its slice/map slots
+	symbolEstimateBytes = 64  // entry + its slice slot
 )
 
 // Stats sums the precomputed metadata of each immutable root snapshot in

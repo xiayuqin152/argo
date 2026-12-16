@@ -19,14 +19,14 @@ import (
 //
 //	"LOOMIDX\n" version root device inode
 //	nStrings  { len bytes }...          string table, index 0 is ""
-//	nFiles    { path lang mtime size blob readState nSyms { name container kind line col }... }...
+//	nFiles    { path lang device inode mtime size ctime staged blob readState nSyms { name container kind line col }... }...
 //	crc32(IEEE) of everything before, 4 bytes little endian
 //
 // Strings are referenced by table index. Bump formatVersion on any encoding
 // or extractor change so stale caches are rebuilt.
 const (
 	storeMagic    = "LOOMIDX\n"
-	formatVersion = 6
+	formatVersion = 7
 	storeFile     = "index.bin"
 )
 
@@ -79,15 +79,19 @@ func encodeIndexParts(files []*fileData) ([]string, []byte) {
 	idx := make(map[string]uint64, estStrs)
 	idx[""] = 0
 	t := strTable{idx: idx, list: list}
-	body := make([]byte, 0, 16+len(files)*24+totalSyms*12)
+	body := make([]byte, 0, 16+len(files)*40+totalSyms*12)
 	body = binary.AppendUvarint(body, uint64(len(files)))
 	for _, f := range files {
 		body = binary.AppendUvarint(body, t.id(f.path))
 		body = binary.AppendUvarint(body, t.id(string(f.lang)))
+		body = binary.AppendUvarint(body, f.dev)
+		body = binary.AppendUvarint(body, f.ino)
 		body = binary.AppendVarint(body, f.mtime)
 		body = binary.AppendVarint(body, f.size)
+		body = binary.AppendVarint(body, f.ctime)
+		body = binary.AppendUvarint(body, t.id(f.staged))
 		body = binary.AppendUvarint(body, t.id(f.blob))
-		body = append(body, byte(f.read))
+		body = append(body, byte(f.read.Load()))
 		body = binary.AppendUvarint(body, uint64(len(f.syms)))
 		for _, s := range f.syms {
 			body = binary.AppendUvarint(body, t.id(s.name))
@@ -284,11 +288,15 @@ func decodeIndex(root string, dir directoryID, maxFileSize int64, data []byte) (
 	}
 	files := make(map[string]*fileData, nFiles)
 	for i := uint64(0); i < nFiles && d.err == nil; i++ {
-		f := &fileData{path: str(), lang: Lang(str()), mtime: d.varint(), size: d.varint(), blob: str()}
-		f.read = readState(d.byte1())
-		if f.read > readFailed {
+		f := &fileData{path: str(), lang: Lang(str())}
+		f.dev, f.ino = d.uvarint(), d.uvarint()
+		f.mtime, f.size, f.ctime = d.varint(), d.varint(), d.varint()
+		f.staged, f.blob = str(), str()
+		state := d.byte1()
+		if state > readRecent {
 			return nil, errIncompatible
 		}
+		f.read.Store(uint32(state))
 		n := d.uvarint()
 		if n > uint64(len(d.b)) {
 			return nil, errIncompatible
@@ -306,7 +314,7 @@ func decodeIndex(root string, dir directoryID, maxFileSize int64, data []byte) (
 			f.syms[k] = newEntry(name, cont, kind, int(line), int(col))
 			f.symBytes += uint64(len(name)+len(cont)) + symbolEstimateBytes
 		}
-		if (f.read == readTooLarge) == (f.size > maxFileSize) {
+		if (state == readTooLarge) == (f.size > maxFileSize) {
 			files[f.path] = f
 		}
 	}

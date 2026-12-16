@@ -110,7 +110,7 @@ func matchesBlobWith(content []byte, oid string, h1, h256 hash.Hash) bool {
 func needsSymbolReuse(jobs []syncJob) bool {
 	for i := range jobs {
 		j := &jobs[i]
-		if j.blob != "" && (j.old == nil || j.old.blob != j.blob) {
+		if j.blob != "" && (j.old == nil || j.old.staged != j.blob) {
 			return true
 		}
 	}
@@ -127,7 +127,7 @@ func shareSymbols(jobs []syncJob, main *snapshot) {
 	}
 	for i := range jobs {
 		j := &jobs[i]
-		if j.blob != "" && (j.old == nil || j.old.blob != j.blob) {
+		if j.blob != "" && (j.old == nil || j.old.staged != j.blob) {
 			j.base = byBlob[blobKey{blob: j.blob, lang: LangOf(j.path)}]
 		}
 	}

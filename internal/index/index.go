@@ -61,32 +61,47 @@ type entry struct {
 	kind      Kind
 }
 
-type readState byte
-
 const (
-	readComplete readState = iota // includes binary files and files without symbols
+	readComplete = iota // includes binary files and files without symbols
 	readTooLarge
 	readFailed // keep the previous symbols, retry when this path is next examined
+	readRecent // read in the same clock tick as the write, recheck even on a stat hit
 )
 
-// fileData is the immutable per-file record. A snapshot shares fileData
-// values with the next snapshot; updates replace whole records.
+// An editor can preserve size and mtime across either a rename or an
+// in-place save. Check the file identity and the inode change time too.
+type fileVersion struct {
+	dev, ino    uint64
+	mtime, size int64
+	ctime       int64
+}
+
+func versionOf(info os.FileInfo) fileVersion {
+	st := info.Sys().(*syscall.Stat_t)
+	return fileVersion{
+		dev: uint64(st.Dev), ino: uint64(st.Ino),
+		mtime: info.ModTime().UnixNano(), size: info.Size(), ctime: fileCtime(st),
+	}
+}
+
+// Snapshots share immutable file versions and symbols. Only readRecent
+// can become readComplete in place, while a save may be encoding it.
 type fileData struct {
+	fileVersion
 	path     string // root-relative, forward slashes
 	lang     Lang
-	mtime    int64 // UnixNano
-	size     int64
-	read     readState
+	read     atomic.Uint32
+	staged   string // last observed index oid, even when the worktree differs
 	blob     string // verified Git blob oid of the extracted content; empty for dirty/untracked files
 	syms     []entry
 	symBytes uint64 // precomputed symbol estimate for O(Roots) Manager.Stats
 }
 
-func (f *fileData) reusable(limit int64, blob string) bool {
+func (f *fileData) reusable(limit int64, staged string) bool {
 	if f.size > limit {
-		return f.read == readTooLarge
+		return f.read.Load() == readTooLarge
 	}
-	return f.read == readComplete && (blob == "" || f.blob == blob)
+	return f.read.Load() == readComplete && f.staged == staged
 }
 
 // nameRef is a pointer-free index entry (16 bytes, zero GC pointer scanning)
@@ -514,9 +529,9 @@ type syncResult struct {
 
 // sync brings the index up to date. With paths == nil it re-lists the whole
 // root (first build, branch switch); otherwise only the given absolute or
-// root-relative paths (files or directories) are re-examined. Unchanged
-// files (same mtime and size) are not read again. Cancellation keeps every
-// file processed so far and returns ctx.Err().
+// root-relative paths (files or directories) are re-examined. Stable file
+// versions need no reread. Cancellation keeps every file processed so far
+// and returns ctx.Err().
 func (x *rootIndex) sync(ctx context.Context, paths []string) error {
 	x.opMu.Lock()
 	defer x.opMu.Unlock()
@@ -778,7 +793,13 @@ nextPath:
 	}
 	jobs := make([]syncJob, 0, len(want))
 	for p := range want {
-		jobs = append(jobs, syncJob{path: p, old: x.files[p], blob: l.blobs[p]})
+		old, blob := x.files[p], l.blobs[p]
+		if old != nil && rels[p] && blob == "" {
+			// Known edits skip Git listing. Recheck the last candidate
+			// against the worktree bytes before sharing any symbols.
+			blob = old.staged
+		}
+		jobs = append(jobs, syncJob{path: p, old: old, blob: blob})
 	}
 	sort.Slice(jobs, func(i, j int) bool { return jobs[i].path < jobs[j].path })
 	return jobs, removed, limits, nil
@@ -870,7 +891,7 @@ type indexWorkerScratch struct {
 	h256    hash.Hash
 }
 
-// examine stats one file and re-extracts it when mtime or size changed.
+// examine stats one file and re-extracts it when its version changed.
 func (x *rootIndex) examine(j syncJob) syncResult {
 	return x.examineWithScratch(j, nil)
 }
@@ -882,37 +903,41 @@ func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncRe
 	if err != nil || lang == "" || !info.Mode().IsRegular() {
 		return syncResult{path: j.path, changed: j.old != nil}
 	}
-	mtime, size := info.ModTime().UnixNano(), info.Size()
-	if j.old != nil && j.old.mtime == mtime && j.old.size == size && j.old.reusable(x.cfg.maxFileSize, j.blob) {
+	version := versionOf(info)
+	if j.old != nil && j.old.fileVersion == version && j.old.reusable(x.cfg.maxFileSize, j.blob) {
 		return syncResult{path: j.path, fd: j.old}
 	}
-	fd := &fileData{path: j.path, lang: lang, mtime: mtime, size: size}
-	if size > x.cfg.maxFileSize {
-		fd.read = readTooLarge
+	fd := &fileData{path: j.path, lang: lang, fileVersion: version, staged: j.blob}
+	if fd.size > x.cfg.maxFileSize {
+		fd.read.Store(readTooLarge)
 		return syncResult{path: j.path, fd: fd, changed: true}
 	}
 	var bufPtr *[]byte
 	if sc != nil {
 		bufPtr = &sc.readBuf
 	}
+	beforeRead := fileClock()
 	content, info2, ok, err := readSourceInto(abs, x.cfg.maxFileSize, bufPtr)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return syncResult{path: j.path, changed: j.old != nil}
 		}
-		if j.old == nil || j.old.read == readFailed {
+		if j.old == nil || j.old.read.Load() == readFailed {
 			return syncResult{path: j.path, fd: j.old}
 		}
-		// A changed Git blob can be the only sign of an edit, and a
-		// subsequent path-only update won't have the blob to compare.
-		*fd = *j.old
-		fd.read = readFailed
+		// Preserve the last successful read and retry even on a stat hit.
+		fd.fileVersion, fd.blob = j.old.fileVersion, j.old.blob
+		fd.syms, fd.symBytes = j.old.syms, j.old.symBytes
+		fd.read.Store(readFailed)
 		return syncResult{path: j.path, fd: fd, changed: true}
 	}
 	if info2 != nil {
-		fd.mtime, fd.size = info2.ModTime().UnixNano(), info2.Size()
+		// A rename between Lstat and Open can change which file we read.
+		fd.fileVersion = versionOf(info2)
 		if fd.size > x.cfg.maxFileSize {
-			fd.read = readTooLarge
+			fd.read.Store(readTooLarge)
+		} else if fd.ctime >= beforeRead {
+			fd.read.Store(readRecent)
 		}
 	}
 	if ok {
@@ -940,6 +965,12 @@ func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncRe
 			fd.syms = toEntries(extractLang(lang, content))
 			fd.symBytes = sumSymbolBytes(fd.syms)
 		}
+	}
+	// Duplicate notifications must not discard the snapshot's name index.
+	if old := j.old; old != nil && old.read.Load() == readRecent && old.fileVersion == fd.fileVersion &&
+		old.staged == fd.staged && old.blob == fd.blob && slices.Equal(old.syms, fd.syms) {
+		old.read.Store(fd.read.Load())
+		return syncResult{path: j.path, fd: old}
 	}
 	// Deliberate skips (too large or binary) are cacheable.
 	return syncResult{path: j.path, fd: fd, changed: true}
