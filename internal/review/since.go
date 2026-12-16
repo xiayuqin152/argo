@@ -117,9 +117,25 @@ func (c Compare) diffEnv(ctx context.Context) ([]string, error) {
 	return append(cache.env, "GIT_INDEX_FILE="+cache.idx), nil
 }
 
+// A snapshot depends on every viewed path. Queue writers per repository
+// from reading the marks through taking the snapshot and saving any mark.
+// Readers and other repositories never wait for git under the notes lock.
+func (s *Service) lockReviewPoint(repo string) func() {
+	done := make(chan struct{})
+	if prev, ok := s.reviewWriters.Swap(repo, done); ok {
+		<-prev.(chan struct{})
+	}
+	return func() {
+		close(done)
+		s.reviewWriters.CompareAndDelete(repo, done)
+	}
+}
+
 // A repeated mark must not move the review point past unrelated changes.
 // Snapshot outside the notes lock, then save the mark and point together.
 func (s *Service) markViewed(ctx context.Context, repo, path, blob string) error {
+	unlock := s.lockReviewPoint(repo)
+	defer unlock()
 	marks, err := s.Notes.Viewed(repo)
 	if err != nil {
 		return err

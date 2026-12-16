@@ -507,7 +507,9 @@ func (s *Service) httpSetViewed(w http.ResponseWriter, r *http.Request) {
 	if req.Viewed && req.Ref == "" {
 		err = s.markViewed(r.Context(), top, req.Path, blob)
 	} else {
+		unlock := s.lockReviewPoint(top)
 		err = s.Notes.SetViewed(top, req.Path, blob)
+		unlock()
 	}
 	if err != nil {
 		fail(w, err)

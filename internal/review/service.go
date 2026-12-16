@@ -45,6 +45,8 @@ type Service struct {
 
 	hub hub
 
+	reviewWriters sync.Map // repository root → last queued writer's done channel
+
 	sendMu       sync.Mutex
 	pendingSends map[string]pendingSend // completed IDs keep only their expiry until the TTL
 
