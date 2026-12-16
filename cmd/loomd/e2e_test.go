@@ -318,6 +318,11 @@ var nextBuildDir string
 
 func nextLoomd(t *testing.T) string {
 	t.Helper()
+	// Package checks supply both releases so a historical binary upgrades
+	// to the exact candidate instead of the synthetic second build.
+	if path := os.Getenv("LOOM_TEST_UPDATE_BINARY"); path != "" {
+		return path
+	}
 	path, err := buildNext()
 	if err != nil {
 		t.Fatal(err)
