@@ -142,6 +142,48 @@ func TestTerminalContinueObserve(t *testing.T) {
 	}
 }
 
+func TestTerminalContinueAfterCLIRestart(t *testing.T) {
+	s := newContinueServer(t)
+	s.external = &externalWatch{}
+	u := &terminalUnmanaged{identity: storedWakeOrigin(), State: "error"}
+	info := ptyd.Info{ID: externalRun(u.identity.Engine, u.identity.Session), Alive: true}
+	dest := deliveryDestination{Kind: "tmux", SessionSource: "A", Native: "1:2"}
+	now := time.Now().UTC()
+	observe := func(at time.Time) []terminalWake {
+		t.Helper()
+		lead := model.Agent{Status: model.Failed, Upstream: true, StatusAt: at}
+		native := &unmanagedNative{Snap: &model.Snapshot{Agents: []model.Agent{lead}}}
+		if err := s.wakes.observeContinueAt(info, u, native, now, dest); err != nil {
+			t.Fatal(err)
+		}
+		return s.wakes.list(info.ID)
+	}
+	first := now.Add(-time.Minute)
+	items := observe(first)
+	if len(items) != 1 || items[0].Status != "pending" {
+		t.Fatal(items)
+	}
+	if err := s.wakes.cancelAt(info.ID, items[0].ID, dest); err != nil {
+		t.Fatal(err)
+	}
+	s.wakes.reload()
+	u.identity.PID++
+	u.identity.Start, u.identity.Started = "restarted", now
+	if got := observe(first); len(got) != 1 || got[0].Status != "cancelled" {
+		t.Fatalf("CLI restart rearmed a cancelled error: %+v", got)
+	}
+	if got := observe(now); len(got) != 2 || got[1].Status != "pending" || got[1].Origin != u.identity || got[1].Retry.AutoRound != 2 {
+		t.Fatalf("new failure lost its process or retry budget: %+v", got)
+	}
+	if got := observe(first); len(got) != 2 || got[1].Status != "pending" {
+		t.Fatalf("stale failure superseded a newer retry: %+v", got)
+	}
+	u.identity.PID++
+	if got := observe(now); len(got) != 2 || got[1].Status != "discarded" {
+		t.Fatalf("pending retry followed a replacement CLI: %+v", got)
+	}
+}
+
 func appendTerminalFailure(t *testing.T, e *env, root, engine, message string) time.Time {
 	t.Helper()
 	at := time.Now().UTC()
