@@ -151,11 +151,11 @@ func (e fileEditor) content(w http.ResponseWriter, r *http.Request) {
 	// out-of-workspace name that resolving this path cannot check.
 	f, err := openDownload(res.Real, e.markdownOnly)
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
-	defer f.Close()
 	current, _, err := readText(f)
+	f.Close() // Release the shared lock before sending the snapshot.
 	if err != nil {
 		failText(w, err)
 		return

@@ -52,7 +52,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	}
 	f, err := openDownload(real, owned)
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
 	defer f.Close()
@@ -175,9 +175,18 @@ func openDownload(real string, allowLinks bool) (*os.File, error) {
 		f.Close()
 		return nil, workspace.ErrForbidden
 	}
-	if st.Sys().(*syscall.Stat_t).Nlink != 1 && !allowLinks {
+	links := st.Sys().(*syscall.Stat_t).Nlink
+	if links != 1 && !allowLinks {
 		f.Close()
 		return nil, fmt.Errorf("%w: 工作区外（临时目录）的文件不允许有多个硬链接", workspace.ErrForbidden)
+	}
+	// installLinkedText edits the inode in place. Keep its aliases on one
+	// revision until Close, including across streamed download chunks.
+	if links > 1 {
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("无法锁定文件，请稍后读取：%w", err)
+		}
 	}
 	return f, nil
 }

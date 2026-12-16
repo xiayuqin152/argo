@@ -510,6 +510,52 @@ func TestMarkdownLinkedContent(t *testing.T) {
 	}
 }
 
+type linkedDownloadRecorder struct {
+	*httptest.ResponseRecorder
+	afterFirstWrite func()
+}
+
+func (w linkedDownloadRecorder) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	if w.Body.Len() == n {
+		w.afterFirstWrite()
+	}
+	return n, err
+}
+
+func TestMarkdownLinkedDownload(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path, other := filepath.Join(root, "guide.md"), filepath.Join(root, "other.md")
+	old := strings.Repeat("A", 128<<10)
+	draft := strings.Repeat("B", len(old))
+	for _, p := range []string{path, other} {
+		write(t, p, old)
+		if err := os.Link(p, p+".txt"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save := func(p string) int {
+		target := "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(p)
+		return e.do("PUT", target, map[string]string{"text": draft}, bearer, func(r *http.Request) {
+			r.Header.Set("If-Match", textRevision([]byte(old)))
+		}).Code
+	}
+	var during int
+	w := linkedDownloadRecorder{httptest.NewRecorder(), func() {
+		during = save(path)
+		if code := save(other); code != http.StatusOK {
+			t.Errorf("PUT of unrelated file during download: %d", code)
+		}
+	}}
+	e.s.download(w, httptest.NewRequest("GET", downloadURL(ws, path+".txt", ""), nil))
+	if body := w.Body.String(); w.Code != http.StatusOK || body != old || during != http.StatusConflict {
+		t.Fatalf("download: %d, A=%d B=%d, concurrent PUT: %d", w.Code, strings.Count(body, "A"), strings.Count(body, "B"), during)
+	}
+	if code := save(path); code != http.StatusOK {
+		t.Fatalf("PUT after download: %d", code)
+	}
+}
+
 func TestMarkdownContentMetadata(t *testing.T) {
 	e, root, ws := newExplorerEnv(t)
 	for _, linked := range []bool{false, true} {
@@ -632,9 +678,10 @@ func (f textLinkedIO) Sync() error {
 }
 
 func TestInstallLinkedMarkdown(t *testing.T) {
+	e, dir, ws := newExplorerEnv(t)
 	for _, scenario := range []string{"success", "external-before", "external-after-backup", "replacement-before", "symlink-before", "readonly-before", "locked", "backup-collision", "partial-write", "truncate-error", "sync-error", "external-after-write", "replacement-after-write"} {
 		t.Run(scenario, func(t *testing.T) {
-			root := t.TempDir()
+			root := filepath.Join(dir, scenario)
 			p, alias := filepath.Join(root, "guide.md"), filepath.Join(root, "alias.md")
 			const original, draft, external = "original content to preserve\n", "draft\n", "external change\n"
 			write(t, p, original)
@@ -679,6 +726,17 @@ func TestInstallLinkedMarkdown(t *testing.T) {
 			}
 			file := textLinkedIO{File: f}
 			switch scenario {
+			case "success":
+				file.truncate = func(n int64) error {
+					// WriteAt has replaced the prefix, but the old tail is still on disk.
+					content := "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(alias)
+					for _, target := range []string{content, downloadURL(ws, alias, "")} {
+						if w := e.do("GET", target, nil, bearer); w.Code != http.StatusConflict {
+							t.Errorf("mid-save GET %s: %d %s", target, w.Code, w.Body)
+						}
+					}
+					return f.Truncate(n)
+				}
 			case "external-before":
 				write(t, alias, external)
 			case "external-after-backup":
