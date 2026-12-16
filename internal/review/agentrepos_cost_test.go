@@ -77,10 +77,10 @@ func TestTouchedReposGitWorkScalesWithReflogs(t *testing.T) {
 		}
 		f.Close()
 	}
-	// Four HEAD reflogs plus one repoIn per checkout, even when the
-	// worktree is reached by multiple directories and a commit.
-	if counts[0] > 7 || counts[1] != 3 {
-		t.Fatalf("git subprocesses cold=%d warm=%d; want at most 7 cold reads and 3 checkout checks when warm", counts[0], counts[1])
+	// Only exp's log has a recent commit. Each touched checkout needs
+	// one repoIn, even when reached by multiple directories and a commit.
+	if counts[0] > 4 || counts[1] != 3 {
+		t.Fatalf("git subprocesses cold=%d warm=%d; want at most 4 cold reads and 3 checkout checks when warm", counts[0], counts[1])
 	}
 }
 
@@ -187,6 +187,25 @@ func TestCommittedInSkipsUnchangedWorktreeCreation(t *testing.T) {
 	}
 }
 
+func TestCommittedInOlderRunAndNewCommit(t *testing.T) {
+	e := newRootEnv(t)
+	now := time.Now().Truncate(time.Second)
+	earlier := now.Add(-time.Hour)
+	gitAt(t, e.pack, earlier, "commit", "--allow-empty", "-qm", "earlier run")
+	gitAt(t, e.pack, earlier.Add(-time.Minute), "commit", "--allow-empty", "-qm", "clock moved back")
+	current := []span{{now, now}}
+	if committedIn(t.Context(), e.pack, current) || committedIn(t.Context(), e.idle, current) {
+		t.Fatal("old commits counted in the current run")
+	}
+	if !committedIn(t.Context(), e.pack, []span{{earlier, earlier}}) {
+		t.Fatal("an older run lost its commit at the span boundary")
+	}
+	gitAt(t, e.idle, now, "commit", "--allow-empty", "-qm", "new commit")
+	if !committedIn(t.Context(), e.idle, current) {
+		t.Fatal("appending a commit did not invalidate the old log result")
+	}
+}
+
 func TestReflogPrefilterKeepsGitFallbacks(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "logs", "HEAD")
@@ -197,29 +216,30 @@ func TestReflogPrefilterKeepsGitFallbacks(t *testing.T) {
 		"cherry-pick: new", "revert: new", "reset: ambiguous\tseparator",
 	} {
 		write(t, path, header+"\t"+message+"\n")
-		if !reflogMayContainCommit(dir) {
+		if _, needGit := scanReflog(dir, time.Time{}); !needGit {
 			t.Errorf("Git must decide %q", message)
 		}
 	}
 	for _, raw := range []string{
+		strings.Replace(header, "> 1 ", "> bad ", 1) + "\tcommit: invalid timestamp\n",
 		strings.Repeat(header+"\treset: moving to HEAD\n", maxReflog+1),
 		header + "\treset: " + strings.Repeat("x", 128<<10) + "\n",
 	} {
 		write(t, path, raw)
-		if !reflogMayContainCommit(dir) {
-			t.Fatal("bounded scan must leave long logs/records to Git")
+		if _, needGit := scanReflog(dir, time.Now()); !needGit {
+			t.Fatal("bounded scan must leave uncertain or long records to Git")
 		}
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if reflogMayContainCommit(dir) {
+	if _, needGit := scanReflog(dir, time.Time{}); needGit {
 		t.Fatal("absent reflog has no commits")
 	}
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if !reflogMayContainCommit(dir) {
+	if _, needGit := scanReflog(dir, time.Time{}); !needGit {
 		t.Fatal("unreadable log must retain Git's existing failure path")
 	}
 }
