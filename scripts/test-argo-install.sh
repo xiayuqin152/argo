@@ -139,10 +139,10 @@ run_installer 'proxy for download and service' 0 --host 'one machine' --proxy=ht
 [ "$(cat "$work/proxy")" = https://proxy.example:3128 ] || fail 'proxy missing from initial download'
 [ "$(cat "$work/setup-args")" = "$(printf '<%s>\n' setup --host 'one machine' --proxy https://proxy.example:3128)" ] || fail 'proxy not forwarded'
 assert_persistent amd64
-run_installer 'amd64 setup with arguments' 0 --rg-tarball 'offline files/rg.tar.gz' --host '' --vscode-tarball "$work/*"
+run_installer 'amd64 setup with arguments' 0 --rg-tarball 'offline files/rg.tar.gz' --host '' --confirm-terminals "$work/*"
 url_base=https://github.com/xiayuqin152/argo/releases/download/v1.0.90
 [ "$(cat "$work/url")" = "$url_base/argo-linux-amd64" ] || fail 'incorrect amd64 release URL'
-printf '<%s>\n' setup --rg-tarball 'offline files/rg.tar.gz' --host '' --vscode-tarball "$work/*" > "$work/expected"
+printf '<%s>\n' setup --rg-tarball 'offline files/rg.tar.gz' --host '' --confirm-terminals "$work/*" > "$work/expected"
 cmp -s "$work/expected" "$work/setup-args" || fail 'setup arguments changed'
 assert_persistent amd64
 

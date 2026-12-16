@@ -39,7 +39,6 @@ check-privacy:
 	python3 -m unittest scripts/privacy_check_test.py
 
 check-js:
-	node --test vscode-ext/loom-bridge/test/*.test.js
 	node --experimental-vm-modules --test $(UNIT_JS_TESTS)
 
 check-js-browser:

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,7 +24,6 @@ import (
 	"loom/internal/gitx"
 	"loom/internal/review"
 	"loom/internal/workspace"
-	vscodeext "loom/vscode-ext"
 )
 
 const textMaxBytes = 1 << 20
@@ -553,16 +553,12 @@ func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, textSnapshot{Text: text, Revision: textRevision([]byte(text))})
 }
 
-// The file editor and loom-bridge share the exact vendored Mermaid release.
-// This serves its already-embedded bytes; no second copy or CDN is needed.
+//go:embed mermaid/mermaid.min.js
+var mermaidJS []byte
+
 func (s *Server) markdownMermaid(w http.ResponseWriter, r *http.Request) {
-	b, err := vscodeext.LoomBridge.ReadFile("loom-bridge/mermaid.min.js")
-	if err != nil {
-		fail(w, err)
-		return
-	}
 	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
-	w.Write(b)
+	w.Write(mermaidJS)
 }
