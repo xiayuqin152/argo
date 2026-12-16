@@ -216,14 +216,16 @@ func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info pty
 			fail(w, err)
 			return false
 		}
+		// Discovery may just have identified the parent as a CLI. When it
+		// also names the session it will still hold it after its child exits.
+		if wrapper := fg.wrapper; wrapper.PID != 0 {
+			adoptRefuse(w, "wrapper", fmt.Sprintf("它由 %s（进程 %d）启动，%s 的参数里也带着这个会话；CLI 退出后会话仍被它占着，无法转托管。请在终端里退出 %s 后，从会话库「恢复」", wrapper.Name, wrapper.PID, wrapper.Name, wrapper.Name))
+			return false
+		}
 		u := fg.agent
 		if u == nil || !origin.Matches(u.identity) || original.Session.Source != u.Session.Source ||
 			original.ownerPID != u.ownerPID || original.ownerStart != u.ownerStart {
 			adoptRefuse(w, "no_session", "原终端的前台进程或会话已变化，已停止转托管")
-			return false
-		}
-		if wrapper := fg.wrapper; wrapper.PID != 0 {
-			adoptRefuse(w, "wrapper", fmt.Sprintf("它由 %s（进程 %d）启动，%s 的参数里也带着这个会话；CLI 退出后会话仍被它占着，无法转托管。请在终端里退出 %s 后，从会话库「恢复」", wrapper.Name, wrapper.PID, wrapper.Name, wrapper.Name))
 			return false
 		}
 		if fg.pid != origin.PID || fg.start != origin.Start {

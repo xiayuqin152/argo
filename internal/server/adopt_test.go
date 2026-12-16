@@ -236,6 +236,7 @@ func TestAdoptRechecksForeground(t *testing.T) {
 		{"unproven binding", "lock", "no_session", func(f *takeoverForeground) { f.agent.identity = terminalAgentIdentity{} }},
 		{"session-bearing wrapper", "lock", "wrapper", func(f *takeoverForeground) {
 			f.wrapper = providers.ForegroundProcess{PID: 2, Name: "cc-loop"}
+			f.agent.identity.PID = f.wrapper.PID // learned during the preflight
 		}},
 		{"working", "lock", "busy", func(f *takeoverForeground) { f.agent.State = "working" }},
 		{"shell during screen", "screen", "no_session", func(f *takeoverForeground) { f.agent = nil }},
