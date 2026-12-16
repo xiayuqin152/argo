@@ -15,15 +15,18 @@ const attributeText = value => String(value).replaceAll('&', '&amp;').replaceAll
 // parsing an active document. Only locate tags here; the native inert parser
 // still parses their attributes, including entities and quoted '>' characters.
 function documentAttributes(text, warnings) {
-  const result = {}, lower = text.replace(/[A-Z]/g, c => c.toLowerCase());
+  const result = {};
+  // Avoid lowercasing every byte of embedded data URLs. Only tag names
+  // need a case-insensitive comparison.
+  const rawEnd = /<\/([a-z]+)(?=[\t\n\r\f />]|$)/ig;
   let i = 0, depth = 0, raw = '';
   while (i < text.length) {
     if (raw) {
-      const close = lower.indexOf('</' + raw, i);
-      if (close < 0) break;
-      i = close + 2 + raw.length;
-      if (!/[\t\n\r\f />]/.test(text[i] || '>')) continue;
-      i = close; raw = '';
+      rawEnd.lastIndex = i;
+      let close;
+      while ((close = rawEnd.exec(text)) && close[1].toLowerCase() !== raw) { /* skip other closing tags */ }
+      if (!close) break;
+      i = close.index; raw = '';
     }
     const start = text.indexOf('<', i);
     if (start < 0) break;
