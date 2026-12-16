@@ -175,6 +175,30 @@ func TestPreviewDeepPathAndReplacement(t *testing.T) {
 	}
 }
 
+func TestPreviewNestedRepository(t *testing.T) {
+	e := newRootEnv(t)
+	const name = "子 仓库[1]"
+	nested := newRepo(t, filepath.Join(e.exp, name))
+	run(t, e.exp, "--literal-pathspecs", "add", "--", name)
+	write(t, filepath.Join(nested, "新 文件.txt"), "child only\n")
+
+	for _, tc := range []struct{ repo, path, status, want string }{
+		{e.exp, name, "A", "+Subproject commit " + run(t, nested, "rev-parse", "HEAD")},
+		{nested, "新 文件.txt", "?", "+child only\n"},
+	} {
+		e.pack = tc.repo
+		var list filesResponse
+		query := q("ws", e.ws.ID, "repo", tc.repo)
+		if code := e.do(t, "GET", "/api/review/files?"+query, nil, &list); code != 200 ||
+			len(list.Files) != 1 || list.Files[0].Path != tc.path || list.Files[0].Status != tc.status {
+			t.Fatalf("list for %q: HTTP %d %+v", tc.path, code, list.Files)
+		}
+		if got := e.preview(t, tc.path, tc.status); !strings.Contains(got.Patch, tc.want) {
+			t.Errorf("patch for %q: %q", tc.path, got.Patch)
+		}
+	}
+}
+
 func TestPreviewComparedVersions(t *testing.T) {
 	e := newRootEnv(t)
 	const path = "src/app.go"

@@ -518,16 +518,17 @@ func filePathspecs(paths []string) []string {
 			}
 		}
 	}
+	escape := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[")
 	specs := make([]string, 0, 2*len(paths))
 	for _, p := range paths {
 		if !parents[p] {
-			specs = append(specs, ":(literal)"+p, ":(exclude,literal)"+p+"/")
+			// A trailing slash also excludes a gitlink at p. Match only descendants.
+			specs = append(specs, ":(literal)"+p, ":(exclude,glob)"+escape.Replace(p)+"/**")
 			continue
 		}
-		// Excluding p/ would hide a selected child too. An escaped glob
+		// Excluding p/** would hide a selected child too. An escaped glob
 		// matches the exact name, plus its own spelling as a literal. Pick
 		// a spelling we can safely exclude, even for names like [\a]bc.
-		escape := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[")
 		first, tail := "\\"+p[:1], escape.Replace(p[1:])
 		for chars := first; ; chars += first {
 			pattern := "[" + chars + "]" + tail
