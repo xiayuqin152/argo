@@ -822,8 +822,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
     & .ws-agents-toggle {
       display: inline-grid; place-items: center; flex: none;
       font-size: var(--fs-md); color: var(--muted-foreground); font-variant-numeric: tabular-nums;
-      min-width: 18px; min-height: 25px; border-radius: 7px;
-      & svg { display: none; }
+      min-width: 24px; min-height: 25px; border-radius: 7px;
       &:hover { background: var(--secondary); color: var(--foreground); }
     }
   }

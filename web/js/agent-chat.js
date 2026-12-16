@@ -233,16 +233,13 @@ function foldTurnProcessRows(rows, turnId = '', turnLive = false, turnRunning = 
     });
     seg = [];
   };
+  // Only the CLI's explicit progress updates may be folded into a step.
+  // Keep the latest message, attachments and unclassified replies readable.
+  const lastMessage = rows.findLastIndex(isVisibleTurnMessage);
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
-    if (row.delegate) {
-      flush(row.at);
-      const group = out.at(-1);
-      if (group?.kind === 'delegations') group.children.push(row);
-      else out.push({ id: `delegations:${row.id}`, kind: 'delegations', children: [row] });
-      continue;
-    }
-    if (isTurnActivity(row)) {
+    if (isTurnActivity(row) || (i < lastMessage && row.type === 'message' && row.phase === 'commentary'
+      && !row.images?.length && (seg.length || isTurnActivity(rows[i + 1])))) {
       seg.push(row);
       continue;
     }
@@ -429,7 +426,7 @@ export class AgentChat {
     this.list.addEventListener('keydown', (e) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.isComposing || e.keyCode === 229) return;
       const parentEl = (el) => el?.parentElement || el?.parentNode || null;
-      const isDisclosure = (el) => el?.tagName === 'DETAILS' && (el.classList?.contains?.('chat-tool') || el.classList?.contains?.('chat-process') || el.classList?.contains?.('chat-raw') || el.classList?.contains?.('chat-event-details') || el.classList?.contains?.('delegate-row'));
+      const isDisclosure = (el) => el?.tagName === 'DETAILS' && (el.classList?.contains?.('chat-tool') || el.classList?.contains?.('chat-process') || el.classList?.contains?.('chat-raw') || el.classList?.contains?.('chat-event-details') || el.classList?.contains?.('delegate-row') || el.classList?.contains?.('delegate-group'));
       const directSummary = (det) => {
         for (const c of det?.children || []) if (c.tagName === 'SUMMARY') return c;
         return null;
@@ -2364,7 +2361,11 @@ export class AgentChat {
       const child = children[i];
       if (child.type !== 'message' && !isUserNotice(child)) nonMsg.push(child);
     }
-    const foldedRows = foldTurnProcessRows(children, turnId, turnLive, turnRunning);
+    // A dispatch can outlive the answer. Keep one live progress section at
+    // the end of its own turn, even when more steps arrive between calls.
+    const calls = nonMsg.filter(row => row.delegate);
+    const timeline = calls.length ? children.filter(row => !row.delegate) : children;
+    const foldedRows = foldTurnProcessRows(timeline, turnId, turnLive, turnRunning);
     let turnImages = [];
     let turnImgTools = null;
     if (typeof chatImageURL === 'function' && nonMsg.length) {
@@ -2426,6 +2427,7 @@ export class AgentChat {
         key: turnImages.map((e) => e.key).join('\0'),
       });
     }
+    if (calls.length) displayRows.push({ id: `delegations:${turnId}`, kind: 'delegations', children: calls });
     if (changes) displayRows.push({ id: `turn-changes:${turnId}`, kind: 'turn-changes', changes });
     this.reparentTurnNodes(parent, displayRows);
     this.syncNodes(parent, displayRows, (it, previous) => {

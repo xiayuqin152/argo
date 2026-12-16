@@ -16,14 +16,32 @@ function nativeTone(member) {
   return 'done';
 }
 
+const dispatchKey = ({ id, task }) => id && (task ? id : 'native:' + id);
+
+// Group only inside one answer. Each dispatch keeps its original transcript
+// ID for inspection, including when the same worker gets another instruction.
+export function delegationThreads(calls) {
+  const threads = new Map();
+  for (const call of calls) {
+    const key = dispatchKey(call.delegate) || call;
+    let thread = threads.get(key);
+    if (!thread) {
+      thread = { id: call.id, children: [] };
+      threads.set(key, thread);
+    }
+    thread.children.push(call);
+  }
+  return [...threads.values()];
+}
+
 // A follow-up shares its worker's ID. Only its latest dispatch may show
 // current progress. The previous dispatch keeps its original receipt.
 export function projectDelegations(calls, card, tasks, run) {
   if (!run || card?.run !== run) card = null;
   const last = new Map(), live = new Map();
   for (const call of calls) {
-    const d = call.delegate;
-    if (d.id) last.set(d.task ? d.id : 'native:' + d.id, call);
+    const key = dispatchKey(call.delegate);
+    if (key) last.set(key, call);
   }
   for (const m of nativeMembers(card)) {
     const call = last.get('native:' + m.id);

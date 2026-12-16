@@ -480,7 +480,7 @@ test('workspace Agent disclosure keeps keyboard focus and native click semantics
   const build = (agentOpen) => {
     const calls = [];
     const toggle = vm.runInNewContext(source, { ...page.sandbox,
-      items: [{}], agentOpen, sessionMode: true, ws: { id: 'w' }, hostID: 'owner-host', multi: true,
+      items: [{}], agentOpen, sessionMode: true, working: 1, activityTitle: '1 个进行中，共 1 个会话', ws: { id: 'w' }, hostID: 'owner-host', multi: true,
       rid: (kind, id) => `${kind}:owner-host:${id}`, toggleWorkspace: () => calls.push(agentOpen), stamp: (node) => node,
     });
     return { toggle, calls };

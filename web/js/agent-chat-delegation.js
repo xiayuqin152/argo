@@ -4,7 +4,7 @@ import { app } from './state.js';
 import { activeHostID } from './host-client.js';
 import { bgTasks, openBgTask } from './bgtasks.js';
 import { chatElapsed } from './agent-chat-tools-model.js';
-import { projectDelegations, delegationProgress, isOngoing, sessionDelegates, delegateBatches } from './agent-chat-delegation-model.js';
+import { delegationThreads, projectDelegations, delegationProgress, isOngoing, sessionDelegates, delegateBatches } from './agent-chat-delegation-model.js';
 
 function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
@@ -62,9 +62,10 @@ class DelegateRow {
       else bus.emit('show-delegates');
     } }, '查看执行过程');
     this.retry = h('button.delegate-more', { type: 'button', onclick: () => { this.error = null; this.show(); } }, '重试');
+    this.receipts = h('div.delegate-receipts');
     this.body = h('div.delegate-detail',
       h('div.delegate-text', task, h('section', this.step, this.report)),
-      h('div.delegate-actions', this.retry, this.compare, this.more));
+      h('div.delegate-actions', this.retry, this.compare, this.more), this.receipts);
     this.el.append(this.body);
   }
   canRead() {
@@ -88,14 +89,8 @@ class DelegateRow {
     this.compare.hidden = !prompt && !canRead;
     this.more.hidden = !canRead;
     setText(this.more, row.task ? '查看执行过程' : '查看全部子代理');
-    if (waiting) {
-      this.raw?.remove();
-      this.raw = null;
-    } else if (this.raw?.chatItem !== row.tool) {
-      const raw = this.chat.itemNode(row.tool, this.raw);
-      if (this.raw) this.raw.replaceWith(raw); else this.body.append(raw);
-      this.raw = raw;
-    }
+    this.chat.syncNodes(this.receipts, waiting ? [] : this.el.chatItem.children,
+      (tool, previous) => this.chat.itemNode(tool, previous), null, true);
     if (pending && !this.read) this.load(row.id);
   }
   async load(id) {
@@ -146,7 +141,7 @@ export class ChatDelegations {
     const body = h('div.delegate-list');
     const group = h('details.delegate-group',
       h('summary', h('span.delegate-light', { 'aria-hidden': 'true' }),
-        title, fraction, count, duration, icon('chevron'), current), body, extra);
+        title, fraction, current, count, duration, icon('chevron')), body, extra);
     group.duration = duration;
     group.fraction = fraction;
     group.heading = title;
@@ -184,7 +179,7 @@ export class ChatDelegations {
     if (left > 0) setText(group.more, `再显示 ${Math.min(12, left)} 项`);
   }
   updateGroup(group, children) {
-    this.chat.syncNodes(group.roster, children, () => new DelegateRow(this.chat).el, () => true, true);
+    this.chat.syncNodes(group.roster, delegationThreads(children), () => new DelegateRow(this.chat).el, () => true, true);
     return true;
   }
   updateJump() {
@@ -245,15 +240,23 @@ export class ChatDelegations {
       this.rows = rows;
       this.calls = Array.from(chat.list.querySelectorAll('.chat-turn-body > .delegate-group'));
     }
-    const projected = projectDelegations(this.rows.map(row => row.el.chatItem), card, tasks || [], run);
-    this.rows.forEach((row, i) => row.update(projected[i]));
+    const threads = this.rows.map(row => row.el.chatItem.children);
+    const projected = projectDelegations(threads.map(calls => calls.at(-1)), card, tasks || [], run);
+    this.rows.forEach((row, i) => {
+      const entry = projected[i], first = threads[i][0].delegate;
+      if (threads[i].length > 1) {
+        entry.title = first.title;
+        entry.model ||= first.model;
+      }
+      row.update(entry);
+    });
     const linked = new Set(projected.filter(row => row.id).map(row => row.task ? row.id : 'native:' + row.id));
     const batches = delegateBatches(this.roster, linked, this.projection.groups);
     const groups = new Set(this.calls);
     for (const group of this.calls) group.additional = [];
     for (const [id, rows] of batches) {
       const turn = id && Array.from(chat.list.children).find(node => node.dataset.id === id);
-      let group = turn && this.calls.findLast(g => turn.contains(g));
+      let group = turn && this.calls.find(g => turn.contains(g));
       if (!group) {
         group = this.standalone.get(id);
         if (!group) {
@@ -262,7 +265,7 @@ export class ChatDelegations {
           this.standalone.set(id, group);
         }
         if (turn) {
-          if (group.parentNode !== turn) turn._turnBody.before(group);
+          if (group.parentNode !== turn) turn._turnBody.after(group);
         } else if (!group.isConnected) chat.list.after(group);
         groups.add(group);
       }
@@ -287,7 +290,7 @@ export class ChatDelegations {
       if (group.dataset.tone !== tone) group.dataset.tone = tone;
       const focus = rows.find(row => row.preview) || rows.find(isOngoing);
       group.activeTitle = focus?.title;
-      setText(group.heading, total === 1 ? rows[0].title : '并行任务');
+      setText(group.heading, total === 1 ? rows[0].title : '子任务');
       setText(group.fraction, total === 1 ? '' : `${done}/${total} 完成`);
       const current = [total > 1 && focus?.title, focus?.preview].filter(Boolean).join(' · ');
       setText(group.current, current);
