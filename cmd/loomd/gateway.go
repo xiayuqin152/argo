@@ -567,21 +567,27 @@ func removeUnit(name string, stop bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if _, err := os.Stat(path); err != nil {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return false, nil
+	} else if err != nil {
+		return false, err
 	}
-	_, haveSystemctl := exec.LookPath("systemctl")
-	if haveSystemctl == nil {
+	_, lookupErr := exec.LookPath("systemctl")
+	if lookupErr == nil {
 		if stop {
-			runQuiet("systemctl", "--user", "stop", name)
+			if err := runQuiet("systemctl", "--user", "stop", name); err != nil {
+				return false, err
+			}
 		}
-		runQuiet("systemctl", "--user", "disable", name)
+		if err := runQuiet("systemctl", "--user", "disable", name); err != nil {
+			return false, err
+		}
 	}
 	if err := os.Remove(path); err != nil {
 		return false, err
 	}
-	if haveSystemctl == nil {
-		runQuiet("systemctl", "--user", "daemon-reload")
+	if lookupErr == nil {
+		return true, runQuiet("systemctl", "--user", "daemon-reload")
 	}
 	return true, nil
 }

@@ -469,6 +469,33 @@ echo "%[1]s $*" >> "%[2]s"
 	}
 }
 
+func TestAutostartRollbackReportsBothFailures(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := newOldMachine(t, true)
+	m.oldAutostart(true)
+	m.installNew(t)
+	tool := filepath.Join(m.base, "tools", "systemctl")
+	m.write(tool, `#!/bin/sh
+case "$*" in
+  "--user disable loomd.service") exit 23;;
+  "--user disable argo.service") exit 27;;
+esac
+`, 0755)
+	var out bytes.Buffer
+	finishInstall(m.layout, &out)
+	if !exists(m.unit) || !exists(m.argoUnit) || !exists(m.layout.LegacyLink()) ||
+		!strings.Contains(out.String(), "exit status 23") || !strings.Contains(out.String(), "exit status 27") {
+		t.Fatalf("lost launch file or failure: %s", out.String())
+	}
+	m.write(tool, "#!/bin/sh\nexit 0\n", 0755)
+	finishInstall(m.layout, &out)
+	if exists(m.unit) || !exists(m.argoUnit) || exists(m.layout.LegacyLink()) {
+		t.Fatalf("retry did not finish: %s", out.String())
+	}
+}
+
 // A machine without autostart is not given one by an upgrade.
 func TestFinishInstallDoesNotInventAutostart(t *testing.T) {
 	if isolate(t) {
@@ -770,15 +797,30 @@ func TestFinishInstallKeepsTheLoomdLinkWhileArgoIsItsAlias(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	m := newOldMachine(t, true)
-	m.symlink("loomd", m.layout.Link)
-	var out bytes.Buffer
-	finishInstall(m.layout, &out)
-	if !exists(m.layout.LegacyLink()) {
-		t.Fatal("loomd was removed with argo still pointing at it")
-	}
-	if !strings.Contains(out.String(), "别名") {
-		t.Fatalf("no explanation:\n%s", out.String())
+	for _, spelling := range []string{"loomd", "./loomd", "absolute", "parent alias"} {
+		t.Run(spelling, func(t *testing.T) {
+			m := newOldMachine(t, true)
+			link := m.layout.LegacyLink()
+			target := spelling
+			switch spelling {
+			case "absolute":
+				target = link
+			case "parent alias":
+				dir := filepath.Join(m.home, "short")
+				m.symlink(filepath.Dir(link), dir)
+				target = filepath.Join(dir, "loomd")
+			}
+			m.symlink(target, m.layout.Link)
+			var out bytes.Buffer
+			finishInstall(m.layout, &out)
+			if !exists(link) || !exists(m.layout.Link) || !strings.Contains(out.String(), "别名") {
+				t.Fatalf("legacy alias lost or unexplained: %s", out.String())
+			}
+			settleLinks(filepath.Join(m.version, "loomd"), m.layout.Link)
+			if got, err := os.Readlink(m.layout.Link); err != nil || got != filepath.Join(m.version, "argo") {
+				t.Fatalf("legacy alias not adopted: %q (%v)", got, err)
+			}
+		})
 	}
 }
 

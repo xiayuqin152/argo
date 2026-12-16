@@ -1338,7 +1338,8 @@ Linux 服务由主机用户自行管理。Mac 通过配对后的网关连接，�
 
 - 首次安装使用同一条 Release 的 `argo-install.sh` 和 `argo-linux-amd64` 或 `argo-linux-arm64`。脚本接受 `--proxy URL` 用于首次下载。它核对内置 SHA-256，再由 `setup` 安装、保存显式代理、设置自启动并打印配对码。离线时使用 `sh argo-install.sh --binary PATH`。已有安装使用 `argo pair`。
 - `argo version --json` 输出当前可执行文件的版本、提交、build 和 ptyd 协议等信息。服务的运行状态以 `argo status` 为准。
-- `argo update [--check] [--binary PATH] [--json]` 在 Linux 服务所在主机运行。在线检查读取 `argo-linux.json`，按架构选择摘要。安装时核验程序的摘要、版本、build 与提交。`--check` 不安装或重启。离线模式会运行给定的程序，必须先核实来源与摘要。
+- `argo update [--check] [--binary PATH] [--link PATH] [--json]` 在 Linux 服务所在主机运行。在线检查读取 `argo-linux.json`，按架构选择摘要。安装时核验程序的摘要、版本、build 与提交。`--check` 不安装或重启。离线模式会运行给定的程序，必须先核实来源与摘要。
+- `--link PATH` 指向原安装入口。运行时须与服务看护进程的回滚链接一致，停服后可用它选择自定义安装。相对路径按调用命令的工作目录解析。请勿选择 `argo-cli` 别名或版本库内的二进制。
 - JSON 结果含 `status`、`current`、`target`、`sha256`、`link`、`available` 和 `restarted`。安装后的路径见可选字段 `path`。更新前须通过实例、版本、状态格式和终端接管检查。看护进程继续监测启动失败并按需回退。
 - 旧版缺少更新命令时，先用新二进制预检，记录原服务启动参数和链接路径，再由原管理器停启服务并在停机时执行 `install --link PATH`。自定义路径沿用原值，避免启动第二套服务。
 

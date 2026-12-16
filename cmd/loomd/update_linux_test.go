@@ -379,6 +379,37 @@ func TestUpdateStoppedExplicitLink(t *testing.T) {
 	}
 }
 
+func TestStoppedUpdatePreservesIndependentPublicNames(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	setupTestHome(t)
+	public := updateJSON(t, "--binary", updateFile(t, updateBuild("1.0.93", 93, "public")))
+	dir := filepath.Dir(public.Link)
+	cli := filepath.Join(dir, "argo-cli")
+	legacy := filepath.Join(dir, "loomd")
+	custom := filepath.Join(dir, "custom")
+	old := updateFile(t, updateBuild("1.0.9", 9, "old"))
+	next := updateFile(t, updateBuild("1.0.92", 92, "private"))
+	for _, link := range []string{custom, legacy} {
+		if err := os.Symlink(old, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, link := range []string{legacy, cli} {
+		for _, check := range []bool{true, false} {
+			if _, err := updateArgo(t.Context(), next, link, check); err == nil || !strings.Contains(err.Error(), "--link") {
+				t.Fatalf("accepted conflicting --link %s (check=%v): %v", link, check, err)
+			}
+		}
+	}
+	r := updateJSON(t, "--binary", next, "--link", custom)
+	if r.Status != "installed" || !sameFile(custom, r.Path) || !sameFile(legacy, old) ||
+		!sameFile(public.Link, public.Path) || !sameFile(cli, public.Path) {
+		t.Fatalf("private update changed an independent link: %+v", r)
+	}
+}
+
 func TestUpdateBeforeSwitch(t *testing.T) {
 	if isolate(t) {
 		return

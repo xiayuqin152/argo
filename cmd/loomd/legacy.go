@@ -153,10 +153,8 @@ func settleLinks(exe, link string) {
 		}
 		return
 	}
-	if info, err := os.Lstat(l.Link); err == nil {
-		if target, err := os.Readlink(l.Link); err != nil || info.Mode()&os.ModeSymlink == 0 || target != binname.Legacy {
-			return
-		}
+	if _, err := os.Lstat(l.Link); !os.IsNotExist(err) && !install.DirectAlias(l.Link, l.LegacyLink()) {
+		return
 	}
 	if err := l.Adopt(exe); err != nil {
 		log.Printf("migrate to argo: %v", err)

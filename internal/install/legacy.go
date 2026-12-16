@@ -23,6 +23,19 @@ func (l Layout) LegacyLink() string {
 	return filepath.Join(filepath.Dir(l.Link), binname.Legacy)
 }
 
+// DirectAlias checks the next link, not the final image. Separate entries
+// pointing into the same version directory can be switched independently.
+func DirectAlias(alias, link string) bool {
+	target, err := os.Readlink(alias)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(alias), target)
+	}
+	return SameLink(target, link)
+}
+
 // legacyTarget is the absolute target of the legacy link when that link is
 // one Argo installed: a symlink to a binary directly inside a directory of
 // the version store. A plain file, a link anywhere else and a link that does
@@ -120,7 +133,7 @@ func (l Layout) RetireLegacy(inUse func() bool) (Legacy, error) {
 	}
 	// argo may still be an alias of the loomd link (FollowsLegacy): removing
 	// the link would take argo with it.
-	if target, err := os.Readlink(l.Link); err == nil && (target == binname.Legacy || target == link) {
+	if DirectAlias(l.Link, link) {
 		return LegacyKept, fmt.Errorf("%s 还是 %s 的别名，不能先删它", l.Link, link)
 	}
 	if inUse != nil && inUse() {

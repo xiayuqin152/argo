@@ -125,6 +125,17 @@ func stoppedUpdateLayout(requested string) (install.Layout, error) {
 		return l, err
 	}
 	if requested != "" {
+		if filepath.Base(requested) == "argo-cli" {
+			return l, fmt.Errorf("--link %s 是 CLI 别名，请指定原安装链接", requested)
+		}
+		// Under an old supervisor both public names follow loomd. Once
+		// stopped, a leftover loomd must not take over a newer install.
+		if l.FollowsLegacy() {
+			public := canonicalLink(requested)
+			if _, err := os.Lstat(public); !os.IsNotExist(err) && !install.DirectAlias(public, requested) {
+				return l, fmt.Errorf("--link %s 与独立安装 %s 冲突，请核对安装链接", requested, public)
+			}
+		}
 		return l, validateUpdateFile("--link", requested)
 	}
 	exe := procid.ImagePath(os.Getpid())
@@ -147,7 +158,7 @@ func stoppedUpdateLayout(requested string) (install.Layout, error) {
 		target = filepath.Join(filepath.Dir(link), target)
 	}
 	info, err := os.Lstat(target)
-	if err == nil && (info.Mode().IsRegular() || canonicalLink(target) == link) && sameFile(target, "/proc/self/exe") {
+	if err == nil && (info.Mode().IsRegular() || install.SameLink(canonicalLink(target), link)) && sameFile(target, "/proc/self/exe") {
 		l.Link = canonicalLink(link)
 	}
 	return l, nil

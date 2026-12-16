@@ -81,6 +81,8 @@ argo update --check --binary ./argo-linux-amd64
 argo update --binary ./argo-linux-amd64
 ```
 
+自定义安装在检查和更新时都可传 `--link PATH` 指定原安装入口。运行时，这个路径须与看护进程的回滚入口一致。服务停用时，使用同一参数可以选中原来的安装，避免改动其他安装。
+
 运行中的服务在切换前检查版本、数据格式和现有终端能否接管。遇到不兼容的终端，先保存工作并按提示处理。受看护的服务通过重启切换，客户端会短暂重连。新版本启动失败时看护进程会尝试恢复原版本。使用 `argo logs --component supervise` 检查原因，确认问题已解决后可用 `argo rollbacks clear` 解除对失败版本的拦截。
 
 ### 从 1.0.89 等旧服务迁移
