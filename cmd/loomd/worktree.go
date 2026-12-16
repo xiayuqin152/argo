@@ -970,31 +970,28 @@ func worktreeSetupShow(args []string, out io.Writer) error {
 	if path == "" || fs.NArg() > 1 {
 		return usageError(errors.New("用法：argo worktree setup show <path> [--json]"))
 	}
-	cfg, c, err := worktreesetup.LoadConfig(path)
+	view, err := worktreesetup.LoadConfigView(path)
 	if err != nil {
 		return err
 	}
-	base, err := worktreesetup.PortBase()
-	if err != nil {
-		return err
-	}
+	cfg := view.Config
 	var st worktreesetup.Status
-	if c.Worktree {
-		st, _ = worktreesetup.StatusForDir(c.Path)
+	if view.Worktree != "" {
+		st, _ = worktreesetup.StatusForDir(view.Worktree)
 	}
 	if *asJSON {
-		payload := map[string]any{"repo": c.Repo, "portBase": base, "config": cfg, "supported": true}
-		if c.Worktree {
-			payload["worktree"] = c.Path
+		payload := map[string]any{"repo": view.Repo, "portBase": view.PortBase, "config": cfg, "supported": true}
+		if view.Worktree != "" {
+			payload["worktree"] = view.Worktree
 			payload["status"] = st
 		}
 		b, _ := json.MarshalIndent(payload, "", "  ")
 		fmt.Fprintln(out, string(b))
 		return nil
 	}
-	fmt.Fprintf(out, "仓库：%s\n", c.Repo)
-	if c.Worktree {
-		fmt.Fprintf(out, "工作树：%s\n", c.Path)
+	fmt.Fprintf(out, "仓库：%s\n", view.Repo)
+	if view.Worktree != "" {
+		fmt.Fprintf(out, "工作树：%s\n", view.Worktree)
 		fmt.Fprintf(out, "状态：%s\n", st.State)
 		if st.PortRange != "" {
 			fmt.Fprintf(out, "端口段：%s（ARGO_PORT=%d）\n", st.PortRange, st.Port)
@@ -1006,7 +1003,7 @@ func worktreeSetupShow(args []string, out io.Writer) error {
 			fmt.Fprintf(out, "日志：%s\n", st.LogPath)
 		}
 	}
-	fmt.Fprintf(out, "端口起点：%d\n", base)
+	fmt.Fprintf(out, "端口起点：%d\n", view.PortBase)
 	if len(cfg.Copy) == 0 {
 		fmt.Fprintln(out, "复制文件：（无）")
 	} else {
@@ -1055,35 +1052,33 @@ func worktreeSetupSet(args []string, out io.Writer) error {
 	}
 	provided := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { provided[f.Name] = true })
-	cfg, _, err := worktreesetup.LoadConfig(path)
-	if err != nil {
-		return err
-	}
-	if provided["copy"] {
-		cfg.Copy = copy
-	}
-	if provided["init"] {
-		cfg.Init = *initCmd
-	}
-	if provided["archive"] {
-		cfg.Archive = *archiveCmd
-	}
-	if provided["check"] {
-		cfg.Check = *checkCmd
-	}
+	var timeoutSeconds int
 	if provided["timeout"] {
-		secs, err := parseSeconds(*timeout)
+		timeoutSeconds, err = parseSeconds(*timeout)
 		if err != nil {
 			return err
 		}
-		cfg.TimeoutSeconds = secs
 	}
-	if *portBase != 0 {
-		if err := worktreesetup.SetPortBase(*portBase); err != nil {
-			return err
+	if *portBase == 0 {
+		portBase = nil
+	}
+	view, err := worktreesetup.UpdateConfig(path, portBase, func(cfg *worktreesetup.Config) {
+		if provided["copy"] {
+			cfg.Copy = copy
 		}
-	}
-	view, err := worktreesetup.SaveConfig(path, cfg)
+		if provided["init"] {
+			cfg.Init = *initCmd
+		}
+		if provided["archive"] {
+			cfg.Archive = *archiveCmd
+		}
+		if provided["check"] {
+			cfg.Check = *checkCmd
+		}
+		if provided["timeout"] {
+			cfg.TimeoutSeconds = timeoutSeconds
+		}
+	})
 	if err != nil {
 		return err
 	}

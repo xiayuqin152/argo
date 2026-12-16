@@ -369,17 +369,28 @@ func PortBase() (int, error) {
 }
 
 func portBaseOf(f file) int {
-	if f.PortBase >= 1 && f.PortBase+SegmentSize-1 <= 65535 {
+	if validPortBase(f.PortBase) {
 		return f.PortBase
 	}
 	return DefaultPortBase
 }
 
+func validPortBase(base int) bool {
+	return base >= 1 && base <= 65535-SegmentSize+1
+}
+
+func validatePortBase(base int) error {
+	if !validPortBase(base) {
+		return fmt.Errorf("%w：端口起点不合法 %d", ErrInvalid, base)
+	}
+	return nil
+}
+
 // SetPortBase changes the first candidate port. Existing allocations keep
 // their segments.
 func SetPortBase(base int) error {
-	if base < 1 || base+SegmentSize-1 > 65535 {
-		return fmt.Errorf("端口起点不合法 %d", base)
+	if err := validatePortBase(base); err != nil {
+		return err
 	}
 	return withLock(func(f *file) error {
 		f.PortBase = base
@@ -389,16 +400,28 @@ func SetPortBase(base int) error {
 
 // LoadConfig returns the configuration for the repository path belongs to.
 func LoadConfig(path string) (Config, Checkout, error) {
+	view, c, err := loadConfigView(path)
+	return view.Config, c, err
+}
+
+// LoadConfigView reads the repository configuration and global port base from
+// one snapshot of the settings file.
+func LoadConfigView(path string) (View, error) {
+	view, _, err := loadConfigView(path)
+	return view, err
+}
+
+func loadConfigView(path string) (View, Checkout, error) {
 	c, err := Resolve(path)
 	if err != nil {
-		return Config{}, Checkout{}, err
+		return View{}, Checkout{}, err
 	}
-	var cfg Config
+	var view View
 	err = withRead(func(f *file) error {
-		cfg = f.Repos[c.Repo]
+		view = configView(c, portBaseOf(*f), f.Repos[c.Repo])
 		return nil
 	})
-	return cfg, c, err
+	return view, c, err
 }
 
 // Configs is every repository's settings and the port base when one was
@@ -421,36 +444,51 @@ func Configs() (portBase int, repos map[string]Config, err error) {
 func StatePath() (string, error) { return stateFile() }
 
 // SaveConfig stores cfg for the repository path belongs to. An empty
-// configuration removes the entry. Sparse presets are validated against the
-// repository here, so every writer (the page, the config import, the CLI)
-// stores the same kind of directory set.
+// configuration removes the entry.
 func SaveConfig(path string, cfg Config) (View, error) {
+	return UpdateConfig(path, nil, func(current *Config) { *current = cfg })
+}
+
+// UpdateConfig edits the latest repository settings under the state lock and
+// saves them together with the optional global port base. The edit must only
+// change the supplied configuration.
+func UpdateConfig(path string, portBase *int, edit func(*Config)) (View, error) {
+	if portBase != nil {
+		if err := validatePortBase(*portBase); err != nil {
+			return View{}, err
+		}
+	}
 	c, err := Resolve(path)
 	if err != nil {
 		return View{}, err
 	}
-	cfg, err = normalizeConfig(c.Repo, cfg)
-	if err != nil {
-		return View{}, err
-	}
-	if err := validateConfig(cfg); err != nil {
-		return View{}, err
-	}
-	cfg.SharedConfirmed = sharedConfirmations(cfg)
-	var base int
+	var view View
 	err = withLock(func(f *file) error {
+		cfg := f.Repos[c.Repo]
+		edit(&cfg)
+		cfg, err := normalizeConfig(c.Repo, cfg)
+		if err != nil {
+			return err
+		}
+		if err := validateConfig(cfg); err != nil {
+			return err
+		}
+		cfg.SharedConfirmed = sharedConfirmations(cfg)
+		if portBase != nil {
+			f.PortBase = *portBase
+		}
 		if cfg.Empty() {
 			delete(f.Repos, c.Repo)
 		} else {
 			f.Repos[c.Repo] = cfg
 		}
-		base = portBaseOf(*f)
+		view = configView(c, portBaseOf(*f), cfg)
 		return nil
 	})
 	if err != nil {
 		return View{}, err
 	}
-	return View{Repo: c.Repo, Worktree: worktreeOf(c), PortBase: base, Config: cfg, Supported: true}, nil
+	return view, nil
 }
 
 const (
@@ -655,11 +693,12 @@ func (c Config) copyMode(pattern string) CopyMode {
 	return CopyModeCopy
 }
 
-func worktreeOf(c Checkout) string {
+func configView(c Checkout, base int, cfg Config) View {
+	view := View{Repo: c.Repo, PortBase: base, Config: cfg, Supported: true}
 	if c.Worktree {
-		return c.Path
+		view.Worktree = c.Path
 	}
-	return ""
+	return view
 }
 
 // StatusForPath is StatusForDir plus an exact-path fallback for a worktree
