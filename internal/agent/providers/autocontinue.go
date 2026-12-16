@@ -3,6 +3,7 @@ package providers
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"slices"
 	"time"
@@ -88,14 +89,19 @@ func AutoState(t TaskMeta) (pending bool, autoErr string) {
 	return autoState(t, nil)
 }
 
-// AutoStateLookup shares the fallback scan between rows of a single task list.
-// Its zero value is ready to use.
+// AutoStateLookup shares one successor index across a view. With a complete
+// snapshot, never combine a stored round with a later read of its successor.
+// A windowed list leaves Snapshot nil to search outside its window on demand.
 type AutoStateLookup struct {
-	byPrev map[string][]TaskMeta
-	err    error
+	Snapshot iter.Seq[TaskMeta]
+	byPrev   map[string][]TaskMeta
+	err      error
 }
 
 func (lookup *AutoStateLookup) State(t TaskMeta) (pending bool, autoErr string) {
+	if t.AutoPending && lookup.Snapshot != nil && lookup.byPrev == nil {
+		lookup.index(lookup.Snapshot)
+	}
 	return autoState(t, lookup)
 }
 
@@ -160,7 +166,7 @@ func findAutomaticSuccessor(t TaskMeta, lookup *AutoStateLookup) (TaskMeta, erro
 		return TaskMeta{}, nil
 	}
 	if t.AutoNext != "" {
-		next, err := ReadTask(t.AutoNext)
+		next, err := lookup.indexed(t.ID, t.AutoNext)
 		if err == nil && isAutomaticSuccessor(t, next) {
 			return next, nil
 		}
@@ -184,6 +190,21 @@ func findAutomaticSuccessor(t TaskMeta, lookup *AutoStateLookup) (TaskMeta, erro
 	return found, nil
 }
 
+func (lookup *AutoStateLookup) indexed(prev, id string) (TaskMeta, error) {
+	if lookup == nil {
+		return ReadTask(id)
+	}
+	if lookup.byPrev == nil {
+		return ReadTaskReadOnly(id)
+	}
+	for _, next := range lookup.byPrev[prev] {
+		if next.ID == id {
+			return next, nil
+		}
+	}
+	return TaskMeta{}, os.ErrNotExist
+}
+
 func (lookup *AutoStateLookup) candidates(prev string) ([]TaskMeta, error) {
 	if lookup == nil {
 		return ListTasks()
@@ -191,18 +212,22 @@ func (lookup *AutoStateLookup) candidates(prev string) ([]TaskMeta, error) {
 	if lookup.byPrev == nil && lookup.err == nil {
 		// A successor can be outside the list's recent window. Keep the full
 		// strict read, but group candidates once instead of sorting the table.
-		tasks, _, err := scanTaskRecords(false, taskScanStrict)
+		tasks, _, err := scanTaskRecords(true, taskScanStrict)
 		lookup.err = err
 		if err == nil {
-			lookup.byPrev = make(map[string][]TaskMeta)
-			for _, next := range tasks {
-				if next.Prev != "" && next.Resume && next.AutoReason != "" {
-					lookup.byPrev[next.Prev] = append(lookup.byPrev[next.Prev], next)
-				}
-			}
+			lookup.index(slices.Values(tasks))
 		}
 	}
 	return lookup.byPrev[prev], lookup.err
+}
+
+func (lookup *AutoStateLookup) index(tasks iter.Seq[TaskMeta]) {
+	lookup.byPrev = make(map[string][]TaskMeta)
+	for next := range tasks {
+		if next.Prev != "" && next.Resume && next.AutoReason != "" {
+			lookup.byPrev[next.Prev] = append(lookup.byPrev[next.Prev], next)
+		}
+	}
 }
 
 func autoContinuePrompt(t TaskMeta, reason string) string {

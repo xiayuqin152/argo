@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -748,19 +749,19 @@ func taskStop(args []string) error {
 		return err
 	}
 	if *active {
-		ids, err = activeStopIDs(f, refs, ids)
+		if err := rejectActiveRefs(f, refs, ids, "task stop --active"); err != nil {
+			return err
+		}
+		ids, err := providers.StopActiveTasks(refs.run)
+		for _, id := range ids {
+			fmt.Printf("stopped %s\n", id)
+		}
 		if err != nil {
 			return err
 		}
 		if len(ids) == 0 {
 			fmt.Printf("No active executions in run %s; nothing to stop\n", refs.run)
 			return nil
-		}
-		for _, id := range ids {
-			if err := providers.StopTask(id); err != nil {
-				return err
-			}
-			fmt.Printf("stopped %s\n", id)
 		}
 		fmt.Printf("stopped %d active execution(s) in run %s\n", len(ids), refs.run)
 	} else {
@@ -800,6 +801,14 @@ func taskWait(args []string) error {
 		*asJSON = true
 	}
 	if !*active {
+		// A name, family and positional ID can select the same execution.
+		// Observe it once, preserving the caller's first-occurrence order.
+		seen := make(map[string]bool, len(ids))
+		ids = slices.DeleteFunc(ids, func(id string) bool {
+			duplicate := seen[id]
+			seen[id] = true
+			return duplicate
+		})
 		if err := requireTasks(ids); err != nil {
 			return err
 		}
@@ -1088,6 +1097,9 @@ func printStatus(t providers.TaskMeta) {
 		for _, m := range c.Messages {
 			if m.Seq > c.AckedThrough {
 				fmt.Printf("unacknowledged: %s %s %s\n", m.ID, m.Kind, model.Clean(m.Summary))
+			}
+			if m.Source.Retry != t.Attempts {
+				continue
 			}
 			if m.Question != nil {
 				fmt.Println("question:", model.Clean(m.Question.Text))

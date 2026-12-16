@@ -104,6 +104,7 @@ func TestTaskWaitNamedTeamWithBusyQueue(t *testing.T) {
 		pending []string
 	}{
 		{nil, 4, []string{queued.ID, partial.ID}, nil},
+		{[]string{queued.ID, "--family", queued.ID, "--name", partial.ID, "--any"}, 4, []string{partial.ID}, []string{queued.ID}},
 		{[]string{"--name", failed.ID}, 1, []string{queued.ID, partial.ID, failed.ID}, nil},
 		{[]string{"--process-only", "--any"}, 0, []string{partial.ID}, []string{queued.ID}},
 		{[]string{"--process-only"}, 124, []string{queued.ID, partial.ID}, nil},

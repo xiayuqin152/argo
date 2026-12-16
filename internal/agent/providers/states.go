@@ -75,7 +75,7 @@ func pruneTombstones(s *model.Snapshot, metadata map[string]TaskMeta, selected s
 			family := FamilyID(t)
 			previous, exists := latest[family]
 			p, _ := meta(previous)
-			if !exists || t.Created.After(p.Created) || t.Created.Equal(p.Created) && t.ID > p.ID {
+			if !exists || CompareTaskRounds(t.Created, t.ID, p.Created, p.ID) > 0 {
 				latest[family] = i
 			}
 		}

@@ -146,23 +146,10 @@ type taskListSummary struct {
 }
 
 func taskListLatest(tasks []providers.TaskMeta) map[string]string {
-	round := make(map[string]int)
-	for i := range tasks {
-		t := &tasks[i]
-		family := providers.FamilyID(*t)
-		if prev, ok := round[family]; ok {
-			// TaskFamilies orders equal creation times by execution ID.
-			last := &tasks[prev]
-			order := t.Created.Compare(last.Created)
-			if order < 0 || order == 0 && t.ID <= last.ID {
-				continue
-			}
-		}
-		round[family] = i
-	}
-	latest := make(map[string]string, len(round))
-	for family, i := range round {
-		latest[family] = tasks[i].ID
+	rounds := providers.LatestTaskRounds(tasks)
+	latest := make(map[string]string, len(rounds))
+	for family, t := range rounds {
+		latest[family] = t.ID
 	}
 	return latest
 }

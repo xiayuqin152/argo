@@ -559,7 +559,7 @@ func EventsTask(id string, after uint64, timeout time.Duration) (TaskEvents, err
 		if scoped && t.Run != targetRun {
 			return TaskEvents{}, errors.New("task team changed during observation")
 		}
-		view := TaskEvents{ParentTaskID: t.ParentTaskID, Level: t.Level, Depth: t.Level, ID: t.ID, TaskID: t.TaskID, Status: t.Status, Outcome: t.Outcome, Messages: []TaskMessage{}}
+		view := TaskEvents{ParentTaskID: t.ParentTaskID, Level: t.Level, Depth: t.Level, ID: t.ID, TaskID: FamilyID(t), Status: t.Status, Outcome: t.Outcome, Messages: []TaskMessage{}}
 		view.Error = t.Error
 		if t.ProtocolVersion != TaskProtocolVersion {
 			return view, errors.New("historical task uses an unsupported protocol; original files are retained")

@@ -225,6 +225,12 @@ func TestTaskListReadOnlyCacheSharingAndFutureVersion(t *testing.T) {
 	if len(statefile.Warnings()) != warningsBefore {
 		t.Fatalf("ListTasksReadOnly published statefile warnings: %+v", statefile.Warnings())
 	}
+	if rows, err := TaskBoard(BoardFilter{IDs: []string{"clean"}}, false); err != nil || len(rows) != 1 || len(statefile.Warnings()) != warningsBefore {
+		t.Fatalf("read-only board published unrelated warnings: rows=%d err=%v warnings=%v", len(rows), err, statefile.Warnings())
+	}
+	if _, n, err := ReadTaskLimited("future99", 1024); err != nil || n == 0 || len(statefile.Warnings()) != warningsBefore {
+		t.Fatalf("bounded read published warnings: n=%d err=%v warnings=%v", n, err, statefile.Warnings())
+	}
 
 	// Clean + legacy records populate the single shared cache; future99 is never cached.
 	taskListedCache.mu.Lock()

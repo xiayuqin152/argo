@@ -700,7 +700,7 @@ func TestTaskQuestionWithoutALead(t *testing.T) {
 	h.s.opts.Tasks = func() ([]providers.TaskMeta, error) { return append([]providers.TaskMeta(nil), tasks...), nil }
 	h.s.PollTasksOnce()
 	for i := range tasks {
-		tasks[i].Status = providers.TaskDone
+		tasks[i].Status, tasks[i].Outcome = providers.TaskDone, providers.OutcomeBlocked
 	}
 	h.s.PollTasksOnce()
 	got := map[string]string{}
@@ -713,6 +713,22 @@ func TestTaskQuestionWithoutALead(t *testing.T) {
 	}
 	if d := got[EventTaskDone]; !strings.Contains(d, "Lead 的任务") {
 		t.Fatalf("a led task keeps task.done: %v", got)
+	}
+	// A protocol error retains the question as evidence. A different
+	// question already got a reply before the next poll.
+	at := h.now().Add(time.Second)
+	tasks = append(tasks,
+		providers.TaskMeta{ID: "invalid", Status: providers.TaskDone, Finished: &at,
+			Outcome: providers.OutcomeProtocolError, Coordination: &providers.TaskCoordination{Messages: ask.Messages, Error: "invalid frame"}},
+		providers.TaskMeta{ID: "answered", Status: providers.TaskDone, Finished: &at, Outcome: providers.OutcomeBlocked, Coordination: ask},
+		providers.TaskMeta{ID: "reply", TaskID: "answered", Prev: "answered", Created: at, Status: providers.TaskQueued})
+	h.s.PollTasksOnce()
+	h.s.PollTasksOnce()
+	if c := waitOne(t, f.ch); c.raw["event"] != EventTaskDone || strings.Contains(fmt.Sprint(c.raw["body"]), "task answer") {
+		t.Fatalf("protocol error announced as a question: %s", c.body)
+	}
+	if total := h.s.History("", "", 0, time.Time{}).Total; total != 3 {
+		t.Fatalf("got %d notifications, want only solo, led and invalid", total)
 	}
 }
 
@@ -727,7 +743,7 @@ func TestTaskQuestionReachesTaskDoneTargets(t *testing.T) {
 	tasks := []providers.TaskMeta{{ID: "solo", Name: "夜间任务", Status: providers.TaskRunning, Coordination: ask}}
 	h.s.opts.Tasks = func() ([]providers.TaskMeta, error) { return append([]providers.TaskMeta(nil), tasks...), nil }
 	h.s.PollTasksOnce()
-	tasks[0].Status = providers.TaskDone
+	tasks[0].Status, tasks[0].Outcome = providers.TaskDone, providers.OutcomeBlocked
 	h.s.PollTasksOnce()
 	if c := waitOne(t, f.ch); c.raw["event"] != EventTaskQuestion {
 		t.Fatalf("event %v", c.raw["event"])

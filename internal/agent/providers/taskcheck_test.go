@@ -13,6 +13,16 @@ import (
 	"loom/internal/worktreesetup"
 )
 
+func TestTaskCheckViewPreservesTail(t *testing.T) {
+	const raw = "\x1b[31mfailed\x1b[0m"
+	m := TaskMeta{Status: TaskDone, CheckSpec: &TaskCheckSpec{Command: "test"},
+		Check: &TaskCheck{State: checkFailed, Tail: []string{raw}}}
+	view := TaskCheckView(m)
+	if !slices.Equal(view.Tail, []string{"failed"}) || m.Check.Tail[0] != raw {
+		t.Fatalf("check view changed shared evidence: view=%q original=%q", view.Tail, m.Check.Tail)
+	}
+}
+
 // Which check a new execution gets. Mutations: let the role win over the
 // repository, or drop the recorded explicit-empty opt-out → red.
 func TestResolveTaskCheck(t *testing.T) {

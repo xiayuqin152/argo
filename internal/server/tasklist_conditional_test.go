@@ -158,7 +158,7 @@ func TestListTasksConditionalChanges(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	for _, kind := range []string{"content", "delete", "visibility", "capacity", "keepFull", "capacityError", "brokenRecovery", "window", "refs"} {
+	for _, kind := range []string{"content", "model", "delete", "visibility", "capacity", "keepFull", "capacityError", "brokenRecovery", "window", "refs"} {
 		t.Run(kind, func(t *testing.T) {
 			s, ws, meta := conditionalTasksEnv(t)
 			config, err := providers.ConfigPath()
@@ -169,6 +169,22 @@ func TestListTasksConditionalChanges(t *testing.T) {
 			switch kind {
 			case "content":
 				mutate = func() { meta.Name = "changed task content"; protocolTaskFixture(t, meta, "") }
+			case "model":
+				meta.Model = "model-a"
+				path := protocolTaskFixture(t, meta, "") + "/meta.json"
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mutate = func() {
+					// Rewrite in place, keeping the inode, size and mtime.
+					time.Sleep(10 * time.Millisecond)
+					meta.Model = "model-b"
+					protocolTaskFixture(t, meta, "")
+					if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+						t.Fatal(err)
+					}
+				}
 			case "delete":
 				mutate = func() {
 					if err := os.RemoveAll(filepath.Join(mustTasksDir(t), meta.ID)); err != nil {

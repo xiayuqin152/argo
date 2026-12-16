@@ -1110,9 +1110,9 @@ func agentBusyStuck(a model.Agent, now time.Time) (*busyView, *stuckView) {
 	return busy, stuck
 }
 
-// ended is when an agent last changed state, zero while it still runs.
+// Only a finished turn or a terminal state has an end time.
 func ended(a model.Agent) time.Time {
-	if a.Status == model.Active || a.StatusAt.Before(a.Started) {
+	if (!a.Status.Ended() && a.Status != model.Done) || a.StatusAt.Before(a.Started) {
 		return time.Time{}
 	}
 	return a.StatusAt
@@ -1700,7 +1700,7 @@ func buildMember(m model.Manifest, snap model.Snapshot, id string) (memberDetail
 }
 
 func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, metadata map[string]providers.TaskMeta) (memberDetail, bool) {
-	for _, a := range snap.Agents {
+	for i, a := range snap.Agents {
 		if a.ID != id {
 			continue
 		}
@@ -1736,7 +1736,14 @@ func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, m
 			v.Changes = append(v.Changes, changeView{Path: absolute(c.Path, cwd), Rel: projectPath(c.Path, roots), Kind: c.Kind, Added: c.Added, Removed: c.Removed, Edits: c.Edits, At: c.At})
 		}
 		v.Process = process(a, v.Dispatch)
-		v.Task = taskCardOf(taskCardsWithMetadata(snap, metadata), a)
+		if taskID, ok := strings.CutPrefix(id, "task:"); ok {
+			// Paired metadata supplies the family links. Only the requested
+			// execution needs its check and worktree projected.
+			if metadata != nil {
+				snap.Agents = snap.Agents[i : i+1]
+			}
+			v.Task = taskCardsWithMetadata(snap, metadata)[taskID]
+		}
 		v.Result = memberResult(a)
 		v.Said = saidLine(a)
 		v.Workflow, v.Phase = a.Workflow, a.Phase

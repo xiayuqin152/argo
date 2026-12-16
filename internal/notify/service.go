@@ -1168,6 +1168,7 @@ func (s *Service) PollTasksOnce() {
 	s.taskMu.Unlock()
 	nextSeen := make(map[string]string, len(tasks))
 	var races []providers.TaskMeta
+	var latest map[string]*providers.TaskMeta
 	for _, task := range tasks {
 		prev, seen := prevSeen[task.ID]
 		nextSeen[task.ID] = task.Status
@@ -1196,7 +1197,14 @@ func (s *Service) PollTasksOnce() {
 		switch task.Status {
 		case providers.TaskDone:
 			event = EventTaskDone
-			if task.Run == "" && providers.TaskAsk(task) != "" {
+			if providers.TaskWaitsOnUser(task) {
+				// A reply or restart may already have arrived between polls.
+				if latest == nil {
+					latest = providers.LatestTaskRounds(tasks)
+				}
+				if latest[providers.FamilyID(task)].ID != task.ID {
+					continue
+				}
 				event = EventTaskQuestion
 			}
 		case providers.TaskFailed, providers.TaskCrashed:

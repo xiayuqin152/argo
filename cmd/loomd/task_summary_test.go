@@ -76,6 +76,10 @@ func TestTaskSummaryProjection(t *testing.T) {
 	if len(row.Questions) != 2 || row.Questions[0].ID != questionID || row.Questions[0].Blocking == nil || !*row.Questions[0].Blocking || row.Questions[1].Blocking == nil || *row.Questions[1].Blocking {
 		t.Fatal("current retry question IDs/flags, including acknowledged questions, lost")
 	}
+	text, err := capture(t, func() error { printStatus(m); return nil })
+	if err != nil || strings.Contains(text, "old question") || strings.Contains(text, "OLD_RETRY_BLOCKER") || !strings.Contains(text, "blocked: one") {
+		t.Fatalf("status mixed retries: %q, %v", text, err)
+	}
 	for _, text := range []string{row.Report.Summary, row.Questions[0].Text, row.Blockers[7]} {
 		if utf8.RuneCountInString(text) != 200 || !strings.HasSuffix(text, "…") {
 			t.Fatal("text truncation is not explicit and rune bounded")
