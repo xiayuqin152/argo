@@ -46,6 +46,7 @@ func cliZip(t *testing.T, build string) string {
 // TestAppPublishCommandOutput covers the CLI wrapper: Chinese output, the
 // architecture derived from the file name, and the exit on a bad zip.
 func TestAppPublishCommandOutput(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	path := cliZip(t, "1234")
 	var out bytes.Buffer
 	if err := appCommand([]string{"publish", path}, &out); err != nil {
