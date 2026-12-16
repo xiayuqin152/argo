@@ -6,14 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
 	"loom/internal/fetch"
-	"loom/internal/procid"
 )
 
 func TestForegroundServeAfterLinkSwitch(t *testing.T) {
@@ -21,33 +19,11 @@ func TestForegroundServeAfterLinkSwitch(t *testing.T) {
 		return
 	}
 	m := newOldMachine(t, false)
-	// Use a real process image without opening a listener.
-	old := filepath.Join(m.version, "argo")
-	src := filepath.Join(m.base, "serve.go")
-	m.write(src, `package main
-import ("os"; "time")
-func main() {
-	if os.Args[1] == "serve" {
-		time.Sleep(time.Hour)
-		return
-	}
-	if len(os.Args) == 3 && os.Args[1] == "version" && os.Args[2] == "--json" {
-		os.Stdout.WriteString("{\"version\":\"1.0.9\",\"commit\":\"old\",\"build\":109,\"ptyd\":1}")
-	}
-}
-`, 0600)
-	if out, err := exec.Command(goTool(t), "build", "-o", old, src).CombinedOutput(); err != nil {
-		t.Fatalf("build fixture: %v %s", err, out)
-	}
+	old := fakeLoomdBinary(t)
 	m.symlink(old, m.layout.Link)
-	pid := startFakeLoomd(t, m.layout.Link, "serve").Process.Pid
-	start := procid.Start(pid)
-	pidPath, err := pidFile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.write(pidPath, fmt.Sprintln(pid, defaultPort, start), 0600)
-	m.write(filepath.Join(m.state, "loomd.exec"), old+"\n", 0600)
+	s := fakeLocalStatus(startFakeLoomd(t, m.layout.Link, "serve"), nil, defaultPort)
+	pidPath := writeFakeServeIdentity(t, s)
+	pid, start := s.PID, s.Start
 	next := updateBuild("1.0.10", 110, updateCommit)
 	binary := updateFile(t, next)
 	// Both argv[0] and the recorded path now name the newer build.

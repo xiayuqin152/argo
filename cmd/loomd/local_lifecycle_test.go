@@ -14,6 +14,7 @@ import (
 
 	"loom/internal/paths"
 	"loom/internal/procid"
+	"loom/internal/statefile/statefiletest"
 	"loom/internal/supervise"
 )
 
@@ -32,24 +33,30 @@ func stubLocalPort(t *testing.T, free bool) {
 	}
 }
 
-// fakeLoomdBinary is a real owned long-running executable whose kernel path
-// is named loomd. It ignores argv, so tests can exercise the ownership
-// lifecycle without starting a real daemon or model CLI. (yes(1) rejects
-// unknown --options; this helper does not.)
+// fakeLoomdBinary supplies a live Argo process image and an old version
+// report without opening a listener. Startup flags are left for callers
+// to verify through the process's argv.
 func fakeLoomdBinary(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fakeloomd\n\ngo 1.24\n"), 0600); err != nil {
-		t.Fatal(err)
+	src := filepath.Join(dir, "main.go")
+	statefiletest.Write(t, src, []byte(`package main
+
+import (
+	"os"
+	"time"
+)
+
+func main() {
+	if len(os.Args) == 3 && os.Args[1] == "version" && os.Args[2] == "--json" {
+		os.Stdout.WriteString("{\"version\":\"1.0.9\",\"commit\":\"old\",\"build\":109,\"ptyd\":1}")
+		return
 	}
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nimport \"time\"\n\nfunc main() { time.Sleep(24 * time.Hour) }\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	time.Sleep(24 * time.Hour)
+}
+`))
 	bin := filepath.Join(dir, "argo")
-	cmd := exec.Command(goTool(t), "build", "-buildvcs=false", "-o", bin, ".")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := exec.Command(goTool(t), "build", "-o", bin, src).CombinedOutput(); err != nil {
 		t.Fatalf("build fake argo: %v %s", err, out)
 	}
 	return bin
@@ -105,6 +112,18 @@ func fakeLocalStatus(serve, supervisor *exec.Cmd, port int) localStatus {
 		s.SupervisorExec = procid.Executable(supervisor.Process.Pid)
 	}
 	return s
+}
+
+// Record the identity of a fixture that already holds the serve PID lock.
+func writeFakeServeIdentity(t *testing.T, s localStatus) string {
+	t.Helper()
+	path, err := pidFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	statefiletest.Write(t, filepath.Join(filepath.Dir(path), "loomd.exec"), []byte(s.Exec+"\n"))
+	statefiletest.Write(t, path, []byte(fmt.Sprintln(s.PID, s.Port, s.Start)))
+	return path
 }
 
 func waitGoneForTest(t *testing.T, pid int, start string) {

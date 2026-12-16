@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,20 +21,7 @@ func holdStartingServe(t *testing.T, flags ...string) localStatus {
 	args := append([]string{"serve", "--port", port}, flags...)
 	proc := startFakeLoomd(t, fakeLoomdBinary(t), args...)
 	s := fakeLocalStatus(proc, nil, fakeLocalPort)
-	path, err := pidFile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(fmt.Sprintf("%d %d %s\n", s.PID, s.Port, s.Start)), 0600); err != nil {
-		t.Fatal(err)
-	}
-	execPath, err := paths.State("loomd.exec")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(execPath, []byte(s.Exec+"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeFakeServeIdentity(t, s)
 	return s
 }
 

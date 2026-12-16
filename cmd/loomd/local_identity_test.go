@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"loom/internal/procid"
-	"loom/internal/statefile/statefiletest"
 )
 
 // A non-loomd executable that forges argv `.../loomd serve` must never be
@@ -277,8 +276,7 @@ func TestStateRetargetedAlias(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				statefiletest.Write(t, filepath.Join(root, "loomd.pid"), []byte(fmt.Sprintln(s.PID, s.Port, s.Start)))
-				statefiletest.Write(t, filepath.Join(root, "loomd.exec"), []byte(s.Exec))
+				writeFakeServeIdentity(t, s)
 			}
 			if err := os.CopyFS(filepath.Join(b, "loom"), os.DirFS(root)); err != nil {
 				t.Fatal(err)

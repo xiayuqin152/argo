@@ -82,29 +82,33 @@ func TestUpdateFromExternalBinaryWhenStopped(t *testing.T) {
 	mustLocalLoomd(t, e, "install", "--link", link)
 	original := resolves(t, link)
 	e.bin = nextLoomd(t)
-	args := []string{"update", "--check", "--binary", e.bin, "--json"}
-	refuse := func(want string) {
+	refuse := func(code int, want string, args ...string) {
 		t.Helper()
-		out, err := e.loomd(args...)
+		cmd := exec.CommandContext(t.Context(), e.bin, append([]string{"update", "--json"}, args...)...)
+		cmd.Env = e.env
+		out, err := cmd.Output()
 		var refusal control.Response
 		var exit *exec.ExitError
-		if !errors.As(err, &exit) || exit.ExitCode() != 1 || json.Unmarshal([]byte(out), &refusal) != nil ||
-			refusal.Code != 1 || !strings.Contains(refusal.Error, want) {
-			t.Fatalf("preflight: %s, %v; want %q", out, err, want)
+		if len(out) != 0 || !errors.As(err, &exit) || exit.ExitCode() != code ||
+			json.Unmarshal(exit.Stderr, &refusal) != nil || refusal.Code != code || !strings.Contains(refusal.Error, want) {
+			t.Fatalf("update %q: stdout=%q response=%+v err=%v, want exit %d and %q", args, out, refusal, err, code, want)
 		}
 	}
-	refuse("--link")
+	args := []string{"--check", "--binary", e.bin}
+	refuse(control.CodeFailed, "--link", args...)
 	args = append(args, "--link", link)
-	out, err := e.loomd(args...)
+	out, err := e.loomd(append([]string{"update", "--json"}, args...)...)
 	var r updateResult
 	if err != nil || json.Unmarshal([]byte(out), &r) != nil || r.Status != "available" || !r.Available ||
 		r.Link != link || r.Current.Build != 0 || r.Target.Build != 90 || r.Restarted {
 		t.Fatalf("explicit preflight: %s, %v", out, err)
 	}
+	refuse(control.CodeUsage, "-force", "--force")
+	refuse(control.CodeFailed, "missing-argo", "--binary", filepath.Join(home, "missing-argo"), "--link", link)
 	// A self-comparison used to return current before checking the state.
 	newer := statefiletest.WithVersion(t, statefiletest.A2(t, "config/workspaces.json"), 9)
 	statefiletest.Write(t, filepath.Join(e.base, "config/loom/workspaces.json"), newer)
-	refuse("读不了")
+	refuse(control.CodeFailed, "读不了", args...)
 	if !sameFile(link, original) || exists(filepath.Join(home, ".local/bin/argo")) || e.servePID() != 0 {
 		t.Fatal("preflight changed the stopped installation")
 	}
@@ -147,20 +151,6 @@ func testStoppedPrivateUpdate(t *testing.T, legacy bool) {
 	}
 	if e.servePID() != 0 {
 		t.Fatal("stopped update started serve")
-	}
-	for _, args := range [][]string{{"--binary", filepath.Join(home, "missing")}, {"--force"}} {
-		cmd := exec.CommandContext(t.Context(), e.bin, append([]string{"update", "--json"}, args...)...)
-		cmd.Env = e.env
-		out, err := cmd.Output()
-		var exit *exec.ExitError
-		var result struct {
-			Error string
-			Code  int
-		}
-		if len(out) != 0 || !errors.As(err, &exit) || json.Unmarshal(exit.Stderr, &result) != nil ||
-			result.Error == "" || result.Code != exit.ExitCode() {
-			t.Fatalf("invalid JSON error for %q: %v, %s", args, err, out)
-		}
 	}
 }
 

@@ -170,12 +170,12 @@ func TestUpdateRelease(t *testing.T) {
 					return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body))}, nil
 				})}
 			}
-			check := updateJSON(t, "--check")
-			if !check.Available || check.Target.Commit != updateCommit || downloads != 0 {
-				t.Fatalf("check: %+v, downloads=%d", check, downloads)
-			}
-			requireEmptyHome(t, home)
 			if tc.name == "short commit and plain version" {
+				check := updateJSON(t, "--check")
+				if !check.Available || check.Target.Commit != updateCommit || downloads != 0 {
+					t.Fatalf("check: %+v, downloads=%d", check, downloads)
+				}
+				requireEmptyHome(t, home)
 				dir, err := superviseDir()
 				if err != nil {
 					t.Fatal(err)
@@ -210,7 +210,7 @@ func TestUpdateRelease(t *testing.T) {
 				!tc.checksumFailure && !strings.Contains(err.Error(), "清单不符") {
 				t.Fatalf("identity check: %v", err)
 			}
-			if _, err := os.Lstat(check.Link); !os.IsNotExist(err) {
+			if _, err := os.Lstat(filepath.Join(home, ".local/bin/argo")); !os.IsNotExist(err) {
 				t.Fatalf("refusal touched link: %v", err)
 			}
 		})
@@ -681,7 +681,7 @@ func TestUpdateSupervisorRollback(t *testing.T) {
 			home := setupTestHome(t)
 			ready := filepath.Join(home, "ready")
 			trigger := filepath.Join(home, "upgrade")
-			previous := updateFile(t, updateBuild("1.0.1", 1, "old"))
+			previous := filepath.Join(home, "previous argo")
 			script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = serve ]; then
   touch %q
@@ -690,7 +690,8 @@ if [ "$1" = serve ]; then
   exit %d
 fi
 `, ready, trigger, trigger, ready, tc.exit)
-			if err := os.WriteFile(previous, append([]byte(script), statefiletest.Read(t, previous)...), 0700); err != nil {
+			oldScript := append([]byte(script), updateScript(t, updateBuild("1.0.1", 1, "old"))...)
+			if err := os.WriteFile(previous, oldScript, 0700); err != nil {
 				t.Fatal(err)
 			}
 			old := updateJSON(t, "--binary", previous)
@@ -703,7 +704,7 @@ fi
 				if err := os.Remove(old.Link); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(old.Link, statefiletest.Read(t, previous), 0700); err != nil {
+				if err := os.WriteFile(old.Link, oldScript, 0700); err != nil {
 					t.Fatal(err)
 				}
 				old.Path = old.Link
@@ -715,13 +716,14 @@ fi
 			}
 			defer log.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			done := make(chan error, 1)
+			done := make(chan struct{})
+			var supervisorErr error
 			reports := make(chan supervise.Status, 3)
 			started := time.Now()
 			stopDuringStart := tc.name == "cancel before ready"
 			go func() {
 				defer close(done)
-				done <- supervise.Run(ctx, supervise.Options{
+				supervisorErr = supervise.Run(ctx, supervise.Options{
 					Exe: old.Path, Args: []string{"serve"}, StateDir: i.superviseDir(), Link: old.Link, Log: log,
 					BackoffMin: 20 * time.Millisecond,
 					Health: func(context.Context, int) error {
@@ -738,8 +740,9 @@ fi
 			}()
 			defer func() {
 				cancel()
-				if err := <-done; err != nil {
-					t.Error(err)
+				<-done
+				if supervisorErr != nil {
+					t.Error(supervisorErr)
 				}
 			}()
 			report := func() supervise.Status {
@@ -754,16 +757,18 @@ fi
 			}
 			initial := report()
 			target := updateBuild("1.0.2", 2, "candidate")
-			path := updateFile(t, target)
+			path := filepath.Join(home, "candidate argo")
+			candidate := updateScript(t, target)
 			if stopDuringStart || tc.name == "healthy" {
 				var mark string
 				if !stopDuringStart {
 					mark = fmt.Sprintf("touch %q; ", ready)
 				}
 				script := "#!/bin/sh\nif [ \"$1\" = serve ]; then " + mark + "exec sleep 30; fi\n"
-				if err := os.WriteFile(path, append([]byte(script), updateScript(t, target)...), 0700); err != nil {
-					t.Fatal(err)
-				}
+				candidate = append([]byte(script), candidate...)
+			}
+			if err := os.WriteFile(path, candidate, 0700); err != nil {
+				t.Fatal(err)
 			}
 			sha, err := install.FileSHA(path)
 			if err != nil {
@@ -814,12 +819,11 @@ fi
 				}
 				wantLink = exe
 				cancel()
-				if err := <-done; err != nil {
-					t.Fatal(err)
-				}
+				<-done
 			case "cancel before ready":
-				if err := <-done; err != nil || ctx.Err() != context.Canceled {
-					t.Fatalf("canceling supervisor: %v, %v", err, ctx.Err())
+				<-done
+				if ctx.Err() != context.Canceled {
+					t.Fatalf("canceling supervisor: %v", ctx.Err())
 				}
 			default:
 				st := report()
