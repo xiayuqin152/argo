@@ -5031,7 +5031,7 @@ function renderTabs() {
     const group = readerTab && panes.get(paneKey(readerTab.tree));
     tabsEl.reader.hidden = !group;
     if (group) {
-      if (!readerActive) group.returnTab = t.active;
+      group.returnTab = readerTab.tree.returnTab;
       const button = tabsEl.reader.firstElementChild;
       button.dataset.reader = group.key;
       button.setAttribute('aria-pressed', String(readerActive));
@@ -6007,6 +6007,9 @@ function activate(tabId) {
       if (p?.unread?.()) unreadPanes.add(p);
     }
   }
+  // Switching workspaces recreates the reader. Persist the source tab in
+  // its layout so returning, closing and quoting code use the same session.
+  if (tab?.tree?.k === 'file' && t.active && t.active !== tabId) tab.tree.returnTab = t.active;
   t.active = tabId;
   const s = space(cur());
   const wasHidden = !!s.tabEls.get(tabId)?.hidden;

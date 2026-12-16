@@ -259,19 +259,16 @@ try {
   const usageFocus = await ev(`document.activeElement?.dataset?.key || ''`);
   ok(usageFocus === 'usage', `用量面板关闭后焦点按 data-key 回到今日 Token 按钮（实际：${usageFocus}）`);
 
-  console.log('9. 编辑器专注模式：退出时按 data-tab 回到进入前的标签');
-  const codeTab = await ev(`(() => { const t = document.querySelector('.tab[data-tab]'); t.focus(); return t.dataset.tab; })()`);
-  await ev(`__loom.bus.emit('toggle-code-focus', true)`);
-  const entered = await until(`__loom.app.ui.codeFocused === true`, '进入专注模式', 5000).then(() => true, () => false);
-  if (!entered) {
-    console.log('  - 无编辑器能力，跳过专注模式断言');
-  } else {
-    await ev(`__loom.term.refreshTabs()`);
-    await ev(`__loom.bus.emit('toggle-code-focus', false)`);
-    await sleep(150);
-    const codeFocus = await ev(`document.activeElement?.dataset?.tab || ''`);
-    ok(codeFocus === codeTab, `退出专注模式后焦点按 data-tab 回到原标签（实际：${codeFocus}）`);
-  }
+  console.log('9. 打开代码区和重新绘制标签后回到原终端');
+  const focusPath = path.join(roots.api, 'focus.md');
+  fs.writeFileSync(focusPath, 'focus sample');
+  const codeTab = await ev(`__loom.term.focusedPane().id`);
+  await ev(`__loom.bus.emit('open-path', {ws:__loom.app.wsId, path:${JSON.stringify(focusPath)}})`);
+  await until(`__loom.term.focusedPane()?.activeDocument?.sourceInput?.isConnected`, '打开原生文件');
+  await ev(`__loom.term.refreshTabs()`);
+  await ev(`document.querySelector('.reader-open').click()`);
+  await until(`document.activeElement?.closest('.pane')?.dataset.term===${JSON.stringify(codeTab)}`, '回到终端的输入区');
+  ok(await ev(`__loom.term.focusedPane().id===${JSON.stringify(codeTab)} && !document.querySelector('#code iframe')`), '切回之前的终端并保留键盘焦点');
 } catch (e) {
   failed = e;
   console.error('✗', e.message);
