@@ -517,8 +517,12 @@ try {
   ok(await ev(`(() => {
     const badge = ${currentBadge}, row = badge.closest('.agent-row');
     row.setAttribute('aria-selected', 'false');
-    try { return badge.checkVisibility(); } finally { row.setAttribute('aria-selected', 'true'); }
-  })()`), '后台会话仍展示浏览器动作');
+    try {
+      const globe = badge.querySelector('svg');
+      return badge.checkVisibility() && globe?.checkVisibility() && globe.getBoundingClientRect().width >= 14
+        && badge.innerText === '' && badge.title.includes('浏览器') && badge.getAttribute('aria-label').includes('浏览器');
+    } finally { row.setAttribute('aria-selected', 'true'); }
+  })()`), '后台会话以可点击的小地球展示浏览器，悬停和辅助技术仍可读到状态');
   await ev(`(() => {
     window.setBrowserAsk = (ask) => {
       const card = ask ? {...fixtureLead, state:'waiting', stateText:'等待操作', ask:{kind:'browser',tab:'page-a'}} : fixtureLead;
@@ -859,6 +863,9 @@ try {
     window.queries = [];
     window.failPage = true;
     const sendTasks = window.fetch;
+    const commit = 'a7c4b625'.repeat(5);
+    window.fixtureRows = fixtureRows.map(t => ({ ...t, model: 'gpt-6.3-astra',
+      worktree: { base: commit, baseCommit: commit, distance: { ahead: 0, behind: 0 } } }));
     const latest = { ...fixtureRows[0], name: '整理发布说明', model: 'gpt-6.2-sol', summary: '已整理安装方式及版本变化，等待核对。', round: 3, rounds: 3 };
     const old = { ...latest, id: 'earlier', summary: '目前只完成了初稿', state: 'done', outcome: 'partial', round: 2 };
     window.fetch = (url, init) => {
@@ -871,10 +878,32 @@ try {
       const rows = q.family ? [latest, old] : q.q ? [old] : q.before ? [{ ...latest, id: 'next' }] : [latest, ...fixtureRows.slice(1)];
       return Promise.resolve(Response.json({ rows, total: rows.length, next: q.q || q.family || q.before ? '' : 'index' }));
     };
-    document.querySelector('.sb-nav-item[title="后台任务"]').click(); 0`);
+    (async () => {
+      await (await import('/js/bgtasks.js')).refreshBgTasks();
+      document.querySelector('.sb-nav-item[title="后台任务"]').click();
+    })()`);
   await until(`!!document.querySelector('.history-rounds')`, '任务历史已打开');
   ok(await ev(`queries.length === 1 && queries[0].ws === '${a.id}' && document.querySelector('.history-more').checkVisibility()`), '历史只查询当前工作区，按需翻页');
+  ok(await ev(`!document.querySelector('.history-rows').innerText.includes('a7c4b625') &&
+    document.querySelector('.history-info').innerText.includes('Atlas / 全部 7 个任务') &&
+    document.querySelectorAll('.history-branch:not([hidden])').length === 0`), '固定提交不显示成最新分支，任务数量标明范围');
   await shot('task-history');
+  await ev(`(async () => {
+    window.liveHistoryEntry = document.querySelector('.history-entry[data-execution="pkg"] .history-open');
+    liveHistoryEntry.focus();
+    window.fixtureRows = fixtureRows.map(t => t.id !== 'pkg' ? t :
+      { ...t, state:'done', outcome:'reported_done', summary:'安装包签名已验证', worktree:{ ...t.worktree, distance:{ ahead:1, behind:0 } } });
+    await (await import('/js/bgtasks.js')).refreshBgTasks();
+  })()`);
+  await until(`liveHistoryEntry.innerText.includes('汇报完成') && liveHistoryEntry.innerText.includes('安装包签名已验证')`, '任务完成后历史中的状态和汇报原地更新');
+  ok(await ev(`liveHistoryEntry === document.activeElement && queries.length === 1 && liveHistoryEntry.innerText.includes('领先 1')
+    && !liveHistoryEntry.innerText.includes('a7c4b625')`), '焦点和分页位置保持不变，没有重复查询历史');
+  await shot('task-history-live');
+  await ev(`(async () => {
+    window.fixtureRows = fixtureRows.map(t => t.id === 'pkg' ? { ...t, summary:'补充了校验结果' } : t);
+    await (await import('/js/bgtasks.js')).refreshBgTasks();
+  })()`);
+  await until(`liveHistoryEntry.innerText.includes('补充了校验结果') && liveHistoryEntry === document.activeElement`, '同一状态的迟到汇报原地刷新');
   await ev(`document.querySelector('.history-more').click()`);
   await until(`document.querySelector('.history-more').checkVisibility() && document.querySelector('.history-info').textContent.includes('无法连接')`, '翻页失败可重试');
   ok(await ev(`document.activeElement.matches('.history-more') && !!document.querySelector('.history-rounds')`), '翻页失败保留记录、光标和重试入口');
@@ -939,6 +968,74 @@ try {
   await ev(`window.finishPost(true); 0`);
   await until(`sent.length === 3 && !!document.querySelector('.ctx-space:not([hidden]) .pane:not(.chat-active)')`, '从终端模式启动直接进入 CLI');
   ok(await ev(`calls === 3 && sent[2].profile === 'codex' && sent[2].cwd === ${JSON.stringify(roots.tools)} && sent[2].ws === '${b.id}' && !sent[2].prompt && !sent[2].images`), '快速启动不携带聊天草稿，连点只投递一次');
+  // Multiple tabs have a separate workspace toolbar. Exercise it with real
+  // mock sessions, including the inactive workspace and narrowest sidebar.
+  await ev(`document.querySelector('.sb-mode[data-mode=session]').click(); 0`);
+  await until(`__loom.term.paneOf(__loom.term.currentTerminalId())?.chat?.active`, '切到会话模式保留当前会话');
+  const another = await apiPost('/api/terminals', { ws: b.id, cwd: roots.tools, title: '发布校验', context: 'root:' + roots.tools });
+  await apiPost(`/__mock/terminals/${another.id}/foreground`, { process: 'agy', state: 'done', title: '发布校验' });
+  await ev(`(async () => {
+    window.releasePane = __loom.term.paneOf(__loom.term.currentTerminalId());
+    await __loom.sidebar.refreshAgentTerminals();
+    await __loom.term.openTerminal(${JSON.stringify(another.id)});
+    await __loom.term.openTerminal(releasePane.id);
+  })()`);
+  await until(`releasePane.head.checkVisibility() && releasePane.chat.active && releasePane.scopeBtn.checkVisibility()`, '多会话展示工作区操作行');
+  const card = `document.querySelector('.ws-card[data-ws-card="${b.id}"]')`;
+  const other = `document.querySelector('.ws-card[data-ws-card="${a.id}"]')`;
+  const buttonsFit = `[ ${card}, ${other} ].every(card => {
+    const row = card.querySelector('.ws-row'), bounds = row.getBoundingClientRect();
+    return ['.ws-compose', '.row-more'].every(selector => {
+      const button = row.querySelector(selector), box = button.getBoundingClientRect();
+      return button.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && box.width >= 18
+        && box.right <= bounds.right + 1 && button.contains(document.elementFromPoint(box.x + box.width/2, box.y + box.height/2));
+    });
+  })`;
+  for (const appearance of ['light','dark']) {
+    await theme(appearance);
+    await until(`(() => {
+      const head = releasePane.head.getBoundingClientRect(), scope = releasePane.scopeBtn.getBoundingClientRect();
+      const menu = releasePane.moreBtn.getBoundingClientRect();
+      const bar = releasePane.head.closest('.term-body').previousElementSibling;
+      const tab = bar.querySelector('.tab[aria-selected="true"]'), sibling = bar.querySelector('.tab[aria-selected="false"]');
+      const neutral = color => {
+        const [r,g,b] = color.match(/[0-9]+/g).map(Number);
+        return r === g && g === b;
+      };
+      return tab && sibling && neutral(getComputedStyle(tab, '::after').backgroundColor)
+        && neutral(getComputedStyle(${card}.querySelector('.ws-compose')).color)
+        && getComputedStyle(tab).backgroundColor !== getComputedStyle(sibling).backgroundColor
+        && getComputedStyle(tab, '::after').display !== 'none' && getComputedStyle(bar).borderBottomWidth !== '0px'
+        && getComputedStyle(${card}).boxShadow !== 'none' && releasePane.scopeBtn.innerText === '发布准备'
+        && scope.left < head.left + 35 && menu.right > head.right - 64 && menu.left > head.left + head.width / 2;
+    })()`, `${appearance} 模式标签、边线和工具分区`);
+    ok(await ev(buttonsFit), `${appearance} 模式当前和非当前工作区都可直接新建和操作`);
+    ok(await ev(`(() => {
+      const mark = name => ${card}.querySelector('.agent-row .logo[data-cli="' + name + '"]');
+      const agy = mark('agy'), codex = mark('codex');
+      return agy?.querySelector('circle') && codex?.querySelector('path')
+        && getComputedStyle(agy).color === '${appearance === 'light' ? 'rgb(91, 92, 230)' : 'rgb(129, 140, 248)'}'
+        && getComputedStyle(agy).color !== getComputedStyle(codex).color;
+    })()`), `${appearance} 模式手动 AGY 独立于 Codex 和 Gemini 标志`);
+    await shot('workspace-tabs-' + appearance);
+  }
+  await ev(`releasePane.moreBtn.click(); 0`);
+  await until(`document.querySelector('.menu')?.innerText.includes('回顾我的要求')`, '在更多菜单回顾我的要求');
+  await ev(`(async () => (await import('/js/ui.js')).closeMenu('escape'))()`);
+  await size(925, 760);
+  await ev(`document.querySelector('#sidebar').style.setProperty('--sb-w','195px')`);
+  await until(`${card}.querySelectorAll('.agent-row .logo').length >= 2 && ${buttonsFit}`, '窄侧栏仍保留 CLI 标识和常用按钮');
+  const toggle = `${card}.querySelector('.ws-agents-toggle')`;
+  await ev(`${toggle}.click(); 0`);
+  await until(`${toggle}.getAttribute('aria-expanded') === 'false' && !${card}.querySelector('.agent-row')`, '点击计数收起会话');
+  await ev(`(() => {
+    const row = ${card}.querySelector('.ws-row');
+    row.focus();
+    row.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+  })()`);
+  await until(`${toggle}.getAttribute('aria-expanded') === 'true' && ${card}.contains(document.activeElement)`, '方向键展开后保留工作区焦点');
+  ok(await ev(`__loom.term.currentTerminalId() === releasePane.id && calls === 3`), '工作区收放不切换或新建终端');
+  await shot('workspace-tabs-narrow');
   await ev(`__loom.bus.emit('unauthorized'); __loom.bus.emit('unauthorized'); 0`);
   ok(await ev(`(() => {
     const dialogs = [...document.querySelectorAll('.dialog')].filter(d => d.querySelector('h2')?.textContent === '需要访问口令');

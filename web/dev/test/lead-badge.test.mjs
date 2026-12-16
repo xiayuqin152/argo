@@ -271,7 +271,7 @@ for (const published of [false, true]) test(`${published ? 'published snapshot '
     assert.equal(row.getAttribute('aria-selected'), String(selected));
     assertWorkers(row, count);
     assert.equal(row.querySelectorAll('.agent-team-entry').length, 1);
-    assert.equal(row.querySelectorAll(':scope > .logo').length, 0);
+    assert.equal(row.querySelector(':scope > .logo').dataset.cli, engine);
     assert.equal(row.querySelector('.agent-title-topic').textContent, name);
     assert.equal(row.querySelector('.agent-model').textContent, model);
     assert.equal(row.querySelector('.agent-model').getAttribute('title'), model);
@@ -325,7 +325,7 @@ test('a Lead row keeps its name and opens the owning team once from its icon but
   assert.equal(target.intent(), true);
 });
 
-test('sidebar managed and manual CLI rows show status and reported model without repeating the tab logo', () => {
+test('sidebar managed and manual CLI rows show one brand, status and reported model', () => {
   const profiles = [
     ['Codex', 'codex'], ['Claude Code', 'claude'], ['Gemini CLI', 'other'], ['Kiro CLI', 'other'],
     ['kimicc', 'claude'], ['altcc', 'claude'], ['wrapper', 'codex'], ['', 'codex'], ['custom', 'other'],
@@ -336,7 +336,8 @@ test('sidebar managed and manual CLI rows show status and reported model without
     const row = sidebarRow(card(0, { leader: false, profile, engine, state,
       stateStartedAt: '2026-11-15T11:00:00Z', usage: { model } }));
     const logos = row.querySelectorAll(':scope > .logo');
-    assert.equal(logos.length, 0, profile || engine);
+    assert.equal(logos.length, 1, profile || engine);
+    assert.equal(logos[0].dataset.cli, cliIcon(profile) || cliIcon(engine) || undefined);
     assert.ok(row.querySelector(`:scope > .st.${shape}`));
     assert.equal(teamEntry(row), undefined);
     const label = row.querySelector('.agent-model');
@@ -348,7 +349,7 @@ test('sidebar managed and manual CLI rows show status and reported model without
   }
   for (const engine of ['claude', 'codex', 'gemini']) {
     const { rendered } = sidebarPage(null, { id: 'manual', ws: 'w', alive: true, title: '手动会话', unmanaged: { engine } });
-    assert.equal(rendered.querySelectorAll(':scope > .logo').length, 0);
+    assert.equal(rendered.querySelector(':scope > .logo').dataset.cli, engine);
     assert.ok(rendered.querySelector(':scope > .st'));
     assert.equal(teamEntry(rendered), undefined);
     assert.match(rendered.props['aria-label'], /手动启动/);
@@ -412,7 +413,7 @@ test('automatic sidebar titles preserve the actual topic, type and duplicate tag
       assert.ok(row.getAttribute('title').includes(title));
       if (tag) assert.ok(row.getAttribute('aria-label').includes(tag));
       assert.equal(row.querySelector('.agent-model').getAttribute('title'), model);
-      assert.equal(row.querySelector(':scope > .logo'), null);
+      assert.equal(row.querySelectorAll(':scope > .logo').length, 1);
       if (leader) assertWorkers(row, count);
       else assert.equal(row.querySelector('.agent-team-entry'), null);
       page.dispatch(row.querySelector('.agent-title-topic'), 'click');
@@ -479,7 +480,7 @@ test('workspace Agent disclosure keeps keyboard focus and native click semantics
   const build = (agentOpen) => {
     const calls = [];
     const toggle = vm.runInNewContext(source, { ...page.sandbox,
-      items: [{}], agentOpen, ws: { id: 'w' }, hostID: 'owner-host', multi: true,
+      items: [{}], agentOpen, sessionMode: true, ws: { id: 'w' }, hostID: 'owner-host', multi: true,
       rid: (kind, id) => `${kind}:owner-host:${id}`, toggleWorkspace: () => calls.push(agentOpen), stamp: (node) => node,
     });
     return { toggle, calls };
@@ -489,6 +490,7 @@ test('workspace Agent disclosure keeps keyboard focus and native click semantics
   assert.equal(before.toggle.tagName, 'BUTTON');
   assert.equal(before.toggle.getAttribute('type'), 'button');
   assert.equal(before.toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(before.toggle.getAttribute('tabindex'), '-1');
   before.toggle.focus();
   const target = captureFocusTarget(before.toggle);
   assert.deepEqual(target, { attr: 'data-key', value: 'agents:ws:owner-host:w', inner: -1 });

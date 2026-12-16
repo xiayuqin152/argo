@@ -26,6 +26,7 @@ const ALL = (host) => [
   `loom.closed.${host}.w1`, `loom.restore.${host}.w1`,
   `loom.lastWs.${host}`, `loom.layout.lastWs.savedAt.${host}`,
   `loom.sidebar.projects.collapsed.${host}`, `loom.sidebar.workspaces.collapsed.${host}`,
+  `loom.sidebar.repoHint.off.${host}`,
   `loom.review.last.${host}`, `loom.review.cli.${host}`,
   `loom.agent.recent.${host}`, `loom.fork.recent.${host}`, `loom.race.recent.${host}`,
   `loom.automation.notices.${host}`, `loom.scheduled.notices.${host}`, `loom.ctxMru.${host}`,

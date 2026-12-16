@@ -181,8 +181,8 @@ export function installMisc(m) {
     if (t.agent || !t.alive || !t.foreground) return undefined;
     const name = path.basename(t.foreground);
     const p = PROFILES.find((x) => x.command === name);
-    const engine = name === 'claude' || name === 'codex' ? name : p ? p.engine : '';
-    return engine ? { engine, ...(t.unmanagedTitle ? { title: withoutDate(t.unmanagedTitle) } : {}),
+    const engine = name === 'agy' ? 'other' : p?.engine;
+    return engine ? { engine, process: name, name: name === 'agy' ? 'Antigravity' : p.name, ...(t.unmanagedTitle ? { title: withoutDate(t.unmanagedTitle) } : {}),
       // v1.21 generic state: a fixture may report a transition for a terminal
       // whose io stream is not attached (the web reads it over HTTP).
       ...(t.unmanagedState ? { state: t.unmanagedState, stateText: t.unmanagedStateText || (t.unmanagedState === 'waiting' ? '等你回答' : '已完成') } : {}),

@@ -2714,11 +2714,11 @@ function badges(sidebar = true) {
     if (typeof refreshAgentExtras === 'function') refreshAgentExtras();
   }
 }
-function busyBadge(run, text, { kind = 'busy', title = '点击打开它正在用的标签', terminal = '' } = {}) {
+function busyBadge(run, text, { kind = 'busy', title = '点击打开它正在用的标签', terminal = '', iconOnly = false } = {}) {
   const cls = kind === 'hidden' ? 'button.bw-busy.idle' : 'button.bw-busy';
   const who = run ? agentName(run) : terminalLabel(terminal);
-  return h(cls, { type: 'button', dataset: run ? { run } : { terminal }, title, 'aria-label': `${who} ${text}`,
-    onclick: (e) => { e.stopPropagation(); if (run) openAgentTab(run); else openTerminalTab(terminal); }, onmousedown: (e) => e.stopPropagation() }, globe(), text);
+  return h(cls, { type: 'button', dataset: run ? { run } : { terminal }, title: iconOnly ? `${text} · ${title}` : title, 'aria-label': `${who} ${text}`,
+    onclick: (e) => { e.stopPropagation(); if (run) openAgentTab(run); else openTerminalTab(terminal); }, onmousedown: (e) => e.stopPropagation() }, globe(), iconOnly ? null : text);
 }
 addAgentRowExtra((a) => {
   if (!a || (a.ws && a.ws !== workspace)) return null;
@@ -2733,7 +2733,7 @@ addAgentRowExtra((a) => {
     });
     if (!model || (model.kind === 'busy' && open && visiblePane(open.key))) return null;
     if (model.kind === 'ask') return { node: Object.assign(askBadge(a.run, model.tab), { tabIndex: -1 }), label: '等你在浏览器里操作' };
-    return { node: Object.assign(busyBadge(a.run, model.label, { kind: model.kind, title: model.title }), { tabIndex: -1 }), label: model.terminalLabel };
+    return { node: Object.assign(busyBadge(a.run, model.terminalLabel, { kind: model.kind, title: model.title, iconOnly: true }), { tabIndex: -1 }), label: model.terminalLabel };
   }
   if (a.terminal) {
     const groupList = typeof groups !== 'undefined' ? groups : [];
@@ -2746,7 +2746,7 @@ addAgentRowExtra((a) => {
     });
     if (!model || (model.kind === 'busy' && open && visiblePane(open.key))) return null;
     if (model.kind === 'ask') return { node: Object.assign(askBadge('', model.tab, undefined, { terminal: a.terminal }), { tabIndex: -1 }), label: '等你在浏览器里操作' };
-    return { node: Object.assign(busyBadge('', model.label, { kind: model.kind, title: model.title, terminal: a.terminal }), { tabIndex: -1 }), label: model.terminalLabel };
+    return { node: Object.assign(busyBadge('', model.terminalLabel, { kind: model.kind, title: model.title, terminal: a.terminal, iconOnly: true }), { tabIndex: -1 }), label: model.terminalLabel };
   }
   return null;
 }, { nav: true });

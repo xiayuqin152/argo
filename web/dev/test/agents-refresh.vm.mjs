@@ -8,6 +8,9 @@ const B = 'host-b';
 const agentsFile = new URL('../../js/agents.js', import.meta.url).pathname;
 const utilFile = new URL('../../js/util.js', import.meta.url).pathname;
 const hostFile = new URL('../../js/host-client.js', import.meta.url).pathname;
+// Sibling imports can link concurrently. Read first so both linkers see the
+// same cached host module (including its mutable active host).
+const hostSource = await fs.readFile(hostFile, 'utf8');
 const agentsSource = await fs.readFile(agentsFile, 'utf8');
 const utilSource = await fs.readFile(utilFile, 'utf8');
 const allSources = agentsSource + '\n' + utilSource;
@@ -90,7 +93,7 @@ async function load(specifier) {
   } else if (specifier === './util.js') {
     module = new vm.SourceTextModule(utilSource, { context, identifier: utilFile });
   } else if (specifier === './host-client.js') {
-    module = new vm.SourceTextModule(await fs.readFile(hostFile, 'utf8'), { context, identifier: hostFile });
+    module = new vm.SourceTextModule(hostSource, { context, identifier: hostFile });
   } else if (specifier === './state.js') {
     module = new vm.SourceTextModule(stateSource, { context, identifier: 'state-test-double.js' });
   } else {

@@ -749,6 +749,10 @@ function openPaneMenu(pane, anchor) {
       onSelect: value => { app.settings[key] = value; saveSettings(); } });
     items.unshift(choices('chatWidth', '行宽', CHAT_WIDTHS), choices('chatTextSize', '字号', CHAT_SIZES), '-');
     const run = pane.agent?.run;
+    if (pane.checkLast) items.push({
+      label: '最近检查', sub: pane.checkEl.textContent, warn: pane.checkEl.dataset.tone === 'bad',
+      onClick: () => { pane.chat.setActive(false, true); pane.jumpToCheck(); },
+    });
     if (run) items.push({ label: '分叉会话…', icon: 'branch', onClick: () => bus.emit('fork-open', { run }) });
   }
   if ((pane.agent && answerable(a)) || (!pane.agent && pane.info.unmanaged?.session?.id)) items.push(...answerMenuItems(answerSource(pane)));
@@ -840,6 +844,7 @@ class TerminalPane {
     this.checkEl = h('button.pane-check', { type: 'button', hidden: true, 'aria-label': '最近一次测试或构建', onclick: () => this.jumpToCheck() });
     // FT7-01: how long a waiting Agent's prompt cache stays warm.
     this.cacheEl = h('span.pane-cache', { hidden: true });
+    this.scopeBtn = h('button.pane-scope', { type: 'button', title: '切换工作区', onclick: () => bus.emit('run', 'switchContext') });
     this.changeBtn = h('button.pane-link', { type: 'button', hidden: true,
       title: `审阅这个 Agent 的改动 (${shortcutOf('reviewAgent')})：开始工作时的提交 → 当前工作区，含共享的未提交改动`,
       onclick: () => bus.emit('agent-review', { run: this.agent?.run }) }, icon('diff'), h('span', '改动'));
@@ -904,7 +909,7 @@ class TerminalPane {
     const chipAnchor = typeof document !== 'undefined' && typeof document.createComment === 'function' ? document.createComment('pane-chips') : null;
     this._chipAnchor = chipAnchor && (typeof Node === 'undefined' || chipAnchor instanceof Node) ? chipAnchor : null;
     this._actsEl = h('div.acts');
-    this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.unsavedHint, this.stopChip, this._chipAnchor, this.cacheEl, this.usageEl, this.checkEl, this.changeBtn, this.membersBtn,
+    this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.unsavedHint, this.stopChip, this._chipAnchor, this.cacheEl, this.usageEl, this.checkEl, this.scopeBtn, this.changeBtn, this.membersBtn,
         this._actsEl, this.moreBtn, this.closeBtn);
     this.mountPanePlugins();
     this.el = h('div.pane.pane-term', { dataset: { pane: this.key, term: this.id } },
@@ -2072,6 +2077,13 @@ class TerminalPane {
     const dir = this.info.cwdNow || this.info.cwd;
     setText(this.dirEl, shortPath(dir));
     if (this.dirEl.title !== dir) this.dirEl.title = dir;
+    if (this.scopeBtn && app.ws?.id === this.ws && hostFocused(this.hostID)) {
+      const name = app.ws.name;
+      const scope = name === 'default' ? startProjectName() || name : name;
+      setText(this.scopeBtn, scope);
+      const title = (scope === name ? name : `${scope} / ${name}`) + ' · 切换工作区';
+      if (this.scopeBtn.title !== title) this.scopeBtn.title = title;
+    }
     this.updateGitOp();
     this.updateAgentInfo();
     if (dedupe) {
@@ -4471,7 +4483,7 @@ function openTerminalMenu(pane, x, y) {
 function sessionTitleLayout(tabbar) {
   let pane, view;
   const join = tabbar.querySelector('.tile-join');
-  const notice = ':scope > :is(.pane-agent-state,.pane-tag,.pane-remote,.pane-link-state,.pane-interrupted,.pane-git-op,.pane-perm,.pane-check):not([hidden])';
+  const notice = ':scope > :is(.pane-agent-state,.pane-tag,.pane-remote,.pane-link-state,.pane-interrupted,.pane-git-op,.pane-perm):not([hidden])';
   const paint = () => {
     const merge = pane && !view.hidden && view.classList.contains('single') && join.hidden
       && pane.el.classList.contains('chat-active') && !pane.head.querySelector(notice);
@@ -6070,8 +6082,10 @@ export async function openTerminal(id, { hostID = activeHostID(), ws = app.wsId,
   try { info = await apiFor(hostID).terminal(id); }
   catch (e) {
     if (!current()) return false;
-    if (e.status === 404) toast('这个终端已经关闭；Agent 可从历史会话恢复', 'warn');
-    else toastError('打开终端失败：', e);
+    if (e.status === 404) {
+      forgetTerminal(id, hostID);
+      toast('这个终端已经关闭；Agent 可从历史会话恢复', 'warn');
+    } else toastError('打开终端失败：', e);
     return false;
   }
   if (!current()) return false;

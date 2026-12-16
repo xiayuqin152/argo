@@ -144,8 +144,9 @@ try {
   ok(await ev(`(() => {
     const p = document.querySelector('.project-row'), style = getComputedStyle(p);
     return !document.querySelector('#sidebar[data-sidebar-style], .sb-style-toggle, .project-ico')
-      && style.fontSize === style.getPropertyValue('--fs-md').trim() && style.fontWeight === '600'
-      && p.getBoundingClientRect().height === 26;
+      && parseFloat(style.fontSize) > parseFloat(getComputedStyle(document.querySelector('.ws-row .nm')).fontSize)
+      && parseFloat(style.fontWeight) >= 600 && p.getBoundingClientRect().height >= 28
+      && getComputedStyle(p.querySelector('.tw')).opacity === '1';
   })()`), '旧侧栏偏好自动进入统一布局，项目名单行显示');
   await ev(`document.querySelector('.col-sash[aria-label^="调整侧栏"]').focus()`);
   await key('ArrowRight');
@@ -205,7 +206,7 @@ try {
   await key('Escape');
   await click(`document.querySelector('.directory-option[data-ctx="${K.api}"]')`);
   await until(`__loom.app.ui.ctx === ${JSON.stringify(K.api)}`, '选中原 root: context');
-  ok(await ev(`(() => {const r=document.querySelector('.ws-row[aria-selected="true"]'); const card=r.closest('.ws-card'); const cs=getComputedStyle(card); return card.dataset.active==='true' && cs.transform==='none' && cs.boxShadow==='none' && getComputedStyle(r).backgroundColor !== 'rgba(0, 0, 0, 0)';})()`), '选择工作区用行底色，整组无位移或额外阴影');
+  ok(await ev(`(() => {const r=document.querySelector('.ws-row[aria-selected="true"]'); const card=r.closest('.ws-card'); const cs=getComputedStyle(card); return card.dataset.active==='true' && cs.transform==='none' && cs.boxShadow.includes('inset') && getComputedStyle(r).backgroundColor !== 'rgba(0, 0, 0, 0)';})()`), '选择工作区用行底色，整组保留内边线，不挪动布局');
   await ev(`__loom.switchWorkspace(${JSON.stringify(many.id)})`);
   ok(await ev(`!document.querySelector('#sidebar .more-row') && !document.querySelector('#sidebar .t-group') && document.querySelectorAll('#sidebar .ws-row').length===3`), '10 roots 的 Workspace 在主导航仍是一行');
   ok(await ev(`document.querySelector('.ws-row[data-id="ws:${many.id}"]').getAttribute('aria-selected')==='true' && document.querySelector('.ws-row[data-id="ws:${wsId}"]').getAttribute('aria-selected')==='false'`), '切换 Workspace 后选中行跟着变');
@@ -250,7 +251,8 @@ try {
   await ev(`__loom.term.newAgent('codex')`);
   const run2 = await until(`(async () => { const j = await __loom.hostApi(__loom.activeHostID()).terminals('${wsId}'); return [...new Set(j.filter((t) => t.agent && !${JSON.stringify([...had])}.includes(t.id)).map((t) => t.agent.run))].find((r) => r !== ${JSON.stringify(run1)}); })()`, 'Agent Two 终端');
   const term2 = (await ev(`(() => { for (const [id, t] of __loom.app.terms) if (t.agent && t.agent.run === ${JSON.stringify(run2)}) return id; })()`));
-  ok(await until(`document.querySelectorAll('.agent-row > .st').length === 2 && !document.querySelector('.agent-row > .logo')`, '两行会话状态'), '会话行只保留状态标记，CLI 身份在详情中');
+  ok(await until(`document.querySelectorAll('.agent-row > .st').length === 2 &&
+    ['codex','claude'].every(name => document.querySelector('.agent-row > .logo[data-cli="' + name + '"] path'))`, '两行会话状态与标志'), '终端模式保留 CLI 身份与独立的会话状态');
   ok(await ev(`(async () => { await document.fonts.load('14px Geist'); return document.fonts.check('14px Geist') && getComputedStyle(document.querySelector('.project-row')).fontFamily.startsWith('Geist'); })()`), 'Geist 本地字体加载成功，项目与 Tab 共用字体');
   ok(await ev(`(() => {
     const tab = document.querySelector('.tab[data-tab="tab-${term2}"]');
@@ -275,12 +277,15 @@ try {
       && [...card.querySelectorAll('.agent-row')].every(r => {
         const row = r.getBoundingClientRect(), st = r.querySelector('.st').getBoundingClientRect();
         const name = r.querySelector('.agent-title').getBoundingClientRect();
-        return row.right <= sidebar.getBoundingClientRect().right && row.height >= 28 && st.right <= name.left
+        const logo = r.querySelector('.logo').getBoundingClientRect();
+        return row.right <= sidebar.getBoundingClientRect().right && row.height >= 28
+          && logo.right <= name.left && name.right <= st.left && st.right <= row.right
+          && Math.abs(middle(logo) - middle(name)) <= 1
           && Math.abs(middle(st) - middle(name)) <= 1 && Math.abs(name.left - first.left) <= 1
           && parseFloat(getComputedStyle(r).borderRadius) >= 8;
       });
   })()`;
-  ok(await ev(alignedRows), '工作区与数量同高，标题在状态标记右侧对齐，行间层级清晰');
+  ok(await ev(alignedRows), '工作区与数量同高，左侧标志、标题和右侧状态对齐，行间层级清晰');
   await ev(`document.querySelector('.ws-card[data-active="true"] .ws-agents-toggle').click()`);
   ok(await until(`document.querySelector('.ws-card[data-active="true"] .ws-agents-toggle[aria-expanded="false"]') && !document.querySelector('.ws-card[data-active="true"] .agent-row')`, '折叠 Agent'), 'Agent 计数行可独立折叠列表');
   await ev(`document.querySelector('.ws-card[data-active="true"] .ws-agents-toggle').click()`);
@@ -721,15 +726,19 @@ try {
   ok(await ev(`(() => { const r = ${rowOf('整理项目技术方案')}; return r.querySelector('.agent-model')?.textContent === '6.1 sol' && r.querySelector('.agent-model')?.title === 'gpt-6.1-sol' && [...document.querySelectorAll('.ws-card[data-active="true"] .agent-row .agent-model')].length === 1; })()`), '只有运行中的行显示模型名（gpt-6.1-sol）');
   const col = await ev(`(() => {
     const row = ${rowOf('整理项目技术方案')}, rb = row.getBoundingClientRect();
-    const time = row.querySelector('.agent-trailing').getBoundingClientRect(), model = row.querySelector('.agent-model').getBoundingClientRect();
+    const time = row.querySelector('.agent-trailing').getBoundingClientRect();
     const long = ${rowOf('一段超过侧边栏宽度')}, lb = long.getBoundingClientRect();
     const lt = long.querySelector('.agent-trailing'), ltb = lt.getBoundingClientRect(), topic = long.querySelector('.agent-title-topic');
     const ts = getComputedStyle(row.querySelector('.agent-trailing')), ms = getComputedStyle(row.querySelector('.agent-model'));
-    return { timeRightGap: rb.right - time.right, modelToTime: time.left - model.right, longRightGap: lb.right - ltb.right, longTimeW: ltb.width,
+    const status = row.querySelector('.st').getBoundingClientRect(), longStatus = long.querySelector('.st').getBoundingClientRect();
+    return { timeRightGap: status.left - time.right, longRightGap: longStatus.left - ltb.right,
+      statusInset: rb.right - status.right, longStatusInset: lb.right - longStatus.right, longTimeW: ltb.width,
       timeClipped: lt.scrollWidth > lt.clientWidth, titleTruncated: topic.scrollWidth > topic.clientWidth,
       timeFont: ts.fontSize, tabular: ts.fontVariantNumeric, modelFont: ms.fontSize, modelFamily: ms.fontFamily.slice(0, 40) };
   })()`);
-  ok(Math.abs(col.timeRightGap - col.longRightGap) <= 1 && col.timeRightGap <= 9 && col.longTimeW >= 12 && !col.timeClipped && col.titleTruncated
+  ok(Math.abs(col.statusInset - col.longStatusInset) <= 1 && col.statusInset >= 0 && col.statusInset <= 9
+    && Math.abs(col.timeRightGap - col.longRightGap) <= 1 && col.timeRightGap > 0 && col.timeRightGap <= 9
+    && col.longTimeW >= 12 && !col.timeClipped && col.titleTruncated
     && col.tabular.includes('tabular-nums') && /mono/i.test(col.modelFamily),
     `长标题省略，末列仍对齐且数字等宽。${JSON.stringify(col)}`);
   ok(await ev(`(() => {
