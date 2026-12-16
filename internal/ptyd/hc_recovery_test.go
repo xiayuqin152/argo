@@ -69,34 +69,28 @@ func TestHCWriteReconnectDrainsPreviouslyReceivedData(t *testing.T) {
 	t.Parallel()
 	var attaches, credit atomic.Uint32
 	var inputs atomic.Int32
-	peer := &hcPipeServer{
-		reply: func(method string, raw json.RawMessage) any {
-			switch method {
-			case "terminal.attach":
-				var params herdrcore.AttachParams
-				if err := json.Unmarshal(raw, &params); err != nil || !params.Resumed || !params.ResizeNotifications || params.Terminal != "t1" {
-					t.Errorf("resume: %s, err=%v", raw, err)
-				}
-				return herdrcore.AttachResult{Channel: attaches.Add(1), Terminal: liveTestHC(), AutomaticInput: true}
-			case "terminal.get":
-				return liveTestHC()
+	peer := hcRPCScript{
+		"terminal.attach": func(raw json.RawMessage) any {
+			var params herdrcore.AttachParams
+			if err := json.Unmarshal(raw, &params); err != nil || !params.Resumed || !params.ResizeNotifications || params.Terminal != "t1" {
+				t.Errorf("resume: %s, err=%v", raw, err)
 			}
-			t.Errorf("unexpected RPC %s", method)
-			return nil
+			return herdrcore.AttachResult{Channel: attaches.Add(1), Terminal: liveTestHC(), AutomaticInput: true}
 		},
-		frame: func(ch uint32, kind byte, data []byte) {
-			switch kind {
-			case herdrcore.FrameAutomaticInput, herdrcore.FrameData:
-				if ch != 2 || kind != herdrcore.FrameAutomaticInput || string(data) != "once" {
-					t.Errorf("wrong input on channel %d, kind %d: %q", ch, kind, data)
-				}
-				inputs.Add(1)
-			case herdrcore.FrameCredit:
-				if ch == 2 {
-					credit.Add(binary.LittleEndian.Uint32(data))
-				}
+		"terminal.get": hcReply(liveTestHC()),
+	}.peer(t)
+	peer.frame = func(ch uint32, kind byte, data []byte) {
+		switch kind {
+		case herdrcore.FrameAutomaticInput, herdrcore.FrameData:
+			if ch != 2 || kind != herdrcore.FrameAutomaticInput || string(data) != "once" {
+				t.Errorf("wrong input on channel %d, kind %d: %q", ch, kind, data)
 			}
-		},
+			inputs.Add(1)
+		case herdrcore.FrameCredit:
+			if ch == 2 {
+				credit.Add(binary.LittleEndian.Uint32(data))
+			}
+		}
 	}
 	s, term, old := attachTestHC(t, peer)
 	sendTestHC(t, old, 1, herdrcore.FrameData, "abc")
@@ -208,26 +202,22 @@ func TestHCReadRecoversWhileProcessLives(t *testing.T) {
 			var attaches, lookups atomic.Uint32
 			resumed := make(chan struct{})
 			clients := make(chan net.Conn, 3)
-			peer := &hcPipeServer{
-				wrap: func(c net.Conn) net.Conn { clients <- c; return c },
-				reply: func(method string, _ json.RawMessage) any {
-					switch method {
-					case "terminal.attach":
-						ch := attaches.Add(1)
-						if ch == 2 {
-							close(resumed)
-						}
-						return herdrcore.AttachResult{Channel: ch, Terminal: liveTestHC()}
-					case "terminal.get":
-						if lookups.Add(1) == 1 && failure == "core unavailable" {
-							return &herdrcore.Error{Kind: "unavailable", Message: "restarting"}
-						}
-						return liveTestHC()
+			peer := hcRPCScript{
+				"terminal.attach": func(json.RawMessage) any {
+					ch := attaches.Add(1)
+					if ch == 2 {
+						close(resumed)
 					}
-					t.Errorf("unexpected RPC %s", method)
-					return nil
+					return herdrcore.AttachResult{Channel: ch, Terminal: liveTestHC()}
 				},
-			}
+				"terminal.get": func(json.RawMessage) any {
+					if lookups.Add(1) == 1 && failure == "core unavailable" {
+						return &herdrcore.Error{Kind: "unavailable", Message: "restarting"}
+					}
+					return liveTestHC()
+				},
+			}.peer(t)
+			peer.wrap = func(c net.Conn) net.Conn { clients <- c; return c }
 			s, _, conn := attachTestHC(t, peer)
 			sendTestHC(t, conn, 1, herdrcore.FrameData, "first")
 			switch failure {
@@ -395,16 +385,10 @@ func TestHCResizeAndInputReportRecoveryFailure(t *testing.T) {
 	t.Parallel()
 	for _, op := range []string{"resize", "input"} {
 		t.Run(op, func(t *testing.T) {
-			peer := &hcPipeServer{reply: func(method string, _ json.RawMessage) any {
-				switch method {
-				case "terminal.attach":
-					return herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}
-				case "terminal.get":
-					return &herdrcore.Error{Kind: "denied", Message: "denied"}
-				}
-				t.Errorf("unexpected RPC %s", method)
-				return nil
-			}}
+			peer := hcRPCScript{
+				"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}),
+				"terminal.get":    hcReply(&herdrcore.Error{Kind: "denied", Message: "denied"}),
+			}.peer(t)
 			s, term, old := attachTestHC(t, peer)
 			_ = old.Close()
 			peer.nextPeer(t)
@@ -428,19 +412,12 @@ func TestHCInputCancelInterruptsStalledFrame(t *testing.T) {
 	t.Parallel()
 	stalled, release := make(chan struct{}), make(chan struct{})
 	var inputs atomic.Int32
-	peer := &hcPipeServer{
-		reply: func(method string, _ json.RawMessage) any {
-			if method != "terminal.attach" {
-				t.Errorf("unexpected RPC %s", method)
-			}
-			return herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}
-		},
-		frame: func(_ uint32, kind byte, _ []byte) {
-			if kind == herdrcore.FrameData && inputs.Add(1) == 1 {
-				close(stalled)
-				<-release
-			}
-		},
+	peer := hcRPCScript{"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()})}.peer(t)
+	peer.frame = func(_ uint32, kind byte, _ []byte) {
+		if kind == herdrcore.FrameData && inputs.Add(1) == 1 {
+			close(stalled)
+			<-release
+		}
 	}
 	_, term, _ := attachTestHC(t, peer)
 	defer close(release)
@@ -485,27 +462,19 @@ func TestHCInputDoesNotReplayPossiblyDeliveredFrame(t *testing.T) {
 	delivered := make(chan struct{})
 	var inputs atomic.Int32
 	var first atomic.Pointer[failDeliveredFrame]
-	peer := &hcPipeServer{
-		reply: func(method string, _ json.RawMessage) any {
-			switch method {
-			case "terminal.attach":
-				return herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}
-			case "terminal.get":
-				return liveTestHC()
-			}
-			t.Errorf("unexpected RPC %s", method)
-			return nil
-		},
-		wrap: func(conn net.Conn) net.Conn {
-			c := &failDeliveredFrame{Conn: conn}
-			first.CompareAndSwap(nil, c)
-			return c
-		},
-		frame: func(_ uint32, kind byte, _ []byte) {
-			if kind == herdrcore.FrameData && inputs.Add(1) == 1 {
-				close(delivered)
-			}
-		},
+	peer := hcRPCScript{
+		"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}),
+		"terminal.get":    hcReply(liveTestHC()),
+	}.peer(t)
+	peer.wrap = func(conn net.Conn) net.Conn {
+		c := &failDeliveredFrame{Conn: conn}
+		first.CompareAndSwap(nil, c)
+		return c
+	}
+	peer.frame = func(_ uint32, kind byte, _ []byte) {
+		if kind == herdrcore.FrameData && inputs.Add(1) == 1 {
+			close(delivered)
+		}
 	}
 	s, term, _ := attachTestHC(t, peer)
 	first.Load().fail.Store(true)
@@ -527,11 +496,9 @@ func TestHCReadDisconnectReportsFinishedOrFailed(t *testing.T) {
 	t.Parallel()
 	for _, state := range []string{"finished", "not_found", "denied"} {
 		t.Run(state, func(t *testing.T) {
-			peer := &hcPipeServer{reply: func(method string, _ json.RawMessage) any {
-				switch method {
-				case "terminal.attach":
-					return herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}
-				case "terminal.get":
+			peer := hcRPCScript{
+				"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}),
+				"terminal.get": func(json.RawMessage) any {
 					if state != "finished" {
 						return &herdrcore.Error{Kind: state, Message: "cannot confirm exit"}
 					}
@@ -539,12 +506,9 @@ func TestHCReadDisconnectReportsFinishedOrFailed(t *testing.T) {
 					code := 19
 					end.State, end.PID, end.ExitCode, end.Title = "finished", nil, &code, "done"
 					return end
-				case "terminal.read":
-					return herdrcore.ReadResult{Text: "last line"}
-				}
-				t.Errorf("unexpected RPC %s", method)
-				return nil
-			}}
+				},
+				"terminal.read": hcReply(herdrcore.ReadResult{Text: "last line"}),
+			}.peer(t)
 			s, term, old := attachTestHC(t, peer)
 			_ = old.Close()
 			out, err := io.ReadAll(s)
@@ -581,42 +545,38 @@ func TestHCConcurrentReadInputAndResizeShareReattach(t *testing.T) {
 		}
 		displays.Add(1)
 	}
-	peer := &hcPipeServer{
-		reply: func(method string, raw json.RawMessage) any {
-			switch method {
-			case "terminal.attach":
-				ch := attaches.Add(1)
-				var p struct{ Display json.RawMessage }
-				if err := json.Unmarshal(raw, &p); err != nil {
-					t.Error(err)
-				}
-				if p.Display != nil {
-					checkDisplay(ch, p.Display)
-				}
-				return herdrcore.AttachResult{Channel: ch, Terminal: liveTestHC()}
-			case "terminal.get":
-				lookups.Add(1)
-				return liveTestHC()
+	peer := hcRPCScript{
+		"terminal.attach": func(raw json.RawMessage) any {
+			ch := attaches.Add(1)
+			var p struct{ Display json.RawMessage }
+			if err := json.Unmarshal(raw, &p); err != nil {
+				t.Error(err)
 			}
-			t.Errorf("unexpected RPC %q", method)
-			return nil
-		},
-		frame: func(ch uint32, kind byte, data []byte) {
-			switch kind {
-			case herdrcore.FrameData:
-				if ch != 2 || string(data) != "x" {
-					t.Errorf("input on channel %d: %q", ch, data)
-				}
-				inputs.Add(1)
-			case herdrcore.FrameResize:
-				if ch != 2 || binary.LittleEndian.Uint16(data) != 120 || binary.LittleEndian.Uint16(data[2:]) != 40 {
-					t.Errorf("resize on channel %d: %x", ch, data)
-				}
-				resizes.Add(1)
-			case herdrcore.FrameFacts:
-				checkDisplay(ch, data)
+			if p.Display != nil {
+				checkDisplay(ch, p.Display)
 			}
+			return herdrcore.AttachResult{Channel: ch, Terminal: liveTestHC()}
 		},
+		"terminal.get": func(json.RawMessage) any {
+			lookups.Add(1)
+			return liveTestHC()
+		},
+	}.peer(t)
+	peer.frame = func(ch uint32, kind byte, data []byte) {
+		switch kind {
+		case herdrcore.FrameData:
+			if ch != 2 || string(data) != "x" {
+				t.Errorf("input on channel %d: %q", ch, data)
+			}
+			inputs.Add(1)
+		case herdrcore.FrameResize:
+			if ch != 2 || binary.LittleEndian.Uint16(data) != 120 || binary.LittleEndian.Uint16(data[2:]) != 40 {
+				t.Errorf("resize on channel %d: %x", ch, data)
+			}
+			resizes.Add(1)
+		case herdrcore.FrameFacts:
+			checkDisplay(ch, data)
+		}
 	}
 	s, term, old := attachTestHC(t, peer)
 	_ = old.Close()
@@ -694,22 +654,18 @@ func TestHCExternalOnlyExplicitHangupRemovesTerminal(t *testing.T) {
 	t.Parallel()
 	for _, explicit := range []bool{false, true} {
 		var killed, removed atomic.Int32
-		peer := &hcPipeServer{reply: func(method string, _ json.RawMessage) any {
-			switch method {
-			case "terminal.attach":
-				return herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}
-			case "terminal.get":
-				return liveTestHC()
-			case "terminal.kill":
+		peer := hcRPCScript{
+			"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}),
+			"terminal.get":    hcReply(liveTestHC()),
+			"terminal.kill": func(json.RawMessage) any {
 				killed.Add(1)
 				return liveTestHC()
-			case "terminal.rm":
+			},
+			"terminal.rm": func(json.RawMessage) any {
 				removed.Add(1)
 				return herdrcore.RemoveResult{Removed: "t1"}
-			}
-			t.Errorf("unexpected external RPC %q", method)
-			return nil
-		}}
+			},
+		}.peer(t)
 		s, _, _ := attachTestHC(t, peer)
 		want := int32(0)
 		if explicit {
@@ -738,23 +694,18 @@ func TestHCFreshFastExitAndReusedAddress(t *testing.T) {
 		if reuse {
 			finished.Labels = nil
 		}
-		s, _ := newHCReadoptServer(t, hcPipe(t, func(method string, _ json.RawMessage) any {
-			switch method {
-			case "terminal.attach":
-				return &herdrcore.Error{Kind: "finished", Message: "finished before attach"}
-			case "terminal.get":
-				return finished
-			case "terminal.read":
+		peer := hcRPCScript{
+			"terminal.attach": hcReply(&herdrcore.Error{Kind: "finished", Message: "finished before attach"}),
+			"terminal.get":    hcReply(finished),
+			"terminal.read": func(json.RawMessage) any {
 				if reuse {
 					t.Error("read final screen from a different terminal")
 				}
 				return herdrcore.ReadResult{Text: "one\ntwo\n"}
-			case "doc.get":
-				return herdrcore.DocGetResult{}
-			}
-			t.Errorf("unexpected RPC %q", method)
-			return nil
-		}))
+			},
+			"doc.get": hcReply(herdrcore.DocGetResult{}),
+		}.peer(t)
+		s, _ := newHCReadoptServer(t, peer.dial(t))
 		b := s.backend.(*hcBackend)
 		sess, err := b.attachSession(t.Context(), b.fc, &initial, 80, 24, false, nil)
 		if reuse {

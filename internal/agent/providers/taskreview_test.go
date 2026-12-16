@@ -60,9 +60,7 @@ func TestTaskReviewNotesGoWithTheNextSendOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	copyPath := filepath.Join(mustTaskDir(t, first.ID), "review-notes.md")
-	if err := os.WriteFile(copyPath, []byte("被改过\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeReviewFile(t, copyPath, []byte("被改过\n"))
 	if _, err := SendTask(latest.ID, "x", runner); err == nil || !strings.Contains(err.Error(), "sha256") {
 		t.Fatalf("tampered notes: %v", err)
 	}
@@ -79,6 +77,13 @@ func TestTaskReviewNotesGoWithTheNextSendOnce(t *testing.T) {
 }
 
 const reviewNoteBody = "补上空输入测试"
+
+func writeReviewFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func checkReviewAttachment(t *testing.T, family, want string) *TaskReview {
 	t.Helper()
@@ -107,9 +112,7 @@ func taskWithReviewNotes(t *testing.T, question bool) (TaskMeta, ReviewChange, s
 	}
 	writeTaskFixture(t, first, "做事")
 	change := ReviewChange{State: ReviewChanges, Notes: filepath.Join(dir, "notes.md")}
-	if err := os.WriteFile(change.Notes, []byte(reviewNoteBody), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeReviewFile(t, change.Notes, []byte(reviewNoteBody))
 	if _, err := SetTaskReview(first.ID, change); err != nil {
 		t.Fatal(err)
 	}
@@ -148,14 +151,12 @@ func TestTaskReviewNotesRecoverFailedAttachment(t *testing.T) {
 			if in := recorded(t, rec, "stdin", 0); strings.Count(in, reviewNoteBody) != 1 || !strings.Contains(in, "\n---\nJSON") {
 				t.Fatalf("first delivery missing: %s", in)
 			}
-			n := 1
 			if op == "answer" {
 				// Another continuation while the record is still unwritable.
 				latest = awaitWriteFailure(SendTask(second.ID, "再检查一次", runner))
-				if in := recorded(t, rec, "stdin", n); strings.Contains(in, reviewNoteBody) || !strings.Contains(in, "再检查一次") {
+				if in := recorded(t, rec, "stdin", 1); strings.Contains(in, reviewNoteBody) || !strings.Contains(in, "再检查一次") {
 					t.Fatalf("review notes sent twice after %s", op)
 				}
-				n++
 			}
 			if err := os.Remove(tmp); err != nil {
 				t.Fatal(err)
@@ -175,13 +176,12 @@ func TestTaskReviewNotesRecoverFailedAttachment(t *testing.T) {
 				// --again may branch from an older execution. The carrier is
 				// still part of the family even when it is not a Prev ancestor.
 				latest = tasker{t}.await(AgainTask(first.ID, TaskSpec{}, runner))
-				n++
 			}
 			if _, err := SetTaskReview(latest.ID, ReviewChange{State: ReviewPending}); err != nil {
 				t.Fatal(err)
 			}
 			continued := tasker{t}.await(SendTask(latest.ID, "继续检查", runner))
-			if in := recorded(t, rec, "stdin", n); strings.Contains(in, reviewNoteBody) || !strings.Contains(in, "继续检查") {
+			if in := recorded(t, rec, "stdin", 2); strings.Contains(in, reviewNoteBody) || !strings.Contains(in, "继续检查") {
 				t.Fatalf("review notes sent twice after %s", op)
 			}
 			if r := checkReviewAttachment(t, first.ID, second.ID); r.State != ReviewPending {
@@ -193,7 +193,7 @@ func TestTaskReviewNotesRecoverFailedAttachment(t *testing.T) {
 				t.Fatal(err)
 			}
 			tasker{t}.await(SendTask(continued.ID, "重新检查", runner))
-			if in := recorded(t, rec, "stdin", n+1); strings.Count(in, reviewNoteBody) != 1 {
+			if in := recorded(t, rec, "stdin", 3); strings.Count(in, reviewNoteBody) != 1 {
 				t.Fatalf("new review missing: %s", in)
 			}
 		})
@@ -359,9 +359,7 @@ func TestTaskReviewNotesFailedReplacement(t *testing.T) {
 	if err := os.Mkdir(tmp, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(change.Notes, []byte("替换意见"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeReviewFile(t, change.Notes, []byte("替换意见"))
 	if _, err := SetTaskReview(first.ID, change); err == nil {
 		t.Fatal("expected review replacement to fail")
 	}
@@ -405,14 +403,10 @@ func TestTaskReviewNotesRecoverInterruptedReplacement(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := os.WriteFile(reviewPath+".tmp", b, 0600); err != nil {
-				t.Fatal(err)
-			}
+			writeReviewFile(t, reviewPath+".tmp", b)
 			want, absent := reviewNoteBody, replacement
 			if phase != "staged" {
-				if err := os.WriteFile(reviewNotesPath(reviewPath), []byte(replacement), 0600); err != nil {
-					t.Fatal(err)
-				}
+				writeReviewFile(t, reviewNotesPath(reviewPath), []byte(replacement))
 				want, absent = replacement, reviewNoteBody
 			}
 			if phase == "copied" {
@@ -494,18 +488,14 @@ func TestTaskReviewNotesFileAndLineEndings(t *testing.T) {
 	}
 	first, change, rec := taskWithReviewNotes(t, false)
 	t.Chdir(first.Workdir)
-	if err := os.WriteFile(change.Notes, []byte(strings.Repeat("x", maxReviewNotes)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeReviewFile(t, change.Notes, []byte(strings.Repeat("x", maxReviewNotes)))
 	if _, err := SetTaskReview(first.ID, change); err != nil {
 		t.Fatalf("notes of exactly 1 MiB: %v", err)
 	}
 	const body = "  首行\r\n第二行\n\n---\n尾行  \r\n"
 	const text = "按意见改\n保留换行\n"
 	const name = "审查 意见\n第二行.md"
-	if err := os.WriteFile(change.Notes, []byte(body), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeReviewFile(t, change.Notes, []byte(body))
 	if err := os.Symlink(change.Notes, name); err != nil {
 		t.Fatal(err)
 	}
@@ -518,11 +508,8 @@ func TestTaskReviewNotesFileAndLineEndings(t *testing.T) {
 	if err := syscall.Mkfifo("pipe", 0600); err != nil {
 		t.Fatal(err)
 	}
-	for file, data := range map[string]string{"blank": " \r\n\t", "oversize": strings.Repeat("x", maxReviewNotes+1)} {
-		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeReviewFile(t, "blank", []byte(" \r\n\t"))
+	writeReviewFile(t, "oversize", []byte(strings.Repeat("x", maxReviewNotes+1)))
 	for _, invalid := range []string{".", "pipe", "missing", "blank", "oversize"} {
 		var ce *control.Error
 		if _, err := SetTaskReview(first.ID, ReviewChange{State: ReviewChanges, Notes: invalid}); !errors.As(err, &ce) || ce.Code != control.CodeUsage {
@@ -554,9 +541,7 @@ func TestTaskReviewNotesHistoryAndJSON(t *testing.T) {
 	// Older senders wrote the source verbatim, even across line breaks.
 	source := change.Notes + "\n历史"
 	old := fmt.Sprintf(`{"state":"changes","notes":{"source":%q,"sha256":%q},"at":%q}`, source, r.Notes.SHA256, r.At.Format(time.RFC3339Nano))
-	if err := os.WriteFile(filepath.Join(mustTaskDir(t, first.ID), "review.json"), []byte(old), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeReviewFile(t, filepath.Join(mustTaskDir(t, first.ID), "review.json"), []byte(old))
 	prefix := fmt.Sprintf("审查意见（argo task review --notes %s，sha256 %.12s）：\n%s\n\n---\n", source, r.Notes.SHA256, reviewNoteBody)
 	// Only the complete prefix of a manual continuation in this family counts.
 	prev := first
@@ -597,9 +582,7 @@ func TestTaskReviewNotesNoUnrelatedReads(t *testing.T) {
 	}
 	first, change, _ := taskWithReviewNotes(t, false)
 	broken := writeTaskFixture(t, TaskMeta{ID: "unrelated", Status: TaskDone}, "x")
-	if err := os.WriteFile(filepath.Join(broken, "meta.json"), []byte("{"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeReviewFile(t, filepath.Join(broken, "meta.json"), []byte("{"))
 	for _, c := range []ReviewChange{change, {State: ReviewPending}} {
 		if _, err := SetTaskReview(first.ID, c); err != nil {
 			t.Fatalf("notes-only update read unrelated tasks: %v", err)

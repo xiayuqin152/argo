@@ -294,35 +294,29 @@ func TestHCDisplayWriteFailureDoesNotReplay(t *testing.T) {
 	t.Parallel()
 	var first atomic.Pointer[failDeliveredFrame]
 	var attaches, writes atomic.Uint32
-	peer := &hcPipeServer{
-		wrap: func(conn net.Conn) net.Conn {
-			c := &failDeliveredFrame{Conn: conn}
-			first.CompareAndSwap(nil, c)
-			return c
-		},
-		reply: func(method string, raw json.RawMessage) any {
-			switch method {
-			case "terminal.attach":
-				ch := attaches.Add(1)
-				var p herdrcore.AttachParams
-				if err := json.Unmarshal(raw, &p); err != nil || !p.Resumed {
-					t.Errorf("bad attach %s: %v", raw, err)
-				}
-				if ch == 1 && strings.Contains(string(raw), `"display"`) || ch == 2 && !strings.Contains(string(raw), `"display":`+displayColors) {
-					t.Errorf("channel %d display = %s", ch, raw)
-				}
-				return herdrcore.AttachResult{Terminal: liveTestHC(), Channel: ch}
-			case "terminal.get":
-				return liveTestHC()
+	peer := hcRPCScript{
+		"terminal.attach": func(raw json.RawMessage) any {
+			ch := attaches.Add(1)
+			var p herdrcore.AttachParams
+			if err := json.Unmarshal(raw, &p); err != nil || !p.Resumed {
+				t.Errorf("bad attach %s: %v", raw, err)
 			}
-			t.Errorf("unexpected RPC %q", method)
-			return nil
-		},
-		frame: func(ch uint32, kind byte, data []byte) {
-			if kind != herdrcore.FrameClose && (writes.Add(1) != 1 || ch != 1 || kind != herdrcore.FrameFacts || string(data) != displayColors) {
-				t.Errorf("unexpected frame %d/%d %q", ch, kind, data)
+			if ch == 1 && strings.Contains(string(raw), `"display"`) || ch == 2 && !strings.Contains(string(raw), `"display":`+displayColors) {
+				t.Errorf("channel %d display = %s", ch, raw)
 			}
+			return herdrcore.AttachResult{Terminal: liveTestHC(), Channel: ch}
 		},
+		"terminal.get": hcReply(liveTestHC()),
+	}.peer(t)
+	peer.wrap = func(conn net.Conn) net.Conn {
+		c := &failDeliveredFrame{Conn: conn}
+		first.CompareAndSwap(nil, c)
+		return c
+	}
+	peer.frame = func(ch uint32, kind byte, data []byte) {
+		if kind != herdrcore.FrameClose && (writes.Add(1) != 1 || ch != 1 || kind != herdrcore.FrameFacts || string(data) != displayColors) {
+			t.Errorf("unexpected frame %d/%d %q", ch, kind, data)
+		}
 	}
 	sess, _, _ := attachTestHC(t, peer)
 	d := decodeDisplay(t, displayColors)

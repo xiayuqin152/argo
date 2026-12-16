@@ -18,13 +18,44 @@ import (
 	"loom/internal/ptyd"
 )
 
+// The caller releases the reference when the test no longer needs the live queue.
+func mustRunQueue(t *testing.T, h *queueHub, run string) *runQueue {
+	t.Helper()
+	q, err := h.get(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
+func loadSavedQueue(t *testing.T, run string) *runQueue {
+	t.Helper()
+	var q runQueue
+	if err := q.load(run); err != nil {
+		t.Fatal(err)
+	}
+	return &q
+}
+
+func reloadQueueHub(t *testing.T, s *Server) {
+	t.Helper()
+	s.queue.untext()
+	s.queue = newQueueHub(s)
+	t.Cleanup(s.queue.untext)
+}
+
+func stubQueueTerminals(t *testing.T, terms map[string]ptyd.Info) {
+	t.Helper()
+	old := queueAgentTerminals
+	queueAgentTerminals = func(*Server) (map[string]ptyd.Info, error) { return terms, nil }
+	t.Cleanup(func() { queueAgentTerminals = old })
+}
+
 func queueScopeFixture(t *testing.T) (*Server, model.Manifest, map[string]ptyd.Info, chan string) {
 	t.Helper()
 	s, m, info := openingQueueFixture(t)
 	terms := map[string]ptyd.Info{m.ID: info}
-	list := queueAgentTerminals
-	queueAgentTerminals = func(*Server) (map[string]ptyd.Info, error) { return terms, nil }
-	t.Cleanup(func() { queueAgentTerminals = list })
+	stubQueueTerminals(t, terms)
 	stubScreen(t, ptyd.Screen{Lines: []string{"› ", "", "  ? for shortcuts"}, CursorX: 2}, nil)
 	writes := make(chan string, 12)
 	writeInput := queueWriteAgentInput
@@ -47,6 +78,28 @@ func rebindQueueScope(t *testing.T, s *Server, m model.Manifest, session string)
 		t.Fatal(err)
 	}
 	s.agents.refreshRev(m.ID)
+}
+
+func sendQueueClear(t *testing.T, s *Server, run, command string, writes <-chan string) {
+	t.Helper()
+	if _, err := s.Deliver(run, command, DeliverOptions{When: "now", Submit: true, User: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 2 || <-writes != string(bracketedPaste(command)) || <-writes != "\r" {
+		t.Fatal("clear command did not reach the synthetic PTY exactly once")
+	}
+}
+
+func promoteScheduledItem(t *testing.T, h *queueHub, run string, due time.Time) {
+	t.Helper()
+	q := mustRunQueue(t, h, run)
+	q.mu.Lock()
+	n, err := h.promoteDue(run, q, due)
+	q.mu.Unlock()
+	h.release(run, q)
+	if n != 1 || err != nil {
+		t.Fatalf("scheduled promotion: n=%d err=%v", n, err)
+	}
 }
 
 func TestQueueClearRetainsOwnershipAcrossReloads(t *testing.T) {
@@ -72,9 +125,7 @@ func TestQueueClearRetainsOwnershipAcrossReloads(t *testing.T) {
 			reload := func() {
 				t.Helper()
 				s.agents = newAgentHub(s)
-				s.queue.untext()
-				s.queue = newQueueHub(s)
-				t.Cleanup(s.queue.untext)
+				reloadQueueHub(t, s)
 				s.queue.recover()
 			}
 			reload()
@@ -132,14 +183,11 @@ func TestQueueClearPasteWaitsForNewRollout(t *testing.T) {
 			if _, err := s.Deliver(m.ID, "/clear", DeliverOptions{When: "now", Submit: true, User: true}); err != nil {
 				t.Fatal(err)
 			}
-			q, err := s.queue.get(m.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
+			q := mustRunQueue(t, s.queue, m.ID)
 			defer s.queue.release(m.ID, q)
 			draft := queueItem{ID: "fresh", Text: "same", Submit: true}
 			q.mu.Lock()
-			err = q.keepPasted(m.ID, draft, &pastedMark{Launch: m.LaunchID, Engine: "codex"})
+			err := q.keepPasted(m.ID, draft, &pastedMark{Launch: m.LaunchID, Engine: "codex"})
 			q.mu.Unlock()
 			if err != nil {
 				t.Fatal(err)
@@ -186,12 +234,7 @@ func TestQueueClearPasteWaitsForNewRollout(t *testing.T) {
 
 func TestQueueClearFenceEndsOnNewLaunchOfSameRun(t *testing.T) {
 	s, m, terms, writes := queueScopeFixture(t)
-	if _, err := s.Deliver(m.ID, "/clear", DeliverOptions{When: "now", Submit: true, User: true}); err != nil {
-		t.Fatal(err)
-	}
-	if len(writes) != 2 || <-writes != string(bracketedPaste("/clear")) || <-writes != "\r" {
-		t.Fatal("clear command did not reach the synthetic PTY exactly once")
-	}
+	sendQueueClear(t, s, m.ID, "/clear", writes)
 	var handoffs []string
 	s.Native = nativeHandoffFunc(func(_ context.Context, msg NativeMessage) (bool, error) {
 		handoffs = append(handoffs, msg.Target.Session)
@@ -206,9 +249,7 @@ func TestQueueClearFenceEndsOnNewLaunchOfSameRun(t *testing.T) {
 		info.Agent, _ = json.Marshal(agentMeta{Run: m.ID, Engine: "codex", Launch: launch})
 		terms[m.ID] = info
 		s.agents = newAgentHub(s)
-		s.queue.untext()
-		s.queue = newQueueHub(s)
-		t.Cleanup(s.queue.untext)
+		reloadQueueHub(t, s)
 		if _, err := s.Deliver(m.ID, launch, DeliverOptions{When: "now", Submit: true, User: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -220,24 +261,16 @@ func TestQueueClearFenceEndsOnNewLaunchOfSameRun(t *testing.T) {
 
 func TestQueueClearParksPreviouslyInterruptedMessages(t *testing.T) {
 	s, m, terms, writes := queueScopeFixture(t)
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := mustRunQueue(t, s.queue, m.ID)
 	q.mu.Lock()
 	q.doc.HeldAt, q.doc.HeldSession = time.Now(), m.RootSessionID
-	err = q.appendItem(m.ID, queueItem{ID: "held", Text: "synthetic old interrupted instruction", Submit: true, Created: q.doc.HeldAt.Add(-time.Second)})
+	err := q.appendItem(m.ID, queueItem{ID: "held", Text: "synthetic old interrupted instruction", Submit: true, Created: q.doc.HeldAt.Add(-time.Second)})
 	q.mu.Unlock()
 	s.queue.release(m.ID, q)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Deliver(m.ID, "/new", DeliverOptions{When: "now", Submit: true, User: true}); err != nil {
-		t.Fatal(err)
-	}
-	if len(writes) != 2 || <-writes != string(bracketedPaste("/new")) || <-writes != "\r" {
-		t.Fatal("clear command did not reach the synthetic PTY exactly once")
-	}
+	sendQueueClear(t, s, m.ID, "/new", writes)
 	if n, err := s.queue.deliverReady(m.ID, terms); n != 0 || err != nil || len(writes) != 0 {
 		t.Fatalf("interrupted message reached the cleared composer: n=%d PTY=%d err=%v", n, len(writes), err)
 	}
@@ -256,23 +289,8 @@ func TestQueueDoesNotDeliverOldScheduledTargetToClearedComposer(t *testing.T) {
 	if _, err := s.Deliver(m.ID, message, DeliverOptions{ID: id, Submit: true, User: true, Source: "ios", NotBefore: due, Target: &old}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Deliver(m.ID, "/new", DeliverOptions{When: "now", Submit: true, User: true}); err != nil {
-		t.Fatal(err)
-	}
-	if len(writes) != 2 || <-writes != string(bracketedPaste("/new")) || <-writes != "\r" {
-		t.Fatal("clear command did not reach the synthetic PTY exactly once")
-	}
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q.mu.Lock()
-	n, err := s.queue.promoteDue(m.ID, q, due)
-	q.mu.Unlock()
-	s.queue.release(m.ID, q)
-	if n != 1 || err != nil {
-		t.Fatalf("scheduled promotion: n=%d err=%v", n, err)
-	}
+	sendQueueClear(t, s, m.ID, "/new", writes)
+	promoteScheduledItem(t, s.queue, m.ID, due)
 	if n, err := s.queue.deliverReady(m.ID, terms); n != 0 || err != nil || len(writes) != 0 {
 		t.Fatalf("original target released to the cleared composer: n=%d PTY writes=%d err=%v", n, len(writes), err)
 	}
@@ -280,10 +298,7 @@ func TestQueueDoesNotDeliverOldScheduledTargetToClearedComposer(t *testing.T) {
 	if n, err := s.queue.deliverReady(m.ID, terms); n != 0 || err != nil || len(writes) != 0 {
 		t.Fatalf("old scheduled item was sent to replacement: n=%d PTY writes=%d err=%v", n, len(writes), err)
 	}
-	var recovered runQueue
-	if err := recovered.load(m.ID); err != nil {
-		t.Fatal(err)
-	}
+	recovered := loadSavedQueue(t, m.ID)
 	i := indexOf(recovered.doc.Items, id)
 	if i < 0 || !recovered.doc.Items[i].Parked || recovered.doc.Items[i].Text != message || *recovered.doc.Items[i].Target != old {
 		t.Fatalf("old scheduled body or target was lost: %+v", recovered.doc.Items)
@@ -297,10 +312,7 @@ func TestQueueKeepsDetachedPasteAndDeliversPendingToNewBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	const body = "synthetic draft in the old composer"
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := mustRunQueue(t, s.queue, m.ID)
 	q.mu.Lock()
 	err = q.keepPasted(m.ID, queueItem{ID: "old-draft", Submit: true, Text: body}, pastedMarkOf(target))
 	q.mu.Unlock()
@@ -323,10 +335,7 @@ func TestQueueKeepsDetachedPasteAndDeliversPendingToNewBinding(t *testing.T) {
 	if nativeTarget != replacement || len(writes) != 0 {
 		t.Fatalf("old draft held the replacement conversation: native target=%q PTY writes=%d", nativeTarget, len(writes))
 	}
-	var recovered runQueue
-	if err := recovered.load(m.ID); err != nil {
-		t.Fatal(err)
-	}
+	recovered := loadSavedQueue(t, m.ID)
 	i := indexOf(recovered.doc.Items, "old-draft")
 	if i < 0 || !recovered.doc.Items[i].Parked || recovered.doc.Items[i].Text != body || recovered.doc.Items[i].Pasted.Session != m.RootSessionID || recovered.doc.PastedOut != nil {
 		t.Fatalf("old draft was replayed, consumed or changed: %+v", recovered.doc.Items)
@@ -361,20 +370,8 @@ func TestQueueRebindKeepsUnknownHandoffAndUnboundSchedule(t *testing.T) {
 	}
 	const replacement = "synthetic-rebound"
 	rebindQueueScope(t, s, m, replacement)
-	s.queue.untext()
-	s.queue = newQueueHub(s)
-	t.Cleanup(s.queue.untext)
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q.mu.Lock()
-	n, err := s.queue.promoteDue(m.ID, q, due)
-	q.mu.Unlock()
-	s.queue.release(m.ID, q)
-	if n != 1 || err != nil {
-		t.Fatalf("scheduled promotion: n=%d err=%v", n, err)
-	}
+	reloadQueueHub(t, s)
+	promoteScheduledItem(t, s.queue, m.ID, due)
 	if n, err := s.queue.deliverReady(m.ID, terms); n != 0 || err != nil || !slices.Equal(targets, []string{m.RootSessionID}) || len(writes) != 0 {
 		t.Fatalf("uncertain handoff lost its FIFO protection: n=%d native targets=%v PTY=%d err=%v", n, targets, len(writes), err)
 	}
@@ -412,22 +409,16 @@ func TestQueueRebindAfterPasteKeepsOriginalBody(t *testing.T) {
 				}
 				return nil
 			}
-			q, err := s.queue.get(m.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
+			q := mustRunQueue(t, s.queue, m.ID)
 			q.mu.Lock()
-			err = q.appendItem(m.ID, item)
+			err := q.appendItem(m.ID, item)
 			q.mu.Unlock()
 			s.queue.release(m.ID, q)
 			if err != nil {
 				t.Fatal(err)
 			}
 			n, err := s.queue.deliverReady(m.ID, terms)
-			var recovered runQueue
-			if loadErr := recovered.load(m.ID); loadErr != nil {
-				t.Fatal(loadErr)
-			}
+			recovered := loadSavedQueue(t, m.ID)
 			if n != 0 || !errors.Is(err, errAgentInputUnknown) || len(writes) != 1 || <-writes != string(bracketedPaste(body)) {
 				t.Fatalf("partial write did not retain an uncertain receipt: n=%d PTY writes=%d persisted items=%d err=%v", n, len(writes), len(recovered.doc.Items), err)
 			}

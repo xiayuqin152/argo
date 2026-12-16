@@ -161,18 +161,18 @@ func TestCacheIsAggregatedNotPerEvent(t *testing.T) {
 	}
 }
 
-func TestUsageCachePrivateForkState(t *testing.T) {
-	base := t.TempDir()
-	home := filepath.Join(base, "cc")
+func TestUsageCacheForkState(t *testing.T) {
+	home := t.TempDir()
 	dir := filepath.Join(home, "projects", "-w")
+	owner, fork := filepath.Join(dir, "a.jsonl"), filepath.Join(dir, "b.jsonl")
 	const stamp = "2026-11-02T10:00:00+08:00"
 	const msg, failure = "private-message-id", "private-upstream-id"
 	body := line(map[string]any{"type": "user", "message": map[string]string{"content": "private-user-text"}}) +
 		claudeRecord(msg, stamp, "/work", "A", 10, 20, 0, 0) +
 		claudeUpstreamError(failure, stamp, "A", "API Error: 503 no eligible upstream account private-error-detail")
-	writeFile(t, filepath.Join(dir, "a.jsonl"), body)
-	writeFile(t, filepath.Join(dir, "b.jsonl"), body)
-	svc := newTestService(t, home, filepath.Join(base, "codex"), "")
+	writeFile(t, owner, body)
+	writeFile(t, fork, body)
+	svc := newTestService(t, home, t.TempDir(), "")
 	scan(t, svc)
 	cache, err := os.ReadFile(svc.statePath)
 	if err != nil {
@@ -189,27 +189,10 @@ func TestUsageCachePrivateForkState(t *testing.T) {
 			t.Errorf("expected %o permissions: %v %v", perm, info, err)
 		}
 	}
-}
-
-func TestCorruptOwnershipIndexRebuilds(t *testing.T) {
-	base := t.TempDir()
-	home := filepath.Join(base, "cc")
-	dir := filepath.Join(home, "projects", "-w")
-	owner, copy := filepath.Join(dir, "a.jsonl"), filepath.Join(dir, "b.jsonl")
-	const stamp = "2026-11-02T10:00:00+08:00"
-	body := claudeRecord("k", stamp, "/work", "A", 10, 20, 0, 0)
-	writeFile(t, owner, body)
-	writeFile(t, copy, body)
-	svc := newTestService(t, home, filepath.Join(base, "codex"), "")
-	scan(t, svc)
-	data, err := os.ReadFile(svc.statePath)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// Valid JSON with a damaged copy index must not pin a now-unowned
 	// message below the cached offset.
-	broken := bytes.Replace(data, []byte(`"dup":"`), []byte(`"dup":"!`), 1)
-	if bytes.Equal(data, broken) {
+	broken := bytes.Replace(cache, []byte(`"dup":"`), []byte(`"dup":"!`), 1)
+	if bytes.Equal(cache, broken) {
 		t.Fatal("fixture has no duplicate index")
 	}
 	writeFile(t, svc.statePath, string(broken))
@@ -274,6 +257,16 @@ func TestTranscriptDiscoveryRegularFiles(t *testing.T) {
 		files[1].Info == nil || !files[1].Info.Mode().IsRegular() {
 		t.Fatalf("regular files below linked transcript root: %+v", files)
 	}
+	// Keep a peer open while exercising the bound-session path directly.
+	peer, err := os.OpenFile(pipe, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	svc := newTestService(t, home, t.TempDir(), "")
+	if got, err := svc.UsageOfFiles("claude", []string{pipe}); err == nil {
+		t.Errorf("bound pipe accepted as an empty transcript: %+v", got)
+	}
 }
 
 func TestTranscriptAtomicReplacement(t *testing.T) {
@@ -283,10 +276,6 @@ func TestTranscriptAtomicReplacement(t *testing.T) {
 		return claudeRecord("id", fixedNow().Format(time.RFC3339), home, "A", input, 0, 0, 0)
 	}
 	writeFile(t, path, record(11))
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
 	svc := newTestService(t, home, t.TempDir(), "")
 	defer svc.Close()
 	check := func(want int64) {
@@ -303,13 +292,7 @@ func TestTranscriptAtomicReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
-	writeFile(t, path+".next", record(22))
-	if err := os.Chtimes(path+".next", info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(path+".next", path); err != nil {
-		t.Fatal(err)
-	}
+	replaceFileKeepingMTime(t, path, record(22))
 	check(22)
 	scan(t, restarted)
 	if got := restarted.Summary(1).Today.Input; got != 22 {
@@ -415,23 +398,5 @@ func TestScanPreservesUnreadableOwner(t *testing.T) {
 	scan(t, svc)
 	if got := svc.Summary(1); len(got.Warnings) != 0 || got.Today.Input != 130 || got.Today.Requests != 3 {
 		t.Errorf("readable replacement and surviving fork: %+v warnings=%v", got.Today, got.Warnings)
-	}
-}
-
-func TestBoundUsageRejectsNonRegularTranscript(t *testing.T) {
-	home := t.TempDir()
-	path := filepath.Join(home, "bound.jsonl")
-	if err := syscall.Mkfifo(path, 0600); err != nil {
-		t.Fatal(err)
-	}
-	// Keep the fixture open so even a reader that opens a pipe cannot hang.
-	peer, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer peer.Close()
-	svc := newTestService(t, home, t.TempDir(), "")
-	if got, err := svc.UsageOfFiles("claude", []string{path}); err == nil {
-		t.Errorf("bound pipe accepted as an empty transcript: %+v", got)
 	}
 }

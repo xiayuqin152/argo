@@ -37,15 +37,21 @@ func newHCReadoptServer(t *testing.T, dial func(context.Context, string) (net.Co
 	return s, filepath.Join(dir, SocketName)
 }
 
+func seedHCManifest(t *testing.T, socket string, entries ...ManifestEntry) RestorePaths {
+	t.Helper()
+	paths := PathsFor(socket)
+	if err := writeAtomic(paths.Manifest, manifestFile{Version: 1, Terminals: entries}); err != nil {
+		t.Fatal(err)
+	}
+	return paths
+}
+
 func TestHCReadoptMissingSocketOffersRestore(t *testing.T) {
 	t.Parallel()
 	s, socket := newHCReadoptServer(t, func(context.Context, string) (net.Conn, error) {
 		return nil, syscall.ENOENT
 	})
-	paths := PathsFor(socket)
-	if err := writeAtomic(paths.Manifest, manifestFile{Version: 1, Terminals: []ManifestEntry{{ID: "gone"}}}); err != nil {
-		t.Fatal(err)
-	}
+	paths := seedHCManifest(t, socket, ManifestEntry{ID: "gone"})
 	if n, err := s.backend.ClaimOrReadopt(s, socket, paths); n != 1 || err != nil {
 		t.Fatalf("missing core offered %d terminals, err=%v", n, err)
 	}
@@ -62,11 +68,7 @@ func TestHCReadoptUnconfirmedKeepsManifest(t *testing.T) {
 	s, socket := newHCReadoptServer(t, func(context.Context, string) (net.Conn, error) {
 		return nil, syscall.ENOTDIR
 	})
-	paths := PathsFor(socket)
-	prev := manifestFile{Version: 1, Terminals: []ManifestEntry{{ID: "a"}, {ID: "b"}}}
-	if err := writeAtomic(paths.Manifest, prev); err != nil {
-		t.Fatal(err)
-	}
+	paths := seedHCManifest(t, socket, ManifestEntry{ID: "a"}, ManifestEntry{ID: "b"})
 	if err := writeAtomic(paths.Restore, manifestFile{Version: 1, Terminals: []ManifestEntry{{ID: "old"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -96,9 +98,8 @@ func TestHCReadoptRetriesDisconnectedList(t *testing.T) {
 		Labels: map[string]string{"argo.owned": "1", "argo.instance": "inst", "argo.id": "keep"},
 	}
 	calls := 0
-	s, socket := newHCReadoptServer(t, hcPipe(t, func(method string, raw json.RawMessage) any {
-		switch method {
-		case "terminal.list":
+	peer := hcRPCScript{
+		"terminal.list": func(raw json.RawMessage) any {
 			var params herdrcore.ListParams
 			if err := json.Unmarshal(raw, &params); err != nil || !params.All ||
 				params.Labels["argo.owned"] != "1" || params.Labels["argo.instance"] != "inst" {
@@ -109,21 +110,13 @@ func TestHCReadoptRetriesDisconnectedList(t *testing.T) {
 				return nil // Drop both first-start probes, then the next startup's first probe.
 			}
 			return herdrcore.ListResult{Terminals: []herdrcore.Terminal{live}}
-		case "terminal.attach":
-			return herdrcore.AttachResult{Terminal: live, Channel: 11}
-		case "terminal.get":
-			return live
-		case "doc.get":
-			return herdrcore.DocGetResult{}
-		}
-		t.Errorf("unexpected HC RPC %q", method)
-		return nil
-	}))
-	paths := PathsFor(socket)
-	prev := manifestFile{Version: 1, Terminals: []ManifestEntry{{ID: "keep", WS: "ws"}, {ID: "gone"}}}
-	if err := writeAtomic(paths.Manifest, prev); err != nil {
-		t.Fatal(err)
-	}
+		},
+		"terminal.attach": hcReply(herdrcore.AttachResult{Terminal: live, Channel: 11}),
+		"terminal.get":    hcReply(live),
+		"doc.get":         hcReply(herdrcore.DocGetResult{}),
+	}.peer(t)
+	s, socket := newHCReadoptServer(t, peer.dial(t))
+	paths := seedHCManifest(t, socket, ManifestEntry{ID: "keep", WS: "ws"}, ManifestEntry{ID: "gone"})
 	if n, err := s.backend.ClaimOrReadopt(s, socket, paths); n != 0 || !errors.Is(err, io.EOF) {
 		t.Fatalf("disconnected core offered %d terminals, err=%v", n, err)
 	}
@@ -180,10 +173,7 @@ func TestHCReadoptFailedAttachKeepsEntry(t *testing.T) {
 				t.Errorf("unexpected HC RPC %q", method)
 				return nil
 			}))
-			paths := PathsFor(socket)
-			if err := writeAtomic(paths.Manifest, manifestFile{Version: 1, Terminals: []ManifestEntry{{ID: "a"}}}); err != nil {
-				t.Fatal(err)
-			}
+			paths := seedHCManifest(t, socket, ManifestEntry{ID: "a"})
 			if n, err := s.backend.ClaimOrReadopt(s, socket, paths); n != 0 || err == nil {
 				t.Errorf("failed attach offered %d entries, err=%v", n, err)
 			}
@@ -205,23 +195,13 @@ func TestHCReadoptContinuesPastUnconfirmedEntries(t *testing.T) {
 	live := liveTestHC()
 	live.Labels = buildHCLabels("inst", sessionStartSpec{ID: "ready"})
 	pending := herdrcore.Terminal{Address: "t2", State: "live", Labels: buildHCLabels("inst", sessionStartSpec{ID: "pending"})}
-	s, socket := newHCReadoptServer(t, hcPipe(t, func(method string, _ json.RawMessage) any {
-		switch method {
-		case "terminal.list":
-			return herdrcore.ListResult{Terminals: []herdrcore.Terminal{pending, live}}
-		case "terminal.attach":
-			return herdrcore.AttachResult{Channel: 1, Terminal: live}
-		case "terminal.get":
-			return live
-		}
-		t.Errorf("unexpected RPC %q", method)
-		return nil
-	}))
-	paths := PathsFor(socket)
-	prev := manifestFile{Version: 1, Terminals: []ManifestEntry{{ID: "pending"}, {ID: "ready"}}}
-	if err := writeAtomic(paths.Manifest, prev); err != nil {
-		t.Fatal(err)
-	}
+	peer := hcRPCScript{
+		"terminal.list":   hcReply(herdrcore.ListResult{Terminals: []herdrcore.Terminal{pending, live}}),
+		"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: live}),
+		"terminal.get":    hcReply(live),
+	}.peer(t)
+	s, socket := newHCReadoptServer(t, peer.dial(t))
+	paths := seedHCManifest(t, socket, ManifestEntry{ID: "pending"}, ManifestEntry{ID: "ready"})
 	s.startPersist(socket)
 	term, err := s.lookup("ready")
 	if err != nil || term.info().HCAddr != live.Address {
@@ -238,10 +218,7 @@ func TestHCReadoptNullListKeepsManifest(t *testing.T) {
 	s, socket := newHCReadoptServer(t, hcPipe(t, func(method string, _ json.RawMessage) any {
 		return json.RawMessage("null")
 	}))
-	paths := PathsFor(socket)
-	if err := writeAtomic(paths.Manifest, manifestFile{Version: 1, Terminals: []ManifestEntry{{ID: "saved"}}}); err != nil {
-		t.Fatal(err)
-	}
+	paths := seedHCManifest(t, socket, ManifestEntry{ID: "saved"})
 	if n, err := s.backend.ClaimOrReadopt(s, socket, paths); err == nil || n != 0 {
 		t.Errorf("null list offered %d entries, err=%v", n, err)
 	}
@@ -292,16 +269,11 @@ func TestHCSharedSweepKeepsForeignTabs(t *testing.T) {
 func TestHCSharedDiscoveryPreservesOwnedID(t *testing.T) {
 	t.Parallel()
 	live := liveTestHC()
-	s, _ := newHCReadoptServer(t, hcPipe(t, func(method string, _ json.RawMessage) any {
-		switch method {
-		case "terminal.list":
-			return herdrcore.ListResult{Terminals: []herdrcore.Terminal{live}}
-		case "terminal.attach":
-			return herdrcore.AttachResult{Channel: 1, Terminal: live}
-		}
-		t.Errorf("unexpected RPC %q", method)
-		return nil
-	}))
+	peer := hcRPCScript{
+		"terminal.list":   hcReply(herdrcore.ListResult{Terminals: []herdrcore.Terminal{live}}),
+		"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: live}),
+	}.peer(t)
+	s, _ := newHCReadoptServer(t, peer.dial(t))
 	owned := &terminal{meta: Info{ID: "hc-t1", Alive: true, HCAddr: "t2"}}
 	s.terms[owned.meta.ID] = owned
 	s.backend.SyncExternal(s, owned.meta.ID)
@@ -408,10 +380,7 @@ func TestHCSharedFiltersOwnershipBeforeClaimAndCleanup(t *testing.T) {
 		return nil
 	})
 	s, socket := newHCReadoptServer(t, dial)
-	p := PathsFor(socket)
-	if err := writeAtomic(p.Manifest, manifestFile{Version: 1, Terminals: []ManifestEntry{{ID: "saved"}}}); err != nil {
-		t.Fatal(err)
-	}
+	p := seedHCManifest(t, socket, ManifestEntry{ID: "saved"})
 	if n, err := s.backend.ClaimOrReadopt(s, socket, p); n != 0 || err != nil {
 		t.Fatalf("offered %d, err=%v", n, err)
 	}

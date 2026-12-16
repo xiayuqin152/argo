@@ -16,6 +16,24 @@ func hcPipe(t *testing.T, reply func(string, json.RawMessage) any) func(context.
 	return (&hcPipeServer{reply: reply}).dial(t)
 }
 
+// A script declares which RPCs a peer accepts. A handler may inspect the
+// request or return nil to simulate a dropped reply.
+type hcRPCScript map[string]func(json.RawMessage) any
+
+func (script hcRPCScript) peer(t *testing.T) *hcPipeServer {
+	return &hcPipeServer{reply: func(method string, raw json.RawMessage) any {
+		if handler, ok := script[method]; ok {
+			return handler(raw)
+		}
+		t.Errorf("unexpected HC RPC %q", method)
+		return nil
+	}}
+}
+
+func hcReply(result any) func(json.RawMessage) any {
+	return func(json.RawMessage) any { return result }
+}
+
 type hcPipeServer struct {
 	reply func(string, json.RawMessage) any
 	peers chan net.Conn

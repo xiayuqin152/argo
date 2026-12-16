@@ -158,17 +158,16 @@ func TestManualUsageCodexSparseReplay(t *testing.T) {
 	appendRaw(t, path, replay)
 	warm, _ := manualUsage("codex", path)
 	cold, _ := usageFromRecords("codex", []byte(first+replay))
+	want := model.TelemetryUsage{Requests: -1, InputTokens: 3, OutputTokens: 7, CacheReadTokens: 5, CacheCreationTokens: 2, CacheHitRate: 0.5}
 	for _, u := range []model.Usage{warm, cold} {
-		v := u.Telemetry
-		if u.Cache == nil || u.Cache.Requests != -1 || v == nil || v.Requests != -1 || v.InputTokens != 3 ||
-			v.OutputTokens != 7 || v.CacheReadTokens != 5 || v.CacheCreationTokens != 2 {
-			t.Fatalf("lost split on replay: telemetry=%+v cache=%+v", v, u.Cache)
+		if u.Cache == nil || u.Cache.Requests != -1 || u.Telemetry == nil || *u.Telemetry != want {
+			t.Fatalf("lost split on replay: telemetry=%+v cache=%+v", u.Telemetry, u.Cache)
 		}
 	}
-	// A correction back to the earlier balance in one append is not a replay.
+	// Returning to an earlier balance after growth in the same append clears the old split.
 	next := object{"input_tokens": 20, "output_tokens": 14, "total_tokens": 34}
-	corrected := object{"input_tokens": 10, "output_tokens": 7, "total_tokens": 17}
-	appendRaw(t, path, encoded(t, codexCount(full, next), codexCount(corrected, corrected)))
+	sparse := object{"input_tokens": 10, "output_tokens": 7, "total_tokens": 17}
+	appendRaw(t, path, encoded(t, codexCount(full, next), codexCount(sparse, sparse)))
 	if u, _ := manualUsage("codex", path); u.Cache != nil || u.Telemetry == nil || u.Telemetry.InputTokens != 10 {
 		t.Fatalf("stale cache after balance correction: %+v", u)
 	}
@@ -433,32 +432,26 @@ func TestCodexTokenCountCacheBounds(t *testing.T) {
 		{-5, -10, 0, 0},
 	} {
 		counts := object{"input_tokens": 500, "cached_input_tokens": tc.read, "cache_write_input_tokens": tc.write, "output_tokens": 30, "total_tokens": 530}
-		rec := native("event_msg", object{"type": "token_count", "info": object{"total_token_usage": counts, "last_token_usage": counts}}, 2)
-		raw := []byte(encoded(t, codexMeta("root", "", ""), native("turn_context", object{"model": "A"}, 1), rec))
+		turn, rec := native("turn_context", object{"model": "A"}, 1), codexCount(counts, counts)
+		raw := encoded(t, codexMeta("root", "", ""), turn, rec)
 		path := filepath.Join(t.TempDir(), "rollout.jsonl")
-		mustWrite(t, path, string(raw))
+		mustWrite(t, path, raw)
 		c := newCodexCollector(model.Agent{ID: "root"})
 		if err := c.parse(path, "root"); err != nil {
 			t.Fatal(err)
 		}
+		generic, apply := codexUsageReader(t, "generic")
+		apply(turn)
+		apply(rec)
 		want := model.ModelTokens{Model: "A", Input: 500 - tc.wantRead - tc.wantWrite, Output: 30, CacheRead: tc.wantRead, CacheWrite: tc.wantWrite}
-		if got := c.agents["root"].Usage.ByModel; !slices.Equal(got, model.UsageByModel{want}) {
-			t.Errorf("budget cache outside input: %+v want %+v", got, want)
+		for mode, a := range map[string]*model.Agent{"wire": c.agents["root"], "generic": generic} {
+			if got := a.Usage.ByModel; !slices.Equal(got, model.UsageByModel{want}) {
+				t.Errorf("%s cache outside input: %+v want %+v", mode, got, want)
+			}
 		}
-		if got, ok := usageFromRecords("codex", raw); !ok || got.Context != 530 || got.Telemetry == nil ||
+		if got, ok := usageFromRecords("codex", []byte(raw)); !ok || got.Context != 530 || got.Telemetry == nil ||
 			got.Telemetry.InputTokens != want.Input || got.Telemetry.CacheReadTokens != want.CacheRead || got.Telemetry.CacheCreationTokens != want.CacheWrite {
 			t.Errorf("manual cache outside input: %+v want %+v", got.Telemetry, want)
-		}
-		var event object
-		if err := json.Unmarshal([]byte(encoded(t, rec)), &event); err != nil {
-			t.Fatal(err)
-		}
-		generic := newCodexCollector(model.Agent{ID: "root"})
-		f := &codexFile{}
-		generic.apply(f, "root", native("turn_context", object{"model": "A"}, 1))
-		generic.apply(f, "root", event)
-		if got := generic.agents["root"].Usage.ByModel; !slices.Equal(got, model.UsageByModel{want}) {
-			t.Errorf("generic cache outside input: %+v want %+v", got, want)
 		}
 	}
 }
@@ -494,27 +487,16 @@ func TestCodexModelForFirstCharge(t *testing.T) {
 			if err := c.parse(path, "root"); err != nil {
 				t.Fatal(err)
 			}
-			if got := c.agents["root"].Usage.ByModel; !slices.Equal(got, want) {
-				t.Errorf("wire model from %s: %+v", source, got)
+			generic, apply := codexUsageReader(t, "generic")
+			for _, record := range []object{meta, turn, pick, call} {
+				apply(record)
 			}
-			g := newCodexCollector(model.Agent{ID: "root"})
-			f := &codexFile{}
-			for _, record := range strings.Split(strings.TrimSpace(raw), "\n") {
-				var o object
-				if err := json.Unmarshal([]byte(record), &o); err != nil {
-					t.Fatal(err)
+			for mode, a := range map[string]*model.Agent{"wire": c.agents["root"], "generic": generic} {
+				if got := a.Usage.ByModel; !slices.Equal(got, want) {
+					t.Errorf("%s charges = %+v, want %+v", mode, got, want)
 				}
-				g.apply(f, "root", o)
 			}
-			if got := g.agents["root"].Usage.ByModel; !slices.Equal(got, want) {
-				t.Errorf("generic model from %s: %+v", source, got)
-			}
-			if history, err := NewUsageScanner("codex", path, 0, "", "").Read(); err != nil || len(history) != 1 || history[0].Model != name {
-				t.Errorf("history model from %s: %+v %v", source, history, err)
-			}
-			if rates, err := NewRateScanner("codex", path, 0).Read(); err != nil || len(rates) != 1 || rates[0].Model != name {
-				t.Errorf("rate model from %s: %+v %v", source, rates, err)
-			}
+			checkCodexModelScanners(t, name, NewUsageScanner("codex", path, 0, "", ""), NewRateScanner("codex", path, 0))
 			if got, ok := usageFromRecords("codex", []byte(raw)); !ok || got.Model != model.Clip(name, 120) {
 				t.Errorf("manual model from %s: %q", source, got.Model)
 			}
@@ -528,8 +510,7 @@ func TestCodexModelFromConsecutiveCalls(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rollout.jsonl")
 	writeLines(t, path, native("session_meta", object{"id": "root"}, 0))
 	c := newCodexCollector(model.Agent{ID: "root"})
-	g := newCodexCollector(model.Agent{ID: "root"})
-	f := &codexFile{}
+	generic, apply := codexUsageReader(t, "generic")
 	live := NewRateScanner("codex", path, 0)
 	history := NewUsageScanner("codex", path, 0, "", "")
 	var want model.UsageByModel
@@ -537,7 +518,7 @@ func TestCodexModelFromConsecutiveCalls(t *testing.T) {
 		if name == "picker" {
 			record := native("event_msg", object{"type": "thread_settings_applied", "thread_settings": object{"model": name}}, 3)
 			appendRaw(t, path, encoded(t, record))
-			g.apply(f, "root", record)
+			apply(record)
 			if got, _ := manualUsage("codex", path); got.Model != name {
 				t.Fatalf("manual picker: %q", got.Model)
 			}
@@ -548,27 +529,27 @@ func TestCodexModelFromConsecutiveCalls(t *testing.T) {
 		if err := c.parse(path, "root"); err != nil {
 			t.Fatal(err)
 		}
-		// The generic collector consumes JSON numbers decoded to float64.
-		var decoded object
-		if err := json.Unmarshal([]byte(encoded(t, record)), &decoded); err != nil {
-			t.Fatal(err)
-		}
-		g.apply(f, "root", decoded)
+		apply(record)
 		want.Add(model.ModelTokens{Model: name, Input: 10})
-		for mode, got := range map[string]model.Usage{"wire": c.agents["root"].Usage, "generic": g.agents["root"].Usage} {
-			if !slices.Equal(got.ByModel, want) || got.Model != name {
-				t.Errorf("%s model %s: %+v", mode, name, got.ByModel)
+		for mode, a := range map[string]*model.Agent{"wire": c.agents["root"], "generic": generic} {
+			if got := a.Usage; !slices.Equal(got.ByModel, want) || got.Model != name {
+				t.Errorf("%s model %q charges %+v, want %q and %+v", mode, got.Model, got.ByModel, name, want)
 			}
 		}
-		if got, err := history.Read(); err != nil || len(got) != 1 || got[0].Model != name {
-			t.Errorf("history model %s: %+v err=%v", name, got, err)
-		}
+		checkCodexModelScanners(t, name, history, live)
 		history = NewUsageScanner("codex", path, history.Offset(), history.Model(), history.CWD())
-		if got, err := live.Read(); err != nil || len(got) != 1 || got[0].Model != name {
-			t.Errorf("rate model %s: %+v err=%v", name, got, err)
-		}
 		if got, ok := manualUsage("codex", path); !ok || got.Model != name {
 			t.Errorf("manual model %s: %q", name, got.Model)
 		}
+	}
+}
+
+func checkCodexModelScanners(t *testing.T, name string, history *UsageScanner, live *RateScanner) {
+	t.Helper()
+	if got, err := history.Read(); err != nil || len(got) != 1 || got[0].Model != name {
+		t.Errorf("history model %s: %+v err=%v", name, got, err)
+	}
+	if got, err := live.Read(); err != nil || len(got) != 1 || got[0].Model != name {
+		t.Errorf("rate model %s: %+v err=%v", name, got, err)
 	}
 }

@@ -65,17 +65,32 @@ func fillMacOutput(t *testing.T, out *os.File) int {
 	return size
 }
 
+func discardMacFill(t *testing.T, r *os.File, size int) {
+	t.Helper()
+	if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func writeMacOutput(ctx context.Context, target *os.File, data []byte) error {
 	out := macOutput{target: target}
 	defer out.close()
 	return out.write(ctx, data)
 }
 
+func waitForMacWrite(t *testing.T, done <-chan error, timeout string) (err error) {
+	t.Helper()
+	select {
+	case err = <-done:
+	case <-time.After(time.Second):
+		t.Fatal(timeout)
+	}
+	return err
+}
+
 func TestMacOutputFullPipeCancellation(t *testing.T) {
 	r, out, size := fullMacOutputPipe(t)
-	if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
-		t.Fatal(err)
-	}
+	discardMacFill(t, r, size)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -95,13 +110,8 @@ func TestMacOutputFullPipeCancellation(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("write error = %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("write stayed blocked on cancellation")
+	if err := waitForMacWrite(t, done, "write stayed blocked on cancellation"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("write error = %v", err)
 	}
 	if flags, err := unix.FcntlInt(out.Fd(), unix.F_GETFL, 0); err != nil || flags&unix.O_NONBLOCK != 0 {
 		t.Fatalf("stdout changed after cancellation: flags=%x, err=%v", flags, err)
@@ -125,20 +135,13 @@ func TestMacOutputFullPipeDrains(t *testing.T) {
 	data := bytes.Repeat([]byte{0, 0xff, 1, 2}, 4096)
 	done := make(chan error, 1)
 	go func() { done <- writeMacOutput(t.Context(), out, data) }()
-	if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
-		t.Fatal(err)
-	}
+	discardMacFill(t, r, size)
 	got := make([]byte, len(data))
 	if _, err := io.ReadFull(r, got); err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("incomplete output after drain: %v", err)
 	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("writer did not finish after drain")
+	if err := waitForMacWrite(t, done, "writer did not finish after drain"); err != nil {
+		t.Fatal(err)
 	}
 	if flags, err := unix.FcntlInt(fd, unix.F_GETFL, 0); err != nil || flags&unix.O_NONBLOCK == 0 {
 		t.Fatalf("nonblocking stdout changed after drain: flags=%x, err=%v", flags, err)
@@ -278,9 +281,7 @@ func TestMacRunLargePipeJSON(t *testing.T) {
 			r, out, size := fullMacOutputPipe(t)
 			// Leave one page free, with no further reads until the CLI returns.
 			room := min(size, os.Getpagesize())
-			if _, err := io.CopyN(io.Discard, r, int64(room)); err != nil {
-				t.Fatal(err)
-			}
+			discardMacFill(t, r, room)
 			old := os.Stderr
 			os.Stderr = out
 			printCLIError("argo", []string{"mac", "run", "tool", "--json"}, &control.Error{
@@ -288,9 +289,7 @@ func TestMacRunLargePipeJSON(t *testing.T) {
 			})
 			os.Stderr = old
 			out.Close()
-			if _, err := io.CopyN(io.Discard, r, int64(size-room)); err != nil {
-				t.Fatal(err)
-			}
+			discardMacFill(t, r, size-room)
 			got, err := io.ReadAll(r)
 			var result struct {
 				Code      int
@@ -324,9 +323,7 @@ func TestMacRunErrorWithFullStderr(t *testing.T) {
 		<-done
 		t.Fatal("final diagnostic blocked on the same full stderr after cancellation")
 	}
-	if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
-		t.Fatal(err)
-	}
+	discardMacFill(t, r, size)
 	printCLIError("argo", args, failure)
 	printCLIError("argo", append(args, "--json"), failure)
 	out.Close()
@@ -367,13 +364,8 @@ func TestMacOutputBlockedTerminalAndSocket(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { done <- writeMacOutput(ctx, out, make([]byte, 16<<10)) }()
-			select {
-			case err := <-done:
-				if !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("write error = %v", err)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("output remained blocked past deadline")
+			if err := waitForMacWrite(t, done, "output remained blocked past deadline"); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("write error = %v", err)
 			}
 		})
 	}

@@ -420,20 +420,34 @@ func TestHistoryWithoutSubscriber(t *testing.T) {
 	waitStopped(t, r.svc)
 }
 
-func TestHistoryCancelledBeforeDiscovery(t *testing.T) {
-	s := New(Options{
-		Homes: func() []usagestats.Home { t.Fatal("discovered homes"); return nil },
-		Agents: func(map[string]usagestats.Home) (map[string]AgentRef, error) {
-			t.Fatal("looked up agents")
-			return nil, nil
-		},
-	})
-	defer s.Close()
-	ctx, cancel := context.WithCancel(t.Context())
+func TestHistoryCancelledDiscovery(t *testing.T) {
+	r := newRig(t, time.Second)
+	s := r.svc
+	homes := s.opts.Homes
+	s.opts.Homes = func() []usagestats.Home { t.Fatal("discovered homes"); return nil }
+	s.opts.Agents = func(map[string]usagestats.Home) (map[string]AgentRef, error) {
+		t.Fatal("looked up agents")
+		return nil, nil
+	}
+	entry, cancel := context.WithCancel(t.Context())
 	cancel()
-	h := s.History(ctx, HistoryQuery{Range: time.Hour, Dim: DimAgent, Models: true})
+	h := s.History(entry, HistoryQuery{Range: time.Hour, Dim: DimAgent, Models: true})
 	if !reflect.DeepEqual(h, History{}) || s.Stats() != (TailStats{}) {
 		t.Fatalf("cancelled query: %+v, %+v", h, s.Stats())
+	}
+
+	s.opts.Homes = homes
+	r.clock.set(at(10))
+	write(t, r.path("s.jsonl"), user(0), assistant(2, "one", "A", 7, 0))
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	initial, before := s.History(t.Context(), q), s.Stats()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.now = func() time.Time { cancel(); return r.clock.now() }
+	s.History(ctx, q)
+	s.now = r.clock.now
+	if h := s.History(t.Context(), q); !reflect.DeepEqual(h, initial) || s.Stats() != before {
+		t.Fatalf("cancelled discovery lost a cursor: %+v -> %+v", before, s.Stats())
 	}
 }
 
@@ -480,19 +494,16 @@ func TestHistoryCancelAndResume(t *testing.T) {
 			size := fileSize(t, path)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			var cancelledAt time.Time
 			before := s.Stats()
 			s.History(cancelOnProgress{ctx, func() {
 				if tf := s.files[path]; tf != nil && tf.scanner != nil && tf.scanner.BytesRead() > 256<<10 {
-					cancelledAt = time.Now()
 					cancel()
 				}
 			}}, q)
 			partial := s.Stats()
-			t.Logf("cancel: bytes=%d file=%d committed=%d latency=%v", partial.BytesRead-before.BytesRead, size, prefix, time.Since(cancelledAt))
 			if ctx.Err() == nil || partial.Reads != before.Reads+1 || partial.BytesRead-before.BytesRead >= size ||
 				s.files[path].scanner.Offset() != prefix || s.meter.Len() != 1 {
-				t.Fatalf("interrupted: %v stats=%+v requests=%d", ctx.Err(), partial, s.meter.Len())
+				t.Fatalf("interrupted: %v stats=%+v file=%d prefix=%d requests=%d", ctx.Err(), partial, size, prefix, s.meter.Len())
 			}
 			h := s.History(t.Context(), q)
 			after := s.Stats()
@@ -519,24 +530,6 @@ func fileSize(t *testing.T, path string) int64 {
 		t.Fatal(err)
 	}
 	return info.Size()
-}
-
-func TestHistoryCancelledWalkKeepsExistingFiles(t *testing.T) {
-	r := newRig(t, time.Second)
-	s := r.svc
-	r.clock.set(at(10))
-	write(t, r.path("s.jsonl"), user(0), assistant(2, "one", "A", 7, 0))
-	q := HistoryQuery{Range: time.Minute, Step: time.Second}
-	initial := s.History(t.Context(), q)
-	before := s.Stats()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	s.now = func() time.Time { cancel(); return r.clock.now() }
-	s.History(ctx, q)
-	s.now = r.clock.now
-	if h := s.History(t.Context(), q); !reflect.DeepEqual(h, initial) || s.Stats() != before {
-		t.Fatalf("cancelled discovery lost a cursor: %+v -> %+v", before, s.Stats())
-	}
 }
 
 func TestHistoryConcurrentUpdates(t *testing.T) {
@@ -1362,38 +1355,24 @@ func TestTailSkipsNamedPipe(t *testing.T) {
 }
 
 func TestBackfillCodexModelWindow(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rollout.jsonl")
 	first := `{"type":"session_meta","payload":{"model":"old"}}` + "\n"
 	current := `{"type": "turn_context","payload":{"extra":"` + strings.Repeat("a", 150<<10) + `","model_name":"current"}}` + "\n"
 	tool := `{"type":"response_item","payload":{"model":"irrelevant"}}` + "\n"
-	if err := os.WriteFile(path, []byte(first+current+tool), 0600); err != nil {
-		t.Fatal(err)
-	}
+	data := first + current + tool
 	check := func(want, maxRead int64) {
 		t.Helper()
-		f, err := os.Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil {
-			t.Fatal(err)
-		}
-		start, read, err := lastCodexModelBefore(t.Context(), f, info.Size())
+		r := strings.NewReader(data)
+		start, read, err := lastCodexModelBefore(t.Context(), r, r.Size())
 		if err != nil || start != want || read > maxRead {
 			t.Fatalf("context at %d, %d bytes read, err=%v, want %d within %d bytes", start, read, err, want, maxRead)
 		}
 	}
-	check(int64(len(first)), int64(len(first+current+tool)))
-	write(t, path, codex(-7000, "response_item", line{"output": strings.Repeat("x", contextSearch)}))
+	check(int64(len(first)), int64(len(data)))
+	data += `{"type":"response_item","payload":{"output":"` + strings.Repeat("x", contextSearch) + `"}}` + "\n"
 	check(-1, contextSearch)
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	write(t, path, codex(-1, "turn_context", line{"model": "latest"}))
-	check(info.Size(), 64<<10)
+	start := int64(len(data))
+	data += `{"type":"turn_context","payload":{"model":"latest"}}` + "\n"
+	check(start, 64<<10)
 }
 
 func TestTailLinkedStorageRoot(t *testing.T) {

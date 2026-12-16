@@ -151,8 +151,7 @@ func TestCostConsistentAcrossViews(t *testing.T) {
 			for _, b := range []Bucket{s.Today, s.Totals, s.ByCLI[0].Bucket, s.ByAgent[0].Bucket, s.ByWorkspace[0].Bucket, session.Bucket} {
 				if b.Cost == nil || b.CostPartial || b.Requests != 2 {
 					t.Fatalf("incomplete bill: %+v", b)
-				}
-				if *b.Cost != tc.want {
+				} else if *b.Cost != tc.want {
 					t.Fatalf("rounded before summing: %.17g, want %.17g", *b.Cost, tc.want)
 				}
 			}
@@ -166,18 +165,24 @@ func TestCostPicksUpReplacedPriceTable(t *testing.T) {
 	if amount, _, ok := svc.Cost("A", 1_000_000, 0, 0, 0); !ok || amount != 1 {
 		t.Fatalf("initial price = %v, %v", amount, ok)
 	}
+	replaceFileKeepingMTime(t, path, `{"usage":{"pricing":{"A":{"input":9}}}}`)
+	if amount, _, ok := svc.Cost("A", 1_000_000, 0, 0, 0); !ok || amount != 9 {
+		t.Fatalf("stale price after atomic replacement = %v, %v", amount, ok)
+	}
+}
+
+func replaceFileKeepingMTime(t *testing.T, path, data string) {
+	t.Helper()
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, path+".next", `{"usage":{"pricing":{"A":{"input":9}}}}`)
-	if err := os.Chtimes(path+".next", info.ModTime(), info.ModTime()); err != nil {
+	next := path + ".next"
+	writeFile(t, next, data)
+	if err := os.Chtimes(next, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(path+".next", path); err != nil {
+	if err := os.Rename(next, path); err != nil {
 		t.Fatal(err)
-	}
-	if amount, _, ok := svc.Cost("A", 1_000_000, 0, 0, 0); !ok || amount != 9 {
-		t.Fatalf("stale price after atomic replacement = %v, %v", amount, ok)
 	}
 }

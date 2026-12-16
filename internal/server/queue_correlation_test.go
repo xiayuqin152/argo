@@ -17,6 +17,16 @@ import (
 	"loom/internal/ptyd"
 )
 
+func appendQueueItem(t *testing.T, q *runQueue, run string, item queueItem) {
+	t.Helper()
+	q.mu.Lock()
+	err := q.appendItem(run, item)
+	q.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func appendQueueTranscript(t *testing.T, path, lines string) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
@@ -29,17 +39,33 @@ func appendQueueTranscript(t *testing.T, path, lines string) {
 	}
 }
 
-func queuePromptRecords(text, turn string, at time.Time) string {
-	stamp := ""
-	if !at.IsZero() {
-		stamp = fmt.Sprintf(`"timestamp":%q,`, at.Format(time.RFC3339Nano))
+func queueTimestamp(at time.Time) string {
+	if at.IsZero() {
+		return ""
 	}
+	return fmt.Sprintf(`"timestamp":%q,`, at.Format(time.RFC3339Nano))
+}
+
+func queuePromptRecords(text, turn string, at time.Time) string {
+	stamp := queueTimestamp(at)
 	return fmt.Sprintf(`{%s"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`+"\n"+
 		`{%s"type":"event_msg","payload":{"type":"item_completed","turn_id":%q,"item":{"id":%q,"type":"UserMessage","content":[{"type":"text","text":%q}]}}}`+"\n", stamp, text, stamp, turn, "prompt-"+turn, text)
 }
 
 func queueTurnRecord(kind, turn string) string {
-	return fmt.Sprintf(`{"type":"event_msg","payload":{"type":%q,"turn_id":%q}}`+"\n", kind, turn)
+	return queueTurnRecordAt(kind, turn, time.Time{})
+}
+
+func queueTurnRecordAt(kind, turn string, at time.Time) string {
+	return fmt.Sprintf(`{%s"type":"event_msg","payload":{"type":%q,"turn_id":%q}}`+"\n", queueTimestamp(at), kind, turn)
+}
+
+func checkSubmitEnded(t *testing.T, path string, in *queueInput, lines string, want bool, failure string) {
+	t.Helper()
+	appendQueueTranscript(t, path, lines)
+	if in.codexSubmitEnded() != want {
+		t.Fatal(failure)
+	}
 }
 
 func TestPastedReceiptIgnoresEarlierNativeHandoff(t *testing.T) {
@@ -56,10 +82,7 @@ func TestPastedReceiptIgnoresEarlierNativeHandoff(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, m, info := openingQueueFixture(t)
 			terms := map[string]ptyd.Info{m.ID: info}
-			q, err := s.queue.get(m.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
+			q := mustRunQueue(t, s.queue, m.ID)
 			defer s.queue.release(m.ID, q)
 			s.Native = nativeHandoffFunc(func(context.Context, NativeMessage) (bool, error) { return true, nil })
 			target, err := s.queue.targetOf(m.ID, terms)
@@ -88,10 +111,7 @@ func TestPastedReceiptIgnoresEarlierNativeHandoff(t *testing.T) {
 			stubScreen(t, ptyd.Screen{Lines: []string{"› " + tc.box, "", "  ? for shortcuts"}, CursorX: 2 + len(tc.box)}, nil)
 			appendQueueTranscript(t, m.Transcript, queuePromptRecords(tc.native, "earlier-native-turn", time.Time{}))
 			n, err := s.queue.deliverReady(m.ID, terms)
-			var saved runQueue
-			if loadErr := saved.load(m.ID); loadErr != nil {
-				t.Fatal(loadErr)
-			}
+			saved := loadSavedQueue(t, m.ID)
 			if n != 0 || err != nil || slices.Contains(saved.doc.Sent, "draft") || saved.doc.PastedOut != nil {
 				t.Fatalf("prior native input confirmed the draft: delivered=%d err=%v sent=%v pastedOut=%+v", n, err, saved.doc.Sent, saved.doc.PastedOut)
 			}
@@ -99,9 +119,7 @@ func TestPastedReceiptIgnoresEarlierNativeHandoff(t *testing.T) {
 				if len(saved.hidden) != 1 || saved.hidden[0].Item.Text != "" || saved.hidden[0].NativeInput == nil {
 					t.Fatal("hidden receipt must retain only its correlation, not its text")
 				}
-				previous := queueAgentTerminals
-				queueAgentTerminals = func(*Server) (map[string]ptyd.Info, error) { return terms, nil }
-				t.Cleanup(func() { queueAgentTerminals = previous })
+				stubQueueTerminals(t, terms)
 				w := httptest.NewRecorder()
 				r := httptest.NewRequest(http.MethodDelete, "/api/agents/fixture/queue/draft", nil)
 				r.SetPathValue("run", m.ID)
@@ -128,17 +146,9 @@ func TestQueueKeepsMessageWhenTerminalLaunchIsStale(t *testing.T) {
 	s, m, info := openingQueueFixture(t)
 	current := info.Agent
 	info.Agent, _ = json.Marshal(agentMeta{Run: m.ID, Engine: "codex", Launch: "old-launch"})
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := mustRunQueue(t, s.queue, m.ID)
 	defer s.queue.release(m.ID, q)
-	q.mu.Lock()
-	err = q.appendItem(m.ID, queueItem{ID: "next", Text: "next message", Submit: true})
-	q.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	appendQueueItem(t, q, m.ID, queueItem{ID: "next", Text: "next message", Submit: true})
 	calls := 0
 	s.Native = nativeHandoffFunc(func(context.Context, NativeMessage) (bool, error) {
 		calls++
@@ -163,10 +173,7 @@ func TestQueueNativeRechecksLaunchBeforeHandoff(t *testing.T) {
 	if err := store.Write(m.ID, "manifest.json", m); err != nil {
 		t.Fatal(err)
 	}
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := mustRunQueue(t, s.queue, m.ID)
 	defer s.queue.release(m.ID, q)
 	s.Native = nativeHandoffFunc(func(context.Context, NativeMessage) (bool, error) {
 		t.Error("launch changed after target selection: native handoff reached the replacement")
@@ -188,22 +195,14 @@ func TestQueueSeesCompletionBeforeNativeAck(t *testing.T) {
 	var finishedAt time.Time
 	s.Native = nativeHandoffFunc(func(context.Context, NativeMessage) (bool, error) {
 		finishedAt = time.Now().UTC()
-		start := fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"task_started","turn_id":%q}}`+"\n", finishedAt.Format(time.RFC3339Nano), turn)
-		complete := fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"task_complete","turn_id":%q}}`+"\n", finishedAt.Format(time.RFC3339Nano), turn)
+		start := queueTurnRecordAt("task_started", turn, finishedAt)
+		complete := queueTurnRecordAt("task_complete", turn, finishedAt)
 		appendQueueTranscript(t, m.Transcript, start+queuePromptRecords(text, turn, finishedAt)+complete)
 		return true, nil
 	})
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := mustRunQueue(t, s.queue, m.ID)
 	defer s.queue.release(m.ID, q)
-	q.mu.Lock()
-	err = q.appendItem(m.ID, queueItem{ID: "fast", Text: text, Submit: true})
-	q.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	appendQueueItem(t, q, m.ID, queueItem{ID: "fast", Text: text, Submit: true})
 	if n, err := s.queue.deliverReady(m.ID, terms); n != 1 || err != nil {
 		t.Fatalf("send: n=%d err=%v", n, err)
 	}
@@ -237,43 +236,25 @@ func TestQueueSubmitMatchesOwnTurnWithoutPreciseTimestamps(t *testing.T) {
 			}
 			in.Previous = []int64{in.Offset}
 			record := func(kind, turn string) string {
-				stamp := ""
-				if !tc.at.IsZero() {
-					stamp = fmt.Sprintf(`"timestamp":%q,`, tc.at.Format(time.RFC3339Nano))
-				}
-				return fmt.Sprintf(`{%s"type":"event_msg","payload":{"type":%q,"turn_id":%q}}`+"\n", stamp, kind, turn)
+				return queueTurnRecordAt(kind, turn, tc.at)
 			}
-			appendQueueTranscript(t, m.Transcript, record("task_started", "previous")+queuePromptRecords(text, "previous", tc.at)+record("task_complete", "previous"))
-			if in.codexSubmitEnded() {
-				t.Fatal("the earlier write of the same text released the next message")
+			prompt := func(turn string) string {
+				return record("task_started", turn) + queuePromptRecords(text, turn, tc.at)
 			}
-			appendQueueTranscript(t, m.Transcript, record("task_started", "mine")+queuePromptRecords(text, "mine", tc.at)+record("task_complete", "previous"))
-			if in.codexSubmitEnded() {
-				t.Fatal("a completion from another turn released the queued message")
-			}
-			appendQueueTranscript(t, m.Transcript, record("task_complete", "mine"))
-			if !in.codexSubmitEnded() {
-				t.Fatal("matching completion was lost")
-			}
-			abort := record("turn_aborted", "next")
-			appendQueueTranscript(t, m.Transcript, record("task_started", "next")+strings.TrimSuffix(abort, "\n"))
-			if in.codexSubmitEnded() {
-				t.Fatal("released while the next turn was active")
-			}
-			appendQueueTranscript(t, m.Transcript, "\n")
-			if !in.codexSubmitEnded() {
-				t.Fatal("missed the rest of a partially written abort")
-			}
+			previousEnd := record("task_complete", "previous")
+			checkSubmitEnded(t, m.Transcript, in, prompt("previous")+previousEnd, false, "the earlier write of the same text released the next message")
+			checkSubmitEnded(t, m.Transcript, in, prompt("mine")+previousEnd, false, "a completion from another turn released the queued message")
+			checkSubmitEnded(t, m.Transcript, in, record("task_complete", "mine"), true, "matching completion was lost")
+			abort := record("task_started", "next") + strings.TrimSuffix(record("turn_aborted", "next"), "\n")
+			checkSubmitEnded(t, m.Transcript, in, abort, false, "released while the next turn was active")
+			checkSubmitEnded(t, m.Transcript, in, "\n", true, "missed the rest of a partially written abort")
 		})
 	}
 }
 
 func TestCodexSteersConsumeEachResponseOnce(t *testing.T) {
 	s, m, _ := openingQueueFixture(t)
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := mustRunQueue(t, s.queue, m.ID)
 	defer s.queue.release(m.ID, q)
 	start, _ := transcriptEOF(m.Transcript)
 	for i, text := range []string{"same", "other", "same", "same", ""} {
@@ -281,8 +262,9 @@ func TestCodexSteersConsumeEachResponseOnce(t *testing.T) {
 			ID: fmt.Sprint(i), Text: text, Engine: "codex", Path: m.Transcript, Offset: start, At: time.Now(),
 		})
 	}
-	check := func(want ...int) {
+	check := func(lines string, want ...int) {
 		t.Helper()
+		appendQueueTranscript(t, m.Transcript, lines)
 		s.queue.seeSteers(m.ID, nil)
 		var got []int
 		for i, mark := range q.doc.Steers {
@@ -295,22 +277,16 @@ func TestCodexSteersConsumeEachResponseOnce(t *testing.T) {
 		}
 	}
 	first := strings.Replace(queuePromptRecords("same", "one", time.Time{}), `"role":"user"`, `"role":"user","id":"first"`, 1)
-	appendQueueTranscript(t, m.Transcript, first)
-	check(0)
+	check(first, 0)
 	if err := q.load(m.ID); err != nil {
 		t.Fatal(err)
 	}
-	appendQueueTranscript(t, m.Transcript, first) // repeated item ID after a reload
-	check(0)
+	check(first, 0) // repeated item ID after a reload
 	other := queuePromptRecords("other", "two", time.Time{})
-	appendQueueTranscript(t, m.Transcript, other[:20])
-	check(0)
-	appendQueueTranscript(t, m.Transcript, other[20:]+queuePromptRecords("same", "three", time.Time{}))
-	check(0, 1, 2)
-	appendQueueTranscript(t, m.Transcript, queuePromptRecords("same", "four", time.Time{}))
-	check(0, 1, 2, 3)
-	appendQueueTranscript(t, m.Transcript, `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"image"}]}}}`+"\n")
-	check(0, 1, 2, 3, 4)
+	check(other[:20], 0)
+	check(other[20:]+queuePromptRecords("same", "three", time.Time{}), 0, 1, 2)
+	check(queuePromptRecords("same", "four", time.Time{}), 0, 1, 2, 3)
+	check(`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"image"}]}}}`+"\n", 0, 1, 2, 3, 4)
 }
 
 func TestCodexPreviousEchoEndsWithItsTurn(t *testing.T) {
@@ -329,10 +305,8 @@ func TestCodexPreviousEchoEndsWithItsTurn(t *testing.T) {
 			in := queueInputOf(m, text)
 			in.Previous = []int64{earlier.Offset}
 			mark := pastedMark{Path: m.Transcript, Offset: in.Offset, Engine: "codex"}
-			appendQueueTranscript(t, m.Transcript, queueTurnRecord("task_started", "new")+strings.ReplaceAll(tc.second, "old", "new"))
-			if in.codexSubmitEnded() {
-				t.Fatal("released before completion")
-			}
+			start := queueTurnRecord("task_started", "new") + strings.ReplaceAll(tc.second, "old", "new")
+			checkSubmitEnded(t, m.Transcript, in, start, false, "released before completion")
 			appendQueueTranscript(t, m.Transcript, queueTurnRecord("task_complete", "new"))
 			if !in.codexSubmitEnded() {
 				t.Error("previous single echo consumed the new turn")
@@ -452,11 +426,8 @@ func TestCodexUnrelatedEndBetweenNativeEchoes(t *testing.T) {
 
 func TestCodexSteerKeepsBoundRollout(t *testing.T) {
 	s, m, terms, _ := queueScopeFixture(t)
-	appendQueueTranscript(t, m.Transcript, fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"task_started","turn_id":"active"}}`+"\n", time.Now().UTC().Format(time.RFC3339Nano)))
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	appendQueueTranscript(t, m.Transcript, queueTurnRecordAt("task_started", "active", time.Now().UTC()))
+	q := mustRunQueue(t, s.queue, m.ID)
 	defer s.queue.release(m.ID, q)
 	for _, text := range []string{"same", "same", "/clear", "same"} {
 		when := "steer"
@@ -511,32 +482,19 @@ func TestCodexSameTextNativeRetry(t *testing.T) {
 	if first == next {
 		t.Fatal("same text collapsed distinct attempts")
 	}
-	s.queue.untext()
-	s.queue = newQueueHub(s)
-	t.Cleanup(s.queue.untext)
+	reloadQueueHub(t, s)
 	s.attempts = newAttemptCache()
 	if post("original-key", true) != first || post("second-key", true) != next || calls != 2 || len(writes) != 0 {
 		t.Fatal("retry resubmitted a native handoff")
 	}
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := mustRunQueue(t, s.queue, m.ID)
 	defer s.queue.release(m.ID, q)
 	in := q.doc.SubmittedInput
 	if in == nil || len(in.Previous) != 1 || len(q.hidden) != 1 || q.hidden[0].Item.Text != "" {
 		t.Fatal("retry changed hidden native boundary")
 	}
-	appendQueueTranscript(t, m.Transcript, queuePromptRecords("same", "first", time.Time{})+queueTurnRecord("task_complete", "first"))
-	if in.codexSubmitEnded() {
-		t.Fatal("earlier attempt released current submit")
-	}
-	appendQueueTranscript(t, m.Transcript, queuePromptRecords("same", "second", time.Time{})+queueTurnRecord("task_complete", "first"))
-	if in.codexSubmitEnded() {
-		t.Fatal("unrelated end released current submit")
-	}
-	appendQueueTranscript(t, m.Transcript, queueTurnRecord("task_complete", "second"))
-	if !in.codexSubmitEnded() {
-		t.Fatal("current attempt stayed held")
-	}
+	firstEnd := queueTurnRecord("task_complete", "first")
+	checkSubmitEnded(t, m.Transcript, in, queuePromptRecords("same", "first", time.Time{})+firstEnd, false, "earlier attempt released current submit")
+	checkSubmitEnded(t, m.Transcript, in, queuePromptRecords("same", "second", time.Time{})+firstEnd, false, "unrelated end released current submit")
+	checkSubmitEnded(t, m.Transcript, in, queueTurnRecord("task_complete", "second"), true, "current attempt stayed held")
 }

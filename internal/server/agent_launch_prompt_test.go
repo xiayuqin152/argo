@@ -72,10 +72,7 @@ func TestCreateAgentStopsWhenOpeningPromptCannotBeSaved(t *testing.T) {
 	if err := store.Promote(m); err != nil {
 		t.Fatal(err)
 	}
-	q, err := s.queue.get(id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := mustRunQueue(t, s.queue, id)
 	defer s.queue.release(id, q)
 	dir, err := store.Dir(id)
 	if err != nil {
@@ -113,9 +110,7 @@ func TestSessionForkPasteCanBeWithdrawnBeforeReadiness(t *testing.T) {
 		t.Fatalf("expected a paste without Enter: %+v", it)
 	}
 
-	old := queueAgentTerminals
-	queueAgentTerminals = func(*Server) (map[string]ptyd.Info, error) { return nil, nil }
-	t.Cleanup(func() { queueAgentTerminals = old })
+	stubQueueTerminals(t, nil)
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodDelete, "/queue/"+it.ID, nil)
 	r.SetPathValue("run", p.m.ID)
@@ -156,14 +151,9 @@ func checkOpeningPromptQueueRecovery(t *testing.T, awaitViewer bool) {
 	t.Helper()
 	s, m, info := openingQueueFixture(t)
 	info.AwaitingViewer = awaitViewer
-	terms := func() map[string]ptyd.Info { return map[string]ptyd.Info{m.ID: info} }
-	oldTerms := queueAgentTerminals
-	queueAgentTerminals = func(*Server) (map[string]ptyd.Info, error) { return terms(), nil }
-	t.Cleanup(func() { queueAgentTerminals = oldTerms })
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	terms := map[string]ptyd.Info{m.ID: info}
+	stubQueueTerminals(t, terms)
+	q := mustRunQueue(t, s.queue, m.ID)
 	defer s.queue.release(m.ID, q)
 	if err := q.beginStart(m.ID, queueItem{Text: "first prompt", Submit: true, Source: "quick-command"}); err != nil {
 		t.Fatal(err)
@@ -199,7 +189,7 @@ func checkOpeningPromptQueueRecovery(t *testing.T, awaitViewer bool) {
 	}
 	drain := func(want int) {
 		t.Helper()
-		if n, err := s.queue.deliverReady(m.ID, terms()); err != nil || n != want {
+		if n, err := s.queue.deliverReady(m.ID, terms); err != nil || n != want {
 			t.Fatalf("delivered %d items, want %d: %v", n, want, err)
 		}
 	}
@@ -211,6 +201,7 @@ func checkOpeningPromptQueueRecovery(t *testing.T, awaitViewer bool) {
 		info.AwaitingViewer = false
 		info.CLIStartedAt = time.Now()
 		info.InputAt = info.CLIStartedAt.Add(time.Millisecond)
+		terms[m.ID] = info
 		screen = ptyd.Screen{}
 	}
 	drain(0) // completion of the wait alone is insufficient
@@ -229,18 +220,13 @@ func checkOpeningPromptQueueRecovery(t *testing.T, awaitViewer bool) {
 func TestOpeningPromptSurvivesAgentExit(t *testing.T) {
 	s, m, info := openingQueueFixture(t)
 	stubScreen(t, ptyd.Screen{Lines: []string{"› "}, CursorX: 2}, nil)
-	oldTerms := queueAgentTerminals
 	terms := map[string]ptyd.Info{m.ID: info}
-	queueAgentTerminals = func(*Server) (map[string]ptyd.Info, error) { return terms, nil }
-	t.Cleanup(func() { queueAgentTerminals = oldTerms })
+	stubQueueTerminals(t, terms)
 	s.Native = nativeHandoffFunc(func(context.Context, NativeMessage) (bool, error) {
 		t.Fatal("native handoff reached the exited launch")
 		return false, nil
 	})
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := mustRunQueue(t, s.queue, m.ID)
 	defer s.queue.release(m.ID, q)
 	if err := q.beginStart(m.ID, queueItem{Text: "first prompt", Submit: true, Source: "quick-command"}); err != nil {
 		t.Fatal(err)
@@ -282,30 +268,19 @@ func TestOpeningPromptUnknownNativeHandoffKeepsTail(t *testing.T) {
 		calls = append(calls, msg.Text)
 		return false, errors.New("fixture lost acknowledgement")
 	})
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := mustRunQueue(t, s.queue, m.ID)
 	defer s.queue.release(m.ID, q)
 	if err := q.beginStart(m.ID, queueItem{Text: "first prompt", Submit: true, Source: "quick-command"}); err != nil {
 		t.Fatal(err)
 	}
-	q.mu.Lock()
-	err = q.appendItem(m.ID, queueItem{ID: "second", Text: "second prompt", Submit: true})
-	q.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	appendQueueItem(t, q, m.ID, queueItem{ID: "second", Text: "second prompt", Submit: true})
 	q.finishStart(true)
 	for range 2 {
 		if n, err := s.queue.deliverReady(m.ID, terms); err != nil || n != 0 {
 			t.Fatalf("unconfirmed native handoff counted as a send: %d %v", n, err)
 		}
 	}
-	var reloaded runQueue
-	if err := reloaded.load(m.ID); err != nil {
-		t.Fatal(err)
-	}
+	reloaded := loadSavedQueue(t, m.ID)
 	items := reloaded.doc.Items
 	if !slices.Equal(calls, []string{"first prompt"}) || len(items) != 2 || items[0].Native == nil || items[0].Native.State != nativeUnknown || items[1].ID != "second" || len(reloaded.doc.Sent) != 0 {
 		t.Fatalf("unknown head or queued tail was lost: calls=%q items=%+v sent=%v", calls, items, reloaded.doc.Sent)
@@ -376,10 +351,7 @@ exec cat > "$LOOM_RUN_DIR/in.log"
 				t.Fatalf("follow-up did not queue behind the opening prompt: %+v", res)
 			}
 			if scenario == "slow" || scenario == "timeout" {
-				q, err := e.s.queue.get(run)
-				if err != nil {
-					t.Fatal(err)
-				}
+				q := mustRunQueue(t, e.s.queue, run)
 				defer e.s.queue.release(run, q)
 				eventually(t, "startup without a native prompt retains both messages", func() bool {
 					q.mu.Lock()
