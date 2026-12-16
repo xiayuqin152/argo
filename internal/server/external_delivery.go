@@ -430,7 +430,6 @@ func (s *Server) externalPeer(peer int) *hostedCaller {
 		ancestors = append(ancestors, pid)
 	}
 	sort.Slice(ancestors, func(i, j int) bool { return distances[ancestors[i]] < distances[ancestors[j]] })
-	s.addProfileHomes()
 	workspaces, err := s.WS.List()
 	if err != nil {
 		return nil

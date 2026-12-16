@@ -370,8 +370,15 @@ func (ix *Index) SetProfileHomes(profiles []model.Profile) {
 	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	if !slices.Equal(claude, ix.profileClaude) || !slices.Equal(codex, ix.profileCodex) {
-		ix.profileClaude, ix.profileCodex = claude, codex
+	if slices.Equal(claude, ix.profileClaude) && slices.Equal(codex, ix.profileCodex) {
+		return
+	}
+	// Declaring a profile for the default home changes the command, not
+	// the set of files. Keep a completed scan available for cleanup plans.
+	beforeClaude, beforeCodex := ix.homes()
+	ix.profileClaude, ix.profileCodex = claude, codex
+	afterClaude, afterCodex := ix.homes()
+	if !slices.Equal(beforeClaude, afterClaude) || !slices.Equal(beforeCodex, afterCodex) {
 		ix.InvalidateVault()
 	}
 }
