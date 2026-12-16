@@ -12,6 +12,8 @@ import (
 // from a definite refusal so queue callers never replay the original text.
 var errAgentInputUnknown = errors.New("Agent 输入投递结果未知")
 
+var errKeyboardChanged = errHeld{"终端收到了新输入，没有按回车：请核对输入框后再试"}
+
 // Only classify an actual input exchange. Hello can fail with the same
 // errors before any input was attempted.
 func inputUnconfirmed(err error) bool {
@@ -55,6 +57,9 @@ func (s *Server) writeAgentChecked(ctx context.Context, info ptyd.Info, data []b
 		return errHeld{"无法确认原 Agent 的启动身份，自动投递暂停；可手动在终端输入"}
 	}
 	started, err := s.PTY.InputAgentContext(ctx, info.ID, m.Run, m.Launch, data, user, check)
+	if errors.Is(err, ptyd.ErrKeyboardChanged) {
+		return markNotSent(errKeyboardChanged)
+	}
 	if !started {
 		return markNotSent(err)
 	}

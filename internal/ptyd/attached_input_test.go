@@ -65,6 +65,9 @@ func TestAttachedInputAcrossReconnect(t *testing.T) {
 	for range len(keys) + 1 {
 		check(term.writeInputAtContext(t.Context(), awaitHC(t, term.inq, "input frame"), nil))
 	}
+	if term.keyboardSeq != uint64(len(keys)) {
+		t.Fatalf("keyboard sequence after reconnect = %d, want %d user frames", term.keyboardSeq, len(keys))
+	}
 	waitForMockHCWrites(t, sess)
 	mu.Lock()
 	defer mu.Unlock()

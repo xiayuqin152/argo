@@ -193,6 +193,13 @@ func evictScreenEmulators(victims []*terminalScreen) {
 	}
 }
 
+// KeyboardState belongs to one daemon. A zero PID denotes a legacy screen;
+// the first keystroke must be detectable even when the sequence is zero.
+type KeyboardState struct {
+	PID int    `json:"pid"`
+	Seq uint64 `json:"seq"`
+}
+
 // Screen is what a terminal shows now, rebuilt from its buffered output: the
 // rows as text and where the cursor is (0-based). Only as faithful as the
 // buffered output is complete; a TUI that redraws its bottom lines is
@@ -205,6 +212,8 @@ type Screen struct {
 	CursorY      int      `json:"cursor_y"`
 	CursorHidden bool     `json:"cursor_hidden,omitempty"`
 	DimRows      []int    `json:"dim_rows,omitempty"`
+
+	Keyboard KeyboardState `json:"keyboard,omitzero"`
 }
 
 // terminalScreen maintains an incremental VT emulator and the last rendered
@@ -800,7 +809,7 @@ func (t *terminal) resetScreen() {
 	releaseScreenEmulatorSlot(slot)
 }
 
-func (t *terminal) screen() Screen {
+func (t *terminal) screen() (result Screen) {
 	st := &t.screenState
 	var victims []*terminalScreen
 	var releaseSlot *screenEmuSlot
@@ -815,6 +824,9 @@ func (t *terminal) screen() Screen {
 	}()
 
 	t.mu.Lock()
+	// Keys can precede their echo, even on an exact screen cache hit.
+	keys := t.keyboardLocked()
+	defer func() { result.Keyboard = keys }()
 	start := t.replay.Start()
 	end := t.replay.End()
 	cols, rows := t.meta.Cols, t.meta.Rows

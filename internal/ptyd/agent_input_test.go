@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,6 +16,68 @@ import (
 	"loom/internal/procid"
 	"loom/internal/testisolate"
 )
+
+func TestAgentEnterRefusesUnseenKeyboardInput(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	term := newTestTerminal(writer, Info{Alive: true, Cols: 80, Rows: 24,
+		Agent: json.RawMessage(`{"run":"r","launch":"l"}`)}, 1024)
+	defer term.releaseScreenEmulator()
+	s := &Server{terms: map[string]*terminal{"t": term}}
+	screen := func() KeyboardState {
+		return s.request(Request{Op: "screen", ID: "t"}).Screen.Keyboard
+	}
+	enter := Request{Op: "input-agent", ID: "t", Run: "r", Launch: "l", Data: []byte("\r"), Keyboard: screen()}
+	if enter.Keyboard.PID != os.Getpid() || enter.Keyboard.Seq != 0 {
+		t.Fatalf("first screen: %+v", enter.Keyboard)
+	}
+	if err := term.inputAgent("r", "l", []byte("paste"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := term.inputAuto([]byte("\x1b[1;1R")); err != nil || !s.request(enter).OK {
+		t.Fatalf("paste or terminal reply counted as a key: %v", err)
+	}
+	// The check can pass and a key can still win the final write lock.
+	ctx := WithKeyboard(t.Context(), enter.Keyboard)
+	client, daemon := net.Pipe()
+	defer client.Close()
+	defer daemon.Close()
+	wire := Request{Op: "input-agent", ID: "t", Run: "r", Launch: "l", Data: []byte("\r")}
+	if started, err := inputAfterHello(ctx, client, os.Getpid()+1, wire, nil); started || !errors.Is(err, ErrKeyboardChanged) {
+		t.Fatalf("reconnected to a replacement daemon: started=%v err=%v", started, err)
+	}
+	go func() {
+		defer daemon.Close()
+		var req Request
+		if readJSON(daemon, &req) == nil && term.input([]byte("\x15")) == nil {
+			WriteJSON(daemon, s.request(req))
+		}
+	}()
+	if started, err := inputAfterHello(ctx, client, os.Getpid(), wire, nil); !started || !errors.Is(err, ErrKeyboardChanged) {
+		t.Fatalf("stale Enter accepted before keyboard echo: started=%v err=%v", started, err)
+	}
+	enter.Keyboard = screen() // cached pixels, fresh keyboard
+	if enter.Keyboard.Seq != 1 || !s.request(enter).OK {
+		t.Fatalf("fresh Enter refused: %+v", enter.Keyboard)
+	}
+	enter.Keyboard.PID++
+	if s.request(enter).Error != ErrKeyboardChanged.Error() {
+		t.Fatal("accepted a snapshot from another daemon")
+	}
+	enter.Keyboard = KeyboardState{}
+	legacy, err := json.Marshal(enter)
+	if err != nil || strings.Contains(string(legacy), "keyboard") || !s.request(enter).OK {
+		t.Fatalf("legacy input-agent: %s, err = %v", legacy, err)
+	}
+	writer.Close()
+	if got, err := io.ReadAll(reader); err != nil || string(got) != "paste\x1b[1;1R\r\x15\r\r" {
+		t.Fatalf("input = %q, err = %v", got, err)
+	}
+}
 
 // Use the wire operation here so an older daemon cannot silently ignore an
 // added field on the ordinary input operation.

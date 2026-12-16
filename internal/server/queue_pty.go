@@ -692,6 +692,8 @@ func screenHasDraft(engine string, screen ptyd.Screen) bool {
 	}
 }
 
+const terminalDraftHold = "终端输入框里有你还没发出的内容；发出或清空后再自动送达"
+
 func (h *queueHub) draftHoldWithRepaint(ctx context.Context, t target, allowRepaint bool) string {
 	if t.engine != "claude" && t.engine != "codex" {
 		return ""
@@ -710,7 +712,7 @@ func (h *queueHub) draftHoldWithRepaint(ctx context.Context, t target, allowRepa
 			}
 		}
 	}
-	return "终端输入框里有你还没发出的内容；发出或清空后再自动送达"
+	return terminalDraftHold
 }
 
 // errorChatPromptIdle confirms that a live managed Claude/Codex terminal in
@@ -792,19 +794,34 @@ func (h *queueHub) screenDialogBlockContext(ctx context.Context, t target, hooke
 	if t.engine != "claude" && !hooked {
 		return false, false
 	}
+	sc := h.inputScreen(ctx, t, false, allowRepaint)
+	return sc.perm, hooked && sc.dialog
+}
+
+type queueInputScreen struct {
+	ptyd.Screen
+	perm, dialog, draft bool
+}
+
+// The keyboard, draft, dialog and initial chip count must describe one frame.
+func (h *queueHub) inputScreen(ctx context.Context, t target, checkDraft, allowRepaint bool) queueInputScreen {
 	screen, err := h.s.screenContext(ctx, t.info.ID)
 	if err != nil {
-		return false, false
+		return queueInputScreen{}
 	}
-	perm = t.engine == "claude" && providers.ClaudePermissionShown(screen.Lines)
-	dialog = hooked && providers.DialogShown(t.engine, screen.Lines)
-	if allowRepaint && ctx.Err() == nil && (perm || dialog) && screenNeedsRepaint(t.engine, screen) {
+	eval := func(sc ptyd.Screen) queueInputScreen {
+		return queueInputScreen{Screen: sc,
+			perm:   t.engine == "claude" && providers.ClaudePermissionShown(sc.Lines),
+			dialog: providers.DialogShown(t.engine, sc.Lines),
+			draft:  checkDraft && screenHasDraft(t.engine, sc)}
+	}
+	sc := eval(screen)
+	if allowRepaint && ctx.Err() == nil && (sc.draft || (sc.perm || sc.dialog) && screenNeedsRepaint(t.engine, screen)) {
 		if fresh, ok := h.s.repaintAndRescreenContext(ctx, t.info.ID, screen); ok {
-			perm = t.engine == "claude" && providers.ClaudePermissionShown(fresh.Lines)
-			dialog = hooked && providers.DialogShown(t.engine, fresh.Lines)
+			return eval(fresh)
 		}
 	}
-	return perm, dialog
+	return sc
 }
 
 // deliverPTY shares the pre-input claim and final receipt between ordinary
@@ -1028,26 +1045,26 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 	// failure after any part was pasted leaves the whole delivery unknown.
 	chipCount := 0
 	checkScreen := func() error {
-		if !pasted && (checkDraft || it.Target != nil && it.Submit) {
-			if why := h.draftHoldWithRepaint(ctx, t, true); why != "" {
-				return errNotAtPrompt{msg: why}
-			}
+		screen := h.inputScreen(ctx, t, !pasted && (checkDraft || it.Target != nil && it.Submit), !pasted)
+		if screen.draft {
+			return errNotAtPrompt{msg: terminalDraftHold}
 		}
-		if perm, dialog := h.screenDialogBlockContext(ctx, t, true, !pasted); perm || dialog {
+		if screen.perm || screen.dialog {
 			if pasted {
 				return errNoEnter{msg: dialogNoEnter, dialog: true}
 			}
-			if perm {
+			if screen.perm {
 				return errDialog
 			}
 			return errNotAtPrompt{msg: dialogWait, dialog: true}
 		}
-		if !pasted && (opt.RefuseWorking || len(it.Images) > 0) {
-			if screen, err := h.s.screenContext(ctx, termID); err == nil {
-				if opt.RefuseWorking && (providers.ComposerRunning(t.engine, screen.Lines, screen.CursorY) ||
-					providers.ComposerRunning(t.engine, screen.Lines, -1) || providers.ComposerBusy(t.engine, screen.Lines)) {
-					return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
-				}
+		if !pasted {
+			mark.Keyboard = screen.Keyboard
+			if opt.RefuseWorking && (providers.ComposerRunning(t.engine, screen.Lines, screen.CursorY) ||
+				providers.ComposerRunning(t.engine, screen.Lines, -1) || providers.ComposerBusy(t.engine, screen.Lines)) {
+				return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
+			}
+			if len(it.Images) > 0 {
 				chipCount = providers.CountComposerImageChips(t.engine, screen.Lines)
 			}
 		}
@@ -1055,8 +1072,12 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 	}
 	checkPaste := func() error {
 		if noHooks(t.engine) {
-			if wait := h.promptWaitFor(ctx, t, true, pasted || !it.Submit); wait != "" {
+			keys, wait := h.s.noHookPrompt(ctx, t.prompt, t.name, termID, true, pasted || !it.Submit)
+			if wait != "" {
 				return errNotAtPrompt{msg: wait}
+			}
+			if !pasted {
+				mark.Keyboard = keys
 			}
 		} else {
 			wait := errNotAtPrompt{msg: waitingRefusal, dialog: true}
@@ -1120,6 +1141,9 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 			return keepPasted()
 		}
 		if err := h.submitPTY(ctx, q, t, it, mark, checkPastedOrigin); err != nil {
+			if noHooks(t.engine) && errors.Is(err, errKeyboardChanged) {
+				return markMaybeSent(errNoEnter{msg: errKeyboardChanged.msg})
+			}
 			var noEnter errNoEnter
 			if errors.As(err, &noEnter) {
 				return markMaybeSent(err)
@@ -1142,7 +1166,7 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 
 // The final check runs after Enter's own daemon handshake. A previously
 // pasted message may be submitted only while the exact draft is still there.
-func (h *queueHub) checkEnter(ctx context.Context, t target, it queueItem) error {
+func (h *queueHub) checkEnter(ctx context.Context, t target, it queueItem, keys ptyd.KeyboardState) error {
 	if noHooks(t.engine) {
 		draft := it.Text
 		if draft == "" && len(it.Images) > 0 {
@@ -1154,22 +1178,26 @@ func (h *queueHub) checkEnter(ctx context.Context, t target, it queueItem) error
 		return nil
 	}
 	return h.s.writeUnlessWaiting(ctx, t.run, t.info.ID, t.info.InputAt, errHeld{waitingRefusal}, func() error {
-		perm, dialog := h.screenDialogBlockContext(ctx, t, true, it.Pasted != nil)
-		if perm || dialog && it.Pasted != nil {
+		screen := h.inputScreen(ctx, t, false, it.Pasted != nil)
+		if screen.perm || screen.dialog && it.Pasted != nil {
 			return errDialog
 		}
-		if dialog {
+		if screen.dialog {
 			return errNoEnter{msg: dialogNoEnter, dialog: true}
+		}
+		if screen.Keyboard.PID != 0 && screen.Keyboard != keys {
+			return errKeyboardChanged
 		}
 		if it.Pasted == nil {
 			return nil
 		}
-		screen, err := h.s.screenContext(ctx, t.info.ID)
-		state := providers.PasteUnknown
-		if err == nil {
-			state = providers.PastedInBoxWithImages(t.engine, screen.Lines, it.Text, it.Pasted.Placeholder, len(it.Images))
+		placeholder := it.Pasted.Placeholder
+		// With a keyboard snapshot we can identify a fold even when a
+		// dialog covered it until now. Never learn it after a replacement.
+		if placeholder == "" && screen.Keyboard.PID != 0 && screen.Keyboard == it.Pasted.Keyboard && strings.Contains(it.Text, "\n") {
+			placeholder = providers.PastePlaceholderWithImages(t.engine, screen.Lines, it.Text, len(it.Images))
 		}
-		switch state {
+		switch providers.PastedInBoxWithImages(t.engine, screen.Lines, it.Text, placeholder, len(it.Images)) {
 		case providers.PasteExact:
 			return nil
 		case providers.PasteEdited:
@@ -1187,8 +1215,19 @@ func (h *queueHub) checkEnter(ctx context.Context, t target, it queueItem) error
 // A clear can take effect even if loomd dies before the Enter acknowledgement.
 // Save its fence at the existing queue checkpoint before writing the key.
 func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queueItem, mark *pastedMark, checkOrigin func() error) error {
+	keys := mark.Keyboard
+	// Explicit confirmation can approve restored, readable text. Never
+	// rebind an opaque image or folded paste to a replacement's keys.
+	if it.Pasted != nil && (keys.PID == 0 || len(it.Images) == 0 && mark.Placeholder == "") {
+		if screen, err := h.s.screenContext(ctx, t.info.ID); err == nil && screen.Keyboard.PID != 0 {
+			keys = screen.Keyboard
+		}
+	}
+	if keys.PID != 0 {
+		ctx = ptyd.WithKeyboard(ctx, keys)
+	}
 	check := func() error {
-		if err := h.checkEnter(ctx, t, it); err != nil {
+		if err := h.checkEnter(ctx, t, it, keys); err != nil {
 			return err
 		}
 		return checkOrigin()
@@ -1288,10 +1327,10 @@ func (s *Server) waitImagePaste(ctx context.Context, termID, engine string, befo
 	}
 }
 
-// notePlaceholder records the placeholder a folded paste got, at the first
-// look that sees the box holding only it.
+// Legacy daemons have no keyboard state. Keep their first visible fold
+// number. New daemons can check the fold at confirmation without polling.
 func (h *queueHub) notePlaceholder(ctx context.Context, t target, it *queueItem) {
-	if it.Pasted.Placeholder != "" || t.engine != "claude" || !strings.Contains(it.Text, "\n") || t.info.ID == "" {
+	if it.Pasted.Keyboard.PID != 0 || it.Pasted.Placeholder != "" || t.engine != "claude" || !strings.Contains(it.Text, "\n") || t.info.ID == "" {
 		return
 	}
 	screen, err := h.s.screenContext(ctx, t.info.ID)

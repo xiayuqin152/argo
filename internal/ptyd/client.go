@@ -819,6 +819,13 @@ func (c *Client) InputAgent(id, run, launch string, data []byte, user bool) erro
 	return err
 }
 
+type keyboardKey struct{}
+
+// WithKeyboard binds the next Agent Enter to the original paste's keyboard.
+func WithKeyboard(ctx context.Context, keys KeyboardState) context.Context {
+	return context.WithValue(ctx, keyboardKey{}, keys)
+}
+
 // InputAgentContext is the launch-bound counterpart of InputOriginContext.
 func (c *Client) InputAgentContext(ctx context.Context, id, run, launch string, data []byte, user bool, check func() error) (bool, error) {
 	started, err := c.inputContext(ctx, Request{Op: "input-agent", ID: id, Run: run, Launch: launch, Data: data, User: &user}, check)
@@ -836,6 +843,17 @@ func (c *Client) inputContext(ctx context.Context, req Request, check func() err
 		return false, err
 	}
 	defer conn.Close()
+	return inputAfterHello(ctx, conn, hello.PID, req, check)
+}
+
+func inputAfterHello(ctx context.Context, conn net.Conn, pid int, req Request, check func() error) (bool, error) {
+	if req.Op == "input-agent" && len(req.Data) == 1 && req.Data[0] == '\r' {
+		req.Keyboard, _ = ctx.Value(keyboardKey{}).(KeyboardState)
+		// A replacement daemon may have reset the counter or predate the guard.
+		if req.Keyboard.PID != 0 && req.Keyboard.PID != pid {
+			return false, ErrKeyboardChanged
+		}
+	}
 	if check != nil {
 		if err := check(); err != nil {
 			return false, err
@@ -846,7 +864,11 @@ func (c *Client) inputContext(ctx context.Context, req Request, check func() err
 	}
 	// After the first possible input byte, collect the actual receipt under
 	// the normal exchange deadline even if the HTTP client has gone away.
-	_, err = exchange(context.Background(), conn, hello.PID, req)
+	_, err := exchange(context.Background(), conn, pid, req)
+	var remote *RemoteError
+	if req.Keyboard.PID != 0 && errors.As(err, &remote) && remote.Msg == ErrKeyboardChanged.Error() {
+		return true, ErrKeyboardChanged
+	}
 	return true, err
 }
 

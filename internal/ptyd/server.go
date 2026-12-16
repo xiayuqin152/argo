@@ -1802,6 +1802,7 @@ type terminal struct {
 	inputMu      sync.Mutex
 	inputHandoff uint64 // guarded by inputMu; changes only at Agent → shell
 	userInput    atomic.Bool
+	keyboardSeq  uint64 // guarded by mu, independent of redraws and Argo deliveries
 	interruptSeq atomic.Uint64
 	interruptMu  sync.Mutex
 	interruptCh  chan struct{}
@@ -2458,7 +2459,7 @@ func (s *Server) inputRequest(ctx context.Context, req Request) Response {
 			inputErr = t.inputAutoContext(ctx, req.Data)
 		}
 	case "input-agent":
-		inputErr = t.inputAgentContext(ctx, req.Run, req.Launch, req.Data, user)
+		inputErr = t.inputAgentRequest(ctx, req, user)
 	default:
 		return errResponse(fmt.Errorf("unknown op %q", req.Op))
 	}
@@ -2569,6 +2570,18 @@ func (t *terminal) inputAgent(run, launch string, data []byte, user bool) error 
 }
 
 func (t *terminal) inputAgentContext(ctx context.Context, run, launch string, data []byte, user bool) error {
+	return t.inputAgentRequest(ctx, Request{Run: run, Launch: launch, Data: data}, user)
+}
+
+func (t *terminal) keyboardLocked() KeyboardState {
+	return KeyboardState{PID: os.Getpid(), Seq: t.keyboardSeq}
+}
+
+// ErrKeyboardChanged is a definite refusal before Enter reaches the PTY.
+var ErrKeyboardChanged = errors.New("terminal keyboard input changed")
+
+func (t *terminal) inputAgentRequest(ctx context.Context, req Request, user bool) error {
+	run, launch, data, keys := req.Run, req.Launch, req.Data, req.Keyboard
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2581,6 +2594,9 @@ func (t *terminal) inputAgentContext(ctx context.Context, run, launch string, da
 		}
 		if run == "" || launch == "" || json.Unmarshal(t.meta.Agent, &current) != nil || current.Run != run || current.Launch != launch {
 			return errTerminalIdentityChanged
+		}
+		if keys.PID != 0 && keys != t.keyboardLocked() {
+			return ErrKeyboardChanged
 		}
 		return nil
 	}
@@ -2611,6 +2627,23 @@ func (t *terminal) writeInputAtContext(ctx context.Context, in queuedInput, chec
 	sess := t.session()
 	if sess == nil {
 		return errTerminalExited
+	}
+	// Both backends call check under writeMu and mu. Count a raw input
+	// frame once, even when a large write is split or retried.
+	if in.user && !in.delivery && len(in.data) > 0 {
+		prev, counted := check, false
+		check = func() error {
+			if prev != nil {
+				if err := prev(); err != nil {
+					return err
+				}
+			}
+			if !counted {
+				t.keyboardSeq++
+				counted = true
+			}
+			return nil
+		}
 	}
 	if cs, ok := sess.(ctxInputSession); ok {
 		return cs.WriteInputContext(ctx, t, in, check)

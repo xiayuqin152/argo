@@ -37,9 +37,10 @@
 //	    user defaults to true. With user=false, only an explicit Argo
 //	    delivery may activate an observer. Terminal replies (DA/DSR/color)
 //	    stay passive. Neither counts as a user's keystroke.
-//	{"op":"input-agent","id":ID,"run":RUN,"launch":LAUNCH,"data":base64,"user":bool?}
+//	{"op":"input-agent","id":ID,"run":RUN,"launch":LAUNCH,"data":base64,"user":bool?,"keyboard":KeyboardState?}
 //	    writes only to that managed launch, atomically with shell handoff;
 //	    older daemons reject this operation instead of ignoring its guards.
+//	    Enter may also require the keyboard state returned by screen.
 //	{"op":"resize","id":ID,"cols":C,"rows":R}
 //	{"op":"repaint","id":ID} → {"ok":true}
 //	    sends a non-destructive same-size SIGWINCH to the live foreground
@@ -324,7 +325,8 @@ type Request struct {
 	Data    []byte      `json:"data,omitempty"`
 	User    *bool       `json:"user,omitempty"` // input: ordinary user/model input; nil means true
 	// Delivery distinguishes an Argo wake or continuation from a terminal reply.
-	Delivery bool `json:"delivery,omitempty"`
+	Delivery bool          `json:"delivery,omitempty"`
+	Keyboard KeyboardState `json:"keyboard,omitzero"`
 	// input-agent / attach-agent / detach-agent: distinct operations so older
 	// daemons refuse rather than ignoring these guards.
 	Run       string          `json:"run,omitempty"`

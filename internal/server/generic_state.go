@@ -527,28 +527,33 @@ func silentOtherFromScreen(kind string, gs terminalState, screen ptyd.Screen) te
 // message's Enter, which may lag the write (two sends in a row). A dialog
 // refuses at once.
 func (s *Server) noHookWait(ctx context.Context, kind, name, id string, settle, allowDraft bool) string {
+	_, wait := s.noHookPrompt(ctx, kind, name, id, settle, allowDraft)
+	return wait
+}
+
+func (s *Server) noHookPrompt(ctx context.Context, kind, name, id string, settle, allowDraft bool) (ptyd.KeyboardState, string) {
 	if kind == "" {
-		return fmt.Sprintf("Argo 认不出 %s 的输入框，不替它输入（它没有 hook，可能停在审批框上）；请在终端里直接输入", name)
+		return ptyd.KeyboardState{}, fmt.Sprintf("Argo 认不出 %s 的输入框，不替它输入（它没有 hook，可能停在审批框上）；请在终端里直接输入", name)
 	}
 	deadline := time.Now().Add(noHookDraftWait)
 	for {
 		screen, err := s.screenContext(ctx, id)
 		if err != nil {
-			return "读不到终端屏幕，没有写入"
+			return ptyd.KeyboardState{}, "读不到终端屏幕，没有写入"
 		}
 		s.terminalObservations.noteLiveScreen(id, screen)
 		if allowDraft {
 			if !providers.ComposerBlocked(kind, screen.Lines) && providers.ComposerInputOpen(kind, screen.Lines, screen.CursorY) {
-				return ""
+				return screen.Keyboard, ""
 			}
 		} else if providers.ComposerIdle(kind, screen.Lines, screen.CursorX, screen.CursorY) {
-			return ""
+			return screen.Keyboard, ""
 		}
 		if !settle || providers.ComposerBlocked(kind, screen.Lines) || time.Now().After(deadline) || s.sleepContext(ctx, 50*time.Millisecond) != nil {
 			if allowDraft {
-				return fmt.Sprintf("%s 没停在输入框上（可能在等你批准），回到输入框后再送达", name)
+				return ptyd.KeyboardState{}, fmt.Sprintf("%s 没停在输入框上（可能在等你批准），回到输入框后再送达", name)
 			}
-			return fmt.Sprintf("%s 没停在空输入框上（可能在等你批准），回到输入框后再送达", name)
+			return ptyd.KeyboardState{}, fmt.Sprintf("%s 没停在空输入框上（可能在等你批准），回到输入框后再送达", name)
 		}
 	}
 }
