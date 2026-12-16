@@ -35,7 +35,6 @@ const (
 	hcUnreadHighWater      = 1024
 	hcInputWaitMin         = 2 * time.Millisecond
 	hcInputWaitMax         = 50 * time.Millisecond
-	maxSelfDocVersions     = 64
 )
 
 var (
@@ -140,12 +139,9 @@ type hcBackend struct {
 	closeOnce sync.Once
 	retained  bool
 
-	docMu           sync.Mutex
-	selfDocVersions map[uint64]struct{}
-	selfDocOrder    []uint64
-	lastDocTitle    map[string]string
-	titleSyncing    map[string]int
-	titleSyncMinVer map[string]uint64
+	docMu        sync.Mutex
+	lastDocTitle map[string]string
+	titleSyncing map[string]*hcTitleSync
 
 	docWatchOnce   sync.Once
 	docWatchCancel context.CancelFunc
@@ -175,118 +171,177 @@ func (b *hcBackend) setInstanceID(id string) {
 	b.mu.Unlock()
 }
 
-func (b *hcBackend) noteSelfDocVersion(ver uint64, addr string) {
-	if ver == 0 {
-		return
+type hcDocTitle struct {
+	addr, title       string
+	version           uint64
+	present, seedOnly bool
+}
+
+// A snapshot can arrive before doc.set replies. Keep the last observation
+// for this address until we know which version our edit committed.
+type hcTitleSync struct {
+	active     int
+	minVersion uint64
+	pending    *hcDocTitle
+}
+
+func (s *hcSession) beginTitleSync(title string) *scopedLayoutClient {
+	c := s.layoutClient()
+	c.title = strings.TrimSpace(title)
+	b := s.backend
+	if b == nil {
+		return c
 	}
 	b.docMu.Lock()
 	defer b.docMu.Unlock()
-	if addr != "" {
-		if b.titleSyncMinVer == nil {
-			b.titleSyncMinVer = map[string]uint64{}
-		}
-		if ver > b.titleSyncMinVer[addr] {
-			b.titleSyncMinVer[addr] = ver
-		}
-	}
-	if b.selfDocVersions == nil {
-		b.selfDocVersions = make(map[uint64]struct{}, maxSelfDocVersions)
-	}
-	if _, exists := b.selfDocVersions[ver]; exists {
-		return
-	}
-	if len(b.selfDocOrder) >= maxSelfDocVersions {
-		old := b.selfDocOrder[0]
-		b.selfDocOrder = b.selfDocOrder[1:]
-		delete(b.selfDocVersions, old)
-	}
-	b.selfDocVersions[ver] = struct{}{}
-	b.selfDocOrder = append(b.selfDocOrder, ver)
-}
-
-func (b *hcBackend) isSelfDocVersion(ver uint64) bool {
-	if ver == 0 {
-		return false
-	}
-	b.docMu.Lock()
-	_, ok := b.selfDocVersions[ver]
-	b.docMu.Unlock()
-	return ok
-}
-
-func (b *hcBackend) beginTitleSync(addr, title string) {
-	if addr == "" {
-		return
-	}
-	b.docMu.Lock()
 	if b.lastDocTitle == nil {
 		b.lastDocTitle = map[string]string{}
 	}
 	if b.titleSyncing == nil {
-		b.titleSyncing = map[string]int{}
+		b.titleSyncing = map[string]*hcTitleSync{}
 	}
-	b.lastDocTitle[addr] = title
-	b.titleSyncing[addr]++
-	b.docMu.Unlock()
+	if b.titleSyncing[s.addr] == nil {
+		b.titleSyncing[s.addr] = &hcTitleSync{}
+	}
+	b.titleSyncing[s.addr].active++
+	return c
 }
 
-func (b *hcBackend) endTitleSync(addr string) {
-	if addr == "" {
+func (c *scopedLayoutClient) endTitleSync() {
+	b, addr := c.session.backend, c.session.addr
+	if b == nil {
 		return
 	}
 	b.docMu.Lock()
-	if b.titleSyncing[addr] <= 1 {
-		delete(b.titleSyncing, addr)
-	} else {
-		b.titleSyncing[addr]--
+	state := b.titleSyncing[addr]
+	state.active--
+	if state.active != 0 {
+		b.docMu.Unlock()
+		return
 	}
+	pending := state.pending
+	state.pending = nil
+	if state.minVersion == 0 {
+		delete(b.titleSyncing, addr)
+	}
+	publish := pending != nil && b.updateDocTitleLocked(*pending)
 	b.docMu.Unlock()
+	if publish {
+		b.publishDocTitle(*pending)
+	}
 }
 
-type recordingLayoutClient struct {
-	b      *hcBackend
-	client herdrcore.LayoutClient
-	addr   string
+type hcLayoutClient interface {
+	herdrcore.LayoutClient
+	TerminalGet(context.Context, string) (*herdrcore.Terminal, error)
 }
 
-func (r recordingLayoutClient) DocGet(ctx context.Context, name string) (*herdrcore.DocGetResult, error) {
-	return r.client.DocGet(ctx, name)
+type scopedLayoutClient struct {
+	hcLayoutClient
+	instanceID string
+	session    *hcSession
+	title      string
+	version    uint64
+	recorded   bool
 }
 
-func (r recordingLayoutClient) DocSet(ctx context.Context, name string, value any, version uint64) (*herdrcore.DocSetResult, error) {
-	res, err := r.client.DocSet(ctx, name, value, version)
-	if err == nil && res != nil && r.b != nil {
-		r.b.noteSelfDocVersion(res.Version, r.addr)
+func (c *scopedLayoutClient) DocGet(ctx context.Context, name string) (*herdrcore.DocGetResult, error) {
+	doc, err := c.hcLayoutClient.DocGet(ctx, name)
+	if err == nil {
+		c.version = doc.Version
+	}
+	return doc, err
+}
+
+// Cache only a confirmed edit, never a failed attempt at a recycled address.
+// A matching title needs no doc.set. Reads during label repair must not
+// advance the version of the local title.
+func (c *scopedLayoutClient) recordTitle(version uint64) {
+	s := c.session
+	if c.recorded || s == nil || s.backend == nil {
+		return
+	}
+	c.recorded = true
+	b := s.backend
+	b.docMu.Lock()
+	defer b.docMu.Unlock()
+	if state := b.titleSyncing[s.addr]; state != nil && version >= state.minVersion {
+		state.minVersion = version
+		b.lastDocTitle[s.addr] = c.title
+	}
+}
+
+func (s *hcSession) checkLayoutTerminal(ctx context.Context) error {
+	got, err := s.fc.TerminalGet(ctx, s.addr)
+	if err != nil {
+		return err
+	}
+	if s.closed.Load() || got.State != "live" || !s.matchesTerminal(got) {
+		return errTerminalIdentityChanged
+	}
+	return nil
+}
+
+// The document version does not cover terminal identity. Recheck it on
+// every CAS attempt, including retries after another client's edit.
+func (c *scopedLayoutClient) DocSet(ctx context.Context, name string, value any, version uint64) (*herdrcore.DocSetResult, error) {
+	s := c.session
+	if s != nil {
+		if err := s.checkLayoutTerminal(ctx); err != nil {
+			return nil, err
+		}
+	}
+	res, err := c.hcLayoutClient.DocSet(ctx, name, value, version)
+	if err == nil {
+		c.recordTitle(res.Version)
 	}
 	return res, err
 }
 
-func (r recordingLayoutClient) TerminalLabel(ctx context.Context, terminal string, labels map[string]string) (*herdrcore.Terminal, error) {
-	return r.client.TerminalLabel(ctx, terminal, labels)
-}
-
-type recordingLayoutListClient struct {
-	recordingLayoutClient
-	list herdrcore.LayoutListClient
-}
-
-func (r recordingLayoutListClient) TerminalList(ctx context.Context, params herdrcore.ListParams) (*herdrcore.ListResult, error) {
-	return r.list.TerminalList(ctx, params)
-}
-
-func (b *hcBackend) layoutClient(cl herdrcore.LayoutClient) herdrcore.LayoutClient {
-	return recordingLayoutClient{b: b, client: cl}
-}
-
-func (b *hcBackend) layoutClientForAddr(cl herdrcore.LayoutClient, addr string) herdrcore.LayoutClient {
-	return recordingLayoutClient{b: b, client: cl, addr: addr}
-}
-
-func (b *hcBackend) layoutListClient(cl herdrcore.LayoutListClient) herdrcore.LayoutListClient {
-	return recordingLayoutListClient{
-		recordingLayoutClient: recordingLayoutClient{b: b, client: cl},
-		list:                  cl,
+func (c *scopedLayoutClient) TerminalLabel(ctx context.Context, addr string, labels map[string]string) (*herdrcore.Terminal, error) {
+	// Explicit renames can target a Persona terminal. Bulk changes and
+	// split siblings are limited to live terminals in our own instance.
+	if s := c.session; s != nil && s.addr == addr {
+		if err := s.checkLayoutTerminal(ctx); err != nil {
+			return nil, err
+		}
+		// An existing placement belongs to the peer that created it.
+		if labels[herdrcore.LabelHerdrTab] == "" {
+			c.recordTitle(c.version)
+		}
+	} else {
+		got, err := c.TerminalGet(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		if got.Address != addr || got.State != "live" || c.instanceID == "" || ownedHCID(got, c.instanceID) == "" {
+			return got, nil
+		}
 	}
+	return c.hcLayoutClient.TerminalLabel(ctx, addr, labels)
+}
+
+func (c scopedLayoutClient) removeTerminals(ctx context.Context, addrs []string) error {
+	// A removed terminal must still be absent. Natural exits may leave
+	// the original finished terminal listed.
+	s := c.session
+	c.session = nil
+	return herdrcore.RemoveHerdrAppTerminalsIf(ctx, &c, addrs, func(addr string) (bool, error) {
+		got, err := c.TerminalGet(ctx, addr)
+		if herdrcore.IsKind(err, "not_found") {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return s != nil && got.State == "finished" && s.matchesTerminal(got), nil
+	})
+}
+
+func (b *hcBackend) layoutClient(cl hcLayoutClient) *scopedLayoutClient {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return &scopedLayoutClient{hcLayoutClient: cl, instanceID: b.instanceID}
 }
 
 func (b *hcBackend) startDocWatchLocked(fc *herdrcore.FramedClient) {
@@ -360,31 +415,29 @@ func (b *hcBackend) watchHerdrAppDoc(ctx context.Context, fc *herdrcore.FramedCl
 			continue
 		}
 		backoff = 200 * time.Millisecond
-		if !seeded {
-			b.applyHerdrAppDocTitles(ctx, fc, true)
-			seeded = true
-		} else {
-			b.applyHerdrAppDocTitles(ctx, fc, false)
-		}
+		b.applyHerdrAppDocTitles(ctx, fc, !seeded)
+		seeded = true
 		for {
 			ev, err := sub.Next(ctx)
 			if err != nil {
 				_ = sub.Close()
+				// A restarted core may reuse earlier document versions.
 				b.docMu.Lock()
-				b.titleSyncMinVer = nil
+				for addr, state := range b.titleSyncing {
+					state.minVersion, state.pending = 0, nil
+					if state.active == 0 {
+						delete(b.titleSyncing, addr)
+					}
+				}
 				b.docMu.Unlock()
 				break
 			}
 			switch ev.Type {
 			case "doc":
 				var d struct {
-					Name    string `json:"name"`
-					Version uint64 `json:"version"`
+					Name string `json:"name"`
 				}
 				if json.Unmarshal(ev.Data, &d) == nil && d.Name == herdrcore.HerdrAppDocName {
-					if b.isSelfDocVersion(d.Version) {
-						continue
-					}
 					b.applyHerdrAppDocTitles(ctx, fc, false)
 				}
 			case "missed":
@@ -401,52 +454,60 @@ func (b *hcBackend) applyHerdrAppDocTitles(ctx context.Context, fc *herdrcore.Fr
 	if err != nil || doc == nil {
 		return
 	}
-	if !seedOnly && b.isSelfDocVersion(doc.Version) {
-		return
-	}
+	// One coalesced snapshot may contain both our edit and a peer's
+	// changes to other tabs or panes. Compare titles per address.
 	titles := herdrcore.ExtractHerdrAppTabTitles(doc.Value)
 	if titles == nil {
 		return
 	}
-
-	type titleChange struct {
-		addr  string
-		title string
-	}
-	var changes []titleChange
-
+	var changes []hcDocTitle
 	b.docMu.Lock()
 	if b.lastDocTitle == nil {
 		b.lastDocTitle = map[string]string{}
 	}
 	for addr, title := range titles {
-		if b.titleSyncing[addr] > 0 {
-			continue
+		ch := hcDocTitle{addr: addr, title: title, version: doc.Version, present: true, seedOnly: seedOnly}
+		if b.updateDocTitleLocked(ch) {
+			changes = append(changes, ch)
 		}
-		if minVer := b.titleSyncMinVer[addr]; minVer > 0 {
-			if doc.Version < minVer {
-				continue
-			}
-			delete(b.titleSyncMinVer, addr)
-		}
-		prev, seen := b.lastDocTitle[addr]
-		b.lastDocTitle[addr] = title
-		if (!seen || prev != title) && (!seedOnly || title != "") {
-			changes = append(changes, titleChange{addr: addr, title: title})
+	}
+	for addr := range b.titleSyncing {
+		if _, ok := titles[addr]; !ok {
+			b.updateDocTitleLocked(hcDocTitle{addr: addr, version: doc.Version})
 		}
 	}
 	for addr := range b.lastDocTitle {
-		if _, ok := titles[addr]; !ok && b.titleSyncing[addr] == 0 {
+		if _, ok := titles[addr]; !ok && b.titleSyncing[addr] == nil {
 			delete(b.lastDocTitle, addr)
-			delete(b.titleSyncMinVer, addr)
 		}
 	}
 	b.docMu.Unlock()
-
-	if len(changes) == 0 {
-		return
+	for _, ch := range changes {
+		b.publishDocTitle(ch)
 	}
+}
 
+func (b *hcBackend) updateDocTitleLocked(ch hcDocTitle) bool {
+	if state := b.titleSyncing[ch.addr]; state != nil {
+		if ch.version < state.minVersion {
+			return false
+		}
+		if state.active != 0 {
+			state.pending = &ch
+			return false
+		}
+		delete(b.titleSyncing, ch.addr)
+	}
+	if !ch.present {
+		delete(b.lastDocTitle, ch.addr)
+		return false
+	}
+	prev, seen := b.lastDocTitle[ch.addr]
+	b.lastDocTitle[ch.addr] = ch.title
+	return (!seen || prev != ch.title) && (!ch.seedOnly || ch.title != "")
+}
+
+func (b *hcBackend) publishDocTitle(ch hcDocTitle) {
 	b.mu.Lock()
 	s := b.server
 	b.mu.Unlock()
@@ -454,14 +515,17 @@ func (b *hcBackend) applyHerdrAppDocTitles(ctx context.Context, fc *herdrcore.Fr
 		return
 	}
 
-	for _, ch := range changes {
-		s.mu.Lock()
-		var target *terminal
-		// A pre-existing Persona tab may already have been discovered when
-		// the first document arrives. Owned terminals seed from the manifest.
-		if ext := s.terms[externalTermIDPrefix+ch.addr]; !s.closed && ext != nil && ext.meta.External && !ext.removing {
-			target = ext
-		} else if !s.closed && !seedOnly {
+	// A Persona tab may be discovered before or after the first snapshot.
+	// Owned terminals seed from the manifest.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	target := s.terms[externalTermIDPrefix+ch.addr]
+	if target == nil || !target.meta.External || target.removing {
+		target = nil
+		if !ch.seedOnly {
 			for _, t := range s.terms {
 				if !t.removing && t.meta.HCAddr == ch.addr {
 					target = t
@@ -469,34 +533,55 @@ func (b *hcBackend) applyHerdrAppDocTitles(ctx context.Context, fc *herdrcore.Fr
 				}
 			}
 		}
-		s.mu.Unlock()
-		if target == nil {
-			continue
-		}
-		title := cleanTitle(ch.title)
-		emit := true
-		target.mu.Lock()
-		isAgent := len(target.meta.Agent) > 0
-		if !isAgent {
-			if (title == "" && !target.pinned) || (target.pinned && (seedOnly || target.meta.Title == title)) {
-				emit = false
-			} else {
-				target.meta.Title, target.pinned = title, title != ""
-				if title == "" {
-					target.meta.Title = target.autoTitle
-				}
-				resolved := target.meta.Title
-				target.titleSig = titleSignature(resolved)
-				target.queueLocked(Event{Type: "title", Title: resolved})
+	}
+	s.mu.Unlock()
+	if target == nil {
+		return
+	}
+
+	// Check the binding across address reuse, without holding local locks
+	// over an RPC. A newer snapshot or rename can win while it is in flight.
+	sess, ok := target.sess.(*hcSession)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(sess.ctx, 2*time.Second)
+	err := sess.checkLayoutTerminal(ctx)
+	cancel()
+	s.mu.Lock()
+	current := !s.closed && !target.removing && s.terms[target.meta.ID] == target
+	s.mu.Unlock()
+	b.docMu.Lock()
+	if latest, present := b.lastDocTitle[ch.addr]; !present || latest != ch.title || b.titleSyncing[ch.addr] != nil {
+		b.docMu.Unlock()
+		return
+	}
+	if err != nil || !current {
+		delete(b.lastDocTitle, ch.addr) // retry on the next snapshot
+		b.docMu.Unlock()
+		return
+	}
+	title := cleanTitle(ch.title)
+	emit := true
+	target.mu.Lock()
+	if len(target.meta.Agent) == 0 {
+		if (title == "" && !target.pinned) || (target.pinned && (ch.seedOnly || target.meta.Title == title)) {
+			emit = false
+		} else {
+			target.meta.Title, target.pinned = title, title != ""
+			if title == "" {
+				target.meta.Title = target.autoTitle
 			}
+			resolved := target.meta.Title
+			target.titleSig = titleSignature(resolved)
+			target.queueLocked(Event{Type: "title", Title: resolved})
 		}
-		termID := target.meta.ID
-		target.mu.Unlock()
-		if emit {
-			// Emit with Source="herdr-app" so server updates managed runs or broadcasts
-			// plain/external titles without echoing back to DocSet.
-			s.publish(Event{Type: "title", ID: termID, Title: title, Source: herdrcore.HerdrAppDocName})
-		}
+	}
+	termID := target.meta.ID
+	target.mu.Unlock()
+	b.docMu.Unlock()
+	if emit {
+		s.publish(Event{Type: "title", ID: termID, Title: title, Source: herdrcore.HerdrAppDocName})
 	}
 }
 
@@ -835,17 +920,15 @@ func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 	addr := hcTerm.Address
 	cwd, wsName, title := spec.CWD, strings.TrimSpace(spec.WSName), spec.Title
 	sess.SetWSName(wsName)
-	b.beginTitleSync(addr, strings.TrimSpace(title))
+	layout := sess.beginTitleSync(title)
 	placementDone := make(chan struct{})
 	sess.placementDone = placementDone
 	go func() {
-		defer func() {
-			b.endTitleSync(addr)
-			close(placementDone)
-		}()
+		defer close(placementDone)
+		defer layout.endTitleSync()
 		placeCtx, placeCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer placeCancel()
-		_ = herdrcore.SyncHerdrAppPlacement(placeCtx, b.layoutClientForAddr(fc, addr), cwd, wsName, title, addr)
+		_ = herdrcore.SyncHerdrAppPlacement(placeCtx, layout, cwd, wsName, title, addr)
 	}()
 
 	return sess, nil
@@ -981,7 +1064,7 @@ func (b *hcBackend) pruneDeadLayout() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, _ = herdrcore.PruneDeadHerdrAppTerminals(ctx, b.layoutListClient(probe), func(ht herdrcore.Terminal) bool {
+	_, _ = herdrcore.PruneDeadHerdrAppTerminals(ctx, probe, func(ht herdrcore.Terminal) bool {
 		return ht.State == "finished" && ownedHCID(&ht, instanceID) != ""
 	})
 }
@@ -1594,7 +1677,7 @@ func (b *hcBackend) SyncWorkspaceName(s *Server, ws, wsName string, folders []st
 	defer cancel()
 
 	// Sync matching space names in herdr-app (which also refreshes "where" for
-	// all terminals inside those spaces).
+	// our terminals inside those spaces).
 	for _, folder := range allFolders {
 		_ = herdrcore.SyncHerdrAppSpaceName(ctx, lc, folder, wsName)
 	}
@@ -1682,7 +1765,7 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 				}
 			}
 			if len(addrs) > 0 {
-				_ = herdrcore.RemoveHerdrAppTerminals(cctx, cleanClient, addrs)
+				_ = b.layoutClient(cleanClient).removeTerminals(cctx, addrs)
 			}
 		}
 	})
@@ -1805,11 +1888,13 @@ func (s *hcSession) getWSName() string {
 	return name
 }
 
-func (s *hcSession) layoutClient() herdrcore.LayoutClient {
-	if s.backend != nil {
-		return s.backend.layoutClient(s.fc)
+func (s *hcSession) layoutClient() *scopedLayoutClient {
+	if s.backend == nil {
+		return &scopedLayoutClient{hcLayoutClient: s.fc, instanceID: s.instanceID, session: s}
 	}
-	return s.fc
+	c := s.backend.layoutClient(s.fc)
+	c.session = s
+	return c
 }
 
 func (s *hcSession) removeFromHerdrAppLayout() {
@@ -1825,15 +1910,7 @@ func (s *hcSession) removeFromHerdrAppLayout() {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		got, err := s.fc.TerminalGet(ctx, s.addr)
-		if err == nil {
-			if !s.matchesTerminal(got) || got.State != "finished" {
-				return
-			}
-		} else if !herdrcore.IsKind(err, "not_found") {
-			return
-		}
-		_ = herdrcore.RemoveHerdrAppTerminal(ctx, s.layoutClient(), s.addr)
+		_ = s.layoutClient().removeTerminals(ctx, []string{s.addr})
 	})
 }
 
@@ -2809,21 +2886,12 @@ func (s *hcSession) OnRename(title string) {
 		select {
 		case <-s.placementDone:
 		case <-ctx.Done():
-		}
-	}
-	// An exited tab can still be listed locally after its address is reused.
-	if s.external {
-		if got, err := s.fc.TerminalGet(ctx, s.addr); err != nil || got.State != "live" || !s.matchesTerminal(got) {
 			return
 		}
 	}
-	var lc herdrcore.LayoutClient = s.fc
-	if s.backend != nil {
-		s.backend.beginTitleSync(s.addr, strings.TrimSpace(title))
-		defer s.backend.endTitleSync(s.addr)
-		lc = s.backend.layoutClientForAddr(s.fc, s.addr)
-	}
-	_ = herdrcore.SyncHerdrAppTitle(ctx, lc, s.addr, s.getWSName(), title)
+	layout := s.beginTitleSync(title)
+	defer layout.endTitleSync()
+	_ = herdrcore.SyncHerdrAppTitle(ctx, layout, s.addr, s.getWSName(), title)
 }
 
 func (s *hcSession) OnAttachAgent(run, launch string) error {

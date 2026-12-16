@@ -96,6 +96,109 @@ func (m *mockLayoutStore) TerminalLabel(_ context.Context, terminal string, labe
 	return &Terminal{Address: terminal, Labels: m.labelsByTrm[terminal]}, nil
 }
 
+// Interleave a second client between the first client's reads and writes.
+type layoutClientWithPeer struct {
+	*mockLayoutStore
+	beforeSet, beforeLabel func()
+}
+
+func (c *layoutClientWithPeer) DocSet(ctx context.Context, name string, value any, version uint64) (*DocSetResult, error) {
+	if f := c.beforeSet; f != nil {
+		c.beforeSet = nil
+		f()
+	}
+	return c.mockLayoutStore.DocSet(ctx, name, value, version)
+}
+
+func (c *layoutClientWithPeer) TerminalLabel(ctx context.Context, addr string, labels map[string]string) (*Terminal, error) {
+	if f := c.beforeLabel; f != nil {
+		c.beforeLabel = nil
+		f()
+	}
+	return c.mockLayoutStore.TerminalLabel(ctx, addr, labels)
+}
+
+func TestHerdrAppConcurrentPlacement(t *testing.T) {
+	ctx := t.Context()
+	peer := &mockLayoutStore{}
+	client := &layoutClientWithPeer{mockLayoutStore: peer}
+	var tab string
+	client.beforeSet = func() {
+		if err := SyncHerdrAppPlacement(ctx, peer, "/peer", "Project", "First", "t1"); err != nil {
+			t.Fatal(err)
+		}
+		tab = peer.labelsByTrm["t1"][LabelHerdrTab]
+		peer.labelsByTrm["t1"][LabelHerdrSeen] = "1"
+	}
+	client.beforeLabel = func() {
+		if err := SyncHerdrAppTitle(ctx, peer, "t1", "", "Latest"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := SyncHerdrAppPlacement(ctx, client, "/local", "Local", "Late", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	got := peer.labelsByTrm["t1"]
+	if peer.version != 2 || bytes.Count(peer.raw, []byte(`"terminal":"t1"`)) != 1 ||
+		got[LabelHerdrTab] != tab || got[LabelHerdrSeen] != "1" || got[LabelWhere] != "Project / Latest" {
+		t.Fatalf("concurrent placement: version=%d doc=%s labels=%v", peer.version, peer.raw, got)
+	}
+}
+
+func TestHerdrAppConflictKeepsReplacement(t *testing.T) {
+	const initial = `{"spaces":[{"id":"s","folder":"/work","tabs":[{"id":"x","name":"Keep","root":{"id":"p","content":{"terminal":"a"}}}]}]}`
+	for _, op := range []string{"rename", "space", "close", "sweep"} {
+		t.Run(op, func(t *testing.T) {
+			peer := &mockLayoutStore{raw: json.RawMessage(initial)}
+			client := &layoutClientWithPeer{mockLayoutStore: peer}
+			id := `"p"`
+			if op == "space" {
+				id = `"s"`
+			}
+			replacement := strings.Replace(initial, id, `"new"`, 1)
+			client.beforeSet = func() {
+				peer.raw, peer.version = json.RawMessage(replacement), 1
+			}
+			var err error
+			var removed int
+			switch op {
+			case "rename":
+				err = SyncHerdrAppTitle(t.Context(), client, "a", "", "Late")
+			case "space":
+				err = SyncHerdrAppSpaceName(t.Context(), client, "/work", "Late")
+			case "close":
+				err = RemoveHerdrAppTerminal(t.Context(), client, "a")
+			case "sweep":
+				removed, err = PruneDeadHerdrAppTerminals(t.Context(), client, nil)
+			}
+			if err != nil || removed != 0 || peer.setCalls != 1 || len(peer.labelsByTrm) != 0 || string(peer.raw) != replacement {
+				t.Fatalf("retry affected replacement: %s labels=%v removed=%d err=%v", peer.raw, peer.labelsByTrm, removed, err)
+			}
+		})
+	}
+}
+
+func TestHerdrAppSplitClose(t *testing.T) {
+	store := &mockLayoutStore{raw: json.RawMessage(`{"spaces":[{"id":"s","name":"Project","tabs":[
+		{"id":"first","root":{"content":{"terminal":"a"}}},
+		{"id":"split","root":{"content":{"editor":"notes"},"children":[
+			{"type":"column","weight":9007199254740993,"children":[
+				{"content":{"terminal":"b"}},{"content":{"terminal":"c"}}]},
+			{"type":"future","data":42},{"content":{"terminal":"mac/a"}}
+		]}}]}]}`)}
+	if err := RemoveHerdrAppTerminals(t.Context(), store, []string{"a", "b", "mac/a"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"editor":"notes"`, `"weight":9007199254740993`, `"data":42`, `"terminal":"mac/a"`} {
+		if !bytes.Contains(store.raw, []byte(want)) {
+			t.Errorf("lost %s in %s", want, store.raw)
+		}
+	}
+	if len(ExtractHerdrAppTabTitles(store.raw)) != 2 || len(store.labelsByTrm) != 1 || store.labelsByTrm["c"][LabelWhere] != "Project / 1" {
+		t.Errorf("remaining panes: %s labels=%v", store.raw, store.labelsByTrm)
+	}
+}
+
 func TestSyncHerdrAppPlacementNullInitAndMalformedUntouched(t *testing.T) {
 	ctx := context.Background()
 	for _, raw := range []json.RawMessage{nil, json.RawMessage(`null`), json.RawMessage(`   `)} {

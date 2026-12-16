@@ -701,10 +701,11 @@ func (s *Server) request(req Request) Response {
 		t.queueLocked(Event{Type: "title", Title: title})
 		sess := t.session()
 		t.mu.Unlock()
+		// OnRename can publish a newer peer title before it returns.
+		s.publish(Event{Type: "title", ID: t.meta.ID, Title: title})
 		if sess != nil {
 			sess.OnRename(title)
 		}
-		s.publish(Event{Type: "title", ID: t.meta.ID, Title: title})
 		return Response{OK: true}
 	case "sync-title":
 		t, err := s.lookup(req.ID)
