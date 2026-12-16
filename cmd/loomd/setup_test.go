@@ -193,11 +193,66 @@ func TestSetupAndDoctorEndToEnd(t *testing.T) {
 	assertDoctorE2E(t, e, lastSetup)
 }
 
+func TestRGWithoutPinnedRelease(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home := setupTestHome(t)
+	t.Setenv("PATH", home)
+	// Simulate a missing release on Linux. On Darwin use the actual release list.
+	old, oldBase := rgdist.Releases, rgdist.URLBase
+	if runtime.GOOS == "linux" {
+		rgdist.Releases = nil
+	}
+	rgdist.URLBase = "file:///"
+	t.Cleanup(func() { rgdist.Releases, rgdist.URLBase = old, oldBase })
+
+	var out bytes.Buffer
+	if err := setupDependencies(t.Context(), &out, ""); err != nil || !strings.Contains(out.String(), "PATH") || strings.Contains(out.String(), "后台") {
+		t.Fatalf("setup without rg: %v %s", err, out.String())
+	}
+	c := doctorRG()
+	if c.Status != "error" || !strings.Contains(c.Remedy, "PATH") || strings.Contains(c.Remedy, "argo ") {
+		t.Fatalf("doctor without rg: %+v", c)
+	}
+	out.Reset()
+	for _, args := range [][]string{{"install", "--progress"}, {"install", "--tarball", "missing"}} {
+		err := rgCommand(args, &out)
+		if err == nil || !strings.Contains(err.Error(), runtime.GOOS+"/"+runtime.GOARCH) || !strings.Contains(err.Error(), "PATH") || out.Len() != 0 {
+			t.Fatalf("rg %v: %v %s", args, err, out.String())
+		}
+	}
+	if err := setupCommand([]string{"--rg-tarball", "missing"}, strings.NewReader(""), &out); err == nil || !strings.Contains(err.Error(), "PATH") || out.Len() != 0 {
+		t.Fatalf("explicit setup: %v %s", err, out.String())
+	}
+
+	rg := filepath.Join(home, "rg")
+	if err := os.WriteFile(rg, []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupDependencies(t.Context(), &out, ""); err != nil || !strings.Contains(out.String(), rg) {
+		t.Fatalf("setup with rg on PATH: %v %s", err, out.String())
+	}
+	if c := doctorRG(); c.Status != "ok" || c.Detail != rg || c.Remedy != "" {
+		t.Fatalf("doctor with rg on PATH: %+v", c)
+	}
+}
+
 func TestSetupOfflineRGAndInstallFailure(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("pinned rg tarballs are Linux-only")
+	}
 	if isolate(t) {
 		return
 	}
 	setupTestHome(t)
+	var out bytes.Buffer
+	if err := setupDependencies(t.Context(), &out, ""); err != nil || !strings.Contains(out.String(), "后台下载安装") {
+		t.Fatalf("setup without rg on Linux: %v %s", err, out.String())
+	}
+	if c := doctorRG(); c.Remedy != "argo rg install 或 argo setup" {
+		t.Fatalf("doctor without rg on Linux: %+v", c)
+	}
 	var archive bytes.Buffer
 	gz := gzip.NewWriter(&archive)
 	tw := tar.NewWriter(gz)
@@ -221,7 +276,7 @@ func TestSetupOfflineRGAndInstallFailure(t *testing.T) {
 	if err := os.WriteFile(path, archive.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	var out bytes.Buffer
+	out.Reset()
 	if err := setupDependencies(t.Context(), &out, path); err != nil {
 		t.Fatal(err)
 	}
@@ -270,6 +325,9 @@ func TestE2EDaemonHasRipgrepWithoutDownloading(t *testing.T) {
 // IN-02: setup still prints the pairing code when rg is missing and serve
 // cannot download it in the background.
 func TestSetupLeavesDownloadsToServe(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux serve installs rg")
+	}
 	e := newE2E(t)
 	e.env = append(e.env, "XDG_DATA_HOME="+filepath.Join(e.base, "data"), "HTTPS_PROXY=http://127.0.0.1:1", "https_proxy=",
 		"PATH="+testisolate.Path(filepath.Join(e.base, "bin")))

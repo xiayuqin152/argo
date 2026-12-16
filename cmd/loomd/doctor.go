@@ -32,6 +32,7 @@ import (
 	"loom/internal/logrotate"
 	"loom/internal/paths"
 	"loom/internal/ptyd"
+	"loom/internal/rgdist"
 	"loom/internal/server"
 	"loom/internal/skills"
 	"loom/internal/statefile"
@@ -228,10 +229,7 @@ func collectDoctor(ctx context.Context, f *features) diagnosticReport {
 			cert.Detail += "；运行中网关 SHA-256 (base64url) " + g.Fingerprint()
 		}
 	}
-	rg := doctorCheck{ID: "rg", Label: "ripgrep", Status: "ok", Detail: server.FindRG()}
-	if rg.Detail == "" {
-		rg.Status, rg.Detail, rg.Remedy = "error", "未安装", "argo rg install 或 argo setup"
-	}
+	rg := doctorRG()
 
 	wg.Wait()
 	r.Checks = append(r.Checks, gw, cert, inotify, rg)
@@ -239,6 +237,20 @@ func collectDoctor(ctx context.Context, f *features) diagnosticReport {
 	r.Checks = append(r.Checks, clis...)
 	r.Checks = append(r.Checks, envChecks...)
 	return r
+}
+
+func doctorRG() doctorCheck {
+	rg := doctorCheck{ID: "rg", Label: "ripgrep", Status: "ok", Detail: server.FindRG()}
+	if rg.Detail != "" {
+		return rg
+	}
+	rg.Status, rg.Detail = "error", "未安装"
+	if _, err := rgdist.For(runtime.GOARCH); err != nil {
+		rg.Remedy = err.Error()
+	} else {
+		rg.Remedy = "argo rg install 或 argo setup"
+	}
+	return rg
 }
 
 func doctorCertificate() doctorCheck {

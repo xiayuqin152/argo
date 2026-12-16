@@ -23,7 +23,7 @@ func init() {
 	featureHelp = append(featureHelp, func() string {
 		return "  argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR]\n" +
 			"             [--rg-tarball PATH] [--confirm-terminals CODE]\n" +
-			"                       install Argo, autostart and print a pairing QR; serve installs rg in the background\n"
+			"                       install Argo, autostart and print a pairing QR (background rg install on Linux)\n"
 	})
 }
 
@@ -31,7 +31,7 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	f := flag.NewFlagSet("argo setup", flag.ContinueOnError)
 	f.SetOutput(stdout)
 	proxy := f.String("proxy", "", "save this proxy for downloads and the browser (http://, https://, socks5:// or socks5h://)")
-	rgTarball := f.String("rg-tarball", "", "offline pinned ripgrep tarball")
+	rgTarball := f.String("rg-tarball", "", rgTarballHelp)
 	transport := pairTransportFlag(f)
 	host := f.String("host", "", "gateway address printed in the pairing code")
 	confirm := f.String("confirm-terminals", "", "confirmation code from a refused setup: strand exactly the terminals it listed")
@@ -40,6 +40,11 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 	if f.NArg() != 0 {
 		return usageError(errors.New("usage: argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR] [--rg-tarball PATH] [--confirm-terminals CODE]"))
+	}
+	if *rgTarball != "" {
+		if _, err := rgdist.For(runtime.GOARCH); err != nil {
+			return fmt.Errorf("安装 rg：%w", err)
+		}
 	}
 	if err := admitUpgrade(localTarget(), *confirm); err != nil {
 		return err
@@ -79,18 +84,19 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	return nil
 }
 
-// Leave downloads to serve so a slow connection never delays pairing.
-// Local mode has no background installer, and explicit tarballs are offline.
+// Only explicit tarballs are installed synchronously. Missing rg never delays pairing.
 func setupDependencies(ctx context.Context, stdout io.Writer, rgTarball string) error {
 	if rgTarball == "" {
 		if rg := server.FindRG(); rg != "" {
 			fmt.Fprintln(stdout, "rg 已安装：", rg)
 			return nil
 		}
-		if runtime.GOOS != "darwin" {
+		if _, err := rgdist.For(runtime.GOARCH); err != nil {
+			fmt.Fprintln(stdout, "未找到 rg，不影响配对。"+err.Error())
+		} else {
 			fmt.Fprintln(stdout, "rg 由 Argo 在后台下载安装，不影响配对。没有外网时可用 --rg-tarball 离线安装。")
-			return nil
 		}
+		return nil
 	}
 	installed, err := rgdist.Install(ctx, rgdist.Options{Tarball: rgTarball})
 	if err != nil {

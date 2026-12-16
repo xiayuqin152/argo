@@ -59,6 +59,8 @@ func interruptible() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 }
 
+const rgTarballHelp = "offline ripgrep-" + rgdist.Version + " musl tarball for linux/amd64 or linux/arm64 (on macOS, put rg on PATH)"
+
 func rgCommand(args []string, stdout io.Writer) error {
 	usage := usageError(errors.New("usage: argo rg install [--tarball PATH] [--progress] | argo rg status"))
 	if len(args) == 0 {
@@ -77,7 +79,7 @@ func rgCommand(args []string, stdout io.Writer) error {
 		return err
 	case "install":
 		f := flag.NewFlagSet("argo rg install", flag.ContinueOnError)
-		tarball := f.String("tarball", "", "install from a local ripgrep-"+rgdist.Version+" musl tarball (offline)")
+		tarball := f.String("tarball", "", rgTarballHelp)
 		progress := f.Bool("progress", false, "print progress lines")
 		if err := parseCommand(f, args[1:]); err != nil {
 			return err
