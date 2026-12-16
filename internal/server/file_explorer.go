@@ -133,8 +133,8 @@ func lessFoldRunes(a, b string) bool {
 
 // Bounded literal search works without a code index or VS Code. It never
 // follows directory symlinks and opens text through download's no-follow path.
-// References match whole, case-sensitive identifiers, including declarations
-// and comments. They do not infer which declaration a token refers to.
+// References return one location per whole, case-sensitive identifier,
+// including declarations and comments. They do not resolve declarations.
 // mode=quick returns paths for the page to rank, using each checkout's Git
 // listing when available. It needs no query and reads no file contents.
 func (s *Server) fileSearch(w http.ResponseWriter, r *http.Request) {
@@ -391,8 +391,11 @@ func isASCIIBytes(b []byte) bool {
 	return true
 }
 
-// Skip the rest of a partial match's identifier before searching again.
-func referenceIndex(line, needle []byte) int {
+// appendReferences reports whether another match was omitted at the limit.
+func (st *searchState) appendReferences(line []byte, hit explorerEntry, limit int) bool {
+	needle := st.needleBytes
+	prev := 0
+	hit.Column = 1
 	for off := 0; off < len(line); {
 		i := bytes.Index(line[off:], needle)
 		if i < 0 {
@@ -400,13 +403,22 @@ func referenceIndex(line, needle []byte) int {
 		}
 		at := off + i
 		end := at + len(needle)
+		// Skip the rest of a partial match's identifier before searching again.
 		off = len(line) - len(bytes.TrimLeftFunc(line[end:], index.IsIdentifierPart))
 		left, _ := utf8.DecodeLastRune(line[:at])
-		if off == end && !index.IsIdentifierPart(left) {
-			return at
+		if off != end || index.IsIdentifierPart(left) {
+			continue
 		}
+		if len(st.out.Items) >= limit {
+			return true
+		}
+		hit.Column += utf16Index(string(line[prev:at]), at-prev)
+		prev = at
+		before := min(searchBeforeRunes, searchWindowRunes-utf8.RuneCount(needle))
+		hit.Text = searchSnippet(line, at, before)
+		st.out.Items = append(st.out.Items, hit)
 	}
-	return -1
+	return false
 }
 
 // Map a byte offset in strings.ToLower(text) back to the original line.
@@ -437,8 +449,11 @@ func searchSnippet(line []byte, at, before int) string {
 
 // stop reports whether the search must end at the next checkpoint.
 func (st *searchState) stop() bool {
+	// At exactly the reference cap, look for one more match unless the
+	// result is already known to be incomplete.
 	return st.ctx.Err() != nil || st.visited >= st.maxVisited ||
-		st.bytesRead >= searchMaxBytes || len(st.out.Items) >= st.maxItems
+		st.bytesRead >= searchMaxBytes ||
+		len(st.out.Items) >= st.maxItems && (st.mode != "references" || st.out.Truncated)
 }
 
 func searchWorkspaceFiles(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, query, mode string) (explorerResult, error) {
@@ -477,14 +492,17 @@ func searchWorkspaceFilesCapped(ctx context.Context, ws workspace.Workspace, roo
 		return st.out, err
 	}
 	// Directory enumeration is batched and follows readdir order, so the hits
-	// arrive unordered. Sort by path (then line within a file) to keep the
+	// arrive unordered. Sort by path and source position to keep the
 	// panel stable; the cap itself is applied during the walk.
 	sort.Slice(st.out.Items, func(i, j int) bool {
 		a, b := st.out.Items[i], st.out.Items[j]
 		if a.Path != b.Path {
 			return a.Path < b.Path
 		}
-		return a.Line < b.Line
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		return a.Column < b.Column
 	})
 	return st.out, nil
 }
@@ -825,26 +843,23 @@ func (st *searchState) searchFile(relDir, dir string, d fs.DirEntry) {
 		st.scanBuf = make([]byte, 64<<10)
 	}
 	scan.Buffer(st.scanBuf, searchMaxFileSize+1)
-	line := 0
-	hits := 0
+	hit := explorerEntry{Name: d.Name(), Path: path}
+	hitLimit := min(st.maxItems, len(st.out.Items)+searchMaxFileHits)
 	for scan.Scan() {
 		if st.ctx.Err() != nil {
 			st.out.Truncated = true
 			return
 		}
-		line++
+		hit.Line++
 		raw := scan.Bytes()
-		var snippet string
-		var column int
 		if st.mode == "references" {
-			at := referenceIndex(raw, st.needleBytes)
-			if at < 0 {
-				continue
+			if st.appendReferences(raw, hit, hitLimit) {
+				st.out.Truncated = true
+				return
 			}
-			column = utf16Index(string(raw[:at]), at) + 1
-			before := min(searchBeforeRunes, searchWindowRunes-utf8.RuneCount(st.needleBytes))
-			snippet = searchSnippet(raw, at, before)
-		} else if isASCIIBytes(raw) {
+			continue
+		}
+		if isASCIIBytes(raw) {
 			if !st.asciiNeedle {
 				continue
 			}
@@ -866,7 +881,7 @@ func (st *searchState) searchFile(relDir, dir string, d fs.DirEntry) {
 			}
 			start := max(0, at-searchBeforeRunes)
 			end := min(len(raw), start+searchWindowRunes)
-			snippet = string(raw[start:end])
+			hit.Text = string(raw[start:end])
 		} else {
 			text := string(raw)
 			folded := strings.ToLower(text)
@@ -874,11 +889,10 @@ func (st *searchState) searchFile(relDir, dir string, d fs.DirEntry) {
 			if at < 0 {
 				continue
 			}
-			snippet = searchSnippet(raw, unfoldedSearchOffset(text, at), searchBeforeRunes)
+			hit.Text = searchSnippet(raw, unfoldedSearchOffset(text, at), searchBeforeRunes)
 		}
-		st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: path, Line: line, Column: column, Text: snippet})
-		hits++
-		if len(st.out.Items) >= st.maxItems || hits >= searchMaxFileHits {
+		st.out.Items = append(st.out.Items, hit)
+		if len(st.out.Items) >= hitLimit {
 			st.out.Truncated = true
 			break
 		}

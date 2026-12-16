@@ -429,6 +429,58 @@ func TestExplorerReferencesThroughParent(t *testing.T) {
 	}
 }
 
+func TestReferenceSearchSameLine(t *testing.T) {
+	e, root, _ := newExplorerEnv(t)
+	peer := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "仓库 别名")
+	if err := os.Symlink(peer, alias); err != nil {
+		t.Fatal(err)
+	}
+	_, ws := createTestProject(t, e.s.WS, "pair", root, alias)
+	const file = "源码/同 名.ts"
+	const line = "// 😀 $读_𐐀 + $读_𐐀"
+	write(t, filepath.Join(root, file), "function $读_𐐀() {}")
+	write(t, filepath.Join(peer, file), "// _$读_𐐀 $$读_𐐀 $读_𐐀后 $读_𐐀\u0301\n"+line)
+	q := url.Values{"ws": {ws.ID}, "path": {alias}, "mode": {"references"}, "q": {"$读_𐐀"}}
+	var out explorerResult
+	e.api("GET", "/api/files/search?"+q.Encode(), nil, &out)
+	if out.Truncated || len(out.Items) != 2 {
+		t.Fatalf("same-line references: %+v", out)
+	}
+	for i, column := range []int{7, 15} {
+		hit := out.Items[i]
+		if hit.Path != filepath.Join(alias, file) || hit.Line != 2 || hit.Column != column || hit.Text != line {
+			t.Errorf("reference %d: %+v, want column %d", i, hit, column)
+		}
+	}
+}
+
+func TestReferenceSearchHitLimits(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	check := func(want int, truncated bool) {
+		t.Helper()
+		var out explorerResult
+		e.api("GET", "/api/files/search?ws="+ws+"&mode=references&q=Hit", nil, &out)
+		if len(out.Items) != want || out.Truncated != truncated {
+			t.Errorf("got %d references, truncated=%t, want %d, %t", len(out.Items), out.Truncated, want, truncated)
+		}
+	}
+	file := filepath.Join(root, "use.ts")
+	write(t, file, strings.Repeat("Hit\n", searchMaxFileHits))
+	check(searchMaxFileHits, false)
+	write(t, file, strings.Repeat("Hit ", searchMaxFileHits+1))
+	write(t, filepath.Join(root, "other.ts"), "Hit")
+	check(searchMaxFileHits+1, true)
+
+	write(t, file, "Hit")
+	for i := 2; i < searchMaxHits; i++ {
+		write(t, filepath.Join(root, fmt.Sprintf("%d.ts", i)), "Hit")
+	}
+	check(searchMaxHits, false)
+	write(t, filepath.Join(root, "extra.ts"), "Hit")
+	check(searchMaxHits, true)
+}
+
 func TestReferenceSearchByteLimit(t *testing.T) {
 	ws, root := searchTestScope(t)
 	write(t, filepath.Join(root.Path, "use.txt"), "x\nxSuffix\n")
