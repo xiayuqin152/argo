@@ -1755,7 +1755,9 @@ function taskRows(ws, visible, level, total) {
     return row({
       id: `task:${t.id}`, kind: 'task', ws: ws.id, lvl: level, cls: 'session-task task-' + tone,
       title, label: `后台任务 ${t.name}，${state}，查看执行过程`, sig: [ws.hostID, ws.id, taskSigOf(t), count],
-      kids: [h('span.task-name', t.name || t.id), h('span.task-state', { class: t.state === 'running' && !t.autoRound ? 'task-live' : '' }, state), taskTotal(count)],
+      kids: [h('span.task-name', t.name || t.id),
+        t.state === 'running' && !t.autoRound ? statusEl('working', { sm: true, label: state }) : h('span.task-state', state),
+        taskTotal(count)],
       onClick: async () => {
         const intent = beginNavigation();
         if (!isFocusedWs(ws)) await hooks.pick(ws.id, null, ws.hostID, { intent });

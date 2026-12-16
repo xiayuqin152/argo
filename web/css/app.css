@@ -393,10 +393,6 @@ textarea.text.leave-text { box-sizing: border-box; width: calc(100% - 22px); hei
 .session-task .task-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-task .task-state { flex: none; max-width: 44%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-size: var(--fs-xs); }
 .session-task.task-active .task-state { color: var(--argo-action); }
-.session-task.task-active .task-live {
-  width: 6px; height: 6px; margin-inline: 3px; color: var(--agent-working);
-  border-radius: 50%; background: currentColor; text-indent: 100%;
-}
 .session-task.task-waiting .task-state { color: var(--status-warn); }
 .session-task.task-error .task-state { color: var(--status-bad); }
 .task-total { flex: none; font-size: var(--fs-xs); color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
