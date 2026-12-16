@@ -379,3 +379,10 @@ repaints the retained results without rerunning a query or moving selection.
 The page uses web/js/termsrch-addon.js for deadline/cancellation and marker
 reuse. Revalidate with termsrch-worker and termsrch-theme tests when upgrading;
 the npm integrity above describes the original tarball.
+
+## CodeMirror code view
+
+The source files and locked npm tree are in [code-editor](code-editor/BUILD.md).
+CodeMirror view 6.44.3 and state 6.7.6 are bundled with esbuild 0.28.2.
+The [license list](code-editor/LICENSES.txt) gives the exact versions of the
+bundled packages. Language parsers load separately on first use.
