@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +24,30 @@ func holdStartingServe(t *testing.T, flags ...string) localStatus {
 	s := fakeLocalStatus(proc, nil, fakeLocalPort)
 	writeFakeServeIdentity(t, s)
 	return s
+}
+
+func TestRunningServeTargetAfterLocalExit(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	old := exitedLocalStatus(t)
+	port := old.Port + 1
+	token := filepath.Join(t.TempDir(), "new token")
+	proc := startFakeLoomd(t, old.Exec, "serve", "--port", strconv.Itoa(port), "--token-file", token)
+	current := fakeLocalStatus(proc, nil, port)
+	writeFakeServeIdentity(t, current)
+	if v := buildServeStatus(); !v.Verified || !v.Running || v.Mode != "default" || v.PID != current.PID {
+		t.Fatalf("replacement status: %+v", v)
+	}
+	if got, path, err := runningServeTarget(); err != nil || got != port || path != token {
+		t.Fatalf("replacement target: port=%d path=%q err=%v", got, path, err)
+	}
+
+	// A local record that contradicts a live process's mode is not stale.
+	if err := writeLocalStatus(current); err != nil {
+		t.Fatal(err)
+	}
+	if got, path, err := runningServeTarget(); !errors.Is(err, errLocalIdentity) || got != 0 || path != "" {
+		t.Fatalf("conflicting live record: port=%d path=%q err=%v", got, path, err)
+	}
 }
 
 func TestServeLauncherPreservesOwnersBrowser(t *testing.T) {
