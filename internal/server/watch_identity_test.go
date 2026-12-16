@@ -196,7 +196,7 @@ func TestWatchReadyRootCatchesUpIndependently(t *testing.T) {
 	t.Setenv("WATCH_GATE", gate)
 	scopeGitWrapper(t, `case "$*" in *check-ignore*)
   touch "$WATCH_GATE/started"
-  while ! test -e "$WATCH_GATE/release"; do sleep 0.01; done;;
+  exec sleep 30;;
 esac
 exec "$SCOPE_TEST_GIT" "$@"
 `)
@@ -211,18 +211,32 @@ exec "$SCOPE_TEST_GIT" "$@"
 	write(t, filepath.Join(fast, "new.go"), "package p\nfunc DuringGap() {}\n")
 	sub := subscribeWatchTestFeed(t, s, ws.ID, watchTestSink{})
 	defer sub.Close()
-	defer func() {
-		write(t, filepath.Join(gate, "release"), "")
-		if err := sub.sub.Ready(t.Context()); err != nil {
-			t.Error(err)
-		}
-	}()
 	eventually(t, "fast root indexed before slow Git walk completes", func() bool {
 		_, err := os.Stat(filepath.Join(gate, "started"))
 		return err == nil && s.index.Status([]string{fast})[0].Files == 1
 	})
 	if s.watches.Watching(slow) {
 		t.Fatal("slow root finished before the fast root caught up")
+	}
+
+	// Keep the activation alive for a file reader after the context is
+	// evicted. Its old window must stop waiting without starting an index.
+	files, err := s.WatchFiles([]string{slow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	sub.Close()
+	evictRecentContexts(t, s)
+	done := make(chan struct{})
+	go func() { s.bg.Wait(); close(done) }()
+	select {
+	case <-done:
+		if s.index.Stats().Roots != 1 {
+			t.Fatal("evicted window started the slow root's index")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("evicted window still waiting on the file reader's activation")
 	}
 }
 

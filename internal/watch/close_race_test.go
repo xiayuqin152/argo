@@ -45,6 +45,26 @@ func assertClosedOnce(t *testing.T, h *Hub, s *Sub) {
 	}
 }
 
+func TestHubCloseJoinsRunningBatch(t *testing.T) {
+	h, s := syntheticHubSub()
+	entered, exited := make(chan struct{}), make(chan struct{})
+	h.OnFiles = func(string, []string) {
+		close(entered)
+		<-h.ctx.Done()
+		close(exited)
+	}
+	h.mu.Lock()
+	h.fileChangedLocked(s.roots["/r"], "/r/edit.go")
+	h.mu.Unlock()
+	<-entered
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !closed(exited) {
+		t.Fatal("Close returned before the active file batch exited")
+	}
+}
+
 // The former lifecycle nested sync.Once and h.mu in opposite orders:
 // Hub.Close held h.mu and waited for the subscription's once, while
 // Sub.Close held once and waited for h.mu. Repeated simultaneous closes must

@@ -139,7 +139,7 @@ func (s *Sub) sendLocked(ev Event) {
 	default:
 		s.pending = make(map[Event]struct{})
 		s.stop = make(chan struct{})
-		go s.drain(ev)
+		s.hub.goLocked(func() { s.drain(ev) })
 	}
 }
 

@@ -54,6 +54,9 @@ type Hub struct {
 	// goroutine and may be nil. Set them before the first Subscribe.
 	OnFiles func(root string, paths []string)
 	OnGit   func(root string)
+	// OnStatusGap invalidates stale Git reads before Subscribe returns.
+	// It runs outside the hub lock, only for roots without continuous coverage.
+	OnStatusGap func(roots []string)
 	// IncludeIgnored selects Git-ignored directories still needed by the
 	// index, using slash-separated paths relative to the checkout.
 	IncludeIgnored func(string) bool
@@ -76,6 +79,7 @@ type Hub struct {
 	closed      bool
 	ctx         context.Context
 	cancel      context.CancelFunc
+	workers     sync.WaitGroup
 
 	// A slow Git check in one retained root must not block every other
 	// checkout. Each root has at most one worker, only while it has work.
@@ -111,6 +115,7 @@ type root struct {
 	fileSubs          int                 // live file subscriptions naming this root
 	catchUp           sync.Once           // first context after full watch activation
 	caughtUp          bool                // initial refresh has been scheduled
+	invalidating      int                 // status invalidations running outside the lock
 	fileTimer         *time.Timer
 	gitTimer          *time.Timer
 	gitRefreshing     bool
@@ -127,7 +132,8 @@ type Sub struct {
 	// closed is guarded by hub.mu together with registration/removal. One
 	// mutex owns the whole lifecycle: Sub.Close and Hub.Close can never hold
 	// different primitives while waiting for each other.
-	closed bool
+	closed   bool
+	released chan struct{} // ready waiters stop when even the retained scope is dropped
 	// Only a full channel needs a sender. While it is blocked, keep one
 	// outstanding refresh per (kind, root), including worktree commons.
 	pending map[Event]struct{}
@@ -190,7 +196,8 @@ func (h *Hub) subscribe(roots []string, keep, files bool, paths func(string, []s
 			ids[p] = identify(p)
 		}
 	}
-	var toRemove []string
+	var toRemove, gaps []string
+	var invalidating []*root
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -210,6 +217,13 @@ func (h *Hub) subscribe(roots []string, keep, files bool, paths func(string, []s
 			r.fileSubs++
 		}
 		s.roots[p] = r
+		// Check coverage while taking the reference. Activation can finish
+		// before OnStatusGap, so keep the old cache off limits until then.
+		if h.OnStatusGap != nil && !s.continuouslyCoveredLocked(r) {
+			r.invalidating++
+			invalidating = append(invalidating, r)
+			gaps = append(gaps, p)
+		}
 	}
 	h.subs[s] = struct{}{}
 	// File-only readers share watches without taking ownership of a
@@ -223,18 +237,39 @@ func (h *Hub) subscribe(roots []string, keep, files bool, paths func(string, []s
 		h.forgetRecentLocked(s, &toRemove)
 	}
 	h.mu.Unlock()
+	if len(gaps) > 0 {
+		h.OnStatusGap(gaps)
+		h.mu.Lock()
+		for _, r := range invalidating {
+			r.invalidating--
+		}
+		h.mu.Unlock()
+	}
 	h.removeWatches(toRemove)
 	return s, nil
 }
 
-// ContinuouslyCovered reports whether this root still has full recursive
-// coverage since a context scheduled the initial catch-up. File subscriptions
-// alone don't catch edits made before the watches were installed.
+// ContinuouslyCovered reports whether the subscription can keep previous
+// status reads, including in-flight ones.
 func (s *Sub) ContinuouslyCovered(path string) bool {
 	s.hub.mu.Lock()
 	defer s.hub.mu.Unlock()
 	r := s.roots[filepath.Clean(path)]
-	return r != nil && r.caughtUp && s.hub.activeLocked(r) && r.coveredLocked()
+	return r != nil && s.hub.activeLocked(r) && s.continuouslyCoveredLocked(r)
+}
+
+func (s *Sub) continuouslyCoveredLocked(r *root) bool {
+	// File readers can share Git coverage without an initial index refresh.
+	if s.files {
+		return r.coversGitStatusLocked()
+	}
+	return r.caughtUp && r.statusCurrentLocked()
+}
+
+// Git stamps miss unstaged edits and info/exclude changes. A visible
+// directory without a watch can also change without triggering a batch.
+func (r *root) statusCurrentLocked() bool {
+	return r.gitSkips == 0 && r.fileTimer == nil && r.gitTimer == nil && r.invalidating == 0 && r.coveredLocked()
 }
 
 // CatchUp schedules one refresh per fully watched root, shared by overlapping
@@ -263,8 +298,8 @@ func (s *Sub) CatchUp(ctx context.Context, path string, refresh func()) bool {
 	return warm
 }
 
-// A rebind cancels the old activation, closing its ready channel. Wait for
-// the current generation before treating the directory as covered.
+// A rebind cancels the old activation. Follow the new generation while
+// this subscription still owns the root, including its time in the LRU.
 func (s *Sub) readyRoot(ctx context.Context, path string) (*root, bool) {
 	h := s.hub
 	h.mu.Lock()
@@ -279,9 +314,14 @@ func (s *Sub) readyRoot(ctx context.Context, path string) (*root, bool) {
 			return r, r.coveredLocked()
 		default:
 		}
+		if s.released == nil {
+			s.released = make(chan struct{})
+		}
 		h.mu.Unlock()
 		select {
 		case <-r.ready:
+		case <-r.ctx.Done():
+		case <-s.released:
 		case <-ctx.Done():
 		}
 		h.mu.Lock()
@@ -334,11 +374,35 @@ func (s *Sub) Close() {
 	h.removeWatches(toRemove)
 }
 
-// Close stops the hub and its watcher.
+// All work is registered under mu before Close can start waiting.
+func (h *Hub) goLocked(fn func()) {
+	h.workers.Add(1)
+	go func() {
+		defer h.workers.Done()
+		fn()
+	}()
+}
+
+func (h *Hub) afterLocked(delay time.Duration, fn func()) *time.Timer {
+	h.workers.Add(1)
+	return time.AfterFunc(delay, func() {
+		defer h.workers.Done()
+		fn()
+	})
+}
+
+func (h *Hub) stopTimerLocked(timer *time.Timer) {
+	if timer != nil && timer.Stop() {
+		h.workers.Done()
+	}
+}
+
+// Close cancels the hub, stops the watcher and waits for outstanding work.
 func (h *Hub) Close() error {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
+		h.workers.Wait()
 		return nil
 	}
 	h.closed = true
@@ -350,13 +414,11 @@ func (h *Hub) Close() error {
 	}
 	h.subs = map[*Sub]struct{}{}
 	for _, r := range h.roots {
-		r.stopLocked()
+		h.stopRootLocked(r)
 	}
 	h.roots = map[string]*root{}
 	for _, w := range h.wt {
-		if w.timer != nil {
-			w.timer.Stop()
-		}
+		h.stopTimerLocked(w.timer)
 	}
 	h.dirs = map[string]map[*root]bool{}
 	h.dirChildren = map[string]map[string]struct{}{}
@@ -367,10 +429,12 @@ func (h *Hub) Close() error {
 	w := h.fs
 	h.mu.Unlock()
 	h.cancel()
+	var err error
 	if w != nil {
-		return w.Close()
+		err = w.Close()
 	}
-	return nil
+	h.workers.Wait()
+	return err
 }
 
 // Watched reports how many directories are watched (tests).
@@ -403,23 +467,20 @@ func (h *Hub) CoversGitStatus(path string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r := h.roots[filepath.Clean(path)]
-	if r == nil || !r.coveredLocked() || r.gitSkips > 0 {
-		return false
-	}
-	_, ownsGit := r.gitDirs[r.gitDir]
-	return ownsGit
+	return r != nil && r.coversGitStatusLocked()
 }
 
-func (r *root) stopLocked() {
+func (r *root) coversGitStatusLocked() bool {
+	_, ownsGit := r.gitDirs[r.gitDir]
+	return ownsGit && r.statusCurrentLocked()
+}
+
+func (h *Hub) stopRootLocked(r *root) {
 	if r.cancel != nil {
 		r.cancel()
 	}
-	if r.fileTimer != nil {
-		r.fileTimer.Stop()
-	}
-	if r.gitTimer != nil {
-		r.gitTimer.Stop()
-	}
+	h.stopTimerLocked(r.fileTimer)
+	h.stopTimerLocked(r.gitTimer)
 	r.dirQ, r.ruleScopes, r.files = nil, nil, nil
 }
 
@@ -437,7 +498,7 @@ func (h *Hub) releaseLocked(r *root, toRemove *[]string) {
 	if w := h.wtDirs[r.gitDir]; r.gitTimer != nil && w != nil && w.admins[r.gitDir] {
 		h.worktreesChangedLocked(w)
 	}
-	r.stopLocked()
+	h.stopRootLocked(r)
 	h.detachRootLocked(r, toRemove)
 }
 
@@ -922,7 +983,7 @@ func (h *Hub) enqueueDirsLocked(r *root, dirs ...string) {
 	}
 	if r.dirQ == nil {
 		r.dirQ = make(map[string]bool, len(dirs))
-		go h.dirWorker(r)
+		h.goLocked(func() { h.dirWorker(r) })
 	}
 	for _, dir := range dirs {
 		r.dirQ[dir] = true
@@ -1130,7 +1191,7 @@ func (h *Hub) fileChangedLocked(r *root, path string) {
 	if r.fileTimer != nil {
 		return
 	}
-	r.fileTimer = time.AfterFunc(FileDebounce, func() { h.flushFiles(r) })
+	r.fileTimer = h.afterLocked(FileDebounce, func() { h.flushFiles(r) })
 }
 
 func (h *Hub) flushFiles(r *root) {
@@ -1142,6 +1203,7 @@ func (h *Hub) flushFiles(r *root) {
 	}
 	files := r.files
 	r.files = map[string]struct{}{}
+	r.invalidating++
 	if r.ruleScopes != nil {
 		h.enqueueDirsLocked(r, recheckRules)
 	}
@@ -1168,11 +1230,9 @@ func (h *Hub) flushFiles(r *root) {
 	if h.OnFiles != nil {
 		h.OnFiles(r.path, paths)
 	}
-	if !notify {
-		return
-	}
 	h.mu.Lock()
-	if !h.activeLocked(r) {
+	r.invalidating--
+	if !notify || !h.activeLocked(r) {
 		h.mu.Unlock()
 		return
 	}
@@ -1197,7 +1257,7 @@ func (h *Hub) gitChangedLocked(r *root) {
 		}
 		return
 	}
-	r.gitTimer = time.AfterFunc(GitDebounce, func() {
+	r.gitTimer = h.afterLocked(GitDebounce, func() {
 		// Cover a newly created info directory before re-reading its rules.
 		h.refreshGitWatches(r)
 		h.mu.Lock()
@@ -1209,6 +1269,7 @@ func (h *Hub) gitChangedLocked(r *root) {
 		if r.ruleScopes != nil {
 			h.enqueueDirsLocked(r, recheckRules)
 		}
+		r.invalidating++
 		h.mu.Unlock()
 		// Invalidate before telling anyone: the page refreshes on the event
 		// below, and a cache still holding the pre-change answer would serve
@@ -1217,6 +1278,7 @@ func (h *Hub) gitChangedLocked(r *root) {
 			h.OnGit(r.path)
 		}
 		h.mu.Lock()
+		r.invalidating--
 		if h.activeLocked(r) {
 			h.broadcastLocked(r, "git")
 		}

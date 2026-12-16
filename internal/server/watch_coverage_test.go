@@ -43,8 +43,8 @@ func newWatchTestServer(t testing.TB, include ...string) *Server {
 	s.initWatches()
 	t.Cleanup(func() {
 		cancel()
-		s.watches.Close()
 		s.linked.close()
+		s.watches.Close()
 		s.bg.Wait()
 		idx.Close()
 	})
@@ -250,13 +250,7 @@ func TestPlainWatchIndexesLiveAndRetainedEditsAndCatchesUpAfterEviction(t *testi
 	write(t, path, "package p\nfunc WhileRetained() {}\n")
 	expectSymbol("WhileRetained")
 
-	for range 3 {
-		other, err := s.watches.SubscribeContext([]string{t.TempDir()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		other.Close()
-	}
+	evictRecentContexts(t, s)
 	if s.watches.Status(root).Watched != 0 {
 		t.Fatal("old scope was not evicted")
 	}
@@ -266,6 +260,17 @@ func TestPlainWatchIndexesLiveAndRetainedEditsAndCatchesUpAfterEviction(t *testi
 	_, count, err := s.index.Lookup(context.Background(), "WhileRetained", nil, []string{root})
 	if err != nil || count != 0 {
 		t.Fatalf("old symbol after coverage gap: count=%d error=%v", count, err)
+	}
+}
+
+func evictRecentContexts(t *testing.T, s *Server) {
+	t.Helper()
+	for range 3 {
+		other, err := s.watches.SubscribeContext([]string{t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		other.Close()
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"log"
-	"path/filepath"
 
 	"loom/internal/events"
 	"loom/internal/watch"
@@ -18,6 +17,7 @@ func (s *Server) initWatches() {
 	s.gitCache = newGitStatusCache()
 	s.headCache = newGitHeadCache()
 	s.watches = watch.NewHub()
+	s.watches.OnStatusGap = s.gitCache.invalidateRoots
 	s.watches.OnGit = s.gitChanged
 	s.watches.OnFiles = s.filesChanged
 	s.watches.IncludeIgnored = s.index.IncludesGeneratedDir
@@ -65,18 +65,13 @@ func (f watchFeed) Open(req events.Request, sink events.Sink) (events.Subscripti
 	}
 	// A slow checkout must not delay the catch-up of an unrelated root.
 	// Retained contexts still need this work after the window closes.
-	var cold []string
 	for _, root := range roots {
-		if !sub.ContinuouslyCovered(root) {
-			cold = append(cold, root)
-		}
 		s.goBG(func() {
 			if sub.CatchUp(s.ctx, root, func() { s.index.Refresh(root) }) {
 				s.index.Ensure(root)
 			}
 		})
 	}
-	s.gitCache.invalidateRoots(cold)
 
 	// One sender keeps the initial git frames ahead of live events. Activation
 	// can also produce one watch frame per root, exceeding the live queue.
@@ -169,13 +164,5 @@ func (s *Server) WatchFiles(roots []string) (*watch.Sub, error) {
 // changed paths (the live output rate's transcript tail, U162); the caller
 // closes the Sub.
 func (s *Server) WatchPaths(roots []string, fn func(root string, paths []string)) (*watch.Sub, error) {
-	// An unstaged edit across a gap can leave all Git stamps unchanged.
-	var cold []string
-	for _, root := range roots {
-		if !s.watches.CoversGitStatus(root) {
-			cold = append(cold, filepath.Clean(root))
-		}
-	}
-	s.gitCache.invalidateRoots(cold)
 	return s.watches.SubscribePaths(roots, fn)
 }

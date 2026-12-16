@@ -206,6 +206,7 @@ func (h *Hub) bindLocked(path string, id rootIdentity, remove *[]string) *root {
 		h.releaseLocked(old, remove)
 	}
 	h.roots[path] = r
-	go h.activate(r, old != nil)
+	rebound := old != nil
+	h.goLocked(func() { h.activate(r, rebound) })
 	return r
 }

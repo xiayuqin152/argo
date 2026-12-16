@@ -382,6 +382,7 @@ func TestFileSubscriptionsLeaveRecentContextsIntact(t *testing.T) {
 func TestFileEventInvalidatesBeforeItIsBroadcast(t *testing.T) {
 	h, _ := setup(t)
 	root := t.TempDir()
+	git(t, root, "init", "-q", "--template=")
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
@@ -391,11 +392,18 @@ func TestFileEventInvalidatesBeforeItIsBroadcast(t *testing.T) {
 	}
 	sub := subscribeReady(t, h.SubscribeFiles, root)
 	defer sub.Close()
+	window, err := h.SubscribeContext([]string{root})
+	window = watchReady(t, window, err)
+	defer window.Close()
+	window.CatchUp(t.Context(), root, func() {})
 	write(t, filepath.Join(root, "file.go"), "package p\n")
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("OnFiles never ran")
+	}
+	if h.CoversGitStatus(root) || window.ContinuouslyCovered(root) {
+		t.Fatal("a second window could reuse status from before the edit")
 	}
 	select {
 	case ev := <-sub.C:
@@ -404,6 +412,9 @@ func TestFileEventInvalidatesBeforeItIsBroadcast(t *testing.T) {
 	}
 	unblock()
 	waitEvent(t, sub, "files", root)
+	eventually(t, "status reusable after invalidation", func() bool {
+		return h.CoversGitStatus(root) && window.ContinuouslyCovered(root)
+	})
 }
 
 // WF-06: the review view asks for working-tree changes of its repositories.

@@ -34,6 +34,10 @@ func (h *Hub) dropSubLocked(s *Sub, toRemove *[]string) {
 			h.releaseLocked(r, toRemove)
 		}
 	}
+	s.roots = nil
+	if s.released != nil {
+		close(s.released)
+	}
 }
 
 func (h *Hub) forgetRecentLocked(s *Sub, toRemove *[]string) {

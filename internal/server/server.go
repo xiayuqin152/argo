@@ -673,11 +673,12 @@ func (s *Server) Close() error {
 	s.continues.Close()
 	s.agents.close()
 	s.queue.close()
+	// Watch callbacks can be waiting on a linked worktree list.
+	s.linked.close()
 	var watchErr error
 	if s.watches != nil {
 		watchErr = s.watches.Close()
 	}
-	s.linked.close()
 	s.bg.Wait()
 	return errors.Join(watchErr, s.index.Close())
 }

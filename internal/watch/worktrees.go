@@ -39,7 +39,7 @@ func (h *Hub) ensureFSLocked() error {
 		return err
 	}
 	h.fs = w
-	go h.loop(w)
+	h.goLocked(func() { h.loop(w) })
 	return nil
 }
 
@@ -62,9 +62,7 @@ func (h *Hub) WatchWorktrees(commons []string) error {
 	}
 	for c, w := range h.wt {
 		if !want[c] {
-			if w.timer != nil {
-				w.timer.Stop()
-			}
+			h.stopTimerLocked(w.timer)
 			for dir := range w.admins {
 				h.dropWtDirLocked(dir)
 			}
@@ -302,7 +300,7 @@ func (h *Hub) worktreesChangedLocked(w *wtWatch) {
 	if w.timer != nil {
 		return
 	}
-	w.timer = time.AfterFunc(GitDebounce, func() {
+	w.timer = h.afterLocked(GitDebounce, func() {
 		h.mu.Lock()
 		w.timer = nil
 		active := !h.closed && h.wt[w.common] == w
