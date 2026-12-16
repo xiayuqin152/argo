@@ -287,6 +287,12 @@ func Scrub() {
 	}
 }
 
+// TerminalKeys lists the known launcher variables to clear when a new
+// terminal's environment is overlaid on a long-lived host's environment.
+func TerminalKeys() []string {
+	return slices.Concat(orcaKeys, herdrKeys, hostKeys)
+}
+
 // Overrides are CreateSpec.Env entries for a ptyd that may still hold the
 // launcher in its own environment (it stays up across loomd upgrades, D56).
 // exec keeps the last entry of a key, so a request can only replace an
@@ -299,14 +305,9 @@ func Scrub() {
 // session and tool entries are left to _agent's Scrub and a ptyd restart:
 // a Codex check for CODEX_CI, for one, sees an empty value as set.
 func Overrides(loginShell, browser string) []string {
-	env := make([]string, 0, len(orcaKeys)+len(herdrKeys)+len(hostKeys)+len(runtimeKeys))
-	for _, k := range orcaKeys {
-		env = append(env, k+"=")
-	}
-	for _, k := range herdrKeys {
-		env = append(env, k+"=")
-	}
-	for _, k := range hostKeys {
+	keys := TerminalKeys()
+	env := make([]string, 0, len(keys)+len(runtimeKeys))
+	for _, k := range keys {
 		switch k {
 		case "TERM_PROGRAM":
 			env = append(env, k+"="+Program)

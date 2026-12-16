@@ -36,18 +36,23 @@ func TestAttachedInputAcrossReconnect(t *testing.T) {
 		}
 	}
 	attach(func(s *Stream) {
+		check(s.Write(nil))
 		check(s.SetInputOrigin(false))
 		check(s.Ack(5))
 		check(s.Write([]byte("\x1b[0n")))
 		check(s.SetInputOrigin(false))
 	})
 	if term.userInput.Load() {
-		t.Fatal("terminal status reply canceled startup confirmation")
+		t.Fatal("empty input or terminal status reply canceled startup confirmation")
 	}
 	paste := "\x1b[200~" + strings.Repeat("中文", hcPlainInputChunkBytes/6+1) + "\n第二行\x1b[201~"
 	keys := []string{paste, "\x1b[1;5D", "\x1b\r", "\x07", "\r"}
 	attach(func(s *Stream) {
-		for _, key := range keys {
+		check(s.Write([]byte(keys[0])))
+		// An empty data frame still consumes its own input-origin.
+		check(s.SetInputOrigin(false))
+		check(s.Write(nil))
+		for _, key := range keys[1:] {
 			check(s.Write([]byte(key)))
 		}
 	})

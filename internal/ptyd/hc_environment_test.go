@@ -44,6 +44,7 @@ func TestHCSharedChildEnvironment(t *testing.T) {
 		"PWD=" + persona, "CODEX_HOME=" + persona + "/codex", "CLAUDE_CONFIG_DIR=" + persona + "/claude", "TERM=dumb", "NO_COLOR=1", "HC_TERMINAL_ID=t42",
 		"ARGO_PORT=30000", "ARGO_PORT_RANGE=30000-30009", "ARGO_ROOT_PATH=" + persona, "ARGO_WORKTREE_PATH=" + persona + "/tree"}
 	startup := []string{"ENV", "BASH_ENV", "ZDOTDIR", "LOOM_USER_ZDOTDIR", "LOOM_DEVICE_ENV", "HISTFILE", "BROWSER",
+		"TMUX", "TMUX_PANE", "STY", "ZELLIJ", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "ORCA_TERMINAL_HANDLE",
 		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"}
 	for _, key := range startup {
 		core = append(core, key+"="+filepath.Join(persona, key))

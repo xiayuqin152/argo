@@ -856,3 +856,40 @@ func TestHCFreshFastExitAndReusedAddress(t *testing.T) {
 		_ = sess.Close()
 	}
 }
+
+func TestHCFreshFinishedAttach(t *testing.T) {
+	initial := liveTestHC()
+	initial.Labels = buildHCLabels("inst", sessionStartSpec{ID: "first"})
+	finished, code := initial, 23
+	finished.State, finished.PID, finished.ExitCode = "finished", nil, &code
+	// The command painted text and homed its cursor before attach replied.
+	// The finished reply is terminal. No separate CLOSE follows it.
+	const paint = "\x18\x1b[H最后一帧\x1b[1;1H\x1b[0m\x1b[?9001l"
+	conns := make(chan net.Conn, 1)
+	peer := hcRPCScript{
+		"terminal.attach": func(json.RawMessage) any {
+			if _, err := (<-conns).Write(encodeMockHCFrame(1, herdrcore.FrameData, []byte(paint))); err != nil {
+				t.Error(err)
+			}
+			return herdrcore.AttachResult{Channel: 1, Terminal: finished}
+		},
+		"doc.get": hcReply(herdrcore.DocGetResult{}),
+	}.peer(t)
+	peer.peers = conns
+	b, _ := newHCPipeBackend(t, peer.dial(t))
+	defer b.CloseDetach()
+	sess, err := b.attachSession(t.Context(), b.fc, &initial, 80, 24, hcFresh, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	term := newTestTerminal(nil, Info{Alive: true, Cols: 80, Rows: 24}, 1024)
+	term.sess, term.readDone = sess, make(chan struct{})
+	go term.readLoop()
+	waitOutputEndReader(t, term)
+	awaitHC(t, sess.exitDone, "exit status")
+	if got, exit := string(term.replay.Bytes()), sess.Wait(); got != paint || !term.outputDone || exit != code {
+		t.Fatalf("finished attach: output=%q done=%t exit=%d", got, term.outputDone, exit)
+	}
+	sess.removeFromHerdrAppLayout()
+}

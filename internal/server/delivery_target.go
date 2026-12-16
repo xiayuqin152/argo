@@ -152,29 +152,37 @@ func (t hostedDeliveryTarget) verify() (ptyd.Screen, error) {
 			return ptyd.Screen{}, errHeld{"读不到 tmux 光标位置，没有发送"}
 		}
 	}
-	p, ok := procid.Stat(origin.PID)
+	if err := verifyTmuxForeground(origin, nums[0]); err != nil {
+		return ptyd.Screen{}, err
+	}
+	return ptyd.Screen{Lines: lines[:len(lines)-1], CursorX: nums[1], CursorY: nums[2], Cols: nums[3], Rows: nums[4]}, nil
+}
+
+func verifyTmuxForeground(origin terminalAgentIdentity, panePID int) error {
+	p, ok := procid.StatMeta(origin.PID)
 	if !ok || p.Start != origin.Start || p.UID != uint32(os.Getuid()) || p.PGID <= 0 || p.TPGID != p.PGID {
-		return ptyd.Screen{}, errHeld{"原会话已不在 tmux 前台，没有发送"}
+		return errHeld{"原会话已不在 tmux 前台，没有发送"}
 	}
 	matched := false
 	for cur, depth := p, 0; depth < 64; depth++ {
 		if cur.UID != uint32(os.Getuid()) {
 			break
 		}
-		if cur.PID == nums[0] {
-			matched = true
+		if cur.PID == panePID {
+			// A nested PTY inherits TMUX_PANE and has its own foreground job.
+			matched = p.TTY != 0 && cur.TTY == p.TTY && cur.TPGID == p.PGID
 			break
 		}
-		parent, ok := procid.Stat(cur.PPID)
+		parent, ok := procid.StatMeta(cur.PPID)
 		if !ok || parent.PID == cur.PID {
 			break
 		}
 		cur = parent
 	}
 	if !matched || procid.Start(origin.PID) != origin.Start {
-		return ptyd.Screen{}, errHeld{"tmux 窗格已不属于原会话，没有发送"}
+		return errHeld{"tmux 窗格已不属于原会话，没有发送"}
 	}
-	return ptyd.Screen{Lines: lines[:len(lines)-1], CursorX: nums[1], CursorY: nums[2], Cols: nums[3], Rows: nums[4]}, nil
+	return nil
 }
 
 // Re-resolve immediately before every paste command and Enter. A fresh row
