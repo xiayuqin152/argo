@@ -517,7 +517,7 @@ button.chat-queue-state:hover { background: color-mix(in srgb, var(--nav-unread)
 .chat-message-file {
   display: inline-flex; align-items: center; gap: 6px; max-width: min(100%, 32ch);
   min-height: 32px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 10px;
-  color: var(--foreground); background: var(--card); cursor: pointer; font-size: .9em;
+  color: var(--foreground); background: var(--card); cursor: pointer; font-size: calc(var(--fs-reading) * .9);
 }
 .chat-message-file span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .chat-message-file svg { flex: none; width: 15px; height: 15px; color: var(--muted-foreground); }
@@ -1084,7 +1084,8 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   border-radius: 13px;
   color: var(--foreground);
   background: color-mix(in srgb, var(--foreground) 2.5%, var(--card));
-  font-size: max(var(--fs-md), calc(var(--fs-reading) - 3px));
+  --delegate-meta: max(var(--fs-sm), calc(var(--fs-reading) * .78));
+  font-size: max(var(--fs-md), calc(var(--fs-reading) * .86));
   font-variant-numeric: tabular-nums;
 }
 .delegate-group > summary, .delegate-jump {
@@ -1112,14 +1113,14 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   border-radius: 6px;
   background: color-mix(in srgb, var(--foreground) 6%, transparent);
   color: color-mix(in srgb, var(--foreground) 75%, transparent);
-  font-size: .84em;
+  font-size: max(var(--fs-sm), calc(var(--fs-reading) * .74));
   white-space: nowrap;
 }
 .delegate-fraction:empty { padding: 0; }
 .delegate-count, .delegate-elapsed, .delegate-jump time {
   margin-inline-start: auto;
   color: var(--muted-foreground);
-  font-size: .91em;
+  font-size: var(--delegate-meta);
   white-space: nowrap;
 }
 .delegate-count { white-space: normal; text-align: end; }
@@ -1136,7 +1137,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 }
 .delegate-current, .delegate-preview {
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-  color: var(--muted-foreground); font-size: .92em;
+  color: var(--muted-foreground); font-size: var(--delegate-meta);
 }
 .delegate-current { grid-column: 2 / -2; min-width: 0; }
 .delegate-current:empty, .delegate-preview:empty, .delegate-group[open] .delegate-current { display: none; }
@@ -1155,8 +1156,8 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   }
   & .delegate-copy { min-width: 0; display: grid; gap: 1px; }
   & .delegate-title { overflow-wrap: anywhere; }
-  & .delegate-model { max-width: 28%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .85em; padding: 0 5px; border-radius: 5px; background: var(--delegate-line); }
-  & .delegate-state { margin-inline-start: auto; white-space: nowrap; font-size: .91em; }
+  & .delegate-model { max-width: 28%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: max(var(--fs-sm), calc(var(--fs-reading) * .74)); padding: 0 5px; border-radius: 5px; background: var(--delegate-line); }
+  & .delegate-state { margin-inline-start: auto; white-space: nowrap; font-size: var(--delegate-meta); }
 }
 .delegate-model:empty, .delegate-group:not(.delegate-mixed) .delegate-model, .delegate-row[open] .delegate-preview { display: none; }
 .delegate-line { padding-inline-end: 20px; }
@@ -1164,7 +1165,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 .delegate-line[data-tone="active"]::before, .delegate-row[data-tone="active"] > summary::before { background: var(--delegation-ink); }
 :is(.delegate-line, .delegate-row)[data-tone="error"] .delegate-state { color: var(--status-bad); }
 :is(.delegate-line, .delegate-row)[data-tone="blocked"] .delegate-state { color: var(--foreground); }
-.delegate-group > .delegate-more { margin: 4px 16px 12px 38px; font-size: .92em; cursor: pointer; }
+.delegate-group > .delegate-more { margin: 4px 16px 12px 38px; font-size: var(--delegate-meta); cursor: pointer; }
 @container (max-width: 530px) {
   .delegate-group .delegate-model, .delegate-group .delegate-elapsed { display: none; }
   .delegate-group > summary { grid-template-columns: 15px auto auto minmax(0, 1fr) 13px; gap: 4px 7px; padding-inline: 10px; }

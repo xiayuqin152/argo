@@ -159,7 +159,7 @@ export class ChatDelegations {
       group.limit += 12;
       this.showExtra(group);
       if (group.more.hidden) group.querySelector('summary').focus({ preventScroll: true });
-    } });
+    } }, '显示更多任务');
     group.more.hidden = true;
     group.append(group.more);
     group.addEventListener('toggle', () => {

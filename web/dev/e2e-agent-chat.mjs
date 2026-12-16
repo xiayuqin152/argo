@@ -253,7 +253,7 @@ async function exerciseTaskProgress(page, pane, id) {
   await until(() => group.locator('.delegate-line').count().then(n => n === 12), 'one screen of task summaries on keyboard expand');
   await group.locator(':scope > button.delegate-more').click();
   await page.evaluate(() => window.testTaskProgress.finish());
-  await until(() => group.locator('.delegate-count').textContent().then(s => s.includes('1/13 完成')), 'task completion updates the open disclosure');
+  await until(() => group.locator('.delegate-fraction').textContent().then(s => s.includes('1/13 完成')), 'task completion updates the open disclosure');
   ok(await group.evaluate(el => el.open && el.querySelectorAll('.delegate-line').length === 13 &&
     el.innerText.includes('1 受阻') && el.innerText.includes('已完成第 3 次重连') && !/子任务内部提问|隔壁会话/.test(el.innerText)), 'task updates keep the open state and exclude sibling jobs and worker questions');
   await summary.press('Space');

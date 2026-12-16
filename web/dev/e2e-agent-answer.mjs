@@ -641,14 +641,6 @@ async function runEngine(pw, engine) {
     // 9. FT80-01: commit ids loomd confirms are links in the answer and the
     // terminal; the menu reviews (refs <sha>^ → <sha>), copies, opens Codebase.
     await ev(`(() => { window.__opened = []; window.open = (u) => { __opened.push(u); return null; }; return true; })()`);
-    // The off-line fixture has no editor distribution. Review now waits for
-    // a ready frame before emitting review-open. Exercise the real tab routing.
-    await ev(`import('/js/vscode.js').then(m => m.setEditorHealth({ vscode: true }))`);
-    await page.route('**/api/vscode/url?*', route => route.fulfill({ json: {
-      url: '/vscode/?fixture=review', scope: '/fixture/review.code-workspace', folders: [claudeCwd], ready: true,
-    } }));
-    await page.route(/\/vscode\/.*\?fixture=review$/, route => route.fulfill({ contentType: 'text/html', body: '<title>Review fixture</title>' }));
-    await ev(`(async () => { (await import('/js/caps.js')).setCaps(${JSON.stringify([...new Set([...caps, 'editor'])])}); window.__review = []; __loom.bus.on('review-open', (x) => __review.push(x)); return true; })()`);
     await clickEl(`__loom.term.paneOf(${JSON.stringify(claude.id)}).moreBtn`);
     await page.getByRole('menuitem', { name: '查看本轮回答' }).click();
     await until(() => ev(`!!document.querySelector('.answer-dialog .answer-commit')`), '回答里的提交链接');
@@ -668,13 +660,20 @@ async function runEngine(pw, engine) {
         await until(() => ev(`!!document.querySelector('.answer-dialog .answer-commit')`), '回答里的提交链接');
       }
       await page.locator('.answer-dialog .answer-commit').nth(i).click();
+      const opened = page.waitForResponse(res => new URL(res.url()).pathname === '/api/review/files');
       await page.getByRole('menuitem', { name: '审阅这个提交' }).click();
-      const r = await until(() => ev(`window.__review.pop()`), '审阅请求');
+      const response = await opened;
+      const params = new URL(response.url()).searchParams;
       const head = i ? ROOT : SHA;
-      ok(r.repo === claudeCwd && r.label === `引用对比 · ${path.basename(claudeCwd)} · ${base} ↔ ${head}` && !(await ev(`!!document.querySelector('.answer-dialog')`)),
-        `「审阅这个提交」关闭回答层，refs 审阅 ${i ? '空树（根提交）' : '父提交'} → 提交：${r.label}`);
+      ok(response.ok() && params.get('repo') === claudeCwd && params.get('kind') === 'refs' && params.get('mode') === 'direct'
+        && params.get('base') === base && params.get('head') === head && !await ev(`!!document.querySelector('.answer-dialog')`),
+        `「审阅这个提交」关闭回答层并对比${i ? '空树（根提交）' : '父提交'} → 当前提交`);
+      const view = page.locator('.change-dialog');
+      await view.locator('.change-file').first().waitFor({ state: 'visible' });
+      ok((await view.innerText()).includes(i ? 'rate.go' : 'NOTES.md'), '直接显示这个提交的文件');
+      await view.locator('.dlg-close').click();
+      await view.waitFor({ state: 'detached' });
     }
-    await ev(`(async () => { (await import('/js/caps.js')).setCaps(${JSON.stringify(caps)}); return true; })()`);
     // The terminal: one batch check for the row, only the real one underlined.
     await ev(`__loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
     await ev(`new Promise((r) => __loom.term.paneOf(${JSON.stringify(claude.id)}).term.write('\\r\\n回滚 ${SHA.slice(0, 7)}，${FAKE_SHA} 不存在\\r\\n', r))`);
