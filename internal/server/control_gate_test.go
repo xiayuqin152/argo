@@ -634,7 +634,7 @@ func TestControlGateReviewWorkspaceIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rev.Open = func(_ context.Context, _ review.Event) error { return nil }
+	rev.Open = func(_ context.Context, _ control.Request, _ review.Event) error { return nil }
 
 	note1, err := rev.Notes.Create(repo1, review.NewNote{
 		Path: "a.txt", Side: review.SideNew, StartLine: 1, EndLine: 1,
