@@ -118,6 +118,10 @@ class FilePane {
     if (this.edit) {
       this.ctl = new AbortController();
       this.render();
+    } else if (group.preview === leaf.path) {
+      // Fast navigation can replace a preview several times in one frame.
+      // Start only the read that can reach the screen.
+      requestAnimationFrame(() => { if (!this.disposed && !this.ctl) this.load(); });
     } else this.load();
   }
   label() { return basename(this.file.path) + (this.edit?.dirty ? ' *' : ''); }
@@ -330,7 +334,7 @@ class FilePane {
     this.probe(ctl).then((s) => { if (!this.disposed && ctl === this.ctl && s) this.stamp = s; }, () => {});
   }
   checkChanged() {
-    if (this.file.skill || this.disposed || this.probing || document.hidden) return;
+    if (!this.ctl || this.file.skill || this.disposed || this.probing || document.hidden) return;
     if (!this.el.isConnected || this.el.offsetParent === null) return;
     const ctl = this.ctl;
     if (this.edit) {

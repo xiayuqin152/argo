@@ -19,8 +19,14 @@
 .files-row:focus-visible, .files-hit:focus-visible { outline: 1px solid var(--ring); outline-offset: -1px; }
 .files-message { padding: 6px 12px; color: var(--muted-foreground); font-size: var(--fs-md); }
 .files-hit { display: flex; flex-direction: column; width: 100%; gap: 3px; padding: 7px 10px; border: 0; background: transparent; color: var(--foreground); font: var(--fs-md) var(--app-font-family); text-align: left; cursor: pointer; }
-.files-hit-name { display: flex; align-items: center; gap: 5px; }
+.files-hit-name { display: flex; width: 100%; align-items: center; gap: 5px; }
+.files-hit-name bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-hit-name .hint { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .files-hit-path, .files-snippet { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-size: var(--fs-sm); }
+.files-snippet { display: flex; font-family: var(--font-mono); white-space: pre; }
+.files-before { display: flex; justify-content: flex-end; max-width: 30%; overflow: hidden; }
+.files-after, .files-snippet mark { overflow: hidden; text-overflow: ellipsis; }
+.files-snippet mark { flex: none; max-width: 75%; color: var(--foreground); background: color-mix(in srgb, var(--foreground) 14%, transparent); border-radius: 3px; font-weight: 650; }
 .reader-entry { display: flex; flex: none; align-self: center; align-items: center; gap: 1px; padding: 2px; border-radius: 8px; color: var(--muted-foreground); }
 .reader-entry:has([aria-pressed=true]) { background: color-mix(in srgb, var(--foreground) 9%, transparent); color: var(--foreground); }
 .reader-entry button, .file-doc button { display: inline-flex; align-items: center; gap: 5px; border: 0; background: none; font: var(--fs-md) var(--app-font-family); color: inherit; cursor: pointer; border-radius: 5px; }

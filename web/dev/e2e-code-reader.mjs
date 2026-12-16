@@ -59,6 +59,7 @@ try {
   for (let i = 0; i < 16; i++) put('examples/view' + i + '.go', 'package examples\n\nconst Item = ' + i + '\n');
   put('label.go', definition);
   put('中文 + 空格.ts', '\ufeffexport const name = "项目";\r\nconst icon = "✨";\r\n');
+  put('offset.ts', '// 🦄 ' + 'ab'.repeat(90) + 'MarkerLabel → 完成\n');
   put('large.go', 'package sample\n' + '// comment '.repeat(100) + '\n' + '// 字符串\n'.repeat(89000));
   put('page.html', '<!doctype html><h1>Argo</h1>');
   git('add', '.');
@@ -99,10 +100,13 @@ try {
   const noExtraTabs = `[...document.querySelectorAll('.tabs .tab')].map(tab => tab.dataset.tab).join('|') === ${JSON.stringify(originalTabs)}`;
   await ev(`${row('examples')}.click()`);
   await until(`!!${row('view15.go')}`, 'browse the example folder');
+  const reads = () => seen.filter(path => path.endsWith('/api/files/text')).length;
+  const beforePreview = reads();
   await ev(`(() => {
     for (let i = 0; i < 16; i++) document.querySelector('.files-row[data-path$="/view' + i + '.go"]').click();
   })()`);
   await until(file('view15.go', 1), 'the last rapid preview wins');
+  ok(reads() - beforePreview === 1, 'one frame of previews makes one text request');
   ok(await ev(`${groupCount} && ${noExtraTabs} && ${group}.files.size === 1 && document.querySelectorAll('.file-view-pane').length === 1`), 'sixteen files leave one preview and the original session strip');
   await ev(`${code}.back.click()`);
   await until(file('view14.go', 1), 'back through ordinary file previews');
@@ -138,6 +142,14 @@ try {
   await esc();
   await letter('F', 10);
   await until(`document.activeElement.matches('.files-search') && document.querySelectorAll('.files-mode button')[1].getAttribute('aria-pressed') === 'true'`, 'workspace content search');
+  await ev(`(() => { const q = document.activeElement; q.value = 'markerlabel'; q.dispatchEvent(new Event('input', {bubbles:true})); })()`);
+  const hit = `document.querySelector('.files-hit[data-path$="/offset.ts"]')`;
+  await until(`${hit}?.querySelector('mark')?.innerText === 'MarkerLabel'`, 'case-preserving highlight for the exact content hit');
+  ok(await ev(`${hit}.querySelector('.hint').textContent === '1:187' && ${hit}.querySelector('mark').getBoundingClientRect().right <= ${hit}.getBoundingClientRect().right`),
+    'the matched text remains in view on a long line with emoji');
+  await shot('05-search');
+  await ev(`${hit}.click()`);
+  await until(`${file('offset.ts', 1)} && ${code}.location().column === 187`, 'search opens at the matching UTF-16 column');
   await ev(`${code}.focus()`);
   await letter('f');
   await until(`document.activeElement.matches('.cm-search input')`, 'in-file find');
@@ -149,6 +161,8 @@ try {
   ok(fs.readFileSync(path.join(cwd,'中文 + 空格.ts'),'utf8') === '\ufeff// 文字\r\nexport const name = "项目";\r\nconst icon = "✨";\r\n', 'BOM and CRLF survive an edit');
   await open('label.go', 3);
   ok(await ev(`${group}.files.size === 2 && document.querySelectorAll('.file-documents .file-doc').length === 2`), 'an edited document stays open after saving');
+  await letter('E', 10);
+  await until(`!!${row('label.go')} && document.activeElement === ${row('label.go')}`, 'explorer shortcut returns from search results to the active file');
   await ev(`${row('label.go')}.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }))`);
   await open('main.go', 4);
   ok(await ev(`${group}.files.size === 3 && ${noExtraTabs} && document.querySelectorAll('.file-doc.preview').length === 1`), 'double-click holds the file inside the reader only');

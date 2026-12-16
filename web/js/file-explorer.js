@@ -95,6 +95,7 @@ export function initFileExplorer(node) {
     if (!targetRoot) { hint.textContent = '请先切换到这个文件夹所在的仓库'; return; }
     search.value = ''; chooseRoot(targetRoot);
     selected = path;
+    const focus = file.focus && document.activeElement;
     const epoch = directoryEpoch;
     await readDirectory(root, scope, false, false);
     const parts = path.slice(root.length).split('/').filter(Boolean);
@@ -107,7 +108,11 @@ export function initFileExplorer(node) {
       expanded.add(current);
       await readDirectory(current, scope, false, false);
     }
-    if (epoch === directoryEpoch) { paintTree(); list.querySelector(`[data-path="${CSS.escape(path)}"]`)?.scrollIntoView({ block: 'nearest' }); }
+    if (epoch !== directoryEpoch || search.value.trim() || selected !== path) return;
+    paintTree();
+    const row = list.querySelector(`[data-path="${CSS.escape(path)}"]`);
+    row?.scrollIntoView({ block: 'nearest' });
+    if (focus && document.activeElement === focus) (row || search).focus({ preventScroll: true });
   });
 }
 
@@ -128,7 +133,13 @@ function reset(preserveRoot = false) {
 function chooseMode(next) { mode = next; nameBtn.setAttribute('aria-pressed', String(mode === 'name')); contentBtn.setAttribute('aria-pressed', String(mode === 'content')); search.placeholder = mode === 'name' ? '查找文件…' : '搜索文件内容…'; refreshFiles(); }
 export function focusTree() {
   setRightPanel('files');
-  (list?.querySelector('[aria-selected=true], [role=treeitem], .files-hit') || search)?.focus();
+  const active = list?.querySelector('.files-row[aria-selected="true"]');
+  if (!active && selected && containingRoot(contextRoots(app.ws, app.ui.ctx), selected)) {
+    bus.emit('files-reveal', { path: selected, focus: true });
+    return;
+  }
+  if (search.value.trim()) { search.value = ''; refreshFiles(); }
+  (active || list.querySelector('[role=treeitem]') || search).focus();
 }
 export function focusFileSearch(next = 'name') {
   setRightPanel('files');
@@ -258,6 +269,17 @@ function paintTree() {
     list.querySelector(`.files-retry[data-retry="${CSS.escape(focusRetry)}"]`)?.focus({ preventScroll: true });
   }
 }
+function snippet({ text, matchFrom = 0, column }, query) {
+  if (!text) return null;
+  // The server's offset is relative to its bounded snippet, in UTF-16.
+  if (!column) return h('span.files-snippet', text.trim());
+  const end = matchFrom + query.length;
+  return h('span.files-snippet', { title: text.trim() },
+    h('span.files-before', text.slice(0, matchFrom).trimStart()),
+    h('mark', text.slice(matchFrom, end)),
+    h('span.files-after', text.slice(end).trimEnd()));
+}
+
 async function refreshFiles(reload = false) {
   refreshNeeded = true;
   if (rightPanel() !== 'files') return;
@@ -281,11 +303,13 @@ async function refreshFiles(reload = false) {
     hint.textContent = `${v.items.length} 处结果${v.truncated ? ' · 结果未全部显示，请缩小范围' : ''}${mode === 'content' ? ' · 文本文件 ≤2 MiB' : ''}`;
     list.replaceChildren(...v.items.map((entry) => {
       const target = file(entry);
+      const dir = entry.path.slice(root.length, -entry.name.length).replace(/^\/|\/$/g, '');
+      const at = entry.line && (entry.column ? `${entry.line}:${entry.column}` : entry.line);
       return h('button.files-hit', { type: 'button', role: 'listitem', title: entry.path, dataset: { path: entry.path },
         onclick: e => { if (seq === generation && scopeAt === scope) openFileView(target, { pin: e.detail >= 2 }); },
         oncontextmenu: (e) => { e.preventDefault(); if (seq === generation && scopeAt === scope) openPathMenu(target, e, 'code'); } },
-      h('span.files-hit-name', icon('file'), entry.name, entry.line ? h('span.hint', ':' + entry.line) : null),
-      h('span.files-hit-path', entry.path.slice(root.length + 1)), entry.text ? h('span.files-snippet', entry.text) : null);
+        h('span.files-hit-name', icon('file'), h('bdi', entry.name), at ? h('span.hint', at) : null),
+        dir ? h('span.files-hit-path', dir) : null, snippet(entry, query));
     }));
     if (!v.items.length) list.append(h('div.files-message', '没有匹配的文件'));
   } catch (e) { if (e.name !== 'AbortError' && seq === generation && scopeAt === scope) { hint.textContent = '搜索失败：' + fileApiErrorMessage(e, activeHostID()); list.replaceChildren(); } }
