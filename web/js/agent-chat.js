@@ -2443,7 +2443,7 @@ export class AgentChat {
             } catch (error) { toast(error.message, 'err'); }
           },
         }, icon('file'), h('span.chat-changes-label'), h('span.change-counts'), icon('chevron'));
-        return button;
+        return h('div.chat-turn-footer', button);
       }
       if (it.kind === 'delegations') return this.delegations.makeGroup();
       if (it.kind === 'process') return this.makeProcessNode();
@@ -2457,6 +2457,7 @@ export class AgentChat {
       return this.itemNode(it, previous);
     }, (node, it) => {
       if (it.kind === 'turn-changes') {
+        node = node.querySelector('.chat-changes');
         const { counts, files, partial } = it.changes;
         const previous = node._changes;
         node._changes = it.changes;

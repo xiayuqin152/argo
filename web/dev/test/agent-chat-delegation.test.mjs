@@ -1,12 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { delegationThreads, projectDelegations, sessionDelegates, scopedTaskRows, taskRoundRows, delegationProgress, isOngoing, delegateBatches } from '../../js/agent-chat-delegation-model.js';
-import { toolPresentation } from '../../js/agent-chat-tools-model.js';
+import { projectChat, toolPresentation } from '../../js/agent-chat-tools-model.js';
 
 const run = 'lead';
 const dispatch = (name, args, fields = {}) => toolPresentation({ type: 'tool', name, text: JSON.stringify(args), ...fields });
 const spawn = (id, task_name = 'check') => dispatch('collaboration.spawn_agent', { message: 'inspect', task_name },
   id ? { output: JSON.stringify({ agent_id: id }) } : {});
+test('native dispatches and scripted tasks stay below the final answer across a compaction', () => {
+  const at = '2026-12-17T01:00:00Z';
+  const first = { id: 'dispatch', type: 'tool', name: 'spawn_agent', call: 'agent', text: '{"message":"check"}' };
+  const start = [{ id: 'user', type: 'message', role: 'user', text: 'verify', at }, first];
+  const before = projectChat(start);
+  const after = projectChat([...start,
+    { id: 'compact', type: 'event', name: 'compact', text: 'compact' },
+    { id: 'mid', type: 'message', role: 'assistant', phase: 'commentary', text: 'checking' },
+    { id: 'follow', type: 'tool', name: 'followup_task', call: 'again', text: '{"target":"a","message":"verify"}' },
+    { id: 'compact2', type: 'event', name: 'compact', text: 'compact' },
+    { id: 'final', type: 'message', role: 'assistant', text: 'done' },
+    { id: 'next', type: 'message', role: 'user', at: '2026-12-17T02:00:00Z', text: 'next' },
+    { id: 'later', type: 'message', role: 'assistant', text: 'second' },
+  ], before);
+  const replies = after.groups.filter(g => g.kind === 'assistant');
+  const final = replies.find(g => g.children.some(c => c.id === 'final'));
+  const rows = [{ id: 'script', created: at, tone: 'active' }];
+  assert.deepEqual([...delegateBatches(rows, new Set(), after.groups)], [[final.id, rows]]);
+  assert.deepEqual(replies.map(g => g.children.filter(c => c.delegate).map(c => c.id)), [[], ['dispatch', 'follow'], []]);
+  assert.equal(before.groups.at(-1).children[0].id, 'dispatch');
+  assert.equal(after.tools.get(first).view, before.tools.get(first).view);
+});
+
 const exec = 't1201-123456-1122abcd';
 const receipt = `${exec}\n已在后台启动「检查」 · argo task wait ${exec}`;
 const command = cmd => dispatch('exec_command', { cmd }, { output: receipt });

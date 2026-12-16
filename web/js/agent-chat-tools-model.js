@@ -614,7 +614,16 @@ export function projectChat(rows, previous, edges) {
   for (const group of previous?.groups || []) for (const child of group.children || []) {
     if (child.kind === 'reads') reads.set(child.children[0], child);
   }
-  const groups = []; let group;
+  const groups = []; let group, lastReply, dispatches;
+  // A compact or command event splits assistant blocks, not the user's
+  // request. Attach all dispatches to the last answer before the next prompt.
+  function finishReply() {
+    if (dispatches) {
+      if (lastReply) lastReply.children.push(...dispatches);
+      else groups.push({ id: `turn:${dispatches[0].id}`, kind: 'assistant', children: dispatches });
+    }
+    lastReply = dispatches = null;
+  }
   for (let i = 0; i < rows.length; i++) {
     const it = rows[i];
     if (it.type === 'result' || commandPairs.completed.has(it)) continue;
@@ -743,6 +752,7 @@ export function projectChat(rows, previous, edges) {
       continue;
     }
     if (it.type === 'message' && it.role === 'user') {
+      finishReply();
       const run = [it];
       const numericOffset = typeof it.offset === 'number' && Number.isFinite(it.offset);
       if (numericOffset) {
@@ -805,7 +815,6 @@ export function projectChat(rows, previous, edges) {
       group = null;
       continue;
     }
-    if (!group) { group = { id: `turn:${it.id}`, kind: 'assistant', children: [] }; groups.push(group); }
     let item = it;
     if (it.type === 'tool') {
       const result = results.get(it.call), execution = commandPairs.paired.get(it), cached = previous?.tools?.get(it);
@@ -823,12 +832,22 @@ export function projectChat(rows, previous, edges) {
       item = cached && cached.result === result && cached.execution === execution ? cached.view : toolPresentation(source, result);
       tools.set(it, { result, execution, view: item });
     }
+    if (item.delegate) {
+      (dispatches ??= []).push(item);
+      continue;
+    }
+    if (!group) {
+      const first = !lastReply && dispatches ? dispatches[0] : it;
+      lastReply = group = { id: `turn:${first.id}`, kind: 'assistant', children: [] };
+      groups.push(group);
+    }
     const last = group.children.at(-1);
     if (item.readonly && (last?.readonly || last?.kind === 'reads')) {
       if (last.kind === 'reads') last.children.push(item);
       else group.children.splice(-1, 1, { id: `reads:${last.id}`, kind: 'reads', children: [last, item] });
     } else group.children.push(item);
   }
+  finishReply();
   for (const group of groups) for (const [index, child] of (group.children || []).entries()) {
     if (child.kind !== 'reads') continue;
     const before = reads.get(child.children[0]);

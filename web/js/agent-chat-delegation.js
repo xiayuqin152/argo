@@ -265,7 +265,12 @@ export class ChatDelegations {
           this.standalone.set(id, group);
         }
         if (turn) {
-          if (group.parentNode !== turn) turn._turnBody.after(group);
+          // Scripted work has no native call row. Give it the same position
+          // as one, after the answer and before its change summary.
+          const footer = turn._turnBody.querySelector('.chat-turn-footer');
+          if (footer) {
+            if (group.parentNode !== footer) footer.prepend(group);
+          } else if (group.parentNode !== turn) turn._turnBody.after(group);
         } else if (!group.isConnected) chat.list.after(group);
         groups.add(group);
       }
