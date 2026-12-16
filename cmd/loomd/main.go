@@ -510,8 +510,9 @@ func agentCommand(args []string) error {
 	// the session info's environment line (FT64-04). Recorded before prepending
 	// the ephemeral fg-bin shim directory so no spurious PATH diff is reported.
 	_ = store.WriteCache(run, loginenv.AgentFile, loginenv.AgentRecord{Launch: m.LaunchID, Digest: loginenv.DigestOf(cmd.Env)})
-	var runDir string
-	cmd.Env, runDir, err = prepareForegroundShim(run, m.Profile.Engine, argv[0], cmd.Env)
+	var fg foregroundShim
+	defer fg.close()
+	cmd.Env, err = fg.prepare(run, m.Profile.Engine, cmd.Env)
 	if err != nil {
 		return err
 	}
@@ -534,18 +535,14 @@ func agentCommand(args []string) error {
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGCONT)
 			}
 		}
-		execPath := cmd.Path
-		if execPath == "" {
-			execPath = argv[0]
-		}
-		maybePreclaimDirectNativeCLI(runDir, m.Profile.Engine, execPath, cmd.Process.Pid)
+		preclaimDirectNativeCLI(fg.dir.Name(), cmd.Path, cmd.Process.Pid)
 		return nil
 	}
 	signalAgentGroups := func(sig syscall.Signal) {
 		if cmd.Process != nil && cmd.Process.Pid > 0 {
 			_ = syscall.Kill(-cmd.Process.Pid, sig)
 		}
-		if fgPGID := readClaimedFGPGID(runDir); fgPGID > 0 && fgPGID != syscall.Getpgrp() && (cmd.Process == nil || fgPGID != cmd.Process.Pid) {
+		if fgPGID := foregroundClaimPID(fg.dir); fgPGID > 0 && fgPGID != syscall.Getpgrp() && (cmd.Process == nil || fgPGID != cmd.Process.Pid) {
 			_ = syscall.Kill(-fgPGID, sig)
 		}
 	}
@@ -633,6 +630,13 @@ func agentCommand(args []string) error {
 	rt.EndReason = wrapperEndReason(hungUp, ttyGone || os.Getppid() != parent, killedBy, rt.EndMemory)
 	if err := store.Write(run, "runtime.json", rt); err != nil {
 		return err
+	}
+	// A CLI can exit zero in response to a hangup. Keep that launch's
+	// evidence too. Neither os.Exit nor the shell exec runs defers.
+	if code == 0 && rt.EndReason == model.EndExit {
+		if err := fg.cleanup(); err != nil {
+			fmt.Fprintf(os.Stderr, "\nargo: 清理前台临时文件失败：%v\n", err)
+		}
 	}
 	if hungUp && syscall.Getpgrp() == os.Getpid() {
 		signalAgentGroups(syscall.SIGKILL)
