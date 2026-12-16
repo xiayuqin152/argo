@@ -33,13 +33,20 @@ func (q *runQueue) claimPTY(run string, it queueItem) (queued bool, err error) {
 	if !queued {
 		q.doc.Items = append(q.doc.Items, claim)
 	}
-	if err := q.save(run); err != nil {
+	if err := q.saveBeforeInput(run); err != nil {
 		q.doc.Items = before
-		err = fmt.Errorf("保存消息投递前状态失败，没有写入：%w", err)
-		q.doc.Notice = err.Error()
 		return queued, err
 	}
 	return queued, nil
+}
+
+func (q *runQueue) saveBeforeInput(run string) error {
+	if err := q.save(run); err != nil {
+		err = fmt.Errorf("保存消息投递前状态失败，没有写入新的终端输入：%w", err)
+		q.doc.Notice = err.Error()
+		return err
+	}
+	return nil
 }
 
 // refusePTY is used only when the attempted input definitely wrote no bytes.
@@ -118,7 +125,7 @@ func (q *runQueue) syncPastedOwner(t *target) (bool, error) {
 	// a manual send stops before Enter or a poll finds no prompt yet.
 	if mark != before {
 		*it.Pasted = mark
-		if err := q.save(t.run); err != nil {
+		if err := q.saveBeforeInput(t.run); err != nil {
 			*it.Pasted = before
 			return false, err
 		}
