@@ -286,13 +286,14 @@ test('Team timeline CSS meets WCAG AA contrast in dark & light themes, footer us
     }
   }
 
-  // Less frequent workspace actions live together in the More menu.
+  // The sidebar manages directories. File browsing belongs to the pane tools.
   const sidebarJs = readWeb('js/sidebar.js');
-  assert.match(sidebarJs, /label: '浏览工作区文件', icon: 'listTree'/);
+  assert.match(sidebarJs, /label: '新建工作区…', icon: 'plus'/);
   assert.match(sidebarJs, /label: '选择工作目录', icon: 'folderOpen'/);
 
   // Pane-head orders moreBtn after .acts (before closeBtn) and hides terminal-only .dq-toggle in chat mode.
   const terminalsJs = readWeb('js/terminals.js');
+  assert.match(terminalsJs, /label: '工作区文件', icon: 'listTree'/);
   assert.match(terminalsJs, /this\._actsEl\s*=\s*h\('div\.acts'/);
   assert.match(terminalsJs, /(?:h\('div\.acts',[^\n]+\)|this\._actsEl),\s*this\.moreBtn,\s*this\.closeBtn\)/);
   const chatCss = readWeb('css/agent-chat.css');

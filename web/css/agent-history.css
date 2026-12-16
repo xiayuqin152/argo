@@ -2,23 +2,18 @@
    panel. Everything uses the appearance tokens; the panel is a sibling of the
    file explorer inside #files, so one width and one collapse rule serve both. */
 #files { container-type: inline-size; container-name: files; }
-.right-panel-tabs { display: flex; align-items: center; gap: 2px; flex: none; min-height: 32px; padding: 2px 6px; border-bottom: 1px solid var(--border); background: var(--surface-canvas); }
-.right-panel-tab { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted-foreground); cursor: pointer; }
+.right-panel-head { display: flex; align-items: center; gap: 2px; flex: none; min-height: 36px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.right-panel-tabs { display: flex; gap: 2px; flex: 1; min-width: 0; }
+.right-panel-tab { min-width: 0; height: 26px; padding: 0 9px; border: 0; border-radius: 7px; background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--fs-md); white-space: nowrap; cursor: pointer; }
 .right-panel-tab:hover { background: var(--accent); color: var(--foreground); }
-.right-panel-tab[aria-selected="true"] { background: var(--secondary); color: var(--foreground); }
-.right-panel-tab svg { width: 15px; height: 15px; }
+.right-panel-tab[aria-selected="true"] { background: var(--secondary); color: var(--foreground); font-weight: 600; }
 .right-panel-tab:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
 #files > .files-pane-body, #files > .agent-history-pane-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #files > [hidden] { display: none; }
 
 .ahp { flex: 1; min-height: 0; display: flex; flex-direction: column; color: var(--foreground); font-size: var(--fs-md); }
-.ahp-head { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 4px 6px; flex: none; padding: 6px 8px 5px; border-bottom: 1px solid var(--border); }
-.ahp-head-copy { flex: 1 1 128px; min-width: 0; }
-.ahp-title { margin: 0; font-size: var(--fs-lg); font-weight: 600; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ahp-sub { display: flex; align-items: center; gap: 2px; min-width: 0; color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 1.5; }
-.ahp-sub > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ahp-sub-dot { flex: none; }
-.ahp-manage { flex: none; padding: 0; border: 0; background: none; color: var(--link); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
+.ahp-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 6px; flex: none; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.ahp-manage { padding: 0; border: 0; background: none; color: var(--link); font: inherit; font-size: var(--fs-sm); cursor: pointer; white-space: nowrap; }
 .ahp-manage:hover { text-decoration-thickness: 2px; }
 .ahp-manage:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; border-radius: var(--radius-xs); }
 .ahp-head-acts { display: flex; align-items: center; gap: 2px; flex: none; }
@@ -103,8 +98,8 @@
 /* The panel can be dragged down to 220 px; the header's second line and the
    host picker are the first things to give way, never the search or the rows. */
 @container files (max-width: 252px) {
-  .ahp-head-copy { flex-basis: 100%; }
-  .ahp-head-acts { width: 100%; justify-content: flex-end; }
+  .right-panel-tab { padding-inline: 6px; }
+  .ahp-head-acts { margin-inline-start: auto; }
   .ahp-host { max-width: 92px; }
   .ahp-row-cli-name { max-width: 64px; }
 }

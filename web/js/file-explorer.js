@@ -5,7 +5,6 @@ import { apiFor } from './api.js';
 import { contextRoots } from './contexts.js';
 import { openFileView } from './file-view.js';
 import { openPathMenu } from './path-menu.js';
-import { hasCap, CAP } from './caps.js';
 import { fileApiErrorMessage } from './file-api-error.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 
@@ -50,11 +49,6 @@ export function initFileExplorer(node) {
     if ((e.key === 'ArrowRight' && row.getAttribute('aria-expanded') === 'false') || (e.key === 'ArrowLeft' && row.getAttribute('aria-expanded') === 'true')) { e.preventDefault(); row.click(); }
   });
   el.append(
-    h('div.files-toolbar', h('span.files-title', icon('files'), '文件'),
-      h('span.fill'),
-      h('button.icon-btn', { type: 'button', title: '搜索历史会话', 'aria-label': '搜索历史会话', onclick: () => bus.emit('run', 'sessionBodySearch') }, icon('clock')),
-      hasCap(CAP.editor) ? h('button.icon-btn', { type: 'button', title: '打开 VS Code', 'aria-label': '打开 VS Code', onclick: () => bus.emit('toggle-code', true) }, icon('code')) : null,
-      h('button.icon-btn', { type: 'button', title: '收起文件面板', 'aria-label': '收起文件面板', onclick: () => setRightPanel('none') }, icon('x'))),
     h('div.files-root-row', rootSelect,
       h('button.icon-btn', { type: 'button', title: '折叠全部文件夹', 'aria-label': '折叠全部文件夹', onclick: () => { expanded.clear(); paintTree(); } }, icon('collapse')),
       h('button.icon-btn', { type: 'button', title: '刷新文件列表', 'aria-label': '刷新文件列表', onclick: () => { const tree = !search.value.trim(); reset(tree); refreshFiles(tree); } }, icon('refresh'))),

@@ -2818,7 +2818,10 @@ function openClaimed(url, claim, { reuse = false } = {}) {
 function openInLoom(url, { ctx, key, claim, reuse } = {}) {
   if (claim && inShell()) return openClaimed(url, claim, { reuse });
   const c = ctx && contextExists(app.ws, ctx) ? ctx : app.ui.ctx;
-  let p = findPane((x) => !x.st.run && !x.group()?.session && x.ctx === c && x.frame().visible) || findPane((x) => !x.st.run && !x.group()?.session && x.ctx === c);
+  // Closing a native group is asynchronous. A pane awaiting its receipt
+  // rejects navigation, so a new link needs another destination.
+  const reusable = x => x.ctx === c && !x.groupCloseRequest && !x.serverClosed && !x.st.run && !x.group()?.session;
+  let p = findPane(x => reusable(x) && x.frame().visible) || findPane(reusable);
   if (!p) {
     const leaf = { k: 'browser', id: newId() };
     Object.assign(paneState(leaf.id), { tab: null, run: null });

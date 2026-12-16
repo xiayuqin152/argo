@@ -81,7 +81,7 @@ for (const fail of [false, true]) test(`closing an expanding directory preserves
   const f = await fixture(); await initialTree(f, [entry(subdir, { dir: true })]);
   rows(f)[0].click();
   const old = trees(f)[1];
-  f.root.querySelector('[aria-label="收起文件面板"]').click();
+  f.explorer.setRightPanel('none');
   assert.equal(old.signal?.aborted, true);
   assert.equal(f.app.settings.rightPanel, 'none');
   f.explorer.setRightPanel('files');

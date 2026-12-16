@@ -861,7 +861,7 @@ async function runEngine(pw, engine) {
     const createInBackground = async (kind, fill) => {
       const route = kind === 'ws' ? 'POST /api/workspaces' : 'POST /api/projects';
       await ev((r) => { window.__gates[r] = { hold: true }; }, route);
-      await ev((k) => [...document.querySelectorAll('.sb-head button')].find((b) => b.getAttribute('aria-label') === (k === 'ws' ? '新建工作区' : '新建项目')).click(), kind);
+      await ev((k) => document.querySelector(k === 'ws' ? '.project-row.contains-active .project-add' : '.sb-head [aria-label="新建项目"]').click(), kind);
       await until(() => document.querySelector('.dialog input.text'), `FT135-02 ${kind} 对话框`);
       await fill();
       await ev(() => [...document.querySelectorAll('.dialog footer button')].find((x) => x.textContent === '创建').click());
@@ -908,7 +908,7 @@ async function runEngine(pw, engine) {
     await until((id) => __loom.app.wsId === id, 'FT135-02 项目「打开」切到它的工作区', lpWs);
     ok(true, 'FT135-02 项目「打开」切到它的默认工作区');
     // With the dialog still open the new workspace is opened at once.
-    await ev(() => [...document.querySelectorAll('.sb-head button')].find((b) => b.getAttribute('aria-label') === '新建工作区').click());
+    await ev(() => document.querySelector('.project-row.contains-active .project-add').click());
     await until(() => document.querySelector('.dialog input.text'), '对话框');
     await typeName('Now')();
     await ev(() => [...document.querySelectorAll('.dialog footer button')].find((x) => x.textContent === '创建').click());

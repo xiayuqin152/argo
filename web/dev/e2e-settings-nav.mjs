@@ -439,7 +439,7 @@ try {
   ok(await ev(`${rowOf('termFont')}.querySelector('.set-changed')?.title === '默认：14' && !!${rowOf('termFont')}.querySelector('.set-reset') && !${rowOf('termLineHeight')}.querySelector('.set-changed')`), '本地数字改成 16：只这一行标记，默认取自页面默认值 14');
   await ev(`(() => { const q = document.querySelector('.settings-search'); q.value = ''; q.focus(); })()`);
   await typeText('已改');
-  await until(`JSON.stringify(${shownRows}) === JSON.stringify(['字号'])`, '搜「已改」只留改过的行');
+  await until(`JSON.stringify(${shownRows}) === JSON.stringify(['终端字号'])`, '搜「已改」只留终端字号，会话字号仍为默认');
   ok(await ev(`['agent', 'browser'].every((c) => document.querySelector('#settings .settings-tab[data-cat=' + c + ']').classList.contains('set-none'))`), 'Agent、浏览器的改动都已恢复默认：这两类没有「已改」');
   await key('Escape', 'Escape', 27);
   await until(`document.querySelector('.settings-search').value === ''`, '清空搜索');

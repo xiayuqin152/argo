@@ -1184,6 +1184,7 @@ test('#51 / R09: setCodeFocus preserves/restores rightPanel, clears codeFocused 
     sideEl: el(),
     codeEl: el(),
     fileEl: el(),
+    openEditor: el(),
     filesPane: el(),
     historyPane: el(),
     sashFiles: el(),

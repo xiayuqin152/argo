@@ -1147,6 +1147,7 @@ test('R41-W05: FloatingTerminal.show(), terminals.revealVisibleChats(), and main
     sideEl: makeEl(),
     codeEl: makeEl(),
     fileEl: makeEl(),
+    openEditor: makeEl(),
     filesPane: makeEl(),
     historyPane: makeEl(),
     sashFiles: makeEl(),

@@ -218,7 +218,7 @@ test('statusbar renders indexWarning as a warn detailItem button with clickable 
     './bridge.js': { post: noop },
     './link.js': { linkRtt: () => null, linkUnknown: () => false, linkExhausted: () => false, linkDetail: () => ({}), rttValues: () => [] },
     './rtt-model.js': { rttStats: () => null, rttSummary: () => '' },
-    './terminals.js': { broadcastSummary: () => null },
+    './terminals.js': { broadcastSummary: () => null, focusedPane: () => null },
     './statusbar-agents-model.js': { hostAgentCards: () => ({ cards: [], manual: [] }), agentSummary: () => ({ top: null }) },
     './overview.js': { openOverview: noop, overviewOpen: () => false, closeOverview: noop },
     './commands.js': { run: noop },

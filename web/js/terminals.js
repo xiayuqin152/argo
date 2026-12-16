@@ -4536,7 +4536,7 @@ export function initTerminals(area) {
         chat.clearPreference();
         const active = mode === 'session';
         if (chat.active !== active) chat.setActive(active, pane.el.contains(document.activeElement));
-        else if (active) pane.placeChatDetails(chat.meta);
+        else if (active) pane.placeChatDetails(chat);
       }
       if (chat.active) chat.updateDeliveryControls(chat.currentCard());
     }
@@ -4583,7 +4583,7 @@ export function initTerminals(area) {
           '-',
         ] : [];
         contextMenu(r.left, r.bottom, [
-          { label: '工作区文件', icon: 'files', key: shortcutOf('workspaceFiles'), onClick: () => bus.emit('run', 'workspaceFiles') },
+          { label: '工作区文件', icon: 'listTree', key: shortcutOf('workspaceFiles'), onClick: () => bus.emit('run', 'workspaceFiles') },
           ...tools,
           { label: '向右拆分', icon: 'splitH', key: shortcutOf('splitTerminal'), onClick: () => splitFocused('h') },
           { label: '向下拆分', icon: 'splitV', key: shortcutOf('splitTerminalDown'), onClick: () => splitFocused('v') },

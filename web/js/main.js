@@ -165,18 +165,16 @@ const sashLeft = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-ori
 const center = h('section#center', { 'aria-label': '终端' });
 const sashCode = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': '调整 VS Code 宽度' });
 const codeEl = h('section#code', { 'aria-label': 'VS Code' });
-// The right column is one aside with an icon switch at its top: 文件 and
-// 智能体会话历史 are two panes of the same width. The editor keeps its own
-// column and its existing entries (the file toolbar's button and commands).
+// Files and session history share the header, width and close action.
 const filesPane = h('div.files-pane-body', { id: 'files-pane', role: 'tabpanel', 'aria-labelledby': 'right-tab-files' });
 const historyPane = h('div.agent-history-pane-body', { id: 'agent-history-pane', role: 'tabpanel', 'aria-labelledby': 'right-tab-history', hidden: true });
-const rightPanelTab = (mode, id, label, iconName) => h('button.right-panel-tab', {
+const rightPanelTab = (mode, id, label) => h('button.right-panel-tab', {
   type: 'button', role: 'tab', id, title: label, 'aria-label': label, 'aria-selected': String(files.rightPanel() === mode),
   'aria-controls': mode === 'files' ? 'files-pane' : 'agent-history-pane', dataset: { panel: mode },
   onclick: () => files.setRightPanel(mode),
-}, icon(iconName));
-const fileTab = rightPanelTab('files', 'right-tab-files', '文件', 'files');
-const historyTab = rightPanelTab('history', 'right-tab-history', '智能体会话历史', 'clock');
+}, label);
+const fileTab = rightPanelTab('files', 'right-tab-files', '文件');
+const historyTab = rightPanelTab('history', 'right-tab-history', '会话历史');
 const rightTabs = h('div.right-panel-tabs', { role: 'tablist', 'aria-label': '右侧面板' }, fileTab, historyTab);
 rightTabs.addEventListener('keydown', (e) => {
   if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
@@ -185,7 +183,10 @@ rightTabs.addEventListener('keydown', (e) => {
   files.setRightPanel(next);
   (next === 'files' ? fileTab : historyTab).focus();
 });
-const fileEl = h('aside#files', { 'aria-label': '右侧面板' }, rightTabs, filesPane, historyPane);
+const openEditor = h('button.icon-btn', { type: 'button', title: '打开 VS Code', 'aria-label': '打开 VS Code', onclick: () => bus.emit('toggle-code', true) }, icon('code'));
+const closePanel = h('button.icon-btn', { type: 'button', title: '收起右侧面板', 'aria-label': '收起右侧面板', onclick: () => files.setRightPanel('none') }, icon('x'));
+const fileEl = h('aside#files', { 'aria-label': '右侧面板' },
+  h('header.right-panel-head', rightTabs, openEditor, closePanel), filesPane, historyPane);
 const sashFiles = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': '调整文件面板宽度', 'aria-valuemin': '220', 'aria-valuemax': '520' });
 // Settings is a page inside the main row (review_runtime owns its rendering):
 // the sidebar stays usable, the terminal and editor columns give it the width.
@@ -224,6 +225,7 @@ function applyLayout() {
   const fileVisible = (panelMode === 'files' && projects > 0) || (panelMode === 'history' && !!app.wsId);
   fileEl.hidden = !fileVisible; sashFiles.hidden = !fileVisible;
   filesPane.hidden = panelMode !== 'files';
+  openEditor.hidden = !editorOn || filesPane.hidden;
   historyPane.hidden = panelMode !== 'history';
   const shownTab = panelMode === 'history' ? 'history' : 'files';
   for (const [tab, mode] of [[fileTab, 'files'], [historyTab, 'history']]) {

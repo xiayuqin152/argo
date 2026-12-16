@@ -155,10 +155,11 @@ function hostConnectionItem(view) {
   const text = `${view.name} · ${stateText(view)}`;
   const title = view.message || text;
   if (view.action) {
+    const retrying = view.state === 'offline' && view.attempt > 0;
     return h('button.sb-item.' + (view.state === 'offline' ? 'unknown' : 'stopped'), {
-      type: 'button', dataset: { key: 'reconnect' }, title, 'aria-label': `${text}，${view.action.label}`,
+      type: 'button', dataset: { key: 'reconnect' }, title: retrying ? `${title} · 点击立即重连` : title, 'aria-label': `${text}，${view.action.label}`,
       onclick: () => hostAction(view.action.op, view.id),
-    }, h('span.conn-dot'), `${text} · ${view.action.label}`);
+    }, h('span.conn-dot'), retrying ? text : `${text} · ${view.action.label}`);
   }
   return h('span.sb-item.unknown', { title }, h('span.conn-dot'), text);
 }
@@ -276,7 +277,7 @@ function renderSlot(key, shared) {
       const hostIsDown = !!focusedView && focusedView.kind === 'remote' && !focusedView.online;
       const exhausted = linkExhausted(), unknown = linkUnknown();
       const sig = hostIsDown
-        ? `down\0${focusedView.id}\0${focusedView.name}\0${focusedView.state}\0${focusedView.message || ''}\0${focusedView.action?.op || ''}\0${focusedView.action?.label || ''}`
+        ? `down\0${focusedView.id}\0${focusedView.name}\0${stateText(focusedView)}\0${focusedView.message || ''}\0${focusedView.action?.op || ''}\0${focusedView.action?.label || ''}`
         : exhausted
           ? `exh\0${native.attempt || 3}\0${native.max || 3}\0${native.message || ''}`
           : unknown

@@ -658,14 +658,10 @@ function build() {
   } });
   const filterBtn = h('button.icon-btn.ahp-icon', { type: 'button', title: '筛选', 'aria-label': '筛选会话', onclick: () => filterMenu(filterBtn) }, icon('filter'));
   refreshBtn = h('button.icon-btn.ahp-icon', { type: 'button', title: '刷新会话历史', 'aria-label': '刷新会话历史', onclick: () => load({ offset: 0, refresh: true }) }, icon('refresh'));
-  const closeBtn = h('button.icon-btn.ahp-icon', { type: 'button', title: '收起会话历史', 'aria-label': '收起会话历史', onclick: () => setRightPanel('none') }, icon('x'));
-
   const manage = h('button.ahp-manage', { type: 'button', title: '打开整页的会话库：回收站、批量清理等', onclick: () => bus.emit('run', 'sessionLibraryManage') }, '在整页中管理');
   const head = h('header.ahp-head',
-    h('div.ahp-head-copy',
-      h('h2.ahp-title', '智能体会话历史'),
-      h('div.ahp-sub', h('span', '索引历史记录'), h('span.ahp-sub-dot', ' · '), manage)),
-    h('div.ahp-head-acts', hostSel, filterBtn, refreshBtn, closeBtn));
+    manage,
+    h('div.ahp-head-acts', hostSel, filterBtn, refreshBtn));
 
   searchEl = null; bodyBtn = null;
   const search = searchRow();

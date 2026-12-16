@@ -219,8 +219,17 @@ try {
   await writeTerminal(['plain terminal output', '› ']);
   await until(`!${folder}`, '改动被清屏后无旧摘要遮挡新内容');
 
-  await ev(`document.querySelector('.sb-mode[aria-pressed=false]').click()`);
-  await until(`document.querySelector('.pane.chat-active') && __loom.app.terms.size === 1`, '保留进程返回聊天');
+  // The user can show a single chat while the global layout is still a terminal.
+  await ev(`testPane.chat.setActive(true, true); 0`);
+  await until(`testPane.chat.active && __loom.app.settings.workspaceMode === 'terminal'`, '先在终端模式打开当前会话');
+  await ev(`document.querySelector('.sb-mode[data-mode=session]').click()`);
+  await until(`document.querySelector('.pane.chat-active') && __loom.app.terms.size === 1 && __loom.app.settings.workspaceMode === 'session'`, '保留进程返回聊天');
+  const footerOwnsDetails = `testPane.chat.metaPath.contains(testPane.dirEl) && testPane.chat.meta.contains(testPane.usageEl)`;
+  ok(await ev(footerOwnsDetails), '已打开的聊天切换全局模式后保留目录与用量');
+  await ev(`document.querySelector('.sb-mode[data-mode=terminal]').click()`);
+  await until(`!testPane.chat.active && testPane.head.contains(testPane.dirEl) && testPane.head.contains(testPane.usageEl)`, '切回终端恢复目录与用量');
+  await ev(`document.querySelector('.sb-mode[data-mode=session]').click()`);
+  await until(footerOwnsDetails, '再次切回会话只移动已有的目录与用量控件');
   await ev(`(async () => {
     const run = [...__loom.app.terms.values()][0].agent.run;
     const row = (id, name, opts) => ({ id, taskID: id, run, name, cli: 'Codex', autonomy: 'readonly', state: 'running', created: new Date().toISOString(), ...opts });
