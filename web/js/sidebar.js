@@ -73,7 +73,6 @@ import { initWorkspaceLineage, workspaceLineageItems } from './workspace-lineage
 import { orderedProjects, pinnedItems } from './project-layout-model.js';
 import { workspacePinItems, projectPinItems, toggleProjectPin } from './project-layout.js';
 import { repoImportPanel } from './repo-import.js';
-import { externalSessionsGroup } from './external-sessions.js';
 
 let el, treeEl, searchEl, hooks, filterLabel, extraFilters, filterButtons, seenBarEl, seenCountEl;
 let loadError = null;
@@ -522,7 +521,6 @@ export function initSidebar(node, hk) {
       h('button.icon-btn', { type: 'button', title: '新建项目', 'aria-label': '新建项目', onclick: () => newProject() }, icon('folderPlus'))),
     awayTip(),
     treeEl,
-    externalSessionsGroup(),
     h('div.sb-foot',
       h('button.sb-nav-item', { type: 'button', title: `设置 (${shortcutOf('settingsPanel')})`, 'aria-label': '设置', onclick: () => bus.emit('run', 'settingsPanel') }, '设置'),
       h('span.fill'),

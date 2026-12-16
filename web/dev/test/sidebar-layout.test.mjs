@@ -136,7 +136,6 @@ function createSidebarPage({ agentsByWs = null, pinnedWorkspaces = [], pinnedPro
     hasDetails, detailsText, workspaceStatusMark: noop, workspaceStatusLabel: (st) => st,
     planOf: noop, continueChip: noop, scheduledText: noop,
     initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], ...taskModel, awayTip: noop, shortcutOf: () => '',
-    externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
     openFocusPicker: noop,
   };

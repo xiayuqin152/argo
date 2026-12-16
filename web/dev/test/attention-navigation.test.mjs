@@ -138,6 +138,7 @@ function page({ showTab = async () => false, attachBackground = async () => fals
     + 'const moveSuperseded = (seq) => seq !== moveSeq && seq !== committedSeq;\n'
     + cut(main, 'async function focusHost(', '\nlet routerWarnedAt =') + '\nfocusHost;', {
     app, beginNavigation, navigationIntent, activeHostID, setActiveHost, HostScopedMap, clearTimeout,
+    pageHostID: () => A, boot: { capabilities: [] },
     readRouter, warnRouterProblem() {}, hostDirectory: () => new Map([[A, {}], [B, {}]]),
     hostView: (id) => ({ id, online: true, capabilities: [] }), saveUiNow() {}, listsRead: new Set(), noteCatalog() {},
     catalogOf: () => ({ projects: [], workspaces: [{ id: target.ws }, { id: 'other-ws' }, { id: 'user-ws' }] }),

@@ -5,6 +5,7 @@
 // scope/host, typing or a changed title on the shared Agent feed is what reads.
 import { h, icon, cliLogo, cliLabel, bus, timeTag, soon, morph } from './util.js';
 import { apiFor } from './api.js';
+import { externalSessionsPanel } from './external-sessions.js';
 import { app } from './state.js';
 import { activeHostID, hostDirectory } from './host-client.js';
 import { modal, toast, toastError, contextMenu, confirmDialog } from './ui.js';
@@ -38,7 +39,7 @@ let selectedKey = '';
 let panelHost = activeHostID(), hostPinned = false;
 let sort = 'updated', scope = 'workspace';
 let profiles = [];
-let pendingOpen = null;
+let pendingOpen = null, external = null;
 const filters = { engine: '', project: '', ws: '', who: '', hideEmpty: true, favorites: false, q: '', body: false, task: '', end: '' };
 const collapsed = new Set();
 const picked = new Map();
@@ -145,6 +146,7 @@ function setActive(next) {
 }
 
 function syncPanelVisibility() {
+  if (external) return external.sync();
   const next = !!visible();
   // Layout events also fire on resize and sash moves. Only a real visibility
   // transition may interrupt a read or resume its pending replacement.
@@ -689,6 +691,16 @@ function show(options) {
   if (options !== undefined) pendingOpen = options;
   const opts = pendingOpen || {};
   pendingOpen = null;
+  closeExternal();
+  if (opts.external) {
+    root.hidden = true;
+    setActive(true);
+    suspendRead();
+    external = externalSessionsPanel(() => show());
+    root.after(external.group);
+    external.sync();
+    return;
+  }
   if (opts.query !== undefined) { searchEl.value = opts.query; filters.q = opts.query; }
   if (opts.engine !== undefined) {
     filters.engine = (opts.engine === 'claude' || opts.engine === 'codex') ? opts.engine : '';
@@ -705,7 +717,17 @@ function show(options) {
   reload();
 }
 
-function pause() { setActive(false); }
+function closeExternal() {
+  if (!external) return;
+  external.close();
+  external = null;
+  root.hidden = false;
+}
+
+function pause() {
+  setActive(false);
+  closeExternal();
+}
 
 function syncPanelMode() {
   if (!mounted) return;
@@ -762,7 +784,7 @@ export function initAgentHistoryPanel(node) {
     replacementPending = false;
     reload();
   }, 80);
-  bus.on('workspace', onWorkspace);
+  bus.on('workspace', () => { closeExternal(); onWorkspace(); });
   bus.on('workspaces-changed', onWorkspace);
   document.addEventListener('visibilitychange', () => {
     if (active) syncPanelVisibility();

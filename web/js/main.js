@@ -1328,6 +1328,7 @@ C('readonlyConsult', '只读多 Agent 会诊…', () => openConsults(), undefine
 C('sessionLibrary', '历史会话…', () => openSessions(), 'Mod+Shift+H', { icon: 'clock', category: 'Agent', enabled: needCtx, keywords: '历史 会话 恢复 resume 继续 会话历史' });
 C('sessionLibraryManage', '在整页中管理历史会话…', () => openSessionsPage(), undefined, { icon: 'files', category: 'Agent', enabled: needCtx, why: '先在侧栏选一个仓库或任务', keywords: '历史 会话 回收站 批量 清理 管理' });
 C('sessionBodySearch', '搜索历史会话正文…', () => openSessions({ focus: true }), undefined, { icon: 'search', category: 'Agent', enabled: needCtx });
+C('externalSessions', '查看外部终端中的会话…', () => openSessions({ external: true }), undefined, { category: 'Agent', enabled: needCtx, why: '先选择一个工作区', keywords: '其他会话 外部会话 tmux 续接' });
 C('activeSessions', '活动会话…', () => sidebar.openActivities(app.ws), undefined, { icon: 'agents', category: 'Agent', enabled: needWs });
 C('recentToasts', '最近的提示', () => showRecentToasts(), undefined, { icon: 'bell', category: '视图' });
 C('perfDiag', '性能诊断', () => loadPerfdiag().then((m) => m.run()).catch((e) => toastError('性能诊断失败：', e)), undefined, { icon: 'chart', category: '诊断' });

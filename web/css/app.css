@@ -324,7 +324,9 @@ textarea.text.leave-text { box-sizing: border-box; width: calc(100% - 22px); hei
 .sb-tree { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 0 4px var(--space-2) 8px; contain: layout paint style; }
 .sb-foot { height: 36px; flex: none; display: flex; align-items: center; gap: 2px; padding: 0 6px; border-top: 1px solid var(--seam); }
 .sb-foot .fill { flex: 1; }
-.external-sessions { flex: none; max-height: 40%; overflow: auto; border-top: 1px solid var(--seam); padding: 6px 8px; }
+.external-sessions { flex: 1; min-height: 0; overflow: auto; padding: 0 10px 10px; }
+.external-head { display: flex; align-items: center; gap: 6px; padding: 5px 0; font-size: var(--fs-sm); font-weight: 550; }
+.external-sessions > .hint { padding: 2px 5px 8px; }
 .external-sessions summary { cursor: pointer; padding: 4px; font-size: var(--fs-sm); }
 .external-session-entry { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; }
 .external-session-entry .external-session-row { flex: 1 0 100%; min-width: 0; }

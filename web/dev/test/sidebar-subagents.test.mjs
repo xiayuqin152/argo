@@ -310,7 +310,6 @@ function sidebarFixture({ managed = [], terminals = [] } = {}) {
     hasDetails, detailsText, workspaceStatusMark: noop,
     planOf: noop, continueChip: noop, scheduledText: noop,
     initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], ...taskModel, awayTip: noop, shortcutOf: () => '',
-    externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => terminals }),
     openFocusPicker: noop, toastError: (msg, e) => { throw new Error(`${msg} ${e}`); },
   };

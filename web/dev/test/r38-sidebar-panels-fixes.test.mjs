@@ -123,7 +123,6 @@ test('#48: pressSelect invalidates W8 groups cache for remote host rows and cros
     hasDetails, detailsText, workspaceStatusMark: noop, workspaceStatusLabel: (s) => s,
     planOf: noop, continueChip: noop, scheduledText: noop,
     initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], ...taskModel, awayTip: noop, shortcutOf: () => '',
-    externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
     openFocusPicker: noop, unseenIn: () => [], markSeen: async () => 0,
   };
@@ -254,7 +253,6 @@ test('R14: unpress() invalidates row/card/group W8 caches and reconciles via ren
     hasDetails, detailsText, workspaceStatusMark: noop, workspaceStatusLabel: (s) => s,
     planOf: noop, continueChip: noop, scheduledText: noop,
     initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], ...taskModel, awayTip: noop, shortcutOf: () => '',
-    externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
     openFocusPicker: noop, unseenIn: () => [], markSeen: async () => 0,
   };

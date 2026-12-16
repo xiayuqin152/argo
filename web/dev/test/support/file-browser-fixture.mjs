@@ -125,6 +125,8 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     fileTree: (ws, p, signal) => request('tree', { hostID: id, ws, path: p, signal }),
     fileSearch: (ws, p, q, mode, signal) => request('search', { hostID: id, ws, path: p, q, mode, signal }),
     stat: (ws, p, signal) => request('stat', { hostID: id, ws, path: p, signal }),
+    // Simulate a pre-text endpoint so the real bounded download path runs.
+    sourceContent() { throw Object.assign(new Error('text route unavailable'), { status: 404 }); },
     markdownContent: (ws, p, signal) => request('markdown', { hostID: id, ws, path: p, signal }),
     saveMarkdownContent: (ws, p, text, revision) => request('save', { hostID: id, ws, path: p, text, revision }),
   });
@@ -174,7 +176,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     'state.js': { app, ctxUi: key => app.ui.contexts[key] ||= {}, saveSettings: noop, saveUi: noop },
     'host-client.js': { activeHostID: () => hostID, clientFor },
     'api.js': { apiFor }, 'terminals.js': terminal,
-    'path-menu.js': { openPathMenu: (...args) => menus.push(args), downloadFile: noop }, 'caps.js': { hasCap: () => false, CAP: { editor: 'editor' } },
+    'path-menu.js': { openPathMenu: (...args) => menus.push(args), downloadFile: noop }, 'caps.js': { hasCap: () => false, CAP: { source: 'files.source' } },
     'file-api-error.js': { fileApiErrorMessage: e => e.message },
     'pane-close.js': { createPaneCloseButton: () => new Element('button') },
     'images-model.js': { isImage: p => /\.(png|jpe?g|gif|webp|svg)$/i.test(p), fileURL: f => `${f.hostID}|${f.ws}|${f.path}` },
