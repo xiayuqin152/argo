@@ -191,7 +191,7 @@ func LoadTaskWorktreeRoot() (string, error) {
 	if !filepath.IsAbs(root) {
 		return "", fmt.Errorf("%s 里的 tasks.worktreeRoot 必须是绝对路径", path)
 	}
-	return filepath.Clean(root), nil
+	return paths.CleanParentPath(context.Background(), root)
 }
 
 func gitTrim(dir string, args ...string) (string, error) {
@@ -648,13 +648,15 @@ func checkReusableWorktree(w *TaskWorktree) error {
 	if real != want {
 		return fmt.Errorf("任务的工作树路径已变化：%s", w.Path)
 	}
-	if w.Repo == "" || !workspace.SameRepo(want, w.Repo) {
-		// A bare primary has no checkout of its own. Git records its
-		// common directory as the primary path in worktree list.
-		checkout, err := discover.Inspect(want)
-		if err != nil || !paths.SameDir(checkout.Common, w.Repo) {
-			return fmt.Errorf("无法确认工作树 %s 属于登记仓库 %s", w.Path, w.Repo)
-		}
+	common := w.Repo // a bare primary is itself the common directory
+	if repo, err := discover.Inspect(w.Repo); err == nil {
+		common = repo.Common
+	}
+	// The primary checkout can be on the old branch after removal. It
+	// must never stand in for the task's linked worktree.
+	checkout, err := discover.Inspect(want)
+	if err != nil || !checkout.Linked || !filepath.IsAbs(w.Repo) || !paths.SameDir(checkout.Common, common) {
+		return fmt.Errorf("无法确认工作树 %s 属于登记仓库 %s", w.Path, w.Repo)
 	}
 	branch, err := taskWorktreeBranch(want)
 	if err != nil {
@@ -779,6 +781,9 @@ func checkTaskWorktreeRemovableWith(ctx context.Context, t TaskMeta, requireMerg
 			}
 			return fmt.Errorf("工作树目录不存在：%s", w.Path)
 		}
+		return err
+	}
+	if err := checkReusableWorktree(w); err != nil {
 		return err
 	}
 	if err := checkWorktreeSiblingTasks(t, w.Path, tasks); err != nil {
@@ -920,6 +925,12 @@ func removeTaskWorktree(id string, requireMerged bool, o RemoveOptions) (TaskMet
 		out = t
 		return writeTask(t)
 	})
+	// All rounds sharing this checkout must remember its removal, even if
+	// the same branch is later checked out at the same path. Keep the repo
+	// lock, but release the individual task lock before updating siblings.
+	if err == nil {
+		_, err = MarkWorktreeRemoved(out.Worktree.Path)
+	}
 	return out, err
 }
 

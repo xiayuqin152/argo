@@ -74,9 +74,30 @@ func (s *Server) continueTask(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("原生会话目录与任务记录不同，不能接着问"))
 		return
 	}
-	if t.Workdir != "" && !providers.SameSessionDir(t.Workdir, plan.m.CWD) {
+	if t.Workdir != "" && !t.MatchesWorkdir(plan.m.CWD) {
 		fail(w, invalid("会话工作目录与任务记录不同，不能接着问"))
 		return
+	}
+	// Removal and recreation can finish while preparing the session. Read
+	// the removal marker under the same repo lock as send, through launch.
+	if t.Worktree != nil {
+		unlock, err := providers.LockWorktreeMutation(plan.m.CWD)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		defer unlock()
+		current, err := providers.ReadTask(t.ID)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		wt := current.Worktree
+		dir := providers.SessionDir(plan.m.CWD)
+		if wt == nil || wt.RemovedAt != nil || dir == "" || dir != providers.SessionDir(wt.Path) || !taskCheckoutMatches(wt, dir) {
+			fail(w, invalid("任务工作树已删除或已变化，不能接着问"))
+			return
+		}
 	}
 	// The task's level, never wider than a later run of the session left it
 	// (prepareSession's FT8-03 carry; "" there is full).
