@@ -87,9 +87,7 @@ class FilePane {
     this.replace = h('input.text.file-replace', { placeholder: '替换为…', 'aria-label': '替换为', hidden: true });
     this.replaceButton = h('button.btn.sm', { hidden: true, onclick: () => this.replaceDraft(false) }, '替换');
     this.replaceAllButton = h('button.btn.sm', { hidden: true, onclick: () => this.replaceDraft(true) }, '全部替换');
-    this.sourceButton = h('button.btn.sm', { type: 'button', hidden: !this.markdown && !this.html, onclick: () => { this.rich = false; this.source = !this.source;
-      if (this.html && this.source && this.codeFile && !this.edit && !this.readonlyText) this.load();
-      else this.render(); } }, '查看源文');
+    this.sourceButton = h('button.btn.sm', { type: 'button', hidden: !this.markdown && !this.html, onclick: () => this.showSource(!this.source) }, '查看源文');
     this.richButton = h('button.btn.sm', { type: 'button', hidden: !this.markdown, disabled: true, onclick: () => { this.rich = !this.rich; this.source = true; this.render(); } }, '所见即所得');
     this.saveButton = h('button.btn.sm.primary', { type: 'button', hidden: true, disabled: true, onclick: () => this.save() }, '保存');
     this.readonlyEl = h('span.file-readonly', '只读');
@@ -145,11 +143,21 @@ class FilePane {
     if (next) next.className = 'file-line selected';
     pv.selectedLine = this.targetLine;
   }
+  showSource(source) {
+    this.rich = false;
+    this.source = source;
+    if (this.html && source && !this.edit && !this.readonlyText) {
+      this.sourceButton.textContent = '预览 HTML';
+      // An in-flight document read will honour the latest mode when it returns.
+      if (this.htmlText !== undefined) this.load({ fromPreview: true });
+      return;
+    }
+    this.render();
+  }
   jump(line, column) {
     this.targetColumn = Number(column) || 1;
     this.targetLine = Number(line) || 0;
-    if (this.targetLine && this.html && !this.source && this.codeFile && !this.edit && !this.readonlyText) { this.source = true; this.load(); return; }
-    if (this.targetLine && (this.rich || !this.source)) { this.rich = false; this.source = true; this.render(); }
+    if (this.targetLine && (this.rich || !this.source)) this.showSource(true);
     else this.syncSelectedLine();
     this.scrollToLine();
   }
@@ -211,11 +219,14 @@ class FilePane {
     const read = this.markdown ? api.markdownContent : api.sourceContent;
     return read(this.file.ws, this.file.path, signal, { conditional: etag ? { etag } : {} });
   }
-  async load({ keepScroll = false, quiet = false } = {}) {
+  async load({ keepScroll = false, quiet = false, fromPreview = false } = {}) {
     if (this.edit?.saving) { this.ctl ||= new AbortController(); this.updateEditUI(); return false; }
     this.ctl?.abort(); const ctl = this.ctl = new AbortController(); this.probing = false;
     this.clearHTMLPreview();
-    if (this.html) this.htmlText = undefined;
+    if (this.html && !fromPreview) {
+      this.htmlText = undefined;
+      this.readonlyText = false;
+    }
     const diskGeneration = this.diskGeneration || 0;
     const top = keepScroll ? this.body.scrollTop : 0;
     this.statusEl.textContent = '读取中…';
@@ -226,6 +237,7 @@ class FilePane {
           const res = await this.readText(ctl.signal);
           const { TextEditModel, applySourceInput } = await import('./text-edit-model.js');
           if (this.disposed || ctl !== this.ctl || diskGeneration !== (this.diskGeneration || 0)) return false;
+          if (fromPreview && !this.source) return true;
           const snapshot = res && 'notModified' in res ? (this.textEtag = res.etag || '', res.data) : res;
           this.applySourceInput = applySourceInput;
           const hadEdit = !!this.edit;
@@ -242,8 +254,14 @@ class FilePane {
           // Temp/terminal-only paths, invalid encodings and over-size files
           // retain the existing bounded read-only viewer. Never enable saving
           // from the download route's wider authorization scope.
-          if (!this.edit && [400, 403, 404, 413].includes(e.status)) this.readonlyText = true;
-          else throw e;
+          if (this.edit || ![400, 403, 404, 413].includes(e.status)) throw e;
+          this.readonlyText = true;
+          if (fromPreview) {
+            this.render();
+            if (this.source) this.scrollToLine();
+            this.refreshStamp();
+            return true;
+          }
         }
       }
       if (!this.file.skill && isImage(this.file.path)) {
@@ -283,13 +301,17 @@ class FilePane {
       if (r.binary) throw new Error('此文件为二进制格式，可下载后查看');
       // HTML is a document, not a sequence of complete records. A single
       // line can hold the entire body, including all its embedded images.
-      if (this.html) this.htmlText = r.complete ? r.text : null;
+      if (this.html) {
+        this.htmlText = r.complete ? r.text : null;
+        if (!r.complete || r.prefix !== undefined) this.readonlyText = true;
+      }
       const all = (r.prefix ?? r.text).split(/\r?\n/, MAX_LINES + 2);
       if (all.at(-1) === '') all.pop();
       const bounded = all.slice(0, MAX_LINES);
       this.text = bounded.join('\n');
       this.loadedLines = bounded.length ? { text: this.text, lines: bounded } : null;
       this.partial = !r.complete || r.prefix !== undefined || all.length > MAX_LINES;
+      if (this.html && this.source && !this.readonlyText) return this.load({ fromPreview: true });
       this.render(); this.scrollToLine();
       if (keepScroll) this.body.scrollTop = top;
       this.refreshStamp();
@@ -425,7 +447,11 @@ class FilePane {
       this.text = this.edit.draft;
       this.updateEditUI();
       if (this.source) { this.clearHTMLPreview(); this.renderCode(viewState); }
-      else { this.htmlText = this.text; this.renderHTML(); }
+      else {
+        if (this.htmlText !== this.text) this.clearHTMLPreview();
+        this.htmlText = this.text;
+        this.renderHTML();
+      }
       return;
     }
     if (this.edit) { this.plainView = null; this.markdownView = null; this.loadedLines = null; this.renderEditor(); return; }

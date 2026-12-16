@@ -61,7 +61,8 @@ test('HTML source switches cancel stale preparation and release each completed p
 
   p.sourceButton.click();
   const current = previews(f).at(-1);
-  assert.notEqual(current, stale);
+  assert.ok(current !== stale, 'returning to preview must prepare a new frame');
+  assert.equal(downloads(f).length, 1, 'a read-only source uses the document already in memory');
   await prepare(current);
   assert.equal(frame(p).getAttribute('sandbox'), '');
   p.sourceButton.click();
@@ -83,12 +84,12 @@ test('bounded source search reuses base DOM without retaining an HTML preview ac
   p.sourceButton.click();
   const root = p.body.querySelector('.file-code'), code = p.body.querySelector('code');
   p.find.value = 'x'; p.render();
-  assert.equal(p.body.querySelector('.file-code'), root);
+  assert.ok(p.body.querySelector('.file-code') === root, 'reuse the read-only source');
   assert.equal(p.body.querySelectorAll('mark').length, 2000);
   assert.equal(p.statusEl.textContent, '共2001处，仅高亮前2000处');
   assert.equal(code.textContent, text);
   p.find.value = 'absent'; p.render();
-  assert.equal(p.body.querySelector('code'), code);
+  assert.ok(p.body.querySelector('code') === code, 'changing the search reuses the same node');
   assert.equal(code.textContent, text);
   assert.equal(p.body.querySelectorAll('mark').length, 0);
   p.sourceButton.click();
@@ -97,10 +98,10 @@ test('bounded source search reuses base DOM without retaining an HTML preview ac
   const second = frame(p);
   assert.notEqual(second, first);
   p.render();
-  assert.equal(frame(p), second);
+  assert.ok(frame(p) === second);
   assert.equal(second.getAttribute('srcdoc'), text);
   p.sourceButton.click();
-  assert.notEqual(p.body.querySelector('.file-code'), root);
+  assert.ok(p.body.querySelector('.file-code') !== root);
   p.find.value = 'x'; p.render();
   assert.equal(p.body.querySelectorAll('mark').length, 2000);
   assert.equal(p.statusEl.textContent, '共2001处，仅高亮前2000处');
@@ -122,6 +123,35 @@ test('toggling while a new read is pending never reuses the previous HTML', asyn
   assert.equal(next.text, '<main>Next</main>');
   await prepare(next, next.text);
   assert.equal(frame(p).getAttribute('srcdoc'), next.text);
+});
+
+test('switching to source during download reads the current document only once', async t => {
+  const f = await fixture({ realPanes: true }), p = openHTML(f);
+  t.after(() => p.dispose());
+  p.sourceButton.click();
+  await readHTML(f, '<main>Once</main>');
+  assert.equal(previews(f).length, 0);
+  assert.equal(downloads(f).length, 1);
+  assert.equal(p.body.querySelector('code').textContent, '<main>Once</main>');
+  p.sourceButton.click();
+  assert.equal(previews(f)[0].text, '<main>Once</main>');
+});
+
+test('an old text response cannot replace a preview the reader returned to', async t => {
+  const f = await fixture({ realPanes: true }), p = openHTML(f);
+  t.after(() => p.dispose());
+  await prepare(await readHTML(f));
+  let fail;
+  p.readText = () => new Promise((resolve, reject) => { fail = reject; });
+  p.sourceButton.click();
+  p.sourceButton.click();
+  await prepare(previews(f).at(-1));
+  const expected = frame(p);
+  assert.ok(expected);
+  fail(Object.assign(new Error('read only'), { status: 403 }));
+  await flush();
+  assert.ok(frame(p) === expected, 'keep the selected preview visible');
+  assert.equal(downloads(f).length, 1);
 });
 
 test('HTML reload and disposal retire pending preparation without restoring a stale document', async t => {

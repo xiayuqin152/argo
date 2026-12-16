@@ -230,6 +230,13 @@ try {
   await until(`${frame}?.srcdoc.includes('<h1>Argo</h1>')`, 'HTML opens as a document');
   await ev(`${pane}.sourceButton.click()`);
   await until(`${code}?.view.state.doc.toString().includes('<h1>Argo</h1>')`, 'HTML source editor');
+  await ev(`${pane}.sourceButton.click()`);
+  await until(`${frame}?.srcdoc.includes('<h1>Argo</h1>')`, 'HTML returns to preview');
+  put('page.html', '<!doctype html><h1>Argo</h1><p>Updated</p>');
+  await ev(`${pane}.checkChanged()`);
+  await until(`${frame}?.srcdoc.includes('<p>Updated</p>')`, 'HTML preview refreshes after an external edit');
+  await ev(`${pane}.sourceButton.click()`);
+  await until(`${code}?.view.state.doc.toString().includes('Updated')`, 'HTML editor has refreshed text');
   await insert('<!-- draft -->\n');
   await ev(`${pane}.sourceButton.click()`);
   await until(`${frame}?.srcdoc.includes('draft') && ${pane}.edit.dirty`, 'HTML preview uses unsaved text');
@@ -238,7 +245,7 @@ try {
   await close();
   await chooseClose('放弃修改');
   await until(`!document.querySelector('.file-group') && ${group}?.id === ${term}`, 'return from HTML');
-  ok(fs.readFileSync(path.join(cwd, 'page.html'), 'utf8') === '<!doctype html><h1>Argo</h1>', 'no write when previewing an HTML draft');
+  ok(fs.readFileSync(path.join(cwd, 'page.html'), 'utf8') === '<!doctype html><h1>Argo</h1><p>Updated</p>', 'no write when previewing an HTML draft');
   ok(!seen.some(path => path.includes('/vscode/')), 'no embedded IDE requests');
   ok(!errors.length, errors.join('\n') || 'no uncaught errors');
 } catch (error) {
