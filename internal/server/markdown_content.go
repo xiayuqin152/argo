@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
+	"loom/internal/gitx"
 	"loom/internal/workspace"
 	vscodeext "loom/vscode-ext"
 )
@@ -37,17 +39,59 @@ func markdownRevision(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Server) markdownPath(r *http.Request) (workspace.Resolved, error) {
-	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
+// Both routes use the same snapshots, save lock and install transaction.
+// Only the file types accepted by the route differ.
+type fileEditor struct {
+	server       *Server
+	markdownOnly bool
+}
+
+func (e fileEditor) checkPath(p string) error {
+	// A worktree's .git can itself be a regular text file.
+	for part := range strings.SplitSeq(p, string(filepath.Separator)) {
+		if strings.EqualFold(part, ".git") {
+			return workspace.ErrForbidden
+		}
+	}
+	if e.markdownOnly {
+		ext := strings.ToLower(filepath.Ext(p))
+		if ext != ".md" && ext != ".markdown" {
+			return invalid("只支持工作区内的 Markdown 文件")
+		}
+	}
+	return nil
+}
+
+func (e fileEditor) resolve(r *http.Request) (workspace.Resolved, error) {
+	q := r.URL.Query()
+	ws, err := e.server.workspaceOf(q.Get("ws"))
 	if err != nil {
 		return workspace.Resolved{}, err
 	}
-	p := r.URL.Query().Get("path")
-	ext := strings.ToLower(filepath.Ext(p))
-	if !filepath.IsAbs(p) || len(p) > 4096 || strings.ContainsAny(p, "\x00\r\n") || (ext != ".md" && ext != ".markdown") {
-		return workspace.Resolved{}, invalid("只支持工作区内的 Markdown 文件")
+	p := q.Get("path")
+	if !filepath.IsAbs(p) || len(p) > 4096 || strings.ContainsAny(p, "\x00\r\n") {
+		return workspace.Resolved{}, invalid("需要工作区内的绝对文件路径")
 	}
-	return ws.Resolve(p)
+	if err := e.checkPath(p); err != nil {
+		return workspace.Resolved{}, err
+	}
+	res, err := ws.Resolve(p)
+	if err != nil {
+		return workspace.Resolved{}, err
+	}
+	if res.Real != p {
+		if err := e.checkPath(res.Real); err != nil {
+			return workspace.Resolved{}, err
+		}
+	}
+	// Bare repositories and separate Git directories need not be named .git.
+	for dir := res.Real; dir != res.Root; {
+		dir = filepath.Dir(dir)
+		if gitx.IsGitDir(dir, dir) {
+			return workspace.Resolved{}, workspace.ErrForbidden
+		}
+	}
+	return res, nil
 }
 
 type markdownReader interface {
@@ -64,25 +108,28 @@ func readMarkdown(f markdownReader) (markdownSnapshot, os.FileInfo, error) {
 		return markdownSnapshot{}, nil, workspace.ErrForbidden
 	}
 	if st.Size() > markdownMaxBytes {
-		return markdownSnapshot{}, nil, invalid("Markdown 编辑上限为 1 MiB")
+		return markdownSnapshot{}, nil, invalid("文本编辑上限为 1 MiB")
 	}
 	b, err := io.ReadAll(io.NewSectionReader(f, 0, markdownMaxBytes+1))
 	if err != nil {
 		return markdownSnapshot{}, nil, err
 	}
 	if len(b) > markdownMaxBytes || !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
-		return markdownSnapshot{}, nil, invalid("只支持不超过 1 MiB 的 UTF-8 Markdown 文本")
+		return markdownSnapshot{}, nil, invalid("只支持不超过 1 MiB 的 UTF-8 文本")
 	}
 	return markdownSnapshot{Text: string(b), Revision: markdownRevision(b)}, st, nil
 }
 
-func (s *Server) markdownContent(w http.ResponseWriter, r *http.Request) {
-	res, err := s.markdownPath(r)
+func (e fileEditor) content(w http.ResponseWriter, r *http.Request) {
+	res, err := e.resolve(r)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	f, err := openDownload(res.Real, true)
+	// Only the existing Markdown editor supports in-place edits of linked
+	// files. An arbitrary text file can share its inode with Git or an
+	// out-of-workspace name that resolving this path cannot check.
+	f, err := openDownload(res.Real, e.markdownOnly)
 	if err != nil {
 		fail(w, err)
 		return
@@ -150,7 +197,7 @@ func stageMarkdown(parent *os.File, name, text string, metadata os.FileInfo) (er
 		want, got := metadata.Sys().(*syscall.Stat_t), st.Sys().(*syscall.Stat_t)
 		if want.Uid != got.Uid || want.Gid != got.Gid {
 			if err := f.Chown(int(want.Uid), int(want.Gid)); err != nil {
-				return fmt.Errorf("无法保留 Markdown 文件的所有者：%w", err)
+				return fmt.Errorf("无法保留文件的所有者：%w", err)
 			}
 		}
 		// chown and writing can clear set-id bits; chmod must be last.
@@ -233,7 +280,7 @@ type markdownLinkedFile interface {
 
 func installLinkedMarkdown(parent *os.File, name, temp string, f markdownLinkedFile, expected markdownSnapshot, metadata os.FileInfo, text string) (keepTemp bool, err error) {
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return false, fmt.Errorf("无法锁定 Markdown 文件，请稍后保存：%w", err)
+		return false, fmt.Errorf("无法锁定文件，请稍后保存：%w", err)
 	}
 	defer unix.Flock(int(f.Fd()), unix.LOCK_UN)
 	check := func(revision string) (markdownSnapshot, error) {
@@ -316,21 +363,25 @@ func installLinkedMarkdown(parent *os.File, name, temp string, f markdownLinkedF
 	return false, nil
 }
 
-func (s *Server) saveMarkdownContent(w http.ResponseWriter, r *http.Request) {
-	res, err := s.markdownPath(r)
+func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
+	res, err := e.resolve(r)
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	var body struct {
-		Text *string `json:"text"`
+		Text *json.RawMessage `json:"text"`
 	}
 	if err := decodeStrict(r, 6*markdownMaxBytes+1024, &body); err != nil {
 		fail(w, err)
 		return
 	}
-	if body.Text == nil || len(*body.Text) > markdownMaxBytes || !utf8.ValidString(*body.Text) || strings.IndexByte(*body.Text, 0) >= 0 {
-		fail(w, invalid("需要不超过 1 MiB 的 UTF-8 Markdown text"))
+	// encoding/json replaces malformed UTF-8 when decoding into a string.
+	// Reject it before decoding so a save never silently changes the draft.
+	var text string
+	if body.Text == nil || !utf8.Valid(*body.Text) || json.Unmarshal(*body.Text, &text) != nil ||
+		len(text) > markdownMaxBytes || strings.IndexByte(text, 0) >= 0 {
+		fail(w, invalid("text 必须是不超过 1 MiB 的 UTF-8 文本"))
 		return
 	}
 	expected := r.Header.Get("If-Match")
@@ -352,16 +403,21 @@ func (s *Server) saveMarkdownContent(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	linked := st.Sys().(*syscall.Stat_t).Nlink > 1
+	if linked && !e.markdownOnly {
+		fail(w, workspace.ErrForbidden)
+		return
+	}
 	if current.Revision != expected {
 		markdownConflict(w, current)
 		return
 	}
-	if current.Text == *body.Text {
+	if current.Text == text {
 		writeJSON(w, http.StatusOK, current)
 		return
 	}
 	if st.Mode().Perm()&0222 == 0 {
-		writeError(w, http.StatusForbidden, errors.New("Markdown 文件为只读，无法保存"))
+		writeError(w, http.StatusForbidden, errors.New("文件为只读，无法保存"))
 		return
 	}
 	// Opening without truncate checks actual write permission (including ACLs),
@@ -370,7 +426,7 @@ func (s *Server) saveMarkdownContent(w http.ResponseWriter, r *http.Request) {
 	f, err := openMarkdownAt(parent, name, unix.O_RDWR)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
-			writeError(w, http.StatusForbidden, fmt.Errorf("Markdown 文件不可写，无法保存：%w", err))
+			writeError(w, http.StatusForbidden, fmt.Errorf("文件不可写，无法保存：%w", err))
 		} else {
 			fail(w, err)
 		}
@@ -386,7 +442,6 @@ func (s *Server) saveMarkdownContent(w http.ResponseWriter, r *http.Request) {
 		markdownConflict(w, opened)
 		return
 	}
-	linked := st.Sys().(*syscall.Stat_t).Nlink > 1
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		fail(w, err)
@@ -398,7 +453,7 @@ func (s *Server) saveMarkdownContent(w http.ResponseWriter, r *http.Request) {
 	if !linked {
 		stageMetadata = st
 	}
-	if err := stageMarkdown(parent, temp, *body.Text, stageMetadata); err != nil {
+	if err := stageMarkdown(parent, temp, text, stageMetadata); err != nil {
 		fail(w, err)
 		return
 	}
@@ -418,7 +473,7 @@ func (s *Server) saveMarkdownContent(w http.ResponseWriter, r *http.Request) {
 	}
 	// Resolve the public path again: a symlink retargeted while staging must
 	// not save into the old target under a different identity.
-	resolved, err := s.markdownPath(r)
+	resolved, err := e.resolve(r)
 	if err != nil || resolved.Real != res.Real {
 		if err == nil {
 			err = workspace.ErrForbidden
@@ -427,9 +482,9 @@ func (s *Server) saveMarkdownContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if linked {
-		keepTemp, err = installLinkedMarkdown(parent, name, temp, f, current, st, *body.Text)
+		keepTemp, err = installLinkedMarkdown(parent, name, temp, f, current, st, text)
 	} else {
-		keepTemp, err = installMarkdown(parent, name, temp, expected, markdownRevision([]byte(*body.Text)), st)
+		keepTemp, err = installMarkdown(parent, name, temp, expected, markdownRevision([]byte(text)), st)
 	}
 	if err != nil {
 		var changed *markdownChanged
@@ -446,7 +501,7 @@ func (s *Server) saveMarkdownContent(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, markdownSnapshot{Text: *body.Text, Revision: markdownRevision([]byte(*body.Text))})
+	writeJSON(w, http.StatusOK, markdownSnapshot{Text: text, Revision: markdownRevision([]byte(text))})
 }
 
 // The file editor and loom-bridge share the exact vendored Mermaid release.

@@ -114,8 +114,12 @@ func (s *Server) registerFileAndGitRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/redact/spans", s.redactSpans)
 	mux.HandleFunc("GET /api/files/writer", s.FileWriter) // FT85-01
 	mux.HandleFunc("GET /api/files/tree", s.fileTree)
-	mux.HandleFunc("GET /api/files/content", s.markdownContent)
-	mux.HandleFunc("PUT /api/files/content", s.saveMarkdownContent)
+	markdown := fileEditor{server: s, markdownOnly: true}
+	text := fileEditor{server: s}
+	mux.HandleFunc("GET /api/files/content", markdown.content)
+	mux.HandleFunc("PUT /api/files/content", markdown.save)
+	mux.HandleFunc("GET /api/files/text", text.content)
+	mux.HandleFunc("PUT /api/files/text", text.save)
 	mux.HandleFunc("GET /api/files/mermaid.js", s.markdownMermaid)
 	mux.HandleFunc("GET /api/files/search", s.fileSearch)
 	mux.HandleFunc("GET /api/git/status", s.gitStatus)
