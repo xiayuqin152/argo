@@ -291,7 +291,7 @@ public enum HostLayoutBootstrap {
 public enum HostLayoutSanitizer {
     static let uiKeys: Set<String> = [
         "ctx", "contexts", "sizes", "sidebarHidden", "selected", "moreOpen",
-        "moreTouched", "collapsed", "follow", "browser", "wsCollapsed", "editorState",
+        "moreTouched", "collapsed", "follow", "browser", "wsCollapsed", "editorState", "floatingTerminal",
     ]
     static let sensitiveKeys: Set<String> = [
         "token", "cookie", "cookies", "authorization", "password", "passwd", "secret",
@@ -407,6 +407,8 @@ public enum HostLayoutSanitizer {
                     if let b = v as? Bool { clean[k] = b }
                 }
                 out[key] = clean
+            case "floatingTerminal":
+                if let object = raw[key] as? [String: Any], let pane = floatingTerminal(object) { out[key] = pane }
             case "browser":
                 guard let object = raw[key] as? [String: Any], let safe = safeValue(object) else { return nil }
                 out[key] = safe
@@ -421,6 +423,26 @@ public enum HostLayoutSanitizer {
         if out["contexts"] == nil { out["contexts"] = [String: Any]() }
         guard jsonBytes(out) <= HostLayoutStore.maxBytes else { return nil }
         return out
+    }
+
+    // Retain only the pane location. Its process and output belong to the host.
+    static func floatingTerminal(_ object: [String: Any]) -> [String: Any]? {
+        var clean: [String: Any] = [:]
+        for key in ["hostID", "ws", "id", "ctx"] {
+            guard let text = object[key] as? String, !text.isEmpty, text.count <= maxString,
+                  text.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            clean[key] = text
+        }
+        guard let rect = object["rect"] as? [String: Any] else { return nil }
+        var frame: [String: Double] = [:]
+        for key in ["x", "y", "width", "height"] {
+            guard let n = number(rect[key])?.doubleValue, n.isFinite,
+                  (key == "x" || key == "y" || n > 0) else { return nil }
+            frame[key] = n
+        }
+        clean["rect"] = frame
+        clean["collapsed"] = object["collapsed"] as? Bool ?? false
+        return clean
     }
 
     static func safeValue(_ value: Any, depth: Int = 0) -> Any? {

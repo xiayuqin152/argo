@@ -30,8 +30,7 @@ final class CommandMenuTests: XCTestCase {
         let address = try XCTUnwrap(CommandMenu.edit.first { $0.id == "sendToAgent" })
         XCTAssertEqual(address.key, "l")
         XCTAssertEqual(address.modifiers, [.command])
-        // The page has no sendToAgent command; the menu item's visible effect
-        // is focusing the browser's address bar, and the title says that (F15).
+        // The same key quotes the selection when reading code.
         XCTAssertEqual(address.title, "聚焦地址栏")
         XCTAssertFalse(address.title.contains("发送到 Agent"))
     }
@@ -64,7 +63,7 @@ final class CommandMenuTests: XCTestCase {
         let go = CommandMenu.go.map(\.id)
         XCTAssertEqual(go.firstIndex(of: "nextAttention"), go.firstIndex(of: "overview").map { $0 + 1 })
         // FT42-02: 「编辑」 gains 「引用给 Agent」 (⇧⌘L) for the native browser view.
-        XCTAssertEqual(CommandMenu.all.count, 6 + 6 + 16 + 15 + 1 + 9 + 6 + 2)
+        XCTAssertEqual(CommandMenu.all.count, 6 + 6 + 16 + 13 + 1 + 9 + 6 + 2)
     }
 
     // UX-C03: 「前往」 has 「回到上一个终端」 on the page's ⌃⌘\ (Mod+Ctrl+\), a
@@ -89,7 +88,7 @@ final class CommandMenuTests: XCTestCase {
             ("sessionLibrary", "历史会话…", "h", [.command, .shift]),
             ("focusTerminal", "聚焦终端", "`", [.command, .control]),
             ("focusSidebar", "聚焦侧栏", "s", [.command, .control]),
-            ("toggleCodeFocus", "编辑器专注模式", "e", [.command, .shift]),
+            ("focusFiles", "聚焦文件树", "e", [.command, .shift]),
             ("splitTerminalDown", "向下拆分终端", "d", [.command, .shift]),
             ("broadcastInput", "广播输入到本标签的所有终端", "i", [.command, .option]),
         ] {
@@ -109,7 +108,8 @@ final class CommandMenuTests: XCTestCase {
             ("terminalHints", "u", [.command, .shift]),
             ("reopenClosedTerminal", "t", [.command, .shift]),
             ("toggleSidebar", "b", [.command, .shift]),
-            ("toggleCode", "b", [.command]),
+            ("workspaceFiles", "b", [.command]),
+            ("quickOpen", "p", [.command]),
             ("switchContext", "k", [.command]),
             ("settingsPanel", ",", [.command]),
             ("browserZoomIn", "=", [.command]),
@@ -154,12 +154,12 @@ final class CommandMenuTests: XCTestCase {
         XCTAssertEqual(CommandMenu.aliases.map(\.id), ["nextTab", "prevTab"])
     }
 
-    func testCommandScriptRespectsNativeBrowserAndEditorFocus() throws {
+    func testCommandScriptRespectsNativeBrowserAndFilePreviewFocus() throws {
         guard let node = ["/usr/bin/node", "/usr/local/bin/node"].first(where: FileManager.default.isExecutableFile(atPath:)) else {
             throw XCTSkip("node not installed")
         }
         let focus = ["type": "focus", "pane": "browser:b1", "tab": "tab1", "ws": "ws1"]
-        func run(_ id: String, editor: Bool = false, shortcut: Bool = true,
+        func run(_ id: String, preview: Bool = false, file: Bool = false, shortcut: Bool = true,
                  browser: Bool = false, accepted: Bool = true, command: Bool = true, control: Bool = false,
                  reject: [String] = []) throws -> String {
             let script = CommandMenu.script(id, keyDown: shortcut, command: command, control: control,
@@ -168,7 +168,7 @@ final class CommandMenuTests: XCTestCase {
             let setup = """
             const calls=[];
             const reject=new Set(\(rejected));
-            const document={activeElement:{tagName:'\(editor ? "IFRAME" : "TEXTAREA")'}};
+            const document={activeElement:{tagName:'\(preview ? "IFRAME" : "TEXTAREA")',closest:s=>s==='.file-view-pane' && \(file)}};
             const window={loom:{command:id=>{calls.push(id);return !reject.has(id)},browser:context=>{calls.push(context.pane);return \(accepted)}}};
             const handled=\(script);
             console.log(JSON.stringify({handled,calls}));
@@ -176,8 +176,8 @@ final class CommandMenuTests: XCTestCase {
             return try Fixture.run(node, ["-e", setup]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         XCTAssertEqual(try run("closeTab", browser: true), #"{"handled":true,"calls":["browser:b1","closeTab"]}"#)
-        XCTAssertEqual(try run("closeTab", editor: true, browser: true), #"{"handled":true,"calls":["browser:b1","closeTab"]}"#,
-                       "the native responder overrides the main page's stale editor focus")
+        XCTAssertEqual(try run("closeTab", preview: true, browser: true), #"{"handled":true,"calls":["browser:b1","closeTab"]}"#,
+                       "the native responder overrides the main page's stale preview focus")
         XCTAssertEqual(try run("closeTab", browser: true, accepted: false), #"{"handled":true,"calls":["browser:b1"]}"#,
                        "a stale focus must not fall back to closing a PTY/window")
         // The new browser keys: the menu announces the native view's tab first.
@@ -193,16 +193,19 @@ final class CommandMenuTests: XCTestCase {
         // ⇧⌘G is Find Previous while the find bar is open, gitPanel otherwise.
         XCTAssertEqual(try run("gitPanel"), #"{"handled":true,"calls":["browserFindPrevious"]}"#)
         XCTAssertEqual(try run("gitPanel", reject: ["browserFindPrevious"]), #"{"handled":true,"calls":["browserFindPrevious","gitPanel"]}"#)
-        for id in ["closeTab", "newTerminal", "reopenClosedTerminal", "switchContext", "find", "focusTab1", "sendToAgent", "gitPanel"] {
-            XCTAssertEqual(try run(id, editor: true), #"{"handled":true,"calls":[]}"#, id)
+        for id in ["closeTab", "workspaceFiles", "quickOpen", "focusFiles"] {
+            XCTAssertEqual(try run(id, preview: true, file: true), #"{"handled":true,"calls":["\#(id)"]}"#, id)
         }
-        XCTAssertEqual(try run("newTerminal", editor: true, shortcut: false), #"{"handled":true,"calls":["newTerminal"]}"#,
+        for id in ["closeTab", "newTerminal", "reopenClosedTerminal", "switchContext", "find", "focusTab1", "sendToAgent", "gitPanel"] {
+            XCTAssertEqual(try run(id, preview: true), #"{"handled":true,"calls":[]}"#, id)
+        }
+        XCTAssertEqual(try run("newTerminal", preview: true, shortcut: false), #"{"handled":true,"calls":["newTerminal"]}"#,
                        "an explicit menu click can invoke a workspace command")
-        XCTAssertEqual(try run("newTerminal", editor: true, command: false), #"{"handled":true,"calls":["newTerminal"]}"#,
+        XCTAssertEqual(try run("newTerminal", preview: true, command: false), #"{"handled":true,"calls":["newTerminal"]}"#,
                        "Return/Space selecting a native menu item is not a Command shortcut")
-        XCTAssertEqual(try run("newTerminal", editor: true, control: true), #"{"handled":true,"calls":["newTerminal"]}"#,
-                       "Control-Command globals remain available inside the editor")
+        XCTAssertEqual(try run("newTerminal", preview: true, control: true), #"{"handled":true,"calls":["newTerminal"]}"#,
+                       "Control-Command globals remain available inside previews")
         XCTAssertEqual(try run("find"), #"{"handled":true,"calls":["find"]}"#)
-        XCTAssertEqual(try run("settingsPanel", editor: true), #"{"handled":true,"calls":["settingsPanel"]}"#)
+        XCTAssertEqual(try run("settingsPanel", preview: true), #"{"handled":true,"calls":["settingsPanel"]}"#)
     }
 }

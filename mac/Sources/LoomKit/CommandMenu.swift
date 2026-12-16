@@ -44,17 +44,12 @@ public enum CommandMenu {
     ]
 
     public static let edit: [WebCommandSpec] = [
-        // What the key actually does here: focus the browser's address bar when
-        // a browser pane has the keyboard. The page's sendToAgent id remains the
-        // fallback (an editor extension registers it); the title must not claim
-        // it (F15).
+        // ⌘L focuses the address bar in a browser or quotes selected code.
         WebCommandSpec(id: "sendToAgent", title: "聚焦地址栏", key: "l", modifiers: [.command]),
         // The page routes this to the browser's in-page find bar or, elsewhere,
         // to the terminal search (termsrch.js).
         WebCommandSpec(id: "find", title: "查找", key: "f", modifiers: [.command]),
         WebCommandSpec(id: "browserFindNext", title: "查找下一个", key: "g", modifiers: [.command]),
-        // EX1-07: the focused Agent's composer; ⇧⌘M stays VS Code's Problems
-        // inside the editor (the menu consumes it there, see script()).
         WebCommandSpec(id: "agentComposer", title: "打开 Agent 多行输入框", key: "m", modifiers: [.command, .shift]),
         // EX1-08: letters on the focused terminal's visible links (termhints.js).
         WebCommandSpec(id: "terminalHints", title: "链接提示：用键盘打开终端里的链接", key: "u", modifiers: [.command, .shift]),
@@ -161,7 +156,7 @@ public enum CommandMenu {
     /// without falling back to closing the window or a previously focused PTY.
     public static func script(_ id: String, keyDown: Bool, command: Bool, control: Bool, browserFocus: [String: String]? = nil) -> String {
         // Return/Space selecting a menu item is an explicit menu invocation.
-        let respectEditorFocus = keyDown && command && !control
+        let respectPreviewFocus = keyDown && command && !control
         guard let payload = BrowserFrames.encode(["id": id, "focus": (browserFocus as Any?) ?? NSNull()]) else { return "false" }
         return """
         (function() {
@@ -174,7 +169,8 @@ public enum CommandMenu {
             // is consumed rather than falling back to a PTY or the window.
             if (typeof shell.browser !== 'function' || shell.browser(focus) !== true) return true;
           }
-          if (!focus && \(respectEditorFocus) && document.activeElement?.tagName === 'IFRAME' && id !== 'settingsPanel') return true;
+          if (!focus && \(respectPreviewFocus) && document.activeElement?.tagName === 'IFRAME'
+              && !document.activeElement.closest('.file-view-pane') && id !== 'settingsPanel') return true;
           // ⌘L is the address bar when a browser pane has focus (including the
           // native view just announced above); elsewhere it is still the page's
           // sendToAgent command.

@@ -96,10 +96,6 @@ public final class DesktopRegistrationCoordinator {
     public var onOpen: (() -> Void)?
     /// A reply from the server: hostID, ok, message.
     public var onReply: ((UUID?, Bool, String?) -> Void)?
-    /// An E_host credential instruction. The cookie travels only on this
-    /// Bearer-authenticated connection; the window installs it before the page
-    /// loads the iframe.
-    public var onEditor: ((EditorCredentials) -> Void)?
     /// The registration connection exhausted its automatic budget.
     public var onStopped: ((String) -> Void)?
 
@@ -268,11 +264,6 @@ public final class DesktopRegistrationCoordinator {
     private func received(_ text: String) {
         guard let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        if let credentials = EditorCredentials(message: object) {
-            onEditor?(credentials)
-            // The server sends its ordinary result right after the editor
-            // event; this one reached a valid host, so no failure is reported.
-        }
         let ok = object["ok"] as? Bool ?? false
         let message = object["message"] as? String
         let hostID = (object["hostID"] as? String).flatMap(UUID.init(uuidString:))

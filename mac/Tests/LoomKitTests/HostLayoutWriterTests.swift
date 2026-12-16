@@ -30,7 +30,7 @@ final class HostLayoutWriterTests: XCTestCase {
         let tab: [String: Any] = ["id": "tab-1", "focus": "terminal:t1",
                                   "tree": ["k": "terminal", "id": "t1"] as [String: Any]]
         return ["ctx": ctx, "contexts": [ctx: ["tabs": [tab], "active": "tab-1"] as [String: Any]] as [String: Any],
-                "sizes": ["sidebar": 260, "code": 0.4] as [String: Any], "codeHidden": hidden]
+                "sizes": ["sidebar": 260] as [String: Any], "sidebarHidden": hidden]
     }
 
     private func snapshot(_ workspaces: [String: (at: Int, ui: [String: Any])], host: UUID? = nil,
@@ -80,7 +80,7 @@ final class HostLayoutWriterTests: XCTestCase {
         XCTAssertEqual(ctx(r, "w1"), "root:/a", "an untouched workspace keeps its record")
         XCTAssertEqual(ctx(r, "w3"), "root:/c")
         XCTAssertEqual(ctx(r, "w2"), "root:/b2")
-        XCTAssertEqual((workspaces(r)["w2"]?["ui"] as? [String: Any])?["codeHidden"] as? Bool, true)
+        XCTAssertEqual((workspaces(r)["w2"]?["ui"] as? [String: Any])?["sidebarHidden"] as? Bool, true)
         XCTAssertEqual(workspaces(r)["w2"]?["savedAt"] as? Int, 40)
         XCTAssertEqual(r?["lastWs"] as? String, "w2")
         XCTAssertEqual(r?["savedAt"] as? Int, 40)

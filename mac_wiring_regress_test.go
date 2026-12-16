@@ -157,42 +157,20 @@ func TestMacShellWiringRoundTwo(t *testing.T) {
 	requireContains(t, browserTabs, purge, "completion(error)")
 }
 
-// Editor E_host lifecycle (E9/E7): the origin is retired with the host, its// cookie is deleted from the shared store, and iframe navigation is bound to
-// the initiating frame. Removing any line below turns this test red.
-func TestEditorOriginRetirementWiring(t *testing.T) {
-	const (
-		center = "Loom/HostSessionCenter.swift"
-		window = "Loom/LoomWindow.swift"
-	)
-	cs := readMacSource(t, center)
-	reg := sectionFrom(t, center, cs, "session.core.onRegistration = {", 12)
-	for _, want := range []string{"retireEditorOrigin(id)", "retireEditorOrigin(registration.hostID)"} {
-		requireContains(t, center, reg, want)
-	}
-	remove := sectionFrom(t, center, cs, "func remove(_ id: UUID) {", 8)
-	requireContains(t, center, remove, "retireEditorOrigin(id)")
-	retire := sectionFrom(t, center, cs, "private func retireEditorOrigin(_ id: UUID) {", 5)
-	requireContains(t, center, retire, "onEditorOriginRetired?(id, origin)")
-	prune := sectionFrom(t, center, cs, "private func publish() {", 8)
-	requireContains(t, center, prune, "retireEditorOrigin(id)")
-
+// Repository previews never inherit the workspace page's native permissions.
+func TestWorkspaceOriginWiring(t *testing.T) {
+	const window = "Loom/LoomWindow.swift"
 	lw := readMacSource(t, window)
-	hook := sectionFrom(t, window, lw, "HostSessionCenter.shared.onEditorOriginRetired", 3)
-	requireContains(t, window, hook, "deleteEditorCookie(origin)")
-	del := sectionFrom(t, window, lw, "private func deleteEditorCookie(_ origin: String) {", 12)
-	for _, want := range []string{"loom_editor_\\(port)", "getAllCookies", "store.delete(cookie"} {
-		requireContains(t, window, del, want)
-	}
 	requireContains(t, window, lw, "private var committedLocalOrigin: String?")
 	commit := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!)", "\n    }")
-	requireContains(t, window, commit, "if let origin = webView.url.flatMap(EditorOrigins.origin(of:))")
+	requireContains(t, window, commit, "if let origin = webView.url.flatMap(WorkspaceOrigin.origin(of:))")
 	requireContains(t, window, commit, "committedLocalOrigin = origin")
 
 	policy := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async", "\n    }")
 	for _, want := range []string{
-		"sourceEditor", "currentEditor", "pageOrigin", "acceptsFrame(isMainFrame: false",
-		"Self.frameOrigin(action.sourceFrame)", "action.targetFrame.flatMap(Self.frameOrigin)",
-		"EditorOrigins.allowsAboutFrame(", "EditorOrigins.targetsLocalPort(url, port: session.localPort)",
+		"Self.frameOrigin(action.sourceFrame)", "FilePreviewNavigation.allowsBlobFrame(",
+		"action.sourceFrame.isMainFrame, let local, source == local",
+		"WorkspaceOrigin.allowsAboutFrame(", "WorkspaceOrigin.targetsLocalPort(url, port: session.localPort)",
 		"action.sourceFrame.isMainFrame && (source == nil || sameLocal || source == committedLocalOrigin)",
 		"return sameLocal ? .allow : .cancel",
 	} {
@@ -203,28 +181,23 @@ func TestEditorOriginRetirementWiring(t *testing.T) {
 
 	frameOrigin := sectionUntil(t, window, lw, "private static func frameOrigin(_ frame: WKFrameInfo) -> String? {", "\n    }")
 	requireContains(t, window, frameOrigin, "frame.securityOrigin")
-	requireContains(t, window, frameOrigin, "EditorOrigins.origin(protocol: origin.protocol, host: origin.host, port: origin.port)")
+	requireContains(t, window, frameOrigin, "WorkspaceOrigin.origin(protocol: origin.protocol, host: origin.host, port: origin.port)")
 	requireNotContains(t, window, frameOrigin, "request.url")
 
 	popup := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,", "\n    }")
 	for _, want := range []string{
-		"EditorOrigins.targetsLocalPort(url, port: session.localPort)",
-		"EditorOrigins.resolvePopupHost(",
-		"HostSessionCenter.shared.editorHostID(forOrigin:",
-		"openLink(url, action.modifierFlags, host: targetHost)",
+		"WorkspaceOrigin.targetsLocalPort(url, port: session.localPort)",
+		"guard trustedWorkspaceFrame(action.sourceFrame) else { return nil }",
+		"openLink(url, action.modifierFlags)",
 	} {
 		requireContains(t, window, popup, want)
 	}
 	requireNotContains(t, window, popup, `url.host == "127.0.0.1" && url.port == session.localPort`)
 
 	panelHelper := sectionUntil(t, window, lw, "private func jsPanelMessage(_ message: String, initiatedByFrame frame: WKFrameInfo) -> String? {", "\n    }")
-	for _, want := range []string{
-		"EditorOrigins.resolvePanelMessage(",
-		"sourceOrigin: Self.frameOrigin(frame)",
-		"HostSessionCenter.shared.editorHostName(forOrigin: $0)",
-	} {
-		requireContains(t, window, panelHelper, want)
-	}
+	requireContains(t, window, panelHelper, "trustedWorkspaceFrame(frame) ? message : nil")
+	trusted := sectionUntil(t, window, lw, "private func trustedWorkspaceFrame(", "\n    }")
+	requireContains(t, window, trusted, "WorkspaceOrigin.trustedMainFrame(isMainFrame: frame.isMainFrame, sourceOrigin: Self.frameOrigin(frame)")
 
 	uiSection := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage", "private func showJSModalAlert(")
 	for _, want := range []string{
@@ -234,10 +207,6 @@ func TestEditorOriginRetirementWiring(t *testing.T) {
 	} {
 		requireContains(t, window, uiSection, want)
 	}
-	requireNotContains(t, window, uiSection, "editorHostName(for: frame.request.url)")
-	requireNotContains(t, window, uiSection, "EditorOrigins.panelMessage(")
-
-	requireContains(t, center, cs, "func editorHostID(forOrigin origin: String?) -> UUID?")
 }
 
 // R1: the page learns the browser egress that is actually applied, not the
@@ -385,7 +354,7 @@ func TestForwardedSystemOpenWiring(t *testing.T) {
 	openPort := sectionFrom(t, window, lw, `case "openPort":`, 10)
 	requireContains(t, window, openPort, `path: body["path"] as? String`)
 	requireContains(t, window, openPort, `secure: body["secure"] as? Bool == true`)
-	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags, host: UUID? = nil) {", 24)
+	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags) {", 24)
 	// U159: openLink needs the target host's own session (no fallback to this Mac's).
 	requireContains(t, window, link, "BrowserEgress.systemOpen(url: url, remote: !routed.isLocal)")
 	requireContains(t, window, link, "case .refused(let reason):")
@@ -500,8 +469,8 @@ func TestLoopbackEntriesWiring(t *testing.T) {
 	requireContains(t, hs, sectionFrom(t, hs, h, "private func startBrowserHost() {", 4), "BrowserHostConnection(port: localPort, token: token, tabs: tabs,")
 
 	lw := readMacSource(t, window)
-	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags, host: UUID? = nil) {", 25)
-	requireContains(t, window, link, "let targetHost = host ?? focusedHost")
+	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags) {", 25)
+	requireContains(t, window, link, "let targetHost = focusedHost")
 	requireContains(t, window, link, "browsers[targetHost]?.openUserTab(url)")
 	requireNotContains(t, window, link, "?? browsers[hostID]")
 	requireContains(t, window, link, "guard let routed = bound[targetHost] else { return }")
