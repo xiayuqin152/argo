@@ -132,6 +132,11 @@ assert_persistent() {
 os=Linux machine=x86_64 download=ok install_status=0 setup_status=0
 run_installer 'offline help' 0 --help
 grep -Fq -- '--binary' "$work/stdout" || fail 'missing installer help'
+if grep -Fq -- '--vscode-tarball' "$work/stdout"; then
+    fail 'help advertises the retired editor tarball'
+fi
+assert_no_download
+run_installer 'retired editor tarball' 2 --vscode-tarball 'offline files/editor.tar.gz'
 assert_no_download
 run_installer 'missing proxy' 2 --host example --proxy
 assert_no_download
