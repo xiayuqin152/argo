@@ -7,6 +7,31 @@ import (
 	"testing"
 )
 
+func TestRootContextFollowsNestedAliases(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "src", "module")
+	alias := filepath.Join(t.TempDir(), "selected")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	w := Workspace{Roots: []Root{{Path: base}, {Path: alias}}}
+	for _, cwd := range []string{dir, alias, dir + "/missing", alias + "/../module"} {
+		if key, root := w.RootContext(cwd); key != "root:"+alias || root != alias {
+			t.Errorf("RootContext(%q) = %q, %q, want nested alias", cwd, key, root)
+		}
+	}
+	w.Roots = append(w.Roots, Root{Path: dir})
+	if _, root := w.RootContext(alias); root != alias {
+		t.Errorf("historical alias changed to %q", root)
+	}
+	if !Within(dir, "/") || Within("relative", "/") {
+		t.Error("filesystem root must contain only absolute descendants")
+	}
+}
+
 func TestResolveFollowsSymlinksBeforeTheRootCheck(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "root")
@@ -30,7 +55,10 @@ func TestResolveFollowsSymlinksBeforeTheRootCheck(t *testing.T) {
 			t.Errorf("%s: %v", p, err)
 		}
 	}
-	for _, p := range []string{alias + "/link/x", alias + "/link", alias + "/dangling", alias + "/../out/x", out + "/x", "/", base} {
+	if got, err := w.Resolve(alias + "/sub/../in/"); err != nil || got.Path != alias+"/in" {
+		t.Errorf("lost alias: %+v, %v", got, err)
+	}
+	for _, p := range []string{alias + "/link/x", alias + "/link", alias + "/link/..", alias + "/dangling", alias + "/../out/x", out + "/x", "/", base} {
 		if _, err := w.Resolve(p); !errors.Is(err, ErrForbidden) {
 			t.Errorf("%s: %v, want forbidden", p, err)
 		}

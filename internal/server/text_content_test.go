@@ -106,12 +106,18 @@ func testContentRevisionAndScope(t *testing.T, endpoint, ext string) {
 		map[string]string{"text": strings.Repeat("x", textMaxBytes+1)},
 		map[string]string{"text": "\x00"},
 		json.RawMessage("{\"text\":\"\xff\"}"),
+		json.RawMessage(`{"text":"\ud83d"}`),
+		json.RawMessage(`{"text":"\ude00"}`),
+		json.RawMessage(`{"text":"\uD83D\\uDE00"}`),
 		map[string]string{"other": "x"},
 		map[string]any{"text": nil},
 	} {
 		if w := e.do("PUT", target(p), body, bearer, match(saved.Revision)); w.Code != 400 {
 			t.Fatalf("invalid save: %d %s", w.Code, w.Body)
 		}
+	}
+	if b, err := os.ReadFile(p); err != nil || string(b) != next {
+		t.Fatalf("invalid save changed disk: %q %v", b, err)
 	}
 	if err := os.Chmod(p, 0444); err != nil {
 		t.Fatal(err)
@@ -138,6 +144,13 @@ func testContentRevisionAndScope(t *testing.T, endpoint, ext string) {
 	if w := e.do("PUT", target(p), map[string]string{"text": "evil"}, match(saved.Revision)); w.Code != 401 {
 		t.Fatalf("unauthenticated write: %d", w.Code)
 	}
+	body := json.RawMessage(`{"text":"中文😀\ud83D\uDE00\\ud83d�\ufffd"}`)
+	if w := e.do("PUT", target(p), body, bearer, match(saved.Revision)); w.Code != 200 {
+		t.Fatalf("valid escapes: %d %s", w.Code, w.Body)
+	}
+	if b, err := os.ReadFile(p); err != nil || string(b) != "中文😀😀\\ud83d\ufffd\ufffd" {
+		t.Fatalf("escaped save: %q %v", b, err)
+	}
 	if paths, err := filepath.Glob(filepath.Join(root, ".argo-markdown-*")); err != nil || len(paths) != 0 {
 		t.Fatalf("staging files leaked: %v %v", paths, err)
 	}
@@ -146,12 +159,13 @@ func testContentRevisionAndScope(t *testing.T, endpoint, ext string) {
 func TestTextContentPaths(t *testing.T) {
 	e, root, ws := newExplorerEnv(t)
 	target := func(endpoint, name string) string {
-		return "/api/files/" + endpoint + "?ws=" + ws + "&path=" + url.QueryEscape(filepath.Join(root, name))
+		// Keep ".." in the request so the server must resolve directory links.
+		return "/api/files/" + endpoint + "?ws=" + ws + "&path=" + url.QueryEscape(root+"/"+name)
 	}
 	const original = "existing\n"
 	match := func(r *http.Request) { r.Header.Set("If-Match", textRevision([]byte(original))) }
 	for _, name := range []string{
-		"Makefile", ".gitignore", "script.js", "repo/.git/config", "repo/.git/HEAD",
+		"Makefile", ".gitignore", "script.js", "notes.txt", "repo/.git/config", "repo/.git/HEAD",
 		"worktree/.git", "nested/.Git/HEAD", "bare/HEAD", "bare/refs/heads/main",
 	} {
 		write(t, filepath.Join(root, name), original)
@@ -165,7 +179,18 @@ func TestTextContentPaths(t *testing.T) {
 	if err := unix.Mkfifo(filepath.Join(root, "pipe"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for link, dest := range map[string]string{"alias.md": "repo/.git/config", "build.md": "Makefile", ".git": ".gitignore"} {
+	// Give every notes.txt the same revision so If-Match cannot mask a wrong target.
+	outside := t.TempDir()
+	for _, dir := range []string{filepath.Join(root, "project"), outside} {
+		if err := os.MkdirAll(filepath.Join(dir, "src"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, "notes.txt"), original)
+	}
+	for link, dest := range map[string]string{
+		"alias.md": "repo/.git/config", "build.md": "Makefile", ".git": ".gitignore",
+		"current": "project/src", "escape": filepath.Join(outside, "src"),
+	} {
 		if err := os.Symlink(dest, filepath.Join(root, link)); err != nil {
 			t.Fatal(err)
 		}
@@ -178,6 +203,8 @@ func TestTextContentPaths(t *testing.T) {
 		{"content", "script.js", 400},
 		{"content", "build.md", 400},
 		{"text", "missing", 404},
+		{"text", "escape/../notes.txt", 403},
+		{"text", "missing/../notes.txt", 403},
 		{"text", "repo", 403},
 		{"text", "pipe", 403},
 		{"text", "repo/.git/config", 403},
@@ -202,15 +229,24 @@ func TestTextContentPaths(t *testing.T) {
 	for _, tc := range []struct{ path, real, next string }{
 		{"build.md", "Makefile", strings.Repeat("é", textMaxBytes/2)},
 		{".gitignore", ".gitignore", ""},
+		{"current/../notes.txt", "project/notes.txt", "edited"},
 	} {
 		w := e.do("PUT", target("text", tc.path), map[string]string{"text": tc.next}, bearer, match)
 		if w.Code != 200 {
 			t.Fatalf("save %s: %d %s", tc.path, w.Code, w.Body)
 		}
 		var saved textSnapshot
-		e.api("GET", target("text", tc.real), nil, &saved)
+		e.api("GET", target("text", tc.path), nil, &saved)
 		if saved.Text != tc.next || saved.Revision != textRevision([]byte(tc.next)) {
 			t.Fatalf("non-exact save: %s", tc.path)
+		}
+		if b, err := os.ReadFile(filepath.Join(root, tc.real)); err != nil || string(b) != tc.next {
+			t.Fatalf("wrong save target for %s: %v", tc.path, err)
+		}
+	}
+	for _, dir := range []string{root, outside} {
+		if b, err := os.ReadFile(filepath.Join(dir, "notes.txt")); err != nil || string(b) != original {
+			t.Fatalf("changed unrelated notes.txt in %s: %q %v", dir, b, err)
 		}
 	}
 }

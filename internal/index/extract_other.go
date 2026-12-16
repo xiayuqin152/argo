@@ -9,25 +9,24 @@ import (
 // ---- Python ----------------------------------------------------------------
 
 var (
-	pyDef    = regexp.MustCompile(`^(?:async\s+)?def\s+([A-Za-z_]\w*)`)
-	pyClass  = regexp.MustCompile(`^class\s+([A-Za-z_]\w*)`)
-	pyAssign = regexp.MustCompile(`^([A-Za-z_]\w*)\s*(?::[^=]*)?=[^=]`)
+	pyDef    = regexp.MustCompile(`^(?:async\s+)?def\s+(` + unicodeID + `)` + declEnd)
+	pyClass  = regexp.MustCompile(`^class\s+(` + unicodeID + `)` + declEnd)
+	pyAssign = regexp.MustCompile(`^(` + unicodeID + `)\s*(?:=[^=]|:\s*[^=\s])`)
 )
 
 // extractPython follows indentation. Lines inside an open bracket are
 // continuation lines and never start a declaration; docstrings are blanked.
 func extractPython(e *emitter, src []byte) {
 	clean := blank(src, pySyntax)
-	ls, starts := lines(clean)
 	type frame struct {
 		indent int
-		name   string
 		class  bool
 		cont   string
 	}
 	var stack []frame
 	depth := 0
-	for i, raw := range ls {
+	for i, start := range e.lineStarts {
+		raw := e.line(clean, i)
 		atStart := depth == 0
 		for _, c := range raw {
 			switch c {
@@ -43,7 +42,8 @@ func extractPython(e *emitter, src []byte) {
 			continue
 		}
 		l, ind := trimIndent(raw)
-		if len(bytes.TrimSpace(l)) == 0 || l[0] == '@' {
+		// The closing quotes of a docstring can be less indented than its class.
+		if len(bytes.TrimSpace(l)) == 0 || l[0] == '@' || l[0] == '"' || l[0] == '\'' {
 			continue
 		}
 		for len(stack) > 0 && stack[len(stack)-1].indent >= ind {
@@ -57,7 +57,7 @@ func extractPython(e *emitter, src []byte) {
 			inClass = top.class
 			inFunc = !top.class
 		}
-		base := starts[i] + ind
+		base := start + ind
 		if hasRE2Word(l, "def") || hasRE2Word(l, "async") {
 			if m := pyDef.FindSubmatchIndex(l); m != nil {
 				name := string(l[m[2]:m[3]])
@@ -72,7 +72,7 @@ func extractPython(e *emitter, src []byte) {
 				if cont != "" {
 					nextCont = cont + "." + name
 				}
-				stack = append(stack, frame{ind, name, false, nextCont})
+				stack = append(stack, frame{ind, false, nextCont})
 				continue
 			}
 		}
@@ -86,16 +86,20 @@ func extractPython(e *emitter, src []byte) {
 				if cont != "" {
 					nextCont = cont + "." + name
 				}
-				stack = append(stack, frame{ind, name, true, nextCont})
+				stack = append(stack, frame{ind, true, nextCont})
 				continue
 			}
 		}
 		if inFunc {
 			continue
 		}
-		if eq := bytes.IndexByte(l, '='); eq > 0 && eq+1 < len(l) && l[eq+1] != '=' {
+		if bytes.IndexAny(l, "=:") > 0 {
 			if m := pyAssign.FindSubmatchIndex(l); m != nil {
 				name := string(l[m[2]:m[3]])
+				switch name {
+				case "else", "try", "except", "finally":
+					continue // one-line suite, not a type annotation
+				}
 				kind := KindVariable
 				switch {
 				case inClass:
@@ -109,35 +113,70 @@ func extractPython(e *emitter, src []byte) {
 	}
 }
 
-// ---- Java ------------------------------------------------------------------
+// ---- Java and Kotlin -------------------------------------------------------
 
-const javaMods = `(?:(?:public|protected|private|static|final|abstract|sealed|non-sealed|strictfp|synchronized|native|default|transient|volatile)\s+)*`
+// Annotations can occur between modifiers, including Kotlin use-site targets.
+const jvmAnnot = `@(?:\w+:)?[\w.\pL$]+(?:\([^)]*\))?\s*`
+const javaID = `[\pL\p{Nl}\p{Sc}\p{Pc}][\pL\p{Nl}\p{Sc}\p{Pc}\p{Nd}\p{Mn}\p{Mc}\p{Cf}]*`
+const javaTypedName = `([\w\pL$.]+(?:<.*>)?(?:\[\])*)\s+(` + javaID + `)`
 
 var (
-	javaType   = regexp.MustCompile(`^` + javaMods + `(class|interface|enum|record|@interface)\s+([A-Za-z_$][\w$]*)`)
-	javaMethod = regexp.MustCompile(`^` + javaMods + `(?:<[^>]*>\s*)?([\w$.]+(?:<.*>)?(?:\[\])*)\s+([A-Za-z_$][\w$]*)\s*\(`)
-	javaCtor   = regexp.MustCompile(`^` + javaMods + `([A-Za-z_$][\w$]*)\s*\(`)
-	javaField  = regexp.MustCompile(`^` + javaMods + `([\w$.]+(?:<.*>)?(?:\[\])*)\s+([A-Za-z_$][\w$]*)\s*(?:=|;|,)`)
-	javaEnumC  = regexp.MustCompile(`^([A-Z_][\w$]*)\s*(?:\(|,|;|\{|$)`)
-	javaAnnot  = regexp.MustCompile(`^(?:@[\w.]+(?:\([^)]*\))?\s*)+`)
+	javaMod    = regexp.MustCompile(`^(?:` + jvmAnnot + `|(?:public|protected|private|static|final|abstract|sealed|non-sealed|strictfp|synchronized|native|default|transient|volatile)\s+)`)
+	javaType   = regexp.MustCompile(`^(class|interface|enum|record|@interface)\s+(` + javaID + `)` + declEnd)
+	javaMethod = regexp.MustCompile(`^(?:<[^(){};]*>\s*)?` + javaTypedName + `\s*\(`)
+	javaCtor   = regexp.MustCompile(`^(` + javaID + `)\s*\(`)
+	javaField  = regexp.MustCompile(`^` + javaTypedName + `\s*(?:=|;|,)`)
+	javaEnumC  = regexp.MustCompile(`^([\p{Lu}\p{Lo}_][\pL\p{Nd}\p{Mn}\p{Mc}_$]*)\s*(?:\(|,|;|\{|$)`)
 )
 
 var javaNotType = map[string]bool{"return": true, "new": true, "throw": true, "else": true, "case": true, "package": true, "import": true, "yield": true, "assert": true}
 
-func extractJava(e *emitter, src []byte) {
-	clean := blank(src, javaSyntax)
-	ls, starts := lines(clean)
+func extractJVM(e *emitter, src []byte, lang Lang) {
+	sy, mod := javaSyntax, javaMod
+	if lang == LangKotlin {
+		sy, mod = kotlinSyntax, ktMod
+	}
+	clean := blank(src, sy)
 	var b braceTracker
-	for i, raw := range ls {
-		if b.canDeclare() {
-			l, ind := trimIndent(raw)
-			if m := javaAnnot.FindIndex(l); m != nil && !bytes.HasPrefix(l, []byte("@interface")) {
-				l = l[m[1]:]
-				ind += m[1]
+	depth := 0
+	for i, start := range e.lineStarts {
+		raw := e.line(clean, i)
+		if depth == 0 && b.canDeclare() {
+			l, _ := trimIndent(raw)
+			for len(l) > 0 && !hasRE2Word(l, "@interface") {
+				n := len(mod.Find(l))
+				if n == 0 {
+					break
+				}
+				l = l[n:]
 			}
-			javaLine(e, &b, l, starts[i]+ind)
+			ind := len(raw) - len(l)
+			if lang == LangKotlin {
+				ktLine(e, &b, l, start+ind, raw[:ind])
+			} else {
+				javaLine(e, &b, l, start+ind)
+			}
 		}
-		b.feed(raw)
+		// Ignore parameters and braces in annotations or default lambdas.
+		// Only val/var in a Kotlin primary constructor declare members.
+		for j, c := range raw {
+			switch {
+			case c == '(' || depth > 0 && c == '{':
+				depth++
+			case depth > 0 && (c == ')' || c == '}'):
+				depth--
+			case depth == 0 && (c == '{' || c == '}' || c == ';'):
+				b.feed(raw[j : j+1])
+			case c == 'v' && lang == LangKotlin && depth == 1 && b.hasPending && b.pending.members:
+				if m := ktCtorProp.FindSubmatchIndex(raw[j:]); m != nil && (j == 0 || !isIdentByte(raw[j-1])) {
+					cont := b.pending.name
+					if parent := b.container(); parent != "" {
+						cont = parent + "." + cont
+					}
+					e.add(string(raw[j+m[2]:j+m[3]]), KindProperty, cont, start+j+m[2])
+				}
+			}
+		}
 	}
 }
 
@@ -187,34 +226,29 @@ func javaLine(e *emitter, b *braceTracker, l []byte, base int) {
 
 // ---- Kotlin ----------------------------------------------------------------
 
-const ktMods = `(?:(?:public|private|protected|internal|open|abstract|sealed|data|enum|annotation|inner|value|inline|expect|actual|final|override|suspend|tailrec|operator|infix|external|lateinit|companion|const)\s+)*`
+const ktID = `[\pL_][\pL\p{Nd}_]*`
+const ktReceiver = `(?:<[^>]*>\s*)?(?:([\pL\p{Nd}_.]+)(?:<[^>]*>)?\??\.)?`
 
 var (
-	ktType  = regexp.MustCompile(`^` + ktMods + `(class|interface|object)\s+([A-Za-z_]\w*)`)
-	ktComp  = regexp.MustCompile(`^` + ktMods + `object\b`)
-	ktFun   = regexp.MustCompile(`^` + ktMods + `fun\s+(?:<[^>]*>\s*)?(?:([\w.]+(?:<[^>]*>)?\??)\.)?([A-Za-z_]\w*|` + "`[^`]+`" + `)\s*\(`)
-	ktProp  = regexp.MustCompile(`^` + ktMods + `(val|var)\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?([A-Za-z_]\w*)`)
-	ktAlias = regexp.MustCompile(`^(?:(?:public|private|internal)\s+)?typealias\s+([A-Za-z_]\w*)`)
+	ktMod      = regexp.MustCompile(`^(?:` + jvmAnnot + `|(?:public|private|protected|internal|open|abstract|sealed|data|enum|annotation|inner|value|inline|expect|actual|final|override|suspend|tailrec|operator|infix|external|lateinit|companion|const)\s+)`)
+	ktType     = regexp.MustCompile(`^(class|(?:fun\s+)?interface|object)\s+(` + ktID + `)` + declEnd)
+	ktComp     = regexp.MustCompile(`^object\b`)
+	ktFun      = regexp.MustCompile(`^fun\s+` + ktReceiver + `(` + ktID + "|`[^`]+`" + `)\s*\(`)
+	ktProp     = regexp.MustCompile(`^(val|var)\s+` + ktReceiver + `(` + ktID + `)` + declEnd)
+	ktCtorProp = regexp.MustCompile(`^(?:val|var)\s+(` + ktID + `)` + declEnd)
+	ktAlias    = regexp.MustCompile(`^typealias\s+(` + ktID + `)` + declEnd)
 )
 
-func extractKotlin(e *emitter, src []byte) {
-	clean := blank(src, kotlinSyntax)
-	ls, starts := lines(clean)
-	var b braceTracker
-	for i, raw := range ls {
-		if b.canDeclare() {
-			l, ind := trimIndent(raw)
-			if m := javaAnnot.FindIndex(l); m != nil {
-				l = l[m[1]:]
-				ind += m[1]
-			}
-			ktLine(e, &b, l, starts[i]+ind)
+func ktHasModifier(mods []byte, word string) bool {
+	for field := range bytes.FieldsSeq(mods) {
+		if string(field) == word {
+			return true
 		}
-		b.feed(raw)
 	}
+	return false
 }
 
-func ktLine(e *emitter, b *braceTracker, l []byte, base int) {
+func ktLine(e *emitter, b *braceTracker, l []byte, base int, mods []byte) {
 	if len(l) == 0 {
 		return
 	}
@@ -222,9 +256,9 @@ func ktLine(e *emitter, b *braceTracker, l []byte, base int) {
 	top := b.top()
 	if m := ktType.FindSubmatchIndex(l); m != nil {
 		kind := KindClass
-		if bytes.Contains(l[:m[2]], []byte("enum ")) {
+		if ktHasModifier(mods, "enum") {
 			kind = KindEnum
-		} else if string(l[m[2]:m[3]]) == "interface" {
+		} else if bytes.HasSuffix(l[m[2]:m[3]], []byte("interface")) {
 			kind = KindInterface
 		}
 		name := string(l[m[4]:m[5]])
@@ -232,7 +266,7 @@ func ktLine(e *emitter, b *braceTracker, l []byte, base int) {
 		b.expect(name, kind, true)
 		return
 	}
-	if ktComp.Match(l) {
+	if ktComp.Match(l) && ktHasModifier(mods, "companion") {
 		b.expect("", KindClass, true) // companion object: members belong to the class
 		return
 	}
@@ -241,10 +275,7 @@ func ktLine(e *emitter, b *braceTracker, l []byte, base int) {
 		kind := KindFunction
 		c := cont
 		if m[2] >= 0 {
-			c = strings.TrimSuffix(string(l[m[2]:m[3]]), "?")
-			if k := strings.IndexByte(c, '<'); k >= 0 {
-				c = c[:k]
-			}
+			c = string(l[m[2]:m[3]])
 			kind = KindMethod
 		} else if top != nil {
 			kind = KindMethod
@@ -254,14 +285,18 @@ func ktLine(e *emitter, b *braceTracker, l []byte, base int) {
 		return
 	}
 	if m := ktProp.FindSubmatchIndex(l); m != nil {
+		b.hasPending = false // a preceding bodyless class ends here
+		name := string(l[m[6]:m[7]])
 		kind := KindProperty
-		if top == nil {
+		if m[4] >= 0 {
+			cont = string(l[m[4]:m[5]])
+		} else if top == nil {
 			kind = KindVariable
-			if bytes.Contains(l[:m[2]], []byte("const ")) || string(l[m[2]:m[3]]) == "val" && isMacroName(string(l[m[4]:m[5]])) {
+			if ktHasModifier(mods, "const") || string(l[m[2]:m[3]]) == "val" && isMacroName(name) {
 				kind = KindConstant
 			}
 		}
-		e.add(string(l[m[4]:m[5]]), kind, cont, base+m[4])
+		e.add(name, kind, cont, base+m[6])
 		return
 	}
 	if m := ktAlias.FindSubmatchIndex(l); m != nil {
@@ -280,26 +315,27 @@ func ktLine(e *emitter, b *braceTracker, l []byte, base int) {
 const rsVis = `(?:pub(?:\s*\([^)]*\))?\s+)?`
 
 var (
-	rsFn      = regexp.MustCompile(`^` + rsVis + `(?:(?:default|const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*fn\s+([A-Za-z_]\w*)`)
-	rsItem    = regexp.MustCompile(`^` + rsVis + `(?:unsafe\s+)?(struct|enum|union|trait|type|mod)\s+([A-Za-z_]\w*)`)
-	rsConst   = regexp.MustCompile(`^` + rsVis + `(const|static)\s+(?:mut\s+)?([A-Za-z_]\w*)`)
-	rsMacro   = regexp.MustCompile(`^macro_rules!\s*([A-Za-z_]\w*)`)
-	rsField   = regexp.MustCompile(`^` + rsVis + `([A-Za-z_]\w*)\s*:[^:]`)
-	rsVariant = regexp.MustCompile(`^([A-Z]\w*)\s*(?:\(|\{|,|=|$)`)
+	rsAttr    = regexp.MustCompile(`^(?:#!?\[[^]]*\]\s*)+`)
+	rsFn      = regexp.MustCompile(`^` + rsVis + `(?:(?:default|const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*fn\s+(` + unicodeID + `)` + declEnd)
+	rsItem    = regexp.MustCompile(`^` + rsVis + `(?:unsafe\s+)?(struct|enum|union|trait|type|mod)\s+(` + unicodeID + `)` + declEnd)
+	rsConst   = regexp.MustCompile(`^` + rsVis + `(const|static)\s+(?:mut\s+)?(` + unicodeID + `)` + declEnd)
+	rsMacro   = regexp.MustCompile(`^macro_rules!\s*(` + unicodeID + `)` + declEnd)
+	rsField   = regexp.MustCompile(`^` + rsVis + `(` + unicodeID + `)\s*:[^:]`)
+	rsVariant = regexp.MustCompile(`^(` + unicodeID + `)\s*(?:\(|\{|,|=|$)`)
 )
 
 func extractRust(e *emitter, src []byte) {
 	clean := blank(src, rustSyntax)
-	ls, starts := lines(clean)
 	b := braceTracker{sep: "::"}
-	for i, raw := range ls {
+	for i, start := range e.lineStarts {
+		raw := e.line(clean, i)
 		if b.canDeclare() {
 			l, ind := trimIndent(raw)
-			if bytes.HasPrefix(l, []byte("#[")) || bytes.HasPrefix(l, []byte("#![")) {
-				b.feed(raw)
-				continue
+			if len(l) > 0 && l[0] == '#' {
+				n := len(rsAttr.Find(l))
+				l, ind = l[n:], ind+n
 			}
-			rustLine(e, &b, l, starts[i]+ind)
+			rustLine(e, &b, l, start+ind)
 		}
 		b.feed(raw)
 	}
@@ -413,8 +449,8 @@ func rustImplTarget(l []byte) (string, bool) {
 // ---- Thrift ----------------------------------------------------------------
 
 var (
-	thriftType    = regexp.MustCompile(`^(struct|union|exception|service|enum|senum)\s+([A-Za-z_]\w*)`)
-	thriftTypedef = regexp.MustCompile(`^typedef\s+.*?([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s*[;,]?\s*$`)
+	thriftType    = regexp.MustCompile(`^(struct|union|exception|service|enum|senum)\s+([A-Za-z_]\w*)` + declEnd)
+	thriftTypedef = regexp.MustCompile(`^typedef\s+.*?[\s>]([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s*[;,]?\s*$`)
 	thriftConst   = regexp.MustCompile(`^const\s+.*?\s([A-Za-z_]\w*)\s*=`)
 	thriftEnumVal = regexp.MustCompile(`^([A-Za-z_]\w*)\s*(?:=|,|;|\(|$)`)
 	thriftFieldID = regexp.MustCompile(`^-?\d+\s*:\s*(?:(?:required|optional)\s+)?`)
@@ -508,7 +544,7 @@ func typeThenName(l []byte, i int) (string, int) {
 // ---- Protocol Buffers --------------------------------------------------------
 
 var (
-	protoType    = regexp.MustCompile(`^(message|enum|service|oneof|extend)\s+([A-Za-z_][\w.]*)`)
+	protoType    = regexp.MustCompile(`^(message|enum|service|oneof|extend)\s+([A-Za-z_][\w.]*)` + declEnd)
 	protoRPC     = regexp.MustCompile(`^rpc\s+([A-Za-z_]\w*)\s*\(`)
 	protoField   = regexp.MustCompile(`^(?:(?:optional|required|repeated)\s+)?(?:map\s*<[^>]*>|[A-Za-z_.][\w.]*)\s+([A-Za-z_]\w*)\s*=\s*\d+`)
 	protoEnumVal = regexp.MustCompile(`^([A-Za-z_]\w*)\s*=\s*-?(?:0x)?[\dA-Fa-f]+`)
@@ -577,7 +613,9 @@ func protoLine(e *emitter, b *braceTracker, l []byte, base int) {
 
 // ---- Shell -------------------------------------------------------------------
 
-var shFunc = regexp.MustCompile(`^(?:function\s+([A-Za-z_][\w:.-]*)(?:\s*\(\s*\))?|([A-Za-z_][\w:.-]*)\s*\(\s*\))\s*(?:\{|\(|$)`)
+const shID = `[` + idStartChars + `][` + idPartChars + `:.-]*`
+
+var shFunc = regexp.MustCompile(`^(?:function\s+(` + shID + `)(?:\s*\(\s*\))?|(` + shID + `)\s*\(\s*\))\s*(?:\{|\(|$)`)
 
 func extractShell(e *emitter, src []byte) {
 	clean := blank(src, shSyntax)
@@ -601,22 +639,27 @@ func extractShell(e *emitter, src []byte) {
 // extractMarkdown records ATX headings outside fenced code blocks; the
 // container is the nearest enclosing heading.
 func extractMarkdown(e *emitter, src []byte) {
-	ls, starts := lines(src)
-	fence := ""
+	var fence []byte
 	var titles [7]string
-	for i, raw := range ls {
+	for i, start := range e.lineStarts {
+		raw := e.line(src, i)
 		l, ind := trimIndent(raw)
 		if ind > 3 {
 			continue
 		}
-		if fence != "" {
-			if bytes.HasPrefix(l, []byte(fence)) {
-				fence = ""
+		if bytes.HasPrefix(l, []byte("```")) || bytes.HasPrefix(l, []byte("~~~")) {
+			n := 3
+			for n < len(l) && l[n] == l[0] {
+				n++
+			}
+			if fence == nil {
+				fence = l[:n]
+			} else if bytes.HasPrefix(l, fence) && len(bytes.TrimSpace(l[n:])) == 0 {
+				fence = nil
 			}
 			continue
 		}
-		if bytes.HasPrefix(l, []byte("```")) || bytes.HasPrefix(l, []byte("~~~")) {
-			fence = string(l[:3])
+		if fence != nil {
 			continue
 		}
 		level := 0
@@ -627,7 +670,10 @@ func extractMarkdown(e *emitter, src []byte) {
 			continue
 		}
 		text := bytes.TrimSpace(l[level:])
-		text = bytes.TrimSpace(bytes.TrimRight(text, "#"))
+		// A closing hash sequence must be separated from the title.
+		if t := bytes.TrimRight(text, "#"); len(t) == 0 || t[len(t)-1] == ' ' || t[len(t)-1] == '\t' {
+			text = bytes.TrimSpace(t)
+		}
 		if len(text) == 0 {
 			continue
 		}
@@ -639,7 +685,7 @@ func extractMarkdown(e *emitter, src []byte) {
 			}
 		}
 		title := string(text)
-		e.add(title, KindHeading, cont, starts[i]+ind+bytes.Index(l, text))
+		e.add(title, KindHeading, cont, start+ind+bytes.Index(l, text))
 		titles[level] = title
 		for k := level + 1; k < len(titles); k++ {
 			titles[k] = ""

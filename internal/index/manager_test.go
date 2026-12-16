@@ -3,8 +3,11 @@ package index
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"io/fs"
 	"math"
 	"math/rand"
@@ -735,6 +738,13 @@ func TestPersistence(t *testing.T) {
 	if filepath.Dir(filepath.Dir(path)) != cache || len(filepath.Base(filepath.Dir(path))) != 16 {
 		t.Errorf("cache path layout %s", path)
 	}
+	// A canceled write must leave only the previously published cache.
+	if err := writeAtomicStream(path, func(io.Writer) error { return context.Canceled }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled cache write: %v", err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 || entries[0].Name() != storeFile {
+		t.Fatalf("cache after cancellation: %v, %v", entries, err)
+	}
 
 	// Same size and mtime with different content: a reloaded index keeps
 	// the cached symbols, proving the file is not read again.
@@ -753,14 +763,24 @@ func TestPersistence(t *testing.T) {
 	}
 	m2.Close()
 
-	// A corrupt cache is rebuilt from the files.
-	if err := os.WriteFile(path, []byte("garbage"), 0o600); err != nil {
+	// A previous extractor version must trigger a rebuild even with a
+	// valid checksum and unchanged file metadata.
+	old, err := os.ReadFile(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	m3 := newTestManager(t, cache)
-	build(t, m3, root)
-	if got := names(m3, root); !has(got, "Rewritten") {
-		t.Fatalf("corrupt cache not rebuilt: %v", got)
+	old[len(storeMagic)] = formatVersion - 1
+	binary.LittleEndian.PutUint32(old[len(old)-4:], crc32.ChecksumIEEE(old[:len(old)-4]))
+	for kind, data := range map[string][]byte{"old": old, "corrupt": []byte("garbage")} {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m := newTestManager(t, cache)
+		build(t, m, root)
+		if got := names(m, root); !has(got, "Rewritten") {
+			t.Fatalf("%s cache not rebuilt: %v", kind, got)
+		}
+		m.Close()
 	}
 }
 
@@ -791,6 +811,7 @@ func TestStoreRoundTripAndValidation(t *testing.T) {
 	}
 	bad := bytes.Clone(data)
 	bad[len(storeMagic)] = formatVersion + 1
+	binary.LittleEndian.PutUint32(bad[len(bad)-4:], crc32.ChecksumIEEE(bad[:len(bad)-4]))
 	if _, err := decodeIndex("/r", dir, bad); !errors.Is(err, errIncompatible) {
 		t.Error("version mismatch accepted")
 	}
@@ -1182,6 +1203,40 @@ func TestFuzzyScoreLongQueryPruningAndNegativeSubseq(t *testing.T) {
 	}
 }
 
+func TestSearchSymbolsBatches(t *testing.T) {
+	// Equal scores in two roots, with a partial final batch and an empty root.
+	const count = 137
+	s := &snapshot{symbols: count}
+	for i := range count {
+		s.files = append(s.files, &fileData{
+			path: fmt.Sprintf("%03d.go", i),
+			syms: []entry{newEntry("Shared", "", KindFunction, 1, 1)},
+		})
+	}
+	snaps := []rootSnap{{"/z", s}, {"/empty", &snapshot{}}, {"/a", s}}
+	got, err := searchSymbols(t.Context(), snaps, "Shared", 2*count, nil)
+	if err != nil || len(got) != 2*count {
+		t.Fatalf("got %d matches, want %d: %v", len(got), 2*count, err)
+	}
+	for i, file := range s.files {
+		for j, root := range []string{"/z", "/a"} {
+			if path, want := got[2*i+j].Path, filepath.Join(root, file.path); path != want {
+				t.Fatalf("hit %d = %q, want %q", 2*i+j, path, want)
+			}
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err = searchSymbols(ctx, snaps, "Shared", 1, func(_, path string) string {
+		cancel()
+		return path
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel during search: %v", err)
+	}
+}
+
 func TestSearchSymbolsTieBreakingAndUnicodeContainer(t *testing.T) {
 	root := t.TempDir()
 	// Create many equal-score prefix matches across files so pruning hits the
@@ -1234,6 +1289,13 @@ func TestSearchSymbolsTieBreakingAndUnicodeContainer(t *testing.T) {
 }
 
 func TestSearchSymbolsUnicodeQueriesAndSubsequenceBounds(t *testing.T) {
+	// The bytes of 中 are a subsequence of 一语, but its rune isn't.
+	if _, ok := fuzzyScore("一语", "中", "中"); ok {
+		t.Error("matched bytes across different Chinese characters")
+	}
+	if _, ok := fuzzyScore("获取中文名", "取名", "取名"); !ok {
+		t.Error("lost a valid Chinese subsequence")
+	}
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{
 		"notes.md": "# Ⱥ Heading\n# Ⱦ Heading\n# İ Heading\n# K Heading\n# Über Alles\n# CAFÉ Menu\n# prefix_ⱥ_subseq\n# prefix_ⱦ_subseq\n",
@@ -1357,6 +1419,39 @@ func TestDefinitionOrdering(t *testing.T) {
 	}
 }
 
+func TestDefinitionLimitKeepsLateMatchesAndStableTies(t *testing.T) {
+	// The early candidates tie on every ranking key, including path and line.
+	// Two late hits win by absolute path and directory proximity. The
+	// declaration under the cursor must not consume a result slot.
+	far := &fileData{path: "a/far.go", lang: LangGo}
+	for i := range MaxDefinitions + 1 {
+		far.syms = append(far.syms, newEntry("Open", "", KindFunction, 1, i+1))
+	}
+	near := &fileData{path: "z/near.go", lang: LangGo, syms: []entry{newEntry("Open", "", KindFunction, 2, 6)}}
+	snaps := []rootSnap{
+		{root: "/b", snap: &snapshot{files: []*fileData{far}}},
+		{root: "/a", snap: &snapshot{files: []*fileData{near}}},
+		{root: "/r", snap: &snapshot{files: []*fileData{near}}},
+	}
+	resolved := 0
+	resolve := func(_, path string) string {
+		resolved++
+		return path
+	}
+	got, err := findDefinitions(t.Context(), snaps, "/r/z/use.go", []byte("package z\nfunc Open() {}\n"), 2, 6, MaxDefinitions, resolve)
+	if err != nil || len(got) != MaxDefinitions || got[0].Path != "/r/z/near.go" || got[1].Path != "/a/z/near.go" {
+		t.Fatalf("definitions: %+v, %v", got, err)
+	}
+	if resolved != 3 {
+		t.Errorf("resolved %d paths, want one per indexed file", resolved)
+	}
+	for i, m := range got[2:] {
+		if m.Path != "/b/a/far.go" || m.Column != i+1 {
+			t.Fatalf("tie %d: %+v", i, m)
+		}
+	}
+}
+
 func TestDefinitionGoPackages(t *testing.T) {
 	app, lib := t.TempDir(), t.TempDir()
 	writeFiles(t, app, map[string]string{
@@ -1436,7 +1531,118 @@ func main() {
 	}
 }
 
+func TestDefinitionGoSelectors(t *testing.T) {
+	app, lib := t.TempDir(), t.TempDir()
+	writeFiles(t, app, map[string]string{
+		"cmd/go.mod":    "module example.org/app\n",
+		"cmd/a.go":      "package app\ntype Client struct{}\nfunc (Client) Open() {}\n",
+		"cmd/b.go":      "package app\ntype Store struct{}\nfunc (Store) Open() {}\n",
+		"store/fake.go": "package store\nfunc New() {}\n", // suffix only
+	})
+	writeFiles(t, lib, map[string]string{
+		"go.mod":            "module example.org/mono\n",
+		"v/go.mod":          "\ufeffmodule example.org/sdk/v2\n",
+		"v/store/a_test.go": "package store_test\nfunc New() {}\ntype Result struct{ Value int }\n",
+		"v/store/api.go":    "package store\ntype Client[K,V any] struct{}\nfunc (Client[K,V]) Open() {}\nfunc New() {}\ntype Result struct{ Value int }\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, app, lib)
+	file := filepath.Join(app, "cmd/use.go")
+	src := "\ufeff" + `package app
+import api "example.org/sdk/v2/store"
+func shadow(api *Store) { api.Open() }
+func create() { api.New() }
+func use(客户 *api.Client[int,string]) { 客户.Open() }
+func (s *Store) use() { s.Open() }
+func local() { c := &Store{}; c.Open() }
+func unknown() { client := getClient(); client.Open() }
+func chain(x struct{ api Store }) { x.
+    api.Open() }
+func global() { late.Open() }
+var late api.Client[int,string]
+func before(c *Alias) { c.Open() }
+type Alias = api.Client[int,string]
+func aliased(c *Alias) { c.Open() }
+`
+	check := func(line int, want string, count int) {
+		t.Helper()
+		l := strings.Split(src, "\n")[line-1]
+		col := utf16Len([]byte(l[:strings.LastIndexByte(l, '.')+1])) + 1
+		got, err := m.Definition(t.Context(), file, []byte(src), line, col, []string{app, lib})
+		if err != nil || len(got) != count || got[0].Path != want {
+			t.Errorf("%s line %d: want %s first of %d, got %+v, %v", file, line, want, count, got, err)
+		}
+	}
+	store, client := filepath.Join(app, "cmd/b.go"), filepath.Join(app, "cmd/a.go")
+	api := filepath.Join(lib, "v/store/api.go")
+	check(3, store, 3)
+	check(4, api, 3)
+	check(5, api, 3)
+	check(6, store, 3)
+	check(7, store, 3)
+	check(8, client, 3)  // unknown type keeps the name heuristic
+	check(10, client, 3) // a field named api is not an import
+	check(11, api, 3)
+	check(13, api, 3)
+	check(15, api, 3)
+
+	file = filepath.Join(lib, "v/store/use_test.go")
+	src = `package store_test
+import api "example.org/sdk/v2/store"
+func use() { var c api.Client[int,string]; c.Open() }
+func create() { api.New() }
+type Client struct{}
+func (Client) Open() {}
+func local(c Client) { c.Open() }
+func field(r api.Result) { _ = r.Value }
+`
+	check(3, api, 4)
+	check(4, api, 3)
+	check(7, file, 4)
+	check(8, api, 2)
+	// The imported receiver is visited after a full page of local names.
+	writeFiles(t, app, map[string]string{"cmd/many.go": "package app\n" + strings.Repeat("func (Store) Open() {}\n", MaxDefinitions)})
+	updateAndWait(t, m, app, "cmd/many.go")
+	check(3, api, MaxDefinitions)
+	writeFiles(t, lib, map[string]string{"v/go.mod": "module example.org/changed\n"})
+	updateAndWait(t, m, lib, "v/go.mod")
+	check(4, filepath.Join(app, "store/fake.go"), 1)
+}
+
+func TestDefinitionAcrossLanguagesAfterUpdate(t *testing.T) {
+	app, lib := t.TempDir(), t.TempDir()
+	const decl = "\ufeffinterface 仓库<\r\n  T extends { id: number },\r\n> {\r\n  保存(\r\n    value: T,\r\n  ): void;\r\n}\r\n"
+	writeFiles(t, lib, map[string]string{
+		"store.ts": decl,
+		"a.py":     "class 仓库:\n    def 保存(self): pass\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, app, lib)
+	check := func(name string, lang Lang, count int) {
+		t.Helper()
+		got, err := m.Definition(t.Context(), filepath.Join(app, "use.js"), []byte("\ufeff仓库."+name+"()"), 1, 5, []string{app, lib})
+		if err != nil || len(got) != count || count > 0 && (got[0].Lang != lang || got[0].Container != "仓库") {
+			t.Errorf("%s: want %s first of %d, got %+v, %v", name, lang, count, got, err)
+		}
+	}
+	check("保存", LangTypeScript, 2)
+	check("value", "", 0)
+	writeFiles(t, lib, map[string]string{"store.ts": strings.Replace(decl, "保存", "更新", 1)})
+	updateAndWait(t, m, lib, "store.ts")
+	check("保存", LangPython, 1)
+	check("更新", LangTypeScript, 1)
+
+	buf := []byte("仓库.保存()\n" + strings.Repeat(strings.TrimPrefix(decl, "\ufeff"), MaxDefinitions+1))
+	got, err := m.Definition(t.Context(), filepath.Join(app, "use.ts"), buf, 1, 4, []string{app, lib})
+	if err != nil || len(got) != MaxDefinitions || got[len(got)-1].Root != app {
+		t.Errorf("expected %d local definitions from unsaved text, got %d, %v", MaxDefinitions, len(got), err)
+	}
+}
+
 func TestIdentAtCursor(t *testing.T) {
+	if id, ok := identAtCursor([]byte("\ufeff仓库.保存()"), 1, 2); !ok || id.name != "仓库" || id.col != 2 || id.start != 3 {
+		t.Errorf("identifier after BOM: %+v %v", id, ok)
+	}
 	src := []byte("  x := pkg.Name(a)\n  A::B::f(); p->m; ~Foo(); obj?.prop\n")
 	for _, c := range []struct {
 		line, col int
@@ -2109,7 +2315,7 @@ func TestFindDefinitionsParallelTieBreakingAndGoFallback(t *testing.T) {
 	// Non-Go-import parallel lookup: run multiple times and verify exact deterministic order
 	// including stable tie-breaking between symbols sharing path+line.
 	src := []byte("package main\nfunc caller() { SharedTarget() }\n")
-	want, err := findDefinitions(context.Background(), snaps, "/bigroot/caller.go", src, 2, 18)
+	want, err := findDefinitions(context.Background(), snaps, "/bigroot/caller.go", src, 2, 18, MaxDefinitions, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2117,7 +2323,7 @@ func TestFindDefinitionsParallelTieBreakingAndGoFallback(t *testing.T) {
 		t.Fatalf("got %d matches, want >= 9", len(want))
 	}
 	for iter := 0; iter < 5; iter++ {
-		got, err := findDefinitions(context.Background(), snaps, "/bigroot/caller.go", src, 2, 18)
+		got, err := findDefinitions(context.Background(), snaps, "/bigroot/caller.go", src, 2, 18, MaxDefinitions, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2131,25 +2337,30 @@ func TestFindDefinitionsParallelTieBreakingAndGoFallback(t *testing.T) {
 		}
 	}
 
-	// Go import fallback across > 4096 files (multiple chunks), including when own file is in fallback dir.
+	// Package fallback can use a sibling's declaration, but never the
+	// on-disk copy of a declaration removed from the current draft.
 	fbSrc := []byte("package main\nimport \"example.org/ext/mystd\"\nfunc main() { mystd.FallbackFn() }\n")
-	fbRes, err := findDefinitions(context.Background(), snaps, "/bigroot/vendor_like/mystd/a.go", fbSrc, 3, 22)
+	const saved = "/bigroot/vendor_like/mystd/a.go"
+	fbRes, err := findDefinitions(t.Context(), snaps, "/bigroot/vendor_like/mystd/b.go", fbSrc, 3, 22, MaxDefinitions, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fbRes) != 1 || fbRes[0].Path != "/bigroot/vendor_like/mystd/a.go" || fbRes[0].Line != 5 {
+	if len(fbRes) != 1 || fbRes[0].Path != saved || fbRes[0].Line != 5 {
 		t.Fatalf("go fallback = %+v, want single package-level match at line 5", fbRes)
+	}
+	if got, err := findDefinitions(t.Context(), snaps, saved, fbSrc, 3, 22, MaxDefinitions, nil); err != nil || len(got) != 0 {
+		t.Fatalf("go fallback after removal in draft = %+v, %v", got, err)
 	}
 
 	// Context cancellation before/during parallel scan returns ctx.Err().
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := findDefinitions(canceled, snaps, "/bigroot/caller.go", src, 2, 18); !errors.Is(err, context.Canceled) {
+	if _, err := findDefinitions(canceled, snaps, "/bigroot/caller.go", src, 2, 18, MaxDefinitions, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled err = %v, want context.Canceled", err)
 	}
 }
 
-func BenchmarkFindDefinitions(b *testing.B) {
+func benchmarkSymbolSnapshots() []rootSnap {
 	const nFiles = 10000
 	files := make([]*fileData, 0, nFiles+1)
 	for i := 0; i < nFiles; i++ {
@@ -2173,14 +2384,36 @@ func BenchmarkFindDefinitions(b *testing.B) {
 	}
 	files = append(files, goMod)
 	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
-	snap := &snapshot{files: files, goMods: []*fileData{goMod}}
-	snaps := []rootSnap{{root: "/bench", snap: snap}}
+	snap := &snapshot{files: files, goMods: []*fileData{goMod}, symbols: nFiles*10 + 1}
+	return []rootSnap{{root: "/bench", snap: snap}}
+}
+
+func BenchmarkSearchSymbols(b *testing.B) {
+	snaps := benchmarkSymbolSnapshots()
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{{"S", 100}, {"Tar", 1}} {
+		b.Run(tc.query, func(b *testing.B) {
+			ctx := b.Context()
+			for b.Loop() {
+				if got, err := searchSymbols(ctx, snaps, tc.query, 100, nil); err != nil || len(got) != tc.want {
+					b.Fatalf("got %d matches, want %d: %v", len(got), tc.want, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkFindDefinitions(b *testing.B) {
+	snaps := benchmarkSymbolSnapshots()
+	snaps[0].snap.ensureNameIndex()
 
 	b.Run("Unqualified", func(b *testing.B) {
 		src := []byte("package main\nfunc main() { TargetFunc() }\n")
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			if _, err := findDefinitions(context.Background(), snaps, "/bench/main.go", src, 2, 16); err != nil {
+			if _, err := findDefinitions(context.Background(), snaps, "/bench/main.go", src, 2, 16, MaxDefinitions, nil); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -2189,7 +2422,7 @@ func BenchmarkFindDefinitions(b *testing.B) {
 		src := []byte("package main\nimport \"example.com/bench/pkg100\"\nfunc main() { pkg100.TargetFunc() }\n")
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			if _, err := findDefinitions(context.Background(), snaps, "/bench/main.go", src, 3, 24); err != nil {
+			if _, err := findDefinitions(context.Background(), snaps, "/bench/main.go", src, 3, 24, MaxDefinitions, nil); err != nil {
 				b.Fatal(err)
 			}
 		}

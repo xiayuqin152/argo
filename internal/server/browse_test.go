@@ -13,6 +13,29 @@ import (
 	"loom/internal/workspace"
 )
 
+func TestBrowseDistinguishesGitFilesByRegistration(t *testing.T) {
+	base := t.TempDir()
+	// A separate git directory can have "worktrees" in its path. A linked
+	// checkout can instead point to its registration through an alias.
+	repo, linked := filepath.Join(base, "repo"), filepath.Join(base, "linked")
+	common := filepath.Join(base, "worktrees", "team", "metadata")
+	admin := filepath.Join(common, "worktrees", "linked")
+	write(t, filepath.Join(repo, ".git"), "gitdir: "+common+"\n")
+	write(t, filepath.Join(common, "HEAD"), "ref: refs/heads/main\n")
+	write(t, filepath.Join(linked, ".git"), "gitdir: ../admin\n")
+	write(t, filepath.Join(admin, "HEAD"), "ref: refs/heads/topic\n")
+	write(t, filepath.Join(admin, "commondir"), "../..\n")
+	write(t, filepath.Join(admin, "gitdir"), filepath.Join(linked, ".git")+"\n")
+	if err := os.Symlink(admin, filepath.Join(base, "admin")); err != nil {
+		t.Fatal(err)
+	}
+	for dir, want := range map[string]string{repo: "repo", linked: "worktree"} {
+		if got := checkoutKind(dir); got != want {
+			t.Errorf("checkoutKind(%s) = %q, want %q", filepath.Base(dir), got, want)
+		}
+	}
+}
+
 func TestBrowseGenericDirectoriesDoesNotGrantWorkspaceAccess(t *testing.T) {
 	if isolate(t) {
 		return

@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
@@ -364,25 +366,67 @@ func installLinkedText(parent *os.File, name, temp string, f textLinkedFile, exp
 	return false, nil
 }
 
+// Saves and navigation accept the same draft. Each byte may occupy six
+// bytes in JSON. Check UTF-8 before encoding/json can replace invalid bytes.
+func readTextDraft(r *http.Request) (string, error) {
+	b, err := readLimited(r, 6*textMaxBytes+1024)
+	if err != nil {
+		return "", err
+	}
+	var body map[string]json.RawMessage
+	if !utf8.Valid(b) || json.Unmarshal(b, &body) != nil || len(body) != 1 {
+		return "", invalid("需要 text 字符串")
+	}
+	raw := body["text"]
+	var text string
+	if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &text) != nil {
+		return "", invalid("需要 text 字符串")
+	}
+	if len(text) > textMaxBytes || strings.IndexByte(text, 0) >= 0 ||
+		strings.ContainsRune(text, utf8.RuneError) && !validTextSurrogates(raw) {
+		return "", invalid("text 必须是不超过 1 MiB 的 UTF-8 文本")
+	}
+	return text, nil
+}
+
+// encoding/json substitutes U+FFFD for unpaired surrogates. Distinguish
+// those escapes from an intentional U+FFFD in a syntactically valid string.
+func validTextSurrogates(raw []byte) bool {
+	unit := func(digits []byte) rune {
+		n, _ := strconv.ParseUint(string(digits[:4]), 16, 16)
+		return rune(n)
+	}
+	for {
+		_, tail, ok := bytes.Cut(raw, []byte(`\`))
+		if !ok {
+			return true
+		}
+		raw = tail[1:] // Consume the escape, including an escaped backslash.
+		if tail[0] != 'u' {
+			continue
+		}
+		r := unit(raw)
+		raw = raw[4:]
+		if !utf16.IsSurrogate(r) {
+			continue
+		}
+		next, ok := bytes.CutPrefix(raw, []byte(`\u`))
+		if !ok || utf16.DecodeRune(r, unit(next)) == utf8.RuneError {
+			return false
+		}
+		raw = next[4:]
+	}
+}
+
 func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 	res, err := e.resolve(r)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	var body struct {
-		Text *json.RawMessage `json:"text"`
-	}
-	if err := decodeStrict(r, 6*textMaxBytes+1024, &body); err != nil {
+	text, err := readTextDraft(r)
+	if err != nil {
 		fail(w, err)
-		return
-	}
-	// encoding/json replaces malformed UTF-8 when decoding into a string.
-	// Reject it before decoding so a save never silently changes the draft.
-	var text string
-	if body.Text == nil || !utf8.Valid(*body.Text) || json.Unmarshal(*body.Text, &text) != nil ||
-		len(text) > textMaxBytes || strings.IndexByte(text, 0) >= 0 {
-		fail(w, invalid("text 必须是不超过 1 MiB 的 UTF-8 文本"))
 		return
 	}
 	expected := r.Header.Get("If-Match")
@@ -503,6 +547,9 @@ func (e fileEditor) save(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	review.EditorSaved(res.Path)
+	if idx := e.server.index; idx != nil {
+		idx.InvalidateFile(res.Real)
+	}
 	writeJSON(w, http.StatusOK, textSnapshot{Text: text, Revision: textRevision([]byte(text))})
 }
 

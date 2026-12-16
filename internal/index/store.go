@@ -26,7 +26,7 @@ import (
 // the encoding or any extractor changes, so stale caches are rebuilt.
 const (
 	storeMagic    = "LOOMIDX\n"
-	formatVersion = 3
+	formatVersion = 4
 	storeFile     = "index.bin"
 )
 

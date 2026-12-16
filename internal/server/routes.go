@@ -133,6 +133,9 @@ func (s *Server) registerFileAndGitRoutes(mux *http.ServeMux) {
 	s.registerWorktrees(mux) // v1.44: list/remove/prune Git worktrees of a Project
 
 	mux.HandleFunc("GET /api/index/status", s.indexStatus)
+	mux.HandleFunc("GET /api/index/symbols", s.indexNavigation(s.indexSymbols))
+	mux.HandleFunc("POST /api/index/outline", s.indexNavigation(s.indexOutline))
+	mux.HandleFunc("POST /api/index/definition", s.indexNavigation(s.indexDefinition))
 
 	mux.HandleFunc("POST /api/upload", s.upload)
 	mux.HandleFunc("GET /api/download", s.download)

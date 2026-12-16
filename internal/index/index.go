@@ -87,6 +87,8 @@ type blobKey struct {
 }
 
 type snapshot struct {
+	dir      directoryID // physical directory this listing belongs to
+	realRoot string      // physical path at publication, for matching overlapping roots
 	files    []*fileData // sorted by path
 	goMods   []*fileData // LangGoMod files, sorted by path
 	symbols  int
@@ -335,6 +337,26 @@ func (x *rootIndex) setState(s State, err error) {
 	x.mu.Unlock()
 }
 
+// A saved root can be replaced or its symlink retargeted without a watch
+// event or a HEAD change. Hide the old directory immediately and request
+// a full refresh only on the first query that notices the replacement.
+func (x *rootIndex) currentSnapshot() (snap *snapshot, refresh bool) {
+	snap = x.snap.Load()
+	if snap.realRoot == "" { // no listing published yet
+		return snap, false
+	}
+	if dir, err := directoryOf(x.root); err == nil && dir == snap.dir {
+		return snap, false
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	refresh = x.snap.Load() == snap && !x.updated.IsZero()
+	if refresh {
+		x.state, x.err, x.updated = StateIndexing, nil, time.Time{}
+	}
+	return &snapshot{}, refresh
+}
+
 func fileEstBytes(f *fileData) uint64 {
 	return uint64(len(f.path)) + fileEstimateBytes + f.symBytes
 }
@@ -357,7 +379,7 @@ func (x *rootIndex) publish() {
 	if len(goMods) > 1 {
 		sort.Slice(goMods, func(i, j int) bool { return goMods[i].path < goMods[j].path })
 	}
-	x.snap.Store(&snapshot{files: files, goMods: goMods, symbols: n, estBytes: est})
+	x.snap.Store(&snapshot{dir: x.dir, realRoot: gitx.RealPath(x.root), files: files, goMods: goMods, symbols: n, estBytes: est})
 }
 
 const maxIncrementalDelta = 64
@@ -452,7 +474,7 @@ func (x *rootIndex) publishDelta(changed []string) {
 	if len(goMods) == 0 {
 		goMods = nil
 	}
-	nextSnap := &snapshot{files: files, goMods: goMods, symbols: symbols, estBytes: est}
+	nextSnap := &snapshot{dir: x.dir, realRoot: gitx.RealPath(x.root), files: files, goMods: goMods, symbols: symbols, estBytes: est}
 	if base != nil && len(excluded)+len(added) <= maxIncrementalDelta {
 		nextSnap.nameBase = base
 		nextSnap.nameExcluded = excluded
@@ -500,7 +522,7 @@ func (x *rootIndex) sync(ctx context.Context, paths []string) error {
 	if len(removed) > 0 {
 		changed = append(changed, removed...)
 	}
-	if len(changed) > 0 || x.snap.Load() == nil {
+	if prev := x.snap.Load(); len(changed) > 0 || prev.realRoot == "" || prev.dir != x.dir {
 		if len(changed) > 0 && len(changed) <= maxIncrementalDelta {
 			x.publishDelta(changed)
 		} else {

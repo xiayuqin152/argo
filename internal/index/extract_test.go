@@ -279,6 +279,74 @@ func TestExtractOtherRules(t *testing.T) {
 	})
 }
 
+func TestExtractUnicodeDeclarations(t *testing.T) {
+	for _, tc := range []struct{ path, src, want string }{
+		{"x.py", "\ufeffclass 计算:\r\n  \"\"\"doc\r\n\"\"\"\r\n  数量: int\r\n  async def calc总数(self): pass\r\ndef e\u0301(): pass\r\nelse: skip()\n",
+			"1:8 class 计算 []\n4:3 field 数量 [计算]\n5:13 method calc总数 [计算]\n6:5 function e\u0301 []\n"},
+		{"x.pyi", "\ufeffdef l·l(): ...", "1:6 function l·l []\n"},
+		{"x.js", "\ufefffunction*𠀀查找() {}\nclass 计数器 {\n  $读\u200d取() {}\n}\n",
+			"1:11 function 𠀀查找 []\n2:7 class 计数器 []\n3:3 method $读\u200d取 [计数器]\n"},
+		{"x.ts", "\ufeff/*📎中*/export function calc总数<T>() {}\r\nexport const 计算: (x: number) => number = 参数 => 参数;\r\n",
+			"1:25 function calc总数 []\n2:14 function 计算 []\n"},
+		{"x.java", "\ufeffclass 外层 {\n  private @Id int 数量;\n  <T extends Comparable<T>> T 选择(\n    T first,\n    T last) {}\n}",
+			"1:8 class 外层 []\n2:19 field 数量 [外层]\n3:31 method 选择 [外层]\n"},
+		{"x.kt", "\ufeffclass 外层 {\n  data class 行(\n    @field:Id val 值: Int,\n    var f: () -> Unit = {\n      val local = 1\n    })\n}\nval List<Int>?.总数: Int get() = size\n",
+			"1:8 class 外层 []\n2:14 class 行 [外层]\n3:19 property 值 [外层.行]\n4:9 property f [外层.行]\n8:16 property 总数 [List]\n"},
+		{"x.rs", "\ufeff#[inline] pub fn read值() {}\nstruct 行 {\n  数目: u32,\n}\n",
+			"1:19 function read值 []\n2:8 struct 行 []\n3:3 field 数目 [行]\n"},
+		{"x.sh", "\ufeffread值() { :; }\n", "1:2 function read值 []\n"},
+		{"x.md", "\ufeff# C#\n~~~~md\n~~~\n# example\n~~~~more\n# hidden\n~~~~~\n## 安装 ##\n",
+			"1:4 heading C# []\n8:4 heading 安装 [C#]\n"},
+		{"x.proto", "message Record总数 {}\n", ""},
+		{"x.thrift", "struct Record总数 {}\ntypedef i64 总数ID\n", ""},
+		{"bad.py", "def bad😀(): pass\nclass cut$off: pass\n\ufeffdef later(): pass\n", ""},
+		{"bad.ts", "function调用()\nfunction bad😀() {}\nconst cut😀 = 1;\nclass Bad😀 {}\n", ""},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			src := []byte(tc.src)
+			if got := formatSymbols(Extract(tc.path, src)); got != tc.want {
+				t.Errorf("got:\n%swant:\n%s", got, tc.want)
+			}
+			if string(src) != tc.src {
+				t.Error("Extract modified the source")
+			}
+		})
+	}
+}
+
+func TestExtractTypeScriptSignatures(t *testing.T) {
+	src := `const open = /[(]/;
+export type Entry<
+  T extends { id: number },
+> = T;
+export interface Store<T extends () => { id: number }> {
+  save<U extends Record<string, unknown>>(
+    value: U,
+    done: () => void,
+  ): void;
+  onLoad?: () => void;
+}
+const close = /[)]/;
+class Client {
+  readonly send: (id: number) => void = id => notify(id);
+}
+const pick =
+  <T extends () => void,>(item: T): T => item;
+const values = (rows || []).map(row => row.id);
+const preview = (
+  <Card onClick={() => pick(1)} />
+);
+const run = async(item) => item;
+`
+	checkCases(t, []symCase{{
+		name: "parameters and callbacks are not declarations", path: "view.tsx", src: src,
+		want: []string{"2:13 type Entry []", "6:3 method save [Store]", "10:3 property onLoad [Store]",
+			"12:7 constant close []", "14:12 method send [Client]", "16:7 function pick []",
+			"18:7 constant values []", "19:7 constant preview []", "22:7 function run []"},
+		not: []string{"value", "done"},
+	}})
+}
+
 func TestUTF16Columns(t *testing.T) {
 	line := []byte("a中😀b")
 	if got := utf16Len(line); got != 5 {
@@ -296,11 +364,11 @@ func TestUTF16Columns(t *testing.T) {
 func TestGoPackageNameGuess(t *testing.T) {
 	for in, want := range map[string]string{
 		"code.example.com/acme/service-kit/utils": "utils",
-		"gopkg.in/yaml.v3":                      "yaml",
-		"github.com/go-redis/redis/v8":          "redis",
-		"github.com/mattn/go-isatty":            "isatty",
-		"github.com/foo/bar-go":                 "bar",
-		"fmt":                                   "fmt",
+		"gopkg.in/yaml.v3":                        "yaml",
+		"github.com/go-redis/redis/v8":            "redis",
+		"github.com/mattn/go-isatty":              "isatty",
+		"github.com/foo/bar-go":                   "bar",
+		"fmt":                                     "fmt",
 	} {
 		if got := goPackageNameGuess(in); got != want {
 			t.Errorf("%s: got %s, want %s", in, got, want)

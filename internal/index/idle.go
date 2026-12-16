@@ -2,6 +2,9 @@ package index
 
 import (
 	"log"
+	"maps"
+	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -84,4 +87,22 @@ func (m *Manager) Invalidate(root string, paths ...string) error {
 	m.mu.Unlock()
 	r.enqueue(paths)
 	return nil
+}
+
+// InvalidateFile queues a saved file in every resident root containing it.
+// Another workspace may have indexed a nested directory or a symlink alias.
+// Resolve outside the manager lock and let Invalidate skip retired roots.
+func (m *Manager) InvalidateFile(real string) {
+	m.mu.Lock()
+	roots := slices.Collect(maps.Keys(m.roots))
+	m.mu.Unlock()
+	for _, root := range roots {
+		dir, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		if rel, err := filepath.Rel(dir, real); err == nil && filepath.IsLocal(rel) {
+			m.Invalidate(root, rel)
+		}
+	}
 }

@@ -5,20 +5,24 @@ import (
 	"regexp"
 )
 
-const jsID = `[A-Za-z_$][\w$]*`
+// ECMAScript also allows $, the two voiced sound marks and join controls.
+const jsExtra = `$\x{309B}\x{309C}`
+const jsID = `[` + idStartChars + jsExtra + `][` + idPartChars + jsExtra + `\x{200C}\x{200D}]*`
+
+// An arrow in a TypeScript function annotation precedes the assignment.
+const jsAssign = `\s*(?::(?:[^=;]|=>)+)?=\s*`
 
 var (
-	jsFunction  = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*(` + jsID + `)`)
-	jsClass     = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?class\s+(` + jsID + `)`)
-	jsInterface = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?interface\s+(` + jsID + `)`)
-	jsType      = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?type\s+(` + jsID + `)\s*(?:<.*>)?\s*=`)
-	jsEnum      = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s+(` + jsID + `)`)
-	jsNamespace = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?(?:namespace|module)\s+(` + jsID + `(?:\.` + jsID + `)*)`)
-	jsVar       = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?(const|let|var)\s+(` + jsID + `)\s*(?::[^=]+)?(=\s*(.*))?`)
+	jsFunction  = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?function(?:\s*\*\s*|\s+)(` + jsID + `)` + declEnd)
+	jsClass     = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?class\s+(` + jsID + `)` + declEnd)
+	jsInterface = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?interface\s+(` + jsID + `)` + declEnd)
+	jsType      = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?type\s+(` + jsID + `)\s*[<=]`)
+	jsEnum      = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s+(` + jsID + `)` + declEnd)
+	jsNamespace = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?(?:namespace|module)\s+(` + jsID + `(?:\.` + jsID + `)*)` + declEnd)
+	jsVar       = regexp.MustCompile(`^(?:export\s+)?(?:declare\s+)?(const|let|var)\s+(` + jsID + `)(?:(` + jsAssign + `)|[\s:,;!]|$)`)
 	jsArrowHead = regexp.MustCompile(`^` + jsID + `\s*=>`)
-	jsMember    = regexp.MustCompile(`^(?:(?:public|private|protected|static|readonly|async|abstract|override|declare|get|set|accessor)\s+)*\*?\s*(#?` + jsID + `)\s*\??\s*(?:<[^>]*>)?\s*\(`)
-	jsArrowProp = regexp.MustCompile(`^(?:(?:public|private|protected|static|readonly|override)\s+)*(#?` + jsID + `)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)|` + jsID + `)\s*(?::[^=]+)?=>`)
-	jsProperty  = regexp.MustCompile(`^(?:(?:public|private|protected|static|readonly|override|declare|abstract)\s+)*(#?` + jsID + `)\s*[?!]?\s*(?::|=|;|$)`)
+	jsMember    = regexp.MustCompile(`^(?:(?:public|private|protected|static|readonly|async|abstract|override|declare|get|set|accessor)\s+)*\*?\s*(#?` + jsID + `)\s*\??\s*(?:<.*>)?\s*\(`)
+	jsProperty  = regexp.MustCompile(`^(?:(?:public|private|protected|static|readonly|override|declare|abstract)\s+)*(#?` + jsID + `)\s*[?!]?(?:(` + jsAssign + `)|\s*(?::|;|$))`)
 	jsEnumMem   = regexp.MustCompile(`^(` + jsID + `)\s*(?:=|,|$)`)
 )
 
@@ -29,20 +33,88 @@ var jsNotMethod = map[string]bool{
 	"import": true, "export": true, "case": true, "default": true, "with": true, "this": true,
 }
 
+type jsScope struct {
+	braceTracker
+	angles int // nesting in a class or interface header
+}
+
 func extractJS(e *emitter, src []byte) {
 	clean := blank(src, jsSyntax)
-	ls, starts := lines(clean)
-	var b braceTracker
-	for i, raw := range ls {
+	foldJS(clean)
+	var b jsScope
+	base := 0
+	for raw := range bytes.SplitSeq(clean, nlBytes) {
 		if b.canDeclare() {
 			l, ind := trimIndent(raw)
-			jsLine(e, &b, l, starts[i]+ind)
+			jsLine(e, &b, l, base+ind)
 		}
-		b.feed(raw)
+		b.feed(b.body(raw))
+		base += len(raw) + 1
 	}
 }
 
-func jsLine(e *emitter, b *braceTracker, l []byte, base int) {
+// A type constraint may span lines. Only braces outside its angle brackets
+// can open the class or interface body.
+func (b *jsScope) body(line []byte) []byte {
+	if !b.hasPending || !b.pending.members {
+		return line
+	}
+	for i, c := range line {
+		switch c {
+		case '<':
+			b.angles++
+		case '>':
+			if b.angles > 0 && (i == 0 || line[i-1] != '=') {
+				b.angles--
+			}
+		case '{', '}', ';':
+			if b.angles == 0 {
+				return line[i:]
+			}
+		}
+	}
+	return nil
+}
+
+// Hide parameter lists and nested callbacks, including their line breaks.
+// Preserve the outer () and all offsets into the original source.
+func foldJS(clean []byte) {
+	depth, open, brackets := 0, 0, 0
+	for i := 0; i < len(clean); i++ {
+		switch clean[i] {
+		case '\\':
+			i++ // escaped parentheses in regular expressions
+		case '[':
+			brackets++
+		case ']':
+			brackets = max(0, brackets-1)
+		case '(':
+			if brackets > 0 {
+				continue // a regex character class can contain an unmatched '('
+			}
+			if depth == 0 {
+				open = i
+			}
+			depth++
+		case ')':
+			if brackets > 0 {
+				continue
+			}
+			if depth == 1 {
+				clear(clean[open+1 : i])
+			}
+			depth = max(0, depth-1)
+		case '=':
+			// The initializer may start on the next line.
+			for i+1 < len(clean) && isRE2Space(clean[i+1]) {
+				i++
+				clean[i] = ' '
+			}
+		}
+	}
+}
+
+func jsLine(e *emitter, b *jsScope, l []byte, base int) {
 	if len(l) == 0 || l[0] == '}' || l[0] == '@' || l[0] == '.' || l[0] == ')' {
 		return
 	}
@@ -55,6 +127,7 @@ func jsLine(e *emitter, b *braceTracker, l []byte, base int) {
 		}
 		name := string(l[m[2]:m[3]])
 		e.add(name, kind, cont, base+m[2])
+		b.angles = 0
 		b.expect(name, kind, members)
 		return true
 	}
@@ -65,12 +138,6 @@ func jsLine(e *emitter, b *braceTracker, l []byte, base int) {
 		}
 		return
 	case KindClass, KindInterface:
-		if bytes.Index(l, []byte("=>")) >= 0 {
-			if m := jsArrowProp.FindSubmatchIndex(l); m != nil {
-				e.add(string(l[m[2]:m[3]]), KindMethod, cont, base+m[2])
-				return
-			}
-		}
 		if bytes.IndexByte(l, '(') >= 0 {
 			if m := jsMember.FindSubmatchIndex(l); m != nil {
 				name := string(l[m[2]:m[3]])
@@ -84,7 +151,11 @@ func jsLine(e *emitter, b *braceTracker, l []byte, base int) {
 		if m := jsProperty.FindSubmatchIndex(l); m != nil {
 			name := string(l[m[2]:m[3]])
 			if !jsNotMethod[name] {
-				e.add(name, KindProperty, cont, base+m[2])
+				kind := KindProperty
+				if m[4] >= 0 && jsIsFunc(l[m[1]:]) {
+					kind = KindMethod
+				}
+				e.add(name, kind, cont, base+m[2])
 			}
 		}
 		return
@@ -150,12 +221,8 @@ func jsLine(e *emitter, b *braceTracker, l []byte, base int) {
 		return
 	}
 	name := string(l[m[4]:m[5]])
-	value := []byte(nil)
-	if m[8] >= 0 {
-		value = l[m[8]:m[9]]
-	}
 	switch {
-	case value != nil && jsIsFunc(value):
+	case m[6] >= 0 && jsIsFunc(l[m[1]:]):
 		e.add(name, KindFunction, cont, base+m[4])
 	case top == KindUnknown || top == KindNamespace:
 		kind := KindVariable
@@ -166,23 +233,24 @@ func jsLine(e *emitter, b *braceTracker, l []byte, base int) {
 	}
 }
 
-// jsIsFunc reports whether the value of a const/let/var is a function:
-// a function expression, "x =>", or a parenthesised parameter list that is
-// followed by "=>" or continues on the next lines.
+// jsIsFunc recognises function expressions and arrows after folding parentheses.
 func jsIsFunc(v []byte) bool {
-	v = bytes.TrimSpace(v)
-	v = bytes.TrimPrefix(v, []byte("async "))
-	v = bytes.TrimLeft(v, " ")
+	if len(v) > 5 && bytes.HasPrefix(v, []byte("async")) && !isIdentByte(v[5]) {
+		v = bytes.TrimLeft(v[5:], " \t")
+		if bytes.HasPrefix(v, []byte("=>")) { // async is the parameter name
+			return true
+		}
+	}
 	if len(v) > 0 && v[0] == '<' {
-		v = bytes.TrimLeft(v[skipAngles(v, 0):], " ")
+		v = bytes.TrimLeft(v[skipAngles(v, 0):], " \t")
 	}
 	switch {
 	case bytes.HasPrefix(v, []byte("function")) && (len(v) == 8 || !isIdentByte(v[8])):
 		return true
-	case jsArrowHead.Match(v):
-		return true
 	case len(v) > 0 && v[0] == '(':
-		return bytes.Contains(v, []byte("=>")) || !bytes.ContainsRune(v, ')')
+		_, tail, _ := bytes.Cut(v, []byte(")"))
+		tail = bytes.TrimLeft(tail, " \t")
+		return bytes.HasPrefix(tail, []byte("=>")) || len(tail) > 0 && tail[0] == ':' && bytes.Contains(tail, []byte("=>"))
 	}
-	return false
+	return jsArrowHead.Match(v)
 }
