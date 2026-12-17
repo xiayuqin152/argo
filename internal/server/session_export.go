@@ -12,6 +12,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -32,6 +33,9 @@ const (
 )
 
 var errExportSlow = errors.New("会话太长，20 秒内没有读完；请改用「最近 N 轮」或在终端里查看")
+
+// beforeSessionExport lets a test change the transcript between lookup and read.
+var beforeSessionExport = func(sessions.Session) {}
 
 type exportView struct {
 	Engine string `json:"engine"`
@@ -118,7 +122,8 @@ func (s *Server) sessionExport(w http.ResponseWriter, r *http.Request) {
 	if hasRun {
 		v.Run = run.ID
 	}
-	s.writeExport(w, r, v, sess.Transcript)
+	beforeSessionExport(sess)
+	s.writeExport(w, r, v, sess)
 }
 
 // agentExport is GET /api/agents/{run}/export (the Agent's session pane):
@@ -138,7 +143,7 @@ func (s *Server) agentExport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("这个 Agent 还没有原生会话记录"))
 		return
 	}
-	s.writeExport(w, r, v, source)
+	s.writeExport(w, r, v, sessions.Session{Engine: v.Engine, Transcript: source})
 }
 
 // A released run can keep its last snapshot while a new binding is on disk.
@@ -156,10 +161,10 @@ func (h *agentHub) exportSource(run string) (exportView, string, error) {
 	return exportView{Engine: m.Profile.Engine, ID: lead.ID, CWD: m.CWD, Run: m.ID}, lead.Source, nil
 }
 
-func (s *Server) writeExport(w http.ResponseWriter, r *http.Request, v exportView, path string) {
+func (s *Server) writeExport(w http.ResponseWriter, r *http.Request, v exportView, sess sessions.Session) {
 	ctx, cancel := context.WithTimeout(r.Context(), exportReadTimeout)
 	defer cancel()
-	records, skipped, err := sessions.ReadAll(ctx, v.Engine, path)
+	records, skipped, err := sess.ReadAll(ctx)
 	if errors.Is(err, context.DeadlineExceeded) {
 		writeError(w, http.StatusRequestEntityTooLarge, errExportSlow)
 		return
@@ -170,7 +175,10 @@ func (s *Server) writeExport(w http.ResponseWriter, r *http.Request, v exportVie
 	}
 	v.Skipped = skipped
 	v.Turns = exportTurns(records)
-	restoreClipped(ctx, v.Engine, path, records, v.Turns)
+	if err := restoreClipped(ctx, sess, records, v.Turns); err != nil {
+		fail(w, err)
+		return
+	}
 	if v.Run != "" {
 		markAutoTurns(v.Run, v.Turns)
 	}
@@ -251,7 +259,7 @@ func exportTurns(records []sessions.ExportRecord) []exportTurn {
 // restoreClipped reads again the assistant messages model entries clipped
 // at 12000 characters, so the export has the answer's native text (the
 // 「本轮回答」 layer does the same, FT2-01).
-func restoreClipped(ctx context.Context, engine, path string, records []sessions.ExportRecord, turns []exportTurn) {
+func restoreClipped(ctx context.Context, sess sessions.Session, records []sessions.ExportRecord, turns []exportTurn) error {
 	var ids []string
 	byText := map[string]string{} // clipped text → native id
 	for _, rec := range records {
@@ -263,12 +271,20 @@ func restoreClipped(ctx context.Context, engine, path string, records []sessions
 		}
 	}
 	if len(ids) == 0 {
-		return
+		return nil
 	}
-	texts, err := providers.AnswerTexts(ctx, engine, path, ids)
+	texts, err := providers.AnswerTexts(ctx, sess.Engine, sess.Transcript, ids)
 	if err != nil {
 		log.Printf("session export: native text of clipped answers: %v", err)
-		return
+		return nil
+	}
+	info, err := os.Stat(sess.Transcript)
+	if err != nil {
+		log.Printf("session export: stat transcript for clipped answers: %v", err)
+		return nil
+	}
+	if err := sess.CheckRecord(nil, info); err != nil {
+		return err
 	}
 	for i := range turns {
 		for j := range turns[i].Items {
@@ -280,6 +296,7 @@ func restoreClipped(ctx context.Context, engine, path string, records []sessions
 			}
 		}
 	}
+	return nil
 }
 
 func clipped(text string) bool {
