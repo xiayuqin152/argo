@@ -11,9 +11,10 @@
 // up and writes. Each window imports into its own host; the Mac host list is
 // export only here.
 import { fullText } from './time-text.js';
-import { h, store, asset, ensureStylesheet } from './util.js';
+import { h, store, asset, ensureStylesheet, bus } from './util.js';
 import { app, saveSettings } from './state.js';
-import { api } from './api.js';
+import { apiFor } from './api.js';
+import { activeHostID } from './host-client.js';
 import { modal, toast, toastError } from './ui.js';
 import { inNativeShell, post, shellHas, shellUpgradeToast, SHELL_CAP } from './bridge.js';
 import * as M from './config-transfer-model.js';
@@ -62,9 +63,10 @@ function download(name, text) {
 let busy = false;
 async function exportConfig() {
   if (busy) return;
+  const hostID = activeHostID(), hostApi = apiFor(hostID);
   busy = true;
   try {
-    const [own, shell] = await Promise.all([api.configExport(), askShell()]);
+    const [own, shell] = await Promise.all([hostApi.configExport(), askShell()]);
     const machines = [{ name: shell?.currentName || own.host, current: true, ...own }];
     const missed = [];
     for (const m of shell?.machines || []) {
@@ -101,24 +103,29 @@ async function importConfig() {
   if (busy) return;
   // An old shell has no file chooser for the page; say so instead of a dead button.
   if (inNativeShell() && !shellHas(SHELL_CAP.configTransfer)) { toast(shellUpgradeToast('导入配置'), 'warn'); return; }
+  const hostID = activeHostID(), hostApi = apiFor(hostID);
   busy = true;
   try {
     const f = await chooseFile();
-    if (!f) return;
+    if (!f || activeHostID() !== hostID) return;
     let doc;
-    try { doc = M.parseFile(await f.text()); } catch (e) { toast('无法导入：' + e.message, 'err'); return; }
-    const health = await api.health({ quiet: true }).catch(() => null);
+    const rawText = await f.text();
+    if (activeHostID() !== hostID) return;
+    try { doc = M.parseFile(rawText); } catch (e) { toast('无法导入：' + e.message, 'err'); return; }
+    const health = await hostApi.health({ quiet: true }).catch(() => null);
+    if (activeHostID() !== hostID) return;
     const index = M.pickMachine(doc.machines, { host: health?.host || '' });
-    const state = { doc, index, plans: await preview(doc.machines[index]) };
-    await importDialog(state, f.name);
+    const plans = await preview(hostApi, doc.machines[index]);
+    if (activeHostID() !== hostID) return;
+    await importDialog({ doc, index, plans, hostID, hostApi }, f.name);
   } catch (e) {
-    toastError('导入配置失败：', e);
+    if (activeHostID() === hostID) toastError('导入配置失败：', e);
   } finally {
     busy = false;
   }
 }
 
-const preview = async (machine) => (machine ? (await api.configPreview(machine)).sections || [] : []);
+const preview = async (hostApi, machine) => (machine ? (await hostApi.configPreview(machine)).sections || [] : []);
 
 function pagePlan(doc) {
   if (!doc.page) return null;
@@ -181,7 +188,10 @@ function hostsBox(hosts) {
 }
 
 function importDialog(state, fileLabel) {
+  const stillOnHost = () => !state.hostID || activeHostID() === state.hostID;
+  const hostApi = state.hostApi || apiFor(state.hostID || activeHostID());
   const choices = new Map(); // section id → {on, overwrite}
+  let sourceSeq = 0;
   const choice = (sec) => { if (!choices.has(sec.id)) choices.set(sec.id, { on: M.defaultOn(sec), overwrite: false }); return choices.get(sec.id); };
   const list = h('div.ct-sections');
   const exec = h('div.ct-exec-box');
@@ -200,12 +210,22 @@ function importDialog(state, fileLabel) {
   const source = state.doc.machines.length > 1 ? h('select.ct-source', { 'aria-label': '从哪台主机的配置导入',
     onchange: async (e) => {
       const next = Number(e.target.value);
+      const seq = ++sourceSeq;
       try {
-        state.plans = await preview(state.doc.machines[next]);
+        const nextPlans = await preview(hostApi, state.doc.machines[next]);
+        if (seq !== sourceSeq || !stillOnHost()) return;
+        for (const id of [...choices.keys()]) {
+          if (id !== M.PAGE_SECTION.id) choices.delete(id);
+        }
+        state.plans = nextPlans;
         state.index = next;
         err.textContent = '';
         fill();
-      } catch (x) { e.target.value = String(state.index); err.textContent = '读取差异失败：' + (x.message || x); }
+      } catch (x) {
+        if (seq !== sourceSeq || !stillOnHost()) return;
+        e.target.value = String(state.index);
+        err.textContent = '读取差异失败：' + (x.message || x);
+      }
     } }, state.doc.machines.map((m, i) => h('option', { value: String(i), selected: i === state.index }, M.machineLabel(m)))) : null;
   fill();
   const body = h('div.ct-dialog',
@@ -213,27 +233,39 @@ function importDialog(state, fileLabel) {
     h('p.ct-note', M.CREDENTIAL_NOTE),
     source ? h('div.form-row', h('label', '来源主机'), source) : null,
     list, exec, err);
-  return modal({ title: '导入配置', body, buttons: [
-    { label: '取消', value: null },
-    { label: '导入所选', primary: true, onClick: async () => {
-      err.textContent = '';
-      const result = await runImport(state, choices);
-      if (result?.changed) {
-        // The host changed after the preview: show the new differences, keep the choices.
-        try { state.plans = await preview(state.doc.machines[state.index]); fill(); } catch { /* keep the old list */ }
-        err.textContent = result.changed;
-        return false;
-      }
-      if (result?.error) { err.textContent = result.error; return false; }
-      if (result) showResult(result);
-      return true;
-    } },
-  ] });
+  let dialogCtl = null;
+  const offHost = bus.on('host', () => { if (!stillOnHost()) dialogCtl?.close(null); });
+  return modal({
+    title: '导入配置', body,
+    init: (ctl) => { dialogCtl = ctl; },
+    buttons: [
+      { label: '取消', value: null },
+      { label: '导入所选', primary: true, onClick: async (ctl) => {
+        if (!stillOnHost()) { (ctl || dialogCtl)?.close(null); return true; }
+        err.textContent = '';
+        const result = await runImport({ ...state, hostApi }, choices);
+        if (result?.changed) {
+          if (stillOnHost()) {
+            try { state.plans = await preview(hostApi, state.doc.machines[state.index]); if (stillOnHost()) fill(); } catch { /* keep the old list */ }
+            err.textContent = result.changed;
+          }
+          return false;
+        }
+        if (result?.error) { err.textContent = result.error; return false; }
+        if (result) {
+          if (stillOnHost()) showResult(result);
+          else toast('原主机的配置导入已完成');
+        }
+        return true;
+      } },
+    ],
+  }).finally(() => { offHost(); });
 }
 
 // Writes the confirmed categories: loomd first (it backs up both halves),
 // then the page's own settings.
 async function runImport(state, choices) {
+  const hostApi = state.hostApi || apiFor(state.hostID || activeHostID());
   const apply = {}, tokens = {};
   for (const p of state.plans) {
     const c = choices.get(p.id);
@@ -248,7 +280,7 @@ async function runImport(state, choices) {
   const machine = state.doc.machines[state.index];
   if (machine || pageKeys.size) {
     try {
-      server = await api.configImport({ machine: machine || { host: '', sections: {} }, apply, tokens, page: before });
+      server = await hostApi.configImport({ machine: machine || { host: '', sections: {} }, apply, tokens, page: before });
     } catch (e) {
       if (e.status === 409 && e.body?.code === 'config_changed') return { changed: e.message + '。差异已重新读取，请再确认一次。' };
       return { error: '导入失败：' + (e.message || e) };

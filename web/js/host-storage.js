@@ -33,7 +33,7 @@ export const OTHER_PER_HOST = [
 // unscoped round-1 Agent catalog belonged to whatever host had this origin (F11),
 // so it is dropped by profiles-cache.js, not moved to the page's host. Removing
 // a host removes these too.
-export const FORGET_PER_HOST = ['loom.agent.profiles', 'loom.sidebar.repoHint.off'];
+export const FORGET_PER_HOST = ['loom.agent.profiles', 'loom.sidebar.repoHint.off', 'loom.board.mergeInto'];
 // F9: everything the page keeps for a removed host (the shell's list is the
 // authority). `loom.hostCatalog` joins the per-host list here.
 export const HOST_CATALOG_PREFIX = 'loom.hostCatalog';

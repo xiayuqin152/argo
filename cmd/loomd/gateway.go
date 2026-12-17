@@ -538,6 +538,7 @@ func configureAutostart(l install.Layout, out io.Writer, migrateOnly bool) error
 // Enable the replacement before disabling the old unit, without stopping
 // a running serve. Only undo a unit we created in this attempt.
 func switchUnit(path, unit string, current, old bool) (err error) {
+	enableAttempted := false
 	if !current {
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return err
@@ -547,10 +548,17 @@ func switchUnit(path, unit string, current, old bool) (err error) {
 			return createErr
 		}
 		defer func() {
-			if err != nil {
-				_, cleanupErr := removeUnit(unitName, false)
-				err = errors.Join(err, cleanupErr)
+			if err == nil {
+				return
 			}
+			if !enableAttempted {
+				if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
+					err = errors.Join(err, removeErr)
+				}
+				return
+			}
+			_, cleanupErr := removeUnit(unitName, false)
+			err = errors.Join(err, cleanupErr)
 		}()
 		_, writeErr := f.WriteString(unit)
 		if err := errors.Join(writeErr, f.Close()); err != nil {
@@ -560,6 +568,7 @@ func switchUnit(path, unit string, current, old bool) (err error) {
 	if err := runQuiet("systemctl", "--user", "daemon-reload"); err != nil {
 		return err
 	}
+	enableAttempted = true
 	if err := runQuiet("systemctl", "--user", "enable", unitName); err != nil {
 		return err
 	}

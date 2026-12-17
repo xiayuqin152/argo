@@ -5,7 +5,7 @@ import SwiftUI
 /// opens as a sheet of the Argo window from the dev machine settings page.
 struct HostEditor: View {
     @State var host: LoomHost
-    let done: (LoomHost) -> Void
+    let done: (LoomHost, Bool) -> Void
     let repair: () -> Void
     let cancel: () -> Void
     @State private var error: String?
@@ -42,8 +42,9 @@ struct HostEditor: View {
                 Button("取消", action: cancel).keyboardShortcut(.cancelAction)
                 Button("保存") {
                     do {
+                        let credentialsChanged = host.transport == .tailcat && !transportCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         if host.transport == .tailcat {
-                            if !transportCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            if credentialsChanged {
                                 let code = try TailcatCode(parsing: transportCode)
                                 try code.validateSwitch(to: host)
                                 try TailcatCredentialStore.save(code.address, for: host.id)
@@ -52,7 +53,7 @@ struct HostEditor: View {
                             }
                         }
                         try HostStore.shared.save(host)
-                        done(HostStore.shared.host(host.id) ?? host)
+                        done(HostStore.shared.host(host.id) ?? host, credentialsChanged)
                     } catch {
                         self.error = error.localizedDescription
                     }

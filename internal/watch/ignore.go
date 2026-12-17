@@ -147,6 +147,11 @@ func (r *root) forgetSkipLocked(dir string) {
 }
 
 func (h *Hub) filterIgnored(r *root, dirs []string, skipped map[string]bool, rev uint64, fresh int) []string {
+	visible, _ := h.filterIgnoredDirs(r, dirs, skipped, rev, fresh, true)
+	return visible
+}
+
+func (h *Hub) filterIgnoredDirs(r *root, dirs []string, skipped map[string]bool, rev uint64, fresh int, deferStale bool) ([]string, bool) {
 	if h.IncludeIgnored != nil {
 		for dir := range skipped {
 			rel, err := filepath.Rel(r.real, dir)
@@ -159,17 +164,19 @@ func (h *Hub) filterIgnored(r *root, dirs []string, skipped map[string]bool, rev
 	h.mu.Lock()
 	if !h.activeLocked(r) {
 		h.mu.Unlock()
-		return nil
+		return nil, false
 	}
 	if rev != r.ignoreRev {
 		// Git's answer predates an index or ignore rule change.
-		h.enqueueDirsLocked(r, dirs[:fresh]...)
-		if fresh < len(dirs) {
-			r.rulesChangedLocked(r.real)
-			h.enqueueDirsLocked(r, recheckRules)
+		if deferStale {
+			h.enqueueDirsLocked(r, dirs[:fresh]...)
+			if fresh < len(dirs) {
+				r.rulesChangedLocked(r.real)
+				h.enqueueDirsLocked(r, recheckRules)
+			}
 		}
 		h.mu.Unlock()
-		return nil
+		return nil, true
 	}
 	// Reclaim the whole quota before installing any newly visible tree.
 	for dir := range skipped {
@@ -199,5 +206,5 @@ func (h *Hub) filterIgnored(r *root, dirs []string, skipped map[string]bool, rev
 	}
 	h.mu.Unlock()
 	h.removeWatches(remove)
-	return visible
+	return visible, false
 }

@@ -1,5 +1,8 @@
 import Dispatch
 import Foundation
+#if canImport(Network)
+import Network
+#endif
 import XCTest
 @testable import LoomKit
 
@@ -425,5 +428,235 @@ final class TailcatTests: XCTestCase {
         XCTAssertTrue(part.contains("TailcatCredentialStore.read(host.id)"), part)
         XCTAssertTrue(part.contains("tailcatAddress: tailcatAddress)"), part)
     }
+
+    func testPairingCodeExtractAndTailcatRepairClashCheck() throws {
+        let secret = Base64URL.encode(Data(repeating: 4, count: 16))
+        let directText = "argo1:dev.example:12345:\(fingerprint):\(secret)"
+        let legacyText = "loom1:dev.example:12345:\(fingerprint):\(secret)"
+        let direct = try XCTUnwrap(PairingCode.extract(from: "prompt$ \(directText)\n"))
+        XCTAssertEqual(direct.host, "dev.example")
+        XCTAssertEqual(direct.port, 12345)
+        XCTAssertEqual(direct.secret, secret)
+
+        let legacy = try XCTUnwrap(PairingCode.extract(from: legacyText))
+        XCTAssertEqual(legacy, direct)
+
+        let tcWithPair = try envelope([
+            "address": address,
+            "host": "dev.example",
+            "port": 12345,
+            "fingerprint": fingerprint,
+            "pair": directText,
+        ])
+        XCTAssertEqual(PairingCode.extract(from: "连接码：\n\(tcWithPair)"), direct)
+
+        let tcWithoutPair = try envelope([
+            "address": address,
+            "host": "dev.example",
+            "port": 12345,
+            "fingerprint": fingerprint,
+        ])
+        XCTAssertNil(PairingCode.extract(from: tcWithoutPair))
+        XCTAssertNil(PairingCode.extract(from: "not a pairing code"))
+        // Must match GatewayPairing.pair(text:name:) dispatch order: an invalid
+        // argotc1: envelope does not fall back to a trailing argo1: token.
+        XCTAssertNil(PairingCode.extract(from: "\(TailcatCode.prefix)invalid \(directText)"))
+
+        // Re-pairing an existing host via argotc1: (existing == nil) must match
+        // the saved host by (address, port) so its own name never self-clashes,
+        // while clashing names and empty-name displayName collisions are caught.
+        let savedDev = host()
+        let savedOther = LoomHost(name: "other", address: "other.example", gatewayPort: 6779,
+                                  fingerprint: fingerprint, deviceID: String(repeating: "b", count: 32))
+        let savedIPNamed = LoomHost(name: "198.51.100.20", address: "box.example", gatewayPort: 6779,
+                                    fingerprint: fingerprint, deviceID: String(repeating: "c", count: 32))
+        let allHosts = [savedDev, savedOther, savedIPNamed]
+
+        let extracted = try XCTUnwrap(PairingCode.extract(from: tcWithPair))
+        var sameHostProbe = allHosts.first {
+            $0.address.caseInsensitiveCompare(extracted.host) == .orderedSame && $0.gatewayPort == extracted.port
+        } ?? LoomHost(name: "", address: extracted.host, gatewayPort: extracted.port, fingerprint: "", deviceID: "")
+        sameHostProbe.name = savedDev.name
+        sameHostProbe.address = extracted.host
+        sameHostProbe.gatewayPort = extracted.port
+        XCTAssertNil(HostNames.clash(sameHostProbe, in: allHosts), "re-pairing via argotc1: must not clash with itself")
+
+        var renamedClashProbe = sameHostProbe
+        renamedClashProbe.name = savedOther.name
+        XCTAssertEqual(HostNames.clash(renamedClashProbe, in: allHosts)?.id, savedOther.id)
+
+        let newIPCode = "argo1:198.51.100.20:6779:\(fingerprint):\(secret)"
+        let newIPParsed = try XCTUnwrap(PairingCode.extract(from: newIPCode))
+        let emptyNameProbe = LoomHost(name: "", address: newIPParsed.host, gatewayPort: newIPParsed.port,
+                                      fingerprint: "", deviceID: "")
+        XCTAssertEqual(HostNames.clash(emptyNameProbe, in: allHosts)?.id, savedIPNamed.id,
+                       "empty name falls back to address displayName and must be checked before pairing")
+    }
+
+    func testPairingPrewriteValidationAndCancellationWiring() throws {
+        let pairing = try LoomSource.read("PairingView.swift")
+        let pairBody = try LoomSource.slice(pairing, from: "private func pair()", to: "enum PairingQR")
+        XCTAssertTrue(pairBody.contains("PairingCode.extract(from: code)"), pairBody)
+        XCTAssertFalse(pairBody.contains("TailcatCredentialStore.save("),
+                       "PairingView must not write Tailcat credentials before HostStore.savePairing validates")
+        XCTAssertTrue(pairBody.contains("try store.savePairing(host, token: credential.token, tailcatAddress: tailcatAddress)"), pairBody)
+        let cancelCatch = try XCTUnwrap(pairBody.range(of: "catch is CancellationError {")).lowerBound
+        let errorCatch = try XCTUnwrap(pairBody.range(of: "self.error = PairingReachability.message(for: error, code: code)")).lowerBound
+        XCTAssertLessThan(cancelCatch, errorCatch)
+
+        let store = try LoomSource.read("HostStore.swift")
+        let savePairing = try LoomSource.slice(store, from: "func savePairing(", to: "/// Deletes the host")
+        XCTAssertTrue(savePairing.contains("tailcatAddress: String? = nil"), savePairing)
+        let writableIdx = try XCTUnwrap(savePairing.range(of: "try archive.requireWritable()")).lowerBound
+        let validateIdx = try XCTUnwrap(savePairing.range(of: "try host.validate()")).lowerBound
+        let clashIdx = try XCTUnwrap(savePairing.range(of: "HostNames.clash(named, in: hosts)")).lowerBound
+        let tcValidIdx = try XCTUnwrap(savePairing.range(of: "TailcatCode.validAddress(tailcatAddress)")).lowerBound
+        let devSaveIdx = try XCTUnwrap(savePairing.range(of: "try DeviceTokenStore.save(token, for: host.id)")).lowerBound
+        let tcSaveIdx = try XCTUnwrap(savePairing.range(of: "try TailcatCredentialStore.save(tailcatAddress, for: host.id)")).lowerBound
+        let hostSaveIdx = try XCTUnwrap(savePairing.range(of: "try save(host)")).lowerBound
+        let tcDeleteIdx = try XCTUnwrap(savePairing.range(of: "TailcatCredentialStore.delete(host.id)")).lowerBound
+        XCTAssertLessThan(writableIdx, devSaveIdx)
+        XCTAssertLessThan(validateIdx, devSaveIdx)
+        XCTAssertLessThan(clashIdx, devSaveIdx)
+        XCTAssertLessThan(tcValidIdx, devSaveIdx)
+        XCTAssertLessThan(devSaveIdx, tcSaveIdx)
+        XCTAssertLessThan(tcSaveIdx, hostSaveIdx)
+        XCTAssertLessThan(hostSaveIdx, tcDeleteIdx)
+        XCTAssertTrue(savePairing.contains("if tailcatAddress == nil && host.transport == .direct"))
+
+        let gateway = try LoomSource.read("GatewayConnection.swift", target: "LoomKit")
+        let pairFn = try LoomSource.slice(gateway, from: "public enum GatewayPairing", to: "\n#endif")
+        XCTAssertTrue(pairFn.contains("withTaskCancellationHandler"), pairFn)
+        XCTAssertTrue(pairFn.contains("OpenerBox"), pairFn)
+        XCTAssertTrue(pairFn.contains("box.cancel()"), pairFn)
+        XCTAssertTrue(pairFn.contains("opener?.cancel()"), pairFn)
+        XCTAssertTrue(pairFn.contains("if box.isCancelled || Task.isCancelled"), pairFn)
+        XCTAssertTrue(pairFn.contains("opened.connection.cancel()"), pairFn)
+    }
+
+    #if canImport(Network)
+    func testGatewayPairingPairCancelsPromptlyAgainstSilentListener() async throws {
+        let queue = DispatchQueue(label: "test.gateway.pair.cancel")
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        params.requiredInterfaceType = .loopback
+        let listener = try NWListener(using: params)
+
+        final class ListenerState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var connections: [NWConnection] = []
+            private var accepted = false
+            private var acceptedWaiter: CheckedContinuation<Void, Never>?
+
+            func add(_ conn: NWConnection) {
+                let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
+                    connections.append(conn)
+                    accepted = true
+                    let w = acceptedWaiter
+                    acceptedWaiter = nil
+                    return w
+                }
+                waiter?.resume()
+            }
+
+            func waitForAccept(queue: DispatchQueue, timeout: TimeInterval) async {
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    let alreadyAccepted: Bool = lock.withLock {
+                        if accepted { return true }
+                        acceptedWaiter = c
+                        return false
+                    }
+                    if alreadyAccepted {
+                        c.resume()
+                        return
+                    }
+                    queue.asyncAfter(deadline: .now() + timeout) {
+                        let waiter: CheckedContinuation<Void, Never>? = self.lock.withLock {
+                            let w = self.acceptedWaiter
+                            self.acceptedWaiter = nil
+                            return w
+                        }
+                        waiter?.resume()
+                    }
+                }
+            }
+
+            func cancelAll() {
+                let all: [NWConnection] = lock.withLock {
+                    let copy = connections
+                    connections.removeAll()
+                    return copy
+                }
+                for c in all { c.cancel() }
+            }
+        }
+
+        let state = ListenerState()
+        defer {
+            listener.cancel()
+            state.cancelAll()
+        }
+
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            final class Once: @unchecked Sendable {
+                private let lock = NSLock()
+                private var done = false
+                func claim() -> Bool {
+                    lock.withLock {
+                        guard !done else { return false }
+                        done = true
+                        return true
+                    }
+                }
+            }
+            let once = Once()
+            listener.stateUpdateHandler = { status in
+                switch status {
+                case .ready:
+                    guard once.claim() else { return }
+                    listener.stateUpdateHandler = nil
+                    if let port = listener.port?.rawValue {
+                        continuation.resume(returning: port)
+                    } else {
+                        continuation.resume(throwing: LoomError.message("listener ready without port"))
+                    }
+                case .failed(let error):
+                    guard once.claim() else { return }
+                    listener.stateUpdateHandler = nil
+                    continuation.resume(throwing: error)
+                case .cancelled:
+                    guard once.claim() else { return }
+                    listener.stateUpdateHandler = nil
+                    continuation.resume(throwing: CancellationError())
+                default:
+                    break
+                }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: queue)
+                state.add(conn)
+            }
+            listener.start(queue: queue)
+        }
+
+        let secret = Base64URL.encode(Data(repeating: 5, count: 16))
+        let code = try PairingCode(parsing: "argo1:127.0.0.1:\(port):\(fingerprint):\(secret)")
+
+        let pairTask = Task {
+            try await GatewayPairing.pair(code, name: "test-mac")
+        }
+        await state.waitForAccept(queue: queue, timeout: 2)
+        let cancelledAt = Date()
+        pairTask.cancel()
+
+        do {
+            _ = try await pairTask.value
+            XCTFail("expected CancellationError when pairing task is cancelled")
+        } catch is CancellationError {
+            XCTAssertLessThan(Date().timeIntervalSince(cancelledAt), 3.0,
+                              "GatewayPairing.pair must cancel promptly without waiting for the 15 s timeout")
+        }
+    }
+    #endif
 
 }

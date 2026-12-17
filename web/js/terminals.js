@@ -3855,7 +3855,7 @@ class TerminalPane {
     }
     if (commitItems.length) {
       const run = this.agent?.run || this.info?.agent?.run;
-      const src = { ws: this.ws, dir: this.info.cwdNow || this.info.cwd, ctx: this.ctx, ...(run ? { run } : {}) };
+      const src = { hostID: this.hostID, ws: this.ws, dir: this.info.cwdNow || this.info.cwd, ctx: this.ctx, ...(run ? { run } : {}) };
       const unique = [...new Set(commitItems.map((it) => it.tok.text))];
       const limit = typeof MAX_COMMITS === 'number' && MAX_COMMITS > 0 ? MAX_COMMITS : 60;
       const chunks = [];

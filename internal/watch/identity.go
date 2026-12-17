@@ -72,31 +72,45 @@ func gitBoundaries(r *root, dirs []string) (map[string]bool, error) {
 	return stop, nil
 }
 
-func (h *Hub) checkBoundaries(r *root, dirs []string, git bool, rev uint64) []string {
+func (h *Hub) checkBoundaries(r *root, dirs []string, git bool, rev uint64, deferStale bool) ([]string, bool) {
 	var stop map[string]bool
 	if git {
 		var err error
 		stop, err = gitBoundaries(r, dirs)
 		if err != nil {
 			h.failRoot(r, err)
-			return nil
+			return nil, false
+		}
+	} else {
+		stop = make(map[string]bool, len(dirs))
+		for _, dir := range dirs {
+			stop[dir] = isCheckout(dir)
 		}
 	}
 	var remove []string
 	h.mu.Lock()
-	if rev != r.ignoreRev {
-		h.enqueueDirsLocked(r, dirs...)
-		h.enqueueDirsLocked(r, recheckRules)
+	if !h.activeLocked(r) {
 		h.mu.Unlock()
-		return nil
+		return nil, false
+	}
+	if rev != r.ignoreRev {
+		if deferStale {
+			h.enqueueDirsLocked(r, dirs...)
+			h.enqueueDirsLocked(r, recheckRules)
+		}
+		h.mu.Unlock()
+		return nil, true
 	}
 	scan := dirs[:0]
 	for _, dir := range dirs {
 		if !h.dirs[dir][r] {
 			continue
 		}
-		if !git || stop[dir] {
+		if stop[dir] {
 			h.markNestedLocked(r, dir, &remove)
+		} else if !git {
+			delete(r.nested, dir)
+			scan = append(scan, dir)
 		} else if wasNested, known := r.nested[dir]; !known || wasNested {
 			r.nested[dir] = false
 			scan = append(scan, dir)
@@ -104,7 +118,7 @@ func (h *Hub) checkBoundaries(r *root, dirs []string, git bool, rev uint64) []st
 	}
 	h.mu.Unlock()
 	h.removeWatches(remove)
-	return scan
+	return scan, false
 }
 
 // An immediate reopen can beat delivery of a nested .git create or removal.

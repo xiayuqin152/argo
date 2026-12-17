@@ -22,6 +22,18 @@ public struct PairingCode: Equatable, Sendable {
         text.contains(prefix) || text.contains(legacyPrefix)
     }
 
+    /// Extracts the underlying pairing code from either a direct `argo1:` /
+    /// `loom1:` string or an `argotc1:` Tailcat pairing envelope, matching
+    /// `GatewayPairing.pair(text:name:)`'s dispatch order.
+    public static func extract(from text: String) -> PairingCode? {
+        if text.contains(TailcatCode.prefix) {
+            guard let transport = try? TailcatCode(parsing: text),
+                  let raw = transport.pair else { return nil }
+            return try? PairingCode(parsing: raw)
+        }
+        return try? PairingCode(parsing: text)
+    }
+
     /// Parses a code; surrounding text is allowed (a terminal line copied
     /// with its prompt), the first word starting with `argo1:` (or the older
     /// `loom1:`) is used.

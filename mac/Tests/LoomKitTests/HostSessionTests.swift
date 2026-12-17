@@ -465,4 +465,127 @@ extension HostSessionTests {
         local.localProbeSucceeded()
         XCTAssertEqual(changes, afterFail + 1)
     }
+
+    // MARK: Live config-change & re-pair reconnect
+
+    func testRequiresReconnectForConfigChange() {
+        let fpA = Base64URL.encode(Data(repeating: 1, count: 32))
+        let fpB = Base64URL.encode(Data(repeating: 2, count: 32))
+        let devA = String(repeating: "a", count: 32)
+        let devB = String(repeating: "b", count: 32)
+        let base = LoomHost(name: "dev-a", address: "198.51.100.10", gatewayPort: 6779,
+                            fingerprint: fpA, deviceID: devA)
+
+        XCTAssertFalse(HostSessionCore.requiresReconnectForConfigChange(previous: base, current: base))
+
+        // Non-connection-defining edits never tear down the live tunnel.
+        var renamed = base; renamed.name = "dev-renamed"
+        XCTAssertFalse(HostSessionCore.requiresReconnectForConfigChange(previous: base, current: renamed))
+
+        var updates = base; updates.providesAppUpdates = !base.providesAppUpdates
+        XCTAssertFalse(HostSessionCore.requiresReconnectForConfigChange(previous: base, current: updates))
+
+        var ports = base; ports.localPort = 41001; ports.socksPort = 41002
+        XCTAssertFalse(HostSessionCore.requiresReconnectForConfigChange(previous: base, current: ports))
+
+        var egress = base; egress.browserViaDevMachine = !base.browserViaDevMachine
+        XCTAssertFalse(HostSessionCore.requiresReconnectForConfigChange(previous: base, current: egress))
+
+        // Connection-defining edits and rotated credentials must reconnect.
+        var tailcat = base; tailcat.transport = .tailcat
+        XCTAssertTrue(HostSessionCore.requiresReconnectForConfigChange(previous: base, current: tailcat))
+        XCTAssertTrue(HostSessionCore.requiresReconnectForConfigChange(previous: tailcat, current: base))
+
+        var addr = base; addr.address = "198.51.100.11"
+        XCTAssertTrue(HostSessionCore.requiresReconnectForConfigChange(previous: base, current: addr))
+
+        var gwPort = base; gwPort.gatewayPort = 6780
+        XCTAssertTrue(HostSessionCore.requiresReconnectForConfigChange(previous: base, current: gwPort))
+
+        var fp = base; fp.fingerprint = fpB
+        XCTAssertTrue(HostSessionCore.requiresReconnectForConfigChange(previous: base, current: fp))
+
+        var dev = base; dev.deviceID = devB
+        XCTAssertTrue(HostSessionCore.requiresReconnectForConfigChange(previous: base, current: dev))
+
+        XCTAssertTrue(HostSessionCore.requiresReconnectForConfigChange(previous: base, current: base,
+                                                                       credentialsRotated: true))
+
+        // Local hosts never trigger remote config-change reconnects.
+        let localA = LoomHost.local(id: localID, name: "本机")
+        var localB = localA; localB.address = "198.51.100.12"; localB.transport = .tailcat
+        XCTAssertFalse(HostSessionCore.requiresReconnectForConfigChange(previous: localA, current: localB))
+        XCTAssertFalse(HostSessionCore.requiresReconnectForConfigChange(previous: localA, current: localA,
+                                                                        credentialsRotated: true))
+    }
+
+    func testLiveConfigChangeAndRepairReconnectWiring() throws {
+        let session = try LoomSource.read("HostSession.swift")
+        XCTAssertTrue(session.contains("var hasActiveConnection: Bool { tunnel != nil || connectTask != nil || launchTask != nil }"))
+        XCTAssertTrue(session.contains("private var didReconnectInLastUpdate = false"))
+        XCTAssertTrue(session.contains("private var supersededConnectTask: Task<Void, Never>?"))
+
+        let update = try LoomSource.slice(session, from: "func updateHost(_ host: LoomHost)", to: "var attempts:")
+        XCTAssertTrue(update.contains("didReconnectInLastUpdate = false"))
+        XCTAssertTrue(update.contains("HostSessionCore.requiresReconnectForConfigChange(previous: previous, current: host)"))
+        XCTAssertTrue(update.contains("hasActiveConnection"))
+        XCTAssertTrue(update.contains("didReconnectInLastUpdate = true"))
+        XCTAssertTrue(update.contains("reconnectForConfigChange()"))
+        let configIdx = try XCTUnwrap(update.range(of: "reconnectForConfigChange()")).lowerBound
+        let egressIdx = try XCTUnwrap(update.range(of: "BrowserEgress.liveUpdateAction(")).lowerBound
+        XCTAssertLessThan(configIdx, egressIdx, "config-change reconnect runs before live BrowserEgress handling")
+
+        let reconnect = try LoomSource.slice(session, from: "func reconnectForConfigChange()", to: "private func connect(manual: Bool)")
+        XCTAssertTrue(reconnect.contains("launchTask?.cancel(); launchTask = nil"))
+        XCTAssertTrue(reconnect.contains("connectSeq += 1"))
+        XCTAssertTrue(reconnect.contains("activeTask.cancel()"))
+        XCTAssertTrue(reconnect.contains("stopTunnel()"))
+        XCTAssertTrue(reconnect.contains("supersededConnectTask = activeTask"))
+        XCTAssertTrue(reconnect.contains("connect(manual: true)"))
+        XCTAssertTrue(reconnect.contains("onManualReconnect?()"))
+        XCTAssertTrue(reconnect.contains("func reconnectForCredentialsChange()"))
+        XCTAssertTrue(reconnect.contains("guard hasActiveConnection else { return }"))
+        XCTAssertTrue(reconnect.contains("func reconnectAfterRepair()"))
+
+        let connect = try LoomSource.slice(session, from: "private func connect(manual: Bool)", to: "private nonisolated static func uptime()")
+        let prevWait = try XCTUnwrap(connect.range(of: "await previousTask.value")).lowerBound
+        let runLocalIdx = try XCTUnwrap(connect.range(of: "await self?.runLocal(seq: seq)")).lowerBound
+        XCTAssertLessThan(prevWait, runLocalIdx, "superseded pass must finish releasing port reservations before the new pass runs")
+        XCTAssertTrue(connect.contains("self.connectSeq == seq"))
+        XCTAssertTrue(connect.contains("!Task.isCancelled"))
+
+        for (from, to) in [
+            ("private func disconnect()", "var tunnelOpenReport:"),
+            ("func shutdown(forTermination:", "func disconnectByUser()"),
+            ("func remove()", "\n}\n"),
+        ] {
+            let block = try LoomSource.slice(session, from: from, to: to)
+            XCTAssertTrue(block.contains("supersededConnectTask = nil"), "missing supersededConnectTask cleanup in \(from)")
+        }
+
+        let editor = try LoomSource.read("HostEditor.swift")
+        XCTAssertTrue(editor.contains("let done: (LoomHost, Bool) -> Void"))
+        XCTAssertTrue(editor.contains("let credentialsChanged = host.transport == .tailcat && !transportCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty"))
+        XCTAssertTrue(editor.contains("done(HostStore.shared.host(host.id) ?? host, credentialsChanged)"))
+
+        let pairing = try LoomSource.read("PairingView.swift")
+        XCTAssertTrue(pairing.contains("let done: (LoomHost, Bool) -> Void"))
+        let pairBody = try LoomSource.slice(pairing, from: "private func pair()", to: "enum PairingQR")
+        let isExistingRange = try XCTUnwrap(pairBody.range(of: "let isExisting = existing != nil || store.host(address: parsed.host, port: parsed.port) != nil"))
+        let saveRange = try XCTUnwrap(pairBody.range(of: "try store.savePairing("))
+        XCTAssertLessThan(isExistingRange.lowerBound, saveRange.lowerBound, "isExisting must be recorded before savePairing")
+        XCTAssertTrue(pairBody.contains("done(store.host(host.id) ?? host, isExisting)"))
+
+        let actions = try LoomSource.read("HostActions.swift")
+        let pairAction = try LoomSource.slice(actions, from: "private func pair(existing:", to: "private func edit(")
+        XCTAssertTrue(pairAction.contains("PairingSheet(existing: existing) { saved, isExisting in"))
+        XCTAssertTrue(pairAction.contains("if isExisting {"))
+        XCTAssertTrue(pairAction.contains("session.reconnectAfterRepair()"))
+        XCTAssertTrue(pairAction.contains("else if !session.isConnecting, !session.isOnline {"))
+
+        let editAction = try LoomSource.slice(actions, from: "private func edit(", to: "private func writable(")
+        XCTAssertTrue(editAction.contains("HostEditor(host: host) { saved, credentialsChanged in"))
+        XCTAssertTrue(editAction.contains("if credentialsChanged {"))
+        XCTAssertTrue(editAction.contains("reconnectForCredentialsChange()"))
+    }
 }

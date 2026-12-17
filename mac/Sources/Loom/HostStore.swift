@@ -108,16 +108,32 @@ final class HostStore: ObservableObject {
         hosts = saved
     }
 
-    /// Stores a fresh pairing: the token goes to the keychain first, so a
-    /// host is never saved without its credential.
-    func savePairing(_ host: LoomHost, token: String) throws {
+    /// Stores a fresh pairing: validates archive writability, host fields, name
+    /// clash and any Tailcat address before touching the credential store, then
+    /// persists credentials before saving the host so a host is never saved
+    /// without its credentials.
+    func savePairing(_ host: LoomHost, token: String, tailcatAddress: String? = nil) throws {
         try archive.requireWritable()
         try host.validate()
         var named = host
         named.name = named.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if let other = HostNames.clash(named, in: hosts) { throw LoomError.message(HostNames.clashMessage(other.displayName)) }
+        guard GatewayCredential.validToken(token) else {
+            throw LoomError.message("内部错误：设备凭据格式不对")
+        }
+        if let tailcatAddress {
+            guard TailcatCode.validAddress(tailcatAddress) else {
+                throw LoomError.message("内部错误：Tailcat 凭据格式不对")
+            }
+        }
         try DeviceTokenStore.save(token, for: host.id)
+        if let tailcatAddress {
+            try TailcatCredentialStore.save(tailcatAddress, for: host.id)
+        }
         try save(host)
+        if tailcatAddress == nil && host.transport == .direct {
+            TailcatCredentialStore.delete(host.id)
+        }
         dismissRecoveryNotice()
     }
 

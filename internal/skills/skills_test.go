@@ -246,6 +246,167 @@ func TestSkillsExpiredPreviewAndHistoryFailurePreserveTarget(t *testing.T) {
 	}
 }
 
+func TestSkillsApplyFailureRemovesOrphanVersionDirAndAllowsRetry(t *testing.T) {
+	t.Run("loadHistory_failure", func(t *testing.T) {
+		base := t.TempDir()
+		source := filepath.Join(base, "source")
+		fixture(t, source, "v1")
+		s := Store{Dir: filepath.Join(base, "state")}
+		target := Target{Root: filepath.Join(base, "target")}
+		fixture(t, filepath.Join(target.Root, "demo"), "original")
+
+		r, err := s.Prepare(context.Background(), target, "demo", Source{Kind: "local", Path: source}, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A directory at history.json makes loadHistory fail after versionDir is created
+		// (works reliably even when tests run as root).
+		historyPath := filepath.Join(s.Dir, "history.json")
+		if err = os.MkdirAll(historyPath, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.Apply(r.ID); err == nil {
+			t.Fatal("expected Apply to fail when history.json is a directory")
+		} else if errors.Is(err, ErrConflict) {
+			t.Fatalf("unexpected ErrConflict on first failure: %v", err)
+		}
+		versionDir := filepath.Join(s.Dir, "versions", r.ID)
+		if _, err = os.Stat(versionDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("orphan versionDir %s remained after failed Apply: err=%v", versionDir, err)
+		}
+		if p, err := Inspect(filepath.Join(target.Root, "demo")); err != nil || p.Version != r.Previous {
+			t.Fatalf("target changed after failed Apply: version=%q want=%q err=%v", p.Version, r.Previous, err)
+		}
+
+		// Clearing the transient error must allow retrying the same review ID.
+		if err = os.Remove(historyPath); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := s.Apply(r.ID)
+		if err != nil {
+			t.Fatalf("retry Apply(%s) failed: %v", r.ID, err)
+		}
+		if rec.ID != r.ID {
+			t.Fatalf("retry record ID = %q, want %q", rec.ID, r.ID)
+		}
+		if p, err := Inspect(filepath.Join(target.Root, "demo")); err != nil || p.Version != r.Version {
+			t.Fatalf("target after retry: version=%q want=%q err=%v", p.Version, r.Version, err)
+		}
+		if _, err = os.Stat(filepath.Join(versionDir, "before")); err != nil {
+			t.Fatalf("missing version backup before after retry: %v", err)
+		}
+		if _, err = os.Stat(filepath.Join(versionDir, "after")); err != nil {
+			t.Fatalf("missing version backup after after retry: %v", err)
+		}
+		if h, err := s.History(target, "demo"); err != nil || len(h) != 1 || h[0].ID != r.ID {
+			t.Fatalf("history after retry = %+v, err=%v", h, err)
+		}
+	})
+
+	t.Run("unwritable_target_root", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0500 is bypassed by root")
+		}
+		base := t.TempDir()
+		source := filepath.Join(base, "source")
+		fixture(t, source, "v1")
+		s := Store{Dir: filepath.Join(base, "state")}
+		target := Target{Root: filepath.Join(base, "target")}
+		fixture(t, filepath.Join(target.Root, "demo"), "original")
+
+		r, err := s.Prepare(context.Background(), target, "demo", Source{Kind: "local", Path: source}, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(target.Root, 0700) })
+		if err = os.Chmod(target.Root, 0500); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.Apply(r.ID); err == nil {
+			t.Fatal("expected Apply to fail on unwritable target root")
+		} else if errors.Is(err, ErrConflict) {
+			t.Fatalf("unexpected ErrConflict on unwritable target root: %v", err)
+		}
+		versionDir := filepath.Join(s.Dir, "versions", r.ID)
+		if _, err = os.Stat(versionDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("orphan versionDir %s remained after unwritable target failure: err=%v", versionDir, err)
+		}
+
+		if err = os.Chmod(target.Root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := s.Apply(r.ID)
+		if err != nil {
+			t.Fatalf("retry Apply(%s) after restoring permissions failed: %v", r.ID, err)
+		}
+		if rec.ID != r.ID {
+			t.Fatalf("retry record ID = %q, want %q", rec.ID, r.ID)
+		}
+		if p, err := Inspect(filepath.Join(target.Root, "demo")); err != nil || p.Version != r.Version {
+			t.Fatalf("target after retry: version=%q want=%q err=%v", p.Version, r.Version, err)
+		}
+		if _, err = os.Stat(versionDir); err != nil {
+			t.Fatalf("expected versionDir after successful retry: %v", err)
+		}
+	})
+
+	t.Run("saveHistory_failure_rollback", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0500 is bypassed by root")
+		}
+		base := t.TempDir()
+		source := filepath.Join(base, "source")
+		fixture(t, source, "v1")
+		s := Store{Dir: filepath.Join(base, "state")}
+		target := Target{Root: filepath.Join(base, "target")}
+		fixture(t, filepath.Join(target.Root, "demo"), "original")
+
+		r, err := s.Prepare(context.Background(), target, "demo", Source{Kind: "local", Path: source}, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Pre-create writable versions/ while making state dir read-only so
+		// versionDir creation and target swap succeed, then saveHistory fails
+		// and rolls back dest cleanly.
+		if err = os.MkdirAll(filepath.Join(s.Dir, "versions"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(s.Dir, 0700) })
+		if err = os.Chmod(s.Dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.Apply(r.ID); err == nil {
+			t.Fatal("expected Apply to fail when saveHistory cannot write to state dir")
+		} else if errors.Is(err, ErrConflict) {
+			t.Fatalf("unexpected ErrConflict on saveHistory failure: %v", err)
+		}
+		versionDir := filepath.Join(s.Dir, "versions", r.ID)
+		if _, err = os.Stat(versionDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("orphan versionDir %s remained after rolled-back saveHistory failure: err=%v", versionDir, err)
+		}
+		if p, err := Inspect(filepath.Join(target.Root, "demo")); err != nil || p.Version != r.Previous {
+			t.Fatalf("target was not restored after saveHistory failure: version=%q want=%q err=%v", p.Version, r.Previous, err)
+		}
+
+		if err = os.Chmod(s.Dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := s.Apply(r.ID)
+		if err != nil {
+			t.Fatalf("retry Apply(%s) after saveHistory rollback failed: %v", r.ID, err)
+		}
+		if rec.ID != r.ID {
+			t.Fatalf("retry record ID = %q, want %q", rec.ID, r.ID)
+		}
+		if p, err := Inspect(filepath.Join(target.Root, "demo")); err != nil || p.Version != r.Version {
+			t.Fatalf("target after retry: version=%q want=%q err=%v", p.Version, r.Version, err)
+		}
+		if h, err := s.History(target, "demo"); err != nil || len(h) != 1 || h[0].ID != r.ID {
+			t.Fatalf("history after retry = %+v, err=%v", h, err)
+		}
+	})
+}
+
 func TestSkillsGitArchiveNoCheckoutHooksOrFilters(t *testing.T) {
 	base := t.TempDir()
 	t.Setenv("HOME", filepath.Join(base, "home"))

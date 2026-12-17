@@ -257,7 +257,7 @@ async function linkContext(src, texts, close) {
   const info = sameWs ? app.terms.get(src.terminal) : null;
   const cwd = info?.cwdNow || info?.cwd || '';
   const run = info?.agent?.run;
-  const commitSrc = { ws: src.ws, dir: cwd, ctx: src.ctx, leave: close, ...(run ? { run } : {}) };
+  const commitSrc = { hostID, ws: src.ws, dir: cwd, ctx: src.ctx, leave: close, ...(run ? { run } : {}) };
   const [routes, commits] = sameWs
     ? await Promise.all([probePaths(texts, cwd, src), probeCommits(commitSrc, texts.flatMap((t) => findCommitTokens(t).map((c) => c.text)))])
     : [new Map(), new Map()];

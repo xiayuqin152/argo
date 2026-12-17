@@ -434,6 +434,116 @@ func TestBrowserConnectSOCKS5ResolvesLocally(t *testing.T) {
 	}
 }
 
+func TestBrowserConnectSOCKS5HalfClose(t *testing.T) {
+	halfCloseTarget := func(t *testing.T) (int, <-chan string) {
+		t.Helper()
+		target := listen(t)
+		gotReq := make(chan string, 1)
+		go func() {
+			c, err := target.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			b, err := io.ReadAll(c) // blocks until client half-closes the tunnel
+			if err != nil {
+				return
+			}
+			gotReq <- string(b)
+			_, _ = io.WriteString(c, "after-eof")
+		}()
+		return target.Addr().(*net.TCPAddr).Port, gotReq
+	}
+
+	t.Run("direct_dialBrowserTarget", func(t *testing.T) {
+		cleanProxyEnv(t)
+		targetPort, gotReq := halfCloseTarget(t)
+		proxy := listen(t)
+		seen := socksProxy(t, proxy, func(string, int) string {
+			return net.JoinHostPort("127.0.0.1", strconv.Itoa(targetPort))
+		})
+		t.Setenv("ALL_PROXY", "socks5h://"+proxy.Addr().String())
+
+		conn, err := dialBrowserTarget(context.Background(), "half-socks.test:"+strconv.Itoa(targetPort))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "request"); err != nil {
+			t.Fatal(err)
+		}
+		cw, ok := conn.(interface{ CloseWrite() error })
+		if !ok {
+			t.Fatal("SOCKS5 tunnel conn does not implement CloseWrite")
+		}
+		if err := cw.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		reply, err := io.ReadAll(conn)
+		if err != nil || string(reply) != "after-eof" {
+			t.Fatalf("reply after SOCKS5 half-close = %q %v, want %q", reply, err, "after-eof")
+		}
+		select {
+		case req := <-gotReq:
+			if req != "request" {
+				t.Fatalf("target received %q, want %q", req, "request")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("target did not observe half-close EOF")
+		}
+		select {
+		case got := <-seen:
+			if got != "atyp=3 host=half-socks.test port="+strconv.Itoa(targetPort) {
+				t.Fatalf("socks request = %q", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("proxy saw no SOCKS request")
+		}
+	})
+
+	t.Run("gateway_connect_pipe", func(t *testing.T) {
+		cleanProxyEnv(t)
+		targetPort, gotReq := halfCloseTarget(t)
+		proxy := listen(t)
+		seen := socksProxy(t, proxy, func(string, int) string {
+			return net.JoinHostPort("127.0.0.1", strconv.Itoa(targetPort))
+		})
+		t.Setenv("ALL_PROXY", "socks5h://"+proxy.Addr().String())
+
+		e := newEnv(t, nil)
+		c := e.pair()
+		o := c.mustOpen(map[string]any{"op": "connect", "host": "half-gw-socks.test", "port": targetPort})
+		if _, err := io.WriteString(o, "request"); err != nil {
+			t.Fatal(err)
+		}
+		if err := o.conn.CloseWrite(); err != nil {
+			t.Fatalf("client CloseWrite: %v", err)
+		}
+		_ = o.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		reply, err := io.ReadAll(o)
+		if err != nil || string(reply) != "after-eof" {
+			t.Fatalf("gateway SOCKS5 reply after half-close = %q %v, want %q", reply, err, "after-eof")
+		}
+		select {
+		case req := <-gotReq:
+			if req != "request" {
+				t.Fatalf("target received %q, want %q", req, "request")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("target did not observe half-close EOF")
+		}
+		select {
+		case got := <-seen:
+			if got != "atyp=3 host=half-gw-socks.test port="+strconv.Itoa(targetPort) {
+				t.Fatalf("socks request = %q", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("proxy saw no SOCKS request")
+		}
+	})
+}
+
 func TestValidConnectHostAndInjectionRejection(t *testing.T) {
 	for _, host := range []string{
 		"example.com",

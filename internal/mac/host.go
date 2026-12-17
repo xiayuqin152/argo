@@ -19,11 +19,13 @@ import (
 
 // host is one connection of the Mac app.
 type host struct {
-	conn     *websocket.Conn
-	wmu      *semaphore.Weighted
-	pending  map[int64]*pendingCall // guarded by Hub.mu
-	done     chan struct{}
-	replaced bool // guarded by Hub.mu
+	conn             *websocket.Conn
+	wmu              *semaphore.Weighted
+	sentPhoneControl bool                   // guarded by wmu
+	sentActivity     map[int64]bool         // guarded by wmu
+	pending          map[int64]*pendingCall // guarded by Hub.mu
+	done             chan struct{}
+	replaced         bool // guarded by Hub.mu
 }
 
 // hostRequest is loomd → host.
@@ -115,7 +117,13 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(maxHostMessage)
-	hs := &host{conn: conn, wmu: semaphore.NewWeighted(1), pending: map[int64]*pendingCall{}, done: make(chan struct{})}
+	hs := &host{
+		conn:         conn,
+		wmu:          semaphore.NewWeighted(1),
+		sentActivity: map[int64]bool{},
+		pending:      map[int64]*pendingCall{},
+		done:         make(chan struct{}),
+	}
 
 	// Reserve the first frame before publishing the host. Open/close requests
 	// may now target it, but their writes follow this authoritative snapshot.
@@ -148,10 +156,16 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 	for _, a := range running {
 		if err == nil {
 			err = hs.write(r.Context(), hostActivity{Type: "activity", ID: a.ID, Op: a.Op})
+			if err == nil {
+				hs.sentActivity[a.ID] = true
+			}
 		}
 	}
 	if phoneControl && err == nil {
 		err = hs.write(r.Context(), hostPhoneControl{Type: "phoneControl", Active: true})
+		if err == nil {
+			hs.sentPhoneControl = true
+		}
 	}
 	hs.wmu.Release(1)
 	if old != nil {

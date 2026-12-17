@@ -45,7 +45,10 @@ async function fixture(t, rows) {
     return new Response(JSON.stringify(data), { status: 200 });
   } });
   const dependencies = {
-    './util.js': f.util, './api.js': { api }, './state.js': { app: f.app },
+    './util.js': f.util, './api.js': { api, apiFor: () => api },
+    './host-client.js': { activeHostID: () => 'self' },
+    './state.js': { app: f.app, hostFocused: () => true, stillFocused: () => true },
+    './host-storage.js': { storageSlot: (prefix, hostID) => `${prefix}.${hostID || 'self'}` },
     './commands.js': { register: (id, command) => commands.set(id, command), shortcutOf: () => 'Ctrl+P' },
     './ui.js': { modal: (options) => new Promise((resolve) => {
       const ctl = { box: f.util.h('div'), close: resolve };

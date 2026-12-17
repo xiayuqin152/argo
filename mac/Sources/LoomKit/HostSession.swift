@@ -294,6 +294,24 @@ public final class HostSessionCore {
     /// keeps multiple hosts distinguishable without leaking a credential.
     public var transportCycleLabel: String { transportBudget.label }
 
+    /// Whether an edit or re-pair changed how this remote host connects and
+    /// therefore requires tearing down any live transport or in-flight connect
+    /// pass. Name, update-provider, saved ports and browser-egress-only edits
+    /// do not require a transport reconnect here.
+    public nonisolated static func requiresReconnectForConfigChange(
+        previous: LoomHost,
+        current: LoomHost,
+        credentialsRotated: Bool = false
+    ) -> Bool {
+        guard !previous.isLocal, !current.isLocal else { return false }
+        if credentialsRotated { return true }
+        return previous.transport != current.transport
+            || previous.address != current.address
+            || previous.gatewayPort != current.gatewayPort
+            || previous.fingerprint != current.fingerprint
+            || previous.deviceID != current.deviceID
+    }
+
     public func updateName(_ name: String) {
         guard self.name != name else { return }
         self.name = name
