@@ -3796,12 +3796,12 @@ export class AgentChat {
   optionTone(label, idx) {
     const s = String(label || '').trim().toLowerCase();
     if (/^(no|否|拒绝|取消|discard)\b/.test(s) || /^no[,.\s]/.test(s)) return 'deny';
-    if (idx === 0 && (/^(yes|是|允许|确认|继续|同意)\b/.test(s) || /\(recommended\)|（推荐）/.test(s))) return 'affirm';
+    if (idx === 0 && (/^(yes|是|允许|确认|继续|同意|提交)\b/.test(s) || /\(recommended\)|（推荐）/.test(s))) return 'affirm';
     return '';
   }
   syncScreenDialogProbe(card, ask) {
     const waiting = card?.state === 'waiting' && !this.isDead();
-    const wantScreen = waiting && (!ask || (ask.kind === 'permission' && !ask.plan))
+    const wantScreen = waiting && (!ask || (ask.kind === 'permission' && !ask.plan) || (!this.p?.agent?.run && !ask.multi))
       && typeof this.api?.terminalDialog === 'function'
       && (!this.p?.hostID || this.p.hostID !== activeHostID() || hasCap(CAP.terminalDialog));
     if (!wantScreen) {
@@ -3979,11 +3979,11 @@ export class AgentChat {
     this.cards.replaceChildren();
     const unknownMsg = typeof UNKNOWN_DELIVERY_MESSAGE === 'string' ? UNKNOWN_DELIVERY_MESSAGE : '接收结果未知 · 请查看原会话';
     const labels = askLabels(ask), choices = askChoices(ask);
-    if (ask.kind === 'permission' && !ask.plan && screenMenu && typeof this.api?.answerTerminalDialog === 'function') {
+    if (((ask.kind === 'permission' && !ask.plan) || !this.p?.agent?.run) && screenMenu && typeof this.api?.answerTerminalDialog === 'function') {
       const canEsc = typeof this.api?.cancelTerminalDialog === 'function';
       const promptText = screenMenu.prompt || ask.text || '需要确认后继续执行';
       const detailText = screenMenu.detail || (ask.text && screenMenu.prompt && ask.text !== screenMenu.prompt ? ask.text : '');
-      const block = h('div.chat-question', { dataset: { kind: 'permission-dialog' } },
+      const block = h('div.chat-question', { dataset: { kind: ask.kind === 'permission' ? 'permission-dialog' : 'screen-dialog' } },
         h('b', labels.title),
         detailText ? h('pre.chat-ask-detail', detailText) : null,
         h('p', { dataset: { askRole: 'prompt' } }, promptText));
@@ -4027,8 +4027,10 @@ export class AgentChat {
           this.answeredQuestion = ask.questionID;
           questionAnswered(run, ask.questionID, context.hostID);
           this.askKey = null; this.renderQuestion();
+          this.refreshTerminalCardAfterDialog(context);
         } catch (e) {
           if (!current()) return;
+          if (e?.status === 409) bus.emit('agents-changed');
           if (e?.notSent || (!dispatched && !e?.mayHaveBeenDelivered)) {
             this.notice.textContent = `回答未发送：${e.message}`;
             setBusy(false);
@@ -4041,7 +4043,7 @@ export class AgentChat {
       };
       choices.options.forEach((o, idx) => {
         const tone = this.optionTone(o.label, idx);
-        const optBtn = h('button.btn.sm', {
+        const optBtn = h('button.btn.sm' + (tone === 'affirm' && choices.options.length === 1 ? '.primary' : ''), {
           type: 'button',
           title: o.note || '',
           dataset: { askRole: 'opt', ...(tone ? { tone } : {}), ...(o.note ? { note: o.note } : {}) },
@@ -4050,14 +4052,17 @@ export class AgentChat {
         buttons.push(optBtn);
         block.append(optBtn);
       });
-      const reply = h('button.btn.sm', { type: 'button', dataset: { askRole: 'reply' }, onclick: () => { if (free.value.trim()) answer(free.value); } }, '回复');
-      buttons.push(reply);
-      const ime = createImeGuard(); this.unbindQuestionIme = bindImeGuard(free, ime);
-      free.addEventListener('keydown', (e) => {
-        if (ime.ownsKeyDown(e)) { e.stopPropagation(); return; }
-        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); reply.click(); }
-      });
-      block.append(free, reply);
+      const reviewConfirmOnly = choices.options.length === 1 && choices.options[0].label === '提交答案';
+      if (!reviewConfirmOnly) {
+        const reply = h('button.btn.sm', { type: 'button', dataset: { askRole: 'reply' }, onclick: () => { if (free.value.trim()) answer(free.value); } }, '回复');
+        buttons.push(reply);
+        const ime = createImeGuard(); this.unbindQuestionIme = bindImeGuard(free, ime);
+        free.addEventListener('keydown', (e) => {
+          if (ime.ownsKeyDown(e)) { e.stopPropagation(); return; }
+          if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); reply.click(); }
+        });
+        block.append(free, reply);
+      }
     }
     if (choices.note) block.append(h('p', { dataset: { askRole: 'note' } }, choices.note));
     if (ask.terminalOnly && typeof this.api?.cancelTerminalDialog === 'function') {
