@@ -274,11 +274,6 @@ public final class LocalCredentialStore: @unchecked Sendable {
         var st = stat()
         if lstat(directoryPath, &st) == 0 {
             try Self.verifyDirectoryStat(st, action: "访问")
-            if (st.st_mode & 0o7777) != 0o700 {
-                guard chmod(directoryPath, mode_t(0o700)) == 0 else {
-                    throw LoomError.message("无法设置本地凭据目录权限：\(Self.posixMessage(errno))")
-                }
-            }
         } else {
             let err = errno
             guard err == ENOENT else {
@@ -299,11 +294,6 @@ public final class LocalCredentialStore: @unchecked Sendable {
                 throw LoomError.message("无法检查本地凭据目录：\(Self.posixMessage(errno))")
             }
             try Self.verifyDirectoryStat(st, action: "访问")
-            if (st.st_mode & 0o7777) != 0o700 {
-                guard chmod(directoryPath, mode_t(0o700)) == 0 else {
-                    throw LoomError.message("无法设置本地凭据目录权限：\(Self.posixMessage(errno))")
-                }
-            }
         }
 
         let dirFD = Self.sysOpen(directoryPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)

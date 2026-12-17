@@ -227,6 +227,61 @@ final class LocalCredentialStoreTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: targetFile, encoding: .utf8), validGatewayToken)
     }
 
+    func testPreExistingLooseDirectoryTightenedViaFchmodAndSymlinkTargetsNeverChmodded() throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+
+        // 1. Pre-existing loose directory (0755) is tightened to 0700 on first save via fchmod.
+        let looseDir = root.appendingPathComponent("preexisting-loose", isDirectory: true)
+        try FileManager.default.createDirectory(at: looseDir, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(looseDir.path, 0o755), 0)
+        XCTAssertEqual(try fileStat(looseDir.path).st_mode & 0o777, 0o755)
+
+        let looseStore = LocalCredentialStore(directory: looseDir)
+        try looseStore.save(validGatewayToken, for: hostID, kind: .gateway)
+        XCTAssertEqual(try fileStat(looseDir.path).st_mode & 0o7777, 0o700)
+        XCTAssertEqual(try looseStore.read(hostID, kind: .gateway), validGatewayToken)
+
+        // 2. Symlink pointing to a loose directory (0755) is rejected and target mode is untouched.
+        let targetDir = root.appendingPathComponent("target-loose-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(targetDir.path, 0o755), 0)
+
+        let dirSymlink = root.appendingPathComponent("dir-symlink", isDirectory: true)
+        try FileManager.default.createSymbolicLink(atPath: dirSymlink.path, withDestinationPath: targetDir.path)
+
+        let dirSymlinkStore = LocalCredentialStore(directory: dirSymlink)
+        XCTAssertThrowsError(try dirSymlinkStore.save(validGatewayToken, for: hostID, kind: .gateway))
+        XCTAssertThrowsError(try dirSymlinkStore.read(hostID, kind: .gateway))
+        _ = dirSymlinkStore.readNonInteractive(hostID, kind: .gateway)
+        dirSymlinkStore.delete(hostID, kind: .gateway)
+        XCTAssertEqual(try fileStat(targetDir.path).st_mode & 0o777, 0o755, "symlink directory target must never be chmod'd")
+
+        // 3. Symlink pointing to a regular file (0644) is rejected and target mode is untouched.
+        let targetFile = root.appendingPathComponent("target-regular-file")
+        try Data("do-not-chmod".utf8).write(to: targetFile)
+        XCTAssertEqual(chmod(targetFile.path, 0o644), 0)
+
+        let fileSymlink = root.appendingPathComponent("file-symlink", isDirectory: true)
+        try FileManager.default.createSymbolicLink(atPath: fileSymlink.path, withDestinationPath: targetFile.path)
+
+        let fileSymlinkStore = LocalCredentialStore(directory: fileSymlink)
+        XCTAssertThrowsError(try fileSymlinkStore.save(validGatewayToken, for: hostID, kind: .gateway))
+        XCTAssertThrowsError(try fileSymlinkStore.read(hostID, kind: .gateway))
+        _ = fileSymlinkStore.readNonInteractive(hostID, kind: .gateway)
+        fileSymlinkStore.delete(hostID, kind: .gateway)
+        XCTAssertEqual(try fileStat(targetFile.path).st_mode & 0o777, 0o644, "symlink regular-file target must never be chmod'd")
+
+        // 4. LocalCredentialStore must rely solely on fd-based fchmod(), never path-based chmod().
+        let source = try LoomSource.read("LocalCredentialStore.swift", target: "LoomKit")
+        XCTAssertNil(
+            source.range(of: #"(?<![A-Za-z0-9_])chmod\s*\("#, options: .regularExpression),
+            "LocalCredentialStore must not call path-based chmod()"
+        )
+    }
+
     func testSymlinkAndNonRegularCredentialFilesAreRejectedOnRead() throws {
         let root = try makeTempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
