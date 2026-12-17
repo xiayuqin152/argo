@@ -26,6 +26,7 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/binname"
+	"loom/internal/paths"
 	"loom/internal/perfmode"
 	"loom/internal/procid"
 )
@@ -1795,10 +1796,116 @@ func (ix *Index) sessionOwner(engine, home, id string, skip func(pid int) bool) 
 	return owner, ok
 }
 
-// BoundSession requires one matching process and one unambiguous native
-// binding on that process. SessionOwner only needs evidence of occupation.
+// BoundSession requires one unambiguous owning process (allowing a wrapper or
+// CLI and its descendants sharing one native record, while skipping an
+// unregistered wrapper around a registered Claude child) and one unambiguous
+// native binding per matching process. SessionOwner only needs evidence of
+// occupation.
 func (ix *Index) BoundSession(engine string, match func(providers.ManualSession) bool) (Owner, providers.ManualSession, bool) {
 	return ix.findSessionOwner(engine, "", "", nil, match)
+}
+
+type boundCandidate struct {
+	proc    procid.Info
+	session providers.ManualSession
+	unique  bool
+}
+
+func (t procTable) terminalAncestor(ancestorPID int, p procid.Info) bool {
+	if ancestorPID <= 0 || p.PID <= 0 {
+		return false
+	}
+	cur := p
+	for depth := 0; depth < 64; depth++ {
+		if cur.PID == ancestorPID {
+			return true
+		}
+		parent, ok := t.terminalParent(cur)
+		if !ok {
+			return false
+		}
+		cur = parent
+	}
+	return false
+}
+
+// isRegisteredWrapper reports an unregistered member of g that launched a
+// registered member of g in the same process group (such as a shell wrapper
+// around a registered Claude CLI).
+func (t procTable) isRegisteredWrapper(g agentTree, p procid.Info, registered map[int]bool) bool {
+	if registered[p.PID] {
+		return false
+	}
+	for _, r := range g.members {
+		if !registered[r.PID] || r.PID == p.PID {
+			continue
+		}
+		if p.PGID != 0 && r.PGID != 0 && p.PGID != r.PGID {
+			continue
+		}
+		if t.terminalAncestor(p.PID, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameManualRecord(a, b providers.ManualSession) bool {
+	if a.ID != b.ID {
+		return false
+	}
+	if a.Transcript == b.Transcript {
+		return true
+	}
+	if !paths.SameDir(a.Transcript, b.Transcript) {
+		return false
+	}
+	ha := providers.SessionDir(providers.TranscriptHome(a.Engine, a.Transcript))
+	hb := providers.SessionDir(providers.TranscriptHome(b.Engine, b.Transcript))
+	return ha == "" || hb == "" || ha == hb
+}
+
+func (t procTable) selectBoundOwner(candidates []boundCandidate) (Owner, providers.ManualSession, bool) {
+	if len(candidates) == 0 {
+		return Owner{}, providers.ManualSession{}, false
+	}
+	for _, c := range candidates {
+		if !c.unique {
+			return Owner{}, providers.ManualSession{}, false
+		}
+	}
+	if len(candidates) == 1 {
+		c := candidates[0]
+		if c.proc.PID == 0 {
+			return Owner{}, providers.ManualSession{}, false
+		}
+		return t.owner(c.proc, c.session.Binding), c.session, true
+	}
+	first := candidates[0]
+	for _, c := range candidates[1:] {
+		if !sameManualRecord(first.session, c.session) {
+			return Owner{}, providers.ManualSession{}, false
+		}
+	}
+	var chosen boundCandidate
+	owners := 0
+	for _, c := range candidates {
+		isAncestor := true
+		for _, other := range candidates {
+			if !t.terminalAncestor(c.proc.PID, other.proc) {
+				isAncestor = false
+				break
+			}
+		}
+		if isAncestor {
+			chosen = c
+			owners++
+		}
+	}
+	if owners != 1 || chosen.proc.PID == 0 {
+		return Owner{}, providers.ManualSession{}, false
+	}
+	return t.owner(chosen.proc, chosen.session.Binding), chosen.session, true
 }
 
 func (ix *Index) findSessionOwner(engine, home, id string, skip func(int) bool, match func(providers.ManualSession) bool) (Owner, providers.ManualSession, bool) {
@@ -1819,6 +1926,7 @@ func (ix *Index) findSessionOwner(engine, home, id string, skip func(int) bool, 
 		return Owner{}, providers.ManualSession{}, false
 	}
 	var claims claudeClaims
+	registered := map[int]bool{}
 	if engine == "claude" {
 		homes := []string{home}
 		if home == "" {
@@ -1830,6 +1938,7 @@ func (ix *Index) findSessionOwner(engine, home, id string, skip func(int) bool, 
 			entries, _ := readClaudeRegistry(home, nil, nil, func(string) bool { return true })
 			for _, e := range entries {
 				if p, ok := live.registeredClaude(table, e); ok {
+					registered[p.PID] = true
 					claims.register(e)
 					if match == nil && *e.reg.SessionID == id && !skip(p.PID) {
 						return table.owner(p, "claude-registry"), providers.ManualSession{}, true
@@ -1841,17 +1950,15 @@ func (ix *Index) findSessionOwner(engine, home, id string, skip func(int) bool, 
 	spelled := map[string]string{}
 	var owner Owner
 	var target providers.ManualSession
+	var candidates []boundCandidate
+	var guessUnique []bool
 	consider := func(m providers.ManualSession, p procid.Info, unique bool) bool {
 		if match != nil {
 			if m.ID == "" || !match(m) {
 				return false
 			}
-			if !unique || owner.PID != 0 {
-				owner, target = Owner{}, providers.ManualSession{}
-				return true
-			}
-			owner, target = table.owner(p, m.Binding), m
-			return false // another process may hold this same record
+			candidates = append(candidates, boundCandidate{proc: p, session: m, unique: unique})
+			return false
 		}
 		if m.ID != id || skip(p.PID) {
 			return false
@@ -1874,11 +1981,15 @@ func (ix *Index) findSessionOwner(engine, home, id string, skip func(int) bool, 
 			if engine != "claude" && match == nil && skip(p.PID) {
 				continue
 			}
+			if match != nil && table.isRegisteredWrapper(g, p, registered) {
+				continue
+			}
 			fg := providers.ForegroundProcess{PID: p.PID, Name: p.Name, Argv: p.Argv, Start: p.Start}
 			records := processSessions(engine, fg)
 			for _, m := range records {
 				// A skipped CLI still excludes its launch from other CLIs' guesses.
 				if claims.observe(m, []providers.ForegroundProcess{fg}) != nil {
+					guessUnique = append(guessUnique, len(records) == 1)
 					continue
 				}
 				if consider(m, p, len(records) == 1) {
@@ -1888,10 +1999,13 @@ func (ix *Index) findSessionOwner(engine, home, id string, skip func(int) bool, 
 		}
 	}
 	claims.resolve()
-	for _, g := range claims.guesses {
-		if consider(*g.session, table.byPID[g.session.PID], true) {
+	for i, g := range claims.guesses {
+		if consider(*g.session, table.byPID[g.session.PID], guessUnique[i]) {
 			break
 		}
+	}
+	if match != nil {
+		return table.selectBoundOwner(candidates)
 	}
 	return owner, target, owner.PID != 0
 }
