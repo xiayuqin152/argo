@@ -1,18 +1,22 @@
 package server
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/ptyd"
 )
 
 func TestResumeQueuesUseFinalBindingInOriginalWorkspace(t *testing.T) {
@@ -243,4 +247,222 @@ func TestResumeMovesTheClosedRunsQueue(t *testing.T) {
 	t.Setenv("LOOM_LAUNCH_ID", m3.LaunchID)
 	sendHook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": id, "source": "resume"})
 	waitQueue(t, e, run3, func(v queueView) bool { return v.Hold != startingHold })
+}
+
+func TestResumeRunsOfSessionExcludesNewerRunsAndKeepsZeroOrEqualCreated(t *testing.T) {
+	_, _, id, old, _ := savedLaunchFixture(t, "codex")
+	t0 := time.Now().UTC().Truncate(time.Second)
+
+	old.Created = t0.Add(-10 * time.Second)
+	if err := store.Write(old.ID, "manifest.json", old); err != nil {
+		t.Fatal(err)
+	}
+	makeRun := func(created time.Time) model.Manifest {
+		t.Helper()
+		m := old
+		m.ID = store.NewID()
+		m.Created = created
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	equalRun := makeRun(t0)
+	targetRun := makeRun(t0)
+	newerRun := makeRun(t0.Add(10 * time.Second))
+
+	got, err := runsOfSession(targetRun, old.NativeHome, id)
+	if err != nil {
+		t.Fatalf("runsOfSession(targetRun): %v", err)
+	}
+	if !slices.Equal(got, []string{old.ID, equalRun.ID}) {
+		t.Fatalf("runsOfSession(targetRun) = %v, want [%s %s] (exclude self and newer, keep older and equal)", got, old.ID, equalRun.ID)
+	}
+
+	// Zero Created keeps all sibling runs for callers/tests without timestamps.
+	zeroRun := model.Manifest{ID: store.NewID(), Profile: old.Profile, WorkspaceID: old.WorkspaceID, Transcript: old.Transcript}
+	gotZero, err := runsOfSession(zeroRun, old.NativeHome, id)
+	if err != nil {
+		t.Fatalf("runsOfSession(zeroRun): %v", err)
+	}
+	wantAll := []string{old.ID, equalRun.ID, targetRun.ID, newerRun.ID}
+	sortedGot := slices.Clone(gotZero)
+	sortedWant := slices.Clone(wantAll)
+	slices.Sort(sortedGot)
+	slices.Sort(sortedWant)
+	if !slices.Equal(sortedGot, sortedWant) || gotZero[0] != old.ID || gotZero[len(gotZero)-1] != newerRun.ID {
+		t.Fatalf("runsOfSession(zeroRun) = %v, want all runs oldest-first %v", gotZero, wantAll)
+	}
+}
+
+func TestAdoptFromConcurrentOppositeDirectionNoDeadlockAndSelfGuard(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	runA, runB := "run-a", "run-b"
+	for _, id := range []string{runA, runB} {
+		if err := store.Create(model.Manifest{
+			Version:     1,
+			ID:          id,
+			Created:     time.Now().UTC(),
+			WorkspaceID: "ws-1",
+			Profile:     model.Profile{Name: "codex", Engine: "codex"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := &queueHub{runs: map[string]*runQueue{}, kickCh: make(chan string, 32)}
+	qA, err := h.get(runA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.release(runA, qA)
+	qB, err := h.get(runB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.release(runB, qB)
+
+	// Self-adoption must short-circuit before locking to avoid self-deadlock.
+	if n, err := h.adoptFrom(runA, qA, runA); err != nil || n != 0 {
+		t.Fatalf("self adoptFrom = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := h.adopt(runA, []string{runA}); err != nil || n != 0 {
+		t.Fatalf("self adopt = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Stress opposite-direction concurrent adoptFrom(A, qA, B) and adoptFrom(B, qB, A).
+	done := make(chan error, 1)
+	go func() {
+		for round := range 40 {
+			idA := fmt.Sprintf("a-%d", round)
+			idB := fmt.Sprintf("b-%d", round)
+			qA.mu.Lock()
+			qA.doc = queueDoc{Items: []queueItem{{ID: idA, Text: "from A", Source: "composer"}}}
+			errA := qA.save(runA)
+			qA.mu.Unlock()
+			if errA != nil {
+				done <- errA
+				return
+			}
+			qB.mu.Lock()
+			qB.doc = queueDoc{Items: []queueItem{{ID: idB, Text: "from B", Source: "composer"}}}
+			errB := qB.save(runB)
+			qB.mu.Unlock()
+			if errB != nil {
+				done <- errB
+				return
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var adoptErrA, adoptErrB error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, adoptErrA = h.adoptFrom(runA, qA, runB)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, adoptErrB = h.adoptFrom(runB, qB, runA)
+			}()
+			close(start)
+			wg.Wait()
+			if adoptErrA != nil {
+				done <- adoptErrA
+				return
+			}
+			if adoptErrB != nil {
+				done <- adoptErrB
+				return
+			}
+
+			// Verify every seeded item exists in exactly one queue (no loss or dup).
+			seen := map[string]int{}
+			qA.mu.Lock()
+			for _, it := range qA.doc.Items {
+				seen[it.ID]++
+			}
+			qA.mu.Unlock()
+			qB.mu.Lock()
+			for _, it := range qB.doc.Items {
+				seen[it.ID]++
+			}
+			qB.mu.Unlock()
+			if seen[idA] != 1 || seen[idB] != 1 {
+				done <- fmt.Errorf("round %d: item counts = %v, want each once", round, seen)
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("concurrent opposite-direction adoptFrom deadlocked")
+	}
+}
+
+func TestResumeLaunchPlanRefreshesCreatedAtPersistTime(t *testing.T) {
+	f := newResumeOriginFixture(t, "codex")
+	peer := viewerR2Wire(t, false, func(req ptyd.Request) ptyd.Response {
+		return ptyd.Response{OK: true}
+	})
+	s := viewerR2Server(t, f, peer)
+	stop := errors.New("fixture stop after store.Create")
+	s.AgentEnv = func(model.Manifest) ([]string, error) { return nil, stop }
+
+	p1 := f.prepare(t, false)
+	p2 := f.prepare(t, false)
+	stale1 := time.Now().UTC().Add(-2 * time.Hour)
+	stale2 := time.Now().UTC().Add(-1 * time.Hour)
+	p1.m.Created = stale1
+	p2.m.Created = stale2
+
+	beforeLaunch := time.Now().UTC()
+	// Launch p2 first, then p1: persisted Created must follow serialized launch order.
+	if _, refused := s.launchPlan(p2); refused == nil || !errors.Is(refused.err, stop) {
+		t.Fatalf("launchPlan(p2) refused = %+v, want %v", refused, stop)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if _, refused := s.launchPlan(p1); refused == nil || !errors.Is(refused.err, stop) {
+		t.Fatalf("launchPlan(p1) refused = %+v, want %v", refused, stop)
+	}
+
+	m1, err := store.ManifestReadOnly(p1.m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := store.ManifestReadOnly(p2.m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m2.Created.Before(beforeLaunch) || !m2.Created.Equal(p2.m.Created) {
+		t.Fatalf("m2.Created = %v (plan %v), want refreshed >= %v", m2.Created, p2.m.Created, beforeLaunch)
+	}
+	if m1.Created.Before(beforeLaunch) || !m1.Created.Equal(p1.m.Created) {
+		t.Fatalf("m1.Created = %v (plan %v), want refreshed >= %v", m1.Created, p1.m.Created, beforeLaunch)
+	}
+	if !m1.Created.After(m2.Created) {
+		t.Fatalf("m1.Created (%v) must be after m2.Created (%v) to reflect launch order", m1.Created, m2.Created)
+	}
+
+	// Older launched run m2 must not adopt from newer launched run m1.
+	fromM2, err := runsOfSession(m2, f.old.NativeHome, f.old.RootSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(fromM2, m1.ID) {
+		t.Fatalf("older launch m2 adopted from newer launch m1: %v", fromM2)
+	}
+	fromM1, err := runsOfSession(m1, f.old.NativeHome, f.old.RootSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(fromM1, m2.ID) {
+		t.Fatalf("newer launch m1 missed older launch m2: %v", fromM1)
+	}
 }
