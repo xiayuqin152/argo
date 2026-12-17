@@ -43,12 +43,21 @@ final class ChannelStatsPumpTests: XCTestCase {
     func testPublishDeliversAsynchronouslyWithoutBlockingTheDataQueue() {
         let data = DispatchQueue(label: "pump.publish.data")
         let destination = DispatchQueue(label: "pump.publish.destination")
+        let gate = DispatchSemaphore(value: 0)
+        let destinationBlocked = expectation(description: "destination occupied")
+        destination.async {
+            destinationBlocked.fulfill()
+            gate.wait()
+        }
+        wait(for: [destinationBlocked], timeout: 2)
+
         let delivered = expectation(description: "published")
         var deliveredAlready = false
         let pump = ChannelStatsPump(queue: data, destination: destination) { self.stats("one") }
         pump.deliver = { _ in deliveredAlready = true; delivered.fulfill() }
         data.sync { pump.publish() }
         XCTAssertFalse(deliveredAlready, "delivery is queued, not done inline")
+        gate.signal()
         wait(for: [delivered], timeout: 2)
     }
 
