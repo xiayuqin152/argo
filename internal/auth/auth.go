@@ -46,6 +46,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -323,6 +324,52 @@ func (w trackedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 func (w trackedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// alreadyTracked reports whether w or any wrapped ResponseWriter ancestor is
+// already a trackedWriter for the same sessions table and session id.
+func alreadyTracked(w http.ResponseWriter, sessions *Sessions, id string) bool {
+	for w != nil {
+		switch tw := w.(type) {
+		case trackedWriter:
+			if tw.sessions == sessions && tw.id == id {
+				return true
+			}
+		case *trackedWriter:
+			if tw == nil {
+				return false
+			}
+			if tw.sessions == sessions && tw.id == id {
+				return true
+			}
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = u.Unwrap()
+	}
+	return false
+}
+
+// cleanRequestPath normalizes a request path to a rooted, canonical,
+// backslash-free path so /api/ authorization checks and token-link redirects
+// cannot be bypassed with repeated slashes, dot segments, or backslashes.
+func cleanRequestPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if strings.IndexByte(p, '\\') >= 0 {
+		p = strings.ReplaceAll(p, "\\", "/")
+	}
+	if p[0] != '/' {
+		p = "/" + p
+	}
+	cp := path.Clean(p)
+	if cp != "/" && strings.HasSuffix(p, "/") {
+		cp += "/"
+	}
+	return cp
+}
+
 func fail(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -569,15 +616,20 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		cleanPath := cleanRequestPath(r.URL.Path)
+		isAPI := cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/")
 		if session {
 			if upgrade {
 				if g.sessions.pageKeyOK(cookie, r.URL.Query().Get(PageKeyQuery)) {
-					next.ServeHTTP(trackedWriter{ResponseWriter: w, sessions: g.sessions, id: cookie}, r)
+					if !alreadyTracked(w, g.sessions, cookie) {
+						w = trackedWriter{ResponseWriter: w, sessions: g.sessions, id: cookie}
+					}
+					next.ServeHTTP(w, r)
 					return
 				}
 				fail(w, http.StatusUnauthorized, "缺少页面密钥：请重新打开页面（/?t=<口令>）")
 				return
-			} else if strings.HasPrefix(r.URL.Path, "/api/") {
+			} else if isAPI {
 				if g.sessions.pageKeyOK(cookie, r.Header.Get(PageKeyHeader)) {
 					next.ServeHTTP(w, r)
 					return
@@ -601,7 +653,7 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 		if raw := r.URL.RawQuery; raw != "" && (strings.Contains(raw, "t=") || strings.IndexByte(raw, '%') >= 0) {
 			query = r.URL.Query().Get("t")
 		}
-		link := !upgrade && !strings.HasPrefix(r.URL.Path, "/api/") && g.valid(query)
+		link := !upgrade && !isAPI && g.valid(query)
 		if session && !upgrade && !link {
 			next.ServeHTTP(w, r)
 			return
@@ -635,11 +687,13 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			}
 			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		}
-		clean := *r.URL
-		q := clean.Query()
+		q := r.URL.Query()
 		q.Del("t")
-		clean.RawQuery = q.Encode()
-		linkURL := clean.RequestURI() + "#loom-key=" + g.sessions.PageKey(id)
+		target := url.URL{
+			Path:     cleanPath,
+			RawQuery: q.Encode(),
+		}
+		linkURL := target.RequestURI() + "#loom-key=" + g.sessions.PageKey(id)
 		http.Redirect(w, r, linkURL, http.StatusSeeOther)
 	})
 }

@@ -1,16 +1,23 @@
 package auth
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	cws "github.com/coder/websocket"
 	"loom/internal/testisolate"
 )
 
@@ -405,5 +412,528 @@ func TestQueryTokenEncodingAndAPIParity(t *testing.T) {
 	r.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
 	if w = guarded(r); w.Code != http.StatusOK {
 		t.Fatalf("/?ws=a with live session: code=%d, want 200", w.Code)
+	}
+}
+
+type closeCallbackConn struct {
+	net.Conn
+	onClose func()
+}
+
+func (c *closeCallbackConn) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return c.Conn.Close()
+}
+
+type wrapResponseWriter struct {
+	http.ResponseWriter
+}
+
+func (w *wrapResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func TestSessionsRevokeAllAndSweepNeverDeadlockOnNestedTrackedConn(t *testing.T) {
+	t.Run("RevokeAll unlocks mu before closing nested and re-entrant connections", func(t *testing.T) {
+		s := MemorySessions(guardToken)
+		id, err := s.Issue()
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverConn, peerConn := net.Pipe()
+		defer peerConn.Close()
+
+		var reentered atomic.Bool
+		cbConn := &closeCallbackConn{
+			Conn: serverConn,
+			onClose: func() {
+				// Re-entering Sessions methods inside Close() deadlocks if s.mu is held.
+				_ = s.Valid(id)
+				_ = s.Len()
+				reentered.Store(true)
+			},
+		}
+		// Simulate double-tracked connection (e.g., nested trackedConn).
+		inner := s.track(id, cbConn)
+		outer := s.track(id, inner)
+		defer outer.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- s.RevokeAll()
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("RevokeAll: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RevokeAll deadlocked while closing nested trackedConn")
+		}
+		if !reentered.Load() {
+			t.Fatal("underlying connection Close() did not run")
+		}
+		_ = peerConn.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 1)
+		if _, err := peerConn.Read(buf); err == nil {
+			t.Fatal("peer connection stayed open after RevokeAll")
+		}
+		s.mu.RLock()
+		remaining := len(s.conns)
+		s.mu.RUnlock()
+		if remaining != 0 {
+			t.Fatalf("s.conns still has %d entries after RevokeAll", remaining)
+		}
+	})
+
+	t.Run("sweep unlocks mu before closing nested connections after external revoke", func(t *testing.T) {
+		path := SessionsFile(filepath.Join(t.TempDir(), "token"))
+		serve, err := OpenSessions(path, guardToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli, err := OpenSessions(path, guardToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := serve.Issue()
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverConn, peerConn := net.Pipe()
+		defer peerConn.Close()
+
+		reentered := make(chan struct{}, 1)
+		cbConn := &closeCallbackConn{
+			Conn: serverConn,
+			onClose: func() {
+				_ = serve.Valid(id)
+				select {
+				case reentered <- struct{}{}:
+				default:
+				}
+			},
+		}
+		inner := serve.track(id, cbConn)
+		outer := serve.track(id, inner)
+		defer outer.Close()
+
+		if err := cli.RevokeAll(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-reentered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("sweep did not close nested trackedConn without deadlock after external revoke")
+		}
+		_ = peerConn.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 1)
+		if _, err := peerConn.Read(buf); err == nil {
+			t.Fatal("peer connection stayed open after sweep")
+		}
+	})
+
+	t.Run("sweep closes tracked connections when sessions file becomes unsafe", func(t *testing.T) {
+		path := SessionsFile(filepath.Join(t.TempDir(), "token"))
+		serve, err := OpenSessions(path, guardToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := serve.Issue()
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverConn, peerConn := net.Pipe()
+		defer peerConn.Close()
+
+		tracked := serve.track(id, serverConn)
+		defer tracked.Close()
+
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(path, 0600)
+
+		_ = peerConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		buf := make([]byte, 1)
+		if _, err := peerConn.Read(buf); err == nil {
+			t.Fatal("tracked connection stayed open after sessions file became world-readable")
+		}
+	})
+}
+
+func TestAlreadyTrackedAndNestedGuardDoesNotDoubleTrack(t *testing.T) {
+	s1 := MemorySessions(guardToken)
+	s2 := MemorySessions(guardToken)
+	id1, err := s1.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := s1.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	if alreadyTracked(nil, s1, id1) {
+		t.Error("alreadyTracked(nil) = true, want false")
+	}
+	if alreadyTracked((*trackedWriter)(nil), s1, id1) {
+		t.Error("alreadyTracked((*trackedWriter)(nil)) = true, want false")
+	}
+	if alreadyTracked(rec, s1, id1) {
+		t.Error("alreadyTracked(plain recorder) = true, want false")
+	}
+
+	twVal := trackedWriter{ResponseWriter: rec, sessions: s1, id: id1}
+	twPtr := &trackedWriter{ResponseWriter: rec, sessions: s1, id: id1}
+	wrapped := &wrapResponseWriter{ResponseWriter: &wrapResponseWriter{ResponseWriter: twVal}}
+	mixed := trackedWriter{ResponseWriter: wrapped, sessions: s2, id: id2}
+
+	if !alreadyTracked(twVal, s1, id1) || !alreadyTracked(twPtr, s1, id1) || !alreadyTracked(wrapped, s1, id1) || !alreadyTracked(mixed, s1, id1) {
+		t.Error("alreadyTracked failed to detect matching trackedWriter")
+	}
+	if alreadyTracked(wrapped, s1, id2) || alreadyTracked(wrapped, s2, id1) {
+		t.Error("alreadyTracked matched different session id or Sessions instance")
+	}
+
+	// End-to-end nested Guard.Wrap with an intermediate unwrapping writer (matching
+	// desktop.Router.Handler -> desktop.streamWriter -> leaf Guard.Wrap).
+	sessions := MemorySessions(guardToken)
+	sid, err := sessions.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := cws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			typ, msg, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if err := c.Write(r.Context(), typ, msg); err != nil {
+				return
+			}
+		}
+	})
+	inner := New(guardToken, sessions).Wrap(wsHandler)
+	outer := New(guardToken, sessions).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inner.ServeHTTP(&wrapResponseWriter{ResponseWriter: w}, r)
+	}))
+	srv := httptest.NewServer(outer)
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := cws.Dial(ctx, "ws://"+host+"/api/terminals/t1/io?"+PageKeyQuery+"="+sessions.PageKey(sid), &cws.DialOptions{
+		HTTPHeader: http.Header{
+			"Origin": {srv.URL},
+			"Cookie": {CookieName(host) + "=" + sid},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial nested guard websocket: %v", err)
+	}
+	defer c.CloseNow()
+
+	if err := c.Write(ctx, cws.MessageText, []byte("ping")); err != nil {
+		t.Fatalf("ws write: %v", err)
+	}
+	if _, got, err := c.Read(ctx); err != nil || string(got) != "ping" {
+		t.Fatalf("ws echo: %q %v", got, err)
+	}
+
+	storedKey := sessions.computeStoredKey(sid)
+	sessions.mu.RLock()
+	trackedCount := len(sessions.conns[storedKey])
+	sessions.mu.RUnlock()
+	if trackedCount != 1 {
+		t.Fatalf("nested Guard tracked %d connections for one WebSocket, want 1", trackedCount)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- sessions.RevokeAll() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RevokeAll: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RevokeAll deadlocked on nested Guard WebSocket")
+	}
+	if _, _, err := c.Read(ctx); err == nil {
+		t.Fatal("revoked WebSocket stayed open")
+	}
+}
+
+func TestCleanRequestPath(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", "/"},
+		{"/", "/"},
+		{"//", "/"},
+		{"///", "/"},
+		{"//evil.example/", "/evil.example/"},
+		{"//evil.example", "/evil.example"},
+		{"///evil.example/path", "/evil.example/path"},
+		{"/\\evil.example/", "/evil.example/"},
+		{"/\\evil.example", "/evil.example"},
+		{"\\\\evil.example/path", "/evil.example/path"},
+		{"/\\", "/"},
+		{"\\", "/"},
+		{"api/health", "/api/health"},
+		{"//api/health", "/api/health"},
+		{"/./api/health", "/api/health"},
+		{"/foo/../api/health", "/api/health"},
+		{"/\\api/health", "/api/health"},
+		{"/api", "/api"},
+		{"/api/", "/api/"},
+		{"/api/.", "/api"},
+		{"/api/./", "/api/"},
+		{"/api//", "/api/"},
+		{"/api/..", "/"},
+		{"/sub/dir/", "/sub/dir/"},
+		{"/sub/dir", "/sub/dir"},
+		{"/sub/../", "/"},
+		{"http://evil.example", "/http:/evil.example"},
+	}
+	for _, tc := range cases {
+		if got := cleanRequestPath(tc.in); got != tc.want {
+			t.Errorf("cleanRequestPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func assertSafeSameOriginRedirect(t *testing.T, label string, w *httptest.ResponseRecorder, expectedID string) {
+	t.Helper()
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("%s: status = %d, want 303 (body=%q)", label, w.Code, w.Body.String())
+	}
+	loc := w.Header().Get("Location")
+	if !strings.HasPrefix(loc, "/") || strings.HasPrefix(loc, "//") || strings.HasPrefix(loc, "/\\") {
+		t.Fatalf("%s: unsafe Location %q", label, loc)
+	}
+	if strings.ContainsAny(loc, "\\\r\n\t") {
+		t.Fatalf("%s: Location contains unsafe raw character: %q", label, loc)
+	}
+	if strings.Contains(loc, guardToken) {
+		t.Fatalf("%s: Location leaked main token: %q", label, loc)
+	}
+	wantFrag := "#loom-key=" + guardSessions.PageKey(expectedID)
+	if !strings.HasSuffix(loc, wantFrag) {
+		t.Fatalf("%s: Location %q missing expected page key fragment %q", label, loc, wantFrag)
+	}
+	u, err := url.Parse(loc)
+	if err != nil {
+		t.Fatalf("%s: url.Parse(%q): %v", label, loc, err)
+	}
+	if u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" {
+		t.Fatalf("%s: Location %q parsed with non-relative authority: %+v", label, loc, u)
+	}
+	base, _ := url.Parse("http://127.0.0.1:3430/")
+	resolved, err := base.Parse(loc)
+	if err != nil || resolved.Scheme != "http" || resolved.Host != "127.0.0.1:3430" {
+		t.Fatalf("%s: RFC3986 resolution escaped origin: %v %v", label, resolved, err)
+	}
+	// Simulate WHATWG URL normalization (backslashes treated as slashes, ASCII tab/CR/LF stripped).
+	whatwg := strings.NewReplacer("\\", "/", "\t", "", "\r", "", "\n", "").Replace(loc)
+	whatwgResolved, err := base.Parse(whatwg)
+	if err != nil || whatwgResolved.Scheme != "http" || whatwgResolved.Host != "127.0.0.1:3430" {
+		t.Fatalf("%s: WHATWG resolution escaped origin: %q -> %v %v", label, whatwg, whatwgResolved, err)
+	}
+}
+
+func TestTokenLinkRedirectNeverOpenRedirectsOrLeaksPageKey(t *testing.T) {
+	liveID := guardSession(t)
+
+	rawTargets := []string{
+		"//evil.example/?t=" + guardToken,
+		"//evil.example/path?t=" + guardToken + "&ws=a",
+		"///evil.example/?t=" + guardToken,
+		"/%2f/evil.example/?t=" + guardToken,
+		"/%2f%2fevil.example/?t=" + guardToken,
+		"/%5cevil.example/?t=" + guardToken,
+		"/%5c%5cevil.example/?t=" + guardToken,
+		"/%09/evil.example/?t=" + guardToken,
+		"/a/../..//evil.example/?t=" + guardToken,
+		"/sub/?t=" + guardToken,
+		"/sub/?ws=a&t=" + guardToken,
+	}
+
+	for _, withSession := range []bool{false, true} {
+		for _, target := range rawTargets {
+			r := httptest.NewRequest(http.MethodGet, target, nil)
+			r.Host = "127.0.0.1:3430"
+			if withSession {
+				r.Header.Set("Sec-Fetch-Site", "none")
+				r.AddCookie(&http.Cookie{Name: "loom_3430", Value: liveID})
+			}
+			w := guarded(r)
+			expectedID := liveID
+			if !withSession {
+				cookies := w.Result().Cookies()
+				if len(cookies) != 1 {
+					t.Fatalf("%s (new session): cookies=%+v, want 1", target, cookies)
+				}
+				expectedID = cookies[0].Value
+			}
+			assertSafeSameOriginRedirect(t, target, w, expectedID)
+		}
+	}
+
+	// Crafted requests with backslashes, empty/relative paths, or populated Scheme/Host/RawPath.
+	crafted := []struct {
+		name string
+		url  *url.URL
+	}{
+		{"backslash-host", &url.URL{Path: "/\\evil.example/", RawQuery: "t=" + guardToken}},
+		{"double-backslash-host", &url.URL{Path: "\\\\evil.example/", RawQuery: "t=" + guardToken}},
+		{"bare-host-no-slash", &url.URL{Path: "evil.example", RawQuery: "t=" + guardToken}},
+		{"empty-path", &url.URL{Path: "", RawQuery: "t=" + guardToken}},
+		{"absolute-form-url", &url.URL{Scheme: "https", Host: "evil.example", Path: "//evil.example/", RawPath: "//evil.example/", RawQuery: "t=" + guardToken + "&ws=1"}},
+		{"opaque-and-host", &url.URL{Scheme: "http", Host: "evil.example", Opaque: "//evil.example", Path: "/\\evil.example", RawQuery: "t=" + guardToken}},
+	}
+	for _, tc := range crafted {
+		r := &http.Request{
+			Method: http.MethodGet,
+			Host:   "127.0.0.1:3430",
+			URL:    tc.url,
+			Header: make(http.Header),
+		}
+		w := guarded(r)
+		cookies := w.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatalf("%s: cookies=%+v, want 1", tc.name, cookies)
+		}
+		assertSafeSameOriginRedirect(t, tc.name, w, cookies[0].Value)
+	}
+
+	// Real HTTP/1.1 wire test via raw TCP so Go's HTTP parser processes //evil.example and /\evil.example.
+	sessions := MemorySessions(guardToken)
+	srv := httptest.NewServer(New(guardToken, sessions).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+
+	for _, reqTarget := range []string{
+		"//evil.example/?t=" + guardToken,
+		"/\\evil.example/?t=" + guardToken,
+		"/%5Cevil.example/?t=" + guardToken,
+	} {
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		rawReq := "GET " + reqTarget + " HTTP/1.1\r\nHost: " + addr + "\r\nConnection: close\r\n\r\n"
+		if _, err := conn.Write([]byte(rawReq)); err != nil {
+			conn.Close()
+			t.Fatalf("write %s: %v", reqTarget, err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+		conn.Close()
+		if err != nil {
+			t.Fatalf("read response %s: %v", reqTarget, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("wire %s: status=%d, want 303", reqTarget, resp.StatusCode)
+		}
+		loc := resp.Header.Get("Location")
+		if !strings.HasPrefix(loc, "/evil.example/#loom-key=") || strings.HasPrefix(loc, "//") || strings.Contains(loc, "\\") {
+			t.Fatalf("wire %s: unsafe Location %q", reqTarget, loc)
+		}
+	}
+}
+
+func TestAPIPathCanonicalizationCannotBypassPageKeyOrAcceptQueryToken(t *testing.T) {
+	id := guardSession(t)
+	pageKey := guardSessions.PageKey(id)
+
+	apiPaths := []string{
+		"/api",
+		"/api/",
+		"//api/workspaces",
+		"///api/workspaces",
+		"/./api/workspaces",
+		"/foo/../api/workspaces",
+		"/api/./workspaces",
+		"/api//workspaces",
+		"/api/foo/..",
+		"/%2fapi/workspaces",
+		"/%5capi/workspaces",
+		"/a/%2e%2e/api/workspaces",
+	}
+
+	makeReq := func(method, target string) *http.Request {
+		r := httptest.NewRequest(method, target, nil)
+		r.Host = "127.0.0.1:3430"
+		return r
+	}
+
+	for _, p := range apiPaths {
+		// 1. Cookie-only GET and HEAD must be rejected (401), never fall through to next.
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			r := makeReq(method, p)
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+			r.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
+			if w := guarded(r); w.Code != http.StatusUnauthorized {
+				t.Errorf("%s %s (cookie only): code=%d, want 401", method, p, w.Code)
+			}
+		}
+
+		// 2. ?t=<token> without session must be rejected with API hint (never 303 redirect).
+		r := makeReq(http.MethodGet, p+"?t="+guardToken)
+		if w := guarded(r); w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "接口和 WebSocket") {
+			t.Errorf("GET %s?t=<token> (no session): code=%d body=%q, want 401 API hint", p, w.Code, w.Body.String())
+		}
+
+		// 3. ?t=<token> with live session cookie (no PageKey) must be rejected (never 303 redirect).
+		r = makeReq(http.MethodGet, p+"?t="+guardToken)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
+		if w := guarded(r); w.Code != http.StatusUnauthorized {
+			t.Errorf("GET %s?t=<token> (cookie only): code=%d, want 401", p, w.Code)
+		}
+
+		// 4. Live session + PageKey header succeeds.
+		r = makeReq(http.MethodGet, p)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
+		r.Header.Set(PageKeyHeader, pageKey)
+		if w := guarded(r); w.Code != http.StatusOK {
+			t.Errorf("GET %s (cookie + pageKey): code=%d, want 200", p, w.Code)
+		}
+	}
+
+	// Crafted requests with raw backslash or missing leading slash resolving to /api/*.
+	for _, rawPath := range []string{"/\\api/workspaces", "api/workspaces", "\\api\\workspaces"} {
+		r := &http.Request{
+			Method: http.MethodGet,
+			Host:   "127.0.0.1:3430",
+			URL:    &url.URL{Path: rawPath},
+			Header: http.Header{"Sec-Fetch-Site": {"same-origin"}},
+		}
+		r.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
+		if w := guarded(r); w.Code != http.StatusUnauthorized {
+			t.Errorf("crafted %q (cookie only): code=%d, want 401", rawPath, w.Code)
+		}
+		rTok := &http.Request{
+			Method: http.MethodGet,
+			Host:   "127.0.0.1:3430",
+			URL:    &url.URL{Path: rawPath, RawQuery: "t=" + guardToken},
+			Header: make(http.Header),
+		}
+		if w := guarded(rTok); w.Code != http.StatusUnauthorized {
+			t.Errorf("crafted %q?t=<token>: code=%d, want 401", rawPath, w.Code)
+		}
 	}
 }

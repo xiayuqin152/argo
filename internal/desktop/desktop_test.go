@@ -1345,3 +1345,250 @@ func TestRuntimeArgoSlowResponseProxyTimeout(t *testing.T) {
 		t.Fatalf("unexpected proxied body: %s (err=%v)", body, err)
 	}
 }
+
+func TestLocalHostWebSocketRevokeDoesNotDeadlock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"direct local websocket", "/api/terminals/t1/io"},
+		{"desktop routed local host websocket", prefix + "/" + localID + "/terminals/t1/io"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := New(Options{Token: mainToken})
+			sessions := auth.MemorySessions(mainToken)
+			leaf := auth.New(mainToken, sessions).Wrap(http.HandlerFunc(echoSocket))
+			srv := httptest.NewServer(d.Handler(sessions, leaf))
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 3 * time.Second}
+			t.Cleanup(func() {
+				d.Close()
+				srv.Close()
+				client.CloseIdleConnections()
+				cancel()
+			})
+
+			// Register local host through the native registration socket (exact argo serve --local topology).
+			native, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+prefix+"/register", &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": {"Bearer " + mainToken}, "Origin": {srv.URL}},
+				HTTPClient: client,
+			})
+			if err != nil {
+				t.Fatalf("dial register: %v", err)
+			}
+			t.Cleanup(func() { native.CloseNow() })
+			regMsg, err := json.Marshal(message{
+				Op:       "register",
+				HostID:   localID,
+				Name:     "本地",
+				Kind:     "local",
+				Endpoint: strings.TrimPrefix(srv.URL, "http://"),
+				Bearer:   mainToken,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := native.Write(ctx, websocket.MessageText, regMsg); err != nil {
+				t.Fatal(err)
+			}
+			_, replyBytes, err := native.Read(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out reply
+			if err := json.Unmarshal(replyBytes, &out); err != nil || !out.OK {
+				t.Fatalf("register local failed: %+v err=%v", out, err)
+			}
+
+			// Open a browser-session WebSocket through outer desktop Guard -> streamWriter -> inner leaf Guard.
+			id, err := sessions.Issue()
+			if err != nil {
+				t.Fatal(err)
+			}
+			host := strings.TrimPrefix(srv.URL, "http://")
+			wsURL := "ws://" + host + tc.path + "?" + auth.PageKeyQuery + "=" + sessions.PageKey(id)
+			c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+				HTTPHeader: http.Header{
+					"Origin": {srv.URL},
+					"Cookie": {auth.CookieName(host) + "=" + id},
+				},
+				HTTPClient: client,
+			})
+			if err != nil {
+				t.Fatalf("dial %s: %v", tc.path, err)
+			}
+			defer c.CloseNow()
+
+			if err := c.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if _, got, err := c.Read(ctx); err != nil || string(got) != "hello" {
+				t.Fatalf("echo: %q err=%v", got, err)
+			}
+
+			// RevokeAll must complete promptly without self-deadlocking on Sessions.mu and close the socket.
+			done := make(chan error, 1)
+			go func() {
+				done <- sessions.RevokeAll()
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("RevokeAll: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("RevokeAll deadlocked with open local-host browser WebSocket")
+			}
+
+			readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+			defer readCancel()
+			if _, _, err := c.Read(readCtx); err == nil || readCtx.Err() != nil {
+				t.Fatalf("revoked local-host WebSocket stayed open: err=%v ctxErr=%v", err, readCtx.Err())
+			}
+		})
+	}
+}
+
+type nonFlushingWriter struct {
+	header http.Header
+	code   int
+}
+
+func (w *nonFlushingWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *nonFlushingWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *nonFlushingWriter) WriteHeader(status int)      { w.code = status }
+
+func TestLocalHostStreamWriterImplementsFlusherForSSE(t *testing.T) {
+	// Compile-time interface check + direct unit verification for flushing and non-flushing bases.
+	var _ http.Flusher = (*streamWriter)(nil)
+	rec := httptest.NewRecorder()
+	sw := &streamWriter{ResponseWriter: rec}
+	sw.Flush()
+	if !rec.Flushed {
+		t.Fatal("streamWriter.Flush() did not flush underlying ResponseWriter")
+	}
+	(&streamWriter{ResponseWriter: &nonFlushingWriter{}}).Flush() // must not panic when underlying writer lacks Flusher
+
+	// End-to-end local-host SSE endpoint asserting w.(http.Flusher) directly across auth modes.
+	d := New(Options{Token: mainToken})
+	sessions := auth.MemorySessions(mainToken)
+	release := make(chan struct{})
+	leaf := auth.New(mainToken, sessions).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: one\n\n")
+		flusher.Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: two\n\n")
+		flusher.Flush()
+	}))
+	srv := httptest.NewServer(d.Handler(sessions, leaf))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 3 * time.Second}
+	t.Cleanup(func() {
+		d.Close()
+		srv.Close()
+		client.CloseIdleConnections()
+		cancel()
+	})
+
+	native, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+prefix+"/register", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + mainToken}, "Origin": {srv.URL}},
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("dial register: %v", err)
+	}
+	t.Cleanup(func() { native.CloseNow() })
+	regMsg, _ := json.Marshal(message{
+		Op: "register", HostID: localID, Name: "本地", Kind: "local",
+		Endpoint: strings.TrimPrefix(srv.URL, "http://"), Bearer: mainToken,
+	})
+	if err := native.Write(ctx, websocket.MessageText, regMsg); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := native.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := sessions.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := auth.CookieName(strings.TrimPrefix(srv.URL, "http://")) + "=" + id
+	pageKey := sessions.PageKey(id)
+	mediaKey := sessions.MediaKey(id)
+
+	cases := []struct {
+		name   string
+		target string
+		header http.Header
+	}{
+		{
+			name:   "bearer",
+			target: prefix + "/" + localID + "/review/events",
+			header: http.Header{"Authorization": {"Bearer " + mainToken}},
+		},
+		{
+			name:   "session page key",
+			target: prefix + "/" + localID + "/review/events",
+			header: http.Header{
+				"Cookie":           {cookie},
+				"Sec-Fetch-Site":   {"same-origin"},
+				auth.PageKeyHeader: {pageKey},
+			},
+		},
+		{
+			name:   "session media key",
+			target: prefix + "/" + localID + "/review/events?" + auth.MediaKeyQuery + "=" + mediaKey,
+			header: http.Header{
+				"Cookie":         {cookie},
+				"Sec-Fetch-Site": {"same-origin"},
+				"Accept":         {"text/event-stream"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+tc.target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header = tc.header.Clone()
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("GET %s: %v", tc.target, err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+				body, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status=%d ct=%q body=%q", resp.StatusCode, resp.Header.Get("Content-Type"), body)
+			}
+			first := make([]byte, len("data: one\n\n"))
+			if _, err := io.ReadFull(resp.Body, first); err != nil || string(first) != "data: one\n\n" {
+				t.Fatalf("first SSE event not flushed before handler completion: %q err=%v", first, err)
+			}
+			release <- struct{}{}
+			second := make([]byte, len("data: two\n\n"))
+			if _, err := io.ReadFull(resp.Body, second); err != nil || string(second) != "data: two\n\n" {
+				t.Fatalf("second SSE event: %q err=%v", second, err)
+			}
+		})
+	}
+}

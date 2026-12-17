@@ -119,13 +119,16 @@ func (rt *route) track(conn net.Conn) (net.Conn, error) {
 }
 
 // streamWriter tracks local API and proxy hijacks as well as upstream sockets.
-// Unwrap lets ResponseController retain ordinary flushing and deadlines.
+// Flush and Unwrap preserve direct http.Flusher assertions as well as
+// ResponseController flushing and deadlines.
 type streamWriter struct {
 	http.ResponseWriter
 	route *route
 }
 
 func (w *streamWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *streamWriter) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
 
 func (w *streamWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
