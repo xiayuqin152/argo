@@ -650,3 +650,289 @@ func TestAgentDownloadSurvivesTabClose(t *testing.T) {
 		t.Fatal("canceled download event for closed tab was not published on d.ws")
 	}
 }
+
+type downloadUploadResult struct {
+	status int
+	body   map[string]any
+	err    error
+}
+
+// startStreamingDownload opens a streaming POST /api/browser/downloads backed by
+// an io.Pipe with Expect: 100-continue so tests can deterministically pause an
+// upload inside storeDownload after receiveDownload has reserved quota and marked
+// the download as uploading.
+func (e *brokerEnv) startStreamingDownload(t *testing.T, epoch, tab, id, name string, contentLength int64) (*io.PipeWriter, <-chan downloadUploadResult) {
+	t.Helper()
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.Close() })
+	q := url.Values{"ws": {"w1"}, "tab": {tab}, "id": {id}, "epoch": {epoch}, "name": {name}}
+	req, err := http.NewRequest("POST", e.srv.URL+"/api/browser/downloads?"+q.Encode(), pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = contentLength
+	req.Header.Set("Authorization", "Bearer "+brokerToken)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Expect", "100-continue")
+	resCh := make(chan downloadUploadResult, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			resCh <- downloadUploadResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		resCh <- downloadUploadResult{status: resp.StatusCode, body: out}
+	}()
+	return pw, resCh
+}
+
+// Revoking grant g1 and immediately re-granting g2 (or replacing g1 with g2 on
+// the same workspace) while an upload is in flight must reject the upload with
+// 403, write no file, and keep the record failed rather than resurrecting it
+// under g2.
+func TestAgentDownloadRevokeAndRegrantMidUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		revoke bool
+	}{
+		{name: "revoke_and_regrant", revoke: true},
+		{name: "same_workspace_regrant", revoke: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, f, tab, dir := downloadEnv(t)
+			f.send(map[string]any{"type": "grant", "token": "g1", "workspace": "w1"})
+			f.readType("grantState")
+
+			const part1, part2 = "hello ", "world"
+			pw, resCh := e.startStreamingDownload(t, f.epoch, tab.ID, "d1", "revoked.bin", int64(len(part1+part2)))
+			// Writing part1 returns once the server has sent 100 Continue inside storeDownload.
+			if _, err := pw.Write([]byte(part1)); err != nil {
+				t.Fatalf("write part1: %v", err)
+			}
+			waitFor(t, func() bool {
+				e.h.mu.Lock()
+				defer e.h.mu.Unlock()
+				d := e.h.dl.byKey[f.epoch+"/d1"]
+				return d != nil && d.uploading && e.h.dl.reserved["w1"] == int64(len(part1+part2))
+			})
+
+			if tc.revoke {
+				f.send(map[string]any{"type": "revoke", "token": "g1", "reason": "user"})
+				f.readType("grantState")
+			}
+			f.send(map[string]any{"type": "grant", "token": "g2", "workspace": "w1"})
+			f.readType("grantState")
+
+			if _, err := pw.Write([]byte(part2)); err != nil {
+				t.Fatalf("write part2: %v", err)
+			}
+			if err := pw.Close(); err != nil {
+				t.Fatalf("close pipe: %v", err)
+			}
+
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("upload request error: %v", res.err)
+			}
+			if res.status != http.StatusForbidden || res.body["code"] != "control_required" {
+				t.Fatalf("revoke+regrant upload: status=%d body=%+v, want 403 control_required", res.status, res.body)
+			}
+			if entries, err := os.ReadDir(filepath.Join(dir, tab.ID)); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			} else if len(entries) != 0 {
+				t.Fatalf("expected no files written after revoke+regrant, found %v", entries)
+			}
+
+			e.h.mu.Lock()
+			reserved := e.h.dl.reserved["w1"]
+			d := e.h.dl.byKey[f.epoch+"/d1"]
+			var got Download
+			if d != nil {
+				got = *d
+			}
+			e.h.mu.Unlock()
+			if reserved != 0 {
+				t.Fatalf("reserved = %d, want 0", reserved)
+			}
+			if d == nil || got.State != "failed" || got.uploading || got.Path != "" || !strings.Contains(got.Error, "授权已撤销") {
+				t.Fatalf("record after revoke+regrant: %+v", got)
+			}
+		})
+	}
+}
+
+// A WebSocket download canceled/failed event arriving mid-upload must reject
+// the finishing POST with 409, write no file, and preserve the Mac's cancel/fail
+// reason on the record.
+func TestAgentDownloadTerminalEventMidUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		state  string
+		reason string
+	}{
+		{name: "canceled", state: "canceled", reason: "用户在浏览器取消下载"},
+		{name: "failed", state: "failed", reason: "网络连接重置"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, f, tab, dir := downloadEnv(t)
+			const part1, part2 = "chunk1-", "chunk2"
+			pw, resCh := e.startStreamingDownload(t, f.epoch, tab.ID, "d1", "cancelled.bin", int64(len(part1+part2)))
+			if _, err := pw.Write([]byte(part1)); err != nil {
+				t.Fatalf("write part1: %v", err)
+			}
+			waitFor(t, func() bool {
+				e.h.mu.Lock()
+				defer e.h.mu.Unlock()
+				d := e.h.dl.byKey[f.epoch+"/d1"]
+				return d != nil && d.uploading
+			})
+
+			f.send(map[string]any{"type": "download", "agent": true, "tab": tab.ID, "id": "d1", "name": "cancelled.bin", "state": tc.state, "error": tc.reason})
+			waitFor(t, func() bool {
+				e.h.mu.Lock()
+				defer e.h.mu.Unlock()
+				d := e.h.dl.byKey[f.epoch+"/d1"]
+				return d != nil && d.State == "failed" && d.Error == tc.reason
+			})
+
+			if _, err := pw.Write([]byte(part2)); err != nil {
+				t.Fatalf("write part2: %v", err)
+			}
+			if err := pw.Close(); err != nil {
+				t.Fatalf("close pipe: %v", err)
+			}
+
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("upload request error: %v", res.err)
+			}
+			if res.status != http.StatusConflict || res.body["code"] != "cancelled" {
+				t.Fatalf("mid-upload %s: status=%d body=%+v, want 409 cancelled", tc.state, res.status, res.body)
+			}
+			if entries, err := os.ReadDir(filepath.Join(dir, tab.ID)); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			} else if len(entries) != 0 {
+				t.Fatalf("expected no files written after %s, found %v", tc.state, entries)
+			}
+
+			e.h.mu.Lock()
+			reserved := e.h.dl.reserved["w1"]
+			d := e.h.dl.byKey[f.epoch+"/d1"]
+			var got Download
+			if d != nil {
+				got = *d
+			}
+			e.h.mu.Unlock()
+			if reserved != 0 {
+				t.Fatalf("reserved = %d, want 0", reserved)
+			}
+			if d == nil || got.State != "failed" || got.uploading || got.Path != "" || got.Error != tc.reason {
+				t.Fatalf("record after mid-upload %s: %+v, want error %q", tc.state, got, tc.reason)
+			}
+		})
+	}
+}
+
+// Concurrent duplicate POSTs for the same (epoch, id) must reject the second
+// upload with 409 while letting the first succeed with a single file and an
+// intact completed record.
+func TestAgentDownloadConcurrentDuplicatePOSTRejected(t *testing.T) {
+	e, f, tab, dir := downloadEnv(t)
+	const part1, part2 = "first-", "payload"
+	const fullPayload = part1 + part2
+	pw, resCh := e.startStreamingDownload(t, f.epoch, tab.ID, "d1", "report.csv", int64(len(fullPayload)))
+	if _, err := pw.Write([]byte(part1)); err != nil {
+		t.Fatalf("write part1: %v", err)
+	}
+	waitFor(t, func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		d := e.h.dl.byKey[f.epoch+"/d1"]
+		return d != nil && d.uploading && e.h.dl.reserved["w1"] == int64(len(fullPayload))
+	})
+
+	// Duplicate POST for the same (epoch, id) while first is still uploading.
+	dupStatus, dupOut := e.postDownload(t, f.epoch, tab.ID, "d1", "report.csv", "duplicate-body", nil)
+	if dupStatus != http.StatusConflict || dupOut["code"] != "cancelled" {
+		t.Fatalf("duplicate concurrent POST: status=%d body=%+v, want 409 cancelled", dupStatus, dupOut)
+	}
+
+	// Duplicate POST for the same (epoch, id) on a different tab must also be rejected.
+	otherTab, _ := sessionOpenPage(t, e, f, mustCaller("w1", "r1"), "https://b.test/", true)
+	otherTabStatus, otherTabOut := e.postDownload(t, f.epoch, otherTab.ID, "d1", "report.csv", "other-tab", nil)
+	if otherTabStatus != http.StatusConflict || otherTabOut["code"] != "cancelled" {
+		t.Fatalf("duplicate POST on other tab: status=%d body=%+v, want 409 cancelled", otherTabStatus, otherTabOut)
+	}
+
+	// Duplicate POST with an oversized Content-Length must also be rejected as 409
+	// before size/quota checks can clobber the active record's State.
+	q := url.Values{"ws": {"w1"}, "tab": {tab.ID}, "id": {"d1"}, "epoch": {f.epoch}, "name": {"report.csv"}}
+	conn, err := net.Dial("tcp", strings.TrimPrefix(e.srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(conn, "POST /api/browser/downloads?%s HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", q.Encode(), brokerToken, MaxDownloadFileBytes+1)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	overResp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("oversized duplicate response: %v", err)
+	}
+	overBody, _ := io.ReadAll(overResp.Body)
+	_ = overResp.Body.Close()
+	conn.Close()
+	if overResp.StatusCode != http.StatusConflict || !strings.Contains(string(overBody), `"cancelled"`) {
+		t.Fatalf("oversized duplicate POST: status=%d body=%s, want 409 cancelled", overResp.StatusCode, overBody)
+	}
+
+	// Finish the original upload.
+	if _, err := pw.Write([]byte(part2)); err != nil {
+		t.Fatalf("write part2: %v", err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatalf("close pipe: %v", err)
+	}
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("first upload request error: %v", res.err)
+	}
+	wantPath := filepath.Join(dir, tab.ID, "report.csv")
+	if res.status != http.StatusOK || res.body["path"] != wantPath {
+		t.Fatalf("first upload: status=%d body=%+v, want 200 path=%s", res.status, res.body, wantPath)
+	}
+
+	// Post-completion duplicate POST must also return 409 without clobbering.
+	lateStatus, lateOut := e.postDownload(t, f.epoch, tab.ID, "d1", "report.csv", "late-body", nil)
+	if lateStatus != http.StatusConflict || lateOut["code"] != "cancelled" {
+		t.Fatalf("post-completion duplicate POST: status=%d body=%+v, want 409 cancelled", lateStatus, lateOut)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(dir, tab.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "report.csv" {
+		t.Fatalf("expected single file report.csv, got %v", entries)
+	}
+	if b, err := os.ReadFile(wantPath); err != nil || string(b) != fullPayload {
+		t.Fatalf("stored file content = %q err=%v, want %q", b, err, fullPayload)
+	}
+
+	e.h.mu.Lock()
+	reserved := e.h.dl.reserved["w1"]
+	d := e.h.dl.byKey[f.epoch+"/d1"]
+	var got Download
+	if d != nil {
+		got = *d
+	}
+	e.h.mu.Unlock()
+	if reserved != 0 {
+		t.Fatalf("reserved = %d, want 0", reserved)
+	}
+	if d == nil || got.State != "completed" || got.uploading || got.Path != wantPath || got.Size != int64(len(fullPayload)) || got.Error != "" {
+		t.Fatalf("completed record clobbered: %+v", got)
+	}
+}

@@ -58,18 +58,19 @@ var downloadID = regexp.MustCompile(`^d[0-9]{1,12}$`)
 
 // Download is one Agent download as `downloads` lists it.
 type Download struct {
-	Seq      int64  `json:"seq"`
-	Tab      string `json:"tab"`
-	Run      string `json:"run,omitempty"`
-	Name     string `json:"name"`
-	State    string `json:"state"` // downloading | completed | failed
-	Size     int64  `json:"size,omitempty"`
-	Received int64  `json:"receivedBytes,omitempty"`
-	Total    int64  `json:"totalBytes,omitempty"`
-	Path     string `json:"path,omitempty"`
-	Error    string `json:"error,omitempty"`
-	At       string `json:"at"`
-	ws, key  string
+	Seq       int64  `json:"seq"`
+	Tab       string `json:"tab"`
+	Run       string `json:"run,omitempty"`
+	Name      string `json:"name"`
+	State     string `json:"state"` // downloading | completed | failed
+	Size      int64  `json:"size,omitempty"`
+	Received  int64  `json:"receivedBytes,omitempty"`
+	Total     int64  `json:"totalBytes,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Error     string `json:"error,omitempty"`
+	At        string `json:"at"`
+	ws, key   string
+	uploading bool
 }
 
 // downloadsKind is downloads.json, the persisted download records (D68).
@@ -213,7 +214,7 @@ func (h *Hub) snapshotDownloadsLocked() downloadState {
 		w := &downloadWorkspace{Seq: h.dl.seq[ws]}
 		for _, d := range list {
 			c := *d
-			c.ws, c.key = "", ""
+			c.ws, c.key, c.uploading = "", "", false
 			w.Records = append(w.Records, &c)
 		}
 		st.Workspaces[ws] = w
@@ -578,8 +579,9 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 	used, sizeErr := h.sweepDownloadsAndSize(dir)
 
 	var (
-		hs *host
-		d  *Download
+		hs         *host
+		grantToken string
+		d          *Download
 	)
 	for {
 		h.mu.Lock()
@@ -589,7 +591,8 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 			writeFault(w, fault(409, "control_revoked", "本地浏览器连接已变化，不再接收这个下载"))
 			return
 		}
-		if _, _, err := h.requireGrantLocked(ws); err != nil {
+		_, grantToken, err = h.requireGrantLocked(ws)
+		if err != nil {
 			dirty := h.failDownloadsLocked(ws, "授权已撤销或已切换 workspace，下载已取消")
 			h.mu.Unlock()
 			if dirty {
@@ -597,6 +600,24 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 			}
 			writeFault(w, fault(403, "control_required", "授权已撤销或已切换 workspace，不再接收 Agent 下载"))
 			return
+		}
+		existing := h.dl.byKey[epoch+"/"+id]
+		if existing != nil {
+			if existing.ws != ws || existing.Tab != tab {
+				h.mu.Unlock()
+				writeFault(w, fault(409, "cancelled", "这个下载标识已用于其他标签或 workspace"))
+				return
+			}
+			if existing.State != "downloading" {
+				h.mu.Unlock()
+				writeFault(w, fault(409, "cancelled", "这个下载已经结束："+existing.Error))
+				return
+			}
+			if existing.uploading {
+				h.mu.Unlock()
+				writeFault(w, fault(409, "cancelled", "这个下载正在上传中"))
+				return
+			}
 		}
 		t := h.findLocked(tab)
 		var run string
@@ -607,7 +628,7 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			run = h.tabRunLocked(t)
-		} else if existing := h.dl.byKey[epoch+"/"+id]; existing != nil && existing.ws == ws && existing.Tab == tab && existing.State == "downloading" {
+		} else if existing != nil {
 			run = existing.Run
 		} else {
 			h.mu.Unlock()
@@ -621,11 +642,6 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		d = h.noteDownloadLocked(ws, tab, epoch+"/"+id, run, name)
-		if d.State != "downloading" {
-			h.mu.Unlock()
-			writeFault(w, fault(409, "cancelled", "这个下载已经结束："+d.Error))
-			return
-		}
 		if size > MaxDownloadFileBytes {
 			h.finishDownloadLocked(d, "failed", "", "超过 200 MiB", 0)
 			h.mu.Unlock()
@@ -649,6 +665,7 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.dl.reserved[ws] += size
+		d.uploading = true
 		d.Received, d.Total = size, size
 		h.mu.Unlock()
 		break
@@ -661,21 +678,44 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 		if h.host != hs {
 			return fault(409, "control_revoked", "本地浏览器连接已变化，下载已丢弃")
 		}
-		if _, _, err := h.requireGrantLocked(ws); err != nil {
+		if !h.grantStillValidLocked(hs, grantToken, ws) {
 			return fault(403, "control_required", "授权已撤销或已切换 workspace，下载已丢弃")
+		}
+		if d.State != "downloading" {
+			return fault(409, "cancelled", "这个下载已经结束："+d.Error)
 		}
 		return nil
 	})
+	var orphanPath string
 	h.mu.Lock()
 	h.dl.reserved[ws] -= size
+	d.uploading = false
 	h.bumpDownloadGenLocked(ws)
-	if err != nil {
-		h.finishDownloadLocked(d, "failed", "", downloadReason(err), 0)
-	} else {
-		h.finishDownloadLocked(d, "completed", path, "", size)
+	if err == nil {
+		switch {
+		case h.host != hs:
+			err = fault(409, "control_revoked", "本地浏览器连接已变化，下载已丢弃")
+		case !h.grantStillValidLocked(hs, grantToken, ws):
+			err = fault(403, "control_required", "授权已撤销或已切换 workspace，下载已丢弃")
+		case d.State != "downloading":
+			err = fault(409, "cancelled", "这个下载已经结束："+d.Error)
+		}
+		if err != nil {
+			orphanPath = path
+		}
+	}
+	if d.State == "downloading" {
+		if err != nil {
+			h.finishDownloadLocked(d, "failed", "", downloadReason(err), 0)
+		} else {
+			h.finishDownloadLocked(d, "completed", path, "", size)
+		}
 	}
 	out := *d
 	h.mu.Unlock()
+	if orphanPath != "" {
+		_ = os.Remove(orphanPath)
+	}
 	h.flushDownloads()
 	if err != nil {
 		writeFault(w, err)
