@@ -1,12 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { El, all, settle } from './support/settings-fixture.mjs';
+import { ApiError } from '../../js/api.js';
+import { setCaps } from '../../js/caps.js';
+import { setHostDirectory } from '../../js/host-client.js';
 
-const { aboutSettings } = await import('../../js/about-settings.js');
+const { aboutSettings, activeHostSupportsArgoUpdate } = await import('../../js/about-settings.js');
 const { bus } = await import('../../js/util.js');
 
-test('aboutSettings handles supervise stack-restart reconnect, 4xx errors, gaveUp retry, and server self-update', async () => {
-  const timers = [];
+test('activeHostSupportsArgoUpdate does not bleed page-host capability onto remote hosts without capabilities', () => {
+  setCaps(['runtime.argo-update']);
+  setHostDirectory([
+    { id: 'self', name: '本地', kind: 'local', state: 'online', capabilities: [] },
+    { id: 'rem-legacy', name: '旧远程', kind: 'remote', state: 'online', capabilities: [] },
+    { id: 'rem-modern', name: '新远程', kind: 'remote', state: 'online', capabilities: ['runtime.argo-update'] },
+  ]);
+  assert.equal(activeHostSupportsArgoUpdate('self'), true);
+  assert.equal(activeHostSupportsArgoUpdate('rem-legacy'), false);
+  assert.equal(activeHostSupportsArgoUpdate('rem-modern'), true);
+  setCaps([]);
+});
+
+test('aboutSettings handles supervise pre-Tick 202 + ApiError(0) disconnect reconnect, 4xx errors, gaveUp retry, and host-switch disposal', async () => {
+  const timers = new Map();
+  let nextTimerID = 1;
   let compMode = 'initial';
   let restartedNames = [];
 
@@ -27,8 +44,16 @@ test('aboutSettings handles supervise stack-restart reconnect, 4xx errors, gaveU
     }),
     updateArgoRuntime: async () => ({ status: 'current', restarted: false }),
     components: async () => {
+      if (compMode === 'pre-tick') {
+        return {
+          components: [
+            { name: 'supervise', label: '看护进程', pids: [7], build: '1.0.90', current: false, restart: 'idle', pending: true, waiting: '' },
+            { name: 'serve', label: 'Argo 服务', pids: [9], build: '1.0.105', current: true },
+          ],
+        };
+      }
       if (compMode === 'offline') {
-        throw new TypeError('Failed to fetch');
+        throw new ApiError(0, '无法连接 Argo', null, 'GET /api/components');
       }
       if (compMode === 'reconnected') {
         return {
@@ -49,21 +74,33 @@ test('aboutSettings handles supervise stack-restart reconnect, 4xx errors, gaveU
     restartComponent: async (name) => {
       restartedNames.push(name);
       if (name === 'ptyd') {
-        throw Object.assign(new Error('组件忙碌拒绝重启'), { status: 400 });
+        throw new ApiError(400, '组件忙碌拒绝重启', { error: '组件忙碌拒绝重启' });
       }
-      // Simulate immediate disconnect as _restart-stack tears down serve
-      compMode = 'offline';
-      throw new TypeError('Failed to fetch');
+      // Match real 202 response from POST /api/components/supervise/restart before 10s Board.Tick!
+      compMode = 'pre-tick';
+      return {
+        components: [
+          { name: 'supervise', label: '看护进程', pids: [7], build: '1.0.90', current: false, restart: 'idle', pending: true, waiting: '' },
+          { name: 'serve', label: 'Argo 服务', pids: [9], build: '1.0.105', current: true },
+        ],
+      };
     },
     cancelComponentRestart: async () => ({}),
   };
 
+  const runNextTimer = () => {
+    const first = timers.entries().next().value;
+    assert.ok(first, 'expected scheduled timer');
+    timers.delete(first[0]);
+    first[1]();
+  };
+
   const box = new El('div');
-  aboutSettings(box, {
+  const dispose = aboutSettings(box, {
     api: fakeApi,
     argoUpdate: true,
-    setTimer: (fn) => { timers.push(fn); return timers.length; },
-    clearTimer: () => {},
+    setTimer: (fn) => { const id = nextTimerID++; timers.set(id, fn); return id; },
+    clearTimer: (id) => { timers.delete(id); },
   });
   await settle();
 
@@ -77,32 +114,40 @@ test('aboutSettings handles supervise stack-restart reconnect, 4xx errors, gaveU
   const retryPtydBtn = all(box).find((n) => n.tagName === 'BUTTON' && n.textContent === '重试重启');
   assert.ok(retryPtydBtn);
 
-  // 400 error surfaces via setActError and re-enables button instead of entering reconnect loop
+  // 400 error surfaces via setActError and re-enables button
   retryPtydBtn.click();
   await settle();
   assert.equal(retryPtydBtn.disabled, false);
   assert.match(box.textContent, /组件忙碌拒绝重启/);
 
-  // Clicking supervise ("空闲时重启") matches 'supervise' (not 'supervisor'), enters reconnect loop, and recovers!
+  // Clicking supervise ("空闲时重启") stays in reconnect mode across pre-Tick 200 AND ApiError(0) drop!
   const supBtn = all(box).find((n) => n.tagName === 'BUTTON' && n.textContent === '空闲时重启');
   assert.ok(supBtn);
   supBtn.click();
   await settle();
   assert.match(box.textContent, /看护进程与服务正在重启，重连后自动刷新/);
-  assert.ok(timers.length > 0, 'scheduled supervisor reconnect timer');
+  assert.ok(timers.size > 0);
 
-  // First reconnect poll still offline -> reschedules
-  timers.shift()();
+  // Poll 1: pre-Tick HTTP 200 (supervise still pending:true, waiting:'') -> stays in reconnect loop!
+  runNextTimer();
   await settle();
-  assert.ok(timers.length > 0);
+  assert.match(box.textContent, /看护进程与服务正在重启，重连后自动刷新/);
+  assert.ok(timers.size > 0);
 
-  // Second reconnect poll succeeds -> renders all components current
+  // Poll 2: _restart-stack tears down serve -> ApiError(0, '无法连接 Argo') -> stays in reconnect loop!
+  compMode = 'offline';
+  runNextTimer();
+  await settle();
+  assert.ok(timers.size > 0);
+
+  // Poll 3: new serve comes up -> supervise current:true!
   compMode = 'reconnected';
-  timers.shift()();
+  runNextTimer();
   await settle();
   assert.match(box.textContent, /所有组件都在运行当前版本/);
   assert.deepEqual(restartedNames, ['ptyd', 'supervise']);
 
-  // Closing settings stops any future timers
+  dispose();
+  assert.equal(timers.size, 0);
   bus.emit('settings-visibility', false);
 });

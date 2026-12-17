@@ -3,7 +3,7 @@
 import { h, put, bus } from './util.js';
 import { apiFor } from './api.js';
 import { CAP, hasCap } from './caps.js';
-import { activeHostID, hostDirectory } from './host-client.js';
+import { activeHostID, hostDirectory, pageHostID } from './host-client.js';
 import { aboutRows, aboutSummary } from './about-model.js';
 import { argoRuntimeCardView, createArgoUpdater, isTransientDisconnectError } from './argo-update-model.js';
 import { errorView } from './error-detail.js';
@@ -20,7 +20,7 @@ export function activeHostSupportsArgoUpdate(hostID = activeHostID()) {
   if (entry && Array.isArray(entry.capabilities) && entry.capabilities.length) {
     return entry.capabilities.includes(CAP.argoUpdate);
   }
-  return hasCap(CAP.argoUpdate);
+  return hostID === pageHostID() && hasCap(CAP.argoUpdate);
 }
 
 export function aboutSettings(box, opts = {}) {
@@ -29,6 +29,8 @@ export function aboutSettings(box, opts = {}) {
   const hostEntry = hostDirectory().get(targetHostID);
   const hostLabel = hostEntry?.kind === 'remote' ? (hostEntry.name || '当前远程') : '';
   const showServerUpdate = opts.argoUpdate ?? activeHostSupportsArgoUpdate(targetHostID);
+  const scheduleTimer = opts.setTimer || ((fn, ms) => setTimeout(fn, ms));
+  const cancelTimer = opts.clearTimer || ((id) => clearTimeout(id));
 
   box.append(h('h2.settings-h', '关于'));
   const identity = pageIdentity();
@@ -53,24 +55,46 @@ export function aboutSettings(box, opts = {}) {
   let serverGroup = null;
 
   let timer = 0;
+  let reqSeq = 0;
   let closed = false;
   let reconnectingSupervise = false;
   let supervisePending = false;
   let waitingPollNeeded = false;
 
+  const stopTimer = () => {
+    if (timer) {
+      cancelTimer(timer);
+      timer = 0;
+    }
+  };
+
+  let offVisibility = () => {};
+  let offHost = () => {};
+
   const cleanup = () => {
     if (closed) return;
     closed = true;
-    clearTimeout(timer);
-    timer = 0;
+    reqSeq += 1;
+    stopTimer();
     offVisibility();
+    offHost();
     globalThis.document?.removeEventListener?.('visibilitychange', onDocVisibility);
     serverUpdater?.dispose();
   };
 
-  const offVisibility = bus.on('settings-visibility', (visible) => {
+  // Quiet builds for command-palette indexing only inspect static headings/labels.
+  if (opts.quiet) {
+    if (showServerUpdate) {
+      box.append(h('div.set-group.argo-server-update', { dataset: { key: 'argoServerUpdate' } },
+        h('div.set-row', h('div.lbl', 'Argo 服务端更新'))));
+    }
+    return cleanup;
+  }
+
+  offVisibility = bus.on('settings-visibility', (visible) => {
     if (!visible) cleanup();
   });
+  offHost = bus.on('host', () => cleanup());
 
   const stillMounted = () => {
     if (closed) return false;
@@ -93,7 +117,7 @@ export function aboutSettings(box, opts = {}) {
         h('span.hc-dot', { 'aria-hidden': 'true' }),
         h('span', rt.badge.label));
       const subText = [
-        hostLabel ? `${hostLabel}` : '当前服务端',
+        hostLabel || '当前服务端',
         rt.versionDetail || '正在读取版本…',
         '从 GitHub Releases 下载并原地重启服务，终端与会话不中断',
       ].filter(Boolean).join(' · ');
@@ -109,7 +133,7 @@ export function aboutSettings(box, opts = {}) {
         btns.push(h('button.btn.sm', {
           type: 'button',
           disabled: rt.checkButton.disabled,
-          onclick: () => serverUpdater.check(targetHostID),
+          onclick: () => serverUpdater.check(targetHostID, hostLabel),
         }, rt.checkButton.label));
       }
       put(
@@ -130,20 +154,22 @@ export function aboutSettings(box, opts = {}) {
     serverUpdater = createArgoUpdater({
       getApi: () => hostApi,
       onChange: () => {
+        if (!stillMounted()) return;
         paintServerGroup();
-        // Refresh component builds once an upgrade finishes so stale sub-components appear immediately.
         const entry = serverUpdater.get(targetHostID);
-        if (entry?.summary && stillMounted() && !reconnectingSupervise) load();
+        if (entry?.summary && !reconnectingSupervise) load();
       },
-      onToast: opts.onToast || ((msg, kind) => toast(msg, kind)),
-      setTimer: opts.setTimer,
-      clearTimer: opts.clearTimer,
+      onToast: (msg, kind) => {
+        if (stillMounted()) (opts.onToast || toast)(msg, kind);
+      },
+      setTimer: scheduleTimer,
+      clearTimer: cancelTimer,
       pollMs: opts.pollMs,
       settleWaitMs: opts.settleWaitMs,
       maxAttempts: opts.maxAttempts,
     });
     paintServerGroup();
-    serverUpdater.ensureLoaded(targetHostID);
+    serverUpdater.ensureLoaded(targetHostID, hostLabel);
   }
 
   const body = h('div.about-body', { role: 'status', 'aria-live': 'polite' }, h('p.hint', '正在读取组件版本…'));
@@ -173,29 +199,36 @@ export function aboutSettings(box, opts = {}) {
     if (!body.contains(actNotice)) body.append(actNotice);
   };
 
-  const scheduleTimer = opts.setTimer || ((fn, ms) => setTimeout(fn, ms));
-
   const startSupervisorReconnect = () => {
     reconnectingSupervise = true;
     waitingPollNeeded = false;
+    const seq = ++reqSeq;
     setActHint('看护进程与服务正在重启，重连后自动刷新…');
-    clearTimeout(timer);
-    timer = scheduleTimer(() => waitSupervisorReconnect(0), 800);
+    stopTimer();
+    timer = scheduleTimer(() => waitSupervisorReconnect(seq, 0), 800);
   };
 
-  const waitSupervisorReconnect = (attempt = 0) => {
-    if (!stillMounted()) return;
-    clearTimeout(timer);
-    timer = 0;
+  const waitSupervisorReconnect = (seq, attempt = 0) => {
+    if (!stillMounted() || seq !== reqSeq) return;
+    stopTimer();
     hostApi.components().then((v) => {
-      if (!stillMounted()) return;
+      if (!stillMounted() || seq !== reqSeq) return;
+      const list = v?.components;
+      const sup = Array.isArray(list) ? list.find((c) => c.name === 'supervise') : null;
+      // POST /api/components/supervise/restart returns 202 before the 10s Board.Tick
+      // executes _restart-stack. Keep polling while supervise is still pending!
+      if (sup && !sup.current && sup.pending && !sup.gaveUp && !sup.waiting && attempt < RECONNECT_MAX_ATTEMPTS) {
+        render(list, { keepNotice: true });
+        timer = scheduleTimer(() => waitSupervisorReconnect(seq, attempt + 1), RECONNECT_POLL_MS);
+        return;
+      }
       reconnectingSupervise = false;
       clearActNotice();
-      render(v?.components);
+      render(list);
     }).catch((e) => {
-      if (!stillMounted()) return;
+      if (!stillMounted() || seq !== reqSeq) return;
       if (attempt < RECONNECT_MAX_ATTEMPTS && isTransientDisconnectError(e)) {
-        timer = scheduleTimer(() => waitSupervisorReconnect(attempt + 1), RECONNECT_POLL_MS);
+        timer = scheduleTimer(() => waitSupervisorReconnect(seq, attempt + 1), RECONNECT_POLL_MS);
         return;
       }
       reconnectingSupervise = false;
@@ -205,15 +238,15 @@ export function aboutSettings(box, opts = {}) {
 
   const load = () => {
     if (!stillMounted()) return;
-    clearTimeout(timer);
-    timer = 0;
+    stopTimer();
+    const seq = ++reqSeq;
     hostApi.components().then((v) => {
-      if (!stillMounted()) return;
+      if (!stillMounted() || seq !== reqSeq) return;
       reconnectingSupervise = false;
       clearActNotice();
       render(v?.components);
     }).catch((e) => {
-      if (!stillMounted()) return;
+      if (!stillMounted() || seq !== reqSeq) return;
       if ((supervisePending || reconnectingSupervise) && isTransientDisconnectError(e)) {
         startSupervisorReconnect();
         return;
@@ -235,17 +268,19 @@ export function aboutSettings(box, opts = {}) {
   const act = async (row, btn) => {
     if (btn) btn.disabled = true;
     clearActNotice();
+    stopTimer();
+    const seq = ++reqSeq;
     let res = null;
     try {
       if (row.action === 'restart') res = await hostApi.restartComponent(row.name);
       else res = await hostApi.cancelComponentRestart(row.name);
     } catch (e) {
-      if (!stillMounted()) return;
+      if (!stillMounted() || seq !== reqSeq) return;
       if (e?.status === 409) {
         load();
         return;
       }
-      if (row.action === 'restart' && row.name === 'supervise' && isTransientDisconnectError(e)) {
+      if (row.action === 'restart' && row.name === 'supervise' && !e?.notSent && isTransientDisconnectError(e)) {
         supervisePending = true;
         startSupervisorReconnect();
         return;
@@ -254,12 +289,12 @@ export function aboutSettings(box, opts = {}) {
       setActError(e);
       return;
     }
-    if (!stillMounted()) return;
+    if (!stillMounted() || seq !== reqSeq) return;
     if (row.action === 'restart' && row.name === 'supervise') {
       supervisePending = true;
       const list = Array.isArray(res?.components) ? res.components : null;
       const sup = list?.find((c) => c.name === 'supervise');
-      if (list) render(list);
+      if (list) render(list, { keepNotice: !sup || !sup.waiting });
       if (!sup || !sup.waiting) {
         startSupervisorReconnect();
         return;
@@ -273,7 +308,8 @@ export function aboutSettings(box, opts = {}) {
     load();
   };
 
-  const render = (list) => {
+  const render = (list, { keepNotice = false } = {}) => {
+    if (!keepNotice) clearActNotice();
     const rows = aboutRows(list);
     supervisePending = rows.some((r) => r.name === 'supervise' && r.action === 'cancel');
     waitingPollNeeded = rows.some((r) => r.action === 'cancel');
@@ -290,7 +326,7 @@ export function aboutSettings(box, opts = {}) {
       !actNotice.hidden ? actNotice : null,
     );
     if (waitingPollNeeded && stillMounted() && !reconnectingSupervise && !globalThis.document?.hidden) {
-      clearTimeout(timer);
+      stopTimer();
       timer = scheduleTimer(load, POLL_MS);
     }
   };
@@ -298,11 +334,12 @@ export function aboutSettings(box, opts = {}) {
   function onDocVisibility() {
     if (!stillMounted() || globalThis.document?.hidden) return;
     if ((waitingPollNeeded || reconnectingSupervise) && !timer) {
-      if (reconnectingSupervise) waitSupervisorReconnect(0);
+      if (reconnectingSupervise) waitSupervisorReconnect(reqSeq, 0);
       else load();
     }
   }
   globalThis.document?.addEventListener?.('visibilitychange', onDocVisibility);
 
   load();
+  return cleanup;
 }

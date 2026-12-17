@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { seed } from './seed.mjs';
 
-const pw = (await import(process.env.LOOM_PLAYWRIGHT || '/tmp/argo-deep-20261215.ZlAb2akw/pw/node_modules/playwright-core/index.mjs')).default;
+const pw = (await import(process.env.LOOM_PLAYWRIGHT || '/tmp/loom-integ-tc/pw/node_modules/playwright-core/index.mjs')).default;
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const engineAt = process.argv.indexOf('--engine');

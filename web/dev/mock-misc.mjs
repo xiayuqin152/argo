@@ -308,23 +308,24 @@ export function installMisc(m) {
       const check = q('check') === '1';
       const cur = mockArgoRuntime.current;
       const latest = mockArgoRuntime.latest;
-      const available = Boolean(check && latest && latest.build > cur.build && !mockArgoRuntime.blockedByRollback && !mockArgoRuntime.checkError);
+      const hasCheckErr = Boolean(check && mockArgoRuntime.checkError);
+      const blocked = Boolean(check && !hasCheckErr && mockArgoRuntime.blockedByRollback);
+      const available = Boolean(check && !hasCheckErr && !blocked && latest && latest.build > cur.build);
       sendJSON(res, 200, {
         supported: mockArgoRuntime.supported,
         supervised: mockArgoRuntime.supervised,
-        canUpdate: mockArgoRuntime.canUpdate && !mockArgoRuntime.blockedByRollback,
+        canUpdate: mockArgoRuntime.canUpdate && !blocked,
         updating: Boolean(mockArgoRuntime.updating),
         reason: mockArgoRuntime.reason || undefined,
         current: cur,
         link: '/home/mock/.local/bin/argo',
         checked: check,
+        available,
+        blockedByRollback: blocked,
         ...(check ? {
-          status: mockArgoRuntime.blockedByRollback ? 'rolled_back' : available ? 'available' : 'current',
-          available,
-          latest,
-          latestSha256: mockArgoRuntime.latestSha256,
-          blockedByRollback: Boolean(mockArgoRuntime.blockedByRollback),
-          rollbackReason: mockArgoRuntime.rollbackReason || undefined,
+          ...(!hasCheckErr ? { status: blocked ? 'rolled_back' : available ? 'available' : 'current' } : {}),
+          ...(!hasCheckErr && latest ? { latest, latestSha256: mockArgoRuntime.latestSha256 } : {}),
+          rollbackReason: blocked ? (mockArgoRuntime.rollbackReason || undefined) : undefined,
           checkError: mockArgoRuntime.checkError || undefined,
         } : {}),
         rolledBack: mockArgoRuntime.rolledBack || [],
@@ -342,7 +343,7 @@ export function installMisc(m) {
         return true;
       }
       mockArgoRuntime = { ...mockArgoRuntime, current: next };
-      sendJSON(res, 200, { status: 'restarted', current: prev, target: next, sha256: mockArgoRuntime.latestSha256, link: '/home/mock/.local/bin/argo', restarted: true });
+      sendJSON(res, 200, { status: 'restarted', current: prev, target: next, sha256: mockArgoRuntime.latestSha256, link: '/home/mock/.local/bin/argo', path: `/home/mock/.local/share/loom/bin/v${next.version}/argo`, restarted: true });
       return true;
     }
     // UD-03 设置 › 关于: the shape loomd's internal/drift returns. A

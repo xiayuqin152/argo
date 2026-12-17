@@ -14,18 +14,23 @@ export function formatArgoVersion(ver, { withBuild = false } = {}) {
   return '';
 }
 
-// Handover and supervisor restarts briefly drop the HTTP/gateway link (502/503/504,
-// HostError('host_offline'), LINK_WRITE_REFUSED, or fetch TypeError). Application
-// refusals (400/401/403/404/409/500/507) are real errors and must surface immediately.
+// Handover and supervisor restarts briefly drop the HTTP/gateway link:
+// - HostClient throws HostError('host_offline' | 'host_timeout' | 'host_unreachable', status 502/503/504)
+// - api.js wraps fetch TypeErrors and ReadStalls into ApiError(0, '无法连接 Argo' | '请求超时…' | '响应中断…')
+// - api.js writesPaused throws ApiError(0, LINK_WRITE_REFUSED) with notSent=true
+// Application HTTP errors (400/401/403/404/409/500/507) are real refusals and return false.
+// Callers dispatching a POST must also check `!err?.notSent` so a pre-dial offline/paused
+// write that was never sent fails immediately instead of entering a reconnect loop.
 export function isTransientDisconnectError(err) {
   if (!err) return false;
   const code = String(err.code || '');
-  if (code === 'host_offline' || code === 'LINK_WRITE_REFUSED' || code === 'host_timeout') return true;
-  const status = Number(err.status || 0);
+  if (code === 'host_offline' || code === 'host_timeout' || code === 'host_unreachable') return true;
+  const status = Number(err.status ?? -1);
   if (status === 502 || status === 503 || status === 504) return true;
   if (status >= 400) return false;
   if (err instanceof TypeError) return true;
   const msg = String(err.message || err || '');
+  if (status === 0 && !err.body && /无法连接 Argo|请求超时|响应中断|与远程的连接正在恢复/.test(msg)) return true;
   return /failed to fetch|load failed|networkerror|network request failed|socket hang up|econnrefused|connection reset|离线|连接中断|尚未确认连接/i.test(msg);
 }
 
@@ -66,6 +71,23 @@ export function argoRuntimeCardView(entry = {}) {
     };
   }
 
+  const checking = phase === 'checking';
+  const canUpdate = Boolean(status?.canUpdate);
+  const hasAvailable = Boolean(status?.available && status?.latest && canUpdate);
+
+  // Surface explicit errors BEFORE status?.updating so an exhausted poll timeout
+  // is never masked behind permanently disabled '升级中' controls.
+  if (entry?.error) {
+    return {
+      versionTag: currentTag,
+      versionDetail: currentDetail,
+      badge: { state: 'bad', label: '操作失败' },
+      checkButton: { label: checking ? '检查中…' : '检查更新', disabled: checking },
+      updateButton: hasAvailable ? { label: `升级到 ${formatArgoVersion(status.latest) || '最新版'}`, primary: true, disabled: checking } : null,
+      note: { text: entry.error, tone: 'bad' },
+    };
+  }
+
   if (status?.updating) {
     return {
       versionTag: currentTag,
@@ -74,21 +96,6 @@ export function argoRuntimeCardView(entry = {}) {
       checkButton: { label: '检查更新', disabled: true },
       updateButton: { label: '升级进行中…', primary: false, disabled: true },
       note: { text: '这台服务端正在执行升级交接，请稍候…', tone: 'muted' },
-    };
-  }
-
-  const checking = phase === 'checking';
-  const canUpdate = Boolean(status?.canUpdate);
-  const hasAvailable = Boolean(status?.available && status?.latest && canUpdate);
-
-  if (entry?.error) {
-    return {
-      versionTag: currentTag,
-      versionDetail: currentDetail,
-      badge: { state: 'bad', label: '操作失败' },
-      checkButton: { label: checking ? '检查中…' : '检查更新', disabled: checking },
-      updateButton: hasAvailable ? { label: `升级到 ${formatArgoVersion(status.latest)}`, primary: true, disabled: checking } : null,
-      note: { text: entry.error, tone: 'bad' },
     };
   }
 
@@ -124,7 +131,7 @@ export function argoRuntimeCardView(entry = {}) {
       versionTag: currentTag,
       versionDetail: currentDetail,
       badge: { state: 'warn', label: status.supervised === false ? '未受看护' : '不可原地升级' },
-      checkButton: { label: checking ? '检查中…' : '检查更新', disabled: checking },
+      checkButton: null,
       updateButton: null,
       note: {
         text: status.reason || '当前服务端未受看护，不支持界面原地升级；请在远程命令行执行 argo update。',
@@ -238,64 +245,6 @@ export function createArgoUpdater({
     if (!disposed) onChange(hostID);
   };
 
-  const load = async (hostID) => {
-    if (disposed || !hostID) return null;
-    const e = ensureEntry(hostID);
-    if (e.phase === 'updating' || e.phase === 'reconnecting') return e.status;
-    e.loading = true;
-    const seq = ++e.seq;
-    try {
-      const status = await getApi(hostID).argoRuntime({ quiet: true });
-      if (disposed || seq !== e.seq) return null;
-      e.status = status || null;
-      e.loaded = true;
-      e.loading = false;
-      notify(hostID);
-      return e.status;
-    } catch {
-      if (disposed || seq !== e.seq) return null;
-      e.loading = false;
-      return null;
-    }
-  };
-
-  const ensureLoaded = (hostID) => {
-    if (disposed || !hostID) return;
-    const e = ensureEntry(hostID);
-    if (!e.loaded && !e.loading && e.phase === 'idle') void load(hostID);
-  };
-
-  const check = async (hostID) => {
-    if (disposed || !hostID) return null;
-    const e = ensureEntry(hostID);
-    if (e.phase === 'checking' || e.phase === 'updating' || e.phase === 'reconnecting') return null;
-    stopTimer(e);
-    e.phase = 'checking';
-    e.error = '';
-    e.summary = null;
-    const seq = ++e.seq;
-    notify(hostID);
-    try {
-      const next = await getApi(hostID).argoRuntime({ check: true, quiet: true });
-      if (disposed || seq !== e.seq) return null;
-      e.status = next || null;
-      e.loaded = true;
-      e.phase = 'idle';
-      if (next && next.status === 'current' && !next.checkError && !next.blockedByRollback && next.canUpdate !== false) {
-        const label = formatArgoVersion(next.current, { withBuild: true }) || '当前版本';
-        e.summary = { text: `服务端已是最新版本（${label}）。`, tone: 'ok' };
-      }
-      notify(hostID);
-      return next;
-    } catch (err) {
-      if (disposed || seq !== e.seq) return null;
-      e.phase = 'idle';
-      e.error = `检查更新失败：${errorLine(err)}`;
-      notify(hostID);
-      return null;
-    }
-  };
-
   const pollReconnect = (hostID, hostName, seq, attempt) => {
     if (disposed) return;
     const e = entries.get(hostID);
@@ -308,6 +257,13 @@ export function createArgoUpdater({
           e.timer = setTimer(() => pollReconnect(hostID, hostName, seq, attempt + 1), pollMs);
           return;
         }
+        e.status = next;
+        e.loaded = true;
+        e.phase = 'idle';
+        e.target = null;
+        e.error = '服务端升级耗时超过预期，请稍后点「检查更新」刷新状态。';
+        notify(hostID);
+        return;
       }
       if (didReachTarget(next?.current, e.target, e.prevBuild)) {
         e.status = next;
@@ -337,6 +293,19 @@ export function createArgoUpdater({
         notify(hostID);
         return;
       }
+      // If we entered pollReconnect because load() saw updating:true (external CLI upgrade)
+      // without a targetSha and updating is now false, accept the settled state cleanly.
+      if (!e.target && !e.targetSha && e.watchedExternalUpdate) {
+        e.watchedExternalUpdate = false;
+        e.status = next || e.status;
+        e.loaded = true;
+        e.phase = 'idle';
+        e.error = '';
+        const full = formatArgoVersion(next?.current, { withBuild: true });
+        if (full) e.summary = { text: `服务端当前运行 ${full}。`, tone: 'ok' };
+        notify(hostID);
+        return;
+      }
       // During the 500ms settle + 2s drain window, old serve can still answer once or twice.
       if (attempt < 8) {
         e.timer = setTimer(() => pollReconnect(hostID, hostName, seq, attempt + 1), pollMs);
@@ -351,15 +320,94 @@ export function createArgoUpdater({
       notify(hostID);
     }).catch((err) => {
       if (disposed || e.seq !== seq) return;
-      if (attempt < maxAttempts) {
+      if (attempt < maxAttempts && isTransientDisconnectError(err)) {
         e.timer = setTimer(() => pollReconnect(hostID, hostName, seq, attempt + 1), pollMs);
         return;
       }
+      e.watchedExternalUpdate = false;
       e.phase = 'idle';
       e.target = null;
       e.error = `等待服务端重连超时：${errorLine(err)}`;
       notify(hostID);
     });
+  };
+
+  const load = async (hostID, hostName = '') => {
+    if (disposed || !hostID) return null;
+    const e = ensureEntry(hostID);
+    if (e.phase === 'checking' || e.phase === 'updating' || e.phase === 'reconnecting') return e.status;
+    e.loading = true;
+    const seq = ++e.seq;
+    try {
+      const status = await getApi(hostID).argoRuntime({ quiet: true });
+      if (disposed || seq !== e.seq) return null;
+      e.status = status || null;
+      e.loaded = true;
+      e.loading = false;
+      e.error = '';
+      if (status?.updating) {
+        stopTimer(e);
+        e.prevBuild = status.current?.build ?? null;
+        e.watchedExternalUpdate = true;
+        e.phase = 'reconnecting';
+        e.timer = setTimer(() => pollReconnect(hostID, hostName, seq, 0), pollMs);
+      }
+      notify(hostID);
+      return e.status;
+    } catch (err) {
+      if (disposed || seq !== e.seq) return null;
+      e.loaded = true;
+      e.loading = false;
+      e.error = `读取服务端状态失败：${errorLine(err)}`;
+      notify(hostID);
+      return null;
+    }
+  };
+
+  const ensureLoaded = (hostID, hostName = '') => {
+    if (disposed || !hostID) return;
+    const e = ensureEntry(hostID);
+    if (!e.loaded && !e.loading && e.phase === 'idle') void load(hostID, hostName);
+  };
+
+  const check = async (hostID, hostName = '') => {
+    if (disposed || !hostID) return null;
+    const e = ensureEntry(hostID);
+    if (e.phase === 'checking' || e.phase === 'updating' || e.phase === 'reconnecting') return null;
+    stopTimer(e);
+    e.loading = false;
+    e.phase = 'checking';
+    e.error = '';
+    e.summary = null;
+    const seq = ++e.seq;
+    notify(hostID);
+    try {
+      const next = await getApi(hostID).argoRuntime({ check: true, quiet: true });
+      if (disposed || seq !== e.seq) return null;
+      e.status = next || null;
+      e.loaded = true;
+      if (next?.updating) {
+        e.prevBuild = next.current?.build ?? null;
+        e.watchedExternalUpdate = true;
+        e.phase = 'reconnecting';
+        e.timer = setTimer(() => pollReconnect(hostID, hostName, seq, 0), pollMs);
+        notify(hostID);
+        return next;
+      }
+      e.phase = 'idle';
+      if (next && next.status === 'current' && !next.checkError && !next.blockedByRollback && next.canUpdate !== false) {
+        const label = formatArgoVersion(next.current, { withBuild: true }) || '当前版本';
+        e.summary = { text: `服务端已是最新版本（${label}）。`, tone: 'ok' };
+      }
+      notify(hostID);
+      return next;
+    } catch (err) {
+      if (disposed || seq !== e.seq) return null;
+      e.phase = 'idle';
+      e.error = `检查更新失败：${errorLine(err)}`;
+      notify(hostID);
+      return null;
+    }
   };
 
   const update = async (hostID, hostName = '') => {
@@ -368,6 +416,8 @@ export function createArgoUpdater({
     if (e.phase === 'updating' || e.phase === 'reconnecting') return null;
     stopTimer(e);
     const bound = getApi(hostID);
+    e.loading = false;
+    e.watchedExternalUpdate = false;
     e.prevBuild = e.status?.current?.build ?? null;
     e.target = e.status?.latest || null;
     e.targetSha = e.status?.latestSha256 || '';
@@ -387,7 +437,7 @@ export function createArgoUpdater({
         const label = formatArgoVersion(cur, { withBuild: true }) || '最新版本';
         e.summary = { text: `服务端已是最新版本（${label}）。`, tone: 'ok' };
         notify(hostID);
-        void load(hostID);
+        void load(hostID, hostName);
         return res;
       }
       e.prevBuild = res?.current?.build ?? e.prevBuild;
@@ -399,7 +449,7 @@ export function createArgoUpdater({
       return res;
     } catch (err) {
       if (disposed || seq !== e.seq) return null;
-      if (isTransientDisconnectError(err)) {
+      if (!err?.notSent && isTransientDisconnectError(err)) {
         e.phase = 'reconnecting';
         notify(hostID);
         e.timer = setTimer(() => pollReconnect(hostID, hostName, seq, 0), settleWaitMs);
@@ -422,6 +472,12 @@ export function createArgoUpdater({
 
   const get = (hostID) => entries.get(hostID) || null;
 
+  const refreshAll = () => {
+    for (const e of entries.values()) {
+      if (e.phase === 'idle' && !e.loading) e.loaded = false;
+    }
+  };
+
   const prune = (keepIDs) => {
     const keep = new Set(keepIDs);
     for (const [id, e] of entries) {
@@ -438,5 +494,5 @@ export function createArgoUpdater({
     entries.clear();
   };
 
-  return { get, ensureLoaded, load, check, update, prune, dispose };
+  return { get, ensureLoaded, load, check, update, refreshAll, prune, dispose };
 }

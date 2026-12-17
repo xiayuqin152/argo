@@ -47,7 +47,7 @@ export function renderHostsSettings(box, opts = {}) {
     const entry = updater.get(view.id);
     const activeUpgrade = Boolean(entry && (entry.phase === 'updating' || entry.phase === 'reconnecting'));
     const canManageUpdate = !denied && (activeUpgrade || viewSupportsArgoUpdate(view));
-    if (canManageUpdate && view.online) updater.ensureLoaded(view.id);
+    if (canManageUpdate && view.online) updater.ensureLoaded(view.id, view.name);
     const rt = canManageUpdate ? argoRuntimeCardView(entry) : null;
 
     const sub = [
@@ -84,7 +84,7 @@ export function renderHostsSettings(box, opts = {}) {
         type: 'button',
         disabled: rt.checkButton.disabled,
         'aria-label': `${view.name}：${rt.checkButton.label}`,
-        onclick: () => updater.check(view.id),
+        onclick: () => updater.check(view.id, view.name),
       }, rt.checkButton.label));
     }
     if (view.online && !denied) {
@@ -151,7 +151,7 @@ function fill(box) {
 settingsCategories.push({
   id: 'hosts', label: '远程', icon: 'server',
   enabled: () => inNativeShell() || hostViews().length > 1,
-  render: (box) => { mounted = box; fill(box); },
+  render: (box) => { mounted = box; defaultUpdater.refreshAll(); fill(box); },
 });
 bus.on('hosts', () => { if (settingsOpen() && mounted?.isConnected) fill(mounted); });
 // A dev machine's 401 changes its card (pairing action) without a connection

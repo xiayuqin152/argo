@@ -159,9 +159,9 @@ export function directoryOf(views) {
 }
 
 function sameCaps(a = [], b = []) {
-  if (a.length !== b.length) return false;
-  const set = new Set(b);
-  return a.every((c) => set.has(c));
+  const sa = new Set(a);
+  const sb = new Set(b);
+  return sa.size === sb.size && [...sa].every((c) => sb.has(c));
 }
 
 // A change worth a redraw: same hosts, same order, same visible facts.

@@ -569,7 +569,8 @@ function buildPage({ quiet = false } = {}) {
   featureCats(undefined);
 
   // About (version, docs) stays last.
-  add('about', '关于', { keep: true, render: (box) => aboutSettings(box) });
+  let aboutDispose = null;
+  add('about', '关于', { keep: true, render: (box) => { aboutDispose?.(); aboutDispose = aboutSettings(box, { quiet }); } });
 
   // One order for keyboard navigation, search results and the visible list.
   const sectionsByUse = [
@@ -770,6 +771,8 @@ function buildPage({ quiet = false } = {}) {
     });
   });
   const dispose = () => {
+    aboutDispose?.();
+    aboutDispose = null;
     mo.disconnect();
     narrow?.removeEventListener('change', orient);
     search.dispose();

@@ -5320,7 +5320,7 @@ Argo → 页面：
 `GET /api/health` 的 `capabilities` 为当前主机的字符串数组。
 
 - 固定能力为 `files.source`、`review.patch`、`terminal.display`、`agents.await-viewer`、`agents.opening-images`、`agents.attention`、`agents.replies`、`app.update`、`files.transfer`。
-- `argo serve --local` 增加 `serve.local`。挂载桌面宿主路由的服务另有 `desktop.router`。受看护运行的 Linux 服务通过动态能力源声明 `runtime.argo-update`（仅限 Linux 受看护自更新，非 Linux 或未受看护实例不声明，见 [Linux 服务端 HTTP 自更新](#linux-服务端-http-自更新apiruntimeargo)）。运行中的扩展还可提供动态能力。
+- `argo serve --local` 增加 `serve.local`。挂载桌面宿主路由的服务另有 `desktop.router`。Linux 服务通过动态能力源声明 `runtime.argo-update`（非 Linux 实例不声明；未受看护实例在 `GET /api/runtime/argo` 中返回 `supervised: false, canUpdate: false` 说明原因，见 [Linux 服务端 HTTP 自更新](#linux-服务端-http-自更新apiruntimeargo)）。运行中的扩展还可提供动态能力。
 
 Mac 壳向页面声明的 `window.loom.shell.caps`（D49：`browser.find`、`browser.zoom`、`browser.history`、`app.update`、`layout.patch`、`agent.notify`、`clipboard.write`、`clipboard.image`、`page.state`、`screen.capture`、`file.download`、`away`、`file.download.dir`、`diag.bundle`）和网关 control hello 的 `capabilities`（如 `http-warm`）不受影响：壳和页面不是同一个二进制，旧壳会继续存在。
 
@@ -6799,19 +6799,19 @@ text 使用 Go/RE2（非回溯）正则，不能为空且最多 1024 字节，�
 
 ### 动态能力 `runtime.argo-update`
 
-- 仅当当前守护进程运行在 **Linux** 且由存活的看护进程（`argo _supervise`）托管时，`GET /api/health` 的 `capabilities`（及首屏 `loom-boot`）才通过动态能力源包含 `"runtime.argo-update"`。
-- 非 Linux（macOS 本地 `serve --local`）以及前台未受看护运行的 `argo serve` 不声明该能力；前端据此决定是否展示 Linux 服务端在线更新入口。
+- 当守护进程运行在 **Linux** 时，`GET /api/health` 的 `capabilities`（及首屏 `loom-boot`）通过动态能力源包含 `"runtime.argo-update"`；非 Linux（如 macOS 本地 `serve --local`）不声明该能力。
+- 前端据此展示服务端更新卡片或远程版本信息；若 Linux 实例前台未受看护运行，`GET /api/runtime/argo` 返回 `supervised: false` 与 `canUpdate: false` 并说明原因，`POST /api/runtime/argo/update` 返回 `409 Conflict`。
 
 ### 鉴权与 `argocli.JSONRoutes` 排除
 
 - 两条接口均位于标准 HTTP 鉴权守卫之后：必须携带有效 Bearer 口令或端口绑定会话 Cookie；`POST /api/runtime/argo/update` 为状态变更接口，还必须满足同源 `Origin` 且拒绝 URL `?t=` 口令。
-- `GET /api/runtime/argo` 与 `POST /api/runtime/argo/update` **均不纳入** `internal/argocli.JSONRoutes`：Agent 不能通过 `argo-cli api` / `cli.request` 读取或触发 Argo 守护进程自更新。
+- `GET /api/runtime/argo` 与 `POST /api/runtime/argo/update` **均不纳入** `internal/argocli.JSONRoutes`（且显式拒绝 CLI Agent 上下文）：Agent 不能通过 `argo-cli api` / `cli.request` 读取或触发 Argo 守护进程自更新。
 
 ### 接口
 
 | 方法/路径 | 行为与约束 |
 | --- | --- |
-| `GET /api/runtime/argo` | 只读返回当前 Linux 服务端运行态与更新资格（当前 `version`/`build`/`commit`、架构、看护托管状态、安装回滚链接以及最近状态），不访问外网、不下载二进制、不重启 `serve`。 |
+| `GET /api/runtime/argo` | 只读返回当前 Linux 服务端运行态与更新资格（当前 `version`/`build`/`commit`、看护托管状态、安装回滚链接以及已记录的回滚列表），不访问外网、不下载二进制、不重启 `serve`。 |
 | `GET /api/runtime/argo?check=1` | 在上述状态基础上，经配置代理（`network`）拉取最新 Linux 发布清单 `argo-linux.json`，校验目标 `version`/`build`/`commit` 与当前架构的 SHA-256 摘要，并与当前运行版本/安装链接比对后返回更新可用性（`current` 或 `available` 及目标版本/摘要信息），不安装、不重启。 |
 | `POST /api/runtime/argo/update` | 触发受看护 Linux 实例的原地自更新：执行与 `argo update` 相同的实例与看护进程身份绑定、下载与 SHA-256 校验、禁止降级与拒绝已回滚摘要（须先 `argo rollbacks clear`）、状态文件版本及 `ptyd` 终端可接回预检；校验通过后经看护进程切换新版本并保留现有 `ptyd` 活终端、shell 与自定义私有 `--link`。非 Linux 或未受看护运行、或并发更新时拒绝执行；若新版本启动后未通过健康检查，看护进程自动回滚至原二进制并记录失败原因。 |
 
