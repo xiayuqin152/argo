@@ -42,7 +42,7 @@ final class DoctorModel: ObservableObject {
                 let tokenResult = await Task.detached(priority: .userInitiated) { Result { try DeviceTokenStore.read(hostID) } }.value
                 guard !Task.isCancelled else { return }
                 guard let token = try tokenResult.get() else {
-                    throw LoomError.message("钥匙串里没有这台远程的设备凭据，请重新配对")
+                    throw LoomError.message("本地凭据存储里没有这台远程的设备凭据，请重新配对")
                 }
                 var result = await DoctorGateway.inspect(host: host, token: token)
                 guard !Task.isCancelled else { return }

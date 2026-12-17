@@ -336,8 +336,43 @@ final class MacCapFilePolicyTests: XCTestCase {
         XCTAssertEqual(code { try policy.resolve("~/work/id_rsa", mustExist: false) }, .denied)
         XCTAssertEqual(code { try policy.resolve("~/work/creds.p12", mustExist: false) }, .denied)
         XCTAssertEqual(code { try policy.resolve("~/.gnupg/x", mustExist: false) }, .denied)
+        XCTAssertEqual(code { try policy.resolve("~/work/.loom-credentials/any.txt", mustExist: false) }, .denied)
+        XCTAssertEqual(code { try policy.resolve("~/work/.LOOM-CREDENTIALS/any.txt", mustExist: false) }, .denied)
+        XCTAssertEqual(code { try policy.resolve("~/work/host.gateway.cred", mustExist: false) }, .denied)
+        XCTAssertEqual(code { try policy.resolve("~/work/HOST.TAILCAT.CRED", mustExist: false) }, .denied)
         // A root inside an exclusion does not lift it.
         XCTAssertEqual(code { try box.policy(["~/.ssh"]).resolve("~/.ssh/id_ed25519") }, .denied)
+    }
+
+    func testLocalCredentialsAreExcluded() throws {
+        let box = try Sandbox()
+        let fm = FileManager.default
+        let credDir = box.root.appendingPathComponent("home/work/.loom-credentials")
+        try fm.createDirectory(at: credDir, withIntermediateDirectories: true)
+        try box.write("home/work/.loom-credentials/token.txt", "secret")
+        try box.write("home/work/host.gateway.cred", "secret-gateway")
+        try box.write("home/work/host.tailcat.cred", "secret-tailcat")
+        try fm.createSymbolicLink(atPath: box.home + "/work/cred-dir-link", withDestinationPath: credDir.path)
+        try fm.createSymbolicLink(atPath: box.home + "/work/cred-file-link", withDestinationPath: box.home + "/work/host.gateway.cred")
+
+        let policy = box.policy(["~/work"])
+        for path in [
+            "~/work/.loom-credentials",
+            "~/work/.loom-credentials/token.txt",
+            "~/work/host.gateway.cred",
+            "~/work/host.tailcat.cred",
+            "~/work/cred-dir-link/token.txt",
+            "~/work/cred-file-link",
+            "~/Library/Application Support/Loom/.loom-credentials/abc.gateway.cred",
+        ] {
+            XCTAssertEqual(code { try policy.resolve(path, mustExist: false) }, .denied, path)
+        }
+        XCTAssertEqual(code { try box.policy(["~/work/.loom-credentials"]).resolve("~/work/.loom-credentials/token.txt") }, .denied)
+        let listed = try MacCapFileService().list("~/work", policy: policy)
+        let names = (listed["entries"] as! [[String: Any]]).map { $0["name"] as! String }
+        XCTAssertFalse(names.contains(".loom-credentials"))
+        XCTAssertFalse(names.contains("host.gateway.cred"))
+        XCTAssertFalse(names.contains("host.tailcat.cred"))
     }
 
     func testAgentAndCLICredentialsAreExcluded() throws {
