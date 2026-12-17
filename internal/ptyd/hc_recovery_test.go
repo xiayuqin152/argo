@@ -965,3 +965,180 @@ func TestHCFreshFinishedAttach(t *testing.T) {
 	}
 	sess.removeFromHerdrAppLayout()
 }
+
+func waitReplayContent(t *testing.T, term *terminal, want string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if string(term.replay.Bytes()) == want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("replay = %q, want %q", string(term.replay.Bytes()), want)
+}
+
+func TestHCOwnedParkedReaderWakesOnRecovery(t *testing.T) {
+	t.Parallel()
+	for _, wakePath := range []string{"sync_external", "doc_watch_reconnect"} {
+		t.Run(wakePath, func(t *testing.T) {
+			t.Parallel()
+			ht := liveTestHC()
+			ht.Labels = buildHCLabels("inst", sessionStartSpec{ID: "owned-1"})
+
+			var opens, getFails, subFails, subs, docGets atomic.Uint32
+			var failGet, allowSub atomic.Bool
+			allowSub.Store(true)
+
+			exhausted := make(chan struct{})
+			resumed := make(chan struct{})
+			subReady := make(chan struct{})
+			firstDocGet := make(chan struct{})
+			subFailed := make(chan struct{})
+			subReconnected := make(chan struct{})
+
+			peer := hcRPCScript{
+				"terminal.attach": func(json.RawMessage) any {
+					ch := opens.Add(1)
+					if ch == 2 {
+						close(resumed)
+					}
+					return herdrcore.AttachResult{Channel: ch, Terminal: ht}
+				},
+				"terminal.get": func(json.RawMessage) any {
+					if failGet.Load() {
+						if getFails.Add(1) == 2 {
+							close(exhausted)
+						}
+						return &herdrcore.Error{Kind: "unavailable", Message: "restarting"}
+					}
+					return ht
+				},
+				"terminal.list": hcReply(herdrcore.ListResult{Terminals: []herdrcore.Terminal{ht}}),
+				"events.subscribe": func(json.RawMessage) any {
+					if !allowSub.Load() {
+						if subFails.Add(1) == 2 {
+							close(subFailed)
+						}
+						return &herdrcore.Error{Kind: "unavailable", Message: "restarting"}
+					}
+					n := subs.Add(1)
+					switch n {
+					case 1:
+						close(subReady)
+					case 2:
+						close(subReconnected)
+					}
+					ch := uint32(100 + n)
+					return herdrcore.SubscribeResult{Channel: &ch}
+				},
+				"doc.get": func(json.RawMessage) any {
+					if docGets.Add(1) == 1 {
+						close(firstDocGet)
+					}
+					return herdrcore.DocGetResult{Version: 1, Value: json.RawMessage(`{}`)}
+				},
+			}.peer(t)
+			peer.peers = make(chan net.Conn, 4)
+
+			s, _ := newHCReadoptServer(t, peer.dial(t))
+			b := s.backend.(*hcBackend)
+
+			sess, err := b.attachSession(t.Context(), b.fc, &ht, 80, 24, hcResume, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sess.external {
+				t.Fatal("expected owned hcSession (external=false)")
+			}
+
+			term := newTestTerminal(nil, Info{
+				ID:       "owned-1",
+				HCAddr:   ht.Address,
+				External: false,
+				Alive:    true,
+				Cols:     80,
+				Rows:     24,
+			}, 1024)
+			term.server = s
+			term.sess = sess
+			term.readDone = make(chan struct{})
+			term.exited = make(chan struct{})
+			sess.BindTerminal(term)
+
+			s.mu.Lock()
+			s.terms[term.meta.ID] = term
+			s.mu.Unlock()
+
+			t.Cleanup(func() {
+				term.detaching.Store(true)
+				term.close()
+				waitOutputEndReader(t, term)
+				awaitHC(t, term.exited, "waitLoop to exit")
+			})
+
+			go term.readLoop()
+			go term.waitLoop()
+
+			if wakePath == "doc_watch_reconnect" {
+				b.mu.Lock()
+				b.startDocWatchLocked(b.fc)
+				b.mu.Unlock()
+				awaitHC(t, subReady, "initial doc subscription")
+				awaitHC(t, firstDocGet, "initial doc seed")
+			}
+
+			old := peer.nextPeer(t)
+			sendTestHC(t, old, 1, herdrcore.FrameData, "head")
+			waitReplayContent(t, term, "head")
+
+			// Simulate a transient herdr-core restart failure that exhausts the
+			// reader's inline reattach attempts and parks it in waitAfterReadFailure.
+			failGet.Store(true)
+			if wakePath == "doc_watch_reconnect" {
+				allowSub.Store(false)
+			}
+			_ = old.Close()
+			next := peer.nextPeer(t)
+
+			awaitHC(t, exhausted, "exhausted reader terminal.get retries")
+			if wakePath == "doc_watch_reconnect" {
+				awaitHC(t, subFailed, "doc watch subscribe failure during outage")
+			}
+
+			// Mark terminal.get healthy again before triggering the wake path to prove
+			// the parked owned reader does not poll HC on its own.
+			failGet.Store(false)
+			select {
+			case <-term.readDone:
+				t.Fatalf("owned reader exited during outage: %q", term.outputError)
+			case <-resumed:
+				t.Fatal("owned reader retried before recovery wake")
+			case <-time.After(75 * time.Millisecond):
+			}
+
+			switch wakePath {
+			case "sync_external":
+				b.SyncExternal(s, "")
+			case "doc_watch_reconnect":
+				allowSub.Store(true)
+				awaitHC(t, subReconnected, "doc watch reconnect subscribe")
+			}
+
+			awaitHC(t, resumed, "owned reader reattach after "+wakePath)
+			sendTestHC(t, next, 2, herdrcore.FrameData, "tail")
+			waitReplayContent(t, term, "headtail")
+
+			term.mu.Lock()
+			alive := term.meta.Alive
+			external := term.meta.External
+			outErr := term.outputError
+			clients := len(term.clients)
+			term.mu.Unlock()
+			if !alive || external || outErr != "" || clients != 0 || opens.Load() != 2 {
+				t.Fatalf("post-recovery state: alive=%v external=%v outputError=%q clients=%d opens=%d",
+					alive, external, outErr, clients, opens.Load())
+			}
+		})
+	}
+}
