@@ -5274,7 +5274,7 @@ Argo → 页面：
 | `src` | 参数 | 第一批消息（当前快照） | 校验 |
 |---|---|---|---|
 | `ui` | 无 | `{type:"hello", ackTimeoutMs}` | 工作区存在 |
-| `chat` | 窗口级订阅，`terminals:[{id, ws, session, size}]`，`size` 是最近一页返回的文件大小 | 文件在订阅前后已经变化时立即通知。此后按批发送受影响的终端 ID 数组，内容仍由聊天接口增量读取 | 需要 `chat.changes`。服务端从终端当前绑定解析路径，仅监听工作区和会话均匹配的活动终端。页面隐藏或离开最新页时退订 |
+| `chat` | 窗口级订阅，`terminals:[{id, ws, session, size}]`，`size` 是最近一页返回的文件大小 | 文件在订阅前后已经变化时立即通知。此后按批发送受影响的终端 ID 数组，内容仍由聊天接口增量读取 | 需要 `chat.changes`。服务端从终端当前绑定解析路径，仅监听工作区和会话均匹配的活动终端。页面隐藏或离开最新页时退订；终端确认菜单另通过 `terminal.dialog`（`GET/POST /api/terminals/{id}/dialog`）按画面指纹与按键序号校验 |
 | `watch` | `roots:[path…]` | 每个根一条 `{type:"git", root}`（订阅时先比对文件 stat、丢弃 git 缓存）；之后另有 `{type:"watch"}`、`{type:"worktrees"}`（只发该工作区 Project 的仓库） | 工作区存在；roots 必须是工作区成员（同 `/api/git/status`） |
 | `browser` | 无 | `{type:"tabs", …}` 全量目录 | 工作区存在；浏览器状态可读 |
 | `background` | `profile?` | `{profile, sessions:[…]}`（之后只在内容变化时再推）；`profile` 是订阅所要的 CLI，失败时也带 | 工作区存在；`profile` 不可用时订阅照常，数据里带 `error`（与原端点一致） |

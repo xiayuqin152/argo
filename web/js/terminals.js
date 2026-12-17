@@ -3937,7 +3937,7 @@ export function stIcon(s) {
 }
 // One status indicator element (Orca/Persona: spinner / question / filled unread check / muted seen check / pause / red triangle / grey dot).
 export function statusEl(s, { sm = false, label } = {}) {
-  const extra = s === 'unread-done' ? '.unread-done' : '';
+  const extra = s === 'unread-done' ? '.unread-done' : s === 'background' ? '.background' : '';
   return h('span.st' + (sm ? '.sm' : '') + '.' + stClass(s) + extra, { role: label ? 'img' : undefined, 'aria-label': label || undefined, 'aria-hidden': label ? undefined : 'true' }, ...stIcon(s));
 }
 export { statusText }; // the one table lives in status-words.js (FT112-01)

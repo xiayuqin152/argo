@@ -47,16 +47,20 @@ export function projectDelegations(calls, card, tasks, run) {
     const call = last.get('native:' + m.id);
     if (!call) continue;
     const tone = nativeTone(m);
-    live.set(call, { id: m.id, model: modelLabel(m), started: m.started, tone, reply: m.activity,
-      preview: tone === 'active' && m.activity || '' });
+    live.set(call, { id: m.id, model: modelLabel(m), started: m.started, ended: m.ended || '', steps: m.steps || 0,
+      phase: m.phase || '', tone, reply: m.activity, preview: tone === 'active' && m.activity || '' });
   }
   if (run && calls.some(c => c.delegate.task)) {
     const heads = taskHeads(tasks.filter(t => t.run === run), memberTasks(card));
+    const byId = new Map((card?.members || []).filter(m => m.task).map(m => [m.task.id, m]));
     for (const task of heads.values()) {
       const call = last.get('task:' + task.id);
       if (!call?.delegate.task) continue;
-      const tone = taskTone(task);
-      live.set(call, { id: 'task:' + task.id, task: task.id, title: task.name, model: task.model || task.cli, started: task.started || task.created,
+      const member = byId.get(task.id);
+      const tone = taskTone(task, member);
+      live.set(call, { id: 'task:' + task.id, task: task.id, title: task.name, model: task.model || task.cli,
+        started: task.started || task.created, ended: task.finished || member?.ended || '',
+        steps: task.steps || member?.steps || 0, phase: task.phase || member?.phase || '',
         tone, preview: tone === 'active' && task.progress || '',
         reply: task.progress || task.summary || task.errorSummary || task.queueMessage });
     }
@@ -65,7 +69,8 @@ export function projectDelegations(calls, card, tasks, run) {
     const d = tool.delegate, match = live.get(tool);
     const tone = match?.tone || d.tone;
     return { ...d, tool, tone, state: titles[tone], id: match?.id || '', task: match?.task,
-      started: match?.started, title: match?.title || d.title, model: match?.model || d.model, preview: match?.preview,
+      started: match?.started || d.started, ended: match?.ended || '', steps: match?.steps || 0,
+      phase: match?.phase || d.role || '', title: match?.title || d.title, model: match?.model || d.model, preview: match?.preview,
       reply: tone === 'waiting' || tone === 'blocked' ? '' : d.reply || match?.reply || '' };
   });
 }
@@ -130,7 +135,7 @@ export function sessionDelegates(card, tasks, history = [], search = false) {
     const tone = nativeTone(m);
     return {
       id: 'native:' + m.id, title: m.name || '子代理', model: modelLabel(m),
-      tone, started: m.started, ended: m.ended, preview: tone === 'active' && m.activity || '',
+      tone, started: m.started, ended: m.ended, steps: m.steps || 0, preview: tone === 'active' && m.activity || '',
       workflow: m.workflow, phase: m.phase,
     };
   });
@@ -152,8 +157,8 @@ export function sessionDelegates(card, tasks, history = [], search = false) {
       const record = past?.get(task.id);
       rows.push({
         ...(record?.rounds > 1 && { family: record.taskID, rounds: record.rounds, round: record.round }),
-        id: 'task:' + task.id, title: task.name || member?.name || 'Argo Task',
-        model: modelLabel(member, task),
+        id: 'task:' + task.id, task: task.id, title: task.name || member?.name || 'Argo Task',
+        model: modelLabel(member, task), steps: task.steps || member?.steps || 0,
         tone, preview: tone === 'active' ? task.progress : search && tone === 'done' ? record?.summary : '', created: task.created,
         started: task.started || member?.started || task.created, ended: task.finished || member?.ended,
         workflow: member?.workflow || task.workflow, phase: member?.phase || task.phase,

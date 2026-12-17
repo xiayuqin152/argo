@@ -1447,7 +1447,8 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         out.push(previous); count('patch.sidebarWorkspaceKept'); continue;
       }
       const agentCurrent = agentOpen && focused && ws.id === app.wsId && !!currentAgent && visible.some((it) => it.terminalId === currentAgent);
-      const wsStatus = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : items.some((it) => (rowMeta?.get(it)?.ind ?? sidebarRowIndicator(it)) === 'unread-done') ? 'unread-done' : items.some((it) => it.status === 'done') ? 'seen' : null;
+      const itemInd = (it) => rowMeta?.get(it)?.ind ?? sidebarRowIndicator(it);
+      const wsStatus = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : items.some((it) => itemInd(it) === 'unread-done') ? 'unread-done' : items.some((it) => it.status === 'done') ? 'seen' : null;
       // FT30-01: git status is read for the current workspace only.
       const opRoots = focused && ws.id === app.wsId ? ws.roots.map((r) => r.path) : [];
       const ops = opsOf(app.git, opRoots);
@@ -1457,7 +1458,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       const toRestore = restoreWaiting(ws);
       const wsDirectoryName = basename(ws.path) || ws.path;
       const cardRows = [];
-      const working = sessionMode ? items.filter(it => it.status === 'working').length : 0;
+      const working = sessionMode ? items.filter(it => { const ind = itemInd(it); return ind === 'working' || ind === 'background'; }).length : 0;
       const activityTitle = working ? `${working} 个进行中，共 ${items.length} 个会话` : '';
       const disclosure = items.length ? stamp(h('button.ws-agents-toggle', {
         type: 'button', tabindex: sessionMode ? '-1' : undefined, title: activityTitle,
@@ -1699,7 +1700,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   }, ws.hostID) : null;
   const trailingTitle = trailing ? (age && trailing.tone !== 'age' ? `${trailing.text} · ${age}` : trailing.text) : '';
   const node = row({
-    sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' ? ' is-working' : ''),
+    sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' || indicator === 'background' ? ' is-working' : ''),
     selected,
     label: aria,
     title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, leadTitle, status, ...details, ...(showDelegates ? childRunLines(managed ? item.agent : item) : []), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),

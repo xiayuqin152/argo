@@ -189,7 +189,10 @@ try {
   await until(`document.documentElement.dataset.ready === '1' && !!document.querySelector('#sidebar')`, '本窗口重载');
   ok(await ev(`document.querySelector('#sidebar').getBoundingClientRect().width === ${widenedSidebar}`), '保存其他设置没有回滚全局侧栏宽度');
   ok(await ev2(`document.querySelector('#sidebar').getBoundingClientRect().width === ${widenedSidebar}`), '第二窗口的宽度也还在');
+  await page2.send('Page.close');
   page2.close();
+  await page.send('Page.bringToFront');
+  await until(`!document.hidden`, '主窗口恢复可见');
   await shot('sidebar-cross-window');
   await ev(`__loom.switchWorkspace(${JSON.stringify(wsId)})`);
   await ev(`document.querySelector('.project-row[data-id="project:${ws.projectId}"]').focus()`);
@@ -416,11 +419,13 @@ try {
       sidebar.style.setProperty('--sb-w', '${width}px');
       const header = sidebar.querySelector('.sb-head');
       const buttons = [...header.querySelectorAll('.sb-scope button')];
-      const texts = buttons.map(b => b.innerText.trim());
+      const texts = buttons.map(b => b.innerText.replace(/\\s+/g, ' ').trim());
       const add = header.querySelector(':scope > button').getBoundingClientRect();
       const title = header.querySelector('.sb-filter-extra:not([hidden]) summary, .sb-title');
+      const titleFits = !title || !title.offsetWidth || title.getBoundingClientRect().right <= buttons[0].getBoundingClientRect().left;
+      const unseenColored = getComputedStyle(buttons[3]).color !== getComputedStyle(buttons[1]).color;
       const fits = buttons.every(b => b.scrollWidth <= b.clientWidth + 1 && b.getBoundingClientRect().height >= 22)
-        && title.getBoundingClientRect().right <= buttons[0].getBoundingClientRect().left
+        && titleFits && unseenColored
         && buttons.at(-1).getBoundingClientRect().right < add.left && add.right <= header.getBoundingClientRect().right
         && header.scrollWidth <= header.clientWidth + 1;
       const actual = sidebar.offsetWidth;
@@ -428,7 +433,8 @@ try {
       return { texts, fits, actual };
     })()`);
     ok(metrics.fits && metrics.actual === width && metrics.texts.length === 4, `${width} px 单行筛选与新建项目互不遮挡 · ${JSON.stringify(metrics)}`);
-    if (width >= 280) ok(metrics.texts.join(' ') === '全部 运行中 需要你 完成未看', '正常宽度用完整标签');
+    const labels = width < 268 ? '全部 运行 等你 未看 1' : width < 312 ? '全部 运行中 需要你 未看 1' : '全部 运行中 需要你 完成未看 1';
+    ok(metrics.texts.join(' ') === labels, `${width} px 保留四个可读筛选与实时计数`);
   }
   await click(q('.sb-scope [data-filter="unseen"]'));
   await until(`__loom.sidebar.getStatusFilter() === 'unseen' && !!document.querySelector('.agent-row.is-unread-done') && !document.querySelector('.agent-row:not(.is-unread-done)')`, '单击完成未看');

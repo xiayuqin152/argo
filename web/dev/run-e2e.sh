@@ -324,6 +324,7 @@ REAL_SCRIPTS=(
   e2e-chat-message-quote.mjs
   e2e-chat-record-window.mjs
   e2e-chat-scroll-follow.mjs
+  e2e-chat-claude-dialog.mjs
   e2e-simulator.mjs
   e2e-dependencies.mjs
   e2e-term-qol.mjs

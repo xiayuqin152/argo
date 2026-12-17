@@ -246,11 +246,15 @@ try {
   };
   await withOffer(host, spaced);
   await until(`${chat}.attachmentList.querySelectorAll('.chat-attachment')[1]?.title === ${JSON.stringify(path.join(roots.api, 'my notes.md'))}`, '同一主机的传输请求只添加文件引用');
+  ok(await ev(`${chat}.empty.checkVisibility() && getComputedStyle(${chat}.empty, '::before').backgroundImage.includes('argo-horizon.svg') && !${chat}.empty.querySelector('p,svg')`), '空白 Chat 只有帆船和标题');
+  await shot('draft-reference');
   await withOffer('00000000-1111-4222-8333-000000000002', dir);
   await until(`${chat}.notice.textContent.includes('跨主机')`, '其他主机的同名路径不会进入草稿');
   ok(await ev(`${chat}.attachments.length === 2`), '跨主机拒绝后草稿引用保持原样');
   ok(await inputLog(agent2T.id) === before, '拖入 Chat 只放到草稿里，不改终端');
-  await shot('draft-reference');
+  await ev(`${chat}.setActive(false)`);
+  await ev(`${chat}.setActive(true)`);
+  await until(`${chat}.composer.checkVisibility() && ${chat}.attachmentList.querySelectorAll('.chat-attachment').length === 2`, '切回当前 Chat 后两项草稿引用保持原样');
   await ev(`${chat}.setActive(false)`);
   await ev(`__loom.agents.openDrawer(${JSON.stringify(run2)})`);
   await until(`!!document.querySelector('.session-info .agent-session-body')`, '会话信息打开');

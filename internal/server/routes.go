@@ -155,6 +155,8 @@ func (s *Server) registerTerminalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/terminals/{id}/chat/image", s.terminalChatImage)
 	mux.HandleFunc("GET /api/terminals/{id}/chat/models", s.terminalChatModels)
 	mux.HandleFunc("POST /api/terminals/{id}/model", s.idempotent(s.terminalModel))
+	mux.HandleFunc("GET /api/terminals/{id}/dialog", s.terminalDialog)
+	mux.HandleFunc("POST /api/terminals/{id}/dialog", s.idempotent(s.answerTerminalDialog))
 	mux.HandleFunc("POST /api/terminals/{id}/cancel-dialog", s.cancelTerminalDialog)
 	mux.HandleFunc("GET /api/terminals/{id}/user-turns", s.terminalUserTurns)
 	mux.HandleFunc("POST /api/terminals/{id}/interrupt", s.interruptTerminal)

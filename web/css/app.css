@@ -644,9 +644,10 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .st.exited::before { content: ""; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--agent-idle); box-sizing: border-box; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* Keep seen sessions quiet. Reserve the accent for new results. */
+/* Keep seen sessions quiet. Reserve the accent for new results and active background commands. */
 #sidebar, .tabbar { --agent-done: var(--muted-foreground); }
-#sidebar .st.unread-done { color: var(--nav-unread); filter: none; }
+#sidebar .st.unread-done, .tabbar .st.unread-done { color: var(--nav-unread); filter: none; }
+#sidebar .st.background, .tabbar .st.background { color: var(--agent-working); filter: none; }
 #sidebar {
   background: var(--persona-sidebar); --sidebar-row-surface: var(--persona-sidebar);
   border-right: 1px solid var(--nav-seam);
@@ -667,31 +668,49 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 #sidebar .sb-agent-filter:hover, #sidebar .sb-agent-filter[aria-pressed="true"] { background: color-mix(in srgb, var(--foreground) 8%, transparent); color: var(--foreground); }
 #sidebar .sb-agent-filter[aria-pressed="true"] { font-weight: 600; }
 #sidebar .sb-agent-filter-count { font-variant-numeric: tabular-nums; font-weight: 600; }
+#sidebar .sb-agent-filter[data-filter="working"] .sb-agent-filter-count { color: var(--agent-working); }
+#sidebar .sb-agent-filter[data-filter="attention"] .sb-agent-filter-count { color: var(--agent-question); }
 #sidebar .sb-agent-filter[data-filter="unseen"] .sb-agent-filter-count { color: var(--nav-unread); }
 #sidebar .sb-head { height: 37px; padding: 0 8px 0 14px; gap: 4px; border-top: 1px solid var(--nav-seam); }
 #sidebar .sb-scope {
-  display: flex; align-items: center; flex: 1; max-width: 232px; margin-left: auto;
+  display: flex; align-items: center; flex: 1 1 auto; max-width: 252px; margin-left: auto;
   padding: 2px; border-radius: 9px; background: color-mix(in srgb, var(--foreground) 5%, transparent);
 }
 #sidebar .sb-scope .sb-agent-filter {
-  flex: 1 0 auto; justify-content: center; min-height: 22px; padding: 0 3px; gap: 0;
+  flex: 1 0 auto; justify-content: center; min-height: 24px; padding: 0 4px; gap: 3px;
   font-weight: 500; font-size: var(--fs-sm); border-radius: 7px;
 }
+#sidebar .sb-scope .sb-agent-filter-count { font-size: var(--fs-xs); line-height: 1; }
 #sidebar .sb-scope .sb-agent-filter[aria-pressed="true"] {
   color: var(--foreground); background: var(--surface-canvas);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--foreground) 5%, transparent), var(--shadow-mode);
 }
-#sidebar .sb-scope :is(.sb-agent-filter-count, .sb-filter-brief) { display: none; }
-@container sidebar (width < 272px) {
+#sidebar .sb-scope .sb-agent-filter[data-filter="unseen"]:has(.sb-agent-filter-count:not([hidden])),
+#sidebar .sb-scope .sb-agent-filter[data-filter="unseen"][aria-pressed="true"] {
+  color: var(--nav-unread);
+}
+#sidebar .sb-scope .sb-agent-filter[data-filter="unseen"][aria-pressed="true"] {
+  background: color-mix(in srgb, var(--nav-unread) 14%, var(--surface-canvas));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--nav-unread) 30%, transparent), var(--shadow-mode);
+}
+#sidebar .sb-scope .sb-filter-brief { display: none; }
+@container sidebar (width < 312px) {
   #sidebar .sb-scope [data-filter="unseen"] .sb-agent-filter-label { display: none; }
   #sidebar .sb-scope [data-filter="unseen"] .sb-filter-brief { display: inline; }
   #sidebar .sb-head { padding-inline: 10px 6px; gap: 2px; }
 }
-@container sidebar (width < 238px) {
+@container sidebar (width < 268px) {
   #sidebar .sb-scope :is([data-filter="working"], [data-filter="attention"]) .sb-agent-filter-label { display: none; }
   #sidebar .sb-scope .sb-filter-brief { display: inline; }
   #sidebar .sb-head { padding-inline: 8px 4px; }
+  #sidebar .sb-scope .sb-agent-filter { padding-inline: 2.5px; gap: 2px; }
   #sidebar .sb-filter-extra > summary { gap: 1px; padding-right: 1px; }
+}
+@container sidebar (width < 236px) {
+  #sidebar .sb-head .sb-agent-filters > :is(.sb-title, .sb-filter-extra) { display: none; }
+  #sidebar .sb-head { padding-inline: 5px 4px; }
+  #sidebar .sb-scope { margin-left: 0; max-width: none; }
+  #sidebar .sb-scope .sb-agent-filter { padding-inline: 2px; gap: 1.5px; }
 }
 #sidebar .sb-head > button { color: var(--nav-ink); }
 #sidebar .sb-title { color: var(--muted-foreground); font-size: var(--fs-sm); font-weight: 500; }
@@ -773,7 +792,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 #sidebar .t-row.agent-row[aria-selected="true"] > .st.interrupted { color: var(--foreground); }
 #sidebar .ws-card > .t-row.agent-row:has(> .st.idle):not(:hover):not(:focus-within):not([aria-selected="true"]) { --title-lead: color-mix(in srgb, var(--foreground) 76%, transparent); --title-tail: var(--muted-foreground); }
 #sidebar .ws-card > .t-row.agent-row.is-unread-done { --title-lead: var(--foreground); --title-tail: color-mix(in srgb, var(--foreground) 75%, transparent); font-weight: 600; }
-[data-workspace-mode="terminal"] #sidebar .ws-card > .agent-row.is-unread-done:not([aria-selected="true"]) {
+#sidebar .ws-card > .agent-row.is-unread-done:not([aria-selected="true"]) {
   background: color-mix(in srgb, var(--nav-unread) 8%, transparent); box-shadow: inset 2px 0 0 var(--nav-unread);
 }
 #sidebar .t-row.agent-row .agent-title { flex: 1 1 auto; min-width: 0; font-size: var(--fs-md); }
@@ -856,10 +875,11 @@ button.agent-background-state { background: transparent; cursor: pointer; }
     & > .agent-title { font-size: var(--fs-lg); }
     & > .agent-trailing { font-size: var(--fs-sm); }
     & > .st { margin-left: 1px; }
-    & > .st:is(.seen,.complete)::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
-    & > .st.complete::before { width: 7px; height: 7px; }
-    & > .st:is(.seen,.complete) svg { display: none; }
+    & > .st:is(.seen,.complete):not(.background)::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+    & > .st.complete:not(.background)::before { width: 7px; height: 7px; }
+    & > .st:is(.seen,.complete):not(.background) svg { display: none; }
     & > .st.unread-done::before { width: 8px; height: 8px; }
+    & > .st.background svg { width: 12px; height: 12px; }
     &[aria-selected="true"] { background: var(--nav-selected); --title-lead: var(--foreground); font-weight: 550; }
   }
 }

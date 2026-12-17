@@ -41,3 +41,48 @@ func TestClaudePermissionShown(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeDialogMenu(t *testing.T) {
+	t.Parallel()
+	screen := []string{
+		" remove the build directory",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" sleep 5; rm -rf build",
+		"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. Yes, and always allow access to",
+		"      /tmp/repo/build from this",
+		"      project",
+		"   3. No",
+		"   4. Type something.",
+		"",
+		" Esc to cancel · Tab to amend",
+	}
+	menu, ok := ClaudeDialogMenu(screen)
+	if !ok {
+		t.Fatal("expected active Claude menu")
+	}
+	if menu.Prompt != "Do you want to proceed?" || menu.Detail != "sleep 5; rm -rf build" {
+		t.Fatalf("unexpected prompt/detail: %+v", menu)
+	}
+	if len(menu.Options) != 3 || menu.Options[0] != "Yes" || menu.Options[2] != "No" ||
+		menu.Options[1] != "Yes, and always allow access to /tmp/repo/build from this project" {
+		t.Fatalf("unexpected options: %#v", menu.Options)
+	}
+	// Moving the highlight keeps the same fingerprint because digit selection is absolute.
+	moved := append([]string(nil), screen...)
+	moved[5] = "   1. Yes"
+	moved[6] = " ❯ 2. Yes, and always allow access to"
+	menu2, ok := ClaudeDialogMenu(moved)
+	if !ok || menu2.Fingerprint != menu.Fingerprint || menu2.Highlighted != 1 {
+		t.Fatalf("moved menu mismatch: %+v vs %+v", menu2, menu)
+	}
+	// Multi-select checkboxes and multi-tab question bars are rejected.
+	if _, ok := ClaudeDialogMenu([]string{"Pick:", "❯ 1. [ ] A", "  2. [x] B"}); ok {
+		t.Fatal("checkbox menu must not be treated as instant single-key dialog")
+	}
+	if _, ok := ClaudeDialogMenu([]string{"← ☐ Scope  ✔ Submit →", "Which?", "❯ 1. Yes", "  2. No"}); ok {
+		t.Fatal("multi-tab question bar must stay on the structured question path")
+	}
+}
