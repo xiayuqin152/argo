@@ -215,8 +215,7 @@ func (h *Hub) addWtDirLocked(w *wtWatch, dir string, remaining *int) bool {
 
 // sharedLocked reports whether any owner besides WatchWorktrees watches dir.
 func (h *Hub) sharedLocked(dir string) bool {
-	d := h.fileDirs[dir]
-	return h.dirs[dir] != nil || h.gitDirs[dir] != nil || d != nil && d.info != nil
+	return h.dirs[dir] != nil || h.gitDirs[dir] != nil || h.fileWatchLiveLocked(dir)
 }
 
 func (h *Hub) unownWtLocked(dir string, toRemove *[]string) {
