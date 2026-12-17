@@ -929,12 +929,11 @@ func (h *Hub) addTrees(r *root, dirs []string, reportExisting, recheck bool) {
 	}
 	var check *ignoreCheck
 	var gitCtx context.Context
-	var gitCancel context.CancelFunc
-	defer func() {
-		if gitCancel != nil {
-			gitCancel()
-		}
-	}()
+	if hasGit {
+		var gitCancel context.CancelFunc
+		gitCtx, gitCancel = context.WithTimeout(ctx, 20*time.Second)
+		defer gitCancel()
+	}
 	resetCheck := func() bool {
 		if check == nil {
 			return true
@@ -950,9 +949,6 @@ func (h *Hub) addTrees(r *root, dirs []string, reportExisting, recheck bool) {
 	reconcileSync := func(pending []string, restoreAll bool) ([]string, int, bool) {
 		if !resetCheck() {
 			return nil, 0, false
-		}
-		if hasGit && gitCtx == nil {
-			gitCtx, gitCancel = context.WithTimeout(ctx, 20*time.Second)
 		}
 		for ctx.Err() == nil && (gitCtx == nil || gitCtx.Err() == nil) {
 			h.mu.Lock()
@@ -1035,9 +1031,6 @@ walk:
 	for len(dirs) > 0 && ctx.Err() == nil {
 		if hasGit && dirs[0] != r.real {
 			if check == nil {
-				if gitCtx == nil {
-					gitCtx, gitCancel = context.WithTimeout(ctx, 20*time.Second)
-				}
 				var err error
 				check, err = startIgnoreCheck(gitCtx, r)
 				if err != nil {
@@ -1135,9 +1128,6 @@ walk:
 				}
 				if !resetCheck() {
 					break walk
-				}
-				if hasGit && gitCtx == nil {
-					gitCtx, gitCancel = context.WithTimeout(ctx, 20*time.Second)
 				}
 				for ctx.Err() == nil && (gitCtx == nil || gitCtx.Err() == nil) {
 					h.mu.Lock()

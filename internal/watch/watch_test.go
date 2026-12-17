@@ -1673,6 +1673,43 @@ func TestActivateRetriesSynchronouslyOnConcurrentIgnoreRevChange(t *testing.T) {
 			t.Fatalf("non-deferred stale calls mutated state: queued=%d stillWatched=%v", queued, stillWatched)
 		}
 	})
+
+	t.Run("plain folder checkBoundaries re-probes isCheckout when nested .git is removed", func(t *testing.T) {
+		h, _ := setup(t)
+		folder := t.TempDir()
+		write(t, filepath.Join(folder, "nested", "inner", "c.txt"), "hello\n")
+		git(t, filepath.Join(folder, "nested"), "init", "-q", "--template=")
+
+		s, err := h.SubscribeContext([]string{folder})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.Ready(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		r := s.roots[folder]
+		nested := filepath.Join(r.real, "nested")
+		if err := os.RemoveAll(filepath.Join(nested, ".git")); err != nil {
+			t.Fatal(err)
+		}
+		h.mu.Lock()
+		delete(r.nested, nested)
+		rev := r.ignoreRev
+		h.mu.Unlock()
+
+		scan, stale := h.checkBoundaries(r, []string{nested}, false, rev, false)
+		if stale || len(scan) != 1 || scan[0] != nested {
+			t.Fatalf("checkBoundaries(plain, removed .git) = (%v, %v), want ([%s], false)", scan, stale, nested)
+		}
+		h.mu.Lock()
+		_, markedNested := r.nested[nested]
+		canDescend := r.canDescendLocked(nested)
+		h.mu.Unlock()
+		if markedNested || !canDescend {
+			t.Fatalf("plain folder nested state poisoned after .git removal: markedNested=%v canDescend=%v", markedNested, canDescend)
+		}
+	})
 }
 
 func BenchmarkReleaseSmallRootAmong50kDirs(b *testing.B) {

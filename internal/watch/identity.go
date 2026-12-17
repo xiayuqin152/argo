@@ -81,6 +81,11 @@ func (h *Hub) checkBoundaries(r *root, dirs []string, git bool, rev uint64, defe
 			h.failRoot(r, err)
 			return nil, false
 		}
+	} else {
+		stop = make(map[string]bool, len(dirs))
+		for _, dir := range dirs {
+			stop[dir] = isCheckout(dir)
+		}
 	}
 	var remove []string
 	h.mu.Lock()
@@ -101,8 +106,11 @@ func (h *Hub) checkBoundaries(r *root, dirs []string, git bool, rev uint64, defe
 		if !h.dirs[dir][r] {
 			continue
 		}
-		if !git || stop[dir] {
+		if stop[dir] {
 			h.markNestedLocked(r, dir, &remove)
+		} else if !git {
+			delete(r.nested, dir)
+			scan = append(scan, dir)
 		} else if wasNested, known := r.nested[dir]; !known || wasNested {
 			r.nested[dir] = false
 			scan = append(scan, dir)
