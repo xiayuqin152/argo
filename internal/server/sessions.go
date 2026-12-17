@@ -50,24 +50,22 @@ func (s *Server) WarmSessions() {
 	})
 }
 
-// addProfileHomes adds native_home directories declared by Agent profiles
-// (v1.38). A wrapper CLI that writes elsewhere is part of the same history
-// library and its transcripts are searchable. Seed from the initial snapshot;
-// a launch adds homes discovered after the login shell becomes ready.
+// A profile can be imported or edited after the history library warms up.
+// Only an override without an engine needs the cached CLI catalog. Neither
+// read starts discovery, even when a launch has not run yet.
 func (s *Server) addProfileHomes() {
-	s.sessionHomesOnce.Do(func() {
-		profiles, err := providers.SnapshotProfiles()
-		if err != nil {
-			return
-		}
-		s.registerProfileHomes(profiles)
-	})
-}
-
-func (s *Server) registerProfileHomes(profiles []model.Profile) {
-	for _, p := range profiles {
-		s.sessions.AddHome(p.Engine, p.NativeHome)
+	profiles, err := providers.ConfiguredProfiles()
+	if err != nil {
+		// An unreadable config cannot authorize an old profile's home.
+		s.sessions.SetProfileHomes(nil)
+		return
 	}
+	if slices.ContainsFunc(profiles, func(p model.Profile) bool { return p.NativeHome != "" && p.Engine == "" }) {
+		if resolved, err := providers.SnapshotProfiles(); err == nil {
+			profiles = resolved
+		}
+	}
+	s.sessions.SetProfileHomes(profiles)
 }
 
 type sessionView struct {
@@ -1126,6 +1124,7 @@ func (s *Server) sessionLaunchInputs(ctx context.Context) (sessionPreparation, e
 			// An exact source can resume with its recorded command without
 			// waiting for shell discovery or parsing a new global profile.
 			if source != "" && profile == "" {
+				s.addProfileHomes()
 				sess, ok, err := s.lookupSessionWithEnv(ctx, engine, id, "", source, env, findSnapshotProfile)
 				if ok || err != nil && !errors.Is(err, sessions.ErrSourceChanged) {
 					return sess, ok, err
@@ -1137,7 +1136,7 @@ func (s *Server) sessionLaunchInputs(ctx context.Context) (sessionPreparation, e
 			if err != nil {
 				return sessions.Session{}, false, err
 			}
-			s.registerProfileHomes(list)
+			s.sessions.SetProfileHomes(list)
 			return s.lookupSessionWithEnv(ctx, engine, id, profile, source, env, func(name string) (model.Profile, error) {
 				return findProfileIn(list, name)
 			})

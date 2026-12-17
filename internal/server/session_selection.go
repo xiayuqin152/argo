@@ -53,11 +53,11 @@ func manualSessionSource(ms providers.ManualSession) string {
 // Only an ambiguous ID needs a profile's engine/home to select its source;
 // launch callers still validate the target CLI after this lookup.
 func (s *Server) lookupSession(ctx context.Context, engine, id, profile, source string) (sessions.Session, bool, error) {
+	s.addProfileHomes()
 	return s.lookupSessionWithEnv(ctx, engine, id, profile, source, s.loginEnvSnapshot(), findProfile)
 }
 
 func (s *Server) lookupSessionWithEnv(ctx context.Context, engine, id, profile, source string, env []string, find func(string) (model.Profile, error)) (sessions.Session, bool, error) {
-	s.addProfileHomes()
 	// The index starts with the daemon's environment. Include homes from
 	// this login before scanning, including when no engine was specified.
 	if len(env) != 0 {

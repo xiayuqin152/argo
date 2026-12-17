@@ -55,10 +55,11 @@ func TestResumeCommandIncludesExternalSources(t *testing.T) {
 			check(external+"&source=stale", http.StatusConflict, "session_source_changed")
 			check("", http.StatusOK, "="+a.NativeHome)
 
-			// Configured homes are added once. Supplying B's profile after the
-			// first scan leaves its transcript external-only.
-			writeAdoptProfiles(t, a, b)
+			// B starts external-only. A profile imported after the first scan
+			// makes it resolvable via the ordinary history endpoint as well.
 			check(source, http.StatusConflict, "session_source_changed")
+			writeAdoptProfiles(t, a, b)
+			check(source, http.StatusOK, "="+b.NativeHome)
 			check(external+source, http.StatusOK, "="+b.NativeHome)
 			check(external+"&profile="+b.Name, http.StatusOK, "="+b.NativeHome)
 			check(external+source+"&profile="+url.QueryEscape(a.Name), http.StatusBadRequest, "会话目录")
@@ -70,6 +71,13 @@ func TestResumeCommandIncludesExternalSources(t *testing.T) {
 			write(t, other.Transcript, string(data))
 			s.external.report.Sessions = []sessions.External{row, other}
 			check(external+source, http.StatusConflict, "session_native_ambiguous")
+			// Clearing the exit report path does not remove indexed copies.
+			// A partial external row alone must still be refused.
+			for _, file := range []string{path, other.Transcript} {
+				if err := os.Remove(file); err != nil {
+					t.Fatal(err)
+				}
+			}
 			other.Transcript = ""
 			s.external.report.Sessions = []sessions.External{other}
 			check(external+"&profile="+b.Name, http.StatusNotFound, "没有这个工作区的会话")

@@ -1,14 +1,83 @@
 package providers
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"loom/internal/agent/model"
 )
+
+func TestEditImportedProfileByListedCommand(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newCLIFixture(t)
+	f.script("claude", "echo local-logs\n")
+	f.script("persona", "exec claude \"$@\"\n")
+	f.script("another", "exec claude \"$@\"\n")
+	f.shell(`echo "alias persona='codex'"`)
+	path := filepath.Join(f.dir, "persona")
+	config, err := ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(config), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeAliasFixture(t, config, `{"profiles":[{"name":"Shell","command":"persona","engine":"codex","alias":true,"future":9007199254740993}]}`, 0600)
+	if err := ImportProfiles([]model.Profile{
+		{Name: "Local", Command: path, Engine: "claude"},
+		{Command: filepath.Join(f.dir, "another"), Models: []string{"reserved"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkShell := func() {
+		t.Helper()
+		data, err := os.ReadFile(config)
+		if err != nil || !strings.Contains(string(data), "9007199254740993") {
+			t.Errorf("unrelated alias field lost: %s, %v", data, err)
+		}
+	}
+	checkShell()
+	RescanCLIs()
+	p, err := TaskProfile("persona")
+	if err != nil || p.Name != "Local" || p.Path != path || p.Command != "persona" || p.Alias {
+		t.Fatalf("wrong file profile: %+v, %v", p, err)
+	}
+	if out, err := BackgroundLogs(t.Context(), p, "job"); err != nil || string(out) != "local-logs\n" {
+		t.Fatalf("local executable returned %q, %v", out, err)
+	}
+	args := []string{"--model", "local"}
+	if err := EditProfile("set", p.Command, ProfileEdit{Args: &args}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetModels(p.Command, []string{"reserved"}); !errors.Is(err, ErrModelConflict) {
+		t.Errorf("missed model on another path override: %v", err)
+	}
+	if err := SetModels(p.Command, []string{"local"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetFallbackModels(p.Command, []string{"backup"}); err != nil {
+		t.Fatal(err)
+	}
+	checkShell()
+	list, err := ConfiguredProfiles()
+	if err != nil || len(list) != 3 || !list[0].Alias || list[1].Command != path || list[1].Alias ||
+		!slices.Equal(list[1].Args, args) || !slices.Equal(list[1].Models, []string{"local"}) || !slices.Equal(list[1].FallbackModels, []string{"backup"}) {
+		t.Fatalf("edited profiles: %+v, %v", list, err)
+	}
+	if err := SetModels("another", nil); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := ConfiguredProfiles(); err != nil || len(list) != 2 || !list[0].Alias || list[1].Command != path {
+		t.Fatalf("clearing models left a path override: %+v, %v", list, err)
+	}
+}
 
 func TestConfiguredProfilesCacheCloneInvalidationAndErrors(t *testing.T) {
 	if isolate(t) {

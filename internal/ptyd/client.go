@@ -798,6 +798,12 @@ func (c *Client) InputOriginContext(ctx context.Context, id string, data []byte,
 	return c.inputContext(ctx, Request{Op: "input", ID: id, Data: data, User: &user}, check)
 }
 
+// InputSubmitContext keeps a user-initiated command distinct from raw
+// keystrokes while still counting it as user activity.
+func (c *Client) InputSubmitContext(ctx context.Context, id string, data []byte, check func() error) (bool, error) {
+	return c.inputContext(ctx, Request{Op: "input", ID: id, Data: data, Delivery: true}, check)
+}
+
 // InputDeliveryContext sends an automatic Argo delivery to an unmanaged CLI.
 // It may activate a shared viewer without marking the input as human.
 func (c *Client) InputDeliveryContext(ctx context.Context, id string, data []byte, check func() error) (bool, error) {
@@ -811,6 +817,23 @@ func deliveryRequest(id string, data []byte) Request {
 
 // ErrAgentInputUnsupported is an older daemon's explicit refusal of guarded input.
 var ErrAgentInputUnsupported = errors.New("终端服务版本旧，自动投递暂停；可手动在终端输入，终端服务下次重启后生效")
+
+// ErrKeyboardChanged is a definite refusal before any Enter byte was written.
+var ErrKeyboardChanged = errors.New("terminal keyboard input changed")
+
+type keyboardKey struct{}
+
+type enterGuard struct {
+	keys  KeyboardState
+	since time.Time
+}
+
+// WithKeyboard binds a submit's final Enter to a particular PTY snapshot.
+// Older daemons expose only the time of the last user input, which includes
+// the paste itself. For them, compare against its acknowledgement.
+func WithKeyboard(ctx context.Context, keys KeyboardState, since time.Time) context.Context {
+	return context.WithValue(ctx, keyboardKey{}, enterGuard{keys, since})
+}
 
 // InputAgent never falls back to ordinary input: an older daemon can keep
 // terminals alive across upgrades without understanding launch guards.
@@ -836,9 +859,33 @@ func (c *Client) inputContext(ctx context.Context, req Request, check func() err
 		return false, err
 	}
 	defer conn.Close()
+	return c.inputAfterHello(ctx, conn, hello, req, check)
+}
+
+func (c *Client) inputAfterHello(ctx context.Context, conn net.Conn, hello Response, req Request, check func() error) (bool, error) {
 	if check != nil {
 		if err := check(); err != nil {
 			return false, err
+		}
+	}
+	if guard, bound := ctx.Value(keyboardKey{}).(enterGuard); bound {
+		// A replacement daemon can understand input-agent yet silently
+		// ignore its new fields. Never drop a previously acquired guard.
+		if guard.keys.ID != "" {
+			if !hello.KeyboardGuard {
+				return false, ErrKeyboardChanged
+			}
+			req.Keyboard = guard.keys
+		} else {
+			// The original terminal listing predates this handshake.
+			info, pid, err := c.GetWithPIDContext(ctx, req.ID)
+			if err != nil {
+				return false, err
+			}
+			if pid != hello.PID || info.InputAt.After(guard.since) || hello.KeyboardGuard != (info.Keyboard.ID != "") {
+				return false, ErrKeyboardChanged
+			}
+			req.Keyboard = info.Keyboard
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -846,7 +893,11 @@ func (c *Client) inputContext(ctx context.Context, req Request, check func() err
 	}
 	// After the first possible input byte, collect the actual receipt under
 	// the normal exchange deadline even if the HTTP client has gone away.
-	_, err = exchange(context.Background(), conn, hello.PID, req)
+	_, err := exchange(context.Background(), conn, hello.PID, req)
+	var remote *RemoteError
+	if req.Keyboard.ID != "" && errors.As(err, &remote) && remote.Msg == ErrKeyboardChanged.Error() {
+		return true, ErrKeyboardChanged
+	}
 	return true, err
 }
 

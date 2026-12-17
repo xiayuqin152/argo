@@ -47,20 +47,7 @@ func TestResumeWithQueueNoEnterClearsDeliveryUnknown(t *testing.T) {
 		"❯ ",
 		"Esc to cancel",
 	}}
-	// Screen sequence:
-	// 1. claimResume composerIdle check -> idle
-	// 2. writePTY pre-paste draftHold + screenDialogBlock -> idle (2 reads)
-	// 3. writePTY post-paste screenDialogBlock before Enter -> nonPermDialog -> errNoEnter!
-	var step atomic.Int32
-	oldScreen := resumeScreen
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
-		n := step.Add(1)
-		if n >= 4 {
-			return nonPermDialog, nil
-		}
-		return idleScreen, nil
-	}
-	t.Cleanup(func() { resumeScreen = oldScreen })
+	screenAfterPaste(t, idleScreen, nonPermDialog)
 
 	res, err := e.s.claimResume(m.ID, resumeClaim{Auto: true, Error: card.ErrorAt.UTC().Format(time.RFC3339Nano)})
 	if err != nil {
@@ -114,10 +101,6 @@ func TestResumeWithQueueAgentInputUnknownPersistsAndBroadcasts(t *testing.T) {
 		return
 	}
 	e, term, m, card := queuedResumeFixture(t)
-	oldScreen := resumeScreen
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return idleScreen, nil }
-	t.Cleanup(func() { resumeScreen = oldScreen })
-
 	// Replace PTY BEFORE subscribing so agentHub.poll never races e.s.PTY.
 	// The stub succeeds on paste (first input-agent) and drops the connection
 	// without answering on Enter (second input-agent -> ErrNoAnswer -> errAgentInputUnknown).
@@ -125,6 +108,9 @@ func TestResumeWithQueueAgentInputUnknownPersistsAndBroadcasts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	screen := idleScreen
+	screen.Keyboard = origInfo.Keyboard
+	stubScreen(t, screen, nil)
 	sock := filepath.Join(t.TempDir(), "unknown-ptyd.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
@@ -143,7 +129,7 @@ func TestResumeWithQueueAgentInputUnknownPersistsAndBroadcasts(t *testing.T) {
 				if _, _, err := ptyd.ReadFrame(c); err != nil {
 					return
 				}
-				_ = ptyd.WriteJSON(c, ptyd.Response{OK: true, Version: ptyd.Version, PID: 777})
+				_ = ptyd.WriteJSON(c, ptyd.Response{OK: true, Version: ptyd.Version, PID: 777, KeyboardGuard: true})
 				for {
 					_, b, err := ptyd.ReadFrame(c)
 					if err != nil {
@@ -166,6 +152,9 @@ func TestResumeWithQueueAgentInputUnknownPersistsAndBroadcasts(t *testing.T) {
 						if inputCalls.Add(1) == 1 {
 							_ = ptyd.WriteJSON(c, ptyd.Response{OK: true})
 						} else {
+							if string(req.Data) != "\r" || req.Keyboard.ID == "" || req.Keyboard != origInfo.Keyboard {
+								t.Errorf("expected guarded Enter, got %+v", req)
+							}
 							return // drop connection without answering -> ErrNoAnswer -> errAgentInputUnknown
 						}
 					default:

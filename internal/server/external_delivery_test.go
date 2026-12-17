@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creack/pty"
+
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/argocli"
@@ -475,6 +477,23 @@ func TestHostedPeerAndWakeOwnership(t *testing.T) {
 	r, err = f.e.s.cliRequest(f.e.s.ctx, f.e.s.apiMux, argocli.Request{Method: "POST", Path: f.endpoint("send"), Body: json.RawMessage(`{"text":"unsafe"}`)}, cliCaller{Agent: true, Workspace: "another"})
 	if err != nil || r.Status != 403 {
 		t.Fatalf("write-own-ws escaped: %+v %v", r, err)
+	}
+}
+
+func TestTmuxPaneRejectsNestedPTY(t *testing.T) {
+	cmd := exec.Command("/bin/cat")
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { ptmx.Close(); cmd.Process.Kill(); cmd.Wait() }()
+	pid := cmd.Process.Pid
+	origin := terminalAgentIdentity{PID: pid, Start: procid.Start(pid)}
+	if err := verifyTmuxForeground(origin, pid); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyTmuxForeground(origin, os.Getpid()); err == nil {
+		t.Fatal("ancestor accepted a foreground job on a different PTY")
 	}
 }
 

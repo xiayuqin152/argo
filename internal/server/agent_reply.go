@@ -363,7 +363,7 @@ type noHookCLI struct {
 // A hand-typed CLI whose box Loom cannot read gets the paste, never the
 // Enter (BG57-02): its approval dialog would take the Enter, the user presses
 // it in the terminal. Its run is refused outright (noHookWait).
-func (s *Server) checkNoHook(ctx context.Context, c noHookCLI, id string, stage error, draft string, allowDraft bool) error {
+func (s *Server) checkNoHook(ctx context.Context, c noHookCLI, id string, stage error, draft string, allowDraft bool, keys *ptyd.KeyboardState) error {
 	if c.byHand && c.kind == "" {
 		// An input box Loom cannot read still gets nothing while a dialog it
 		// can read is on screen (D69, BG196-02).
@@ -377,9 +377,9 @@ func (s *Server) checkNoHook(ctx context.Context, c noHookCLI, id string, stage 
 	}
 	why := ""
 	if stage == errAgentWaitingEnter {
-		why = s.noHookEnterWait(ctx, c.kind, c.name, id, draft)
+		why = s.noHookEnterWait(ctx, c.kind, c.name, id, draft, *keys)
 	} else {
-		why = s.noHookWait(ctx, c.kind, c.name, id, true, allowDraft)
+		*keys, why = s.noHookPrompt(ctx, c.kind, c.name, id, true, allowDraft)
 	}
 	if why != "" {
 		return refusal{msg: why + "，" + stageText(stage), stage: stage, dialog: s.noHookDialog(ctx, c, id)}

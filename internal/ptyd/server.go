@@ -444,7 +444,7 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 		WriteJSON(conn, errResponse(err))
 		return
 	}
-	if err := WriteJSON(conn, Response{OK: true, Version: Version, PID: os.Getpid(), AwaitViewer: true, DocEvents: true}); err != nil {
+	if err := WriteJSON(conn, Response{OK: true, Version: Version, PID: os.Getpid(), AwaitViewer: true, DocEvents: true, KeyboardGuard: true}); err != nil {
 		return
 	}
 	var next []byte // a byte the search watcher read ahead
@@ -659,6 +659,9 @@ func (s *Server) request(req Request) Response {
 			return s.observationResponse(errResponse(err))
 		}
 		info := t.info()
+		t.mu.Lock()
+		info.InputAt, info.Keyboard = t.inputAt, t.keyboardLocked()
+		t.mu.Unlock()
 		return s.observationResponse(Response{OK: true, Terminal: &info})
 	case "screen":
 		t, err := s.lookup(req.ID)
@@ -1802,6 +1805,8 @@ type terminal struct {
 	inputMu      sync.Mutex
 	inputHandoff uint64 // guarded by inputMu; changes only at Agent → shell
 	userInput    atomic.Bool
+	keyboardSeq  uint64        // raw frames accepted, guarded by inputMu
+	keyboard     KeyboardState // raw frames drained, guarded by mu
 	interruptSeq atomic.Uint64
 	interruptMu  sync.Mutex
 	interruptCh  chan struct{}
@@ -2450,15 +2455,18 @@ func (s *Server) inputRequest(ctx context.Context, req Request) Response {
 	var inputErr error
 	switch req.Op {
 	case "input":
-		if user {
+		if req.Delivery || req.Keyboard.ID != "" {
+			in := queuedInput{data: req.Data, user: user, delivery: req.Delivery || user}
+			inputErr = t.writeInputContext(ctx, in, func() error {
+				return t.checkKeyboardLocked(req.Keyboard)
+			})
+		} else if user {
 			inputErr = t.inputContext(ctx, req.Data)
-		} else if req.Delivery {
-			inputErr = t.writeInputContext(ctx, queuedInput{data: req.Data, delivery: true}, nil)
 		} else {
 			inputErr = t.inputAutoContext(ctx, req.Data)
 		}
 	case "input-agent":
-		inputErr = t.inputAgentContext(ctx, req.Run, req.Launch, req.Data, user)
+		inputErr = t.inputAgentRequest(ctx, req, user)
 	default:
 		return errResponse(fmt.Errorf("unknown op %q", req.Op))
 	}
@@ -2500,18 +2508,14 @@ func (t *terminal) signalInterrupt() {
 // from here on, as the startup confirmation must not follow a key already
 // accepted.
 func (t *terminal) enqueueInput(data []byte, user bool) {
-	t.inputMu.Lock()
-	handoff := t.inputHandoff
-	if user {
-		t.userInput.Store(true)
-	}
-	t.inputMu.Unlock()
+	in := queuedInput{data: data, user: user}
+	t.acceptInput(&in, true)
 	if isInterruptInput(data) {
 		t.signalInterrupt()
 	}
-	intSeq := t.interruptSeq.Load()
+	in.intSeq = t.interruptSeq.Load()
 	select {
-	case t.inq <- queuedInput{data: data, user: user, handoff: handoff, intSeq: intSeq}:
+	case t.inq <- in:
 	case <-t.exited:
 	}
 }
@@ -2569,12 +2573,26 @@ func (t *terminal) inputAgent(run, launch string, data []byte, user bool) error 
 }
 
 func (t *terminal) inputAgentContext(ctx context.Context, run, launch string, data []byte, user bool) error {
+	return t.inputAgentRequest(ctx, Request{Run: run, Launch: launch, Data: data}, user)
+}
+
+// Both backends run check under writeMu, inputMu and mu. A key already
+// accepted into an attached client's queue must also win against Enter.
+func (t *terminal) checkKeyboardLocked(keys KeyboardState) error {
+	if keys.ID != "" && (keys != t.keyboard || keys.Seq != t.keyboardSeq) {
+		return ErrKeyboardChanged
+	}
+	return nil
+}
+
+func (t *terminal) inputAgentRequest(ctx context.Context, req Request, user bool) error {
+	run, launch, data := req.Run, req.Launch, req.Data
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
-	check := func() error {
+	checkLaunch := func() error {
 		var current struct {
 			Run    string `json:"run"`
 			Launch string `json:"launch"`
@@ -2586,28 +2604,56 @@ func (t *terminal) inputAgentContext(ctx context.Context, run, launch string, da
 	}
 	if isInterruptInput(data) {
 		t.mu.Lock()
-		valid := check() == nil
+		valid := checkLaunch() == nil
 		t.mu.Unlock()
 		if valid {
 			t.signalInterrupt()
 		}
 	}
-	return t.writeInputContext(ctx, queuedInput{data: data, user: user, delivery: true}, check)
+	return t.writeInputContext(ctx, queuedInput{data: data, user: user, delivery: true}, func() error {
+		if err := checkLaunch(); err != nil {
+			return err
+		}
+		return t.checkKeyboardLocked(req.Keyboard)
+	})
 }
 
 func (t *terminal) writeInput(data []byte, user bool, check func() error) error {
 	return t.writeInputContext(context.Background(), queuedInput{data: data, user: user}, check)
 }
 
-func (t *terminal) writeInputContext(ctx context.Context, in queuedInput, check func() error) error {
+func (in queuedInput) keyboardInput() bool {
+	return in.user && !in.delivery && len(in.data) > 0
+}
+
+func (t *terminal) acceptInput(in *queuedInput, attached bool) {
 	t.inputMu.Lock()
 	in.handoff = t.inputHandoff
+	if attached && in.user {
+		t.userInput.Store(true)
+	}
+	if in.keyboardInput() {
+		t.keyboardSeq++
+	}
 	t.inputMu.Unlock()
+}
+
+func (t *terminal) writeInputContext(ctx context.Context, in queuedInput, check func() error) error {
+	t.acceptInput(&in, false)
 	in.intSeq = t.interruptSeq.Load()
 	return t.writeInputAtContext(ctx, in, check)
 }
 
 func (t *terminal) writeInputAtContext(ctx context.Context, in queuedInput, check func() error) error {
+	if in.keyboardInput() {
+		// One frame, even across retries and partial writes. A failed write
+		// may already have delivered a prefix.
+		defer func() {
+			t.mu.Lock()
+			t.keyboard.Seq++
+			t.mu.Unlock()
+		}()
+	}
 	sess := t.session()
 	if sess == nil {
 		return errTerminalExited

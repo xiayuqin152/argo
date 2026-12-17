@@ -193,6 +193,20 @@ func evictScreenEmulators(victims []*terminalScreen) {
 	}
 }
 
+// KeyboardState is local to one incarnation of one PTY. An empty ID is a
+// legacy screen. Seq zero is a valid snapshot before the first keystroke.
+type KeyboardState struct {
+	ID  string `json:"id"`
+	Seq uint64 `json:"seq"`
+}
+
+func (t *terminal) keyboardLocked() KeyboardState {
+	if t.keyboard.ID == "" {
+		t.keyboard.ID = randomInstanceID()
+	}
+	return t.keyboard
+}
+
 // Screen is what a terminal shows now, rebuilt from its buffered output: the
 // rows as text and where the cursor is (0-based). Only as faithful as the
 // buffered output is complete; a TUI that redraws its bottom lines is
@@ -205,6 +219,8 @@ type Screen struct {
 	CursorY      int      `json:"cursor_y"`
 	CursorHidden bool     `json:"cursor_hidden,omitempty"`
 	DimRows      []int    `json:"dim_rows,omitempty"`
+
+	Keyboard KeyboardState `json:"keyboard,omitzero"`
 }
 
 // terminalScreen maintains an incremental VT emulator and the last rendered
@@ -800,7 +816,7 @@ func (t *terminal) resetScreen() {
 	releaseScreenEmulatorSlot(slot)
 }
 
-func (t *terminal) screen() Screen {
+func (t *terminal) screen() (result Screen) {
 	st := &t.screenState
 	var victims []*terminalScreen
 	var releaseSlot *screenEmuSlot
@@ -815,6 +831,9 @@ func (t *terminal) screen() Screen {
 	}()
 
 	t.mu.Lock()
+	// Input can change without an echo. Never cache it with the pixels.
+	keys := t.keyboardLocked()
+	defer func() { result.Keyboard = keys }()
 	start := t.replay.Start()
 	end := t.replay.End()
 	cols, rows := t.meta.Cols, t.meta.Rows

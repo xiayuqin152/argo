@@ -43,7 +43,7 @@
 .chat-empty p { margin: 0; font-size: var(--fs-lg); }
 .chat-turn, .chat-turn-body, .chat-message, .chat-message-content, .chat-tool-body, .chat-output { min-width: 0; max-width: 100%; }
 .chat-turn-head { display: flex; align-items: center; gap: 8px; font-size: var(--fs-md); font-weight: 600; color: var(--foreground); letter-spacing: -.01em; margin-bottom: 10px; }
-.chat-turn-body { display: flex; flex-direction: column; gap: 2px; }
+.chat-turn-footer, .chat-turn-body { display: flex; flex-direction: column; gap: 2px; }
 .chat-changes {
   display: flex; align-items: center; gap: 9px; margin: 8px 0 2px; min-height: 36px; min-width: 0;
   padding: 7px 12px; border-radius: 10px; background: transparent; border: 1px solid var(--border);

@@ -244,8 +244,9 @@ func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info pty
 	}
 	s.setAdopting(id, true)
 	body := terminalInput{Data: &cmd, Submit: true}
+	writeCtx := ctx
 	err = s.writeTerminalParts(ctx, id, before.agent.Engine, body, func(data []byte, stage error) error {
-		started, err := write(ctx, id, data, func() error {
+		started, err := write(writeCtx, id, data, func() error {
 			// Only the command needs an empty prompt. Screen IO can itself
 			// outlast the CLI, so read the foreground afterwards.
 			var prompt *ptyd.Screen
@@ -254,6 +255,7 @@ func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info pty
 				if err != nil {
 					return refusal{stage: stage, code: "busy", msg: "无法读取终端画面，已停止转托管"}
 				}
+				body.keyboard = screen.Keyboard
 				prompt = &screen
 			}
 			fg, err := read(ctx, info)
@@ -262,6 +264,9 @@ func (s *Server) submitTakeover(w http.ResponseWriter, r *http.Request, info pty
 			}
 			return before.check(fg, prompt, stage)
 		})
+		if err == nil && stage == errAgentWaiting {
+			writeCtx = ptyd.WithKeyboard(ctx, body.keyboard, time.Now())
+		}
 		return originInputResult(data, started, err)
 	})
 	if err != nil {

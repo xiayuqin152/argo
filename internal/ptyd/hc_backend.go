@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/sys/unix"
 
 	"loom/internal/herdrcore"
@@ -805,10 +806,10 @@ func buildHCRunParams(instanceID string, spec sessionStartSpec, gate string) her
 		setup = `{ IFS= read -r _ < "$1"; } 2>/dev/null || true; shift; `
 	}
 	unset := []string{"NO_COLOR"}
-	// Startup files and the CLI config/cache can also belong to a different
-	// login even when HOME and PATH were explicitly replaced.
-	keys := append(hostenv.WorktreeKeys(), "SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
-		"ENV", "BASH_ENV", "ZDOTDIR", "LOOM_USER_ZDOTDIR", "LOOM_DEVICE_ENV", "HISTFILE", "BROWSER",
+	// A shared core may have started inside another pane or login.
+	keys := append(hostenv.TerminalKeys(), hostenv.WorktreeKeys()...)
+	keys = append(keys, "SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+		"ENV", "BASH_ENV", "ZDOTDIR", "LOOM_USER_ZDOTDIR", "LOOM_DEVICE_ENV",
 		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR")
 	for _, key := range keys {
 		if _, ok := env[key]; !ok {
@@ -1038,10 +1039,19 @@ func (b *hcBackend) attachSession(
 		sess.pid = *att.Result.Terminal.PID
 		sess.startToken = procid.Start(sess.pid)
 	}
-	if att.Result.Terminal.State == "finished" {
-		sess.recordExitCode(exitCodeFromHCTerminal(&att.Result.Terminal))
-	}
+	sess.finishAttach(att)
 	return sess, nil
+}
+
+// A finished attach reply can follow the last DATA without a separate
+// CLOSE. Detach preserves that data for Read and prevents further writes.
+func (s *hcSession) finishAttach(att *herdrcore.Attachment) bool {
+	if att.Result.Terminal.State != "finished" {
+		return false
+	}
+	_ = att.Detach()
+	s.recordExitCode(exitCodeFromHCTerminal(&att.Result.Terminal))
+	return true
 }
 
 // pruneDeadLayout removes missing local addresses and our own finished tabs
@@ -2059,13 +2069,7 @@ func (s *hcSession) reattach(ctx context.Context, failedAtt *herdrcore.Attachmen
 		_ = newAtt.Close()
 		return nil, errTerminalIdentityChanged
 	}
-	finished := newAtt.Result.Terminal.State == "finished"
-	if finished {
-		// The final DATA may precede the attach reply. Keep it for Read,
-		// but never give a writer the finished channel.
-		_ = newAtt.Detach()
-		s.recordExitCode(exitCodeFromHCTerminal(&newAtt.Result.Terminal))
-	}
+	finished := s.finishAttach(newAtt)
 
 	// Stop new delivery before testing the queue. An idle reader wakes
 	// on EOF and, under reattachMu, picks up the new channel.
@@ -2141,10 +2145,10 @@ func isBlankInitialRedraw(b []byte) bool {
 	if len(b) == 0 || b[0] != 0x18 {
 		return false
 	}
-	// A blank 0x18 redraw has only reset/mode/tab/home control sequences and no
-	// printable text after \x1b[H.
-	idx := strings.LastIndex(string(b), "\x1b[1;1H\x1b[0m\x1b[?9001l")
-	return idx >= 0 && idx+len("\x1b[1;1H\x1b[0m\x1b[?9001l") == len(b) && !strings.Contains(string(b), "\x1b]")
+	// Returning the cursor home does not imply the screen was empty.
+	paint := string(b[1:])
+	return strings.HasSuffix(paint, "\x1b[1;1H\x1b[0m\x1b[?9001l") &&
+		!strings.Contains(paint, "\x1b]") && ansi.Strip(paint) == ""
 }
 
 func (s *hcSession) Read(p []byte) (int, error) {

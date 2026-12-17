@@ -342,6 +342,10 @@ func (t *terminal) readClient(c *client) {
 		}
 		switch kind {
 		case FrameData:
+			if len(payload) == 0 {
+				nextUser = true // Consume the origin without reporting a keystroke.
+				continue
+			}
 			// Copy out of scratch before enqueueing for asynchronous inputLoop writes.
 			data := make([]byte, len(payload))
 			copy(data, payload)

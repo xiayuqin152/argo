@@ -380,10 +380,30 @@ try {
   ok(await ev(`(() => {
     const row = document.querySelector('.chat-changes');
     return document.querySelectorAll('.chat-changes').length === 1
-      && row === document.querySelector('.chat-turn:last-child .chat-turn-body').lastElementChild
+      && row === document.querySelector('.chat-turn:last-child .chat-turn-body').lastElementChild.lastElementChild
       && row.querySelector('.chat-changes-label').innerText === '共修改 2 个文件'
       && row.querySelector('.added').innerText === '+5' && row.querySelector('.removed').innerText === '−1';
   })()`), '只在有成功编辑的轮次末尾展示文件数量和增删');
+  for (const scripted of [false, true]) {
+    ok(await ev(`(async () => {
+      const items = samplePage.items, answer = items.at(-1);
+      const previous = items.slice(0, -1).filter(it => !${scripted} || !['spawn_agent', 'followup_task'].includes(it.name));
+      samplePage.items = [...previous, { type:'event', id:'boundary', name:'compact', text:'自动压缩', offset:answer.offset-1 }, answer];
+      try {
+        await testPane.chat.load('latest');
+        const list = testPane.chat.list, turn = list.lastElementChild;
+        const message = turn.querySelector('.chat-message'), progress = turn.querySelector('.delegate-group');
+        const changes = turn.querySelector('.chat-changes');
+        return list.querySelectorAll('.delegate-group').length === 1 && !!message && !!progress && !progress.open && !!changes
+          && progress.classList.contains('delegate-batch') === ${scripted}
+          && message.getBoundingClientRect().bottom <= progress.getBoundingClientRect().top
+          && progress.getBoundingClientRect().bottom <= changes.getBoundingClientRect().top;
+      } finally {
+        samplePage.items = items;
+        await testPane.chat.load('latest');
+      }
+    })()`), `${scripted ? '脚本派发' : '直接派发'}跨压缩后仍按回复、子任务、文件改动排序`);
+  }
   await ev(`document.querySelector('.chat-changes').click(); 0`);
   await until(`!!document.querySelector('.change-dialog .change-code')`, '会话内查看本轮文件差异');
   ok(await ev(`document.querySelectorAll('.change-file').length === 2

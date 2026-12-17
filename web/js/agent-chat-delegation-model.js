@@ -181,7 +181,7 @@ export function delegateBatches(rows, linked, groups) {
       if (turns.length) turns.at(-1).end = start;
       turns.push({ start, end: Infinity, id: '' });
     }
-    if (group.kind === 'assistant' && turns.length) turns.at(-1).id ||= group.id;
+    if (group.kind === 'assistant' && turns.length) turns.at(-1).id = group.id;
   }
   for (const row of rows) {
     if (linked.has(row.id)) continue;

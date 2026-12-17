@@ -36,10 +36,12 @@
 //	{"op":"input","id":ID,"data":base64,"user":bool?,"delivery":bool?} → {"ok":true}
 //	    user defaults to true. With user=false, only an explicit Argo
 //	    delivery may activate an observer. Terminal replies (DA/DSR/color)
-//	    stay passive. Neither counts as a user's keystroke.
+//	    stay passive. Only user input without delivery advances the keyboard.
 //	{"op":"input-agent","id":ID,"run":RUN,"launch":LAUNCH,"data":base64,"user":bool?}
 //	    writes only to that managed launch, atomically with shell handoff;
 //	    older daemons reject this operation instead of ignoring its guards.
+//	    With hello.keyboardGuard, input and input-agent may condition Enter
+//	    on the keyboard snapshot from screen or get. A legacy peer ignores fields.
 //	{"op":"resize","id":ID,"cols":C,"rows":R}
 //	{"op":"repaint","id":ID} → {"ok":true}
 //	    sends a non-destructive same-size SIGWINCH to the live foreground
@@ -240,6 +242,8 @@ type Info struct {
 	NotifyAt    time.Time `json:"notifyAt,omitzero"`
 	BellAt      time.Time `json:"bellAt,omitzero"`
 	LastCommand string    `json:"lastCommand,omitempty"`
+	// Only get needs a keyboard snapshot for plain terminal submits.
+	Keyboard KeyboardState `json:"keyboard,omitzero"`
 	// StartupTrust is this terminal's startup trust confirmation (FT50-03,
 	// BG128-03): TrustPending while a TrustSpec is watched, TrustConfirmed
 	// once the daemon itself wrote the Enter on the native screen (at
@@ -323,8 +327,9 @@ type Request struct {
 	Spec    *CreateSpec `json:"spec,omitempty"`
 	Data    []byte      `json:"data,omitempty"`
 	User    *bool       `json:"user,omitempty"` // input: ordinary user/model input; nil means true
-	// Delivery distinguishes an Argo wake or continuation from a terminal reply.
-	Delivery bool `json:"delivery,omitempty"`
+	// Delivery distinguishes Argo submissions from raw keys and terminal replies.
+	Delivery bool          `json:"delivery,omitempty"`
+	Keyboard KeyboardState `json:"keyboard,omitzero"`
 	// input-agent / attach-agent / detach-agent: distinct operations so older
 	// daemons refuse rather than ignoring these guards.
 	Run       string          `json:"run,omitempty"`
@@ -359,6 +364,7 @@ type Request struct {
 // Response answers a request.
 type Response struct {
 	DisplaySupported bool `json:"displaySupported,omitempty"` // attach capability
+	KeyboardGuard    bool `json:"keyboardGuard,omitempty"`    // hello capability
 
 	AwaitViewer bool             `json:"awaitViewer,omitempty"` // hello capability
 	DocEvents   bool             `json:"docEvents,omitempty"`   // hello capability: supports daemon-wide event stream

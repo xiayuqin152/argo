@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -31,52 +30,24 @@ func TestQueueLegacyPTYDNoticeAndRecovery(t *testing.T) {
 			name, refusal = "legacy-refusal", `unknown op "input-agent"`
 		}
 		t.Run(name, func(t *testing.T) {
-			socket := filepath.Join(t.TempDir(), "q.sock")
-			listener, err := net.Listen("unix", socket)
-			if err != nil {
-				t.Fatal(err)
-			}
 			requests := make(chan ptyd.Request, 4)
 			responses := make(chan ptyd.Response, 4)
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				for {
-					conn, err := listener.Accept()
-					if err != nil {
-						return
-					}
-					func() {
-						defer conn.Close()
-						conn.SetDeadline(time.Now().Add(3 * time.Second))
-						if _, _, err := ptyd.ReadFrame(conn); err != nil {
-							return
-						}
-						if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Version: ptyd.Version}) != nil {
-							return
-						}
-						_, data, err := ptyd.ReadFrame(conn)
-						var req ptyd.Request
-						if err != nil || json.Unmarshal(data, &req) != nil {
-							return
-						}
-						if req.Op == "get" {
-							ptyd.WriteJSON(conn, ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, Alive: true}})
-							return
-						}
-						requests <- req
-						ptyd.WriteJSON(conn, <-responses)
-					}()
+			// Like ptyd, serve observations while the Enter connection is open.
+			client := fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+				if req.Op == "get" {
+					return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, Alive: true}}
 				}
-			}()
-			t.Cleanup(func() { close(responses); listener.Close(); <-done })
+				requests <- req
+				return <-responses
+			})
+			t.Cleanup(func() { close(responses) })
 
 			run := "queue-" + name
 			manifest := model.Manifest{ID: run, LaunchID: "fixture-launch", Profile: model.Profile{Engine: "claude"}}
 			if err := store.Create(manifest); err != nil {
 				t.Fatal(err)
 			}
-			s := &Server{PTY: &ptyd.Client{Socket: socket}}
+			s := &Server{PTY: client}
 			s.loadEvery.Store(int64(time.Hour))
 			s.agents = newAgentHub(s)
 			s.continues = newContinueEngine(s)

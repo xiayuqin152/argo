@@ -1646,6 +1646,7 @@ type terminalInput struct {
 	Submit      bool                   `json:"submit"`
 	Guard       bool                   `json:"guard"`
 	Program     bool                   `json:"program"`
+	keyboard    ptyd.KeyboardState     // first prompt check, shared by all parts of this submit
 	automatic   bool
 	origin      terminalAgentIdentity
 	waitAfter   time.Time
@@ -1782,20 +1783,34 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 	}
 	user := body.User == nil || *body.User
 	var managed *ptyd.Info
+	var pastedAt time.Time
 	// The identity, dialog and draft checks can themselves take time. Check
 	// again after those checks, immediately before starting the PTY mutation.
 	send := func(data []byte, check func() error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if managed != nil {
-			return s.writeAgentChecked(ctx, *managed, data, user, check)
+		writeCtx := ctx
+		if !pastedAt.IsZero() && (body.keyboard.ID == "" || len(data) == 1 && data[0] == '\r') {
+			writeCtx = ptyd.WithKeyboard(ctx, body.keyboard, pastedAt)
 		}
-		if body.automatic && !user {
-			started, err := s.PTY.InputDeliveryContext(ctx, id, data, check)
-			return originInputResult(data, started, err)
+		var err error
+		switch {
+		case managed != nil:
+			err = s.writeAgentChecked(writeCtx, *managed, data, user, check)
+		case body.Submit && user:
+			started, inputErr := s.PTY.InputSubmitContext(writeCtx, id, data, check)
+			err = originInputResult(data, started, inputErr)
+		case body.automatic && !user:
+			started, inputErr := s.PTY.InputDeliveryContext(writeCtx, id, data, check)
+			err = originInputResult(data, started, inputErr)
+		default:
+			err = s.writeOriginChecked(writeCtx, id, data, user, check)
 		}
-		return s.writeOriginChecked(ctx, id, data, user, check)
+		if err == nil && body.Submit {
+			pastedAt = time.Now()
+		}
+		return err
 	}
 	write := func(data []byte, _ error) error { return send(data, nil) }
 	engine := ""
@@ -1938,7 +1953,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					if stage == errAgentWaitingEnter && !(len(data) == 1 && data[0] == '\r') {
 						return s.checkNoHookFollowup(ctx, *cli, id)
 					}
-					return s.checkNoHook(ctx, *cli, id, stage, draft, allowDraft)
+					return s.checkNoHook(ctx, *cli, id, stage, draft, allowDraft, &body.keyboard)
 				})
 			}
 		} else if engine != "" {
@@ -1973,6 +1988,10 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					return send(data, check)
 				})
 			}
+		} else if body.Submit {
+			// A plain terminal has no CLI prompt to check. It still shares
+			// the PTY with attached keyboards during the submit delay.
+			body.keyboard = info.Keyboard
 		}
 	}
 	if body.automatic {
@@ -2019,7 +2038,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					}
 				}
 				checkScreen := func() error {
-					return s.screenTakesInputContext(ctx, id, engine, stage, false, true)
+					return s.screenTakesInputContext(ctx, id, engine, stage, false, true, &body.keyboard)
 				}
 				if err := s.verifyModelSource(ctx, info, *command, checkScreen); err != nil {
 					return err
@@ -2063,7 +2082,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 		}
 		write = func(data []byte, stage error) error {
 			if body.modelSwitch != nil {
-				return s.writeOriginChecked(ctx, id, data, user, func() error { return check(stage) })
+				return send(data, func() error { return check(stage) })
 			}
 			if err := check(stage); err != nil {
 				return err
@@ -2138,7 +2157,7 @@ func (s *Server) writeTerminalParts(ctx context.Context, id, engine string, body
 		}
 		wroteAny = true
 		var err error
-		chipCount, err = s.waitImagePaste(ctx, id, engine, chipCount)
+		chipCount, _, err = s.waitImagePaste(ctx, id, engine, chipCount)
 		if err != nil {
 			if i == len(body.Images)-1 && !writeText && !body.Submit {
 				return nil // the copy completed before the settling wait
@@ -2182,8 +2201,12 @@ const automaticInputUnavailable = "Agent 输入框有内容、对话框或尚未
 // A managed run keeps the hook lock through the write. Check the screen
 // after the PTY handshake, when a new dialog may have appeared.
 func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, stage error, body *terminalInput, write func(check func() error) error) error {
+	var keys *ptyd.KeyboardState
+	if body.Submit {
+		keys = &body.keyboard
+	}
 	atInput := func() error {
-		if err := s.screenTakesInputContext(ctx, info.ID, engine, stage, !body.Submit && !body.automatic, body.Submit); err != nil {
+		if err := s.screenTakesInputContext(ctx, info.ID, engine, stage, !body.Submit && !body.automatic, body.Submit, keys); err != nil {
 			return err
 		}
 		if !body.errorAt.IsZero() {
@@ -2218,10 +2241,10 @@ func (s *Server) screenTakesInput(id, engine string, stage error) error {
 }
 
 func (s *Server) screenTakesInputFor(id, engine string, stage error, allowMultiLineDraft, allowParkedEmptyBox bool) error {
-	return s.screenTakesInputContext(context.Background(), id, engine, stage, allowMultiLineDraft, allowParkedEmptyBox)
+	return s.screenTakesInputContext(context.Background(), id, engine, stage, allowMultiLineDraft, allowParkedEmptyBox, nil)
 }
 
-func (s *Server) screenTakesInputContext(ctx context.Context, id, engine string, stage error, allowMultiLineDraft, allowParkedEmptyBox bool) error {
+func (s *Server) screenTakesInputContext(ctx context.Context, id, engine string, stage error, allowMultiLineDraft, allowParkedEmptyBox bool, keys *ptyd.KeyboardState) error {
 	screen, err := s.screenContext(ctx, id)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -2258,6 +2281,7 @@ func (s *Server) screenTakesInputContext(ctx context.Context, id, engine string,
 	if stage == errAgentWaiting && (engine == "claude" || engine == "codex") {
 		if (dialog && screenNeedsRepaint(engine, screen)) || (!dialog && !atInput) {
 			if fresh, ok := s.repaintAndRescreenContext(ctx, id, screen); ok {
+				screen = fresh
 				dialog, atInput = eval(fresh)
 			}
 		}
@@ -2267,6 +2291,13 @@ func (s *Server) screenTakesInputContext(ctx context.Context, id, engine string,
 	}
 	if !atInput {
 		return guardRefusal(stage, "Agent 没有停在输入框上")
+	}
+	if keys != nil {
+		if stage == errAgentWaiting {
+			*keys = screen.Keyboard
+		} else if *keys != screen.Keyboard {
+			return guardRefusal(stage, "终端输入已变化")
+		}
 	}
 	return nil
 }
