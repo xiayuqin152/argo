@@ -2088,3 +2088,290 @@ func TestShellIntegrationKeepsToolDirs(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteClientPrunesStaleEventsAfterGapSnapshot(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pruneEventsLocked_unit", func(t *testing.T) {
+		t.Parallel()
+
+		// Empty slice is a no-op.
+		empty := &client{}
+		empty.pruneEventsLocked(100)
+		if len(empty.events) != 0 {
+			t.Fatalf("empty prune produced %+v", empty.events)
+		}
+
+		exitCode := 0
+		endOff := int64(100)
+		pinned := false
+		c := &client{
+			events: []queuedEvent{
+				{off: 10, ev: Event{Type: "resize", Cols: 90, Rows: 26}},
+				{off: 20, ev: Event{Type: "block", Block: &Block{Seq: 1}}},
+				{off: 30, ev: Event{Type: "title", Title: "title-1"}},
+				{off: 40, ev: Event{Type: "viewer-request", Viewer: &ViewerReady{Connection: "old-1"}}},
+				{off: 50, ev: Event{Type: "agent-attached", Run: "r1"}},
+				{off: 60, ev: Event{Type: "title", Title: "title-2"}},
+				{off: 70, ev: Event{Type: "resize", Cols: 100, Rows: 30}},
+				{off: 80, ev: Event{Type: "block", Block: &Block{Seq: 2}}},
+				{off: 85, ev: Event{Type: "viewer-started", At: time.Unix(1000, 0).UTC()}},
+				{off: 90, ev: Event{Type: "title", Title: "title-3"}},
+				{off: 95, ev: Event{Type: "agent-released", Run: "r1", Pinned: &pinned}},
+				{off: 100, ev: Event{Type: "resize", Cols: 110, Rows: 35}},
+				{off: 100, ev: Event{Type: "block", Block: &Block{Seq: 3}}},
+				{off: 100, ev: Event{Type: "viewer-request", Viewer: &ViewerReady{Connection: "old-2"}}},
+				{off: 100, ev: Event{Type: "exit", Code: &exitCode}},
+				{off: 100, ev: Event{Type: "output-end", End: &endOff}},
+				{off: 100, ev: Event{Type: "output-error", Reason: "read-failed"}},
+				{off: 101, ev: Event{Type: "resize", Cols: 120, Rows: 40}},
+				{off: 102, ev: Event{Type: "block", Block: &Block{Seq: 4}}},
+				{off: 103, ev: Event{Type: "viewer-request", Viewer: &ViewerReady{Connection: "future"}}},
+				{off: 104, ev: Event{Type: "title", Title: "title-after"}},
+			},
+		}
+		origCap := len(c.events)
+		backing := c.events[:origCap]
+
+		c.pruneEventsLocked(100)
+
+		type wantEntry struct {
+			off   int64
+			kind  string
+			title string
+		}
+		want := []wantEntry{
+			{50, "agent-attached", ""},
+			{85, "viewer-started", ""},
+			{90, "title", "title-3"},
+			{95, "agent-released", ""},
+			{100, "exit", ""},
+			{100, "output-end", ""},
+			{100, "output-error", ""},
+			{101, "resize", ""},
+			{102, "block", ""},
+			{103, "viewer-request", ""},
+			{104, "title", "title-after"},
+		}
+		if len(c.events) != len(want) {
+			t.Fatalf("pruned len = %d, want %d: %+v", len(c.events), len(want), c.events)
+		}
+		for i, w := range want {
+			got := c.events[i]
+			if got.off != w.off || got.ev.Type != w.kind || got.ev.Title != w.title {
+				t.Fatalf("events[%d] = {off:%d type:%q title:%q}, want %+v", i, got.off, got.ev.Type, got.ev.Title, w)
+			}
+		}
+		for i := len(c.events); i < origCap; i++ {
+			if backing[i].off != 0 || backing[i].ev.Type != "" || backing[i].ev.Block != nil || backing[i].ev.Viewer != nil {
+				t.Fatalf("vacated tail slot %d was not cleared: %+v", i, backing[i])
+			}
+		}
+	})
+
+	t.Run("blocked_client_gap_drops_stale_events_and_keeps_latest_title_and_lifecycle", func(t *testing.T) {
+		t.Parallel()
+
+		ringSize := 2 * checkpointEvery
+		term := newTestTerminal(nil, Info{ID: "id", Alive: true, Cols: 80, Rows: 24}, ringSize)
+		term.viewer = &viewerLaunch{run: "run-1", launch: "launch-1", waiting: true}
+		cl := attachOutputEndClient(t, term, true, nil)
+
+		feedLocked := func(chunk []byte) {
+			now := time.Now()
+			term.replay.Write(chunk)
+			term.vt.Feed(chunk)
+			start := term.replay.Start()
+			term.vt.Prune(start)
+			term.applyMarksAtLocked(term.vt.marks, now)
+			term.blocks.prune(start)
+			if term.vt.hasTitle {
+				term.queueAtLocked(term.vt.titleEnd, Event{Type: "title", Title: term.vt.title})
+			}
+		}
+
+		// Hold the client blocked at pos=0 so all following output and events
+		// accumulate until the replay ring wraps past pos=0.
+		term.mu.Lock()
+		cl.c.blocked = true
+		cl.c.unacked = flowHigh
+
+		// Pre-gap output, resize, command block (will be evicted), titles,
+		// stale viewer-request, and a pre-gap lifecycle event.
+		feedLocked([]byte("pre-gap-output\r\n"))
+		term.meta.Cols, term.meta.Rows = 90, 26
+		term.vt.Resize(90, 26)
+		term.queueLocked(Event{Type: "resize", Cols: 90, Rows: 26})
+		feedLocked([]byte("\x1b]133;A\x07\x1b]133;C\x07old-cmd\r\n\x1b]133;D;0\x07"))
+		term.queueLocked(Event{Type: "title", Title: "pre-title-1"})
+		term.queueLocked(Event{Type: "title", Title: "pre-title-2"})
+		cl.c.queueLocked(term.replay.End(), Event{
+			Type:   "viewer-request",
+			Viewer: &ViewerReady{Run: "run-1", Launch: "launch-1", Connection: "stale-token"},
+		})
+		term.queueLocked(Event{Type: "agent-attached", ID: "id", Run: "run-1"})
+
+		// Wrap the replay ring so client pos=0 falls strictly behind replay.Start()
+		// and block 1 is evicted while a fresh safe checkpoint exists inside replay.
+		pad := bytes.Repeat([]byte("x"), checkpointEvery/2)
+		for i := 0; i < 6; i++ {
+			feedLocked(pad)
+		}
+		if term.replay.Start() == 0 {
+			term.mu.Unlock()
+			t.Fatal("fixture did not wrap the replay ring")
+		}
+
+		// In-replay events (off > replay.Start() and <= snapEnd):
+		// resize + block are already covered by snapshot Sizes & Blocks,
+		// multiple titles collapse to the single latest, and lifecycle events stay intact.
+		feedLocked([]byte("in-replay-begin\r\n"))
+		term.meta.Cols, term.meta.Rows = 110, 34
+		term.vt.Resize(110, 34)
+		term.queueLocked(Event{Type: "resize", Cols: 110, Rows: 34})
+		feedLocked([]byte("\x1b]133;A\x07\x1b]133;C\x07fresh-cmd\r\n\x1b]133;D;0\x07"))
+		term.queueLocked(Event{Type: "title", Title: "in-replay-title-1"})
+		term.queueLocked(Event{Type: "title", Title: "latest-title"})
+		term.queueLocked(Event{Type: "viewer-started", At: time.Unix(2000, 0).UTC()})
+		term.outputDone = true
+		term.recordExitLocked(0)
+		wantEnd := term.replay.End()
+		term.mu.Unlock()
+
+		// Unblock the client so writeClient takes the gap + snapshot path.
+		if err := cl.stream.Ack(flowHigh); err != nil {
+			t.Fatal(err)
+		}
+
+		gap := cl.event(t, "gap")
+		if gap.Dropped <= 0 {
+			t.Fatalf("gap.Dropped = %d, want > 0", gap.Dropped)
+		}
+		snap := cl.event(t, "snapshot")
+		if snap.End == nil || *snap.End != wantEnd {
+			t.Fatalf("snapshot End = %v, want %d", snap.End, wantEnd)
+		}
+		if snap.Cols != 90 || snap.Rows != 26 {
+			t.Fatalf("snapshot base size = %dx%d, want 90x26", snap.Cols, snap.Rows)
+		}
+		foundInReplayResize := false
+		for _, sz := range snap.Sizes {
+			if sz.Cols == 110 && sz.Rows == 34 {
+				foundInReplayResize = true
+			}
+		}
+		if !foundInReplayResize {
+			t.Fatalf("snapshot Sizes = %+v, missing in-replay 110x34 resize", snap.Sizes)
+		}
+		if len(snap.Blocks) == 0 {
+			t.Fatalf("snapshot Blocks empty, want in-replay block")
+		}
+		for _, b := range snap.Blocks {
+			if b.Seq == 1 {
+				t.Fatalf("evicted pre-gap block 1 leaked into snapshot Blocks: %+v", snap.Blocks)
+			}
+		}
+
+		// Drain all frames through output-end and inspect every post-snapshot event.
+		var postEvents []Event
+		var replayBytes []byte
+		for {
+			data, ev := cl.next(t)
+			if len(data) > 0 {
+				replayBytes = append(replayBytes, data...)
+				continue
+			}
+			postEvents = append(postEvents, *ev)
+			if ev.Type == "output-end" {
+				break
+			}
+		}
+
+		if !bytes.Contains(replayBytes, []byte("in-replay-begin")) || !bytes.Contains(replayBytes, []byte("fresh-cmd")) {
+			t.Fatalf("replay bytes missing expected in-replay output: %q", clip(replayBytes))
+		}
+
+		var titles []string
+		var hasAttached, hasViewerStarted, hasExit, hasOutputEnd bool
+		for _, ev := range postEvents {
+			switch ev.Type {
+			case "resize", "block", "viewer-request":
+				t.Fatalf("stale/superseded %q event leaked after gap snapshot: %+v (all=%+v)", ev.Type, ev, postEvents)
+			case "title":
+				titles = append(titles, ev.Title)
+			case "agent-attached":
+				hasAttached = true
+			case "viewer-started":
+				hasViewerStarted = true
+			case "exit":
+				if ev.Code == nil || *ev.Code != 0 {
+					t.Fatalf("unexpected exit event: %+v", ev)
+				}
+				hasExit = true
+			case "output-end":
+				if ev.End == nil || *ev.End != wantEnd {
+					t.Fatalf("unexpected output-end event: %+v", ev)
+				}
+				hasOutputEnd = true
+			}
+		}
+		if len(titles) != 1 || titles[0] != "latest-title" {
+			t.Fatalf("titles after gap snapshot = %q, want [latest-title]", titles)
+		}
+		if !hasAttached || !hasViewerStarted || !hasExit || !hasOutputEnd {
+			t.Fatalf("missing lifecycle events after gap snapshot: attached=%v viewerStarted=%v exit=%v outputEnd=%v (all=%+v)",
+				hasAttached, hasViewerStarted, hasExit, hasOutputEnd, postEvents)
+		}
+	})
+
+	t.Run("live_viewer_gap_drops_stale_viewer_request_and_keeps_fresh_snapshot_token", func(t *testing.T) {
+		t.Parallel()
+
+		ringSize := 2 * checkpointEvery
+		term := newTestTerminal(nil, Info{ID: "id", Alive: true, Cols: 80, Rows: 24}, ringSize)
+		term.viewer = &viewerLaunch{run: "run-live", launch: "launch-live", waiting: true}
+		cl := attachOutputEndClient(t, term, true, nil)
+
+		term.mu.Lock()
+		cl.c.blocked = true
+		cl.c.unacked = flowHigh
+		// Write output past c.pos (0) before queueing viewer-request so the
+		// event stays held behind the blocked client's cursor until gap/resync.
+		term.replay.Write([]byte("pre-live\r\n"))
+		term.vt.Feed([]byte("pre-live\r\n"))
+		cl.c.queueLocked(term.replay.End(), Event{
+			Type:   "viewer-request",
+			Viewer: &ViewerReady{Run: "run-live", Launch: "launch-live", Connection: "stale-live-token"},
+		})
+		pad := bytes.Repeat([]byte("y"), checkpointEvery/2)
+		for i := 0; i < 6; i++ {
+			term.replay.Write(pad)
+			term.vt.Feed(pad)
+			term.vt.Prune(term.replay.Start())
+		}
+		term.queueLocked(Event{Type: "title", Title: "after-wrap-marker"})
+		term.mu.Unlock()
+
+		if err := cl.stream.Ack(flowHigh); err != nil {
+			t.Fatal(err)
+		}
+
+		_ = cl.event(t, "gap")
+		snap := cl.event(t, "snapshot")
+		if snap.Viewer == nil || snap.Viewer.Connection == "" || snap.Viewer.Connection == "stale-live-token" {
+			t.Fatalf("gap snapshot Viewer = %+v, want fresh connection token", snap.Viewer)
+		}
+		for {
+			data, ev := cl.next(t)
+			if len(data) > 0 {
+				continue
+			}
+			if ev.Type == "viewer-request" {
+				t.Fatalf("stale viewer-request leaked after gap snapshot: %+v", ev)
+			}
+			if ev.Type == "title" && ev.Title == "after-wrap-marker" {
+				break
+			}
+		}
+	})
+}

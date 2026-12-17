@@ -19,6 +19,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"loom/internal/herdrcore"
+	"loom/internal/procid"
 )
 
 // Finding 1a: DECSTBM ('r') and DECSLRM ('s') scroll margins exceeding the
@@ -1030,6 +1031,314 @@ func TestScreenClampsCSIDoSRepeatEraseAndTabParams(t *testing.T) {
 		scTab0 := RenderScreen([]byte("\x1b[0IX"), 40, 4)
 		if scTab0.CursorX != 1 {
 			t.Fatalf("CHT 0 curX=%d, want 1", scTab0.CursorX)
+		}
+	})
+}
+
+type raceShutdownBackend struct {
+	inner        *hcBackend
+	started      chan ptySession
+	releaseStart chan struct{}
+	closeCalled  atomic.Bool
+	preCloseErr  error
+}
+
+func (b *raceShutdownBackend) BindServer(s *Server) { b.inner.BindServer(s) }
+func (b *raceShutdownBackend) Start(spec sessionStartSpec) (ptySession, error) {
+	sess, err := b.inner.Start(spec)
+	if err != nil {
+		return nil, err
+	}
+	b.started <- sess
+	<-b.releaseStart
+	return sess, nil
+}
+func (b *raceShutdownBackend) ClaimOrReadopt(s *Server, sock string, paths RestorePaths) (int, error) {
+	return b.inner.ClaimOrReadopt(s, sock, paths)
+}
+func (b *raceShutdownBackend) SyncExternal(s *Server, id string) { b.inner.SyncExternal(s, id) }
+func (b *raceShutdownBackend) SyncWorkspaceName(s *Server, ws, name string, folders []string) {
+	b.inner.SyncWorkspaceName(s, ws, name, folders)
+}
+func (b *raceShutdownBackend) checkCleanBeforeBackendClose() {
+	owned := true
+	cl, err := herdrcore.NewClient(herdrcore.ClientOptions{
+		Socket:    b.inner.sockPath,
+		Owned:     &owned,
+		AutoStart: false,
+	})
+	if err != nil {
+		b.preCloseErr = fmt.Errorf("probe client before backend close: %w", err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	list, err := cl.TerminalList(ctx, herdrcore.ListParams{All: true})
+	if err != nil {
+		b.preCloseErr = fmt.Errorf("TerminalList before backend close: %w", err)
+		return
+	}
+	if len(list.Terminals) != 0 {
+		b.preCloseErr = fmt.Errorf("orphaned herdr-core terminals remained before backend close: %+v", list.Terminals)
+	}
+}
+func (b *raceShutdownBackend) Close() {
+	b.closeCalled.Store(true)
+	b.checkCleanBeforeBackendClose()
+	b.inner.Close()
+}
+func (b *raceShutdownBackend) CloseDetach() {
+	b.closeCalled.Store(true)
+	b.checkCleanBeforeBackendClose()
+	b.inner.CloseDetach()
+}
+
+type closedCheckSession struct {
+	mockCreateSession
+	hangupSawClosedExited atomic.Bool
+	hangupReturned        atomic.Bool
+	gateAfterHangup       atomic.Bool
+}
+
+func (m *closedCheckSession) ReleaseStartGate() {
+	if m.gateCalled.Add(1) == 1 {
+		m.gateAfterHangup.Store(m.hangupReturned.Load())
+	}
+}
+
+func (m *closedCheckSession) Hangup(_ int, exited <-chan struct{}, _ <-chan struct{}) <-chan struct{} {
+	select {
+	case <-exited:
+		m.hangupSawClosedExited.Store(true)
+	default:
+	}
+	ch := make(chan struct{})
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		m.hangupReturned.Store(true)
+		close(ch)
+	}()
+	return ch
+}
+
+// Regression: Server.create() racing Server.Close() or Server.CloseDetach()
+// must wait for s.wg before closing the backend (keeping hcBackend.fc open for
+// removeFromHC), detect gated shell exit promptly via local exited polling
+// instead of stalling killGrace (3s), keep ReleaseStartGate() after Hangup so
+// the wrapped command never execs, and leave zero orphaned herdr-core terminals.
+func TestServerCreateRacingShutdownDoesNotStallOrLeakHC(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		detach bool
+	}{
+		{name: "Close", detach: false},
+		{name: "CloseDetach", detach: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := shortTemp(t)
+			sock := filepath.Join(dir, SocketName)
+			hcSock := filepath.Join(dir, "race-hc.sock")
+			t.Cleanup(func() { stopTestHCSocket(hcSock) })
+
+			marker := filepath.Join(dir, "exec-ran")
+			fakeAgent := filepath.Join(dir, "fake-agent.sh")
+			if err := os.WriteFile(fakeAgent, []byte("#!/bin/sh\ntouch '"+marker+"'\nsleep 30\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+
+			srv := NewServer()
+			if err := srv.Listen(sock); err != nil {
+				t.Fatal(err)
+			}
+
+			hcb := newHCBackend(instanceIDForSocket(sock))
+			hcb.sockPath = hcSock
+			hcb.owned = true
+			hcb.resolved = true
+			hcb.BindServer(srv)
+
+			wrapped := &raceShutdownBackend{
+				inner:        hcb,
+				started:      make(chan ptySession, 1),
+				releaseStart: make(chan struct{}),
+			}
+			srv.mu.Lock()
+			srv.backend = wrapped
+			srv.mu.Unlock()
+
+			serveDone := make(chan error, 1)
+			go func() { serveDone <- srv.Serve() }()
+			t.Cleanup(func() {
+				select {
+				case <-wrapped.releaseStart:
+				default:
+					close(wrapped.releaseStart)
+				}
+				srv.Close()
+				<-serveDone
+			})
+
+			cl := &Client{Socket: sock}
+			createErrCh := make(chan error, 1)
+			go func() {
+				_, err := cl.Create(CreateSpec{
+					CWD:         dir,
+					AwaitViewer: true,
+					Command:     []string{fakeAgent, "_agent", "run-race", "--await-viewer", "--", "codex"},
+					Agent:       json.RawMessage(`{"run":"run-race","launch":"launch-race","engine":"codex"}`),
+				})
+				createErrCh <- err
+			}()
+
+			var sess ptySession
+			select {
+			case sess = <-wrapped.started:
+			case err := <-createErrCh:
+				t.Fatalf("Create failed before reaching Start barrier: %v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("Create did not reach backend.Start")
+			}
+
+			pid := sess.PID()
+			startTok := procid.Start(pid)
+			if pid <= 0 || startTok == "" {
+				t.Fatalf("expected live gated shell PID, got pid=%d start=%q", pid, startTok)
+			}
+
+			closeDone := make(chan struct{})
+			go func() {
+				defer close(closeDone)
+				if tc.detach {
+					srv.CloseDetach()
+				} else {
+					srv.Close()
+				}
+			}()
+
+			// Wait until shutdown has set s.closed and reached s.wg.Wait().
+			for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+				srv.mu.Lock()
+				closed := srv.closed
+				srv.mu.Unlock()
+				if closed {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("shutdown did not set s.closed")
+				}
+			}
+			time.Sleep(40 * time.Millisecond)
+			if wrapped.closeCalled.Load() {
+				t.Fatal("backend Close/CloseDetach ran before s.wg.Wait() finished in-flight create handler")
+			}
+
+			releaseAt := time.Now()
+			close(wrapped.releaseStart)
+
+			select {
+			case <-closeDone:
+			case <-time.After(killGrace + 5*time.Second):
+				t.Fatal("shutdown did not complete after releasing in-flight create")
+			}
+			elapsed := time.Since(releaseAt)
+			if elapsed >= 2*time.Second {
+				t.Fatalf("shutdown stalled for %v (killGrace=%v); expected prompt exit via local exited poll", elapsed, killGrace)
+			}
+			if !wrapped.closeCalled.Load() {
+				t.Fatal("backend Close/CloseDetach was not called")
+			}
+			if wrapped.preCloseErr != nil {
+				t.Fatal(wrapped.preCloseErr)
+			}
+
+			select {
+			case err := <-createErrCh:
+				if err == nil {
+					t.Fatal("Create unexpectedly succeeded during shutdown")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("Create client call did not finish")
+			}
+
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatal("gated child executed wrapped command because ReleaseStartGate ran before Hangup killed it")
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("stat marker: %v", err)
+			}
+
+			if got := procid.Start(pid); got == startTok {
+				t.Fatalf("gated shell pid=%d is still alive after shutdown", pid)
+			}
+
+			// Verify herdr-core has zero leftover terminals after shutdown completes.
+			owned := true
+			probe, err := herdrcore.NewClient(herdrcore.ClientOptions{
+				Socket:    hcSock,
+				Owned:     &owned,
+				AutoStart: false,
+			})
+			if err != nil {
+				t.Fatalf("probe client: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			list, err := probe.TerminalList(ctx, herdrcore.ListParams{All: true})
+			if err != nil {
+				if tc.detach || !errors.Is(err, herdrcore.ErrNoSocket) {
+					t.Fatalf("TerminalList after %s: %v", tc.name, err)
+				}
+			} else if len(list.Terminals) != 0 {
+				t.Fatalf("leaked herdr-core terminals after %s: %+v", tc.name, list.Terminals)
+			}
+		})
+	}
+
+	t.Run("zero_pid_closes_exited_immediately_and_releases_gate_after_hangup", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		srv := NewServer()
+
+		inStart := make(chan struct{}, 1)
+		releaseStart := make(chan struct{})
+		sess := &closedCheckSession{mockCreateSession: *newMockCreateSession(0, nil)}
+
+		srv.mu.Lock()
+		srv.backend = &mockCreateBackend{
+			startFn: func(sessionStartSpec) (ptySession, error) {
+				inStart <- struct{}{}
+				<-releaseStart
+				return sess, nil
+			},
+		}
+		srv.mu.Unlock()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := srv.create(CreateSpec{
+				CWD:         dir,
+				AwaitViewer: true,
+				Command:     []string{"/bin/argo", "_agent", "run-zero", "--await-viewer", "--", "codex"},
+				Agent:       json.RawMessage(`{"run":"run-zero","launch":"launch-zero","engine":"codex"}`),
+			})
+			errCh <- err
+		}()
+
+		<-inStart
+		srv.Close()
+		close(releaseStart)
+
+		if err := <-errCh; err == nil || !strings.Contains(err.Error(), "shutting down") {
+			t.Fatalf("create on closed server = %v, want shutting down", err)
+		}
+		if !sess.hangupSawClosedExited.Load() {
+			t.Fatal("expected exited channel passed to Hangup to be closed immediately for pid<=0")
+		}
+		if !sess.gateAfterHangup.Load() {
+			t.Fatal("ReleaseStartGate ran before Hangup completed")
 		}
 	})
 }
