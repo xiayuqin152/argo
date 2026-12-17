@@ -14,10 +14,10 @@ import (
 // index.def / index.symbols (FT161-01): `loomd index def|symbols` give an
 // Agent the code index the VS Code bridge already answers from, read-only.
 // They only see the roots of the caller's workspace (CallerWorkspace: run,
-// terminal or --workspace; an unbound caller such as a task worker falls
-// back to the one workspace whose roots contain its cwd). A root whose first
-// index is not built yet is reported as 「索引还在建（N%）」; nothing falls
-// back to grep.
+// task run, terminal or --workspace; only an unbound caller such as a
+// standalone shell or a task without a lead run falls back to the one
+// workspace whose roots contain its cwd). A root whose first index is not
+// built yet is reported as 「索引还在建（N%）」; nothing falls back to grep.
 
 type indexParams struct {
 	Name  string   `json:"name,omitempty"`  // index.def
@@ -110,10 +110,10 @@ func (s *Server) indexQuery(ctx context.Context, req control.Request, def bool) 
 
 // indexRoots are the roots of the caller's workspace.
 func (s *Server) indexRoots(ctx context.Context, req control.Request, p indexParams) ([]string, error) {
-	caller := control.Caller{Run: req.Run, Terminal: req.Terminal}
+	caller := control.Caller{Run: req.Run, Terminal: req.Terminal, TaskRun: req.TaskRun}
 	var ws string
 	var err error
-	if caller.Run == "" && caller.Terminal == "" && p.WS == "" {
+	if caller.Run == "" && caller.Terminal == "" && caller.TaskRun == "" && p.WS == "" {
 		ws, err = s.workspaceOfDir(p.Cwd)
 	} else if ws, err = s.CallerWorkspace(ctx, caller, p.WS); err != nil {
 		err = indexUsage("%v", err)

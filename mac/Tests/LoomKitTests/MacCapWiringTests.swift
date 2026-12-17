@@ -28,7 +28,8 @@ final class MacCapWiringTests: XCTestCase {
     func testNarrowedGrantsRevoke() throws {
         let update = try LoomSource.slice(try LoomSource.read("MacCap/MacCapCenter.swift"), from: "func update(", to: "func setEnabled(")
         XCTAssertTrue(update.contains("MacCapPolicyEngine.narrowed(cap, from: before, to: next)"))
-        for call in ["narrowed(.tools)", "before.allowAllTools && !next.allowAllTools", "bridges[host]?.abortTools()", "if narrowed(.channels) {", "if narrowed(.phone) { bridges[host]?.revokePhoneChannels() }",
+        for call in ["narrowed(.tools)", "before.allowAllTools && !next.allowAllTools", "bridges[host]?.abortTools()", "if narrowed(.channels) {", "if narrowed(.phone) {",
+                     "bridges[host]?.revokePhoneChannels()", "MacCapChannelService.revokeSavedPhone(host: host)",
                      "if narrowed(.control) { bridges[host]?.abortControl() }"] {
             XCTAssertTrue(update.contains(call), call)
         }
@@ -140,17 +141,32 @@ final class MacCapWiringTests: XCTestCase {
 
     func testPhoneChannelRevocationAbortsInFlightOpensAndPairRecords() throws {
         let channels = try LoomSource.read("MacCap/MacCapChannels.swift")
+        XCTAssertTrue(channels.contains("private var active: [String: MacCapChannelSpec] = [:]"))
+        let runBody = try LoomSource.slice(channels, from: "func run(", to: "private func open(")
+        XCTAssertTrue(runBody.contains("active[name] = nil"), runBody)
         let openBody = try LoomSource.slice(channels, from: "private func open(", to: "func synchronize(")
         XCTAssertTrue(openBody.contains("current.grant(.channels) != .off"), openBody)
         XCTAssertTrue(openBody.contains("(!spec.needsPhone || current.grant(.phone) != .off)"), openBody)
         let serviceOpen = try XCTUnwrap(openBody.range(of: "let resolved = try await service.open(spec)"))
         let closeOnFail = try XCTUnwrap(openBody.range(of: "try? service.close(spec.name)"))
+        let markActive = try XCTUnwrap(openBody.range(of: "active[resolved.name] = resolved"))
         XCTAssertLessThan(serviceOpen.lowerBound, closeOnFail.lowerBound, "must re-check and close after service.open")
+        XCTAssertLessThan(closeOnFail.lowerBound, markActive.lowerBound, "must only mark active after post-open check succeeds")
+
+        let syncBody = try LoomSource.slice(channels, from: "func synchronize(", to: "private func restore(")
+        XCTAssertTrue(syncBody.contains("active[spec.name] = nil"), syncBody)
+        let restoreBody = try LoomSource.slice(channels, from: "private func restore(", to: "func suspend(")
+        XCTAssertTrue(restoreBody.contains("if active[spec.name] == spec { continue }"), restoreBody)
+        let suspendBody = try LoomSource.slice(channels, from: "func suspend(", to: "func revoke()")
+        XCTAssertTrue(suspendBody.contains("active.removeAll()"), suspendBody)
 
         let revokePhone = try LoomSource.slice(channels, from: "func revokePhone()", to: "\n}\n")
         XCTAssertTrue(revokePhone.contains("let pendingPhone = pending.compactMap"), revokePhone)
         XCTAssertTrue(revokePhone.contains("Set(pendingPhone).union(savedPhone)"), revokePhone)
+        XCTAssertTrue(revokePhone.contains("active[name] = nil"), revokePhone)
         XCTAssertTrue(revokePhone.contains("try service.close(name)"), revokePhone)
+        XCTAssertTrue(revokePhone.contains("let pendingRestore = try service.saved().filter { active[$0.name] != $0 }"), revokePhone)
+        XCTAssertTrue(revokePhone.contains("if !pendingRestore.isEmpty { restore(pendingRestore) }"), revokePhone)
 
         let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
         let revokeBridgePhone = try LoomSource.slice(bridge, from: "func revokePhoneChannels()", to: "private func abortSimulators()")

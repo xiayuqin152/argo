@@ -265,7 +265,11 @@ func (s *Server) Listen(path string) error {
 
 func (s *Server) serveListener(ln net.Listener) {
 	s.ln = ln
-	go s.accept()
+	s.conns.Add(1)
+	go func() {
+		defer s.conns.Done()
+		s.accept()
+	}()
 }
 
 func (s *Server) accept() {
@@ -273,6 +277,10 @@ func (s *Server) accept() {
 	for {
 		c, err := acceptloop.Next(s.ln, "control")
 		if err != nil {
+			return
+		}
+		if s.ctx.Err() != nil {
+			c.Close()
 			return
 		}
 		conn, ok := c.(*net.UnixConn)
@@ -285,6 +293,10 @@ func (s *Server) accept() {
 			continue
 		}
 		p := peercred.PeerProcess(conn)
+		if s.ctx.Err() != nil {
+			conn.Close()
+			return
+		}
 		s.conns.Add(1)
 		go func() {
 			defer s.conns.Done()

@@ -238,12 +238,7 @@ func (s *Service) setTargetsLocked(publicURL *string, reqs []TargetRequest) (Tar
 		existing[t.ID] = t
 	}
 	next := config{Version: configVersion, PublicURL: s.cfg.PublicURL, Targets: make([]Target, 0, len(reqs)), foreign: s.cfg.foreign, extra: s.cfg.extra}
-	foreign := map[string]bool{}
-	for _, b := range s.cfg.foreign {
-		var t struct{ ID string }
-		json.Unmarshal(b, &t)
-		foreign[t.ID] = true
-	}
+	foreign := s.cfg.foreignIDs()
 	if publicURL != nil {
 		base := strings.TrimSpace(*publicURL)
 		if err := validPublicURL(base); err != nil {
@@ -407,12 +402,13 @@ func (s *Service) setTargetsLocked(publicURL *string, reqs []TargetRequest) (Tar
 // later target, and a host must never replay an old message to a new
 // destination that merely occupies the same id. The caller holds s.mu.
 func (s *Service) droppedTargetsLocked(keep map[string]bool) error {
+	foreign := s.cfg.foreignIDs()
 	drop := false
 	var err error
 	s.outboxMu.Lock()
 	kept := s.outbox.Records[:0]
 	for _, r := range s.outbox.Records {
-		if keep[r.Target] {
+		if keep[r.Target] || foreign[r.Target] {
 			kept = append(kept, r)
 		} else {
 			drop = true
@@ -420,7 +416,7 @@ func (s *Service) droppedTargetsLocked(keep map[string]bool) error {
 	}
 	s.outbox.Records = kept
 	for id := range s.outbox.Targets {
-		if !keep[id] {
+		if !keep[id] && !foreign[id] {
 			delete(s.outbox.Targets, id)
 			drop = true
 		}

@@ -17,7 +17,7 @@ import { app, hostIdentity, focusRef, stillFocused } from './state.js';
 import { refreshProfiles as loadProfiles } from './profiles-cache.js';
 import { LINK_WAIT_MS, newAttemptID } from './link.js';
 import { register } from './commands.js';
-import { modal, toast, confirmDialog, pickFolder, keyboardFocusIn, registerDialog } from './ui.js';
+import { modal, toast, toastError, confirmDialog, pickFolder, keyboardFocusIn, registerDialog } from './ui.js';
 import { showError, errorView } from './error-detail.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { captureFocusTarget, restoreFocus } from './focus.js';

@@ -14,7 +14,7 @@ import { contextMenu, toast, toastError, modal, confirmDialog } from './ui.js';
 import { register, shortcutOf } from './commands.js';
 import { api, apiFor } from './api.js';
 import { hostView, multiHost } from './hosts.js';
-import { loopbackOpenPlan } from './host-egress-model.js';
+import { isLoopbackUrl, loopbackOpenPlan } from './host-egress-model.js';
 import { openSystem, refuseLoopback } from './link-actions.js';
 import { offerSystemBrowserUrl } from './ports.js';
 import { createImeGuard, bindImeGuard, isImeOwned } from './ime.js';
@@ -2873,23 +2873,28 @@ function openInLoom(url, { ctx, key, claim, reuse } = {}) {
 // The Argo browser opens it only when that browser really egresses through the
 // remote host; otherwise the shell's tunnel (system browser) is the only path,
 // and a plain Web page cannot reach it at all. Never this Mac's port.
-const linkPlan = (url, want) => loopbackOpenPlan({ url, want, view: hostView(activeHostID()), hostID: activeHostID(), pageHostID: pageHostID(), inShell: inNativeShell() });
-function openArgo(url, { ctx, key, claim, reuse } = {}) {
-  const plan = linkPlan(url, 'argo');
-  if (plan === 'refuse') { refuseLoopback(url); return; }
-  if (plan === 'offer-system') { offerSystemBrowserUrl(url); return; }
+const linkPlan = (url, want, hostID = activeHostID()) => loopbackOpenPlan({ url, want, view: hostView(hostID), hostID, pageHostID: pageHostID(), inShell: inNativeShell() });
+function openArgo(url, { ctx, key, hostID, claim, reuse } = {}) {
+  const targetHost = hostID || activeHostID();
+  const plan = linkPlan(url, 'argo', targetHost);
+  if (plan === 'refuse') { refuseLoopback(url, targetHost); return; }
+  if (plan === 'offer-system') { offerSystemBrowserUrl(url, targetHost); return; }
+  if (isLoopbackUrl(url) && targetHost !== activeHostID()) {
+    if (plan === 'argo') { offerSystemBrowserUrl(url, targetHost); return; }
+    if (plan === 'open') { openSystem(url, targetHost); return; }
+  }
   openInLoom(url, { ctx, key, claim, reuse });
 }
-bus.on('open-url', ({ url, ev, force, ctx, key, claim, reuse }) => {
+bus.on('open-url', ({ url, ev, force, ctx, key, hostID, claim, reuse }) => {
   if (!isHttpUrl(url)) return;
   // Link actions always use the raw destination string; never re-normalize or
   // decode it. `force:'argo'` comes from the link menu's Argo row, a modifier
   // click, and a program's link the user opened (link-actions.js), all in the
   // context the user is in or chose.
-  if (force === 'argo') { openArgo(url, { ctx, key, claim, reuse }); return; }
+  if (force === 'argo') { openArgo(url, { ctx, key, hostID, claim, reuse }); return; }
   const act = M.linkAction({ meta: !!ev?.metaKey, ctrl: !!ev?.ctrlKey, shift: !!ev?.shiftKey }, { mac: isMac, swap: !!app.settings.browserLinkSwap });
-  if (act === 'external') { openSystem(url); }
-  else if (act === 'loom') openArgo(url, { ctx, key });
+  if (act === 'external') { openSystem(url, hostID); }
+  else if (act === 'loom') openArgo(url, { ctx, key, hostID });
 });
 
 register('newBrowser', { title: '新建浏览器窗格', run: () => newBrowserPane(), icon: 'link', category: '浏览器', enabled: () => !!app.ui.ctx });

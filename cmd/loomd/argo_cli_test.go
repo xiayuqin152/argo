@@ -10,6 +10,7 @@ import (
 	"io"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/argocli"
 	"loom/internal/control"
 	"loom/internal/server"
 	"loom/internal/uibus"
@@ -1292,4 +1293,238 @@ func TestArgoCLIUsageSummary(t *testing.T) {
 	if err != nil || !strings.Contains(guide, "/api/usage/summary") {
 		t.Fatalf("usage reference: %v %s", err, guide)
 	}
+}
+
+func TestArgoCLIAgentForkRouting(t *testing.T) {
+	setup := func(t *testing.T) (chan map[string]any, chan argocli.Request) {
+		t.Helper()
+		cliHome(t)
+		for _, key := range []string{"LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+			t.Setenv(key, "")
+		}
+		t.Setenv("LOOM_RUN_ID", "run-self")
+		srv := control.NewServer()
+		t.Cleanup(func() { srv.Close() })
+		forkCalls := make(chan map[string]any, 4)
+		cliCalls := make(chan argocli.Request, 4)
+		srv.Handle("agent.fork", func(_ context.Context, req control.Request) (any, error) {
+			var params map[string]any
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				return nil, err
+			}
+			forkCalls <- params
+			return map[string]any{
+				"run":      "run-forked",
+				"terminal": "term-forked",
+				"profile":  "codex",
+				"mode":     "fork",
+				"cwd":      "/tmp",
+			}, nil
+		})
+		srv.Handle("cli.request", func(_ context.Context, req control.Request) (any, error) {
+			var p argocli.Request
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return nil, err
+			}
+			cliCalls <- p
+			return argocli.Response{Status: 200, Body: json.RawMessage(`{"ok":true}`)}, nil
+		})
+		socket, err := control.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Listen(socket); err != nil {
+			t.Fatal(err)
+		}
+		return forkCalls, cliCalls
+	}
+
+	t.Run("interleaved flags and target ID route to cli.request", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			args     []string
+			wantBody map[string]any
+		}{
+			{
+				name:     "cli before id",
+				args:     []string{"agent", "fork", "--cli", "codex", "run-other"},
+				wantBody: map[string]any{"cli": "codex"},
+			},
+			{
+				name:     "prompt before id",
+				args:     []string{"agent", "fork", "--prompt", "check", "run-other"},
+				wantBody: map[string]any{"prompt": "check"},
+			},
+			{
+				name:     "mode before id",
+				args:     []string{"agent", "fork", "--mode", "handoff", "run-other"},
+				wantBody: map[string]any{"mode": "handoff"},
+			},
+			{
+				name:     "double dash before id",
+				args:     []string{"agent", "fork", "--", "run-other"},
+				wantBody: nil,
+			},
+			{
+				name:     "readonly bool flag before id",
+				args:     []string{"agent", "fork", "--readonly", "run-other"},
+				wantBody: map[string]any{"readonly": true},
+			},
+			{
+				name:     "id before cli",
+				args:     []string{"agent", "fork", "run-other", "--cli", "codex"},
+				wantBody: map[string]any{"cli": "codex"},
+			},
+			{
+				name:     "cli then double dash then id",
+				args:     []string{"agent", "fork", "--cli", "codex", "--", "run-other"},
+				wantBody: map[string]any{"cli": "codex"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				forkCalls, cliCalls := setup(t)
+				var out strings.Builder
+				if err := argoCLI(tc.args, strings.NewReader(""), &out, io.Discard); err != nil {
+					t.Fatalf("argoCLI(%v): %v", tc.args, err)
+				}
+				if len(forkCalls) != 0 {
+					t.Fatalf("unexpected agent.fork call for %v: %+v", tc.args, <-forkCalls)
+				}
+				if len(cliCalls) != 1 {
+					t.Fatalf("cli.request count = %d, want 1", len(cliCalls))
+				}
+				got := <-cliCalls
+				if got.Method != "POST" || got.Path != "/api/agents/run-other/fork" {
+					t.Fatalf("cli.request = %s %s, want POST /api/agents/run-other/fork", got.Method, got.Path)
+				}
+				if tc.wantBody == nil {
+					if len(got.Body) != 0 {
+						t.Fatalf("cli.request body = %s, want empty", got.Body)
+					}
+					return
+				}
+				var body map[string]any
+				if err := json.Unmarshal(got.Body, &body); err != nil {
+					t.Fatalf("unmarshal body %q: %v", got.Body, err)
+				}
+				if !reflect.DeepEqual(body, tc.wantBody) {
+					t.Fatalf("cli.request body = %#v, want %#v", body, tc.wantBody)
+				}
+			})
+		}
+	})
+
+	t.Run("self fork routes to agent.fork", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			args       []string
+			wantParams map[string]any
+			wantJSON   bool
+		}{
+			{
+				name: "bare",
+				args: []string{"agent", "fork"},
+				wantParams: map[string]any{
+					"prompt":    "",
+					"cli":       "",
+					"readonly":  false,
+					"placement": "",
+				},
+			},
+			{
+				name: "all self-fork flags",
+				args: []string{"agent", "fork", "--cli", "codex", "--prompt", "hi", "--readonly", "--placement", "down", "--json"},
+				wantParams: map[string]any{
+					"prompt":    "hi",
+					"cli":       "codex",
+					"readonly":  true,
+					"placement": "down",
+				},
+				wantJSON: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				forkCalls, cliCalls := setup(t)
+				var out strings.Builder
+				if err := argoCLI(tc.args, strings.NewReader(""), &out, io.Discard); err != nil {
+					t.Fatalf("argoCLI(%v): %v", tc.args, err)
+				}
+				if len(cliCalls) != 0 {
+					t.Fatalf("unexpected cli.request call for %v: %+v", tc.args, <-cliCalls)
+				}
+				if len(forkCalls) != 1 {
+					t.Fatalf("agent.fork count = %d, want 1", len(forkCalls))
+				}
+				got := <-forkCalls
+				if !reflect.DeepEqual(got, tc.wantParams) {
+					t.Fatalf("agent.fork params = %#v, want %#v", got, tc.wantParams)
+				}
+				if tc.wantJSON {
+					var res map[string]any
+					if err := json.Unmarshal([]byte(out.String()), &res); err != nil || res["run"] != "run-forked" {
+						t.Fatalf("json output = %q (%v), want run-forked", out.String(), err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("help routes to argoResource", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"agent", "fork", "--help"},
+			{"agent", "fork", "-h"},
+			{"agent", "fork", "--cli", "codex", "--help"},
+		} {
+			forkCalls, cliCalls := setup(t)
+			var out strings.Builder
+			err := argoCLI(args, strings.NewReader(""), &out, io.Discard)
+			if !errors.Is(err, flag.ErrHelp) {
+				t.Fatalf("argoCLI(%v) err = %v, want flag.ErrHelp", args, err)
+			}
+			if !strings.Contains(out.String(), "argo-cli agent fork <id>") {
+				t.Fatalf("argoCLI(%v) help = %q, want argo-cli agent fork <id>", args, out.String())
+			}
+			if len(forkCalls) != 0 || len(cliCalls) != 0 {
+				t.Fatalf("argoCLI(%v) unexpectedly dispatched fork=%d cli=%d", args, len(forkCalls), len(cliCalls))
+			}
+		}
+	})
+
+	t.Run("resource-only flags without id return missing-id usage error", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"agent", "fork", "--mode", "handoff"},
+			{"agent", "fork", "--hand-off"},
+			{"agent", "fork", "--handoff", `{"summary":"ctx"}`},
+			{"agent", "fork", "--data", `{"mode":"handoff"}`},
+			{"agent", "fork", "--cli", "codex", "--mode", "handoff"},
+		} {
+			forkCalls, cliCalls := setup(t)
+			var out strings.Builder
+			err := argoCLI(args, strings.NewReader(""), &out, io.Discard)
+			if err == nil {
+				t.Fatalf("argoCLI(%v) succeeded, want missing-id usage error", args)
+			}
+			if code := control.ExitCode(err); code != 2 {
+				t.Fatalf("argoCLI(%v) exit code = %d, want 2 (err=%v)", args, code, err)
+			}
+			if !strings.Contains(err.Error(), "需要 1 个 ID") {
+				t.Fatalf("argoCLI(%v) err = %q, want missing-ID message", args, err.Error())
+			}
+			if len(forkCalls) != 0 || len(cliCalls) != 0 {
+				t.Fatalf("argoCLI(%v) unexpectedly dispatched fork=%d cli=%d", args, len(forkCalls), len(cliCalls))
+			}
+		}
+	})
+
+	t.Run("unknown flag without id returns usage error", func(t *testing.T) {
+		forkCalls, cliCalls := setup(t)
+		var out strings.Builder
+		err := argoCLI([]string{"agent", "fork", "--unknown-flag"}, strings.NewReader(""), &out, io.Discard)
+		if err == nil || control.ExitCode(err) != 2 {
+			t.Fatalf("unknown flag err = %v (exit %d), want exit 2", err, control.ExitCode(err))
+		}
+		if len(forkCalls) != 0 || len(cliCalls) != 0 {
+			t.Fatalf("unknown flag unexpectedly dispatched fork=%d cli=%d", len(forkCalls), len(cliCalls))
+		}
+	})
 }

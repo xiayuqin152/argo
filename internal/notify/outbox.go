@@ -168,10 +168,11 @@ var (
 // that merely occupies the same id. Pending records whose expiry passed
 // become expired and are never sent.
 func (s *Service) loadOutbox() error {
-	st, warn := readOutbox(s.opts.OutboxFile)
+	st, warn, readOnly, loaded, quarantined := readOutbox(s.opts.OutboxFile)
 	if warn != nil {
 		statefile.Report(*warn)
 	}
+	changed := quarantined
 	hostID := eventIdentity("notify-outbox-installation", s.opts.InstallationKey)
 	if st.HostID != hostID {
 		// The access token is installation state, outside statefile backups.
@@ -179,19 +180,27 @@ func (s *Service) loadOutbox() error {
 		// the imported bytes in the backup; start this installation empty.
 		st = newOutboxFile()
 		st.HostID = hostID
+		if loaded {
+			changed = true
+		}
 	}
 	now := s.now()
-	known := map[string]bool{}
+	known := s.cfg.foreignIDs()
+	if known == nil {
+		known = map[string]bool{}
+	}
 	for _, t := range s.cfg.Targets {
 		known[t.ID] = true
 	}
 	kept := st.Records[:0]
 	for _, r := range st.Records {
 		if !known[r.Target] {
+			changed = true
 			continue
 		}
 		if r.Status == outboxPending && !r.Expires.After(now) {
 			expireRecord(r)
+			changed = true
 		}
 		kept = append(kept, r)
 	}
@@ -199,33 +208,47 @@ func (s *Service) loadOutbox() error {
 	for id, saved := range st.Targets {
 		if !known[id] {
 			delete(st.Targets, id)
+			changed = true
 			continue
 		}
 		for _, t := range s.cfg.Targets {
 			if t.ID == id && (!t.Enabled || saved.FailKey != deliveryKey(t)) {
-				saved.Fails, saved.FailKey = 0, ""
-				st.Targets[id] = saved
+				if saved.Fails != 0 || saved.FailKey != "" {
+					saved.Fails, saved.FailKey = 0, ""
+					st.Targets[id] = saved
+					changed = true
+				}
 			}
 		}
 	}
+	beforeTrim := len(st.Records)
 	trimOutbox(&st, s.opts.OutboxPerTarget, s.opts.OutboxTotal)
+	if len(st.Records) != beforeTrim {
+		changed = true
+	}
 	s.outboxMu.Lock()
 	defer s.outboxMu.Unlock()
 	s.outbox = st
-	return s.persistOutboxLocked()
+	s.outboxReadOnly = readOnly
+	if readOnly || !changed {
+		return nil
+	}
+	// Startup persistence failure already reported a warning; do not abort boot.
+	_ = s.persistOutboxLocked()
+	return nil
 }
 
 // readOutbox loads the document and quarantines what cannot be used. It
 // never returns an error: an unreadable history is a warning, not a reason
 // to stop notifications.
-func readOutbox(path string) (outboxFile, *statefile.Warning) {
-	st := newOutboxFile()
+func readOutbox(path string) (st outboxFile, warn *statefile.Warning, readOnly bool, loaded bool, quarantined bool) {
+	st = newOutboxFile()
 	doc, err := outboxKind.Load(path)
 	if err != nil {
-		return st, &statefile.Warning{Component: outboxKind.Name, Reason: "unreadable", Message: err.Error()}
+		return st, &statefile.Warning{Component: outboxKind.Name, Reason: "unreadable", Message: err.Error()}, false, false, false
 	}
 	if doc.Data == nil {
-		return st, doc.Warning
+		return st, doc.Warning, doc.ReadOnly, false, false
 	}
 	var head struct {
 		Version int                     `json:"version"`
@@ -234,15 +257,15 @@ func readOutbox(path string) (outboxFile, *statefile.Warning) {
 		Records []json.RawMessage       `json:"records"`
 		Targets map[string]outboxTarget `json:"targets"`
 	}
-	if err := json.Unmarshal(doc.Data, &head); err != nil || head.Version != outboxVersion {
+	if err := json.Unmarshal(doc.Data, &head); err != nil || (!doc.ReadOnly && head.Version != outboxVersion) {
 		if err == nil {
 			err = fmt.Errorf("投递记录版本是 %d，应为 %d", head.Version, outboxVersion)
 		}
 		w, qerr := outboxKind.Reject(path, doc, err)
 		if qerr != nil {
-			return st, &statefile.Warning{Component: outboxKind.Name, Reason: "unreadable", Message: qerr.Error()}
+			return st, &statefile.Warning{Component: outboxKind.Name, Reason: "unreadable", Message: qerr.Error()}, doc.ReadOnly, false, false
 		}
-		return st, w
+		return st, w, doc.ReadOnly, false, false
 	}
 	st.HostID, st.Seq = head.HostID, head.Seq
 	if head.Targets != nil {
@@ -266,13 +289,14 @@ func readOutbox(path string) (outboxFile, *statefile.Warning) {
 		seen[r.ID] = true
 		st.Records = append(st.Records, &r)
 	}
-	var warn *statefile.Warning
-	if len(bad) > 0 && !doc.ReadOnly {
+	warn = doc.Warning
+	quarantined = len(bad) > 0 && !doc.ReadOnly
+	if quarantined {
 		if w, err := outboxKind.QuarantineItems(path, bad, "投递记录无法读取"); err == nil {
 			warn = w
 		}
 	}
-	return st, warn
+	return st, warn, doc.ReadOnly, true, quarantined
 }
 
 func validOutboxRecord(r OutboxRecord) bool {
@@ -394,7 +418,16 @@ func (s *Service) persistOutboxLocked() error {
 	if err != nil && statefile.Report(statefile.Warning{Component: outboxKind.Name, Reason: "persist-failed", Message: err.Error()}) {
 		log.Printf("notify: 保存通知投递记录失败：%v", err)
 	}
-	s.outboxDirty = err != nil
+	var ro *statefile.ReadOnlyError
+	if errors.As(err, &ro) {
+		s.outboxReadOnly = true
+		s.outboxDirty = false
+	} else {
+		s.outboxDirty = err != nil
+		if err == nil {
+			s.outboxReadOnly = false
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("保存通知投递记录失败：%w", err)
 	}
@@ -423,7 +456,7 @@ func (s *Service) reloadOutbox() {
 }
 
 func (s *Service) reloadOutboxLocked() {
-	st, _ := readOutbox(s.opts.OutboxFile)
+	st, _, readOnly, _, _ := readOutbox(s.opts.OutboxFile)
 	if st.HostID != s.outbox.HostID {
 		st = newOutboxFile()
 		st.HostID = s.outbox.HostID
@@ -432,7 +465,8 @@ func (s *Service) reloadOutboxLocked() {
 		st.Seq = s.outbox.Seq
 	}
 	s.outbox = st
-	s.outboxDirty = true
+	s.outboxReadOnly = readOnly
+	s.outboxDirty = !readOnly
 }
 
 // lockOutboxText runs the purge's rewrite inside outboxMu and reloads the
@@ -707,8 +741,14 @@ func (s *Service) nextDelivery(id string) (rec string, wait time.Duration, activ
 	now := s.now()
 	s.outboxMu.Lock()
 	defer s.outboxMu.Unlock()
+	if s.outboxReadOnly {
+		return "", 0, t.Enabled
+	}
 	if s.outboxDirty {
 		if err := s.persistOutboxLocked(); err != nil {
+			if s.outboxReadOnly {
+				return "", 0, t.Enabled
+			}
 			return "", s.opts.OutboxPoll, t.Enabled
 		}
 	}
@@ -729,6 +769,9 @@ func (s *Service) nextDelivery(id string) (rec string, wait time.Duration, activ
 	}
 	if expired {
 		if err := s.persistOutboxLocked(); err != nil {
+			if s.outboxReadOnly {
+				return "", 0, t.Enabled
+			}
 			return "", s.opts.OutboxPoll, t.Enabled
 		}
 	}

@@ -754,8 +754,19 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 		}
 		h.mu.Lock()
 		t := h.findLocked(tab)
-		if t == nil || h.callerGroupLocked(c) == nil {
+		if t == nil || t.WS != c.WS {
 			h.mu.Unlock()
+			return nil, faultFor("tab_not_found", "浏览器 tab 已关闭；请重试 open")
+		}
+		if g := h.groupLocked(t.Group); g == nil || g.WS != c.WS {
+			h.mu.Unlock()
+			return nil, faultFor("tab_not_found", "浏览器 tab 已关闭；请重试 open")
+		}
+		if !h.canOperateLocked(c, t) {
+			h.mu.Unlock()
+			if explicitTab {
+				return nil, foreignPageFault()
+			}
 			return nil, faultFor("tab_not_found", "浏览器 tab 已关闭；请重试 open")
 		}
 		h.selectTabLocked(c, t)
@@ -835,10 +846,15 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 		h.rollbackOpen(hs, commandID, id, "closed")
 		return nil, faultFor("tab_not_found", "浏览器 tab 已关闭；请重试 open")
 	}
-	if h.groupLocked(group.ID) == nil {
-		h.state.Groups = append(h.state.Groups, group)
-	}
 	t := pending
+	if h.groupLocked(group.ID) == nil {
+		if existing := h.callerGroupLocked(c); existing != nil {
+			group = *existing
+			t.Group = group.ID
+		} else {
+			h.state.Groups = append(h.state.Groups, group)
+		}
+	}
 	t.Order = len(h.state.Tabs)
 	t.URL = st.URL
 	t.Title = truncateText(st.Title, 4096)

@@ -228,6 +228,9 @@ type Service struct {
 	// A failed write leaves bounded in-memory decisions/results to flush on
 	// the next worker poll. No further attempt starts until that write succeeds.
 	outboxDirty bool
+	// outboxReadOnly is set when notify-outbox.json belongs to another version
+	// and must not be overwritten; target workers park instead of polling.
+	outboxReadOnly bool
 
 	externalMu   sync.Mutex
 	externalSeen map[string]externalSeen

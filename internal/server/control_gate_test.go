@@ -833,3 +833,272 @@ func TestControlGateReviewWorkspaceIsolation(t *testing.T) {
 	}
 	_ = ws1
 }
+
+// ControlGate must populate req.TaskRun for background tasks and recover
+// req.Run/req.Terminal for interactive Agents on index.def and index.symbols so
+// indexRoots confines every bound caller to its workspace, while standalone
+// tasks (empty TaskRun) and unbound user shells outside Argo still work via
+// cwd or --workspace.
+func TestControlGateIndexWorkspaceIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+
+	repo1 := filepath.Join(e.home, "repo1")
+	repo2 := filepath.Join(e.home, "repo2")
+	write(t, filepath.Join(repo1, "ws1.go"), "package repo1\n\nfunc OnlyInWS1() {}\n")
+	write(t, filepath.Join(repo1, "shared.go"), "package repo1\n\nfunc SharedSym() {}\n")
+	write(t, filepath.Join(repo2, "ws2.go"), "package repo2\n\nfunc OnlyInWS2() {}\n")
+	write(t, filepath.Join(repo2, "shared.go"), "package repo2\n\nfunc SharedSym() {}\n")
+
+	ws1 := e.workspace(repo1)
+	ws2 := e.workspace(repo2)
+	inWS1Only := filepath.Join(repo1, "ws1.go") + ":3"
+	inWS2Only := filepath.Join(repo2, "ws2.go") + ":3"
+	inWS2Shared := filepath.Join(repo2, "shared.go") + ":3"
+
+	// Create lead-ws2 bound to ws2.
+	leadProc := exec.Command("/bin/sleep", "60")
+	if err := leadProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = leadProc.Process.Kill(); _ = leadProc.Wait() })
+	if err := store.Create(model.Manifest{
+		Version: 1, ID: "lead-ws2", Created: time.Now().UTC(), CWD: repo2, WorkspaceID: ws2,
+		LaunchID: "l-idx-ws2", Profile: model.Profile{Name: "CC", Engine: "claude", Command: "claude"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write("lead-ws2", "runtime.json", model.Runtime{
+		LaunchID: "l-idx-ws2", PID: leadProc.Process.Pid, ProcessStart: providers.ProcessStart(leadProc.Process.Pid), Started: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeTask := func(id, autonomy string, pid int, callerRun string) {
+		t.Helper()
+		raw, _ := json.Marshal(providers.TaskMeta{
+			ID: id, ProtocolVersion: providers.TaskProtocolVersion, Engine: "claude",
+			Autonomy: autonomy, Status: providers.TaskRunning, Run: callerRun,
+			PID: pid, ProcessStart: providers.ProcessStart(pid), Created: time.Now(),
+		})
+		write(t, filepath.Join(tasksDir, id, "meta.json"), string(raw))
+	}
+
+	taskProc := exec.Command("/bin/sleep", "60")
+	if err := taskProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = taskProc.Process.Kill(); _ = taskProc.Wait() })
+
+	indexMethods := []string{"index.def", "index.symbols"}
+
+	// 1. Unit check on ControlGate: background tasks (readonly, workspace-shell,
+	//    full) get req.TaskRun = CallerRun, req.Run = "", req.Agent = true.
+	for _, autonomy := range []string{providers.AutonomyReadonly, providers.AutonomyShell, providers.AutonomyFull} {
+		for _, method := range indexMethods {
+			tid := "idx-task-" + autonomy + "-" + strings.ReplaceAll(method, ".", "-")
+			makeTask(tid, autonomy, taskProc.Process.Pid, "lead-ws2")
+			req := control.Request{Method: method}
+			if err := e.s.ControlGate(taskProc.Process.Pid, &req); err != nil {
+				t.Fatalf("ControlGate(%s, %s) failed: %v", autonomy, method, err)
+			}
+			if req.TaskRun != "lead-ws2" || req.Run != "" || req.Terminal != "" || !req.Agent {
+				t.Fatalf("ControlGate(%s, %s) = %+v, want TaskRun=lead-ws2 Run='' Terminal='' Agent=true", autonomy, method, req)
+			}
+			_ = os.RemoveAll(filepath.Join(tasksDir, tid))
+		}
+	}
+
+	// 2. Unit check: interactive Agent with unset LOOM_RUN_ID/LOOM_TERMINAL_ID
+	//    (with or without a forged LOOM_TASK_ID) recovers req.Run on index.*.
+	for _, method := range indexMethods {
+		for _, forgedTask := range []string{"", "forged-unverified-task"} {
+			req := control.Request{Method: method, Task: forgedTask}
+			if err := e.s.ControlGate(leadProc.Process.Pid, &req); err != nil {
+				t.Fatalf("ControlGate(interactive unset env, task=%q, %s) failed: %v", forgedTask, method, err)
+			}
+			if req.Run != "lead-ws2" {
+				t.Fatalf("ControlGate(interactive unset env, task=%q, %s) did not recover Run: %+v", forgedTask, method, req)
+			}
+		}
+	}
+
+	// Managed Agent terminal also recovers Run/Terminal/Agent from peer ancestry.
+	agentTerm, err := e.s.PTY.Create(ptyd.CreateSpec{
+		WS: ws2, CWD: repo2, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24,
+		Agent: json.RawMessage(`{"run":"lead-ws2","launch":"l-idx-ws2","profile":"Claude Code","engine":"claude"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range indexMethods {
+		req := control.Request{Method: method}
+		if err := e.s.ControlGate(agentTerm.PID, &req); err != nil {
+			t.Fatalf("ControlGate(agentTerm, %s) failed: %v", method, err)
+		}
+		if req.Run != "lead-ws2" || req.Terminal != agentTerm.ID || !req.Agent {
+			t.Fatalf("ControlGate(agentTerm, %s) = %+v, want Run=lead-ws2 Terminal=%s Agent=true", method, req, agentTerm.ID)
+		}
+	}
+
+	// 3. Unit check: plain user terminal recovers Terminal without Agent/Run,
+	//    and non-Argo shell remains completely unbound.
+	plainTerm, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws1, CWD: repo1, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range indexMethods {
+		plainReq := control.Request{Method: method}
+		if err := e.s.ControlGate(plainTerm.PID, &plainReq); err != nil {
+			t.Fatalf("ControlGate(plainTerm, %s) failed: %v", method, err)
+		}
+		if plainReq.Run != "" || plainReq.TaskRun != "" || plainReq.Agent || plainReq.Terminal != plainTerm.ID {
+			t.Fatalf("plain terminal caller got unexpected identity for %s: %+v", method, plainReq)
+		}
+	}
+	stranger := exec.Command("/bin/sleep", "60")
+	if err := stranger.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stranger.Process.Kill(); _ = stranger.Wait() })
+	for _, method := range indexMethods {
+		shellReq := control.Request{Method: method}
+		if err := e.s.ControlGate(stranger.Process.Pid, &shellReq); err != nil {
+			t.Fatalf("ControlGate(stranger, %s) failed: %v", method, err)
+		}
+		if shellReq.Run != "" || shellReq.TaskRun != "" || shellReq.Terminal != "" || shellReq.Agent {
+			t.Fatalf("non-Argo shell should remain unbound for %s: %+v", method, shellReq)
+		}
+	}
+
+	// 4. End-to-end check wiring RegisterIndexControl + ControlGate on a real control.Server.
+	ctrl := control.NewServer()
+	ctrl.SetGate(e.s.ControlGate)
+	e.s.RegisterIndexControl(ctrl)
+	ctrlSock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(ctrlSock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	callIndex := func(method string, params map[string]any) (indexReply, error) {
+		t.Helper()
+		var out indexReply
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		err := control.Call(ctx, method, params, &out)
+		return out, err
+	}
+
+	queryParams := func(method, sym string, extra map[string]any) map[string]any {
+		p := map[string]any{}
+		if method == "index.def" {
+			p["name"] = sym
+		} else {
+			p["query"] = sym
+		}
+		for k, v := range extra {
+			p[k] = v
+		}
+		return p
+	}
+
+	assertMatches := func(label, method string, got indexReply, err error, want ...string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s (%s): unexpected error: %v", label, method, err)
+		}
+		if got.Building != nil {
+			t.Fatalf("%s (%s): index still building: %+v", label, method, got.Building)
+		}
+		if strings.Join(matchPaths(got.Matches), " ") != strings.Join(want, " ") {
+			t.Fatalf("%s (%s): matches = %q, want %q", label, method, matchPaths(got.Matches), want)
+		}
+	}
+
+	assertConfinedToWS2 := func(label string) {
+		t.Helper()
+		for _, method := range indexMethods {
+			// Explicit foreign workspace must fail with CodeUsage.
+			if _, err := callIndex(method, queryParams(method, "OnlyInWS1", map[string]any{"ws": ws1})); control.ExitCode(err) != control.CodeUsage {
+				t.Fatalf("%s (%s, ws=ws1): got err=%v (code %d), want CodeUsage", label, method, err, control.ExitCode(err))
+			}
+			// Foreign cwd with empty ws must be confined to ws2 (0 matches for ws1-only symbol).
+			got, err := callIndex(method, queryParams(method, "OnlyInWS1", map[string]any{"cwd": repo1}))
+			assertMatches(label+" cwd=repo1 ws1-only", method, got, err)
+
+			// Foreign cwd with empty ws must return only ws2 match for shared symbol.
+			got, err = callIndex(method, queryParams(method, "SharedSym", map[string]any{"cwd": repo1}))
+			assertMatches(label+" cwd=repo1 shared", method, got, err, inWS2Shared)
+
+			// Own workspace succeeds with explicit ws=ws2 and via cwd=repo2.
+			got, err = callIndex(method, queryParams(method, "OnlyInWS2", map[string]any{"ws": ws2}))
+			assertMatches(label+" ws=ws2", method, got, err, inWS2Only)
+
+			got, err = callIndex(method, queryParams(method, "OnlyInWS2", map[string]any{"cwd": repo2}))
+			assertMatches(label+" cwd=repo2", method, got, err, inWS2Only)
+		}
+	}
+
+	// 4a. Unbound user shell outside Argo works via cwd or --workspace on both ws1 and ws2.
+	for _, method := range indexMethods {
+		got, err := callIndex(method, queryParams(method, "OnlyInWS1", map[string]any{"cwd": repo1}))
+		assertMatches("unbound shell cwd=repo1", method, got, err, inWS1Only)
+
+		got, err = callIndex(method, queryParams(method, "OnlyInWS2", map[string]any{"cwd": repo2}))
+		assertMatches("unbound shell cwd=repo2", method, got, err, inWS2Only)
+
+		got, err = callIndex(method, queryParams(method, "OnlyInWS1", map[string]any{"cwd": repo2, "ws": ws1}))
+		assertMatches("unbound shell ws=ws1", method, got, err, inWS1Only)
+
+		got, err = callIndex(method, queryParams(method, "OnlyInWS2", map[string]any{"cwd": repo1, "ws": ws2}))
+		assertMatches("unbound shell ws=ws2", method, got, err, inWS2Only)
+	}
+
+	// 4b. Background tasks (readonly, workspace-shell, full) owned by lead-ws2
+	//     are confined to ws2 on both index.def and index.symbols.
+	for _, autonomy := range []string{providers.AutonomyReadonly, providers.AutonomyShell, providers.AutonomyFull} {
+		tid := "e2e-idx-task-" + autonomy
+		makeTask(tid, autonomy, os.Getpid(), "lead-ws2")
+		t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, tid)) })
+		assertConfinedToWS2("bg-task-" + autonomy)
+		_ = os.RemoveAll(filepath.Join(tasksDir, tid))
+	}
+
+	// 4c. Standalone background task (TaskMeta.Run == "") keeps the cwd fallback.
+	makeTask("e2e-idx-standalone", providers.AutonomyReadonly, os.Getpid(), "")
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-standalone")) })
+	for _, method := range indexMethods {
+		got, err := callIndex(method, queryParams(method, "OnlyInWS1", map[string]any{"cwd": repo1}))
+		assertMatches("standalone task cwd=repo1", method, got, err, inWS1Only)
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-standalone"))
+
+	// 4d. Interactive Agent (os.Getpid() owns lead-ws2) with LOOM_RUN_ID/LOOM_TERMINAL_ID
+	//     unset, both with empty LOOM_TASK_ID and with forged LOOM_TASK_ID.
+	if err := store.Write("lead-ws2", "runtime.json", model.Runtime{
+		LaunchID: "l-idx-ws2", PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid()), Started: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+	assertConfinedToWS2("interactive-unset-env")
+
+	t.Setenv("LOOM_TASK_ID", "forged-unverified-task")
+	assertConfinedToWS2("interactive-forged-task")
+}

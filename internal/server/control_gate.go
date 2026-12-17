@@ -189,12 +189,13 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	promote := req.Method == "terminal.promote" || req.Method == "terminal.promote.check"
 	promoteAttach := req.Method == "terminal.promote.attach"
 	reviewCall := strings.HasPrefix(req.Method, "review.")
+	indexCall := req.Method == "index.def" || req.Method == "index.symbols"
 	claimedTask := req.Task
 	ownedTask := false
 	var target struct{ Method, Path string }
 	reportRead := req.Method == "cli.request" && json.Unmarshal(req.Params, &target) == nil && isTaskReportComparison(target.Method, target.Path)
 	readOnlyCap := reportRead || req.Method == "ui.terminal.diagnostics"
-	needCaller := cli || terminalCreate || reviewCall || strings.HasPrefix(req.Method, "terminal.") || strings.HasPrefix(req.Method, "ui.")
+	needCaller := cli || terminalCreate || reviewCall || indexCall || strings.HasPrefix(req.Method, "terminal.") || strings.HasPrefix(req.Method, "ui.")
 	var peerTask providers.TaskPeerCap
 	if needCaller {
 		peerTask = providers.ResolveTaskPeer(peer, claimedTask, readOnlyCap)
@@ -206,7 +207,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			ownedTask = true
 		}
 	}
-	if cli || terminalCreate || promote || reviewCall {
+	if cli || terminalCreate || promote || reviewCall || indexCall {
 		scope, _ = s.cliScopeIdentity(peer)
 		if !scope.agent && !scope.user {
 			var err error
@@ -234,7 +235,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		// verified explicit claims. Report reads retain their explicit-run contract.
 		req.Run, req.Terminal = "", ""
 	}
-	if cli || terminalCreate || promote || reviewCall {
+	if cli || terminalCreate || promote || reviewCall || indexCall {
 		// A task uses its recorded team without synthesizing the enclosing
 		// interactive lead's run/terminal.
 		if req.Run == "" && !ownedTask {
@@ -246,7 +247,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		if scope.agent {
 			req.Agent = true
 		}
-		if req.Run == "" && !ownedTask && !scope.user && (req.Task == "" || reviewCall) {
+		if req.Run == "" && !ownedTask && !scope.user && (req.Task == "" || reviewCall || indexCall) {
 			// An Agent can unset LOOM_RUN_ID. Recover the live wrapper from the
 			// connecting process as a fallback when no scope is available.
 			peerRunChecked = true
@@ -338,7 +339,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	interactiveCap := false
 	if !isTaskMethodAllowed(req.Method) {
 		if interactiveRun == "" {
-			if !(cli || terminalCreate || promote || reviewCall) {
+			if !(cli || terminalCreate || promote || reviewCall || indexCall) {
 				scope, _ = s.cliScopeIdentity(peer)
 				if !scope.agent && !scope.user {
 					var scopeErr error

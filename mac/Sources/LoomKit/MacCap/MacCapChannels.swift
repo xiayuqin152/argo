@@ -236,7 +236,8 @@ public final class MacCapChannelService {
         // not as a from-mac target, and not as a to-mac listener, which would
         // take over the port's registration (BG107-01).
         let ownPort = spec.kind == .toMac ? (spec.listenPort == -1 ? nil : try ChannelTarget(host: "127.0.0.1", port: spec.listenPort)) : try spec.reverseTarget
-        if let ownPort, let refusal = ports.refusal(target: ownPort, channelHost: host) { throw refusal }
+        let selfChannel = (spec.kind == .toMac && specs[spec.name] == spec) ? spec.name : nil
+        if let ownPort, let refusal = ports.refusal(target: ownPort, channelHost: host, forToMacChannel: selfChannel) { throw refusal }
         guard pending[spec.name] == nil else { throw MacCapError(.unavailable, "通道 \(spec.name) 正在打开或恢复，请稍后重试") }
         if let old = specs[spec.name], old != spec { throw MacCapError(.denied, "通道 \(spec.name) 已存在，请先关闭") }
         let reserved = Set(specs.keys).union(pending.keys)
@@ -277,6 +278,18 @@ public final class MacCapChannelService {
 
     public static func revokeSaved(host: UUID, defaults: UserDefaults = .standard) {
         revokeSaved(hostKey: "loom.maccap.channels.\(host.uuidString)", defaults: defaults)
+    }
+
+    public static func revokeSavedPhone(host: UUID, defaults: UserDefaults = .standard) {
+        let hostKey = "loom.maccap.channels.\(host.uuidString)"
+        guard let data = defaults.data(forKey: hostKey),
+              let saved = try? JSONDecoder().decode([MacCapChannelSpec].self, from: data) else { return }
+        let kept = saved.filter { !$0.needsPhone }.sorted { $0.name < $1.name }
+        if kept.isEmpty {
+            defaults.removeObject(forKey: hostKey)
+        } else if let encoded = try? JSONEncoder().encode(kept) {
+            defaults.set(encoded, forKey: hostKey)
+        }
     }
 
     private static func revokeSaved(hostKey: String, defaults: UserDefaults) {

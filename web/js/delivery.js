@@ -179,15 +179,15 @@ function setQueued(run, n, history, error, hostID = activeHostID()) {
 }
 
 // ---------- badges ----------
-function badge(run, { tabbable = true } = {}) {
+function badge(run, { tabbable = true, hostID } = {}) {
   const n = queuedOf(run), history = historyOf(run), unknown = typeof unknownOf === 'function' ? unknownOf(run) : 0, error = historyErrorOf(run);
   const quiet = !n && !error && !unknown;
   return h('button.dq-badge', { type: 'button', dataset: { run, ...(quiet ? { quiet: '1' } : {}) }, tabIndex: tabbable ? 0 : -1, title: '查看排队消息和只读的原生交接记录',
     'aria-label': `${agentName(run)}：${M.queueLabel(n, history, error)}，打开消息状态`,
-    onclick: (e) => { e.stopPropagation(); openQueue(run); }, onmousedown: (e) => e.stopPropagation() }, icon('send'), M.queueLabel(n, history, error));
+    onclick: (e) => { e.stopPropagation(); if (hostID) openQueue(run, { hostID }); else openQueue(run); }, onmousedown: (e) => e.stopPropagation() }, icon('send'), M.queueLabel(n, history, error));
 }
-addAgentRowExtra((a) => (a?.run && (a.queued > 0 || a.nativeHistory > 0 || a.nativeSourcesError) ? { node: badge(a.run, { tabbable: false }), label: M.queueLabel(a.queued, a.nativeHistory, a.nativeSourcesError) } : null));
-drawerExtras.push((a) => (a.queued > 0 || a.nativeHistory > 0 || a.nativeSourcesError ? badge(a.run) : null));
+addAgentRowExtra((a) => (a?.run && (a.queued > 0 || a.nativeHistory > 0 || a.nativeSourcesError) ? { node: badge(a.run, { tabbable: false, hostID: a.hostID }), label: M.queueLabel(a.queued, a.nativeHistory, a.nativeSourcesError) } : null));
+drawerExtras.push((a) => (a.queued > 0 || a.nativeHistory > 0 || a.nativeSourcesError ? badge(a.run, { hostID: a.hostID }) : null));
 
 // Pane headers: the badge, and the composer toggle on Agent panes.
 function render() {
@@ -206,29 +206,30 @@ function render() {
     if (!n && !history && !error) b?.remove();
     else if (!b || b.dataset.run !== run || b.dataset.n !== `${n}:${history}:${unknown}:${error}`) {
       b?.remove();
-      b = badge(run);
+      b = badge(run, { hostID: p.hostID });
       b.dataset.n = `${n}:${history}:${unknown}:${error}`;
       if (n && !history && !unknown && !error) b.dataset.queueOnly = '1';
       head.insertBefore(b, head.querySelector('.acts'));
     }
     const acts = head.querySelector('.acts');
     let tg = acts?.querySelector('.dq-toggle');
+    const ownComposers = p.hostID && typeof composers.bound === 'function' ? composers.bound(p.hostID) : composers;
     if (!run) {
       tg?.remove();
-      if (composers.has(p.id)) closeComposer(p.id, { refocus: false });
+      if (ownComposers.has(p.id)) closeComposer(p.id, { refocus: false, hostID: p.hostID });
       const tag = discussTags.get(p);
       if (tag) tag.hidden = true;
       continue;
     }
     if (acts && !tg) {
       tg = h('button.icon-btn.dq-toggle', { type: 'button', title: `消息输入框 (${shortcutOf('agentComposer')})：Enter 发送，Shift+Enter 换行`, 'aria-label': '打开消息输入框',
-        onclick: () => toggleComposer(p.id) }, icon('edit'));
+        onclick: () => toggleComposer(p.id, undefined, { hostID: p.hostID }) }, icon('edit'));
       acts.prepend(tg);
       markDraft(p.id);
     }
-    const previous = composers.get(p.id);
-    if (previous && previous.run !== run) closeComposer(p.id, { refocus: false });
-    else if (previous && !document.contains(previous.el)) toggleComposer(p.id, true, { focus: false, compact: previous.compact });
+    const previous = ownComposers.get(p.id);
+    if (previous && previous.run !== run) closeComposer(p.id, { refocus: false, hostID: p.hostID });
+    else if (previous && !document.contains(previous.el)) toggleComposer(p.id, true, { focus: false, compact: previous.compact, hostID: p.hostID });
     else previous?.sync(); // its placeholder too (FT99-02 wake-up hint, FT75-01 steer)
   }
   for (const [id, c] of [...composers]) {
@@ -266,6 +267,10 @@ async function stopAuto(patch, name) {
 }
 let dialog = null; // {run, list, refresh}
 export async function openQueue(run, { source = null, hostID = activeHostID() } = {}) {
+  if (hostID && typeof activeHostID === 'function' && hostID !== activeHostID()) {
+    toast('请切到该 Agent 所属主机再查看排队消息', 'warn');
+    return;
+  }
   const ws = app.wsId;
   const hostApi = apiFor(hostID);
   if (dialog) { dialog.close?.(); }
@@ -975,12 +980,17 @@ export const composerAddons = [];
 // The keyboard is in an Agent composer: its keys (⌘⇧↩ 插话, ⌘↩ 排队, ...) are
 // the composer's, so a global shortcut on the same keys stands aside.
 export const composerHasFocus = () => document.activeElement?.matches?.('textarea.dq-input, textarea.chat-input') === true;
-export function toggleComposer(termId, open, { focus = true, compact = true } = {}) {
-  const p = paneOf(termId);
+export function toggleComposer(termId, open, { focus = true, compact = true, hostID } = {}) {
+  const p = hostID ? paneOf(termId, hostID) : paneOf(termId);
   if (!p?.agent) { toast('消息输入框只用于 Agent 终端', 'warn'); return false; }
-  const have = composers.get(termId);
-  if (have && document.contains(have.el) && open !== true) { closeComposer(termId); return true; }
+  const own = hostID && typeof composers.bound === 'function' ? composers.bound(hostID) : composers;
+  const have = own.get(termId);
+  if (have && document.contains(have.el) && open !== true) { closeComposer(termId, hostID ? { hostID } : undefined); return true; }
   if (have && document.contains(have.el)) { if (focus) have.ta.focus(); return true; }
+  if (hostID && typeof activeHostID === 'function' && hostID !== activeHostID()) {
+    toast('请切到该终端所属主机再打开消息输入框', 'warn');
+    return false;
+  }
   const hadFocus = !!have && document.activeElement === have.ta;
   have?.unmask?.();
   const c = composer(p, compact);
@@ -996,7 +1006,7 @@ export function toggleComposer(termId, open, { focus = true, compact = true } = 
   }
   // FT89-02: a kept or restored draft may be a pasted resume command.
   if (have || stored) c.resume.typed();
-  composers.set(termId, c);
+  own.set(termId, c);
   p.el.append(c.el);
   // FT83-01: the cut references come back as quotes when none are staged
   // (a reload lost them; within the page they never left memory).
@@ -1024,18 +1034,19 @@ export function draftInsert(termId, text) {
   composers.get(termId).insertText(text);
   return true;
 }
-function closeComposer(termId, { refocus = true } = {}) {
-  const c = composers.get(termId);
+function closeComposer(termId, { refocus = true, hostID } = {}) {
+  const own = hostID && typeof composers.bound === 'function' ? composers.bound(hostID) : composers;
+  const c = own.get(termId);
   if (!c) return;
   c.keepDraft.cancel();
   c.unmask?.();
   saveDraft(termId, c.ta.value, c.ta.selectionStart, c.draftOwner);
-  composers.delete(termId);
+  own.delete(termId);
   c.el.remove();
   renderCodeContexts();
-  const p = paneOf(termId);
+  const p = hostID ? paneOf(termId, hostID) : paneOf(termId);
   p?.refit?.();
-  if (refocus) p?.focus();
+  if (refocus && (p?.floating || !hostID || typeof activeHostID !== 'function' || activeHostID() === hostID)) p?.focus();
 }
 // TerminalPane.dispose keeps a temporary unload's composer for same-id rebind.
 // A permanent close preserves its draft before dropping the last owner.
@@ -1096,7 +1107,7 @@ function composer(p, compact) {
   const lastTime = h('time.dq-last-time');
   const lastText = h('span.dq-last-text');
   const lastRef = h('span.dq-last-ref', { hidden: true });
-  const lastQueue = h('button.dq-last-act.dq-queue-open', { type: 'button', hidden: true, title: '查看排队的消息', 'aria-label': `查看 ${target} 的排队消息`, onclick: () => { const targetRun = state.lastView?.queueRun ?? run; if (targetRun) openQueue(targetRun); } }, '查看队列');
+  const lastQueue = h('button.dq-last-act.dq-queue-open', { type: 'button', hidden: true, title: '查看排队的消息', 'aria-label': `查看 ${target} 的排队消息`, onclick: () => { const targetRun = state.lastView?.queueRun ?? run; if (targetRun) openQueue(targetRun, { hostID }); } }, '查看队列');
   const lastRetry = h('button.dq-last-act.dq-retry', { type: 'button', hidden: true, title: '重试发送这条消息', 'aria-label': '重试发送这条消息', onclick: () => retry() }, '重试');
   const lastWithdraw = h('button.dq-last-act.dq-withdraw', { type: 'button', hidden: true, title: '撤回这条排队消息，原文回到输入框', 'aria-label': '撤回这条排队消息', onclick: () => withdraw() }, '撤回');
   const lastCancel = h('button.dq-last-act.dq-cancel', { type: 'button', hidden: true, title: '不等连接恢复，取消这次发送（原文保留）', 'aria-label': '取消发送', onclick: () => state.attempt?.wait?.abort() }, '取消');
@@ -1123,7 +1134,7 @@ function composer(p, compact) {
   // Both stay hidden when there is nothing to interject into.
   const nowBtn = h('button.btn.sm.dq-now', { type: 'button', hidden: true, onclick: () => interject() }, '插话');
   const interruptBtn = h('button.btn.sm.dq-interrupt', { type: 'button', hidden: true, onclick: () => send('interrupt') }, '打断并发送');
-  const closeBtn = h('button.icon-btn.dq-close', { type: 'button', title: '收起输入框，草稿保留 (Esc)', 'aria-label': '收起消息输入框，草稿保留', onclick: () => closeComposer(id) }, icon('x'));
+  const closeBtn = h('button.icon-btn.dq-close', { type: 'button', title: '收起输入框，草稿保留 (Esc)', 'aria-label': '收起消息输入框，草稿保留', onclick: () => closeComposer(id, { hostID }) }, icon('x'));
   // FT172-01: 「只讨论」 asks the Agent to answer only, per Agent until off.
   const discussBox = h('input.sr-only', { type: 'checkbox', role: 'switch', id: `dq-discuss-${id}`, 'aria-label': '只讨论，先别动手', checked: discussOn(run),
     onchange: () => setDiscussOn(run, discussBox.checked) });
@@ -1283,7 +1294,7 @@ function composer(p, compact) {
   }
   // 「插话」: steer for Claude, now for other CLIs; offered only while it works.
   function interject() {
-    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
+    if (!agentActive()) { closeComposer(id, { refocus: false, hostID }); return; }
     const v = M.interjectActions(app.agents.get(run)?.state, p.agent?.engine || engine).now;
     if (v.disabled) { notice.textContent = v.title; notice.dataset.kind = 'warn'; return; }
     send(v.when);
@@ -1301,7 +1312,7 @@ function composer(p, compact) {
   }
   const setBusy = (busy) => { state.sending = busy; state.view?.busy(busy); };
   function laterMenu() {
-    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
+    if (!agentActive()) { closeComposer(id, { refocus: false, hostID }); return; }
     const now = Date.now();
     const pick = (at) => { if (at) send('queue', at); };
     const items = M.laterChoices(now, quotaResetAt(app.agents.get(run)?.usage, now)).map((c) => ({ label: c.label, sub: c.sub, title: c.title, disabled: !c.at, onClick: () => pick(c.at) }));
@@ -1355,7 +1366,7 @@ function composer(p, compact) {
     return true;
   }
   async function send(when, notBefore = null, submit = true) {
-    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
+    if (!agentActive()) { closeComposer(id, { refocus: false, hostID }); return; }
     if (!currentSendOwner() || waitForImages()) return;
     const text = ta.value;
     // FT76-03: Enter answers the question the Agent waits on (⌘Enter still
@@ -1401,7 +1412,7 @@ function composer(p, compact) {
     if (runs.length === 1 && runs[0] === run) {
       setBusy(true);
       const go = await resume.gate(text).finally(() => { setBusy(false); });
-      if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
+      if (!agentActive()) { closeComposer(id, { refocus: false, hostID }); return; }
       if (!go || !currentSendOwner()) return;
     }
     // A paste may have started while the resume confirmation was open.
@@ -1422,10 +1433,10 @@ function composer(p, compact) {
     try {
       const pinTexts = await preparePins(pins);
       prepared = await prepareCodeContext(id, entry);
-      if (!agentActive()) { finishCodeContext(prepared, false); closeComposer(id, { refocus: false }); return; }
+      if (!agentActive()) { finishCodeContext(prepared, false); closeComposer(id, { refocus: false, hostID }); return; }
       const body = withCodeContext(M.withImages(text, images), joinCodeContexts([...pinTexts, prepared?.text]));
       const picker = !!M.slashOf(await slashTable(p.agent?.engine || engine), text)?.picker;
-      if (!agentActive()) { finishCodeContext(prepared, false); closeComposer(id, { refocus: false }); return; }
+      if (!agentActive()) { finishCodeContext(prepared, false); closeComposer(id, { refocus: false, hostID }); return; }
       // FT136-01: another target reads the dropped files and the ⌘L
       // reference from its own directory (multisend-model mapPath), with the
       // code text when its CLI cannot open the file itself.
@@ -1484,7 +1495,7 @@ function composer(p, compact) {
       else if (a.notBefore) showLast({ kind: 'queued', state: `已定时 · ${M.laterText(a.notBefore)}`, queueRun });
       else if (r.pasted) showLast({ kind: 'pasted', state: r.note, queueRun });
       else if (r.steered) { a.steerId = r.item?.id || null; showLast({ kind: 'steered', state: '已插话，等它下一步看到', queueRun }); }
-      else if (r.delivered && a.picker) { focusTerminal(id); showLast({ kind: 'delivered', state: '已发送，在终端里选', queueRun }); } // FT118-01
+      else if (r.delivered && a.picker) { if (activeHostID() === hostID) focusTerminal(id); showLast({ kind: 'delivered', state: '已发送，在终端里选', queueRun }); } // FT118-01
       else if (r.delivered) showLast({ kind: 'delivered', state: '已送达', queueRun });
       else if (r.queued) showLast({ kind: 'queued', state: (r.note || `已排队${r.position ? `（第 ${r.position} 条）` : ''}`) + (a.picker ? '；送达后在终端里选' : ''), queueRun });
       else showLast({ kind: 'delivered', state: '已发送', queueRun });
@@ -1499,7 +1510,7 @@ function composer(p, compact) {
   // draft as it was; a failed send leaves the short note, whose retry does not
   // upload again. The draft is read-only while it uploads.
   async function sendAsFile() {
-    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
+    if (!agentActive()) { closeComposer(id, { refocus: false, hostID }); return; }
     if (state.sending) return;
     const text = ta.value, s = M.textSize(text);
     if (s.bytes <= M.TEXT_MAX) { showSize(); return; }
@@ -1517,7 +1528,7 @@ function composer(p, compact) {
       notice.dataset.kind = 'err';
       return;
     } finally { setBusy(false); asFile.disabled = false; ta.readOnly = false; }
-    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
+    if (!agentActive()) { closeComposer(id, { refocus: false, hostID }); return; }
     if (ta.value !== text) {
       // Changed while uploading (another add-on wrote the draft): keep it.
       notice.textContent = `已存为附件，但正文在上传时改了，没有发送：${path}`;
@@ -1673,7 +1684,9 @@ function composer(p, compact) {
       } else toastError('添加引用失败：', err);
     } finally { if (pendingImages) owner.pending--; }
   }, true);
-  function hideList() { items = []; optionEls = []; sel = -1; at = null; lb.hidden = true; ta.setAttribute('aria-expanded', 'false'); ta.removeAttribute('aria-activedescendant'); }
+  function hideList() { seq++; lookup?.cancel?.(); clearList(); }
+  function clearList() { items = []; optionEls = []; sel = -1; at = null; lb.hidden = true; ta.setAttribute('aria-expanded', 'false'); ta.removeAttribute('aria-activedescendant'); }
+  const composerAlive = () => activeHostID() === hostID && app.wsId === ws && agentActive() && el.isConnected && composers.bound(hostID).get(id)?.el === el;
   function updateSelection(prevSel, nextSel) {
     sel = nextSel;
     optionEls[prevSel]?.setAttribute('aria-selected', 'false');
@@ -1687,7 +1700,7 @@ function composer(p, compact) {
     }
   }
   function showList() {
-    if (!items.length) { hideList(); return; }
+    if (!items.length) { clearList(); return; }
     lb.setAttribute('aria-label', items[0].slash ? '命令补全' : '文件和会话补全');
     const first = items.findIndex((c) => c.session || c.fold);
     optionEls = [];
@@ -1728,11 +1741,10 @@ function composer(p, compact) {
   // chip, the @word leaves the draft.
   async function pickSession(sess) {
     const word = at;
-    const alive = () => activeHostID() === hostID && app.wsId === ws && agentActive() && el.isConnected && composers.bound(hostID).get(id)?.el === el;
     hideList();
     try {
       const ref = await hostApi.sessionRef(ws, sess.engine, sess.id, sess.source);
-      if (!alive()) return;
+      if (!composerAlive()) return;
       if (!addQuote(id, M.sessionQuote(ref))) return;
       if (ta.value.slice(word.start, word.start + 1 + word.q.length) === '@' + word.q) {
         const r = M.dropAtWord(ta.value, word.start, word.start + 1 + word.q.length);
@@ -1742,39 +1754,47 @@ function composer(p, compact) {
         keepDraft();
       }
     } catch (e) {
-      if (!alive()) return;
+      if (!composerAlive()) return;
       notice.textContent = '会话引用失败：' + e.message; notice.dataset.kind = 'err';
     }
   }
   const lookup = debounce(async () => {
-    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
+    if (!agentActive()) { closeComposer(id, { refocus: false, hostID }); return; }
+    if (!composerAlive()) { hideList(); return; }
     // FT118-01: "/" first completes the CLI's own commands.
     const sq = M.slashQuery(ta.value, ta.selectionStart);
     if (sq) {
       const mine = ++seq;
       const table = await slashTable(p.agent?.engine || engine);
-      if (mine !== seq || !agentActive()) return;
-      at = sq; cut = '';
-      items = M.slashMatches(table, sq.q).map((c) => ({ slash: c }));
+      if (mine !== seq || !composerAlive()) return;
+      const curSq = M.slashQuery(ta.value, ta.selectionStart);
+      if (!curSq) { clearList(); return; }
+      cut = '';
+      items = M.slashMatches(table, curSq.q).map((c) => ({ slash: c }));
+      at = items.length ? curSq : null;
       sel = items.length ? 0 : -1; showList();
       return;
     }
-    at = M.atQuery(ta.value, ta.selectionStart);
-    if (!at) { hideList(); return; }
+    const query = M.atQuery(ta.value, ta.selectionStart);
+    if (!query) { hideList(); return; }
     const mine = ++seq;
     const cwd = p.info.cwdNow || p.info.cwd;
     try {
-      const sessions = M.sessionQuery(at.q) ? hostApi.completeSessions(app.wsId, at.q, run).catch((e) => e) : [];
-      const list = await hostApi.complete(app.wsId, cwd, at.q);
+      const sessions = M.sessionQuery(query.q) ? hostApi.completeSessions(ws, query.q, run).catch((e) => e) : [];
+      const list = await hostApi.complete(ws, cwd, query.q);
       const got = await sessions;
-      if (mine !== seq || !agentActive()) return;
+      if (mine !== seq || !composerAlive()) return;
+      const curAt = M.atQuery(ta.value, ta.selectionStart);
+      if (!curAt || curAt.start !== query.start) { clearList(); return; }
       sessionList = got instanceof Error ? [] : got;
       if (got instanceof Error) { notice.textContent = '会话列表读取失败：' + errorLine(got); notice.dataset.kind = 'warn'; }
       // FT121-01: a list loomd cut ends with a note entry, never silently.
       let files;
-      ({ items: files, cut } = M.completionList(list)); setItems(files); sel = items.length ? 0 : -1; showList();
+      ({ items: files, cut } = M.completionList(list)); setItems(files);
+      at = items.length ? curAt : null;
+      sel = items.length ? 0 : -1; showList();
       if (!files.length && cut) { notice.textContent = cut; notice.dataset.kind = 'warn'; }
-    } catch (e) { if (mine === seq) { hideList(); showError(notice, e, '补全失败：'); } }
+    } catch (e) { if (mine === seq && composerAlive()) { clearList(); showError(notice, e, '补全失败：'); } }
   }, 120);
   const resumeTyped = debounce(() => resume.typed(), 120);
   const ime = createImeGuard();
@@ -1802,7 +1822,7 @@ function composer(p, compact) {
   // FT118-01: a message that is one of the CLI's commands says where it goes.
   let slashNote = '', slashSeq = 0, blurTimer = 0;
   async function noteSlash() {
-    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
+    if (!agentActive()) { closeComposer(id, { refocus: false, hostID }); return; }
     const mine = ++slashSeq;
     const val = ta.value;
     if (!val.trimStart().startsWith('/')) {
@@ -1833,7 +1853,7 @@ function composer(p, compact) {
     }
     if (addons.some((x) => x.keydown?.(e))) { e.stopPropagation(); return; }
     const k = M.composerKey(e, { isMac });
-    if (k === 'close') { e.preventDefault(); e.stopPropagation(); closeComposer(id); }
+    if (k === 'close') { e.preventDefault(); e.stopPropagation(); closeComposer(id, { hostID }); }
     else if (k === 'send' || k === 'queue') { e.preventDefault(); e.stopPropagation(); send(k === 'queue' ? 'queue' : 'auto'); }
     else if (k === 'steer') { e.preventDefault(); e.stopPropagation(); interject(); }
     else if (k === 'newline') e.stopPropagation();
@@ -1917,27 +1937,27 @@ function composer(p, compact) {
   state.view = view;
   view.busy(state.sending);
   if (state.lastView) renderLast();
-  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, unmask: () => { lookup.cancel?.(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
+  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, unmask: () => { hideList(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
 }
 
 register('agentComposer', {
   title: '打开 Agent 多行输入框', category: 'Agent', icon: 'edit', key: 'Mod+Shift+M',
   enabled: () => !!focusedAgentPane(),
-  run: () => { const p = focusedAgentPane(); return p ? toggleComposer(p.id) : false; },
+  run: () => { const p = focusedAgentPane(); return p ? toggleComposer(p.id, undefined, { hostID: p.hostID }) : false; },
 });
 register('agentQueue', {
   title: '查看排队给 Agent 的消息', category: 'Agent', icon: 'send',
   enabled: () => !!focusedAgentPane(),
-  run: () => { const p = focusedAgentPane(); if (!p) return false; openQueue(p.agent.run); return true; },
+  run: () => { const p = focusedAgentPane(); if (!p) return false; openQueue(p.agent.run, { hostID: p.hostID }); return true; },
 });
 // FT22-03 「截图发给当前 Agent…」: the shell lets the user frame a region
 // (screencapture -i); the image is uploaded like a pasted one and its path
 // goes into this Agent's draft. Never sent by itself. The Agent is the one
 // the command was run for, whatever has focus when the user finishes.
 export const SCREEN_DENIED_TEXT = '需要在「系统设置 › 隐私与安全性 › 屏幕与系统录音」里允许 Argo 录制屏幕，然后再试一次';
-export async function screenshotToAgent(termId) {
+export async function screenshotToAgent(termId, hostID = activeHostID()) {
   if (!shellHas(SHELL_CAP.screenCapture)) { toast(shellUpgradeToast('截图发给 Agent'), 'warn'); return; }
-  const hostID = activeHostID(), owner = imageOwner(termId, hostID);
+  const owner = imageOwner(termId, hostID);
   const startRun = paneOf(termId, hostID)?.agent?.run || '';
   const r = await screenCapture();
   if (!r || r.cancelled || r.busy) return;
@@ -1952,7 +1972,7 @@ export async function screenshotToAgent(termId) {
     toast('截图期间这个 Agent 已经结束，截图没有放进输入框', 'warn');
     return;
   }
-  if (activeHostID() === hostID && !toggleComposer(termId, true, { focus: true })) return;
+  if (activeHostID() === hostID && !toggleComposer(termId, true, { focus: true, hostID })) return;
   const generation = owner.generation;
   await uploadImages(owner, [file], '', generation);
 }
@@ -1960,10 +1980,10 @@ register('agentScreenshot', {
   title: '截图发给当前 Agent…', category: 'Agent', icon: 'pick',
   enabled: () => inNativeShell() && !!focusedAgentPane(),
   why: () => (inNativeShell() ? '当前上下文里没有运行中的 Agent' : '需要 Mac 版 Argo'),
-  run: () => { const p = focusedAgentPane(); if (!p) return false; screenshotToAgent(p.id); return true; },
+  run: () => { const p = focusedAgentPane(); if (!p) return false; screenshotToAgent(p.id, p.hostID); return true; },
 });
 addPaneMenuItem((pane) => (pane.agent && pane.info.alive && inNativeShell()
-  ? { label: '截图发给这个 Agent…', icon: 'pick', onClick: () => screenshotToAgent(pane.id) } : null));
+  ? { label: '截图发给这个 Agent…', icon: 'pick', onClick: () => screenshotToAgent(pane.id, pane.hostID) } : null));
 function focusedAgentPane() {
   const t = targetTerminal(app.ui.ctx);
   const p = t && paneOf(t.id);
