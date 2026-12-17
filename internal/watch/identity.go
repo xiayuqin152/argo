@@ -72,23 +72,29 @@ func gitBoundaries(r *root, dirs []string) (map[string]bool, error) {
 	return stop, nil
 }
 
-func (h *Hub) checkBoundaries(r *root, dirs []string, git bool, rev uint64) []string {
+func (h *Hub) checkBoundaries(r *root, dirs []string, git bool, rev uint64, deferStale bool) ([]string, bool) {
 	var stop map[string]bool
 	if git {
 		var err error
 		stop, err = gitBoundaries(r, dirs)
 		if err != nil {
 			h.failRoot(r, err)
-			return nil
+			return nil, false
 		}
 	}
 	var remove []string
 	h.mu.Lock()
-	if rev != r.ignoreRev {
-		h.enqueueDirsLocked(r, dirs...)
-		h.enqueueDirsLocked(r, recheckRules)
+	if !h.activeLocked(r) {
 		h.mu.Unlock()
-		return nil
+		return nil, false
+	}
+	if rev != r.ignoreRev {
+		if deferStale {
+			h.enqueueDirsLocked(r, dirs...)
+			h.enqueueDirsLocked(r, recheckRules)
+		}
+		h.mu.Unlock()
+		return nil, true
 	}
 	scan := dirs[:0]
 	for _, dir := range dirs {
@@ -104,7 +110,7 @@ func (h *Hub) checkBoundaries(r *root, dirs []string, git bool, rev uint64) []st
 	}
 	h.mu.Unlock()
 	h.removeWatches(remove)
-	return scan
+	return scan, false
 }
 
 // An immediate reopen can beat delivery of a nested .git create or removal.

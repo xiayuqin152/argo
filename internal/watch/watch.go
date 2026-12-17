@@ -868,12 +868,16 @@ func (h *Hub) addTrees(r *root, dirs []string, reportExisting, recheck bool) {
 	ctx := r.ctx
 	h.mu.Lock()
 	rev := r.ignoreRev
+	if !reportExisting && !recheck && len(r.dirs) == 0 && len(r.ignored) == 0 {
+		r.ruleScopes = nil
+	}
 	if recheck && r.ruleScopes[""] && len(r.nested) > 0 {
 		// A directory can become a submodule. Drop its children before
 		// check-ignore, which rejects any path inside a gitlink.
 		boundaries := slices.Collect(maps.Keys(r.nested))
 		h.mu.Unlock()
-		dirs = append(dirs, h.checkBoundaries(r, boundaries, true, rev)...)
+		scan, _ := h.checkBoundaries(r, boundaries, true, rev, reportExisting)
+		dirs = append(dirs, scan...)
 		h.mu.Lock()
 		if rev != r.ignoreRev {
 			h.enqueueDirsLocked(r, dirs...)
@@ -896,6 +900,21 @@ func (h *Hub) addTrees(r *root, dirs []string, reportExisting, recheck bool) {
 	if len(dirs) == 0 || ctx.Err() != nil {
 		return
 	}
+	filterValidParents := func(dirs []string, fresh int) ([]string, int) {
+		valid := gitx.NewWorktreeDirCheck(r.real)
+		kept := dirs[:0]
+		n := 0
+		for i, dir := range dirs {
+			rel, err := filepath.Rel(r.real, filepath.Dir(dir))
+			if err == nil && valid(filepath.ToSlash(rel)) {
+				kept = append(kept, dir)
+				if i < fresh {
+					n++
+				}
+			}
+		}
+		return kept, n
+	}
 	hasGit := r.gitDir != ""
 	if hasGit && reportExisting {
 		// A checkout can disappear while the subscription is retained.
@@ -905,29 +924,117 @@ func (h *Hub) addTrees(r *root, dirs []string, reportExisting, recheck bool) {
 		if hasGit {
 			// A queued job below a replaced ancestor can make Git abort
 			// check-ignore for the entire batch. Recheck again after Git.
-			valid := gitx.NewWorktreeDirCheck(r.real)
-			kept := dirs[:0]
-			n := 0
-			for i, dir := range dirs {
-				rel, err := filepath.Rel(r.real, filepath.Dir(dir))
-				if err == nil && valid(filepath.ToSlash(rel)) {
-					kept = append(kept, dir)
-					if i < fresh {
-						n++
-					}
-				}
-			}
-			dirs, fresh = kept, n
+			dirs, fresh = filterValidParents(dirs, fresh)
 		}
 	}
 	var check *ignoreCheck
+	var gitCtx context.Context
+	var gitCancel context.CancelFunc
+	defer func() {
+		if gitCancel != nil {
+			gitCancel()
+		}
+	}()
+	resetCheck := func() bool {
+		if check == nil {
+			return true
+		}
+		err := check.close()
+		check = nil
+		if err != nil {
+			h.failRoot(r, err)
+			return false
+		}
+		return true
+	}
+	reconcileSync := func(pending []string, restoreAll bool) ([]string, int, bool) {
+		if !resetCheck() {
+			return nil, 0, false
+		}
+		for ctx.Err() == nil && (gitCtx == nil || gitCtx.Err() == nil) {
+			h.mu.Lock()
+			_, ownsRoot := r.dirs[r.real]
+			if !h.activeLocked(r) || !ownsRoot {
+				h.mu.Unlock()
+				return nil, 0, false
+			}
+			if restoreAll {
+				if r.ruleScopes == nil {
+					r.ruleScopes = map[string]bool{}
+				}
+				r.ruleScopes[r.real] = true
+				restoreAll = false
+			}
+			rev = r.ignoreRev
+			var nested []string
+			if hasGit && r.ruleScopes[""] && len(r.nested) > 0 {
+				nested = slices.Collect(maps.Keys(r.nested))
+			}
+			h.mu.Unlock()
+
+			var unnested []string
+			if len(nested) > 0 {
+				var stale bool
+				unnested, stale = h.checkBoundaries(r, nested, true, rev, false)
+				if stale {
+					continue
+				}
+			}
+
+			h.mu.Lock()
+			_, ownsRoot = r.dirs[r.real]
+			if !h.activeLocked(r) || !ownsRoot {
+				h.mu.Unlock()
+				return nil, 0, false
+			}
+			if rev != r.ignoreRev {
+				pending = append(pending, unnested...)
+				h.mu.Unlock()
+				continue
+			}
+			nextDirs := make([]string, 0, len(pending)+len(unnested))
+			seen := make(map[string]struct{}, len(pending)+len(unnested))
+			for _, dir := range pending {
+				if _, dup := seen[dir]; !dup && r.canDescendLocked(filepath.Dir(dir)) {
+					seen[dir] = struct{}{}
+					nextDirs = append(nextDirs, dir)
+				}
+			}
+			for _, dir := range unnested {
+				if _, dup := seen[dir]; !dup && r.canDescendLocked(filepath.Dir(dir)) {
+					seen[dir] = struct{}{}
+					nextDirs = append(nextDirs, dir)
+				}
+			}
+			nextFresh := len(nextDirs)
+			if len(r.ruleScopes) > 0 {
+				for _, dir := range h.appendRuleDirsLocked(r, nil) {
+					if _, dup := seen[dir]; !dup {
+						seen[dir] = struct{}{}
+						nextDirs = append(nextDirs, dir)
+					}
+				}
+			}
+			h.mu.Unlock()
+
+			if hasGit && len(nextDirs) > 0 {
+				nextDirs, nextFresh = filterValidParents(nextDirs, nextFresh)
+			}
+			return nextDirs, nextFresh, true
+		}
+		if ctx.Err() == nil && gitCtx != nil && gitCtx.Err() != nil {
+			h.failRoot(r, gitCtx.Err())
+		}
+		return nil, 0, false
+	}
 	var existing []string
 walk:
 	for len(dirs) > 0 && ctx.Err() == nil {
 		if hasGit && dirs[0] != r.real {
 			if check == nil {
-				gitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				defer cancel()
+				if gitCtx == nil {
+					gitCtx, gitCancel = context.WithTimeout(ctx, 20*time.Second)
+				}
 				var err error
 				check, err = startIgnoreCheck(gitCtx, r)
 				if err != nil {
@@ -940,7 +1047,19 @@ walk:
 				h.failRoot(r, err)
 				break
 			}
-			dirs = h.filterIgnored(r, dirs, skipped, rev, fresh)
+			visible, stale := h.filterIgnoredDirs(r, dirs, skipped, rev, fresh, reportExisting)
+			if stale {
+				if reportExisting {
+					break walk
+				}
+				var ok bool
+				dirs, fresh, ok = reconcileSync(dirs[:fresh:fresh], fresh < len(dirs))
+				if !ok {
+					break walk
+				}
+				continue walk
+			}
+			dirs = visible
 		}
 		// A directory or an ancestor can have become a symlink while
 		// Git was answering. Recheck only the trees we're about to enter.
@@ -1001,15 +1120,80 @@ walk:
 			}
 		}
 		if len(boundaries) > 0 {
-			next = append(next, h.checkBoundaries(r, boundaries, hasGit, rev)...)
+			scan, stale := h.checkBoundaries(r, boundaries, hasGit, rev, reportExisting)
+			if stale {
+				if reportExisting {
+					if len(next) > 0 {
+						h.mu.Lock()
+						h.enqueueDirsLocked(r, next...)
+						h.mu.Unlock()
+					}
+					break walk
+				}
+				if !resetCheck() {
+					break walk
+				}
+				if hasGit && gitCtx == nil {
+					gitCtx, gitCancel = context.WithTimeout(ctx, 20*time.Second)
+				}
+				for ctx.Err() == nil && (gitCtx == nil || gitCtx.Err() == nil) {
+					h.mu.Lock()
+					_, ownsRoot := r.dirs[r.real]
+					if !h.activeLocked(r) || !ownsRoot {
+						h.mu.Unlock()
+						break walk
+					}
+					rev = r.ignoreRev
+					kept := boundaries[:0]
+					for _, dir := range boundaries {
+						if h.dirs[dir][r] {
+							kept = append(kept, dir)
+						}
+					}
+					boundaries = kept
+					h.mu.Unlock()
+					if len(boundaries) == 0 {
+						stale = false
+						break
+					}
+					scan, stale = h.checkBoundaries(r, boundaries, hasGit, rev, false)
+					if !stale {
+						break
+					}
+				}
+				if stale {
+					if ctx.Err() == nil && gitCtx != nil && gitCtx.Err() != nil {
+						h.failRoot(r, gitCtx.Err())
+					}
+					break walk
+				}
+				next = append(next, scan...)
+				var ok bool
+				dirs, fresh, ok = reconcileSync(next, false)
+				if !ok {
+					break walk
+				}
+				continue walk
+			}
+			next = append(next, scan...)
+		}
+		if len(next) == 0 && !reportExisting && hasGit {
+			h.mu.Lock()
+			_, ownsRoot := r.dirs[r.real]
+			needReconcile := h.activeLocked(r) && ownsRoot && rev != r.ignoreRev && len(r.ruleScopes) > 0
+			h.mu.Unlock()
+			if needReconcile {
+				var ok bool
+				dirs, fresh, ok = reconcileSync(nil, false)
+				if !ok {
+					break walk
+				}
+				continue walk
+			}
 		}
 		dirs, fresh = next, len(next)
 	}
-	if check != nil {
-		if err := check.close(); err != nil {
-			h.failRoot(r, err)
-		}
-	}
+	_ = resetCheck()
 	if len(existing) > 0 {
 		h.mu.Lock()
 		if h.activeLocked(r) {

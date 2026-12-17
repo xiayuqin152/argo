@@ -1278,6 +1278,307 @@ func TestTrailingSpaceRepoWatchesWithoutGitError(t *testing.T) {
 	}
 }
 
+func TestActivateRetriesSynchronouslyOnConcurrentIgnoreRevChange(t *testing.T) {
+	blockDirWorkers := func(t *testing.T, h *Hub) func() {
+		t.Helper()
+		for range cap(h.dirSlots) {
+			h.dirSlots <- struct{}{}
+		}
+		var once sync.Once
+		release := func() {
+			once.Do(func() {
+				for range cap(h.dirSlots) {
+					<-h.dirSlots
+				}
+			})
+		}
+		t.Cleanup(release)
+		return release
+	}
+
+	assertOwned := func(t *testing.T, h *Hub, repo string, wantOwned, wantAbsent []string) {
+		t.Helper()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		r := h.roots[repo]
+		if r == nil {
+			t.Fatalf("root %s missing", repo)
+		}
+		for _, rel := range wantOwned {
+			dir := r.real
+			if rel != "" {
+				dir = filepath.Join(r.real, rel)
+			}
+			if _, ok := r.dirs[dir]; !ok {
+				t.Fatalf("expected %s to be watched on Ready; owned=%v", dir, r.dirs)
+			}
+		}
+		for _, rel := range wantAbsent {
+			dir := filepath.Join(r.real, rel)
+			if _, ok := r.dirs[dir]; ok {
+				t.Fatalf("expected %s not to be watched on Ready", dir)
+			}
+		}
+	}
+
+	t.Run("git index update during activate", func(t *testing.T) {
+		h, rec := setup(t)
+		repo := t.TempDir()
+		write(t, filepath.Join(repo, ".gitignore"), "ignored/\n")
+		write(t, filepath.Join(repo, "ignored", "skip.txt"), "skip\n")
+		write(t, filepath.Join(repo, "src", "deep", "existing.go"), "package deep\n")
+		write(t, filepath.Join(repo, "pkg", "untouched.go"), "package pkg\n")
+		git(t, repo, "init", "-q", "--template=")
+		git(t, repo, "add", ".gitignore")
+		git(t, repo, "commit", "-qm", "init")
+
+		releaseSlots := blockDirWorkers(t, h)
+
+		var hookOnce sync.Once
+		triggered := false
+		h.IncludeIgnored = func(rel string) bool {
+			if rel != "ignored" {
+				return false
+			}
+			hookOnce.Do(func() {
+				triggered = true
+				if h.CoversGitStatus(repo) {
+					t.Errorf("CoversGitStatus reported true before subdirectories were watched")
+				}
+				h.mu.Lock()
+				r := h.roots[repo]
+				beforeRev := r.ignoreRev
+				h.mu.Unlock()
+				git(t, repo, "add", "pkg/untouched.go")
+				eventually(t, "index change increments ignoreRev during activate", func() bool {
+					h.mu.Lock()
+					defer h.mu.Unlock()
+					return r.ignoreRev > beforeRev
+				})
+				if h.CoversGitStatus(repo) {
+					t.Errorf("CoversGitStatus reported true after ignoreRev bump while subdirectories were still unwatched")
+				}
+			})
+			return false
+		}
+
+		s, err := h.SubscribeContext([]string{repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.Ready(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !triggered {
+			t.Fatal("IncludeIgnored hook never fired during activate")
+		}
+
+		// Subdirectories must already be watched before dirWorker can even run.
+		assertOwned(t, h, repo, []string{"", "src", filepath.Join("src", "deep"), "pkg"}, []string{"ignored"})
+
+		target := filepath.Join(repo, "src", "deep", "existing.go")
+		untouched := filepath.Join(repo, "pkg", "untouched.go")
+		write(t, target, "package deep // edited\n")
+		eventually(t, "subdirectory edit delivered immediately after Ready", func() bool {
+			return rec.has(repo, target)
+		})
+		if rec.has(repo, untouched) {
+			t.Fatalf("OnFiles flooded with pre-existing untouched file %s", untouched)
+		}
+
+		releaseSlots()
+		eventually(t, "CoversGitStatus settles true", func() bool {
+			return h.CoversGitStatus(repo)
+		})
+		time.Sleep(60 * time.Millisecond)
+		if rec.has(repo, untouched) {
+			t.Fatalf("OnFiles flooded with pre-existing untouched file %s after dirWorker release", untouched)
+		}
+	})
+
+	t.Run("gitignore un-ignore during activate restarts check-ignore", func(t *testing.T) {
+		h, rec := setup(t)
+		repo := t.TempDir()
+		write(t, filepath.Join(repo, ".gitignore"), "ignored/\n")
+		write(t, filepath.Join(repo, "ignored", "sub", "kept.go"), "package kept\n")
+		write(t, filepath.Join(repo, "src", "deep", "existing.go"), "package deep\n")
+		write(t, filepath.Join(repo, "pkg", "untouched.go"), "package pkg\n")
+		git(t, repo, "init", "-q", "--template=")
+		git(t, repo, "add", ".gitignore")
+		git(t, repo, "commit", "-qm", "init")
+
+		releaseSlots := blockDirWorkers(t, h)
+
+		var hookOnce sync.Once
+		triggered := false
+		h.IncludeIgnored = func(rel string) bool {
+			if rel != "ignored" {
+				return false
+			}
+			hookOnce.Do(func() {
+				triggered = true
+				if h.CoversGitStatus(repo) {
+					t.Errorf("CoversGitStatus reported true before subdirectories were watched")
+				}
+				h.mu.Lock()
+				r := h.roots[repo]
+				beforeRev := r.ignoreRev
+				h.mu.Unlock()
+				write(t, filepath.Join(repo, ".gitignore"), "")
+				eventually(t, "gitignore change increments ignoreRev during activate", func() bool {
+					h.mu.Lock()
+					defer h.mu.Unlock()
+					return r.ignoreRev > beforeRev
+				})
+				if h.CoversGitStatus(repo) {
+					t.Errorf("CoversGitStatus reported true while subdirectories were unwatched")
+				}
+			})
+			return false
+		}
+
+		s, err := h.SubscribeContext([]string{repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.Ready(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !triggered {
+			t.Fatal("IncludeIgnored hook never fired during activate")
+		}
+
+		// Fresh check-ignore must observe the updated .gitignore and watch ignored/sub too.
+		assertOwned(t, h, repo, []string{"", "src", filepath.Join("src", "deep"), "pkg", "ignored", filepath.Join("ignored", "sub")}, nil)
+
+		edited := filepath.Join(repo, "ignored", "sub", "kept.go")
+		untouched := filepath.Join(repo, "pkg", "untouched.go")
+		write(t, edited, "package kept // edited\n")
+		eventually(t, "newly un-ignored subtree edit delivered after Ready", func() bool {
+			return rec.has(repo, edited)
+		})
+
+		releaseSlots()
+		eventually(t, "CoversGitStatus settles true", func() bool {
+			return h.CoversGitStatus(repo)
+		})
+		time.Sleep(60 * time.Millisecond)
+		if rec.has(repo, untouched) || rec.has(repo, filepath.Join(repo, "src", "deep", "existing.go")) {
+			t.Fatalf("OnFiles flooded with pre-existing untouched files: %v", rec.files[repo])
+		}
+	})
+
+	t.Run("deeper level gitignore swap reconciles earlier watched and ignored dirs", func(t *testing.T) {
+		h, rec := setup(t)
+		repo := t.TempDir()
+		write(t, filepath.Join(repo, ".gitignore"), "early_ignored/\n")
+		write(t, filepath.Join(repo, "early_ignored", "a.txt"), "a\n")
+		write(t, filepath.Join(repo, "early_watched", "keep.txt"), "keep\n")
+		write(t, filepath.Join(repo, "src", "deep", ".gitignore"), "nested_ignored/\n")
+		write(t, filepath.Join(repo, "src", "deep", "nested_ignored", "skip.txt"), "skip\n")
+		write(t, filepath.Join(repo, "src", "deep", "sub", "leaf.go"), "package sub\n")
+		git(t, repo, "init", "-q", "--template=")
+		git(t, repo, "add", ".gitignore", "src/deep/.gitignore")
+		git(t, repo, "commit", "-qm", "init")
+
+		releaseSlots := blockDirWorkers(t, h)
+
+		var hookOnce sync.Once
+		triggered := false
+		h.IncludeIgnored = func(rel string) bool {
+			if rel != "src/deep/nested_ignored" {
+				return false
+			}
+			hookOnce.Do(func() {
+				triggered = true
+				h.mu.Lock()
+				r := h.roots[repo]
+				beforeRev := r.ignoreRev
+				h.mu.Unlock()
+				write(t, filepath.Join(repo, ".gitignore"), "early_watched/\n")
+				eventually(t, "root gitignore swap increments ignoreRev", func() bool {
+					h.mu.Lock()
+					defer h.mu.Unlock()
+					return r.ignoreRev > beforeRev
+				})
+			})
+			return false
+		}
+
+		s, err := h.SubscribeContext([]string{repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.Ready(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !triggered {
+			t.Fatal("IncludeIgnored hook never fired for deeper directory")
+		}
+
+		assertOwned(t, h, repo,
+			[]string{"", "early_ignored", "src", filepath.Join("src", "deep"), filepath.Join("src", "deep", "sub")},
+			[]string{"early_watched", filepath.Join("src", "deep", "nested_ignored")},
+		)
+
+		leaf := filepath.Join(repo, "src", "deep", "sub", "leaf.go")
+		unignored := filepath.Join(repo, "early_ignored", "a.txt")
+		write(t, leaf, "package sub // edited\n")
+		write(t, unignored, "a edited\n")
+		eventually(t, "leaf edit delivered", func() bool { return rec.has(repo, leaf) })
+		eventually(t, "un-ignored dir edit delivered", func() bool { return rec.has(repo, unignored) })
+
+		releaseSlots()
+		eventually(t, "CoversGitStatus settles true", func() bool { return h.CoversGitStatus(repo) })
+		time.Sleep(60 * time.Millisecond)
+		if rec.has(repo, filepath.Join(repo, "early_watched", "keep.txt")) {
+			t.Fatalf("newly ignored directory file should not be reported: %v", rec.files[repo])
+		}
+	})
+
+	t.Run("sync filterIgnoredDirs and checkBoundaries do not defer stale replies", func(t *testing.T) {
+		h, _ := setup(t)
+		repo := t.TempDir()
+		write(t, filepath.Join(repo, "sub", "a.go"), "package sub\n")
+		write(t, filepath.Join(repo, "nested", "b.go"), "package nested\n")
+		git(t, repo, "init", "-q", "--template=")
+		git(t, filepath.Join(repo, "nested"), "init", "-q", "--template=")
+
+		s, err := h.SubscribeContext([]string{repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.Ready(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		r := s.roots[repo]
+		h.mu.Lock()
+		staleRev := r.ignoreRev
+		r.ignoreRev++
+		h.mu.Unlock()
+
+		sub := filepath.Join(r.real, "sub")
+		nested := filepath.Join(r.real, "nested")
+		if visible, stale := h.filterIgnoredDirs(r, []string{sub}, map[string]bool{sub: true}, staleRev, 1, false); !stale || len(visible) != 0 {
+			t.Fatalf("filterIgnoredDirs(..., deferStale=false) = (%v, %v), want (nil, true)", visible, stale)
+		}
+		if scan, stale := h.checkBoundaries(r, []string{nested}, true, staleRev, false); !stale || len(scan) != 0 {
+			t.Fatalf("checkBoundaries(..., deferStale=false) = (%v, %v), want (nil, true)", scan, stale)
+		}
+		h.mu.Lock()
+		queued := len(r.dirQ)
+		_, stillWatched := r.dirs[sub]
+		h.mu.Unlock()
+		if queued != 0 || !stillWatched {
+			t.Fatalf("non-deferred stale calls mutated state: queued=%d stillWatched=%v", queued, stillWatched)
+		}
+	})
+}
+
 func BenchmarkReleaseSmallRootAmong50kDirs(b *testing.B) {
 	h := NewHub()
 	defer h.Close()
