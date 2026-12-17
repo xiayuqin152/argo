@@ -2,16 +2,16 @@
 
 体验、性能、正确性和新功能分别验证。测量使用临时目录中的合成数据。涉及主机、权限和会话归属的用例同时检查正常路径及失败后的状态。
 
-## 当前进度 · 12 月 18 日 04:35（北京时间）
+## 当前进度 · 12 月 18 日 05:40（北京时间）
 
 | 方向 | 已验收 | 正在处理或需要复测 |
 | --- | --- | --- |
-| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁、远程服务端一键检测与无损升级、跨宿主回环链接与悬浮输入框主机隔离、配置迁移/审阅台/提交菜单/工作树试运行跨宿主与生命周期绑定 | macOS 实体机安装与真机人工复核 |
-| 性能 | 大工作区热开、任务汇总、实时会话唤醒、长会话有界回放共享（113.5 → 2.43 ms）、聊天图片 304 校验缓存、跨屏 SGR 弱显零分配快进、消除无更新能力宿主的 30s 轮询风暴与高频采样下 `hostres` 速率基线锚定 | 持续关注超长运行开销 |
-| 正确性 | 抢先输入与握手后归属复核、会话注销与队列接管死锁消除、`ControlGate` 符号索引跨工作区隔离、上传请求存活目录保护、辩论 `OutClosing` 收尾放行与撤回、`watch` 同步激活与 `dirWorker` 互斥、`mac.Hub` 状态报文保序、技能失败残留清理 | `v1.0.110` GitHub 编译发布与 macOS 实体机复核 |
-| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复、Linux 远程服务端在线一键热升级、网关 SOCKS5 半关闭透传、实时会话传输改配自动重连与 Tailcat 配对校验 | `v1.0.110` GitHub 编译发布与 macOS 实体机复核 |
+| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁、远程服务端一键检测与无损升级、跨宿主回环链接与悬浮输入框主机隔离、审阅散落文件删除绑定原宿主、异步斜杠菜单与划词栏 `Escape` 分层及 MR 首选仓防卡死 | macOS 实体机安装与真机人工复核 |
+| 性能 | 大工作区热开、任务汇总、实时会话唤醒、长会话有界回放共享（113.5 → 2.43 ms）、聊天图片 304 校验缓存、跨屏 SGR 弱显零分配快进、消除无更新能力宿主的 30s 轮询风暴、高频采样下 `hostres` 速率基线锚定与 Tailcat 停机秒级取消 | 持续关注超长运行开销 |
+| 正确性 | 抢先输入与握手后归属复核、会话注销与队列接管死锁消除、`ControlGate` 符号索引/`browser`/`ui.*`/`agent.continue` 全链路跨工作区隔离、检查点图片无跟随描述符读取与限量防阻塞、终端 WebSocket 停机联动回收、状态栏子进程组清理与 `macsim` 读协程退出 | `v1.0.111` GitHub 编译发布与 macOS 实体机复核 |
+| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复、Linux 远程服务端在线一键热升级、网关 SOCKS5 半关闭透传、实时会话传输改配自动重连及外部终端实时聊天与唤醒广播补齐 | `v1.0.111` GitHub 编译发布与 macOS 实体机复核 |
 
-v1.0.90 至 v1.0.109 已发布。[v1.0.109](https://github.com/xiayuqin152/argo/releases/tag/v1.0.109)（[PR #65](https://github.com/xiayuqin152/argo/pull/65)，build 5266，`fec9f40`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.110` 收口第 2 轮扫描剩余 16 项服务端上传/辩论/时间线、文件监听激活与 Mac 状态保序、网关代理/技能/指标、CLI/自启动单元、macOS 实时重连/Tailcat 配对及前端多宿主生命周期缺陷，全量回归后由 GitHub Actions 编译发布。
+v1.0.90 至 v1.0.110 已发布。[v1.0.110](https://github.com/xiayuqin152/argo/releases/tag/v1.0.110)（[PR #66](https://github.com/xiayuqin152/argo/pull/66)，build 5267，`41beefb`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.111` 收口第 3 轮扫描前 15 项高优跨工作区信任边界、检查点符号链接/FIFO 防护、守护停机与子进程/连接泄漏、外部终端唤醒及前端交互缺陷，全量回归后由 GitHub Actions 编译发布。
 
 ### v1.0.98 · 本地使用、独立升级与代码区（已发布）
 
@@ -132,12 +132,20 @@ v1.0.90 至 v1.0.109 已发布。[v1.0.109](https://github.com/xiayuqin152/argo/
 - [x] 浏览器中心与下载生命周期加固（`internal/browser`）：`Hub.open` 在宿主创建返回后复核会话已有分组防止并发认领产生重复分组清空目录；显式指定 `--tab` 跳转后按 `canOperateLocked` 校验授权页与用户分组消除误报 `404`；下载接收绑定授权令牌、拦截同键并发上传并在落盘前后二次核验，杜绝撤权后文件复活与孤儿残留。
 - [x] macOS 通道服务与前端交互修复（`mac/Sources`、`web/js`）：`MacCapChannelService` 允许已持有 `to-mac` 通道幂等重开并在离线收回手机权限时同步清理已存手机通道；`link-actions.js`、`uievents.js` 与 `browser.js` 透传源宿主 `hostID` 防止远程回环地址误开本机端口；`delivery.js` 修复 `@` 补全关闭后迟到响应重开僵死弹窗及悬浮窗格跨宿主收起/队列/截图错绑；`quickcommands.js` 补齐 `toastError` 导入。
 
-### v1.0.110 · 上传与辩论生命周期、文件监听同步激活、网关代理与多宿主隔离收口
+### v1.0.110 · 上传与辩论生命周期、文件监听同步激活、网关代理与多宿主隔离收口（已发布）
 
+- [x] [PR #66](https://github.com/xiayuqin152/argo/pull/66) 对应 [正式版 5267](https://github.com/xiayuqin152/argo/releases/tag/v1.0.110)，提交 `41beefb`，GitHub Actions 编译签名发布全部 7 项正式资产。
 - [x] 服务端上传、辩论收尾与活动时间线隔离（`internal/server`）：`uploadSink` 在多段上传与粘贴图片整个请求存活期持有 `liveUploadDirs`，杜绝长传中途被并发上传误扫首分片；`debateHub.queueHold` 在 `StopConclusion`/`StopQuiet` 自然收尾时放行 `OutClosing` 并在非收尾停止时撤回已排队的结案消息；`collectRunEventsFiltered` 为 `message`/`git`/`ask` 事件 ID 补齐 `run/` 命名空间前缀，消除跨运行游标分页漏项。
-- [x] 文件监听同步激活与 Mac 状态报文保序（`internal/watch`、`internal/mac`）：`watch.activate` 在忽略规则变更时同步重调和，`dirWorker` 等待 `r.ready` 防止激活中途抢走 `r.ruleScopes` 或冲刷全量旧文件；`mac.Hub` 统一在 `hs.wmu` 内重读最新 `hostState` 并串行写出，消除跨协程乱序回滚为旧在线状态。
+- [x] 文件监听同步激活与 Mac 状态报文保序（`internal/watch`、`internal/mac`）：`watch.activate` 在忽略规则变更时同步重调和并在纯目录下重探嵌套 `.git` 移除，`dirWorker` 等待 `r.ready` 防止激活中途抢走 `r.ruleScopes` 或冲刷全量旧文件；`mac.Hub` 统一在 `hs.wmu` 内重读最新 `hostState` 并串行写出，消除跨协程乱序回滚为旧在线状态。
 - [x] 网关代理、技能事务、速率采样与 CLI 自启动加固（`internal/gateway`、`internal/skills`、`internal/hostres`、`cmd/loomd`）：`dialViaSOCKS5` 保留底层传输 `CloseWrite()` 半关闭能力；`skills.Store.Apply` 失败时自动清理未提交 `versions/<id>` 消除同毫秒重试死锁；`hostres` 在高频轮询下锚定满 `minSpan` 的历史样本并处理时钟回拨；`switchUnit` 在 `enable` 前失败时清理新建残留单元文件避免掩盖 crontab 自启动；`argo workspace details` 支持值本身为 `-h`/`--help` 的写入参数。
 - [x] macOS 实时连接改配与前端多宿主生命周期修复（`mac/Sources`、`web/js`）：`HostSession` 在修改存活主机的传输方式、地址端口、凭据或重新配对后立即排空旧隧道并重连，`HostStore.savePairing` 先校验 Tailcat 冲突再落盘并在切回直连时清理旧凭据，`GatewayPairing.pair` 支持任务取消即时断连；前端 `config-transfer.js`、`board.js`、`commit-links.js` 与 `worktreesetup.js` 全面固定发起宿主 `hostApi`、隔离跨宿主缓存与存储，并在弹窗销毁时中止后台试运行轮询。
+
+### v1.0.111 · 跨工作区控制门禁闭环、检查点无跟随读取、停机与子进程防泄漏及前端分层修复
+
+- [x] 控制门禁与跨工作区信任边界闭环（`internal/server`、`internal/browser`）：`ControlGate` 与 `browser.Hub.RegisterControl` 为 `browser`、`ui.*` 及 `agent.continue` 补齐后台任务与未导出环境同侪身份恢复；对无绑定范围的已验证 Agent/任务拒绝访问全局用户浏览器，非通知 `ui.*` 在无法解析 cgroup 范围时失败关闭，`agent.continue` 强制校验目标工作区归属一致后再执行取消。
+- [x] 检查点无跟随读取、守护停机与进程组防泄漏（`internal/checkpoints`、`internal/tailtransport`、`internal/agent/usage`、`internal/gateway/macsim`）：`checkpoints` 工作树图片读取与差异对比改用描述符相对 `O_NOFOLLOW|O_NONBLOCK` 逐级打开与 `MaxImageBytes+1` 限量读取，阻断符号链接 TOCTOU 穿越、FIFO 阻塞与超大文件内存暴涨；`tailtransport.Manager.Close()` 先取消生命周期上下文立即打断挂起的 `StartSaved`/`enable`，消除超过 5 秒 `StopGrace` 导致的 `SIGKILL`；`usage.runChain` 使用独立进程组在超时后整组清理状态栏子进程；`macsim.Tunnel.runControl` 协调关闭无缓冲读协程消除泄漏。
+- [x] 终端 WebSocket 停机回收、赛马监控与外部终端唤醒（`internal/server`）：`terminalIO`、`createTerminalIO` 与 `pipeTerminal` 绑定 `Server.ctx` 并用 `WaitGroup` 汇聚辅助协程，确保 `Server.Close()` 干净回收劫持连接与 `ptyd.Stream`；`raceWatch` 串行化扫描并在首轮热身或按需扫描检测到变更时正常唤醒订阅者；`chatFeed.watch` 与 `terminalWakes.changed` 补齐未绑定外部终端的工作区解析与 `External` 兜底广播。
+- [x] 前端多宿主删除保护、异步菜单与快捷键分层修复（`web/js`）：`review.js` `removeLoose` 确认框与删除请求绑定原宿主/工作区并在切走时自动关闭；`agent-chat.js` 追踪异步斜杠命令表加载以支持 `Escape` 取消查询且不误停运行中会话，失焦或隐藏时关闭挂起浮层；`agent-chat-selection.js` `Escape` 避让打开的弹窗/菜单与非本窗格焦点；`change-view.js` 修复 MR 审阅下非候选 `preferred` 仓库置空选择器导致的永久加载卡死。
 
 ### v1.0.97 · 聊天中的协作进度和跨客户端会话
 
