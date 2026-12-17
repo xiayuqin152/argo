@@ -13,6 +13,7 @@ func newMeterFile(engine, path string, offset int64) jsonlFile {
 	case "claude":
 		f.meterImage = acceptMeterImage
 	case "codex":
+		f.checkAppend = true
 		// When payload precedes type the prefix cannot rule out accounting.
 		// Only a confirmed, irrelevant message can cross the generic cap.
 		f.meterImage = func(line []byte, _ int64) bool {

@@ -2393,7 +2393,7 @@ func newCodexFile(path, id string) (*codexFile, error) {
 	if meta.ID != id {
 		return nil, fmt.Errorf("记录所属线程与该 Agent 不符")
 	}
-	return &codexFile{jsonl: jsonlFile{path: path, trim: trimCodexCommand}, seen: map[string]bool{}, startOrdinal: meta.historyStart()}, nil
+	return &codexFile{jsonl: jsonlFile{path: path, trim: trimCodexCommand, checkAppend: true}, seen: map[string]bool{}, startOrdinal: meta.historyStart()}, nil
 }
 
 // codexApplyWire is the typed fast path for codexCollector.parse. Every

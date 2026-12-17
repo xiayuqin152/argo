@@ -1,6 +1,7 @@
 package usagestats
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"loom/internal/agent/providers"
 )
 
 func fixedNow() time.Time {
@@ -419,8 +422,9 @@ func TestCodexSubagentCacheUpgrade(t *testing.T) {
 		return svc
 	}
 	// The compact Claude IDs remain usable across these versions. Codex
-	// indexes can contain inherited calls, replays or missing cache splits.
-	for _, version := range []int{7, 8, 9, 10, 11} {
+	// indexes can contain inherited calls, replays, missing cache splits
+	// or head-only checkpoints without tail verification.
+	for _, version := range []int{7, 8, 9, 10, 11, 12} {
 		old := readCacheFile(t, s.statePath)
 		old.Version = version
 		if version == 7 {
@@ -502,7 +506,7 @@ func TestCodexMissingPrefixOnRestart(t *testing.T) {
 			if err != nil || classify(path, saved.Files[path], info, fixedNow().AddDate(0, 0, -30)) != actionAppend {
 				t.Fatalf("expected a current-version append, stat=%v", err)
 			}
-			for _, version := range []int{9, 10, 11, cacheVersion} {
+			for _, version := range []int{9, 10, 11, 12, cacheVersion} {
 				// Reopen the same first observation for each version. The
 				// older versions must rebuild, the current one must resume.
 				saved.Version = version
@@ -588,6 +592,107 @@ func TestCodexReplayAndLateRepricing(t *testing.T) {
 	check(3, 28, 46, 232)
 	appendFile(t, path, `{"type":"token_usage_record","payload":{"response_id":"a","usage":{"cached_input_tokens":0}}}`+"\n")
 	check(3, 28, 22, 232)
+}
+
+func TestCodexSameInodeRegrowthAndCTime(t *testing.T) {
+	const at = "2026-11-02T10:00:00+08:00"
+	home := t.TempDir()
+	path := filepath.Join(home, "sessions", "rollout-regrowth.jsonl")
+	// Header exceeds headBytes (4096) so a head-only hash cannot distinguish
+	// a same-inode truncate-and-regrowth that keeps the header intact.
+	header := `{"type":"session_meta","timestamp":"` + at + `","payload":{"id":"root","cwd":"/a","model":"A","pad":"` + strings.Repeat("x", 4600) + `"}}` + "\n"
+	tail := `{"type":"response_item","timestamp":"` + at + `","payload":{"type":"message","pad":"` + strings.Repeat("z", 120) + `"}}` + "\n"
+	firstCall := codexUsageRecord(at, `{"input_tokens":10,"output_tokens":2}`, `{"input_tokens":10,"output_tokens":2,"total_tokens":12}`)
+	secondCall := codexUsageRecord(at, `{"input_tokens":20,"output_tokens":5}`, `{"input_tokens":20,"output_tokens":5,"total_tokens":25}`)
+	thirdCall := codexUsageRecord(at, `{"input_tokens":30,"output_tokens":5}`, `{"input_tokens":30,"output_tokens":5,"total_tokens":35}`)
+
+	writeFile(t, path, header+firstCall+tail)
+	beforeInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestService(t, t.TempDir(), home, "")
+	check := func(svc *Service, wantReq, wantIn, wantOut int64) {
+		t.Helper()
+		scan(t, svc)
+		daily := svc.Summary(1).Today
+		session, err := svc.UsageOfFiles("codex", []string{path})
+		if err != nil || daily.Requests != wantReq || daily.Input != wantIn || daily.Output != wantOut || session.Bucket != daily {
+			t.Fatalf("daily=%+v session=%+v err=%v, want req=%d in=%d out=%d", daily, session.Bucket, err, wantReq, wantIn, wantOut)
+		}
+	}
+	check(s, 1, 10, 2)
+	s.Close()
+
+	saved := readCacheFile(t, s.statePath)
+	st := saved.Files[path]
+	if st == nil || st.CTime == 0 || st.CTime != providers.StampTranscript(beforeInfo).CTime {
+		t.Fatalf("missing or wrong CTime in cache: %+v want %d", st, providers.StampTranscript(beforeInfo).CTime)
+	}
+	// Verify appendFileState matches fileStateWire byte-for-byte with non-zero CTime.
+	wantWire, err := json.Marshal(fileStateWire{
+		Engine: st.Engine, Label: st.Label, Identity: st.Identity, Offset: st.Offset, Size: st.Size,
+		MTimeNS: st.MTime.UnixNano(), CTimeNS: st.CTime, Head: st.Head, Model: st.Model, CWD: st.CWD,
+		Buckets: st.Buckets, Errors: st.Errors, Codex: st.Codex, Claude: st.Claude,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotWire, _, err := appendFileState(nil, st, nil)
+	if err != nil || !bytes.Equal(gotWire, wantWire) {
+		t.Fatalf("appendFileState CTime parity mismatch (err=%v):\n got: %s\nwant: %s", err, gotWire, wantWire)
+	}
+	// classifySlow must fail closed when the file cannot be read.
+	if got := classifySlow(filepath.Join(t.TempDir(), "missing.jsonl"), st); got != actionReset {
+		t.Fatalf("classifySlow on missing file = %v, want actionReset", got)
+	}
+
+	// Truncate in place and regrow past the old EOF with the exact same >4 KiB header.
+	writeFile(t, path, header+secondCall+tail+tail)
+	regrownInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(beforeInfo, regrownInfo) || regrownInfo.Size() <= beforeInfo.Size() {
+		t.Fatalf("expected same-inode regrowth: before=%d after=%d same=%v", beforeInfo.Size(), regrownInfo.Size(), os.SameFile(beforeInfo, regrownInfo))
+	}
+	if got := classify(path, st, regrownInfo, fixedNow().AddDate(0, 0, -30)); got != actionReset {
+		t.Fatalf("classify after same-inode regrowth = %v, want actionReset", got)
+	}
+
+	reopened, err := New(s.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	check(reopened, 1, 20, 5)
+
+	// Same-inode, same-size, same-mtime rewrite must invalidate via CTime in classifyFast.
+	sameSizeContent := header + thirdCall + tail + tail
+	if int64(len(sameSizeContent)) != regrownInfo.Size() {
+		t.Fatalf("same-size fixture length mismatch: %d != %d", len(sameSizeContent), regrownInfo.Size())
+	}
+	writeFile(t, path, sameSizeContent)
+	if err := os.Chtimes(path, regrownInfo.ModTime(), regrownInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	editedInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(regrownInfo, editedInfo) || editedInfo.Size() != regrownInfo.Size() || !editedInfo.ModTime().Equal(regrownInfo.ModTime()) {
+		t.Fatalf("expected same inode/size/mtime edit")
+	}
+	if got, ok := classifyFast(reopened.files[path], editedInfo, fixedNow().AddDate(0, 0, -30)); !ok || got != actionReset {
+		t.Fatalf("classifyFast on CTime-only rewrite = (%v, %v), want (actionReset, true)", got, ok)
+	}
+	check(reopened, 1, 30, 5)
+
+	// Warm in-memory index and session UsageScanner must both detect regrowth.
+	fourthCall := codexUsageRecord(at, `{"input_tokens":40,"output_tokens":5}`, `{"input_tokens":40,"output_tokens":5,"total_tokens":45}`)
+	writeFile(t, path, header+fourthCall+tail+tail+tail)
+	check(reopened, 1, 40, 5)
 }
 
 func TestCodexSparseOrdinalRestartAndAnonymousReplay(t *testing.T) {

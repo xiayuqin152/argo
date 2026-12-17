@@ -1587,7 +1587,6 @@ func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
 
 type manualFileEntry struct {
 	size           int64
-	mod            time.Time
 	identity       os.FileInfo
 	usageOffset    int64
 	usageAnchor    [64]byte
@@ -1635,7 +1634,7 @@ func manualAnalysis(engine, path string) manualFileEntry {
 	key := engine + "\x00" + path
 	manualCache.Lock()
 	cached, seen := manualCache.files[key]
-	sameFile := seen && cached.identity != nil && os.SameFile(cached.identity, info) && cached.size == info.Size() && cached.mod.Equal(info.ModTime())
+	sameFile := seen && cached.identity != nil && StampTranscript(cached.identity) == StampTranscript(info)
 	if sameFile && cached.scanComplete {
 		out := *cached
 		manualCache.Unlock()
@@ -1679,7 +1678,7 @@ func manualAnalysis(engine, path string) manualFileEntry {
 			e = manualFileEntry{}
 			e.initScanner(engine, path)
 		}
-		e.identity, e.size, e.mod = info, info.Size(), info.ModTime()
+		e.identity, e.size = info, info.Size()
 	}
 
 	// Claude titles and compactions share this metadata pass: keeping an early
@@ -1691,6 +1690,13 @@ func manualAnalysis(engine, path string) manualFileEntry {
 		e.title, e.titleManual, meta, scanErr = e.titles.read()
 	} else {
 		meta, scanErr = e.scanner.readMetadata()
+		if errors.Is(scanErr, errTruncated) {
+			// The scanner detected a replacement beyond the short tail
+			// anchor and has already reset its own cursor.
+			e.usageAnchorLen = 0
+			e.manualUsageState = manualUsageState{}
+			meta, scanErr = e.scanner.readMetadata()
+		}
 	}
 	if pending && meta.Known {
 		e.usageAnchorLen = 0

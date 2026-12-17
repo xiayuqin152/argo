@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +38,28 @@ func StampTranscript(info os.FileInfo) TranscriptStamp {
 		ModTime:  info.ModTime().UTC(),
 		CTime:    taskMetaCtime(info).UnixNano(),
 	}
+}
+
+// TranscriptCheckpoint samples the header and the last consumed bytes.
+// A truncate followed by growth can retain both the inode and the header.
+func TranscriptCheckpoint(f *os.File, offset int64) (string, error) {
+	if offset <= 0 {
+		return "", nil
+	}
+	const head, tail = 4096, 512
+	var buf [head + tail]byte
+	n := min(offset, head)
+	if _, err := f.ReadAt(buf[:n], 0); err != nil {
+		return "", err
+	}
+	if m := min(offset-n, tail); m > 0 {
+		if _, err := f.ReadAt(buf[n:n+m], offset-m); err != nil {
+			return "", err
+		}
+		n += m
+	}
+	sum := sha256.Sum256(buf[:n])
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // OpenChangedTranscript returns a nil file on a cache hit. A missing stamp
@@ -109,6 +133,8 @@ type jsonlFile struct {
 	path           string
 	offset         int64
 	recordStart    int64 // start of the complete line currently being visited
+	checkAppend    bool
+	checkpoint     string
 	bad, oversized int
 	identity       os.FileInfo // the file read so far; a replaced file is read again
 	// eof is independent of parse warnings: a completed scan can retain bad
@@ -153,7 +179,7 @@ func (f *jsonlFile) read(keep func([]byte) bool, visit func(object)) error {
 
 // readRecords also permits typed JSON decoding, preserving 64-bit OTLP token
 // counters instead of rounding them through map[string]any's float64 values.
-func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error) error {
+func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error) (err error) {
 	f.eof = false
 	ctx := f.ctx
 	if ctx == nil {
@@ -192,6 +218,28 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 		if err := stamp.WaitStable(ctx); err != nil {
 			return err
 		}
+	}
+	if f.checkAppend {
+		if f.checkpoint != "" && stamp != prev {
+			checkpoint, err := TranscriptCheckpoint(file, f.offset)
+			if err != nil {
+				return err
+			}
+			if checkpoint != f.checkpoint {
+				return errTruncated
+			}
+		}
+		start := f.offset
+		defer func() {
+			if f.offset > start {
+				var readErr error
+				f.checkpoint, readErr = TranscriptCheckpoint(file, f.offset)
+				if readErr != nil {
+					f.eof = false
+					err = errors.Join(err, readErr)
+				}
+			}
+		}()
 	}
 	f.identity = info
 	if info.Size() == f.offset {

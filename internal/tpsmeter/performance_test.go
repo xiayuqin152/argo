@@ -140,6 +140,11 @@ func TestCodexAnonymousTiming(t *testing.T) {
 	check(25)
 	write(t, path, response(5), response(6))
 	check(20) // Only the first response refines the provisional end.
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, start, count, response(10), response(11), codex(12, "event_msg", line{"type": "task_complete"}))
+	check(10)
 }
 
 func TestCodexResponseAttribution(t *testing.T) {

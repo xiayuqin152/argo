@@ -2,11 +2,8 @@ package usagestats
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1137,7 +1134,7 @@ func itemNeedsRead(it scanItem) bool {
 
 func readItem(ctx context.Context, it scanItem) scanReadResult {
 	if it.action == actionExpired {
-		head, err := prefixHash(it.path, min(it.info.Size(), headBytes))
+		head, err := prefixHash(it.path, checkpointOffset(it.home.Engine, it.info.Size()))
 		return scanReadResult{head: head, hasHead: true, readErr: err}
 	}
 	var offset int64
@@ -1208,9 +1205,11 @@ func readItem(ctx context.Context, it scanItem) scanReadResult {
 	if res.interrupted {
 		return res
 	}
-	if !(it.action == actionAppend && !reset && prevHead != "" && prevOffset >= headBytes) {
+	if hash := scanner.Checkpoint(); hash != "" {
+		res.head, res.hasHead = hash, true
+	} else if !(it.action == actionAppend && !reset && prevHead != "" && prevOffset >= headBytes) {
 		var err error
-		res.head, err = prefixHash(it.path, min(res.offset, headBytes))
+		res.head, err = prefixHash(it.path, checkpointOffset(it.home.Engine, res.offset))
 		res.readErr = errors.Join(readErr, err)
 		res.hasHead = true
 	}
@@ -1257,6 +1256,9 @@ func mergeItem(it scanItem, res scanReadResult, dedupe *scanDedupe, cutoffDay, t
 	st := &fileState{Path: it.path, Engine: it.home.Engine, Home: it.home.Path, Label: it.home.Label}
 	if it.action == actionKeep || it.action == actionAppend {
 		*st = *p
+		if st.CTime == 0 && info != nil {
+			st.CTime = providers.StampTranscript(info).CTime
+		}
 		st.Path, st.Engine, st.Home, st.Label = it.path, it.home.Engine, it.home.Path, it.home.Label
 		if !dedupe.sameDay {
 			var b, i, d, e bool
@@ -1280,6 +1282,7 @@ func mergeItem(it scanItem, res scanReadResult, dedupe *scanDedupe, cutoffDay, t
 	st.Offset, st.Model, st.CWD = res.offset, res.model, res.cwd
 	st.Codex, st.Claude = res.codex, res.claude
 	st.Identity, st.Size, st.MTime = identityOf(info), info.Size(), info.ModTime()
+	st.CTime = providers.StampTranscript(info).CTime
 	if res.interrupted {
 		// Only a completed read may skip an unchanged partial tail.
 		st.Size = res.offset
@@ -1366,7 +1369,8 @@ func classifyFast(prev *fileState, info os.FileInfo, startLocal time.Time) (file
 	if prev == nil || prev.Identity != identityOf(info) || info.Size() < prev.Offset {
 		return actionReset, true
 	}
-	if info.Size() == prev.Size && info.ModTime().Equal(prev.MTime) {
+	if info.Size() == prev.Size && info.ModTime().Equal(prev.MTime) &&
+		(prev.CTime == 0 || prev.CTime == providers.StampTranscript(info).CTime) {
 		return actionKeep, true
 	}
 	// A same-size rewrite can change the last record without changing
@@ -1377,10 +1381,17 @@ func classifyFast(prev *fileState, info os.FileInfo, startLocal time.Time) (file
 	return 0, false
 }
 
+func checkpointOffset(engine string, offset int64) int64 {
+	if engine == "codex" {
+		return offset
+	}
+	return min(offset, headBytes)
+}
+
 func classifySlow(path string, prev *fileState) fileAction {
 	// For short transcripts the digest covers only the consumed bytes.
 	// Replaying a genuine append could change who owns a forked message.
-	if head, err := prefixHash(path, min(prev.Offset, headBytes)); err == nil && head != prev.Head {
+	if head, err := prefixHash(path, checkpointOffset(prev.Engine, prev.Offset)); err != nil || head != prev.Head {
 		return actionReset
 	}
 	return actionAppend
@@ -1631,29 +1642,7 @@ func prefixHash(path string, n int64) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	var buf [headBytes]byte
-	var b []byte
-	if n <= headBytes {
-		b = buf[:n]
-	} else {
-		b = make([]byte, n)
-	}
-	readN := 0
-	for readN < len(b) {
-		m, rerr := f.Read(b[readN:])
-		readN += m
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
-			return "", rerr
-		}
-		if m == 0 {
-			break
-		}
-	}
-	sum := sha256.Sum256(b[:readN])
-	return hex.EncodeToString(sum[:]), nil
+	return providers.TranscriptCheckpoint(f, n)
 }
 
 func dedupeStrings(list []string) []string {
