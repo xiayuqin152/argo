@@ -391,7 +391,7 @@ func (l *taskLocations) includes(t *providers.TaskMeta) bool {
 	if l.teamRuns != nil && !l.teamRuns[t.Run] {
 		return false
 	}
-	inside, _ := matchTaskWorkspace(t, func(path string) (bool, error) {
+	inside, _ := matchTaskWorkspace(t, l.wsID, func(path string) (bool, error) {
 		return l.contains(path), nil
 	})
 	if !inside || l.teamRuns != nil || t.Run == "" {
@@ -420,7 +420,10 @@ func (l *taskLocations) includes(t *providers.TaskMeta) bool {
 
 func (l *taskLocations) scoped() bool { return l.teamRuns != nil || l.parent != nil }
 
-func matchTaskWorkspace(t *providers.TaskMeta, contains func(string) (bool, error)) (bool, error) {
+func matchTaskWorkspace(t *providers.TaskMeta, wsID string, contains func(string) (bool, error)) (bool, error) {
+	if t.WorkspaceID != "" && t.WorkspaceID != wsID {
+		return false, nil
+	}
 	w := t.Worktree
 	if w == nil {
 		return contains(t.Workdir)
@@ -450,7 +453,7 @@ func taskCheckoutMatches(w *providers.TaskWorktree, checkout string) bool {
 		return false
 	}
 	admin, common, ok := gitx.Dirs(checkout)
-	if !ok || admin == common || !gitx.IsGitDir(admin, common) {
+	if !ok || admin == common || !w.MatchesCheckoutPath(checkout, admin) || !gitx.IsGitDir(admin, common) {
 		return false
 	}
 	head, ok := gitx.ReadGitFile(filepath.Join(admin, "HEAD"))

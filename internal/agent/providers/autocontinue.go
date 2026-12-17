@@ -155,7 +155,7 @@ func followAutoContinueWith(id string, lookup *AutoStateLookup) (TaskMeta, error
 func continuationIdentity(orig, next TaskMeta) bool {
 	return orig.sameProfile(next.Profile, next.CLI, next.Engine, next.ProfileAlias, next.NamedAlias) &&
 		next.SessionID == orig.SessionID && next.Autonomy == orig.Autonomy && SameSessionDir(next.NativeHome, orig.NativeHome) &&
-		next.Run == orig.Run && next.Role == orig.Role && slices.Equal(next.AddDirs, orig.AddDirs)
+		next.Run == orig.Run && next.WorkspaceID == orig.WorkspaceID && next.Role == orig.Role && slices.Equal(next.AddDirs, orig.AddDirs)
 }
 
 func isAutomaticSuccessor(orig, next TaskMeta) bool {

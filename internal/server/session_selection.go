@@ -53,21 +53,12 @@ func manualSessionSource(ms providers.ManualSession) string {
 // Only an ambiguous ID needs a profile's engine/home to select its source;
 // launch callers still validate the target CLI after this lookup.
 func (s *Server) lookupSession(ctx context.Context, engine, id, profile, source string) (sessions.Session, bool, error) {
-	s.addProfileHomes()
-	return s.lookupSessionWithEnv(ctx, engine, id, profile, source, s.loginEnvSnapshot(), findProfile)
+	env := s.loginEnvSnapshot()
+	s.sessions.SetProfileHomes(sessionHomeProfiles(), env)
+	return s.lookupSessionWithEnv(ctx, engine, id, profile, source, env, findProfile)
 }
 
 func (s *Server) lookupSessionWithEnv(ctx context.Context, engine, id, profile, source string, env []string, find func(string) (model.Profile, error)) (sessions.Session, bool, error) {
-	// The index starts with the daemon's environment. Include homes from
-	// this login before scanning, including when no engine was specified.
-	if len(env) != 0 {
-		for _, name := range []string{"claude", "codex"} {
-			if engine == "" || engine == name {
-				home, _ := providers.NativeHomePath(model.Profile{Engine: name}, env)
-				s.sessions.AddHome(name, home)
-			}
-		}
-	}
 	return lookupSessionSource(engine, profile, source, func(selection sessions.Selection) (sessions.Session, bool, error) {
 		return s.sessions.Lookup(ctx, engine, id, selection)
 	}, find, env)
@@ -76,11 +67,12 @@ func (s *Server) lookupSessionWithEnv(ctx context.Context, engine, id, profile, 
 // Detail reads select only published records; Lookup would refresh the
 // persistent index. Adding configured homes changes process-local inputs only.
 func (s *Server) lookupSessionReadOnly(_ context.Context, engine, id, profile, source string) (sessions.Session, bool, error) {
-	s.addProfileHomes()
+	env := s.loginEnvSnapshot()
+	homes := s.sessions.SetProfileHomes(sessionHomeProfiles(), env)
 	list, _ := s.sessions.Snapshot()
 	return lookupSessionSource(engine, profile, source, func(selection sessions.Selection) (sessions.Session, bool, error) {
-		return s.sessions.SelectSnapshot(list, engine, id, selection)
-	}, findSnapshotProfile, s.loginEnvSnapshot())
+		return homes.Select(list, engine, id, selection)
+	}, findSnapshotProfile, env)
 }
 
 // An external detail can be present in the index, the observed report, or
@@ -100,9 +92,15 @@ func (s *Server) lookupExternalSessionReadOnly(engine, id, profile, source strin
 		}
 		readable[key] = readable[key] || bound
 	}
+	var homesResolved bool
+	var homes sessions.HomeSet
 	for _, record := range indexed {
 		if record.ID == id {
-			add(record, s.sessions.HasHome(record))
+			if !homesResolved {
+				homes = s.sessions.HomeSet()
+				homesResolved = true
+			}
+			add(record, homes.Has(record))
 		}
 	}
 	if s.external != nil {

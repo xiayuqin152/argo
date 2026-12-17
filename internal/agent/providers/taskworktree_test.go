@@ -370,6 +370,37 @@ func TestTaskWorkdirRedirectWhileQueued(t *testing.T) {
 	}
 }
 
+func TestAdoptedWorktreeRedirectWhileWaitingForDependency(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	taskTestScript(t, filepath.Join(e.dir, "claude"), "exit 0")
+	a, b := filepath.Join(e.dir, "a"), filepath.Join(e.dir, "b")
+	gitFixture(t, e.repo, "worktree", "add", "-qb", "one", a)
+	gitFixture(t, e.repo, "worktree", "add", "-qb", "two", b)
+	dep := TaskMeta{ID: "prerequisite", Status: TaskRunning, RunnerPID: os.Getpid(), Autonomy: AutonomyReadonly, Created: time.Now()}
+	writeTaskFixture(t, dep, "first")
+	queued, err := StartTaskSpec(TaskSpec{CLI: "claude", Workdir: a, AdoptWorktree: true, Prompt: "second",
+		Autonomy: AutonomyReadonly, After: []string{dep.ID}}, e.runner)
+	if err != nil || queued.Status != TaskQueued || queued.QueueReason != QueueAfter {
+		t.Fatalf("dependent: %s %s (%v)", queued.Status, queued.QueueReason, err)
+	}
+	// Move the branch to an existing checkout in the same repository.
+	gitFixture(t, a, "checkout", "--detach", "-q")
+	gitFixture(t, b, "checkout", "-q", "one")
+	gitFixture(t, e.repo, "worktree", "move", a, a+".moved")
+	gitFixture(t, e.repo, "worktree", "move", b, a)
+	dep.Status = TaskDone
+	dep.Coordination = &TaskCoordination{NativeComplete: true}
+	dep.Report = &TaskReport{Status: "done", Summary: "ready", Verified: []VerifiedStep{{Cmd: "fixture", OK: true}}}
+	writeTaskFixture(t, dep, "first")
+	done, err := waitTask(queued.ID, 10*time.Second)
+	if err != nil || done.Status != TaskFailed || done.PID != 0 || !strings.Contains(done.Error, "工作树已被替换") {
+		t.Fatalf("redirected launch: %s pid=%d %s (%v)", done.Status, done.PID, done.Error, err)
+	}
+}
+
 func TestTaskWorktreeReuseBarePrimary(t *testing.T) {
 	if isolate(t) {
 		return

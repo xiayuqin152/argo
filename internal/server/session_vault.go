@@ -341,9 +341,12 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	s.addProfileHomes()
+	homeSet := s.addProfileHomes()
 	s.sessions.Refresh(s.ctx, q.Get("refresh") == "1")
 	list, status := s.sessions.Snapshot()
+	if homeSet.Changed {
+		list = homeSet.Filter(list)
+	}
 	gen := status.Generation
 	attribution, err := s.vaultDecorator().index()
 	if err != nil {

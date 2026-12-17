@@ -111,19 +111,21 @@ func (s *Server) editAgentProfile(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	switch body.Action {
+	case "hide", "show", "set", "models", "fallback":
+		if err := s.waitForLoginPath(r.Context()); err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	var err error
 	switch body.Action {
 	case "fallback":
-		err = providers.SetFallbackModels(body.Command, body.FallbackModels)
+		err = providers.SetFallbackModelsContext(r.Context(), body.Command, body.FallbackModels)
 	case "models":
-		err = providers.SetModels(body.Command, body.Models)
+		err = providers.SetModelsContext(r.Context(), body.Command, body.Models)
 	default:
-		if body.Action == "hide" || body.Action == "show" || body.Action == "set" {
-			err = s.waitForLoginPath(r.Context())
-		}
-		if err == nil {
-			err = providers.EditProfileContext(r.Context(), body.Action, body.Command, body.ProfileEdit)
-		}
+		err = providers.EditProfileContext(r.Context(), body.Action, body.Command, body.ProfileEdit)
 	}
 	if err != nil {
 		fail(w, err)

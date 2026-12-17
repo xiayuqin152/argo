@@ -33,9 +33,10 @@ const (
 	pendingLaunchFile    = "launch-pending.json"
 	pendingLaunchVersion = 1
 	// Older servers leave unsupported records untouched instead of silently
-	// dropping the viewer requirement (v2) or opening images (v3).
-	pendingViewerVersion = 2
-	pendingImagesVersion = 3
+	// dropping viewer intent (v2), images (v3) or checkout identity (v4).
+	pendingViewerVersion   = 2
+	pendingImagesVersion   = 3
+	pendingCheckoutVersion = 4
 
 	launchWaiting   = "waiting"   // the initialisation is still running
 	launchBlocked   = "blocked"   // it failed, or the launch itself failed (Error)
@@ -57,6 +58,7 @@ type pendingLaunch struct {
 	ID       string       `json:"id"` // also the run id of the Agent it starts
 	Created  time.Time    `json:"created"`
 	Worktree string       `json:"worktree"`
+	GitDir   string       `json:"gitDir,omitempty"`
 	Request  agentRequest `json:"request"`
 	// Engine/Command of the profile when it was asked for: the placeholder's
 	// logo and label without reading the profiles again.
@@ -167,7 +169,7 @@ func (h *launchHub) load() {
 		if err != nil {
 			continue
 		}
-		if err := json.Unmarshal(b, &rec); err != nil || rec.Version < pendingLaunchVersion || rec.Version > pendingImagesVersion || rec.ID != e.Name() {
+		if err := json.Unmarshal(b, &rec); err != nil || rec.Version < pendingLaunchVersion || rec.Version > pendingCheckoutVersion || rec.ID != e.Name() {
 			// Kept on disk untouched: a newer loomd may know it (D68).
 			log.Printf("pending launch %s: unreadable record left in place: %v", e.Name(), err)
 			continue
@@ -260,7 +262,9 @@ func (h *launchHub) add(w http.ResponseWriter, req agentRequest, p model.Profile
 		}
 	}
 	rec := &pendingLaunch{Version: pendingLaunchVersion, ID: store.NewID(), Created: time.Now().UTC(), Worktree: st.Worktree, Request: req, Engine: p.Engine, Command: p.Command, State: launchWaiting}
-	if len(req.Images) > 0 {
+	if st.GitDir != "" {
+		rec.Version, rec.GitDir = pendingCheckoutVersion, st.GitDir
+	} else if len(req.Images) > 0 {
 		rec.Version = pendingImagesVersion
 	} else if req.AwaitViewer && p.Engine == "codex" {
 		rec.Version = pendingViewerVersion
@@ -293,13 +297,38 @@ func (h *launchHub) changed(ws string) {
 	h.s.agents.publish(agentEvent{WS: ws, Launch: true})
 }
 
+// The request may name a symlink. A retry must still belong to the checkout
+// whose initialisation held the launch, even inside the same workspace.
+func (r *pendingLaunch) checkout() (worktreesetup.Checkout, error) {
+	c, err := worktreesetup.Resolve(r.Request.CWD)
+	if r.Worktree == "" && r.Version < pendingCheckoutVersion {
+		// Unbound legacy requests use StatusForDir's ordinary-directory semantics.
+		return c, nil
+	}
+	if err != nil {
+		return worktreesetup.Checkout{}, fmt.Errorf("无法确认启动目录所属的工作树：%w", err)
+	}
+	if !c.Worktree || c.Path != r.Worktree || r.Version >= pendingCheckoutVersion && c.GitDir != r.GitDir {
+		return worktreesetup.Checkout{}, errors.New("启动目录已不在原工作树中，请恢复目录或取消后重新启动")
+	}
+	return c, nil
+}
+
+func (r *pendingLaunch) setupStatus() (worktreesetup.Status, error) {
+	c, err := r.checkout()
+	if err != nil {
+		return worktreesetup.Status{Worktree: r.Worktree, State: worktreesetup.StateUnknown, Error: err.Error()}, err
+	}
+	return c.Status(), nil
+}
+
 // viewOf is rec's API view; with st nil it reads the setup status, so it is
 // never called under h.mu then.
 func (h *launchHub) viewOf(rec *pendingLaunch, st *worktreesetup.Status) launchView {
 	r := rec.Request
 	v := launchView{ID: rec.ID, WS: r.WS, CWD: r.CWD, Worktree: rec.Worktree, Profile: r.Profile, Engine: rec.Engine, Command: rec.Command, Context: r.Context, Leader: r.Leader, Prompt: r.Prompt, State: rec.State, Error: rec.Error, Created: rec.Created}
 	if st == nil {
-		cur, _ := worktreesetup.StatusForDir(r.CWD)
+		cur, _ := rec.setupStatus()
 		st = &cur
 	}
 	v.Setup = st
@@ -324,8 +353,9 @@ func (h *launchHub) step() bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		st, _ := worktreesetup.StatusForDir(r.Request.CWD)
+		st, setupErr := r.setupStatus()
 		next := launchLaunching
+		reason := ""
 		switch st.State {
 		case worktreesetup.StatePending, worktreesetup.StateRunning:
 			still = true
@@ -334,6 +364,9 @@ func (h *launchHub) step() bool {
 			// Unknown (unreadable state file, BG88-01) holds the launch like
 			// a failure: the initialisation may still be running.
 			next = launchBlocked
+			if setupErr != nil {
+				reason = setupErr.Error()
+			}
 		}
 		h.mu.Lock()
 		// An action may have replaced the record while we read setup status.
@@ -341,7 +374,7 @@ func (h *launchHub) step() bool {
 			h.mu.Unlock()
 			continue
 		}
-		err := h.setStateLocked(r, next, "")
+		err := h.setStateLocked(r, next, reason)
 		current := h.recs[r.ID]
 		h.mu.Unlock()
 		if err != nil {
@@ -361,6 +394,10 @@ func (h *launchHub) step() bool {
 func (h *launchHub) launch(ctx context.Context, r *pendingLaunch) (terminalView, error) {
 	req := r.Request
 	launch, err := h.s.resolveAgent(ctx, &req)
+	if err == nil {
+		// Resolution can wait for the login environment.
+		_, err = r.checkout()
+	}
 	var view terminalView
 	if err == nil {
 		info, lerr := h.s.startAgent(ctx, r.ID, true, req, launch)
@@ -468,6 +505,29 @@ func (h *launchHub) lockAction(w http.ResponseWriter, r *http.Request) *pendingL
 	return rec
 }
 
+// Retry and skip may run or cancel setup before resolveAgent checks the
+// workspace. Cancellation of the pending request itself must stay available.
+func (h *launchHub) lockSetup(w http.ResponseWriter, r *http.Request) (*pendingLaunch, worktreesetup.Status) {
+	rec := h.lockAction(w, r)
+	if rec == nil {
+		return nil, worktreesetup.Status{}
+	}
+	if req := rec.Request; req.WS != "" || rec.Worktree != "" {
+		if _, err := h.s.terminalLaunchCWD(req.WS, req.CWD, req.Context); err != nil {
+			h.mu.Unlock()
+			fail(w, err)
+			return nil, worktreesetup.Status{}
+		}
+	}
+	st, err := rec.setupStatus()
+	if err != nil {
+		h.mu.Unlock()
+		writeError(w, http.StatusConflict, err)
+		return nil, worktreesetup.Status{}
+	}
+	return rec, st
+}
+
 func launchGone(w http.ResponseWriter) {
 	writeJSON(w, http.StatusNotFound, map[string]any{"error": "这个待启动的 Agent 已不存在（已启动或已取消）", "code": "launch_gone"})
 }
@@ -499,7 +559,7 @@ func (s *Server) cancelLaunch(w http.ResponseWriter, r *http.Request) {
 // is stopped first, so the Agent never runs beside it (v1.43 rule).
 func (s *Server) skipLaunch(w http.ResponseWriter, r *http.Request) {
 	h := s.launches
-	prev := h.lockAction(w, r)
+	prev, setup := h.lockSetup(w, r)
 	if prev == nil {
 		return
 	}
@@ -516,7 +576,7 @@ func (s *Server) skipLaunch(w http.ResponseWriter, r *http.Request) {
 	rec := h.recs[prev.ID]
 	h.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	st, err := worktreesetup.Cancel(ctx, rec.Request.CWD)
+	st, err := worktreesetup.Cancel(ctx, setup.Worktree)
 	cancel()
 	if err == nil && (st.State == worktreesetup.StatePending || st.State == worktreesetup.StateRunning) {
 		err = errors.New("初始化没有在 15 秒内停下")
@@ -546,11 +606,11 @@ func (s *Server) skipLaunch(w http.ResponseWriter, r *http.Request) {
 // meanwhile never has an initialisation started beside its Agent.
 func (s *Server) retryLaunch(w http.ResponseWriter, r *http.Request) {
 	h := s.launches
-	rec := h.lockAction(w, r)
+	rec, st := h.lockSetup(w, r)
 	if rec == nil {
 		return
 	}
-	if st, _ := worktreesetup.StatusForDir(rec.Request.CWD); st.State == worktreesetup.StateFailed {
+	if st.State == worktreesetup.StateFailed {
 		// Claim on disk before starting another setup. If the daemon stops
 		// before it can save waiting, recovery leaves the launch blocked.
 		if err := h.setStateLocked(rec, launchLaunching, ""); err != nil {
@@ -559,7 +619,7 @@ func (s *Server) retryLaunch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		claimed := h.recs[rec.ID]
-		if _, err := worktreesetup.Retry(rec.Request.CWD); err != nil && !errors.Is(err, worktreesetup.ErrConflict) {
+		if _, err := worktreesetup.Retry(st.Worktree); err != nil && !errors.Is(err, worktreesetup.ErrConflict) {
 			saveErr := h.setStateLocked(claimed, rec.State, rec.Error)
 			h.mu.Unlock()
 			if saveErr != nil {

@@ -18,10 +18,14 @@ func TestEditImportedProfileByListedCommand(t *testing.T) {
 	}
 	f := newCLIFixture(t)
 	f.script("claude", "echo local-logs\n")
-	f.script("persona", "exec claude \"$@\"\n")
+	f.script("persona", "printf '%s\\n' \"$0\"\nexec claude \"$@\"\n")
 	f.script("another", "exec claude \"$@\"\n")
 	f.shell(`echo "alias persona='codex'"`)
-	path := filepath.Join(f.dir, "persona")
+	// The wrapper can select an account by its invocation name.
+	path := filepath.Join(t.TempDir(), "account link")
+	if err := os.Symlink(filepath.Join(f.dir, "persona"), path); err != nil {
+		t.Fatal(err)
+	}
 	config, err := ConfigPath()
 	if err != nil {
 		t.Fatal(err)
@@ -44,16 +48,26 @@ func TestEditImportedProfileByListedCommand(t *testing.T) {
 		}
 	}
 	checkShell()
+	if err := SetModels("persona", []string{"cold"}); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := ConfiguredProfiles(); err != nil || len(list) != 3 || len(list[0].Models) != 0 || !slices.Equal(list[1].Models, []string{"cold"}) {
+		t.Errorf("cold model edit did not target the imported file: %+v, %v", list, err)
+	}
 	RescanCLIs()
 	p, err := TaskProfile("persona")
-	if err != nil || p.Name != "Local" || p.Path != path || p.Command != "persona" || p.Alias {
+	if err != nil || p.Name != "Local" || p.Command != "persona" || p.Alias {
 		t.Fatalf("wrong file profile: %+v, %v", p, err)
 	}
-	if out, err := BackgroundLogs(t.Context(), p, "job"); err != nil || string(out) != "local-logs\n" {
+	if out, err := BackgroundLogs(t.Context(), p, "job"); err != nil || p.Path != path || string(out) != path+"\nlocal-logs\n" {
 		t.Fatalf("local executable returned %q, %v", out, err)
 	}
 	args := []string{"--model", "local"}
 	if err := EditProfile("set", p.Command, ProfileEdit{Args: &args}); err != nil {
+		t.Fatal(err)
+	}
+	name := "Renamed"
+	if err := EditProfile("set", p.Command, ProfileEdit{Name: &name}); err != nil {
 		t.Fatal(err)
 	}
 	if err := SetModels(p.Command, []string{"reserved"}); !errors.Is(err, ErrModelConflict) {
@@ -67,7 +81,7 @@ func TestEditImportedProfileByListedCommand(t *testing.T) {
 	}
 	checkShell()
 	list, err := ConfiguredProfiles()
-	if err != nil || len(list) != 3 || !list[0].Alias || list[1].Command != path || list[1].Alias ||
+	if err != nil || len(list) != 3 || !list[0].Alias || list[1].Command != path || list[1].Name != name || list[1].Alias ||
 		!slices.Equal(list[1].Args, args) || !slices.Equal(list[1].Models, []string{"local"}) || !slices.Equal(list[1].FallbackModels, []string{"backup"}) {
 		t.Fatalf("edited profiles: %+v, %v", list, err)
 	}
@@ -76,6 +90,61 @@ func TestEditImportedProfileByListedCommand(t *testing.T) {
 	}
 	if list, err := ConfiguredProfiles(); err != nil || len(list) != 2 || !list[0].Alias || list[1].Command != path {
 		t.Fatalf("clearing models left a path override: %+v, %v", list, err)
+	}
+	// Two accounts can invoke the same file under different names. An
+	// absolute command names that exact configuration entry.
+	shared := model.Profile{Name: "Shared", Engine: "claude", Command: "persona"}
+	second := model.Profile{Name: "Second", Engine: "claude", Command: filepath.Join(f.dir, "persona"), NativeHome: t.TempDir()}
+	if err := ImportProfiles([]model.Profile{shared, second}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetModels(second.Command, []string{"wrong"}); !errors.Is(err, ErrInvalidModels) {
+		t.Errorf("validated an own-home edit against a shared profile: %v", err)
+	}
+	if err := SetFallbackModels(second.Command, []string{"alternate"}); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := ConfiguredProfiles(); err != nil || len(list) != 4 || !slices.Equal(list[1].FallbackModels, []string{"backup"}) ||
+		len(list[2].FallbackModels) != 0 || len(list[3].Models) != 0 || !slices.Equal(list[3].FallbackModels, []string{"alternate"}) {
+		t.Errorf("absolute edit changed the other account: %+v, %v", list, err)
+	}
+}
+
+func TestModelEditThroughFileLinkWithShellAlias(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newCLIFixture(t)
+	f.script("cc", "exec claude \"$@\"\n")
+	f.script("claude", "echo fixture\n")
+	path := filepath.Join(f.dir, "persona")
+	if err := os.Symlink("cc", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("claude", filepath.Join(f.dir, "plain")); err != nil {
+		t.Fatal(err)
+	}
+	f.shell(`echo "alias persona='codex'"`)
+	if err := ImportProfiles([]model.Profile{{Name: "Local", Command: path, Engine: "claude"}}); err != nil {
+		t.Fatal(err)
+	}
+	RescanCLIs()
+	if err := SetModels("persona", []string{"local"}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := ConfiguredProfiles()
+	if err != nil || len(list) != 1 || list[0].Alias || !slices.Equal(list[0].Models, []string{"local"}) {
+		t.Fatalf("link edit converted the file to a shell alias: %+v, %v", list, err)
+	}
+	list[0].Command = "persona"
+	list = append(list, model.Profile{Name: "Direct", Engine: "claude", Command: "plain"})
+	if err := ImportProfiles(list); err != nil {
+		t.Fatal(err)
+	}
+	for _, configured := range list {
+		if p, err := TaskProfile(configured.Command); err != nil || p.Path != filepath.Join(f.dir, configured.Command) || p.Alias {
+			t.Errorf("configured link %s lost at launch: %+v, %v", configured.Command, p, err)
+		}
 	}
 }
 

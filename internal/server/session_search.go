@@ -123,7 +123,7 @@ func (s *Server) searchSessions(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 
-	s.addProfileHomes()
+	homes := s.addProfileHomes()
 	ctx, cancel := context.WithTimeout(r.Context(), sessionSearchTimeout)
 	defer cancel()
 	snap, status := s.sessions.Snapshot()
@@ -135,7 +135,7 @@ func (s *Server) searchSessions(w http.ResponseWriter, r *http.Request) {
 		opts.Candidates = s.liveSearchCandidates(liveIdx, wsID, engine, snap, owners)
 	} else {
 		opts.Include = include
-		if !status.Updated.IsZero() || len(snap) > 0 {
+		if !homes.Changed && (!status.Updated.IsZero() || len(snap) > 0) {
 			opts.Cached = true
 			if s.ctx != nil {
 				s.sessions.Refresh(s.ctx, false)

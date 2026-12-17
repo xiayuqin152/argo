@@ -254,7 +254,7 @@ func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, w
 				continue
 			}
 		}
-		v := attentionRace{ID: r.ID, Settled: r.Settled}
+		v := attentionRace{ID: r.ID, WS: r.WorkspaceID, Settled: r.Settled}
 		if r.Settled { // the texts of the one notice; a running race has none
 			v.Failed = r.Success == 0
 			v.Title, v.Body = "同题对比 "+r.ID+"："+r.Headline(), "可以对比了"
@@ -262,7 +262,7 @@ func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, w
 				v.Body += "；检查：" + c
 			}
 		}
-		if r.Run != "" {
+		if v.WS == "" && r.Run != "" {
 			if !termsFetched {
 				termsFetched = true
 				if s.PTY != nil {
@@ -271,11 +271,15 @@ func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, w
 					}
 				}
 			}
-			if wsID, wsName, ok := s.raceRunWorkspace(r.Run, terms, wsMap); ok {
-				v.WS, v.Workspace = wsID, wsName
-			}
+			v.WS = s.raceRunWorkspace(r.Run, terms)
 		}
-		if v.WS == "" && r.Repo != "" {
+		if v.WS != "" {
+			if wsMap != nil {
+				v.Workspace = wsMap[v.WS].Name
+			} else {
+				v.Workspace = s.workspaceName(v.WS)
+			}
+		} else if r.Repo != "" {
 			if wsList != nil {
 				for _, ws := range wsList {
 					if p, _, _ := backgroundLocation(ws, r.Repo); p != "" {
@@ -292,34 +296,19 @@ func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, w
 	return &out
 }
 
-func (s *Server) raceRunWorkspace(run string, terms map[string]ptyd.Info, wsMap map[string]workspace.Workspace) (wsID, wsName string, ok bool) {
+func (s *Server) raceRunWorkspace(run string, terms map[string]ptyd.Info) string {
 	if info, has := terms[run]; has && info.WS != "" {
-		wsID = info.WS
+		return info.WS
 	}
-	if wsID == "" {
-		if s.agents != nil {
-			if id, found := s.agents.residentWorkspace(run); found {
-				wsID = id
-			} else if m, err := store.ManifestReadOnly(run); err == nil {
-				wsID = m.WorkspaceID
-			}
-		} else if m, err := store.ManifestReadOnly(run); err == nil {
-			wsID = m.WorkspaceID
+	if s.agents != nil {
+		if id, found := s.agents.residentWorkspace(run); found {
+			return id
 		}
 	}
-	if wsID == "" {
-		return "", "", false
+	if m, err := store.ManifestReadOnly(run); err == nil {
+		return m.WorkspaceID
 	}
-	if wsMap != nil {
-		if ws, exists := wsMap[wsID]; exists {
-			wsName = ws.Name
-		}
-	} else if s.WS != nil {
-		if ws, err := s.WS.Get(wsID); err == nil {
-			wsName = ws.Name
-		}
-	}
-	return wsID, wsName, true
+	return ""
 }
 
 // WorkspaceOf names the first workspace with a root holding path; "" when none.

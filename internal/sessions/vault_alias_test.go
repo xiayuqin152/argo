@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"loom/internal/agent/model"
 )
 
 // A native home reached through a symlink alias must be indexed once. Two
@@ -98,5 +100,88 @@ func TestTranscriptAliasIsNotDiscovered(t *testing.T) {
 		if row.Transcript != paths[row.Engine] {
 			t.Fatalf("indexed alias %q", row.Transcript)
 		}
+	}
+}
+
+func TestSetProfileHomesWarmReuseAndSymlinkMigration(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	defaultClaude := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(defaultClaude, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ix.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(filepath.Dir(home), "claude-alias")
+	if err := os.Symlink(defaultClaude, alias); err != nil {
+		t.Fatal(err)
+	}
+	// Declaring a profile or symlink spelling of the already-scanned default
+	// home keeps the warm snapshot without requesting a rescan.
+	for _, nativeHome := range []string{defaultClaude, alias} {
+		hs := ix.SetProfileHomes([]model.Profile{{Engine: "claude", NativeHome: nativeHome}}, []string{"HOME=" + home})
+		if hs.Changed {
+			t.Fatalf("same physical home %q reported Changed=true", nativeHome)
+		}
+		ix.vaultMu.Lock()
+		dirty := ix.vaultDirty
+		ix.vaultMu.Unlock()
+		if dirty {
+			t.Fatalf("same physical home %q dirtied warm vault", nativeHome)
+		}
+	}
+	// Retargeting the symlink without changing the profile string must detect
+	// the new physical home and mark the vault dirty.
+	other := filepath.Join(t.TempDir(), "other-claude")
+	writeFile(t, filepath.Join(other, "projects", "-work", "migrated.jsonl"),
+		`{"type":"user","sessionId":"migrated","cwd":"/work","message":{"role":"user","content":"hello"}}`+"\n")
+	if err := os.Symlink(other, alias+".next"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(alias+".next", alias); err != nil {
+		t.Fatal(err)
+	}
+	hs := ix.SetProfileHomes([]model.Profile{{Engine: "claude", NativeHome: alias}}, []string{"HOME=" + home})
+	if !hs.Changed {
+		t.Fatal("moved symlink did not report Changed=true")
+	}
+	if err := ix.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := ix.Snapshot()
+	if len(snap) != 1 || snap[0].ID != "migrated" {
+		t.Fatalf("migrated snapshot = %+v", snap)
+	}
+	// Removing the profile drops its rows via HomeSet.Filter even before rescan.
+	withdrawn := ix.SetProfileHomes(nil, []string{"HOME=" + home})
+	if !withdrawn.Changed {
+		t.Fatal("removed profile did not report Changed=true")
+	}
+	if kept := withdrawn.Filter(snap); len(kept) != 0 {
+		t.Fatalf("withdrawn profile survived Filter: %+v", kept)
+	}
+	// Joining an in-flight scan with unchanged homes does not poison vaultDirty;
+	// changing homes mid-scan does.
+	ix.mu.Lock()
+	ix.beginVaultScan()
+	ix.scanningClaude, ix.scanningCodex = ix.homes()
+	ix.mu.Unlock()
+	ix.SetProfileHomes(nil, []string{"HOME=" + home})
+	ix.vaultMu.Lock()
+	unchangedDirty := ix.vaultDirty
+	ix.vaultMu.Unlock()
+	if unchangedDirty {
+		t.Fatal("joining an unchanged in-flight scan set vaultDirty")
+	}
+	ix.SetProfileHomes([]model.Profile{{Engine: "claude", NativeHome: other}}, []string{"HOME=" + home})
+	ix.vaultMu.Lock()
+	changedDirty := ix.vaultDirty
+	ix.vaultMu.Unlock()
+	ix.mu.Lock()
+	ix.scanningClaude, ix.scanningCodex = nil, nil
+	ix.endVaultScan(nil)
+	ix.mu.Unlock()
+	if !changedDirty {
+		t.Fatal("changing homes mid-scan did not set vaultDirty")
 	}
 }

@@ -96,9 +96,10 @@ type Options struct {
 	External func(ctx context.Context) ([]ExternalSession, error)
 	// ExternalInterval is how often External is polled.
 	ExternalInterval time.Duration
-	// WorkspaceOf names the workspace holding a repository, for a race
-	// started without a team run. nil or "" leaves the summary unlinked.
-	WorkspaceOf func(path string) (id, name string)
+	// WorkspaceName resolves an explicit dispatch. WorkspaceOf locates
+	// races that recorded only a repository.
+	WorkspaceName func(id string) string
+	WorkspaceOf   func(path string) (id, name string)
 
 	Logf func(format string, args ...any)
 
@@ -1289,13 +1290,7 @@ func (s *Service) raceMessage(r providers.RaceTally) (Message, bool) {
 	if r.Success == 0 {
 		event = EventTaskFailed
 	}
-	info := AgentInfo{}
-	if r.Run != "" && s.opts.AgentInfo != nil {
-		// Reuse the same display identity the task notifications use.
-		if ai, ok := s.opts.AgentInfo(r.Run); ok {
-			info = ai
-		}
-	}
+	info := s.taskInfo(r.Run, r.WorkspaceID)
 	if info.WS == "" && r.Repo != "" && s.opts.WorkspaceOf != nil {
 		info.WS, info.WSName = s.opts.WorkspaceOf(r.Repo)
 	}
@@ -1321,17 +1316,25 @@ func (s *Service) raceMessage(r providers.RaceTally) (Message, bool) {
 	}, true
 }
 
+func (s *Service) taskInfo(run, ws string) AgentInfo {
+	if run != "" && s.opts.AgentInfo != nil {
+		if ai, ok := s.opts.AgentInfo(run); ok && (ws == "" || ai.WS == ws) {
+			return ai
+		}
+	}
+	info := AgentInfo{WS: ws}
+	if ws != "" && s.opts.WorkspaceName != nil {
+		info.WSName = s.opts.WorkspaceName(ws)
+	}
+	return info
+}
+
 func (s *Service) onTask(t providers.TaskMeta, event string) {
 	name := strings.TrimSpace(t.Name)
 	if name == "" {
 		name = t.ID
 	}
-	info := AgentInfo{}
-	if t.Run != "" && s.opts.AgentInfo != nil {
-		if ai, ok := s.opts.AgentInfo(t.Run); ok {
-			info = ai
-		}
-	}
+	info := s.taskInfo(t.Run, t.WorkspaceID)
 	body := ""
 	if t.Report != nil {
 		body = t.Report.Summary

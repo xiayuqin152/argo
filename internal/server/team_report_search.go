@@ -392,7 +392,7 @@ func taskInWorkspaceContext(ctx context.Context, ws workspace.Workspace, task pr
 }
 
 func taskInWorkspaceContextCached(ctx context.Context, ws workspace.Workspace, task providers.TaskMeta, cache map[string]error) (bool, error) {
-	return matchTaskWorkspace(&task, func(path string) (bool, error) {
+	return matchTaskWorkspace(&task, ws.ID, func(path string) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}

@@ -153,6 +153,7 @@ func (a Allocation) PortRange() string {
 // Status is the API/CLI view of one worktree's initialisation.
 type Status struct {
 	Worktree  string     `json:"worktree"`
+	GitDir    string     `json:"-"` // linked checkout observed by StatusForDir
 	Repo      string     `json:"repo,omitempty"`
 	State     string     `json:"state"`
 	Port      int        `json:"port,omitempty"`
@@ -307,6 +308,7 @@ func writeState(path string, f file) error {
 // Checkout describes the selected directory's repository identity.
 type Checkout struct {
 	Path     string // the directory itself (real path)
+	GitDir   string // real Git administration directory of this checkout
 	Repo     string // real primary checkout
 	Worktree bool   // a linked worktree
 }
@@ -339,7 +341,7 @@ func Resolve(path string) (Checkout, error) {
 		}
 		return Checkout{}, fmt.Errorf("%w：%s 不是 git 仓库：%v", ErrInvalid, path, err)
 	}
-	return Checkout{Path: c.Path, Repo: c.Primary, Worktree: c.Linked}, nil
+	return Checkout{Path: c.Path, GitDir: c.GitDir, Repo: c.Primary, Worktree: c.Linked}, nil
 }
 
 // checkoutRoot walks up from dir to the nearest directory with a .git entry.
@@ -821,7 +823,17 @@ func StatusForDir(dir string) (Status, bool) {
 	if err != nil || !c.Worktree {
 		return Status{State: StateNone}, false
 	}
-	return statusOf(c.Path), true
+	return c.Status(), true
+}
+
+// Status reads setup for an already resolved checkout.
+func (c Checkout) Status() Status {
+	if !c.Worktree {
+		return Status{State: StateNone}
+	}
+	st := statusOf(c.Path)
+	st.GitDir = c.GitDir
+	return st
 }
 
 func statusOf(worktree string) Status {

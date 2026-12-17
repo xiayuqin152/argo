@@ -30,6 +30,9 @@ type TaskWorktree struct {
 	BaseCommit string     `json:"base_commit"` // resolved commit of Base
 	Path       string     `json:"path"`        // the worktree directory
 	RemovedAt  *time.Time `json:"removed_at,omitempty"`
+	// GitDir identifies the linked checkout even if another worktree takes
+	// over both its old directory and its branch.
+	GitDir string `json:"git_dir,omitempty"`
 	// Sparse is the directory set this checkout was created with (2026-11);
 	// empty means a full checkout. The live state is git's own
 	// (core.sparseCheckout per worktree).
@@ -40,6 +43,31 @@ type TaskWorktree struct {
 	// changes are measured from the merge-base of Base and Branch at read
 	// time: such branches are often reset onto a newer base between rounds.
 	Adopted bool `json:"adopted,omitempty"`
+}
+
+func (w *TaskWorktree) recordCheckout() error {
+	c, err := discover.Inspect(w.Path)
+	if err != nil {
+		return err
+	}
+	if !c.Linked {
+		return fmt.Errorf("%s 不是已登记的 Git 工作树", w.Path)
+	}
+	w.GitDir = c.GitDir
+	return nil
+}
+
+// MatchesCheckoutPath checks the resolved root and its Git registration.
+// Only a managed worktree can have an alias in its configured root.
+func (w *TaskWorktree) MatchesCheckoutPath(root, admin string) bool {
+	if w.Adopted && root != w.Path {
+		return false
+	}
+	if w.GitDir == "" {
+		return true
+	}
+	real, err := filepath.EvalSymlinks(admin)
+	return err == nil && real == w.GitDir
 }
 
 // baseOf is the commit w's changes are measured from: the recorded base
@@ -144,7 +172,11 @@ func planAdoptedWorktree(dir, base string) (*TaskWorktree, error) {
 	if err != nil || commit == "" {
 		return nil, fmt.Errorf("分支 %s 和 base %s 没有共同祖先；用 --base 指定它的来源分支", branch, base)
 	}
-	return &TaskWorktree{Repo: repo, Branch: branch, Base: base, BaseCommit: commit, Path: dir, Adopted: true}, nil
+	w := &TaskWorktree{Repo: repo, Branch: branch, Base: base, BaseCommit: commit, Path: dir, Adopted: true}
+	if err := w.recordCheckout(); err != nil {
+		return nil, err
+	}
+	return w, nil
 }
 
 // TaskWithFile is one shared-rule file prepended to a task prompt.
@@ -442,6 +474,9 @@ func createTaskWorktree(w *TaskWorktree) error {
 // freshly created checkout. A failure is explicit and includes the log tail;
 // the caller removes the worktree and never starts the Agent.
 func prepareTaskWorktree(w *TaskWorktree, skip bool) error {
+	if err := w.recordCheckout(); err != nil {
+		return err
+	}
 	if skip {
 		_, err := worktreesetup.Skip(w.Repo, w.Path)
 		return err
@@ -657,6 +692,9 @@ func checkReusableWorktree(w *TaskWorktree) error {
 	checkout, err := discover.Inspect(want)
 	if err != nil || !checkout.Linked || !filepath.IsAbs(w.Repo) || !paths.SameDir(checkout.Common, common) {
 		return fmt.Errorf("无法确认工作树 %s 属于登记仓库 %s", w.Path, w.Repo)
+	}
+	if !w.MatchesCheckoutPath(want, checkout.GitDir) {
+		return fmt.Errorf("任务登记的工作树已被替换：%s", w.Path)
 	}
 	branch, err := taskWorktreeBranch(want)
 	if err != nil {

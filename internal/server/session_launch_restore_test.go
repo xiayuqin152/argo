@@ -182,7 +182,7 @@ echo "alias codex='codex --fixture'"
 	}
 	s.StartAutoAliases()
 	show := argocli.Request{Method: "POST", Path: path, Body: json.RawMessage(`{"action":"show","command":"codex"}`)}
-	for _, action := range []string{"rescan", "launch", "show"} {
+	for _, action := range []string{"rescan", "launch", "show", "models", "fallback"} {
 		ctx, cancel := context.WithCancel(t.Context())
 		wait := &completionWaitPoint{Context: ctx, entered: make(chan struct{})}
 		done := make(chan error, 1)
@@ -193,6 +193,9 @@ echo "alias codex='codex --fixture'"
 				_, err = s.cliRequest(wait, mux, argocli.Request{Method: "GET", Path: path + "?rescan=1"}, cliCaller{})
 			case "show":
 				_, err = s.cliRequest(wait, mux, show, cliCaller{})
+			case "models", "fallback":
+				edit := argocli.Request{Method: "POST", Path: path, Body: json.RawMessage(`{"action":"` + action + `","command":"persona"}`)}
+				_, err = s.cliRequest(wait, mux, edit, cliCaller{})
 			case "launch":
 				_, err = s.resolveAgent(wait, &agentRequest{WS: body.WS, Profile: "persona"})
 			}
@@ -559,12 +562,17 @@ func TestSameIDResumeAndNativeForkLaunchInSelectedHome(t *testing.T) {
 			if err := os.Symlink(home, alias); err != nil {
 				t.Fatal(err)
 			}
-			target.NativeHome, target.Path = alias, ""
-			config, err := json.Marshal(map[string]any{"profiles": []model.Profile{target}})
-			if err != nil {
+			t.Setenv("XDG_CACHE_HOME", t.TempDir())
+			t.Setenv("LOOM_CLI_PATH", filepath.Dir(target.Command))
+			t.Cleanup(providers.WaitDetectedCLIs)
+			link := filepath.Join(t.TempDir(), "account cli")
+			if err := os.Symlink(target.Command, link); err != nil {
 				t.Fatal(err)
 			}
-			write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(config))
+			target.Command, target.NativeHome, target.Path = link, alias, ""
+			if err := providers.ImportProfiles([]model.Profile{target}); err != nil {
+				t.Fatal(err)
+			}
 			data, err := os.ReadFile(previous.Transcript)
 			if err != nil {
 				t.Fatal(err)
@@ -576,29 +584,42 @@ func TestSameIDResumeAndNativeForkLaunchInSelectedHome(t *testing.T) {
 			write(t, filepath.Join(other, rel), string(data))
 			write(t, filepath.Join(other, "source-"+sid), "other")
 			write(t, filepath.Join(home, "source-"+sid), "selected")
-			s.sessions.AddHome(engine, other)
+			s.sessions = sessions.New(sessions.Options{CacheDir: t.TempDir()})
 			key := "CLAUDE_CONFIG_DIR"
 			if engine == "codex" {
 				key = "CODEX_HOME"
 			}
-			t.Setenv(key, other)
+			s.LoginEnv = func() ([]string, error) { return []string{key + "=" + other}, nil }
 			write(t, target.Command, `#!/bin/sh
 set -eu
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --version) echo fixture; exit 0;;
+    --model) model=$2; shift;;
     --resume|resume) mode=resume; session=$2; shift;;
     fork) mode=fork; session=$2; shift;;
     --fork-session) mode=fork;;
   esac
   shift
 done
-printf '%s\n' "$`+key+`" "$mode"
+printf '%s\n' "$0" "$model" "$`+key+`" "$mode"
 exec /bin/cat "$`+key+`/source-$session"
 `)
-			body.Profile = target.Name
-			plan, refused := s.prepareSession(context.Background(), body, sid, false)
+			body.Profile = "Renamed " + engine
+			if err := providers.EditProfile("set", engine, providers.ProfileEdit{Name: &body.Profile}); err != nil {
+				t.Fatal(err)
+			}
+			plan, refused := s.prepareSession(t.Context(), body, sid, false)
 			if refused != nil {
 				t.Fatalf("resume preparation: %v", refused.err)
+			}
+			if rows, _ := s.sessions.Snapshot(); len(rows) != 2 {
+				t.Fatalf("want both profile and login copies, got %+v", rows)
+			}
+			body.Mode = "native"
+			historyFork, refused := s.prepareSession(t.Context(), body, sid, true)
+			if refused != nil {
+				t.Fatalf("native fork preparation: %v", refused.err)
 			}
 			// Claude can bind a transcript in another home. A Codex
 			// binding must stay within the original rollout's home.
@@ -611,33 +632,37 @@ exec /bin/cat "$`+key+`/source-$session"
 					t.Fatal("Codex fork followed a binding outside the recorded home")
 				}
 			}
-			if err := providers.CheckForkHome(previous, target, os.Environ()); err != nil {
+			if err := providers.CheckForkHome(previous, plan.m.Profile, plan.env); err != nil {
 				t.Fatal(err)
 			}
 			fork, err := providers.ForkManifest(previous)
 			if err != nil {
 				t.Fatal(err)
 			}
-			fork.Profile = target
+			fork.Profile = plan.m.Profile
+			forkCLI, err := profileExecutable(fork.Profile)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for _, tc := range []struct {
-				mode string
-				m    model.Manifest
-			}{{"resume", plan.m}, {"fork", fork}} {
+				mode, cli string
+				m         model.Manifest
+			}{{"resume", plan.cli, plan.m}, {"fork", historyFork.cli, historyFork.m}, {"fork", forkCLI, fork}} {
 				if tc.m.NativeHome != home {
 					t.Fatalf("%s recorded home %q, want %q", tc.mode, tc.m.NativeHome, home)
 				}
 				if err := store.Create(tc.m); err != nil {
 					t.Fatal(err)
 				}
-				env := providers.AgentHomeEnvironment(os.Environ(), tc.m)
+				env := providers.AgentHomeEnvironment(plan.env, tc.m)
 				args, err := providers.LaunchArgs(tc.m, "/bin/false", env)
 				if err != nil {
 					t.Fatal(err)
 				}
-				cmd := exec.Command(target.Command, args...)
+				cmd := exec.Command(tc.cli, args...)
 				cmd.Env = env
 				out, err := cmd.CombinedOutput()
-				if want := home + "\n" + tc.mode + "\nselected"; err != nil || string(out) != want {
+				if want := link + "\ncurrent-model\n" + home + "\n" + tc.mode + "\nselected"; err != nil || string(out) != want {
 					t.Fatalf("%s fake CLI: got %q, want %q, err %v", tc.mode, out, want, err)
 				}
 			}
