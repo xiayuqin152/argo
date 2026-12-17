@@ -146,14 +146,15 @@ func newExternalWatch(s *Server) *externalWatch {
 			hcMu.Unlock()
 		}()
 		now := time.Now()
+		var prior sessions.ExternalReport
 		rep, err := live.External(ctx, owned, now, func(rep sessions.ExternalReport) {
 			if ctx.Err() == nil {
-				b.publishLive(project(rep))
+				prior = b.publishLive(project(rep))
 			}
 		})
 		if err == nil {
 			for i := range rep.Sessions {
-				b.observeReply(ctx, &rep.Sessions[i])
+				b.readReply(ctx, &rep.Sessions[i], prior)
 			}
 		}
 		return project(rep), err
@@ -202,12 +203,14 @@ func (b *externalWatch) snapshot() (sessions.ExternalReport, bool, string) {
 }
 
 // publishLive publishes a lock-free Live observation only while a viewer is
-// subscribed. Direct API/notify observations keep their previous semantics.
-func (b *externalWatch) publishLive(rep sessions.ExternalReport) {
+// subscribed. Keep the previous observation for failed native reads, since
+// the fast publication omits replies when the cache is cold.
+func (b *externalWatch) publishLive(rep sessions.ExternalReport) sessions.ExternalReport {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	prior := b.report
 	if len(b.subs) == 0 {
-		return
+		return prior
 	}
 	rep = rep.EnrichFrom(b.report)
 	for i := range rep.Sessions {
@@ -223,6 +226,7 @@ func (b *externalWatch) publishLive(rep sessions.ExternalReport) {
 		}
 	}
 	b.publishLocked(rep, "")
+	return prior
 }
 
 // A cold observer can finish after a newer round. Keep the newest
@@ -472,7 +476,7 @@ func (s *Server) ObserveExternalSessions(ctx context.Context) ([]notify.External
 			continue
 		}
 		out = append(out, notify.ExternalSession{
-			Engine: r.Engine, ID: r.ID, CLI: r.CLI, Title: r.Title, CWD: r.CWD,
+			Engine: r.Engine, ID: r.ID, Source: externalNoticeSource(r), CLI: r.CLI, Title: r.Title, CWD: r.CWD,
 			Status: r.Status, WaitingFor: r.WaitingFor, StatusAt: r.StatusAt, Live: r.Live,
 			WS: ws.ID, WSName: ws.Name, Level: ws.Notify,
 		})
@@ -532,6 +536,12 @@ func (f externalFeed) Open(req events.Request, sink events.Sink) (events.Subscri
 func externalRun(engine, id string) string {
 	b, _ := json.Marshal([]string{engine, id})
 	return "external:" + string(b)
+}
+
+// RecordCandidate already carries the expected path during cold loading.
+func externalNoticeSource(r sessions.External) string {
+	record, _ := r.RecordCandidate()
+	return sessions.SessionSource(record)
 }
 
 // The notifier suppresses a run's first sight, so live rows must be present
@@ -641,7 +651,7 @@ func (s *Server) externalAttentionWith(workspaces []workspace.Workspace, haveWS 
 			kind, where = "ended-error", "进程已退出，请查看会话并续接"
 		}
 		questions = append(questions, attentionQuestion{Unread: true, Run: run, Terminal: run, WS: ws.ID, Workspace: ws.Name, Title: r.Title,
-			QuestionID: fmt.Sprintf("%s:%d", run, questionAt.UnixNano()), At: questionAt, Kind: kind, Question: text,
+			QuestionID: fmt.Sprintf("%s:%s:%d", externalNoticeSource(r), kind, questionAt.UnixNano()), At: questionAt, Kind: kind, Question: text,
 			Options: []string{}, TerminalOnly: where})
 	}
 	b.attention = externalAttentionCache{since: notifySince, report: rep, workspaces: workspaces, viewerWS: viewerWS, agents: agents, questions: questions}

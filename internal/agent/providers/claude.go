@@ -298,6 +298,7 @@ type claudeSubMeta struct {
 // opened, so a later poll continues after the records already applied.
 type claudeFile struct {
 	owners            promptOwners
+	inRelay           bool // parentless receipts still follow a Persona relay
 	queuedAliases     recentMap[*model.PromptRef]
 	jsonl             jsonlFile
 	toolTitles        map[string]string
@@ -309,8 +310,8 @@ type claudeFile struct {
 	launches          []externalLaunch
 	dispatchCalls     map[string]bool // calls handing out work (FT173-01)
 	backgroundCalls   map[string]model.BackgroundTask
-	calls             map[string]string    // open tool call id -> its activity (FT7-03)
-	shellCalls        map[string]shellCall // Bash calls waiting for their result: what ran, where
+	calls             map[string]claudeToolCall // open call ID -> activity and owning input
+	shellCalls        map[string]shellCall      // Bash calls waiting for their result: what ran, where
 	stopCalls         map[string]string
 	backgroundChanges map[string]time.Time
 	searches          map[string]model.Entry // WebSearch calls waiting for their result: step text and call time
@@ -359,7 +360,7 @@ type claudeHookFailures struct {
 }
 
 func newClaudeFile(path string) *claudeFile {
-	return &claudeFile{jsonl: jsonlFile{path: path, maxSize: maxImageRecord, acceptLarge: claudeLargeRecord}, toolTitles: map[string]string{}, taskUpdates: map[string]object{}, edits: map[string][]model.Change{}, asks: map[string]bool{}, launchCalls: map[string]string{}, dispatchCalls: map[string]bool{}, ephemeralCalls: map[string]ephemeralCall{}, backgroundCalls: map[string]model.BackgroundTask{}, calls: map[string]string{}, shellCalls: map[string]shellCall{}, stopCalls: map[string]string{}, backgroundChanges: map[string]time.Time{}, searches: map[string]model.Entry{}, workflowTasks: map[string]string{}, workflowStates: map[string]claudeWorkflowState{}, asyncAgents: map[string]bool{}, launchedBackground: map[string]bool{}}
+	return &claudeFile{jsonl: jsonlFile{path: path, maxSize: maxImageRecord, acceptLarge: claudeLargeRecord}, toolTitles: map[string]string{}, taskUpdates: map[string]object{}, edits: map[string][]model.Change{}, asks: map[string]bool{}, launchCalls: map[string]string{}, dispatchCalls: map[string]bool{}, ephemeralCalls: map[string]ephemeralCall{}, backgroundCalls: map[string]model.BackgroundTask{}, calls: map[string]claudeToolCall{}, shellCalls: map[string]shellCall{}, stopCalls: map[string]string{}, backgroundChanges: map[string]time.Time{}, searches: map[string]model.Entry{}, workflowTasks: map[string]string{}, workflowStates: map[string]claudeWorkflowState{}, asyncAgents: map[string]bool{}, launchedBackground: map[string]bool{}}
 }
 
 func newClaudeSession(path string, root model.Agent, since time.Time) *claudeSession {
@@ -466,7 +467,7 @@ func claudeParseRecord(b []byte) bool {
 // A partial read may end before the link fields. readRecords calls us
 // again with the whole line, including its newline.
 func (f *claudeFile) keepRecord(b []byte) bool {
-	return claudeParseRecord(b) || f.owners.current != nil &&
+	return claudeParseRecord(b) || (f.owners.current != nil || f.inRelay) &&
 		(!bytes.HasSuffix(b, []byte("\n")) || bytes.Contains(b, []byte(`"uuid"`)) && bytes.Contains(b, []byte(`"parentUuid"`)))
 }
 
@@ -1238,7 +1239,10 @@ func claudeInterruptWire(contentStr string, blocks []claudeContentBlockWire) boo
 // Esc follows the same parent chain as a reply. An old branch's stop
 // must not interrupt the latest question or dismiss its pending ask.
 func (f *claudeFile) interrupt(a *model.Agent, uuid, parent string, at time.Time) {
-	if f.owners.current != nil {
+	if parent == "" {
+		f.inRelay = false // Esc is a user action, even just after a relay
+	}
+	if f.owners.current != nil || f.inRelay {
 		owner := f.recordOwner(a, uuid, parent)
 		f.owners.interrupt(a, owner, f.jsonl.offset)
 		if owner != f.owners.current {
@@ -1327,15 +1331,14 @@ func (f *claudeFile) personaPrompt(a *model.Agent, s *model.Snapshot, id, text s
 	e := model.Entry{Time: stamp, Role: "user", Text: text, NativeID: id}
 	if stop {
 		e.Origin = model.EntryPersonaStop
-		f.control(id, "")
 		f.clearAsk(a, stamp)
 	} else {
 		a.UserTurns = model.AddUserTurn(a.UserTurns, e)
-		f.prompt(a, e)
 		if s != nil && a.Task == "" {
 			a.Task = promptTitle(text)
 		}
 	}
+	f.prompt(a, e)
 	a.Entries = model.AddEntry(a.Entries, e)
 	if !stamp.Before(a.StatusAt) {
 		clear(f.resumePrompts)
@@ -1684,7 +1687,7 @@ func (f *claudeFile) applyToolUseWire(w *claudeWireRecord, blk *claudeContentBlo
 		model.SetAgentStatus(agent, model.Active, stamp)
 		activity = claudeToolActivity(name, in)
 		agent.Act(activity, stamp)
-		f.calls[callID] = activity
+		f.calls[callID] = claudeToolCall{activity, f.recordOwner(agent, w.UUID, w.ParentUUID)}
 		f.backgroundCalls[callID] = model.BackgroundTask{Description: firstNonEmpty(str(in["description"]), str(in["command"]), activity), Started: stamp}
 		agent.Wakeup = claudeWakeup(name, callID, in, stamp)
 		if name == "WebSearch" {
@@ -1739,7 +1742,7 @@ func (f *claudeFile) applyToolUseWire(w *claudeWireRecord, blk *claudeContentBlo
 
 	model.SetAgentStatus(agent, model.Active, stamp)
 	agent.Act(activity, stamp)
-	f.calls[callID] = activity
+	f.calls[callID] = claudeToolCall{activity, f.recordOwner(agent, w.UUID, w.ParentUUID)}
 	f.backgroundCalls[callID] = model.BackgroundTask{Description: bgDesc, Started: stamp}
 	agent.Wakeup = wakeup
 	if len(edits) > 0 {
@@ -1818,7 +1821,11 @@ func (f *claudeFile) applyUserOrAssistantWire(
 	if w.Type == "user" && !w.IsMeta && !w.IsCompactSummary {
 		uText, uImages := claudeUserPromptWire(contentStr, blocks, entryImages.direct)
 		if uText != "" || len(uImages) > 0 {
-			if !f.noteCommandKeys(w.UUID, "", "", origin.MsgID, "") {
+			var peerKey string
+			if origin.MsgID != "" {
+				peerKey = "peer_msg:" + origin.MsgID
+			}
+			if !f.noteCommandKeys(w.UUID, peerKey) {
 				return
 			}
 			addUserTurn(agent, nativeID, uText, stamp, uImages)
@@ -1887,8 +1894,7 @@ func (f *claudeFile) applyUserOrAssistantWire(
 			if wk := agent.Wakeup; wk != nil && wk.CallID == callID {
 				agent.Wakeup = wakeupResult(wk, lazy.resultText(), failed, stamp)
 			}
-			if activity, ok := f.calls[callID]; ok {
-				delete(f.calls, callID)
+			if activity, ok := f.finishCall(callID, nativeID, w.ParentUUID); ok {
 				r := model.ToolResult{Text: activity, At: stamp, Failed: failed, Wait: waitActivity(activity), Dispatch: f.dispatchCalls[callID] && !failed}
 				if failed {
 					r.Error = failureLine(lazy.resultText())
@@ -2112,8 +2118,7 @@ func (f *claudeFile) applyUserOrAssistantWire(
 
 // applyWire applies a pre-decoded claudeWireRecord directly without re-boxing
 // to map[string]any. It returns needFallback=true (before mutating non-idempotent
-// state) when a field type mismatch, peer or queued_command prompt requires
-// untyped applyRecord fallback.
+// state) for type mismatches, peer/queued prompts and historical replies.
 func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model.Snapshot, links map[string]string, after time.Time) (needFallback bool, err error) {
 	if err := f.checkCutoff(when(w.Timestamp)); err != nil {
 		return false, err
@@ -2124,6 +2129,10 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 				f.finishRecord(agent, w.UUID, w.ParentUUID)
 			}
 		}()
+		if f.earlierReply(agent, w.Type, w.Subtype, w.UUID, w.ParentUUID) != nil {
+			// Keep history-only handling of late assistant blocks in applyRecord.
+			return w.Type == "assistant", nil
+		}
 	}
 	switch w.Type {
 	case "custom-title", "ai-title", "summary":
@@ -2584,8 +2593,14 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 	if !claudePlanOwner(agent, o) {
 		return
 	}
+	var prior *model.PromptRef
 	if f.jsonl.path != "" && agent.ParentID == "" {
-		defer f.finishRecord(agent, str(o["uuid"]), str(o["parentUuid"]))
+		uuid, parent := str(o["uuid"]), str(o["parentUuid"])
+		defer f.finishRecord(agent, uuid, parent)
+		prior = f.earlierReply(agent, str(o["type"]), str(o["subtype"]), uuid, parent)
+		if prior != nil && o["type"] == "system" {
+			return
+		}
 	}
 	toolTitles := f.toolTitles
 	taskUpdates := f.taskUpdates
@@ -2652,7 +2667,12 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			if !after.IsZero() && (stamp.IsZero() || stamp.Before(after)) {
 				return
 			}
-			if (p.persona && claudeTranscriptOnly(o)) || !f.noteCommand(o) {
+			keys := claudeCommandKeys(o)
+			if p.persona && claudeTranscriptOnly(o) || !f.newCommand(agent, keys) {
+				return
+			}
+			if p.persona && p.stop && stamp.Before(agent.StatusAt) {
+				f.linkCommand(keys, &model.PromptRef{Detached: true})
 				return
 			}
 			agent.Note(stamp)
@@ -2690,13 +2710,9 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 				model.SetAgentStatus(agent, model.Active, stamp)
 				f.replied = false
 			}
-			for _, alias := range []string{str(o["uuid"]), str(att["delivery_id"])} {
-				if alias != "" && alias != nativeID && f.owners.current != nil {
-					f.queuedAliases.put(alias, f.owners.current)
-				}
-			}
+			f.linkCommand(keys, f.owners.current)
 		} else if !claudeTranscriptOnly(o) && claudePersonaDelivery(o).relay {
-			f.control(str(o["uuid"]), claudePromptID(o))
+			f.relay(o)
 		}
 		return
 	}
@@ -2710,9 +2726,46 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 	if !after.IsZero() && (stamp.IsZero() || stamp.Before(after)) {
 		return
 	}
-	agent.Note(stamp)
 	message := obj(o["message"])
 	nativeID := str(o["uuid"])
+	if usage := obj(message["usage"]); role == "assistant" && usage != nil {
+		if total := claudeContextTokens(usage); total > 0 {
+			agent.Usage.Context = total
+			agent.Usage.At = stamp
+		}
+		if name := claudeModel(message); name != "" {
+			agent.Usage.Model = name
+		}
+	}
+	if prior != nil {
+		// Keep old answers searchable and link their tools without changing
+		// the active question, its status or its pending dialog.
+		if o["isApiErrorMessage"] == true {
+			return
+		}
+		content := message["content"]
+		if !prior.Detached {
+			addClaudeImages(agent, content, model.Entry{Time: stamp, Role: role})
+			if text := str(content); text != "" {
+				addClaudeMessage(agent, role, text, nativeID, stamp)
+			}
+		}
+		for _, block := range arr(content) {
+			b := obj(block)
+			switch str(b["type"]) {
+			case "tool_use":
+				if id := str(b["id"]); id != "" {
+					f.calls[id] = claudeToolCall{owner: prior}
+				}
+			case "text":
+				if !prior.Detached {
+					addClaudeMessage(agent, role, str(b["text"]), nativeID, stamp)
+				}
+			}
+		}
+		return
+	}
+	agent.Note(stamp)
 	if role == "assistant" {
 		f.replied = true
 		if effort := model.Clip(model.OneLine(str(o["effort"])), 40); effort != "" {
@@ -2768,15 +2821,6 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		}
 		return
 	}
-	if usage := obj(message["usage"]); role == "assistant" && usage != nil {
-		if total := claudeContextTokens(usage); total > 0 {
-			agent.Usage.Context = total
-			agent.Usage.At = stamp
-		}
-		if name := claudeModel(message); name != "" {
-			agent.Usage.Model = name
-		}
-	}
 	content := message["content"]
 	if claudeTaskNotification(o) {
 		addClaudeImages(agent, content, model.Entry{Time: stamp, Role: role})
@@ -2797,15 +2841,25 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		return
 	}
 	if role == "user" && str(nested(o["origin"], "kind")) == "peer" {
+		if claudeTranscriptOnly(o) {
+			return
+		}
 		delivery := claudePersonaDelivery(o)
-		if delivery.relay && !claudeTranscriptOnly(o) {
-			f.control(nativeID, "")
+		if delivery.relay {
+			f.relay(o)
+			return
 		}
 		text, stop, ok := delivery.owner()
-		if !ok || claudeTranscriptOnly(o) || !f.noteCommand(o) {
+		keys := claudeCommandKeys(o)
+		if !ok || !f.newCommand(agent, keys) {
+			return
+		}
+		if stop && stamp.Before(agent.StatusAt) {
+			f.linkCommand(keys, &model.PromptRef{Detached: true})
 			return
 		}
 		f.personaPrompt(agent, s, nativeID, text, stamp, stop)
+		f.linkCommand(keys, f.owners.current)
 		return
 	}
 	meta, _ := o["isMeta"].(bool)
@@ -2875,7 +2929,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			model.SetAgentStatus(agent, model.Active, stamp)
 			activity := claudeToolActivity(name, in)
 			agent.Act(activity, stamp)
-			f.calls[callID] = activity
+			f.calls[callID] = claudeToolCall{activity, f.recordOwner(agent, nativeID, str(o["parentUuid"]))}
 			f.backgroundCalls[callID] = model.BackgroundTask{Description: firstNonEmpty(str(in["description"]), str(in["command"]), activity), Started: stamp}
 			agent.Wakeup = claudeWakeup(name, callID, in, stamp)
 			if name == "WebSearch" {
@@ -2939,8 +2993,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			if w := agent.Wakeup; w != nil && w.CallID == callID {
 				agent.Wakeup = wakeupResult(w, claudeContentResultText(c["content"]), failed, stamp)
 			}
-			if activity, ok := f.calls[callID]; ok {
-				delete(f.calls, callID)
+			if activity, ok := f.finishCall(callID, nativeID, str(o["parentUuid"])); ok {
 				r := model.ToolResult{Text: activity, At: stamp, Failed: failed, Wait: waitActivity(activity), Dispatch: f.dispatchCalls[callID] && !failed}
 				if failed {
 					r.Error = failureLine(claudeContentResultText(c["content"]))

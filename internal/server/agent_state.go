@@ -20,10 +20,12 @@ import (
 type agentMarks struct {
 	SeenAt time.Time `json:"seen_at,omitzero"`
 	// statefile:discard-safe run-attention: 旧版本重写后已读提示可能再次显示；不会发送回答或改变任务状态。
-	WaitingSeen []string    `json:"waiting_seen,omitempty"`
-	ResetAt     time.Time   `json:"reset_at,omitzero"`
-	ExitMarked  bool        `json:"exit_marked,omitempty"`
-	Resume      *resumeMark `json:"resume,omitempty"`
+	WaitingSeen []string  `json:"waiting_seen,omitempty"`
+	ResetAt     time.Time `json:"reset_at,omitzero"`
+	ExitMarked  bool      `json:"exit_marked,omitempty"`
+	// statefile:discard-safe run-attention: an older reader may record the same exit again.
+	ExitLaunch string      `json:"exit_launch,omitempty"`
+	Resume     *resumeMark `json:"resume,omitempty"`
 	// AutoResumeAt is the last automatic 「续跑」 attempt for this run,
 	// across error identities. It stays put when a new StopFailure replaces
 	// Resume.Error, so a persistent upstream failure cannot loop one
@@ -92,13 +94,18 @@ func (e *agentRun) saveMarks() error {
 // lead and its unfinished members become done(interrupted). The server calls
 // it when ptyd reports either.
 func (h *agentHub) interrupt(run string, at time.Time) error {
-	return h.interruptContext(context.Background(), run, at, false)
+	return h.interruptContext(context.Background(), run, at, nil)
 }
 
 // Record a PTY exit and its mark under one lock. An independent interruption
 // (e.g. a foreground CLI returning to the shell) doesn't consume the exit mark.
-func (h *agentHub) interruptContext(ctx context.Context, run string, at time.Time, exit bool) error {
-	e, err := h.entryContext(ctx, run)
+func (h *agentHub) interruptContext(ctx context.Context, run string, at time.Time, exit *ptyd.Info) error {
+	unlock, err := h.lockRunContext(ctx, run)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	e, err := h.entryWithRunLock(run)
 	if err != nil {
 		return err
 	}
@@ -106,8 +113,20 @@ func (h *agentHub) interruptContext(ctx context.Context, run string, at time.Tim
 		return err
 	}
 	defer e.mu.Unlock()
-	if exit && e.marks.ExitMarked {
-		return nil
+	if exit != nil {
+		a := listedAgent(*exit)
+		// Preserve read-only history when both the saved marker and
+		// the dead terminal predate launch IDs. Do not mark a new exit.
+		if e.marks.ExitMarked && e.marks.ExitLaunch == "" && len(exit.EndedAgent) == 0 &&
+			a != nil && a.Launch == "" && matchesAgentTerminal(*exit, e.manifest) {
+			return nil
+		}
+		if !a.matchesExit(*exit, e.manifest) {
+			return errNoAgent
+		}
+		if e.marks.ExitMarked && e.marks.ExitLaunch == e.manifest.LaunchID {
+			return nil
+		}
 	}
 	if err := providers.MarkInterruptedContext(ctx, run, at); err != nil {
 		return err
@@ -116,20 +135,19 @@ func (h *agentHub) interruptContext(ctx context.Context, run string, at time.Tim
 	if e.loading.Load() != nil {
 		e.refreshAfterLoad = true
 	}
-	if exit {
+	if exit != nil {
 		e.marks.ExitMarked = true
+		e.marks.ExitLaunch = e.manifest.LaunchID
 		return e.saveMarks()
 	}
 	return nil
 }
 
-// ptyExited records a run's PTY exit once.
-func (h *agentHub) ptyExited(run string) {
-	h.ptyExitedContext(context.Background(), run)
-}
-
-func (h *agentHub) ptyExitedContext(ctx context.Context, run string) {
-	_ = h.interruptContext(ctx, run, time.Now(), true)
+func (h *agentHub) ptyExitedContext(ctx context.Context, run string, info ptyd.Info) error {
+	if info.Alive && len(info.EndedAgent) == 0 {
+		return nil
+	}
+	return h.interruptContext(ctx, run, time.Now(), &info)
 }
 
 // agentReset is POST /api/agents/{run}/reset, the card's 「重置状态」: the run

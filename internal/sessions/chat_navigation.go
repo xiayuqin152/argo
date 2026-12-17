@@ -54,6 +54,10 @@ type claudeTurnLine struct {
 	} `json:"attachment"`
 }
 
+func (r *claudeTurnLine) commandIDs() [3]string {
+	return [3]string{r.UUID, r.Attachment.SourceUUID, r.Attachment.DeliveryID}
+}
+
 func (r *claudeTurnLine) decode(line []byte, message bool) bool {
 	if message {
 		*r = claudeTurnLine{}
@@ -76,7 +80,8 @@ func (r *claudeTurnLine) decode(line []byte, message bool) bool {
 // The empty key holds the most recent answer without a native link.
 type claudeTurnAnswers struct {
 	pending map[string]turnAnswer
-	queued  map[int]turnAnswer // unlinked replies since the last ordinary prompt
+	tools   map[string]turnAnswer // parentless result awaiting its tool_use
+	queued  map[int]turnAnswer    // unlinked replies since the last ordinary prompt
 	chosen  [maxChatUserTurns]turnAnswer
 }
 
@@ -86,11 +91,11 @@ func (a *claudeTurnAnswers) assign(idx int, reply turnAnswer) {
 	}
 }
 
-// Queue markers can claim replies through both the wrapper and source UUID.
+// Queue markers can claim replies through the wrapper, source or delivery ID.
 // A duplicate with an answer must leave any unlinked reply for the previous turn.
 func (a *claudeTurnAnswers) claim(idx int, row *claudeTurnLine, queued bool) {
 	answered := a.chosen[idx].text != ""
-	for _, id := range []string{row.UUID, row.Attachment.SourceUUID} {
+	for _, id := range row.commandIDs() {
 		if id != "" {
 			a.assign(idx, a.pending[id])
 			delete(a.pending, id)
@@ -183,7 +188,32 @@ func (a *claudeTurnAnswers) claimOrdinary(idx int, prompt string, chunk []byte, 
 	return true
 }
 
+type claudeToolLink struct {
+	Type, ID  string
+	ToolUseID string `json:"tool_use_id"`
+}
+
+func (r *claudeTurnLine) toolLinks() []claudeToolLink {
+	var links []claudeToolLink
+	if r.IsSidechain || r.IsCompactSummary || json.Unmarshal(r.Message.Content, &links) != nil {
+		return nil
+	}
+	return links
+}
+
 func (a *claudeTurnAnswers) observe(start int64, row *claudeTurnLine, wantAssistant bool) {
+	// A tool result without a parent can follow a different conversation's
+	// relay. Carry its answer to the matching call before resuming the chain.
+	if row.Type == "assistant" && len(a.tools) != 0 {
+		for _, b := range row.toolLinks() {
+			if b.Type == "tool_use" {
+				if reply := a.tools[b.ID]; reply.offset > a.pending[row.ParentUUID].offset {
+					a.pending[row.ParentUUID] = reply
+				}
+				delete(a.tools, b.ID)
+			}
+		}
+	}
 	// Follow tool results, calls and system records to the previous parent.
 	if reply, ok := a.pending[row.UUID]; row.UUID != "" && ok {
 		delete(a.pending, row.UUID)
@@ -193,6 +223,13 @@ func (a *claudeTurnAnswers) observe(start int64, row *claudeTurnLine, wantAssist
 				a.pending[row.ParentUUID] = reply
 			}
 			return
+		}
+		if row.Type == "user" {
+			for _, b := range row.toolLinks() {
+				if b.Type == "tool_result" && b.ToolUseID != "" && reply.offset > a.tools[b.ToolUseID].offset {
+					a.tools[b.ToolUseID] = reply
+				}
+			}
 		}
 	}
 	if !wantAssistant || a.pending[row.ParentUUID].text != "" {
@@ -232,6 +269,7 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 		codex.waiting = make(map[string]int)
 	case "claude":
 		answers.pending = make(map[string]turnAnswer)
+		answers.tools = make(map[string]turnAnswer)
 		answers.queued = make(map[int]turnAnswer)
 	}
 	end := size
@@ -307,14 +345,14 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 		} else {
 			wantUser = navRecordWanted(engine, "user", head)
 		}
-		if engine == "claude" && len(answers.pending) != 0 && !wantUser && line != nil {
+		if engine == "claude" && len(answers.pending) != 0 && len(answers.tools) == 0 && !wantUser && line != nil {
 			deferredEnd = max(deferredEnd, i+1)
 			return nil
 		}
 		if engine == "claude" {
 			wantAssistant = navRecordWanted(engine, "assistant", head)
 		}
-		if !wantUser && (!wantAssistant || answers.pending[""].text != "") {
+		if !wantUser && (!wantAssistant || answers.pending[""].text != "" && len(answers.tools) == 0) {
 			if engine != "claude" || len(answers.pending) == 0 {
 				return nil
 			}
@@ -371,8 +409,9 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 					}
 					delete(answers.pending, "")
 					clear(answers.queued)
-					delete(answers.pending, row.UUID)
-					delete(answers.pending, row.Attachment.SourceUUID)
+					for _, id := range row.commandIDs() {
+						delete(answers.pending, id)
+					}
 					return nil
 				}
 			case "codex":

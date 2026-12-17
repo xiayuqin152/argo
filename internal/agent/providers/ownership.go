@@ -10,8 +10,9 @@ import (
 // Detached descendants (including Stop/relay receipts) cannot fall back to
 // the last real question. Transcripts starting mid-answer have no question.
 var (
-	detached   = &model.PromptRef{Detached: true}
-	standalone = &model.PromptRef{}
+	detached    = &model.PromptRef{Detached: true}
+	relayBranch = &model.PromptRef{Detached: true}
+	standalone  = &model.PromptRef{}
 )
 
 type promptOwners struct {
@@ -158,6 +159,9 @@ func (f *claudeFile) recordOwner(a *model.Agent, uuid, parent string) *model.Pro
 	// A new input (even without a UUID) starts its own branch. Its
 	// incoming parent links to the conversation before that input.
 	if parent == "" || p.input {
+		if f.inRelay {
+			return relayBranch
+		}
 		return p.current
 	}
 	if owner := resolve(parent); owner != nil {
@@ -173,6 +177,9 @@ func (f *claudeFile) recordOwner(a *model.Agent, uuid, parent string) *model.Pro
 
 func (f *claudeFile) finishRecord(a *model.Agent, uuid, parent string) {
 	owner := f.recordOwner(a, uuid, parent)
+	if owner != nil && owner == f.owners.current {
+		f.inRelay = false
+	}
 	f.owners.link(uuid, owner)
 	f.owners.bind(a, &f.jsonl, owner)
 }
@@ -182,15 +189,78 @@ func (f *claudeFile) prompt(a *model.Agent, e model.Entry) {
 		return
 	}
 	p := &f.owners
-	p.start(a, e)
+	f.inRelay = false
+	if e.Origin == model.EntryPersonaStop {
+		// Each Stop has its own acknowledgement, even across a later Stop.
+		p.current, p.input = &model.PromptRef{Detached: true}, true
+	} else {
+		p.start(a, e)
+	}
 	p.link(e.NativeID, p.current)
 }
 
-func (f *claudeFile) control(uuid, source string) {
-	f.owners.input = true
-	f.owners.current = detached
-	f.owners.link(uuid, detached)
-	f.owners.link(source, detached)
+// Replayed commands may introduce a new wrapper or delivery ID. Its
+// descendants still belong to the original input, even after compaction.
+func (f *claudeFile) newCommand(a *model.Agent, keys []string) bool {
+	if f.noteCommandKeys(keys...) {
+		return true
+	}
+	for _, id := range keys {
+		if owner := f.recordOwner(a, "", id); owner != detached {
+			f.linkCommand(keys, owner)
+			break
+		}
+	}
+	return false
+}
+
+func (f *claudeFile) linkCommand(keys []string, owner *model.PromptRef) {
+	if owner != nil {
+		for _, id := range keys {
+			f.queuedAliases.put(id, owner)
+		}
+	}
+}
+
+// Even a repeated relay can have an unlinked acknowledgement. Keep the
+// owner's prompt intact so a linked tool result can resume it.
+func (f *claudeFile) relay(o object) {
+	f.inRelay, f.owners.input = true, true
+	f.linkCommand(claudeCommandKeys(o), relayBranch)
+}
+
+// Only a known different branch can disqualify a receipt. A missing
+// parent outside the tail window carries no such evidence.
+func (f *claudeFile) earlierReply(a *model.Agent, kind, subtype, uuid, parent string) *model.PromptRef {
+	if kind != "assistant" && !(kind == "system" && (subtype == "turn_duration" || subtype == "api_error")) {
+		return nil
+	}
+	owner := f.recordOwner(a, uuid, parent)
+	if owner == detached || owner == f.owners.current {
+		return nil
+	}
+	return owner
+}
+
+type claudeToolCall struct {
+	activity string
+	owner    *model.PromptRef
+}
+
+// In the absence of a native parent, the call links the result UUID
+// (and hence any following answer) back to the original prompt.
+func (f *claudeFile) finishCall(id, uuid, parent string) (string, bool) {
+	call, ok := f.calls[id]
+	if ok {
+		delete(f.calls, id)
+		if id != "" && parent == "" && !f.owners.input {
+			f.owners.link(uuid, call.owner)
+			if uuid == "" && call.owner != nil && call.owner == f.owners.current {
+				f.inRelay = false
+			}
+		}
+	}
+	return call.activity, call.activity != ""
 }
 
 // A steer replaces the owner of subsequent messages within the same task.
@@ -222,7 +292,7 @@ func (f *codexFile) identifyTurn(turn string) *model.PromptRef {
 }
 
 func (p *promptOwners) interrupt(a *model.Agent, owner *model.PromptRef, offset int64) {
-	if owner == nil || owner == detached {
+	if owner == nil || owner.Detached {
 		return
 	}
 	if a.Unindexed != nil && a.Unindexed.Owner == owner {

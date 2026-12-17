@@ -197,6 +197,14 @@ type unmanagedSession struct {
 	Identity *terminalAgentIdentity `json:"identity,omitempty"`
 }
 
+// Source includes the engine, native ID, home and transcript when bound.
+func (m *unmanagedSession) key() string {
+	if m == nil {
+		return ""
+	}
+	return firstNonEmpty(m.Source, m.ID)
+}
+
 // unmanagedOf recognises an agent CLI in the foreground of a plain terminal
 // and reports only what its process chain can prove. Without native evidence
 // the engine is still an unmanaged Agent; title/session/usage stay unknown

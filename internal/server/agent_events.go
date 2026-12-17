@@ -196,8 +196,11 @@ func (c *agentEventCursor) accept(ev agentEvent, socket bool) bool {
 	goneAt, gone := c.removed[ev.Run]
 	prev := c.live[ev.Run]
 	covered := prev.order
-	if ev.Removed && prev.listed != 0 {
-		covered = prev.listed // a view cannot supersede a removal after List
+	if ev.Removed {
+		if !sameChatLaunch(prev.launch.id, ev.launch.id) || prev.WS != "" && ev.WS != "" && prev.WS != ev.WS {
+			return false
+		}
+		covered = cmp.Or(prev.listed, prev.order) // a view cannot supersede a removal after List
 	}
 	if !ev.ptyRestarted && ev.order != 0 && ev.order <= max(covered, goneAt) {
 		return false
@@ -298,7 +301,7 @@ func newAgentEvent(run, ws string, v teamView) agentEvent {
 	case state.Done:
 		// The displayed state clock can be held ahead by a member's wait.
 		ev.notice = &notify.AgentStateEvidence{
-			NativeAt: v.observed.At, Reply: v.Reply, SuppressDone: v.Interrupted || v.doneFromReset(),
+			NativeAt: v.observed.At, Reply: v.Reply, SuppressDone: v.Interrupted || v.autoContinueHeld || v.doneFromReset(),
 		}
 	}
 	return ev
@@ -333,19 +336,36 @@ type agentSub struct {
 	flush  chan struct{} // deliver signals while List waits for a retry tick
 	ws     string
 	kind   agentStreamKind
+	since  uint64 // the initial listing supersedes earlier cards
 
 	// Guarded by agentHub.subMu.
 	retry   bool
 	pending map[agentSignal]agentEvent
 	full    bool
+	// A run may disappear after this reader saw it but before the next poll.
+	unpolled map[string]agentMembership
 	// A slow snapshot reader must not fetch a restored run through an
 	// earlier card. Keep the last queued removal until it is consumed.
-	removals map[string]uint64
+	removals map[string]agentMembership
 
 	// Owned by the single consumer.
 	cursor       agentEventCursor
 	afterRemoval map[uint64][]AgentSnapshot // live Stops first seen by a concurrent List
 	overflowed   bool                       // even the coalesced signals exceeded agentsQueue
+}
+
+type agentMembership struct {
+	ws, launch string
+	order      uint64
+}
+
+func (sub *agentSub) noteRunLocked(run, ws, launch string, order uint64) {
+	if sub.unpolled == nil {
+		sub.unpolled = make(map[string]agentMembership)
+	}
+	if sub.unpolled[run].order < order {
+		sub.unpolled[run] = agentMembership{ws, launch, order}
+	}
 }
 
 type agentSignal struct {
@@ -426,7 +446,7 @@ func (sub *agentSub) remember(ev agentEvent) {
 		return
 	}
 	if sub.kind == agentWatchSnapshots && ev.Removed {
-		sub.removals[ev.Run] = ev.order
+		sub.removals[ev.Run] = agentMembership{ev.WS, ev.launch.id, ev.order}
 	}
 	sub.pending[key] = ev // latest title (including unpin) per terminal
 }
@@ -440,8 +460,11 @@ func (h *agentHub) subscribeFor(ws string, kind agentStreamKind) (*agentSub, fun
 	defer h.subMu.Unlock()
 	sub := &agentSub{C: make(chan agentEvent, 64), Resync: make(chan struct{}, 1),
 		flush: make(chan struct{}, 1), ws: ws, kind: kind}
+	if kind == agentFeedEvents || kind == agentWatchSnapshots {
+		sub.since = h.eventOrder.Load()
+	}
 	if kind == agentWatchSnapshots {
-		sub.removals = make(map[string]uint64)
+		sub.removals = make(map[string]agentMembership)
 	}
 	h.subs[sub] = struct{}{}
 	if h.stop == nil && !h.closed {
@@ -508,7 +531,7 @@ func (h *agentHub) publishFrom(done <-chan struct{}, ev agentEvent) {
 		ev.order = h.eventOrder.Add(1)
 	}
 	for sub := range h.subs {
-		if sub.ws != "" && ev.WS != sub.ws {
+		if sub.ws != "" && ev.WS != sub.ws || ev.card() && ev.order <= sub.since {
 			continue
 		}
 		switch sub.kind {
@@ -521,25 +544,61 @@ func (h *agentHub) publishFrom(done <-chan struct{}, ev agentEvent) {
 				continue // the cause is followed by a removal, not a new snapshot
 			}
 		}
-		if sub.pending == nil {
-			select {
-			case sub.C <- ev:
-				if sub.kind == agentWatchSnapshots && ev.Removed {
-					sub.removals[ev.Run] = ev.order
-				}
-				continue
-			default:
+		if ev.Removed {
+			if seen := sub.unpolled[ev.Run]; seen.order <= ev.order && sameChatLaunch(seen.launch, ev.launch.id) {
+				delete(sub.unpolled, ev.Run)
 			}
-			// Fold the queued prefix before the new event. Subsequent
-			// publications join this batch, never overtaking an older signal.
-			sub.pending = make(map[agentSignal]agentEvent)
-			sub.drain(func(queued agentEvent) bool {
-				sub.remember(queued)
-				return true
-			})
-			sub.requestResyncLocked()
+		} else if done == nil && ev.card() {
+			sub.noteRunLocked(ev.Run, ev.WS, ev.launch.id, ev.order)
 		}
-		sub.remember(ev)
+		sub.enqueueLocked(ev)
+	}
+}
+
+func (sub *agentSub) enqueueLocked(ev agentEvent) {
+	if sub.pending == nil {
+		select {
+		case sub.C <- ev:
+			if sub.kind == agentWatchSnapshots && ev.Removed {
+				sub.removals[ev.Run] = agentMembership{ev.WS, ev.launch.id, ev.order}
+			}
+			return
+		default:
+		}
+		// Fold the queued prefix before the new event. Subsequent
+		// publications join this batch, never overtaking an older signal.
+		sub.pending = make(map[agentSignal]agentEvent)
+		sub.drain(func(queued agentEvent) bool {
+			sub.remember(queued)
+			return true
+		})
+		sub.requestResyncLocked()
+	}
+	sub.remember(ev)
+}
+
+// Only a successful List started after a reader's observation can take
+// over the run or confirm its absence. Other subscribers never saw it.
+func (h *agentHub) reconcileListings(ctx context.Context, cut uint64, last map[string]agentEvent, retired map[string]model.Manifest) {
+	h.subMu.Lock()
+	defer h.subMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	for sub := range h.subs {
+		for run, seen := range sub.unpolled {
+			if seen.order >= cut {
+				continue
+			}
+			if m, ok := retired[run]; ok && matchesAgentObservation(seen.ws, seen.launch, m) {
+				continue // obsolete terminal, replacement still pending
+			}
+			if cur, ok := last[run]; !ok || cur.WS != seen.ws {
+				sub.enqueueLocked(agentEvent{Run: run, WS: seen.ws, launch: agentLaunch{id: seen.launch},
+					Removed: true, order: h.eventOrder.Add(1)})
+			}
+			delete(sub.unpolled, run)
+		}
 	}
 }
 
@@ -664,7 +723,16 @@ func (h *agentHub) sendCards(ctx context.Context, sub *agentSub, ws string, know
 	if err != nil {
 		return true
 	}
-	terms := h.s.activeAgentsFromTerminals(ctx, list)
+	// A delayed List may still name the previous terminal. Retire the
+	// reader's card only when it too belongs to the old launch.
+	stale := func(run string) {
+		if prev, ok := sub.cursor.live[run]; ok {
+			if m, err := h.manifestContext(ctx, run); err == nil && matchesAgentObservation(prev.WS, prev.launch.id, m) {
+				delete(known, run)
+			}
+		}
+	}
+	terms := h.s.filterAgentCards(ctx, list, stale)
 	wait := time.Now().Add(firstLoadWait)
 	for run, info := range terms {
 		if ws != "" && info.WS != ws {
@@ -675,6 +743,10 @@ func (h *agentHub) sendCards(ctx context.Context, sub *agentSub, ws string, know
 		}
 		ev := agentEvent{WS: info.WS}
 		if _, _, err := h.teamWithEvent(ctx, run, info.ID, &info, pid, false, &ev); err != nil {
+			if err == errNoAgent {
+				delete(terms, run)
+				stale(run)
+			}
 			continue
 		}
 		if sub.kind != agentFeedEvents {
@@ -691,6 +763,9 @@ func (h *agentHub) sendCards(ctx context.Context, sub *agentSub, ws string, know
 			}
 		}
 		ev.listed = cut
+		h.subMu.Lock()
+		sub.noteRunLocked(run, ev.WS, ev.launch.id, ev.order)
+		h.subMu.Unlock()
 		if !emit(ev) {
 			return false
 		}
@@ -840,7 +915,7 @@ func stuckNoticeText(v *stuckView, now time.Time) string {
 type unmanagedFingerprint struct {
 	ws                 string
 	engine             string
-	sessionID          string
+	sessionKey         string
 	ownerPID           int
 	ownerStart         string
 	cwd                string
@@ -877,6 +952,7 @@ func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint 
 	fp := unmanagedFingerprint{
 		ws:                 ws,
 		engine:             u.Engine,
+		sessionKey:         u.Session.key(),
 		ownerPID:           u.ownerPID,
 		ownerStart:         u.ownerStart,
 		cwd:                u.CWD,
@@ -899,9 +975,6 @@ func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint 
 	}
 	if u.Ask != nil {
 		fp.askQuestionID = u.Ask.QuestionID
-	}
-	if u.Session != nil {
-		fp.sessionID = u.Session.ID
 	}
 	if u.identity.PID != 0 {
 		fp.ownerPID = u.identity.PID
@@ -1087,13 +1160,13 @@ func (tr *unmanagedTracker) flushPending(h *agentHub, now time.Time, throttle ti
 // publishes a run when its revision changes or it goes away.
 func (h *agentHub) poll(ctx context.Context) {
 	last := map[string]agentEvent{}
-	knownWS := map[string]string{}
-	shells := map[string]bool{}
+	shells := map[string]string{}
 	unmanaged := unmanagedTracker{pollDone: ctx.Done()}
 	publish := func(ev agentEvent) { h.publishFrom(ctx.Done(), ev) }
 	ptyPID := 0
 	var nextPoll <-chan time.Time
 	for ctx.Err() == nil {
+		cut := h.eventOrder.Add(1)
 		list, pid, err := h.list(ctx)
 		if ctx.Err() != nil {
 			return
@@ -1121,20 +1194,14 @@ func (h *agentHub) poll(ctx context.Context) {
 						observed[run] = ptyRunObservation{ws: ev.WS}
 					}
 				}
-				for run, ws := range knownWS {
-					if _, ok := observed[run]; !ok {
-						observed[run] = ptyRunObservation{ws: ws}
-					}
-				}
 				for run, ev := range observed {
 					if ev.working {
 						publish(agentEvent{Run: run, WS: ev.ws, ptyRestarted: true, at: time.Now()})
 					}
-					publish(agentEvent{Run: run, WS: ev.ws, Removed: true})
+					publish(agentEvent{Run: run, WS: ev.ws, Removed: true, launch: last[run].launch})
 				}
-				last = map[string]agentEvent{}
-				knownWS = map[string]string{}
-				shells = map[string]bool{}
+				clear(last)
+				clear(shells)
 				// A page can restore a run before this poll sees an empty list.
 				// Its new CLI must reload the manifest/launch id and native parser.
 				if ctx.Err() != nil {
@@ -1144,6 +1211,14 @@ func (h *agentHub) poll(ctx context.Context) {
 			}
 			ptyPID = pid
 			allTerms := latestAgentTerminals(list)
+			// A stale terminal retires only its own card. Preserve a
+			// replacement the reader or a previous poll already observed.
+			retired := map[string]model.Manifest{}
+			reject := func(run string) {
+				if m, err := h.manifestContext(ctx, run); err == nil {
+					retired[run] = m
+				}
+			}
 			for run := range shells {
 				if _, ok := allTerms[run]; !ok {
 					delete(shells, run)
@@ -1154,11 +1229,16 @@ func (h *agentHub) poll(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				if endedAgentOf(info) != nil {
-					if !shells[run] {
-						shells[run] = true
-						knownWS[run] = info.WS
-						h.ptyExitedContext(ctx, run)
+				if ended := endedAgentOf(info); ended != nil {
+					if launch, seen := shells[run]; !seen || launch != ended.Launch {
+						if h.ptyExitedContext(ctx, run, info) == errNoAgent {
+							reject(run)
+							continue
+						}
+						shells[run] = ended.Launch
+						if _, ok := last[run]; !ok {
+							last[run] = agentEvent{WS: info.WS, launch: agentLaunch{id: ended.Launch}}
+						}
 						// A state revision alone does not make the page re-read
 						// terminals. This lifecycle event turns the existing pane
 						// into a shell while the exited Agent card stays readable.
@@ -1173,8 +1253,9 @@ func (h *agentHub) poll(ctx context.Context) {
 					}
 				} else {
 					delete(shells, run)
-					if !info.Alive {
-						h.ptyExitedContext(ctx, run)
+					if !info.Alive && h.ptyExitedContext(ctx, run, info) == errNoAgent {
+						reject(run)
+						continue
 					}
 				}
 				terms[run] = info
@@ -1223,16 +1304,21 @@ func (h *agentHub) poll(ctx context.Context) {
 			}
 			var needConfirm []pendingConfirm
 			for run, info := range terms {
-				keep[run] = true
-				knownWS[run] = info.WS
 				// A first read of a huge rollout runs in the background; the
 				// poll keeps serving every other run meanwhile.
 				if !h.ensureLoadedByContext(ctx, run, wait) {
+					if _, ok := last[run]; !ok {
+						last[run] = agentEvent{WS: info.WS, launch: agentLaunch{id: listedAgent(info).Launch}}
+					}
 					continue
 				}
 				ev := agentEvent{WS: info.WS}
 				v, m, err := h.teamWithEvent(ctx, run, info.ID, &info, pid, false, &ev)
 				if err != nil {
+					if err == errNoAgent {
+						reject(run)
+						delete(keep, run)
+					}
 					continue
 				}
 				// The listing can have completed just before Close while the
@@ -1266,18 +1352,15 @@ func (h *agentHub) poll(ctx context.Context) {
 				}
 			}
 			for run, ev := range last {
+				if m, ok := retired[run]; ok && matchesAgentObservation(ev.WS, ev.launch.id, m) {
+					keep[run] = true
+				}
 				if !keep[run] {
 					delete(last, run)
-					delete(knownWS, run)
-					publish(agentEvent{Run: run, WS: ev.WS, Removed: true})
+					publish(agentEvent{Run: run, WS: ev.WS, Removed: true, launch: ev.launch})
 				}
 			}
-			for run, ws := range knownWS {
-				if !keep[run] {
-					delete(knownWS, run)
-					publish(agentEvent{Run: run, WS: ws, Removed: true})
-				}
-			}
+			h.reconcileListings(ctx, cut, last, retired)
 			if ctx.Err() != nil {
 				return
 			}

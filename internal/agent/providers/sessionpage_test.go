@@ -295,6 +295,9 @@ func TestSessionRecordPoolIsolation(t *testing.T) {
 	// Explicit reset() audit: populate every map, slice, and scalar on both engines and assert clean reset.
 	cr := NewSessionReader("claude")
 	cf := cr.claude
+	cf.inRelay = true
+	cf.owners.current = relayBranch
+	cf.queuedAliases.put("delivery", relayBranch)
 	cf.toolTitles["k"] = "v"
 	cf.taskUpdates["k"] = object{"a": 1}
 	cf.edits["k"] = []model.Change{{Path: "x.go"}}
@@ -304,7 +307,7 @@ func TestSessionRecordPoolIsolation(t *testing.T) {
 	cf.launches = append(cf.launches, externalLaunch{})
 	cf.dispatchCalls["k"] = true
 	cf.backgroundCalls["k"] = model.BackgroundTask{Description: "d"}
-	cf.calls["k"] = "act"
+	cf.calls["k"] = claudeToolCall{activity: "act"}
 	cf.shellCalls["k"] = shellCall{command: "ls"}
 	cf.stopCalls["k"] = "id"
 	cf.backgroundChanges["k"] = time.Now()
@@ -329,6 +332,9 @@ func TestSessionRecordPoolIsolation(t *testing.T) {
 	cr.links["child"] = "title"
 
 	cr.reset()
+	if cf.inRelay || cf.owners.current != nil || len(cf.queuedAliases.m) != 0 {
+		t.Fatal("claude reset retained a prompt owner")
+	}
 	if len(cf.toolTitles)+len(cf.taskUpdates)+len(cf.edits)+len(cf.asks)+len(cf.launchCalls)+len(cf.ephemeralCalls)+
 		len(cf.launches)+len(cf.dispatchCalls)+len(cf.backgroundCalls)+len(cf.calls)+len(cf.shellCalls)+len(cf.stopCalls)+
 		len(cf.backgroundChanges)+len(cf.searches)+len(cf.plan.steps)+len(cf.plan.creates)+len(cf.plan.updates)+len(cf.rules)+

@@ -449,6 +449,9 @@ func (r *SessionReader) record(record map[string]any, exporting bool) (entries, 
 func (r *SessionReader) reset() {
 	if r.claude != nil {
 		f := r.claude
+		f.owners = promptOwners{}
+		f.queuedAliases = recentMap[*model.PromptRef]{}
+		f.inRelay = false
 		if len(f.toolTitles) > 0 {
 			clear(f.toolTitles)
 		}
@@ -661,7 +664,7 @@ func (r *SessionReader) recordCommands(o object) map[string]string {
 				in := obj(c["input"])
 				var activity string
 				if id := str(c["id"]); id != "" && r.claude != nil {
-					activity = r.claude.calls[id]
+					activity = r.claude.calls[id].activity
 				}
 				if activity == "" {
 					activity = claudeToolActivity("Bash", in)

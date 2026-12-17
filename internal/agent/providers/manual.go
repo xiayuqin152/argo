@@ -74,6 +74,16 @@ type ManualSession struct {
 	// without lsof, /proc, or env inspection.
 	configDir string
 	procStart string
+	launch    Binding // verified argv record before a possible /clear
+}
+
+// DirectBinding excludes a /clear inference. A fork has no launch record
+// of its own until the process supplies direct evidence.
+func (s ManualSession) DirectBinding() Binding {
+	if s.Binding == "new-transcript" {
+		return s.launch
+	}
+	return Binding{SessionID: s.ID, Transcript: s.Transcript}
 }
 
 // Identity binds deferred input to the process and native conversation. The
@@ -922,34 +932,32 @@ func claudeManualSession(procs []ForegroundProcess, managedSessions []ArgoSessio
 		if len(found) > beforeFD {
 			continue
 		}
-		bound := false
 		if config != "" {
-			ids := claudeSessionArgs(p.Argv)
-			argvIDs := ids
+			argvIDs := claudeSessionArgs(p.Argv)
 			fork := claudeForksSession(p.Argv)
-			if fork {
-				// `--resume SRC --fork-session` writes a new session: SRC is the
-				// source it copied, not the conversation this CLI is in.
-				ids = nil
-			}
-			beforeArgv := len(found)
-			for _, id := range ids {
-				if path := findClaudeTranscriptIn(config, id, cwd); path != "" {
-					add(p, id, cwd, path, "argv-session", config, procStart, claudeProcRecord{})
-					bound = true
+			if !fork {
+				for _, id := range argvIDs {
+					if path := findClaudeTranscriptIn(config, id, cwd); path != "" {
+						add(p, id, cwd, path, "argv-session", config, procStart, claudeProcRecord{})
+					}
 				}
 			}
-			if len(ids) > 0 || fork {
-				// A session this process created since it started: the fork itself, or
-				// the one /clear (or /resume) moved it to. The newest one is current.
-				if id, path := newClaudeTranscript(p, cwd, config, argvIDs, managedSessions); id != "" {
-					found = found[:beforeArgv]
+			// A /clear needs a verified launch. A fork creates its own
+			// record directly and only names the source it copied.
+			launch := found[beforeFD:]
+			if len(launch) > 0 || fork {
+				if id, path := newClaudeTranscript(p, cwd, config, argvIDs, launch, managedSessions); id != "" {
+					var original Binding
+					if len(launch) == 1 {
+						original = launch[0].DirectBinding()
+					}
+					found = found[:beforeFD]
 					add(p, id, cwd, path, "new-transcript", config, procStart, claudeProcRecord{})
-					bound = true
+					found[beforeFD].launch = original
 				}
 			}
 		}
-		if !bound && !fdsOK {
+		if len(found) == beforeFD && !fdsOK {
 			degraded = true
 		}
 	}
@@ -1204,7 +1212,7 @@ func claudeForksSession(argv []string) bool {
 // arguments and managed sessions that can belong to this home.
 // Without the process start time, config, project directory, or file birth times
 // there is no answer.
-func newClaudeTranscript(p ForegroundProcess, cwd, config string, argvIDs []string, managed []ArgoSession) (id, path string) {
+func newClaudeTranscript(p ForegroundProcess, cwd, config string, argvIDs []string, launch []ManualSession, managed []ArgoSession) (id, path string) {
 	var started time.Time
 	var ok bool
 	if p.Start != "" {
@@ -1215,6 +1223,15 @@ func newClaudeTranscript(p ForegroundProcess, cwd, config string, argvIDs []stri
 	if !ok || config == "" || cwd == "" {
 		return "", ""
 	}
+	for _, m := range launch {
+		born, ok := fileBirth(m.Transcript)
+		if !ok {
+			return "", ""
+		}
+		if born.After(started) {
+			started = born
+		}
+	}
 	files, _ := filepath.Glob(filepath.Join(config, "projects", ClaudeProjectPath(cwd), "*.jsonl"))
 	var newest time.Time
 	for _, f := range files {
@@ -1223,7 +1240,7 @@ func newClaudeTranscript(p ForegroundProcess, cwd, config string, argvIDs []stri
 			continue
 		}
 		born, ok := fileBirth(f)
-		if !ok || born.Before(started) {
+		if !ok || !born.After(started) {
 			continue
 		}
 		// Resolve directory aliases only for a new record with a matching ID.

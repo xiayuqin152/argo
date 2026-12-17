@@ -53,6 +53,7 @@ func TestArgoSessionsActiveOwners(t *testing.T) {
 	}
 	writeTaskFixture(t, TaskMeta{ID: "working", Engine: "codex", CLI: "codex", Autonomy: AutonomyFull, SessionID: "task-working", Workdir: dir, Status: TaskRunning, RunnerPID: os.Getpid(), RunnerStart: self.ProcessStart, Created: time.Now()}, "p")
 	writeTaskFixture(t, TaskMeta{ID: "stale", Engine: "codex", CLI: "codex-wrapper", NativeHome: filepath.Join(dir, ".codex"), HomeSource: "native-default", Autonomy: AutonomyFull, SessionID: "task-stale", Workdir: dir, Status: TaskRunning, RunnerPID: os.Getpid(), RunnerStart: "another-incarnation", Created: time.Now()}, "p")
+	writeTaskFixture(t, TaskMeta{ID: "wrapper-claude", Engine: "claude", CLI: "claude-wrapper", NativeHome: filepath.Join(dir, ".claude"), HomeSource: "native-default", Autonomy: AutonomyFull, SessionID: "task-claude-wrapper", Workdir: dir, Status: TaskRunning, RunnerPID: os.Getpid(), RunnerStart: self.ProcessStart, Created: time.Now()}, "p")
 	writeTaskFixture(t, TaskMeta{ID: "queued", Engine: "codex", CLI: "codex", Autonomy: AutonomyFull, SessionID: "task-queued", Workdir: dir, Status: TaskQueued, Created: time.Now()}, "p")
 	writeTaskFixture(t, TaskMeta{ID: "nosession", Engine: "codex", CLI: "codex", Autonomy: AutonomyFull, Workdir: dir, Status: TaskRunning, RunnerPID: os.Getpid(), RunnerStart: self.ProcessStart, Created: time.Now()}, "p")
 	before, _ := os.ReadFile(filepath.Join(dir, "state", "loom", "tasks", "stale", "meta.json"))
@@ -66,12 +67,14 @@ func TestArgoSessionsActiveOwners(t *testing.T) {
 		{Engine: "claude", ID: "run-starting", Active: true},
 		{Engine: "claude", ID: "run-dead"},
 		{Engine: "codex", ID: "launch", Active: true, Home: launchHome},
-		{Engine: "codex", ID: "bound", Active: true, Home: boundHome},
+		{Engine: "codex", ID: "bound", Active: true, Home: boundHome, Transcript: filepath.Join(boundHome, "sessions", "rollout-bound.jsonl")},
 		{Engine: "codex", ID: "task-working", Active: true, Home: filepath.Join(dir, ".codex")},
-		{Engine: "codex", ID: "task-stale"},
+		{Engine: "codex", ID: "task-stale", UnknownHome: true},
+		{Engine: "claude", ID: "task-claude-wrapper", Active: true, UnknownHome: true},
 		{Engine: "codex", ID: "task-queued", Home: filepath.Join(dir, ".codex")},
 	}
 	for _, w := range want {
+		w.CWD = dir
 		if !slices.Contains(got, w) {
 			t.Errorf("missing %+v in %+v", w, got)
 		}

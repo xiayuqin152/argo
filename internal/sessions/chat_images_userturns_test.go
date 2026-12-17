@@ -499,6 +499,9 @@ func TestReadChatUserTurnsQueuedAnswerOwnership(t *testing.T) {
 	queuedStop = strings.Replace(queuedStop, `"attachment":{`, `"attachment":{"source_uuid":"stop-source",`, 1)
 	stopChain := strings.Replace(toolChain, `"parentUuid":"b"`, `"parentUuid":"stop"`, 1)
 	const ack = `{"type":"assistant","parentUuid":"stop-source","message":{"content":"Stopped"}}` + "\n"
+	relay := personaUserLine(t, "relay", "s", "/w", "2026-11-29T10:00:03Z", testRelayHead, "forwarded", false)
+	call, result, _ := strings.Cut(toolChain, "\n")
+	interleaved := call + "\n" + relay + strings.Replace(ack, "stop-source", "relay", 1) + strings.Replace(result, `"parentUuid":"call",`, "", 1)
 	t.Run("unlinked reply follows the nearest queue marker", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "queued.jsonl")
 		const queuedC = `{"type":"user","uuid":"c","queueTranscriptOnly":true,"message":{"content":"Prompt C"}}` + "\n"
@@ -518,6 +521,8 @@ func TestReadChatUserTurnsQueuedAnswerOwnership(t *testing.T) {
 		{name: "visible in transcript only", queued: visibleUserB},
 		{name: "multiple queue markers before dequeue", queued: queuedB + queuedUserB, suffix: promptB + replyB, answerB: "Answer to B"},
 		{name: "reply linked to queue source through tools", queued: queuedB, suffix: toolChain + linkedReplyB, answerB: "Answer to B"},
+		{name: "tool result after relay without parent", queued: queuedB, suffix: interleaved + linkedReplyB, answerB: "Answer to B"},
+		{name: "reply linked to delivery", queued: strings.Replace(queuedB, `"source_uuid"`, `"delivery_id":"d","source_uuid"`, 1), suffix: strings.Replace(wrapperReplyB, "attachment-b", "d", 1), answerB: "Answer to B"},
 		{name: "reply linked to transcript-only prompt", queued: visibleUserB, suffix: toolChain + linkedReplyB, answerB: "Answer to B"},
 		{name: "linked reply before in-flight final across chunks", queued: queuedB + bridge + linkedReplyB, answerB: "Answer to B"},
 		{name: "latest reply across duplicate queue IDs", queued: queuedB + queuedUserB, suffix: stepB + wrapperReplyB, answerB: "Answer to B"},

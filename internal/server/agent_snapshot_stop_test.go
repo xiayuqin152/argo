@@ -50,15 +50,16 @@ func snapshotStopFixture(t *testing.T) (*Server, func(string, model.Status, time
 }
 
 func TestSubscribeAgentSnapshotsOrdersLaunches(t *testing.T) {
-	for _, mode := range []string{"removed", "restart", "same-time", "overflow", "during-list", "first-stop"} {
+	for _, mode := range []string{"removed", "restart", "same-time", "overflow", "during-list", "first-stop", "working", "during-resync", "late-remove"} {
 		t.Run(mode, func(t *testing.T) {
 			s, publish := snapshotStopFixture(t)
 			h := s.agents
 			old := h.runs["run"]
 			old.manifest.LaunchID, old.snap.Revision = "L1", "initial"
 			var at time.Time
-			duringList := mode == "during-list" || mode == "first-stop"
-			both := mode == "same-time" || duringList
+			duringList := mode == "during-list" || mode == "first-stop" || mode == "working" || mode == "late-remove"
+			resync := mode == "during-resync"
+			both := mode == "same-time" || duringList || resync
 			restore := func() {
 				at = time.Now()
 				if both {
@@ -67,11 +68,22 @@ func TestSubscribeAgentSnapshotsOrdersLaunches(t *testing.T) {
 				if mode != "removed" {
 					h.publish(agentEvent{Run: "run", WS: "ws", ptyRestarted: true})
 				}
-				h.publish(agentEvent{Run: "run", WS: "ws", Removed: true})
+				removed := agentEvent{Run: "run", WS: "ws", Removed: true}
+				if mode == "working" || mode == "during-list" || resync || mode == "late-remove" {
+					removed.launch = launchOf(old.manifest)
+				}
+				if mode != "late-remove" {
+					h.publish(removed)
+				}
 				h.forget(map[string]bool{})
 				m := old.manifest
 				m.LaunchID = "L2"
 				h.runs[m.ID] = &agentRun{manifest: m, ready: old.ready, loadedAt: time.Now()}
+				if mode == "working" {
+					// List is the sole observation of the replacement.
+					h.runs[m.ID].snap.Agents = []model.Agent{{ID: "lead", Status: model.Active}}
+					return
+				}
 				if mode == "first-stop" {
 					// List sees this Stop first. There is no later publication.
 					h.runs[m.ID].snap = model.Snapshot{Revision: "after", Agents: []model.Agent{
@@ -81,6 +93,9 @@ func TestSubscribeAgentSnapshotsOrdersLaunches(t *testing.T) {
 					return
 				}
 				publish("after", model.Done, at)
+				if mode == "late-remove" {
+					h.publish(removed)
+				}
 			}
 			list := h.list
 			if duringList {
@@ -91,22 +106,30 @@ func TestSubscribeAgentSnapshotsOrdersLaunches(t *testing.T) {
 			}
 			ch := subscribeSnapshots(t, s)
 			end := agentEvent{Run: "end", Removed: true}
-			if mode == "overflow" {
+			overflow := mode == "overflow" || resync
+			if overflow {
 				h.list = func(ctx context.Context) ([]ptyd.Info, int, error) {
+					if resync {
+						restore()
+					}
 					h.publish(end) // mark the end of the rescan
-					return list(ctx)
+					terms, pid, err := list(ctx)
+					terms[0].Agent = []byte(`{"run":"run","launch":"L2"}`)
+					return terms, pid, err
 				}
 				for range 65 {
 					h.publish(agentEvent{WS: "ws", Launch: true})
 				}
 			}
 			if !duringList {
-				restore() // reader still blocked on the initial send
+				if !resync {
+					restore() // reader still blocked on the initial send
+				}
 				if v := <-ch; !v.Initial || v.Manifest.LaunchID != "L1" {
 					t.Fatalf("initial = %+v", v)
 				}
 			}
-			if mode != "overflow" {
+			if !overflow {
 				h.publish(end)
 			}
 			checkStop := func(launch, path string) {
@@ -127,9 +150,16 @@ func TestSubscribeAgentSnapshotsOrdersLaunches(t *testing.T) {
 				checkStop("L1", "before")
 			}
 			if v := <-ch; !v.Removed || v.Manifest.ID != "run" {
-				t.Fatalf("expected the old removal before L2, got %+v", v)
+				t.Fatalf("expected the old removal before L2, got launch=%s rev=%s", v.Manifest.LaunchID, v.Snapshot.Revision)
 			}
-			checkStop("L2", "after")
+			if mode == "working" {
+				if v := <-ch; v.Manifest.LaunchID != "L2" || len(v.Snapshot.Agents) != 1 || v.Snapshot.Agents[0].Status != model.Active {
+					t.Errorf("missing active replacement after removal: %q", v.Manifest.ID)
+					return
+				}
+			} else {
+				checkStop("L2", "after")
+			}
 			if v := <-ch; v.Manifest.ID != "end" {
 				t.Fatalf("duplicate update after restore: %+v", v)
 			}
@@ -137,8 +167,27 @@ func TestSubscribeAgentSnapshotsOrdersLaunches(t *testing.T) {
 	}
 }
 
+func TestSubscribeAgentSnapshotsRetiringStop(t *testing.T) {
+	s, _ := snapshotStopFixture(t)
+	h, e := s.agents, s.agents.runs["run"]
+	e.manifest.LaunchID = "L1"
+	list := h.list
+	h.list = func(ctx context.Context) ([]ptyd.Info, int, error) {
+		// Removal arrives while this List is reading the retiring launch.
+		h.publish(agentEvent{Run: "run", WS: "ws", Removed: true, launch: launchOf(e.manifest)})
+		e.snap.Revision = "last"
+		e.snap.Agents[0].Status, e.snap.Agents[0].StatusAt = model.Done, time.Now()
+		return list(ctx)
+	}
+	ch := subscribeSnapshots(t, s)
+	h.publish(agentEvent{Run: "end", Removed: true})
+	if v := <-ch; v.Initial || v.Snapshot.Revision != "last" || !(<-ch).Removed || (<-ch).Manifest.ID != "end" {
+		t.Errorf("retiring Stop did not precede removal, first revision=%q", v.Snapshot.Revision)
+	}
+}
+
 func TestSubscribeAgentSnapshotsInvalidatesSameRevision(t *testing.T) {
-	for _, mode := range []string{"relaunch", "engine", "overflow"} {
+	for _, mode := range []string{"relaunch", "late-removal", "engine", "overflow"} {
 		t.Run(mode, func(t *testing.T) {
 			s, _ := snapshotStopFixture(t)
 			h := s.agents
@@ -177,18 +226,31 @@ func TestSubscribeAgentSnapshotsInvalidatesSameRevision(t *testing.T) {
 					t.Fatal("poll would suppress the new launch")
 				}
 				h.publish(next)
+				if mode == "late-removal" {
+					h.publish(agentEvent{Run: "run", WS: "ws", Removed: true, launch: prev.launch})
+				}
 				h.publish(end)
 			}
 			if v := <-ch; !v.Initial || v.Manifest.Title != "" || v.Manifest.LaunchID != "L1" {
 				t.Fatalf("bad initial snapshot: %+v", v)
 			}
 			if v := <-ch; v.Initial || v.Manifest.Title != e.manifest.Title || launchOf(v.Manifest) != launchOf(e.manifest) || v.Snapshot.Revision != "same" {
-				t.Fatalf("missing refresh at unchanged revision: %+v", v)
+				t.Fatalf("missing refresh at unchanged revision: launch=%q removed=%v", v.Manifest.LaunchID, v.Removed)
 			}
 			if v := <-ch; v.Manifest.ID != "end" {
 				t.Fatalf("duplicate refresh: %+v", v)
 			}
 		})
+	}
+}
+
+func TestSubscribeAgentSnapshotsIgnoresPreSubscriptionCard(t *testing.T) {
+	s, _, old := orderedCardFixture(t)
+	ch := subscribeSnapshots(t, s) // the initial listing was empty
+	s.agents.publish(old)
+	s.agents.publish(agentEvent{Run: "end", Removed: true})
+	if v := <-ch; v.Manifest.ID != "end" {
+		t.Fatalf("pre-subscription card revived %q", v.Manifest.ID)
 	}
 }
 
@@ -667,9 +729,9 @@ func TestSnapshotStopsBounded(t *testing.T) {
 		h.observeSnapshot(nil, "run", e, false)
 		order = h.observeSnapshot(nil, "run", e, false) // repeated observations of the same turn use one slot
 	}
-	got := h.snapshots.take(sub, "run", nil, 0, order)
+	got := h.snapshots.take(sub, "run", nil, 0, order, "")
 	if len(got) != 3 || got[0].Error == nil || got[1].Snapshot.Agents[0].StatusAt.Unix() != 2 ||
-		got[2].Snapshot.Agents[0].StatusAt.Unix() != 3 || len(h.snapshots.take(sub, "run", nil, 0, order)) != 0 {
+		got[2].Snapshot.Agents[0].StatusAt.Unix() != 3 || len(h.snapshots.take(sub, "run", nil, 0, order, "")) != 0 {
 		t.Fatalf("expected an overflow warning and the two most recent turns, got %+v", got)
 	}
 }
@@ -734,7 +796,8 @@ func TestAgentRunLockCancellation(t *testing.T) {
 		if err != nil || e.marks.ExitMarked {
 			t.Fatalf("canceled exit: err=%v marked=%v", err, e.marks.ExitMarked)
 		}
-		s.agents.ptyExitedContext(t.Context(), m.ID)
+		terms, _, _ := s.agents.list(t.Context())
+		s.agents.ptyExitedContext(t.Context(), m.ID, terms[0])
 		if !e.marks.ExitMarked {
 			t.Fatal("next observation did not record the exit")
 		}

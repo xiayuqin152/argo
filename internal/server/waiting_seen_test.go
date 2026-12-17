@@ -104,7 +104,7 @@ func TestWaitingView(t *testing.T) {
 func TestManualWaitingAcknowledgement(t *testing.T) {
 	at := time.Date(2026, 11, 13, 1, 2, 3, 0, time.UTC)
 	info := ptyd.Info{ID: "terminal"}
-	u := &terminalUnmanaged{State: "waiting", StateAt: at, Session: &unmanagedSession{ID: "session-1"}}
+	u := &terminalUnmanaged{State: "waiting", StateAt: at, Session: &unmanagedSession{ID: "session-1", Source: "first-home"}}
 	snap := model.Snapshot{Agents: []model.Agent{{ID: "lead", Status: model.Active, Ask: &model.Ask{Kind: "question", ID: "q1", Text: "Same text", At: at}}}}
 	s := &Server{}
 	ids := s.manualWaitingIDs(context.Background(), info, u, "pid-1:start-1", &snap)
@@ -121,7 +121,7 @@ func TestManualWaitingAcknowledgement(t *testing.T) {
 	if got := observations.waiting("another-terminal", ids, nil); !reflect.DeepEqual(got, ids) {
 		t.Fatalf("read mark leaked to another terminal: %v", got)
 	}
-	for _, change := range []string{"native-call", "process", "session"} {
+	for _, change := range []string{"native-call", "process", "session", "source"} {
 		t.Run(change, func(t *testing.T) {
 			owner := "pid-1:start-1"
 			native, other := snap, *u
@@ -135,6 +135,11 @@ func TestManualWaitingAcknowledgement(t *testing.T) {
 				owner = "pid-1:start-2"
 			case "session":
 				other.Session = &unmanagedSession{ID: "session-2"}
+			case "source":
+				other.Session = &unmanagedSession{ID: u.Session.ID, Source: "other-home"}
+				if fingerprintUnmanaged("", u) == fingerprintUnmanaged("", &other) {
+					t.Error("same-ID source switch did not invalidate the terminal")
+				}
 			}
 			newIDs := s.manualWaitingIDs(context.Background(), info, &other, owner, &native)
 			if reflect.DeepEqual(ids, newIDs) {

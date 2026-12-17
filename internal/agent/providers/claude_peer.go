@@ -433,60 +433,28 @@ func claudeCommandKeys(o object) []string {
 }
 
 func (f *claudeFile) noteCommand(o object) bool {
-	return f.noteCommandKeys(
-		str(o["uuid"]),
-		str(nested(o, "attachment", "source_uuid")),
-		str(nested(o, "attachment", "delivery_id")),
-		str(nested(o, "origin", "msg_id")),
-		str(nested(o, "attachment", "origin", "msg_id")),
-	)
+	return f.noteCommandKeys(claudeCommandKeys(o)...)
 }
 
-func (f *claudeFile) noteCommandKeys(uuid, sourceUUID, deliveryID, originMsgID, attOriginMsgID string) bool {
-	if uuid == "" && sourceUUID == "" && deliveryID == "" && originMsgID == "" && attOriginMsgID == "" {
-		return true
-	}
-	if uuid != "" && f.seenCommands[uuid] {
-		return false
-	}
-	if sourceUUID != "" && f.seenCommands[sourceUUID] {
-		return false
-	}
-	if deliveryID != "" && f.seenCommands[deliveryID] {
-		return false
-	}
-	var peer1, peer2 string
-	if originMsgID != "" {
-		peer1 = "peer_msg:" + originMsgID
-		if f.seenCommands[peer1] {
-			return false
-		}
-	}
-	if attOriginMsgID != "" {
-		peer2 = "peer_msg:" + attOriginMsgID
-		if f.seenCommands[peer2] {
-			return false
+func (f *claudeFile) noteCommandKeys(keys ...string) bool {
+	// Check before inserting: a command can repeat its own UUID, and
+	// a replay can introduce an alias used on its own by the next copy.
+	seen := false
+	for _, id := range keys {
+		if f.seenCommands[id] {
+			seen = true
+			break
 		}
 	}
 	if f.seenCommands == nil {
 		f.seenCommands = map[string]bool{}
 	}
-	if uuid != "" {
-		f.seenCommands[uuid] = true
+	for _, id := range keys {
+		if id != "" {
+			f.seenCommands[id] = true
+		}
 	}
-	if sourceUUID != "" {
-		f.seenCommands[sourceUUID] = true
-	}
-	if deliveryID != "" {
-		f.seenCommands[deliveryID] = true
-	}
-	if peer1 != "" {
-		f.seenCommands[peer1] = true
-	}
-	if peer2 != "" {
-		f.seenCommands[peer2] = true
-	}
-	return true
+	return !seen
 }
 
 func (f *claudeFile) addUserTurnRecord(a *model.Agent, o object, stamp time.Time) bool {
