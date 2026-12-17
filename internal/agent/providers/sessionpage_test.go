@@ -106,12 +106,12 @@ func TestSessionReaderEndsCallsAcrossRecords(t *testing.T) {
 	r := NewSessionReader("claude")
 	_, steps, _, cmds := r.Record(decode(call))
 	_, _, results, _ := r.Record(decode(result))
-	if len(steps) != 1 || len(results) != 1 || results[0].Text != steps[0].Text || !results[0].Failed || cmds[steps[0].Text] != "go test ./..." {
+	if len(steps) != 1 || len(results) != 1 || results[0].Text != steps[0].Text || !results[0].Failed || cmds[0] != "go test ./..." {
 		t.Fatalf("claude: steps %+v results %+v commands %v", steps, results, cmds)
 	}
 	long := "./deploy.sh " + strings.Repeat("x ", 70) + "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	_, steps, _, cmds = NewSessionReader("claude").Record(decode(strings.Replace(call, "go test ./...", long, 1)))
-	if len(steps) != 1 || strings.Contains(steps[0].Text, "ghp_") || cmds[steps[0].Text] != long { // BG450-01: one key for the masked step
+	if len(steps) != 1 || strings.Contains(steps[0].Text, "ghp_") || cmds[0] != long { // BG450-01: one key for the masked step
 		t.Fatalf("claude long: steps %+v commands %v", steps, cmds)
 	}
 	if _, _, again, _ := NewSessionReader("claude").Record(decode(result)); len(again) != 0 {
@@ -120,7 +120,7 @@ func TestSessionReaderEndsCallsAcrossRecords(t *testing.T) {
 	c := NewSessionReader("codex")
 	_, steps, _, cmds = c.Record(decode(`{"type":"response_item","timestamp":"2026-11-06T10:00:00Z","payload":{"type":"function_call","name":"exec_command","call_id":"k","arguments":"{\"cmd\":\"rg 429 logs\"}"}}`))
 	_, _, results, _ = c.Record(decode(`{"type":"response_item","timestamp":"2026-11-06T10:00:01Z","payload":{"type":"function_call_output","call_id":"k","output":"x"}}`))
-	if len(steps) != 1 || len(results) != 0 || cmds[steps[0].Text] != "rg 429 logs" {
+	if len(steps) != 1 || len(results) != 0 || cmds[0] != "rg 429 logs" {
 		t.Fatalf("codex: steps %+v results %+v commands %v", steps, results, cmds)
 	}
 }
@@ -399,7 +399,7 @@ func TestSessionReaderCommandsLazyAndReuse(t *testing.T) {
 	}
 	// Multiple Bash tool_use blocks in one record (including empty id) both resolve accurately.
 	_, steps, _, cmds = cr.Record(decode(`{"type":"assistant","uuid":"a2","timestamp":"2026-11-06T10:00:02Z","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"git status"}},{"type":"tool_use","name":"Bash","input":{"command":"pwd"}}]}}`))
-	if len(steps) != 2 || cmds[steps[0].Text] != "git status" || cmds[steps[1].Text] != "pwd" {
+	if len(steps) != 2 || cmds[0] != "git status" || cmds[1] != "pwd" {
 		t.Fatalf("claude multi-bash: steps=%+v cmds=%v", steps, cmds)
 	}
 
@@ -409,7 +409,7 @@ func TestSessionReaderCommandsLazyAndReuse(t *testing.T) {
 		t.Fatalf("codex apply_patch: steps=%+v cmds=%#v, want nil cmds", steps, cmds)
 	}
 	_, steps, _, cmds = xr.Record(decode(`{"type":"response_item","timestamp":"2026-11-06T10:00:01Z","payload":{"type":"function_call","name":"tools.shell","call_id":"s1","arguments":"{\"command\":[\"go\",\"test\",\"./...\"]}"}}`))
-	if len(steps) != 1 || cmds[steps[0].Text] != "go test ./..." {
+	if len(steps) != 1 || cmds[0] != "go test ./..." {
 		t.Fatalf("codex namespaced shell: steps=%+v cmds=%v", steps, cmds)
 	}
 }

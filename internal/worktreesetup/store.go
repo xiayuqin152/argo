@@ -132,6 +132,7 @@ type Allocation struct {
 	// records the terminal state.
 	OwnerPID   int    `json:"ownerPid,omitempty"`
 	OwnerStart string `json:"ownerStart,omitempty"`
+	// statefile:discard-safe worktree-setup: 旧版丢弃后回退按 Repo 核对归属并在下次写入时补回检出身份，不丢失端口段与初始化状态。
 	CheckoutID string `json:"checkoutId,omitempty"`
 }
 

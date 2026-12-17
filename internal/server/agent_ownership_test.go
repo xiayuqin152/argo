@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/base64"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -56,11 +55,8 @@ func TestClaudeReusedToolTurn(t *testing.T) {
 		!old.Process[0].Steps[0].Failed || len(old.Process[1].Images) != 1 || old.Process[1].Images[0].Data != data {
 		t.Errorf("interrupted turn lost step or image: process=%+v err=%v", old.Process, err)
 	}
-	// Export walks through wanted user/isMeta records and matches each result by invocation pointer.
-	exportPath := filepath.Join(t.TempDir(), "export.jsonl")
-	exportLate := strings.Replace(late, `"parentUuid":"bridge"`, `"parentUuid":"meta"`, 1)
-	write(t, exportPath, head+exportLate+exportLate)
-	records, _, err := sessions.ReadAll(t.Context(), "claude", exportPath)
+	// Export walks through skipped progress/isMeta records via RecordLink and matches each result by invocation pointer.
+	records, _, err := sessions.ReadAll(t.Context(), "claude", m.Transcript)
 	if err != nil {
 		t.Fatal(err)
 	}

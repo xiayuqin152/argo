@@ -19,8 +19,8 @@ type ExportRecord struct {
 	Entries []model.Entry
 	Steps   []model.Entry
 	Results []model.ToolResult
-	// Commands maps a step's text to the shell command it runs.
-	Commands map[string]string
+	// Commands maps a step's index to the shell command it runs.
+	Commands map[int]string
 }
 
 // ReadAll reads every complete record of the transcript from the start, in
@@ -62,15 +62,17 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 			n := int64(len(chunk))
 			at += n
 			if n <= 1 || !providers.SessionRecordWanted(engine, chunk[:min(len(chunk), pageHead)]) {
+				reader.RecordLink(chunk)
 				continue
 			}
 			line = chunk
 		case errors.Is(err, bufio.ErrBufferFull):
 			n := int64(len(chunk))
 			wanted := providers.SessionRecordWanted(engine, chunk[:min(len(chunk), pageHead)])
+			keep := wanted || reader.NeedsRecordLinks()
 			oversized := false
 			long.Reset()
-			if wanted {
+			if keep {
 				long.Write(chunk)
 			}
 			for errors.Is(err, bufio.ErrBufferFull) {
@@ -79,7 +81,7 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 				}
 				chunk, err = r.ReadSlice('\n')
 				n += int64(len(chunk))
-				if wanted && !oversized {
+				if keep && !oversized {
 					if n > maxRecord {
 						oversized = true
 						long.Reset()
@@ -102,6 +104,9 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 			}
 			at += n
 			if !wanted {
+				if !oversized {
+					reader.RecordLink(long.Bytes())
+				}
 				continue
 			}
 			if oversized {

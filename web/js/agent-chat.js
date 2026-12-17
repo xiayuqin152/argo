@@ -600,7 +600,7 @@ export class AgentChat {
     this.delegations = typeof ChatDelegations === 'function' ? new ChatDelegations(this) : null;
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
     this.selectionBar = typeof ChatSelectionBar === 'function' ? new ChatSelectionBar(this) : null;
-    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
+    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), ...(this.delegations?.jump ? [this.delegations.jump] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
     this.el = h('section.agent-chat', { hidden: true, 'aria-label': 'Agent 聊天' }, this.navigation.el, this.stage,
       this.attention, this.dock);
     if (this.navigation?.wide) this.el.classList?.toggle?.('chat-wide', true);
@@ -764,8 +764,14 @@ export class AgentChat {
       if (e?.type === 'wheel' && (!Number.isFinite(e.deltaY) || e.deltaY === 0 || e.ctrlKey)) return;
       const away = !(e?.type === 'wheel' && e.deltaY > 0);
       this.markUserScrollIntent({ away });
-      // A short page or the very top won't dispatch another scroll event.
-      if (e.type === 'wheel' && !e.target?.closest?.('pre, textarea, .chat-code')) this.approachEdge(away);
+      // A short page or the very edge won't dispatch another scroll event.
+      if (e.type === 'wheel' && !e.target?.closest?.('pre, textarea, .chat-code')) {
+        const s = this.scroller;
+        const maxScroll = Math.max(0, (s?.scrollHeight || 0) - (s?.clientHeight || 0));
+        if (maxScroll <= 0 || (away ? (s?.scrollTop || 0) <= 1 : maxScroll - (s?.scrollTop || 0) <= 1)) {
+          this.approachEdge(away);
+        }
+      }
     };
     this.scroller.addEventListener('wheel', onScrollInteract, { passive: true });
     this.scroller.addEventListener('touchmove', onScrollInteract, { passive: true });
@@ -1710,7 +1716,13 @@ export class AgentChat {
     restoreFocus.ownsFocus = () => owned;
     return restoreFocus;
   }
+  cancelEdgeRead() {
+    if (this.edgeReadFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.edgeReadFrame);
+    this.edgeReadFrame = 0;
+    this.edgeReadDir = null;
+  }
   cancelRead() {
+    this.cancelEdgeRead();
     clearTimeout(this.timer); this.timer = 0; this.pollDelay = null;
     this.controller?.abort(); this.controller = null;
     this.identityProbeController?.abort(); this.identityProbeController = null;
@@ -1882,10 +1894,36 @@ export class AgentChat {
     return this.sessionMode && app.settings.chatContinuous !== false;
   }
   approachEdge(up) {
-    if (!this.continuousHistory || !this.canPoll() || (up ? this.earlier : this.next).hidden) return;
+    if (!this.continuousHistory || !this.canPoll() || (up ? this.earlier : this.next).hidden) {
+      if (this.edgeReadDir === (up ? 'before' : 'after')) this.cancelEdgeRead();
+      return;
+    }
     const s = this.scroller;
-    const gap = up ? s.scrollTop : s.scrollHeight - s.clientHeight - s.scrollTop;
-    if (gap <= Math.min(480, s.clientHeight / 2)) this.readEdge(up ? 'before' : 'after');
+    const maxScroll = Math.max(0, (s.scrollHeight || 0) - (s.clientHeight || 0));
+    const gap = up ? s.scrollTop : maxScroll - s.scrollTop;
+    const rawLimit = Math.min(220, (s.clientHeight || 0) / 3);
+    const bothEdges = !this.earlier.hidden && !this.next.hidden && maxScroll > 0;
+    const limit = bothEdges ? Math.min(rawLimit, Math.max(32, Math.floor(maxScroll * 0.22))) : rawLimit;
+    const dir = up ? 'before' : 'after';
+    if (gap <= limit) {
+      if (typeof requestAnimationFrame !== 'function') {
+        void this.readEdge(dir);
+        return;
+      }
+      if (this.edgeReadFrame && this.edgeReadDir === dir) return;
+      this.cancelEdgeRead();
+      this.edgeReadDir = dir;
+      this.edgeReadFrame = requestAnimationFrame(() => {
+        this.edgeReadFrame = 0;
+        const nextDir = this.edgeReadDir;
+        this.edgeReadDir = null;
+        if (!this.disposed && this.continuousHistory && this.canPoll() && !(nextDir === 'before' ? this.earlier : this.next).hidden) {
+          void this.readEdge(nextDir);
+        }
+      });
+    } else if (this.edgeReadDir && this.edgeReadDir !== dir) {
+      this.cancelEdgeRead();
+    }
   }
   async readEdge(dir) {
     if (this.loading && this.loadingDir !== 'tail') return;
@@ -2179,6 +2217,7 @@ export class AgentChat {
     this.lastScrollGeom = null;
     this.userScrollUntil = 0;
     this.userScrollAwayUntil = 0;
+    this.cancelEdgeRead?.();
     this.cancelLayoutPin?.();
     this.projectedRows = this.projected = this.renderedProjection = null;
     for (const proc of this.latestProcessNodes || []) proc._procSetLive?.(false);
@@ -2363,13 +2402,43 @@ export class AgentChat {
     const rows = [...this.items.values()];
     this.projectedRows = rows;
     const projected = { ...projectChat(rows, this.projected, { older, later }), older, later, lastUser: rows.findLast(it => it.type === 'message' && it.role === 'user') };
-    const leading = projected.groups[0];
-    if (leading?.kind === 'assistant') {
-      // Clipping the window can remove the turn's original first block. Keep
-      // its container while a native child still belongs to that same turn.
-      const head = leading.children[0], id = head.kind === 'reads' ? head.children[0].id : head.id;
-      const previous = this.projected?.groups.find(group => group.kind === 'assistant' && group.children.some(child => child.id === id || child.kind === 'reads' && child.children.some(item => item.id === id)));
-      if (previous) leading.id = previous.id;
+    // Prepending or clipping across a turn boundary changes the turn's first
+    // block. Preserve each assistant turn's container ID whenever any child
+    // still belongs to a previously projected turn, avoiding full DOM rebuilds.
+    if (this.projected?.groups?.length) {
+      const prevTurnByChild = new Map();
+      for (const prevGroup of this.projected.groups) {
+        if (prevGroup.kind !== 'assistant') continue;
+        for (const child of prevGroup.children) {
+          if (child.kind === 'reads') {
+            for (const sub of child.children) prevTurnByChild.set(sub.id, prevGroup.id);
+          } else {
+            prevTurnByChild.set(child.id, prevGroup.id);
+          }
+        }
+      }
+      if (prevTurnByChild.size) {
+        const claimed = new Set();
+        for (const group of projected.groups) {
+          if (group.kind !== 'assistant') continue;
+          let matchedId = '';
+          outer: for (const child of group.children) {
+            if (child.kind === 'reads') {
+              for (const sub of child.children) {
+                const pid = prevTurnByChild.get(sub.id);
+                if (pid && !claimed.has(pid)) { matchedId = pid; break outer; }
+              }
+            } else {
+              const pid = prevTurnByChild.get(child.id);
+              if (pid && !claimed.has(pid)) { matchedId = pid; break outer; }
+            }
+          }
+          if (matchedId) {
+            group.id = matchedId;
+            claimed.add(matchedId);
+          }
+        }
+      }
     }
     return this.projected = projected;
   }
@@ -2896,8 +2965,13 @@ export class AgentChat {
         if (node.expandPrompt) this.promptObserver.unobserve(node._msgBody);
         node.replaceWith(fresh);
         fresh.chatRestoreFocus?.();
-      } else parent.append(fresh);
-      sameOrder = false;
+        sameOrder = false;
+      } else if (sameOrder && curChildren.length === idx) {
+        parent.append(fresh);
+      } else {
+        if (typeof parent.insertBefore !== 'function') parent.append(fresh);
+        sameOrder = false;
+      }
       ordered.push(fresh);
       existing.delete(it.id);
     }
@@ -2909,9 +2983,15 @@ export class AgentChat {
       }
     }
     if (!sameOrder) {
-      for (let i = 0; i < ordered.length; i++) {
-        const node = ordered[i];
-        if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
+      if (typeof parent.insertBefore === 'function') {
+        for (let i = 0; i < ordered.length; i++) {
+          const node = ordered[i];
+          if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
+        }
+      } else if (typeof parent.replaceChildren === 'function') {
+        parent.replaceChildren(...ordered);
+      } else if (Array.isArray(parent.children)) {
+        parent.children.splice(0, parent.children.length, ...ordered);
       }
     }
   }
@@ -5501,7 +5581,7 @@ export class AgentChat {
   markUserScrollIntent({ away = true } = {}) {
     if (away || !this.pinningLayout) this.cancelLayoutPin();
     this.pendingScrollRestore = null;
-    const until = Date.now() + 250;
+    const until = Date.now() + 600;
     this.userScrollUntil = until;
     this.userScrollAwayUntil = away ? until : 0;
   }
@@ -5606,6 +5686,7 @@ export class AgentChat {
     let anchorOffset = 0;
     let anchorInnerId = null;
     let anchorInnerOffset = 0;
+    let anchorInnerEl = null;
     let anchorStepId = null;
     let anchorStepOffset = 0;
     const list = this.list;
@@ -5636,6 +5717,7 @@ export class AgentChat {
               if (ib > scrollerTop) {
                 anchorInnerId = innerId;
                 anchorInnerOffset = ir.top - scrollerTop;
+                anchorInnerEl = inner;
                 const procBody = inner.open
                   ? (inner._procBody || (inner.classList?.contains?.('chat-process') ? inner.querySelector?.('.chat-process-body') : null))
                   : null;
@@ -5661,7 +5743,7 @@ export class AgentChat {
         }
       }
     }
-    return { stuck: false, scrollTop, anchorId, anchorOffset, anchorInnerId, anchorInnerOffset, anchorStepId, anchorStepOffset };
+    return { stuck: false, scrollTop, anchorId, anchorOffset, anchorInnerId, anchorInnerOffset, anchorInnerEl, anchorStepId, anchorStepOffset };
   }
   restoreScrollState(saved) {
     if (!saved || !this.active || !this.scroller || this.disposed) return;
@@ -5695,7 +5777,7 @@ export class AgentChat {
         if (!direct && saved.anchorInnerId) {
           for (const child of kids) {
             const rows = child._turnBody?.children;
-            if (rows && Array.from(rows).some(row => row.dataset.id === saved.anchorInnerId)) {
+            if (rows && Array.from(rows).some(row => row.dataset.id === saved.anchorInnerId || row === saved.anchorInnerEl)) {
               direct = child;
               break;
             }
@@ -5711,6 +5793,14 @@ export class AgentChat {
               if (innerKids[i]?.dataset?.id === saved.anchorInnerId) {
                 innerMatch = innerKids[i];
                 break;
+              }
+            }
+            if (!innerMatch && !saved.anchorStepId && saved.anchorInnerEl) {
+              for (let i = 0; i < innerKids.length; i++) {
+                if (innerKids[i] === saved.anchorInnerEl) {
+                  innerMatch = innerKids[i];
+                  break;
+                }
               }
             }
             if (innerMatch) {

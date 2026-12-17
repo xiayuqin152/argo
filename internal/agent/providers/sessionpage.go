@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"sync"
@@ -388,15 +389,35 @@ func NewSessionReader(engine string) *SessionReader {
 
 const sessionReaderID = "session"
 
+// NeedsRecordLinks reports whether a skipped record can join a pending call to its result.
+func (r *SessionReader) NeedsRecordLinks() bool {
+	return r.claude != nil && len(r.claude.calls) > 0
+}
+
+// RecordLink retains just the parent of a skipped progress or attachment
+// record. It can connect a later tool result to an open invocation.
+func (r *SessionReader) RecordLink(line []byte) {
+	if !r.NeedsRecordLinks() {
+		return
+	}
+	var row struct {
+		claudeRecordRef
+		Side       bool   `json:"isSidechain"`
+		ParentTool string `json:"parent_tool_use_id"`
+	}
+	if json.Unmarshal(line, &row) == nil && !row.Side && row.ParentTool == "" {
+		r.claude.rememberParent(row.claudeRecordRef)
+	}
+}
+
 // Record is what one record adds: its messages, its tool steps, the
-// results of earlier calls it reports (Claude only: Codex runs record no
-// results, see FT17-01) and, by step text, the shell command a step runs
+// results of earlier calls it reports and, by step index, the shell command a step runs
 // (a step says 「跑测试」 where the export shows the command too).
-func (r *SessionReader) Record(record map[string]any) (entries, steps []model.Entry, results []model.ToolResult, commands map[string]string) {
+func (r *SessionReader) Record(record map[string]any) (entries, steps []model.Entry, results []model.ToolResult, commands map[int]string) {
 	return r.record(record, true)
 }
 
-func (r *SessionReader) record(record map[string]any, exporting bool) (entries, steps []model.Entry, results []model.ToolResult, commands map[string]string) {
+func (r *SessionReader) record(record map[string]any, exporting bool) (entries, steps []model.Entry, results []model.ToolResult, commands map[int]string) {
 	o := obj(record)
 	var a model.Agent
 	switch r.engine {
@@ -588,30 +609,30 @@ func (r *SessionReader) reset() {
 	}
 }
 
-// recordCommands maps the step text of each shell call in the record to its
-// command, named the way the live collectors name the step.
-func (r *SessionReader) recordCommands(a *model.Agent) map[string]string {
-	var out map[string]string
-	add := func(step, command string) {
+// recordCommands associates commands with individual steps. Several Bash
+// calls in the same record can have the same masked display text.
+func (r *SessionReader) recordCommands(a *model.Agent) map[int]string {
+	var out map[int]string
+	add := func(i int, command string) {
 		if command = strings.TrimSpace(command); command != "" {
 			if out == nil {
-				out = map[string]string{}
+				out = map[int]string{}
 			}
-			out[step] = command
+			out[i] = command
 		}
 	}
 	switch r.engine {
 	case "claude":
 		for _, cmd := range a.Commands {
 			if i := slices.IndexFunc(a.Steps, func(step model.Entry) bool { return step.Call == cmd.Call }); i >= 0 {
-				add(a.Steps[i].Text, cmd.Command)
+				add(i, cmd.Command)
 			}
 		}
 	case "codex":
 		if len(a.Steps) != 0 && len(r.cfile.pending) != 0 {
 			call := r.cfile.pending[len(r.cfile.pending)-1]
 			if call.tool == a.Steps[0].Call && !call.custom {
-				add(a.Steps[0].Text, call.command)
+				add(0, call.command)
 			}
 		}
 	}

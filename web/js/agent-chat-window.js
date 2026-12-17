@@ -6,6 +6,28 @@ function userPromptBaseId(it) {
   return colon >= 0 ? it.id.slice(0, colon) : it.id;
 }
 
+function sameWindowValue(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameWindowValue(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  let countA = 0;
+  for (const k in a) {
+    if (!Object.hasOwn(a, k) || a[k] === undefined) continue;
+    countA++;
+    if (!Object.hasOwn(b, k) || !sameWindowValue(a[k], b[k])) return false;
+  }
+  let countB = 0;
+  for (const k in b) {
+    if (Object.hasOwn(b, k) && b[k] !== undefined) countB++;
+  }
+  return countA === countB;
+}
+
 // Scroll by half a window so the reader's current text stays mounted.
 // A folded step costs a third of a full message. Even a run made
 // entirely of tools retains at most three ordinary pages of visible blocks.
@@ -89,7 +111,7 @@ export class ChatWindow {
         const slot = idx - this.base;
         const prev = this.items[slot];
         const prevBase = userPromptBaseId(prev);
-        this.items[slot] = it;
+        this.items[slot] = sameWindowValue(prev, it) ? prev : it;
         if (prevBase !== promptBase) {
           if (prevBase) {
             const oldSeen = this.userPromptBases.get(prevBase);

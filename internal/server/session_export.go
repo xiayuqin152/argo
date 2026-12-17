@@ -235,11 +235,11 @@ func exportTurns(records []sessions.ExportRecord) []exportTurn {
 			t := cur()
 			t.Items = append(t.Items, exportItem{Role: e.Role, Text: model.Clean(e.Text)})
 		}
-		for _, st := range rec.Steps {
+		for i, st := range rec.Steps {
 			t := cur()
 			it := exportItem{Tool: true, Text: st.Text}
 			it.Failed, it.Ended = results[st.Call]
-			if c := rec.Commands[st.Text]; c != "" && "$ "+model.OneLine(c) != st.Text {
+			if c := rec.Commands[i]; c != "" && "$ "+model.OneLine(c) != st.Text {
 				it.Command = c
 			}
 			t.Items = append(t.Items, it)

@@ -711,3 +711,53 @@ test('do not backfill full text pages or huge raw records', () => {
   w.read(page([{ id: 'image', type:'message', offset: 60 }], 60, 5 * 1024 * 1024), 'latest', true);
   assert.equal(w.canFill, false);
 });
+
+test('prepending earlier turns and steps retains surviving chat-turn DOM nodes and avoids middle-zone edge ping-pong', async () => {
+  const tailItems = [
+    { id: 't2-step2', offset: 60, type: 'message', role: 'assistant', phase: 'commentary', text: 'checking' },
+    { id: 't2-final', offset: 70, type: 'message', role: 'assistant', text: 'final answer' },
+  ];
+  const earlierItems = [
+    { id: 'u1', offset: 0, type: 'message', role: 'user', text: 'first question' },
+    { id: 't1-final', offset: 10, type: 'message', role: 'assistant', text: 'first answer' },
+    { id: 'u2', offset: 30, type: 'message', role: 'user', text: 'second question' },
+    { id: 't2-step1', offset: 40, type: 'message', role: 'assistant', phase: 'commentary', text: 'starting' },
+  ];
+  const c = chat(q => q.before === 60 ? page(earlierItems, 0, 60, true) : page(tailItems, 60, 100), true);
+  Object.defineProperty(c, 'sessionMode', { value: true });
+  Object.defineProperty(c, 'continuousHistory', { value: true });
+  await c.load('latest');
+  const initialTurns = c.list.children.filter(el => el.matches('.chat-turn'));
+  assert.equal(initialTurns.length, 1);
+  const keptTurn = initialTurns[0];
+  const keptFinalMsg = keptTurn.querySelectorAll('.chat-message').at(-1);
+  assert.equal(keptFinalMsg.textContent, 'final answer');
+
+  // Prepending earlier prompts + the first half of turn 2 moves turn 2 from groups[0] to groups[3],
+  // yet must keep the exact same .chat-turn container and existing final answer DOM node.
+  await c.load('before');
+  const afterTurns = c.list.children.filter(el => el.matches('.chat-turn'));
+  assert.equal(afterTurns.length, 2);
+  assert.equal(afterTurns[1], keptTurn, 'existing assistant turn container must not tear down and rebuild');
+  assert.equal(afterTurns[1].querySelectorAll('.chat-message').at(-1), keptFinalMsg, 'existing message node must stay mounted');
+
+  // Identical overlapping records merged into ChatWindow preserve object identity.
+  const w = new ChatWindow();
+  const orig = { id: 'same-1', offset: 10, type: 'message', role: 'assistant', text: 'hello' };
+  w.read(page([orig], 10, 20), 'latest', true);
+  w.read(page([{ id: 'same-1', offset: 10, type: 'message', role: 'assistant', text: 'hello' }], 10, 20), 'tail', true);
+  assert.equal(w.items[0], orig, 'identical re-read item preserves object identity');
+
+  // Bidirectional edge deadband: with both earlier and next available and maxScroll=240,
+  // scrolling in the middle (scrollTop=120) triggers neither edge.
+  let edgeReads = 0;
+  c.earlier.hidden = false;
+  c.next.hidden = false;
+  c.canPoll = () => true;
+  c.scroller = { scrollTop: 120, scrollHeight: 840, clientHeight: 600, getBoundingClientRect: () => ({ top: 0 }) };
+  c.readEdge = () => { edgeReads++; };
+  c.approachEdge(true);
+  c.approachEdge(false);
+  assert.equal(edgeReads, 0, 'middle deadband must not trigger before/after window slides');
+});
+
