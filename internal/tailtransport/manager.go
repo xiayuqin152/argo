@@ -37,6 +37,8 @@ type Status struct {
 }
 type Manager struct {
 	mu        sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelFunc
 	dir       string
 	config    Config
 	helper    func(string) (string, error)
@@ -48,8 +50,11 @@ type Manager struct {
 
 func New(dir string, gatewayAddr *net.TCPAddr) *Manager {
 	dir = filepath.Join(dir, "tailcat")
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		dir: dir,
+		ctx:    ctx,
+		cancel: cancel,
+		dir:    dir,
 		config: Config{
 			Mode:         "serve",
 			Port:         gatewayAddr.Port,
@@ -59,18 +64,31 @@ func New(dir string, gatewayAddr *net.TCPAddr) *Manager {
 		helper: Helper,
 	}
 }
+func (m *Manager) isClosed() bool {
+	return m.closed || (m.ctx != nil && m.ctx.Err() != nil)
+}
 func (m *Manager) StartSaved() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.isClosed() {
+		return
+	}
 	if _, err := os.Stat(filepath.Join(m.dir, "enabled")); err == nil {
-		if err = m.start(context.Background()); err != nil {
+		ctx := m.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err = m.start(ctx); err != nil {
 			m.lastError = err.Error()
 		}
 	}
 }
 func (m *Manager) start(ctx context.Context) error {
-	if m.closed {
+	if m.isClosed() {
 		return errors.New("Tailcat manager closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if m.child != nil {
 		select {
@@ -88,9 +106,19 @@ func (m *Manager) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if m.isClosed() {
+		return errors.New("Tailcat manager closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	child, r, err := Start(ctx, exe, m.config)
 	if err != nil {
 		return err
+	}
+	if m.isClosed() {
+		child.Close()
+		return errors.New("Tailcat manager closed")
 	}
 	m.child = child
 	m.address = r.Address
@@ -125,13 +153,34 @@ func (m *Manager) Register(ctl *control.Server) {
 		defer m.mu.Unlock()
 		switch p.Action {
 		case "enable":
-			if err := m.start(ctx); err != nil {
+			startCtx, cancel := context.WithCancel(ctx)
+			var stop func() bool
+			if m.ctx != nil {
+				stop = context.AfterFunc(m.ctx, cancel)
+			}
+			err := m.start(startCtx)
+			if stop != nil {
+				stop()
+			}
+			cancel()
+			if err != nil {
+				m.lastError = err.Error()
+				return nil, err
+			}
+			if m.isClosed() {
+				if m.child != nil {
+					m.child.Close()
+					m.child = nil
+				}
+				m.address = ""
+				err := errors.New("Tailcat manager closed")
 				m.lastError = err.Error()
 				return nil, err
 			}
 			if err := os.WriteFile(filepath.Join(m.dir, "enabled"), []byte("enabled\n"), 0600); err != nil {
 				m.child.Close()
 				m.child = nil
+				m.address = ""
 				return nil, err
 			}
 		case "disable":
@@ -159,6 +208,9 @@ func (m *Manager) Register(ctl *control.Server) {
 	})
 }
 func (m *Manager) Close() {
+	if m.cancel != nil {
+		m.cancel()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.closed = true

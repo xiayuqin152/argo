@@ -2,11 +2,13 @@ package checkpoints
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +16,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"loom/internal/imageinfo"
 )
 
 // writePNG writes a real PNG. Noise keeps the file from compressing below the
@@ -268,5 +275,185 @@ func TestDiffFileLargeValidSVG(t *testing.T) {
 	}
 	if d.Image != "" || !d.TooLarge {
 		t.Fatalf("broken large svg should fall back to text diff TooLarge: %+v", d)
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func TestCheckpointImageRejectsSymlinksAndFIFOs(t *testing.T) {
+	f := newFixture(t, Options{})
+	api := realPath(t, f.repos[0])
+	writePNG(t, filepath.Join(api, "logo.png"), 12, 8, false)
+	writePNG(t, filepath.Join(api, "dirimg.png"), 12, 8, false)
+	writePNG(t, filepath.Join(api, "sub", "nested.png"), 12, 8, false)
+	gitRun(t, api, "add", "-A")
+	gitRun(t, api, "commit", "-qm", "images")
+	base := f.create(TriggerManual)
+
+	outside := t.TempDir()
+	outsidePNG := filepath.Join(outside, "secret.png")
+	writePNG(t, outsidePNG, 16, 16, true)
+
+	// Ancestor symlink pointing outside the repository must be rejected by
+	// ImageFileBytesContext, DiffFileContext, and imageFileDiff itself.
+	if err := os.RemoveAll(filepath.Join(api, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(api, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.ImageFileBytesContext(context.Background(), f.ws.ID, base.ID, api, filepath.Join(api, "sub", "secret.png"), "after"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ancestor symlink ImageFileBytesContext = %v, want ErrInvalid", err)
+	}
+	if _, err := f.svc.DiffFileContext(context.Background(), f.ws.ID, base.ID, api, filepath.Join(api, "sub", "secret.png")); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ancestor symlink DiffFileContext = %v, want ErrInvalid", err)
+	}
+	repos, err := findRepo(base, api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.svc.imageFileDiff(context.Background(), repos[0], "sub/secret.png"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ancestor symlink imageFileDiff = %v, want ErrInvalid", err)
+	}
+
+	// Ancestor symlink pointing to a regular file must also be rejected.
+	if err := os.Symlink(outsidePNG, filepath.Join(api, "symfile")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := openWorkingFileNoFollow(api, "symfile/secret.png"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ancestor file-symlink openWorkingFileNoFollow = %v, want ErrInvalid", err)
+	}
+
+	// Leaf symlink to an external valid PNG must be refused by ImageFileBytesContext
+	// and fall back to symlink diffing in DiffFile (never reading external image bytes).
+	if err := os.Remove(filepath.Join(api, "logo.png")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsidePNG, filepath.Join(api, "logo.png")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsidePNG, filepath.Join(api, "leaf.png")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.ImageFileBytesContext(context.Background(), f.ws.ID, base.ID, api, filepath.Join(api, "logo.png"), "after"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("leaf symlink logo.png ImageFileBytesContext = %v, want ErrInvalid", err)
+	}
+	if _, err := f.svc.ImageFileBytesContext(context.Background(), f.ws.ID, base.ID, api, filepath.Join(api, "leaf.png"), "after"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("leaf symlink leaf.png ImageFileBytesContext = %v, want ErrInvalid", err)
+	}
+	d, err := f.svc.DiffFileContext(context.Background(), f.ws.ID, base.ID, api, filepath.Join(api, "logo.png"))
+	if err != nil {
+		t.Fatalf("DiffFile(logo.png symlink): %v", err)
+	}
+	if d.Image != "" || !d.Before || !d.After {
+		t.Fatalf("DiffFile(logo.png symlink) should fall back to non-image diff: %+v", d)
+	}
+	d, err = f.svc.DiffFileContext(context.Background(), f.ws.ID, base.ID, api, filepath.Join(api, "leaf.png"))
+	if err != nil {
+		t.Fatalf("DiffFile(leaf.png symlink): %v", err)
+	}
+	if d.Image != "" || d.Before || !d.After {
+		t.Fatalf("DiffFile(leaf.png symlink) should fall back to non-image diff: %+v", d)
+	}
+
+	// File-to-directory replacement: ImageFileBytesContext refuses it while
+	// DiffFile preserves file-to-dir semantics (After=false, Before=true).
+	if err := os.Remove(filepath.Join(api, "dirimg.png")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(api, "dirimg.png"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.ImageFileBytesContext(context.Background(), f.ws.ID, base.ID, api, filepath.Join(api, "dirimg.png"), "after"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("directory ImageFileBytesContext = %v, want ErrInvalid", err)
+	}
+	d, err = f.svc.DiffFileContext(context.Background(), f.ws.ID, base.ID, api, filepath.Join(api, "dirimg.png"))
+	if err != nil {
+		t.Fatalf("DiffFile(dirimg.png dir): %v", err)
+	}
+	if d.Image != "image/png" || !d.Before || d.After {
+		t.Fatalf("DiffFile(dirimg.png dir) = %+v, want Before=true After=false Image=image/png", d)
+	}
+
+	// Leaf FIFO must return promptly without blocking even with no writer.
+	fifoPath := filepath.Join(api, "pipe.png")
+	if err := unix.Mkfifo(fifoPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	runWithTimeout := func(name string, fn func() error) error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- fn() }()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s blocked on FIFO", name)
+			return nil
+		}
+	}
+	if err := runWithTimeout("ImageFileBytesContext(fifo)", func() error {
+		_, err := f.svc.ImageFileBytesContext(context.Background(), f.ws.ID, base.ID, api, fifoPath, "after")
+		return err
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("FIFO ImageFileBytesContext = %v, want ErrInvalid", err)
+	}
+	if err := runWithTimeout("DiffFileContext(fifo)", func() error {
+		_, err := f.svc.DiffFileContext(context.Background(), f.ws.ID, base.ID, api, fifoPath)
+		return err
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("FIFO DiffFileContext = %v, want ErrInvalid", err)
+	}
+	if err := runWithTimeout("imageFileDiff(fifo)", func() error {
+		_, ok, err := f.svc.imageFileDiff(context.Background(), repos[0], "pipe.png")
+		if err != nil {
+			return err
+		}
+		if ok {
+			return errors.New("unexpected image match on FIFO")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("FIFO imageFileDiff = %v", err)
+	}
+}
+
+func TestReadLimitedImageEnforcesCapAfterStat(t *testing.T) {
+	const limit int64 = 1024
+
+	// Simulates a file whose f.Stat().Size() was small (16 bytes) but grew well
+	// past the limit while being read: LimitReader must cap reads at limit+1 and
+	// return a 413 error.
+	cr := &countingReader{r: bytes.NewReader(bytes.Repeat([]byte("a"), int(limit+4096)))}
+	_, err := readLimitedImage(cr, 16, limit)
+	var imgErr *imageinfo.Error
+	if !errors.As(err, &imgErr) || imgErr.Status != 413 {
+		t.Fatalf("growing read err = %v, want 413 imageinfo.Error", err)
+	}
+	if cr.n > limit+1 {
+		t.Fatalf("read %d bytes, want <= %d", cr.n, limit+1)
+	}
+
+	// Declared size already over limit fails before reading any bytes.
+	cr2 := &countingReader{r: bytes.NewReader(bytes.Repeat([]byte("b"), 64))}
+	_, err = readLimitedImage(cr2, limit+1, limit)
+	if !errors.As(err, &imgErr) || imgErr.Status != 413 || cr2.n != 0 {
+		t.Fatalf("declared oversized err = %v read = %d, want 413 and 0 reads", err, cr2.n)
+	}
+
+	// Exact limit succeeds.
+	exact := bytes.Repeat([]byte("c"), int(limit))
+	got, err := readLimitedImage(bytes.NewReader(exact), limit, limit)
+	if err != nil || !bytes.Equal(got, exact) {
+		t.Fatalf("exact limit = len %d err %v, want %d nil", len(got), err, limit)
 	}
 }

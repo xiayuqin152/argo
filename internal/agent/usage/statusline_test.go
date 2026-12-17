@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -423,5 +425,41 @@ func TestParseStatusLineContextIsInputOnlyLikeClaudeCode(t *testing.T) {
 	fallback, err := Parse([]byte(`{"context_window": {"total_input_tokens": 15500, "total_output_tokens": 1200, "context_window_size": 200000}}`), time.Now())
 	if err != nil || fallback.Context != 15500 {
 		t.Fatalf("total_input_tokens fallback = %+v %v", fallback, err)
+	}
+}
+
+func TestRunChainCommandKillsChildProcessGroupOnTimeout(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	cmd := fmt.Sprintf("sleep 30 & child=$!; printf '%%d\\n' \"$child\" > %s.tmp && mv %s.tmp %s; wait",
+		shellQuote(pidFile), shellQuote(pidFile), shellQuote(pidFile))
+
+	out, ok := runChainCommand(cmd, []byte(`{}`), 300*time.Millisecond)
+	if ok || out != "" {
+		t.Fatalf("timed-out runChainCommand = (%q, %v), want (\"\", false)", out, ok)
+	}
+
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("child pid file missing (child did not start before timeout): %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid child pid %q: %v", string(b), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if err := syscall.Kill(pid, 0); err == syscall.ESRCH {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("orphaned statusLine child pid %d survived timeout", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got, ok := runChainCommand("cat", []byte("hello"), time.Second); !ok || got != "hello" {
+		t.Fatalf("normal runChainCommand = (%q, %v), want (\"hello\", true)", got, ok)
 	}
 }

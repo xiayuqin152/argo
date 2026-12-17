@@ -472,7 +472,10 @@ func (t *Tunnel) runControl(s *Stream) error {
 	s.Write(append(cli, '\n'))
 	lines := make(chan []byte)
 	errc := make(chan error, 1)
+	done := make(chan struct{})
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		r := bufio.NewReaderSize(s, 64<<10)
 		for {
 			line, err := r.ReadBytes('\n')
@@ -480,8 +483,17 @@ func (t *Tunnel) runControl(s *Stream) error {
 				errc <- err
 				return
 			}
-			lines <- line
+			select {
+			case lines <- line:
+			case <-done:
+				return
+			}
 		}
+	}()
+	defer func() {
+		close(done)
+		s.Close()
+		<-readerDone
 	}()
 	last := time.Now()
 	helloBy := time.NewTimer(10 * time.Second)
