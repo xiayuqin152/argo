@@ -67,12 +67,23 @@ func (f chatFeed) watch(ctx context.Context, targets map[string]chatTarget, sink
 	// client can name a conversation but cannot supply a filesystem path.
 	byPath := make(map[string][]chatTarget)
 	dirs := make(map[string][]string)
+	var matcher *externalWorkspaceMatcher
 	for _, info := range terms {
 		if ctx.Err() != nil {
 			return
 		}
 		t, ok := targets[info.ID]
-		if !ok || t.WS != info.WS || !info.Alive {
+		if !ok || !info.Alive {
+			continue
+		}
+		if info.External && info.WS == "" {
+			if matcher == nil {
+				m := f.s.newExternalWorkspaceMatcher()
+				matcher = &m
+			}
+			info = matcher.resolve(info, t.WS)
+		}
+		if t.WS != info.WS {
 			continue
 		}
 		origin, path, lc, _, _, cleared, err := f.s.chatSourceFromTerminal(info, t.Session)

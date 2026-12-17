@@ -729,3 +729,120 @@ func TestChatFeedCrossWorkspaceAndUnboundIsolation(t *testing.T) {
 		return f.s.watches.Watched() == 0
 	})
 }
+
+func TestChatFeedResolvesExternalTerminals(t *testing.T) {
+	f := newChatFeedFixture(t)
+	repoA := filepath.Join(f.base, "repo-ext-a")
+	repoB := filepath.Join(f.base, "repo-ext-b")
+	outside := filepath.Join(f.base, "outside-ext")
+	for _, d := range []string{repoA, repoB, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	projA, wsA, err := f.s.WS.CreateProject("ext-a", repoA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsTie, err := f.s.WS.Create("ext-a-tie", projA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wsB, err := f.s.WS.CreateProject("ext-b", repoB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sessA := "22222222-2222-4222-8222-000000000001"
+	sessOut := "22222222-2222-4222-8222-000000000002"
+	nativeHome := filepath.Join(f.home, ".claude")
+	pathA := providers.ClaudeTranscriptPath(nativeHome, repoA, sessA)
+	pathOut := providers.ClaudeTranscriptPath(nativeHome, outside, sessOut)
+	seed := `{"type":"user","message":{"content":"ext-init"}}` + "\n"
+	write(t, pathA, seed)
+	write(t, pathOut, seed)
+
+	const extInA = "hc-ext-in-a"
+	const extOut = "hc-ext-out"
+	f.addRawTerminal(ptyd.Info{
+		ID:       extInA,
+		External: true,
+		WS:       "",
+		CWD:      repoA,
+		CwdNow:   repoA,
+		Alive:    true,
+		PID:      os.Getpid(),
+	})
+	f.addRawTerminal(ptyd.Info{
+		ID:       extOut,
+		External: true,
+		WS:       "",
+		CWD:      outside,
+		CwdNow:   outside,
+		Alive:    true,
+		PID:      os.Getpid(),
+	})
+
+	origFG, origBind, origLive := chatForegroundProcesses, chatBindManualSession, chatLiveUnmanagedIdentity
+	t.Cleanup(func() {
+		chatForegroundProcesses, chatBindManualSession, chatLiveUnmanagedIdentity = origFG, origBind, origLive
+	})
+	chatForegroundProcesses = func(pid int) []providers.ForegroundProcess {
+		return []providers.ForegroundProcess{{PID: pid, Start: "ext-start", Name: "claude", Argv: []string{"claude"}}}
+	}
+	chatBindManualSession = func(*Server, context.Context, string, []providers.ForegroundProcess, string) (providers.ManualSession, bool, bool) {
+		return providers.ManualSession{}, false, false
+	}
+	startedAt := time.Now().UTC()
+	chatLiveUnmanagedIdentity = func(_ *Server, info ptyd.Info) (string, string, string, terminalAgentIdentity, string) {
+		switch info.ID {
+		case extInA:
+			return "claude", "claude", "Claude Code", terminalAgentIdentity{
+				Engine: "claude", PID: info.PID, Start: "ext-start", Started: startedAt, Session: sessA,
+			}, pathA
+		case extOut:
+			return "claude", "claude", "Claude Code", terminalAgentIdentity{
+				Engine: "claude", PID: info.PID, Start: "ext-start", Started: startedAt, Session: sessOut,
+			}, pathOut
+		default:
+			return "", "", "", terminalAgentIdentity{}, ""
+		}
+	}
+
+	// 1. Subscribing with the matching workspace receives catch-up and live updates.
+	c := f.window()
+	subA := c.Subscribe("chat", "", map[string]any{
+		"terminals": []chatTarget{{ID: extInA, WS: wsA.ID, Session: sessA, Size: 0}},
+	})
+	expectChatIDs(t, c, subA, extInA)
+	write(t, pathA, seed+`{"type":"assistant","message":{"content":"ext-live"}}`+"\n")
+	expectChatIDs(t, c, subA, extInA)
+
+	// 2. Equal-depth sibling workspace tie-breaking honors preferredWS (t.WS).
+	subTie := c.Subscribe("chat", "", map[string]any{
+		"terminals": []chatTarget{{ID: extInA, WS: wsTie.ID, Session: sessA, Size: 0}},
+	})
+	expectChatIDs(t, c, subTie, extInA)
+	write(t, pathA, seed+`{"type":"assistant","message":{"content":"ext-tie-live"}}`+"\n")
+	expectChatIDs(t, c, subTie, extInA)
+
+	// 3. Non-matching workspace and out-of-workspace external terminals are rejected.
+	c.Subscribe("chat", "", map[string]any{
+		"terminals": []chatTarget{
+			{ID: extInA, WS: wsB.ID, Session: sessA, Size: 0},
+			{ID: extOut, WS: wsA.ID, Session: sessOut, Size: 0},
+		},
+	})
+	eventually(t, "rejected external targets release prior watches", func() bool {
+		return f.s.watches.Watched() == 0
+	})
+	expectNoChatFrame(t, c, 120*time.Millisecond)
+	write(t, pathA, seed+"wrong-ws-update\n")
+	write(t, pathOut, seed+"outside-update\n")
+	expectNoChatFrame(t, c, 120*time.Millisecond)
+
+	c.Unsubscribe("chat")
+	eventually(t, "external chat feed watches released", func() bool {
+		return f.s.watches.Watched() == 0
+	})
+}

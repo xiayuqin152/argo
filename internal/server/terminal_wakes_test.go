@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
@@ -662,6 +664,151 @@ func TestUnmanagedCLIControlIdentity(t *testing.T) {
 			if err := e.s.ControlGate(info.PID, &req); err != nil || !req.Agent || req.Terminal != term.ID || req.Run != "" {
 				t.Fatalf("unmanaged identity scoped=%v %s: %+v, %v", scoped, method, req, err)
 			}
+		}
+	}
+}
+
+func TestTerminalWakesChangedResolvesExternalTerminalWorkspace(t *testing.T) {
+	f := newChatFeedFixture(t)
+	repo1 := filepath.Join(f.base, "repo-wake-1")
+	repo2 := filepath.Join(f.base, "repo-wake-2")
+	outside := filepath.Join(f.base, "outside-wake")
+	for _, d := range []string{repo1, repo2, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, ws1, err := f.s.WS.CreateProject("wake-ws1", repo1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ws2, err := f.s.WS.CreateProject("wake-ws2", repo2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const extWS1 = "hc-wake-ws1"
+	const extOutside = "hc-wake-outside"
+	f.addRawTerminal(ptyd.Info{
+		ID:       extWS1,
+		External: true,
+		WS:       "",
+		CWD:      repo1,
+		CwdNow:   repo1,
+		Alive:    true,
+	})
+	f.addRawTerminal(ptyd.Info{
+		ID:       extOutside,
+		External: true,
+		WS:       "",
+		CWD:      outside,
+		CwdNow:   outside,
+		Alive:    true,
+	})
+
+	dialAgentEvents := func(query string) (*websocket.Conn, <-chan map[string]any) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		header := http.Header{
+			"Origin":        {"http://" + f.host},
+			"Authorization": {"Bearer " + testToken},
+		}
+		conn, _, err := websocket.Dial(ctx, "ws://"+f.host+"/api/agents/events"+query, &websocket.DialOptions{
+			HTTPHeader: header,
+			HTTPClient: &http.Client{Transport: &http.Transport{Proxy: nil}},
+		})
+		if err != nil {
+			t.Fatalf("dial /api/agents/events%s: %v", query, err)
+		}
+		t.Cleanup(func() { _ = conn.CloseNow() })
+		msgs := make(chan map[string]any, 16)
+		go func() {
+			for {
+				_, data, err := conn.Read(context.Background())
+				if err != nil {
+					return
+				}
+				var m map[string]any
+				if json.Unmarshal(data, &m) == nil {
+					msgs <- m
+				}
+			}
+		}()
+		return conn, msgs
+	}
+
+	_, ws1Msgs := dialAgentEvents("?ws=" + ws1.ID + "&t=" + testToken)
+	_, ws2Msgs := dialAgentEvents("?ws=" + ws2.ID + "&t=" + testToken)
+	_, unscopedMsgs := dialAgentEvents("?t=" + testToken)
+
+	page := f.window()
+	pageSub := page.Subscribe("agents", "", nil)
+	eventually(t, "all agent event subscribers registered", func() bool {
+		f.s.agents.subMu.Lock()
+		defer f.s.agents.subMu.Unlock()
+		return len(f.s.agents.subs) >= 4
+	})
+
+	// 1. External terminal inside ws1 publishes {ws: ws1.ID, terminal: extWS1, wakes: true}.
+	f.s.wakes.changed(extWS1)
+
+	waitWakeMsg := func(label string, ch <-chan map[string]any, match func(map[string]any) bool) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case m := <-ch:
+				if match(m) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s", label)
+			}
+		}
+	}
+	waitWakeMsg("ws1 scoped wakes event", ws1Msgs, func(m map[string]any) bool {
+		return m["ws"] == ws1.ID && m["terminal"] == extWS1 && m["wakes"] == true
+	})
+
+	// The browser window's "agents" feed also receives the resolved workspace wakes event.
+	deadline := time.Now().Add(3 * time.Second)
+	gotPageWake := false
+	for !gotPageWake {
+		fr, err := page.TryNext(time.Until(deadline))
+		if err != nil {
+			t.Fatalf("window agents feed missed external terminal wakes event: %v", err)
+		}
+		if fr.Sub != pageSub || fr.Src != "agents" {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal(fr.Data, &m) == nil && m["ws"] == ws1.ID && m["terminal"] == extWS1 && m["wakes"] == true {
+			gotPageWake = true
+		}
+	}
+
+	// ws2 scoped stream must not receive ws1's external terminal wake event.
+	select {
+	case m := <-ws2Msgs:
+		if m["terminal"] == extWS1 || m["wakes"] == true {
+			t.Fatalf("ws2 received cross-workspace wakes event: %+v", m)
+		}
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// 2. External terminal outside all workspaces falls back to {"external": true}.
+	f.s.wakes.changed(extOutside)
+	waitWakeMsg("unscoped external signal", unscopedMsgs, func(m map[string]any) bool {
+		return m["external"] == true
+	})
+	for name, ch := range map[string]<-chan map[string]any{"ws1": ws1Msgs, "ws2": ws2Msgs} {
+		select {
+		case m := <-ch:
+			if m["external"] == true || m["terminal"] == extOutside || m["wakes"] == true {
+				t.Fatalf("%s scoped stream received out-of-workspace wake event: %+v", name, m)
+			}
+		case <-time.After(120 * time.Millisecond):
 		}
 	}
 }

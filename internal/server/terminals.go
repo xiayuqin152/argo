@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -1361,6 +1362,23 @@ func (s *Server) startTerminal(ctx context.Context, body terminalRequest, creato
 	})
 }
 
+// withServerContext derives a cancellable context bound to both parent and s.ctx.
+func (s *Server) withServerContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if s == nil || s.ctx == nil {
+		return ctx, cancel
+	}
+	if s.ctx.Err() != nil {
+		cancel()
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(s.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 // createTerminalIO is POST /api/terminals and the new terminal's first io
 // socket in one upgrade (N8): a new or split terminal no longer waits for the
 // POST reply before it can open its stream. The query carries the POST
@@ -1376,12 +1394,16 @@ func (s *Server) startTerminal(ctx context.Context, body terminalRequest, creato
 // left that no page knows about. POST stays for the CLI and for a page from
 // an older loomd that is still open across an upgrade.
 func (s *Server) createTerminalIO(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := s.withServerContext(r.Context())
+	defer cancel()
 	q := r.URL.Query()
 	conn, err := accept(w, r)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
+	stopConn := context.AfterFunc(ctx, func() { conn.CloseNow() })
+	defer stopConn()
 	body := terminalRequest{WS: q.Get("ws"), CWD: q.Get("cwd"), SourceTerminal: q.Get("sourceTerminal"), Context: q.Get("context"), Title: q.Get("title")}
 	var info ptyd.Info
 	var stream *ptyd.Stream
@@ -1409,18 +1431,18 @@ func (s *Server) createTerminalIO(w http.ResponseWriter, r *http.Request) {
 			}
 			body.Display = &display
 		}
-		info, err = s.startTerminal(r.Context(), body, nil)
+		info, err = s.startTerminal(ctx, body, nil)
 		if err != nil {
 			return err
 		}
-		stream, _, err = s.PTY.AttachWithContext(r.Context(), info.ID, opts)
+		stream, _, err = s.PTY.AttachWithContext(ctx, info.ID, opts)
 		return err
 	}()
 	if err != nil {
 		if info.ID != "" {
 			s.PTY.Kill(info.ID)
 		}
-		if r.Context().Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		// POST's answer: fail's status and apierr body (507 for a refused
@@ -1432,7 +1454,8 @@ func (s *Server) createTerminalIO(w http.ResponseWriter, r *http.Request) {
 		}
 		frame := apierr.Fields(b)
 		frame["type"], frame["status"] = "error", status
-		if sendJSON(r.Context(), conn, frame) == nil {
+		if sendJSON(ctx, conn, frame) == nil {
+			stopConn()
 			conn.Close(websocket.StatusCode(4000+status), closeReason(b.Error))
 		}
 		return
@@ -1444,10 +1467,14 @@ func (s *Server) createTerminalIO(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	defer stream.Close()
-	if sendJSON(r.Context(), conn, map[string]any{"type": "created", "terminal": s.terminalView(info)}) != nil {
+	if ctx.Err() != nil {
 		return
 	}
-	s.pipeTerminal(r.Context(), conn, stream, info.ID, func() { acked.Store(true) })
+	if sendJSON(ctx, conn, map[string]any{"type": "created", "terminal": s.terminalView(info)}) != nil {
+		return
+	}
+	stopConn()
+	s.pipeTerminal(ctx, conn, stream, info.ID, func() { acked.Store(true) })
 }
 
 // closeReason is text cut to the 123 bytes a WebSocket close reason holds,
@@ -2354,6 +2381,8 @@ func terminalAttachOptions(q url.Values) (ptyd.AttachOptions, error) {
 // {type:"title"}, {type:"block"} (command blocks, ptyd/blocks.go) and
 // {type:"exit"}. It sends {type:"resize"}, {type:"display"} and {type:"ack"}.
 func (s *Server) terminalIO(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := s.withServerContext(r.Context())
+	defer cancel()
 	q := r.URL.Query()
 	opts, err := terminalAttachOptions(q)
 	if err != nil {
@@ -2368,8 +2397,12 @@ func (s *Server) terminalIO(w http.ResponseWriter, r *http.Request) {
 		}
 		opts.Since = &n
 	}
-	stream, _, err := s.PTY.AttachWithContext(r.Context(), r.PathValue("id"), opts)
+	id := r.PathValue("id")
+	stream, _, err := s.PTY.AttachWithContext(ctx, id, opts)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		if ptyd.NotFound(err) {
 			// Upgrade first so the page sees a close code (4004: gone, no
 			// reconnect) instead of a bare HTTP 404 it counts as a failed link.
@@ -2382,23 +2415,34 @@ func (s *Server) terminalIO(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer stream.Close()
+	if ctx.Err() != nil {
+		return
+	}
 	conn, err := accept(w, r)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
-	s.pipeTerminal(r.Context(), conn, stream, r.PathValue("id"), nil)
+	s.pipeTerminal(ctx, conn, stream, id, nil)
 }
 
 // pipeTerminal runs an attached stream over the page's socket until either
 // side ends. created, when set, is called on the page's {type:"created"}
 // (createTerminalIO's acknowledgement).
 func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stream *ptyd.Stream, id string, created func()) {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
+	ctx, cancel := s.withServerContext(parent)
 	stopConn := context.AfterFunc(ctx, func() { conn.CloseNow() })
-	defer stopConn()
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		stopConn()
+		conn.CloseNow()
+		stream.Close()
+		wg.Wait()
+	}()
+	wg.Add(2)
 	go func() {
+		defer wg.Done()
 		defer cancel()
 		inputUser := true
 		for {
@@ -2451,6 +2495,7 @@ func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stre
 		}
 	}()
 	go func() {
+		defer wg.Done()
 		<-ctx.Done()
 		stream.Close() // unblocks Next
 	}()
@@ -2468,10 +2513,23 @@ func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stre
 			if ctx.Err() == nil {
 				// A terminal that was closed is gone for good (4004); anything
 				// else (ptyd restarting) is a link the page may retry.
-				if _, gerr := s.PTY.Get(id); ptyd.NotFound(gerr) {
-					conn.Close(closeTerminalGone, "terminal not found")
-				} else {
-					conn.Close(websocket.StatusGoingAway, "terminal closed")
+				var gerr error
+				if s != nil && s.PTY != nil {
+					_, gerr = s.PTY.GetContext(ctx, id)
+				}
+				if ctx.Err() == nil {
+					var stopServer func() bool
+					if s != nil && s.ctx != nil {
+						stopServer = context.AfterFunc(s.ctx, func() { conn.CloseNow() })
+					}
+					if ptyd.NotFound(gerr) {
+						conn.Close(closeTerminalGone, "terminal not found")
+					} else {
+						conn.Close(websocket.StatusGoingAway, "terminal closed")
+					}
+					if stopServer != nil {
+						stopServer()
+					}
 				}
 			}
 			return
