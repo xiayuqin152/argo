@@ -370,7 +370,7 @@ func (s *Server) externalView(rep sessions.ExternalReport, ws workspace.Workspac
 			v.Source = sessions.SessionSource(record)
 		}
 		key := externalRun(row.Engine, row.ID)
-		dest := deliveryDestination{Kind: "tmux", SessionSource: v.Source}
+		dest := deliveryDestination{Kind: "tmux", WS: ws.ID, SessionSource: v.Source}
 		if v.Expected != nil {
 			dest.Native = v.Expected.Native
 		}
@@ -381,16 +381,17 @@ func (s *Server) externalView(rep sessions.ExternalReport, ws workspace.Workspac
 			if it.Destination.SessionSource == "" && dest.Native == "" {
 				dest.Native = nativeSource(row.Transcript)
 			}
-			if !it.Destination.sameSource(dest) {
+			if !it.Destination.sameReceiptScope(dest) {
 				continue
 			}
-			if it.Source == "wake" && conditionPending(*it) {
+			current := v.Expected != nil && v.Expected.matches(it.Origin, it.Destination)
+			if it.Source == "wake" && conditionPending(*it) && (!row.Live || current) {
 				if v.Scheduled == nil {
 					v.Scheduled = &wakeSummary{}
 				}
 				v.Scheduled.add(it.NotBefore)
 			}
-			if it.Source == terminalContinueSource && v.Expected != nil && v.Expected.matches(it.Origin, it.Destination) {
+			if it.Source == terminalContinueSource && current {
 				latest = it
 			}
 		}

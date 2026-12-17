@@ -756,6 +756,7 @@ func TestOneProcessHoldsTwoHomes(t *testing.T) {
 			start := procid.Start(pid)
 			fakeProcesses(t, procid.Info{PID: pid, Name: engine, Start: start, Argv: []string{engine}})
 			fg := []providers.ForegroundProcess{{PID: pid, Name: engine, Start: start}}
+			first := func(m providers.ManualSession) bool { return m.NativeHome() == homes[0] }
 			for _, home := range homes {
 				var path string
 				if engine == "codex" {
@@ -769,9 +770,22 @@ func TestOneProcessHoldsTwoHomes(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer file.Close()
+				if home == homes[0] {
+					duplicate, err := os.Open(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer duplicate.Close()
+					if owner, _, ok := ix.BoundSession(engine, first); !ok || owner.PID != pid {
+						t.Error("duplicate descriptors made one record ambiguous")
+					}
+				}
 			}
 			if bound, ok := providers.BindManualSession(engine, fg); ok {
 				t.Errorf("ambiguous descriptors selected %s for input", bound.Transcript)
+			}
+			if _, _, ok := ix.BoundSession(engine, first); ok {
+				t.Error("selected a process with two open records")
 			}
 			got := ix.LiveSessions()
 			for _, home := range homes {
@@ -998,6 +1012,58 @@ func TestExternalExplicitSessionOwners(t *testing.T) {
 	}
 	if o, ok := ix.SessionOwner("claude", sidBusy, func(pid int) bool { return pid == b.PID }); ok {
 		t.Errorf("skipped live session reassigned to %d", o.PID)
+	}
+}
+
+func TestPersonaExplicitSessionOwners(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	config, cwd := filepath.Join(home, ".claude"), t.TempDir()
+	env := "CLAUDE_CONFIG_DIR=" + config
+	liveRecord(t, config, cwd, sidIdle, "resumed")
+	a := startPersonaProcess(t, cwd, env, "claude", "--resume", sidIdle)
+	b := startPersonaProcess(t, cwd, env, "claude", "--session-id", sidWaiting)
+	c := startPersonaProcess(t, cwd, env, "claude", "--session-id", sidBusy)
+	time.Sleep(50 * time.Millisecond) // separate file births from the process start tick
+	liveRecord(t, config, cwd, sidWaiting, "second")
+	time.Sleep(20 * time.Millisecond)
+	if _, ok := providers.FileBirth(liveRecord(t, config, cwd, sidBusy, "third")); !ok {
+		t.Skip("filesystem lacks birth times")
+	}
+	// C cannot have cleared to a file older than its own launch record.
+	fakeProcesses(t, c)
+	if owner, ok := ix.SessionOwner("claude", sidBusy, nil); !ok || owner.PID != c.PID || owner.Evidence != "argv-session" {
+		t.Errorf("older transcript displaced the launch: %+v", owner)
+	}
+	// A can initially infer /clear. B and C later prove both new files
+	// belong to their own launches, even while A's process is unchanged.
+	src := NewLive(ix)
+	defer src.Close()
+	fakeProcesses(t, a)
+	rep, err := src.External(t.Context(), nil, time.Now())
+	if err != nil || byID(rep)[sidBusy].Evidence != "new-transcript" {
+		t.Fatalf("missing initial /clear inference: %+v, %v", rep.Sessions, err)
+	}
+	fakeProcesses(t, a, b, c)
+	rep, err = src.External(t.Context(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, live := byID(rep), ix.LiveSessions()
+	for id, p := range map[string]procid.Info{sidIdle: a, sidWaiting: b, sidBusy: c} {
+		r := rows[id]
+		if !r.Live || r.PID != p.PID || r.Evidence != "argv-session" || !slices.Contains(live, LiveSession{"claude", id, config}) {
+			t.Errorf("wrong observed owner for %s: pid=%d evidence=%s live=%+v", id, r.PID, r.Evidence, live)
+		}
+		if owner, ok := ix.SessionOwner("claude", id, nil); !ok || owner.PID != p.PID {
+			t.Errorf("wrong busy owner for %s: %+v", id, owner)
+		}
+		match := func(m providers.ManualSession) bool { return m.Transcript == r.Transcript }
+		if owner, m, ok := ix.BoundSession("claude", match); !ok || owner.PID != p.PID || m.ID != id {
+			t.Errorf("wrong input target for %s: %+v", id, owner)
+		}
+	}
+	if owner, ok := ix.SessionOwner("claude", sidBusy, func(pid int) bool { return pid == c.PID }); ok {
+		t.Errorf("skipped peer's transcript reassigned to %d", owner.PID)
 	}
 }
 
@@ -1795,6 +1861,9 @@ func TestSessionOwnerInANestedTree(t *testing.T) {
 	}
 	t.Cleanup(func() { processSessions = old })
 	ours := func(pid int) bool { return pid == 11 || pid == 12 }
+	if _, _, ok := ix.BoundSession("claude", func(m providers.ManualSession) bool { return m.ID == id }); ok {
+		t.Error("selected one of two independent owners for input")
+	}
 	for _, tc := range []struct {
 		name string
 		skip func(int) bool

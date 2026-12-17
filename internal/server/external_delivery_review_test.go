@@ -79,7 +79,9 @@ func TestHostedWakesBySource(t *testing.T) {
 		return origin, deliveryDestination{Kind: "tmux", WS: ws.ID, Native: nativeSource(f.transcript), SessionSource: sessions.SessionSource(record)}
 	}
 	a, destA := makeCopy(filepath.Join(home, ".codex"), 101)
-	b, destB := makeCopy(filepath.Join(home, "other", ".codex"), 102)
+	_, destB := makeCopy(filepath.Join(home, "other", ".codex"), os.Getpid())
+	expected := hostedExpected(t, f.engine, f.sid, f.transcript, os.Getpid())
+	b := expected["origin"].(terminalAgentIdentity)
 	add := func(origin terminalAgentIdentity, dest deliveryDestination, message string) terminalWake {
 		t.Helper()
 		it, err := s.wakes.addDestination(key, origin, message, "wake", now.Add(time.Hour), dest)
@@ -118,6 +120,18 @@ func TestHostedWakesBySource(t *testing.T) {
 			t.Fatalf("scheduled count for row %d: %+v", i, v)
 		}
 	}
+	live := rows[1]
+	live.Live, live.PID, live.ProcessStart = true, b.PID, b.Start
+	current := func() externalSessionView {
+		return s.externalView(sessions.ExternalReport{Sessions: []sessions.External{live}}, ws, "").Sessions[0]
+	}
+	if v := current(); v.Scheduled == nil || v.Scheduled.Count != 1 {
+		t.Fatal("missing current CLI's wake")
+	}
+	live.PID++
+	if v := current(); v.Expected == nil || v.Scheduled != nil {
+		t.Error("replacement CLI inherited a pending wake")
+	}
 	request := func(method, source string, peer *hostedCaller) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, f.endpoint("wakes")+"&source="+source, nil)
@@ -154,6 +168,38 @@ func TestHostedWakesBySource(t *testing.T) {
 	}
 	if w := request("DELETE", destA.SessionSource, nil); w.Code != 404 {
 		t.Fatalf("cross-home cancel: %d %s", w.Code, w.Body)
+	}
+	sibling, err := s.WS.Create("sibling", ws.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ws = sibling.ID
+	sameRecord := destA
+	sameRecord.WS = sibling.ID
+	if _, err := s.wakes.addDestination(key, a, "full", "wake", now.Add(time.Hour), sameRecord); err == nil {
+		t.Fatal("second workspace reset the source's pending limit")
+	}
+	if w := request("GET", destB.SessionSource, nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"items":[]`) {
+		t.Errorf("cross-workspace receipts: %d %s", w.Code, w.Body)
+	}
+	if s.externalView(sessions.ExternalReport{Sessions: rows}, sibling, "").Sessions[1].Scheduled != nil {
+		t.Error("another workspace displayed a pending wake")
+	}
+	if w := request("DELETE", destB.SessionSource, nil); w.Code != 404 {
+		t.Errorf("cross-workspace cancel: %d", w.Code)
+	}
+	f.ws = ws.ID
+	// Even a discarded send stores its text. Never record B's message in A.
+	body, err := json.Marshal(map[string]any{"text": "for B", "expected": expected})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", f.endpoint("send")+"&source="+destA.SessionSource, strings.NewReader(string(body)))
+	req.SetPathValue("id", f.sid)
+	rejected := httptest.NewRecorder()
+	s.sendHostedSession(rejected, req)
+	if rejected.Code != http.StatusConflict || len(s.wakes.list(key)) != len(stored) {
+		t.Errorf("stale send recorded against A: %d %s", rejected.Code, rejected.Body)
 	}
 	local := httptest.NewRequest("GET", "/api/terminals/other/wakes", nil)
 	local.SetPathValue("id", key)
@@ -714,7 +760,8 @@ func TestHostedDeliveryExpectedIdentityOnlyValidates(t *testing.T) {
 		return
 	}
 	f := newHostedFixture(t, "claude")
-	for _, field := range []string{"pid", "start", "started", "session", "native"} {
+	key := externalRun(f.engine, f.sid)
+	for _, field := range []string{"pid", "start", "started", "session", "engine", "native"} {
 		t.Run(field, func(t *testing.T) {
 			expected := hostedExpected(t, f.engine, f.sid, f.transcript, f.pid)
 			origin := expected["origin"].(terminalAgentIdentity)
@@ -727,13 +774,24 @@ func TestHostedDeliveryExpectedIdentityOnlyValidates(t *testing.T) {
 				origin.Started = origin.Started.Add(time.Second)
 			case "session":
 				origin.Session = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+			case "engine":
+				origin.Engine = "codex"
 			case "native":
 				expected["native"] = "/tmp/this-is-not-an-executable-address"
 			}
 			expected["origin"] = origin
+			before := len(f.e.s.wakes.list(key))
 			w := f.e.do("POST", f.endpoint("send"), map[string]any{"text": "不能用期望身份改写目标", "expected": expected}, bearer)
 			if w.Code != 409 {
 				t.Fatalf("changed expected %s accepted: %d %s", field, w.Code, w.Body.String())
+			}
+			items := f.e.s.wakes.list(key)
+			if field == "pid" || field == "start" || field == "started" {
+				if len(items) != before+1 || items[before].Origin.PID != 0 || items[before].Destination.Kind != "unavailable" {
+					t.Fatalf("attributed refusal to the replacement CLI: %+v", items)
+				}
+			} else if len(items) != before {
+				t.Fatal("recorded text against a different conversation")
 			}
 			b, _ := os.ReadFile(f.log)
 			if len(b) != 0 {

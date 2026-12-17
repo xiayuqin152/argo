@@ -311,15 +311,16 @@ var (
 	unmanagedEnrichManualSession = providers.EnrichManualSession
 )
 
-func (s *Server) probeManualSession(ctx context.Context, engine string, procs []providers.ForegroundProcess, cwd string) (providers.ManualSession, bool, bool) {
-	var managed []providers.ArgoSession
+func (s *Server) probeManualSession(ctx context.Context, engine string, procs []providers.ForegroundProcess, terminal string) (providers.ManualSession, bool, bool) {
+	var owners []providers.ArgoSession
 	if engine == "claude" {
-		managed = s.managedNativeSessionsContext(ctx, cwd)
+		// The CLI's actual project can differ from the outer shell's cwd.
+		owners = s.otherClaudeSessions(ctx, terminal, procs)
 		if ctx.Err() != nil {
 			return providers.ManualSession{}, false, false
 		}
 	}
-	return providers.BindManualSessionProbe(engine, procs, managed...)
+	return providers.BindManualSessionProbe(engine, procs, owners...)
 }
 
 // bindUnmanagedSession resolves the foreground CLI engine, display name, and
@@ -348,14 +349,17 @@ func (s *Server) bindUnmanagedSessionContext(ctx context.Context, info ptyd.Info
 	}
 	detectStart := time.Now()
 	var degraded bool
-	ms, ok, degraded = unmanagedBindManualSession(s, ctx, engine, procs, info.CwdNow)
+	ms, ok, degraded = unmanagedBindManualSession(s, ctx, engine, procs, info.ID)
+	if ctx.Err() != nil {
+		return "", "", "", providers.ManualSession{}, false
+	}
 	if ok {
 		if info.ID != "" {
 			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
 		}
 	} else if degraded {
 		if allowDegradedFallback {
-			ms, ok = s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart)
+			ms, ok = s.peekManualSession(ctx, info.ID, engine, ownerPID, ownerStart)
 		}
 	} else if info.ID != "" {
 		s.terminalObservations.clearManualSession(info.ID, detectStart)
@@ -442,10 +446,10 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 	var ms providers.ManualSession
 	var ok bool
 	bind := func() (providers.ManualSession, bool, bool) {
-		return unmanagedBindManualSession(s, ctx, engine, procs, info.CwdNow)
+		return unmanagedBindManualSession(s, ctx, engine, procs, info.ID)
 	}
 	if opts.useBindingCache {
-		ms, ok = s.terminalObservations.manualSessionProbeContext(ctx, info, engine, ownerPID, ownerStart, bind)
+		ms, ok = s.manualSessionProbeContext(ctx, info, engine, ownerPID, ownerStart, bind)
 	} else {
 		detectStart := time.Now()
 		var degraded bool
@@ -458,7 +462,7 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 		} else if !degraded {
 			s.terminalObservations.clearManualSession(info.ID, detectStart)
 		} else if !opts.requireLiveBinding {
-			ms, ok = s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart)
+			ms, ok = s.peekManualSession(ctx, info.ID, engine, ownerPID, ownerStart)
 		}
 	}
 	if ok && ms.CWD != "" {
@@ -610,11 +614,7 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 
 // A second managed CLI in this directory owns its own native session; its
 // new transcript must never be mistaken for a hand-started CLI's /clear.
-func (s *Server) managedNativeSessions(cwd string) []providers.ArgoSession {
-	return s.managedNativeSessionsContext(context.Background(), cwd)
-}
-
-func (s *Server) managedNativeSessionsContext(ctx context.Context, cwd string) []providers.ArgoSession {
+func (s *Server) managedNativeSessionsContext(ctx context.Context) []providers.ArgoSession {
 	if s.agents == nil {
 		return nil
 	}
@@ -633,12 +633,13 @@ func (s *Server) managedNativeSessionsContext(ctx context.Context, cwd string) [
 		}
 		m := entry.manifest
 		entry.mu.Unlock()
-		if m.Profile.Engine != "claude" || cwd != "" && !providers.SameSessionDir(m.CWD, cwd) {
+		if m.Profile.Engine != "claude" {
 			continue
 		}
 		for _, b := range providers.RunSessionBindings(m) {
 			managed = append(managed, providers.ArgoSession{
-				Engine: m.Profile.Engine, ID: b.SessionID, Home: providers.RunSessionHomeFor(m, b), Active: true,
+				Engine: m.Profile.Engine, ID: b.SessionID, Home: providers.RunSessionHomeFor(m, b),
+				CWD: m.CWD, Transcript: b.Transcript,
 			})
 		}
 	}

@@ -837,7 +837,7 @@ func TestR30ManagedStaleWorkflowAndIdlePromptAskClearing(t *testing.T) {
 }
 
 func TestR30ProbeDegradedPreservesLiveManualSession(t *testing.T) {
-	var obs terminalObservations
+	var obs Server
 	selfPID := os.Getpid()
 	selfStart := procid.Start(selfPID)
 	info := ptyd.Info{ID: "t-codex", PID: selfPID, Alive: true, InputAt: time.Now().UTC()}
@@ -850,7 +850,7 @@ func TestR30ProbeDegradedPreservesLiveManualSession(t *testing.T) {
 		Transcript:   "/tmp/rollout.jsonl",
 		Binding:      "process-fd",
 	}
-	obs.noteManualSession(info, "codex", selfPID, selfStart, cached)
+	obs.terminalObservations.noteManualSession(info, "codex", selfPID, selfStart, cached)
 
 	// Advance InputAt so the cache fast-path expires and load() runs.
 	info.InputAt = info.InputAt.Add(time.Second)
@@ -872,14 +872,14 @@ func TestR30ProbeDegradedPreservesLiveManualSession(t *testing.T) {
 	}
 
 	// Re-seed cached binding, then verify clean probe (probeDegraded=false, e.g. /new) clears it!
-	obs.noteManualSession(info, "codex", selfPID, selfStart, cached)
+	obs.terminalObservations.noteManualSession(info, "codex", selfPID, selfStart, cached)
 	info.InputAt = info.InputAt.Add(time.Second)
 	if _, ok := obs.manualSessionProbe(info, "codex", selfPID, selfStart, func() (providers.ManualSession, bool, bool) {
 		return providers.ManualSession{}, false, false
 	}); ok {
 		t.Fatal("clean probe (probeDegraded=false) erroneously preserved stale binding")
 	}
-	if _, ok := obs.peekManualSession(info.ID, "codex", selfPID, selfStart); ok {
+	if _, ok := obs.peekManualSession(t.Context(), info.ID, "codex", selfPID, selfStart); ok {
 		t.Fatal("clean probe left stale session in cache")
 	}
 }

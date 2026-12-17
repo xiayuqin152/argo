@@ -22,6 +22,7 @@ type terminalObservations struct {
 type manualHistory struct {
 	providers.ManualSession
 	after *agentMeta // managed release already visible when this CLI was observed
+	owner providers.ArgoSession
 }
 
 func (h manualHistory) follows(release *agentMeta) bool {
@@ -135,6 +136,10 @@ func (c *terminalObservations) recordManualSession(o *terminalObservation, info 
 		return // an unmanaged request can arrive after an in-place attach
 	}
 	keepHistory := ok && info.ID != "" && ms.Identity().Valid()
+	var owner providers.ArgoSession
+	if keepHistory {
+		owner, _ = ms.ClaudeOwner()
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.sessionChecked.After(at) {
@@ -149,7 +154,7 @@ func (c *terminalObservations) recordManualSession(o *terminalObservation, info 
 	if !keepHistory {
 		return
 	}
-	history := manualHistory{ms, endedAgentOf(info)}
+	history := manualHistory{ms, endedAgentOf(info), owner}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.terms[info.ID] != o {
@@ -176,14 +181,40 @@ func (c *terminalObservations) startManagedSession(id string) {
 
 // lastManualSession returns the last proven manual session bound to terminal id,
 // preserved across PTY exit until the terminal itself is removed from ptyd.
-func (c *terminalObservations) lastManualSession(id string) (manualHistory, bool) {
+func (s *Server) lastManualSession(id string) (manualHistory, bool) {
 	if id == "" {
 		return manualHistory{}, false
 	}
+	c := &s.terminalObservations
 	c.mu.Lock()
 	ms, ok := c.exitedSessions[id]
 	c.mu.Unlock()
-	return ms, ok
+	return ms, ok && !s.claimedByPeer(context.Background(), id, ms.ManualSession)
+}
+
+// Managed and hand-started peers may prove ownership after a /clear guess
+// was cached. Snapshot direct evidence before comparing directory aliases.
+func (s *Server) otherClaudeSessions(ctx context.Context, id string, procs []providers.ForegroundProcess) []providers.ArgoSession {
+	owners := s.managedNativeSessionsContext(ctx)
+	c := &s.terminalObservations
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, h := range c.exitedSessions {
+		if key != id && h.owner.ID != "" && !slices.ContainsFunc(procs, func(p providers.ForegroundProcess) bool {
+			return h.PID == p.PID && h.ProcessStart == p.Start
+		}) {
+			owners = append(owners, h.owner)
+		}
+	}
+	return owners
+}
+
+func (s *Server) claimedByPeer(ctx context.Context, id string, ms providers.ManualSession) bool {
+	if ms.Binding != "new-transcript" {
+		return false
+	}
+	procs := []providers.ForegroundProcess{{PID: ms.PID, Start: ms.ProcessStart}}
+	return ms.ClaudeTranscriptClaimed(s.otherClaudeSessions(ctx, id, procs))
 }
 
 // clearManualSession drops a cached manual session when a fresh foreground
@@ -203,8 +234,8 @@ func (c *terminalObservations) clearManualSession(id string, at time.Time) {
 // manualSession returns a cached bound manual session while the CLI process
 // identity and user input are unchanged (ignoring streaming OutputAt ticks
 // until quietProcessCheck elapses), and never holds o.mu across proc/disk reads.
-func (c *terminalObservations) manualSession(info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool)) (providers.ManualSession, bool) {
-	return c.manualSessionProbe(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool, bool) {
+func (s *Server) manualSession(info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool)) (providers.ManualSession, bool) {
+	return s.manualSessionProbe(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool, bool) {
 		ms, ok := load()
 		return ms, ok, false
 	})
@@ -214,34 +245,42 @@ func (c *terminalObservations) manualSession(info ptyd.Info, engine string, owne
 // the exact same live process incarnation (and for Claude passes live session
 // file refresh). Used to preserve a proven binding across transient FD probe
 // failures without reviving an exited or rotated process.
-func (c *terminalObservations) peekManualSession(id, engine string, ownerPID int, ownerStart string) (providers.ManualSession, bool) {
+func (s *Server) peekManualSession(ctx context.Context, id, engine string, ownerPID int, ownerStart string) (providers.ManualSession, bool) {
 	if id == "" {
 		return providers.ManualSession{}, false
 	}
-	o := c.entry(id)
+	o := s.terminalObservations.entry(id)
 	o.mu.Lock()
 	cached := o.session
 	same := o.sessionOK && o.sessionEngine == engine &&
 		o.sessionOwnerPID == ownerPID && o.sessionOwnerStart == ownerStart
 	o.mu.Unlock()
-	if !same || cached.PID <= 0 || cached.ProcessStart == "" || providers.ProcessStart(cached.PID) != cached.ProcessStart {
+	if !same || cached.PID <= 0 || cached.ProcessStart == "" {
 		return providers.ManualSession{}, false
 	}
-	if engine == "claude" {
-		return providers.RefreshManualSessionProcess(cached)
+	return s.refreshManualSession(ctx, id, cached)
+}
+
+func (s *Server) refreshManualSession(ctx context.Context, id string, cached providers.ManualSession) (providers.ManualSession, bool) {
+	if cached.ProcessStart != "" && providers.ProcessStart(cached.PID) != cached.ProcessStart {
+		return providers.ManualSession{}, false
 	}
-	return cached, true
+	if s.claimedByPeer(ctx, id, cached) || ctx.Err() != nil {
+		return providers.ManualSession{}, false
+	}
+	return providers.RefreshManualSessionProcess(cached)
 }
 
 // manualSessionProbe is manualSession whose loader also reports probeDegraded
 // when a transient FD probe failure occurred while no binding was found. On
 // probeDegraded, a previously proven binding for the exact same live process
 // incarnation is preserved instead of being clobbered.
-func (c *terminalObservations) manualSessionProbe(info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool, bool)) (providers.ManualSession, bool) {
-	return c.manualSessionProbeContext(context.Background(), info, engine, ownerPID, ownerStart, load)
+func (s *Server) manualSessionProbe(info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool, bool)) (providers.ManualSession, bool) {
+	return s.manualSessionProbeContext(context.Background(), info, engine, ownerPID, ownerStart, load)
 }
 
-func (c *terminalObservations) manualSessionProbeContext(ctx context.Context, info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool, bool)) (providers.ManualSession, bool) {
+func (s *Server) manualSessionProbeContext(ctx context.Context, info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool, bool)) (providers.ManualSession, bool) {
+	c := &s.terminalObservations
 	o := c.entry(info.ID)
 	now := time.Now()
 	o.mu.Lock()
@@ -251,23 +290,20 @@ func (c *terminalObservations) manualSessionProbeContext(ctx context.Context, in
 		o.sessionInput.Equal(info.InputAt) &&
 		now.Sub(o.sessionChecked) < quietProcessCheck
 	o.mu.Unlock()
-	if same && (cached.ProcessStart == "" || providers.ProcessStart(cached.PID) == cached.ProcessStart) {
-		if engine == "claude" {
-			if refreshed, ok := providers.RefreshManualSessionProcess(cached); ok {
-				return refreshed, true
-			}
-		} else {
-			return cached, true
+	if same {
+		if refreshed, ok := s.refreshManualSession(ctx, info.ID, cached); ok {
+			return refreshed, true
 		}
 	}
-	ms, ok, degraded := load()
 	if ctx.Err() != nil {
 		return providers.ManualSession{}, false
 	}
-	if !ok && degraded {
-		if preserved, pok := c.peekManualSession(info.ID, engine, ownerPID, ownerStart); pok {
-			ms, ok = preserved, true
-		}
+	ms, ok, degraded := load()
+	if !ok && degraded && ctx.Err() == nil {
+		ms, ok = s.peekManualSession(ctx, info.ID, engine, ownerPID, ownerStart)
+	}
+	if ctx.Err() != nil {
+		return providers.ManualSession{}, false
 	}
 	c.recordManualSession(o, info, engine, ownerPID, ownerStart, ms, ok, now)
 	return ms, ok

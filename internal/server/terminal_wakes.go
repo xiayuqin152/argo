@@ -378,7 +378,7 @@ func (h *terminalWakes) list(id string) []terminalWake {
 }
 
 func (h *terminalWakes) listAt(id string, d deliveryDestination) []terminalWake {
-	return slices.DeleteFunc(h.list(id), func(it terminalWake) bool { return !it.Destination.sameSource(d) })
+	return slices.DeleteFunc(h.list(id), func(it terminalWake) bool { return !it.Destination.sameReceiptScope(d) })
 }
 
 func (h *terminalWakes) summary(id string) *wakeSummary {
@@ -484,7 +484,7 @@ func (h *terminalWakes) cancelAt(id, wake string, destination deliveryDestinatio
 		return err
 	}
 	i := slices.IndexFunc(items, func(it terminalWake) bool {
-		return it.Terminal == id && it.ID == wake && it.Destination.sameSource(destination)
+		return it.Terminal == id && it.ID == wake && it.Destination.sameReceiptScope(destination)
 	})
 	if i < 0 {
 		return errNoItem

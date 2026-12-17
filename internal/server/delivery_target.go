@@ -43,6 +43,12 @@ func (d deliveryDestination) sameSource(other deliveryDestination) bool {
 	return d.Native != "" && d.Native == other.Native
 }
 
+// Receipts belong to the scheduling workspace. Pending limits and retry
+// budgets still follow the native source across workspaces.
+func (d deliveryDestination) sameReceiptScope(other deliveryDestination) bool {
+	return d.WS == other.WS && d.sameSource(other)
+}
+
 type inputDeliveryTarget interface {
 	writeInput(terminalInput) error
 }
@@ -81,11 +87,11 @@ func (t hostedDeliveryTarget) rebind() (sessions.Session, error) {
 	if d.Native == "" || d.Native != want.Native {
 		return row, errWakeOrigin
 	}
-	origin, d, err := t.s.resolveHostedSession(row, d)
+	_, d, err = t.s.resolveHostedSession(row, d, &hostedExpectation{Origin: t.origin, Native: want.Native})
 	if err != nil {
 		return row, err
 	}
-	if !origin.Matches(t.origin) || d.Socket != want.Socket || d.Pane != want.Pane {
+	if d.Socket != want.Socket || d.Pane != want.Pane {
 		return row, errWakeOrigin
 	}
 	return row, nil
@@ -132,8 +138,12 @@ func (t hostedDeliveryTarget) verify() (ptyd.Screen, error) {
 	if _, err := t.rebind(); err != nil {
 		return ptyd.Screen{}, errWakeOrigin
 	}
+	return t.tmuxScreen()
+}
+
+func (t hostedDeliveryTarget) tmuxScreen() (ptyd.Screen, error) {
 	origin, d := t.origin, t.destination
-	const format = "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_in_mode}\t#{cursor_x}\t#{cursor_y}\t#{pane_width}\t#{pane_height}"
+	const format = "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_in_mode}\t#{cursor_x}\t#{cursor_y}\t#{pane_width}\t#{pane_height}\t#{pane_synchronized}"
 	// tmux executes this command list in one server turn, keeping the
 	// captured text and cursor coherent across CLI redraws.
 	b, err := tmuxCommand(t.s.ctx, d.Socket, "capture-pane", "-p", "-t", d.Pane, ";", "display-message", "-p", "-t", d.Pane, format)
@@ -142,8 +152,11 @@ func (t hostedDeliveryTarget) verify() (ptyd.Screen, error) {
 	}
 	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
 	fields := strings.Split(lines[len(lines)-1], "\t")
-	if len(fields) != 8 || fields[0] != d.Pane || fields[2] != "0" || fields[3] != "0" {
+	if len(fields) != 9 || fields[0] != d.Pane || fields[2] != "0" || fields[3] != "0" {
 		return ptyd.Screen{}, errHeld{"tmux 窗格已关闭或正在查看历史，没有发送"}
+	}
+	if fields[8] != "0" {
+		return ptyd.Screen{}, errHeld{"tmux 窗格同步输入已开启或状态未知，没有发送"}
 	}
 	nums := make([]int, 5)
 	for i, v := range []string{fields[1], fields[4], fields[5], fields[6], fields[7]} {

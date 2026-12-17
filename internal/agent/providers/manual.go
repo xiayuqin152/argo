@@ -734,7 +734,14 @@ func RefreshManualSessionProcess(s ManualSession) (ManualSession, bool) {
 // ProcessSessions lists the native records a CLI holds. Each is busy even
 // when there is no single active conversation safe to bind for terminal input.
 func ProcessSessions(engine string, p ForegroundProcess) []ManualSession {
-	found, _ := manualSessionCandidates(engine, []ForegroundProcess{p}, nil)
+	procs := []ForegroundProcess{p}
+	found, _ := manualSessionCandidates(engine, procs, nil)
+	if len(found) > 1 {
+		// Duplicate descriptors for one record still give a unique target.
+		if m, ok := singleManualSession(found, procs); ok {
+			return []ManualSession{m}
+		}
+	}
 	return found
 }
 
@@ -1207,6 +1214,40 @@ func claudeForksSession(argv []string) bool {
 	return false
 }
 
+// Only direct evidence can exclude another process's /clear candidate.
+// An inference retains the verified launch, never a claim to the guessed ID.
+func (s ManualSession) ClaudeOwner() (ArgoSession, bool) {
+	if s.Engine != "claude" || s.CWD == "" {
+		return ArgoSession{}, false
+	}
+	o := ArgoSession{Engine: s.Engine, ID: s.ID, Home: s.configDir, CWD: s.CWD, Transcript: s.Transcript}
+	switch s.Binding {
+	case "new-transcript":
+		o.ID, o.Transcript = s.launch.SessionID, s.launch.Transcript
+		o.Home = firstNonEmpty(TranscriptHome(s.Engine, o.Transcript), s.configDir)
+	case "process-session-file": // registration may precede the first turn
+		o.Home = firstNonEmpty(s.configDir, TranscriptHome(s.Engine, s.Transcript))
+	case "argv-session", "process-fd":
+		o.Home = TranscriptHome(s.Engine, s.Transcript)
+	default:
+		return ArgoSession{}, false
+	}
+	if o.ID == "" || o.Home == "" {
+		return ArgoSession{}, false
+	}
+	return o, true
+}
+
+func (s ManualSession) ClaudeTranscriptClaimed(owners []ArgoSession) bool {
+	return s.Binding == "new-transcript" && claudeTranscriptClaimed(owners, s.ID, firstNonEmpty(s.configDir, TranscriptHome(s.Engine, s.Transcript)), s.CWD, s.Transcript)
+}
+
+func claudeTranscriptClaimed(owners []ArgoSession, id, home, cwd, transcript string) bool {
+	return slices.ContainsFunc(owners, func(o ArgoSession) bool {
+		return o.Engine == "claude" && o.ID == id && mayShareHome(home, o.Home) && o.MatchesRecord(transcript, cwd)
+	})
+}
+
 // newClaudeTranscript finds, in the observed process's config for cwd, the
 // newest transcript created after the process started, excluding launch
 // arguments and managed sessions that can belong to this home.
@@ -1244,9 +1285,7 @@ func newClaudeTranscript(p ForegroundProcess, cwd, config string, argvIDs []stri
 			continue
 		}
 		// Resolve directory aliases only for a new record with a matching ID.
-		if slices.ContainsFunc(managed, func(owner ArgoSession) bool {
-			return owner.ID == name && owner.Engine == "claude" && mayShareHome(config, owner.Home)
-		}) {
+		if claudeTranscriptClaimed(managed, name, config, cwd, f) {
 			continue
 		}
 		if !verifyClaudeTranscript(f, name, cwd) {

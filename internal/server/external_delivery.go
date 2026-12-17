@@ -24,6 +24,8 @@ type hostedExpectation struct {
 	Native string                `json:"native"`
 }
 
+var errHostedIdentity = errHeld{"会话身份或原生来源已变化，请重新打开这个会话"}
+
 func (e hostedExpectation) valid() bool {
 	return e.Origin.Valid() && e.Origin.Run == "" && (e.Origin.Engine == "claude" || e.Origin.Engine == "codex") && e.Native != ""
 }
@@ -87,7 +89,7 @@ func (s *Server) hostedSession(wsID, engine, id string, selections ...sessions.S
 	if err != nil {
 		return sess, terminalAgentIdentity{}, deliveryDestination{}, err
 	}
-	origin, d, err := s.resolveHostedSession(sess, d)
+	origin, d, err := s.resolveHostedSession(sess, d, nil)
 	return sess, origin, d, err
 }
 
@@ -97,21 +99,15 @@ func (d deliveryDestination) binds(ms providers.ManualSession) bool {
 	return d.Native != "" && nativeSource(ms.Transcript) == d.Native && manualSessionSource(ms) == d.SessionSource
 }
 
-func (s *Server) resolveHostedSession(sess sessions.Session, d deliveryDestination) (terminalAgentIdentity, deliveryDestination, error) {
+func (s *Server) resolveHostedSession(sess sessions.Session, d deliveryDestination, expected *hostedExpectation) (terminalAgentIdentity, deliveryDestination, error) {
 	var origin terminalAgentIdentity
 	var err error
 	engine, id := sess.Engine, sess.ID
 	// A native ID is scoped to its file/home. Another CLI may legitimately
 	// run a copy of that ID in a different home; it must never receive this
-	// workspace's input. Skip it while resolving the owner, before selecting
-	// any socket or pane.
-	owner, ok := s.sessions.SessionOwner(engine, id, func(pid int) bool {
-		p, ok := procid.Stat(pid)
-		if !ok {
-			return true
-		}
-		ms, ok := providers.BindManualSession(engine, []providers.ForegroundProcess{{PID: pid, PPID: p.PPID, Start: p.Start, Name: p.Name, Argv: procid.Args(pid)}})
-		return !ok || !d.binds(ms)
+	// workspace's input. Require a unique binding before selecting a pane.
+	owner, _, ok := s.sessions.BoundSession(engine, func(ms providers.ManualSession) bool {
+		return ms.ID == id && d.binds(ms)
 	})
 	if !ok || owner.Where == providers.OwnerArgo || owner.Where == providers.OwnerArgoTerminal {
 		return origin, d, errWakeClosed
@@ -125,6 +121,10 @@ func (s *Server) resolveHostedSession(sess sessions.Session, d deliveryDestinati
 		return origin, d, errWakeOrigin
 	}
 	origin = terminalAgentIdentity{Engine: engine, Session: id, PID: p.PID, Start: p.Start, Started: started.UTC()}
+	// Do not attribute a refusal to a replacement process or its pane.
+	if expected != nil && !expected.matches(origin, d) {
+		return terminalAgentIdentity{}, d, errHostedIdentity
+	}
 	env, ok := procid.Env(p.PID, p.Start, "TMUX", "TMUX_PANE", "STY")
 	if !ok {
 		return origin, d, errWakeOrigin
@@ -268,10 +268,13 @@ func (s *Server) sendHostedSession(w http.ResponseWriter, r *http.Request) {
 		hostedFail(w, err)
 		return
 	}
-	origin, d, admission := s.resolveHostedSession(sess, d)
-	if admission == nil && !body.Expected.matches(origin, d) {
-		admission = errHeld{"会话身份或原生来源已变化，请重新打开这个会话"}
+	// Even a discarded receipt contains the message. Check the selected
+	// record before persisting anything, including when the CLI has exited.
+	if body.Expected.Origin.Engine != sess.Engine || body.Expected.Origin.Session != sess.ID || body.Expected.Native != d.Native {
+		hostedFail(w, errHostedIdentity)
+		return
 	}
+	origin, d, admission := s.resolveHostedSession(sess, d, &body.Expected)
 	if body.Source == "" {
 		body.Source = "reply"
 	}
@@ -362,10 +365,7 @@ func (s *Server) postHostedWake(w http.ResponseWriter, r *http.Request) {
 		hostedFail(w, err)
 		return
 	}
-	origin, d, err := s.resolveHostedSession(sess, d)
-	if err == nil && !body.Expected.matches(origin, d) {
-		err = errHeld{"会话身份或原生来源已变化，请重新打开这个会话"}
-	}
+	origin, d, err := s.resolveHostedSession(sess, d, &body.Expected)
 	if err == nil {
 		if peer := cliCallerFrom(r.Context()).Peer; peer > 0 {
 			caller := s.externalPeer(peer)
@@ -447,6 +447,11 @@ func (s *Server) externalPeer(peer int) *hostedCaller {
 			continue
 		}
 		ms, ok := providers.BindManualSession(engine, fg)
+		if ok && ms.Binding == "new-transcript" {
+			_, ms, ok = s.sessions.BoundSession(engine, func(m providers.ManualSession) bool {
+				return m.PID == pid && m.ProcessStart == p.Start
+			})
+		}
 		if !ok {
 			continue
 		}
