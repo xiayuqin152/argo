@@ -2,16 +2,16 @@
 
 体验、性能、正确性和新功能分别验证。测量使用临时目录中的合成数据。涉及主机、权限和会话归属的用例同时检查正常路径及失败后的状态。
 
-## 当前进度 · 12 月 18 日 02:45（北京时间）
+## 当前进度 · 12 月 18 日 03:30（北京时间）
 
 | 方向 | 已验收 | 正在处理或需要复测 |
 | --- | --- | --- |
-| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁、远程服务端一键检测与无损升级、跨宿主终端/同题对比/浏览器路由与浮层隔离 | macOS 实体机安装与真机人工复核 |
+| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁、远程服务端一键检测与无损升级、跨宿主回环链接与悬浮输入框主机隔离、`@` 补全关闭防僵死 | macOS 实体机安装与真机人工复核 |
 | 性能 | 大工作区热开、任务汇总、实时会话唤醒、长会话有界回放共享（113.5 → 2.43 ms）、聊天图片 304 校验缓存、跨屏 SGR 弱显零分配快进、消除无更新能力宿主的 30s 轮询风暴与停机 3s 阻塞 | 持续关注超长运行开销 |
-| 正确性 | 抢先输入与握手后归属复核、计量账本 v12 与截断重写校验、会话注销与队列接管死锁消除、私有 Git 索引与工作树移除锁串行化、`/model` 与终端弹窗 `X-Loom-Attempt` 幂等保护、检查点目录替换与大 SVG 差异 | `v1.0.108` GitHub 编译发布与 macOS 实体机复核 |
-| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复、Linux 远程服务端在线一键热升级、Mac Tailcat 体检与诊断包转发 | `v1.0.108` GitHub 编译发布与 macOS 实体机复核 |
+| 正确性 | 抢先输入与握手后归属复核、会话注销与队列接管死锁消除、`ControlGate` 符号索引跨工作区隔离、浏览器并发认领与下载令牌校验、控制套接字停机同步与只读通知发件箱降级保护、损坏状态文件 S0 备份锚定 | `v1.0.109` GitHub 编译发布与 macOS 实体机复核 |
+| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复、Linux 远程服务端在线一键热升级、`argo-cli agent fork` 交错参数路由与 MacCap 通道自重开/离线撤权 | `v1.0.109` GitHub 编译发布与 macOS 实体机复核 |
 
-v1.0.90 至 v1.0.107 已发布。[v1.0.107](https://github.com/xiayuqin152/argo/releases/tag/v1.0.107)（[PR #63](https://github.com/xiayuqin152/argo/pull/63)，build 5264，`b3157ee`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.108` 集中修复 22 项后端幂等/工作树锁/检查点差异、macOS Tailcat 体检与更新下载、以及多宿主前端隔离缺陷，全量回归后由 GitHub Actions 编译发布。
+v1.0.90 至 v1.0.108 已发布。[v1.0.108](https://github.com/xiayuqin152/argo/releases/tag/v1.0.108)（[PR #64](https://github.com/xiayuqin152/argo/pull/64)，build 5265，`50c33df`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.109` 收口第 2 轮扫描确认的 13 项高优浏览器/控制门禁/状态备份/CLI 路由/MacCap 与前端跨宿主回环链接缺陷，全量回归后由 GitHub Actions 编译发布。
 
 ### v1.0.98 · 本地使用、独立升级与代码区（已发布）
 
@@ -117,11 +117,19 @@ v1.0.90 至 v1.0.107 已发布。[v1.0.107](https://github.com/xiayuqin152/argo/
 - [x] 队列死锁消除、条件唤醒与 `ptyd` 恢复加固（`internal/server`、`internal/ptyd`）：`adoptFrom` 按统一字典序加锁并在 `runsOfSession` 排除晚建运行实例，消除 `queueHub` AB-BA 死锁与反向抢夺队列；`ptyd` 热重启瞬时 IPC 报错期间保留活动条件唤醒；`herdr-core` 恢复连接后唤醒全部挂起的受管终端读循环；`fastForwardScrollingTail` 零分配追踪 SGR 弱显（`faint`）保留 `Screen.DimRows`。
 - [x] 前端会话与多宿主边界修复（`web/js`、`web/dev`）：`AgentChat` 覆盖 Codex `unboundWritable` 阶段运行切换与退出的上传/打断状态重置；`FilePane` 在撤回修改后对 `304 Not Modified` 正常消解冲突快照；`retireIdleAgents` 全链路绑定发起宿主防止跨宿主误删；修复 `device-tools.js` 与 `herdr-core-settings.js` 全部 `toastError` 参数顺序，并在 `run-e2e.sh` 保留调用方 `PATH` 优先级。
 
-### v1.0.108 · 终端停机与快照清理、输入幂等保护、多宿主路由与 macOS 守护加固
+### v1.0.108 · 终端停机与快照清理、输入幂等保护、多宿主路由与 macOS 守护加固（已发布）
+
+- [x] [PR #64](https://github.com/xiayuqin152/argo/pull/64) 对应 [正式版 5265](https://github.com/xiayuqin152/argo/releases/tag/v1.0.108)，提交 `50c33df`，GitHub Actions 编译签名发布全部 7 项正式资产。
 
 - [x] `ptyd`、提供方、会话索引与台账修复（`internal/ptyd`、`internal/agent`、`internal/sessions`）：`ptyd` 停机先等待活动创建协程完成 `herdr-core` 回收消除 3 秒阻塞与孤儿终端，并在断流快照同步后裁剪已取代的旧尺寸/代码块/标题事件；`profilePermission` 识别 Codex `--yolo` 并修正 `-s`/`-a`/`-p` 参数步进；`codexCollector.apply` 消除变量遮蔽导致的重复回复误去重；会话索引将无 `parent_thread_id` 的 `thread_spawn` 子代理排除在根会话外；`ledger.Split` 拒绝拆分二级子项防止产生不可达三级条目。
 - [x] 服务端幂等、工作树锁与检查点差异加固（`internal/server`、`internal/worktrees`、`internal/checkpoints`）：`switchManagedClaudeModel` 与 `answerTerminalDialog` 在不确定写入或取消分支保留 `X-Loom-Attempt` 防止重试双发按键；并发 `handleDoneView` 识别 `e.resuming` 避免冲掉计划续跑状态；`worktrees.Service.Remove` 统一按所属仓库加锁防止与创建竞态；检查点恢复差异支持文件与目录互换及 1–20 MiB 大型 SVG 校验。
 - [x] macOS 客户端与多宿主前端修复（`mac/Sources`、`web/js`）：`DoctorGateway` 在 Tailcat 主机上经 `TailcatForward` 本地转发完成体检与诊断包拉取；`AppUpdateCenter` 过滤不支持 `app.update` 的远程宿主消除 30 秒轮询风暴；`AppUpdateGitHub` 校验包大小上下界并将 `404`/`410` 映射为过期包提示；`BrowserDownloads` 保证窗口关闭或中断时清理临时上传目录；前端 `terminals.js`、`agent-answer.js`、`launches.js`、`race.js` 与 `browser.js` 全面收紧跨宿主 API 绑定、角色缓存隔离与窗格专属浮层销毁。
+
+### v1.0.109 · 符号索引控制门禁、浏览器目录与下载竞态、状态备份锚定与跨宿主回环隔离
+
+- [x] 控制门禁、守护核心与 CLI 路由加固（`internal/server`、`internal/control`、`internal/notify`、`internal/statefile`、`cmd/loomd`、`scripts`）：`ControlGate` 与 `indexRoots` 对 `index.def`/`index.symbols` 补齐后台任务与未导出环境同侪身份恢复，杜绝跨工作区代码索引读取；`control.Server` 将 `accept` 协程纳入停机等待消除 `WaitGroup` 竞态；`notify` 支持高版本只读发件箱安全挂载并保留外部目标记录；`statefile` 按损坏内容摘要持久锚定首个健康快照 `S0`；`argo-cli agent fork` 精准区分自建分叉与带 `<id>` 交错参数资源请求；`privacy_check.py --range` 修复 `...` 三点范围与子模块模式解析。
+- [x] 浏览器中心与下载生命周期加固（`internal/browser`）：`Hub.open` 在宿主创建返回后复核会话已有分组防止并发认领产生重复分组清空目录；显式指定 `--tab` 跳转后按 `canOperateLocked` 校验授权页与用户分组消除误报 `404`；下载接收绑定授权令牌、拦截同键并发上传并在落盘前后二次核验，杜绝撤权后文件复活与孤儿残留。
+- [x] macOS 通道服务与前端交互修复（`mac/Sources`、`web/js`）：`MacCapChannelService` 允许已持有 `to-mac` 通道幂等重开并在离线收回手机权限时同步清理已存手机通道；`link-actions.js`、`uievents.js` 与 `browser.js` 透传源宿主 `hostID` 防止远程回环地址误开本机端口；`delivery.js` 修复 `@` 补全关闭后迟到响应重开僵死弹窗及悬浮窗格跨宿主收起/队列/截图错绑；`quickcommands.js` 补齐 `toastError` 导入。
 
 ### v1.0.97 · 聊天中的协作进度和跨客户端会话
 
@@ -498,7 +506,7 @@ v1.0.90 至 v1.0.107 已发布。[v1.0.107](https://github.com/xiayuqin152/argo/
 
 ## 交付证据
 
-- [x] v1.0.99–v1.0.108 持续覆盖全仓 96 个 Go 包及 `go vet`、1,665+ 项 Swift `LoomKitTests`、6,645+ 项 JS 单元测试与 105 项浏览器单元测试，以及 Chromium 与 WebKit 端到端套件；GitHub Actions 自动编译签名发布 macOS 与 Linux 正式资产（v1.0.99–v1.0.107 已发布，v1.0.108 随本轮收口发布）。物理 Mac 实体机原生安装与真机人工验收项（见 [联调测试方案](TESTPLAN.md) 第 10、14–16 节）仍留待 Mac 硬件复核。
+- [x] v1.0.99–v1.0.109 持续覆盖全仓 96 个 Go 包及 `go vet`、1,680+ 项 Swift `LoomKitTests`、6,645+ 项 JS 单元测试与 105 项浏览器单元测试，以及 Chromium 与 WebKit 端到端套件；GitHub Actions 自动编译签名发布 macOS 与 Linux 正式资产（v1.0.99–v1.0.107 已发布，v1.0.108–v1.0.109 随本轮分阶段发布）。物理 Mac 实体机原生安装与真机人工验收项（见 [联调测试方案](TESTPLAN.md) 第 10、14–16 节）仍留待 Mac 硬件复核。
 
 - [x] v1.0.98 通过 96 个 Go 包、vet、前端 6,609 项（另 5 项跳过）、浏览器单元 105 项。两套浏览器引擎各 5 组场景，另有 7 组 Chromium 检查。Linux 两架构和 Mac arm64 交叉构建通过。Linux 下依赖 Swift WebSocket 的 3 项未运行，未在实体 Mac 安装。
 
