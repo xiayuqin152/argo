@@ -536,19 +536,17 @@ func rollbackTaskWorktreeLocked(w *TaskWorktree) error {
 			return fmt.Errorf("回滚：工作树 %s 没能删除：%v", w.Path, err)
 		}
 	}
-	if err := worktreesetup.Release(w.Path); err != nil {
-		return err
-	}
+	releaseErr := worktreesetup.Release(w.Path)
 	// WT-RB: only the branch as this start created it; work committed on it
 	// since, or a checkout elsewhere, keeps it.
+	var branchErr error
 	kept, err := gitx.DeleteCreatedBranchFor(context.Background(), w.Repo, w.Branch, w.BaseCommit, w.CheckoutID)
 	if err != nil {
-		return fmt.Errorf("回滚：分支 %s 没能删除：%v", w.Branch, err)
+		branchErr = fmt.Errorf("回滚：分支 %s 没能删除：%v", w.Branch, err)
+	} else if kept != "" {
+		branchErr = fmt.Errorf("回滚：%s", kept)
 	}
-	if kept != "" {
-		return fmt.Errorf("回滚：%s", kept)
-	}
-	return nil
+	return errors.Join(releaseErr, branchErr)
 }
 
 func (w *TaskWorktree) detachShared() error {
@@ -930,6 +928,8 @@ func removeTaskWorktree(id string, requireMerged bool, o RemoveOptions) (TaskMet
 		return out, err
 	}
 	defer unlock()
+	var releaseErr error
+	var removed bool
 	err = withTaskLock(id, func() error {
 		t, err := ReadTask(id)
 		if err != nil {
@@ -976,21 +976,25 @@ func removeTaskWorktree(id string, requireMerged bool, o RemoveOptions) (TaskMet
 		if _, err := gitx.Run(context.Background(), w.Repo, nil, "worktree", "remove", "--force", w.Path); err != nil {
 			return fmt.Errorf("删除工作树失败：%v", err)
 		}
-		if err := worktreesetup.Release(w.Path); err != nil {
-			return err
-		}
+		removed = true
+		releaseErr = worktreesetup.Release(w.Path)
 		now := time.Now().UTC()
 		t.Worktree.RemovedAt = &now
 		out = t
 		return writeTask(t)
 	})
+	if !removed {
+		return out, err
+	}
+	writeErr := err
 	// All rounds sharing this checkout must remember its removal, even if
 	// the same branch is later checked out at the same path. Keep the repo
 	// lock, but release the individual task lock before updating siblings.
-	if err == nil {
-		_, err = MarkWorktreeRemoved(out.Worktree.Path)
+	var markErr error
+	if writeErr == nil {
+		_, markErr = MarkWorktreeRemoved(out.Worktree.Path)
 	}
-	return out, err
+	return out, errors.Join(writeErr, markErr, releaseErr)
 }
 
 // TerminalsIn lists the live terminals (ptyd) whose start or current

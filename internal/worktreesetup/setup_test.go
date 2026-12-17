@@ -971,3 +971,22 @@ func TestStatusRetryAndCancelPinAttempt(t *testing.T) {
 		t.Fatalf("current Status.Cancel: %+v, %v", stopped, err)
 	}
 }
+
+func TestCancelOnPrimaryCheckoutReturnsStateNone(t *testing.T) {
+	testEnv(t)
+	repo := testRepo(t)
+	want := realPath(t, repo)
+	sub := filepath.Join(repo, "nested")
+	if err := os.MkdirAll(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, dir := range map[string]string{"root": repo, "subdir": sub} {
+		st, err := Cancel(t.Context(), dir)
+		if err != nil {
+			t.Fatalf("Cancel(%s): unexpected error %v", name, err)
+		}
+		if st.State != StateNone || st.Worktree != want {
+			t.Fatalf("Cancel(%s) = %+v, want StateNone with Worktree %q", name, st, want)
+		}
+	}
+}

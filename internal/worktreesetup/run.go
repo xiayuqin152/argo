@@ -247,6 +247,9 @@ func Cancel(ctx context.Context, path string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
+	if !c.Worktree {
+		return Status{Worktree: c.Path, State: StateNone}, nil
+	}
 	return c.Status().Cancel(ctx)
 }
 

@@ -593,15 +593,17 @@ func runTaskCheck(t TaskMeta) {
 	var started time.Time
 	check := &TaskCheck{Command: command, State: checkRunning, Queued: &queued, Log: logPath, Tail: []string{}}
 	claimed := false
-	if _, err := updateTask(t.ID, func(m *TaskMeta) bool {
+	updated, err := updateTask(t.ID, func(m *TaskMeta) bool {
 		if m.Check != nil {
 			return false // once
 		}
 		m.Check, claimed = check, true
 		return true
-	}); err != nil || !claimed {
+	})
+	if err != nil || !claimed {
 		return
 	}
+	t = updated
 	finish := func(state string, code *int, cause string) {
 		if state == checkError {
 			fmt.Fprintln(os.Stderr, "argo task: check could not run:", cause)
@@ -621,6 +623,22 @@ func runTaskCheck(t TaskMeta) {
 			fmt.Fprintln(os.Stderr, "argo task: record check:", err)
 		}
 	}
+	var expectedID string
+	if t.Worktree != nil {
+		if t.Worktree.RemovedAt != nil {
+			finish(checkError, nil, fmt.Sprintf("任务的工作树已删除：%s；请用 --worktree 新建一个分支", t.Worktree.Path))
+			return
+		}
+		expectedID = t.Worktree.CheckoutID
+		if expectedID == "" {
+			id, err := gitx.WorktreeID(t.Worktree.Path)
+			if err != nil {
+				finish(checkError, nil, err.Error())
+				return
+			}
+			expectedID = id
+		}
+	}
 	// A check slot (FT115-01): the time limit starts once it is admitted.
 	if started, err = waitCheckSlot(t.ID); errors.Is(err, errCheckCancelled) {
 		return // the record says why
@@ -628,9 +646,31 @@ func runTaskCheck(t TaskMeta) {
 		finish(checkError, nil, "复核排队失败："+err.Error())
 		return
 	}
-	if err := checkReusableWorktree(t.Worktree); err != nil {
-		finish(checkError, nil, err.Error())
-		return
+	if t.Worktree != nil {
+		fresh, err := ReadTask(t.ID)
+		if err != nil {
+			finish(checkError, nil, err.Error())
+			return
+		}
+		w := fresh.Worktree
+		if w == nil || filepath.Clean(w.Path) != filepath.Clean(t.Worktree.Path) ||
+			w.Repo != t.Worktree.Repo || w.Branch != t.Worktree.Branch ||
+			w.GitDir != t.Worktree.GitDir ||
+			w.CheckoutID != "" && w.CheckoutID != expectedID {
+			finish(checkError, nil, fmt.Sprintf("任务的工作树记录在复核排队期间发生变化：%s", t.Worktree.Path))
+			return
+		}
+		if w.RemovedAt != nil {
+			finish(checkError, nil, fmt.Sprintf("任务的工作树已删除：%s；请用 --worktree 新建一个分支", w.Path))
+			return
+		}
+		if w.CheckoutID == "" {
+			w.CheckoutID = expectedID
+		}
+		if err := checkReusableWorktree(w); err != nil {
+			finish(checkError, nil, err.Error())
+			return
+		}
 	}
 	out, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
