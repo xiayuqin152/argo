@@ -834,6 +834,9 @@ func (c *continueEngine) handleDoneView(run string, info ptyd.Info, v teamView) 
 		return
 	}
 	res := c.sendContinue(run, v, resumeText(stopCause{Clock: c.s.userClock(doneAt, now), PlanLeft: plan.Total - plan.Done}))
+	if res.Reason == "duplicate" {
+		return
+	}
 	if res.Reason == "queued" {
 		// The user's own message goes first (AG-04). This stopped turn is
 		// not claimed and nothing is consumed: the turn the message starts
@@ -1027,13 +1030,17 @@ func (c *continueEngine) sendContinue(run string, v teamView, text string) resum
 		return resumeResult{Reason: "queued", Message: why}
 	}
 	e.mu.Lock()
+	if e.resuming {
+		e.mu.Unlock()
+		return resumeResult{Reason: "duplicate"}
+	}
 	if !e.marks.AutoResumeAt.IsZero() {
 		if wait := autoResumeWait - now.Sub(e.marks.AutoResumeAt); wait > 0 {
 			e.mu.Unlock()
 			return resumeResult{Reason: "cooldown", RetryAfterMS: wait.Milliseconds()}
 		}
 	}
-	if e.resuming || c.s.pageDraftHold(info.ID) != "" || !c.s.composerIdle(info.ID, e.manifest.Profile) {
+	if c.s.pageDraftHold(info.ID) != "" || !c.s.composerIdle(info.ID, e.manifest.Profile) {
 		e.mu.Unlock()
 		return resumeResult{Reason: "needs-you", Message: managedAutomaticInputUnavailable}
 	}

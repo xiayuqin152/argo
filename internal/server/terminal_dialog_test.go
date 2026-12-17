@@ -3,8 +3,11 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"loom/internal/agent/providers"
@@ -102,4 +105,102 @@ func TestTerminalDialogReadAndAnswer(t *testing.T) {
 	if err := json.Unmarshal(wOK.Body.Bytes(), &resp); err != nil || resp["sent"] != true {
 		t.Fatalf("unexpected response: %s", wOK.Body)
 	}
+}
+
+func TestTerminalDialogAttemptReplaysUncertainWrite(t *testing.T) {
+	dialogScreen := ptyd.Screen{
+		Lines: []string{
+			" git status",
+			"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+			" Do you want to proceed?",
+			" ❯ 1. Yes",
+			"   2. Yes, and don't ask again for git status",
+			"   3. No",
+			" Esc to cancel",
+		},
+		CursorX: 1,
+		CursorY: 3,
+	}
+	menu, ok := providers.ClaudeDialogMenu(dialogScreen.Lines)
+	if !ok {
+		t.Fatal("fixture did not parse as Claude dialog menu")
+	}
+
+	for _, tc := range []struct {
+		name      string
+		injectErr error
+	}{
+		{name: "agent-input-unknown", injectErr: fmt.Errorf("%w: %w", errAgentInputUnknown, ptyd.ErrNoAnswer)},
+		{name: "maybe-sent", injectErr: markMaybeSent(ptyd.ErrNoAnswer)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, term := managedInputFixture(t)
+			s.attempts = newAttemptCache()
+			s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+				return ptyd.Response{OK: true, Terminal: &term, Screen: &dialogScreen}
+			})
+			origInput := interruptInput
+			t.Cleanup(func() { interruptInput = origInput })
+
+			var calls atomic.Int32
+			interruptInput = func(_ *Server, _ context.Context, _ ptyd.Info, _ []byte, _ func() error) error {
+				calls.Add(1)
+				return tc.injectErr
+			}
+
+			mux := http.NewServeMux()
+			s.registerTerminalRoutes(mux)
+			body := map[string]any{
+				"fingerprint": menu.Fingerprint,
+				"index":       0,
+				"label":       menu.Options[0],
+			}
+			first := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/dialog", body, "dialog-attempt-1")
+			again := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/dialog", body, "dialog-attempt-1")
+			if first.Code != http.StatusConflict || !strings.Contains(first.Body.String(), `"code":"guard"`) {
+				t.Fatalf("first = %d %s", first.Code, first.Body)
+			}
+			if again.Code != http.StatusConflict || again.Header().Get("X-Loom-Duplicate") != "1" ||
+				again.Body.String() != first.Body.String() || calls.Load() != 1 {
+				t.Fatalf("replay = %d %s dup=%q calls=%d", again.Code, again.Body, again.Header().Get("X-Loom-Duplicate"), calls.Load())
+			}
+			assertNotSent(t, first, false)
+			assertNotSent(t, again, false)
+		})
+	}
+
+	t.Run("pre-write-held-remains-retryable", func(t *testing.T) {
+		s, _, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			return ptyd.Response{OK: true, Terminal: &term, Screen: &dialogScreen}
+		})
+		origInput := interruptInput
+		t.Cleanup(func() { interruptInput = origInput })
+
+		var calls atomic.Int32
+		interruptInput = func(_ *Server, _ context.Context, _ ptyd.Info, _ []byte, _ func() error) error {
+			if calls.Add(1) == 1 {
+				return errHeld{"终端选项已变化，请核对最新提示后再选"}
+			}
+			return nil
+		}
+
+		mux := http.NewServeMux()
+		s.registerTerminalRoutes(mux)
+		body := map[string]any{
+			"fingerprint": menu.Fingerprint,
+			"index":       0,
+			"label":       menu.Options[0],
+		}
+		first := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/dialog", body, "dialog-attempt-2")
+		if first.Code != http.StatusConflict {
+			t.Fatalf("first = %d %s", first.Code, first.Body)
+		}
+		assertNotSent(t, first, true)
+		retry := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/dialog", body, "dialog-attempt-2")
+		if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" || calls.Load() != 2 {
+			t.Fatalf("retry = %d %s dup=%q calls=%d", retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), calls.Load())
+		}
+	})
 }

@@ -463,6 +463,238 @@ func TestManualModelAttemptAfterInput(t *testing.T) {
 	}
 }
 
+func TestManagedModelAttemptAfterInput(t *testing.T) {
+	permScreen := ptyd.Screen{
+		Lines: []string{
+			" git status",
+			"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+			" Do you want to proceed?",
+			" ❯ 1. Yes",
+			"   2. Yes, and don't ask again for git status",
+			"   3. No",
+			" Esc to cancel",
+		},
+		CursorX: 1,
+		CursorY: 3,
+	}
+	// A non-permission dialog (DialogShown==true, ClaudePermissionShown==false)
+	// triggers errNoEnter{dialogNoEnter} after paste.
+	nonPermDialog := ptyd.Screen{Lines: []string{
+		"❯ ",
+		"Esc to cancel",
+	}}
+	for _, tc := range []struct {
+		name       string
+		wantWrites int32
+		wantStatus int
+		message    string
+		resume     bool
+	}{
+		{"pasted", 1, http.StatusConflict, "已粘贴", false},
+		{"paste-unknown", 1, http.StatusConflict, "投递结果未知", false},
+		{"submitted", 2, http.StatusConflict, "已提交", false},
+		{"wait-canceled", 2, http.StatusConflict, "已提交", false},
+		{"enter-unknown", 2, http.StatusConflict, "投递结果未知", false},
+		{"no-enter", 1, http.StatusConflict, "回车没有发送", false},
+		{"no-enter-canceled", 1, http.StatusConflict, "回车没有发送", false},
+		{"post-ack-canceled", 2, http.StatusConflict, "未自动续跑", true},
+		{"post-ack-claim-error", 2, http.StatusNotFound, "没有这个 Agent", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m, term := managedInputFixture(t)
+			s.attempts = newAttemptCache()
+			transcriptPath := providers.ClaudeTranscriptPath(m.NativeHome, m.CWD, m.RootSessionID)
+			write(t, transcriptPath, `{"type":"user","timestamp":"2026-11-02T10:00:00Z","uuid":"u1","message":{"role":"user","content":"fixture"}}`+"\n")
+			notificationHook(t, m, "SessionStart", map[string]any{"source": "startup", "transcript_path": transcriptPath})
+			notificationHook(t, m, "UserPromptSubmit", map[string]any{"prompt": "fixture"})
+			notificationHook(t, m, "Stop", nil)
+
+			oldWait, oldModelScreen, oldResumeScreen, oldResumeTerminal := modelSwitchWait, modelSwitchScreen, resumeScreen, resumeTerminal
+			t.Cleanup(func() {
+				modelSwitchWait, modelSwitchScreen, resumeScreen, resumeTerminal = oldWait, oldModelScreen, oldResumeScreen, oldResumeTerminal
+			})
+			modelSwitchWait = 5 * time.Second
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			const command = "/model claude-sonnet-4-6"
+			var writes atomic.Int32
+
+			if tc.name == "wait-canceled" {
+				modelSwitchScreen = func(_ *ptyd.Client, _ context.Context, _ string) (ptyd.Screen, error) {
+					cancel()
+					return idleScreen, nil
+				}
+			}
+			if tc.name == "no-enter-canceled" {
+				resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+					if writes.Load() == 1 {
+						cancel()
+						return nonPermDialog, nil
+					}
+					return idleScreen, nil
+				}
+			}
+			if tc.name == "post-ack-claim-error" {
+				resumeTerminal = func(*Server, string) (ptyd.Info, error) {
+					return ptyd.Info{}, errNoAgent
+				}
+			}
+
+			var postAckLocked atomic.Bool
+			var postAckDone chan struct{}
+			if tc.name == "post-ack-canceled" {
+				postAckDone = make(chan struct{})
+				t.Cleanup(func() {
+					if postAckLocked.Load() {
+						<-postAckDone
+					}
+				})
+			}
+
+			s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+				screen := idleScreen
+				if tc.name == "no-enter" && req.Op == "screen" && writes.Load() == 1 {
+					screen = nonPermDialog
+				}
+				reply := ptyd.Response{OK: true, Terminal: &term, Terminals: []ptyd.Info{term}, Screen: &screen}
+				if tc.name == "post-ack-canceled" && req.Op == "get" && writes.Load() == 2 && postAckLocked.CompareAndSwap(false, true) {
+					unlock := s.agents.lockRun(m.ID)
+					go func() {
+						defer close(postAckDone)
+						defer unlock()
+						deadline := time.Now().Add(3 * time.Second)
+						for time.Now().Before(deadline) {
+							var saved runQueue
+							if err := saved.load(m.ID); err == nil && saved.doc.SubmittedAt.IsZero() {
+								break
+							}
+							time.Sleep(time.Millisecond)
+						}
+						cancel()
+					}()
+				}
+				if req.Op == "input-agent" {
+					n := writes.Add(1)
+					if n == 1 {
+						if string(req.Data) != string(bracketedPaste(command)) {
+							t.Errorf("unexpected paste %q", req.Data)
+						}
+						switch tc.name {
+						case "pasted":
+							cancel()
+						case "paste-unknown":
+							cancel()
+							return ptyd.Response{Error: "lost write receipt"}
+						}
+					} else if n == 2 {
+						if string(req.Data) != "\r" {
+							t.Errorf("unexpected enter %q", req.Data)
+						}
+						switch tc.name {
+						case "submitted":
+							cancel()
+						case "enter-unknown":
+							cancel()
+							return ptyd.Response{Error: "lost write receipt"}
+						case "post-ack-canceled", "post-ack-claim-error":
+							ts := time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+							line := `{"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to claude-sonnet-4-6 for this session only</local-command-stdout>","timestamp":"` + ts + `"}` + "\n"
+							f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0600)
+							if err != nil {
+								t.Errorf("open transcript: %v", err)
+							} else {
+								if _, err := f.WriteString(line); err != nil {
+									t.Errorf("append transcript: %v", err)
+								}
+								_ = f.Close()
+							}
+						}
+					} else {
+						t.Errorf("unexpected write %d: %q", n, req.Data)
+					}
+				}
+				return reply
+			})
+
+			mux := http.NewServeMux()
+			s.registerTerminalRoutes(mux)
+			reqBody := map[string]any{"model": "claude-sonnet-4-6"}
+			if tc.resume {
+				reqBody["resume"] = true
+			}
+			post := func(ctx context.Context) *httptest.ResponseRecorder {
+				return boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/model", reqBody, "managed-model-attempt", withSourceContext(ctx))
+			}
+			first := post(ctx)
+			if tc.name == "post-ack-canceled" || tc.name == "post-ack-claim-error" {
+				var saved runQueue
+				if err := saved.load(m.ID); err != nil {
+					t.Fatal(err)
+				}
+				if !saved.doc.SubmittedAt.IsZero() {
+					t.Fatalf("expected ackCommand to clear SubmittedAt, got %+v", saved.doc)
+				}
+			}
+			again := post(t.Context())
+			if first.Code != tc.wantStatus || !strings.Contains(first.Body.String(), tc.message) ||
+				again.Code != first.Code || again.Body.String() != first.Body.String() ||
+				again.Header().Get("X-Loom-Duplicate") != "1" || writes.Load() != tc.wantWrites {
+				t.Fatalf("first=%d %s replay=%d %s dup=%q writes=%d",
+					first.Code, first.Body, again.Code, again.Body, again.Header().Get("X-Loom-Duplicate"), writes.Load())
+			}
+			assertNotSent(t, first, false)
+			assertNotSent(t, again, false)
+		})
+	}
+
+	t.Run("pre-write-dialog-retryable", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		transcriptPath := providers.ClaudeTranscriptPath(m.NativeHome, m.CWD, m.RootSessionID)
+		write(t, transcriptPath, `{"type":"user","timestamp":"2026-11-02T10:00:00Z","uuid":"u1","message":{"role":"user","content":"fixture"}}`+"\n")
+		notificationHook(t, m, "SessionStart", map[string]any{"source": "startup", "transcript_path": transcriptPath})
+		notificationHook(t, m, "UserPromptSubmit", map[string]any{"prompt": "fixture"})
+		notificationHook(t, m, "Stop", nil)
+
+		oldWait := modelSwitchWait
+		t.Cleanup(func() { modelSwitchWait = oldWait })
+		modelSwitchWait = 5 * time.Second
+
+		var dialogOpen atomic.Bool
+		dialogOpen.Store(true)
+		var writes atomic.Int32
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			screen := idleScreen
+			if dialogOpen.Load() {
+				screen = permScreen
+			}
+			if req.Op == "input-agent" && writes.Add(1) == 2 {
+				ts := time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+				line := `{"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to claude-sonnet-4-6 for this session only</local-command-stdout>","timestamp":"` + ts + `"}` + "\n"
+				f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0600)
+				if err == nil {
+					_, _ = f.WriteString(line)
+					_ = f.Close()
+				}
+			}
+			return ptyd.Response{OK: true, Terminal: &term, Terminals: []ptyd.Info{term}, Screen: &screen}
+		})
+		mux := http.NewServeMux()
+		s.registerTerminalRoutes(mux)
+		reqBody := map[string]any{"model": "claude-sonnet-4-6"}
+		first := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/model", reqBody, "dialog-retry-attempt")
+		if first.Code != http.StatusConflict || !strings.Contains(first.Body.String(), `"code":"dialog"`) || writes.Load() != 0 {
+			t.Fatalf("pre-write dialog: %d %s writes=%d", first.Code, first.Body, writes.Load())
+		}
+		dialogOpen.Store(false)
+		retry := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/model", reqBody, "dialog-retry-attempt")
+		if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 2 || !strings.Contains(retry.Body.String(), `"switched":true`) {
+			t.Fatalf("retry after dialog cleared: %d %s dup=%q writes=%d", retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
+		}
+	})
+}
+
 func TestTerminalAttemptLastImage(t *testing.T) {
 	for _, tc := range []struct {
 		name, text string

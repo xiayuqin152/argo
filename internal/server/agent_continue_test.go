@@ -1103,3 +1103,124 @@ func TestAgentPollCoalescesPTYPingAndKeepsInterruptedAlive(t *testing.T) {
 		t.Fatalf("steady-state ticks emitted extra PTY.Ping() calls: got %d, want 1", got)
 	}
 }
+
+func TestConcurrentHandleDoneViewReturnsDuplicateWithoutClobberingState(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		firstErr       error
+		wantStatus     string
+		wantSent       int
+		wantLastDoneAt bool
+	}{
+		{
+			name:           "first-succeeds",
+			firstErr:       nil,
+			wantStatus:     "sent",
+			wantSent:       1,
+			wantLastDoneAt: true,
+		},
+		{
+			name:           "first-queued",
+			firstErr:       errUserFirst{msg: "还有用户的排队消息"},
+			wantStatus:     "queued",
+			wantSent:       0,
+			wantLastDoneAt: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if isolate(t) {
+				return
+			}
+			s := newContinueServer(t)
+			c := s.continues
+			if _, err := c.updateSettings(boolPtr(true), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			run := "run-dup-" + tc.name
+			testRun(t, run)
+			info := ptyd.Info{ID: "term-" + run, WS: "ws1", Alive: true}
+			plan := &model.Plan{Items: []model.PlanItem{{Text: "a", Status: model.PlanPending}}, Done: 0, Total: 1}
+			t0 := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+			v := doneView(t0, plan)
+			stubContinue(t, info, nil, v, nil)
+
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var writes atomic.Int32
+			continueInput = func(_ *Server, _ string, _ string) error {
+				if writes.Add(1) == 1 {
+					close(started)
+					<-release
+					return tc.firstErr
+				}
+				return nil
+			}
+
+			// Arm a pending retry before the concurrent call so we can assert
+			// the duplicate handleDoneView does not cancel it.
+			c.scheduleRetry(run, time.Hour)
+
+			firstDone := make(chan struct{})
+			go func() {
+				defer close(firstDone)
+				c.handleDoneView(run, info, v)
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("first handleDoneView did not enter continueInput")
+			}
+
+			// Run the second concurrent handleDoneView while the first holds e.resuming.
+			c.handleDoneView(run, info, v)
+
+			// Duplicate must neither persist auto_continue.json nor cancel the pending retry.
+			dir, err := store.Dir(run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, continueStateFile)); !os.IsNotExist(err) {
+				t.Fatalf("duplicate handleDoneView created %s: err=%v", continueStateFile, err)
+			}
+			stMid, err := c.stateFor(run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stMid.Plan.Status != "" || !stMid.Plan.LastDoneAt.IsZero() {
+				t.Fatalf("duplicate handleDoneView mutated state: %+v", stMid.Plan)
+			}
+			c.mu.Lock()
+			_, hasRetry := c.retries[run]
+			c.mu.Unlock()
+			if !hasRetry {
+				t.Fatal("duplicate handleDoneView canceled pending retry")
+			}
+
+			close(release)
+			select {
+			case <-firstDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("first handleDoneView did not finish")
+			}
+
+			if writes.Load() != 1 {
+				t.Fatalf("continueInput calls = %d, want 1", writes.Load())
+			}
+			st, err := c.stateFor(run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Plan.Status != tc.wantStatus || st.Plan.Sent != tc.wantSent {
+				t.Fatalf("final state = %+v, want status=%q sent=%d", st.Plan, tc.wantStatus, tc.wantSent)
+			}
+			if tc.wantLastDoneAt {
+				if !st.Plan.LastDoneAt.Equal(t0) {
+					t.Fatalf("LastDoneAt = %v, want %v", st.Plan.LastDoneAt, t0)
+				}
+			} else if !st.Plan.LastDoneAt.IsZero() {
+				t.Fatalf("LastDoneAt = %v, want zero", st.Plan.LastDoneAt)
+			}
+		})
+	}
+}

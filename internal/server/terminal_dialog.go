@@ -150,6 +150,11 @@ func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
+		if uncertainInput(err) {
+			keepAttempt(w)
+			writeError(w, http.StatusConflict, withCode(errors.New("终端写入结果未确认，请先在终端核对并手动处理，不要重复发送"), "guard"))
+			return
+		}
 		var held errHeld
 		if errors.As(err, &held) || errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) {
 			writeError(w, http.StatusConflict, markNotSent(err))
