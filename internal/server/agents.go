@@ -1446,27 +1446,28 @@ retry:
 					pos, ok = e.position.pos, e.position.ok
 				}
 			}
-			k := pos.Index
-			if err := positionRefusal(pos, ok, k); err != nil {
-				ask.TerminalOnly = err.Error()
-			}
-			if pos.Review {
-				k = n - 1
-			}
-			it := ask.items[k]
-			probe = &model.Ask{Multi: it.Multi, Preview: it.Preview, Items: ask.items, Async: ask.async}
-			ask.QuestionID, ask.Index, ask.Count = itemID(ask.QuestionID, k), k, n
-			ask.Text, ask.Options, ask.OptionNotes, ask.Multi, ask.Preview = model.Clean(it.Text), it.Options, it.OptionNotes, it.Multi, it.Preview
-			if ask.Options == nil {
-				ask.Options = []string{}
-			}
-			switch {
-			case !ok:
-				v.Revision += ".?"
-			case pos.Review:
+			if ok && pos.Review {
+				probe = &model.Ask{Items: ask.items, Async: ask.async}
+				ask.QuestionID, ask.Index, ask.Count = itemID(ask.QuestionID, n), n-1, n
+				ask.Text, ask.Options, ask.OptionNotes, ask.Multi, ask.Preview = reviewConfirmText, []string{reviewConfirmOption}, nil, false, false
 				v.Revision += ".r"
-			default:
-				v.Revision += "." + strconv.Itoa(k)
+			} else {
+				k := pos.Index
+				if err := positionRefusal(pos, ok, k); err != nil {
+					ask.TerminalOnly = err.Error()
+				}
+				it := ask.items[k]
+				probe = &model.Ask{Multi: it.Multi, Preview: it.Preview, Items: ask.items, Async: ask.async}
+				ask.QuestionID, ask.Index, ask.Count = itemID(ask.QuestionID, k), k, n
+				ask.Text, ask.Options, ask.OptionNotes, ask.Multi, ask.Preview = model.Clean(it.Text), it.Options, it.OptionNotes, it.Multi, it.Preview
+				if ask.Options == nil {
+					ask.Options = []string{}
+				}
+				if !ok {
+					v.Revision += ".?"
+				} else {
+					v.Revision += "." + strconv.Itoa(k)
+				}
 			}
 		}
 		// BG1-21: the same verdict /reply gives, from the native snapshot.

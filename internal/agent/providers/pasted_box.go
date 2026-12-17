@@ -178,12 +178,12 @@ func foldedPastes(raw, text string) []string {
 // prompt mark and indents dropped); ok is false when the screen shows none.
 func claudeInputBox(lines []string) (string, bool) {
 	for i := len(lines) - 1; i > 0; i-- {
-		if !promptRow("❯", lines[i]) || !ruleRow(lines[i-1]) {
+		if !promptRow("❯", lines[i]) || !isTopBoxBorder(lines[i-1]) {
 			continue
 		}
 		rows := []string{strings.TrimPrefix(strings.TrimLeft(lines[i], " │┃"), "❯")}
 		for _, l := range lines[i+1:] {
-			if ruleRow(l) {
+			if isBoxBorder(l) {
 				break
 			}
 			rows = append(rows, l)

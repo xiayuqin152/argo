@@ -90,6 +90,16 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wrote := false
+	var (
+		followBase     string
+		followEngine   string
+		followManifest model.Manifest
+		followItems    []model.AskItem
+		followIndex    int
+		followSubmit   bool
+		followAfter    ptyd.Info
+		needFollow     bool
+	)
 	err = s.agents.withFreshHookLock(ctx, run, func(e *agentRun) error {
 		now, err := s.PTY.GetContext(ctx, info.ID)
 		if ptyd.NotFound(err) {
@@ -133,46 +143,70 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		// repainted; after the user typed in the terminal it may be answered
 		// again (they went back to it).
 		claim := body.QuestionID
-		target, submit := matched, false
+		target, submit, reviewStep := matched, false, false
 		engine, n := e.manifest.Profile.Engine, len(matched.Items)
 		if n > 1 {
-			if k < 0 || k >= n {
+			if k < 0 || k > n {
+				return errStaleQuestion
+			}
+			reviewStep = k == n
+			if reviewStep && engine != "claude" {
 				return errStaleQuestion
 			}
 			pos, ok := s.dialogPositionContext(ctx, info.ID, engine, matched.Items)
-			if err := positionRefusal(pos, ok, k); err != nil {
+			if reviewStep {
+				if err := reviewPositionRefusal(pos, ok); err != nil {
+					return err
+				}
+			} else if err := positionRefusal(pos, ok, k); err != nil {
 				return err
 			}
 			// A claim without its input time (that read failed) also stands.
 			if c := claims[body.Agent]; c == claim || c == claim+"@"+info.InputAt.UTC().Format(time.RFC3339Nano) {
 				return errStaleQuestion
 			}
-			target, submit = itemAsk(matched, k), submitsAfter(engine, pos, k, n)
+			if reviewStep {
+				target = reviewAsk(matched)
+			} else {
+				target, submit = itemAsk(matched, k), submitsAfter(engine, pos, k, n)
+			}
 		} else if claims[body.Agent] == claim || k != 0 {
 			return errStaleQuestion
 		}
 		if err := remoteRefusal(e.manifest, e.snap, e.track.ResetAt, target); err != nil {
 			return err
 		}
-		keys, err := answerKeys(engine, target, text)
-		if err != nil {
-			return err
-		}
-		if submit {
-			keys = append(keys, '1')
+		var steps []replyKeyStep
+		if reviewStep {
+			if text != reviewConfirmOption {
+				return invalid("确认提交页只支持点击「提交答案」，如需修改请在终端里操作")
+			}
+			steps = []replyKeyStep{{data: []byte{'1'}}}
+		} else {
+			steps, err = answerKeySteps(engine, target, text)
+			if err != nil {
+				return err
+			}
 		}
 		previous, hadClaim := claims[body.Agent]
 		claimed := false
-		err = s.writeAgentChecked(ctx, info, keys, true, func() error {
+		beforeOutputAt := info.OutputAt
+		err = s.writeAgentChecked(ctx, info, steps[0].data, true, func() error {
 			// A different question or a changed Submit page can give the
 			// same key sequence another meaning while hello is in flight.
 			if n > 1 {
 				pos, ok := s.dialogPositionContext(ctx, info.ID, engine, matched.Items)
-				if err := positionRefusal(pos, ok, k); err != nil {
-					return err
-				}
-				if submitsAfter(engine, pos, k, n) != submit {
-					return errStaleQuestion
+				if reviewStep {
+					if err := reviewPositionRefusal(pos, ok); err != nil {
+						return err
+					}
+				} else {
+					if err := positionRefusal(pos, ok, k); err != nil {
+						return err
+					}
+					if submitsAfter(engine, pos, k, n) != submit {
+						return errStaleQuestion
+					}
 				}
 			} else if (engine == "claude" || engine == "codex") && info.InputAt.After(matched.At) {
 				// A highlighted menu alone could be a permission request.
@@ -209,13 +243,62 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		if len(steps) > 1 {
+			stepInfo, getErr := s.PTY.GetContext(ctx, info.ID)
+			if ptyd.NotFound(getErr) {
+				return errStaleQuestion
+			}
+			if getErr != nil {
+				return getErr
+			}
+			for i := 1; i < len(steps); i++ {
+				cur, waitErr := s.waitReplyStep(ctx, info.ID, beforeOutputAt, stepInfo.InputAt, steps[i-1])
+				if waitErr != nil {
+					return waitErr
+				}
+				stepInfo = cur
+				stepCheck, checkErr := s.managedInputCheck(ctx, stepInfo, e.manifest, nil, true)
+				if checkErr != nil {
+					return errStaleQuestion
+				}
+				beforeOutputAt = stepInfo.OutputAt
+				if err := s.writeAgentChecked(ctx, stepInfo, steps[i].data, true, func() error {
+					if err := stepCheck(); err != nil {
+						return errStaleQuestion
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+				if i+1 < len(steps) {
+					next, getErr := s.PTY.GetContext(ctx, info.ID)
+					if ptyd.NotFound(getErr) {
+						return errStaleQuestion
+					}
+					if getErr != nil {
+						return getErr
+					}
+					stepInfo = next
+				}
+			}
+		}
 		if len(matched.Items) > 1 {
 			// Bind the claim to the input time these keys left.
-			if now, err := s.PTY.Get(info.ID); err == nil {
+			if now, err := s.PTY.GetContext(ctx, info.ID); err == nil {
+				followAfter = now
 				claims[body.Agent] = claim + "@" + now.InputAt.UTC().Format(time.RFC3339Nano)
 				if err := store.Write(run, "question-replies.json", claims); err != nil {
 					return err
 				}
+			}
+			if !reviewStep {
+				followBase = base
+				followEngine = engine
+				followManifest = e.manifest
+				followItems = slices.Clone(matched.Items)
+				followIndex = k
+				followSubmit = submit
+				needFollow = true
 			}
 		}
 		// Only a successful PTY write acknowledges this exact question.
@@ -225,8 +308,40 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		}
 		return e.acknowledgeWaiting([]string{body.QuestionID})
 	})
+	if err == nil && needFollow {
+		// Still holding lockSubmitContext(ctx, body.Terminal) while waiting
+		// for Claude's TUI to render the Review page or next question.
+		if followSubmit {
+			var submitted bool
+			submitted, err = s.finishReviewSubmit(ctx, info.ID, followEngine, followManifest, followItems, followAfter)
+			if submitted && err == nil {
+				reviewID := itemID(followBase, len(followItems))
+				_ = s.agents.withFreshHookLock(ctx, run, func(e *agentRun) error {
+					claims := map[string]string{}
+					if rerr := store.Read(run, "question-replies.json", &claims); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+						return rerr
+					}
+					if now, gerr := s.PTY.GetContext(ctx, info.ID); gerr == nil {
+						claims[body.Agent] = reviewID + "@" + now.InputAt.UTC().Format(time.RFC3339Nano)
+					} else {
+						claims[body.Agent] = reviewID
+					}
+					if werr := store.Write(run, "question-replies.json", claims); werr != nil {
+						return werr
+					}
+					if !slices.Contains(e.waitingCurrent, reviewID) {
+						e.waitingCurrent = append(e.waitingCurrent, reviewID)
+					}
+					return e.acknowledgeWaiting([]string{reviewID})
+				})
+			}
+		} else if followIndex < len(followItems)-1 || followEngine == "claude" {
+			s.waitDialogAdvance(ctx, info.ID, followEngine, followItems, followIndex)
+		}
+	}
 	if err != nil {
 		if wrote {
+			s.agents.clearDialogPosition(run)
 			err = markMaybeSent(err)
 		} else {
 			err = markNotSent(err)
@@ -240,8 +355,178 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 	} else if err != nil {
 		fail(w, err)
 	} else {
+		s.agents.clearDialogPosition(run)
 		s.WakeAgents()
 		writeJSON(w, http.StatusOK, map[string]string{"id": body.QuestionID, "status": "sent"})
+	}
+}
+
+func (s *Server) replySleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s != nil && s.ctx != nil && s.ctx.Err() != nil {
+			return errors.New("Argo 正在退出")
+		}
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	var serverDone <-chan struct{}
+	if s != nil && s.ctx != nil {
+		serverDone = s.ctx.Done()
+	}
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	case <-serverDone:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s != nil && s.ctx != nil && s.ctx.Err() != nil {
+		return errors.New("Argo 正在退出")
+	}
+	return nil
+}
+
+// waitReplyStep pauses between discrete PTY key writes for a single question
+// (e.g. Claude preview number -> Enter, or "Type something" digit -> paste ->
+// Enter). It returns early once PTY OutputAt advances after the minimum wait,
+// skips wall-clock waits for mock PTYs without OutputAt timestamps, and aborts
+// immediately if the user typed into the terminal or the terminal exited.
+func (s *Server) waitReplyStep(ctx context.Context, termID string, beforeOutputAt, afterInputAt time.Time, step replyKeyStep) (ptyd.Info, error) {
+	checkInfo := func() (ptyd.Info, error) {
+		cur, err := s.PTY.GetContext(ctx, termID)
+		if ptyd.NotFound(err) {
+			return ptyd.Info{}, errStaleQuestion
+		}
+		if err != nil {
+			return ptyd.Info{}, err
+		}
+		if !cur.Alive {
+			return ptyd.Info{}, errStaleQuestion
+		}
+		if !afterInputAt.IsZero() && !cur.InputAt.Equal(afterInputAt) {
+			return ptyd.Info{}, errStaleQuestion
+		}
+		return cur, nil
+	}
+	if beforeOutputAt.IsZero() {
+		return checkInfo()
+	}
+	maxWait := max(step.maxWait, step.minWait)
+	deadline := time.Now().Add(maxWait)
+	firstWait := step.minWait
+	if firstWait <= 0 {
+		firstWait = step.poll
+		if firstWait <= 0 || firstWait > maxWait {
+			firstWait = maxWait
+		}
+	}
+	if firstWait > 0 {
+		if err := s.replySleep(ctx, firstWait); err != nil {
+			return ptyd.Info{}, err
+		}
+	}
+	for {
+		cur, err := checkInfo()
+		if err != nil {
+			return ptyd.Info{}, err
+		}
+		if !step.waitOutput || cur.OutputAt.After(beforeOutputAt) || !time.Now().Before(deadline) {
+			return cur, nil
+		}
+		wait := step.poll
+		if wait <= 0 {
+			wait = replyPollInterval
+		}
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if err := s.replySleep(ctx, wait); err != nil {
+			return ptyd.Info{}, err
+		}
+	}
+}
+
+// finishReviewSubmit waits for Claude's 「Review your answers」 screen after
+// the final question's choice was sent, then sends '1' ("Submit answers") as a
+// separate checked PTY write. Sending both digits in one chunk causes Ink's
+// useInput to drop the combined "11" string.
+func (s *Server) finishReviewSubmit(ctx context.Context, termID, engine string, manifest model.Manifest, items []model.AskItem, afterWrite ptyd.Info) (bool, error) {
+	deadline := time.Now().Add(replyReviewWait)
+	reviewReady := false
+	for {
+		pos, ok := s.dialogPositionContext(ctx, termID, engine, items)
+		if ok && pos.Review {
+			reviewReady = true
+			break
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			break
+		}
+		wait := replyPollInterval
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if s.replySleep(ctx, wait) != nil {
+			break
+		}
+	}
+	if !reviewReady {
+		return false, nil
+	}
+	reviewInfo, err := s.PTY.GetContext(ctx, termID)
+	if err != nil || !reviewInfo.Alive {
+		return false, nil
+	}
+	if !afterWrite.InputAt.IsZero() && !reviewInfo.InputAt.Equal(afterWrite.InputAt) {
+		return false, nil
+	}
+	reviewCheck, err := s.managedInputCheck(ctx, reviewInfo, manifest, nil, true)
+	if err != nil {
+		return false, nil
+	}
+	err = s.writeAgentChecked(ctx, reviewInfo, []byte{'1'}, true, func() error {
+		pos, ok := s.dialogPositionContext(ctx, reviewInfo.ID, engine, items)
+		if !ok || !pos.Review {
+			return errStaleQuestion
+		}
+		if err := reviewCheck(); err != nil {
+			return errStaleQuestion
+		}
+		return nil
+	})
+	if err != nil {
+		if isNotSent(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// waitDialogAdvance waits briefly for the CLI to paint the next question (or
+// Review page) onto the PTY screen before WakeAgents notifies ChatUI.
+func (s *Server) waitDialogAdvance(ctx context.Context, termID, engine string, items []model.AskItem, k int) {
+	deadline := time.Now().Add(replyAdvanceWait)
+	for {
+		pos, ok := s.dialogPositionContext(ctx, termID, engine, items)
+		if ok && (pos.Index != k || pos.Review) {
+			return
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			return
+		}
+		wait := replyPollInterval
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if s.replySleep(ctx, wait) != nil {
+			return
+		}
 	}
 }
 

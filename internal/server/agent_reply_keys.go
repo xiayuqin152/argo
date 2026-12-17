@@ -17,7 +17,32 @@ import (
 const (
 	keyDown      = "\x1b[B"
 	keyBackspace = "\x7f"
+
+	reviewConfirmText   = "全部问题已选完，确认提交答案？"
+	reviewConfirmOption = "提交答案"
 )
+
+// Timing for multi-step PTY replies and multi-question screen transitions.
+// Vars so unit tests can exercise timeout and step paths without slow sleeps.
+var (
+	replyPollInterval  = 25 * time.Millisecond
+	replyReviewWait    = 1200 * time.Millisecond
+	replyAdvanceWait   = 450 * time.Millisecond
+	replyPreviewPoll   = 15 * time.Millisecond
+	replyPreviewPause  = 40 * time.Millisecond
+	replyTypeOpenMin   = 50 * time.Millisecond
+	replyTypeOpenMax   = 250 * time.Millisecond
+	replyPasteEnterMin = 25 * time.Millisecond
+	replyPasteEnterMax = 150 * time.Millisecond
+)
+
+type replyKeyStep struct {
+	data       []byte
+	minWait    time.Duration
+	maxWait    time.Duration
+	poll       time.Duration
+	waitOutput bool
+}
 
 // terminalOnly is a question only the terminal may answer: /reply returns it
 // with its status before any claim or key, and the attention snapshot and the
@@ -93,6 +118,32 @@ func positionRefusal(pos providers.DialogPosition, ok bool, k int) error {
 		return errMovedOn(pos.Index)
 	}
 	return nil
+}
+
+// reviewPositionRefusal is why the Review confirmation step may not be sent at pos.
+func reviewPositionRefusal(pos providers.DialogPosition, ok bool) error {
+	switch {
+	case !ok:
+		return errScreenUnknown
+	case !pos.Review:
+		return errMovedOn(pos.Index)
+	}
+	return nil
+}
+
+// reviewAsk projects Claude's 「Review your answers」 page as an actionable ask
+// so ChatUI can confirm submission directly when the terminal is already on it.
+func reviewAsk(ask *model.Ask) *model.Ask {
+	return &model.Ask{
+		ID:        ask.ID,
+		Kind:      ask.Kind,
+		Text:      reviewConfirmText,
+		Options:   []string{reviewConfirmOption},
+		Questions: len(ask.Items),
+		Items:     ask.Items,
+		Async:     ask.Async,
+		At:        ask.At,
+	}
 }
 
 // A request that asks several questions is answered one question at a time
@@ -198,16 +249,15 @@ func remoteRefusal(m model.Manifest, snap model.Snapshot, reset time.Time, ask *
 // notes) the keys are typed into it; the terminal shows the result.
 //
 // Questions without options and other CLIs keep the pasted text and Enter.
-func answerKeys(engine string, ask *model.Ask, text string) ([]byte, error) {
+// answerKeySteps splits the PTY input for a waiting dialog into discrete writes
+// when the CLI's TUI requires separate stdin chunks (Claude Code Ink useInput
+// parses one chunk at a time: preview option pick needs number then Enter;
+// custom "Type something" text needs the option digit to mount <TextInput />,
+// then bracketed paste, then Enter).
+func answerKeySteps(engine string, ask *model.Ask, text string) ([]replyKeyStep, error) {
 	typed := append(bracketedPaste(text), '\r')
 	if ask == nil || len(ask.Options) == 0 || engine != "claude" && engine != "codex" {
-		return typed, nil
-		//   - An async question (Codex request_user_input_async) has no dialog: the
-		//     TUI answers it from a ⇧← panel while the turn runs, and keys sent now
-		//     would be typed into the composer (FT104-03). remoteRefusal refuses it;
-		//     a new message is the remote answer.
-		//   - remoteRefusal has already left permission dialogs and multiSelect
-		//     questions to the terminal.
+		return []replyKeyStep{{data: typed}}, nil
 	}
 	if i := slices.Index(ask.Options, text); i >= 0 {
 		// Clients submit the label, not its row. Duplicate labels can carry
@@ -218,23 +268,42 @@ func answerKeys(engine string, ask *model.Ask, text string) ([]byte, error) {
 		if i >= 9 {
 			return nil, invalid("第 10 个及以后的选项请在终端里选择")
 		}
-		keys := []byte{byte('1' + i)}
 		if engine == "claude" && ask.Preview {
-			keys = append(keys, '\r')
+			return []replyKeyStep{
+				{data: []byte{byte('1' + i)}, maxWait: replyPreviewPause, poll: replyPreviewPoll, waitOutput: true},
+				{data: []byte{'\r'}},
+			}, nil
 		}
-		return keys, nil
+		return []replyKeyStep{{data: []byte{byte('1' + i)}}}, nil
 	}
 	if engine == "claude" {
 		if ask.Preview || len(ask.Options) >= 9 {
 			return nil, invalid("这个问题的自定义回答请在终端里填写")
 		}
-		return append([]byte{byte('1' + len(ask.Options))}, typed...), nil
+		return []replyKeyStep{
+			{data: []byte{byte('1' + len(ask.Options))}, minWait: replyTypeOpenMin, maxWait: replyTypeOpenMax, poll: replyPollInterval, waitOutput: true},
+			{data: bracketedPaste(text), minWait: replyPasteEnterMin, maxWait: replyPasteEnterMax, poll: replyPollInterval, waitOutput: true},
+			{data: []byte{'\r'}},
+		}, nil
 	}
 	keys := []byte(keyBackspace)
 	for range len(ask.Options) + 1 {
 		keys = append(keys, keyDown...)
 	}
-	return append(keys, typed...), nil
+	return []replyKeyStep{{data: append(keys, typed...)}}, nil
+}
+
+// answerKeys returns the concatenated PTY bytes of answerKeySteps.
+func answerKeys(engine string, ask *model.Ask, text string) ([]byte, error) {
+	steps, err := answerKeySteps(engine, ask, text)
+	if err != nil {
+		return nil, err
+	}
+	var out []byte
+	for _, step := range steps {
+		out = append(out, step.data...)
+	}
+	return out, nil
 }
 
 type dialogCache struct {
@@ -261,4 +330,19 @@ func (h *agentHub) dialogPosition(e *agentRun, terminal, ask string, items []mod
 		*c = dialogCache{terminal: terminal, ask: ask, outputAt: info.OutputAt, inputAt: info.InputAt, pos: pos, ok: ok}
 	}
 	return c.pos, c.ok
+}
+
+func (h *agentHub) clearDialogPosition(run string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	e := h.runs[run]
+	h.mu.Unlock()
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.position = dialogCache{}
+	e.mu.Unlock()
 }

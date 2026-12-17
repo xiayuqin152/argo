@@ -59,6 +59,56 @@ func TestAnswerKeysChooseTheClickedOptionPerCLI(t *testing.T) {
 	}
 }
 
+func TestAnswerKeyStepsSplitClaudeInteractiveSequences(t *testing.T) {
+	opts := []string{"Alpha", "Beta", "Gamma"}
+	stepData := func(steps []replyKeyStep) []string {
+		out := make([]string, len(steps))
+		for i, s := range steps {
+			out[i] = string(s.data)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name, engine string
+		ask          *model.Ask
+		text         string
+		want         []string
+	}{
+		{"claude normal option is one step", "claude", &model.Ask{Options: opts}, "Beta", []string{"2"}},
+		{"claude preview option splits number and Enter", "claude", &model.Ask{Options: opts, Preview: true}, "Beta", []string{"2", "\r"}},
+		{"claude custom text splits open, paste, Enter", "claude", &model.Ask{Options: opts}, "my own", []string{"4", "\x1b[200~my own\x1b[201~", "\r"}},
+		{"codex option is one step", "codex", &model.Ask{Options: opts}, "Gamma", []string{"3"}},
+		{"codex custom text stays one step", "codex", &model.Ask{Options: opts}, "my own", []string{"\x7f\x1b[B\x1b[B\x1b[B\x1b[B\x1b[200~my own\x1b[201~\r"}},
+		{"no options stays one step", "claude", &model.Ask{Text: "token?"}, "tok", []string{"\x1b[200~tok\x1b[201~\r"}},
+	} {
+		steps, err := answerKeySteps(tc.engine, tc.ask, tc.text)
+		if err != nil {
+			t.Fatalf("%s: unexpected err %v", tc.name, err)
+		}
+		got := stepData(steps)
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s: got %d steps %q, want %d steps %q", tc.name, len(got), got, len(tc.want), tc.want)
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Errorf("%s step %d: got %q, want %q", tc.name, i, got[i], tc.want[i])
+			}
+		}
+	}
+}
+
+func TestReviewPositionRefusal(t *testing.T) {
+	if err := reviewPositionRefusal(providers.DialogPosition{}, false); err != errScreenUnknown {
+		t.Fatalf("unknown screen: got %v, want %v", err, errScreenUnknown)
+	}
+	if err := reviewPositionRefusal(providers.DialogPosition{Index: 1}, true); err != errMovedOn(1) {
+		t.Fatalf("not on review: got %v, want %v", err, errMovedOn(1))
+	}
+	if err := reviewPositionRefusal(providers.DialogPosition{Review: true}, true); err != nil {
+		t.Fatalf("on review: got %v, want nil", err)
+	}
+}
+
 // The refusals every remote entry shares (D69, WF-2/WF-4, BG1-02, BG1-20).
 func TestRemoteRefusal(t *testing.T) {
 	reset := time.Now().Add(-time.Minute)

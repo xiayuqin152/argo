@@ -154,6 +154,30 @@ func TestManualWaitingAcknowledgement(t *testing.T) {
 	if got := observations.waiting(info.ID, ids, nil); !reflect.DeepEqual(got, ids) {
 		t.Fatalf("closed terminal retained its marker: %v", got)
 	}
+
+	// Review page on a multi-question dialog projects its own #n identity and review text.
+	oldScreen := askScreen
+	t.Cleanup(func() { askScreen = oldScreen })
+	askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+		return ptyd.Screen{Lines: []string{"← ☒ A ☒ B ✔ Submit →", "Review your answers", "❯ 1. Submit answers", "2. Cancel"}}, nil
+	}
+	uReview := &terminalUnmanaged{Engine: "claude", State: "waiting", StateAt: at, Session: &unmanagedSession{ID: "session-1", Source: "first-home"}}
+	reviewSnap := model.Snapshot{Agents: []model.Agent{{ID: "lead", Status: model.Active, Ask: &model.Ask{
+		Kind: "question", ID: "q-multi", At: at,
+		Items: []model.AskItem{
+			{Text: "A?", Options: []string{"yes", "no"}},
+			{Text: "B?", Options: []string{"yes", "no"}},
+		},
+	}}}}
+	reviewIDs := s.manualWaitingIDs(context.Background(), info, uReview, "pid-1:start-1", &reviewSnap)
+	if len(reviewIDs) != 1 || uReview.Ask == nil ||
+		!reflect.DeepEqual(uReview.Ask.Options, []string{reviewConfirmOption}) ||
+		uReview.Ask.Text != reviewConfirmText {
+		t.Fatalf("manual review ask = %+v, ids = %v", uReview.Ask, reviewIDs)
+	}
+	if _, k := splitItemID(reviewIDs[0]); k != 2 {
+		t.Fatalf("manual review questionID %q: index = %d, want 2", reviewIDs[0], k)
+	}
 }
 
 func TestAgentSeenAcknowledgesExactQuestions(t *testing.T) {

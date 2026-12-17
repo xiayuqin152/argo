@@ -81,8 +81,8 @@ func claudeQuestionOnScreen(rows []string, items []model.AskItem) (DialogPositio
 	if len(items) == 1 {
 		return DialogPosition{}, claudeSingleQuestion(rows, items[0])
 	}
-	for i, row := range rows {
-		bar := strings.TrimSpace(row)
+	for i := len(rows) - 1; i >= 0; i-- {
+		bar := strings.TrimSpace(rows[i])
 		if !strings.HasPrefix(bar, "←") || !strings.HasSuffix(bar, "→") || !strings.Contains(bar, "Submit") {
 			continue
 		}

@@ -75,6 +75,23 @@ func TestQuestionOnScreen(t *testing.T) {
 			t.Errorf("%s: %+v %v, want %+v %v", c.name, got, ok, c.want, c.ok)
 		}
 	}
+	// Earlier scrollback tab bar above the active dialog must not shadow the
+	// bottom-most active tab bar.
+	t.Run("claude bottom-most tab bar wins over scrollback", func(t *testing.T) {
+		lines := append([]string{}, screen("claude-q1.txt")...)
+		lines = append(lines, screen("claude-q2.txt")[11:]...) // skip duplicate "❯" prompt row
+		got, ok := QuestionOnScreen("claude", lines, three)
+		if !ok || got.Index != 1 || got.Review || strings.Join(boolStrings(got.Answered), ",") != "x,-,-" {
+			t.Fatalf("got %+v %v, want index=1 answered=x,-,-", got, ok)
+		}
+
+		reviewLines := append([]string{}, screen("claude-q3.txt")...)
+		reviewLines = append(reviewLines, screen("claude-review.txt")[12:]...)
+		got, ok = QuestionOnScreen("claude", reviewLines, three)
+		if !ok || !got.Review || strings.Join(boolStrings(got.Answered), ",") != "x,x,x" {
+			t.Fatalf("review over scrollback: got %+v %v, want review=true answered=x,x,x", got, ok)
+		}
+	})
 }
 
 func TestSingleQuestionAfterTerminalInput(t *testing.T) {
