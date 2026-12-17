@@ -218,21 +218,22 @@ final class AppUpdateCenter {
         guard retry.ready(at: now) else { return }
         let due = lastCheck.map { now.timeIntervalSince($0) >= checkInterval } ?? true
         if !due {
-            let unseen = HostSessionCenter.shared.remoteSessions.contains {
-                $0.host.offersAppUpdates && $0.isOnline && $0.resourceRequest != nil && !checkedHosts.contains($0.hostID)
-            }
+            let unseen = onlineSessions().contains { !checkedHosts.contains($0.host.hostID) }
             guard unseen else { return }
         }
         check(manual: false)
     }
 
-    /// The connected hosts the user allowed to offer updates (D50 Q2).
+    /// The connected hosts the user allowed to offer updates (D50 Q2) that
+    /// advertise `ShellCapability.appUpdate` (S-7).
     private func onlineSessions(requestedHost: UUID? = nil) -> [(host: HostSession, endpoint: AppUpdateEndpoint)] {
         HostSessionCenter.shared.remoteSessions.compactMap { session in
             // Clicking a host's update button authorizes that one check.
             // Background checks still use only the saved update providers.
             guard session.host.offersAppUpdates || session.hostID == requestedHost,
-                  session.isOnline, let request = session.resourceRequest else { return nil }
+                  session.isOnline,
+                  session.capabilities.contains(ShellCapability.appUpdate),
+                  let request = session.resourceRequest else { return nil }
             guard let endpoint = try? AppUpdateEndpoint(port: request.port, token: request.token) else { return nil }
             return (session, endpoint)
         }
@@ -258,12 +259,11 @@ final class AppUpdateCenter {
             return
         }
         guard checkTask == nil, installTask == nil else { return }
-        let sessions = onlineSessions(requestedHost: requestedHost)
         // S-7: an old loomd answers 404 for /api/app/*, which must not be
-        // reported as 「还没有发布更新包」. Ask a real capability first.
-        // GitHub Releases is always queried concurrently, so checks work even
-        // when 0 remote hosts are connected.
-        let capable = sessions.filter { $0.host.capabilities.contains(ShellCapability.appUpdate) }
+        // reported as 「还没有发布更新包」. `onlineSessions` checks the real
+        // capability first. GitHub Releases is always queried concurrently, so
+        // checks work even when 0 remote hosts are connected.
+        let capable = onlineSessions(requestedHost: requestedHost)
         guard flow.apply(.checkStarted) else { return }
         onChange?()
         let intent = AppUpdateCheckIntent(manual: manual, reconfirm: reconfirm)

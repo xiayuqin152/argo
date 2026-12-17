@@ -14,34 +14,37 @@ public struct DoctorGatewayResult: Sendable {
 
 public enum DoctorGateway {
     /// Independent, read-only connections from this Mac to the real gateway
-    /// address. No control stream, pairing or local port is started.
-    public static func inspect(host: LoomHost, token: String) async -> DoctorGatewayResult {
+    /// address (or an ephemeral Tailcat forwarder for `.tailcat` hosts). No
+    /// control stream, pairing or local port is started.
+    public static func inspect(host: LoomHost, token: String, tailcatAddress: String? = nil) async -> DoctorGatewayResult {
         let queue = DispatchQueue(label: "loom.doctor.gateway")
         var checks: [DoctorCheck] = []
-        let endpoint: GatewayEndpoint
         do {
-            endpoint = try GatewayEndpoint(host)
+            let base = try GatewayEndpoint(host)
             let credential = GatewayCredential(device: host.deviceID, token: token)
-            let started = Date()
-            let opened = try await open(endpoint, header: GatewayHeader(op: .token, credential: credential), queue: queue)
-            opened.connection.cancel()
-            checks = [
-                DoctorCheck(id: "mac.gateway", label: "Mac → 网关", status: .ok,
-                            detail: "\(host.gatewayLabel) · TLS 1.3 · \(Int(Date().timeIntervalSince(started) * 1000)) ms"),
-                DoctorCheck(id: "mac.fingerprint", label: "证书指纹校验", status: .ok,
-                            detail: "已匹配配对时的 SHA-256 (base64url) \(host.fingerprint)"),
-            ]
-            guard let apiToken = opened.reply.token, apiToken.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil else {
-                throw LoomError.message("网关返回的 HTTP 访问口令格式不对")
+            let report = try await TailcatForward.withEndpoint(host: host, tailcatAddress: tailcatAddress, queue: queue) { dialHost, dialPort in
+                let endpoint = GatewayEndpoint(host: dialHost, port: dialPort, fingerprint: base.fingerprint)
+                let started = Date()
+                let opened = try await open(endpoint, header: GatewayHeader(op: .token, credential: credential), queue: queue)
+                opened.connection.cancel()
+                checks = [
+                    DoctorCheck(id: "mac.gateway", label: "Mac → 网关", status: .ok,
+                                detail: "\(host.gatewayLabel) · TLS 1.3 · \(Int(Date().timeIntervalSince(started) * 1000)) ms"),
+                    DoctorCheck(id: "mac.fingerprint", label: "证书指纹校验", status: .ok,
+                                detail: "已匹配配对时的 SHA-256 (base64url) \(host.fingerprint)"),
+                ]
+                guard let apiToken = opened.reply.token, apiToken.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil else {
+                    throw LoomError.message("网关返回的 HTTP 访问口令格式不对")
+                }
+                try Task.checkCancellation()
+                // What a page that opens a dozen connections at once gets: the
+                // gateway drops the surplus of 16 unauthenticated ones silently.
+                checks.append(await burst(endpoint, credential: credential, queue: queue))
+                try Task.checkCancellation()
+                let response = try await get(endpoint, credential: credential, apiToken: apiToken, path: "/api/doctor",
+                                             maxBytes: DoctorHTTP.maxBytes, seconds: 25, what: "远程体检", queue: queue)
+                return try DoctorHTTP.decode(response)
             }
-            try Task.checkCancellation()
-            // What a page that opens a dozen connections at once gets: the
-            // gateway drops the surplus of 16 unauthenticated ones silently.
-            checks.append(await burst(endpoint, credential: credential, queue: queue))
-            try Task.checkCancellation()
-            let response = try await get(endpoint, credential: credential, apiToken: apiToken, path: "/api/doctor",
-                                         maxBytes: DoctorHTTP.maxBytes, seconds: 25, what: "远程体检", queue: queue)
-            let report = try DoctorHTTP.decode(response)
             return DoctorGatewayResult(checks: checks, report: report)
         } catch {
             if checks.isEmpty {
@@ -55,17 +58,20 @@ public enum DoctorGateway {
     /// One authenticated GET over the gateway's `http` stream, independent of
     /// the window's tunnel (导出诊断包 must work when the tunnel is what broke).
     /// Returns the raw HTTP response.
-    public static func fetch(host: LoomHost, token: String, path: String, maxBytes: Int, seconds: Int, what: String) async throws -> Data {
+    public static func fetch(host: LoomHost, token: String, path: String, maxBytes: Int, seconds: Int, what: String, tailcatAddress: String? = nil) async throws -> Data {
         let queue = DispatchQueue(label: "loom.doctor.fetch")
-        let endpoint = try GatewayEndpoint(host)
+        let base = try GatewayEndpoint(host)
         let credential = GatewayCredential(device: host.deviceID, token: token)
-        let opened = try await open(endpoint, header: GatewayHeader(op: .token, credential: credential), queue: queue)
-        opened.connection.cancel()
-        guard let apiToken = opened.reply.token, apiToken.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil else {
-            throw LoomError.message("网关返回的 HTTP 访问口令格式不对")
+        return try await TailcatForward.withEndpoint(host: host, tailcatAddress: tailcatAddress, queue: queue) { dialHost, dialPort in
+            let endpoint = GatewayEndpoint(host: dialHost, port: dialPort, fingerprint: base.fingerprint)
+            let opened = try await open(endpoint, header: GatewayHeader(op: .token, credential: credential), queue: queue)
+            opened.connection.cancel()
+            guard let apiToken = opened.reply.token, apiToken.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil else {
+                throw LoomError.message("网关返回的 HTTP 访问口令格式不对")
+            }
+            try Task.checkCancellation()
+            return try await get(endpoint, credential: credential, apiToken: apiToken, path: path, maxBytes: maxBytes, seconds: seconds, what: what, queue: queue)
         }
-        try Task.checkCancellation()
-        return try await get(endpoint, credential: credential, apiToken: apiToken, path: path, maxBytes: maxBytes, seconds: seconds, what: what, queue: queue)
     }
 
     private static func get(_ endpoint: GatewayEndpoint, credential: GatewayCredential, apiToken: String, path: String,

@@ -251,6 +251,28 @@ final class BrowserUserDownloadWiringTests: XCTestCase {
         XCTAssertTrue(fail.contains("if let entry, let failure = entry.failure {"), "the mark failure is what the row says")
         XCTAssertTrue(try LoomSource.slice(dl, from: "func close() {", to: "private func startTimer()").contains("if entry.agent == nil, let partial = entry.file { try? FileManager.default.removeItem(at: partial) }"))
     }
+
+    func testAgentUploadTempDirCleanedOnDeallocAndClose() throws {
+        let dl = try LoomSource.read("BrowserDownloads.swift")
+        XCTAssertTrue(dl.contains("private var uploads: [String: (workspace: String, dir: URL?, task: Task<Void, Never>)] = [:]"))
+        let finishAgent = try LoomSource.slice(dl, from: "private func finishAgent(", to: "private static func removeDir(")
+        let deferCleanup = try XCTUnwrap(finishAgent.range(of: "defer { Self.removeDir(dir) }"))
+        let guardSelf = try XCTUnwrap(finishAgent.range(of: "guard let self else { return }"))
+        XCTAssertLessThan(deferCleanup.lowerBound, guardSelf.lowerBound,
+                          "finishAgent must register defer { Self.removeDir(dir) } before guard let self else { return }")
+        XCTAssertFalse(finishAgent.contains("self.removeDir("), "temp dir cleanup must not depend on self staying alive")
+        XCTAssertTrue(finishAgent.contains("uploads[entry.id] = (workspace, dir, task)"))
+
+        let removeDir = try LoomSource.slice(dl, from: "private static func removeDir(", to: "func download(_ download: WKDownload, didFailWithError")
+        XCTAssertTrue(removeDir.contains("NSCocoaErrorDomain") && removeDir.contains("NSFileNoSuchFileError"))
+        XCTAssertTrue(removeDir.contains("NSPOSIXErrorDomain") && removeDir.contains("POSIXError.ENOENT.rawValue"))
+
+        let close = try LoomSource.slice(dl, from: "func close() {", to: "private func startTimer()")
+        let cancelUpload = try XCTUnwrap(close.range(of: "upload.task.cancel()"))
+        let removeUploadDir = try XCTUnwrap(close.range(of: "Self.removeDir(upload.dir)"))
+        XCTAssertLessThan(cancelUpload.lowerBound, removeUploadDir.lowerBound,
+                          "close() must remove in-flight upload temp directories after cancelling their tasks")
+    }
 }
 
 /// FT46-02 call sites: only the user's own close is recorded, after the server committed it.

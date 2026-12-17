@@ -47,7 +47,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     private let onEvent: ((BrowserDownloadNotice) -> Void)?
     private let onAgentFile: ((BrowserDownloadNotice, URL) async throws -> Void)?
     /// Finished Agent downloads being streamed to the dev machine.
-    private var uploads: [String: (workspace: String, task: Task<Void, Never>)] = [:]
+    private var uploads: [String: (workspace: String, dir: URL?, task: Task<Void, Never>)] = [:]
     /// B-07: no save panel unless the user asked for one; B-08: where each
     /// finished user download is, for the row's actions.
     private let settings = BrowserDownloadSettings()
@@ -236,15 +236,17 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     /// it as completed; a failure is reported here. The temp directory goes
     /// either way.
     private func finishAgent(_ entry: Entry, workspace: String, file: URL, received: Int64, total: Int64) {
+        let dir = entry.dir
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? received
         if let reason = BrowserAgentDownload.overLimit(expected: 0, received: size) {
-            removeDir(entry.dir)
+            Self.removeDir(dir)
             emit(entry, state: "failed", received: size, total: total, error: reason)
             return
         }
         let notice = BrowserDownloadNotice(id: entry.id, tab: entry.tab, name: entry.name, state: "inProgress",
                                            received: size, total: size, agent: true)
         let task = Task { @MainActor [weak self] in
+            defer { Self.removeDir(dir) }
             var failure: String?
             do {
                 guard let upload = self?.onAgentFile else { throw LoomError.message("本地浏览器连接已结束") }
@@ -255,16 +257,20 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
                 failure = Task.isCancelled ? BrowserAgentDownload.revoked : "传到远程失败：\(error.localizedDescription)"
             }
             guard let self else { return }
-            self.removeDir(entry.dir)
             self.uploads[entry.id] = nil
             if let failure { self.emit(entry, state: "failed", received: size, total: size, error: failure) }
         }
-        uploads[entry.id] = (workspace, task)
+        uploads[entry.id] = (workspace, dir, task)
     }
 
-    private func removeDir(_ dir: URL?) {
+    private static func removeDir(_ dir: URL?) {
         guard let dir else { return }
         do { try FileManager.default.removeItem(at: dir) } catch {
+            let nsError = error as NSError
+            if (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError)
+                || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(POSIXError.ENOENT.rawValue)) {
+                return
+            }
             NSLog("Argo: Agent 下载临时目录清理失败 %@: %@", dir.path, error.localizedDescription)
         }
     }
@@ -274,7 +280,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         let entry = active.removeValue(forKey: key)
         stopTimerIfIdle()
         if let entry, entry.agent != nil {
-            removeDir(entry.dir)
+            Self.removeDir(entry.dir)
             let cancelled = (error as NSError).code == NSURLErrorCancelled
             emit(entry, state: "failed", received: max(0, entry.download.progress.completedUnitCount),
                  total: max(entry.expected, entry.download.progress.totalUnitCount),
@@ -315,11 +321,14 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         cancelPrompts()
         for entry in active.values {
             entry.download.cancel { _ in }
-            removeDir(entry.dir)
+            Self.removeDir(entry.dir)
             if entry.agent == nil, let partial = entry.file { try? FileManager.default.removeItem(at: partial) }
         }
         active.removeAll()
-        for upload in uploads.values { upload.task.cancel() }
+        for upload in uploads.values {
+            upload.task.cancel()
+            Self.removeDir(upload.dir)
+        }
         uploads.removeAll()
     }
 
