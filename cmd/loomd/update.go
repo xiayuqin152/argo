@@ -137,7 +137,7 @@ func updateArgo(ctx context.Context, binary, link string, check bool) (updateRes
 		return result, err
 	}
 	if binary != "" {
-		target, err = probeUpdate(binary)
+		target, err = probeUpdate(ctx, binary)
 		if err != nil {
 			return result, err
 		}
@@ -146,7 +146,7 @@ func updateArgo(ctx context.Context, binary, link string, check bool) (updateRes
 	if _, err := install.DirName(result.Target.Version, result.SHA256); err != nil {
 		return result, err
 	}
-	result.Current, err = instance.compare(result.Target)
+	result.Current, err = instance.compare(ctx, result.Target)
 	if err != nil {
 		return result, err
 	}
@@ -183,7 +183,7 @@ func updateArgo(ctx context.Context, binary, link string, check bool) (updateRes
 		if err != nil {
 			return result, err
 		}
-		target, err = probeUpdate(binary)
+		target, err = probeUpdate(ctx, binary)
 		if err != nil {
 			return result, err
 		}
@@ -218,8 +218,11 @@ func validateUpdateFile(option, path string) error {
 	return nil
 }
 
-func probeUpdate(path string) (preflight.Target, error) {
-	t, err := preflight.Probe(path)
+func probeUpdate(ctx context.Context, path string) (preflight.Target, error) {
+	t, err := preflight.ProbeContext(ctx, path)
+	if err := ctx.Err(); err != nil {
+		return t, err
+	}
 	if err != nil {
 		return t, fmt.Errorf("%s 不是可运行的 Argo：%w", path, err)
 	}
@@ -282,7 +285,7 @@ func (i updateInstance) installedLink() (string, error) {
 
 // The invoking CLI, the installed link and a still-running serve can all
 // name different versions. None may authorize a downgrade over the others.
-func (i updateInstance) compare(next updateVersion) (updateVersion, error) {
+func (i updateInstance) compare(ctx context.Context, next updateVersion) (updateVersion, error) {
 	current := versionOf(localTarget())
 	if err := current.allow(next); err != nil {
 		return current, err
@@ -292,7 +295,7 @@ func (i updateInstance) compare(next updateVersion) (updateVersion, error) {
 		return current, err
 	}
 	if link != "" {
-		installed, err := installedVersion(link)
+		installed, err := installedVersion(ctx, link)
 		if err != nil {
 			return current, err
 		}
@@ -317,18 +320,21 @@ func (i updateInstance) compare(next updateVersion) (updateVersion, error) {
 	if sameFile(link, image) {
 		return current, nil
 	}
-	running, err := installedVersion(image)
+	running, err := installedVersion(ctx, image)
 	if err != nil {
 		return current, err
 	}
 	return running, running.allow(next)
 }
 
-func installedVersion(path string) (updateVersion, error) {
+func installedVersion(ctx context.Context, path string) (updateVersion, error) {
 	if sameFile(path, "/proc/self/exe") {
 		return versionOf(localTarget()), nil
 	}
-	t, err := preflight.Probe(path)
+	t, err := preflight.ProbeContext(ctx, path)
+	if err := ctx.Err(); err != nil {
+		return updateVersion{}, err
+	}
 	if err != nil {
 		return updateVersion{}, fmt.Errorf("无法核验现有 Argo %s：%w", path, err)
 	}
@@ -358,14 +364,14 @@ func (r updateRequest) install(ctx context.Context, acknowledge func(string) err
 		if err := i.rejectRolledBack(r.SHA256); err != nil {
 			return err
 		}
-		t, err := probeUpdate(exe)
+		t, err := probeUpdate(ctx, exe)
 		if err != nil {
 			return err
 		}
 		if versionOf(t) != r.Target {
 			return errors.New("安装文件与预检的 Argo 版本、build 或 commit 不符")
 		}
-		current, err := i.compare(r.Target)
+		current, err := i.compare(ctx, r.Target)
 		if err != nil {
 			return err
 		}

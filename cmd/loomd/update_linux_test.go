@@ -25,6 +25,7 @@ import (
 	"loom/internal/install"
 	"loom/internal/logrotate"
 	"loom/internal/preflight"
+	"loom/internal/procid"
 	"loom/internal/server"
 	"loom/internal/statefile"
 	"loom/internal/statefile/statefiletest"
@@ -125,6 +126,56 @@ func TestUpdateOffline(t *testing.T) {
 	snaps, err := statefile.Snapshots(d)
 	if err != nil || len(snaps) != 1 || snaps[0].Reason != statefile.ReasonPreUpgrade {
 		t.Fatalf("snapshots: %v, %v", snaps, err)
+	}
+}
+
+func TestUpdateCancelProbeAndRetry(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	setupTestHome(t)
+	first := updateJSON(t, "--binary", updateFile(t, updateBuild("1.0.1", 1, "one")))
+	next := updateBuild("1.0.2", 2, "two")
+	path := filepath.Join(t.TempDir(), "candidate")
+	t.Setenv("CANDIDATE", path)
+	// Block only the first probe of the copy under the install lock.
+	script := `#!/bin/sh
+if [ "$0" != "$CANDIDATE" ] && [ ! -s "$CANDIDATE.pid" ]; then
+    sleep 8 &
+    echo $$ $! > "$CANDIDATE.pid"
+    wait
+fi
+`
+	if err := os.WriteFile(path, append([]byte(script), updateScript(t, next)...), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := updateArgo(ctx, path, "", false)
+		done <- err
+	}()
+	var pid, child int
+	waitFor(t, path+".pid", func(s string) bool {
+		_, err := fmt.Sscan(s, &pid, &child)
+		return err == nil && pid > 0 && child > 0
+	}, "version probe")
+	childStart := procid.Start(child)
+	if childStart == "" {
+		t.Fatal("probe child exited before cancellation")
+	}
+	start := time.Now()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) || time.Since(start) > 3*time.Second || !sameFile(first.Link, first.Path) {
+		t.Fatalf("canceled probe after %s: %v, original link expected", time.Since(start), err)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("probe was not reaped: %v", err)
+	}
+	waitGoneForTest(t, child, childStart)
+	if r := updateJSON(t, "--binary", path); r.Status != "installed" || r.Target != versionOf(next) {
+		t.Fatalf("retry: %+v", r)
 	}
 }
 

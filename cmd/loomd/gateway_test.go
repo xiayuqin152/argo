@@ -91,15 +91,30 @@ func TestPairReportsLockErrorDuringStartup(t *testing.T) {
 }
 
 func TestPairWaitsForStartingServe(t *testing.T) {
-	lockPairTestServe(t)
+	first, second := lockPairTestServe(t), lockPairTestServe(t)
+	alias := filepath.Join(t.TempDir(), "current")
+	if err := os.Symlink(filepath.Dir(filepath.Dir(first.Name())), alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Dir(filepath.Dir(second.Name())), alias+".next"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", alias)
 	var calls int
 	err := pairWithControl([]string{"--no-qr", "--host", "fixture.example"}, func(_ context.Context, method string, params, out any) error {
 		if method != "gateway.pair" || params.(map[string]string)["host"] != "fixture.example" {
 			t.Fatalf("pair request: %q %+v", method, params)
 		}
 		calls++
+		socket, err := control.SocketPath()
+		if err != nil || !sameFile(filepath.Dir(socket), filepath.Dir(first.Name())) {
+			t.Fatalf("pair changed state on call %d: %s, %v", calls, socket, err)
+		}
 		switch calls {
 		case 1:
+			if err := os.Rename(alias+".next", alias); err != nil {
+				t.Fatal(err)
+			}
 			return pairTestDialError("control socket missing", syscall.ENOENT)
 		case 2:
 			return pairTestDialError("control socket refused", syscall.ECONNREFUSED)

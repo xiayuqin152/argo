@@ -222,22 +222,26 @@ func LoadNetworkSettings() (NetworkSettings, error) {
 	if err != nil {
 		return NetworkSettings{}, err
 	}
-	return networkSettings(m)
+	s, err := decodeNetworkSettings(m)
+	if err != nil {
+		return NetworkSettings{}, err
+	}
+	s, err = NormalizeNetworkSettings(s)
+	if err != nil {
+		return NetworkSettings{}, fmt.Errorf("%s 里的 network %w", configPathName(), err)
+	}
+	return s, nil
 }
 
-func networkSettings(m map[string]json.RawMessage) (NetworkSettings, error) {
+// Edits validate the merged settings, so they can replace a bad saved proxy.
+func decodeNetworkSettings(m map[string]json.RawMessage) (NetworkSettings, error) {
+	s := defaultNetworkSettings()
 	if raw, ok := m["network"]; ok {
-		var s NetworkSettings
 		if err := json.Unmarshal(raw, &s); err != nil {
 			return NetworkSettings{}, fmt.Errorf("%s 里的 network 无效：%v", configPathName(), err)
 		}
-		s, err := NormalizeNetworkSettings(s)
-		if err != nil {
-			return NetworkSettings{}, fmt.Errorf("%s 里的 network %w", configPathName(), err)
-		}
-		return s, nil
 	}
-	return defaultNetworkSettings(), nil
+	return s, nil
 }
 
 func (s NetworkSettings) store(m map[string]json.RawMessage) error {
@@ -271,7 +275,7 @@ func UpdateNetworkSettings(ctx context.Context, edit func(NetworkSettings) (Netw
 	}
 	var saved NetworkSettings
 	err := configfile.Update(func(m map[string]json.RawMessage) error {
-		cur, err := networkSettings(m)
+		cur, err := decodeNetworkSettings(m)
 		if err != nil {
 			return err
 		}
@@ -507,7 +511,12 @@ func ProxyFunc() (func(*http.Request) (*url.URL, error), string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	u, _, via, err := s.Effective("example.invalid", 443)
+	// Only a wildcard bypasses every download. Match other exceptions
+	// against each request's actual destination, including redirects.
+	if slices.Contains(s.NoProxyList(), "*") {
+		return nil, "直连（NO_PROXY 或本地地址）", nil
+	}
+	u, _, via, err := s.Configured()
 	if err != nil {
 		return nil, "", err
 	}

@@ -12,6 +12,8 @@ import (
 
 	"loom/internal/hostenv"
 	"loom/internal/paths"
+	"loom/internal/statefile/statefiletest"
+	"loom/internal/supervise"
 )
 
 // The fixture supplies a live kernel identity and a PID lock without a listener.
@@ -40,6 +42,9 @@ func TestRunningServeTargetAfterLocalExit(t *testing.T) {
 	if got, path, err := runningServeTarget(); err != nil || got != port || path != token {
 		t.Fatalf("replacement target: port=%d path=%q err=%v", got, path, err)
 	}
+	if err := stopCLI([]string{"--if-local", strconv.Itoa(old.Port), strconv.Itoa(old.PID), old.Start}); err == nil || processGone(current.PID, current.Start) {
+		t.Fatalf("guarded stop affected the replacement: %v", err)
+	}
 
 	// A local record that contradicts a live process's mode is not stale.
 	if err := writeLocalStatus(current); err != nil {
@@ -47,6 +52,37 @@ func TestRunningServeTargetAfterLocalExit(t *testing.T) {
 	}
 	if got, path, err := runningServeTarget(); !errors.Is(err, errLocalIdentity) || got != 0 || path != "" {
 		t.Fatalf("conflicting live record: port=%d path=%q err=%v", got, path, err)
+	}
+	if err := stopCommand(); !errors.Is(err, errLocalIdentity) || processGone(current.PID, current.Start) {
+		t.Fatalf("stop with conflicting live record: %v", err)
+	}
+	if err := writeLocalStatus(old); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("unrelated supervisor", func(t *testing.T) {
+		sup := startFakeLoomd(t, old.Exec, "_supervise", "--port", strconv.Itoa(port))
+		s := fakeLocalStatus(proc, sup, port)
+		dir, err := superviseDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		statefiletest.Write(t, supervise.PIDFile(dir), []byte(strconv.Itoa(s.Supervisor)))
+		statefiletest.Write(t, filepath.Join(dir, "supervisor.start"), []byte(s.SupervisorStart))
+		statefiletest.Write(t, filepath.Join(dir, "supervisor.exec"), []byte(s.SupervisorExec))
+		if err := stopCommand(); !errors.Is(err, errLocalIdentity) || processGone(s.Supervisor, s.SupervisorStart) || processGone(s.PID, s.Start) {
+			t.Fatalf("stop with a different parent: %v", err)
+		}
+	})
+	if err := stopCommand(); err != nil {
+		t.Fatalf("manual stop after default serve took over: %v", err)
+	}
+	waitGoneForTest(t, current.PID, current.Start)
+	if _, err := readLocalStatus(); !os.IsNotExist(err) {
+		t.Fatalf("stale local status after stop: %v", err)
+	}
+	stubLocalPort(t, true)
+	if start, err := resolveLocalRecordForStart(serveOptions{local: true, port: old.Port}, "fixture"); err != nil || !start {
+		t.Fatalf("local restart after stop: start=%v err=%v", start, err)
 	}
 }
 

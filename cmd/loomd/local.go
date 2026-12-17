@@ -473,7 +473,7 @@ func servePIDStatus() statusServeView {
 	}
 	v.Running, v.Mode = true, "default"
 	v.Bound = net.JoinHostPort("127.0.0.1", strconv.Itoa(live.port))
-	version, err := installedVersion(serveImage(live.pid))
+	version, err := installedVersion(context.Background(), serveImage(live.pid))
 	if processGone(live.pid, live.start) {
 		return statusServeView{Reason: "process_gone"}
 	}
@@ -637,6 +637,20 @@ func stopLocal(s localStatus) error {
 	if s.Supervisor > 0 && supErr != nil && !errors.Is(supErr, errLocalProcessGone) {
 		return fmt.Errorf("拒绝停止：看护进程身份无法验证：%w", supErr)
 	}
+	if !serveAlive && !supAlive {
+		// A crashed local serve may leave its record behind. A new local
+		// serve must publish its own status before we can follow it.
+		live, err := lockedServe()
+		if err != nil {
+			return fmt.Errorf("拒绝停止：serve 身份无法验证：%w", err)
+		}
+		if live.pid != 0 && !live.local {
+			if err := stopRunningServe(&live); err != nil {
+				return err
+			}
+			return cleanupStoppedLocal(s)
+		}
+	}
 	return stopVerifiedLocal(s, serveAlive, supAlive)
 }
 
@@ -671,13 +685,7 @@ func stopVerifiedLocal(s localStatus, serveAlive, supAlive bool) error {
 		}
 	}
 
-	// Recheck the original record under the same locks as a cold start.
-	unlock, err := lockIdleServe()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	if err := removeOwnedLocalStatus(s.PID, s.Start); err != nil {
+	if err := cleanupStoppedLocal(s); err != nil {
 		return err
 	}
 	if supAlive {
@@ -688,4 +696,14 @@ func stopVerifiedLocal(s localStatus, serveAlive, supAlive bool) error {
 		fmt.Println("本地 argo serve 未在运行")
 	}
 	return nil
+}
+
+// Recheck the original record under the same locks as a cold start.
+func cleanupStoppedLocal(s localStatus) error {
+	unlock, err := lockIdleServe()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return removeOwnedLocalStatus(s.PID, s.Start)
 }
