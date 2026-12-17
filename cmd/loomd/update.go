@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"loom/internal/binname"
@@ -116,14 +117,7 @@ func updateArgo(ctx context.Context, binary, link string, check bool) (updateRes
 	var release corerelease.Release
 	var target preflight.Target
 	if binary == "" {
-		query, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		release, err = corerelease.Latest(query)
-		if err != nil {
-			return result, err
-		}
-		result.Target = updateVersion{Version: release.Version, Build: release.Build, Commit: release.Commit}
-		result.SHA256, err = release.Digest()
+		release, result.Target, result.SHA256, err = fetchLatestRelease(ctx)
 	} else {
 		if err := validateUpdateFile("--binary", binary); err != nil {
 			return result, err
@@ -168,28 +162,12 @@ func updateArgo(ctx context.Context, binary, link string, check bool) (updateRes
 		return result, nil
 	}
 	if binary == "" {
-		// The version store, unlike /tmp, has to permit execution.
-		if err := os.MkdirAll(instance.Layout.Base, 0755); err != nil {
-			return result, err
-		}
-		dir, err := os.MkdirTemp(instance.Layout.Base, ".update-*")
+		var cleanup func()
+		binary, cleanup, target, err = downloadVerifiedRelease(ctx, instance.Layout, release, result.Target)
 		if err != nil {
 			return result, err
 		}
-		defer os.RemoveAll(dir)
-		download, cancel := context.WithTimeout(ctx, 10*time.Minute)
-		defer cancel()
-		binary, err = release.Download(download, dir, nil)
-		if err != nil {
-			return result, err
-		}
-		target, err = probeUpdate(ctx, binary)
-		if err != nil {
-			return result, err
-		}
-		if !result.Target.matches(versionOf(target)) {
-			return result, fmt.Errorf("下载的 Argo 版本、build 或 commit 与发布清单不符：%+v", versionOf(target))
-		}
+		defer cleanup()
 		result.Target = versionOf(target)
 	}
 	request := updateRequest{Instance: instance, Binary: binary, Target: result.Target, SHA256: result.SHA256}
@@ -206,6 +184,60 @@ func updateArgo(ctx context.Context, binary, link string, check bool) (updateRes
 		result.Status, result.Restarted = "restarted", true
 	}
 	return result, nil
+}
+
+// fetchLatestRelease fetches the latest Linux release manifest under a 1-minute
+// deadline and returns the manifest, target version, and host-arch SHA256.
+func fetchLatestRelease(ctx context.Context) (corerelease.Release, updateVersion, string, error) {
+	query, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	release, err := corerelease.Latest(query)
+	if err != nil {
+		return corerelease.Release{}, updateVersion{}, "", err
+	}
+	target := updateVersion{Version: release.Version, Build: release.Build, Commit: release.Commit}
+	sha, err := release.Digest()
+	if err != nil {
+		return corerelease.Release{}, updateVersion{}, "", err
+	}
+	return release, target, sha, nil
+}
+
+// downloadVerifiedRelease downloads release into layout.Base/.update-* (never
+// /tmp, which may be mounted noexec), verifies its SHA256 and version probe,
+// and ensures the binary matches expected.
+func downloadVerifiedRelease(ctx context.Context, layout install.Layout, release corerelease.Release, expected updateVersion) (binary string, cleanup func(), target preflight.Target, err error) {
+	// The version store, unlike /tmp, has to permit execution.
+	if err = os.MkdirAll(layout.Base, 0755); err != nil {
+		return "", nil, preflight.Target{}, err
+	}
+	dir, err := os.MkdirTemp(layout.Base, ".update-*")
+	if err != nil {
+		return "", nil, preflight.Target{}, err
+	}
+	var once sync.Once
+	remove := func() { once.Do(func() { _ = os.RemoveAll(dir) }) }
+	ok := false
+	defer func() {
+		if !ok {
+			remove()
+		}
+	}()
+	download, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	binary, err = release.Download(download, dir, nil)
+	if err != nil {
+		return "", nil, preflight.Target{}, err
+	}
+	target, err = probeUpdate(ctx, binary)
+	if err != nil {
+		return "", nil, preflight.Target{}, err
+	}
+	if !expected.matches(versionOf(target)) {
+		return "", nil, preflight.Target{}, fmt.Errorf("下载的 Argo 版本、build 或 commit 与发布清单不符：%+v", versionOf(target))
+	}
+	ok = true
+	return binary, remove, target, nil
 }
 
 func validateUpdateFile(option, path string) error {

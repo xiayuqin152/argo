@@ -82,6 +82,11 @@ func cliCallerFrom(ctx context.Context) cliCaller {
 	return caller
 }
 
+// IsCLIAgent reports whether ctx belongs to an Agent-originated argo-cli call.
+func IsCLIAgent(ctx context.Context) bool {
+	return cliCallerFrom(ctx).Agent
+}
+
 // RegisterCLIControl shares the web UI's handlers with the CLI. The socket's
 // peer identity and ControlGate run first; cli.request is never admitted for
 // restricted background tasks. The token stays inside the daemon.
