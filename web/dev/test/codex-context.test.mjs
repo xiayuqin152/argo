@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { overlayPage } from './support/overlay-page.mjs';
+import { HostScopedMap } from '../../js/host-client.js';
 import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import { canSwitchGroup } from '../../js/profile-switch-model.js';
 import { beginNavigation } from '../../js/navigation.js';
@@ -366,7 +367,7 @@ test('actual add menu preserves this launch selection across the form and forwar
     cachedProfiles: () => profiles, refreshProfiles: async () => profiles,
     canSwitchGroup, groupProfiles: items => [{ header: 'CLIs', items }], RECENT_CLIS: () => 'recent',
     contextRoots: () => ['/repo'], taskRepos: () => [], taskBrief: () => null, briefPrompt: () => '',
-    codexRulesOf: new Map(), checkCodexRules: noop, contextMenu: p.ui.contextMenu, closeMenu: p.ui.closeMenu,
+    codexRulesOf: new HostScopedMap(() => p.app.hostID), checkCodexRules: noop, contextMenu: p.ui.contextMenu, closeMenu: p.ui.closeMenu,
     AUTONOMY: [], levelOf: () => ({ label: '完全自主', short: '' }), levelBlocked: () => '',
     newDot: noop, newMarks: { used: noop }, profileSubtitle: () => '', profileTitle: () => '', sourceLabel: () => '',
     webSearchHint: () => '', cliLoad: () => ({ sub: '' }), cliLabel: x => x, cliLogo: () => null,

@@ -1146,8 +1146,8 @@ class BrowserPane {
     if (page?.group) this.st.group = page.group;
     if (this.st.tab !== id) {
       if (recording?.pane === this.key) stopRecording();
-      closeHistoryPopover();
-      if (typeof closeProblemsPopover === 'function') closeProblemsPopover();
+      if (typeof closeHistoryPopover === 'function' && closeHistoryPopover.pane === this.key) closeHistoryPopover();
+      if (typeof closeProblemsPopover === 'function' && closeProblemsPopover.pane === this.key) closeProblemsPopover();
       this.findUI.close(false);
       this.closeSuggestions();
       this.st.tab = id;
@@ -1517,10 +1517,12 @@ class BrowserPane {
     const pop = h('div.menu.bw-history-popover', { 'data-native-overlay': true, role: 'dialog', 'aria-label': 'Agent 操作记录', tabindex: '-1' });
     const close = () => {
       pop.remove(); window.removeEventListener('resize', position); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape, true);
-      historyPopover = null; this.historyBtn.setAttribute('aria-expanded', 'false'); scheduleFrames();
+      closeHistoryPopover = () => {}; historyPopover = null; this.historyBtn.setAttribute('aria-expanded', 'false'); scheduleFrames();
     };
     const outside = e => { if (!pop.contains(e.target) && !this.historyBtn.contains(e.target)) close(); };
     const escape = e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); this.historyBtn.focus(); } };
+    close.pane = this.key;
+    close.tab = t.id;
     closeHistoryPopover = close;
     historyPopover = pop;
     const list = h('div.bw-history-list');
@@ -1576,6 +1578,8 @@ class BrowserPane {
     };
     const outside = (e) => { if (!pop.contains(e.target) && !this.problemsBtn.contains(e.target)) close(); };
     const escape = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); this.problemsBtn.focus(); } };
+    close.pane = this.key;
+    close.tab = t.id;
     closeProblemsPopover = close;
     const picks = entries.map(() => h('input', { type: 'checkbox', checked: true }));
     const list = h('div.bw-history-list');
@@ -1854,9 +1858,11 @@ class BrowserPane {
     this.cancelReloadHold();
     if (this.netTimer) clearTimeout(this.netTimer);
     this.netTimer = null;
+    if (this.barTimer) clearTimeout(this.barTimer);
+    this.barTimer = 0;
     if (this.disposed) return;
-    closeHistoryPopover();
-    if (typeof closeProblemsPopover === 'function') closeProblemsPopover();
+    if (typeof closeHistoryPopover === 'function' && closeHistoryPopover.pane === this.key) closeHistoryPopover();
+    if (typeof closeProblemsPopover === 'function' && closeProblemsPopover.pane === this.key) closeProblemsPopover();
     this.findUI.close(false);
     if (typeof liveSteps !== 'undefined' && liveSteps?.pane === this.key) liveSteps.close();
     if (recording?.pane === this.key) stopRecording();
@@ -2369,14 +2375,21 @@ async function sendDemo() {
 }
 // FT127-02 ②: this workspace's recent demos, from the ▾ beside ●.
 async function demoLibrary(pane) {
+  const hostID = pane.hostID || activeHostID();
   const ws = pane.ws;
+  const hostApi = apiFor(hostID);
+  const current = () => !pane.disposed && hostFocused(hostID) && app.wsId === ws && pane.demoLibBtn?.isConnected !== false;
   let list;
-  try { list = (await api.listDemos(ws)).demos || []; } catch (e) { toastError('读不到演示库：', e, { kind: 'warn' }); return; }
+  try { list = (await hostApi.listDemos(ws)).demos || []; }
+  catch (e) { if (hostFocused(hostID) && app.wsId === ws) toastError('读不到演示库：', e, { kind: 'warn' }); return; }
+  if (!current()) return;
   const r = pane.demoLibBtn.getBoundingClientRect();
   const items = list.slice(0, 20).map((d) => ({ label: d.name, sub: `${d.steps} 步`, title: d.url, onClick: () => {
+    if (!current()) return;
     contextMenu(r.left, r.bottom + 4, [
       { header: d.name },
       { label: '交给当前 Agent', onClick: () => {
+        if (!current()) return;
         const target = pickTarget(pane.cur());
         const text = demoDraft(d.markdown, d.json);
         if (target && draftInsert(target.id, text)) toast(`演示「${d.name}」已放进「${target.label()}」的输入框`);
@@ -2386,7 +2399,8 @@ async function demoLibrary(pane) {
       '-',
       { label: '删除', danger: true, onClick: async () => {
         if (!(await confirmDialog('删除演示', `删除演示「${d.name}」？已经引用它的 Agent 将无法再回放。`, { ok: '删除', danger: true }))) return;
-        try { await api.deleteDemo(ws, d.id); toast(`已删除演示「${d.name}」`); } catch (e) { toastError('删除失败：', e, { kind: 'warn' }); }
+        try { await hostApi.deleteDemo(ws, d.id); if (hostFocused(hostID)) toast(`已删除演示「${d.name}」`); }
+        catch (e) { if (hostFocused(hostID)) toastError('删除失败：', e, { kind: 'warn' }); }
       } },
     ], { wide: true, anchor: pane.demoLibBtn, label: `演示「${d.name}」` });
   } }));
@@ -2474,14 +2488,22 @@ function onQuote(ev) {
 // FT119-01: the chosen errors as one plain-text block in the Agent's input
 // box, masked by loomd's shared rules first (D79); never sent by itself.
 async function sendProblems(tab, chosen, ev) {
+  const hostID = ev?.hostID || workspaceHost || activeHostID();
+  const ws = tab?.ws || app.wsId;
+  const hostApi = apiFor(hostID);
   const target = pickTarget(tab);
   try {
-    const { text } = await api.redact(M.problemsText(chosen, { url: typeof ev.url === 'string' ? ev.url : '', title: typeof ev.title === 'string' ? ev.title : '' }));
-    if (target && draftInsert(target.id, text)) { toast(`已放进「${target.label()}」的输入框；补充说明后发送`); return; }
+    const { text } = await hostApi.redact(M.problemsText(chosen, { url: typeof ev?.url === 'string' ? ev.url : '', title: typeof ev?.title === 'string' ? ev.title : '' }));
+    if (!hostFocused(hostID) || app.wsId !== ws) {
+      toast('页面已切换，报错没有插入；请回到原主机和工作区重试', 'warn');
+      return;
+    }
+    const liveTarget = target && paneOf(target.id) === target && visiblePane(target.key) ? target : pickTarget(tab);
+    if (liveTarget && draftInsert(liveTarget.id, text)) { toast(`已放进「${liveTarget.label()}」的输入框；补充说明后发送`); return; }
     await navigator.clipboard.writeText(text);
     toast('没有可见的 Agent 终端；报错已复制，粘贴给 Agent 即可');
   } catch (e) {
-    toastError('报错没有发给 Agent：', e, { kind: 'warn' });
+    if (hostFocused(hostID) && app.wsId === ws) toastError('报错没有发给 Agent：', e, { kind: 'warn' });
   }
 }
 function latestTabOf(run) {
@@ -3238,7 +3260,7 @@ export function onNativeBrowser(ev) {
   if (ev?.type === 'history') {
     if (ev.ws !== workspace) return false;
     histories.set(ev.tab, Array.isArray(ev.entries) ? ev.entries.slice(0,200) : []);
-    if (!histories.get(ev.tab).length) closeHistoryPopover();
+    if (!histories.get(ev.tab).length && typeof closeHistoryPopover === 'function' && closeHistoryPopover.tab === ev.tab) closeHistoryPopover();
     renderAll(); return true;
   }
   if (ev?.type === 'historyError') { if(ev.ws===workspace) toast(ev.message, 'warn'); return true; }

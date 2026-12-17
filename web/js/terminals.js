@@ -332,15 +332,15 @@ let windowFocus = 0;
 // the worktree is pending/running, so mounting ten panes with a finished
 // setup makes zero status requests.
 const setupWatch = new HostScopedMap();
-export function watchSetup(worktree, onChange) {
+export function watchSetup(worktree, onChange, hostID = activeHostID()) {
   // A poller keeps asking the host it started on, whatever the page shows later.
-  const hostID = activeHostID();
-  const watches = setupWatch.bound(hostID);
+  const targetHost = hostID || activeHostID();
+  const watches = setupWatch.bound(targetHost);
   let w = watches.get(worktree);
   if (!w) {
     w = { subs: new Set(), failures: 0, poller: null, unbindVisibility: null };
     w.poller = createVisiblePoller({
-      load: () => apiFor(hostID).worktreeSetupStatus(worktree),
+      load: () => apiFor(targetHost).worktreeSetupStatus(worktree),
       onData: (st) => {
         if (!watches.has(worktree)) return null;
         w.failures = 0;
@@ -727,7 +727,15 @@ function swapPaneTerminal(old, info) {
   bus.emit('terminals-changed');
 }
 
-const answerSource = (pane) => ({ run: pane.agent?.run || 'unmanaged:' + pane.id, ws: pane.ws, terminal: pane.id, ctx: pane.ctx, ...(!pane.agent ? { session: pane.info.unmanaged?.session, hostID: activeHostID(), title: pane.label() } : {}) });
+const answerSource = (pane) => ({
+  run: pane.agent?.run || 'unmanaged:' + pane.id,
+  ws: pane.ws,
+  terminal: pane.id,
+  ctx: pane.ctx,
+  hostID: pane.hostID || activeHostID(),
+  ...(isFloating(pane) ? { floating: true } : {}),
+  ...(!pane.agent ? { session: pane.info.unmanaged?.session, title: pane.label() } : {}),
+});
 
 // Entries other modules add to an Agent pane's 「会话操作」 menu: fn(pane)
 // returns a menu item or null (delivery.js: the screenshot, FT22-03).
@@ -1056,7 +1064,7 @@ class TerminalPane {
         this.unwatchSetup?.();
         this.unwatchSetup = null;
       }
-    });
+    }, this.hostID);
   }
   makeTerm() {
     this.fontMeasurementPending = false;
@@ -4370,10 +4378,12 @@ async function openExitedAgentShell(p) {
   finally { reopeningHere.delete(p); }
 }
 async function reopenHere(p) {
-  const hostApi = apiFor(activeHostID());
   if (!p || p.agent || p.info?.alive || reopeningHere.has(p)) return false;
-  const ws = app.wsId, ctx = p.ctx, key = p.key;
-  if (!ws || !tabOf(ctx, key)) return false;
+  const hostID = p.hostID || activeHostID();
+  const ws = p.ws || app.wsId, ctx = p.ctx, key = p.key;
+  const focus = { hostID, wsID: ws };
+  if (!ws || !stillFocused(focus) || !tabOf(ctx, key)) return false;
+  const hostApi = apiFor(hostID);
   reopeningHere.add(p);
   try {
     // Where it ended: its last OSC 7 report, else the last cwdNow the page
@@ -4385,8 +4395,8 @@ async function reopenHere(p) {
     const code = p.info?.exitCode;
     let info;
     try { info = await hostApi.createTerminal({ ws, cwd, context: ctx, cols: p.term?.cols || 80, rows: p.term?.rows || 24 }); }
-    catch (e) { if (app.wsId === ws) toastError('重新打开失败：', e); return false; }
-    if (app.wsId !== ws || panes.get(key) !== p) { if (app.wsId === ws) adoptTerminal(info); return false; }
+    catch (e) { if (stillFocused(focus)) toastError('重新打开失败：', e); return false; }
+    if (!stillFocused(focus) || panes.get(key) !== p) { if (stillFocused(focus)) adoptTerminal(info); return false; }
     swapPaneTerminal(p, { ...info, oldTerminalFree: true });
     panes.get(termKey(info.id))?.showPrev(prev, code);
     return true;
@@ -4902,7 +4912,7 @@ export function initTerminals(area) {
   register('copyAgentAnswer', {
     title: '复制 Agent 最后的回答（Markdown）', icon: 'copy', category: 'Agent',
     enabled: () => answerable(focusedPane()?.card?.()),
-    run: () => copyAnswer(focusedPane().agent.run),
+    run: () => copyAnswer(answerSource(focusedPane())),
   });
   register('copyTerminalOutput', {
     title: '复制全部输出', icon: 'copy', category: '终端',
@@ -8131,7 +8141,7 @@ export async function openAddMenu(anchor = addMenuAnchor(), { any = false, agent
   // FT77-03: a root whose rules are only in CLAUDE.md gets 「附上 CLAUDE.md」
   // for Codex rows, unchecked; it appears once loomd has answered.
   let attach = false;
-  const codexGap = () => codexRulesOf.get(chosen) || [];
+  const codexGap = () => codexRulesOf.bound(menuHost).get(chosen) || [];
   // FT8-03: so is the permission level; the row says what the default is,
   // and opens the lower levels in place.
   let level = 'full';
@@ -8156,7 +8166,7 @@ export async function openAddMenu(anchor = addMenuAnchor(), { any = false, agent
     if (roots.length > 1) {
       items.push({ header: any ? '在哪个目录（全部根目录）' : '在哪个仓库' });
       roots.forEach((p) => items.push({ label: name(p), sub: [app.git.get(p)?.branch || ws.roots.find((y) => y.path === p)?.git?.branch || '', checkoutNote(hints?.checkouts?.[p])].filter(Boolean).join(' · '), checked: p === chosen, keep: true,
-        onClick: () => { chosen = p; checkCodexRules(ws.id, p, redraw); redraw(); } }));
+        onClick: () => { chosen = p; checkCodexRules(ws.id, p, redraw, menuHost); redraw(); } }));
       items.push('-');
     }
     const go = (fn) => () => { if (!any && !cwd) ctxUi(ctx).lastRoot = chosen; saveUiNow(); fn(); };
@@ -8368,7 +8378,7 @@ export async function openAddMenu(anchor = addMenuAnchor(), { any = false, agent
       if (loaded) { extras = out; redraw(); }
     })();
   }
-  checkCodexRules(ws.id, chosen, redraw);
+  checkCodexRules(ws.id, chosen, redraw, menuHost);
   refreshProfiles(menuHost).then(
     (list) => { if (!hostFocused(menuHost)) return; profiles = list; groups = groupProfiles(list, recent); profilesError = null; redraw(); },
     (err) => { if (!hostFocused(menuHost)) return; profilesError = err; redraw(); },
@@ -8399,14 +8409,14 @@ export async function reconnectAllSsh() {
 
 // FT77-03: per root, the CLAUDE.md files a Codex started there would not
 // read, as loomd last answered; asked again each time a menu shows the root.
-const codexRulesOf = new Map();
-function checkCodexRules(ws, root, done) {
-  const hostApi = apiFor(ws.hostID || activeHostID());
-  hostApi.codexRules(ws, root).then((r) => {
+const codexRulesOf = new HostScopedMap();
+function checkCodexRules(wsId, root, done, hostID = activeHostID()) {
+  const rules = codexRulesOf.bound(hostID);
+  apiFor(hostID).codexRules(wsId, root).then((r) => {
     const files = Array.isArray(r?.files) ? r.files : [];
-    if (JSON.stringify(files) === JSON.stringify(codexRulesOf.get(root) || [])) return;
-    codexRulesOf.set(root, files);
-    done();
+    if (JSON.stringify(files) === JSON.stringify(rules.get(root) || [])) return;
+    rules.set(root, files);
+    if (hostFocused(hostID)) done();
   }, () => {}); // a hint only: a failed read shows no row, the launch is unchanged
 }
 
