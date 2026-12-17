@@ -195,7 +195,7 @@ async function perform(ev, hostID) {
   const api = apiFor(hostID);
   // A link a program opens never switches the workspace or context under
   // the user (BG121-01): outside the one in view it is only offered.
-  if (ev.op === 'url') return openUrl(ev);
+  if (ev.op === 'url') return openUrl(ev, hostID);
   const where = eventWorkspace(ev, app.wsId, app.workspaces.map((w) => w.id));
   if (where.error) throw new Error(where.error);
   if (where.ask) { void askWorkspace(ev, where.ask, hostID); return { asked: where.ask }; }
@@ -278,7 +278,7 @@ async function perform(ev, hostID) {
   throw new Error('页面不认识这个操作：' + ev.op);
 }
 
-function openUrl(ev) {
+function openUrl(ev, hostID = activeHostID()) {
   const here = !str(ev.ws) || ev.ws === app.wsId;
   const ctx = here && ev.terminal ? hooks.paneCtx?.(ev.terminal) : null;
   const key = ctx ? hooks.paneKey?.(ev.terminal) : null;
@@ -287,7 +287,7 @@ function openUrl(ev) {
   // native open so that only the tab opened for this link becomes the caller's.
   // reuse: that caller's own tab, which loomd moves to the link instead (the
   // answer says `reused` and nothing is opened here).
-  const done = openRequestedLink(ev.url, { native: inNativeShell(), swap: !!app.settings.browserLinkSwap, ctx: ctx || undefined, key: key || undefined,
+  const done = openRequestedLink(ev.url, { native: inNativeShell(), swap: !!app.settings.browserLinkSwap, ctx: ctx || undefined, key: key || undefined, hostID,
     foreground: !!ctx && ctx === app.ui.ctx, where, claim: str(ev.claim) ? ev.claim : undefined, reuse: str(ev.reuse) ? ev.reuse : undefined });
   return { opened: done.opened, ...(done.reused ? { reused: true } : {}) };
 }
