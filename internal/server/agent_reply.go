@@ -93,10 +93,10 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 	var (
 		followBase     string
 		followEngine   string
-		followManifest model.Manifest
 		followItems    []model.AskItem
 		followIndex    int
 		followSubmit   bool
+		followKeyboard ptyd.KeyboardState
 		followAfter    ptyd.Info
 		needFollow     bool
 	)
@@ -284,20 +284,26 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(matched.Items) > 1 {
 			// Bind the claim to the input time these keys left.
+			haveFollowAfter := false
 			if now, err := s.PTY.GetContext(ctx, info.ID); err == nil {
+				haveFollowAfter = true
 				followAfter = now
-				claims[body.Agent] = claim + "@" + now.InputAt.UTC().Format(time.RFC3339Nano)
-				if err := store.Write(run, "question-replies.json", claims); err != nil {
-					return err
+				if info.InputAt.IsZero() || !now.InputAt.IsZero() {
+					claims[body.Agent] = claim + "@" + now.InputAt.UTC().Format(time.RFC3339Nano)
+					if err := store.Write(run, "question-replies.json", claims); err != nil {
+						return err
+					}
 				}
 			}
 			if !reviewStep {
 				followBase = base
 				followEngine = engine
-				followManifest = e.manifest
 				followItems = slices.Clone(matched.Items)
 				followIndex = k
-				followSubmit = submit
+				followKeyboard = info.Keyboard
+				followSubmit = submit && haveFollowAfter &&
+					(info.InputAt.IsZero() || !followAfter.InputAt.IsZero()) &&
+					(info.Keyboard.ID == "" || followAfter.Keyboard == info.Keyboard)
 				needFollow = true
 			}
 		}
@@ -312,29 +318,7 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		// Still holding lockSubmitContext(ctx, body.Terminal) while waiting
 		// for Claude's TUI to render the Review page or next question.
 		if followSubmit {
-			var submitted bool
-			submitted, err = s.finishReviewSubmit(ctx, info.ID, followEngine, followManifest, followItems, followAfter)
-			if submitted && err == nil {
-				reviewID := itemID(followBase, len(followItems))
-				_ = s.agents.withFreshHookLock(ctx, run, func(e *agentRun) error {
-					claims := map[string]string{}
-					if rerr := store.Read(run, "question-replies.json", &claims); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-						return rerr
-					}
-					if now, gerr := s.PTY.GetContext(ctx, info.ID); gerr == nil {
-						claims[body.Agent] = reviewID + "@" + now.InputAt.UTC().Format(time.RFC3339Nano)
-					} else {
-						claims[body.Agent] = reviewID
-					}
-					if werr := store.Write(run, "question-replies.json", claims); werr != nil {
-						return werr
-					}
-					if !slices.Contains(e.waitingCurrent, reviewID) {
-						e.waitingCurrent = append(e.waitingCurrent, reviewID)
-					}
-					return e.acknowledgeWaiting([]string{reviewID})
-				})
-			}
+			_, err = s.finishReviewSubmit(ctx, run, body.Agent, followBase, info.ID, followEngine, followItems, followKeyboard, followAfter)
 		} else if followIndex < len(followItems)-1 || followEngine == "claude" {
 			s.waitDialogAdvance(ctx, info.ID, followEngine, followItems, followIndex)
 		}
@@ -451,11 +435,20 @@ func (s *Server) waitReplyStep(ctx context.Context, termID string, beforeOutputA
 	}
 }
 
+func (s *Server) postWriteContext() (context.Context, context.CancelFunc) {
+	base := context.Background()
+	if s != nil && s.ctx != nil && s.ctx.Err() == nil {
+		base = s.ctx
+	}
+	return context.WithTimeout(base, 2*time.Second)
+}
+
 // finishReviewSubmit waits for Claude's 「Review your answers」 screen after
-// the final question's choice was sent, then sends '1' ("Submit answers") as a
-// separate checked PTY write. Sending both digits in one chunk causes Ink's
-// useInput to drop the combined "11" string.
-func (s *Server) finishReviewSubmit(ctx context.Context, termID, engine string, manifest model.Manifest, items []model.AskItem, afterWrite ptyd.Info) (bool, error) {
+// the final question's choice was sent, then re-acquires withFreshHookLock to
+// re-validate native state, permissions, claims, and screen position before
+// sending '1' ("Submit answers") as a separate checked PTY write. Sending both
+// digits in one chunk causes Ink's useInput to drop the combined "11" string.
+func (s *Server) finishReviewSubmit(ctx context.Context, run, agent, base, termID, engine string, items []model.AskItem, beforeKeyboard ptyd.KeyboardState, afterWrite ptyd.Info) (bool, error) {
 	deadline := time.Now().Add(replyReviewWait)
 	reviewReady := false
 	for {
@@ -478,34 +471,105 @@ func (s *Server) finishReviewSubmit(ctx context.Context, termID, engine string, 
 	if !reviewReady {
 		return false, nil
 	}
-	reviewInfo, err := s.PTY.GetContext(ctx, termID)
-	if err != nil || !reviewInfo.Alive {
-		return false, nil
-	}
-	if !afterWrite.InputAt.IsZero() && !reviewInfo.InputAt.Equal(afterWrite.InputAt) {
-		return false, nil
-	}
-	reviewCheck, err := s.managedInputCheck(ctx, reviewInfo, manifest, nil, true)
-	if err != nil {
-		return false, nil
-	}
-	err = s.writeAgentChecked(ctx, reviewInfo, []byte{'1'}, true, func() error {
-		pos, ok := s.dialogPositionContext(ctx, reviewInfo.ID, engine, items)
-		if !ok || !pos.Review {
-			return errStaleQuestion
+	reviewID := itemID(base, len(items))
+	var (
+		submitted bool
+		entered   bool
+	)
+	err := s.agents.withFreshHookLock(ctx, run, func(e *agentRun) error {
+		entered = true
+		if e.manifest.Profile.Engine != "claude" {
+			return nil
 		}
-		if err := reviewCheck(); err != nil {
-			return errStaleQuestion
+		reviewInfo, err := s.PTY.GetContext(ctx, termID)
+		if err != nil || !reviewInfo.Alive {
+			return nil
 		}
-		return nil
+		if !reviewInfo.InputAt.Equal(afterWrite.InputAt) {
+			return nil
+		}
+		if beforeKeyboard.ID != "" && reviewInfo.Keyboard != beforeKeyboard {
+			return nil
+		}
+		reviewCheck, err := s.managedInputCheck(ctx, reviewInfo, e.manifest, nil, true)
+		if err != nil {
+			return nil
+		}
+		// Run-level refusals come before the display state (D69, BG1-02/03).
+		if err := remoteRefusal(e.manifest, e.snap, e.track.ResetAt, nil); err != nil {
+			return nil
+		}
+		answeredAt := s.agents.permissionAnsweredAt(reviewInfo.ID, reviewInfo.InputAt, false) // under e.mu: never wait
+		current := answeredPermissions(e.snap, answeredAt, s.agents.permissionDialogOpen(ctx, e, reviewInfo.ID, answeredAt, 0))
+		raw := state.Of(current, e.track.ResetAt, time.Now())
+		if raw.State != state.Waiting || raw.Interrupted {
+			return nil
+		}
+		matched := e.matchQuestion(agent, base)
+		if matched == nil || len(matched.Items) != len(items) {
+			return nil
+		}
+		if err := remoteRefusal(e.manifest, e.snap, e.track.ResetAt, reviewAsk(matched)); err != nil {
+			return nil
+		}
+		claims := map[string]string{}
+		if err := store.Read(run, "question-replies.json", &claims); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if c := claims[agent]; c == reviewID || c == reviewID+"@"+reviewInfo.InputAt.UTC().Format(time.RFC3339Nano) {
+			return nil
+		}
+		previous, hadClaim := claims[agent]
+		claimed := false
+		werr := s.writeAgentChecked(ctx, reviewInfo, []byte{'1'}, true, func() error {
+			pos, ok := s.dialogPositionContext(ctx, reviewInfo.ID, e.manifest.Profile.Engine, matched.Items)
+			if err := reviewPositionRefusal(pos, ok); err != nil {
+				return err
+			}
+			if err := reviewCheck(); err != nil {
+				return errStaleQuestion
+			}
+			// Claim before starting the exchange; retain on uncertain/partial writes.
+			claims[agent] = reviewID
+			err := store.Write(run, "question-replies.json", claims)
+			claimed = err == nil
+			return err
+		})
+		if !claimed {
+			return nil
+		}
+		if isNotSent(werr) {
+			if hadClaim {
+				claims[agent] = previous
+			} else {
+				delete(claims, agent)
+			}
+			return store.Write(run, "question-replies.json", claims)
+		}
+		if werr != nil {
+			return werr
+		}
+		// Use a bounded non-cancelled context so post-write claim binding and
+		// acknowledgement still complete if the HTTP request cancelled while
+		// ptyd's exchange finished '1'.
+		postCtx, cancel := s.postWriteContext()
+		defer cancel()
+		if now, gerr := s.PTY.GetContext(postCtx, reviewInfo.ID); gerr == nil && (reviewInfo.InputAt.IsZero() || !now.InputAt.IsZero()) {
+			claims[agent] = reviewID + "@" + now.InputAt.UTC().Format(time.RFC3339Nano)
+			if err := store.Write(run, "question-replies.json", claims); err != nil {
+				return err
+			}
+		}
+		if !slices.Contains(e.waitingCurrent, reviewID) {
+			e.waitingCurrent = append(e.waitingCurrent, reviewID)
+		}
+		submitted = true
+		return e.acknowledgeWaiting([]string{reviewID})
 	})
-	if err != nil {
-		if isNotSent(err) {
-			return false, nil
-		}
-		return false, err
+	if !entered {
+		return false, nil
 	}
-	return true, nil
+	return submitted, err
 }
 
 // waitDialogAdvance waits briefly for the CLI to paint the next question (or

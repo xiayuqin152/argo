@@ -92,6 +92,137 @@ func TestQuestionOnScreen(t *testing.T) {
 			t.Fatalf("review over scrollback: got %+v %v, want review=true answered=x,x,x", got, ok)
 		}
 	})
+
+	t.Run("claude review validation rejects stale scrollback and mismatched items", func(t *testing.T) {
+		review := screen("claude-review.txt")
+
+		// Active review with standard dialog footer below Submit menu stays valid.
+		withFooter := append(append([]string{}, review...), "Enter to select · Tab/Arrow keys to navigate · Esc to cancel")
+		if got, ok := QuestionOnScreen("claude", withFooter, three); !ok || !got.Review {
+			t.Fatalf("review with footer: got %+v %v, want review=true", got, ok)
+		}
+
+		// Wrapped summary bullet in a narrow pane matches items via squash.
+		wrappedReview := []string{
+			"❯ please ask",
+			"←  ☒ Module  ☒ Flag  ✔ Submit  →",
+			"",
+			"Review your answers",
+			"",
+			"│  ● Which module should change first, given that the API layer",
+			"│    and the page both read the same configuration file?",
+			"│    → web",
+			"│  ● Add a feature flag?",
+			"│    → yes",
+			"",
+			"Ready to submit your answers?",
+			"",
+			"❯ 1. Submit answers",
+			"  2. Cancel",
+		}
+		if got, ok := QuestionOnScreen("claude", wrappedReview, narrow); !ok || !got.Review {
+			t.Fatalf("wrapped narrow review: got %+v %v, want review=true", got, ok)
+		}
+
+		otherThree := []model.AskItem{
+			{Text: "Different question 1?"},
+			{Text: "Different question 2?"},
+			{Text: "Different question 3?"},
+		}
+		partialMismatch := []model.AskItem{
+			three[0],
+			{Text: "Not the second question?"},
+			three[2],
+		}
+
+		for _, tc := range []struct {
+			name  string
+			lines []string
+			items []model.AskItem
+		}{
+			{
+				name:  "mismatched items on scrollback review",
+				lines: review,
+				items: otherThree,
+			},
+			{
+				name:  "partial summary bullet mismatch",
+				lines: review,
+				items: partialMismatch,
+			},
+			{
+				name:  "stale review followed by assistant transcript output",
+				lines: append(append([]string{}, review...), "● Implementing the web module change now."),
+				items: three,
+			},
+			{
+				name:  "stale review followed by plain prose output",
+				lines: append(append([]string{}, review...), "Thanks, applying those answers."),
+				items: three,
+			},
+			{
+				name:  "stale review followed by prose mentioning navigate",
+				lines: append(append([]string{}, review...), "Use the sidebar to navigate to settings."),
+				items: three,
+			},
+			{
+				name:  "stale review followed by permission prompt below Submit menu",
+				lines: append(append([]string{}, review...), "Do you want to proceed?", "❯ 1. Yes", "  2. No", "Esc to cancel"),
+				items: three,
+			},
+			{
+				name:  "stale review followed by footer then permission prompt",
+				lines: append(append([]string{}, review...), "Enter to confirm · Esc to cancel", "Do you want to proceed?", "❯ 1. Yes", "  2. No"),
+				items: three,
+			},
+			{
+				name:  "stale review followed by input box border",
+				lines: append(append([]string{}, review...), "────────────────────────────────────────────────────"),
+				items: three,
+			},
+			{
+				name:  "stale review followed by labeled top input border",
+				lines: append(append([]string{}, review...), "──────────────────────────────────────────ultracode─"),
+				items: three,
+			},
+			{
+				name: "review header overwritten by permission menu",
+				lines: []string{
+					"❯ please ask",
+					"←  ☒ Module  ☒ Flag  ☒ Tests  ✔ Submit  →",
+					"Review your answers",
+					"Do you want to proceed?",
+					"❯ 1. Yes",
+					"  2. No",
+				},
+				items: three,
+			},
+			{
+				name: "review header without highlighted menu",
+				lines: []string{
+					"❯ please ask",
+					"←  ☒ Module  ☒ Flag  ☒ Tests  ✔ Submit  →",
+					"Review your answers",
+					"  1. Submit answers",
+					"  2. Cancel",
+				},
+				items: three,
+			},
+			{
+				name: "review header with nothing below",
+				lines: []string{
+					"❯ please ask",
+					"←  ☒ Module  ☒ Flag  ☒ Tests  ✔ Submit  →",
+					"Review your answers",
+				},
+				items: three,
+			},
+		} {
+			if got, ok := QuestionOnScreen("claude", tc.lines, tc.items); ok {
+				t.Errorf("%s: got %+v ok=true, want false", tc.name, got)
+			}
+		}
+	})
 }
 
 func TestSingleQuestionAfterTerminalInput(t *testing.T) {
