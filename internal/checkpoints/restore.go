@@ -1515,15 +1515,68 @@ func firstMime(mimes ...string) string {
 	return ""
 }
 
+// checkpointBlobSize reports the byte size of commit:rel when it exists in the
+// checkpoint as a Git blob. Missing paths, trees, and gitlink commits return
+// ok=false so callers treat them as absent rather than trying to read them as
+// blobs.
+func (s *Service) checkpointBlobSize(ctx context.Context, repo, commit, rel string) (int64, bool, error) {
+	spec := commit + ":" + rel
+	if strings.ContainsAny(rel, "\r\n") {
+		kind, err := s.gitText(ctx, repo, "cat-file", "-t", spec)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, false, ctx.Err()
+			}
+			return 0, false, nil
+		}
+		if kind != "blob" {
+			return 0, false, nil
+		}
+		sizeText, err := s.gitText(ctx, repo, "cat-file", "-s", spec)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, false, ctx.Err()
+			}
+			return 0, false, nil
+		}
+		size, err := strconv.ParseInt(sizeText, 10, 64)
+		if err != nil {
+			return 0, false, nil
+		}
+		return size, true, nil
+	}
+	out, err := s.git(ctx, repo, nil, []byte(spec+"\n"), "cat-file", "--batch-check=%(objecttype) %(objectsize)")
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		return 0, false, nil
+	}
+	line := strings.TrimSpace(string(out))
+	kind, sizeText, ok := strings.Cut(line, " ")
+	if !ok || kind != "blob" {
+		return 0, false, nil
+	}
+	size, err := strconv.ParseInt(sizeText, 10, 64)
+	if err != nil {
+		return 0, false, nil
+	}
+	return size, true, nil
+}
+
 // imageFileDiff answers an image path before the ordinary 512 KB text path.
 // ok=false means "not a usable image comparison" and the caller keeps the
 // existing text/binary behaviour (e.g. the path changed from png to text).
 func (s *Service) imageFileDiff(ctx context.Context, r Repo, rel string) (FileDiff, bool, error) {
 	out := FileDiff{Rel: rel}
 	var beforeMime, afterMime string
-	if size, err := s.gitText(ctx, r.Path, "cat-file", "-s", r.Commit+":"+rel); err == nil {
+	size, ok, err := s.checkpointBlobSize(ctx, r.Path, r.Commit, rel)
+	if err != nil {
+		return FileDiff{}, false, err
+	}
+	if ok {
 		out.Before = true
-		if n, _ := strconv.ParseInt(size, 10, 64); n > MaxImageBytes {
+		if size > MaxImageBytes {
 			out.TooLarge = true
 		} else {
 			blob, err := s.git(ctx, r.Path, nil, nil, "cat-file", "blob", r.Commit+":"+rel)
@@ -1532,31 +1585,51 @@ func (s *Service) imageFileDiff(ctx context.Context, r Repo, rel string) (FileDi
 			}
 			beforeMime, _ = imageMime(blob)
 		}
-	} else if ctx.Err() != nil {
-		return FileDiff{}, false, ctx.Err()
 	}
 	current := filepath.Join(r.Path, filepath.FromSlash(rel))
 	if info, err := os.Lstat(current); err == nil {
-		out.After = true
-		switch {
-		case info.Mode().IsRegular() && info.Size() > MaxImageBytes:
-			out.TooLarge = true
-		case info.Mode().IsRegular():
-			f, err := os.Open(current)
-			if err != nil {
-				return FileDiff{}, false, err
+		if !info.IsDir() {
+			out.After = true
+			switch {
+			case info.Mode().IsRegular() && info.Size() > MaxImageBytes:
+				out.TooLarge = true
+			case info.Mode().IsRegular():
+				f, err := os.Open(current)
+				if err != nil {
+					return FileDiff{}, false, err
+				}
+				head := make([]byte, min(info.Size(), 1<<20))
+				n, rerr := io.ReadFull(f, head)
+				if rerr != nil && !errors.Is(rerr, io.ErrUnexpectedEOF) && !errors.Is(rerr, io.EOF) {
+					_ = f.Close()
+					return FileDiff{}, false, rerr
+				}
+				head = head[:n]
+				kind, herr := imageinfo.Header(head)
+				if herr == nil && kind == "image/svg+xml" {
+					rest, rerr := io.ReadAll(io.LimitReader(f, MaxImageBytes+1-int64(len(head))))
+					if cerr := f.Close(); rerr == nil {
+						rerr = cerr
+					}
+					if rerr != nil {
+						return FileDiff{}, false, rerr
+					}
+					if int64(len(head))+int64(len(rest)) > MaxImageBytes {
+						out.TooLarge = true
+					} else if imageinfo.ValidateSVG(append(head, rest...)) == nil {
+						afterMime = kind
+					}
+				} else {
+					if cerr := f.Close(); cerr != nil {
+						return FileDiff{}, false, cerr
+					}
+					if herr == nil {
+						afterMime = kind
+					}
+				}
 			}
-			head := make([]byte, min(info.Size(), 1<<20))
-			_, rerr := io.ReadFull(f, head)
-			if cerr := f.Close(); rerr == nil {
-				rerr = cerr
-			}
-			if rerr != nil && !errors.Is(rerr, io.ErrUnexpectedEOF) {
-				return FileDiff{}, false, rerr
-			}
-			afterMime, _ = imageMime(head)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return FileDiff{}, false, err
 	}
 	mime := firstMime(beforeMime, afterMime)
@@ -1635,14 +1708,14 @@ func (s *Service) ImageFileBytesContext(ctx context.Context, wsID, cpID, repo, p
 	var data []byte
 	switch side {
 	case "before":
-		size, err := s.gitText(ctx, r.Path, "cat-file", "-s", r.Commit+":"+rel)
+		size, ok, err := s.checkpointBlobSize(ctx, r.Path, r.Commit, rel)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
+			return nil, err
+		}
+		if !ok {
 			return nil, fmt.Errorf("%w：检查点里没有这个文件", ErrNotFound)
 		}
-		if n, _ := strconv.ParseInt(size, 10, 64); n > MaxImageBytes {
+		if size > MaxImageBytes {
 			return nil, &imageinfo.Error{Status: 413, Message: "图片超过 20 MiB"}
 		}
 		if data, err = s.git(ctx, r.Path, nil, nil, "cat-file", "blob", r.Commit+":"+rel); err != nil {
@@ -1652,7 +1725,7 @@ func (s *Service) ImageFileBytesContext(ctx context.Context, wsID, cpID, repo, p
 		current := filepath.Join(r.Path, filepath.FromSlash(rel))
 		info, err := os.Lstat(current)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 				return nil, fmt.Errorf("%w：当前工作区没有这个文件", ErrNotFound)
 			}
 			return nil, err
@@ -1744,9 +1817,13 @@ func (s *Service) DiffFileContext(ctx context.Context, wsID, cpID, repo, path st
 	}
 	tmpDir = filepath.Join(tmpDir, "tmp")
 	before := os.DevNull
-	if size, err := s.gitText(ctx, r.Path, "cat-file", "-s", r.Commit+":"+rel); err == nil {
+	size, ok, err := s.checkpointBlobSize(ctx, r.Path, r.Commit, rel)
+	if err != nil {
+		return FileDiff{}, err
+	}
+	if ok {
 		out.Before = true
-		if n, _ := strconv.ParseInt(size, 10, 64); n > MaxDiffSide {
+		if size > MaxDiffSide {
 			out.TooLarge = true
 		} else {
 			blob, err := s.git(ctx, r.Path, nil, nil, "cat-file", "blob", r.Commit+":"+rel)
@@ -1767,22 +1844,24 @@ func (s *Service) DiffFileContext(ctx context.Context, wsID, cpID, repo, path st
 			}
 			before = f.Name()
 		}
-	} else if ctx.Err() != nil {
-		return FileDiff{}, ctx.Err()
 	}
 	after := os.DevNull
 	current := filepath.Join(r.Path, filepath.FromSlash(rel))
 	if info, err := os.Lstat(current); err == nil {
-		out.After = true
 		switch {
+		case info.IsDir() && out.Before:
+			// File-to-directory replacement: checkpoint had a blob at rel,
+			// working tree now has a directory, so treat the file as absent.
 		case info.Mode().IsRegular() && info.Size() > MaxDiffSide:
+			out.After = true
 			out.TooLarge = true
 		case info.Mode().IsRegular(), info.Mode()&os.ModeSymlink != 0:
+			out.After = true
 			after = current
 		default:
 			return FileDiff{}, fmt.Errorf("%w：不是普通文件：%s", ErrInvalid, rel)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return FileDiff{}, err
 	}
 	if out.TooLarge || !out.Before && !out.After {

@@ -738,6 +738,159 @@ func TestRemoveWaitsForWorktreeCreationOrReuse(t *testing.T) {
 	}
 }
 
+func TestRemoveWaitsForRepoMutationLockBeforePathExists(t *testing.T) {
+	t.Run("single_repo_blocks_on_repo_lock", func(t *testing.T) {
+		f := newFixture(t)
+		wt := filepath.Join(f.wts, "pending-single")
+
+		unlock, err := providers.LockWorktreeMutation(f.repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := f.service().Remove(context.Background(), RemoveRequest{
+				Project: f.project.ID,
+				Path:    wt,
+				Force:   true,
+			})
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			unlock()
+			t.Fatalf("removal did not wait for repo lock before path existed: %v", err)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		// Simulate task creation: git worktree add happens before the task record is written.
+		git(t, f.repo, "worktree", "add", "-q", "-b", "pending-single", wt)
+		select {
+		case err := <-done:
+			unlock()
+			t.Fatalf("removal raced before task record was written: %v", err)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		f.task("creating-single", "running", wt)
+		unlock()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrRunning) {
+				t.Fatalf("removal after unlock = %v, want ErrRunning", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("removal did not resume after repo lock release")
+		}
+		if _, err := os.Stat(wt); err != nil {
+			t.Fatalf("newly created worktree was deleted: %v", err)
+		}
+	})
+
+	t.Run("multi_repo_relocks_on_repo_and_reruns_lookup", func(t *testing.T) {
+		f := newFixture(t)
+		repo2 := filepath.Join(t.TempDir(), "repo2")
+		if err := os.MkdirAll(repo2, 0700); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo2, "init", "-q", "-b", "main")
+		if err := os.WriteFile(filepath.Join(repo2, "base.txt"), []byte("base2\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo2, "add", "-A")
+		git(t, repo2, "commit", "-qm", "base2")
+		if _, _, err := f.store.AddProjectRoot(f.project.ID, repo2); err != nil {
+			t.Fatal(err)
+		}
+
+		wt := filepath.Join(f.wts, "pending-multi")
+		unlock, err := providers.LockWorktreeMutation(repo2)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Pause the first lookup right after Remove acquires its initial lock on the
+		// non-existent req.Path key so we deterministically exercise the multi-repo
+		// re-lock path when git worktree add lands before the task record is written.
+		inFirstLookup := make(chan struct{})
+		proceedFirstLookup := make(chan struct{})
+		lookupCalls := 0
+		svc := New(Options{
+			Store: f.store,
+			Terminals: func() ([]Terminal, error) {
+				lookupCalls++
+				if lookupCalls == 1 {
+					close(inFirstLookup)
+					<-proceedFirstLookup
+				}
+				return nil, nil
+			},
+			Occupants: f.occupants,
+		})
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.Remove(context.Background(), RemoveRequest{
+				Project: f.project.ID,
+				Path:    wt,
+				Force:   true,
+			})
+			done <- err
+		}()
+
+		select {
+		case <-inFirstLookup:
+		case <-time.After(5 * time.Second):
+			unlock()
+			t.Fatal("timed out waiting for Remove to enter initial lookup")
+		}
+
+		git(t, repo2, "worktree", "add", "-q", "-b", "pending-multi", wt)
+		close(proceedFirstLookup)
+
+		select {
+		case err := <-done:
+			unlock()
+			t.Fatalf("multi-repo removal did not re-lock on repo2: %v", err)
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		dir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom", "tasks", "creating-multi")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+		meta := map[string]any{
+			"id": "creating-multi", "name": "任务 creating-multi", "cli": "claude", "engine": "claude", "autonomy": "full",
+			"workdir": wt, "status": "running", "created": time.Now().UTC().Format(time.RFC3339Nano),
+			"worktree": map[string]any{"repo": repo2, "branch": "pending-multi", "base": "main", "path": wt},
+		}
+		b, _ := json.Marshal(meta)
+		if err := os.WriteFile(filepath.Join(dir, "meta.json"), b, 0600); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+		unlock()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrRunning) {
+				t.Fatalf("multi-repo removal after unlock = %v, want ErrRunning", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("multi-repo removal did not resume after repo2 lock release")
+		}
+		if lookupCalls != 2 {
+			t.Fatalf("lookup calls = %d, want 2 (initial + re-run under repo lock)", lookupCalls)
+		}
+		if _, err := os.Stat(wt); err != nil {
+			t.Fatalf("multi-repo newly created worktree was deleted: %v", err)
+		}
+	})
+}
+
 func (f *fixture) adoptedTask(id, status, path string) {
 	f.t.Helper()
 	dir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom", "tasks", id)
