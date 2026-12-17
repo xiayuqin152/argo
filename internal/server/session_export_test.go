@@ -23,6 +23,29 @@ import (
 	"loom/internal/sessions"
 )
 
+func TestExportSharedAnswerPrefix(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	prefix := strings.Repeat("sentence ", 1500)
+	row := func(id string) string {
+		return `{"type":"assistant","uuid":"` + id + `","message":{"content":"` + prefix + ` ` + id + ` token=SECRETVALUE42"}}`
+	}
+	for _, end := range []string{"\n", ""} {
+		write(t, path, row("one")+"\n"+row("two")+end)
+		w := httptest.NewRecorder()
+		new(Server).writeExport(w, httptest.NewRequest(http.MethodGet, "/", nil), exportView{Engine: "claude"}, sessions.Session{Engine: "claude", Transcript: path})
+		var v exportView
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil || w.Code != http.StatusOK || !v.Masked || len(v.Turns) != 1 || len(v.Turns[0].Items) != 2 {
+			t.Errorf("end=%q export status=%d masked=%v turns=%d err=%v", end, w.Code, v.Masked, len(v.Turns), err)
+			continue
+		}
+		for i, id := range []string{"one", "two"} {
+			if got := v.Turns[0].Items[i].Text; got != prefix+" "+id+" token=***" {
+				t.Errorf("end=%q wrong full answer for %s: %q", end, id, got[max(0, len(got)-20):])
+			}
+		}
+	}
+}
+
 func TestManualShellExportAfterCLIExit(t *testing.T) {
 	for _, engine := range []string{"claude", "codex"} {
 		t.Run(engine, func(t *testing.T) {

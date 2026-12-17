@@ -448,6 +448,7 @@ func (s *Server) externalPeer(peer int) *hostedCaller {
 		}
 		ms, ok := providers.BindManualSession(engine, fg)
 		if ok && ms.Binding == "new-transcript" {
+			s.addProfileHomes()
 			_, ms, ok = s.sessions.BoundSession(engine, func(m providers.ManualSession) bool {
 				return m.PID == pid && m.ProcessStart == p.Start
 			})

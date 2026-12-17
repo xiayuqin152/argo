@@ -459,8 +459,21 @@ func (r *SessionReader) record(record map[string]any, exporting bool) (entries, 
 		}
 		entries = append(entries, e)
 	}
-	if exporting && len(a.Steps) > 0 {
-		commands = r.recordCommands(&a)
+	if exporting {
+		// Recover an entire reply from its own record. Several answers may
+		// have the same clipped prefix, or have no native ID.
+		if i := slices.IndexFunc(entries, func(e model.Entry) bool { return e.Role == "assistant" && e.Truncated }); i >= 0 {
+			if text, ok := answerRecordText(r.engine, o, entries[i].NativeID); ok {
+				// Claude's native text already joins the other assistant blocks.
+				assistant := func(e model.Entry) bool { return e.Role == "assistant" }
+				first := slices.IndexFunc(entries, assistant)
+				entries[first].Text, entries[first].Truncated = text, false
+				entries = append(entries[:first+1], slices.DeleteFunc(entries[first+1:], assistant)...)
+			}
+		}
+		if len(a.Steps) > 0 {
+			commands = r.recordCommands(&a)
+		}
 	}
 	return entries, a.Steps, a.Results, commands
 }
