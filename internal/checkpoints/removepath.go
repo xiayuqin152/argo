@@ -474,13 +474,13 @@ func (s *Service) treeWithout(ctx context.Context, dir, tree, rel string) (strin
 	defer os.Remove(idx)
 	defer os.Remove(idx + ".lock")
 	env := []string{"GIT_INDEX_FILE=" + idx}
-	if _, err := s.gitAt(ctx, dir, env, nil, "read-tree", tree); err != nil {
+	if _, err := s.gitAt(ctx, dir, env, nil, "-c", "core.splitIndex=false", "read-tree", tree); err != nil {
 		return "", err
 	}
-	if _, err := s.gitAt(ctx, dir, env, nil, "update-index", "--force-remove", "--", rel); err != nil {
+	if _, err := s.gitAt(ctx, dir, env, nil, "-c", "core.splitIndex=false", "update-index", "--force-remove", "--", rel); err != nil {
 		return "", err
 	}
-	out, err := s.gitAt(ctx, dir, env, nil, "write-tree")
+	out, err := s.gitAt(ctx, dir, env, nil, "-c", "core.splitIndex=false", "write-tree")
 	if err != nil {
 		return "", err
 	}
