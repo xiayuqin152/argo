@@ -71,6 +71,19 @@ const maxGateAncestors = 64
 
 var scopeMembers = userscope.Members
 
+// inheritedDaemonScope records this serve process's own systemd user scope at
+// startup. When an isolated or test `argo serve` is launched from inside an
+// outer Argo terminal or runner scope, peers sharing that inherited outer
+// scope are not inside a scope created by this daemon and fall through to
+// cliPeerTerminal and agentRunFromPeer.
+var inheritedDaemonScope = func() string {
+	unit, _, err := userscope.Members(os.Getpid())
+	if err != nil {
+		return ""
+	}
+	return unit
+}()
+
 // supervisorParentPID is the parent PID of this serve process; a variable so
 // tests can stand in a verified supervisor peer without spawning a parent.
 var supervisorParentPID = os.Getppid
@@ -125,6 +138,9 @@ func (s *Server) cliScopeIdentity(peer int) (cliScopeIdentity, error) {
 	unit, _, err := scopeMembers(peer)
 	if err != nil {
 		return cliScopeIdentity{}, err
+	}
+	if unit != "" && unit == inheritedDaemonScope {
+		return cliScopeIdentity{}, nil
 	}
 	if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
 		return cliScopeIdentity{agent: true}, nil

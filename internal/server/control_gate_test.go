@@ -2093,3 +2093,33 @@ func TestControlGateAgentContinueWorkspaceIsolation(t *testing.T) {
 		t.Fatalf("unbound user shell cont-run2 status = %q, want stopped", got)
 	}
 }
+
+func TestCLIScopeIdentityIgnoresInheritedOuterDaemonScope(t *testing.T) {
+	srv := &Server{}
+	origScope, origInherited := scopeMembers, inheritedDaemonScope
+	t.Cleanup(func() {
+		scopeMembers = origScope
+		inheritedDaemonScope = origInherited
+	})
+	inheritedDaemonScope = "argo-term-outer-daemon.scope"
+	scopeMembers = func(int) (string, []int, error) {
+		return "argo-term-outer-daemon.scope", []int{os.Getpid()}, nil
+	}
+	id, err := srv.cliScopeIdentity(os.Getpid())
+	if err != nil {
+		t.Fatalf("cliScopeIdentity(inherited outer scope) error = %v", err)
+	}
+	if id != (cliScopeIdentity{}) {
+		t.Fatalf("cliScopeIdentity(inherited outer scope) = %+v, want zero", id)
+	}
+
+	// An inner scope distinct from inheritedDaemonScope still fails closed as Agent.
+	scopeMembers = func(int) (string, []int, error) {
+		return "argo-term-closed-inner.scope", []int{os.Getpid()}, nil
+	}
+	id, err = srv.cliScopeIdentity(os.Getpid())
+	if err != nil || !id.agent || id.run != "" || id.terminal != "" {
+		t.Fatalf("cliScopeIdentity(inner closed scope) = %+v, err=%v, want {agent:true}", id, err)
+	}
+}
+
