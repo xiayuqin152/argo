@@ -776,3 +776,27 @@ func TestHCSessionOnReleaseAgentNilGuardAndGenGuard(t *testing.T) {
 		t.Fatalf("nil fc OnAttachAgent = %v, want os.ErrClosed", err)
 	}
 }
+
+func TestLateReleaseAfterNextLaunch(t *testing.T) {
+	term := newTestTerminal(nil, Info{ID: "t1", Alive: true, Title: "first", Agent: json.RawMessage(`{"run":"same","launch":"first"}`)}, 1024)
+	term.prevAutoTitle = "sh"
+	c := &client{}
+	term.clients[c] = struct{}{}
+	events := make(chan Event, 4)
+	s := &Server{terms: map[string]*terminal{"t1": term}, subs: map[chan Event]net.Conn{events: nil}}
+	first := term.demoteInPlaceLocked()
+	// The first release is waiting for persistence. The next launch starts
+	// and can even finish on the same shell before that flush returns.
+	term.meta.Agent = json.RawMessage(`{"run":"same","launch":"second"}`)
+	term.meta.EndedAgent = nil
+	s.emitAgentReleased(term, first)
+	second := term.demoteInPlaceLocked()
+	s.emitAgentReleased(term, first)
+	if len(c.events) != 0 || len(events) != 0 {
+		t.Errorf("stale release: %d stream events, %d subscriber events", len(c.events), len(events))
+	}
+	s.emitAgentReleased(term, second)
+	if len(c.events) != 1 || c.events[0].ev.Type != "agent-released" || len(events) != 1 || (<-events).Run != "same" {
+		t.Error("current launch must release once on both streams")
+	}
+}

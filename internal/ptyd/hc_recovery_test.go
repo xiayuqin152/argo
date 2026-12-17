@@ -79,6 +79,37 @@ func TestHCSharedExitDuringAttach(t *testing.T) {
 	t.Run("reconnect", func(t *testing.T) { testHCSharedExitDuringAttach(t, false) })
 }
 
+func TestHCSharedLateExitAfterReplacement(t *testing.T) {
+	peer := hcRPCScript{
+		"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}),
+	}.peer(t)
+	sess, old, conn := attachTestHCMode(t, peer, hcObserve)
+	old.readDone, old.exited, old.killDone = make(chan struct{}), make(chan struct{}), make(chan struct{})
+	events := make(chan Event, 4)
+	next := newTestTerminal(nil, old.meta, 1024)
+	old.server = &Server{terms: map[string]*terminal{old.meta.ID: next}, subs: map[chan Event]net.Conn{events: nil}}
+
+	// SyncExternal has installed the replacement under the same ID. The
+	// previous reader and waiter can still run before stale.close().
+	const tail = "\x1b]0;old\x07\x1b]133;C\x07last\x1b]133;D;7\x07"
+	sendTestHC(t, conn, 1, herdrcore.FrameData, tail)
+	sendTestHC(t, conn, 1, herdrcore.FrameClose, `{"exit_code":7}`)
+	go old.readLoop()
+	waitOutputEndReader(t, old)
+	awaitHC(t, sess.exitDone, "old exit code")
+	old.waitLoop()
+	if string(old.replay.Bytes()) != tail || !old.outputDone || old.meta.ExitCode == nil || *old.meta.ExitCode != 7 {
+		t.Fatal("lost final output or exit on the old terminal")
+	}
+	for len(events) != 0 {
+		t.Errorf("stale notification after replacement: %s", (<-events).Type)
+	}
+	// A request looked up old just before the new mapping was installed.
+	if err := old.server.remove(old); !errors.Is(err, errTerminalIdentityChanged) || old.removing {
+		t.Fatalf("stale remove after replacement: %v", err)
+	}
+}
+
 func testHCSharedExitDuringAttach(t *testing.T, activate bool) {
 	var opens atomic.Uint32
 	opening, reply := make(chan struct{}), make(chan struct{})
@@ -128,9 +159,12 @@ func testHCSharedExitDuringAttach(t *testing.T, activate bool) {
 	awaitHC(t, opening, "replacement attach")
 	// DATA precedes the reply. On reconnect the finished reply is
 	// the last message: there is no separate CLOSE for the new channel.
-	sendTestHC(t, conn, 2, herdrcore.FrameData, "tail")
+	sendTestHC(t, conn, 2, herdrcore.FrameData, "ta")
 	if activate {
 		sendTestHC(t, conn, 1, herdrcore.FrameClose, `{"exit_code":7}`)
+	}
+	sendTestHC(t, conn, 2, herdrcore.FrameData, "il")
+	if activate {
 		sendTestHC(t, conn, 2, herdrcore.FrameClose, `{}`)
 	}
 	close(reply)
@@ -669,6 +703,33 @@ func TestHCReadDisconnectReportsFinishedOrFailed(t *testing.T) {
 	}
 }
 
+func TestHCSharedCloseCancelsFinalRead(t *testing.T) {
+	finished := liveTestHC()
+	finished.State, finished.PID = "finished", nil
+	reading, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	peer := hcRPCScript{
+		"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}),
+		"terminal.get":    hcReply(finished),
+		"terminal.read": func(json.RawMessage) any {
+			close(reading)
+			<-release
+			return herdrcore.ReadResult{}
+		},
+	}.peer(t)
+	_, term, conn := attachTestHCMode(t, peer, hcObserve)
+	term.readDone = make(chan struct{})
+	go term.readLoop()
+	sendTestHC(t, conn, 1, herdrcore.FrameClose, `{"exit_code":0}`)
+	awaitHC(t, reading, "final read")
+	term.close()
+	select {
+	case <-term.readDone:
+	case <-time.After(closeGrace):
+		t.Fatal("final read outlived close grace")
+	}
+}
+
 func TestHCConcurrentReadInputAndResizeShareReattach(t *testing.T) {
 	t.Parallel()
 	display := decodeDisplay(t, displayColors)
@@ -818,19 +879,26 @@ func TestHCFreshFastExitAndReusedAddress(t *testing.T) {
 	t.Parallel()
 	initial := liveTestHC()
 	initial.Labels = buildHCLabels("inst", sessionStartSpec{ID: "first"})
-	for _, reuse := range []bool{false, true} {
+	for _, reuse := range []string{"never", "before get", "during read"} {
 		finished := initial
 		code := 23
 		finished.State, finished.PID, finished.ExitCode = "finished", nil, &code
-		if reuse {
+		if reuse == "before get" {
 			finished.Labels = nil
+		}
+		if reuse == "during read" {
+			finished.Title = "first"
 		}
 		peer := hcRPCScript{
 			"terminal.attach": hcReply(&herdrcore.Error{Kind: "finished", Message: "finished before attach"}),
-			"terminal.get":    hcReply(finished),
+			"terminal.get":    func(json.RawMessage) any { return finished },
 			"terminal.read": func(json.RawMessage) any {
-				if reuse {
+				if reuse == "before get" {
 					t.Error("read final screen from a different terminal")
+				}
+				if reuse == "during read" {
+					finished.CreatedMs++
+					return herdrcore.ReadResult{Text: "replacement output"}
 				}
 				return herdrcore.ReadResult{Text: "one\ntwo\n"}
 			},
@@ -839,7 +907,7 @@ func TestHCFreshFastExitAndReusedAddress(t *testing.T) {
 		b, _ := newHCPipeBackend(t, peer.dial(t))
 		t.Cleanup(b.CloseDetach)
 		sess, err := b.attachSession(t.Context(), b.fc, &initial, 80, 24, hcFresh, nil)
-		if reuse {
+		if reuse == "before get" {
 			if !errors.Is(err, errTerminalIdentityChanged) {
 				t.Fatalf("reused terminal: %v", err)
 			}
@@ -849,7 +917,11 @@ func TestHCFreshFastExitAndReusedAddress(t *testing.T) {
 			t.Fatal(err)
 		}
 		out, err := io.ReadAll(sess)
-		if err != nil || string(out) != "one\r\ntwo\r\n" || sess.Wait() != code {
+		want := "one\r\ntwo\r\n"
+		if reuse == "during read" {
+			want = "\x1b]0;first\x07"
+		}
+		if err != nil || string(out) != want || sess.Wait() != code {
 			t.Fatalf("fast exit: output=%q err=%v exit=%d", out, err, sess.Wait())
 		}
 		sess.removeFromHerdrAppLayout()

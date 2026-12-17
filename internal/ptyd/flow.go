@@ -446,6 +446,9 @@ func (t *terminal) writeClient(c *client) {
 				t.mu.Unlock()
 				return
 			}
+			// close can wake us before the last Read returns. Give the
+			// reader and any pending ACK until closeGrace to drain.
+			closed := t.closedClients && (t.readDone == nil || t.outputDone || t.outputError != "")
 			if c.awaitBoundary {
 				cp := t.vt.ReplayPoint(t.replay.Start())
 				switch {
@@ -454,7 +457,7 @@ func (t *terminal) writeClient(c *client) {
 					// enters another sequence. Publish all complete output now.
 					c.resync = true
 					c.awaitBoundary = false
-				case t.closedClients || t.outputError != "" || (t.outputDone && !t.meta.Alive):
+				case closed || t.outputError != "" || (t.outputDone && !t.meta.Alive):
 					// There is no safe replay suffix to publish. Drop only this
 					// interval, and explicitly fail this attachment instead of
 					// certifying unread bytes as a complete (blank) history.
@@ -520,7 +523,7 @@ func (t *terminal) writeClient(c *client) {
 			if len(events) > 0 {
 				break
 			}
-			if t.closedClients && (c.pos >= t.replay.End() || c.blocked || c.awaitBoundary) {
+			if closed && c.pos >= t.replay.End() {
 				t.mu.Unlock()
 				return // removed, and nothing left this client can take
 			}
