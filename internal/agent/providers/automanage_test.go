@@ -526,6 +526,35 @@ func TestClassifyInPlacePermissionAndColdCacheLaunchPermission(t *testing.T) {
 	if aut != "" || perm.Level != PermissionFull || kit.Source != model.PermissionProfileFull {
 		t.Fatalf("codex explicit bypass: aut=%q perm=%+v kit=%+v", aut, perm, kit)
 	}
+	aut, perm, kit = ClassifyInPlacePermission(m5, []string{"--yolo"}, env)
+	if aut != "" || perm.Level != PermissionFull || perm.From != "profile" || !slices.Equal(perm.Args, []string{"--yolo"}) || kit.Source != model.PermissionProfileFull || kit.Args != "--yolo" {
+		t.Fatalf("codex --yolo: aut=%q perm=%+v kit=%+v", aut, perm, kit)
+	}
+	m5Yolo := mkManifest("ip-yolo-x", "codex", "codex", codexBin, false, nil)
+	m5Yolo.Autonomy = aut
+	if err := store.Create(m5Yolo); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeKit(m5Yolo, nil, kit, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !InPlaceHasVerifiedBypass(m5Yolo, env) {
+		t.Fatal("InPlaceHasVerifiedBypass must accept codex --yolo with PermissionProfileFull kit")
+	}
+	if !ApprovalsBypassed(m5Yolo) {
+		t.Fatal("ApprovalsBypassed must return true for codex --yolo")
+	}
+	m5YoloProfile := mkManifest("ip-yolo-prof-x", "codex", "codex", codexBin, false, []string{"--yolo"})
+	if !InPlaceHasVerifiedBypass(m5YoloProfile, env) {
+		t.Fatal("InPlaceHasVerifiedBypass must accept codex profile with --yolo")
+	}
+	if !ApprovalsBypassed(m5YoloProfile) {
+		t.Fatal("ApprovalsBypassed must return true for codex profile with --yolo")
+	}
+	aut, perm, _ = ClassifyInPlacePermission(m5, []string{"explain --yolo"}, env)
+	if aut != AutonomyWorkspace || perm.Level == PermissionFull {
+		t.Fatalf("codex prompt --yolo spoofed bypass: aut=%q perm=%+v", aut, perm)
+	}
 
 	// 6. Wrapper bypass script -> autonomy == "" + From: "wrapper".
 	m6 := mkManifest("ip-wrap", "claude", "claude-bypass", bypassWrapper, false, nil)

@@ -1976,6 +1976,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 		}
 		origin := p.Originator
 		parent := p.ParentThreadID
+		hasSpawn := false
 		if sb := bytes.TrimSpace(p.Source); len(sb) > 0 {
 			switch sb[0] {
 			case '"':
@@ -1985,11 +1986,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 			case '{':
 				if parent == "" {
 					var src struct {
-						Subagent struct {
-							ThreadSpawn struct {
-								ParentThreadID string `json:"parent_thread_id"`
-							} `json:"thread_spawn"`
-						} `json:"subagent"`
+						Subagent sessionRawJSON `json:"subagent"`
 					}
 					if err := json.Unmarshal(sb, &src); err != nil {
 						var te *json.UnmarshalTypeError
@@ -1997,7 +1994,20 @@ func parseCodexWire(st *fileState, line []byte) bool {
 							return false
 						}
 					}
-					parent = src.Subagent.ThreadSpawn.ParentThreadID
+					if sub := bytes.TrimSpace(src.Subagent); len(sub) > 0 && sub[0] == '{' {
+						var sa struct {
+							ThreadSpawn sessionRawJSON `json:"thread_spawn"`
+						}
+						if err := json.Unmarshal(sub, &sa); err != nil {
+							var te *json.UnmarshalTypeError
+							if errors.As(err, &te) {
+								return false
+							}
+						}
+						if ts := bytes.TrimSpace(sa.ThreadSpawn); len(ts) > 0 && ts[0] == '{' {
+							hasSpawn = true
+						}
+					}
 				}
 			}
 		}
@@ -2015,7 +2025,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 			st.CWD = p.CWD
 		}
 		noteOrigin(st, "codex", origin)
-		st.Root = parent == ""
+		st.Root = parent == "" && !hasSpawn
 		return true
 
 	case "response_item":
@@ -2350,10 +2360,8 @@ func parseCodex(st *fileState, o map[string]any) {
 		}
 		noteOrigin(st, "codex", codexOrigin(p))
 		parent := str(p["parent_thread_id"])
-		if parent == "" {
-			parent = str(nested(p["source"], "subagent", "thread_spawn", "parent_thread_id"))
-		}
-		st.Root = parent == ""
+		spawn := obj(nested(p["source"], "subagent", "thread_spawn"))
+		st.Root = parent == "" && spawn == nil
 	case "response_item":
 		if str(p["type"]) != "message" {
 			return

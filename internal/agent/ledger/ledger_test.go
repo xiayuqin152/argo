@@ -411,3 +411,46 @@ func TestSyncEmptyTurnsReturnsLoadedLedger(t *testing.T) {
 		t.Fatalf("empty sync on existing ledger = %+v %v", l, err)
 	}
 }
+
+func TestSplitRejectsChildItems(t *testing.T) {
+	isolate(t)
+	if _, err := Sync("run-child-split", []model.Entry{turn("u1", "做 A 和 B", time.Now())}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Split("run-child-split", "1", []string{"做 A", "做 B"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Split("run-child-split", "1.1", []string{"A1", "A2"}); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "不能再拆分") {
+		t.Fatalf("Split(1.1) err = %v, want ErrInvalid child rejection", err)
+	}
+	// Missing child ID still reports ErrItemNotFound.
+	if _, err := Split("run-child-split", "1.9", []string{"A1", "A2"}); !errors.Is(err, ErrItemNotFound) {
+		t.Fatalf("Split(1.9) err = %v, want ErrItemNotFound", err)
+	}
+	persisted, err := Load("run-child-split")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted.Items) != 3 {
+		t.Fatalf("persisted items after rejected child split = %+v, want 3 items", persisted.Items)
+	}
+	gotIDs := []string{persisted.Items[0].ID, persisted.Items[1].ID, persisted.Items[2].ID}
+	if !reflect.DeepEqual(gotIDs, []string{"1", "1.1", "1.2"}) {
+		t.Fatalf("persisted IDs = %v, want [1 1.1 1.2]", gotIDs)
+	}
+	if persisted.Items[1].Status != StatusOpen {
+		t.Fatalf("item 1.1 status = %q, want %q", persisted.Items[1].Status, StatusOpen)
+	}
+	// Updating child item 1.1 continues to work normally.
+	updated, err := Update("run-child-split", "1.1", Change{Status: StatusDone, Evidence: "done A"})
+	if err != nil {
+		t.Fatalf("Update(1.1) failed: %v", err)
+	}
+	if updated.Items[1].Status != StatusDone || updated.Items[1].Evidence != "done A" {
+		t.Fatalf("updated 1.1 = %+v", updated.Items[1])
+	}
+	// Splitting a done child item rejects as child item rather than asking to reopen first.
+	if _, err := Split("run-child-split", "1.1", []string{"A1", "A2"}); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "不能再拆分") {
+		t.Fatalf("Split(done 1.1) err = %v, want ErrInvalid child rejection", err)
+	}
+}

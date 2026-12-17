@@ -448,6 +448,9 @@ func Split(run string, id string, texts []string) (Ledger, error) {
 		if it == nil {
 			return fmt.Errorf("%w：没有台账项 %s", ErrItemNotFound, id)
 		}
+		if strings.Contains(id, ".") || it.Parent != "" {
+			return fmt.Errorf("%w：子台账项 %s 不能再拆分", ErrInvalid, id)
+		}
 		if it.Status == StatusDone {
 			return fmt.Errorf("%w：台账项 %s 已标完成，不能拆分；先改回待办", ErrInvalid, id)
 		}

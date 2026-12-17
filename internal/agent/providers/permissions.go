@@ -131,7 +131,7 @@ func profilePermission(p model.Profile, cwd string) (permissionIntent, permissio
 			}
 		case "codex":
 			switch {
-			case a == "--dangerously-bypass-approvals-and-sandbox":
+			case a == "--dangerously-bypass-approvals-and-sandbox" || a == "--yolo":
 				sw.args = append(sw.args, a)
 				mark(false, a)
 			case a == "--full-auto" || a == "--approve-for-me":
@@ -143,8 +143,11 @@ func profilePermission(p model.Profile, cwd string) (permissionIntent, permissio
 				value := ""
 				if i+1 < len(p.Args) {
 					value = p.Args[i+1]
+					i++
+					sw.args = append(sw.args, a, value)
+				} else {
+					sw.args = append(sw.args, a)
 				}
-				sw.args = append(sw.args, a, value)
 				if a == "--sandbox" || a == "-s" {
 					sw.sandbox = value
 				}

@@ -3104,13 +3104,13 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			return
 		}
 		c.answerBoundary(f, a, str(p["type"]))
-		switch kind := str(p["type"]); kind {
+		switch pt := str(p["type"]); pt {
 		case "custom_tool_call", "function_call":
-			c.startCall(f, a, kind, str(p["call_id"]), str(p["turn_id"]), str(p["name"]), str(p["input"]), str(p["arguments"]), at)
+			c.startCall(f, a, pt, str(p["call_id"]), str(p["turn_id"]), str(p["name"]), str(p["input"]), str(p["arguments"]), at)
 		case "custom_tool_call_output", "function_call_output":
-			c.finishCall(f, a, kind, str(p["call_id"]), str(p["turn_id"]), p["output"], at)
+			c.finishCall(f, a, pt, str(p["call_id"]), str(p["turn_id"]), p["output"], at)
 		case "message", "agent_message":
-			if str(p["type"]) == "message" && str(p["role"]) != "user" && str(p["role"]) != "assistant" {
+			if pt == "message" && str(p["role"]) != "user" && str(p["role"]) != "assistant" {
 				return
 			}
 			messageID := str(p["id"])

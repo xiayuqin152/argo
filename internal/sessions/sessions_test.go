@@ -877,3 +877,95 @@ func TestSyncNativeTitleBusyScanGateQueuesRefresh(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 }
+
+func TestCodexThreadSpawnWithoutParentThreadIDIsNonRoot(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	ctx := context.Background()
+	dayDir := filepath.Join(home, ".codex", "sessions", "2026", "11", "20")
+	prompt := `{"type":"response_item","timestamp":"2026-11-20T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}` + "\n"
+
+	rollouts := []struct {
+		name     string
+		id       string
+		meta     string
+		wantRoot bool
+	}{
+		{
+			name:     "root-cli",
+			id:       "0199bbbb-0000-7000-8000-000000000001",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000001","cwd":"/work/repo","source":"cli"}}`,
+			wantRoot: true,
+		},
+		{
+			name:     "subagent-wire-no-parent-id",
+			id:       "0199bbbb-0000-7000-8000-000000000002",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000002","cwd":"/work/repo","source":{"subagent":{"thread_spawn":{"agent_path":"/root/worker"}}}}}`,
+			wantRoot: false,
+		},
+		{
+			name:     "subagent-wire-empty-thread-spawn",
+			id:       "0199bbbb-0000-7000-8000-000000000003",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000003","cwd":"/work/repo","source":{"subagent":{"thread_spawn":{}}}}}`,
+			wantRoot: false,
+		},
+		{
+			name:     "subagent-fallback-no-parent-id",
+			id:       "0199bbbb-0000-7000-8000-000000000004",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000004","cwd":"/work/repo","originator":123,"source":{"subagent":{"thread_spawn":{"agent_path":"/root/worker"}}}}}`,
+			wantRoot: false,
+		},
+		{
+			name:     "root-null-thread-spawn-wire",
+			id:       "0199bbbb-0000-7000-8000-000000000005",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000005","cwd":"/work/repo","source":{"subagent":{"thread_spawn":null}}}}`,
+			wantRoot: true,
+		},
+		{
+			name:     "root-non-object-subagent-wire",
+			id:       "0199bbbb-0000-7000-8000-000000000006",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000006","cwd":"/work/repo","source":{"subagent":"review"}}}`,
+			wantRoot: true,
+		},
+		{
+			name:     "root-null-thread-spawn-fallback",
+			id:       "0199bbbb-0000-7000-8000-000000000007",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000007","cwd":"/work/repo","originator":123,"source":{"subagent":{"thread_spawn":null}}}}`,
+			wantRoot: true,
+		},
+	}
+
+	wantIDs := map[string]bool{}
+	for _, r := range rollouts {
+		writeFile(t, filepath.Join(dayDir, "rollout-"+r.name+".jsonl"), r.meta+"\n"+prompt)
+		if r.wantRoot {
+			wantIDs[r.id] = true
+		}
+		// Verify direct parity between parseLine (wire/fallback) and parseLineObject (untyped).
+		stTyped := &fileState{Engine: "codex"}
+		stUntyped := &fileState{Engine: "codex"}
+		parseLine("codex", stTyped, []byte(r.meta))
+		parseLineObject("codex", stUntyped, []byte(r.meta))
+		if stTyped.Root != r.wantRoot || stUntyped.Root != r.wantRoot {
+			t.Fatalf("%s: Root typed=%v untyped=%v, want %v", r.name, stTyped.Root, stUntyped.Root, r.wantRoot)
+		}
+	}
+
+	list, err := ix.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkIDs := func(label string, got []Session) {
+		t.Helper()
+		if len(got) != len(wantIDs) {
+			t.Fatalf("%s len=%d (%+v), want %d", label, len(got), got, len(wantIDs))
+		}
+		for _, s := range got {
+			if !wantIDs[s.ID] {
+				t.Fatalf("%s leaked non-root session %q", label, s.ID)
+			}
+		}
+	}
+	checkIDs("List", list)
+	snap, _ := ix.Snapshot()
+	checkIDs("Snapshot", snap)
+}
