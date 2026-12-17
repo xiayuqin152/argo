@@ -1249,7 +1249,7 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
   if (!detail) {
     // UT-13: one fixed-height line in the list; everything else is in the
     // member's detail, one click away (the row above opens it).
-    const line = T.compactLine(c, m.history ? [] : preflightLines(c.taskID || c.id));
+    const line = T.compactLine(c, m.history ? [] : preflightLines(c.taskID || c.id, sendScope.hostID));
     return h('div.task-card.compact', { role: 'listitem', 'aria-label': `任务 ${c.id} 的状态与汇报`, title: line.text,
       onclick: () => open(taskMember(c.id)) },
       round ? h('span.tc-badge', { title: familyHint + (c.round === c.rounds ? `这个任务共 ${c.rounds} 轮，这是最新一轮` : `这个任务共 ${c.rounds} 轮，最新一轮是 ${c.latest}`) }, round) : null,
@@ -1350,7 +1350,7 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
   const auto = T.autoLine(c);
   if (auto) card.append(h('div.tc-hint', { title: 'argo task stop <id> 停止自动续跑' }, auto));
   if (r?.summary) card.append(h('div.tc-sum', 'worker 汇报：' + r.summary));
-  if (!m.history) for (const l of preflightLines(c.taskID || c.id)) card.append(h('div.tc-hint.' + l.tone, { title: '审阅台「合并预检」的结果，分支有新提交后重新预检' }, l.text));
+  if (!m.history) for (const l of preflightLines(c.taskID || c.id, sendScope.hostID)) card.append(h('div.tc-hint.' + l.tone, { title: '审阅台「合并预检」的结果，分支有新提交后重新预检' }, l.text));
   if (c.protocolError) card.append(h('div.tc-err.tc-protocol-error', errorView({ message: '报告格式错误', detail: c.protocolError }, '', null, {
     compact: true, copyDetail: c.protocolError,
     copySource: { hostID: sendScope.hostID, workspace: sendScope.wsID, run: c.run, task: c.id },

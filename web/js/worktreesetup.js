@@ -24,6 +24,15 @@ export function statusLabel(st) {
   }
 }
 
+function sleepWithSignal(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 // Poll a worktree's initialisation until it reaches a terminal state. Stops
 // when the caller's signal aborts or the page disappears.
 // `hostApi` is the host the worktree lives on; a wait of minutes must keep
@@ -34,9 +43,10 @@ export async function waitForSetup(path, { signal, onUpdate, interval = 700, hos
     let st;
     try { st = await hostApi.worktreeSetupStatus(path); }
     catch (e) { if (signal?.aborted) return null; throw e; }
+    if (signal?.aborted) return null;
     onUpdate?.(st);
     if (!st || st.state === 'none' || st.state === 'succeeded' || st.state === 'failed' || st.state === 'unknown') return st;
-    await new Promise((r) => setTimeout(r, interval));
+    await sleepWithSignal(interval, signal);
   }
 }
 
@@ -148,21 +158,28 @@ export async function openWorktreeSetup(repoPath, { worktree, hint } = {}) {
   }
   const err = h('div.error-text', { role: 'alert' });
   const log = h('pre.wt-log', { hidden: true, role: 'log' });
+  const trialCtl = new AbortController();
   const trialBtn = h('button.btn.sm', { type: 'button', disabled: !trial || undefined,
     title: trial ? `在 ${trial} 里运行并等待结果` : '先打开这个仓库的工作树，再试运行',
     onclick: async () => {
       err.textContent = '';
       const saved = await save();
-      if (!saved) return;
+      if (!saved || trialCtl.signal.aborted) return;
       trialBtn.disabled = true;
       log.hidden = false;
       log.textContent = '正在初始化…';
       try {
         await hostApi.runWorktreeSetup(trial);
-        const st = await waitForSetup(trial, { onUpdate: (s) => { log.textContent = s.logTail || statusLabel(s); } });
+        if (trialCtl.signal.aborted) return;
+        const st = await waitForSetup(trial, { hostApi, signal: trialCtl.signal, onUpdate: (s) => { log.textContent = s.logTail || statusLabel(s); } });
+        if (!st || trialCtl.signal.aborted) return;
         log.textContent = (st.logTail || '') + `\n\n${statusLabel(st)}${st.error ? '：' + st.error : ''}`;
-        toast(st.state === 'succeeded' ? '初始化完成' : st.state === 'unknown' ? st.error || statusLabel(st) : '初始化失败：' + (st.error || '见日志'), st.state === 'succeeded' ? '' : 'err');
-      } catch (e) { showError(log, e); toastError('试运行失败：', e); }
+        if (hostID === activeHostID()) {
+          toast(st.state === 'succeeded' ? '初始化完成' : st.state === 'unknown' ? st.error || statusLabel(st) : '初始化失败：' + (st.error || '见日志'), st.state === 'succeeded' ? '' : 'err');
+        }
+      } catch (e) {
+        if (!trialCtl.signal.aborted) { showError(log, e); if (hostID === activeHostID()) toastError('试运行失败：', e); }
+      }
       finally { trialBtn.disabled = false; }
     } }, '用当前 worktree 试运行');
   const body = h('div.wt-setup',
@@ -213,11 +230,12 @@ export async function openWorktreeSetup(repoPath, { worktree, hint } = {}) {
   return modal({
     title: '工作树初始化…', draftKey: 'worktree-setup:' + repoPath,
     body,
+    onDispose: () => trialCtl.abort(),
     buttons: [
       { label: '取消', value: null },
       { label: '保存', primary: true, onClick: async () => save() },
     ],
-  });
+  }).finally(() => trialCtl.abort());
 }
 
 // ---------- hint after a worktree is created (FT128-03) ----------

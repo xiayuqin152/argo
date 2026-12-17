@@ -32,6 +32,7 @@ const ALL = (host) => [
   `loom.automation.notices.${host}`, `loom.scheduled.notices.${host}`, `loom.ctxMru.${host}`,
   `loom.hostCatalog.${host}`, `loom.layout.stash.${host}`,
   `loom.agent.profiles.${host}`, // the + menu's CLI catalog of that host (b_merge)
+  `loom.board.mergeInto.${host}`,
 ];
 
 test('only the removed host\'s keys go; another host and window settings stay', () => {
