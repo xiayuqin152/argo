@@ -317,24 +317,39 @@ func walkReplay(ctx context.Context, f *os.File, from, to, lineLimit int64, want
 		line, err := r.ReadSlice('\n')
 		n := int64(len(line))
 		wanted := want(line)
-		if errors.Is(err, bufio.ErrBufferFull) {
+		fragmented := errors.Is(err, bufio.ErrBufferFull)
+		if fragmented {
 			var rest int64
 			rest, err = readRecordLength(r)
 			n += rest
-			if err == nil && wanted && n <= lineLimit {
-				line, err = readChatSpan(ctx, f, at, at+n)
-			}
 		}
-		if errors.Is(err, io.EOF) {
+		tail := errors.Is(err, io.EOF)
+		if tail {
 			if at+n < to {
 				return ErrSourceChanged
 			}
-			break
-		}
-		if err != nil {
+			// Search can include a final JSON object without LF. A byte
+			// window ending inside a longer record is not a physical EOF.
+			info, err := f.Stat()
+			if err != nil {
+				return err
+			}
+			if info.Size() > to {
+				break
+			}
+		} else if err != nil {
 			return err
 		}
 		if wanted && n <= lineLimit {
+			if fragmented {
+				line, err = readChatSpan(ctx, f, at, at+n)
+				if err != nil {
+					return err
+				}
+			}
+			if tail && !json.Valid(line) {
+				break
+			}
 			more, err := visit(at, at+n, line)
 			if err != nil || !more {
 				return err

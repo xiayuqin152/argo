@@ -398,8 +398,8 @@ func TestSessionReaderCommandsLazyAndReuse(t *testing.T) {
 		t.Fatalf("claude user message: cmds=%#v, want nil", cmds)
 	}
 	// Multiple Bash tool_use blocks in one record (including empty id) both resolve accurately.
-	_, steps, _, cmds = cr.Record(decode(`{"type":"assistant","uuid":"a2","timestamp":"2026-11-06T10:00:02Z","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"git status"}},{"type":"tool_use","name":"Bash","input":{"command":"pwd"}}]}}`))
-	if len(steps) != 2 || cmds[0] != "git status" || cmds[1] != "pwd" {
+	_, steps, _, cmds = cr.Record(decode(`{"type":"assistant","uuid":"a2","timestamp":"2026-11-06T10:00:02Z","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"go test ./x -run A"}},{"type":"tool_use","name":"Bash","input":{"command":"go test ./x -run B"}}]}}`))
+	if len(steps) != 2 || steps[0].Text != steps[1].Text || cmds[0] != "go test ./x -run A" || cmds[1] != "go test ./x -run B" {
 		t.Fatalf("claude multi-bash: steps=%+v cmds=%v", steps, cmds)
 	}
 

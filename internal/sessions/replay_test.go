@@ -12,6 +12,96 @@ import (
 	"testing"
 )
 
+func TestHistorySearchSource(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	const row = `{"type":"user","sessionId":"` + sidBusy + `","cwd":"/work","message":{"content":"old"}}` + "\n"
+	path := writeClaudeSession(t, home, sidBusy, row)
+	s, ok, err := ix.Lookup(t.Context(), "claude", sidBusy)
+	if err != nil || !ok {
+		t.Fatalf("lookup: ok=%v err=%v", ok, err)
+	}
+	check := func(opt SearchOptions) {
+		t.Helper()
+		opt.RG = searchRG(t)
+		if res, err := ix.Search(t.Context(), opt); !errors.Is(err, ErrSourceChanged) || len(res.Sessions) != 0 {
+			t.Errorf("search attributed replacement to old session: hits=%d err=%v", len(res.Sessions), err)
+		}
+	}
+	next := strings.Replace(row, "old", "new", 1)
+	// The last term can determine a match even when all snippets are full.
+	writeFile(t, path, strings.Repeat(strings.Replace(row, "old", "old text", 1), 3)+strings.Replace(next, "/work", "/other", 1))
+	check(SearchOptions{Cached: true, Query: "old new"})
+	writeFile(t, path+".new", next)
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	check(SearchOptions{Candidates: []Session{s}, Query: "new"})
+	check(SearchOptions{Cached: true, Query: "new"})
+	check(SearchOptions{Cached: true, IdentitiesOnly: true, Query: "new"})
+	if _, err := s.ReadPageAround(t.Context(), 0); !errors.Is(err, ErrSourceChanged) {
+		t.Errorf("jump into replacement: %v", err)
+	}
+	if _, _, err := s.ReadAll(t.Context()); !errors.Is(err, ErrSourceChanged) {
+		t.Errorf("exported replacement: %v", err)
+	}
+}
+
+func TestHistoryShortReplayRead(t *testing.T) {
+	const row = `{"type":"user","uuid":"q","message":{"content":"one"}}` + "\n"
+	size := int64(len(row))
+	if records, _, err := readAllFrom(t.Context(), "claude", strings.NewReader(row), size+1); !errors.Is(err, ErrSourceChanged) || len(records) != 0 {
+		t.Errorf("export accepted a short read: records=%d err=%v", len(records), err)
+	}
+	path := filepath.Join(t.TempDir(), "replay.jsonl")
+	writeFile(t, path, row)
+	f, _, err := openTranscript(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// Without the LF the first window is valid JSON, but not physical EOF.
+	for end, want := range map[int64]error{size - 1: nil, size + 1: ErrSourceChanged} {
+		err := walkReplay(t.Context(), f, 0, end, maxRecord, func([]byte) bool { return true }, func(_, _ int64, line []byte) (bool, error) {
+			if end < size || string(line) != row {
+				t.Errorf("visited a partial record at %d", end)
+			}
+			return true, nil
+		})
+		if !errors.Is(err, want) {
+			t.Errorf("window end=%d: got %v, want %v", end, err, want)
+		}
+	}
+}
+
+func TestHistorySearchTail(t *testing.T) {
+	const message = `{"type":"response_item","payload":{"type":"message","role":"assistant","content":"needle"}}`
+	const event = `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"reply","content":[{"type":"Text","text":"needle"}]}}}`
+	for _, body := range []string{message, "{}\n" + message, message + "\n" + event, message + "\n" + event[:len(event)-1], event + "\n" + message + strings.Repeat(" ", 300<<10)} {
+		path := filepath.Join(t.TempDir(), "tail.jsonl")
+		writeFile(t, path, body)
+		s := Session{Engine: "codex", Transcript: path}
+		res, err := New(Options{}).Search(t.Context(), SearchOptions{Candidates: []Session{s}, Query: "needle", RG: searchRG(t)})
+		if err != nil || len(res.Sessions) != 1 || len(res.Sessions[0].Matches) != 1 {
+			t.Errorf("search should find one answer: %+v err=%v", res.Sessions, err)
+			continue
+		}
+		offset := res.Sessions[0].Matches[0].Offset
+		p, err := s.ReadPageAround(t.Context(), offset)
+		if err != nil || !slices.Equal(pageTexts(p), []string{"needle"}) || p.Records[0].Offset != offset {
+			t.Errorf("unreadable search hit: %q err=%v", pageTexts(p), err)
+		}
+		records, _, err := ReadAll(t.Context(), s.Engine, path)
+		if err != nil || len(records) != 1 || len(records[0].Entries) != 1 || records[0].Entries[0].Text != "needle" {
+			t.Errorf("export should contain one answer: %d records err=%v", len(records), err)
+		}
+		// A live poll can only advance to a newline, even for valid JSON.
+		end := int64(strings.LastIndexByte(body, '\n') + 1)
+		if p, err := s.ReadPageAfter(t.Context(), end, 1); err != nil || p.End != end || len(p.Records) != 0 {
+			t.Errorf("poll advanced into unfinished line: end=%d err=%v", p.End, err)
+		}
+	}
+}
+
 func TestChatReplaySharedAcrossWindows(t *testing.T) {
 	const answer = `{"type":"assistant","uuid":"a","message":{"content":"answer"}}` + "\n"
 	padding := strings.Repeat(`{"type":"progress","data":"`+strings.Repeat("x", 128)+"\"}\n", 2048)
@@ -309,6 +399,16 @@ func TestCodexReplayHistoryAndSearch(t *testing.T) {
 			}
 			if !slices.Equal(texts, pageTexts(page)) {
 				t.Fatalf("one record per page: messages=%d want %d", len(texts), tc.want)
+			}
+			records, _, err := ReadAll(t.Context(), "codex", path)
+			var exported []string
+			for _, rec := range records {
+				for _, entry := range rec.Entries {
+					exported = append(exported, entry.Text)
+				}
+			}
+			if err != nil || len(exported) != len(texts) {
+				t.Errorf("export messages=%d want %d, err=%v", len(exported), tc.want, err)
 			}
 			res, err := New(Options{}).Search(t.Context(), SearchOptions{Candidates: []Session{{Engine: "codex", Transcript: path}}, Query: "needle", RG: searchRG(t)})
 			if err != nil || len(res.Sessions) != 1 || len(res.Sessions[0].Matches) != tc.want {

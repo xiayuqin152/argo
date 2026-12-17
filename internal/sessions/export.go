@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
@@ -28,15 +29,24 @@ type ExportRecord struct {
 // names its call). Records over 8 MiB are counted in skipped; ctx bounds
 // the read.
 func ReadAll(ctx context.Context, engine, path string) (records []ExportRecord, skipped int, err error) {
-	f, _, size, err := openTranscriptContext(ctx, path)
+	return Session{Engine: engine, Transcript: path}.ReadAll(ctx)
+}
+
+// ReadAll keeps the indexed file identity through the export.
+func (s Session) ReadAll(ctx context.Context) (records []ExportRecord, skipped int, err error) {
+	f, stamp, err := s.openRecord(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer f.Close()
-	if size == 0 {
-		return nil, 0, nil
+	records, skipped, err = readAllFrom(ctx, s.Engine, io.LimitReader(f, stamp.Size), stamp.Size)
+	if err == nil {
+		err = checkSnapshot(f, stamp)
 	}
-	return readAllFrom(ctx, engine, io.LimitReader(f, size), size)
+	if err != nil {
+		return nil, 0, err
+	}
+	return records, skipped, nil
 }
 
 func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) (records []ExportRecord, skipped int, err error) {
@@ -47,6 +57,20 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 		r.Reset(nil)
 		consumeReaderPool.Put(r)
 	}()
+	// Pair native Codex representations in file order. The named half
+	// can follow an anonymous one, so defer dropping copies until EOF.
+	var pairs codexPairs
+	owners := messageOwners{}
+	replays := map[int64]bool{}
+	note := func(at int64, key messageKey) {
+		if key.id == "" {
+			return
+		}
+		if first, ok := owners[key]; ok && first != at {
+			replays[max(first, at)] = true
+		}
+		owners.claim(key, at)
+	}
 	var long bytes.Buffer
 	var seenTools map[messageKey]bool
 	var at int64
@@ -54,76 +78,63 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		chunk, err := r.ReadSlice('\n')
 		start := at
-		var line []byte
-		switch {
-		case err == nil:
-			n := int64(len(chunk))
-			at += n
-			if n <= 1 || !providers.SessionRecordWanted(engine, chunk[:min(len(chunk), pageHead)]) {
-				reader.RecordLink(chunk)
-				continue
-			}
-			line = chunk
-		case errors.Is(err, bufio.ErrBufferFull):
-			n := int64(len(chunk))
-			wanted := providers.SessionRecordWanted(engine, chunk[:min(len(chunk), pageHead)])
-			keep := wanted || reader.NeedsRecordLinks()
-			oversized := false
+		line, err := r.ReadSlice('\n')
+		at += int64(len(line))
+		head := line[:min(len(line), pageHead)]
+		wanted := providers.SessionRecordWanted(engine, head)
+		replay := engine == "codex" && codexReplayRecord(head)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			keep := wanted || replay || reader.NeedsRecordLinks()
 			long.Reset()
 			if keep {
-				long.Write(chunk)
+				long.Write(line)
 			}
 			for errors.Is(err, bufio.ErrBufferFull) {
 				if err := ctx.Err(); err != nil {
 					return nil, 0, err
 				}
-				chunk, err = r.ReadSlice('\n')
-				n += int64(len(chunk))
-				if keep && !oversized {
-					if n > maxRecord {
-						oversized = true
-						long.Reset()
-					} else {
-						long.Write(chunk)
-					}
+				line, err = r.ReadSlice('\n')
+				at += int64(len(line))
+				if keep && at-start <= maxRecord {
+					long.Write(line)
 				}
 			}
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-			if errors.Is(err, io.EOF) {
-				if at+n == size {
-					return records, skipped, nil
-				}
+			line = long.Bytes()
+		}
+		if errors.Is(err, io.EOF) {
+			if at != size {
 				return nil, 0, ErrSourceChanged
 			}
-			if err != nil {
-				return nil, 0, err
+			// Like ripgrep, accept a final JSON object without a newline.
+			// An oversized unfinished tail is outside the skip count.
+			if at-start > maxRecord {
+				break
 			}
-			at += n
-			if !wanted {
-				if !oversized {
-					reader.RecordLink(long.Bytes())
-				}
-				continue
-			}
-			if oversized {
-				skipped++
-				continue
-			}
-			line = long.Bytes()
-		case errors.Is(err, io.EOF):
-			if at+int64(len(chunk)) == size {
-				return records, skipped, nil
-			}
-			return nil, 0, ErrSourceChanged
-		default:
+		} else if err != nil {
 			return nil, 0, err
+		}
+		if at-start > maxRecord {
+			if wanted {
+				skipped++
+			}
+			continue
+		}
+		if !wanted && !replay {
+			reader.RecordLink(line)
+			continue
 		}
 		var o map[string]any
 		if json.Unmarshal(line, &o) != nil {
+			continue
+		}
+		if replay {
+			pairs.observe(start, o, false, note)
+		}
+		if !wanted {
 			continue
 		}
 		if engine == "claude" {
@@ -138,6 +149,9 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 			}
 		}
 		entries, steps, results, commands := reader.Record(o)
+		if engine == "claude" && len(entries) > 0 {
+			note(start, historyKey(engine, o, entries, steps))
+		}
 		if len(entries)+len(steps)+len(results) == 0 {
 			continue
 		}
@@ -145,6 +159,14 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 			entries[i].Images = nil // image data stays in the transcript
 		}
 		records = append(records, ExportRecord{Offset: start, Entries: entries, Steps: steps, Results: results, Commands: commands})
+	}
+	if len(replays) > 0 {
+		for i := range records {
+			if replays[records[i].Offset] {
+				records[i].Entries = nil
+			}
+		}
+		records = slices.DeleteFunc(records, func(r ExportRecord) bool { return len(r.Entries)+len(r.Steps)+len(r.Results) == 0 })
 	}
 	return records, skipped, nil
 }

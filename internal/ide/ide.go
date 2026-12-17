@@ -370,10 +370,12 @@ func (m *Manager) Restore(live map[string]bool) {
 		}
 		path := filepath.Join(sdir, e.Name())
 		var sv saved
-		b, err := os.ReadFile(path)
-		if err == nil {
-			err = json.Unmarshal(b, &sv)
+		b, err := paths.ReadIdentity(path)
+		if err != nil {
+			log.Printf("ide: 无法读取 %s，保留原文件：%v", path, err)
+			continue
 		}
+		err = json.Unmarshal(b, &sv)
 		if err == nil && (sv.Run+".json" != e.Name() || sv.Port <= 0 || sv.Token == "") {
 			err = errors.New("记录不完整")
 		}
@@ -649,7 +651,7 @@ func (m *Manager) sweep() {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		b, err := os.ReadFile(path)
+		b, err := paths.ReadIdentity(path)
 		if err != nil {
 			continue
 		}

@@ -352,10 +352,6 @@ func ReadChatPageAround(ctx context.Context, engine, path string, offset int64) 
 }
 
 func (s Session) readPageAround(ctx context.Context, offset int64, chat bool) (Page, error) {
-	// Zero names the first record here; backward paging uses zero for EOF.
-	if offset == 0 {
-		return s.readPageAfter(ctx, 0, PageMessages, chat, pageScanBytes)
-	}
 	f, stamp, size, err := s.openTranscript(ctx)
 	if err != nil {
 		return Page{}, err
@@ -372,6 +368,20 @@ func (s Session) readPageAround(ctx context.Context, offset int64, chat bool) (P
 	after := Page{Start: offset, End: offset, Size: size, chat: chat, scanLimit: pageScanBytes}
 	if err := readForward(ctx, f, engine, &after, PageMessages); err != nil {
 		return Page{}, err
+	}
+	// A search can land on a valid JSON object at physical EOF. Only the
+	// explicit jump reads it. Live cursors still wait for the newline.
+	if !chat && offset == size && stamp.Size > size && stamp.Size-size <= maxSearchLine {
+		line, err := readChatSpan(ctx, f, size, stamp.Size)
+		if err != nil {
+			return Page{}, err
+		}
+		if rec, ok, err := decodePageRecord(engine, size, line, &after); err != nil {
+			return Page{}, err
+		} else if ok {
+			after.Records = append(after.Records, rec)
+			after.End, after.Size = stamp.Size, stamp.Size
+		}
 	}
 	before.Records = append(before.Records, after.Records...)
 	before.End = after.End
@@ -446,24 +456,27 @@ func (s Session) CheckRecord(f *os.File, info os.FileInfo) error {
 	return nil
 }
 
-func (s Session) openTranscript(ctx context.Context) (*os.File, providers.TranscriptStamp, int64, error) {
+func (s Session) openRecord(ctx context.Context) (*os.File, providers.TranscriptStamp, error) {
 	var stamp providers.TranscriptStamp
 	if err := ctx.Err(); err != nil {
-		return nil, stamp, 0, err
+		return nil, stamp, err
 	}
-	f, err := os.Open(s.Transcript)
+	f, info, err := providers.OpenChangedTranscript(s.Transcript, stamp)
 	if err != nil {
-		return nil, stamp, 0, err
+		return nil, stamp, err
 	}
-	info, err := f.Stat()
-	if err == nil {
-		err = s.CheckRecord(f, info)
-	}
-	if err != nil {
+	if err := s.CheckRecord(f, info); err != nil {
 		f.Close()
+		return nil, stamp, err
+	}
+	return f, providers.StampTranscript(info), nil
+}
+
+func (s Session) openTranscript(ctx context.Context) (*os.File, providers.TranscriptStamp, int64, error) {
+	f, stamp, err := s.openRecord(ctx)
+	if err != nil {
 		return nil, stamp, 0, err
 	}
-	stamp = providers.StampTranscript(info)
 	size := stamp.Size
 	if size == 0 {
 		return f, stamp, 0, nil

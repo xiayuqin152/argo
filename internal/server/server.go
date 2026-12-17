@@ -899,9 +899,10 @@ const (
 )
 
 func effectiveUserTurnsCacheLimits() (maxEntries, maxEntry, maxTotal int) {
-	return perfmode.Pick(userTurnsCacheMaxEntries, ecoUserTurnsCacheMaxEntries),
-		perfmode.Pick(userTurnsCacheMaxEntry, ecoUserTurnsCacheMaxEntry),
-		perfmode.Pick(userTurnsCacheMaxTotal, ecoUserTurnsCacheMaxTotal)
+	if perfmode.IsEco() {
+		return ecoUserTurnsCacheMaxEntries, ecoUserTurnsCacheMaxEntry, ecoUserTurnsCacheMaxTotal
+	}
+	return userTurnsCacheMaxEntries, userTurnsCacheMaxEntry, userTurnsCacheMaxTotal
 }
 
 type userTurnsCacheKey struct {
@@ -921,10 +922,32 @@ type userTurnsCacheEntry struct {
 // userTurnsCache is a zero-value-safe bounded LRU cache of immutable JSON
 // response bodies and strong ETags for /api/terminals/{id}/user-turns.
 type userTurnsCache struct {
-	mu    sync.Mutex
-	items map[userTurnsCacheKey]*userTurnsCacheEntry
-	order list.List
-	total int
+	mu       sync.Mutex
+	items    map[userTurnsCacheKey]*userTurnsCacheEntry
+	order    list.List
+	total    int
+	maxEntry int
+}
+
+func (c *userTurnsCache) remove(ent *userTurnsCacheEntry) {
+	c.total -= len(ent.body)
+	c.order.Remove(ent.elem)
+	delete(c.items, ent.key)
+}
+
+// Apply a smaller mode's limits even if every subsequent poll is a hit.
+func (c *userTurnsCache) trim(maxEntries, maxEntry, maxTotal int) {
+	if maxEntry < c.maxEntry {
+		for _, ent := range c.items {
+			if len(ent.body) > maxEntry {
+				c.remove(ent)
+			}
+		}
+	}
+	c.maxEntry = maxEntry
+	for len(c.items) > maxEntries || c.total > maxTotal {
+		c.remove(c.order.Back().Value.(*userTurnsCacheEntry))
+	}
 }
 
 func (c *userTurnsCache) get(origin terminalAgentIdentity, path string, transcript, auto fileStamp) ([]byte, string, bool) {
@@ -935,6 +958,7 @@ func (c *userTurnsCache) get(origin terminalAgentIdentity, path string, transcri
 	key := userTurnsCacheKey{origin: origin, path: path}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.trim(effectiveUserTurnsCacheLimits())
 	ent, ok := c.items[key]
 	if !ok || ent.transcript != transcript || ent.auto != auto {
 		return nil, "", false
@@ -952,29 +976,15 @@ func (c *userTurnsCache) put(origin terminalAgentIdentity, path string, transcri
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if existing, ok := c.items[key]; ok {
-		c.total -= len(existing.body)
-		c.order.Remove(existing.elem)
-		delete(c.items, key)
+		c.remove(existing)
 	}
 	maxEntries, maxEntry, maxTotal := effectiveUserTurnsCacheLimits()
+	defer c.trim(maxEntries, maxEntry, maxTotal)
 	if len(body) > maxEntry {
 		return
 	}
 	if c.items == nil {
 		c.items = map[userTurnsCacheKey]*userTurnsCacheEntry{}
-	}
-	for len(c.items) >= maxEntries || c.total+len(body) > maxTotal {
-		back := c.order.Back()
-		if back == nil {
-			break
-		}
-		ev := back.Value.(*userTurnsCacheEntry)
-		c.total -= len(ev.body)
-		c.order.Remove(back)
-		delete(c.items, ev.key)
-	}
-	if len(c.items) >= maxEntries || c.total+len(body) > maxTotal {
-		return
 	}
 	ent := &userTurnsCacheEntry{
 		key:        key,
