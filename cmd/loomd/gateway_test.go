@@ -648,3 +648,162 @@ func TestAutostartQuotesExecutableWithSpaces(t *testing.T) {
 		})
 	}
 }
+
+func TestAutostartDaemonReloadFailureCleansUnitAndAllowsCrontabFallback(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := fakeTools(t, true, true)
+	callsPath := filepath.Join(dir, "calls")
+	unitPath := filepath.Join(dir, "config", "systemd", "user", unitName)
+	systemctlPath := filepath.Join(dir, "bin", "systemctl")
+	script := fmt.Sprintf(`#!/bin/sh
+echo systemctl "$@" >> %q
+case "$*" in
+  "--user daemon-reload")
+    echo "daemon-reload failed" >&2
+    exit 11
+    ;;
+  "--user disable %s")
+    echo "disable failed" >&2
+    exit 12
+    ;;
+esac
+`, callsPath, unitName)
+	if err := os.WriteFile(systemctlPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	err := autostartCommand([]string{"enable"})
+	if err == nil {
+		t.Fatal("expected autostart enable to fail when daemon-reload fails")
+	}
+	if !strings.Contains(err.Error(), "daemon-reload") {
+		t.Fatalf("expected daemon-reload error, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "disable") {
+		t.Fatalf("rollback before enable must not invoke systemctl disable: %v", err)
+	}
+	if _, statErr := os.Stat(unitPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %s to be removed on daemon-reload failure, stat err: %v", unitPath, statErr)
+	}
+	calls, err := os.ReadFile(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(calls), "systemctl --user daemon-reload") {
+		t.Fatalf("expected daemon-reload call, got:\n%s", calls)
+	}
+	if strings.Contains(string(calls), "systemctl --user enable "+unitName) || strings.Contains(string(calls), "systemctl --user disable "+unitName) {
+		t.Fatalf("unexpected enable/disable calls:\n%s", calls)
+	}
+
+	// With lingering disabled, a subsequent enable must fall back cleanly to crontab.
+	if err := os.WriteFile(filepath.Join(dir, "bin", "loginctl"), []byte("#!/bin/sh\necho no\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := autostartCommand([]string{"enable"}); err != nil {
+		t.Fatalf("subsequent enable with lingering disabled failed: %v", err)
+	}
+	tab, err := os.ReadFile(filepath.Join(dir, "crontab"))
+	if err != nil {
+		t.Fatalf("expected crontab fallback after cleanup: %v", err)
+	}
+	if !strings.Contains(string(tab), "@reboot ") || !strings.Contains(string(tab), cronMarker) {
+		t.Fatalf("unexpected crontab content:\n%s", tab)
+	}
+	if _, statErr := os.Stat(unitPath); !os.IsNotExist(statErr) {
+		t.Fatalf("unit file unexpectedly recreated on crontab fallback: %v", statErr)
+	}
+}
+
+func TestSwitchUnitRollbackBehavior(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Run("enable failure invokes disable and removes unit when disable succeeds", func(t *testing.T) {
+		dir := fakeTools(t, true, true)
+		callsPath := filepath.Join(dir, "calls")
+		unitPath := filepath.Join(dir, "config", "systemd", "user", unitName)
+		script := fmt.Sprintf(`#!/bin/sh
+echo systemctl "$@" >> %q
+case "$*" in
+  "--user enable %s")
+    echo "enable failed" >&2
+    exit 13
+    ;;
+esac
+`, callsPath, unitName)
+		if err := os.WriteFile(filepath.Join(dir, "bin", "systemctl"), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		err := switchUnit(unitPath, autostartUnit("/usr/local/bin/argo"), false, false)
+		if err == nil || !strings.Contains(err.Error(), "exit status 13") {
+			t.Fatalf("expected enable failure, got: %v", err)
+		}
+		if _, statErr := os.Stat(unitPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected unit removed after successful disable rollback: %v", statErr)
+		}
+		calls, _ := os.ReadFile(callsPath)
+		if !strings.Contains(string(calls), "systemctl --user disable "+unitName) {
+			t.Fatalf("expected rollback to run systemctl disable:\n%s", calls)
+		}
+	})
+
+	t.Run("enable failure preserves unit and reports both errors when disable fails", func(t *testing.T) {
+		dir := fakeTools(t, true, true)
+		callsPath := filepath.Join(dir, "calls")
+		unitPath := filepath.Join(dir, "config", "systemd", "user", unitName)
+		script := fmt.Sprintf(`#!/bin/sh
+echo systemctl "$@" >> %q
+case "$*" in
+  "--user enable %s")
+    echo "enable failed" >&2
+    exit 13
+    ;;
+  "--user disable %s")
+    echo "disable failed" >&2
+    exit 14
+    ;;
+esac
+`, callsPath, unitName, unitName)
+		if err := os.WriteFile(filepath.Join(dir, "bin", "systemctl"), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		err := switchUnit(unitPath, autostartUnit("/usr/local/bin/argo"), false, false)
+		if err == nil || !strings.Contains(err.Error(), "exit status 13") || !strings.Contains(err.Error(), "exit status 14") {
+			t.Fatalf("expected both enable and disable errors, got: %v", err)
+		}
+		if _, statErr := os.Stat(unitPath); statErr != nil {
+			t.Fatalf("expected unit preserved when disable fails: %v", statErr)
+		}
+	})
+
+	t.Run("existing unit preserved when daemon-reload fails", func(t *testing.T) {
+		dir := fakeTools(t, true, true)
+		unitPath := filepath.Join(dir, "config", "systemd", "user", unitName)
+		if err := os.MkdirAll(filepath.Dir(unitPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		content := autostartUnit("/usr/local/bin/argo")
+		if err := os.WriteFile(unitPath, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		script := `#!/bin/sh
+case "$*" in
+  "--user daemon-reload") exit 15;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(dir, "bin", "systemctl"), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		err := switchUnit(unitPath, content, true, false)
+		if err == nil || !strings.Contains(err.Error(), "exit status 15") {
+			t.Fatalf("expected daemon-reload failure, got: %v", err)
+		}
+		got, readErr := os.ReadFile(unitPath)
+		if readErr != nil || string(got) != content {
+			t.Fatalf("expected existing unit preserved, got %q (%v)", got, readErr)
+		}
+	})
+}

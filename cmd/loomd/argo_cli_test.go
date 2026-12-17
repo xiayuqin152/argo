@@ -1528,3 +1528,209 @@ func TestArgoCLIAgentForkRouting(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkspaceDetailsHelpLikeValues(t *testing.T) {
+	setup := func(t *testing.T) chan argocli.Request {
+		t.Helper()
+		cliHome(t)
+		for _, key := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+			t.Setenv(key, "")
+		}
+		srv := control.NewServer()
+		t.Cleanup(func() { srv.Close() })
+		calls := make(chan argocli.Request, 8)
+		srv.Handle("cli.request", func(_ context.Context, req control.Request) (any, error) {
+			var p argocli.Request
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return nil, err
+			}
+			calls <- p
+			if p.Method == "GET" && strings.HasSuffix(p.Path, "/links") {
+				return argocli.Response{Status: 200, Body: json.RawMessage(`{"revision":"rev-1","links":[]}`)}, nil
+			}
+			if p.Method == "GET" && p.Path == "/api/workspaces" {
+				return argocli.Response{Status: 200, Body: json.RawMessage(`[{"id":"--help","status":"active"}]`)}, nil
+			}
+			return argocli.Response{Status: 200, Body: json.RawMessage(`{"ok":true}`)}, nil
+		})
+		socket, err := control.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Listen(socket); err != nil {
+			t.Fatal(err)
+		}
+		return calls
+	}
+
+	drain := func(ch chan argocli.Request) []argocli.Request {
+		var out []argocli.Request
+		for {
+			select {
+			case req := <-ch:
+				out = append(out, req)
+			default:
+				return out
+			}
+		}
+	}
+
+	t.Run("notes set --text --help reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		var out, errOut strings.Builder
+		if err := argoCLI([]string{"workspace", "notes", "set", "ws-1", "--text", "--help"}, strings.NewReader(""), &out, &errOut); err != nil {
+			t.Fatalf("argoCLI returned error: %v (stderr=%q)", err, errOut.String())
+		}
+		reqs := drain(calls)
+		if len(reqs) != 2 || reqs[0].Method != "GET" || reqs[0].Path != "/api/workspaces/ws-1/links" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+		if reqs[1].Method != "PUT" || reqs[1].Path != "/api/workspaces/ws-1/notes" || reqs[1].IfMatch != "rev-1" {
+			t.Fatalf("unexpected write request: %+v", reqs[1])
+		}
+		var body map[string]any
+		if err := json.Unmarshal(reqs[1].Body, &body); err != nil || body["text"] != "--help" {
+			t.Fatalf("write body = %s (%v), want text=--help", reqs[1].Body, err)
+		}
+	})
+
+	t.Run("notes set --text -h reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		var out strings.Builder
+		if err := argoCLI([]string{"workspace", "notes", "set", "ws-1", "--text", "-h", "--force"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI returned error: %v", err)
+		}
+		reqs := drain(calls)
+		if len(reqs) != 1 || reqs[0].Method != "PUT" || reqs[0].Path != "/api/workspaces/ws-1/notes" || reqs[0].IfMatch != "*" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(reqs[0].Body, &body); err != nil || body["text"] != "-h" {
+			t.Fatalf("write body = %s (%v), want text=-h", reqs[0].Body, err)
+		}
+	})
+
+	t.Run("notes set --file -h reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		work := t.TempDir()
+		t.Chdir(work)
+		if err := os.WriteFile(filepath.Join(work, "-h"), []byte("note from -h file"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		if err := argoCLI([]string{"workspace", "notes", "set", "ws-1", "--file", "-h", "--force"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI returned error: %v", err)
+		}
+		reqs := drain(calls)
+		if len(reqs) != 1 || reqs[0].Method != "PUT" || reqs[0].Path != "/api/workspaces/ws-1/notes" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(reqs[0].Body, &body); err != nil || body["text"] != "note from -h file" {
+			t.Fatalf("write body = %s (%v), want file content", reqs[0].Body, err)
+		}
+	})
+
+	t.Run("links add --title -h reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		var out strings.Builder
+		if err := argoCLI([]string{"workspace", "links", "add", "ws-1", "--kind", "doc", "--title", "-h", "--url", "https://example.com/doc", "--force"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI returned error: %v", err)
+		}
+		reqs := drain(calls)
+		if len(reqs) != 1 || reqs[0].Method != "POST" || reqs[0].Path != "/api/workspaces/ws-1/links" || reqs[0].IfMatch != "*" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(reqs[0].Body, &body); err != nil || body["title"] != "-h" || body["kind"] != "doc" || body["url"] != "https://example.com/doc" {
+			t.Fatalf("write body = %s (%v)", reqs[0].Body, err)
+		}
+	})
+
+	t.Run("links remove -- --help reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		var out strings.Builder
+		if err := argoCLI([]string{"workspace", "links", "remove", "ws-1", "--", "--help"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI returned error: %v", err)
+		}
+		reqs := drain(calls)
+		if len(reqs) != 2 || reqs[0].Method != "GET" || reqs[1].Method != "DELETE" || reqs[1].Path != "/api/workspaces/ws-1/links/--help" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+	})
+
+	t.Run("status get -- --help reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		var out strings.Builder
+		if err := argoCLI([]string{"workspace", "status", "get", "--", "--help"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI returned error: %v", err)
+		}
+		reqs := drain(calls)
+		if len(reqs) != 1 || reqs[0].Method != "GET" || reqs[0].Path != "/api/workspaces" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+		if !strings.Contains(out.String(), `"--help"`) {
+			t.Fatalf("unexpected output: %q", out.String())
+		}
+	})
+
+	t.Run("genuine help flags print help and return flag.ErrHelp", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"workspace", "notes", "set", "--help"},
+			{"workspace", "notes", "set", "ws-1", "--text", "ok", "--help"},
+			{"workspace", "notes", "set", "ws-1", "--text", "-h", "--help"},
+			{"workspace", "links", "add", "ws-1", "--title", "-h", "-h"},
+			{"workspace", "links", "remove", "ws-1", "--help"},
+			{"workspace", "status", "get", "--help"},
+		} {
+			calls := setup(t)
+			var out strings.Builder
+			err := argoCLI(args, strings.NewReader(""), &out, io.Discard)
+			if !errors.Is(err, flag.ErrHelp) {
+				t.Fatalf("argoCLI(%v) err = %v, want flag.ErrHelp", args, err)
+			}
+			if out.String() != argoWorkspaceDetailsHelp {
+				t.Fatalf("argoCLI(%v) help = %q, want argoWorkspaceDetailsHelp", args, out.String())
+			}
+			if reqs := drain(calls); len(reqs) != 0 {
+				t.Fatalf("argoCLI(%v) unexpectedly sent %d requests", args, len(reqs))
+			}
+		}
+	})
+
+	t.Run("invalid flag on known subcommand with --help is rejected", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"workspace", "notes", "get", "--title", "x", "--help"},
+			{"workspace", "status", "get", "--force", "--help"},
+		} {
+			calls := setup(t)
+			var out strings.Builder
+			err := argoCLI(args, strings.NewReader(""), &out, io.Discard)
+			if err == nil || errors.Is(err, flag.ErrHelp) || control.ExitCode(err) != 2 {
+				t.Fatalf("argoCLI(%v) err = %v (exit %d), want exit 2 usage error", args, err, control.ExitCode(err))
+			}
+			if reqs := drain(calls); len(reqs) != 0 {
+				t.Fatalf("argoCLI(%v) unexpectedly sent %d requests", args, len(reqs))
+			}
+		}
+	})
+
+	t.Run("unknown subcommand with help-like value returns subcommand suggestion", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"workspace", "notes", "bogus", "--text", "--help"},
+			{"workspace", "links", "bogus", "--title", "-h"},
+			{"workspace", "notes", "bogus", "--", "--help"},
+			{"workspace", "status", "set", "ws-1", "--status", "completed", "--help"},
+		} {
+			calls := setup(t)
+			var out strings.Builder
+			err := argoCLI(args, strings.NewReader(""), &out, io.Discard)
+			if err == nil || errors.Is(err, flag.ErrHelp) || control.ExitCode(err) != 2 || !strings.Contains(err.Error(), "未知命令") {
+				t.Fatalf("argoCLI(%v) err = %v (exit %d), want suggestSubcommandError", args, err, control.ExitCode(err))
+			}
+			if reqs := drain(calls); len(reqs) != 0 {
+				t.Fatalf("argoCLI(%v) unexpectedly sent %d requests", args, len(reqs))
+			}
+		}
+	})
+}
