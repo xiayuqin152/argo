@@ -9,7 +9,8 @@ import { loomdBinary, shotsDir } from './e2e-args.mjs';
 const argv = process.argv.slice(2);
 const out = shotsDir(argv, '/tmp/argo-claude-dialog');
 fs.mkdirSync(out, { recursive: true });
-const fixture = createFixture({ binary: loomdBinary(argv), out, prefix: 'argo-claude-dialog-' });
+const bin = loomdBinary(argv);
+const fixture = createFixture({ binary: bin, out, prefix: 'argo-claude-dialog-' });
 const { ok, wait, envFor, startHost, project, launchBrowser, openPage, cleanup, token } = fixture;
 const host = envFor('local');
 const cwd = path.join(host.work, 'sample');
@@ -37,6 +38,140 @@ try {
   fs.mkdirSync(binDir, { recursive: true });
   host.env.PATH = `${binDir}:${host.env.PATH}`;
   const cliPath = path.join(binDir, 'claude');
+  const multiCliPath = path.join(binDir, 'fake-claude-multi');
+  fs.writeFileSync(multiCliPath, `#!/usr/bin/env python3\nLOOMD = ${JSON.stringify(bin)}\n` + String.raw`import json, os, pathlib, subprocess, sys, time, tty
+
+args = sys.argv[1:]
+if '--version' in args or '--help' in args or not os.isatty(0):
+    print('2.1.332 (Claude Code)')
+    sys.exit(0)
+sid = '92111111-2222-4333-8444-888888888888'
+for i, a in enumerate(args):
+    if a == '--session-id' and i + 1 < len(args):
+        sid = args[i + 1]
+
+home = pathlib.Path(os.environ['HOME'])
+cwd = os.getcwd()
+
+def hook(payload):
+    subprocess.run([LOOMD, 'hook'], input=json.dumps(payload).encode(), check=True)
+
+tty.setraw(0)
+hook({'hook_event_name': 'SessionStart', 'source': 'startup', 'session_id': sid, 'cwd': cwd})
+hook({
+    'hook_event_name': 'PreToolUse',
+    'session_id': sid,
+    'cwd': cwd,
+    'tool_use_id': 'toolu_multi_ask',
+    'tool_name': 'AskUserQuestion',
+    'tool_input': {
+        'questions': [
+            {
+                'header': '升级免密',
+                'question': '采用哪种本地凭据方案？',
+                'multiSelect': False,
+                'options': [
+                    {'label': '本地 0600 存储', 'description': '升级零弹窗'},
+                    {'label': '保留旧钥匙串', 'description': '每次升级输密码'},
+                ],
+            },
+            {
+                'header': '版本收口',
+                'question': '是否一并合入剩余切片？',
+                'multiSelect': False,
+                'options': [
+                    {'label': '仅发当前项', 'description': '分批处理'},
+                    {'label': '一并收口发布', 'description': '完整收敛'},
+                ],
+            },
+        ],
+    },
+})
+
+q1 = (
+    '\x1b[2J\x1b[H'
+    '❯ 请确认方案\r\n'
+    '────────────────────────────────────────────────────ultracode─\r\n'
+    '←  ☐ 升级免密  ☐ 版本收口  ✔ Submit  →\r\n\r\n'
+    '采用哪种本地凭据方案？\r\n\r\n'
+    '❯ 1. 本地 0600 存储\r\n'
+    '     升级零弹窗\r\n'
+    '  2. 保留旧钥匙串\r\n'
+    '     每次升级输密码\r\n'
+    '  3. Type something.\r\n'
+    'Enter to select · Tab/Arrow keys to navigate · Esc to cancel'
+)
+sys.stdout.write(q1)
+sys.stdout.flush()
+(home / 'multi-q1-ready').write_text('1')
+
+c1 = os.read(0, 16).decode('utf-8', 'replace')
+# Real Ink drops multi-character chunks like "11"; require exact 1-char key.
+if len(c1) != 1:
+    (home / 'multi-error').write_text(f'q1 expected 1 char, got {c1!r}')
+    time.sleep(30)
+    sys.exit(1)
+
+q2 = (
+    '\x1b[2J\x1b[H'
+    '❯ 请确认方案\r\n'
+    '────────────────────────────────────────────────────ultracode─\r\n'
+    '←  ☒ 升级免密  ☐ 版本收口  ✔ Submit  →\r\n\r\n'
+    '是否一并合入剩余切片？\r\n\r\n'
+    '❯ 1. 仅发当前项\r\n'
+    '     分批处理\r\n'
+    '  2. 一并收口发布\r\n'
+    '     完整收敛\r\n'
+    '  3. Type something.\r\n'
+    'Enter to select · Tab/Arrow keys to navigate · Esc to cancel'
+)
+sys.stdout.write(q2)
+sys.stdout.flush()
+(home / 'multi-q2-ready').write_text(c1)
+
+c2 = os.read(0, 16).decode('utf-8', 'replace')
+if len(c2) != 1:
+    (home / 'multi-error').write_text(f'q2 expected 1 char (never "21"), got {c2!r}')
+    time.sleep(30)
+    sys.exit(1)
+
+review = (
+    '\x1b[2J\x1b[H'
+    '❯ 请确认方案\r\n'
+    '────────────────────────────────────────────────────ultracode─\r\n'
+    '←  ☒ 升级免密  ☒ 版本收口  ✔ Submit  →\r\n\r\n'
+    'Review your answers\r\n\r\n'
+    ' ● 采用哪种本地凭据方案？\r\n'
+    '   → 本地 0600 存储\r\n'
+    ' ● 是否一并合入剩余切片？\r\n'
+    '   → 一并收口发布\r\n\r\n'
+    'Ready to submit your answers?\r\n\r\n'
+    '❯ 1. Submit answers\r\n'
+    '  2. Cancel\r\n'
+)
+sys.stdout.write(review)
+sys.stdout.flush()
+
+c3 = os.read(0, 16).decode('utf-8', 'replace')
+(home / 'multi-steps').write_text(f'{c1},{c2},{c3}')
+hook({'hook_event_name': 'PostToolUse', 'session_id': sid, 'cwd': cwd, 'tool_use_id': 'toolu_multi_ask', 'tool_name': 'AskUserQuestion'})
+hook({'hook_event_name': 'Stop', 'session_id': sid, 'cwd': cwd})
+sys.stdout.write(
+    '\x1b[2J\x1b[H'
+    '● 已收到两项确认。\r\n'
+    '────────────────────────────────────────────────────ultracode─\r\n'
+    '❯ \r\n'
+    '──────────────────────────────────────────────────────────────\x1b[1A\x1b[3G'
+)
+sys.stdout.flush()
+time.sleep(30)
+`, { mode: 0o755 });
+  const cfgDir = path.join(host.env.XDG_CONFIG_HOME, 'loom');
+  fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({
+    gateway: { listen: '127.0.0.1:0' },
+    profiles: [{ name: 'MultiAskClaude', engine: 'claude', command: multiCliPath }],
+  }), { mode: 0o600 });
   fs.writeFileSync(cliPath, String.raw`#!/usr/bin/env python3
 import os, sys, tty, time, pathlib
 if '--version' in sys.argv or '--help' in sys.argv:
@@ -119,6 +254,32 @@ time.sleep(30)
   ok(received === '1', `clicking Yes sent exact digit '1', got ${JSON.stringify(received)}`);
 
   await until(`!document.querySelector('.chat-question')`, 'dialog card dismissed after terminal returned to idle prompt');
+
+  // Part 2: Managed Claude 2-question AskUserQuestion (verifies Q1 -> Q2 tab
+  // transition without hooks and 2-step separate PTY writes on final Review submit).
+  const launched = await ev(`__loom.term.newAgent('MultiAskClaude', ${JSON.stringify(cwd)})`);
+  ok(!!launched?.id, `managed MultiAskClaude launched (${launched?.id})`);
+  await ev(`__loom.term.focusTerminal(${JSON.stringify(launched.id)})`);
+  await wait(() => fs.existsSync(path.join(host.env.HOME, 'multi-q1-ready')), 'managed Q1 rendered on PTY');
+
+  await until(`document.querySelector('.chat-question .chat-ask-step')?.textContent?.trim() === '第 1/2 题'`, 'ChatUI renders Q1 step badge');
+  const q1Opts = await ev(`[...document.querySelectorAll('.chat-question [data-ask-role="opt"]')].map(b => b.textContent.trim())`);
+  ok(q1Opts.length === 2 && q1Opts[0] === '本地 0600 存储', `Q1 options rendered: ${JSON.stringify(q1Opts)}`);
+
+  await ev(`document.querySelectorAll('.chat-question [data-ask-role="opt"]')[0].click()`);
+  await wait(() => fs.existsSync(path.join(host.env.HOME, 'multi-q2-ready')), 'PTY received Q1 answer and rendered Q2');
+  await until(`document.querySelector('.chat-question .chat-ask-step')?.textContent?.trim() === '第 2/2 题'`, 'ChatUI advances to Q2 without stalling');
+
+  const q2Opts = await ev(`[...document.querySelectorAll('.chat-question [data-ask-role="opt"]')].map(b => b.textContent.trim())`);
+  ok(q2Opts.length === 2 && q2Opts[1] === '一并收口发布', `Q2 options rendered: ${JSON.stringify(q2Opts)}`);
+  await ev(`document.querySelectorAll('.chat-question [data-ask-role="opt"]')[1].click()`);
+
+  await wait(() => fs.existsSync(path.join(host.env.HOME, 'multi-steps')) || fs.existsSync(path.join(host.env.HOME, 'multi-error')), 'PTY completed final answer + Review submit');
+  ok(!fs.existsSync(path.join(host.env.HOME, 'multi-error')), `no multi-byte Ink chunk error (${fs.existsSync(path.join(host.env.HOME, 'multi-error')) ? fs.readFileSync(path.join(host.env.HOME, 'multi-error'), 'utf8') : 'clean'})`);
+  const steps = fs.readFileSync(path.join(host.env.HOME, 'multi-steps'), 'utf8');
+  ok(steps === '1,2,1', `separate PTY writes for Q1 ('1'), Q2 ('2'), and Review submit ('1'): got ${JSON.stringify(steps)}`);
+
+  await until(`!document.querySelector('.chat-question')`, 'managed multi-question card dismissed after Stop');
   ok(errors.length === 0, `zero runtime exceptions (${errors.join('; ')})`);
   console.log('PASS e2e-chat-claude-dialog');
 } finally {
