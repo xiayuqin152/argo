@@ -79,10 +79,10 @@ function privatePath(value, { registered = false } = {}) {
   throw new Error(`test resource has no private owner directory: ${value}`);
 }
 
-function allocShortHCSocket(preferDir) {
+function allocShortHCSocket(preferDir, usedSockets = new Set()) {
   if (preferDir) {
     const cand = path.join(preferDir, 'hc.sock');
-    if (Buffer.byteLength(cand) <= MAX_TEST_HC_SOCKET_LEN) return { sock: cand, extraDir: null };
+    if (!usedSockets.has(cand) && Buffer.byteLength(cand) <= MAX_TEST_HC_SOCKET_LEN) return { sock: cand, extraDir: null };
   }
   for (const root of allowedTempRoots()) {
     const dir = fs.realpathSync(fs.mkdtempSync(path.join(root, 'ahc-')));
@@ -369,12 +369,13 @@ export function trackTestEnv(env, { root } = {}) {
       if (!entry.paths.includes(commonRoot)) entry.paths.push(commonRoot);
     }
   }
-  if (env !== process.env && (!env.ARGO_HC_SOCKET || env.ARGO_HC_SOCKET === process.env.ARGO_HC_SOCKET || (state.inheritedHCSocket && env.ARGO_HC_SOCKET === state.inheritedHCSocket))) {
+  const otherUsedSockets = new Set(state.entries.filter(other => other !== entry).flatMap(other => other.hcSockets || []));
+  if (env !== process.env && (!env.ARGO_HC_SOCKET || env.ARGO_HC_SOCKET === process.env.ARGO_HC_SOCKET || (state.inheritedHCSocket && env.ARGO_HC_SOCKET === state.inheritedHCSocket) || otherUsedSockets.has(env.ARGO_HC_SOCKET))) {
     const existingSock = entry.hcSockets[0];
     if (existingSock) {
       env.ARGO_HC_SOCKET = existingSock;
     } else {
-      const { sock, extraDir } = allocShortHCSocket(commonRoot);
+      const { sock, extraDir } = allocShortHCSocket(commonRoot, otherUsedSockets);
       env.ARGO_HC_SOCKET = sock;
       entry.hcSockets.push(sock);
       if (extraDir && !entry.paths.includes(extraDir)) entry.paths.push(extraDir);

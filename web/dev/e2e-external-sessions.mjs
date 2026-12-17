@@ -214,7 +214,7 @@ try {
 
   const cachedAttention = await api('GET', '/api/attention');
   const cachedAgent = cachedAttention.agents.find((a) => a.run === `external:${JSON.stringify(['claude', secondary[0].id])}`);
-  ok(cachedAgent?.cacheTokens === 412000 && cachedAgent?.cacheTTLSeconds === 300 && cachedAgent.cacheExpiresAt === cacheUntil, 'needs-you snapshot carries inferred expiry and input size');
+  ok(cachedAgent?.cacheTokens === 412000 && cachedAgent?.cacheTTLSeconds === 300 && Date.parse(cachedAgent.cacheExpiresAt) === Date.parse(cacheUntil), 'needs-you snapshot carries inferred expiry and input size');
   await ev(`window.keptExternalRow = document.querySelector(${JSON.stringify(row)}); keptExternalRow.click()`);
   await wait(() => ev(`document.querySelector('.session-view-pane')?.textContent.includes('EXTERNAL_TRANSCRIPT_VISIBLE')`), 'read-only transcript');
   ok(await ev(`document.querySelector('.session-view-pane').textContent.includes('其他会话 · 只读') && !document.querySelector('.session-view-pane textarea, .session-view-pane input')`), 'row opens read-only transcript without an input');

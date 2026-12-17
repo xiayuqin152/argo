@@ -142,7 +142,7 @@ try {
     });
 
     await check('modules loaded later bring hashed stylesheets that apply', async () => {
-      const lazy = ['review', 'checkpoints', 'fork', 'worktrees', 'race', 'delivery', 'code-context', 'quickcommands', 'vscode', 'ext-api'];
+      const lazy = ['review', 'checkpoints', 'fork', 'worktrees', 'race', 'delivery', 'code-context', 'quickcommands', 'code-view', 'ext-api'];
       const failedImports = await page.evaluate(async (names) => {
         const bad = [];
         for (const n of names) { try { await import(`/js/${n}.js`); } catch (e) { bad.push(`${n}: ${e.message}`); } }
@@ -152,12 +152,12 @@ try {
       await sleep(500);
       const links = await page.evaluate(() => [...document.querySelectorAll('link[rel="stylesheet"]')].map((l) => ({ href: l.getAttribute('href'), loaded: !!l.sheet })));
       assert.ok(links.some((l) => /^\/css\/boot\.css\?v=[0-9a-f]{24}$/.test(l.href) && l.loaded), `missing bundled /css/boot.css in ${JSON.stringify(links)}`);
-      assert.ok(links.length >= 5, `only ${links.length} stylesheets`);
+      assert.ok(links.length >= 4, `only ${links.length} stylesheets`);
       assert.deepEqual(links.filter((l) => !/\?v=[0-9a-f]{24}$/.test(l.href)).map((l) => l.href), [], 'a stylesheet at a plain path');
       assert.deepEqual(links.filter((l) => !l.loaded).map((l) => l.href), [], 'a stylesheet that did not load');
       const dynamic = await page.evaluate(() => [...document.querySelectorAll('link[data-loom]')].map((l) => l.dataset.loom));
-      assert.ok(dynamic.length >= 4, `only ${dynamic.length} script-added stylesheets: ${dynamic}`);
-      for (const deferred of ['review', 'checkpoints', 'fork', 'worktrees', 'race', 'code-context', 'quickcommands']) {
+      assert.ok(dynamic.length >= 3, `only ${dynamic.length} script-added stylesheets: ${dynamic}`);
+      for (const deferred of ['review', 'checkpoints', 'fork', 'worktrees', 'race', 'code-context', 'quickcommands', 'code-view']) {
         assert.ok(!dynamic.includes(deferred), `deferred stylesheet ${deferred} should not load on bare module import`);
       }
     });
