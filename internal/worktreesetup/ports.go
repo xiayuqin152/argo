@@ -107,6 +107,14 @@ func EnvForDir(dir string) []string {
 	if err != nil || !c.Worktree {
 		return nil
 	}
+	return c.Env()
+}
+
+// Env returns the ARGO_* environment entries for an already resolved checkout.
+func (c Checkout) Env() []string {
+	if !c.Worktree {
+		return nil
+	}
 	status := c.summary()
 	if status.State == StateNone || status.Port == 0 {
 		return nil

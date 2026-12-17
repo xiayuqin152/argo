@@ -43,6 +43,9 @@ type TaskWorktree struct {
 	// changes are measured from the merge-base of Base and Branch at read
 	// time: such branches are often reset onto a newer base between rounds.
 	Adopted bool `json:"adopted,omitempty"`
+	// Legacy task records can be bound only after checking repo and branch.
+	// statefile:discard-safe task-meta: 旧版丢弃后回退按路径、仓库、分支与 git_dir 核对归属并在下次使用时补回检出身份，不扩大权限或误删替换工作树。
+	CheckoutID string `json:"checkout_id,omitempty"`
 }
 
 func (w *TaskWorktree) recordCheckout() error {
@@ -172,7 +175,11 @@ func planAdoptedWorktree(dir, base string) (*TaskWorktree, error) {
 	if err != nil || commit == "" {
 		return nil, fmt.Errorf("分支 %s 和 base %s 没有共同祖先；用 --base 指定它的来源分支", branch, base)
 	}
-	w := &TaskWorktree{Repo: repo, Branch: branch, Base: base, BaseCommit: commit, Path: dir, Adopted: true}
+	id, err := gitx.WorktreeID(dir)
+	if err != nil {
+		return nil, err
+	}
+	w := &TaskWorktree{Repo: repo, Branch: branch, Base: base, BaseCommit: commit, Path: dir, Adopted: true, CheckoutID: id}
 	if err := w.recordCheckout(); err != nil {
 		return nil, err
 	}
@@ -386,6 +393,16 @@ func worktreeMutationLockKey(dir string) string {
 // of one repository shares the lock. A path outside any repository falls back
 // to its clean spelling, which still serializes callers for that path.
 func LockWorktreeMutation(dir string) (func(), error) {
+	return lockWorktree(context.Background(), dir, syscall.LOCK_EX)
+}
+
+// HoldWorktree lets concurrent launches share a checkout while excluding
+// removal until their terminals are visible.
+func HoldWorktree(ctx context.Context, dir string) (func(), error) {
+	return lockWorktree(ctx, dir, syscall.LOCK_SH)
+}
+
+func lockWorktree(ctx context.Context, dir string, mode int) (func(), error) {
 	key := worktreeMutationLockKey(dir)
 	tasks, err := TasksDir()
 	if err != nil {
@@ -400,13 +417,7 @@ func LockWorktreeMutation(dir string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			break
-		}
-	}
-	if err != nil {
+	if err := flockTask(ctx, f, mode); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -416,50 +427,24 @@ func LockWorktreeMutation(dir string) (func(), error) {
 	}, nil
 }
 
-// branchCheckedOut reports whether branch is the current branch of any
-// registered worktree. An unreadable listing fails closed.
-func branchCheckedOut(repo, branch string) bool {
-	out, err := gitTrim(repo, "worktree", "list", "--porcelain")
-	if err != nil {
-		return true
-	}
-	for _, line := range strings.Split(out, "\n") {
-		if strings.TrimSpace(line) == "branch refs/heads/"+branch {
-			return true
-		}
-	}
-	return false
-}
-
 func createTaskWorktree(w *TaskWorktree) error {
-	if err := os.MkdirAll(filepath.Dir(w.Path), 0700); err != nil {
-		return err
-	}
+	ctx := context.Background()
 	existed := gitx.BranchExists(w.Repo, w.Branch)
-	_, statErr := os.Lstat(w.Path)
-	dirExisted := statErr == nil
-	err := gitx.AddWorktree(context.Background(), w.Repo, w.Path, []string{"-b", w.Branch, w.Path, w.BaseCommit}, w.Sparse)
+	id, err := gitx.AddWorktreeID(ctx, w.Repo, w.Path, []string{"-b", w.Branch, w.Path, w.BaseCommit}, w.Sparse)
+	w.CheckoutID = id
 	if err != nil {
-		// A sparse worktree is created in three steps: git may have made the
-		// checkout before the sparse set or the checkout failed. Remove only
-		// what this call created: a directory that was not there before.
-		// `git worktree remove` refuses a directory it does not know, so a
-		// concurrent one is never deleted here.
-		if !dirExisted {
-			if _, statErr := os.Lstat(w.Path); statErr == nil {
-				_, _ = gitx.Run(context.Background(), w.Repo, nil, "worktree", "remove", "--force", w.Path)
+		// Only a later sparse step can fail with an identified checkout.
+		if id != "" {
+			cleanupErr := checkReusableWorktree(w)
+			if cleanupErr == nil {
+				_, cleanupErr = gitx.Run(ctx, w.Repo, nil, "worktree", "remove", "--force", w.Path)
 			}
-		}
-		// git may have created the branch before the directory failed. Delete
-		// only a branch this call actually created (it did not exist before
-		// the add), still sitting at the base commit and checked out nowhere.
-		// A branch that already existed belongs to another start or the user.
-		if !existed && gitx.BranchExists(w.Repo, w.Branch) && !branchCheckedOut(w.Repo, w.Branch) {
-			if tip, tipErr := gitTrim(w.Repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+w.Branch); tipErr == nil && tip == w.BaseCommit {
-				_, _ = gitx.Run(context.Background(), w.Repo, nil, "branch", "-D", "--", w.Branch)
+			if cleanupErr == nil && !existed {
+				_, cleanupErr = gitx.DeleteCreatedBranchFor(ctx, w.Repo, w.Branch, w.BaseCommit, w.CheckoutID)
 			}
+			err = errors.Join(err, cleanupErr)
 		}
-		return fmt.Errorf("为 %s 创建 worktree 失败：%v", w.Repo, err)
+		return fmt.Errorf("为 %s 创建 worktree 失败：%w", w.Repo, err)
 	}
 	if !existed {
 		// WF-10: the task's review compares against the commit it started from.
@@ -474,6 +459,9 @@ func createTaskWorktree(w *TaskWorktree) error {
 // freshly created checkout. A failure is explicit and includes the log tail;
 // the caller removes the worktree and never starts the Agent.
 func prepareTaskWorktree(w *TaskWorktree, skip bool) error {
+	if err := gitx.CheckWorktreeID(w.Path, w.CheckoutID); err != nil {
+		return err
+	}
 	if err := w.recordCheckout(); err != nil {
 		return err
 	}
@@ -529,7 +517,7 @@ func rollbackTaskWorktreeLocked(w *TaskWorktree) error {
 	// table or running setup keeps the directory for the user to inspect. Run
 	// this before the archive and shared-link detach so a refusal leaves the
 	// checkout exactly as it was.
-	if err := checkRollbackWorktreeUse(w.Path); err != nil {
+	if err := checkRollbackWorktreeUse(w); err != nil {
 		return err
 	}
 	if err := worktreesetup.BeforeRemove(w.Path); err != nil {
@@ -537,10 +525,10 @@ func rollbackTaskWorktreeLocked(w *TaskWorktree) error {
 	}
 	// The archive can take time. A setup or outside process that appeared
 	// while it ran needs the same refusal before any shared links are detached.
-	if err := checkRollbackWorktreeUse(w.Path); err != nil {
+	if err := checkRollbackWorktreeUse(w); err != nil {
 		return err
 	}
-	if err := worktreesetup.DetachSharedLinks(w.Path); err != nil {
+	if err := w.detachShared(); err != nil {
 		return err
 	}
 	if _, err := gitx.Run(context.Background(), w.Repo, nil, "worktree", "remove", "--force", w.Path); err != nil {
@@ -548,10 +536,12 @@ func rollbackTaskWorktreeLocked(w *TaskWorktree) error {
 			return fmt.Errorf("回滚：工作树 %s 没能删除：%v", w.Path, err)
 		}
 	}
-	_ = worktreesetup.Release(w.Path)
+	if err := worktreesetup.Release(w.Path); err != nil {
+		return err
+	}
 	// WT-RB: only the branch as this start created it; work committed on it
 	// since, or a checkout elsewhere, keeps it.
-	kept, err := gitx.DeleteCreatedBranch(context.Background(), w.Repo, w.Branch, w.BaseCommit)
+	kept, err := gitx.DeleteCreatedBranchFor(context.Background(), w.Repo, w.Branch, w.BaseCommit, w.CheckoutID)
 	if err != nil {
 		return fmt.Errorf("回滚：分支 %s 没能删除：%v", w.Branch, err)
 	}
@@ -561,7 +551,26 @@ func rollbackTaskWorktreeLocked(w *TaskWorktree) error {
 	return nil
 }
 
-func checkRollbackWorktreeUse(path string) error {
+func (w *TaskWorktree) detachShared() error {
+	if _, err := os.Lstat(w.Path); errors.Is(err, os.ErrNotExist) {
+		return nil // only the registration remains
+	}
+	if err := gitx.CheckWorktreeID(w.Path, w.CheckoutID); err != nil {
+		return err
+	}
+	if err := worktreesetup.DetachSharedLinks(w.Path); err != nil {
+		return err
+	}
+	return gitx.CheckWorktreeID(w.Path, w.CheckoutID)
+}
+
+func checkRollbackWorktreeUse(w *TaskWorktree) error {
+	path := w.Path
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		if err := checkReusableWorktree(w); err != nil {
+			return fmt.Errorf("回滚保留工作树 %s：%w", path, err)
+		}
+	}
 	if busy, busyErr := worktreesetup.Busy(path); busy || busyErr != nil {
 		return fmt.Errorf("回滚保留工作树 %s：初始化仍在进行或状态未知", path)
 	}
@@ -696,12 +705,22 @@ func checkReusableWorktree(w *TaskWorktree) error {
 	if !w.MatchesCheckoutPath(want, checkout.GitDir) {
 		return fmt.Errorf("任务登记的工作树已被替换：%s", w.Path)
 	}
+	id, err := gitx.WorktreeIDFromDirs(want, checkout.GitDir, checkout.Common)
+	if err != nil {
+		return err
+	}
+	if w.CheckoutID != "" && w.CheckoutID != id {
+		return fmt.Errorf("任务的工作树已被替换：%s", w.Path)
+	}
 	branch, err := taskWorktreeBranch(want)
 	if err != nil {
 		return fmt.Errorf("无法确认任务分支 %q：%w", w.Branch, err)
 	}
 	if branch != w.Branch {
 		return fmt.Errorf("工作树 %s 当前分支为 %q，任务分支为 %q；请检出任务分支后重试", w.Path, branch, w.Branch)
+	}
+	if w.CheckoutID == "" {
+		w.CheckoutID = id
 	}
 	return nil
 }
@@ -951,13 +970,15 @@ func removeTaskWorktree(id string, requireMerged bool, o RemoveOptions) (TaskMet
 		// The archive command may create its own temporary files; the
 		// cleanliness/merge checks above already ran, so force is limited to
 		// whatever the archive itself produced.
-		if err := worktreesetup.DetachSharedLinks(w.Path); err != nil {
+		if err := w.detachShared(); err != nil {
 			return err
 		}
 		if _, err := gitx.Run(context.Background(), w.Repo, nil, "worktree", "remove", "--force", w.Path); err != nil {
 			return fmt.Errorf("删除工作树失败：%v", err)
 		}
-		_ = worktreesetup.Release(w.Path)
+		if err := worktreesetup.Release(w.Path); err != nil {
+			return err
+		}
 		now := time.Now().UTC()
 		t.Worktree.RemovedAt = &now
 		out = t
@@ -1013,9 +1034,14 @@ func checkQuietAfterArchive(ctx context.Context, path, head string, archived boo
 	if err != nil {
 		return fmt.Errorf("归档后读取任务记录失败，保留不删：%v", err)
 	}
-	if fresh.Worktree == nil || filepath.Clean(fresh.Worktree.Path) != filepath.Clean(path) {
+	w := fresh.Worktree
+	if w == nil || filepath.Clean(w.Path) != filepath.Clean(path) ||
+		w.Repo != t.Worktree.Repo || w.Branch != t.Worktree.Branch ||
+		w.GitDir != "" && t.Worktree.GitDir != "" && w.GitDir != t.Worktree.GitDir ||
+		w.CheckoutID != "" && w.CheckoutID != t.Worktree.CheckoutID {
 		return fmt.Errorf("归档期间任务的工作树记录变了，保留不删：%s", path)
 	}
+	w.CheckoutID = t.Worktree.CheckoutID
 	// Re-apply the complete refusal set: setup, check, occupants, protection,
 	// status, merge and task identity. The archived flag allows the archive
 	// command's own untracked output, exactly as the pre-archive check does not.
@@ -1047,6 +1073,9 @@ func MarkWorktreeRemoved(path string) ([]string, error) {
 			}
 			if cur.Worktree == nil || filepath.Clean(cur.Worktree.Path) != clean || cur.Worktree.RemovedAt != nil {
 				return nil
+			}
+			if _, err := os.Lstat(clean); !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("无法确认工作树已删除，保留任务记录：%s", clean)
 			}
 			now := time.Now().UTC()
 			cur.Worktree.RemovedAt = &now

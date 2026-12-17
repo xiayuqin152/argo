@@ -912,7 +912,7 @@ func TestSetupStaysWithOriginalCheckout(t *testing.T) {
 			}
 			var listing SummaryReader
 			got, _ := StatusForDir(wt)
-			if got.State != StateUnknown || got.Port != 0 || len(EnvForDir(wt)) != 0 || listing.ForCheckout(current).State != StateUnknown {
+			if got.State != StateUnknown || got.Port != 0 || len(EnvForDir(wt)) != 0 || len(c.Env()) != 0 || listing.ForCheckout(current).State != StateUnknown {
 				t.Errorf("inherited setup: %+v", got)
 			}
 			if busy, err := Busy(wt); !busy || err == nil {
@@ -928,5 +928,46 @@ func TestSetupStaysWithOriginalCheckout(t *testing.T) {
 				t.Errorf("late release on replacement: %v", err)
 			}
 		})
+	}
+}
+
+func TestStatusRetryAndCancelPinAttempt(t *testing.T) {
+	testEnv(t)
+	repo := testRepo(t)
+	wt := testWorktree(t, repo, "pin-attempt")
+	c, err := Resolve(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAllocation(c.Path, Allocation{Repo: c.Repo, CheckoutID: c.ID, Port: 20000, State: StateFailed, Started: time.Now().UTC().Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	first := c.Status()
+	if _, err := SaveConfig(repo, Config{Init: "sleep 30"}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := first.Retry()
+	if err != nil {
+		t.Fatalf("first retry: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = Cancel(ctx, wt)
+	})
+	if _, err := first.Retry(); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale Status.Retry accepted newer attempt: %v", err)
+	}
+	if _, err := first.Cancel(t.Context()); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale Status.Cancel cancelled newer attempt: %v", err)
+	}
+	if st := c.Status(); st.State != StatePending && st.State != StateRunning {
+		t.Fatalf("stale cancel affected newer attempt: %+v", st)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	stopped, err := second.Cancel(ctx)
+	if err != nil || stopped.State != StateFailed {
+		t.Fatalf("current Status.Cancel: %+v, %v", stopped, err)
 	}
 }

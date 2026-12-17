@@ -822,3 +822,42 @@ func TestTaskWorktreeCheckReusableSymlinkAndRelativeGitdir(t *testing.T) {
 		t.Fatalf("non-git reuse error = %v, want 不是 git 工作树", err)
 	}
 }
+
+func TestTaskWorktreeRecreatedOnSameBranch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	meta, w := newRemovableTaskWorktree(t, "recreated")
+	record := mustReadTask(t, meta.ID)
+	if err := checkReusableWorktree(record.Worktree); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, w.Repo, "worktree", "remove", w.Path)
+	gitFixture(t, w.Repo, "worktree", "add", "-q", w.Path, w.Branch)
+	record = mustReadTask(t, meta.ID)
+	if err := checkReusableWorktree(record.Worktree); err == nil {
+		t.Error("queued task accepted the replacement")
+	}
+	record.Outcome = OutcomeReportedDone
+	record.CheckSpec = &TaskCheckSpec{Source: CheckSourceTask, Command: ": > check-ran"}
+	writeTaskFixture(t, record, "do work")
+	runTaskCheck(record)
+	if check := mustReadTask(t, meta.ID).Check; check == nil || check.State != checkError || !strings.Contains(check.Error, "已被替换") {
+		t.Errorf("queued check on replacement: %+v", check)
+	}
+	if _, err := os.Stat(filepath.Join(w.Path, "check-ran")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("ran the check command in the replacement")
+	}
+	if _, err := RemoveTaskWorktree(meta.ID, RemoveOptions{}); err == nil {
+		t.Fatal("task cleanup removed the replacement")
+	}
+	if err := rollbackTaskWorktree(w); err == nil {
+		t.Fatal("rollback accepted the replacement")
+	}
+	if _, err := MarkWorktreeRemoved(w.Path); err == nil || mustReadTask(t, meta.ID).Worktree.RemovedAt != nil {
+		t.Error("late cleanup marked a live path removed")
+	}
+	if _, err := os.Stat(filepath.Join(w.Path, "f.txt")); err != nil {
+		t.Fatalf("replacement not preserved: %v", err)
+	}
+}

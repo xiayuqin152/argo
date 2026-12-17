@@ -456,6 +456,12 @@ func taskCheckoutMatches(w *providers.TaskWorktree, checkout string) bool {
 	if !ok || admin == common || !w.MatchesCheckoutPath(checkout, admin) || !gitx.IsGitDir(admin, common) {
 		return false
 	}
+	if w.CheckoutID != "" {
+		id, err := gitx.WorktreeIDFromDirs(checkout, admin, common)
+		if err != nil || id != w.CheckoutID {
+			return false
+		}
+	}
 	head, ok := gitx.ReadGitFile(filepath.Join(admin, "HEAD"))
 	ref, symbolic := strings.CutPrefix(string(head), "ref:")
 	if !ok || !symbolic || strings.TrimSpace(ref) != "refs/heads/"+w.Branch {

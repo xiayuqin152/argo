@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"loom/internal/hostenv"
 	"loom/internal/install"
 	"loom/internal/loginenv"
+	"loom/internal/paths"
 	"loom/internal/ptyd"
 	"loom/internal/worktreesetup"
 )
@@ -243,14 +245,26 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	// An Agent in an Argo worktree waits for its initialisation; a failure is
 	// explicit and the caller may retry, or skip once.
-	if st, msg, blocked := setupBlock(req.CWD, body.SkipSetup); blocked {
+	st, err := launch.currentSetup(req.CWD)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if msg := setupBlock(st, body.SkipSetup); msg != "" {
 		if body.AfterSetup {
-			s.launches.add(w, req, launch.profile, st)
+			s.wsDeleteMu.RLock()
+			defer s.wsDeleteMu.RUnlock()
+			if _, err := s.terminalLaunchCWD(req.WS, req.CWD, req.Context); err != nil {
+				fail(w, err)
+				return
+			}
+			s.launches.add(w, req, launch, st)
 			return
 		}
 		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "setup": st})
 		return
 	}
+	launch.setupStarted, launch.skipSetup = st.Started, body.SkipSetup
 	info, err := s.startAgent(r.Context(), store.NewID(), false, req, launch)
 	if err != nil {
 		fail(w, err)
@@ -266,10 +280,43 @@ type launchPermissionError struct{ error }
 // Environment values belong to a single attempt. A pending launch stores
 // just its request and selects a fresh command and environment on retry.
 type resolvedAgent struct {
-	profile model.Profile
-	cli     string
-	env     []string
-	note    string
+	profile      model.Profile
+	cli          string
+	env          []string
+	note         string
+	gitDir       string
+	checkoutID   string
+	setupStarted time.Time
+	skipSetup    bool
+}
+
+var errLaunchChanged = fmt.Errorf("%w：启动期间工作树、启动目录或初始化状态已变化", worktreesetup.ErrConflict)
+
+// A launch in a subdirectory also belongs to that particular directory.
+func launchCheckout(cwd string) (worktreesetup.Checkout, string, error) {
+	c, err := worktreesetup.Resolve(cwd)
+	if errors.Is(err, worktreesetup.ErrNotRepository) {
+		return c, "", nil
+	}
+	if err != nil || !c.Worktree || cwd == c.Path {
+		return c, c.ID, err
+	}
+	dir, err := paths.StatID(cwd)
+	if err != nil {
+		return c, "", err
+	}
+	return c, c.ID + "/" + dir.String(), nil
+}
+
+func (launch resolvedAgent) currentSetup(cwd string) (worktreesetup.Status, error) {
+	c, id, err := launchCheckout(cwd)
+	if err != nil || id != launch.checkoutID || launch.gitDir != "" && c.GitDir != launch.gitDir {
+		return worktreesetup.Status{}, errLaunchChanged
+	}
+	if !c.Worktree {
+		return worktreesetup.Status{State: worktreesetup.StateNone}, nil
+	}
+	return c.Status(), nil
 }
 
 // resolveAgent checks and resolves everything a launch needs except the
@@ -295,12 +342,17 @@ func (s *Server) resolveAgent(ctx context.Context, req *agentRequest) (resolvedA
 		return resolvedAgent{}, err
 	}
 	req.CWD = cwd
+	checkout, checkoutID, err := launchCheckout(cwd)
+	if err != nil {
+		return resolvedAgent{}, err
+	}
 	if err := s.waitForLoginPath(ctx); err != nil {
 		return resolvedAgent{}, err
 	}
 	// Reading the login snapshot can change PATH, even after the initial
 	// scan. Resolve the CLI after that change and start it with this snapshot.
-	env, note := s.agentEnv(cwd)
+	env, note := s.agentBaseEnv()
+	env = append(env, checkout.Env()...)
 	profiles, err := providers.LaunchProfiles(ctx)
 	if err != nil {
 		return resolvedAgent{}, err
@@ -329,7 +381,7 @@ func (s *Server) resolveAgent(ctx context.Context, req *agentRequest) (resolvedA
 	if err != nil {
 		return resolvedAgent{}, invalid("%s 未安装或不在 PATH 中", p.Command)
 	}
-	return resolvedAgent{profile: p, cli: cli, env: env, note: note}, ctx.Err()
+	return resolvedAgent{profile: p, cli: cli, env: env, note: note, gitDir: checkout.GitDir, checkoutID: checkoutID}, ctx.Err()
 }
 
 // startAgent creates run id and starts its CLI. pending: the run directory
@@ -374,7 +426,32 @@ func (s *Server) startAgent(ctx context.Context, id string, pending bool, req ag
 	if pending {
 		create = store.Promote
 	}
-	// A request can disconnect while the login environment is being read.
+	// Login and the viewer check may outlive the checkout. Hold both
+	// removal paths until the new terminal is visible.
+	if launch.checkoutID != "" {
+		unlock, err := providers.HoldWorktree(ctx, req.CWD)
+		if err != nil {
+			return ptyd.Info{}, err
+		}
+		defer unlock()
+	}
+	if req.WS != "" {
+		s.wsDeleteMu.RLock()
+		defer s.wsDeleteMu.RUnlock()
+		if _, err := s.terminalLaunchCWD(req.WS, req.CWD, req.Context); err != nil {
+			return ptyd.Info{}, err
+		}
+	}
+	if launch.checkoutID != "" {
+		st, err := launch.currentSetup(req.CWD)
+		if err != nil {
+			return ptyd.Info{}, err
+		}
+		skip := launch.skipSetup && st.Started.Equal(launch.setupStarted)
+		if pending && st.State == worktreesetup.StateNone || st.Started.Before(launch.setupStarted) || setupBlock(st, skip) != "" {
+			return ptyd.Info{}, errLaunchChanged
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return ptyd.Info{}, err
 	}

@@ -108,7 +108,7 @@ type mediaSSEProvider interface {
 type Server struct {
 	ledgerDispatchMu sync.Mutex                                                   // one selection's start + association, not a task queue
 	startLedgerTask  func(providers.TaskSpec, string) (providers.TaskMeta, error) // nil: native task engine
-	wsDeleteMu          sync.Mutex // one workspace deletion or restore at a time
+	wsDeleteMu          sync.RWMutex // starts may overlap each other, never deletion or restore
 	taskLocks           keyedLocks // per-project/name/repo task locks (tasks.go)
 	terminalRenameLocks keyedLocks // per-terminal rename serialization (terminals.go)
 	retiredMu           sync.Mutex // serializes retired task name file access (tasks.go)

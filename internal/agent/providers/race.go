@@ -628,6 +628,10 @@ func runTaskCheck(t TaskMeta) {
 		finish(checkError, nil, "复核排队失败："+err.Error())
 		return
 	}
+	if err := checkReusableWorktree(t.Worktree); err != nil {
+		finish(checkError, nil, err.Error())
+		return
+	}
 	out, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		finish(checkError, nil, err.Error())

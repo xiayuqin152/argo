@@ -71,27 +71,32 @@ const (
 // Begin assigns a port segment to an Argo-created worktree and starts its
 // initialisation in the background, returning its persisted status.
 func Begin(repoPath, worktreePath string) (Status, error) {
-	return startSetup(repoPath, worktreePath, beginSetup)
+	return startSetup(repoPath, worktreePath, beginSetup, nil)
 }
 
 // Skip reserves a port segment without running the initialisation.
 func Skip(repoPath, worktreePath string) (Status, error) {
-	return startSetup(repoPath, worktreePath, skipSetup)
+	return startSetup(repoPath, worktreePath, skipSetup, nil)
 }
 
 // RunSync initialises a worktree in the caller's goroutine before a task starts.
 func RunSync(repoPath, worktreePath string) (Status, error) {
-	return startSetup(repoPath, worktreePath, syncSetup)
+	return startSetup(repoPath, worktreePath, syncSetup, nil)
 }
 
 // Retry starts initialisation again for an existing Argo worktree.
 func Retry(worktreePath string) (Status, error) {
-	return startSetup("", worktreePath, retrySetup)
+	return startSetup("", worktreePath, retrySetup, nil)
+}
+
+// Retry retries only the attempt observed by the pending launch.
+func (st Status) Retry() (Status, error) {
+	return startSetup(st.Repo, st.Worktree, retrySetup, &st)
 }
 
 // Reconcile, allocate and claim under one file lock. In particular an empty
 // configuration or a skip must not overwrite another process's claim.
-func startSetup(repoPath, path string, mode setupMode) (Status, error) {
+func startSetup(repoPath, path string, mode setupMode, expected *Status) (Status, error) {
 	c, err := Resolve(path)
 	if err != nil {
 		return Status{}, err
@@ -116,6 +121,9 @@ func startSetup(repoPath, path string, mode setupMode) (Status, error) {
 		}
 		if err := c.checkAllocation(prev); err != nil {
 			return err
+		}
+		if expected != nil && (!exists || c.ID != expected.checkoutID || !prev.Started.Equal(expected.Started)) {
+			return errStaleRun
 		}
 		var changed bool
 		a, changed = reconcile(prev, time.Now(), local != nil)
@@ -239,16 +247,28 @@ func Cancel(ctx context.Context, path string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	cur := c.status()
+	return c.Status().Cancel(ctx)
+}
+
+// Cancel stops only the attempt observed by st.
+func (st Status) Cancel(ctx context.Context) (Status, error) {
+	c, err := Resolve(st.Worktree)
+	if err != nil {
+		return Status{}, err
+	}
+	cur := c.Status()
+	if c.ID != st.checkoutID || !cur.Started.Equal(st.Started) {
+		return cur, errStaleRun
+	}
 	if cur.State != StateRunning && cur.State != StatePending {
 		return cur, nil
 	}
 	run := currentRun(c.Path)
-	if run == nil || run.attempt.CheckoutID != c.ID || !run.attempt.Started.Equal(cur.Started) {
+	if run == nil || run.attempt.CheckoutID != c.ID || !run.attempt.Started.Equal(st.Started) {
 		return cur, fmt.Errorf("%w：初始化由另一个 Argo 进程执行，无法从这里停止", ErrConflict)
 	}
 	run.cancel(ErrCancelled)
-	return c.wait(ctx, &cur)
+	return c.wait(ctx, &st)
 }
 
 // updateRun applies fn only when the stored row is still the same attempt.

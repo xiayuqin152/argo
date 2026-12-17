@@ -24,7 +24,8 @@ func TestViewerPendingIntentSurvivesReloadWithExplicitVersion(t *testing.T) {
 			cwd = "/fixture/viewer"
 		}
 		w := httptest.NewRecorder()
-		h.add(w, agentRequest{CWD: cwd, AwaitViewer: protected, Prompt: "opening message"}, model.Profile{Name: "Codex", Engine: "codex"}, worktreesetup.Status{Worktree: cwd, State: worktreesetup.StatePending})
+		launch := resolvedAgent{profile: model.Profile{Name: "Codex", Engine: "codex"}, checkoutID: "fixture"}
+		h.add(w, agentRequest{CWD: cwd, AwaitViewer: protected, Prompt: "opening message"}, launch, worktreesetup.Status{Worktree: cwd, State: worktreesetup.StatePending})
 		if w.Code != 202 {
 			t.Fatal(w.Code, w.Body.String())
 		}
@@ -36,12 +37,8 @@ func TestViewerPendingIntentSurvivesReloadWithExplicitVersion(t *testing.T) {
 		if got == nil || got.Request.AwaitViewer != rec.Request.AwaitViewer || got.Request.Prompt != "opening message" {
 			t.Fatal("pending intent/content lost", got)
 		}
-		want := pendingLaunchVersion
-		if rec.Request.AwaitViewer {
-			want = pendingViewerVersion
-		}
-		if got.Version != want {
-			t.Fatal("unsafe pending format", got.Version, want)
+		if got.Version != pendingCheckoutVersion || got.CheckoutID != "fixture" {
+			t.Fatal("unsafe pending format", got)
 		}
 	}
 }
