@@ -425,8 +425,11 @@ func TestMultiHostMergeWiring(t *testing.T) {
 	// Background checks use saved providers; an explicit user check may name
 	// the current remote and carries that choice through to installation.
 	upd := readMacSource(t, "Loom/AppUpdateCenter.swift")
-	requireContains(t, "Loom/AppUpdateCenter.swift", upd, "guard session.host.offersAppUpdates || session.hostID == requestedHost,")
-	requireContains(t, "Loom/AppUpdateCenter.swift", upd, "session.isOnline, let request = session.resourceRequest else { return nil }")
+	online := sectionFrom(t, "Loom/AppUpdateCenter.swift", upd, "private func onlineSessions(", 12)
+	requireContains(t, "Loom/AppUpdateCenter.swift", online, "guard session.host.offersAppUpdates || session.hostID == requestedHost,")
+	requireContains(t, "Loom/AppUpdateCenter.swift", online, "session.isOnline,")
+	requireContains(t, "Loom/AppUpdateCenter.swift", online, "session.capabilities.contains(ShellCapability.appUpdate),")
+	requireContains(t, "Loom/AppUpdateCenter.swift", online, "let request = session.resourceRequest else { return nil }")
 	requireContains(t, "Loom/AppUpdateCenter.swift", upd, "explicitlyRequested: id == requestedHost")
 	requireContains(t, "Loom/AppUpdateCenter.swift", upd, "guard offer.allowsDownload(providerEnabled: session.host.offersAppUpdates) else {")
 
