@@ -672,6 +672,12 @@ func (s Store) Apply(nonce string) (Record, error) {
 	if err = os.MkdirAll(versionDir, 0700); err != nil {
 		return Record{}, err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			os.RemoveAll(versionDir)
+		}
+	}()
 	if current.Version != "" {
 		if err = current.Write(filepath.Join(versionDir, "before")); err != nil {
 			return Record{}, err
@@ -714,7 +720,10 @@ func (s Store) Apply(nonce string) (Record, error) {
 	}
 	restore := func(cause error) error {
 		if current.Version != "" {
-			return errors.Join(cause, os.Rename(filepath.Join(stage, "old"), dest))
+			if e := os.Rename(filepath.Join(stage, "old"), dest); e != nil {
+				committed = true
+				return errors.Join(cause, e)
+			}
 		}
 		return cause
 	}
@@ -723,10 +732,12 @@ func (s Store) Apply(nonce string) (Record, error) {
 	}
 	if err = s.saveHistory(all); err != nil {
 		if e := os.Rename(dest, filepath.Join(stage, "failed")); e != nil {
+			committed = true
 			return Record{}, errors.Join(err, e)
 		}
 		return Record{}, restore(err)
 	}
+	committed = true
 	// The applied preview and its package are consumed; version backups are
 	// pruned to VersionKeep per installed skill.
 	os.RemoveAll(filepath.Join(s.Dir, "reviews", r.ID))
