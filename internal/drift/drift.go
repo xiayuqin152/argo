@@ -32,8 +32,10 @@ type Component struct {
 	Restart string `json:"restart,omitempty"`
 	Why     string `json:"why,omitempty"`
 	// Pending: a restart was asked for and waits for Waiting (what is still
-	// busy); Error is the last failed attempt.
+	// busy); GaveUp: automatic retries stopped after MaxAttempts failures;
+	// Error is the last failed attempt.
 	Pending bool   `json:"pending,omitempty"`
+	GaveUp  bool   `json:"gaveUp,omitempty"`
 	Waiting string `json:"waiting,omitempty"`
 	Error   string `json:"error,omitempty"`
 }
@@ -127,14 +129,23 @@ func (b *Board) List() []Component {
 				c.Why = s.Why
 			}
 		}
-		b.mu.Lock()
-		if p := b.pending[s.Name]; p != nil {
-			c.Pending, c.Error = true, p.err
-		}
-		b.mu.Unlock()
-		if c.Pending && s.Restart != nil {
-			if ok, waiting := s.Restart.Idle(); !ok {
-				c.Waiting = waiting
+		if !c.Current {
+			b.mu.Lock()
+			if p := b.pending[s.Name]; p != nil {
+				if p.attempts >= MaxAttempts {
+					c.GaveUp = true
+					c.Pending = false
+					c.Error = p.err
+				} else {
+					c.Pending = true
+					c.Error = p.err
+				}
+			}
+			b.mu.Unlock()
+			if c.Pending && !c.GaveUp && s.Restart != nil {
+				if ok, waiting := s.Restart.Idle(); !ok {
+					c.Waiting = waiting
+				}
 			}
 		}
 		out = append(out, c)
