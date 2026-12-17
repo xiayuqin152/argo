@@ -957,7 +957,7 @@ async function serveStatic(req, res, url) {
     // loomd writes its boot data into the page (docs/api.md 「首屏数据内联」);
     // the same fields the mock's /api/health reports.
     const caps = misc.capabilities();
-    const data = JSON.stringify({ capabilities: caps, host: 'mock-devbox', warnings: [] }).replace(/</g, '\\u003c');
+    const data = JSON.stringify({ capabilities: caps, host: args['host-id'] || 'mock-devbox', warnings: [] }).replace(/</g, '\\u003c');
     res.end(fs.readFileSync(real, 'utf8')
       .replace('<!--loom:boot-->', `<script type="application/json" id="loom-boot">${data}</script>`)
       .replace(/<link [^>]*\bdata-cap="([^"]+)"[^>]*>\n?/g, (m, cap) => (caps.includes(cap) ? m : '')));
@@ -1923,7 +1923,7 @@ const eventFeeds = {
   ui: (conn, params) => misc.uiFeed(conn, params),
 };
 
-const misc = installMisc({ extraCapabilities: () => [...sourceCapabilities, 'agents.await-viewer', 'agents.opening-images'], terminals, agents, getWs, fail, sendJSON, readBody, viewTerminal, agentSummary, agentView, viewWorkspace, workspaces: () => workspaces, saveWorkspaces, projectOf, storedRoot, projects: () => projects,
+const misc = installMisc({ hostID: args['host-id'] || 'mock-devbox', extraCapabilities: () => [...sourceCapabilities, 'agents.await-viewer', 'agents.opening-images', ...(args['desktop-router'] ? ['desktop.router'] : [])], terminals, agents, getWs, fail, sendJSON, readBody, viewTerminal, agentSummary, agentView, viewWorkspace, workspaces: () => workspaces, saveWorkspaces, projectOf, storedRoot, projects: () => projects,
   createWorktrees, git, gitStatus, termInput, termOut, bumpAgent, pumpQueue, harnessInjected, HOME, CONFIG, PROFILES });
 // v1.22 「续跑」 (internal/server/agent_resume.go claimResume): one write per
 // error identity, the card's resume sentence through the paste path.

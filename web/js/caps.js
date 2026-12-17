@@ -16,6 +16,7 @@ export const CAP = {
   taskHistory: 'tasks.scoped-history', // include earlier runs of this conversation in a paged task list
   source: 'files.source',        // symbol navigation, including references and outlines
   desktopRouter: 'desktop.router', // this daemon is the Mac app's local serve: GET /api/hosts and /api/hosts/{id}/…
+  argoUpdate: 'runtime.argo-update', // Linux argo serve supervised self-update: GET/POST /api/runtime/argo[/update]
 };
 
 function readBoot() {

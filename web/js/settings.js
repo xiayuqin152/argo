@@ -30,7 +30,7 @@ import { activeHostID } from './host-client.js';
 import { closePhoneChannel } from './phone-channel.js';
 import { deviceToolsSettings } from './device-tools.js';
 import { channelSettings } from './channels.js';
-import { aboutSettings } from './about-settings.js';
+import { aboutSettings, activeHostSupportsArgoUpdate } from './about-settings.js';
 import { tpsGatewayRow } from './tps-settings.js';
 import { downloadSettingsRow, onDownloadState } from './browser-downloads.js';
 import { sleepSettingsRow, onSleepState } from './browser-sleep.js';
@@ -249,6 +249,7 @@ export const SETTINGS_INDEX = [
   { cat: 'browser', sel: '[data-key="phoneAgentTools"]', label: '为 Agent 自动注册手机工具', k: '手机 phone android adb 工具 tools' },
   { cat: 'network', sel: '.gw-group', label: '网关：被拒来源与封禁', k: '连不上 连接 配对 封禁 解封 解除封禁 拒绝 gateway ban 手机 Mac 网关' },
   { cat: 'network', sel: '.net-h', label: '出网代理', k: '代理 proxy 网络 no_proxy 外网 下载 连接' },
+  { cat: 'about', sel: '.argo-server-update', label: 'Argo 服务端更新', k: '远程 服务端 服务器 更新 升级 版本 server update upgrade linux', why: () => (activeHostSupportsArgoUpdate() ? '' : '当前宿主不支持 Linux 服务端在线升级；切换到已升级的 Linux 远程后可用') },
 ];
 
 // `quiet`: built for the command palette, never shown (settingCommands),

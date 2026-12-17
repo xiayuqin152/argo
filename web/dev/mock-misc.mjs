@@ -280,12 +280,69 @@ export function installMisc(m) {
     { name: 'serve', label: 'Argo 服务', pids: [4100], build: 'mock-1.10', current: true },
   ];
 
+  let mockArgoRuntime = {
+    supported: true,
+    supervised: true,
+    canUpdate: true,
+    updating: false,
+    current: { version: '1.0.105', build: 5262, commit: '3067ce9ff97490de0b8e75eb0495e4a24738a2c3' },
+    latest: { version: '1.0.106', build: 5263, commit: '0123456789abcdef0123456789abcdef01234567' },
+    latestSha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    rolledBack: [],
+  };
+
   // ---------- routes ----------
   async function api(req, res, url) {
     const p = url.pathname, method = req.method, q = (k) => url.searchParams.get(k);
     let mm;
     if (p === '/api/health' && method === 'GET') {
-      sendJSON(res, 200, { version: 'mock-1.10', uptime: Math.round(process.uptime()), rg: true, user: process.env.USER || 'mock', host: 'mock-devbox', home: HOME, capabilities: capabilities() });
+      sendJSON(res, 200, { version: 'mock-1.10', uptime: Math.round(process.uptime()), rg: true, user: process.env.USER || 'mock', host: m.hostID || 'mock-devbox', home: HOME, capabilities: capabilities() });
+      return true;
+    }
+    if (p === '/__mock/runtime/argo' && method === 'POST') {
+      mockArgoRuntime = { ...mockArgoRuntime, ...(await readBody(req)) };
+      sendJSON(res, 200, mockArgoRuntime);
+      return true;
+    }
+    if (p === '/api/runtime/argo' && method === 'GET') {
+      const check = q('check') === '1';
+      const cur = mockArgoRuntime.current;
+      const latest = mockArgoRuntime.latest;
+      const available = Boolean(check && latest && latest.build > cur.build && !mockArgoRuntime.blockedByRollback && !mockArgoRuntime.checkError);
+      sendJSON(res, 200, {
+        supported: mockArgoRuntime.supported,
+        supervised: mockArgoRuntime.supervised,
+        canUpdate: mockArgoRuntime.canUpdate && !mockArgoRuntime.blockedByRollback,
+        updating: Boolean(mockArgoRuntime.updating),
+        reason: mockArgoRuntime.reason || undefined,
+        current: cur,
+        link: '/home/mock/.local/bin/argo',
+        checked: check,
+        ...(check ? {
+          status: mockArgoRuntime.blockedByRollback ? 'rolled_back' : available ? 'available' : 'current',
+          available,
+          latest,
+          latestSha256: mockArgoRuntime.latestSha256,
+          blockedByRollback: Boolean(mockArgoRuntime.blockedByRollback),
+          rollbackReason: mockArgoRuntime.rollbackReason || undefined,
+          checkError: mockArgoRuntime.checkError || undefined,
+        } : {}),
+        rolledBack: mockArgoRuntime.rolledBack || [],
+      });
+      return true;
+    }
+    if (p === '/api/runtime/argo/update' && method === 'POST') {
+      if (!mockArgoRuntime.canUpdate || mockArgoRuntime.blockedByRollback) {
+        fail(409, mockArgoRuntime.rollbackReason || mockArgoRuntime.reason || '当前服务端不可升级');
+      }
+      const prev = mockArgoRuntime.current;
+      const next = mockArgoRuntime.latest || prev;
+      if (next.build <= prev.build) {
+        sendJSON(res, 200, { status: 'current', current: prev, target: prev, sha256: mockArgoRuntime.latestSha256, link: '/home/mock/.local/bin/argo', restarted: false });
+        return true;
+      }
+      mockArgoRuntime = { ...mockArgoRuntime, current: next };
+      sendJSON(res, 200, { status: 'restarted', current: prev, target: next, sha256: mockArgoRuntime.latestSha256, link: '/home/mock/.local/bin/argo', restarted: true });
       return true;
     }
     // UD-03 设置 › 关于: the shape loomd's internal/drift returns. A

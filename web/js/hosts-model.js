@@ -158,13 +158,20 @@ export function directoryOf(views) {
   }));
 }
 
+function sameCaps(a = [], b = []) {
+  if (a.length !== b.length) return false;
+  const set = new Set(b);
+  return a.every((c) => set.has(c));
+}
+
 // A change worth a redraw: same hosts, same order, same visible facts.
 export function sameViews(a, b) {
   if (a.length !== b.length) return false;
   return a.every((x, i) => {
     const y = b[i];
     return x.id === y.id && x.name === y.name && x.kind === y.kind && x.state === y.state && x.message === y.message
-      && x.attempt === y.attempt && x.max === y.max && x.browserViaDevMachine === y.browserViaDevMachine;
+      && x.attempt === y.attempt && x.max === y.max && x.browserViaDevMachine === y.browserViaDevMachine
+      && (!(x.online && y.online) || sameCaps(x.capabilities, y.capabilities));
   });
 }
 

@@ -69,6 +69,9 @@ test('a redraw happens exactly when something a user can see changed', () => {
   assert.equal(sameViews(a, b), true, 'capabilities of an offline host are not something the page redraws for');
   const c = mergeHosts({ shell: cleanShellHosts([shellHost(LOCAL, 'online'), shellHost(DEV, 'offline', { attempt: 2 })]), router: [], pageHost: LOCAL });
   assert.equal(sameViews(a, c), false, 'the attempt counter is shown');
+  const onA = mergeHosts({ shell: cleanShellHosts([shellHost(LOCAL, 'online'), shellHost(DEV, 'online')]), router: [routed(DEV)], pageHost: LOCAL });
+  const onB = mergeHosts({ shell: cleanShellHosts([shellHost(LOCAL, 'online'), shellHost(DEV, 'online')]), router: [{ ...routed(DEV), capabilities: ['terminals.flow', 'runtime.argo-update'] }], pageHost: LOCAL });
+  assert.equal(sameViews(onA, onB), false, 'online capability additions trigger a redraw');
 });
 
 test('the shell egress flag is kept only when it is a boolean, and a flip is visible', () => {

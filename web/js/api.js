@@ -601,6 +601,8 @@ export function createApi(hostClient) {
   cleanStorage: (id) => req('POST', `/api/storage/${enc(id)}/clean`),
   herdrCoreRuntime: () => req('GET', '/api/runtime/herdr-core', undefined, { quiet: true }),
   updateHerdrCoreRuntime: (body = {}) => req('POST', '/api/runtime/herdr-core/update', body),
+  argoRuntime: ({ check = false, quiet = true } = {}) => req('GET', `/api/runtime/argo${check ? '?check=1' : ''}`, undefined, check ? { ...SLOW_READ, quiet } : { quiet }),
+  updateArgoRuntime: () => req('POST', '/api/runtime/argo/update', {}),
   checkpointSettings: (ws) => req('GET', `/api/checkpoints/settings${ws ? '?' + qs({ ws }) : ''}`),
   updateCheckpointSettings: (body) => req('PUT', '/api/checkpoints/settings', body),
   // repos: also the repositories one or two levels down (multi-select picker, D65).
