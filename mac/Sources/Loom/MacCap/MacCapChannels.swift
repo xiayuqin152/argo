@@ -52,13 +52,17 @@ final class MacCapChannels {
     @discardableResult private func open(_ spec: MacCapChannelSpec, confirmation: (() async throws -> Void)? = nil) async throws -> MacCapChannelSpec {
         guard pending[spec.name] == nil else { throw MacCapError(.unavailable, "通道 \(spec.name) 正在打开或恢复，请稍后重试") }
         let rev = revision
+        let wasActive = active[spec.name] == spec
         pending[spec.name] = spec
         defer { pending[spec.name] = nil; cancelled.remove(spec.name) }
-        func check() throws {
+        func policyAllows() -> Bool {
             let current = policy()
-            guard rev == revision, !cancelled.contains(spec.name), current.enabled,
-                  current.grant(.channels) != .off,
-                  (!spec.needsPhone || current.grant(.phone) != .off),
+            return current.enabled &&
+                current.grant(.channels) != .off &&
+                (!spec.needsPhone || current.grant(.phone) != .off)
+        }
+        func check() throws {
+            guard rev == revision, !cancelled.contains(spec.name), policyAllows(),
                   !Task.isCancelled else {
                 throw MacCapError(.aborted, "端口通道已关闭")
             }
@@ -74,8 +78,10 @@ final class MacCapChannels {
         do {
             try check()
         } catch {
-            active[spec.name] = nil
-            try? service.close(spec.name)
+            if !wasActive || rev != revision || cancelled.contains(spec.name) || !policyAllows() {
+                active[spec.name] = nil
+                try? service.close(spec.name)
+            }
             throw error
         }
         active[resolved.name] = resolved

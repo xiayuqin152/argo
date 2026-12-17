@@ -117,6 +117,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private static let bootstrapMarker = "/* loom-host-layout-bootstrap */"
     private let flushCoordinator = LayoutFlushCoordinator()
     private let sheetPrompts = SheetPromptQueue<NSApplication.ModalResponse>()
+    private let documentPromptTag = UUID()
     private var closeFlushPending = false
     private var allowClose = false
     private let overlay = NSVisualEffectView()
@@ -762,6 +763,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private func load() {
         guard !closed, let token = session.token,
               let url = URL(string: "http://127.0.0.1:\(session.localPort)/?t=\(token)") else { return }
+        sheetPrompts.abort(tag: documentPromptTag)
         retireApprovalDocument()
         // This call replaces the document. A notification click before the new
         // page is ready would run in the old one and be lost with it, so hold
@@ -1821,7 +1823,16 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 self?.evaluate(FileTransferCenter.script(message))
             }
         case "fileDownload":
-            FileTransferCenter.shared.download(body, host: target, hostName: routed?.displayName ?? "远程", window: window) { [weak self] message in
+            let presentAlert: FileTransferCenter.AlertPresenter?
+            if window != nil && !closed {
+                presentAlert = { [weak self] (alert: NSAlert, host: UUID) async -> NSApplication.ModalResponse in
+                    guard let self else { return .abort }
+                    return await self.showAlert(alert, host: host)
+                }
+            } else {
+                presentAlert = nil
+            }
+            FileTransferCenter.shared.download(body, host: target, hostName: routed?.displayName ?? "远程", presentAlert: presentAlert) { [weak self] message in
                 self?.evaluate(FileTransferCenter.script(message))
             }
         case "pastedPath":
@@ -1829,7 +1840,16 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 self?.evaluate(FileTransferCenter.script(message))
             }
         case "pastedPathUpload":
-            FileTransferCenter.shared.uploadPastedPath(body, host: target, isLocal: routed?.isLocal ?? true, hostName: routed?.displayName ?? "远程", window: window) { [weak self] message in
+            let presentAlert: FileTransferCenter.AlertPresenter?
+            if window != nil && !closed {
+                presentAlert = { [weak self] (alert: NSAlert, host: UUID) async -> NSApplication.ModalResponse in
+                    guard let self else { return .abort }
+                    return await self.showAlert(alert, host: host)
+                }
+            } else {
+                presentAlert = nil
+            }
+            FileTransferCenter.shared.uploadPastedPath(body, host: target, isLocal: routed?.isLocal ?? true, hostName: routed?.displayName ?? "远程", presentAlert: presentAlert) { [weak self] message in
                 self?.evaluate(FileTransferCenter.script(message))
             }
         case "notify":
@@ -2281,6 +2301,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             committedLocalOrigin = origin
         }
         retireApprovalClients()
+        sheetPrompts.abort(tag: documentPromptTag)
         guard !closed else { return }
         KeepAwakeCenter.shared.detach(self)
         for tabs in browsers.values { tabs.pageDidReset() }
@@ -2361,6 +2382,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         // The document and its panes died with the renderer; do not leave a
         // native view or a stale popup snapshot over the page that follows.
         for tabs in browsers.values { tabs.pageDidReset() }
+        sheetPrompts.abort(tag: documentPromptTag)
         handleWatchdog(watchdog.reset(now: Date()))
         attention.suspend()
         pageCalls.suspend()
@@ -2420,6 +2442,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         panel.canChooseDirectories = parameters.allowsDirectories
         panel.canChooseFiles = !parameters.allowsDirectories
         let response = await sheetPrompts.run(
+            tag: documentPromptTag,
             cancelledResponse: .cancel,
             present: { [weak self, weak window] handle in
                 guard let self, !self.closed, let window else {
@@ -2493,7 +2516,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             handleWatchdog(watchdog.tick(now: Date(), active: false))
         }
         defer { jsModalPanelCount = max(0, jsModalPanelCount - 1) }
-        return await showAlert(alert)
+        return await showAlert(alert, host: documentPromptTag)
     }
 
     private func showAlert(_ alert: NSAlert, host: UUID? = nil) async -> NSApplication.ModalResponse {

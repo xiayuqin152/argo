@@ -16,15 +16,17 @@ final class TunnelChannels: @unchecked Sendable {
 
         var spec: MacCapChannelSpec?
         let target: ChannelTarget?
+        var openToken: UUID?
         private let counters = OSAllocatedUnfairLock(initialState: ByteCounters())
         var listener: NWListener?
         /// The to-mac port is registered as this host's (only once it is bound).
         var claimed = false
         var ready: ((Result<MacCapChannelSpec, Error>) -> Void)?
 
-        init(spec: MacCapChannelSpec? = nil, target: ChannelTarget?) {
+        init(spec: MacCapChannelSpec? = nil, target: ChannelTarget?, openToken: UUID? = nil) {
             self.spec = spec
             self.target = target
+            self.openToken = openToken
         }
 
         func recordBytes(toMac: Bool, count: Int) {
@@ -194,7 +196,7 @@ final class TunnelChannels: @unchecked Sendable {
         if let target { entries[name] = Entry(target: target) }
     }
 
-    func open(_ spec: MacCapChannelSpec, done: @escaping (Result<MacCapChannelSpec, Error>) -> Void) {
+    func open(_ spec: MacCapChannelSpec, token: UUID? = nil, done: @escaping (Result<MacCapChannelSpec, Error>) -> Void) {
         do { try spec.validate() } catch { done(.failure(error)); return }
         if let old = entries[spec.name] {
             guard old.spec == spec, old.ready == nil else {
@@ -207,7 +209,7 @@ final class TunnelChannels: @unchecked Sendable {
         errors[spec.name] = nil
         let target: ChannelTarget?
         do { target = try spec.reverseTarget } catch { done(.failure(error)); return }
-        let entry = Entry(spec: spec, target: target)
+        let entry = Entry(spec: spec, target: target, openToken: token)
         entries[spec.name] = entry
         guard spec.kind == .toMac else { done(.success(spec)); return }
         let plan: ChannelListenerPlan
@@ -307,6 +309,11 @@ final class TunnelChannels: @unchecked Sendable {
         return active + errors.map { name, reason in
             MacCapChannelStats(name: name, state: "error", conns: 0, bytesIn: 0, bytesOut: 0, lastError: reason)
         }
+    }
+
+    func cancelOpening(_ name: String, token: UUID) {
+        guard let entry = entries[name], entry.openToken == token, entry.ready != nil else { return }
+        close(name)
     }
 
     func close(_ name: String) {

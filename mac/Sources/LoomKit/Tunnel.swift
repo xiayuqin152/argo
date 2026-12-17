@@ -294,16 +294,17 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
 
     public func openChannel(_ spec: MacCapChannelSpec) async throws -> MacCapChannelSpec {
         let cancelled = Flag()
+        let token = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<MacCapChannelSpec, Error>) in
                 queue.async {
                     guard !self.stopped, !cancelled.value else { c.resume(throwing: CancellationError()); return }
-                    self.channelStreams.open(spec) { c.resume(with: $0) }
+                    self.channelStreams.open(spec, token: token) { c.resume(with: $0) }
                 }
             }
         } onCancel: {
             cancelled.raise()
-            self.closeChannel(spec.name)
+            self.queue.async { self.channelStreams.cancelOpening(spec.name, token: token) }
         }
     }
 

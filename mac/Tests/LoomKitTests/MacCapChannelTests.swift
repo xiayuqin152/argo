@@ -533,4 +533,59 @@ final class MacCapChannelServiceTests: XCTestCase {
         // Calling on a host with no saved channels is a safe no-op.
         MacCapChannelService.revokeSavedPhone(host: UUID(), defaults: defaults)
     }
+
+    @MainActor func testCancellingIdempotentOpenPreservesLiveTransportChannel() async throws {
+        let peer = ChannelPeer()
+        let service = MacCapChannelService(host: UUID(), transport: peer, defaults: try defaults())
+        let web = try spec()
+        try await service.open(web)
+        XCTAssertTrue(peer.contains("web"))
+
+        // Cancelling a duplicate/idempotent open after transport returns leaves the live channel intact.
+        peer.delayOpen = true
+        let duplicate = Task { try await service.open(web) }
+        while !peer.pending { await Task.yield() }
+        duplicate.cancel()
+        peer.finish()
+        do {
+            _ = try await duplicate.value
+            XCTFail("cancelled idempotent open must throw aborted")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .aborted)
+        }
+        XCTAssertTrue(peer.contains("web"), "cancelling an idempotent open must not tear down the live channel")
+        XCTAssertEqual(try service.saved(), [web])
+
+        // Explicit close during a duplicate open still tears down the channel.
+        let explicitClose = Task { try await service.open(web) }
+        while !peer.pending { await Task.yield() }
+        try service.close("web")
+        peer.finish()
+        do {
+            _ = try await explicitClose.value
+            XCTFail("explicit close during open must abort")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .aborted)
+        }
+        XCTAssertFalse(peer.contains("web"))
+        XCTAssertTrue(try service.saved().isEmpty)
+
+        // After suspend(closeTransport: true), cancelling a restore open closes transport because it is not yet open on transport.
+        peer.delayOpen = false
+        try await service.open(web)
+        service.suspend(closeTransport: true)
+        XCTAssertFalse(peer.contains("web"))
+        peer.delayOpen = true
+        let restore = Task { try await service.open(web) }
+        while !peer.pending { await Task.yield() }
+        restore.cancel()
+        peer.finish()
+        do {
+            _ = try await restore.value
+            XCTFail("cancelled restore open must abort")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .aborted)
+        }
+        XCTAssertFalse(peer.contains("web"), "cancelling a non-live restore open must close the newly opened channel")
+    }
 }

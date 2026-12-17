@@ -39,7 +39,7 @@ public enum DoctorGateway {
                 try Task.checkCancellation()
                 // What a page that opens a dozen connections at once gets: the
                 // gateway drops the surplus of 16 unauthenticated ones silently.
-                checks.append(await burst(endpoint, credential: credential, queue: queue))
+                checks.append(try await burst(endpoint, credential: credential, queue: queue))
                 try Task.checkCancellation()
                 let response = try await get(endpoint, credential: credential, apiToken: apiToken, path: "/api/doctor",
                                              maxBytes: DoctorHTTP.maxBytes, seconds: 25, what: "远程体检", queue: queue)
@@ -76,51 +76,171 @@ public enum DoctorGateway {
 
     private static func get(_ endpoint: GatewayEndpoint, credential: GatewayCredential, apiToken: String, path: String,
                             maxBytes: Int, seconds: Int, what: String, queue: DispatchQueue) async throws -> Data {
-        let http = try await open(endpoint, header: GatewayHeader(op: .http, credential: credential), queue: queue)
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                DoctorResponseReader(http, queue: queue, maxBytes: maxBytes, seconds: seconds, what: what) { continuation.resume(with: $0) }
-                    .start(path: path, token: apiToken)
+        final class ReaderBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cancelled = false
+            private var reader: DoctorResponseReader?
+            var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+            func install(_ r: DoctorResponseReader) -> Bool {
+                lock.lock()
+                let cancelNow = cancelled
+                if !cancelNow { reader = r }
+                lock.unlock()
+                return !cancelNow
             }
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let r = reader
+                reader = nil
+                lock.unlock()
+                r?.cancel()
+            }
+        }
+        let http = try await open(endpoint, header: GatewayHeader(op: .http, credential: credential), queue: queue)
+        let box = ReaderBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    if box.isCancelled {
+                        http.connection.cancel()
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let reader = DoctorResponseReader(http, queue: queue, maxBytes: maxBytes, seconds: seconds, what: what) { result in
+                        if box.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        continuation.resume(with: result)
+                    }
+                    guard box.install(reader) else {
+                        http.connection.cancel()
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    reader.start(path: path, token: apiToken)
+                }
+            }
+        } onCancel: {
+            box.cancel()
         }
     }
 
     /// Opens `count` streams at the same moment and reports how many arrived.
     private static func burst(_ endpoint: GatewayEndpoint, credential: GatewayCredential,
-                              queue: DispatchQueue, count: Int = 12) async -> DoctorCheck {
-        let result: StreamBurstResult = await withCheckedContinuation { continuation in
-            queue.async {
-                let started = Date()
-                var seconds: [TimeInterval] = []
-                var errors: [String] = []
-                var pending = count
-                for _ in 0..<count {
-                    StreamOpener.open(endpoint, header: GatewayHeader(op: .token, credential: credential), queue: queue, timeout: 8) { result in
-                        switch result {
-                        case .success(let opened):
-                            opened.connection.cancel()
-                            seconds.append(Date().timeIntervalSince(started))
-                        case .failure(let error):
-                            errors.append(error.localizedDescription)
-                        }
-                        pending -= 1
-                        if pending == 0 {
-                            continuation.resume(returning: StreamBurstResult(requested: count, seconds: seconds, errors: errors))
+                              queue: DispatchQueue, count: Int = 12) async throws -> DoctorCheck {
+        final class BurstBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cancelled = false
+            private var openers: [StreamOpener] = []
+            var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+            func set(_ list: [StreamOpener]) {
+                lock.lock()
+                let cancelNow = cancelled
+                if !cancelNow { openers = list }
+                lock.unlock()
+                if cancelNow { for o in list { o.cancel() } }
+            }
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let list = openers
+                openers = []
+                lock.unlock()
+                for o in list { o.cancel() }
+            }
+        }
+        guard count > 0 else {
+            return StreamBurst.check(StreamBurstResult(requested: count, seconds: [], errors: []))
+        }
+        let box = BurstBox()
+        let result: StreamBurstResult = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    if box.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let started = Date()
+                    var seconds: [TimeInterval] = []
+                    var errors: [String] = []
+                    var pending = count
+                    var openers: [StreamOpener] = []
+                    openers.reserveCapacity(count)
+                    for _ in 0..<count {
+                        if let opener = StreamOpener.open(endpoint, header: GatewayHeader(op: .token, credential: credential), queue: queue, timeout: 8, completion: { result in
+                            switch result {
+                            case .success(let opened):
+                                opened.connection.cancel()
+                                seconds.append(Date().timeIntervalSince(started))
+                            case .failure(let error):
+                                errors.append(error.localizedDescription)
+                            }
+                            pending -= 1
+                            if pending == 0 {
+                                if box.isCancelled {
+                                    continuation.resume(throwing: CancellationError())
+                                } else {
+                                    continuation.resume(returning: StreamBurstResult(requested: count, seconds: seconds, errors: errors))
+                                }
+                            }
+                        }) {
+                            openers.append(opener)
                         }
                     }
+                    box.set(openers)
                 }
             }
+        } onCancel: {
+            box.cancel()
         }
         return StreamBurst.check(result)
     }
 
     private static func open(_ endpoint: GatewayEndpoint, header: GatewayHeader, queue: DispatchQueue) async throws -> OpenedStream {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                StreamOpener.open(endpoint, header: header, queue: queue, timeout: 5) {
-                    continuation.resume(with: $0.mapError { $0 as Error })
+        final class OpenerBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cancelled = false
+            private var opener: StreamOpener?
+            var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+            func set(_ o: StreamOpener?) {
+                lock.lock()
+                let cancelNow = cancelled
+                if !cancelNow { opener = o }
+                lock.unlock()
+                if cancelNow { o?.cancel() }
+            }
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let o = opener
+                opener = nil
+                lock.unlock()
+                o?.cancel()
+            }
+        }
+        let box = OpenerBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    if box.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let opener = StreamOpener.open(endpoint, header: header, queue: queue, timeout: 5) { result in
+                        if box.isCancelled {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        continuation.resume(with: result.mapError { $0 as Error })
+                    }
+                    box.set(opener)
                 }
             }
+        } onCancel: {
+            box.cancel()
         }
     }
 }
@@ -147,12 +267,20 @@ private final class DoctorResponseReader {
         self.completion = completion
     }
 
+    func cancel() {
+        queue.async { [self] in
+            finish(.failure(CancellationError()))
+        }
+    }
+
     func start(path: String, token: String) {
+        guard !done else { return }
         let timer = DispatchWorkItem { [self] in finish(.failure(LoomError.message("\(what) \(seconds) 秒内未返回"))) }
         self.timer = timer
         queue.asyncAfter(deadline: .now() + .seconds(seconds), execute: timer)
         let request = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(token)\r\nConnection: close\r\n\r\n"
         connection.send(content: Data(request.utf8), completion: .contentProcessed { [self] error in
+            guard !done else { return }
             if let error { finish(.failure(error)) } else { receive() }
         })
     }

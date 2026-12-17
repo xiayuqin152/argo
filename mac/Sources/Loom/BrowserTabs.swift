@@ -1184,6 +1184,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         // The page is going away: its waiting dialog or chooser is dismissed.
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
+        sheetPrompts.abort(tag: view.promptTag)
         if let armed = armedUploads.removeValue(forKey: view.tabID), armed.outcome == nil {
             armed.outcome = "标签已关闭"
         }
@@ -1200,6 +1201,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Agent bookkeeping stay. A sleeping tab (FT65-02) loses only this.
     private func release(_ view: LoomBrowserView) {
         yieldKeyboard(of: view, pageFocus: true)
+        sheetPrompts.abort(tag: view.promptTag)
         while view.agentSchedulingHolds > 0 { releaseAgentRender(view) }
         while view.reveal.active { releaseRender(view) }
         view.overlayHoles = []
@@ -3237,9 +3239,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 self.externalAppDeduper.end(tab: actorTabID, url: urlString,
                                             now: DispatchTime.now().uptimeNanoseconds)
             }
-            guard !self.closed, let window else { return }
-            activeView?.modals += 1
-            defer { activeView?.modals -= 1 }
+            guard !self.closed, let window, let activeView,
+                  self.views[activeView.tabID] === activeView || self.provisional[activeView.tabID] === activeView else { return }
+            activeView.modals += 1
+            defer { activeView.modals -= 1 }
             let alert = NSAlert()
             alert.messageText = "允许打开「\(appName)」吗？"
             let hostLabel = originHost ?? "当前页面"
@@ -3250,7 +3253,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 alert.showsSuppressionButton = true
                 alert.suppressionButton?.title = "总是允许 \(originHost) 打开「\(appName)」"
             }
-            let response = await self.presentNativeAlert(alert, on: window)
+            let response = await self.presentNativeAlert(alert, on: window, tag: activeView.promptTag)
             guard !self.closed, response == .alertFirstButtonReturn else { return }
             if let originHost, alert.suppressionButton?.state == .on {
                 self.externalApps.allow(originHost: originHost, scheme: scheme)
@@ -3269,6 +3272,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         // BG62-01: the document that opened a 「从远程选择…」 is gone.
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
+        sheetPrompts.abort(tag: view.promptTag)
         view.commits += 1
         // FT119-01: the toolbar counts the new document's problems.
         observeBuffers[view.tabID]?.pageStarted()
@@ -3602,6 +3606,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         guard let view = webView as? LoomBrowserView else { return }
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
+        sheetPrompts.abort(tag: view.promptTag)
         let agentUsing = catalog.tab(view.tabID).map { $0.isAgent || actors.agentRecent($0.id, now: DispatchTime.now().uptimeNanoseconds) } ?? false
         switch BrowserCrashAction.after(crash: view.crashes.shouldReload(), visible: !view.parked && view.window != nil, agentUsing: agentUsing) {
         case .reloadNow:
@@ -3701,7 +3706,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.accessoryView = field
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
-        let response = await presentNativeAlert(alert, on: window)
+        let response = await presentNativeAlert(alert, on: window, tag: (webView as? LoomBrowserView)?.promptTag)
         let accepted = response == .alertFirstButtonReturn
         finishDialog(id, webView: webView, accepted: accepted)
         return accepted ? field.stringValue : nil
@@ -3734,13 +3739,14 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.informativeText = message
         alert.addButton(withTitle: kind == .alert ? "好" : "确定")
         if kind == .confirm { alert.addButton(withTitle: "取消") }
-        let response = await presentNativeAlert(alert, on: window)
+        let response = await presentNativeAlert(alert, on: window, tag: (webView as? LoomBrowserView)?.promptTag)
         finishDialog(notice, webView: webView, accepted: response == .alertFirstButtonReturn)
         return response
     }
 
-    private func presentNativeAlert(_ alert: NSAlert, on window: NSWindow) async -> NSApplication.ModalResponse {
+    private func presentNativeAlert(_ alert: NSAlert, on window: NSWindow, tag: UUID? = nil) async -> NSApplication.ModalResponse {
         await sheetPrompts.run(
+            tag: tag,
             cancelledResponse: .abort,
             present: { [weak self, weak window] handle in
                 guard let self, !self.closed, let window else {
@@ -3756,6 +3762,25 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 if let parent = sheet.sheetParent ?? window {
                     parent.endSheet(sheet, returnCode: .abort)
                 }
+            }
+        )
+    }
+
+    private func presentNativeOpenPanel(_ panel: NSOpenPanel, on window: NSWindow, tag: UUID? = nil) async -> NSApplication.ModalResponse {
+        await sheetPrompts.run(
+            tag: tag,
+            cancelledResponse: .abort,
+            present: { [weak self, weak window] handle in
+                guard let self, !self.closed, let window else {
+                    handle.finish(.abort)
+                    return
+                }
+                panel.beginSheetModal(for: window) { response in
+                    MainActor.assumeIsolated { handle.finish(response) }
+                }
+            },
+            dismiss: { [weak panel] in
+                panel?.cancel(nil)
             }
         )
     }
@@ -4001,18 +4026,15 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
            let view = webView as? LoomBrowserView, let tab = catalog.tab(view.tabID) {
             panel.accessoryView = remote.button { [weak panel] in panel?.cancel(nil) }
             panel.isAccessoryViewDisclosed = true
-            let token = trackPrompt { [weak panel] in panel?.cancel(nil) }
-            let response = await panel.beginSheetModal(for: window)
-            untrackPrompt(token)
-            if response == .OK { return panel.urls }
+            let response = await presentNativeOpenPanel(panel, on: window, tag: view.promptTag)
+            if !closed && response == .OK { return panel.urls }
+            guard response != .abort else { return nil }
             guard remote.chosen else { return nil }
             guard !closed, views[view.tabID] === view, onTransferEndpoint?() != nil else { return nil }
             return await remoteChooser(tab: view.tabID, ws: tab.ws, multiple: parameters.allowsMultipleSelection)
         }
-        let token = trackPrompt { [weak panel] in panel?.cancel(nil) }
-        let response = await panel.beginSheetModal(for: window)
-        untrackPrompt(token)
-        return response == .OK ? panel.urls : nil
+        let response = await presentNativeOpenPanel(panel, on: window, tag: (webView as? LoomBrowserView)?.promptTag)
+        return (!closed && response == .OK) ? panel.urls : nil
     }
 
     /// B-12: ask the page to pick dev-machine files; staged like `upload`.
@@ -4077,6 +4099,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
 final class LoomBrowserView: WKWebView {
     fileprivate var previewSurface: BrowserPreviewSurface? { superview as? BrowserPreviewSurface }
+    let promptTag = UUID()
     var tabID = ""
     /// Opener tab ID while this view is still a freshly opened popup (`window.open`).
     var openerTabID: String?
