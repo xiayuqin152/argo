@@ -54,6 +54,10 @@ const gitStatusParallel = 8
 // across repositories in gitStatusCache.
 const maxGitConfigCache = 128
 
+// maxGitStatusCache bounds the number of root entries kept in
+// gitStatusCache.roots across workspaces and ephemeral worktrees.
+const maxGitStatusCache = 256
+
 // fileStamp is one file's cheap identity: mtime, size, inode/device, ctime,
 // permissions, ownership and presence. Including dev/ino/ctime/mode catches
 // coarse-clock atomic renames, symlink retargets and chmod transitions; a
@@ -347,10 +351,11 @@ type gitStatusResult struct {
 type gitStatusEntry struct {
 	// gen is bumped by every invalidation. A result read under an older gen is
 	// still delivered to the callers already waiting for it, but is not cached.
-	gen    uint64
-	cached *gitStatusCached
-	flight *gitFlight // non-nil while one compute runs for this root
-	meta   gitRootMeta
+	gen      uint64
+	cached   *gitStatusCached
+	flight   *gitFlight // non-nil while one compute runs for this root
+	meta     gitRootMeta
+	lastUsed uint64 // guarded by gitStatusCache.mu
 }
 
 // gitFlight is one in-progress read. Every caller that joined it receives its
@@ -383,6 +388,8 @@ type gitStatusCache struct {
 	configs       map[string]gitConfigEntry
 	configFlights map[string]*gitConfigFlight
 	configGen     uint64
+	useSeq        uint64
+	missInvGen    uint64
 }
 
 func newGitStatusCache() *gitStatusCache {
@@ -402,13 +409,44 @@ func (c *gitStatusCache) entry(root string) *gitStatusEntry {
 	return e
 }
 
+func (c *gitStatusCache) touchLocked(e *gitStatusEntry) {
+	c.useSeq++
+	e.lastUsed = c.useSeq
+}
+
+func (c *gitStatusCache) evictLocked(keepRoot string) {
+	for len(c.roots) > maxGitStatusCache {
+		var victim string
+		var victimEnt *gitStatusEntry
+		for k, ent := range c.roots {
+			if k == keepRoot || ent.flight != nil {
+				continue
+			}
+			if victimEnt == nil || ent.lastUsed < victimEnt.lastUsed || (ent.lastUsed == victimEnt.lastUsed && k < victim) {
+				victim = k
+				victimEnt = ent
+			}
+		}
+		if victimEnt == nil {
+			return
+		}
+		victimEnt.cached = nil
+		victimEnt.meta = gitRootMeta{}
+		delete(c.roots, victim)
+	}
+}
+
 // invalidate drops the cached answer for one root. It is called from the
-// watcher (git HEAD/index events and working-tree file events).
+// watcher (git HEAD/index events and working-tree file events). Unknown roots
+// are not inserted into c.roots.
 func (c *gitStatusCache) invalidate(root string) {
 	c.mu.Lock()
-	e := c.entry(root)
-	e.gen++
-	e.meta = gitRootMeta{}
+	c.missInvGen++
+	if e := c.roots[root]; e != nil {
+		e.gen++
+		e.cached = nil
+		e.meta = gitRootMeta{}
+	}
 	c.mu.Unlock()
 }
 
@@ -420,11 +458,47 @@ func (c *gitStatusCache) invalidateRoots(roots []string) {
 		return
 	}
 	c.mu.Lock()
+	c.missInvGen++
 	for _, root := range roots {
 		if e := c.roots[root]; e != nil {
 			e.gen++
 			e.cached = nil
 			e.meta = gitRootMeta{}
+		}
+	}
+	c.mu.Unlock()
+}
+
+// forget removes deleted or dropped worktree roots from the cache, releasing
+// their cached status slices and metadata immediately. In-flight entries have
+// their generation bumped so compute() prunes them when the flight finishes.
+func (c *gitStatusCache) forget(roots ...string) {
+	if c == nil || len(roots) == 0 {
+		return
+	}
+	c.mu.Lock()
+	bumped := false
+	forgetKey := func(key string) {
+		if e := c.roots[key]; e != nil {
+			e.gen++
+			e.cached = nil
+			e.meta = gitRootMeta{}
+			if e.flight == nil {
+				delete(c.roots, key)
+			}
+		}
+	}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		if !bumped {
+			c.missInvGen++
+			bumped = true
+		}
+		forgetKey(root)
+		if clean := filepath.Clean(root); clean != root {
+			forgetKey(clean)
 		}
 	}
 	c.mu.Unlock()
@@ -441,6 +515,7 @@ func (c *gitStatusCache) invalidateAll() {
 	}
 	clear(c.configs)
 	c.configGen++
+	c.missInvGen++
 	c.mu.Unlock()
 }
 
@@ -538,9 +613,13 @@ func (c *gitStatusCache) stampOf(root string) gitStamp {
 	var genBefore uint64
 	c.mu.Lock()
 	allGen := c.configGen
-	if e := c.roots[root]; e != nil {
-		meta = e.meta
-		genBefore = e.gen
+	missBefore := c.missInvGen
+	e0 := c.roots[root]
+	hadEntry := e0 != nil
+	if e0 != nil {
+		meta = e0.meta
+		genBefore = e0.gen
+		c.touchLocked(e0)
 	}
 	c.mu.Unlock()
 
@@ -687,12 +766,14 @@ func (c *gitStatusCache) stampOf(root string) gitStamp {
 		c.mu.Lock()
 		if c.configGen == allGen {
 			e := c.roots[root]
-			if e == nil && genBefore == 0 {
+			if e == nil && !hadEntry && c.missInvGen == missBefore {
 				e = &gitStatusEntry{}
 				c.roots[root] = e
 			}
 			if e != nil && e.gen == genBefore {
 				e.meta = nextMeta
+				c.touchLocked(e)
+				c.evictLocked(root)
 			}
 		}
 		c.mu.Unlock()
@@ -721,12 +802,18 @@ func (c *gitStatusCache) compute(root string, cacheable bool, stamp gitStamp, ge
 			f.value = gitStatusResult{err: fmt.Errorf("git status panic: %v", r)}
 		}
 		c.mu.Lock()
-		e := c.entry(root)
-		if e.flight == f {
-			e.flight = nil
-		}
-		if cacheable && e.gen == gen && f.value.err == nil && f.ctx.Err() == nil {
-			e.cached = &gitStatusCached{gen: gen, stamp: stamp, value: f.value}
+		if e := c.roots[root]; e != nil {
+			if e.flight == f {
+				e.flight = nil
+			}
+			if cacheable && e.gen == gen && f.value.err == nil && f.ctx.Err() == nil {
+				e.cached = &gitStatusCached{gen: gen, stamp: stamp, value: f.value}
+				c.touchLocked(e)
+				c.evictLocked(root)
+			}
+			if e.flight == nil && e.cached == nil && !e.meta.valid && !e.meta.headValid && !e.meta.upValid {
+				delete(c.roots, root)
+			}
 		}
 		close(f.done)
 		c.mu.Unlock()
@@ -755,6 +842,7 @@ func (c *gitStatusCache) get(ctx context.Context, root string, cacheable bool, c
 		c.mu.Lock()
 		e := c.entry(root)
 		if canCache && e.cached != nil && e.cached.gen == e.gen && e.cached.stamp == stamp {
+			c.touchLocked(e)
 			value := e.cached.value
 			c.mu.Unlock()
 			return value
@@ -804,6 +892,8 @@ func (c *gitStatusCache) get(ctx context.Context, root string, cacheable bool, c
 		flightCtx, cancel := context.WithCancel(context.Background())
 		f := &gitFlight{gen: gen, stamp: stamp, done: make(chan struct{}), ctx: flightCtx, cancel: cancel, callers: 1}
 		e.flight = f
+		c.touchLocked(e)
+		c.evictLocked(root)
 		c.mu.Unlock()
 		go func() {
 			select {

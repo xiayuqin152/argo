@@ -41,6 +41,7 @@ type linkedWorktrees struct {
 	startOnce     sync.Once
 	kick          chan struct{}
 	onRefresh     func()
+	onEvict       func([]string)
 	rev           atomic.Uint64 // lock-free generation bumped on linked/external root changes
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -282,7 +283,6 @@ func (l *linkedWorktrees) invalidateExternal(projectID, rawPath string) {
 	clean := filepath.Clean(rawPath)
 	resolved, _ := l.resolveCanonical(clean)
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	targets := map[string]bool{
 		rawPath: true,
 		clean:   true,
@@ -298,11 +298,14 @@ func (l *linkedWorktrees) invalidateExternal(projectID, rawPath string) {
 	}
 	for k, ent := range l.canonical {
 		if targets[k] || (ent.path != "" && targets[ent.path]) {
+			targets[k] = true
 			delete(l.canonical, k)
 		}
 	}
 	ext := l.external[projectID]
+	evicted := make([]string, 0, len(targets))
 	for p := range targets {
+		evicted = append(evicted, p)
 		delete(l.inspect, p)
 		if ext != nil {
 			delete(ext, p)
@@ -312,11 +315,15 @@ func (l *linkedWorktrees) invalidateExternal(projectID, rawPath string) {
 		delete(l.external, projectID)
 	}
 	l.rev.Add(1)
+	l.mu.Unlock()
+	if len(evicted) > 0 && l.onEvict != nil {
+		l.onEvict(evicted)
+	}
 }
 
-func (l *linkedWorktrees) evictDroppedCheckoutsLocked(prev, next *linkedRepo) {
+func (l *linkedWorktrees) evictDroppedCheckoutsLocked(prev, next *linkedRepo) []string {
 	if prev == nil {
-		return
+		return nil
 	}
 	kept := make(map[string]bool, len(next.checkouts))
 	for _, co := range next.checkouts {
@@ -330,13 +337,19 @@ func (l *linkedWorktrees) evictDroppedCheckoutsLocked(prev, next *linkedRepo) {
 		}
 	}
 	if len(dropped) == 0 {
-		return
+		return nil
 	}
 	for k, ent := range l.canonical {
 		if dropped[k] || (ent.path != "" && dropped[ent.path]) {
+			dropped[k] = true
 			delete(l.canonical, k)
 		}
 	}
+	evicted := make([]string, 0, len(dropped))
+	for p := range dropped {
+		evicted = append(evicted, p)
+	}
+	return evicted
 }
 
 // sync derives the repositories from the Projects' saved directories (each
@@ -412,9 +425,18 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 	l.nextRead++
 	read := l.nextRead
 	watched := make([]string, 0, len(commons))
-	for c := range l.repos {
+	var removedSet map[string]bool
+	for c, prev := range l.repos {
 		if !commons[c] {
 			l.stopActivityLocked(c)
+			if prev != nil {
+				for _, co := range prev.checkouts {
+					if removedSet == nil {
+						removedSet = map[string]bool{}
+					}
+					removedSet[co.root.Path] = true
+				}
+			}
 			delete(l.repos, c)
 		}
 	}
@@ -429,6 +451,11 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 	l.saved = saved
 	l.external = external
 	for k, ent := range l.canonical {
+		if removedSet != nil && (removedSet[k] || (ent.path != "" && removedSet[ent.path])) {
+			removedSet[k] = true
+			delete(l.canonical, k)
+			continue
+		}
 		if _, keep := canonical[k]; !keep && ent.checkedAt.Before(syncStart) {
 			delete(l.canonical, k)
 		}
@@ -441,7 +468,17 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 	}
 	l.reindexLocked()
 	l.rev.Add(1)
+	var removedRoots []string
+	if len(removedSet) > 0 {
+		removedRoots = make([]string, 0, len(removedSet))
+		for p := range removedSet {
+			removedRoots = append(removedRoots, p)
+		}
+	}
 	l.mu.Unlock()
+	if len(removedRoots) > 0 && l.onEvict != nil {
+		l.onEvict(removedRoots)
+	}
 	if l.hub != nil {
 		if err := l.hub.WatchWorktrees(watched); err != nil {
 			log.Printf("linked worktrees: %v", err)
@@ -483,15 +520,18 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 		return
 	}
 	var changed []string
+	var dropped []string
 	published := false
 	for c, repo := range listed {
 		prev := l.repos[c]
 		if prev == nil || prev.read != read {
 			continue
 		}
-		if l.publishLocked(c, repo) {
+		notify, ev := l.publishLocked(c, repo)
+		if notify {
 			changed = append(changed, c)
 		}
+		dropped = append(dropped, ev...)
 		published = true
 	}
 	if published {
@@ -499,6 +539,9 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 		l.rev.Add(1)
 	}
 	l.mu.Unlock()
+	if len(dropped) > 0 && l.onEvict != nil {
+		l.onEvict(dropped)
+	}
 	// A registration-only sync can remove roots. A batch of entirely
 	// superseded reads, however, must leave the newer view alone.
 	if l.onRefresh != nil && (published || len(listed) == 0) {
@@ -514,7 +557,7 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 // publishLocked installs a successful list. The checkout's .git file can
 // appear after the last write under worktrees/<id>. Recheck a newly
 // incomplete list once, without polling permanently prunable entries.
-func (l *linkedWorktrees) publishLocked(common string, repo *linkedRepo) bool {
+func (l *linkedWorktrees) publishLocked(common string, repo *linkedRepo) (bool, []string) {
 	prev := l.repos[common]
 	for path := range repo.incomplete {
 		if !prev.incomplete[path] {
@@ -522,11 +565,11 @@ func (l *linkedWorktrees) publishLocked(common string, repo *linkedRepo) bool {
 			break
 		}
 	}
-	l.evictDroppedCheckoutsLocked(prev, repo)
+	dropped := l.evictDroppedCheckoutsLocked(prev, repo)
 	repo.read = prev.read
 	repo.pendingFull = prev.pendingFull || !sameCheckouts(prev, repo, l.now())
 	l.repos[common] = repo
-	return repo.pendingFull
+	return repo.pendingFull, dropped
 }
 
 // Queue recovery can observe a signal even before the hub broadcasts it.
@@ -582,10 +625,13 @@ func (l *linkedWorktrees) relist(common string, signal bool) bool {
 		l.mu.Unlock()
 		return false
 	}
-	notify := l.publishLocked(common, repo)
+	notify, dropped := l.publishLocked(common, repo)
 	l.reindexLocked()
 	l.rev.Add(1)
 	l.mu.Unlock()
+	if len(dropped) > 0 && l.onEvict != nil {
+		l.onEvict(dropped)
+	}
 	if l.onRefresh != nil {
 		l.onRefresh()
 	}
@@ -640,11 +686,19 @@ func (l *linkedWorktrees) removed(path string) {
 	}
 	for k, ent := range l.canonical {
 		if targets[k] || (ent.path != "" && targets[ent.path]) {
+			targets[k] = true
 			delete(l.canonical, k)
 		}
 	}
+	evicted := make([]string, 0, len(targets))
+	for p := range targets {
+		evicted = append(evicted, p)
+	}
 	l.rev.Add(1)
 	l.mu.Unlock()
+	if len(evicted) > 0 && l.onEvict != nil {
+		l.onEvict(evicted)
+	}
 	if common == "" {
 		if l.onRefresh != nil {
 			l.onRefresh()

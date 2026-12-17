@@ -313,6 +313,7 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	if err := removeExports(id); err != nil {
 		log.Printf("workspace %s: session exports not removed: %v", id, err)
 	}
+	s.gitCache.forget(ws.Paths()...)
 	// The terminals end last, and only those the user confirmed (BG175-03):
 	// one started while the deletion ran is not ended but named. Like one
 	// that cannot be closed, it keeps the workspace id and a restore shows

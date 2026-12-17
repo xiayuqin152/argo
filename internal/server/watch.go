@@ -23,6 +23,7 @@ func (s *Server) initWatches() {
 	s.watches.IncludeIgnored = s.index.IncludesGeneratedDir
 	s.linked = newLinkedWorktrees(s.WS, s.watches)
 	s.linked.onRefresh = s.headCache.invalidateAll
+	s.linked.onEvict = func(roots []string) { s.gitCache.forget(roots...) }
 	s.watches.OnWorktrees = s.linked.refresh
 }
 
