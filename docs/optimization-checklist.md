@@ -2,16 +2,16 @@
 
 体验、性能、正确性和新功能分别验证。测量使用临时目录中的合成数据。涉及主机、权限和会话归属的用例同时检查正常路径及失败后的状态。
 
-## 当前进度 · 12 月 17 日 17:30（北京时间）
+## 当前进度 · 12 月 17 日 23:55（北京时间）
 
 | 方向 | 已验收 | 正在处理或需要复测 |
 | --- | --- | --- |
-| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁 | macOS 实体机安装与真机人工复核 |
+| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁、远程服务端一键检测与无损升级 | macOS 实体机安装与真机人工复核 |
 | 性能 | 大工作区热开、任务汇总、实时会话唤醒、长会话有界回放共享（113.5 → 2.43 ms）、聊天图片 304 校验缓存、省内存模式边界加固 | 持续关注超长运行开销 |
-| 正确性 | 抢先输入与握手后归属复核、同 ID 工具指针归属、计量账本 v12、检查点与工作树身份、Persona 中继与跨代隔离、Mac 本地凭据免密迁移与后端安全收口 | `v1.0.105` GitHub 编译发布与 macOS 实体机复核 |
-| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、首次缺失多级父目录监听、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复 | `v1.0.105` GitHub 编译发布与 macOS 实体机复核 |
+| 正确性 | 抢先输入与握手后归属复核、同 ID 工具指针归属、计量账本 v12 与同 inode 截断重写校验、检查点与工作树身份、会话索引尾哈希与导出无损恢复、Mac 本地凭据免密迁移与后端安全收口 | `v1.0.106` GitHub 编译发布与 macOS 实体机复核 |
+| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、首次缺失多级父目录监听、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复、Linux 远程服务端在线一键热升级 | `v1.0.106` GitHub 编译发布与 macOS 实体机复核 |
 
-v1.0.90 至 v1.0.104 已发布。[v1.0.104](https://github.com/xiayuqin152/argo/releases/tag/v1.0.104)（[PR #60](https://github.com/xiayuqin152/argo/pull/60)，build 5261，`715db17`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.105` 集成 Mac 本地凭据免密升级（`LocalCredentialStore`）、Claude `AskUserQuestion` 多步问答修复与其余后端加固项，全量回归后由 GitHub Actions 编译发布。
+v1.0.90 至 v1.0.105 已发布。[v1.0.105](https://github.com/xiayuqin152/argo/releases/tag/v1.0.105)（[PR #61](https://github.com/xiayuqin152/argo/pull/61)，build 5262，`3067ce9`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.106` 新增远程 Linux 服务端在线检查与一键无损热升级（`runtime.argo-update`），并收口组件空闲重启、Codex 同 inode 截断重写检查点、会话导出与索引尾哈希校验及 `TESTPLAN.md` 全部契约对齐，全量回归后由 GitHub Actions 编译发布。
 
 ### v1.0.98 · 本地使用、独立升级与代码区（已发布）
 
@@ -95,11 +95,18 @@ v1.0.90 至 v1.0.104 已发布。[v1.0.104](https://github.com/xiayuqin152/argo/
 - [x] 共享 4 槽有界回放扫描并校验等长改写（8k 双写尾页 113.5 → 2.43 毫秒），按调用指针绑定同 ID 复用工具调用、迟到工具图片与 `RecordLink` 导出链路，统一消息与最终回答失败判定，并为聊天图片增加 ETag / `304` 条件缓存（30.01 ms → 4.15 µs）。
 - [x] 统一 Codex 计量账本 v12（修复 `5,7,5` 稀疏重放、缺前缀 `20→8`、跨模型 `152→202`、跨两笔迟到缓存拆分 `246→262`、匿名 TPS 与价格表原地等长刷新），补齐 `WatchFiles` 首次缺失多级父目录监听推进、别名 HOME 与批量工作树检出身份校验、中断检查点恢复保护，以及 Persona 中继、终端 `LaunchID` 代次与外部会话归属隔离。全仓 96 个 Go 包与 `go vet`、Linux 双架构与 macOS arm64 交叉编译通过。
 
-### v1.0.105 · Mac 本地凭据免密升级、Claude 多步问答修复与后端全面收口
+### v1.0.105 · Mac 本地凭据免密升级、Claude 多步问答修复与后端全面收口（已发布）
 
+- [x] [PR #61](https://github.com/xiayuqin152/argo/pull/61) 对应 [正式版 5262](https://github.com/xiayuqin152/argo/releases/tag/v1.0.105)，提交 `3067ce9`，GitHub Actions 编译签名发布全部 7 项正式资产。
 - [x] macOS 客户端引入 `LocalCredentialStore`，在 `0700` 本地 `.loom-credentials` 目录内按主机以 `0600` 权限分别保存凭据文件（`<host-id>.gateway.cred` / `<host-id>.tailcat.cred`，详见 [api.md](api.md) v1.14），并在首次读取时自动一次性迁移旧版 macOS 钥匙串条目，消除版本升级后因代码签名变化反复弹出钥匙串密码框的问题（实机原生升级与首次迁移留待实体 Mac 复核）。
 - [x] 修复 ChatUI 中 Claude `AskUserQuestion` 多步选项回答无法发出问题：完善多步 PTY 按键顺序投递、汇总审阅（review）页提交确认、中间切页（tab-switch）后的状态唤醒，以及 `ultracode` 边框样式下的终端问题菜单识别。
 - [x] 收口其余 `argo15-*` 后端加固项，涵盖安全与身份边界、会话唤醒、`tmux` 交互、省内存模式（`perfmode`）与历史搜索来源隔离，并补齐 `auth.go` 携带当前主机与端口的登录提示。
+
+### v1.0.106 · 远程服务端在线一键无损升级、组件重启与剩余边界收口
+
+- [x] 新增受看护 Linux 服务端在线版本检查与一键无损升级（`GET /api/runtime/argo`、`POST /api/runtime/argo/update` 与动态能力 `runtime.argo-update`）：复用 `corerelease` 清单校验、代理配置、升级预检、状态快照与看护进程热交接（`ExitUpgrade` + 健康检查自动回滚与 `rolledback.json` 拦截），升级过程保持 `ptyd` / `herdr-core` 及全部活动终端与 Agent 会话不断连；在「设置 → 远程」与「设置 → 关于」提供实时版本展示、检查更新与一键升级，并为旧版远程节点展示一次性 `argo update` 引导。
+- [x] 修复「设置 → 关于」组件版本与空闲重启状态机：对齐 `'supervise'` 组件名并恢复看护进程栈重启期间的自动重连轮询，`ptydIdle` 忽略外部共享终端避免阻塞空闲重启，重试耗尽（`gaveUp`）后消除重复错误前缀并提供一键重试。
+- [x] 收口全仓剩余边界修复与测试文档：内联恢复会话导出中超 12k 字符且共享前缀的截断助手回复，为 Codex 账本与速率扫描补齐同 inode 截断重写尾检查点及 `CTime` 核验，限制 `ptyd` 搜索 `IncludeIDs` 仅匹配未绑定外部终端防止跨工作区串读，为会话索引补充尾哈希与有界窗口快照校验（同步更新 `fields.json`），冷启动 `externalPeer` 补齐自定义 profile 目录注册，并清理 `TESTPLAN.md` 与 `api.md` 全部过期测试符号与草案期标注。
 
 ### v1.0.97 · 聊天中的协作进度和跨客户端会话
 
@@ -476,7 +483,7 @@ v1.0.90 至 v1.0.104 已发布。[v1.0.104](https://github.com/xiayuqin152/argo/
 
 ## 交付证据
 
-- [x] v1.0.99–v1.0.105 持续覆盖全仓 96 个 Go 包及 `go vet`、1,656+ 项 Swift `LoomKitTests`、6,624+ 项 JS 单元测试与 105 项浏览器单元测试，以及 Chromium 与 WebKit 端到端套件；GitHub Actions 自动编译签名发布 macOS 与 Linux 正式资产（v1.0.99–v1.0.104 已发布，v1.0.105 随本轮收口发布）。物理 Mac 实体机原生安装与真机人工验收项（见 [联调测试方案](TESTPLAN.md) 第 10、14–16 节）仍留待 Mac 硬件复核。
+- [x] v1.0.99–v1.0.106 持续覆盖全仓 96 个 Go 包及 `go vet`、1,656+ 项 Swift `LoomKitTests`、6,635+ 项 JS 单元测试与 105 项浏览器单元测试，以及 Chromium 与 WebKit 端到端套件；GitHub Actions 自动编译签名发布 macOS 与 Linux 正式资产（v1.0.99–v1.0.105 已发布，v1.0.106 随本轮收口发布）。物理 Mac 实体机原生安装与真机人工验收项（见 [联调测试方案](TESTPLAN.md) 第 10、14–16 节）仍留待 Mac 硬件复核。
 
 - [x] v1.0.98 通过 96 个 Go 包、vet、前端 6,609 项（另 5 项跳过）、浏览器单元 105 项。两套浏览器引擎各 5 组场景，另有 7 组 Chromium 检查。Linux 两架构和 Mac arm64 交叉构建通过。Linux 下依赖 Swift WebSocket 的 3 项未运行，未在实体 Mac 安装。
 
