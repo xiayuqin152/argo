@@ -40,7 +40,7 @@ export function deviceToolsSettings(hostName = '当前主机') {
   }
   async function configure(tool, enabled, path) {
     try { await deviceToolsRequest('configure', { id: tool.id, enabled, path }); await refresh(); }
-    catch (e) { toastError(e); }
+    catch (e) { toastError('保存设备工具配置失败：', e); }
   }
   async function refresh(doCheck = false) {
     check.disabled = true; note.textContent = doCheck ? '正在检查官方稳定版本…' : '正在读取 Mac 设备工具…';
@@ -55,7 +55,7 @@ export function deviceToolsSettings(hostName = '当前主机') {
           const button = event.currentTarget;
           button.disabled = true; note.textContent = '正在安装并切换 ADB…';
           try { await deviceToolsRequest('update'); toast('ADB 已更新，手机通道将按需恢复'); await refresh(); }
-          catch (e) { toastError(e); button.disabled = false; note.textContent = e.message; }
+          catch (e) { toastError('更新 ADB 失败：', e); button.disabled = false; note.textContent = e.message; }
         } }, tool.updateAvailable ? '更新并重启 ADB' : '安装 ADB'));
         return h('div.set-row', { dataset: { tool: tool.id } }, h('div.lbl', name,
           h('small', `${source} · ${tool.version}${tool.latestVersion ? ` · 最新稳定版 ${tool.latestVersion}` : ''}${tool.path ? ` · ${tool.path}` : ''}`),
@@ -79,7 +79,7 @@ function screenshotExecutorSettings(hostName) {
     h('p.settings-desc', `在「${hostName}」安装 iOS 17.4 及以上的截图工具。Mac 转发手机连接，截图由此主机的独立托管环境处理。`), list, note);
   async function configure(tool, enabled, path) {
     try { await hostApi.configureDeviceTool({ id: tool.id, enabled, path }); await refresh(); }
-    catch (e) { note.textContent = e.message; toastError(e); }
+    catch (e) { note.textContent = e.message; toastError('保存截图工具配置失败：', e); }
   }
   async function refresh() {
     try {
@@ -90,7 +90,7 @@ function screenshotExecutorSettings(hostName) {
       const install = h('button.btn.sm', { type: 'button', onclick: async () => {
         install.disabled = true; note.textContent = '正在安装独立 Python 和截图依赖…';
         try { await hostApi.updateDeviceTools('ios-screenshot'); await refresh(); toast('截图工具已安装到执行主机'); }
-        catch (e) { note.textContent = e.message; toastError(e); install.disabled = false; }
+        catch (e) { note.textContent = e.message; toastError('安装截图工具失败：', e); install.disabled = false; }
       } }, tool.source === 'missing' ? '安装截图工具' : '重新安装截图工具');
       const source = { managed: 'Argo 托管', configured: '自定义环境', missing: '未安装' }[tool.source] || tool.source;
       list.replaceChildren(h('div.set-row', { dataset: { tool: 'ios-screenshot' } },

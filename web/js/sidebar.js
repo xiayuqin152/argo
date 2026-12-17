@@ -4,7 +4,7 @@ import { terminalContinueText } from './terminal-continue-model.js';
 // identities and are available on demand in the directory picker and Cmd+K.
 import { h, icon, asset, $$, bus, store, isMac, cliLabel, cliLogo, debounce, soon, stamp, patchChildren, timeTag, basename } from './util.js';
 import { fullText, whenText } from './time-text.js';
-import { api, apiFor, ApiError } from './api.js';
+import { apiFor, ApiError } from './api.js';
 import { app, saveUiNow, refreshProjectViews, hostFocused, isFocusedWs, stampHost, whileRemovingRoots } from './state.js';
 import { activeHostID, HostScopedMap, pageHostID, sameHostID } from './host-client.js';
 import { beginNavigation, navigationIntent } from './navigation.js';
@@ -761,10 +761,14 @@ function projectBadge(a) {
 // UD-05: 「退役空闲超过 24 小时的 Agent」. The list comes first (every entry
 // checked, the user can untick); only a confirmed entry that is still idle
 // when the button is pressed is closed. Nothing retires on its own.
-const liveCard = (run) => { for (const list of app.agentsByWs.values()) { const a = list.find((x) => x.run === run); if (a) return a; } return null; };
+const liveCard = (run, byWs = app.agentsByWs) => { for (const list of byWs.values()) { const a = list.find((x) => x.run === run); if (a) return a; } return null; };
 export async function retireIdleAgents() {
-  const wsName = (id) => app.workspaces.find((w) => w.id === id)?.name || '';
-  const list = idleAgents(app.agentsByWs, wsName);
+  const hostID = activeHostID();
+  const hostApi = apiFor(hostID);
+  const byWs = typeof app.agentsByWs.bound === 'function' ? app.agentsByWs.bound(hostID) : app.agentsByWs;
+  const workspaces = [...app.workspaces];
+  const wsName = (id) => workspaces.find((w) => w.id === id)?.name || '';
+  const list = idleAgents(byWs, wsName);
   if (!list.length) { toast('没有空闲超过 24 小时的 Agent'); return false; }
   const boxes = list.map((it) => h('input', { type: 'checkbox', checked: true, 'aria-label': `${it.title}，${it.workspace}，空闲 ${it.days} 天` }));
   const body = h('div.retire-list',
@@ -775,9 +779,11 @@ export async function retireIdleAgents() {
   if (ok !== true) return false;
   const chosen = list.filter((_, i) => boxes[i].checked);
   if (!chosen.length) return false;
-  const r = await retireConfirmed(chosen, { current: liveCard, close: (id) => api.deleteTerminal(id) });
-  refreshAgentTerminals();
-  bus.emit('agents-changed');
+  const r = await retireConfirmed(chosen, { current: (run) => liveCard(run, byWs), close: (id) => hostApi.deleteTerminal(id) });
+  if (hostFocused(hostID)) {
+    refreshAgentTerminals();
+    bus.emit('agents-changed');
+  }
   const parts = [`已退役 ${r.closed.length} 个`, r.skipped.length && `${r.skipped.length} 个已不再空闲，未关闭`, r.failed.length && `${r.failed.length} 个关闭失败：${r.failed[0].error}`].filter(Boolean);
   toast(parts.join('；'), r.failed.length ? 'err' : r.skipped.length ? 'warn' : undefined);
   return true;

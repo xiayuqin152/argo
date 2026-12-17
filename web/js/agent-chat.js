@@ -991,16 +991,17 @@ export class AgentChat {
   syncRun() {
     const curRun = this.p.agent?.run || '';
     const identityChanged = !!this.identity && (this.identity.run || '') !== curRun;
+    const unboundChanged = !!this.unboundWritable && (this.unboundWritable.run || '') !== curRun;
     const releasedChanged = !!this.lifecycle?.released && !!curRun && this.p.info?.alive !== false
       && curRun !== (this.identity?.run || this.lastIdentity?.run || this.lifecycle.releasedRun || '');
     if (releasedChanged) {
       this.lifecycle = { alive: true, exited: false, released: false, awaitingViewer: !!this.p.info?.awaitingViewer, exitCode: null };
       this.renderLifecycleBanner();
     }
-    if (this.lastIdentity && (identityChanged || releasedChanged) && (this.lastIdentity.run || '') !== curRun) {
+    if (this.lastIdentity && (identityChanged || unboundChanged || releasedChanged) && (this.lastIdentity.run || '') !== curRun) {
       this.lastIdentity = null;
     }
-    if (identityChanged || releasedChanged) {
+    if (identityChanged || unboundChanged || releasedChanged) {
       this.invalidateSession('session');
     }
   }
@@ -1022,6 +1023,7 @@ export class AgentChat {
     this.selectionBar?.close?.();
     if (document.activeElement && (document.activeElement === this.stopBtn || document.activeElement === this.jump || document.activeElement === this.modelBtn || document.activeElement === this.bgActionBtn)) document.activeElement.blur?.();
     this.renderBackgroundStatus?.(null);
+    this.interruptSeq = (this.interruptSeq || 0) + 1;
     this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; if (this.stopAction) this.stopAction.disabled = false; this.answeredQuestion = this.answeredReviewID = this.answeredDialogFp = this.unknownQuestion = this.askKey = null;
     this.composerReplying = false;
     this.resumingError = false;
@@ -1555,7 +1557,7 @@ export class AgentChat {
     if (!available) {
       this.clearPreference();
       if (this.active) this.setActive(false);
-      if (this.identity) this.invalidateSession('session');
+      if (this.identity || this.unboundWritable) this.invalidateSession('session');
       this.lastIdentity = null;
       const paneDead = this.p?.info?.alive === false;
       this.lifecycle = {
@@ -1569,7 +1571,7 @@ export class AgentChat {
       this.renderBackgroundStatus?.(null);
       return;
     }
-    if (this.identity && this.identity.engine !== engine) {
+    if ((this.identity && this.identity.engine !== engine) || (this.unboundWritable && this.unboundWritable.engine !== engine)) {
       this.lastIdentity = null;
       this.invalidateSession('session');
     }
@@ -1817,6 +1819,7 @@ export class AgentChat {
   applyWaitingPage(page) {
     this.applyLifecycle(page);
     if (this.isDead()) {
+      const wasUnboundWritable = !!this.unboundWritable;
       this.unboundWritable = null;
       if (this.identity) {
         const prevIdentity = this.identity;
@@ -1837,7 +1840,10 @@ export class AgentChat {
         this.renderPending();
         this.renderModel();
         this.resetSessionActions(); this.clearUploadState();
-      } else { this.source = ''; this.renderModel(); }
+      } else {
+        if (wasUnboundWritable) { this.resetSessionActions(); this.clearUploadState(); }
+        this.source = ''; this.renderModel();
+      }
       this.notice.textContent = this.readNote = '';
       this.waiting = true;
       if (this.input) this.input.disabled = true;
@@ -1848,12 +1854,16 @@ export class AgentChat {
     }
     if (page.writable && page.engine === 'codex') {
       const prevIdentity = this.identity;
+      const prevUnboundRun = this.unboundWritable?.run || '';
       const wasUnboundWritable = !!this.unboundWritable;
+      const nextRun = page.run || this.p?.agent?.run || '';
       if (prevIdentity) {
         this.clearDeliveredSlashReceipts(prevIdentity);
         this.invalidateSession('session');
+      } else if (wasUnboundWritable && prevUnboundRun !== nextRun) {
+        this.invalidateSession('session');
       }
-      this.unboundWritable = { engine: 'codex', run: page.run || this.p?.agent?.run || '' };
+      this.unboundWritable = { engine: 'codex', run: nextRun };
       this.waiting = false;
       if (this.input.disabled !== false) this.input.disabled = false;
       if (!wasUnboundWritable && !this.input?.value && !this.attachments?.length) this.restoreDraft();
@@ -1869,8 +1879,9 @@ export class AgentChat {
       this.rail?.syncVisibility?.();
       return;
     }
+    const wasUnboundWritable = !!this.unboundWritable;
     this.unboundWritable = null;
-    if (this.identity) this.invalidateSession('session');
+    if (this.identity || wasUnboundWritable) this.invalidateSession('session');
     else { this.source = ''; this.renderModel(); }
     this.notice.textContent = this.readNote = page.waiting; this.waiting = true; this.updateComposer();
     if (this.receipts && this.pending?.length) this.renderPending();
@@ -4748,17 +4759,18 @@ export class AgentChat {
     const targetRun = this.identity?.run || this.unboundWritable?.run || '';
     if ((!this.identity && !targetRun) || this.stopBtn.disabled) return;
     const context = this.sessionContext();
+    const seq = this.interruptSeq = (this.interruptSeq || 0) + 1;
     this.stopBtn.disabled = true;
     if (this.stopAction) this.stopAction.disabled = true;
     try {
       const res = targetRun ? await this.api.interruptAgent(targetRun) : await this.api.interruptTerminal(this.p.id, context.identity);
-      if (!this.sameSession(context)) return;
+      if (this.interruptSeq !== seq || !this.sameSession(context)) return;
       this.notice.textContent = res.sent ? res.stopped ? '已打断' : '已发送打断，请等待 CLI 停下' : '这一轮已停止';
       bus.emit('agents-changed');
     } catch (e) {
-      if (this.sameSession(context)) { this.stopFocus?.(); this.stopFocus = null; this.notice.textContent = `打断失败：${e.message}`; }
+      if (this.interruptSeq === seq && this.sameSession(context)) { this.stopFocus?.(); this.stopFocus = null; this.notice.textContent = `打断失败：${e.message}`; }
     } finally {
-      if (this.sameSession(context)) {
+      if (!this.disposed && this.interruptSeq === seq && this.sameSession(context)) {
         this.stopBtn.disabled = false;
         if (this.stopAction) this.stopAction.disabled = false;
       }
