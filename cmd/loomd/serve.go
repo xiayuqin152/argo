@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -36,6 +37,8 @@ import (
 )
 
 const defaultPort = 3430
+
+var argoUpdateCapOnce sync.Once
 
 type serveOptions struct {
 	port      int
@@ -312,6 +315,11 @@ func serve(o serveOptions, token string, parent supervisorInfo) error {
 		// loopback listener as Argo's local daemon.
 		server.AddCapabilities(func() []string { return []string{"serve.local"} })
 	}
+	if runtime.GOOS == "linux" {
+		argoUpdateCapOnce.Do(func() {
+			server.AddCapabilities(func() []string { return []string{"runtime.argo-update"} })
+		})
+	}
 	// ptyd and the supervisor must run this exact version; everything the
 	// daemon starts or records for a later restart calls back through the
 	// install link, which survives pruning.
@@ -331,6 +339,8 @@ func serve(o serveOptions, token string, parent supervisorInfo) error {
 		return err
 	}
 	defer feats.close()
+	upgraded := make(chan struct{}, 1)
+	feats.argoUpdate = newArgoUpdateHandler(parent, sdir, &feats.updating, upgraded)
 	// UD-03: 设置 › 关于 lists the components that still run an older build.
 	if feats.drift, err = feats.newDrift(stackArgs{supervisor: supervisor, sdir: sdir, serveOptions: o}); err != nil {
 		return err
@@ -362,7 +372,6 @@ func serve(o serveOptions, token string, parent supervisorInfo) error {
 	go feats.drift.Run(driftCtx, 10*time.Second)
 	address := ln.Addr().String()
 	feats.apiAddress.Store(&address)
-	upgraded := make(chan struct{}, 1)
 	if !o.local {
 		// The TLS gateway and Tailcat are a remote-mode feature. Local mode
 		// must not open 0.0.0.0:6779 or start the relay at all.

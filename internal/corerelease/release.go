@@ -17,8 +17,9 @@ import (
 	"loom/internal/fetch"
 )
 
+var releasesURL = "https://github.com/xiayuqin152/argo/releases"
+
 const (
-	releasesURL      = "https://github.com/xiayuqin152/argo/releases"
 	maxManifestBytes = 64 << 10
 	maxBinaryBytes   = 256 << 20
 )

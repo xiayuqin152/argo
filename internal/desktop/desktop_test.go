@@ -1296,3 +1296,52 @@ func TestDesktopAllowMediaSSECustomExtensionRoutes(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimeArgoSlowResponseProxyTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		method, target string
+		want           bool
+	}{
+		{http.MethodGet, "/api/runtime/argo", true},
+		{http.MethodGet, "/api/runtime/argo?check=1", true},
+		{http.MethodPost, "/api/runtime/argo/update", true},
+		{http.MethodGet, "/api/health", false},
+	} {
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		if got := slowResponse(req); got != tc.want {
+			t.Errorf("slowResponse(%s %s) = %v, want %v", tc.method, tc.target, got, tc.want)
+		}
+	}
+
+	h := newHarness(t, Options{Timeout: 60 * time.Millisecond})
+	h.bindLocal()
+	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(140 * time.Millisecond):
+			writeJSON(w, http.StatusOK, map[string]any{
+				"path":    r.URL.Path,
+				"check":   r.URL.Query().Get("check"),
+				"checked": true,
+			})
+		case <-r.Context().Done():
+		}
+	})
+	h.bind(hostA, a.URL, tokenA)
+
+	// Fast route still hits the 60ms proxy header timeout.
+	h.checkFault(prefix+"/"+hostA+"/health", 504, "host_timeout", hostA)
+
+	// Slow proxied GET /api/hosts/{id}/runtime/argo?check=1 outlives the header timeout.
+	resp, body := h.request(http.MethodGet, prefix+"/"+hostA+"/runtime/argo?check=1", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/hosts/%s/runtime/argo?check=1 = %d %s, want 200", hostA, resp.StatusCode, body)
+	}
+	var got struct {
+		Path    string `json:"path"`
+		Check   string `json:"check"`
+		Checked bool   `json:"checked"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil || got.Path != "/api/runtime/argo" || got.Check != "1" || !got.Checked {
+		t.Fatalf("unexpected proxied body: %s (err=%v)", body, err)
+	}
+}

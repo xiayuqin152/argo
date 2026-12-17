@@ -117,7 +117,8 @@ type features struct {
 	tailcat    *tailtransport.Manager
 	// drift (UD-03) is the component version board; serve sets it before
 	// the routes are built.
-	drift *drift.Board
+	drift      *drift.Board
+	argoUpdate *argoUpdateHandler
 }
 
 func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Service) (feats *features, retErr error) {
@@ -546,7 +547,7 @@ func usageRuns(ws *workspace.Store) ([]usagestats.Run, error) {
 var activeExtMgr atomic.Pointer[extmgr.Manager]
 
 func (f *features) registrars() []server.Registrar {
-	return []server.Registrar{f.drift, f.ide, f.ui, f.browser, f.phone, f.review, f.mac, f.channels, f.ext, f.supervise, f.restore, f.heal, f.images, f.hostres, f.auto, f.checkpoints, f.sched, f.notify, f.usage, f.tps, f.digest, f.zone, f.health, doctorFeature{f}, diagBundleFeature{f}, gatewayFeature{f}, slots.API{}}
+	return []server.Registrar{f.drift, f.ide, f.ui, f.browser, f.phone, f.review, f.mac, f.channels, f.ext, f.supervise, f.restore, f.heal, f.images, f.hostres, f.auto, f.checkpoints, f.sched, f.notify, f.usage, f.tps, f.digest, f.zone, f.health, doctorFeature{f}, diagBundleFeature{f}, gatewayFeature{f}, argoUpdateFeature{f}, slots.API{}}
 }
 
 func extWebStyles(in []extmgr.WebStyle) []server.ExtWebStyle {

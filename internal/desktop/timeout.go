@@ -20,7 +20,7 @@ func slowResponse(r *http.Request) bool {
 	case "/api/git/status", "/api/worktrees", "/api/worktrees/precheck", "/api/browse", "/api/stat",
 		"/api/restore", "/api/doctor", "/api/diag/bundle", "/api/digest", "/api/host/resources", "/api/sessions", "/api/roles",
 		"/api/attention", "/api/artifact", "/api/artifacts", "/api/image", "/api/download",
-		"/api/download/dir/plan", "/api/download/dir":
+		"/api/download/dir/plan", "/api/download/dir", "/api/runtime/argo":
 		return true
 	}
 	for _, namespace := range []string{"/api/ext/", "/api/review/", "/api/terminals", "/api/agents", "/api/tasks/", "/api/checkpoints", "/api/workspaces/"} {

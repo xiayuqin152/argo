@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"loom/internal/procid"
 	"loom/internal/ptyd"
 	"loom/internal/sessions"
+	"loom/internal/testisolate"
 	"loom/internal/workspace"
 	"loom/internal/workspace/workspacetest"
 )
@@ -811,5 +813,155 @@ func TestHostedDeliveryExpectedIdentityOnlyValidates(t *testing.T) {
 	b, _ := os.ReadFile(f.log)
 	if string(b) != want {
 		t.Fatalf("request fields retargeted/changed content: %q", b)
+	}
+}
+
+func TestExternalPeerResolvesClearedProfileHomeOnColdServer(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{QueueEvery: time.Hour, PollEvery: time.Hour, KnownEnterDelay: 100 * time.Millisecond})
+	t.Setenv("SHELL", "/bin/bash")
+	root := sessionRoot(t, e, "cold-peer")
+	ws := e.workspace(root)
+	profileHome := filepath.Join(e.home, "profile-claude")
+	if err := os.MkdirAll(profileHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := providers.ImportProfiles([]model.Profile{{Name: "Custom Claude", Engine: "claude", Command: "claude", NativeHome: profileHome}}); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(e.home, "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/usr/bin/tmux", filepath.Join(bin, "tmux")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", testisolate.Path(bin))
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Fatal("tmux required for hosted delivery regression")
+	}
+	owned := filepath.Join(e.home, "hosted-processes")
+	if err := os.Mkdir(owned, 0700); err != nil {
+		t.Fatal(err)
+	}
+	tmuxEnv, scope, err := testisolate.TrackEnv(os.Environ(), owned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := scope.Close(); err != nil {
+			t.Errorf("private hosted resources: %v", err)
+		}
+	})
+	writeTranscript := func(sid, prompt string) string {
+		t.Helper()
+		at := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
+		path := filepath.Join(profileHome, "projects", providers.ClaudeProjectPath(root), sid+".jsonl")
+		lines := []map[string]any{
+			{"type": "user", "sessionId": sid, "cwd": root, "uuid": "u-" + sid, "timestamp": at, "message": map[string]any{"role": "user", "content": prompt}},
+			{"type": "assistant", "sessionId": sid, "cwd": root, "uuid": "a-" + sid, "timestamp": at, "message": map[string]any{"role": "assistant", "content": "Done.", "stop_reason": "end_turn"}},
+		}
+		var sb strings.Builder
+		for _, rec := range lines {
+			b, _ := json.Marshal(rec)
+			sb.Write(b)
+			sb.WriteByte('\n')
+		}
+		write(t, path, sb.String())
+		return path
+	}
+	launchID := "11111111-2222-4333-8444-" + queueID()
+	clearedID := "22222222-3333-4444-8555-" + queueID()
+	claimedID := "33333333-4444-4555-8666-" + queueID()
+	writeTranscript(launchID, "before clear")
+
+	cli := filepath.Join(bin, "claude")
+	writeExec(t, cli, `#!/usr/bin/python3
+import os, sys, time
+from pathlib import Path
+pidfile = sys.argv[1]
+ready = Path(pidfile + ".ready")
+ready.write_text(str(os.getpid()))
+os.replace(ready, pidfile)
+while True:
+    time.sleep(1)
+`)
+	socket := filepath.Join(e.home, "tmux.sock")
+	pidfile := filepath.Join(e.home, "cli.pid")
+	command := "exec env " + shellQuote([]string{"CLAUDE_CONFIG_DIR=" + profileHome, cli, pidfile, "--resume", launchID})
+	tmuxCmd := exec.Command("tmux", "-S", socket, "-f", "/dev/null", "new-session", "-d", "-s", "cold-peer", "-c", root, command)
+	tmuxCmd.Env = tmuxEnv
+	if b, err := tmuxCmd.CombinedOutput(); err != nil {
+		t.Fatalf("private tmux: %s %v", b, err)
+	}
+	waitFile(t, pidfile)
+	b, err := os.ReadFile(pidfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidA, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	clearedFile := writeTranscript(clearedID, "after clear")
+	if _, ok := providers.FileBirth(clearedFile); !ok {
+		t.Skip("filesystem lacks birth times")
+	}
+	claimedFile := writeTranscript(claimedID, "claimed by peer")
+	newer := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(claimedFile, newer, newer); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register a second non-CLI host process inside the same profile
+	// CLAUDE_CONFIG_DIR claiming claimedID. Only reading that profile home's
+	// Claude registry exposes this claim during BoundSession.
+	peerCmd := exec.Command("/usr/bin/python3", "-c", "import time; time.sleep(60)")
+	peerCmd.Dir = root
+	peerCmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+profileHome)
+	if err := peerCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = peerCmd.Process.Kill()
+		_ = peerCmd.Wait()
+	})
+	pidB := peerCmd.Process.Pid
+	reg, err := json.Marshal(map[string]any{
+		"pid":             pidB,
+		"procStart":       procid.Start(pidB),
+		"sessionId":       claimedID,
+		"cwd":             root,
+		"kind":            "interactive",
+		"entrypoint":      "ide",
+		"status":          "idle",
+		"statusUpdatedAt": time.Now().UnixMilli(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(profileHome, "sessions", strconv.Itoa(pidB)+".json"), string(reg))
+
+	if e.s.sessions.HasHome(sessions.Session{Engine: "claude", Home: profileHome}) {
+		t.Fatal("fixture server is not cold: profile home already registered")
+	}
+	pA, ok := procid.Stat(pidA)
+	if !ok {
+		t.Fatalf("missing peer process %d", pidA)
+	}
+	pA.Argv = procid.Args(pidA)
+	raw, ok := providers.BindManualSession("claude", []providers.ForegroundProcess{{PID: pidA, PPID: pA.PPID, Start: pA.Start, Name: pA.Name, Argv: pA.Argv}})
+	if !ok || raw.Binding != "new-transcript" || raw.ID != claimedID {
+		t.Fatalf("fixture must enter new-transcript guess for claimedID, got %+v ok=%v", raw, ok)
+	}
+
+	caller := e.s.externalPeer(pidA)
+	wantSource := sessions.SessionSource(sessions.Session{Engine: "claude", ID: clearedID, Home: profileHome, Transcript: clearedFile})
+	if caller == nil || caller.Engine != "claude" || caller.Session != clearedID || caller.Workspace != ws ||
+		caller.Source != wantSource || caller.Expected.Origin.PID != pidA || caller.Expected.Native != nativeSource(clearedFile) {
+		t.Fatalf("cold externalPeer did not resolve cleared profile-home session %s: got %+v", clearedID, caller)
 	}
 }

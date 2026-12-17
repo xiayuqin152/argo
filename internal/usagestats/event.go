@@ -20,8 +20,9 @@ import (
 const (
 	// cacheVersion invalidates an index written by an incompatible scanner.
 	// Codex aggregates through v11 can miss calls and lose corrections
-	// after a replay. The Claude entries in v7 and later remain valid.
-	cacheVersion = 12
+	// after a replay, and v12 stored only a 4 KiB head hash instead of a
+	// tail-anchored checkpoint. The Claude entries in v7 and later remain valid.
+	cacheVersion = 13
 	// headBytes bounds the prefix hash used to detect a replaced transcript
 	// without hashing a growing file on every scan.
 	headBytes = 4096
@@ -108,6 +109,7 @@ type fileState struct {
 	Offset   int64
 	Size     int64
 	MTime    time.Time
+	CTime    int64
 	Head     string
 	Model    string
 	CWD      string
@@ -130,6 +132,7 @@ type fileStateWire struct {
 	Offset     int64                    `json:"o,omitempty"`
 	Size       int64                    `json:"s,omitempty"`
 	MTimeNS    int64                    `json:"t,omitempty"`
+	CTimeNS    int64                    `json:"ctm,omitempty"`
 	Head       string                   `json:"h,omitempty"`
 	Model      string                   `json:"md,omitempty"`
 	CWD        string                   `json:"cw,omitempty"`
@@ -155,7 +158,7 @@ func (f *fileState) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	f.Engine, f.Label, f.Offset, f.Size = w.Engine, w.Label, w.Offset, w.Size
-	f.Identity = w.Identity
+	f.Identity, f.CTime = w.Identity, w.CTimeNS
 	if w.MTimeNS != 0 {
 		f.MTime = time.Unix(0, w.MTimeNS)
 	}
@@ -313,6 +316,7 @@ func appendFileState(dst []byte, f *fileState, rawIDs []byte) ([]byte, []byte, e
 		dst = append(dst, `,"t":`...)
 		dst = strconv.AppendInt(dst, ns, 10)
 	}
+	dst = appendCounter(dst, `,"ctm":`, f.CTime)
 	if f.Head != "" {
 		dst = append(dst, `,"h":`...)
 		dst = appendJSONString(dst, f.Head)

@@ -236,6 +236,9 @@ func (s *UsageScanner) Offset() int64 { return s.file.offset }
 // FileInfo is the stat of the open transcript used for this cursor.
 func (s *UsageScanner) FileInfo() os.FileInfo { return s.file.identity }
 
+// Checkpoint identifies the consumed bytes on a Codex append.
+func (s *UsageScanner) Checkpoint() string { return s.file.checkpoint }
+
 // Model is the latest model named by the transcript (Codex turn_context).
 func (s *UsageScanner) Model() string { return s.model }
 

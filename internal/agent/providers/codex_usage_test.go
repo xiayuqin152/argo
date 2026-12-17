@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -187,6 +188,41 @@ func TestManualUsageCodexSparseReplay(t *testing.T) {
 	appendRaw(t, path, encoded(t, codexCount(full, next), codexCount(sparse, sparse)))
 	if u, _ := manualUsage("codex", path); u.Cache != nil || u.Telemetry == nil || u.Telemetry.InputTokens != 10 {
 		t.Fatalf("stale cache after balance correction: %+v", u)
+	}
+}
+
+func TestManualUsageCodexRegrowth(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	// Truncate and grow past the old EOF with the same header and
+	// final 64 bytes. The scanner must also invalidate the manual tail.
+	header := native("session_meta", object{"id": "root", "data": strings.Repeat("x", 4600)}, 0)
+	tail := native("response_item", object{"type": "message", "data": strings.Repeat("z", 100)}, 3)
+	writeLines(t, path, header, codexTokenEvent(2, 10, 0, 1, 10, 0, 1), tail)
+	if u, ok := manualUsage("codex", path); !ok || u.Context != 11 || u.Compactions != 0 {
+		t.Fatal(u)
+	}
+	c := newCodexCollector(model.Agent{ID: "root"})
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	writeLines(t, path, header, codexTokenEvent(2, 20, 0, 1, 20, 0, 1), tail, codexCompactionRecord("after"))
+	if err := c.parse(path, "root"); !errors.Is(err, errTruncated) {
+		t.Fatalf("codexFile regrowth err=%v, want errTruncated", err)
+	}
+	if u, ok := manualUsage("codex", path); !ok || u.Context != 21 || u.Compactions != 1 || u.Telemetry == nil || u.Telemetry.InputTokens != 20 {
+		t.Fatalf("stale first poll: usage=%+v telemetry=%+v", u, u.Telemetry)
+	}
+	// Same-inode, same-size, same-mtime rewrite must still invalidate via CTime.
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLines(t, path, header, codexTokenEvent(2, 30, 0, 1, 30, 0, 1), tail, codexCompactionRecord("after"))
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if u, ok := manualUsage("codex", path); !ok || u.Context != 31 || u.Compactions != 1 || u.Telemetry == nil || u.Telemetry.InputTokens != 30 {
+		t.Fatalf("stale cache after same-size same-mtime rewrite: usage=%+v telemetry=%+v", u, u.Telemetry)
 	}
 }
 

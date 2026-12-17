@@ -85,6 +85,7 @@ shared by the daemon, web UI and Mac app.
   - [后台程序改名为 argo（2026-11-10）](#后台程序改名为-argo2026-11-10)
   - [CLI 设置里的环境变量：体检与修复（feat/doctor-cli-env、feat/polish-theme-doctor）](#cli-设置里的环境变量体检与修复featdoctor-cli-envfeatpolish-theme-doctor)
   - [未托管会话的「现在压缩」（feat/compact-now-unmanaged，featscan4 #9）](#未托管会话的现在压缩featcompact-now-unmanagedfeatscan4-9)
+  - [Linux 服务端 HTTP 自更新（`/api/runtime/argo`）](#linux-服务端-http-自更新apiruntimeargo)
 
 ## Agent JSON capability tiers
 
@@ -100,8 +101,10 @@ records also preserve `If-Match` for replay after the user decides.
 `GET /api/repositories/scan` is read-only. `POST /api/projects/import` is
 `write-global`; `POST /api/repositories/clone` is also `write-global` but is
 refused to Agent/task callers by default rather than entering approval.
-`PUT /api/workspaces/{id}/status` and resource-kill actions stay outside the
-Agent JSON transport; workspace status is read through `GET /api/workspaces`.
+`PUT /api/workspaces/{id}/status`, resource-kill actions, and Linux Argo
+self-update endpoints (`GET /api/runtime/argo`, `POST /api/runtime/argo/update`)
+stay outside the Agent JSON transport (`internal/argocli.JSONRoutes`); workspace
+status is read through `GET /api/workspaces`.
 
 Recipe list is read-only; recipe run uses `POST /api/agents` and is
 `write-own-ws`, with its cwd locked to the caller's workspace. Consult creation,
@@ -1315,6 +1318,7 @@ Linux 服务由主机用户自行管理。Mac 通过配对后的网关连接，�
 - `--link PATH` 指向原安装入口。运行时须与服务看护进程的回滚链接一致，停服后可用它选择自定义安装。相对路径按调用命令的工作目录解析。请勿选择 `argo-cli` 别名或版本库内的二进制。
 - JSON 结果含 `status`、`current`、`target`、`sha256`、`link`、`available` 和 `restarted`。安装后的路径见可选字段 `path`。更新前须通过实例、版本、状态格式和终端接管检查。看护进程继续监测启动失败并按需回退。
 - 旧版缺少更新命令时，先用新二进制预检，记录原服务启动参数和链接路径，再由原管理器停启服务并在停机时执行 `install --link PATH`。自定义路径沿用原值，避免启动第二套服务。
+- 受看护运行的 Linux 服务同时提供 HTTP 自更新入口 `GET /api/runtime/argo`（含 `?check=1`）与 `POST /api/runtime/argo/update`，并经 `/api/health` 动态声明 `runtime.argo-update` 能力（见 [Linux 服务端 HTTP 自更新](#linux-服务端-http-自更新apiruntimeargo)）。
 
 ---
 
@@ -1522,7 +1526,7 @@ agent-browser、chrome-devtools-mcp、browser-use、ego-lite 等）和群聊《�
 
 - **snapshot/ref**：把 Playwright（Apache-2.0）构建产物里的整份 injectedScript bundle（含 ariaSnapshot 的 ai 模式和 aria-ref 选择器）
   注入 WKWebView（独立 `WKContentWorld`，不污染页面），用它生成 `[ref=eN]` 快照并按 ref 定位元素；固定 Playwright 版本，
-  文件头注明来源与许可，`vendor/playwright-injected/VERSION` 记录版本。它是 Playwright 内部接口，升级时要回归测试。
+  文件头注明来源与许可，`mac/Resources/browser/PLAYWRIGHT_VERSION` 记录版本。它是 Playwright 内部接口，升级时要回归测试。
 - **命令语义对齐 agent-browser**（Apache-2.0）：`snapshot -i`、`click/fill @eN`（同时接受 `eN`/`ref=eN`）、标签 id `t1/t2…` 不复用、
   `screenshot --annotate`（在截图上标出 ref 编号）、`batch`（一次提交多条命令），让 Agent 已有的 agent-browser 习惯可直接迁移。
 - 群聊经验的影响：谷歌登录可能要求安全码/人工验证 → 依赖「接管」流程；字节 SSO 手动登录一次后复用数据存储；
@@ -5316,7 +5320,7 @@ Argo → 页面：
 `GET /api/health` 的 `capabilities` 为当前主机的字符串数组。
 
 - 固定能力为 `files.source`、`review.patch`、`terminal.display`、`agents.await-viewer`、`agents.opening-images`、`agents.attention`、`agents.replies`、`app.update`、`files.transfer`。
-- `argo serve --local` 增加 `serve.local`。挂载桌面宿主路由的服务另有 `desktop.router`。运行中的扩展还可提供动态能力。
+- `argo serve --local` 增加 `serve.local`。挂载桌面宿主路由的服务另有 `desktop.router`。Linux 服务通过动态能力源声明 `runtime.argo-update`（非 Linux 实例不声明；未受看护实例在 `GET /api/runtime/argo` 中返回 `supervised: false, canUpdate: false` 说明原因，见 [Linux 服务端 HTTP 自更新](#linux-服务端-http-自更新apiruntimeargo)）。运行中的扩展还可提供动态能力。
 
 Mac 壳向页面声明的 `window.loom.shell.caps`（D49：`browser.find`、`browser.zoom`、`browser.history`、`app.update`、`layout.patch`、`agent.notify`、`clipboard.write`、`clipboard.image`、`page.state`、`screen.capture`、`file.download`、`away`、`file.download.dir`、`diag.bundle`）和网关 control hello 的 `capabilities`（如 `http-warm`）不受影响：壳和页面不是同一个二进制，旧壳会继续存在。
 
@@ -5580,8 +5584,8 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 
 # 组件版本漂移（UD-03，2026-11-06）
 
-- 升级只替换 serve；看护进程、ptyd 和 Agent 包装进程留在启动时的二进制上。`GET /api/components` → `{components:[{name,label,pids,build,current,deleted,restart,why,pending,waiting,error}]}`，旧版本在前；`/api/health` 的 `components` 是最近一次检查（每 10 s）时的这份列表，health 复用组件列表并单独探测 ptyd（BG60-04）。`build` 是安装目录名（`<版本>-<sha8>`），否则是可执行文件路径（从不执行组件的二进制：pid 可能已被别的程序复用，BG60-02）；比较按可执行文件（Linux 按 inode）。看护进程的 pid 每次使用前按记录的启动时间与可执行文件重新核对，对不上就不列出、不重启。
-- `restart:"idle"` 的组件可以 `POST /api/components/{name}/restart`（202，等空闲后执行）、`DELETE` 同路径撤销（204）；已是当前版本 409，不能重启的 404。空闲条件：看护进程（与 serve 一起经 `argo _restart-stack` 重启）——没有在工作的 Agent、在跑的后台任务、定时任务和升级；ptyd——没有终端，替换期间新建终端会等待。每 10 s 检查一次，执行前再查一遍；任何一份列表（Agent 状态、后台任务）读不到都算忙，并写明读不到哪份（BG60-01）。失败保留并重试，3 次后放弃，再点一次从头开始。看护进程那一项由 `argo _restart-stack` 停掉整套再启动，启动失败时没有进程能重试：失败（含停栈失败、旧 serve 仍在运行的情况）记在 `<state>/restart-stack-failed.json`：仍在运行的 serve 每次 health 都在 `warnings` 里显示它；下一次启动的 serve 读入后删除文件，在自己的运行期内显示；之后成功的重启会清掉记录（BG60-05）。serve 只是 20 s 内没应答、而它起的看护进程在运行且身份核对通过时，按「还在重启」处理，不记失败；记录读不出或损坏时直接说明读不出哪个文件、为什么（BG91-01）。Agent 包装进程不能单独重启，结束并续接这个 Agent 后用新版本。
+- 升级只替换 serve；看护进程、ptyd 和 Agent 包装进程留在启动时的二进制上。`GET /api/components` → `{components:[{name,label,pids,build,current,deleted,restart,why,pending,waiting,error,gaveUp?}]}`，旧版本在前；`/api/health` 的 `components` 是最近一次检查（每 10 s）时的这份列表，health 复用组件列表并单独探测 ptyd（BG60-04）。`build` 是安装目录名（`<版本>-<sha8>`），否则是可执行文件路径（从不执行组件的二进制：pid 可能已被别的程序复用，BG60-02）；比较按可执行文件（Linux 按 inode）。看护进程的 pid 每次使用前按记录的启动时间与可执行文件重新核对，对不上就不列出、不重启。
+- `restart:"idle"` 的组件可以 `POST /api/components/{name}/restart`（202，等空闲后执行）、`DELETE` 同路径撤销（204）；已是当前版本 409，不能重启的 404。空闲条件：看护进程（与 serve 一起经 `argo _restart-stack` 重启）——没有在工作的 Agent、在跑的后台任务、定时任务和升级；ptyd——没有终端，替换期间新建终端会等待。每 10 s 检查一次，执行前再查一遍；任何一份列表（Agent 状态、后台任务）读不到都算忙，并写明读不到哪份（BG60-01）。失败保留并重试，达到 3 次（`MaxAttempts`）后停止自动重试并置 `gaveUp:true`（`drift.Component` 可选布尔字段，未放弃时省略），再次 `POST /api/components/{name}/restart` 重置计数从头开始，`DELETE` 可撤销并清除状态。看护进程那一项由 `argo _restart-stack` 停掉整套再启动，启动失败时没有进程能重试：失败（含停栈失败、旧 serve 仍在运行的情况）记在 `<state>/restart-stack-failed.json`：仍在运行的 serve 每次 health 都在 `warnings` 里显示它；下一次启动的 serve 读入后删除文件，在自己的运行期内显示；之后成功的重启会清掉记录（BG60-05）。serve 只是 20 s 内没应答、而它起的看护进程在运行且身份核对通过时，按「还在重启」处理，不记失败；记录读不出或损坏时直接说明读不出哪个文件、为什么（BG91-01）。Agent 包装进程不能单独重启，结束并续接这个 Agent 后用新版本。
 - 设置 › 关于 列出这些组件，旧版本的标「仍在旧版本」，可以重启的给「空闲时重启」。
 ## 终端里的文件路径：菜单、速览、轻量预览（FT3-02、FT31-02、FT3-04、FT17-03，2026-11-06）
 
@@ -6788,3 +6792,26 @@ text 使用 Go/RE2（非回溯）正则，不能为空且最多 1024 字节，�
 **多主机**：请求发给终端所在主机（`apiFor(pane.hostID)`，不是当前聚焦的主机），Argo 只读写本机的终端与原生记录；跨主机不转发。**不涉及 statefile**：没有新增或修改任何持久化字段，也不使用 terminal-wakes 的存储；待确认状态只存在现有提交锁的内存中，终端关闭即释放，Argo 重启后不据此重放写入。
 
 **未覆盖**：跨主机自动化测试没有手敲 CLI 夹具；多主机目标绑定由同一 `apiFor(pane.hostID)` 与终端原生身份检查保证。
+
+## Linux 服务端 HTTP 自更新（`/api/runtime/argo`）
+
+受看护运行的 Linux `argo serve` 通过 HTTP 暴露自检查与自更新入口，供「设置 › 关于」在页面内检查并升级远程或本机 Linux 服务端，复用与 `argo update` 相同的实例核验、发布清单校验、预检与看护进程自动回滚链路（参见 [远程服务的安装与更新](#远程服务的安装与更新) 与 [组件版本漂移](#组件版本漂移ud-032026-11-06)）。
+
+### 动态能力 `runtime.argo-update`
+
+- 当守护进程运行在 **Linux** 时，`GET /api/health` 的 `capabilities`（及首屏 `loom-boot`）通过动态能力源包含 `"runtime.argo-update"`；非 Linux（如 macOS 本地 `serve --local`）不声明该能力。
+- 前端据此展示服务端更新卡片或远程版本信息；若 Linux 实例前台未受看护运行，`GET /api/runtime/argo` 返回 `supervised: false` 与 `canUpdate: false` 并说明原因，`POST /api/runtime/argo/update` 返回 `409 Conflict`。
+
+### 鉴权与 `argocli.JSONRoutes` 排除
+
+- 两条接口均位于标准 HTTP 鉴权守卫之后：必须携带有效 Bearer 口令或端口绑定会话 Cookie；`POST /api/runtime/argo/update` 为状态变更接口，还必须满足同源 `Origin` 且拒绝 URL `?t=` 口令。
+- `GET /api/runtime/argo` 与 `POST /api/runtime/argo/update` **均不纳入** `internal/argocli.JSONRoutes`（且显式拒绝 CLI Agent 上下文）：Agent 不能通过 `argo-cli api` / `cli.request` 读取或触发 Argo 守护进程自更新。
+
+### 接口
+
+| 方法/路径 | 行为与约束 |
+| --- | --- |
+| `GET /api/runtime/argo` | 只读返回当前 Linux 服务端运行态与更新资格（当前 `version`/`build`/`commit`、看护托管状态、安装回滚链接以及已记录的回滚列表），不访问外网、不下载二进制、不重启 `serve`。 |
+| `GET /api/runtime/argo?check=1` | 在上述状态基础上，经配置代理（`network`）拉取最新 Linux 发布清单 `argo-linux.json`，校验目标 `version`/`build`/`commit` 与当前架构的 SHA-256 摘要，并与当前运行版本/安装链接比对后返回更新可用性（`current` 或 `available` 及目标版本/摘要信息），不安装、不重启。 |
+| `POST /api/runtime/argo/update` | 触发受看护 Linux 实例的原地自更新：执行与 `argo update` 相同的实例与看护进程身份绑定、下载与 SHA-256 校验、禁止降级与拒绝已回滚摘要（须先 `argo rollbacks clear`）、状态文件版本及 `ptyd` 终端可接回预检；校验通过后经看护进程切换新版本并保留现有 `ptyd` 活终端、shell 与自定义私有 `--link`。非 Linux 或未受看护运行、或并发更新时拒绝执行；若新版本启动后未通过健康检查，看护进程自动回滚至原二进制并记录失败原因。 |
+

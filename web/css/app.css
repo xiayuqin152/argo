@@ -2774,14 +2774,17 @@ mark.set-hit { background: var(--data-match); color: inherit; border-radius: 2px
 .sb-item.hosts-item.ok .conn-dot { background: var(--status-ok); }
 .sb-item.hosts-item.busy .conn-dot { background: transparent; border: 1.5px dashed var(--status-unknown); box-sizing: border-box; }
 .sb-item.hosts-item.warn .conn-dot, .sb-item.hosts-item.down .conn-dot { background: var(--status-bad); }
-.host-card { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.host-card { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .host-card + .host-card { margin-top: 8px; }
-.host-card .host-info { flex: 1 1 auto; min-width: 0; }
+.host-card .host-info { flex: 1 1 220px; min-width: 0; }
 .host-card .host-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .host-card .host-sub { font-size: var(--fs-md); color: var(--muted-foreground); overflow-wrap: anywhere; }
 .host-card .host-sub.down { color: var(--status-warn); }
-.host-card .host-note { font-size: var(--fs-md); color: var(--muted-foreground); margin-top: 2px; overflow-wrap: anywhere; }
-.host-card .host-btns { display: flex; gap: 6px; flex: none; }
+.host-card .host-note { font-size: var(--fs-md); color: var(--muted-foreground); margin-top: 3px; line-height: 1.45; overflow-wrap: anywhere; }
+.host-card .host-note[data-tone="ok"] { color: var(--status-ok); }
+.host-card .host-note[data-tone="warn"] { color: var(--status-warn); }
+.host-card .host-note[data-tone="bad"] { color: var(--status-bad); }
+.host-card .host-btns { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; flex: 0 1 auto; margin-left: auto; }
 /* New task: per-repo base progress (WF-03) and optional Agent fields (WF-01) */
 .nt-fetch { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 2px; font-size: var(--fs-md); }
 .nt-fetch li { display: flex; align-items: flex-start; gap: 8px; min-width: 0; line-height: 20px; }

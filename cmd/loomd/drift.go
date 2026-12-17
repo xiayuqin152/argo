@@ -90,8 +90,14 @@ func (f *features) ptydIdle() (bool, string) {
 	if err != nil {
 		return false, "读不到终端列表：" + err.Error()
 	}
-	if len(list) > 0 {
-		return false, fmt.Sprintf("还有 %d 个终端", len(list))
+	ownedCount := 0
+	for _, t := range list {
+		if !t.External {
+			ownedCount++
+		}
+	}
+	if ownedCount > 0 {
+		return false, fmt.Sprintf("还有 %d 个终端", ownedCount)
 	}
 	return true, ""
 }

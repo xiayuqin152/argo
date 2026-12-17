@@ -29,3 +29,14 @@ test('a stale binary that was pruned says so', () => {
   assert.equal(row.state, '仍在旧版本（二进制已被删除）');
   assert.equal(row.build, '未知');
 });
+
+test('gaveUp component exposes one-click retry without duplicating error prefix', () => {
+  const rows = aboutRows([
+    { name: 'ptyd', label: '终端守护进程', pids: [8], build: '0.1.0', current: false, restart: 'idle', pending: false, gaveUp: true, error: '重启失败 3 次，已放弃：10 秒内没有退出' },
+    { name: 'supervise', label: '看护进程', pids: [7], build: '0.1.0', current: false, restart: 'idle', pending: false, gaveUp: true, error: '端口占用' },
+  ]);
+  assert.deepEqual(rows.map((r) => [r.title, r.state, r.action, r.gaveUp]), [
+    ['终端守护进程', '重启失败 3 次，已放弃：10 秒内没有退出', 'restart', true],
+    ['看护进程', '重启失败：端口占用', 'restart', true],
+  ]);
+});

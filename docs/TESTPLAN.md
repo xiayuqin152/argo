@@ -19,7 +19,7 @@
 
 - 每次运行建 `T=$(mktemp -d /tmp/loom-it-XXXXXX)`，导出
   `HOME=$T/home XDG_CONFIG_HOME=$T/home/.config XDG_STATE_HOME=$T/home/.local/state XDG_CACHE_HOME=$T/home/.cache XDG_DATA_HOME=$T/home/.local/share`。
-- 端口一律随机（`web/dev/cdp.mjs` 的 `freePort()`，或 `argo serve --port 0` 若支持；推断：当前 serve 需显式端口）。不用 3430，不用 3427。
+- 端口一律由测试提前取空闲回环端口（如 `web/dev/cdp.mjs` 的 `freePort()`）并通过 `--port N` 显式传入；`argo serve` 仅接受 `1..65535`（拒绝 `--port 0`，默认 `3430`）。不用 3430，不用 3427。
 - headless chromium 启动前 `env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY`，参数 `--no-proxy-server --no-sandbox --disable-gpu --remote-debugging-port=<随机>` 且 `--user-data-dir=$T/chrome`。
 - 本地测试用例在私有目录启动服务和终端。使用测试替身模拟 Agent，勿沿用实际登录配置或主机连接。
 - 结束时交给套件回收本次运行的子进程和临时目录。保留失败日志和截图。
@@ -67,11 +67,11 @@
 | D-AUTH-05 | 同上 | Host 头分别为 `127.0.0.1:P`、`localhost:P`、`[::1]:P`、`evil.com`、`127.0.0.1.evil.com`、`localhost.evil.com`、空 | 前三个通过，其余 403/421 | go `TestLocalHost` | 否 |
 | D-AUTH-06 | 同上 | POST/PUT/DELETE 只带 `?t=` | 拒绝（401/403） | go `TestStateChangingRequestsNeedHeaderOrCookieAndSameOrigin` | 否 |
 | D-AUTH-07 | 同上 | POST 带正确 cookie，Origin 分别为缺省、`http://127.0.0.1:P`、`http://127.0.0.1:Q`、`http://localhost:P`（Host=127.0.0.1:P）、`null`、`https://127.0.0.1:P` | 缺省和完全相同的通过，其余 403 | go 同上 | 否 |
-| D-AUTH-08 | 同上 | 每个 WebSocket 端点（terminals io、agents/events、watch、bridge、browser/host）分别：无凭据、`?t=` 正确、cookie 正确、Origin 不同 | 无凭据 401；Origin 不同 403；Origin 缺省的 cookie 升级被拒（WS 必须 Origin 相等，v1.5） | go `TestWebSocketAuth`、`TestEveryWebSocketUpgradeNeedsThisOrigin` | 否 |
+| D-AUTH-08 | 同上 | 每个 WebSocket 端点（terminals io、agents/events、events、browser/host）分别：无凭据、`?t=` 正确、cookie 正确、Origin 不同 | 无凭据 401；Origin 不同 403；Origin 缺省的 cookie 升级被拒（WS 必须 Origin 相等，v1.5） | go `TestWebSocketAuth`、`TestEveryWebSocketUpgradeNeedsThisOrigin` | 否 |
 | D-AUTH-09 | 两个 serve：P1、P2，token 不同 | 同一浏览器 profile 先后打开 `/?t=` 两台 | 两个 cookie `loom_P1`、`loom_P2` 共存；P1 页面只认 `loom_P1`；拿 `loom_P2` 访问 P1 401 | go `TestCookieNameFollowsTheHostPort` + cdp | 否 |
 | D-AUTH-10 | Host 无端口 | `Host: localhost` 访问 | cookie 名为 `loom` | go 同上 | 否 |
 | D-AUTH-11 | 服务已启动 | 检查主页面 CSP 和静态资源响应头 | `frame-src 'self' blob:`、`frame-ancestors 'none'` | go `TestStaticFilesAndHeaders` | 否 |
-| D-AUTH-12 | serve 在跑 | `argo token` | 打印同一 token，退出 0；token 文件不存在时报错不创建（推断，需对照实现） | sh | 否 |
+| D-AUTH-12 | serve 在跑 / 空 `$T` | `argo token` | 已存在时打印同一 64 位 hex token 并退出 0（权限不为 0600 或非本 uid 时拒绝）；token 文件不存在时经 `auth.LoadToken` 创建 0700 目录与 0600 token 文件并打印 | go `TestLoadTokenCreatesAPrivateFile` + sh | 否 |
 | D-AUTH-13 | serve 在跑 | `GET /api/health` 带凭据 | `{version, uptime, rg, capabilities, installations, user, host}`，布尔反映实际可用性，installations 表示各依赖安装阶段 | go `TestHealth` | 否 |
 
 ### 2.2 路径校验（api.md「Paths in the API」、v1.1 `/api/stat`、v1.2 作用域）
@@ -79,9 +79,9 @@
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
 | D-PATH-01 | 工作区 roots=[A] | `/api/stat` path 为 `A/../B`、`A/x/../../etc/passwd`、相对路径、空、含 NUL、URL 编码的 `%2e%2e` | 403（或 400 对非法字符），不泄露存在性 | go `TestPathsOutsideTheWorkspaceAreRefused` | 否 |
-| D-PATH-02 | A 内有 symlink 指到 A 外文件和目录 | stat、索引 definition、bridge open | 403；resolve 发生在根目录判断之前 | go `TestResolveFollowsSymlinksBeforeTheRootCheck`、`TestPathsOutsideTheWorkspaceAreRefused` | 否 |
+| D-PATH-02 | A 内有 symlink 指到 A 外文件和目录 | stat、索引 definition、文本读写（`/api/files/text`） | 403；resolve 发生在根目录判断之前 | go `TestResolveFollowsSymlinksBeforeTheRootCheck`、`TestPathsOutsideTheWorkspaceAreRefused` | 否 |
 | D-PATH-03 | roots=[A]，存在同前缀目录 `A-evil` | 访问 `A-evil/x` | 403（前缀匹配必须按路径段） | go `TestPathsOutsideTheWorkspaceAreRefused`、`TestResolveLongSymlinkSpellingKeepsRootBoundary` | 否 |
-| D-PATH-04 | A 本身是 symlink | 建工作区、访问 A 下文件 | 通过；根目录按 realpath 存储 | go `TestDiscoverResolvesSymlinkedContainer` | 否 |
+| D-PATH-04 | A 本身是 symlink | 建工作区、访问 A 下文件 | 通过；保留原路径绑定并按 realpath 校验与去重 | go `TestResolveFollowsSymlinksBeforeTheRootCheck`、`TestManualRootsPreservesPathBindings` | 否 |
 | D-PATH-05 | 文件不存在 | stat | 404；越界不存在的仍是 403 | go `TestStat` | 否 |
 | D-PATH-06 | 工作区 W1、W2 | 用 W1 的 id 访问 W2 的根目录 | 403 | go `TestResolveContextPreservesWorkspaceAuthorization` | 否 |
 | D-PATH-07 | 作用域参数 | `/api/git/status`、`watch` 订阅、`/api/index/status` 的 `roots=` 带一个非本工作区根目录、或一个根目录的子目录 | 403 | go `TestParseRoots`、`TestGitStatusWithRootsScope` | 否 |
@@ -101,19 +101,19 @@
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
-| D-WT-01 | roots=[`r1/main`(git), `r2`(git), `plain`(非 git)] | POST {worktree:{branch:"feat/x"}} | r1 → `r1/worktrees/feat-x`；r2 → `r2-worktrees/feat-x`；plain 原样；根对象 `worktree:true, repo:<主仓库>` | go `TestWorktreeWorkspace`、`TestRootKindsAndWorktreeDest` | 否 |
+| D-WT-01 | roots=[`r1/main`(git), `r2`(git), `plain`(非 git)] | POST {worktree:{branch:"feat/x"}} | r1 → `r1/worktrees/feat-x`；r2 → `r2-worktrees/feat-x`；plain 原样；根对象 `worktree:true, repo:<主仓库>` | go `TestExplicitProjectTasksAndWorktreeRollback`、`TestRootKindsAndWorktreeDest` | 否 |
 | D-WT-02 | 分支已存在 | 同上 | 直接检出，不新建分支 | go `TestAddRepoWorktreesRecordsTheTaskBase` | 否 |
 | D-WT-03 | base 指定 `v1`、`HEAD~1` | 同上 | 新分支基于 base | go `TestFetchRemoteBaseFetchesOnlyTheDefaultBranch`、`TestAddRepoWorktreesRecordsTheTaskBase` | 否 |
 | D-WT-04 | 目标目录已存在 | 同上 | 409，且不改任何仓库 | go `TestAddRepoWorktreesSparseRejectsBeforeCreating` | 否 |
 | D-WT-05 | r2 上制造失败（分支被另一个 worktree 占用） | 同上 | r1 已建的 worktree 被 `git worktree remove`，新分支被删；`git worktree list`、`git branch` 与之前一致；返回错误 | go `TestAddRepoWorktreesRollbackKeepsWhatItDidNotMake`、`TestAddRepoWorktreesSparseRollback`（变异：去掉回滚应失败） | 否 |
-| D-WT-06 | branch 为 `-x`、`a..b`、`a b`、`a~1`、`@{`、`--upload-pack=x`、空；base 为 `-x` | POST | 400，不执行 git | go `TestValidRefAndBranch` | 否 |
+| D-WT-06 | branch 为 `-x`、`a..b`、`a b`、`a~1`、`@{`、`--upload-pack=x`、空；base 为 `-x` | POST | 400，不执行 git | go `TestValidBranch`、`TestContainerTaskCreateAppendChangesDeleteAndRetire`、`TestExplicitProjectTasksAndWorktreeRollback` | 否 |
 | D-WT-07 | 有 worktree 的工作区 | DELETE 工作区 | worktree 目录与分支都保留 | go `TestWorkspacesCRUDWithGitInfo`、`TestWorkspaceRemovalPlanIsReadOnly` | 否 |
 
 ### 2.5 git（v1.1、v1.9）
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
-| D-GIT-01 | 仓库含 M、A（staged）、D、R、U（冲突）、?、含空格/中文/换行的文件名 | `/api/git/status` | 每种状态和 staged 正确；文件名正确（-z 解析） | go `TestParseStatus`、`TestGitStatusAndDeletedFileShow` | 否 |
+| D-GIT-01 | 仓库含 M、A（staged）、D、R、U（冲突）、?、含空格/中文/换行的文件名 | `/api/git/status` | 每种状态和 staged 正确；文件名正确（-z 解析） | go `TestParseStatus`、`TestGitStatusWithRootsScope`、`TestGitStatusTruncatesAndKeepsUnquotedPaths` | 否 |
 | D-GIT-02 | 有 upstream，ahead 2 behind 1 | 同上 | ahead/behind 正确；无 upstream 时为 0 | go `TestGitStatusStampCoversUpstreamRef`、`TestGitStatusReportsUnpushedCommits` | 否 |
 | D-GIT-03 | 任意 git 调用 | strace 或包装 git（PATH 前置脚本记录 argv/env） | 只读命令带 `GIT_OPTIONAL_LOCKS=0`；不产生 `index.lock`；status 不改 index mtime | go `internal/gitx`、`TestFileListsWriteNoObjects` | 否 |
 | D-GIT-04 | v1.9 `argo review` 与扩展的 numstat | 构造正式/测试文件混合改动（`a_test.go`、`x.spec.ts`、`test_y.py`、`testdata/z`、`src/latest.go`） | 正式/测试分开统计；`latest.go` 不算测试；merge-base 与 direct 两种模式结果不同且正确 | go `TestIsTest`、`TestFilesSplitAndModes`、`TestParseNumstatNames` | 否 |
@@ -131,7 +131,7 @@
 | D-IDX-05 | 索引 ready，重启 Argo | 查询 | 从 `$XDG_CACHE_HOME/loom/index/<sha16>/` 恢复，不全量重建；仓库目录无新文件 | go `TestPersistence`、`TestReleaseKeepsCache` + X-06 | 否 |
 | D-IDX-06 | 索引中途 | 取消 / 重启 | 能恢复，状态从 indexing 继续 | go `TestCancelAndResume` | 否 |
 | D-IDX-07 | 更新中并发查询 | 100 并发 symbols 查询（`Manager.Symbols`） | 无竞态（`go test -race`）、无 500 | go `TestConcurrentQueriesDuringUpdates -race` | 否 |
-| D-IDX-08 | status | `/api/index/status` 在 idle→indexing→ready 期间轮询 | 字段齐全；done/total 单调；error 时带中文 error | go `TestIndexEndpoints` | 否 |
+| D-IDX-08 | status | `/api/index/status` 在 idle→indexing→ready 期间轮询 | 字段齐全；done/total 单调；error 时带中文 error | go `TestIndexStatusEndpoint`、`TestIndexControlBuilding`、`TestIndexReadiness` | 否 |
 | D-IDX-09 | symbols | 精确、前缀、驼峰缩写、大小写 | 排序合理（精确 > 前缀 > 边界 > 子串）；limit 生效 | go `TestSymbolsRanking`、`TestFuzzyScoreClasses` | 否 |
 | D-IDX-10 | definition | 同名符号在同文件/同目录/同根/他根 | 排序同 api；Go `pkg.Name` 按 import 路径到包目录；列号按 UTF-16 | go `TestDefinitionOrdering`、`TestDefinitionGoPackages`、`TestUTF16Columns` | 否 |
 | D-IDX-11 | outline | 传入未保存内容 | 按传入 content 解析，不读盘，不依赖索引 | go `TestOutlineUsesContent` | 否 |
@@ -183,7 +183,7 @@
 | D-AG-05 | 团队变化 | 订阅 `/api/agents/events?ws=` | 只在 revision 变化时推 `{run, revision}`；无变化不推 | go `TestRevisionChangesOnlyWithNativeInput` | 否 |
 | D-AG-06 | 摘要 | `GET /api/agents?ws=` | 字段齐全；`ask` 非空的 Agent status 为等待；终端对象 agent 为 `{run, profile, engine, status, ask}` | go `TestAgentsLaunchAndTeamViews` | 否 |
 | D-AG-07 | member 详情 | `GET /api/agents/{run}/members/{id}` | 分派文本、步骤与消息交错、改动；不存在的 run/id 404；run 含 `../` 403/400 | go `TestPrivateRunAndPathIsolation` | 否 |
-| D-AG-08 | 原生记录含 ESC 序列/超长行 | 视图 | 文本被清洗，不能控制终端；按 rune 截断 | go `TestCleanNativeHistoryCannotControlTerminal`、`TestClipCountsRunes`、`TestTruncateKeepsUTF8` | 否 |
+| D-AG-08 | 原生记录含 ESC 序列/超长行 | 视图 | 文本被清洗，不能控制终端；按 rune 截断 | go `TestCleanNativeHistoryCannotControlTerminal`、`TestClipCountsRunes`、`TestClipPrefixMatchesRuneSlice` | 否 |
 | D-AG-09 | `argo hook` | 用 Claude 的 hook JSON 从 stdin 调用 | 事件写到 run 目录，读一次；坏 JSON 不阻塞 Agent（退出 0，记录错误） | go `TestHookEventsAreReadOnce` | 否 |
 | D-AG-10 | Lead 退出 | 杀 lead | 原生子成员标为结束；外派 runner 与后台 task 继续运行 | go `TestLeadExitStopsItsNativeMembersButNotGeminiTasks`、`TestLeadExitLeavesBackgroundTasksRunning` | 否 |
 | D-AG-11 | serve 重启 | Agent 在跑时重启 serve | 终端与团队视图恢复，run 不变 | go `TestTerminalsSurviveServeRestart`、`TestAgentRestartClosingOldShellKeepsCurrentResources` | 否 |
@@ -192,7 +192,7 @@
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
-| D-TASK-01 | `LOOM_TASK_TEST_RUNNER` 假运行器 | `argo task start --name x "..."`，`wait`、`status`、`result`、`list` | 生命周期与 agentdesk 一致；wait 阻塞到终态；超时退出码 124 且任务继续 | go `TestStartTask`、`TestWaitTask`、`TestWaitTaskProcess`、`TestRunTask` | 否 |
+| D-TASK-01 | `LOOM_TASK_TEST_RUNNER` 假运行器 | `argo task start --name x "..."`，`wait`、`status`、`result`、`list` | 生命周期与 agentdesk 一致；wait 阻塞到终态；超时退出码 124 且任务继续 | go `TestStartTaskSpecLifecycle`、`TestWaitTasksSingleTask`、`TestWaitTaskProcess`、`TestRunTask` | 否 |
 | D-TASK-02 | 运行中 | `stop` | 进程组结束，状态 cancelled | go `TestStopTask` | 否 |
 | D-TASK-03 | 有 `LOOM_RUN_ID` | start | 任务加入发起它的 run，团队视图出现 | go `TestBackgroundTasksJoinTheRunThatStartedThem` | 否 |
 | D-TASK-04 | task id 为 `../x`、绝对路径 | 任意子命令 | 拒绝，不出 tasks 目录 | go `TestTaskIDsCannotEscapeTheTasksDirectory` | 否 |
@@ -209,6 +209,8 @@
 | D-VER-04 | 开发机需要 ripgrep | 通过 HTTPS 代理执行 `argo rg install` | 核对内置摘要后安装，校验失败不保留半成品 | go | 否 |
 | D-VER-05 | 同上，`config.json` 的 `network` | 不设环境变量只设 config | 走 config 代理 | go `TestDownloadUsesNetworkProxy`、`TestDependencyErrorPointsAtTheCurrentProxySetting` | 否 |
 | D-VER-07 | 临时目录内安装的服务 | 分别使用 `argo update --check` 和 `argo update --binary PATH` | 检查不重启。离线切换只替换目标实例，拒绝跨实例操作 | go `TestE2EUpdateWrongInstance`、`TestE2EUpdateKeepsTerminalAndPrivateLink` | 否 |
+| D-VER-08 | 受看护的 Linux 服务（与非受看护/非 Linux 对照） | 调用 `GET /api/runtime/argo` 与 `GET /api/runtime/argo?check=1`，检查 `/api/health` 能力与 `argo-cli` 路由表 | 仅受看护 Linux 实例在 `/api/health` 动态声明 `runtime.argo-update`；`GET /api/runtime/argo` 返回当前版本与实例状态不触发重启，`?check=1` 拉取发布清单返回更新可用性；路由不在 `argocli.JSONRoutes` 中，Agent 不能经 `argo-cli` 调用 | go `TestE2EHTTPUpdateKeepsTerminalAndPrivateLink` | 否 |
+| D-VER-09 | 受看护的 Linux 服务，含活终端与自定义私有 `--link` | 通过 `POST /api/runtime/argo/update` 执行 HTTP 自更新（校验鉴权/同源、拒绝降级/不兼容 ptyd/已回滚摘要，以及新版本启动失败自动回滚） | 成功切换目标版本后原 ptyd 终端、shell 与私有安装链接保持不变；不兼容或启动失败自动回滚并保留原版本；路由不暴露给 `argocli.JSONRoutes` | go `TestE2EHTTPUpdateKeepsTerminalAndPrivateLink` | 否 |
 
 ## 3. 代码区、索引与审阅
 
@@ -259,7 +261,7 @@
 | W-TERM-10 | 终端输出路径 | 点击带行列号的文件链接 | 在当前上下文代码区定位 | `e2e-file-links.mjs` | 否 |
 | W-TERM-11 | 子进程退出 | 观察 | 标签显示退出码，画面保留 | cdp-real | 否 |
 | W-TERM-12 | 中文/emoji/宽字符、256 色、真彩、鼠标模式应用（`htop`、`vim`） | 交互 | 渲染正确；WebGL 渲染器启用（`term.webgl === true`）；WebGL 上下文丢失（`WEBGL_lose_context`）后退回 DOM 仍可用 | cdp-real | 部分（WKWebView 的 WebGL2 在 Mac 测） |
-| W-TERM-13 | 终端链接 | 输出 `a/b.go:12:3`、`./x.ts:5`、不存在路径、裸 http(s) URL、中文标签/换行 OSC 8、`javascript:`/`data:` | 存在的路径加下划线（`/api/stat` 确认）；Cmd/Ctrl+点击发 bridge open 到行列；不存在的无下划线；URL 普通主键点击只弹紧凑菜单（复制/Argo/系统），Cmd/Ctrl 与 Shift+Cmd/Ctrl 按对调设置直达，菜单系统项始终 `openExternal` 原始 URL；普通 Web 仅新标签；Shift-only/Alt/TUI/拖选不触发 | `terminal-links.test.mjs`、`e2e-terminal-links.mjs`、`terminal path tokens` + cdp | 部分（WK 系统浏览器仅模拟桥录制，未真实拉起） |
+| W-TERM-13 | 终端链接 | 输出 `a/b.go:12:3`、`./x.ts:5`、不存在路径、裸 http(s) URL、中文标签/换行 OSC 8、`javascript:`/`data:` | 存在的路径加下划线（`/api/stat` 确认）；Cmd/Ctrl+点击在代码区定位到行列；不存在的无下划线；URL 普通主键点击只弹紧凑菜单（复制/Argo/系统），Cmd/Ctrl 与 Shift+Cmd/Ctrl 按对调设置直达，菜单系统项始终 `openExternal` 原始 URL；普通 Web 仅新标签；Shift-only/Alt/TUI/拖选不触发 | `terminal-links.test.mjs`、`e2e-terminal-links.mjs`、`terminal path tokens` + cdp | 部分（WK 系统浏览器仅模拟桥录制，未真实拉起） |
 
 ### 4.3 Cmd+K 上下文切换器与快捷键
 
@@ -337,7 +339,7 @@ snapshot 脚本（Playwright injectedScript bundle）可以先在开发机的 he
 | B-HOST-04 | 宿主中途断开 | 命令执行中断开 | CLI 得到中文错误、非 0 退出，不挂死（有超时） | go | 否 |
 | B-HOST-05 | 宿主推标签 | `GET /api/browser/tabs` | 返回宿主上报的标签（调试用），需鉴权 | go | 否 |
 | B-TAB-01 | 有 `LOOM_RUN_ID=r1` | `argo browser open https://example.com` | 新标签 owner=`agent:r1`，id 形如 `tN` 且关闭后不复用；不切换用户当前标签 | go（假宿主断言转发内容）+ 手工 Mac（不抢焦点） | 部分 |
-| B-TAB-02 | 无 `LOOM_RUN_ID` | open | owner=user（推断：契约只规定有 run 时的 owner，以实现为准） | go | 否 |
+| B-TAB-02 | 无 `LOOM_RUN_ID` | open | 有 `LOOM_TERMINAL_ID` 时 `owner=terminal:<id>`，有外部 session 时 `owner=session:<id>`，三者皆无时 `owner=user`（见 `Caller.owner()`） | go `TestUIURLClaimIsScopedAndExpires` | 否 |
 | B-TAB-03 | `use t2` | 后续命令不带 tab | 按 run 记住；另一个 run 不受影响 | go | 否 |
 | B-TAB-04 | 壳重启 | 观察 | 标签按主机恢复 url 和顺序 | swift + 手工 Mac | 是 |
 | B-TAB-05 | 两台主机 | 各开标签 | 标签与登录态按主机隔离（`WKWebsiteDataStore(forIdentifier:)`） | 手工 Mac | 是 |
@@ -352,16 +354,16 @@ snapshot 脚本（Playwright injectedScript bundle）可以先在开发机的 he
 | B-TKO-01 | Agent 标签 | 点「接管」后 Agent 发 click/fill | 返回 `{error:"用户已接管这个标签"}`，CLI 非 0 | go（假宿主模拟接管态）+ 手工 Mac | 部分 |
 | B-TKO-02 | Agent 标签 | 用户在该标签里点一下或按键 | 自动进入接管 | 手工 Mac | 是 |
 | B-TKO-03 | 接管中 | 点「交还」 | Agent 命令恢复成功 | 手工 Mac | 是 |
-| B-TKO-04 | 接管中 | Agent 发只读命令（tabs、snapshot、screenshot、text） | 推断：只读命令仍允许（契约只说「操作命令」被拒）；需定稿后固定 | go | 否 |
+| B-TKO-04 | 接管中 | Agent 发只读命令（`tabs`、`snapshot`、普通视口/离屏 `screenshot`、`text`、`console`、`network`）与会改动活标签页的命令（`find --scroll`、`screenshot --full/--ref/--selector/--clip`） | 只读命令仍允许；写入命令及会改动活标签页的 `find --scroll` / `screenshot` 返回 409 `takeover`（`用户已接管这个标签`） | go `TestObserveArgsAndFormat`、`TestScreenshotMutates`、`TestBrokerScreenshotTakeoverPolicy` | 否 |
 
 ### 5.3 Agent 命令集（每条）
 
-本地测试页 `fixtures/browser/agent.html`（新增）：含按钮、输入框、select、链接、滚动长页、同源 iframe、shadow DOM、`alert/confirm/prompt`、中文文本、hover 菜单、`<input type=file>`。
+本地测试页 `mac/Tests/BrowserJS/agent.html`：含按钮、输入框、select、链接、滚动长页、同源 iframe、shadow DOM、中文文本、hover 菜单；对话框与文件选择另以交互用例覆盖。
 
 | 编号 | 命令 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
 | B-CMD-01 | `tabs [--json]` | 执行 | 列出全部标签（id、url、title、owner、active） | go（假宿主）+ 手工 Mac | 部分 |
-| B-CMD-02 | `open <url>` / `goto <url>` | 打开测试页；goto 非法 scheme（`file:`、`javascript:`） | 正常打开；非法 scheme 拒绝（推断：应只允许 http/https/about:blank） | go + 手工 Mac | 部分 |
+| B-CMD-02 | `open <url>` / `goto <url>` | 打开测试页；goto 非法 scheme（`file:`、`javascript:`、`data:`） | 正常打开；`CheckURL` 仅允许带非空 host 的 `http`/`https` 与 `about:blank`，其余 scheme 返回用法错误 | go + 手工 Mac | 部分 |
 | B-CMD-03 | `back`/`forward`/`reload` | 两次导航后执行 | 历史正确 | 手工 Mac | 是 |
 | B-CMD-04 | `snapshot` / `snapshot -i` / `--interactive` | 执行 | 紧凑可访问性文本；每个可交互元素带 `[ref=eN]`；`-i` 只含可交互；含同源 iframe 和 shadow DOM 内元素 | cdp（开发机 chromium 跑同一 bundle）+ 手工 Mac | 部分 |
 | B-CMD-05 | `click @eN` / `eN` / `ref=eN` / `x,y` | 点按钮、点屏幕外元素 | 三种 ref 写法等价；先滚到可见再点中心；页面收到 `isTrusted === true` 的 click | cdp + 手工 Mac（isTrusted 只有 Mac 能定论） | 部分 |
@@ -374,7 +376,7 @@ snapshot 脚本（Playwright injectedScript bundle）可以先在开发机的 he
 | B-CMD-12 | `screenshot [--full] <png>` / `--annotate` | 截图 | PNG 合法；`--full` 为整页；`--annotate` 标出 ref；>8 MiB 时报错不截断写坏文件；png 路径写到 Agent 所在开发机（不是 Mac） | go（假宿主回 base64）+ 手工 Mac | 部分 |
 | B-CMD-13 | `eval <js>` | 返回对象、Promise、抛错 | 结果序列化；异常返回中文错误 | 手工 Mac | 是 |
 | B-CMD-14 | `text` | 执行 | 页面可读文本 | 手工 Mac | 是 |
-| B-CMD-15 | `close [tab]` | 关闭 Agent 标签；关闭用户标签 | 前者成功；后者推断应拒绝或需确认（契约未定，定稿后补） | go | 否 |
+| B-CMD-15 | `close [tab]` | 关闭 Agent 自己打开的标签；关闭用户标签或他人标签 | 前者成功；后者返回 403 `forbidden`（非所属/未授权标签拒操作，已获用户临时授权的用户标签同样禁止 `close`，提示「只能关闭你自己打开的标签」） | go `TestUIURLTabBelongsToTheAgentThatAskedForIt` | 否 |
 | B-CMD-16 | `batch` | 一次提交 3 条命令（含一条失败） | 顺序执行，结果逐条返回，失败条目可见 | go | 否 |
 | B-CMD-17 | `--json` | 所有命令 | 合法 JSON，字段稳定 | go | 否 |
 | B-CMD-18 | 对话框与文件选择 | alert/confirm/prompt；file input | 对话框可被 Agent 或用户处理；文件上传提示不支持 | 手工 Mac | 是 |
@@ -386,7 +388,7 @@ snapshot 脚本（Playwright injectedScript bundle）可以先在开发机的 he
 |-|-|-|-|-|-|
 | B-REF-01 | snapshot 后页面 DOM 变化 | 用旧 ref 点击 | 元素已删除时中文报错（ref 失效），不点到别处 | cdp + 手工 Mac | 部分 |
 | B-REF-02 | 页面 JS | 检查 `window` 上新增属性 | injectedScript 在独立 `WKContentWorld`，页面看不到（`Object.keys(window)` 前后一致） | 手工 Mac | 是 |
-| B-REF-03 | vendor | `vendor/playwright-injected/VERSION` 与文件头 | 记录版本、来源、Apache-2.0 | sh | 否 |
+| B-REF-03 | 打包资源 | `mac/Resources/browser/PLAYWRIGHT_VERSION` 与 `playwright-injected.js` / 许可文件 | 记录版本、来源、Apache-2.0 | sh | 否 |
 | B-LNA-01 | 测试页（公网来源 https 页，查询三个权限名并 fetch 开发机内网地址） | 打开 | `local-network`、`loopback-network`、`local-network-access` 返回 `granted`，其他名字（`geolocation`）为系统原值；fetch 成功 | 手工 Mac | 是 |
 | B-LNA-02 | 同源 iframe 和跨源 iframe | 在 iframe 里查询 | 所有 frame 都被注入（atDocumentStart） | 手工 Mac | 是 |
 | B-LNA-03 | cloud.corp.example databus 页 | 打开 | 正常加载，不出现 LNA 提示 | 手工 Mac | 是 |
@@ -417,7 +419,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | M-TUN-03 | control 连续失败 | 让测试网关连续拒绝连接 | 失败后退避 1 秒、2 秒，连续 3 次停止，已有页面也显示「重新连接」按钮；前台探活不绕过上限，合盖唤醒或网络恢复开始新一轮（两轮至少间隔 30 秒），点击也可开始新一轮 | Swift `ReconnectCycleTests` + 手工 Mac | 是 |
 | M-TUN-04 | Mac 睡眠 1 小时后唤醒 | 观察；再于重试耗尽后睡眠唤醒 | 未耗尽时3秒探活，失败按剩余预算重连；已耗尽时唤醒自动开始新一轮（30 秒内不重复），不再需要用户点击，同代码页面状态保留 | Swift `testProbeCanAdvanceOneScheduledAttemptButCannotAddOrBypassExhaustion`、`ReconnectCycleTests` + 手工 Mac | 是 |
 | M-TUN-05 | 主页面已加载 | 断开后用同版本/commit 恢复，再用新 commit 恢复；加载期间再变更一次 | 同代码保留页面草稿；新版本/commit 自动绕过缓存加载新版网页并恢复布局；加载期间的第二次变化不丢 | Swift `WorkspacePageRecoveryTests` + 手工 Mac | 是 |
-| M-TUN-06 | 测试网关 | pong 延迟 300 ms，连续探活/心跳；随后手动退出 Mac | 300 ms 不误判断开；退出不自动重连；历史仅 EOF 的日志不推断为用户退出 | Go `TestControlAcceptsDelayedHeartbeatResponses`；macOS `testProbeAllowsThreeHundredMillisecondRoundTrip` + 手工 Mac | 是 |
+| M-TUN-06 | 测试网关 | pong 延迟 300 ms，连续探活/心跳；随后手动退出 Mac | 300 ms 不误判断开；退出不自动重连；历史仅 EOF 的日志不判为用户退出 | Go `TestControlAcceptsDelayedHeartbeatResponses`；Swift `testControlQueueQoSMonotonicHeartbeatViabilityAndSocksTimeoutCleanup`、`testTunnelFeedsTheTracker` + 手工 Mac | 是 |
 | M-DEP-01 | 新的 Linux 主机 | 在主机运行 `argo-install.sh` | 校验当前架构的文件后安装，启用自启动，显示配对码 | sh、Go | 否 |
 | M-DEP-02 | 客户端和服务 build 不同，API 兼容 | 配对、重连和唤醒 | 不改写服务安装与链接，不打断现有终端 | Swift、手工 | 是 |
 | M-DEP-03 | 清单或下载文件与实际摘要不符 | 安装或更新 | 拒绝切换，原有版本可用 | `TestUpdateRelease`、sh | 否 |
@@ -435,7 +437,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | M-MENU-01 | 原生菜单 | 在终端、代码区、侧栏输入框里用 Cmd+C/V/X/Z/A | 均生效 | 手工 Mac | 是 |
 | M-MENU-02 | 快捷键转发 | 菜单项快捷键 → `window.loom.command`；返回 false 时 | 不吞系统默认行为 | 手工 Mac | 是 |
 | M-NTF-01 | Agent 等你回答 | app 在后台 | 系统通知出现，点击回到对应上下文；Dock 角标 = 等待数，清零后消失 | 手工 Mac | 是 |
-| M-NTF-02 | 原生桥 | `openExternal` http/https；`openExternal` 传 `file:`/自定义 scheme | 前者用系统浏览器；后者拒绝（推断：应只放行 http/https） | 手工 Mac | 是 |
+| M-NTF-02 | 原生桥 | `openExternal` 传 `http`/`https`、本机绝对/`~/` 路径、`file:`/自定义 scheme | `http`/`https` 走系统浏览器（远端回环经 `BrowserEgress.systemOpen` 转发或拒绝）；绝对/`~/` 路径仅在本机工作区用默认应用打开；`file:` 与其他自定义 scheme 一律忽略拒绝 | 手工 Mac | 是 |
 | M-NTF-03 | `setTitle` | 切上下文 | 窗口标题更新 | 手工 Mac | 是 |
 | M-NTF-04 | 普通浏览器（非 Mac 壳）、自动化或定时任务触发通知 | 在 Chromium/Safari 打开 web UI，触发自动化或定时任务通知 | 不再出现浏览器系统通知；设置页只显示「Agent 通知由 Mac 版 Argo 发出」，不请求通知权限 | cdp + 手工 | 否 |
 | M-NTF-05 | 手动启动 CLI 的 waiting/done 信号（Mac 壳） | 在普通终端手敲 claude/codex，让它提问/完成；分别开关两个通知开关 | waiting 只受「需要你时通知」控制，done 只受「完成时通知」控制；看着终端时不弹，离开后 waiting 补发；看过后通知撤回 | 手工 Mac | 是 |
@@ -443,7 +445,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | M-CK-01 | 没有保存过选择 | 打开 设置 › 浏览器 | 「允许第三方 Cookie」默认开，说明写着和 Chrome 一致；保存的选择按开发机各一份，坏值回到默认 | swift `testDefaultIsChromesAllow`、`testChoiceIsSavedPerHost`、`testMalformedSavedValueFallsBackToAllow`；`web/dev/e2e-browser-cookies.mjs` | 部分 |
 | M-CK-02 | 策略 allow / block | 对该开发机的浏览器数据存储应用策略 | allow = 这个存储的 ITP 关，block = ITP 开；调用后读回确认；重复应用无害；来回切换都生效 | swift `testAllowTurnsItpOffAndTakes`、`testBlockTurnsItpOnAndTakes`、`testApplyingTwiceIsHarmless`、`testTogglingMovesTheStoreBothWays`（私有 SPI 只在 Mac 上，这里用假开关） | 部分 |
 | M-CK-03 | WebKit 没有 selector / 调用不生效 | 应用 allow | 不调用不存在的 selector，不崩；状态 `unsupported`/`failed`；设置里显示关且禁用并写明原因，点击不发请求；每次启动最多弹一次说明 | swift `testMissingSwitchDegradesWithoutTouchingTheStore`、`testSwitchThatDoesNotTakeIsReportedAsFailed`、`testUnreadableSwitchIsNotClaimedAsApplied`；node `browser-cookies.test.mjs`；`e2e-browser-cookies.mjs` 第 5 步 | 部分 |
-| M-CK-04 | 设置页开关 | 点击 / Space | 只发一条 `browserCookies` 请求；壳回答之前开关不动，回答后才变；焦点不丢；没有壳状态时不显示这一行 | `web/dev/e2e-browser-cookies.mjs`；swift `testPageRequestMustBeABoolean`、`testNativeMessageCarriesTheStateToThePage` | 否 |
+| M-CK-04 | 设置页开关 | 点击 / Space | 只发一条 `browserCookies` 请求；壳回答之前开关不动，回答后才变；焦点不丢；没有壳状态时不显示这一行 | `web/dev/e2e-browser-cookies.mjs`；swift `testPageRequestMustBeABoolean`、`testNativeMessageCarriesTheStateToThePageForItsOwnHost` | 否 |
 | M-CK-05 | 真机 | 第 10 节第 33 步 | 跨站带凭据 `fetch` 能读回 Cookie；用户站点不再提示「第三方 Cookie 被阻止」；关掉开关后提示回来；主页面、编辑器不受影响 | 手工 Mac | 是 |
 
 ## 7. 性能（P，api.md v1.7）
@@ -477,8 +479,8 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
-| S-01 | serve 在跑 | 同机另一用户（或模拟：不同 uid 的 unix 客户端）读 token 文件、连 ptyd/bridge socket | 全部被文件权限或 SO_PEERCRED 拒绝 | go `TestPeerAllowedOnlySameUID`、`TestBridgeSocketIsPrivate` + sh `ls -l` | 否 |
-| S-02 | 监听地址 | `ss -ltnp` | 只有 127.0.0.1；`--port` 传 `0.0.0.0:P` 之类被拒（推断：flag 只接受端口） | sh | 否 |
+| S-01 | serve 在跑 | 同机另一用户（或模拟：不同 uid 的 unix 客户端）读 token 文件、连 ptyd/control socket | 全部被文件权限或 SO_PEERCRED 拒绝 | go `TestPeerAllowedOnlySameUID`、`TestSocketIsPrivate` + sh `ls -l` | 否 |
+| S-02 | 监听地址 | `ss -ltnp` 与 `argo serve --port 0.0.0.0:P` / `--port 0` | HTTP 仅绑定 `127.0.0.1`；`--port` 为 `IntVar` 且限定 `1..65535`，非整数或越界值均在参数解析阶段拒绝 | sh | 否 |
 | S-03 | DNS rebinding | Host=`attacker.test:P` 指向 127.0.0.1 | 403 | go `TestLocalHost` | 否 |
 | S-04 | CSRF | 外部来源页（另一端口的本地 http 服务）用 `fetch` POST、`<form>` POST、WS 连接 Argo | cookie SameSite=Strict 不发送；即便带上也因 Origin 403 | cdp-real | 否 |
 | S-05 | 页面隔离 | 读取主页面响应头 | `frame-ancestors 'none'` | go `TestStaticFilesAndHeaders` | 否 |
@@ -486,8 +488,8 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | S-08 | 终端注入 | Agent 原生记录、终端标题、git 分支名含 ESC、`<script>`、`"onerror=` | UI 中按文本渲染（无 innerHTML 执行）；不控制终端 | go `TestCleanNativeHistoryCannotControlTerminal` + cdp（种子仓库用恶意分支名） | 否 |
 | S-09 | 引用粘贴注入 | 选区文本含 `ESC[201~` 后跟命令 | bracketed paste 内容中的 `ESC[201~` 被剥离/转义，不提前结束粘贴 | node `linkage.test.mjs`、`delivery.test.mjs`、`broadcast.test.mjs` | 否 |
 | S-10 | `POST /api/terminals/{id}/input` | 跨工作区终端 id（Agent CLI `WriteOwnWS` 作用域）、不存在 id、缺/异源 Origin 或 `?t=` | 不存在 id 返回 404；Agent 跨工作区写入返回 403；HTTP POST 规则同其他写接口（Origin、无 `?t=`） | go `TestStateChangingRequestsNeedHeaderOrCookieAndSameOrigin`、`TestTerminalsLifecycleAndReattach`、`TestCLITargetWorkspaceRejectsUnassignedTerminalSpoofing`、`TestTerminalInputHTTPAuthAndScope` | 否 |
-| S-11 | git 参数注入 | ref/branch/base/q 以 `-` 开头、含 `--upload-pack`、`$(...)` | 被校验拒绝；所有 git 调用用 argv 数组并在用户参数前加 `--` | go `TestGitShowRefusesRefInjection`、`TestValidRefAndBranch`、`TestArgsKeepQueryOutOfOptions` | 否 |
-| S-12 | tarball/下载 | sha 不符、HTTP 降级、重定向到他处 | 只认固定 URL + sha256 | go `TestInstallVerifiesHashAndArch` | 否 |
+| S-11 | git 参数注入 | ref/branch/base/q 以 `-` 开头、含 `--upload-pack`、`$(...)` | 被校验拒绝；所有 git 调用用 argv 数组并在用户参数前加 `--` | go `TestValidBranch`、`TestHTTPChecksPathsAndRefs`、`TestGrep`、`TestContainerTaskCreateAppendChangesDeleteAndRetire` | 否 |
+| S-12 | tarball/下载 | sha 不符、非普通文件成员、不支持的架构/平台 | 只认固定发布源与内置 sha256，校验失败或非普通文件拒绝安装 | go `TestInstallRefusesUnpinned`、`TestInstallRejectsNonRegularMember`、`TestPlatformReleases`、`TestDownloadRejectsWrongHash` | 否 |
 | S-13 | 浏览器能力边界 | 检查宿主协议与 CLI 命令表 | 无 cookie/header/原始 CDP/Mac 文件/剪贴板接口；开发机无 Chromium、无 TCP 调试端口 | go + sh（`pgrep -a chrome` 只有测试自己的 headless） | 否 |
 | S-14 | LNA 注入范围 | Argo 主界面 WKWebView | 不注入权限改写脚本（只在浏览器标签里） | 手工 Mac | 是 |
 | S-15 | 原生桥来源 | 浏览器标签（第三方页面）调用 `webkit.messageHandlers.loom` | 不存在（桥只注册在主界面 WKWebView） | 手工 Mac | 是 |
@@ -508,24 +510,19 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | S-MUT-07 | token 文件权限不检查 | `TestLoadTokenCreatesAPrivateFile`（D-AUTH-02） |
 | S-MUT-08 | 根目录校验先判前缀后 resolve symlink | `TestResolveFollowsSymlinksBeforeTheRootCheck` |
 | S-MUT-09 | 根目录前缀判断不按路径段（`strings.HasPrefix`） | `TestPathsOutsideTheWorkspaceAreRefused`、`TestResolveLongSymlinkSpellingKeepsRootBoundary`（D-PATH-03） |
-| S-MUT-10 | `roots=` 作用域不校验属于工作区 | `TestParseRoots`、`TestURLRefusesForeignRoots` |
+| S-MUT-10 | `roots=` 作用域不校验属于工作区 | `TestParseRoots`、`TestGitStatusWithRootsScope`、`TestWatchScopeIsCheckedAgainstTheSubscribedWorkspace` |
 | S-MUT-11 | browse 放行相对路径/OS 无权限目录，或浏览工作区外目录后授予 `/api/stat`、`/api/index/status`、`/api/download` 访问权限 | `TestBrowseListsFoldersHiddenLast`、`TestBrowseGenericDirectoriesDoesNotGrantWorkspaceAccess`、`TestPathsOutsideTheWorkspaceAreRefused`（D-PATH-08） |
-| S-MUT-12 | ref 正则放宽（允许前导 `-`） | `TestValidRefAndBranch`、`TestGitShowRefusesRefInjection` |
+| S-MUT-12 | ref / branch 校验放宽（允许前导 `-`） | `TestValidBranch`、`TestHTTPChecksPathsAndRefs`、`TestGrep` |
 | S-MUT-13 | worktree 失败不回滚 | `TestAddRepoWorktreesRollbackKeepsWhatItDidNotMake`（D-WT-05） |
 | S-MUT-14 | ptyd SO_PEERCRED 检查去掉 | `TestPeerAllowedOnlySameUID` |
-| S-MUT-15 | bridge 不要求 hello / 不查 peercred | `TestBridgeNeedsHelloFirst`、`TestBridgeSocketIsPrivate` |
-| S-MUT-16 | bridge open 不做根目录校验 | `TestBridgeRefusesPathsOutsideRoots` |
-| S-MUT-17 | `/api/events` 不查 Origin | `TestBridgePageNeedsSameOrigin`、`TestAuthAndOriginGuardTheEndpoint` |
-| S-MUT-18 | tar 解压不拒 `../` / 跟随 symlink 写 | `TestExtractRefusesEscapes`、`TestExtractWritesNothingThroughSymlink` |
-| S-MUT-19 | sha256 校验跳过 | `TestInstallVerifiesHashAndArch` |
+| S-MUT-17 | `/api/events` 不查 Origin | `TestAuthAndOriginGuardTheEndpoint` |
+| S-MUT-19 | sha256 校验跳过 | `TestInstallRefusesUnpinned`、`TestDownloadRejectsWrongHash` |
 | S-MUT-20 | 扩展路由未经过主程序校验 | `TestExtrasMountBehindTheGuard` |
 | S-MUT-22 | 原生记录不清洗 ESC | `TestCleanNativeHistoryCannotControlTerminal` |
 | S-MUT-23 | task id 不校验 | `TestTaskIDsCannotEscapeTheTasksDirectory` |
 | S-MUT-24 | run/member id 不校验 | `TestPrivateRunAndPathIsolation` |
-| S-MUT-25 | preview 读文件不校验根目录 | `TestPreviewReadsOnlyInsideTheWorkspace` |
 | S-MUT-26 | `/api/browser/host` 不要求 Bearer | `TestBrokerAuthScopeAndCatalog`（B-HOST-01） |
 | S-MUT-27 | 接管态不拦截 Agent 操作 | `TestBrokerScreenshotTakeoverPolicy`（B-TKO-01） |
-| S-MUT-28 | 远程脚本参数未单引号包裹 | swift `testEveryScriptIsOneSingleQuotedWord`（Mac 上） |
 | S-MUT-29 | mock 侧同类回退（mock 也要守同样的边界，防止网页开发期被假绿） | `web/dev/test/mock-security.test.mjs` |
 | S-MUT-30 | bracketed paste 不剥离 `ESC[201~` | `web/dev/test/linkage.test.mjs`（S-09） |
 | S-MUT-31 | 页面切换工作区时重建事件连接（每次切换新建 `/api/events`） | `web/dev/e2e-window-events.mjs`（WS 计数）、`web/dev/test/events.test.mjs` |
@@ -537,7 +534,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
-| E-EV-01 | 一个窗口 | 订阅 ui/bridge/watch/browser/background | 每路第一批消息是当前快照，帧带 `src`、`ws` | go `TestSubscribeSendsSnapshotThenLiveWithSourceAndWorkspace`、`TestSnapshotComesBeforeLiveMessages` | 否 |
+| E-EV-01 | 一个窗口 | 订阅 ui/watch/browser/background | 每路第一批消息是当前快照，帧带 `src`、`ws` | go `TestSubscribeSendsSnapshotThenLiveWithSourceAndWorkspace`、`TestSnapshotComesBeforeLiveMessages`、`TestE2EWindowSocketCarriesEveryFeed` | 否 |
 | E-EV-02 | 已订阅 | 同一 `src` 再订阅另一个工作区 | 新订阅先打开、旧订阅再关闭；共有的 watch 根不重建；旧工作区的入站消息回 `stale` | go `TestSubscribingAgainSwitchesWorkspaceAndOpensNewBeforeClosingOld`、`TestPageMessagesOnlyReachTheSubscriptionsCurrentWorkspace`、`TestWatchFollowsTheContextOnOneSocket` | 否 |
 | E-EV-03 | 已订阅 | 退订 | 订阅只关闭一次，之后无帧 | go `TestUnsubscribeStopsFramesAndClosesOnce` | 否 |
 | E-EV-04 | 订阅校验 | 未知 `src`/工作区、roots 不是工作区成员、坏帧、超长帧 | `unsupported`/`notfound`/`forbidden`/`invalid`，连接仍可用 | go `TestRefusedSubscriptionCodesAndOldOneIsClosed`、`TestBadFramesGetAnErrorAndTheConnectionStaysUsable`、`TestFeedsRefuseUnknownWorkspaces`、`TestWatchScopeIsCheckedAgainstTheSubscribedWorkspace`、`TestWatchUnavailableRefusesOnlyTheSubscription`；node `mock-security.test.mjs` | 否 |
@@ -554,7 +551,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 
 前置：保留真实 HOME，四个 `XDG_*` 指到 `$T`（见 0.3），随机端口；开始和结束都跑 X-01、X-02、X-06。真实 Agent 会消耗额度，每个 CLI 只发一句极短提示（如「回复 ok 然后结束」）。
 
-推断（需在开跑前核对一次）：`providers.LaunchArgs` 的 observer hook 通过命令行参数或 `CLAUDE_CONFIG_DIR`/`CODEX_HOME` 注入而不写用户的 `~/.claude/settings.json`；核对方法是开跑前后 `sha256sum ~/.claude/settings.json ~/.codex/config.toml`。若会写，就改为把 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 指到 `$T` 下的副本（凭据文件复制进去，结束删除）。
+已核对实现：`providers.LaunchArgs` 将 Claude observer 插件写到本次 run 私有目录（`<runDir>/observer`）并通过命令行 `--plugin-dir` 注入，Codex 通过命令行 `-c` 参数注入配置，不改写用户的 `~/.claude/settings.json`、`~/.claude.json` 或 `~/.codex/config.toml`（单测守卫见 `TestRegressOR3ForkAndHooksNeverWriteUserConfig`、`TestRegressOR2OR3AgentsNeverTouchGlobalConfigOrTabs`；真实环境开跑前后仍用 `sha256sum ~/.claude/settings.json ~/.codex/config.toml` 双重核验）。
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|

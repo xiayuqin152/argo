@@ -5,12 +5,77 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestHistoryIndexSnapshot(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	const row = `{"type":"user","message":{"content":"hello"}}` + "\n"
+	path := writeClaudeSession(t, home, sidBusy, row+row[:12])
+	saved := recordReader
+	t.Cleanup(func() { recordReader = saved })
+	// Complete the second row after the index has captured its size.
+	recordReader = func(f *os.File) io.Reader {
+		appendFile(t, path, row[12:])
+		return saved(f)
+	}
+	st, _, err := ix.update(t.Context(), "claude", home, path, nil)
+	if err != nil || st == nil || st.Messages != 1 || st.Offset != int64(len(row)) {
+		t.Errorf("index read past captured size: %+v err=%v", st, err)
+	}
+	recordReader = saved
+	st, _, err = ix.update(t.Context(), "claude", home, path, st)
+	if err != nil || st == nil || st.Messages != 2 || st.Offset != st.Size {
+		t.Fatalf("next scan missed completed row: %+v err=%v", st, err)
+	}
+	appendFile(t, path, row)
+	recordReader = func(f *os.File) io.Reader {
+		writeFile(t, path+".new", row)
+		if err := os.Rename(path+".new", path); err != nil {
+			t.Fatal(err)
+		}
+		return saved(f)
+	}
+	if next, changed, err := ix.update(t.Context(), "claude", home, path, st); !errors.Is(err, ErrSourceChanged) || changed || next != st {
+		t.Errorf("index published replaced file: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestHistoryIndexRegrowth(t *testing.T) {
+	ix, home, cache := newIndex(t)
+	// A truncate and rewrite can keep the first 4 KiB and the newline
+	// at the old cursor while changing the last indexed question.
+	const row = `{"type":"user","message":{"content":"old"}}` + "\n"
+	body := strings.Repeat("{}\n", headBytes/3+1) + row
+	path := writeClaudeSession(t, home, sidBusy, body)
+	s, ok, err := ix.Lookup(t.Context(), "claude", sidBusy)
+	if err != nil || !ok || s.FirstPrompt != "old" {
+		t.Fatalf("lookup: ok=%v err=%v", ok, err)
+	}
+	appendFile(t, path, "{}\n")
+	prev, saved := ix.states[path], recordReader
+	t.Cleanup(func() { recordReader = saved })
+	recordReader = func(f *os.File) io.Reader {
+		writeFile(t, path, strings.Replace(body, "old", "new", 1)+"{}\n{}\n")
+		return saved(f)
+	}
+	if next, changed, err := ix.update(t.Context(), s.Engine, s.Home, path, prev); !errors.Is(err, ErrSourceChanged) || changed || next != prev {
+		t.Errorf("published mixed history: changed=%v err=%v", changed, err)
+	}
+	recordReader = saved
+	if _, err := s.ReadPageAround(t.Context(), 0); !errors.Is(err, ErrSourceChanged) {
+		t.Errorf("stale cursor accepted rewritten question: %v", err)
+	}
+	fresh, ok, err := New(Options{CacheDir: cache}).Lookup(t.Context(), "claude", sidBusy)
+	if err != nil || !ok || fresh.FirstPrompt != "new" || fresh.Messages != 1 {
+		t.Errorf("stale index after regrowth: first=%q messages=%d err=%v", fresh.FirstPrompt, fresh.Messages, err)
+	}
+}
 
 func TestHistorySearchSource(t *testing.T) {
 	ix, home, _ := newIndex(t)

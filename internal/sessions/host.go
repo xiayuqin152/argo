@@ -119,7 +119,7 @@ func (t procTable) hostOf(ctx context.Context, p procid.Info, engine, entrypoint
 	cur := p
 	for depth := 0; depth < 64; depth++ {
 		parent, ok := t.byPID[cur.PPID]
-		if !ok || parent.PID == cur.PID {
+		if !ok || parent.PID == cur.PID || parent.PID <= 1 || isHerdrHolder(parent) || isPtyd(parent) {
 			break
 		}
 		name := strings.ToLower(parent.Name)

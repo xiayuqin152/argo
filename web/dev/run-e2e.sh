@@ -292,6 +292,7 @@ MOCK_SCRIPTS=(
   e2e-browser-server.mjs
   e2e-maccap-ux.mjs
   e2e-device-tools.mjs
+  e2e-remote-server-update.mjs
   e2e-input.mjs
   e2e-images.mjs
   e2e-drop.mjs
@@ -605,6 +606,7 @@ run_script() {
     if ((WEBKIT)); then extra=(--engine webkit); else extra=(--engine chromium); fi
   fi
   if [[ "$name" == "e2e-device-tools.mjs" ]] && ((WEBKIT)); then extra=(--both); fi
+  if [[ "$name" == "e2e-remote-server-update.mjs" ]] && ((WEBKIT)); then extra=(--both); fi
   # The cross-host overview drives the same mocked two-host wall on both
   # engines when a WebKit environment is requested.
   if [[ "$name" == "e2e-overview-hosts.mjs" ]]; then

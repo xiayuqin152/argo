@@ -2,6 +2,7 @@ package drift
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -31,15 +32,19 @@ func (f fakeID) Same(pid int) bool {
 func (f fakeID) Executable(pid int) (string, bool) { return f.paths[pid], f.gone[pid] }
 
 type fakeRestart struct {
-	idle    bool
-	waiting string
-	runs    int
-	fail    error
-	after   func() // runs inside Run, e.g. to make the component current
+	idle      bool
+	waiting   string
+	idleCalls int
+	runs      int
+	fail      error
+	after     func() // runs inside Run, e.g. to make the component current
 }
 
 func (r *fakeRestart) restarter() *Restarter {
-	return &Restarter{Why: "重启看护进程", Idle: func() (bool, string) { return r.idle, r.waiting },
+	return &Restarter{Why: "重启看护进程", Idle: func() (bool, string) {
+		r.idleCalls++
+		return r.idle, r.waiting
+	},
 		Run: func(context.Context) error {
 			r.runs++
 			if r.after != nil {
@@ -132,19 +137,68 @@ func TestFailedRestartIsRetriedThenGivenUp(t *testing.T) {
 	r := &fakeRestart{idle: true, fail: errors.New("看护进程 10 秒内没有退出")}
 	b := New(id, "new", Source{Name: "supervise", Label: "看护进程", PIDs: pids(100), Restart: r.restarter()})
 	b.Request("supervise")
-	for range MaxAttempts + 2 {
+
+	// After one failed attempt (< MaxAttempts), it remains pending and not given up.
+	b.Tick(context.Background())
+	if c := b.List()[0]; r.runs != 1 || !c.Pending || c.GaveUp || c.Error == "" {
+		t.Fatalf("after first failure: runs %d %+v", r.runs, c)
+	}
+
+	// Exhaust remaining attempts plus extra ticks.
+	for range MaxAttempts + 1 {
 		b.Tick(context.Background())
 	}
+	r.idle, r.waiting = false, "2 个 Agent 在工作"
+	idleBefore := r.idleCalls
 	c := b.List()[0]
-	if r.runs != MaxAttempts || !c.Pending || !strings.Contains(c.Error, "已放弃") {
-		t.Fatalf("runs %d %+v", r.runs, c)
+	if r.runs != MaxAttempts || c.Pending || !c.GaveUp || !strings.Contains(c.Error, "已放弃") || c.Waiting != "" {
+		t.Fatalf("after giving up: runs %d %+v", r.runs, c)
 	}
-	// Asking again after the board gave up starts over.
-	r.fail = nil
-	b.Request("supervise")
+	if r.idleCalls != idleBefore {
+		t.Fatalf("List called Idle() %d times while GaveUp=true, want 0", r.idleCalls-idleBefore)
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire["gaveUp"] != true {
+		t.Fatalf("wire JSON gaveUp = %v, want true (%s)", wire["gaveUp"], raw)
+	}
+	if _, hasPending := wire["pending"]; hasPending {
+		t.Fatalf("wire JSON should omit pending when gaveUp=true (%s)", raw)
+	}
+
+	// Asking again after the board gave up resets attempts/error and starts fresh.
+	r.idle, r.waiting, r.fail = true, "", nil
+	if err := b.Request("supervise"); err != nil {
+		t.Fatal(err)
+	}
+	if c := b.List()[0]; !c.Pending || c.GaveUp || c.Error != "" {
+		t.Fatalf("immediately after retry Request: %+v", c)
+	}
 	b.Tick(context.Background())
-	if r.runs != MaxAttempts+1 || b.List()[0].Pending {
-		t.Fatalf("retry after cancel: runs %d %+v", r.runs, b.List()[0])
+	if c := b.List()[0]; r.runs != MaxAttempts+1 || c.Pending || c.GaveUp || c.Error != "" {
+		t.Fatalf("after retry succeeded: runs %d %+v", r.runs, c)
+	}
+
+	// Cancel also clears a gave-up entry.
+	r.fail = errors.New("still failing")
+	if err := b.Request("supervise"); err != nil {
+		t.Fatal(err)
+	}
+	for range MaxAttempts {
+		b.Tick(context.Background())
+	}
+	if c := b.List()[0]; !c.GaveUp || c.Pending || c.Error == "" {
+		t.Fatalf("second give-up: %+v", c)
+	}
+	b.Cancel("supervise")
+	if c := b.List()[0]; c.GaveUp || c.Pending || c.Error != "" {
+		t.Fatalf("after cancel on gave-up entry: %+v", c)
 	}
 }
 

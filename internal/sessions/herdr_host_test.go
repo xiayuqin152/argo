@@ -251,3 +251,41 @@ func TestInArgoTerminalCachesProcEnvPerIncarnation(t *testing.T) {
 		t.Fatalf("round 4: pidCached with empty env after Name change should be external")
 	}
 }
+
+func TestDirectHerdrChildUnderScriptInitNotClassifiedAsScript(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	claude := filepath.Join(home, ".claude")
+	const sid = "44444444-0000-4000-8000-000000000001"
+	register(t, claude, 301, map[string]any{"sessionId": sid, "cwd": "/tmp/direct-hc", "procStart": "s301"})
+
+	// PID 1 is python3 (e.g. sandbox-init.py or container entrypoint), PID 20 is
+	// a shell launcher (`sh -c herdr-core hold`), PID 50 is herdr-core, and
+	// PID 301 is a direct `claude --resume` child without an intermediate shell.
+	fakeProcesses(t,
+		procid.Info{PID: 1, PPID: 0, Name: "python3", Argv: []string{"python3", "sandbox-init.py"}, Start: "s1"},
+		procid.Info{PID: 20, PPID: 1, Name: "sh", Argv: []string{"sh", "-c", "herdr-core hold"}, Start: "s20"},
+		procid.Info{PID: 50, PPID: 20, Name: "herdr-core", Argv: []string{"herdr-core", "hold"}, Start: "s50"},
+		procid.Info{PID: 301, PPID: 50, PGID: 301, Session: 301, TPGID: 301, Name: "claude", Argv: []string{"claude", "--resume", sid}, Start: "s301"},
+	)
+
+	oldEnv := processEnv
+	t.Cleanup(func() { processEnv = oldEnv })
+	processEnv = func(pid int, _ string, _ ...string) (map[string]string, bool) {
+		if pid == 301 {
+			return map[string]string{"HC_TERMINAL_ID": "t2"}, true
+		}
+		return nil, true
+	}
+
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	rep, err := src.External(context.Background(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := byID(rep)[sid]
+	if !ok || got.Host != "Herdr (t2)" {
+		t.Fatalf("direct herdr-core child under script PID 1 = %+v (ok=%v), want Host 'Herdr (t2)'", got, ok)
+	}
+}
+

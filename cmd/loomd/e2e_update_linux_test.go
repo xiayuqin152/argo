@@ -1,15 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -302,5 +310,290 @@ func TestE2EUpdateKeepsTerminalAndPrivateLink(t *testing.T) {
 			t.Fatalf("retry of failed binary restarted serve: %d -> %d", before, after)
 		}
 		assertRunning(result.Path)
+	}
+}
+
+// Drive the HTTP one-click remote server update endpoints against a real
+// supervised Linux daemon with a private install link and a hermetic local
+// release server compiled into both initial and v1.0.90 binaries via -ldflags.
+func TestE2EHTTPUpdateKeepsTerminalAndPrivateLink(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs the binary")
+	}
+
+	const (
+		nextCommit = "0123456789abcdef0123456789abcdef01234567"
+		badCommit  = "fedcba9876543210fedcba9876543210fedcba98"
+	)
+
+	var (
+		relMu       sync.Mutex
+		curManifest []byte
+		assets      = map[string][]byte{}
+	)
+	releaseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relMu.Lock()
+		defer relMu.Unlock()
+		if r.URL.Path == "/latest/download/argo-linux.json" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(curManifest)
+			return
+		}
+		if data, ok := assets[r.URL.Path]; ok {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer releaseSrv.Close()
+
+	e := newE2E(t, "-ldflags", "-X loom/internal/corerelease.releasesURL="+releaseSrv.URL)
+
+	nextBin := filepath.Join(t.TempDir(), "argo-v1.0.90")
+	build := exec.Command(goTool(t), "build", "-ldflags",
+		"-X loom/internal/server.Version=1.0.90 -X loom/internal/server.Commit="+nextCommit[:12]+
+			" -X loom/internal/server.buildText=90 -X loom/internal/corerelease.releasesURL="+releaseSrv.URL,
+		"-o", nextBin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build v1.0.90: %v %s", err, out)
+	}
+	nextBytes, err := os.ReadFile(nextBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextSHA := fmt.Sprintf("%x", sha256.Sum256(nextBytes))
+
+	badBytes := updateScript(t, updateBuild("1.0.91", 91, badCommit[:12]))
+	badSHA := fmt.Sprintf("%x", sha256.Sum256(badBytes))
+
+	setRelease := func(version string, buildNum int, commit, sha string, payload []byte) {
+		relMu.Lock()
+		defer relMu.Unlock()
+		assets["/download/v"+strings.TrimPrefix(version, "v")+"/argo-linux-"+runtime.GOARCH] = payload
+		curManifest = []byte(fmt.Sprintf(`{"version":"v%s","build":%d,"commit":"%s","sha256":{"%s":"%s"}}`,
+			strings.TrimPrefix(version, "v"), buildNum, commit, runtime.GOARCH, sha))
+	}
+	setRelease("1.0.90", 90, nextCommit, nextSHA, nextBytes)
+
+	home := filepath.Join(e.base, "home")
+	private := filepath.Join(home, "private/bin/argo")
+	user := filepath.Join(home, ".local/bin/argo")
+	statefiletest.Write(t, user, []byte("unrelated"))
+	if err := os.MkdirAll(filepath.Dir(private), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(e.bin, private); err != nil {
+		t.Fatal(err)
+	}
+	e.token = strings.TrimSpace(mustLocalLoomd(t, e, "token"))
+	mustLocalLoomd(t, e, "serve", "--daemon", "--port", strconv.Itoa(e.port()), "--link", private)
+
+	// Force direct loopback access regardless of host proxy env vars.
+	if c := e.api(http.MethodPut, "/api/network/proxy", map[string]any{"mode": "off"}, nil); c != http.StatusOK {
+		t.Fatalf("disable proxy: %d", c)
+	}
+
+	sdir := filepath.Join(e.state, "loom", "supervise")
+	parent, err := supervise.RunningPID(sdir)
+	if err != nil || parent == 0 {
+		t.Fatalf("supervisor: pid=%d, %v", parent, err)
+	}
+	original := e.servePID()
+
+	// 1. Verify dynamic capability "runtime.argo-update".
+	var health struct {
+		Version      string   `json:"version"`
+		Build        int      `json:"build"`
+		Capabilities []string `json:"capabilities"`
+	}
+	if c := e.api(http.MethodGet, "/api/health", nil, &health); c != http.StatusOK || !slices.Contains(health.Capabilities, "runtime.argo-update") {
+		t.Fatalf("GET /api/health: status=%d %+v, want capability runtime.argo-update", c, health)
+	}
+
+	// 2. Create a live workspace terminal with shell state kept=42.
+	var ws struct{ ID string }
+	project := filepath.Join(home, "project")
+	if err := os.MkdirAll(project, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if c := e.project("http-update", []string{project}, &ws); c != http.StatusOK {
+		t.Fatalf("workspace: %d", c)
+	}
+	var tm term
+	if c := e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws.ID, "cwd": project, "command": []string{"/bin/sh"}}, &tm); c != http.StatusOK {
+		t.Fatalf("terminal: %d", c)
+	}
+	ptyPID := e.ptydPID()
+	if ptyPID <= 0 || parent <= 0 || original <= 0 {
+		t.Fatalf("initial pids: ptyd=%d supervisor=%d serve=%d", ptyPID, parent, original)
+	}
+	conn := e.attach(tm.ID)
+	if err := conn.Write(t.Context(), websocket.MessageBinary, []byte("kept=42; echo before-$((kept+1))\n")); err != nil {
+		t.Fatal(err)
+	}
+	screenUntil(t, conn, "before-43")
+	conn.CloseNow()
+	waitUntil(t, 10*time.Second, "the live terminal in the ptyd manifest", func() bool {
+		path := filepath.Join(e.state, "loom", "ptyd-v"+strconv.Itoa(ptyd.Version)+"-terminals.json")
+		b, err := os.ReadFile(path)
+		return err == nil && strings.Contains(string(b), tm.ID)
+	})
+
+	rawReq := func(method, path string, body []byte, authed bool) (int, []byte) {
+		t.Helper()
+		var r io.Reader
+		if body != nil {
+			r = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", e.port(), path), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if authed {
+			req.Header.Set("Authorization", "Bearer "+e.token)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("%s %s read: %v", method, path, err)
+		}
+		return resp.StatusCode, b
+	}
+
+	// 3. Verify 401 unauth, 400 unknown field, and argo-cli refusal.
+	if code, _ := rawReq(http.MethodGet, "/api/runtime/argo", nil, false); code != http.StatusUnauthorized {
+		t.Fatalf("unauth GET /api/runtime/argo = %d, want 401", code)
+	}
+	if code, _ := rawReq(http.MethodPost, "/api/runtime/argo/update", []byte("{}"), false); code != http.StatusUnauthorized {
+		t.Fatalf("unauth POST /api/runtime/argo/update = %d, want 401", code)
+	}
+	if code, body := rawReq(http.MethodPost, "/api/runtime/argo/update", []byte(`{"binary":"/tmp/evil"}`), true); code != http.StatusBadRequest {
+		t.Fatalf("unknown-field POST = %d %s, want 400", code, body)
+	}
+	for _, cliArgs := range [][]string{
+		{"cli", "api", "GET", "/api/runtime/argo"},
+		{"cli", "api", "POST", "/api/runtime/argo/update", "--data", "{}"},
+	} {
+		out, err := e.loomd(cliArgs...)
+		if err == nil || !strings.Contains(out, "不在 argo-cli 的 JSON 接口列表") {
+			t.Fatalf("argo %q = %q (err=%v), want refusal outside argo-cli JSON routes", cliArgs, out, err)
+		}
+	}
+
+	// 4. GET /api/runtime/argo?check=1 reports v1.0.90 available without changing state.
+	var status runtimeArgoStatus
+	if c := e.api(http.MethodGet, "/api/runtime/argo?check=1", nil, &status); c != http.StatusOK {
+		t.Fatalf("GET /api/runtime/argo?check=1 = %d", c)
+	}
+	if !status.Supported || !status.Supervised || !status.CanUpdate || status.Updating ||
+		!status.Checked || status.Status != "available" || !status.Available ||
+		status.Link != private || status.Latest == nil || status.Latest.Build != 90 ||
+		status.LatestSHA256 != nextSHA || status.BlockedByRollback || len(status.RolledBack) != 0 || status.CheckError != "" {
+		t.Fatalf("unexpected GET ?check=1 status: %+v", status)
+	}
+	if e.servePID() != original || !sameFile(private, e.bin) {
+		t.Fatal("GET ?check=1 altered serve or private link")
+	}
+
+	// 5. POST /api/runtime/argo/update returns 200 BEFORE shutdown, then supervisor hands over to v1.0.90.
+	var upd runtimeArgoUpdateResponse
+	if c := e.api(http.MethodPost, "/api/runtime/argo/update", map[string]any{}, &upd); c != http.StatusOK {
+		t.Fatalf("POST /api/runtime/argo/update = %d", c)
+	}
+	if upd.Status != "restarted" || !upd.Restarted || upd.Target.Build != 90 ||
+		upd.SHA256 != nextSHA || upd.Link != private || upd.Path == "" {
+		t.Fatalf("unexpected POST update response: %+v", upd)
+	}
+	e.waitServe(30*time.Second, func(pid int) bool { return pid != original })
+
+	kept := 42
+	assertRunning := func(exe string) {
+		t.Helper()
+		supPID, err := supervise.RunningPID(sdir)
+		if !sameFile(exe, procid.ImagePath(e.servePID())) || !sameFile(private, exe) ||
+			string(statefiletest.Read(t, user)) != "unrelated" ||
+			err != nil || supPID != parent || e.ptydPID() != ptyPID {
+			t.Fatalf("wrong instance or link after upgrade: exe=%s serveImg=%s link=%s sup=%d(want %d) ptyd=%d(want %d)\n%s",
+				exe, procid.ImagePath(e.servePID()), resolves(t, private), supPID, parent, e.ptydPID(), ptyPID,
+				statefiletest.Read(t, filepath.Join(e.state, "loom/loomd.log")))
+		}
+		conn := e.attach(tm.ID)
+		defer conn.CloseNow()
+		if err := conn.Write(t.Context(), websocket.MessageBinary, []byte("echo survived-$((kept+=1))\n")); err != nil {
+			t.Fatal(err)
+		}
+		kept++
+		screenUntil(t, conn, "survived-"+strconv.Itoa(kept))
+	}
+
+	assertRunning(upd.Path)
+	goodPID := e.servePID()
+
+	// Verify health now reports v1.0.90 build 90.
+	health = struct {
+		Version      string   `json:"version"`
+		Build        int      `json:"build"`
+		Capabilities []string `json:"capabilities"`
+	}{}
+	if c := e.api(http.MethodGet, "/api/health", nil, &health); c != http.StatusOK || health.Build != 90 || health.Version != "1.0.90" {
+		t.Fatalf("health after upgrade: status=%d %+v", c, health)
+	}
+
+	// 6. Repeat POST /api/runtime/argo/update returns "current" without restarting.
+	var repeat runtimeArgoUpdateResponse
+	if c := e.api(http.MethodPost, "/api/runtime/argo/update", map[string]any{}, &repeat); c != http.StatusOK {
+		t.Fatalf("repeat POST = %d", c)
+	}
+	if repeat.Status != "current" || repeat.Restarted || repeat.Current.Build != 90 || repeat.Target.Build != 90 || e.servePID() != goodPID {
+		t.Fatalf("repeat POST = %+v (pid=%d, want %d)", repeat, e.servePID(), goodPID)
+	}
+
+	// 7. Publish crashing v1.0.91 -> POST returns 200, supervisor rolls back to v1.0.90,
+	// and rolledback.json surfaces on GET (?check=1 -> blockedByRollback) and POST (-> 409).
+	setRelease("1.0.91", 91, badCommit, badSHA, badBytes)
+	var badUpd runtimeArgoUpdateResponse
+	if c := e.api(http.MethodPost, "/api/runtime/argo/update", map[string]any{}, &badUpd); c != http.StatusOK {
+		t.Fatalf("v1.0.91 POST = %d", c)
+	}
+	if badUpd.Status != "restarted" || !badUpd.Restarted || badUpd.Target.Build != 91 || badUpd.SHA256 != badSHA {
+		t.Fatalf("unexpected v1.0.91 POST response: %+v", badUpd)
+	}
+	e.waitServe(30*time.Second, func(pid int) bool { return pid != goodPID })
+	assertRunning(upd.Path)
+	rolledBackPID := e.servePID()
+
+	var afterRB runtimeArgoStatus
+	if c := e.api(http.MethodGet, "/api/runtime/argo?check=1", nil, &afterRB); c != http.StatusOK {
+		t.Fatalf("GET ?check=1 after rollback = %d", c)
+	}
+	if !afterRB.BlockedByRollback || afterRB.RollbackReason == "" || afterRB.Status != "rolled_back" ||
+		afterRB.Available || afterRB.CanUpdate || len(afterRB.RolledBack) == 0 {
+		t.Fatalf("unexpected GET ?check=1 after rollback: %+v", afterRB)
+	}
+	foundBad := false
+	for _, rb := range afterRB.RolledBack {
+		if strings.EqualFold(rb.SHA256, badSHA) {
+			foundBad = true
+			break
+		}
+	}
+	if !foundBad {
+		t.Fatalf("rolledBack did not include %s: %+v", badSHA, afterRB.RolledBack)
+	}
+
+	code, body := rawReq(http.MethodPost, "/api/runtime/argo/update", []byte("{}"), true)
+	if code != http.StatusConflict || !strings.Contains(string(body), "已回滚") {
+		t.Fatalf("POST blocked release = %d %s, want 409 已回滚", code, body)
+	}
+	if e.servePID() != rolledBackPID {
+		t.Fatalf("refused POST restarted serve: %d -> %d", rolledBackPID, e.servePID())
 	}
 }

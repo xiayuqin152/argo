@@ -12,13 +12,9 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"os"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"loom/internal/agent/model"
-	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/redact"
 	"loom/internal/sessions"
@@ -175,10 +171,6 @@ func (s *Server) writeExport(w http.ResponseWriter, r *http.Request, v exportVie
 	}
 	v.Skipped = skipped
 	v.Turns = exportTurns(records)
-	if err := restoreClipped(ctx, sess, records, v.Turns); err != nil {
-		fail(w, err)
-		return
-	}
 	if v.Run != "" {
 		markAutoTurns(v.Run, v.Turns)
 	}
@@ -254,53 +246,6 @@ func exportTurns(records []sessions.ExportRecord) []exportTurn {
 		}
 	}
 	return turns
-}
-
-// restoreClipped reads again the assistant messages model entries clipped
-// at 12000 characters, so the export has the answer's native text (the
-// 「本轮回答」 layer does the same, FT2-01).
-func restoreClipped(ctx context.Context, sess sessions.Session, records []sessions.ExportRecord, turns []exportTurn) error {
-	var ids []string
-	byText := map[string]string{} // clipped text → native id
-	for _, rec := range records {
-		for _, e := range rec.Entries {
-			if e.Role == "assistant" && e.NativeID != "" && clipped(e.Text) {
-				ids = append(ids, e.NativeID)
-				byText[model.Clean(e.Text)] = e.NativeID
-			}
-		}
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-	texts, err := providers.AnswerTexts(ctx, sess.Engine, sess.Transcript, ids)
-	if err != nil {
-		log.Printf("session export: native text of clipped answers: %v", err)
-		return nil
-	}
-	info, err := os.Stat(sess.Transcript)
-	if err != nil {
-		log.Printf("session export: stat transcript for clipped answers: %v", err)
-		return nil
-	}
-	if err := sess.CheckRecord(nil, info); err != nil {
-		return err
-	}
-	for i := range turns {
-		for j := range turns[i].Items {
-			it := &turns[i].Items[j]
-			if id, ok := byText[it.Text]; ok && it.Role == "assistant" {
-				if full, ok := texts[id]; ok {
-					it.Text = full
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func clipped(text string) bool {
-	return strings.HasSuffix(text, "…") && utf8.RuneCountInString(text) >= 12000
 }
 
 // markAutoTurns labels the prompts Argo typed itself into run (FT50-01).

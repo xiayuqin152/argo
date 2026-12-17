@@ -90,8 +90,9 @@ type Session struct {
 
 // Keep the index's file identity with the record through live and ended views.
 type recordVersion struct {
-	stamp providers.TranscriptStamp
-	head  string
+	stamp      providers.TranscriptStamp
+	head, tail string
+	offset     int64
 }
 
 // Options overrides the detected native homes and cache location; all empty
@@ -202,12 +203,14 @@ type fileState struct {
 	FirstPrompt  string `json:"first_prompt,omitempty"`
 	RecentPrompt string `json:"recent_prompt,omitempty"`
 	// statefile:discard-safe sessions-index: 可由原生会话记录重建；旧版写回丢弃后，下一次普通索引扫描会重新生成。
-	FirstReply string    `json:"first_reply,omitempty"`
-	Messages   int       `json:"messages,omitempty"`
-	Created    time.Time `json:"created,omitempty"`
-	Updated    time.Time `json:"updated,omitempty"`
-	Root       bool      `json:"root"`
-	Origin     string    `json:"origin,omitempty"`
+	FirstReply string `json:"first_reply,omitempty"`
+	// statefile:discard-safe sessions-index: 旧版丢弃末尾摘要后，记录增长时会从头扫描并重建摘要。
+	Tail     string    `json:"tail,omitempty"`
+	Messages int       `json:"messages,omitempty"`
+	Created  time.Time `json:"created,omitempty"`
+	Updated  time.Time `json:"updated,omitempty"`
+	Root     bool      `json:"root"`
+	Origin   string    `json:"origin,omitempty"`
 	// Interactive: some record was written by a person at the CLI (BG120-01).
 	Interactive bool `json:"interactive,omitempty"`
 	providers.TranscriptStamp
@@ -1202,31 +1205,57 @@ func codexFiles(ctx context.Context, home string) ([]string, error) {
 	return files, errors.Join(failures...)
 }
 
-// appendHead returns the new prefix hash only for growth on the same file
-// with an intact old prefix. Equal-size edits can change any record behind
-// the offset, so a matching prefix cannot justify resuming in that case.
+func (st *fileState) version() recordVersion {
+	return recordVersion{stamp: st.TranscriptStamp, head: st.Head, tail: st.Tail, offset: st.Offset}
+}
+
+// Truncation and regrowth can preserve the header. Also sample the bytes
+// before the last complete record boundary when the head doesn't cover it.
+func tailHash(f *os.File, end int64) (string, error) {
+	if end <= headBytes {
+		return "", nil
+	}
+	return offsetHash(f, end)
+}
+
+func offsetHash(f *os.File, end int64) (string, error) {
+	var b [headBytes]byte
+	sample := b[:min(end, headBytes)]
+	if _, err := f.ReadAt(sample, end-int64(len(sample))); err != nil {
+		if errors.Is(err, io.EOF) {
+			return "", ErrSourceChanged
+		}
+		return "", err
+	}
+	return hashBytes(sample), nil
+}
+
 func (st *fileState) appendHead(f *os.File, stamp providers.TranscriptStamp) (string, error) {
 	if st == nil || stamp.Size < st.Offset || st.Offset < min(st.Size, headBytes) {
 		return "", nil
 	}
-	return appendedHead(f, st.TranscriptStamp, st.Head, stamp)
+	return st.version().appendedHead(f, stamp)
 }
 
-func appendedHead(f *os.File, previous providers.TranscriptStamp, head string, stamp providers.TranscriptStamp) (string, error) {
-	old := min(previous.Size, headBytes)
-	if old == 0 || previous.Identity != stamp.Identity || stamp.Size <= previous.Size {
+// Only resume on growth of the same file with both old samples intact.
+func (v recordVersion) appendedHead(f *os.File, stamp providers.TranscriptStamp) (string, error) {
+	old := min(v.stamp.Size, headBytes)
+	if old == 0 || v.stamp.Identity != stamp.Identity || stamp.Size <= v.stamp.Size {
 		return "", nil
 	}
 	var b [headBytes]byte
-	n, err := f.ReadAt(b[:], 0)
+	n, err := f.ReadAt(b[:min(stamp.Size, headBytes)], 0)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	if int64(n) < old || hashBytes(b[:old]) != head {
+	if int64(n) < old || hashBytes(b[:old]) != v.head {
 		return "", nil
 	}
+	if tail, err := tailHash(f, v.offset); err != nil || tail != v.tail {
+		return "", err
+	}
 	if int64(n) == old {
-		return head, nil
+		return v.head, nil
 	}
 	return hashBytes(b[:n]), nil
 }
@@ -1287,19 +1316,33 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 		st = &cp
 	}
 	hadUpdated := !st.Updated.IsZero()
+	// Check the physical end for concurrent changes, then keep the
+	// complete-record boundary for the next incremental scan.
+	tail, err := tailHash(f, stamp.Size)
+	if err != nil {
+		return prev, false, readFailure(path, err)
+	}
 	startOffset := st.Offset
 	sawNonTitle := false
 	lastType := ""
 	if stamp.Size > st.Offset {
+		// A concurrent append belongs to the next scan, even if it
+		// completes a line that began in this snapshot.
+		if _, err := f.Seek(st.Offset, io.SeekStart); err != nil {
+			return prev, false, readFailure(path, err)
+		}
+		window := &io.LimitedReader{R: recordReader(f), N: stamp.Size - st.Offset}
+		var src io.Reader = window
 		var hr *headHashReader
 		if st.Offset == 0 {
-			hr = &headHashReader{}
+			hr = &headHashReader{r: window}
+			src = hr
 		}
 		// Prompt IDs are absent after a restart or a scan too large to
 		// cache. Rebuild them only when another prompt can change the count.
 		needIDs := st.Messages > 0 && st.seenPrompts == nil
 		var replayErr error
-		offset, err := consumeFileHead(ctx, f, st.Offset, hr, func(line []byte) {
+		offset, err := consumeRecords(ctx, src, st.Offset, func(line []byte) {
 			if needIDs && navRecordWanted(engine, "user", line) {
 				st.seenPrompts, replayErr = priorPrompts(ctx, engine, f, startOffset)
 				needIDs = false
@@ -1325,6 +1368,9 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 		if replayErr != nil {
 			return prev, false, readFailure(path, replayErr)
 		}
+		if window.N != 0 {
+			return prev, false, readFailure(path, ErrSourceChanged)
+		}
 		if engine == "codex" && st.seenPrompts != nil && len(st.seenPrompts.seen) > maxSeenPrompts {
 			st.seenPrompts = nil
 		}
@@ -1337,8 +1383,20 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 		if engine == "claude" {
 			st.ID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
 		} else {
-			st.ID = codexMetaIDFile(f)
+			st.ID = codexMetaIDFile(io.NewSectionReader(f, 0, stamp.Size))
 		}
+	}
+	st.TranscriptStamp, st.Tail = stamp, tail
+	snapshot := Session{Transcript: path, record: st.version()}
+	snapshot.record.offset = stamp.Size
+	if st.Offset != stamp.Size {
+		st.Tail, err = tailHash(f, st.Offset)
+		if err != nil {
+			return prev, false, readFailure(path, err)
+		}
+	}
+	if err := snapshot.checkSource(f); err != nil {
+		return prev, false, readFailure(path, err)
 	}
 	// Until a non-title record is complete, the new mtime may belong
 	// entirely to a rename, including the first half of a split write.
@@ -1352,7 +1410,6 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 	if engine == "codex" && prev != nil && st.ID == prev.ID {
 		st.CustomTitle = prev.CustomTitle
 	}
-	st.TranscriptStamp = stamp
 	return st, true, nil
 }
 
@@ -1405,22 +1462,13 @@ func consume(ctx context.Context, path string, offset int64, visit func([]byte))
 		return offset, err
 	}
 	defer f.Close()
-	return consumeFileHead(ctx, f, offset, nil, visit, nil)
-}
-
-func consumeFile(ctx context.Context, f *os.File, offset int64, visit func([]byte)) (int64, error) {
-	return consumeFileHead(ctx, f, offset, nil, visit, nil)
-}
-
-func consumeFileHead(ctx context.Context, f *os.File, offset int64, hr *headHashReader, visit func([]byte), onSkipped func()) (int64, error) {
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return offset, err
 	}
-	src := recordReader(f)
-	if hr != nil {
-		hr.r = src
-		src = hr
-	}
+	return consumeRecords(ctx, recordReader(f), offset, visit, nil)
+}
+
+func consumeRecords(ctx context.Context, src io.Reader, offset int64, visit func([]byte), onSkipped func()) (int64, error) {
 	r := consumeReaderPool.Get().(*bufio.Reader)
 	r.Reset(src)
 	defer func() {
@@ -1580,7 +1628,7 @@ func projectSession(st *fileState, native string) Session {
 		Engine: st.Engine, ID: st.ID, NativeTitle: native, FirstPrompt: st.FirstPrompt, RecentPrompt: st.RecentPrompt, FirstReply: st.FirstReply, Empty: st.Messages == 0 && st.FirstPrompt == "",
 		CWD: st.CWD, Created: st.Created, Updated: st.Updated, Messages: st.Messages,
 		Origin: st.Origin, Kind: KindOf(st.Engine, st.Origin), Home: st.Home, Transcript: st.Path,
-		record: recordVersion{st.TranscriptStamp, st.Head},
+		record: st.version(),
 	}
 	if st.Interactive {
 		s.Kind = KindInteractive
@@ -2499,7 +2547,7 @@ func codexMetaID(path string) string {
 	return codexMetaIDFile(f)
 }
 
-func codexMetaIDFile(f *os.File) string {
+func codexMetaIDFile(f io.ReaderAt) string {
 	r := bufio.NewReaderSize(io.NewSectionReader(f, 0, maxRecord+1), 64*1024)
 	line, err := r.ReadString('\n')
 	if len(line) > maxRecord || err != nil && line == "" {

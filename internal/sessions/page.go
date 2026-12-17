@@ -419,8 +419,20 @@ func checkSnapshot(f *os.File, before providers.TranscriptStamp) error {
 	return nil
 }
 
+// Recheck the path: a rename can leave an open descriptor readable.
+func (s Session) checkSource(f *os.File) error {
+	if s.record.stamp == (providers.TranscriptStamp{}) {
+		return nil
+	}
+	info, err := os.Stat(s.Transcript)
+	if err != nil {
+		return err
+	}
+	return s.CheckRecord(f, info)
+}
+
 // CheckRecord ties a read to the file in the published index. A live CLI
-// can append while a page is open. Reuse the index's bounded prefix check.
+// can append while a page is open. Reuse the index's bounded samples.
 func (s Session) CheckRecord(f *os.File, info os.FileInfo) error {
 	stamp := providers.StampTranscript(info)
 	if s.record.stamp == (providers.TranscriptStamp{}) || stamp == s.record.stamp {
@@ -446,7 +458,7 @@ func (s Session) CheckRecord(f *os.File, info os.FileInfo) error {
 			return ErrSourceChanged
 		}
 	}
-	head, err := appendedHead(f, s.record.stamp, s.record.head, stamp)
+	head, err := s.record.appendedHead(f, stamp)
 	if err != nil {
 		return err
 	}
