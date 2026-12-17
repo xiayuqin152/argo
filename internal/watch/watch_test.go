@@ -1539,6 +1539,102 @@ func TestActivateRetriesSynchronouslyOnConcurrentIgnoreRevChange(t *testing.T) {
 		}
 	})
 
+	t.Run("unblocked dirWorker does not steal ruleScopes or flood OnFiles during activate", func(t *testing.T) {
+		h, rec := setup(t)
+		repo := t.TempDir()
+		write(t, filepath.Join(repo, ".gitignore"), "early_ignored/\n")
+		write(t, filepath.Join(repo, "early_ignored", "a.txt"), "a\n")
+		write(t, filepath.Join(repo, "early_ignored", "preexisting.txt"), "preexisting\n")
+		write(t, filepath.Join(repo, "early_watched", "keep.txt"), "keep\n")
+		write(t, filepath.Join(repo, "src", "deep", ".gitignore"), "nested_ignored/\n")
+		write(t, filepath.Join(repo, "src", "deep", "nested_ignored", "skip.txt"), "skip\n")
+		write(t, filepath.Join(repo, "src", "deep", "sub", "leaf.go"), "package sub\n")
+		git(t, repo, "init", "-q", "--template=")
+		git(t, repo, "add", ".gitignore", "src/deep/.gitignore")
+		git(t, repo, "commit", "-qm", "init")
+
+		gitignore := filepath.Join(repo, ".gitignore")
+		var hookOnce sync.Once
+		triggered := false
+		h.IncludeIgnored = func(rel string) bool {
+			if rel != "src/deep/nested_ignored" {
+				return false
+			}
+			hookOnce.Do(func() {
+				triggered = true
+				h.mu.Lock()
+				r := h.roots[repo]
+				beforeRev := r.ignoreRev
+				h.mu.Unlock()
+				write(t, gitignore, "early_watched/\n")
+				eventually(t, "root gitignore swap increments ignoreRev", func() bool {
+					h.mu.Lock()
+					defer h.mu.Unlock()
+					return r.ignoreRev > beforeRev
+				})
+				// Wait past FileDebounce so flushFiles actually fires mid-activation
+				// and enqueues recheckRules while activate() is still running.
+				eventually(t, "flushFiles fires mid-activation", func() bool {
+					return rec.has(repo, gitignore)
+				})
+				time.Sleep(2 * FileDebounce)
+				h.mu.Lock()
+				scopesStolen := len(r.ruleScopes) == 0
+				h.mu.Unlock()
+				if scopesStolen {
+					t.Errorf("dirWorker stole r.ruleScopes before activate() finished")
+				}
+			})
+			return false
+		}
+
+		s, err := h.SubscribeContext([]string{repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.Ready(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !triggered {
+			t.Fatal("IncludeIgnored hook never fired for deeper directory")
+		}
+
+		assertOwned(t, h, repo,
+			[]string{"", "early_ignored", "src", filepath.Join("src", "deep"), filepath.Join("src", "deep", "sub")},
+			[]string{"early_watched", filepath.Join("src", "deep", "nested_ignored")},
+		)
+
+		preexisting := filepath.Join(repo, "early_ignored", "preexisting.txt")
+		earlyA := filepath.Join(repo, "early_ignored", "a.txt")
+		earlyKeep := filepath.Join(repo, "early_watched", "keep.txt")
+		leaf := filepath.Join(repo, "src", "deep", "sub", "leaf.go")
+
+		eventually(t, "CoversGitStatus settles true", func() bool { return h.CoversGitStatus(repo) })
+		time.Sleep(3 * FileDebounce)
+		for _, untouched := range []string{preexisting, earlyA, earlyKeep, leaf} {
+			if rec.has(repo, untouched) {
+				rec.mu.Lock()
+				got := append([]string(nil), rec.files[repo]...)
+				rec.mu.Unlock()
+				t.Fatalf("OnFiles flooded with pre-existing untouched file %s; files=%v", untouched, got)
+			}
+		}
+
+		write(t, earlyA, "a edited\n")
+		write(t, leaf, "package sub // edited\n")
+		write(t, earlyKeep, "keep edited\n")
+		eventually(t, "un-ignored dir edit delivered", func() bool { return rec.has(repo, earlyA) })
+		eventually(t, "leaf edit delivered", func() bool { return rec.has(repo, leaf) })
+		time.Sleep(3 * FileDebounce)
+		if rec.has(repo, earlyKeep) {
+			rec.mu.Lock()
+			got := append([]string(nil), rec.files[repo]...)
+			rec.mu.Unlock()
+			t.Fatalf("newly ignored directory file should not be reported: %v", got)
+		}
+	})
+
 	t.Run("sync filterIgnoredDirs and checkBoundaries do not defer stale replies", func(t *testing.T) {
 		h, _ := setup(t)
 		repo := t.TempDir()

@@ -951,6 +951,9 @@ func (h *Hub) addTrees(r *root, dirs []string, reportExisting, recheck bool) {
 		if !resetCheck() {
 			return nil, 0, false
 		}
+		if hasGit && gitCtx == nil {
+			gitCtx, gitCancel = context.WithTimeout(ctx, 20*time.Second)
+		}
 		for ctx.Err() == nil && (gitCtx == nil || gitCtx.Err() == nil) {
 			h.mu.Lock()
 			_, ownsRoot := r.dirs[r.real]
@@ -1222,6 +1225,15 @@ func (h *Hub) enqueueDirsLocked(r *root, dirs ...string) {
 }
 
 func (h *Hub) dirWorker(r *root) {
+	// Wait for initial activation so dirWorker never races activate()'s
+	// synchronous walk or steals r.ruleScopes while it is reconciling.
+	if r.ready != nil {
+		select {
+		case <-r.ready:
+		case <-r.ctx.Done():
+			return
+		}
+	}
 	for {
 		select {
 		case <-r.ctx.Done():
