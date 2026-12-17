@@ -662,12 +662,17 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	// Filter before ordering. A task can hold thousands of bytes of protocol
 	// state. Sort pointers, and compute the priority just once per record.
 	type candidate struct {
-		task       *providers.TaskMeta
-		keep       bool
-		superseded bool
+		task *providers.TaskMeta
+		keep bool
 	}
 	candidates := make([]candidate, 0, len(tasks))
 	var latest map[string]*providers.TaskMeta
+	isLatest := func(t *providers.TaskMeta) bool {
+		if latest == nil {
+			latest = window.latestVisibleRounds()
+		}
+		return latest[providers.FamilyID(*t)] == t
+	}
 	now := time.Now()
 	for i := range tasks {
 		if ctx.Err() != nil {
@@ -679,12 +684,8 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		c := candidate{task: t, keep: !t.Ended()}
 		if providers.TaskWaitsOnUser(*t) {
-			if latest == nil {
-				latest = window.latestVisibleRounds()
-			}
-			c.keep = latest[providers.FamilyID(*t)] == t
-			c.superseded = !c.keep
-			if c.superseded && old(*t, now) {
+			c.keep = isLatest(t)
+			if !c.keep && old(*t, now) {
 				continue
 			}
 		}
@@ -730,9 +731,13 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		if t.Report != nil {
 			row.Summary = model.Clean(t.Report.Summary)
 		}
-		if !selected.superseded {
-			row.Ask = providers.TaskAsk(t)
-			if t.Status == providers.TaskRunning && row.Ask == "" && t.Coordination != nil && t.Coordination.Progress != nil {
+		// Keep each execution's state, but only the latest round can ask
+		// for input or supply the family's current progress.
+		ask := providers.TaskAsk(t)
+		progress := t.Status == providers.TaskRunning && ask == "" && t.Coordination != nil && t.Coordination.Progress != nil
+		if (ask != "" || progress) && isLatest(selected.task) {
+			row.Ask = ask
+			if progress {
 				row.Progress = model.OneLineBounded(t.Coordination.Progress.Summary, maxMemberSummaryActivity)
 			}
 		}
