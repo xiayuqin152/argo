@@ -813,11 +813,6 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	ctx := r.Context()
-	unlock, err := s.lockSubmitContext(ctx, id)
-	if err != nil {
-		return
-	}
-	defer unlock()
 	writeTargetConflict := func(err error) {
 		if errors.Is(err, errWakeClosed) {
 			writeError(w, http.StatusConflict, withCode(markNotSent(err), "terminal_exited"))
@@ -829,34 +824,44 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusConflict, err)
 	}
-	ms, err := s.manualInputSession(ctx, id, body.Target)
-	if err != nil {
-		writeTargetConflict(err)
-		return
-	}
-	destination := localInputDestination(manualSessionSource(ms), ms.Transcript)
-	if destination.Native == "" || body.Source != "" && body.Source != destination.SessionSource {
-		writeTargetConflict(errWakeOrigin)
-		return
-	}
-	screen, err := s.screenContext(ctx, id)
+	// An in-flight submit can start another turn while we wait for its
+	// lock. Pin this turn first, then recheck it under the lock after hello.
+	info, err := s.PTY.GetContext(ctx, id)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	if !providers.ComposerRunning(body.Target.Engine, screen.Lines, screen.CursorY) || providers.DialogShown(body.Target.Engine, screen.Lines) {
-		writeJSON(w, http.StatusOK, map[string]any{"sent": false, "reason": "not_working"})
-		return
-	}
-	// /resume can change the transcript while keeping the entire identity.
-	if _, err := s.verifyManualInput(ctx, id, body.Target, destination); err != nil {
+	_, check, err := s.chatInputCheck(ctx, info, &body.Target, body.Source, true)
+	if err != nil {
 		writeTargetConflict(err)
 		return
 	}
-	if ctx.Err() != nil {
+	unlock, err := s.lockSubmitContext(ctx, id)
+	if err != nil {
 		return
 	}
-	if err := interruptInput(s, ctx, ptyd.Info{ID: id}, []byte(interruptKey(body.Target.Engine))); err != nil {
+	defer unlock()
+	notWorking := errors.New("Agent 已不在运行")
+	err = interruptInput(s, ctx, info, []byte(interruptKey(body.Target.Engine)), func() error {
+		screen, err := s.screenContext(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !providers.ComposerRunning(body.Target.Engine, screen.Lines, screen.CursorY) || providers.DialogShown(body.Target.Engine, screen.Lines) {
+			return notWorking
+		}
+		return check()
+	})
+	if errors.Is(err, notWorking) {
+		writeJSON(w, http.StatusOK, map[string]any{"sent": false, "reason": "not_working"})
+		return
+	}
+	var held errHeld
+	if errors.Is(err, errWakeClosed) || errors.Is(err, errWakeOrigin) || errors.As(err, &held) {
+		writeTargetConflict(err)
+		return
+	}
+	if err != nil {
 		fail(w, err)
 		return
 	}
@@ -955,24 +960,12 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if body.Target != nil {
-		if err := s.verifyChatTargetContext(ctx, id, *body.Target); err != nil {
-			writeError(w, http.StatusConflict, err)
-			return
-		}
-	}
-	if !info.Alive {
-		writeError(w, http.StatusConflict, errors.New("终端已退出"))
+	profile, check, err := s.chatInputCheck(ctx, info, body.Target, "", false)
+	if err != nil {
+		writeError(w, http.StatusConflict, markNotSent(err))
 		return
 	}
-	engine := ""
-	if body.Target != nil && body.Target.Engine != "" {
-		engine = body.Target.Engine
-	} else if m := agentOf(info); m != nil {
-		engine = m.Engine
-	} else if info.PID > 0 {
-		engine, _ = providers.UnmanagedProcessEngine(providers.ForegroundProcesses(info.PID))
-	}
+	engine := profile.Engine
 	screen, err := s.screenContext(ctx, id)
 	if err != nil {
 		fail(w, err)
@@ -982,18 +975,22 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"sent": false, "reason": "no_dialog"})
 		return
 	}
-	if body.Target != nil {
-		if err := s.verifyChatTargetContext(ctx, id, *body.Target); err != nil {
-			writeError(w, http.StatusConflict, err)
-			return
+	err = interruptInput(s, ctx, info, []byte("\x1b"), func() error {
+		current, err := s.screenContext(ctx, id)
+		if err != nil {
+			return err
 		}
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	if err := interruptInput(s, ctx, info, []byte("\x1b")); err != nil {
+		if !slices.Equal(screen.Lines, current.Lines) || !terminalDialogOpen(engine, current) {
+			return errHeld{"终端对话框已变化，没有发送取消键"}
+		}
+		if check != nil {
+			return check()
+		}
+		return nil
+	})
+	if err != nil {
 		var held errHeld
-		if errors.As(err, &held) {
+		if errors.As(err, &held) || errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) {
 			writeError(w, http.StatusConflict, err)
 			return
 		}

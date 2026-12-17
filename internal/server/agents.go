@@ -1466,7 +1466,7 @@ retry:
 		}
 		// BG1-21: the same verdict /reply gives, from the native snapshot.
 		if ask.TerminalOnly == "" {
-			if err := remoteRefusal(manifest, snap, e.track.ResetAt, probe); err != nil {
+			if err := remoteRefusal(manifest, e.snap, e.track.ResetAt, probe); err != nil {
 				ask.TerminalOnly = err.Error()
 			}
 		}

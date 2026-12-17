@@ -111,7 +111,7 @@ func TestInterruptWritesNothingUnlessATurnRuns(t *testing.T) {
 	// A failed write sends nothing, holds nothing and can be retried.
 	stubScreen(t, busyScreen, nil)
 	oldInput := interruptInput
-	interruptInput = func(*Server, context.Context, ptyd.Info, []byte) error { return errors.New("ptyd down") }
+	interruptInput = func(*Server, context.Context, ptyd.Info, []byte, func() error) error { return errors.New("ptyd down") }
 	e.do(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "排队的", "submit": true}, bearer)
 	if code, _, body := postInterrupt(t, e, run); code != http.StatusInternalServerError {
 		t.Fatalf("failed write: %d %s", code, body)

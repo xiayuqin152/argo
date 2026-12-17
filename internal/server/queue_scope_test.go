@@ -58,6 +58,7 @@ func stubQueueTerminals(t *testing.T, terms map[string]ptyd.Info) {
 func queueScopeFixture(t *testing.T) (*Server, model.Manifest, map[string]ptyd.Info, chan string) {
 	t.Helper()
 	s, m, info := openingQueueFixture(t)
+	info.WS = m.WorkspaceID
 	terms := map[string]ptyd.Info{m.ID: info}
 	stubQueueTerminals(t, terms)
 	stubScreen(t, ptyd.Screen{Lines: []string{"› ", "", "  ? for shortcuts"}, CursorX: 2}, nil)
@@ -762,7 +763,7 @@ func TestQueuePauseAfterUncertainInterrupt(t *testing.T) {
 	t.Cleanup(func() { interruptInput = input })
 	stubScreen(t, busyScreen, nil)
 	keys := 0
-	interruptInput = func(*Server, context.Context, ptyd.Info, []byte) error {
+	interruptInput = func(*Server, context.Context, ptyd.Info, []byte, func() error) error {
 		keys++
 		return errAgentInputUnknown
 	}

@@ -1783,12 +1783,24 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 	}
 	user := body.User == nil || *body.User
 	var managed *ptyd.Info
+	var checkTarget func() error
 	var pastedAt time.Time
 	// The identity, dialog and draft checks can themselves take time. Check
 	// again after those checks, immediately before starting the PTY mutation.
 	send := func(data []byte, check func() error) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if checkTarget != nil {
+			screen := check
+			check = func() error {
+				if screen != nil {
+					if err := screen(); err != nil {
+						return err
+					}
+				}
+				return checkTarget()
+			}
 		}
 		writeCtx := ctx
 		if !pastedAt.IsZero() && (body.keyboard.ID == "" || len(data) == 1 && data[0] == '\r') {
@@ -1815,8 +1827,6 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 	write := func(data []byte, _ error) error { return send(data, nil) }
 	engine := ""
 	var pending *compactPending
-	var resolvedAlive bool
-	var resolvedTarget *terminalAgentIdentity
 	if body.Submit || body.Guard || body.Program || body.automatic || body.Target != nil || len(body.Images) > 0 {
 		// One submit at a time per terminal, from the paste to its Enter
 		// (BG57-02), and none while its CLI is taken over (BG138-01).
@@ -1834,7 +1844,6 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 		if err != nil {
 			return err
 		}
-		resolvedAlive = info.Alive
 		if agentOf(info) != nil {
 			managed = &info
 		}
@@ -1842,7 +1851,16 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 		if body.automatic && !info.Alive {
 			return errWakeClosed
 		}
-		if m := agentOf(info); m != nil {
+		if !body.automatic && !body.compact {
+			profile, check, err := s.chatInputCheck(ctx, info, body.Target, "", false)
+			if err != nil {
+				return chatTargetRefusal(errAgentWaiting, err)
+			}
+			checkTarget, engine = check, profile.Engine
+			if engine != "" && noHooks(engine) {
+				cli = &noHookCLI{kind: providers.ComposerKind(profile), name: profileName(profile), engine: engine, byHand: managed == nil}
+			}
+		} else if m := agentOf(info); m != nil {
 			if body.automatic {
 				man, err := s.agents.manifestContext(ctx, m.Run)
 				if err != nil {
@@ -1858,11 +1876,6 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 				if v.State != state.Done || len(v.Asks) > 0 || !s.composerIdleContext(ctx, id, man.Profile) {
 					return errHeld{"源 Agent 正忙、有草稿或在等你，条件结果继续等待"}
 				}
-			} else if body.Target != nil && info.Alive {
-				if man, err := s.agents.manifestContext(ctx, m.Run); err == nil {
-					origin := managedOrigin(man)
-					resolvedTarget = &origin
-				}
 			}
 			engine = m.Engine
 			if noHooks(m.Engine) {
@@ -1871,19 +1884,6 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					return err
 				}
 				cli = &noHookCLI{kind: providers.ComposerKind(man.Profile), name: profileName(man.Profile), engine: m.Engine}
-			}
-		} else if !body.automatic && !body.compact {
-			uEngine, uProcess, uName, uIdentity, _ := s.unmanagedIdentity(info)
-			idCopy := uIdentity
-			resolvedTarget = &idCopy
-			if uEngine != "" {
-				engine = uEngine
-				if noHooks(uEngine) {
-					// Typed by hand it is the same CLI with the same dialogs: the
-					// same checks; an unreadable one gets the paste only (BG57-02).
-					p := model.Profile{Name: uName, Engine: uEngine, Command: uProcess}
-					cli = &noHookCLI{kind: providers.ComposerKind(p), name: profileName(p), engine: uEngine, byHand: true}
-				}
 			}
 		} else if u, native := terminalInputUnmanaged(s, ctx, info); u != nil {
 			engine = u.Engine
@@ -2094,28 +2094,9 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 			return err
 		}
 	}
-	if body.Target != nil {
-		guarded := write
-		write = func(data []byte, stage error) error {
-			var err error
-			if stage == errAgentWaiting && resolvedTarget != nil {
-				if !resolvedAlive {
-					err = errWakeClosed
-				} else if !body.Target.Matches(*resolvedTarget) {
-					err = errWakeOrigin
-				}
-			} else {
-				err = s.verifyChatTargetContext(ctx, id, *body.Target)
-			}
-			if err != nil {
-				return chatTargetRefusal(stage, err)
-			}
-			if stage == errAgentWaiting && body.Submit {
-				if err := s.waitChatDraftContext(ctx, id, *body.Target); err != nil {
-					return err
-				}
-			}
-			return guarded(data, stage)
+	if body.Target != nil && body.Submit {
+		if err := s.waitChatDraftContext(ctx, id, *body.Target); err != nil {
+			return err
 		}
 	}
 	return s.writeTerminalParts(ctx, id, engine, body, write)
@@ -2210,7 +2191,7 @@ func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, 
 			return err
 		}
 		if !body.errorAt.IsZero() {
-			ms, err := s.verifyManualInput(ctx, info.ID, body.origin, body.retryDest)
+			ms, err := s.verifyManualInput(ctx, info, body.origin, body.retryDest, nil)
 			if err != nil {
 				return err
 			}

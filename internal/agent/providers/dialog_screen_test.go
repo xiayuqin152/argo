@@ -77,6 +77,24 @@ func TestQuestionOnScreen(t *testing.T) {
 	}
 }
 
+func TestSingleQuestionAfterTerminalInput(t *testing.T) {
+	items := []model.AskItem{{Text: "Continue with the tests?", Options: []string{"Run", "Skip"}}}
+	for _, tc := range []struct {
+		rows []string
+		want bool
+	}{
+		{[]string{"Continue with", "the tests?", "  1. Run", "❯ 2. Skip"}, true},
+		{[]string{"Continue with the tests?", "❯ 1. Run", "     details", "  2. Skip", "  3. Type something."}, true},
+		{[]string{"Do you want to proceed?", "❯ 1. Yes", "  2. No"}, false},
+		{[]string{"Continue with the tests?", "❯ 1. Yes", "  2. No"}, false},
+		{[]string{"Continue with the tests?", "❯ 1. Run", "  2. Always allow"}, false},
+	} {
+		if _, ok := QuestionOnScreen("claude", tc.rows, items); ok != tc.want {
+			t.Errorf("screen %q: match = %t, want %t", tc.rows, ok, tc.want)
+		}
+	}
+}
+
 func boolStrings(b []bool) []string {
 	out := make([]string, len(b))
 	for i, v := range b {

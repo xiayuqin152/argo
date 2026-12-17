@@ -45,11 +45,11 @@ type interruptResult struct {
 }
 
 // interruptInput is the PTY write, replaceable in tests to inject a failure.
-var interruptInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte) error {
+var interruptInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, check func() error) error {
 	if agentOf(info) != nil {
-		return s.writeAgentInputContext(ctx, info, data, true)
+		return s.writeAgentChecked(ctx, info, data, true, check)
 	}
-	return s.writeOriginInput(ctx, info.ID, data, true)
+	return s.writeOriginChecked(ctx, info.ID, data, true, check)
 }
 
 func (s *Server) agentInterrupt(w http.ResponseWriter, r *http.Request) {
@@ -104,6 +104,15 @@ func (s *Server) interruptAgent(ctx context.Context, run string) (interruptResul
 		res.Reason = "not_working"
 		return res, nil
 	}
+	var expected *terminalAgentIdentity
+	if t.session != "" {
+		expected = &terminalAgentIdentity{Run: run, Engine: t.engine, Session: t.session}
+	}
+	check, err := s.managedInputCheck(ctx, t.info, t.manifest, expected, true)
+	if err != nil {
+		q.mu.Unlock()
+		return interruptResult{}, markNotSent(err)
+	}
 	unlockSubmit := func() {}
 	if t.info.ID != "" {
 		unlockSubmit, err = s.lockSubmitContext(ctx, t.info.ID)
@@ -118,7 +127,12 @@ func (s *Server) interruptAgent(ctx context.Context, run string) (interruptResul
 		res.Reason = "idle"
 		return res, nil
 	}
-	err = interruptInput(s, ctx, t.info, []byte(key))
+	err = interruptInput(s, ctx, t.info, []byte(key), func() error {
+		if s.composerIdleContext(ctx, t.info.ID, t.manifest.Profile) {
+			return errHeld{"Agent 已回到空的输入框，没有发送打断键"}
+		}
+		return check()
+	})
 	unlockSubmit()
 	if err != nil && !uncertainInput(err) {
 		q.mu.Unlock()

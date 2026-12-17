@@ -10,9 +10,52 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/argocli"
 )
+
+func TestApprovalReadFollowsOriginalWorkspaceAndSession(t *testing.T) {
+	s, m, _ := managedInputFixture(t)
+	item := &agentApproval{ID: "approval", Run: m.ID, Workspace: m.WorkspaceID, Origin: managedOrigin(m), Status: approvalPending, Summary: "original request"}
+	s.approvals = &agentApprovals{server: s, path: filepath.Join(t.TempDir(), "agent-approvals.json"), now: time.Now, items: []*agentApproval{item}}
+	s.approvals.rebuildIndexesLocked()
+	s.Token = testToken
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/agent-approvals/{id}", s.readAgentApproval)
+	path := "/api/agent-approvals/" + item.ID
+	read := func(caller cliCaller, want int) {
+		t.Helper()
+		r, err := s.cliRequest(t.Context(), mux, argocli.Request{Method: "GET", Path: path}, caller)
+		if err != nil || r.Status != want || strings.Contains(string(r.Body), item.Summary) != (want == http.StatusOK) {
+			t.Errorf("approval read: %d %s, %v, want %d", r.Status, r.Body, err, want)
+		}
+	}
+	owner := cliCaller{Agent: true, Run: m.ID, Workspace: m.WorkspaceID, Autonomy: providers.AutonomyReadonly}
+	read(owner, http.StatusOK)
+	read(cliCaller{Task: "task", Workspace: m.WorkspaceID}, http.StatusForbidden)
+	read(cliCaller{Agent: true, Run: m.ID, Workspace: "other"}, http.StatusForbidden)
+	m.WorkspaceID = "other"
+	if err := store.Promote(m); err != nil {
+		t.Fatal(err)
+	}
+	read(owner, http.StatusForbidden)
+	if _, err := s.approvals.decide(item.ID, false); err != nil || item.FeedbackError == "" {
+		t.Fatalf("approval feedback followed a workspace move: %+v, %v", item, err)
+	}
+	m.WorkspaceID = owner.Workspace
+	if err := store.Promote(m); err != nil {
+		t.Fatal(err)
+	}
+	read(owner, http.StatusOK)
+	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: "resumed"}); err != nil {
+		t.Fatal(err)
+	}
+	read(owner, http.StatusForbidden)
+	if w := boundaryRequest(mux, "GET", path, nil, ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), item.Summary) {
+		t.Fatalf("user audit lost after resume: %d %s", w.Code, w.Body)
+	}
+}
 
 // A raw-mode fixture with an actual editable composer, a byte input log and
 // a submission log. It runs through fakeAgent's managed launch and real PTY;
@@ -284,7 +327,7 @@ func TestApprovalFeedbackOneLineTemplate(t *testing.T) {
 	root, _ := e.repos()
 	ws := e.workspace(root)
 	term, _ := wakeTerminal(t, e, ws, root, "claude")
-	e.s.approvalFeedback(agentApproval{ID: "ap-template", Terminal: term.ID, Origin: wakeOrigin(t, e, term.ID), Status: approvalRejected, Summary: "安装技能 X\n第二行\r\n第三行", Body: json.RawMessage(`{"text":"SECRET-BODY"}`), Result: json.RawMessage(`{"text":"SECRET-RESULT"}`)})
+	e.s.approvalFeedback(agentApproval{ID: "ap-template", Workspace: ws, Terminal: term.ID, Origin: wakeOrigin(t, e, term.ID), Status: approvalRejected, Summary: "安装技能 X\n第二行\r\n第三行", Body: json.RawMessage(`{"text":"SECRET-BODY"}`), Result: json.RawMessage(`{"text":"SECRET-RESULT"}`)})
 	v := e.s.wakes.list(term.ID)
 	if len(v) != 1 || v[0].Text != "审批 ap-template 已拒绝：安装技能 X 第二行 第三行" {
 		t.Fatalf("template: %+v", v)
