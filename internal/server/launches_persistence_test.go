@@ -233,20 +233,110 @@ func failedLaunchWorktree(t *testing.T, cwd string) string {
 	write(t, filepath.Join(admin, "commondir"), "../..\n")
 	write(t, filepath.Join(admin, "gitdir"), filepath.Join(wt, ".git")+"\n")
 	write(t, filepath.Join(wt, ".git"), "gitdir: "+admin+"\n")
+	writeSetupAllocations(t, map[string]worktreesetup.Allocation{
+		wt: {Repo: repo, Port: 20000, State: worktreesetup.StateFailed},
+	})
+	return wt
+}
+
+func writeSetupAllocations(t *testing.T, allocations map[string]worktreesetup.Allocation) {
+	t.Helper()
 	setup, err := paths.State("worktree-setup.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	data, err := json.Marshal(map[string]any{
-		"version": 1, "allocations": map[string]worktreesetup.Allocation{
-			wt: {Repo: repo, Port: 20000, State: worktreesetup.StateFailed},
-		},
+		"version": 1, "allocations": allocations,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	write(t, setup, string(data))
-	return wt
+}
+
+func TestPendingLaunchKeepsWorktreeAfterReload(t *testing.T) {
+	s, _, _, m, profile := savedLaunchFixture(t, "codex")
+	s.ctx, s.Exe, s.agents = t.Context(), "/bin/false", &agentHub{}
+	s.launches = newLaunchHub(s)
+	mux := http.NewServeMux()
+	s.registerAgentRoutes(mux)
+	repo := t.TempDir()
+	git(t, repo, "init", "-q")
+	git(t, repo, "commit", "--allow-empty", "-qm", "base")
+	a, b, alias := filepath.Join(m.CWD, "a"), filepath.Join(m.CWD, "b"), filepath.Join(m.CWD, "current")
+	git(t, repo, "worktree", "add", "-qb", "one", a)
+	git(t, repo, "worktree", "add", "-qb", "two", b)
+	if err := os.Symlink(a, alias); err != nil {
+		t.Fatal(err)
+	}
+	wt, err := worktreesetup.Resolve(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSetupAllocations(t, map[string]worktreesetup.Allocation{
+		wt.Path: {Repo: wt.Repo, Port: 20000, State: worktreesetup.StateFailed},
+	})
+	w := boundaryRequest(mux, http.MethodPost, "/api/agents", map[string]any{
+		"ws": m.WorkspaceID, "cwd": alias, "profile": profile.Name, "afterSetup": true,
+	}, "")
+	var out struct{ Pending string }
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusAccepted || out.Pending == "" {
+		t.Fatalf("pending launch: %d %s", w.Code, w.Body)
+	}
+	path := "/api/launches/" + out.Pending
+	launchPersistenceRequest(t, mux, http.MethodPost, path+"/retry", http.StatusAccepted)
+	var started string
+	s.AgentEnv = func(m model.Manifest) ([]string, error) {
+		dir, err := filepath.EvalSymlinks(m.CWD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		started = dir
+		return nil, errors.New("stop before terminal creation")
+	}
+	redirect := func(dir string) {
+		t.Helper()
+		if err := os.Remove(alias); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dir, alias); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkBlocked := func() {
+		t.Helper()
+		s.launches.step()
+		rec, err := readPending(t, out.Pending)
+		if err != nil || rec.Request.WS != m.WorkspaceID || rec.Worktree != wt.Path || rec.GitDir != wt.GitDir ||
+			rec.State != launchBlocked || !strings.Contains(rec.Error, "工作树") || started != "" {
+			t.Fatalf("redirected launch: %+v, started=%q (%v)", rec, started, err)
+		}
+		for _, action := range []string{"retry", "skip"} {
+			launchPersistenceRequest(t, mux, http.MethodPost, path+"/"+action, http.StatusConflict)
+		}
+	}
+	redirect(b)
+	s.launches = newLaunchHub(s)
+	s.launches.ensureLoaded()
+	checkBlocked()
+	redirect(a)
+	launchPersistenceRequest(t, mux, http.MethodPost, path+"/retry", http.StatusAccepted)
+	git(t, repo, "worktree", "move", a, a+".moved")
+	git(t, repo, "worktree", "move", b, a)
+	checkBlocked()
+	git(t, repo, "worktree", "move", a, b)
+	git(t, repo, "worktree", "move", a+".moved", a)
+	launchPersistenceRequest(t, mux, http.MethodPost, path+"/retry", http.StatusAccepted)
+	s.launches.step()
+	if started != wt.Path {
+		t.Fatalf("restored launch reached %q, want %q", started, wt.Path)
+	}
+	if err := s.WS.Delete(m.WorkspaceID); err != nil {
+		t.Fatal(err)
+	}
+	createTestProject(t, s.WS, "replacement", m.CWD)
+	launchPersistenceRequest(t, mux, http.MethodPost, path+"/retry", http.StatusNotFound)
+	launchPersistenceRequest(t, mux, http.MethodPost, path+"/cancel", http.StatusOK)
 }
 
 func TestPendingLaunchRetryPersistsBeforeRestartingSetup(t *testing.T) {
@@ -295,7 +385,7 @@ func TestPendingLaunchOpeningImagesSurviveRetry(t *testing.T) {
 	}
 	id := out.Pending
 	rec, err := readPending(t, id)
-	if err != nil || rec.Version != pendingImagesVersion || rec.State != launchBlocked || rec.Request.Prompt != "caption" || !slices.Equal(rec.Request.Images, images) || s.queue.hasLiveOrDiskQueue(id) {
+	if err != nil || rec.Version != pendingCheckoutVersion || rec.GitDir == "" || rec.State != launchBlocked || rec.Request.Prompt != "caption" || !slices.Equal(rec.Request.Images, images) || s.queue.hasLiveOrDiskQueue(id) {
 		t.Fatalf("pending record before setup retry: %+v (%v)", rec, err)
 	}
 	root, err := uploadRoot()

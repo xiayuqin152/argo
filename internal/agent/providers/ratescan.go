@@ -61,8 +61,16 @@ type RateEvent struct {
 	// A Codex snapshot can outlive the meter's retention window.
 	RepeatedTotal  bool // this thread total was already accounted for
 	ReportedOutput bool // positive output on the response itself
+	ReplacePending bool // a measured count contradicted an early response
+	responseHash   uint64
 	UsageCounters
 	TTFT time.Duration
+}
+
+// MatchesResponse disambiguates a correction to an earlier call when
+// a later response has the same amount. The native ID stays in the meter.
+func (e RateEvent) MatchesResponse(id string) bool {
+	return e.responseHash == 0 || e.responseHash == usageHash('r', id)
 }
 
 // RateScanner reads one native transcript incrementally for the live
@@ -74,7 +82,7 @@ type RateScanner struct {
 	engine     string
 	file       jsonlFile
 	read       int64
-	codexTotal CodexTotal
+	codexTotal codexLedger
 }
 
 // NewRateScanner starts at offset, which must be the start of a record.
@@ -84,6 +92,7 @@ func NewRateScanner(engine, path string, offset int64) *RateScanner {
 		file:             newMeterFile(engine, path, offset),
 		meterAttribution: newMeterAttribution(engine, path, offset, "", ""),
 	}
+	s.codexTotal = codexLedger{CodexCall: &CodexCall{}, unpriced: true}
 	if engine == "codex" && offset > 0 {
 		s.codexTotal.BaseTotal = -1
 	}
@@ -149,6 +158,7 @@ func (s *RateScanner) ReadContext(ctx context.Context) ([]RateEvent, error) {
 		}
 		return nil
 	})
+	s.codexTotal.compact()
 	return out, err
 }
 
@@ -259,12 +269,10 @@ type codexRateLine struct {
 
 type codexRatePayload struct {
 	codexModelContext
-	TurnID     string             `json:"turn_id"`
-	ResponseID string             `json:"response_id"`
-	TTFT       json.Number        `json:"time_to_first_token_ms"`
-	Usage      *codexUsageNumbers `json:"usage"`
-	Thread     *codexUsageNumbers `json:"thread_token_usage"`
-	Info       *codexCountInfo    `json:"info"`
+	codexResponseUsage
+	TurnID string          `json:"turn_id"`
+	TTFT   json.Number     `json:"time_to_first_token_ms"`
+	Info   *codexCountInfo `json:"info"`
 }
 
 // HasCodexModelContext identifies where a recent-tail read can start.
@@ -280,10 +288,36 @@ func HasCodexModelContext(line []byte) bool {
 	return json.Unmarshal(line, &r) == nil && r.Payload.declaredModel(r.Type) != ""
 }
 
-func (s *RateScanner) codexUsage(e *RateEvent, last, total *codexUsageNumbers) {
-	call, incoming, before := s.codexTotal.report(last, total, e.At, e.Model, e.CWD)
-	e.Total, e.UsageCounters = call.Total, incoming
-	e.RepeatedTotal = before.Quality != UsageUnknown
+func (s *RateScanner) codexUsage(out *[]RateEvent, e RateEvent, r codexReport) error {
+	r.callModel = e.CallModel
+	pending := s.codexTotal.Pending
+	result, err := s.codexTotal.record(&s.file, r, e.At, s.model, e.CWD, func(call *CodexCall, before CodexCall, in UsageCounters, current bool) {
+		if call.Total == 0 {
+			return // an ordinal alone does not establish a completion time
+		}
+		event := e
+		if current {
+			event.UsageCounters = in
+			event.ReplacePending = pending != nil && pending.Total == call.Total && pending.ResponseHash != call.ResponseHash
+		} else {
+			event = RateEvent{Kind: RateUsage, At: call.At, Model: call.Model, CWD: call.CWD, UsageCounters: call.UsageCounters, responseHash: call.ResponseHash}
+			event.zeroRead, event.zeroWrite = call.ReadSource != cacheUnknown, call.WriteSource != cacheUnknown
+			if call.Total == r.sum.Gross || r.hash != 0 && r.hash == call.ResponseHash {
+				event.Key = e.Key
+			}
+		}
+		event.Total, event.RepeatedTotal = call.Total, before.Total > 0 && before.Quality != UsageUnknown
+		*out = append(*out, event)
+	})
+	if result == timingOnly && (r.sum.Gross == 0 || r.sum.Gross >= s.codexTotal.Total) {
+		if r.last.hasInput {
+			r.last = r.last.normalized()
+		}
+		e.Total, e.UsageCounters = r.sum.Gross, r.last.counters()
+		e.RepeatedTotal = e.Total > 0 && e.Total == s.codexTotal.Total && s.codexTotal.Quality != UsageUnknown
+		*out = append(*out, e)
+	}
+	return err
 }
 
 func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
@@ -308,11 +342,10 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 			return nil
 		}
 		e := ev(RateUsage)
-		e.Key = p.ResponseID
+		e.Key = s.responseKey(p.ResponseID)
 		// A cache correction can also carry output inferred from the thread total.
 		e.ReportedOutput = numberCount(p.Usage.Output) > 0
-		s.codexUsage(&e, p.Usage, p.Thread)
-		*out = append(*out, e)
+		return s.codexUsage(out, e, responseReport(e.Key, p.Usage.tokens(), p.Thread.tokens()))
 	case "event_msg":
 		switch p.Type {
 		case "task_started", "user_message":
@@ -330,11 +363,10 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 			e := ev(RateUsage)
 			e.CallModel = p.Info.name()
 			e.Model = firstString(e.Model, e.CallModel)
-			s.codexUsage(&e, p.Info.Last, p.Info.Total)
-			if e.Total == 0 {
-				return nil
+			r := countReport(r.Ordinal, p.Info.Last.tokens(), p.Info.Total.tokens())
+			if r.sum.Gross != 0 || r.ordinal > 0 {
+				return s.codexUsage(out, e, r)
 			}
-			*out = append(*out, e)
 		}
 	case "response_item":
 		if strings.HasSuffix(p.Type, "_call_output") {

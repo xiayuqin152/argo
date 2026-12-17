@@ -99,7 +99,10 @@ func TestTerminalChatManualInterrupt(t *testing.T) {
 	originalScreen, originalInput := resumeScreen, interruptInput
 	defer func() { resumeScreen, interruptInput = originalScreen, originalInput }()
 	var writes int
-	interruptInput = func(s *Server, _ context.Context, info ptyd.Info, data []byte) error {
+	interruptInput = func(s *Server, _ context.Context, info ptyd.Info, data []byte, check func() error) error {
+		if err := check(); err != nil {
+			return err
+		}
 		if info.ID != term.ID || string(data) != "\x1b" {
 			t.Errorf("wrong interrupt: %s %q", info.ID, data)
 		}
@@ -145,22 +148,25 @@ func TestTerminalChatInputRechecksIdentityBeforeEnter(t *testing.T) {
 	term, m := notificationAgent(t, e, ws, root)
 	expected := managedOrigin(m)
 	original := resumeScreen
+	before, err := e.s.PTY.Get(term.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var switchOnce sync.Once
-	var bindErr error
-	// Switch the native binding inside the first paste's read-screen guard.
-	// This precedes Enter deterministically, even on a heavily loaded host.
+	// Switch only after the paste, during the guard for Enter.
 	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
-		switchOnce.Do(func() {
-			bindErr = store.Write(m.ID, "binding.json", providers.Binding{SessionID: "replacement-native"})
-		})
-		return ptyd.Screen{Lines: []string{"❯ "}, CursorY: 0, CursorX: 2}, bindErr
+		if info, err := s.PTY.Get(id); err == nil && info.InputAt.After(before.InputAt) {
+			switchOnce.Do(func() {
+				if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: "replacement-native"}); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		return ptyd.Screen{Lines: []string{"❯ "}, CursorY: 0, CursorX: 2}, nil
 	}
 	defer func() { resumeScreen = original }()
 	data := "CHAT-PASTE"
-	err := e.s.writeTerminalInput(term.ID, terminalInput{Data: &data, Submit: true, Guard: true, Target: &expected})
-	if bindErr != nil {
-		t.Fatal(bindErr)
-	}
+	err = e.s.writeTerminalInput(term.ID, terminalInput{Data: &data, Submit: true, Guard: true, Target: &expected})
 	if err == nil {
 		t.Fatal("identity change before Enter was accepted")
 	}

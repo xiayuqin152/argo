@@ -1,6 +1,8 @@
 package server
 
 import (
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,8 +10,109 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/paths"
+	"loom/internal/rgdist/rgtest"
 	"loom/internal/sessions"
+	"loom/internal/workspace"
 )
+
+func checkProfileHomeSearch(t *testing.T, s *Server, want sessions.Session) {
+	t.Helper()
+	w, _ := searchRequest(t, s, "/api/sessions/search?q=findme")
+	var result sessions.SearchResult
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
+		len(result.Sessions) != 1 || result.Sessions[0].Source != sessions.SessionSource(want) {
+		t.Fatalf("want only source %q, got %d %s", sessions.SessionSource(want), w.Code, w.Body)
+	}
+}
+
+func TestSessionSearchAfterProfileImport(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	rg := rgtest.Require(t)
+	s, _ := newVaultBodyCacheServer(t)
+	t.Setenv("SHELL", "/bin/false")
+	s.RG = func() string { return rg }
+	if err := s.sessions.Warm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	p := model.Profile{Name: "Local", Engine: "codex", Command: "persona", NativeHome: filepath.Join(t.TempDir(), "account")}
+	want := sessions.Session{Engine: p.Engine, ID: "11111111-2222-4333-8444-555555555555"}
+	if err := providers.ImportProfiles([]model.Profile{p}); err != nil {
+		t.Fatal(err)
+	}
+	for _, mark := range []string{"first", "second"} {
+		want.Home = paths.Canonical(t.TempDir())
+		want.Transcript = writeSessionReadOutput(t, p.Engine, want.Home, cwd, want.ID, mark, "findme", "answer")
+		if err := os.Symlink(want.Home, p.NativeHome+".new"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(p.NativeHome+".new", p.NativeHome); err != nil {
+			t.Fatal(err)
+		}
+		checkProfileHomeSearch(t, s, want)
+	}
+	// Another spelling of the same home keeps the warm index.
+	gen := s.sessions.SnapshotGeneration()
+	p.NativeHome = want.Home
+	if err := providers.ImportProfiles([]model.Profile{p}); err != nil {
+		t.Fatal(err)
+	}
+	checkProfileHomeSearch(t, s, want)
+	if waitVaultBodyScan(t, s).Generation != gen {
+		t.Error("same physical home triggered another scan")
+	}
+	// A pending vault refresh must not search a removed profile's files.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	gate := &vaultBodyScanGate{Context: s.ctx, entered: make(chan struct{}), release: make(chan struct{})}
+	s.ctx = gate
+	defer close(gate.release)
+	page := decodeVaultBody(t, vaultBodyRequest(s, "/api/sessions/vault?body=1&q=findme"))
+	if page.Total != 0 {
+		t.Errorf("vault searched a removed profile during refresh: %d hits", page.Total)
+	}
+	if _, list, err := s.sessionViewRows(t.Context(), workspace.Workspace{}, nil, false, "", false); err != nil || len(list) != 0 {
+		t.Errorf("completion still includes a removed profile: %d sessions, %v", len(list), err)
+	}
+}
+
+func TestResumePreviewAfterProfileHomeChange(t *testing.T) {
+	s, body, id, _, _ := savedLaunchFixture(t, "codex")
+	s.sessions = sessions.New(sessions.Options{CacheDir: t.TempDir()})
+	s.addProfileHomes()
+	if err := s.sessions.Scan(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	plan, refused := s.prepareSessionPreview(t.Context(), body, id)
+	if refused != nil {
+		t.Fatal(refused.err)
+	}
+	body.Source = sessions.SessionSource(plan.sess)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if _, refused := s.prepareSessionPreview(t.Context(), body, id); refused == nil || refused.err != sessions.ErrSourceChanged {
+		t.Errorf("preview still trusted the previous configuration's home: %+v", refused)
+	}
+}
+
+func TestSessionLookupAfterLoginHomeChange(t *testing.T) {
+	rg := rgtest.Require(t)
+	s := newSearchTestServer(t)
+	s.RG = func() string { return rg }
+	want := sessions.Session{Engine: "claude", ID: "same-id"}
+	cwd := t.TempDir()
+	for _, label := range []string{"first", "second"} {
+		home := paths.Canonical(t.TempDir())
+		s.LoginEnvPeek = func() ([]string, bool) { return []string{"HOME=" + home}, true }
+		want.Home = filepath.Join(home, ".claude")
+		want.Transcript = writeSessionReadOutput(t, want.Engine, want.Home, cwd, want.ID, label, "findme", "answer")
+		checkProfileHomeSearch(t, s, want)
+		row, ok, err := s.lookupSession(t.Context(), want.Engine, want.ID, "", "")
+		if !ok || err != nil || row.FirstPrompt != label {
+			t.Fatalf("login %s lookup: %+v, %v", label, row, err)
+		}
+	}
+}
 
 func TestSessionLookupAfterProfileImport(t *testing.T) {
 	if isolate(t) {

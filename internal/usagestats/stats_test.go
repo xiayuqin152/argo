@@ -418,9 +418,9 @@ func TestCodexSubagentCacheUpgrade(t *testing.T) {
 		t.Cleanup(svc.Close)
 		return svc
 	}
-	// With unchanged stamps, v7 may contain a copied parent charge and
-	// v8 may omit a cache split. Both need a fresh Codex scan.
-	for _, version := range []int{7, 8} {
+	// The compact Claude IDs remain usable across these versions. Codex
+	// indexes can contain inherited calls, replays or missing cache splits.
+	for _, version := range []int{7, 8, 9, 10, 11} {
 		old := readCacheFile(t, s.statePath)
 		old.Version = version
 		if version == 7 {
@@ -443,6 +443,9 @@ func TestCodexSubagentCacheUpgrade(t *testing.T) {
 			t.Fatalf("v%d: stale charge survived rebuild: %+v", version, got)
 		}
 		upgraded.Close()
+		if saved := readCacheFile(t, s.statePath); saved.Version != cacheVersion || len(saved.Files[other].IDs) != 1 {
+			t.Fatalf("v%d: missing upgraded header or compact Claude ID", version)
+		}
 	}
 	resumed := reopen()
 	scan(t, resumed)
@@ -464,6 +467,252 @@ func TestCodexSubagentCacheUpgrade(t *testing.T) {
 
 func codexUsageRecord(stamp, last, total string) string {
 	return `{"type":"event_msg","timestamp":"` + stamp + `","payload":{"type":"token_count","info":{"last_token_usage":` + last + `,"total_token_usage":` + total + `}}}` + "\n"
+}
+
+func TestCodexMissingPrefixOnRestart(t *testing.T) {
+	const at = "2026-11-02T00:00:01+08:00"
+	const sum = `{"input_tokens":17,"output_tokens":3,"cached_input_tokens":7,"cache_write_input_tokens":3}`
+	const split = `{"cached_input_tokens":3,"cache_write_input_tokens":1}`
+	amount := codexUsageRecord(at, `{"input_tokens":7,"output_tokens":1}`, sum)
+	detail := codexUsageRecord(at, split, sum)
+	estimate := codexUsageRecord(at, split, `{"input_tokens":17,"output_tokens":3}`)
+	input := codexUsageRecord(at, `{"input_tokens":7}`, sum)
+	output := codexUsageRecord(at, `{"output_tokens":1}`, sum)
+	cfg := writePriceConfig(t, `{"usage":{"pricing":{"B":{"input":11000000,"output":13000000,"cache_read":17000000,"cache_write":19000000}}}}`)
+	for _, tc := range []struct{ name, first, second string }{
+		{"split first", detail, amount},
+		{"amount first", amount, detail},
+		{"provisional input", estimate, amount},
+		{"input then output", estimate, input + output},
+		{"output then input", estimate, output + input},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, "sessions", "rollout-root.jsonl")
+			writeFile(t, path, codexMeta(at, "/b", "B")+tc.first)
+			s := newTestService(t, t.TempDir(), home, cfg)
+			scan(t, s)
+			s.Close()
+			saved := readCacheFile(t, s.statePath)
+			if saved.Version != cacheVersion || saved.Files[path].Codex == nil {
+				t.Fatal("missing cursor for the first observation")
+			}
+			appendFile(t, path, tc.second)
+			info, err := os.Stat(path)
+			if err != nil || classify(path, saved.Files[path], info, fixedNow().AddDate(0, 0, -30)) != actionAppend {
+				t.Fatalf("expected a current-version append, stat=%v", err)
+			}
+			for _, version := range []int{9, 10, 11, cacheVersion} {
+				// Reopen the same first observation for each version. The
+				// older versions must rebuild, the current one must resume.
+				saved.Version = version
+				data, err := json.Marshal(saved)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, s.statePath, string(data))
+				for pass := 0; pass < 2; pass++ {
+					s, err = New(s.opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					scan(t, s)
+					session, err := s.UsageOfFiles("codex", []string{path})
+					for _, b := range []Bucket{s.Summary(1).Totals, session.Bucket} {
+						if err != nil || b.Requests != 1 || b.Total != 8 || b.Input != 3 || b.Output != 1 ||
+							b.CacheRead != 3 || b.CacheWrite != 1 || b.Cost == nil || *b.Cost != 116 || b.CostPartial {
+							t.Fatalf("v%d pass %d: bill=%s err=%v", version, pass, line(b), err)
+						}
+					}
+					s.Close()
+					if pass == 1 && !s.lastCacheSave.IsZero() {
+						t.Fatalf("v%d: unchanged file was rebuilt", version)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCodexReplayAndLateRepricing(t *testing.T) {
+	const yesterday, today = "2026-11-01T23:59:59+08:00", "2026-11-02T00:00:01+08:00"
+	const raw = `{"input_tokens":10,"output_tokens":2}`
+	const b = `{"input_tokens":7,"output_tokens":1,"cached_input_tokens":3,"cache_write_input_tokens":1}`
+	const detail = `{"input_tokens":10,"output_tokens":2,"cached_input_tokens":4,"cache_write_input_tokens":2}`
+	const prices = `{"usage":{"pricing":{
+		"A":{"input":1000000,"output":2000000,"cache_read":3000000,"cache_write":5000000},
+		"B":{"input":11000000,"output":13000000,"cache_read":17000000,"cache_write":19000000}
+	}}}`
+	config := writePriceConfig(t, prices)
+	home := t.TempDir()
+	path := filepath.Join(home, "sessions", "rollout-root.jsonl")
+	numbered := func(n, record string) string { return `{"ordinal":` + n + "," + record[1:] }
+	writeFile(t, path, codexMeta(yesterday, "/a", "A")+numbered("5", codexUsageRecord(yesterday, raw, "null"))+codexTurn(today, "/b", "B"))
+	s := newTestService(t, t.TempDir(), home, config)
+	check := func(requests, total int64, aCost, bCost float64) {
+		t.Helper()
+		scan(t, s)
+		d := s.Summary(2)
+		session, err := s.UsageOfFiles("codex", []string{path})
+		if err != nil || d.Daily[0].Requests != 1 || d.Daily[0].Cost == nil || *d.Daily[0].Cost != aCost ||
+			bCost != 0 && (d.Today.Cost == nil || *d.Today.Cost != bCost) {
+			t.Fatalf("daily charges %s err=%v", line(d.Daily), err)
+		}
+		for _, v := range []Bucket{d.Totals, session.Bucket} {
+			if v.Requests != requests || v.Total != total || v.Cost == nil || *v.Cost != aCost+bCost || v.CostPartial {
+				t.Fatalf("unexpected bill %s", line(v))
+			}
+		}
+	}
+	check(1, 12, 14, 0)
+	// The first call gains a total only after B has already advanced.
+	// Replaying both must preserve their models and the higher balance.
+	second := numbered("7", codexUsageRecord(today, b, `{"total_tokens":20}`))
+	appendFile(t, path, second)
+	check(2, 20, 14, 116)
+	appendFile(t, path, numbered("5", codexUsageRecord(today, raw, raw))+
+		second+
+		numbered("8", codexUsageRecord(today, raw, raw))+codexUsageRecord(today, b, `{"total_tokens":28}`))
+	check(3, 28, 14, 232)
+	s.Close()
+	var err error
+	s, err = New(s.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	late := `{"type":"token_usage_record","timestamp":"` + today + `","payload":{"response_id":"a","usage":` + detail + `,"thread_token_usage":{"total_tokens":12}}}` + "\n"
+	appendFile(t, path, late+late)
+	check(3, 28, 30, 232)
+	replaceFileKeepingMTime(t, config, strings.Replace(prices, `"cache_read":3000000`, `"cache_read":7000000`, 1))
+	check(3, 28, 46, 232)
+	appendFile(t, path, `{"type":"token_usage_record","payload":{"response_id":"a","usage":{"cached_input_tokens":0}}}`+"\n")
+	check(3, 28, 22, 232)
+}
+
+func TestCodexSparseOrdinalRestartAndAnonymousReplay(t *testing.T) {
+	const at = "2026-11-02T00:00:01+08:00"
+	const a = `{"input_tokens":10,"output_tokens":2,"cached_input_tokens":4,"cache_write_input_tokens":2}`
+	const b = `{"input_tokens":7,"output_tokens":1,"cached_input_tokens":3,"cache_write_input_tokens":1}`
+	cfg := writePriceConfig(t, `{"usage":{"pricing":{
+		"A":{"input":1000000,"output":2000000,"cache_read":3000000,"cache_write":5000000},
+		"B":{"input":11000000,"output":13000000,"cache_read":17000000,"cache_write":19000000}
+	}}}`)
+	numbered := func(n, record string) string { return `{"ordinal":` + n + "," + record[1:] }
+
+	t.Run("sparse ordinal 5 7 5 across restart", func(t *testing.T) {
+		home := t.TempDir()
+		path := filepath.Join(home, "sessions", "rollout-root.jsonl")
+		five := numbered("5", codexUsageRecord(at, a, "null"))
+		seven := numbered("7", codexUsageRecord(at, b, "null"))
+		nine := numbered("9", codexUsageRecord(at, a, "null")) // identical amounts, independent call
+		writeFile(t, path, codexMeta(at, "/a", "A")+five+codexTurn(at, "/b", "B")+seven)
+		s := newTestService(t, t.TempDir(), home, cfg)
+		scan(t, s)
+		s.Close()
+		appendFile(t, path, five)
+		reopened, err := New(s.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		scan(t, reopened)
+		session, err := reopened.UsageOfFiles("codex", []string{path})
+		for _, got := range []Bucket{reopened.Summary(1).Totals, session.Bucket} {
+			if err != nil || got.Requests != 2 || got.Total != 20 || got.Cost == nil || *got.Cost != 146 || got.CostPartial {
+				t.Fatalf("after 5,7,5 restart: bill=%s err=%v", line(got), err)
+			}
+		}
+		// An independent call with identical amounts on a fresh ordinal must not be merged.
+		appendFile(t, path, codexTurn(at, "/a", "A")+nine)
+		scan(t, reopened)
+		if got := reopened.Summary(1).Totals; got.Requests != 3 || got.Total != 32 || got.Cost == nil || *got.Cost != 176 {
+			t.Fatalf("independent identical call merged: %s", line(got))
+		}
+	})
+
+	t.Run("three anonymous replays across restart", func(t *testing.T) {
+		home := t.TempDir()
+		path := filepath.Join(home, "sessions", "rollout-anon.jsonl")
+		first := codexUsageRecord(at, a, a)
+		second := codexUsageRecord(at, b, `{"total_tokens":20}`)
+		third := codexUsageRecord(at, b, `{"total_tokens":28}`)
+		writeFile(t, path, codexMeta(at, "/a", "A")+first+codexTurn(at, "/b", "B")+second+third)
+		s := newTestService(t, t.TempDir(), home, cfg)
+		scan(t, s)
+		s.Close()
+		appendFile(t, path, first+second+third)
+		reopened, err := New(s.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		scan(t, reopened)
+		session, err := reopened.UsageOfFiles("codex", []string{path})
+		for _, got := range []Bucket{reopened.Summary(1).Totals, session.Bucket} {
+			if err != nil || got.Requests != 3 || got.Total != 28 || got.Cost == nil || *got.Cost != 262 || got.CostPartial {
+				t.Fatalf("anonymous replay doubled: bill=%s err=%v", line(got), err)
+			}
+		}
+	})
+
+	t.Run("v11 stale 20-token missing-prefix cache upgrades without append", func(t *testing.T) {
+		home := t.TempDir()
+		path := filepath.Join(home, "sessions", "rollout-prefix.jsonl")
+		const sum = `{"input_tokens":17,"output_tokens":3,"cached_input_tokens":7,"cache_write_input_tokens":3}`
+		detail := codexUsageRecord(at, `{"cached_input_tokens":3,"cache_write_input_tokens":1}`, sum)
+		amount := codexUsageRecord(at, `{"input_tokens":7,"output_tokens":1}`, sum)
+		writeFile(t, path, codexMeta(at, "/b", "B")+detail+amount)
+		s := newTestService(t, t.TempDir(), home, cfg)
+		scan(t, s)
+		s.Close()
+		// Corrupt the saved cache as an old v11 index that misbilled 20 tokens.
+		saved := readCacheFile(t, s.statePath)
+		saved.Version = 11
+		saved.Files[path].Buckets[0].Input = 13
+		saved.Files[path].Buckets[0].Output = 3
+		raw, err := json.Marshal(saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, s.statePath, string(raw))
+		upgraded, err := New(s.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer upgraded.Close()
+		scan(t, upgraded)
+		if got := upgraded.Summary(1).Totals; got.Requests != 1 || got.Total != 8 || got.Input != 3 || got.Output != 1 ||
+			got.CacheRead != 3 || got.CacheWrite != 1 || got.Cost == nil || *got.Cost != 116 {
+			t.Fatalf("stale v11 20-token entry survived upgrade: %s", line(got))
+		}
+	})
+
+	t.Run("resumed same-total response correction", func(t *testing.T) {
+		home := t.TempDir()
+		path := filepath.Join(home, "sessions", "rollout-same-total.jsonl")
+		resp := func(id, usage string) string {
+			return `{"type":"token_usage_record","timestamp":"` + at + `","payload":{"response_id":"` + id + `","usage":` + usage + `,"thread_token_usage":{"total_tokens":12}}}` + "\n"
+		}
+		writeFile(t, path, codexMeta(at, "/a", "A")+resp("one", a)+resp("two", a))
+		s := newTestService(t, t.TempDir(), home, cfg)
+		scan(t, s)
+		if got := s.Summary(1).Totals; got.Requests != 2 || got.CacheRead != 8 || got.Cost == nil || *got.Cost != 60 {
+			t.Fatalf("initial same-total: %s", line(got))
+		}
+		s.Close()
+		appendFile(t, path, resp("one", `{"cached_input_tokens":0}`))
+		reopened, err := New(s.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		scan(t, reopened)
+		// Clearing "one"'s 4 cache reads moves 4 tokens from 3->1 (-8), leaving "two" intact: 60 -> 52.
+		if got := reopened.Summary(1).Totals; got.Requests != 2 || got.CacheRead != 4 || got.Cost == nil || *got.Cost != 52 {
+			t.Fatalf("same-total resumed correction lost: %s", line(got))
+		}
+	})
 }
 
 func TestCodexFlatCursorUpgrade(t *testing.T) {

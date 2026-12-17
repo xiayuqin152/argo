@@ -480,6 +480,9 @@ type Entry struct {
 	Origin          EntryOrigin `json:"-"`
 	// Interrupted is retained on the prompt after the agent moves on.
 	Interrupted bool `json:"-"`
+	// Call identifies a single invocation across snapshots. Its native
+	// ID, timestamp and display text can all be reused.
+	Call *ToolCall `json:"-"`
 	// Failed marks a step whose latest call returned an error (FT7-03).
 	Failed bool `json:"failed,omitempty"`
 	// Ended marks a step whose latest call has a recorded result, so a step
@@ -760,7 +763,8 @@ func (a *Agent) AddSCMBuilds(call string, at time.Time, builds []SCMBuild) {
 // exit code or failed status). A background start's result only says it
 // started, so it stays running (Done false). ExitCode is set when the CLI reports one (Codex).
 type Command struct {
-	ID         string // native call or item id
+	ID         string    // native call or item id
+	Call       *ToolCall `json:"-"`
 	Command    string
 	Cwd        string
 	Started    time.Time
@@ -878,32 +882,23 @@ const maxSearches = 20
 // Unsearched marks the step of a WebSearch call that ran no search.
 const Unsearched = "（没有真正搜索）"
 
-// NoteSearch records a WebSearch result at `at` for the call made at callAt,
-// whose step text was text. A call that ran no search gets Unsearched on its
-// step, and on the activity line while that is still this call.
-func (a *Agent) NoteSearch(id, text string, callAt, at time.Time, ran bool) {
-	for _, s := range a.WebSearch.Recent {
-		if s.ID == id {
-			return
-		}
-	}
+// NoteSearch receives each resolved WebSearch invocation once.
+func (a *Agent) NoteSearch(call *ToolCall, at time.Time, ran bool) {
 	a.WebSearch.Known++
-	a.WebSearch.Recent = appendBounded(a.WebSearch.Recent, Search{ID: id, At: at, Ran: ran}, maxSearches)
+	a.WebSearch.Recent = appendBounded(a.WebSearch.Recent, Search{ID: call.ID, At: at, Ran: ran}, maxSearches)
 	if ran {
 		return
 	}
 	a.WebSearch.Empty++
-	text = OneLine(text)
-	step := ClipMasked(text, 160)
-	marked := ClipMasked(text, 160-utf8.RuneCountInString(Unsearched)) + Unsearched
+	marked := ClipMasked(call.Activity, 160-utf8.RuneCountInString(Unsearched)) + Unsearched
 	for i := len(a.Steps) - 1; i >= 0; i-- {
-		if a.Steps[i].Time.Equal(callAt) && a.Steps[i].Text == step {
+		if a.Steps[i].Call == call {
 			a.Steps[i].Text = marked
+			if i == len(a.Steps)-1 && a.ActivityAt.Equal(call.At) && a.Activity == call.Activity {
+				a.Activity = marked
+			}
 			break
 		}
-	}
-	if a.ActivityAt.Equal(callAt) && a.Activity == step {
-		a.Activity = marked
 	}
 }
 
@@ -915,7 +910,7 @@ type BackgroundTask struct {
 	Output string
 }
 
-// ToolCall is a tool call that has started and not yet returned.
+// ToolCall identifies one invocation of a tool.
 type ToolCall struct {
 	ID       string // native tool use / call id; "" when the record has none
 	Name     string
@@ -1171,16 +1166,25 @@ func (a *Agent) NoteHook(at time.Time) {
 
 // Act records the agent's latest native action.
 func (a *Agent) Act(text string, at time.Time) {
+	a.ActTool(nil, text, at)
+}
+
+// ActTool keeps separate invocations even when their activity labels coincide.
+func (a *Agent) ActTool(call *ToolCall, text string, at time.Time) {
 	text = OneLine(text)
-	if text == "" || at.Before(a.ActivityAt) {
+	if text == "" || call == nil && at.Before(a.ActivityAt) {
 		return
 	}
-	a.Activity = ClipMasked(text, 160)
-	a.ActivityAt = at
-	if n := len(a.Steps); n > 0 && a.Steps[n-1].Text == a.Activity {
+	text = ClipMasked(text, 160)
+	if !at.Before(a.ActivityAt) {
+		a.Activity, a.ActivityAt = text, at
+	}
+	if call != nil {
+		call.Activity, call.At = text, at
+	} else if n := len(a.Steps); n > 0 && a.Steps[n-1].Call == nil && a.Steps[n-1].Text == text {
 		return // polling the same action again is not a new step
 	}
-	a.Steps = appendBounded(a.Steps, Entry{Time: at, Role: "step", Text: a.Activity}, MaxSteps)
+	a.Steps = appendBounded(a.Steps, Entry{Time: at, Role: "step", Text: text, Call: call}, MaxSteps)
 }
 
 // MaxSteps bounds the actions each agent keeps; the snapshot holds every
@@ -1189,7 +1193,7 @@ const MaxSteps = 60
 
 // Effect is one command with an outside or irreversible effect.
 type Effect struct {
-	ID     string // native tool call id; replays of the same call update it
+	ID     string // stable command identity; replays of the same call update it
 	At     time.Time
 	Kind   string // "external" or "destructive"
 	What   string // what it does, e.g. 强制推送
@@ -1222,7 +1226,8 @@ func (a *Agent) FailEffect(id string) {
 
 // ToolResult is how one tool call ended.
 type ToolResult struct {
-	Text string // the call's activity, as Act describes it
+	Call *ToolCall `json:"-"`
+	Text string    // the call's activity, as Act describes it
 	// Action tells apart calls that Text describes alike (「看 git diff」 for
 	// every git diff): an opaque key of what the call was given, its
 	// arguments and directory (ActionKey). 原地打转 counts the failures of one
@@ -1252,19 +1257,27 @@ func ActionKey(parts ...string) string {
 	return strconv.FormatUint(h.Sum64(), 36)
 }
 
-// Result records how a call ended and marks the latest step with its text
-// ended, failed or not.
+// Result records how a call ended and marks the corresponding step.
 func (a *Agent) Result(r ToolResult) {
 	r.Text = ClipMasked(OneLine(r.Text), 160)
 	r.Error = ClipMasked(OneLine(r.Error), 200)
 	if r.Text == "" {
 		return
 	}
-	text, failed := r.Text, r.Failed
 	a.Results = appendBounded(a.Results, r, MaxResults)
+	a.EndStep(r)
+}
+
+// Matches uses the activity label only for providers without invocation references.
+func (r ToolResult) Matches(call *ToolCall, text string) bool {
+	return r.Call == call && (call != nil || r.Text == text)
+}
+
+// EndStep also updates a historical copy after the live step was evicted.
+func (a *Agent) EndStep(r ToolResult) {
 	for i := len(a.Steps) - 1; i >= 0; i-- {
-		if a.Steps[i].Text == text {
-			a.Steps[i].Failed, a.Steps[i].Ended = failed, true
+		if s := &a.Steps[i]; r.Matches(s.Call, s.Text) {
+			s.Failed, s.Ended = r.Failed, true
 			return
 		}
 	}

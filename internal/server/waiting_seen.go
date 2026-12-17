@@ -93,11 +93,7 @@ func (s *Server) manualWaitingIDs(ctx context.Context, info ptyd.Info, u *termin
 	if u.State != string(state.Waiting) {
 		return ids
 	}
-	session := ""
-	if u.Session != nil {
-		session = u.Session.ID
-	}
-	m := model.Manifest{ID: "unmanaged:" + info.ID, LaunchID: owner, RootSessionID: session}
+	m := model.Manifest{ID: "unmanaged:" + info.ID, LaunchID: owner, RootSessionID: u.Session.key()}
 	if snap != nil {
 		for _, a := range snap.Agents {
 			if a.Ask != nil && !a.Status.Ended() {

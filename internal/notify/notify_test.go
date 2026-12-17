@@ -1214,6 +1214,20 @@ func TestScheduledOriginTaskDoesNotSendTaskEvent(t *testing.T) {
 	waitNone(t, f.ch, 150*time.Millisecond)
 }
 
+func TestRaceMessageKeepsSelectedWorkspace(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	s := &Service{opts: Options{
+		Now:           time.Now,
+		WorkspaceName: func(id string) string { return "default" },
+		WorkspaceOf:   func(string) (string, string) { return "first", "other" },
+	}}
+	s.cfg.PublicURL = "https://argo.example"
+	m, ok := s.raceMessage(providers.RaceTally{ID: "batch", WorkspaceID: "selected", Repo: "shared", Members: 2, Success: 2})
+	if !ok || m.WS != "selected" || m.URL != "https://argo.example/?ws=selected&race=batch" || !strings.Contains(m.Title, "default") {
+		t.Fatalf("race message: %+v", m)
+	}
+}
+
 // FT56-03: the members' completions merge into one summary that links to the
 // comparison; a member that fails still notifies on its own.
 func TestRaceMembersMergeIntoOneSummaryButAFailureStillNotifies(t *testing.T) {

@@ -223,7 +223,7 @@ func (q *runQueue) pastedSent(ctx context.Context, t target) (check pastedCheck,
 	check.sent, check.edited = seen, edited
 	// Do not advance past a receipt until pastedOut commits it.
 	if !seen {
-		check.changed = mark.Offset != scanned.Offset
+		check.changed = mark.Offset != scanned.Offset || mark.Anchor != scanned.Anchor
 		*cur.Pasted = scanned
 	}
 	return check, true
@@ -253,7 +253,12 @@ func (q *runQueue) scanPasted(ctx context.Context, t target, mark pastedMark, te
 		return mark, false, false, nil
 	}
 	// syncPastedOwner pins the first available record under q.mu.
-	if st := statStamp(mark.Path); !st.ok || st.transcriptID() != mark.File || st.size < mark.Offset {
+	st := statStamp(mark.Path)
+	if !st.ok || st.transcriptID() != mark.File {
+		return mark, false, false, nil
+	}
+	if st.size < mark.Offset {
+		mark.Anchor = queueAnchor{At: mark.Offset}
 		return mark, false, false, nil
 	}
 	seen, edited, next, err := mark.scanPrompt(text, inputs)
@@ -272,6 +277,13 @@ func (q *runQueue) scanPasted(ctx context.Context, t target, mark pastedMark, te
 	// A paste that predates the rollout cannot have an earlier keyboard
 	// echo. Retain zero on disk too, even after reading control records.
 	if mark.Engine != "codex" || mark.Offset != 0 && len(inputs) == 0 && !seen {
+		if next > mark.Offset && !seen {
+			if mark.progress != nil && mark.progress.cursor.At == next {
+				mark.Anchor = mark.progress.cursor
+			} else {
+				mark.Anchor = queueAnchorAt(mark.Path, next)
+			}
+		}
 		mark.Offset = next
 	}
 	return mark, seen, edited, err

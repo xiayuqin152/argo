@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -35,48 +35,15 @@ func TestQuestionReplyFailedWriteKeepsReminder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			socket := filepath.Join(filepath.Dir(e.home), "failed-reply.sock")
-			ln, err := net.Listen("unix", socket)
-			if err != nil {
-				t.Fatal(err)
-			}
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				for {
-					conn, err := ln.Accept()
-					if err != nil {
-						return
+			client := replyTestPTY(t, terms, func(req ptyd.Request) error {
+				if partial && len(req.Data) > 0 {
+					if err := e.s.PTY.Input(req.ID, req.Data[:1]); err != nil {
+						t.Error(err)
 					}
-					func() {
-						defer conn.Close()
-						conn.SetDeadline(time.Now().Add(5 * time.Second))
-						if _, _, err := ptyd.ReadFrame(conn); err != nil {
-							return
-						}
-						ptyd.WriteJSON(conn, ptyd.Response{OK: true, Version: ptyd.Version})
-						_, data, err := ptyd.ReadFrame(conn)
-						if err != nil {
-							return
-						}
-						var req ptyd.Request
-						if json.Unmarshal(data, &req) != nil {
-							return
-						}
-						switch req.Op {
-						case "list":
-							ptyd.WriteJSON(conn, ptyd.Response{OK: true, Terminals: terms})
-						case "input":
-							if partial && len(req.Data) > 0 {
-								_ = e.s.PTY.Input(req.ID, req.Data[:1])
-							}
-							ptyd.WriteJSON(conn, ptyd.Response{Error: "fixture PTY write failed"})
-						}
-					}()
 				}
-			}()
-			t.Cleanup(func() { ln.Close(); <-done })
-			s := &Server{PTY: &ptyd.Client{Socket: socket}, agents: e.s.agents}
+				return errors.New("fixture PTY write failed")
+			})
+			s := &Server{PTY: client, agents: e.s.agents}
 			data, _ := json.Marshal(replyBody(q, "a longer free-text answer"))
 			r := httptest.NewRequest(http.MethodPost, "/api/agents/"+m.ID+"/reply", bytes.NewReader(data))
 			r.SetPathValue("run", m.ID)
@@ -137,7 +104,7 @@ func TestWaitingView(t *testing.T) {
 func TestManualWaitingAcknowledgement(t *testing.T) {
 	at := time.Date(2026, 11, 13, 1, 2, 3, 0, time.UTC)
 	info := ptyd.Info{ID: "terminal"}
-	u := &terminalUnmanaged{State: "waiting", StateAt: at, Session: &unmanagedSession{ID: "session-1"}}
+	u := &terminalUnmanaged{State: "waiting", StateAt: at, Session: &unmanagedSession{ID: "session-1", Source: "first-home"}}
 	snap := model.Snapshot{Agents: []model.Agent{{ID: "lead", Status: model.Active, Ask: &model.Ask{Kind: "question", ID: "q1", Text: "Same text", At: at}}}}
 	s := &Server{}
 	ids := s.manualWaitingIDs(context.Background(), info, u, "pid-1:start-1", &snap)
@@ -154,7 +121,7 @@ func TestManualWaitingAcknowledgement(t *testing.T) {
 	if got := observations.waiting("another-terminal", ids, nil); !reflect.DeepEqual(got, ids) {
 		t.Fatalf("read mark leaked to another terminal: %v", got)
 	}
-	for _, change := range []string{"native-call", "process", "session"} {
+	for _, change := range []string{"native-call", "process", "session", "source"} {
 		t.Run(change, func(t *testing.T) {
 			owner := "pid-1:start-1"
 			native, other := snap, *u
@@ -168,6 +135,11 @@ func TestManualWaitingAcknowledgement(t *testing.T) {
 				owner = "pid-1:start-2"
 			case "session":
 				other.Session = &unmanagedSession{ID: "session-2"}
+			case "source":
+				other.Session = &unmanagedSession{ID: u.Session.ID, Source: "other-home"}
+				if fingerprintUnmanaged("", u) == fingerprintUnmanaged("", &other) {
+					t.Error("same-ID source switch did not invalidate the terminal")
+				}
 			}
 			newIDs := s.manualWaitingIDs(context.Background(), info, &other, owner, &native)
 			if reflect.DeepEqual(ids, newIDs) {

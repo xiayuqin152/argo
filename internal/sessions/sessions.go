@@ -135,8 +135,13 @@ type Index struct {
 	extraClaude []string // additional homes from AddHome, independent of profile edits
 	extraCodex  []string
 
-	profileClaude []string
-	profileCodex  []string
+	profileClaude  []string
+	profileCodex   []string
+	scannedClaude  []string // physical homes of the last completed scan
+	scannedCodex   []string
+	scanningClaude []string // physical homes of the currently running scan
+	scanningCodex  []string
+	homesGen       uint64 // bumped when profile or extra homes change
 	// unsaved marks states Touch advanced; the next scan persists them.
 	unsaved bool
 
@@ -353,10 +358,47 @@ func (ix *Index) Lookup(ctx context.Context, engine, id string, selections ...Se
 	return Select(matches, engine, id, selection)
 }
 
-// SetProfileHomes replaces only the directories supplied by the current
-// profile configuration. A launch may have registered a home independently.
-func (ix *Index) SetProfileHomes(profiles []model.Profile) {
+// HomeSet is a single resolved snapshot of the index's physical native homes.
+type HomeSet struct {
+	Claude  []string
+	Codex   []string
+	Changed bool
+}
+
+// Has checks that a session's physical home belongs to this resolved set.
+func (h HomeSet) Has(s Session) bool {
+	return s.inHomes(h.Claude, h.Codex)
+}
+
+// Filter drops withdrawn sources from a snapshot copy without re-resolving
+// symlinks on disk.
+func (h HomeSet) Filter(list []Session) []Session {
+	return slices.DeleteFunc(list, func(s Session) bool { return !h.Has(s) })
+}
+
+// Select chooses a snapshot row and verifies its physical home against h.
+func (h HomeSet) Select(list []Session, engine, id string, selection Selection) (Session, bool, error) {
+	s, ok, err := Select(list, engine, id, selection)
+	if ok && !h.Has(s) {
+		return Session{}, false, ErrSourceChanged
+	}
+	return s, ok, err
+}
+
+// SetProfileHomes replaces the current configuration and login directories,
+// keeping independently registered launches. It returns the resolved physical
+// homes and reports whether the snapshot needs a scan before searching. A
+// symlink can move without a config edit.
+func (ix *Index) SetProfileHomes(profiles []model.Profile, env []string) HomeSet {
 	var claude, codex []string
+	if len(env) != 0 {
+		if c, _ := providers.NativeHomePath(model.Profile{Engine: "claude"}, env); filepath.IsAbs(c) {
+			claude = append(claude, c)
+		}
+		if x, _ := providers.NativeHomePath(model.Profile{Engine: "codex"}, env); filepath.IsAbs(x) {
+			codex = append(codex, x)
+		}
+	}
 	for _, p := range profiles {
 		if !filepath.IsAbs(p.NativeHome) {
 			continue
@@ -369,18 +411,34 @@ func (ix *Index) SetProfileHomes(profiles []model.Profile) {
 		}
 	}
 	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	if slices.Equal(claude, ix.profileClaude) && slices.Equal(codex, ix.profileCodex) {
-		return
+	if !slices.Equal(claude, ix.profileClaude) || !slices.Equal(codex, ix.profileCodex) {
+		ix.profileClaude, ix.profileCodex = claude, codex
+		ix.homesGen++
 	}
-	// Declaring a profile for the default home changes the command, not
-	// the set of files. Keep a completed scan available for cleanup plans.
-	beforeClaude, beforeCodex := ix.homes()
-	ix.profileClaude, ix.profileCodex = claude, codex
-	afterClaude, afterCodex := ix.homes()
-	if !slices.Equal(beforeClaude, afterClaude) || !slices.Equal(beforeCodex, afterCodex) {
-		ix.InvalidateVault()
+	gen := ix.homesGen
+	rawClaude, rawCodex := ix.rawHomesLocked()
+	ix.mu.Unlock()
+
+	resolvedClaude, resolvedCodex := dedupe(rawClaude), dedupe(rawCodex)
+
+	ix.mu.Lock()
+	changed := !slices.Equal(resolvedClaude, ix.scannedClaude) || !slices.Equal(resolvedCodex, ix.scannedCodex)
+	if ix.homesGen == gen {
+		// A reader joining an unchanged scan still sees the previous homes.
+		// Only mark dirty when no scan is running and the published homes
+		// differ, or when a running scan targets different physical homes.
+		ix.vaultMu.Lock()
+		if ix.vaultScan == nil {
+			if changed {
+				ix.vaultDirty = true
+			}
+		} else if !slices.Equal(resolvedClaude, ix.scanningClaude) || !slices.Equal(resolvedCodex, ix.scanningCodex) {
+			ix.vaultDirty = true
+		}
+		ix.vaultMu.Unlock()
 	}
+	ix.mu.Unlock()
+	return HomeSet{Claude: resolvedClaude, Codex: resolvedCodex, Changed: changed}
 }
 
 // AddHome registers an additional native home for the lifetime of the index.
@@ -396,10 +454,12 @@ func (ix *Index) AddHome(engine, home string) {
 	case "claude":
 		if !slices.Contains(ix.extraClaude, home) {
 			ix.extraClaude = append(ix.extraClaude, home)
+			ix.homesGen++
 		}
 	case "codex":
 		if !slices.Contains(ix.extraCodex, home) {
 			ix.extraCodex = append(ix.extraCodex, home)
+			ix.homesGen++
 		}
 	}
 }
@@ -423,8 +483,10 @@ func (ix *Index) Scan(ctx context.Context) error {
 func (ix *Index) scanGated(ctx context.Context) (scanErr error) {
 	ix.beginVaultScan()
 	claudeHomes, codexHomes := ix.homes()
+	ix.scanningClaude, ix.scanningCodex = claudeHomes, codexHomes
 	cache, err := ix.cacheLocation()
 	if err != nil {
+		ix.scanningClaude, ix.scanningCodex = nil, nil
 		ix.endVaultScan(err)
 		return err
 	}
@@ -440,11 +502,15 @@ func (ix *Index) scanGated(ctx context.Context) (scanErr error) {
 		unsaved = saveCache(cache, next) != nil
 	}
 	ix.mu.Lock()
-	defer func() { ix.endVaultScan(scanErr) }()
+	defer func() {
+		ix.scanningClaude, ix.scanningCodex = nil, nil
+		ix.endVaultScan(scanErr)
+	}()
 	if workErr != nil {
 		return workErr
 	}
 	ix.states = next
+	ix.scannedClaude, ix.scannedCodex = claudeHomes, codexHomes
 	ix.publishVault(next)
 	if dirty {
 		ix.unsaved = unsaved
@@ -455,8 +521,12 @@ func (ix *Index) scanGated(ctx context.Context) (scanErr error) {
 // scanLocked is the synchronous scan helper used by white-box tests.
 func (ix *Index) scanLocked(ctx context.Context) (scanErr error) {
 	ix.beginVaultScan()
-	defer func() { ix.endVaultScan(scanErr) }()
+	defer func() {
+		ix.scanningClaude, ix.scanningCodex = nil, nil
+		ix.endVaultScan(scanErr)
+	}()
 	claudeHomes, codexHomes := ix.homes()
+	ix.scanningClaude, ix.scanningCodex = claudeHomes, codexHomes
 	cache, err := ix.cacheLocation()
 	if err != nil {
 		return err
@@ -468,6 +538,7 @@ func (ix *Index) scanLocked(ctx context.Context) (scanErr error) {
 		return err
 	}
 	ix.states = next
+	ix.scannedClaude, ix.scannedCodex = claudeHomes, codexHomes
 	ix.publishVault(next)
 	if dirty {
 		// A cache failure must not hide the sessions; unsaved makes the next
@@ -897,18 +968,34 @@ func recordOf(engine, home, path string) bool {
 // Homes combines default, environment, launch and current profile homes.
 func (ix *Index) Homes() (claude, codex []string) {
 	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	return ix.homes()
+	rawClaude, rawCodex := ix.rawHomesLocked()
+	ix.mu.Unlock()
+	return dedupe(rawClaude), dedupe(rawCodex)
+}
+
+// HomeSet resolves the registered homes once for repeated membership checks.
+func (ix *Index) HomeSet() HomeSet {
+	claude, codex := ix.Homes()
+	return HomeSet{Claude: claude, Codex: codex}
 }
 
 // HasHome checks that a snapshot's physical home is still registered.
 func (ix *Index) HasHome(s Session) bool {
-	claude, codex := ix.Homes()
+	return ix.HomeSet().Has(s)
+}
+
+// FilterHomes drops withdrawn sources from a snapshot copy while a new
+// scan is pending. Resolve the directories once for the whole list.
+func (ix *Index) FilterHomes(list []Session) []Session {
+	return ix.HomeSet().Filter(list)
+}
+
+func (s Session) inHomes(claude, codex []string) bool {
 	return s.Engine == "claude" && slices.Contains(claude, s.Home) ||
 		s.Engine == "codex" && slices.Contains(codex, s.Home)
 }
 
-func (ix *Index) homes() (claude, codex []string) {
+func (ix *Index) rawHomesLocked() (claude, codex []string) {
 	claude = append([]string(nil), ix.opts.ClaudeHomes...)
 	codex = append([]string(nil), ix.opts.CodexHomes...)
 	// Leave link/.. intact until dedupe resolves the directory on disk.
@@ -932,7 +1019,12 @@ func (ix *Index) homes() (claude, codex []string) {
 	codex = append(codex, ix.extraCodex...)
 	claude = append(claude, ix.profileClaude...)
 	codex = append(codex, ix.profileCodex...)
-	return dedupe(claude), dedupe(codex)
+	return claude, codex
+}
+
+func (ix *Index) homes() (claude, codex []string) {
+	rawClaude, rawCodex := ix.rawHomesLocked()
+	return dedupe(rawClaude), dedupe(rawCodex)
 }
 
 // dedupe returns each home once, as an absolute canonical path. A home is
@@ -942,9 +1034,14 @@ func (ix *Index) homes() (claude, codex []string) {
 // session and refuse. SessionDir also resolves the nearest existing ancestor
 // for a home that does not exist yet.
 func dedupe(homes []string) []string {
-	seen := map[string]bool{}
+	seenRaw := make(map[string]bool, len(homes))
+	seen := make(map[string]bool, len(homes))
 	out := make([]string, 0, len(homes))
 	for _, home := range homes {
+		if home == "" || seenRaw[home] {
+			continue
+		}
+		seenRaw[home] = true
 		home = providers.SessionDir(home)
 		if home == "" || seen[home] {
 			continue

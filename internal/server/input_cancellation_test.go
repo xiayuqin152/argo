@@ -542,7 +542,16 @@ func TestTerminalAttemptCanceledDuringInputStartup(t *testing.T) {
 // Cancel the input connection after the final identity check, while the
 // daemon is still answering hello. No key may reach the command line.
 func TestControlKeyCanceledDuringHello(t *testing.T) {
-	for _, action := range []string{"manual-dialog", "managed-dialog", "manual-interrupt", "managed-interrupt", "reply"} {
+	testControlDuringHello(t, false)
+}
+
+// A new conversation can reuse the terminal, launch and even transcript path.
+func TestControlInputRechecksSessionDuringHello(t *testing.T) {
+	testControlDuringHello(t, true)
+}
+
+func testControlDuringHello(t *testing.T, rebind bool) {
+	for _, action := range []string{"manual-dialog", "managed-dialog", "manual-interrupt", "managed-interrupt", "reply", "manual-input", "managed-input"} {
 		t.Run(action, func(t *testing.T) {
 			s, m, term := managedInputFixture(t)
 			s.submitLocks = map[string]*submitLock{term.ID: {}}
@@ -550,16 +559,27 @@ func TestControlKeyCanceledDuringHello(t *testing.T) {
 			close(ready)
 			s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
 			mux, path, body := http.NewServeMux(), "/"+term.ID, map[string]any{}
-			manual := strings.HasPrefix(action, "manual")
-			if manual {
+			var pathToReplace string
+			if strings.HasPrefix(action, "manual") {
 				term.Agent = nil
 				term.PID = os.Getpid()
 				body["target"] = stubManualModel(t)
+				if rebind {
+					_, _, _, _, pathToReplace = chatLiveUnmanagedIdentity(s, term)
+					write(t, pathToReplace+".new", "{}\n")
+				}
 			}
-			var screenRead, checked atomic.Bool
+			var armed, changed atomic.Bool
 			var writes atomic.Int32
 			screen := busyScreen
 			switch action {
+			case "manual-input", "managed-input":
+				if term.Agent != nil {
+					body["target"] = managedOrigin(m)
+				}
+				body["data"], body["submit"] = "message", true
+				screen = promptScreen
+				mux.HandleFunc("POST /{id}", s.inputTerminal)
 			case "manual-dialog", "managed-dialog":
 				screen = ptyd.Screen{Lines: []string{"Options", "esc to close"}}
 				mux.HandleFunc("POST /{id}", s.cancelTerminalDialog)
@@ -587,21 +607,30 @@ func TestControlKeyCanceledDuringHello(t *testing.T) {
 				if writes.Load() > 0 {
 					return idleScreen, nil
 				}
-				screenRead.Store(true)
-				checked.Store(!manual) // manual targets are rechecked after reading
+				armed.Store(true)
 				return screen, nil
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
-				if checked.Load() {
-					cancel()
+				if armed.Load() && changed.CompareAndSwap(false, true) {
+					if !rebind {
+						cancel()
+					} else if pathToReplace != "" {
+						if err := os.Rename(pathToReplace+".new", pathToReplace); err != nil {
+							t.Error(err)
+						}
+					} else if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: "resumed"}); err != nil {
+						t.Error(err)
+					}
 				}
 				return &ptyd.Response{OK: true, Version: ptyd.Version}
 			}, func(req ptyd.Request) ptyd.Response {
 				switch req.Op {
 				case "get":
-					checked.Store(screenRead.Load() || action == "reply")
+					if action == "reply" || action == "manual-interrupt" {
+						armed.Store(true)
+					}
 				case "input", "input-agent":
 					writes.Add(1)
 				case "list":
@@ -611,8 +640,21 @@ func TestControlKeyCanceledDuringHello(t *testing.T) {
 				return ptyd.Response{OK: true, Terminal: &term, Terminals: []ptyd.Info{term}}
 			})
 			w := boundaryRequest(mux, "POST", path, body, "key-attempt", withSourceContext(ctx))
-			if ctx.Err() == nil || writes.Load() != 0 || s.submitLocks[term.ID].waiters != 0 {
+			if !changed.Load() || writes.Load() != 0 || s.submitLocks[term.ID].waiters != 0 || !rebind && ctx.Err() == nil {
 				t.Fatalf("cancel=%v writes=%d response=%d %s", ctx.Err(), writes.Load(), w.Code, w.Body)
+			}
+			if rebind {
+				if w.Code != http.StatusConflict {
+					t.Fatalf("new session: %d %s", w.Code, w.Body)
+				}
+				assertNotSent(t, w, true)
+				if action == "reply" {
+					var claims map[string]string
+					if err := store.Read(m.ID, "question-replies.json", &claims); !os.IsNotExist(err) {
+						t.Fatalf("stale reply claimed: %v, %v", claims, err)
+					}
+				}
+				return
 			}
 			if action == "reply" {
 				assertNotSent(t, w, true)

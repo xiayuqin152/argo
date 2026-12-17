@@ -44,9 +44,10 @@ func (s *Server) prepareSessionPreview(ctx context.Context, body sessionAction, 
 		return findProfileIn(profiles, name)
 	}
 	login := s.loginEnvSnapshot()
+	homes := s.sessions.SetProfileHomes(sessionHomeProfiles(), login)
 	lookup := func(_ context.Context, engine, id, profile, source string) (sessions.Session, bool, error) {
 		return lookupSessionSource(engine, profile, source, func(selection sessions.Selection) (sessions.Session, bool, error) {
-			return s.sessions.SelectSnapshot(rows, engine, id, selection)
+			return homes.Select(rows, engine, id, selection)
 		}, find, login)
 	}
 	var runs []model.Manifest

@@ -42,7 +42,8 @@ type Created struct {
 	NewBranch bool   `json:"newBranch"` // false: an existing branch was checked out
 	// Sparse is the directory set this worktree was created with (2026-11);
 	// empty means a full checkout.
-	Sparse []string `json:"sparse,omitempty"`
+	Sparse     []string `json:"sparse,omitempty"`
+	checkoutID string
 }
 
 // isTopLevel reports whether root is the top level of a git work tree.
@@ -150,15 +151,17 @@ func AddRepoWorktreesSparse(roots []string, branch string, bases []string, spars
 		var left []string
 		for j := len(done) - 1; j >= 0; j-- {
 			c := done[j]
-			if c.Path != "" {
+			if err := gitx.CheckWorktreeID(c.Path, c.checkoutID); err == nil {
 				if _, err := gitx.Run(context.Background(), c.Root, nil, "worktree", "remove", "--force", c.Path); err != nil {
-					if _, statErr := os.Lstat(c.Path); statErr == nil {
-						left = append(left, fmt.Sprintf("worktree %s 没能删除（%v）", c.Path, err))
-					}
+					left = append(left, fmt.Sprintf("worktree %s 没能删除（%v）", c.Path, err))
+					continue
 				}
+			} else if _, statErr := os.Lstat(c.Path); !errors.Is(statErr, os.ErrNotExist) {
+				left = append(left, fmt.Sprintf("无法确认工作树 %s 仍属于本次创建，保留", c.Path))
+				continue
 			}
 			if c.NewBranch {
-				kept, err := gitx.DeleteCreatedBranch(context.Background(), c.Root, c.Branch, c.Commit)
+				kept, err := gitx.DeleteCreatedBranchFor(context.Background(), c.Root, c.Branch, c.Commit, c.checkoutID)
 				switch {
 				case err != nil:
 					left = append(left, fmt.Sprintf("%s 的分支 %s 没能删除（%v）", c.Root, c.Branch, err))
@@ -175,20 +178,15 @@ func AddRepoWorktreesSparse(roots []string, branch string, bases []string, spars
 		// Re-checked right before git runs: a branch that appeared since
 		// planning is the user's, whatever git does with -b.
 		existed := p.NewBranch && gitx.BranchExists(p.Root, p.Branch)
-		_, dirErr := os.Lstat(p.Path)
-		dirExisted := dirErr == nil
 		if p.NewBranch {
 			args = []string{"-b", p.Branch, p.Path, p.Commit}
 		}
-		if err := gitx.AddWorktree(context.Background(), p.Root, p.Path, args, p.Sparse); err != nil {
-			// git may have created the branch or the directory before failing.
-			if p.NewBranch && !existed && gitx.BranchExists(p.Root, p.Branch) {
-				if dirExisted {
-					p.Path = "" // the directory in the way is not ours
-				}
+		id, err := gitx.AddWorktreeID(context.Background(), p.Root, p.Path, args, p.Sparse)
+		p.checkoutID = id
+		if err != nil {
+			// Only a completed add proves ownership of a new branch or path.
+			if id != "" {
 				done = append(done, p)
-			} else if _, statErr := os.Lstat(p.Path); statErr == nil && !dirExisted {
-				done = append(done, Created{Root: p.Root, Path: p.Path, Branch: p.Branch})
 			}
 			testHook("rollback")
 			var suffix string
@@ -216,6 +214,15 @@ func AddRepoWorktreesSparse(roots []string, branch string, bases []string, spars
 	// Every Argo-created worktree gets a port segment and, when configured,
 	// its initialisation. This is the same implementation as the LD task path
 	// (providers.createTaskWorktree); the worktree stays usable while it runs.
+	for _, c := range done {
+		if err := gitx.CheckWorktreeID(c.Path, c.checkoutID); err != nil {
+			var suffix string
+			if left := rollback(); len(left) > 0 {
+				suffix = "；回滚未完成：" + strings.Join(left, "；")
+			}
+			return nil, fmt.Errorf("初始化工作树失败：%w%s", err, suffix)
+		}
+	}
 	for _, c := range done {
 		if _, err := worktreesetup.Begin(c.Root, c.Path); err != nil {
 			fmt.Fprintf(os.Stderr, "worktree setup: %s: %v\n", c.Path, err)

@@ -444,9 +444,17 @@ func TestStatusDuringPostCommandWindowIsNotOrphan(t *testing.T) {
 	testEnv(t)
 	repo := testRepo(t)
 	wt := testWorktree(t, repo, "feat/window")
+	if err := saveAllocation(realPath(t, wt), Allocation{Repo: realPath(t, repo), Port: 20000, State: StateSucceeded}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := SaveConfig(repo, Config{Init: "true"}); err != nil {
 		t.Fatal(err)
 	}
+	path, err := StatePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := readFile(t, path)
 	old := afterInitCommand
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -468,12 +476,21 @@ func TestStatusDuringPostCommandWindowIsNotOrphan(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("initialisation command did not reach the post-exit window")
 	}
-	for i := 0; i < 3; i++ {
-		st := statusOf(wt)
+	running := readFile(t, path)
+	for _, snapshot := range []string{running, `{"version":1}`, previous} {
+		writeFile(t, path, snapshot)
+		st, _ := StatusForDir(wt)
 		if st.State != StateRunning && st.State != StatePending {
-			t.Fatalf("status in post-command window: %+v", st)
+			t.Errorf("status in post-command window: %+v", st)
+		}
+		if busy, err := Busy(wt); !busy || err != nil {
+			t.Errorf("busy during setup: %v, %v", busy, err)
+		}
+		if _, err := Retry(wt); !errors.Is(err, ErrConflict) {
+			t.Errorf("concurrent retry: %v", err)
 		}
 	}
+	writeFile(t, path, running)
 	close(release)
 	select {
 	case r := <-done:
@@ -495,10 +512,7 @@ func TestOrphanedOwnerFailsAndRetryRecovers(t *testing.T) {
 	if _, err := SaveConfig(repo, Config{Init: "echo retried > retried.txt"}); err != nil {
 		t.Fatal(err)
 	}
-	_, _, a, err := ensureAllocation(repo, wt)
-	if err != nil {
-		t.Fatal(err)
-	}
+	a := Allocation{Repo: realPath(t, repo), Port: 20000}
 	// The owner process is gone (pid and start token cannot both match a
 	// live process).
 	a.State = StateRunning
@@ -794,8 +808,17 @@ func TestReleaseAndStatusForPathOnDeletedSymlinkedWorktree(t *testing.T) {
 	if !ok || got.Port != st.Port || got.State != StateSucceeded {
 		t.Fatalf("StatusForPath on deleted symlinked worktree = (%+v, %v), want port=%d", got, ok, st.Port)
 	}
+	// A restored row is not permission to unlink any path stored as its log.
+	other := filepath.Join(t.TempDir(), "other.log")
+	writeFile(t, other, "keep")
+	if err := saveAllocation(st.Worktree, Allocation{Repo: st.Repo, Port: st.Port, Log: other}); err != nil {
+		t.Fatal(err)
+	}
 	if err := Release(wtAlias); err != nil {
 		t.Fatalf("Release(%s): %v", wtAlias, err)
+	}
+	if readFile(t, other) != "keep" {
+		t.Fatal("release removed a different log")
 	}
 	if _, ok := StatusForPath(wtAlias); ok {
 		t.Fatal("allocation leaked after Release via symlinked path")
@@ -834,5 +857,76 @@ func TestAllocateLockedAvoidsOverlappingPortSegments(t *testing.T) {
 	if st1.Port < st2.Port+SegmentSize && st2.Port < st1.Port+SegmentSize {
 		t.Fatalf("overlapping port segments: wt1=%d..%d wt2=%d..%d",
 			st1.Port, st1.Port+SegmentSize-1, st2.Port, st2.Port+SegmentSize-1)
+	}
+}
+
+func saveAllocation(worktree string, a Allocation) error {
+	return withLock(func(f *file) error {
+		f.Allocations[worktree] = a
+		return nil
+	})
+}
+
+func TestSetupStaysWithOriginalCheckout(t *testing.T) {
+	for _, change := range []string{"other repo", "same repo", "before completion"} {
+		t.Run(change, func(t *testing.T) {
+			testEnv(t)
+			repo := testRepo(t)
+			wt := testWorktree(t, repo, "same")
+			c, err := Resolve(wt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Upgrade a pre-existing allocation without probing host ports.
+			if err := saveAllocation(c.Path, Allocation{Repo: c.Repo, Port: 20000, State: StateFailed}); err != nil {
+				t.Fatal(err)
+			}
+			st, err := Retry(wt)
+			if err != nil || st.State != StateSucceeded || st.Port != 20000 {
+				t.Fatalf("retry: %+v, %v", st, err)
+			}
+			replace := func(string) {
+				gitRun(t, repo, "worktree", "remove", wt)
+				if change == "other repo" {
+					repo = testRepo(t)
+					gitRun(t, repo, "branch", "same")
+				}
+				gitRun(t, repo, "worktree", "add", "-q", wt, "same")
+			}
+			if change == "before completion" {
+				if _, err := SaveConfig(repo, Config{Init: "true"}); err != nil {
+					t.Fatal(err)
+				}
+				old := afterInitCommand
+				afterInitCommand = replace
+				t.Cleanup(func() { afterInitCommand = old })
+				if st, err := RunSync(repo, wt); !errors.Is(err, ErrConflict) || st.State != StateUnknown {
+					t.Fatalf("stale completion: %+v, %v", st, err)
+				}
+			} else {
+				replace(wt)
+			}
+			current, err := Resolve(wt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var listing SummaryReader
+			got, _ := StatusForDir(wt)
+			if got.State != StateUnknown || got.Port != 0 || len(EnvForDir(wt)) != 0 || listing.ForCheckout(current).State != StateUnknown {
+				t.Errorf("inherited setup: %+v", got)
+			}
+			if busy, err := Busy(wt); !busy || err == nil {
+				t.Errorf("removal allowed: busy=%v err=%v", busy, err)
+			}
+			if got, err := Wait(t.Context(), wt); err == nil || got.State != StateUnknown {
+				t.Errorf("wait inherited success: %+v, %v", got, err)
+			}
+			if _, err := Retry(wt); !errors.Is(err, ErrConflict) {
+				t.Errorf("retry on replacement: %v", err)
+			}
+			if err := Release(wt); !errors.Is(err, ErrConflict) {
+				t.Errorf("late release on replacement: %v", err)
+			}
+		})
 	}
 }

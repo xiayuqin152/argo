@@ -107,7 +107,7 @@ func EnvForDir(dir string) []string {
 	if err != nil || !c.Worktree {
 		return nil
 	}
-	status := statusOf(c.Path)
+	status := c.summary()
 	if status.State == StateNone || status.Port == 0 {
 		return nil
 	}

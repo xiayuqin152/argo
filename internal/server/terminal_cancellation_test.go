@@ -476,10 +476,8 @@ func TestSnapshotCancellationWhileWaiting(t *testing.T) {
 				e.mu.Lock()
 				defer e.mu.Unlock()
 				if phase == "exit mark" {
-					e.marks.ExitMarked = true
 					read = func(ctx context.Context) error {
-						s.agents.ptyExitedContext(ctx, "run")
-						return ctx.Err()
+						return s.agents.ptyExitedContext(ctx, "run", ptyd.Info{Agent: []byte(`{"run":"run"}`)})
 					}
 				}
 				if phase == "manual binding" {

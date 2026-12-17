@@ -200,11 +200,19 @@ func maskTurns(turns []exportTurn) bool {
 }
 
 // exportTurns splits the records at each user prompt. A message the CLI
-// recorded twice under one native id is kept once (Page.Entries); a result
-// ends the latest open call with its text, the rule model.Agent.Result uses.
+// recorded twice under one native id is kept once. A result can arrive
+// several turns later, even after the same tool ID and label were reused.
 func exportTurns(records []sessions.ExportRecord) []exportTurn {
 	turns := []exportTurn{}
 	seen := map[string]bool{}
+	results := make(map[*model.ToolCall]bool)
+	for _, rec := range records {
+		for _, result := range rec.Results {
+			if result.Call != nil {
+				results[result.Call] = result.Failed
+			}
+		}
+	}
 	cur := func() *exportTurn {
 		if len(turns) == 0 {
 			turns = append(turns, exportTurn{Items: []exportItem{}})
@@ -227,32 +235,17 @@ func exportTurns(records []sessions.ExportRecord) []exportTurn {
 			t := cur()
 			t.Items = append(t.Items, exportItem{Role: e.Role, Text: model.Clean(e.Text)})
 		}
-		for _, st := range rec.Steps {
+		for i, st := range rec.Steps {
 			t := cur()
 			it := exportItem{Tool: true, Text: st.Text}
-			if c := rec.Commands[st.Text]; c != "" && "$ "+model.OneLine(c) != st.Text {
+			it.Failed, it.Ended = results[st.Call]
+			if c := rec.Commands[i]; c != "" && "$ "+model.OneLine(c) != st.Text {
 				it.Command = c
 			}
 			t.Items = append(t.Items, it)
 		}
-		for _, res := range rec.Results {
-			endCall(turns, res)
-		}
 	}
 	return turns
-}
-
-func endCall(turns []exportTurn, res model.ToolResult) {
-	text := model.Clip(model.OneLine(res.Text), 160)
-	for i := len(turns) - 1; i >= 0; i-- {
-		items := turns[i].Items
-		for j := len(items) - 1; j >= 0; j-- {
-			if items[j].Tool && !items[j].Ended && items[j].Text == text {
-				items[j].Ended, items[j].Failed = true, res.Failed
-				return
-			}
-		}
-	}
 }
 
 // restoreClipped reads again the assistant messages model entries clipped

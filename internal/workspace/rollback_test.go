@@ -64,6 +64,25 @@ func TestAddRepoWorktreesRollbackKeepsWhatItDidNotMake(t *testing.T) {
 			},
 		},
 		{
+			name: "same checkout path reused before rollback",
+			hooks: func(a, b string) map[string]func() {
+				wt := WorktreeDest(a, "t")
+				return map[string]func(){
+					"planned": func() { block(t, b) },
+					"rollback": func() {
+						gitTest(t, a, "worktree", "remove", wt)
+						gitTest(t, a, "worktree", "add", "-q", wt, "t")
+					},
+				}
+			},
+			wantErr: []string{"回滚未完成", "保留"},
+			check: func(t *testing.T, a, b string) {
+				if _, err := os.Stat(WorktreeDest(a, "t") + "/tracked.txt"); err != nil {
+					t.Fatalf("lost replacement: %v", err)
+				}
+			},
+		},
+		{
 			// Nothing changed: everything this call made is gone, its task base
 			// record too, and the same request works once b is free.
 			name: "plain failure leaves nothing",

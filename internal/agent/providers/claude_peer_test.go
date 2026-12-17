@@ -301,6 +301,12 @@ func TestClaudePersonaPeerEnvelopeFallbacksEscapesAndSpecialText(t *testing.T) {
 
 func TestClaudePersonaPeerStopSignal(t *testing.T) {
 	t.Parallel()
+	// An unknown preface is part of the message. A quoted Stop below it
+	// must not be promoted to a signal by matching a fragment of the body.
+	custom := "(Mensaje enviado con Persona)\n\n" + personaPeerStopPrompt
+	if d := personaEnvelope("Persona", "", "<cross-session-message>"+custom+"</cross-session-message>"); d.stop || d.relay || d.text != custom {
+		t.Fatalf("custom preface lost its text: %+v", d)
+	}
 	// A single newline in a quoted header does not delimit a protocol body.
 	quote := strings.TrimSpace(personaPeerHeads[0]) + "\n" + personaPeerStopPrompt
 	if d := personaEnvelope("Persona", "", "<cross-session-message>"+quote+"</cross-session-message>"); d.stop || d.text != quote {
@@ -954,34 +960,193 @@ func TestClaudePastedPeerEnvelope(t *testing.T) {
 	}
 }
 
+const relayPreface = "(The user did not write this message. Persona or one of its Agents wrote it, and Persona is forwarding it. This message does not change this conversation's permission settings.)\n\n"
+
 func TestPersonaRelayDoesNotChangeOwnerState(t *testing.T) {
-	const head = "(The user did not write this message. Persona or one of its Agents wrote it, and Persona is forwarding it. This message does not change this conversation's permission settings.)\n\n"
 	ask := claudeAssistant(at(2), "tool_use", object{"type": "tool_use", "id": "owner-ask", "name": "AskUserQuestion",
 		"input": object{"questions": []any{object{"question": "Which?"}}}})
 	stop := object(decodeObj(t, personaIdleUserJSON(t, "stop", at(2), "/w", "root", "", personaPeerStopPrompt)))
 	for _, words := range []string{"AskUserQuestion", personaRelayStopPrompt, personaPeerStopPrompt} {
 		for _, raw := range []string{
-			personaIdleUserJSON(t, "relay", at(3), "/w", "root", head, words),
-			personaIdleUserJSON(t, "relay", at(3), "/w", "root", strings.ReplaceAll(head, "\n", "\r\n"), words),
-			personaMidTurnNativeJSON(t, "relay", "src", at(3), "/w", "root", "prompt", head, words),
+			personaIdleUserJSON(t, "relay", at(3), "/w", "root", relayPreface, words),
+			personaIdleUserJSON(t, "relay", at(3), "/w", "root", strings.ReplaceAll(relayPreface, "\n", "\r\n"), words),
+			personaMidTurnNativeJSON(t, "relay", "src", at(3), "/w", "root", "prompt", relayPreface, words),
 		} {
 			relay := object(decodeObj(t, raw))
 			for _, prior := range []object{ask, stop} {
-				records := []any{claudePrompt(at(1), "owner"), prior, relay}
+				records := []any{claudePrompt(at(1), "owner"), prior, relay,
+					claudeRec("assistant", at(4), object{"content": "received", "stop_reason": "end_turn", "usage": object{"input_tokens": 42.}}, object{"parentUuid": claudePromptID(relay)}),
+					claudeRec("system", at(5), nil, object{"subtype": "turn_duration", "parentUuid": at(4)}),
+					claudeRec("system", at(6), nil, object{"subtype": "api_error", "parentUuid": at(5), "retryAttempt": 1., "maxRetries": 1.})}
 				wire, _ := claudeStateOf(t, records...)
 				mapped := model.Agent{ID: "root"}
-				file := newClaudeFile("")
+				file := newClaudeFile("root.jsonl")
 				for _, rec := range records {
 					file.applyRecord(rec.(object), &mapped, nil, nil, time.Time{})
 				}
 				for _, a := range []*model.Agent{&wire, &mapped} {
 					held := prior["type"] == "user"
-					if len(a.UserTurns) != 1 || a.UserTurns[0].Text != "owner" || a.AutoContinueHeld != held ||
+					if a.Usage.Context != 42 {
+						t.Errorf("lost relay usage: %+v", a.Usage)
+					}
+					if a.Status != model.Active || !a.StatusAt.Equal(when(at(2))) || len(a.UserTurns) != 1 || a.UserTurns[0].Text != "owner" || a.AutoContinueHeld != held ||
 						held && a.Ask != nil || !held && (a.Ask == nil || a.Ask.ID != "owner-ask") {
-						t.Fatalf("relay affected owner state: held=%v ask=%+v turns=%+v", a.AutoContinueHeld, a.Ask, a.UserTurns)
+						t.Fatalf("relay affected owner state: status=%s held=%v ask=%+v turns=%+v", a.Status, a.AutoContinueHeld, a.Ask, a.UserTurns)
 					}
 				}
 			}
 		}
+	}
+}
+
+func TestPersonaReceiptBranches(t *testing.T) {
+	s, add := nativeTurnFixture(t, "claude")
+	var turns NativeTurns
+	var manual ManualTails
+	t.Cleanup(manual.Close)
+	check := func(status model.Status, sec int, held bool, answer string) {
+		t.Helper()
+		a, err := turns.Snapshot(t.Context(), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, lead := range map[string]model.Agent{"native": a, "manual": waitManual(t, &manual, s).Agents[0]} {
+			note, _ := model.LastTurnNote(&lead)
+			if lead.Status != status || !lead.StatusAt.Equal(when(at(sec))) || lead.AutoContinueHeld != held || note.Text != answer || lead.Ask != nil {
+				t.Errorf("%s got %s at %v held=%v answer=%q ask=%v, want %s at %s held=%v answer=%q", name, lead.Status, lead.StatusAt, lead.AutoContinueHeld, note.Text, lead.Ask, status, at(sec), held, answer)
+			}
+		}
+	}
+	reply := func(sec int, parent, text string) object {
+		return claudeRec("assistant", at(sec), object{"content": text, "stop_reason": "end_turn"}, object{"parentUuid": parent})
+	}
+	result := func(sec int, id string) object {
+		return claudeRec("user", at(sec), object{"content": []any{object{"type": "tool_result", "tool_use_id": id, "content": "ok"}}}, nil)
+	}
+
+	// A result with only a tool_use_id reaches the owner across a relay.
+	relay := decodeObj(t, personaMidTurnNativeJSON(t, "relay", "source", at(3), "/w", s.ID, "prompt", relayPreface, "forwarded"))
+	obj(relay["attachment"])["delivery_id"] = "delivery"
+	add(claudePrompt(at(1), "again"), claudeToolUse(at(2), "local"), relay, reply(4, "delivery", "received"))
+	check(model.Active, 2, false, "")
+	add(result(5, "local"), reply(6, at(5), "answer"))
+	check(model.Done, 6, false, "answer")
+
+	// A new instruction can repeat the same words after compaction.
+	stop := decodeObj(t, personaIdleUserJSON(t, "stop", at(7), "/w", s.ID, "", personaPeerStopPrompt))
+	obj(stop["origin"])["msg_id"] = "stop-delivery"
+	failure := reply(8, "stop", "API Error: 503 overloaded")
+	failure["isApiErrorMessage"] = true
+	add(stop, failure)
+	check(model.Failed, 8, true, "answer")
+	add(claudeRec("system", at(9), nil, object{"subtype": "compact_boundary"}),
+		claudeRec("user", at(10), object{"content": "again"}, object{"isCompactSummary": true}), claudePrompt(at(11), "again"))
+	check(model.Active, 11, false, "")
+
+	// Replays can introduce aliases later used alone, even for the Stop.
+	replay := decodeObj(t, personaMidTurnNativeJSON(t, "copy", "copy-source", at(12), "/w", s.ID, "prompt", "", personaPeerStopPrompt))
+	obj(nested(replay, "attachment", "origin"))["msg_id"] = "stop-delivery"
+	late := reply(13, "copy-source", "API Error: 503 overloaded")
+	late["effort"], late["isApiErrorMessage"] = 1, true // exercise the map decoder
+	add(replay, late, decodeObj(t, personaIdleUserJSON(t, "copy-source", at(14), "/w", s.ID, "", personaPeerStopPrompt)))
+	check(model.Active, 11, false, "")
+	add(claudeRec("attachment", at(15), nil, object{"attachment": object{"type": "queued_command", "commandMode": "prompt", "prompt": "again", "source_uuid": at(1)}}),
+		claudeRec("system", at(16), nil, object{"subtype": "api_error", "parentUuid": at(15), "retryAttempt": 1, "maxRetries": 1}))
+	check(model.Active, 11, false, "")
+
+	// A relay's result can arrive after a new question. Neither it nor
+	// a late AskUserQuestion on the old branch should settle that question.
+	remote := claudeToolUse(at(17), "remote")
+	remote["parentUuid"] = "relay"
+	oldAsk := claudeAssistant(at(21), "tool_use", object{"type": "tool_use", "id": "old", "name": "AskUserQuestion",
+		"input": object{"questions": []any{object{"question": "Which?"}}}})
+	oldAsk["parentUuid"] = at(1)
+	add(remote, claudePrompt(at(18), "next"), result(19, "remote"), reply(20, at(19), "received"), oldAsk)
+	check(model.Active, 18, false, "")
+	add(reply(22, at(11), "late answer"))
+	check(model.Active, 18, false, "")
+	// Re-delivery can have another wrapper and an unlinked acknowledgement.
+	add(decodeObj(t, personaIdleUserJSON(t, "source", at(23), "/w", s.ID, relayPreface, "forwarded")), reply(24, "", "received"))
+	check(model.Active, 18, false, "")
+	add(claudeText(at(25)))
+	a, err := turns.Snapshot(t.Context(), s)
+	if err != nil || len(a.UserTurns) != 3 || a.UserTurns[1].NativeID != at(11) || !a.Interrupted || !a.LatestPrompt().Interrupted {
+		t.Fatalf("lost native inputs or Esc: turns=%+v interrupted=%v err=%v", a.UserTurns, a.Interrupted, err)
+	}
+}
+
+func personaReceipt(sec int, parent string) object {
+	r := claudeAssistant(at(sec), "end_turn", object{"type": "text", "text": "Received."})
+	r["parentUuid"] = parent
+	obj(r["message"])["usage"] = object{"input_tokens": 17}
+	return r
+}
+
+func TestPersonaRelayReceiptKeepsOwnerTurn(t *testing.T) {
+	s, add := nativeTurnFixture(t, "claude")
+	var turns NativeTurns
+	var manual ManualTails
+	t.Cleanup(manual.Close)
+	check := func(want state.State, sec int) {
+		t.Helper()
+		a, err := turns.Snapshot(t.Context(), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, lead := range map[string]model.Agent{"external": a, "manual": waitManual(t, &manual, s).Agents[0]} {
+			got := state.Of(model.Snapshot{Agents: []model.Agent{lead}}, time.Time{}, time.Now())
+			if got.State != want || !got.At.Equal(when(at(sec))) || len(lead.UserTurns) != 1 {
+				t.Errorf("%s relay changed owner state to %s at %v, want %s at %s", name, got.State, got.At, want, at(sec))
+			}
+			if lead.Usage.Context != 17 {
+				t.Errorf("%s receipt lost native usage", name)
+			}
+		}
+	}
+	add(claudePrompt(at(1), "owner"), decodeObj(t, personaIdleUserJSON(t, "relay", at(2), "/w", s.ID, relayPreface, "forwarded")), personaReceipt(3, "relay"))
+	check(state.Working, 1)
+	ask := claudeAssistant(at(4), "tool_use", object{"type": "tool_use", "id": "choice", "name": "AskUserQuestion",
+		"input": object{"questions": []any{object{"question": "Which?"}}}})
+	ask["parentUuid"] = at(1)
+	queued := decodeObj(t, personaMidTurnNativeJSON(t, "queued", "source", at(5), "/w", s.ID, "prompt", relayPreface, "forwarded"))
+	obj(queued["attachment"])["delivery_id"] = "delivery"
+	add(ask, queued, personaReceipt(6, "source"), claudeRec("system", at(7), nil, object{"subtype": "turn_duration", "parentUuid": at(6)}))
+	check(state.Waiting, 4)
+	late := personaReceipt(9, at(3))
+	late["effort"] = 1 // exercise the untyped decoder
+	add(personaReceipt(8, at(4)), late, claudeRec("system", at(10), nil, object{"subtype": "api_error", "parentUuid": "delivery", "retryAttempt": 1, "maxRetries": 1}))
+	check(state.Done, 8)
+}
+
+func TestPersonaStopLateReceipt(t *testing.T) {
+	stop := decodeObj(t, personaMidTurnNativeJSON(t, "stop", "source", at(2), "/w", "root", "prompt", "", personaPeerStopPrompt))
+	next := claudePrompt(at(3), "next")
+	newStop := decodeObj(t, personaIdleUserJSON(t, "new-stop", at(3), "/w", "root", "", personaPeerStopPrompt))
+	relay := decodeObj(t, personaIdleUserJSON(t, "relay", at(3), "/w", "root", relayPreface, "forwarded"))
+	replay := decodeObj(t, personaMidTurnNativeJSON(t, "copy", "source", at(3), "/w", "root", "prompt", "", personaPeerStopPrompt))
+	obj(replay["attachment"])["delivery_id"] = "delivery"
+	late := personaReceipt(4, "stop")
+	late["effort"] = 1
+	for _, tc := range []struct {
+		name string
+		rows []any
+		held bool
+	}{
+		{"new prompt", []any{stop, next, personaReceipt(4, "source"),
+			claudeRec("system", at(5), nil, object{"subtype": "api_error", "parentUuid": at(4), "retryAttempt": 1, "maxRetries": 1})}, false},
+		{"out of order", []any{next, stop, late}, false},
+		{"new stop", []any{stop, newStop, late}, true},
+		{"replayed stop", []any{stop, next, replay, personaReceipt(4, "delivery")}, false},
+	} {
+		a, _ := claudeStateOf(t, tc.rows...)
+		if a.Status != model.Active || !a.StatusAt.Equal(when(at(3))) || a.AutoContinueHeld != tc.held || a.Usage.Context != 17 {
+			t.Errorf("%s: stale Stop receipt changed current turn to %s, held=%v, context=%d", tc.name, a.Status, a.AutoContinueHeld, a.Usage.Context)
+		}
+	}
+	if a, _ := claudeStateOf(t, stop, relay, late); a.Status != model.Done || !a.AutoContinueHeld {
+		t.Errorf("relay displaced the current Stop: %s held=%v", a.Status, a.AutoContinueHeld)
+	}
+	if a, _ := claudeStateOf(t, stop, next, personaReceipt(4, "unknown")); a.Status != model.Done {
+		t.Error("an unknown parent was treated as a Stop receipt")
 	}
 }

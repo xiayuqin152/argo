@@ -140,14 +140,20 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.ready = false
 	t.used = time.Now()
 
 	info, err := os.Stat(s.Transcript)
 	if err != nil {
+		t.ready = false
 		return model.Agent{}, err
 	}
 	stamp := StampTranscript(info)
+	// A successful poll may have stopped before a partial final line.
+	// Preserve its start offset until new bytes actually arrive.
+	if t.ready && stamp == t.stamp {
+		return t.agent(), nil
+	}
+	t.ready = false
 	reset := stamp.Identity != t.stamp.Identity || stamp.Size < t.offset ||
 		(stamp.Size == t.stamp.Size && stamp != t.stamp) || stamp.Size-t.offset > NativeTurnBytes
 	if info.Size() > 0 && (reset || info.Size() != t.offset) {
@@ -262,7 +268,7 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 			}
 		} else {
 			t0, t1, t2 := codexLeadingTypes(trimmed)
-			keep := codexRecordTypes(t0, t1, t2) || (string(t0) == "response_item" && string(t1) == "custom_tool_call_output" && (t.cfile.script.silent() || bytes.Contains(trimmed[:min(len(trimmed), 1024)], scriptRunning)))
+			keep := codexRecordTypes(t0, t1, t2) || (string(t0) == "response_item" && string(t1) == "custom_tool_call_output" && (t.cfile.needsScriptOutput(t.codex.agents[s.ID]) || bytes.Contains(trimmed[:min(len(trimmed), 1024)], scriptRunning)))
 			if !keep {
 				if len(t0) == 0 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 					if !json.Valid(trimmed) || (trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/store"
 	"loom/internal/argocli"
 	"loom/internal/auth"
 	"loom/internal/events"
@@ -642,7 +643,7 @@ func (s *Server) approvalFeedback(item agentApproval) {
 	if word == "" {
 		return
 	}
-	if !item.Origin.Valid() || item.FeedbackError != "" {
+	if !item.Origin.Valid() || item.FeedbackError != "" || !s.approvalOriginCurrent(s.launchContext(), item) {
 		if item.FeedbackError == "" {
 			s.approvals.stopFeedback(item.ID, errWakeOrigin)
 		}
@@ -660,18 +661,56 @@ func (s *Server) listAgentApprovals(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": s.approvals.pending()})
 }
 
+// Polling must follow the same conversation as automatic feedback. Approvals
+// created without a native binding still offer the originating caller a poll.
+func (s *Server) canReadApproval(ctx context.Context, c cliCaller, item agentApproval) bool {
+	if !c.Agent {
+		return c.Run == "" && c.Terminal == "" && c.Task == "" // user audit
+	}
+	if c.Workspace != item.Workspace || c.Run != item.Run {
+		return false
+	}
+	if item.Run == "" && (c.Terminal == "" || c.Terminal != item.Terminal) {
+		return false
+	}
+	if !item.Origin.Valid() {
+		return true
+	}
+	if item.Run == "" && c.Peer != 0 && !processAncestors(c.Peer)[item.Origin.PID] {
+		return false
+	}
+	return s.approvalOriginCurrent(ctx, item)
+}
+
+func (s *Server) approvalOriginCurrent(ctx context.Context, item agentApproval) bool {
+	if item.Run != "" {
+		m, err := store.ManifestReadOnly(item.Run)
+		if err != nil || m.WorkspaceID != item.Workspace {
+			return false
+		}
+		origin, _, err := inputBinding(m)
+		return err == nil && item.Origin.Matches(origin)
+	}
+	if s.PTY == nil {
+		return false
+	}
+	info, err := s.PTY.GetContext(ctx, item.Terminal)
+	if err != nil || info.WS != item.Workspace {
+		return false
+	}
+	_, err = s.manualInputSession(ctx, info, item.Origin)
+	return err == nil
+}
+
 func (s *Server) readAgentApproval(w http.ResponseWriter, r *http.Request) {
 	item, err := s.approvals.get(r.PathValue("id"))
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	caller := cliCallerFrom(r.Context())
-	if caller.Agent || caller.Run != "" || caller.Terminal != "" {
-		if !caller.Agent || (item.Run != "" && caller.Run != item.Run) || (item.Run == "" && (caller.Run != "" || caller.Terminal == "" || caller.Terminal != item.Terminal)) {
-			writeError(w, http.StatusForbidden, errors.New("只能查询自己提交的审批"))
-			return
-		}
+	if !s.canReadApproval(r.Context(), cliCallerFrom(r.Context()), item) {
+		writeError(w, http.StatusForbidden, errors.New("只能查询自己提交的审批"))
+		return
 	}
 	writeJSON(w, http.StatusOK, approvalView(item))
 }

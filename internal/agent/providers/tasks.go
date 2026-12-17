@@ -99,6 +99,9 @@ type TaskMeta struct {
 	Model    string `json:"model,omitempty"`
 	Autonomy string `json:"autonomy"` // full, workspace or readonly
 	Run      string `json:"run,omitempty"`
+	// A page can dispatch a batch without a Lead. Shared repository paths
+	// and workspace names cannot identify the workspace it selected.
+	WorkspaceID string `json:"workspace_id,omitempty"`
 	// ParentTaskID is the verified delegating execution. Empty means the
 	// Lead itself; nil means no parent was recorded. Level is likewise
 	// unknown when the parent's own ancestry was not recorded.
@@ -1136,9 +1139,10 @@ type TaskSpec struct {
 	// After lists prerequisite execution ids.
 	After []string
 	// Race marks the task as a member of a same-task race (v1.36).
-	Race *TaskRace
-	Run  string // the team it joins; empty takes LOOM_RUN_ID
-	Team string // a named group for tasks without a leader run (UT-01)
+	Race        *TaskRace
+	Run         string // the team it joins; CLI launches default to LOOM_RUN_ID
+	WorkspaceID string // explicit workspace of a page dispatch
+	Team        string // a named group for tasks without a leader run (UT-01)
 	// Priority is "high", "normal" or "" (the role's, else normal).
 	Priority string
 	// Origin marks a non-user launcher (TaskOriginSchedule). It is copied to
@@ -1209,11 +1213,11 @@ func resolveTaskWorkdir(dir string) (string, error) {
 	return filepath.EvalSymlinks(dir)
 }
 
-// MatchesWorkdir checks a launch against the recorded directory. An ordinary
-// -w stores a physical path, so resolving both sides would follow a replacement
-// symlink. A managed worktree may have an alias in its configured root.
+// Ordinary and adopted workdirs store physical paths. Resolving both sides
+// would follow a replacement symlink. A managed worktree can have an alias
+// in its configured root.
 func (t TaskMeta) MatchesWorkdir(dir string) bool {
-	if t.Worktree != nil {
+	if t.Worktree != nil && !t.Worktree.Adopted {
 		return SameSessionDir(t.Workdir, dir)
 	}
 	real, err := filepath.EvalSymlinks(dir)
@@ -1228,7 +1232,7 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 	if err != nil {
 		return TaskMeta{}, err
 	}
-	parent := TaskMeta{Run: spec.Run, Team: spec.Team}
+	parent := TaskMeta{Run: spec.Run, Team: spec.Team, WorkspaceID: spec.WorkspaceID}
 	if err := recordTaskSpecParent(&parent, callers, spec); err != nil {
 		return TaskMeta{}, err
 	}
@@ -1448,7 +1452,8 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 		Role:        spec.Role,
 		Model:       spec.Model,
 		Autonomy:    spec.Autonomy,
-		Run:         firstNonEmpty(spec.Run, os.Getenv("LOOM_RUN_ID")),
+		Run:         spec.Run,
+		WorkspaceID: spec.WorkspaceID,
 		Team:        spec.Team,
 		Priority:    spec.Priority,
 		Origin:      spec.Origin,
@@ -1471,6 +1476,10 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 		Profile:    p.Name, ProfileAlias: &p.Alias, NamedAlias: p.NamedAlias,
 		NativeHome: nativeHome, HomeSource: homeSource, WriteRoot: writeRoot, TaskID: spec.TaskID,
 		ProtocolVersion: TaskProtocolVersion, Coordination: &TaskCoordination{Messages: []TaskMessage{}}, InReplyTo: spec.InReplyTo,
+	}
+	// A page dispatch without a team must not inherit the daemon's run.
+	if t.Run == "" && t.WorkspaceID == "" {
+		t.Run = os.Getenv("LOOM_RUN_ID")
 	}
 	t.ForceShared = spec.ForceShared
 	if p.Engine == "claude" && t.SessionID == "" {
@@ -1627,8 +1636,11 @@ func recordTaskSpecParent(next *TaskMeta, tasks []TaskMeta, spec TaskSpec) error
 	if err := recordTaskParent(&parent, tasks, firstNonEmpty(spec.Prev, spec.Again)); err != nil {
 		return err
 	}
-	if spec.Run != "" && spec.Run != parent.Run {
+	if (spec.Run != "" || spec.WorkspaceID != "") && spec.Run != parent.Run {
 		return &control.Error{Msg: fmt.Sprintf("--run %q conflicts with inherited run %q", spec.Run, parent.Run), Code: control.CodeUsage}
+	}
+	if spec.WorkspaceID != "" && spec.WorkspaceID != parent.WorkspaceID {
+		return &control.Error{Msg: "任务所属工作区与发起请求不一致", Code: control.CodeUsage}
 	}
 	if spec.Team != "" && spec.Team != parent.Team {
 		return &control.Error{Msg: fmt.Sprintf("--team %q conflicts with inherited team %q", spec.Team, parent.Team), Code: control.CodeUsage}
@@ -1649,17 +1661,18 @@ func recordTaskParent(next *TaskMeta, tasks []TaskMeta, continuation string) err
 	var parent *TaskMeta
 	lead := ""
 	if len(owners) != 0 {
+		first := &owners[0].task
 		if len(owners) == 1 || owners[0].pid != owners[1].pid {
-			parent = &owners[0].task
+			parent = first
 		} else {
 			// An ambiguous parent must not let a claimed Run replace the
 			// caller's recorded team. Its hierarchy remains unrecorded.
 			for _, owner := range owners[1:] {
-				if owner.task.Run != owners[0].task.Run || owner.task.Team != owners[0].task.Team {
+				if owner.task.Run != first.Run || owner.task.Team != first.Team || owner.task.WorkspaceID != first.WorkspaceID {
 					return fmt.Errorf("ambiguous task caller team")
 				}
 			}
-			next.Run, next.Team = owners[0].task.Run, owners[0].task.Team
+			next.Run, next.Team, next.WorkspaceID = first.Run, first.Team, first.WorkspaceID
 		}
 	} else {
 		var err error
@@ -1696,12 +1709,12 @@ func recordTaskParent(next *TaskMeta, tasks []TaskMeta, continuation string) err
 			return fmt.Errorf("任务的工作树已删除：%s", orig.Worktree.Path)
 		}
 		next.ParentTaskID, next.Level = orig.ParentTaskID, orig.Level
-		next.Run, next.Team = orig.Run, orig.Team
+		next.Run, next.Team, next.WorkspaceID = orig.Run, orig.Team, orig.WorkspaceID
 		return nil
 	}
 	if parent != nil {
 		next.ParentTaskID = &parent.ID
-		next.Run, next.Team = parent.Run, parent.Team
+		next.Run, next.Team, next.WorkspaceID = parent.Run, parent.Team, parent.WorkspaceID
 		if parent.Level != nil {
 			level := *parent.Level + 1
 			next.Level = &level

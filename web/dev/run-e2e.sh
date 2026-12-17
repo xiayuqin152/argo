@@ -549,9 +549,15 @@ run_script() {
       return
     fi
   fi
-  if [[ "$name" == "e2e-version-skew.mjs" && ! -x "$LOOM_SWIFTC" ]]; then
-    printf '%s|SKIP|0.0|需要 swiftc（LOOM_SWIFTC=%s 不可执行）\n' "$name" "$LOOM_SWIFTC" >"$ROWDIR/$index.row"
-    return
+  if [[ "$name" == "e2e-version-skew.mjs" ]]; then
+    if [[ ! -x "$LOOM_SWIFTC" ]]; then
+      printf '%s|SKIP|0.0|需要 swiftc（LOOM_SWIFTC=%s 不可执行）\n' "$name" "$LOOM_SWIFTC" >"$ROWDIR/$index.row"
+      return
+    fi
+    if ! git -C "$REPO" cat-file -e 0cba2406^{commit} 2>/dev/null; then
+      printf '%s|SKIP|0.0|需要历史 A2 提交 0cba2406（公开仓起于 2a29038）\n' "$name" >"$ROWDIR/$index.row"
+      return
+    fi
   fi
   if [[ "$name" == "e2e-session-search.mjs" || "$name" == "e2e-session-view.mjs" ]] && ! command -v rg >/dev/null; then
     printf '%s|SKIP|0.0|需要 rg（PATH 中未找到）\n' "$name" >"$ROWDIR/$index.row"

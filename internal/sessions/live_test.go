@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/procid"
 	"loom/internal/testisolate"
 )
@@ -212,6 +214,36 @@ func TestExternalSkipsArgoTerminalForeground(t *testing.T) {
 	got := byID(rep)
 	if _, ok := got[sidPane]; ok || len(got) != 2 || !got[sidPaneBg].Live || !got[sidBusy].Live {
 		t.Fatalf("sessions: %+v", rep.Sessions)
+	}
+}
+
+func TestExternalNestedTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		parent  string
+		session int
+	}{{"tmux: server", 11}, {"SCREEN", 11}, {"bash", 13}} {
+		inner := procid.Info{PID: 13, PPID: 12, Session: tc.session, Name: "claude"}
+		table := newProcTable([]procid.Info{
+			{PID: 10, Name: "argo", Argv: []string{"argo", "ptyd"}, Session: 10},
+			{PID: 11, PPID: 10, Session: 11, Name: "claude"},
+			{PID: 12, PPID: 11, Session: 11, Name: tc.parent},
+			inner,
+		})
+		table.engines = map[int]string{11: "claude", 13: "claude"}
+		if trees := table.agentTrees(); len(trees) != 2 || len(trees[0].members) != 1 || trees[1].top.PID != 13 {
+			t.Errorf("%s: nested CLI merged into outer tree", tc.parent)
+		}
+		if o := table.owner(inner, "argv-session"); o.Where != providers.OwnerExternal || o.Shell != 0 {
+			t.Errorf("%s: nested CLI inherited shell %d", tc.parent, o.Shell)
+		}
+		if shell, ok := table.argoShell(table.byPID[11]); !ok || shell != 11 {
+			t.Error("lost direct PTY child")
+		}
+		table.byPID[11] = procid.Info{PID: 11, Session: 11, Name: "argo"}
+		delete(table.engines, 11)
+		if table.startedByArgo(inner) || !table.startedByArgo(table.byPID[12]) {
+			t.Errorf("%s: wrong launcher across terminal boundary", tc.parent)
+		}
 	}
 }
 
@@ -522,6 +554,36 @@ func TestExternalRegistryProjectCollision(t *testing.T) {
 	}
 }
 
+func TestExternalSameIDInTwoProjects(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	config, a, b := filepath.Join(home, ".claude"), t.TempDir(), t.TempDir()
+	first := liveRecord(t, config, a, sidBusy, "managed")
+	second := liveRecord(t, config, b, sidBusy, "manual")
+	// The managed wrapper launched from B but resumed the record in A.
+	m := model.Manifest{ID: store.NewID(), CWD: b, Created: time.Now().Add(-time.Hour),
+		Profile: model.Profile{Engine: "claude"}, RootSessionID: sidBusy, Transcript: first}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	owned, err := providers.ArgoSessions()
+	if err != nil || len(owned) != 1 || owned[0].Active {
+		t.Fatalf("expected one inactive owner: %+v, %v", owned, err)
+	}
+	table := fakeProcesses(t, procid.Info{PID: 101, Name: "claude", Start: "s101"})
+	register(t, config, 101, map[string]any{"sessionId": sidBusy, "cwd": b, "procStart": "s101"})
+	src := NewLive(ix)
+	defer src.Close()
+	for _, live := range []bool{true, false} {
+		rep, err := src.External(t.Context(), owned, time.Now())
+		row := byID(rep)[sidBusy]
+		if err != nil || row.Live != live || row.Transcript != second || row.EndedAt.IsZero() != live {
+			t.Errorf("other project's owner hid manual record, live=%t rows=%d err=%v", live, len(rep.Sessions), err)
+		}
+		delete(table, 101)
+	}
+}
+
 func TestExternalSameIDInTwoHomes(t *testing.T) {
 	ix, home, _ := newIndex(t)
 	first := filepath.Join(home, ".claude")
@@ -582,6 +644,11 @@ func TestExternalSameIDInTwoHomes(t *testing.T) {
 	rep, err = src.External(ctx, owned, now.Add(time.Second))
 	if err != nil || len(rep.Sessions) != 1 || rep.Sessions[0].Home != second || !rep.Sessions[0].Live {
 		t.Fatalf("known owner hid another home: %+v, %v", rep.Sessions, err)
+	}
+	unknownWrapper := []providers.ArgoSession{{Engine: "claude", ID: sidBusy, CWD: "/work/repo", Active: true, UnknownHome: true}}
+	rep, err = src.External(ctx, unknownWrapper, now.Add(time.Second))
+	if err != nil || len(rep.Sessions) != 2 {
+		t.Fatalf("undeclared wrapper owner hid sessions in other homes: %+v, %v", rep.Sessions, err)
 	}
 	legacyOwner := []providers.ArgoSession{{Engine: "claude", ID: sidBusy, Active: true}}
 	rep, err = src.External(ctx, legacyOwner, now.Add(time.Second))
@@ -860,6 +927,13 @@ func TestClaudeRegistryOwnerByHome(t *testing.T) {
 // the synthetic process table sees a CLI, and only this PID is visible.
 func personaProcess(t *testing.T, cwd, homeEnv string, argv ...string) int {
 	t.Helper()
+	p := startPersonaProcess(t, cwd, homeEnv, argv...)
+	fakeProcesses(t, p)
+	return p.PID
+}
+
+func startPersonaProcess(t *testing.T, cwd, homeEnv string, argv ...string) procid.Info {
+	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("requires /proc")
 	}
@@ -882,8 +956,49 @@ func personaProcess(t *testing.T, cwd, homeEnv string, argv ...string) int {
 		}
 	})
 	pid := cmd.Process.Pid
-	fakeProcesses(t, procid.Info{PID: pid, PGID: pid, TPGID: pid, Session: pid, Name: argv[0], Start: procid.Start(pid), Argv: argv})
-	return pid
+	return procid.Info{PID: pid, PGID: pid, TPGID: pid, Session: pid, Name: argv[0], Start: procid.Start(pid), Argv: argv}
+}
+
+func TestExternalExplicitSessionOwners(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	config, cwd := filepath.Join(home, ".claude"), t.TempDir()
+	env := "CLAUDE_CONFIG_DIR=" + config
+	liveRecord(t, config, cwd, sidIdle, "resumed")
+	a := startPersonaProcess(t, cwd, env, "claude", "--resume", sidIdle)
+	b := startPersonaProcess(t, cwd, env, "claude", "--session-id", sidBusy)
+	time.Sleep(50 * time.Millisecond)
+	if _, ok := providers.FileBirth(liveRecord(t, config, cwd, sidBusy, "new")); !ok {
+		t.Skip("filesystem lacks birth times")
+	}
+	// The first observation can infer /clear. The next one has proof
+	// that the new record belongs to a different CLI.
+	src := NewLive(ix)
+	defer src.Close()
+	fakeProcesses(t, a)
+	rep, err := src.External(t.Context(), nil, time.Now())
+	if err != nil || byID(rep)[sidBusy].Evidence != "new-transcript" {
+		t.Fatalf("missing initial /clear inference: %v", err)
+	}
+	fakeProcesses(t, a, b)
+	rep, err = src.External(t.Context(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, live := byID(rep), ix.LiveSessions()
+	for id, pid := range map[string]int{sidIdle: a.PID, sidBusy: b.PID} {
+		if r := rows[id]; !r.Live || r.PID != pid || r.Evidence != "argv-session" {
+			t.Errorf("wrong observed owner for %s: pid=%d via %s, want %d", id, r.PID, r.Evidence, pid)
+		}
+		if !slices.Contains(live, LiveSession{"claude", id, config}) {
+			t.Errorf("missing live session %s", id)
+		}
+		if o, ok := ix.SessionOwner("claude", id, nil); !ok || o.PID != pid {
+			t.Errorf("wrong busy owner for %s: %d, want %d", id, o.PID, pid)
+		}
+	}
+	if o, ok := ix.SessionOwner("claude", sidBusy, func(pid int) bool { return pid == b.PID }); ok {
+		t.Errorf("skipped live session reassigned to %d", o.PID)
+	}
 }
 
 func TestPersonaClaudeResumeUsesProcessHome(t *testing.T) {
@@ -1712,7 +1827,7 @@ func TestExternalNamesTheCLI(t *testing.T) {
 	sid := func(n int) string { return fmt.Sprintf("44444444-0000-4000-8000-%012d", n) }
 	shell := procid.Info{PID: 90, PPID: 1, PGID: 90, Name: "zsh", Argv: []string{"-zsh"}, Start: "s90"}
 	procs := []procid.Info{shell,
-		{PID: 100, PPID: 90, PGID: 100, Name: "bash", Argv: []string{"bash", "/home/u/.local/bin/mycc", "--resume"}, Start: "s100"},
+		{PID: 100, PPID: 90, PGID: 100, Session: 90, Name: "bash", Argv: []string{"bash", "/home/u/.local/bin/mycc", "--resume"}, Start: "s100"},
 		{PID: 107, PPID: 90, PGID: 107, Name: "bash", Argv: []string{"bash", "/home/u/.local/bin/mycodex"}, Start: "s107"},
 		{PID: 108, PPID: 107, PGID: 107, Name: "codex", Argv: []string{"codex"}, Start: "s108"},
 	}
@@ -1757,6 +1872,10 @@ func TestExternalNamesTheCLI(t *testing.T) {
 		if got[id].CLI != want {
 			t.Errorf("%s: cli %q, want %q (%+v)", id, got[id].CLI, want, got[id])
 		}
+	}
+	nested := procid.Info{PID: 110, PPID: 100, Session: 110, Name: "claude"}
+	if cli := newProcTable(procs).cliOf(nested, "claude", providers.NewProcessClassifier()); cli != "claude" {
+		t.Errorf("nested CLI inherited wrapper name %q", cli)
 	}
 }
 

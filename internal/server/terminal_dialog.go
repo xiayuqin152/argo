@@ -62,7 +62,8 @@ func (s *Server) terminalDialog(w http.ResponseWriter, r *http.Request) {
 
 // answerTerminalDialog is POST /api/terminals/{id}/dialog: under the terminal
 // submit lock, re-verifies terminal liveness, optional target identity, live
-// screen fingerprint, and keyboard state before sending the chosen digit key.
+// screen fingerprint, and keyboard state (both before and after daemon hello)
+// before sending the chosen digit key.
 func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Target      *terminalAgentIdentity `json:"target,omitempty"`
@@ -94,53 +95,63 @@ func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		fail(w, markNotSent(err))
 		return
 	}
-	if body.Target != nil {
-		if err := s.verifyChatTargetContext(ctx, id, *body.Target); err != nil {
-			writeError(w, http.StatusConflict, markNotSent(err))
-			return
-		}
-	}
-	if !info.Alive {
-		writeError(w, http.StatusConflict, markNotSent(errors.New("终端已退出")))
+	profile, check, err := s.chatInputCheck(ctx, info, body.Target, "", false)
+	if err != nil {
+		writeError(w, http.StatusConflict, markNotSent(err))
 		return
 	}
-	engine := s.resolveDialogEngine(info, body.Target)
+	engine := profile.Engine
+	if engine == "" {
+		engine = s.resolveDialogEngine(info, body.Target)
+	}
 	if engine != "claude" {
 		writeError(w, http.StatusConflict, markNotSent(errors.New("当前终端没有可确认的 Claude 对话框")))
 		return
+	}
+	validateMenu := func(sc ptyd.Screen) (providers.ClaudeMenu, error) {
+		m, ok := providers.ClaudeDialogMenu(sc.Lines)
+		if !ok {
+			return m, errHeld{"终端对话框已关闭或已变化"}
+		}
+		if m.Fingerprint != body.Fingerprint || body.Index >= len(m.Options) || m.Options[body.Index] != body.Label {
+			return m, errHeld{"终端选项已变化，请核对最新提示后再选"}
+		}
+		if slices.Contains(m.Options[:body.Index], body.Label) || slices.Contains(m.Options[body.Index+1:], body.Label) {
+			return m, errHeld{"相同标签的选项请在终端里选择"}
+		}
+		return m, nil
 	}
 	screen, err := s.screenContext(ctx, id)
 	if err != nil {
 		fail(w, markNotSent(err))
 		return
 	}
-	menu, ok := providers.ClaudeDialogMenu(screen.Lines)
-	if !ok {
-		writeError(w, http.StatusConflict, markNotSent(errors.New("终端对话框已关闭或已变化")))
+	menu, err := validateMenu(screen)
+	if err != nil {
+		writeError(w, http.StatusConflict, markNotSent(err))
 		return
-	}
-	if menu.Fingerprint != body.Fingerprint || body.Index >= len(menu.Options) || menu.Options[body.Index] != body.Label {
-		writeError(w, http.StatusConflict, markNotSent(errors.New("终端选项已变化，请核对最新提示后再选")))
-		return
-	}
-	if slices.Contains(menu.Options[:body.Index], body.Label) || slices.Contains(menu.Options[body.Index+1:], body.Label) {
-		writeError(w, http.StatusConflict, markNotSent(errors.New("相同标签的选项请在终端里选择")))
-		return
-	}
-	if body.Target != nil {
-		if err := s.verifyChatTargetContext(ctx, id, *body.Target); err != nil {
-			writeError(w, http.StatusConflict, markNotSent(err))
-			return
-		}
 	}
 	if ctx.Err() != nil {
 		return
 	}
 	guardedCtx := ptyd.WithKeyboard(ctx, info.Keyboard, info.InputAt)
 	key := []byte{byte('1' + body.Index)}
-	if err := interruptInput(s, guardedCtx, info, key); err != nil {
+	err = interruptInput(s, guardedCtx, info, key, func() error {
+		current, serr := s.screenContext(ctx, id)
+		if serr != nil {
+			return serr
+		}
+		if _, merr := validateMenu(current); merr != nil {
+			return merr
+		}
+		if check != nil {
+			return check()
+		}
+		return nil
+	})
+	if err != nil {
 		var held errHeld
-		if errors.As(err, &held) {
+		if errors.As(err, &held) || errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) {
 			writeError(w, http.StatusConflict, markNotSent(err))
 			return
 		}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -12,6 +13,66 @@ import (
 	"loom/internal/agent/providers"
 )
 
+// A truncate and rewrite can pass the old EOF between polls without
+// changing the inode. Keep a small head+tail digest at the boundary,
+// independent of the moving read cursor. Never copy transcript text into
+// the receipt.
+type queueAnchor struct {
+	At  int64  `json:"at"`
+	Sum string `json:"sum"`
+}
+
+const queueAnchorSample = 128
+
+func queueAnchorAt(path string, offset int64) queueAnchor {
+	a := queueAnchor{At: offset}
+	if offset <= 0 {
+		return a
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return a
+	}
+	defer f.Close()
+	var buf [2 * queueAnchorSample]byte
+	if offset <= int64(len(buf)) {
+		if _, err := f.ReadAt(buf[:offset], 0); err != nil {
+			return a
+		}
+		sum := sha256.Sum256(buf[:offset])
+		a.Sum = hex.EncodeToString(sum[:])
+		return a
+	}
+	if _, err := f.ReadAt(buf[:queueAnchorSample], 0); err != nil {
+		return a
+	}
+	if _, err := f.ReadAt(buf[queueAnchorSample:], offset-queueAnchorSample); err != nil {
+		return a
+	}
+	sum := sha256.Sum256(buf[:])
+	a.Sum = hex.EncodeToString(sum[:])
+	return a
+}
+
+func (a queueAnchor) matches(path string) bool {
+	// Older receipts and the first input have no anchor. An unreadable
+	// or lost nonzero boundary cannot confirm a write.
+	return a.At == 0 || a.Sum != "" && queueAnchorAt(path, a.At) == a
+}
+
+// A submission can precede creation of the log. Pin the first file, and
+// remember an observed truncation even if the same bytes are written back.
+func (a *queueAnchor) hasDelta(file *transcriptID, offset int64, st fileStamp) bool {
+	if !st.ok || *file != (transcriptID{}) && *file != st.transcriptID() {
+		return false
+	}
+	*file = st.transcriptID()
+	if st.size < offset {
+		*a = queueAnchor{At: offset}
+	}
+	return st.size > offset
+}
+
 // queueInput is a submitted prompt's transcript boundary. Keep a digest so hiding
 // an accepted handoff can erase its text without losing echo correlation.
 type queueInput struct {
@@ -19,6 +80,7 @@ type queueInput struct {
 	Path     string       `json:"path"` // empty until the first rollout after /clear
 	File     transcriptID `json:"file,omitzero"`
 	Offset   int64        `json:"offset"`
+	Anchor   queueAnchor  `json:"anchor,omitzero"`
 	Key      string       `json:"key"`
 	Image    bool         `json:"image,omitempty"`
 	Previous []int64      `json:"previous,omitempty"` // earlier writes of the same prompt
@@ -52,7 +114,7 @@ func queueInputOf(m model.Manifest, text string, clear *codexClear, images ...st
 	in := queueInputAt(m.LaunchID, providers.SessionDir(providers.RunTranscriptFor(m, b)), text, images...)
 	if in != nil && clear.blocks(m, b) {
 		// The next rollout starts with this submission, with no earlier handoffs.
-		in.Path, in.Offset, in.File = "", 0, transcriptID{}
+		in.Path, in.Offset, in.File, in.Anchor = "", 0, transcriptID{}, queueAnchor{}
 	}
 	return in
 }
@@ -62,7 +124,8 @@ func queueInputAt(launch, path, text string, images ...string) *queueInput {
 		return nil
 	}
 	if st, ok := transcriptBoundary(path); ok {
-		return &queueInput{Launch: launch, Path: path, File: st.transcriptID(), Offset: st.size, Key: queuePromptKey(text), Image: len(images) > 0}
+		return &queueInput{Launch: launch, Path: path, File: st.transcriptID(), Offset: st.size,
+			Anchor: queueAnchorAt(path, st.size), Key: queuePromptKey(text), Image: len(images) > 0}
 	}
 	return nil
 }
@@ -92,7 +155,8 @@ func (q *runQueue) submissionInput(id string, boundary *queueInput) *queueInput 
 	q.doc.bindInputs(in.Launch, in.Path, in.File)
 	add := func(previous *queueInput, home string) {
 		if previous != nil && previous.Key == in.Key && previous.Launch == in.Launch &&
-			previous.Offset <= in.Offset && codexHomeMatches(home, in.Path) && previous.sameRollout(in.Path, in.File) {
+			previous.Offset <= in.Offset && codexHomeMatches(home, in.Path) && previous.sameRollout(in.Path, in.File) &&
+			(previous.Anchor == in.Anchor || previous.Anchor.matches(in.Path)) {
 			in.Previous = append(in.Previous, previous.Offset)
 		}
 	}
@@ -126,6 +190,8 @@ type queueObservation struct {
 	stamp               fileStamp
 	next                int64
 	started             int64
+	matchedAt           queueAnchor               // prompt seen in an earlier poll, awaiting its turn end
+	cursor              queueAnchor               // rolling anchor at next to catch rewrites behind the read cursor
 	items               providers.CodexQueueItems // Codex item keys or Claude IDs consumed by earlier writes
 	earlier             map[string]promptEchoes
 	active, matched     string
@@ -214,11 +280,21 @@ func (o *queueObservation) scan(path string, stamp fileStamp, visit func(provide
 // Order and turn identity work for equally stamped or unstamped records.
 func (in *queueInput) codexSubmitEnded() bool {
 	stamp := statStamp(in.Path)
-	if !stamp.ok || stamp.size <= in.Offset || in.File != (transcriptID{}) && stamp.transcriptID() != in.File {
-		in.observation = nil
+	o := in.observation
+	if o != nil && o.stamp == stamp {
+		return o.ended && o.active == ""
+	}
+	if !in.Anchor.hasDelta(&in.File, in.Offset, stamp) {
 		return false
 	}
-	o := in.observation
+	if o != nil && stamp.size < o.next {
+		in.Anchor = queueAnchor{At: max(in.Offset, o.next)}
+		return false
+	}
+	if !in.Anchor.matches(in.Path) || o != nil && (o.cursor != in.Anchor && !o.cursor.matches(in.Path) ||
+		o.matchedAt != in.Anchor && o.matchedAt != o.cursor && !o.matchedAt.matches(in.Path)) {
+		return false
+	}
 	if !o.continues(stamp) {
 		o = &queueObservation{next: in.Offset, items: providers.CodexQueueItems{}}
 		if len(in.Previous) > 0 {
@@ -228,6 +304,7 @@ func (in *queueInput) codexSubmitEnded() bool {
 			o.earlier = map[string]promptEchoes{in.Key: {offsets: in.Previous, image: true}}
 		}
 	}
+	prevNext := o.next
 	err := o.scan(in.Path, stamp, func(e providers.CodexQueueEvent) bool {
 		if o.matched != "" || queuePromptKey(e.Text) != in.Key || o.takeEarlier(in.Key, e) || e.Offset < in.Offset {
 			return false
@@ -243,6 +320,16 @@ func (in *queueInput) codexSubmitEnded() bool {
 	if err != nil {
 		in.observation = nil
 		return false
+	}
+	if o.next > prevNext && !o.ended {
+		o.cursor = queueAnchorAt(in.Path, o.next)
+	}
+	if o.matched != "" && !o.ended && o.matchedAt.At == 0 {
+		if o.cursor.At == o.next {
+			o.matchedAt = o.cursor
+		} else {
+			o.matchedAt = queueAnchorAt(in.Path, o.next)
+		}
 	}
 	in.observation = o
 	return o.ended && o.active == ""
@@ -353,15 +440,19 @@ func (mark *pastedMark) scanPrompt(text string, inputs []queueInput) (seen, edit
 	if mark.Engine == "codex" {
 		return scanCodexPasted(mark, text, inputs)
 	}
+	stamp := statStamp(mark.Path)
 	if mark.Engine != "claude" || len(inputs) == 0 {
+		if !mark.Anchor.hasDelta(&mark.File, mark.Offset, stamp) || !mark.Anchor.matches(mark.Path) {
+			return false, false, mark.Offset, nil
+		}
 		return providers.SawPromptOrAny(mark.Engine, mark.Path, mark.Offset, text)
 	}
-	stamp := statStamp(mark.Path)
 	p := mark.pasteProgress(stamp, inputs)
 	if p == nil {
 		return false, false, mark.Offset, nil
 	}
 	if p.stamp != stamp && !p.confirmed {
+		prevNext := p.next
 		want := strings.TrimSpace(text)
 		err = p.scanPrompts(*mark, func(pos int64, _, got string) bool {
 			if pos < mark.Offset {
@@ -372,6 +463,9 @@ func (mark *pastedMark) scanPrompt(text string, inputs []queueInput) (seen, edit
 			return p.confirmed
 		})
 		if err == nil {
+			if p.next > prevNext && !p.confirmed {
+				p.cursor = queueAnchorAt(mark.Path, p.next)
+			}
 			p.stamp, mark.progress = stamp, p
 		}
 	}
@@ -389,6 +483,11 @@ type pasteObservation struct {
 func observeEarlier(offset int64, inputs []queueInput) queueObservation {
 	o := queueObservation{next: offset, items: providers.CodexQueueItems{}, earlier: map[string]promptEchoes{}}
 	for _, in := range inputs {
+		// Check the earlier writes when building the snapshot, not on
+		// every poll. A replaced write cannot consume a new draft's echo.
+		if !in.Anchor.matches(in.Path) {
+			continue
+		}
 		o.next = min(o.next, in.Offset)
 		e := o.earlier[in.Key]
 		// A response may have only the caption of an image UserMessage.
@@ -459,12 +558,17 @@ func (mark *pastedMark) pasteProgress(stamp fileStamp, inputs []queueInput) *pas
 	if mark.progress != nil && !mark.progress.continues(stamp) {
 		mark.progress = nil
 	}
-	if !stamp.ok || stamp.size <= mark.Offset {
+	p := mark.progress
+	if !mark.Anchor.hasDelta(&mark.File, mark.Offset, stamp) {
 		return nil
 	}
-	p := mark.progress
+	if p == nil || p.stamp != stamp {
+		if !mark.Anchor.matches(mark.Path) || p != nil && p.cursor != mark.Anchor && !p.cursor.matches(mark.Path) {
+			return nil
+		}
+	}
 	if p == nil || !slices.EqualFunc(p.inputs, inputs, func(a, b queueInput) bool {
-		return a.Path == b.Path && a.Offset == b.Offset && a.Key == b.Key && a.Image == b.Image
+		return a.Path == b.Path && a.File == b.File && a.Offset == b.Offset && a.Anchor == b.Anchor && a.Key == b.Key && a.Image == b.Image
 	}) {
 		return &pasteObservation{boundary: mark.Offset, inputs: inputs, queueObservation: observeEarlier(mark.Offset, inputs)}
 	}
@@ -487,6 +591,7 @@ func scanCodexPasted(mark *pastedMark, text string, inputs []queueInput) (seen, 
 	if p.confirmed {
 		return true, false, p.next, nil
 	}
+	prevNext := p.next
 	want := strings.TrimSpace(text)
 	err = p.scan(mark.Path, stamp, func(e providers.CodexQueueEvent) bool {
 		key := queuePromptKey(e.Text)
@@ -520,6 +625,9 @@ func scanCodexPasted(mark *pastedMark, text string, inputs []queueInput) (seen, 
 		return false
 	})
 	if err == nil {
+		if p.next > prevNext && !p.confirmed {
+			p.cursor = queueAnchorAt(mark.Path, p.next)
+		}
 		mark.progress = p
 	}
 	if !p.seen && (p.active != "" || p.response != "") {

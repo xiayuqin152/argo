@@ -208,10 +208,11 @@ type Entry struct {
 	Stale       bool   `json:"stale"`
 	GitStale    bool   `json:"gitStale"`
 	Unremovable string `json:"unremovable,omitempty"`
-	// Fingerprint identifies what this entry showed: HEAD, every uncommitted
+	// Fingerprint identifies the checkout, branch, HEAD, every uncommitted
 	// change with its file stamp, adopted state, occupants and the non-Git keep snapshot. A
 	// delete sends the one it confirmed; anything different is refused (BG2-01).
 	Fingerprint string `json:"fingerprint,omitempty"`
+	checkoutID  string
 	// Initializing: its initialisation command is still running (BG3-03),
 	// or its state cannot be read (setupUnknown says why, BG132-01).
 	Initializing bool `json:"initializing,omitempty"`
@@ -1087,12 +1088,15 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 	}
 
 	if !e.Missing && !raw.Bare {
+		id, idErr := gitx.WorktreeID(raw.Path)
 		readStatus := s.opts.ReadStatus
 		if readStatus == nil {
 			readStatus = gitx.ReadWorkTreeStatus
 		}
 		st, statusErr := readStatus(ctx, raw.Path, maxChangedFiles, maxIgnoredSamples)
-		if statusErr != nil && st.Digest == "" {
+		if idErr != nil {
+			e.Error = idErr.Error()
+		} else if statusErr != nil && st.Digest == "" {
 			e.Error = "读取工作树状态失败：" + statusErr.Error()
 		} else {
 			e.Tracked, e.Untracked = st.Tracked, st.Untracked
@@ -1100,7 +1104,8 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 			e.ChangedMore = e.Tracked+e.Untracked > len(e.Changed)
 			e.Ignored = st.Ignored
 			e.IgnoredSample = st.IgnoredTop
-			e.Fingerprint = fingerprint(raw.Head, st.Digest, protectionRevision(protection), fmt.Sprint(e.Adopted), occupancyRevision(occ.byPath[e.Path], occ.err != nil))
+			e.checkoutID = id
+			e.Fingerprint = fingerprint(raw.Head, st.Digest, id, raw.Branch, protectionRevision(protection), fmt.Sprint(e.Adopted), occupancyRevision(occ.byPath[e.Path], occ.err != nil))
 			if statusErr != nil {
 				// A conservative Git snapshot may come with a shared-config error.
 				// Keep the fingerprint for the more specific setup-unknown refusal.

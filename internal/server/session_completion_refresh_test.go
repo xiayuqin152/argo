@@ -191,6 +191,9 @@ func TestCompleteSessionsWaitForWarmScan(t *testing.T) {
 	if gen := s.sessions.SnapshotGeneration(); gen != 2 {
 		t.Fatalf("warm scan published generation %d, want 2 (one scan)", gen)
 	}
+	if _, err := query(t.Context()); err != nil || s.sessions.SnapshotGeneration() != 2 {
+		t.Fatalf("joining an unchanged scan invalidated its result: generation=%d err=%v", s.sessions.SnapshotGeneration(), err)
+	}
 	if _, err := query(request); !errors.Is(err, context.Canceled) {
 		t.Fatalf("fresh completion ignored an already cancelled request: %v", err)
 	}

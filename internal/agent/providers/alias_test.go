@@ -304,8 +304,8 @@ func TestLoginShellCommandExpandsAliasFromPrivateRC(t *testing.T) {
 
 	args := []string{"two words", "quote'$(touch " + marker + ")"}
 	declared := filepath.Join(home, "Claude's home")
-	for _, tc := range []struct{ profileHome, want string }{{"", loginHome}, {declared, declared}} {
-		m := model.Manifest{NativeHome: declared, Profile: model.Profile{Engine: "claude", Command: "fixture-ld", Alias: true, NativeHome: tc.profileHome}}
+	for _, tc := range []struct{ profileHome, fork, want string }{{"", "", loginHome}, {declared, "", declared}, {"", "parent", declared}} {
+		m := model.Manifest{NativeHome: declared, ForkSourceID: tc.fork, Profile: model.Profile{Engine: "claude", Command: "fixture-ld", Alias: true, NativeHome: tc.profileHome}}
 		out, err := runAliasLoginShell(t, LoginShellCommand(append([]string{"fixture-ld"}, args...), AgentHomeEnvironment(nil, m)...))
 		if err != nil {
 			t.Fatalf("login shell did not expand alias: %v\n%s", err, out)

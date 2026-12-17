@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -63,6 +62,24 @@ func askQuestion(t *testing.T, m model.Manifest, id string) {
 	t.Helper()
 	notificationHook(t, m, "PreToolUse", map[string]any{"tool_use_id": id, "tool_name": "AskUserQuestion", "tool_input": map[string]any{
 		"questions": []any{map[string]any{"question": "要继续吗？", "options": []any{map[string]any{"label": "同意"}, map[string]any{"label": "拒绝"}}}}}})
+}
+
+func TestReplyVisibilityWithPendingPermission(t *testing.T) {
+	s, m, term := managedInputFixture(t)
+	notificationHook(t, m, "SubagentStart", map[string]any{"agent_id": "worker", "agent_type": "general-purpose"})
+	notificationHook(t, m, "PermissionRequest", map[string]any{"agent_id": "worker", "tool_use_id": "p1", "tool_name": "Read"})
+	askQuestion(t, m, "q1")
+	// A key can hide the worker's permission from the view. It cannot
+	// enable remote answers until the native request is resolved.
+	term.InputAt = time.Now()
+	showScreen(t, promptScreen)
+	v, _, err := s.agents.teamWithInfo(m.ID, term.ID, &term, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Asks) != 1 || v.Asks[0].Kind != "question" || v.Asks[0].TerminalOnly != errRemotePermission.Error() {
+		t.Fatalf("reply offered beside a pending permission: %+v", v.Asks)
+	}
 }
 
 func TestQuestionReplyRejectsOldNoticeAfterQ1BecomesQ2(t *testing.T) {
@@ -298,6 +315,72 @@ func TestQuestionReplyHookProcess(t *testing.T) {
 	}
 }
 
+// Answer both terminal reads while the input connection is open.
+func replyTestPTY(t *testing.T, terms []ptyd.Info, input func(ptyd.Request) error) *ptyd.Client {
+	t.Helper()
+	return fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+		switch req.Op {
+		case "list":
+			return ptyd.Response{OK: true, Terminals: terms}
+		case "get":
+			for i := range terms {
+				if terms[i].ID == req.ID {
+					return ptyd.Response{OK: true, Terminal: &terms[i]}
+				}
+			}
+		case "input-agent":
+			if err := input(req); err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true}
+		}
+		t.Errorf("unexpected reply PTY request %q for %q", req.Op, req.ID)
+		return ptyd.Response{Error: "unexpected request"}
+	})
+}
+
+func TestReplyRechecksSubmitDuringHello(t *testing.T) {
+	s, m, term := managedInputFixture(t)
+	ready := make(chan struct{})
+	close(ready)
+	s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
+	options := []any{map[string]any{"label": "yes"}, map[string]any{"label": "no"}}
+	notificationHook(t, m, "PreToolUse", map[string]any{"tool_use_id": "pair", "tool_name": "AskUserQuestion", "tool_input": map[string]any{
+		"questions": []any{map[string]any{"question": "A?", "options": options}, map[string]any{"question": "B?", "options": options}}}})
+	e, err := s.agents.load(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := itemID(questionIdentity(m, e.snap.Agents[0]), 1)
+	e.mu.Unlock()
+	writes := make(chan string, 2)
+	s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+		writes <- string(r.Data)
+		return nil
+	})
+	old := askScreen
+	t.Cleanup(func() { askScreen = old })
+	bar := "← ☒ A ☐ B ✔ Submit →"
+	askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+		screen := ptyd.Screen{Lines: []string{bar, "B?", "❯ 1. yes", "2. no"}}
+		bar = "← ☐ A ☐ B ✔ Submit →" // the extra 1 would answer a different question
+		return screen, nil
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /{run}", s.replyToQuestion)
+	post := func() *httptest.ResponseRecorder {
+		return boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "no"}, "")
+	}
+	w := post()
+	if w.Code != http.StatusConflict || len(writes) != 0 {
+		t.Fatalf("stale Submit: %d %s, writes=%d", w.Code, w.Body, len(writes))
+	}
+	assertNotSent(t, w, true)
+	if w = post(); w.Code != http.StatusOK || len(writes) != 1 || <-writes != "2" {
+		t.Fatalf("fresh reply: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestQuestionReplyHoldsHookLockThroughPTYWrite(t *testing.T) {
 	if isolate(t) {
 		return
@@ -312,56 +395,18 @@ func TestQuestionReplyHoldsHookLockThroughPTYWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	socket := filepath.Join(filepath.Dir(e.home), "reply-pty.sock")
-	ln, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
 	writing, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	allowWrite := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(allowWrite)
-	serverDone := make(chan struct{})
-	go func() {
-		defer close(serverDone)
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			func() {
-				defer conn.Close()
-				conn.SetDeadline(time.Now().Add(10 * time.Second))
-				if _, _, err := ptyd.ReadFrame(conn); err != nil {
-					return
-				}
-				ptyd.WriteJSON(conn, ptyd.Response{OK: true, Version: ptyd.Version})
-				_, data, err := ptyd.ReadFrame(conn)
-				if err != nil {
-					return
-				}
-				var req ptyd.Request
-				json.Unmarshal(data, &req)
-				if req.Op == "list" {
-					ptyd.WriteJSON(conn, ptyd.Response{OK: true, Terminals: terms})
-				} else if req.Op == "input-agent" {
-					close(writing)
-					<-release
-					err := e.s.PTY.InputAgent(req.ID, req.Run, req.Launch, req.Data, req.User == nil || *req.User)
-					response := ptyd.Response{OK: err == nil}
-					if err != nil {
-						response.Error = err.Error()
-					}
-					ptyd.WriteJSON(conn, response)
-				}
-			}()
-		}
-	}()
-	t.Cleanup(func() { allowWrite(); ln.Close(); <-serverDone })
 	// Use the real run state with a controlled PTY transport; production
 	// execution still performs a single real write to the fake CLI's PTY.
-	s := &Server{PTY: &ptyd.Client{Socket: socket}, agents: e.s.agents}
+	client := replyTestPTY(t, terms, func(req ptyd.Request) error {
+		close(writing)
+		<-release
+		return e.s.PTY.InputAgent(req.ID, req.Run, req.Launch, req.Data, req.User == nil || *req.User)
+	})
+	t.Cleanup(allowWrite)
+	s := &Server{PTY: client, agents: e.s.agents}
 	data, _ := json.Marshal(replyBody(q, "Q1 的原子回复"))
 	r := httptest.NewRequest(http.MethodPost, "/api/agents/"+m.ID+"/reply", bytes.NewReader(data))
 	r.SetPathValue("run", m.ID)

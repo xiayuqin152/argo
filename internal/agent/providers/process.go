@@ -229,6 +229,17 @@ func LiveCodexBinding(m model.Manifest) Binding {
 // LiveCodexBindingFor observes the live thread using an already-read binding.
 func LiveCodexBindingFor(m model.Manifest, bound Binding) Binding {
 	b, confirmed := liveCodexThread(m, bound)
+	return codexBindingInHome(m, b, confirmed)
+}
+
+// ObserveCodexBinding checks the current thread without changing the saved
+// binding. A read or a refused input must not move the run to another thread.
+func ObserveCodexBinding(m model.Manifest, bound Binding) Binding {
+	b, confirmed := observeCodexThread(m, bound)
+	return codexBindingInHome(m, b, confirmed)
+}
+
+func codexBindingInHome(m model.Manifest, b Binding, confirmed bool) Binding {
 	// A saved ID from another home cannot address a copy in this launch.
 	if !confirmed && b.Transcript != "" {
 		home := manualCodexHome(SessionDir(b.Transcript))
@@ -247,6 +258,15 @@ func LiveCodexThread(m model.Manifest) string {
 // liveCodexThread reports separately whether exactly one open root confirms
 // the result. A native fork cannot use the delivery fallback while /new runs.
 func liveCodexThread(m model.Manifest, bound Binding) (Binding, bool) {
+	b, confirmed := observeCodexThread(m, bound)
+	// Keep a confirmed path for observers and for forks after the CLI exits.
+	if confirmed && b != bound && store.Write(m.ID, "binding.json", b) != nil {
+		return Binding{}, false
+	}
+	return b, confirmed
+}
+
+func observeCodexThread(m model.Manifest, bound Binding) (Binding, bool) {
 	// Only the first binding must prove the fork parent. A later /new
 	// belongs to this run even though it has a different lineage.
 	roots, mismatched, err := codexRootsOfProcess(m, true)
@@ -263,11 +283,7 @@ func liveCodexThread(m model.Manifest, bound Binding) (Binding, bool) {
 		return Binding{}, false
 	}
 	for _, b := range roots {
-		// A copied session can have the same ID in another home. Keep the
-		// confirmed path for observers and for forks after the CLI exits.
-		if b == bound || store.Write(m.ID, "binding.json", b) == nil {
-			return b, true
-		}
+		return b, true
 	}
 	return Binding{}, false
 }

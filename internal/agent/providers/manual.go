@@ -74,6 +74,16 @@ type ManualSession struct {
 	// without lsof, /proc, or env inspection.
 	configDir string
 	procStart string
+	launch    Binding // verified argv record before a possible /clear
+}
+
+// DirectBinding excludes a /clear inference. A fork has no launch record
+// of its own until the process supplies direct evidence.
+func (s ManualSession) DirectBinding() Binding {
+	if s.Binding == "new-transcript" {
+		return s.launch
+	}
+	return Binding{SessionID: s.ID, Transcript: s.Transcript}
 }
 
 // Identity binds deferred input to the process and native conversation. The
@@ -922,34 +932,32 @@ func claudeManualSession(procs []ForegroundProcess, managedSessions []ArgoSessio
 		if len(found) > beforeFD {
 			continue
 		}
-		bound := false
 		if config != "" {
-			ids := claudeSessionArgs(p.Argv)
-			argvIDs := ids
+			argvIDs := claudeSessionArgs(p.Argv)
 			fork := claudeForksSession(p.Argv)
-			if fork {
-				// `--resume SRC --fork-session` writes a new session: SRC is the
-				// source it copied, not the conversation this CLI is in.
-				ids = nil
-			}
-			beforeArgv := len(found)
-			for _, id := range ids {
-				if path := findClaudeTranscriptIn(config, id, cwd); path != "" {
-					add(p, id, cwd, path, "argv-session", config, procStart, claudeProcRecord{})
-					bound = true
+			if !fork {
+				for _, id := range argvIDs {
+					if path := findClaudeTranscriptIn(config, id, cwd); path != "" {
+						add(p, id, cwd, path, "argv-session", config, procStart, claudeProcRecord{})
+					}
 				}
 			}
-			if len(ids) > 0 || fork {
-				// A session this process created since it started: the fork itself, or
-				// the one /clear (or /resume) moved it to. The newest one is current.
-				if id, path := newClaudeTranscript(p, cwd, config, argvIDs, managedSessions); id != "" {
-					found = found[:beforeArgv]
+			// A /clear needs a verified launch. A fork creates its own
+			// record directly and only names the source it copied.
+			launch := found[beforeFD:]
+			if len(launch) > 0 || fork {
+				if id, path := newClaudeTranscript(p, cwd, config, argvIDs, launch, managedSessions); id != "" {
+					var original Binding
+					if len(launch) == 1 {
+						original = launch[0].DirectBinding()
+					}
+					found = found[:beforeFD]
 					add(p, id, cwd, path, "new-transcript", config, procStart, claudeProcRecord{})
-					bound = true
+					found[beforeFD].launch = original
 				}
 			}
 		}
-		if !bound && !fdsOK {
+		if len(found) == beforeFD && !fdsOK {
 			degraded = true
 		}
 	}
@@ -1204,7 +1212,7 @@ func claudeForksSession(argv []string) bool {
 // arguments and managed sessions that can belong to this home.
 // Without the process start time, config, project directory, or file birth times
 // there is no answer.
-func newClaudeTranscript(p ForegroundProcess, cwd, config string, argvIDs []string, managed []ArgoSession) (id, path string) {
+func newClaudeTranscript(p ForegroundProcess, cwd, config string, argvIDs []string, launch []ManualSession, managed []ArgoSession) (id, path string) {
 	var started time.Time
 	var ok bool
 	if p.Start != "" {
@@ -1215,6 +1223,15 @@ func newClaudeTranscript(p ForegroundProcess, cwd, config string, argvIDs []stri
 	if !ok || config == "" || cwd == "" {
 		return "", ""
 	}
+	for _, m := range launch {
+		born, ok := fileBirth(m.Transcript)
+		if !ok {
+			return "", ""
+		}
+		if born.After(started) {
+			started = born
+		}
+	}
 	files, _ := filepath.Glob(filepath.Join(config, "projects", ClaudeProjectPath(cwd), "*.jsonl"))
 	var newest time.Time
 	for _, f := range files {
@@ -1223,7 +1240,7 @@ func newClaudeTranscript(p ForegroundProcess, cwd, config string, argvIDs []stri
 			continue
 		}
 		born, ok := fileBirth(f)
-		if !ok || born.Before(started) {
+		if !ok || !born.After(started) {
 			continue
 		}
 		// Resolve directory aliases only for a new record with a matching ID.
@@ -1368,6 +1385,7 @@ var (
 	manualMarkerAssistant          = []byte(`"assistant"`)
 	manualMarkerMessage            = []byte(`"message"`)
 	manualMarkerTurnContext        = []byte(`"turn_context"`)
+	manualMarkerResponseUsage      = []byte(`"token_usage_record"`)
 	manualMarkerTokenCount         = []byte(`"token_count"`)
 	manualMarkerThreadSetting      = []byte(`"thread_settings_applied"`)
 	manualMarkerSessionMeta        = []byte(`"session_meta"`)
@@ -1681,7 +1699,7 @@ func ClaudeTailTitle(path string) string { return manualClaudeTitle(path) }
 type manualUsageState struct {
 	usage         model.Usage
 	hasUsage      bool
-	balances      manualCodexBalances
+	balances      codexSpend
 	contextBytes  int64 // distance back to the latest accounting record
 	effort        string
 	modelDeclared bool // an explicit selection takes precedence over token_count.info
@@ -1699,39 +1717,8 @@ type manualUsagePatch struct {
 	source       string
 	hasWindow    bool
 	window       int
-	balances     manualCodexBalances
+	balances     codexSpend
 	startOrdinal codexHistoryStart
-}
-
-// Keep the balance before the last measured call so repeats can refine
-// that call's split without adding the same last_token_usage twice.
-type manualCodexBalances struct {
-	total, base, pending codexTokens
-}
-
-func (b *manualCodexBalances) advance(total, last codexTokens) {
-	if !total.hasInput && total.Gross == 0 {
-		return
-	}
-	base, prev := b.total, b.pending
-	replay := total.replayOf(b.total)
-	if replay {
-		base, prev = b.base, b.total
-	}
-	total, matched := total.withLast(base, last, prev)
-	if !total.hasInput {
-		b.pending = total
-		return
-	}
-	// A bounded tail can carry an older split only across a known gain.
-	if matched {
-		total = total.withCache(base)
-	}
-	b.base, b.total = base, total.normalized()
-	// Refining the last charge must leave the next split available.
-	if !replay {
-		b.pending = codexTokens{}
-	}
 }
 
 type manualClaudeUsageRecord struct {
@@ -1765,6 +1752,7 @@ type manualCodexUsageRecord struct {
 	Payload   *struct {
 		Type string `json:"type"`
 		manualCodexSettings
+		codexResponseUsage
 		HistoryStart   codexHistoryStart    `json:"subagent_history_start_ordinal"`
 		ThreadSettings *manualCodexSettings `json:"thread_settings"`
 		Info           *struct {
@@ -1796,12 +1784,12 @@ func (r *manualCodexUsageRecord) selection() (string, string) {
 }
 
 func manualCodexUsageRelevant(line []byte) bool {
-	return bytes.Contains(line, manualMarkerTokenCount) || bytes.Contains(line, manualMarkerTurnContext) ||
+	return bytes.Contains(line, manualMarkerTokenCount) || bytes.Contains(line, manualMarkerResponseUsage) || bytes.Contains(line, manualMarkerTurnContext) ||
 		bytes.Contains(line, manualMarkerThreadSetting) || bytes.Contains(line, manualMarkerSessionMeta)
 }
 
 // readCodex reports whether this record supplied the current context.
-func (p *manualUsagePatch) readCodex(line []byte, first bool) (contextUpdated bool) {
+func (p *manualUsagePatch) readCodex(f *jsonlFile, line []byte, first bool) (contextUpdated bool) {
 	var rec manualCodexUsageRecord
 	if json.Unmarshal(line, &rec) != nil || rec.Payload == nil {
 		return false
@@ -1809,6 +1797,11 @@ func (p *manualUsagePatch) readCodex(line []byte, first bool) (contextUpdated bo
 	if first && rec.Type == "session_meta" {
 		p.startOrdinal = rec.Payload.HistoryStart
 	} else if p.startOrdinal.inherited(rec.Ordinal) {
+		return false
+	}
+	if rec.Type == "token_usage_record" {
+		r := rec.Payload
+		p.balances.observe(f, nil, responseReport(r.ResponseID, r.Usage.tokens(), r.Thread.tokens()), "")
 		return false
 	}
 	if rec.Type != "event_msg" || rec.Payload.Type != "token_count" {
@@ -1825,6 +1818,9 @@ func (p *manualUsagePatch) readCodex(line []byte, first bool) (contextUpdated bo
 	if info == nil {
 		return false
 	}
+	if !p.balances.observe(f, nil, countReport(rec.Ordinal, info.LastTokenUsage.tokens(), info.TotalTokenUsage.tokens()), "") {
+		return false
+	}
 	if info.LastTokenUsage != nil && info.LastTokenUsage.Total != "" {
 		p.hasContext, p.context = true, int(numberCount(info.LastTokenUsage.Total))
 		p.timestamp, p.source = rec.Timestamp, "codex"
@@ -1839,7 +1835,6 @@ func (p *manualUsagePatch) readCodex(line []byte, first bool) (contextUpdated bo
 			p.model = name
 		}
 	}
-	p.balances.advance(info.TotalTokenUsage.tokens(), info.LastTokenUsage.tokens())
 	return contextUpdated
 }
 
@@ -1847,6 +1842,11 @@ func (p *manualUsagePatch) readCodex(line []byte, first bool) (contextUpdated bo
 // a fallback, so it must not prevent widening the tail to find a later pick.
 func (s *manualUsageState) applyRecords(engine string, b []byte, prefix *manualUsagePatch) bool {
 	patch := manualUsagePatch{balances: s.balances}
+	if l := s.balances.ledger; l != nil {
+		// The bounded tail can be read concurrently from a cached snapshot.
+		head := *l.CodexCall
+		patch.balances.ledger = &codexLedger{CodexCall: &head, Pending: l.Pending, LastOrdinal: l.LastOrdinal, local: true, unpriced: true}
+	}
 	if prefix != nil {
 		patch.startOrdinal = prefix.startOrdinal
 	}
@@ -1866,10 +1866,18 @@ func (patch *manualUsagePatch) readRecords(engine string, b []byte, fromStart bo
 		// metadata scanner. Process both in transcript order.
 		remaining := len(b)
 		for line := range bytes.Lines(b) {
-			if manualCodexUsageRelevant(line) && patch.readCodex(line, fromStart && remaining == len(b)) {
-				patch.contextBytes = int64(remaining)
+			if manualCodexUsageRelevant(line) {
+				before := patch.balances.total.Gross
+				if patch.readCodex(nil, line, fromStart && remaining == len(b)) || before != patch.balances.total.Gross {
+					patch.contextBytes = int64(remaining)
+				}
 			}
 			remaining -= len(line)
+		}
+		if l := patch.balances.ledger; l != nil {
+			// Retain the balance, never the full history.
+			l.compact()
+			l.ids, l.past = nil, nil
 		}
 	case "claude":
 		manualScanLinesReverse(b, func(line []byte, start int) bool {
@@ -1940,12 +1948,13 @@ func (s *manualUsageState) applyUsagePatch(p manualUsagePatch) {
 	}
 	if p.hasContext {
 		u.Context = p.context
-		s.contextBytes = p.contextBytes
 		u.At, _ = time.Parse(time.RFC3339Nano, p.timestamp)
 		if p.source != "" {
 			u.Source = p.source
 		}
-		s.hasUsage = true
+	}
+	if p.hasContext || p.balances.total.hasInput && p.contextBytes > 0 {
+		s.hasUsage, s.contextBytes = true, p.contextBytes
 	}
 	if p.hasWindow {
 		u.Window = p.window

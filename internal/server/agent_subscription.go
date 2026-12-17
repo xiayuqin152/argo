@@ -39,8 +39,9 @@ type snapshotStop struct {
 	order uint64 // the same observation order as cards and removals
 }
 
-// Called under e.mu and ss.mu. Only native members decide which turns finished.
-func (ss *snapshotSubscribers) observeLocked(e *agentRun, order uint64) {
+// Called under e.mu and snapshots.mu. Only native members decide which turns finished.
+func (h *agentHub) observeStopsLocked(e *agentRun, order uint64) {
+	ss := &h.snapshots
 	if len(ss.subs) == 0 {
 		return
 	}
@@ -77,6 +78,8 @@ func (ss *snapshotSubscribers) observeLocked(e *agentRun, order uint64) {
 			Profile: model.Profile{Engine: m.Profile.Engine, Command: m.Profile.Command}},
 		Snapshot: model.Snapshot{Revision: e.snap.Revision, Agents: stopped},
 	}}
+	h.subMu.Lock()
+	defer h.subMu.Unlock()
 	for sub, q := range ss.subs {
 		if latest.Before(q.started) {
 			continue // this subscriber saw only historical turns
@@ -86,6 +89,9 @@ func (ss *snapshotSubscribers) observeLocked(e *agentRun, order uint64) {
 			q.pending = slices.Delete(q.pending, 0, 1)
 		}
 		q.pending = append(q.pending, stop)
+		if r := sub.removals[m.ID]; r.launch == "" || r.launch != m.LaunchID {
+			sub.noteRunLocked(m.ID, m.WorkspaceID, m.LaunchID, order)
+		}
 	}
 }
 
@@ -99,9 +105,9 @@ func (ss *snapshotSubscribers) pendingRuns(sub *agentSub) map[string]bool {
 	return runs
 }
 
-// A removal consumes only the Stops observed before it. A current snapshot
-// covers a member's Stop only within the same launch.
-func (ss *snapshotSubscribers) take(sub *agentSub, run string, current *agentRun, after, through uint64) []AgentSnapshot {
+// A concurrent List can see the retiring launch's Stop late or its
+// replacement's Stop early. Use observation order for untagged records.
+func (ss *snapshotSubscribers) take(sub *agentSub, run string, current *agentRun, after, through uint64, launch string) []AgentSnapshot {
 	ss.mu.Lock()
 	q := ss.subs[sub]
 	var out []AgentSnapshot
@@ -110,7 +116,14 @@ func (ss *snapshotSubscribers) take(sub *agentSub, run string, current *agentRun
 		q.overflow = false
 	}
 	q.pending = slices.DeleteFunc(q.pending, func(stop *snapshotStop) bool {
-		if stop.Manifest.ID != run || stop.order <= after || stop.order > through {
+		if stop.Manifest.ID != run {
+			return false
+		}
+		if id := stop.Manifest.LaunchID; launch != "" && id != "" {
+			if id != launch {
+				return false
+			}
+		} else if stop.order <= after || stop.order > through {
 			return false
 		}
 		out = append(out, stop.AgentSnapshot)
@@ -168,10 +181,11 @@ func (v AgentSnapshot) version() snapshotVersion {
 	return snapshotVersion{launchOf(v.Manifest), v.Snapshot.Revision}
 }
 
-func (h *agentHub) pendingRemoval(sub *agentSub, run string) bool {
+func (h *agentHub) pendingRemoval(sub *agentSub, run, launch string) bool {
 	h.subMu.Lock()
 	defer h.subMu.Unlock()
-	return sub.removals[run] != 0
+	r := sub.removals[run]
+	return r.order != 0 && sameChatLaunch(r.launch, launch)
 }
 
 // Stamp the card and record its Stops together. A consumer taking a removal
@@ -179,31 +193,34 @@ func (h *agentHub) pendingRemoval(sub *agentSub, run string) bool {
 func (h *agentHub) observeSnapshot(sub *agentSub, run string, e *agentRun, listed bool) uint64 {
 	ss := &h.snapshots
 	ss.mu.Lock()
-	var removal uint64
+	var removal agentMembership
 	if sub != nil {
 		h.subMu.Lock()
 		removal = sub.removals[run]
 	}
 	order := h.eventOrder.Add(1)
+	replaced := e != nil && !sameChatLaunch(removal.launch, e.manifest.LaunchID)
 	if sub != nil {
+		if listed && e != nil && (removal.order == 0 || replaced) {
+			sub.noteRunLocked(run, e.manifest.WorkspaceID, e.manifest.LaunchID, order)
+		}
 		h.subMu.Unlock()
 	}
-	if e != nil && (removal == 0 || listed) {
-		ss.observeLocked(e, order)
+	if e != nil && (removal.order == 0 || listed || replaced) {
+		h.observeStopsLocked(e, order)
 	}
 	ss.mu.Unlock()
-	if removal == 0 {
+	if removal.order == 0 || replaced && !listed {
 		return order
 	}
-	// An old card must not read through a queued removal. List, however,
-	// can be the sole observation of a new launch's Stop. Freeze its full
-	// snapshot for delivery immediately after that particular removal.
-	if listed && e != nil {
-		if live := ss.live(sub, e, removal, order, true); len(live) != 0 {
+	// List may be the only observation of a replacement, even before its
+	// first Stop. Freeze it until the reader reaches the old removal.
+	if listed && e != nil && (removal.launch == "" || replaced) {
+		if live := ss.live(sub, e, removal.order, order, !replaced); len(live) != 0 {
 			if sub.afterRemoval == nil {
 				sub.afterRemoval = make(map[uint64][]AgentSnapshot)
 			}
-			sub.afterRemoval[removal] = append(sub.afterRemoval[removal], live...)
+			sub.afterRemoval[removal.order] = append(sub.afterRemoval[removal.order], live...)
 		}
 	}
 	return 0
@@ -216,18 +233,22 @@ func (h *agentHub) snapshotUpdates(ctx context.Context, sub *agentSub, ev agentE
 	view := AgentSnapshot{Manifest: model.Manifest{ID: run}, Removed: ev.Removed}
 	if ev.Removed {
 		h.subMu.Lock()
-		if sub.removals[run] == ev.order {
+		if sub.removals[run].order == ev.order {
 			delete(sub.removals, run)
 		}
 		h.subMu.Unlock()
-		stops := h.snapshots.take(sub, run, nil, 0, ev.order)
+		stops := h.snapshots.take(sub, run, nil, 0, ev.order, ev.launch.id)
+		live := sub.afterRemoval[ev.order]
+		delete(sub.afterRemoval, ev.order)
+		if !sameChatLaunch(previous.launch.id, ev.launch.id) {
+			return append(stops, live...) // a newer card already reached this reader
+		}
 		// List may already have reported this removal. A new Stop also
 		// proves a revival when all of that launch's cards were dropped.
 		if sub.cursor.remove(ev) || len(stops) != 0 {
 			stops = append(stops, view)
 		}
-		if live := sub.afterRemoval[ev.order]; len(live) != 0 {
-			delete(sub.afterRemoval, ev.order)
+		if len(live) != 0 {
 			sub.cursor.revive(run)
 			stops = append(stops, live...)
 		}
@@ -241,12 +262,15 @@ func (h *agentHub) snapshotUpdates(ctx context.Context, sub *agentSub, ev agentE
 	}
 	// Do not wait on a run lock for a superseded card. observeSnapshot
 	// checks again for a removal arriving during the read.
-	if ev.order != 0 && h.pendingRemoval(sub, run) {
+	if ev.order != 0 && h.pendingRemoval(sub, run, ev.launch.id) {
 		return nil
 	}
 	e, err := h.loadContext(ctx, run)
 	if e != nil {
 		defer e.mu.Unlock()
+		if !matchesAgentObservation(ev.WS, ev.launch.id, e.manifest) {
+			return nil
+		}
 	}
 	order := h.observeSnapshot(sub, run, e, ev.order == 0)
 	if order == 0 {
@@ -254,14 +278,18 @@ func (h *agentHub) snapshotUpdates(ctx context.Context, sub *agentSub, ev agentE
 	}
 	if err != nil {
 		view.Error = err
-		return append(h.snapshots.take(sub, run, nil, 0, order), view)
+		return append(h.snapshots.take(sub, run, nil, 0, order, ""), view)
 	}
 	same := previous.revision != "" && previous == (snapshotVersion{launchOf(e.manifest), e.snap.Revision})
 	return h.snapshots.live(sub, e, 0, order, same)
 }
 
 func (ss *snapshotSubscribers) live(sub *agentSub, e *agentRun, after, order uint64, same bool) []AgentSnapshot {
-	stops := ss.take(sub, e.manifest.ID, e, after, order)
+	var launch string
+	if after != 0 && !same {
+		launch = e.manifest.LaunchID
+	}
+	stops := ss.take(sub, e.manifest.ID, e, after, order, launch)
 	if len(stops) == 0 && same {
 		return nil
 	}
@@ -301,10 +329,14 @@ func (s *Server) agentSnapshots(ctx context.Context, sub *agentSub) ([]AgentSnap
 	}
 	out := []AgentSnapshot{}
 	var live []AgentSnapshot
-	for run := range terms {
+	for run, info := range terms {
 		e, err := s.agents.loadContext(ctx, run)
 		if err != nil {
 			return nil, err
+		}
+		if !matchesAgentTerminal(info, e.manifest) {
+			e.mu.Unlock()
+			continue
 		}
 		if order := s.agents.observeSnapshot(sub, run, e, true); order != 0 {
 			view := e.snapshotLocked()
@@ -372,7 +404,11 @@ func (s *Server) SubscribeAgentSnapshots(ctx context.Context) (<-chan AgentSnaps
 				known[view.Manifest.ID] = view.version()
 			}
 		}
-		handle := func(ev agentEvent, previous snapshotVersion) bool {
+		handle := func(ev agentEvent) bool {
+			previous := known[ev.Run]
+			if ev.order != 0 && ev.Revision == "" {
+				previous.revision = "" // an invalidation forces a read, preserving the launch
+			}
 			for _, view := range s.agents.snapshotUpdates(ctx, sub, ev, previous) {
 				if ctx.Err() != nil || !send(view) {
 					return false
@@ -388,12 +424,12 @@ func (s *Server) SubscribeAgentSnapshots(ctx context.Context) (<-chan AgentSnaps
 		drain := func(refresh bool) bool {
 			for _, ev := range s.agents.takeSignals(sub, "", refresh) {
 				if !ev.Removed {
-					if _, ok := known[ev.Run]; ok {
-						known[ev.Run] = snapshotVersion{}
+					if prev, ok := known[ev.Run]; ok {
+						known[ev.Run] = snapshotVersion{launch: prev.launch}
 					}
 					continue
 				}
-				if !handle(ev, snapshotVersion{}) {
+				if !handle(ev) {
 					return false
 				}
 			}
@@ -426,25 +462,22 @@ func (s *Server) SubscribeAgentSnapshots(ctx context.Context) (<-chan AgentSnaps
 					continue // the hub retries on the next poll tick
 				}
 				wait := time.Now().Add(firstLoadWait)
-				for run := range terms {
-					if s.agents.ensureLoadedByContext(ctx, run, wait) && !handle(agentEvent{Run: run}, known[run]) {
+				for run, info := range terms {
+					ev := agentEvent{Run: run, WS: info.WS, launch: agentLaunch{id: agentOf(info).Launch}}
+					if s.agents.ensureLoadedByContext(ctx, run, wait) && !handle(ev) {
 						return
 					}
 				}
-				for run := range known {
+				for run, prev := range known {
 					if _, ok := terms[run]; ok {
 						continue
 					}
-					if !s.agents.pendingRemoval(sub, run) && !handle(agentEvent{Run: run, Removed: true, order: cut}, snapshotVersion{}) {
+					if !s.agents.pendingRemoval(sub, run, prev.launch.id) && !handle(agentEvent{Run: run, Removed: true, order: cut}) {
 						return
 					}
 				}
 			case ev := <-sub.C:
-				previous := known[ev.Run]
-				if ev.Revision == "" {
-					previous = snapshotVersion{} // a bare invalidation requests a fresh snapshot
-				}
-				if ev.Run != "" && !handle(ev, previous) {
+				if ev.Run != "" && !handle(ev) {
 					return
 				}
 			}

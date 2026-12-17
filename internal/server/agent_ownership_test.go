@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"testing"
@@ -10,6 +11,60 @@ import (
 	"loom/internal/agent/store"
 	"loom/internal/sessions"
 )
+
+func TestClaudeReusedToolTurn(t *testing.T) {
+	f := newResumeOriginFixture(t, "claude")
+	s, m := f.server, f.old
+	s.agents, s.external = newAgentHub(s), &externalWatch{}
+	t.Cleanup(s.agents.close)
+	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}); err != nil {
+		t.Fatal(err)
+	}
+	// The calls have the same ID, label and timestamp. Only their parent
+	// links distinguish the interrupted check from the current one. A
+	// late result links through the next prompt and a progress record.
+	const head = `{"type":"user","uuid":"q1","message":{"content":"first"}}
+{"type":"assistant","uuid":"note","parentUuid":"q1","message":{"content":"checking"}}
+{"type":"assistant","uuid":"a","parentUuid":"note","message":{"content":[{"type":"tool_use","id":"same","name":"Read","input":{"file_path":"x"}}]}}
+{"type":"user","uuid":"stop","parentUuid":"a","message":{"content":"[Request interrupted by user]"}}
+{"type":"user","uuid":"q2","parentUuid":"stop","message":{"content":"second"}}
+{"type":"assistant","uuid":"b","parentUuid":"q2","message":{"content":[{"type":"tool_use","id":"same","name":"Read","input":{"file_path":"x"}}]}}
+{"type":"assistant","uuid":"now","parentUuid":"b","message":{"content":"current","stop_reason":"end_turn"}}
+{"type":"user","isMeta":true,"uuid":"meta","parentUuid":"q2","message":{"content":[]}}
+{"type":"progress","uuid":"bridge","parentUuid":"meta"}
+`
+	write(t, m.Transcript, head)
+	current := func(v answerView, err error) {
+		t.Helper()
+		if err != nil || v.Text != "current" || !v.Final || len(v.Process) != 1 || len(v.Process[0].Steps) != 1 || v.Process[0].Steps[0].Ended {
+			t.Errorf("current turn lost its open call: final=%v process=%+v err=%v", v.Final, v.Process, err)
+		}
+	}
+	current(s.agents.answer(t.Context(), m.ID, turnPick{}))
+	data := base64.StdEncoding.EncodeToString(serverTestPNG(t, 2, 3))
+	late := fmt.Sprintf(`{"type":"user","uuid":"late","parentUuid":"bridge","toolUseResult":{"success":false},"message":{"content":[{"type":"tool_result","tool_use_id":"same","content":[{"type":"image","source":{"type":"base64","data":%q}}]}]}}
+`, data)
+	appendQueueTranscript(t, m.Transcript, late+late)
+	current(s.agents.answer(t.Context(), m.ID, turnPick{}))
+	current(s.nativeAnswer(t.Context(), providers.ManualSession{Engine: "claude", ID: m.RootSessionID, Transcript: m.Transcript}))
+	if got := ownershipMatch(s, m, int64(len(head))).Prompt; got != "q1" {
+		t.Errorf("late result opens %q, want q1", got)
+	}
+	old, err := s.agents.answer(t.Context(), m.ID, turnPick{Prompt: "q1"})
+	if err != nil || old.Final || len(old.Process) != 2 || len(old.Process[0].Steps) != 1 || !old.Process[0].Steps[0].Ended ||
+		!old.Process[0].Steps[0].Failed || len(old.Process[1].Images) != 1 || old.Process[1].Images[0].Data != data {
+		t.Errorf("interrupted turn lost step or image: process=%+v err=%v", old.Process, err)
+	}
+	// Export walks through skipped progress/isMeta records via RecordLink and matches each result by invocation pointer.
+	records, _, err := sessions.ReadAll(t.Context(), "claude", m.Transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turns := exportTurns(records)
+	if len(turns) != 2 || len(turns[0].Items) != 2 || !turns[0].Items[1].Failed || len(turns[1].Items) != 2 || turns[1].Items[0].Ended {
+		t.Errorf("wrong exported invocation: %+v", turns)
+	}
+}
 
 func ownershipMatch(s *Server, m model.Manifest, offset int64) sessions.SearchMatch {
 	hits := sessions.SearchResult{Sessions: []sessions.SearchSession{{Source: "s", Matches: []sessions.SearchMatch{{Offset: offset}}}}}

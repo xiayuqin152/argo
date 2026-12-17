@@ -41,7 +41,46 @@ func QuestionOnScreen(engine string, lines []string, items []model.AskItem) (Dia
 	return DialogPosition{}, false
 }
 
+// A single question has no tab bar. A highlighted menu may also be a
+// permission request, so match the question and its numbered choices.
+func claudeSingleQuestion(rows []string, item model.AskItem) bool {
+	for i := len(rows) - 1; i >= 0; i-- {
+		if _, n, ok := parseClaudeMenuOption(strings.TrimSpace(rows[i])); !ok || n != 1 {
+			continue
+		}
+		end, ok := highlightedMenu(rows, i)
+		if !ok || len(item.Options) == 0 {
+			return false
+		}
+		want, text := squash(item.Text), ""
+		for j := i - 1; j >= 0 && len(text) < len(want); j-- {
+			text = squash(strings.TrimLeft(rows[j], " │┃")) + text
+		}
+		if want == "" || text != want {
+			return false
+		}
+		k := 0
+		for _, row := range rows[i:end] {
+			row = strings.TrimSpace(row)
+			if prefix := claudeMenuOption.FindString(row); prefix != "" {
+				if strings.TrimSpace(row[len(prefix):]) != item.Options[k] {
+					return false
+				}
+				k++
+				if k == len(item.Options) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
 func claudeQuestionOnScreen(rows []string, items []model.AskItem) (DialogPosition, bool) {
+	if len(items) == 1 {
+		return DialogPosition{}, claudeSingleQuestion(rows, items[0])
+	}
 	for i, row := range rows {
 		bar := strings.TrimSpace(row)
 		if !strings.HasPrefix(bar, "←") || !strings.HasSuffix(bar, "→") || !strings.Contains(bar, "Submit") {

@@ -91,17 +91,16 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 	}
 	wrote := false
 	err = s.agents.withFreshHookLock(ctx, run, func(e *agentRun) error {
-		if now, gerr := s.PTY.GetContext(ctx, info.ID); gerr == nil {
-			info = now
-		} else if ptyd.NotFound(gerr) {
+		now, err := s.PTY.GetContext(ctx, info.ID)
+		if ptyd.NotFound(err) {
 			return errStaleQuestion
-		} else if ctx.Err() != nil {
-			return ctx.Err()
 		}
-		// The question belongs to the manifest's launch. The PTY write
-		// checks the terminal's launch, so these must agree before claiming.
-		meta := agentOf(info)
-		if !info.Alive || meta == nil || meta.Run != run || meta.Launch == "" || meta.Launch != e.manifest.LaunchID {
+		if err != nil {
+			return err
+		}
+		info = now
+		check, err := s.managedInputCheck(ctx, info, e.manifest, nil, true)
+		if err != nil {
 			return errStaleQuestion
 		}
 		// Run-level refusals come before the display state: a key typed in
@@ -135,55 +134,67 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		// again (they went back to it).
 		claim := body.QuestionID
 		target, submit := matched, false
-		if n := len(matched.Items); n > 1 {
+		engine, n := e.manifest.Profile.Engine, len(matched.Items)
+		if n > 1 {
 			if k < 0 || k >= n {
 				return errStaleQuestion
 			}
-			pos, ok := s.dialogPositionContext(ctx, info.ID, e.manifest.Profile.Engine, matched.Items)
+			pos, ok := s.dialogPositionContext(ctx, info.ID, engine, matched.Items)
 			if err := positionRefusal(pos, ok, k); err != nil {
 				return err
 			}
-			now, err := s.PTY.GetContext(ctx, info.ID)
-			if err != nil {
-				return err
-			}
 			// A claim without its input time (that read failed) also stands.
-			if c := claims[body.Agent]; c == claim || c == claim+"@"+now.InputAt.UTC().Format(time.RFC3339Nano) {
+			if c := claims[body.Agent]; c == claim || c == claim+"@"+info.InputAt.UTC().Format(time.RFC3339Nano) {
 				return errStaleQuestion
 			}
-			target, submit = itemAsk(matched, k), submitsAfter(e.manifest.Profile.Engine, pos, k, n)
-		} else if claims[body.Agent] == claim {
+			target, submit = itemAsk(matched, k), submitsAfter(engine, pos, k, n)
+		} else if claims[body.Agent] == claim || k != 0 {
 			return errStaleQuestion
-		} else if k != 0 {
-			return errStaleQuestion
-		} else if engine := e.manifest.Profile.Engine; (engine == "claude" || engine == "codex") && info.InputAt.After(matched.At) {
-			screen, serr := askScreen(s.PTY, ctx, info.ID)
-			if serr != nil || !(providers.DialogShown(engine, screen.Lines) || (engine == "claude" && providers.ClaudePermissionShown(screen.Lines))) {
-				return errStaleQuestion
-			}
 		}
 		if err := remoteRefusal(e.manifest, e.snap, e.track.ResetAt, target); err != nil {
 			return err
 		}
-		keys, err := answerKeys(e.manifest.Profile.Engine, target, text)
+		keys, err := answerKeys(engine, target, text)
 		if err != nil {
 			return err
 		}
 		if submit {
 			keys = append(keys, '1')
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		previous, hadClaim := claims[body.Agent]
-		claims[body.Agent] = claim
-		if err := store.Write(run, "question-replies.json", claims); err != nil {
+		claimed := false
+		err = s.writeAgentChecked(ctx, info, keys, true, func() error {
+			// A different question or a changed Submit page can give the
+			// same key sequence another meaning while hello is in flight.
+			if n > 1 {
+				pos, ok := s.dialogPositionContext(ctx, info.ID, engine, matched.Items)
+				if err := positionRefusal(pos, ok, k); err != nil {
+					return err
+				}
+				if submitsAfter(engine, pos, k, n) != submit {
+					return errStaleQuestion
+				}
+			} else if (engine == "claude" || engine == "codex") && info.InputAt.After(matched.At) {
+				// A highlighted menu alone could be a permission request.
+				item := model.AskItem{Text: matched.Text, Options: matched.Options}
+				pos, ok := s.dialogPositionContext(ctx, info.ID, engine, []model.AskItem{item})
+				if !ok || pos.Review {
+					return errStaleQuestion
+				}
+			}
+			if err := check(); err != nil {
+				return errStaleQuestion
+			}
+			// Claim only once the input is still valid. Keep the claim if
+			// the write later has an uncertain or partial outcome.
+			claims[body.Agent] = claim
+			err := store.Write(run, "question-replies.json", claims)
+			claimed = err == nil
+			return err
+		})
+		if !claimed {
 			return err
 		}
-		// Claim before writing: an uncertain/partial PTY failure retains
-		// the reply on the Mac and requires checking the terminal, never
-		// an automatic retry that could answer the next question.
-		err = s.writeAgentInputContext(ctx, info, keys, true)
 		if isNotSent(err) {
 			// No input exchange started. Restore the prior dedupe state
 			// under the same hook lock so a user retry remains possible.

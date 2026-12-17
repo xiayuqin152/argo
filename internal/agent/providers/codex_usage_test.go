@@ -263,6 +263,117 @@ func TestCodexReplayKeepsPendingBalance(t *testing.T) {
 	}
 }
 
+func TestCodexBudgetLateSplitAndGap(t *testing.T) {
+	a := object{"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 4, "cache_write_input_tokens": 2}
+	b := object{"input_tokens": 7, "output_tokens": 1, "total_tokens": 8}
+	both := object{"input_tokens": 17, "output_tokens": 3, "cached_input_tokens": 7, "cache_write_input_tokens": 3}
+	estimate := object{"total_tokens": 12}
+	start := native("turn_context", object{"model": "A"}, 0)
+	pick := native("turn_context", object{"model": "B"}, 1)
+	arrival := func(id string, last, thread object) object {
+		return native("token_usage_record", object{"response_id": id, "usage": last, "thread_token_usage": thread}, 9)
+	}
+	loose := codexCount(object{"input_tokens": 10, "output_tokens": 2}, nil)
+	second := codexCount(object{"input_tokens": 7, "output_tokens": 1, "total_tokens": 8, "cached_input_tokens": 3, "cache_write_input_tokens": 1}, both)
+	late := codexCount(a, a)
+	loose["ordinal"], second["ordinal"], late["ordinal"] = 5, 7, 5
+	pair := model.UsageByModel{{Model: "A", Input: 4, Output: 2, CacheRead: 4, CacheWrite: 2}, {Model: "B", Input: 3, Output: 1, CacheRead: 3, CacheWrite: 1}}
+	for _, tc := range []struct {
+		name   string
+		events []object
+		want   model.UsageByModel
+	}{
+		{"earlier estimate", []object{start, codexCount(estimate, estimate), pick, codexCount(b, both), arrival("a", a, a)}, pair},
+		{"late ordinal after advance", []object{start, loose, pick, second, late, second}, pair},
+		// Only the eight-token call is visible. A late split identifies
+		// three of the seven reads already in the native thread balance.
+		{"missing prefix", []object{start, codexCount(b, both), pick, arrival("b", object{"input_tokens": 7, "output_tokens": 1, "cached_input_tokens": 3, "cache_write_input_tokens": 1}, both)},
+			model.UsageByModel{{Model: "A", Input: 7, Output: 3, CacheRead: 7, CacheWrite: 3}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rollout.jsonl")
+			mustWrite(t, path, "")
+			wire, applyWire := codexUsageReader(t, "wire")
+			generic, applyGeneric := codexUsageReader(t, "generic")
+			var manual model.Usage
+			for _, r := range tc.events {
+				applyWire(r)
+				applyGeneric(r)
+				appendRaw(t, path, encoded(t, r))
+				manual, _ = manualUsage("codex", path)
+			}
+			for _, ag := range []*model.Agent{wire, generic} {
+				if u := ag.Usage; !slices.Equal(u.ByModel, tc.want) || u.Telemetry == nil || u.Telemetry.Requests != int64(len(tc.want)) || !ag.Seen.Equal(u.At) {
+					t.Fatalf("charges=%+v telemetry=%+v seen=%v at=%v", u.ByModel, u.Telemetry, ag.Seen, u.At)
+				}
+			}
+			for _, u := range []model.Usage{wire.Usage, generic.Usage, manual} {
+				if v := u.Telemetry; u.Context != 8 || u.Model != "B" || v == nil || v.InputTokens != 7 || v.OutputTokens != 3 || v.CacheReadTokens != 7 || v.CacheCreationTokens != 3 {
+					t.Fatalf("usage=%+v telemetry=%+v", u, v)
+				}
+			}
+		})
+	}
+}
+
+func TestCodexBudgetCrossModelTotalOnlyGapAndBackfill(t *testing.T) {
+	t.Parallel()
+	start := native("turn_context", object{"model": "A"}, 0)
+	pickB := native("turn_context", object{"model": "B"}, 1)
+	for _, mode := range []string{"wire", "generic"} {
+		t.Run(mode+"/total-only gap", func(t *testing.T) {
+			a, apply := codexUsageReader(t, mode)
+			apply(start)
+			apply(codexTokenEvent(2, 100, 0, 0, 100, 0, 0))
+			apply(codexCount(object{"total_tokens": 40}, object{"total_tokens": 140}))
+			apply(pickB)
+			apply(codexTokenEvent(4, 10, 0, 0, 160, 0, 0))
+			want := model.UsageByModel{{Model: "A", Input: 100}, {Input: 60}}
+			if !slices.Equal(a.Usage.ByModel, want) {
+				t.Fatalf("total-only cross-model gap: got %+v, want %+v", a.Usage.ByModel, want)
+			}
+		})
+		t.Run(mode+"/replay keeps loose pending", func(t *testing.T) {
+			a, apply := codexUsageReader(t, mode)
+			apply(start)
+			first := codexTokenEvent(2, 100, 0, 0, 100, 0, 0)
+			apply(first)
+			apply(codexCount(object{"input_tokens": 40, "total_tokens": 40}, nil))
+			apply(first) // replaying the prior balance must not clear the pending A call
+			apply(pickB)
+			apply(codexTokenEvent(4, 10, 0, 0, 160, 0, 0))
+			want := model.UsageByModel{{Model: "A", Input: 100}, {Input: 60}}
+			if !slices.Equal(a.Usage.ByModel, want) {
+				t.Fatalf("replay cleared loose pending: got %+v, want %+v", a.Usage.ByModel, want)
+			}
+		})
+		for _, order := range []struct {
+			name          string
+			first, second object
+		}{
+			{"input then output", object{"input_tokens": 10}, object{"output_tokens": 2}},
+			{"output then input", object{"output_tokens": 2}, object{"input_tokens": 10}},
+		} {
+			t.Run(mode+"/backfill "+order.name, func(t *testing.T) {
+				a, apply := codexUsageReader(t, mode)
+				apply(start)
+				apply(codexCount(object{"total_tokens": 12}, object{"total_tokens": 12}))
+				apply(pickB)
+				apply(codexCount(object{"input_tokens": 7, "output_tokens": 1}, object{"total_tokens": 20}))
+				if a.Usage.Telemetry != nil || len(a.Usage.ByModel) != 0 {
+					t.Fatalf("unmeasured estimate billed early: %+v", a.Usage)
+				}
+				apply(codexCount(order.first, object{"total_tokens": 12}))
+				apply(codexCount(order.second, object{"total_tokens": 12}))
+				want := model.UsageByModel{{Model: "A", Input: 10, Output: 2}, {Model: "B", Input: 7, Output: 1}}
+				if !slices.Equal(a.Usage.ByModel, want) || a.Usage.Telemetry == nil || a.Usage.Telemetry.Requests != 2 {
+					t.Fatalf("backfilled charges=%+v telemetry=%+v, want %+v", a.Usage.ByModel, a.Usage.Telemetry, want)
+				}
+			})
+		}
+	}
+}
+
 func TestCodexCacheFieldsAcrossReplays(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rollout.jsonl")
 	start := native("session_meta", object{"id": "root", "model": "A"}, 0)
@@ -733,6 +844,15 @@ func TestCodexModelFromConsecutiveCalls(t *testing.T) {
 		if got, ok := manualUsage("codex", path); !ok || got.Model != name {
 			t.Errorf("manual model %s: %q", name, got.Model)
 		}
+	}
+	// Reconstruct the second call after it leaves the active cursor.
+	// A's fallback must not override B's price during the replay.
+	appendRaw(t, path, encoded(t, codexTokenEvent(6, 10, 0, 0, 40, 0, 0),
+		codexCount(object{"cached_input_tokens": 4}, object{"total_tokens": 20})))
+	want.Add(model.ModelTokens{Model: "picker", Input: 10})
+	want.Add(model.ModelTokens{Model: "B", Input: -4, CacheRead: 4})
+	if err := c.parse(path, "root"); err != nil || !slices.Equal(c.agents["root"].Usage.ByModel, want) {
+		t.Fatalf("late split: charges=%+v want=%+v err=%v", c.agents["root"].Usage.ByModel, want, err)
 	}
 }
 

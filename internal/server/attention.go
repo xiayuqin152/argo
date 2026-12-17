@@ -605,8 +605,8 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		if agentOf(info) == nil && endedAgentOf(info) != nil && (unmanagedTerms[info.ID] || s.releasedShellHasUnmanagedCLIWith(info, runTitles.foregroundReader())) {
 			continue
 		}
-		if endedAgentOf(info) != nil || !info.Alive {
-			s.agents.ptyExitedContext(ctx, run)
+		if s.agents.ptyExitedContext(ctx, run, info) == errNoAgent {
+			continue
 		}
 		terms[run] = info
 	}

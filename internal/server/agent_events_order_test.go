@@ -162,6 +162,7 @@ func TestAgentEventStreamOrdersSnapshotAndLiveCards(t *testing.T) {
 			return nil
 		}
 		sub, stop := h.subscribe()
+		old.order = h.eventOrder.Add(1) // observed during this subscription, before List
 		var got []int
 		s.streamAgentEvents(ctx, sub, "ws", func(ev agentEvent) bool {
 			if ev.Launch {
@@ -255,13 +256,66 @@ func TestAgentPollAfterSlowListing(t *testing.T) {
 	}
 }
 
-func TestAgentEventStreamPollPublishesOnlyCurrentChanges(t *testing.T) {
+func orderedPollFixture(t *testing.T) (*Server, ptyd.Info, *agentRun) {
+	t.Helper()
 	s, term, _ := orderedCardFixture(t)
 	h, e := s.agents, s.agents.runs["r"]
 	s.queue, s.timing.PollEvery = &queueHub{}, time.Hour
 	s.continues.loaded, s.ends.scannedAt = true, 1
 	h.checkout.init()
 	h.checkout.dirs[e.manifest.CWD] = checkoutDirs{} // no Git lookup
+	return s, term, e
+}
+
+func TestAgentPollBetweenListings(t *testing.T) {
+	s, term, e := orderedPollFixture(t)
+	h := s.agents
+	ch := subscribeSnapshots(t, s)
+	h.list = func(context.Context) ([]ptyd.Info, int, error) { return []ptyd.Info{term}, 1, nil }
+	sub, stop := h.subscribe()
+	defer stop()
+	if cards := h.resync(t.Context(), sub, "", map[string]string{}); len(cards) != 1 {
+		t.Fatal("initial listing missed the run")
+	}
+	// Another reader sees the only native Stop. No poll ever saw the run.
+	e.snap.Revision = "stop"
+	e.snap.Agents[0].Status, e.snap.Agents[0].StatusAt = model.Done, time.Now()
+	if _, err := s.AgentSnapshots(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	late, cancelLate := h.subscribe()
+	defer cancelLate()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	pass := 0
+	h.list = func(context.Context) ([]ptyd.Info, int, error) {
+		pass++
+		h.wakeSoon()
+		switch pass {
+		case 1:
+			return nil, 0, ptyd.ErrNoAnswer
+		case 2:
+			if len(sub.C) != 0 {
+				t.Fatal("failed List removed the card")
+			}
+		case 4:
+			cancel()
+		}
+		return nil, 1, nil
+	}
+	h.poll(ctx)
+	if len(sub.C) != 1 || !(<-sub.C).Removed || len(late.C) != 0 {
+		t.Error("missing or misdirected removal between polls")
+	}
+	h.publish(agentEvent{Run: "end", Removed: true})
+	if v := <-ch; v.Snapshot.Revision != "stop" || !(<-ch).Removed || (<-ch).Manifest.ID != "end" {
+		t.Errorf("missing Stop before removal, first run=%q", v.Manifest.ID)
+	}
+}
+
+func TestAgentEventStreamPollPublishesOnlyCurrentChanges(t *testing.T) {
+	s, term, e := orderedPollFixture(t)
+	h := s.agents
 	sub, stop := h.subscribe()
 	defer stop()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -290,6 +344,59 @@ func TestAgentEventStreamPollPublishesOnlyCurrentChanges(t *testing.T) {
 		if ev.PlanDone != done || ev.PlanTotal != 2 || ev.Revision != shortRevision("new") {
 			t.Fatalf("plan event %d: %+v", done, ev)
 		}
+	}
+}
+
+func TestAgentPollStaleLaunch(t *testing.T) {
+	s, old, e := orderedPollFixture(t)
+	h := s.agents
+	e.manifest.LaunchID = "L1"
+	old.Agent = []byte(`{"run":"r","launch":"L1"}`)
+	current := old
+	current.Agent = []byte(`{"run":"r","launch":"L2"}`)
+	sub, stop := h.subscribe()
+	defer stop()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	pass := 0
+	h.list = func(context.Context) ([]ptyd.Info, int, error) {
+		pass++
+		h.wakeSoon()
+		switch pass {
+		case 2:
+			e.manifest.LaunchID = "L2"
+		case 3:
+			return []ptyd.Info{current}, 1, nil
+		case 4:
+			old.Alive = false
+		case 5:
+			cancel()
+		}
+		return []ptyd.Info{old}, 1, nil
+	}
+	h.poll(ctx)
+	if len(sub.C) != 3 {
+		t.Fatalf("want L1, removal, L2. Got %d events", len(sub.C))
+	}
+	first, gone, next := <-sub.C, <-sub.C, <-sub.C
+	if first.launch.id != "L1" || !gone.Removed || gone.launch.id != "L1" || next.launch.id != "L2" {
+		t.Fatal("stale listing retired the wrong launch")
+	}
+	sub.cursor.accept(next, true)
+	gone.order = h.eventOrder.Add(1)
+	if sub.cursor.accept(gone, true) {
+		t.Fatal("late L1 removal evicted L2")
+	}
+	h.list = func(context.Context) ([]ptyd.Info, int, error) { return []ptyd.Info{old}, 1, nil }
+	for _, alive := range []bool{false, true} {
+		old.Alive = alive
+		if got := h.resync(t.Context(), sub, "ws", sub.cursor.known()); len(got) != 0 {
+			t.Errorf("stale listing removed L2 on resync, alive=%v", alive)
+		}
+	}
+	sub.cursor.live["r"] = first
+	if got := h.resync(t.Context(), sub, "ws", sub.cursor.known()); len(got) != 1 || !got[0].Removed {
+		t.Error("stale listing kept L1 on resync")
 	}
 }
 

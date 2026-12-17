@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 )
 
 // Price is one model's price per million tokens. The fields map to the four
@@ -36,7 +37,7 @@ func isFinite(x float64) bool {
 // guard's per-second reads and summary/session queries do not parse the file
 // every time. Guarded by Service.pricesMu.
 type priceCache struct {
-	info     os.FileInfo
+	stamp    providers.TranscriptStamp
 	table    priceTable
 	warnings []string
 }
@@ -48,7 +49,7 @@ func (s *Service) prices() priceTable {
 }
 
 // pricesWithWarnings returns the configured price table and any config warnings,
-// cached by config.json identity, size and mtime.
+// cached by file identity, size, mtime and ctime.
 func (s *Service) pricesWithWarnings() (priceTable, []string) {
 	if s.configPath == "" {
 		return priceTable{}, nil
@@ -63,13 +64,19 @@ func (s *Service) pricesWithWarnings() (priceTable, []string) {
 	if err != nil {
 		return priceTable{}, []string{"读取价格表失败：" + err.Error()}
 	}
+	stamp := providers.StampTranscript(info)
 	s.pricesMu.Lock()
 	defer s.pricesMu.Unlock()
-	if prev := s.priceCache.info; prev != nil && prev.Size() == info.Size() && prev.ModTime().Equal(info.ModTime()) && os.SameFile(prev, info) {
+	if stamp == s.priceCache.stamp {
 		return s.priceCache.table, slices.Clone(s.priceCache.warnings)
 	}
+	// An in-place edit can preserve even ctime within one Linux clock tick.
+	// Only cache a read made after that tick has ended.
+	if err := stamp.WaitStable(s.baseCtx); err != nil {
+		return loadPrices(s.configPath)
+	}
 	table, warnings := loadPrices(s.configPath)
-	s.priceCache = priceCache{info: info, table: table, warnings: warnings}
+	s.priceCache = priceCache{stamp: stamp, table: table, warnings: warnings}
 	return table, slices.Clone(warnings)
 }
 

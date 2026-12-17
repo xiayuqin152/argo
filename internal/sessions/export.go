@@ -19,8 +19,8 @@ type ExportRecord struct {
 	Entries []model.Entry
 	Steps   []model.Entry
 	Results []model.ToolResult
-	// Commands maps a step's text to the shell command it runs.
-	Commands map[string]string
+	// Commands maps a step's index to the shell command it runs.
+	Commands map[int]string
 }
 
 // ReadAll reads every complete record of the transcript from the start, in
@@ -28,7 +28,7 @@ type ExportRecord struct {
 // names its call). Records over 8 MiB are counted in skipped; ctx bounds
 // the read.
 func ReadAll(ctx context.Context, engine, path string) (records []ExportRecord, skipped int, err error) {
-	f, size, err := openTranscript(path)
+	f, _, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -48,6 +48,7 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 		consumeReaderPool.Put(r)
 	}()
 	var long bytes.Buffer
+	var seenTools map[messageKey]bool
 	var at int64
 	for at < size {
 		if err := ctx.Err(); err != nil {
@@ -61,15 +62,17 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 			n := int64(len(chunk))
 			at += n
 			if n <= 1 || !providers.SessionRecordWanted(engine, chunk[:min(len(chunk), pageHead)]) {
+				reader.RecordLink(chunk)
 				continue
 			}
 			line = chunk
 		case errors.Is(err, bufio.ErrBufferFull):
 			n := int64(len(chunk))
 			wanted := providers.SessionRecordWanted(engine, chunk[:min(len(chunk), pageHead)])
+			keep := wanted || reader.NeedsRecordLinks()
 			oversized := false
 			long.Reset()
-			if wanted {
+			if keep {
 				long.Write(chunk)
 			}
 			for errors.Is(err, bufio.ErrBufferFull) {
@@ -78,7 +81,7 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 				}
 				chunk, err = r.ReadSlice('\n')
 				n += int64(len(chunk))
-				if wanted && !oversized {
+				if keep && !oversized {
 					if n > maxRecord {
 						oversized = true
 						long.Reset()
@@ -91,13 +94,19 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 				return nil, 0, err
 			}
 			if errors.Is(err, io.EOF) {
-				return records, skipped, nil
+				if at+n == size {
+					return records, skipped, nil
+				}
+				return nil, 0, ErrSourceChanged
 			}
 			if err != nil {
 				return nil, 0, err
 			}
 			at += n
 			if !wanted {
+				if !oversized {
+					reader.RecordLink(long.Bytes())
+				}
 				continue
 			}
 			if oversized {
@@ -106,13 +115,27 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 			}
 			line = long.Bytes()
 		case errors.Is(err, io.EOF):
-			return records, skipped, nil
+			if at+int64(len(chunk)) == size {
+				return records, skipped, nil
+			}
+			return nil, 0, ErrSourceChanged
 		default:
 			return nil, 0, err
 		}
 		var o map[string]any
 		if json.Unmarshal(line, &o) != nil {
 			continue
+		}
+		if engine == "claude" {
+			if k := claudeToolKey(o); k.call != "" {
+				if seenTools[k] {
+					continue
+				}
+				if seenTools == nil {
+					seenTools = map[messageKey]bool{}
+				}
+				seenTools[k] = true
+			}
 		}
 		entries, steps, results, commands := reader.Record(o)
 		if len(entries)+len(steps)+len(results) == 0 {

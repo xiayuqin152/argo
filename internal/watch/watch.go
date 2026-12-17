@@ -73,7 +73,8 @@ type Hub struct {
 	gitDirs     map[string]map[*root]bool      // watched git directory → roots
 	wt          map[string]*wtWatch            // worktree list watches by common directory
 	wtDirs      map[string]*wtWatch            // their watched directory → watch
-	fileDirs    map[string]*fileDir            // direct parents of WatchFiles targets
+	fileDirs    map[string]*fileDir            // target direct parent → watch entry
+	fileWatched map[string]map[*fileDir]bool   // actually watched dir (target or ancestor) → entries using it
 	fileTimers  map[*fileWatch]*time.Timer     // pending or running WatchFiles callbacks
 	subs        map[*Sub]struct{}
 	recent      []*Sub // closed context subscriptions, most recently used first
@@ -159,6 +160,7 @@ func NewHub() *Hub {
 		wt:          map[string]*wtWatch{},
 		wtDirs:      map[string]*wtWatch{},
 		fileDirs:    map[string]*fileDir{},
+		fileWatched: map[string]map[*fileDir]bool{},
 		fileTimers:  map[*fileWatch]*time.Timer{},
 		subs:        map[*Sub]struct{}{},
 		ctx:         ctx,
@@ -427,7 +429,7 @@ func (h *Hub) Close() error {
 	for _, timer := range h.fileTimers {
 		h.stopTimerLocked(timer)
 	}
-	h.fileDirs, h.fileTimers = nil, nil
+	h.fileDirs, h.fileWatched, h.fileTimers = nil, nil, nil
 	h.dirs = map[string]map[*root]bool{}
 	h.dirChildren = map[string]map[string]struct{}{}
 	h.gitDirs = map[string]map[*root]bool{}
@@ -621,12 +623,30 @@ func (h *Hub) removeWatches(dirs []string) {
 			h.mu.Unlock()
 			return
 		}
-		if d := h.fileDirs[dir]; d != nil && d.info == nil {
-			if _, err := h.attachFileDirLocked(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-				log.Printf("watch: %v", err)
+		if ds := h.fileWatched[dir]; len(ds) > 0 {
+			var stale []*fileDir
+			for d := range ds {
+				if d.info == nil {
+					stale = append(stale, d)
+				}
 			}
-			h.mu.Unlock()
-			continue
+			if len(stale) > 0 {
+				for _, d := range stale {
+					if h.fileDirs[d.dir] != d {
+						continue
+					}
+					if err := h.reattachFileDirLocked(d, ""); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+						log.Printf("watch: %v", err)
+					}
+				}
+				shouldRemove := !h.sharedLocked(dir) && h.wtDirs[dir] == nil
+				w := h.fs
+				h.mu.Unlock()
+				if shouldRemove {
+					_ = w.Remove(dir)
+				}
+				continue
+			}
 		}
 		shouldRemove := !h.sharedLocked(dir) && h.wtDirs[dir] == nil
 		w := h.fs
@@ -694,7 +714,7 @@ func (h *Hub) own(git bool, dir string, r *root) bool {
 	// A file-only watch may have followed an unwatched ancestor's move.
 	// Verify its identity under fsMu before sharing it with a tree.
 	shared := h.sharedLocked(dir) || h.wtDirs[dir] != nil
-	if shared && h.fileDirs[dir] == nil {
+	if shared && h.fileWatched[dir] == nil {
 		h.attachOwnerLocked(git, dir, r)
 		h.mu.Unlock()
 		return true
@@ -714,8 +734,8 @@ func (h *Hub) own(git bool, dir string, r *root) bool {
 		h.mu.Unlock()
 		return false
 	}
-	if h.fileDirs[dir] != nil {
-		if _, err := h.attachFileDirLocked(dir); err != nil {
+	if h.fileWatched[dir] != nil {
+		if err := h.verifyFileWatchLocked(dir); err != nil {
 			h.mu.Unlock()
 			if !errors.Is(err, os.ErrNotExist) {
 				h.failRoot(r, err)
@@ -1095,10 +1115,12 @@ func (h *Hub) watchError(err error) {
 	overflow := errors.Is(err, fsnotify.ErrEventOverflow)
 	var remove []string
 	h.mu.Lock()
-	for dir, d := range h.fileDirs {
+	for _, d := range h.fileDirs {
 		if overflow {
 			d.info = nil
-			remove = append(remove, dir)
+			if d.watched != "" {
+				remove = append(remove, d.watched)
+			}
 		} else {
 			h.invalidateFilesLocked(d)
 		}
@@ -1136,9 +1158,17 @@ func (h *Hub) handle(ev fsnotify.Event) {
 	base := filepath.Base(ev.Name)
 	var toRemove []string
 	var refreshGit []*root
+	var reattachFiles []*fileDir
 	h.mu.Lock()
-	if d := h.fileDirs[dir]; d != nil && d.info != nil && ev.Has(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) {
+	if d := h.fileDirs[dir]; d != nil && d.watched == dir && d.info != nil && ev.Has(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) {
 		h.changedFilesLocked(d, ev.Name)
+	}
+	if ev.Has(fsnotify.Create) {
+		for d := range h.fileWatched[dir] {
+			if d.info != nil && d.next == ev.Name {
+				reattachFiles = append(reattachFiles, d)
+			}
+		}
 	}
 	reattachWT := h.handleWorktreesLocked(ev, dir, base, &toRemove)
 	if owners := h.gitDirs[dir]; owners != nil {
@@ -1158,10 +1188,12 @@ func (h *Hub) handle(ev fsnotify.Event) {
 	}
 	if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
 		// Moving a subtree doesn't produce a self-rename for its descendants.
-		for path, d := range h.fileDirs {
-			if rest, ok := strings.CutPrefix(path, ev.Name); ok && (rest == "" || rest[0] == filepath.Separator) {
-				d.info = nil
-				toRemove = append(toRemove, path)
+		for watched, ds := range h.fileWatched {
+			if rest, ok := strings.CutPrefix(watched, ev.Name); ok && (rest == "" || rest[0] == filepath.Separator) {
+				for d := range ds {
+					d.info = nil
+				}
+				toRemove = append(toRemove, watched)
 			}
 		}
 		if gitOwners := h.gitDirs[ev.Name]; gitOwners != nil {
@@ -1216,6 +1248,7 @@ func (h *Hub) handle(ev fsnotify.Event) {
 	}
 	h.mu.Unlock()
 	h.removeWatches(toRemove)
+	h.reattachFileDirs(reattachFiles)
 	h.reattachWorktrees(reattachWT)
 	for _, r := range refreshGit {
 		h.refreshGitWatches(r)

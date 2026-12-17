@@ -533,6 +533,38 @@ type liveClaude struct {
 	home string
 }
 
+// Direct evidence from another CLI wins over a cached /clear inference.
+// Compare paths only on an ID collision and leave the probe cache intact.
+type claudeRecords map[string][]string
+
+func (c claudeRecords) register(e liveClaude) {
+	id := *e.reg.SessionID
+	path := filepath.Join(e.home, "projects", providers.ClaudeProjectPath(*e.reg.CWD), id+".jsonl")
+	c[id] = append(c[id], path)
+}
+
+func (c claudeRecords) observe(m providers.ManualSession) {
+	if m.Engine == "claude" {
+		b := m.DirectBinding()
+		if b.Transcript != "" {
+			c[b.SessionID] = append(c[b.SessionID], b.Transcript)
+		}
+	}
+}
+
+func (c claudeRecords) resolve(m providers.ManualSession) providers.ManualSession {
+	if m.Binding == "new-transcript" {
+		for _, path := range c[m.ID] {
+			if path == m.Transcript || providers.SameSessionDir(path, m.Transcript) {
+				b := m.DirectBinding()
+				m.ID, m.Transcript, m.Binding = b.SessionID, b.Transcript, "argv-session"
+				break
+			}
+		}
+	}
+	return m
+}
+
 // A copied profile can include a matching PID and start token. Use the
 // process's home when known, retaining registry-only discovery otherwise.
 func (l *Live) registeredClaude(table procTable, c liveClaude) (procid.Info, bool) {
@@ -798,10 +830,14 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 		return rep, fmt.Errorf("无法读取进程列表，请稍后重试")
 	}
 	rep.Supported = true
+	records := claudeRecords{}
 	owners := make(map[sessionKey][]providers.ArgoSession)
 	for _, o := range owned {
 		k := sessionKey{o.Engine, o.ID}
 		owners[k] = append(owners[k], o)
+		if o.Engine == "claude" && o.Transcript != "" {
+			records[o.ID] = append(records[o.ID], o.Transcript)
+		}
 	}
 
 	// A workspace job can also appear via the recent index or a prior
@@ -817,9 +853,7 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 			if live && !o.Active {
 				continue
 			}
-			// Legacy Claude owners have only an ID. Codex needs positive
-			// home evidence, including for wrappers with an unknown home.
-			if e.Engine == "claude" && o.Home == "" || providers.SameSessionDir(o.Home, e.Home) {
+			if o.MatchesHome(e.Home) && o.MatchesRecord(e.Transcript, e.CWD) {
 				return true
 			}
 		}
@@ -882,6 +916,7 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 				continue
 			}
 			registered[p.PID] = true
+			records.register(c)
 			if *r.Kind != "interactive" || table.startedByArgo(p) {
 				continue // --bg jobs are Argo's background group
 			}
@@ -916,21 +951,29 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 	spelled := map[string]string{} // indexedPath's resolved homes, this round
 	trees := table.agentTrees()
 	l.agents = map[int]bool{}
+	type observation struct {
+		group   agentTree
+		session providers.ManualSession
+	}
+	var observed []observation
 	for _, group := range trees {
 		for _, p := range group.members {
 			l.agents[p.PID] = true
 		}
+		if group.registered(registered) || table.startedByArgo(group.top) {
+			continue
+		}
+		m, _ := l.bind(group, boundNow)
+		records.observe(m)
+		observed = append(observed, observation{group, m})
 	}
 	var codexStates []struct {
 		row     int
 		session providers.ManualSession
 	}
-	for _, group := range trees {
-		if group.registered(registered) || table.startedByArgo(group.top) {
-			continue
-		}
-		m, ok := l.bind(group, boundNow)
-		if !ok || !safeID(m.ID) {
+	for _, obs := range observed {
+		group, m := obs.group, records.resolve(obs.session)
+		if !safeID(m.ID) {
 			if !group.interactive() || table.inArgoTerminal(group.top, func() string { return procid.Cwd(group.top.PID) }, argoHC, l.termEnvOf) {
 				continue
 			}
@@ -1158,13 +1201,26 @@ type procTable struct {
 	engines  map[int]string // pid → claude | codex, for agent CLI processes
 }
 
+// Return the direct parent even at a session boundary so a launcher or
+// PTY holder can identify its child. Only follow ancestors in this terminal.
+func (t procTable) terminalParent(p procid.Info) (procid.Info, bool) {
+	parent, ok := t.byPID[p.PPID]
+	if !ok || parent.PID == p.PID {
+		return procid.Info{}, false
+	}
+	name := strings.ToLower(parent.Name)
+	mux := strings.HasPrefix(name, "tmux") || name == "screen" || strings.HasPrefix(name, "screen-")
+	same := p.Session == 0 || parent.Session == 0 || p.Session == parent.Session
+	return parent, same && !mux
+}
+
 func newProcTable(procs []procid.Info) procTable {
 	t := procTable{byPID: make(map[int]procid.Info, len(procs)), children: map[int][]int{}}
 	for _, p := range procs {
 		t.byPID[p.PID] = p
 	}
 	for _, p := range procs {
-		if _, ok := t.byPID[p.PPID]; ok && p.PPID != p.PID {
+		if _, ok := t.terminalParent(p); ok {
 			t.children[p.PPID] = append(t.children[p.PPID], p.PID)
 		}
 	}
@@ -1339,8 +1395,8 @@ func (t procTable) inArgoTerminal(p procid.Info, cwdOf func() string, argoHC fun
 	}
 	cur := p
 	for depth := 0; depth < 64; depth++ {
-		parent, ok := t.byPID[cur.PPID]
-		if !ok || parent.PID == cur.PID {
+		parent, follow := t.terminalParent(cur)
+		if parent.PID == 0 {
 			break
 		}
 		if isPtyd(parent) {
@@ -1356,8 +1412,7 @@ func (t procTable) inArgoTerminal(p procid.Info, cwdOf func() string, argoHC fun
 		if cur.PID == p.Session && shellPID == 0 {
 			shellPID = cur.PID
 		}
-		pname := strings.ToLower(parent.Name)
-		if strings.HasPrefix(pname, "tmux") || pname == "screen" || strings.HasPrefix(pname, "screen-") {
+		if !follow {
 			return false
 		}
 		cur = parent
@@ -1389,7 +1444,7 @@ func (t procTable) inArgoTerminal(p procid.Info, cwdOf func() string, argoHC fun
 // a settings file of its own, e.g. /run/user/1001/mycli/settings.X.json);
 // else p's own CLI name; else the engine.
 func (t procTable) cliOf(p procid.Info, engine string, c providers.ProcessClassifier) string {
-	if parent, ok := t.byPID[p.PPID]; ok {
+	if parent, ok := t.terminalParent(p); ok {
 		if e, name := c.Engine(providers.ForegroundProcess{PID: parent.PID, Name: parent.Name, Argv: parent.Argv}); e == engine && name != "" {
 			return name
 		}
@@ -1441,15 +1496,12 @@ func settingsCLI(argv []string, engine string, c providers.ProcessClassifier) st
 func (t procTable) startedByArgo(p procid.Info) bool {
 	cur := p
 	for depth := 0; depth < 64; depth++ {
-		parent, ok := t.byPID[cur.PPID]
-		if !ok || parent.PID == cur.PID {
-			return false
-		}
-		if t.engines[parent.PID] != "" {
-			return false
-		}
+		parent, follow := t.terminalParent(cur)
 		if binname.Is(parent.Name) {
 			return !isPtyd(parent)
+		}
+		if !follow || t.engines[parent.PID] != "" {
+			return false
 		}
 		cur = parent
 	}
@@ -1500,8 +1552,8 @@ func (t procTable) agentTrees() []agentTree {
 func (t procTable) underSameEngine(pid int, engine string, engineOf map[int]string) bool {
 	cur := t.byPID[pid]
 	for depth := 0; depth < 64; depth++ {
-		parent, ok := t.byPID[cur.PPID]
-		if !ok || parent.PID == cur.PID {
+		parent, ok := t.terminalParent(cur)
+		if !ok {
 			return false
 		}
 		if engineOf[parent.PID] == engine {
@@ -1614,6 +1666,7 @@ func (ix *Index) LiveSessions() []LiveSession {
 
 	// Step A: Claude <home>/sessions/<pid>.json registries.
 	registered := map[int]bool{}
+	records := claudeRecords{}
 	for _, reg := range registries {
 		for _, e := range reg.entries {
 			r := e.reg
@@ -1622,6 +1675,7 @@ func (ix *Index) LiveSessions() []LiveSession {
 				continue
 			}
 			registered[p.PID] = true
+			records.register(e)
 			add("claude", *r.SessionID, reg.home)
 		}
 	}
@@ -1629,6 +1683,7 @@ func (ix *Index) LiveSessions() []LiveSession {
 	// Step B: Cache all bound records per process, including more than
 	// one open rollout while the CLI is changing sessions.
 	spelled := map[string]string{}
+	var inferred []providers.ManualSession
 	trees := table.agentTrees()
 	l.agents = map[int]bool{}
 	for _, g := range trees {
@@ -1654,11 +1709,21 @@ func (ix *Index) LiveSessions() []LiveSession {
 				l.bound[k] = b
 			}
 			for _, m := range b.sessions {
+				records.observe(m)
+				if m.Binding == "new-transcript" {
+					inferred = append(inferred, m)
+					continue
+				}
 				if safeID(m.ID) {
 					home := resolveLiveSessionHome(m, p, claudeHomes, codexHomes, spelled)
 					add(g.engine, m.ID, home)
 				}
 			}
+		}
+	}
+	for _, guess := range inferred {
+		if m := records.resolve(guess); safeID(m.ID) {
+			add(m.Engine, m.ID, resolveLiveSessionHome(m, table.byPID[m.PID], claudeHomes, codexHomes, spelled))
 		}
 	}
 	for k := range l.bound {
@@ -1742,6 +1807,7 @@ func (ix *Index) sessionOwner(engine, home, id string, skip func(pid int) bool) 
 	if !ok || id == "" {
 		return Owner{}, false
 	}
+	records := claudeRecords{}
 	if engine == "claude" {
 		homes := []string{home}
 		if home == "" {
@@ -1756,35 +1822,51 @@ func (ix *Index) sessionOwner(engine, home, id string, skip func(pid int) bool) 
 				if *r.SessionID != id {
 					continue
 				}
-				if p, ok := live.registeredClaude(table, e); ok && !skip(p.PID) {
-					return table.owner(p, "claude-registry"), true
+				if p, ok := live.registeredClaude(table, e); ok {
+					if !skip(p.PID) {
+						return table.owner(p, "claude-registry"), true
+					}
+					records.register(e)
 				}
 			}
 		}
 	}
 	spelled := map[string]string{}
+	matches := func(m providers.ManualSession, p procid.Info) bool {
+		if m.ID != id || skip(p.PID) {
+			return false
+		}
+		if home == "" {
+			return true
+		}
+		ownerHome := resolveLiveSessionHome(m, p, nil, nil, spelled)
+		// An unresolved owner could still be writing in the requested home.
+		return ownerHome == "" || providers.SessionDir(ownerHome) == home
+	}
+	var inferred []providers.ManualSession
 	for _, g := range table.agentTrees() {
 		if g.engine != engine {
 			continue
 		}
 		for _, p := range g.members {
-			if skip(p.PID) {
+			if engine != "claude" && skip(p.PID) {
 				continue
 			}
 			fg := providers.ForegroundProcess{PID: p.PID, Name: p.Name, Argv: p.Argv, Start: p.Start}
 			for _, m := range processSessions(engine, fg) {
-				if m.ID != id {
-					continue
+				records.observe(m)
+				if m.Binding == "new-transcript" {
+					inferred = append(inferred, m)
+				} else if matches(m, p) {
+					return table.owner(p, m.Binding), true
 				}
-				if home != "" {
-					ownerHome := resolveLiveSessionHome(m, p, nil, nil, spelled)
-					// An unresolved owner could still be writing in the requested home.
-					if ownerHome != "" && providers.SessionDir(ownerHome) != home {
-						continue
-					}
-				}
-				return table.owner(p, m.Binding), true
 			}
+		}
+	}
+	for _, guess := range inferred {
+		m, p := records.resolve(guess), table.byPID[guess.PID]
+		if matches(m, p) {
+			return table.owner(p, m.Binding), true
 		}
 	}
 	return Owner{}, false
@@ -1844,10 +1926,7 @@ func (t procTable) adopted(p procid.Info) bool {
 func (t procTable) argoShell(p procid.Info) (int, bool) {
 	cur := p
 	for depth := 0; depth < 64; depth++ {
-		parent, ok := t.byPID[cur.PPID]
-		if !ok || parent.PID == cur.PID {
-			break
-		}
+		parent, follow := t.terminalParent(cur)
 		if isPtyd(parent) {
 			return cur.PID, true
 		}
@@ -1856,6 +1935,9 @@ func (t procTable) argoShell(p procid.Info) (int, bool) {
 				return cur.PID, true
 			}
 			return 0, false
+		}
+		if !follow {
+			break
 		}
 		cur = parent
 	}

@@ -152,7 +152,7 @@ func (t *searchTarget) replay(ctx context.Context, m providers.SearchMessage, of
 	if key.id == "" && m.Answer.Source != "" && !t.identitiesOnly && len(t.assistant) < maxSearchMatches {
 		// rg may have skipped context records. Resolve the native ID before
 		// adding the snippet, even when the named half follows this hit.
-		f, err := os.Open(t.session.Transcript)
+		f, info, err := providers.OpenChangedTranscript(t.session.Transcript, providers.TranscriptStamp{})
 		if err != nil {
 			return false, err
 		}
@@ -160,7 +160,11 @@ func (t *searchTarget) replay(ctx context.Context, m providers.SearchMessage, of
 		if t.pairs == nil {
 			t.pairs = &codexPairs{}
 		}
-		err = t.pairs.scan(ctx, f, false, max(0, offset-providers.NativeTurnBytes), end, end+providers.NativeTurnBytes, maxSearchLine, func(at int64, k messageKey) {
+		if end > info.Size() {
+			return false, ErrSourceChanged
+		}
+		limit := min(info.Size(), end+providers.NativeTurnBytes)
+		err = t.pairs.scan(ctx, f, false, max(0, offset-providers.NativeTurnBytes), end, limit, maxSearchLine, func(at int64, k messageKey) {
 			if at == offset {
 				key = k
 			}

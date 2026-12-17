@@ -10,8 +10,9 @@ import (
 // Detached descendants (including Stop/relay receipts) cannot fall back to
 // the last real question. Transcripts starting mid-answer have no question.
 var (
-	detached   = &model.PromptRef{Detached: true}
-	standalone = &model.PromptRef{}
+	detached    = &model.PromptRef{Detached: true}
+	relayBranch = &model.PromptRef{Detached: true}
+	standalone  = &model.PromptRef{}
 )
 
 type promptOwners struct {
@@ -51,9 +52,12 @@ func (p *promptOwners) link(id string, owner *model.PromptRef) {
 // decoders append to the same bounded windows, including multi-block rows.
 func (p *promptOwners) bindTail(entries []model.Entry, owner *model.PromptRef) []model.Entry {
 	i := len(entries)
-	for i > 0 && entries[i-1].Owner == nil {
+	for i > 0 && entries[i-1].NativeOrder == 0 {
 		i--
-		entries[i].Owner = owner
+		// A tool image already has the owner of its own invocation.
+		if entries[i].Owner == nil {
+			entries[i].Owner = owner
+		}
 		entries[i].NativeOrder = p.order
 	}
 	return entries[i:]
@@ -65,12 +69,8 @@ func (p *promptOwners) bind(a *model.Agent, file *jsonlFile, owner *model.Prompt
 	}
 	p.order++
 	entries, steps := p.bindTail(a.Entries, owner), p.bindTail(a.Steps, owner)
-	if p.input {
-		// History takes the prompt from the rail. Do not keep a second
-		// copy of every original image attachment in the answer index.
-		p.input = false
-		entries = nil
-	}
+	input := p.input
+	p.input = false
 	// A pending anonymous Codex reply is already visible in the snapshot
 	// before its matching named record (or the next boundary) arrives.
 	if owner.ID != "" && owner != p.current {
@@ -78,16 +78,36 @@ func (p *promptOwners) bind(a *model.Agent, file *jsonlFile, owner *model.Prompt
 	}
 	if p.index != nil {
 		p.index.record(file, owner)
-		if h := p.index.history[owner.ID]; h != nil {
-			h.RetainTurn(entries, steps)
-			// Tool results update previously emitted steps in place. The
-			// live steps of this prompt form a suffix of the retained ones.
-			for i, j := len(a.Steps)-1, len(h.Steps)-1; i >= 0 && j >= 0; i-- {
-				if s := &a.Steps[i]; s.Owner == owner {
-					h.Steps[j].Ended, h.Steps[j].Failed = s.Ended, s.Failed
-					j--
+		// The prompt and direct attachments are already on the user rail.
+		// A single record can also contain results from several turns.
+		for _, e := range entries {
+			if h := p.index.history[e.Owner.ID]; h != nil && (!input || e.Call != nil) {
+				if len(e.Images) != 0 && e.Role == "user" {
+					addClaudeImagesList(h, e.Images, e)
+				} else {
+					h.RetainTurn([]model.Entry{e}, nil)
 				}
 			}
+		}
+		if h := p.index.history[owner.ID]; h != nil {
+			h.RetainTurn(nil, steps)
+		}
+	}
+}
+
+// The live window may have dropped the step while a historical projection
+// still retains it. Both copies refer to the very same invocation.
+func (p *promptOwners) result(a *model.Agent, owner *model.PromptRef, r model.ToolResult, offset int64) {
+	a.Result(r)
+	if owner == nil || owner.ID == "" {
+		return
+	}
+	if owner != p.current {
+		a.EarlierRevision = offset
+	}
+	if p.index != nil {
+		if h := p.index.history[owner.ID]; h != nil {
+			h.EndStep(r)
 		}
 	}
 }
@@ -158,6 +178,9 @@ func (f *claudeFile) recordOwner(a *model.Agent, uuid, parent string) *model.Pro
 	// A new input (even without a UUID) starts its own branch. Its
 	// incoming parent links to the conversation before that input.
 	if parent == "" || p.input {
+		if f.inRelay {
+			return relayBranch
+		}
 		return p.current
 	}
 	if owner := resolve(parent); owner != nil {
@@ -171,10 +194,183 @@ func (f *claudeFile) recordOwner(a *model.Agent, uuid, parent string) *model.Pro
 	return detached
 }
 
-func (f *claudeFile) finishRecord(a *model.Agent, uuid, parent string) {
-	owner := f.recordOwner(a, uuid, parent)
-	f.owners.link(uuid, owner)
+type claudeRecordRef struct {
+	SessionID  string `json:"sessionId"`
+	UUID       string `json:"uuid"`
+	ParentUUID string `json:"parentUuid"`
+}
+
+func claudeRecordRefOf(o object) claudeRecordRef {
+	return claudeRecordRef{SessionID: str(o["sessionId"]), UUID: str(o["uuid"]), ParentUUID: str(o["parentUuid"])}
+}
+
+func (f *claudeFile) rememberParent(ref claudeRecordRef) {
+	if len(f.calls) != 0 && ref.UUID != "" && ref.ParentUUID != "" {
+		f.parents.put(ref.UUID, ref)
+	}
+}
+
+func (f *claudeFile) finishRecord(a *model.Agent, ref claudeRecordRef) {
+	f.rememberParent(ref)
+	if f.jsonl.path == "" || a.ParentID != "" {
+		return
+	}
+	owner := f.recordOwner(a, ref.UUID, ref.ParentUUID)
+	if f.resultOwner != nil && !f.owners.input {
+		owner = f.resultOwner
+	}
+	if owner != nil && owner == f.owners.current {
+		f.inRelay = false
+	}
+	// A replayed prompt may carry new results. Preserve its original link.
+	if f.resultOwner == nil || !f.seenCommands[ref.UUID] {
+		f.owners.link(ref.UUID, owner)
+	}
+	f.resultOwner = nil
 	f.owners.bind(a, &f.jsonl, owner)
+}
+
+type claudeCallRef struct {
+	owner                                     *model.PromptRef
+	id, session, uuid, receipt, receiptParent string
+}
+
+func (c claudeCallRef) inSession(session string) bool {
+	return session == "" || c.session == "" || c.session == session
+}
+
+func (c claudeCallRef) effectID() string {
+	if c.uuid == "" || c.id == "" {
+		return c.id
+	}
+	return c.session + "\x00" + c.uuid + "\x00" + c.id
+}
+
+func (f *claudeFile) startCall(a *model.Agent, ref claudeRecordRef, id, name string) *claudeInvocation {
+	// Replaying the same assistant record never starts another call.
+	if ref.UUID != "" && id != "" {
+		if prev, ok := f.returned.get(id + "\x00" + ref.UUID); ok && prev.uuid == ref.UUID && prev.inSession(ref.SessionID) {
+			f.owners.link(ref.UUID, prev.owner)
+			return nil
+		}
+		for _, c := range f.calls {
+			if c.id == id && c.uuid == ref.UUID && c.inSession(ref.SessionID) {
+				f.owners.link(ref.UUID, c.owner)
+				return nil
+			}
+		}
+	}
+	c := &claudeInvocation{tool: &model.ToolCall{ID: id, Name: name}}
+	c.id, c.session, c.uuid = id, ref.SessionID, ref.UUID
+	if id == "" {
+		return c
+	}
+	if f.jsonl.path != "" && a.ParentID == "" {
+		c.owner = f.recordOwner(a, ref.UUID, ref.ParentUUID)
+		if c.owner == nil {
+			c.owner = standalone
+		}
+	}
+	// Interrupted calls may never return. Retain only recent inputs.
+	if len(f.calls) == recentKeep {
+		f.calls = slices.Delete(f.calls, 0, 1)
+	}
+	f.calls = append(f.calls, c)
+	return c
+}
+
+// known distinguishes a missing invocation in a partial transcript from an
+// ambiguous or foreign one, neither of which can furnish a task receipt.
+func (f *claudeFile) openCall(id, uuid, session string) (index int, known bool) {
+	index = -1
+	for i, c := range f.calls {
+		if c.id != id || uuid != "" && c.uuid != uuid {
+			continue
+		}
+		known = true
+		if c.inSession(session) {
+			if index >= 0 {
+				return -1, true
+			}
+			index = i
+		}
+	}
+	return index, known
+}
+
+// Follow the nearest matching invocation, including through progress
+// records. A broken explicit chain cannot settle a new call with the same
+// ID, even after the old receipt has left the bounded window.
+func (f *claudeFile) takeCall(a *model.Agent, ref claudeRecordRef, id string) (*claudeInvocation, *model.PromptRef) {
+	parent, session := ref.ParentUUID, ref.SessionID
+	match := -1
+	for depth := 0; parent != "" && depth <= len(f.parents.m); depth++ {
+		if i, known := f.openCall(id, parent, session); known {
+			if i < 0 {
+				return nil, detached
+			}
+			match = i
+			break
+		}
+		if prev, ok := f.returned.get(id + "\x00" + parent); ok && prev.uuid == parent {
+			if prev.inSession(session) {
+				return nil, prev.owner
+			}
+			return nil, detached
+		}
+		link, ok := f.parents.get(parent)
+		if !ok {
+			break
+		}
+		if session != "" && link.SessionID != "" && session != link.SessionID {
+			return nil, detached
+		}
+		session, parent = firstNonEmpty(session, link.SessionID), link.ParentUUID
+	}
+	if match < 0 {
+		// Direct evidence above takes precedence over a reused receipt UUID.
+		if ref.UUID != "" {
+			var owner *model.PromptRef
+			var replay bool
+			for _, prev := range f.returned.m {
+				if prev.id == id && prev.receipt == ref.UUID && prev.inSession(session) &&
+					(ref.ParentUUID == "" || prev.receiptParent == ref.ParentUUID) {
+					if replay && owner != prev.owner {
+						return nil, detached
+					}
+					owner, replay = prev.owner, true
+				}
+			}
+			if replay {
+				return nil, owner
+			}
+		}
+		// Only older logs missing one end of the link can use ID alone.
+		if i, known := f.openCall(id, "", session); known {
+			if i < 0 || ref.ParentUUID != "" && f.calls[i].uuid != "" {
+				return nil, detached
+			}
+			match = i
+		}
+	}
+	var c *claudeInvocation
+	if match >= 0 {
+		c = f.calls[match]
+		f.calls = slices.Delete(f.calls, match, match+1)
+	} else {
+		// A self-contained task receipt or image may outlive its call row.
+		c = &claudeInvocation{claudeCallRef: claudeCallRef{id: id, owner: detached}}
+		if ref.ParentUUID != "" {
+			c.owner = f.recordOwner(a, "", ref.ParentUUID)
+		}
+	}
+	if key := firstNonEmpty(c.uuid, ref.UUID); key != "" && id != "" {
+		done := c.claudeCallRef
+		done.session = firstNonEmpty(c.session, session)
+		done.receipt, done.receiptParent = ref.UUID, ref.ParentUUID
+		f.returned.put(id+"\x00"+key, done)
+	}
+	return c, c.owner
 }
 
 func (f *claudeFile) prompt(a *model.Agent, e model.Entry) {
@@ -182,15 +378,57 @@ func (f *claudeFile) prompt(a *model.Agent, e model.Entry) {
 		return
 	}
 	p := &f.owners
-	p.start(a, e)
+	f.inRelay = false
+	if e.Origin == model.EntryPersonaStop {
+		// Each Stop has its own acknowledgement, even across a later Stop.
+		p.current, p.input = &model.PromptRef{Detached: true}, true
+	} else {
+		p.start(a, e)
+	}
 	p.link(e.NativeID, p.current)
 }
 
-func (f *claudeFile) control(uuid, source string) {
-	f.owners.input = true
-	f.owners.current = detached
-	f.owners.link(uuid, detached)
-	f.owners.link(source, detached)
+// Replayed commands may introduce a new wrapper or delivery ID. Its
+// descendants still belong to the original input, even after compaction.
+func (f *claudeFile) newCommand(a *model.Agent, keys []string) bool {
+	if f.noteCommandKeys(keys...) {
+		return true
+	}
+	for _, id := range keys {
+		if owner := f.recordOwner(a, "", id); owner != detached {
+			f.linkCommand(keys, owner)
+			break
+		}
+	}
+	return false
+}
+
+func (f *claudeFile) linkCommand(keys []string, owner *model.PromptRef) {
+	if owner != nil {
+		for _, id := range keys {
+			f.queuedAliases.put(id, owner)
+		}
+	}
+}
+
+// Even a repeated relay can have an unlinked acknowledgement. Keep the
+// owner's prompt intact so a linked tool result can resume it.
+func (f *claudeFile) relay(o object) {
+	f.inRelay, f.owners.input = true, true
+	f.linkCommand(claudeCommandKeys(o), relayBranch)
+}
+
+// Only a known different branch can disqualify a receipt. A missing
+// parent outside the tail window carries no such evidence.
+func (f *claudeFile) earlierReply(a *model.Agent, kind, subtype, uuid, parent string) *model.PromptRef {
+	if kind != "assistant" && !(kind == "system" && (subtype == "turn_duration" || subtype == "api_error")) {
+		return nil
+	}
+	owner := f.recordOwner(a, uuid, parent)
+	if owner == detached || owner == f.owners.current {
+		return nil
+	}
+	return owner
 }
 
 // A steer replaces the owner of subsequent messages within the same task.
@@ -222,7 +460,7 @@ func (f *codexFile) identifyTurn(turn string) *model.PromptRef {
 }
 
 func (p *promptOwners) interrupt(a *model.Agent, owner *model.PromptRef, offset int64) {
-	if owner == nil || owner == detached {
+	if owner == nil || owner.Detached {
 		return
 	}
 	if a.Unindexed != nil && a.Unindexed.Owner == owner {

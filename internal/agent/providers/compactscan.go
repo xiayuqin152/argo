@@ -45,6 +45,7 @@ type CompactionScanner struct {
 	count        int
 	usage        manualUsagePatch
 	contextStart int64
+	balanceStart int64
 	maxBytes     int64
 	deadline     time.Duration
 }
@@ -68,7 +69,7 @@ func (s *CompactionScanner) reset(path string, offset int64) {
 	if offset == 0 {
 		s.file.maxOffset, s.file.deadline = s.maxBytes, s.deadline
 	}
-	s.count, s.contextStart, s.usage = 0, 0, manualUsagePatch{}
+	s.count, s.contextStart, s.balanceStart, s.usage = 0, 0, 0, manualUsagePatch{}
 }
 
 // Read applies the records appended since the previous call. Until the scanner
@@ -97,9 +98,14 @@ func (s *CompactionScanner) readMetadata() (manualMetadata, error) {
 				s.count++
 				return nil
 			}
-			if s.usage.readCodex(line, s.file.recordStart == 0) {
+			before := s.usage.balances.total.Gross
+			if s.usage.readCodex(&s.file, line, s.file.recordStart == 0) {
 				s.contextStart = s.file.recordStart
 			}
+			if before != s.usage.balances.total.Gross {
+				s.balanceStart = s.file.recordStart
+			}
+			return s.usage.balances.err
 		case "claude":
 			if isClaudeCompaction(line) {
 				s.count++
@@ -114,15 +120,21 @@ func (s *CompactionScanner) readMetadata() (manualMetadata, error) {
 		s.reset(s.file.path, 0)
 		return manualMetadata{}, err
 	}
+	if l := s.usage.balances.ledger; l != nil {
+		l.compact()
+	}
 	meta := manualMetadata{patch: s.usage}
 	meta.Count = s.count
 	meta.finishRead(&s.file)
 	p := &meta.patch
-	p.contextBytes = meta.Offset - s.contextStart
-	if p.hasContext && p.contextBytes > manualWideTailBytes {
-		// Old accounting ages out. Only explicit settings remain.
+	p.balances.ledger = nil // The mutable history belongs to this scanner.
+	// Responses advance accounting without reviving old context.
+	p.contextBytes = meta.Offset - max(s.contextStart, s.balanceStart)
+	if p.contextBytes > manualWideTailBytes {
+		p.balances = codexSpend{}
+	}
+	if p.hasContext && meta.Offset-s.contextStart > manualWideTailBytes {
 		p.hasContext, p.hasWindow = false, false
-		p.balances = manualCodexBalances{}
 		if !p.hasModel {
 			p.model = ""
 		}
@@ -135,7 +147,7 @@ func (s *CompactionScanner) readMetadata() (manualMetadata, error) {
 func codexMetadataRelevant(line []byte) bool {
 	kind, payload, item := codexLeadingTypes(line)
 	switch string(kind) {
-	case "turn_context", "session_meta":
+	case "turn_context", "session_meta", "token_usage_record":
 		return true
 	case "event_msg":
 		if len(payload) > 0 {

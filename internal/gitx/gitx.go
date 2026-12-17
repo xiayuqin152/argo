@@ -745,18 +745,52 @@ func BranchBase(ctx context.Context, dir, branch string) string {
 	return sha
 }
 
+// BranchTip reads the exact local branch and any symbolic target together.
+// A missing branch (including a match on a child of ref) has an empty tip.
+// When checkoutID is non-empty, dir's ref store must still match it.
+func BranchTip(ctx context.Context, dir, branch, checkoutID string) (tip, target string, err error) {
+	if checkoutID != "" {
+		_, common, ok := Dirs(dir)
+		if !ok {
+			common = dir // bare repository
+		}
+		if !SameRefStore(common, checkoutID) {
+			return "", "", fmt.Errorf("工作树原仓库已改变：%s", dir)
+		}
+	}
+	ref := "refs/heads/" + branch
+	out, err := Run(ctx, dir, nil, "for-each-ref", "--count=1", "--format=%(refname) %(objectname) %(symref)", "--", ref)
+	if err != nil {
+		return "", "", err
+	}
+	line, ok := strings.CutPrefix(string(out), ref+" ")
+	if !ok {
+		return "", "", nil
+	}
+	tip, target, _ = strings.Cut(strings.TrimSuffix(line, "\n"), " ")
+	return tip, target, nil
+}
+
 // DeleteCreatedBranch removes a branch a failed creation made (WT-RB): only
 // while refs/heads/<branch> still points at commit (an atomic
-// `update-ref -d <ref> <old>`) and no worktree has it checked out, so a
-// branch the user created or moved in the meantime is never deleted. Its
+// `update-ref --no-deref -d <ref> <old>`) and no worktree has it checked out,
+// so a branch the user created or moved in the meantime is never deleted. Its
 // branch.<name>.argoBase record goes with it. kept is why it stayed ("" when
 // deleted or already gone); err is a git failure.
 func DeleteCreatedBranch(ctx context.Context, dir, branch, commit string) (kept string, err error) {
+	return DeleteCreatedBranchFor(ctx, dir, branch, commit, "")
+}
+
+// DeleteCreatedBranchFor is DeleteCreatedBranch verifying that dir still
+// resolves to checkoutID's original repository ref store.
+func DeleteCreatedBranchFor(ctx context.Context, dir, branch, commit, checkoutID string) (kept string, err error) {
 	ref := "refs/heads/" + branch
-	out, err := Run(ctx, dir, nil, "rev-parse", "--verify", "--quiet", ref)
-	tip := strings.TrimSpace(string(out))
+	tip, target, err := BranchTip(ctx, dir, branch, checkoutID)
 	if err != nil || tip == "" {
-		return "", nil // already gone
+		return "", err
+	}
+	if target != "" {
+		return fmt.Sprintf("分支 %s 已改为符号引用，保留", branch), nil
 	}
 	if tip != commit {
 		return fmt.Sprintf("分支 %s 已不在创建时的提交（现在是 %.8s），保留", branch, tip), nil
@@ -770,7 +804,7 @@ func DeleteCreatedBranch(ctx context.Context, dir, branch, commit string) (kept 
 			return fmt.Sprintf("分支 %s 正在别的工作树里检出，保留", branch), nil
 		}
 	}
-	if _, err := Run(ctx, dir, nil, "update-ref", "-d", ref, commit); err != nil {
+	if _, err := Run(ctx, dir, nil, "update-ref", "--no-deref", "-d", ref, commit); err != nil {
 		// Moved between the check and the delete: the compare kept it.
 		if now, _ := Run(ctx, dir, nil, "rev-parse", "--verify", "--quiet", ref); strings.TrimSpace(string(now)) != commit {
 			return fmt.Sprintf("分支 %s 刚刚被改动，保留", branch), nil

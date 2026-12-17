@@ -41,8 +41,9 @@ type CLI struct {
 	// aliases such as fake-claude → fake-cc). The list shows the file once,
 	// under Command, but a terminal can run it under any of these names, so
 	// process recognition knows them too.
-	Links []string `json:"links,omitempty"`
-	real  string   // Path with symlinks resolved
+	Links     []string          `json:"links,omitempty"`
+	real      string            // Path with symlinks resolved
+	linkPaths map[string]string // detected invocation path by alternate command
 }
 
 const (
@@ -393,13 +394,16 @@ func buildCLIs(cands []Candidate, entries map[string]cliCacheEntry) []CLI {
 		rank int
 	}
 	byReal := map[string]ranked{}
-	named := map[string][]string{} // real file → every command that names it
+	named := map[string]map[string]string{} // real file → command → invocation path
 	for _, c := range cands {
 		e, ok := entries[c.Path]
 		if !ok || !e.matches(c) {
 			continue
 		}
-		named[c.real] = append(named[c.real], c.Command)
+		if named[c.real] == nil {
+			named[c.real] = make(map[string]string)
+		}
+		named[c.real][c.Command] = c.Path
 		rank, name, _, _ := knownCLI(c.Command)
 		source := e.Source
 		if source == "" {
@@ -419,10 +423,10 @@ func buildCLIs(cands []Candidate, entries map[string]cliCacheEntry) []CLI {
 	}
 	list := make([]ranked, 0, len(byReal))
 	for real, r := range byReal {
-		for _, command := range named[real] {
-			if command != r.Command {
-				r.Links = append(r.Links, command)
-			}
+		r.linkPaths = named[real]
+		delete(r.linkPaths, r.Command)
+		for command := range r.linkPaths {
+			r.Links = append(r.Links, command)
 		}
 		slices.Sort(r.Links)
 		list = append(list, r)
@@ -566,6 +570,10 @@ func mergeExtraCLIs(base, aliases []CLI, dirs []string) []CLI {
 		if path := ExecutableInPath(a.Command, search, ""); path != "" {
 			if i := matchCLI(base, nil, path); i >= 0 {
 				base[i].Links = append(base[i].Links, a.Command)
+				if base[i].linkPaths == nil {
+					base[i].linkPaths = make(map[string]string)
+				}
+				base[i].linkPaths[a.Command] = path
 				seen[a.Command] = true
 			}
 		}

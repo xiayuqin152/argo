@@ -19,6 +19,7 @@ import (
 
 	"loom/internal/gitx"
 	"loom/internal/imageinfo"
+	"loom/internal/paths"
 	"loom/internal/workspace"
 )
 
@@ -55,6 +56,10 @@ type RepoPlan struct {
 	// IndexUnknown: the checkpoint (or the current snapshot) has no index
 	// tree, so Staged cannot be computed and the index cannot be reset.
 	IndexUnknown bool `json:"indexUnknown,omitempty"`
+
+	target   Repo     // includes the checkout observed for a legacy checkpoint
+	root     *os.Root // held only while executing a restore
+	observed map[string]os.FileInfo
 }
 
 // HeadDrift is HEAD and the branch at the checkpoint (From*) and now (To*).
@@ -319,14 +324,6 @@ func (s *Service) planRepos(ctx context.Context, cp Checkpoint, repos []Repo, sc
 	if len(repos) == 0 {
 		return []RepoPlan{}, nil
 	}
-	for _, r := range repos {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if _, err := os.Stat(r.Path); err != nil {
-			return nil, fmt.Errorf("%w：仓库目录不可用：%s（%v）", ErrBusy, r.Root, err)
-		}
-	}
 	if len(repos) == 1 {
 		rp, err := s.planRepo(ctx, repos[0], scopes[repos[0].Path])
 		if err != nil {
@@ -368,7 +365,31 @@ func (s *Service) planRepos(ctx context.Context, cp Checkpoint, repos []Repo, sc
 	return plans, nil
 }
 
+func (r Repo) currentCheckout() (string, error) {
+	// A former checkout can now be a plain directory inside another repo.
+	// Do not let the snapshot add that directory to its parent.
+	info, err := os.Lstat(r.Path)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("%w：仓库目录不可用：%s", ErrBusy, r.Root)
+	}
+	gd, common, ok := gitx.Dirs(r.Path)
+	if !ok || !gitx.IsGitDir(gd, common) {
+		return "", fmt.Errorf("%w：仓库目录不可用：%s", ErrBusy, r.Root)
+	}
+	id, err := gitx.WorktreeIDFromDirs(r.Path, gd, common)
+	if err != nil || r.CheckoutID != "" && r.CheckoutID != id || r.CommonDir != "" && !paths.SameDir(r.CommonDir, common) {
+		return "", fmt.Errorf("%w：工作树 %s 已改变", ErrUnsafe, r.Path)
+	}
+	return id, nil
+}
+
 func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, error) {
+	// Bind old records for this operation only.
+	id, err := r.currentCheckout()
+	if err != nil {
+		return RepoPlan{}, err
+	}
+	r.CheckoutID = id
 	snap, err := s.snapshot(ctx, r.Path, false)
 	if err != nil {
 		var busy *busyError
@@ -377,12 +398,15 @@ func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, err
 		}
 		return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
 	}
+	if snap.CheckoutID != id {
+		return RepoPlan{}, fmt.Errorf("%w：工作树 %s 已改变", ErrUnsafe, r.Path)
+	}
 	out, err := s.git(ctx, r.Path, nil, nil, "diff-tree", "-r", "-z", "--name-status", "--no-renames", r.Tree, snap.Tree)
 	if err != nil {
 		return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
 	}
 	fields := splitZ(out)
-	rp := RepoPlan{Root: r.Root, Path: r.Path, Name: r.Name, Rewrite: []FileChange{}, Delete: []FileChange{}, Skipped: []SkippedFile{}}
+	rp := RepoPlan{Root: r.Root, Path: r.Path, Name: r.Name, target: r, Rewrite: []FileChange{}, Delete: []FileChange{}, Skipped: []SkippedFile{}}
 	currentOversize := map[string]bool{}
 	for _, name := range snap.Oversize {
 		currentOversize[name] = true
@@ -597,19 +621,20 @@ func sizeLabelApprox(n int64) string {
 }
 
 // restoreRepos applies a plan. The caller holds the workspace lock.
-func (s *Service) restoreRepos(ctx context.Context, cp Checkpoint, plans []RepoPlan) (rewritten, deleted []FileChange, failures []Failure) {
-	commits := map[string]string{}
-	for _, r := range cp.Repos {
-		commits[r.Path] = r.Commit
-	}
+func (s *Service) restoreRepos(ctx context.Context, plans []RepoPlan) (rewritten, deleted []FileChange, failures []Failure) {
 	for _, rp := range plans {
-		commit := commits[rp.Path]
+		commit := rp.target.Commit
 		// Execute deletions first so path-type replacements (file <-> directory)
 		// clear conflicting files before git restore recreates directories or
 		// files at the same paths.
 		failedDeletes := map[string]bool{}
+		validDir := gitx.NewWorktreeDirCheck(rp.Path)
 		for _, f := range rp.Delete {
-			if err := os.Remove(f.Path); err != nil {
+			err := ErrUnsafe
+			if validDir(filepath.Dir(f.Rel)) {
+				err = rp.root.Remove(f.Rel)
+			}
+			if err != nil {
 				failedDeletes[f.Rel] = true
 				failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: err.Error()})
 				continue
@@ -622,9 +647,13 @@ func (s *Service) restoreRepos(ctx context.Context, cp Checkpoint, plans []RepoP
 				failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: "冲突路径未能删除，无法恢复此文件"})
 				continue
 			}
-			if info, err := os.Lstat(f.Path); err == nil && info.IsDir() {
-				if _, gitErr := os.Lstat(filepath.Join(f.Path, ".git")); gitErr != nil {
-					if err := removeEmptyTree(f.Path); err != nil {
+			if _, blocked := blockingNonDirAncestor(rp.Path, f.Rel); blocked {
+				failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: "上级目录已改变，无法恢复此文件"})
+				continue
+			}
+			if info, err := rp.root.Lstat(f.Rel); err == nil && info.IsDir() {
+				if _, gitErr := rp.root.Lstat(filepath.Join(f.Rel, ".git")); errors.Is(gitErr, os.ErrNotExist) {
+					if err := removeEmptyTree(rp.root, f.Rel); err != nil {
 						failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: err.Error()})
 						continue
 					}
@@ -662,26 +691,31 @@ func blockedByFailedDelete(rel string, failedDeletes map[string]bool) bool {
 	return false
 }
 
-// removeEmptyTree removes root and any empty subdirectories beneath it
+// removeEmptyTree removes rel and any empty subdirectories beneath it
 // bottom-up, refusing to delete non-directory entries (including symlinks).
-func removeEmptyTree(root string) error {
-	entries, err := os.ReadDir(root)
+func removeEmptyTree(root *os.Root, rel string) error {
+	dir, err := root.Open(rel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
+	entries, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return err
+	}
 	for _, e := range entries {
-		p := filepath.Join(root, e.Name())
+		p := filepath.Join(rel, e.Name())
 		if !e.IsDir() {
-			return fmt.Errorf("目录 %s 非空（仍有 %s）", filepath.Base(root), e.Name())
+			return fmt.Errorf("目录 %s 非空（仍有 %s）", filepath.Base(rel), e.Name())
 		}
-		if err := removeEmptyTree(p); err != nil {
+		if err := removeEmptyTree(root, p); err != nil {
 			return err
 		}
 	}
-	if err := os.Remove(root); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -797,20 +831,50 @@ func keepConfirmed(plan *Plan, files []FileRef) []Unconfirmed {
 	return out
 }
 
-func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreOptions) (RestoreResult, error) {
+// Git can run hooks while saving the undo snapshot. Remember missing
+// destinations and their ancestors too, before a new directory can arrive.
+func (rp *RepoPlan) observeFiles() error {
+	rp.observed = map[string]os.FileInfo{}
+	for _, files := range [][]FileChange{rp.Rewrite, rp.Delete} {
+		for _, f := range files {
+			for path := f.Path; path != rp.Path; path = filepath.Dir(path) {
+				if _, seen := rp.observed[path]; seen {
+					break
+				}
+				info, err := os.Lstat(path)
+				if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+					return err
+				}
+				rp.observed[path] = info
+			}
+		}
+	}
+	return nil
+}
+
+func (rp *RepoPlan) checkRoot() error {
+	pinned, err := rp.root.Stat(".")
+	current, statErr := os.Lstat(rp.Path)
+	if err != nil || statErr != nil || !os.SameFile(pinned, current) || gitx.CheckWorktreeID(rp.Path, rp.target.CheckoutID) != nil {
+		return fmt.Errorf("%w：工作树 %s 已改变", ErrUnsafe, rp.Path)
+	}
+	return nil
+}
+
+func (s *Service) Restore(wsID, cpID, repo string, selected []string, opts RestoreOptions) (RestoreResult, error) {
 	resetIndex := opts.ResetIndex
 	if opts.Files == nil {
 		return RestoreResult{}, fmt.Errorf("%w：恢复需要附上确认过的文件清单", ErrInvalid)
-	}
-	w, err := s.ws.Get(wsID)
-	if err != nil {
-		return RestoreResult{}, err
 	}
 	unlockGC := s.rlockGC()
 	defer unlockGC()
 	unlock := s.lock(wsID)
 	defer unlock()
-	plan, err := s.planLocked(context.Background(), w, cpID, repo, paths, false)
+	w, err := s.ws.Get(wsID)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	plan, err := s.planLocked(context.Background(), w, cpID, repo, selected, false)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -832,7 +896,6 @@ func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreO
 			return RestoreResult{}, fmt.Errorf("%w（%s），请重新确认", ErrPlanChanged, diff)
 		}
 	}
-	afterStagedCheck()
 	res := RestoreResult{Checkpoint: plan.Checkpoint, Warnings: plan.Warnings, Unconfirmed: keepConfirmed(&plan, opts.Files)}
 	for _, rp := range plan.Repos {
 		res.Skipped = append(res.Skipped, rp.Skipped...)
@@ -840,6 +903,28 @@ func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreO
 	if plan.Files == 0 && (!resetIndex || plan.Staged == 0) {
 		res.Empty = true
 		return res, nil
+	}
+	for i := range plan.Repos {
+		rp := &plan.Repos[i]
+		if len(rp.Rewrite)+len(rp.Delete) == 0 && (!resetIndex || len(rp.Staged) == 0) {
+			continue
+		}
+		rp.root, err = os.OpenRoot(rp.Path)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		defer rp.root.Close()
+		if err := rp.observeFiles(); err != nil {
+			return RestoreResult{}, err
+		}
+	}
+	afterStagedCheck()
+	for _, rp := range plan.Repos {
+		if rp.root != nil {
+			if err := rp.checkRoot(); err != nil {
+				return RestoreResult{}, err
+			}
+		}
 	}
 	// The note stays the user's: what a pre-restore checkpoint undoes is
 	// restoreOf, shown as 「恢复「<target>」之前」.
@@ -850,16 +935,20 @@ func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreO
 	// Invariant: every repository this restore will touch must have been
 	// recorded by the pre-restore checkpoint. A repository skipped there
 	// (for example because a lock appeared) must not be modified at all.
-	recorded := map[string]bool{}
+	recorded := map[string]Repo{}
 	for _, r := range pre.Checkpoint.Repos {
-		recorded[r.Path] = true
+		recorded[r.Path] = r
 	}
 	for _, rp := range plan.Repos {
-		if len(rp.Rewrite)+len(rp.Delete) == 0 && (!resetIndex || len(rp.Staged) == 0) {
+		if rp.root == nil {
 			continue
 		}
-		if !recorded[rp.Path] {
+		before, ok := recorded[rp.Path]
+		if !ok {
 			return RestoreResult{}, fmt.Errorf("%w：仓库 %s 未进入恢复前检查点，已取消恢复", ErrUnsafe, rp.Name)
+		}
+		if before.CheckoutID != rp.target.CheckoutID {
+			return RestoreResult{}, fmt.Errorf("%w：工作树 %s 已改变", ErrUnsafe, rp.Path)
 		}
 	}
 	// The index reset is computed against what the pre-restore checkpoint
@@ -904,7 +993,29 @@ func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreO
 		res.Empty = true
 		return res, nil
 	}
-	res.Rewritten, res.Deleted, res.Failed = s.restoreRepos(context.Background(), plan.Checkpoint, plan.Repos)
+	for _, rp := range plan.Repos {
+		if rp.root == nil {
+			continue
+		}
+		before := recorded[rp.Path]
+		to, undo := repoRef(wsID, cpID, rp.target), repoRef(wsID, pre.Checkpoint.ID, before)
+		refs, err := s.directRefs(context.Background(), before.CommonDir, to, undo)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		if refs[to] != rp.target.Commit || refs[undo] != before.Commit {
+			return RestoreResult{}, fmt.Errorf("%w：仓库 %s 的检查点引用已被清理或改变", ErrNotFound, rp.Name)
+		}
+		if err := rp.checkRoot(); err != nil {
+			return RestoreResult{}, err
+		}
+		for path, info := range rp.observed {
+			if !paths.FileUnchanged(path, info) {
+				return RestoreResult{}, fmt.Errorf("%w：%s 在创建恢复前检查点时已改变", ErrUnsafe, path)
+			}
+		}
+	}
+	res.Rewritten, res.Deleted, res.Failed = s.restoreRepos(context.Background(), plan.Repos)
 	if resetIndex {
 		res.Unstaged, res.Failed = s.resetIndex(context.Background(), plan, unstage, res.Failed)
 		res.Failed = append(res.Failed, unconfirmed...)
@@ -950,16 +1061,12 @@ func (s *Service) indexResets(ctx context.Context, plan Plan, pre Checkpoint) (m
 	for _, r := range pre.Repos {
 		preIndex[r.Path] = r.Index
 	}
-	target := map[string]Repo{}
-	for _, r := range plan.Checkpoint.Repos {
-		target[r.Path] = r
-	}
 	out := map[string][]FileChange{}
 	for _, rp := range plan.Repos {
 		if len(rp.Staged) == 0 {
 			continue
 		}
-		cur, cp := preIndex[rp.Path], target[rp.Path].Index
+		cur, cp := preIndex[rp.Path], rp.target.Index
 		if cur == "" || cp == "" {
 			return nil, fmt.Errorf("%w：仓库 %s 的暂存区未被恢复前检查点记录", ErrUnsafe, rp.Name)
 		}
@@ -1322,18 +1429,30 @@ func (s *Service) CompareCheckpoint(wsID, cpID, repo string) (Compare, error) {
 		return Compare{}, fmt.Errorf("%w：这个检查点包含 %d 个仓库，请选择一个仓库再对比", ErrInvalid, len(repos))
 	}
 	r := repos[0]
-	if _, err := os.Stat(r.Path); err != nil {
-		return Compare{}, fmt.Errorf("%w：仓库目录不可用：%s", ErrBusy, r.Root)
+	id, err := r.currentCheckout()
+	if err != nil {
+		return Compare{}, err
 	}
 	snap, err := s.snapshot(context.Background(), r.Path, true)
 	if err != nil {
 		return Compare{}, err
 	}
-	commit, err := s.commit(context.Background(), r.Path, snap.Tree, snap.Head, "", wsID, "compare")
+	if snap.CheckoutID != id {
+		return Compare{}, fmt.Errorf("%w：工作树 %s 已改变", ErrUnsafe, r.Path)
+	}
+	commit, err := s.commit(context.Background(), snap.CommonDir, snap.Tree, snap.Head, "", wsID, "compare")
 	if err != nil {
 		return Compare{}, err
 	}
-	if err := s.updateRef(context.Background(), r.Path, refPrefix(wsID)+compareRef, commit); err != nil {
+	ref := refPrefix(wsID) + compareRef
+	refs, err := s.directRefs(context.Background(), snap.CommonDir, ref)
+	if err != nil {
+		return Compare{}, err
+	}
+	if err := gitx.CheckWorktreeID(r.Path, id); err != nil {
+		return Compare{}, err
+	}
+	if _, err := s.git(context.Background(), snap.CommonDir, nil, nil, "--git-dir="+snap.CommonDir, "update-ref", "--no-deref", ref, commit, refs[ref]); err != nil {
 		return Compare{}, err
 	}
 	return Compare{

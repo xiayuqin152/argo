@@ -49,9 +49,14 @@ func TestTerminalDialogReadAndAnswer(t *testing.T) {
 	defer func() { resumeScreen, interruptInput = origScreen, origInput }()
 
 	var written []string
-	interruptInput = func(_ *Server, _ context.Context, got ptyd.Info, data []byte) error {
+	interruptInput = func(_ *Server, _ context.Context, got ptyd.Info, data []byte, check func() error) error {
 		if got.ID != term.ID {
 			t.Fatalf("unexpected terminal %s", got.ID)
+		}
+		if check != nil {
+			if err := check(); err != nil {
+				return err
+			}
 		}
 		written = append(written, string(data))
 		return nil

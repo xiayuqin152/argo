@@ -223,6 +223,10 @@ func TestNativeTurnsBoundedIncrementalAndRotation(t *testing.T) {
 			if lead.Status != model.Active {
 				t.Fatal("partial record completed a turn")
 			}
+			partial := tails.tails[key].bytesRead
+			if _, err := tails.Snapshot(t.Context(), s); err != nil || tails.tails[key].bytesRead != partial {
+				t.Fatalf("unchanged partial record reread %d bytes: %v", tails.tails[key].bytesRead-partial, err)
+			}
 			f, _ = os.OpenFile(s.Transcript, os.O_APPEND|os.O_WRONLY, 0600)
 			f.WriteString("\n")
 			f.Close()

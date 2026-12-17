@@ -18,10 +18,23 @@ func TestUsageSummaryThroughCLI(t *testing.T) {
 	if isolate(t) {
 		return
 	}
+	home := t.TempDir()
+	const a = `{"type":"event_msg","ordinal":5,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":2,"cached_input_tokens":4,"cache_write_input_tokens":2}}}}`
+	const b = `{"type":"event_msg","ordinal":7,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":7,"output_tokens":1,"cached_input_tokens":3,"cache_write_input_tokens":1}}}}`
+	write(t, filepath.Join(home, "sessions", "rollout-root.jsonl"), strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"root","model":"A"}}`, a,
+		`{"type":"turn_context","payload":{"model":"B"}}`, b, a, "",
+	}, "\n"))
+	config := filepath.Join(home, "config.json")
+	write(t, config, `{"usage":{"pricing":{
+		"A":{"input":1000000,"output":2000000,"cache_read":3000000,"cache_write":5000000},
+		"B":{"input":11000000,"output":13000000,"cache_read":17000000,"cache_write":19000000}
+	}}}`)
 	var seen []string
 	svc, err := usagestats.New(usagestats.Options{
-		StateFile: filepath.Join(t.TempDir(), "usage-stats.json"),
-		Homes:     []usagestats.Home{},
+		StateFile:  filepath.Join(t.TempDir(), "usage-stats.json"),
+		ConfigFile: config,
+		Homes:      []usagestats.Home{{Engine: "codex", Path: home}},
 		// The handler calls this on every read; an empty name is "no report" (usertz ignores it).
 		ObserveTZ: func(tz string) {
 			if tz != "" {
@@ -32,7 +45,8 @@ func TestUsageSummaryThroughCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := newEnv(t, svc)
+	t.Cleanup(svc.Close)
+	e := newHandlerEnv(t, New, svc)
 	root := filepath.Join(e.home, "repo")
 	if err := os.MkdirAll(root, 0700); err != nil {
 		t.Fatal(err)
@@ -53,6 +67,9 @@ func TestUsageSummaryThroughCLI(t *testing.T) {
 			decodeAgentResponse(t, ok, &summary)
 			if summary.Days != 3 || len(summary.Daily) != 3 || summary.Timezone == "" {
 				t.Fatalf("summary shape: %+v", summary)
+			}
+			if got := summary.Totals; got.Requests != 2 || got.Total != 20 || got.Cost == nil || *got.Cost != 146 || got.CostPartial {
+				t.Fatalf("replay of ordinal 5 changed the bill: %+v", got)
 			}
 			refreshed := agentCLI(t, e, caller, "GET", "/api/usage/summary?days=1&refresh=1", nil)
 			if refreshed.Status != http.StatusOK {

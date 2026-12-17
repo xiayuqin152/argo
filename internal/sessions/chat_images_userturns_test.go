@@ -208,6 +208,15 @@ func TestReadChatPageAllowsLargeEmbeddedImageButSkipsLargePlainText(t *testing.T
 	if err != nil || len(turns) != 1 || turns[0].Text != "[图片]" || turns[0].Offset != 0 {
 		t.Fatalf("ReadChatUserTurns large image = %+v err=%v", turns, err)
 	}
+	cursor := fmt.Sprintf("%d:0", len(imgLine))
+	first := boundedPage(t, "claude", file, cursor, "before")
+	again := boundedPage(t, "claude", file, cursor, "before")
+	cached := boundedChatCache.Load()
+	if len(first.Items) != 1 || !reflect.DeepEqual(first.Items, again.Items) || cached == nil ||
+		cached.end != int64(len(imgLine)) || cached.projection.raw != nil ||
+		len(cached.projection.blocks) != 1 || cached.projection.blocks[0].image == nil {
+		t.Fatal("large image did not retain a reusable metadata-only projection")
+	}
 
 	t.Run("Codex caption search", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "large-codex.jsonl")
@@ -256,6 +265,27 @@ func TestOversizedChatRequiresEmbeddedRaster(t *testing.T) {
 	}
 }
 
+func TestDecodeChatRecordLargeString(t *testing.T) {
+	large := strings.Repeat("A", 2*pageChunk)
+	for _, input := range []string{
+		"{\"type\":\"user\",\"message\":{\"content\":[null,{\"source\":{\"data\":\"\",\"d\\u0061ta\":\"%s\"}}]}}",
+		`{"type":"response_item","payload":{"content":[{"image_url":"data:image/png;base64,%s"}]}}`,
+		`{"message":{"content":[{"source":{"data":"%s","data":""}}]}}`,
+		`{"message":{"content":[{"source":{"data":"%s\n"}}]}}`,
+		`{"message":{"content":[{"source":{"data":"%s"}}],"content":[]}}`,
+		`{"message":{"content":[{"source":{"data":"%s"}}]}`,
+		"{\"message\":{\"content\":[{\"source\":{\"data\":\"%s\x01\"}}]}}",
+	} {
+		line := []byte(fmt.Sprintf(input, large))
+		var want map[string]any
+		wantErr := json.Unmarshal(line, &want)
+		got, err := DecodeChatRecord(line)
+		if (err == nil) != (wantErr == nil) || !reflect.DeepEqual(got, want) {
+			t.Fatalf("unexpected decode for %s: got %v, want %v", input, err, wantErr)
+		}
+	}
+}
+
 func TestCheckCursorAndReadRecordAt(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "records.jsonl")
 	l1 := `{"type":"user","uuid":"u1","message":{"content":"first"}}` + "\n"
@@ -277,19 +307,32 @@ func TestCheckCursorAndReadRecordAt(t *testing.T) {
 			t.Fatalf("CheckCursor(%d) = %v, want ErrBadCursor", bad, err)
 		}
 	}
-	got1, err := ReadRecordAt(ctx, file, 0, 1024)
-	if err != nil || string(got1) != l1 {
-		t.Fatalf("ReadRecordAt(0) = %q, %v", got1, err)
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
 	}
-	got2, err := ReadRecordAt(ctx, file, int64(len(l1)), 1024)
+	got1, stamp, err := ReadRecordAt(ctx, file, 0, 1024)
+	if err != nil || string(got1) != l1 || stamp != providers.StampTranscript(info) {
+		t.Fatalf("ReadRecordAt(0) = %q, %+v, %v", got1, stamp, err)
+	}
+	got2, _, err := ReadRecordAt(ctx, file, int64(len(l1)), 1024)
 	if err != nil || string(got2) != l2 {
 		t.Fatalf("ReadRecordAt(l1) = %q, %v", got2, err)
 	}
-	if _, err := ReadRecordAt(ctx, file, int64(len(l1)+len(l2)), 1024); !errors.Is(err, ErrBadCursor) {
+	if _, _, err := ReadRecordAt(ctx, file, int64(len(l1)+len(l2)), 1024); !errors.Is(err, ErrBadCursor) {
 		t.Fatalf("ReadRecordAt(EOF) = %v, want ErrBadCursor", err)
 	}
-	if _, err := ReadRecordAt(ctx, file, 0, 10); !errors.Is(err, ErrRecordTooLarge) {
+	if _, _, err := ReadRecordAt(ctx, file, 0, 10); !errors.Is(err, ErrRecordTooLarge) {
 		t.Fatalf("ReadRecordAt(small maxBytes) = %v, want ErrRecordTooLarge", err)
+	}
+	large := strings.Repeat("x", pageChunk) + "\n"
+	writeFile(t, file, l1+large+l2)
+	at, size := int64(len(l1)), int64(len(large))
+	if got, _, err := ReadRecordAt(ctx, file, at, size); err != nil || string(got) != large {
+		t.Fatalf("large record at limit: len=%d err=%v", len(got), err)
+	}
+	if _, _, err := ReadRecordAt(ctx, file, at, size-1); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("newline over limit: %v", err)
 	}
 }
 
@@ -456,6 +499,9 @@ func TestReadChatUserTurnsQueuedAnswerOwnership(t *testing.T) {
 	queuedStop = strings.Replace(queuedStop, `"attachment":{`, `"attachment":{"source_uuid":"stop-source",`, 1)
 	stopChain := strings.Replace(toolChain, `"parentUuid":"b"`, `"parentUuid":"stop"`, 1)
 	const ack = `{"type":"assistant","parentUuid":"stop-source","message":{"content":"Stopped"}}` + "\n"
+	relay := personaUserLine(t, "relay", "s", "/w", "2026-11-29T10:00:03Z", testRelayHead, "forwarded", false)
+	call, result, _ := strings.Cut(toolChain, "\n")
+	interleaved := call + "\n" + relay + strings.Replace(ack, "stop-source", "relay", 1) + strings.Replace(result, `"parentUuid":"call",`, "", 1)
 	t.Run("unlinked reply follows the nearest queue marker", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "queued.jsonl")
 		const queuedC = `{"type":"user","uuid":"c","queueTranscriptOnly":true,"message":{"content":"Prompt C"}}` + "\n"
@@ -475,6 +521,8 @@ func TestReadChatUserTurnsQueuedAnswerOwnership(t *testing.T) {
 		{name: "visible in transcript only", queued: visibleUserB},
 		{name: "multiple queue markers before dequeue", queued: queuedB + queuedUserB, suffix: promptB + replyB, answerB: "Answer to B"},
 		{name: "reply linked to queue source through tools", queued: queuedB, suffix: toolChain + linkedReplyB, answerB: "Answer to B"},
+		{name: "tool result after relay without parent", queued: queuedB, suffix: interleaved + linkedReplyB, answerB: "Answer to B"},
+		{name: "reply linked to delivery", queued: strings.Replace(queuedB, `"source_uuid"`, `"delivery_id":"d","source_uuid"`, 1), suffix: strings.Replace(wrapperReplyB, "attachment-b", "d", 1), answerB: "Answer to B"},
 		{name: "reply linked to transcript-only prompt", queued: visibleUserB, suffix: toolChain + linkedReplyB, answerB: "Answer to B"},
 		{name: "linked reply before in-flight final across chunks", queued: queuedB + bridge + linkedReplyB, answerB: "Answer to B"},
 		{name: "latest reply across duplicate queue IDs", queued: queuedB + queuedUserB, suffix: stepB + wrapperReplyB, answerB: "Answer to B"},

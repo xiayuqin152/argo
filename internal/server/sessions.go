@@ -53,19 +53,22 @@ func (s *Server) WarmSessions() {
 // A profile can be imported or edited after the history library warms up.
 // Only an override without an engine needs the cached CLI catalog. Neither
 // read starts discovery, even when a launch has not run yet.
-func (s *Server) addProfileHomes() {
+func sessionHomeProfiles() []model.Profile {
 	profiles, err := providers.ConfiguredProfiles()
 	if err != nil {
 		// An unreadable config cannot authorize an old profile's home.
-		s.sessions.SetProfileHomes(nil)
-		return
+		return nil
 	}
 	if slices.ContainsFunc(profiles, func(p model.Profile) bool { return p.NativeHome != "" && p.Engine == "" }) {
 		if resolved, err := providers.SnapshotProfiles(); err == nil {
 			profiles = resolved
 		}
 	}
-	s.sessions.SetProfileHomes(profiles)
+	return profiles
+}
+
+func (s *Server) addProfileHomes() sessions.HomeSet {
+	return s.sessions.SetProfileHomes(sessionHomeProfiles(), s.loginEnvSnapshot())
 }
 
 type sessionView struct {
@@ -462,7 +465,7 @@ func (s *Server) sessionViewRows(ctx context.Context, ws workspace.Workspace, sc
 		localNames[w.ID] = names
 		return names
 	}
-	s.addProfileHomes()
+	homeSet := s.addProfileHomes()
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -489,6 +492,9 @@ func (s *Server) sessionViewRows(ctx context.Context, ws workspace.Workspace, sc
 		list, err = s.sessions.List(ctx, "")
 	} else {
 		list, err = s.sessions.SnapshotAfterRefresh(ctx, s.ctx, firstLoadWait)
+		if homeSet.Changed {
+			list = homeSet.Filter(list)
+		}
 		list = slices.DeleteFunc(list, func(v sessions.Session) bool {
 			return v.Empty && v.NativeTitle == ""
 		})
@@ -1124,7 +1130,7 @@ func (s *Server) sessionLaunchInputs(ctx context.Context) (sessionPreparation, e
 			// An exact source can resume with its recorded command without
 			// waiting for shell discovery or parsing a new global profile.
 			if source != "" && profile == "" {
-				s.addProfileHomes()
+				s.sessions.SetProfileHomes(sessionHomeProfiles(), env)
 				sess, ok, err := s.lookupSessionWithEnv(ctx, engine, id, "", source, env, findSnapshotProfile)
 				if ok || err != nil && !errors.Is(err, sessions.ErrSourceChanged) {
 					return sess, ok, err
@@ -1136,7 +1142,7 @@ func (s *Server) sessionLaunchInputs(ctx context.Context) (sessionPreparation, e
 			if err != nil {
 				return sessions.Session{}, false, err
 			}
-			s.sessions.SetProfileHomes(list)
+			s.sessions.SetProfileHomes(list, env)
 			return s.lookupSessionWithEnv(ctx, engine, id, profile, source, env, func(name string) (model.Profile, error) {
 				return findProfileIn(list, name)
 			})

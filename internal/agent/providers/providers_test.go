@@ -1433,7 +1433,7 @@ func codexParseReference(c *codexCollector, path, id string) error {
 			return true
 		}
 		running := bytes.Contains(prefix[:min(len(prefix), 1024)], scriptRunning)
-		if len(c.launchCalls) == 0 && !running && !f.script.silent() {
+		if !running && !f.needsScriptOutput(c.agents[id]) {
 			return false
 		}
 		t := append(leadingTypes(prefix, codexDescend), "", "")

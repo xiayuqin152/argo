@@ -199,9 +199,10 @@ func TestDeleteRefsBatchedLooseAndPacked(t *testing.T) {
 		gitRun(t, repo, "update-ref", r, head)
 	}
 
-	// Pass duplicates as well: deleteRefs must deduplicate before update-ref --stdin -z.
-	withDups := []string{refs[0], refs[1], refs[0], refs[2], refs[3], refs[2]}
-	if errs := f.svc.deleteRefs(context.Background(), repo, withDups); len(errs) != 0 {
+	dir := filepath.Join(repo, ".git")
+	planned, err := f.svc.directRefs(context.Background(), dir, refPrefix(f.ws.ID))
+	f.requireOK(err)
+	if errs := f.svc.deleteRefs(context.Background(), dir, planned); len(errs) != 0 {
 		t.Fatalf("batched deleteRefs failed: %+v", errs)
 	}
 	left, err := f.svc.listRefs(context.Background(), repo, f.ws.ID)
@@ -230,7 +231,7 @@ func TestDeleteRefsPartialLockFallback(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Remove(lockPath) })
 
-	errs := f.svc.deleteRefs(context.Background(), repo, []string{r1, r2, r3})
+	errs := f.svc.deleteRefs(context.Background(), filepath.Join(repo, ".git"), map[string]string{r1: head, r2: head, r3: head})
 	if len(errs) != 1 || errs[0].ref != r2 {
 		t.Fatalf("expected only locked ref %s to fail, got: %+v", r2, errs)
 	}
@@ -314,5 +315,42 @@ func TestPruneAndCleanupCommonDirDedup(t *testing.T) {
 	err = f.svc.CleanupWorkspace(ws2)
 	if err == nil || !strings.Contains(err.Error(), "gone-a") || !strings.Contains(err.Error(), "gone-b") {
 		t.Fatalf("expected both unreachable repos in CleanupWorkspace error, got: %v", err)
+	}
+}
+
+func TestPruneKeepsChangedRefOnRetry(t *testing.T) {
+	f := newFixture(t, Options{})
+	cp := f.create(TriggerManual)
+	r := cp.Repos[0]
+	ref := repoRef(f.ws.ID, cp.ID, r)
+	gitRun(t, r.Path, "update-ref", ref, r.Head, r.Commit)
+	for range 2 {
+		left, err := f.svc.Prune(f.ws.ID, 0, []string{cp.ID}, true)
+		if !errors.Is(err, ErrUnsafe) || len(left) != 1 || gitRun(t, r.Path, "rev-parse", ref) != r.Head {
+			t.Fatalf("lost changed tip or its original record: %v %v", left, err)
+		}
+	}
+	gitRun(t, r.Path, "symbolic-ref", ref, "refs/heads/other")
+	gitRun(t, r.Path, "update-ref", "refs/heads/other", r.Commit)
+	f.requireOK(f.store.Delete(f.ws.ID))
+	if err := f.svc.CleanupWorkspace(f.ws.ID); err == nil || gitRun(t, r.Path, "symbolic-ref", ref) != "refs/heads/other" || gitRun(t, r.Path, "rev-parse", ref) != r.Commit {
+		t.Fatalf("followed a symbolic ref during cleanup: %v", err)
+	}
+}
+
+func TestSaveKeepsConcurrentIndex(t *testing.T) {
+	f := newFixture(t, Options{})
+	cp := f.create(TriggerManual)
+	index, err := f.svc.statePath(f.ws.ID)
+	f.requireOK(err)
+	t.Setenv("INDEX", index)
+	f.afterRefCommit(cp.Repos[0], `echo concurrent > "$INDEX"`)
+	if _, err := f.svc.Create(f.ws.ID, TriggerManual, "second", ""); !errors.Is(err, ErrUnsafe) || readFile(t, index) != "concurrent\n" {
+		t.Fatalf("overwrote checkpoint index changed by git hook: %v", err)
+	}
+	for _, r := range cp.Repos {
+		if refs := checkpointRefs(t, r.Path); refs != repoRef(f.ws.ID, cp.ID, r) {
+			t.Fatalf("unexpected refs after rollback: %q", refs)
+		}
 	}
 }

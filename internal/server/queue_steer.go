@@ -42,13 +42,15 @@ const (
 var steerDraftWait = 500 * time.Millisecond
 
 type steerMark struct {
-	ID     string    `json:"id"`
-	Text   string    `json:"text"`
-	At     time.Time `json:"at"`
-	Engine string    `json:"engine,omitempty"` // whose record Path is ("" = claude)
-	Path   string    `json:"path"`             // the transcript when it was written
-	Offset int64     `json:"offset"`           // where to read on
-	Seen   bool      `json:"seen,omitempty"`
+	ID     string       `json:"id"`
+	Text   string       `json:"text"`
+	At     time.Time    `json:"at"`
+	Engine string       `json:"engine,omitempty"` // whose record Path is ("" = claude)
+	Path   string       `json:"path"`             // the transcript when it was written
+	File   transcriptID `json:"file,omitzero"`
+	Anchor queueAnchor  `json:"anchor,omitzero"`
+	Offset int64        `json:"offset"` // where to read on
+	Seen   bool         `json:"seen,omitempty"`
 
 	ItemKey string `json:"item_key,omitempty"` // native record already claimed, including after reload
 }
@@ -155,7 +157,15 @@ func steerTranscript(m model.Manifest, clear *codexClear) string {
 
 // Record the transcript boundary only after the complete steer was written.
 func (q *runQueue) recordSteer(it queueItem, engine, path string, offset int64) {
-	q.doc.Steers = append(q.doc.Steers, steerMark{ID: it.ID, Text: it.Text, At: time.Now().UTC(), Engine: engine, Path: path, Offset: offset})
+	m := steerMark{ID: it.ID, Text: it.Text, At: time.Now().UTC(), Engine: engine, Path: path, Offset: offset}
+	// Reuse the boundary from the actual submit. The response (or a
+	// replacement file) can already be present when the write returns.
+	if in := q.doc.SubmittedInput; it.Submit && in != nil {
+		m.Path, m.File, m.Offset, m.Anchor = in.Path, in.File, in.Offset, in.Anchor
+	} else {
+		m.File, m.Anchor = statStamp(path).transcriptID(), queueAnchorAt(path, offset)
+	}
+	q.doc.Steers = append(q.doc.Steers, m)
 	if n := len(q.doc.Steers); n > steerKeep {
 		q.doc.Steers = q.doc.Steers[n-steerKeep:]
 	}
@@ -182,19 +192,26 @@ func scanSteers(engine, path string, marks []steerMark, pending []int) error {
 	if err != nil {
 		return err
 	}
+	stamp := stampFromInfo(st)
 	start := st.Size()
+	var checked queueAnchor // consecutive steers often share one boundary
+	var eligible []int
 	for _, i := range pending {
-		if marks[i].Offset > st.Size() {
-			marks[i].Offset = 0
+		m := &marks[i]
+		if !m.Anchor.hasDelta(&m.File, m.Offset, stamp) || m.Anchor != checked && !m.Anchor.matches(path) {
+			continue
 		}
-		start = min(start, marks[i].Offset)
+		checked = m.Anchor
+		eligible = append(eligible, i)
+		start = min(start, m.Offset)
 	}
-	if start == st.Size() {
+	if len(eligible) == 0 {
 		return nil
 	}
+	pending = eligible
 	items := providers.CodexQueueItems{}
 	for _, m := range marks {
-		if m.Path == path && m.ItemKey != "" {
+		if m.Path == path && m.ItemKey != "" && (m.File == (transcriptID{}) || m.File == stamp.transcriptID()) {
 			items[m.ItemKey] = true
 		}
 	}
@@ -231,8 +248,19 @@ func scanSteers(engine, path string, marks []steerMark, pending []int) error {
 	if err != nil {
 		return err
 	}
+	var nextAnchor queueAnchor
+	var haveNextAnchor bool
 	for _, i := range pending {
-		marks[i].Offset = max(marks[i].Offset, next)
+		if next > marks[i].Offset {
+			marks[i].Offset = next
+			if !marks[i].Seen {
+				if !haveNextAnchor {
+					nextAnchor = queueAnchorAt(path, next)
+					haveNextAnchor = true
+				}
+				marks[i].Anchor = nextAnchor
+			}
+		}
 	}
 	return nil
 }
@@ -275,9 +303,9 @@ func (h *queueHub) seeSteers(run string, terms map[string]ptyd.Info) {
 		if engine == "" {
 			engine = "claude"
 		}
-		// A Codex rollout belongs to one thread. Resolve a missing path
-		// lazily, but never claim a response from a replacement thread.
-		if resolvedPath != "" && m.Path != resolvedPath && (m.Path == "" || engine != "codex") {
+		// A steer can precede the first record. Once bound, keep watching
+		// its own transcript even if the CLI switches sessions.
+		if resolvedPath != "" && m.Path != resolvedPath && (m.Path == "" || engine != "codex" && m.File == (transcriptID{})) {
 			m.Path, m.Offset = resolvedPath, 0
 		}
 		if m.Path == "" {

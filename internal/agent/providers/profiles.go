@@ -35,19 +35,12 @@ type ProfileInfo struct {
 // first, in their order, then the remaining detected ones. Source says how
 // it was found: path, wrapper, alias, usage or config.
 func Catalog() ([]ProfileInfo, error) {
-	list, _, err := catalogWithCLIs()
-	return list, err
-}
-
-// Command edits need the same file and alias identities that produced the list.
-func catalogWithCLIs() ([]ProfileInfo, []CLI, error) {
 	configured, err := configuredProfiles()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	snap := detectCLIs(false, configured)
-	list, err := mergeCatalog(configured, snap.clis, snap.cold)
-	return list, snap.clis, err
+	return mergeCatalog(configured, snap.clis, snap.cold)
 }
 
 // CachedCatalog reads configured profiles and the existing detector result.
@@ -85,8 +78,24 @@ func (d CLI) profile(p model.Profile, configured []model.Profile) ProfileInfo {
 	}
 	p.Name = firstNonEmpty(p.Name, d.Name)
 	p.Engine = firstNonEmpty(p.Engine, d.Engine)
-	p.Command, p.Path, p.Alias = d.Command, d.Path, d.Alias
 	p.Links = slices.Clone(d.Links)
+	// Detection groups symlinks under one command, but a wrapper may use
+	// its invocation path to select an account.
+	if !d.Alias && filepath.IsAbs(p.Command) {
+		d.Path = p.Command
+		// Only an explicitly configured path identifies this account. A
+		// bare command may resolve to that same path with a different home.
+		p.Links = append(p.Links, p.Command)
+	} else if link := d.linkPaths[p.Command]; link != "" {
+		d.Path = link
+	} else if p.Command != "" && p.Command != d.Command {
+		// matchCLI also recognizes links without a wrapper signature.
+		if path, err := resolveCommand(p.Command); err == nil {
+			d.Path = path
+			p.Links = append(p.Links, p.Command)
+		}
+	}
+	p.Command, p.Path, p.Alias = d.Command, d.Path, d.Alias
 	return ProfileInfo{Profile: p, Version: d.Version, Available: d.Available, Source: firstNonEmpty(d.Source, "path")}
 }
 
@@ -320,16 +329,20 @@ func fallbackArgs(p model.Profile) []string {
 // command (FT150-01); an empty list removes them. Like EditProfile it keeps
 // every other key and profile and creates the entry for a detected CLI.
 func SetFallbackModels(command string, models []string) error {
+	return SetFallbackModelsContext(context.Background(), command, models)
+}
+
+func SetFallbackModelsContext(ctx context.Context, command string, models []string) error {
 	command = strings.TrimSpace(command)
 	models, err := cleanFallbackModels(models)
 	if err != nil {
 		return err
 	}
-	catalog, detected, err := catalogWithCLIs()
+	profiles, detected, err := modelEditProfiles(ctx, command)
 	if err != nil {
 		return err
 	}
-	target, ok := CommandProfile(ProfilesFromCatalog(catalog), command)
+	target, ok := CommandProfile(profiles, command)
 	if !ok {
 		return fmt.Errorf("%w：没有命令为 %q 的 Agent CLI", ErrInvalidFallback, command)
 	}
@@ -363,6 +376,10 @@ var ErrModelConflict = errors.New("模型归属冲突")
 // shared prefix such as ark/ does not identify one wrapper. Patterns already
 // declared by hand stay valid and are checked when an exact name is added.
 func SetModels(command string, models []string) error {
+	return SetModelsContext(context.Background(), command, models)
+}
+
+func SetModelsContext(ctx context.Context, command string, models []string) error {
 	command = strings.TrimSpace(command)
 	var cleaned []string
 	for _, name := range models {
@@ -378,11 +395,10 @@ func SetModels(command string, models []string) error {
 		}
 	}
 	models = cleaned
-	catalog, detected, err := catalogWithCLIs()
+	profiles, detected, err := modelEditProfiles(ctx, command)
 	if err != nil {
 		return err
 	}
-	profiles := ProfilesFromCatalog(catalog)
 	target, ok := CommandProfile(profiles, command)
 	if !ok || target.Engine != "claude" && target.Engine != "codex" {
 		return fmt.Errorf("%w：没有命令为 %q 的 Claude/Codex CLI", ErrInvalidModels, command)
@@ -487,6 +503,31 @@ func EditProfile(action, command string, patch ProfileEdit) error {
 	return EditProfileContext(context.Background(), action, command, patch)
 }
 
+// An incomplete catalog can assign a file's edit to a same-name alias.
+func editCLIs(ctx context.Context, command string, configured []model.Profile) ([]CLI, error) {
+	snap := detectCLIs(false, configured)
+	if snap.pending != nil && (snap.cold || matchCLI(snap.clis, nil, command) < 0) {
+		if err := waitCLIPass(ctx, snap.pending); err != nil {
+			return nil, err
+		}
+		return cachedDetectedCLIs(configured), nil
+	}
+	return snap.clis, ctx.Err()
+}
+
+func modelEditProfiles(ctx context.Context, command string) ([]model.Profile, []CLI, error) {
+	configured, err := configuredProfiles()
+	if err != nil {
+		return nil, nil, err
+	}
+	detected, err := editCLIs(ctx, command, configured)
+	if err != nil {
+		return nil, nil, err
+	}
+	list, err := catalog(configured, detected)
+	return ProfilesFromCatalog(list), detected, err
+}
+
 // EditProfileContext lets the caller leave discovery before taking the config lock.
 func EditProfileContext(ctx context.Context, action, command string, patch ProfileEdit) error {
 	command = strings.TrimSpace(command)
@@ -497,13 +538,10 @@ func EditProfileContext(ctx context.Context, action, command string, patch Profi
 	// order before editing either one. A manual addition needs no discovery.
 	var detected []CLI
 	if action == "hide" || action == "show" || action == "set" {
-		snap := detectCLIs(false, aliasHints())
-		detected = snap.clis
-		if snap.pending != nil && (snap.cold || matchCLI(detected, nil, command) < 0) {
-			if err := waitCLIPass(ctx, snap.pending); err != nil {
-				return err
-			}
-			detected = cachedDetectedCLIs(aliasHints())
+		var err error
+		detected, err = editCLIs(ctx, command, aliasHints())
+		if err != nil {
+			return err
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -654,7 +692,7 @@ func CommandProfile(list []model.Profile, command string) (model.Profile, bool) 
 func commandProfileIndex(list []model.Profile, command string, preferAlias bool) int {
 	fallback := -1
 	for i, p := range list {
-		if p.Command != command {
+		if p.Command != command && !slices.Contains(p.Links, command) {
 			continue
 		}
 		if p.Alias == preferAlias {
@@ -670,6 +708,11 @@ func commandProfileIndex(list []model.Profile, command string, preferAlias bool)
 // Catalog lists the detected command even if the first matching profile
 // names an absolute path or another symlink to the same executable.
 func profileEditIndex(list []model.Profile, command string, detected []CLI, target int, hasFile bool) int {
+	if filepath.IsAbs(command) {
+		if i := slices.IndexFunc(list, func(p model.Profile) bool { return !p.Alias && p.Command == command }); i >= 0 {
+			return i
+		}
+	}
 	if target >= 0 && !detected[target].Alias {
 		return slices.IndexFunc(list, func(p model.Profile) bool {
 			return matchConfiguredCLI(detected, nil, list, p) == target

@@ -124,7 +124,8 @@ type pastedMark struct {
 	Launch  string    `json:"launch,omitempty"`
 	Session string    `json:"session,omitempty"`
 	// The transcript can be created after the first paste.
-	File transcriptID `json:"file,omitzero"`
+	File   transcriptID `json:"file,omitzero"`
+	Anchor queueAnchor  `json:"anchor,omitzero"`
 	// Placeholder is the "[Pasted text #N +M lines]" Claude Code folded this
 	// paste into, read the first time the box showed it (the dialog that held
 	// the Enter covers it at paste time): another paste of as many lines gets
@@ -827,6 +828,10 @@ func (q *runQueue) writeOrdinaryDoc(run string) error {
 
 // save persists q; q is locked.
 func (q *runQueue) save(run string) error {
+	// Only an outstanding draft needs a durable transcript boundary.
+	if it := q.pastedHead(); it != nil && it.Pasted.Path != "" && it.Pasted.Anchor.At == 0 && it.Pasted.Offset > 0 {
+		it.Pasted.Anchor = queueAnchorAt(it.Pasted.Path, it.Pasted.Offset)
+	}
 	err := q.saveSession(run, func() error { return q.writeOrdinaryDoc(run) })
 	q.invalidateSummary(run)
 	return err

@@ -49,7 +49,7 @@ func AgentHomeEnvironment(env []string, m model.Manifest) []string {
 		return env
 	}
 	home := firstNonEmpty(m.NativeHome, p.NativeHome)
-	if p.NativeHome != "" || p.Engine == "codex" && m.ForkSourceID != "" {
+	if p.NativeHome != "" || m.ForkSourceID != "" {
 		return nativeHomeEnvironment(env, p.Engine, home)
 	}
 	if IsNativeCommand(p) {

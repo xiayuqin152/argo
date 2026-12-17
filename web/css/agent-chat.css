@@ -242,7 +242,7 @@
 .chat-page[aria-busy="true"] { cursor: progress; color: var(--foreground); }
 .chat-page[aria-busy="true"]::before, .chat-page[aria-busy="true"]::after { background: currentColor; }
 .chat-next { margin-block: 14px 0; }
-.chat-jump { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 8; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 13px; border-radius: 9999px; background: color-mix(in srgb, var(--popover) 88%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); box-shadow: var(--shadow-floating); transition: transform .14s ease, background-color .14s, border-color .14s; }
+.chat-jump { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 8; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 13px; border-radius: 9999px; background: var(--popover); box-shadow: var(--shadow-floating); transition: transform .14s ease, background-color .14s, border-color .14s; }
 .chat-jump:hover { transform: translateX(-50%) translateY(-1px); background: var(--popover); }
 .chat-jump .i { width: 13px; height: 13px; }
 .chat-dock { flex: 0 0 auto; min-height: 0; min-width: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 0 max(var(--chat-gutter), calc((100% - var(--chat-width)) / 2)) 12px max(var(--chat-rail-gutter), calc((100% - var(--chat-width)) / 2)); background: var(--chat-surface); }
@@ -1003,13 +1003,8 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 }
 @container pane (max-width: 640px) {
   [data-workspace-mode="session"] .agent-chat .chat-jump {
-    position: static;
-    transform: none;
-    flex: none;
-    align-self: center;
-    margin-block: 3px 7px;
+    bottom: 8px;
     height: 28px;
-    box-shadow: none;
     &:not([data-unseen]) { width: 28px; }
   }
 }
@@ -1245,8 +1240,22 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 }
 .agent-chat .delegate-group[data-tone="error"] .delegate-light { background: var(--status-bad); }
 .agent-chat .delegate-jump {
-  border: 1px solid color-mix(in srgb, var(--agent-working) 28%, var(--border));
-  background: color-mix(in srgb, var(--agent-working) 4%, var(--card));
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  z-index: 8;
+  width: auto;
+  max-width: min(560px, calc(100% - 32px));
+  padding: 6px 13px;
+  margin: 0;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--agent-working) 32%, var(--border));
+  background: var(--popover);
+  box-shadow: var(--shadow-floating);
+}
+.agent-chat .chat-stage:has(> .chat-jump:not([hidden])) > .delegate-jump {
+  bottom: 50px;
 }
 .agent-chat .delegate-jump::before {
   content: ''; flex: none; width: 7px; height: 7px; border-radius: 50%;
@@ -1330,7 +1339,6 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 }
 @media (pointer: coarse) { .delegate-group > summary, .delegate-row > .delegate-row-head { min-height: 44px; } }
 .delegate-group[open] > summary .i { transform: rotate(90deg); }
-.delegate-jump { width: 100%; padding: 6px 9px; margin-block-end: 4px; }
 .delegate-jump > span:last-child { white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }
 #main[data-right-panel="delegates"] .pane-members { display: none; }
 .delegate-row {

@@ -96,6 +96,54 @@ func TestChatNavigationScansEmptyPagesToFirstMatch(t *testing.T) {
 	}
 }
 
+func TestChatNavigationAcrossReplays(t *testing.T) {
+	const prompt = `{"type":"user","uuid":"q:1","message":{"content":"needle"}}` + "\n"
+	const answer = `{"type":"assistant","uuid":"a","message":{"content":[{"type":"text","text":"needle"},{"type":"text","text":"needle"}]}}` + "\n"
+	const message = `{"type":"response_item","payload":{"type":"message","role":"assistant","content":"needle"}}` + "\n"
+	const event = `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a","content":"needle"}}}` + "\n"
+	const progress = `{"type":"response_item","payload":{"type":"message","role":"assistant","id":"a","phase":"commentary","content":"needle"}}` + "\n"
+	const notice = `{"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"send_message_to_user_async","arguments":"{\"message\":\"needle\"}"}}` + "\n"
+	for _, tc := range []struct {
+		engine, group string
+		hits, first   int
+	}{
+		{"claude", prompt + strings.Replace(prompt, "q:1", "q:2", 1) + answer, 4, 0},
+		{"codex", message + event + progress + notice, 3, 0},
+		{"codex", event + message, 1, len(event)}, // The event identifies the visible message.
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "chat.jsonl")
+			// Reuse the IDs in a nonmatching version, then separate the
+			// two matching copies by at least one full page.
+			earlier := strings.ReplaceAll(tc.group, "needle", "other")
+			prefix := earlier + tc.group + strings.Repeat(earlier, PageMessages)
+			at := int64(len(prefix))
+			// Replay-only pages must keep advancing the physical cursor.
+			writeFile(t, path, prefix+strings.Repeat(tc.group, PageMessages+1))
+			if tc.engine == "claude" {
+				turns, _, err := ReadChatUserTurns(t.Context(), tc.engine, path)
+				if err != nil || len(turns) != 2 || turns[0].NativeID != "q:1" || turns[1].NativeID != "q:2" {
+					t.Errorf("merged distinct prompts: %+v err=%v", turns, err)
+				}
+			}
+			span, hits, err := ReadChatNavigation(t.Context(), tc.engine, path, at, true, "needle", "")
+			if err != nil || len(hits) != 0 || span.End != span.Size {
+				t.Fatalf("forward replay: hits=%d end=%d size=%d err=%v", len(hits), span.End, span.Size, err)
+			}
+			for _, forward := range []bool{true, false} {
+				var start int64
+				if forward {
+					start = int64(len(earlier))
+				}
+				_, hits, err = ReadChatNavigation(t.Context(), tc.engine, path, start, forward, "needle", "")
+				if err != nil || len(hits) != tc.hits || hits[0].Offset != int64(len(earlier)+tc.first) || hits[len(hits)-1].Offset >= at {
+					t.Fatalf("first matches forward=%v: hits=%+v err=%v", forward, hits, err)
+				}
+			}
+		})
+	}
+}
+
 func TestChatNavigationSmallBudgetProgressAndContinuation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.jsonl")
 	first := claudeJSONL(t, claudeRecord("user", "needle", ""))

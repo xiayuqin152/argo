@@ -10,10 +10,111 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
+	"loom/internal/notify"
 	"loom/internal/sessions"
 )
+
+func TestPersonaStopReceiptNotifications(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentDone)
+	ms := providers.ManualSession{Engine: "claude", ID: "s", Transcript: filepath.Join(t.TempDir(), "record.jsonl")}
+	var watch externalWatch
+	stop := strings.Replace(personaStopRecord, "2026-11-01T10:00:01Z", f.at.Format(time.RFC3339Nano), 1)
+	writeNativeTranscript(t, ms.Transcript,
+		`{"type":"user",`+queueTimestamp(f.at.Add(-2*time.Second))+`"uuid":"u","message":{"content":"start"}}`,
+		`{"type":"assistant",`+queueTimestamp(f.at.Add(-time.Second))+`"parentUuid":"u","message":{"stop_reason":"end_turn","content":"Continue?"}}`,
+		stop)
+	// Keep the acknowledgements beyond the notifier's time-based dedup window.
+	observe := func(minute int, parent, text string, stopped bool) {
+		t.Helper()
+		now := f.at.Add(time.Duration(minute) * time.Minute)
+		appendQueueTranscript(t, ms.Transcript, `{"type":"assistant",`+queueTimestamp(now)+`"parentUuid":"`+parent+`","message":{"stop_reason":"end_turn","content":"`+text+`"}}`+"\n")
+		lead, err := watch.turns.Snapshot(t.Context(), ms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := sessions.External{Engine: ms.Engine, ID: ms.ID, Live: true}
+		watch.projectReply(&row, lead)
+		snap := model.Snapshot{Agents: []model.Agent{lead}}
+		v := buildTeam(model.Manifest{Profile: model.Profile{Engine: "claude"}}, "", snap, now, "")
+		v.observed = state.Of(snap, time.Time{}, now)
+		v.View = (&state.Tracker{}).Update(v.observed, now)
+		f.elapsed.Store(int64(now.Sub(f.at)))
+		f.publish(v)
+		if lead.AutoContinueHeld != stopped || lead.Interrupted {
+			t.Errorf("held=%v interrupted=%v, want held=%v only", lead.AutoContinueHeld, lead.Interrupted, stopped)
+		}
+		if !stopped {
+			return
+		}
+		if row.TurnState != "done" || row.WaitingFor != "" || row.Reply != "" || !row.ReplyAt.IsZero() || v.lastAsk != "" || v.lastDone != "" || v.Reply != "" {
+			t.Errorf("Stop repeated the previous reply: state=%s waiting=%q reply=%q at=%v managed=%q", row.TurnState, row.WaitingFor, row.Reply, row.ReplyAt, v.Reply)
+		}
+		if got := f.records(t); len(got) != 0 {
+			t.Errorf("Stop generated %d done notifications", len(got))
+		}
+	}
+	observe(1, "s", "Stopped.", true)
+	appendQueueTranscript(t, ms.Transcript, stop+"\n")
+	observe(2, "s", "Stopped.", true)
+	observe(3, "u", "Late answer.", true)
+	appendQueueTranscript(t, ms.Transcript, `{"type":"user",`+queueTimestamp(f.at.Add(4*time.Minute))+`"uuid":"next","message":{"content":"resume"}}`+"\n")
+	observe(5, "next", "Ready.", false)
+	if got := f.records(t); len(got) != 1 || got[0].Payload.Body != "Ready." {
+		t.Errorf("expected one notification for the new prompt, got %d", len(got))
+	}
+}
+
+func TestExternalWaitingPerRecord(t *testing.T) {
+	s, _, home, root := completionScanFixture(t)
+	now := time.Now()
+	a := sessions.External{Engine: "claude", ID: "same", Live: true, CWD: root, Status: "waiting",
+		StatusAt: now.Add(time.Second), Transcript: filepath.Join(home, "a.jsonl")}
+	b := a
+	b.StatusAt, b.Transcript = now.Add(2*time.Second), filepath.Join(home, "b.jsonl")
+	s.external = &externalWatch{observe: func(context.Context) (sessions.ExternalReport, error) {
+		return sessions.ExternalReport{Sessions: []sessions.External{a, b}}, nil
+	}}
+	// Configure the target first so only explicit polls observe the records.
+	opts := notify.Options{ConfigFile: filepath.Join(home, "notify.json"), Now: func() time.Time { return now },
+		Client: &http.Client{Transport: agentNotificationTransport{}}}
+	config, err := notify.New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = config.SetTargets(nil, []notify.TargetRequest{{
+		Name: "test", Kind: notify.KindJSON, URL: "https://notify.invalid/", Events: []string{notify.EventAgentQuestion},
+	}})
+	config.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.External = s.ObserveExternalSessions
+	n, err := notify.New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	for range 3 {
+		n.PollExternalOnce()
+	}
+	history := n.History("", "", 0, time.Time{})
+	if got := history.Total; got != 2 {
+		t.Errorf("two waits after three polls: got %d notifications, want 2", got)
+	}
+	for _, r := range history.Records {
+		if r.Payload.Run != externalRun(a.Engine, a.ID) {
+			t.Errorf("record identity changed the public run: %q", r.Payload.Run)
+		}
+	}
+	a.StatusAt = b.StatusAt
+	n.PollExternalOnce()
+	if got := n.History("", "", 0, time.Time{}).Total; got != 3 {
+		t.Errorf("new wait sharing a timestamp: got %d notifications, want 3", got)
+	}
+}
 
 func TestCodexMixedUserBlocksDeliveryAndNativeAnswer(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
@@ -334,6 +435,53 @@ func TestExternalReplyCompletionAndNativeAnswer(t *testing.T) {
 			e.s.external.observeReply(context.Background(), &row)
 			if row.ReadError == "" || strings.Contains(row.ReadError, e.home) {
 				t.Fatal("missing transcript hidden or path leaked")
+			}
+		})
+	}
+}
+
+func (b *externalWatch) observeReply(ctx context.Context, row *sessions.External) {
+	prior, _, _ := b.snapshot()
+	b.readReply(ctx, row, prior)
+}
+
+func TestExternalReadErrorAfterReconnect(t *testing.T) {
+	prev := sessions.External{Engine: "claude", ID: "s", PID: 42, ProcessStart: "first", Live: true,
+		Transcript: filepath.Join(t.TempDir(), "missing.jsonl"), TurnState: "waiting", TurnAt: time.Unix(1, 0), WaitingFor: "Continue?", CacheTokens: 17}
+	for _, change := range []string{"unchanged", "subscriber", "restart", "ended", "resume", "other record", "busy", "shell", "waiting"} {
+		t.Run(change, func(t *testing.T) {
+			known := prev
+			row := sessions.External{Engine: prev.Engine, ID: prev.ID, PID: prev.PID, ProcessStart: prev.ProcessStart, Live: true, Transcript: prev.Transcript}
+			switch change {
+			case "restart":
+				row.ProcessStart = "second"
+			case "ended":
+				row.Live = false
+			case "resume":
+				known.Live, known.TurnState, known.WaitingFor, known.EndedError = false, "error", "", "previous exit"
+			case "other record":
+				row.Transcript = filepath.Join(t.TempDir(), "missing.jsonl")
+			case "busy", "shell", "waiting":
+				row.Status = change
+			}
+			b := &externalWatch{s: &Server{agents: &agentHub{}}, report: sessions.ExternalReport{Observation: 1, Sessions: []sessions.External{known}}}
+			if change == "subscriber" {
+				b.subs = map[chan struct{}]string{make(chan struct{}, 1): "w"}
+			}
+			prior := b.publishLive(sessions.ExternalReport{Observation: 2, Sessions: []sessions.External{row}})
+			if fast, _, _ := b.snapshot(); change == "subscriber" && fast.Sessions[0].TurnState != "" {
+				t.Fatal("fast publication used an unverified answer")
+			}
+			b.readReply(t.Context(), &row, prior)
+			if row.ReadError == "" {
+				t.Fatal("missing read error")
+			}
+			if change == "unchanged" || change == "subscriber" {
+				if row.TurnState != prev.TurnState || row.TurnAt != prev.TurnAt || row.WaitingFor != prev.WaitingFor {
+					t.Error("lost the same source's waiting question")
+				}
+			} else if row.TurnState != "" || row.WaitingFor != "" || row.EndedError != "" || row.Status == "" && row.CacheTokens != 0 {
+				t.Errorf("stale turn after %s: %+v", change, row)
 			}
 		})
 	}

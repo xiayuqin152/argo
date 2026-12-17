@@ -898,6 +898,23 @@ func TestManualClaudeArgvIdMustMatchTheTranscript(t *testing.T) {
 	}
 }
 
+func TestManualClaudeClearRequiresLaunch(t *testing.T) {
+	config, cwd := t.TempDir(), t.TempDir()
+	pid := manualConfigProcess(t, cwd, config, "")
+	const launch = "11111111-aaaa-4aaa-8aaa-111111111111"
+	procs := []ForegroundProcess{{PID: pid, Name: "claude", CWD: cwd, Argv: []string{"claude", "--session-id", launch}}}
+	time.Sleep(50 * time.Millisecond) // separate the process start tick from file birth
+	manualTranscript(t, config, cwd, "22222222-bbbb-4bbb-8bbb-222222222222")
+	if m, ok := BindManualSession("claude", procs); ok {
+		t.Errorf("bound %s before the launch transcript existed", m.ID)
+	}
+	time.Sleep(50 * time.Millisecond)
+	manualTranscript(t, config, cwd, launch)
+	if m, ok := BindManualSession("claude", procs); !ok || m.ID != launch || m.Binding != "argv-session" {
+		t.Errorf("an older transcript displaced the launch, got %s via %s", m.ID, m.Binding)
+	}
+}
+
 // A /clear in a manual Claude moves it to a new session.
 func TestManualClaudeFollowsClearToTheNewSession(t *testing.T) {
 	if isolate(t) {

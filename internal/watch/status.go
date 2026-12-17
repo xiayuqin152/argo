@@ -48,7 +48,7 @@ func (h *Hub) Status(path string) Status {
 
 // Ownership maps can overlap. Only count shared paths near the limit.
 func (h *Hub) atLimitLocked() bool {
-	return len(h.dirs)+len(h.gitDirs)+len(h.wtDirs)+len(h.fileDirs) >= MaxWatches && h.watchedLocked() >= MaxWatches
+	return len(h.dirs)+len(h.gitDirs)+len(h.wtDirs)+len(h.fileWatched) >= MaxWatches && h.watchedLocked() >= MaxWatches
 }
 
 func (h *Hub) watchedLocked() int {
@@ -58,8 +58,8 @@ func (h *Hub) watchedLocked() int {
 			n++
 		}
 	}
-	for dir, d := range h.fileDirs {
-		if d.info != nil && h.dirs[dir] == nil && h.gitDirs[dir] == nil {
+	for dir := range h.fileWatched {
+		if h.fileWatchLiveLocked(dir) && h.dirs[dir] == nil && h.gitDirs[dir] == nil {
 			n++
 		}
 	}

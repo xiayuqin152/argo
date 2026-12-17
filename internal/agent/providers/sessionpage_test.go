@@ -106,12 +106,12 @@ func TestSessionReaderEndsCallsAcrossRecords(t *testing.T) {
 	r := NewSessionReader("claude")
 	_, steps, _, cmds := r.Record(decode(call))
 	_, _, results, _ := r.Record(decode(result))
-	if len(steps) != 1 || len(results) != 1 || results[0].Text != steps[0].Text || !results[0].Failed || cmds[steps[0].Text] != "go test ./..." {
+	if len(steps) != 1 || len(results) != 1 || results[0].Text != steps[0].Text || !results[0].Failed || cmds[0] != "go test ./..." {
 		t.Fatalf("claude: steps %+v results %+v commands %v", steps, results, cmds)
 	}
 	long := "./deploy.sh " + strings.Repeat("x ", 70) + "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	_, steps, _, cmds = NewSessionReader("claude").Record(decode(strings.Replace(call, "go test ./...", long, 1)))
-	if len(steps) != 1 || strings.Contains(steps[0].Text, "ghp_") || cmds[steps[0].Text] != long { // BG450-01: one key for the masked step
+	if len(steps) != 1 || strings.Contains(steps[0].Text, "ghp_") || cmds[0] != long { // BG450-01: one key for the masked step
 		t.Fatalf("claude long: steps %+v commands %v", steps, cmds)
 	}
 	if _, _, again, _ := NewSessionReader("claude").Record(decode(result)); len(again) != 0 {
@@ -120,7 +120,7 @@ func TestSessionReaderEndsCallsAcrossRecords(t *testing.T) {
 	c := NewSessionReader("codex")
 	_, steps, _, cmds = c.Record(decode(`{"type":"response_item","timestamp":"2026-11-06T10:00:00Z","payload":{"type":"function_call","name":"exec_command","call_id":"k","arguments":"{\"cmd\":\"rg 429 logs\"}"}}`))
 	_, _, results, _ = c.Record(decode(`{"type":"response_item","timestamp":"2026-11-06T10:00:01Z","payload":{"type":"function_call_output","call_id":"k","output":"x"}}`))
-	if len(steps) != 1 || len(results) != 0 || cmds[steps[0].Text] != "rg 429 logs" {
+	if len(steps) != 1 || len(results) != 0 || cmds[0] != "rg 429 logs" {
 		t.Fatalf("codex: steps %+v results %+v commands %v", steps, results, cmds)
 	}
 }
@@ -295,31 +295,24 @@ func TestSessionRecordPoolIsolation(t *testing.T) {
 	// Explicit reset() audit: populate every map, slice, and scalar on both engines and assert clean reset.
 	cr := NewSessionReader("claude")
 	cf := cr.claude
-	cf.toolTitles["k"] = "v"
-	cf.taskUpdates["k"] = object{"a": 1}
-	cf.edits["k"] = []model.Change{{Path: "x.go"}}
-	cf.asks["k"] = true
-	cf.launchCalls["k"] = "codex"
-	cf.ephemeralCalls["k"] = ephemeralCall{}
+	cf.inRelay = true
+	cf.owners.current = relayBranch
+	cf.queuedAliases.put("delivery", relayBranch)
+	cf.calls = append(cf.calls, &claudeInvocation{})
+	cf.returned.put("k", claudeCallRef{})
+	cf.parents.put("k", claudeRecordRef{})
+	cf.resultOwner = detached
+	cf.delegations = 1
 	cf.launches = append(cf.launches, externalLaunch{})
-	cf.dispatchCalls["k"] = true
-	cf.backgroundCalls["k"] = model.BackgroundTask{Description: "d"}
-	cf.calls["k"] = "act"
-	cf.shellCalls["k"] = shellCall{command: "ls"}
-	cf.stopCalls["k"] = "id"
 	cf.backgroundChanges["k"] = time.Now()
-	cf.searches["k"] = model.Entry{Text: "q"}
 	cf.claudeTitles = claudeTitles{customTitle: "c", aiTitle: "a", summaryTitle: "s"}
 	cf.created = time.Now()
 	cf.plan.steps = append(cf.plan.steps, planStep{})
-	cf.plan.creates = map[string]object{"k": {"a": 1}}
-	cf.plan.updates = map[string]object{"k": {"a": 2}}
 	cf.replied = true
 	cf.rules = append(cf.rules, model.RuleFile{Path: "CLAUDE.md"})
 	cf.hookSince = time.Now()
 	cf.hookFailures = map[string]*claudeHookFailures{"k": {count: 1}}
 	cf.replyID = "rep"
-	cf.workflowCalls = map[string]claudeWorkflowCall{"k": {}}
 	cf.workflowRuns = map[string]claudeWorkflowCall{"k": {}}
 	cf.workflowTasks["k"] = "r"
 	cf.workflowStates["k"] = claudeWorkflowState{}
@@ -329,14 +322,16 @@ func TestSessionRecordPoolIsolation(t *testing.T) {
 	cr.links["child"] = "title"
 
 	cr.reset()
-	if len(cf.toolTitles)+len(cf.taskUpdates)+len(cf.edits)+len(cf.asks)+len(cf.launchCalls)+len(cf.ephemeralCalls)+
-		len(cf.launches)+len(cf.dispatchCalls)+len(cf.backgroundCalls)+len(cf.calls)+len(cf.shellCalls)+len(cf.stopCalls)+
-		len(cf.backgroundChanges)+len(cf.searches)+len(cf.plan.steps)+len(cf.plan.creates)+len(cf.plan.updates)+len(cf.rules)+
-		len(cf.hookFailures)+len(cf.workflowCalls)+len(cf.workflowRuns)+len(cf.workflowTasks)+len(cf.workflowStates)+
+	if cf.inRelay || cf.owners.current != nil || len(cf.queuedAliases.m) != 0 {
+		t.Fatal("claude reset retained a prompt owner")
+	}
+	if len(cf.launches)+len(cf.calls)+len(cf.returned.m)+len(cf.returned.order)+len(cf.parents.m)+len(cf.parents.order)+
+		len(cf.backgroundChanges)+len(cf.plan.steps)+len(cf.rules)+
+		len(cf.hookFailures)+len(cf.workflowRuns)+len(cf.workflowTasks)+len(cf.workflowStates)+
 		len(cf.asyncAgents)+len(cf.launchedBackground)+len(cf.seenCommands)+len(cr.links) != 0 {
 		t.Fatal("claude reset left non-empty map or slice")
 	}
-	if cf.claudeTitles != (claudeTitles{}) || !cf.created.IsZero() || cf.replied || !cf.hookSince.IsZero() || cf.replyID != "" {
+	if cf.delegations != 0 || cf.resultOwner != nil || cf.claudeTitles != (claudeTitles{}) || !cf.created.IsZero() || cf.replied || !cf.hookSince.IsZero() || cf.replyID != "" {
 		t.Fatalf("claude reset left scalar state: %+v", cf)
 	}
 
@@ -346,7 +341,7 @@ func TestSessionRecordPoolIsolation(t *testing.T) {
 	xc.order = append(xc.order, "child")
 	xc.tasks["t1"] = &model.Task{ID: "t1"}
 	xc.taskOrder = append(xc.taskOrder, "t1")
-	xc.calls["c1"] = codexCall{Name: "exec_command"}
+	xc.delegations["c1"] = []string{"t1"}
 	xc.aliases["a"] = "child"
 	xc.assignments["child"] = []string{"t1"}
 	xc.turns["child"] = []codexTurn{{ID: "turn1"}}
@@ -355,10 +350,7 @@ func TestSessionRecordPoolIsolation(t *testing.T) {
 	xc.rootAfter = time.Now()
 	xc.files["f"] = &codexFile{}
 	xc.answered["child"] = true
-	xc.launchCalls["c1"] = taskCall{parent: "session"}
-	xc.ephemeralCalls["c1"] = ephemeralCall{}
 	xc.launches = append(xc.launches, externalLaunch{})
-	xc.execActs.put("c1", "run")
 	xc.cells.put("cell1", "run")
 	xr.cfile.seen["m1"] = true
 	xr.cfile.startOrdinal = 4
@@ -368,20 +360,20 @@ func TestSessionRecordPoolIsolation(t *testing.T) {
 	xr.cfile.created = time.Now()
 	xr.cfile.rules = &model.CodexRules{}
 	xr.cfile.spend = codexSpend{requests: 3, misses: 1}
-	xr.cfile.script = codexScriptCall{ID: "sc1", Activity: "run", Commands: 2}
+	xr.cfile.pending = append(xr.cfile.pending, &codexCall{})
 
 	xr.reset()
 	if len(xc.agents) != 1 || xc.agents[sessionReaderID] == nil || len(xc.order) != 1 || xc.order[0] != sessionReaderID {
 		t.Fatalf("codex reset agents/order: agents=%v order=%v", xc.agents, xc.order)
 	}
-	if len(xc.tasks)+len(xc.taskOrder)+len(xc.calls)+len(xc.aliases)+len(xc.assignments)+len(xc.turns)+
-		len(xc.links)+len(xc.completions)+len(xc.files)+len(xc.answered)+len(xc.launchCalls)+len(xc.ephemeralCalls)+
-		len(xc.launches)+len(xc.execActs.m)+len(xc.execActs.order)+len(xc.cells.m)+len(xc.cells.order)+len(xr.cfile.seen) != 0 {
+	if len(xc.tasks)+len(xc.taskOrder)+len(xc.delegations)+len(xc.aliases)+len(xc.assignments)+len(xc.turns)+
+		len(xc.links)+len(xc.completions)+len(xc.files)+len(xc.answered)+
+		len(xc.launches)+len(xc.cells.m)+len(xc.cells.order)+len(xr.cfile.seen) != 0 {
 		t.Fatal("codex reset left non-empty map or slice")
 	}
 	if !xc.rootAfter.IsZero() || xc.rootID != sessionReaderID || xr.cfile.startOrdinal != 0 || xr.cfile.metadataSeen ||
 		xr.cfile.turn != "" || xr.cfile.turnEvents || !xr.cfile.created.IsZero() || xr.cfile.rules != nil ||
-		xr.cfile.spend != (codexSpend{}) || xr.cfile.script != (codexScriptCall{}) {
+		xr.cfile.spend != (codexSpend{}) || len(xr.cfile.pending) != 0 {
 		t.Fatalf("codex reset left scalar state: collector=%+v file=%+v", xc, xr.cfile)
 	}
 }
@@ -407,7 +399,7 @@ func TestSessionReaderCommandsLazyAndReuse(t *testing.T) {
 	}
 	// Multiple Bash tool_use blocks in one record (including empty id) both resolve accurately.
 	_, steps, _, cmds = cr.Record(decode(`{"type":"assistant","uuid":"a2","timestamp":"2026-11-06T10:00:02Z","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"git status"}},{"type":"tool_use","name":"Bash","input":{"command":"pwd"}}]}}`))
-	if len(steps) != 2 || cmds[steps[0].Text] != "git status" || cmds[steps[1].Text] != "pwd" {
+	if len(steps) != 2 || cmds[0] != "git status" || cmds[1] != "pwd" {
 		t.Fatalf("claude multi-bash: steps=%+v cmds=%v", steps, cmds)
 	}
 
@@ -417,7 +409,7 @@ func TestSessionReaderCommandsLazyAndReuse(t *testing.T) {
 		t.Fatalf("codex apply_patch: steps=%+v cmds=%#v, want nil cmds", steps, cmds)
 	}
 	_, steps, _, cmds = xr.Record(decode(`{"type":"response_item","timestamp":"2026-11-06T10:00:01Z","payload":{"type":"function_call","name":"tools.shell","call_id":"s1","arguments":"{\"command\":[\"go\",\"test\",\"./...\"]}"}}`))
-	if len(steps) != 1 || cmds[steps[0].Text] != "go test ./..." {
+	if len(steps) != 1 || cmds[0] != "go test ./..." {
 		t.Fatalf("codex namespaced shell: steps=%+v cmds=%v", steps, cmds)
 	}
 }

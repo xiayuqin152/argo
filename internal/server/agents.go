@@ -975,6 +975,7 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 }
 
 func (h *agentHub) teamWithEvent(ctx context.Context, run, terminal string, info *ptyd.Info, pid int, includeProcess bool, ev *agentEvent) (teamView, model.Manifest, error) {
+	listed := info // Keep the original terminal identity across a probe retry.
 	if info != nil && terminal == "" {
 		terminal = info.ID
 	}
@@ -982,6 +983,10 @@ retry:
 	e, err := h.loadContext(ctx, run)
 	if err != nil {
 		return teamView{}, model.Manifest{}, err
+	}
+	if listed != nil && !matchesAgentTerminal(*listed, e.manifest) {
+		e.mu.Unlock()
+		return teamView{}, model.Manifest{}, errNoAgent
 	}
 
 	var resolvedForkTitle string
@@ -1181,7 +1186,7 @@ retry:
 			if err := ctx.Err(); err != nil {
 				return teamView{}, model.Manifest{}, err
 			}
-			if gerr == nil {
+			if gerr == nil && matchesAgentTerminal(got, manifest) {
 				localInfo = got
 				info = &localInfo
 			}
@@ -1325,7 +1330,7 @@ retry:
 		if err := e.mu.LockContext(ctx); err != nil {
 			return teamView{}, model.Manifest{}, err
 		}
-		if launchOf(manifest) != launchOf(e.manifest) || e.forgotten.Load() {
+		if launchOf(manifest) != launchOf(e.manifest) || manifest.WorkspaceID != e.manifest.WorkspaceID || e.forgotten.Load() {
 			// Never apply probes from the previous terminal to a new launch.
 			e.mu.Unlock()
 			info, pid = nil, 0
@@ -1466,7 +1471,7 @@ retry:
 		}
 		// BG1-21: the same verdict /reply gives, from the native snapshot.
 		if ask.TerminalOnly == "" {
-			if err := remoteRefusal(manifest, snap, e.track.ResetAt, probe); err != nil {
+			if err := remoteRefusal(manifest, e.snap, e.track.ResetAt, probe); err != nil {
 				ask.TerminalOnly = err.Error()
 			}
 		}
@@ -1581,7 +1586,7 @@ retry:
 				return teamView{}, model.Manifest{}, err
 			}
 			// A later view or a launch change supersedes this confirmation.
-			if !e.closed.Load() && e.ptyOrder == order {
+			if !e.closed.Load() && e.ptyOrder == order && matchesAgentTerminal(gotInfo, e.manifest) {
 				e.observations[terminal] = ptyObservation{pid: gotPID, working: working}
 				e.workingAt[gotPID] = working
 			}
@@ -2043,7 +2048,7 @@ func (s *Server) agentTerminalsContext(ctx context.Context) (map[string]ptyd.Inf
 		if agentOf(info) == nil {
 			delete(out, run)
 		} else if !info.Alive {
-			s.agents.ptyExitedContext(ctx, run)
+			s.agents.ptyExitedContext(ctx, run, info)
 		}
 	}
 	return out, ctx.Err()
@@ -2052,10 +2057,7 @@ func (s *Server) agentTerminalsContext(ctx context.Context) (map[string]ptyd.Inf
 func latestAgentTerminals(list []ptyd.Info) map[string]ptyd.Info {
 	out := map[string]ptyd.Info{}
 	for _, info := range list {
-		m := agentOf(info)
-		if m == nil {
-			m = endedAgentOf(info)
-		}
+		m := listedAgent(info)
 		if m != nil {
 			if prev, ok := out[m.Run]; !ok || info.Created.After(prev.Created) {
 				out[m.Run] = info
@@ -2088,15 +2090,15 @@ func (s *Server) agentCardTerminals() (map[string]ptyd.Info, error) {
 }
 
 func (s *Server) agentCardTerminalsWithPID(ctx context.Context) (map[string]ptyd.Info, int, error) {
-	list, pid, err := s.PTY.ListWithPIDContext(ctx)
+	list, pid, err := s.agents.list(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
 	out := latestAgentTerminals(list)
 	// Historical shells must not mark a newer launch as exited.
 	for run, info := range out {
-		if endedAgentOf(info) != nil || !info.Alive {
-			s.agents.ptyExitedContext(ctx, run)
+		if s.agents.ptyExitedContext(ctx, run, info) == errNoAgent {
+			delete(out, run)
 		}
 	}
 	return out, pid, ctx.Err()
@@ -2119,6 +2121,10 @@ func (s *Server) activeAgentCardTerminalsWithPID(ctx context.Context) (map[strin
 }
 
 func (s *Server) activeAgentsFromTerminals(ctx context.Context, list []ptyd.Info) map[string]ptyd.Info {
+	return s.filterAgentCards(ctx, list, nil)
+}
+
+func (s *Server) filterAgentCards(ctx context.Context, list []ptyd.Info, stale func(string)) map[string]ptyd.Info {
 	out := latestAgentTerminals(list)
 	var procScan manualRunTitles
 	fg := procScan.foregroundReader()
@@ -2128,10 +2134,11 @@ func (s *Server) activeAgentsFromTerminals(ctx context.Context, list []ptyd.Info
 		}
 		if s.releasedShellHasUnmanagedCLIWith(info, fg) {
 			delete(out, run)
-			continue
-		}
-		if endedAgentOf(info) != nil || !info.Alive {
-			s.agents.ptyExitedContext(ctx, run)
+		} else if s.agents.ptyExitedContext(ctx, run, info) == errNoAgent {
+			delete(out, run)
+			if stale != nil {
+				stale(run)
+			}
 		}
 	}
 	return out
@@ -2173,9 +2180,14 @@ func (v teamView) doneFromReset() bool {
 // AgentNotice resolves one run for notification titles and bodies (v1.39).
 // A recorded run keeps its display identity after its terminal disappears.
 func (s *Server) AgentNotice(run string) (AgentNoticeInfo, bool) {
-	terms, _ := s.agentCardTerminals()
+	terms, pid, _ := s.agentCardTerminalsWithPID(context.Background())
 	info := terms[run]
-	v, err := s.agents.team(run, info.ID)
+	v, _, err := s.agents.teamWithInfo(run, info.ID, &info, pid, false)
+	if err == errNoAgent && info.ID != "" {
+		// The run is still readable after its old terminal was retired.
+		info = ptyd.Info{}
+		v, err = s.agents.team(run, "")
+	}
 	if err != nil {
 		return AgentNoticeInfo{}, false
 	}
@@ -2185,7 +2197,7 @@ func (s *Server) AgentNotice(run string) (AgentNoticeInfo, bool) {
 	out := AgentNoticeInfo{
 		WS: info.WS, Run: run, Terminal: info.ID, Title: v.Title,
 		Text: v.Text, Error: v.Error, Reply: v.Reply, Stuck: stuckNoticeText(v.Stuck, time.Now()),
-		Interrupted: v.State == state.Done && v.Interrupted,
+		Interrupted: v.State == state.Done && (v.Interrupted || v.autoContinueHeld),
 		Reset:       v.doneFromReset(),
 	}
 	if s.WS != nil {
@@ -2290,7 +2302,7 @@ func (s *Server) AgentSCMBuilds(run string) (AgentSCMBuilds, bool) {
 // record: its title, CLI, how many real user turns its transcript has and
 // the latest one's text. false when the run has no Agent terminal now.
 func (s *Server) AgentSummary(run string) (title, cli string, turns int, prompt string, ok bool) {
-	terms, err := s.agentCardTerminals()
+	terms, pid, err := s.agentCardTerminalsWithPID(context.Background())
 	if err != nil {
 		return "", "", 0, "", false
 	}
@@ -2298,7 +2310,7 @@ func (s *Server) AgentSummary(run string) (title, cli string, turns int, prompt 
 	if !found {
 		return "", "", 0, "", false
 	}
-	v, err := s.agents.team(run, info.ID)
+	v, _, err := s.agents.teamWithInfo(run, info.ID, &info, pid, false)
 	if err != nil {
 		return "", "", 0, "", false
 	}

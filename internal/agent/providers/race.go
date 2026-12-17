@@ -332,6 +332,7 @@ type RaceSpec struct {
 	CheckTimeout string
 	Autonomy     string
 	Run          string
+	WorkspaceID  string
 	// Sparse makes every member's checkout partial: a saved preset's name or
 	// a comma-separated list of repository-relative directories (2026-11).
 	Sparse string
@@ -505,7 +506,7 @@ func startRaceLocked(spec RaceSpec, executable string) (RaceRecord, error) {
 		t, err := StartTaskSpec(TaskSpec{
 			CLI: cli, Role: s.role, Autonomy: spec.Autonomy,
 			Name: spec.Name + "/" + s.member, Workdir: workdir, Prompt: prompt, WithMeta: with,
-			Worktree: branch, Base: rec.Base, BaseCommit: rec.BaseCommit, Run: spec.Run, Sparse: spec.Sparse,
+			Worktree: branch, Base: rec.Base, BaseCommit: rec.BaseCommit, Run: spec.Run, WorkspaceID: spec.WorkspaceID, Sparse: spec.Sparse,
 			Race: &TaskRace{ID: spec.Name, Member: s.member, Members: names, Check: rec.Check, CheckTimeout: spec.CheckTimeout},
 		}, executable)
 		if t.ID != "" {
@@ -825,6 +826,8 @@ type RaceTally struct {
 	Checks    map[string]int // none, skipped, passed, failed, timeout, error
 	Settled   bool
 	Finished  *time.Time // the last member's end
+	// A page can choose a workspace without joining a team.
+	WorkspaceID string
 }
 
 // TallyRaces groups the race members among tasks by race id, sorted by id.
@@ -844,7 +847,7 @@ func TallyRaces(tasks []TaskMeta) []RaceTally {
 }
 
 func tallyRace(id string, members []TaskMeta) RaceTally {
-	r := RaceTally{ID: id, Members: len(members), Checks: map[string]int{}, Settled: true}
+	r := RaceTally{ID: id, WorkspaceID: members[0].WorkspaceID, Members: len(members), Checks: map[string]int{}, Settled: true}
 	want := map[string]bool{}
 	for _, name := range members[0].Race.Members {
 		want[name] = true
@@ -854,6 +857,9 @@ func tallyRace(id string, members []TaskMeta) RaceTally {
 		have[t.Race.Member] = true
 		if r.Run == "" {
 			r.Run = t.Run
+		}
+		if r.WorkspaceID == "" {
+			r.WorkspaceID = t.WorkspaceID
 		}
 		if r.Repo == "" && t.Worktree != nil {
 			r.Repo = t.Worktree.Repo

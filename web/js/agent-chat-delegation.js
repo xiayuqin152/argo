@@ -153,7 +153,6 @@ export class ChatDelegations {
     this.time = h('time');
     this.jump = h('button.delegate-jump', { hidden: true, type: 'button', onclick: () => this.reveal() },
       this.jumpText, this.time, h('span', '定位', icon('arrowUp')));
-    chat.runStatus.after(this.jump);
     this.observer = new IntersectionObserver(entries => {
       for (const { target, isIntersecting } of entries) {
         if (this.groups.has(target)) target.inView = isIntersecting;

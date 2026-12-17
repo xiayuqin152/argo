@@ -635,10 +635,37 @@ func checkInteractiveSession(engine, home, session string) error {
 // Active means its owner is running or still starting, by the same rules the
 // resume checks use (checkInteractiveSession, TaskWorking).
 type ArgoSession struct {
-	Engine string
-	ID     string
-	Active bool
-	Home   string // recorded native home, empty when unknown
+	Engine      string
+	ID          string
+	Active      bool
+	Home        string // recorded native home, empty when unknown
+	CWD         string // launch directory before a transcript is bound
+	Transcript  string
+	UnknownHome bool // undeclared wrapper whose actual home is unverified
+}
+
+// MatchesHome reports whether o can own a session stored in home. Legacy
+// Claude records have only an ID; Codex and undeclared wrappers need
+// positive home evidence.
+func (o ArgoSession) MatchesHome(home string) bool {
+	if o.Home == "" {
+		return o.Engine == "claude" && !o.UnknownHome
+	}
+	return SameSessionDir(o.Home, home)
+}
+
+// MatchesRecord disambiguates Claude copies with the same ID and home.
+// A wrapper in one project may have resumed a file in another. A registry
+// row only provides a launch directory until its record has been verified.
+func (o ArgoSession) MatchesRecord(transcript, cwd string) bool {
+	if o.Engine != "claude" {
+		return true
+	}
+	if o.Transcript != "" && transcript != "" {
+		return o.Transcript == transcript || SameSessionDir(o.Transcript, transcript)
+	}
+	project := SessionLaunchCWD(o.Engine, Binding{SessionID: o.ID, Transcript: o.Transcript})
+	return mayShareHome(firstNonEmpty(project, o.CWD), cwd)
 }
 
 // ArgoSessions lists the native sessions Argo owns. It is read-only: no task
@@ -658,7 +685,8 @@ func ArgoSessions() ([]ArgoSession, error) {
 		active := starting || (err == nil && rt.alive())
 		for _, b := range RunSessionBindings(m) {
 			home := firstNonEmpty(TranscriptHome(m.Profile.Engine, b.Transcript), m.NativeHome, m.Profile.NativeHome)
-			out = append(out, ArgoSession{Engine: m.Profile.Engine, ID: b.SessionID, Active: active, Home: home})
+			unknownHome := home == "" && m.Profile.Command != "" && !IsNativeCommand(m.Profile)
+			out = append(out, ArgoSession{Engine: m.Profile.Engine, ID: b.SessionID, Active: active, Home: home, CWD: m.CWD, Transcript: b.Transcript, UnknownHome: unknownHome})
 		}
 	}
 	tasks, err := ListTasks()
@@ -667,7 +695,10 @@ func ArgoSessions() ([]ArgoSession, error) {
 	}
 	for _, t := range tasks {
 		if t.SessionID != "" {
-			out = append(out, ArgoSession{Engine: t.Engine, ID: t.SessionID, Active: TaskWorking(t), Home: taskInjectedHome(t)})
+			home := taskInjectedHome(t)
+			p := model.Profile{Command: t.CLI, Engine: t.Engine, Alias: t.ProfileAlias != nil && *t.ProfileAlias}
+			unknownHome := home == "" && (t.NativeHome != "" || (t.CLI != "" && !IsNativeCommand(p)))
+			out = append(out, ArgoSession{Engine: t.Engine, ID: t.SessionID, Active: TaskWorking(t), Home: home, CWD: t.Workdir, UnknownHome: unknownHome})
 		}
 	}
 	return out, nil

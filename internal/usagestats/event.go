@@ -19,9 +19,9 @@ import (
 
 const (
 	// cacheVersion invalidates an index written by an incompatible scanner.
-	// Versions 7 and 8 missed Codex cache corrections. Their Claude
-	// entries remain valid.
-	cacheVersion = 9
+	// Codex aggregates through v11 can miss calls and lose corrections
+	// after a replay. The Claude entries in v7 and later remain valid.
+	cacheVersion = 12
 	// headBytes bounds the prefix hash used to detect a replaced transcript
 	// without hashing a growing file on every scan.
 	headBytes = 4096
@@ -379,6 +379,14 @@ func appendFileState(dst []byte, f *fileState, rawIDs []byte) ([]byte, []byte, e
 				return dst, rawIDs, err
 			}
 		}
+		if c.Pending != nil {
+			dst = append(dst, `,"p":`...)
+			dst, err = appendCodexCall(dst, c.Pending)
+			if err != nil {
+				return dst, rawIDs, err
+			}
+		}
+		dst = appendCounter(dst, `,"ord":`, c.LastOrdinal)
 		dst = append(dst, '}')
 	}
 	if c := f.Claude; c != nil {
@@ -414,10 +422,24 @@ func appendCodexCall(dst []byte, c *providers.CodexCall) ([]byte, error) {
 	dst = strconv.AppendUint(dst, uint64(c.Quality), 10)
 	dst = appendCounter(dst, `,"pr":`, c.PendingRead)
 	dst = appendCounter(dst, `,"pw":`, c.PendingWrite)
+	if c.Inferred {
+		dst = append(dst, `,"inferred":true`...)
+	}
 	dst = appendCounter(dst, `,"bt":`, c.BaseTotal)
 	dst = appendCounter(dst, `,"bi":`, c.BaseInput)
 	dst = appendCounter(dst, `,"br":`, c.BaseRead)
 	dst = appendCounter(dst, `,"bw":`, c.BaseWrite)
+	dst = appendCounter(dst, `,"ord":`, c.Ordinal)
+	if c.ResponseHash != 0 {
+		dst = strconv.AppendUint(append(dst, `,"k":`...), c.ResponseHash, 10)
+	}
+	dst = appendCounter(dst, `,"cr":`, int64(c.ReadSource))
+	dst = appendCounter(dst, `,"cw":`, int64(c.WriteSource))
+	dst = appendCounter(dst, `,"tr":`, c.ThreadRead)
+	dst = appendCounter(dst, `,"tw":`, c.ThreadWrite)
+	if c.Gap {
+		dst = append(dst, `,"gap":true`...)
+	}
 	return append(dst, '}'), nil
 }
 
