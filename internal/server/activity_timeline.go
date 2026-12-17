@@ -258,7 +258,7 @@ func collectRunEventsFiltered(v teamView, f activityFilter) []activityEvent {
 			if id == "" {
 				id = keySeq(seen, stableKey("message", t.At.UTC().Format(time.RFC3339Nano), t.Text))
 			}
-			push("m/"+id, t.At, activityMessage, t.Text)
+			push(v.Run+"/m/"+id, t.At, activityMessage, t.Text)
 		}
 	}
 	// 工具调用：Process 的 steps 块保留每个原生动作的时间与成败；消息块
@@ -306,13 +306,13 @@ func collectRunEventsFiltered(v teamView, f activityFilter) []activityEvent {
 			if n.Commit != "" {
 				text = strings.TrimSpace(n.Commit + " " + text)
 			}
-			push("g/"+n.ID, n.At, activityGit, text)
+			push(v.Run+"/g/"+n.ID, n.At, activityGit, text)
 		}
 	}
 	// 提问与权限请求。
 	if f.wantsType(activityAsk) {
 		for _, a := range v.Asks {
-			push("a/"+a.QuestionID, a.At, activityAsk, a.Text)
+			push(v.Run+"/a/"+a.QuestionID, a.At, activityAsk, a.Text)
 		}
 	}
 	// 外部或不可逆命令：id 由时间+文本+类型指纹决定，不随 Effects 窗口滑动改号。

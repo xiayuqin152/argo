@@ -305,7 +305,8 @@ func (h *debateHub) queueHold(t target, id string) string {
 		if err := h.checkQueueIdentity(t.run, id); err != nil {
 			return "参与者已切换会话，对抗审阅不再投递"
 		}
-		if out.Kind == debate.OutVerdict && d.Status == debate.StatusStopped ||
+		closingAllowed := out.Kind == debate.OutClosing && d.Status == debate.StatusStopped && d.Stop != nil && (d.Stop.Reason == debate.StopConclusion || d.Stop.Reason == debate.StopQuiet)
+		if (out.Kind == debate.OutVerdict && d.Status == debate.StatusStopped) || closingAllowed ||
 			d.Status == debate.StatusRunning && out.Kind != debate.OutBrief && out.Kind != debate.OutVerdict ||
 			out.Kind == debate.OutBrief && d.Status == debate.StatusBriefing {
 			if h.hasDraft(t.info.ID) {
