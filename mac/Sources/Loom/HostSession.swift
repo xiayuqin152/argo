@@ -22,7 +22,9 @@ final class HostSession {
 
     private var tunnel: Tunnel?
     private var connectTask: Task<Void, Never>?
+    private var supersededConnectTask: Task<Void, Never>?
     private var launchTask: Task<Void, Never>?
+    private var didReconnectInLastUpdate = false
     private var pendingDeviceToken: (seq: Int, token: String)?
     /// FT63-02: the running pass's overlay text and its once-a-second repaint.
     private var progress = ConnectProgress()
@@ -125,6 +127,7 @@ final class HostSession {
     /// A connection pass is running. A second reconnect click is ignored until
     /// it ends, so repeated clicks are one connection task.
     var isConnecting: Bool { connectTask != nil || launchTask != nil }
+    var hasActiveConnection: Bool { tunnel != nil || connectTask != nil || launchTask != nil }
     var lastRTT: Int? { core.rtt }
     var capabilities: [String] { core.capabilities }
     /// The host exposes native attention/reply streams; the page's badge
@@ -150,6 +153,13 @@ final class HostSession {
         self.host = host
         tabs?.observeBodies = BrowserObserveBodyRule(projectHosts: [host.address])
         core.updateName(host.displayName)
+        didReconnectInLastUpdate = false
+        if HostSessionCore.requiresReconnectForConfigChange(previous: previous, current: host),
+           hasActiveConnection {
+            didReconnectInLastUpdate = true
+            reconnectForConfigChange()
+            return
+        }
         switch BrowserEgress.liveUpdateAction(previous: previous, current: host,
                                               hasTunnel: tunnel != nil,
                                               tunnelSocksPort: tunnel?.socksPort ?? 0,
@@ -349,6 +359,48 @@ final class HostSession {
         onManualReconnect?()
     }
 
+    /// Replaces any live tunnel or in-flight connect pass after a transport,
+    /// endpoint, certificate, device-id, or credential change so the session
+    /// never stays pinned to stale transport settings or credentials.
+    func reconnectForConfigChange() {
+        stopped = false
+        launchTask?.cancel(); launchTask = nil
+        pendingDeviceToken = nil
+        pendingEgressReconnect = false
+        if let activeTask = connectTask {
+            connectSeq += 1
+            activeTask.cancel()
+            endProgress()
+            connectTask = nil
+            stopTunnel()
+            supersededConnectTask = activeTask
+        }
+        connect(manual: true)
+        onManualReconnect?()
+    }
+
+    /// Called after saving rotated credentials (such as a fresh Tailcat PSK)
+    /// when `HostStore.$hosts` may not have seen any changed `LoomHost` field.
+    func reconnectForCredentialsChange() {
+        if didReconnectInLastUpdate {
+            didReconnectInLastUpdate = false
+            return
+        }
+        guard hasActiveConnection else { return }
+        reconnectForConfigChange()
+    }
+
+    /// Called after re-pairing an existing host: avoids double-reconnecting if
+    /// `updateHost` already restarted the active session, and otherwise starts
+    /// a fresh connect pass unconditionally.
+    func reconnectAfterRepair() {
+        if didReconnectInLastUpdate {
+            didReconnectInLastUpdate = false
+            return
+        }
+        reconnectForConfigChange()
+    }
+
     private func connect(manual: Bool) {
         guard !stopped, connectTask == nil else { return }
         guard core.beginConnect(manual: manual) else {
@@ -375,8 +427,14 @@ final class HostSession {
         showStatus(host.isLocal ? "正在启动本地运行环境…"
                                 : "正在连接 \(host.isPaired ? host.gatewayLabel : host.displayName)…",
                    busy: true, retry: false)
+        let previousTask = supersededConnectTask
+        supersededConnectTask = nil
         let isLocal = host.isLocal
         connectTask = Task { @MainActor [weak self] in
+            if let previousTask {
+                await previousTask.value
+                guard let self, !self.stopped, self.connectSeq == seq, !Task.isCancelled else { return }
+            }
             if isLocal {
                 await self?.runLocal(seq: seq)
             } else {
@@ -1106,10 +1164,12 @@ final class HostSession {
         launchTask?.cancel(); launchTask = nil
         pendingDeviceToken = nil
         pendingEgressReconnect = false
+        didReconnectInLastUpdate = false
         connectSeq += 1
         connectTask?.cancel()
         endProgress()
         connectTask = nil
+        supersededConnectTask = nil
         stopTunnel()
         onTransportStopped?()
     }
@@ -1147,10 +1207,12 @@ final class HostSession {
         launchTask?.cancel(); launchTask = nil
         pendingDeviceToken = nil
         pendingEgressReconnect = false
+        didReconnectInLastUpdate = false
         connectSeq += 1
         connectTask?.cancel()
         endProgress()
         connectTask = nil
+        supersededConnectTask = nil
         stopLocalMonitor()
         stopTunnel(forTermination: forTermination, timeout: timeout)
         domainCleanup.stop()
@@ -1174,10 +1236,12 @@ final class HostSession {
         launchTask?.cancel(); launchTask = nil
         pendingDeviceToken = nil
         pendingEgressReconnect = false
+        didReconnectInLastUpdate = false
         connectSeq += 1
         connectTask?.cancel()
         endProgress()
         connectTask = nil
+        supersededConnectTask = nil
         stopLocalMonitor()
         stopTunnel()
         domainCleanup.stop()

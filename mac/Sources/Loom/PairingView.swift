@@ -9,7 +9,7 @@ struct PairingSheet: View {
     /// The host being paired again; nil to add one (or to re-pair the
     /// saved host with the same gateway address).
     let existing: LoomHost?
-    let done: (LoomHost) -> Void
+    let done: (LoomHost, Bool) -> Void
     let cancel: () -> Void
 
     @State private var name = ""
@@ -117,15 +117,18 @@ struct PairingSheet: View {
         // gateway issues a device credential for nothing. The same address is
         // the same host being paired again, not a clash.
         let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !wanted.isEmpty {
-            let parsed = try? PairingCode(parsing: code)
-            var probe = LoomHost(name: wanted, address: parsed?.host ?? "", gatewayPort: parsed?.port ?? 0, fingerprint: "", deviceID: "")
-            if let existing { probe.id = existing.id }
-            else if let parsed, let same = HostStore.shared.host(address: parsed.host, port: parsed.port) { probe.id = same.id }
-            if let other = HostNames.clash(probe, in: HostStore.shared.hosts) {
-                error = HostNames.clashMessage(other.displayName)
-                return
-            }
+        let parsed = PairingCode.extract(from: code)
+        var probe = existing
+            ?? parsed.flatMap { HostStore.shared.host(address: $0.host, port: $0.port) }
+            ?? LoomHost(name: "", address: parsed?.host ?? "", gatewayPort: parsed?.port ?? 0, fingerprint: "", deviceID: "")
+        if !wanted.isEmpty || existing != nil { probe.name = wanted }
+        if let parsed {
+            probe.address = parsed.host
+            probe.gatewayPort = parsed.port
+        }
+        if let other = HostNames.clash(probe, in: HostStore.shared.hosts) {
+            error = HostNames.clashMessage(other.displayName)
+            return
         }
         busy = true
         let deviceName = Host.current().localizedName ?? "Mac"
@@ -135,6 +138,7 @@ struct PairingSheet: View {
                 let (parsed, credential, tailcatAddress) = try await GatewayPairing.pair(text: code, name: deviceName)
                 try Task.checkCancellation()
                 let store = HostStore.shared
+                let isExisting = existing != nil || store.host(address: parsed.host, port: parsed.port) != nil
                 // Same host again: keep its id so the page origin and layout stay.
                 var host = existing ?? store.host(address: parsed.host, port: parsed.port)
                     ?? LoomHost(name: "", address: parsed.host, gatewayPort: parsed.port, fingerprint: "", deviceID: "")
@@ -146,9 +150,10 @@ struct PairingSheet: View {
                 host.deviceID = credential.device
                 host.target = ""
                 host.transport = tailcatAddress == nil ? .direct : .tailcat
-                if let tailcatAddress { try TailcatCredentialStore.save(tailcatAddress, for: host.id) }
-                try store.savePairing(host, token: credential.token)
-                done(store.host(host.id) ?? host)
+                try store.savePairing(host, token: credential.token, tailcatAddress: tailcatAddress)
+                done(store.host(host.id) ?? host, isExisting)
+            } catch is CancellationError {
+                return
             } catch {
                 self.error = PairingReachability.message(for: error, code: code)
             }

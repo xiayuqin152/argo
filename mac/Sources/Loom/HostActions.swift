@@ -63,12 +63,17 @@ final class HostActions {
     private func pair(existing: LoomHost?, window: NSWindow?) {
         guard writable(window) else { return }
         present(on: window) { close in
-            PairingSheet(existing: existing) { saved in
-                // A host that was already saved (paired again) is not connecting
-                // on its own: start it with a fresh budget. A new host connects
-                // as soon as its session is created.
-                if let session = HostSessionCenter.shared.existingSession(saved.id), !session.isConnecting, !session.isOnline {
-                    session.manualReconnect()
+            PairingSheet(existing: existing) { saved, isExisting in
+                // A host that was already saved (paired again) must restart with
+                // its fresh pairing credentials even if an old tunnel or connect
+                // pass is still active. A new host connects as soon as its
+                // session is created.
+                if let session = HostSessionCenter.shared.existingSession(saved.id) {
+                    if isExisting {
+                        session.reconnectAfterRepair()
+                    } else if !session.isConnecting, !session.isOnline {
+                        session.manualReconnect()
+                    }
                 }
                 close()
             } cancel: {
@@ -80,7 +85,10 @@ final class HostActions {
     private func edit(_ host: LoomHost, window: NSWindow?) {
         guard writable(window) else { return }
         present(on: window) { close in
-            HostEditor(host: host) { _ in
+            HostEditor(host: host) { saved, credentialsChanged in
+                if credentialsChanged {
+                    HostSessionCenter.shared.existingSession(saved.id)?.reconnectForCredentialsChange()
+                }
                 close()
             } repair: { [weak self, weak window] in
                 self?.dismissSheet { [weak self, weak window] in

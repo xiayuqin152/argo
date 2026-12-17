@@ -473,14 +473,68 @@ final class Splice: @unchecked Sendable {
 /// credential; the certificate must match the code's fingerprint.
 public enum GatewayPairing {
     public static func pair(_ code: PairingCode, name: String, forwardedPort: Int? = nil) async throws -> GatewayCredential {
-        let queue = DispatchQueue(label: "loom.gateway.pair")
-        let opened: OpenedStream = try await withCheckedThrowingContinuation { continuation in
-            let endpoint = forwardedPort.map { GatewayEndpoint(host: "127.0.0.1", port: $0, fingerprint: code.fingerprint) } ?? GatewayEndpoint(code)
-            StreamOpener.open(endpoint, header: .pair(secret: code.secret, name: name), queue: queue, timeout: 15) {
-                continuation.resume(with: $0.mapError { $0 as Error })
+        final class OpenerBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cancelled = false
+            private var opener: StreamOpener?
+
+            var isCancelled: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return cancelled
+            }
+
+            func set(_ opener: StreamOpener?) {
+                lock.lock()
+                let cancelNow = cancelled
+                if !cancelNow { self.opener = opener }
+                lock.unlock()
+                if cancelNow { opener?.cancel() }
+            }
+
+            func clear() {
+                lock.lock()
+                opener = nil
+                lock.unlock()
+            }
+
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let opener = self.opener
+                self.opener = nil
+                lock.unlock()
+                opener?.cancel()
             }
         }
+
+        let queue = DispatchQueue(label: "loom.gateway.pair")
+        let box = OpenerBox()
+        let endpoint = forwardedPort.map { GatewayEndpoint(host: "127.0.0.1", port: $0, fingerprint: code.fingerprint) } ?? GatewayEndpoint(code)
+        let opened: OpenedStream = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    if box.isCancelled || Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let opener = StreamOpener.open(endpoint, header: .pair(secret: code.secret, name: name), queue: queue, timeout: 15) { result in
+                        box.clear()
+                        if box.isCancelled {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        continuation.resume(with: result.mapError { $0 as Error })
+                    }
+                    box.set(opener)
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
         opened.connection.cancel()
+        try Task.checkCancellation()
         guard let device = opened.reply.device, GatewayCredential.validDevice(device),
               let token = opened.reply.token, GatewayCredential.validToken(token) else {
             throw GatewayError.protocolError("网关返回的设备凭据格式不对（远程上的 Argo 版本可能不匹配）")
