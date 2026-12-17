@@ -52,7 +52,7 @@ import { paneHeadState, permissionMark, paneStateChip } from './panehead-model.j
 import { createPaneCloseButton, PANE_CLOSE_SEL, paneCloseVisible, paneCloseTitle } from './pane-close.js';
 import { gitOpBadge } from './git-op.js';
 import { opText } from './git-op-model.js';
-import { contextMenu, confirmDialog, toast, closeMenu, noProjectState, modal, toastError, ctxMeter, paintCtxMeter } from './ui.js';
+import { contextMenu, confirmDialog, toast, closeMenu, noProjectState, modal, toastError, ctxMeter, paintCtxMeter, dialogOpen, menuOpen } from './ui.js';
 import { statusText, statusShape } from './status-words.js';
 import { errorLine } from './error-model.js';
 import { failureContext } from './failure-diagnostics-model.js';
@@ -535,6 +535,7 @@ function fillUsagePopover(pane) {
 }
 function positionUsagePop(anchor) {
   if (!usagePop) return;
+  if (!anchor?.isConnected) { closeUsagePopover(); return; }
   const r = anchor.getBoundingClientRect();
   const b = usagePop.getBoundingClientRect();
   const left = Math.min(Math.max(8, r.left), window.innerWidth - b.width - 8);
@@ -569,12 +570,17 @@ document.addEventListener('pointerdown', (e) => {
   closeUsagePopover();
 }, true);
 document.addEventListener('keydown', (e) => {
-  if (!usagePop || e.key !== 'Escape') return;
+  if (!usagePop || e.key !== 'Escape' || e.defaultPrevented || isImeOwned(e) || dialogOpen() || menuOpen()) return;
   e.preventDefault(); e.stopPropagation();
   closeUsagePopover({ focus: true });
-}, true);
+}, false);
 window.addEventListener('resize', () => { if (usagePop) positionUsagePop(usageAnchor); });
 bus.on('workspace', () => closeUsagePopover());
+bus.on('host', () => closeUsagePopover());
+bus.on('context', () => closeUsagePopover());
+bus.on('terminal-disposed', ({ id, hostID } = {}) => {
+  if (usagePane && usagePane.id === id && sameHostID(usagePane.hostID, hostID)) closeUsagePopover();
+});
 
 // FT81-01: hand a CLI typed into a plain terminal to Argo. The menu offers
 // it only with a bound native session; while the CLI works or asks, the
@@ -1268,6 +1274,7 @@ class TerminalPane {
   }
   // LRU eviction (termpool.js): free the xterm and the socket; revive() on demand
   release() {
+    if (typeof usagePane !== 'undefined' && usagePane === this) closeUsagePopover();
     switchTimings.forget(this);
     this.mountGeneration = (this.mountGeneration || 0) + 1;
     // LRU 恢复会重建 xterm；把回看意图交给同一条回放完成路径。
@@ -6431,6 +6438,7 @@ function clearWorkspaceView() {
 // every message about it still names it. Terminal panes park in the pool (their
 // sockets keep the output); other panes — the browser's native views — dispose.
 export function retireHost(hostID) {
+  if (typeof usagePane !== 'undefined' && usagePane && sameHostID(usagePane.hostID, hostID) && !isFloating(usagePane)) closeUsagePopover();
   if (typeof pendingNewTabs !== 'undefined') {
     const ownNewTabs = typeof pendingNewTabs.bound === 'function' ? pendingNewTabs.bound(hostID) : pendingNewTabs;
     for (const pending of ownNewTabs.values()) pending.el.remove();
@@ -7564,6 +7572,7 @@ export function swapTerminal(oldId, info) {
   const key = termKey(oldId);
   const p = floating?.pane?.id === oldId && floating.pane.hostID === activeHostID() ? floating.pane : panes.get(key);
   if (!p || !info?.id || panes.has(termKey(info.id))) return false;
+  const ctx = p.ctx;
   const floated = floating?.owns(p);
   if (floated) {
     floating.replace(info.id);
@@ -7574,13 +7583,13 @@ export function swapTerminal(oldId, info) {
       return true;
     }
   }
-  const ctx = p.ctx;
   const tab = tabOf(ctx, key);
   p.dispose({ closed: true });
   panes.delete(key);
   app.terms.delete(oldId);
   termCtx.delete(oldId);
-  app.terms.set(info.id, info);
+  const stamped = info.hostID ? info : { ...info, hostID: p.hostID || activeHostID() };
+  app.terms.set(info.id, stamped);
   termCtx.set(info.id, ctx);
   const leaf = { k: 'terminal', id: info.id };
   const np = PANE_TYPES.get('terminal').create(leaf);
@@ -7592,10 +7601,10 @@ export function swapTerminal(oldId, info) {
     if (tab.focus === key) tab.focus = np.key;
   }
   saveUiNow();
+  if (floated) floating.attach(np, { focus: false });
   renderContext(ctx);
   renderTabs();
-  if (floated) floating.resolve();
-  else if (tab && tab.focus === np.key && ctx === cur()) focusTerminal(info.id);
+  if (!floated && tab && tab.focus === np.key && ctx === cur()) focusTerminal(info.id);
   bus.emit('terminals-changed');
   return true;
 }

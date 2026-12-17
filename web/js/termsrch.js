@@ -14,7 +14,8 @@ import { h, icon, cliLabel, bus, asset } from './util.js';
 import { apiFor } from './api.js';
 import { app, focusRef, stillFocused } from './state.js';
 import { beginNavigation } from './navigation.js';
-import { toast, contextMenu } from './ui.js';
+import { toast, contextMenu, registerDialog, menuOpen } from './ui.js';
+import { focusableElements } from './focus.js';
 import { copyText } from './clipboard.js';
 import { candidates } from './multisend-model.js';
 import { stateLabel } from './agentstate.js';
@@ -333,7 +334,8 @@ export function openWorkspaceSearch(query = '') {
     overlay.input.focus();
     return true;
   }
-  const focus = focusRef();
+  let focus = focusRef();
+  let jumpTarget = null;
   const hostApi = apiFor(focus.hostID);
   const state = new SearchBarState().show();
   let scope = lastScope;
@@ -465,12 +467,19 @@ export function openWorkspaceSearch(query = '') {
     const target = { hostID: focus.hostID, wsID: row.group.ws || focus.wsID };
     jumpSearch?.abort();
     const jump = jumpSearch = new AbortController();
+    jumpTarget = target;
     const res = await jumpToMatch(row.group, row.match, ask, { focus, intent, valid, signal: jump.signal });
-    if (jumpSearch === jump) jumpSearch = null;
+    if (jumpSearch === jump) { jumpSearch = null; jumpTarget = null; }
     // Preview-only results stay at the source; a jump may have moved to target.
     if (!intent() || !valid() || (!stillFocused(target) && !stillFocused(focus))) return;
     if (res.ok) closeOverlay(false);
-    else showPreview(i, res.reason);
+    else {
+      if (stillFocused(target) && !stillFocused(focus)) {
+        focus = target;
+        overlay.focus = focus;
+      }
+      showPreview(i, res.reason);
+    }
   };
   const paintScope = () => {
     for (const b of scopes.children) b.setAttribute('aria-pressed', String(b.dataset.scope === scope));
@@ -648,20 +657,51 @@ export function openWorkspaceSearch(query = '') {
     if (input.value.trim()) schedule(); else paint();
     input.focus();
   }
+  const dialog = registerDialog({
+    close: () => closeOverlay(false),
+    onShortcut: (id, event) => {
+      if (id === 'closeTab') closeOverlay(true);
+      else if (event) onKey(event);
+    },
+  });
   const onKey = (e) => {
+    if (!dialog.isTop() || menuOpen()) return;
     if (ime.ownsKeyDown(e)) return;
     if (e.target.closest?.('.menu')) return; // an open menu keeps its own keys
+    if (e.key === 'Tab') {
+      const items = focusableElements(box);
+      if (items.length) {
+        const idx = items.indexOf(document.activeElement);
+        if (e.shiftKey ? idx <= 0 : idx === items.length - 1 || idx < 0) {
+          e.preventDefault();
+          items[e.shiftKey ? items.length - 1 : 0]?.focus();
+        }
+      }
+      return;
+    }
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeOverlay(true); return; }
     if (e.key === 'ArrowDown') { e.preventDefault(); if (!rows.length) return; sel = Math.min(sel + 1, rows.length - 1); mark(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); if (!rows.length) return; sel = Math.max(sel - 1, 0); mark(); }
     else if (e.key === 'Enter' && !e.target.closest?.('.ts-scope, .ts-foot, .ts-group-more')) { e.preventDefault(); e.stopPropagation(); choose(sel); }
   };
   const onInput = (e) => { if (!e.isComposing) schedule(); };
+  const offHost = bus.on('host', () => closeOverlay(false));
+  const offWorkspace = bus.on('workspace', () => {
+    if (stillFocused(focus)) return;
+    if (jumpTarget && stillFocused(jumpTarget)) return;
+    closeOverlay(false);
+  });
   input.addEventListener('input', onInput);
   input.addEventListener('compositionend', onInput);
   document.addEventListener('keydown', onKey, true);
+  let cleared = false;
   clear = () => {
-    clearTimeout(timer); inflight?.abort(); inflight = null; jumpSearch?.abort(); jumpSearch = null;
+    if (cleared) return;
+    cleared = true;
+    clearTimeout(timer); inflight?.abort(); inflight = null; jumpSearch?.abort(); jumpSearch = null; jumpTarget = null;
+    dialog.remove();
+    offHost?.();
+    offWorkspace?.();
     input.removeEventListener('input', onInput);
     input.removeEventListener('compositionend', onInput);
     document.removeEventListener('keydown', onKey, true);
