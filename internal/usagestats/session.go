@@ -2,6 +2,7 @@ package usagestats
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -58,10 +59,7 @@ func SessionTranscripts(engine, home, cwd, session string) []string {
 		if _, err := os.Stat(main); err != nil {
 			return nil
 		}
-		out = append(out, main)
-		subs, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(main, ".jsonl"), "subagents", "*.jsonl"))
-		sort.Strings(subs)
-		out = append(out, subs...)
+		return WithSubagents("claude", main)
 	case "codex":
 		for _, pattern := range []string{
 			filepath.Join(home, "sessions", "*", "*", "*", "*-"+session+".jsonl"),
@@ -275,14 +273,48 @@ func deductCall[K comparable](totals map[K]aggregateValue, key K, input, output,
 	totals[key] = v
 }
 
+func claudeSubagentTranscripts(main string) []string {
+	subRoot := filepath.Join(strings.TrimSuffix(main, ".jsonl"), "subagents")
+	var subs []string
+	_ = fs.WalkDir(os.DirFS(subRoot), ".", func(rel string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") && rel != "." {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".jsonl") || strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		if isWorkflowJournal(filepath.Join("subagents", rel)) {
+			return nil
+		}
+		path := filepath.Join(subRoot, filepath.FromSlash(rel))
+		var info os.FileInfo
+		if d.Type()&fs.ModeSymlink != 0 {
+			info, err = os.Stat(path)
+		} else {
+			info, err = d.Info()
+		}
+		if err == nil && info.Mode().IsRegular() {
+			subs = append(subs, path)
+		}
+		return nil
+	})
+	sort.Strings(subs)
+	return subs
+}
+
 // WithSubagents adds the subagent transcripts that sit next to a Claude main
-// transcript (<session>.jsonl and <session>/subagents/*.jsonl).
+// transcript (<session>.jsonl and transcripts below <session>/subagents/,
+// including Workflow agent transcripts).
 func WithSubagents(engine, main string) []string {
 	out := []string{main}
 	if engine == "claude" {
-		subs, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(main, ".jsonl"), "subagents", "*.jsonl"))
-		sort.Strings(subs)
-		out = append(out, subs...)
+		out = append(out, claudeSubagentTranscripts(main)...)
 	}
 	return out
 }

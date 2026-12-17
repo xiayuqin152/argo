@@ -717,3 +717,110 @@ func TestCodexNavigationMixedAssistantBlocks(t *testing.T) {
 		t.Errorf("around dropped assistant blocks: %+v err=%v", around.Records, err)
 	}
 }
+
+func TestReadChatUserTurnsClaudeCompactionLogicalParent(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("multi-compaction mid-turn preserves final answer", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "multi-compact.jsonl")
+		writeFile(t, path, strings.Join([]string{
+			`{"type":"user","uuid":"u1","message":{"role":"user","content":"Fix the bug"}}`,
+			`{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"role":"assistant","content":[{"type":"text","text":"Working on it"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"go test"}}]}}`,
+			`{"type":"user","uuid":"r1","parentUuid":"a1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}`,
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb1","parentUuid":null,"logicalParentUuid":"r1","compactMetadata":{"trigger":"auto"}}`,
+			`{"type":"user","uuid":"cs1","parentUuid":"cb1","isCompactSummary":true,"message":{"role":"user","content":"Summary 1"}}`,
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb2","parentUuid":null,"logicalParentUuid":"cs1","compactMetadata":{"trigger":"auto"}}`,
+			`{"type":"user","uuid":"cs2","parentUuid":"cb2","isCompactSummary":true,"message":{"role":"user","content":"Summary 2"}}`,
+			`{"type":"assistant","uuid":"a2","parentUuid":"cs2","message":{"role":"assistant","content":[{"type":"text","text":"Final compacted answer"}]}}`,
+		}, "\n")+"\n")
+
+		turns, _, err := ReadChatUserTurns(ctx, "claude", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(turns) != 1 || turns[0].NativeID != "u1" || turns[0].Answer != "Final compacted answer" {
+			t.Fatalf("turns = %+v, want 1 turn with Answer=%q", turns, "Final compacted answer")
+		}
+	})
+
+	t.Run("claimOrdinary falls back on logicalParentUuid with or without parentUuid", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			boundary string
+		}{
+			{"null parentUuid", `{"type":"system","subtype":"compact_boundary","uuid":"cb1","parentUuid":null,"logicalParentUuid":"u1"}`},
+			{"omitted parentUuid", `{"type":"system","subtype":"compact_boundary","uuid":"cb1","logicalParentUuid":"u1"}`},
+			{"nested prefix before type", `{"data":{},"type":"system","subtype":"compact_boundary","uuid":"cb1","parentUuid":null,"logicalParentUuid":"u1"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "direct-compact.jsonl")
+				writeFile(t, path, strings.Join([]string{
+					`{"type":"user","uuid":"u1","message":{"role":"user","content":"Summarize repo"}}`,
+					tc.boundary,
+					`{"type":"user","uuid":"cs1","parentUuid":"cb1","isCompactSummary":true,"message":{"role":"user","content":"Compacted"}}`,
+					`{"type":"assistant","uuid":"a2","parentUuid":"cs1","message":{"role":"assistant","content":"Direct compacted answer"}}`,
+				}, "\n")+"\n")
+
+				turns, _, err := ReadChatUserTurns(ctx, "claude", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(turns) != 1 || turns[0].NativeID != "u1" || turns[0].Answer != "Direct compacted answer" {
+					t.Fatalf("turns = %+v, want Answer=%q", turns, "Direct compacted answer")
+				}
+			})
+		}
+	})
+
+	t.Run("chunk-split logicalParentUuid and broken logicalParent isolation", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "chunk-split.jsonl")
+		// Position the chunk boundary (size - pageChunk) directly through the middle of
+		// `"logicalParentUuid"` so reverse-chunk scanning exercises the split-key path.
+		const splitPrefix = `"logicalPar`
+		const splitSuffix = `entUuid":"u1"}` + "\n"
+		afterSplit := strings.Join([]string{
+			`{"type":"user","uuid":"cs1","parentUuid":"cb1","isCompactSummary":true,"message":{"role":"user","content":"Summary 1"}}`,
+			`{"type":"assistant","uuid":"a1","parentUuid":"cs1","message":{"role":"assistant","content":"First answer"}}`,
+			`{"type":"user","uuid":"u2","message":{"role":"user","content":"Second turn"}}`,
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb2","parentUuid":null,"logicalParentUuid":"missing-ancestor"}`,
+			`{"type":"user","uuid":"cs2","parentUuid":"cb2","isCompactSummary":true,"message":{"role":"user","content":"Summary 2"}}`,
+			`{"type":"assistant","uuid":"a2","parentUuid":"cs2","message":{"role":"assistant","content":"Orphan compacted answer"}}`,
+		}, "\n") + "\n"
+		padNeed := pageChunk - len(splitSuffix) - len(afterSplit)
+		if padNeed < 0 {
+			t.Fatalf("unexpectedly small pageChunk: %d", pageChunk)
+		}
+		tailFiller := `{"type":"progress","uuid":"pad","data":"` + strings.Repeat("p", padNeed-len(`{"type":"progress","uuid":"pad","data":""}`+"\n")) + `"}` + "\n"
+		body := `{"type":"user","uuid":"u1","message":{"role":"user","content":"First turn"}}` + "\n" +
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb1",` + splitPrefix + splitSuffix +
+			tailFiller + afterSplit
+		if gotTail := len(splitSuffix) + len(tailFiller) + len(afterSplit); gotTail != pageChunk {
+			t.Fatalf("tail len = %d, want exact pageChunk %d", gotTail, pageChunk)
+		}
+		writeFile(t, path, body)
+
+		turns, _, err := ReadChatUserTurns(ctx, "claude", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(turns) != 2 || turns[0].Answer != "First answer" || turns[1].Answer != "" {
+			t.Fatalf("turns = %+v, want turn[0]=%q turn[1]=%q", turns, "First answer", "")
+		}
+	})
+
+	t.Run("mayHaveChatParent detects logicalParentUuid including split and escaped keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			frag string
+			want bool
+		}{
+			{`{"type":"system","logicalParentUuid":"r1"}`, true},
+			{`{"type":"system","logicalPar`, true},
+			{"{\"type\":\"system\",\"\\" + "u006cogicalParentUuid\":\"r1\"}", true},
+			{`{"type":"system","uuid":"cb1"}`, false},
+		} {
+			if got := mayHaveChatParent([]byte(tc.frag)); got != tc.want {
+				t.Errorf("mayHaveChatParent(%q) = %v, want %v", tc.frag, got, tc.want)
+			}
+		}
+	})
+}

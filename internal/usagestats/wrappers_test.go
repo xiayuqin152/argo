@@ -76,6 +76,8 @@ func TestSessionOf(t *testing.T) {
 	for _, tc := range []struct{ engine, path, want string }{
 		{"claude", "/c/projects/-w/0a1b2c3d-1111-2222-3333-444455556666.jsonl", "0a1b2c3d-1111-2222-3333-444455556666"},
 		{"claude", "/c/projects/-w/0a1b2c3d-1111-2222-3333-444455556666/subagents/agent-a1.jsonl", "0a1b2c3d-1111-2222-3333-444455556666"},
+		{"claude", "/c/projects/-w/0a1b2c3d-1111-2222-3333-444455556666/subagents/workflows/wf_1/agent-a1.jsonl", "0a1b2c3d-1111-2222-3333-444455556666"},
+		{"claude", "/c/projects/-w/0a1b2c3d-1111-2222-3333-444455556666/subagents/workflows/wf_1/journal.jsonl", ""},
 		{"codex", "/x/sessions/2026/11/02/rollout-2026-11-02T10-00-00-019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b.jsonl", "019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b"},
 		{"codex", "/x/sessions/2026/11/02/rollout-usage.jsonl", ""},
 		{"claude", "/c/projects/-w/notes.jsonl", ""},
@@ -446,5 +448,66 @@ func TestRunsForRecentTranscripts(t *testing.T) {
 	files = map[string]Home{sub: {Engine: "claude", Path: a}}
 	if got := RunsForTranscripts([]Run{bound}, files); got[sub].ID != bound.ID {
 		t.Errorf("lost subagent of linked root: %+v", got)
+	}
+}
+
+func TestClaudeWorkflowSubagentDiscoveryAndAttribution(t *testing.T) {
+	base := t.TempDir()
+	claude := filepath.Join(base, "claude")
+	dir := filepath.Join(claude, "projects", "-w")
+	const runSID = "cccccccc-0000-0000-0000-000000000001"
+	mainPath := filepath.Join(dir, runSID+".jsonl")
+	wfDir := filepath.Join(dir, runSID, "subagents", "workflows", "wf_1")
+	wfA1 := filepath.Join(wfDir, "agent-a1.jsonl")
+	wfA2 := filepath.Join(wfDir, "agent-a2.jsonl")
+	journal := filepath.Join(wfDir, "journal.jsonl")
+
+	writeFile(t, mainPath, claudeRecord("m1", "2026-11-02T10:00:00+08:00", "/work/proj-wf", "claude-opus-5-5", 100, 10, 0, 0))
+	writeFile(t, wfA1, claudeRecord("w1", "2026-11-02T10:01:00+08:00", "/work/proj-wf", "claude-opus-5-5", 40, 4, 0, 0))
+	writeFile(t, wfA2, claudeRecord("w2", "2026-11-02T10:02:00+08:00", "/work/proj-wf", "claude-opus-5-5", 30, 3, 0, 0))
+	// Non-transcript workflow journal must be excluded even if it looks like JSONL.
+	writeFile(t, journal, `{"type":"launched","runId":"wf_1"}`+"\n")
+
+	root := TranscriptRoot("claude", claude)
+	if !IsTranscript(root, wfA1) {
+		t.Fatalf("IsTranscript(%s) = false, want true", wfA1)
+	}
+	if IsTranscript(root, journal) {
+		t.Fatalf("IsTranscript(%s) = true, want false", journal)
+	}
+	listed := ListTranscripts("claude", claude)
+	if len(listed) != 3 {
+		t.Fatalf("ListTranscripts = %v, want 3 transcripts (excluding journal.jsonl)", listed)
+	}
+	for _, p := range listed {
+		if strings.HasSuffix(p, "journal.jsonl") {
+			t.Fatalf("ListTranscripts included workflow journal: %v", listed)
+		}
+	}
+
+	home := Home{Path: claude, Engine: "claude", Label: "Claude Code", Wrappers: []Wrapper{{Name: "dscc"}}}
+	run := Run{ID: "run-wf", Workspace: "ws1", CLI: "dscc", Engine: "claude", Sessions: []string{runSID}}
+	matched := RunsForTranscripts([]Run{run}, map[string]Home{wfA1: home, wfA2: home})
+	if matched[wfA1].ID != "run-wf" || matched[wfA2].ID != "run-wf" {
+		t.Fatalf("RunsForTranscripts missed workflow subagents: %+v", matched)
+	}
+
+	svc, err := New(Options{
+		StateFile: filepath.Join(t.TempDir(), "usage-stats.json"),
+		Location:  fixedNow().Location(),
+		Now:       fixedNow,
+		Homes:     []Home{home},
+		Runs:      func() ([]Run, error) { return []Run{run}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan(t, svc)
+	sum := svc.Summary(1)
+	if len(sum.ByCLI) != 1 || sum.ByCLI[0].Name != "dscc" || sum.ByCLI[0].Input != 170 || sum.ByCLI[0].Output != 17 || sum.ByCLI[0].Requests != 3 {
+		t.Fatalf("ByCLI misattributed workflow agents: %+v", sum.ByCLI)
+	}
+	if len(sum.ByAgent) != 1 || sum.ByAgent[0].Kind != "agent" || sum.ByAgent[0].Run != "run-wf" || sum.ByAgent[0].Input != 170 || sum.ByAgent[0].Requests != 3 {
+		t.Fatalf("ByAgent misattributed workflow agents as external: %+v", sum.ByAgent)
 	}
 }

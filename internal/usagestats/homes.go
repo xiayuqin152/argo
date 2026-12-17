@@ -210,6 +210,14 @@ func TranscriptRoot(engine, home string) string {
 	return filepath.Join(home, "sessions")
 }
 
+// isWorkflowJournal reports whether path ends in subagents/workflows/<run>/journal.jsonl,
+// which is Claude Code's Workflow tool event log rather than a model transcript.
+func isWorkflowJournal(path string) bool {
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(path)), "/")
+	n := len(parts)
+	return n >= 4 && parts[n-1] == "journal.jsonl" && parts[n-3] == "workflows" && parts[n-4] == "subagents"
+}
+
 // IsTranscript reports whether path, below root, is a transcript
 // ListTranscripts would list: a .jsonl file with no hidden name on the way.
 func IsTranscript(root, path string) bool {
@@ -222,7 +230,7 @@ func IsTranscript(root, path string) bool {
 			return false
 		}
 	}
-	return true
+	return !isWorkflowJournal(rel)
 }
 
 // TranscriptFile pairs a transcript with the stat used to select it.
@@ -344,7 +352,7 @@ func listTranscriptEntries(ctx context.Context, engine, home string) ([]Transcri
 			}
 			return nil
 		}
-		if !strings.HasSuffix(d.Name(), ".jsonl") || strings.HasPrefix(d.Name(), ".") {
+		if !strings.HasSuffix(d.Name(), ".jsonl") || strings.HasPrefix(d.Name(), ".") || isWorkflowJournal(rel) {
 			return nil
 		}
 		path := filepath.Join(root, rel)
@@ -370,18 +378,31 @@ func listTranscriptEntries(ctx context.Context, engine, home string) ([]Transcri
 }
 
 // SessionOf is the native session a transcript belongs to: a Claude
-// transcript is <session>.jsonl (its subagents live in <session>/subagents/),
+// transcript is <session>.jsonl (its subagents live below <session>/subagents/,
+// including Workflow agent transcripts under <session>/subagents/workflows/<run>/),
 // a Codex rollout ends in the session's uuid. "" when the name does not say.
 func SessionOf(engine, path string) string {
-	name := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	clean := filepath.Clean(path)
+	name := strings.TrimSuffix(filepath.Base(clean), ".jsonl")
 	if engine == "codex" {
 		if len(name) >= 36 && uuidLike(name[len(name)-36:]) {
 			return name[len(name)-36:]
 		}
 		return ""
 	}
-	if dir := filepath.Dir(path); filepath.Base(dir) == "subagents" {
-		name = filepath.Base(filepath.Dir(dir))
+	if isWorkflowJournal(clean) {
+		return ""
+	}
+	for dir := filepath.Dir(clean); ; dir = filepath.Dir(dir) {
+		parent := filepath.Dir(dir)
+		if filepath.Base(dir) == "subagents" {
+			if sid := filepath.Base(parent); uuidLike(sid) {
+				return sid
+			}
+		}
+		if parent == dir {
+			break
+		}
 	}
 	if uuidLike(name) {
 		return name

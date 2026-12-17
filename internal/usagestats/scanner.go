@@ -1570,21 +1570,44 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 			return map[string]*fileState{}
 		}
 	}
-	if c.Version != cacheVersion {
-		// The header needs rewriting even if every Claude cursor is reusable.
-		s.mu.Lock()
-		s.dirty = true
-		s.mu.Unlock()
-	}
+	dirty := c.Version != cacheVersion
 	for path, st := range c.Files {
-		// Older aggregates cannot identify which Codex calls were affected.
-		if st == nil || c.Version != cacheVersion && st.Engine == "codex" {
+		// Older aggregates cannot identify which Codex calls were affected,
+		// and previously poisoned Claude "<synthetic>" entries must rescan.
+		if st == nil || c.Version != cacheVersion && st.Engine == "codex" || hasSyntheticClaudeModel(st) {
 			delete(c.Files, path)
+			dirty = true
 			continue
 		}
 		st.Path = path
 	}
+	if dirty {
+		// The header or evicted entries need rewriting even if remaining cursors are reusable.
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
+	}
 	return c.Files
+}
+
+func hasSyntheticClaudeModel(st *fileState) bool {
+	if st == nil || st.Engine != "claude" {
+		return false
+	}
+	if st.Model == "<synthetic>" || st.Claude != nil && st.Claude.Model == "<synthetic>" {
+		return true
+	}
+	for _, b := range st.Buckets {
+		if b.Model == "<synthetic>" {
+			return true
+		}
+	}
+	for _, e := range st.Errors {
+		if e.Model == "<synthetic>" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) saveCache(files map[string]*fileState, tz string) error {

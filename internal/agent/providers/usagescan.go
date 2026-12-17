@@ -383,6 +383,10 @@ func (s *UsageScanner) claude(line []byte, out *[]NativeUsage) error {
 		model = r.Message.Model
 		contentRaw = r.Message.Content
 	}
+	synthetic := model == "<synthetic>"
+	if synthetic {
+		model = ""
+	}
 	key := firstString(msgIDStr, r.RequestID, r.UUID)
 	if model != "" {
 		s.model = model
@@ -394,7 +398,7 @@ func (s *UsageScanner) claude(line []byte, out *[]NativeUsage) error {
 		}
 		s.noteUpstreamError(when(r.Timestamp), firstString(model, s.model), key, r.Error, contentText(content), false)
 	}
-	if r.Message == nil || r.Message.Usage == nil {
+	if synthetic || r.IsAPIErrorMessage || r.Message == nil || r.Message.Usage == nil {
 		return nil
 	}
 	u := r.Message.Usage
@@ -590,6 +594,9 @@ type meterAttribution struct {
 // session_meta. Backfill may start at a copied model selection, leaving
 // the child's header as its only local context until the next turn.
 func newMeterAttribution(engine, path string, offset int64, model, cwd string) meterAttribution {
+	if engine == "claude" && model == "<synthetic>" {
+		model = ""
+	}
 	a := meterAttribution{model: model, cwd: cwd}
 	if engine != "codex" || offset == 0 {
 		return a
