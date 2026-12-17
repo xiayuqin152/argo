@@ -1880,9 +1880,9 @@ export class AgentChat {
       return;
     }
     const wasUnboundWritable = !!this.unboundWritable;
-    this.unboundWritable = null;
     if (this.identity || wasUnboundWritable) this.invalidateSession('session');
     else { this.source = ''; this.renderModel(); }
+    this.unboundWritable = null;
     this.notice.textContent = this.readNote = page.waiting; this.waiting = true; this.updateComposer();
     if (this.receipts && this.pending?.length) this.renderPending();
     this.rail?.syncVisibility?.();
