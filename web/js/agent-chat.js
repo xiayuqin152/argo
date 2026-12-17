@@ -1022,7 +1022,7 @@ export class AgentChat {
     this.selectionBar?.close?.();
     if (document.activeElement && (document.activeElement === this.stopBtn || document.activeElement === this.jump || document.activeElement === this.modelBtn || document.activeElement === this.bgActionBtn)) document.activeElement.blur?.();
     this.renderBackgroundStatus?.(null);
-    this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; if (this.stopAction) this.stopAction.disabled = false; this.answeredQuestion = this.unknownQuestion = this.askKey = null;
+    this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; if (this.stopAction) this.stopAction.disabled = false; this.answeredQuestion = this.answeredReviewID = this.answeredDialogFp = this.unknownQuestion = this.askKey = null;
     this.composerReplying = false;
     this.resumingError = false;
     this.queueView = null; this.queueExpanded = false; this.queueRenderKey = '';
@@ -3795,8 +3795,8 @@ export class AgentChat {
   }
   optionTone(label, idx) {
     const s = String(label || '').trim().toLowerCase();
-    if (/^(no|否|拒绝|取消|discard)\b/.test(s) || /^no[,.\s]/.test(s)) return 'deny';
-    if (idx === 0 && (/^(yes|是|允许|确认|继续|同意|提交)\b/.test(s) || /\(recommended\)|（推荐）/.test(s))) return 'affirm';
+    if (/^(?:no\b|discard\b|否|拒绝|取消)/.test(s) || /^no[,.\s]/.test(s)) return 'deny';
+    if (idx === 0 && (/^(?:yes\b|是|允许|确认|继续|同意|提交)/.test(s) || /\(recommended\)|（推荐）/.test(s))) return 'affirm';
     return '';
   }
   syncScreenDialogProbe(card, ask) {
@@ -3808,10 +3808,11 @@ export class AgentChat {
       this.dialogProbe?.abort();
       this.dialogProbe = null;
       this.dialogProbeKey = '';
+      this.answeredDialogFp = null;
       if (this.screenDialog) { this.screenDialog = null; }
       return;
     }
-    const probeKey = JSON.stringify([this.p?.id || '', ask?.questionID || '', card?.stateStartedAt || '', card?.activity || '']);
+    const probeKey = JSON.stringify([this.p?.id || '', ask?.questionID || '', card?.stateStartedAt || card?.stateAt || '', card?.activity || card?.stateText || '']);
     if (probeKey === this.dialogProbeKey) return;
     this.dialogProbe?.abort();
     this.dialogProbeKey = probeKey;
@@ -3821,6 +3822,9 @@ export class AgentChat {
       if (this.dialogProbe !== ctl || !this.sameSession(context)) return;
       this.dialogProbe = null;
       const next = res?.open && Array.isArray(res.menu?.options) && res.menu.options.length ? res.menu : null;
+      if (!next || (this.answeredDialogFp && next.fingerprint !== this.answeredDialogFp)) {
+        this.answeredDialogFp = null;
+      }
       if (JSON.stringify(this.screenDialog) !== JSON.stringify(next)) {
         this.screenDialog = next;
         this.askKey = null;
@@ -3838,6 +3842,7 @@ export class AgentChat {
         const info = res?.data || res;
         if (this.disposed || !this.sameSession(context) || !info || typeof info !== 'object') return;
         if (this.p?.info) this.p.info = { ...this.p.info, ...info };
+        this.dialogProbeKey = '';
         this.askKey = null;
         this.renderQuestion();
         bus.emit('agents');
@@ -3970,7 +3975,7 @@ export class AgentChat {
       if (this.cards.children?.length) this.cards.replaceChildren();
       return;
     }
-    const answered = ask?.questionID && ask.questionID === this.answeredQuestion;
+    const answered = ask?.questionID && (ask.questionID === this.answeredQuestion || ask.questionID === this.answeredReviewID);
     const unknown = ask?.questionID && ask.questionID === this.unknownQuestion;
     const key = JSON.stringify([this.identityKey, this.p.agent?.run, ask, answered, unknown, screenMenu, this.answeredDialogFp || '']);
     if (key === this.askKey) return;
@@ -4025,7 +4030,9 @@ export class AgentChat {
           if (!current()) return;
           if (receipt?.status !== 'sent' || receipt.id !== ask.questionID) throw new Error('回复状态未知，请到终端查看');
           this.answeredQuestion = ask.questionID;
+          this.answeredReviewID = receipt.submittedID || null;
           questionAnswered(run, ask.questionID, context.hostID);
+          if (receipt.submittedID) questionAnswered(run, receipt.submittedID, context.hostID);
           this.askKey = null; this.renderQuestion();
           this.refreshTerminalCardAfterDialog(context);
         } catch (e) {

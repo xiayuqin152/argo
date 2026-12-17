@@ -251,8 +251,11 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 			if getErr != nil {
 				return getErr
 			}
+			if (!info.InputAt.IsZero() && stepInfo.InputAt.IsZero()) || (info.Keyboard.ID != "" && stepInfo.Keyboard != info.Keyboard) {
+				return errStaleQuestion
+			}
 			for i := 1; i < len(steps); i++ {
-				cur, waitErr := s.waitReplyStep(ctx, info.ID, beforeOutputAt, stepInfo.InputAt, steps[i-1])
+				cur, waitErr := s.waitReplyStep(ctx, info.ID, beforeOutputAt, stepInfo.InputAt, info.Keyboard, steps[i-1])
 				if waitErr != nil {
 					return waitErr
 				}
@@ -262,7 +265,8 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 					return errStaleQuestion
 				}
 				beforeOutputAt = stepInfo.OutputAt
-				if err := s.writeAgentChecked(ctx, stepInfo, steps[i].data, true, func() error {
+				stepCtx := ptyd.WithKeyboard(ctx, stepInfo.Keyboard, stepInfo.InputAt)
+				if err := s.writeAgentChecked(stepCtx, stepInfo, steps[i].data, true, func() error {
 					if err := stepCheck(); err != nil {
 						return errStaleQuestion
 					}
@@ -277,6 +281,9 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 					}
 					if getErr != nil {
 						return getErr
+					}
+					if (!info.InputAt.IsZero() && next.InputAt.IsZero()) || (info.Keyboard.ID != "" && next.Keyboard != info.Keyboard) {
+						return errStaleQuestion
 					}
 					stepInfo = next
 				}
@@ -314,11 +321,17 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		}
 		return e.acknowledgeWaiting([]string{body.QuestionID})
 	})
+	var submittedReviewID string
 	if err == nil && needFollow {
 		// Still holding lockSubmitContext(ctx, body.Terminal) while waiting
 		// for Claude's TUI to render the Review page or next question.
 		if followSubmit {
-			_, err = s.finishReviewSubmit(ctx, run, body.Agent, followBase, info.ID, followEngine, followItems, followKeyboard, followAfter)
+			var submitted bool
+			submitted, err = s.finishReviewSubmit(ctx, run, body.Agent, followBase, info.ID, followEngine, followItems, followKeyboard, followAfter)
+			if err == nil && submitted {
+				submittedReviewID = itemID(followBase, len(followItems))
+				s.waitReviewDismiss(ctx, info.ID, followEngine, followItems)
+			}
 		} else if followIndex < len(followItems)-1 || followEngine == "claude" {
 			s.waitDialogAdvance(ctx, info.ID, followEngine, followItems, followIndex)
 		}
@@ -341,7 +354,11 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.agents.clearDialogPosition(run)
 		s.WakeAgents()
-		writeJSON(w, http.StatusOK, map[string]string{"id": body.QuestionID, "status": "sent"})
+		resp := map[string]string{"id": body.QuestionID, "status": "sent"}
+		if submittedReviewID != "" {
+			resp["submittedID"] = submittedReviewID
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 
@@ -380,7 +397,7 @@ func (s *Server) replySleep(ctx context.Context, d time.Duration) error {
 // Enter). It returns early once PTY OutputAt advances after the minimum wait,
 // skips wall-clock waits for mock PTYs without OutputAt timestamps, and aborts
 // immediately if the user typed into the terminal or the terminal exited.
-func (s *Server) waitReplyStep(ctx context.Context, termID string, beforeOutputAt, afterInputAt time.Time, step replyKeyStep) (ptyd.Info, error) {
+func (s *Server) waitReplyStep(ctx context.Context, termID string, beforeOutputAt, afterInputAt time.Time, expectedKeyboard ptyd.KeyboardState, step replyKeyStep) (ptyd.Info, error) {
 	checkInfo := func() (ptyd.Info, error) {
 		cur, err := s.PTY.GetContext(ctx, termID)
 		if ptyd.NotFound(err) {
@@ -393,6 +410,9 @@ func (s *Server) waitReplyStep(ctx context.Context, termID string, beforeOutputA
 			return ptyd.Info{}, errStaleQuestion
 		}
 		if !afterInputAt.IsZero() && !cur.InputAt.Equal(afterInputAt) {
+			return ptyd.Info{}, errStaleQuestion
+		}
+		if expectedKeyboard.ID != "" && cur.Keyboard != expectedKeyboard {
 			return ptyd.Info{}, errStaleQuestion
 		}
 		return cur, nil
@@ -521,7 +541,8 @@ func (s *Server) finishReviewSubmit(ctx context.Context, run, agent, base, termI
 		}
 		previous, hadClaim := claims[agent]
 		claimed := false
-		werr := s.writeAgentChecked(ctx, reviewInfo, []byte{'1'}, true, func() error {
+		reviewCtx := ptyd.WithKeyboard(ctx, reviewInfo.Keyboard, reviewInfo.InputAt)
+		werr := s.writeAgentChecked(reviewCtx, reviewInfo, []byte{'1'}, true, func() error {
 			pos, ok := s.dialogPositionContext(ctx, reviewInfo.ID, e.manifest.Profile.Engine, matched.Items)
 			if err := reviewPositionRefusal(pos, ok); err != nil {
 				return err
@@ -570,6 +591,28 @@ func (s *Server) finishReviewSubmit(ctx context.Context, run, agent, base, termI
 		return false, nil
 	}
 	return submitted, err
+}
+
+// waitReviewDismiss waits briefly after auto-submitting Review so Ink can clear
+// the Review screen before WakeAgents broadcasts the next snapshot.
+func (s *Server) waitReviewDismiss(ctx context.Context, termID, engine string, items []model.AskItem) {
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for {
+		pos, ok := s.dialogPositionContext(ctx, termID, engine, items)
+		if !ok || !pos.Review {
+			return
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			return
+		}
+		wait := replyPollInterval
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if s.replySleep(ctx, wait) != nil {
+			return
+		}
+	}
 }
 
 // waitDialogAdvance waits briefly for the CLI to paint the next question (or
