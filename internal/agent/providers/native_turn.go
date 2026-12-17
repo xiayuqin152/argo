@@ -140,14 +140,20 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.ready = false
 	t.used = time.Now()
 
 	info, err := os.Stat(s.Transcript)
 	if err != nil {
+		t.ready = false
 		return model.Agent{}, err
 	}
 	stamp := StampTranscript(info)
+	// A successful poll may have stopped before a partial final line.
+	// Preserve its start offset until new bytes actually arrive.
+	if t.ready && stamp == t.stamp {
+		return t.agent(), nil
+	}
+	t.ready = false
 	reset := stamp.Identity != t.stamp.Identity || stamp.Size < t.offset ||
 		(stamp.Size == t.stamp.Size && stamp != t.stamp) || stamp.Size-t.offset > NativeTurnBytes
 	if info.Size() > 0 && (reset || info.Size() != t.offset) {

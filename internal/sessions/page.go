@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"slices"
-	"strings"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
@@ -50,6 +49,83 @@ var (
 
 func hasEmbeddedImageMarker(b []byte) bool {
 	return bytes.Contains(b, chatImageMarker) || bytes.Contains(b, chatInputImageMarker) || bytes.Contains(b, chatDataImageMarker)
+}
+
+// DecodeChatRecord decodes a JSONL record without passing a dominant,
+// unescaped image string through encoding/json's scanner twice. Keep both
+// quotes, validate the envelope normally and restore the exact field. The
+// provider still validates the complete image. Other shapes decode as usual.
+func DecodeChatRecord(line []byte) (map[string]any, error) {
+	if img, _ := decodeImageEnvelope(line); img != nil {
+		return img.record, nil
+	}
+	var o map[string]any
+	err := json.Unmarshal(line, &o)
+	return o, err
+}
+
+type chatImageEnvelope struct {
+	record map[string]any
+	// sessionRawJSON aliases the input. Match the exact Claude source
+	// object, even with duplicate keys or unrelated images in this row.
+	sourceStart *byte
+	source      map[string]any
+}
+
+// Typed readers use the small envelope for metadata. The full object
+// goes to the provider for the original image validation and projection.
+func decodeImageEnvelope(line []byte) (*chatImageEnvelope, []byte) {
+	if len(line) <= 2*pageChunk || len(line) > maxChatImageRecord {
+		return nil, line
+	}
+	// An image larger than the rest of the record spans the midpoint.
+	mid := len(line) / 2
+	start := bytes.LastIndexByte(line[:mid], '"')
+	end := bytes.IndexByte(line[mid:], '"')
+	if start < 0 || end < 0 {
+		return nil, line
+	}
+	end += mid
+	body := line[start+1 : end]
+	if len(line)-len(body) > pageChunk {
+		return nil, line
+	}
+	prefix := line[:start]
+	if !bytes.Contains(prefix, []byte(`"source"`)) && !bytes.Contains(prefix, []byte(`"image_url"`)) && !bytes.Contains(prefix, []byte(`\u`)) {
+		return nil, line
+	}
+	for _, b := range body {
+		if b < ' ' || b >= 0x80 || b == '\\' {
+			return nil, line
+		}
+	}
+	small := append(line[:start+1:start+1], line[end:]...)
+	var record map[string]any
+	if json.Unmarshal(small, &record) != nil {
+		return nil, line
+	}
+	outer, key := "message", "data"
+	if record["type"] == "response_item" {
+		outer, key = "payload", "image_url"
+	}
+	blocks, _ := obj(record[outer])["content"].([]any)
+	parent := chatFieldStart(small, navSkipSpace(small, 0), outer)
+	pos := chatFieldStart(small, parent, "content") + 1
+	for _, raw := range blocks {
+		pos = navSkipSpace(small, pos)
+		block := obj(raw)
+		field := pos
+		if outer == "message" {
+			field = chatFieldStart(small, pos, "source")
+			block = obj(block["source"])
+		}
+		if block[key] == "" && chatFieldStart(small, field, key) == start {
+			block[key] = string(body)
+			return &chatImageEnvelope{record, &small[field], block}, small
+		}
+		pos = chatValueEnd(small, pos) + 1
+	}
+	return nil, line
 }
 
 func chatRecordHasEmbeddedImage(items []providers.ChatItem) bool {
@@ -150,35 +226,20 @@ func (p *Page) resolveReplays(ctx context.Context, f *os.File, engine string, pr
 			keys[r.Offset] = r.key
 		}
 	}
-	if err := keys.resolve(ctx, f, engine, p.chat, p.Size, preserve); err != nil {
+	if err := keys.resolvePage(ctx, f, replayWindow{p.Stamp, engine, p.chat, p.Size, preserve}); err != nil {
 		return err
 	}
 	p.filterReplays(keys)
-	return nil
-}
-
-// Navigation supplies projected prompt blocks without native records.
-func (p *Page) dedupDeliveriesAt(engine string, preserveOffset int64) {
-	keys := pageKeys{}
-	owners := messageOwners{}
-	for _, rec := range p.Records {
-		for _, it := range rec.Chat {
-			if id := chatUserPromptBaseID(engine, it); id != "" {
-				key := promptKey(id, it.PeerDelivery)
-				keys[rec.Offset] = key
-				owners.claim(key, rec.Offset)
-				break
-			}
-		}
-	}
-	keys.retainReplays(owners, preserveOffset)
-	p.filterReplays(keys)
+	return checkSnapshot(f, p.Stamp)
 }
 
 func (p *Page) filterReplays(replays pageKeys) {
 	out := p.Records[:0]
 	for _, rec := range p.Records {
 		if key, replayed := replays[rec.Offset]; replayed {
+			if key.call != "" {
+				continue
+			}
 			// A text replay does not consume independent tool blocks.
 			rec.Entries = nil
 			rec.Chat = slices.DeleteFunc(rec.Chat, func(it providers.ChatItem) bool {
@@ -193,21 +254,6 @@ func (p *Page) filterReplays(replays pageKeys) {
 	}
 	clear(p.Records[len(out):])
 	p.Records = out
-}
-
-func chatUserPromptBaseID(engine string, it providers.ChatItem) string {
-	if it.Type != "message" || it.Role != "user" {
-		return ""
-	}
-	// Only Claude appends a block index. Codex IDs are opaque.
-	if engine == "codex" {
-		return it.ID
-	}
-	if strings.HasPrefix(it.ID, "record:") {
-		return ""
-	}
-	base, _, _ := strings.Cut(it.ID, ":")
-	return base
 }
 
 // ReadPage reads the page that ends at before (0: the end of the file),
@@ -310,7 +356,7 @@ func (s Session) readPageAround(ctx context.Context, offset int64, chat bool) (P
 	if offset == 0 {
 		return s.readPageAfter(ctx, 0, PageMessages, chat, pageScanBytes)
 	}
-	f, _, size, err := s.openTranscript(ctx)
+	f, stamp, size, err := s.openTranscript(ctx)
 	if err != nil {
 		return Page{}, err
 	}
@@ -319,7 +365,7 @@ func (s Session) readPageAround(ctx context.Context, offset int64, chat bool) (P
 	if err := checkCursor(f, offset, size); err != nil {
 		return Page{}, err
 	}
-	before := Page{Start: offset, End: offset, Size: size, chat: chat, scanLimit: pageScanBytes}
+	before := Page{Start: offset, End: offset, Size: size, Stamp: stamp, chat: chat, scanLimit: pageScanBytes}
 	if err := readBackward(ctx, f, engine, &before, 6); err != nil {
 		return Page{}, err
 	}
@@ -347,6 +393,20 @@ func openTranscript(path string) (*os.File, int64, error) {
 // unfinished tail in cancellable chunks, using the opened file's stamp.
 func openTranscriptContext(ctx context.Context, path string) (*os.File, providers.TranscriptStamp, int64, error) {
 	return Session{Transcript: path}.openTranscript(ctx)
+}
+
+// A live transcript can grow during a read. A replacement, truncation or
+// same-size edit invalidates the offsets captured at open.
+func checkSnapshot(f *os.File, before providers.TranscriptStamp) error {
+	info, err := os.Stat(f.Name())
+	if err != nil {
+		return err
+	}
+	after := providers.StampTranscript(info)
+	if after != before && (after.Identity != before.Identity || after.Size <= before.Size) {
+		return ErrSourceChanged
+	}
+	return nil
 }
 
 // CheckRecord ties a read to the file in the published index. A live CLI
@@ -447,13 +507,19 @@ func CheckCursor(path string, offset int64) error {
 }
 
 // ReadRecordAt verifies that offset is a valid record start boundary in path
-// and reads only that single JSONL line, bounded to maxBytes.
-func ReadRecordAt(ctx context.Context, path string, offset int64, maxBytes int64) ([]byte, error) {
-	f, _, size, err := openTranscriptContext(ctx, path)
+// and reads only that single JSONL line, bounded to maxBytes. A path can
+// switch targets and back during a read, so return the opened file's version.
+func ReadRecordAt(ctx context.Context, path string, offset int64, maxBytes int64) ([]byte, providers.TranscriptStamp, error) {
+	f, stamp, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
-		return nil, err
+		return nil, stamp, err
 	}
 	defer f.Close()
+	line, err := readRecordLine(ctx, f, size, offset, maxBytes)
+	return line, stamp, err
+}
+
+func readRecordLine(ctx context.Context, f *os.File, size, offset, maxBytes int64) ([]byte, error) {
 	if err := checkCursor(f, offset, size); err != nil {
 		return nil, err
 	}
@@ -463,39 +529,35 @@ func ReadRecordAt(ctx context.Context, path string, offset int64, maxBytes int64
 	if maxBytes <= 0 {
 		maxBytes = maxChatImageRecord
 	}
-	rem := size - offset
-	limit := min(rem, maxBytes+1)
-	const chunkSize = 64 << 10
-	buf := make([]byte, min(limit, chunkSize))
-	var out []byte
-	pos := offset
-	for int64(len(out)) < limit {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		want := min(int64(len(buf)), limit-int64(len(out)))
-		n, err := f.ReadAt(buf[:want], pos)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, err
-		}
-		if n == 0 {
+	// Find the end before allocating a large image record. Small records
+	// are already entirely in the boundary reader's buffer.
+	if size-offset > maxBytes {
+		size = offset + maxBytes + 1
+	}
+	r := boundedChatReader{ctx: ctx, f: f, size: size, recordStart: -1}
+	defer r.release()
+	end, err := r.boundary(offset, true)
+	if err != nil {
+		return nil, err
+	}
+	if end-offset > maxBytes {
+		return nil, ErrRecordTooLarge
+	}
+	if offset == r.base {
+		if r.buf[end-offset-1] != '\n' {
 			return nil, ErrBadCursor
 		}
-		chunk := buf[:n]
-		if i := bytes.IndexByte(chunk, '\n'); i >= 0 {
-			out = append(out, chunk[:i+1]...)
-			if int64(len(out)) > maxBytes {
-				return nil, ErrRecordTooLarge
-			}
-			return out, nil
-		}
-		out = append(out, chunk...)
-		pos += int64(n)
-		if int64(len(out)) > maxBytes {
-			return nil, ErrRecordTooLarge
-		}
+		return bytes.Clone(r.buf[:end-offset]), nil
 	}
-	return nil, ErrBadCursor
+	line, err := readChatSpan(ctx, f, offset, end)
+	if err != nil {
+		return nil, err
+	}
+	// A concurrent rewrite may have moved the boundary between the two reads.
+	if bytes.IndexByte(line, '\n') != len(line)-1 {
+		return nil, ErrBadCursor
+	}
+	return line, nil
 }
 
 // checkCursor accepts 0, the end, or an offset right after a newline: a
@@ -528,8 +590,7 @@ func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRec
 	if p.nav && len(line) <= maxRecord {
 		return decodeNavPageRecord(engine, p.navRole, start, line)
 	}
-	var o map[string]any
-	err := json.Unmarshal(line, &o)
+	o, err := DecodeChatRecord(line)
 	if p.chat {
 		var items []providers.ChatItem
 		if err == nil {
@@ -570,10 +631,7 @@ func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRec
 			entries[i].NativeID = providers.ChatItemID(engine, entries[i].NativeID, start)
 		}
 	}
-	rec := PageRecord{Offset: start, Entries: entries, Steps: steps}
-	if len(entries) > 0 {
-		rec.key = historyKey(engine, o, entries[0])
-	}
+	rec := PageRecord{Offset: start, Entries: entries, Steps: steps, key: historyKey(engine, o, entries, steps)}
 	return rec, true, nil
 }
 

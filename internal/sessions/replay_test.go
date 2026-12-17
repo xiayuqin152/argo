@@ -1,12 +1,205 @@
 package sessions
 
 import (
+	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestChatReplaySharedAcrossWindows(t *testing.T) {
+	const answer = `{"type":"assistant","uuid":"a","message":{"content":"answer"}}` + "\n"
+	padding := strings.Repeat(`{"type":"progress","data":"`+strings.Repeat("x", 128)+"\"}\n", 2048)
+	path := filepath.Join(t.TempDir(), "chat.jsonl")
+	writeFile(t, path, padding+answer+answer)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := int64(len(padding) + len(answer))
+	cursor := fmt.Sprintf("%d:0", at)
+	first, err := ReadChatPageAfter(t.Context(), "claude", path, at)
+	if err != nil || len(first.Records) != 0 || first.End != info.Size() {
+		t.Fatalf("first read: %+v %v", first, err)
+	}
+	// The second window has enough time for its page, not the 2048 prior records.
+	short := &boundedCancelSequenceContext{Context: t.Context(), remaining: 128}
+	second, err := ReadBoundedChatPage(short, "claude", path, cursor, "after", boundedIdentity())
+	if err != nil || len(second.Items) != 0 || second.Size != first.Size {
+		t.Fatalf("repeat scan: %+v %v", second, err)
+	}
+	if around := boundedPage(t, "claude", path, cursor, "around"); len(around.Items) != 1 {
+		t.Fatal("around lost its selected replay")
+	}
+
+	// Change only the earlier ID, keeping the path, inode, mtime and page
+	// keys identical. Then truncate and grow past the old EOF in one write.
+	other := strings.Replace(answer, `"a"`, `"b"`, 1)
+	for i, prefix := range []string{other, answer} {
+		writeFile(t, path, padding+prefix+answer+strings.Repeat("\n", i))
+		if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		p, err := ReadChatPageAfter(t.Context(), "claude", path, at)
+		if err != nil || len(p.Records) != 1-i || p.End != info.Size()+int64(i) {
+			t.Fatalf("rewrite %d: %+v %v", i, p, err)
+		}
+	}
+}
+
+type replayContext struct {
+	context.Context
+	scan, wait chan struct{}
+}
+
+func (c *replayContext) Err() error {
+	if c.scan != nil {
+		close(c.scan)
+		c.scan = nil
+		<-c.Context.Done()
+	}
+	return c.Context.Err()
+}
+
+func (c *replayContext) Done() <-chan struct{} {
+	if c.wait != nil {
+		close(c.wait)
+		c.wait = nil
+	}
+	return c.Context.Done()
+}
+
+func TestChatReplayConcurrentCancellation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chat.jsonl")
+	const answer = `{"type":"assistant","uuid":"a","message":{"content":"answer"}}` + "\n"
+	other := strings.Replace(answer, `"a"`, `"b"`, 1)
+	writeFile(t, path, strings.Repeat(" ", pageChunk)+"\n"+answer+answer+other)
+	f, stamp, size, err := openTranscriptContext(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := stamp.WaitStable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	next := size - int64(len(other))
+	at := next - int64(len(answer))
+	read := func(ctx context.Context) <-chan error {
+		result := make(chan error, 1)
+		go func() {
+			keys := pageKeys{at: {kind: "assistant", id: "a"}, next: {kind: "assistant", id: "b"}}
+			err := keys.resolvePage(ctx, f, replayWindow{stamp, "claude", true, size, -1})
+			if err == nil && (len(keys) != 1 || keys[at].id != "a") {
+				err = errors.New("incorrect replay after cancelled scan")
+			}
+			result <- err
+		}()
+		return result
+	}
+	leader, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	scanning, waiting := make(chan struct{}), make(chan struct{})
+	first := read(&replayContext{Context: leader, scan: scanning})
+	select {
+	case <-scanning:
+	case err := <-first:
+		t.Fatalf("reader skipped scan: %v", err)
+	}
+	follower := read(&replayContext{Context: t.Context(), wait: waiting})
+	select {
+	case <-waiting:
+	case err := <-follower:
+		t.Fatalf("reader did not join in-flight scan: %v", err)
+	}
+	cancelled, stop := context.WithCancel(t.Context())
+	stop()
+	if err := <-read(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter: %v", err)
+	}
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled scan: %v", err)
+	}
+	if err := <-follower; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCodexReplayAcrossPageBoundary(t *testing.T) {
+	const answer = `{"type":"response_item","payload":{"type":"message","role":"assistant","content":"same"}}` + "\n"
+	const event = `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a","content":"same"}}}` + "\n"
+	const prompt = `{"type":"response_item","payload":{"type":"message","role":"user","content":"next"}}` + "\n"
+	named := strings.Replace(answer, `"role"`, `"id":"a","role"`, 1)
+	padding := strings.Repeat(" ", pageHead) + "\n"
+	for _, tc := range []struct {
+		name, earlier, page string
+		want                int
+	}{
+		{"pair after cursor", named + prompt, answer + event, 0},
+		{"pair across cursor", named + prompt + event, answer, 0},
+		{"escaped key", strings.Replace(named, `"id"`, "\"i\\u0064\"", 1) + prompt, answer + event, 0},
+		{"escaped ID", strings.Replace(named, `"a"`, "\"\\u0061\"", 1) + prompt, answer + event, 0},
+		{"distant pair", named + prompt + event + padding, answer, 0},
+		{"consumed pair", prompt + answer + event, answer, 1},
+		{"page-local replay", prompt, answer + event + answer + event, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "chat.jsonl")
+			prefix := padding + tc.earlier
+			writeFile(t, path, prefix+tc.page)
+			at := int64(len(prefix))
+			for _, chat := range []bool{true, false} {
+				p, err := readPageAfterBudget(t.Context(), "codex", path, at, PageMessages, chat, pageScanBytes)
+				if err != nil || len(p.Records) != tc.want || p.End != at+int64(len(tc.page)) {
+					t.Fatalf("chat=%v records=%d end=%d err=%v", chat, len(p.Records), p.End, err)
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeToolRecordReplay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tools.jsonl")
+	data := base64.StdEncoding.EncodeToString(makeSessionsTestPNG(t, 2, 3, false))
+	call := func(uuid string) string {
+		return fmt.Sprintf(`{"type":"assistant","uuid":%q,"message":{"content":[{"type":"tool_use","id":"same","name":"Read"}]}}`+"\n", uuid)
+	}
+	receipt := func(parent string, failed bool) string {
+		return fmt.Sprintf(`{"type":"user","uuid":"r","parentUuid":%q,"toolUseResult":{"success":%t},"message":{"content":[{"type":"tool_result","tool_use_id":"same","content":[{"type":"image","source":{"type":"base64","data":%q}}]}]}}`+"\n", parent, !failed, data)
+	}
+	first := call("a") + receipt("a", true)
+	writeFile(t, path, first+call("b")+first+receipt("b", false))
+	start := int64(len(first))
+	p, err := ReadPageAfter(t.Context(), "claude", path, start, PageMessages)
+	if _, steps := p.Entries(); err != nil || len(steps) != 1 {
+		t.Errorf("history repeated old call: steps=%d err=%v", len(steps), err)
+	}
+	p, err = ReadChatPageAfter(t.Context(), "claude", path, start)
+	if err != nil || len(p.Records) != 2 || p.Records[1].Chat[0].Failed || len(p.Records[1].Chat[0].Images) != 1 {
+		t.Errorf("chat repeated old call or image: records=%d err=%v", len(p.Records), err)
+	}
+	for _, forward := range []bool{false, true} {
+		items, _ := walkBounded(t, "claude", path, forward)
+		if len(items) != 4 || !items[1].Failed || items[3].Failed || len(items[1].Images) != 1 || len(items[3].Images) != 1 {
+			t.Errorf("bounded repeated old call or image: forward=%v items=%d", forward, len(items))
+		}
+	}
+	// A single delegation emits both a display entry and a step.
+	task := strings.Replace(call("delegate"), `"name":"Read"`, `"name":"Task","input":{"description":"inspect"}`, 1)
+	writeFile(t, path, task+task)
+	p, err = ReadPage(t.Context(), "claude", path, 0, PageMessages)
+	if entries, steps := p.Entries(); err != nil || len(steps) != 1 || len(entries) != 1 {
+		t.Errorf("repeated delegation: steps=%d entries=%d err=%v", len(steps), len(entries), err)
+	}
+	if records, _, err := ReadAll(t.Context(), "claude", path); err != nil || len(records) != 1 || len(records[0].Steps) != 1 {
+		t.Errorf("exported delegation: records=%d err=%v", len(records), err)
+	}
+}
 
 func TestTranscriptReplayChatPages(t *testing.T) {
 	const answer = `{"type":"response_item","payload":{"type":"message","role":"assistant","id":":a:n:1","content":"same"}}` + "\n"
@@ -162,4 +355,50 @@ func TestCodexReplayMessageKinds(t *testing.T) {
 			t.Fatalf("appended prompt replay: %v err=%v", rows, err)
 		}
 	}
+}
+
+func BenchmarkCodexChatReplay(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "codex-double-8k.jsonl")
+	var sb strings.Builder
+	sb.WriteString(`{"type":"session_meta","payload":{"id":"bench","cwd":"/work"}}` + "\n")
+	for i := range 4000 {
+		fmt.Fprintf(&sb, `{"type":"event_msg","payload":{"type":"task_started","turn_id":"t%d"}}`+"\n", i)
+		fmt.Fprintf(&sb, `{"type":"response_item","payload":{"type":"message","role":"user","id":"u%d","content":"question %d %s"}}`+"\n", i, i, strings.Repeat("q", 64))
+		fmt.Fprintf(&sb, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":"answer %d %s"}}`+"\n", i, strings.Repeat("a", 96))
+		fmt.Fprintf(&sb, `{"type":"event_msg","payload":{"type":"item_completed","turn_id":"t%d","item":{"type":"AgentMessage","id":"m%d","phase":"final","content":[{"type":"Text","text":"answer %d %s"}]}}}`+"\n", i, i, i, strings.Repeat("a", 96))
+		fmt.Fprintf(&sb, `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t%d"}}`+"\n", i)
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0600); err != nil {
+		b.Fatal(err)
+	}
+	ctx := b.Context()
+	b.Run("TailPage", func(b *testing.B) {
+		for b.Loop() {
+			p, err := ReadChatPage(ctx, "codex", path, 0)
+			if err != nil || len(p.Records) == 0 {
+				b.Fatalf("ReadChatPage: records=%d err=%v", len(p.Records), err)
+			}
+		}
+	})
+	b.Run("Seq8Pages", func(b *testing.B) {
+		for b.Loop() {
+			var cursor int64
+			for range 8 {
+				p, err := ReadChatPage(ctx, "codex", path, cursor)
+				if err != nil || len(p.Records) == 0 {
+					b.Fatalf("ReadChatPage(%d): records=%d err=%v", cursor, len(p.Records), err)
+				}
+				cursor = p.Start
+			}
+		}
+	})
+	b.Run("BoundedTail", func(b *testing.B) {
+		id := boundedIdentity()
+		for b.Loop() {
+			p, err := ReadBoundedChatPage(ctx, "codex", path, "", "before", id)
+			if err != nil || len(p.Items) == 0 {
+				b.Fatalf("ReadBoundedChatPage: items=%d err=%v", len(p.Items), err)
+			}
+		}
+	})
 }

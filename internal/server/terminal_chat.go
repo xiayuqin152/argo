@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -1003,6 +1005,20 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 
 const maxChatImageRecordBytes = 28 << 20
 
+// An equal-length edit with a restored mtime can also reproduce ctime
+// within one Linux clock tick. Only a cache miss needs to wait it out.
+func waitChatStamps(ctx context.Context, stamps ...fileStamp) error {
+	for _, st := range stamps {
+		if st.ok {
+			stamp := providers.TranscriptStamp{CTime: time.Unix(st.ctimeSec, st.ctimeNsec).UnixNano()}
+			if err := stamp.WaitStable(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
+
 // terminalUserTurns exposes up to the latest 200 deduplicated real user turns
 // for both managed and unmanaged Claude/Codex terminals, with strong ETag / 304
 // conditional caching and without leaking raw transcript paths.
@@ -1033,6 +1049,10 @@ func (s *Server) terminalUserTurns(w http.ResponseWriter, r *http.Request) {
 	}
 	if body, etag, ok := s.userTurns.get(origin, path, transcriptBefore, autoBefore); ok {
 		writeConditionalJSONBytes(w, r, body, etag)
+		return
+	}
+	if err := waitChatStamps(r.Context(), transcriptBefore, autoBefore); err != nil {
+		fail(w, err)
 		return
 	}
 	turns, size, err := chatReadUserTurns(r.Context(), origin.Engine, path)
@@ -1097,19 +1117,129 @@ func (s *Server) terminalUserTurns(w http.ResponseWriter, r *http.Request) {
 	writeConditionalJSONBytes(w, r, b, etag)
 }
 
+// Only validated embedded images have a transcript-only lifetime. Referenced
+// files must go through the record, scope and file checks on every request.
+type chatImageKey struct {
+	origin                     terminalAgentIdentity
+	terminal, transcript, item string
+	offset                     int64
+	index                      int
+	stamp                      providers.TranscriptStamp
+}
+
+type chatImageTag struct {
+	mime, etag string
+}
+
+const maxChatImageTags = 64
+
+type chatImageCache struct {
+	mu   sync.RWMutex
+	tags map[chatImageKey]chatImageTag
+	hits atomic.Uint64
+	puts atomic.Uint64
+}
+
+// chatImages retains only embedded image validators, never the image data.
+var chatImages chatImageCache
+
+func (c *chatImageCache) match(key chatImageKey, etag string) (chatImageTag, bool) {
+	if etag == "" {
+		return chatImageTag{}, false
+	}
+	c.mu.RLock()
+	tag, ok := c.tags[key]
+	c.mu.RUnlock()
+	// Leave ETag lists to the full ServeContent path.
+	if ok && (etag == "*" || strings.TrimPrefix(etag, "W/") == tag.etag) {
+		c.hits.Add(1)
+		return tag, true
+	}
+	return chatImageTag{}, false
+}
+
+func (c *chatImageCache) put(key chatImageKey, opened providers.TranscriptStamp, tag chatImageTag) {
+	// Both path snapshots and the descriptor that supplied the record must agree,
+	// and the stamp must already be older than the current filesystem clock tick.
+	if key.stamp.Size == 0 || !key.stamp.Stable() || opened != key.stamp || chatImageStamp(key.transcript) != opened {
+		return
+	}
+	// Do not retain an entire request URL through its path or query substrings.
+	if len(key.terminal)+len(key.item) > 1024 {
+		return
+	}
+	key.terminal = strings.Clone(key.terminal)
+	key.transcript = strings.Clone(key.transcript)
+	key.item = strings.Clone(key.item)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tags == nil {
+		c.tags = make(map[chatImageKey]chatImageTag)
+	}
+	if _, exists := c.tags[key]; !exists && len(c.tags) >= maxChatImageTags {
+		for old := range c.tags {
+			delete(c.tags, old)
+			break
+		}
+	}
+	c.tags[key] = tag
+	c.puts.Add(1)
+}
+
+func (c *chatImageCache) clear() {
+	c.mu.Lock()
+	clear(c.tags)
+	c.mu.Unlock()
+}
+
+func (c *chatImageCache) size() int {
+	c.mu.RLock()
+	n := len(c.tags)
+	c.mu.RUnlock()
+	return n
+}
+
+func chatImageStamp(path string) providers.TranscriptStamp {
+	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+		return providers.StampTranscript(info)
+	}
+	return providers.TranscriptStamp{}
+}
+
+func (tag chatImageTag) serve(w http.ResponseWriter, r *http.Request, data []byte) {
+	if r.Context().Err() != nil {
+		return
+	}
+	w.Header().Set("Content-Type", tag.mime)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", "inline")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("ETag", tag.etag)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+}
+
 // terminalChatImage serves either an embedded native base64 image block (Mode A:
 // offset + item + index) or a local image file genuinely referenced by that
 // exact transcript record (Mode B: offset + path).
 func (s *Server) terminalChatImage(w http.ResponseWriter, r *http.Request) {
+	if r.Context().Err() != nil {
+		return
+	}
 	query := r.URL.Query()
-	expected := query.Get("session")
-	id := r.PathValue("id")
-	origin, transcriptPath, err := s.chatSource(id, expected)
+	origin, transcriptPath, err := s.chatSource(r.PathValue("id"), query.Get("session"))
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	if expected != "" && expected != origin.Session {
+	s.serveChatImage(w, r, query, origin, transcriptPath)
+}
+
+func (s *Server) serveChatImage(w http.ResponseWriter, r *http.Request, query url.Values, origin terminalAgentIdentity, transcriptPath string) {
+	if r.Context().Err() != nil {
+		return
+	}
+	if expected := query.Get("session"); expected != "" && expected != origin.Session {
 		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
 		return
 	}
@@ -1137,7 +1267,9 @@ func (s *Server) terminalChatImage(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("必须提供 item+index 或 path 中的一种参数"))
 		return
 	}
+	ctx := r.Context()
 	var imgIndex int
+	var key chatImageKey
 	if modeA {
 		if itemParam == "" || indexParam == "" {
 			fail(w, invalid("item 和 index 参数必须同时提供"))
@@ -1148,6 +1280,22 @@ func (s *Server) terminalChatImage(w http.ResponseWriter, r *http.Request) {
 			fail(w, invalid("index 必须是非负整数"))
 			return
 		}
+		// A same-size edit in the current filesystem clock tick can keep
+		// both timestamps. Reuse only stable versions and wait on a fresh miss.
+		if stamp := chatImageStamp(transcriptPath); stamp.Size > 0 {
+			key = chatImageKey{origin: origin, terminal: r.PathValue("id"), transcript: transcriptPath,
+				item: itemParam, offset: offset, index: imgIndex, stamp: stamp}
+			if stamp.Stable() {
+				if tag, ok := chatImages.match(key, r.Header.Get("If-None-Match")); ok {
+					// A known match needs no body. ServeContent still applies
+					// If-Match precedence and strips representation headers.
+					tag.serve(w, r, nil)
+					return
+				}
+			} else if err := stamp.WaitStable(ctx); err != nil {
+				return
+			}
+		}
 	} else {
 		if !filepath.IsAbs(pathParam) || strings.ContainsRune(pathParam, 0) || !utf8.ValidString(pathParam) {
 			fail(w, invalid("path 必须是有效的绝对路径"))
@@ -1155,7 +1303,10 @@ func (s *Server) terminalChatImage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	line, err := sessions.ReadRecordAt(r.Context(), transcriptPath, offset, maxChatImageRecordBytes)
+	line, opened, err := sessions.ReadRecordAt(ctx, transcriptPath, offset, maxChatImageRecordBytes)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, sessions.ErrBadCursor):
@@ -1169,12 +1320,15 @@ func (s *Server) terminalChatImage(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	var record map[string]any
-	if json.Unmarshal(line, &record) != nil {
+	record, err := sessions.DecodeChatRecord(line)
+	if err != nil {
 		writeError(w, http.StatusNotFound, errors.New("会话记录不包含有效图片"))
 		return
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	if modeA {
 		mimeType, data, ok := providers.ExtractChatImage(origin.Engine, record, offset, itemParam, imgIndex)
 		if !ok || len(data) == 0 {
@@ -1185,21 +1339,27 @@ func (s *Server) terminalChatImage(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnsupportedMediaType, errors.New("不是支持的栅格图片类型"))
 			return
 		}
-		w.Header().Set("Content-Type", mimeType)
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Disposition", "inline")
-		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
-		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-		w.Header().Set("ETag", formatStrongETag(sha256.Sum256(data)))
-		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+		tag := chatImageTag{mimeType, formatStrongETag(sha256.Sum256(data))}
+		if ctx.Err() != nil {
+			return
+		}
+		chatImages.put(key, opened, tag)
+		tag.serve(w, r, data)
 		return
 	}
 
-	info, err := s.PTY.Get(id)
+	info, err := s.PTY.GetContext(ctx, r.PathValue("id"))
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		fail(w, err)
 		return
 	}
+	s.serveReferencedChatImage(w, r, info, origin.Engine, record, pathParam)
+}
+
+func (s *Server) serveReferencedChatImage(w http.ResponseWriter, r *http.Request, info ptyd.Info, engine string, record map[string]any, pathParam string) {
 	var verifiedCand string
 	var aliasRoots []string
 	scope, err := s.artifactScope(info, func(real string) (bool, error) {
@@ -1210,15 +1370,18 @@ func (s *Server) terminalChatImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	aliasRoots = trustedAliasRoots(scope)
-	recordCwd := providers.ChatRecordCWD(origin.Engine, record)
+	recordCwd := providers.ChatRecordCWD(engine, record)
 	var ok bool
-	verifiedCand, ok = verifyChatRecordImagePath(origin.Engine, record, recordCwd, pathParam, aliasRoots)
+	verifiedCand, ok = verifyChatRecordImagePath(engine, record, recordCwd, pathParam, aliasRoots)
 	if !ok {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		apierr.Write(w, http.StatusForbidden, artifact.ErrForbidden)
 		return
 	}
 	f, err := artifact.Read(verifiedCand, scope, true)
+	if r.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		if !errors.Is(err, artifact.ErrForbidden) {
 			if real, rerr := filepath.EvalSymlinks(verifiedCand); rerr == nil && !sameNoSymlinkPath(verifiedCand, real, aliasRoots) {
