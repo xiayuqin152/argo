@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"loom/internal/paths"
@@ -56,9 +57,22 @@ func (t Target) Attachable(v int) bool {
 
 // Probe runs exe version --json.
 func Probe(exe string) (Target, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	return ProbeContext(context.Background(), exe)
+}
+
+// ProbeContext bounds the version check by both the caller and the probe timeout.
+func ProbeContext(ctx context.Context, exe string) (Target, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, exe, "version", "--json").Output()
+	// A wrapper's children can keep the output pipes open after it exits.
+	cmd := exec.CommandContext(ctx, exe, "version", "--json")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err := ctx.Err(); err != nil {
+		return Target{}, err
+	}
 	if err != nil {
 		return Target{}, err
 	}

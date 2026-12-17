@@ -582,7 +582,7 @@ func (b *hcBackend) publishDocTitle(ch hcDocTitle) {
 	target.mu.Unlock()
 	b.docMu.Unlock()
 	if emit {
-		s.publish(Event{Type: "title", ID: termID, Title: title, Source: herdrcore.HerdrAppDocName})
+		s.publishFrom(target, Event{Type: "title", ID: termID, Title: title, Source: herdrcore.HerdrAppDocName})
 	}
 }
 
@@ -1578,6 +1578,7 @@ func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal, st
 	}
 	t.titleSig = titleSignature(t.meta.Title)
 	s.terms[id] = t
+	s.publishLocked(Event{Type: "created", ID: id})
 	s.mu.Unlock()
 	if stale != nil {
 		stale.detaching.Store(true)
@@ -1587,7 +1588,6 @@ func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal, st
 	go t.readLoop()
 	go t.waitLoop()
 	go t.inputLoop()
-	s.publish(Event{Type: "created", ID: t.meta.ID})
 	return nil
 }
 
@@ -1962,7 +1962,7 @@ func (s *hcSession) fetchFinalScreenIfEmpty() {
 	if s.sawOutput {
 		return
 	}
-	rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	rctx, rcancel := context.WithTimeout(s.ctx, 2*time.Second)
 	defer rcancel()
 	got, err := s.fc.TerminalGet(rctx, s.addr)
 	if err != nil || !s.matchesTerminal(got) || (s.external && got.State != "finished") {
@@ -1977,11 +1977,15 @@ func (s *hcSession) loadFinalScreen(ctx context.Context, got *herdrcore.Terminal
 		synth = append(synth, ("\x1b]0;" + got.Title + "\x07")...)
 	}
 	if readRes, rerr := s.fc.TerminalRead(ctx, s.addr, hcAttachHistoryLines); rerr == nil && readRes.Text != "" {
-		text := strings.ReplaceAll(readRes.Text, "\n", "\r\n")
-		if !strings.HasSuffix(text, "\r\n") {
-			text += "\r\n"
+		// terminal.read carries no identity. The address may have been
+		// reused since the get that supplied the exit status.
+		if current, err := s.fc.TerminalGet(ctx, s.addr); err == nil && s.matchesTerminal(current) {
+			text := strings.ReplaceAll(readRes.Text, "\n", "\r\n")
+			if !strings.HasSuffix(text, "\r\n") {
+				text += "\r\n"
+			}
+			synth = append(synth, text...)
 		}
-		synth = append(synth, text...)
 	}
 	if len(synth) > 0 {
 		if s.readOff == len(s.readBuf) {

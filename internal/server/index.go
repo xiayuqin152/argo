@@ -252,9 +252,6 @@ func indexedPath(ctx context.Context, draft string) index.ResolvePath {
 				return ""
 			}
 		}
-		if st, err := os.Lstat(path); err != nil || !st.Mode().IsRegular() {
-			return ""
-		}
 		return file.Real
 	}
 }

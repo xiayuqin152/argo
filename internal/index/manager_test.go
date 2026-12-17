@@ -1510,9 +1510,9 @@ func TestSearchSymbolsBatches(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	_, err = searchSymbols(ctx, snaps, "Shared", 1, func(_, path string) string {
+	_, err = searchSymbols(ctx, snaps, "Shared", 1, func(root string, f *fileData) string {
 		cancel()
-		return path
+		return filepath.Join(root, f.path)
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel during search: %v", err)
@@ -1535,8 +1535,9 @@ func TestSearchSymbolsResolveFinalFiles(t *testing.T) {
 		{"/r/b.go", []string{"HitA", "HitC", "HitZ"}, 3},
 	} {
 		var calls atomic.Int32
-		got, err := searchSymbols(t.Context(), []rootSnap{{"/r", s}}, "Hit", 3, func(_, path string) string {
+		got, err := searchSymbols(t.Context(), []rootSnap{{"/r", s}}, "Hit", 3, func(root string, f *fileData) string {
 			calls.Add(1)
+			path := filepath.Join(root, f.path)
 			if path == tc.missing {
 				return ""
 			}
@@ -1747,9 +1748,9 @@ func TestDefinitionLimitKeepsLateMatchesAndStableTies(t *testing.T) {
 		{root: "/r", snap: &snapshot{files: []*fileData{near}}},
 	}
 	resolved := 0
-	resolve := func(_, path string) string {
+	resolve := func(root string, f *fileData) string {
 		resolved++
-		return path
+		return filepath.Join(root, f.path)
 	}
 	got, err := findDefinitions(t.Context(), snaps, "/r/z/use.go", []byte("package z\nfunc Open() {}\n"), 2, 6, MaxDefinitions, resolve)
 	if err != nil || len(got) != MaxDefinitions || got[0].Path != "/r/z/near.go" || got[1].Path != "/a/z/near.go" {

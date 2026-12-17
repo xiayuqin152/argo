@@ -83,6 +83,50 @@ func TestTaskListLateScan(t *testing.T) {
 	}
 }
 
+func TestTaskListSupersededHints(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, first := conditionalTasksEnv(t)
+	first.Run, first.TaskID, first.SessionID = "lead", first.ID, "session"
+	first.Status, first.Created = providers.TaskDone, first.Created.Truncate(time.Second)
+	question := providers.TaskMessage{ID: first.ID + ":r0:1", Seq: 1,
+		TaskFrame: providers.TaskFrame{Kind: "question", Question: &providers.TaskQuestion{Text: "format?", Blocking: true}}}
+	first.Coordination = &providers.TaskCoordination{Sequence: 1, Messages: []providers.TaskMessage{question}}
+	putTaskMeta(t, first)
+	query := ws.ID + "&teamRun=" + first.Run
+	if w := conditionalTasksRead(t, s, query, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"ask":"format?"`) {
+		t.Fatalf("missing current question: %s", w.Body)
+	}
+
+	reply := first
+	reply.ID, reply.Prev, reply.InReplyTo, reply.Resume = "reply", first.ID, question.ID, true
+	reply.Status, reply.Created = providers.TaskRunning, first.Created.Add(time.Millisecond)
+	reply.Coordination = &providers.TaskCoordination{Progress: &providers.TaskMessage{TaskFrame: providers.TaskFrame{Kind: "progress", Summary: "checking"}}}
+	putTaskMeta(t, reply)
+	before := conditionalTasksRead(t, s, query, "")
+	if before.Code != 200 || !strings.Contains(before.Body.String(), `"progress":"checking"`) {
+		t.Fatalf("missing current progress: %s", before.Body)
+	}
+
+	// A read-only --again can finish before the previous execution exits.
+	again := first
+	again.ID, again.Again, again.SessionID = "again", reply.ID, "new-session"
+	again.Created = reply.Created.Add(time.Millisecond)
+	again.Coordination = &providers.TaskCoordination{NativeComplete: true}
+	again.Report = &providers.TaskReport{Status: "done", Verified: []providers.VerifiedStep{{Cmd: "fixture", OK: true}}}
+	putTaskMeta(t, again)
+	w := conditionalTasksRead(t, s, query, before.Header().Get("ETag"))
+	var page struct{ Tasks []taskRow }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Tasks) != 3 ||
+		page.Tasks[0].Outcome != providers.OutcomeReportedDone || page.Tasks[1].State != providers.TaskRunning || page.Tasks[2].Outcome != providers.OutcomeBlocked {
+		t.Fatalf("lost execution state: HTTP %d %s", w.Code, w.Body)
+	}
+	if page.Tasks[1].Progress != "" || page.Tasks[2].Ask != "" {
+		t.Fatalf("superseded hints: progress=%q ask=%q", page.Tasks[1].Progress, page.Tasks[2].Ask)
+	}
+}
+
 func TestTaskListCheckSnapshot(t *testing.T) {
 	if isolate(t) {
 		return

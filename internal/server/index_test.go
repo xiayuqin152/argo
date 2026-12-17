@@ -488,15 +488,21 @@ func TestNavigationLimitsCountUniqueLocations(t *testing.T) {
 func TestNavigationDropsStaleAlternativesBeforeCurrentDeclaration(t *testing.T) {
 	e, root, ws := newNavigationEnv(t)
 	alt, current := filepath.Join(root, "src", "a.go"), filepath.Join(root, "z.go")
+	const count = 101
 	const decl = "func Find() {}\n"
-	write(t, alt, "package p\n"+strings.Repeat(decl, 101))
-	write(t, current, "package p\n"+decl)
+	const nextDecl = "func Next() {}\n"
+	original := "package p\n" + strings.Repeat(decl, count)
+	replaceAtFixedTime(t, alt, original)
+	write(t, current, "package p\n"+decl+nextDecl)
 	target := "/api/index/definition?ws=" + ws + "&path=" + url.QueryEscape(current) + "&line=2&column=6"
 	draft := map[string]string{"text": "package p\n" + decl}
-	var initial indexMatches
-	e.api("POST", target, draft, &initial)
-	if len(initial.Matches) != index.MaxDefinitions || !initial.Truncated || initial.Matches[0].Path != alt {
-		t.Fatalf("expected truncated alternatives, got %d, truncated=%v", len(initial.Matches), initial.Truncated)
+	checkAlternatives := func(line int) {
+		t.Helper()
+		var out indexMatches
+		e.api("POST", target, draft, &out)
+		if len(out.Matches) != index.MaxDefinitions || !out.Truncated || out.Matches[0].Path != alt || out.Matches[0].Line != line {
+			t.Fatalf("expected truncated alternatives from line %d, got %d, truncated=%v", line, len(out.Matches), out.Truncated)
+		}
 	}
 	check := func() {
 		t.Helper()
@@ -508,6 +514,30 @@ func TestNavigationDropsStaleAlternativesBeforeCurrentDeclaration(t *testing.T) 
 				t.Errorf("%s: want only the current declaration, got %d, truncated=%v", name, len(out.Matches), out.Truncated)
 			}
 		}
+	}
+	// Without a watcher, both queries must discard stale locations and
+	// queue a refresh. The first replacement preserves size and mtime.
+	checkAlternatives(2)
+	replaceAtFixedTime(t, alt, strings.ReplaceAll(original, "Find", "Next"))
+	check()
+	next := "/api/index/symbols?ws=" + ws + "&q=Next"
+	var updated, stale indexMatches
+	e.api("GET", next, nil, &updated)
+	if len(updated.Matches) != 100 || !updated.Truncated || updated.Matches[0].Path != alt {
+		t.Errorf("replacement: got %d new symbols, truncated=%v", len(updated.Matches), updated.Truncated)
+	}
+	// Grow the same inode in place, retaining Next at a new location.
+	// The unchanged namesake ranks below a full page of stale hits.
+	write(t, alt, "\n"+original+nextDecl)
+	e.api("GET", next, nil, &stale)
+	if len(stale.Matches) != 1 || stale.Matches[0].Path != current || stale.Truncated {
+		t.Errorf("expected only the unchanged peer, got %d symbols, truncated=%v", len(stale.Matches), stale.Truncated)
+	}
+	checkAlternatives(3)
+	var moved indexMatches
+	e.api("GET", next, nil, &moved)
+	if len(moved.Matches) != 2 || moved.Matches[0].Path != alt || moved.Matches[0].Line != count+3 || moved.Matches[1].Path != current {
+		t.Errorf("same name after refresh: %+v", moved)
 	}
 	if err := os.Remove(alt); err != nil {
 		t.Fatal(err)

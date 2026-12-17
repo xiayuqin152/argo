@@ -705,7 +705,7 @@ func (s *Server) request(req Request) Response {
 		sess := t.session()
 		t.mu.Unlock()
 		// OnRename can publish a newer peer title before it returns.
-		s.publish(Event{Type: "title", ID: t.meta.ID, Title: title})
+		s.publishFrom(t, Event{Type: "title", ID: t.meta.ID, Title: title})
 		if sess != nil {
 			sess.OnRename(title)
 		}
@@ -730,22 +730,19 @@ func (s *Server) request(req Request) Response {
 			backend.SyncWorkspaceName(s, req.WS, req.Title, req.Folders)
 		}
 		return Response{OK: true}
-	case "kill":
+	case "kill", "kill-verified":
 		t, err := s.lookup(req.ID)
 		if err != nil {
 			return errResponse(err)
 		}
-		s.remove(t)
-		return Response{OK: true}
-	case "kill-verified":
-		t, err := s.lookup(req.ID)
-		if err != nil {
+		if req.Op == "kill-verified" {
+			if err := t.verifyKill(req.PID, req.Start, req.NoClients); err != nil {
+				return errResponse(err)
+			}
+		}
+		if err := s.remove(t); err != nil {
 			return errResponse(err)
 		}
-		if err := t.verifyKill(req.PID, req.Start, req.NoClients); err != nil {
-			return errResponse(err)
-		}
-		s.remove(t)
 		return Response{OK: true}
 	}
 	return errResponse(fmt.Errorf("unknown op %q", req.Op))
@@ -986,6 +983,7 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		return nil, errors.New("ptyd is shutting down")
 	}
 	s.terms[t.meta.ID] = t
+	s.publishLocked(Event{Type: "created", ID: t.meta.ID})
 	if createDone != nil {
 		delete(s.creating, id)
 	}
@@ -998,7 +996,6 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		createDone = nil
 	}
 	sess.ReleaseStartGate()
-	s.publish(Event{Type: "created", ID: t.meta.ID})
 	return t, nil
 }
 
@@ -1066,7 +1063,6 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 	argv := append([]string(nil), s.loginArgv...)
 	env := s.terminalEnvironment(t.meta.ID, t.meta.Context, t.shellEnv)
 	command, env := s.integratedLogin(argv, env)
-	releasedRun, _ := agentIdentityFromMeta(t.meta.Agent)
 	t.meta.EndedAgent = t.meta.Agent
 	t.meta.Agent = nil
 	t.meta.Command = argv
@@ -1083,14 +1079,18 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 		t.meta.Title = auto
 		t.titleSig = titleSignature(auto)
 	}
-	releasedTitle := t.meta.Title
-	releasedPinned := t.pinned
-	releasedCmd := append([]string(nil), argv...)
+	res := demoteResult{
+		endedAgent:   t.meta.EndedAgent,
+		title:        t.meta.Title,
+		pinned:       t.pinned,
+		titleChanged: titleChanged,
+		command:      append([]string(nil), argv...),
+	}
 	t.mu.Unlock()
 	t.inputMu.Unlock()
 	sess.OnReleaseAgent()
 	if titleChanged {
-		go sess.OnRename(releasedTitle)
+		go sess.OnRename(res.title)
 	}
 	if t.trust != nil {
 		t.trust.close()
@@ -1101,24 +1101,7 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 	if err := s.flushPersist(); err != nil {
 		return errResponse(fmt.Errorf("保存 Agent 退出后的 shell 状态失败：%w", err))
 	}
-	pinned := releasedPinned
-	ev := Event{
-		Type:    "agent-released",
-		ID:      t.meta.ID,
-		Run:     releasedRun,
-		Title:   releasedTitle,
-		Pinned:  &pinned,
-		Command: releasedCmd,
-	}
-	t.mu.Lock()
-	if t.meta.Alive {
-		t.queueLocked(ev)
-		if titleChanged {
-			t.queueLocked(Event{Type: "title", Title: releasedTitle})
-		}
-	}
-	t.mu.Unlock()
-	s.publish(ev)
+	s.emitAgentReleased(t, res)
 	return Response{OK: true, Command: command, Env: env}
 }
 
@@ -1166,7 +1149,7 @@ func isDescendantOf(pid, ancestorPID int, ancestorStart string) bool {
 }
 
 type demoteResult struct {
-	run          string
+	endedAgent   json.RawMessage
 	title        string
 	pinned       bool
 	titleChanged bool
@@ -1505,7 +1488,6 @@ func (s *Server) detachAgent(req Request, peer peercred.Process) Response {
 
 func (t *terminal) demoteInPlaceLocked() demoteResult {
 	t.stopAgentOwnerWatcherLocked()
-	releasedRun, _ := agentIdentityFromMeta(t.meta.Agent)
 	t.meta.EndedAgent = t.meta.Agent
 	t.meta.Agent = nil
 	t.agentOwnerPID = 0
@@ -1524,7 +1506,7 @@ func (t *terminal) demoteInPlaceLocked() demoteResult {
 		t.titleSig = titleSignature(restoredAuto)
 	}
 	return demoteResult{
-		run:          releasedRun,
+		endedAgent:   t.meta.EndedAgent,
 		title:        t.meta.Title,
 		pinned:       t.pinned,
 		titleChanged: titleChanged,
@@ -1533,24 +1515,32 @@ func (t *terminal) demoteInPlaceLocked() demoteResult {
 }
 
 func (s *Server) emitAgentReleased(t *terminal, res demoteResult) {
+	run, _ := agentIdentityFromMeta(res.endedAgent)
 	pinned := res.pinned
 	ev := Event{
 		Type:    "agent-released",
 		ID:      t.meta.ID,
-		Run:     res.run,
+		Run:     run,
 		Title:   res.title,
 		Pinned:  &pinned,
 		Command: res.command,
 	}
+	// Persistence runs without the terminal lock. Another launch of the
+	// same run may already have replaced or cleared this history.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s.terms[t.meta.ID] != t || !bytes.Equal(t.meta.EndedAgent, res.endedAgent) {
+		return
+	}
 	if t.meta.Alive {
 		t.queueLocked(ev)
 		if res.titleChanged {
 			t.queueLocked(Event{Type: "title", Title: res.title})
 		}
 	}
-	t.mu.Unlock()
-	s.publish(ev)
+	s.publishLocked(ev)
 }
 
 // reapDeadAgentOwner self-heals a terminal whose in-place Agent owner process
@@ -1663,11 +1653,15 @@ func (t *terminal) verifyKill(pid int, start string, noClients bool) error {
 }
 
 // remove ends a terminal and forgets it once its process has exited.
-func (s *Server) remove(t *terminal) {
+func (s *Server) remove(t *terminal) error {
 	s.mu.Lock()
+	if s.terms[t.meta.ID] != t {
+		s.mu.Unlock()
+		return errTerminalIdentityChanged
+	}
 	if t.removing {
 		s.mu.Unlock()
-		return
+		return nil
 	}
 	t.removing = true
 	s.mu.Unlock()
@@ -1677,15 +1671,35 @@ func (s *Server) remove(t *terminal) {
 		<-t.exited
 		s.mu.Lock()
 		delete(s.terms, t.meta.ID)
+		s.publishLocked(Event{Type: "removed", ID: t.meta.ID})
 		s.mu.Unlock()
 		t.close()
-		s.publish(Event{Type: "removed", ID: t.meta.ID})
 	}()
+	return nil
 }
 
 func (s *Server) publish(ev Event) {
-	var overflowed []net.Conn
+	s.publishFrom(nil, ev)
+}
+
+// External IDs can be reused while the previous reader or waiter is
+// finishing. Check the binding under the same lock as subscriber delivery.
+func (s *Server) publishFrom(t *terminal, ev Event) {
 	s.mu.Lock()
+	var overflowed []net.Conn
+	if t == nil || s.terms[ev.ID] == t {
+		overflowed = s.publishLocked(ev)
+	}
+	s.mu.Unlock()
+	// The writer can be blocked on a partial frame and unable to see ch close.
+	for _, conn := range overflowed {
+		conn.Close()
+	}
+}
+
+// Only command_failed overflow returns connections to close outside s.mu.
+func (s *Server) publishLocked(ev Event) []net.Conn {
+	var overflowed []net.Conn
 	if ev.Type != "command_failed" && ev.Type != "agent-released" && ev.Type != "agent-attached" {
 		s.changedLocked() // created, removed, title, exit
 	}
@@ -1702,11 +1716,7 @@ func (s *Server) publish(ev Event) {
 			}
 		}
 	}
-	s.mu.Unlock()
-	// The writer can be blocked on a partial frame and unable to see ch close.
-	for _, conn := range overflowed {
-		conn.Close()
-	}
+	return overflowed
 }
 
 func (s *Server) subscribe(conn net.Conn) {
@@ -2152,10 +2162,10 @@ func (t *terminal) readLoop() {
 				t.trust.observe(t, chunk, end)
 			}
 			for _, ev := range failures {
-				t.server.publish(ev)
+				t.server.publishFrom(t, ev)
 			}
 			if changed {
-				t.server.publish(Event{Type: "title", ID: t.meta.ID, Title: title})
+				t.server.publishFrom(t, Event{Type: "title", ID: t.meta.ID, Title: title})
 			} else if cdDone && !t.meta.External {
 				t.server.changed()
 			}
@@ -2197,10 +2207,10 @@ func (t *terminal) waitLoop() {
 		t.recordExitLocked(code)
 	}
 	t.mu.Unlock()
-	close(t.exited)
 	if !detachedExternal {
-		t.server.publish(Event{Type: "exit", ID: t.meta.ID, Code: &code})
+		t.server.publishFrom(t, Event{Type: "exit", ID: t.meta.ID, Code: &code})
 	}
+	close(t.exited)
 }
 
 // Process exit and output completion are independent: waitLoop's grace period

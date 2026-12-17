@@ -710,6 +710,11 @@ type liveServe struct {
 	recordedFlags
 }
 
+func (s liveServe) hasSupervisor(pid int) bool {
+	info, ok := procid.StatMeta(s.pid)
+	return ok && info.Start == s.start && pid > 1 && info.PPID == pid
+}
+
 // Resolve old relative flags from the running process, not the checking CLI.
 func (s liveServe) resolvePath(flag, path string) (string, error) {
 	if path == "" {
@@ -836,6 +841,12 @@ func stopCommand() error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("拒绝停止：无法读取本地状态：%w", err)
 	}
+	return stopRunningServe(nil)
+}
+
+// The caller holds the launch lock. If a default serve replaced a stale
+// local record, keep the stop bound to that verified replacement.
+func stopRunningServe(replacement *liveServe) error {
 	sdir, err := superviseDir()
 	if err != nil {
 		return err
@@ -849,9 +860,12 @@ func stopCommand() error {
 		if _, err := verifySupervisorPID(sup, sdir); err != nil {
 			return fmt.Errorf("拒绝停止：看护进程身份无法验证：%w%s", err, supervisorNextStep(sup, err))
 		}
-		pid, _, _, err := readServeRecord()
+		pid, _, start, err := readServeRecord()
 		if err != nil {
 			return fmt.Errorf("拒绝停止：%w", err)
+		}
+		if replacement != nil && (pid != replacement.pid || start != replacement.start || !replacement.hasSupervisor(sup)) {
+			return fmt.Errorf("拒绝停止：serve 与看护进程身份不符：%w", errLocalIdentity)
 		}
 		if err := syscall.Kill(sup, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return err
@@ -876,6 +890,9 @@ func stopCommand() error {
 	live, err := lockedServe()
 	if err != nil {
 		return fmt.Errorf("拒绝停止：serve 身份无法验证：%w", err)
+	}
+	if replacement != nil && live != *replacement {
+		return fmt.Errorf("拒绝停止：serve 身份已变化：%w", errLocalIdentity)
 	}
 	pid := live.pid
 	if pid == 0 {

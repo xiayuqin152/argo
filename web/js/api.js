@@ -649,6 +649,8 @@ export function createApi(hostClient) {
   terminalChatNavigation: (id, q = {}, signal = null) => req('GET', `/api/terminals/${enc(id)}/chat/navigation?${qs(q)}`, undefined, { quiet: true, signal }),
   terminalChatModels: (id, signal = null) => req('GET', `/api/terminals/${enc(id)}/chat/models`, undefined, { quiet: true, signal }),
   terminalModel: (id, body) => req('POST', `/api/terminals/${enc(id)}/model`, body),
+  terminalDialog: (id, signal = null) => req('GET', `/api/terminals/${enc(id)}/dialog`, undefined, { quiet: true, signal }),
+  answerTerminalDialog: (id, body, opts = {}) => req('POST', `/api/terminals/${enc(id)}/dialog`, body, opts),
   cancelTerminalDialog: (id, target = null) => req('POST', `/api/terminals/${enc(id)}/cancel-dialog`, target ? { target } : {}),
   terminalUserTurns: async (id, q = {}, { signal = null, conditional = null } = {}) => {
     const query = qs(q);

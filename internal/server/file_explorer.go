@@ -359,6 +359,7 @@ type searchState struct {
 	needle       string
 	needleBytes  []byte
 	asciiNeedle  bool
+	uncased      bool
 	mode         string
 	maxItems     int
 	maxVisited   int
@@ -513,6 +514,11 @@ func searchWorkspaceFilesCapped(ctx context.Context, ws workspace.Workspace, roo
 	if mode != "references" {
 		query = strings.ToLower(query)
 	}
+	// Uncased queries (e.g. Chinese) can search the original bytes.
+	// Lowercasing malformed UTF-8 can introduce a replacement character.
+	uncased := mode == "content" && !strings.ContainsFunc(query, func(r rune) bool {
+		return r == utf8.RuneError || unicode.SimpleFold(r) != r
+	})
 	st := searchState{
 		ctx:         ctx,
 		ws:          ws,
@@ -520,6 +526,7 @@ func searchWorkspaceFilesCapped(ctx context.Context, ws workspace.Workspace, roo
 		needle:      query,
 		needleBytes: []byte(query),
 		asciiNeedle: isASCIIString(query),
+		uncased:     uncased,
 		mode:        mode,
 		maxItems:    maxItems,
 		maxVisited:  maxVisited,
@@ -898,7 +905,13 @@ func (st *searchState) searchFile(relDir, dir string, d fs.DirEntry) {
 			continue
 		}
 		var at int
-		if isASCIIBytes(raw) {
+		if st.uncased {
+			at = bytes.Index(raw, st.needleBytes)
+			if at < 0 {
+				continue
+			}
+			hit.Column = utf16Index(string(raw[:at]), at) + 1
+		} else if isASCIIBytes(raw) {
 			if !st.asciiNeedle {
 				continue
 			}

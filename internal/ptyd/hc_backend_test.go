@@ -484,6 +484,8 @@ func TestHCSharedPersonaReconnectRenameAndExit(t *testing.T) {
 func TestHCSharedExternalReplacementAndDetach(t *testing.T) {
 	t.Parallel()
 	ht := liveTestHC()
+	name := "shared"
+	ht.Name = &name
 	ht.Labels = map[string]string{"owner": "persona"}
 	var attempts uint32
 	s, _ := newHCReadoptServer(t, hcPipe(t, func(method string, _ json.RawMessage) any {
@@ -510,14 +512,18 @@ func TestHCSharedExternalReplacementAndDetach(t *testing.T) {
 		}
 		return term
 	}
+	events := make(chan Event, 8)
+	s.subs = map[chan Event]net.Conn{events: nil}
 	first := discover()
+	ht.Turn++
 	if discover() != first || attempts != 1 {
-		t.Fatal("attached twice to the same external terminal")
+		t.Fatal("next turn replaced the live terminal")
 	}
 	first.mu.Lock()
 	first.meta.Title, first.pinned = "Pinned", true
 	first.mu.Unlock()
 	ht.CreatedMs++
+	ht.Turn = 0
 	if discover() != first || attempts != 2 || first.closing.Load() {
 		t.Fatal("failed replacement discarded the previous attachment")
 	}
@@ -542,8 +548,15 @@ func TestHCSharedExternalReplacementAndDetach(t *testing.T) {
 		t.Fatalf("external entries persisted: %v", entries)
 	}
 	s.CloseDetach()
-	if !recovered.closing.Load() {
-		t.Fatal("detach left the external session open")
+	for _, term := range []*terminal{first, replacement, recovered} {
+		waitOutputEndReader(t, term)
+		awaitHC(t, term.exited, "detached waiter")
+		if ev := awaitHC(t, events, "registration"); ev.Type != "created" || ev.ID != id {
+			t.Fatalf("unexpected notification: %+v", ev)
+		}
+	}
+	if !recovered.closing.Load() || len(events) != 0 {
+		t.Fatal("detach left a live session or a late notification")
 	}
 }
 

@@ -94,7 +94,7 @@ test('native drag offers, progress, completion and cancellation preserve the dro
   data.clear();
   data.set('text/plain', '/tmp/generated report.pdf');
   app.wsId = 'source-ws';
-  decorateDrag({ ...event, target: { closest: (s) => s === '[data-loom-path]' ? null : { dataset: { term: 'source-terminal' } } } });
+  decorateDrag({ ...event, target: { closest: (s) => s.includes('[data-loom-path]') ? null : { dataset: { term: 'source-terminal' } } } });
   assert.deepEqual(sent.at(-1).files, [{ ws: 'source-ws', path: '/tmp/generated report.pdf', terminal: 'source-terminal' }]);
 
   // ---- a dev machine is the focused host ----
@@ -109,7 +109,7 @@ test('native drag offers, progress, completion and cancellation preserve the dro
   sent.length = 0;
   data.clear();
   data.set('text/plain', '/remote/source.pdf');
-  decorateDrag({ ...event, target: { closest: (s) => s === '[data-loom-path]' ? null : { dataset: { term: 'remote-terminal' } } } });
+  decorateDrag({ ...event, target: { closest: (s) => s.includes('[data-loom-path]') ? null : { dataset: { term: 'remote-terminal' } } } });
   const remoteOffer = sent.at(-1);
   assert.equal(remoteOffer.type, 'fileDrag');
   assert.equal(remoteOffer.hostID, REMOTE, 'the offer names the host the files are on');

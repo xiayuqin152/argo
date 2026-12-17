@@ -633,6 +633,10 @@ func (s *Server) chatSourceInfo(id, expectedSession string) (origin terminalAgen
 	if err != nil {
 		return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, err
 	}
+	return s.chatSourceFromTerminal(info, expectedSession)
+}
+
+func (s *Server) chatSourceFromTerminal(info ptyd.Info, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, liveEngine string, runID string, cleared bool, err error) {
 	if a := agentOf(info); a != nil {
 		runID = a.Run
 		m, err := s.agents.manifest(a.Run)

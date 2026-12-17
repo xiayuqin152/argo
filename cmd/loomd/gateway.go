@@ -66,11 +66,12 @@ func startGateway(ctl *control.Server, port int, token string) (*gateway.Gateway
 // ensureServe starts `loomd serve --daemon` with the defaults when no serve
 // holds the PID lock. An existing serve may still be starting.
 func ensureServe() error {
-	if running, err := serveRunning(); err != nil || running {
-		return err
-	}
+	// Pin the state home before the PID check, including on the reuse path.
 	o, err := parseServe(nil)
 	if err != nil {
+		return err
+	}
+	if running, err := serveRunning(); err != nil || running {
 		return err
 	}
 	token, err := auth.LoadToken(o.tokenFile)

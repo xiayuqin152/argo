@@ -10,17 +10,41 @@ function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
 }
 
+function rowElapsed(row) {
+  if (!row?.started) return '';
+  if (row.ended && Date.parse(row.ended) >= Date.parse(row.started)) {
+    return chatElapsed(row.started, Date.parse(row.ended));
+  }
+  return isOngoing(row) ? chatElapsed(row.started) : '';
+}
+
+function openDelegateSide(e, task = '') {
+  e.preventDefault();
+  e.stopPropagation();
+  if (task) openBgTask(task);
+  else bus.emit('show-delegates');
+}
+
 // Roster updates use the existing run summary. Only a reader opening a row
 // should fetch its full result or the original instructions.
 class DelegateRow {
   constructor(chat) {
     this.chat = chat;
+    this.dot = h('span.delegate-dot', { 'aria-hidden': 'true' });
+    this.phase = h('span.delegate-phase');
     this.title = h('span.delegate-title');
     this.preview = h('span.delegate-preview');
+    this.steps = h('span.delegate-steps');
+    this.elapsed = h('time.delegate-row-elapsed');
     this.state = h('span.delegate-state');
     this.label = h('span.delegate-model');
+    this.openBtn = h('button.delegate-open-btn', {
+      type: 'button', 'aria-label': '查看详情', title: '在侧栏或执行记录中打开',
+      onclick: (e) => openDelegateSide(e, this.row?.task || ''),
+    }, '↗');
     this.el = h('details.delegate-row',
-      h('summary.delegate-row-head', h('span.delegate-copy', this.title, this.preview), this.label, this.state, icon('chevron')));
+      h('summary.delegate-row-head', this.dot, this.phase, h('span.delegate-copy', this.title, this.preview),
+        this.label, this.steps, this.elapsed, this.state, this.openBtn, icon('chevron')));
     this.el.entry = this;
     this.el.addEventListener('toggle', () => this.show());
   }
@@ -35,12 +59,18 @@ class DelegateRow {
       this.detail = this.error = null;
     }
     this.row = row;
+    if (old?.phase !== row.phase) setText(this.phase, row.phase || '');
     if (old?.title !== row.title) { setText(this.title, row.title); this.title.title = row.title; }
     if (old?.preview !== row.preview) setText(this.preview, row.preview || '');
     if (old?.model !== row.model) setText(this.label, row.model || '');
+    const stepsText = row.steps > 0 ? `${row.steps} 次工具` : '';
+    setText(this.steps, stepsText);
+    setText(this.elapsed, rowElapsed(row));
     if (old?.tone !== row.tone) {
-      setText(this.state, row.state);
+      setText(this.state, row.tone === 'active' && row.started ? '' : row.state);
       this.el.dataset.tone = row.tone;
+    } else if (row.tone === 'active' && row.started && this.state.textContent) {
+      setText(this.state, '');
     }
     if (this.el.open) this.show();
   }
@@ -137,15 +167,20 @@ export class ChatDelegations {
     const duration = h('time.delegate-elapsed');
     const fraction = h('span.delegate-fraction');
     const count = h('span.delegate-count');
+    const sideBtn = h('button.delegate-side-btn', {
+      type: 'button', title: '在右侧面板查看全部子代理与历史轮次',
+      onclick: (e) => openDelegateSide(e),
+    }, '侧栏详情');
     const extra = h('div.delegate-extra', { hidden: true });
     const body = h('div.delegate-list');
     const group = h('details.delegate-group',
       h('summary', h('span.delegate-light', { 'aria-hidden': 'true' }),
-        title, fraction, current, count, duration, icon('chevron')), body, extra);
+        title, fraction, current, count, duration, sideBtn, icon('chevron')), body, extra);
     group.duration = duration;
     group.fraction = fraction;
     group.heading = title;
     group.count = count;
+    group.sideBtn = sideBtn;
     group.roster = body;
     group.current = current;
     group.extra = extra;
@@ -168,11 +203,19 @@ export class ChatDelegations {
     group.extra.hidden = !rows.length;
     if (rows.length || group.extra.childElementCount) {
       this.chat.syncNodes(group.extra, rows.slice(0, group.limit), row =>
-        h('div.delegate-line', { dataset: { tone: row.tone } },
+        h('div.delegate-line', { dataset: { tone: row.tone }, _row: row },
+          h('span.delegate-dot', { 'aria-hidden': 'true' }),
+          row.phase ? h('span.delegate-phase', row.phase) : null,
           h('span.delegate-copy', h('span.delegate-title', { title: row.title }, row.title),
             row.preview ? h('span.delegate-preview', { title: row.preview }, row.preview) : null),
           row.model ? h('span.delegate-model', row.model) : null,
-          h('span.delegate-state', row.state)));
+          row.steps > 0 ? h('span.delegate-steps', `${row.steps} 次工具`) : null,
+          rowElapsed(row) ? h('time.delegate-row-elapsed', rowElapsed(row)) : null,
+          (row.tone === 'active' && row.started) ? null : h('span.delegate-state', row.state),
+          h('button.delegate-open-btn', {
+            type: 'button', 'aria-label': `查看 ${row.title}`, title: '查看执行详情',
+            onclick: (e) => openDelegateSide(e, row.task || (row.id?.startsWith('task:') ? row.id.slice(5) : '')),
+          }, '↗')));
     }
     const left = rows.length - group.limit;
     group.more.hidden = left <= 0;
@@ -206,6 +249,17 @@ export class ChatDelegations {
   tick() {
     for (const group of this.groups) {
       if (group.inView !== false && group.progress.since) setText(group.duration, chatElapsed(group.progress.since));
+      if (group.open && group.inView !== false) {
+        for (const el of group.roster.children) {
+          const r = el.entry?.row;
+          if (r && isOngoing(r) && r.started) setText(el.entry.elapsed, rowElapsed(r));
+        }
+        for (const el of group.extra.children) {
+          const r = el._row;
+          const timeEl = el.querySelector('.delegate-row-elapsed');
+          if (r && timeEl && isOngoing(r) && r.started) setText(timeEl, rowElapsed(r));
+        }
+      }
     }
     if (!this.jump.hidden) setText(this.time, this.jumpSince ? chatElapsed(this.jumpSince) : '');
   }
@@ -296,7 +350,7 @@ export class ChatDelegations {
       const focus = rows.find(row => row.preview) || rows.find(isOngoing);
       group.activeTitle = focus?.title;
       const sharedState = rows.every(row => row.tone === rows[0].tone) ? rows[0].state : '';
-      setText(group.heading, total === 1 ? rows[0].title : '子任务');
+      setText(group.heading, total === 1 ? rows[0].title : active > 0 ? '运行中的子代理' : '子代理');
       setText(group.fraction, total === 1 ? '' : sharedState ? `${total} 项${sharedState}` : `${done}/${total} 完成`);
       const current = [total > 1 && focus?.title, focus?.preview].filter(Boolean).join(' · ');
       setText(group.current, current);

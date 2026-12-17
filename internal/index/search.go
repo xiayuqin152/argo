@@ -313,7 +313,7 @@ func subsequenceScore(name, q, ql string, short int, lastPos []int) (int, bool) 
 // Each scan visits a file's symbols together. Resolve only files that
 // can enter the result, once per file, including negative lookups.
 type matchFile struct {
-	resolve ResolvePath
+	resolve resolveFile
 	root    string
 	file    *fileData
 	real    string
@@ -325,7 +325,7 @@ func (last *matchFile) path(root string, f *fileData) string {
 	}
 	if last.file != f || last.root != root {
 		last.root, last.file = root, f
-		last.real = last.resolve(root, filepath.Join(root, filepath.FromSlash(f.path)))
+		last.real = last.resolve(root, f)
 	}
 	return last.real
 }
@@ -460,7 +460,7 @@ func splitQualified(query string) (qual, name string) {
 // searchSymbols runs the fuzzy query over the snapshots in parallel.
 // A query "Qual.name" or "Qual::name" also requires the container to
 // contain "qual" (case-insensitive).
-func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit int, resolve ResolvePath) ([]Match, error) {
+func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit int, resolve resolveFile) ([]Match, error) {
 	query = strings.TrimSpace(query)
 	if query == "" || limit <= 0 {
 		return nil, nil
@@ -485,15 +485,18 @@ func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit in
 
 func symbolWorkers(work int) int { return min(runtime.GOMAXPROCS(0), 16, max(1, work)) }
 
-func resolveSymbolHits(ctx context.Context, snaps []rootSnap, query string, limit int, hits []hit, resolve ResolvePath) ([]hit, error) {
+func resolveSymbolHits(ctx context.Context, snaps []rootSnap, query string, limit int, hits []hit, resolve resolveFile) ([]hit, error) {
 	// A path can be valid under a nested root but stale under its parent.
-	type fileKey struct{ root, path string }
+	type fileKey struct {
+		root string
+		file *fileData
+	}
 	byFile := make(map[fileKey][]*hit, len(hits))
 	files := make([]fileKey, 0, len(hits))
 	for i := range hits {
 		h := &hits[i]
 		root := snaps[h.snap].root
-		key := fileKey{root, filepath.Join(root, filepath.FromSlash(h.file.path))}
+		key := fileKey{root, h.file}
 		if byFile[key] == nil {
 			files = append(files, key)
 		}
@@ -507,7 +510,7 @@ func resolveSymbolHits(ctx context.Context, snaps []rootSnap, query string, limi
 			defer wg.Done()
 			for i := start; i < len(files) && ctx.Err() == nil; i += workers {
 				f := files[i]
-				real := resolve(f.root, f.path)
+				real := resolve(f.root, f.file)
 				for _, h := range byFile[f] {
 					h.real = real
 				}
@@ -527,17 +530,17 @@ func resolveSymbolHits(ctx context.Context, snaps []rootSnap, query string, limi
 	// Only a full shortlist can hide replacements for stale or duplicate
 	// hits. Reuse both successful and failed checks in the filtered scan.
 	if len(hits) == limit && len(valid.hits) < limit {
-		return rankSymbols(ctx, snaps, query, limit, func(root, path string) string {
-			if group := byFile[fileKey{root, path}]; group != nil {
+		return rankSymbols(ctx, snaps, query, limit, func(root string, f *fileData) string {
+			if group := byFile[fileKey{root, f}]; group != nil {
 				return group[0].real
 			}
-			return resolve(root, path)
+			return resolve(root, f)
 		})
 	}
 	return valid.hits, nil
 }
 
-func rankSymbols(ctx context.Context, snaps []rootSnap, query string, limit int, resolve ResolvePath) ([]hit, error) {
+func rankSymbols(ctx context.Context, snaps []rootSnap, query string, limit int, resolve resolveFile) ([]hit, error) {
 	qual, query := splitQualified(query)
 	ql := lowerASCII(query)
 	qualLower := strings.ToLower(qual)

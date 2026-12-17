@@ -79,8 +79,7 @@ func readUpdateInstance(check bool, link string) (updateInstance, error) {
 	}
 	i.PID, i.Start = rec.pid, rec.start
 	if i.Supervisor != 0 {
-		info, ok := procid.StatMeta(i.PID)
-		if !ok || info.Start != i.Start || i.Supervisor <= 1 || info.PPID != i.Supervisor {
+		if !rec.hasSupervisor(i.Supervisor) {
 			return i, errors.New("无法核验 argo serve 与看护进程的身份")
 		}
 		i.SupervisorStart, err = verifySupervisorPID(i.Supervisor, sdir)

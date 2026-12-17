@@ -1,6 +1,4 @@
-// Drag files and images to agents.
-// Drop targets: any terminal pane, a sidebar agent row, or an Agent session
-// tab (team/history). The last three mean that pane's own Agent terminal. A drag from
+// Drag a file to a terminal or its sidebar row. A drag from
 // an external editor carries URIs (drop-format.js lists the measured types) and becomes
 // `@<path relative to the terminal's cwdNow>`; a drag from the Mac carries
 // File objects, which go to POST /api/upload first and become the returned

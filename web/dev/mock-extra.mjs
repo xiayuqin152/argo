@@ -338,10 +338,14 @@ export function installExtra(m) {
       { id: 'adb', platform: 'android', version: '37.0.1', path: '/mock/platform-tools/adb', source: 'managed', updateAvailable: false },
       { id: 'usbmux', platform: 'ios', version: 'builtin', path: '', source: 'builtin', updateAvailable: false },
     ] }), true;
-    if (p === '/api/files/tree' && m === 'GET') {
+    // File drags use real names from the seeded directory. Recursive and
+    // content search run against the real daemon in e2e-files.
+    if (m === 'GET' && (p === '/api/files/tree' || p === '/api/files/search' && q('mode') === 'name')) {
       const w = getWs(q('ws')), dir = resolveIn(w, q('path')).real;
+      const query = p === '/api/files/search' ? q('q').toLowerCase() : '';
       if (!isDir(dir)) fail(400, '不是目录');
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const entries = fs.readdirSync(dir, { withFileTypes: true })
+        .filter(entry => !query || entry.isFile() && entry.name.toLowerCase().includes(query));
       const items = entries.slice(0, 2000).flatMap((entry) => {
         const file = path.join(q('path'), entry.name);
         try {
@@ -351,8 +355,6 @@ export function installExtra(m) {
       }).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
       return sendJSON(res, 200, { items, truncated: entries.length > 2000 }), true;
     }
-    // Full file search is exercised against the real daemon by e2e-files;
-    // unrelated mock scenarios keep an explicit empty search fixture.
     if (p === '/api/files/search' && m === 'GET') return sendJSON(res, 200, { items: [], truncated: false }), true;
     // New-task checkout choices read the repository's setup even when it has
     // no presets. The real server returns an empty config, not a route 404.

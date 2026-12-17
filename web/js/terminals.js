@@ -104,6 +104,7 @@ import { TermMask } from './termmask.js';
 import { TerminalEdits } from './term-edits.js';
 import { installTermHints, closeTermHints } from './termhints.js';
 import { AgentChat } from './agent-chat.js';
+import { syncChatFeed } from './chat-changes.js';
 import { AgentRail, syncTermBodyRail } from './agentrail.js';
 import { logicalLines } from './agentrail-model.js';
 import { checkChip, locateCommandRow } from './checkchip-model.js';
@@ -1959,7 +1960,7 @@ class TerminalPane {
     this.syncEdits();
     const chatEngine = this.agent?.engine || this.info?.unmanaged?.engine || (this.info?.alive === false ? this.info?.unmanagedExited?.engine : '');
     if (!this.chat && typeof AgentChat === 'function' && (chatEngine === 'claude' || chatEngine === 'codex')) {
-      this.chat = new AgentChat(this);
+      this.chat = new AgentChat(this, syncChatFeed);
     }
     this.chat?.update();
     const st = this.status();
@@ -3936,7 +3937,7 @@ export function stIcon(s) {
 }
 // One status indicator element (Orca/Persona: spinner / question / filled unread check / muted seen check / pause / red triangle / grey dot).
 export function statusEl(s, { sm = false, label } = {}) {
-  const extra = s === 'unread-done' ? '.unread-done' : '';
+  const extra = s === 'unread-done' ? '.unread-done' : s === 'background' ? '.background' : '';
   return h('span.st' + (sm ? '.sm' : '') + '.' + stClass(s) + extra, { role: label ? 'img' : undefined, 'aria-label': label || undefined, 'aria-hidden': label ? undefined : 'true' }, ...stIcon(s));
 }
 export { statusText }; // the one table lives in status-words.js (FT112-01)

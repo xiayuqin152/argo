@@ -140,4 +140,4 @@
   --session-entry: #ffffff;
 }
 :root[data-theme='light'] .sb-mode[aria-pressed="true"] { background: #fff; }
-:root[data-theme='light'] .start-sail { filter: brightness(.94); }
+:root[data-theme='light'] .start-sail, :root[data-theme='light'] .chat-empty::before { filter: brightness(.94); }

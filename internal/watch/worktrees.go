@@ -213,11 +213,10 @@ func (h *Hub) addWtDirLocked(w *wtWatch, dir string, remaining *int) bool {
 	return true
 }
 
-// sharedLocked reports whether a root's recursive or git watch owns dir.
+// sharedLocked reports whether any owner besides WatchWorktrees watches dir.
 func (h *Hub) sharedLocked(dir string) bool {
-	_, a := h.dirs[dir]
-	_, b := h.gitDirs[dir]
-	return a || b
+	d := h.fileDirs[dir]
+	return h.dirs[dir] != nil || h.gitDirs[dir] != nil || d != nil && d.info != nil
 }
 
 func (h *Hub) unownWtLocked(dir string, toRemove *[]string) {

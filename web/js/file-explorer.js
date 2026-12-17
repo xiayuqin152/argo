@@ -236,7 +236,7 @@ function paintTree() {
     const open = expanded.has(entry.path), target = file(entry);
     const rowKey = 'row:' + entry.path;
     const childSig = `${entry.dir ? (open ? 'd1' : 'd0') : 'f'}\0${entry.name}`;
-    const row = h('button.files-row', { key: rowKey, type: 'button', role: 'treeitem', 'aria-level': String(level + 1), 'aria-selected': String(selected === entry.path), 'aria-expanded': entry.dir ? String(open) : undefined,
+    const row = h('button.files-row', { key: rowKey, draggable: true, type: 'button', role: 'treeitem', 'aria-level': String(level + 1), 'aria-selected': String(selected === entry.path), 'aria-expanded': entry.dir ? String(open) : undefined,
       style: { paddingLeft: (10 + level * 16) + 'px' }, dataset: { path: entry.path }, title: entry.path,
       onclick: e => { if (epoch !== directoryEpoch || search.value.trim()) return; if (entry.dir) { open ? expanded.delete(entry.path) : expanded.add(entry.path); paintTree(); } else openFileView(target, { pin: e.detail >= 2 }); },
       oncontextmenu: (e) => { e.preventDefault(); if (epoch === directoryEpoch && !search.value.trim()) openPathMenu(target, e, entry.dir ? 'dir' : 'code'); } });
@@ -309,7 +309,7 @@ async function refreshFiles(reload = false) {
       const target = file(entry);
       const dir = entry.path.slice(root.length, -entry.name.length).replace(/^\/|\/$/g, '');
       const at = entry.line && (entry.column ? `${entry.line}:${entry.column}` : entry.line);
-      return h('button.files-hit', { type: 'button', role: 'listitem', title: entry.path, dataset: { path: entry.path },
+      return h('button.files-hit', { draggable: true, type: 'button', role: 'listitem', title: entry.path, dataset: { path: entry.path },
         onclick: e => { if (seq === generation && scopeAt === scope) openFileView(target, { pin: e.detail >= 2 }); },
         oncontextmenu: (e) => { e.preventDefault(); if (seq === generation && scopeAt === scope) openPathMenu(target, e, 'code'); } },
         h('span.files-hit-name', icon('file'), h('bdi', entry.name), at ? h('span.hint', at) : null),
