@@ -1936,7 +1936,7 @@ v1.11 的 MR 只是可选的附加来源。与前文冲突时以本节为准。
   Argo 的 HTTP API 仍只监听 127.0.0.1:3430，网关是唯一对外入口。
 - **配对**：用户在开发机终端执行 `argo pair`（Argo 没在跑就先 `serve --daemon`），打印配对码 `argo1:<host>:<port>:<证书指纹 base64url>:<一次性密钥 base64url 128 位>`（Argo 1.0.9 及更早的远程打印 `loom1:`，Mac 与 `ParseCode` 同样接受）
   （同时打印终端二维码）。配对码 10 分钟过期、只能用一次。Mac 壳「添加开发机」里粘贴配对码 → TLS 连接并校验指纹 → 发 `pair` 请求带一次性密钥 →
-  网关签发设备凭据（256 位随机 device token，开发机只存 SHA-256，`~/.config/loom/gateway/devices.json` 0600）→ Mac 通过 `LocalCredentialStore` 以 `0600` 权限存进 `~/Library/Application Support/Loom/.loom-credentials`（首次读取时自动将旧版 macOS 钥匙串里的凭据一次性迁移至本地文件，避免升级后反复弹出钥匙串密码框）。
+  网关签发设备凭据（256 位随机 device token，开发机只存 SHA-256，`~/.config/loom/gateway/devices.json` 0600）→ Mac 通过 `LocalCredentialStore` 创建 `0700` 目录 `~/Library/Application Support/Loom/.loom-credentials`，并将每台主机的凭据以 `0600` 权限存为该目录下的 `<host-id>.gateway.cred` / `<host-id>.tailcat.cred` 文件（首次读取时自动将旧版 macOS 钥匙串里的凭据一次性迁移至本地目录，避免升级后反复弹出钥匙串密码框）。
   `argo devices list|revoke <id>` 管理已配对设备。配对失败 5 次后该配对码作废。
 - **配对地址**：`PairInfo.host` 与配对码使用同一个 raw host，IPv6 zone 原样保留，
   不做 URI 解码；`%en0`、`%EN0`、`%25en0` 是不同 zone。外层 IPv6 方括号在规范化时去掉，
@@ -1967,7 +1967,7 @@ v1.11 的 MR 只是可选的附加来源。与前文冲突时以本节为准。
 
 ## Mac 壳侧改动
 
-- 在「添加远程」中粘贴配对码或读取剪贴板中的二维码。主机记录保存名称、地址、端口、证书指纹和设备 ID 等连接信息。设备 token 由 `LocalCredentialStore` 以 `0600` 权限存在 `~/Library/Application Support/Loom/.loom-credentials`（自动迁移旧版钥匙串条目）。
+- 在「添加远程」中粘贴配对码或读取剪贴板中的二维码。主机记录保存名称、地址、端口、证书指纹和设备 ID 等连接信息。设备 token 由 `LocalCredentialStore` 存在 `0700` 目录 `~/Library/Application Support/Loom/.loom-credentials` 内按主机分存的 `0600` 凭据文件（`<host-id>.gateway.cred` / `<host-id>.tailcat.cred`，自动迁移旧版钥匙串条目）。
 - 用 Network.framework 的 `NWConnection` + TLS（`sec_protocol_options_set_verify_block` 做指纹校验），本地监听用 `NWListener`（只绑 127.0.0.1）。
 - 重连、睡眠唤醒、网络切换的规则沿用 v1.10/v1.13，并按 U049 修订：control 心跳失败即判定「状态未知」，失败后退避 1 秒、2 秒，连续 3 次失败停止并显示「重新连接」；合盖唤醒或 `NWPathMonitor` 从不满足变为满足时开始新一轮（每轮仍 3 次，两轮至少间隔 30 秒，每个事件最多一轮）。唤醒时若 path 尚未 satisfied，这一轮先不开，等 path 恢复事件再开；被 30 秒门限挡住的事件会记下，门限到期后兑现一次，不会丢失。30 秒门限使用包含睡眠时间的连续单调时钟（`ContinuousClock`），合盖前刚跑过的一轮不会在唤醒后仍被算作 30 秒以内。path 一直 satisfied 的更新（切 Wi-Fi/VPN）只做 3 秒探活，不开新一轮；窗口回到前台同样只探活、不重置预算。外部事件到达时若 control 看起来还活着（或 attempt 在途），事件先不占门限；如果随后的探活 / attempt 失败，这次失败会认领该事件：门限放行就清零预算、给完整 3 次，被拒就登记 owed 到期兑现。hello 或 pong 证明连接健康后清除这个待认领标记。连接在 hello 之后（token/健康检查/升级阶段）失败为可重试的 `.failed` 时，之后的外部事件/owed 也会开始新一轮；配对、凭据、本地端口、本机运行时等需要用户处理的失败不会自动重连。连接稳定超过 30 秒后再断开可开始新一轮预算。Mac 每 15 秒心跳，35 秒无任何消息才判失活；服务端读写期限为 3 个心跳（45 秒）。
   同一 `version/commit` 重连保留页面与终端布局；hello 中任一值变化则绕过本地缓存重新加载主页面，使用保存的布局，避免旧网页调用新版 API。加载期间再次升级也会在当前导航完成后再加载。打开的反向通道自动恢复；浏览器宿主重新连接并同步服务端目录，Agent 浏览器操作须用户重新允许。
@@ -4799,7 +4799,7 @@ ref；连接中的同一元素仍可继续操作。状态跟随文档内 ref 生
 
 握手必须是 `Authorization: Bearer <本机 HTTP token>`，并带精确的
 `Origin: http://127.0.0.1:<主 UI 端口>`；只用 Cookie 或 `?t=` 均拒绝，
-即使同时提供 Bearer，也不接受含 `t` 的注册 URL。设备配对 token 仍由 Swift／`LocalCredentialStore`（0600 本地 `.loom-credentials`，自动迁移旧版钥匙串条目，见 v1.14）保管，
+即使同时提供 Bearer，也不接受含 `t` 的注册 URL。设备配对 token 仍由 Swift／`LocalCredentialStore`（`0700` 本地 `.loom-credentials` 目录内按主机分存的 `0600` `<host-id>.gateway.cred` / `<host-id>.tailcat.cred` 文件，自动迁移旧版钥匙串条目，见 v1.14）保管，
 本接口只接收通过现有网关 token op 取得的宿主 HTTP Bearer。
 原生 WebSocket 客户端也必须显式发送上述 Origin，端口为本机 `serve --local` 的实际端口。
 缺少 Origin、端口或协议不匹配均返回 403，不会建立登记会话。
@@ -4896,7 +4896,7 @@ Tunnel、link、U049 预算、BrowserHost、Attention、MacCap、FileTransfer �
 - **启动不让用户选机（U136）。** 启动时先给每台已保存的宿主（本机和开发机）建立会话，再开唯一的窗口并把每个会话绑定到它
   （每台宿主一个自己的 `BrowserTabsController`，回调按宿主路由），然后所有宿主在后台**并发**连接，各用各的 U049 预算，互不等待；
   窗口在连接完成前就打开，本机的连接进度显示在页面遮罩里，开发机的状态显示在侧栏（见下「页面看到的宿主状态」）。
-  需要用户先做事的宿主不会自己弹任何东西：设备凭据优先直接读取本地 `LocalCredentialStore`（0600 本地 `.loom-credentials`，不触发钥匙串弹窗，见 v1.14）；仅在首次迁移旧版钥匙串条目且钥匙串锁定或需要授权时（`kSecUseAuthenticationUIFail`，禁用静默授权弹窗）
+  需要用户先做事的宿主不会自己弹任何东西：设备凭据优先直接读取本地 `LocalCredentialStore`（`0700` 本地 `.loom-credentials` 目录内按主机分存的 `0600` `<host-id>.gateway.cred` / `<host-id>.tailcat.cred` 文件，不触发钥匙串弹窗，见 v1.14）；仅在首次迁移旧版钥匙串条目且钥匙串锁定或需要授权时（`kSecUseAuthenticationUIFail`，禁用静默授权弹窗）
   失败，该宿主标 `deferred`（「待连接」），未尝试，不计失败，用户点侧栏/设置里它的「连接」才做那一次带交互的连接；
   未配对或本地凭据与旧钥匙串均无凭据时标 `needs-pairing`，点「重新配对」才弹配对表。全新安装没有已配对宿主，直接进本机。
   没有可见窗口时点 Dock 图标（或菜单栏「打开 Argo」）重新打开这唯一的窗口。旧的 `loom.openHosts`、`loom.lastUsedHost` 在启动时删除。

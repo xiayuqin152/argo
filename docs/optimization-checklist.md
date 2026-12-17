@@ -97,7 +97,7 @@ v1.0.90 至 v1.0.104 已发布。[v1.0.104](https://github.com/xiayuqin152/argo/
 
 ### v1.0.105 · Mac 本地凭据免密升级、Claude 多步问答修复与后端全面收口
 
-- [x] macOS 客户端引入 `LocalCredentialStore`，将已配对设备凭据以 `0600` 权限保存在本地 `.loom-credentials` 文件（详见 [api.md](api.md) v1.14），并在首次读取时自动一次性迁移旧版 macOS 钥匙串条目，消除版本升级后因代码签名变化反复弹出钥匙串密码框的问题（实机原生升级与首次迁移留待实体 Mac 复核）。
+- [x] macOS 客户端引入 `LocalCredentialStore`，在 `0700` 本地 `.loom-credentials` 目录内按主机以 `0600` 权限分别保存凭据文件（`<host-id>.gateway.cred` / `<host-id>.tailcat.cred`，详见 [api.md](api.md) v1.14），并在首次读取时自动一次性迁移旧版 macOS 钥匙串条目，消除版本升级后因代码签名变化反复弹出钥匙串密码框的问题（实机原生升级与首次迁移留待实体 Mac 复核）。
 - [x] 修复 ChatUI 中 Claude `AskUserQuestion` 多步选项回答无法发出问题：完善多步 PTY 按键顺序投递、汇总审阅（review）页提交确认、中间切页（tab-switch）后的状态唤醒，以及 `ultracode` 边框样式下的终端问题菜单识别。
 - [x] 收口其余 `argo15-*` 后端加固项，涵盖安全与身份边界、会话唤醒、`tmux` 交互、省内存模式（`perfmode`）与历史搜索来源隔离，并补齐 `auth.go` 携带当前主机与端口的登录提示。
 

@@ -85,7 +85,7 @@
 | D-PATH-05 | 文件不存在 | stat | 404；越界不存在的仍是 403 | go `TestStat` | 否 |
 | D-PATH-06 | 工作区 W1、W2 | 用 W1 的 id 访问 W2 的根目录 | 403 | go `TestResolveContextPreservesWorkspaceAuthorization` | 否 |
 | D-PATH-07 | 作用域参数 | `/api/git/status`、`watch` 订阅、`/api/index/status` 的 `roots=` 带一个非本工作区根目录、或一个根目录的子目录 | 403 | go `TestParseRoots`、`TestGitStatusWithRootsScope` | 否 |
-| D-PATH-08 | `/api/browse` | path 为 `$HOME` 外（`/etc`、`/`、`$HOME/../other`）、`$HOME` 下 symlink 指外 | 403；只列目录，隐藏目录在最后 | go `TestBrowseListsFoldersHiddenLast`、`TestPathFormsUseOneScope` | 否 |
+| D-PATH-08 | `/api/browse` | 浏览 `$HOME` 外可读绝对目录（`/`、`$HOME` 外目录、指向外部的 symlink）、相对路径、无 OS 权限目录，并对被浏览目录发起 `/api/stat`、`/api/index/status`、`/api/download` | 可读绝对目录允许单层列目录（默认只列目录、隐藏目录在最后）；相对路径与 OS 无权限目录返回 403；浏览工作区根目录外的路径绝不授予 `/api/stat`、`/api/index/status` 或 `/api/download` 访问权限（仍返回 403） | go `TestBrowseListsFoldersHiddenLast`、`TestBrowseGenericDirectoriesDoesNotGrantWorkspaceAccess`、`TestPathsOutsideTheWorkspaceAreRefused` | 否 |
 | D-PATH-09 | 终端 | `POST /api/terminals` cwd 在根目录外；用 cwdNow（已 cd 到 /tmp）作为新终端 cwd | 403；cwdNow 本身仍返回 | go `TestTerminalContextAndCwdNow`、`TestTerminalLaunchCwdFromContext` | 否 |
 | D-PATH-10 | 删除旧接口 | `/api/tree`、`/api/file*`、`/api/find`、`/api/search`、`/api/git/show` | 404 | go `TestEditorEndpointsAreGone` | 否 |
 
@@ -485,7 +485,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | S-06 | token 泄漏 | `/?t=` 后地址栏、`Referer`、loomd.log、ptyd 环境、Agent 环境 | 303 后 URL 不含 token；日志不打印 token；子进程 env 无 token | sh（grep $T 下所有日志和 `/proc/*/environ`） | 否 |
 | S-08 | 终端注入 | Agent 原生记录、终端标题、git 分支名含 ESC、`<script>`、`"onerror=` | UI 中按文本渲染（无 innerHTML 执行）；不控制终端 | go `TestCleanNativeHistoryCannotControlTerminal` + cdp（种子仓库用恶意分支名） | 否 |
 | S-09 | 引用粘贴注入 | 选区文本含 `ESC[201~` 后跟命令 | bracketed paste 内容中的 `ESC[201~` 被剥离/转义，不提前结束粘贴 | node `linkage.test.mjs`、`delivery.test.mjs`、`broadcast.test.mjs` | 否 |
-| S-10 | `POST /api/terminals/{id}/input` | 跨工作区终端 id、不存在 id | 404/403；规则同其他 POST（Origin、无 `?t=`） | go `TestTerminalInput`、`TestTerminalChatInputRechecksIdentityBeforeEnter` | 否 |
+| S-10 | `POST /api/terminals/{id}/input` | 跨工作区终端 id（Agent CLI `WriteOwnWS` 作用域）、不存在 id、缺/异源 Origin 或 `?t=` | 不存在 id 返回 404；Agent 跨工作区写入返回 403；HTTP POST 规则同其他写接口（Origin、无 `?t=`） | go `TestStateChangingRequestsNeedHeaderOrCookieAndSameOrigin`、`TestTerminalsLifecycleAndReattach`、`TestCLITargetWorkspaceRejectsUnassignedTerminalSpoofing`、`TestTerminalInputHTTPAuthAndScope` | 否 |
 | S-11 | git 参数注入 | ref/branch/base/q 以 `-` 开头、含 `--upload-pack`、`$(...)` | 被校验拒绝；所有 git 调用用 argv 数组并在用户参数前加 `--` | go `TestGitShowRefusesRefInjection`、`TestValidRefAndBranch`、`TestArgsKeepQueryOutOfOptions` | 否 |
 | S-12 | tarball/下载 | sha 不符、HTTP 降级、重定向到他处 | 只认固定 URL + sha256 | go `TestInstallVerifiesHashAndArch` | 否 |
 | S-13 | 浏览器能力边界 | 检查宿主协议与 CLI 命令表 | 无 cookie/header/原始 CDP/Mac 文件/剪贴板接口；开发机无 Chromium、无 TCP 调试端口 | go + sh（`pgrep -a chrome` 只有测试自己的 headless） | 否 |
@@ -509,7 +509,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | S-MUT-08 | 根目录校验先判前缀后 resolve symlink | `TestResolveFollowsSymlinksBeforeTheRootCheck` |
 | S-MUT-09 | 根目录前缀判断不按路径段（`strings.HasPrefix`） | `TestPathsOutsideTheWorkspaceAreRefused`、`TestResolveLongSymlinkSpellingKeepsRootBoundary`（D-PATH-03） |
 | S-MUT-10 | `roots=` 作用域不校验属于工作区 | `TestParseRoots`、`TestURLRefusesForeignRoots` |
-| S-MUT-11 | browse 不限制 `$HOME` | `TestBrowseListsFoldersHiddenLast`、`TestPathFormsUseOneScope`（D-PATH-08） |
+| S-MUT-11 | browse 放行相对路径/OS 无权限目录，或浏览工作区外目录后授予 `/api/stat`、`/api/index/status`、`/api/download` 访问权限 | `TestBrowseListsFoldersHiddenLast`、`TestBrowseGenericDirectoriesDoesNotGrantWorkspaceAccess`、`TestPathsOutsideTheWorkspaceAreRefused`（D-PATH-08） |
 | S-MUT-12 | ref 正则放宽（允许前导 `-`） | `TestValidRefAndBranch`、`TestGitShowRefusesRefInjection` |
 | S-MUT-13 | worktree 失败不回滚 | `TestAddRepoWorktreesRollbackKeepsWhatItDidNotMake`（D-WT-05） |
 | S-MUT-14 | ptyd SO_PEERCRED 检查去掉 | `TestPeerAllowedOnlySameUID` |

@@ -43,8 +43,8 @@ export const ALLOWED = [
     why: 'the Swift module directories mac/Sources/Loom* and the LoomKit module are source-tree names, not renamed',
   },
   {
-    files: /./, re: /\bLoom\/(?:audit|domain-cleanup|Layouts|PageState|PageHangs)\b/g,
-    why: 'Mac data directories under Application Support/Loom: users have data there (layouts, page state, audit); the bundle id and these paths are kept by decision',
+    files: /./, re: /\bLoom\/(?:\.loom-credentials|audit|domain-cleanup|Layouts|PageState|PageHangs)\b/g,
+    why: 'Mac data directories under Application Support/Loom: users have data there (.loom-credentials, layouts, page state, audit); the bundle id and these paths are kept by decision',
   },
   {
     files: /./, re: /\bLoom Local Signing\b/g,
