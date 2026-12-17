@@ -24,7 +24,7 @@ func TestContinueTaskKeepsRecordedSession(t *testing.T) {
 		"other-home", "other-dir", "other-command", "other-profile", "other-alias",
 		"symlink", "link-parent", "outside-link", "legacy", "stricter-history",
 		"codex-model", "claude-model", "invalid-model",
-		"worktree", "removed-worktree", "removed-during-prepare", "changed-branch", "redirected-dir",
+		"worktree", "removed-worktree", "removed-during-prepare", "recreated-during-prepare", "changed-branch", "redirected-dir",
 	} {
 		t.Run(which, func(t *testing.T) {
 			engine, homeKey, flag := "codex", "CODEX_HOME", "-m"
@@ -74,7 +74,7 @@ func TestContinueTaskKeepsRecordedSession(t *testing.T) {
 				if err := os.Symlink(t.TempDir(), m.CWD); err != nil {
 					t.Fatal(err)
 				}
-			case "worktree", "removed-worktree", "removed-during-prepare", "changed-branch":
+			case "worktree", "removed-worktree", "removed-during-prepare", "recreated-during-prepare", "changed-branch":
 				repo := t.TempDir()
 				git(t, repo, "init", "-q")
 				git(t, repo, "commit", "--allow-empty", "-qm", "base")
@@ -123,11 +123,13 @@ func TestContinueTaskKeepsRecordedSession(t *testing.T) {
 			calls := 0
 			s.LoginEnv = func() ([]string, error) {
 				calls++
-				if which == "removed-during-prepare" {
+				if which == "removed-during-prepare" || which == "recreated-during-prepare" {
 					// Removal and recreation can finish while resolving the session.
 					git(t, task.Worktree.Repo, "worktree", "remove", m.CWD)
-					if _, err := providers.MarkWorktreeRemoved(m.CWD); err != nil {
-						t.Fatal(err)
+					if which == "removed-during-prepare" {
+						if _, err := providers.MarkWorktreeRemoved(m.CWD); err != nil {
+							t.Fatal(err)
+						}
 					}
 					git(t, task.Worktree.Repo, "worktree", "add", "-q", m.CWD, task.Worktree.Branch)
 				}

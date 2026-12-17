@@ -365,11 +365,34 @@ func sameRetryError(snap *model.Snapshot, errorAt time.Time) bool {
 }
 
 func (body *terminalInput) matchesUnmanaged(u *terminalUnmanaged, native *unmanagedNative) bool {
-	return u != nil && body.origin.Matches(u.identity) &&
-		(body.errorAt.IsZero() || body.retryDest == localRetryDestination(u, native))
+	if u == nil || !body.origin.Matches(u.identity) {
+		return false
+	}
+	if body.destination == nil {
+		return true // immediate commands have their own input guards
+	}
+	return native != nil && body.bindWakeSource(native.Session, localRetryDestination(u, native))
 }
 
-func (h *terminalWakes) writeWakeInput(it terminalWake, waitAfter time.Time) error {
+// Called after matching the process and session. A Claude registration can
+// precede the first transcript. Pin the first file at that exact source,
+// including when a busy composer defers the write to another delivery pass.
+func (body *terminalInput) bindWakeSource(ms providers.ManualSession, current deliveryDestination) bool {
+	want := body.destination
+	first := body.errorAt.IsZero() && ms.Engine == "claude" && current.SessionSource != ""
+	if current.Native == "" && !(first && ms.Binding == "process-session-file") {
+		return false
+	}
+	if body.errorAt.IsZero() && *want == (deliveryDestination{}) {
+		*want = current // older local receipts carry only process and session
+	} else if first && want.Native == "" && want.SessionSource == current.SessionSource &&
+		(ms.Binding == "process-session-file" || ms.Binding == "process-fd") {
+		want.Native = current.Native
+	}
+	return *want == current
+}
+
+func (h *terminalWakes) writeWakeInput(it *terminalWake, waitAfter time.Time) error {
 	var errorAt time.Time
 	if it.Source == terminalContinueSource {
 		st, err := h.s.continues.settingsSnapshot()
@@ -387,14 +410,14 @@ func (h *terminalWakes) writeWakeInput(it terminalWake, waitAfter time.Time) err
 	user := false
 	text := pasteStart + it.Text + pasteEnd
 	if it.Source == conditionSource {
-		text = pasteStart + conditionMessage(it) + pasteEnd
+		text = pasteStart + conditionMessage(*it) + pasteEnd
 	}
-	return h.s.deliveryTarget(it).writeInput(terminalInput{Data: &text, User: &user, Submit: true, Guard: true, automatic: true, origin: it.Origin, waitAfter: waitAfter, errorAt: errorAt, retryDest: it.Destination})
+	return h.s.deliveryTarget(*it).writeInput(terminalInput{Data: &text, User: &user, Submit: true, Guard: true, automatic: true, origin: it.Origin, waitAfter: waitAfter, errorAt: errorAt, destination: &it.Destination})
 }
 
 func (s *Server) terminalContinue(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	u, err := s.captureTerminalUnmanaged(id, cliCallerFrom(r.Context()).Peer)
+	u, _, err := s.captureTerminalUnmanaged(id, cliCallerFrom(r.Context()).Peer)
 	if err != nil {
 		fail(w, err)
 		return

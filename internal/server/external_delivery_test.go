@@ -159,6 +159,47 @@ func (f *hostedFixture) endpoint(action string) string {
 	return "/api/sessions/" + f.sid + "/" + action + "?engine=" + f.engine + "&ws=" + f.ws
 }
 
+func TestHostedTmuxScreenUsesOriginalTerminal(t *testing.T) {
+	cmd := exec.Command("cat")
+	pt, err := pty.Start(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { pt.Close(); cmd.Process.Kill(); cmd.Wait() }()
+	pid := cmd.Process.Pid
+	bin := t.TempDir()
+	writeExec(t, filepath.Join(bin, "tmux"), `#!/bin/sh
+[ "$1" = -S ] && [ "$6" = '%0' ] || exit 1
+case "$2" in
+  /inner) pid=$CLI_PID ;;
+  /outer) pid=$PPID ;;
+  *) exit 1 ;;
+esac
+printf 'screen\n%s\t%s\t0\t0\t0\t0\t80\t24' "$6" "$pid"
+case "$*" in *pane_synchronized*) printf '\t%s' "$SYNC" ;; esac
+printf '\n'
+`)
+	t.Setenv("PATH", bin)
+	t.Setenv("CLI_PID", strconv.Itoa(pid))
+	t.Setenv("SYNC", "0")
+	target := hostedDeliveryTarget{s: &Server{ctx: t.Context()}, origin: terminalAgentIdentity{PID: pid, Start: procid.Start(pid)},
+		destination: deliveryDestination{Kind: "tmux", Socket: "/inner", Pane: "%0"}}
+	if _, err := target.tmuxScreen(); err != nil {
+		t.Fatal(err)
+	}
+	target.destination.Socket = "/outer"
+	if _, err := target.tmuxScreen(); err == nil {
+		t.Error("accepted an ancestor pane with a different controlling terminal")
+	}
+	target.destination.Socket = "/inner"
+	for _, sync := range []string{"1", ""} {
+		t.Setenv("SYNC", sync)
+		if _, err := target.tmuxScreen(); err == nil {
+			t.Errorf("accepted synchronized input %q", sync)
+		}
+	}
+}
+
 func TestHostedDeliveryRealPrivateTmux(t *testing.T) {
 	if isolate(t) {
 		return

@@ -246,11 +246,16 @@ func TestManualClearExcludesOnlyManagedHome(t *testing.T) {
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
 	pid := cmd.Process.Pid
 	fg := []providers.ForegroundProcess{{PID: pid, Start: procid.Start(pid), Name: "claude", Argv: []string{"claude", "--resume", old}}}
+	original := chatForegroundProcesses
+	t.Cleanup(func() { chatForegroundProcesses = original })
+	chatForegroundProcesses = func(int) []providers.ForegroundProcess { return fg }
+	// The wrapper's directory differs from that of the CLI it launched.
+	info := ptyd.Info{ID: "hc-first", PID: pid, Alive: true, CwdNow: t.TempDir()}
 	check := func(wantID, binding string) {
 		t.Helper()
-		got, ok := providers.BindManualSessionWithManaged("claude", fg, s.managedNativeSessions(m.CWD)...)
+		_, _, _, got, ok := s.bindUnmanagedSession(info, false)
 		if !ok || got.ID != wantID || got.Binding != binding {
-			t.Fatalf("got %+v, want %q by %s", got, wantID, binding)
+			t.Errorf("got %s by %s, want %s by %s", got.ID, got.Binding, wantID, binding)
 		}
 	}
 	check(old, "argv-session")
@@ -258,13 +263,23 @@ func TestManualClearExcludesOnlyManagedHome(t *testing.T) {
 	// The managed launch ID exists in A. Its copy in B belongs to the manual CLI.
 	path := record(launchID)
 	check(launchID, "new-transcript")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s.bindUnmanagedSessionContext(ctx, info, false)
+	if _, ok := s.peekManualSession(t.Context(), info.ID, "claude", pid, fg[0].Start); !ok {
+		t.Error("canceled lookup erased the cached session")
+	}
 	// For an unchanged ID the observed transcript determines the managed home.
 	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: launchID, Transcript: path}); err != nil {
 		t.Fatal(err)
 	}
+	if got, _, _ := s.unmanagedChatSource(info, ""); got.Session != old {
+		t.Errorf("cached guess survived managed binding: %s", got.Session)
+	}
 	check(old, "argv-session")
 	// The managed run moves to another ID in B. Its transcript must be
 	// excluded even though the CLI reaches B through a symlink.
+	info.CwdNow = m.CWD
 	observed := store.UUID()
 	path = record(observed)
 	newer := time.Now().Add(time.Second)
@@ -276,6 +291,31 @@ func TestManualClearExcludesOnlyManagedHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(launchID, "new-transcript")
+
+	// Another terminal can prove ownership after this guess was cached.
+	peer := providers.ManualSession{Engine: "claude", ID: launchID, PID: os.Getpid(), ProcessStart: procid.Start(os.Getpid()), Binding: "process-fd", CWD: t.TempDir()}
+	note := func(project string) {
+		peer.Transcript = filepath.Join(alias, "projects", providers.ClaudeProjectPath(project), launchID+".jsonl")
+		write(t, peer.Transcript, fmt.Sprintf(`{"type":"user","sessionId":%q,"cwd":%q}
+{"type":"assistant","sessionId":%q,"cwd":%q}
+`, launchID, project, launchID, peer.CWD))
+		s.terminalObservations.noteManualSession(ptyd.Info{ID: "hc-peer"}, "claude", peer.PID, peer.ProcessStart, peer)
+	}
+	note(peer.CWD)
+	if got, _, _ := s.unmanagedChatSource(info, ""); got.Session != launchID {
+		t.Errorf("different project displaced the binding: %s", got.Session)
+	}
+	// A tool changed the peer's cwd after it opened this project's file.
+	note(m.CWD)
+	if _, ok := s.lastManualSession(info.ID); ok {
+		t.Error("exit history retained a peer's transcript")
+	}
+	if _, ok := s.peekManualSession(t.Context(), info.ID, "claude", pid, fg[0].Start); ok {
+		t.Error("degraded probe retained a peer's transcript")
+	}
+	if got, _, _ := s.unmanagedChatSource(info, ""); got.Session != old {
+		t.Errorf("cached guess survived peer evidence: %s", got.Session)
+	}
 }
 
 // DSCC passes --session-id on the command line. Only that id, verified against

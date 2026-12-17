@@ -13,6 +13,7 @@ import (
 
 	"loom/internal/discover"
 	"loom/internal/gitx"
+	"loom/internal/paths"
 	"loom/internal/workspace"
 )
 
@@ -821,4 +822,294 @@ func TestTaskWorktreeCheckReusableSymlinkAndRelativeGitdir(t *testing.T) {
 	if err := checkReusableWorktree(&TaskWorktree{Path: nonGit}); err == nil || !strings.Contains(err.Error(), "不是 git 工作树") {
 		t.Fatalf("non-git reuse error = %v, want 不是 git 工作树", err)
 	}
+}
+
+func TestTaskWorktreeRecreatedOnSameBranch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	meta, w := newRemovableTaskWorktree(t, "recreated")
+	record := mustReadTask(t, meta.ID)
+	if err := checkReusableWorktree(record.Worktree); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, w.Repo, "worktree", "remove", w.Path)
+	gitFixture(t, w.Repo, "worktree", "add", "-q", w.Path, w.Branch)
+	record = mustReadTask(t, meta.ID)
+	if err := checkReusableWorktree(record.Worktree); err == nil {
+		t.Error("queued task accepted the replacement")
+	}
+	record.Outcome = OutcomeReportedDone
+	record.CheckSpec = &TaskCheckSpec{Source: CheckSourceTask, Command: ": > check-ran"}
+	writeTaskFixture(t, record, "do work")
+	runTaskCheck(record)
+	if check := mustReadTask(t, meta.ID).Check; check == nil || check.State != checkError || !strings.Contains(check.Error, "已被替换") {
+		t.Errorf("queued check on replacement: %+v", check)
+	}
+	if _, err := os.Stat(filepath.Join(w.Path, "check-ran")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("ran the check command in the replacement")
+	}
+	if _, err := RemoveTaskWorktree(meta.ID, RemoveOptions{}); err == nil {
+		t.Fatal("task cleanup removed the replacement")
+	}
+	if err := rollbackTaskWorktree(w); err == nil {
+		t.Fatal("rollback accepted the replacement")
+	}
+	if _, err := MarkWorktreeRemoved(w.Path); err == nil || mustReadTask(t, meta.ID).Worktree.RemovedAt != nil {
+		t.Error("late cleanup marked a live path removed")
+	}
+	if _, err := os.Stat(filepath.Join(w.Path, "f.txt")); err != nil {
+		t.Fatalf("replacement not preserved: %v", err)
+	}
+}
+
+func blockWorktreeSetupRelease(t *testing.T, wtPath string) {
+	t.Helper()
+	stateDir, err := paths.StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	abs, err := filepath.Abs(wtPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canon := paths.Canonical(abs)
+	sum := sha256.Sum256([]byte(canon))
+	logDir := filepath.Join(stateDir, "worktree-setup", hex.EncodeToString(sum[:])[:16]+"-init.log")
+	if err := os.MkdirAll(filepath.Join(logDir, "blocker"), 0700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRemoveTaskWorktreeRecordsRemovalWhenSetupReleaseFails(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	meta, w := newRemovableTaskWorktree(t, "release-fail")
+	sibling := meta
+	sibling.ID = "release-fail-sibling"
+	siblingWT := *w
+	sibling.Worktree = &siblingWT
+	writeTaskFixture(t, sibling, "sibling round")
+
+	blockWorktreeSetupRelease(t, w.Path)
+
+	out, err := RemoveTaskWorktree(meta.ID, RemoveOptions{})
+	if err == nil {
+		t.Fatal("expected worktreesetup.Release error to be reported")
+	}
+	if _, statErr := os.Lstat(w.Path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("worktree path still exists after removal: %v", statErr)
+	}
+	if out.Worktree == nil || out.Worktree.RemovedAt == nil {
+		t.Fatalf("returned task missing RemovedAt: %+v", out.Worktree)
+	}
+	if got := mustReadTask(t, meta.ID); got.Worktree == nil || got.Worktree.RemovedAt == nil {
+		t.Fatalf("persisted task missing RemovedAt: %+v", got.Worktree)
+	}
+	if got := mustReadTask(t, sibling.ID); got.Worktree == nil || got.Worktree.RemovedAt == nil {
+		t.Fatalf("sibling task missing RemovedAt: %+v", got.Worktree)
+	}
+	if _, err := RemoveTaskWorktree(meta.ID, RemoveOptions{}); err == nil || !strings.Contains(err.Error(), "已经删除") {
+		t.Fatalf("second RemoveTaskWorktree error = %v, want 已经删除", err)
+	}
+}
+
+func TestRollbackTaskWorktreeDeletesBranchWhenSetupReleaseFails(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("GIT_AUTHOR_NAME", "t")
+	t.Setenv("GIT_AUTHOR_EMAIL", "t@x")
+	t.Setenv("GIT_COMMITTER_NAME", "t")
+	t.Setenv("GIT_COMMITTER_EMAIL", "t@x")
+	repo := newGitRepo(t)
+	plan, err := planTaskWorktree(repo, "feat/rb-release-fail", "HEAD", filepath.Join(t.TempDir(), "wt-root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTaskWorktree(plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.recordCheckout(); err != nil {
+		t.Fatal(err)
+	}
+	if !gitx.BranchExists(repo, plan.Branch) {
+		t.Fatalf("branch %s not created", plan.Branch)
+	}
+	blockWorktreeSetupRelease(t, plan.Path)
+
+	err = rollbackTaskWorktree(plan)
+	if err == nil {
+		t.Fatal("expected rollback to report worktreesetup.Release error")
+	}
+	if _, statErr := os.Lstat(plan.Path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rollback left worktree directory: %v", statErr)
+	}
+	if gitx.BranchExists(repo, plan.Branch) {
+		t.Fatalf("rollback orphaned created branch %s after Release failure", plan.Branch)
+	}
+
+	// When both Release fails and the branch has a new commit (kept refusal),
+	// both errors are joined while preserving the committed branch.
+	keptPlan, err := planTaskWorktree(repo, "feat/rb-release-kept", "HEAD", filepath.Join(t.TempDir(), "wt-root-kept"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTaskWorktree(keptPlan); err != nil {
+		t.Fatal(err)
+	}
+	if err := keptPlan.recordCheckout(); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, keptPlan.Path, "commit", "--allow-empty", "-qm", "user work")
+	blockWorktreeSetupRelease(t, keptPlan.Path)
+
+	err = rollbackTaskWorktree(keptPlan)
+	if err == nil || !strings.Contains(err.Error(), "回滚：") || !strings.Contains(err.Error(), "init.log") {
+		t.Fatalf("rollback error = %v, want both Release error and kept branch refusal", err)
+	}
+	if !gitx.BranchExists(repo, keptPlan.Branch) {
+		t.Fatalf("rollback deleted committed branch %s", keptPlan.Branch)
+	}
+}
+
+func TestRunTaskCheckLegacyRecordGuardsWorktreeWhileQueued(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Run("removed and recreated with MarkWorktreeRemoved while queued", func(t *testing.T) {
+		meta, w := newRemovableTaskWorktree(t, "chk-legacy-marked")
+		writeTaskConfig(t, `{"tasks":{"checks":1,"admitGap":"0s"}}`)
+		oldPoll := checkQueuePoll
+		checkQueuePoll = 20 * time.Millisecond
+		t.Cleanup(func() { checkQueuePoll = oldPoll })
+
+		blockerDir := t.TempDir()
+		blocker, gate := holdCheck(t, blockerDir, "chk-blocker-1", "running")
+		blockerDone := startTaskTestCheck(t, blocker, gate)
+		awaitTaskCondition(t, func() bool {
+			_, err := os.Stat(filepath.Join(blockerDir, "running"))
+			return err == nil
+		})
+
+		record := mustReadTask(t, meta.ID)
+		record.Worktree.CheckoutID = "" // legacy/downgraded record
+		record.Outcome = OutcomeReportedDone
+		record.RunnerPID = os.Getpid()
+		record.RunnerStart = ProcessStart(os.Getpid())
+		record.CheckSpec = &TaskCheckSpec{Source: CheckSourceTask, Command: ": > check-ran"}
+		writeTaskFixture(t, record, "do work")
+
+		done := startTaskTestCheck(t, record, nil)
+		awaitTaskCondition(t, func() bool {
+			c := mustReadTask(t, meta.ID).Check
+			return checkQueued(c)
+		})
+
+		gitFixture(t, w.Repo, "worktree", "remove", w.Path)
+		if ids, err := MarkWorktreeRemoved(w.Path); err != nil || len(ids) != 1 || ids[0] != meta.ID {
+			t.Fatalf("MarkWorktreeRemoved = (%v, %v), want [%s]", ids, err, meta.ID)
+		}
+		gitFixture(t, w.Repo, "worktree", "add", "-q", w.Path, w.Branch)
+
+		if err := gate.Close(); err != nil {
+			t.Fatal(err)
+		}
+		<-blockerDone
+		<-done
+
+		if check := mustReadTask(t, meta.ID).Check; check == nil || check.State != checkError || !strings.Contains(check.Error, "已删除") {
+			t.Fatalf("check after queued MarkWorktreeRemoved = %+v, want checkError mentioning 已删除", check)
+		}
+		if _, err := os.Stat(filepath.Join(w.Path, "check-ran")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("check command ran in replacement worktree after MarkWorktreeRemoved")
+		}
+	})
+
+	t.Run("removed and recreated without MarkWorktreeRemoved while queued", func(t *testing.T) {
+		meta, w := newRemovableTaskWorktree(t, "chk-legacy-replaced")
+		writeTaskConfig(t, `{"tasks":{"checks":1,"admitGap":"0s"}}`)
+		oldPoll := checkQueuePoll
+		checkQueuePoll = 20 * time.Millisecond
+		t.Cleanup(func() { checkQueuePoll = oldPoll })
+
+		blockerDir := t.TempDir()
+		blocker, gate := holdCheck(t, blockerDir, "chk-blocker-2", "running")
+		blockerDone := startTaskTestCheck(t, blocker, gate)
+		awaitTaskCondition(t, func() bool {
+			_, err := os.Stat(filepath.Join(blockerDir, "running"))
+			return err == nil
+		})
+
+		record := mustReadTask(t, meta.ID)
+		record.Worktree.CheckoutID = "" // legacy/downgraded record
+		record.Outcome = OutcomeReportedDone
+		record.RunnerPID = os.Getpid()
+		record.RunnerStart = ProcessStart(os.Getpid())
+		record.CheckSpec = &TaskCheckSpec{Source: CheckSourceTask, Command: ": > check-ran"}
+		writeTaskFixture(t, record, "do work")
+
+		done := startTaskTestCheck(t, record, nil)
+		awaitTaskCondition(t, func() bool {
+			c := mustReadTask(t, meta.ID).Check
+			return checkQueued(c)
+		})
+
+		gitFixture(t, w.Repo, "worktree", "remove", w.Path)
+		gitFixture(t, w.Repo, "worktree", "add", "-q", w.Path, w.Branch)
+
+		if err := gate.Close(); err != nil {
+			t.Fatal(err)
+		}
+		<-blockerDone
+		<-done
+
+		if check := mustReadTask(t, meta.ID).Check; check == nil || check.State != checkError || !strings.Contains(check.Error, "已被替换") {
+			t.Fatalf("check after queued replacement = %+v, want checkError mentioning 已被替换", check)
+		}
+		if _, err := os.Stat(filepath.Join(w.Path, "check-ran")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("check command ran in replacement worktree")
+		}
+	})
+
+	t.Run("already marked removed fails immediately before queueing", func(t *testing.T) {
+		meta, w := newRemovableTaskWorktree(t, "chk-already-removed")
+		writeTaskConfig(t, `{"tasks":{"checks":1,"admitGap":"0s"}}`)
+		oldPoll := checkQueuePoll
+		checkQueuePoll = 20 * time.Millisecond
+		t.Cleanup(func() { checkQueuePoll = oldPoll })
+
+		blockerDir := t.TempDir()
+		blocker, gate := holdCheck(t, blockerDir, "chk-blocker-3", "running")
+		blockerDone := startTaskTestCheck(t, blocker, gate)
+		awaitTaskCondition(t, func() bool {
+			_, err := os.Stat(filepath.Join(blockerDir, "running"))
+			return err == nil
+		})
+
+		now := time.Now().UTC()
+		record := mustReadTask(t, meta.ID)
+		record.Worktree.RemovedAt = &now
+		record.Outcome = OutcomeReportedDone
+		record.RunnerPID = os.Getpid()
+		record.RunnerStart = ProcessStart(os.Getpid())
+		record.CheckSpec = &TaskCheckSpec{Source: CheckSourceTask, Command: ": > check-ran"}
+		writeTaskFixture(t, record, "do work")
+
+		// Must finish immediately even while blocker holds the only check slot.
+		runTaskCheck(record)
+		if check := mustReadTask(t, meta.ID).Check; check == nil || check.State != checkError || !strings.Contains(check.Error, "已删除") {
+			t.Fatalf("check on already-removed worktree = %+v, want checkError mentioning 已删除", check)
+		}
+		if _, err := os.Stat(filepath.Join(w.Path, "check-ran")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("check command ran on already-removed worktree")
+		}
+		if err := gate.Close(); err != nil {
+			t.Fatal(err)
+		}
+		<-blockerDone
+	})
 }

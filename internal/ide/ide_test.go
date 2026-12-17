@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -486,6 +487,53 @@ func TestSweepOnlyRemovesStaleLoomLocks(t *testing.T) {
 	}
 	if _, err := os.Stat(foreign); err != nil {
 		t.Fatalf("foreign lock removed: %v", err)
+	}
+}
+
+func TestStartupSkipsSpecialFiles(t *testing.T) {
+	home, _ := testEnv(t)
+	locks := filepath.Join(home, ".claude", "ide")
+	if err := os.MkdirAll(locks, 0700); err != nil {
+		t.Fatal(err)
+	}
+	records, err := savedDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(home, "other")
+	writeLockFile(t, target, map[string]any{"ideName": "Loom"})
+	var keep []string
+	for dir, suffix := range map[string]string{locks: ".lock", records: ".json"} {
+		link, pipe := filepath.Join(dir, "12345"+suffix), filepath.Join(dir, "12346"+suffix)
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(pipe, 0600); err != nil {
+			t.Fatal(err)
+		}
+		keep = append(keep, link, pipe)
+	}
+	done := make(chan error, 1)
+	go func() {
+		m, err := New(Options{Bridge: &fakeBridge{}})
+		if err == nil {
+			m.Restore(nil)
+			err = m.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("startup blocked reading a FIFO")
+	}
+	for _, path := range keep {
+		if _, err := os.Lstat(path); err != nil {
+			t.Error(err)
+		}
 	}
 }
 

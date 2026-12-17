@@ -29,6 +29,11 @@ func matchesAgentTerminal(info ptyd.Info, m model.Manifest) bool {
 	return a != nil && a.Run == m.ID && matchesAgentObservation(info.WS, a.Launch, m)
 }
 
+// Mutations require the actual terminal's workspace and launch.
+func (a *agentMeta) matchesLaunch(ws string, m model.Manifest) bool {
+	return a != nil && a.Run == m.ID && a.Launch == m.LaunchID && ws == m.WorkspaceID
+}
+
 // Restore advances the manifest before replacing the old terminal. Without
 // a launch tag, a retained shell needs the current wrapper's exit record.
 func (a *agentMeta) matchesExit(info ptyd.Info, m model.Manifest) bool {

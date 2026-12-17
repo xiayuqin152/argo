@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,7 +83,9 @@ func newAgentNotificationFixture(t *testing.T, event string) *agentNotificationF
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	f.notices.Start(s, nil)
+	// Only subscribe to the state stream. The tests drive the listing
+	// synchronously and do not need the stuck observer's initial scan.
+	f.notices.Start(struct{ notify.AgentSource }{s}, nil)
 	return f
 }
 
@@ -538,6 +542,82 @@ func TestAgentNotificationDoneBehindWaitingClock(t *testing.T) {
 	if first.sameObservation(next) || !first.sameAs(next) {
 		t.Fatal("the notifier lost a turn with the same displayed time")
 	}
+	second := done(f.at.Add(time.Millisecond), "second")
+	f.publish(second) // another turn finished before the next working observation
+	if got := f.records(t); len(got) != 2 || got[0].Payload.Body != "second" {
+		t.Fatalf("lost a rapid native completion: %+v", got)
+	}
+	for range 2 {
+		f.s.agents.publish(agentEvent{Run: "run", WS: "ws", Removed: true})
+		f.publish(fresh)
+		f.publish(second)
+	}
+	if got := f.records(t); len(got) != 2 {
+		t.Fatalf("replayed a native completion after restore: %+v", got)
+	}
+}
+
+func TestAgentNotificationOSCTurnsAcrossReconnects(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentDone)
+	f.current.Store(&teamView{})
+	s, h := f.s, f.s.agents
+	s.continues, s.ends, s.trust = newContinueEngine(s), newEndRecorder(s), newTrustNotices()
+	s.queue, s.timing.PollEvery = &queueHub{}, time.Hour
+	s.continues.loaded, s.ends.scannedAt = true, 1
+	s.loadEvery.Store(int64(time.Hour))
+	m := model.Manifest{ID: "run", WorkspaceID: "ws", CWD: t.TempDir(), Profile: model.Profile{Engine: "other"}}
+	e := &agentRun{manifest: m, loadedAt: time.Now(), ready: make(chan struct{})}
+	close(e.ready)
+	h.runs[m.ID] = e
+	h.checkout.init()
+	h.checkout.dirs[m.CWD] = checkoutDirs{}
+	info := ptyd.Info{ID: "term", WS: "ws", Alive: true, Agent: []byte(`{"run":"run","engine":"other"}`)}
+	// Replayed A gets a later display time. B and C keep that time and
+	// the same card revision, even though their done offsets advance.
+	const a = capWorking + capDone
+	const b = a + "  " + capWorking + capDone
+	const c = b + capWorking + capDone
+	frames := []string{a, "", a + " ", "", a + "  ", b, a, b, b + capDone + capIdle, c, c + capWorking, ""}
+	want := []int{1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 4, 4}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pass := 0
+	h.list = func(context.Context) ([]ptyd.Info, int, error) {
+		if pass > 0 {
+			if got := len(f.records(t)); got != want[pass-1] {
+				t.Fatalf("after frame %d: %d notifications, want %d", pass, got, want[pass-1])
+			}
+		}
+		if pass == len(frames) {
+			cancel()
+			return nil, 1, nil
+		}
+		output := frames[pass]
+		pass++
+		h.wake <- struct{}{}
+		if output == "" {
+			f.elapsed.Add(int64(time.Minute))
+			return nil, 1, nil
+		}
+		info.OutputAt = f.at.Add(time.Duration(f.elapsed.Load()))
+		end := int64(len(output))
+		stream := []fakeStreamFrame{
+			{event: &ptyd.Event{Type: "snapshot", End: &end, OutputEndSupported: true}},
+			{data: []byte(output)},
+		}
+		if output == c+capWorking {
+			// D finishes after exit while List still reports a live PTY.
+			final := end + int64(len(capDone))
+			stream = append(stream, fakeStreamFrame{event: &ptyd.Event{Type: "exit"}},
+				fakeStreamFrame{data: []byte(capDone)}, fakeStreamFrame{event: &ptyd.Event{Type: "output-end", End: &final}})
+		}
+		s.signalWatch = readSignalFrames(info, stream...).signalWatch
+		return []ptyd.Info{info}, 1, nil
+	}
+	h.poll(ctx)
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("poll stopped after %d frames: %v", pass, ctx.Err())
+	}
 }
 
 func TestAgentNotificationErrorBehindWaitingClock(t *testing.T) {
@@ -599,5 +679,131 @@ func TestAgentNotificationEvidenceStaysOffSocket(t *testing.T) {
 		if err != nil || bytes.Contains(data, []byte("private")) {
 			t.Fatalf("unexpected socket event: %s, %v", data, err)
 		}
+	}
+}
+
+func TestAgentNotificationRestoredFailure(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentError)
+	h := f.s.agents
+	v := teamView{Error: "failed", View: state.View{State: state.Error, StateStartedAt: f.at, ErrorAt: f.at}}
+	f.current.Store(&v)
+	failure := func(launch, message string, at time.Time) {
+		view := v
+		view.Error, view.ErrorAt = message, at
+		card := newAgentEvent("run", "ws", view)
+		card.launch.id = launch
+		h.publish(card)
+	}
+	failure("L1", "failed", f.at)
+	h.publish(agentEvent{Run: "run", WS: "ws", Removed: true})
+	f.holdDelivery(t)
+	for range 64 {
+		h.publish(agentEvent{Run: "gate", WS: "ws", State: "working", Revision: "progress"})
+	}
+	f.elapsed.Store(int64(time.Minute))
+	failure("L2", "failed", f.at)
+	failure("L2", "new failure", f.at.Add(time.Minute))
+	h.publish(agentEvent{Run: "run", WS: "ws", State: "working", at: f.at.Add(time.Minute)})
+	failure("L2", "flap", f.at.Add(time.Minute+time.Second))
+	close(f.release)
+	f.records(t)
+	h.publish(agentEvent{Run: "run", WS: "ws", Removed: true})
+	f.elapsed.Store(int64(2 * time.Minute))
+	failure("L3", "flap", f.at.Add(time.Minute+time.Second))
+	var got []string
+	for _, r := range f.records(t) {
+		if r.Payload.Run == "run" {
+			got = append(got, r.Payload.Body)
+		}
+	}
+	if !slices.Equal(got, []string{"new failure", "failed"}) {
+		t.Errorf("native failure after restore = %q", got)
+	}
+}
+
+func TestAgentNotificationOSCTurnsAfterPTYDRestart(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	f := newAgentNotificationFixture(t, notify.EventAgentDone)
+	f.current.Store(&teamView{})
+	s, h := f.s, f.s.agents
+	s.continues, s.ends, s.trust = newContinueEngine(s), newEndRecorder(s), newTrustNotices()
+	s.queue, s.timing.PollEvery = &queueHub{}, time.Hour
+	s.continues.loaded, s.ends.scannedAt = true, 1
+	s.loadEvery.Store(int64(time.Hour))
+	m := model.Manifest{ID: "run", WorkspaceID: "ws", CWD: t.TempDir(), Profile: model.Profile{Engine: "other"}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	h.checkout.init()
+	h.checkout.dirs[m.CWD] = checkoutDirs{}
+	info := ptyd.Info{ID: "term", WS: "ws", Alive: true, Agent: []byte(`{"run":"run","engine":"other"}`)}
+
+	type step struct {
+		pid    int
+		output string
+		want   int
+	}
+	// First ptyd (pid 1001) emits offset=1, advances to a higher offset, and
+	// reconnects without duplicating. Then ptyd restarts (pid 1002) and
+	// readopts the same terminal ID with a fresh replay ring buffer where a new
+	// OSC 7501 done starts at byte offset 0 (DoneOffset == 1).
+	const firstHigh = capDone + "padding-output" + capWorking + capDone
+	steps := []step{
+		{pid: 1001, output: capDone, want: 1},
+		{pid: 1001, output: firstHigh, want: 2},
+		{pid: 1001, output: "", want: 2},
+		{pid: 1001, output: firstHigh, want: 2},
+		{pid: 1002, output: capDone, want: 3},
+		{pid: 1002, output: capDone, want: 3},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pass := 0
+	h.list = func(context.Context) ([]ptyd.Info, int, error) {
+		if pass > 0 {
+			recs := f.records(t)
+			if len(recs) != steps[pass-1].want {
+				t.Fatalf("after step %d (pid=%d): %d notifications, want %d", pass, steps[pass-1].pid, len(recs), steps[pass-1].want)
+			}
+		}
+		if pass == len(steps) {
+			cancel()
+			return nil, steps[len(steps)-1].pid, nil
+		}
+		st := steps[pass]
+		pass++
+		h.wake <- struct{}{}
+		if st.output == "" {
+			f.elapsed.Add(int64(time.Minute))
+			return nil, st.pid, nil
+		}
+		f.elapsed.Add(int64(time.Second))
+		info.OutputAt = f.at.Add(time.Duration(f.elapsed.Load()))
+		end := int64(len(st.output))
+		stream := []fakeStreamFrame{
+			{event: &ptyd.Event{Type: "snapshot", End: &end, OutputEndSupported: true}},
+			{data: []byte(st.output)},
+		}
+		s.signalWatch = readSignalFrames(info, stream...).signalWatch
+		return []ptyd.Info{info}, st.pid, nil
+	}
+	h.poll(ctx)
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("poll stopped after %d steps: %v", pass, ctx.Err())
+	}
+	recs := f.records(t)
+	if len(recs) != 3 {
+		t.Fatalf("final notifications = %d, want 3", len(recs))
+	}
+	// Pre-restart offset=1 (recs[2]) and post-restart offset=1 (recs[0]) must
+	// not collide on the logical message ID suffix in outbox EventID.
+	_, postMsgID, okPost := strings.Cut(recs[0].EventID, "-")
+	_, preMsgID, okPre := strings.Cut(recs[2].EventID, "-")
+	if !okPost || !okPre || postMsgID == "" || preMsgID == "" || postMsgID == preMsgID {
+		t.Fatalf("post-restart offset=1 logical msg ID collided with pre-restart: post=%q pre=%q", recs[0].EventID, recs[2].EventID)
 	}
 }

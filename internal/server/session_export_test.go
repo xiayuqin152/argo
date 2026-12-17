@@ -20,6 +20,7 @@ import (
 	"loom/internal/agent/store"
 	"loom/internal/paths"
 	"loom/internal/ptyd"
+	"loom/internal/sessions"
 )
 
 func TestManualShellExportAfterCLIExit(t *testing.T) {
@@ -149,7 +150,7 @@ func TestReleasedShellExportUsesObservedSession(t *testing.T) {
 				t.Fatal(err)
 			}
 			w := httptest.NewRecorder()
-			s.writeExport(w, httptest.NewRequest(http.MethodGet, "/api/agents/"+m.ID+"/export", nil), v, file)
+			s.writeExport(w, httptest.NewRequest(http.MethodGet, "/api/agents/"+m.ID+"/export", nil), v, sessions.Session{Engine: v.Engine, Transcript: file})
 			var got exportView
 			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Run != m.ID || got.ID != id || got.Engine != engine ||
 				!got.Masked || len(got.Turns) != 1 || got.Turns[0].Prompt != "observed token=***" {
@@ -219,6 +220,88 @@ func TestSessionExportReadsTheWholeSessionMasked(t *testing.T) {
 	}
 	if w := e.do(http.MethodGet, "/api/sessions/"+id+"/export?ws="+url.QueryEscape(e.workspace(sessionRoot(t, e, "other"))), nil, bearer); w.Code != http.StatusNotFound {
 		t.Fatalf("another workspace's session: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestSessionExportRejectsReplacedTranscript(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			s, action, id, m, _ := savedLaunchFixture(t, engine)
+			mux := http.NewServeMux()
+			s.registerSessionAndSkillRoutes(mux)
+			orig, err := os.ReadFile(m.Transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foreignDir := t.TempDir()
+			replaced := strings.ReplaceAll(strings.ReplaceAll(string(orig), m.CWD, foreignDir), "saved launch", "foreign replacement")
+			export := func() *httptest.ResponseRecorder {
+				t.Helper()
+				w := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, "/api/sessions/"+id+"/export?ws="+url.QueryEscape(action.WS)+"&engine="+engine, nil)
+				mux.ServeHTTP(w, req)
+				return w
+			}
+			t.Cleanup(func() { beforeSessionExport = func(sessions.Session) {} })
+			checkConflict := func(name string, mutate func(sessions.Session)) {
+				t.Helper()
+				write(t, m.Transcript, string(orig))
+				called := false
+				beforeSessionExport = func(sess sessions.Session) {
+					called = true
+					mutate(sess)
+				}
+				w := export()
+				beforeSessionExport = func(sessions.Session) {}
+				if !called {
+					t.Fatalf("%s: export did not reach read step", name)
+				}
+				var errBody struct {
+					Code  string `json:"code"`
+					Error string `json:"error"`
+				}
+				if w.Code != http.StatusConflict || json.Unmarshal(w.Body.Bytes(), &errBody) != nil || errBody.Code != "session_source_changed" || strings.Contains(w.Body.String(), "foreign replacement") {
+					t.Fatalf("%s: status=%d body=%s", name, w.Code, w.Body.String())
+				}
+			}
+
+			checkConflict("atomic replacement", func(sess sessions.Session) {
+				tmp := sess.Transcript + ".new"
+				write(t, tmp, replaced)
+				if err := os.Rename(tmp, sess.Transcript); err != nil {
+					t.Fatal(err)
+				}
+			})
+			checkConflict("in-place rewrite", func(sess sessions.Session) {
+				if err := os.WriteFile(sess.Transcript, []byte(strings.Repeat(replaced, 3)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			})
+
+			// Live appends on the same indexed file remain exportable.
+			write(t, m.Transcript, string(orig))
+			appendedLine := `{"type":"user","sessionId":"` + id + `","cwd":"` + m.CWD + `","uuid":"u2","timestamp":"2026-11-15T10:00:05Z","message":{"role":"user","content":"appended turn"}}` + "\n"
+			if engine == "codex" {
+				appendedLine = `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"appended turn"}]}}` + "\n"
+			}
+			beforeSessionExport = func(sess sessions.Session) {
+				f, err := os.OpenFile(sess.Transcript, os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, werr := f.WriteString(appendedLine)
+				cerr := f.Close()
+				if werr != nil || cerr != nil {
+					t.Fatalf("append transcript: %v %v", werr, cerr)
+				}
+			}
+			w := export()
+			beforeSessionExport = func(sessions.Session) {}
+			var got exportView
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got.Turns) != 2 || got.Turns[0].Prompt != "saved launch" || got.Turns[1].Prompt != "appended turn" {
+				t.Fatalf("live append export: status=%d body=%s", w.Code, w.Body.String())
+			}
+		})
 	}
 }
 

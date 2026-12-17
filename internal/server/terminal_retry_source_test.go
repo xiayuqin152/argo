@@ -15,6 +15,38 @@ import (
 	"loom/internal/workspace"
 )
 
+func TestTerminalWakeFirstTranscript(t *testing.T) {
+	ms := providers.ManualSession{Engine: "claude", ID: "first", Binding: "process-session-file", CWD: t.TempDir()}
+	ms.Transcript = providers.ClaudeTranscriptPath(t.TempDir(), ms.CWD, ms.ID)
+	d := localInputDestination(manualSessionSource(ms), ms.Transcript)
+	wake := terminalInput{destination: &d}
+	if d.SessionSource == "" || d.Native != "" || !wake.bindWakeSource(ms, d) {
+		t.Fatal("missing source before first transcript")
+	}
+	write(t, ms.Transcript, "{}\n")
+	ms.Binding = "process-fd"
+	first := localInputDestination(manualSessionSource(ms), ms.Transcript)
+	retry := terminalInput{destination: &d, errorAt: time.Now()}
+	if retry.bindWakeSource(ms, first) || !wake.bindWakeSource(ms, first) || !d.binds(ms) {
+		t.Fatal("only an ordinary wake may bind the first file")
+	}
+	write(t, ms.Transcript+".new", "{}\n")
+	if err := os.Rename(ms.Transcript+".new", ms.Transcript); err != nil {
+		t.Fatal(err)
+	}
+	if wake.bindWakeSource(ms, localInputDestination(manualSessionSource(ms), ms.Transcript)) {
+		t.Fatal("wake rebound to a replacement transcript")
+	}
+}
+
+func TestTerminalWakeUnconfirmedInput(t *testing.T) {
+	before := originInputResult([]byte("x"), false, ptyd.ErrNoAnswer)
+	after := originInputResult([]byte("x"), true, ptyd.ErrNoAnswer)
+	if wakeMayHaveWritten(before) || !wakeMayHaveWritten(after) || !wakeMayHaveWritten(postPasteErr{before}) || !wakeMayHaveWritten(errAgentInputUnknown) {
+		t.Fatal("only a confirmed pre-paste failure may retry")
+	}
+}
+
 func TestTerminalContinueSwitchSource(t *testing.T) {
 	s := newContinueServer(t)
 	now := time.Now().UTC()
@@ -43,8 +75,9 @@ func TestTerminalContinueSwitchSource(t *testing.T) {
 		t.Fatalf("missing source on persisted retry: %+v", items)
 	}
 	// The process, session ID and error timestamp are identical in both copies.
-	a := terminalInput{origin: origin, errorAt: now, retryDest: items[0].Destination}
-	if !a.matchesUnmanaged(u, native) {
+	a := terminalInput{origin: origin, errorAt: now, destination: &items[0].Destination}
+	wake := terminalInput{origin: origin, destination: a.destination}
+	if !a.matchesUnmanaged(u, native) || !wake.matchesUnmanaged(u, native) {
 		t.Fatal("stable source rejected")
 	}
 	alias := ms
@@ -52,12 +85,12 @@ func TestTerminalContinueSwitchSource(t *testing.T) {
 	if err := os.Symlink(ms.Transcript, alias.Transcript); err != nil {
 		t.Fatal(err)
 	}
-	if !a.retryDest.binds(alias) {
+	if !a.destination.binds(alias) {
 		t.Fatal("symlink to the same source rejected")
 	}
 	u.Session.Source, native.Session = manualSessionSource(other), other
-	if a.retryDest.binds(other) || a.matchesUnmanaged(u, native) || s.wakes.continueView(info.ID, origin, localRetryDestination(u, native)) != nil {
-		t.Fatal("A's retry followed the CLI to B")
+	if a.destination.binds(other) || a.matchesUnmanaged(u, native) || wake.matchesUnmanaged(u, native) || s.wakes.continueView(info.ID, origin, localRetryDestination(u, native)) != nil {
+		t.Fatal("A's deferred input followed the CLI to B")
 	}
 	observe()
 	items = observe()

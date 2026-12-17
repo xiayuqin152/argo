@@ -265,7 +265,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 	session := providers.ManualSession{Engine: "claude", ID: "sess-1", PID: 100}
 
 	t.Run("streaming OutputAt ticks reuse cached binding while process identity is unchanged", func(t *testing.T) {
-		var c terminalObservations
+		var c Server
 		calls := 0
 		load := func() (providers.ManualSession, bool) {
 			calls++
@@ -314,7 +314,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				var c terminalObservations
+				var c Server
 				calls := 0
 				load := func() (providers.ManualSession, bool) {
 					calls++
@@ -323,7 +323,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 				info := base
 				engine, ownerPID, ownerStart := "claude", 100, "start-1"
 				c.manualSession(info, engine, ownerPID, ownerStart, load)
-				tc.mutate(&c, &info, &engine, &ownerPID, &ownerStart)
+				tc.mutate(&c.terminalObservations, &info, &engine, &ownerPID, &ownerStart)
 				c.manualSession(info, engine, ownerPID, ownerStart, load)
 				if calls != 2 {
 					t.Fatalf("%s did not invalidate manualSession cache: %d calls", tc.name, calls)
@@ -347,7 +347,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 		if start == "" {
 			t.Fatal("could not read owned process start")
 		}
-		var c terminalObservations
+		var c Server
 		calls := 0
 		load := func() (providers.ManualSession, bool) {
 			calls++
@@ -363,7 +363,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 	})
 
 	t.Run("o.mu is not held across manualSession load", func(t *testing.T) {
-		var c terminalObservations
+		var c Server
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		done := make(chan struct{})
@@ -378,7 +378,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 		<-entered
 		acquired := make(chan struct{})
 		go func() {
-			c.waiting(base.ID, []string{"ask-1"}, nil)
+			c.terminalObservations.waiting(base.ID, []string{"ask-1"}, nil)
 			close(acquired)
 		}()
 		select {
@@ -392,14 +392,14 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 	})
 
 	t.Run("noteManualSessionAt and clearManualSession guard stale probes", func(t *testing.T) {
-		var c terminalObservations
+		var c Server
 		t0 := time.Now()
-		c.noteManualSessionAt(base, "claude", 100, "s1", providers.ManualSession{Engine: "claude", ID: "newer", PID: 100}, t0)
+		c.terminalObservations.noteManualSessionAt(base, "claude", 100, "s1", providers.ManualSession{Engine: "claude", ID: "newer", PID: 100}, t0)
 
 		// A stale probe started BEFORE the newer observation must neither overwrite nor clear it.
 		staleStart := t0.Add(-time.Second)
-		c.noteManualSessionAt(base, "claude", 100, "s1", providers.ManualSession{Engine: "claude", ID: "stale", PID: 100}, staleStart)
-		c.clearManualSession(base.ID, staleStart)
+		c.terminalObservations.noteManualSessionAt(base, "claude", 100, "s1", providers.ManualSession{Engine: "claude", ID: "stale", PID: 100}, staleStart)
+		c.terminalObservations.clearManualSession(base.ID, staleStart)
 		got, ok := c.manualSession(base, "claude", 100, "s1", func() (providers.ManualSession, bool) {
 			t.Fatal("stale clear forced a reload")
 			return providers.ManualSession{}, false
@@ -410,7 +410,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 
 		// A fresh probe started AFTER sessionChecked clears the cached session.
 		freshStart := time.Now().Add(time.Millisecond)
-		c.clearManualSession(base.ID, freshStart)
+		c.terminalObservations.clearManualSession(base.ID, freshStart)
 		reloaded := false
 		_, _ = c.manualSession(base, "claude", 100, "s1", func() (providers.ManualSession, bool) {
 			reloaded = true
@@ -477,7 +477,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 		writeSess(sidA, "busy", t1)
 		procs := []providers.ForegroundProcess{{PID: pid, Start: start, Name: "claude", Argv: []string{"claude"}, CWD: cwd}}
 
-		var c terminalObservations
+		var c Server
 		loads := 0
 		load := func() (providers.ManualSession, bool) {
 			loads++

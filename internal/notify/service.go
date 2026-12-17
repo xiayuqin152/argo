@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -117,6 +118,37 @@ type agentRuntime struct {
 	lastAt    time.Time // the last state's evidence time
 	sent      map[string]time.Time
 	questions map[string]struct{} // structured questions already observed on this run
+	turns     agentTurns
+}
+
+// A restored run can replay native history or the same PTY bytes with a
+// newer display time. Keep just the last evidence, never the reply text.
+type agentTurns struct {
+	run, terminal string
+	offset        int64
+	done, failed  time.Time
+}
+
+func (t *agentTurns) advance(run, state string, ev *AgentStateEvidence) bool {
+	switch {
+	case state == "error":
+		if !ev.NativeAt.After(t.failed) {
+			return false
+		}
+		t.failed = ev.NativeAt // remember failures merged by the flap window too
+	case ev.DoneOffset != 0:
+		if ev.Terminal == t.terminal && ev.DoneOffset <= t.offset {
+			return false
+		}
+		t.terminal, t.offset = ev.Terminal, ev.DoneOffset
+	default:
+		if !ev.NativeAt.After(t.done) {
+			return false
+		}
+		t.done = ev.NativeAt
+	}
+	t.run = run
+	return true
 }
 
 type targetRuntime struct {
@@ -167,8 +199,9 @@ type Service struct {
 	// (FT141-01). Memory only: a restart forgets them.
 	removed map[string]removedTarget
 
-	agentMu sync.Mutex
-	agents  map[string]*agentRuntime
+	agentMu      sync.Mutex
+	agents       map[string]*agentRuntime
+	removedTurns []agentTurns // only removed runs count against the history bound
 	// stuck: runs whose agent.stuck was decided (sent or baseline), EX1-09.
 	stuck map[string]bool
 
@@ -502,21 +535,26 @@ func (s *Service) handleAgentState(ws, run, state string, at time.Time, evidence
 	if state == "waiting" && evidence != nil && len(evidence.Questions) > 0 {
 		var info AgentInfo
 		for _, q := range evidence.Questions {
-			if !s.noteAgentState(run, state, q.At, q.ID) {
+			if !s.noteAgentState(run, state, q.At, q.ID, nil) {
 				continue
 			}
 			if info.Run == "" {
 				info = s.agentInfo(ws, run)
 			}
 			info.Question, info.Browser, info.Async = q.Text, q.Browser, q.Async
-			s.sendAgentState(info, state, q.At, q.ID)
+			s.sendAgentState(info, state, q.At, q.ID, nil)
 		}
 		return
 	}
 	if evidence != nil && !evidence.NativeAt.IsZero() {
 		at = evidence.NativeAt
 	}
-	if !s.noteAgentState(run, state, at, "") {
+	var turn *AgentStateEvidence
+	if evidence != nil && (state == "done" && !evidence.SuppressDone && (evidence.DoneOffset != 0 || !evidence.NativeAt.IsZero()) ||
+		state == "error" && !evidence.NativeAt.IsZero()) {
+		turn = evidence
+	}
+	if !s.noteAgentState(run, state, at, "", turn) {
 		return
 	}
 	if state == "done" && evidence != nil && evidence.SuppressDone {
@@ -529,11 +567,11 @@ func (s *Service) handleAgentState(ws, run, state string, at time.Time, evidence
 	} else if state == "done" && (info.Interrupted || info.Reset) {
 		return
 	}
-	s.sendAgentState(info, state, at, "")
+	s.sendAgentState(info, state, at, "", turn)
 }
 
-func (s *Service) sendAgentState(info AgentInfo, state string, at time.Time, questionID string) {
-	if questionID == "" && !s.claimAgentSent(info.Run, state, at) {
+func (s *Service) sendAgentState(info AgentInfo, state string, at time.Time, questionID string, turn *AgentStateEvidence) {
+	if questionID == "" && turn == nil && !s.claimAgentSent(info.Run, state, at) {
 		return
 	}
 	event := ""
@@ -577,6 +615,8 @@ func (s *Service) sendAgentState(info AgentInfo, state string, at time.Time, que
 	msg := s.agentMessage(event, info, suffix, body, at)
 	if questionID != "" {
 		msg.ID = eventIdentity(event, info.Run, questionID)
+	} else if turn != nil && turn.DoneOffset != 0 {
+		msg.ID = eventIdentity(event, info.Run, turn.Terminal, strconv.FormatInt(turn.DoneOffset, 10))
 	}
 	// FT104-03: an async question goes out only while the user is away.
 	msg.AwayOnly = event == EventAgentQuestion && info.Async
@@ -680,23 +720,36 @@ func (s *Service) agentDedupTime(state string, at time.Time) time.Time {
 	return s.now()
 }
 
-// noteAgentState reports a new question identity or a new state transition.
-func (s *Service) noteAgentState(run, state string, at time.Time, questionID string) bool {
+// Claim questions and identified turns before resolving the current card.
+func (s *Service) noteAgentState(run, state string, at time.Time, questionID string, turn *AgentStateEvidence) bool {
 	now := s.agentDedupTime(state, at)
 	s.agentMu.Lock()
 	defer s.agentMu.Unlock()
+	rt := s.agents[run]
 	if state == "" {
-		// The Agent terminal is gone (the hub sends state "" for Removed).
-		// Forgetting the run keeps this map bounded by live Agents instead of
-		// by every Agent a long-lived daemon ever saw.
+		if rt != nil && rt.turns.run != "" {
+			if len(s.removedTurns) == s.opts.OutboxTotal {
+				s.removedTurns = s.removedTurns[1:]
+			}
+			s.removedTurns = append(s.removedTurns, rt.turns)
+		}
 		delete(s.agents, run)
 		delete(s.stuck, run)
 		return false
 	}
-	rt := s.agents[run]
 	if rt == nil {
 		rt = &agentRuntime{sent: map[string]time.Time{}}
+		for i, turns := range s.removedTurns {
+			if turns.run == run {
+				rt.turns = turns
+				s.removedTurns = slices.Delete(s.removedTurns, i, i+1)
+				break
+			}
+		}
 		s.agents[run] = rt
+	}
+	if turn != nil && !rt.turns.advance(run, state, turn) {
+		return false // replays must not change the current state
 	}
 	var seen bool
 	if questionID != "" {
@@ -713,6 +766,12 @@ func (s *Service) noteAgentState(run, state string, at time.Time, questionID str
 			rt.lastState, rt.lastAt = state, at
 		}
 		return false
+	}
+	if turn != nil && state == "done" {
+		// Real turns can be much shorter than the fallback flap window.
+		rt.sent[state] = at
+		rt.lastState, rt.lastAt = state, at
+		return true
 	}
 	if questionID != "" {
 		rt.lastState, rt.lastAt = state, at
@@ -735,6 +794,9 @@ func (s *Service) noteAgentState(run, state string, at time.Time, questionID str
 	}
 	if at, ok := rt.sent[state]; ok && now.Sub(at) < s.opts.DedupWindow {
 		return false
+	}
+	if turn != nil {
+		rt.sent[state] = now
 	}
 	return true
 }

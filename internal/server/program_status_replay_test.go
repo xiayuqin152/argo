@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/ptyd"
 )
 
@@ -133,12 +134,81 @@ func TestSignalWatchCancelledBeforeAttach(t *testing.T) {
 	}
 }
 
+func TestSignalWatchExitTailAcrossReaders(t *testing.T) {
+	s, info, _ := orderedCardFixture(t)
+	e := s.agents.runs["r"]
+	e.manifest.Profile.Engine = "other"
+	e.snap = model.Snapshot{Revision: "finished", ProcessExited: true}
+	info.Agent = []byte(`{"run":"r","engine":"other"}`)
+	info.OutputAt = time.Now()
+	end := int64(100 + len(capWorking))
+	final := end + int64(len(capDone+capIdle))
+	frames := []fakeStreamFrame{
+		{event: &ptyd.Event{Type: "snapshot", Offset: 100, Prefix: 1, End: &end, OutputEndSupported: true}},
+		{data: []byte(" " + capWorking)},
+		{event: &ptyd.Event{Type: "exit"}},
+		{data: []byte(capDone[:3])}, {data: []byte(capDone[3:])},
+		{data: []byte(capIdle)}, // an idle redraw keeps the same completion
+	}
+	complete := &ptyd.Event{Type: "output-end", End: &final}
+	for _, marker := range []*ptyd.Event{nil, {Type: "output-error"}, {Type: "output-end"}, {Type: "output-end", End: &end}, complete} {
+		w := &signalWatch{ready: make(chan struct{})}
+		s.signalWatch = map[string]*signalWatch{info.ID: w}
+		i := 0
+		w.follow(func([]byte) ([]byte, *ptyd.Event, error) {
+			if i == len(frames) {
+				if got := s.terminalSignals(info.ID, "", false); got.status.State != "working" {
+					t.Fatalf("published an unconfirmed tail: %+v", got)
+				}
+				if marker == nil {
+					return nil, nil, io.EOF
+				}
+				return nil, marker, nil
+			}
+			fr := frames[i]
+			i++
+			return fr.data, fr.event, nil
+		}, func() ptyd.Info { return info })
+		s.dropSignals(info.ID, w)
+		if marker != complete && (w.signals.ok || s.completedSignals(info.ID).ok) {
+			t.Fatalf("incomplete output survived detach: %+v", marker)
+		}
+	}
+	// The runtime exited while a detail reader held an earlier List.
+	if v, _, err := s.agents.teamWithInfo("r", info.ID, &info, 1, false); err != nil || v.State != "done" || v.StateStartedAt.IsZero() {
+		t.Fatalf("detail missed the completion: %v, %v", v.View, err)
+	}
+	info.Alive = false
+	var ev agentEvent
+	_, _, err := s.agents.teamWithEvent(t.Context(), "r", info.ID, &info, 1, false, &ev)
+	if err != nil || ev.State != "done" || ev.at.IsZero() || ev.notification().DoneOffset != end+1 || len(s.signalWatch) != 0 {
+		t.Fatalf("event after detail: %+v, %v", ev, err)
+	}
+}
+
+func TestSignalWatchExitRedraw(t *testing.T) {
+	info := ptyd.Info{ID: "term", OutputAt: time.Now().Add(-time.Minute)}
+	for _, redraw := range []string{capIdle, capDone} {
+		end, final := int64(len(capDone)), int64(len(capDone+redraw))
+		s := readSignalFrames(info,
+			fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", End: &end, OutputEndSupported: true}},
+			fakeStreamFrame{data: []byte(capDone)},
+			fakeStreamFrame{event: &ptyd.Event{Type: "exit"}},
+			fakeStreamFrame{data: []byte(redraw)},
+			fakeStreamFrame{event: &ptyd.Event{Type: "output-end", End: &final}})
+		if st := s.completedSignals(info.ID).status; st.DoneOffset != 1 || !st.At.Equal(info.OutputAt) {
+			t.Fatalf("exit redraw %q redated a completion from before reset: %+v", redraw, st)
+		}
+	}
+}
+
 // fakeSignalPTYD speaks the subset of the ptyd protocol readSignals needs:
 // hello, an attach whose replay already contains the CLI's question while the
 // attach Info still predates it (the load-induced ordering: the reader
 // attaches only after the question was printed), and a current get.
 type fakeSignalPTYD struct {
 	ln          net.Listener
+	pid         int
 	attachInfo  ptyd.Info // stale snapshot returned together with attach
 	currentInfo ptyd.Info // current values returned by get at replay finish
 	replay      []byte
@@ -223,7 +293,11 @@ func (f *fakeSignalPTYD) handle(conn net.Conn) {
 	if _, _, err := ptyd.ReadFrame(conn); err != nil { // hello request
 		return
 	}
-	if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Version: ptyd.Version, PID: 4242}) != nil {
+	pid := f.pid
+	if pid == 0 {
+		pid = 4242
+	}
+	if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Version: ptyd.Version, PID: pid}) != nil {
 		return
 	}
 	for {
@@ -451,4 +525,76 @@ func TestProgramStatusPostReadyGapClearsSecondary(t *testing.T) {
 		_, w := sig.secondaryWorking()
 		return sig.status.State == "" && !w
 	})
+}
+
+func TestSignalWatchAgentSwitch(t *testing.T) {
+	info := ptyd.Info{ID: "term", Alive: true, NotifyAt: time.Now()}
+	snap := fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", End: new(int64)}}
+	for _, event := range []string{"agent-released", "agent-attached"} {
+		boundary := fakeStreamFrame{event: &ptyd.Event{Type: event, ID: info.ID}}
+		for _, cut := range []int{len(capWorking), 8} {
+			s := readSignalFrames(info, snap, fakeStreamFrame{data: []byte(capWorking[:cut])},
+				boundary, fakeStreamFrame{data: []byte(capWorking[cut:])})
+			if at := s.agents.permissionAnsweredAt(info.ID, time.Time{}, false); !at.IsZero() {
+				t.Errorf("%s after byte %d retained an earlier working report", event, cut)
+			}
+		}
+	}
+
+	// A gap can rewind the replay across the last binding. Old secondary
+	// jobs and notifications must not shadow the next CLI's own report.
+	const old = capNotify + "\x1b]7501;state=blocked:id=old\x07"
+	end := int64(len(old))
+	s := readSignalFrames(info, snap, fakeStreamFrame{data: []byte(old)},
+		fakeStreamFrame{event: &ptyd.Event{Type: "agent-attached"}},
+		fakeStreamFrame{event: &ptyd.Event{Type: "gap"}},
+		fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", End: &end}},
+		fakeStreamFrame{data: []byte(old + capWorking)})
+	got := s.terminalSignals(info.ID, "", false)
+	if got.hasSecondaryBlock || !got.notifyAt.IsZero() || got.status.State != "working" || got.status.Replayed {
+		t.Errorf("signals after a replay across the handoff: %+v", got)
+	}
+}
+
+func TestSignalWatchScopesDaemonPIDAcrossRestart(t *testing.T) {
+	now := time.Now().UTC()
+	info := ptyd.Info{ID: "term-epoch", WS: "ws", Alive: true, OutputAt: now, Agent: []byte(`{"run":"r","engine":"other"}`)}
+	fake1 := newFakeSignalPTYD(t, info, info, []byte(capDone))
+	fake1.pid = 4242
+	fake2 := newFakeSignalPTYD(t, info, info, []byte(capDone))
+	fake2.pid = 4243
+
+	observe := func(fake *fakeSignalPTYD) agentEvent {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s, _, _ := orderedCardFixture(t)
+		s.ctx, s.cancel = ctx, cancel
+		s.PTY = &ptyd.Client{Socket: fake.ln.Addr().String()}
+		s.signalWatch = map[string]*signalWatch{}
+		s.agents.runs["r"].manifest.Profile.Engine = "other"
+		if seen := s.terminalSignals(info.ID, "", true); !seen.ok || seen.status.DoneOffset != 1 {
+			t.Fatalf("pid %d replay signals = %+v, want ok with DoneOffset=1", fake.pid, seen)
+		}
+		var ev agentEvent
+		if _, _, err := s.agents.teamWithEvent(ctx, "r", info.ID, &info, 0, false, &ev); err != nil {
+			t.Fatalf("pid %d teamWithEvent: %v", fake.pid, err)
+		}
+		cancel()
+		s.bg.Wait()
+		return ev
+	}
+
+	ev1 := observe(fake1)
+	ev1Again := observe(fake1)
+	ev2 := observe(fake2)
+	if ev1.notification().DoneOffset != 1 || ev2.notification().DoneOffset != 1 {
+		t.Fatalf("unexpected offsets: ev1=%+v ev2=%+v", ev1.notification(), ev2.notification())
+	}
+	if ev1.notification().Terminal != ev1Again.notification().Terminal {
+		t.Fatalf("same ptyd produced unstable stream identity: %q vs %q", ev1.notification().Terminal, ev1Again.notification().Terminal)
+	}
+	if ev1.notification().Terminal == ev2.notification().Terminal {
+		t.Fatalf("restarted ptyd reused OSC stream identity %q", ev1.notification().Terminal)
+	}
 }

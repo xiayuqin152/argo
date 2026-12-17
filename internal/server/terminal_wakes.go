@@ -44,7 +44,7 @@ type terminalWake struct {
 	Reason     string                `json:"reason,omitempty"`
 	Retry      terminalRetry         `json:"retry,omitzero"`
 	Condition  wakeCondition         `json:"condition,omitzero"`
-	// Server-observed source for local retries and hosted deliveries.
+	// Server-observed source for local wakes and hosted deliveries.
 	Destination deliveryDestination `json:"destination,omitzero"`
 }
 
@@ -378,7 +378,7 @@ func (h *terminalWakes) list(id string) []terminalWake {
 }
 
 func (h *terminalWakes) listAt(id string, d deliveryDestination) []terminalWake {
-	return slices.DeleteFunc(h.list(id), func(it terminalWake) bool { return !it.Destination.sameSource(d) })
+	return slices.DeleteFunc(h.list(id), func(it terminalWake) bool { return !it.Destination.sameReceiptScope(d) })
 }
 
 func (h *terminalWakes) summary(id string) *wakeSummary {
@@ -484,7 +484,7 @@ func (h *terminalWakes) cancelAt(id, wake string, destination deliveryDestinatio
 		return err
 	}
 	i := slices.IndexFunc(items, func(it terminalWake) bool {
-		return it.Terminal == id && it.ID == wake && it.Destination.sameSource(destination)
+		return it.Terminal == id && it.ID == wake && it.Destination.sameReceiptScope(destination)
 	})
 	if i < 0 {
 		return errNoItem
@@ -557,11 +557,12 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 			waitAfter = sent
 		}
 		var err error
+		dispatched := false
 		if it.Source == conditionSource {
 			if !now.Before(it.Condition.ResolvedAt.Add(terminalWakeHistoryTTL)) {
 				err = errors.New("条件结果已等待 7 天，已停止投递")
 			} else {
-				err = h.s.conditionSource(*it, true)
+				err = h.s.conditionSource(it)
 			}
 			if err == nil {
 				it.Status = "dispatching"
@@ -570,7 +571,8 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 					it.Status = "pending"
 					continue
 				}
-				err = h.writeWakeInput(*it, waitAfter)
+				dispatched = true
+				err = h.writeWakeInput(it, waitAfter)
 			}
 		} else {
 			if it.Destination.Kind != "" {
@@ -580,7 +582,7 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 					continue
 				}
 			}
-			err = h.writeWakeInput(*it, waitAfter)
+			err = h.writeWakeInput(it, waitAfter)
 			if it.Destination.Kind != "" {
 				*it = before
 			}
@@ -610,15 +612,13 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 					it.Status, it.FinishedAt = "discarded", now.UTC()
 				}
 			}
-			// A refusal before Enter after a successful paste is already in the
-			// input box: keep a receipt, never paste it a second time.
 			var refused refusal
-			if wakeRefusedAfterPaste(err) || it.Destination.Kind != "" && errors.As(err, &refused) {
+			if wakeMayHaveWritten(err) || it.Destination.Kind != "" && errors.As(err, &refused) {
 				it.Status, it.FinishedAt = "discarded", now.UTC()
 			}
 			it.Reason = err.Error()
 		}
-		if *it != before || it.Destination.Kind != "" {
+		if *it != before || dispatched || it.Destination.Kind != "" {
 			changed = true
 			if err := h.save(items, now); err != nil {
 				// A terminal side effect cannot be rolled back: retain the
@@ -653,9 +653,7 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 	}
 }
 
-// deliverOrigin is the one deferred delivery primitive for self-wakes and
-// approval feedback. Identities have already come from the authenticated
-// socket or the stored approval, never from a caller-supplied destination.
+// Approval feedback uses the identity stored when the request was made.
 func (s *Server) deliverOrigin(run, terminal string, origin terminalAgentIdentity, text, source string, at time.Time, ref *QueueOrigin) (any, error) {
 	if run != "" {
 		// Automatic input always enters the queue, whose delivery loop checks
@@ -692,7 +690,7 @@ func (s *Server) postTerminalWake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	origin, err := s.captureTerminalOrigin(id, cliCallerFrom(r.Context()).Peer)
+	u, destination, err := s.captureTerminalUnmanaged(id, cliCallerFrom(r.Context()).Peer)
 	if err != nil {
 		fail(w, err)
 		return
@@ -702,7 +700,7 @@ func (s *Server) postTerminalWake(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	it, err := s.deliverOrigin("", id, origin, "[Argo 定时] "+text, "wake", body.NotBefore, nil)
+	it, err := s.wakes.addDestination(id, u.identity, "[Argo 定时] "+text, "wake", body.NotBefore, destination)
 	if err != nil {
 		fail(w, err)
 		return

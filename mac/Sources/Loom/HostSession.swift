@@ -287,11 +287,13 @@ final class HostSession {
         launchTask = Task { @MainActor [weak self] in
             let result = await Task.detached(priority: .userInitiated) { () -> (outcome: HostLaunchOutcome, token: String?) in
                 var readToken: String?
-                let outcome = HostLaunch.outcome(for: snapshot) {
+                let outcome = HostLaunch.outcome(for: snapshot, token: {
                     let read = DeviceTokenStore.readNonInteractive(snapshot.id)
                     readToken = read.token
                     return read.access
-                }
+                }, tailcat: snapshot.transport == .tailcat ? {
+                    TailcatCredentialStore.readNonInteractive(snapshot.id).access
+                } : nil)
                 return (outcome, readToken)
             }.value
             guard let self else { return }

@@ -449,7 +449,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         if host.transport == .tailcat {
             guard let address = tailcatAddress else {
                 connecting = false
-                halt(.protocolError("钥匙串里没有 Tailcat 凭据，请编辑远程并粘贴 argo tailcat code 的连接码"))
+                halt(.protocolError("本地凭据存储里没有 Tailcat 凭据，请编辑远程并粘贴 argo tailcat code 的连接码"))
                 return
             }
             tailcat.start(address: address, port: host.gatewayPort, completion: { [weak self] result in

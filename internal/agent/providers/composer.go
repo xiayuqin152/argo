@@ -591,10 +591,57 @@ func isTopBoxBorder(row string) bool {
 	if row == "" {
 		return false
 	}
-	if ruleRow(row) || (utf8.RuneCountInString(row) >= 10 && strings.Trim(row, "─━") == "") {
+	if ruleRow(row) || (utf8.RuneCountInString(row) >= 10 && strings.Trim(row, "─━") == "") || isLabeledTopRule(row) {
 		return true
 	}
 	return strings.HasPrefix(row, "╭") && strings.HasSuffix(row, "╮") && strings.Trim(row, "╭╮─") == ""
+}
+
+// isLabeledTopRule recognises Claude Code's top input border with an inline
+// right-aligned mode label (e.g. "──────────...───ultracode─"): at least 10
+// leading ─/━ runes, a non-empty no-space mode label, and 1..4 trailing ─/━
+// runes. Zero-alloc for hot composer screen checks.
+func isLabeledTopRule(row string) bool {
+	lead, pos := 0, 0
+	for pos < len(row) {
+		r, size := utf8.DecodeRuneInString(row[pos:])
+		if r != '─' && r != '━' {
+			break
+		}
+		lead++
+		pos += size
+	}
+	if lead < 10 || pos >= len(row) {
+		return false
+	}
+	trail, end := 0, len(row)
+	for end > pos {
+		r, size := utf8.DecodeLastRuneInString(row[:end])
+		if r != '─' && r != '━' {
+			break
+		}
+		trail++
+		end -= size
+	}
+	if trail == 0 || trail > 4 || end <= pos {
+		return false
+	}
+	labelRunes := 0
+	for i := pos; i < end; {
+		r, size := utf8.DecodeRuneInString(row[i:end])
+		if r == '─' || r == '━' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+		if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '.' || r == ':' || r == '/' || r == '+') {
+			return false
+		}
+		labelRunes++
+		if labelRunes > 32 {
+			return false
+		}
+		i += size
+	}
+	return labelRunes > 0
 }
 
 var (

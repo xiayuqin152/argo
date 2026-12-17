@@ -1135,3 +1135,59 @@ func TestComposerBusy(t *testing.T) {
 		})
 	}
 }
+
+func TestComposerLabeledTopBorder(t *testing.T) {
+	t.Parallel()
+	const ultracodeTop = "───────────────────────────────────────────────────────────────────────────────ultracode─"
+	const plainRule = "────────────────────────────────────────────────────────────────────────────────"
+
+	if !isTopBoxBorder(ultracodeTop) {
+		t.Fatalf("isTopBoxBorder rejected Claude ultracode top border %q", ultracodeTop)
+	}
+	if isBoxBorder(ultracodeTop) {
+		t.Fatalf("isBoxBorder must remain strict and reject labeled top border %q", ultracodeTop)
+	}
+	for _, tc := range []struct {
+		name string
+		line string
+		want bool
+	}{
+		{"real ultracode border", ultracodeTop, true},
+		{"heavy rule with hyphenated label", "━━━━━━━━━━fast-mode──", true},
+		{"fewer than 10 leading dashes", "─────────ultracode─", false},
+		{"missing trailing dash", "───────────────────────────────────────────────────────────────────────────────ultracode", false},
+		{"label with space", "───────────────────────────────────────────────────────ultra code─", false},
+		{"centered section divider", "────────────────────ultracode────────────────────", false},
+		{"multiple rule segments", "────────────────────foo───bar─", false},
+	} {
+		if got := isTopBoxBorder(tc.line); got != tc.want {
+			t.Errorf("isTopBoxBorder(%s %q) = %v, want %v", tc.name, tc.line, got, tc.want)
+		}
+	}
+
+	emptyBox := []string{"● Done.", ultracodeTop, "❯ ", plainRule, "  ⏵⏵ auto mode on"}
+	if !ClaudeInputBoxOpen(emptyBox) {
+		t.Fatal("ClaudeInputBoxOpen rejected empty box with ultracode top border")
+	}
+	if !ClaudeInputBoxEmpty(emptyBox) {
+		t.Fatal("ClaudeInputBoxEmpty rejected empty box with ultracode top border")
+	}
+
+	draftBox := []string{"● Done.", ultracodeTop, "❯ first line", "  second line", plainRule, "  status"}
+	if !ClaudeInputBoxOpen(draftBox) {
+		t.Fatal("ClaudeInputBoxOpen rejected draft box with ultracode top border")
+	}
+	if !ComposerInBox("claude", draftBox, 4, 3) {
+		t.Fatal("ComposerInBox rejected continuation row inside ultracode-bordered box")
+	}
+	if got := PastedInBox("claude", draftBox, "first line\nsecond line", ""); got != PasteExact {
+		t.Fatalf("PastedInBox with ultracode top border = %v, want PasteExact", got)
+	}
+
+	// A labeled top border below the prompt must NOT act as a closing border.
+	unclosed := []string{ultracodeTop, "❯ draft", ultracodeTop}
+	if ClaudeInputBoxOpen(unclosed) {
+		t.Fatal("ClaudeInputBoxOpen accepted labeled top border as closing bottom border")
+	}
+}
+

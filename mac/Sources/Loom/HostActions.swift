@@ -112,7 +112,7 @@ final class HostActions {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "删除「\(host.displayName)」？"
-        alert.informativeText = "删除这台远程的连接配置、钥匙串里的设备凭据，以及这台 Mac 上保存的布局、浏览器 Cookie、登录态、浏览历史、网页缩放、浏览器设置、Mac 能力授权和 Mac 能力审计日志。远程上的 Argo、终端和文件不受影响。远程上可用 argo devices revoke 撤销这台 Mac。"
+        alert.informativeText = "删除这台远程的连接配置、本地凭据存储里的设备凭据，以及这台 Mac 上保存的布局、浏览器 Cookie、登录态、浏览历史、网页缩放、浏览器设置、Mac 能力授权和 Mac 能力审计日志。远程上的 Argo、终端和文件不受影响。远程上可用 argo devices revoke 撤销这台 Mac。"
         alert.addButton(withTitle: "删除")
         alert.addButton(withTitle: "取消")
         alert.buttons.first?.hasDestructiveAction = true

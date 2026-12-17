@@ -1,6 +1,7 @@
 package ptyd
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -546,6 +547,10 @@ func (b *hcBackend) publishDocTitle(ch hcDocTitle) {
 	if !ok {
 		return
 	}
+	// An in-place handoff can keep both the terminal and its HC address.
+	target.mu.Lock()
+	agent := bytes.Clone(target.meta.Agent)
+	target.mu.Unlock()
 	ctx, cancel := context.WithTimeout(sess.ctx, 2*time.Second)
 	err := sess.checkLayoutTerminal(ctx)
 	cancel()
@@ -565,7 +570,9 @@ func (b *hcBackend) publishDocTitle(ch hcDocTitle) {
 	title := cleanTitle(ch.title)
 	emit := true
 	target.mu.Lock()
-	if len(target.meta.Agent) == 0 {
+	if !bytes.Equal(agent, target.meta.Agent) {
+		emit = false
+	} else if len(agent) == 0 {
 		if (title == "" && !target.pinned) || (target.pinned && (ch.seedOnly || target.meta.Title == title)) {
 			emit = false
 		} else {
@@ -578,11 +585,15 @@ func (b *hcBackend) publishDocTitle(ch hcDocTitle) {
 			target.queueLocked(Event{Type: "title", Title: resolved})
 		}
 	}
-	termID := target.meta.ID
+	evAgent := agent
+	if len(evAgent) == 0 {
+		evAgent = json.RawMessage("{}")
+	}
+	ev := Event{Type: "title", ID: target.meta.ID, Title: title, Source: herdrcore.HerdrAppDocName, Agent: evAgent}
 	target.mu.Unlock()
 	b.docMu.Unlock()
 	if emit {
-		s.publishFrom(target, Event{Type: "title", ID: termID, Title: title, Source: herdrcore.HerdrAppDocName})
+		s.publishFrom(target, ev)
 	}
 }
 

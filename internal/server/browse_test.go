@@ -90,7 +90,11 @@ func TestBrowseGenericDirectoriesDoesNotGrantWorkspaceAccess(t *testing.T) {
 	if view.Path != "/" || view.Parent != "" {
 		t.Fatalf("root parent: %+v", view)
 	}
-	for _, target := range []string{"/api/stat?ws=" + id + "&path=" + url.QueryEscape(secret), "/api/index/status?ws=" + id + "&roots=" + url.QueryEscape(outside)} {
+	for _, target := range []string{
+		"/api/stat?ws=" + id + "&path=" + url.QueryEscape(secret),
+		"/api/index/status?ws=" + id + "&roots=" + url.QueryEscape(outside),
+		"/api/download?ws=" + id + "&path=" + url.QueryEscape(secret),
+	} {
 		if r := e.do(http.MethodGet, target, nil, bearer); r.Code != http.StatusForbidden {
 			t.Fatalf("browse granted authorization: %d %s", r.Code, r.Body)
 		}

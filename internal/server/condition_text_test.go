@@ -225,7 +225,7 @@ func TestConditionalWakeTextValidationAndPurge(t *testing.T) {
 			t.Fatalf("cold load resumed a rewritten condition: %+v", got)
 		}
 		if got.ID == it.ID {
-			if err := e.s.conditionSource(got, true); err == nil {
+			if err := e.s.conditionSource(&got); err == nil {
 				t.Fatal("rewritten result accepted for delivery before observation")
 			}
 		}

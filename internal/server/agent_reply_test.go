@@ -381,6 +381,954 @@ func TestReplyRechecksSubmitDuringHello(t *testing.T) {
 	}
 }
 
+func TestReplyMultiQuestionTwoStepReviewSubmit(t *testing.T) {
+	q2Screen := ptyd.Screen{Lines: []string{"← ☒ A ☐ B ✔ Submit →", "B?", "❯ 1. yes", "2. no"}}
+	reviewScreen := ptyd.Screen{Lines: []string{"← ☒ A ☒ B ✔ Submit →", "Review your answers", "❯ 1. Submit answers", "2. Cancel"}}
+	q1Screen := ptyd.Screen{Lines: []string{"← ☒ A ☐ B ✔ Submit →", "A?", "❯ 1. yes", "2. no"}}
+
+	setup := func(t *testing.T) (*Server, model.Manifest, ptyd.Info, string, *http.ServeMux) {
+		t.Helper()
+		s, m, term := managedInputFixture(t)
+		ready := make(chan struct{})
+		close(ready)
+		s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
+		options := []any{map[string]any{"label": "yes"}, map[string]any{"label": "no"}}
+		notificationHook(t, m, "PreToolUse", map[string]any{"tool_use_id": "pair", "tool_name": "AskUserQuestion", "tool_input": map[string]any{
+			"questions": []any{map[string]any{"question": "A?", "options": options}, map[string]any{"question": "B?", "options": options}}}})
+		e, err := s.agents.load(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := itemID(questionIdentity(m, e.snap.Agents[0]), 1)
+		e.mu.Unlock()
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{run}", s.replyToQuestion)
+		return s, m, term, id, mux
+	}
+
+	t.Run("choice then Review screen then separate submit 1", func(t *testing.T) {
+		s, m, term, id, mux := setup(t)
+		var mu sync.Mutex
+		var writes []string
+		pollsAfterChoice := 0
+		s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+			mu.Lock()
+			writes = append(writes, string(r.Data))
+			mu.Unlock()
+			return nil
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(writes) == 0 {
+				return q2Screen, nil
+			}
+			// Simulate Ink taking one poll tick to mount Review your answers.
+			pollsAfterChoice++
+			if pollsAfterChoice == 1 {
+				return q2Screen, nil
+			}
+			return reviewScreen, nil
+		}
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "no"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("reply: %d %s", w.Code, w.Body)
+		}
+		mu.Lock()
+		want := []string{"2", "1"}
+		got := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("PTY writes = %q, want %q (must be two separate writes)", got, want)
+		}
+		// While Review has not cleared yet, a duplicate direct review confirm
+		// with the same InputAt must be deduped instead of double-sending '1'.
+		base, _ := splitItemID(id)
+		dup := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": itemID(base, 2), "text": reviewConfirmOption}, "")
+		if dup.Code != http.StatusConflict {
+			t.Fatalf("duplicate review confirm after auto-submit: %d %s", dup.Code, dup.Body)
+		}
+		assertNotSent(t, dup, true)
+		mu.Lock()
+		gotAfterDup := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(gotAfterDup, want) {
+			t.Fatalf("duplicate review confirm wrote extra bytes: %q", gotAfterDup)
+		}
+	})
+
+	t.Run("review disappears during second write hello", func(t *testing.T) {
+		s, m, term, id, mux := setup(t)
+		var mu sync.Mutex
+		var writes []string
+		reviewReads := 0
+		s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+			mu.Lock()
+			writes = append(writes, string(r.Data))
+			mu.Unlock()
+			return nil
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(writes) == 0 {
+				return q2Screen, nil
+			}
+			reviewReads++
+			if reviewReads == 1 {
+				return reviewScreen, nil // poll sees Review
+			}
+			return q1Screen, nil // left Review before hello finished
+		}
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "no"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("reply: %d %s", w.Code, w.Body)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		want := []string{"2"}
+		if !reflect.DeepEqual(writes, want) {
+			t.Fatalf("PTY writes = %q, want %q (submit 1 must be aborted when Review disappears)", writes, want)
+		}
+	})
+
+	t.Run("user intervenes before review submit", func(t *testing.T) {
+		s, m, term, id, mux := setup(t)
+		var mu sync.Mutex
+		var writes []string
+		baseInputAt := time.Now().UTC().Add(-time.Second)
+		currentTerm := term
+		currentTerm.InputAt = baseInputAt
+		getsAfterWrite := 0
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{currentTerm}}
+			case "get":
+				if len(writes) > 0 {
+					getsAfterWrite++
+					if getsAfterWrite >= 2 {
+						// User typed after Q2 write while waiting for Review.
+						currentTerm.InputAt = baseInputAt.Add(2 * time.Second)
+					}
+				}
+				cp := currentTerm
+				return ptyd.Response{OK: true, Terminal: &cp}
+			case "input-agent":
+				writes = append(writes, string(req.Data))
+				currentTerm.InputAt = baseInputAt.Add(time.Second)
+				return ptyd.Response{OK: true}
+			}
+			t.Errorf("unexpected PTY request %q", req.Op)
+			return ptyd.Response{Error: "unexpected"}
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(writes) == 0 {
+				return q2Screen, nil
+			}
+			return reviewScreen, nil
+		}
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "no"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("reply: %d %s", w.Code, w.Body)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		want := []string{"2"}
+		if !reflect.DeepEqual(writes, want) {
+			t.Fatalf("PTY writes = %q, want %q (user key must suppress auto-submit 1)", writes, want)
+		}
+	})
+
+	t.Run("subagent permission hook arriving after Q_last suppresses auto-submit 1", func(t *testing.T) {
+		s, m, term, id, mux := setup(t)
+		var mu sync.Mutex
+		var writes []string
+		hookSent := false
+		s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+			mu.Lock()
+			writes = append(writes, string(r.Data))
+			mu.Unlock()
+			return nil
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			sentQ2 := len(writes) > 0
+			shouldInject := sentQ2 && !hookSent
+			if shouldInject {
+				hookSent = true
+			}
+			mu.Unlock()
+			if !sentQ2 {
+				return q2Screen, nil
+			}
+			if shouldInject {
+				// A subagent PermissionRequest arrives during the Review poll window
+				// while withFreshHookLock is released.
+				notificationHook(t, m, "SubagentStart", map[string]any{"agent_id": "worker", "agent_type": "general-purpose"})
+				notificationHook(t, m, "PermissionRequest", map[string]any{"agent_id": "worker", "tool_use_id": "p-race", "tool_name": "Bash"})
+			}
+			return reviewScreen, nil
+		}
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "no"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("reply: %d %s", w.Code, w.Body)
+		}
+		mu.Lock()
+		got := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, []string{"2"}) {
+			t.Fatalf("PTY writes = %q, want [\"2\"] (must not send '1' into pending PermissionRequest)", got)
+		}
+		base, _ := splitItemID(id)
+		reviewID := itemID(base, 2)
+		var claims map[string]string
+		if err := store.Read(m.ID, "question-replies.json", &claims); err != nil {
+			t.Fatalf("read claims: %v", err)
+		}
+		if strings.HasPrefix(claims[""], reviewID) {
+			t.Fatalf("refused review auto-submit claimed reviewID: %v", claims)
+		}
+	})
+
+	t.Run("uncertain review write error persists reviewID claim to block double-submit", func(t *testing.T) {
+		s, m, term, id, mux := setup(t)
+		var mu sync.Mutex
+		var writes []string
+		s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+			mu.Lock()
+			writes = append(writes, string(r.Data))
+			n := len(writes)
+			mu.Unlock()
+			if n == 2 {
+				// Simulate daemon write error after exchange started (!isNotSent).
+				return fmt.Errorf("short write on pty")
+			}
+			return nil
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(writes) == 0 {
+				return q2Screen, nil
+			}
+			return reviewScreen, nil
+		}
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "no"}, "")
+		if w.Code == http.StatusOK {
+			t.Fatalf("uncertain review write unexpectedly returned 200: %s", w.Body)
+		}
+		assertNotSent(t, w, false)
+
+		base, _ := splitItemID(id)
+		reviewID := itemID(base, 2)
+		var claims map[string]string
+		if err := store.Read(m.ID, "question-replies.json", &claims); err != nil {
+			t.Fatalf("read claims: %v", err)
+		}
+		if claims[""] != reviewID {
+			t.Fatalf("claims[\"\"] = %q, want %q persisted on uncertain review write", claims[""], reviewID)
+		}
+		// A second client clicking the #2 Review confirmation card must be deduped.
+		dup := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": reviewID, "text": reviewConfirmOption}, "")
+		if dup.Code != http.StatusConflict {
+			t.Fatalf("second review confirm after uncertain error: %d %s", dup.Code, dup.Body)
+		}
+		assertNotSent(t, dup, true)
+		mu.Lock()
+		got := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, []string{"2", "1"}) {
+			t.Fatalf("PTY writes = %q, want [\"2\", \"1\"] (no double-send)", got)
+		}
+	})
+
+	t.Run("mid-exchange context cancel still binds reviewID claim and acknowledges", func(t *testing.T) {
+		s, m, term, id, mux := setup(t)
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		defer cancelReq()
+
+		var mu sync.Mutex
+		var writes []string
+		baseInputAt := time.Now().UTC().Add(-time.Second)
+		currentTerm := term
+		currentTerm.InputAt = baseInputAt
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{currentTerm}}
+			case "get":
+				cp := currentTerm
+				return ptyd.Response{OK: true, Terminal: &cp}
+			case "input-agent":
+				writes = append(writes, string(req.Data))
+				if len(writes) == 1 {
+					currentTerm.InputAt = baseInputAt.Add(time.Second)
+				} else {
+					// Cancel HTTP request ctx while ptyd exchange is completing '1'.
+					cancelReq()
+					currentTerm.InputAt = baseInputAt.Add(2 * time.Second)
+				}
+				return ptyd.Response{OK: true}
+			}
+			t.Errorf("unexpected PTY request %q", req.Op)
+			return ptyd.Response{Error: "unexpected"}
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(writes) == 0 {
+				return q2Screen, nil
+			}
+			return reviewScreen, nil
+		}
+
+		payload, _ := json.Marshal(map[string]string{"terminal": term.ID, "questionID": id, "text": "no"})
+		req := httptest.NewRequest(http.MethodPost, "/"+m.ID, bytes.NewReader(payload)).WithContext(reqCtx)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		base, _ := splitItemID(id)
+		reviewID := itemID(base, 2)
+		wantClaim := reviewID + "@" + baseInputAt.Add(2*time.Second).UTC().Format(time.RFC3339Nano)
+		var claims map[string]string
+		if err := store.Read(m.ID, "question-replies.json", &claims); err != nil {
+			t.Fatalf("read claims: %v", err)
+		}
+		if claims[""] != wantClaim {
+			t.Fatalf("claims[\"\"] = %q, want %q", claims[""], wantClaim)
+		}
+		en, err := s.agents.entry(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		en.mu.Lock()
+		seen := append([]string(nil), en.marks.WaitingSeen...)
+		en.mu.Unlock()
+		foundAck := false
+		for _, sid := range seen {
+			if sid == reviewID {
+				foundAck = true
+				break
+			}
+		}
+		if !foundAck {
+			t.Fatalf("reviewID %q not acknowledged in WaitingSeen %v after mid-exchange cancel", reviewID, seen)
+		}
+		// Duplicate direct review confirm with same InputAt must be deduped.
+		dup := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": reviewID, "text": reviewConfirmOption}, "")
+		if dup.Code != http.StatusConflict {
+			t.Fatalf("duplicate review confirm after mid-exchange cancel: %d %s", dup.Code, dup.Body)
+		}
+		assertNotSent(t, dup, true)
+	})
+
+	t.Run("post-write GetContext failure suppresses auto-submit 1", func(t *testing.T) {
+		s, m, term, id, mux := setup(t)
+		var mu sync.Mutex
+		var writes []string
+		baseInputAt := time.Now().UTC().Add(-time.Second)
+		currentTerm := term
+		currentTerm.InputAt = baseInputAt
+		getsAfterWrite := 0
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{currentTerm}}
+			case "get":
+				if len(writes) > 0 {
+					getsAfterWrite++
+					if getsAfterWrite == 1 {
+						return ptyd.Response{Error: "temporary get failure"}
+					}
+				}
+				cp := currentTerm
+				return ptyd.Response{OK: true, Terminal: &cp}
+			case "input-agent":
+				writes = append(writes, string(req.Data))
+				currentTerm.InputAt = baseInputAt.Add(time.Second)
+				return ptyd.Response{OK: true}
+			}
+			t.Errorf("unexpected PTY request %q", req.Op)
+			return ptyd.Response{Error: "unexpected"}
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(writes) == 0 {
+				return q2Screen, nil
+			}
+			return reviewScreen, nil
+		}
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "no"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("reply: %d %s", w.Code, w.Body)
+		}
+		mu.Lock()
+		got := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, []string{"2"}) {
+			t.Fatalf("PTY writes = %q, want [\"2\"] (must not auto-submit without valid InputAt baseline)", got)
+		}
+	})
+
+	t.Run("keyboard sequence change between Q_last write and post-write GetContext suppresses auto-submit 1", func(t *testing.T) {
+		s, m, term, id, mux := setup(t)
+		var mu sync.Mutex
+		var writes []string
+		baseInputAt := time.Now().UTC().Add(-time.Second)
+		currentTerm := term
+		currentTerm.InputAt = baseInputAt
+		currentTerm.Keyboard = ptyd.KeyboardState{ID: "kbd-1", Seq: 7}
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{currentTerm}}
+			case "get":
+				cp := currentTerm
+				return ptyd.Response{OK: true, Terminal: &cp}
+			case "input-agent":
+				writes = append(writes, string(req.Data))
+				// Simulate a user keystroke arriving between input-agent returning
+				// and the post-write GetContext: InputAt stays stable across later
+				// Gets, only Keyboard.Seq exposes the user's attached input.
+				currentTerm.InputAt = baseInputAt.Add(time.Second)
+				currentTerm.Keyboard.Seq++
+				return ptyd.Response{OK: true}
+			}
+			t.Errorf("unexpected PTY request %q", req.Op)
+			return ptyd.Response{Error: "unexpected"}
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(writes) == 0 {
+				return q2Screen, nil
+			}
+			return reviewScreen, nil
+		}
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "no"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("reply: %d %s", w.Code, w.Body)
+		}
+		mu.Lock()
+		got := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, []string{"2"}) {
+			t.Fatalf("PTY writes = %q, want [\"2\"] (keyboard seq change must suppress auto-submit 1)", got)
+		}
+	})
+
+	t.Run("zero post-write InputAt after non-zero pre-write InputAt suppresses auto-submit 1", func(t *testing.T) {
+		s, m, term, id, mux := setup(t)
+		var mu sync.Mutex
+		var writes []string
+		currentTerm := term
+		currentTerm.InputAt = time.Now().UTC().Add(-time.Second)
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{currentTerm}}
+			case "get":
+				cp := currentTerm
+				return ptyd.Response{OK: true, Terminal: &cp}
+			case "input-agent":
+				writes = append(writes, string(req.Data))
+				// Simulate missing/zeroed InputAt after write.
+				currentTerm.InputAt = time.Time{}
+				return ptyd.Response{OK: true}
+			}
+			t.Errorf("unexpected PTY request %q", req.Op)
+			return ptyd.Response{Error: "unexpected"}
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(writes) == 0 {
+				return q2Screen, nil
+			}
+			return reviewScreen, nil
+		}
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "no"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("reply: %d %s", w.Code, w.Body)
+		}
+		mu.Lock()
+		got := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, []string{"2"}) {
+			t.Fatalf("PTY writes = %q, want [\"2\"] (zero post-write InputAt must suppress auto-submit 1)", got)
+		}
+	})
+
+	t.Run("keyboard sequence change during review poll suppresses auto-submit 1", func(t *testing.T) {
+		s, m, term, id, mux := setup(t)
+		var mu sync.Mutex
+		var writes []string
+		baseInputAt := time.Now().UTC().Add(-time.Second)
+		currentTerm := term
+		currentTerm.InputAt = baseInputAt
+		currentTerm.Keyboard = ptyd.KeyboardState{ID: "kbd-2", Seq: 3}
+		getsAfterWrite := 0
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{currentTerm}}
+			case "get":
+				if len(writes) > 0 {
+					getsAfterWrite++
+					if getsAfterWrite >= 2 {
+						// Keyboard Seq changes during review poll even if InputAt does not.
+						currentTerm.Keyboard.Seq++
+					}
+				}
+				cp := currentTerm
+				return ptyd.Response{OK: true, Terminal: &cp}
+			case "input-agent":
+				writes = append(writes, string(req.Data))
+				currentTerm.InputAt = baseInputAt.Add(time.Second)
+				return ptyd.Response{OK: true}
+			}
+			t.Errorf("unexpected PTY request %q", req.Op)
+			return ptyd.Response{Error: "unexpected"}
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(writes) == 0 {
+				return q2Screen, nil
+			}
+			return reviewScreen, nil
+		}
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "no"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("reply: %d %s", w.Code, w.Body)
+		}
+		mu.Lock()
+		got := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, []string{"2"}) {
+			t.Fatalf("PTY writes = %q, want [\"2\"] (keyboard seq change during poll must suppress auto-submit 1)", got)
+		}
+	})
+
+	t.Run("reset arriving during review poll suppresses auto-submit 1", func(t *testing.T) {
+		s, m, term, id, mux := setup(t)
+		var mu sync.Mutex
+		var writes []string
+		resetDone := false
+		s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+			mu.Lock()
+			writes = append(writes, string(r.Data))
+			mu.Unlock()
+			return nil
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			sentQ2 := len(writes) > 0
+			doReset := sentQ2 && !resetDone
+			if doReset {
+				resetDone = true
+			}
+			mu.Unlock()
+			if !sentQ2 {
+				return q2Screen, nil
+			}
+			if doReset {
+				en, err := s.agents.entry(m.ID)
+				if err != nil {
+					t.Errorf("entry: %v", err)
+				} else {
+					en.mu.Lock()
+					en.track.ResetAt = time.Now().UTC().Add(time.Minute)
+					en.mu.Unlock()
+				}
+			}
+			return reviewScreen, nil
+		}
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "no"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("reply: %d %s", w.Code, w.Body)
+		}
+		mu.Lock()
+		got := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, []string{"2"}) {
+			t.Fatalf("PTY writes = %q, want [\"2\"] (reset during review poll must suppress auto-submit 1)", got)
+		}
+	})
+}
+
+func TestReplyDirectReviewPageConfirmation(t *testing.T) {
+	reviewScreen := ptyd.Screen{Lines: []string{"← ☒ A ☒ B ✔ Submit →", "Review your answers", "❯ 1. Submit answers", "2. Cancel"}}
+	q2Screen := ptyd.Screen{Lines: []string{"← ☒ A ☐ B ✔ Submit →", "B?", "❯ 1. yes", "2. no"}}
+
+	setup := func(t *testing.T, multiLast bool) (*Server, model.Manifest, ptyd.Info, string) {
+		t.Helper()
+		s, m, term := managedInputFixture(t)
+		ready := make(chan struct{})
+		close(ready)
+		s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
+		options := []any{map[string]any{"label": "yes"}, map[string]any{"label": "no"}}
+		notificationHook(t, m, "PreToolUse", map[string]any{"tool_use_id": "pair", "tool_name": "AskUserQuestion", "tool_input": map[string]any{
+			"questions": []any{
+				map[string]any{"question": "A?", "options": options},
+				map[string]any{"question": "B?", "multiSelect": multiLast, "options": options},
+			}}})
+		e, err := s.agents.load(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baseID := questionIdentity(m, e.snap.Agents[0])
+		e.mu.Unlock()
+		return s, m, term, baseID
+	}
+
+	t.Run("projects actionable review card and submits 1", func(t *testing.T) {
+		s, m, term, baseID := setup(t, true) // multiSelect Q2 is already answered once on Review
+		var mu sync.Mutex
+		var writes []string
+		s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+			mu.Lock()
+			writes = append(writes, string(r.Data))
+			mu.Unlock()
+			return nil
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			return reviewScreen, nil
+		}
+
+		v, _, err := s.agents.teamWithInfo(m.ID, term.ID, &term, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(v.Asks) != 1 {
+			t.Fatalf("asks = %+v, want 1", v.Asks)
+		}
+		ask := v.Asks[0]
+		wantID := itemID(baseID, 2)
+		if ask.QuestionID != wantID || ask.Index != 1 || ask.Count != 2 ||
+			ask.Text != reviewConfirmText || !reflect.DeepEqual(ask.Options, []string{reviewConfirmOption}) ||
+			ask.OptionNotes != nil || ask.Multi || ask.Preview || ask.TerminalOnly != "" {
+			t.Fatalf("review ask projection mismatch: %+v", ask)
+		}
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{run}", s.replyToQuestion)
+
+		// Free text is rejected on the review step before any write.
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": wantID, "text": "其他"}, "")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("non-confirm text on review: %d %s", w.Code, w.Body)
+		}
+		assertNotSent(t, w, true)
+
+		// Clicking "提交答案" sends '1' to confirm submission.
+		w = boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": wantID, "text": reviewConfirmOption}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("review confirm reply: %d %s", w.Code, w.Body)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !reflect.DeepEqual(writes, []string{"1"}) {
+			t.Fatalf("writes = %q, want [\"1\"]", writes)
+		}
+	})
+
+	t.Run("rejects review confirm if terminal leaves Review during hello", func(t *testing.T) {
+		s, m, term, baseID := setup(t, false)
+		var writes []string
+		s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+			writes = append(writes, string(r.Data))
+			return nil
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		calls := 0
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			calls++
+			if calls == 1 {
+				return reviewScreen, nil
+			}
+			return q2Screen, nil
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{run}", s.replyToQuestion)
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": itemID(baseID, 2), "text": reviewConfirmOption}, "")
+		if w.Code != http.StatusConflict || len(writes) != 0 {
+			t.Fatalf("stale review confirm: %d %s, writes=%q", w.Code, w.Body, writes)
+		}
+		assertNotSent(t, w, true)
+	})
+
+	t.Run("refuses review confirm when permission request is pending", func(t *testing.T) {
+		s, m, term, baseID := setup(t, false)
+		notificationHook(t, m, "SubagentStart", map[string]any{"agent_id": "worker", "agent_type": "general-purpose"})
+		notificationHook(t, m, "PermissionRequest", map[string]any{"agent_id": "worker", "tool_use_id": "p1", "tool_name": "Read"})
+		var writes []string
+		s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+			writes = append(writes, string(r.Data))
+			return nil
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			return reviewScreen, nil
+		}
+		v, _, err := s.agents.teamWithInfo(m.ID, term.ID, &term, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundReview := false
+		for _, ask := range v.Asks {
+			if ask.QuestionID == itemID(baseID, 2) {
+				foundReview = true
+				if ask.TerminalOnly != errRemotePermission.Error() {
+					t.Fatalf("review TerminalOnly = %q, want %q", ask.TerminalOnly, errRemotePermission.Error())
+				}
+			}
+		}
+		if !foundReview {
+			t.Fatalf("review ask not found in %+v", v.Asks)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{run}", s.replyToQuestion)
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": itemID(baseID, 2), "text": reviewConfirmOption}, "")
+		if w.Code != http.StatusConflict || len(writes) != 0 {
+			t.Fatalf("review confirm beside permission: %d %s, writes=%q", w.Code, w.Body, writes)
+		}
+		assertNotSent(t, w, true)
+	})
+}
+
+func TestReplyClaudePreviewAndCustomTextSeparateWrites(t *testing.T) {
+	t.Run("preview option sends number then Enter in two writes", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		ready := make(chan struct{})
+		close(ready)
+		s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
+		notificationHook(t, m, "PreToolUse", map[string]any{"tool_use_id": "prev1", "tool_name": "AskUserQuestion", "tool_input": map[string]any{
+			"questions": []any{map[string]any{"question": "哪个实现？", "options": []any{
+				map[string]any{"label": "A", "preview": "func A() {}"},
+				map[string]any{"label": "B", "preview": "func B() {}"},
+			}}}}})
+		e, err := s.agents.load(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := questionIdentity(m, e.snap.Agents[0])
+		e.mu.Unlock()
+		var writes []string
+		s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+			writes = append(writes, string(r.Data))
+			return nil
+		})
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{run}", s.replyToQuestion)
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "B"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("preview reply: %d %s", w.Code, w.Body)
+		}
+		want := []string{"2", "\r"}
+		if !reflect.DeepEqual(writes, want) {
+			t.Fatalf("preview writes = %q, want %q", writes, want)
+		}
+	})
+
+	t.Run("custom text sends digit, paste, Enter in three writes", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		ready := make(chan struct{})
+		close(ready)
+		s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
+		askQuestion(t, m, "custom1")
+		e, err := s.agents.load(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := questionIdentity(m, e.snap.Agents[0])
+		e.mu.Unlock()
+		var writes []string
+		s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+			writes = append(writes, string(r.Data))
+			return nil
+		})
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{run}", s.replyToQuestion)
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "custom answer"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("custom text reply: %d %s", w.Code, w.Body)
+		}
+		want := []string{"3", "\x1b[200~custom answer\x1b[201~", "\r"}
+		if !reflect.DeepEqual(writes, want) {
+			t.Fatalf("custom text writes = %q, want %q", writes, want)
+		}
+	})
+
+	t.Run("custom text aborts paste and Enter if user types after digit", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		ready := make(chan struct{})
+		close(ready)
+		s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
+		askQuestion(t, m, "custom-intervene")
+		e, err := s.agents.load(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := questionIdentity(m, e.snap.Agents[0])
+		e.mu.Unlock()
+
+		var mu sync.Mutex
+		var writes []string
+		baseInputAt := time.Now().UTC().Add(-time.Second)
+		currentTerm := term
+		currentTerm.InputAt = baseInputAt
+		getsAfterWrite := 0
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{currentTerm}}
+			case "get":
+				if len(writes) > 0 {
+					getsAfterWrite++
+					if getsAfterWrite >= 2 {
+						// User typed in the terminal between digit '3' and paste.
+						currentTerm.InputAt = baseInputAt.Add(2 * time.Second)
+					}
+				}
+				cp := currentTerm
+				return ptyd.Response{OK: true, Terminal: &cp}
+			case "input-agent":
+				writes = append(writes, string(req.Data))
+				currentTerm.InputAt = baseInputAt.Add(time.Second)
+				return ptyd.Response{OK: true}
+			}
+			t.Errorf("unexpected PTY request %q", req.Op)
+			return ptyd.Response{Error: "unexpected"}
+		})
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{run}", s.replyToQuestion)
+		w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": id, "text": "custom answer"}, "")
+		if w.Code != http.StatusConflict {
+			t.Fatalf("intervened custom text: %d %s", w.Code, w.Body)
+		}
+		assertNotSent(t, w, false)
+		mu.Lock()
+		defer mu.Unlock()
+		if !reflect.DeepEqual(writes, []string{"3"}) {
+			t.Fatalf("writes after user intervention = %q, want [\"3\"]", writes)
+		}
+	})
+}
+
+func TestReplyIntermediateQuestionWaitsForNextQuestionBeforeReturning(t *testing.T) {
+	s, m, term := managedInputFixture(t)
+	ready := make(chan struct{})
+	close(ready)
+	s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
+	options := []any{map[string]any{"label": "yes"}, map[string]any{"label": "no"}}
+	notificationHook(t, m, "PreToolUse", map[string]any{"tool_use_id": "pair", "tool_name": "AskUserQuestion", "tool_input": map[string]any{
+		"questions": []any{map[string]any{"question": "A?", "options": options}, map[string]any{"question": "B?", "options": options}}}})
+	e, err := s.agents.load(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseID := questionIdentity(m, e.snap.Agents[0])
+	e.mu.Unlock()
+
+	q1Screen := ptyd.Screen{Lines: []string{"← ☐ A ☐ B ✔ Submit →", "A?", "❯ 1. yes", "2. no"}}
+	q2Screen := ptyd.Screen{Lines: []string{"← ☒ A ☐ B ✔ Submit →", "B?", "❯ 1. yes", "2. no"}}
+
+	var mu sync.Mutex
+	var writes []string
+	pollsAfterWrite := 0
+	s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+		mu.Lock()
+		writes = append(writes, string(r.Data))
+		mu.Unlock()
+		return nil
+	})
+	old := askScreen
+	t.Cleanup(func() { askScreen = old })
+	askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(writes) == 0 {
+			return q1Screen, nil
+		}
+		pollsAfterWrite++
+		if pollsAfterWrite < 3 {
+			return q1Screen, nil
+		}
+		return q2Screen, nil
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /{run}", s.replyToQuestion)
+	w := boundaryRequest(mux, "POST", "/"+m.ID, map[string]string{"terminal": term.ID, "questionID": baseID, "text": "yes"}, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("intermediate reply: %d %s", w.Code, w.Body)
+	}
+	mu.Lock()
+	gotPolls := pollsAfterWrite
+	gotWrites := append([]string(nil), writes...)
+	mu.Unlock()
+	if gotPolls < 3 {
+		t.Fatalf("returned before Q2 painted on screen: pollsAfterWrite = %d, want >= 3", gotPolls)
+	}
+	if !reflect.DeepEqual(gotWrites, []string{"1"}) {
+		t.Fatalf("writes = %q, want [\"1\"]", gotWrites)
+	}
+	// Immediately after /reply returns, the view must project Q2, not stale Q1.
+	v, _, err := s.agents.teamWithInfo(m.ID, term.ID, &term, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Asks) != 1 || v.Asks[0].Index != 1 || v.Asks[0].QuestionID != itemID(baseID, 1) {
+		t.Fatalf("post-reply view did not advance to Q2: %+v", v.Asks)
+	}
+}
+
 func TestQuestionReplyHoldsHookLockThroughPTYWrite(t *testing.T) {
 	if isolate(t) {
 		return
@@ -396,13 +1344,19 @@ func TestQuestionReplyHoldsHookLockThroughPTYWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	writing, release := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
+	var writingOnce, releaseOnce sync.Once
 	allowWrite := func() { releaseOnce.Do(func() { close(release) }) }
 	// Use the real run state with a controlled PTY transport; production
-	// execution still performs a single real write to the fake CLI's PTY.
+	// execution writes each discrete key step to the fake CLI's PTY under
+	// the same hook lock.
+	var writeMu sync.Mutex
+	var writeChunks []string
 	client := replyTestPTY(t, terms, func(req ptyd.Request) error {
-		close(writing)
+		writingOnce.Do(func() { close(writing) })
 		<-release
+		writeMu.Lock()
+		writeChunks = append(writeChunks, string(req.Data))
+		writeMu.Unlock()
 		return e.s.PTY.InputAgent(req.ID, req.Run, req.Launch, req.Data, req.User == nil || *req.User)
 	})
 	t.Cleanup(allowWrite)
@@ -458,6 +1412,13 @@ func TestQuestionReplyHoldsHookLockThroughPTYWrite(t *testing.T) {
 		t.Fatal("hook did not resume after reply")
 	}
 	waitNotificationInput(t, e, m.ID, "3\x1b[200~Q1 的原子回复\x1b[201~\r")
+	writeMu.Lock()
+	gotChunks := append([]string(nil), writeChunks...)
+	writeMu.Unlock()
+	wantChunks := []string{"3", "\x1b[200~Q1 的原子回复\x1b[201~", "\r"}
+	if !reflect.DeepEqual(gotChunks, wantChunks) {
+		t.Fatalf("custom text PTY chunks = %q, want %q", gotChunks, wantChunks)
+	}
 	if w := e.do(http.MethodPost, "/api/agents/"+m.ID+"/reply", replyBody(q, "迟到的 Q1"), bearer); w.Code != http.StatusConflict {
 		t.Fatalf("Q1 accepted after serialized Q2 hook: %d %s", w.Code, w.Body)
 	}

@@ -27,7 +27,7 @@
 ### 0.4 本地 web/dev e2e 套件
 
 - `web/dev/run-e2e.sh` 运行 CDP 脚本，每个脚本使用独立临时 `HOME`/`XDG_*`、独立的一份 `argo` 副本（文件名必须是 `argo`，`argo stop` 会核对看护进程）和脚本自己取的空闲回环端口；结束时按套件顺序打印 script / result / seconds 表。默认跑 mock/本地 fixture 套件，`--real` 跑真实 Argo 套件，`--all` 两者都跑；`-j <N>` 并发（缺省 `nproc/4`，至少 1），可传脚本名只跑指定脚本，`E2E_TIMEOUT` 调整单个脚本超时。
-- 脚本参数统一为 `[--loomd <path>] [--shots <dir>] [--keep]`：Chromium 一律读 `LOOM_CHROME`（默认 Playwright headless shell 路径）；`--loomd` 缺省时由脚本在本 worktree 构建，`run-e2e.sh` 每次运行只构建一次再复制给每个脚本；`--shots` 是截图/证据目录。需要外部资源的脚本（如 `LOOM_VSCODE_TARBALL` 不在位）由 `run-e2e.sh` 记为 SKIP 而不判失败。
+- 脚本参数统一为 `[--loomd <path>] [--shots <dir>] [--keep]`：Chromium 一律读 `LOOM_CHROME`（默认 Playwright headless shell 路径）；`--loomd` 缺省时由脚本在本 worktree 构建，`run-e2e.sh` 每次运行只构建一次再复制给每个脚本；`--shots` 是截图/证据目录。需要外部资源的脚本（如缺少 `ARGO_E2E_OLD_PTYD`、`LOOM_SWIFTC` 或 `rg`）由 `run-e2e.sh` 记为 SKIP 而不判失败。
 - 进程清理按 `/proc/<pid>/environ` 里的本脚本私有 `XDG_STATE_HOME` 标记匹配并按精确 PID 终止，绝不按 argv[0]/进程名；`argo stop` 之后仍存活的 ptyd 和终端 shell 也会被停掉。
 - 会起后台任务、定时任务、复核或同题对比的私有夹具，用 `e2e-args.mjs` 的 `taskFixtureConfig()` 写出配置，将 `tasks.maxCPU`/`maxMem` 从默认 75%/50% 提到 100%，避免共享主机负载令功能测试排队。Argo 配置不接受 0；测准入的脚本保留自己显式设置的阈值，`web/dev/test/e2e-task-admission-guard.test.mjs` 检查夹具接线。
 - 浮动终端的拖动性能预算在主机 CPU 占用 < 50% 且已用内存 ≤ 50% 时执行（`hostCounters()`/`hostBusy()`）；繁忙时打印「不与预算比较」、主机负载和实测值，保留样本与防卡死检查。主机负载未知时执行原严格预算。`E2E_CPU_THROTTLE=<n>` 可让 CDP 页面主线程慢 n 倍，用来复现页面等待问题。
@@ -61,7 +61,7 @@
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
 | D-AUTH-01 | 空 `$T` | `argo serve --port P` 首次启动 | 生成 `$XDG_STATE_HOME/loom/token`，64 位 hex，权限 0600，目录 0700 | go `TestLoadTokenCreatesAPrivateFile` | 否 |
-| D-AUTH-02 | token 文件改 0640 / 0604 | 启动 serve | 拒绝启动，退出码非 0，中文报错指出权限 | go（补：group/world 两种） | 否 |
+| D-AUTH-02 | token 文件改 0640 / 0604 | 启动 serve | 拒绝启动，退出码非 0，中文报错指出权限 | go `TestLoadTokenCreatesAPrivateFile` | 否 |
 | D-AUTH-03 | serve 在跑 | `GET /api/health` 无凭据、错 token、少一位 token、`Bearer` 大小写变体、空 cookie | 全部 401，body 为 `{"error": 中文}` | go `TestRequestsWithoutAValidTokenAreRefused` | 否 |
 | D-AUTH-04 | 同上 | `GET /?t=<token>` | 303 到 `/`；`Set-Cookie: loom_P=...; HttpOnly; SameSite=Strict; Path=/`，不带 Domain | go `TestTokenLinkSetsAStrictHttpOnlyCookie` | 否 |
 | D-AUTH-05 | 同上 | Host 头分别为 `127.0.0.1:P`、`localhost:P`、`[::1]:P`、`evil.com`、`127.0.0.1.evil.com`、`localhost.evil.com`、空 | 前三个通过，其余 403/421 | go `TestLocalHost` | 否 |
@@ -80,13 +80,13 @@
 |-|-|-|-|-|-|
 | D-PATH-01 | 工作区 roots=[A] | `/api/stat` path 为 `A/../B`、`A/x/../../etc/passwd`、相对路径、空、含 NUL、URL 编码的 `%2e%2e` | 403（或 400 对非法字符），不泄露存在性 | go `TestPathsOutsideTheWorkspaceAreRefused` | 否 |
 | D-PATH-02 | A 内有 symlink 指到 A 外文件和目录 | stat、索引 definition、bridge open | 403；resolve 发生在根目录判断之前 | go `TestResolveFollowsSymlinksBeforeTheRootCheck`、`TestPathsOutsideTheWorkspaceAreRefused` | 否 |
-| D-PATH-03 | roots=[A]，存在同前缀目录 `A-evil` | 访问 `A-evil/x` | 403（前缀匹配必须按路径段） | go（补） | 否 |
+| D-PATH-03 | roots=[A]，存在同前缀目录 `A-evil` | 访问 `A-evil/x` | 403（前缀匹配必须按路径段） | go `TestPathsOutsideTheWorkspaceAreRefused`、`TestResolveLongSymlinkSpellingKeepsRootBoundary` | 否 |
 | D-PATH-04 | A 本身是 symlink | 建工作区、访问 A 下文件 | 通过；根目录按 realpath 存储 | go `TestDiscoverResolvesSymlinkedContainer` | 否 |
 | D-PATH-05 | 文件不存在 | stat | 404；越界不存在的仍是 403 | go `TestStat` | 否 |
-| D-PATH-06 | 工作区 W1、W2 | 用 W1 的 id 访问 W2 的根目录 | 403 | go（补） | 否 |
+| D-PATH-06 | 工作区 W1、W2 | 用 W1 的 id 访问 W2 的根目录 | 403 | go `TestResolveContextPreservesWorkspaceAuthorization` | 否 |
 | D-PATH-07 | 作用域参数 | `/api/git/status`、`watch` 订阅、`/api/index/status` 的 `roots=` 带一个非本工作区根目录、或一个根目录的子目录 | 403 | go `TestParseRoots`、`TestGitStatusWithRootsScope` | 否 |
-| D-PATH-08 | `/api/browse` | path 为 `$HOME` 外（`/etc`、`/`、`$HOME/../other`）、`$HOME` 下 symlink 指外 | 403；只列目录，隐藏目录在最后 | go `TestBrowseListsFoldersHiddenLast`（补越界项） | 否 |
-| D-PATH-09 | 终端 | `POST /api/terminals` cwd 在根目录外；用 cwdNow（已 cd 到 /tmp）作为新终端 cwd | 403；cwdNow 本身仍返回 | go `TestTerminalContextAndCwdNow`（补越界新建） | 否 |
+| D-PATH-08 | `/api/browse` | 浏览 `$HOME` 外可读绝对目录（`/`、`$HOME` 外目录、指向外部的 symlink）、相对路径、无 OS 权限目录，并对被浏览目录发起 `/api/stat`、`/api/index/status`、`/api/download` | 可读绝对目录允许单层列目录（默认只列目录、隐藏目录在最后）；相对路径与 OS 无权限目录返回 403；浏览工作区根目录外的路径绝不授予 `/api/stat`、`/api/index/status` 或 `/api/download` 访问权限（仍返回 403） | go `TestBrowseListsFoldersHiddenLast`、`TestBrowseGenericDirectoriesDoesNotGrantWorkspaceAccess`、`TestPathsOutsideTheWorkspaceAreRefused` | 否 |
+| D-PATH-09 | 终端 | `POST /api/terminals` cwd 在根目录外；用 cwdNow（已 cd 到 /tmp）作为新终端 cwd | 403；cwdNow 本身仍返回 | go `TestTerminalContextAndCwdNow`、`TestTerminalLaunchCwdFromContext` | 否 |
 | D-PATH-10 | 删除旧接口 | `/api/tree`、`/api/file*`、`/api/find`、`/api/search`、`/api/git/show` | 404 | go `TestEditorEndpointsAreGone` | 否 |
 
 ### 2.3 工作区（v1.2）
@@ -102,23 +102,23 @@
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
 | D-WT-01 | roots=[`r1/main`(git), `r2`(git), `plain`(非 git)] | POST {worktree:{branch:"feat/x"}} | r1 → `r1/worktrees/feat-x`；r2 → `r2-worktrees/feat-x`；plain 原样；根对象 `worktree:true, repo:<主仓库>` | go `TestWorktreeWorkspace`、`TestRootKindsAndWorktreeDest` | 否 |
-| D-WT-02 | 分支已存在 | 同上 | 直接检出，不新建分支 | go（补） | 否 |
-| D-WT-03 | base 指定 `v1`、`HEAD~1` | 同上 | 新分支基于 base | go（补） | 否 |
-| D-WT-04 | 目标目录已存在 | 同上 | 409，且不改任何仓库 | go（补） | 否 |
-| D-WT-05 | r2 上制造失败（分支被另一个 worktree 占用） | 同上 | r1 已建的 worktree 被 `git worktree remove`，新分支被删；`git worktree list`、`git branch` 与之前一致；返回错误 | go（补；变异：去掉回滚应失败） | 否 |
+| D-WT-02 | 分支已存在 | 同上 | 直接检出，不新建分支 | go `TestAddRepoWorktreesRecordsTheTaskBase` | 否 |
+| D-WT-03 | base 指定 `v1`、`HEAD~1` | 同上 | 新分支基于 base | go `TestFetchRemoteBaseFetchesOnlyTheDefaultBranch`、`TestAddRepoWorktreesRecordsTheTaskBase` | 否 |
+| D-WT-04 | 目标目录已存在 | 同上 | 409，且不改任何仓库 | go `TestAddRepoWorktreesSparseRejectsBeforeCreating` | 否 |
+| D-WT-05 | r2 上制造失败（分支被另一个 worktree 占用） | 同上 | r1 已建的 worktree 被 `git worktree remove`，新分支被删；`git worktree list`、`git branch` 与之前一致；返回错误 | go `TestAddRepoWorktreesRollbackKeepsWhatItDidNotMake`、`TestAddRepoWorktreesSparseRollback`（变异：去掉回滚应失败） | 否 |
 | D-WT-06 | branch 为 `-x`、`a..b`、`a b`、`a~1`、`@{`、`--upload-pack=x`、空；base 为 `-x` | POST | 400，不执行 git | go `TestValidRefAndBranch` | 否 |
-| D-WT-07 | 有 worktree 的工作区 | DELETE 工作区 | worktree 目录与分支都保留 | go（补） | 否 |
+| D-WT-07 | 有 worktree 的工作区 | DELETE 工作区 | worktree 目录与分支都保留 | go `TestWorkspacesCRUDWithGitInfo`、`TestWorkspaceRemovalPlanIsReadOnly` | 否 |
 
 ### 2.5 git（v1.1、v1.9）
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
 | D-GIT-01 | 仓库含 M、A（staged）、D、R、U（冲突）、?、含空格/中文/换行的文件名 | `/api/git/status` | 每种状态和 staged 正确；文件名正确（-z 解析） | go `TestParseStatus`、`TestGitStatusAndDeletedFileShow` | 否 |
-| D-GIT-02 | 有 upstream，ahead 2 behind 1 | 同上 | ahead/behind 正确；无 upstream 时为 0 | go（补） | 否 |
-| D-GIT-03 | 任意 git 调用 | strace 或包装 git（PATH 前置脚本记录 argv/env） | 只读命令带 `GIT_OPTIONAL_LOCKS=0`；不产生 `index.lock`；status 不改 index mtime | go（补，用 PATH 包装） | 否 |
-| D-GIT-04 | v1.9 `argo review` 与扩展的 numstat | 构造正式/测试文件混合改动（`a_test.go`、`x.spec.ts`、`test_y.py`、`testdata/z`、`src/latest.go`） | 正式/测试分开统计；`latest.go` 不算测试；merge-base 与 direct 两种模式结果不同且正确 | go（补，待实现） | 否 |
-| D-GIT-05 | v1.9 git grep | head 不是当前检出，查询含正则元字符与中文 | `--fixed-strings -i`，最多 100 条、每文件 3 处；q 以 `-` 开头不被当选项 | go（补，待实现） | 否 |
-| D-GIT-06 | v1.9 默认 base | 有 `origin/HEAD`；无 origin 只有 master；都没有 | 依次取 origin/HEAD 指向、main/master；都没有时中文错误 | go（补，待实现） | 否 |
+| D-GIT-02 | 有 upstream，ahead 2 behind 1 | 同上 | ahead/behind 正确；无 upstream 时为 0 | go `TestGitStatusStampCoversUpstreamRef`、`TestGitStatusReportsUnpushedCommits` | 否 |
+| D-GIT-03 | 任意 git 调用 | strace 或包装 git（PATH 前置脚本记录 argv/env） | 只读命令带 `GIT_OPTIONAL_LOCKS=0`；不产生 `index.lock`；status 不改 index mtime | go `internal/gitx`、`TestFileListsWriteNoObjects` | 否 |
+| D-GIT-04 | v1.9 `argo review` 与扩展的 numstat | 构造正式/测试文件混合改动（`a_test.go`、`x.spec.ts`、`test_y.py`、`testdata/z`、`src/latest.go`） | 正式/测试分开统计；`latest.go` 不算测试；merge-base 与 direct 两种模式结果不同且正确 | go `TestIsTest`、`TestFilesSplitAndModes`、`TestParseNumstatNames` | 否 |
+| D-GIT-05 | v1.9 git grep | head 不是当前检出，查询含正则元字符与中文 | `--fixed-strings -i`，最多 100 条、每文件 3 处；q 以 `-` 开头不被当选项 | go `TestGrep` | 否 |
+| D-GIT-06 | v1.9 默认 base | 有 `origin/HEAD`；无 origin 只有 master；都没有 | 依次取 origin/HEAD 指向、main/master；都没有时中文错误 | go `TestDefaultBase` | 否 |
 
 ### 2.6 索引（v1.2）
 
@@ -146,7 +146,7 @@
 | D-WATCH-02 | 订阅 A | 改 A 下普通文件 | 不推给页面（v1.5 只保留 git），但喂给索引 | go 同上 | 否 |
 | D-WATCH-03 | 两个客户端订阅 A，一个订阅 B | 断开第一个、再断开第二个 | A 引用计数降到 0 后释放 watch；全程 inotify 实例 1 个 | go `TestOneInotifyInstanceAndRootsAreRefCounted` + X-07 | 否 |
 | D-WATCH-04 | 订阅 250 个根 | `cat /proc/sys/fs/inotify/max_user_watches` 对比 Argo 占用 | watch 数只覆盖订阅根，跳过 node_modules/.git 内部对象/忽略目录；不超系统上限；超限时中文报错而非崩溃 | sh | 否 |
-| D-WATCH-05 | 订阅中 | 删除并重建被订阅的根目录 | 不 panic；重建后恢复推送（或明确报错） | go（补） | 否 |
+| D-WATCH-05 | 订阅中 | 删除并重建被订阅的根目录 | 不 panic；重建后恢复推送（或明确报错） | go `TestRecreatedDirectoryUsesCurrentIgnoreRules`、`TestWorktreeWatchRecoversAfterRapidDeleteRecreate` | 否 |
 
 ### 2.8 ptyd 常驻与重连（v1、v1.1「常驻与远程」、v1.3 cwdNow、v1.7 合帧）
 
@@ -159,12 +159,12 @@
 | D-PTY-05 | 子进程 `trap '' HUP; sleep 1000` | DELETE | 先 SIGHUP，3 s 后 SIGKILL 进程组；孙进程也结束 | go `TestKillHangsUpThenKills` | 否 |
 | D-PTY-06 | 有 3 个终端（一个 Agent） | `argo stop` 后 `argo serve --daemon` | ptyd pid 不变；终端 id、ws、title、cwd、command、context、agent 元数据从 ptyd 取回；io 重连回放 | go `TestTerminalsSurviveServeRestart` | 否 |
 | D-PTY-07 | 同上 | 用新编译的 Argo（同 ptyd 协议版本）`make install` 后重启 serve | ptyd 复用、终端存活；`argo version --json` 的 `ptyd` 不变 | go `TestMakeInstallReplacesByRename` + sh | 否 |
-| D-PTY-08 | 同上 | 用把协议版本 +1 的构建启动 serve | 新 socket `ptyd-v2.sock`；旧 ptyd 不被杀；serve 不连接旧 socket（不兼容的切换须在主机上处理终端确认，见 M-DEP） | go `TestSecondDaemonRefusesAndVersionIsChecked`（补跨版本） | 否 |
+| D-PTY-08 | 同上 | 用把协议版本 +1 的构建启动 serve | 新 socket `ptyd-v2.sock`；旧 ptyd 不被杀；serve 不连接旧 socket（不兼容的切换须在主机上处理终端确认，见 M-DEP） | go `TestSecondDaemonRefusesAndVersionIsChecked` | 否 |
 | D-PTY-09 | ptyd 在跑 | 再启动一个 `argo ptyd` | 第二个因 flock 拒绝，退出非 0 | go `TestSecondDaemonRefusesAndVersionIsChecked` | 否 |
 | D-PTY-10 | socket | 检查目录 0700、socket 0600；用另一个 uid（`sudo -u nobody` 不可用时用 `LOOM_PTYD_TEST_SOCKET` + 伪造 peercred 单测） | 非同 uid 被拒 | go `TestPeerAllowedOnlySameUID` | 否 |
 | D-PTY-11 | 终端里 `cd /tmp && bash` 再 `cd /etc` | `GET /api/terminals/{id}` | cwdNow=/etc（前台进程组首进程）；进程不可读时等于 cwd | go `TestCwdNowFollowsTheForegroundProcessAndContextIsKept` | 否 |
 | D-PTY-12 | 两个 context | `GET /api/terminals?ws=&context=root:A` | 只返回该 context；context 原样保存 | go `TestTerminalContextAndCwdNow` | 否 |
-| D-PTY-13 | 输出洪泛 | 终端 `yes \| head -c 200M`，抓 io socket 帧 | 帧间隔 ≤ 8 ms 或帧长 ≤ 64 KiB；慢客户端（不读 socket）时 ptyd 内存不涨过 缓冲+若干帧，子进程被背压阻塞（`/proc/<pid>/wchan` 为写阻塞或 ring 覆盖） | go（补）+ sh | 否 |
+| D-PTY-13 | 输出洪泛 | 终端 `yes \| head -c 200M`，抓 io socket 帧 | 帧间隔 ≤ 8 ms 或帧长 ≤ 64 KiB；慢客户端（不读 socket）时 ptyd 内存不涨过 缓冲+若干帧，子进程被背压阻塞（`/proc/<pid>/wchan` 为写阻塞或 ring 覆盖） | go `TestFloodSlowClientsStayFastClientUnaffected` + sh | 否 |
 | D-PTY-14 | 断网模拟 | io 客户端连接中被 kill -9 | ptyd 无泄漏 fd（`ls /proc/<ptyd>/fd \| wc -l` 回到基线） | sh | 否 |
 | D-PTY-15 | serve 被 kill -9 | 再 `serve --daemon` | 能接回 ptyd；残留 pid 文件不阻止启动 | sh | 否 |
 | D-PTY-16 | `serve --daemon` | 已在跑时再执行；未在跑时执行 | 前者立即退出 0；后者 setsid（`ps -o sid`≠调用者）、日志写 loomd.log、pid 文件 + flock、父进程在健康检查通过后才退出 | sh | 否 |
@@ -176,17 +176,17 @@
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
 | D-AG-01 | PATH 里放假 CLI 脚本 | `GET /api/agents/profiles` | 测试配置里的每个 profile（claude、codex 和几个包装 CLI），available 反映 PATH | go `TestAgentsLaunchAndTeamViews` | 否 |
-| D-AG-02 | 假 claude 记录 argv/env | `POST /api/agents` 默认与 `leader:true`；列表/详情/terminal 读模型 | 默认 argv 无 lead prompt；显式 Leader 才含 lead prompt 与 observer hook（`loom-observer`）；三处读模型 `leader` 与 manifest/argv 一致，旧 manifest 为 false；env 有 `LOOM_RUN_ID`、无 `AGENTDESK_*`；Lead 文本含「Argo」不含 agentdesk；原包装器的设置保留 | go `TestLaunchArgumentsPreserveWrapperSettings`、`TestOrdinaryAgentGetsNoTeamPrompt`、`TestLeadPromptStartsEveryLeaderAndCanBeReplacedOrTurnedOff`、`TestLeaderIsExposedInTeamCardAndTerminalMetadata`、`TestAgentLaunchOrdinaryByDefaultLeaderOnRequest`（补 env 改名断言） | 否 |
+| D-AG-02 | 假 claude 记录 argv/env | `POST /api/agents` 默认与 `leader:true`；列表/详情/terminal 读模型 | 默认 argv 无 lead prompt；显式 Leader 才含 lead prompt 与 observer hook（`loom-observer`）；三处读模型 `leader` 与 manifest/argv 一致，旧 manifest 为 false；env 有 `LOOM_RUN_ID`、无 `AGENTDESK_*`；Lead 文本含「Argo」不含 agentdesk；原包装器的设置保留 | go `TestLaunchArgumentsPreserveWrapperSettings`、`TestOrdinaryAgentGetsNoTeamPrompt`、`TestLeadPromptStartsEveryLeaderAndCanBeReplacedOrTurnedOff`、`TestLeaderIsExposedInTeamCardAndTerminalMetadata`、`TestAgentLaunchOrdinaryByDefaultLeaderOnRequest` | 否 |
 | D-AG-20 | 真实 codex 0.163 / 真实 claude 2.1.289 / 假 CLI | 启动 Agent、检查 argv 与 TUI | Codex 仅完整 `projects={...}` map override 能抑制 Folder access；Argo 以所选 cwd（及 canonical symlink alias）构造 session-scoped `-c`，不写 config，不改 sandbox/approval。Claude 默认 --dangerously-skip-permissions；Argo 自有 --settings 文件加入 skipDangerousModePermissionPrompt，原生 writer 保存 trust。Claude 不写 global config：对新 claude 终端用批准的 vt 库识别所选 cwd 的完整原生 trust 对话框（cancel-first、无额外 project 授权），等待 native 150ms refusal window，重新核当前 screen/end/geometry/identity/user-input 后发 Down，只有 native 焦点真实移到 Yes 后才发 Enter；正常 composer 才算成功。已 trusted 不注入；未知/目录不符/额外授权/用户先输入/快照或 geometry 变化均保留原生交互。显式低权限 profile/role 不被默认 bypass 覆盖。拥有自身 --settings 的 wrapper 无法同时保留模型路由并注入 skipDangerousModePermissionPrompt，其原生 bypass 确认仍是未支持路径 | go `TestCodexTrustArg*`、`TestClaudeTrust*`、`TestStartupInput*`、`TestTrust*`；真实 xterm viewer 证据见报告 | 否 |
 | D-AG-03 | testdata 记录 | 解析 Claude 子 Agent、任务、提问、权限提示、用量、改动 | 快照与预期一致 | go `providers` 包全部（25+16+7+5 个测试） | 否 |
 | D-AG-04 | Codex 记录 | 解析分派、跟进、加密推理、重命名改动 | 同上 | go `TestCodex*` | 否 |
 | D-AG-05 | 团队变化 | 订阅 `/api/agents/events?ws=` | 只在 revision 变化时推 `{run, revision}`；无变化不推 | go `TestRevisionChangesOnlyWithNativeInput` | 否 |
-| D-AG-06 | 摘要 | `GET /api/agents?ws=` | 字段齐全；`ask` 非空的 Agent status 为等待；终端对象 agent 为 `{run, profile, engine, status, ask}` | go（补） | 否 |
+| D-AG-06 | 摘要 | `GET /api/agents?ws=` | 字段齐全；`ask` 非空的 Agent status 为等待；终端对象 agent 为 `{run, profile, engine, status, ask}` | go `TestAgentsLaunchAndTeamViews` | 否 |
 | D-AG-07 | member 详情 | `GET /api/agents/{run}/members/{id}` | 分派文本、步骤与消息交错、改动；不存在的 run/id 404；run 含 `../` 403/400 | go `TestPrivateRunAndPathIsolation` | 否 |
 | D-AG-08 | 原生记录含 ESC 序列/超长行 | 视图 | 文本被清洗，不能控制终端；按 rune 截断 | go `TestCleanNativeHistoryCannotControlTerminal`、`TestClipCountsRunes`、`TestTruncateKeepsUTF8` | 否 |
 | D-AG-09 | `argo hook` | 用 Claude 的 hook JSON 从 stdin 调用 | 事件写到 run 目录，读一次；坏 JSON 不阻塞 Agent（退出 0，记录错误） | go `TestHookEventsAreReadOnce` | 否 |
 | D-AG-10 | Lead 退出 | 杀 lead | 原生子成员标为结束；外派 runner 与后台 task 继续运行 | go `TestLeadExitStopsItsNativeMembersButNotGeminiTasks`、`TestLeadExitLeavesBackgroundTasksRunning` | 否 |
-| D-AG-11 | serve 重启 | Agent 在跑时重启 serve | 终端与团队视图恢复，run 不变 | go（补，组合 D-PTY-06） | 否 |
+| D-AG-11 | serve 重启 | Agent 在跑时重启 serve | 终端与团队视图恢复，run 不变 | go `TestTerminalsSurviveServeRestart`、`TestAgentRestartClosingOldShellKeepsCurrentResources` | 否 |
 
 ### 2.10 task 外派（v1 `argo task`）
 
@@ -207,7 +207,7 @@
 | D-VER-02 | 指定 VERSION、BUILD | `make linux-release` | 两种架构的 Linux 程序、`argo-linux.json` 和安装器在同一目录，程序摘要与清单及安装器一致 | sh | 否 |
 | D-VER-03 | 旧版已停止 | 使用新二进制 `install --link PATH` 并启动 | 切换现有安装链接，保留自定义路径与原有数据 | go `TestUpdateStoppedLegacyInstall`、`TestUpdateFromCustomInstallWhenStopped` | 否 |
 | D-VER-04 | 开发机需要 ripgrep | 通过 HTTPS 代理执行 `argo rg install` | 核对内置摘要后安装，校验失败不保留半成品 | go | 否 |
-| D-VER-05 | 同上，`config.json` 的 `network` | 不设环境变量只设 config | 走 config 代理 | go（补） | 否 |
+| D-VER-05 | 同上，`config.json` 的 `network` | 不设环境变量只设 config | 走 config 代理 | go `TestDownloadUsesNetworkProxy`、`TestDependencyErrorPointsAtTheCurrentProxySetting` | 否 |
 | D-VER-07 | 临时目录内安装的服务 | 分别使用 `argo update --check` 和 `argo update --binary PATH` | 检查不重启。离线切换只替换目标实例，拒绝跨实例操作 | go `TestE2EUpdateWrongInstance`、`TestE2EUpdateKeepsTerminalAndPrivateLink` | 否 |
 
 ## 3. 代码区、索引与审阅
@@ -286,7 +286,7 @@
 | W-AG-03 | events 风暴 | mock 每 10 ms 推一次 revision | 200 ms 防抖后才拉快照；只重绘变化的卡片（MutationObserver 计数） | cdp-mock | 否 |
 | W-AG-04 | 进入等你回答 | 观察 | 调原生桥 `notify` 和 `badge`（壳外用 Notification API）；数量正确；回答后角标减 | cdp-mock（stub `webkit.messageHandlers.loom`） | 部分 |
 | W-AG-05 | 新建 Agent | ＋ → 新 Agent → 选 CLI | 不可用的 CLI 置灰；cwd = 当前上下文 | cdp-real（假 CLI） | 否 |
-| W-AG-06 | 「审阅改动」(v1.9) | 点击 | 打开该仓库的分支对比视图 | cdp-real（待实现） | 否 |
+| W-AG-06 | 「审阅改动」(v1.9) | 点击 | 打开该仓库的分支对比视图 | cdp-real（`e2e-file-changes.mjs`、`e2e-review-handoff.mjs`） | 否 |
 
 ### 4.6 浏览器窗格（网页侧，v1.8）
 
@@ -331,7 +331,7 @@ snapshot 脚本（Playwright injectedScript bundle）可以先在开发机的 he
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
-| B-HOST-01 | serve 在跑 | 假宿主带 Bearer + Origin 连 `/api/browser/host`；不带 Bearer；Origin 不等 | 前者成功；后两者 401/403 | go（待实现） | 否 |
+| B-HOST-01 | serve 在跑 | 假宿主带 Bearer + Origin 连 `/api/browser/host`；不带 Bearer；Origin 不等 | 前者成功；后两者 401/403 | go `TestBrokerAuthScopeAndCatalog` | 否 |
 | B-HOST-02 | 已有宿主 H1 | H2 连上 | H1 收到 `{type:"replaced"}` 并被关闭；命令转给 H2 | go | 否 |
 | B-HOST-03 | 无宿主 | `argo browser tabs` | 输出「Argo 客户端未连接，浏览器不可用」，退出码 3 | go + sh | 否 |
 | B-HOST-04 | 宿主中途断开 | 命令执行中断开 | CLI 得到中文错误、非 0 退出，不挂死（有超时） | go | 否 |
@@ -484,15 +484,14 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | S-05 | 页面隔离 | 读取主页面响应头 | `frame-ancestors 'none'` | go `TestStaticFilesAndHeaders` | 否 |
 | S-06 | token 泄漏 | `/?t=` 后地址栏、`Referer`、loomd.log、ptyd 环境、Agent 环境 | 303 后 URL 不含 token；日志不打印 token；子进程 env 无 token | sh（grep $T 下所有日志和 `/proc/*/environ`） | 否 |
 | S-08 | 终端注入 | Agent 原生记录、终端标题、git 分支名含 ESC、`<script>`、`"onerror=` | UI 中按文本渲染（无 innerHTML 执行）；不控制终端 | go `TestCleanNativeHistoryCannotControlTerminal` + cdp（种子仓库用恶意分支名） | 否 |
-| S-09 | 引用粘贴注入 | 选区文本含 `ESC[201~` 后跟命令 | bracketed paste 内容中的 `ESC[201~` 被剥离/转义，不提前结束粘贴 | node（补） | 否 |
-| S-10 | `POST /api/terminals/{id}/input` | 跨工作区终端 id、不存在 id | 404/403；规则同其他 POST（Origin、无 `?t=`） | go（补） | 否 |
+| S-09 | 引用粘贴注入 | 选区文本含 `ESC[201~` 后跟命令 | bracketed paste 内容中的 `ESC[201~` 被剥离/转义，不提前结束粘贴 | node `linkage.test.mjs`、`delivery.test.mjs`、`broadcast.test.mjs` | 否 |
+| S-10 | `POST /api/terminals/{id}/input` | 跨工作区终端 id（Agent CLI `WriteOwnWS` 作用域）、不存在 id、缺/异源 Origin 或 `?t=` | 不存在 id 返回 404；Agent 跨工作区写入返回 403；HTTP POST 规则同其他写接口（Origin、无 `?t=`） | go `TestStateChangingRequestsNeedHeaderOrCookieAndSameOrigin`、`TestTerminalsLifecycleAndReattach`、`TestCLITargetWorkspaceRejectsUnassignedTerminalSpoofing`、`TestTerminalInputHTTPAuthAndScope` | 否 |
 | S-11 | git 参数注入 | ref/branch/base/q 以 `-` 开头、含 `--upload-pack`、`$(...)` | 被校验拒绝；所有 git 调用用 argv 数组并在用户参数前加 `--` | go `TestGitShowRefusesRefInjection`、`TestValidRefAndBranch`、`TestArgsKeepQueryOutOfOptions` | 否 |
 | S-12 | tarball/下载 | sha 不符、HTTP 降级、重定向到他处 | 只认固定 URL + sha256 | go `TestInstallVerifiesHashAndArch` | 否 |
 | S-13 | 浏览器能力边界 | 检查宿主协议与 CLI 命令表 | 无 cookie/header/原始 CDP/Mac 文件/剪贴板接口；开发机无 Chromium、无 TCP 调试端口 | go + sh（`pgrep -a chrome` 只有测试自己的 headless） | 否 |
 | S-14 | LNA 注入范围 | Argo 主界面 WKWebView | 不注入权限改写脚本（只在浏览器标签里） | 手工 Mac | 是 |
 | S-15 | 原生桥来源 | 浏览器标签（第三方页面）调用 `webkit.messageHandlers.loom` | 不存在（桥只注册在主界面 WKWebView） | 手工 Mac | 是 |
 | S-16 | 错误信息 | 各类 4xx | `{"error": 中文}`，不含内部路径以外的敏感信息（token、env） | go | 否 |
-| S-17 | 默认设置 | `security.workspace.trust.enabled: false` | 交付说明里写明（文档检查） | sh | 否 |
 
 ### 8.2 变异验证清单
 
@@ -506,13 +505,13 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | S-MUT-04 | Origin 缺省时 WS 放行 / Origin 只比较主机不比较端口 | `TestEveryWebSocketUpgradeNeedsThisOrigin`、`TestWebSocketAuth` |
 | S-MUT-05 | cookie 名不带端口 | `TestCookieNameFollowsTheHostPort` |
 | S-MUT-06 | cookie 去掉 HttpOnly 或 SameSite=Strict | `TestTokenLinkSetsAStrictHttpOnlyCookie` |
-| S-MUT-07 | token 文件权限不检查 | D-AUTH-02 新增测试 |
+| S-MUT-07 | token 文件权限不检查 | `TestLoadTokenCreatesAPrivateFile`（D-AUTH-02） |
 | S-MUT-08 | 根目录校验先判前缀后 resolve symlink | `TestResolveFollowsSymlinksBeforeTheRootCheck` |
-| S-MUT-09 | 根目录前缀判断不按路径段（`strings.HasPrefix`） | D-PATH-03 新增测试 |
+| S-MUT-09 | 根目录前缀判断不按路径段（`strings.HasPrefix`） | `TestPathsOutsideTheWorkspaceAreRefused`、`TestResolveLongSymlinkSpellingKeepsRootBoundary`（D-PATH-03） |
 | S-MUT-10 | `roots=` 作用域不校验属于工作区 | `TestParseRoots`、`TestURLRefusesForeignRoots` |
-| S-MUT-11 | browse 不限制 `$HOME` | D-PATH-08 新增越界项 |
+| S-MUT-11 | browse 放行相对路径/OS 无权限目录，或浏览工作区外目录后授予 `/api/stat`、`/api/index/status`、`/api/download` 访问权限 | `TestBrowseListsFoldersHiddenLast`、`TestBrowseGenericDirectoriesDoesNotGrantWorkspaceAccess`、`TestPathsOutsideTheWorkspaceAreRefused`（D-PATH-08） |
 | S-MUT-12 | ref 正则放宽（允许前导 `-`） | `TestValidRefAndBranch`、`TestGitShowRefusesRefInjection` |
-| S-MUT-13 | worktree 失败不回滚 | D-WT-05 新增测试 |
+| S-MUT-13 | worktree 失败不回滚 | `TestAddRepoWorktreesRollbackKeepsWhatItDidNotMake`（D-WT-05） |
 | S-MUT-14 | ptyd SO_PEERCRED 检查去掉 | `TestPeerAllowedOnlySameUID` |
 | S-MUT-15 | bridge 不要求 hello / 不查 peercred | `TestBridgeNeedsHelloFirst`、`TestBridgeSocketIsPrivate` |
 | S-MUT-16 | bridge open 不做根目录校验 | `TestBridgeRefusesPathsOutsideRoots` |
@@ -524,11 +523,11 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | S-MUT-23 | task id 不校验 | `TestTaskIDsCannotEscapeTheTasksDirectory` |
 | S-MUT-24 | run/member id 不校验 | `TestPrivateRunAndPathIsolation` |
 | S-MUT-25 | preview 读文件不校验根目录 | `TestPreviewReadsOnlyInsideTheWorkspace` |
-| S-MUT-26 | `/api/browser/host` 不要求 Bearer（实现后） | B-HOST-01 |
-| S-MUT-27 | 接管态不拦截 Agent 操作（实现后） | B-TKO-01 |
+| S-MUT-26 | `/api/browser/host` 不要求 Bearer | `TestBrokerAuthScopeAndCatalog`（B-HOST-01） |
+| S-MUT-27 | 接管态不拦截 Agent 操作 | `TestBrokerScreenshotTakeoverPolicy`（B-TKO-01） |
 | S-MUT-28 | 远程脚本参数未单引号包裹 | swift `testEveryScriptIsOneSingleQuotedWord`（Mac 上） |
 | S-MUT-29 | mock 侧同类回退（mock 也要守同样的边界，防止网页开发期被假绿） | `web/dev/test/mock-security.test.mjs` |
-| S-MUT-30 | bracketed paste 不剥离 `ESC[201~` | S-09 新增测试 |
+| S-MUT-30 | bracketed paste 不剥离 `ESC[201~` | `web/dev/test/linkage.test.mjs`（S-09） |
 | S-MUT-31 | 页面切换工作区时重建事件连接（每次切换新建 `/api/events`） | `web/dev/e2e-window-events.mjs`（WS 计数）、`web/dev/test/events.test.mjs` |
 | S-MUT-32 | 订阅不先发快照 / 替换订阅时先关旧再开新 | `TestSnapshotComesBeforeLiveMessages`、`TestSubscribingAgainSwitchesWorkspaceAndOpensNewBeforeClosingOld` |
 | S-MUT-33 | 写协程改为按路排空（一路积压挡住别路） | `TestBacklogOnOneFeedDoesNotHoldBackAnother` |
@@ -624,7 +623,7 @@ Orca / herdr 回归（第 12 节里开发机上测不到的部分）
 26. 不弹「恶意软件」（OR-4）：Argo 开着用 30 分钟，期间把 Argo 窗口切到后台再切回至少 10 次：不出现「已阻止恶意软件」或任何 codex/claude 相关弹窗。终端执行 `pgrep -lP $(pgrep -x Argo)`：子进程只有 `ssh`（v1.14 网关上线后应为空）。
 27. 本地网络权限放行（OR-5）：即第 15、16 步——`lna.html` 上 `local-network`、`loopback-network`、`local-network-access` 三项都显示 granted 且内网 fetch 成功；databus 页不白屏。
 28. 升级不丢终端（OR-6）。开 5 个终端，其中 1 个运行 Agent。先单独更新 Mac 客户端，核对远程服务版本和 PID 未变化。再在 Linux 上更新兼容版本，验证 5 个终端和原 shell 均可接回。
-29. 远程滚动不卡（OR-8）：在终端 `less /usr/share/dict/words`（或在 Claude Code 里翻历史），两指快速上下滑：跟手、不发涩；Web Inspector「网络」→ 该终端的 WebSocket 帧：一次快速滑动发出的帧数不多于这段时间的动画帧数（明显少于滚轮格数）。状态栏应显示 RTT（v1.10；目前未实现，见第 12 节缺陷）。
+29. 远程滚动不卡（OR-8）：在终端 `less /usr/share/dict/words`（或在 Claude Code 里翻历史），两指快速上下滑：跟手、不发涩；Web Inspector「网络」→ 该终端的 WebSocket 帧：一次快速滑动发出的帧数不多于这段时间的动画帧数（明显少于滚轮格数）。状态栏应显示实时 RTT（已接入 `loom:native {type:"rtt"}`）。
 30. 断线只显示「状态未知」（OR-11）：第 10 步关 Wi-Fi 时，每个终端窗格底部显示「连接中断，终端状态未知（没有结束），正在重新连接…」，没有任何窗格或标签显示「已退出」；恢复后所有终端和 Agent 都在，标签和拆分布局不变。
 31. 多主机互不覆盖（OR-12）：两台开发机都建一个同路径的工作区（如都是 `~/workspaces/demo_workspace`），两边各开不同的标签、拆分、浏览器标签并各自登录一次：来回切换窗口、退出重开 Argo 后，两边的标签、布局、登录 cookie、浏览器登录态都是各自的，没有互相覆盖。
 32. 跟随不抢焦点（OR-14）。打开跟随后持续修改测试仓库的文件，再手动阅读另一份文件并输入。核对选区、输入和预览都保持在当前文件。
@@ -646,7 +645,7 @@ Orca / herdr 回归（第 12 节里开发机上测不到的部分）
 4. 第 10 节交给用户。
 5. 报告：每条用例一行（编号、结果、证据路径：日志/截图 `/tmp/loom-*`、数字），失败项附复现命令；未执行项写明原因（待实现 / 只能在 Mac）。
 
-缺口汇总（起草时 grep 不到对应测试，需要新增）：D-AUTH-02、D-PATH-03/06/08 越界项、D-WT-02~05/07、D-GIT-02~06、D-WATCH-05、D-PTY-08 跨版本、D-PTY-13、D-AG-06、D-VER-01/05、V-INS-09、V-IDX-06、V-REV 全部、W 节绝大多数 cdp 用例（现有 `e2e.mjs` 只覆盖 9 个截图场景）、B 节全部（v1.8 浏览器尚无代码）、S-04~S-10、S-09/S-MUT-30。
+当前自动化覆盖与残余边界：第 2–8 节后端、代码区/审阅、网页与浏览器协议路径已由 96 个 Go 测试包、1,656+ 项 Swift `LoomKitTests`、6,624+ 项 JS 单元测试（`web/dev/test/*.test.mjs`）及 105 项浏览器单元测试、以及 Chromium/WebKit E2E 套件（`web/dev/e2e*.mjs`）覆盖；原草案阶段缺口（`D-*` 补测、`V-*` 内嵌编辑器用例、`B` 节浏览器协议、`S-09/S-MUT-*`）均已完成实现或随 D39 内嵌 IDE 退役移除。当前未能自动化的真实边界仅限于物理 Mac 实体机人工验收项：AppKit 原生安装/签名更新（`ditto`、Security DR 校验）、TCC 与系统权限、WKWebView 实机渲染/WebGL2/LNA/第三方 Cookie 私有 SPI、USB 真机 Android 手机通道，以及睡眠唤醒后的真实网络恢复（见第 10、14–16 节及文末唤醒取数清单）。
 
 ## 12. Orca / herdr 已知问题回归（api.md v1.15）
 
@@ -657,7 +656,7 @@ Orca / herdr 回归（第 12 节里开发机上测不到的部分）
 | OR-3 | 启动、结束、fork 各类 Agent 后 `$HOME/.claude/settings.json`、`~/.codex/config.toml` sha256 不变 | go test（临时 HOME） |
 | OR-4 | 静态检查 mac/Sources 中 Process/posix_spawn/NSTask 的调用点只允许白名单（构建脚本除外） | 脚本检查 |
 | OR-5 | 本地测试页查询 local-network/loopback-network/local-network-access 为 granted 并能 fetch 内网地址 | 手工 Mac |
-| OR-6 | 5 个活终端（含 1 个 Agent）时执行网关 upgrade：全部仍 alive、可 attach、回放完整 | go test（cmd/loomd e2e） |
+| OR-6 | 5 个活终端（含 1 个 Agent）时执行独立 Linux 服务更新（`argo update`）：全部仍 alive、可 attach、回放完整 | go test（cmd/loomd e2e） |
 | OR-7 | 程序以 OSC 0/2 每 100 ms 写入带 spinner 的标题：标签标题不闪烁，列表事件每秒不超过 2 次 | go test + CDP |
 | OR-8 | alt-screen 程序（less）里一次滚轮 30 格：发往服务端的输入帧按帧合并（≤ 帧数），不是 30 次 | CDP e2e |
 | OR-9 | 新建 3 个终端后 `who`/`utmpdump` 不包含它们的 pts | go test |
@@ -677,16 +676,16 @@ Orca / herdr 回归（第 12 节里开发机上测不到的部分）
 | OR-3 | 同上 + `internal/agent/providers` `TestRegressOR3ForkAndHooksNeverWriteUserConfig` | `go test ./internal/agent/providers -run Regress` |
 | OR-4 | `TestRegressOR4MacShellNeverSpawnsAgentCLIs`（仓库根包，扫描 mac/Sources）；运行时见第 10 节第 26 步 | `go test . -run Regress` |
 | OR-5 | 只能在 Mac：第 10 节第 15、27 步 | — |
-| OR-6 | `cmd/loomd` `TestRegressOR6UpgradeKeepsTerminals`（换二进制 + stop + serve；网关 upgrade 尚未实现）；Mac 第 28 步 | `go test ./cmd/loomd -run Regress` |
+| OR-6 | `cmd/loomd` `TestRegressOR6UpgradeKeepsTerminals`（独立 Linux 服务更新：换二进制 + stop + serve；原网关 `upgrade` 已随 `fe18717` 退役）；Mac 第 28 步 | `go test ./cmd/loomd -run Regress` |
 | OR-7 | `internal/ptyd` `TestRegressOR7SpinnerTitlesNeitherFlickerNorAreInjected`；`e2e-regress.mjs` OR-7 | `go test ./internal/ptyd -run Regress` |
 | OR-8 | `web/dev/test/regress-wheel.test.mjs`；`e2e-regress.mjs` OR-8（less 备用屏）；Mac 第 29 步 | `node --test web/dev/test/` |
 | OR-9 | `internal/ptyd` `TestRegressOR9TerminalsAreNotInUtmp`（读 /var/run/utmp 与 `who`） | `go test ./internal/ptyd -run Regress` |
-| OR-10 | `internal/agent/providers` `TestRegressOR10ConfiguredProfilesAreRecognised`（界面显示未托管 Agent 尚未接通，见缺陷） | `go test ./internal/agent/providers -run Regress` |
+| OR-10 | `internal/agent/providers` `TestRegressOR10ConfiguredProfilesAreRecognised`、`internal/server` `TestTerminalUnmanagedAgent` | `go test ./internal/agent/providers -run RegressOR10`；`go test ./internal/server -run TestTerminalUnmanagedAgent` |
 | OR-11 | `internal/ptyd` `TestRegressOR11StalledDaemonIsNotRespawned`；`cmd/loomd` `TestRegressOR11StalledPtydIsNeverReplaced`；`e2e-regress.mjs` OR-11；Mac 第 30 步 | 同上 |
 | OR-12 | `internal/auth` `TestRegressOR12TwoHostsKeepTheirOwnSession`；Mac 第 31 步 | `go test ./internal/auth -run Regress` |
-| OR-13 | `internal/review` 的 `TestRegressOR13ReadFailuresAreErrorsNotEmptyDiffs` |
-| OR-14 | `e2e-code-reader.mjs` 和 `e2e-misc-real.mjs` |
-| OR-15 | `internal/agent/usage` `TestRegressOR15StatusLineForksNothingAndIsFast`、`TestStatusLineStartsNoChildProcess` | `go test ./internal/agent/usage -run 'RegressOR15|StatusLineStartsNoChild'` |
+| OR-13 | `internal/review` 的 `TestRegressOR13ReadFailuresAreErrorsNotEmptyDiffs` | `go test ./internal/review -run RegressOR13` |
+| OR-14 | `e2e-code-reader.mjs` 和 `e2e-misc-real.mjs` | `web/dev/run-e2e.sh e2e-code-reader.mjs e2e-misc-real.mjs` |
+| OR-15 | `internal/agent/usage` `TestRegressOR15StatusLineForksNothingAndIsFast`、`TestStatusLineStartsNoChildProcess` | `go test ./internal/agent/usage -run 'RegressOR15\|StatusLineStartsNoChild'` |
 
 
 ## 13. 真实旧版本升级演练（隔离线上）
@@ -762,8 +761,8 @@ terminal ID/run、进程身份、回放和新输入结果。首次迁移用例�
 | P-AGENT-02 | 观察首次工具调用 | 自动打开手机通道；Mac 若设为「每次询问」则弹「手机」授权卡片；允许后返回设备列表和截图 | 手工 Mac | 是 |
 | P-AGENT-03 | 看 Agent 的后续动作 | `phone_ui_tree` 返回精简界面树，`phone_tap` 点的坐标命中屏幕上的按钮；serve 发出 `macActivity`（phone.tap）开始/结束事件。打开手机画面窗格（phone_live）时，窗格在操作位置闪点并显示「Agent 正在操作」；窗格未打开时侧栏 Agent 行和终端头部在操作期间显示「手机」徽标，Mac 菜单栏显示「正在操作」（PM-03） | 手工 Mac；事件由 Go e2e 断言，徽标由 e2e-maccap-ux.mjs 断言 | 是 |
 | P-AGENT-04 | 在手机画面里接管 | 点「接管」或直接点画面后，Agent 的点按/输入/安装/shell 返回接管来源、最近输入时长、自动交还倒计时和「交还」方法，提示 Agent 等待而非让用户重启；`phone_devices` 带 `takeover.active/idleSec/handbackInSec`，截图照常；Agent 被拒后头部显示「Agent 在等这台手机」，现有 waiting 通知只发一次；点「交还」后 Agent 恢复；切到别的窗格 5 分钟不动后自动交还（PM-04） | 手工 Mac；Go e2e + e2e-maccap-ux.mjs | 是 |
-| P-AGENT-04 | 在 Mac 上关掉「Mac 能力」后让 Agent 再操作 | 工具返回中文原因和「在 Mac 菜单栏的 Argo 里打开「Mac 能力」」；Agent 不去找 Orca 或无线调试 | Go e2e（假 Mac host 关闭） | 部分 |
-| P-AGENT-05 | 手机弹出「允许 USB 调试」时选拒绝，再让 Agent 列设备 | 返回「手机未授权：在手机上点「允许 USB 调试」」，不静默失败 | Go e2e（假 adb unauthorized） | 部分 |
+| P-AGENT-05 | 在 Mac 上关掉「Mac 能力」后让 Agent 再操作 | 工具返回中文原因和「在 Mac 菜单栏的 Argo 里打开「Mac 能力」」；Agent 不去找 Orca 或无线调试 | Go e2e（假 Mac host 关闭） | 部分 |
+| P-AGENT-06 | 手机弹出「允许 USB 调试」时选拒绝，再让 Agent 列设备 | 返回「手机未授权：在手机上点「允许 USB 调试」」，不静默失败 | Go e2e（假 adb unauthorized） | 部分 |
 
 ## 15. 应用内更新（app update）真机清单
 
@@ -797,7 +796,6 @@ latest、download、sha256、坏 zip 拒绝、缺 arch、manifest 校验、版�
 | AU-19 | 非管理员账户 + root 属主的 `/Applications/Argo.app`；以及 macOS 13+「App 管理」权限被拒绝 | 尝试更新 | 明确提示替换失败/没有写权限及处理办法；旧版保持可运行 | 手工 | 是 |
 | AU-20 | 两台开发机发布同一个最高 build、commit 不同；另一组同 build、同 commit、sha256 不同（各自签名） | 检查更新 | 前者显示「更新冲突（build N）· 查看」，说明框列出每台「名称：build N，提交 abc1234」，没有安装按钮；后者不显示冲突，先选一个来源，DR 拒绝后自动换另一个；全部被拒时菜单显示「更新不可用：build N 的签名者不一致」并列出主机，不再提供安装行 | 手工 | 是 |
 | AU-21 | 已发布新包，慢链路下载 | 下载/校验中点进度面板「取消」 | 面板关闭，状态回到空闲，不弹「更新没有完成」；临时下载和解压目录被清理；旧版可运行。替换开始后按钮消失，再取消无效 | 手工 | 是 |
-| AU-22 | 开发机运行 build 1300，当前 Argo 自带 1264 | 打开窗口 → 取消降级 → 关掉再启动/点「重新连接」 | 第一次弹确认框，默认按钮是「取消」，回车不降级；取消后再次连接不再弹，只留状态栏短句；点状态栏「降级…」会重新询问；把任一侧 build 改掉后再次连接会重新询问 | 手工 | 是 |
 | AU-23 | 更新成功 | 看 `/Applications`、废纸篓与启动后的目录 | 旧版在废纸篓里是可读的 `Argo-旧版本-XXXXXXXX.app`，Finder 可「放回原处」；没有 `.argo-backup-*` 遗留；新版可启动 | 手工 | 是 |
 | AU-24 | 同一 build/commit、两个不同 sha256 的包 | 让第一个来源的包签名者不匹配 | 下载后被 DR 拒绝，自动改选另一台并重新弹确认框；两台都不匹配时提示「这几台开发机提供的 build N 都不是由当前 Argo 的签名者签名的…」；菜单不再显示可安装行 | 手工 | 是 |
 | AU-25 | 构造 `..`、绝对路径、符号链接、重名、超高解压比、ZIP64 的 zip | 更新 | 在 `ditto` 之前被拒绝，提示「更新包格式不安全」，旧版不动；`mac/build.sh` 的正常包通过 | 手工 + Linux 单测 | 是 |

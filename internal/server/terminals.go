@@ -311,15 +311,16 @@ var (
 	unmanagedEnrichManualSession = providers.EnrichManualSession
 )
 
-func (s *Server) probeManualSession(ctx context.Context, engine string, procs []providers.ForegroundProcess, cwd string) (providers.ManualSession, bool, bool) {
-	var managed []providers.ArgoSession
+func (s *Server) probeManualSession(ctx context.Context, engine string, procs []providers.ForegroundProcess, terminal string) (providers.ManualSession, bool, bool) {
+	var owners []providers.ArgoSession
 	if engine == "claude" {
-		managed = s.managedNativeSessionsContext(ctx, cwd)
+		// The CLI's actual project can differ from the outer shell's cwd.
+		owners = s.otherClaudeSessions(ctx, terminal, procs)
 		if ctx.Err() != nil {
 			return providers.ManualSession{}, false, false
 		}
 	}
-	return providers.BindManualSessionProbe(engine, procs, managed...)
+	return providers.BindManualSessionProbe(engine, procs, owners...)
 }
 
 // bindUnmanagedSession resolves the foreground CLI engine, display name, and
@@ -348,14 +349,17 @@ func (s *Server) bindUnmanagedSessionContext(ctx context.Context, info ptyd.Info
 	}
 	detectStart := time.Now()
 	var degraded bool
-	ms, ok, degraded = unmanagedBindManualSession(s, ctx, engine, procs, info.CwdNow)
+	ms, ok, degraded = unmanagedBindManualSession(s, ctx, engine, procs, info.ID)
+	if ctx.Err() != nil {
+		return "", "", "", providers.ManualSession{}, false
+	}
 	if ok {
 		if info.ID != "" {
 			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
 		}
 	} else if degraded {
 		if allowDegradedFallback {
-			ms, ok = s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart)
+			ms, ok = s.peekManualSession(ctx, info.ID, engine, ownerPID, ownerStart)
 		}
 	} else if info.ID != "" {
 		s.terminalObservations.clearManualSession(info.ID, detectStart)
@@ -442,10 +446,10 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 	var ms providers.ManualSession
 	var ok bool
 	bind := func() (providers.ManualSession, bool, bool) {
-		return unmanagedBindManualSession(s, ctx, engine, procs, info.CwdNow)
+		return unmanagedBindManualSession(s, ctx, engine, procs, info.ID)
 	}
 	if opts.useBindingCache {
-		ms, ok = s.terminalObservations.manualSessionProbeContext(ctx, info, engine, ownerPID, ownerStart, bind)
+		ms, ok = s.manualSessionProbeContext(ctx, info, engine, ownerPID, ownerStart, bind)
 	} else {
 		detectStart := time.Now()
 		var degraded bool
@@ -458,7 +462,7 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 		} else if !degraded {
 			s.terminalObservations.clearManualSession(info.ID, detectStart)
 		} else if !opts.requireLiveBinding {
-			ms, ok = s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart)
+			ms, ok = s.peekManualSession(ctx, info.ID, engine, ownerPID, ownerStart)
 		}
 	}
 	if ok && ms.CWD != "" {
@@ -610,11 +614,7 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 
 // A second managed CLI in this directory owns its own native session; its
 // new transcript must never be mistaken for a hand-started CLI's /clear.
-func (s *Server) managedNativeSessions(cwd string) []providers.ArgoSession {
-	return s.managedNativeSessionsContext(context.Background(), cwd)
-}
-
-func (s *Server) managedNativeSessionsContext(ctx context.Context, cwd string) []providers.ArgoSession {
+func (s *Server) managedNativeSessionsContext(ctx context.Context) []providers.ArgoSession {
 	if s.agents == nil {
 		return nil
 	}
@@ -633,12 +633,13 @@ func (s *Server) managedNativeSessionsContext(ctx context.Context, cwd string) [
 		}
 		m := entry.manifest
 		entry.mu.Unlock()
-		if m.Profile.Engine != "claude" || cwd != "" && !providers.SameSessionDir(m.CWD, cwd) {
+		if m.Profile.Engine != "claude" {
 			continue
 		}
 		for _, b := range providers.RunSessionBindings(m) {
 			managed = append(managed, providers.ArgoSession{
-				Engine: m.Profile.Engine, ID: b.SessionID, Home: providers.RunSessionHomeFor(m, b), Active: true,
+				Engine: m.Profile.Engine, ID: b.SessionID, Home: providers.RunSessionHomeFor(m, b),
+				CWD: m.CWD, Transcript: b.Transcript,
 			})
 		}
 	}
@@ -1491,7 +1492,7 @@ func (s *Server) renameTerminal(w http.ResponseWriter, r *http.Request) {
 			fail(w, invalid("标题不能包含换行或控制字符，且不超过 200 字"))
 			return
 		}
-		m, oldTitle, gen, err := s.agents.rename(meta.Run, title, true)
+		m, oldTitle, gen, err := s.agents.renameFrom(meta.Run, title, true, &info)
 		if err != nil {
 			agentFail(w, err)
 			return
@@ -1562,12 +1563,22 @@ func (s *Server) applyHerdrAppTitleEvent(ev ptyd.Event) {
 	if title != "" && (model.OneLine(title) != title || len([]rune(title)) > 200) {
 		return
 	}
-	if meta := agentOf(info); meta != nil {
-		m, _, _, err := s.agents.rename(meta.Run, title, false)
+	meta := agentOf(info)
+	if len(ev.Agent) != 0 {
+		from := parseAgentMeta(ev.Agent)
+		if from == nil {
+			if meta != nil {
+				return
+			}
+		} else if meta == nil || from.Run != meta.Run || from.Launch != meta.Launch {
+			return
+		}
+	}
+	if meta != nil {
+		m, _, _, err := s.agents.renameFrom(meta.Run, title, false, &info)
 		if err != nil {
 			return
 		}
-		s.cancelManagedNativeTitle(m.ID)
 		s.agents.renamedSource(m.ID)
 		return
 	}
@@ -1659,7 +1670,7 @@ type terminalInput struct {
 	origin      terminalAgentIdentity
 	waitAfter   time.Time
 	errorAt     time.Time // automatic upstream retry; zero for ordinary wakes
-	retryDest   deliveryDestination
+	destination *deliveryDestination
 	compact     bool               // 「现在压缩」 of a hand-started CLI (terminal_compact.go)
 	modelSwitch *modelSwitchTarget // in-place /model switch of a hand-started Claude (agent_model.go)
 }
@@ -1874,7 +1885,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 				if err != nil {
 					return err
 				}
-				if !body.origin.Matches(managedOrigin(man)) {
+				if !m.matchesLaunch(info.WS, man) || !body.origin.Matches(managedOrigin(man)) {
 					return errWakeOrigin
 				}
 				v, _, err := s.agents.teamWithEvent(ctx, m.Run, id, &info, 0, false, nil)
@@ -2027,7 +2038,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 				if err != nil {
 					return err
 				}
-				if !body.origin.Matches(managedOrigin(man)) {
+				if !m.matchesLaunch(info.WS, man) || !body.origin.Matches(managedOrigin(man)) {
 					return errWakeOrigin
 				}
 			} else {
@@ -2198,10 +2209,24 @@ func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, 
 		if err := s.screenTakesInputContext(ctx, info.ID, engine, stage, !body.Submit && !body.automatic, body.Submit, keys); err != nil {
 			return err
 		}
-		if !body.errorAt.IsZero() {
-			ms, err := s.verifyManualInput(ctx, info, body.origin, body.retryDest, nil)
+		if body.destination != nil && body.origin.Run == "" {
+			// Rebind after each PTY hello and screen read, including Enter.
+			fresh, err := s.PTY.GetContext(ctx, info.ID)
 			if err != nil {
 				return err
+			}
+			if fresh.WS != info.WS {
+				return errWakeOrigin
+			}
+			ms, err := s.manualInputSession(ctx, fresh, body.origin)
+			if err != nil {
+				return err
+			}
+			if !body.bindWakeSource(ms, localInputDestination(manualSessionSource(ms), ms.Transcript)) {
+				return errWakeOrigin
+			}
+			if body.errorAt.IsZero() {
+				return nil
 			}
 			// A Stop or a new turn may have landed during the screen read.
 			snap, ok := s.manualTails.SnapshotContext(ctx, ms)

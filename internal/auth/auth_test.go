@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -178,7 +179,7 @@ func guardSession(t *testing.T) string {
 func guarded(r *http.Request) *httptest.ResponseRecorder {
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	w := httptest.NewRecorder()
-	New(guardToken, guardSessions).Embed("/vscode/").Wrap(ok).ServeHTTP(w, r)
+	New(guardToken, guardSessions).Wrap(ok).ServeHTTP(w, r)
 	return w
 }
 
@@ -248,34 +249,48 @@ func TestEveryWebSocketUpgradeNeedsThisOrigin(t *testing.T) {
 			t.Errorf("%s, same Origin: %d", name, w.Code)
 		}
 	}
-	// Under an embedded prefix too.
-	r := upgrade("http://127.0.0.1:3431", cookie)
-	r.URL.Path = "/vscode/stable/socket"
-	if w := guarded(r); w.Code != http.StatusForbidden {
-		t.Errorf("embedded cross-port upgrade: %d", w.Code)
-	}
 }
 
-func TestEmbeddedPrefixesMayBeFramedBySameOrigin(t *testing.T) {
-	get := func(path string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodGet, path, nil)
+func TestGuardSecurityHeadersAndLoginPromptHost(t *testing.T) {
+	for _, p := range []string{"/", "/api/health"} {
+		r := httptest.NewRequest(http.MethodGet, p, nil)
 		r.Host = "127.0.0.1:3430"
 		r.Header.Set("Authorization", "Bearer "+guardToken)
-		return guarded(r)
-	}
-	if h := get("/vscode/index.html").Header(); h.Get("X-Frame-Options") != "SAMEORIGIN" || h.Get("Cache-Control") != "" || h.Get("X-Content-Type-Options") != "nosniff" {
-		t.Errorf("embedded headers: %v", h)
-	}
-	for _, p := range []string{"/", "/vscode", "/api/health", "/x/vscode/"} {
-		if h := get(p).Header(); h.Get("X-Frame-Options") != "DENY" || h.Get("Cache-Control") != "no-store" {
+		if h := guarded(r).Header(); h.Get("X-Frame-Options") != "DENY" || h.Get("Cache-Control") != "no-store" || h.Get("X-Content-Type-Options") != "nosniff" {
 			t.Errorf("%s headers: %v", p, h)
 		}
 	}
-	// Unauthenticated requests under the prefix are refused like any other.
-	r := httptest.NewRequest(http.MethodGet, "/vscode/index.html", nil)
-	r.Host = "127.0.0.1:3430"
-	if w := guarded(r); w.Code != http.StatusUnauthorized {
-		t.Errorf("embedded without token: %d", w.Code)
+
+	// Unauthenticated GET / substitutes the validated loopback host[:port] in the login hint URL.
+	for _, tc := range []struct {
+		host     string
+		wantHint string
+	}{
+		{"127.0.0.1:3430", "http://127.0.0.1:3430/?t=<口令>"},
+		{"localhost:8080", "http://localhost:8080/?t=<口令>"},
+		{"[::1]:3430", "http://[::1]:3430/?t=<口令>"},
+		{"::1", "http://[::1]/?t=<口令>"},
+		{"127.0.0.1", "http://127.0.0.1/?t=<口令>"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Host = tc.host
+		w := guarded(r)
+		var resp struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("GET / Host=%q: invalid json %q: %v", tc.host, w.Body.String(), err)
+		}
+		if w.Code != http.StatusUnauthorized || !strings.Contains(resp.Error, tc.wantHint) {
+			t.Errorf("GET / Host=%q: code=%d error=%q, want hint %q", tc.host, w.Code, resp.Error, tc.wantHint)
+		}
+	}
+
+	// Empty or unsafe Host values fall back to the generic placeholder.
+	for _, bad := range []string{"", "evil.example:3430", "127.0.0.1:3430/x", "127.0.0.1:3430\r\n", "localhost:abc"} {
+		if got := loginPromptHost(bad); got != "127.0.0.1:<端口>" {
+			t.Errorf("loginPromptHost(%q) = %q, want fallback", bad, got)
+		}
 	}
 }
 
@@ -334,7 +349,7 @@ func TestQueryTokenEncodingAndAPIParity(t *testing.T) {
 		t.Fatalf("/?%%74=<token>: code=%d cookies=%+v", w.Code, cookies)
 	}
 	id := cookies[0].Value
-	wantLoc := "/?ws=a#loom-key=" + guardSessions.PageKey(id) + "&loom-editor=" + guardSessions.EditorKey(id)
+	wantLoc := "/?ws=a#loom-key=" + guardSessions.PageKey(id)
 	if loc := w.Header().Get("Location"); loc != wantLoc {
 		t.Fatalf("/?%%74=<token> Location = %q, want %q", loc, wantLoc)
 	}

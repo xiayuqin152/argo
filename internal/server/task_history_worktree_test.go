@@ -14,6 +14,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/gitx"
 	"loom/internal/workspace"
 )
 
@@ -158,6 +159,25 @@ func TestWorkspaceTaskHistoryWorktreeOwnership(t *testing.T) {
 		{"copied-gitfile", func(t *testing.T) {
 			admin := linkCheckout(t, repo, filepath.Join(base, "moved"))
 			write(t, filepath.Join(checkout, ".git"), "gitdir: "+admin+"\n")
+		}, false},
+		{"same-branch-new-checkout", func(t *testing.T) {
+			linkCheckout(t, repo, checkout)
+			identity, err := gitx.WorktreeID(checkout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"first", "next"} {
+				meta, err := providers.ReadTaskReadOnly(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				meta.Worktree.CheckoutID = identity
+				protocolTaskFixture(t, meta, "")
+			}
+			if err := os.Rename(checkout, checkout+".old"); err != nil {
+				t.Fatal(err)
+			}
+			linkCheckout(t, repo, checkout)
 		}, false},
 		{"recorded-removal-with-recreated-checkout", func(t *testing.T) {
 			linkCheckout(t, repo, checkout)

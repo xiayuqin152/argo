@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/paths"
 	"loom/internal/procid"
 	"loom/internal/testisolate"
 )
@@ -756,6 +758,7 @@ func TestOneProcessHoldsTwoHomes(t *testing.T) {
 			start := procid.Start(pid)
 			fakeProcesses(t, procid.Info{PID: pid, Name: engine, Start: start, Argv: []string{engine}})
 			fg := []providers.ForegroundProcess{{PID: pid, Name: engine, Start: start}}
+			first := func(m providers.ManualSession) bool { return m.NativeHome() == homes[0] }
 			for _, home := range homes {
 				var path string
 				if engine == "codex" {
@@ -769,9 +772,22 @@ func TestOneProcessHoldsTwoHomes(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer file.Close()
+				if home == homes[0] {
+					duplicate, err := os.Open(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer duplicate.Close()
+					if owner, _, ok := ix.BoundSession(engine, first); !ok || owner.PID != pid {
+						t.Error("duplicate descriptors made one record ambiguous")
+					}
+				}
 			}
 			if bound, ok := providers.BindManualSession(engine, fg); ok {
 				t.Errorf("ambiguous descriptors selected %s for input", bound.Transcript)
+			}
+			if _, _, ok := ix.BoundSession(engine, first); ok {
+				t.Error("selected a process with two open records")
 			}
 			got := ix.LiveSessions()
 			for _, home := range homes {
@@ -998,6 +1014,58 @@ func TestExternalExplicitSessionOwners(t *testing.T) {
 	}
 	if o, ok := ix.SessionOwner("claude", sidBusy, func(pid int) bool { return pid == b.PID }); ok {
 		t.Errorf("skipped live session reassigned to %d", o.PID)
+	}
+}
+
+func TestPersonaExplicitSessionOwners(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	config, cwd := filepath.Join(home, ".claude"), t.TempDir()
+	env := "CLAUDE_CONFIG_DIR=" + config
+	liveRecord(t, config, cwd, sidIdle, "resumed")
+	a := startPersonaProcess(t, cwd, env, "claude", "--resume", sidIdle)
+	b := startPersonaProcess(t, cwd, env, "claude", "--session-id", sidWaiting)
+	c := startPersonaProcess(t, cwd, env, "claude", "--session-id", sidBusy)
+	time.Sleep(50 * time.Millisecond) // separate file births from the process start tick
+	liveRecord(t, config, cwd, sidWaiting, "second")
+	time.Sleep(20 * time.Millisecond)
+	if _, ok := providers.FileBirth(liveRecord(t, config, cwd, sidBusy, "third")); !ok {
+		t.Skip("filesystem lacks birth times")
+	}
+	// C cannot have cleared to a file older than its own launch record.
+	fakeProcesses(t, c)
+	if owner, ok := ix.SessionOwner("claude", sidBusy, nil); !ok || owner.PID != c.PID || owner.Evidence != "argv-session" {
+		t.Errorf("older transcript displaced the launch: %+v", owner)
+	}
+	// A can initially infer /clear. B and C later prove both new files
+	// belong to their own launches, even while A's process is unchanged.
+	src := NewLive(ix)
+	defer src.Close()
+	fakeProcesses(t, a)
+	rep, err := src.External(t.Context(), nil, time.Now())
+	if err != nil || byID(rep)[sidBusy].Evidence != "new-transcript" {
+		t.Fatalf("missing initial /clear inference: %+v, %v", rep.Sessions, err)
+	}
+	fakeProcesses(t, a, b, c)
+	rep, err = src.External(t.Context(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, live := byID(rep), ix.LiveSessions()
+	for id, p := range map[string]procid.Info{sidIdle: a, sidWaiting: b, sidBusy: c} {
+		r := rows[id]
+		if !r.Live || r.PID != p.PID || r.Evidence != "argv-session" || !slices.Contains(live, LiveSession{"claude", id, config}) {
+			t.Errorf("wrong observed owner for %s: pid=%d evidence=%s live=%+v", id, r.PID, r.Evidence, live)
+		}
+		if owner, ok := ix.SessionOwner("claude", id, nil); !ok || owner.PID != p.PID {
+			t.Errorf("wrong busy owner for %s: %+v", id, owner)
+		}
+		match := func(m providers.ManualSession) bool { return m.Transcript == r.Transcript }
+		if owner, m, ok := ix.BoundSession("claude", match); !ok || owner.PID != p.PID || m.ID != id {
+			t.Errorf("wrong input target for %s: %+v", id, owner)
+		}
+	}
+	if owner, ok := ix.SessionOwner("claude", sidBusy, func(pid int) bool { return pid == c.PID }); ok {
+		t.Errorf("skipped peer's transcript reassigned to %d", owner.PID)
 	}
 }
 
@@ -1795,6 +1863,9 @@ func TestSessionOwnerInANestedTree(t *testing.T) {
 	}
 	t.Cleanup(func() { processSessions = old })
 	ours := func(pid int) bool { return pid == 11 || pid == 12 }
+	if _, _, ok := ix.BoundSession("claude", func(m providers.ManualSession) bool { return m.ID == id }); ok {
+		t.Error("selected one of two independent owners for input")
+	}
 	for _, tc := range []struct {
 		name string
 		skip func(int) bool
@@ -2350,5 +2421,333 @@ func TestLiveOwnerHomeThroughParentOfLink(t *testing.T) {
 		if home := resolveLiveSessionHome(m, p, nil, nil, nil); home != target {
 			t.Errorf("%s live home = %q, want %q", engine, home, target)
 		}
+	}
+}
+
+func startProcWithFiles(t *testing.T, cwd string, env []string, files ...*os.File) (int, string) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("requires /proc")
+	}
+	if err := os.MkdirAll(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("cat")
+	cmd.Dir, cmd.Env, cmd.ExtraFiles = cwd, env, files
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		in.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+	pid := cmd.Process.Pid
+	return pid, procid.Start(pid)
+}
+
+// BoundSession must accept an npm Codex wrapper (argv-session) and its native
+// child holding the rollout fd as one owning CLI, matching Live.External's PID,
+// while still rejecting an independent CLI on the same rollout.
+func TestBoundSessionWrappedCodex(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires /proc")
+	}
+	ix, home, _ := newIndex(t)
+	codexHome := filepath.Join(home, ".codex")
+	cwd, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "019a5f00-0000-7000-8000-000000000010"
+	rollout := filepath.Join(codexHome, "sessions", "2026", "12", "17", "rollout-"+id+".jsonl")
+	writeFile(t, rollout, fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q}}`+"\n", id, cwd))
+	f, err := os.Open(rollout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	env := []string{"CODEX_HOME=" + codexHome, "HOME=" + home}
+	wPID, wStart := startProcWithFiles(t, cwd, env)
+	cPID, cStart := startProcWithFiles(t, cwd, env, f)
+	oPID, oStart := startProcWithFiles(t, cwd, env, f)
+
+	wrapper := procid.Info{PID: wPID, PPID: 1, PGID: wPID, TPGID: wPID, Session: wPID, Name: "node", Start: wStart, Argv: []string{"node", "/usr/local/bin/codex", "resume", id}}
+	child := procid.Info{PID: cPID, PPID: wPID, PGID: wPID, TPGID: wPID, Session: wPID, Name: "codex", Start: cStart, Argv: []string{"/usr/local/lib/node_modules/@openai/codex/bin/codex", "resume", id}}
+	other := procid.Info{PID: oPID, PPID: 1, PGID: oPID, TPGID: oPID, Session: oPID, Name: "codex", Start: oStart, Argv: []string{"codex", "resume", id}}
+
+	// Prove both wrapper (argv-session) and child (process-fd) independently bind
+	// the rollout so BoundSession exercises multi-member ownership resolution.
+	wRecs := providers.ProcessSessions("codex", providers.ForegroundProcess{PID: wrapper.PID, Name: wrapper.Name, Argv: wrapper.Argv, Start: wrapper.Start})
+	cRecs := providers.ProcessSessions("codex", providers.ForegroundProcess{PID: child.PID, Name: child.Name, Argv: child.Argv, Start: child.Start})
+	if len(wRecs) != 1 || wRecs[0].Binding != "argv-session" || len(cRecs) != 1 || cRecs[0].Binding != "process-fd" {
+		t.Fatalf("fixture must prove wrapper+child evidence: wrapper=%+v child=%+v", wRecs, cRecs)
+	}
+
+	fakeProcesses(t, wrapper, child)
+	src := NewLive(ix)
+	defer src.Close()
+	rep, err := src.External(t.Context(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := byID(rep)[id]
+	if !row.Live || row.PID != wrapper.PID || row.ProcessStart != wrapper.Start {
+		t.Fatalf("External wrapped codex row = %+v, want pid=%d start=%s", row, wrapper.PID, wrapper.Start)
+	}
+	match := func(m providers.ManualSession) bool {
+		return m.ID == id && paths.SameDir(m.Transcript, rollout)
+	}
+	owner, ms, ok := ix.BoundSession("codex", match)
+	if !ok || owner.PID != row.PID || owner.Start != row.ProcessStart || ms.ID != id || ms.PID != wrapper.PID {
+		t.Fatalf("BoundSession wrapped codex = (%+v, %+v, %v), want pid=%d start=%s", owner, ms, ok, row.PID, row.ProcessStart)
+	}
+
+	// An independent Codex CLI holding the same rollout makes ownership ambiguous.
+	fakeProcesses(t, wrapper, child, other)
+	if owner, ms, ok := ix.BoundSession("codex", match); ok {
+		t.Fatalf("BoundSession selected an ambiguous owner: (%+v, %+v)", owner, ms)
+	}
+}
+
+// BoundSession must skip an unregistered wrapper around a registered Claude
+// child in the same process group so (1) the bound PID matches Live.External,
+// (2) stale wrapper --resume argv does not claim the old session after /clear,
+// and (3) a parent CLI in a different PGID than a nested registered child stays
+// independently bindable.
+func TestBoundSessionWrappedRegisteredClaude(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires /proc")
+	}
+	ix, home, _ := newIndex(t)
+	xdg := filepath.Join(t.TempDir(), "config")
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	writeFile(t, filepath.Join(xdg, "loom", "config.json"), `{"profiles":[{"name":"My CC","engine":"claude","command":"mycc"}]}`)
+
+	config := filepath.Join(home, ".claude")
+	cwd, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPath := liveRecord(t, config, cwd, sidIdle, "before clear")
+
+	env := []string{"CLAUDE_CONFIG_DIR=" + config, "HOME=" + home}
+	wPID, wStart := startProcWithFiles(t, cwd, env)
+	cPID, cStart := startProcWithFiles(t, cwd, env)
+	wrapper := procid.Info{PID: wPID, PPID: 1, PGID: wPID, TPGID: wPID, Session: wPID, Name: "bash", Start: wStart, Argv: []string{"bash", "/home/u/.local/bin/mycc", "--resume", sidIdle}}
+	child := procid.Info{PID: cPID, PPID: wPID, PGID: wPID, TPGID: wPID, Session: wPID, Name: "claude", Start: cStart, Argv: []string{"claude", "--resume", sidIdle}}
+
+	matchOld := func(m providers.ManualSession) bool { return m.ID == sidIdle && paths.SameDir(m.Transcript, oldPath) }
+
+	// Same session: wrapper + registered child resolve to the registered child.
+	register(t, config, child.PID, map[string]any{"sessionId": sidIdle, "procStart": child.Start, "cwd": cwd, "status": "idle"})
+	wRecs := providers.ProcessSessions("claude", providers.ForegroundProcess{PID: wrapper.PID, Name: wrapper.Name, Argv: wrapper.Argv, Start: wrapper.Start})
+	cRecs := providers.ProcessSessions("claude", providers.ForegroundProcess{PID: child.PID, Name: child.Name, Argv: child.Argv, Start: child.Start})
+	if len(wRecs) != 1 || wRecs[0].Binding != "argv-session" || wRecs[0].ID != sidIdle ||
+		len(cRecs) != 1 || cRecs[0].Binding != "process-session-file" || cRecs[0].ID != sidIdle {
+		t.Fatalf("fixture must prove wrapper+child evidence: wrapper=%+v child=%+v", wRecs, cRecs)
+	}
+	fakeProcesses(t, wrapper, child)
+	src := NewLive(ix)
+	defer src.Close()
+	rep, err := src.External(t.Context(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := byID(rep)[sidIdle]
+	if !row.Live || row.PID != child.PID || row.ProcessStart != child.Start || row.CLI != "mycc" {
+		t.Fatalf("External wrapped registered claude row = %+v, want pid=%d cli=mycc", row, child.PID)
+	}
+	owner, ms, ok := ix.BoundSession("claude", matchOld)
+	if !ok || owner.PID != row.PID || owner.Start != row.ProcessStart || owner.Evidence != "process-session-file" || ms.ID != sidIdle || ms.PID != child.PID {
+		t.Fatalf("BoundSession same session = (%+v, %+v, %v), want pid=%d", owner, ms, ok, row.PID)
+	}
+
+	// After /clear or /resume: child moves to sidBusy while wrapper retains stale
+	// --resume sidIdle argv. sidBusy binds child; sidIdle has no bound owner.
+	time.Sleep(50 * time.Millisecond)
+	newPath := liveRecord(t, config, cwd, sidBusy, "after clear")
+	matchNew := func(m providers.ManualSession) bool { return m.ID == sidBusy && paths.SameDir(m.Transcript, newPath) }
+	register(t, config, child.PID, map[string]any{"sessionId": sidBusy, "procStart": child.Start, "cwd": cwd, "status": "idle"})
+	rep, err = src.External(t.Context(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowNew := byID(rep)[sidBusy]
+	if !rowNew.Live || rowNew.PID != child.PID || rowNew.ProcessStart != child.Start {
+		t.Fatalf("External after /clear row = %+v, want pid=%d", rowNew, child.PID)
+	}
+	owner, ms, ok = ix.BoundSession("claude", matchNew)
+	if !ok || owner.PID != rowNew.PID || owner.Start != rowNew.ProcessStart || ms.ID != sidBusy || ms.PID != child.PID {
+		t.Fatalf("BoundSession after /clear new session = (%+v, %+v, %v), want pid=%d", owner, ms, ok, rowNew.PID)
+	}
+	if owner, ms, ok := ix.BoundSession("claude", matchOld); ok {
+		t.Fatalf("stale wrapper argv claimed old session after /clear: (%+v, %+v)", owner, ms)
+	}
+
+	// Different PGID: an unregistered parent CLI spawning a nested registered
+	// child in a separate process group must not be skipped as its wrapper.
+	cwd2, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPath2 := liveRecord(t, config, cwd2, sidIdle, "parent session")
+	newPath2 := liveRecord(t, config, cwd2, sidBusy, "nested session")
+	time.Sleep(20 * time.Millisecond)
+	pPID, pStart := startProcWithFiles(t, cwd2, env)
+	nPID, nStart := startProcWithFiles(t, cwd2, env)
+	parent := procid.Info{PID: pPID, PPID: 1, PGID: pPID, TPGID: pPID, Session: pPID, Name: "claude", Start: pStart, Argv: []string{"claude", "--resume", sidIdle}}
+	nested := procid.Info{PID: nPID, PPID: pPID, PGID: nPID, TPGID: pPID, Session: pPID, Name: "claude", Start: nStart, Argv: []string{"claude", "-p"}}
+	register(t, config, nested.PID, map[string]any{"sessionId": sidBusy, "procStart": nested.Start, "cwd": cwd2, "status": "busy"})
+	fakeProcesses(t, parent, nested)
+	matchOld2 := func(m providers.ManualSession) bool { return m.ID == sidIdle && paths.SameDir(m.Transcript, oldPath2) }
+	matchNew2 := func(m providers.ManualSession) bool { return m.ID == sidBusy && paths.SameDir(m.Transcript, newPath2) }
+	if owner, ms, ok := ix.BoundSession("claude", matchOld2); !ok || owner.PID != parent.PID || ms.ID != sidIdle {
+		t.Fatalf("BoundSession different-PGID parent = (%+v, %+v, %v), want pid=%d", owner, ms, ok, parent.PID)
+	}
+	if owner, ms, ok := ix.BoundSession("claude", matchNew2); !ok || owner.PID != nested.PID || ms.ID != sidBusy {
+		t.Fatalf("BoundSession different-PGID nested child = (%+v, %+v, %v), want pid=%d", owner, ms, ok, nested.PID)
+	}
+
+	// Unregistered wrapper + unregistered child both inferring /clear via
+	// claims.guesses resolve to the wrapper ancestor; an independent CLI breaks
+	// the tie to ambiguous.
+	cwd3, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveRecord(t, config, cwd3, sidIdle, "pre-clear launch")
+	uwPID, uwStart := startProcWithFiles(t, cwd3, env)
+	ucPID, ucStart := startProcWithFiles(t, cwd3, env)
+	uoPID, uoStart := startProcWithFiles(t, cwd3, env)
+	time.Sleep(50 * time.Millisecond)
+	clearedPath := liveRecord(t, config, cwd3, sidWaiting, "cleared guess")
+	if _, ok := providers.FileBirth(clearedPath); !ok {
+		return
+	}
+	uWrapper := procid.Info{PID: uwPID, PPID: 1, PGID: uwPID, TPGID: uwPID, Session: uwPID, Name: "bash", Start: uwStart, Argv: []string{"bash", "/home/u/.local/bin/mycc", "--resume", sidIdle}}
+	uChild := procid.Info{PID: ucPID, PPID: uwPID, PGID: uwPID, TPGID: uwPID, Session: uwPID, Name: "claude", Start: ucStart, Argv: []string{"claude", "--resume", sidIdle}}
+	uOther := procid.Info{PID: uoPID, PPID: 1, PGID: uoPID, TPGID: uoPID, Session: uoPID, Name: "claude", Start: uoStart, Argv: []string{"claude", "--resume", sidIdle}}
+	matchCleared := func(m providers.ManualSession) bool { return m.ID == sidWaiting && paths.SameDir(m.Transcript, clearedPath) }
+	fakeProcesses(t, uWrapper, uChild)
+	if owner, ms, ok := ix.BoundSession("claude", matchCleared); !ok || owner.PID != uWrapper.PID || owner.Start != uWrapper.Start || ms.Binding != "new-transcript" {
+		t.Fatalf("BoundSession wrapped /clear guess = (%+v, %+v, %v), want pid=%d", owner, ms, ok, uWrapper.PID)
+	}
+	fakeProcesses(t, uWrapper, uChild, uOther)
+	if owner, ms, ok := ix.BoundSession("claude", matchCleared); ok {
+		t.Fatalf("BoundSession ambiguous /clear guess selected (%+v, %+v)", owner, ms)
+	}
+}
+
+// BoundSession must keep the owning CLI across a short-lived subshell helper
+// that inherits its transcript fd and argv, matching Live.External, while
+// rejecting a second independent CLI on the same transcript.
+func TestBoundSessionInheritedFDChildHelper(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires /proc")
+	}
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			ix, home, _ := newIndex(t)
+			cwd, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			id := sidBusy
+			var transcript string
+			if engine == "claude" {
+				transcript = liveRecord(t, filepath.Join(home, ".claude"), cwd, id, "inherited fd")
+			} else {
+				id = "019a5f00-0000-7000-8000-000000000011"
+				transcript = filepath.Join(home, ".codex", "sessions", "2026", "12", "17", "rollout-"+id+".jsonl")
+				writeFile(t, transcript, fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q}}`+"\n", id, cwd))
+			}
+			f, err := os.Open(transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			bin := filepath.Join(dir, engine)
+			if err := os.WriteFile(bin, []byte("#!/bin/bash\n(printf '%s\\n' \"$BASHPID\"; read -r line <&4) &\nwait\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			cleanEnv := []string{
+				"PATH=" + os.Getenv("PATH"),
+				"HOME=" + home,
+				"CLAUDE_CONFIG_DIR=" + filepath.Join(home, ".claude"),
+				"CODEX_HOME=" + filepath.Join(home, ".codex"),
+			}
+			start := func() (procid.Info, procid.Info) {
+				t.Helper()
+				reader, writer, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command(bin)
+				cmd.Dir, cmd.Env, cmd.ExtraFiles = cwd, cleanEnv, []*os.File{f, reader}
+				stdout, err := cmd.StdoutPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				reader.Close()
+				t.Cleanup(func() { writer.Close(); cmd.Process.Kill(); cmd.Wait() })
+				line, err := bufio.NewReader(stdout).ReadString('\n')
+				if err != nil {
+					t.Fatal(err)
+				}
+				childPID, err := strconv.Atoi(strings.TrimSpace(line))
+				if err != nil {
+					t.Fatal(err)
+				}
+				parent, ok := procid.Stat(cmd.Process.Pid)
+				if !ok {
+					t.Fatalf("missing parent %d", cmd.Process.Pid)
+				}
+				child, ok := procid.Stat(childPID)
+				if !ok {
+					t.Fatalf("missing child %d", childPID)
+				}
+				return parent, child
+			}
+			parent, child := start()
+			if child.PPID != parent.PID {
+				t.Fatalf("fixture must prove ancestry: parent=%+v child=%+v", parent, child)
+			}
+			onlyProcesses(t, parent.PID, child.PID)
+			src := NewLive(ix)
+			defer src.Close()
+			rep, err := src.External(t.Context(), nil, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := byID(rep)[id]
+			if !row.Live || row.PID != parent.PID || row.ProcessStart != parent.Start {
+				t.Fatalf("External inherited-fd row = %+v, want pid=%d start=%s", row, parent.PID, parent.Start)
+			}
+			match := func(m providers.ManualSession) bool {
+				return m.ID == id && paths.SameDir(m.Transcript, transcript)
+			}
+			owner, ms, ok := ix.BoundSession(engine, match)
+			if !ok || owner.PID != parent.PID || owner.Start != parent.Start || ms.PID != parent.PID || ms.ID != id {
+				t.Fatalf("BoundSession inherited-fd = (%+v, %+v, %v), want pid=%d start=%s", owner, ms, ok, parent.PID, parent.Start)
+			}
+
+			other, _ := start()
+			onlyProcesses(t, parent.PID, child.PID, other.PID)
+			if owner, ms, ok := ix.BoundSession(engine, match); ok {
+				t.Fatalf("BoundSession selected an ambiguous independent owner: (%+v, %+v)", owner, ms)
+			}
+		})
 	}
 }

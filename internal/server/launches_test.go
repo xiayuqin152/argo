@@ -275,7 +275,7 @@ func TestPendingLaunchActionsAfterStateChanged(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e, ws, _, wt, _ := launchEnv(t, readyInit)
+	e, ws, _, wt, gate := launchEnv(t, readyInit)
 	waitStarted(t, wt)
 	_, out := postPending(t, e, map[string]any{"ws": ws, "cwd": wt, "profile": "Fake CC"})
 	id := out["pending"].(string)
@@ -293,7 +293,11 @@ func TestPendingLaunchActionsAfterStateChanged(t *testing.T) {
 			t.Fatalf("%s while launching: %d %s", action, w.Code, w.Body)
 		}
 	}
-	if _, err := h.launch(t.Context(), rec); err != nil {
+	gate.Release()
+	if st := waitSetup(t, e, wt); st.State != worktreesetup.StateSucceeded {
+		t.Fatalf("setup: %+v", st)
+	}
+	if _, err := h.launch(t.Context(), rec, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, action := range []string{"cancel", "skip", "retry"} {

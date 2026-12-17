@@ -147,12 +147,36 @@ type searchTarget struct {
 	identitiesOnly bool
 }
 
+// rg opens paths independently of the index. A cached Vault search can
+// overlap a refresh or a home move. In that case a captured Claude row
+// must identify its session and directory, never a replacement file.
+func (s Session) checkSearchHit(line []byte, browse bool) error {
+	if s.record.stamp == (providers.TranscriptStamp{}) {
+		return nil
+	}
+	info, err := os.Stat(s.Transcript)
+	if err == nil {
+		if providers.StampTranscript(info).Identity != s.record.stamp.Identity {
+			return ErrSourceChanged
+		}
+		err = s.CheckRecord(nil, info)
+	}
+	if !browse || s.Engine != "claude" || !errors.Is(err, ErrSourceChanged) && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var row struct{ SessionID, CWD string }
+	if json.Unmarshal(line, &row) == nil && row.SessionID != "" && row.SessionID == s.ID && row.CWD != "" && row.CWD == s.CWD {
+		return nil
+	}
+	return ErrSourceChanged
+}
+
 func (t *searchTarget) replay(ctx context.Context, m providers.SearchMessage, offset, end int64) (bool, error) {
 	key := searchKey(m)
 	if key.id == "" && m.Answer.Source != "" && !t.identitiesOnly && len(t.assistant) < maxSearchMatches {
 		// rg may have skipped context records. Resolve the native ID before
 		// adding the snippet, even when the named half follows this hit.
-		f, info, err := providers.OpenChangedTranscript(t.session.Transcript, providers.TranscriptStamp{})
+		f, stamp, err := t.session.openRecord(ctx)
 		if err != nil {
 			return false, err
 		}
@@ -160,10 +184,10 @@ func (t *searchTarget) replay(ctx context.Context, m providers.SearchMessage, of
 		if t.pairs == nil {
 			t.pairs = &codexPairs{}
 		}
-		if end > info.Size() {
+		if end > stamp.Size {
 			return false, ErrSourceChanged
 		}
-		limit := min(info.Size(), end+providers.NativeTurnBytes)
+		limit := min(stamp.Size, end+providers.NativeTurnBytes)
 		err = t.pairs.scan(ctx, f, false, max(0, offset-providers.NativeTurnBytes), end, limit, maxSearchLine, func(at int64, k messageKey) {
 			if at == offset {
 				key = k
@@ -171,6 +195,9 @@ func (t *searchTarget) replay(ctx context.Context, m providers.SearchMessage, of
 		})
 		t.pairs.prev = t.pairs.prev.Compact()
 		if err != nil {
+			return false, err
+		}
+		if err := checkSnapshot(f, stamp); err != nil {
 			return false, err
 		}
 	}
@@ -331,6 +358,7 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 	var headBuf [4096]byte
 	var lineBuf []byte
 	var replayErr error
+	browse := opt.Cached && opt.Candidates == nil && !opt.IdentitiesOnly
 	handle := func(ev rgEvent) {
 		if replayErr != nil {
 			return
@@ -372,18 +400,24 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		if replayed {
 			return
 		}
+		newTerm := false
 		for i, term := range q.terms {
 			if !target.found[i] && term.MatchString(message.Text) {
 				target.found[i] = true
+				newTerm = true
 			}
 		}
-		if opt.IdentitiesOnly {
-			return
+		var snippet string
+		var ranges [][2]int
+		if !opt.IdentitiesOnly && len(target.assistant) < maxSearchMatches && (message.Role == "assistant" || len(target.user) < maxSearchMatches) {
+			snippet, ranges = searchSnippet(message.Text, q.any, q.maxLiteralRunes)
 		}
-		if len(target.assistant) >= maxSearchMatches || message.Role != "assistant" && len(target.user) >= maxSearchMatches {
-			return
+		if newTerm || len(ranges) > 0 {
+			if err := target.session.checkSearchHit(lineBuf, browse); err != nil {
+				replayErr = err
+				return
+			}
 		}
-		snippet, ranges := searchSnippet(message.Text, q.any, q.maxLiteralRunes)
 		if snippet == "" || len(ranges) == 0 {
 			return
 		}
@@ -495,7 +529,7 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 			return result, &rgError{err: waitErr, stderr: strings.TrimSpace(stderr)}
 		}
 	}
-	if replayErr != nil && ctx.Err() == nil {
+	if replayErr != nil && !errors.Is(replayErr, ctx.Err()) {
 		return result, replayErr
 	}
 	if ctx.Err() != nil {

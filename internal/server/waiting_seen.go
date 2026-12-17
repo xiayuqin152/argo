@@ -106,13 +106,12 @@ func (s *Server) manualWaitingIDs(ctx context.Context, info ptyd.Info, u *termin
 							// never show or acknowledge a guessed item.
 							id += ":unknown"
 							ask = &model.Ask{Kind: ask.Kind, Text: errScreenUnknown.Error(), At: ask.At}
+						} else if pos.Review {
+							id = itemID(id, n)
+							ask = reviewAsk(ask)
 						} else {
-							k := pos.Index
-							if pos.Review {
-								k = n - 1
-							}
-							id = itemID(id, k)
-							ask = itemAsk(ask, k)
+							id = itemID(id, pos.Index)
+							ask = itemAsk(ask, pos.Index)
 						}
 					}
 					u.waitingAsks = append(u.waitingAsks, askView{QuestionID: id, Agent: a.ID, Name: a.Name,

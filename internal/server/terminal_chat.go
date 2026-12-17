@@ -544,7 +544,7 @@ func (s *Server) previousChatSource(info ptyd.Info, expectedSession string) (ori
 	if info.Alive && ea == nil && expectedSession == "" {
 		return origin, "", chatLifecycle{Alive: true}, ""
 	}
-	if ms, ok := s.terminalObservations.lastManualSession(info.ID); ok && ms.follows(ea) {
+	if ms, ok := s.lastManualSession(info.ID); ok && ms.follows(ea) {
 		info.EndedAgent = nil // never inherit the earlier managed exit code
 		lc = s.chatLifecycleOf(info, "")
 		if info.Alive {
@@ -677,8 +677,8 @@ func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (te
 				break
 			}
 		}
-		if ms, ok := s.terminalObservations.manualSessionProbe(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool, bool) {
-			return chatBindManualSession(s, context.Background(), engine, procs, info.CwdNow)
+		if ms, ok := s.manualSessionProbe(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool, bool) {
+			return chatBindManualSession(s, context.Background(), engine, procs, info.ID)
 		}); ok {
 			path = ms.Transcript
 			if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {

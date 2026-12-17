@@ -979,3 +979,197 @@ func TestNativeTitleSyncUnmanagedFreshBindingAndNormalization(t *testing.T) {
 		t.Fatalf("whitespace-only rename did not clear native codex title: %s", string(rawIdx))
 	}
 }
+
+func TestRenameTerminalRejectsStaleLaunchAndCrossWorkspace(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: time.Nanosecond, PollEvery: 10 * time.Millisecond})
+	rootA, rootB := e.repos()
+	ws1, ws2 := e.workspace(rootA), e.workspace(rootB)
+
+	sid := "f1111111-2222-4333-8444-555555555555"
+	tr := writeClaudeSession(t, e.home, rootB, sid, "initial prompt", "自动标题")
+	beforeNative, err := os.ReadFile(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(e.home, ".claude")
+	m := model.Manifest{
+		Version: 1, ID: store.NewID(), WorkspaceID: ws2, LaunchID: "launch-current",
+		CWD: rootB, Created: time.Now(), Title: "Original",
+		RootSessionID: sid, Transcript: tr, NativeHome: home,
+		Profile: model.Profile{Name: "claude", Engine: "claude", Command: "claude"},
+	}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+
+	staleMeta, _ := json.Marshal(agentMeta{Run: m.ID, Launch: "launch-old", Profile: "claude", Engine: "claude"})
+	staleTerm, err := e.s.PTY.Create(ptyd.CreateSpec{
+		WS: ws2, CWD: rootB, Command: []string{"/bin/sh", "-c", "sleep 60"}, Agent: staleMeta, Title: "stale-term",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossWSMeta, _ := json.Marshal(agentMeta{Run: m.ID, Launch: "launch-current", Profile: "claude", Engine: "claude"})
+	crossWSTerm, err := e.s.PTY.Create(ptyd.CreateSpec{
+		WS: ws1, CWD: rootA, Command: []string{"/bin/sh", "-c", "sleep 60"}, Agent: crossWSMeta, Title: "ws1-term",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	curMeta, _ := json.Marshal(agentMeta{Run: m.ID, Launch: "launch-current", Profile: "claude", Engine: "claude"})
+	curTerm, err := e.s.PTY.Create(ptyd.CreateSpec{
+		WS: ws2, CWD: rootB, Command: []string{"/bin/sh", "-c", "sleep 60"}, Agent: curMeta, Title: "cur-term",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale launch in same workspace must be rejected with 404.
+	if resp := e.do(http.MethodPut, "/api/terminals/"+staleTerm.ID, map[string]any{"title": "hijack-launch"}, bearer); resp.Code != http.StatusNotFound {
+		t.Fatalf("stale-launch PUT /api/terminals = %d %s, want 404", resp.Code, resp.Body.String())
+	}
+	// Terminal in ws1 pointing at a run whose manifest is now in ws2 must be rejected with 404,
+	// both over HTTP and from a ws1-scoped argo-cli caller.
+	if resp := e.do(http.MethodPut, "/api/terminals/"+crossWSTerm.ID, map[string]any{"title": "hijack-ws"}, bearer); resp.Code != http.StatusNotFound {
+		t.Fatalf("cross-workspace PUT /api/terminals = %d %s, want 404", resp.Code, resp.Body.String())
+	}
+	cliResp := agentCLI(t, e, cliCaller{Terminal: crossWSTerm.ID, Workspace: ws1, Agent: true}, http.MethodPut, "/api/terminals/"+crossWSTerm.ID, map[string]any{"title": "cli-hijack"})
+	if cliResp.Status != http.StatusNotFound {
+		t.Fatalf("ws1-scoped CLI PUT /api/terminals = %d %s, want 404", cliResp.Status, cliResp.Body)
+	}
+
+	gotM, err := store.Manifest(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotM.Title != "Original" {
+		t.Fatalf("manifest title mutated by rejected rename: got %q, want Original", gotM.Title)
+	}
+	afterNative, err := os.ReadFile(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterNative) != string(beforeNative) {
+		t.Fatalf("native transcript mutated by rejected rename")
+	}
+	if info, err := e.s.PTY.Get(staleTerm.ID); err != nil || info.Title != "stale-term" {
+		t.Fatalf("stale terminal title mutated: %+v, err=%v", info, err)
+	}
+	if info, err := e.s.PTY.Get(crossWSTerm.ID); err != nil || info.Title != "ws1-term" {
+		t.Fatalf("cross-ws terminal title mutated: %+v, err=%v", info, err)
+	}
+
+	// Current launch in current workspace succeeds and syncs native title.
+	var renamed terminalView
+	e.api(http.MethodPut, "/api/terminals/"+curTerm.ID, map[string]any{"title": "Valid Rename"}, &renamed)
+	if renamed.Title != "Valid Rename" || !renamed.Pinned {
+		t.Fatalf("valid rename view = %+v", renamed)
+	}
+	gotM, err = store.Manifest(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotM.Title != "Valid Rename" {
+		t.Fatalf("valid rename manifest title = %q, want Valid Rename", gotM.Title)
+	}
+	rec := lastJSONLine(t, tr)
+	if rec["type"] != "custom-title" || rec["customTitle"] != "Valid Rename" {
+		t.Fatalf("valid rename native record = %+v", rec)
+	}
+}
+
+func TestHerdrAppPlainShellTitleRacesAttachAgent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: time.Nanosecond, PollEvery: 10 * time.Millisecond})
+	e.s.nativeTitles.pollEvery = 20 * time.Millisecond
+	e.s.nativeTitles.maxWait = 5 * time.Second
+	root := sessionRoot(t, e, "shell-attach-race")
+	ws := e.workspace(root)
+	home := filepath.Join(e.home, ".claude")
+	sid := "f2222222-2222-4333-8444-555555555555"
+	tr := filepath.Join(home, "projects", providers.ClaudeProjectPath(root), sid+".jsonl")
+
+	m := model.Manifest{
+		Version: 1, ID: store.NewID(), WorkspaceID: ws, LaunchID: "launch-attached",
+		CWD: root, Created: time.Now(), RootSessionID: sid, Transcript: tr, NativeHome: home,
+		Profile: model.Profile{Name: "claude", Engine: "claude", Command: "claude"},
+	}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := json.Marshal(agentMeta{Run: m.ID, Launch: m.LaunchID, Profile: "claude", Engine: "claude"})
+	attachedTerm, err := e.s.PTY.Create(ptyd.CreateSpec{
+		WS: ws, CWD: root, Command: []string{"/bin/sh", "-c", "sleep 60"}, Agent: meta,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Arm a pending watchRun native title sync before the transcript exists.
+	e.api(http.MethodPut, "/api/agents/"+m.ID, map[string]any{"title": "ArgoDraft"}, nil)
+
+	// A doc title published when the terminal was still a plain shell carries
+	// the explicit non-agent sentinel "{}". When applied after an in-place
+	// AttachAgent, it must NOT rename the Agent or cancel its native sync.
+	e.s.applyHerdrAppTitleEvent(ptyd.Event{
+		Type:   "title",
+		ID:     attachedTerm.ID,
+		Title:  "Stale Shell Title",
+		Source: "herdr-app",
+		Agent:  json.RawMessage("{}"),
+	})
+
+	gotM, err := store.Manifest(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotM.Title != "ArgoDraft" {
+		t.Fatalf("plain-shell doc title overwrote newly attached agent manifest: got %q, want ArgoDraft", gotM.Title)
+	}
+
+	// Writing the transcript now must still receive the uncancelled ArgoDraft native title.
+	initial := `{"type":"user","sessionId":"` + sid + `","cwd":"` + root + `","message":{"role":"user","content":"first"}}` + "\n"
+	write(t, tr, initial)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if b, err := os.ReadFile(tr); err == nil && strings.Contains(string(b), "ArgoDraft") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("plain-shell doc title cancelled pending watchRun native title sync")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	assertNativeTitleSyncerClean(t, e.s.nativeTitles, m.ID)
+
+	// When the terminal is still a plain shell, the non-agent sentinel "{}"
+	// must allow publishing the plain-shell title event.
+	shellTerm, err := e.s.PTY.Create(ptyd.CreateSpec{
+		WS: ws, CWD: root, Command: []string{"/bin/sh", "-c", "sleep 60"}, Title: "Shell Tab",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, stop := e.s.agents.subscribeFor(ws, agentFeedEvents)
+	defer stop()
+	e.s.applyHerdrAppTitleEvent(ptyd.Event{
+		Type:   "title",
+		ID:     shellTerm.ID,
+		Title:  "Shell Tab",
+		Source: "herdr-app",
+		Agent:  json.RawMessage("{}"),
+	})
+	select {
+	case ev := <-sub.C:
+		if ev.Terminal != shellTerm.ID || ev.Title != "Shell Tab" {
+			t.Fatalf("plain-shell title event = %+v, want terminal=%s title=Shell Tab", ev, shellTerm.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("plain-shell doc title with non-agent sentinel did not publish agentEvent")
+	}
+}

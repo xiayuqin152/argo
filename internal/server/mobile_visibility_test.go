@@ -476,13 +476,24 @@ func TestMobileClaudeReplyVisibleAndNeverRepeated(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	for _, lost := range []bool{false, true} {
-		t.Run(map[bool]string{false: "acknowledged", true: "unknown"}[lost], func(t *testing.T) {
+	// Claude custom "Type something" replies are sent as 3 discrete PTY writes:
+	// option digit '3', bracketed paste, and Enter.
+	for _, tc := range []struct {
+		name       string
+		lostStage  string
+		wantInputs int32
+		wantFull   bool
+	}{
+		{name: "acknowledged", wantFull: true},
+		{name: "unknown", lostStage: "enter", wantInputs: 3, wantFull: true},
+		{name: "unknown-first-step", lostStage: "paste", wantInputs: 1, wantFull: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var inputs atomic.Int32
 			timing := Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond}
 			e := newEnvUsing(t, func(token string, ws *workspace.Store, client *ptyd.Client, web fs.FS, exe string, extras ...Registrar) (*Server, error) {
-				if lost {
-					client = &ptyd.Client{Socket: mobileLostPTYAck(t, client.Socket, "paste", &inputs)}
+				if tc.lostStage != "" {
+					client = &ptyd.Client{Socket: mobileLostPTYAck(t, client.Socket, tc.lostStage, &inputs)}
 				}
 				return newServer(timing, token, ws, client, web, exe, extras...)
 			})
@@ -506,9 +517,9 @@ func TestMobileClaudeReplyVisibleAndNeverRepeated(t *testing.T) {
 			const text = "synthetic phone custom reply"
 			path := "/api/agents/" + manifest.ID + "/reply"
 			w := e.do(http.MethodPost, path, replyBody(question, text), bearer)
-			if lost {
-				if w.Code == http.StatusOK || inputs.Load() != 1 || !strings.Contains(w.Body.String(), "终端服务没响应") {
-					t.Fatalf("reply with lost receipt reported success: %d %s", w.Code, w.Body)
+			if tc.lostStage != "" {
+				if w.Code == http.StatusOK || inputs.Load() != tc.wantInputs || !strings.Contains(w.Body.String(), "终端服务没响应") {
+					t.Fatalf("reply with lost receipt reported success: %d %s (inputs=%d want=%d)", w.Code, w.Body, inputs.Load(), tc.wantInputs)
 				}
 			} else {
 				var receipt map[string]string
@@ -516,18 +527,23 @@ func TestMobileClaudeReplyVisibleAndNeverRepeated(t *testing.T) {
 					t.Fatalf("reply receipt: %d %s", w.Code, w.Body)
 				}
 			}
-			want := "3" + ps + text + pe + "\r"
+			want := "3"
+			if tc.wantFull {
+				want = "3" + ps + text + pe + "\r"
+			}
 			waitNotificationInput(t, e, manifest.ID, want)
-			output, _ := readScreen(t, conn, text)
-			if strings.Count(output, text) != 1 {
-				t.Fatalf("desktop reply text: %q", output)
+			if tc.wantFull {
+				output, _ := readScreen(t, conn, text)
+				if strings.Count(output, text) != 1 {
+					t.Fatalf("desktop reply text: %q", output)
+				}
 			}
 			if w := e.do(http.MethodPost, path, replyBody(question, text), bearer); w.Code != http.StatusConflict {
 				t.Fatalf("repeated question reply accepted: %d %s", w.Code, w.Body)
 			}
 			e.s.queue.deliverAll()
 			waitNotificationInput(t, e, manifest.ID, want)
-			if !identity.Matches(managedOrigin(manifest)) || len(getQueue(t, e, manifest.ID).Items) != 0 || lost && inputs.Load() != 1 {
+			if !identity.Matches(managedOrigin(manifest)) || len(getQueue(t, e, manifest.ID).Items) != 0 || tc.lostStage != "" && inputs.Load() != tc.wantInputs {
 				t.Fatal("reply changed conversation, was queued, or entered Agent input twice")
 			}
 		})
