@@ -5,7 +5,7 @@
 // nothing stays on screen. The copy is the native Markdown, not the TUI's
 // hard-wrapped rendering.
 import { h, icon, bus, isMac } from './util.js';
-import { api } from './api.js';
+import { api, apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app } from './state.js';
 import { displayName } from './agent-name.js';
@@ -25,17 +25,21 @@ import { chooseQuoteTarget } from './quote-to.js';
 
 export { answerable };
 
+const answerApi = (src) => (src?.hostID && typeof apiFor === 'function' ? apiFor(src.hostID) : api);
+
 // External sources are tied to the host/workspace where they were opened.
 // A delayed read must never place one host's answer into another host's draft.
-export function checkAnswerSource(src) {
+export function checkAnswerSource(src, { allowFloating = false } = {}) {
+  if (allowFloating && src?.floating) return;
   if (src.hostID && (src.hostID !== activeHostID() || src.ws !== app.wsId)) throw new Error('主机或工作区已切换，请重新打开回答');
 }
 export async function readAnswer(src, pick = {}) {
-  checkAnswerSource(src);
+  checkAnswerSource(src, { allowFloating: true });
+  const client = answerApi(src);
   const v = src.session && !src.run?.startsWith('unmanaged:')
-   ? await api.sessionAnswer(src.session.id, { ws: src.ws, engine: src.session.engine, external: src.external ? '1' : undefined })
-   : await api.agentAnswer(src.run, { ...pick, session: src.session?.id });
-  checkAnswerSource(src);
+    ? await client.sessionAnswer(src.session.id, { ws: src.ws, engine: src.session.engine, external: src.external ? '1' : undefined })
+    : await client.agentAnswer(src.run, { ...pick, session: src.session?.id });
+  checkAnswerSource(src, { allowFloating: true });
   return v;
 }
 
@@ -79,7 +83,7 @@ export async function openAnswer(src, { tables = false, turn, prompt, hit = null
   // Each turn is shown with its links probed, so nothing underlines late.
   const prepare = async (view) => ({ view, link: await linkContext(src, [view.text, ...view.process.map((it) => it.text || '')], () => ctl?.close(null)) });
   let cur = await prepare(v);
-  try { checkAnswerSource(src); } catch (e) { toastError('读取回答失败：', e); return; }
+  try { checkAnswerSource(src, { allowFloating: true }); } catch (e) { toastError('读取回答失败：', e); return; }
   const link = cur.link;
   const title = src.title || (app.agents.get(src.run) ? displayName(src.run) : '');
   if (found) {
@@ -112,9 +116,9 @@ export async function openAnswer(src, { tables = false, turn, prompt, hit = null
   const keep = async (button) => {
     const view = cur.view, part = selectedPart(body);
     try {
-      const l = await api.addConclusion(src.run, { turn: view.turn, prompt: view.prompt.nativeId, at: view.at || undefined, question: view.prompt.by === 'argo' ? autoLabel(view.prompt) : view.prompt.text || '', text: part || view.text, part: !!part });
+      const l = await answerApi(src).addConclusion(src.run, { turn: view.turn, prompt: view.prompt.nativeId, at: view.at || undefined, question: view.prompt.by === 'argo' ? autoLabel(view.prompt) : view.prompt.text || '', text: part || view.text, part: !!part });
       toast(`${part ? '已把选中部分记为结论' : '已记为结论'}（共 ${l.items.length} 条）`);
-      bus.emit('agent-conclusions', { run: src.run, items: l.items });
+      if (!src.hostID || src.hostID === activeHostID()) bus.emit('agent-conclusions', { run: src.run, items: l.items });
       if (button.isConnected) button.replaceChildren(icon('check'), '已记为结论');
     } catch (e) { toastError('记为结论失败：', e); }
   };
@@ -248,16 +252,16 @@ export async function openPlan(src) {
 // Links in a layer's Markdown: local paths that exist and commit ids loomd
 // confirms (FT80-01), probed before the layer opens so nothing underlines late.
 async function linkContext(src, texts, close) {
-  const info = app.terms.get(src.terminal);
+  const hostID = src.hostID || activeHostID();
+  const sameWs = hostID === activeHostID() && src.ws === app.wsId;
+  const info = sameWs ? app.terms.get(src.terminal) : null;
   const cwd = info?.cwdNow || info?.cwd || '';
   const run = info?.agent?.run;
   const commitSrc = { ws: src.ws, dir: cwd, ctx: src.ctx, leave: close, ...(run ? { run } : {}) };
-  const [routes, commits] = src.ws === app.wsId
+  const [routes, commits] = sameWs
     ? await Promise.all([probePaths(texts, cwd, src), probeCommits(commitSrc, texts.flatMap((t) => findCommitTokens(t).map((c) => c.text)))])
     : [new Map(), new Map()];
-  const hostID = src.hostID || activeHostID();
   const remoteHost = info?.remote?.host || '';
-  const sameWs = src.ws === app.wsId;
   return {
     cwd,
     ctx: sameWs ? (src.ctx || undefined) : undefined,

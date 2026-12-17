@@ -323,6 +323,159 @@ final class AppUpdateGitHubTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
     }
 
+    func testDownload404And410WithOversizedBodyMapToStalePackageAndEmitNoProgress() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-gh-stale-big-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let largeErrorBody = Data(repeating: UInt8(ascii: "x"), count: 4096)
+        let manifest = AppUpdateManifest(arch: "arm64", build: "5201", version: "1.0.44",
+                                         size: 16, sha256: validSHA,
+                                         publishedAt: "2026-11-30T12:00:00Z", file: "Argo-macos-arm64.zip")
+
+        for status in [404, 410] {
+            let server = try GitHubLoopbackServer { _, _ in
+                .reply(status, headers: ["Content-Type": "text/plain"], body: largeErrorBody)
+            }
+            defer { server.stop() }
+            let url = URL(string: "http://127.0.0.1:\(server.port)/releases/download/v1.0.44/Argo-macos-arm64.zip")!
+            let dest = tempDir.appendingPathComponent("stale-\(status).zip")
+            let counter = AtomicCounter()
+            do {
+                try await AppUpdateGitHub.download(from: url, manifest: manifest, to: dest) { _, _ in
+                    counter.increment()
+                }
+                XCTFail("expected AppUpdateStalePackage for HTTP \(status)")
+            } catch is AppUpdateStalePackage {
+                // expected
+            } catch {
+                XCTFail("expected AppUpdateStalePackage for HTTP \(status) with oversized body, got \(error)")
+            }
+            XCTAssertEqual(counter.value, 0, "HTTP \(status) must emit no progress callbacks")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+        }
+    }
+
+    func testDownload500WithSmallBodyFailsWithHTTP500AndEmitsNoProgress() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-gh-500-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let server = try GitHubLoopbackServer { _, _ in
+            .reply(500, headers: ["Content-Type": "text/plain"], body: Data("boom".utf8))
+        }
+        defer { server.stop() }
+
+        let manifest = AppUpdateManifest(arch: "arm64", build: "5201", version: "1.0.44",
+                                         size: 500, sha256: validSHA,
+                                         publishedAt: "2026-11-30T12:00:00Z", file: "Argo-macos-arm64.zip")
+        let url = URL(string: "http://127.0.0.1:\(server.port)/releases/download/v1.0.44/Argo-macos-arm64.zip")!
+        let dest = tempDir.appendingPathComponent("err500.zip")
+        let counter = AtomicCounter()
+        do {
+            try await AppUpdateGitHub.download(from: url, manifest: manifest, to: dest) { _, _ in
+                counter.increment()
+            }
+            XCTFail("expected HTTP 500 error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("HTTP 500"), error.localizedDescription)
+        }
+        XCTAssertEqual(counter.value, 0, "HTTP 500 must emit no progress callbacks")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+    }
+
+    func testDownload200WithOversizedContentLengthAbortsImmediatelyAndLeavesNoDestination() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-gh-overcl-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let server = try GitHubLoopbackServer { _, _ in
+            .slowStream(declaredLength: 1024 * 1024, chunk: Data(repeating: 0x41, count: 1024), delaySeconds: 10)
+        }
+        defer { server.stop() }
+
+        let manifest = AppUpdateManifest(arch: "arm64", build: "5201", version: "1.0.44",
+                                         size: 2048, sha256: validSHA,
+                                         publishedAt: "2026-11-30T12:00:00Z", file: "Argo-macos-arm64.zip")
+        let url = URL(string: "http://127.0.0.1:\(server.port)/releases/download/v1.0.44/Argo-macos-arm64.zip")!
+        let dest = tempDir.appendingPathComponent("overcl.zip")
+        let counter = AtomicCounter()
+        let started = Date()
+        do {
+            try await AppUpdateGitHub.download(from: url, manifest: manifest, to: dest) { _, _ in
+                counter.increment()
+            }
+            XCTFail("expected oversized Content-Length error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("超过清单声明"), error.localizedDescription)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5, "must abort immediately when Content-Length exceeds manifest.size")
+        XCTAssertEqual(counter.value, 0, "oversized Content-Length must abort before emitting progress")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tempDir.path), [])
+    }
+
+    func testDownload200StreamingOversizeWithoutContentLengthAbortsAndLeavesNoFiles() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-gh-stream-over-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let oversized = Data(repeating: 0x42, count: 64 * 1024)
+        let server = try GitHubLoopbackServer { _, _ in
+            .replyWithoutContentLength(200, body: oversized)
+        }
+        defer { server.stop() }
+
+        let manifest = AppUpdateManifest(arch: "arm64", build: "5201", version: "1.0.44",
+                                         size: 1024, sha256: validSHA,
+                                         publishedAt: "2026-11-30T12:00:00Z", file: "Argo-macos-arm64.zip")
+        let url = URL(string: "http://127.0.0.1:\(server.port)/releases/download/v1.0.44/Argo-macos-arm64.zip")!
+        let dest = tempDir.appendingPathComponent("stream-over.zip")
+        do {
+            try await AppUpdateGitHub.download(from: url, manifest: manifest, to: dest)
+            XCTFail("expected streaming oversize error")
+        } catch {
+            XCTAssertFalse(error is CancellationError)
+            XCTAssertTrue(error.localizedDescription.contains("超过清单声明"), error.localizedDescription)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tempDir.path), [])
+    }
+
+    func testDownloadRejectsInvalidManifestSizeBeforeIssuingRequest() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-gh-badsize-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let requests = AtomicCounter()
+        let server = try GitHubLoopbackServer { _, _ in
+            requests.increment()
+            return .reply(200, body: Data("ok".utf8))
+        }
+        defer { server.stop() }
+
+        let url = URL(string: "http://127.0.0.1:\(server.port)/releases/download/v1.0.44/Argo-macos-arm64.zip")!
+        for badSize: Int64 in [0, -1, AppUpdateManifest.maxBytes + 1] {
+            let manifest = AppUpdateManifest(arch: "arm64", build: "5201", version: "1.0.44",
+                                             size: badSize, sha256: validSHA,
+                                             publishedAt: "2026-11-30T12:00:00Z", file: "Argo-macos-arm64.zip")
+            let dest = tempDir.appendingPathComponent("bad-\(badSize).zip")
+            do {
+                try await AppUpdateGitHub.download(from: url, manifest: manifest, to: dest)
+                XCTFail("expected invalid size error for manifest.size=\(badSize)")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("更新包大小无效"), error.localizedDescription)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+        }
+        XCTAssertEqual(requests.value, 0, "invalid manifest.size must fail before issuing any HTTP request")
+    }
+
     // MARK: Multi-source decide composition
 
     func testMultiSourceDecidePicksHighestBuildBetweenGitHubAndRemoteHost() {
@@ -375,9 +528,19 @@ final class AppUpdateGitHubTests: XCTestCase {
         let tick = try LoomSource.slice(source, from: "private func tick()", to: "private func onlineSessions")
         XCTAssertFalse(tick.contains("guard !online.isEmpty else { return }"),
                        "background tick must run even with 0 connected remote hosts")
+        XCTAssertTrue(tick.contains("onlineSessions().contains"),
+                      "background tick must reuse onlineSessions() for unseen-host detection")
+        XCTAssertFalse(tick.contains("remoteSessions.contains"),
+                       "background tick must not duplicate remoteSessions filtering without appUpdate capability")
+        let onlineSessions = try LoomSource.slice(source, from: "private func onlineSessions", to: "// MARK: Check")
+        XCTAssertTrue(onlineSessions.contains("session.capabilities.contains(ShellCapability.appUpdate)"),
+                      "onlineSessions must exclude hosts lacking app.update capability to prevent 30 s poll storms")
         let check = try LoomSource.slice(source, from: "func check(manual:", to: "private func runCheck(")
         XCTAssertFalse(check.contains("guard !sessions.isEmpty else"),
                        "manual check must run even with 0 connected remote hosts")
+        XCTAssertTrue(check.contains("let capable = onlineSessions(requestedHost: requestedHost)"))
+        XCTAssertFalse(check.contains(".filter { $0.host.capabilities.contains(ShellCapability.appUpdate) }"),
+                       "capability filtering lives solely in onlineSessions")
         let runCheck = try LoomSource.slice(source, from: "private func runCheck(", to: "// MARK: Install")
         XCTAssertTrue(runCheck.contains("withTaskGroup"), "GitHub and remote hosts must be probed concurrently")
         XCTAssertTrue(runCheck.contains("AppUpdateGitHub.latestOffer(arch: arch)"))
@@ -392,8 +555,16 @@ final class AppUpdateGitHubTests: XCTestCase {
 
 // MARK: - Pure-Swift loopback HTTP server for deterministic tests (0 child processes)
 
+private final class AtomicCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.lock(); count += 1; lock.unlock() }
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+}
+
 private enum GitHubTestReply: Sendable {
     case reply(Int, headers: [String: String] = [:], body: Data = Data())
+    case replyWithoutContentLength(Int, headers: [String: String] = [:], body: Data = Data())
     case slowStream(declaredLength: Int, chunk: Data, delaySeconds: TimeInterval)
 }
 
@@ -550,8 +721,19 @@ private final class GitHubLoopbackServer: @unchecked Sendable {
             if !body.isEmpty {
                 sendAll(client, body)
             }
+        case .replyWithoutContentLength(let status, let extraHeaders, let body):
+            var response = "HTTP/1.1 \(status) \(reasonPhrase(status))\r\n"
+            response += "Connection: close\r\n"
+            for (k, v) in extraHeaders {
+                response += "\(k): \(v)\r\n"
+            }
+            response += "\r\n"
+            sendAll(client, Data(response.utf8))
+            if !body.isEmpty {
+                sendAll(client, body)
+            }
         case .slowStream(let declaredLength, let chunk, let delaySeconds):
-            let response = "HTTP/1.1 200 OK\r\nContent-Length: \(declaredLength)\r\nConnection: close\r\n\r\n"
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: \(declaredLength)\r\nConnection: close\r\n\r\n"
             guard sendAll(client, Data(response.utf8)) else { return }
             _ = sendAll(client, chunk)
             let deadline = Date().addingTimeInterval(delaySeconds)
@@ -589,6 +771,7 @@ private final class GitHubLoopbackServer: @unchecked Sendable {
         case 302: return "Found"
         case 404: return "Not Found"
         case 410: return "Gone"
+        case 500: return "Internal Server Error"
         default: return "Status"
         }
     }

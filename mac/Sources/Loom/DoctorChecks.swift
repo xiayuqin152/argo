@@ -44,7 +44,18 @@ final class DoctorModel: ObservableObject {
                 guard let token = try tokenResult.get() else {
                     throw LoomError.message("本地凭据存储里没有这台远程的设备凭据，请重新配对")
                 }
-                var result = await DoctorGateway.inspect(host: host, token: token)
+                let tailcatAddress: String?
+                if host.transport == .tailcat {
+                    let tailcatResult = await Task.detached(priority: .userInitiated) { Result { try TailcatCredentialStore.read(hostID) } }.value
+                    guard !Task.isCancelled else { return }
+                    guard let address = try tailcatResult.get() else {
+                        throw LoomError.message("本地凭据存储里没有 Tailcat 凭据，请编辑远程并粘贴 argo tailcat code 的连接码")
+                    }
+                    tailcatAddress = address
+                } else {
+                    tailcatAddress = nil
+                }
+                var result = await DoctorGateway.inspect(host: host, token: token, tailcatAddress: tailcatAddress)
                 guard !Task.isCancelled else { return }
                 // What the running tunnel did with its own streams lately: the
                 // checks above open their own, so they cannot show this.

@@ -228,4 +228,202 @@ final class TailcatTests: XCTestCase {
         XCTAssertTrue(src.contains("try? outHandle.close()"))
     }
 
+    private func waitForFile(_ url: URL, timeout: TimeInterval = 3) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: url.path) { return true }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func testWithEndpointDirectUsesHostAddressWithoutSpawningHelper() async throws {
+        let h = host()
+        let q = DispatchQueue(label: "test.tailcat.withEndpoint.direct")
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("missing-helper-\(UUID().uuidString)")
+        var dialed: (String, Int)?
+        let value = try await TailcatForward.withEndpoint(host: h, tailcatAddress: nil, queue: q, executable: missing) { dialHost, dialPort in
+            dialed = (dialHost, dialPort)
+            return "direct-ok"
+        }
+        XCTAssertEqual(value, "direct-ok")
+        XCTAssertEqual(dialed?.0, h.address)
+        XCTAssertEqual(dialed?.1, h.gatewayPort)
+    }
+
+    func testWithEndpointTailcatMissingCredentialThrowsWithoutDialing() async throws {
+        var h = host()
+        h.transport = .tailcat
+        let q = DispatchQueue(label: "test.tailcat.withEndpoint.missingCred")
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("missing-helper-\(UUID().uuidString)")
+        var invoked = false
+        do {
+            _ = try await TailcatForward.withEndpoint(host: h, tailcatAddress: nil, queue: q, executable: missing) { _, _ in
+                invoked = true
+                return "unexpected"
+            }
+            XCTFail("expected missing Tailcat credential error")
+        } catch {
+            XCTAssertFalse(invoked, "operation must not run when Tailcat credential is absent")
+            XCTAssertTrue(error.localizedDescription.contains("Tailcat 凭据"), error.localizedDescription)
+        }
+    }
+
+    func testWithEndpointTailcatForwardsLoopbackAndStopsHelperOnReturnErrorAndCancel() async throws {
+        var h = host()
+        h.transport = .tailcat
+        let q = DispatchQueue(label: "test.tailcat.withEndpoint.tailcat")
+
+        // 1) Normal return: yields 127.0.0.1:<readyPort> and stops helper on return.
+        do {
+            let markerDir = FileManager.default.temporaryDirectory.appendingPathComponent("argo-tailcat-stop-ret-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: markerDir, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: markerDir) }
+            let stopped = markerDir.appendingPathComponent("stopped")
+            let (dir, executable) = try script("""
+            DONE='\(stopped.path)'
+            trap 'printf stopped > "$DONE"; exit 0' TERM INT
+            trap 'printf stopped > "$DONE"' EXIT
+            read config
+            printf '%s\\n' '{"port":41234,"path":"relay"}'
+            while read line; do :; done
+            """)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            var dialed: (String, Int)?
+            let out = try await TailcatForward.withEndpoint(host: h, tailcatAddress: address, queue: q, executable: executable) { dialHost, dialPort in
+                dialed = (dialHost, dialPort)
+                return 42
+            }
+            XCTAssertEqual(out, 42)
+            XCTAssertEqual(dialed?.0, "127.0.0.1")
+            XCTAssertEqual(dialed?.1, 41234)
+            XCTAssertTrue(waitForFile(stopped), "helper must be stopped after normal return")
+        }
+
+        // 2) Operation throws: propagates error and stops helper.
+        do {
+            let markerDir = FileManager.default.temporaryDirectory.appendingPathComponent("argo-tailcat-stop-err-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: markerDir, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: markerDir) }
+            let stopped = markerDir.appendingPathComponent("stopped")
+            let (dir, executable) = try script("""
+            DONE='\(stopped.path)'
+            trap 'printf stopped > "$DONE"; exit 0' TERM INT
+            trap 'printf stopped > "$DONE"' EXIT
+            read config
+            printf '%s\\n' '{"port":41235,"path":"direct"}'
+            while read line; do :; done
+            """)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            do {
+                _ = try await TailcatForward.withEndpoint(host: h, tailcatAddress: address, queue: q, executable: executable) { dialHost, dialPort -> Int in
+                    XCTAssertEqual(dialHost, "127.0.0.1")
+                    XCTAssertEqual(dialPort, 41235)
+                    throw LoomError.message("probe-failed")
+                }
+                XCTFail("expected operation error")
+            } catch let error as LoomError {
+                XCTAssertEqual(error, .message("probe-failed"))
+            }
+            XCTAssertTrue(waitForFile(stopped), "helper must be stopped after operation error")
+        }
+
+        // 3) Task cancelled while operation is running: stops helper and throws CancellationError.
+        do {
+            let markerDir = FileManager.default.temporaryDirectory.appendingPathComponent("argo-tailcat-stop-opcancel-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: markerDir, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: markerDir) }
+            let stopped = markerDir.appendingPathComponent("stopped")
+            let (dir, executable) = try script("""
+            DONE='\(stopped.path)'
+            trap 'printf stopped > "$DONE"; exit 0' TERM INT
+            trap 'printf stopped > "$DONE"' EXIT
+            read config
+            printf '%s\\n' '{"port":41236,"path":"relay"}'
+            while read line; do :; done
+            """)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let entered = DispatchSemaphore(value: 0)
+            let task = Task {
+                try await TailcatForward.withEndpoint(host: h, tailcatAddress: self.address, queue: q, executable: executable) { dialHost, dialPort in
+                    XCTAssertEqual(dialHost, "127.0.0.1")
+                    XCTAssertEqual(dialPort, 41236)
+                    entered.signal()
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                }
+            }
+            XCTAssertEqual(entered.wait(timeout: .now() + 3), .success)
+            task.cancel()
+            do {
+                try await task.value
+                XCTFail("expected cancellation")
+            } catch is CancellationError {
+                // expected
+            }
+            XCTAssertTrue(waitForFile(stopped), "helper must be stopped on task cancellation during operation")
+        }
+
+        // 4) Task cancelled while helper is still starting: stops helper and throws CancellationError.
+        do {
+            let markerDir = FileManager.default.temporaryDirectory.appendingPathComponent("argo-tailcat-stop-startcancel-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: markerDir, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: markerDir) }
+            let started = markerDir.appendingPathComponent("started")
+            let stopped = markerDir.appendingPathComponent("stopped")
+            let (dir, executable) = try script("""
+            STARTED='\(started.path)'
+            DONE='\(stopped.path)'
+            trap 'printf stopped > "$DONE"; exit 0' TERM INT
+            trap 'printf stopped > "$DONE"' EXIT
+            read config
+            printf started > "$STARTED"
+            while read line; do :; done
+            """)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let task = Task {
+                try await TailcatForward.withEndpoint(host: h, tailcatAddress: self.address, queue: q, executable: executable) { _, _ in
+                    XCTFail("operation must not run after startup cancellation")
+                }
+            }
+            XCTAssertTrue(waitForFile(started), "helper should start before cancellation")
+            task.cancel()
+            do {
+                try await task.value
+                XCTFail("expected cancellation")
+            } catch is CancellationError {
+                // expected
+            }
+            XCTAssertTrue(waitForFile(stopped), "helper must be stopped on task cancellation during startup")
+        }
+    }
+
+    func testDoctorAndDiagExportRouteTailcatHostsThroughWithEndpoint() throws {
+        let gateway = try LoomSource.read("DoctorGateway.swift", target: "LoomKit")
+        let inspect = try LoomSource.slice(gateway, from: "public static func inspect(", to: "public static func fetch(")
+        XCTAssertTrue(inspect.contains("tailcatAddress: String? = nil"), inspect)
+        XCTAssertTrue(inspect.contains("TailcatForward.withEndpoint(host: host, tailcatAddress: tailcatAddress, queue: queue)"), inspect)
+        XCTAssertTrue(inspect.contains("GatewayEndpoint(host: dialHost, port: dialPort, fingerprint: base.fingerprint)"), inspect)
+
+        let fetch = try LoomSource.slice(gateway, from: "public static func fetch(", to: "private static func get(")
+        XCTAssertTrue(fetch.contains("what: String, tailcatAddress: String? = nil"), fetch)
+        XCTAssertTrue(fetch.contains("TailcatForward.withEndpoint(host: host, tailcatAddress: tailcatAddress, queue: queue)"), fetch)
+        XCTAssertTrue(fetch.contains("GatewayEndpoint(host: dialHost, port: dialPort, fingerprint: base.fingerprint)"), fetch)
+
+        let checks = try LoomSource.read("DoctorChecks.swift")
+        let run = try LoomSource.slice(checks, from: "func run(host: LoomHost?) async {", to: "var text: String {")
+        XCTAssertTrue(run.contains("host.transport == .tailcat"), run)
+        XCTAssertTrue(run.contains("TailcatCredentialStore.read(hostID)"), run)
+        XCTAssertTrue(run.contains("DoctorGateway.inspect(host: host, token: token, tailcatAddress: tailcatAddress)"), run)
+
+        let diag = try LoomSource.read("DiagExport.swift")
+        let part = try LoomSource.slice(diag, from: "private static func part(", to: "private static func shellLog(")
+        XCTAssertTrue(part.contains("host.transport == .tailcat"), part)
+        XCTAssertTrue(part.contains("TailcatCredentialStore.read(host.id)"), part)
+        XCTAssertTrue(part.contains("tailcatAddress: tailcatAddress)"), part)
+    }
+
 }

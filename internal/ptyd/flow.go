@@ -195,6 +195,37 @@ func (c *client) queueLocked(off int64, ev Event) {
 	c.events = append(c.events, queuedEvent{off, ev})
 }
 
+// pruneEventsLocked drops queued events superseded by a snapshot covering
+// through snapEnd, collapsing titles up to snapEnd to at most the single
+// latest while preserving lifecycle/control events and entries after snapEnd.
+func (c *client) pruneEventsLocked(snapEnd int64) {
+	if len(c.events) == 0 {
+		return
+	}
+	lastTitle := -1
+	for i, q := range c.events {
+		if q.off <= snapEnd && q.ev.Type == "title" {
+			lastTitle = i
+		}
+	}
+	kept := c.events[:0]
+	for i, q := range c.events {
+		if q.off <= snapEnd {
+			switch q.ev.Type {
+			case "resize", "block", "viewer-request":
+				continue
+			case "title":
+				if i != lastTitle {
+					continue
+				}
+			}
+		}
+		kept = append(kept, q)
+	}
+	clear(c.events[len(kept):])
+	c.events = kept
+}
+
 // snapshotLocked positions c at the oldest safe boundary still buffered and
 // returns the snapshot event and the mode prefix to send before the replay.
 func (t *terminal) snapshotLocked(c *client) (Event, []byte) {
@@ -493,6 +524,7 @@ func (t *terminal) writeClient(c *client) {
 					continue
 				}
 				c.resync = false
+				c.pruneEventsLocked(*snap.End)
 				// The snapshot restarts at the oldest safe replay boundary.
 				// Bytes the client already had are replayed, not dropped;
 				// everything between its cursor and that boundary is skipped.

@@ -188,13 +188,24 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 	})
 	if ctx.Err() != nil {
 		if deliverRes.Pasted {
+			keepAttempt(w)
 			writeError(w, http.StatusConflict, errors.New("请求已取消，/model 已粘贴，没有按回车。请在终端核对后手动发送，或清空输入框后撤回排队记录"))
 		} else if deliverRes.Item != nil && deliverRes.Item.DeliveryUnknown != "" {
+			keepAttempt(w)
 			writeError(w, http.StatusConflict, errors.New(deliverRes.Note))
+		} else if deliverRes.Delivered {
+			keepAttempt(w)
+			writeError(w, http.StatusConflict, errors.New("/model 已提交，切换结果尚未确认，请在终端核对"))
+		} else if err != nil && uncertainInput(err) {
+			keepAttempt(w)
+			queueFail(w, err)
 		}
 		return
 	}
 	if err != nil {
+		if uncertainInput(err) {
+			keepAttempt(w)
+		}
 		queueFail(w, err)
 		return
 	}
@@ -209,6 +220,8 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 	command.submittedAt = deliverRes.submittedAt
 	out, ok, cancelled := s.waitModelSwitch(r, deliverRes.terminalID, command)
 	if cancelled {
+		keepAttempt(w)
+		writeError(w, http.StatusConflict, errors.New("/model 已提交，切换结果尚未确认，请在终端核对"))
 		return
 	}
 	if !ok {
@@ -250,10 +263,13 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if ctx.Err() != nil {
+		keepAttempt(w)
+		writeError(w, http.StatusConflict, errors.New("模型已切换，但请求已取消，未自动续跑"))
 		return
 	}
 	res, err := s.claimResume(run, resumeClaim{})
 	if err != nil {
+		keepAttempt(w)
 		agentFail(w, err)
 		return
 	}

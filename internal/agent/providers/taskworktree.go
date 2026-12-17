@@ -382,6 +382,19 @@ func worktreeMutationLockKey(dir string) string {
 	return dir
 }
 
+// WorktreeMutationLockKey returns the canonical lock key used by
+// LockWorktreeMutation for dir (the repository's common git directory when dir
+// is inside a repository, or dir itself otherwise).
+func WorktreeMutationLockKey(dir string) string {
+	return worktreeMutationLockKey(dir)
+}
+
+// LockWorktreeMutationKey acquires the exclusive worktree mutation lock for a
+// key previously computed by WorktreeMutationLockKey.
+func LockWorktreeMutationKey(key string) (func(), error) {
+	return lockWorktreeKey(context.Background(), key, syscall.LOCK_EX)
+}
+
 // LockWorktreeMutation serializes task-worktree creation and deletion for the
 // repository containing dir, across the CLI and loomd. A start holds it from
 // planning until the task record is written; `worktree remove` holds it while
@@ -403,7 +416,10 @@ func HoldWorktree(ctx context.Context, dir string) (func(), error) {
 }
 
 func lockWorktree(ctx context.Context, dir string, mode int) (func(), error) {
-	key := worktreeMutationLockKey(dir)
+	return lockWorktreeKey(ctx, worktreeMutationLockKey(dir), mode)
+}
+
+func lockWorktreeKey(ctx context.Context, key string, mode int) (func(), error) {
 	tasks, err := TasksDir()
 	if err != nil {
 		return nil, err

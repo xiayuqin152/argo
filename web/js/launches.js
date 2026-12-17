@@ -186,7 +186,7 @@ class LaunchPane {
       // loomd turns the record into blocked (or starts the Agent) itself and
       // says so on the agents socket; read it at once instead of waiting.
       if (st.state !== 'pending' && st.state !== 'running') refreshSoon(cur.ws, hostID);
-    });
+    }, hostID);
   }
 
   async act(kind) {

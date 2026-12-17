@@ -133,21 +133,55 @@ func (s *Service) Remove(ctx context.Context, req RemoveRequest) (RemoveResult, 
 	if strings.TrimSpace(req.Path) == "" || !filepath.IsAbs(req.Path) {
 		return RemoveResult{}, fmt.Errorf("%w：需要绝对路径", ErrInvalid)
 	}
+	if s.opts.Store == nil {
+		return RemoveResult{}, errors.New("worktrees: Store 未配置")
+	}
+	p, err := s.opts.Store.GetProject(req.Project)
+	if err != nil {
+		return RemoveResult{}, err
+	}
+	_, repos, _ := s.projectRepos([]workspace.Project{p})
+	if len(repos) == 0 {
+		return RemoveResult{}, ErrNotWorktree
+	}
+	lockTarget := req.Path
+	if len(repos) == 1 {
+		lockTarget = repos[0].Path
+	}
 	// Serialize with task-worktree creation and send/--again reuse. The lock
 	// is taken before lookup: otherwise a start could add a checkout and
 	// publish its task between our safety check and the deletion. When the
 	// lock file itself is unusable, still run lookup first so a broken task
 	// store keeps its actionable error; nothing is deleted without the lock.
-	unlock, lockErr := providers.LockWorktreeMutation(req.Path)
-	if lockErr == nil {
-		defer unlock()
-	}
+	lockedKey := providers.WorktreeMutationLockKey(lockTarget)
+	unlock, lockErr := providers.LockWorktreeMutationKey(lockedKey)
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	repo, raw, entry, err := s.lookup(ctx, req.Project, req.Path)
 	if err != nil {
 		return RemoveResult{}, err
 	}
 	if lockErr != nil {
 		return RemoveResult{}, fmt.Errorf("%w：无法锁定工作树变更，拒绝删除：%v", ErrTasksFail, lockErr)
+	}
+	if repoKey := providers.WorktreeMutationLockKey(repo.Path); repoKey != lockedKey {
+		unlock()
+		unlock = nil
+		unlock, lockErr = providers.LockWorktreeMutationKey(repoKey)
+		if lockErr != nil {
+			return RemoveResult{}, fmt.Errorf("%w：无法锁定工作树变更，拒绝删除：%v", ErrTasksFail, lockErr)
+		}
+		lockedKey = repoKey
+		repo, raw, entry, err = s.lookup(ctx, req.Project, req.Path)
+		if err != nil {
+			return RemoveResult{}, err
+		}
+		if providers.WorktreeMutationLockKey(repo.Path) != lockedKey {
+			return RemoveResult{}, fmt.Errorf("%w：无法锁定工作树变更，拒绝删除", ErrTasksFail)
+		}
 	}
 	if err := guardEntry(entry, req, req.ExpectedHead, req.Fingerprint); err != nil {
 		return RemoveResult{}, err

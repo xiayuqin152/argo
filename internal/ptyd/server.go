@@ -334,10 +334,10 @@ func (s *Server) Close() {
 			}
 			t.close()
 		}
+		s.wg.Wait()
 		if backend != nil {
 			backend.Close()
 		}
-		s.wg.Wait()
 		if s.socket != "" {
 			os.Remove(s.socket)
 		}
@@ -371,10 +371,10 @@ func (s *Server) CloseDetach() {
 			t.detaching.Store(true)
 			t.close()
 		}
+		s.wg.Wait()
 		if backend != nil {
 			backend.CloseDetach()
 		}
-		s.wg.Wait()
 		if s.socket != "" {
 			os.Remove(s.socket)
 		}
@@ -974,7 +974,30 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 			createDone = nil
 		}
 		fgDone := t.hangupForeground()
-		<-sess.Hangup(pid, t.exited, fgDone)
+		exited := make(chan struct{})
+		stopPoll := make(chan struct{})
+		if pid <= 0 || t.shellStart == "" {
+			close(exited)
+		} else {
+			shellStart := t.shellStart
+			go func() {
+				ticker := time.NewTicker(10 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					if procid.Start(pid) != shellStart {
+						close(exited)
+						return
+					}
+					select {
+					case <-stopPoll:
+						return
+					case <-ticker.C:
+					}
+				}
+			}()
+		}
+		<-sess.Hangup(pid, exited, fgDone)
+		close(stopPoll)
 		sess.ReleaseStartGate()
 		_ = sess.Close()
 		if trust != nil {

@@ -279,3 +279,69 @@ func TestCodexAnswerIgnoresForeignTurnEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexConsecutiveResponseItemFallbackAndWireNotDeduplicated(t *testing.T) {
+	// String content hits codexCollector.apply fallback; array content hits codexApplyWire.
+	fallbackMsg := native("response_item", object{
+		"type": "message", "role": "assistant", "id": "m1", "phase": "final_answer", "content": "Same answer",
+	}, 2)
+	wireMsg := native("response_item", object{
+		"type": "message", "role": "assistant", "phase": "final_answer",
+		"content": []any{object{"type": "output_text", "text": "Same answer"}},
+	}, 3)
+
+	orders := []struct {
+		name    string
+		records []any
+		wantIDs []string
+	}{
+		{"fallback_then_wire", []any{fallbackMsg, wireMsg}, []string{"m1", ""}},
+		{"wire_then_fallback", []any{wireMsg, fallbackMsg}, []string{"", "m1"}},
+	}
+
+	for _, tc := range orders {
+		for parseName, parse := range map[string]func(*codexCollector, string, string) error{
+			"wire":   (*codexCollector).parse,
+			"object": codexParseReference,
+		} {
+			t.Run(tc.name+"/"+parseName, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "rollout.jsonl")
+				lines := []any{
+					codexMeta("root", "", ""),
+					native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+				}
+				lines = append(lines, tc.records...)
+				writeLines(t, path, lines...)
+
+				c := newCodexCollector(model.Agent{ID: "root"})
+				if err := parse(c, path, "root"); err != nil {
+					t.Fatal(err)
+				}
+				snap := (&manualTail{codex: c}).snapshot().Agents[0]
+				if len(snap.Entries) != 2 {
+					t.Fatalf("snapshot entries = %d (%+v), want 2", len(snap.Entries), snap.Entries)
+				}
+				for i, wantID := range tc.wantIDs {
+					if snap.Entries[i].NativeID != wantID || snap.Entries[i].Text != "Same answer" {
+						t.Fatalf("snapshot entry[%d] = %+v, want NativeID=%q Text=%q", i, snap.Entries[i], wantID, "Same answer")
+					}
+				}
+
+				// Flushing at turn end must keep both entries persisted on a.Entries.
+				appendRaw(t, path, encoded(t, native("event_msg", object{"type": "task_complete", "turn_id": "t1"}, 4)))
+				if err := parse(c, path, "root"); err != nil {
+					t.Fatal(err)
+				}
+				a := c.agents["root"]
+				if len(a.Entries) != 2 {
+					t.Fatalf("flushed a.Entries = %d (%+v), want 2", len(a.Entries), a.Entries)
+				}
+				for i, wantID := range tc.wantIDs {
+					if a.Entries[i].NativeID != wantID || a.Entries[i].Text != "Same answer" {
+						t.Fatalf("flushed entry[%d] = %+v, want NativeID=%q Text=%q", i, a.Entries[i], wantID, "Same answer")
+					}
+				}
+			})
+		}
+	}
+}

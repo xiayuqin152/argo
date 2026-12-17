@@ -217,3 +217,56 @@ func TestCheckpointImageEndpoint(t *testing.T) {
 		t.Fatalf("service side: %v", err)
 	}
 }
+
+func makeLargeValidSVG(fill string) string {
+	// Exceed the 1 MiB header sniff buffer (~1.2 MiB) while staying well under MaxImageBytes (20 MiB).
+	pad := strings.Repeat(" L1 1", 250000)
+	return `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">` +
+		`<rect width="100" height="100" fill="` + fill + `"/>` +
+		`<path d="M0 0` + pad + `"/>` +
+		`</svg>`
+}
+
+func TestDiffFileLargeValidSVG(t *testing.T) {
+	f := newFixture(t, Options{})
+	api := realPath(t, f.repos[0])
+
+	beforeSVG := makeLargeValidSVG("red")
+	if len(beforeSVG) <= 1<<20 || len(beforeSVG) >= MaxImageBytes {
+		t.Fatalf("unexpected SVG test size: %d", len(beforeSVG))
+	}
+	writeFile(t, filepath.Join(api, "modified.svg"), beforeSVG)
+	gitRun(t, api, "add", "-A")
+	gitRun(t, api, "commit", "-qm", "large svg")
+
+	base := f.create(TriggerManual)
+
+	writeFile(t, filepath.Join(api, "modified.svg"), makeLargeValidSVG("blue"))
+	writeFile(t, filepath.Join(api, "added.svg"), makeLargeValidSVG("green"))
+	// Truncated >1 MiB SVG (missing closing tag) must still fail SVG validation.
+	writeFile(t, filepath.Join(api, "broken.svg"), strings.TrimSuffix(makeLargeValidSVG("yellow"), "</svg>"))
+
+	d, err := f.svc.DiffFile(f.ws.ID, base.ID, api, filepath.Join(api, "added.svg"))
+	if err != nil {
+		t.Fatalf("DiffFile(added.svg): %v", err)
+	}
+	if d.Image != "image/svg+xml" || d.Before || !d.After || d.TooLarge {
+		t.Fatalf("added large svg: %+v", d)
+	}
+
+	d, err = f.svc.DiffFile(f.ws.ID, base.ID, api, filepath.Join(api, "modified.svg"))
+	if err != nil {
+		t.Fatalf("DiffFile(modified.svg): %v", err)
+	}
+	if d.Image != "image/svg+xml" || !d.Before || !d.After || d.TooLarge {
+		t.Fatalf("modified large svg: %+v", d)
+	}
+
+	d, err = f.svc.DiffFile(f.ws.ID, base.ID, api, filepath.Join(api, "broken.svg"))
+	if err != nil {
+		t.Fatalf("DiffFile(broken.svg): %v", err)
+	}
+	if d.Image != "" || !d.TooLarge {
+		t.Fatalf("broken large svg should fall back to text diff TooLarge: %+v", d)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/store"
 )
 
 func TestDefaultPermissionArgsForOrdinaryAgents(t *testing.T) {
@@ -719,5 +720,109 @@ func TestPermissionSettingsReuseAndDisableBypassAllow(t *testing.T) {
 	got := launchPermission(m)
 	if got.Level != PermissionLimited || !slices.Equal(got.Allowed, []string{"Bash"}) {
 		t.Fatalf("launchPermission = %+v, want limited [Bash]", got)
+	}
+}
+
+func TestCodexYoloAndValueConsumingFlags(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	yoloProfile := model.Profile{Engine: "codex", Command: "codex", Args: []string{"--yolo"}}
+	intent, sw, err := profilePermission(yoloProfile, "")
+	if err != nil || intent != permissionExplicitFull || sw.why != "--yolo" || !slices.Equal(sw.args, []string{"--yolo"}) {
+		t.Fatalf("profilePermission(--yolo) = (%v, %+v, %v), want explicit full [--yolo]", intent, sw, err)
+	}
+	permArgs, skip, kitPerm, err := defaultLaunchPermission(yoloProfile, "", false)
+	if err != nil || permArgs != nil || skip || kitPerm.Source != model.PermissionProfileFull || kitPerm.Args != "--yolo" {
+		t.Fatalf("defaultLaunchPermission(--yolo) = (%q, %v, %+v, %v), want nil skip=false PermissionProfileFull", permArgs, skip, kitPerm, err)
+	}
+	m := model.Manifest{ID: "perm-codex-yolo", CWD: "/example", RootSessionID: "uuid", Profile: yoloProfile}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	launchArgs, err := LaunchArgs(m, "/example/argo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(launchArgs, "--yolo") {
+		t.Fatalf("LaunchArgs(--yolo) dropped --yolo: %q", launchArgs)
+	}
+	if slices.Contains(launchArgs, "--dangerously-bypass-approvals-and-sandbox") {
+		t.Fatalf("LaunchArgs(--yolo) injected duplicate bypass flag: %q", launchArgs)
+	}
+
+	// Value-taking flags must skip their argument via i++ without re-parsing or duplicating it.
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		wantArgs    []string
+		wantSandbox string
+		wantProfile bool
+	}{
+		{
+			name:        "profile_with_sandbox_looking_value",
+			args:        []string{"-p", "--sandbox=read-only"},
+			wantArgs:    []string{"-p", "--sandbox=read-only"},
+			wantProfile: true,
+		},
+		{
+			name:        "profile_with_bypass_looking_value",
+			args:        []string{"-p", "--dangerously-bypass-approvals-and-sandbox"},
+			wantArgs:    []string{"-p", "--dangerously-bypass-approvals-and-sandbox"},
+			wantProfile: true,
+		},
+		{
+			name:        "profile_with_yolo_looking_value",
+			args:        []string{"--profile", "--yolo"},
+			wantArgs:    []string{"--profile", "--yolo"},
+			wantProfile: true,
+		},
+		{
+			name:        "sandbox_with_yolo_looking_value",
+			args:        []string{"-s", "--yolo"},
+			wantArgs:    []string{"-s", "--yolo"},
+			wantSandbox: "--yolo",
+		},
+		{
+			name:     "approval_with_bypass_looking_value",
+			args:     []string{"-a", "--dangerously-bypass-approvals-and-sandbox"},
+			wantArgs: []string{"-a", "--dangerously-bypass-approvals-and-sandbox"},
+		},
+		{
+			name:        "trailing_short_profile_without_value",
+			args:        []string{"-p"},
+			wantArgs:    []string{"-p"},
+			wantProfile: true,
+		},
+		{
+			name:     "trailing_short_sandbox_without_value",
+			args:     []string{"-s"},
+			wantArgs: []string{"-s"},
+		},
+		{
+			name:     "trailing_short_approval_without_value",
+			args:     []string{"-a"},
+			wantArgs: []string{"-a"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := model.Profile{Engine: "codex", Command: "codex", Args: tc.args}
+			gotIntent, gotSW, err := profilePermission(p, "")
+			if err != nil {
+				t.Fatalf("profilePermission(%q) err=%v", tc.args, err)
+			}
+			if gotIntent != permissionExplicitLow {
+				t.Fatalf("profilePermission(%q) intent=%v, want permissionExplicitLow", tc.args, gotIntent)
+			}
+			if !slices.Equal(gotSW.args, tc.wantArgs) {
+				t.Fatalf("profilePermission(%q) sw.args=%q, want %q", tc.args, gotSW.args, tc.wantArgs)
+			}
+			if gotSW.sandbox != tc.wantSandbox || gotSW.profile != tc.wantProfile {
+				t.Fatalf("profilePermission(%q) sandbox=%q profile=%v, want sandbox=%q profile=%v", tc.args, gotSW.sandbox, gotSW.profile, tc.wantSandbox, tc.wantProfile)
+			}
+		})
 	}
 }

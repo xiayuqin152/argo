@@ -595,3 +595,153 @@ func TestRestoreNeedsCurrentCheckpointRefs(t *testing.T) {
 		t.Fatalf("deleted after ref drift: %q", got)
 	}
 }
+
+func TestDiffFileAndImageFileBytesFileDirReplacements(t *testing.T) {
+	pngBytes, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFixture(t, Options{})
+	repo := realPath(t, f.repos[0])
+
+	// Checkpoint state:
+	// - foo/ is a directory containing foo/a.txt and foo/pic.png (will become a file)
+	// - bar is a regular file (will become a directory)
+	// - dir2img.png/ is a directory (will become a PNG file)
+	// - img2dir.png is a PNG file (will become a directory)
+	// - plaindir/ remains a directory in both checkpoint and working tree
+	writeFile(t, filepath.Join(repo, "foo/a.txt"), "dir-file-a\n")
+	if err := os.WriteFile(filepath.Join(repo, "foo/pic.png"), pngBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(repo, "bar"), "original-bar\n")
+	writeFile(t, filepath.Join(repo, "dir2img.png/child.txt"), "in-dir\n")
+	if err := os.WriteFile(filepath.Join(repo, "img2dir.png"), pngBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(repo, "plaindir/keep.txt"), "keep\n")
+
+	cp := f.create(TriggerManual)
+
+	// Working-tree replacements.
+	f.requireOK(os.RemoveAll(filepath.Join(repo, "foo")))
+	writeFile(t, filepath.Join(repo, "foo"), "now-a-file\n")
+
+	f.requireOK(os.Remove(filepath.Join(repo, "bar")))
+	writeFile(t, filepath.Join(repo, "bar/nested.txt"), "child-under-bar\n")
+
+	f.requireOK(os.RemoveAll(filepath.Join(repo, "dir2img.png")))
+	if err := os.WriteFile(filepath.Join(repo, "dir2img.png"), pngBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	f.requireOK(os.Remove(filepath.Join(repo, "img2dir.png")))
+	writeFile(t, filepath.Join(repo, "img2dir.png/nested.txt"), "now-a-dir\n")
+
+	ctx := context.Background()
+
+	// Dir-to-file: foo (tree in checkpoint, regular file now) -> addition diff.
+	d, err := f.svc.DiffFileContext(ctx, f.ws.ID, cp.ID, repo, "foo")
+	if err != nil {
+		t.Fatalf("DiffFileContext(foo): %v", err)
+	}
+	if d.Before || !d.After || !strings.Contains(d.Diff, "+now-a-file") {
+		t.Fatalf("DiffFileContext(foo) = %+v", d)
+	}
+
+	// Dir-to-file child: foo/a.txt (blob in checkpoint, ENOTDIR now) -> deletion diff.
+	d, err = f.svc.DiffFileContext(ctx, f.ws.ID, cp.ID, repo, "foo/a.txt")
+	if err != nil {
+		t.Fatalf("DiffFileContext(foo/a.txt): %v", err)
+	}
+	if !d.Before || d.After || !strings.Contains(d.Diff, "-dir-file-a") {
+		t.Fatalf("DiffFileContext(foo/a.txt) = %+v", d)
+	}
+
+	// Dir-to-file image child: foo/pic.png (PNG blob in checkpoint, ENOTDIR now) -> deleted-image diff.
+	d, err = f.svc.DiffFileContext(ctx, f.ws.ID, cp.ID, repo, "foo/pic.png")
+	if err != nil {
+		t.Fatalf("DiffFileContext(foo/pic.png): %v", err)
+	}
+	if !d.Before || d.After || d.Image != "image/png" {
+		t.Fatalf("DiffFileContext(foo/pic.png) = %+v", d)
+	}
+
+	// File-to-dir: bar (blob in checkpoint, directory now) -> deletion diff.
+	d, err = f.svc.DiffFileContext(ctx, f.ws.ID, cp.ID, repo, "bar")
+	if err != nil {
+		t.Fatalf("DiffFileContext(bar): %v", err)
+	}
+	if !d.Before || d.After || !strings.Contains(d.Diff, "-original-bar") {
+		t.Fatalf("DiffFileContext(bar) = %+v", d)
+	}
+
+	// File-to-dir child: bar/nested.txt -> addition diff.
+	d, err = f.svc.DiffFileContext(ctx, f.ws.ID, cp.ID, repo, "bar/nested.txt")
+	if err != nil {
+		t.Fatalf("DiffFileContext(bar/nested.txt): %v", err)
+	}
+	if d.Before || !d.After || !strings.Contains(d.Diff, "+child-under-bar") {
+		t.Fatalf("DiffFileContext(bar/nested.txt) = %+v", d)
+	}
+
+	// Image dir-to-file: dir2img.png (tree in checkpoint, PNG now) -> added-image diff.
+	d, err = f.svc.DiffFileContext(ctx, f.ws.ID, cp.ID, repo, "dir2img.png")
+	if err != nil {
+		t.Fatalf("DiffFileContext(dir2img.png): %v", err)
+	}
+	if d.Before || !d.After || d.Image != "image/png" {
+		t.Fatalf("DiffFileContext(dir2img.png) = %+v", d)
+	}
+
+	// Image file-to-dir: img2dir.png (PNG in checkpoint, directory now) -> deleted-image diff.
+	d, err = f.svc.DiffFileContext(ctx, f.ws.ID, cp.ID, repo, "img2dir.png")
+	if err != nil {
+		t.Fatalf("DiffFileContext(img2dir.png): %v", err)
+	}
+	if !d.Before || d.After || d.Image != "image/png" {
+		t.Fatalf("DiffFileContext(img2dir.png) = %+v", d)
+	}
+
+	// Directory that was never a file still returns ErrInvalid.
+	if _, err := f.svc.DiffFileContext(ctx, f.ws.ID, cp.ID, repo, "plaindir"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("DiffFileContext(plaindir) = %v, want ErrInvalid", err)
+	}
+
+	// ImageFileBytesContext: tree on before -> ErrNotFound; valid PNG on after -> ok.
+	if _, err := f.svc.ImageFileBytesContext(ctx, f.ws.ID, cp.ID, repo, "dir2img.png", "before"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ImageFileBytesContext(dir2img.png, before) = %v, want ErrNotFound", err)
+	}
+	img, err := f.svc.ImageFileBytesContext(ctx, f.ws.ID, cp.ID, repo, "dir2img.png", "after")
+	if err != nil || img.Mime != "image/png" {
+		t.Fatalf("ImageFileBytesContext(dir2img.png, after) = %+v, %v", img, err)
+	}
+
+	// ImageFileBytesContext: ENOTDIR on after -> ErrNotFound; valid PNG on before -> ok.
+	img, err = f.svc.ImageFileBytesContext(ctx, f.ws.ID, cp.ID, repo, "foo/pic.png", "before")
+	if err != nil || img.Mime != "image/png" {
+		t.Fatalf("ImageFileBytesContext(foo/pic.png, before) = %+v, %v", img, err)
+	}
+	if _, err := f.svc.ImageFileBytesContext(ctx, f.ws.ID, cp.ID, repo, "foo/pic.png", "after"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ImageFileBytesContext(foo/pic.png, after) = %v, want ErrNotFound", err)
+	}
+
+	// ImageFileBytesContext: image replaced by directory -> before ok, after ErrInvalid.
+	img, err = f.svc.ImageFileBytesContext(ctx, f.ws.ID, cp.ID, repo, "img2dir.png", "before")
+	if err != nil || img.Mime != "image/png" {
+		t.Fatalf("ImageFileBytesContext(img2dir.png, before) = %+v, %v", img, err)
+	}
+	if _, err := f.svc.ImageFileBytesContext(ctx, f.ws.ID, cp.ID, repo, "img2dir.png", "after"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ImageFileBytesContext(img2dir.png, after) = %v, want ErrInvalid", err)
+	}
+
+	// checkpointBlobSize rejects tree and commit (gitlink) objects.
+	head := gitRun(t, repo, "rev-parse", "HEAD")
+	gitRun(t, repo, "update-index", "--add", "--cacheinfo", "160000,"+head+",submod")
+	tree := gitRun(t, repo, "write-tree")
+	gitlinkCommit := gitRun(t, repo, "commit-tree", tree, "-m", "with gitlink")
+	if size, ok, err := f.svc.checkpointBlobSize(ctx, repo, gitlinkCommit, "submod"); err != nil || ok || size != 0 {
+		t.Fatalf("checkpointBlobSize(gitlink) = (%d, %v, %v), want (0, false, nil)", size, ok, err)
+	}
+}
