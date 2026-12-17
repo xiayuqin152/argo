@@ -197,7 +197,13 @@ func (s *Server) conditionSource(it *terminalWake) error {
 		return errConditionContent
 	}
 	info, err := s.PTY.Get(it.Terminal)
-	if err != nil || !info.Alive {
+	if err != nil {
+		if ptyd.NotFound(err) {
+			return errWakeClosed
+		}
+		return errHeld{"终端服务暂时不可用，条件结果继续等待"}
+	}
+	if !info.Alive {
 		return errWakeClosed
 	}
 	info = s.resolveExternalTerminal(info, it.Condition.Workspace)
@@ -280,6 +286,7 @@ func (h *terminalWakes) advanceConditions(now time.Time) []terminalWake {
 		alive    bool
 		ws       string
 		identity terminalAgentIdentity
+		err      error
 	}
 	type observedTarget struct {
 		info           ptyd.Info
@@ -316,7 +323,9 @@ func (h *terminalWakes) advanceConditions(now time.Time) []terminalWake {
 		}
 		if _, ok := sources[sk]; !ok {
 			var sp sourceProbe
-			if info, err := h.s.PTY.Get(sk.terminal); err == nil && info.Alive {
+			if info, err := h.s.PTY.Get(sk.terminal); err != nil {
+				sp.err = err
+			} else if info.Alive {
 				info = h.s.resolveExternalTerminal(info, sk.workspace)
 				sp = sourceProbe{
 					alive:    true,
@@ -462,6 +471,10 @@ func (h *terminalWakes) advanceConditions(now time.Time) []terminalWake {
 				continue
 			}
 			switch {
+			case sp.err != nil && !ptyd.NotFound(sp.err):
+				if it.Status == "observing" && !now.Before(it.Condition.Deadline) {
+					conditionResolved(it, "timeout", now)
+				}
 			case !sourceValid(sp, *it):
 				it.Status, it.FinishedAt, it.Reason = "discarded", now.UTC(), errWakeOrigin.Error()
 			case it.Status != "observing":

@@ -127,3 +127,62 @@ test('BUG-02 defense-in-depth: file-view.js ignores stale RichMarkdownEditor onC
   assert.match(renderEditorSrc, /const editor = new RichMarkdownEditor\(/);
   assert.match(renderEditorSrc, /onChange:\s*\(text\)\s*=>\s*\{\s*if\s*\(!this\.disposed && this\.richEditor === editor\)\s*this\.setDraft\(text\);/);
 });
+
+test('FilePane.checkChanged reconciles ETag 304 against stored conflict snapshot once user reverts draft to base', async () => {
+  const checkSrc = extractMethod('  checkChanged()', '\n  updateStatus()');
+  let nextResponse = null;
+  const ctx = vm.createContext({
+    document: { hidden: false },
+  });
+  const { checkChanged } = vm.runInContext(`(class { ${checkSrc} }).prototype`, ctx);
+
+  const edit = new TextEditModel({ text: 'v1', revision: 'r1' });
+  edit.edit('v1x'); // dirty = true
+
+  const pane = {
+    ctl: { signal: null },
+    file: { hostID: 'h1', ws: 'w1', path: '/repo/doc.md', skill: false },
+    disposed: false,
+    probing: false,
+    el: { isConnected: true, offsetParent: {} },
+    diskGeneration: 0,
+    textEtag: '"r1"',
+    statusEl: { textContent: '' },
+    edit,
+    text: 'v1',
+    renders: 0,
+    uiUpdates: 0,
+    flashes: [],
+    readText: async () => nextResponse,
+    render() { this.renders++; },
+    updateEditUI() { this.uiUpdates++; },
+    flash(msg) { this.flashes.push(msg); },
+  };
+
+  // 1. Disk advances to v2/r2 while editor is dirty -> records conflict and updates textEtag to "r2".
+  nextResponse = { notModified: false, etag: '"r2"', data: { text: 'v2', revision: 'r2' } };
+  checkChanged.call(pane);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pane.textEtag, '"r2"');
+  assert.equal(pane.edit.remote?.revision, 'r2');
+  assert.equal(pane.renders, 0);
+
+  // 2. While still dirty, a 304 ("r2") must return early and preserve the user's dirty draft.
+  nextResponse = { notModified: true, etag: '"r2"', data: null };
+  checkChanged.call(pane);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pane.edit.draft, 'v1x');
+  assert.equal(pane.edit.remote?.revision, 'r2');
+  assert.equal(pane.renders, 0);
+
+  // 3. User reverts draft back to 'v1' (dirty === false); next 304 ("r2") reconciles remote 'v2' cleanly!
+  pane.edit.edit('v1');
+  assert.equal(pane.edit.dirty, false);
+  checkChanged.call(pane);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pane.edit.base.revision, 'r2');
+  assert.equal(pane.edit.draft, 'v2');
+  assert.equal(pane.edit.remote, null);
+  assert.equal(pane.text, 'v2');
+  assert.equal(pane.renders, 1);
+});

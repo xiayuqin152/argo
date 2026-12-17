@@ -265,7 +265,7 @@ func sentIndex(ctx context.Context, repo, commit string, paths []string) (env []
 	env = []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
 	entries, err := git(ctx, repo, append([]string{"ls-tree", "-r", "-z", "--full-tree", commit, "--"}, paths...)...)
 	if err == nil {
-		_, err = gitx.RunEnv(ctx, repo, env, entries, "update-index", "-z", "--index-info")
+		_, err = gitx.RunEnv(ctx, repo, env, entries, "-c", "core.splitIndex=false", "update-index", "-z", "--index-info")
 	}
 	if err != nil {
 		done()

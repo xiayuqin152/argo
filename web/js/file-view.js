@@ -393,9 +393,11 @@ class FilePane {
         if (this.disposed || ctl !== this.ctl || generation !== (this.diskGeneration || 0)) return;
         if (res?.notModified) {
           if (res.etag) this.textEtag = res.etag;
-          return;
+          if (!this.edit.remote || this.edit.dirty || this.edit.saving) return;
         }
-        const snapshot = res && 'notModified' in res ? (this.textEtag = res.etag || '', res.data) : res;
+        const snapshot = res?.notModified
+          ? this.edit.remote
+          : (res && 'notModified' in res ? (this.textEtag = res.etag || '', res.data) : res);
         const result = this.edit.receive(snapshot);
         if (result === 'reloaded') { this.text = this.edit.draft; this.render(); this.flash('文件已更新，已重新加载'); }
         else this.updateEditUI();

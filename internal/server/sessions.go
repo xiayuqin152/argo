@@ -1585,6 +1585,7 @@ func (s *Server) launchPlan(p *sessionPlan) (ptyd.Info, *sessionRefusal) {
 				return sessions.ErrSourceChanged
 			}
 		}
+		p.m.Created = time.Now().UTC()
 		if err := store.Create(p.m); err != nil {
 			return err
 		}

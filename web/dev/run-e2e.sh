@@ -233,7 +233,7 @@ export LOOM_TEST_HERDR_CORE
 # user data. Children (loomd/mock/ptyd) inherit the private dirs.
 export GOMODCACHE="${GOMODCACHE:-$REAL_HOME/go/pkg/mod}"
 export GOCACHE="${GOCACHE:-$REAL_HOME/.cache/go-build}"
-export PATH="/usr/local/go/bin:$PATH"
+export PATH="$PATH:/usr/local/go/bin"
 export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 # e2e-version-skew compiles A2's and this checkout's LoomKit with a native
 # swiftc; resolve it before HOME becomes private.

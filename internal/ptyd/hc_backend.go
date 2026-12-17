@@ -386,6 +386,23 @@ func resetTimer(t **time.Timer, d time.Duration) *time.Timer {
 	return *t
 }
 
+func (b *hcBackend) wakeParkedReaders(s *Server, targetID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.closed {
+		for id, t := range s.terms {
+			if (targetID == "" || targetID == id) && !t.removing {
+				if sess, ok := t.sess.(*hcSession); ok && sess != nil {
+					sess.signalReadRetry()
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (b *hcBackend) watchHerdrAppDoc(ctx context.Context, fc *herdrcore.FramedClient) {
 	seeded := false
 	backoff := 200 * time.Millisecond
@@ -417,6 +434,13 @@ func (b *hcBackend) watchHerdrAppDoc(ctx context.Context, fc *herdrcore.FramedCl
 			continue
 		}
 		backoff = 200 * time.Millisecond
+		b.mu.Lock()
+		s := b.server
+		closed := b.closed
+		b.mu.Unlock()
+		if !closed {
+			b.wakeParkedReaders(s, "")
+		}
 		b.applyHerdrAppDocTitles(ctx, fc, !seeded)
 		seeded = true
 		for {
@@ -1450,15 +1474,7 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 	// A successful list can wake readers parked during a core restart.
 	// Include missing addresses: a terminal closed while offline will be
 	// absent from the live list, but terminal.get can confirm its exit.
-	s.mu.Lock()
-	for id, t := range s.terms {
-		if (targetID == "" || targetID == id) && t.meta.External && !t.removing {
-			if sess, ok := t.sess.(*hcSession); ok {
-				sess.signalReadRetry()
-			}
-		}
-	}
-	s.mu.Unlock()
+	b.wakeParkedReaders(s, targetID)
 	for _, ht := range terminals {
 		if ht.Address == "" || ht.Remote() || ht.State != "live" || ht.Labels["argo.owned"] != "" {
 			continue

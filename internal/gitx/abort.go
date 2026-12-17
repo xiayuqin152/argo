@@ -129,13 +129,13 @@ func Backup(ctx context.Context, top string, paths []string, message string) (st
 	}
 	defer os.RemoveAll(tmp)
 	env := append([]string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}, backupEnv...)
-	if _, err := RunEnv(ctx, top, env, nil, "read-tree", "HEAD"); err != nil {
+	if _, err := RunEnv(ctx, top, env, nil, "-c", "core.splitIndex=false", "read-tree", "HEAD"); err != nil {
 		return "", err
 	}
-	if _, err := RunEnv(ctx, top, env, []byte(strings.Join(paths, "\x00")+"\x00"), "update-index", "--add", "--remove", "-z", "--stdin"); err != nil {
+	if _, err := RunEnv(ctx, top, env, []byte(strings.Join(paths, "\x00")+"\x00"), "-c", "core.splitIndex=false", "update-index", "--add", "--remove", "-z", "--stdin"); err != nil {
 		return "", err
 	}
-	tree, err := RunEnv(ctx, top, env, nil, "write-tree")
+	tree, err := RunEnv(ctx, top, env, nil, "-c", "core.splitIndex=false", "write-tree")
 	if err != nil {
 		return "", err
 	}

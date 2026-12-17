@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
 	"loom/internal/statefile"
@@ -795,5 +796,416 @@ func TestConditionalWakeConsecutivePrePasteHoldsStayPending(t *testing.T) {
 	if got := e.s.wakes.list(source.ID)[0]; got.Status != "delivered" {
 		t.Fatalf("after clearing hold: %+v, want delivered", got)
 	}
+}
+
+func newFakeConditionPTY(t *testing.T, handler func(conn net.Conn, req ptyd.Request)) *ptyd.Client {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "ptyd.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				for {
+					_, data, err := ptyd.ReadFrame(c)
+					if err != nil {
+						return
+					}
+					var req ptyd.Request
+					if err := json.Unmarshal(data, &req); err != nil {
+						return
+					}
+					if req.Op == "hello" {
+						b, _ := json.Marshal(ptyd.Response{OK: true, Version: ptyd.Version, PID: os.Getpid()})
+						if err := ptyd.WriteFrame(c, ptyd.FrameJSON, b); err != nil {
+							return
+						}
+						continue
+					}
+					handler(c, req)
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		wg.Wait()
+	})
+	return &ptyd.Client{Socket: sock}
+}
+
+func conditionWakeTestServer(t *testing.T, client *ptyd.Client) (*Server, model.Manifest, string, terminalAgentIdentity) {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	man := model.Manifest{
+		Version:       1,
+		ID:            "run-cond-src",
+		Created:       time.Now().UTC(),
+		WorkspaceID:   "ws-cond",
+		LaunchID:      "launch-cond",
+		RootSessionID: "sess-cond",
+		Profile:       model.Profile{Name: "claude", Engine: "claude"},
+	}
+	if err := store.Create(man); err != nil {
+		t.Fatal(err)
+	}
+	agentBytes, _ := json.Marshal(agentMeta{Run: man.ID, Launch: man.LaunchID, Profile: man.Profile.Name, Engine: man.Profile.Engine})
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Server{ctx: ctx, cancel: cancel, PTY: client}
+	s.agents = newAgentHub(s)
+	s.wakes = &terminalWakes{s: s, path: filepath.Join(t.TempDir(), "terminal-wakes.json")}
+	s.conditions = newConditionHub(s)
+	t.Cleanup(cancel)
+	return s, man, string(agentBytes), managedOrigin(man)
+}
+
+func makeConditionWakeItem(id, sourceTerm, targetTerm, ws string, origin terminalAgentIdentity, status string, deadline, resolvedAt time.Time) terminalWake {
+	it := terminalWake{
+		ID:        id,
+		Terminal:  sourceTerm,
+		Origin:    origin,
+		Text:      "check target",
+		Source:    conditionSource,
+		CreatedAt: deadline.Add(-time.Hour),
+		NotBefore: resolvedAt,
+		Status:    status,
+		Condition: wakeCondition{
+			Terminal:   targetTerm,
+			Workspace:  ws,
+			Created:    deadline.Add(-time.Hour).UTC(),
+			PID:        12345,
+			Kind:       "exit",
+			Deadline:   deadline.UTC(),
+			ResolvedAt: resolvedAt.UTC(),
+		},
+	}
+	if status == "pending" {
+		it.Condition.Outcome = "met"
+	}
+	it.Condition.Content = conditionContent(it)
+	return it
+}
+
+func TestConditionWakeTransientPTYErrorInAdvanceConditions(t *testing.T) {
+	const (
+		modeTransientRemote int32 = iota
+		modeTransientEOF
+		modeAliveTargetExited
+		modeNotFound
+		modeDead
+		modeWrongWS
+		modeWrongIdentity
+	)
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("transient-errors-preserve-unexpired-and-pending-and-timeout-expired", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			mode    int32
+			missing bool
+		}{
+			{name: "remote-error", mode: modeTransientRemote},
+			{name: "eof", mode: modeTransientEOF},
+			{name: "missing-socket", missing: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var mode atomic.Int32
+				mode.Store(tc.mode)
+				var agentJSON atomic.Value
+
+				var client *ptyd.Client
+				if tc.missing {
+					client = &ptyd.Client{Socket: filepath.Join(t.TempDir(), "down.sock")}
+				} else {
+					client = newFakeConditionPTY(t, func(conn net.Conn, req ptyd.Request) {
+						if req.Op != "get" {
+							b, _ := json.Marshal(ptyd.Response{OK: true})
+							_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+							return
+						}
+						switch mode.Load() {
+						case modeTransientRemote:
+							b, _ := json.Marshal(ptyd.Response{OK: false, Error: "ptyd temporarily overloaded"})
+							_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+						case modeTransientEOF:
+							_ = conn.Close()
+						case modeAliveTargetExited:
+							if req.ID == "src-1" {
+								b, _ := json.Marshal(ptyd.Response{OK: true, Terminal: &ptyd.Info{
+									ID: "src-1", WS: "ws-cond", Alive: true, Agent: json.RawMessage(agentJSON.Load().(string)),
+								}})
+								_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+								return
+							}
+							b, _ := json.Marshal(ptyd.Response{OK: true, Terminal: &ptyd.Info{
+								ID: req.ID, WS: "ws-cond", Created: now.Add(time.Hour).Add(-time.Hour), PID: 12345, Alive: false,
+							}})
+							_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+						}
+					})
+				}
+
+				s, man, rawAgent, origin := conditionWakeTestServer(t, client)
+				agentJSON.Store(rawAgent)
+
+				obsLive := makeConditionWakeItem("cw-obs-live", "src-1", "tgt-1", man.WorkspaceID, origin, "observing", now.Add(time.Hour), time.Time{})
+				obsExpired := makeConditionWakeItem("cw-obs-exp", "src-1", "tgt-1", man.WorkspaceID, origin, "observing", now.Add(-time.Second), time.Time{})
+				pendLive := makeConditionWakeItem("cw-pend", "src-1", "tgt-1", man.WorkspaceID, origin, "pending", now.Add(time.Hour), now.Add(-time.Minute))
+
+				s.wakes.writeMu.Lock()
+				if err := s.wakes.save([]terminalWake{obsLive, obsExpired, pendLive}, now); err != nil {
+					s.wakes.writeMu.Unlock()
+					t.Fatal(err)
+				}
+				s.wakes.writeMu.Unlock()
+				// Drain any kick produced by initial setup.
+				select {
+				case <-s.conditions.kickCh:
+				default:
+				}
+
+				// Pass 1 under transient error: expired observing resolves to timeout;
+				// unexpired observing and pending stay intact (not discarded).
+				s.wakes.advanceConditions(now)
+				byID := map[string]terminalWake{}
+				for _, it := range s.wakes.list("src-1") {
+					byID[it.ID] = it
+				}
+				if got := byID["cw-obs-live"]; got.Status != "observing" {
+					t.Fatalf("unexpired observing wake was changed under transient error: %+v", got)
+				}
+				if got := byID["cw-obs-exp"]; got.Status != "pending" || got.Condition.Outcome != "timeout" || !got.Condition.ResolvedAt.Equal(now) {
+					t.Fatalf("expired observing wake did not timeout under transient error: %+v", got)
+				}
+				if got := byID["cw-pend"]; got.Status != "pending" || got.Condition.Outcome != "met" {
+					t.Fatalf("pending wake was changed under transient error: %+v", got)
+				}
+
+				// Drain kick from cw-obs-exp transition, then re-run advanceConditions
+				// while ptyd remains down: must NOT set skippedUnprobed / kick again.
+				select {
+				case <-s.conditions.kickCh:
+				default:
+				}
+				s.wakes.advanceConditions(now.Add(500 * time.Millisecond))
+				select {
+				case <-s.conditions.kickCh:
+					t.Fatal("transient source error caused spurious kick (skippedUnprobed spin)")
+				default:
+				}
+				for _, it := range s.wakes.list("src-1") {
+					if it.Status == "discarded" {
+						t.Fatalf("second transient pass discarded wake: %+v", it)
+					}
+				}
+
+				// Once ptyd recovers, unexpired observing wake evaluates target normally.
+				if !tc.missing {
+					mode.Store(modeAliveTargetExited)
+					s.wakes.advanceConditions(now.Add(time.Second))
+					for _, it := range s.wakes.list("src-1") {
+						if it.ID == "cw-obs-live" && (it.Status != "pending" || it.Condition.Outcome != "met") {
+							t.Fatalf("after recovery, unexpired observing wake = %+v, want pending/met", it)
+						}
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("confirmed-source-failures-still-discard-with-errWakeOrigin", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mode int32
+		}{
+			{name: "not-found", mode: modeNotFound},
+			{name: "not-alive", mode: modeDead},
+			{name: "workspace-mismatch", mode: modeWrongWS},
+			{name: "identity-mismatch", mode: modeWrongIdentity},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var agentJSON atomic.Value
+				client := newFakeConditionPTY(t, func(conn net.Conn, req ptyd.Request) {
+					if req.Op != "get" {
+						b, _ := json.Marshal(ptyd.Response{OK: true})
+						_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+						return
+					}
+					switch tc.mode {
+					case modeNotFound:
+						b, _ := json.Marshal(ptyd.Response{OK: false, Error: "terminal not found"})
+						_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+					case modeDead:
+						b, _ := json.Marshal(ptyd.Response{OK: true, Terminal: &ptyd.Info{
+							ID: "src-1", WS: "ws-cond", Alive: false, Agent: json.RawMessage(agentJSON.Load().(string)),
+						}})
+						_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+					case modeWrongWS:
+						b, _ := json.Marshal(ptyd.Response{OK: true, Terminal: &ptyd.Info{
+							ID: "src-1", WS: "ws-different", Alive: true, Agent: json.RawMessage(agentJSON.Load().(string)),
+						}})
+						_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+					case modeWrongIdentity:
+						b, _ := json.Marshal(ptyd.Response{OK: true, Terminal: &ptyd.Info{
+							ID: "src-1", WS: "ws-cond", Alive: true,
+						}})
+						_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+					}
+				})
+
+				s, man, rawAgent, origin := conditionWakeTestServer(t, client)
+				agentJSON.Store(rawAgent)
+
+				obs := makeConditionWakeItem("cw-obs", "src-1", "tgt-1", man.WorkspaceID, origin, "observing", now.Add(time.Hour), time.Time{})
+				pend := makeConditionWakeItem("cw-pend", "src-1", "tgt-1", man.WorkspaceID, origin, "pending", now.Add(time.Hour), now.Add(-time.Minute))
+				s.wakes.writeMu.Lock()
+				if err := s.wakes.save([]terminalWake{obs, pend}, now); err != nil {
+					s.wakes.writeMu.Unlock()
+					t.Fatal(err)
+				}
+				s.wakes.writeMu.Unlock()
+
+				s.wakes.advanceConditions(now)
+				for _, it := range s.wakes.list("src-1") {
+					if it.Status != "discarded" || it.Reason != errWakeOrigin.Error() {
+						t.Fatalf("%s: wake %s = status:%q reason:%q, want discarded / %q", tc.name, it.ID, it.Status, it.Reason, errWakeOrigin.Error())
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestConditionSourceAndDeliverDueTransientPTYError(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	const wantHoldReason = "终端服务暂时不可用，条件结果继续等待"
+
+	t.Run("transient-errors-hold-pending-and-race-safe", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			missing bool
+			eof     bool
+		}{
+			{name: "remote-error"},
+			{name: "eof", eof: true},
+			{name: "missing-socket", missing: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var client *ptyd.Client
+				if tc.missing {
+					client = &ptyd.Client{Socket: filepath.Join(t.TempDir(), "down.sock")}
+				} else {
+					client = newFakeConditionPTY(t, func(conn net.Conn, req ptyd.Request) {
+						if tc.eof {
+							_ = conn.Close()
+							return
+						}
+						b, _ := json.Marshal(ptyd.Response{OK: false, Error: "temporary ipc failure"})
+						_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+					})
+				}
+
+				s, man, _, origin := conditionWakeTestServer(t, client)
+				pend := makeConditionWakeItem("cw-pend", "src-1", "tgt-1", man.WorkspaceID, origin, "pending", now.Add(time.Hour), now.Add(-time.Minute))
+
+				err := s.conditionSource(&pend)
+				var held errHeld
+				if !errors.As(err, &held) || errors.Is(err, errWakeClosed) || held.msg != wantHoldReason {
+					t.Fatalf("conditionSource(%s) = %v (%T), want errHeld{%q}", tc.name, err, err, wantHoldReason)
+				}
+
+				s.wakes.writeMu.Lock()
+				if err := s.wakes.save([]terminalWake{pend}, now); err != nil {
+					s.wakes.writeMu.Unlock()
+					t.Fatal(err)
+				}
+				s.wakes.writeMu.Unlock()
+
+				// Concurrent advanceConditions + deliverDue under -race must keep Status == "pending".
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					for range 5 {
+						s.wakes.advanceConditions(now)
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					for range 5 {
+						s.wakes.deliverDue(now)
+					}
+				}()
+				wg.Wait()
+
+				got := s.wakes.list("src-1")
+				if len(got) != 1 || got[0].Status != "pending" || got[0].Reason != wantHoldReason {
+					t.Fatalf("after transient deliverDue: %+v, want pending with reason %q", got, wantHoldReason)
+				}
+				s.wakes.reload()
+				got = s.wakes.list("src-1")
+				if len(got) != 1 || got[0].Status != "pending" || got[0].Reason != wantHoldReason {
+					t.Fatalf("after reload: %+v, want pending with reason %q", got, wantHoldReason)
+				}
+			})
+		}
+	})
+
+	t.Run("confirmed-not-found-and-not-alive-return-errWakeClosed-and-discard", func(t *testing.T) {
+		for _, notFound := range []bool{true, false} {
+			name := "not-alive"
+			if notFound {
+				name = "not-found"
+			}
+			t.Run(name, func(t *testing.T) {
+				var agentJSON atomic.Value
+				client := newFakeConditionPTY(t, func(conn net.Conn, req ptyd.Request) {
+					if notFound {
+						b, _ := json.Marshal(ptyd.Response{OK: false, Error: "terminal not found"})
+						_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+						return
+					}
+					b, _ := json.Marshal(ptyd.Response{OK: true, Terminal: &ptyd.Info{
+						ID: "src-1", WS: "ws-cond", Alive: false, Agent: json.RawMessage(agentJSON.Load().(string)),
+					}})
+					_ = ptyd.WriteFrame(conn, ptyd.FrameJSON, b)
+				})
+
+				s, man, rawAgent, origin := conditionWakeTestServer(t, client)
+				agentJSON.Store(rawAgent)
+				pend := makeConditionWakeItem("cw-pend", "src-1", "tgt-1", man.WorkspaceID, origin, "pending", now.Add(time.Hour), now.Add(-time.Minute))
+
+				if err := s.conditionSource(&pend); !errors.Is(err, errWakeClosed) {
+					t.Fatalf("conditionSource(%s) = %v, want errWakeClosed", name, err)
+				}
+
+				s.wakes.writeMu.Lock()
+				if err := s.wakes.save([]terminalWake{pend}, now); err != nil {
+					s.wakes.writeMu.Unlock()
+					t.Fatal(err)
+				}
+				s.wakes.writeMu.Unlock()
+
+				s.wakes.deliverDue(now)
+				got := s.wakes.list("src-1")
+				if len(got) != 1 || got[0].Status != "discarded" || got[0].Reason != errWakeClosed.Error() {
+					t.Fatalf("after %s deliverDue: %+v, want discarded / %q", name, got, errWakeClosed.Error())
+				}
+			})
+		}
+	})
 }
 

@@ -362,13 +362,16 @@ func (s *Sessions) touch(k string, now int64) bool {
 // RevokeAll ends every session; browsers open the page with ?t= again.
 func (s *Sessions) RevokeAll() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	err := s.update(func() bool {
 		s.used = map[string]int64{}
 		clear(s.cache)
 		return true
 	})
-	s.closeEnded()
+	ended := s.takeEnded()
+	s.mu.Unlock()
+	for _, c := range ended {
+		_ = c.Close()
+	}
 	return err
 }
 
@@ -525,8 +528,11 @@ func (s *Sessions) sweep() {
 				}
 			}
 		}
-		s.closeEnded()
+		ended := s.takeEnded()
 		s.mu.Unlock()
+		for _, c := range ended {
+			_ = c.Close()
+		}
 	}
 }
 
@@ -560,17 +566,21 @@ func (s *Sessions) sweepSteady() bool {
 	return true
 }
 
-// closeEnded closes every tracked WebSocket whose session is gone; s.mu is
-// held.
-func (s *Sessions) closeEnded() {
+// takeEnded removes and returns every tracked WebSocket whose session is gone;
+// s.mu is held. Callers close the returned connections after releasing s.mu so
+// closing never re-enters s.mu or inverts lock order with outer wrappers.
+func (s *Sessions) takeEnded() []net.Conn {
+	var ended []net.Conn
 	for k, set := range s.conns {
 		if _, ok := s.used[k]; ok && s.bad == nil {
 			continue
 		}
 		for c := range set {
-			c.(*trackedConn).Conn.Close()
+			ended = append(ended, c)
 		}
+		delete(s.conns, k)
 	}
+	return ended
 }
 
 type trackedConn struct {

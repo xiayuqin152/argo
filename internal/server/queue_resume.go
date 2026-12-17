@@ -30,7 +30,8 @@ func movable(it queueItem) bool {
 }
 
 // runsOfSession lists the runs bound to m's native session other than m itself,
-// oldest first, so their messages keep the order they were queued in.
+// excluding runs created after m, oldest first, so their messages keep the
+// order they were queued in.
 func runsOfSession(m model.Manifest, home, session string) ([]string, error) {
 	runs, _, err := store.ListReadOnly() // newest first
 	if err != nil {
@@ -39,6 +40,9 @@ func runsOfSession(m model.Manifest, home, session string) ([]string, error) {
 	var out []string
 	for _, r := range runs {
 		if r.ID == m.ID || r.WorkspaceID != m.WorkspaceID || r.Profile.Engine != m.Profile.Engine {
+			continue
+		}
+		if !m.Created.IsZero() && r.Created.After(m.Created) {
 			continue
 		}
 		// A launch alias still guards concurrent writers, but it must not
@@ -122,19 +126,30 @@ func (q *runQueue) reconcileResumePaste(src string) error {
 }
 
 func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error) {
+	if src == run {
+		return 0, nil
+	}
 	q, err := h.get(src)
 	if err != nil {
 		return 0, err
 	}
 	defer h.release(src, q)
-	// Lock order: the source, then the new run (never a source itself).
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	// Lock both queues in canonical run-ID order so concurrent adoptions in
+	// opposite directions cannot AB-BA deadlock.
+	if src < run {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		dst.mu.Lock()
+		defer dst.mu.Unlock()
+	} else {
+		dst.mu.Lock()
+		defer dst.mu.Unlock()
+		q.mu.Lock()
+		defer q.mu.Unlock()
+	}
 	if err := q.reconcileResumePaste(src); err != nil {
 		return 0, err
 	}
-	dst.mu.Lock()
-	defer dst.mu.Unlock()
 	dstItems, dstLater, dstHidden := slices.Clone(dst.doc.Items), dst.later, slices.Clone(dst.hidden)
 	seen := make(map[string]bool, len(dst.doc.Items)+len(dst.later)+len(dst.doc.Sent)+len(dst.hidden)+len(dst.doc.RetiredLater))
 	for _, it := range dst.doc.Items {

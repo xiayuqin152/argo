@@ -230,7 +230,7 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 		switch seedIndex(gitDir, idx) {
 		case seedCopied, seedMissing:
 			if opts.needIndexTree {
-				if tree, err := s.gitTextEnv(ctx, top, env, "write-tree"); err == nil {
+				if tree, err := s.gitTextEnv(ctx, top, env, "-c", "core.splitIndex=false", "write-tree"); err == nil {
 					snap.Index = tree
 				} else if ctx.Err() != nil {
 					return snap, ctx.Err()
@@ -253,10 +253,10 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 		pathspec.WriteString(rel)
 		pathspec.WriteByte(0)
 	}
-	if _, err := s.git(ctx, top, env, pathspec.Bytes(), "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+	if _, err := s.git(ctx, top, env, pathspec.Bytes(), "-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
 		return snap, err
 	}
-	tree, err := s.gitTextEnv(ctx, top, env, "write-tree")
+	tree, err := s.gitTextEnv(ctx, top, env, "-c", "core.splitIndex=false", "write-tree")
 	if err != nil {
 		return snap, err
 	}

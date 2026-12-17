@@ -93,7 +93,7 @@ test('mutating requests after a wait are pinned to their host', () => {
     'quickcommands.js': ['reorderQuickCommands', 'deleteQuickCommand', 'updateQuickCommand', 'createQuickCommand'],
     'scheduled.js': ['updateScheduledTask', 'runScheduledTask', 'deleteScheduledTask', 'createScheduledTask', 'scheduledTasks'],
     'team.js': ['saveRoles', 'resetRoles', 'setLedgerItem', 'ledger', 'taskTranscript', 'editProfile'],
-    'sidebar.js': ['addProjectRoot', 'updateProject', 'updateWorkspace', 'createWorkspace'],
+    'sidebar.js': ['addProjectRoot', 'updateProject', 'updateWorkspace', 'createWorkspace', 'deleteTerminal'],
   };
   const bad = [];
   for (const [file, names] of Object.entries(banned)) {

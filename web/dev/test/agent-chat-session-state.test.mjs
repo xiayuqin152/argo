@@ -607,6 +607,70 @@ test('late replies cannot acknowledge or overwrite the next native session quest
   });
 });
 
+test('unboundWritable Codex run change or exit resets pending uploads and interrupt busy state cleanly', async () => {
+  const { c } = fixture();
+  c.identity = null;
+  c.identityKey = null;
+  c.p.info = { alive: true };
+  c.p.agent = { run: 'run-a', engine: 'codex' };
+  c.unboundWritable = { engine: 'codex', run: 'run-a' };
+  c.waiting = false;
+  c.input.value = 'codex draft';
+  c.input.disabled = false;
+  c.updateComposer();
+
+  const upload = deferred();
+  const interruptA = deferred();
+  c.api.upload = () => upload.promise;
+  c.api.interruptAgent = () => interruptA.promise;
+
+  const uploading = c.addFiles([file('pending.txt')]);
+  const interrupting = c.interrupt();
+  assert.equal(c.uploading, 1);
+  assert.equal(c.sendBtn.disabled, true);
+  assert.equal(c.stopBtn.disabled, true);
+
+  // Switch run while still in unboundWritable state (before native JSONL identity exists)
+  c.p.agent = { run: 'run-b', engine: 'codex' };
+  c.syncRun();
+  assert.equal(c.uploading, 0);
+  assert.equal(c.stopBtn.disabled, false);
+
+  // Re-enter unboundWritable on run-b and start a fresh interrupt; old interruptA settling must NOT re-enable stopBtn!
+  c.applyWaitingPage({ writable: true, engine: 'codex', run: 'run-b', waiting: '' });
+  c.input.value = 'run-b draft';
+  c.updateComposer();
+  assert.equal(c.sendBtn.disabled, false);
+  assert.equal(c.attachBtn.disabled, false);
+
+  const interruptB = deferred();
+  c.api.interruptAgent = () => interruptB.promise;
+  const interruptingB = c.interrupt();
+  assert.equal(c.stopBtn.disabled, true);
+
+  upload.resolve([{ path: '/private/pending.txt' }]);
+  interruptA.resolve({ sent: true, stopped: true });
+  await Promise.all([uploading, interrupting]);
+  assert.equal(c.uploading, 0);
+  assert.equal(c.stopBtn.disabled, true, 'stale interrupt from run-a must not re-enable run-b stopBtn');
+
+  interruptB.resolve({ sent: true, stopped: true });
+  await interruptingB;
+  assert.equal(c.stopBtn.disabled, false);
+
+  // Also verify dead terminal teardown from unboundWritable clears pending upload state
+  const uploadDead = deferred();
+  c.api.upload = () => uploadDead.promise;
+  const deadUploading = c.addFiles([file('dead.txt')]);
+  assert.equal(c.uploading, 1);
+  c.p.info = { alive: false, exitCode: 0 };
+  c.applyWaitingPage({ alive: false, exited: true, exitCode: 0, waiting: '' });
+  assert.equal(c.uploading, 0);
+  uploadDead.resolve([{ path: '/private/dead.txt' }]);
+  await deadUploading;
+  assert.equal(c.uploading, 0);
+});
+
 test('identical questions after session switch or invalidation get fresh actions; stale actions send nothing', async () => {
   const { c, cards, button, switchSession, bindRun } = fixture(); let calls = 0;
   bindRun('run');

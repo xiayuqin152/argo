@@ -231,13 +231,13 @@ func (s *Service) overrideTree(ctx context.Context, repo, tree string, override 
 	defer os.Remove(idx)
 	defer os.Remove(idx + ".lock")
 	env := []string{"GIT_INDEX_FILE=" + idx}
-	if _, err := s.git(ctx, repo, env, nil, "read-tree", tree); err != nil {
+	if _, err := s.git(ctx, repo, env, nil, "-c", "core.splitIndex=false", "read-tree", tree); err != nil {
 		return "", err
 	}
-	if _, err := s.git(ctx, repo, env, info.Bytes(), "update-index", "-z", "--index-info"); err != nil {
+	if _, err := s.git(ctx, repo, env, info.Bytes(), "-c", "core.splitIndex=false", "update-index", "-z", "--index-info"); err != nil {
 		return "", err
 	}
-	return s.gitTextEnv(ctx, repo, env, "write-tree")
+	return s.gitTextEnv(ctx, repo, env, "-c", "core.splitIndex=false", "write-tree")
 }
 
 // CopyIndex returns a private copy of the worktree's index for Git commands
