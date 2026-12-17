@@ -335,7 +335,10 @@ func (h *Hub) RegisterControl(s *control.Server) {
 		if h.opts.Resolve == nil {
 			return nil, usage("workspace resolver 未就绪")
 		}
-		ws, err := h.opts.Resolve(ctx, control.Caller{Run: r.Run, Terminal: r.Terminal}, p.WS)
+		if r.Agent && r.Run == "" && r.Terminal == "" && r.TaskRun == "" {
+			return nil, fault(403, "scope_mismatch", "后台任务或受管 Agent 没有可信的工作区绑定")
+		}
+		ws, err := h.opts.Resolve(ctx, control.Caller{Run: r.Run, Terminal: r.Terminal, TaskRun: r.TaskRun}, p.WS)
 		if err != nil {
 			return nil, resolveFault(err)
 		}
