@@ -12,6 +12,7 @@ import (
 
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
+	ansiparser "github.com/charmbracelet/x/ansi/parser"
 	termvt "github.com/charmbracelet/x/vt"
 
 	"loom/internal/perfmode"
@@ -482,8 +483,8 @@ func cloneScreen(sc Screen) Screen {
 
 // fastForwardScrollingTail performs a strict-allowlist single-pass scan over
 // data to find a byte offset >= minCut where a fresh emulator produces the
-// exact same visible screen, cursor position, and cursor visibility as
-// replaying from offset 0.
+// exact same visible screen, cursor position, cursor visibility, and dim rows
+// as replaying from offset 0.
 //
 // It returns (cut, resetModes):
 //   - cut == 0: no safe skip found; caller must replay from offset 0.
@@ -506,6 +507,7 @@ func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) 
 	}
 
 	dirty := initModes&altModes != 0 || initModes&modeBit(7) == 0
+	faint := false
 	// After any resize (minCut > 0) or vertical/erase/scroll op, the cursor may
 	// sit above pre-existing non-blank rows (or be clamped onto an occupied row),
 	// so rows \r\n boundaries only guarantee 1 scroll; 2*rows-1 consecutive
@@ -559,7 +561,7 @@ func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) 
 		if b == '\r' {
 			if i+1 < n && data[i+1] == '\n' {
 				i += 2
-				if !dirty && i > minCut {
+				if !dirty && !faint && i > minCut {
 					ring[ringCount%rows] = i
 					ringCount++
 				}
@@ -612,6 +614,7 @@ func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) 
 			// RIS: full terminal reset clears all persistent state and scrollback.
 			i += 2
 			dirty = false
+			faint = false
 			sawRIS = true
 			lastRIS = i
 			ringCount = 0
@@ -654,6 +657,7 @@ func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) 
 				}
 				return bail()
 			}
+			paramStart := i + 2
 			i = j + 1
 			if malformed {
 				dirty = true
@@ -662,8 +666,11 @@ func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) 
 			}
 			if priv == 0 && !hasInter {
 				switch final {
-				case 'm', 'C', 'D', 'G', '`', 'a', 'K', 'X', '@', 'P', 'I', 'Z', 'c', 'n':
-					// Visual/horizontal/query-only: no persistent state, no vertical move.
+				case 'm':
+					// SGR: track AttrFaint so every recorded cut starts with faint off.
+					faint = sgrUpdateFaint(data[paramStart:j], faint)
+				case 'C', 'D', 'G', '`', 'a', 'K', 'X', '@', 'P', 'I', 'Z', 'c', 'n':
+					// Horizontal/query-only: no persistent state, no vertical move.
 				case 'A', 'B', 'E', 'F', 'H', 'f', 'd', 'e', 'J', 'L', 'M', 'S', 'T':
 					// Vertical / erase / scroll op: no persistent state, resets \r\n ring.
 					ringCount = 0
@@ -788,6 +795,75 @@ func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) 
 	}
 
 	return finish()
+}
+
+// sgrUpdateFaint returns the updated uv.AttrFaint state after applying an SGR
+// CSI sequence with raw parameter bytes (everything between "\x1b[" and "m")
+// to a pen whose current faint state is faint.
+//
+// The empty and single-parameter fast paths allocate nothing. Multi-parameter
+// sequences mirror ansi.Parser (MaxParamsSize == 32) into a stack-allocated
+// [32]ansi.Param and delegate to uv.ReadStyle so subparameters (4:0, 4:2,
+// 38:2::r:g:b), extended colors (38;5;n, 38;2;r;g;b), trailing separators, and
+// >32-parameter truncation match vt.Emulator identically.
+func sgrUpdateFaint(raw []byte, faint bool) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	val := 0
+	for _, b := range raw {
+		if b < '0' || b > '9' {
+			return sgrUpdateFaintMulti(raw, faint)
+		}
+		if val == ansiparser.MissingParam {
+			val = 0
+		}
+		val = val*10 + int(b-'0')
+	}
+	p := val & ansiparser.ParamMask
+	if p == 0 || p == 22 || p == ansiparser.MissingParam {
+		return false
+	}
+	if p == 2 {
+		return true
+	}
+	return faint
+}
+
+func sgrUpdateFaintMulti(raw []byte, faint bool) bool {
+	var params [ansiparser.MaxParamsSize]ansi.Param
+	params[0] = ansiparser.MissingParam
+	n := 0
+	for _, b := range raw {
+		if n >= len(params) {
+			break
+		}
+		if b >= '0' && b <= '9' {
+			if params[n] == ansiparser.MissingParam {
+				params[n] = 0
+			}
+			params[n] = params[n]*10 + ansi.Param(b-'0')
+		}
+		if b == ':' {
+			params[n] |= ansiparser.HasMoreFlag
+		}
+		if b == ';' || b == ':' {
+			n++
+			if n < len(params) {
+				params[n] = ansiparser.MissingParam
+			}
+		}
+	}
+	if n > 0 && n < len(params)-1 || n == 0 && params[0] != ansiparser.MissingParam {
+		n++
+	}
+
+	var pen uv.Style
+	if faint {
+		pen.Attrs = uv.AttrFaint
+	}
+	uv.ReadStyle(params[:n], &pen)
+	return pen.Attrs&uv.AttrFaint != 0
 }
 
 // releaseScreenEmulator drops the live VT emulator (e.g. after readLoop exits)
