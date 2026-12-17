@@ -26,25 +26,25 @@ import (
 	"loom/internal/agent/usage"
 )
 
+// codexCall holds only the state needed when this invocation returns. Native
+// IDs can recur across threads and turns, even before the first output arrives.
 type codexCall struct {
-	Name       string
-	Input      object
-	TaskID     string
-	Time       time.Time
-	Parent     string
-	ParentTurn string
-	// Activity is what the call is shown as, and Dispatch whether it hands
-	// out work: the result they end up in when its output arrives.
-	Activity string
-	Dispatch bool
+	tool             *model.ToolCall
+	owner            *model.PromptRef
+	turn             string
+	custom, ran      bool
+	command, cli     string
+	ops              []ephemeralOp
+	ask              *model.Ask
+	taskID, taskName string
 }
 type codexTurn struct {
 	ID, Parent string
 	At         time.Time
 }
 type codexAssignment struct {
-	Name, ParentTurn, Child, Turn string
-	Created                       time.Time
+	Name, Parent, ParentTurn, Child, Turn string
+	Created                               time.Time
 }
 type codexCompletion struct {
 	Child, Turn string
@@ -58,7 +58,7 @@ type codexCollector struct {
 	order       []string
 	tasks       map[string]*model.Task
 	taskOrder   []string
-	calls       map[string]codexCall
+	delegations map[string][]string
 	aliases     map[string]string
 	assignments map[string][]string
 	rootID      string
@@ -70,17 +70,8 @@ type codexCollector struct {
 	// answered marks agents whose pending question the user answered by
 	// writing back instead of replying to it; it clears when that turn ends.
 	answered map[string]bool
-	// launchCalls are commands starting an external task, by call id, waiting
-	// for the output that names it.
-	launchCalls map[string]taskCall
-	// ephemeralCalls are ephemeral-env CLI commands waiting for output.
-	ephemeralCalls map[string]ephemeralCall
-	launches       []externalLaunch
-	// FT94-02: code-mode scripts still running when their exec call
-	// returned ("Script running with cell ID N"), so `wait {cell_id}` can say
-	// which command it waits for. execActs keeps the latest exec calls'
-	// activity by call id, cells the running cells' activity by cell id.
-	execActs     *recentMap[string]
+	launches []externalLaunch
+	// Code-mode scripts that returned a cell ID can be polled by wait.
 	cells        *recentMap[string]
 	rootDir      string
 	rootDirMod   time.Time
@@ -187,41 +178,37 @@ type codexFile struct {
 	// rules is the thread's latest AGENTS.md block (FT77-01).
 	rules *model.CodexRules
 	// spend accumulates the thread's token_count accounting.
-	spend codexSpend
-	// script is the latest code-mode call still waiting for its output.
-	script     codexScriptCall
+	spend      codexSpend
+	pending    []*codexCall
 	pastCutoff bool
 	maxTime    time.Time
 }
 
-// codexScriptCall is a code-mode `exec` call whose output has not come yet.
-// The commands a script runs end as CommandExecution items, one result each;
-// a script that ran none (an apply_patch, a view_image) ends only in its own
-// output, whose status line is then its result.
-type codexScriptCall struct {
-	ID, Activity string
-	Commands     int  // CommandExecution items since the call
-	hasCommand   bool // execScriptCommands(input) was non-empty
+// Custom outputs can be very large. Once CommandExecution supplied the
+// verdict, only a reader, an external launch or a running cell needs one.
+func (f *codexFile) needsScriptOutput(a *model.Agent) bool {
+	for _, c := range f.pending {
+		if c.custom && (!c.ran || c.cli != "" || codexNeedsScriptOutput(a, c)) {
+			return true
+		}
+	}
+	return false
 }
-
-// silent reports a pending script that has run no command: the next output
-// is its only result, so it is the one custom tool output worth decoding.
-func (s codexScriptCall) silent() bool { return s.ID != "" && s.Commands == 0 }
 
 func hasAnyPendingSCM(a *model.Agent) bool {
 	return a != nil && slices.ContainsFunc(a.SCMBuilds, func(b model.SCMBuild) bool { return b.Result == "" })
 }
 
-func codexNeedsScriptOutput(a *model.Agent, script codexScriptCall) bool {
+func codexNeedsScriptOutput(a *model.Agent, script *codexCall) bool {
 	b := commandReader.Load()
 	if b == nil {
 		return false
 	}
 	switch b.r.(type) {
 	case RuleCommandReader, *RuleCommandReader:
-		return a != nil && (a.AwaitsSCMResult(script.ID) || hasAnyPendingSCM(a))
+		return a != nil && (a.AwaitsSCMResult(script.tool.ID) || hasAnyPendingSCM(a))
 	default:
-		return script.hasCommand
+		return script.command != ""
 	}
 }
 
@@ -477,7 +464,6 @@ func (s *codexSpend) charge(u *model.Usage, c, prev CodexCall, sum codexTokens, 
 
 func (c *codexCollector) startTurn(f *codexFile, a *model.Agent, turn, parent string, at time.Time) {
 	c.flushAnswer(f, a)
-	f.script = codexScriptCall{}
 	f.turnEvents = true
 	f.turn, f.answerTurn = turn, turn
 	if turn != "" {
@@ -500,7 +486,6 @@ func (c *codexCollector) endTurn(f *codexFile, a *model.Agent, kind, turn string
 	}
 	c.flushAnswer(f, a)
 	f.answerTurn = ""
-	f.script = codexScriptCall{}
 	aborted := kind == "turn_aborted"
 	if !aborted && len(failure) > 0 {
 		// A failed turn also ends with task_complete. The error is on
@@ -528,12 +513,8 @@ func (c *codexCollector) endTurn(f *codexFile, a *model.Agent, kind, turn string
 }
 
 func newCodexCollector(root model.Agent) *codexCollector {
-	return &codexCollector{agents: map[string]*model.Agent{root.ID: &root}, order: []string{root.ID}, tasks: map[string]*model.Task{}, calls: map[string]codexCall{}, aliases: map[string]string{}, assignments: map[string][]string{}, turns: map[string][]codexTurn{}, links: map[string]*codexAssignment{}, rootID: root.ID, files: map[string]*codexFile{}, answered: map[string]bool{}, launchCalls: map[string]taskCall{}, ephemeralCalls: map[string]ephemeralCall{}, execActs: newRecentMap(), cells: newRecentMap()}
+	return &codexCollector{agents: map[string]*model.Agent{root.ID: &root}, order: []string{root.ID}, tasks: map[string]*model.Task{}, delegations: map[string][]string{}, aliases: map[string]string{}, assignments: map[string][]string{}, turns: map[string][]codexTurn{}, links: map[string]*codexAssignment{}, rootID: root.ID, files: map[string]*codexFile{}, answered: map[string]bool{}, cells: newRecentMap()}
 }
-
-// taskCall is a command that starts an external task, waiting for its
-// output: the agent that ran it and the runner's CLI.
-type taskCall struct{ parent, cli string }
 
 // codexLeadingTypes mirrors leadingTypes(b, codexDescend) without allocating
 // strings or slices: depth 0 "type" descends "payload" for response_item and
@@ -1695,6 +1676,9 @@ func (c *codexCollector) ensure(id, parent, path string) *model.Agent {
 
 func (c *codexCollector) addTask(callID, name string, in object, parent, parentTurn string, at time.Time) string {
 	id := "delegate:" + callID
+	for n := len(c.delegations[callID]); c.tasks[id] != nil; n++ {
+		id = fmt.Sprintf("delegate:%s:%d", callID, n)
+	}
 	title := str(in["task_name"])
 	if title == "" {
 		title = str(in["target"])
@@ -1709,7 +1693,7 @@ func (c *codexCollector) addTask(callID, name string, in object, parent, parentT
 		t.Owner = str(in["target"])
 	}
 	c.tasks[id] = t
-	c.links[id] = &codexAssignment{Name: name, ParentTurn: parentTurn, Created: at}
+	c.links[id] = &codexAssignment{Name: name, Parent: parent, ParentTurn: parentTurn, Created: at}
 	c.taskOrder = append(c.taskOrder, id)
 	if childID := c.aliases[t.Owner]; childID != "" {
 		c.links[id].Child = childID
@@ -1717,8 +1701,22 @@ func (c *codexCollector) addTask(callID, name string, in object, parent, parentT
 		t.Owner = childID
 		c.agents[childID].Task = t.Description
 	}
-	c.calls[callID] = codexCall{Name: name, Input: in, TaskID: id, Time: at, Parent: parent, ParentTurn: parentTurn}
+	c.delegations[callID] = append(c.delegations[callID], id)
 	return id
+}
+
+func (c *codexCollector) delegation(parent, turn, callID string) string {
+	var match string
+	for _, id := range c.delegations[callID] {
+		link := c.links[id]
+		if link.Parent == parent && CodexCompatibleTurns(turn, link.ParentTurn) {
+			if match != "" {
+				return ""
+			}
+			match = id
+		}
+	}
+	return match
 }
 
 type codexMetadata struct {
@@ -2127,7 +2125,7 @@ func codexCallResultObject(output any) object {
 }
 
 type codexLazyOutput struct {
-	raw     codexRawJSON
+	output  any
 	strDone bool
 	strVal  string
 	txtDone bool
@@ -2139,7 +2137,12 @@ func (o *codexLazyOutput) str() string {
 		return o.strVal
 	}
 	o.strDone = true
-	b := bytes.TrimSpace(o.raw)
+	raw, ok := o.output.(codexRawJSON)
+	if !ok {
+		o.strVal = str(o.output)
+		return o.strVal
+	}
+	b := bytes.TrimSpace(raw)
 	if len(b) > 0 && b[0] == '"' {
 		var s string
 		if json.Unmarshal(b, &s) == nil {
@@ -2154,7 +2157,12 @@ func (o *codexLazyOutput) contentText() string {
 		return o.txtVal
 	}
 	o.txtDone = true
-	b := bytes.TrimSpace(o.raw)
+	raw, ok := o.output.(codexRawJSON)
+	if !ok {
+		o.txtVal = contentText(o.output)
+		return o.txtVal
+	}
+	b := bytes.TrimSpace(raw)
 	if len(b) > 0 && b[0] == '[' {
 		var chunks []TextBlock
 		if json.Unmarshal(b, &chunks) == nil {
@@ -2174,8 +2182,12 @@ func (o *codexLazyOutput) combined() string {
 }
 
 func (o *codexLazyOutput) commandResult() (bool, string) {
-	if _, ok := codexTrimObject(o.raw); ok {
-		return codexCommandOutput(codexCallResultObject(o.raw))
+	raw, ok := o.output.(codexRawJSON)
+	if !ok {
+		return codexCommandOutput(o.output)
+	}
+	if _, ok := codexTrimObject(raw); ok {
+		return codexCommandOutput(codexCallResultObject(raw))
 	}
 	return codexCommandResult(o.combined())
 }
@@ -2345,7 +2357,7 @@ func (c *codexCollector) parse(path, id string) error {
 			return false
 		}
 		// A script still running (FT94-02) says so at the start of its output.
-		return len(c.launchCalls) > 0 || f.script.silent() || codexNeedsScriptOutput(c.agents[id], f.script) || bytes.Contains(prefix[:min(len(prefix), 1024)], scriptRunning)
+		return f.needsScriptOutput(c.agents[id]) || bytes.Contains(prefix[:min(len(prefix), 1024)], scriptRunning)
 	}
 	fallback := func(line []byte) error {
 		if f.jsonl.trim != nil {
@@ -2564,162 +2576,28 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		}
 		c.answerBoundary(f, a, pt)
 		switch pt {
-		case "custom_tool_call":
-			var tc struct {
-				CallID string `json:"call_id"`
-				TurnID string `json:"turn_id"`
-				Input  string `json:"input"`
-			}
-			if err := json.Unmarshal(pb, &tc); err != nil {
-				return err
-			}
-			if f.jsonl.offset > 0 {
-				defer f.owners.bind(a, &f.jsonl, f.owner(firstNonEmpty(tc.TurnID, f.answerTurn)))
-			}
-			act := codexExecActivity(tc.Input)
-			a.Act(act, at)
-			c.execActs.put(tc.CallID, act)
-			for i, command := range execCommandList(tc.Input) {
-				noteCommandEffect(a, fmt.Sprintf("%s#%d", tc.CallID, i), command, at)
-			}
-			cmds := execScriptCommands(tc.Input)
-			commandStarted(a, tc.CallID, cmds, at)
-			f.script = codexScriptCall{ID: tc.CallID, Activity: act, hasCommand: cmds != ""}
-			if cli := externalTaskCLI(tc.Input); cli != "" {
-				c.launchCalls[tc.CallID] = taskCall{parent: id, cli: cli}
-			}
-		case "custom_tool_call_output":
-			var out struct {
-				CallID string       `json:"call_id"`
-				Output codexRawJSON `json:"output"`
-			}
-			if err := json.Unmarshal(pb, &out); err != nil {
-				return err
-			}
-			lazy := codexLazyOutput{raw: out.Output}
-			commandReturned(a, out.CallID, lazy.commandResult)
-			if bytes.Contains(out.Output, scriptRunning) {
-				if m := scriptRunningID.FindStringSubmatch(lazy.combined()); m != nil {
-					act, _ := c.execActs.get(out.CallID)
-					c.cells.put(m[1], act)
-				}
-			}
-			if call, ok := c.launchCalls[out.CallID]; ok {
-				delete(c.launchCalls, out.CallID)
-				c.launches = append(c.launches, externalLaunches(lazy.combined(), call.cli, call.parent, at)...)
-			}
-			if script := f.script; script.ID == out.CallID {
-				f.script = codexScriptCall{}
-				if script.Commands == 0 {
-					if failed, known := codexScriptStatus(strings.TrimSpace(firstNonEmpty(lazy.str(), lazy.contentText()))); known {
-						a.Result(model.ToolResult{Text: script.Activity, At: at, Failed: failed, Wait: waitActivity(script.Activity)})
-					}
-				}
-			}
-		case "function_call":
-			var fc struct {
-				Name      string `json:"name"`
+		case "custom_tool_call", "function_call":
+			var use struct {
 				CallID    string `json:"call_id"`
 				TurnID    string `json:"turn_id"`
+				Name      string `json:"name"`
+				Input     string `json:"input"`
 				Arguments string `json:"arguments"`
 			}
-			if err := json.Unmarshal(pb, &fc); err != nil {
+			if err := json.Unmarshal(pb, &use); err != nil {
 				return err
 			}
-			if f.jsonl.offset > 0 {
-				defer f.owners.bind(a, &f.jsonl, f.owner(firstNonEmpty(fc.TurnID, f.answerTurn)))
-			}
-			name := fc.Name
-			callID := fc.CallID
-			var in object
-			if fc.Arguments != "" {
-				_ = json.Unmarshal([]byte(fc.Arguments), &in)
-			}
-			if i := strings.LastIndexByte(name, '.'); i >= 0 {
-				name = name[i+1:]
-			}
-			if name == "spawn_agent" || name == "followup_task" {
-				parentTurn := f.turn
-				c.addTask(callID, name, in, id, parentTurn, at)
-				a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "delegated · " + str(in["task_name"]), Text: publicAssignment(str(in["message"]))})
-			} else {
-				c.calls[callID] = codexCall{Name: name, Input: in, Time: at, Parent: id}
-			}
-			if name == "update_plan" {
-				if steps, ok := codexPlan(in); ok {
-					a.Plan = model.NewPlan(steps, at)
-				}
-			}
-			if name == "send_message" {
-				a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "message → " + str(in["target"]), Text: publicAssignment(str(in["message"]))})
-			}
-			act := codexCallActivity(name, in)
-			if cell := fmt.Sprint(in["cell_id"]); name == "wait" && in["cell_id"] != nil {
-				act = c.cellWait(cell)
-			}
-			a.Act(act, at)
-			if call, ok := c.calls[callID]; ok {
-				call.Activity = act
-				call.Dispatch = name == "spawn_agent" || name == "followup_task" || name == "send_message"
-				c.calls[callID] = call
-			}
-			if name == "exec_command" || name == "shell" {
-				cmd := firstNonEmpty(str(in["cmd"]), commandText(in["command"]))
-				noteCommandEffect(a, callID, cmd, at)
-				if cli := externalTaskCLI(cmd); cli != "" {
-					c.launchCalls[callID] = taskCall{parent: id, cli: cli}
-				}
-				commandStarted(a, callID, cmd, at)
-				if ops := ephemeralOps(cmd); len(ops) > 0 {
-					c.ephemeralCalls[callID] = ephemeralCall{ops: ops, at: at}
-				}
-			}
-			if name == "request_user_input" || name == "request_user_input_async" {
-				if ask := codexAsk(in, at); ask != nil {
-					ask.ID = callID
-					ask.Async = name == "request_user_input_async"
-					a.Ask = ask
-					delete(c.answered, id)
-					a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "question", Text: ask.Text})
-				}
-			}
-		case "function_call_output":
+			c.startCall(f, a, pt, use.CallID, use.TurnID, use.Name, use.Input, use.Arguments, at)
+		case "custom_tool_call_output", "function_call_output":
 			var out struct {
 				CallID string       `json:"call_id"`
+				TurnID string       `json:"turn_id"`
 				Output codexRawJSON `json:"output"`
 			}
 			if err := json.Unmarshal(pb, &out); err != nil {
 				return err
 			}
-			lazy := codexLazyOutput{raw: out.Output}
-			commandReturned(a, out.CallID, lazy.commandResult)
-			if call, ok := c.launchCalls[out.CallID]; ok {
-				delete(c.launchCalls, out.CallID)
-				c.launches = append(c.launches, externalLaunches(lazy.str(), call.cli, call.parent, at)...)
-			}
-			if call, ok := c.ephemeralCalls[out.CallID]; ok {
-				delete(c.ephemeralCalls, out.CallID)
-				noteEphemeralEnv(a, call, lazy.combined(), false, at)
-			}
-			callID := out.CallID
-			call := c.calls[callID]
-			if call.Name == "request_user_input" && codexAskMatchesCall(a.Ask, callID, call.Time) {
-				a.Ask = nil
-				delete(c.answered, id)
-			}
-			needToolResult := call.Activity != "" && !codexRunsCommands(call.Name)
-			if needToolResult || call.TaskID != "" || call.Name == "request_user_input_async" {
-				result := codexCallResultObject(out.Output)
-				c.applyFunctionCallResult(a, id, callID, call, result, needToolResult, at)
-			}
-			if callID != "" {
-				if call.TaskID == "" {
-					delete(c.calls, callID)
-				} else if call.Input != nil {
-					call.Input = nil
-					c.calls[callID] = call
-				}
-			}
+			c.finishCall(f, a, pt, out.CallID, out.TurnID, out.Output, at)
 		case "message", "agent_message":
 			var msg struct {
 				ID        string      `json:"id"`
@@ -3012,14 +2890,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 					codeStr = "<nil>"
 				}
 			}
-			a.Commands.Start(cmd)
-			noteCheck(a, cmd)
-			f.script.Commands++
-			reason := "命令失败"
-			if cmd.ExitCode != nil {
-				reason = fmt.Sprintf("退出码 %d", *cmd.ExitCode)
-			}
-			a.Result(commandResult(cmd.Command, at, commandEnd{Cwd: cmd.Cwd, Code: cmd.ExitCode, Failed: cmd.Failed, Silent: silent, Reason: reason}))
+			f.finishCommand(a, cmd, ic.TurnID, silent)
 			if len(ops) > 0 {
 				start := at
 				if hasDurSecs {
@@ -3043,19 +2914,19 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				return nil
 			}
 			child := c.ensure(sa.AgentThreadID, id, sa.AgentPath)
-			call := c.calls[sa.ID]
+			taskID := c.delegation(id, ic.TurnID, sa.ID)
 			if sa.AgentPath != "" {
 				c.aliases[sa.AgentPath] = sa.AgentThreadID
 				child.Name = filepath.Base(sa.AgentPath)
 			}
-			if call.TaskID != "" {
-				c.bindTask(child, call, at)
+			if taskID != "" {
+				c.bindTask(child, taskID)
 			}
 			switch sa.Kind {
 			case "started":
 				model.SetAgentStatus(child, model.Active, at)
-				if call.TaskID != "" {
-					model.SetTaskStatus(c.tasks[call.TaskID], model.Active, at)
+				if taskID != "" {
+					model.SetTaskStatus(c.tasks[taskID], model.Active, at)
 				}
 			case "completed":
 				model.SetAgentStatus(child, model.Complete, at)
@@ -3064,16 +2935,16 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				}
 			case "failed", "errored":
 				model.SetAgentStatus(child, model.Failed, at)
-				if call.TaskID != "" {
-					model.SetTaskStatus(c.tasks[call.TaskID], model.Failed, at)
+				if taskID != "" {
+					model.SetTaskStatus(c.tasks[taskID], model.Failed, at)
 				}
 			case "interrupted", "stopped", "closed", "shutdown", "cancelled", "canceled":
 				model.SetAgentStatus(child, model.Stopped, at)
 				if sa.Kind == "interrupted" && !at.Before(child.StatusAt) {
 					child.Interrupted = true
 				}
-				if call.TaskID != "" {
-					model.SetTaskStatus(c.tasks[call.TaskID], model.Stopped, at)
+				if taskID != "" {
+					model.SetTaskStatus(c.tasks[taskID], model.Stopped, at)
 				}
 			}
 		case "CollabAgentToolCall":
@@ -3233,124 +3104,11 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			return
 		}
 		c.answerBoundary(f, a, str(p["type"]))
-		if f.jsonl.offset > 0 && isCodexSearchToolCall(str(p["type"])) {
-			defer f.owners.bind(a, &f.jsonl, f.owner(firstNonEmpty(str(p["turn_id"]), f.answerTurn)))
-		}
-		switch str(p["type"]) {
-		case "custom_tool_call":
-			act := codexExecActivity(str(p["input"]))
-			a.Act(act, at)
-			c.execActs.put(str(p["call_id"]), act)
-			for i, command := range execCommandList(str(p["input"])) {
-				noteCommandEffect(a, fmt.Sprintf("%s#%d", str(p["call_id"]), i), command, at)
-			}
-			cmds := execScriptCommands(str(p["input"]))
-			commandStarted(a, str(p["call_id"]), cmds, at)
-			f.script = codexScriptCall{ID: str(p["call_id"]), Activity: act, hasCommand: cmds != ""}
-			if cli := externalTaskCLI(str(p["input"])); cli != "" {
-				c.launchCalls[str(p["call_id"])] = taskCall{parent: id, cli: cli}
-			}
-		case "custom_tool_call_output":
-			commandReturned(a, str(p["call_id"]), func() (bool, string) { return codexCommandOutput(p["output"]) })
-			if m := scriptRunningID.FindStringSubmatch(str(p["output"]) + "\n" + contentText(p["output"])); m != nil {
-				act, _ := c.execActs.get(str(p["call_id"]))
-				c.cells.put(m[1], act)
-			}
-			if call, ok := c.launchCalls[str(p["call_id"])]; ok {
-				delete(c.launchCalls, str(p["call_id"]))
-				output := str(p["output"]) + "\n" + contentText(p["output"])
-				c.launches = append(c.launches, externalLaunches(output, call.cli, call.parent, at)...)
-			}
-			if script := f.script; script.ID == str(p["call_id"]) {
-				f.script = codexScriptCall{}
-				if failed, known := codexScriptStatus(strings.TrimSpace(firstNonEmpty(str(p["output"]), contentText(p["output"])))); known && script.Commands == 0 {
-					a.Result(model.ToolResult{Text: script.Activity, At: at, Failed: failed, Wait: waitActivity(script.Activity)})
-				}
-			}
-		case "function_call":
-			name := str(p["name"])
-			callID := str(p["call_id"])
-			var in object
-			_ = json.Unmarshal([]byte(str(p["arguments"])), &in)
-			if strings.Contains(name, ".") {
-				parts := strings.Split(name, ".")
-				name = parts[len(parts)-1]
-			}
-			if name == "spawn_agent" || name == "followup_task" {
-				parentTurn := f.turn
-				c.addTask(callID, name, in, id, parentTurn, at)
-				a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "delegated · " + str(in["task_name"]), Text: publicAssignment(str(in["message"]))})
-			} else {
-				c.calls[callID] = codexCall{Name: name, Input: in, Time: at, Parent: id}
-			}
-			if name == "update_plan" {
-				if steps, ok := codexPlan(in); ok {
-					a.Plan = model.NewPlan(steps, at)
-				}
-			}
-			if name == "send_message" {
-				a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "message → " + str(in["target"]), Text: publicAssignment(str(in["message"]))})
-			}
-			act := codexCallActivity(name, in)
-			if cell := fmt.Sprint(in["cell_id"]); name == "wait" && in["cell_id"] != nil {
-				act = c.cellWait(cell) // its own script, not a sub-Agent (FT94-02)
-			}
-			a.Act(act, at)
-			if call, ok := c.calls[callID]; ok {
-				call.Activity = act
-				call.Dispatch = name == "spawn_agent" || name == "followup_task" || name == "send_message"
-				c.calls[callID] = call
-			}
-			if name == "exec_command" || name == "shell" {
-				noteCommandEffect(a, callID, firstNonEmpty(str(in["cmd"]), commandText(in["command"])), at)
-			}
-			if cli := externalTaskCLI(firstNonEmpty(str(in["cmd"]), commandText(in["command"]))); (name == "exec_command" || name == "shell") && cli != "" {
-				c.launchCalls[callID] = taskCall{parent: id, cli: cli}
-			}
-			if name == "exec_command" || name == "shell" {
-				commandStarted(a, callID, firstNonEmpty(str(in["cmd"]), commandText(in["command"])), at)
-			}
-			if ops := ephemeralOps(firstNonEmpty(str(in["cmd"]), commandText(in["command"]))); (name == "exec_command" || name == "shell") && len(ops) > 0 {
-				c.ephemeralCalls[callID] = ephemeralCall{ops: ops, at: at}
-			}
-			if name == "request_user_input" || name == "request_user_input_async" {
-				if ask := codexAsk(in, at); ask != nil {
-					ask.ID = callID
-					ask.Async = name == "request_user_input_async"
-					a.Ask = ask
-					delete(c.answered, id)
-					a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "question", Text: ask.Text})
-				}
-			}
-		case "function_call_output":
-			callID := str(p["call_id"])
-			commandReturned(a, callID, func() (bool, string) { return codexCommandOutput(p["output"]) })
-			if call, ok := c.launchCalls[callID]; ok {
-				delete(c.launchCalls, callID)
-				c.launches = append(c.launches, externalLaunches(str(p["output"]), call.cli, call.parent, at)...)
-			}
-			if call, ok := c.ephemeralCalls[callID]; ok {
-				delete(c.ephemeralCalls, callID)
-				noteEphemeralEnv(a, call, str(p["output"])+"\n"+contentText(p["output"]), false, at)
-			}
-			call := c.calls[callID]
-			if call.Name == "request_user_input" && codexAskMatchesCall(a.Ask, callID, call.Time) {
-				a.Ask = nil // the synchronous variant returns the answer itself
-				delete(c.answered, id)
-			}
-			needToolResult := call.Activity != "" && !codexRunsCommands(call.Name)
-			if needToolResult || call.TaskID != "" || call.Name == "request_user_input_async" {
-				result := codexCallResultObject(p["output"])
-				c.applyFunctionCallResult(a, id, callID, call, result, needToolResult, at)
-			}
-			if callID != "" {
-				if call.TaskID == "" {
-					delete(c.calls, callID)
-				} else if call.Input != nil {
-					call.Input = nil
-					c.calls[callID] = call
-				}
-			}
+		switch kind := str(p["type"]); kind {
+		case "custom_tool_call", "function_call":
+			c.startCall(f, a, kind, str(p["call_id"]), str(p["turn_id"]), str(p["name"]), str(p["input"]), str(p["arguments"]), at)
+		case "custom_tool_call_output", "function_call_output":
+			c.finishCall(f, a, kind, str(p["call_id"]), str(p["turn_id"]), p["output"], at)
 		case "message", "agent_message":
 			if str(p["type"]) == "message" && str(p["role"]) != "user" && str(p["role"]) != "assistant" {
 				return
@@ -3428,14 +3186,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			}
 		case "CommandExecution":
 			cmd := codexCommand(item, at)
-			a.Commands.Start(cmd)
-			noteCheck(a, cmd)
-			f.script.Commands++
-			reason := "命令失败"
-			if cmd.ExitCode != nil {
-				reason = fmt.Sprintf("退出码 %d", *cmd.ExitCode)
-			}
-			a.Result(commandResult(cmd.Command, at, commandEnd{Cwd: cmd.Cwd, Code: cmd.ExitCode, Failed: cmd.Failed, Silent: commandSilent(item), Reason: reason}))
+			f.finishCommand(a, cmd, str(p["turn_id"]), commandSilent(item))
 			// A finished command with its output in one record (code mode).
 			if ops := ephemeralOps(commandText(item["command"])); len(ops) > 0 {
 				start := at
@@ -3453,20 +3204,20 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 				return
 			}
 			child := c.ensure(childID, id, str(item["agent_path"]))
-			call := c.calls[str(item["id"])]
+			taskID := c.delegation(id, str(p["turn_id"]), str(item["id"]))
 			if alias := str(item["agent_path"]); alias != "" {
 				c.aliases[alias] = childID
 				child.Name = filepath.Base(alias)
 			}
-			if call.TaskID != "" {
-				c.bindTask(child, call, at)
+			if taskID != "" {
+				c.bindTask(child, taskID)
 			}
 			kind := str(item["kind"])
 			switch kind {
 			case "started":
 				model.SetAgentStatus(child, model.Active, at)
-				if call.TaskID != "" {
-					model.SetTaskStatus(c.tasks[call.TaskID], model.Active, at)
+				if taskID != "" {
+					model.SetTaskStatus(c.tasks[taskID], model.Active, at)
 				}
 			case "completed":
 				model.SetAgentStatus(child, model.Complete, at)
@@ -3475,16 +3226,16 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 				}
 			case "failed", "errored":
 				model.SetAgentStatus(child, model.Failed, at)
-				if call.TaskID != "" {
-					model.SetTaskStatus(c.tasks[call.TaskID], model.Failed, at)
+				if taskID != "" {
+					model.SetTaskStatus(c.tasks[taskID], model.Failed, at)
 				}
 			case "interrupted", "stopped", "closed", "shutdown", "cancelled", "canceled":
 				model.SetAgentStatus(child, model.Stopped, at)
 				if kind == "interrupted" && !at.Before(child.StatusAt) {
 					child.Interrupted = true
 				}
-				if call.TaskID != "" {
-					model.SetTaskStatus(c.tasks[call.TaskID], model.Stopped, at)
+				if taskID != "" {
+					model.SetTaskStatus(c.tasks[taskID], model.Stopped, at)
 				}
 			}
 		case "CollabAgentToolCall":
@@ -3526,56 +3277,179 @@ const (
 	codexQuestionReplyClose = "</send_user_message_question_reply>"
 )
 
-func (c *codexCollector) applyFunctionCallResult(a *model.Agent, id, callID string, call codexCall, result object, needToolResult bool, at time.Time) {
-	rejectedAsync := call.Name == "request_user_input_async" && codexAsyncAskRejected(result)
-	if rejectedAsync && codexAskMatchesCall(a.Ask, callID, call.Time) {
-		a.Ask = nil
-		delete(c.answered, id)
+func (c *codexCollector) startCall(f *codexFile, a *model.Agent, kind, id, turn, name, input, arguments string, at time.Time) {
+	turn = firstNonEmpty(turn, f.answerTurn)
+	if i := strings.LastIndexByte(name, '.'); i >= 0 {
+		name = name[i+1:]
 	}
-	errText, hasErr := codexResultError(result)
-	if needToolResult {
-		// A result's own error field is the only structured failure a call
-		// without an exit code has (plus rejected async asks).
-		failed := hasErr
-		errMsg := errText
-		if !failed && rejectedAsync {
-			failed = true
-			errMsg = firstNonEmpty(
-				strings.TrimSpace(str(result["reason"])),
-				strings.TrimSpace(str(result["message"])),
-				strings.TrimSpace(str(result["status"])),
-				"rejected",
-			)
-		}
-		r := model.ToolResult{Text: call.Activity, At: at, Failed: failed, Wait: waitActivity(call.Activity), Dispatch: call.Dispatch && !failed}
-		if failed {
-			r.Error = errMsg
-		}
-		a.Result(r)
+	call := &codexCall{tool: &model.ToolCall{ID: id, Name: name}, turn: turn, custom: kind == "custom_tool_call"}
+	if f.jsonl.offset > 0 {
+		call.owner = f.owner(turn)
+		defer f.owners.bind(a, &f.jsonl, call.owner)
 	}
-	if call.TaskID != "" && hasErr {
-		model.SetTaskStatus(c.tasks[call.TaskID], model.Failed, at)
+	if len(f.pending) == recentKeep {
+		f.pending = slices.Delete(f.pending, 0, 1)
 	}
-	if call.TaskID != "" {
-		childID := str(result["agent_id"])
-		if childID == "" {
-			childID = str(result["id"])
+	f.pending = append(f.pending, call)
+	if call.custom {
+		a.ActTool(call.tool, codexExecActivity(input), at)
+		for i, command := range execCommandList(input) {
+			noteCommandEffect(a, fmt.Sprintf("%s#%d", id, i), command, at)
 		}
-		if childID != "" {
-			child := c.ensure(childID, id, str(call.Input["task_name"]))
-			c.bindTask(child, call, at)
+		call.command, call.cli = execScriptCommands(input), externalTaskCLI(input)
+		commandStarted(a, id, call.command, at)
+		return
+	}
+	var in object
+	if arguments != "" {
+		_ = json.Unmarshal([]byte(arguments), &in)
+	}
+	act := codexCallActivity(name, in)
+	switch name {
+	case "spawn_agent", "followup_task":
+		call.taskName = str(in["task_name"])
+		call.taskID = c.addTask(id, name, in, a.ID, firstNonEmpty(turn, f.turn), at)
+		a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "delegated · " + call.taskName, Text: publicAssignment(str(in["message"]))})
+	case "send_message":
+		a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "message → " + str(in["target"]), Text: publicAssignment(str(in["message"]))})
+	case "update_plan":
+		if steps, ok := codexPlan(in); ok {
+			a.Plan = model.NewPlan(steps, at)
+		}
+	case "wait":
+		if cell := in["cell_id"]; cell != nil {
+			act = c.cellWait(fmt.Sprint(cell))
+		}
+	case "exec_command", "shell":
+		cmd := firstNonEmpty(str(in["cmd"]), commandText(in["command"]))
+		call.command, call.cli, call.ops = cmd, externalTaskCLI(cmd), ephemeralOps(cmd)
+		noteCommandEffect(a, id, cmd, at)
+		commandStarted(a, id, cmd, at)
+	case "request_user_input", "request_user_input_async":
+		if ask := codexAsk(in, at); ask != nil {
+			ask.ID, ask.Async = id, name == "request_user_input_async"
+			call.ask, a.Ask = ask, ask
+			delete(c.answered, a.ID)
+			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "question", Text: ask.Text})
 		}
 	}
+	a.ActTool(call.tool, act, at)
 }
 
-func codexAskMatchesCall(ask *model.Ask, callID string, callTime time.Time) bool {
-	if ask == nil {
-		return false
+// A missing turn is useful only when one invocation can own the output.
+// In particular the current turn is not evidence about a late result.
+func (f *codexFile) takeCall(id, turn string, custom bool) *codexCall {
+	match := -1
+	for i, call := range f.pending {
+		if call.tool.ID != id || call.custom != custom || !CodexCompatibleTurns(turn, call.turn) {
+			continue
+		}
+		if match >= 0 {
+			return nil
+		}
+		match = i
 	}
-	if ask.ID != "" && callID != "" {
-		return ask.ID == callID
+	if match < 0 {
+		return nil
 	}
-	return !ask.At.After(callTime)
+	call := f.pending[match]
+	f.pending = slices.Delete(f.pending, match, match+1)
+	return call
+}
+
+func (c *codexCollector) finishCall(f *codexFile, a *model.Agent, kind, id, turn string, output any, at time.Time) {
+	call := f.takeCall(id, turn, kind == "custom_tool_call_output")
+	if call == nil {
+		return
+	}
+	lazy := codexLazyOutput{output: output}
+	commandReturned(a, id, lazy.commandResult)
+	if call.cli != "" {
+		text := lazy.str()
+		if call.custom {
+			text = lazy.combined()
+		}
+		c.launches = append(c.launches, externalLaunches(text, call.cli, a.ID, at)...)
+	}
+	tool := call.tool
+	if len(call.ops) > 0 {
+		noteEphemeralEnv(a, ephemeralCall{ops: call.ops, at: tool.At}, lazy.combined(), false, at)
+	}
+	r := model.ToolResult{Call: tool, Text: tool.Activity, At: at, Wait: waitActivity(tool.Activity)}
+	if call.custom {
+		text := strings.TrimSpace(firstNonEmpty(lazy.str(), lazy.contentText()))
+		if m := scriptRunningID.FindStringSubmatch(text); m != nil {
+			c.cells.put(m[1], tool.Activity)
+		}
+		failed, known := codexScriptStatus(text)
+		if call.ran || !known {
+			return
+		}
+		r.Failed = failed
+	} else {
+		if codexRunsCommands(tool.Name) {
+			return
+		}
+		result := codexCallResultObject(output)
+		rejected := tool.Name == "request_user_input_async" && codexAsyncAskRejected(result)
+		if call.ask != nil && a.Ask == call.ask && (tool.Name == "request_user_input" || rejected) {
+			a.Ask = nil
+			delete(c.answered, a.ID)
+		}
+		r.Failed = chatToolStatus(result) == model.Failed || rejected
+		if r.Failed {
+			r.Error, _ = codexResultError(result)
+			if r.Error == "" {
+				r.Error = firstNonEmpty(str(result["reason"]), str(result["message"]), str(result["status"]))
+				if rejected && r.Error == "" {
+					r.Error = "rejected"
+				}
+			}
+		}
+		r.Dispatch = !r.Failed && (call.taskID != "" || tool.Name == "send_message")
+		if call.taskID != "" {
+			if r.Failed {
+				model.SetTaskStatus(c.tasks[call.taskID], model.Failed, at)
+			}
+			if childID := firstNonEmpty(str(result["agent_id"]), str(result["id"])); childID != "" {
+				c.bindTask(c.ensure(childID, a.ID, call.taskName), call.taskID)
+			}
+		}
+	}
+	f.owners.result(a, call.owner, r, f.jsonl.offset)
+}
+
+// Code mode gives each command its own item ID. Its exit status supersedes
+// the enclosing script's status. Never close a step just by its display text.
+func (f *codexFile) finishCommand(a *model.Agent, cmd model.Command, turn string, silent bool) {
+	var found *codexCall
+	for _, call := range f.pending {
+		if !CodexCompatibleTurns(turn, call.turn) || (!call.custom && !codexRunsCommands(call.tool.Name)) {
+			continue
+		}
+		if call.tool.ID != cmd.ID && (call.ran || !call.custom || call.command == "") {
+			continue
+		}
+		if found != nil {
+			found = nil
+			break
+		}
+		found = call
+	}
+	var owner *model.PromptRef
+	if found != nil {
+		found.ran = true
+		owner, cmd.Call = found.owner, found.tool
+	}
+	a.Commands.Start(cmd)
+	noteCheck(a, cmd)
+	reason := "命令失败"
+	if cmd.ExitCode != nil {
+		reason = fmt.Sprintf("退出码 %d", *cmd.ExitCode)
+	}
+	r := commandResult(cmd.Command, cmd.At, commandEnd{Cwd: cmd.Cwd, Code: cmd.ExitCode, Failed: cmd.Failed, Silent: silent, Reason: reason})
+	r.Call = cmd.Call
+	f.owners.result(a, owner, r, f.jsonl.offset)
 }
 
 func isCodexAskToolName(s string) bool {
@@ -3838,23 +3712,23 @@ func codexCollabStatus(st string) model.Status {
 	}
 }
 
-func (c *codexCollector) bindTask(child *model.Agent, call codexCall, at time.Time) {
-	if call.TaskID == "" {
+func (c *codexCollector) bindTask(child *model.Agent, taskID string) {
+	if taskID == "" {
 		return
 	}
-	t := c.tasks[call.TaskID]
+	t := c.tasks[taskID]
 	if t == nil {
 		return
 	}
 	t.Owner = child.ID
-	c.links[call.TaskID].Child = child.ID
+	c.links[taskID].Child = child.ID
 	child.Task = t.Description
 	for _, id := range c.assignments[child.ID] {
-		if id == call.TaskID {
+		if id == taskID {
 			return
 		}
 	}
-	c.assignments[child.ID] = append(c.assignments[child.ID], call.TaskID)
+	c.assignments[child.ID] = append(c.assignments[child.ID], taskID)
 }
 func (c *codexCollector) finalize() {
 	for child, assignments := range c.assignments {

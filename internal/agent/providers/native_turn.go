@@ -268,7 +268,7 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 			}
 		} else {
 			t0, t1, t2 := codexLeadingTypes(trimmed)
-			keep := codexRecordTypes(t0, t1, t2) || (string(t0) == "response_item" && string(t1) == "custom_tool_call_output" && (t.cfile.script.silent() || bytes.Contains(trimmed[:min(len(trimmed), 1024)], scriptRunning)))
+			keep := codexRecordTypes(t0, t1, t2) || (string(t0) == "response_item" && string(t1) == "custom_tool_call_output" && (t.cfile.needsScriptOutput(t.codex.agents[s.ID]) || bytes.Contains(trimmed[:min(len(trimmed), 1024)], scriptRunning)))
 			if !keep {
 				if len(t0) == 0 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 					if !json.Valid(trimmed) || (trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {

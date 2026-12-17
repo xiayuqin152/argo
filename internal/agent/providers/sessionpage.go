@@ -1,7 +1,7 @@
 package providers
 
 import (
-	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -405,15 +405,15 @@ func (r *SessionReader) record(record map[string]any, exporting bool) (entries, 
 		meta, _ := o["isMeta"].(bool)
 		summary, _ := o["isCompactSummary"].(bool)
 		d := claudePersonaDelivery(o)
-		if d.relay {
-			if !exporting {
+		_, _, persona := d.owner()
+		if d.relay || side || summary || meta && !persona {
+			if exporting && claudePlanOwner(&a, o) {
+				r.claude.rememberParent(claudeRecordRefOf(o))
+			}
+			if d.relay && !exporting {
 				entries = model.AddEntry(nil, model.Entry{Time: claudeRecordTime(o), Role: PersonaRelay, Origin: model.EntryPersonaRelay, Text: d.text, NativeID: d.displayID(o)})
 			}
 			return entries, nil, nil, nil
-		}
-		_, _, persona := d.owner()
-		if side || summary || (meta && !persona) {
-			return nil, nil, nil, nil
 		}
 		if r.links == nil {
 			r.links = map[string]string{}
@@ -439,7 +439,7 @@ func (r *SessionReader) record(record map[string]any, exporting bool) (entries, 
 		entries = append(entries, e)
 	}
 	if exporting && len(a.Steps) > 0 {
-		commands = r.recordCommands(o)
+		commands = r.recordCommands(&a)
 	}
 	return entries, a.Steps, a.Results, commands
 }
@@ -452,60 +452,20 @@ func (r *SessionReader) reset() {
 		f.owners = promptOwners{}
 		f.queuedAliases = recentMap[*model.PromptRef]{}
 		f.inRelay = false
-		if len(f.toolTitles) > 0 {
-			clear(f.toolTitles)
-		}
-		if len(f.taskUpdates) > 0 {
-			clear(f.taskUpdates)
-		}
-		if len(f.edits) > 0 {
-			clear(f.edits)
-		}
-		if len(f.asks) > 0 {
-			clear(f.asks)
-		}
-		if len(f.launchCalls) > 0 {
-			clear(f.launchCalls)
-		}
-		if len(f.ephemeralCalls) > 0 {
-			clear(f.ephemeralCalls)
-		}
-		if len(f.launches) > 0 {
-			clear(f.launches)
-			f.launches = f.launches[:0]
-		}
-		if len(f.dispatchCalls) > 0 {
-			clear(f.dispatchCalls)
-		}
-		if len(f.backgroundCalls) > 0 {
-			clear(f.backgroundCalls)
-		}
-		if len(f.calls) > 0 {
-			clear(f.calls)
-		}
-		if len(f.shellCalls) > 0 {
-			clear(f.shellCalls)
-		}
-		if len(f.stopCalls) > 0 {
-			clear(f.stopCalls)
-		}
-		if len(f.backgroundChanges) > 0 {
-			clear(f.backgroundChanges)
-		}
-		if len(f.searches) > 0 {
-			clear(f.searches)
-		}
+		clear(f.calls)
+		f.calls = f.calls[:0]
+		f.returned = recentMap[claudeCallRef]{}
+		f.parents = recentMap[claudeRecordRef]{}
+		f.resultOwner = nil
+		f.delegations = 0
+		clear(f.launches)
+		f.launches = f.launches[:0]
+		clear(f.backgroundChanges)
 		f.claudeTitles = claudeTitles{}
 		f.created = time.Time{}
 		if len(f.plan.steps) > 0 {
 			clear(f.plan.steps)
 			f.plan.steps = f.plan.steps[:0]
-		}
-		if len(f.plan.creates) > 0 {
-			clear(f.plan.creates)
-		}
-		if len(f.plan.updates) > 0 {
-			clear(f.plan.updates)
 		}
 		f.replied = false
 		if len(f.rules) > 0 {
@@ -517,9 +477,6 @@ func (r *SessionReader) reset() {
 			clear(f.hookFailures)
 		}
 		f.replyID = ""
-		if len(f.workflowCalls) > 0 {
-			clear(f.workflowCalls)
-		}
 		if len(f.workflowRuns) > 0 {
 			clear(f.workflowRuns)
 		}
@@ -571,8 +528,8 @@ func (r *SessionReader) reset() {
 			clear(c.taskOrder)
 			c.taskOrder = c.taskOrder[:0]
 		}
-		if len(c.calls) > 0 {
-			clear(c.calls)
+		if len(c.delegations) > 0 {
+			clear(c.delegations)
 		}
 		if len(c.aliases) > 0 {
 			clear(c.aliases)
@@ -598,24 +555,9 @@ func (r *SessionReader) reset() {
 		if len(c.answered) > 0 {
 			clear(c.answered)
 		}
-		if len(c.launchCalls) > 0 {
-			clear(c.launchCalls)
-		}
-		if len(c.ephemeralCalls) > 0 {
-			clear(c.ephemeralCalls)
-		}
 		if len(c.launches) > 0 {
 			clear(c.launches)
 			c.launches = c.launches[:0]
-		}
-		if c.execActs != nil {
-			if len(c.execActs.m) > 0 {
-				clear(c.execActs.m)
-			}
-			if len(c.execActs.order) > 0 {
-				clear(c.execActs.order)
-				c.execActs.order = c.execActs.order[:0]
-			}
 		}
 		if c.cells != nil {
 			if len(c.cells.m) > 0 {
@@ -641,65 +583,37 @@ func (r *SessionReader) reset() {
 		cf.created = time.Time{}
 		cf.rules = nil
 		cf.spend = codexSpend{}
-		cf.script = codexScriptCall{}
+		clear(cf.pending)
+		cf.pending = cf.pending[:0]
 	}
 }
 
 // recordCommands maps the step text of each shell call in the record to its
 // command, named the way the live collectors name the step.
-func (r *SessionReader) recordCommands(o object) map[string]string {
+func (r *SessionReader) recordCommands(a *model.Agent) map[string]string {
 	var out map[string]string
-	add := func(activity, command string) {
+	add := func(step, command string) {
 		if command = strings.TrimSpace(command); command != "" {
 			if out == nil {
 				out = map[string]string{}
 			}
-			out[model.ClipMasked(model.OneLine(activity), 160)] = command
+			out[step] = command
 		}
 	}
 	switch r.engine {
 	case "claude":
-		for _, chunk := range arr(nested(o, "message", "content")) {
-			if c := obj(chunk); str(c["type"]) == "tool_use" && str(c["name"]) == "Bash" {
-				in := obj(c["input"])
-				var activity string
-				if id := str(c["id"]); id != "" && r.claude != nil {
-					activity = r.claude.calls[id].activity
-				}
-				if activity == "" {
-					activity = claudeToolActivity("Bash", in)
-				}
-				add(activity, str(in["command"]))
+		for _, cmd := range a.Commands {
+			if i := slices.IndexFunc(a.Steps, func(step model.Entry) bool { return step.Call == cmd.Call }); i >= 0 {
+				add(a.Steps[i].Text, cmd.Command)
 			}
 		}
 	case "codex":
-		p := obj(o["payload"])
-		if str(o["type"]) != "response_item" || str(p["type"]) != "function_call" {
-			break
-		}
-		name := str(p["name"])
-		if i := strings.LastIndex(name, "."); i >= 0 {
-			name = name[i+1:]
-		}
-		if name != "exec_command" && name != "shell" {
-			break
-		}
-		var in object
-		var activity string
-		if callID := str(p["call_id"]); r.codex != nil {
-			if call, ok := r.codex.calls[callID]; ok {
-				in = call.Input
-				activity = call.Activity
-			} else {
-				_ = json.Unmarshal([]byte(str(p["arguments"])), &in)
+		if len(a.Steps) != 0 && len(r.cfile.pending) != 0 {
+			call := r.cfile.pending[len(r.cfile.pending)-1]
+			if call.tool == a.Steps[0].Call && !call.custom {
+				add(a.Steps[0].Text, call.command)
 			}
-		} else {
-			_ = json.Unmarshal([]byte(str(p["arguments"])), &in)
 		}
-		if activity == "" {
-			activity = codexCallActivity(name, in)
-		}
-		add(activity, firstNonEmpty(str(in["cmd"]), commandText(in["command"])))
 	}
 	return out
 }

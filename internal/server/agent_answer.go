@@ -114,10 +114,18 @@ func splitTurn(a model.Agent, indexed bool) (prompt *userTurnView, before model.
 	}
 	workAfter := len(after(steps, &entries[end])) > 0
 	processEntries := entries[:first:first]
-	for _, entry := range entries[end+1:] {
-		if entry.Commentary {
+	// A tool image can arrive after the last assistant preface on an
+	// interrupted turn. Keep the intervening step with the image.
+	processEnd := first
+	for i := end + 1; i < len(entries); i++ {
+		entry := entries[i]
+		if len(entry.Images) > 0 {
+			processEnd = i
+		}
+		if entry.Commentary || len(entry.Images) > 0 {
 			processEntries = append(processEntries, entry)
-		} else {
+		}
+		if !entry.Commentary {
 			workAfter = true
 		}
 	}
@@ -127,7 +135,7 @@ func splitTurn(a model.Agent, indexed bool) (prompt *userTurnView, before model.
 	}
 	final = final && !a.Interrupted && (turn == nil || !turn.Interrupted)
 	// process() places a step before the first entry not earlier than it.
-	ahead := steps[:len(steps)-len(after(steps, &entries[first]))]
+	ahead := steps[:len(steps)-len(after(steps, &entries[processEnd]))]
 	return prompt, model.Agent{Entries: processEntries, Steps: ahead}, entries[first : end+1], final
 }
 

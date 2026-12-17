@@ -824,11 +824,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				imgs := claudeToolResultChatImages(b["content"])
 				add(bid, "result", "tool", resultText(b["content"]), "工具结果", str(b["tool_use_id"]), "", imgs)
 				last := &items[len(items)-1]
-				last.Failed = b["is_error"] == true
-				// A record-level receipt cannot be assigned across blocks.
-				if role == "user" && len(blocks) == 1 && strings.TrimSpace(last.Call) != "" {
-					last.claudeReceipt(o, b, paged)
-				}
+				last.claudeReceipt(o, b, len(blocks), paged)
 			}
 		}
 	case "codex":
@@ -1070,11 +1066,44 @@ func chatCWD(record map[string]any) string {
 	return filepath.Clean(cwd)
 }
 
-// The tool's diff remains a preview. Only the matching successful result
-// supplies the applied hunks, which can differ from the requested edit.
-func (item *ChatItem) claudeReceipt(record, block object, paged bool) {
-	item.Failed = item.Failed || record["is_error"] == true
-	result := obj(record["toolUseResult"])
+func claudeReceipt(record object) object {
+	if result := obj(record["toolUseResult"]); result != nil {
+		return result
+	}
+	return obj(record["tool_use_result"])
+}
+
+// A block owns its is_error. A record-level receipt can only describe
+// a single result and any explicit tool ID must agree with that block.
+func matchClaudeReceipt(role string, blocks int, id string, blockError any, recordError bool, result object) (object, model.Status) {
+	if role != "user" || blocks != 1 || strings.TrimSpace(id) == "" {
+		result, recordError = nil, false
+	}
+	for _, key := range []string{"tool_use_id", "toolUseId"} {
+		if actual, ok := result[key]; ok && actual != id {
+			result = nil
+		}
+	}
+	if blockError == true || recordError {
+		return result, model.Failed
+	}
+	if result == nil || blockError != nil && blockError != false {
+		return nil, model.Unknown
+	}
+	return result, chatToolStatus(result)
+}
+
+// Only a matching successful receipt supplies the applied hunks.
+func (item *ChatItem) claudeReceipt(record, block object, blocks int, paged bool) {
+	if str(record["parent_tool_use_id"]) != "" {
+		item.Failed = block["is_error"] == true
+		return
+	}
+	result, status := matchClaudeReceipt(str(record["type"]), blocks, item.Call, block["is_error"], record["is_error"] == true, claudeReceipt(record))
+	item.Failed = status == model.Failed
+	if result == nil {
+		return
+	}
 	if id := firstNonEmpty(str(result["agentId"]), str(result["agent_id"])); id != "" {
 		if len(id) <= 256 {
 			item.ChildID = id
@@ -1082,19 +1111,6 @@ func (item *ChatItem) claudeReceipt(record, block object, paged bool) {
 		}
 		return
 	}
-	if result == nil {
-		result = obj(record["tool_use_result"])
-	}
-	if item.Failed || result == nil || block["is_error"] != nil && block["is_error"] != false || str(record["parent_tool_use_id"]) != "" {
-		return
-	}
-	for _, key := range []string{"tool_use_id", "toolUseId"} {
-		if id, ok := result[key]; ok && id != item.Call {
-			return
-		}
-	}
-	status := chatToolStatus(result)
-	item.Failed = status == model.Failed
 	if status == model.Complete && result["structuredPatch"] != nil && (result["success"] == nil || result["success"] == true) {
 		item.Diff = item.toolField("diff", claudePatchDiff(result), paged)
 	}
