@@ -1,8 +1,10 @@
 package providers
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,6 +80,162 @@ func TestUsageScannerCodexCachedAndModelState(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Input != 1500 || got[0].CacheRead != 500 || got[0].Output != 300 || got[0].Model != "gpt-5-codex" || got[0].CWD != "/work/b" {
 		t.Fatalf("codex event: %+v", got)
+	}
+}
+
+func TestUsageScannerCodexCallIdentity(t *testing.T) {
+	a := object{"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 4, "cache_write_input_tokens": 2}
+	b := object{"input_tokens": 7, "output_tokens": 1, "cached_input_tokens": 3, "cache_write_input_tokens": 1}
+	numbered := func(n int, last, sum object) object {
+		r := codexCount(last, sum)
+		r["ordinal"] = n
+		return r
+	}
+	five, seven := numbered(5, a, nil), numbered(7, b, nil)
+	aTotal, bTotal := numbered(5, a, a), numbered(7, b, object{"input_tokens": 17, "output_tokens": 3})
+	advance := numbered(5, a, object{"total_tokens": 32})
+	first, second, third := codexCount(a, a), codexCount(b, object{"total_tokens": 20}), codexCount(b, object{"total_tokens": 28})
+	for _, tc := range []struct {
+		name    string
+		records []object
+		want    [5]int64 // requests, net input, output, read, write
+	}{
+		{"ordinal replay", []object{five, seven, five}, [5]int64{2, 7, 3, 7, 3}},
+		{"delayed totals", []object{five, seven, aTotal, bTotal}, [5]int64{2, 7, 3, 7, 3}},
+		{"reversed totals", []object{five, seven, bTotal, aTotal, bTotal}, [5]int64{2, 7, 3, 7, 3}},
+		{"different amounts", []object{five, seven, numbered(5, b, nil)}, [5]int64{3, 10, 4, 10, 4}},
+		{"replay after ordinal reuse", []object{aTotal, bTotal, numbered(5, b, object{"total_tokens": 28}), five}, [5]int64{3, 10, 4, 10, 4}},
+		{"measured advance", []object{aTotal, bTotal, advance}, [5]int64{3, 11, 5, 11, 5}},
+		{"advance after last only", []object{five, seven, advance}, [5]int64{3, 11, 5, 11, 5}},
+		{"ambiguous split", []object{aTotal, bTotal, advance, numbered(5, object{"cached_input_tokens": 0}, nil)}, [5]int64{3, 11, 5, 11, 5}},
+		{"ambiguous echo", []object{aTotal, bTotal, advance, numbered(9, b, object{"total_tokens": 40}), five}, [5]int64{4, 14, 6, 14, 6}},
+		{"split without total", []object{numbered(5, object{"cached_input_tokens": 4}, nil), numbered(5, object{"input_tokens": 10, "output_tokens": 2}, nil)}, [5]int64{1, 6, 2, 4, 0}},
+		{"same amounts distinct ordinals", []object{numbered(5, a, nil), numbered(7, a, nil), numbered(5, a, nil)}, [5]int64{2, 8, 4, 8, 4}},
+		{"same amounts distinct totals", []object{codexCount(a, a), codexCount(a, object{"total_tokens": 24})}, [5]int64{2, 8, 4, 8, 4}},
+		{"anonymous replay", []object{first, second, third, first, second, third}, [5]int64{3, 10, 4, 10, 4}},
+		{"no identity", []object{codexCount(a, nil), codexCount(a, nil)}, [5]int64{2, 8, 4, 8, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rollout.jsonl")
+			mustWrite(t, path, "")
+			read := func(s *UsageScanner, got *[5]int64) {
+				t.Helper()
+				rows, err := s.Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, r := range rows {
+					if !r.Delta {
+						got[0]++
+					}
+					got[1] += r.Input
+					got[2] += r.Output
+					got[3] += r.CacheRead
+					got[4] += r.CacheWrite
+				}
+			}
+			var warm, cold [5]int64
+			s := NewUsageScanner("codex", path, 0, "A", "")
+			for _, r := range tc.records {
+				appendRaw(t, path, encoded(t, r))
+				read(s, &warm)
+			}
+			read(NewUsageScanner("codex", path, 0, "A", ""), &cold)
+			if warm != tc.want || cold != tc.want {
+				t.Fatalf("warm=%v cold=%v want=%v", warm, cold, tc.want)
+			}
+		})
+	}
+}
+
+func BenchmarkCodexCorrections(b *testing.B) {
+	const n = 50_000
+	for _, mode := range []string{"initial", "split", "response"} {
+		b.Run(mode, func(b *testing.B) {
+			f, err := os.Create(filepath.Join(b.TempDir(), "rollout.jsonl"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			w := bufio.NewWriter(f)
+			const count = `{"type":"event_msg","ordinal":%d,"payload":{"type":"token_count","info":{"last_token_usage":{%s},"total_token_usage":{"total_tokens":%d}}}}` + "\n"
+			for i := 1; i <= n; i++ {
+				fmt.Fprintf(w, count, i, `"input_tokens":10,"output_tokens":2`, i*12)
+			}
+			for i := n; i > 0 && mode != "initial"; i-- {
+				if mode == "split" {
+					fmt.Fprintf(w, count, i, `"cached_input_tokens":4`, i*12)
+				} else {
+					fmt.Fprintf(w, `{"type":"token_usage_record","payload":{"response_id":"r%d","usage":{"input_tokens":10,"output_tokens":2,"cached_input_tokens":4},"thread_token_usage":{"total_tokens":%d,"cached_input_tokens":%d}}}`+"\n", i, i*12, i*4)
+				}
+			}
+			if err := errors.Join(w.Flush(), f.Close()); err != nil {
+				b.Fatal(err)
+			}
+			var read int64
+			if mode != "initial" {
+				read = 4
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, err := NewUsageScanner("codex", f.Name(), 0, "A", "").Read()
+				if err != nil || len(rows) != n {
+					b.Fatalf("rows=%d err=%v", len(rows), err)
+				}
+				for i, r := range rows {
+					if r.Delta || r.Input != 10-read || r.Output != 2 || r.CacheRead != read || r.CacheWrite != 0 {
+						b.Fatalf("row %d: %+v", i, r)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestUsageScannerCodexResponseIdentity(t *testing.T) {
+	raw := object{"input_tokens": 10, "output_tokens": 2}
+	full := object{"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 4}
+	response := func(id string, last, sum object) object {
+		return native("token_usage_record", object{"response_id": id, "usage": last, "thread_token_usage": sum}, 3)
+	}
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	one, two := response("one", full, raw), response("two", full, raw)
+	// An impossible split cannot claim the provisional count. A second
+	// measured response with its own ID is independent at the same amount.
+	writeLines(t, path, native("turn_context", object{"model": "A"}, 0), codexCount(raw, raw),
+		response("bad", object{"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 11}, raw), one, two, one)
+	scanner := NewUsageScanner("codex", path, 0, "", "")
+	rows, err := scanner.Read()
+	if err != nil || len(rows) != 2 || rows[0].ResponseHash != usageHash('r', "one") || rows[0].Input != 6 ||
+		rows[1].Delta || rows[1].CacheRead != 4 || rows[1].ResponseHash != usageHash('r', "two") {
+		t.Fatalf("charges %+v err=%v", rows, err)
+	}
+	appendRaw(t, path, encoded(t, response("one", object{"cached_input_tokens": 0}, nil), one))
+	if rows, err = scanner.Read(); err != nil || len(rows) != 1 || !rows[0].Delta || rows[0].Input != 4 ||
+		rows[0].CacheRead != -4 || rows[0].ResponseHash != usageHash('r', "one") {
+		t.Fatalf("correction %+v err=%v", rows, err)
+	}
+	// The resumed head still owns its ID after the next call advances.
+	next := NewUsageScanner("codex", path, scanner.Offset(), scanner.Model(), scanner.CWD())
+	next.ResumeCodexTotal(scanner.CodexTotal())
+	appendRaw(t, path, encoded(t, codexCount(raw, object{"total_tokens": 24}), response("two", object{"cached_input_tokens": 0}, nil), two))
+	if rows, err = next.Read(); err != nil || len(rows) != 2 || rows[0].Delta || !rows[1].Delta || rows[1].CacheRead != -4 ||
+		rows[1].ResponseHash != usageHash('r', "two") || len(next.UnpairedCodexIDs()) != 0 {
+		t.Fatalf("resumed charges %+v unpaired=%v err=%v", rows, next.UnpairedCodexIDs(), err)
+	}
+	// A resumed cursor holding "two" at total 12 flags a cache-only
+	// correction for the evicted same-total response "one" as unpaired.
+	sameTotalPath := filepath.Join(t.TempDir(), "same-total.jsonl")
+	writeLines(t, sameTotalPath, native("turn_context", object{"model": "A"}, 0), one, two)
+	base := NewUsageScanner("codex", sameTotalPath, 0, "", "")
+	if rows, err = base.Read(); err != nil || len(rows) != 2 {
+		t.Fatalf("same-total initial %+v err=%v", rows, err)
+	}
+	resumed := NewUsageScanner("codex", sameTotalPath, base.Offset(), base.Model(), base.CWD())
+	resumed.ResumeCodexTotal(base.CodexTotal())
+	appendRaw(t, sameTotalPath, encoded(t, response("one", object{"cached_input_tokens": 0}, raw)))
+	if rows, err = resumed.Read(); err != nil || len(rows) != 0 || len(resumed.UnpairedCodexIDs()) != 1 ||
+		resumed.UnpairedCodexIDs()[0] != usageHash('r', "one") {
+		t.Fatalf("same-total unpaired %+v unpaired=%v err=%v", rows, resumed.UnpairedCodexIDs(), err)
 	}
 }
 

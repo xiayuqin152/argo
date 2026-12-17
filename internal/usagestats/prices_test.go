@@ -159,6 +159,37 @@ func TestCostConsistentAcrossViews(t *testing.T) {
 	}
 }
 
+func TestCostPicksUpInPlacePriceEdit(t *testing.T) {
+	svc, _, path := pricingTestService(t)
+	defer svc.Close()
+	writeFile(t, path, `{"usage":{"pricing":{"A":{"input":1}}}}`)
+	if amount, _, ok := svc.Cost("A", 1_000_000, 0, 0, 0); !ok || amount != 1 {
+		t.Fatalf("initial price = %v, %v", amount, ok)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, `{"usage":{"pricing":{"A":{"input":9}}}}`)
+	if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		t.Fatal("in-place edit changed file identity, size or mtime")
+	}
+	if amount, _, ok := svc.Cost("A", 1_000_000, 0, 0, 0); !ok || amount != 9 {
+		t.Fatalf("stale price after in-place edit = %v, %v", amount, ok)
+	}
+	// prepareRates allocates a new divisor each time it builds a table.
+	if first, next := svc.prices(), svc.prices(); first.divisor != next.divisor {
+		t.Fatal("unchanged price table was rebuilt")
+	}
+}
+
 func TestCostPicksUpReplacedPriceTable(t *testing.T) {
 	path := writePriceConfig(t, `{"usage":{"pricing":{"A":{"input":1}}}}`)
 	svc := newTestService(t, t.TempDir(), t.TempDir(), path)

@@ -265,18 +265,11 @@ func codexTokensOf(v any) codexTokens {
 }
 
 func (t codexTokens) measured() codexTokens {
-	if !t.hasInput {
-		// Wait for the matching input before bounding the cache split.
-		return t
-	}
-	if t.Gross > 0 && t.Input == 0 && t.Output == 0 {
+	if t.hasInput && t.Gross > 0 && t.Input == 0 && t.Output == 0 {
 		// Older records can pad a total-only observation with zero parts.
 		return codexTokens{Gross: t.Gross}
 	}
-	if t.Gross == 0 {
-		t.Gross = t.Input + t.Output
-	}
-	return t.normalized()
+	return t
 }
 
 // Cache reads and writes are disjoint subsets of Codex input. Keep the
@@ -319,22 +312,18 @@ func (t codexTokens) miss() bool {
 	return t.Cached && t.Input > 20_000 && t.Read*2 < t.Input
 }
 
-// codexSpend is a thread's token_count accounting. Codex repeats a
-// token_count for the same call (about 1 in 10 in real rollouts), so a
-// record whose cumulative total did not change is not another request.
+// codexSpend projects the ledger onto the thread's native balance
+// and, for managed sessions, its per-model budget.
 type codexSpend struct {
-	current  string // full, explicitly selected price key, independent of the displayed label
-	total    codexTokens
-	requests int64
-	misses   int
-	// The last charge can be refined after the user has selected a new model.
-	base      codexTokens // cumulative counts before that charge
-	lastModel string
-	lastMiss  bool
-	// A last_token_usage without a measured total leaves this interval open.
+	current      string // full, explicitly selected price key, independent of the displayed label
+	total        codexTokens
+	requests     int64
+	misses       int
+	level        int64
+	ledger       *codexLedger
+	err          error
 	pending      bool
 	pendingModel string
-	pendingTotal codexTokens
 }
 
 func (s *codexSpend) setModel(u *model.Usage, name string) {
@@ -342,23 +331,6 @@ func (s *codexSpend) setModel(u *model.Usage, name string) {
 		s.current = name
 		u.Model = model.Clip(model.OneLine(name), 120)
 	}
-}
-
-func (s *codexSpend) chargeModel(u *model.Usage, infoModel string) string {
-	name := s.current
-	if name == "" {
-		// info describes this call. It never becomes an explicit selection.
-		name = infoModel
-		u.Model = model.Clip(model.OneLine(name), 120)
-	}
-	if s.pending && s.pendingModel != name {
-		return "" // the next cumulative delta spans models
-	}
-	return name
-}
-
-func (t codexTokens) replayOf(prev codexTokens) bool {
-	return t.Gross > 0 && t.Gross == prev.Gross
 }
 
 func (t codexTokens) withCache(older codexTokens) codexTokens {
@@ -386,102 +358,121 @@ func (t codexTokens) withAmounts(older codexTokens) codexTokens {
 func (t codexTokens) matches(base, last codexTokens) bool {
 	gain := t.Gross - base.Gross
 	split := last.Gross == 0 && !last.hasInput && !last.hasOutput && (last.Cached || last.Written)
-	return gain > 0 && (split || gain == last.Gross || gain == last.Input+last.Output) &&
-		(!t.hasInput || !last.hasInput || t.Input-base.Input == last.Input) &&
-		(!t.hasOutput || !last.hasOutput || t.Output-base.Output == last.Output)
+	return gain > 0 && (split || gain == last.Gross || gain == last.Input+last.Output) && t.matchesAmounts(base, last)
 }
 
-// Combine the current fields before carrying forward omitted ones. Bound
-// late splits against this call's input so they cannot consume older calls.
-func (t codexTokens) withLast(base, last, prev codexTokens) (codexTokens, bool) {
-	replay := t.replayOf(prev)
-	if replay {
-		t = t.withAmounts(prev)
+func (s *codexSpend) markPending(name string) {
+	if !s.pending {
+		s.pending, s.pendingModel = true, name
+	} else if s.pendingModel != name {
+		s.pendingModel = ""
 	}
-	matched := t.matches(base, last)
-	if matched {
-		last.Input += base.Input
-		last.Output += base.Output
-		last.Read += base.Read
-		last.Write += base.Write
-		t = t.withAmounts(last).withCache(last)
-	}
-	if replay {
-		t = t.withCache(prev)
-	}
-	if matched && t.hasInput {
-		input := max(0, t.Input-base.Input)
-		t.Read = min(t.Read, base.Read+input)
-		t.Write = min(t.Write, base.Write+input-max(0, t.Read-base.Read))
-	}
-	return t, matched
 }
 
-func (s *codexSpend) observe(u *model.Usage, total, last codexTokens, infoModel string) {
-	if total.Gross == 0 && last.Gross == 0 && (!total.hasInput || s.total.Gross == 0) {
-		return // no call to attribute, including an empty last_token_usage
+// Managed and manual readers show the thread's native balance, even when
+// the visible rollout starts part way through it. Only a managed reader
+// also needs model attribution for the budget.
+func (s *codexSpend) observe(f *jsonlFile, u *model.Usage, r codexReport, infoModel string) bool {
+	name := firstString(s.current, infoModel)
+	loose := !r.response && r.sum.Gross == 0
+	// Legacy manual tails report the latest native balance. Without
+	// a call identity a measured rollback replaces the old cache split.
+	if u == nil && !r.response && r.ordinal == 0 && r.sum.hasInput && r.sum.hasOutput &&
+		r.sum.Gross > 0 && r.sum.Gross < s.level && (s.total.Cached || s.total.Written) && !r.last.Cached && !r.last.Written &&
+		s.ledger != nil && s.ledger.LastOrdinal == 0 && len(s.ledger.ids) == 0 {
+		*s = codexSpend{}
 	}
-	replay := total.replayOf(s.total)
-	hasRead := total.Cached || last.Cached
-	base, prev, name := s.total, s.pendingTotal, s.lastModel
-	if replay {
-		base, prev = s.base, s.total
+	if s.ledger == nil {
+		s.ledger = &codexLedger{CodexCall: &CodexCall{}, local: true, unpriced: u == nil}
 	}
-	total, matched := total.withLast(base, last, prev)
-	if !replay {
-		if s.pending && total.replayOf(s.pendingTotal) {
-			name = s.pendingModel // detail can arrive after a picker change
+	r.callModel = infoModel
+	result, err := s.ledger.record(f, r, time.Time{}, s.current, "", func(c *CodexCall, before CodexCall, _ UsageCounters, current bool) {
+		if c.Total > 0 {
+			s.charge(u, *c, before, r.sum, current)
+		} else if current && r.last.withTotal().Gross > 0 {
+			s.markPending(name)
+		}
+	})
+	s.err = err
+	if result != currentCall {
+		return false
+	}
+	if loose {
+		return true
+	}
+	if u != nil && s.current == "" && infoModel != "" {
+		u.Model = model.Clip(model.OneLine(infoModel), 120)
+	}
+	return true
+}
+
+func (s *codexSpend) charge(u *model.Usage, c, prev CodexCall, sum codexTokens, current bool) {
+	parts := c.parts()
+	before := s.total
+	was := prev.Total > 0 && (prev.Total == s.level || prev.Quality == UsageComponents && prev.complete())
+	// Unknown input must not turn an estimate into a measured budget.
+	switch {
+	case c.complete() && c.Quality == UsageComponents:
+		if was && prev.complete() {
+			old, next := prev.parts(), parts
+			if prev.Gap || c.Gap {
+				old, next = prev.balance(), c.balance()
+			}
+			s.total.Input += next.Input - old.Input
+			s.total.Output += next.Output - old.Output
+			s.total.Read += next.Read - old.Read
+			s.total.Write += next.Write - old.Write
+		} else if !was && (c.BaseTotal == s.level || c.BaseTotal == 0 && c.ResponseHash != 0) {
+			s.total.Input += parts.Input
+			s.total.Output += parts.Output
+			s.total.Read += parts.Read
+			s.total.Write += parts.Write
 		} else {
-			name = s.chargeModel(u, infoModel)
+			s.total = c.balance()
 		}
-		s.pending = !total.hasInput
-		if s.pending {
-			s.pendingModel, s.pendingTotal = name, total
-			return
+		s.total.Cached = s.total.Cached || parts.Cached || sum.Cached
+		s.total.Written = s.total.Written || parts.Written || sum.Written
+	case current && sum.hasInput:
+		s.total = sum
+		was = s.level == c.Total
+	default:
+		if current && c.Total > s.level {
+			s.markPending(c.Model)
 		}
-		s.pendingTotal = codexTokens{}
-	}
-	miss := last.miss()
-	if matched && total.Cached && (!replay || hasRead) {
-		// A late read refines the miss. A carried thread balance alone
-		// says nothing about this call's cache hit rate.
-		miss = (codexTokens{Input: total.Input - base.Input, Read: total.Read - base.Read, Cached: true}).miss()
-	} else if replay && (!last.Cached || last.Input == 0) {
-		miss = s.lastMiss
-	}
-	if total.Gross >= s.total.Gross {
-		total = total.withCache(s.total)
-	}
-	total = total.normalized()
-	if total == s.total && miss == s.lastMiss {
 		return
 	}
-	// A replay can reclassify input in the original model's last charge.
-	// A decrease below its starting balance is a cumulative correction.
-	d := model.ModelTokens{Model: name, Input: total.uncached() - s.total.uncached(), Output: total.Output - s.total.Output,
-		CacheRead: total.Read - s.total.Read, CacheWrite: total.Write - s.total.Write}
-	if total.uncached() < base.uncached() || total.Output < base.Output || total.Read < base.Read || total.Write < base.Write {
-		// A correction spanning models does not identify whose tokens were removed.
-		if len(u.ByModel) != 1 || u.ByModel[0].Model != name {
-			name = ""
+	s.total.Gross = s.total.Input + s.total.Output
+	s.total.hasInput, s.total.hasOutput = true, true
+	if !was {
+		if s.pending && s.pendingModel != c.Model && c.BaseTotal != s.level {
+			c.Model = "" // the measured advance spans multiple models
 		}
-		u.ByModel = nil
-		base = codexTokens{}
-		d = model.ModelTokens{Model: name, Input: total.uncached(), Output: total.Output, CacheRead: total.Read, CacheWrite: total.Write}
-	}
-	u.ByModel.Add(d)
-	if !replay {
 		s.requests++
-	} else if s.lastMiss {
+		s.level = c.Total
+		if s.level >= s.ledger.Total {
+			s.pending, s.pendingModel = false, ""
+		}
+	} else if prev.parts().miss() {
 		s.misses--
 	}
-	if miss {
+	if parts.miss() {
 		s.misses++
 	}
-	s.total, s.base, s.lastModel, s.lastMiss = total, base, name, miss
-	// Fresh values each time: snapshots keep the pointers.
-	u.Telemetry = total.telemetry(s.requests)
-	u.Cache = total.cache(int(s.requests), s.misses)
+	if u == nil {
+		return
+	}
+	if !was && s.total.Gross < before.Gross {
+		// A balance rollback across models cannot be assigned a price.
+		if len(u.ByModel) != 1 || u.ByModel[0].Model != c.Model {
+			c.Model = ""
+		}
+		u.ByModel = nil
+		before = codexTokens{}
+	}
+	u.ByModel.Add(model.ModelTokens{Model: c.Model, Input: s.total.uncached() - before.uncached(), Output: s.total.Output - before.Output,
+		CacheRead: s.total.Read - before.Read, CacheWrite: s.total.Write - before.Write})
+	u.Telemetry = s.total.telemetry(s.requests)
+	u.Cache = s.total.cache(int(s.requests), s.misses)
 }
 
 func (c *codexCollector) startTurn(f *codexFile, a *model.Agent, turn, parent string, at time.Time) {
@@ -682,7 +673,7 @@ func codexLeadingType(b []byte) ([]byte, bool) {
 // can change the collector.
 func codexRecordTypes(t0, t1, t2 []byte) bool {
 	switch string(t0) {
-	case "", "session_meta", "turn_context":
+	case "", "session_meta", "turn_context", "token_usage_record":
 		return true
 	case "response_item":
 		switch string(t1) {
@@ -1195,6 +1186,7 @@ type codexThreadSpawnWire struct {
 
 type codexSessionMetaWire struct {
 	codexModelFields
+	ModelProvider               string               `json:"model_provider"`
 	ID                          string               `json:"id"`
 	CWD                         string               `json:"cwd"`
 	ForkedFromID                string               `json:"forked_from_id"`
@@ -1256,6 +1248,7 @@ func (m *codexSessionMetaWire) decodeSource() error {
 func codexSessionMetaFromObject(p object) codexSessionMetaWire {
 	meta := codexSessionMetaWire{
 		codexModelFields: codexModelFields{Model: codexModelOf(p)},
+		ModelProvider:    str(p["model_provider"]),
 		ID:               str(p["id"]),
 		CWD:              str(p["cwd"]),
 		ForkedFromID:     str(p["forked_from_id"]),
@@ -2335,7 +2328,12 @@ func (c *codexCollector) parse(path, id string) error {
 		return f.jsonl.err()
 	}
 	f.jsonl.ctx, f.jsonl.reader = c.readContext, c.readSource
-	defer func() { f.jsonl.ctx = nil }()
+	defer func() {
+		f.jsonl.ctx = nil
+		if f.spend.ledger != nil {
+			f.spend.ledger.compact()
+		}
+	}()
 	// Tool output is skipped undecoded, except while a command that starts an
 	// external task waits for the output naming it.
 	keep := func(prefix []byte) bool {
@@ -2361,7 +2359,7 @@ func (c *codexCollector) parse(path, id string) error {
 			return err
 		}
 		c.apply(f, id, record)
-		return nil
+		return f.spend.err
 	}
 	return f.jsonl.readRecords(keep, func(line []byte) error {
 		if err := c.codexApplyWire(f, id, line); err != nil {
@@ -2541,11 +2539,21 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		return nil
 	}
 
-	a.Note(at)
+	if env.Type != "token_usage_record" && env.Type != "event_msg" {
+		a.Note(at)
+	}
 	if !hasPayload {
 		return nil
 	}
 
+	if env.Type == "token_usage_record" {
+		var p codexResponseUsage
+		if err := json.Unmarshal(pb, &p); err != nil {
+			return err
+		}
+		f.spend.observe(&f.jsonl, &a.Usage, responseReport(p.ResponseID, p.Usage.tokens(), p.Thread.tokens()), "")
+		return f.spend.err
+	}
 	if env.Type == "response_item" {
 		if env.Metadata.CompactionOutput {
 			return nil
@@ -2753,6 +2761,9 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 	if err != nil {
 		return err
 	}
+	if pt != "token_count" {
+		a.Note(at)
+	}
 	switch pt {
 	case "task_started":
 		var ts struct {
@@ -2841,6 +2852,10 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				rateLimits = rlObj
 			}
 		}
+		if !f.spend.observe(&f.jsonl, &a.Usage, countReport(env.Ordinal, lastUsage.tokens(), totalUsage.tokens()), infoModel.name()) {
+			return f.spend.err
+		}
+		a.Note(at)
 		if lastUsage != nil && lastUsage.Total != "" {
 			a.Usage.Context = int(numberCount(lastUsage.Total))
 			a.Usage.At = at
@@ -2849,7 +2864,6 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		if window != nil {
 			a.Usage.Window = int(*window)
 		}
-		f.spend.observe(&a.Usage, totalUsage.tokens(), lastUsage.tokens(), infoModel.name())
 		if rateLimits != nil {
 			if limits := usage.CodexLimits(rateLimits, at); len(limits) > 0 {
 				a.Usage.Limits = limits
@@ -3207,7 +3221,13 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 	if id == c.rootID && !c.rootAfter.IsZero() && (at.IsZero() || at.Before(c.rootAfter)) {
 		return
 	}
-	a.Note(at)
+	if kind == "token_usage_record" {
+		f.spend.observe(&f.jsonl, &a.Usage, responseReport(str(p["response_id"]), codexTokensOf(p["usage"]), codexTokensOf(p["thread_token_usage"])), "")
+		return
+	}
+	if kind != "event_msg" || str(p["type"]) != "token_count" {
+		a.Note(at)
+	}
 	if kind == "response_item" {
 		if isCodexCompactionOutput(o) {
 			return
@@ -3357,6 +3377,10 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 		c.endTurn(f, a, pt, str(p["turn_id"]), at, obj(p["error"]))
 	case "token_count":
 		info := obj(p["info"])
+		if !f.spend.observe(&f.jsonl, &a.Usage, countReport(ordinal, codexTokensOf(info["last_token_usage"]), codexTokensOf(info["total_token_usage"])), codexModelOf(info)) {
+			return
+		}
+		a.Note(at)
 		lastTotal, hasLastTotal := nested(info, "last_token_usage", "total_tokens").(float64)
 		if hasLastTotal {
 			a.Usage.Context = int(lastTotal)
@@ -3366,7 +3390,6 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 		if window, ok := info["model_context_window"].(float64); ok {
 			a.Usage.Window = int(window)
 		}
-		f.spend.observe(&a.Usage, codexTokensOf(info["total_token_usage"]), codexTokensOf(info["last_token_usage"]), codexModelOf(info))
 		// Codex reports its account windows natively, no statusLine.
 		if limits := usage.CodexLimits(p["rate_limits"], at); len(limits) > 0 {
 			a.Usage.Limits = limits

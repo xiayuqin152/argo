@@ -73,6 +73,7 @@ type Request struct {
 	TTFTKnown bool
 	// Clock skew is clamped for the aggregate, never for a measured speed.
 	startClamped, endClamped bool
+	reportedOutput           bool // the first response refines the provisional token_count time
 
 	// Only the first transcript's request enters the aggregates. A fork
 	// keeps its own timings and counters in case that transcript goes away.
@@ -194,6 +195,24 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 	assignedID := false
 	if ev.Total > 0 {
 		known := st.totals[ev.Total]
+		if ev.ReplacePending && known != nil {
+			// Only this transcript's provisional measurement was disproved.
+			// Other copies may still own a valid response with that ID.
+			m.removeRequests(func(r *Request) bool { return r == known })
+			if st.latest == known {
+				st.latest = nil
+			}
+			if st.dispatchCall == known {
+				st.dispatch, st.dispatchClamped, st.dispatchCall = known.Start, known.startClamped, nil
+			}
+			for turn, first := range st.turns {
+				if first == known {
+					st.turns[turn] = nil
+				}
+			}
+			delete(st.totals, ev.Total)
+			known = nil
+		}
 		switch {
 		case known == nil && ev.RepeatedTotal:
 			// The scanner still knows this expired call. Replaying it at
@@ -201,6 +220,19 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 			return
 		case ev.Key == "" && known != nil:
 			key = known.key
+			if !ev.MatchesResponse(key.id) {
+				// Only equal amounts with distinct IDs need a lookup
+				// beyond the latest call. An older one may have expired.
+				for k, req := range m.requests {
+					if k.scope == engine && ev.MatchesResponse(k.id) && req.from(src) != nil {
+						key = k
+						break
+					}
+				}
+				if key == known.key {
+					return
+				}
+			}
 		case ev.Key == "":
 			key = requestKey{scope: src, total: ev.Total}
 		case known != nil && known.key.id == "":
@@ -244,7 +276,7 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 			// A late cache split can refine a charge without advancing
 			// completion or consuming a subsequent dispatch.
 			refinesTime = st.dispatchCall == r && ev.Quality >= r.Quality &&
-				(assignedID && ev.ReportedOutput || counts.Quality > r.Quality || counts.Output > r.Output)
+				(ev.ReportedOutput && !r.reportedOutput || counts.Quality > r.Quality || counts.Output > r.Output)
 			r.UsageCounters = counts
 		} else {
 			// Claude split lines report independent counters.
@@ -271,8 +303,11 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 		}
 		m.add(r)
 	}
+	r.reportedOutput = r.reportedOutput || ev.ReportedOutput
 	st.updateLatest(r, now)
-	if ev.Total > 0 {
+	// A late correction by ID must not redirect the next anonymous
+	// token_count away from a newer call with the same amount.
+	if ev.Total > 0 && (!ev.RepeatedTotal || assignedID) {
 		if st.totals == nil {
 			st.totals = make(map[int64]*Request)
 		}

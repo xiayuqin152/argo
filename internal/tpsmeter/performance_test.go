@@ -120,6 +120,171 @@ func TestPerformanceLatestMeasurements(t *testing.T) {
 	wantPerformance(t, s, "codex", path, stamp, Performance{})
 }
 
+func TestCodexAnonymousTiming(t *testing.T) {
+	s, _, path := codexPerformanceRig(t)
+	start := codex(0, "event_msg", line{"type": "task_started"})
+	parts := line{"input_tokens": 50, "output_tokens": 100}
+	count := codex(4, "event_msg", line{"type": "token_count", "info": line{"last_token_usage": parts, "total_token_usage": parts}})
+	response := func(sec float64) line {
+		return codex(sec, "token_usage_record", line{"usage": parts, "thread_token_usage": parts})
+	}
+	check := func(speed float64) {
+		t.Helper()
+		h := s.History(t.Context(), HistoryQuery{Range: time.Minute, Step: time.Second, Since: at(0)})
+		if h.Stats.Requests != 1 || h.Stats.Output != 100 {
+			t.Fatalf("history=%+v", h.Stats)
+		}
+		wantPerformance(t, s, "codex", path, performanceStamp(t, path), Performance{OutputPerSecond: speed})
+	}
+	write(t, path, start, count)
+	check(25)
+	write(t, path, response(5), response(6))
+	check(20) // Only the first response refines the provisional end.
+}
+
+func TestCodexResponseAttribution(t *testing.T) {
+	a := line{"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 4}
+	b := line{"input_tokens": 7, "output_tokens": 1}
+	both := line{"input_tokens": 17, "output_tokens": 3}
+	count := func(seq int, last, sum line) line {
+		r := codex(float64(seq), "event_msg", line{"type": "token_count", "info": line{"last_token_usage": last, "total_token_usage": sum}})
+		r["ordinal"] = seq
+		return r
+	}
+	response := func(sec float64, id string, last, sum line) line {
+		return codex(sec, "token_usage_record", line{"response_id": id, "usage": last, "thread_token_usage": sum})
+	}
+	// A response received before its prefix must agree with the later count.
+	early := transcript(t, "early.jsonl", response(1, "wrong", b, line{"input_tokens": 16, "output_tokens": 4}),
+		count(2, a, a), count(3, b, both), response(4, "right", b, both))
+	m := NewMeter()
+	feed(t, m, "codex", early, at(10))
+	if m.Len() != 2 || m.requests[requestKey{"codex", "right", 0}] == nil || m.requests[requestKey{"codex", "wrong", 0}] != nil {
+		t.Fatalf("unconfirmed response retained: %+v", m.requests)
+	}
+	// Equal amounts with independent IDs. Only the first call is corrected.
+	equal := transcript(t, "equal.jsonl", count(1, a, a), response(2, "a", a, a), response(3, "b", a, a),
+		count(4, a, a), count(1, line{"cached_input_tokens": 0}, nil))
+	m = NewMeter()
+	feed(t, m, "codex", equal, at(10))
+	first, second := m.requests[requestKey{"codex", "a", 0}], m.requests[requestKey{"codex", "b", 0}]
+	if m.Len() != 2 || first == nil || second == nil || first.CacheRead != 0 || second.CacheRead != 4 {
+		t.Fatalf("wrong correction: first=%+v second=%+v", first, second)
+	}
+}
+
+func TestCodexLateResponseOwnership(t *testing.T) {
+	s, clock, path := codexPerformanceRig(t)
+	stats, err := usagestats.New(usagestats.Options{Homes: s.opts.Homes(), Now: clock.now, StateFile: filepath.Join(t.TempDir(), "stats.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stats.Close()
+	paths := []string{path, filepath.Join(filepath.Dir(path), "rollout-copy.jsonl"), filepath.Join(filepath.Dir(path), "rollout-other.jsonl")}
+	call := line{"input_tokens": 10, "output_tokens": 2}
+	for i, source := range []string{"p", "p", "q"} {
+		write(t, paths[i], codex(0, "session_meta", line{"model": "A", "model_provider": source}),
+			codex(1, "event_msg", line{"type": "token_count", "info": line{"last_token_usage": call, "total_token_usage": call}}))
+	}
+	check := func(n int64) {
+		t.Helper()
+		if err := stats.Scan(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		daily := stats.Summary(1).Today
+		session, err := stats.UsageOfFiles("codex", paths)
+		h := s.History(t.Context(), HistoryQuery{Range: time.Minute, Step: time.Second, Since: at(0)})
+		if err != nil || daily.Requests != n || daily.Total != n*12 || session.Bucket != daily || int64(h.Stats.Requests) != n || h.Stats.Output != 2*n {
+			t.Fatalf("daily=%+v session=%+v live=%+v err=%v", daily, session.Bucket, h.Stats, err)
+		}
+	}
+	check(3)
+	for _, p := range paths {
+		write(t, p, codex(2, "token_usage_record", line{"response_id": "same", "usage": call, "thread_token_usage": call}))
+	}
+	check(2)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	paths = paths[1:]
+	check(2)
+}
+
+func TestCodexAnonymousReplayAndResponseOnlySources(t *testing.T) {
+	t.Run("three anonymous replays stay three", func(t *testing.T) {
+		s, clock, path := codexPerformanceRig(t)
+		stats, err := usagestats.New(usagestats.Options{Homes: s.opts.Homes(), Now: clock.now, StateFile: filepath.Join(t.TempDir(), "stats.json")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stats.Close()
+		a := line{"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 4, "cache_write_input_tokens": 2}
+		b := line{"input_tokens": 7, "output_tokens": 1, "cached_input_tokens": 3, "cache_write_input_tokens": 1}
+		count := func(sec float64, last, sum line) line {
+			return codex(sec, "event_msg", line{"type": "token_count", "info": line{"last_token_usage": last, "total_token_usage": sum}})
+		}
+		first, second, third := count(1, a, a), count(2, b, line{"total_tokens": 20}), count(3, b, line{"total_tokens": 28})
+		write(t, path, codex(0, "session_meta", line{"model": "A"}), first, second, third)
+		check := func() {
+			t.Helper()
+			if err := stats.Scan(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			daily := stats.Summary(1).Today
+			session, err := stats.UsageOfFiles("codex", []string{path})
+			h := s.History(t.Context(), HistoryQuery{Range: time.Minute, Step: time.Second, Since: at(0)})
+			if err != nil || daily.Requests != 3 || daily.Total != 28 || session.Bucket != daily || h.Stats.Requests != 3 || h.Stats.Output != 4 {
+				t.Fatalf("daily=%+v session=%+v live=%+v err=%v", daily, session.Bucket, h.Stats, err)
+			}
+		}
+		check()
+		write(t, path, first, second, third)
+		check()
+	})
+
+	t.Run("response-only attribution vs datasource gaps", func(t *testing.T) {
+		s, clock, path := codexPerformanceRig(t)
+		stats, err := usagestats.New(usagestats.Options{Homes: s.opts.Homes(), Now: clock.now, StateFile: filepath.Join(t.TempDir(), "stats.json")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stats.Close()
+		call := line{"input_tokens": 10, "output_tokens": 2}
+		// 1. Response-only with thread total + declared model, no response_id:
+		// reliably deduplicated within one file, but cross-file copies lack an ID.
+		copyPath := filepath.Join(filepath.Dir(path), "rollout-anon-copy.jsonl")
+		anonResp := codex(2, "token_usage_record", line{"usage": call, "thread_token_usage": call})
+		write(t, path, codex(0, "session_meta", line{"model": "A", "model_provider": "p"}), anonResp, anonResp)
+		write(t, copyPath, codex(0, "session_meta", line{"model": "A", "model_provider": "p"}), anonResp)
+		// 2. Response-only without response_id AND without thread total:
+		// unattributable datasource gap -> ignored by both usage and live TPS.
+		gapPath := filepath.Join(filepath.Dir(path), "rollout-gap.jsonl")
+		write(t, gapPath, codex(0, "session_meta", line{"model": "A"}),
+			codex(3, "token_usage_record", line{"usage": call}))
+		// 3. Response-only WITH response_id, WITHOUT thread total:
+		// live TPS can track the ID; usage stats cannot pair without a balance.
+		idOnlyPath := filepath.Join(filepath.Dir(path), "rollout-id-only.jsonl")
+		write(t, idOnlyPath, codex(0, "session_meta", line{"model": "A", "model_provider": "p"}),
+			codex(4, "token_usage_record", line{"response_id": "id-only", "usage": call}))
+		// 4. Response-only WITH thread total, WITHOUT declared model:
+		// live TPS is unpriced and counts it; usage stats holds it pending for model attribution.
+		noModelPath := filepath.Join(filepath.Dir(path), "rollout-no-model.jsonl")
+		write(t, noModelPath, codex(5, "token_usage_record", line{"response_id": "no-model", "usage": call, "thread_token_usage": call}))
+
+		if err := stats.Scan(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		// Usage stats: path (1) + copyPath (1, anonymous cross-file gap) = 2; gapPath/idOnlyPath/noModelPath = 0.
+		if daily := stats.Summary(1).Today; daily.Requests != 2 || daily.Total != 24 {
+			t.Fatalf("usage stats response-only=%+v, want 2 requests / 24 tokens", daily)
+		}
+		// Live TPS: path (1) + copyPath (1) + idOnlyPath (1) + noModelPath (1) = 4; gapPath = 0.
+		if h := s.History(t.Context(), HistoryQuery{Range: time.Minute, Step: time.Second, Since: at(0)}); h.Stats.Requests != 4 || h.Stats.Output != 8 {
+			t.Fatalf("live TPS response-only=%+v, want 4 requests / 8 output", h.Stats)
+		}
+	})
+}
+
 func TestPerformanceCacheCorrection(t *testing.T) {
 	for _, split := range []line{{"cached_input_tokens": 20}, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 150}} {
 		s, _, path := codexPerformanceRig(t)

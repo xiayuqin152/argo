@@ -163,6 +163,208 @@ func TestBudgetProgressCodexSparseTotals(t *testing.T) {
 	}
 }
 
+// Compare the incremental and rebuilt budget against the same native
+// file's day bucket and session. A correction must not move a request.
+func codexBudgetLedger(t *testing.T, bRead string) (func(string), func(int64, int64, int64, int64, float64)) {
+	t.Helper()
+	s := budgetTestServer(t)
+	home := t.TempDir()
+	path := filepath.Join(home, "sessions", "rollout-root.jsonl")
+	m := model.Manifest{ID: store.NewID(), RootSessionID: "root", CWD: home, NativeHome: home, Transcript: path, Profile: model.Profile{Engine: "codex"}, Budget: &model.Budget{Cost: 200}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(home, "config.json")
+	write(t, cfg, `{"usage":{"pricing":{
+		"A":{"input":1000000,"output":2000000,"cache_read":3000000,"cache_write":5000000},
+		"B":{"input":11000000,"output":13000000,"cache_read":`+bRead+`,"cache_write":19000000}
+	}}}`)
+	stats, err := usagestats.New(usagestats.Options{ConfigFile: cfg, StateFile: filepath.Join(home, "usage.json"), Homes: []usagestats.Home{{Engine: "codex", Path: home}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stats.Close)
+	s.BudgetCost = stats.CostByModel
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	appendRecord := budgetRecordWriter(t, path)
+	appendRecord(`{"type":"session_meta","payload":{"id":"root","model":"A"}}`)
+	check := func(requests, total, read, write int64, cost float64) {
+		t.Helper()
+		for pass := 0; pass < 2; pass++ {
+			if pass == 1 {
+				s.agents.forget(nil)
+			}
+			v, err := s.agents.team(m.ID, "")
+			if err != nil || v.Budget == nil || !v.Budget.CostKnown || valueOf(v.Budget.CostUsed) != cost || v.Budget.TokensTotal != total || v.Budget.TokensUsed != total-read {
+				t.Fatalf("pass %d: budget=%+v want %g err=%v", pass, v.Budget, cost, err)
+			}
+		}
+		if err := stats.Scan(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		session, err := stats.UsageOfFiles("codex", []string{path})
+		for _, b := range []usagestats.Bucket{stats.Summary(1).Totals, session.Bucket} {
+			if err != nil || b.Requests != requests || b.Total != total || b.CacheRead != read || b.CacheWrite != write || valueOf(b.Cost) != cost || b.CostPartial {
+				t.Fatalf("bill=%+v want %g err=%v", b, cost, err)
+			}
+		}
+	}
+	return appendRecord, check
+}
+
+// Moving a previously reported hit from A to B changes the price even
+// though the native cumulative token counts do not change.
+func TestBudgetCodexEarlierCacheCorrection(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	appendRecord, check := codexBudgetLedger(t, "23000000")
+	const a = `{"type":"event_msg","ordinal":5,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":7,"cached_input_tokens":5,"cache_write_input_tokens":2},"total_token_usage":{"total_tokens":17}}}}`
+	const b = `{"type":"event_msg","ordinal":7,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":0},"total_token_usage":{"total_tokens":27,"cached_input_tokens":5,"cache_write_input_tokens":2}}}}`
+	appendRecord(a)
+	appendRecord(`{"type":"turn_context","payload":{"model":"B"}}`)
+	appendRecord(b)
+	check(2, 27, 5, 2, 152) // A 42, B 110
+	const fix = `{"type":"event_msg","ordinal":5,"payload":{"type":"token_count","info":{"last_token_usage":{"cached_input_tokens":0},"total_token_usage":{"total_tokens":17}}}}`
+	appendRecord(fix)
+	check(2, 27, 5, 2, 202) // A 32, B 170
+	appendRecord(a)
+	appendRecord(b)
+	check(2, 27, 5, 2, 202)
+	// A cumulative reading below the current prefix becomes usable
+	// when the downward correction to that prefix arrives.
+	appendRecord(strings.Replace(fix, `"cached_input_tokens":0`, `"cached_input_tokens":5`, 1))
+	appendRecord(strings.Replace(b, `"cached_input_tokens":5`, `"cached_input_tokens":3`, 1))
+	appendRecord(fix)
+	check(2, 27, 3, 2, 178) // A 32, B 146
+}
+
+func TestBudgetCodexLateResponse(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	appendRecord, check := codexBudgetLedger(t, "17000000")
+	const a = `{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":2},"total_token_usage":{"total_tokens":12}}}}`
+	const b = `{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":7,"output_tokens":1,"cached_input_tokens":3,"cache_write_input_tokens":1},"total_token_usage":{"total_tokens":20}}}}`
+	const late = `{"type":"token_usage_record","payload":{"response_id":"first","usage":{"input_tokens":10,"output_tokens":2,"cached_input_tokens":4,"cache_write_input_tokens":2},"thread_token_usage":{"total_tokens":12}}}`
+	appendRecord(a)
+	appendRecord(`{"type":"turn_context","payload":{"model":"B"}}`)
+	appendRecord(b)
+	appendRecord(strings.Replace(b, "20", "28", 1))
+	check(3, 28, 6, 2, 246)
+	appendRecord(late)
+	check(3, 28, 10, 4, 262)
+	appendRecord(late)
+	appendRecord(a)
+	appendRecord(b)
+	check(3, 28, 10, 4, 262)
+}
+
+func TestBudgetCodexBackfillAndSubagentSplitDays(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	const yesterday = "2026-11-01T23:59:50Z"
+	const today = "2026-11-02T00:00:10Z"
+	now := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name          string
+		first, second string
+	}{
+		{"input then output", `{"input_tokens":10}`, `{"output_tokens":2}`},
+		{"output then input", `{"output_tokens":2}`, `{"input_tokens":10}`},
+	} {
+		t.Run("backfill "+tc.name, func(t *testing.T) {
+			appendRecord, check := codexBudgetLedger(t, "17000000")
+			appendRecord(`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":12},"total_token_usage":{"total_tokens":12}}}}`)
+			appendRecord(`{"type":"turn_context","payload":{"model":"B"}}`)
+			appendRecord(`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":7,"output_tokens":1,"cached_input_tokens":3,"cache_write_input_tokens":1},"total_token_usage":{"total_tokens":20}}}}`)
+			appendRecord(`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":` + tc.first + `,"total_token_usage":{"total_tokens":12}}}}`)
+			appendRecord(`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":` + tc.second + `,"total_token_usage":{"total_tokens":12}}}}`)
+			// A: 10*1 + 2*2 = 14. B: 3*11 + 1*13 + 3*17 + 1*19 = 116. Total: 130.
+			check(2, 20, 3, 1, 130)
+		})
+	}
+
+	t.Run("derived subagent and split-day budget", func(t *testing.T) {
+		s := budgetTestServer(t)
+		home := t.TempDir()
+		dir := filepath.Join(home, "sessions", "2026", "11", "02")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		rootPath := filepath.Join(dir, "rollout-root.jsonl")
+		childPath := filepath.Join(dir, "rollout-child.jsonl")
+		m := model.Manifest{ID: store.NewID(), RootSessionID: "root", CWD: home, NativeHome: home,
+			Transcript: rootPath, Profile: model.Profile{Engine: "codex"}, Budget: &model.Budget{Cost: 150}}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		cfg := filepath.Join(home, "config.json")
+		write(t, cfg, `{"usage":{"pricing":{
+			"A":{"input":1000000,"output":2000000,"cache_read":3000000,"cache_write":5000000},
+			"B":{"input":11000000,"output":13000000,"cache_read":17000000,"cache_write":19000000}
+		}}}`)
+		stats, err := usagestats.New(usagestats.Options{
+			ConfigFile: cfg, StateFile: filepath.Join(home, "usage.json"),
+			Homes: []usagestats.Home{{Engine: "codex", Path: home}}, Location: time.UTC, Now: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(stats.Close)
+		s.BudgetCost = stats.CostByModel
+
+		// Root: call 1 on yesterday (A: 4*1 + 2*2 + 4*3 + 2*5 = 30), call 2 on today (B: 3*11 + 1*13 + 3*17 + 1*19 = 116) -> 146.
+		parentCall := `{"type":"event_msg","ordinal":2,"timestamp":"` + yesterday + `","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":2,"cached_input_tokens":4,"cache_write_input_tokens":2},"total_token_usage":{"total_tokens":12}}}}`
+		rootToday := `{"type":"event_msg","ordinal":12,"timestamp":"` + today + `","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":7,"output_tokens":1,"cached_input_tokens":3,"cache_write_input_tokens":1},"total_token_usage":{"total_tokens":20}}}}`
+		write(t, rootPath, strings.Join([]string{
+			`{"type":"session_meta","timestamp":"` + yesterday + `","payload":{"id":"root","model":"A"}}`,
+			parentCall,
+			`{"type":"turn_context","timestamp":"` + today + `","payload":{"model":"B"}}`,
+			rootToday, "",
+		}, "\n"))
+
+		// Child subagent inherits parentCall (ordinal 2 < 10, must be excluded) and runs two local B calls across days,
+		// with a late cache-write/read correction arriving today for yesterday's child call (ordinal 10).
+		childYesterday := `{"type":"event_msg","ordinal":10,"timestamp":"` + yesterday + `","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":7,"output_tokens":1},"total_token_usage":{"total_tokens":8}}}}`
+		childToday := `{"type":"event_msg","ordinal":11,"timestamp":"` + today + `","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":7,"output_tokens":1,"cached_input_tokens":3,"cache_write_input_tokens":1},"total_token_usage":{"total_tokens":16}}}}`
+		childLateFix := `{"type":"event_msg","ordinal":10,"timestamp":"` + today + `","payload":{"type":"token_count","info":{"last_token_usage":{"cached_input_tokens":3,"cache_write_input_tokens":1},"total_token_usage":{"total_tokens":8}}}}`
+		write(t, childPath, strings.Join([]string{
+			`{"type":"session_meta","timestamp":"` + yesterday + `","payload":{"id":"child","parent_thread_id":"root","model":"B","subagent_history_start_ordinal":10}}`,
+			parentCall, childYesterday, childToday, childLateFix, "",
+		}, "\n"))
+
+		for pass := 0; pass < 2; pass++ {
+			if pass == 1 {
+				s.agents.forget(nil)
+			}
+			v, err := s.agents.team(m.ID, "")
+			if err != nil || v.Budget == nil || !v.Budget.CostKnown || valueOf(v.Budget.CostUsed) != 146 || v.Budget.TokensTotal != 20 || len(v.Budget.Exceeded) != 0 {
+				t.Fatalf("pass %d: root budget=%+v err=%v", pass, v.Budget, err)
+			}
+		}
+		if err := stats.Scan(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		sum := stats.Summary(2)
+		// Yesterday: root A (30) + child B corrected (116) = 146 (2 requests, 20 tokens).
+		// Today: root B (116) + child B (116) = 232 (2 requests, 16 tokens).
+		if got := sum.Daily[0]; got.Requests != 2 || got.Total != 20 || got.CacheWrite != 3 || valueOf(got.Cost) != 146 {
+			t.Fatalf("yesterday bucket=%+v, want req=2 total=20 write=3 cost=146", got)
+		}
+		if got := sum.Daily[1]; got.Requests != 2 || got.Total != 16 || got.CacheWrite != 2 || valueOf(got.Cost) != 232 {
+			t.Fatalf("today bucket=%+v, want req=2 total=16 write=2 cost=232", got)
+		}
+		childUsage, err := stats.SessionUsage("codex", home, "", "child")
+		if err != nil || childUsage.Requests != 2 || childUsage.Total != 16 || childUsage.CacheRead != 6 || childUsage.CacheWrite != 2 || valueOf(childUsage.Cost) != 232 {
+			t.Fatalf("child session usage=%+v err=%v", childUsage, err)
+		}
+	})
+}
+
 // Picking a new model changes the current model immediately. Only tokens
 // consumed after the switch should be billed at the new rate.
 func TestBudgetProgressModelSwitch(t *testing.T) {

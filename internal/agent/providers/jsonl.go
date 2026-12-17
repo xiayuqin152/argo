@@ -284,6 +284,10 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 		case len(bytes.TrimSpace(line)) > 0:
 			f.recordStart = f.offset - size
 			if err := visit(line); err != nil {
+				if errors.Is(err, errTruncated) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					f.offset -= size
+					return err
+				}
 				if errors.Is(err, errStopScan) {
 					f.offset -= size
 					return f.err()

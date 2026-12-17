@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 )
 
@@ -26,13 +26,13 @@ type SessionUsage struct {
 // sessionFile is one transcript read so far: the scanner continues from its
 // offset, so a growing transcript costs only its new lines.
 type sessionFile struct {
-	mu       sync.Mutex
-	id       transcriptID
-	size     int64
-	mtime    time.Time
-	lastUsed int64
-	scanner  *providers.UsageScanner
-	models   map[string]*aggregateValue
+	mu        sync.Mutex
+	id        transcriptID
+	stamp     providers.TranscriptStamp
+	lastUsed  int64
+	scanner   *providers.UsageScanner
+	models    map[string]*aggregateValue
+	responses map[uint64]model.ModelTokens // only multi-file queries need per-ID deductions
 }
 
 type sessionCache struct {
@@ -96,7 +96,7 @@ func (s *Service) UsageOfFiles(engine string, paths []string) (SessionUsage, err
 	var errs []error
 	seen := make(map[transcriptID]bool, len(paths))
 	var messages map[uint64]bool
-	if engine == "claude" && len(paths) > 1 {
+	if len(paths) > 1 {
 		messages = make(map[uint64]bool)
 	}
 	for _, path := range paths {
@@ -152,7 +152,7 @@ func (c *sessionCache) entry(path string) *sessionFile {
 			delete(c.files, oldestKey)
 		}
 	}
-	f := &sessionFile{size: -1, lastUsed: c.seq}
+	f := &sessionFile{lastUsed: c.seq}
 	c.files[path] = f
 	return f
 }
@@ -179,7 +179,7 @@ func (c *sessionCache) read(engine, path string, seen map[transcriptID]bool, mes
 	}
 	if err != nil {
 		f.id = transcriptID{}
-		f.scanner, f.models, f.size, f.mtime = nil, nil, -1, time.Time{}
+		f.scanner, f.models, f.stamp = nil, nil, providers.TranscriptStamp{}
 		c.dropIfSame(path, f)
 		return nil, err
 	}
@@ -188,19 +188,39 @@ func (c *sessionCache) read(engine, path string, seen map[transcriptID]bool, mes
 		return nil, nil
 	}
 	seen[id] = true
-	if f.id != id || info.Size() != f.size || !info.ModTime().Equal(f.mtime) {
-		if f.id != id || info.Size() <= f.size || info.Size() < f.scanner.Offset() {
+	stamp := providers.StampTranscript(info)
+	indexIDs := messages != nil && engine == "codex"
+	reindex := indexIDs && f.responses == nil
+	if f.id != id || f.stamp != stamp || reindex {
+		if reindex || f.id != id || info.Size() <= f.stamp.Size || info.Size() < f.scanner.Offset() {
 			f.id = id
 			f.scanner = providers.NewUsageScanner(engine, path, 0, "", "")
 			f.models = map[string]*aggregateValue{}
+			f.responses = nil
 		}
 		records, readErr := f.scanner.Read()
 		if errors.Is(readErr, providers.ErrNativeUsageReset) {
 			f.scanner = providers.NewUsageScanner(engine, path, 0, "", "")
 			f.models = map[string]*aggregateValue{}
+			f.responses = nil
 			records, readErr = f.scanner.Read()
 		}
+		if indexIDs && f.responses == nil {
+			f.responses = map[uint64]model.ModelTokens{}
+		}
 		for _, r := range records {
+			if h := r.ResponseHash; h != 0 && f.responses != nil {
+				v := f.responses[h]
+				if p := r.Previous; p != nil {
+					v.Input, v.Output, v.CacheRead, v.CacheWrite = p.Input, p.Output, p.CacheRead, p.CacheWrite
+				}
+				v.Model = r.Model
+				v.Input += r.Input
+				v.Output += r.Output
+				v.CacheRead += r.CacheRead
+				v.CacheWrite += r.CacheWrite
+				f.responses[h] = v
+			}
 			v := f.models[r.Model]
 			if v == nil {
 				v = &aggregateValue{}
@@ -209,9 +229,9 @@ func (c *sessionCache) read(engine, path string, seen map[transcriptID]bool, mes
 			v.addUsage(r)
 		}
 		if readErr == nil {
-			f.size, f.mtime = info.Size(), info.ModTime()
+			f.stamp = stamp
 		} else {
-			f.size, f.mtime = -1, time.Time{}
+			f.stamp = providers.TranscriptStamp{}
 		}
 		err = readErr
 	}
@@ -225,25 +245,34 @@ func (c *sessionCache) read(engine, path string, seen map[transcriptID]bool, mes
 	// SessionTranscripts lists the main transcript first. Deduct later
 	// copies from this query only, leaving each file's cached totals intact.
 	if messages != nil {
+		deduct := func(hash uint64, model string, input, output, read, write int64) {
+			if messages[hash] {
+				deductCall(snap, model, input, output, read, write)
+			}
+			messages[hash] = true
+		}
 		for m := range f.scanner.ClaudeMessages {
-			if !messages[m.Hash] {
-				messages[m.Hash] = true
-				continue
-			}
-			v := snap[m.Model]
-			v.requests--
-			if v.requests == 0 {
-				delete(snap, m.Model)
-				continue
-			}
-			v.input -= m.Input
-			v.output -= m.Output
-			v.cacheRead -= m.CacheRead
-			v.cacheWrite -= m.CacheWrite
-			snap[m.Model] = v
+			deduct(m.Hash, m.Model, m.Input, m.Output, m.CacheRead, m.CacheWrite)
+		}
+		for hash, c := range f.responses {
+			deduct(hash, c.Model, c.Input, c.Output, c.CacheRead, c.CacheWrite)
 		}
 	}
 	return snap, err
+}
+
+func deductCall[K comparable](totals map[K]aggregateValue, key K, input, output, read, write int64) {
+	v := totals[key]
+	v.requests--
+	if v.requests <= 0 {
+		delete(totals, key)
+		return
+	}
+	v.input -= input
+	v.output -= output
+	v.cacheRead -= read
+	v.cacheWrite -= write
+	totals[key] = v
 }
 
 // WithSubagents adds the subagent transcripts that sit next to a Claude main

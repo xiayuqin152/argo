@@ -823,13 +823,8 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 	// classification. A replacement discovered during a read can still change it.
 	checkForks := dedupe.owners == nil
 	merge := func(it scanItem, res scanReadResult) {
-		// Only the last split message fits in the cursor. If an older
-		// message owned by this file resumes, recover its original bucket
-		// and maxima by replaying this file alone.
-		if it.action == actionAppend && !res.reset && !res.interrupted && len(it.prev.IDs) != 0 &&
-			slices.ContainsFunc(res.records, func(r providers.NativeUsage) bool {
-				return !r.Delta && r.Key != "" && dedupe.getOwners()[r.KeyHash()] == it.path
-			}) {
+		// A native ID can refer to a call older than the saved cursor.
+		if it.action == actionAppend && !res.reset && !res.interrupted && dedupe.replayed(it, res) {
 			it.action = actionReset
 			res = readItem(ctx, it)
 			res.reset = true
@@ -1016,6 +1011,33 @@ type scanDedupe struct {
 	owners    map[uint64]string
 }
 
+func (d *scanDedupe) replayed(it scanItem, res scanReadResult) bool {
+	if len(it.prev.IDs)+len(it.prev.Duplicates) == 0 {
+		return false
+	}
+	var copies map[uint64]bool
+	seen := func(hash uint64) bool {
+		owner := d.getOwners()[hash]
+		if owner == it.path {
+			return true
+		}
+		if owner == "" || it.home.Engine != "codex" || len(it.prev.Duplicates) == 0 {
+			return false
+		}
+		// Build once for a batch of copied responses, not once per ID.
+		if copies == nil {
+			copies = make(map[uint64]bool, len(it.prev.Duplicates))
+			for _, id := range it.prev.Duplicates {
+				copies[id.Hash] = true
+			}
+		}
+		return copies[hash]
+	}
+	return slices.ContainsFunc(res.unpaired, seen) || slices.ContainsFunc(res.records, func(r providers.NativeUsage) bool {
+		return r.ClaimsKey() && seen(r.KeyHash())
+	})
+}
+
 // release drops a transcript's ownership before rebuilding it during a scan.
 func (d *scanDedupe) release(path string, st *fileState) {
 	for _, id := range st.IDs {
@@ -1059,6 +1081,7 @@ func (d *scanDedupe) getOwners() map[uint64]string {
 type scanReadResult struct {
 	info           os.FileInfo
 	records        []providers.NativeUsage
+	unpaired       []uint64
 	upstreamErrors []providers.NativeUpstreamError
 	offset         int64
 	model          string
@@ -1133,7 +1156,7 @@ func readItem(ctx context.Context, it scanItem) scanReadResult {
 	reset := false
 	scanner := providers.NewUsageScanner(it.home.Engine, it.path, offset, model, cwd)
 	if codex != nil {
-		scanner.ResumeCodexTotal(*codex, codex.Total > 0)
+		scanner.ResumeCodexTotal(*codex, true)
 	}
 	if claude != nil {
 		scanner.ResumeClaudeMessage(*claude)
@@ -1150,6 +1173,7 @@ func readItem(ctx context.Context, it scanItem) scanReadResult {
 	var res scanReadResult
 	res.info = scanner.FileInfo()
 	res.records = records
+	res.unpaired = scanner.UnpairedCodexIDs()
 	res.upstreamErrors = scanner.UpstreamErrors()
 	res.offset = scanner.Offset()
 	res.model = scanner.Model()
@@ -1300,16 +1324,16 @@ func mergeItem(it scanItem, res scanReadResult, dedupe *scanDedupe, cutoffDay, t
 			if day < cutoffDay || day > todayDay {
 				continue
 			}
-			// Only Claude messages have cross-file owners. Codex adjustments
-			// belong to the same file as their cumulative snapshot.
-			if r.Key != "" {
-				if r.Delta {
-					if dedupe.getOwners()[r.KeyHash()] != it.path {
-						continue
+			if r.ClaimsKey() {
+				if !claim(fileID{Day: day, Hash: r.KeyHash()}) {
+					// A late response ID can reveal a previously anonymous copy.
+					if p := r.Previous; p != nil {
+						deductCall(buckets, aggregateKey{day: day, model: r.Model, cwd: r.CWD}, p.Input, p.Output, p.CacheRead, p.CacheWrite)
 					}
-				} else if !claim(fileID{Day: day, Hash: r.KeyHash()}) {
 					continue
 				}
+			} else if hash := r.KeyHash(); hash != 0 && dedupe.getOwners()[hash] != it.path {
+				continue
 			}
 			addBucket(buckets, day, r)
 		}
@@ -1520,7 +1544,7 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 	if json.Unmarshal(b, &c) != nil || c.Files == nil {
 		return map[string]*fileState{}
 	}
-	if c.Version != cacheVersion && c.Version != 7 && c.Version != 8 {
+	if c.Version < 7 || c.Version > cacheVersion {
 		return map[string]*fileState{}
 	}
 	if c.TZ != tz {
@@ -1534,6 +1558,12 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 		if !sameCut(built, loc, s.now()) {
 			return map[string]*fileState{}
 		}
+	}
+	if c.Version != cacheVersion {
+		// The header needs rewriting even if every Claude cursor is reusable.
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
 	}
 	for path, st := range c.Files {
 		// Older aggregates cannot identify which Codex calls were affected.
