@@ -373,14 +373,55 @@ def scan_staged(root, words):
 
 
 def scan_range(root, rev_range, words):
-    head = rev_range.split("..", 1)[-1] if ".." in rev_range else rev_range
-    raw = git("diff", "--name-only", "--diff-filter=ACMRT", "-z", rev_range, root=root)
-    files = [f for f in raw.decode("utf-8", errors="replace").split("\0") if f]
-    blobs = git_batch(files, head + ":", root=root)
+    if "..." in rev_range:
+        head_ref = rev_range.split("...", 1)[1] or "HEAD"
+    elif ".." in rev_range:
+        head_ref = rev_range.split("..", 1)[1] or "HEAD"
+    else:
+        head_ref = rev_range
+    head = git("rev-parse", "--verify", f"{head_ref}^{{commit}}", root=root).decode("utf-8").strip()
+    raw = git("diff", "--raw", "--no-abbrev", "--diff-filter=ACMRT", "-z", rev_range, root=root)
+    tokens = raw.decode("utf-8", errors="replace").split("\0")
+    entries = []
+    i = 0
+    while i < len(tokens):
+        meta = tokens[i]
+        if not meta:
+            i += 1
+            continue
+        if not meta.startswith(":"):
+            raise RuntimeError(f"unexpected git diff --raw entry: {meta!r}")
+        fields = meta.lstrip(":").split()
+        if len(fields) < 5:
+            raise RuntimeError(f"unexpected git diff --raw entry: {meta!r}")
+        dst_mode, status = fields[1], fields[4]
+        if status.startswith(("R", "C")):
+            if i + 2 >= len(tokens):
+                raise RuntimeError(f"truncated git diff --raw rename/copy entry: {meta!r}")
+            rel = tokens[i + 2]
+            i += 3
+        else:
+            if i + 1 >= len(tokens):
+                raise RuntimeError(f"truncated git diff --raw entry: {meta!r}")
+            rel = tokens[i + 1]
+            i += 2
+        if not rel:
+            raise RuntimeError(f"empty path in git diff --raw entry: {meta!r}")
+        entries.append((rel, dst_mode))
+    blob_files = [rel for rel, mode in entries if mode != "160000"]
+    blobs = git_batch(blob_files, head + ":", root=root)
+    missing = [rel for rel in blob_files if rel not in blobs]
+    if missing:
+        raise RuntimeError(f"missing blob(s) at {head}: {', '.join(missing)}")
     hits = []
-    for rel in files:
-        hits.extend(scan_blob(rel, blobs.get(rel, b""), words))
-    msgs = git("log", "--format=%H%x00%B%x00", rev_range, root=root).decode("utf-8", errors="replace").split("\0")
+    for rel, mode in entries:
+        data = b"" if mode == "160000" else blobs[rel]
+        hits.extend(scan_blob(rel, data, words))
+    log_args = ["log", "--format=%H%x00%B%x00"]
+    if "..." in rev_range:
+        log_args.append("--right-only")
+    log_args.append(rev_range)
+    msgs = git(*log_args, root=root).decode("utf-8", errors="replace").split("\0")
     for i in range(0, len(msgs) - 1, 2):
         sha, body = msgs[i].strip(), msgs[i + 1]
         if sha:

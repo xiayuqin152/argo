@@ -129,6 +129,62 @@ class PrivacyCheckTest(unittest.TestCase):
             git("add", "c.txt")
             git("commit", "-m", "bad")
             self.assertEqual(pc.main(["--root", tmp, "--range", f"{base}..HEAD"]), 1)
+            self.assertEqual(pc.main(["--root", tmp, "--range", f"{base}...HEAD"]), 1)
+            self.assertEqual(pc.main(["--root", tmp, "--range", f"{base}..."]), 1)
+
+            # Cleaning c.txt in the staging index must not hide the leak committed in HEAD
+            # when using open-ended range syntax (base.. / base...).
+            with open(os.path.join(tmp, "c.txt"), "w") as f:
+                f.write("clean in index\n")
+            git("add", "c.txt")
+            self.assertEqual(pc.main(["--root", tmp, "--range", f"{base}.."]), 1)
+            self.assertEqual(pc.main(["--root", tmp, "--range", f"{base}..."]), 1)
+
+            # Malformed range refs fail non-zero rather than silently skipping blobs.
+            with self.assertRaises(subprocess.CalledProcessError):
+                pc.main(["--root", tmp, "--range", f"{base}....HEAD"])
+
+            # Reset index/worktree to clean branch off base for gitlink, rename, and --right-only checks.
+            git("reset", "--hard", base)
+            git("checkout", "-b", "clean-branch")
+            git("update-index", "--add", "--cacheinfo", f"160000,{base},vendor/submod")
+            git("commit", "-m", "add clean gitlink")
+            self.assertEqual(pc.main(["--root", tmp, "--range", f"{base}..HEAD"]), 0)
+            self.assertEqual(pc.main(["--root", tmp, "--range", f"{base}...HEAD"]), 0)
+
+            # A gitlink with a leaky path is still caught via path scanning.
+            git("update-index", "--add", "--cacheinfo", f"160000,{base},vendor/10.20.30.40-submod")
+            git("commit", "-m", "add leaky gitlink path")
+            self.assertEqual(pc.main(["--root", tmp, "--range", f"{base}...HEAD"]), 1)
+
+            # Rename detection (R status in git diff --raw) scans the destination blob at HEAD.
+            git("checkout", "-b", "rename-branch", base)
+            with open(os.path.join(tmp, "r.txt"), "w") as f:
+                f.write("rename me cleanly\n")
+            git("add", "r.txt")
+            git("commit", "-m", "add r")
+            before_rename = subprocess.run(["git", "-C", tmp, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            git("mv", "r.txt", "r_moved.txt")
+            with open(os.path.join(tmp, "r_moved.txt"), "w") as f:
+                f.write("rename me cleanly\nleak 10.20.30.40\n")
+            git("add", "r_moved.txt")
+            git("commit", "-m", "rename with leak")
+            self.assertEqual(pc.main(["--root", tmp, "--range", f"{before_rename}...HEAD"]), 1)
+
+            # Triple-dot ranges scan only right-hand-side commits (--right-only), matching git diff A...B.
+            git("checkout", "-b", "left-leaky", base)
+            with open(os.path.join(tmp, "left.txt"), "w") as f:
+                f.write("left leak 10.99.88.77\n")
+            git("add", "left.txt")
+            git("commit", "-m", "left leak 10.99.88.77")
+            git("checkout", "-b", "right-clean", base)
+            with open(os.path.join(tmp, "right.txt"), "w") as f:
+                f.write("clean right 198.51.100.1\n")
+            git("add", "right.txt")
+            git("commit", "-m", "clean right commit")
+            self.assertEqual(pc.main(["--root", tmp, "--range", "left-leaky...right-clean"]), 0)
+            self.assertEqual(pc.main(["--root", tmp, "--range", "left-leaky..."]), 0)
+            self.assertEqual(pc.main(["--root", tmp, "--range", "right-clean...left-leaky"]), 1)
 
 
 if __name__ == "__main__":

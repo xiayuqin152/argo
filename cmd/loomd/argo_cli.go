@@ -283,7 +283,7 @@ func argoCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return argoAgentQueue(rest[1:], stdout, stderr)
 		}
 	}
-	if group == "agent" && len(rest) > 0 && (rest[0] == "continue" || rest[0] == "fork" && (len(rest) == 1 || strings.HasPrefix(rest[1], "--"))) {
+	if group == "agent" && len(rest) > 0 && (rest[0] == "continue" || rest[0] == "fork" && isArgoSelfFork(rest[1:])) {
 		return agentCLI(rest, stdout)
 	}
 	if group == "workspace" && len(rest) > 0 && (rest[0] == "status" || rest[0] == "notes" || rest[0] == "links") {
@@ -337,6 +337,43 @@ func argoCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		}
 	}
 	return suggestCLIGroupError(args[0], argoCLIGroups())
+}
+
+// isArgoSelfFork reports whether `argo-cli agent fork <args...>` targets the
+// current agent via agentCLI (`agent.fork`) rather than the resource command
+// `POST /api/agents/{id}/fork`. Only flag-only invocations whose flags all
+// belong to agentCLI's flag set route to agentCLI; positional IDs, help flags,
+// unknown flags, and resource-only flags (--mode, --handoff, --hand-off,
+// --data, --file, ...) fall through to argoResource.
+func isArgoSelfFork(args []string) bool {
+	var spec argoCommand
+	found := false
+	for _, cmd := range argoCommands {
+		if cmd.group == "agent" && cmd.action == "fork" {
+			spec = cmd
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	f, _, _, _, _ := argoResourceFlags(spec)
+	pos, err := parseInterleaved(f, args, func(format string, a ...any) error {
+		return usageError(fmt.Errorf(format, a...))
+	})
+	if err != nil || len(pos) > 0 {
+		return false
+	}
+	selfOnly := true
+	f.Visit(func(v *flag.Flag) {
+		switch v.Name {
+		case "prompt", "cli", "readonly", "placement", "json":
+		default:
+			selfOnly = false
+		}
+	})
+	return selfOnly
 }
 
 func argoGroupHelp(group string, w io.Writer) error {
