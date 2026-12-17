@@ -48,7 +48,7 @@ type conditionRequest struct {
 
 func (s *Server) conditionIdentity(info ptyd.Info) terminalAgentIdentity {
 	if m := agentOf(info); m != nil {
-		if man, err := s.agents.manifest(m.Run); err == nil {
+		if man, err := s.agents.manifest(m.Run); err == nil && m.matchesLaunch(info.WS, man) {
 			return managedOrigin(man)
 		}
 	} else if u := s.unmanagedOf(info); u != nil {
@@ -85,10 +85,15 @@ func (s *Server) postConditionWake(w http.ResponseWriter, r *http.Request, text 
 		return
 	}
 	var origin terminalAgentIdentity
+	var destination deliveryDestination
 	if m := agentOf(source); m != nil {
-		origin, err = s.captureManagedOrigin(m.Run)
+		origin, err = s.captureManagedTerminalOrigin(source, m)
 	} else {
-		origin, err = s.captureTerminalOrigin(source.ID, cliCallerFrom(r.Context()).Peer)
+		var u *terminalUnmanaged
+		u, destination, err = s.captureTerminalUnmanaged(source.ID, cliCallerFrom(r.Context()).Peer)
+		if err == nil {
+			origin = u.identity
+		}
 	}
 	if err != nil {
 		fail(w, err)
@@ -108,7 +113,7 @@ func (s *Server) postConditionWake(w http.ResponseWriter, r *http.Request, text 
 			return
 		}
 	}
-	it, err := s.wakes.addCondition(source.ID, origin, text, c, now)
+	it, err := s.wakes.addCondition(source.ID, origin, destination, text, c, now)
 	if err != nil {
 		queueFail(w, err)
 		return
@@ -122,7 +127,7 @@ func conditionPending(it terminalWake) bool {
 
 // Lock order: wake.writeMu -> run queue.mu. Ordinary queue additions only
 // read wake.mu, so concurrent timed/conditional additions share one budget.
-func (h *terminalWakes) addCondition(id string, origin terminalAgentIdentity, text string, c wakeCondition, now time.Time) (terminalWake, error) {
+func (h *terminalWakes) addCondition(id string, origin terminalAgentIdentity, destination deliveryDestination, text string, c wakeCondition, now time.Time) (terminalWake, error) {
 	text, err := checkQueueText(text)
 	if err != nil {
 		return terminalWake{}, err
@@ -161,7 +166,7 @@ func (h *terminalWakes) addCondition(id string, origin terminalAgentIdentity, te
 	if n >= agentPendingMax {
 		return terminalWake{}, invalid("Agent 待发消息最多 %d 条", agentPendingMax)
 	}
-	it := terminalWake{ID: "cw-" + queueID(), Terminal: id, Origin: origin, Text: text, Source: conditionSource, CreatedAt: now, Status: "observing", Condition: c}
+	it := terminalWake{ID: "cw-" + queueID(), Terminal: id, Origin: origin, Destination: destination, Text: text, Source: conditionSource, CreatedAt: now, Status: "observing", Condition: c}
 	it.Condition.Content = conditionContent(it)
 	if err := h.save(append(items, it), now); err != nil {
 		return terminalWake{}, err
@@ -187,8 +192,8 @@ func (h *terminalWakes) conditionCount(run string) int {
 
 // Source can be busy, but its terminal/workspace/native identity must remain
 // the one that created the wait. Target replacement ends observation too.
-func (s *Server) conditionSource(it terminalWake, ready bool) error {
-	if it.Condition.Content != conditionContent(it) {
+func (s *Server) conditionSource(it *terminalWake) error {
+	if it.Condition.Content != conditionContent(*it) {
 		return errConditionContent
 	}
 	info, err := s.PTY.Get(it.Terminal)
@@ -196,13 +201,13 @@ func (s *Server) conditionSource(it terminalWake, ready bool) error {
 		return errWakeClosed
 	}
 	info = s.resolveExternalTerminal(info, it.Condition.Workspace)
-	if info.WS != it.Condition.Workspace || !it.Origin.Matches(s.conditionIdentity(info)) {
+	if info.WS != it.Condition.Workspace {
 		return errWakeOrigin
 	}
-	if !ready {
-		return nil
-	}
 	if m := agentOf(info); m != nil {
+		if !it.Origin.Matches(s.conditionIdentity(info)) {
+			return errWakeOrigin
+		}
 		v, err := s.agents.team(m.Run, info.ID)
 		if err != nil {
 			return err
@@ -222,8 +227,15 @@ func (s *Server) conditionSource(it terminalWake, ready bool) error {
 		if held || why != "" {
 			return errHeld{"先处理源 Agent 已有的消息或打断，条件结果继续等待"}
 		}
-	} else if u := s.unmanagedOf(info); u == nil || u.State != "done" || u.Ask != nil {
-		return errHeld{"源 Agent 正忙或在等你，条件结果继续等待"}
+	} else {
+		u, native := s.readUnmanagedTerminal(context.Background(), info)
+		body := terminalInput{origin: it.Origin, destination: &it.Destination}
+		if !body.matchesUnmanaged(u, native) {
+			return errWakeOrigin
+		}
+		if u.State != string(state.Done) || u.Ask != nil {
+			return errHeld{"源 Agent 正忙或在等你，条件结果继续等待"}
+		}
 	}
 	if !s.composerIdle(info.ID, model.Profile{Engine: it.Origin.Engine}) {
 		return errHeld{"源 Agent 输入框有内容或对话框，条件结果继续等待"}

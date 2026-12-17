@@ -158,7 +158,7 @@ func TestConditionalWakeLifecycle(t *testing.T) {
 				resolved := e.s.wakes.list(source.ID)[0].Condition.ResolvedAt
 				wakeCommand(t, e, source.ID, "work")
 				waitUnmanaged(t, e, source.ID, func(u *terminalUnmanaged) bool { return u.State == "working" })
-				if err := e.s.conditionSource(e.s.wakes.list(source.ID)[0], true); err == nil {
+				if err := e.s.conditionSource(&e.s.wakes.list(source.ID)[0]); err == nil {
 					t.Fatal("busy source accepted for automatic input")
 				}
 				e.s.wakes.deliverDue(resolved.Add(terminalWakeHistoryTTL - time.Second))
@@ -202,7 +202,7 @@ func TestConditionalWakeLifecycle(t *testing.T) {
 			if mode == "source-question" {
 				wakeCommand(t, e, source.ID, "ask")
 				waitUnmanaged(t, e, source.ID, func(u *terminalUnmanaged) bool { return u.State == "waiting" })
-				if err := e.s.conditionSource(e.s.wakes.list(source.ID)[0], true); err == nil {
+				if err := e.s.conditionSource(&e.s.wakes.list(source.ID)[0]); err == nil {
 					t.Fatal("question accepted for automatic input")
 				}
 				e.s.wakes.deliverDue(time.Now())

@@ -273,7 +273,10 @@ func (t hostedDeliveryTarget) writeInput(body terminalInput) (err error) {
 var _ inputDeliveryTarget = argoDeliveryTarget{}
 var _ inputDeliveryTarget = hostedDeliveryTarget{}
 
-func wakeRefusedAfterPaste(err error) bool {
+// A lost acknowledgement or failure between paste and Enter can leave
+// text in the composer. Keep a receipt instead of pasting it again.
+func wakeMayHaveWritten(err error) bool {
 	var refused refusal
-	return errors.As(err, &refused) && refused.stage == errAgentWaitingEnter
+	var pasted postPasteErr
+	return uncertainInput(err) || errors.As(err, &pasted) || errors.As(err, &refused) && refused.stage == errAgentWaitingEnter
 }

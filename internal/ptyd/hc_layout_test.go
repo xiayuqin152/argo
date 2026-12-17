@@ -176,6 +176,32 @@ func TestHCLayoutMatchingTitleRejectsOlderSnapshot(t *testing.T) {
 	}
 }
 
+func TestHCLayoutTitleAcrossAgentHandoff(t *testing.T) {
+	var term *terminal
+	current := json.RawMessage(`{"run":"r","launch":"new"}`)
+	s, _ := newHCReadoptServer(t, hcRPCScript{
+		"terminal.get": func(json.RawMessage) any {
+			term.mu.Lock()
+			term.meta.Agent = current // same terminal, new launch during the RPC
+			term.mu.Unlock()
+			return herdrcore.Terminal{Address: "a", State: "live", CreatedMs: 1,
+				Labels: buildHCLabels("inst", sessionStartSpec{ID: "a"})}
+		},
+	}.peer(t).dial(t))
+	term = bindLayoutTerminal(t, s, "a", false)
+	term.meta.Agent = json.RawMessage(`{"run":"r","launch":"old"}`)
+	events := make(chan Event, 2)
+	s.subs = map[chan Event]net.Conn{events: nil}
+	b := s.backend.(*hcBackend)
+	for _, title := range []string{"before", "after"} {
+		b.lastDocTitle = map[string]string{"a": title}
+		b.publishDocTitle(hcDocTitle{addr: "a", title: title})
+	}
+	if ev := awaitHC(t, events, "current launch title"); ev.Title != "after" || !bytes.Equal(ev.Agent, current) {
+		t.Fatalf("unexpected title after handoff: %q agent=%s", ev.Title, ev.Agent)
+	}
+}
+
 func TestHCLayoutReusedAddressOnRetry(t *testing.T) {
 	for _, op := range []string{"rename", "exit"} {
 		t.Run(op, func(t *testing.T) {

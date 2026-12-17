@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/ptyd"
 )
 
@@ -130,6 +131,74 @@ func TestSignalWatchCancelledBeforeAttach(t *testing.T) {
 	s.bg.Wait()
 	if seen.ok || len(s.signalWatch) != 0 {
 		t.Fatalf("cancelled reader reported signals or leaked a watch: %+v, %d watches", seen, len(s.signalWatch))
+	}
+}
+
+func TestSignalWatchExitTailAcrossReaders(t *testing.T) {
+	s, info, _ := orderedCardFixture(t)
+	e := s.agents.runs["r"]
+	e.manifest.Profile.Engine = "other"
+	e.snap = model.Snapshot{Revision: "finished", ProcessExited: true}
+	info.Agent = []byte(`{"run":"r","engine":"other"}`)
+	info.OutputAt = time.Now()
+	end := int64(100 + len(capWorking))
+	final := end + int64(len(capDone+capIdle))
+	frames := []fakeStreamFrame{
+		{event: &ptyd.Event{Type: "snapshot", Offset: 100, Prefix: 1, End: &end, OutputEndSupported: true}},
+		{data: []byte(" " + capWorking)},
+		{event: &ptyd.Event{Type: "exit"}},
+		{data: []byte(capDone[:3])}, {data: []byte(capDone[3:])},
+		{data: []byte(capIdle)}, // an idle redraw keeps the same completion
+	}
+	complete := &ptyd.Event{Type: "output-end", End: &final}
+	for _, marker := range []*ptyd.Event{nil, {Type: "output-error"}, {Type: "output-end"}, {Type: "output-end", End: &end}, complete} {
+		w := &signalWatch{ready: make(chan struct{})}
+		s.signalWatch = map[string]*signalWatch{info.ID: w}
+		i := 0
+		w.follow(func([]byte) ([]byte, *ptyd.Event, error) {
+			if i == len(frames) {
+				if got := s.terminalSignals(info.ID, "", false); got.status.State != "working" {
+					t.Fatalf("published an unconfirmed tail: %+v", got)
+				}
+				if marker == nil {
+					return nil, nil, io.EOF
+				}
+				return nil, marker, nil
+			}
+			fr := frames[i]
+			i++
+			return fr.data, fr.event, nil
+		}, func() ptyd.Info { return info })
+		s.dropSignals(info.ID, w)
+		if marker != complete && (w.signals.ok || s.completedSignals(info.ID).ok) {
+			t.Fatalf("incomplete output survived detach: %+v", marker)
+		}
+	}
+	// The runtime exited while a detail reader held an earlier List.
+	if v, _, err := s.agents.teamWithInfo("r", info.ID, &info, 1, false); err != nil || v.State != "done" || v.StateStartedAt.IsZero() {
+		t.Fatalf("detail missed the completion: %v, %v", v.View, err)
+	}
+	info.Alive = false
+	var ev agentEvent
+	_, _, err := s.agents.teamWithEvent(t.Context(), "r", info.ID, &info, 1, false, &ev)
+	if err != nil || ev.State != "done" || ev.at.IsZero() || ev.notification().DoneOffset != end+1 || len(s.signalWatch) != 0 {
+		t.Fatalf("event after detail: %+v, %v", ev, err)
+	}
+}
+
+func TestSignalWatchExitRedraw(t *testing.T) {
+	info := ptyd.Info{ID: "term", OutputAt: time.Now().Add(-time.Minute)}
+	for _, redraw := range []string{capIdle, capDone} {
+		end, final := int64(len(capDone)), int64(len(capDone+redraw))
+		s := readSignalFrames(info,
+			fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", End: &end, OutputEndSupported: true}},
+			fakeStreamFrame{data: []byte(capDone)},
+			fakeStreamFrame{event: &ptyd.Event{Type: "exit"}},
+			fakeStreamFrame{data: []byte(redraw)},
+			fakeStreamFrame{event: &ptyd.Event{Type: "output-end", End: &final}})
+		if st := s.completedSignals(info.ID).status; st.DoneOffset != 1 || !st.At.Equal(info.OutputAt) {
+			t.Fatalf("exit redraw %q redated a completion from before reset: %+v", redraw, st)
+		}
 	}
 }
 
@@ -451,4 +520,33 @@ func TestProgramStatusPostReadyGapClearsSecondary(t *testing.T) {
 		_, w := sig.secondaryWorking()
 		return sig.status.State == "" && !w
 	})
+}
+
+func TestSignalWatchAgentSwitch(t *testing.T) {
+	info := ptyd.Info{ID: "term", Alive: true, NotifyAt: time.Now()}
+	snap := fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", End: new(int64)}}
+	for _, event := range []string{"agent-released", "agent-attached"} {
+		boundary := fakeStreamFrame{event: &ptyd.Event{Type: event, ID: info.ID}}
+		for _, cut := range []int{len(capWorking), 8} {
+			s := readSignalFrames(info, snap, fakeStreamFrame{data: []byte(capWorking[:cut])},
+				boundary, fakeStreamFrame{data: []byte(capWorking[cut:])})
+			if at := s.agents.permissionAnsweredAt(info.ID, time.Time{}, false); !at.IsZero() {
+				t.Errorf("%s after byte %d retained an earlier working report", event, cut)
+			}
+		}
+	}
+
+	// A gap can rewind the replay across the last binding. Old secondary
+	// jobs and notifications must not shadow the next CLI's own report.
+	const old = capNotify + "\x1b]7501;state=blocked:id=old\x07"
+	end := int64(len(old))
+	s := readSignalFrames(info, snap, fakeStreamFrame{data: []byte(old)},
+		fakeStreamFrame{event: &ptyd.Event{Type: "agent-attached"}},
+		fakeStreamFrame{event: &ptyd.Event{Type: "gap"}},
+		fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", End: &end}},
+		fakeStreamFrame{data: []byte(old + capWorking)})
+	got := s.terminalSignals(info.ID, "", false)
+	if got.hasSecondaryBlock || !got.notifyAt.IsZero() || got.status.State != "working" || got.status.Replayed {
+		t.Errorf("signals after a replay across the handoff: %+v", got)
+	}
 }

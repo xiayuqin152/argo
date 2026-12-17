@@ -1562,12 +1562,18 @@ func (s *Server) applyHerdrAppTitleEvent(ev ptyd.Event) {
 	if title != "" && (model.OneLine(title) != title || len([]rune(title)) > 200) {
 		return
 	}
-	if meta := agentOf(info); meta != nil {
-		m, _, _, err := s.agents.rename(meta.Run, title, false)
+	meta := agentOf(info)
+	if len(ev.Agent) != 0 {
+		from := parseAgentMeta(ev.Agent)
+		if from == nil || meta == nil || from.Run != meta.Run || from.Launch != meta.Launch {
+			return
+		}
+	}
+	if meta != nil {
+		m, _, _, err := s.agents.renameFrom(meta.Run, title, false, &info)
 		if err != nil {
 			return
 		}
-		s.cancelManagedNativeTitle(m.ID)
 		s.agents.renamedSource(m.ID)
 		return
 	}
@@ -1659,7 +1665,7 @@ type terminalInput struct {
 	origin      terminalAgentIdentity
 	waitAfter   time.Time
 	errorAt     time.Time // automatic upstream retry; zero for ordinary wakes
-	retryDest   deliveryDestination
+	destination *deliveryDestination
 	compact     bool               // 「现在压缩」 of a hand-started CLI (terminal_compact.go)
 	modelSwitch *modelSwitchTarget // in-place /model switch of a hand-started Claude (agent_model.go)
 }
@@ -1874,7 +1880,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 				if err != nil {
 					return err
 				}
-				if !body.origin.Matches(managedOrigin(man)) {
+				if !m.matchesLaunch(info.WS, man) || !body.origin.Matches(managedOrigin(man)) {
 					return errWakeOrigin
 				}
 				v, _, err := s.agents.teamWithEvent(ctx, m.Run, id, &info, 0, false, nil)
@@ -2027,7 +2033,7 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 				if err != nil {
 					return err
 				}
-				if !body.origin.Matches(managedOrigin(man)) {
+				if !m.matchesLaunch(info.WS, man) || !body.origin.Matches(managedOrigin(man)) {
 					return errWakeOrigin
 				}
 			} else {
@@ -2198,10 +2204,24 @@ func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, 
 		if err := s.screenTakesInputContext(ctx, info.ID, engine, stage, !body.Submit && !body.automatic, body.Submit, keys); err != nil {
 			return err
 		}
-		if !body.errorAt.IsZero() {
-			ms, err := s.verifyManualInput(ctx, info, body.origin, body.retryDest, nil)
+		if body.destination != nil && body.origin.Run == "" {
+			// Rebind after each PTY hello and screen read, including Enter.
+			fresh, err := s.PTY.GetContext(ctx, info.ID)
 			if err != nil {
 				return err
+			}
+			if fresh.WS != info.WS {
+				return errWakeOrigin
+			}
+			ms, err := s.manualInputSession(ctx, fresh, body.origin)
+			if err != nil {
+				return err
+			}
+			if !body.bindWakeSource(ms, localInputDestination(manualSessionSource(ms), ms.Transcript)) {
+				return errWakeOrigin
+			}
+			if body.errorAt.IsZero() {
+				return nil
 			}
 			// A Stop or a new turn may have landed during the screen read.
 			snap, ok := s.manualTails.SnapshotContext(ctx, ms)

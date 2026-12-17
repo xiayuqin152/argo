@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"maps"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -46,16 +47,18 @@ const (
 // the CLI cleared it. ID is empty for the terminal's primary status and
 // non-empty for a per-job secondary status.
 type termStatus struct {
-	ID       string
-	State    string // idle | working | blocked | done
-	At       time.Time
-	Replayed bool // At is an estimate for buffered output, not the event time.
+	ID         string
+	State      string // idle | working | blocked | done
+	At         time.Time
+	Replayed   bool  // At is an estimate for buffered output, not the event time.
+	DoneOffset int64 // one-based position of this turn's first done/idle report
 }
 
 // termSignals is what a terminal's output says. ok is false when no reader
 // has read the terminal yet: ptyd's own fields apply then.
 type termSignals struct {
 	ok                bool
+	final             bool // exit and a matching output-end have both arrived
 	status            termStatus
 	secondary         map[string]termStatus // bounded to maxSecondaryStatuses; active secondary jobs by id
 	secondaryWorkAt   time.Time             // cached newest At among working secondary jobs
@@ -99,6 +102,14 @@ func (s *termSignals) clearSecondary() {
 func (s *termSignals) applyStatus(st termStatus, at time.Time) {
 	st.At = at
 	if st.ID == "" {
+		if st.DoneOffset != 0 && s.status.DoneOffset != 0 {
+			// Repeated done/idle reports stay on the first completion offset.
+			// An idle redraw must not move a completion past a reset.
+			st.DoneOffset = s.status.DoneOffset
+			if st.State == "idle" {
+				st.At = s.status.At
+			}
+		}
 		s.status = st
 		if st.State == "" {
 			s.clearSecondary()
@@ -215,6 +226,42 @@ type signalWatch struct {
 	owner   string // the CLI process the status belongs to; "" unchecked
 }
 
+type finalSignals struct {
+	id, owner string
+	signals   termSignals
+}
+
+// A completed stream is immutable. A detail read and the event poll must
+// both see the same tail, regardless of which reader arrives first.
+func (s *Server) finalSignalsLocked(id, owner string) termSignals {
+	for i, last := range s.signalFinal {
+		if last.id == id {
+			if owner == "" || owner == last.owner {
+				return last.signals
+			}
+			s.signalFinal = slices.Delete(s.signalFinal, i, i+1)
+			break
+		}
+	}
+	return termSignals{}
+}
+
+// A listing may see process exit either side of the reader's detach.
+// An exited run must never start another reader or infer done from silence.
+func (s *Server) completedSignals(id string) termSignals {
+	s.signalMu.Lock()
+	defer s.signalMu.Unlock()
+	if w := s.signalWatch[id]; w != nil {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.signals.final {
+			return w.signals.snapshot()
+		}
+		return termSignals{}
+	}
+	return s.finalSignalsLocked(id, "")
+}
+
 func (w *signalWatch) markReady() { w.readyOnce.Do(func() { close(w.ready) }) }
 
 // terminalSignals returns what terminal id's output reported. owner names the
@@ -230,6 +277,10 @@ func (s *Server) terminalSignalsContext(ctx context.Context, id, owner string, w
 	s.signalMu.Lock()
 	w := s.signalWatch[id]
 	if w == nil {
+		if last := s.finalSignalsLocked(id, owner); last.final {
+			s.signalMu.Unlock()
+			return last
+		}
 		w = &signalWatch{ready: make(chan struct{}), owner: owner}
 		if s.signalWatch == nil {
 			s.signalWatch = map[string]*signalWatch{}
@@ -269,17 +320,25 @@ func (s *Server) terminalSignalsContext(ctx context.Context, id, owner string, w
 
 func (s *Server) dropSignals(id string, w *signalWatch) {
 	s.signalMu.Lock()
+	w.mu.Lock()
 	if s.signalWatch[id] == w {
 		delete(s.signalWatch, id)
+		if w.signals.final {
+			if len(s.signalFinal) == defaultClosedCachedRuns {
+				s.signalFinal = s.signalFinal[1:]
+			}
+			s.signalFinal = append(s.signalFinal, finalSignals{id, w.owner, w.signals.snapshot()})
+		}
 	}
-	s.signalMu.Unlock()
-	w.mu.Lock()
-	w.signals = termSignals{}
+	if !w.signals.final {
+		w.signals = termSignals{}
+	}
 	w.mu.Unlock()
+	s.signalMu.Unlock()
 	w.markReady()
 }
 
-// readSignals follows the terminal's stream until it ends (terminal exit,
+// readSignals follows the terminal's stream until it ends (output completion,
 // ptyd restart, Server close). The replay is history without timestamps:
 // its last status is dated by the terminal's last output, and its newest
 // notification by ptyd's notifyAt unless progress came after it.
@@ -301,10 +360,14 @@ func (s *Server) readSignals(id string, w *signalWatch) {
 
 func (w *signalWatch) follow(next func([]byte) ([]byte, *ptyd.Event, error), current func() ptyd.Info) {
 	var sc oscScanner
+	bindingStart := int64(-1)
 	var prefix int
 	var end int64
+	var outputEndSupported bool
+	var exitOwner string
+	signals := &w.signals
 	var replay *termSignals
-	var progress bool // an older ptyd may date its last progress report as a notification
+	var ignoreNotifyAt bool // progress or a timestamp from the previous binding
 	var outputAt, notifyAt time.Time
 	buf := make([]byte, 0, 64<<10)
 	var statuses []termStatus
@@ -315,9 +378,49 @@ func (w *signalWatch) follow(next func([]byte) ([]byte, *ptyd.Event, error), cur
 		}
 		if ev != nil {
 			switch ev.Type {
+			case "agent-released", "agent-attached":
+				// A handoff preserves stream offsets, not partial OSCs, jobs
+				// or the previous CLI's reports, even across a later replay.
+				bindingStart = sc.pos
+				sc.reset()
+				sc.pos = bindingStart
+				w.mu.Lock()
+				*signals = termSignals{ok: replay == nil}
+				w.mu.Unlock()
+				if replay != nil {
+					replay, ignoreNotifyAt = &termSignals{ok: true}, true
+				}
+				continue
 			case "exit":
+				if !outputEndSupported || ev.Code != nil && *ev.Code != 0 {
+					return
+				}
+				// Keep the last published state visible while draining. A
+				// delayed tail can still end in an output-error or a gap.
+				if signals == &w.signals {
+					w.mu.Lock()
+					tail := w.signals.clone()
+					exitOwner, signals = w.owner, &tail
+					w.mu.Unlock()
+				}
+				continue
+			case "output-end":
+				if signals != &w.signals && outputEndSupported && prefix == 0 && sc.pos >= end && ev.End != nil && *ev.End == sc.pos {
+					w.mu.Lock()
+					if w.owner == exitOwner && signals.ok {
+						w.signals = signals.snapshot()
+						w.signals.final = true
+					}
+					w.mu.Unlock()
+				}
 				return
+			case "output-error":
+				return
+			case "gap":
+				outputEndSupported = false
+				continue
 			case "snapshot":
+				outputEndSupported = ev.OutputEndSupported && ev.End != nil
 				sc.reset()
 				sc.pos, prefix, end = ev.Offset, ev.Prefix, ev.Offset
 				if ev.End != nil {
@@ -327,10 +430,10 @@ func (w *signalWatch) follow(next func([]byte) ([]byte, *ptyd.Event, error), cur
 				// continues the existing jobs and primary status.
 				w.mu.Lock()
 				if !ev.Resume {
-					w.signals = termSignals{}
+					*signals = termSignals{}
 				}
-				if !w.signals.ok {
-					replay, progress = &termSignals{ok: true}, false
+				if !signals.ok {
+					replay, ignoreNotifyAt = &termSignals{ok: true}, bindingStart >= 0
 				}
 				w.mu.Unlock()
 				if replay == nil && end > sc.pos {
@@ -349,10 +452,16 @@ func (w *signalWatch) follow(next func([]byte) ([]byte, *ptyd.Event, error), cur
 		var note time.Time
 		var setNote bool
 		sc.feed(data, func(osc []byte) {
+			if sc.start < bindingStart {
+				return
+			}
 			st, hasStatus, notify := parseSignal(osc)
+			if st.ID == "" && (st.State == "done" || st.State == "idle") {
+				st.DoneOffset = sc.start + 1
+			}
 			// The refresh covers the entire frame, including live progress.
 			if replay != nil && notify != 0 {
-				progress = notify == 2
+				ignoreNotifyAt = notify == 2
 			}
 			// A report that began in history can finish in a live frame.
 			st.Replayed = sc.start < end
@@ -399,13 +508,13 @@ func (w *signalWatch) follow(next func([]byte) ([]byte, *ptyd.Event, error), cur
 				replay.secondary[id] = st
 			}
 			replay.recomputeSecondary()
-			if !progress {
+			if !ignoreNotifyAt {
 				replay.notifyAt = notifyAt
 			}
 		}
 		w.mu.Lock()
 		if finished {
-			w.signals = *replay
+			*signals = *replay
 			replay = nil
 		}
 		for _, st := range statuses {
@@ -413,10 +522,14 @@ func (w *signalWatch) follow(next func([]byte) ([]byte, *ptyd.Event, error), cur
 			if st.Replayed {
 				at = outputAt
 			}
-			w.signals.applyStatus(st, at)
+			if signals != &w.signals && st.DoneOffset != 0 && signals.status.DoneOffset != 0 {
+				// Exit-tail redraws must not redate a completion from before exit.
+				at = signals.status.At
+			}
+			signals.applyStatus(st, at)
 		}
 		if setNote {
-			w.signals.notifyAt = note
+			signals.notifyAt = note
 		}
 		w.mu.Unlock()
 		clear(statuses)

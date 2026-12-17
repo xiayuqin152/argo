@@ -199,6 +199,8 @@ type AgentQuestion struct {
 type AgentStateEvidence struct {
 	Questions    []AgentQuestion // read-only, shared by hub subscribers
 	NativeAt     time.Time       // completion or failure before display debounce
+	Terminal     string          // OSC stream owning DoneOffset
+	DoneOffset   int64           // one-based byte position of the first completion report
 	Reply        string
 	Error        string
 	Text         string

@@ -135,6 +135,9 @@ func (e agentEvent) sameNotice(o agentEvent) bool {
 	switch e.State {
 	case string(state.Done):
 		a, b := e.notification(), o.notification()
+		if a.DoneOffset != 0 || b.DoneOffset != 0 {
+			return a.Terminal == b.Terminal && a.DoneOffset == b.DoneOffset && a.SuppressDone == b.SuppressDone
+		}
 		return e.at.Equal(o.at) && a.NativeAt.Equal(b.NativeAt) && a.SuppressDone == b.SuppressDone
 	case string(state.Error):
 		return e.notification().NativeAt.Equal(o.notification().NativeAt)

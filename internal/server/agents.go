@@ -1070,7 +1070,8 @@ retry:
 	manifest := e.manifest
 	probeNow := time.Now()
 	needPerm := terminal != "" && hasPermissionAsk(snap)
-	needOther := manifest.Profile.Engine == "other" && terminal != "" && !snap.ProcessExited
+	needOther := manifest.Profile.Engine == "other" && terminal != "" &&
+		(!snap.ProcessExited || info == nil && h.s.completedSignals(terminal).final)
 	needStuck := terminal != "" && e.view.Stuck != nil && e.view.Stuck.Suspected && e.view.Stuck.Reason == "silent" && e.view.Stuck.Agent == ""
 	var stuckSince time.Time
 	if needStuck {
@@ -1139,7 +1140,7 @@ retry:
 		if needOther && info.Alive && AgentRunOf(*info) == manifest.ID {
 			seen := h.s.terminalSignals(terminal, "", false)
 			gs := genericTerminalState(*info, seen, time.Now())
-			if gs.State == state.Done {
+			if gs.State == state.Done && !seen.final {
 				if kind := providers.ComposerKind(manifest.Profile); kind != "" {
 					otherKind = kind
 					if _, cached := h.s.peekManualScreen(*info); !cached {
@@ -1222,10 +1223,10 @@ retry:
 					needStaleWFProbe = true
 				}
 			}
-			if needInfoFetch && needOther && info.Alive && AgentRunOf(*info) == manifest.ID {
+			if needInfoFetch && needOther && !snap.ProcessExited && info.Alive && AgentRunOf(*info) == manifest.ID {
 				seen := h.s.terminalSignals(terminal, "", false)
 				gs := genericTerminalState(*info, seen, time.Now())
-				if gs.State == state.Done {
+				if gs.State == state.Done && !seen.final {
 					if kind := providers.ComposerKind(manifest.Profile); kind != "" {
 						otherKind = kind
 						if sc, cached := h.s.peekManualScreen(*info); cached {
@@ -1504,10 +1505,25 @@ retry:
 	// generic signals are the only evidence (v1.21). claude/codex keep their
 	// precise state above. After release, this PTY belongs to an ordinary
 	// shell; its output and status reports must not change the ended run.
-	if manifest.Profile.Engine == "other" && terminal != "" && !v.processExited && info != nil && info.Alive && AgentRunOf(*info) == manifest.ID {
-		seen := h.s.terminalSignals(terminal, "", false) // under e.mu: never wait
-		gs := genericTerminalState(*info, seen, time.Now())
-		if gs.State == state.Done {
+	var doneOffset int64
+	if manifest.Profile.Engine == "other" && terminal != "" && info != nil && AgentRunOf(*info) == manifest.ID {
+		var seen termSignals
+		live := info.Alive && !v.processExited
+		if live {
+			seen = h.s.terminalSignals(terminal, "", false)
+		} else {
+			// Either the runtime or the PTY list can report exit first.
+			seen = h.s.completedSignals(terminal)
+		}
+		var gs terminalState
+		if seen.final {
+			if st := seen.status; st.DoneOffset != 0 && st.At.After(v.resetAt) && !v.Interrupted && v.State != state.Error {
+				gs, _ = programState(st)
+			}
+		} else if live {
+			gs = genericTerminalState(*info, seen, time.Now())
+		}
+		if gs.State == state.Done && !seen.final {
 			kind := providers.ComposerKind(manifest.Profile)
 			if kind == "" {
 				if gs.StateText == "空闲" {
@@ -1520,6 +1536,7 @@ retry:
 			}
 		}
 		if gs.State != "" {
+			doneOffset = seen.status.DoneOffset
 			v.View = state.View{State: gs.State, Text: gs.StateText, StateStartedAt: gs.StateAt, Attention: gs.Attention}
 			v.observed = state.Result{State: gs.State, At: gs.StateAt}
 		}
@@ -1576,6 +1593,11 @@ retry:
 	}
 	if ev != nil {
 		*ev = newAgentEvent(run, ev.WS, res)
+		if res.State == state.Done && manifest.Profile.Engine == "other" {
+			// Replay redates output. Its stream position identifies the turn.
+			ev.notice.NativeAt = time.Time{}
+			ev.notice.Terminal, ev.notice.DoneOffset = terminal, doneOffset
+		}
 		ev.launch, ev.order = launchOf(manifest), order
 	}
 	e.mu.Unlock()
@@ -1847,6 +1869,10 @@ func (h *agentHub) member(ctx context.Context, run, id string) (memberDetail, bo
 // The title goes into the file as it is now, not into the cached copy: a resume
 // may just have written a new launch id.
 func (h *agentHub) rename(run, title string, syncNative bool) (model.Manifest, string, uint64, error) {
+	return h.renameFrom(run, title, syncNative, nil)
+}
+
+func (h *agentHub) renameFrom(run, title string, syncNative bool, terminal *ptyd.Info) (model.Manifest, string, uint64, error) {
 	if _, err := h.entry(run); err != nil {
 		return model.Manifest{}, "", 0, err
 	}
@@ -1857,6 +1883,11 @@ func (h *agentHub) rename(run, title string, syncNative bool) (model.Manifest, s
 		cur, err := store.Manifest(run)
 		if err != nil {
 			return err
+		}
+		// A terminal lookup can precede a relaunch. Check at the same point
+		// that writes the title and advances the native sync generation.
+		if terminal != nil && !agentOf(*terminal).matchesLaunch(terminal.WS, cur) {
+			return errNoAgent
 		}
 		oldTitle = cur.Title
 		cur.Title = title

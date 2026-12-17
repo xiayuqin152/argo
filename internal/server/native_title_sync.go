@@ -150,12 +150,6 @@ func (n *nativeTitleSyncer) noteSynced(runID, sessionID, title string) {
 	n.mu.Unlock()
 }
 
-func (s *Server) cancelManagedNativeTitle(runID string) {
-	if s.nativeTitles != nil {
-		s.nativeTitles.cancel(runID)
-	}
-}
-
 func (s *Server) syncManagedNativeTitle(m model.Manifest, oldTitle, newTitle string, gen uint64) {
 	if m.Profile.Engine != "claude" && m.Profile.Engine != "codex" {
 		return

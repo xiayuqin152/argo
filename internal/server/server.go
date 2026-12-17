@@ -320,6 +320,7 @@ type Server struct {
 	// signalWatch holds the program-status readers (program_status.go).
 	signalMu    sync.Mutex
 	signalWatch map[string]*signalWatch
+	signalFinal []finalSignals
 	// remotes remembers each plain terminal's last ssh/mosh/… session (remote.go).
 	remotes remoteMemo
 	// submitLocks: one submit lock per terminal (lockSubmit); adopting: the

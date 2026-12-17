@@ -190,10 +190,17 @@ func (s *Server) captureManagedOrigin(run string) (terminalAgentIdentity, error)
 	if err != nil {
 		return terminalAgentIdentity{}, err
 	}
+	return s.captureManagedTerminalOrigin(info, agentOf(info))
+}
+
+func (s *Server) captureManagedTerminalOrigin(info ptyd.Info, meta *agentMeta) (terminalAgentIdentity, error) {
 	defer s.lockSubmit(info.ID)()
-	m, err := s.agents.manifest(run)
+	m, err := s.agents.manifest(meta.Run)
 	if err != nil {
 		return terminalAgentIdentity{}, err
+	}
+	if !meta.matchesLaunch(info.WS, m) {
+		return terminalAgentIdentity{}, invalid("发起终端不属于当前 Agent 的工作区或启动实例")
 	}
 	origin := managedOrigin(m)
 	if !origin.Valid() {
@@ -206,29 +213,29 @@ func (s *Server) captureManagedOrigin(run string) (terminalAgentIdentity, error)
 // The peer (when present) must descend from the proven CLI, not just share its
 // shell or scope: an old background caller cannot claim a replacement CLI.
 func (s *Server) captureTerminalOrigin(id string, peer int) (terminalAgentIdentity, error) {
-	u, err := s.captureTerminalUnmanaged(id, peer)
+	u, _, err := s.captureTerminalUnmanaged(id, peer)
 	if err != nil {
 		return terminalAgentIdentity{}, err
 	}
 	return u.identity, nil
 }
 
-func (s *Server) captureTerminalUnmanaged(id string, peer int) (*terminalUnmanaged, error) {
+func (s *Server) captureTerminalUnmanaged(id string, peer int) (*terminalUnmanaged, deliveryDestination, error) {
 	if id == "" {
-		return nil, invalid("发起方不在 Argo 终端中，没识别出 CLI 的会话身份；请在 Argo 的 Agent 终端中重试")
+		return nil, deliveryDestination{}, invalid("发起方不在 Argo 终端中，没识别出 CLI 的会话身份；请在 Argo 的 Agent 终端中重试")
 	}
 	defer s.lockSubmit(id)()
 	info, err := s.PTY.Get(id)
 	if err != nil {
-		return nil, err
+		return nil, deliveryDestination{}, err
 	}
 	if agentOf(info) == nil && !s.isAdopting(id) {
-		if u := s.unmanagedOf(info); u != nil && u.identity.Valid() {
+		if u, native := s.readUnmanagedTerminal(context.Background(), info); u != nil && u.identity.Valid() {
 			if peer == 0 || processAncestors(peer)[u.identity.PID] {
-				return u, nil
+				return u, localRetryDestination(u, native), nil
 			}
-			return nil, invalid("调用进程不属于终端前台 CLI 的子进程链，无法绑定原会话；请从当前 Agent 会话重新发起")
+			return nil, deliveryDestination{}, invalid("调用进程不属于终端前台 CLI 的子进程链，无法绑定原会话；请从当前 Agent 会话重新发起")
 		}
 	}
-	return nil, invalid("没识别出 CLI 的会话身份（缺少可核验的进程或 native session 证据）；请确认 CLI 正在 Argo 终端中运行且已建立原生会话后重试")
+	return nil, deliveryDestination{}, invalid("没识别出 CLI 的会话身份（缺少可核验的进程或 native session 证据）；请确认 CLI 正在 Argo 终端中运行且已建立原生会话后重试")
 }
