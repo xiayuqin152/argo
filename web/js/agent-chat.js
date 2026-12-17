@@ -411,6 +411,7 @@ export class AgentChat {
     this.slashIndex = 0;
     this.slashMenuOpen = false;
     this.slashLookupSeq = 0;
+    this.slashLookupPending = false;
     this.effortOpen = false;
     this.seq = 0;
     this.stuck = true;
@@ -651,7 +652,10 @@ export class AgentChat {
     this.minInputHeight = 0;
     this.input.addEventListener('input', (e) => { this.editDraft(); this.draftCaret = null; this.p.markSeen(); this.syncDraftPresence(); this.scheduleSaveDraft(); this.scheduleResizeInput(e); this.updateComposer(); this.syncSlashMenu(); });
     this.input.addEventListener('select', () => { this.draftCaretDirty = true; if (document.activeElement === this.input) this.draftCaret = null; });
-    this.input.addEventListener('blur', () => { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); });
+    this.input.addEventListener('blur', (e) => {
+      if (!this.slashMenu?.contains?.(e?.relatedTarget)) this.closeSlashMenu();
+      if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft();
+    });
     const onFindKeyDown = (e) => {
       if (!this.active || this.disposed || e.isComposing || e.keyCode === 229 || this.ime.composing || this.navigation.ime.composing) return;
       const mac = typeof isMac !== 'undefined' && isMac;
@@ -840,6 +844,7 @@ export class AgentChat {
         }
         this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       } else {
+        this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
         this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
     });
@@ -881,7 +886,7 @@ export class AgentChat {
       }, () => {});
     }
     this.onVisibility = () => {
-      if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      if (document.hidden) { this.closeSlashMenu?.(); this.closeEffortPopover?.(false); if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
       else {
         if (this.active && this.visible && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) {
           this.pinToBottomAfterLayout({ immediate: true });
@@ -5965,29 +5970,53 @@ export class AgentChat {
     document.removeEventListener?.('pointerdown', this.onOutsidePointerDown, true);
     this.onOutsidePointerDown = null;
   }
-  async syncSlashMenu() {
-    if (this.disposed || !this.slashMenu || !this.isComposerReady()) { this.closeSlashMenu(); return; }
+  currentSlashQuery() {
     const val = this.input?.value || '';
     const caret = Number.isInteger(this.input?.selectionStart) ? this.input.selectionStart : val.length;
-    const sq = typeof slashQuery === 'function' ? slashQuery(val, caret) : (() => {
+    return typeof slashQuery === 'function' ? slashQuery(val, caret) : (() => {
       const m = val.slice(0, caret).match(/^\/([^\s/]*)$/);
       return m ? { start: 0, q: m[1] } : null;
     })();
+  }
+  async syncSlashMenu() {
+    if (this.disposed || !this.slashMenu || !this.isComposerReady()) { this.closeSlashMenu(); return; }
+    const sq = this.currentSlashQuery();
     if (!sq) {
       this.closeSlashMenu();
       return;
     }
-    await this.openSlashMenu(sq.q);
+    await this.openSlashMenu(sq.q, { fromInput: true });
   }
-  async openSlashMenu(q = '') {
+  async openSlashMenu(q = '', { fromInput = false } = {}) {
+    if (this.disposed || !this.slashMenu || !this.active || this.visible === false
+      || (typeof document !== 'undefined' && document.hidden) || !this.isComposerReady()) {
+      this.closeSlashMenu();
+      return;
+    }
     const engine = this.currentEngine();
     if (!engine) { this.closeSlashMenu(); return; }
+    const wasFocused = typeof document !== 'undefined' && document.activeElement === this.input;
     const mine = ++this.slashLookupSeq;
-    const table = await this.loadSlashTable(engine);
-    if (this.disposed || mine !== this.slashLookupSeq || !this.isComposerReady()) return;
+    this.slashLookupPending = true;
+    let table;
+    try {
+      table = await this.loadSlashTable(engine);
+    } finally {
+      if (mine === this.slashLookupSeq) this.slashLookupPending = false;
+    }
+    if (this.disposed || mine !== this.slashLookupSeq || !this.active || this.visible === false
+      || (typeof document !== 'undefined' && document.hidden) || !this.isComposerReady()) return;
+    if (wasFocused && typeof document !== 'undefined'
+      && document.activeElement !== this.input && !this.slashMenu?.contains?.(document.activeElement)) return;
+    let query = q;
+    if (fromInput) {
+      const curSq = this.currentSlashQuery();
+      if (!curSq) { this.closeSlashMenu(); return; }
+      query = curSq.q;
+    }
     const matches = typeof chatSlashMatches === 'function'
-      ? chatSlashMatches(table, q, engine)
-      : (table || []).filter((c) => c?.name?.startsWith(q));
+      ? chatSlashMatches(table, query, engine)
+      : (table || []).filter((c) => c?.name?.startsWith(query));
     if (!matches.length) { this.closeSlashMenu(); return; }
     const prevName = this.slashItems[this.slashIndex]?.name || '';
     this.slashItems = matches;
@@ -6017,6 +6046,7 @@ export class AgentChat {
   }
   closeSlashMenu() {
     this.slashLookupSeq = (this.slashLookupSeq || 0) + 1;
+    this.slashLookupPending = false;
     if (!this.slashMenuOpen) return;
     this.slashMenuOpen = false;
     this.slashItems = [];
@@ -6025,6 +6055,11 @@ export class AgentChat {
     this.unbindPopoverOutsideClose();
   }
   handleSlashKeyDown(e) {
+    if (e.key === 'Escape' && (this.slashMenuOpen || this.slashLookupPending)) {
+      e.preventDefault();
+      this.closeSlashMenu();
+      return true;
+    }
     if (!this.slashMenuOpen || !this.slashItems?.length) return false;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -6271,7 +6306,8 @@ export class AgentChat {
     }
   }
   openEffortPopover() {
-    if (this.disposed || !this.effortPopover) return;
+    if (this.disposed || !this.effortPopover || !this.active || this.visible === false
+      || (typeof document !== 'undefined' && document.hidden)) return;
     this.closeSlashMenu();
     const card = this.currentCard();
     const currentEffort = String(card?.effort || '').toLowerCase();

@@ -336,8 +336,10 @@ class GitChanges extends ChangeView {
     this.picker.disabled = repos.size === 1;
     const requested = this.source.path || this.source.review?.repo;
     const preferred = this.preferred;
-    const exact = requested && repos.has(preferred) || touched.some(r => r.repo === preferred && r.files);
-    this.picker.value = repos.has(previous) ? previous : exact ? preferred : touched[0]?.repo || preferred || this.roots[0].repo;
+    const hasPreferred = Boolean(preferred && repos.has(preferred));
+    const exact = requested && hasPreferred || touched.some(r => r.repo === preferred && r.files);
+    const firstRepo = repos.keys().next().value || '';
+    this.picker.value = repos.has(previous) ? previous : exact ? preferred : touched[0]?.repo || (hasPreferred ? preferred : firstRepo);
     const compact = repos.size === 1 && !this.modes.childElementCount;
     if (compact) {
       const head = this.dialog.box.querySelector('header');
