@@ -1936,7 +1936,7 @@ v1.11 的 MR 只是可选的附加来源。与前文冲突时以本节为准。
   Argo 的 HTTP API 仍只监听 127.0.0.1:3430，网关是唯一对外入口。
 - **配对**：用户在开发机终端执行 `argo pair`（Argo 没在跑就先 `serve --daemon`），打印配对码 `argo1:<host>:<port>:<证书指纹 base64url>:<一次性密钥 base64url 128 位>`（Argo 1.0.9 及更早的远程打印 `loom1:`，Mac 与 `ParseCode` 同样接受）
   （同时打印终端二维码）。配对码 10 分钟过期、只能用一次。Mac 壳「添加开发机」里粘贴配对码 → TLS 连接并校验指纹 → 发 `pair` 请求带一次性密钥 →
-  网关签发设备凭据（256 位随机 device token，开发机只存 SHA-256，`~/.config/loom/gateway/devices.json` 0600）→ Mac 存进钥匙串。
+  网关签发设备凭据（256 位随机 device token，开发机只存 SHA-256，`~/.config/loom/gateway/devices.json` 0600）→ Mac 通过 `LocalCredentialStore` 以 `0600` 权限存进 `~/Library/Application Support/Loom/.loom-credentials`（首次读取时自动将旧版 macOS 钥匙串里的凭据一次性迁移至本地文件，避免升级后反复弹出钥匙串密码框）。
   `argo devices list|revoke <id>` 管理已配对设备。配对失败 5 次后该配对码作废。
 - **配对地址**：`PairInfo.host` 与配对码使用同一个 raw host，IPv6 zone 原样保留，
   不做 URI 解码；`%en0`、`%EN0`、`%25en0` 是不同 zone。外层 IPv6 方括号在规范化时去掉，
@@ -1967,7 +1967,7 @@ v1.11 的 MR 只是可选的附加来源。与前文冲突时以本节为准。
 
 ## Mac 壳侧改动
 
-- 在「添加远程」中粘贴配对码或读取剪贴板中的二维码。主机记录保存名称、地址、端口、证书指纹和设备 ID 等连接信息。设备 token 存在钥匙串。
+- 在「添加远程」中粘贴配对码或读取剪贴板中的二维码。主机记录保存名称、地址、端口、证书指纹和设备 ID 等连接信息。设备 token 由 `LocalCredentialStore` 以 `0600` 权限存在 `~/Library/Application Support/Loom/.loom-credentials`（自动迁移旧版钥匙串条目）。
 - 用 Network.framework 的 `NWConnection` + TLS（`sec_protocol_options_set_verify_block` 做指纹校验），本地监听用 `NWListener`（只绑 127.0.0.1）。
 - 重连、睡眠唤醒、网络切换的规则沿用 v1.10/v1.13，并按 U049 修订：control 心跳失败即判定「状态未知」，失败后退避 1 秒、2 秒，连续 3 次失败停止并显示「重新连接」；合盖唤醒或 `NWPathMonitor` 从不满足变为满足时开始新一轮（每轮仍 3 次，两轮至少间隔 30 秒，每个事件最多一轮）。唤醒时若 path 尚未 satisfied，这一轮先不开，等 path 恢复事件再开；被 30 秒门限挡住的事件会记下，门限到期后兑现一次，不会丢失。30 秒门限使用包含睡眠时间的连续单调时钟（`ContinuousClock`），合盖前刚跑过的一轮不会在唤醒后仍被算作 30 秒以内。path 一直 satisfied 的更新（切 Wi-Fi/VPN）只做 3 秒探活，不开新一轮；窗口回到前台同样只探活、不重置预算。外部事件到达时若 control 看起来还活着（或 attempt 在途），事件先不占门限；如果随后的探活 / attempt 失败，这次失败会认领该事件：门限放行就清零预算、给完整 3 次，被拒就登记 owed 到期兑现。hello 或 pong 证明连接健康后清除这个待认领标记。连接在 hello 之后（token/健康检查/升级阶段）失败为可重试的 `.failed` 时，之后的外部事件/owed 也会开始新一轮；配对、凭据、本地端口、本机运行时等需要用户处理的失败不会自动重连。连接稳定超过 30 秒后再断开可开始新一轮预算。Mac 每 15 秒心跳，35 秒无任何消息才判失活；服务端读写期限为 3 个心跳（45 秒）。
   同一 `version/commit` 重连保留页面与终端布局；hello 中任一值变化则绕过本地缓存重新加载主页面，使用保存的布局，避免旧网页调用新版 API。加载期间再次升级也会在当前导航完成后再加载。打开的反向通道自动恢复；浏览器宿主重新连接并同步服务端目录，Agent 浏览器操作须用户重新允许。
@@ -2194,7 +2194,7 @@ session、发消息让他回顾上下文了」。Agent 核心已有 `providers.F
 - Agent 自己也能分叉：`argo agent fork [--prompt <文本>] [--cli <名>] [--readonly]`（control socket，按 LOOM_RUN_ID 找源；这个 run 必须是调用进程所在的 Agent，见「control socket 的调用方由 Argo 确定（BG9-01）」）。
 - 侧栏与抽屉里分叉出的 Agent 显示为源 Agent 的子项「分叉自 <标题>」。
 - 限制：源 Agent 正在执行的那一步（未写入原生记录的工具输出）不会带过去；界面在对话框里注明「上下文截至最近一条完成的消息」。
-- 补充（FT34-01 / FT36-02，版本号待分配）：
+- 补充（FT34-01 / FT36-02，已合入正式版）：
   - 源 Agent 的 CLI 已退出时照样能分叉（终端已死或已返回 shell 均可）：原生分叉用它留下的原生记录；交接继续引用已保存的 session 路径。没有记录时才取 ptyd 回放的有界片段，并明确标记记录缺失。
   - `mode?: "native"|"handoff"`：省略时同引擎原生分叉、其他引擎交接文本；`handoff` 在同一个 CLI 上也开新会话、只带交接文本（「精简重开」）；
     `native` 用在不能原生分叉的目标上返回 400。对话框在同引擎时给两档「带完整上下文（原生分叉）／聚焦交接（新会话）」；
@@ -2202,7 +2202,7 @@ session、发消息让他回顾上下文了」。Agent 核心已有 `providers.F
   - 历史会话 `POST /api/sessions/{id}/fork {ws, engine, profile?, mode?, prompt?, readonly?}`：`profile` 是另一个引擎的 CLI 或 `mode:"handoff"` 时，
     新 CLI 的第一条消息引用原生 transcript 路径，并带最新状态（同一个 `handoff.Build`），不写原会话的任何记录；
     `prompt`/`readonly` 与上面相同，就绪后发送。历史会话行的「换 CLI 接着做…」打开同一个分叉对话框，默认选另一个引擎的可用 CLI。
-- 补充（FT34-02 / FT34-03 / FT34-04，版本号待分配）：
+- 补充（FT34-02 / FT34-03 / FT34-04，已合入正式版）：
   - 交接文本在「最新指令与进展」之前多三节，各自限长：「计划进度」（每步一行，[完成]/[进行中]/[未开始]，注明共几步、已完成几步）、
     「工作区状态」（分支；有上游时相对上游领先/落后的提交数；未提交的文件数，超过 1000 写「超过 1000」；不是 git 检出时省略这一节）、
     「还没回答的问题」（问题原文与选项，每条注明「用户尚未回答，不要自行假设」；最多 5 条）。没有内容的节不出现。最近一次测试/构建结果（FT29-03）未接入。
@@ -2217,7 +2217,7 @@ session、发消息让他回顾上下文了」。Agent 核心已有 `providers.F
     `PUT /api/agents/{run}/handed {run}` 重新标记（目标必须是这个 run 的交接分叉，原生分叉 400），`DELETE /api/agents/{run}/handed` 收回。
     对话框在可写交接时给「交接后，原 Agent：保持不动／标为已交接」，默认保持不动。主动选择标记后，侧栏行灰显并写「已交接给 B」，窗格头写「已交接给 B · 发消息前会先确认」；
     在它的终端里打字或经「发给 Agent」（编辑器引用、审阅意见、输入框等）发消息前弹一次确认，「仍要发送」即收回标记，取消则不发送。不结束源进程。
-- 补充（FT21-02，版本号待分配）：自动续跑连续失败 3 次停下时，toast、Agent 会话页的出错条（CLI 已退出时也在）和 Mac「自动续跑已停止」通知都有「换 CLI 接着做…」，
+- 补充（FT21-02，已合入正式版）：自动续跑连续失败 3 次停下时，toast、Agent 会话页的出错条（CLI 已退出时也在）和 Mac「自动续跑已停止」通知都有「换 CLI 接着做…」，
   打开分叉对话框并预选「聚焦交接」。Mac 通知动作 `loom.switchCLI` 让壳把 `action: "fork"` 随定位目标交给页面 `loom.attention(target)`；
   旧版页面忽略该字段，只定位。不自动换 CLI；目标 CLI 仍默认源 CLI（FT21-01 的按 CLI 上游出错数据不在 next，没有预选「近 1 小时没出错」的 CLI）。
 
@@ -2830,7 +2830,7 @@ Project 持久化 `{id,name,path,roots,hiddenTasks?}`，是目录成员的唯一
 - 评论/提交按钮说明写入范围：单条发布和批量提交都用模态确认说明「会作为公开评论写入 Codebase」，只在用户确认后执行一次；不自动对外评论。
 - 读取失败时按上文身份规则清掉上次的 MR 评论和已看标记（失败的读取证明不了账号），视图里显示「MR 评论更新失败：原因」，本地评论不受影响；在下一次成功读取之前，发布、提交评审等 MR 写操作一律拒绝（「账号身份不可确认，请刷新后再…」）。显式「刷新」使用 `refresh=1`，自动保存/轮询使用 TTL。（RV-19：此前这里写的是「保留上次评论、不清空」，与上一条和实现矛盾，以本条为准。）
 
-## 审阅补充（2026-11-05，review_more，版本号待 root 分配）
+## 审阅补充（2026-11-05，review_more，已合入正式版）
 
 - 已结束的 Agent（终端已关闭、不在 Agent 列表里）仍能「审阅改动」：会话信息标签显示「审阅改动」，命令面板「审阅 Agent 改动」在当前上下文没有在跑的 Agent 时取最近一个已结束的。Argo 按 run 目录的记录计算改动，与 Agent 是否在线无关（RV-10）。
 - 「已看」判断（RV-06）：一次 `git hash-object --stdin-paths`（工作区）或一次 `ls-tree`（提交）算完所有已看文件，不再每个文件起一个进程；列评论只在评论行号或过时状态变化时才写评论文件。
@@ -3514,7 +3514,7 @@ DA/DSR/颜色/窗口查询的自动回复（xterm 的 inputAuto；来源标记�
 
 ## 授权请求（不再直接失败）
 - 当前连接没有允许此工作区时，CLI/MCP 请求 Mac 上的用户授权并等待（`--grant-wait <秒>`，默认 60，0 不等）。Mac 窗口右上角出现非模态卡片「Agent 请求操作「工作区名」的网页」，列出请求方，按钮「拒绝」「允许（本次连接）」；没有「始终允许」。同一工作区的多个请求合并成一张卡片。允许 = 普通的本次连接授权（若原来授权在其他工作区，卡片注明会切换过去）；拒绝、超时、休眠/锁屏、客户端退出时退出码 3。撤销、心跳与过期规则不变。
-  - D66 修订（2026-11-06，版本号待 root 分配）：授权改为全局，并持久保存。卡片标题为「Agent 请求使用 Argo 浏览器（「工作区名」）」，按钮「拒绝」「允许」，正文写明「允许你所有主机上的 Agent 使用 Argo 浏览器（带你的登录状态）」。用户允许一次后，本机和所有远程主机（包括以后添加的）的浏览器连接在就绪和每次重连时自动发送 `grant {workspace:"*"}`，覆盖该 Argo 的所有工作区，不再弹卡片；工具栏「停止 Agent」一次撤销全部主机。系统休眠（`willSleep`）始终以 `sleep` 撤销当前授权并在 `didWake` 重新授权；设置 › 浏览器另有「锁屏或熄屏时仍允许 Agent 使用浏览器」（`loom.browser.allowWhenLocked`，默认开启，经 `browserLockAccess {allowWhenLocked}` 双向同步）：开启时锁屏、熄屏或切换会话只要 Mac 未进入系统休眠就保持授权不断开，关闭时锁屏/熄屏/切换用户以 `lock`/`sleep` 暂停授权并在亮屏解锁后自动恢复。用户的全局允许选择不变，心跳与 TTL 不变（仍是活连接上的授权）。hello 带 `grantScopes:["workspace","all"]`；没有这一项的旧 Argo 由 Mac 自动应答它按工作区发来的请求。
+  - D66 修订（2026-11-06，已合入正式版）：授权改为全局，并持久保存。卡片标题为「Agent 请求使用 Argo 浏览器（「工作区名」）」，按钮「拒绝」「允许」，正文写明「允许你所有主机上的 Agent 使用 Argo 浏览器（带你的登录状态）」。用户允许一次后，本机和所有远程主机（包括以后添加的）的浏览器连接在就绪和每次重连时自动发送 `grant {workspace:"*"}`，覆盖该 Argo 的所有工作区，不再弹卡片；工具栏「停止 Agent」一次撤销全部主机。系统休眠（`willSleep`）始终以 `sleep` 撤销当前授权并在 `didWake` 重新授权；设置 › 浏览器另有「锁屏或熄屏时仍允许 Agent 使用浏览器」（`loom.browser.allowWhenLocked`，默认开启，经 `browserLockAccess {allowWhenLocked}` 双向同步）：开启时锁屏、熄屏或切换会话只要 Mac 未进入系统休眠就保持授权不断开，关闭时锁屏/熄屏/切换用户以 `lock`/`sleep` 暂停授权并在亮屏解锁后自动恢复。用户的全局允许选择不变，心跳与 TTL 不变（仍是活连接上的授权）。hello 带 `grantScopes:["workspace","all"]`；没有这一项的旧 Argo 由 Mac 自动应答它按工作区发来的请求。
 
 ## MCP：`argo browser mcp`
 - stdio JSON-RPC MCP server（initialize、tools/list、tools/call），工具：browser_tabs、browser_open、browser_navigate、browser_snapshot、browser_find、browser_click、browser_fill、browser_select、browser_press、browser_type、browser_hover、browser_scroll、browser_wait、browser_screenshot、browser_console、browser_network、browser_dialog、browser_upload、browser_eval。参数与 CLI 一一对应（加可选 `tab`），结果是 CLI 的文字输出；截图以 image 内容返回。参数错误以「参数错误：」开头，浏览器不可用（未连接、拒绝、超时、撤销）以「浏览器当前不可用：」开头，都是 isError。说明里写明「先 snapshot 或 find 拿 ref，再按 ref 操作；优先用 diff 省 token」。授权等待与 CLI 相同（`argo browser [--grant-wait 秒] [--workspace id] mcp`）。stdin 结束时（Agent 退出或关闭连接）或进程被取消（SIGTERM）时，所有进行中的调用与阻塞读取立即结束，进程不等待授权或命令超时。
@@ -3736,7 +3736,7 @@ argo task race start --name <N> (--cli a,b,c | --role <角色> --count <k>) [-w 
 
 ## GET /api/sessions/{id}/export、GET /api/agents/{run}/export、POST/DELETE /api/exports
 
-FT17-02「导出会话…」（版本号待 root 分配）。入口：Agent 会话面板「导出会话…」、历史会话行「导出…」。
+FT17-02「导出会话…」（已合入正式版）。入口：Agent 会话面板「导出会话…」、历史会话行「导出…」。
 
 - `GET /api/sessions/{id}/export?ws=&engine=`（会话 cwd 须在该工作区，否则 404）与 `GET /api/agents/{run}/export`（run 当前读的 transcript；还没有记录 404）→
   `{engine, id, title?, cwd, run?, turns:[{offset, at, prompt, by?, reason?, error?, items:[{role?, text, tool?, command?, ended?, failed?}]}], earlier, skipped, masked}`。从头读完整个 transcript（20 秒没读完 413，提示改用「最近 N 轮」），按用户消息切成轮次（第一条用户消息之前的内容是一个没有 `prompt` 的轮次）；`items` 是消息与工具调用，工具调用的 `text` 是活动行、`command` 是它跑的 shell 命令（活动行就是 `$ 命令` 时省略），Claude 的工具结果给 `ended/failed`（Codex 主会话不记录结果）；同一 native id 的重复记录只留一条；超过 12000 字截断的助手消息按记录 id 重读原文。`by:"argo"` 是 Argo 自动输入（FT50-01）。所有文字在返回前过 `redact.Text`（D79），`masked` 表示有内容被隐去。总文字超过 8 MiB 时只留最新的轮次，`earlier` 是省掉的轮数；`skipped` 是超过 8 MiB 没读的记录数。`run` 是这个会话最新的 Argo run，页面用它在开头附 FT17-01 摘要。
@@ -3751,7 +3751,7 @@ FT17-02「导出会话…」（版本号待 root 分配）。入口：Agent 会�
   - `engine`：`claude` 或 `codex`；省略表示两者都搜；其他值返回 **400**。
   - `regex=1`：`q` 按正则表达式解释；省略时按固定字符串（字面量）解释。正则无法编译时返回 **400**（不会静默返回空结果）。
   - `case=1`：区分大小写；省略时大小写不敏感。
-  - `running=1`（FT10-02，版本号待 root 分配）：只搜运行中 Agent 终端正在跑的原生会话；带 `ws` 时只看该工作区终端里的 Agent（按终端所属工作区，不按 cwd）。全部终端搜索（⇧⌘F）用它列「Agent 对话（更早）」。
+  - `running=1`（FT10-02，已合入正式版）：只搜运行中 Agent 终端正在跑的原生会话；带 `ws` 时只看该工作区终端里的 Agent（按终端所属工作区，不按 cwd）。全部终端搜索（⇧⌘F）用它列「Agent 对话（更早）」。
   - 运行中的会话（不论是否 `running=1`）多带 `run`、`terminal`、`runWs`；它的每条命中多带 `prompt`：该 run 用户回合里不晚于这条消息的最后一条的 native id（超出 run 的 100 回合窗口时省略），页面据此打开 `/api/agents/{run}/answer?prompt=` 那一轮。「运行中」的判定：run 当前读的 transcript 就是这个文件（改写原生环境却没声明 `native_home` 的包装 CLI 只能这样判出），或 resume 用的同一规则（`MatchesNativeSession`）。历史会话里这样的命中按钮是「转到」。ptyd 不可用（停止、重启中）时普通搜索照常进行、不标运行中（BG298-01），只有 `running=1` 返回 503。
 - 搜索范围是 `sessions.Index` 已经知道的根会话 transcript：`<native home>/projects/**/*.jsonl`、`<native home>/sessions/**/*.jsonl`，以及 profile 声明了 `native_home` 的包装 CLI 目录。子 Agent 的 transcript 与另一个会话的团队记录不计入。不另找目录、不扫描工作区业务仓库。
 - 第一遍用随包 ripgrep（`internal/rgdist` 安装、`server.FindRG` 定位）定位候选行；随后逐行解析 JSONL。路径按字节数与文件数上限分批传给 rg（每批 ≤256 KiB 路径、≤512 个文件）并合并结果，避免会话很多时超出 argv 上限（`E2BIG`）；总耗时仍受 3 秒上限约束。只认用户消息和 Assistant 文本：
@@ -4000,10 +4000,10 @@ Agent 操作浏览器第 2 批。页面仍只在 Mac Argo 客户端的 WKWebView
 
 ## Agent 下载
 - Agent 控制的标签（与对话框路由同一定义，BG5-01：Agent 引起的才算，用户自己点出来的下载永远归用户；在下载开始时判定）里的下载不弹保存框：Mac 先写到自己的私有临时目录，完成后经受管传输路径 `POST /api/browser/downloads` 传到开发机，Mac 临时目录随即删除。用户自己的下载留在 Mac。
-  - B-07/B-08/FT42-01（版本号待 root 分配）：用户自己的下载默认直接存到「下载」文件夹（重名按「名 2.ext」编号，名字按字面处理），设置 › 浏览器「每次询问保存位置」打开时才弹保存框（壳保存，`window.loomNative.browserDownloads {askLocation}`，页面发 `browserDownloads {askLocation}`）。下载条按工作区显示最近 5 条（不限当前标签），每行按状态给操作：进行中「取消」；完成的用户下载「在 Finder 中显示」「打开」「发给 Agent」「上传到开发机」；结束的都有「✕」（只清列表，不删文件）。页面发 `browser {op:"download", id, action:"cancel|reveal|open|clear|agent|path"}`，壳需要声明能力 `browser.downloads`。BG75-01/BG109-01：下载先写进目标文件夹里的隐藏文件 `.argo-<UUID>.download`，文件一出现就用与「下载到 Mac」共用的 `MacQuarantine.mark` 打上 `com.apple.quarantine`（打不上就停下载、删文件、报失败），完成后经共用的 `MacFileDownload.keep` 再标一次并改成可见的名字（保存框选了「替换」时原子替换）；名字按落盘时的样子判断（去控制字符、首尾空格，超长按 UTF-8 240 字节截断主名、保留扩展名），按共用的 `MacFileDownload.kind` 判定为可执行的文件（脚本、.app/.pkg/.dmg、x.app.zip 这类压缩包等）下载前和下载条「打开」前都要用户确认；下载从不自动在 Finder 里选中。「发给 Agent」「上传到开发机」由壳经 `/api/upload?transfer=1`（200 MiB 上限，超出时按钮置灰）把文件传到当前主机的上传目录（本机主机直接用原路径），回 `downloadSent {ws,id,mode,path|error}`；`agent` 把 `@路径` 放进 `pickTarget` 选出的 Agent 输入框（不发送），`path` 把路径复制到剪贴板。
-  - FT119-01（版本号待 root 分配）：工具栏「网页报错」。壳声明能力 `browser.problems` 后，按标签推 `problems {ws,tab,recording,errors,failed}`（当前文档里 console 错误数和失败请求数，每个标签每秒最多 4 次，只在变化时推；新文档 didCommit 后从 0 开始，记录本身仍留给 Agent 的 `--since`）。页面加载后发一次 `browser {op:"problems", action:"state"}` 要全部标签的状态。没有记录时工具栏显示「记录报错」，点了发 `browser {op:"problems", tab, action:"record"}`：壳只为这个标签装 loom-observe.js，Agent 授权结束也不停，关标签即停。有报错时显示「⚠ N」，点开发 `action:"list"`，壳回 `problemList {ws,tab,url,title,total,entries}`（最近 20 条，按时间排，console 错误带最多 20 行的 `stack`，失败请求带 method/url/status/duration/error，都已过 BrowserRedact），页面只认自己要过的那一份。列表可勾选，「发给 Agent」把选中的条目整理成一个围栏纯文本块，先经 `POST /api/redact {text}` → `{text, masked}`（与外发文本同一个 `redact.Text`，D79；正文最多 256 KiB，超出 413）再放进当前 Agent 的输入框，不自动发送；没有可见的 Agent 终端时复制到剪贴板。`argo browser console` 的条目也带 `stack`。
-  - FT119-02（版本号待 root 分配）：状态 ≥400 的 fetch/XHR，若响应是文本类（text/*、json、xml、javascript、表单编码，含 `+json`），loom-observe.js 读响应体前 4096 个字符（克隆读取，不影响页面），记录里带 `body`。Mac 只对本机回环（localhost、*.localhost、127/8、::1）和当前主机地址（配对时的 `address`）保留它，先按 BrowserRedact 脱敏再按字符截到 2 KB；其他站点（内网平台、SSO）丢弃。`argo browser network` 和 MCP `browser_network` 在该行下缩进打印「响应：…」，FT119-01 的报错列表与「发给 Agent」文本同样带上。不记录请求体和请求头。
-  - FT127-01/02（版本号待 root 分配）：演示录制中壳每存一步推 `demo {active:true,count,index,step}`（`index` 是这一步在录制里的位置，合并的填写/双击会替换同一个 index），页面「录制中 N 步」可展开已录步骤并当场删除。停止后先弹「演示步骤」：可删步骤、把普通输入（填写、选择；密码等已是变量的除外）改成 `{{name}}`、改名称，然后「交给 Agent」「复制」或「丢弃」；关掉对话框演示保留，● 按钮显示「检查演示」可重新打开。交出时存进工作区的演示库：`POST /api/browser/demos?ws= {id,name,demo,markdown}` → `{id,name,url,steps,vars,created,json,markdown}`（id 形如 `d`+8..32 位小写字母数字，由页面生成，重复 409；demo 按回放规则校验，变量保留占位；请求最多 5 MiB），文件在 `<state>/loom/browser/demos/<ws>/<id>/{demo.json,demo.md,meta.json}`，不受上传目录清理影响，每个工作区最多 100 个（超出删最旧的）；删除工作区时整个演示库移进工作区备份（`demos/`），恢复时放回（FT15-01，D68），删除之后才到的保存返回 404。BG247-01（D68）：`demo.json`（种类 `browser-demo`）和 `meta.json`（`browser-demo-meta`，v1 起带 `version` 和 `guide`，即 `demo.md` 的全文）进滚动备份和升级预检，恢复类别 `browser-demos`；旧版无版本号的 `meta.json` 先按原字节备份为 `meta.json.pre-v1-*` 再升级，并从旧 `demo.md` 取回指南；读不了的 `meta.json`/`demo.json` 隔离为 `.invalid-*` 并进健康警告（列表里不显示那一条，回放报出隔离位置），其余演示照常；`demo.md` 由 `guide` 写出，恢复或「清除内部数据」改写记录后重新生成，不单独备份。`GET /api/browser/demos?ws=` 最新在前；`DELETE /api/browser/demos/{id}?ws=`。● 旁的 ▾ 列出最近的演示：交给当前 Agent、复制回放命令、删除。`argo browser replay demo:<id>` 或 `demo:<名称>`（名称须唯一，否则报出各 id）由 Argo 在调用方自己的工作区里查，MCP `browser_replay` 的 `path` 同样接受；`demo.md` 里的回放命令写这个稳定引用。BG160-01：手动切换标签、关闭正在录制的标签或关闭窗格时，录了步骤的演示先确认「继续录制 / 结束录制并…」。
+  - B-07/B-08/FT42-01（已合入正式版）：用户自己的下载默认直接存到「下载」文件夹（重名按「名 2.ext」编号，名字按字面处理），设置 › 浏览器「每次询问保存位置」打开时才弹保存框（壳保存，`window.loomNative.browserDownloads {askLocation}`，页面发 `browserDownloads {askLocation}`）。下载条按工作区显示最近 5 条（不限当前标签），每行按状态给操作：进行中「取消」；完成的用户下载「在 Finder 中显示」「打开」「发给 Agent」「上传到开发机」；结束的都有「✕」（只清列表，不删文件）。页面发 `browser {op:"download", id, action:"cancel|reveal|open|clear|agent|path"}`，壳需要声明能力 `browser.downloads`。BG75-01/BG109-01：下载先写进目标文件夹里的隐藏文件 `.argo-<UUID>.download`，文件一出现就用与「下载到 Mac」共用的 `MacQuarantine.mark` 打上 `com.apple.quarantine`（打不上就停下载、删文件、报失败），完成后经共用的 `MacFileDownload.keep` 再标一次并改成可见的名字（保存框选了「替换」时原子替换）；名字按落盘时的样子判断（去控制字符、首尾空格，超长按 UTF-8 240 字节截断主名、保留扩展名），按共用的 `MacFileDownload.kind` 判定为可执行的文件（脚本、.app/.pkg/.dmg、x.app.zip 这类压缩包等）下载前和下载条「打开」前都要用户确认；下载从不自动在 Finder 里选中。「发给 Agent」「上传到开发机」由壳经 `/api/upload?transfer=1`（200 MiB 上限，超出时按钮置灰）把文件传到当前主机的上传目录（本机主机直接用原路径），回 `downloadSent {ws,id,mode,path|error}`；`agent` 把 `@路径` 放进 `pickTarget` 选出的 Agent 输入框（不发送），`path` 把路径复制到剪贴板。
+  - FT119-01（已合入正式版）：工具栏「网页报错」。壳声明能力 `browser.problems` 后，按标签推 `problems {ws,tab,recording,errors,failed}`（当前文档里 console 错误数和失败请求数，每个标签每秒最多 4 次，只在变化时推；新文档 didCommit 后从 0 开始，记录本身仍留给 Agent 的 `--since`）。页面加载后发一次 `browser {op:"problems", action:"state"}` 要全部标签的状态。没有记录时工具栏显示「记录报错」，点了发 `browser {op:"problems", tab, action:"record"}`：壳只为这个标签装 loom-observe.js，Agent 授权结束也不停，关标签即停。有报错时显示「⚠ N」，点开发 `action:"list"`，壳回 `problemList {ws,tab,url,title,total,entries}`（最近 20 条，按时间排，console 错误带最多 20 行的 `stack`，失败请求带 method/url/status/duration/error，都已过 BrowserRedact），页面只认自己要过的那一份。列表可勾选，「发给 Agent」把选中的条目整理成一个围栏纯文本块，先经 `POST /api/redact {text}` → `{text, masked}`（与外发文本同一个 `redact.Text`，D79；正文最多 256 KiB，超出 413）再放进当前 Agent 的输入框，不自动发送；没有可见的 Agent 终端时复制到剪贴板。`argo browser console` 的条目也带 `stack`。
+  - FT119-02（已合入正式版）：状态 ≥400 的 fetch/XHR，若响应是文本类（text/*、json、xml、javascript、表单编码，含 `+json`），loom-observe.js 读响应体前 4096 个字符（克隆读取，不影响页面），记录里带 `body`。Mac 只对本机回环（localhost、*.localhost、127/8、::1）和当前主机地址（配对时的 `address`）保留它，先按 BrowserRedact 脱敏再按字符截到 2 KB；其他站点（内网平台、SSO）丢弃。`argo browser network` 和 MCP `browser_network` 在该行下缩进打印「响应：…」，FT119-01 的报错列表与「发给 Agent」文本同样带上。不记录请求体和请求头。
+  - FT127-01/02（已合入正式版）：演示录制中壳每存一步推 `demo {active:true,count,index,step}`（`index` 是这一步在录制里的位置，合并的填写/双击会替换同一个 index），页面「录制中 N 步」可展开已录步骤并当场删除。停止后先弹「演示步骤」：可删步骤、把普通输入（填写、选择；密码等已是变量的除外）改成 `{{name}}`、改名称，然后「交给 Agent」「复制」或「丢弃」；关掉对话框演示保留，● 按钮显示「检查演示」可重新打开。交出时存进工作区的演示库：`POST /api/browser/demos?ws= {id,name,demo,markdown}` → `{id,name,url,steps,vars,created,json,markdown}`（id 形如 `d`+8..32 位小写字母数字，由页面生成，重复 409；demo 按回放规则校验，变量保留占位；请求最多 5 MiB），文件在 `<state>/loom/browser/demos/<ws>/<id>/{demo.json,demo.md,meta.json}`，不受上传目录清理影响，每个工作区最多 100 个（超出删最旧的）；删除工作区时整个演示库移进工作区备份（`demos/`），恢复时放回（FT15-01，D68），删除之后才到的保存返回 404。BG247-01（D68）：`demo.json`（种类 `browser-demo`）和 `meta.json`（`browser-demo-meta`，v1 起带 `version` 和 `guide`，即 `demo.md` 的全文）进滚动备份和升级预检，恢复类别 `browser-demos`；旧版无版本号的 `meta.json` 先按原字节备份为 `meta.json.pre-v1-*` 再升级，并从旧 `demo.md` 取回指南；读不了的 `meta.json`/`demo.json` 隔离为 `.invalid-*` 并进健康警告（列表里不显示那一条，回放报出隔离位置），其余演示照常；`demo.md` 由 `guide` 写出，恢复或「清除内部数据」改写记录后重新生成，不单独备份。`GET /api/browser/demos?ws=` 最新在前；`DELETE /api/browser/demos/{id}?ws=`。● 旁的 ▾ 列出最近的演示：交给当前 Agent、复制回放命令、删除。`argo browser replay demo:<id>` 或 `demo:<名称>`（名称须唯一，否则报出各 id）由 Argo 在调用方自己的工作区里查，MCP `browser_replay` 的 `path` 同样接受；`demo.md` 里的回放命令写这个稳定引用。BG160-01：手动切换标签、关闭正在录制的标签或关闭窗格时，录了步骤的演示先确认「继续录制 / 结束录制并…」。
 - 开发机存放位置：Argo 状态目录 `browser/downloads/<workspace>/<tab>/`（`$XDG_STATE_HOME/loom/browser/downloads/…`，由 `internal/paths` 给出；目录 0700、文件 0600），不写进用户仓库。保留原文件名（清理规则同 `/api/upload`），重名时加序号 `报表 (1).csv`，不覆盖已有文件。这个目录是该工作区 `artifact.NewScope` 的根之一，`upload`、`/api/download`、`/api/artifact` 都能直接用这些文件。
 - 限制：单个文件 ≤200 MiB（Mac 在下载中途超出即取消；server 413）；每个工作区合计 ≤1 GiB（含正在写入的，server 507「Agent 下载目录已满」）。超限都是明确失败，记录里写原因。
 - 清理：超过 7 天的文件在有新下载到达或查询下载列表时删除；删除工作区时其下载目录移进工作区备份（还有下载在写入时拒绝删除），恢复时移回。
@@ -4679,17 +4679,17 @@ console/network 延续原有规则。请求跟随标签，切工作区、关闭/
 都意味着本次交互已不可继续，复用 `client_unavailable` / `control_revoked` 语义。
 超时或取消保留用户接管，须用户手动交还，避免接续操作正在输入的页面。
 
-B-02（版本号待 root 分配）：`ask-user … --until-url <URL 前缀>`（MCP `untilUrl`，http(s)，最多 2048 字节）。主框架加载完一个在该前缀之下的页面时自动完成（BG51-02：按 URL 各部分比较——scheme、主机不分大小写且必须完全相同、端口补默认值、路径按整段、前缀里的查询参数须逐项出现在页面上，BG73-03），与用户点「完成」相同（先交还，再返回 `page`）。请求开始时已经在前缀下的标签（就地登录）要先离开再回来才算。「完成」「无法完成」按钮保留。不按域名特判（D40）。
+B-02（已合入正式版）：`ask-user … --until-url <URL 前缀>`（MCP `untilUrl`，http(s)，最多 2048 字节）。主框架加载完一个在该前缀之下的页面时自动完成（BG51-02：按 URL 各部分比较——scheme、主机不分大小写且必须完全相同、端口补默认值、路径按整段、前缀里的查询参数须逐项出现在页面上，BG73-03），与用户点「完成」相同（先交还，再返回 `page`）。请求开始时已经在前缀下的标签（就地登录）要先离开再回来才算。「完成」「无法完成」按钮保留。不按域名特判（D40）。
 
-B-04b（版本号待 root 分配）：`ask-user … --point @eN`（MCP `point`，元素 ref，写法同其他命令：`@e12`、`e12`、`ref=e12`、iframe 里的 `@f2e15`；服务端归一化成 `e12` 后原样交给 Mac）。用于需要用户亲自在页面上操作某个控件（改设置、选项、授权）时指出它，不要只用文字描述位置。等待期间，Mac 在**这个标签**里给该控件持续描边（颜色、线宽同动作描边，只画在窗格内，不淡出），顶部「Agent 请你：…」提示条照常显示请求文案，并补一句当前状态：`shown`「要操作的控件已用橙色框标出」、`offscreen`「在当前可见区域之外，滚动页面可以找到」、`gone`「标出的控件已不在页面上」。描边只在请求存续期间存在：用户点「完成」/「无法完成」、超时、Agent 取消、撤销授权、关闭标签、客户端断开时随请求一起清除；页面跳转后旧 ref 失效，描边消失（请求不因此结束，除非另有 `--until-url`）。**定位方式沿用动作描边**：Mac 每约 150 ms 用 `__loomAgent.cueOf(ref)` 读一次控件在主视口里的 CSS 盒（不滚动页面、不触发任何操作），按页面缩放 × 放大倍数换算并裁剪到窗格，所以页面滚动、布局变化、窗格缩放时描边跟着控件走；描边视图不接收鼠标，点击与输入仍由用户自己做。控件整个在窗格可见区域之外时不描边（Agent 要先把它滚到可见处时用 `scroll`/`find --scroll`，Argo 不替它滚）；iframe 在另一个进程里（跨源）时只有名字没有可用的盒，不描边。读取失败（ref 失效、控件被隐藏、跨进程 iframe）永远不让命令失败：请求照常等待、完成。结果在 `completed:true` 之外多一个 `pointed`：整个请求期间描过边为 `true`；从未描过为 `false` 并附 `pointNote`（原因，脱敏、最多 200 字），CLI 输出「已完成。没能在页面上描出 point 指的控件（…），用户只看到了说明文字」。不认识 `point` 的旧客户端会忽略它：服务端在回复里没有 `pointed` 时补上 `pointed:false` 和「客户端版本较旧」的说明。`point` 不进 history，也不进演示回放（`command.args` 里出现 `point` 被拒，同 `ref`）；归属沿用 ask-user：只对 Agent 能操作的标签生效，受每个 Agent 最多 3 个自己的标签和页面授权规则约束，不新增写操作，也不新增路由。
+B-04b（已合入正式版）：`ask-user … --point @eN`（MCP `point`，元素 ref，写法同其他命令：`@e12`、`e12`、`ref=e12`、iframe 里的 `@f2e15`；服务端归一化成 `e12` 后原样交给 Mac）。用于需要用户亲自在页面上操作某个控件（改设置、选项、授权）时指出它，不要只用文字描述位置。等待期间，Mac 在**这个标签**里给该控件持续描边（颜色、线宽同动作描边，只画在窗格内，不淡出），顶部「Agent 请你：…」提示条照常显示请求文案，并补一句当前状态：`shown`「要操作的控件已用橙色框标出」、`offscreen`「在当前可见区域之外，滚动页面可以找到」、`gone`「标出的控件已不在页面上」。描边只在请求存续期间存在：用户点「完成」/「无法完成」、超时、Agent 取消、撤销授权、关闭标签、客户端断开时随请求一起清除；页面跳转后旧 ref 失效，描边消失（请求不因此结束，除非另有 `--until-url`）。**定位方式沿用动作描边**：Mac 每约 150 ms 用 `__loomAgent.cueOf(ref)` 读一次控件在主视口里的 CSS 盒（不滚动页面、不触发任何操作），按页面缩放 × 放大倍数换算并裁剪到窗格，所以页面滚动、布局变化、窗格缩放时描边跟着控件走；描边视图不接收鼠标，点击与输入仍由用户自己做。控件整个在窗格可见区域之外时不描边（Agent 要先把它滚到可见处时用 `scroll`/`find --scroll`，Argo 不替它滚）；iframe 在另一个进程里（跨源）时只有名字没有可用的盒，不描边。读取失败（ref 失效、控件被隐藏、跨进程 iframe）永远不让命令失败：请求照常等待、完成。结果在 `completed:true` 之外多一个 `pointed`：整个请求期间描过边为 `true`；从未描过为 `false` 并附 `pointNote`（原因，脱敏、最多 200 字），CLI 输出「已完成。没能在页面上描出 point 指的控件（…），用户只看到了说明文字」。不认识 `point` 的旧客户端会忽略它：服务端在回复里没有 `pointed` 时补上 `pointed:false` 和「客户端版本较旧」的说明。`point` 不进 history，也不进演示回放（`command.args` 里出现 `point` 被拒，同 `ref`）；归属沿用 ask-user：只对 Agent 能操作的标签生效，受每个 Agent 最多 3 个自己的标签和页面授权规则约束，不新增写操作，也不新增路由。
 
-FT46-02（版本号待 root 分配）：Mac 壳按工作区在内存里记住用户关掉的最近 10 个网页标签（完整 URL、标题、关闭时间；不落盘，不受 D47 历史入库规则影响；`window.close()` 和 OR-025 随 Agent 结束关掉的标签不记）。焦点在浏览器窗格时 ⌘⇧T 重开最近一个（`browser {op:"reopenClosed", ws}`），其他焦点仍是重开终端；「最近关闭」对话框多一节「网页」（`reopenClosed {key}`）。页面切工作区时请求 `closedTabs`，壳推 `closedTabs {ws, tabs:[{key,url,title,closedAt}]}`；需要能力 `browser.reopen`。重开的是新标签（新 id），排在标签条末尾。
+FT46-02（已合入正式版）：Mac 壳按工作区在内存里记住用户关掉的最近 10 个网页标签（完整 URL、标题、关闭时间；不落盘，不受 D47 历史入库规则影响；`window.close()` 和 OR-025 随 Agent 结束关掉的标签不记）。焦点在浏览器窗格时 ⌘⇧T 重开最近一个（`browser {op:"reopenClosed", ws}`），其他焦点仍是重开终端；「最近关闭」对话框多一节「网页」（`reopenClosed {key}`）。页面切工作区时请求 `closedTabs`，壳推 `closedTabs {ws, tabs:[{key,url,title,closedAt}]}`；需要能力 `browser.reopen`。重开的是新标签（新 id），排在标签条末尾。
 
-FT42-03（版本号待 root 分配）：选取元素选中 `<table>`、它的单元格/行，或 role=table/grid/treegrid 的容器时，壳额外读出渲染出来的行（表头 + 最多 500 行，单元格取 innerText，制表符和换行压成空格，隐藏行跳过），按 `BrowserRedact.text` 逐行脱敏，最多 512 KiB（只保留整行）。element.md 加「## 表格内容（TSV）」一节，写明「共 N 行，只取前 500 行」。放进输入框后的提示里有「复制为 TSV」。
+FT42-03（已合入正式版）：选取元素选中 `<table>`、它的单元格/行，或 role=table/grid/treegrid 的容器时，壳额外读出渲染出来的行（表头 + 最多 500 行，单元格取 innerText，制表符和换行压成空格，隐藏行跳过），按 `BrowserRedact.text` 逐行脱敏，最多 512 KiB（只保留整行）。element.md 加「## 表格内容（TSV）」一节，写明「共 N 行，只取前 500 行」。放进输入框后的提示里有「复制为 TSV」。
 
-B-11 / BG51-01（版本号待 root 分配）：网页进程崩溃后，可见的标签和 Agent 正在用的标签（Agent 自己开的，或它的命令正在/刚在这个标签上执行）立即重新加载；其他隐藏标签标记为待重载，等显示出来或 Agent 命令要用时再加载，期间任何主框架导航都会取消这个标记。Agent 下一条作用于该标签的命令先等页面加载完，结果带 `crashed:true`，文字输出第一行提示「这个标签的网页进程崩溃过，Argo 已重新加载」（每次崩溃只提示一次）。
+B-11 / BG51-01（已合入正式版）：网页进程崩溃后，可见的标签和 Agent 正在用的标签（Agent 自己开的，或它的命令正在/刚在这个标签上执行）立即重新加载；其他隐藏标签标记为待重载，等显示出来或 Agent 命令要用时再加载，期间任何主框架导航都会取消这个标记。Agent 下一条作用于该标签的命令先等页面加载完，结果带 `crashed:true`，文字输出第一行提示「这个标签的网页进程崩溃过，Argo 已重新加载」（每次崩溃只提示一次）。
 
-B-12（版本号待 root 分配）：网页的文件选择框（不是选文件夹时、主机已连接）在 Mac 的打开面板上多一个「从开发机选择…」。点它关掉面板，壳推 `remoteChooser {ws,tab,id,multiple}`，页面弹「从开发机选择文件」，从工作区第一个根目录开始浏览（`GET /api/browse?files=1` 额外列出普通文件和指向普通文件的链接及其大小，目录在前），只能在工作区根目录之内往上走；选好后发 `browser {op:"remoteChooser", id, files:[{path,name,size}]}`（取消则 `cancel:true`）。壳按 `upload` 的同一套规则检查（1–10 个，每个 50 MiB，合计 100 MiB），经受管的 `/api/download`（服务端照旧做工作区范围检查）暂存到 Mac 私有目录，再交给网页。BG62-01：页面不是这个工作区（或没有工作区）时立即回 `cancel:true`；壳在 Argo 页面重载、该网页标签发生导航以及等待 10 分钟后结束等待并取消网页的选择，网页之后还能再次打开文件选择。
+B-12（已合入正式版）：网页的文件选择框（不是选文件夹时、主机已连接）在 Mac 的打开面板上多一个「从开发机选择…」。点它关掉面板，壳推 `remoteChooser {ws,tab,id,multiple}`，页面弹「从开发机选择文件」，从工作区第一个根目录开始浏览（`GET /api/browse?files=1` 额外列出普通文件和指向普通文件的链接及其大小，目录在前），只能在工作区根目录之内往上走；选好后发 `browser {op:"remoteChooser", id, files:[{path,name,size}]}`（取消则 `cancel:true`）。壳按 `upload` 的同一套规则检查（1–10 个，每个 50 MiB，合计 100 MiB），经受管的 `/api/download`（服务端照旧做工作区范围检查）暂存到 Mac 私有目录，再交给网页。BG62-01：页面不是这个工作区（或没有工作区）时立即回 `cancel:true`；壳在 Argo 页面重载、该网页标签发生导航以及等待 10 分钟后结束等待并取消网页的选择，网页之后还能再次打开文件选择。
 
 ## v1.50 — 真实组件库实操：虚拟滚动、页面提示与输入目标
 
@@ -4799,7 +4799,7 @@ ref；连接中的同一元素仍可继续操作。状态跟随文档内 ref 生
 
 握手必须是 `Authorization: Bearer <本机 HTTP token>`，并带精确的
 `Origin: http://127.0.0.1:<主 UI 端口>`；只用 Cookie 或 `?t=` 均拒绝，
-即使同时提供 Bearer，也不接受含 `t` 的注册 URL。设备配对 token 仍由 Swift／钥匙串保管，
+即使同时提供 Bearer，也不接受含 `t` 的注册 URL。设备配对 token 仍由 Swift／`LocalCredentialStore`（0600 本地 `.loom-credentials`，自动迁移旧版钥匙串条目，见 v1.14）保管，
 本接口只接收通过现有网关 token op 取得的宿主 HTTP Bearer。
 原生 WebSocket 客户端也必须显式发送上述 Origin，端口为本机 `serve --local` 的实际端口。
 缺少 Origin、端口或协议不匹配均返回 403，不会建立登记会话。
@@ -4896,9 +4896,9 @@ Tunnel、link、U049 预算、BrowserHost、Attention、MacCap、FileTransfer �
 - **启动不让用户选机（U136）。** 启动时先给每台已保存的宿主（本机和开发机）建立会话，再开唯一的窗口并把每个会话绑定到它
   （每台宿主一个自己的 `BrowserTabsController`，回调按宿主路由），然后所有宿主在后台**并发**连接，各用各的 U049 预算，互不等待；
   窗口在连接完成前就打开，本机的连接进度显示在页面遮罩里，开发机的状态显示在侧栏（见下「页面看到的宿主状态」）。
-  需要用户先做事的宿主不会自己弹任何东西：钥匙串锁定或需要授权时读设备凭据（`kSecUseAuthenticationUIFail`，禁用授权弹窗）
+  需要用户先做事的宿主不会自己弹任何东西：设备凭据优先直接读取本地 `LocalCredentialStore`（0600 本地 `.loom-credentials`，不触发钥匙串弹窗，见 v1.14）；仅在首次迁移旧版钥匙串条目且钥匙串锁定或需要授权时（`kSecUseAuthenticationUIFail`，禁用静默授权弹窗）
   失败，该宿主标 `deferred`（「待连接」），未尝试，不计失败，用户点侧栏/设置里它的「连接」才做那一次带交互的连接；
-  未配对或钥匙串里没有凭据时标 `needs-pairing`，点「重新配对」才弹配对表。全新安装没有已配对宿主，直接进本机。
+  未配对或本地凭据与旧钥匙串均无凭据时标 `needs-pairing`，点「重新配对」才弹配对表。全新安装没有已配对宿主，直接进本机。
   没有可见窗口时点 Dock 图标（或菜单栏「打开 Argo」）重新打开这唯一的窗口。旧的 `loom.openHosts`、`loom.lastUsedHost` 在启动时删除。
 - **升级。** 窗口在会话连接之前已存在，每台开发机的这一轮连接发现 Argo 与应用自带的不同且 `autoInstall` 开着时直接升级；
   升级会结束开发机上的终端（ptyd 协议变化）时，在窗口里弹出确认，写明是哪台开发机。没有窗口持有某宿主的浏览器时（窗口已关闭后的重连）仍不推包，
@@ -4916,7 +4916,7 @@ Tunnel、link、U049 预算、BrowserHost、Attention、MacCap、FileTransfer �
   开发机上的路径不是这台 Mac 的路径。`layoutSave`/`layoutFlush` 接受任何已保存宿主的布局；启动脚本里的 `window.loomNative.hostLayouts` 是
   `{hostID: 快照}`（每台已保存宿主一份，取代原来的单个 `hostLayout`），`window.loomNative.hostID` 是提供页面的宿主（本机）。
 - **页面要求壳做的事：** `{type:"hostAction", op, hostID}`，`op` 为 `connect`（待连接宿主的那一次交互连接）、`reconnect`（新的恢复周期与新的 U049 预算）、
-  `pair`（重新配对）、`add`（配对新开发机）、`edit`（编辑名称、传输、升级和出网开关）、`remove`（确认后删除配对与钥匙串凭据，不动开发机上的数据）。
+  `pair`（重新配对）、`add`（配对新开发机）、`edit`（编辑名称、传输、升级和出网开关）、`remove`（确认后删除配对与 `LocalCredentialStore` 本地凭据及旧钥匙串条目，不动开发机上的数据）。
   配对、编辑、确认都是窗口上的 sheet。壳要页面做的事：`{type:"focusHost", hostID, ws?}`（菜单栏宿主行、通知、等待项：在同一窗口里切到该宿主）、
   `{type:"openSettings", section}`（应用菜单「管理开发机…」打开设置的「开发机」页）。等待项定位的 `target` 带 `hostID`。
 
@@ -5093,7 +5093,7 @@ manifest（`GET /api/app/latest` 的响应体，也是磁盘上的 JSON）：
 }
 ```
 
-`signer`（BG97-02）：主程序代码签名里 CMS SignerInfo 指向的证书（按 issuer+serial 或 subject key id 找）的 DER 的 SHA-256；ad-hoc 或未签名时省略，旧 manifest 也没有。Argo 只读不验签，验签仍由 Mac 安装前做。同一签名者的包之间才比 build：Mac 上传（`POST /api/app/publish`）遇到已发布包的 signer 与自己不同时 409「拒绝发布：签名不同：…由证书 xxxx 签名…」，不替换；`argo app publish`（LD）遇到不同签名者的已发布包时不比 build，直接替换。Mac 检查更新时 signer 与自己不同的包不作为更新提供（检查结果里说明哪台开发机的哪个 build 签名不同），「发布到开发机」也不提供给这样的开发机；signer 缺失的 manifest 照旧，由安装前的签名校验把关。Mac 端（读自己的证书、过滤）待 Mac 真机确认。
+`signer`（BG97-02）：主程序代码签名里 CMS SignerInfo 指向的证书（按 issuer+serial 或 subject key id 找）的 DER 的 SHA-256；ad-hoc 或未签名时省略，旧 manifest 也没有。Argo 只读不验签，验签仍由 Mac 安装前做。旧的 Mac 上传入口 `POST /api/app/publish` 已退役（服务端返回 404，见下方「客户端更新包的分发」）；分发主机上通过 `argo app publish` 发布时，遇到不同签名者的已发布包不比 build、直接替换。Mac 从 GitHub Releases 或已配对分发主机检查更新时，signer 与自己不同的包不作为更新提供（检查结果里说明哪台主机的哪个 build 签名不同）；signer 缺失的 manifest 照旧，由安装前的签名校验把关。Mac 端（读自己的证书、过滤）待 Mac 真机确认。
 
 `notes` 可省略（旧包、没写说明）。Mac 按同样的上限再校验一次，不合格按 manifest 无效处理。确认框在版本信息上方列前 8 行，多出的显示「还有 N 条，点「查看全部」」并多一个「查看全部」按钮；应用内更新装好后，这一版的说明记在壳的 UserDefaults（`loom.appUpdate.installedNotes`，按 build），「关于 Argo」只在运行的正是这个 build 时显示。没有 notes 时两处都只有版本信息。
 
@@ -5339,7 +5339,7 @@ Mac 壳向页面声明的 `window.loom.shell.caps`（D49：`browser.find`、`bro
 
 # 网关封禁在握手前生效、拒绝日志合并、设置页可见（gw_ban，2026-11-05）
 
-安全审计 G1/G2/G3 与 UD-11。文档版本号由 root 分配。
+安全审计 G1/G2/G3 与 UD-11。已合入正式版。
 
 ## 已知设备地址
 - 「已知地址」= 已配对设备认证成功过的来源地址（IPv4 原样，IPv6 按 /64），按设备记录。`devices.json` 每个设备新增 `addrs:[{addr,last}]`：最近用过的地址，最新的在前，最多 8 个（`MaxDeviceAddrs`）。设备第一次从某个地址认证（任意 op）或配对时写入；之后每次 control 流刷新该地址的 `last` 并移到最前。网关启动时读入全部设备的 `addrs`，所以升级重启后 Mac 从公司、家里、热点任何一个用过的出口重连都会被认出。
@@ -5450,7 +5450,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 
 # 分叉没开始就结束（UD-09）与被系统强杀（FT47-04，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - 分叉没开始就结束：分叉出的 run（manifest 有 `fork_run_id`）在启动后 30 秒内结束，且没有本次启动之后的回复（原生分叉复制过来的旧回复不算），`GET /api/agents`、`GET /api/agents/{run}` 带 `earlyEnd:{seconds}`。侧栏行的短词换成「没开始就结束」，悬停写「分叉没开始就结束了：运行 N 秒，还没有回复。原因：…」（原因即 UD-02 的结束原因），行内「重试」按钮与行菜单「用同样的上下文重试」对同一个源 run 再分叉一次：同一个 CLI 和指令（指令取本浏览器 `loom.fork.asked` 里的记录，不同步到 Mac 壳；没有记录时不带指令并提示），新终端放在失败的那个旁边，失败的终端随后关闭。不自动重试；源 Agent 已退出时按 Argo 的报错提示。
 - 被系统强杀：`_agent` 看到 CLI 被 SIGKILL 结束（不是它自己挂断后补的 kill）时，顺手读一次 `/proc/pressure/memory` 的 `full avg60` 和 `/proc/meminfo` 的可用比例，写进 `runtime.json` 的 `end_memory:{full_avg60, available_percent}`（读不到的部分省略）。`full avg60 ≥ 1%` 时 `end_reason` 记为 `oom`，否则仍是 `signal:9`。cgroup `memory.events` 的 `oom_kill` 旁证等 D75（run 有自己的 scope）落地后再加。
@@ -5459,7 +5459,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 
 # 意外退出通知（FT74-01）与以问句结尾的完成（FT79-01，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - `/api/attention` 每个 agent 增加 `endReason`、`endText`（页面悬停的同一句话，Argo 与 `end-reason-model.js` 都按 `mac/Tests/LoomKitTests/Fixtures/end-texts.json` 校验）、`endUnseen`（结束晚于用户最后一次看这个 run）、`asking`（见下）；运行中的 run 都没有。与 ptyd_lost 的 run（终端在另一个 ptyd，当前 ptyd 里没有）也列出：`terminal` 为空，`endReason:"ptyd_lost"`，直到它自己写下结束或在恢复横幅上被忽略。serve 在新 ptyd 上扫描失联包装进程期间，快照的 `loading` 加 1（缺席的 run 可能就是失联的）；扫描完对每个失联 run 发一条 agents 事件，让壳重新取快照。
 - Mac 壳：`endReason` 是 `exit`、`signal:N`、`oom`、`ptyd_lost` 且用户当时不在看这个 Agent 时，按「需要你时通知」开关发「xxx 意外退出了」（正文：工作区 · 标题、`endText`、「可以续接」；固定 id `loom.exit.<host>.<run>`，同一次结束只发一次，重新启动后撤回）。它取代同一次结束引起的「出错了」。ptyd_lost 写「xxx 与 Argo 失联了」，点开进该工作区的历史会话（`view:"sessions"`）。Esc 中断（没有 endReason）、关闭终端（user_close）、ptyd 重启（恢复横幅负责）、挂断不发。20 秒内 ≥3 个 run 以同一句（去掉当时的内存读数）结束时，按 FT47-03 的规则合并成「N 个 Agent 意外退出了」，点开进总览并只看意外退出的 Agent（`view:"exited"`）。
@@ -5470,7 +5470,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 
 # 约好稍后继续的回合（FT99-02，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - 判定：Claude 回合的最后一个工具调用是 `ScheduleWakeup`（input `delaySeconds/prompt/reason/noop`）。约定时间取它的 tool_result「Next wakeup scheduled for … (in Ns)」：结果时间 + N 秒；还没有结果时取调用时间 + `delaySeconds`。之后任何别的工具调用、新的用户消息、或调度失败（`is_error`）都取消它。Codex 没有这个工具。
 - 卡片（`GET /api/agents`、`/api/agents/{run}`）在 done、非中断时带 `wakeup:{at, prompt, overdue?}`，`prompt` 是首句（打码后截 60 字）。状态仍是 done。约定时间之前（含之后 5 分钟内）不算未读，attention 与运行中同档（1），不进「已完成」也不进「等你回答」；过了 5 分钟还没有新记录，`overdue:true`，并按现有卡住规则给 `stuck:{reason:"wakeup"}`、attention 3。
@@ -5479,7 +5479,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 
 # 后台命令、原地打转与结束通知补充（end_reason_ux r4，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - FT120-01：`GET /api/agents/{run}/background` → `{commands:[{id, description, started, seconds, output, tail?, note?}]}`，按开始时间排序。输出文件取自 Claude 后台调用结果里的 `Output is being written to: <path>`，只认 `/tmp/claude-<uid>/<project>/<本 run 的会话>/tasks/<id>.output`（子 Agent 用父会话），别处的路径不读。`tail` 是文件最后 4 KB 里最后 3 行非空文字（去掉 ANSI，丢掉被截断的第一行）；没有路径时 `output:false`、页面写「Agent 没有说输出写在哪里」。`GET /api/agents/{run}/background/{id}/output` → `{text, truncated}`（最后 1 MB，只读，不跟随符号链接；没有可读输出时 404）。页面的「后台 N」（侧栏行、终端标签）可点，列出命令、「已运行 …」和最近输出，「打开完整输出」进只读查看器。没有「停掉」：Argo 没有这些命令的进程号。
 - FT120-02：卡片带 `backgroundNames`（最早的 3 个有描述的命令，各截 80 字）。关闭终端/标签的确认框在有后台命令时写「还有 N 个后台命令在跑：a、b 等。关闭会一起结束它们，续接也拿不回来。」，按钮改为「仍然关闭」。
@@ -5492,7 +5492,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 
 # 通知声音、音量与真实测试通知（feat/notify-sound，2026-11-10）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - 设置 → 通知为「等你回答」和「已完成」分别提供 `default`（系统默认）、`glass`、`hero`、`ping`、`pop`、`submarine`、`none`（静音）及 0–100 音量。页面键为 `notifyNeedsYouSound`、`notifyNeedsYouVolume`、`notifyDoneSound`、`notifyDoneVolume`；默认分别是系统默认/100、静音/100，因而已完成通知保持原有的静默表现。系统默认提示音的音量由 macOS 管理。
 - 四项随原来的 `notifySettings` / `notifySettingsQuery` 以 `needsYouSound`、`needsYouVolume`、`doneSound`、`doneVolume` 一并同步并由 Mac 壳按主机持久化。新壳回复总是带这四项；旧页面整组不发时保留壳内已有值，字段不全、未知声音或越界音量拒绝处理。壳能力新增 `agent.notify.sound`，旧壳不显示声音、试听和测试控件。
@@ -5501,7 +5501,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 
 # 页面与 Mac 壳状态不随端口和版本丢失（state_page，D68，2026-11-05）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 ## 页面用户状态由 Mac 壳按主机 id 保存
 - 选 A（壳按主机 id 保存），不选固定 origin：端口被占时 `Ports.pick` 必须换端口；自定义 scheme 不支持 WebSocket，鉴权 cookie 按 `127.0.0.1:<端口>` 下发，换 scheme 要重做隧道鉴权。
@@ -5524,7 +5524,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 
 # 导出配置 / 导入配置（config_export，FT28-01，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - 设置页底部「导出配置…」「导入配置…」。文件 `argo-config-<本地日期>.json`：`{format:"argo-config", version:1, exportedAt, note, page:{settings, agentRecent}, macHosts, machines:[{name, current, host, sections, omitted}]}`。`note` 固定写「凭据需重新填写…」。
 - `GET /api/config/export` → `{host, sections:{<类>:[{key,label,value,paths?}]}, omitted:[{section,label,reason}]}`。类与写入顺序：`profiles`（config.json 的 profiles；`key` 是 profile 名，未命名的条目用命令，同一命令、不同名字的 profile 是不同的项，导入按同一身份合并，BG482-01）、`switches`（`ext`/`ext.tracker`/`ext.kit`/`network`/`tps`/`heal`，只导出 config.json 里写过的键）、`roles`（只在有 roles.json 时）、`quickCommands`（全局 + 项目，项目按目录而不是 id）、`worktreeSetup`（每仓库 + 显式设过的端口起点）、`agentSwitches`（改文件前确认、自动检查点、浏览器/手机/界面 Agent 工具）、`autoContinue`（auto-continue.json 的 plan、planLimit、errors，三项都必须有，缺任何一项「已跳过：内容无效」，BG482-02；写入失败时内存里的设置也不变）、`notify`（每个目标只有名字、类型、事件、正文/离开时/启用三个开关）。
@@ -5533,7 +5533,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 - `POST /api/config/import {machine, apply:{<类>:{overwrite}}, tokens:{<类>:token}, page}`：重新预览；选中的类有任何一类 token 变了 → 409 `{code:"config_changed"}`，不写任何东西。否则先把选中类要写的文件原样复制到 `$XDG_STATE_HOME/loom/config-backups/<UTC>-import/`（`manifest.json` 记录不存在的文件；`page` 存为 `page.json`；先写到临时目录再改名，保留最近 5 份），备份失败不写入。然后按顺序写 `new` 项和（`overwrite` 时）`differs` 项，各类走所有者自己的写入接口（`configfile.Update`、`SaveRoles`、`quickcommands.Store.Import`、`worktreesetup.SaveConfig`、`notify.ImportTargetOptions` 等）。只新增或覆盖，不删除。某一类失败时停下：之前的类保持已写入，之后的类 `notRun`；结果 `{backup, results:[{id,label,status,applied,error?}]}`。再导入同一文件只写还缺的项。
 - 代理：导入的代理地址与本机同地址同用户、文件里没有密码时，沿用本机的密码。通知目标：只更新本机已有的同名同类型目标，地址和 secret 不变；没有的列为已跳过。
 - 页面一类（`page`）由页面自己预览和写入：字号、行距、两个通知开关、浏览器自动打开、链接对调、出错后自动续跑、今日 Token、手敲 CLI 转托管提示、＋ 菜单排序（`loom.agent.recent`）。Argo 管的开关不在这一类。页面写入前的旧值随 `page` 进同一份备份。
-- Mac 壳能力 `config.transfer`：页面发 `{type:"configExport",id}`，壳回 `loom:native` `{type:"configExport",id,currentName,hosts,machines:[{name,config|null,error?}]}`。`hosts` 是远程主机的可迁移字段（名字、地址、端口、本地端口、SOCKS 端口、浏览器出网、自动升级、ssh target、指纹、传输方式），不含 id、deviceID 和钥匙串里的凭据；`machines` 是其他在线主机经隧道读到的 `GET /api/config/export`。壳同时为主页面的文件选择框提供只选一个 JSON 的面板；旧壳上「导入配置…」提示升级。
+- Mac 壳能力 `config.transfer`：页面发 `{type:"configExport",id}`，壳回 `loom:native` `{type:"configExport",id,currentName,hosts,machines:[{name,config|null,error?}]}`。`hosts` 是远程主机的可迁移字段（名字、地址、端口、本地端口、SOCKS 端口、浏览器出网、自动升级、ssh target、指纹、传输方式），不含 id、deviceID 和设备凭据（`LocalCredentialStore`／旧钥匙串）；`machines` 是其他在线主机经隧道读到的 `GET /api/config/export`。壳同时为主页面的文件选择框提供只选一个 JSON 的面板；旧壳上「导入配置…」提示升级。
 - 主机列表只导出：导入主机列表（FT28-02，改 HostStore / ConnectView）没有做，预览里显示为「仅导出」。每个窗口只导入到自己的主机。
 
 # 全局快捷键自定义（feat/custom-shortcuts，2026-11-10）
@@ -5569,7 +5569,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 
 # 服务端状态的版本、备份与隔离（state_server，D68，2026-11-05）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - 每类用户状态在 `internal/statefile` 登记（`statefile.Register`）：类别、文件、当前版本、`N→N+1` 升级步骤。`argo version --json` 的 `state` 列出各类 `{min,current}`，`ptydAttachable` 列出能接的 ptyd 协议。
 - 读到旧版本：原件逐字节备份为 `<文件>.pre-v<N>-<时间>`，按步骤升级后原子写回；备份或写回失败时本次只读。读到更新版本：只读，写入返回 409。读不懂：原件改名为 `<文件>.invalid-*`，这一项从空开始；列表里的单项坏了写进 `<文件>.invalid-items-*`。run 记录、同题比较、后台任务、角色表、设备表、config.json 坏了不改名，原地报错。非缓存文件为 0 字节同样算读不懂（断电丢写，不当成「没有设置」；登记为 `EmptyOK` 的除外，目前只有手写的空 config.json，恢复和提示也不把它当坏副本，BG122-02）。文件在但读不了（权限、I/O）时，任何类别都不改名，报错里同样给出恢复命令。每次都进 `/api/health` 的 `warnings`，提示里给出 `argo state restore <类别> --at <备份 id>`：指向最新一份含这份文件可读副本的快照（不是隔离之后拍的），该快照标为保留、不参与轮换，直到那份文件重新能读（恢复或被重写）才解除，不设份数上限（BG81-01）。浏览器/手机 Agent 工具开关与编辑确认开关隔离后，之后每次读都按安全值（工具关、确认开），直到用户重新设置。
@@ -5616,7 +5616,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
   - `pushed`：没有任何远端分支包含 HEAD 时为 false，页面提示「推送前打不开」。页面不弹确认，直接复制并提示。
   - 文件未提交、没有 Codebase remote 时返回 400；路径不在工作区内时返回 403。
 
-# 常用话术、一条消息发给多个 Agent、发送历史（multi_send FT6-01..03，2026-11-05；版本号待 root 分配）
+# 常用话术、一条消息发给多个 Agent、发送历史（multi_send FT6-01..03，2026-11-05；已合入正式版）
 
 ## 常用命令的 `message` 类型（FT6-01）
 
@@ -5641,7 +5641,7 @@ Agent 输入框的按钮行在有其它可用 Agent 时显示「多发」：勾�
 输入框为空时 ↑ 取这个 Agent 最近发过的消息（每个 Agent 50 条），光标在开头时再按 ↑ 取更早的，光标在末尾时 ↓ 往回，回到空；⌥↑ 用所有 Agent 的历史。改动过的回填就是普通草稿，方向键恢复原义。页面 `localStorage` 按主机分键（BG22-01）：`loom.sentHistory:<主机>`，主机是 Mac 壳的 host id，普通浏览器里是 `/api/health` 的 `host`；两者都不知道时不读不写。同一个 origin 后面换了主机（隧道端口复用），⌥↑ 只看到当前主机发过的。键里按 run 存 `{at, text, ref?}`：只有用户写的文字和引用的标签（如 `src/x.go:1-9`），不存引用的内容；超过 32 KiB 的消息不存，最多保留 30 个 Agent（最久没用的先丢）。多发时每个收到的 Agent 都记一条，所以在 B 的输入框里也能 ↑ 到刚才一起发给 B 的话。
 # Argo 复核命令与过程核对（task_verify，FT29-01/02，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 ## 复核命令（FT29-01）
 - 同题比较的 `--check` 放宽到所有后台任务：`argo task start … --check "<shell 命令>" [--check-timeout 10m]`。任务 `reported_done` 后，**它自己的 runner** 在任务目录（`--worktree` 时是该 worktree，否则是 `-w`）运行一次 `/bin/sh -c`，规则与同题比较的检查相同（独立进程组、默认 10 分钟、`check.log`、meta `check`、只跑一次、**不改 outcome 和 `task wait` 退出码**）。
@@ -5714,7 +5714,7 @@ Agent 输入框的按钮行在有其它可用 Agent 时显示「多发」：勾�
 
 ## 普通终端多行粘贴确认（FT59-01）
 
-文档版本号由 root 分配。纯前端，没有新接口。
+已合入正式版。纯前端，没有新接口。
 
 - 适用：⌘V 和终端右键菜单「粘贴」进**普通终端**（不是托管 Agent，也不是识别出的手动 Agent CLI），设置「终端 → 多行粘贴前确认」开着（默认开，存在页面设置 `pasteGuard`），并且粘贴到达的窗格里至少有一个会逐行执行：程序没开 bracketed paste（2004）且不在 alternate screen。
 - 广播中，每个目标按**它自己**的模式判断（BG126-01）：源终端开着 2004、某个目标没开时同样先确认；正文写「共 N 行，这个终端里不会直接执行」，再写「另外 M 个终端也会收到，其中 X 个没开括号粘贴，会逐行执行：<名字>」（最多列 5 个，其余写「等 X 个」）。三个按钮同时作用于源终端和全部目标。
@@ -5728,7 +5728,7 @@ Agent 输入框的按钮行在有其它可用 Agent 时显示「多发」：勾�
 
 ## Agent 输入框：粘贴大小与附件（FT59-02）
 
-文档版本号由 root 分配。纯前端，复用 `POST /api/upload` 与队列接口，没有新接口。
+已合入正式版。纯前端，复用 `POST /api/upload` 与队列接口，没有新接口。
 
 - 草稿超过 20 行或 8 KiB 时，按钮行显示「N 行 · X KiB」。字节数按 Argo 的算法：`cleanText` 之后的 UTF-8 字节。
 - 超过单条消息上限 `TEXT_MAX`（256 KiB，与 Argo `queueMaxText` 相同）时，大小变成警告色，并出现「存为附件发送」。此时按 Enter 或点发送，**不发请求**，提示「超过单条消息 256 KiB 的上限，没有发送；可以「存为附件发送」」，焦点移到该按钮。
@@ -5857,7 +5857,7 @@ Agent 输入框的按钮行在有其它可用 Agent 时显示「多发」：勾�
 - 页面入口在「设置 › Agent › 主 Agent 提示词」：查看全文、编辑…（在页面里编辑；`lead.md` 在配置目录里，不在任何工作区根内）、恢复内置（需要确认）。
 
 
-# 机器监控页与底栏一项（U164、D71，2026-11-06；版本号待 LD 分配）
+# 机器监控页与底栏一项（U164、D71，2026-11-06；已合入正式版）
 
 每台主机自己的 Argo 采样自己（`internal/hostres`），页面按主机读。
 
@@ -5963,7 +5963,7 @@ Agent 输入框的按钮行在有其它可用 Agent 时显示「多发」：勾�
 
 # 抽屉的改动与提交（changes_scope，FT84-01 / FT87-01，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 ## 改动在哪（FT84-01）
 - `GET /api/agents/{run}` 的 `changes[]`、`GET /api/agents/{run}/members/{id}` 的 `changes[]` 每条多两个字段：`scope` 为 `checkout`（在该 run 的检出内：团队视图按主 Agent 的 cwd，成员按成员 cwd）、`repo`（在另一个 git 工作树里）、`outside`（不在任何 git 工作树里）；`head` 为 HEAD 里是否有这个文件（`git --no-optional-locks cat-file --batch-check`，每个仓库一次）。git 读不了时没有 `head`；相对路径没有 `scope`。
@@ -5982,7 +5982,7 @@ Agent 输入框的按钮行在有其它可用 Agent 时显示「多发」：勾�
   页面按组列出，组头写仓库名（「pack/main」）；「审阅这个提交」用这一组的仓库，上下文取这个 Agent 的，取不到时用当前上下文。「复制摘要」里每条提交前写仓库名。
 # 回答和终端里的提交号链接（commit_links FT80-01，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - 候选：7–40 位小写十六进制的词，被反引号包住，或前后是空白、Markdown 强调符（`*` `~`）、中英文标点；`.` `:` 只作句末标点（`abc1234.go`、`file.abc1234`、`commit:abc1234` 不算），URL 里的不算。
 - **`POST /api/git/objects`** `{ws, dir, tokens:[…]}` → `{top, commits:[{token, sha, base, title, author, time}]}`，只读：
@@ -5997,7 +5997,7 @@ Agent 输入框的按钮行在有其它可用 Agent 时显示「多发」：勾�
   - 字节内部适配开启且仓库有 Codebase remote 时「在 Codebase 打开」：**`GET /api/ext/example/codebase/repo?ws=&dir=`** → `{commit}`，`commit` 是 `https://<host>/<repo>/commit/` 前缀，没有 Codebase remote 时为空串；页面随提交号一起探测，60 s 缓存。
 # 历史会话来源「我开的 / 全部」（session_origin，FT90-01，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - `GET /api/sessions` 每行多 `origin`、`kind`，按需多 `worker`：
   - `origin`：CLI 自己写的来源，取第一条带它的记录。Claude 为 `entrypoint`（`cli`、`sdk-cli`、`sdk-ts`、`claude-vscode`、`claude-desktop`…），Codex 为 `session_meta.originator`（`codex-tui`、`codex_exec`、`codex_sdk_ts`…；没有 originator 时取字符串 `source`）。之后续接也不改。
@@ -6059,7 +6059,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 
 ## 复制摘要（FT17-01）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - Agent 会话信息的「复制摘要」只用已有数据在页面里生成 Markdown：`GET /api/agents/{run}`（点击时重读一次）的标题、第一条不是 Argo 自动续跑（`by:"argo"`）的 `userTurns`（前 200 个字符）、`plan`、`changes`（超过 20 个折叠）、`commits`（本趟提交：短号加标题，`action` 的小字和「可能是 <标题> 的」放在括号里，`earlier`、`error` 各一行）和 `process` 里的测试/编译/检查步骤。
 - 步骤（`process[].steps[]`、成员的 `process`）多一个 `ended`：该步骤最近一次调用已有结果（`failed` 是这次结果为错误）。验证一节按最近一次写「通过」「失败」或「结果未记录」（调用还在跑，或 CLI 不报结果：目前 Codex 主会话的命令没有结果记录）。
@@ -6070,7 +6070,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 - 主 Agent 自己这一轮已结束、还有子 Agent 在跑时，侧栏行的状态字从「子 Agent 运行中」改为「2 个子 Agent 运行中 · 最久 18 分钟」；成员没有开始时间时只写个数。悬停提示逐行列出每个运行中的子 Agent：「名字 · 已 12 分钟」，最久的在前。只算运行中、未结束、不是后台任务卡片的成员，数据取自卡片 `members[].started`，不新增请求；侧栏每 20 s 的刷新会更新时长。
 # rebase / 合并停在半路（git_state，FT30-01，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - `GET /api/git/status` 每个仓库条目新增 `conflicts`（未合并 `U` 文件数，`truncated` 时只计已返回的文件）和 `operation`（没有进行中的操作时省略）：`{kind, step?, total?}`，`kind` 取 `rebase|merge|cherry-pick|revert|am`。rebase 的 `step/total` 读 `rebase-merge/msgnum`、`end`（`--apply` 时 `rebase-apply/next`、`last`），只 stat 和读两个小文件（`gitx.ReadOperation`），不起 git 进程。缓存指纹包含 operation；`MERGE_HEAD`、`CHERRY_PICK_HEAD`、`REVERT_HEAD`、`rebase-merge`、`rebase-apply` 出现或消失时 `/api/watch` 推送 `{type:"git", root}`（`git rebase --quit` 不动 HEAD 和 index）。
 - `GET /api/git/abort?ws=&root=&kind=` → `{backup:[path], unstaged}`（BG35-01）：中止会丢掉、而这次操作本身没有改动的文件（相对仓库根目录）。merge/cherry-pick/revert/am 的中止是 reset --merge：所有已暂存的条目被重置，没有暂存的改动和未跟踪文件保留；rebase 的中止是硬重置：已跟踪文件的未提交改动（暂存和没暂存的）都丢掉，`unstaged:true`。操作本身的文件：merge 取 `HEAD...MERGE_HEAD`，cherry-pick/revert 取该提交，rebase 取 `REBASE_HEAD`，am 取补丁。仓库不在 `kind` 中时 409 `operation_changed`。
@@ -6081,14 +6081,14 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 
 # 任务分支与 base 的距离（git_state，FT30-03，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - 后台任务（`argo task start --worktree <branch> --base <ref>`）的分支没有 upstream，`git status` 的 ahead/behind 恒为 0。`GET /api/tasks` 的每一行和团队卡片（Agent 详情的 `task`）新增 `worktree:{repo, branch, base, baseCommit, path, distance?}`；`distance` 为 `{ahead, behind}`（`git rev-list --left-right --count <base>...refs/heads/<branch>`，只比本地引用，不 fetch），读不了时为 `{error}`（例如 base 已删除）。任务直接工作在 base 上（base 等于分支）或 worktree 已删除时没有 `distance`。
 - 结果按「仓库、base、分支」缓存，只在 `packed-refs` 或两个引用可能所在的 loose ref 文件变化（inode、大小、mtime）时重算；团队卡片随每次 Agent 快照构建，平时只 stat。
 - 页面：侧栏「后台任务」行在落后时显示「落后 N」，悬停写明「落后 <base> N · 领先 M」；团队卡片显示同一句（落后或读不了时为 warn 色），落后时提供「让 Lead 同步到最新 base」：经投递队列给这个任务的 Lead 发固定消息，请它用 `argo task send <id>` 让任务把分支 rebase 到最新的 base、解决冲突后重跑检查并汇报。Argo 不直接改分支。
 # 全机共享的重活名额 `argo slot`（heavy_slots，FT20-04，2026-11-06）
 
-文档版本号由 root 分配。几十个 Agent 同时跑全量测试、Swift 编译会把机器打满；名额让任务内部的命令排队，不需要各自写排队脚本。只做单机，不跨主机。
+已合入正式版。几十个 Agent 同时跑全量测试、Swift 编译会把机器打满；名额让任务内部的命令排队，不需要各自写排队脚本。只做单机，不跨主机。
 
 ## 定义
 - `config.json`：`{"slots": {"heavy": {"max": 2}}}`。名额名只能用字母、数字、`_ - .`（不以 `.` 开头，≤ 64 字符）；`max` 必须是正整数。格式不对时 `slot run`/`slot list`/`GET /api/slots` 都报错，不按默认值猜。
@@ -6116,7 +6116,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 `$XDG_STATE_HOME/loom/slots/<名>/`：`slot.<i>`（第 i 个名额的锁文件）、`slot.<i>.json`（占用者记录，只在锁被占着时有效）、`queue/<优先级>-<到达 ns>-<pid>`（等待者持有 flock 的票据；没被锁住的票据属于已退出的等待者）。在 `sandbox.sh` 里运行的命令看到的是沙箱自己的状态目录，不和外面共享名额。
 # Argo 自动续跑的「继续」与用户原话区分（resume_mark，FT50-01，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - 记录：v1.22 错误续跑（`POST /api/agents/{run}/resume` 带 `auto:true`）和 v1.45 计划续跑每次自动写入「继续」时，**先**在 run 状态目录的 `auto_inputs.jsonl` 追加一行 `{at,text,reason,error?}`（`reason` 为 `error_resume` / `plan_continue`；`error` 是被续过去的原生错误一行，最多 200 字），再写 PTY。记录保留整个 run 的全部写入，随 run 目录一起清理，不按条数截断（BG87-01：截掉的旧行会让那条「继续」重新算成用户的话、被需求台账收走）；两次自动写入之间至少隔一个 run 冷却，文件很小，Argo 只在文件变化时重新解析。PTY 写入失败时删掉这一行；记录写不进去（含文件损坏）时不写 PTY，返回 `failed`「续跑记录未能写入，没有发送：…」。按钮手动续跑是用户自己的动作，不记录。文件损坏时原样保留，团队视图带一条 warning；这期间 leader 的需求台账暂停同步（warning「需求台账暂停同步…」），修好后照常补上。
 - 标注：Argo 读 transcript 后，把文本相同（去首尾空白）、原生时间在某次写入的 `[at-1s, at+5s]` 内的用户消息标成 Argo 的；每次写入最多标一条（最早那条），每条最多被一次写入标记。`-1s` 容忍按毫秒/秒取整的原生时间戳。实测（沙箱内真实 CLI + 本地 mock API，写入 `继续\r` 后读原生记录）：Claude Code 2.1.289 落盘时间比写入晚 59–72 ms，codex-cli 0.162.1 晚 25–50 ms，文本都是 `继续`。
@@ -6127,7 +6127,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 
 # Claude 备用模型（fallback_model，FT150-01，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - profile 增加 `fallback_models: ["模型", …]`（config.json）；`GET /api/agents/profiles` 对应字段 `fallbackModels`。
   只对 Claude 系（engine=claude，含包装脚本）有效：启动、续接、分叉和 `argo task` 的 headless 运行都拼 `--fallback-model a,b`；Codex/其他 CLI 不带，也不能设置。
@@ -6136,7 +6136,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 - CLI 行为（Claude Code 2.1.289 本地假网关实测）：主模型 503 `api_error` 时请求 1 次就换备用，529 `overloaded_error` 重试 3 次后换；每个用户回合开头先再试主模型。
   换了以后 transcript 写 `{type:"system", subtype:"model_fallback", originalModel, fallbackModel, trigger:"overloaded"|"server_error"}`。
 - 团队视图（`GET /api/agents/{run}`）增加 `fallback:{from,to,trigger,at}`：主 Agent 最近一次切到备用模型；主模型再次回答（assistant 记录的 `model` 等于 `from`）后消失。会话信息里显示一行「已改用备用模型」。
-# 会话库只读查看与工作区搜索（sessions_ux S1/S9、S2、S3、S5、S7，2026-11-05；版本号待 LD 分配）
+# 会话库只读查看与工作区搜索（sessions_ux S1/S9、S2、S3、S5、S7，2026-11-05；已合入正式版）
 
 ## `GET /api/sessions/{id}/transcript?ws=&engine=&source=&profile=&before=|after=|around=`
 
@@ -6186,7 +6186,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 
 # 数据与隐私：本机存储清单（data_privacy，FT14-02，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - `GET /api/storage`（与其它 `/api/*` 同一鉴权）→ `{host, at, bytes, items:[{id, path, also?, bytes, files, keep, clean?, unmeasured?, error?}]}`。只 lstat，不打开、不读任何文件；条目根目录本身是符号链接时先解析，根目录以下的符号链接不跟随、不计大小。状态根（`$XDG_STATE_HOME/loom`）、数据根（`$XDG_DATA_HOME/loom`）下每个普通文件恰好归入一项，具名项没认领的归 `other` / `otherData`。`bytes` 是各项之和。
   - `id`：`uploads`（`$XDG_STATE_HOME/loom/uploads`；BG7-01 之前版本留在 `$XDG_RUNTIME_DIR/loom/uploads` 的旧上传也计入这一项，该路径列在 `also`）、`downloads`、`notes`、`checkpoints`（只含元数据；快照提交在各仓库 `refs/argo/checkpoints/`，大小见 `GET /api/checkpoints/usage`）、`sessions`、`usage`、`logs`（状态根下的 `*.log`、`*.log.N`）、`diag`、`purge`、`ledger`、`other`、`programs`（`bin/`）、`editor`、`editorData`、`legacyBrowser`（旧版在开发机上运行 Chromium 时留下的程序和配置，当前版本不读写）、`worktrees`（用户代码，`unmeasured: true`，不遍历）、`otherData`。以后新增的 id 页面按原 id 显示在最后一组。
@@ -6218,7 +6218,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 - 页面：Agent 终端窗格头显示最新一条没看过的提示（「重构登录处理 提交了你的 1 个文件」「分支 → master」「改动被暂存」「工作区被重置」），悬停是完整一句（谁、何时、哪些文件）；点提交提示打开该提交对父提交的审阅视图，其他提示点一下即「知道了」。看过的 id 存在 `localStorage['loom.gitNotesSeen']`（最多 200 个）。只提示，不回滚、不弹窗。
 - 命令描述：`git checkout/switch <分支>` →「切分支 <分支>」，`git checkout -- <文件>`、`git checkout .`、带扩展名或 `./` 的路径、`git checkout <提交> <文件>`、`git restore <文件>` →「撤销改动 <文件>」，`git restore --staged` →「取消暂存」（不看磁盘，`release/v1.2` 这类仍是分支），`git stash`/`push`/`save` →「暂存改动」，`stash pop/apply` →「取回暂存」，`git reset` →「重置」；跳过 `git -C <dir>` 等全局参数。
 - Agent 终端标签：FT10-03 的「同改」不再在标签里放 chip（窄标签会把名字挤没），改为状态按钮右上角一个点，悬停写同一句话，点开会话页。
-# 后台化进程的端口归属（ports_scope，FT57-03，2026-11-06；版本号待 LD 分配）
+# 后台化进程的端口归属（ports_scope，FT57-03，2026-11-06；已合入正式版）
 
 - **终端各自一个 scope。** ptyd 新建终端时，若本机 systemd user 可用且已开 lingering（与 D75 任务 scope 同一个探测，`internal/userscope`），终端命令在 `loom-term-<终端 id>.scope` 里启动（`systemd-run --user --scope … -- <命令>`，PID、进程组、控制终端、环境不变，argv[0] 变成命令的绝对路径）。不可用时照旧直接启动，ptyd 日志写一行原因。旧 ptyd 起的终端不在 scope 里，重启 ptyd 后新开的终端才有。
 - **归属。** `GET /api/workspaces/{id}/ports` 的 `ports` 除了「祖先是终端 shell」，也认「与终端 shell 同在它自己的 scope」：`nohup … &`、`setsid`、子 shell 已退出后被 init / systemd 收养的进程，端口仍归原终端（Agent 的终端同样）。scope 成员读 shell 的 `/proc/<pid>/cgroup`（cgroup v1 的 `name=systemd` 行或 v2 的 `0::` 行），按本进程的 `/proc/self/mountinfo` 找到挂载点再读 `cgroup.procs`；只认名字恰好是 `loom-term-<该终端 id>.scope` 的 scope。进程自己再 `systemd-run --scope` 出去就不再算。
@@ -6227,7 +6227,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 
 # 同题对比：同角色 N 份、成员互比、一条「都做完了」（race_compare，FT56-01/02/03，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - **发起（FT56-01）**：「同题对比…」对话框多一个「成员」二选一：「不同 CLI 各一份」（原样）/「同一个角色跑 N 份」（角色下拉来自 `GET /api/roles` 中 CLI 为已安装 Claude/Codex 系的角色，份数 2–5，选角色时权限级别改成该角色的，仍可改）。新增「基线（可选）」：空表示仓库当前分支（原样），下面是与新建任务共用的「最近：…」（FT43-02 `loom.task.recentBases`，按仓库，不自动填），启动成功后记住。只是把已有的 `POST /api/tasks/race` 字段 `role`、`count`、`base` 接上，接口不变。等着启动完成时照旧打开对比弹层；点了「后台继续」的，完成时**不弹**对比框（成员才刚开始跑），只出一条「已启动同题对比 <id>：N 个成员」提示，带「打开对比」（FT135-03）。
 - **成员互比（FT56-02）**：对比表首列是勾选框。勾两个成员时表头一行出现「对比这两个」（不勾或只勾一个时它不可见但占位，表格不移动），打开 `kind=refs` 对比：表格中靠上的成员分支为基准、靠下的为对比；勾第三个会自动去掉最早勾的那个。每行的「查看改动」不变。勾选只决定打开哪份对比，不算对话框里「已填的内容」，关闭时不问「放弃已填的内容？」。
@@ -6237,7 +6237,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 
 ## 同题对比：成员用量、把成员的改动发给另一个成员作参考（race_compare，FT56-04/05，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - **成员用量（FT56-04）**：`GET /api/tasks/race/{id}` 的每个成员多 `usage:{input, output, cacheRead, cacheWrite, requests, total, cost?, costPartial?, currency?, unpriced?, error?}`（CLI `race status` 不带）。来源是该成员自己的原生会话：任务记录的 `session_id`，在它运行时的 CLI home（`native_home`，没有时取 CLI 默认 home）里找：Claude `projects/*/<session>.jsonl` 加 `<session>/subagents/*.jsonl`，Codex `sessions/*/*/*/*-<session>.jsonl` 与 `archived_sessions`。用和用量统计同一个解析（`providers.UsageScanner`：Claude 一条回答拆成多行时每个计数取最大值只算一次请求；Codex 输入去掉缓存部分、重复的累计快照不重复计，FT48）和同一个价目表（`config.json` 的 `usage.pricing`）。不走按天的索引，所以不受 31 天窗口限制；每个 transcript 按偏移增量读，弹窗 2 秒刷新时只读新增的行。会话还没写出 transcript 时没有 `usage`；有模型不在价目表里时 `costPartial`，`unpriced` 列出它们；没有价目表时没有 `cost`。`task send` 续跑同一个会话时，用量包含后续轮次。
 - 对比表在「用时」后面加「Token / 费用」列：主数字与用量统计页相同（未缓存输入 + 输出 + 缓存写，不含缓存读），有价格时加「· $0.081」，部分模型未定价时末尾加「+」；悬停看四个计数、含缓存读的总数、请求数、未定价的模型和读取错误。没有会话记录显示「—」。
@@ -6250,7 +6250,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 
 # 沿用另一台 Mac 的布局（layout_sync，FT28-03，2026-11-06）
 
-文档版本号由 root 分配。
+已合入正式版。
 
 - `PUT /api/workspaces/{id}/layouts/{device}`（与其它 `/api/*` 同一鉴权）`{savedAt, layout}`：`device` 是 Mac 壳给这台远程起的主机 id（`window.loomNative.hostID`，`[A-Za-z0-9-]{1,64}`），`savedAt` 是这台 Mac 上布局最后一次改变的毫秒时间，`layout` 是页面 `layout-sync-model.js` 的 `syncLayout` 结果（只有各上下文的标签、分屏、`terminal` / `agent-session` / `transcript` 叶子的 id，不含尺寸、编辑器、浏览器 / 手机 / 日志窗格），JSON 对象，最多 256 KB。同一设备已有不早于它的 `savedAt` 时不写入，返回 `{stored:false, savedAt:<已存的>}`；否则 `{stored:true, savedAt}`。每个工作区最多留 8 台设备，写入的设备总保留，其余按 `savedAt` 去掉最旧的。设备 id、`savedAt`、`layout` 不合法 400，未知工作区 404，写文件失败 500（原文件不变）。
 - `GET /api/workspaces/{id}/layouts` → `{devices:[{device, savedAt, layout}]}`，按 `savedAt` 从新到旧。
@@ -6331,7 +6331,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 - `GET /api/ext/example/mr/badge` 加入 `argo-cli` 的 JSON 路由白名单（只读；ext 关闭时 handler 自身 404，CLI 据此把 `{mr}` 视为缺失）。
 - 机器可读 schema（`argo-cli agent-context --group recipe`）与 `recipe --help` 同步登记两个子命令。
 
-# 工作区人工状态与看板（feat/workspace-status-board，2026-11-10；版本号待 LD 分配）
+# 工作区人工状态与看板（feat/workspace-status-board，2026-11-10；已合入正式版）
 
 - **存储。** Workspace 记录新增 `status`：`""`（默认，无状态）、`todo`、`in-progress`、`in-review`、`completed`。它与 Agent 派生状态、MR 状态完全分开；只有 `Store.SetStatus` 经显式用户动作写入，Agent 完成、MR 合并或 Git watcher 不调用它。状态随 workspaces.json 的工作区记录删除备份与恢复。该字段属于本批 statefile v4 新增内容；v3 原样升级并保留备份，只理解 v3 的旧版 Argo 可以读但所有回写被 v4 只读保护拒绝，因此旧版不会在下一次改名等写入中丢掉人工状态。
 - **API / CLI。** `PUT /api/workspaces/{id}/status {status}` 返回完整 Workspace view，空字符串清除；非法值和未知字段 400，未知工作区 404。`GET /api/workspaces`、create/update 的视图始终带 `status`（包括空字符串），防止清除后客户端保留旧值。`argo-cli workspace status get [<id>]` 复用只读工作区列表返回同一视图，`workspace list|show` 也可读；没有 status setter，PUT 不在 `JSONRoutes`，所以 Agent 默认只读。能力分级分支合入时此路由归 `write-own-ws`：即使未来明确允许某类 Agent 写，也只能写自己所在工作区，默认策略仍不允许 Agent 修改人工状态。
@@ -6339,7 +6339,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
   每个 lane 头右侧有「＋」（`在「待办」新建工作区`，feat/mew-borrow A4）：打开侧栏同一个「新建工作区」对话框，并写明「创建后人工状态：待办」（无状态 lane 不写）；创建后这个工作区的人工状态就是该 lane 的状态（先 `POST /api/workspaces`，再走卡片同一个 `PUT /api/workspaces/{id}/status`，所以 `POST` 本身不接受 status）。看板保持打开，页面不跳进新工作区，通知上有「打开」。项目：看板只选了一个项目筛选时用它，否则用当前打开的工作区所在项目；有多个项目时对话框里有「项目」下拉。状态写入失败时工作区已经创建（落在无状态 lane），并提示「设置人工状态失败」。新工作区建在当前聚焦的主机上。
 - **提示而非自动迁移。** 看板另列 Agent 派生摘要。已有成功读取的 MR 徽标显示已合并时，或工作区所有托管 Agent 已完成时，卡片只显示「MR 已合并，可标为已完成」或「Agent 已完成，可标为已完成」；人工状态为已完成则不提示。提示不参与 lane 归类、不过滤、不写 API。视觉只使用既有 `--status-*`、表面和文字变量，不用 `--agent-*` 表示人工状态。
 
-# 工作区备注与需求/MR/文档链接（feat/workspace-notes，2026-11-10；版本号待 LD 分配）
+# 工作区备注与需求/MR/文档链接（feat/workspace-notes，2026-11-10；已合入正式版）
 
 - **存储。** 每份工作区记录多两个字段：`notes`（Markdown 源文，最多 20000 字，允许换行与制表符，其他控制字符拒绝）和 `links:[{id,kind,title,url}]`（`kind` 为 `requirement` / `mr` / `doc`；标题 1–100 字；`url` 是绝对 http(s) 地址，最长 2000 字节；一个工作区最多 50 条）。两者都写在 workspaces.json 的工作区记录里：删除工作区时随记录进入备份，`POST /api/workspaces/deleted/{name}/restore` 原样带回；没有单独的清理路径。workspaces.json 当前使用 statefile v4（含这两个字段及上一节的人工状态），v3 原样升级并保留升级前备份；只理解 v3 的旧版 Argo 可以读，但所有回写都会被版本保护拒绝，不能抹掉新字段。
 - `GET /api/workspaces/{id}/notes` → `{text,revision}`；`PUT /api/workspaces/{id}/notes {text}`（空字符串清除）→ `{ok,text,links,revision,details}`。`revision` 是备注与链接内容的共同 SHA-256；PUT 必须带 `If-Match: <revision>`。缺前置条件返回 428；内容已变化返回 409 `{code:"details_changed",current:{text,links,revision,details}}`；`If-Match: *` 只用于用户/调用方明确覆盖。
@@ -6348,12 +6348,12 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 - **页面。** 侧栏工作区菜单「工作区详情…」、总览分组头「详情」与卡片菜单「工作区详情…」打开贴入口的弹层（不是屏幕中间模态）。备注用 `web/js/file-markdown.js` 渲染，可切到 Markdown 源文编辑；链接按需求/MR/文档列出，可添加与移除。内部 Codebase MR 链接复用侧栏徽标的状态（`GET /api/ext/example/mr/info`；每次打开每个 MR 链接最多读一次，同一页面缓存 30 秒，不轮询），点开走现有 MR 详情；其他链接在 Argo/系统浏览器打开。每次打开都有独立状态对象，两个读取与三个写入的迟到响应都按对象身份丢弃，不能串进后来打开的弹层。409 时保留当前输入并显示「载入最新 / 覆盖」：前者明确放弃本次修改，后者才用 `If-Match: *` 重试。
 - **CLI。** `argo-cli workspace notes get|set [<id>]`、`argo-cli workspace links list|add|remove [<id>]`。托管会话里省略 id 时用当前绑定工作区，外部终端要给 id；`notes set` 用 `--text` 或 `--file -` 保存多行 Markdown。三种写命令默认先读 revision 再带 `If-Match` 写入，竞争返回 409 错误；确认覆盖时加 `--force`（发送 `If-Match: *`）。帮助只在该命令的 `--help` / `skills get` 里出现，不注入会话。
 
-# 父子工作区与 stacked 工作 lineage（feat/workspace-lineage，2026-11-10；版本号待 LD 分配）
+# 父子工作区与 stacked 工作 lineage（feat/workspace-lineage，2026-11-10；已合入正式版）
 
 - **存储与边界。** Workspace 记录新增 `parentId`，属于未发布 workspaces.json v5 的可空字段，与项目组、固定工作区共用这一版本；1.0.11 只理解已发布 v4，读到 v5 会只读打开，后续写回不会丢掉项目组、固定或父子关系，因此本字段不升 v6，也不标 discard-safe。它只描述同一主机上用户显式设置的 stacked 工作归属，可跨 Project；不改变 roots 授权、跨仓 Task 分组、Git 分支或 MR，不自动 rebase，也不自动创建 stacked MR。`Store.SetParent` 校验自身、完整存在性和环，`Store.Delete` 只断开直接子级，`Store.Restore` 清除已失效的父级。
 - **页面。** 侧栏按父先子后的前序层级缩进，跨项目树挂在根工作区所属 Project 下，子行元信息仍显示自己的 Project。项目组在原深度上再嵌套一级；「已固定」区只投影固定记录，未固定的父/子不会混入，固定后代同样缩进并随父级折叠。折叠父工作区同时收起后代和 Agent 行；方向键、Enter、Shift+F10 与原生父级 select 都提供键盘路径。菜单增加「设为…的子工作区」「打开父工作区」「列出子工作区」，详情弹层显示父级与直接子级。删除确认完整列出直接子级并明确不级联删除。
 
-# 只读多 Agent 会诊（feat/readonly-consult，2026-11-10；版本号待 LD 分配）
+# 只读多 Agent 会诊（feat/readonly-consult，2026-11-10；已合入正式版）
 
 - 页面入口是侧栏「只读会诊」、命令 `readonlyConsult` 和 Agent 输入框「会诊」。最后一个把当前草稿及已选/固定的代码引用带入表单；所有入口都打开工作区现有的主区域 `consult` 标签，不使用居中模态，不创建 worktree。
 - 新建时选择 2–8 个仍存活、可读原生回答的 Claude/Codex Agent。目标复用 `multisend-model.js` 的存活过滤和 `deliverEach/sendTargets`，逐个走统一 `deliver`；`readonly:true` 让 Argo 在正文前加 `handoff.DiscussPrefix`，问题、证据和 `【只读会诊 记录id/回答id】` 标记相同语义地发给每个选中目标，未选中的 Agent 不收到队列写入。卡片与团队视图的 `autonomy` 是 manifest 的显式启动档（空表示 profile/默认）；profile 参数形成的有效 `permission=readonly` 也算只读。目标不是只读档时，表单内列出目标并要求再次确认，确认不修改 manifest 或 CLI 参数。
@@ -6364,7 +6364,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 
 # 在 Mac 的外部 App 里打开工作区和文件（feat/open-in-app）
 
-文档版本号由 root 分配。只在 Mac 壳里出现；普通浏览器和没有 `open.in.apps` 能力的旧壳都没有这一组入口。
+已合入正式版。只在 Mac 壳里出现；普通浏览器和没有 `open.in.apps` 能力的旧壳都没有这一组入口。
 
 - 入口：侧栏工作区菜单和仓库/目录菜单、终端与文件面板的文件路径菜单各有「在 Mac 上打开」一组：已安装的 VS Code / Cursor / Zed、Finder（文件是「在 Finder 中显示」）和设置里自定义的 App，最后是「自定义外部 App…」（打开 设置 › 外部 App）。工作区菜单打开工作区关注的仓库（没有关注时是全部仓库），仓库菜单打开该仓库，文件路径菜单打开这个文件；远程工作区上 Finder 和本地专用的自定义 App 置灰并标「仅本机」，原因写在悬停标题里。没安装的 App 不出现在菜单里，设置页里显示「未安装」。
 - 能力：壳在 `window.loom.shell.caps` 里声明 `open.in.apps`。页面在启动时发一次 `{type:"openInAppsQuery", id}`，壳用 `loom:native` 事件回 `{type:"openInApps", id, apps:[{id,label,command?,installed,remote?:"vscode"|"zed",custom?}]}`；设置页保存时发 `{type:"openInAppsSave", id, apps:[{label,command}]}`（整流替换，壳先整体校验再写，同一个命令保留原 id），失败时回包里带 `error`，页面在设置里原地显示。
@@ -6374,7 +6374,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 - 自定义 App：设置 › 外部 App，字段是名称和命令（一个可执行文件名或绝对路径，不带参数、空格或 shell 语法），保存在这台 Mac 的 UserDefaults（所有主机、所有窗口共用），最多 20 个；命令名按 `/usr/local/bin`、`/opt/homebrew/bin`、`/usr/bin`、`/bin`、`/usr/sbin`、`/sbin`、`~/bin` 查找。预设 App 优先用自身 bundle 内的命令行（VS Code/Cursor 的 `Contents/Resources/app/bin/<cli>`、Zed 的 `Contents/MacOS/cli`），所以不要求用户装过命令行工具；只有 bundle 没有命令行时用 `NSWorkspace.openApplication` 带参数启动。只启动用户已有的 App，不安装任何东西、不改 ssh 配置。
 - `argo mac open --in <app> <path>`：2026-11-12起Agent/CLI入口明确拒绝。共享打开器中Finder会主动激活，编辑器CLI也可能切前台；请用户在页面里点击「在 Mac 上打开」，该用户入口的catalog、路径安全策略和Remote-SSH行为保持。普通 `mac open` 的App幂等启动和文件路径限制见Mac能力章节。
 
-# 跨 Agent 全局活动时间线（feat/activity-timeline，2026-11-11；版本号待 LD 分配）
+# 跨 Agent 全局活动时间线（feat/activity-timeline，2026-11-11；已合入正式版）
 
 按需把 Agent 的现有记录、审批与浏览器审计拼成一条按时间排列的事件流，用来回答「谁先改了文件、谁随后打开平台、哪条通知对应哪一步」。会话事件来自 team 视图的缓存快照（与侧栏列表、`/api/agents` 同源），审批和浏览器事件来自有界落盘审计；打开接口时才读取，不触发额外的 transcript 解析或 git 调用。页面面板关闭即清空数据并中止在途请求，不做轮询。
 
@@ -6420,7 +6420,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 
 - 命令面板「活动时间线」与侧栏全局导航「时间线」打开一个覆盖层面板（不是常驻面板）。时间窗预设为最近 2 小时 / 今天 / 自定义；过滤支持 Agent、工作区、事件类型 chip 与关键字；大列表按 200 条一个渲染窗口分页，避免一次性铺太多 DOM。样式只用 `web/css/app.css` 的 Orca 风格 token，亮暗主题与对比度规则随同一套变量生效。
 - `argo-cli timeline [--today|--from T --to T] [--limit N] [--workspace ID] [--run ID] [--type message,tool,change,git,ask,effect,approval,browser] [--q 关键字] [--cursor CURSOR] [--json]`：默认精简文本，最近 50 条，每行 `时间  类型  Agent  摘要`；`--json` 打印接口原始响应，`--cursor` 配合本次过滤参数向更早翻页。该命令是 read 级，只读不写，命令 schema 经 `argo-cli agent-context` 暴露。read 级在传输层不按调用方工作区收窄（与 `GET /api/agents` 一致），Agent 需要时用 `--workspace`/`--run` 自行限定读取范围。
-# 每个 Agent 的时间 / Token / 费用预算护栏（feat/budget-guard，2026-11-10；版本号待 LD 分配）
+# 每个 Agent 的时间 / Token / 费用预算护栏（feat/budget-guard，2026-11-10；已合入正式版）
 
 只提醒，不停止、不换号、不自动续跑。阈值随 run 持久化，Argo 重启后仍在。
 
@@ -6430,14 +6430,14 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 - **对外。** `GET /api/agents` / `GET /api/agents/{run}` 的卡片多 `budget:{minutes,tokens,cost,currency?,since,elapsedSeconds,tokensUsed,tokensTotal,tokensKnown,costUsed?,costKnown,costUnknown?,model?,exceeded?,notified?,notice?:{kind,at,value,limit,currency?,text}}`；没有预算时省略。`costUnknown` 只在 `costKnown=false` 时给出费用不可估算的原因：`noTokens`（没有实时累计 Token，此时费用也无法计算）、`noPriceTable`（没有价格表）、`noModel`（还不知道模型）、`noPrice`（该模型没有价格）。`GET /api/attention` 的 Agent 在 working 且 `notice` 存在时多 `budgetAt`（提醒标识，RFC3339Nano）、`budgetKind`、`budgetText`；run 结束后省略，避免把旧的跨越当成新提醒（卡片仍保留提醒历史）。通知外发新增可选事件 `agent.budget`（所有目标默认勾选，「只在需要我时通知」不会静音）。
 - **界面。** 窗格头的「预算 N% / 预算超了」chip、会话操作 / 侧栏 Agent 菜单的「预算提醒…」、＋菜单的「预算提醒」都打开同一个贴入口的弹层（不是屏幕中间模态）：显示已运行时间、Token、估算费用和已提醒内容，可改三项阈值或清除。没有实时 Token 时明确说明「Token 和费用预算都不会触发，只有时间预算可用」；有 Token 但费用不可估算（无价格表/未知模型/未配置价格）时按原因说明并提示费用预算不会触发，保存费用阈值时再次提示。跨越时页面弹一次 toast（同一提醒跨重载只显示一次）。Mac 通知为每次跨越一条，动作「继续观察 / 打开会话 / 打断」；打断复用 `POST /api/agents/{run}/interrupt`，只停当前一轮。
 
-# 浏览器页面归属与用户交办（fix/browser-tab-owner，2026-11-10；版本号待 LD 分配）
+# 浏览器页面归属与用户交办（fix/browser-tab-owner，2026-11-10；已合入正式版）
 
 - 页面命令（goto/click/fill/snapshot/text/upload/history/截图/PDF/wait/ask-user/close/batch 与 `downloads --tab`）统一校验归属：用户 caller 可操作 workspace 内任意页面；Agent/终端/外部 CLI 只能操作自己浏览器 group 内的页面，以及用户明确交给它的页面。`use`、`open(tab=)` 走同一条谓词；close 仍只认页面 owner。被拒返回 403 `forbidden`「这个标签属于别的会话或用户，不能操作；请用 browser_open（argo-cli browser open）在你自己的浏览器 tab 里打开页面」。
 - `POST /api/browser/grant?ws= {tab,run}`：只接受网页用户会话（cookie + 页面密钥；Bearer 拒绝）。用户在网页里「引用此页/引用选区」或「选取元素发给 Agent」并放进某 Agent 输入框时由页面调用；tab 记 `grantedRuns`，随 tabs.json 持久化，标签关闭即消失，重启后仍在。被授权的 run 可 `--tab`/`use`/`open(tab=)`/`downloads --tab`，不能 close 用户页面；其他 Agent 仍被拒。引用 chip「改发给」另一个 Agent 时按移动后的目标 run 重新授权。
 - Agent 的 `tabs` 只列自己 group 的页面和授权给它的页面（`granted:true`），不再返回别的会话/用户的页面 id、URL、标题、组名与 UI active；Web UI 的 `GET /api/browser/tabs` 仍是完整目录。host catalog 不包含 `grantedRuns`。
 - 旧 tabs.json 迁移：`agent:`/`terminal:`/`session:` owner 的页面分别绑定到对应会话 group，升级后原终端/手动 CLI 仍能操作自己的页面。
 
-# 浏览器 Agent 效率（feat/browser-agent-efficiency，2026-11-10；版本号待 LD 分配）
+# 浏览器 Agent 效率（feat/browser-agent-efficiency，2026-11-10；已合入正式版）
 
 背景数据：一个 Agent 在内部平台填表 61 分钟内发出约 250 条浏览器命令，62% 的写操作后面跟一次只为确认结果的读，`--diff` 与 `batch` 从未被用过，`ui url` 打开的标签都归用户。本轮只增字段、不改既有字段与权限判断。
 
@@ -6453,7 +6453,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 - **Agent 少开标签（第 6 轮）。** 页面请求只在这几处新增页面，其余一律在 Agent 自己的页面里导航：`browser open`（CLI/MCP）默认导航自己分组的当前页（当前页没了则导航最近用过的自己的页面）；`argo ui url`（含 `$BROWSER`）在 Agent 自己有页面时同样默认导航当前页：回复 `{tab, reused:true, reason:"current_page", navigation}`，没有页面（第一个）或 `--new`（`ui.url` 参数 `new:true`）才新开标签。新开受每个 Agent 的标签上限约束：Agent 自己打开的、没被用户接管（`takeover`）、没在等用户（ask-user）的页面数达到上限时，`open --new`/`ui url --new` 不新开，改导航其中最久没用的一个（用的时间取自该页上最近一次命令、use 或 open），回复 `reused:true, reason:"tab_limit"`（`open` 还带 `limit`）。用户的页面、用户交办的页面、别的会话的页面、被接管的页面既不计数也不会被选中；用户 caller 不受限制。上限在设置 › 浏览器「每个 Agent 最多开几个标签」：`GET/PUT /api/browser/settings` 多 `agentTabLimit`（1–20，默认 3，PUT 可只给 `agentTools` 或只给 `agentTabLimit`，答案含 `defaults.agentTabLimit`），存在 `browser/settings.json`。`ui url` 的页面协议：`ui` 事件多 `reuse`（Argo 打算导航的那个标签，需要 Mac 已授权 Agent 操作该工作区，否则不带）；页面在 Argo 里打开该链接时不开原生标签、应答 `{opened:"argo", reused:true}`，由 Argo 导航并发带 `claim` 的 `browserActivity{op:"open"}` 让页面显示该标签；链接走系统浏览器/只被提示（`offer`）时不导航；不认识 `reuse` 的旧页面照旧开原生标签（认领照旧）。导航失败（超时、被拒）返回错误，不静默改成新开标签。
 - **页面授权跟标签保留、可撤销（bughunt5 #6 修订）。** 用户交给 Agent 的页面（引用/拾取）不再按 origin 限制授权：同 origin 和跨 origin 导航都保留该标签的 `grantedRuns`，用户导航、页面跳转（包括 SSO 往返）和 Agent 自己的 `goto` 都一样，回到先前站点也不需要重新交办；标签继续复用 Argo 浏览器的登录态和 Cookie。标签关闭时授权随标签消失，用户接管期间仍按接管规则限制 Agent 写操作。`DELETE /api/browser/grant?ws=&tab=&run=`（仅网页用户会话，Bearer 与 argo-cli 拒绝；不带 `run` 收回该标签的全部授权）→ `{ok:true, revoked:[run…]}`；撤销后该 Agent 的命令按「别的会话或用户的页面」被拒绝。页面在该页窗格里显示「已交给「X」」与「撤销」。标签记录里 `grantedRuns` 只给用户的网页视图，Mac 与 Agent 视图都不含。
 
-# 稀疏检出目录预设（feat/sparse-checkout-presets，2026-11-10；版本号待 LD 分配）
+# 稀疏检出目录预设（feat/sparse-checkout-presets，2026-11-10；已合入正式版）
 
 新建工作区任务和 `argo task start --worktree` 都可以只检出一个仓库的相对目录集，减少大仓的检出时间、磁盘、索引和无关注释；目录集可按仓库保存为预设。
 
@@ -6494,7 +6494,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 - 新 Mac 可以解析 `loom1:` 码。配对后按 `hello.api` 判断能否接入。低于最低版本时在主机上完成迁移后重连。
 - 用户可见的 loomd / Loom 按字符串字面量统一改为 argo / Argo（帮助、错误信息、Agent 提示词、argo-cli 参考、网页、Mac 界面、文档）。`web/dev/test/guide.test.mjs` 的 brand 用例（`support/brand-scan.mjs`）在用户可见处再出现旧名时失败；必须保留的旧名逐条列在它的白名单里，写明理由。
 
-# Argo 自己的进程也使用登录 shell 的 PATH（feat/login-path，2026-11-11；版本号待 LD 分配）
+# Argo 自己的进程也使用登录 shell 的 PATH（feat/login-path，2026-11-11；已合入正式版）
 
 - `serve` 启动后在后台读取一次登录 shell 的环境（复用 `internal/loginenv` 的 `Snapshot`），把其中的 PATH 放在自己进程 PATH 的前面：登录 shell 的条目按原顺序在前，进程启动时的 PATH 在后，同一目录只保留一次，`~/.local/bin`、`~/.npm-global/bin` 仍在缺失时兜底。之后所有读 `os.Getenv("PATH")` / `exec.LookPath` 的地方自然看到 rc 里的目录：CLI 检测（`providers.CLIDirs`，目录变化会触发重新扫描）、检查命令、定时任务预检、`serve` 直接起的子进程、`ToolPathEnv`。
 - 刷新只在 rc 启动文件真的变了时发生：watcher 每 30 秒调用 `Snapshot.Changed`，它只 stat `.profile`、`.bashrc`、`.zshenv` 等启动文件（与 `Get` 判断缓存失效是同一个 key），文件变了或还没有成功快照时才重新读；快照只是超过 `MaxAge`（60 秒）不会单独触发新的登录 shell。Agent 启动（`s.LoginEnv`）或「跟随开发机环境」（`fetch.ShellEnv`）本来就要取快照时，同一次读取的新结果通过 `Snapshot.OnEnv` 顺带更新进程 PATH，不额外起 shell，所以 rc 改动后也不用重启 serve。
@@ -6504,7 +6504,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 - `argo doctor` 的「终端环境」项写明这一点：ptyd 仍是启动时的 PATH，Argo 自己的进程（serve）的 PATH 以登录 shell 的条目在前；读不到登录 shell 时如实说明保持启动时的 PATH。
 
 
-# 对抗审阅（feat/review-debate，版本号待 LD 分配）
+# 对抗审阅（feat/review-debate，已合入正式版）
 
 作者在原工作树当场修改，独立审阅方在同目录以只读档复核。支持托管的
 Claude/Codex run，也支持在 Argo 终端中手动启动且已绑定原生转写的
@@ -6702,7 +6702,7 @@ text 使用 Go/RE2（非回溯）正则，不能为空且最多 1024 字节，�
 
 无持久化字段，不涉及 statefile。
 
-# 浏览器 Agent 再省一轮 token（feat/browser-token-r2，2026-11-12；版本号待 LD 分配）
+# 浏览器 Agent 再省一轮 token（feat/browser-token-r2，2026-11-12；已合入正式版）
 
 背景数据：用户点名的 Codex 会话（11-10，窗口内 168 次模型调用、253 条浏览器命令）里，窗口内浏览器命令输出对窗口模型调用的输入贡献为 23.9%（`in_window_browser` 8,655,278 / `context.input` 36,192,115）；窗口前命令另有 1.66%（601,942 / 36,192,115）。另有窗口内命令的输出 token·轮 9,824,567（9,824,567 / 36,192,115 = 27.1%）；两者是不同统计口径，不能相加或互换，也不能据此断言 9.82M 由哪两个字段组成（定义见 `feat-browser-token-r2/data/analyze.py`）。按动词：snapshot 46.1%、click 14.0%、eval 11.7%、find/tabs/network 各约 5.5%；按模式：整页快照 43.6%、写操作回复 19.0%、列表类 11.7%、`--help` 3.4%。759 条 `argo browser` 里 750 条带 `--json`（用法行的第一个选项就是 `[--json]`），同样的结果改读文本比 JSON 少约 26%（重放 205737→151913；旧样本 24% 是上一版数据，不混用）；97 条写操作回复里页面行（标题+URL）占 23.0%、「页面新增文本」占 21.7%；46 份 `-i` 快照有 67% 的 token 与同一标签上一份相同。本轮只增字段、不改既有字段与权限判断，没有持久化字段。
 

@@ -2,17 +2,17 @@
 
 ## 当前发布布局
 
-Mac 安装包按架构发布，包含本机 Darwin 运行时、Tailcat 和应用资源。构建后运行 `scripts/verify-mac-bundle.py` 检查架构与资源，再验证代码签名和更新清单。Linux 服务、安装器和版本清单单独发布，客户端配对与重连不传输安装程序。
+Mac 安装包按架构发布，只包含本机 Darwin 运行时、对应架构的 Tailcat 和应用资源（D39 已移除内嵌 IDE，`fe18717` 已移除包内两份 Linux 远程服务与 SSH 安装器）。构建后运行 `scripts/verify-mac-bundle.py` 检查架构、资源及无 `Resources/remote` 残留，再验证代码签名和更新清单。Linux 双架构服务、安装器和版本清单由 `scripts/build-linux-release.sh` 与 `.github/workflows/release.yml` 单独发布，客户端配对与重连不传输安装程序。
 
 以下数据保留历次实测，用于比较资源占用。旧版目录、打包命令和体积目标仅适用于当时的版本。
 
-## 0. D39 实测（2026-11-03）
+## 0. D39 实测（2026-11-03，历史快照）
 
 - 命令：`LOOM_ARCH=arm64 bash mac/build.sh`（Linux 交叉构建，签名/ bundle seal 由构建脚本的固定流程完成）。
 - App：逻辑 121,263,236 B（115.65 MiB），磁盘分配 121,425,920 B；ZIP：45,698,086 B。
-- `Resources/editor` 不存在；顶层只有 `AppIcon.icns`、`browser`、`local`、`remote`、`tailcat`。
-- 仍包含两份 Linux remote Argo、一份 Darwin local Argo、Tailcat helper 和 App 资源；不包含 code-server、language-pack.vsix 或 editor manifest。
-- 旧 D11/编辑器章节仅保留为历史调研，均以本节 D39 结论为准。
+- `Resources/editor` 不存在；该快照顶层为 `AppIcon.icns`、`browser`、`local`、`remote`、`tailcat`。
+- 该快照当时仍包含两份 Linux remote Argo、一份 Darwin local Argo、Tailcat helper 和 App 资源，不包含 code-server、language-pack.vsix 或 editor manifest；`Resources/remote` 随后已由 `fe18717` 移除，现行包布局见上方「当前发布布局」。
+- 旧 D11/编辑器章节仅保留为历史调研，均以 D39 与 `fe18717` 后的现行布局为准。
 
 ## 1. 结论
 
@@ -190,9 +190,9 @@ Argo.app/Contents/
 5. 许可证保留：Tailcat licenses、code-server `LICENSE`/`ThirdPartyNotices.txt`、`LICENSES/removed-copilot/LICENSE.txt`。不得 UPX、不得删许可证。
 6. 不做可扩展 vendor 框架；`argoN` 只在 payload recipe/content 变化时更新。
 
-## 7. 打包与签名执行方案
+## 7. [D39 与 `fe18717` 已取代] 打包与签名执行方案（历史记录）
 
-> D39：以下 `mac/editor.sh` / `Resources/editor` / editor Mach-O 签名步骤均已删除；本节只保留历史合同记录。现行步骤见第 0 节和 `mac/build.sh`。
+> **状态：已完成并被后续演进取代。** D39 已退役内嵌 IDE（`mac/editor.sh`、`Resources/editor` 及编辑器 Mach-O 签名步骤均已删除）；`fe18717` 已退役 Mac 包内嵌远程 Linux payload 与 SSH 安装器（`mac/remote.sh` 与 `Resources/remote` 已删除，Linux 双架构服务改为独立发布）。本节仅保留历史合同记录；现行发布流程见顶部「当前发布布局」、`mac/build.sh`、`scripts/verify-mac-bundle.py` 与 `.github/workflows/release.yml`。
 
 ### 7.1 CI 矩阵
 
@@ -303,7 +303,9 @@ build18 是自签/adhoc，未公证；物理安装首开未测。离线“安装
 
 ## 8. 安装、稳定位置与升级
 
-### 8.1 本地 argo
+### 8.1 [已完成] 本地 argo
+
+> **状态：已完成并随正式版发布。** standalone `serve --local`、`XDG_CONFIG_HOME` 与私有 `--link` 均已合入主线并完成 native 接线；D39 已移除内嵌编辑器、`fe18717` 已移除 Mac 包内的远程 Linux 服务 payload（远程主机改由独立 Linux 发布与 `argo update` 维护）。以下记录本地 `argo` 的运行路径与升级合同。
 
 - App 内 `local/darwin-<arch>/argo` 已签名；首次本地启动用 `argo install --link <私有路径>` 复制到版本化目录：
   `$XDG_DATA_HOME/loom/bin/<version>-<sha8>/argo`，再原子切换私有 symlink。
@@ -312,7 +314,7 @@ build18 是自签/adhoc，未公证；物理安装首开未测。离线“安装
   - `XDG_STATE_HOME=$HOME/Library/Application Support/Argo/state`
   - `XDG_CACHE_HOME=$HOME/Library/Application Support/Argo/cache`
 - `--link` 指向 `$HOME/Library/Application Support/Argo/bin/argo`，**不要**指向 `~/.local/bin/argo`。这样 `argo install` 的版本目录与 symlink 都不会覆盖用户自己的 CLI。
-- ConfigDir/私有 link：root 已正式交 standalone 原作者修。WIP 中 `internal/paths/paths.go` 已显式支持 `XDG_CONFIG_HOME`（所有平台，Darwin 不再只认 `os.UserConfigDir`），`cmd/loomd/supervise.go` / `argv.go` 已增加 `--link` 私有传递。实施中；**最终合同待 native 接线前定**。不要由 root 选“共享 config”，也不要在 native 侧重写 rollback。
+- ConfigDir/私有 link：`internal/paths/paths.go` 已全平台支持 `XDG_CONFIG_HOME`（Darwin 不再只认 `os.UserConfigDir`），`cmd/loomd/supervise.go` / `argv.go` 已合入 `--link` 私有传递与 native 接线，避免覆盖用户独立 CLI。
 - 启动：`argo serve --local --daemon --port <free>`；用 `argo status --json` 验证 `serve.verified && serve.mode=="local" && serve.port==P`；只从 0600 token 文件读 token，不打印、不进 argv。
 - 升级：`argo install` 新版本 → 仅停止已验证的本地 serve → 启动新 serve。ptyd 是独立进程，不随 serve 退出；终端按同一 id/pid 重新接回。App 退出不得调用 `argo stop`、不得 signal ptyd。
 
@@ -344,9 +346,15 @@ python3 scripts/package-size-report.py dist/Argo-macos-arm64.dmg --top 5
 
 脚本已接入 `.github/workflows/mac.yml`；每个 arch job 记录 App/ZIP/DMG 与 `size-<arch>.json`。
 
-## 10. 实现状态、未测与验收
+## 10. [已完成 / D39 与 `fe18717` 已取代] 历史实现状态、未测与验收
 
-本次实现：
+> **状态：本节为 2026-11-02 阶段的开发过程记录，均已完成或被后续演进取代。**
+> - 下文「依赖未合入」中的浏览器资源、standalone `serve --local`、`XDG_CONFIG_HOME`、私有 `--link` 与 native 集成测试均已合入主线并随正式版发布。
+> - 内嵌编辑器相关条目（`mac/editor.sh`、`scripts/local-editor-trim`、`scripts/local-editor-product/run.sh`、`argo vscode install --bundle`）已随 **D39** 内嵌 IDE 退役而删除。
+> - 远程双架构 Linux payload（`mac/remote.sh`、`Resources/remote/linux-{amd64,arm64}`）已随 **`fe18717`** 退役，改为 Linux 独立发布与配对。
+> - 现行发布由 `.github/workflows/release.yml` 在 GitHub Actions 上执行签名构建与测试；物理 Mac 实体机上的 Gatekeeper/quarantine 首开、原生安装与应用内替换等硬件边界项仍留待实体 Mac 人工复核（见 [联调测试方案](TESTPLAN.md) 第 10、15 节）。
+
+本次实现（2026-11-02 历史记录）：
 
 - `mac/build.sh`：thin architecture、`LOOM_ARCH`、拒绝 `LOOM_UNIVERSAL`、只打本架构 Tailcat；调用 `mac/local.sh`、`mac/editor.sh`、`mac/remote.sh`；保留 master `85acb31` 的 browser vendor/resource 复制 5 行功能；输出 `dist/Argo-macos-<arch>.{zip,dmg}`。
 - `mac/local.sh`：普通 `go build` 本地 Darwin Argo，无 `tailcatbundle`；签名后写 `local/manifest.json`。
