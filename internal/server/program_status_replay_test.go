@@ -208,6 +208,7 @@ func TestSignalWatchExitRedraw(t *testing.T) {
 // attaches only after the question was printed), and a current get.
 type fakeSignalPTYD struct {
 	ln          net.Listener
+	pid         int
 	attachInfo  ptyd.Info // stale snapshot returned together with attach
 	currentInfo ptyd.Info // current values returned by get at replay finish
 	replay      []byte
@@ -292,7 +293,11 @@ func (f *fakeSignalPTYD) handle(conn net.Conn) {
 	if _, _, err := ptyd.ReadFrame(conn); err != nil { // hello request
 		return
 	}
-	if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Version: ptyd.Version, PID: 4242}) != nil {
+	pid := f.pid
+	if pid == 0 {
+		pid = 4242
+	}
+	if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Version: ptyd.Version, PID: pid}) != nil {
 		return
 	}
 	for {
@@ -548,5 +553,48 @@ func TestSignalWatchAgentSwitch(t *testing.T) {
 	got := s.terminalSignals(info.ID, "", false)
 	if got.hasSecondaryBlock || !got.notifyAt.IsZero() || got.status.State != "working" || got.status.Replayed {
 		t.Errorf("signals after a replay across the handoff: %+v", got)
+	}
+}
+
+func TestSignalWatchScopesDaemonPIDAcrossRestart(t *testing.T) {
+	now := time.Now().UTC()
+	info := ptyd.Info{ID: "term-epoch", WS: "ws", Alive: true, OutputAt: now, Agent: []byte(`{"run":"r","engine":"other"}`)}
+	fake1 := newFakeSignalPTYD(t, info, info, []byte(capDone))
+	fake1.pid = 4242
+	fake2 := newFakeSignalPTYD(t, info, info, []byte(capDone))
+	fake2.pid = 4243
+
+	observe := func(fake *fakeSignalPTYD) agentEvent {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s, _, _ := orderedCardFixture(t)
+		s.ctx, s.cancel = ctx, cancel
+		s.PTY = &ptyd.Client{Socket: fake.ln.Addr().String()}
+		s.signalWatch = map[string]*signalWatch{}
+		s.agents.runs["r"].manifest.Profile.Engine = "other"
+		if seen := s.terminalSignals(info.ID, "", true); !seen.ok || seen.status.DoneOffset != 1 {
+			t.Fatalf("pid %d replay signals = %+v, want ok with DoneOffset=1", fake.pid, seen)
+		}
+		var ev agentEvent
+		if _, _, err := s.agents.teamWithEvent(ctx, "r", info.ID, &info, 0, false, &ev); err != nil {
+			t.Fatalf("pid %d teamWithEvent: %v", fake.pid, err)
+		}
+		cancel()
+		s.bg.Wait()
+		return ev
+	}
+
+	ev1 := observe(fake1)
+	ev1Again := observe(fake1)
+	ev2 := observe(fake2)
+	if ev1.notification().DoneOffset != 1 || ev2.notification().DoneOffset != 1 {
+		t.Fatalf("unexpected offsets: ev1=%+v ev2=%+v", ev1.notification(), ev2.notification())
+	}
+	if ev1.notification().Terminal != ev1Again.notification().Terminal {
+		t.Fatalf("same ptyd produced unstable stream identity: %q vs %q", ev1.notification().Terminal, ev1Again.notification().Terminal)
+	}
+	if ev1.notification().Terminal == ev2.notification().Terminal {
+		t.Fatalf("restarted ptyd reused OSC stream identity %q", ev1.notification().Terminal)
 	}
 }

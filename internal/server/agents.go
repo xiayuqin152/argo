@@ -1183,13 +1183,14 @@ retry:
 
 		var localInfo ptyd.Info
 		if needInfoFetch {
-			got, gerr := h.s.PTY.GetContext(ctx, terminal)
+			got, gotPID, gerr := h.s.PTY.GetWithPIDContext(ctx, terminal)
 			if err := ctx.Err(); err != nil {
 				return teamView{}, model.Manifest{}, err
 			}
 			if gerr == nil && matchesAgentTerminal(got, manifest) {
 				localInfo = got
 				info = &localInfo
+				pid = gotPID
 			}
 		}
 		if info != nil {
@@ -1506,6 +1507,7 @@ retry:
 	// precise state above. After release, this PTY belongs to an ordinary
 	// shell; its output and status reports must not change the ended run.
 	var doneOffset int64
+	var doneDaemon string
 	if manifest.Profile.Engine == "other" && terminal != "" && info != nil && AgentRunOf(*info) == manifest.ID {
 		var seen termSignals
 		live := info.Alive && !v.processExited
@@ -1537,6 +1539,7 @@ retry:
 		}
 		if gs.State != "" {
 			doneOffset = seen.status.DoneOffset
+			doneDaemon = seen.daemon
 			v.View = state.View{State: gs.State, Text: gs.StateText, StateStartedAt: gs.StateAt, Attention: gs.Attention}
 			v.observed = state.Result{State: gs.State, At: gs.StateAt}
 		}
@@ -1596,7 +1599,7 @@ retry:
 		if res.State == state.Done && manifest.Profile.Engine == "other" {
 			// Replay redates output. Its stream position identifies the turn.
 			ev.notice.NativeAt = time.Time{}
-			ev.notice.Terminal, ev.notice.DoneOffset = terminal, doneOffset
+			ev.notice.Terminal, ev.notice.DoneOffset = ptyStreamIdentity(terminal, doneDaemon, pid), doneOffset
 		}
 		ev.launch, ev.order = launchOf(manifest), order
 	}

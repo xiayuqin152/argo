@@ -707,3 +707,93 @@ func TestConditionWakeAgentReleasedEventAndPageEncoding(t *testing.T) {
 	}
 }
 
+func TestConditionalWakeConsecutivePrePasteHoldsStayPending(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{QueueEvery: time.Hour, KnownEnterDelay: 5 * time.Millisecond})
+	fakeAgent(t, e)
+	writeExec(t, filepath.Join(filepath.Dir(e.s.Exe), "fakecc"), draftClaudeCLI)
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	source, m := notificationAgent(t, e, ws, root)
+	notificationHook(t, m, "SessionStart", map[string]any{"source": "startup"})
+	notificationHook(t, m, "UserPromptSubmit", nil)
+	notificationHook(t, m, "Stop", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == "done" })
+
+	target := readTerm(t, e, ws, "echo READY; read x; exit 0")
+	waitScreen(t, e, target, "READY")
+	caller := cliCaller{Run: m.ID, Terminal: source.ID, Workspace: ws, Agent: true}
+	r := agentCLI(t, e, caller, "POST", "/api/terminals/"+source.ID+"/wakes", map[string]any{
+		"text":      "managed conditional outcome",
+		"condition": conditionRequest{Terminal: target, Kind: "exit", MaxWaitMS: 3600000},
+	})
+	var it terminalWake
+	decodeAgentResponse(t, r, &it)
+	if r.Status != 200 || it.Origin.Run != m.ID || it.Destination.Kind != "" {
+		t.Fatalf("managed create: status=%d wake=%+v", r.Status, it)
+	}
+
+	if err := e.s.PTY.Input(target, []byte("go\n")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		info, err := e.s.PTY.Get(target)
+		if err == nil && !info.Alive {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("target did not exit")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	finishCondition(t, e, source, time.Now(), "met")
+	dir, _ := store.Dir(m.ID)
+	submitted := filepath.Join(dir, "draft-submitted.log")
+
+	// Hold input pre-paste via pageDraftHold (which conditionSource does not
+	// check) across two consecutive deliverDue ticks. On tick 2, before.Reason
+	// already matches errHeld.Error() and it.Destination.Kind == "", so
+	// reverting "dispatching" -> "pending" must still overwrite the persisted
+	// "dispatching" state.
+	dh := e.s.debate()
+	sub := &debateSub{hub: dh, drafts: map[string]bool{source.ID: true}}
+	dh.mu.Lock()
+	dh.subs[sub] = true
+	dh.mu.Unlock()
+	defer sub.Close()
+
+	e.s.wakes.deliverDue(time.Now())
+	if got := e.s.wakes.list(source.ID)[0]; got.Status != "pending" || got.Reason == "" {
+		t.Fatalf("after hold tick 1: %+v, want pending with hold reason", got)
+	}
+	firstReason := e.s.wakes.list(source.ID)[0].Reason
+
+	e.s.wakes.deliverDue(time.Now())
+	if got := e.s.wakes.list(source.ID)[0]; got.Status != "pending" || got.Reason != firstReason {
+		t.Fatalf("after hold tick 2: %+v, want pending with reason %q", got, firstReason)
+	}
+
+	// Reload from terminal-wakes.json to confirm "dispatching" was overwritten
+	// on disk, then run advanceConditions and verify the wake is NOT discarded.
+	e.s.wakes.reload()
+	if got := e.s.wakes.list(source.ID)[0]; got.Status != "pending" {
+		t.Fatalf("after reload from disk: %+v, want pending (not dispatching)", got)
+	}
+	e.s.wakes.advanceConditions(time.Now())
+	if got := e.s.wakes.list(source.ID)[0]; got.Status != "pending" {
+		t.Fatalf("after advanceConditions: %+v, want pending (not discarded)", got)
+	}
+	assertWakeAbsent(t, submitted, "[Argo 条件]")
+
+	// Once the page draft clears, the next tick delivers the wake normally.
+	sub.Close()
+	e.s.wakes.deliverDue(time.Now())
+	waitWakeText(t, submitted, "[Argo 条件]")
+	if got := e.s.wakes.list(source.ID)[0]; got.Status != "delivered" {
+		t.Fatalf("after clearing hold: %+v, want delivered", got)
+	}
+}
+

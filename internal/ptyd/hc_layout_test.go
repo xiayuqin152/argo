@@ -202,6 +202,58 @@ func TestHCLayoutTitleAcrossAgentHandoff(t *testing.T) {
 	}
 }
 
+func TestHCLayoutPlainShellDocTitleSentinelAndAttachRace(t *testing.T) {
+	var term *terminal
+	attachDuringRPC := false
+	attached := json.RawMessage(`{"run":"r-attach","launch":"l-attach"}`)
+	s, _ := newHCReadoptServer(t, hcRPCScript{
+		"terminal.get": func(json.RawMessage) any {
+			if attachDuringRPC {
+				term.mu.Lock()
+				term.meta.Agent = attached
+				term.mu.Unlock()
+			}
+			return herdrcore.Terminal{Address: "a", State: "live", CreatedMs: 1,
+				Labels: buildHCLabels("inst", sessionStartSpec{ID: "a"})}
+		},
+	}.peer(t).dial(t))
+	term = bindLayoutTerminal(t, s, "a", false)
+	events := make(chan Event, 4)
+	s.subs = map[chan Event]net.Conn{events: nil}
+	b := s.backend.(*hcBackend)
+
+	// 1. Plain-shell doc title must encode an explicit non-agent sentinel "{}"
+	// so json:",omitempty" never drops it on the wire.
+	b.lastDocTitle = map[string]string{"a": "Shell Name"}
+	b.publishDocTitle(hcDocTitle{addr: "a", title: "Shell Name"})
+	ev := awaitHC(t, events, "plain-shell doc title")
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Event
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if string(decoded.Agent) != "{}" {
+		t.Fatalf("plain-shell doc title wire agent = %q (raw=%s), want \"{}\"", string(decoded.Agent), string(raw))
+	}
+
+	// 2. If AttachAgent races checkLayoutTerminal on a plain shell, the stale
+	// plain-shell doc title must be dropped without overwriting term.meta.Title.
+	attachDuringRPC = true
+	b.lastDocTitle = map[string]string{"a": "Stale Shell"}
+	b.publishDocTitle(hcDocTitle{addr: "a", title: "Stale Shell"})
+	select {
+	case unexpected := <-events:
+		t.Fatalf("plain-shell title racing AttachAgent leaked event: %+v", unexpected)
+	default:
+	}
+	if term.meta.Title == "Stale Shell" {
+		t.Fatalf("plain-shell title racing AttachAgent overwrote terminal title: %q", term.meta.Title)
+	}
+}
+
 func TestHCLayoutReusedAddressOnRetry(t *testing.T) {
 	for _, op := range []string{"rename", "exit"} {
 		t.Run(op, func(t *testing.T) {

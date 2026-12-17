@@ -1068,8 +1068,12 @@ type Stream struct {
 	ackBuf [frameHeaderSize + 48]byte
 	stop   func() bool
 
+	pid              int
 	displaySupported bool
 }
+
+// PID returns the ptyd daemon PID that owns this stream's byte offsets.
+func (s *Stream) PID() int { return s.pid }
 
 // AttachOptions are the optional parts of an attach.
 type AttachOptions struct {
@@ -1090,7 +1094,7 @@ func (c *Client) AttachWith(id string, opts AttachOptions) (*Stream, Info, error
 
 // AttachWithContext binds both the handshake and returned stream to ctx.
 func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOptions) (*Stream, Info, error) {
-	conn, _, err := c.dialDaemonContext(ctx)
+	conn, hello, err := c.dialDaemonContext(ctx)
 	if err != nil {
 		return nil, Info{}, err
 	}
@@ -1118,7 +1122,7 @@ func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOp
 	if ctx.Err() != nil {
 		return fail(ctx.Err())
 	}
-	return &Stream{conn: conn, br: bufio.NewReaderSize(conn, 64<<10), stop: stop, displaySupported: resp.DisplaySupported}, *resp.Terminal, nil
+	return &Stream{conn: conn, br: bufio.NewReaderSize(conn, 64<<10), stop: stop, pid: hello.PID, displaySupported: resp.DisplaySupported}, *resp.Terminal, nil
 }
 
 // Next returns the next message: raw output (data) or an event.

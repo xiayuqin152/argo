@@ -1491,7 +1491,7 @@ func (s *Server) renameTerminal(w http.ResponseWriter, r *http.Request) {
 			fail(w, invalid("标题不能包含换行或控制字符，且不超过 200 字"))
 			return
 		}
-		m, oldTitle, gen, err := s.agents.rename(meta.Run, title, true)
+		m, oldTitle, gen, err := s.agents.renameFrom(meta.Run, title, true, &info)
 		if err != nil {
 			agentFail(w, err)
 			return
@@ -1565,7 +1565,11 @@ func (s *Server) applyHerdrAppTitleEvent(ev ptyd.Event) {
 	meta := agentOf(info)
 	if len(ev.Agent) != 0 {
 		from := parseAgentMeta(ev.Agent)
-		if from == nil || meta == nil || from.Run != meta.Run || from.Launch != meta.Launch {
+		if from == nil {
+			if meta != nil {
+				return
+			}
+		} else if meta == nil || from.Run != meta.Run || from.Launch != meta.Launch {
 			return
 		}
 	}

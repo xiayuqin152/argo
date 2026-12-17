@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"loom/internal/procid"
 	"loom/internal/ptyd"
 )
 
@@ -59,6 +60,7 @@ type termStatus struct {
 type termSignals struct {
 	ok                bool
 	final             bool // exit and a matching output-end have both arrived
+	daemon            string
 	status            termStatus
 	secondary         map[string]termStatus // bounded to maxSecondaryStatuses; active secondary jobs by id
 	secondaryWorkAt   time.Time             // cached newest At among working secondary jobs
@@ -224,6 +226,36 @@ type signalWatch struct {
 	mu      sync.Mutex
 	signals termSignals
 	owner   string // the CLI process the status belongs to; "" unchecked
+	daemon  string // ptyd process identity owning this stream's byte offsets
+}
+
+func (w *signalWatch) snapshotLocked() termSignals {
+	out := w.signals.snapshot()
+	out.daemon = w.daemon
+	return out
+}
+
+func ptyDaemonIdentity(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	if start := procid.Start(pid); start != "" {
+		return strconv.Itoa(pid) + "/" + start
+	}
+	return strconv.Itoa(pid)
+}
+
+func ptyStreamIdentity(terminal, daemon string, pid int) string {
+	if terminal == "" {
+		return ""
+	}
+	if daemon == "" {
+		daemon = ptyDaemonIdentity(pid)
+	}
+	if daemon == "" {
+		return terminal
+	}
+	return terminal + "\x00" + daemon
 }
 
 type finalSignals struct {
@@ -255,7 +287,7 @@ func (s *Server) completedSignals(id string) termSignals {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		if w.signals.final {
-			return w.signals.snapshot()
+			return w.snapshotLocked()
 		}
 		return termSignals{}
 	}
@@ -315,7 +347,7 @@ func (s *Server) terminalSignalsContext(ctx context.Context, id, owner string, w
 	if w.signals.ok && owner != "" && owner != w.owner {
 		w.owner, w.signals = owner, termSignals{ok: true}
 	}
-	return w.signals.snapshot()
+	return w.snapshotLocked()
 }
 
 func (s *Server) dropSignals(id string, w *signalWatch) {
@@ -327,7 +359,7 @@ func (s *Server) dropSignals(id string, w *signalWatch) {
 			if len(s.signalFinal) == defaultClosedCachedRuns {
 				s.signalFinal = s.signalFinal[1:]
 			}
-			s.signalFinal = append(s.signalFinal, finalSignals{id, w.owner, w.signals.snapshot()})
+			s.signalFinal = append(s.signalFinal, finalSignals{id, w.owner, w.snapshotLocked()})
 		}
 	}
 	if !w.signals.final {
@@ -349,6 +381,10 @@ func (s *Server) readSignals(id string, w *signalWatch) {
 		return
 	}
 	defer stream.Close()
+	daemon := ptyDaemonIdentity(stream.PID())
+	w.mu.Lock()
+	w.daemon = daemon
+	w.mu.Unlock()
 	w.follow(stream.NextInto, func() ptyd.Info {
 		fresh, err := s.PTY.GetContext(s.ctx, id)
 		if err != nil {

@@ -585,7 +585,11 @@ func (b *hcBackend) publishDocTitle(ch hcDocTitle) {
 			target.queueLocked(Event{Type: "title", Title: resolved})
 		}
 	}
-	ev := Event{Type: "title", ID: target.meta.ID, Title: title, Source: herdrcore.HerdrAppDocName, Agent: agent}
+	evAgent := agent
+	if len(evAgent) == 0 {
+		evAgent = json.RawMessage("{}")
+	}
+	ev := Event{Type: "title", ID: target.meta.ID, Title: title, Source: herdrcore.HerdrAppDocName, Agent: evAgent}
 	target.mu.Unlock()
 	b.docMu.Unlock()
 	if emit {

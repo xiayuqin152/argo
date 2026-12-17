@@ -557,6 +557,7 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 			waitAfter = sent
 		}
 		var err error
+		dispatched := false
 		if it.Source == conditionSource {
 			if !now.Before(it.Condition.ResolvedAt.Add(terminalWakeHistoryTTL)) {
 				err = errors.New("条件结果已等待 7 天，已停止投递")
@@ -570,6 +571,7 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 					it.Status = "pending"
 					continue
 				}
+				dispatched = true
 				err = h.writeWakeInput(it, waitAfter)
 			}
 		} else {
@@ -616,7 +618,7 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 			}
 			it.Reason = err.Error()
 		}
-		if *it != before || it.Destination.Kind != "" {
+		if *it != before || dispatched || it.Destination.Kind != "" {
 			changed = true
 			if err := h.save(items, now); err != nil {
 				// A terminal side effect cannot be rolled back: retain the
