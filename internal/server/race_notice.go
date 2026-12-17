@@ -38,10 +38,12 @@ type attentionRace struct {
 }
 
 type raceWatch struct {
+	scanMu   sync.Mutex
 	mu       sync.Mutex
 	scanned  bool
 	enabled  bool
 	watching bool
+	warming  bool
 	stopCh   chan struct{}
 	startFn  func(stop chan struct{})
 	tallies  []providers.RaceTally
@@ -63,6 +65,7 @@ func (w *raceWatch) subscribe() (<-chan struct{}, func()) {
 	w.subs[ch] = struct{}{}
 	if w.enabled && !w.watching && w.startFn != nil {
 		w.watching = true
+		w.warming = true
 		startCh = make(chan struct{})
 		w.stopCh = startCh
 		startFn = w.startFn
@@ -80,6 +83,7 @@ func (w *raceWatch) subscribe() (<-chan struct{}, func()) {
 				close(w.stopCh)
 				w.stopCh = nil
 				w.watching = false
+				w.warming = false
 			}
 			w.mu.Unlock()
 		})
@@ -153,9 +157,16 @@ func (s *Server) raceMembersFrom(tasks []providers.TaskMeta) []providers.TaskMet
 // make the shell forget every race and miss the end of one (the next good
 // scan retries).
 func (s *Server) scanRaces() bool {
+	changed, _ := s.scanRacesState()
+	return changed
+}
+
+func (s *Server) scanRacesState() (changed, hadPrev bool) {
+	s.races.scanMu.Lock()
+	defer s.races.scanMu.Unlock()
 	tasks, err := s.raceTasks()
 	if err != nil {
-		return false
+		return false, false
 	}
 	next := providers.TallyRaces(tasks)
 	members := make(map[string]providers.TaskMeta, len(tasks))
@@ -164,19 +175,20 @@ func (s *Server) scanRaces() bool {
 	}
 	s.races.mu.Lock()
 	defer s.races.mu.Unlock()
+	hadPrev = s.races.scanned
 	s.races.members = members
 	prev := map[string]bool{}
 	for _, r := range s.races.tallies {
 		prev[r.ID] = r.Settled
 	}
-	changed := len(prev) != len(next)
+	changed = len(prev) != len(next)
 	for _, r := range next {
 		if settled, ok := prev[r.ID]; !ok || settled != r.Settled {
 			changed = true
 		}
 	}
 	s.races.tallies, s.races.scanned = next, true
-	return changed
+	return changed, hadPrev
 }
 
 // StartRaceWatch enables subscriber-driven race polling: the scan ticker runs
@@ -189,8 +201,22 @@ func (s *Server) StartRaceWatch() {
 	s.races.mu.Lock()
 	s.races.enabled = true
 	s.races.startFn = func(stop chan struct{}) {
-		s.goBG(func() {
-			s.scanRaces()
+		if !s.goBG(func() {
+			if changed, hadPrev := s.scanRacesState(); changed && hadPrev {
+				s.races.wake()
+			}
+			s.races.mu.Lock()
+			if s.races.stopCh == stop {
+				s.races.warming = false
+			}
+			s.races.mu.Unlock()
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-stop:
+				return
+			default:
+			}
 			t := time.NewTicker(raceWatchEvery)
 			defer t.Stop()
 			for {
@@ -205,10 +231,19 @@ func (s *Server) StartRaceWatch() {
 					}
 				}
 			}
-		})
+		}) {
+			s.races.mu.Lock()
+			if s.races.stopCh == stop {
+				s.races.stopCh = nil
+				s.races.watching = false
+				s.races.warming = false
+			}
+			s.races.mu.Unlock()
+		}
 	}
 	if len(s.races.subs) > 0 && !s.races.watching {
 		s.races.watching = true
+		s.races.warming = true
 		startCh = make(chan struct{})
 		s.races.stopCh = startCh
 		startFn = s.races.startFn
@@ -231,10 +266,12 @@ func (s *Server) attentionRaces(now time.Time) *[]attentionRace {
 func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, wsList []workspace.Workspace, wsMap map[string]workspace.Workspace) *[]attentionRace {
 	s.races.mu.Lock()
 	scanned := s.races.scanned
-	watching := s.races.watching
+	watching := s.races.watching && !s.races.warming
 	s.races.mu.Unlock()
 	if !scanned || !watching {
-		s.scanRaces()
+		if changed, hadPrev := s.scanRacesState(); changed && hadPrev {
+			s.races.wake()
+		}
 	}
 	s.races.mu.Lock()
 	scanned = s.races.scanned

@@ -1,14 +1,23 @@
 package macsim
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -638,4 +647,133 @@ func TestOnlyNewConnectionsFailingLooksLikeAHealthCheckThatNeverAnswers(t *testi
 		}
 	}
 	t.Logf("%d health probes in 2 s, all failed, control down %d times; first failure: %s", attempts, st.ControlDowns, st.Opens[0].Err)
+}
+
+func testTLSPair(t *testing.T) (*tls.Conn, *tls.Conn) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	c1, c2 := net.Pipe()
+	srv := tls.Server(c1, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
+	cli := tls.Client(c2, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13})
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Handshake() }()
+	if err := cli.Handshake(); err != nil {
+		srv.Close()
+		cli.Close()
+		t.Fatal(err)
+	}
+	if err := <-errCh; err != nil {
+		srv.Close()
+		cli.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		srv.Close()
+		cli.Close()
+	})
+	return cli, srv
+}
+
+func hasRunControlReaderGoroutine() bool {
+	buf := make([]byte, 64<<10)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return bytes.Contains(buf[:n], []byte("(*Tunnel).runControl.func"))
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+type repeatingLineReader struct {
+	line []byte
+	pos  int
+}
+
+func (r *repeatingLineReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.line) {
+		r.pos = 0
+	}
+	n := copy(p, r.line[r.pos:])
+	r.pos += n
+	return n, nil
+}
+
+func TestRunControlDoesNotLeakReaderGoroutine(t *testing.T) {
+	t.Run("cancel with buffered frame", func(t *testing.T) {
+		for i := 0; i < 8; i++ {
+			cli, srv := testTLSPair(t)
+			srvDone := make(chan struct{})
+			go func() {
+				defer close(srvDone)
+				_, _ = io.Copy(io.Discard, srv)
+			}()
+
+			tn := New(Config{})
+			tn.cancel()
+			// Ready newline-terminated frames in s.R guarantee the reader goroutine
+			// attempts to send on lines even after s.Close() and t.ctx cancellation.
+			s := &Stream{Conn: cli, R: bufio.NewReader(&repeatingLineReader{line: []byte("{\"type\":\"pong\"}\n")})}
+
+			done := make(chan error, 1)
+			go func() { done <- tn.runControl(s) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("runControl err = %v, want context.Canceled", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("runControl deadlocked on canceled context")
+			}
+			srv.Close()
+			<-srvDone
+			if hasRunControlReaderGoroutine() {
+				t.Fatal("runControl reader goroutine leaked after context cancellation")
+			}
+		}
+	})
+
+	t.Run("heartbeat timeout while blocked in read", func(t *testing.T) {
+		cli, srv := testTLSPair(t)
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			_, _ = io.Copy(io.Discard, srv)
+		}()
+
+		tn := New(Config{Heartbeat: 10 * time.Millisecond, DeadAfter: 25 * time.Millisecond})
+		defer tn.cancel()
+		s := &Stream{Conn: cli, R: bufio.NewReader(cli)}
+
+		done := make(chan error, 1)
+		go func() { done <- tn.runControl(s) }()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "heartbeat timeout") {
+				t.Fatalf("runControl err = %v, want heartbeat timeout", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("runControl deadlocked closing stream on heartbeat timeout")
+		}
+		srv.Close()
+		<-srvDone
+		if hasRunControlReaderGoroutine() {
+			t.Fatal("runControl reader goroutine leaked after heartbeat timeout")
+		}
+	})
 }

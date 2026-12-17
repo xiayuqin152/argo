@@ -83,6 +83,7 @@ test('mutating requests after a wait are pinned to their host', () => {
     'board.js': ['taskBoard', 'taskPreflight', 'mergeTask'],
     'config-transfer.js': ['configExport', 'configPreview', 'configImport', 'health'],
     'commit-links.js': ['gitObjects'],
+    'review.js': ['reviewLooseDelete', 'reviewLoose', 'reviewSent', 'reviewFetch', 'reviewDefaultBase', 'sendReviewNotes', 'confirmReviewSend'],
     'terminals.js': ['createTerminal', 'createAgent', 'resumeSession', 'deleteTerminal'],
     'fork.js': ['forkAgent', 'terminal'],
     'uievents.js': ['createTerminal'],

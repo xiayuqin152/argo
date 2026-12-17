@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,13 +16,18 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/artifact"
+	"loom/internal/browser"
 	"loom/internal/control"
+	"loom/internal/events"
 	"loom/internal/paths"
 	"loom/internal/procid"
 	"loom/internal/ptyd"
 	"loom/internal/review"
 	"loom/internal/statefile"
 	"loom/internal/supervise"
+	"loom/internal/uibus"
+	"loom/internal/userscope"
 )
 
 // BG9-01: the control socket's caller is decided by loomd from the peer
@@ -100,8 +106,17 @@ func TestControlGate(t *testing.T) {
 	if err := e.s.ControlGate(term.PID, &anonymous); err != nil || anonymous.Terminal != term.ID {
 		t.Fatalf("browser did not recover the terminal from peer ancestry: %+v %v", anonymous, err)
 	}
+	// stranger is registered as managed run "other", so browser recovers its run
+	// identity instead of falling back to a process session key.
+	managedBrowser := control.Request{Method: "browser"}
+	if err := e.s.ControlGate(stranger.Process.Pid, &managedBrowser); err != nil || managedBrowser.Run != "other" || managedBrowser.Terminal != "" || managedBrowser.Session != "" {
+		t.Fatalf("managed Agent browser call did not recover run: %+v %v", managedBrowser, err)
+	}
+	// A genuinely external process outside Argo (reparented away from me/"lead")
+	// gets a process session key with empty Run/Terminal.
+	unownedPID := spawnUnownedSleep(t)
 	external := control.Request{Method: "browser"}
-	if err := e.s.ControlGate(stranger.Process.Pid, &external); err != nil || external.Terminal != "" || external.Session == "" {
+	if err := e.s.ControlGate(unownedPID, &external); err != nil || external.Run != "" || external.Terminal != "" || external.Session == "" || external.Agent {
 		t.Fatalf("external browser CLI did not get a process session: %+v %v", external, err)
 	}
 	if err := gate(me, control.Request{Method: "ui.notify", Terminal: term.ID}); err == nil || !strings.Contains(err.Error(), "LOOM_TERMINAL_ID") {
@@ -454,8 +469,11 @@ func TestControlGateRestrictedInteractiveAgentAutonomy(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "自主级别 "+level) {
 					t.Errorf("detached task under %s calling %s: got %v, want autonomy refusal", level, method, err)
 				}
-				if method == "browser" && (req.Task != "" || req.TaskRun != "") {
+				if method == "mac.run" && (req.Task != "" || req.TaskRun != "") {
 					t.Errorf("non-needCaller method %s mutated Task=%q TaskRun=%q", method, req.Task, req.TaskRun)
+				}
+				if method == "browser" && (req.Task != taskID || req.TaskRun != runID) {
+					t.Errorf("needCaller method %s got Task=%q TaskRun=%q, want %q/%q", method, req.Task, req.TaskRun, taskID, runID)
 				}
 			}
 			for _, method := range allowedMethods {
@@ -1102,3 +1120,1006 @@ func TestControlGateIndexWorkspaceIsolation(t *testing.T) {
 	t.Setenv("LOOM_TASK_ID", "forged-unverified-task")
 	assertConfinedToWS2("interactive-forged-task")
 }
+
+// spawnUnownedSleep starts a detached `sleep 60` process in its own session
+// whose parent exits immediately, so neither the test process nor any run
+// registered on os.Getpid() is among its ancestors.
+func spawnUnownedSleep(t *testing.T) int {
+	t.Helper()
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	cmd := exec.Command("sh", "-c", `setsid sh -c 'echo $$ > "$1"; exec sleep 60' _ "$1" </dev/null >/dev/null 2>&1 &`, "_", pidFile)
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	me := os.Getpid()
+	var pid int
+	t.Cleanup(func() {
+		if pid > 1 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		raw, err := os.ReadFile(pidFile)
+		if err != nil || !strings.HasSuffix(string(raw), "\n") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil || n <= 1 {
+			t.Fatalf("bad orphan pid: %q (%v)", raw, err)
+		}
+		pid = n
+		st, ok := procid.StatMeta(pid)
+		if ok && st.PPID != me && st.Name == "sleep" {
+			return pid
+		}
+	}
+	t.Fatalf("orphan sleep did not settle outside pid %d", me)
+	return 0
+}
+
+// ControlGate + browser.RegisterControl must bind background tasks (via
+// req.TaskRun), reparented scope-bound Agents, and interactive Agents with
+// unset LOOM_RUN_ID to their verified workspace, fail closed for unbound
+// verified Agents/standalone tasks, and still allow genuine external CLIs
+// outside Argo with --workspace.
+func TestControlGateBrowserWorkspaceIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	origScope := scopeMembers
+	t.Cleanup(func() { scopeMembers = origScope })
+
+	repo1 := filepath.Join(e.home, "browser-repo1")
+	repo2 := filepath.Join(e.home, "browser-repo2")
+	secretWS1 := filepath.Join(repo1, "secret.txt")
+	okWS2 := filepath.Join(repo2, "ok.txt")
+	write(t, secretWS1, "ws1-secret\n")
+	write(t, okWS2, "ws2-ok\n")
+	ws1 := e.workspace(repo1)
+	ws2 := e.workspace(repo2)
+
+	// Create lead-ws2 (full autonomy) bound to ws2.
+	leadProc := exec.Command("/bin/sleep", "60")
+	if err := leadProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = leadProc.Process.Kill(); _ = leadProc.Wait() })
+	if err := store.Create(model.Manifest{
+		Version: 1, ID: "lead-ws2", Created: time.Now().UTC(), CWD: repo2, WorkspaceID: ws2,
+		LaunchID: "l-br-ws2", Autonomy: providers.AutonomyFull,
+		Profile: model.Profile{Name: "CC", Engine: "claude", Command: "claude"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setLeadPID := func(pid int) {
+		t.Helper()
+		if err := store.Write("lead-ws2", "runtime.json", model.Runtime{
+			LaunchID: "l-br-ws2", PID: pid, ProcessStart: providers.ProcessStart(pid), Started: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setLeadPID(leadProc.Process.Pid)
+
+	agentTerm, err := e.s.PTY.Create(ptyd.CreateSpec{
+		WS: ws2, CWD: repo2, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24,
+		Agent: json.RawMessage(`{"run":"lead-ws2","launch":"l-br-ws2","profile":"Claude Code","engine":"claude"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.s.PTY.Kill(agentTerm.ID) })
+
+	plainTerm, err := e.s.PTY.Create(ptyd.CreateSpec{
+		WS: ws1, CWD: repo1, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.s.PTY.Kill(plainTerm.ID) })
+
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeTask := func(id string, pid int, callerRun string) {
+		t.Helper()
+		raw, _ := json.Marshal(providers.TaskMeta{
+			ID: id, ProtocolVersion: providers.TaskProtocolVersion, Engine: "claude",
+			Autonomy: providers.AutonomyFull, Status: providers.TaskRunning, Run: callerRun,
+			PID: pid, ProcessStart: providers.ProcessStart(pid), Created: time.Now(),
+		})
+		write(t, filepath.Join(tasksDir, id, "meta.json"), string(raw))
+	}
+
+	// 1. Unit checks on ControlGate for browser method.
+	taskProc := exec.Command("/bin/sleep", "60")
+	if err := taskProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = taskProc.Process.Kill(); _ = taskProc.Wait() })
+	makeTask("br-bg-task", taskProc.Process.Pid, "lead-ws2")
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "br-bg-task")) })
+	bgReq := control.Request{Method: browser.Method}
+	if err := e.s.ControlGate(taskProc.Process.Pid, &bgReq); err != nil {
+		t.Fatalf("ControlGate(bg task, browser) failed: %v", err)
+	}
+	if bgReq.Task != "br-bg-task" || bgReq.TaskRun != "lead-ws2" || bgReq.Run != "" || bgReq.Terminal != "" || !bgReq.Agent || bgReq.Session == "" {
+		t.Fatalf("ControlGate(bg task, browser) = %+v, want Task=br-bg-task TaskRun=lead-ws2 Run='' Terminal='' Agent=true Session!=''", bgReq)
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "br-bg-task"))
+
+	// Interactive Agent with unset LOOM_RUN_ID (and optional forged LOOM_TASK_ID)
+	// recovers req.Run so ownership stays <ws>/run/<run> (empty Session).
+	for _, forgedTask := range []string{"", "forged-unverified-task"} {
+		req := control.Request{Method: browser.Method, Task: forgedTask}
+		if err := e.s.ControlGate(leadProc.Process.Pid, &req); err != nil {
+			t.Fatalf("ControlGate(interactive unset env, task=%q, browser) failed: %v", forgedTask, err)
+		}
+		if req.Run != "lead-ws2" || req.Session != "" {
+			t.Fatalf("ControlGate(interactive unset env, task=%q, browser) = %+v, want Run=lead-ws2 Session=''", forgedTask, req)
+		}
+	}
+
+	// Reparented peer inside mocked argo-term-<id>.scope recovers Run and Terminal.
+	reparentedPID := spawnUnownedSleep(t)
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == reparentedPID {
+			return userscope.TerminalUnit(agentTerm.ID), []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+	repReq := control.Request{Method: browser.Method}
+	if err := e.s.ControlGate(reparentedPID, &repReq); err != nil {
+		t.Fatalf("ControlGate(reparented scope, browser) failed: %v", err)
+	}
+	if repReq.Run != "lead-ws2" || repReq.Terminal != agentTerm.ID || !repReq.Agent || repReq.Session != "" {
+		t.Fatalf("ControlGate(reparented scope, browser) = %+v, want Run=lead-ws2 Terminal=%s Agent=true Session=''", repReq, agentTerm.ID)
+	}
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	// Plain user terminal recovers Terminal without Agent/Run.
+	plainReq := control.Request{Method: browser.Method}
+	if err := e.s.ControlGate(plainTerm.PID, &plainReq); err != nil {
+		t.Fatalf("ControlGate(plainTerm, browser) failed: %v", err)
+	}
+	if plainReq.Terminal != plainTerm.ID || plainReq.Run != "" || plainReq.Agent || plainReq.Session != "" {
+		t.Fatalf("ControlGate(plainTerm, browser) = %+v, want Terminal=%s Run='' Agent=false Session=''", plainReq, plainTerm.ID)
+	}
+
+	// Genuine external process outside Argo remains non-Agent with a process Session.
+	extReq := control.Request{Method: browser.Method}
+	if err := e.s.ControlGate(reparentedPID, &extReq); err != nil {
+		t.Fatalf("ControlGate(external, browser) failed: %v", err)
+	}
+	if extReq.Run != "" || extReq.Terminal != "" || extReq.TaskRun != "" || extReq.Agent || extReq.Session == "" {
+		t.Fatalf("ControlGate(external, browser) = %+v, want unbound non-Agent with Session", extReq)
+	}
+
+	// 2. End-to-end checks wiring browser.Hub.RegisterControl + ControlGate.
+	hub, err := browser.New(browser.Options{
+		Layout:                  browser.Layout{State: t.TempDir()},
+		Workspace:               func(id string) error { _, err := e.s.workspaceOf(id); return err },
+		Resolve:                 e.s.CallerWorkspace,
+		Upload:                  e.s.BrowserUpload,
+		CheckScreenshotSavePath: e.s.BrowserCheckScreenshotSavePath,
+		SaveScreenshot:          e.s.BrowserSaveScreenshot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.Close)
+
+	ctrl := control.NewServer()
+	ctrl.SetGate(e.s.ControlGate)
+	hub.RegisterControl(ctrl)
+	ctrlSock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(ctrlSock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	callBrowser := func(p browser.Params) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var out map[string]any
+		return control.Call(ctx, browser.Method, p, &out)
+	}
+
+	assertConfinedToWS2 := func(label string) {
+		t.Helper()
+		// Cross-workspace downloads must fail with scope mismatch.
+		if err := callBrowser(browser.Params{Op: "downloads", WS: ws1}); err == nil || !strings.Contains(err.Error(), "不一致") {
+			t.Fatalf("%s downloads(ws1): got %v, want workspace mismatch", label, err)
+		}
+		// Own workspace downloads (explicit ws2 and omitted ws) succeed.
+		for _, ws := range []string{"", ws2} {
+			if err := callBrowser(browser.Params{Op: "downloads", WS: ws}); err != nil {
+				t.Fatalf("%s downloads(ws=%q) failed: %v", label, ws, err)
+			}
+		}
+		// Cross-workspace BrowserUpload targeting a file in ws1 must fail both
+		// with explicit ws1 (CallerWorkspace) and with omitted ws (BrowserUpload).
+		ws1UploadArgs, _ := json.Marshal(map[string]any{"paths": []string{secretWS1}})
+		if err := callBrowser(browser.Params{Op: "upload", WS: ws1, Args: ws1UploadArgs}); err == nil || !strings.Contains(err.Error(), "不一致") {
+			t.Fatalf("%s upload(ws1, secretWS1): got %v, want workspace mismatch", label, err)
+		}
+		if err := callBrowser(browser.Params{Op: "upload", Args: ws1UploadArgs}); err == nil || !strings.Contains(err.Error(), "只能上传工作区") {
+			t.Fatalf("%s upload('', secretWS1): got %v, want forbidden upload path", label, err)
+		}
+		// Own-workspace upload passes CallerWorkspace + BrowserUpload (fails only
+		// later at tab lookup since no tab is open).
+		ws2UploadArgs, _ := json.Marshal(map[string]any{"paths": []string{okWS2}})
+		if err := callBrowser(browser.Params{Op: "upload", WS: ws2, Args: ws2UploadArgs}); err == nil || !strings.Contains(err.Error(), "找不到本 workspace 的标签") {
+			t.Fatalf("%s upload(ws2, okWS2): got %v, want tab_not_found after upload validation passed", label, err)
+		}
+		// Cross-workspace screenshot --save into ws1 must fail both with explicit
+		// ws1 and with omitted ws.
+		ws1ShotArgs, _ := json.Marshal(map[string]any{"savePath": filepath.Join(repo1, "out.png")})
+		if err := callBrowser(browser.Params{Op: "screenshot", WS: ws1, Args: ws1ShotArgs}); err == nil || !strings.Contains(err.Error(), "不一致") {
+			t.Fatalf("%s screenshot(ws1, repo1/out.png): got %v, want workspace mismatch", label, err)
+		}
+		if err := callBrowser(browser.Params{Op: "screenshot", Args: ws1ShotArgs}); err == nil || !strings.Contains(err.Error(), "只能将截图保存到工作区") {
+			t.Fatalf("%s screenshot('', repo1/out.png): got %v, want forbidden screenshot path", label, err)
+		}
+		// Own-workspace screenshot passes CallerWorkspace + CheckScreenshotSavePath
+		// (fails only later because no tab / Mac host is open).
+		ws2ShotArgs, _ := json.Marshal(map[string]any{"savePath": filepath.Join(repo2, "out.png")})
+		if err := callBrowser(browser.Params{Op: "screenshot", WS: ws2, Args: ws2ShotArgs}); err == nil || strings.Contains(err.Error(), "不一致") || strings.Contains(err.Error(), "只能将截图保存") {
+			t.Fatalf("%s screenshot(ws2, repo2/out.png): unexpectedly rejected at workspace/path check: %v", label, err)
+		}
+	}
+
+	// 2a. Full-autonomy background task owned by lead-ws2.
+	makeTask("e2e-br-full-task", os.Getpid(), "lead-ws2")
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-br-full-task")) })
+	assertConfinedToWS2("bg-full-task")
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-br-full-task"))
+
+	// 2b. Standalone full-autonomy background task (TaskMeta.Run == "") fails closed.
+	makeTask("e2e-br-standalone", os.Getpid(), "")
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-br-standalone")) })
+	for _, ws := range []string{"", ws1, ws2} {
+		if err := callBrowser(browser.Params{Op: "downloads", WS: ws}); err == nil || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+			t.Fatalf("standalone task downloads(ws=%q): got %v, want fail-closed scope_mismatch", ws, err)
+		}
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-br-standalone"))
+
+	// 2c. Reparented peer inside mocked argo-term-<agentTerm.ID>.scope (no runtime.json
+	//     for os.Getpid()).
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == os.Getpid() {
+			return userscope.TerminalUnit(agentTerm.ID), []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+	assertConfinedToWS2("reparented-scope")
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	// 2d. Interactive Agent with unset LOOM_RUN_ID (and with forged LOOM_TASK_ID).
+	setLeadPID(os.Getpid())
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+	assertConfinedToWS2("interactive-unset-env")
+
+	t.Setenv("LOOM_TASK_ID", "forged-unverified-task")
+	assertConfinedToWS2("interactive-forged-task")
+	t.Setenv("LOOM_TASK_ID", "")
+	setLeadPID(leadProc.Process.Pid)
+
+	// 2e. Genuine external non-Agent CLI outside Argo can target ws1 and ws2 with --workspace.
+	for _, ws := range []string{ws1, ws2} {
+		if err := callBrowser(browser.Params{Op: "downloads", WS: ws}); err != nil {
+			t.Fatalf("external CLI downloads(ws=%q) failed: %v", ws, err)
+		}
+	}
+}
+
+// ControlGate must recover interactive Agent identity across all ui.* methods
+// even when LOOM_RUN_ID/LOOM_TERMINAL_ID are unset (or LOOM_TASK_ID is forged),
+// fail closed on unresolved cgroup Agent scopes (except ui.notify), preserve
+// ui.terminal.diagnostics's read-only/zero-warning invariant, and keep plain
+// user terminals and non-Argo shells working normally.
+func TestControlGateUIBusWorkspaceIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	origScope := scopeMembers
+	t.Cleanup(func() { scopeMembers = origScope })
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	repo1 := filepath.Join(e.home, "ui-repo1")
+	repo2 := filepath.Join(e.home, "ui-repo2")
+	fileWS1 := filepath.Join(repo1, "secret.html")
+	fileWS2 := filepath.Join(repo2, "report.html")
+	write(t, fileWS1, "<h1>ws1 secret</h1>\n")
+	write(t, fileWS2, "<h1>ws2 report</h1>\n")
+	ws1 := e.workspace(repo1)
+	ws2 := e.workspace(repo2)
+
+	termWS1, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws1, CWD: repo1, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.s.PTY.Kill(termWS1.ID) })
+	termWS2, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws2, CWD: repo2, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.s.PTY.Kill(termWS2.ID) })
+
+	leadProc := exec.Command("/bin/sleep", "60")
+	if err := leadProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = leadProc.Process.Kill(); _ = leadProc.Wait() })
+
+	writeRun := func(id, ws, autonomy string, pid int) {
+		t.Helper()
+		if err := store.Create(model.Manifest{
+			Version: 1, ID: id, Created: time.Now().UTC(), CWD: repo2, WorkspaceID: ws,
+			LaunchID: "l-" + id, Autonomy: autonomy,
+			Profile: model.Profile{Name: "CC", Engine: "claude", Command: "claude"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Write(id, "runtime.json", model.Runtime{
+			LaunchID: "l-" + id, PID: pid, ProcessStart: providers.ProcessStart(pid), Started: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removeRun := func(id string) {
+		if dir, err := store.Dir(id); err == nil {
+			_ = os.RemoveAll(dir)
+		}
+	}
+
+	taskAllowedUI := []string{"ui.open", "ui.diff", "ui.changed", "ui.preview", "ui.status"}
+	fullOnlyUI := []string{"ui.url", "ui.terminal.focus", "ui.terminal.set-title", "ui.terminal.diagnostics"}
+	allUI := append(append([]string(nil), taskAllowedUI...), fullOnlyUI...)
+
+	// 1. Unit checks: interactive Agents (readonly & full) with unset env and
+	//    optional forged LOOM_TASK_ID recover req.Run on all ui.* methods.
+	for _, autonomy := range []string{providers.AutonomyReadonly, providers.AutonomyFull} {
+		runID := "ui-lead-" + autonomy
+		writeRun(runID, ws2, autonomy, leadProc.Process.Pid)
+		for _, forgedTask := range []string{"", "forged-unverified-task"} {
+			for _, method := range taskAllowedUI {
+				req := control.Request{Method: method, Task: forgedTask}
+				if err := e.s.ControlGate(leadProc.Process.Pid, &req); err != nil {
+					t.Fatalf("ControlGate(%s, task=%q, %s) failed: %v", autonomy, forgedTask, method, err)
+				}
+				if req.Run != runID {
+					t.Fatalf("ControlGate(%s, task=%q, %s) did not recover Run=%s: %+v", autonomy, forgedTask, method, runID, req)
+				}
+			}
+			for _, method := range fullOnlyUI {
+				req := control.Request{Method: method, Task: forgedTask}
+				err := e.s.ControlGate(leadProc.Process.Pid, &req)
+				if autonomy == providers.AutonomyFull {
+					if err != nil || req.Run != runID {
+						t.Fatalf("ControlGate(full, task=%q, %s) = (%+v, %v), want Run=%s err=nil", forgedTask, method, req, err, runID)
+					}
+				} else {
+					if err == nil || !strings.Contains(err.Error(), "自主级别 "+autonomy) || req.Run != runID {
+						t.Fatalf("ControlGate(readonly, task=%q, %s) = (%+v, %v), want autonomy refusal with Run=%s", forgedTask, method, req, err, runID)
+					}
+				}
+			}
+		}
+		// Managed Agent PTY recovers both Run and Terminal across all ui.* methods.
+		agentTerm, err := e.s.PTY.Create(ptyd.CreateSpec{
+			WS: ws2, CWD: repo2, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24,
+			Agent: json.RawMessage(`{"run":"` + runID + `","launch":"l-` + runID + `","profile":"Claude Code","engine":"claude"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, method := range taskAllowedUI {
+			req := control.Request{Method: method}
+			if err := e.s.ControlGate(agentTerm.PID, &req); err != nil || req.Run != runID || req.Terminal != agentTerm.ID || !req.Agent {
+				t.Fatalf("ControlGate(agentTerm %s, %s) = (%+v, %v), want Run=%s Terminal=%s Agent=true", autonomy, method, req, err, runID, agentTerm.ID)
+			}
+		}
+		if autonomy == providers.AutonomyFull {
+			for _, method := range fullOnlyUI {
+				req := control.Request{Method: method}
+				if err := e.s.ControlGate(agentTerm.PID, &req); err != nil || req.Run != runID || req.Terminal != agentTerm.ID || !req.Agent {
+					t.Fatalf("ControlGate(agentTerm full, %s) = (%+v, %v), want Run=%s Terminal=%s Agent=true", method, req, err, runID, agentTerm.ID)
+				}
+			}
+		}
+		_ = e.s.PTY.Kill(agentTerm.ID)
+		removeRun(runID)
+	}
+
+	// 2. Unit check: fail-closed argo-runner-* scope without run/terminal/task
+	//    metadata is rejected on ui.* except ui.notify.
+	runnerPID := spawnUnownedSleep(t)
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == runnerPID {
+			return "argo-runner-missing.scope", []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+	for _, method := range allUI {
+		req := control.Request{Method: method}
+		err := e.s.ControlGate(runnerPID, &req)
+		if control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+			t.Fatalf("ControlGate(unresolved argo-runner scope, %s): got %v (code %d), want fail-closed CodeFailed", method, err, control.ExitCode(err))
+		}
+	}
+	notifyReq := control.Request{Method: "ui.notify"}
+	if err := e.s.ControlGate(runnerPID, &notifyReq); err != nil {
+		t.Fatalf("ControlGate(unresolved argo-runner scope, ui.notify) should stay allowed: %v", err)
+	}
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	// 3. Unit check: plain user terminal recovers Terminal without Agent/Run,
+	//    and non-Argo shell remains unbound.
+	for _, method := range allUI {
+		plainReq := control.Request{Method: method}
+		if err := e.s.ControlGate(termWS1.PID, &plainReq); err != nil {
+			t.Fatalf("ControlGate(plainTerm, %s) failed: %v", method, err)
+		}
+		if plainReq.Terminal != termWS1.ID || plainReq.Run != "" || plainReq.Agent {
+			t.Fatalf("ControlGate(plainTerm, %s) = %+v, want Terminal=%s Run='' Agent=false", method, plainReq, termWS1.ID)
+		}
+		shellReq := control.Request{Method: method}
+		if err := e.s.ControlGate(runnerPID, &shellReq); err != nil {
+			t.Fatalf("ControlGate(non-Argo shell, %s) failed: %v", method, err)
+		}
+		if shellReq.Run != "" || shellReq.Terminal != "" || shellReq.TaskRun != "" || shellReq.Agent {
+			t.Fatalf("ControlGate(non-Argo shell, %s) = %+v, want unbound non-Agent", method, shellReq)
+		}
+	}
+
+	// 4. Unit check: ui.terminal.diagnostics with unset LOOM_RUN_ID stays strictly
+	//    read-only and emits zero statefile warnings even with a legacy manifest
+	//    and an unrelated corrupt manifest.json.
+	writeRun("ui-diag-legacy", ws2, providers.AutonomyFull, leadProc.Process.Pid)
+	t.Cleanup(func() { removeRun("ui-diag-legacy") })
+	legacyDir, err := store.Dir("ui-diag-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(legacyDir, "manifest.json")
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mDoc map[string]any
+	if err := json.Unmarshal(rawManifest, &mDoc); err != nil {
+		t.Fatal(err)
+	}
+	mDoc["version"] = 0 // ordinary store.Manifest would migrate and rewrite this file
+	legacyBytes, _ := json.Marshal(mDoc)
+	if err := os.WriteFile(manifestPath, legacyBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptRunDir, err := store.Dir("ui-diag-corrupt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptManifestPath := filepath.Join(corruptRunDir, "manifest.json")
+	write(t, corruptManifestPath, "{truncated")
+	t.Cleanup(func() { removeRun("ui-diag-corrupt") })
+
+	warnsBefore := len(statefile.Warnings())
+	diagReq := control.Request{Method: "ui.terminal.diagnostics"}
+	if err := e.s.ControlGate(leadProc.Process.Pid, &diagReq); err != nil || diagReq.Run != "ui-diag-legacy" {
+		t.Fatalf("ui.terminal.diagnostics recovery on legacy run: req=%+v err=%v", diagReq, err)
+	}
+	if len(statefile.Warnings()) != warnsBefore {
+		t.Fatalf("ui.terminal.diagnostics published statefile warnings: %d -> %d", warnsBefore, len(statefile.Warnings()))
+	}
+	afterManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterManifest) != string(legacyBytes) {
+		t.Fatalf("ui.terminal.diagnostics rewrote legacy manifest: got %s, want %s", afterManifest, legacyBytes)
+	}
+	afterCorrupt, err := os.ReadFile(corruptManifestPath)
+	if err != nil || string(afterCorrupt) != "{truncated" {
+		t.Fatalf("ui.terminal.diagnostics mutated/quarantined corrupt manifest: %q (%v)", afterCorrupt, err)
+	}
+	removeRun("ui-diag-corrupt")
+	removeRun("ui-diag-legacy")
+
+	// 5. End-to-end checks wiring uibus.Bus + artifact.Service + ControlGate.
+	bus := uibus.New(e.s.WS)
+	bus.Timeout = 5 * time.Second
+	bus.TerminalWS = func(id string) (string, error) {
+		info, err := e.s.PTY.Get(id)
+		return info.WS, err
+	}
+	bus.Register(e.s.apiMux)
+	art := &artifact.Service{
+		Store:   e.s.WS,
+		PTY:     func() *ptyd.Client { return e.s.PTY },
+		Target:  bus.Target,
+		Preview: bus.Preview,
+	}
+	art.Register(e.s.apiMux)
+
+	attachPage := func(ws string) (<-chan uibus.Event, func()) {
+		t.Helper()
+		sink := make(terminalEventSink, 16)
+		sub, err := bus.Open(events.Request{WS: ws}, sink)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-sink // hello
+		seen := make(chan uibus.Event, 16)
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case raw := <-sink:
+					var ev uibus.Event
+					if json.Unmarshal(raw, &ev) == nil && ev.Type == "ui" {
+						seen <- ev
+						e.api(http.MethodPost, "/api/ui/ack", uibus.Ack{ID: ev.ID, OK: true}, nil)
+					}
+				case <-stop:
+					return
+				}
+			}
+		}()
+		cleanup := func() {
+			close(stop)
+			sub.Close()
+			<-done
+		}
+		t.Cleanup(cleanup)
+		return seen, cleanup
+	}
+	page1, _ := attachPage(ws1)
+	page2, _ := attachPage(ws2)
+
+	ctrl := control.NewServer()
+	ctrl.SetGate(e.s.ControlGate)
+	bus.RegisterControl(ctrl)
+	art.RegisterControl(ctrl)
+	ctrlSock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(ctrlSock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	callUI := func(method string, params any) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return control.Call(ctx, method, params, nil)
+	}
+	nextEvent := func(ch <-chan uibus.Event, label string) uibus.Event {
+		t.Helper()
+		select {
+		case ev := <-ch:
+			return ev
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for UI event (%s)", label)
+			return uibus.Event{}
+		}
+	}
+	assertNoEvent := func(ch <-chan uibus.Event, label string) {
+		t.Helper()
+		select {
+		case ev := <-ch:
+			t.Fatalf("unexpected UI event (%s): %+v", label, ev)
+		default:
+		}
+	}
+
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	// 5a. Readonly and full interactive Agents in ws2 with unset env (and forged
+	//     LOOM_TASK_ID) cannot ui.open or ui.preview files in ws1, while ws2 works.
+	for _, autonomy := range []string{providers.AutonomyReadonly, providers.AutonomyFull} {
+		runID := "e2e-ui-" + autonomy
+		writeRun(runID, ws2, autonomy, os.Getpid())
+		for _, forgedTask := range []string{"", "forged-unverified-task"} {
+			t.Setenv("LOOM_TASK_ID", forgedTask)
+			if err := callUI("ui.open", uibus.OpenParams{Path: fileWS1}); err == nil {
+				t.Fatalf("%s (task=%q) ui.open(ws1) bypassed workspace isolation", autonomy, forgedTask)
+			}
+			if err := callUI("ui.preview", map[string]string{"path": fileWS1}); err == nil {
+				t.Fatalf("%s (task=%q) ui.preview(ws1) bypassed workspace isolation", autonomy, forgedTask)
+			}
+			assertNoEvent(page1, autonomy+" cross-ws open/preview")
+			var ws1Artifacts []artifact.Item
+			e.api(http.MethodGet, "/api/artifacts?ws="+ws1, nil, &ws1Artifacts)
+			if len(ws1Artifacts) != 0 {
+				t.Fatalf("%s (task=%q) leaked ws1 artifacts: %+v", autonomy, forgedTask, ws1Artifacts)
+			}
+
+			if forgedTask != "" {
+				// A forged LOOM_TASK_ID without TaskRun fails closed in uibus
+				// (narrowing-only invariant) rather than granting cross-workspace access.
+				continue
+			}
+			if err := callUI("ui.open", uibus.OpenParams{Path: fileWS2}); err != nil {
+				t.Fatalf("%s (task=%q) ui.open(ws2) failed: %v", autonomy, forgedTask, err)
+			}
+			if ev := nextEvent(page2, autonomy+" open ws2"); ev.WS != ws2 || ev.Run != runID {
+				t.Fatalf("%s ui.open(ws2) event = %+v, want WS=%s Run=%s", autonomy, ev, ws2, runID)
+			}
+			if err := callUI("ui.preview", map[string]string{"path": fileWS2}); err != nil {
+				t.Fatalf("%s (task=%q) ui.preview(ws2) failed: %v", autonomy, forgedTask, err)
+			}
+			if ev := nextEvent(page2, autonomy+" preview ws2"); ev.WS != ws2 || ev.Run != runID {
+				t.Fatalf("%s ui.preview(ws2) event = %+v, want WS=%s Run=%s", autonomy, ev, ws2, runID)
+			}
+		}
+
+		// 5b. Full-autonomy interactive Agent with unset env cannot focus/set-title
+		//     on a ws1 terminal, and ui.url stays attributed to runID/ws2.
+		if autonomy == providers.AutonomyFull {
+			t.Setenv("LOOM_TASK_ID", "")
+			if err := callUI("ui.terminal.focus", uibus.TerminalEditParams{ID: termWS1.ID}); err == nil {
+				t.Fatal("full interactive Agent ui.terminal.focus(ws1) bypassed workspace isolation")
+			}
+			if err := callUI("ui.terminal.set-title", uibus.TerminalEditParams{ID: termWS1.ID, Title: "pwned"}); err == nil {
+				t.Fatal("full interactive Agent ui.terminal.set-title(ws1) bypassed workspace isolation")
+			}
+			assertNoEvent(page1, "full cross-ws terminal edit")
+
+			if err := callUI("ui.terminal.focus", uibus.TerminalEditParams{ID: termWS2.ID}); err != nil {
+				t.Fatalf("full interactive Agent ui.terminal.focus(ws2) failed: %v", err)
+			}
+			if ev := nextEvent(page2, "focus ws2"); ev.WS != ws2 || ev.Run != runID {
+				t.Fatalf("ui.terminal.focus(ws2) event = %+v, want WS=%s Run=%s", ev, ws2, runID)
+			}
+			if err := callUI("ui.terminal.set-title", uibus.TerminalEditParams{ID: termWS2.ID, Title: "ok"}); err != nil {
+				t.Fatalf("full interactive Agent ui.terminal.set-title(ws2) failed: %v", err)
+			}
+			if ev := nextEvent(page2, "set-title ws2"); ev.WS != ws2 || ev.Run != runID {
+				t.Fatalf("ui.terminal.set-title(ws2) event = %+v, want WS=%s Run=%s", ev, ws2, runID)
+			}
+			if err := callUI("ui.url", uibus.URLParams{URL: "https://example.com/"}); err != nil {
+				t.Fatalf("full interactive Agent ui.url failed: %v", err)
+			}
+			if ev := nextEvent(page2, "url ws2"); ev.WS != ws2 || ev.Run != runID {
+				t.Fatalf("ui.url event = %+v, want WS=%s Run=%s", ev, ws2, runID)
+			}
+			assertNoEvent(page1, "full ui.url")
+		}
+		removeRun(runID)
+	}
+}
+
+// ControlGate + RegisterContinueControl must enforce WriteOwnWS parity for
+// Agent callers (interactive Agents with env set, unset, or forged LOOM_TASK_ID;
+// owned and standalone background tasks; unresolved cgroup Agent scopes) while
+// preserving plain human user terminals and unbound user shells.
+func TestControlGateAgentContinueWorkspaceIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	origScope := scopeMembers
+	t.Cleanup(func() { scopeMembers = origScope })
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	repo1 := filepath.Join(e.home, "cont-repo1")
+	repo2 := filepath.Join(e.home, "cont-repo2")
+	write(t, filepath.Join(repo1, "a.txt"), "one\n")
+	write(t, filepath.Join(repo2, "b.txt"), "two\n")
+	ws1 := e.workspace(repo1)
+	ws2 := e.workspace(repo2)
+
+	setupRun := func(id, ws, root string, wrapperPID int) ptyd.Info {
+		t.Helper()
+		sid := store.UUID()
+		m := model.Manifest{
+			Version: 1, ID: id, WorkspaceID: ws, CWD: root, Created: time.Now().UTC(),
+			LaunchID: "l-" + id, RootSessionID: sid, Autonomy: providers.AutonomyFull,
+			NativeHome: filepath.Join(e.home, "native-"+id),
+			Profile:    model.Profile{Name: "CC", Engine: "claude", Command: "claude"},
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		transcript := providers.ClaudeTranscriptPath(m.NativeHome, m.CWD, sid)
+		write(t, transcript, `{"type":"user","cwd":`+strconvQuote(root)+`,"message":{"role":"user","content":"continue"}}`+"\n")
+		if err := store.Write(id, "runtime.json", model.Runtime{
+			LaunchID: m.LaunchID, PID: wrapperPID, ProcessStart: providers.ProcessStart(wrapperPID), Started: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rawAgent, _ := json.Marshal(agentMeta{Run: id, Launch: m.LaunchID, Profile: m.Profile.Name, Engine: m.Profile.Engine})
+		info, err := e.s.PTY.Create(ptyd.CreateSpec{
+			WS: ws, CWD: root, Command: []string{"/bin/cat"}, Agent: rawAgent, Cols: 80, Rows: 24,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = e.s.PTY.Kill(info.ID) })
+		return info
+	}
+
+	leadProc := exec.Command("/bin/sleep", "60")
+	if err := leadProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = leadProc.Process.Kill(); _ = leadProc.Wait() })
+	otherProc := exec.Command("/bin/sleep", "60")
+	if err := otherProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = otherProc.Process.Kill(); _ = otherProc.Wait() })
+
+	_ = setupRun("cont-run1", ws1, repo1, leadProc.Process.Pid)
+	_ = setupRun("cont-run1b", ws1, repo1, otherProc.Process.Pid)
+	_ = setupRun("cont-run2", ws2, repo2, otherProc.Process.Pid)
+
+	plainTerm, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws1, CWD: repo1, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.s.PTY.Kill(plainTerm.ID) })
+
+	armPlan := func(runID string) {
+		t.Helper()
+		if _, err := e.s.continues.mutate(runID, func(st *continueState) {
+			enabled := true
+			st.PlanOverride = &enabled
+			st.Plan.Status = "idle"
+			st.Plan.Reason = ""
+		}); err != nil {
+			t.Fatalf("arm continue for %s: %v", runID, err)
+		}
+		cv, err := e.s.continues.view(runID)
+		if err != nil || cv.Plan.Status == "stopped" {
+			t.Fatalf("arm continue state for %s: %+v %v", runID, cv, err)
+		}
+	}
+	planStatus := func(runID string) string {
+		t.Helper()
+		cv, err := e.s.continues.view(runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cv.Plan.Status
+	}
+
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeTask := func(id string, pid int, callerRun string) {
+		t.Helper()
+		raw, _ := json.Marshal(providers.TaskMeta{
+			ID: id, ProtocolVersion: providers.TaskProtocolVersion, Engine: "claude",
+			Autonomy: providers.AutonomyFull, Status: providers.TaskRunning, Run: callerRun,
+			PID: pid, ProcessStart: providers.ProcessStart(pid), Created: time.Now(),
+		})
+		write(t, filepath.Join(tasksDir, id, "meta.json"), string(raw))
+	}
+
+	// 1. Unit checks on ControlGate for agent.continue.
+	for _, forgedTask := range []string{"", "forged-unverified-task"} {
+		req := control.Request{Method: "agent.continue", Task: forgedTask}
+		if err := e.s.ControlGate(leadProc.Process.Pid, &req); err != nil || req.Run != "cont-run1" {
+			t.Fatalf("ControlGate(interactive, task=%q, agent.continue) = (%+v, %v), want Run=cont-run1", forgedTask, req, err)
+		}
+	}
+	taskProc := exec.Command("/bin/sleep", "60")
+	if err := taskProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = taskProc.Process.Kill(); _ = taskProc.Wait() })
+	makeTask("cont-bg-task", taskProc.Process.Pid, "cont-run1")
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "cont-bg-task")) })
+	taskReq := control.Request{Method: "agent.continue"}
+	if err := e.s.ControlGate(taskProc.Process.Pid, &taskReq); err != nil || taskReq.TaskRun != "cont-run1" || taskReq.Run != "" || !taskReq.Agent {
+		t.Fatalf("ControlGate(bg task, agent.continue) = (%+v, %v), want TaskRun=cont-run1 Run='' Agent=true", taskReq, err)
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "cont-bg-task"))
+
+	plainReq := control.Request{Method: "agent.continue"}
+	if err := e.s.ControlGate(plainTerm.PID, &plainReq); err != nil || plainReq.Terminal != plainTerm.ID || plainReq.Run != "" || plainReq.Agent {
+		t.Fatalf("ControlGate(plainTerm, agent.continue) = (%+v, %v), want Terminal=%s Run='' Agent=false", plainReq, err, plainTerm.ID)
+	}
+	orphanPID := spawnUnownedSleep(t)
+	shellReq := control.Request{Method: "agent.continue"}
+	if err := e.s.ControlGate(orphanPID, &shellReq); err != nil || shellReq.Run != "" || shellReq.Terminal != "" || shellReq.TaskRun != "" || shellReq.Agent {
+		t.Fatalf("ControlGate(unbound shell, agent.continue) = (%+v, %v), want unbound non-Agent", shellReq, err)
+	}
+
+	// 2. End-to-end checks wiring ControlGate + RegisterContinueControl.
+	ctrl := control.NewServer()
+	ctrl.SetGate(e.s.ControlGate)
+	e.s.RegisterContinueControl(ctrl)
+	ctrlSock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(ctrlSock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	callCancel := func(targetRun string) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var res struct {
+			Run    string            `json:"run"`
+			Action string            `json:"action"`
+			Status map[string]string `json:"status"`
+		}
+		err := control.Call(ctx, "agent.continue", map[string]string{"run": targetRun, "action": "cancel"}, &res)
+		if err == nil && (res.Action != "cancel" || res.Status["plan"] != "stopped") {
+			t.Fatalf("agent.continue cancel(%s) unexpected result: %+v", targetRun, res)
+		}
+		return err
+	}
+
+	setRun1PID := func(pid int) {
+		t.Helper()
+		if err := store.Write("cont-run1", "runtime.json", model.Runtime{
+			LaunchID: "l-cont-run1", PID: pid, ProcessStart: providers.ProcessStart(pid), Started: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	// 2a. Full-autonomy interactive Agent (cont-run1 in ws1): env set, env unset,
+	//     and env unset + forged LOOM_TASK_ID.
+	setRun1PID(os.Getpid())
+	for _, tc := range []struct {
+		name, runEnv, taskEnv string
+	}{
+		{"env-set", "cont-run1", ""},
+		{"env-unset", "", ""},
+		{"env-unset-forged-task", "", "forged-unverified-task"},
+	} {
+		t.Setenv("LOOM_RUN_ID", tc.runEnv)
+		t.Setenv("LOOM_TASK_ID", tc.taskEnv)
+		armPlan("cont-run2")
+		if err := callCancel("cont-run2"); control.ExitCode(err) != control.CodeFailed {
+			t.Fatalf("interactive %s canceled cross-ws cont-run2: err=%v (code %d)", tc.name, err, control.ExitCode(err))
+		}
+		if got := planStatus("cont-run2"); got == "stopped" {
+			t.Fatalf("interactive %s mutated cross-ws cont-run2 status to stopped", tc.name)
+		}
+		armPlan("cont-run1b")
+		if err := callCancel("cont-run1b"); err != nil {
+			t.Fatalf("interactive %s failed to cancel same-ws cont-run1b: %v", tc.name, err)
+		}
+		if got := planStatus("cont-run1b"); got != "stopped" {
+			t.Fatalf("interactive %s same-ws cont-run1b status = %q, want stopped", tc.name, got)
+		}
+	}
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+	setRun1PID(leadProc.Process.Pid)
+
+	// 2b. Owned full-autonomy background task (TaskMeta.Run = "cont-run1" in ws1).
+	makeTask("e2e-cont-owned", os.Getpid(), "cont-run1")
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-cont-owned")) })
+	armPlan("cont-run2")
+	if err := callCancel("cont-run2"); control.ExitCode(err) != control.CodeFailed {
+		t.Fatalf("owned task canceled cross-ws cont-run2: err=%v (code %d)", err, control.ExitCode(err))
+	}
+	if got := planStatus("cont-run2"); got == "stopped" {
+		t.Fatal("owned task mutated cross-ws cont-run2 status to stopped")
+	}
+	armPlan("cont-run1b")
+	if err := callCancel("cont-run1b"); err != nil {
+		t.Fatalf("owned task failed to cancel same-ws cont-run1b: %v", err)
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-cont-owned"))
+
+	// 2c. Standalone full-autonomy background task (TaskMeta.Run == "") fails closed.
+	makeTask("e2e-cont-standalone", os.Getpid(), "")
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-cont-standalone")) })
+	armPlan("cont-run1b")
+	armPlan("cont-run2")
+	for _, target := range []string{"cont-run1b", "cont-run2"} {
+		if err := callCancel(target); control.ExitCode(err) != control.CodeFailed {
+			t.Fatalf("standalone task canceled %s: err=%v (code %d)", target, err, control.ExitCode(err))
+		}
+		if got := planStatus(target); got == "stopped" {
+			t.Fatalf("standalone task mutated %s status to stopped", target)
+		}
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-cont-standalone"))
+
+	// 2d. Unresolved cgroup Agent scope fails closed.
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == os.Getpid() {
+			return "argo-runner-missing.scope", []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+	armPlan("cont-run2")
+	if err := callCancel("cont-run2"); control.ExitCode(err) != control.CodeFailed {
+		t.Fatalf("unresolved argo-runner scope canceled cont-run2: err=%v", err)
+	}
+	if got := planStatus("cont-run2"); got == "stopped" {
+		t.Fatal("unresolved argo-runner scope mutated cont-run2 status to stopped")
+	}
+
+	// 2e. Plain human user terminal in ws1 preserves cli.request parity (may cancel ws2).
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == os.Getpid() {
+			return userscope.TerminalUnit(plainTerm.ID), []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+	armPlan("cont-run2")
+	if err := callCancel("cont-run2"); err != nil {
+		t.Fatalf("plain user terminal failed to cancel cont-run2: %v", err)
+	}
+	if got := planStatus("cont-run2"); got != "stopped" {
+		t.Fatalf("plain user terminal cont-run2 status = %q, want stopped", got)
+	}
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	// 2f. Unbound user shell outside Argo preserves cli.request parity (may cancel ws2).
+	armPlan("cont-run2")
+	if err := callCancel("cont-run2"); err != nil {
+		t.Fatalf("unbound user shell failed to cancel cont-run2: %v", err)
+	}
+	if got := planStatus("cont-run2"); got != "stopped" {
+		t.Fatalf("unbound user shell cont-run2 status = %q, want stopped", got)
+	}
+}
+
+func TestCLIScopeIdentityIgnoresInheritedOuterDaemonScope(t *testing.T) {
+	srv := &Server{}
+	origScope, origInherited := scopeMembers, inheritedDaemonScope
+	t.Cleanup(func() {
+		scopeMembers = origScope
+		inheritedDaemonScope = origInherited
+	})
+	inheritedDaemonScope = "argo-term-outer-daemon.scope"
+	scopeMembers = func(int) (string, []int, error) {
+		return "argo-term-outer-daemon.scope", []int{os.Getpid()}, nil
+	}
+	id, err := srv.cliScopeIdentity(os.Getpid())
+	if err != nil {
+		t.Fatalf("cliScopeIdentity(inherited outer scope) error = %v", err)
+	}
+	if id != (cliScopeIdentity{}) {
+		t.Fatalf("cliScopeIdentity(inherited outer scope) = %+v, want zero", id)
+	}
+
+	// An inner scope distinct from inheritedDaemonScope still fails closed as Agent.
+	scopeMembers = func(int) (string, []int, error) {
+		return "argo-term-closed-inner.scope", []int{os.Getpid()}, nil
+	}
+	id, err = srv.cliScopeIdentity(os.Getpid())
+	if err != nil || !id.agent || id.run != "" || id.terminal != "" {
+		t.Fatalf("cliScopeIdentity(inner closed scope) = %+v, err=%v, want {agent:true}", id, err)
+	}
+}
+

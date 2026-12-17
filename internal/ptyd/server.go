@@ -115,6 +115,13 @@ var (
 	peerScopeMembersMu   sync.RWMutex
 	peerScopeMembers     = userscope.Members
 	ignoreOuterScopeOnce sync.Once
+	inheritedPtydScope   = func() string {
+		unit, _, err := userscope.Members(os.Getpid())
+		if err != nil {
+			return ""
+		}
+		return unit
+	}()
 )
 
 func callPeerScopeMembers(pid int) (string, []int, error) {
@@ -1251,7 +1258,7 @@ func (s *Server) attachAgent(req Request, peer peercred.Process) Response {
 	if peerTask.HasCaller || peerTask.CapLevel != "" {
 		return errResponse(errors.New("后台任务不能执行原位托管"))
 	}
-	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && isManagedScopeUnit(unit) {
+	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && isManagedScopeUnit(unit) && unit != inheritedPtydScope {
 		return errResponse(errors.New("终端或任务 scope 内的进程不能执行原位托管"))
 	}
 	if peerRun, err := providers.AgentRunFromPeer(peer.PID); err != nil {

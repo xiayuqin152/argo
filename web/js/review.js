@@ -2,7 +2,7 @@
 // The extended review commands also handle comments, agent questions and MRs.
 // Wire formats live in review-format.js and web/docs/review.md.
 import { h, icon, bus, cliLabel, store, asset, ensureStylesheet, stamp } from './util.js';
-import { api, apiFor } from './api.js';
+import { apiFor } from './api.js';
 import { newAttemptID } from './link.js';
 import { dispatchNotes } from './review-send.js';
 import { app, focusRef, stillFocused } from './state.js';
@@ -10,7 +10,7 @@ import { refreshProfiles as loadProfiles } from './profiles-cache.js';
 import { storageSlot } from './host-storage.js';
 import { noRepoToast } from './repo-hint.js';
 import { register, run as runCommand, get as getCommand, commandSource } from './commands.js';
-import { modal, toast, toastError, confirmDialog } from './ui.js';
+import { modal, toast, toastError } from './ui.js';
 import { showError } from './error-detail.js';
 import { extendSidebar } from './sidebar.js';
 import { drawerExtras, drawerSections, endedExtras, effectiveCwd, contextOfRun } from './agents.js';
@@ -229,7 +229,7 @@ export async function compareDialog(ctx = app.ui.ctx) {
 // parallel; loomd fetches only remote-tracking refs it names (an empty base
 // = origin's default branch unless the branch has a task base). A failure
 // keeps the dialog open with git's message, so the user can retry or untick.
-async function fetchRefs(ctx, fields, { status, err, ctl, set, hostApi = api, wsId = app.wsId, originRoots = null, originNames = null }) {
+async function fetchRefs(ctx, fields, { status, err, ctl, set, hostApi = apiFor(focusRef().hostID), wsId = app.wsId, originRoots = null, originNames = null }) {
   const repos = fields.repo ? [fields.repo] : (originRoots || gitRoots(ctx));
   const refs = fields.mode === 'refs' ? [fields.base.trim(), fields.head.trim()] : [fields.base.trim()];
   const btn = ctl.box.querySelector('footer .btn.primary');
@@ -399,7 +399,7 @@ function looseSection(a) {
         h('div.list-row', { role: 'listitem', style: { cursor: 'default' } },
           h('span.nm', { title: path }, label),
           h('button.btn.sm', { type: 'button', title: '在文件标签中打开 ' + path, onclick: () => bus.emit('open-path', { ctx: contextOfRun(a.run) || app.ui.ctx, path }) }, '在文件标签中打开'),
-          h('button.btn.sm', { type: 'button', title: '删除 ' + path, onclick: () => removeLoose(a, list, f) }, '删除…')))));
+          h('button.btn.sm', { type: 'button', title: '删除 ' + path, onclick: () => removeLoose(scope, a, list, f) }, '删除…')))));
     box._paintedSig = renderSig;
     stamp(box, 'rv-loose', scope.hostID, scope.wsID, a.run, dir, tuples);
   };
@@ -412,22 +412,40 @@ function looseSection(a) {
   if (!last || Date.now() - last.at > REVIEW_CACHE_TTL) loadLoose(scope, a.run);
   return box;
 }
-async function removeLoose(a, list, f) {
+async function removeLoose(origin, a, list, f) {
+  if (!origin || !stillFocused(origin)) return;
   const path = list.dir.replace(/\/+$/, '') + '/' + f.name;
-  if (!(await confirmDialog('删除这个文件？', `${F.looseLine(f)}\n${path}\n\n只删除这一个文件，删除后不能恢复。`, { ok: '删除', danger: true }))) return;
-  const scope = focusRef();
+  let dlgCtl = null;
+  const leave = () => { if (!stillFocused(origin)) dlgCtl?.close(false); };
+  const offHost = bus.on('host', leave), offWorkspace = bus.on('workspace', leave);
+  let cleaned = false;
+  const cleanup = () => { if (cleaned) return; cleaned = true; offHost?.(); offWorkspace?.(); };
+  const confirmed = await modal({
+    title: '删除这个文件？',
+    center: true,
+    body: h('p', `${F.looseLine(f)}\n${path}\n\n只删除这一个文件，删除后不能恢复。`),
+    init: (ctl) => { dlgCtl = ctl; },
+    onDispose: cleanup,
+    buttons: [
+      { label: '取消', value: false },
+      { label: '删除', value: true, danger: true },
+    ],
+  }) === true;
+  cleanup();
+  if (!confirmed || !stillFocused(origin)) return;
   try {
-    await api.reviewLooseDelete(app.wsId, a.run, f.name);
-    toast(`已删除 ${f.name}`);
-  } catch (e) { toastError('删除失败：', e, { kind: 'warn' }); }
-  looseLists.delete(reviewScopeKey(scope, a.run));
-  const reloaded = new Set();
+    await apiFor(origin.hostID).reviewLooseDelete(origin.wsID, a.run, f.name);
+    if (stillFocused(origin)) toast(`已删除 ${f.name}`);
+  } catch (e) {
+    if (stillFocused(origin)) toastError('删除失败：', e, { kind: 'warn' });
+  }
+  const key = reviewScopeKey(origin, a.run);
+  looseLists.delete(key);
+  if (!stillFocused(origin)) return;
+  let reloaded = false;
   for (const b of document.querySelectorAll('.rv-loose')) {
-    const key = b._rvKey;
-    if (key) {
-      if (reloaded.has(key)) continue;
-      reloaded.add(key);
-    }
+    if (b._rvKey !== key || reloaded) continue;
+    reloaded = true;
     b._reload?.();
   }
 }

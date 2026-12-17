@@ -521,6 +521,9 @@ function makeReviewHarness() {
   const storeData = new Map();
   const fetchCalls = [];
   const defaultBaseCalls = [];
+  const looseCalls = [];
+  const looseDeletes = [];
+  const looseNodes = [];
   const focusedTerms = [];
   const openInWsEvents = [];
   const modals = [];
@@ -537,6 +540,7 @@ function makeReviewHarness() {
       addEventListener() {},
       toggleAttribute() {},
       focus() {},
+      replaceChildren(...items) { this.children = items.flat(Infinity).filter(Boolean); },
       querySelector: () => ({ disabled: false }),
       append(...items) { this.children.push(...items.flat(Infinity).filter(Boolean)); },
     };
@@ -566,7 +570,7 @@ function makeReviewHarness() {
     changeView: { openGitChanges: (source, repos) => changes.push({source, repos}) },
     dispatchNotes, newAttemptID: () => 'request-1',
     console, setTimeout, clearTimeout,
-    document: { querySelector: () => null, querySelectorAll: () => [], head: { append: noop } },
+    document: { querySelector: () => null, querySelectorAll: (sel) => (sel === '.rv-loose' ? looseNodes : []), head: { append: noop } },
     h: makeEl,
     icon: () => makeEl('svg'),
     bus,
@@ -587,6 +591,13 @@ function makeReviewHarness() {
       confirmReviewSend: async data => { confirmed.push({hostID, data}); },
       reviewDefaultBase: async (wsId, repo) => { defaultBaseCalls.push({ hostID, wsId, repo }); return { base: 'origin/main' }; },
       reviewFetch: async (wsId, body) => { fetchCalls.push({ hostID, wsId, body }); return reviewFetchImpl(hostID, wsId, body); },
+      reviewLoose: async (wsId, run) => {
+        looseCalls.push({ hostID, wsId, run });
+        return { dir: '/repo/a', files: [{ name: 'scratch.txt', size: 12, mtime: '2026-12-18T00:00:00Z' }] };
+      },
+      reviewLooseDelete: async (wsId, run, name) => {
+        looseDeletes.push({ hostID, wsId, run, name });
+      },
     }),
     app,
     loadProfiles: async () => app.profiles,
@@ -640,14 +651,14 @@ function makeReviewHarness() {
   };
 
   vm.runInNewContext(
-    `${code}\nglobalThis.__review = { compareDialog, openReview, pickAgentDialog, handoffDialog, sendReviewNotes };`,
+    `${code}\nglobalThis.__review = { compareDialog, openReview, pickAgentDialog, handoffDialog, sendReviewNotes, looseSection, removeLoose };`,
     sandbox,
     { filename: 'web/js/review.js' },
   );
 
   return {
     api: sandbox.__review,
-    app, bus, confirmed, prepared, changes, toasts, storeData, fetchCalls, defaultBaseCalls, focusedTerms, openInWsEvents, modals,
+    app, bus, confirmed, prepared, changes, toasts, storeData, fetchCalls, defaultBaseCalls, looseCalls, looseDeletes, looseNodes, focusedTerms, openInWsEvents, modals,
     setDeliver: (fn) => { deliverImpl = fn; },
     setReviewFetch: (fn) => { reviewFetchImpl = fn; },
     switchHost: (hostID, wsId, ctx) => {
@@ -740,6 +751,48 @@ test('B28: the native review picker, handoff, note send and late compare stay on
     assert.equal(h.openInWsEvents[0].hostID, 'host-a');
     assert.equal(h.openInWsEvents[0].ws, 'ws-a');
     assert.equal(h.openInWsEvents[0].ctx, 'root:/repo/a');
+  }
+  // 5. removeLoose closes on host or workspace switch without calling reviewLooseDelete,
+  //    and on normal confirm calls apiFor('host-a').reviewLooseDelete('ws-a', ...) and reloads only matching _rvKey.
+  for (const kind of ['host', 'workspace', 'confirm']) {
+    const h = makeReviewHarness();
+    const box = h.api.looseSection({ run: 'run-a' });
+    const otherBox = { _rvKey: 'host-b\0ws-b\0run-a', reloaded: 0, _reload() { this.reloaded++; } };
+    let ownReloaded = 0;
+    const origReload = box._reload;
+    box._reload = () => { ownReloaded++; return origReload(); };
+    h.looseNodes.push(box, otherBox);
+    await new Promise((r) => setImmediate(r));
+    const findButtons = (node, out = []) => {
+      if (!node || typeof node !== 'object') return out;
+      if (node.tag === 'button.btn.sm') out.push(node);
+      for (const c of node.children || []) findButtons(c, out);
+      return out;
+    };
+    const delBtn = findButtons(box).find((b) => String(b.title || '').startsWith('删除 '));
+    assert.ok(delBtn, 'looseSection rendered delete button');
+    const delPromise = delBtn.onclick();
+    assert.equal(h.modals.length, 1);
+    if (kind === 'host') {
+      h.switchHost('host-b', 'ws-b', 'root:/repo/b');
+      await delPromise;
+      assert.equal(h.modals[0].closed, true);
+      assert.equal(h.looseDeletes.length, 0);
+    } else if (kind === 'workspace') {
+      h.switchWorkspace('ws-other', 'root:/repo/other');
+      await delPromise;
+      assert.equal(h.modals[0].closed, true);
+      assert.equal(h.looseDeletes.length, 0);
+    } else {
+      h.modals[0].resolve(true);
+      await delPromise;
+      assert.equal(h.looseDeletes.length, 1);
+      assert.deepEqual(JSON.parse(JSON.stringify(h.looseDeletes)), [
+        { hostID: 'host-a', wsId: 'ws-a', run: 'run-a', name: 'scratch.txt' },
+      ]);
+      assert.equal(ownReloaded, 1, 'reloaded matching _rvKey node');
+      assert.equal(otherBox.reloaded, 0, 'did not reload foreign host _rvKey node');
+    }
   }
 });
 

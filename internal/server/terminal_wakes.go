@@ -468,7 +468,12 @@ func (h *terminalWakes) changed(id string) {
 		return
 	}
 	if info, err := h.s.PTY.Get(id); err == nil {
-		h.s.agents.publish(agentEvent{WS: info.WS, Terminal: id, Wakes: true})
+		info = h.s.resolveExternalTerminal(info, "")
+		if info.WS != "" {
+			h.s.agents.publish(agentEvent{WS: info.WS, Terminal: id, Wakes: true})
+		} else {
+			h.s.agents.publish(agentEvent{External: true})
+		}
 	}
 }
 

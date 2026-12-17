@@ -71,6 +71,19 @@ const maxGateAncestors = 64
 
 var scopeMembers = userscope.Members
 
+// inheritedDaemonScope records this serve process's own systemd user scope at
+// startup. When an isolated or test `argo serve` is launched from inside an
+// outer Argo terminal or runner scope, peers sharing that inherited outer
+// scope are not inside a scope created by this daemon and fall through to
+// cliPeerTerminal and agentRunFromPeer.
+var inheritedDaemonScope = func() string {
+	unit, _, err := userscope.Members(os.Getpid())
+	if err != nil {
+		return ""
+	}
+	return unit
+}()
+
 // supervisorParentPID is the parent PID of this serve process; a variable so
 // tests can stand in a verified supervisor peer without spawning a parent.
 var supervisorParentPID = os.Getppid
@@ -125,6 +138,9 @@ func (s *Server) cliScopeIdentity(peer int) (cliScopeIdentity, error) {
 	unit, _, err := scopeMembers(peer)
 	if err != nil {
 		return cliScopeIdentity{}, err
+	}
+	if unit != "" && unit == inheritedDaemonScope {
+		return cliScopeIdentity{}, nil
 	}
 	if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
 		return cliScopeIdentity{agent: true}, nil
@@ -185,17 +201,21 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	}
 	scope := cliScopeIdentity{}
 	cli := req.Method == "cli.request" || req.Method == "cli.context"
+	uiCall := strings.HasPrefix(req.Method, "ui.")
 	terminalCreate := req.Method == "ui.terminal.new" || req.Method == "ui.terminal.split"
 	promote := req.Method == "terminal.promote" || req.Method == "terminal.promote.check"
 	promoteAttach := req.Method == "terminal.promote.attach"
 	reviewCall := strings.HasPrefix(req.Method, "review.")
 	indexCall := req.Method == "index.def" || req.Method == "index.symbols"
+	browserCall := req.Method == "browser"
+	agentContinue := req.Method == "agent.continue"
+	recoverPeer := cli || uiCall || promote || reviewCall || indexCall || browserCall || agentContinue
 	claimedTask := req.Task
 	ownedTask := false
 	var target struct{ Method, Path string }
 	reportRead := req.Method == "cli.request" && json.Unmarshal(req.Params, &target) == nil && isTaskReportComparison(target.Method, target.Path)
 	readOnlyCap := reportRead || req.Method == "ui.terminal.diagnostics"
-	needCaller := cli || terminalCreate || reviewCall || indexCall || strings.HasPrefix(req.Method, "terminal.") || strings.HasPrefix(req.Method, "ui.")
+	needCaller := cli || uiCall || reviewCall || indexCall || browserCall || agentContinue || strings.HasPrefix(req.Method, "terminal.")
 	var peerTask providers.TaskPeerCap
 	if needCaller {
 		peerTask = providers.ResolveTaskPeer(peer, claimedTask, readOnlyCap)
@@ -207,7 +227,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			ownedTask = true
 		}
 	}
-	if cli || terminalCreate || promote || reviewCall || indexCall {
+	if recoverPeer {
 		scope, _ = s.cliScopeIdentity(peer)
 		if !scope.agent && !scope.user {
 			var err error
@@ -235,7 +255,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		// verified explicit claims. Report reads retain their explicit-run contract.
 		req.Run, req.Terminal = "", ""
 	}
-	if cli || terminalCreate || promote || reviewCall || indexCall {
+	if recoverPeer {
 		// A task uses its recorded team without synthesizing the enclosing
 		// interactive lead's run/terminal.
 		if req.Run == "" && !ownedTask {
@@ -247,12 +267,12 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		if scope.agent {
 			req.Agent = true
 		}
-		if req.Run == "" && !ownedTask && !scope.user && (req.Task == "" || reviewCall || indexCall) {
+		if req.Run == "" && !ownedTask && !scope.user && (req.Task == "" || reviewCall || indexCall || uiCall || browserCall || agentContinue) {
 			// An Agent can unset LOOM_RUN_ID. Recover the live wrapper from the
 			// connecting process as a fallback when no scope is available.
 			peerRunChecked = true
 			identify := agentRunFromPeer
-			if reportRead {
+			if readOnlyCap {
 				identify = providers.AgentRunFromPeerReadOnly
 			}
 			run, err := identify(peer)
@@ -269,35 +289,12 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			}
 		}
 	}
-	if req.Method == "browser" && req.Terminal == "" {
-		// CLI/MCP launched without Argo environment variables still belong to
-		// their actual terminal. Choose the nearest ancestor, never UI focus.
-		chain, ancestors := processAncestorChain(peer)
-		if s.PTY != nil {
-			terms, err := s.PTY.List()
-			if err != nil {
-				return err
-			}
-			byPID := map[int]string{}
-			for _, t := range terms {
-				if t.Alive && ancestors[t.PID] {
-					byPID[t.PID] = t.ID
-				}
-			}
-			for _, pid := range chain {
-				if id := byPID[pid]; id != "" {
-					req.Terminal = id
-					break
-				}
-			}
+	if browserCall && req.Run == "" && req.Terminal == "" {
+		key, err := browserSessionKey(peer)
+		if err != nil {
+			return err
 		}
-		if req.Run == "" && req.Terminal == "" {
-			key, err := browserSessionKey(peer)
-			if err != nil {
-				return err
-			}
-			req.Session = key
-		}
+		req.Session = key
 	}
 	var level, from string
 	var err error
@@ -339,7 +336,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	interactiveCap := false
 	if !isTaskMethodAllowed(req.Method) {
 		if interactiveRun == "" {
-			if !(cli || terminalCreate || promote || reviewCall || indexCall) {
+			if !recoverPeer {
 				scope, _ = s.cliScopeIdentity(peer)
 				if !scope.agent && !scope.user {
 					var scopeErr error
@@ -416,6 +413,9 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		if req.Run != "" || s.externalPeer(peer) != nil {
 			req.Agent = true
 		}
+	}
+	if uiCall && scope.agent && req.Run == "" && req.Terminal == "" && req.TaskRun == "" && req.Method != "ui.notify" {
+		return &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
 	}
 	if promote {
 		if !scope.user || scope.agent || ownedTask || req.Agent || req.Run != "" || req.Task != "" || req.Terminal == "" || level != "" {

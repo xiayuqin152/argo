@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"loom/internal/gitx"
 	"loom/internal/imageinfo"
 	"loom/internal/paths"
@@ -1564,6 +1566,126 @@ func (s *Service) checkpointBlobSize(ctx context.Context, repo, commit, rel stri
 	return size, true, nil
 }
 
+type workingFileKind int
+
+const (
+	workingFileAbsent workingFileKind = iota
+	workingFileRegular
+	workingFileDir
+	workingFileOther
+)
+
+func openNoIntr(path string, flags int) (int, error) {
+	for {
+		fd, err := unix.Open(path, flags, 0)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
+}
+
+func openatNoIntr(dirfd int, name string, flags int) (int, error) {
+	for {
+		fd, err := unix.Openat(dirfd, name, flags, 0)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
+}
+
+// openWorkingFileNoFollow walks repoPath/rel one component at a time using
+// descriptor-relative O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC opens, pinning every
+// ancestor directory descriptor so concurrent swaps to symlinks or FIFOs
+// cannot escape the repository or block the caller.
+func openWorkingFileNoFollow(repoPath, rel string) (*os.File, os.FileInfo, workingFileKind, error) {
+	parts := strings.Split(rel, "/")
+	if len(parts) == 0 {
+		return nil, nil, workingFileAbsent, fmt.Errorf("%w：请指定一个文件", ErrInvalid)
+	}
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.ContainsRune(part, 0) {
+			return nil, nil, workingFileAbsent, fmt.Errorf("%w：无效路径：%s", ErrInvalid, rel)
+		}
+	}
+	dirfd, err := openNoIntr(repoPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC)
+	if err != nil {
+		var st unix.Stat_t
+		if errors.Is(err, unix.ELOOP) || (errors.Is(err, unix.ENOTDIR) && unix.Lstat(repoPath, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK) {
+			return nil, nil, workingFileAbsent, fmt.Errorf("%w：路径经过符号链接：%s", ErrInvalid, rel)
+		}
+		switch {
+		case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+			return nil, nil, workingFileAbsent, nil
+		default:
+			return nil, nil, workingFileAbsent, err
+		}
+	}
+	for _, part := range parts[:len(parts)-1] {
+		next, err := openatNoIntr(dirfd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
+		if err != nil {
+			var st unix.Stat_t
+			if errors.Is(err, unix.ELOOP) || (errors.Is(err, unix.ENOTDIR) && unix.Fstatat(dirfd, part, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK) {
+				_ = unix.Close(dirfd)
+				return nil, nil, workingFileAbsent, fmt.Errorf("%w：路径经过符号链接：%s", ErrInvalid, rel)
+			}
+			_ = unix.Close(dirfd)
+			switch {
+			case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+				return nil, nil, workingFileAbsent, nil
+			default:
+				return nil, nil, workingFileAbsent, err
+			}
+		}
+		_ = unix.Close(dirfd)
+		dirfd = next
+	}
+	leaf := parts[len(parts)-1]
+	fd, err := openatNoIntr(dirfd, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
+	_ = unix.Close(dirfd)
+	if err != nil {
+		switch {
+		case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+			return nil, nil, workingFileAbsent, nil
+		case errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENXIO), errors.Is(err, unix.EOPNOTSUPP):
+			return nil, nil, workingFileOther, nil
+		default:
+			return nil, nil, workingFileAbsent, err
+		}
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(repoPath, filepath.FromSlash(rel)))
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, workingFileAbsent, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, info, workingFileDir, nil
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, info, workingFileOther, nil
+	}
+	if fl, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0); err == nil {
+		_, _ = unix.FcntlInt(f.Fd(), unix.F_SETFL, fl&^unix.O_NONBLOCK)
+	}
+	return f, info, workingFileRegular, nil
+}
+
+func readLimitedImage(r io.Reader, declaredSize, limit int64) ([]byte, error) {
+	if declaredSize > limit {
+		return nil, &imageinfo.Error{Status: 413, Message: "图片超过 20 MiB"}
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, &imageinfo.Error{Status: 413, Message: "图片超过 20 MiB"}
+	}
+	return data, nil
+}
+
 // imageFileDiff answers an image path before the ordinary 512 KB text path.
 // ok=false means "not a usable image comparison" and the caller keeps the
 // existing text/binary behaviour (e.g. the path changed from png to text).
@@ -1586,51 +1708,49 @@ func (s *Service) imageFileDiff(ctx context.Context, r Repo, rel string) (FileDi
 			beforeMime, _ = imageMime(blob)
 		}
 	}
-	current := filepath.Join(r.Path, filepath.FromSlash(rel))
-	if info, err := os.Lstat(current); err == nil {
-		if !info.IsDir() {
-			out.After = true
-			switch {
-			case info.Mode().IsRegular() && info.Size() > MaxImageBytes:
-				out.TooLarge = true
-			case info.Mode().IsRegular():
-				f, err := os.Open(current)
-				if err != nil {
-					return FileDiff{}, false, err
+	f, info, fkind, err := openWorkingFileNoFollow(r.Path, rel)
+	if err != nil {
+		return FileDiff{}, false, err
+	}
+	switch fkind {
+	case workingFileRegular:
+		out.After = true
+		if info.Size() > MaxImageBytes {
+			_ = f.Close()
+			out.TooLarge = true
+		} else {
+			head, rerr := io.ReadAll(io.LimitReader(f, 1<<20))
+			if rerr != nil {
+				_ = f.Close()
+				return FileDiff{}, false, rerr
+			}
+			kind, herr := imageinfo.Header(head)
+			if herr == nil && kind == "image/svg+xml" {
+				rest, rerr := io.ReadAll(io.LimitReader(f, MaxImageBytes+1-int64(len(head))))
+				if cerr := f.Close(); rerr == nil {
+					rerr = cerr
 				}
-				head := make([]byte, min(info.Size(), 1<<20))
-				n, rerr := io.ReadFull(f, head)
-				if rerr != nil && !errors.Is(rerr, io.ErrUnexpectedEOF) && !errors.Is(rerr, io.EOF) {
-					_ = f.Close()
+				if rerr != nil {
 					return FileDiff{}, false, rerr
 				}
-				head = head[:n]
-				kind, herr := imageinfo.Header(head)
-				if herr == nil && kind == "image/svg+xml" {
-					rest, rerr := io.ReadAll(io.LimitReader(f, MaxImageBytes+1-int64(len(head))))
-					if cerr := f.Close(); rerr == nil {
-						rerr = cerr
-					}
-					if rerr != nil {
-						return FileDiff{}, false, rerr
-					}
-					if int64(len(head))+int64(len(rest)) > MaxImageBytes {
-						out.TooLarge = true
-					} else if imageinfo.ValidateSVG(append(head, rest...)) == nil {
-						afterMime = kind
-					}
-				} else {
-					if cerr := f.Close(); cerr != nil {
-						return FileDiff{}, false, cerr
-					}
-					if herr == nil {
-						afterMime = kind
-					}
+				if int64(len(head))+int64(len(rest)) > MaxImageBytes {
+					out.TooLarge = true
+				} else if imageinfo.ValidateSVG(append(head, rest...)) == nil {
+					afterMime = kind
+				}
+			} else {
+				if cerr := f.Close(); cerr != nil {
+					return FileDiff{}, false, cerr
+				}
+				if herr == nil {
+					afterMime = kind
 				}
 			}
 		}
-	} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-		return FileDiff{}, false, err
+	case workingFileOther:
+		out.After = true
+	case workingFileDir, workingFileAbsent:
+		// Directory or absent keeps out.After = false.
 	}
 	mime := firstMime(beforeMime, afterMime)
 	if mime == "" {
@@ -1698,16 +1818,16 @@ func (s *Service) ImageFileBytesContext(ctx context.Context, wsID, cpID, repo, p
 	if rel == "" {
 		return nil, fmt.Errorf("%w：请指定一个文件", ErrInvalid)
 	}
-	dir := r.Path
-	for _, part := range strings.Split(rel, "/")[:strings.Count(rel, "/")] {
-		dir = filepath.Join(dir, part)
-		if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%w：路径经过符号链接：%s", ErrInvalid, rel)
-		}
-	}
 	var data []byte
 	switch side {
 	case "before":
+		dir := r.Path
+		for _, part := range strings.Split(rel, "/")[:strings.Count(rel, "/")] {
+			dir = filepath.Join(dir, part)
+			if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("%w：路径经过符号链接：%s", ErrInvalid, rel)
+			}
+		}
 		size, ok, err := s.checkpointBlobSize(ctx, r.Path, r.Commit, rel)
 		if err != nil {
 			return nil, err
@@ -1722,21 +1842,21 @@ func (s *Service) ImageFileBytesContext(ctx context.Context, wsID, cpID, repo, p
 			return nil, err
 		}
 	default:
-		current := filepath.Join(r.Path, filepath.FromSlash(rel))
-		info, err := os.Lstat(current)
+		f, info, fkind, err := openWorkingFileNoFollow(r.Path, rel)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-				return nil, fmt.Errorf("%w：当前工作区没有这个文件", ErrNotFound)
-			}
 			return nil, err
 		}
-		if !info.Mode().IsRegular() {
+		switch fkind {
+		case workingFileAbsent:
+			return nil, fmt.Errorf("%w：当前工作区没有这个文件", ErrNotFound)
+		case workingFileDir, workingFileOther:
 			return nil, fmt.Errorf("%w：不是普通文件", ErrInvalid)
 		}
-		if info.Size() > MaxImageBytes {
-			return nil, &imageinfo.Error{Status: 413, Message: "图片超过 20 MiB"}
+		data, err = readLimitedImage(f, info.Size(), MaxImageBytes)
+		if cerr := f.Close(); err == nil {
+			err = cerr
 		}
-		if data, err = os.ReadFile(current); err != nil {
+		if err != nil {
 			return nil, err
 		}
 	}
