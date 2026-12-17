@@ -393,12 +393,12 @@ final class AppUpdateGitHubTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let server = try GitHubLoopbackServer { _, _ in
-            .slowStream(declaredLength: 1024 * 1024, chunk: Data(repeating: 0x41, count: 64), delaySeconds: 10)
+            .slowStream(declaredLength: 1024 * 1024, chunk: Data(repeating: 0x41, count: 1024), delaySeconds: 10)
         }
         defer { server.stop() }
 
         let manifest = AppUpdateManifest(arch: "arm64", build: "5201", version: "1.0.44",
-                                         size: 100, sha256: validSHA,
+                                         size: 2048, sha256: validSHA,
                                          publishedAt: "2026-11-30T12:00:00Z", file: "Argo-macos-arm64.zip")
         let url = URL(string: "http://127.0.0.1:\(server.port)/releases/download/v1.0.44/Argo-macos-arm64.zip")!
         let dest = tempDir.appendingPathComponent("overcl.zip")
@@ -733,7 +733,7 @@ private final class GitHubLoopbackServer: @unchecked Sendable {
                 sendAll(client, body)
             }
         case .slowStream(let declaredLength, let chunk, let delaySeconds):
-            let response = "HTTP/1.1 200 OK\r\nContent-Length: \(declaredLength)\r\nConnection: close\r\n\r\n"
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: \(declaredLength)\r\nConnection: close\r\n\r\n"
             guard sendAll(client, Data(response.utf8)) else { return }
             _ = sendAll(client, chunk)
             let deadline = Date().addingTimeInterval(delaySeconds)
