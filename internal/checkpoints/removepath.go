@@ -360,6 +360,7 @@ func (s *Service) removeFromWorkspace(ctx context.Context, ws, top, common, rel 
 	done := 0
 	type moved struct{ ref, from, to string }
 	var refs []moved
+	var tips map[string]string
 	var stop error
 	touched := false
 outer:
@@ -376,6 +377,17 @@ outer:
 			inTree, inIndex := hasBlob(r.Tree), hasBlob(r.Index)
 			if !inTree && !inIndex {
 				continue
+			}
+			if tips == nil {
+				tips, err = s.directRefs(ctx, common, refPrefix(ws))
+				if err != nil {
+					return 0, sawDir, err
+				}
+			}
+			ref := repoRef(ws, cp.ID, *r)
+			if refDir(*r) != common || tips[ref] == "" || tips[ref] != r.Commit {
+				stop = fmt.Errorf("%w：检查点 %s 的仓库或引用已改变", ErrUnsafe, cp.ID)
+				break outer
 			}
 			for _, entry := range []struct {
 				tree string
@@ -410,8 +422,7 @@ outer:
 				stop = err
 				break outer
 			}
-			ref := repoRef(ws, cp.ID, *r)
-			if _, err := s.gitAt(ctx, common, nil, nil, "update-ref", ref, commit, r.Commit); err != nil {
+			if _, err := s.git(ctx, common, nil, nil, "--git-dir="+common, "update-ref", "--no-deref", ref, commit, r.Commit); err != nil {
 				stop = fmt.Errorf("%s：%w", cp.ID, err)
 				break outer
 			}
@@ -431,13 +442,16 @@ outer:
 	if err := s.writeState(ws, st); err != nil {
 		// Put the refs back so they keep matching the old records.
 		for _, m := range refs {
-			_, _ = s.gitAt(ctx, common, nil, nil, "update-ref", m.ref, m.from, m.to)
+			_, _ = s.git(ctx, common, nil, nil, "--git-dir="+common, "update-ref", "--no-deref", m.ref, m.from, m.to)
 		}
 		return 0, sawDir, err
 	}
 	// The compare ref holds a full snapshot; the next comparison recreates it.
-	_ = s.deleteRef(ctx, common, refPrefix(ws)+compareRef)
-	return done, sawDir, stop
+	ref := refPrefix(ws) + compareRef
+	if tips[ref] != "" {
+		_, err = s.git(ctx, common, nil, nil, "--git-dir="+common, "update-ref", "--no-deref", "-d", ref, tips[ref])
+	}
+	return done, sawDir, errors.Join(stop, err)
 }
 
 func without(list []string, v string) []string {

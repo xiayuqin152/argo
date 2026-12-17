@@ -9,9 +9,59 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"loom/internal/paths"
 )
 
 const maxGitFileBytes = 4 << 10 // 4 KiB
+
+// WorktreeID survives edits and branch changes. The directory, repository
+// and (for linked worktrees) Git registration can each be replaced separately.
+func WorktreeID(root string) (string, error) {
+	gitDir, common, ok := Dirs(root)
+	if !ok {
+		return "", fmt.Errorf("无法识别工作树 %s 的 Git 目录", root)
+	}
+	return WorktreeIDFromDirs(root, gitDir, common)
+}
+
+// WorktreeIDFromDirs uses the directories already resolved by discovery.
+func WorktreeIDFromDirs(root, gitDir, common string) (string, error) {
+	dir, err := paths.StatID(root)
+	if err != nil {
+		return "", err
+	}
+	store, err := paths.StatID(common)
+	if err != nil {
+		return "", err
+	}
+	id := store.String() + "/" + dir.String()
+	if gitDir != common {
+		marker, err := paths.StatID(filepath.Join(gitDir, "commondir"))
+		if err != nil {
+			return "", err
+		}
+		id += "/" + marker.String()
+	}
+	return id, nil
+}
+
+// SameRefStore works even after removal of a linked checkout.
+func SameRefStore(common, checkoutID string) bool {
+	id, err := paths.StatID(common)
+	return err == nil && strings.HasPrefix(checkoutID, id.String()+"/")
+}
+
+func CheckWorktreeID(root, expected string) error {
+	id, err := WorktreeID(root)
+	if err != nil {
+		return err
+	}
+	if id != expected {
+		return fmt.Errorf("工作树已被替换：%s", root)
+	}
+	return nil
+}
 
 // NewWorktreeDirCheck checks slash-separated, root-relative directories
 // without following symlinks below root. A tracked file may still appear in

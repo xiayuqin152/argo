@@ -135,6 +135,10 @@ func TestDeleteCreatedBranch(t *testing.T) {
 		{name: "checked out elsewhere", kept: "正在别的工作树里检出", change: func(repo string) {
 			git(repo, "worktree", "add", "-q", filepath.Join(filepath.Dir(repo), "wt"), "t")
 		}},
+		{name: "symbolic ref", kept: "符号引用", change: func(repo string) {
+			git(repo, "branch", "other")
+			git(repo, "symbolic-ref", "refs/heads/t", "refs/heads/other")
+		}},
 		{name: "already gone", change: func(repo string) { git(repo, "branch", "-D", "t") }},
 	}
 	for _, c := range cases {
@@ -148,8 +152,12 @@ func TestDeleteCreatedBranch(t *testing.T) {
 			if err := SetBranchBase(repo, "t", start); err != nil {
 				t.Fatal(err)
 			}
+			id, err := WorktreeID(repo)
+			if err != nil {
+				t.Fatal(err)
+			}
 			c.change(repo)
-			kept, err := DeleteCreatedBranch(ctx, repo, "t", start)
+			kept, err := DeleteCreatedBranchFor(ctx, repo, "t", start, id)
 			if err != nil || !strings.Contains(kept, c.kept) || (c.kept == "") != (kept == "") {
 				t.Fatalf("kept %q err %v, want %q", kept, err, c.kept)
 			}
@@ -162,6 +170,31 @@ func TestDeleteCreatedBranch(t *testing.T) {
 			}
 		})
 	}
+	t.Run("replaced repo", func(t *testing.T) {
+		repo := filepath.Join(t.TempDir(), "r")
+		os.MkdirAll(repo, 0700)
+		git(repo, "init", "-q", "-b", "main")
+		git(repo, "commit", "-q", "--allow-empty", "-m", "a")
+		start := strings.TrimSpace(git(repo, "rev-parse", "HEAD"))
+		git(repo, "branch", "t", start)
+		id, err := WorktreeID(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(repo, repo+".old"); err != nil {
+			t.Fatal(err)
+		}
+		os.MkdirAll(repo, 0700)
+		git(repo, "init", "-q", "-b", "main")
+		git(repo, "commit", "-q", "--allow-empty", "-m", "other")
+		git(repo, "branch", "t", "HEAD")
+		if kept, err := DeleteCreatedBranchFor(ctx, repo, "t", start, id); err == nil || kept != "" {
+			t.Fatalf("accepted replaced repo: kept=%q err=%v", kept, err)
+		}
+		if _, err := Run(ctx, repo, nil, "rev-parse", "--verify", "--quiet", "refs/heads/t"); err != nil {
+			t.Fatal("deleted replacement repo's branch")
+		}
+	})
 }
 
 // installGitCounter prepends a thin git wrapper to PATH that appends one line

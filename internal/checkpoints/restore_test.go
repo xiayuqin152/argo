@@ -24,6 +24,54 @@ func confirmAllFiles(plan Plan) RestoreOptions {
 	return RestoreOptions{Files: files}
 }
 
+func (f *fixture) requireOK(err error) {
+	f.t.Helper()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func TestRestoreRejectsReplacedRootWithOriginalGitfile(t *testing.T) {
+	f := newFixture(t, Options{})
+	ws, _, trees := worktreeFixture(t, f, "task")
+	f.ws = ws
+	cp := f.create(TriggerManual)
+	wt := trees[0]
+	f.requireOK(os.Rename(wt, wt+".old"))
+	f.requireOK(os.Mkdir(wt, 0700))
+	f.requireOK(os.Rename(filepath.Join(wt+".old", ".git"), filepath.Join(wt, ".git")))
+	writeFile(t, filepath.Join(wt, "extra"), "keep")
+	if _, err := f.svc.PlanRestore(ws.ID, cp.ID, "", nil); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("planned a restore into a replaced root: %v", err)
+	}
+}
+
+func TestRestorePinsLegacyCheckoutDuringUndoSnapshot(t *testing.T) {
+	f := newFixture(t, Options{})
+	ws, _, trees := worktreeFixture(t, f, "task")
+	f.ws = ws
+	cp := f.create(TriggerManual)
+	state, err := f.svc.readState(ws.ID)
+	f.requireOK(err)
+	state.Checkpoints[0].Repos[0].CheckoutID = ""
+	f.requireOK(f.svc.writeState(ws.ID, state))
+	wt := trees[0]
+	file := filepath.Join(wt, "m.txt")
+	writeFile(t, file, "keep")
+	marker := filepath.Join(gitRun(t, wt, "rev-parse", "--absolute-git-dir"), "commondir")
+	afterStagedCheck = func() {
+		f.requireOK(os.Rename(marker, marker+".old"))
+		writeFile(t, marker, readFile(t, marker+".old"))
+	}
+	t.Cleanup(func() { afterStagedCheck = func() {} })
+	if _, err := f.restoreConfirmed(ws.ID, cp.ID, "", nil, RestoreOptions{}); !errors.Is(err, ErrUnsafe) || readFile(t, file) != "keep" {
+		t.Fatalf("legacy restore missed checkout change: %v", err)
+	}
+	if got := checkpointRefs(t, wt); got != refName(ws.ID, cp.ID) {
+		t.Fatalf("created an undo ref in the replacement checkout: %q", got)
+	}
+}
+
 func TestRestoreDirToFileReplacement(t *testing.T) {
 	f := newFixture(t, Options{})
 	repo := f.repos[0]
@@ -469,5 +517,81 @@ func TestGCLockOrderingAcrossRestorePlanCompareAndDiffReads(t *testing.T) {
 				t.Fatalf("concurrent %s deadlocked", tc.gcOp)
 			}
 		})
+	}
+}
+
+func (f *fixture) afterRefCommit(r Repo, script string) {
+	f.t.Helper()
+	hook := filepath.Join(r.CommonDir, "hooks", "reference-transaction")
+	writeFile(f.t, hook, "#!/bin/sh\nset -e\nif test \"$1\" = committed; then\n"+script+"\nfi\n")
+	f.requireOK(os.Chmod(hook, 0700))
+}
+
+func TestRestoreRejectsPlainFolderInParent(t *testing.T) {
+	f := newFixture(t, Options{})
+	parent := f.repos[0]
+	wt := filepath.Join(parent, "task")
+	gitRun(t, parent, "worktree", "add", "-q", "--detach", wt)
+	_, ws, err := f.store.CreateProject("task", wt)
+	f.requireOK(err)
+	f.ws = ws
+	cp := f.create(TriggerManual)
+	gitRun(t, parent, "worktree", "remove", wt)
+	file := filepath.Join(wt, "new")
+	writeFile(t, file, "replacement")
+	oid := gitRun(t, parent, "hash-object", file)
+	if _, err := f.svc.PlanRestore(ws.ID, cp.ID, "", nil); err == nil {
+		t.Error("planned against the parent repository")
+	}
+	if _, err := gitTry(t, parent, "cat-file", "-e", oid); err == nil {
+		t.Fatal("preview added a replacement folder's contents to its parent repository")
+	}
+}
+
+func TestRestorePreservesReplacedDirectory(t *testing.T) {
+	f := newFixture(t, Options{})
+	cp := f.create(TriggerManual)
+	r := cp.Repos[0]
+	src := filepath.Join(f.base, "source")
+	writeFile(t, filepath.Join(src, "extra"), "original")
+	writeFile(t, filepath.Join(r.Path, "generated", "extra"), "discard")
+	writeFile(t, filepath.Join(r.Path, "sub", "b.txt"), "old edit")
+	t.Setenv("CHECKOUT", r.Path)
+	t.Setenv("SOURCE", src)
+	f.afterRefCommit(r, `mv "$CHECKOUT/generated" "$CHECKOUT/old"
+ln -s "$SOURCE" "$CHECKOUT/generated"
+mv "$CHECKOUT/sub" "$CHECKOUT/previous"
+mkdir "$CHECKOUT/sub"
+echo keep > "$CHECKOUT/sub/b.txt"`)
+	if _, err := f.restoreConfirmed(f.ws.ID, cp.ID, r.Path, nil, RestoreOptions{}); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("replacement during snapshot: %v", err)
+	}
+	if got := readFile(t, filepath.Join(src, "extra")); got != "original" {
+		t.Fatalf("removed a shared source: %q", got)
+	}
+	if got := readFile(t, filepath.Join(r.Path, "sub", "b.txt")); got != "keep\n" {
+		t.Fatalf("overwrote a new edit: %q", got)
+	}
+}
+
+func TestRestoreNeedsCurrentCheckpointRefs(t *testing.T) {
+	f := newFixture(t, Options{})
+	cp := f.create(TriggerManual)
+	r := cp.Repos[0]
+	ref := repoRef(f.ws.ID, cp.ID, r)
+	gitRun(t, r.Path, "update-ref", "-d", ref, r.Commit)
+	if next := f.create(TriggerManual); next.ID == cp.ID {
+		t.Fatal("reused a missing checkpoint ref for an identical tree")
+	}
+	gitRun(t, r.Path, "update-ref", ref, r.Commit, "")
+	extra := filepath.Join(r.Path, "extra")
+	writeFile(t, extra, "keep")
+	afterStagedCheck = func() { gitRun(t, r.Path, "update-ref", ref, r.Head, r.Commit) }
+	t.Cleanup(func() { afterStagedCheck = func() {} })
+	if _, err := f.restoreConfirmed(f.ws.ID, cp.ID, r.Path, nil, RestoreOptions{}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("changed target ref: %v", err)
+	}
+	if got := readFile(t, extra); got != "keep" {
+		t.Fatalf("deleted after ref drift: %q", got)
 	}
 }

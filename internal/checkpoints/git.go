@@ -99,7 +99,8 @@ func (s *Service) runGit(ctx context.Context, dir string, env []string, stdin []
 
 // snapshot is one repository's working-tree tree.
 type snapshot struct {
-	GitDir string
+	GitDir     string
+	CheckoutID string
 	// CommonDir is the repository's shared git directory: the same as GitDir
 	// for a main checkout, the main repository's .git for a linked worktree.
 	// Checkpoint refs live there.
@@ -198,6 +199,11 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 	}
 	snap.GitDir = gitDir
 	snap.CommonDir = commonDir
+	id, err := gitx.WorktreeIDFromDirs(top, gitDir, commonDir)
+	if err != nil {
+		return snap, err
+	}
+	snap.CheckoutID = id
 	if !opts.allowBusy {
 		if reason := gitx.BusyReason(gitDir); reason != "" {
 			return snap, &busyError{Reason: reason}
@@ -764,33 +770,105 @@ func refName(wsID, cpID string) string {
 
 const compareRef = "compare/current"
 
-func (s *Service) updateRef(ctx context.Context, repo, ref, commit string) error {
-	_, err := s.git(ctx, repo, nil, nil, "update-ref", ref, commit)
-	return err
+// Read only the specified ref store. A symbolic ref may point outside the
+// workspace even if it currently resolves to the expected object.
+func (s *Service) directRefs(ctx context.Context, common string, names ...string) (map[string]string, error) {
+	args := []string{"--git-dir=" + common, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", "--"}
+	out, err := s.git(ctx, common, nil, nil, append(args, names...)...)
+	if err != nil {
+		return nil, err
+	}
+	refs := map[string]string{}
+	for line := range strings.Lines(string(out)) {
+		ref, rest, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
+		oid, target, _ := strings.Cut(rest, " ")
+		if target != "" {
+			return nil, fmt.Errorf("%w：检查点引用 %s 是符号引用", ErrInvalid, ref)
+		}
+		refs[ref] = oid
+	}
+	return refs, nil
 }
 
 // refDir is where a checkpoint repository's refs can be changed: its shared
-// git directory (which outlives a removed linked worktree), else the work
-// tree for records made before CommonDir was stored. "" when neither exists.
+// git directory, even after a linked checkout goes away. Never fall back
+// to another repository at or above the old working directory.
 func refDir(r Repo) string {
-	if r.CommonDir != "" {
-		if _, err := os.Stat(r.CommonDir); err == nil {
-			return r.CommonDir
+	dir := r.CommonDir
+	if dir == "" {
+		_, dir, _ = gitx.Dirs(r.Path) // records before CommonDir
+	}
+	if !filepath.IsAbs(dir) || !gitx.IsGitDir(dir, dir) || r.CheckoutID != "" && !gitx.SameRefStore(dir, r.CheckoutID) {
+		return ""
+	}
+	return dir
+}
+
+type refStore struct {
+	dir, name      string
+	id             paths.FileID
+	refs, recorded map[string]string // observed and expected tips, respectively
+}
+
+// Backup and cleanup must agree on the stores and private names owned by
+// the index. Read a shared store once even for several linked checkouts.
+func (s *Service) checkpointStores(wsID string, st stateFile, extra ...string) ([]*refStore, error) {
+	prefix := refPrefix(wsID)
+	dirs := map[[3]string]string{}
+	byDir := map[string]*refStore{}
+	var stores []*refStore
+	var errs []error
+	for _, cp := range st.Checkpoints {
+		for _, r := range cp.Repos {
+			key := [3]string{r.Path, r.CommonDir, r.CheckoutID}
+			dir, seen := dirs[key]
+			if !seen {
+				dir = refDir(r)
+				dirs[key] = dir
+				if dir == "" {
+					errs = append(errs, fmt.Errorf("%w：%s 仓库目录不可用（%s）", ErrUnsafe, r.Name, r.Path))
+				}
+			}
+			if dir == "" {
+				continue
+			}
+			b := byDir[dir]
+			if b == nil {
+				id, err := paths.StatID(dir)
+				if err != nil {
+					return nil, err
+				}
+				refs, err := s.directRefs(context.Background(), dir, append([]string{prefix}, extra...)...)
+				if err != nil {
+					return nil, fmt.Errorf("%s：%w", r.Name, err)
+				}
+				b = &refStore{dir: dir, name: r.Name, id: id, refs: refs, recorded: map[string]string{}}
+				byDir[dir] = b
+				stores = append(stores, b)
+			}
+			ref := repoRef(wsID, cp.ID, r)
+			if !strings.HasPrefix(ref, prefix) || !isHexOID(r.Commit) || b.recorded[ref] != "" && b.recorded[ref] != r.Commit {
+				return nil, fmt.Errorf("%w：检查点 %s 的引用无效", ErrInvalid, cp.ID)
+			}
+			b.recorded[ref] = r.Commit
 		}
 	}
-	if _, err := os.Stat(r.Path); err == nil {
-		return r.Path
-	}
-	return ""
+	return stores, errors.Join(errs...)
 }
 
 // refGit runs a ref command in dir; a git directory is addressed explicitly
 // so it works without any work tree.
 func (s *Service) refGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	if isGitDir(dir) {
-		args = append([]string{"--git-dir=" + dir}, args...)
+	if !filepath.IsAbs(dir) {
+		return nil, ErrNotFound
 	}
-	return s.git(ctx, dir, nil, nil, args...)
+	if !isGitDir(dir) {
+		dir = refDir(Repo{Path: dir})
+	}
+	if dir == "" {
+		return nil, ErrNotFound
+	}
+	return s.git(ctx, dir, nil, nil, append([]string{"--git-dir=" + dir}, args...)...)
 }
 
 // gitAt is git in dir, which may be a work tree or a bare git directory (a
@@ -816,56 +894,21 @@ type refDeleteError struct {
 	err error
 }
 
-func (s *Service) deleteRef(ctx context.Context, dir, ref string) error {
-	_, err := s.refGit(ctx, dir, "update-ref", "-d", ref)
-	return err
-}
-
-// deleteRefs deletes refs in dir using a single `git update-ref --stdin -z`
-// transaction when possible. Duplicate refs are collapsed preserving order;
-// a single ref goes straight to deleteRef; on any batch failure (such as a
-// locked ref) it falls back to per-ref deleteRef so every unlocked ref is
-// still deleted and exact per-ref errors are returned.
-func (s *Service) deleteRefs(ctx context.Context, dir string, refs []string) []refDeleteError {
-	if len(refs) == 0 {
-		return nil
-	}
-	unique := make([]string, 0, len(refs))
-	seen := make(map[string]bool, len(refs))
-	canBatch := true
-	for _, ref := range refs {
-		if seen[ref] {
-			continue
-		}
-		seen[ref] = true
-		unique = append(unique, ref)
-		if ref == "" || strings.IndexByte(ref, 0) >= 0 {
-			canBatch = false
-		}
-	}
-	if len(unique) == 0 {
-		return nil
-	}
-	if len(unique) == 1 {
-		if err := s.deleteRef(ctx, dir, unique[0]); err != nil {
-			return []refDeleteError{{ref: unique[0], err: err}}
-		}
-		return nil
-	}
-	if canBatch {
+// deleteRefs uses the direct refs captured in the plan, including on
+// fallback when only some are locked. A new tip must survive either path.
+func (s *Service) deleteRefs(ctx context.Context, dir string, refs map[string]string) []refDeleteError {
+	if len(refs) > 1 {
 		var buf bytes.Buffer
-		for _, ref := range unique {
-			buf.WriteString("delete ")
-			buf.WriteString(ref)
-			buf.WriteString("\x00\x00")
+		for ref, oid := range refs {
+			fmt.Fprintf(&buf, "delete %s\x00%s\x00", ref, oid)
 		}
-		if _, err := s.gitAt(ctx, dir, nil, buf.Bytes(), "update-ref", "--stdin", "-z"); err == nil {
+		if _, err := s.git(ctx, dir, nil, buf.Bytes(), "--git-dir="+dir, "update-ref", "--no-deref", "--stdin", "-z"); err == nil {
 			return nil
 		}
 	}
 	var errs []refDeleteError
-	for _, ref := range unique {
-		if err := s.deleteRef(ctx, dir, ref); err != nil {
+	for ref, oid := range refs {
+		if _, err := s.git(ctx, dir, nil, nil, "--git-dir="+dir, "update-ref", "--no-deref", "-d", ref, oid); err != nil {
 			errs = append(errs, refDeleteError{ref: ref, err: err})
 		}
 	}

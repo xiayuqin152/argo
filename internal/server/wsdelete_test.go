@@ -22,9 +22,10 @@ import (
 type fakeOwner struct {
 	t     *testing.T
 	ws    string
-	fail  map[string]error
-	calls []string
-	moved bool // between BackupData and RestoreData
+	fail      map[string]error
+	calls     []string
+	moved     bool // between BackupData and RestoreData
+	onRestore func(string)
 }
 
 func (f *fakeOwner) Kind() string { return "fake" }
@@ -54,6 +55,9 @@ func (f *fakeOwner) BackupData(ws, dir, name string) error {
 func (f *fakeOwner) RestoreData(ws, dir string) error {
 	f.check(ws, dir)
 	f.calls = append(f.calls, "restore")
+	if f.onRestore != nil {
+		f.onRestore(dir)
+	}
 	if err := f.fail["restore"]; err != nil {
 		return err
 	}
@@ -659,4 +663,167 @@ func TestSweepLeavesBackedUpCheckpoints(t *testing.T) {
 		release()
 	}
 	e.api("DELETE", "/api/workspaces/"+ws, nil, nil)
+}
+
+func TestRestoreOnlyCurrentDeletionOnce(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newHandlerEnv(t, New)
+	repo, _ := e.repos()
+	_, ws := createTestProject(t, e.s.WS, "task", repo)
+	cps, err := checkpoints.New(checkpoints.Options{Store: e.s.WS})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cps.Close()
+	e.s.WorkspaceData = []wsdata.Owner{cps}
+	cp, err := cps.Create(ws.ID, checkpoints.TriggerManual, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := deletedRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old, current := "20000101T000000.000000000Z-"+ws.ID, "20000102T000000.000000000Z-"+ws.ID
+	for _, name := range []string{old, current} {
+		if err := writeDeletedRecord(filepath.Join(root, name), deletedRecord{Version: 1, Workspace: ws}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.s.WS.Delete(ws.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := cps.BackupData(ws.ID, filepath.Join(root, current), current); err != nil {
+		t.Fatal(err)
+	}
+	restore := func(name string) int {
+		return e.do("POST", "/api/workspaces/deleted/"+name+"/restore", nil, bearer).Code
+	}
+	if code := restore(old); code != http.StatusConflict {
+		t.Fatalf("stale restore: %d", code)
+	}
+	record := filepath.Join(root, current, deletedRecordName)
+	if err := os.Rename(record, record+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.purgeDeleted(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, old, deletedRecordName)); err != nil {
+		t.Fatal("an unreadable successor caused cleanup of the only readable record")
+	}
+	if err := os.Rename(record+".away", record); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.purgeDeleted(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, old)); !os.IsNotExist(err) {
+		t.Fatalf("stale record left behind: %v", err)
+	}
+	codes := make(chan int, 2)
+	for range 2 {
+		go func() { codes <- restore(current) }()
+	}
+	a, b := <-codes, <-codes
+	if min(a, b) != http.StatusOK || max(a, b) != http.StatusNotFound {
+		t.Fatalf("concurrent restore: %d, %d", a, b)
+	}
+	if _, err := cps.Get(ws.ID, cp.Checkpoint.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreCleanupPreservesReplacement(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newHandlerEnv(t, New)
+	_, ws := createTestProject(t, e.s.WS, "task", e.home)
+	root, err := deletedRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "20000101T000000.000000000Z-" + ws.ID
+	dir := filepath.Join(root, name)
+	body, err := json.Marshal(deletedRecord{Version: 1, Workspace: ws})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, deletedRecordName), string(body))
+	if err := e.s.WS.Delete(ws.ID); err != nil {
+		t.Fatal(err)
+	}
+	owner := &fakeOwner{t: t, ws: ws.ID, onRestore: func(dir string) {
+		if err := os.Rename(dir, dir+".old"); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, deletedRecordName), string(body))
+		write(t, filepath.Join(dir, "downloads", "new"), "keep")
+	}}
+	e.s.WorkspaceData = []wsdata.Owner{owner}
+	w := e.do("POST", "/api/workspaces/deleted/"+name+"/restore", nil, bearer)
+	if w.Code != http.StatusConflict || len(owner.calls) != 1 {
+		t.Fatalf("stale request consumed or rolled back into the new backup: %d %v", w.Code, owner.calls)
+	}
+	if _, err := e.s.WS.Get(ws.ID); err == nil {
+		t.Fatal("restored a different deletion")
+	}
+	// A failed cleanup can also leave a reused hidden directory.
+	gone := filepath.Join(root, restoredPrefix+name)
+	if err := os.Rename(dir, gone); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.purgeDeleted(root); err == nil || mustRead(t, filepath.Join(gone, "downloads", "new")) != "keep" {
+		t.Fatal("discarded pending owner data")
+	}
+}
+
+func TestDeleteUndoFailureKeepsBackupAndEndedTerminal(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e, ws, cps, term := wsDeleteEnv(t)
+	e.api("DELETE", "/api/terminals/"+term.ID, nil, nil)
+	a := e.home + "/repos/a/main"
+	var ended terminalView
+	e.api("POST", "/api/terminals", map[string]any{"ws": ws, "cwd": a, "command": []string{"/bin/sh", "-c", "echo keep-replay; exit 1"}}, &ended)
+	for deadline := time.Now().Add(10 * time.Second); e.alive(ended.ID); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the terminal never exited")
+		}
+	}
+	first := &fakeOwner{t: t, ws: ws, fail: map[string]error{"restore": errors.New("restore blocked")}}
+	second := &fakeOwner{t: t, ws: ws, fail: map[string]error{"backup": errors.New("disk full")}}
+	e.s.WorkspaceData = []wsdata.Owner{cps, first, second}
+	w := e.do("DELETE", "/api/workspaces/"+ws, nil, bearer)
+	if w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "撤回也失败") {
+		t.Fatalf("delete with failed undo: %d %s", w.Code, w.Body)
+	}
+	// Must not publish a live workspace while an owner failed to undo.
+	if _, err := e.s.WS.Get(ws); err == nil {
+		t.Fatal("published live workspace despite failed undo")
+	}
+	if _, err := e.s.PTY.Get(ended.ID); err != nil {
+		t.Fatalf("lost ended terminal replay after failed undo: %v", err)
+	}
+	var list []deletedView
+	e.api("GET", "/api/workspaces/deleted", nil, &list)
+	if len(list) != 1 || list[0].ID != ws || list[0].Restored {
+		t.Fatalf("backup after failed undo: %+v", list)
+	}
+	// Once the blocker clears, restoring the backup recovers everything.
+	delete(first.fail, "restore")
+	e.api("POST", "/api/workspaces/deleted/"+list[0].Name+"/restore", nil, nil)
+	if cl, err := cps.List(ws); err != nil || len(cl) != 1 {
+		t.Fatalf("checkpoints after recovery: %+v %v", cl, err)
+	}
+	if _, err := e.s.PTY.Get(ended.ID); err != nil {
+		t.Fatalf("ended terminal after recovery: %v", err)
+	}
 }

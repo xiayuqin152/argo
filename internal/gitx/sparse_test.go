@@ -217,3 +217,30 @@ func TestSparseDirsWithoutSparseFileReadsNoGit(t *testing.T) {
 		t.Fatalf("subdir dirs=%v err=%v", dirs, err)
 	}
 }
+
+func TestAddWorktreeReplacedInHook(t *testing.T) {
+	for _, exit := range []string{"0", "1"} {
+		t.Run(exit, func(t *testing.T) {
+			repo := sparseRepo(t)
+			dest := filepath.Join(filepath.Dir(repo), "wt")
+			sparseGit(t, repo, "worktree", "add", "-q", "--detach", "../spare")
+			hook := `#!/bin/sh
+set -e
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+cd ../repo
+git worktree move ../wt ../created
+git worktree move ../spare ../wt
+exit ` + exit
+			if err := os.WriteFile(filepath.Join(repo, ".git", "hooks", "post-checkout"), []byte(hook), 0700); err != nil {
+				t.Fatal(err)
+			}
+			id, err := AddWorktreeID(t.Context(), repo, dest, []string{"-b", "feat", dest}, nil)
+			if err == nil || id != "" {
+				t.Fatalf("claimed replacement: id=%q err=%v", id, err)
+			}
+			if got := sparseGit(t, dest, "rev-parse", "--abbrev-ref", "HEAD"); got != "HEAD" {
+				t.Fatalf("hook did not install the detached checkout: %s", got)
+			}
+		})
+	}
+}

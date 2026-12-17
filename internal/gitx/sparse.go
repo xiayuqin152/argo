@@ -133,23 +133,62 @@ func insidePath(repo, p string) bool {
 // of `git worktree add` after the subcommand; they name dest and the branch
 // or commit. dirs, when non-empty, makes it a partial checkout: the worktree
 // is added without a checkout, the cone-mode sparse set is written, and only
-// then is the checkout materialised. A failure returns with whatever git
-// created left in place for the caller's rollback; nothing here is retried.
+// then is the checkout materialised.
 func AddWorktree(ctx context.Context, repo, dest string, args, dirs []string) error {
-	if len(dirs) == 0 {
-		_, err := Run(ctx, repo, nil, append([]string{"worktree", "add"}, args...)...)
-		return err
+	_, err := AddWorktreeID(ctx, repo, dest, args, dirs)
+	return err
+}
+
+// AddWorktreeID is AddWorktree returning a non-empty identity for the checkout
+// this call created, including when a later sparse step fails so the caller
+// only rolls back its own checkout.
+func AddWorktreeID(ctx context.Context, repo, dest string, args, dirs []string) (string, error) {
+	// Reserve and pin the empty directory across Git's post-checkout hook.
+	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+		return "", err
 	}
-	if _, err := Run(ctx, repo, nil, append([]string{"worktree", "add", "--no-checkout"}, args...)...); err != nil {
-		return err
+	if err := os.Mkdir(dest, 0777); err != nil {
+		return "", err
+	}
+	dir, err := os.Open(dest)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	owned, err := dir.Stat()
+	if err != nil {
+		return "", err
+	}
+	add := []string{"worktree", "add"}
+	if len(dirs) > 0 {
+		add = append(add, "--no-checkout")
+	}
+	_, err = Run(ctx, repo, nil, append(add, args...)...)
+	current, statErr := os.Lstat(dest)
+	if statErr != nil || !os.SameFile(owned, current) {
+		return "", errors.Join(err, statErr, fmt.Errorf("创建期间工作树目录已变化：%s", dest))
+	}
+	if err != nil {
+		// Only the empty reservation is ours after a failed add.
+		return "", errors.Join(err, os.Remove(dest))
+	}
+	id, err := WorktreeID(dest)
+	if err != nil || len(dirs) == 0 {
+		return id, err
 	}
 	if _, err := Run(ctx, dest, nil, append([]string{"sparse-checkout", "set", "--cone", "--"}, dirs...)...); err != nil {
-		return fmt.Errorf("设置稀疏检出失败：%w", err)
+		return id, fmt.Errorf("设置稀疏检出失败：%w", err)
+	}
+	if err := CheckWorktreeID(dest, id); err != nil {
+		return "", err
 	}
 	if _, err := Run(ctx, dest, nil, "checkout"); err != nil {
-		return fmt.Errorf("检出稀疏目录失败：%w", err)
+		return id, fmt.Errorf("检出稀疏目录失败：%w", err)
 	}
-	return nil
+	if err := CheckWorktreeID(dest, id); err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 // SparseDirs reports the directory set of a sparse worktree, nil for a full

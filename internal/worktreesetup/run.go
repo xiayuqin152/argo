@@ -14,16 +14,17 @@ import (
 	"syscall"
 	"time"
 
+	"loom/internal/gitx"
 	"loom/internal/hostenv"
 	"loom/internal/paths"
 )
 
-// activeRuns maps a worktree path to the cancel function of its running
+// activeRuns maps a worktree path to the active attempt of its running
 // initialisation. It only guards this process; a stale "running" row left by
 // a crashed daemon is treated as failed when it is read.
 var (
 	runMu      sync.Mutex
-	activeRuns = map[string]context.CancelCauseFunc{}
+	activeRuns = map[string]*localRun{}
 )
 
 // ErrCancelled is the cause recorded when the user stops a running
@@ -51,142 +52,172 @@ func logPath(worktree, kind string) (string, error) {
 	return filepath.Join(dir, hex.EncodeToString(sum[:])[:16]+"-"+kind+".log"), nil
 }
 
+// A local run is registered while holding the allocation file lock, before
+// publishing the attempt. A stale caller cannot cancel a later attempt.
+type localRun struct {
+	attempt Allocation
+	cancel  context.CancelCauseFunc
+}
+
+type setupMode int
+
+const (
+	beginSetup setupMode = iota
+	skipSetup
+	syncSetup
+	retrySetup
+)
+
 // Begin assigns a port segment to an Argo-created worktree and starts its
-// initialisation in the background. It returns as soon as the state is
-// persisted; callers that must not start an Agent before the checkout is
-// ready use RunSync instead.
+// initialisation in the background, returning its persisted status.
 func Begin(repoPath, worktreePath string) (Status, error) {
-	c, cfg, a, err := ensureAllocation(repoPath, worktreePath)
-	if err != nil {
-		return Status{}, err
-	}
-	// statusOf reconciles an attempt whose owner is gone. A live run (this
-	// process's active table or another loomd's owner identity) is left alone.
-	st := statusOf(c.Path)
-	switch st.State {
-	case StateRunning, StatePending, StateSucceeded, StateFailed:
-		return st, nil
-	}
-	if cfg.Empty() {
-		return finishEmpty(c.Path, a)
-	}
-	run, ctx, cancel, err := claimRun(c.Path, a)
-	if err != nil {
-		return statusOf(c.Path), err
-	}
-	executeAsync(ctx, cancel, c.Path, c.Repo, cfg, run)
-	return statusFrom(c.Path, run), nil
+	return startSetup(repoPath, worktreePath, beginSetup)
 }
 
-func finishEmpty(worktree string, a Allocation) (Status, error) {
-	now := time.Now().UTC()
-	a.State = StateSucceeded
-	a.Finished = &now
-	if a.Started.IsZero() {
-		a.Started = now
-	}
-	err := withLock(func(f *file) error {
-		f.Allocations[worktree] = a
-		return nil
-	})
-	return statusFrom(worktree, a), err
-}
-
-// Skip allocates a port segment for a worktree whose initialisation the user
-// explicitly chose not to run. It records a succeeded state with the marker
-// command so ARGO_* variables still work and the UI does not claim it ran.
+// Skip reserves a port segment without running the initialisation.
 func Skip(repoPath, worktreePath string) (Status, error) {
-	c, _, a, err := ensureAllocation(repoPath, worktreePath)
-	if err != nil {
-		return Status{}, err
-	}
-	st := statusOf(c.Path)
-	switch st.State {
-	case StateRunning, StatePending:
-		return st, fmt.Errorf("%w：工作树正在初始化：%s", ErrConflict, c.Path)
-	case StateSucceeded, StateFailed:
-		return st, nil
-	}
-	now := time.Now().UTC()
-	a.State, a.Started, a.Finished = StateSucceeded, now, &now
-	a.Command = "（已跳过初始化）"
-	a.Error, a.ExitCode = "", nil
-	if err := saveAllocation(c.Path, a); err != nil {
-		return Status{}, err
-	}
-	return statusFrom(c.Path, a), nil
+	return startSetup(repoPath, worktreePath, skipSetup)
 }
 
-// RunSync initialises a worktree in the caller's goroutine. LD task starts use
-// it so the Agent process is never spawned before a failed setup is known.
+// RunSync initialises a worktree in the caller's goroutine before a task starts.
 func RunSync(repoPath, worktreePath string) (Status, error) {
-	c, cfg, a, err := ensureAllocation(repoPath, worktreePath)
-	if err != nil {
-		return Status{}, err
-	}
-	st := statusOf(c.Path)
-	if st.State == StateRunning || st.State == StatePending {
-		return st, fmt.Errorf("%w：工作树正在初始化：%s", ErrConflict, c.Path)
-	}
-	if cfg.Empty() {
-		return finishEmpty(c.Path, a)
-	}
-	run, ctx, cancel, err := claimRun(c.Path, a)
-	if err != nil {
-		return statusOf(c.Path), err
-	}
-	defer releaseRun(c.Path, cancel)
-	ctxRun, cancelRun := context.WithTimeout(ctx, cfg.timeout())
-	defer cancelRun()
-	return executeInContext(ctxRun, c.Path, c.Repo, cfg, run)
+	return startSetup(repoPath, worktreePath, syncSetup)
 }
 
-// Retry starts initialisation again for an existing Argo worktree. The
-// previous segment is reused. It returns immediately with the running state.
+// Retry starts initialisation again for an existing Argo worktree.
 func Retry(worktreePath string) (Status, error) {
-	c, err := Resolve(worktreePath)
+	return startSetup("", worktreePath, retrySetup)
+}
+
+// Reconcile, allocate and claim under one file lock. In particular an empty
+// configuration or a skip must not overwrite another process's claim.
+func startSetup(repoPath, path string, mode setupMode) (Status, error) {
+	c, err := Resolve(path)
 	if err != nil {
 		return Status{}, err
 	}
 	if !c.Worktree {
-		return Status{}, fmt.Errorf("%w：%s 不是仓库的工作树；初始化只能在工作树里运行", ErrInvalid, worktreePath)
+		return Status{}, fmt.Errorf("%w：%s 不是仓库的工作树；初始化只能在工作树里运行", ErrInvalid, path)
 	}
-	c2, cfg, a, err := ensureAllocation(c.Repo, c.Path)
+	if repoPath != "" && repoPath != c.Repo {
+		if rc, err := Resolve(repoPath); err != nil || rc.Repo != c.Repo {
+			return Status{}, fmt.Errorf("%w：%s 不属于仓库 %s", ErrConflict, path, repoPath)
+		}
+	}
+	var a Allocation
+	var cfg Config
+	var run *localRun
+	var ctx context.Context
+	err = withLock(func(f *file) error {
+		prev, exists := f.Allocations[c.Path]
+		local := currentRun(c.Path)
+		if local != nil && !sameRun(local.attempt, prev) {
+			return errStaleRun
+		}
+		if err := c.checkAllocation(prev); err != nil {
+			return err
+		}
+		var changed bool
+		a, changed = reconcile(prev, time.Now(), local != nil)
+		switch a.State {
+		case StatePending, StateRunning:
+			if mode == beginSetup {
+				return errUnchanged
+			}
+			return fmt.Errorf("%w：工作树正在初始化：%s", ErrConflict, c.Path)
+		case StateSucceeded, StateFailed:
+			if mode == beginSetup || mode == skipSetup {
+				if !changed && a.CheckoutID != "" {
+					return errUnchanged
+				}
+				a.CheckoutID = c.ID
+				f.Allocations[c.Path] = a
+				return nil
+			}
+		}
+		port := prev.Port
+		if !exists {
+			var err error
+			port, err = allocateLocked(f)
+			if err != nil {
+				return err
+			}
+			// Port probing can take time.
+			if err := c.checkAllocation(prev); err != nil {
+				return err
+			}
+		}
+		cfg = f.Repos[c.Repo]
+		now := time.Now().UTC()
+		a = Allocation{Repo: c.Repo, CheckoutID: c.ID, Port: port, Started: now}
+		if mode == skipSetup || len(cfg.Copy) == 0 && strings.TrimSpace(cfg.Init) == "" {
+			a.State, a.Finished = StateSucceeded, &now
+			if mode == skipSetup {
+				a.Command = "（已跳过初始化）"
+			}
+		} else {
+			a.State = StatePending
+			a.OwnerPID, a.OwnerStart = ownerIdentity()
+			run = &localRun{attempt: a}
+			ctx, run.cancel = context.WithCancelCause(context.Background())
+			runMu.Lock()
+			activeRuns[c.Path] = run
+			runMu.Unlock()
+		}
+		f.Allocations[c.Path] = a
+		return nil
+	})
+	if err != nil {
+		if run != nil {
+			run.release(c.Path)
+		}
+		return Status{}, err
+	}
+	if run == nil {
+		return statusFrom(c.Path, a), nil
+	}
+	execute := func() (Status, error) {
+		defer run.release(c.Path)
+		ctxRun, cancel := context.WithTimeout(ctx, cfg.timeout())
+		defer cancel()
+		return executeInContext(ctxRun, c.Path, c.Repo, cfg, a)
+	}
+	if mode == syncSetup {
+		return execute()
+	}
+	go execute()
+	return statusFrom(c.Path, a), nil
+}
+
+func (r *localRun) release(path string) {
+	runMu.Lock()
+	if activeRuns[path] == r {
+		delete(activeRuns, path)
+	}
+	runMu.Unlock()
+	r.cancel(nil)
+}
+
+var errStaleRun = fmt.Errorf("%w：初始化记录已被新的执行取代", ErrConflict)
+
+// Wait blocks until path's checkout initialisation reaches succeeded or failed,
+// or ctx ends. A worktree without an allocation reports StateNone immediately.
+func Wait(ctx context.Context, path string) (Status, error) {
+	c, err := Resolve(path)
 	if err != nil {
 		return Status{}, err
 	}
-	c = c2
-	// statusOf reconciles a row left behind by a crashed daemon; retrying such
-	// a worktree must not be refused forever.
-	cur := statusOf(c.Path)
-	if cur.State == StateRunning || cur.State == StatePending {
-		return cur, fmt.Errorf("%w：工作树正在初始化：%s", ErrConflict, c.Path)
-	}
-	if cur.Port != 0 {
-		a.Port = cur.Port
-	}
-	if cfg.Empty() {
-		return finishEmpty(c.Path, a)
-	}
-	run, ctx, cancel, err := claimRun(c.Path, a)
-	if err != nil {
-		return statusOf(c.Path), err
-	}
-	executeAsync(ctx, cancel, c.Path, c.Repo, cfg, run)
-	return statusFrom(c.Path, run), nil
+	return c.wait(ctx, nil)
 }
 
-// Wait blocks until path's initialisation reaches succeeded or failed, or ctx
-// ends. A worktree without an allocation reports StateNone immediately.
-func Wait(ctx context.Context, path string) (Status, error) {
+func (c Checkout) wait(ctx context.Context, expected *Status) (Status, error) {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		c, err := Resolve(path)
-		if err != nil {
-			return Status{}, err
+		s := c.status()
+		if expected != nil && !s.Started.Equal(expected.Started) {
+			return s, errStaleRun
 		}
-		s := statusOf(c.Path)
 		switch s.State {
 		case StateNone, StateSucceeded, StateFailed:
 			return s, nil
@@ -201,106 +232,23 @@ func Wait(ctx context.Context, path string) (Status, error) {
 	}
 }
 
-func ensureAllocation(repoPath, worktreePath string) (Checkout, Config, Allocation, error) {
-	c, err := Resolve(worktreePath)
-	if err != nil {
-		return Checkout{}, Config{}, Allocation{}, err
-	}
-	if !c.Worktree {
-		return Checkout{}, Config{}, Allocation{}, fmt.Errorf("%w：%s 不是仓库的工作树；初始化只能在工作树里运行", ErrInvalid, worktreePath)
-	}
-	if repoPath != "" {
-		if rc, err := Resolve(repoPath); err == nil && rc.Repo != c.Repo {
-			return Checkout{}, Config{}, Allocation{}, fmt.Errorf("%s 不属于仓库 %s", worktreePath, rc.Repo)
-		}
-	}
-	var cfg Config
-	var a Allocation
-	err = withLock(func(f *file) error {
-		cfg = f.Repos[c.Repo]
-		if existing, ok := f.Allocations[c.Path]; ok {
-			a = existing
-			return nil
-		}
-		port, err := allocateLocked(f)
-		if err != nil {
-			return err
-		}
-		a = Allocation{Repo: c.Repo, Port: port, State: StateNone, Started: time.Now().UTC()}
-		f.Allocations[c.Path] = a
-		return nil
-	})
-	return c, cfg, a, err
-}
-
-var errStaleRun = errors.New("初始化记录已被新的执行取代")
-
-// claimRun registers the attempt in this process's active table *before* it
-// writes "pending": a concurrent status query then sees a live owner instead
-// of treating the row as an orphan.
-func claimRun(worktree string, a Allocation) (Allocation, context.Context, context.CancelCauseFunc, error) {
-	ctx, cancel := context.WithCancelCause(context.Background())
-	runMu.Lock()
-	if activeRuns[worktree] != nil {
-		runMu.Unlock()
-		cancel(nil)
-		return a, nil, nil, fmt.Errorf("%w：工作树正在初始化：%s", ErrConflict, worktree)
-	}
-	activeRuns[worktree] = cancel
-	runMu.Unlock()
-	now := time.Now().UTC()
-	a.State = StatePending
-	a.Started = now
-	a.OwnerPID, a.OwnerStart = ownerIdentity()
-	a.Command, a.Error = "", ""
-	a.ExitCode, a.Finished, a.PID = nil, nil, 0
-	if err := withLock(func(f *file) error {
-		f.Allocations[worktree] = a
-		return nil
-	}); err != nil {
-		releaseRun(worktree, cancel)
-		return a, nil, nil, err
-	}
-	return a, ctx, cancel, nil
-}
-
-func releaseRun(worktree string, cancel context.CancelCauseFunc) {
-	runMu.Lock()
-	delete(activeRuns, worktree)
-	runMu.Unlock()
-	cancel(nil)
-}
-
 // Cancel stops the initialisation this process runs for the worktree that
 // contains path and waits until its failure (cause ErrCancelled) is recorded.
-// A worktree that is not initialising returns its current state; a run owned
-// by another loomd process cannot be stopped from here (ErrConflict).
 func Cancel(ctx context.Context, path string) (Status, error) {
 	c, err := Resolve(path)
 	if err != nil {
 		return Status{}, err
 	}
-	runMu.Lock()
-	cancel := activeRuns[c.Path]
-	runMu.Unlock()
-	if cancel == nil {
-		st := statusOf(c.Path)
-		if st.State == StateRunning || st.State == StatePending {
-			return st, fmt.Errorf("%w：初始化由另一个 Argo 进程执行，无法从这里停止", ErrConflict)
-		}
-		return st, nil
+	cur := c.status()
+	if cur.State != StateRunning && cur.State != StatePending {
+		return cur, nil
 	}
-	cancel(ErrCancelled)
-	return Wait(ctx, c.Path)
-}
-
-func executeAsync(ctx context.Context, cancel context.CancelCauseFunc, worktree, repo string, cfg Config, a Allocation) {
-	go func() {
-		defer releaseRun(worktree, cancel)
-		ctxRun, cancelRun := context.WithTimeout(ctx, cfg.timeout())
-		defer cancelRun()
-		_, _ = executeInContext(ctxRun, worktree, repo, cfg, a)
-	}()
+	run := currentRun(c.Path)
+	if run == nil || run.attempt.CheckoutID != c.ID || !run.attempt.Started.Equal(cur.Started) {
+		return cur, fmt.Errorf("%w：初始化由另一个 Argo 进程执行，无法从这里停止", ErrConflict)
+	}
+	run.cancel(ErrCancelled)
+	return c.wait(ctx, &cur)
 }
 
 // updateRun applies fn only when the stored row is still the same attempt.
@@ -313,7 +261,7 @@ func updateRun(worktree string, run Allocation, fn func(*Allocation)) (Allocatio
 		if !ok {
 			return fmt.Errorf("工作树没有初始化记录：%s", worktree)
 		}
-		if !sameRun(cur, run) {
+		if !sameRun(cur, run) || gitx.CheckWorktreeID(worktree, run.CheckoutID) != nil {
 			return errStaleRun
 		}
 		fn(&cur)
@@ -326,6 +274,9 @@ func updateRun(worktree string, run Allocation, fn func(*Allocation)) (Allocatio
 
 // executeInContext runs copy + init and records the terminal state.
 func executeInContext(ctx context.Context, worktree, repo string, cfg Config, a Allocation) (Status, error) {
+	if err := gitx.CheckWorktreeID(worktree, a.CheckoutID); err != nil {
+		return unknownStatus(worktree, err), fmt.Errorf("%w：%v", ErrConflict, err)
+	}
 	lp, err := logPath(worktree, "init")
 	if err != nil {
 		return recordFailure(worktree, a, err, nil, "")
@@ -417,13 +368,6 @@ func executeInContext(ctx context.Context, worktree, repo string, cfg Config, a 
 // command exiting and the runner recording success. Production is a no-op.
 var afterInitCommand = func(string) {}
 
-func saveAllocation(worktree string, a Allocation) error {
-	return withLock(func(f *file) error {
-		f.Allocations[worktree] = a
-		return nil
-	})
-}
-
 func recordFailure(worktree string, a Allocation, cause error, code *int, command string) (Status, error) {
 	now := time.Now().UTC()
 	if a.Log == "" {
@@ -439,7 +383,7 @@ func recordFailure(worktree string, a Allocation, cause error, code *int, comman
 		}
 	})
 	if err != nil {
-		return statusOf(worktree), cause
+		return statusOf(worktree), errors.Join(cause, err)
 	}
 	return statusFrom(worktree, updated), cause
 }
@@ -473,12 +417,23 @@ func runShell(ctx context.Context, repo, worktree, command string, a Allocation,
 	}
 	cmd.WaitDelay = 2 * time.Second
 	fmt.Fprintf(log, "$ %s -lc %q\n", shell, command)
+	if a.CheckoutID != "" {
+		if err := gitx.CheckWorktreeID(worktree, a.CheckoutID); err != nil {
+			return nil, fmt.Errorf("%w：%v", ErrConflict, err)
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	// Publish the pid so a daemon restart can tell a live run from a stale row.
-	_, _ = updateRun(worktree, a, func(cur *Allocation) { cur.PID = cmd.Process.Pid })
+	// The command PID is diagnostic. An archive is not a setup attempt.
+	var updateErr error
+	if a.State == StateRunning {
+		_, updateErr = updateRun(worktree, a, func(cur *Allocation) { cur.PID = cmd.Process.Pid })
+	}
 	err := cmd.Wait()
+	if updateErr != nil {
+		return nil, errors.Join(err, updateErr)
+	}
 	code := 0
 	if err != nil {
 		var exit *exec.ExitError
@@ -563,6 +518,13 @@ func BeforeRemoveContext(parent context.Context, worktreePath string) error {
 	if err != nil {
 		return err
 	}
+	if !c.Worktree || !paths.SameDir(worktreePath, c.Path) {
+		return fmt.Errorf("%w：无法确认待归档的工作树：%s", ErrConflict, worktreePath)
+	}
+	status := c.status()
+	if status.State == StateUnknown || status.State == StateRunning || status.State == StatePending {
+		return fmt.Errorf("%w：初始化仍在进行或状态未知：%s", ErrConflict, c.Path)
+	}
 	cfg, _, err := LoadConfig(c.Repo)
 	if err != nil {
 		return err
@@ -579,13 +541,12 @@ func BeforeRemoveContext(parent context.Context, worktreePath string) error {
 		return fmt.Errorf("创建归档日志失败：%v", err)
 	}
 	defer log.Close()
-	status := statusOf(c.Path)
 	ctx, cancel := context.WithTimeout(parent, cfg.timeout())
 	defer cancel()
 	logf := func(format string, args ...any) { fmt.Fprintf(log, format+"\n", args...) }
 	logf("=== 工作树归档 %s ===", time.Now().UTC().Format(time.RFC3339))
 	logf("工作树：%s", c.Path)
-	a := Allocation{Repo: c.Repo, Port: status.Port, State: status.State, Log: lp}
+	a := Allocation{Repo: c.Repo, CheckoutID: c.ID, Port: status.Port, State: status.State, Log: lp}
 	code, runErr := runShell(ctx, c.Repo, c.Path, cfg.Archive, a, log)
 	if runErr != nil {
 		msg := runErr.Error()
@@ -603,69 +564,57 @@ func BeforeRemoveContext(parent context.Context, worktreePath string) error {
 }
 
 // Release forgets an Argo worktree: its segment becomes available again and
-// its log is removed. It is called only after the directory is gone.
+// its derived logs are removed. It refuses if setup is still running or if a
+// different checkout now occupies the path.
 func Release(worktreePath string) error {
 	abs, err := filepath.Abs(worktreePath)
 	if err != nil {
 		return err
 	}
-	rawKey := filepath.Clean(abs)
-	canonKey := paths.Canonical(abs)
-	keys := []string{canonKey}
-	if rawKey != canonKey {
-		keys = append(keys, rawKey)
-	}
-	runMu.Lock()
-	for _, k := range keys {
-		if cancel := activeRuns[k]; cancel != nil {
-			cancel(nil)
-		}
-	}
-	for k, cancel := range activeRuns {
-		if paths.Canonical(k) == canonKey {
-			cancel(nil)
-		}
-	}
-	runMu.Unlock()
-	var lp string
-	var matchedKey string
-	err = withLock(func(f *file) error {
-		for _, k := range keys {
-			if a, ok := f.Allocations[k]; ok {
-				lp = a.Log
-				matchedKey = k
-				delete(f.Allocations, k)
-				return nil
+	canon := paths.Canonical(abs)
+	return withLock(func(f *file) error {
+		key := canon
+		if _, ok := f.Allocations[key]; !ok {
+			for k := range f.Allocations {
+				if k == abs || paths.Canonical(k) == canon {
+					key = k
+					break
+				}
 			}
 		}
-		// A symlink/path spelling difference must not leak the segment.
-		for k, a := range f.Allocations {
-			if ck := filepath.Clean(k); ck == canonKey || ck == rawKey || paths.Canonical(k) == canonKey {
-				lp = a.Log
-				matchedKey = k
-				delete(f.Allocations, k)
-				return nil
+		if currentRun(key) != nil {
+			return fmt.Errorf("%w：工作树仍在使用：%s", ErrConflict, key)
+		}
+		a, hasRow := f.Allocations[key]
+		_, absErr := os.Lstat(abs)
+		_, keyErr := os.Lstat(key)
+		exists := !errors.Is(absErr, os.ErrNotExist) || !errors.Is(keyErr, os.ErrNotExist)
+		if exists {
+			if !hasRow {
+				return errUnchanged
+			}
+			c := checkoutAt(key)
+			if err := c.checkAllocation(a); err != nil {
+				return err
+			}
+			if next, _ := reconcile(a, time.Now(), false); next.State == StatePending || next.State == StateRunning {
+				return fmt.Errorf("%w：工作树正在初始化：%s", ErrConflict, key)
 			}
 		}
+		// Never unlink a path read from a row: only the derived log paths.
+		for _, kind := range []string{"init", "archive"} {
+			lp, err := logPath(key, kind)
+			if err != nil {
+				return err
+			}
+			if err := os.Remove(lp); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		if !hasRow {
+			return errUnchanged
+		}
+		delete(f.Allocations, key)
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	logKeys := keys
-	if matchedKey != "" && matchedKey != canonKey && matchedKey != rawKey {
-		logKeys = append(logKeys, matchedKey)
-	}
-	if lp != "" {
-		_ = os.Remove(lp)
-	}
-	for _, k := range logKeys {
-		if il, _ := logPath(k, "init"); il != "" && il != lp {
-			_ = os.Remove(il)
-		}
-		if al, _ := logPath(k, "archive"); al != "" {
-			_ = os.Remove(al)
-		}
-	}
-	return nil
 }

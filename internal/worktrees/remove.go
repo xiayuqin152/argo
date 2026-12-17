@@ -181,9 +181,15 @@ func (s *Service) Remove(ctx context.Context, req RemoveRequest) (RemoveResult, 
 		return RemoveResult{}, err
 	}
 	if s.opts.DetachShared != nil {
+		if err := gitx.CheckWorktreeID(raw.Path, entry.checkoutID); err != nil {
+			return RemoveResult{}, err
+		}
 		if err := s.opts.DetachShared(raw.Path); err != nil {
 			return RemoveResult{}, fmt.Errorf("共享路径解链失败，工作树未删除：%w", err)
 		}
+	}
+	if err := gitx.CheckWorktreeID(raw.Path, entry.checkoutID); err != nil {
+		return RemoveResult{}, err
 	}
 	args := []string{"worktree", "remove"}
 	if req.Force {
@@ -328,6 +334,14 @@ func (s *Service) deleteBranch(ctx context.Context, repo string, raw rawWorktree
 	if !e.Merged {
 		return false, "分支未合入 base，保留"
 	}
+	// The removal hook can move even a merged branch to another merged tip.
+	tip, target, err := gitx.BranchTip(ctx, repo, raw.Branch, e.checkoutID)
+	if err != nil {
+		return false, "无法核对分支，保留：" + err.Error()
+	}
+	if tip == "" || tip != raw.Head || target != "" {
+		return false, "工作树删除后分支已变化，保留"
+	}
 	if _, err := gitx.Run(ctx, repo, nil, "branch", "-d", "--", raw.Branch); err != nil {
 		return false, "git 拒绝删除分支：" + err.Error()
 	}
@@ -413,7 +427,7 @@ func (s *Service) RemoveSafe(ctx context.Context, project string, o BatchOptions
 		}
 		res, err := s.Remove(ctx, RemoveRequest{
 			Project: project, Path: e.Path, DeleteBranch: o.DeleteBranch, ConfirmIgnored: e.Ignored > 0,
-			RequireStale: o.StaleOnly, ExpectedHead: expected[key],
+			RequireStale: o.StaleOnly, ExpectedHead: expected[key], Fingerprint: e.Fingerprint,
 		})
 		if err != nil {
 			body := apierr.BodyOf(err)

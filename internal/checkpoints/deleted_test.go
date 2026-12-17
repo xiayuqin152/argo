@@ -164,3 +164,176 @@ func TestRestoreRefusesExistingMetadata(t *testing.T) {
 		t.Fatalf("backup refs lost: %q", refs)
 	}
 }
+
+func TestBackupKeepsBothStoresAtReusedPath(t *testing.T) {
+	f := newFixture(t, Options{})
+	ws, main, trees := worktreeFixture(t, f, "task")
+	f.ws = ws
+	first := f.create(TriggerManual)
+	gitRun(t, main, "worktree", "remove", trees[0])
+	other := filepath.Join(f.base, "other")
+	initRepo(t, other, map[string]string{"m.txt": "main\n"})
+	gitRun(t, other, "worktree", "add", "-q", "--detach", trees[0])
+	second := f.create(TriggerManual)
+	if first.ID == second.ID {
+		t.Fatal("reused the previous repository's checkpoint")
+	}
+	dir := t.TempDir()
+	f.requireOK(f.svc.BackupData(ws.ID, dir, "b1"))
+	for repo, cp := range map[string]Checkpoint{main: first, other: second} {
+		if got := checkpointRefs(t, repo); got != backupRefPrefix("b1")+cp.ID {
+			t.Fatalf("%s after backup: %q", repo, got)
+		}
+	}
+	f.requireOK(f.svc.RestoreData(ws.ID, dir))
+}
+
+func TestBackupResumesPartialMigration(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		f := newFixture(t, Options{})
+		cp := f.create(TriggerManual)
+		a, b := cp.Repos[0], cp.Repos[1]
+		name := "20000101T000000.000000000Z-" + f.ws.ID
+		dir := filepath.Join(f.base, name)
+		writeFile(t, filepath.Join(dir, "workspace.json"), `{"version":1,"workspace":{"id":"`+f.ws.ID+`"}}`)
+		f.requireOK(f.store.Delete(f.ws.ID))
+		live, saved := refName(f.ws.ID, cp.ID), backupRefPrefix(name)+cp.ID
+		if legacy {
+			// v1 stopped after moving just b, before writing any manifest.
+			gitRun(t, b.Path, "update-ref", saved, b.Commit, "")
+			gitRun(t, b.Path, "update-ref", "-d", live, b.Commit)
+		} else {
+			f.requireOK(f.svc.BackupData(f.ws.ID, dir, name))
+			gitRun(t, a.Path, "update-ref", live, a.Commit, "")
+			gitRun(t, a.Path, "update-ref", "-d", saved, a.Commit)
+		}
+		offline := a.Path // hides a completed restore
+		if legacy {
+			offline = b.Path // hides the only evidence of migration
+		}
+		f.requireOK(os.Rename(offline, offline+".away"))
+		if err := f.svc.PurgeData(f.ws.ID, dir); err == nil {
+			t.Fatal("purged with a ref store offline")
+		}
+		if err := f.svc.RestoreData(f.ws.ID, dir); err == nil {
+			t.Fatal("reported a complete restore with a ref store offline")
+		}
+		f.requireOK(os.Rename(offline+".away", offline))
+		// A new repository at a's path has neither ref. It is not evidence
+		// that a previous purge removed a's backup.
+		f.requireOK(os.Rename(a.Path, a.Path+".old"))
+		initRepo(t, a.Path, map[string]string{"other": "keep"})
+		for range 2 {
+			if err := f.svc.PurgeData(f.ws.ID, dir); err == nil || checkpointRefs(t, b.Path) != saved {
+				t.Fatalf("purged the remaining backup during recovery (legacy %v)", legacy)
+			}
+		}
+		if err := f.svc.RestoreData(f.ws.ID, dir); err == nil {
+			t.Fatal("accepted a replacement repository")
+		}
+		f.requireOK(os.Rename(a.Path, a.Path+".new"))
+		f.requireOK(os.Rename(a.Path+".old", a.Path))
+		if err := f.svc.PurgeData(f.ws.ID, dir); err == nil {
+			t.Fatal("purged a partially restored backup")
+		}
+		f.requireOK(f.svc.RestoreData(f.ws.ID, dir))
+		for _, r := range cp.Repos {
+			if got := gitRun(t, r.Path, "rev-parse", live); got != r.Commit {
+				t.Fatalf("%s after retry: %s", r.Name, got)
+			}
+		}
+		f.requireOK(f.svc.BackupData(f.ws.ID, dir, name))
+		// An empty replacement can even reuse the old directory's inode.
+		// Missing refs are expected only once a purge has actually begun.
+		gitRun(t, a.Path, "update-ref", "-d", saved, a.Commit)
+		if err := f.svc.PurgeData(f.ws.ID, dir); err == nil || checkpointRefs(t, b.Path) != saved {
+			t.Fatal("treated a missing backup ref as an earlier purge")
+		}
+		gitRun(t, a.Path, "update-ref", saved, a.Commit, "")
+		for range 2 {
+			f.requireOK(f.svc.PurgeData(f.ws.ID, dir))
+		}
+	}
+}
+
+func TestRestoreKeepsConcurrentCheckpointFile(t *testing.T) {
+	f := newFixture(t, Options{})
+	cp := f.create(TriggerManual)
+	dir := t.TempDir()
+	f.requireOK(f.svc.BackupData(f.ws.ID, dir, "b1"))
+	live, err := f.svc.statePath(f.ws.ID)
+	f.requireOK(err)
+	t.Setenv("LIVE_STATE", live)
+	f.afterRefCommit(cp.Repos[0], `if test ! -e "$LIVE_STATE.once"; then
+  echo concurrent > "$LIVE_STATE"
+  touch "$LIVE_STATE.once"
+fi`)
+	if err := f.svc.RestoreData(f.ws.ID, dir); err == nil || readFile(t, live) != "concurrent\n" {
+		t.Fatal("overwrote metadata created while restoring refs")
+	}
+	f.requireOK(os.Remove(live))
+	f.requireOK(f.svc.RestoreData(f.ws.ID, dir))
+	state, err := f.svc.readState(f.ws.ID)
+	f.requireOK(err)
+	if len(state.Checkpoints) != 1 || state.Checkpoints[0].ID != cp.ID {
+		t.Fatalf("restore retry lost the original checkpoint: %+v", state)
+	}
+}
+
+func TestBackupLostTransactionResult(t *testing.T) {
+	f := newFixture(t, Options{})
+	cp := f.create(TriggerManual)
+	tools, dir := t.TempDir(), t.TempDir()
+	real, err := findInPath("git", os.Getenv("PATH"))
+	f.requireOK(err)
+	t.Setenv("REAL_GIT", real)
+	t.Setenv("FAIL_ONCE", filepath.Join(tools, "fail"))
+	t.Setenv("PATH", tools+":"+os.Getenv("PATH"))
+	f.requireOK(os.WriteFile(filepath.Join(tools, "git"), []byte(`#!/bin/sh
+"$REAL_GIT" "$@" || exit $?
+case " $* " in
+  *" update-ref "*) if test -e "$FAIL_ONCE"; then rm "$FAIL_ONCE"; exit 1; fi ;;
+esac
+`), 0700))
+	for _, op := range []string{"backup", "purge"} {
+		if op == "purge" {
+			f.requireOK(f.svc.BackupData(f.ws.ID, dir, "b1"))
+		}
+		writeFile(t, os.Getenv("FAIL_ONCE"), "")
+		if op == "backup" {
+			err = f.svc.BackupData(f.ws.ID, dir, "b1")
+		} else {
+			err = f.svc.PurgeData(f.ws.ID, dir)
+		}
+		if err == nil {
+			t.Fatalf("lost %s result went unnoticed", op)
+		}
+		f.requireOK(f.svc.RestoreData(f.ws.ID, dir))
+		for _, r := range cp.Repos {
+			if got := checkpointRefs(t, r.Path); got != repoRef(f.ws.ID, cp.ID, r) {
+				t.Fatalf("%s left %s in %s", op, got, r.Name)
+			}
+		}
+	}
+}
+
+func TestBackupReusedByAnotherWorkspace(t *testing.T) {
+	f := newFixture(t, Options{})
+	dir := filepath.Join(f.base, "backup")
+	f.requireOK(os.Mkdir(dir, 0700))
+	f.requireOK(f.svc.BackupData(f.ws.ID, dir, "first"))
+	f.requireOK(os.Rename(dir, dir+".old"))
+	f.requireOK(os.Mkdir(dir, 0700))
+	// No Git refs are available to identify the successor.
+	f.requireOK(f.svc.writeState("next", stateFile{Checkpoints: []Checkpoint{{ID: "only"}}}))
+	f.requireOK(f.svc.BackupData("next", dir, "second"))
+	if f.svc.RestoreData(f.ws.ID, dir) == nil || f.svc.PurgeData(f.ws.ID, dir) == nil {
+		t.Fatal("a stale request consumed another workspace's backup")
+	}
+	f.requireOK(f.svc.RestoreData("next", dir))
+	st, err := f.svc.readState("next")
+	f.requireOK(err)
+	if len(st.Checkpoints) != 1 || st.Checkpoints[0].ID != "only" {
+		t.Fatalf("successor lost its metadata: %+v", st)
+	}
+}

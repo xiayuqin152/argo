@@ -542,6 +542,23 @@ func TestDeleteBranchOnlyMerged(t *testing.T) {
 	_ = mergedBranch
 }
 
+func TestDeleteBranchKeepsNewTipAfterRemoval(t *testing.T) {
+	f := newFixture(t)
+	wt := f.add("task")
+	git(t, f.repo, "commit", "-q", "--allow-empty", "-m", "later")
+	f.after = func(context.Context, BeforeRemoveRequest) {
+		// Both commits are merged. Git's branch -d would accept either.
+		git(t, f.repo, "branch", "-f", "task", "main")
+	}
+	res, err := f.service().Remove(t.Context(), RemoveRequest{Project: f.project.ID, Path: wt, DeleteBranch: true})
+	if err != nil || !res.Removed || res.BranchDeleted || res.BranchError == "" {
+		t.Fatalf("branch changed during removal: %+v, %v", res, err)
+	}
+	if git(t, f.repo, "rev-parse", "task") != git(t, f.repo, "rev-parse", "main") {
+		t.Fatal("lost the new branch tip")
+	}
+}
+
 func TestSafeRemoveAndPrune(t *testing.T) {
 	f := newFixture(t)
 	f.add("clean")
