@@ -400,4 +400,137 @@ final class MacCapChannelServiceTests: XCTestCase {
             XCTAssertThrowsError(try MacCapChannelSpec.snapshot(bad))
         }
     }
+
+    @MainActor func testIdempotentToMacReopenAllowsSelfClaimedPortWhileRefusingOtherOwners() async throws {
+        let ports = ArgoLocalPorts()
+        let hostA = UUID(), hostB = UUID()
+        let peerA = ChannelPeer(), peerB = ChannelPeer()
+        let serviceA = MacCapChannelService(host: hostA, transport: peerA, defaults: try defaults(), ports: ports)
+        let serviceB = MacCapChannelService(host: hostB, transport: peerB, defaults: try defaults(), ports: ports)
+
+        let web = try MacCapChannelSpec(channel(["name": "web", "kind": "to-mac", "port": 34401]))
+        try await serviceA.open(web)
+        // Simulate TunnelChannels claiming the bound to-mac port for (hostA, "web").
+        XCTAssertTrue(ports.claim(34401, .init(host: hostA, hostName: "devbox-a", service: "to-mac 通道 web", channel: "web")))
+
+        // 2-argument refusal still refuses, while self-channel to-mac refusal exempts it.
+        let target34401 = try ChannelTarget(host: "127.0.0.1", port: 34401)
+        XCTAssertNotNil(ports.refusal(target: target34401, channelHost: hostA))
+        XCTAssertNil(ports.refusal(target: target34401, channelHost: hostA, forToMacChannel: "web"))
+
+        // Idempotent re-open/restore of the exact same (host, channel, spec) succeeds.
+        let reopened = try await serviceA.open(web)
+        XCTAssertEqual(reopened, web)
+        XCTAssertTrue(peerA.listening("web"))
+
+        // Different channel name on the same host is still refused.
+        let otherName = try MacCapChannelSpec(channel(["name": "other", "kind": "to-mac", "port": 34401]))
+        do {
+            try await serviceA.open(otherName)
+            XCTFail("different to-mac channel name must be refused")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .denied)
+        }
+
+        // Changed spec under the same channel name is still refused.
+        let changedSpec = try MacCapChannelSpec(channel(["name": "web", "kind": "to-mac", "port": 3001, "localPort": 34401]))
+        do {
+            try await serviceA.open(changedSpec)
+            XCTFail("changed to-mac spec must be refused")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .denied)
+        }
+
+        // Different host with the same channel name is still refused.
+        do {
+            try await serviceB.open(web)
+            XCTFail("different host must be refused")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .denied)
+        }
+
+        // from-mac channel targeting its own host's to-mac port is still refused (BG85-01).
+        do {
+            try await serviceA.open(spec("loop", target: "127.0.0.1:34401"))
+            XCTFail("from-mac targeting self to-mac port must be refused")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .denied)
+        }
+
+        // A live non-channel owner (channel == nil, e.g. tunnel/forward) is never exempted.
+        XCTAssertTrue(ports.claim(34402, .init(host: hostA, hostName: "devbox-a", service: "端口转发")))
+        XCTAssertNotNil(ports.refusal(target: try ChannelTarget(host: "127.0.0.1", port: 34402), channelHost: hostA, forToMacChannel: "web"))
+
+        // An in-flight reservation on the port still refuses idempotent to-mac re-open.
+        let res = try XCTUnwrap(ports.reserveExact(34401, owner: .init(host: hostA, hostName: "devbox-a", service: "本地运行时 Argo")))
+        do {
+            try await serviceA.open(web)
+            XCTFail("pending reservation must refuse to-mac re-open")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .denied)
+            XCTAssertTrue(error.message.contains("本地运行时 Argo"), error.message)
+        }
+        ports.releaseReservation(res.port, token: res.token)
+        try await serviceA.open(web)
+
+        // A saved host tunnel/SOCKS port is always refused even when liveOwner matches.
+        var savedHost = LoomHost(name: "devbox-b", address: "198.51.100.2", gatewayPort: 6779, fingerprint: "", deviceID: "")
+        savedHost.id = hostB
+        savedHost.localPort = 34401
+        ports.setSavedHosts([savedHost])
+        do {
+            try await serviceA.open(web)
+            XCTFail("saved tunnel port must always be refused")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .denied)
+            XCTAssertTrue(error.message.contains("devbox-b"), error.message)
+        }
+        ports.setSavedHosts([])
+        ports.releaseAll(host: hostA)
+    }
+
+    @MainActor func testRevokeSavedPhoneRemovesPhoneChannelsOfflineWhilePreservingNonPhoneChannels() async throws {
+        let defaults = try defaults()
+        let hostA = UUID(), hostB = UUID()
+        let peerA = ChannelPeer(), peerB = ChannelPeer()
+        let serviceA = MacCapChannelService(host: hostA, transport: peerA, defaults: defaults)
+        let serviceB = MacCapChannelService(host: hostB, transport: peerB, defaults: defaults)
+
+        let zeta = try spec("zeta", target: "127.0.0.1:3000")
+        let alpha = try MacCapChannelSpec(channel(["name": "alpha", "kind": "to-mac", "port": 34410]))
+        let adb = try MacCapChannelSpec(channel(["name": "adb", "kind": "adb", "target": "127.0.0.1:5037"]))
+        let hdc = try MacCapChannelSpec(channel(["name": "hdc", "kind": "hdc", "target": "127.0.0.1:8710"]))
+        let usbmux = try MacCapChannelSpec(channel(["name": "usbmux", "kind": "usbmux", "target": "/var/run/usbmuxd"]))
+        let phone = try MacCapChannelSpec(channel(["name": "phone-8080", "kind": "phone", "port": 8080]))
+        let rawAdbPort = try spec("raw-adb", target: "127.0.0.1:5037")
+        let rawHdcPort = try spec("raw-hdc", target: "127.0.0.1:8710")
+
+        for s in [zeta, alpha, adb, hdc, usbmux, phone, rawAdbPort, rawHdcPort] {
+            try await serviceA.open(s)
+        }
+        try await serviceB.open(adb)
+        serviceA.suspend()
+        serviceB.suspend()
+
+        // Narrowing phone grant while hostA is offline removes all phone-dependent channels
+        // and preserves non-phone channels sorted by name, leaving hostB untouched.
+        MacCapChannelService.revokeSavedPhone(host: hostA, defaults: defaults)
+        let reloadedA = MacCapChannelService(host: hostA, transport: peerA, defaults: defaults)
+        XCTAssertEqual(try reloadedA.saved(), [alpha, zeta])
+        XCTAssertEqual(try MacCapChannelService(host: hostB, transport: peerB, defaults: defaults).saved(), [adb])
+
+        // Re-running when only non-phone channels remain preserves them.
+        MacCapChannelService.revokeSavedPhone(host: hostA, defaults: defaults)
+        XCTAssertEqual(try MacCapChannelService(host: hostA, transport: peerA, defaults: defaults).saved(), [alpha, zeta])
+
+        // When all saved channels for a host require phone, the defaults key is removed completely.
+        let hostBKey = "loom.maccap.channels.\(hostB.uuidString)"
+        XCTAssertNotNil(defaults.data(forKey: hostBKey))
+        MacCapChannelService.revokeSavedPhone(host: hostB, defaults: defaults)
+        XCTAssertNil(defaults.object(forKey: hostBKey))
+        XCTAssertTrue(try MacCapChannelService(host: hostB, transport: peerB, defaults: defaults).saved().isEmpty)
+
+        // Calling on a host with no saved channels is a safe no-op.
+        MacCapChannelService.revokeSavedPhone(host: UUID(), defaults: defaults)
+    }
 }

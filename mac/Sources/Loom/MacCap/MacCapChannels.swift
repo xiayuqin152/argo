@@ -12,6 +12,7 @@ final class MacCapChannels {
     private var restoring: Task<Void, Never>?
     private var revision = 0
     private var pending: [String: MacCapChannelSpec] = [:]
+    private var active: [String: MacCapChannelSpec] = [:]
     private var cancelled: Set<String> = []
     private var synchronized = false
 
@@ -28,6 +29,7 @@ final class MacCapChannels {
         if request.op.name == "channel.close" {
             let name = try MacCapChannelSpec.name(request)
             if pending[name] != nil { cancelled.insert(name) }
+            active[name] = nil
             try service.close(name)
             return [:]
         }
@@ -72,16 +74,21 @@ final class MacCapChannels {
         do {
             try check()
         } catch {
+            active[spec.name] = nil
             try? service.close(spec.name)
             throw error
         }
+        active[resolved.name] = resolved
         return resolved
     }
 
     func synchronize(_ current: [MacCapChannelSpec]) throws {
         // Apply the first frame synchronously, before the bridge handles any
         // later live requests. A delayed restore must not overwrite their state.
-        let candidates = try service.reconcile(current) { spec, error in audit("channel.close", spec, error) }
+        let candidates = try service.reconcile(current) { spec, error in
+            active[spec.name] = nil
+            audit("channel.close", spec, error)
+        }
         synchronized = true
         restore(candidates)
     }
@@ -101,6 +108,7 @@ final class MacCapChannels {
                         guard !Task.isCancelled else { return }
                         // Recheck both saved intent and grants after every delay.
                         guard try service.saved().contains(spec), spec.canRestore(policy: policy()) else { continue }
+                        if active[spec.name] == spec { continue }
                         do {
                             let resolved = try await open(spec)
                             audit("channel.open", resolved, nil)
@@ -128,6 +136,7 @@ final class MacCapChannels {
         synchronized = false
         revision += 1
         restoring?.cancel()
+        active.removeAll()
         service.suspend(closeTransport: closeTransport)
     }
 
@@ -160,6 +169,7 @@ final class MacCapChannels {
             firstError = error
         }
         for name in Set(pendingPhone).union(savedPhone) {
+            active[name] = nil
             do {
                 try service.close(name)
             } catch {
@@ -168,7 +178,8 @@ final class MacCapChannels {
         }
         if synchronized {
             do {
-                restore(try service.saved())
+                let pendingRestore = try service.saved().filter { active[$0.name] != $0 }
+                if !pendingRestore.isEmpty { restore(pendingRestore) }
             } catch {
                 if firstError == nil { firstError = error }
             }

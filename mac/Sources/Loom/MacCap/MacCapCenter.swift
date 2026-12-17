@@ -118,7 +118,10 @@ final class MacCapCenter: NSObject, ObservableObject, NSMenuDelegate {
             bridges[host]?.revokeChannels()
             MacCapChannelService.revokeSaved(host: host)
         }
-        if narrowed(.phone) { bridges[host]?.revokePhoneChannels() }
+        if narrowed(.phone) {
+            bridges[host]?.revokePhoneChannels()
+            MacCapChannelService.revokeSavedPhone(host: host)
+        }
         if narrowed(.control) { bridges[host]?.abortControl() }
         for cap in MacCapability.allCases where narrowed(cap) { bridges[host]?.revokeSession(cap) }
         if !before.enabled && next.enabled { MacCapOnboarding.showIfNeeded() }
