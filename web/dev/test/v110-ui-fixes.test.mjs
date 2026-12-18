@@ -313,6 +313,7 @@ test('config-transfer.js: resets BG58-01 executable choices on machine switch an
     './state.js': { app: { settings: { termFont: 14 } }, saveSettings() {} },
     './api.js': { apiFor: (id) => apiByHost(id) },
     './host-client.js': { activeHostID: () => currentHost },
+    './host-storage.js': { storageSlot: (prefix, id) => `${prefix}.${id}` },
     './ui.js': {
       modal: (options) => new Promise((resolve) => {
         const ctl = { box: f.util.h('div'), close: resolve };

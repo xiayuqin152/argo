@@ -15,12 +15,14 @@ import { h, store, asset, ensureStylesheet, bus } from './util.js';
 import { app, saveSettings } from './state.js';
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
+import { storageSlot } from './host-storage.js';
 import { modal, toast, toastError } from './ui.js';
 import { inNativeShell, post, shellHas, shellUpgradeToast, SHELL_CAP } from './bridge.js';
 import * as M from './config-transfer-model.js';
 import { closeSettings, openSettings, settingsOpen } from './settings.js';
 
 const RECENT_KEY = 'loom.agent.recent';
+const recentKey = (hostID) => storageSlot(RECENT_KEY, hostID);
 const SHELL_TIMEOUT_MS = 15000;
 const STATUS_TEXT = { new: '新增', same: '相同', differs: '不同', skipped: '已跳过' };
 const RESULT_TEXT = { done: '已导入', failed: '失败', notRun: '未执行' };
@@ -73,7 +75,7 @@ async function exportConfig() {
       if (m?.config && typeof m.config === 'object') machines.push({ ...m.config, name: m.name, current: false });
       else missed.push(m?.name || '未命名主机');
     }
-    const file = M.buildFile({ page: { settings: pageSettings(), agentRecent: store.get(RECENT_KEY, []) }, macHosts: shell?.hosts ?? null, machines });
+    const file = M.buildFile({ page: { settings: pageSettings(), agentRecent: store.get(recentKey(hostID), []) }, macHosts: shell?.hosts ?? null, machines });
     const name = M.fileName();
     download(name, JSON.stringify(file, null, 2) + '\n');
     const parts = [`已导出 ${name}（${machines.length} 台主机）`, '凭据需重新填写'];
@@ -127,10 +129,10 @@ async function importConfig() {
 
 const preview = async (hostApi, machine) => (machine ? (await hostApi.configPreview(machine)).sections || [] : []);
 
-function pagePlan(doc) {
+function pagePlan(doc, hostID = activeHostID()) {
   if (!doc.page) return null;
   const incoming = M.pageEntries(doc.page.settings, doc.page.agentRecent);
-  const current = M.pageEntries(app.settings, store.get(RECENT_KEY, []));
+  const current = M.pageEntries(app.settings, store.get(recentKey(hostID), []));
   return { ...M.PAGE_SECTION, items: M.planPage(incoming, current) };
 }
 
@@ -188,8 +190,9 @@ function hostsBox(hosts) {
 }
 
 function importDialog(state, fileLabel) {
+  const hostID = state.hostID || activeHostID();
   const stillOnHost = () => !state.hostID || activeHostID() === state.hostID;
-  const hostApi = state.hostApi || apiFor(state.hostID || activeHostID());
+  const hostApi = state.hostApi || apiFor(hostID);
   const choices = new Map(); // section id → {on, overwrite}
   let sourceSeq = 0;
   const choice = (sec) => { if (!choices.has(sec.id)) choices.set(sec.id, { on: M.defaultOn(sec), overwrite: false }); return choices.get(sec.id); };
@@ -198,7 +201,7 @@ function importDialog(state, fileLabel) {
   const err = h('div.error-text', { role: 'alert' });
   const showExec = () => exec.replaceChildren(...execBox(M.selectedRuns(state.plans, choices)));
   const fill = () => {
-    const page = pagePlan(state.doc);
+    const page = pagePlan(state.doc, hostID);
     const omitted = state.doc.machines[state.index]?.omitted || [];
     list.replaceChildren(
       ...state.plans.map((p) => sectionBox(p, choice(p), showExec)),
@@ -265,17 +268,19 @@ function importDialog(state, fileLabel) {
 // Writes the confirmed categories: loomd first (it backs up both halves),
 // then the page's own settings.
 async function runImport(state, choices) {
-  const hostApi = state.hostApi || apiFor(state.hostID || activeHostID());
+  const hostID = state.hostID || activeHostID();
+  const rKey = recentKey(hostID);
+  const hostApi = state.hostApi || apiFor(hostID);
   const apply = {}, tokens = {};
   for (const p of state.plans) {
     const c = choices.get(p.id);
     if (c?.on && p.items.some((it) => it.status === 'new' || it.status === 'differs')) { apply[p.id] = { overwrite: c.overwrite }; tokens[p.id] = p.token; }
   }
-  const page = pagePlan(state.doc);
+  const page = pagePlan(state.doc, hostID);
   const pc = page && choices.get(page.id);
   const pageKeys = page && pc?.on ? M.chosen(page.items, pc.overwrite) : new Set();
   if (!Object.keys(apply).length && !pageKeys.size) return { error: '没有选择要导入的内容' };
-  const before = { 'loom.settings': app.settings, [RECENT_KEY]: store.get(RECENT_KEY, []) };
+  const before = { 'loom.settings': app.settings, [rKey]: store.get(rKey, []) };
   let server = { results: [], backup: '' };
   const machine = state.doc.machines[state.index];
   if (machine || pageKeys.size) {
@@ -288,9 +293,15 @@ async function runImport(state, choices) {
   }
   const results = [...server.results];
   if (pageKeys.size) {
-    const next = M.applyPage(page.items, pageKeys, app.settings);
-    const ok = (next.agentRecent === null || store.set(RECENT_KEY, next.agentRecent)) && !store.unreadable('loom.settings');
-    if (ok) { Object.assign(app.settings, next.settings); saveSettings(); if (pageKeys.has('customShortcuts')) (await import('./custom-shortcuts.js')).applyStoredShortcuts(); }
+    const next = M.applyPage(page.items, pageKeys, {});
+    const settingKeys = Object.keys(next.settings);
+    const ok = (!settingKeys.length || !store.unreadable('loom.settings'))
+      && (next.agentRecent === null || store.set(rKey, next.agentRecent));
+    if (ok && settingKeys.length) {
+      for (const key of settingKeys) app.settings[key] = next.settings[key];
+      saveSettings();
+      if (pageKeys.has('customShortcuts')) (await import('./custom-shortcuts.js')).applyStoredShortcuts();
+    }
     results.push({ id: page.id, label: page.label, status: ok ? 'done' : 'failed', applied: [...pageKeys], error: ok ? '' : '页面存储无法写入，原值保持不变' });
   }
   return { results, backup: server.backup };
