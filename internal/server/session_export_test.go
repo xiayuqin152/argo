@@ -424,3 +424,88 @@ func TestExportFileWriteRetryAndDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCodexSessionExportPreservesCommandAndCustomToolResults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout-export.jsonl")
+	lines := []string{
+		`{"timestamp":"2026-11-05T18:53:16.000Z","ordinal":0,"type":"session_meta","payload":{"session_id":"codex-exp-1","id":"codex-exp-1","cwd":"/work/repo"}}`,
+		// Turn 1: shell command fail + shell command pass + code-mode custom_tool_call with failed command + commandless custom_tool_call pass & fail + aborted unfinished call reusing call_id "shared_call".
+		`{"timestamp":"2026-11-05T18:53:16.010Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}`,
+		`{"timestamp":"2026-11-05T18:53:16.020Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"u1","role":"user","content":[{"type":"input_text","text":"run checks"}]}}`,
+		// 1) Failing exec_command
+		`{"timestamp":"2026-11-05T18:53:16.030Z","ordinal":3,"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_fail","arguments":"{\"cmd\":\"go test ./x\"}"}}`,
+		`{"timestamp":"2026-11-05T18:53:16.040Z","ordinal":4,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"CommandExecution","id":"call_fail","command":["/bin/bash","-lc","go test ./x"],"status":"failed","exit_code":1,"aggregated_output":"FAIL\n"}}}`,
+		`{"timestamp":"2026-11-05T18:53:16.045Z","ordinal":5,"type":"response_item","payload":{"type":"function_call_output","call_id":"call_fail","output":"Process exited with code 1\n"}}`,
+		// 2) Passing exec_command
+		`{"timestamp":"2026-11-05T18:53:16.050Z","ordinal":6,"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_ok","arguments":"{\"cmd\":\"go vet ./x\"}"}}`,
+		`{"timestamp":"2026-11-05T18:53:16.060Z","ordinal":7,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"CommandExecution","id":"call_ok","command":["/bin/bash","-lc","go vet ./x"],"status":"completed","exit_code":0,"aggregated_output":""}}}`,
+		`{"timestamp":"2026-11-05T18:53:16.065Z","ordinal":8,"type":"response_item","payload":{"type":"function_call_output","call_id":"call_ok","output":"Process exited with code 0\n"}}`,
+		// 3) Code-mode custom_tool_call exec whose command fails while custom_tool_call_output says "Script completed"
+		`{"timestamp":"2026-11-05T18:53:16.070Z","ordinal":9,"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"call_cm_fail","input":"await tools.exec_command({cmd: \"make lint\"});"}}`,
+		`{"timestamp":"2026-11-05T18:53:16.080Z","ordinal":10,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"CommandExecution","id":"exec-sub-1","command":["/bin/bash","-lc","make lint"],"status":"failed","exit_code":2,"aggregated_output":"lint failed\n"}}}`,
+		`{"timestamp":"2026-11-05T18:53:16.085Z","ordinal":11,"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_cm_fail","output":[{"type":"input_text","text":"Script completed\nWall time 0.1 seconds\n"}]}}`,
+		// 4) Commandless custom_tool_call exec succeeding via custom_tool_call_output
+		`{"timestamp":"2026-11-05T18:53:16.090Z","ordinal":12,"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"call_js_ok","input":"text('ok');"}}`,
+		`{"timestamp":"2026-11-05T18:53:16.095Z","ordinal":13,"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_js_ok","output":[{"type":"input_text","text":"Script completed\nOutput:\nok"}]}}`,
+		// 5) Commandless custom_tool_call exec failing via custom_tool_call_output
+		`{"timestamp":"2026-11-05T18:53:16.100Z","ordinal":14,"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"call_js_fail","input":"throw new Error('boom');"}}`,
+		`{"timestamp":"2026-11-05T18:53:16.105Z","ordinal":15,"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_js_fail","output":"Script failed: Error: boom"}}`,
+		// 6) Unfinished call in turn-1 aborted before completion, reusing call_id "shared_call"
+		`{"timestamp":"2026-11-05T18:53:16.110Z","ordinal":16,"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"shared_call","arguments":"{\"cmd\":\"sleep 99\"}"}}`,
+		`{"timestamp":"2026-11-05T18:53:16.120Z","ordinal":17,"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-1"}}`,
+		// Turn 2: turn_context sets turn-2, reuses call_id "shared_call" without payload.turn_id, and finishes cleanly.
+		`{"timestamp":"2026-11-05T18:53:17.000Z","ordinal":18,"type":"turn_context","payload":{"turn_id":"turn-2","model":"gpt-5"}}`,
+		`{"timestamp":"2026-11-05T18:53:17.010Z","ordinal":19,"type":"response_item","payload":{"type":"message","id":"u2","role":"user","content":[{"type":"input_text","text":"retry"}]}}`,
+		`{"timestamp":"2026-11-05T18:53:17.020Z","ordinal":20,"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"shared_call","arguments":"{\"cmd\":\"go test ./y\"}"}}`,
+		`{"timestamp":"2026-11-05T18:53:17.030Z","ordinal":21,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-2","item":{"type":"CommandExecution","id":"shared_call","command":["/bin/bash","-lc","go test ./y"],"status":"completed","exit_code":0,"aggregated_output":"ok\n"}}}`,
+		`{"timestamp":"2026-11-05T18:53:17.035Z","ordinal":22,"type":"response_item","payload":{"type":"function_call_output","call_id":"shared_call","output":"Process exited with code 0\n"}}`,
+		`{"timestamp":"2026-11-05T18:53:17.040Z","ordinal":23,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-2","item":{"type":"AgentMessage","id":"msg_done","content":[{"type":"Text","text":"all done"}]}}}`,
+		`{"timestamp":"2026-11-05T18:53:17.045Z","ordinal":24,"type":"response_item","payload":{"type":"message","id":"msg_done","role":"assistant","content":[{"type":"output_text","text":"all done"}]}}`,
+		`{"timestamp":"2026-11-05T18:53:17.050Z","ordinal":25,"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2"}}`,
+	}
+	write(t, path, strings.Join(lines, "\n")+"\n")
+
+	w := httptest.NewRecorder()
+	new(Server).writeExport(w, httptest.NewRequest(http.MethodGet, "/", nil), exportView{Engine: "codex", ID: "codex-exp-1"}, sessions.Session{Engine: "codex", Transcript: path})
+	var v exportView
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("codex export failed: status=%d err=%v body=%s", w.Code, err, w.Body.String())
+	}
+	if len(v.Turns) != 2 {
+		t.Fatalf("turns = %d, want 2: %+v", len(v.Turns), v.Turns)
+	}
+
+	type toolWant struct {
+		ended  bool
+		failed bool
+	}
+	checkTools := func(name string, items []exportItem, want []toolWant) {
+		t.Helper()
+		var got []exportItem
+		for _, it := range items {
+			if it.Tool {
+				got = append(got, it)
+			}
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %d tool items %+v, want %d", name, len(got), got, len(want))
+		}
+		for i, w := range want {
+			if got[i].Ended != w.ended || got[i].Failed != w.failed {
+				t.Errorf("%s tool[%d] (%q cmd=%q): ended=%v failed=%v, want ended=%v failed=%v", name, i, got[i].Text, got[i].Command, got[i].Ended, got[i].Failed, w.ended, w.failed)
+			}
+		}
+	}
+
+	checkTools("turn1", v.Turns[0].Items, []toolWant{
+		{ended: true, failed: true},   // call_fail: exec_command exit 1
+		{ended: true, failed: false},  // call_ok: exec_command exit 0
+		{ended: true, failed: true},   // call_cm_fail: code-mode exec with failed command
+		{ended: true, failed: false},  // call_js_ok: commandless Script completed
+		{ended: true, failed: true},   // call_js_fail: commandless Script failed
+		{ended: false, failed: false}, // shared_call in turn-1 aborted before completion
+	})
+	checkTools("turn2", v.Turns[1].Items, []toolWant{
+		{ended: true, failed: false}, // shared_call in turn-2 completed via turn_context attribution
+	})
+}

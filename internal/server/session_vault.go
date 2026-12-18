@@ -69,6 +69,29 @@ func vaultReadEnd(row *vaultRow, run model.Manifest) error {
 	return nil
 }
 
+// vaultMatchesEnd populates row's end metadata and reports whether it matches
+// endFilter ("any" or "exit"), excluding live sessions and EndPTYDLost runs.
+func (s *Server) vaultMatchesEnd(row *vaultRow, endFilter string, runs map[string]model.Manifest, homes *canonicalHomes, live **liveSessionSet) (bool, error) {
+	if endFilter == "" {
+		return true, nil
+	}
+	if run, ok := row.lookupRun(runs, homes); ok {
+		if err := vaultReadEnd(row, run); err != nil {
+			return false, err
+		}
+	}
+	if row.Ended.IsZero() || row.EndReason == model.EndPTYDLost || endFilter == "exit" && (row.EndReason != model.EndExit || row.ExitCode == nil || *row.ExitCode != 0) {
+		return false, nil
+	}
+	if *live == nil {
+		*live = s.liveSessionSet()
+	}
+	if (*live).has(row.Session) {
+		return false, nil
+	}
+	return true, nil
+}
+
 func vaultEndedLess(a, b vaultRow) bool {
 	if !a.Ended.Equal(b.Ended) {
 		return a.Ended.After(b.Ended)
@@ -411,19 +434,12 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if endFilter != "" {
-			if run, ok := row.lookupRun(runs, &homes); ok {
-				if err := vaultReadEnd(&row, run); err != nil {
-					fail(w, err)
-					return
-				}
+			ok, err := s.vaultMatchesEnd(&row, endFilter, runs, &homes, &live)
+			if err != nil {
+				fail(w, err)
+				return
 			}
-			if row.Ended.IsZero() || row.EndReason == model.EndPTYDLost || endFilter == "exit" && (row.EndReason != model.EndExit || row.ExitCode == nil || *row.ExitCode != 0) {
-				continue
-			}
-			if live == nil {
-				live = s.liveSessionSet()
-			}
-			if live.has(row.Session) {
+			if !ok {
 				continue
 			}
 		}

@@ -123,6 +123,58 @@ func TestSessionReaderEndsCallsAcrossRecords(t *testing.T) {
 	if len(steps) != 1 || len(results) != 0 || cmds[0] != "rg 429 logs" {
 		t.Fatalf("codex: steps %+v results %+v commands %v", steps, results, cmds)
 	}
+	// CommandExecution finishes shell function_call steps, and custom_tool_call_output finishes commandless scripts.
+	c2 := NewSessionReader("codex")
+	c2.Record(decode(`{"type":"event_msg","timestamp":"2026-11-06T10:00:00Z","payload":{"type":"task_started","turn_id":"turn-1"}}`))
+	_, steps, _, cmds = c2.Record(decode(`{"type":"response_item","timestamp":"2026-11-06T10:00:01Z","payload":{"type":"function_call","name":"exec_command","call_id":"k1","arguments":"{\"cmd\":\"go test ./x\"}"}}`))
+	_, _, results, _ = c2.Record(decode(`{"type":"event_msg","timestamp":"2026-11-06T10:00:02Z","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"CommandExecution","id":"k1","command":["/bin/bash","-lc","go test ./x"],"status":"failed","exit_code":1}}}`))
+	if len(steps) != 1 || len(results) != 1 || results[0].Call != steps[0].Call || !results[0].Failed || cmds[0] != "go test ./x" {
+		t.Fatalf("codex CommandExecution: steps=%+v results=%+v cmds=%v", steps, results, cmds)
+	}
+	_, steps, _, _ = c2.Record(decode(`{"type":"response_item","timestamp":"2026-11-06T10:00:03Z","payload":{"type":"custom_tool_call","name":"exec","call_id":"k2","input":"text('hello')"}}`))
+	_, _, results, _ = c2.Record(decode(`{"type":"response_item","timestamp":"2026-11-06T10:00:04Z","payload":{"type":"custom_tool_call_output","call_id":"k2","output":"Script completed\nOutput:\nhello"}}`))
+	if len(steps) != 1 || len(results) != 1 || results[0].Call != steps[0].Call || results[0].Failed {
+		t.Fatalf("codex custom_tool_call_output: steps=%+v results=%+v", steps, results)
+	}
+}
+
+func TestExportRecordWanted(t *testing.T) {
+	for _, tc := range []struct {
+		name, engine, prefix string
+		sessionWant          bool
+		exportWant           bool
+	}{
+		// Codex records newly accepted for export while still skipped by ReadPage.
+		{"codex turn_context", "codex", `{"type":"turn_context","payload":{"turn_id":"t1","model":"gpt-5"}}`, false, true},
+		{"codex response_item custom_tool_call_output", "codex", `{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"k","output":"Script completed"}}`, false, true},
+		{"codex event_msg task_started", "codex", `{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}`, false, true},
+		{"codex event_msg turn_aborted", "codex", `{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t1"}}`, false, true},
+		{"codex event_msg CommandExecution", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c","exit_code":1}}}`, false, true},
+		// Records accepted by both SessionRecordWanted and ExportRecordWanted.
+		{"codex response_item function_call", "codex", `{"type":"response_item","payload":{"type":"function_call","name":"exec_command"}}`, true, true},
+		{"codex response_item custom_tool_call", "codex", `{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec"}}`, true, true},
+		{"codex event_msg task_complete", "codex", `{"type":"event_msg","payload":{"type":"task_complete"}}`, true, true},
+		{"codex event_msg AgentMessage", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a"}}}`, true, true},
+		{"claude user", "claude", `{"parentUuid":null,"type":"user","message":{"role":"user","content":"hi"}}`, true, true},
+		{"claude system api_error", "claude", `{"type":"system","subtype":"api_error"}`, true, true},
+		// Records still rejected by both.
+		{"codex session_meta", "codex", `{"type":"session_meta","payload":{"id":"s"}}`, false, false},
+		{"codex response_item reasoning", "codex", `{"type":"response_item","payload":{"type":"reasoning","summary":[]}}`, false, false},
+		{"codex event_msg token_count", "codex", `{"type":"event_msg","payload":{"type":"token_count","info":{}}}`, false, false},
+		{"codex event_msg FileChange", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"f"}}}`, false, false},
+		{"codex event_msg SubAgentActivity", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity"}}}`, false, false},
+		{"claude progress", "claude", `{"type":"progress","data":{"type":"hook_progress"}}`, false, false},
+		{"unknown engine", "other", `{"type":"user"}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SessionRecordWanted(tc.engine, []byte(tc.prefix)); got != tc.sessionWant {
+				t.Fatalf("SessionRecordWanted(%q, %s) = %v, want %v", tc.engine, tc.prefix, got, tc.sessionWant)
+			}
+			if got := ExportRecordWanted(tc.engine, []byte(tc.prefix)); got != tc.exportWant {
+				t.Fatalf("ExportRecordWanted(%q, %s) = %v, want %v", tc.engine, tc.prefix, got, tc.exportWant)
+			}
+		})
+	}
 }
 
 func TestSessionRecordWanted(t *testing.T) {

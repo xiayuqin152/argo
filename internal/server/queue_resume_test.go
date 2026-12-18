@@ -466,3 +466,167 @@ func TestResumeLaunchPlanRefreshesCreatedAtPersistTime(t *testing.T) {
 		t.Fatalf("newer launch m1 missed older launch m2: %v", fromM1)
 	}
 }
+
+func TestResumeIgnoresCodexClearFencedRuns(t *testing.T) {
+	t.Run("CodexClear covering launch, session, and home excludes run from runsOfSession and adoptQueues", func(t *testing.T) {
+		s, _, id, old, _ := savedLaunchFixture(t, "codex")
+		s.queue = newQueueHub(s)
+		at := time.Now().Add(time.Hour).UTC()
+		if err := store.Write(old.ID, queueFileName, queueDoc{
+			CodexClear: &codexClear{Session: id, Launch: old.LaunchID, Home: old.NativeHome},
+			Items:      []queueItem{{ID: "post-clear", Text: "for fresh conversation", Submit: true, Source: "composer"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Write(old.ID, laterFileName, laterDoc{
+			Version: laterVersion,
+			Items:   []queueItem{{ID: "post-clear-later", Text: "scheduled for fresh conversation", Submit: true, Source: "composer", NotBefore: at}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		next := old
+		next.ID = store.NewID()
+		next.LaunchID = store.NewID()
+		next.Created = old.Created.Add(time.Minute)
+		next.Resume = true
+		if err := store.Create(next); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := runsOfSession(next, old.NativeHome, id)
+		if err != nil {
+			t.Fatalf("runsOfSession: %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("runsOfSession included CodexClear-fenced run: %v", got)
+		}
+
+		// Even if old.ID were already selected before a concurrent /clear persisted,
+		// adoptSession and adopt must both honor CodexClear under q.mu.
+		if n, err := s.queue.adoptSession(next.ID, []string{old.ID}, old.NativeHome, id); err != nil || n != 0 {
+			t.Fatalf("adoptSession = (%d, %v), want (0, nil)", n, err)
+		}
+		if n, err := s.queue.adopt(next.ID, []string{old.ID}); err != nil || n != 0 {
+			t.Fatalf("adopt = (%d, %v), want (0, nil)", n, err)
+		}
+		s.adoptQueues(next, "term-next", old.NativeHome, id)
+
+		var dstDoc queueDoc
+		if err := store.Read(next.ID, queueFileName, &dstDoc); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("read next queue: %v", err)
+		}
+		if len(dstDoc.Items) != 0 {
+			t.Fatalf("next queue adopted fenced items: %+v", dstDoc.Items)
+		}
+		var dstLater laterDoc
+		if err := store.Read(next.ID, laterFileName, &dstLater); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("read next later: %v", err)
+		}
+		if len(dstLater.Items) != 0 {
+			t.Fatalf("next later adopted fenced items: %+v", dstLater.Items)
+		}
+
+		var srcDoc queueDoc
+		if err := store.Read(old.ID, queueFileName, &srcDoc); err != nil {
+			t.Fatal(err)
+		}
+		if len(srcDoc.Items) != 1 || srcDoc.Items[0].ID != "post-clear" {
+			t.Fatalf("old queue lost fenced item: %+v", srcDoc.Items)
+		}
+		var srcLater laterDoc
+		if err := store.Read(old.ID, laterFileName, &srcLater); err != nil {
+			t.Fatal(err)
+		}
+		if len(srcLater.Items) != 1 || srcLater.Items[0].ID != "post-clear-later" {
+			t.Fatalf("old later lost fenced item: %+v", srcLater.Items)
+		}
+	})
+
+	t.Run("corrupt queue.json skips Codex run conservatively", func(t *testing.T) {
+		_, _, id, old, _ := savedLaunchFixture(t, "codex")
+		dir, err := store.Dir(old.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, queueFileName), "{")
+		next := model.Manifest{ID: store.NewID(), Profile: old.Profile, WorkspaceID: old.WorkspaceID, Transcript: old.Transcript}
+		got, err := runsOfSession(next, old.NativeHome, id)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("runsOfSession with corrupt queue.json = (%v, %v), want ([], nil)", got, err)
+		}
+	})
+
+	t.Run("relaunched run or CodexClear targeting different session or home stays eligible", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			clear func(id string, old model.Manifest, t *testing.T) *codexClear
+		}{
+			{
+				name: "different launch",
+				clear: func(id string, old model.Manifest, _ *testing.T) *codexClear {
+					return &codexClear{Session: id, Launch: "previous-launch", Home: old.NativeHome}
+				},
+			},
+			{
+				name: "different session",
+				clear: func(_ string, old model.Manifest, _ *testing.T) *codexClear {
+					return &codexClear{Session: store.UUID(), Launch: old.LaunchID, Home: old.NativeHome}
+				},
+			},
+			{
+				name: "different home",
+				clear: func(id string, old model.Manifest, t *testing.T) *codexClear {
+					return &codexClear{Session: id, Launch: old.LaunchID, Home: t.TempDir()}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, _, id, old, _ := savedLaunchFixture(t, "codex")
+				s.queue = newQueueHub(s)
+				at := time.Now().Add(time.Hour).UTC()
+				if err := store.Write(old.ID, queueFileName, queueDoc{
+					CodexClear: tc.clear(id, old, t),
+					Items:      []queueItem{{ID: "keep-moving", Text: "eligible item", Submit: true, Source: "composer"}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Write(old.ID, laterFileName, laterDoc{
+					Version: laterVersion,
+					Items:   []queueItem{{ID: "keep-moving-later", Text: "eligible later", Submit: true, Source: "composer", NotBefore: at}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				next := old
+				next.ID = store.NewID()
+				next.LaunchID = store.NewID()
+				next.Created = old.Created.Add(time.Minute)
+				next.Resume = true
+				if err := store.Create(next); err != nil {
+					t.Fatal(err)
+				}
+
+				got, err := runsOfSession(next, old.NativeHome, id)
+				if err != nil || !slices.Equal(got, []string{old.ID}) {
+					t.Fatalf("runsOfSession = (%v, %v), want [%s]", got, err, old.ID)
+				}
+				n, err := s.queue.adoptSession(next.ID, got, old.NativeHome, id)
+				if err != nil || n != 2 {
+					t.Fatalf("adoptSession = (%d, %v), want (2, nil)", n, err)
+				}
+				var dstDoc queueDoc
+				if err := store.Read(next.ID, queueFileName, &dstDoc); err != nil {
+					t.Fatal(err)
+				}
+				var dstLater laterDoc
+				if err := store.Read(next.ID, laterFileName, &dstLater); err != nil {
+					t.Fatal(err)
+				}
+				if len(dstDoc.Items) != 1 || dstDoc.Items[0].ID != "keep-moving" || len(dstLater.Items) != 1 || dstLater.Items[0].ID != "keep-moving-later" {
+					t.Fatalf("adopted docs: items=%+v later=%+v", dstDoc.Items, dstLater.Items)
+				}
+			})
+		}
+	})
+}
