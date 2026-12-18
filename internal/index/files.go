@@ -476,7 +476,7 @@ func sparseCheckoutFingerprint(gitDir, commonDir string) string {
 		b.WriteString(formatFileVersion(versionOf(wtSt)))
 	}
 	cfgDir := gitDir
-	if wtErr != nil && commonDir != "" && commonDir != gitDir {
+	if commonDir != "" && commonDir != gitDir {
 		cfgDir = commonDir
 	}
 	if cfgSt, err := os.Stat(filepath.Join(cfgDir, "config")); err == nil {
