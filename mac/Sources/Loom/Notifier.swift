@@ -5,8 +5,9 @@ import UserNotifications
 
 /// UNNotificationSound has no volume control for ordinary notifications. Named
 /// macOS sounds therefore play through NSSound at the chosen volume; the alert
-/// itself still goes through UNUserNotificationCenter. Retain each sound until
-/// its asynchronous playback finishes.
+/// itself still goes through UNUserNotificationCenter. Copy AppKit's cached
+/// named NSSound per playback so overlapping notices keep independent volume
+/// and completion state, and retain each copy until playback finishes.
 @MainActor
 private final class NotificationSoundPlayer: NSObject, NSSoundDelegate {
     static let shared = NotificationSoundPlayer()
@@ -14,7 +15,8 @@ private final class NotificationSoundPlayer: NSObject, NSSoundDelegate {
 
     @discardableResult
     func play(_ choice: AgentNotificationSound, volume: Int) -> Bool {
-        guard let name = choice.soundName, let sound = NSSound(named: NSSound.Name(name)) else { return false }
+        guard let name = choice.soundName,
+              let sound = NSSound(named: NSSound.Name(name))?.copy() as? NSSound else { return false }
         sound.volume = Float(AgentNotificationSettings.normalizedVolume(volume)) / 100
         sound.delegate = self
         let id = ObjectIdentifier(sound)

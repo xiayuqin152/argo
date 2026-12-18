@@ -201,8 +201,8 @@ export class ChatDelegations {
     const rows = group.additional || [];
     group.extra.hidden = !rows.length;
     if (rows.length || group.extra.childElementCount) {
-      this.chat.syncNodes(group.extra, rows.slice(0, group.limit), row =>
-        h('div.delegate-line', { dataset: { tone: row.tone }, _row: row },
+      this.chat.syncNodes(group.extra, rows.slice(0, group.limit), row => {
+        const line = h('div.delegate-line', { dataset: { tone: row.tone } },
           h('span.delegate-dot', { 'aria-hidden': 'true' }),
           row.phase ? h('span.delegate-phase', row.phase) : null,
           h('span.delegate-copy', h('span.delegate-title', { title: row.title }, row.title),
@@ -214,7 +214,10 @@ export class ChatDelegations {
           h('button.delegate-open-btn', {
             type: 'button', 'aria-label': `查看 ${row.title}`, title: '查看执行详情',
             onclick: (e) => openDelegateSide(e, row.task || (row.id?.startsWith('task:') ? row.id.slice(5) : '')),
-          }, '↗')));
+          }, '↗'));
+        line._row = row;
+        return line;
+      });
     }
     const left = rows.length - group.limit;
     group.more.hidden = left <= 0;

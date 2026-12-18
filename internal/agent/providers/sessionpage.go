@@ -304,6 +304,18 @@ func sessionPageLeadingType(b []byte) []byte {
 // SessionRecordWanted reports from a record's leading bytes whether it can add
 // a message or a tool step; tool output and attachments stay undecoded.
 func SessionRecordWanted(engine string, prefix []byte) bool {
+	return sessionRecordWanted(engine, prefix, false)
+}
+
+// ExportRecordWanted reports from a record's leading bytes whether a forward
+// session export needs the record to collect messages, tool steps, turn
+// attribution, and tool results (including Codex CommandExecution and
+// custom_tool_call_output records that ReadPage skips).
+func ExportRecordWanted(engine string, prefix []byte) bool {
+	return sessionRecordWanted(engine, prefix, true)
+}
+
+func sessionRecordWanted(engine string, prefix []byte, exporting bool) bool {
 	switch engine {
 	case "claude":
 		return claudeRecordPrefix(prefix, true)
@@ -312,19 +324,27 @@ func SessionRecordWanted(engine string, prefix []byte) bool {
 		switch t[0] {
 		case "":
 			return true
+		case "turn_context":
+			return exporting
 		case "response_item":
 			switch t[1] {
 			case "", "function_call", "function_call_output", "message", "agent_message", "custom_tool_call":
 				return true
+			case "custom_tool_call_output":
+				return exporting
 			}
 		case "event_msg":
 			switch t[1] {
 			case "", "task_complete":
 				return true
+			case "task_started", "turn_aborted":
+				return exporting
 			case "item_completed":
 				switch t[2] {
 				case "", "AgentMessage":
 					return true
+				case "CommandExecution":
+					return exporting
 				}
 			}
 		}

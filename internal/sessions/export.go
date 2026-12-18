@@ -82,9 +82,13 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 		line, err := r.ReadSlice('\n')
 		at += int64(len(line))
 		head := line[:min(len(line), pageHead)]
-		wanted := providers.SessionRecordWanted(engine, head)
+		wanted := providers.ExportRecordWanted(engine, head)
 		replay := engine == "codex" && codexReplayRecord(head)
+		// Count only oversized message/step records in skipped, not export-only
+		// turn metadata or raw command-output envelopes (e.g. turn_context).
+		countSkipped := false
 		if errors.Is(err, bufio.ErrBufferFull) {
+			countSkipped = wanted && providers.SessionRecordWanted(engine, head)
 			keep := wanted || replay || reader.NeedsRecordLinks()
 			long.Reset()
 			if keep {
@@ -104,6 +108,8 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 				return nil, 0, err
 			}
 			line = long.Bytes()
+		} else if at-start > maxRecord {
+			countSkipped = wanted && providers.SessionRecordWanted(engine, head)
 		}
 		if errors.Is(err, io.EOF) {
 			if at != size {
@@ -118,7 +124,7 @@ func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) 
 			return nil, 0, err
 		}
 		if at-start > maxRecord {
-			if wanted {
+			if countSkipped {
 				skipped++
 			}
 			continue

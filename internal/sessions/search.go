@@ -949,10 +949,16 @@ func compileSearch(opt SearchOptions) (searchQuery, error) {
 	}
 	var exprs []string
 	if opt.Regex {
+		if opt.Query == "" {
+			return q, fmt.Errorf("%w：搜索词不能为空", ErrBadPattern)
+		}
 		q.patterns = []string{opt.Query}
 		exprs = []string{opt.Query}
 	} else {
 		q.patterns = searchTerms(opt.Query)
+		if len(q.patterns) == 0 {
+			return q, fmt.Errorf("%w：搜索词不能为空", ErrBadPattern)
+		}
 		for _, t := range q.patterns {
 			if n := utf8.RuneCountInString(t); n > q.maxLiteralRunes {
 				q.maxLiteralRunes = n

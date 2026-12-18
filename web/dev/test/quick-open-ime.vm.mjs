@@ -25,7 +25,13 @@ async function page() {
     'clis.js': { cliIcon: () => null }, 'cli-brand-icons.js': { CLI_BRAND_PATHS: {} },
     'perf.js': { count: noop }, 'page-state.js': { hydratePageState: noop, mirrorWrite: noop },
     'time-text.js': Object.fromEntries(['whenText', 'relText', 'waitText', 'fullText', 'overnight'].map((k) => [k, String])),
-    'state.js': { app }, 'host-client.js': { activeHostID: () => 'self' },
+    'state.js': { app },
+    'host-client.js': {
+      activeHostID: () => 'self',
+      pageHostID: () => 'self',
+      isHostID: (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v),
+      hostOf: (v) => (typeof v === 'string' ? v : v?.hostID),
+    },
     'api.js': { api: {}, apiFor: () => ({ fileQuickList: async () => ({ data: { items: [
       { path: '/repo/中文.txt' }, { path: '/repo/a.txt' }, { path: '/repo/b.txt' },
     ] } }) }), failureDetails: () => [] },

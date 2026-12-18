@@ -338,6 +338,7 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if wrote {
+			keepAttempt(w)
 			s.agents.clearDialogPosition(run)
 			err = markMaybeSent(err)
 		} else {

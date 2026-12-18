@@ -13,7 +13,7 @@ import { normalizeOverrides, validateSpec, specFromEvent, findConflicts, planRea
 import { settingsCategories, settingsOpen } from './settings.js';
 import { inNativeShell, shellHas, post, SHELL_CAP } from './bridge.js';
 import { isImeOwned } from './ime.js';
-import { toast } from './ui.js';
+import { toast, dialogOpen, menuOpen } from './ui.js';
 
 const SETTING_KEY = 'customShortcuts';
 // 只列有标题、当前不隐藏的命令；内部隐藏命令不开放改键。
@@ -131,12 +131,18 @@ bus.on('settings-category', (id) => {
 // keyup 或窗口 blur 才结束它，普通快捷键自己的 repeat 不受影响。
 function armRepeat(event) {
   const code = event.code;
+  const metaHeld = !!event.metaKey;
   const onRepeat = (e) => {
-    if (isImeOwned(e) || !e.repeat || e.code !== code) return;
+    if (dialogOpen() || menuOpen()) { endRepeat(); return; }
+    if (isImeOwned(e)) return;
+    if (!e.repeat) { endRepeat(); return; }
+    if (e.code !== code) return;
     e.preventDefault();
     e.stopPropagation();
   };
-  const onKeyUp = (e) => { if (e.code === code) endRepeat(); };
+  const onKeyUp = (e) => {
+    if (e.code === code || (metaHeld && (e.key === 'Meta' || e.code === 'MetaLeft' || e.code === 'MetaRight'))) endRepeat();
+  };
   const onBlur = () => endRepeat();
   repeatAbort = () => {
     window.removeEventListener('keydown', onRepeat, true);
@@ -174,6 +180,7 @@ function startCapture(id, anchor) {
     if (!mounted?.isConnected && (capturingId || repeatAbort)) cancelCapture();
   });
   const onKey = (e) => {
+    if (dialogOpen() || menuOpen()) { cancelCapture(); return; }
     if (isImeOwned(e)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -196,7 +203,8 @@ function startCapture(id, anchor) {
   window.addEventListener('keydown', onKey, true);
   window.addEventListener('pointerdown', onPointer, true);
   window.addEventListener('blur', onBlur, true);
-  anchor?.focus?.();
+  const captureBtn = mountedState?.rows?.get?.(id)?.keyArea || mounted?.querySelector?.(`[data-capture="${id}"]`);
+  (captureBtn?.isConnected ? captureBtn : anchor)?.focus?.();
 }
 function renderHint(id, text) {
   const chip = document.querySelector(`[data-capture="${id}"] .sc-hint`);
@@ -251,7 +259,12 @@ function askConflict(id, spec, plan) {
     if (conflictAbort === close) conflictAbort = null;
   };
   const outside = (e) => { if (!pop.contains(e.target)) close(); };
-  const escape = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
+  const escape = (e) => {
+    if (e.key !== 'Escape' || e.defaultPrevented || isImeOwned(e) || dialogOpen() || menuOpen()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+  };
   conflictAbort = close;
   row.append(pop);
   window.addEventListener('pointerdown', outside, true);

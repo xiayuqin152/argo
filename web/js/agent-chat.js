@@ -2146,6 +2146,7 @@ export class AgentChat {
         this.windowPage = located; this.mode = located.later ? 'history' : 'latest';
       } else changed = this.windowPage.read(page, fill && dir === 'before' ? 'fill' : dir, this.continuousHistory);
       this.showWindow(dir, replace, changed, fill);
+      if (identityChanged) void this.syncQueue();
       if (location) {
         const node = [...this.list.querySelectorAll('.chat-message')].find(
           (el) => el.dataset.id === location.id || el._chatIds?.includes?.(location.id),
@@ -4792,9 +4793,10 @@ export class AgentChat {
     return (this.pending || []).some((it) => (it.kind === 'queued' || it.kind === 'pasted') && !!it.queueItemId && this.canRetry(it));
   }
   async syncQueue({ force = false } = {}) {
-    if (this.disposed || !this.canRender()) return;
+    if (this.disposed) return;
     const run = this.p?.agent?.run || '';
     if (!run || typeof this.api?.queue !== 'function') return;
+    if (!this.canRender()) return;
     const card = this.currentCard();
     const need = force
       || (card?.queued || 0) > 0
@@ -5718,6 +5720,9 @@ export class AgentChat {
     let anchorInnerEl = null;
     let anchorStepId = null;
     let anchorStepOffset = 0;
+    let anchorStepMemberId = null;
+    let anchorReadId = null;
+    let anchorReadOffset = 0;
     const list = this.list;
     if (list && typeof this.scroller.getBoundingClientRect === 'function') {
       const scrollerRect = this.scroller.getBoundingClientRect();
@@ -5761,6 +5766,25 @@ export class AgentChat {
                   if (sb > scrollerTop) {
                     anchorStepId = stepId;
                     anchorStepOffset = sr.top - scrollerTop;
+                    if (step.chatItem?.kind === 'reads' || step.dataset?.tool === 'reads') {
+                      const readKids = step.querySelector?.('.chat-read-run')?.children || [];
+                      anchorStepMemberId = step.chatItem?.children?.[0]?.id || readKids[0]?.dataset?.id || null;
+                      if (step.open) {
+                        for (let m = 0; m < readKids.length; m++) {
+                          const readEl = readKids[m];
+                          const readId = readEl?.dataset?.id;
+                          if (!readId || typeof readEl.getBoundingClientRect !== 'function') continue;
+                          const rr = readEl.getBoundingClientRect();
+                          if (!rr || !Number.isFinite(rr.top)) continue;
+                          const rb = Number.isFinite(rr.bottom) ? rr.bottom : rr.top;
+                          if (rb > scrollerTop) {
+                            anchorReadId = readId;
+                            anchorReadOffset = rr.top - scrollerTop;
+                            break;
+                          }
+                        }
+                      }
+                    }
                     break;
                   }
                 }
@@ -5772,7 +5796,10 @@ export class AgentChat {
         }
       }
     }
-    return { stuck: false, scrollTop, anchorId, anchorOffset, anchorInnerId, anchorInnerOffset, anchorInnerEl, anchorStepId, anchorStepOffset };
+    return {
+      stuck: false, scrollTop, anchorId, anchorOffset, anchorInnerId, anchorInnerOffset, anchorInnerEl,
+      anchorStepId, anchorStepOffset, anchorStepMemberId, anchorReadId, anchorReadOffset,
+    };
   }
   restoreScrollState(saved) {
     if (!saved || !this.active || !this.scroller || this.disposed) return;
@@ -5832,19 +5859,52 @@ export class AgentChat {
                 }
               }
             }
+            const findReadChild = (step, id) => {
+              const readKids = step?.querySelector?.('.chat-read-run')?.children || [];
+              for (let m = 0; m < readKids.length; m++) if (readKids[m]?.dataset?.id === id) return readKids[m];
+              return null;
+            };
+            const readsHasMember = (step, id) => (step?.chatItem?.kind === 'reads' && !!step.chatItem.children?.some((c) => c?.id === id))
+              || (step?.dataset?.tool === 'reads' && !!findReadChild(step, id));
+            const matchStepInProc = (procBody, wantId, wantOffset) => {
+              const stepKids = procBody?.children || [];
+              for (let j = 0; j < stepKids.length; j++) {
+                const step = stepKids[j];
+                const sid = step?.dataset?.id;
+                if (wantId && sid === wantId) {
+                  const readEl = saved.anchorReadId && step.open ? findReadChild(step, saved.anchorReadId) : null;
+                  return readEl ? { target: readEl, offset: saved.anchorReadOffset } : { target: step, offset: wantOffset };
+                }
+                if (saved.anchorReadId && sid === saved.anchorReadId) {
+                  return { target: step, offset: saved.anchorReadOffset };
+                }
+                if (saved.anchorStepMemberId && sid === saved.anchorStepMemberId) {
+                  return { target: step, offset: wantOffset };
+                }
+                if (step?.chatItem?.kind === 'reads' || step?.dataset?.tool === 'reads') {
+                  if (saved.anchorReadId && readsHasMember(step, saved.anchorReadId)) {
+                    const readEl = step.open ? findReadChild(step, saved.anchorReadId) : null;
+                    return { target: readEl || step, offset: readEl ? saved.anchorReadOffset : wantOffset };
+                  }
+                  if (wantId && readsHasMember(step, wantId)) {
+                    const readEl = step.open ? findReadChild(step, wantId) : null;
+                    return { target: readEl || step, offset: wantOffset };
+                  }
+                  if (saved.anchorStepMemberId && readsHasMember(step, saved.anchorStepMemberId)) {
+                    const readEl = step.open ? findReadChild(step, saved.anchorStepMemberId) : null;
+                    return { target: readEl || step, offset: wantOffset };
+                  }
+                }
+              }
+              return null;
+            };
             if (innerMatch) {
               target = innerMatch;
               offset = saved.anchorInnerOffset;
               if (saved.anchorStepId && innerMatch.open) {
                 const procBody = innerMatch._procBody || (innerMatch.classList?.contains?.('chat-process') ? innerMatch.querySelector?.('.chat-process-body') : null);
-                const stepKids = procBody?.children || [];
-                for (let j = 0; j < stepKids.length; j++) {
-                  if (stepKids[j]?.dataset?.id === saved.anchorStepId) {
-                    target = stepKids[j];
-                    offset = saved.anchorStepOffset;
-                    break;
-                  }
-                }
+                const hit = matchStepInProc(procBody, saved.anchorStepId, saved.anchorStepOffset);
+                if (hit) { target = hit.target; offset = hit.offset; }
               }
             } else {
               const wantId = saved.anchorStepId || saved.anchorInnerId;
@@ -5863,15 +5923,12 @@ export class AgentChat {
                   const inner = innerKids[i];
                   if (!inner?.open) continue;
                   const procBody = inner._procBody || (inner.classList?.contains?.('chat-process') ? inner.querySelector?.('.chat-process-body') : null);
-                  const stepKids = procBody?.children || [];
-                  for (let j = 0; j < stepKids.length; j++) {
-                    if (stepKids[j]?.dataset?.id === wantId) {
-                      target = stepKids[j];
-                      offset = wantOffset;
-                      break;
-                    }
+                  const hit = matchStepInProc(procBody, wantId, wantOffset);
+                  if (hit) {
+                    target = hit.target;
+                    offset = hit.offset;
+                    break;
                   }
-                  if (target !== direct) break;
                 }
               }
             }

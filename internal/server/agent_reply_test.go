@@ -2112,3 +2112,269 @@ func TestAgentReplyAndWriteUnlessWaitingSyncMetadataAndReleaseLocksOnRebuild(t *
 		t.Fatalf("writeUnlessWaiting rebuild left e.metadata desynchronized: ok=%v meta=%+v", ok, gotMeta)
 	}
 }
+
+func TestReplyKeepsAttemptOnPartialAndUncertainWrites(t *testing.T) {
+	t.Run("multi-step custom text partial write replays cached failure on retry", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		ready := make(chan struct{})
+		close(ready)
+		s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
+		askQuestion(t, m, "custom-attempt-1")
+		e, err := s.agents.load(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := questionIdentity(m, e.snap.Agents[0])
+		e.mu.Unlock()
+
+		var mu sync.Mutex
+		var writes []string
+		baseInputAt := time.Now().UTC().Add(-time.Second)
+		currentTerm := term
+		currentTerm.InputAt = baseInputAt
+		getsAfterWrite := 0
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{currentTerm}}
+			case "get":
+				if len(writes) > 0 {
+					getsAfterWrite++
+					if getsAfterWrite >= 2 {
+						// User typed after digit '3', causing step 1 to fail post-write.
+						currentTerm.InputAt = baseInputAt.Add(2 * time.Second)
+					}
+				}
+				cp := currentTerm
+				return ptyd.Response{OK: true, Terminal: &cp}
+			case "input-agent":
+				writes = append(writes, string(req.Data))
+				currentTerm.InputAt = baseInputAt.Add(time.Second)
+				return ptyd.Response{OK: true}
+			}
+			t.Errorf("unexpected PTY request %q", req.Op)
+			return ptyd.Response{Error: "unexpected"}
+		})
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{run}", s.idempotent(s.replyToQuestion))
+		body := map[string]string{"terminal": term.ID, "questionID": id, "text": "custom answer"}
+
+		w1 := boundaryRequest(mux, http.MethodPost, "/"+m.ID, body, "att-partial-01")
+		if w1.Code != http.StatusConflict {
+			t.Fatalf("first partial write = %d %s, want 409", w1.Code, w1.Body)
+		}
+		assertNotSent(t, w1, false)
+		if w1.Header().Get("X-Loom-Duplicate") != "" {
+			t.Fatalf("first response unexpectedly marked duplicate: %v", w1.Header())
+		}
+
+		// Retrying with the same X-Loom-Attempt must replay the cached non-2xx
+		// receipt without re-running replyToQuestion (which would otherwise emit notSent:true).
+		w2 := boundaryRequest(mux, http.MethodPost, "/"+m.ID, body, "att-partial-01")
+		if w2.Code != w1.Code || w2.Body.String() != w1.Body.String() || w2.Header().Get("X-Loom-Duplicate") != "1" {
+			t.Fatalf("retry = %d dup=%q body=%s, want %d dup=\"1\" body=%s", w2.Code, w2.Header().Get("X-Loom-Duplicate"), w2.Body, w1.Code, w1.Body)
+		}
+		assertNotSent(t, w2, false)
+		mu.Lock()
+		gotWrites := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(gotWrites, []string{"3"}) {
+			t.Fatalf("writes = %q, want [\"3\"]", gotWrites)
+		}
+	})
+
+	t.Run("uncertain step-0 write replays cached failure on retry", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		ready := make(chan struct{})
+		close(ready)
+		s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
+		askQuestion(t, m, "uncertain-attempt-1")
+		e, err := s.agents.load(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := questionIdentity(m, e.snap.Agents[0])
+		e.mu.Unlock()
+
+		var mu sync.Mutex
+		var writes []string
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{term}}
+			case "get":
+				cp := term
+				return ptyd.Response{OK: true, Terminal: &cp}
+			case "input-agent":
+				writes = append(writes, string(req.Data))
+				return ptyd.Response{Error: "pty write interrupted"}
+			}
+			t.Errorf("unexpected PTY request %q", req.Op)
+			return ptyd.Response{Error: "unexpected"}
+		})
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{run}", s.idempotent(s.replyToQuestion))
+		body := map[string]string{"terminal": term.ID, "questionID": id, "text": "同意"}
+
+		w1 := boundaryRequest(mux, http.MethodPost, "/"+m.ID, body, "att-uncertain-01")
+		if w1.Code < 400 {
+			t.Fatalf("first uncertain write = %d %s, want non-2xx", w1.Code, w1.Body)
+		}
+		assertNotSent(t, w1, false)
+
+		w2 := boundaryRequest(mux, http.MethodPost, "/"+m.ID, body, "att-uncertain-01")
+		if w2.Code != w1.Code || w2.Body.String() != w1.Body.String() || w2.Header().Get("X-Loom-Duplicate") != "1" {
+			t.Fatalf("retry = %d dup=%q body=%s, want %d dup=\"1\" body=%s", w2.Code, w2.Header().Get("X-Loom-Duplicate"), w2.Body, w1.Code, w1.Body)
+		}
+		assertNotSent(t, w2, false)
+		mu.Lock()
+		gotWrites := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(gotWrites, []string{"1"}) {
+			t.Fatalf("writes = %q, want [\"1\"]", gotWrites)
+		}
+	})
+
+	t.Run("finishReviewSubmit uncertain failure replays cached failure without double-sending", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		ready := make(chan struct{})
+		close(ready)
+		s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
+		options := []any{map[string]any{"label": "yes"}, map[string]any{"label": "no"}}
+		notificationHook(t, m, "PreToolUse", map[string]any{"tool_use_id": "pair-attempt", "tool_name": "AskUserQuestion", "tool_input": map[string]any{
+			"questions": []any{
+				map[string]any{"question": "A?", "options": options},
+				map[string]any{"question": "B?", "options": options},
+			}}})
+		e, err := s.agents.load(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baseID := questionIdentity(m, e.snap.Agents[0])
+		q2ID := itemID(baseID, 1)
+		reviewID := itemID(baseID, 2)
+		e.mu.Unlock()
+
+		q2Screen := ptyd.Screen{Lines: []string{"← ☒ A ☐ B ✔ Submit →", "B?", "❯ 1. yes", "2. no"}}
+		reviewScreen := ptyd.Screen{Lines: []string{"← ☒ A ☒ B ✔ Submit →", "Review your answers", "❯ 1. Submit answers", "2. Cancel"}}
+
+		var mu sync.Mutex
+		var writes []string
+		backToQ2 := false
+		baseInputAt := time.Now().UTC().Add(-time.Second)
+		currentTerm := term
+		currentTerm.InputAt = baseInputAt
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{currentTerm}}
+			case "get":
+				cp := currentTerm
+				return ptyd.Response{OK: true, Terminal: &cp}
+			case "input-agent":
+				writes = append(writes, string(req.Data))
+				if len(writes) == 1 {
+					currentTerm.InputAt = baseInputAt.Add(time.Second)
+					return ptyd.Response{OK: true}
+				}
+				return ptyd.Response{Error: "review submit write interrupted"}
+			}
+			t.Errorf("unexpected PTY request %q", req.Op)
+			return ptyd.Response{Error: "unexpected"}
+		})
+		old := askScreen
+		t.Cleanup(func() { askScreen = old })
+		askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(writes) == 0 || backToQ2 {
+				return q2Screen, nil
+			}
+			return reviewScreen, nil
+		}
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{run}", s.idempotent(s.replyToQuestion))
+		body := map[string]string{"terminal": term.ID, "questionID": q2ID, "text": "no"}
+
+		w1 := boundaryRequest(mux, http.MethodPost, "/"+m.ID, body, "att-review-01")
+		if w1.Code < 400 {
+			t.Fatalf("first finishReviewSubmit failure = %d %s, want non-2xx", w1.Code, w1.Body)
+		}
+		assertNotSent(t, w1, false)
+		var claims map[string]string
+		if err := store.Read(m.ID, "question-replies.json", &claims); err != nil || claims[""] != reviewID {
+			t.Fatalf("claims = %v err=%v, want claims[\"\"] = %q", claims, err, reviewID)
+		}
+
+		// Even if Q2 is shown again (where claims[""] == reviewID would not match q2ID),
+		// retrying with the same X-Loom-Attempt must replay the cached failure with zero extra PTY writes.
+		mu.Lock()
+		backToQ2 = true
+		mu.Unlock()
+		w2 := boundaryRequest(mux, http.MethodPost, "/"+m.ID, body, "att-review-01")
+		if w2.Code != w1.Code || w2.Body.String() != w1.Body.String() || w2.Header().Get("X-Loom-Duplicate") != "1" {
+			t.Fatalf("retry = %d dup=%q body=%s, want %d dup=\"1\" body=%s", w2.Code, w2.Header().Get("X-Loom-Duplicate"), w2.Body, w1.Code, w1.Body)
+		}
+		assertNotSent(t, w2, false)
+		mu.Lock()
+		gotWrites := append([]string(nil), writes...)
+		mu.Unlock()
+		if !reflect.DeepEqual(gotWrites, []string{"2", "1"}) {
+			t.Fatalf("writes = %q, want [\"2\" \"1\"]", gotWrites)
+		}
+	})
+
+	t.Run("pre-write refusal is not retained so retry remains possible", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		ready := make(chan struct{})
+		close(ready)
+		s.signalWatch = map[string]*signalWatch{term.ID: {ready: ready}}
+		askQuestion(t, m, "prewrite-attempt-1")
+		e, err := s.agents.load(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := questionIdentity(m, e.snap.Agents[0])
+		e.mu.Unlock()
+
+		var writes []string
+		s.PTY = replyTestPTY(t, []ptyd.Info{term}, func(r ptyd.Request) error {
+			writes = append(writes, string(r.Data))
+			return nil
+		})
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{run}", s.idempotent(s.replyToQuestion))
+
+		// Adopting refuses before any write -> must be evicted so same attempt can retry once adopting clears.
+		s.setAdopting(term.ID, true)
+		body := map[string]string{"terminal": term.ID, "questionID": id, "text": "同意"}
+		w1 := boundaryRequest(mux, http.MethodPost, "/"+m.ID, body, "att-prewrite-01")
+		if w1.Code != http.StatusConflict {
+			t.Fatalf("pre-write refusal = %d %s, want 409", w1.Code, w1.Body)
+		}
+		assertNotSent(t, w1, true)
+		if len(writes) != 0 {
+			t.Fatalf("pre-write refusal wrote %q", writes)
+		}
+
+		s.setAdopting(term.ID, false)
+		w2 := boundaryRequest(mux, http.MethodPost, "/"+m.ID, body, "att-prewrite-01")
+		if w2.Code != http.StatusOK || w2.Header().Get("X-Loom-Duplicate") != "" {
+			t.Fatalf("retry after pre-write refusal = %d dup=%q body=%s, want 200", w2.Code, w2.Header().Get("X-Loom-Duplicate"), w2.Body)
+		}
+		if !reflect.DeepEqual(writes, []string{"1"}) {
+			t.Fatalf("writes after retry = %q, want [\"1\"]", writes)
+		}
+	})
+}

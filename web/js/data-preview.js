@@ -55,19 +55,34 @@ export async function openDataPreview(file) {
   const subEl = h('span', tail.sub);
   const view = textView(tail.text, { partial: tail.partial });
   let reading = false;
-  const reread = { label: '重新读取', icon: 'refresh', title: '再读一次文件末尾（过滤条件不变，滚到最后）', onClick: async (ctl, btn) => {
-    if (reading) return;
+  let closed = false;
+  let ac = null;
+  const reread = { label: '重新读取', icon: 'refresh', title: '再读一次文件末尾（过滤条件不变，滚到最后）', onClick: async (_ctl, btn) => {
+    if (reading || closed) return;
+    const req = ac = new AbortController();
     reading = true; btn.disabled = true;
     try {
-      const again = await readRange(file, -LOG_BYTES);
+      const again = await readRange(file, -LOG_BYTES, { signal: req.signal });
+      if (closed || req.signal.aborted) return;
       if (again.binary) throw new Error('这个文件不是文本');
       tail = logTail(again);
       view.setText(tail.text, { partial: tail.partial });
       subEl.textContent = `${tail.sub} · 读取于 ${startClock(new Date().toISOString())}`;
-    } catch (e) { toastError('重新读取失败：', e); }
-    finally { reading = false; btn.disabled = false; }
+    } catch (e) {
+      if (!closed && !req.signal.aborted) toastError('重新读取失败：', e);
+    }
+    finally {
+      if (ac === req) ac = null;
+      reading = false; btn.disabled = false;
+    }
   } };
-  await openViewer({ title: basename(file.path), sub: subEl, view, actions: fileActions(file, [reread]) });
+  await openViewer({
+    title: basename(file.path),
+    sub: subEl,
+    view,
+    actions: fileActions(file, [reread]),
+    onDispose: () => { closed = true; ac?.abort(); },
+  });
 }
 
 // The last LOG_LINES whole lines of a tail read, and how to describe them.

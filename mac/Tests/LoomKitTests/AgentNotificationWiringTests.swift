@@ -61,6 +61,8 @@ final class AgentNotificationWiringTests: XCTestCase {
         XCTAssertTrue(reply.contains("UNNotificationAction(identifier: AgentNotification.switchCLIAction"))
         let registered = try LoomSource.slice(reply, from: "static func registered()", to: "}")
         XCTAssertTrue(registered.contains("Set(categories.values).union([switchCLICategory"), "registering reply categories keeps the switch category")
+        XCTAssertTrue(registered.contains("budgetCategory"), "registering reply categories keeps the budget category")
+        XCTAssertTrue(registered.contains("continueCategory"), "registering reply categories keeps the continue category after relaunch")
         // Every registration (questions, MAC-05 「继续…」, the switch itself) keeps it.
         XCTAssertEqual(reply.components(separatedBy: "setNotificationCategories(").count,
                        reply.components(separatedBy: "setNotificationCategories(registered())").count)
@@ -142,6 +144,9 @@ final class AgentNotificationWiringTests: XCTestCase {
         let add = try LoomSource.slice(notifier, from: "private static func add(", to: "\n    }\n}")
         XCTAssertTrue(add.contains("NotificationSoundPlayer.shared.play(sound, volume: volume)"))
         XCTAssertTrue(add.contains("UNUserNotificationCenter.current().add(UNNotificationRequest("))
+        let player = try LoomSource.slice(notifier, from: "private final class NotificationSoundPlayer", to: "/// System notifications;")
+        XCTAssertTrue(player.contains("NSSound(named: NSSound.Name(name))?.copy() as? NSSound"),
+                      "copy AppKit's cached named NSSound so overlapping sounds keep independent volume and playback")
         XCTAssertTrue(notifier.contains("content.userInfo[soundKey] = sound.rawValue"), "permission-held content keeps its sound")
         XCTAssertTrue(notifier.contains("sound.volume = Float(AgentNotificationSettings.normalizedVolume(volume)) / 100"))
     }

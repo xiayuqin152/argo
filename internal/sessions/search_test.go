@@ -865,3 +865,46 @@ func TestSearchCachedHandlesVanishedFilesOnZeroAndNonZeroMatches(t *testing.T) {
 		t.Fatalf("expected 0 sessions when all files vanished, got %+v", res.Sessions)
 	}
 }
+
+func TestSearchRejectsEmptyAndWhitespaceQueries(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	writeClaudeSession(t, home, "5f0c6a7e-0000-4000-8000-000000000901", claudeJSONL(t,
+		claudeRecord("user", "first session body", "2026-11-01T10:00:00Z"),
+	))
+	writeClaudeSession(t, home, "5f0c6a7e-0000-4000-8000-000000000902", claudeJSONL(t,
+		claudeRecord("user", "second session body", "2026-11-01T10:00:01Z"),
+	))
+	if err := ix.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rg := searchRG(t)
+	for _, tc := range []struct {
+		name           string
+		query          string
+		regex          bool
+		identitiesOnly bool
+	}{
+		{"empty literal identitiesOnly", "", false, true},
+		{"empty literal full", "", false, false},
+		{"whitespace literal identitiesOnly", "   \t\n ", false, true},
+		{"whitespace literal full", "   \t\n ", false, false},
+		{"empty regex identitiesOnly", "", true, true},
+		{"empty regex full", "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := ix.Search(context.Background(), SearchOptions{
+				Query:          tc.query,
+				Regex:          tc.regex,
+				IdentitiesOnly: tc.identitiesOnly,
+				Cached:         true,
+				RG:             rg,
+			})
+			if !errors.Is(err, ErrBadPattern) {
+				t.Fatalf("Search(%q, regex=%v, identitiesOnly=%v) = (%+v, %v), want ErrBadPattern", tc.query, tc.regex, tc.identitiesOnly, res, err)
+			}
+			if len(res.Sessions) != 0 {
+				t.Fatalf("rejected search returned sessions: %+v", res.Sessions)
+			}
+		})
+	}
+}

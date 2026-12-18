@@ -990,3 +990,88 @@ func TestCancelOnPrimaryCheckoutReturnsStateNone(t *testing.T) {
 		}
 	}
 }
+
+func TestPortAllocationSkipsLoopbackListeners(t *testing.T) {
+	t.Run("ipv4 loopback", func(t *testing.T) {
+		testEnv(t)
+		repo := testRepo(t)
+		base := freeBase(t)
+		if err := SetPortBase(base); err != nil {
+			t.Fatal(err)
+		}
+		l, err := net.Listen("tcp4", "127.0.0.1:"+itoa(base))
+		if err != nil {
+			t.Skipf("cannot occupy 127.0.0.1:%d: %v", base, err)
+		}
+		defer l.Close()
+
+		if segmentFree(base) {
+			t.Fatalf("segmentFree(%d) = true while 127.0.0.1:%d is listening", base, base)
+		}
+		wt := testWorktree(t, repo, "feat/loopback-v4")
+		st, err := Begin(repo, wt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Port != base+SegmentSize {
+			t.Fatalf("Begin allocated %d, want %d", st.Port, base+SegmentSize)
+		}
+	})
+
+	t.Run("ipv6 loopback", func(t *testing.T) {
+		if !bindFree("tcp6", "[::1]:0") {
+			t.Skip("IPv6 loopback [::1] unavailable")
+		}
+		testEnv(t)
+		repo := testRepo(t)
+		base := freeBase(t)
+		if err := SetPortBase(base); err != nil {
+			t.Fatal(err)
+		}
+		l, err := net.Listen("tcp6", "[::1]:"+itoa(base))
+		if err != nil {
+			t.Skipf("cannot occupy [::1]:%d: %v", base, err)
+		}
+		defer l.Close()
+
+		if segmentFree(base) {
+			t.Fatalf("segmentFree(%d) = true while [::1]:%d is listening", base, base)
+		}
+		wt := testWorktree(t, repo, "feat/loopback-v6")
+		st, err := Begin(repo, wt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Port != base+SegmentSize {
+			t.Fatalf("Begin allocated %d, want %d", st.Port, base+SegmentSize)
+		}
+	})
+}
+
+func TestPortFreeProbesWildcardAndLoopback(t *testing.T) {
+	// Simulate macOS/BSD SO_REUSEADDR where wildcard binds succeed while an
+	// explicit loopback listener holds the port.
+	cases := []struct {
+		name string
+		busy map[string]bool
+		want bool
+	}{
+		{"all free", nil, true},
+		{"wildcard ipv4 busy", map[string]bool{"tcp4/0.0.0.0:20000": true}, false},
+		{"loopback ipv4 busy while wildcard succeeds", map[string]bool{"tcp4/127.0.0.1:20000": true}, false},
+		{"wildcard ipv6 busy", map[string]bool{"tcp6/[::]:20000": true}, false},
+		{"loopback ipv6 busy while wildcard succeeds", map[string]bool{"tcp6/[::1]:20000": true}, false},
+		{"ipv6 disabled", map[string]bool{"tcp6/[::]:20000": true, "tcp6/[::]:0": true}, true},
+		{"ipv6 loopback unavailable", map[string]bool{"tcp6/[::1]:20000": true, "tcp6/[::1]:0": true}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := portFreeWith(20000, func(network, addr string) bool {
+				return !tc.busy[network+"/"+addr]
+			})
+			if got != tc.want {
+				t.Fatalf("portFreeWith(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}

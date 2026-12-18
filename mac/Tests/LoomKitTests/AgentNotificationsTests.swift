@@ -36,6 +36,30 @@ final class AgentNotificationsTests: XCTestCase {
         XCTAssertTrue(restarted.update([decision], questions: [q], visible: [], settings: .init(), now: t0).isEmpty)
     }
 
+    func testNewDecisionWaitingSurvivesStaleSnapshotAndRespectsVisibilityAndFirstSnapshot() {
+        let decision = AttentionAgent(run: "debate:d1", terminal: "term-1", ws: "ws-1", workspace: "支付", title: "对抗审阅",
+                                      state: "waiting", notifyNewWaiting: true)
+        let q = question(run: decision.run)
+
+        // 1) A fresh: false snapshot after baseline must not poison handledWaiting (O1).
+        var deferred = AgentNotifier(host: host)
+        XCTAssertTrue(deferred.update([], questions: [], visible: [], settings: .init(), now: t0).isEmpty)
+        XCTAssertTrue(deferred.update([decision], questions: [q], visible: [], settings: .init(), now: t0, fresh: false).isEmpty)
+        XCTAssertEqual(posts(deferred.update([decision], questions: [q], visible: [], settings: .init(), now: t0, fresh: true)).count, 1)
+        XCTAssertTrue(deferred.update([decision], questions: [q], visible: [], settings: .init(), now: t0, fresh: true).isEmpty)
+
+        // 2) Viewing the run during the fresh: false snapshot acknowledges it so leaving does not remind.
+        var viewed = AgentNotifier(host: host)
+        XCTAssertTrue(viewed.update([], questions: [], visible: [], settings: .init(), now: t0).isEmpty)
+        XCTAssertTrue(viewed.update([decision], questions: [q], visible: [decision.run], settings: .init(), now: t0, fresh: false).isEmpty)
+        XCTAssertTrue(viewed.update([decision], questions: [q], visible: [], settings: .init(), now: t0, fresh: true).isEmpty)
+
+        // 3) Pre-existing waiting work seen on firstSnapshot with fresh: false stays suppressed history.
+        var restarted = AgentNotifier(host: host)
+        XCTAssertTrue(restarted.update([decision], questions: [q], visible: [], settings: .init(), now: t0, fresh: false).isEmpty)
+        XCTAssertTrue(restarted.update([decision], questions: [q], visible: [], settings: .init(), now: t0, fresh: true).isEmpty)
+    }
+
     private func posts(_ effects: [AgentNotificationEffect]) -> [AgentNotification] {
         effects.compactMap { if case .post(let n) = $0 { return n } else { return nil } }
     }

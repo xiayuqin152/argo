@@ -71,6 +71,16 @@ func runsOfSession(m model.Manifest, home, session string) ([]string, error) {
 				continue
 			}
 		}
+		if r.Profile.Engine == "codex" {
+			var doc queueDoc
+			if err := store.Read(r.ID, queueFileName, &doc); err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+			} else if session != "" && doc.CodexClear.covers(r.LaunchID, session, home) {
+				continue
+			}
+		}
 		out = append(out, r.ID)
 	}
 	slices.Reverse(out)
@@ -83,6 +93,10 @@ func runsOfSession(m model.Manifest, home, session string) ([]string, error) {
 // is put back, so a message is never in both (nor lost). Items run already
 // has (by id) are not added twice.
 func (h *queueHub) adopt(run string, from []string) (int, error) {
+	return h.adoptSession(run, from, "", "")
+}
+
+func (h *queueHub) adoptSession(run string, from []string, home, session string) (int, error) {
 	dst, err := h.get(run)
 	if err != nil {
 		return 0, err
@@ -90,7 +104,7 @@ func (h *queueHub) adopt(run string, from []string) (int, error) {
 	defer h.release(run, dst)
 	moved := 0
 	for _, src := range from {
-		n, err := h.adoptFrom(run, dst, src)
+		n, err := h.adoptFromSession(run, dst, src, home, session)
 		moved += n
 		if err != nil {
 			return moved, err
@@ -126,6 +140,10 @@ func (q *runQueue) reconcileResumePaste(src string) error {
 }
 
 func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error) {
+	return h.adoptFromSession(run, dst, src, "", "")
+}
+
+func (h *queueHub) adoptFromSession(run string, dst *runQueue, src, home, session string) (int, error) {
 	if src == run {
 		return 0, nil
 	}
@@ -146,6 +164,36 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 		defer dst.mu.Unlock()
 		q.mu.Lock()
 		defer q.mu.Unlock()
+	}
+	if q.doc.CodexClear != nil {
+		m, err := store.ManifestReadOnly(src)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return 0, nil
+			}
+		} else if m.Profile.Engine == "codex" {
+			checkHome, checkSession := home, session
+			if checkSession == "" {
+				b, berr := providers.ReadBinding(src)
+				if errors.Is(berr, os.ErrNotExist) {
+					b = providers.Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
+					berr = nil
+				}
+				if berr != nil {
+					return 0, nil
+				}
+				if b.SessionID == "" && b.Transcript != "" {
+					b = providers.CodexRootBinding(providers.RunSessionHomeFor(m, b), "", b)
+				}
+				checkSession = b.SessionID
+				if checkHome == "" {
+					checkHome = providers.RunSessionHomeFor(m, b)
+				}
+			}
+			if checkSession != "" && q.doc.CodexClear.covers(m.LaunchID, checkSession, checkHome) {
+				return 0, nil
+			}
+		}
 	}
 	if err := q.reconcileResumePaste(src); err != nil {
 		return 0, err
@@ -314,7 +362,7 @@ func (s *Server) adoptQueues(m model.Manifest, term, home, session string) {
 	if len(from) == 0 {
 		return
 	}
-	n, err := s.queue.adopt(m.ID, from)
+	n, err := s.queue.adoptSession(m.ID, from, home, session)
 	if err != nil {
 		log.Printf("queue %s: moving the queued messages of the resumed session: %v", m.ID, err)
 	}

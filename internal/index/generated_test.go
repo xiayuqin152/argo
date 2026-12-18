@@ -158,3 +158,208 @@ func TestIncludeEntriesAreRelativeDirectories(t *testing.T) {
 		t.Fatalf("load: %v %v", got, err)
 	}
 }
+
+func TestIncludeTrackedAnchorAndContentIgnore(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		".gitignore":               "kitex_gen/\nstar_gen/*\n",
+		"main.go":                  "package main\nfunc Main() {}\n",
+		"kitex_gen/.gitkeep":       "",
+		"kitex_gen/root.go":        "package kg\nfunc KeepRoot() {}\n",
+		"kitex_gen/svc/client.go":  "package svc\nfunc KeepClient() {}\n",
+		"dot_gen/.gitignore":       "*\n!.gitignore\n",
+		"dot_gen/root.go":          "package dg\nfunc DotRoot() {}\n",
+		"dot_gen/svc/client.go":    "package svc\nfunc DotClient() {}\n",
+		"star_gen/root.go":         "package sg\nfunc StarRoot() {}\n",
+		"star_gen/svc/client.go":   "package svc\nfunc StarClient() {}\n",
+	})
+	git(t, root, "init", "-q")
+	git(t, root, "add", ".gitignore", "main.go", "dot_gen/.gitignore")
+	git(t, root, "add", "-f", "kitex_gen/.gitkeep")
+	git(t, root, "commit", "-qm", "init")
+
+	m := newTestManagerWithOptions(t, Options{
+		CacheDir:          t.TempDir(),
+		Workers:           2,
+		HeadCheckInterval: time.Millisecond,
+		Include:           []string{"kitex_gen", "dot_gen", "star_gen"},
+	})
+	defer m.Close()
+	build(t, m, root)
+
+	got := names(m, root)
+	want := []string{"DotClient", "DotRoot", "KeepClient", "KeepRoot", "Main", "StarClient", "StarRoot"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("full build names = %v, want %v", got, want)
+	}
+	if st := m.Status([]string{root})[0]; st.Generated != 6 || st.Files != 7 {
+		t.Fatalf("full build status = %+v, want Generated=6 Files=7", st)
+	}
+
+	// Incremental Invalidate for individual files and nested subdirectories
+	// inside tracked-anchor and content-ignored generated directories.
+	writeFiles(t, root, map[string]string{
+		"kitex_gen/added.go":      "package kg\nfunc KeepAdded() {}\n",
+		"kitex_gen/svc/extra.go":  "package svc\nfunc KeepExtra() {}\n",
+		"dot_gen/sub/more.go":     "package sub\nfunc DotMore() {}\n",
+		"star_gen/added.go":       "package sg\nfunc StarAdded() {}\n",
+	})
+	for _, ev := range []string{"kitex_gen/added.go", "kitex_gen/svc/extra.go", "dot_gen/sub", "star_gen/added.go"} {
+		if err := m.Invalidate(root, ev); err != nil {
+			t.Fatalf("Invalidate(%s): %v", ev, err)
+		}
+		waitRoots(t, m, root)
+	}
+	got = names(m, root)
+	for _, sym := range []string{"KeepAdded", "KeepExtra", "DotMore", "StarAdded"} {
+		if !has(got, sym) {
+			t.Fatalf("missing incrementally invalidated symbol %s in %v", sym, got)
+		}
+	}
+	if st := m.Status([]string{root})[0]; st.Generated != 10 || st.Files != 11 {
+		t.Fatalf("after incremental invalidate status = %+v, want Generated=10 Files=11", st)
+	}
+}
+
+func TestIncludeUnderIgnoredAncestorDirectory(t *testing.T) {
+	needGit(t)
+	setup := func(t *testing.T) string {
+		t.Helper()
+		root := t.TempDir()
+		writeFiles(t, root, map[string]string{
+			".gitignore":                      "build/\n",
+			"main.go":                         "package main\nfunc Main() {}\n",
+			"build/gen-cpp/svc.h":             "int TopGenCpp();\n",
+			"build/nested/gen-cpp/deep.h":     "int DeepGenCpp();\n",
+			"build/obj/tmp.go":                "package obj\nfunc IgnoredSibling() {}\n",
+			"build/.hidden/gen-cpp/hidden.h":  "int HiddenGen();\n",
+			"build/node_modules/gen-cpp/nm.h": "int NodeModGen();\n",
+			"build/subrepo/gen-cpp/nested.h":  "int NestedRepoGen();\n",
+		})
+		git(t, root, "init", "-q")
+		git(t, root, "add", ".gitignore", "main.go")
+		git(t, root, "commit", "-qm", "init")
+		// Nested git checkout under build/ must be skipped just like walkFiles.
+		git(t, filepath.Join(root, "build", "subrepo"), "init", "-q")
+		return root
+	}
+
+	t.Run("path-qualified include under ignored ancestor", func(t *testing.T) {
+		root := setup(t)
+		m := newTestManagerWithOptions(t, Options{
+			CacheDir:          t.TempDir(),
+			Workers:           2,
+			HeadCheckInterval: time.Millisecond,
+			Include:           []string{"build/gen-cpp"},
+		})
+		defer m.Close()
+		build(t, m, root)
+
+		got := names(m, root)
+		if !slices.Equal(got, []string{"Main", "TopGenCpp"}) {
+			t.Fatalf("names = %v, want [Main TopGenCpp]", got)
+		}
+		if st := m.Status([]string{root})[0]; st.Generated != 1 || st.Files != 2 {
+			t.Fatalf("status = %+v, want Generated=1 Files=2", st)
+		}
+
+		// Incremental file event inside build/gen-cpp.
+		writeFiles(t, root, map[string]string{
+			"build/gen-cpp/extra.h": "int ExtraGenCpp();\n",
+			"build/obj/other.go":    "package obj\nfunc StillIgnored() {}\n",
+		})
+		if err := m.Invalidate(root, "build/gen-cpp/extra.h", "build/obj/other.go"); err != nil {
+			t.Fatal(err)
+		}
+		waitRoots(t, m, root)
+		got = names(m, root)
+		if !slices.Equal(got, []string{"ExtraGenCpp", "Main", "TopGenCpp"}) {
+			t.Fatalf("after file invalidate names = %v", got)
+		}
+		if st := m.Status([]string{root})[0]; st.Generated != 2 {
+			t.Fatalf("after file invalidate status = %+v, want Generated=2", st)
+		}
+
+		// Incremental directory event on the ignored ancestor build/.
+		writeFiles(t, root, map[string]string{
+			"build/gen-cpp/sub/dir.h": "int SubDirGenCpp();\n",
+		})
+		if err := m.Invalidate(root, "build"); err != nil {
+			t.Fatal(err)
+		}
+		waitRoots(t, m, root)
+		if !has(names(m, root), "SubDirGenCpp") {
+			t.Fatalf("after ancestor dir invalidate missing SubDirGenCpp: %v", names(m, root))
+		}
+	})
+
+	t.Run("bare include under ignored ancestor", func(t *testing.T) {
+		root := setup(t)
+		m := newTestManagerWithOptions(t, Options{
+			CacheDir:          t.TempDir(),
+			Workers:           2,
+			HeadCheckInterval: time.Millisecond,
+			Include:           []string{"gen-cpp"},
+		})
+		defer m.Close()
+		build(t, m, root)
+
+		got := names(m, root)
+		if !slices.Equal(got, []string{"DeepGenCpp", "Main", "TopGenCpp"}) {
+			t.Fatalf("names = %v, want [DeepGenCpp Main TopGenCpp]", got)
+		}
+		if st := m.Status([]string{root})[0]; st.Generated != 2 || st.Files != 3 {
+			t.Fatalf("status = %+v, want Generated=2 Files=3", st)
+		}
+
+		// Incremental file event under build/gen-cpp and directory event on a
+		// deeper subdirectory inside build/.
+		writeFiles(t, root, map[string]string{
+			"build/gen-cpp/extra.h":         "int BareExtra();\n",
+			"build/moved/sub/gen-cpp/mov.h": "int MovedGen();\n",
+		})
+		if err := m.Invalidate(root, "build/gen-cpp/extra.h", "build/moved"); err != nil {
+			t.Fatal(err)
+		}
+		waitRoots(t, m, root)
+		got = names(m, root)
+		if !slices.Equal(got, []string{"BareExtra", "DeepGenCpp", "Main", "MovedGen", "TopGenCpp"}) {
+			t.Fatalf("after incremental invalidate names = %v", got)
+		}
+		if st := m.Status([]string{root})[0]; st.Generated != 4 {
+			t.Fatalf("after incremental invalidate status = %+v, want Generated=4", st)
+		}
+	})
+}
+
+func TestIncludesGeneratedDirMatchesAncestors(t *testing.T) {
+	m := newTestManagerWithOptions(t, Options{
+		CacheDir: t.TempDir(),
+		Include:  []string{"build/gen-cpp", "kitex_gen"},
+	})
+	defer m.Close()
+
+	for _, tc := range []struct {
+		rel  string
+		want bool
+	}{
+		{"build", true},
+		{"build/gen-cpp", true},
+		{"build/gen-cpp/sub", true},
+		{"build/obj", false},
+		{"buil", false},
+		{"kitex_gen", true},
+		{"pkg/kitex_gen/svc", true},
+		{".hidden", false},
+		{"build/.hidden", false},
+		{"node_modules", false},
+		{"build/node_modules", false},
+		{"", false},
+		{".", false},
+	} {
+		if got := m.IncludesGeneratedDir(tc.rel); got != tc.want {
+			t.Errorf("IncludesGeneratedDir(%q) = %v, want %v", tc.rel, got, tc.want)
+		}
+	}
+}
