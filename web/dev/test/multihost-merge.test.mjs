@@ -91,11 +91,11 @@ test('mutating requests after a wait are pinned to their host', () => {
     // session library and resume-all, Tracker task creation.
     'tasks.js': ['taskBase', 'createTask', 'addTaskRepo', 'taskChanges', 'deleteTask'],
     'network-settings.js': ['networkProxy', 'testNetworkProxy', 'setNetworkProxy', 'gatewayRefusals', 'unbanGateway'],
-    'digest.js': ['digest', 'digestSettings', 'notifyTargets', 'updateDigestSettings'],
+    'digest.js': ['digest', 'digestSettings', 'notifyTargets', 'updateDigestSettings', 'setDigestBranch', 'timezone'],
     // L1 (review_bmerge): dialogs and sections send to the host they were opened for.
     'checkpoints.js': ['createCheckpoint', 'checkpoints', 'updateCheckpointNote', 'compareCheckpoint', 'checkpointPlan', 'restoreCheckpoint', 'removeCheckpointPath', 'gcRepo'],
     'quickcommands.js': ['reorderQuickCommands', 'deleteQuickCommand', 'updateQuickCommand', 'createQuickCommand'],
-    'scheduled.js': ['updateScheduledTask', 'runScheduledTask', 'deleteScheduledTask', 'createScheduledTask', 'scheduledTasks'],
+    'scheduled.js': ['updateScheduledTask', 'runScheduledTask', 'deleteScheduledTask', 'createScheduledTask', 'scheduledTasks', 'listDemos', 'scheduledRuns', 'scheduledRun', 'continueTask'],
     'team.js': ['saveRoles', 'resetRoles', 'setLedgerItem', 'ledger', 'taskTranscript', 'editProfile'],
     'sidebar.js': ['addProjectRoot', 'updateProject', 'updateWorkspace', 'createWorkspace', 'deleteTerminal'],
   };

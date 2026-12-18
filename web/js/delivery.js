@@ -1144,7 +1144,7 @@ function composer(p, compact) {
   // it never blocks the send. 「精简重开…」 is FT36-02's summary-only fork.
   const coldText = h('span.dq-cold-text');
   const coldSlim = h('button.dq-last-act.dq-cold-slim', { type: 'button', title: '用同一个 CLI 开新会话，原会话记录按需读取', 'aria-label': '精简重开：用同一个 CLI 开新会话，原会话记录按需读取',
-    onclick: () => { coldUsed.set(run, cold.dataset.stint); sync(); bus.emit('fork-open', { run, mode: 'handoff' }); } }, '精简重开…');
+    onclick: () => { coldUsed.set(run, cold.dataset.stint); sync(); bus.emit('fork-open', { run, mode: 'handoff', source: { hostID, ws, terminal: id } }); } }, '精简重开…');
   const cold = h('span.dq-cold', { hidden: true, role: 'note' }, coldText, h('span', { 'aria-hidden': 'true' }, ' · '), coldSlim);
   const row = h('div.dq-row', queueBtn, laterBtn, nowBtn, interruptBtn, notice, rich, size, asFile, discuss, cold, sendBtn);
   // FT76-03: says where Enter goes while the Agent waits on a question.
