@@ -124,7 +124,7 @@ func TestMacShellWiringRoundTwo(t *testing.T) {
 		"TailcatCredentialStore.delete(id)",
 		"MacCapCenter.shared.forget(id)",
 		"MacCapCenter.shared.audit.remove(host: id.uuidString)",
-		"layouts.delete(hostID: id)",
+		"HostLayoutWriter.delete(hostID: id, from: layouts)",
 		"PageHangStore().delete(hostID: id)",
 		"DomainCleanupJournal.file(host: id)",
 		"BrowserCookieSettings(host: id).remove()",
@@ -141,7 +141,7 @@ func TestMacShellWiringRoundTwo(t *testing.T) {
 	forget := sectionFrom(t, macCap, cap, "func forget(_ host: UUID) {", 12)
 	for _, want := range []string{
 		"policies.removeValue(forKey: host)",
-		"UserDefaults.standard.removeObject(forKey: MacCapPolicyStore.key(host))",
+		"policyStore.remove(host)",
 		"MacCapChannelService.revokeSaved(host: host)",
 	} {
 		requireContains(t, macCap, forget, want)

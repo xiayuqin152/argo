@@ -763,15 +763,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         return await showAlert(alert, host: id) { $0 == .alertSecondButtonReturn }
     }
 
-    private func abortDocumentPrompts() {
-        documentPromptEpoch &+= 1
-        sheetPrompts.abort(tag: documentPromptTag)
-    }
-
     private func load() {
         guard !closed, let token = session.token,
               let url = URL(string: "http://127.0.0.1:\(session.localPort)/?t=\(token)") else { return }
-        abortDocumentPrompts()
+        documentPromptEpoch &+= 1
+        sheetPrompts.abort(tag: documentPromptTag)
         retireApprovalDocument()
         // This call replaces the document. A notification click before the new
         // page is ready would run in the old one and be lost with it, so hold
@@ -2312,7 +2308,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             committedLocalOrigin = origin
         }
         retireApprovalClients()
-        abortDocumentPrompts()
+        documentPromptEpoch &+= 1
+        sheetPrompts.abort(tag: documentPromptTag)
         guard !closed else { return }
         KeepAwakeCenter.shared.detach(self)
         for tabs in browsers.values { tabs.pageDidReset() }
@@ -2393,7 +2390,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         // The document and its panes died with the renderer; do not leave a
         // native view or a stale popup snapshot over the page that follows.
         for tabs in browsers.values { tabs.pageDidReset() }
-        abortDocumentPrompts()
+        documentPromptEpoch &+= 1
+        sheetPrompts.abort(tag: documentPromptTag)
         handleWatchdog(watchdog.reset(now: Date()))
         attention.suspend()
         pageCalls.suspend()

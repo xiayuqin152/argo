@@ -148,7 +148,8 @@ final class HostActions {
         Task { @MainActor [weak self, weak window] in
             guard let self, let window, HostStore.shared.host(host.id) != nil else { return }
             _ = await self.presentAlert(alert, on: window, host: host.id) { [weak self, weak window] response in
-                guard response == .alertFirstButtonReturn, HostStore.shared.host(host.id) != nil else { return }
+                guard response == .alertFirstButtonReturn else { return }
+                guard HostStore.shared.host(host.id) != nil else { return }
                 AppDelegate.shared?.removeHost(host.id)
                 HostStore.shared.delete(host.id) { [weak self, weak window] failures in
                     guard let self, let window, !failures.isEmpty else { return }
