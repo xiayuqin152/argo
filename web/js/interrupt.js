@@ -188,9 +188,14 @@ export const openInterruptPicker = () => openAgentPicker({
 export function currentCard() {
   const fp = focusedPane();
   const run = fp?.agent?.run;
-  if (run) return cardOf(run, fp.hostID) || fp.card?.() || null;
+  if (run) {
+    const c = cardOf(run, fp.hostID) || fp.card?.() || null;
+    return c ? (c.hostID ? c : { ...c, hostID: fp.hostID }) : null;
+  }
   const shown = allPanes().filter((p) => p.agent?.run && visiblePane(p.key));
-  return shown.length === 1 ? cardOf(shown[0].agent.run, shown[0].hostID) : null;
+  if (shown.length !== 1) return null;
+  const c = cardOf(shown[0].agent.run, shown[0].hostID);
+  return c ? (c.hostID ? c : { ...c, hostID: shown[0].hostID }) : null;
 }
 register('interruptAgent', { title: '打断当前 Agent', icon: 'stop', category: 'Agent', key: 'Mod+Ctrl+.',
   enabled: () => !!currentCard(), why: () => '先点一下要操作的 Agent 窗格（或只显示一个 Agent）', run: () => { interruptAgent(currentCard()); return true; } });

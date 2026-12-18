@@ -146,8 +146,10 @@ export async function deliver({ terminal, run, ctx, text, images = [], submit = 
   // FT34-04: an Agent handed to a fork asks once before taking a message.
   const name = agentName(t.run);
   if (target && hostID !== activeHostID()) return { ok: false, notSent: true, error: '请切到消息所属主机再发送' };
-  if (!valid() || activeHostID() !== hostID) return { ok: false, notSent: true, cancelled: true, error: '已取消', terminal: t.terminal, run: t.run };
-  if (!(await confirmHanded(t.run, { valid })) || !valid() || activeHostID() !== hostID) return { ok: false, notSent: true, cancelled: true, error: '已取消', terminal: t.terminal, run: t.run };
+  if (!valid() || activeHostID() !== hostID) return { ok: false, notSent: true, cancelled: true, scopeChanged: true, error: '已取消', terminal: t.terminal, run: t.run };
+  const confirmedHanded = await confirmHanded(t.run, { valid });
+  if (!valid() || activeHostID() !== hostID) return { ok: false, notSent: true, cancelled: true, scopeChanged: true, error: '已取消', terminal: t.terminal, run: t.run };
+  if (!confirmedHanded) return { ok: false, notSent: true, cancelled: true, error: '已取消', terminal: t.terminal, run: t.run };
   try {
     const bodyText = body.trim() ? body : '';
     const res = await hostApi.enqueue(t.run, { text: bodyText, ...(imageList.length ? { images: imageList } : {}), submit, source, when, ...(target ? { target } : {}), ...(readonly ? { readonly: true } : {}), ...(notBefore ? { notBefore: new Date(notBefore).toISOString() } : {}) }, { attempt, waitLink, signal, onDispatch: dispatch });

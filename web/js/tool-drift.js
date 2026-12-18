@@ -47,11 +47,13 @@ function refresh(hostID = activeHostID()) {
     }
   }).finally(() => {
     if (st.inflight === req) st.inflight = null;
-    if (states.get(hostID) === st && st.gen === gen && hostFocused(hostID)) {
-      fillAll(hostID);
-      if (st.again) { st.again = false; refresh(hostID); }
-    } else {
-      st.again = false;
+    if (states.get(hostID) === st && st.gen === gen) {
+      if (hostFocused(hostID)) {
+        fillAll(hostID);
+        if (st.again) { st.again = false; refresh(hostID); }
+      } else {
+        st.again = false;
+      }
     }
   });
   st.inflight = req;

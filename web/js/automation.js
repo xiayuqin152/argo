@@ -92,10 +92,12 @@ function openRound(n, hostID = activeHostID()) {
   if (!r) return;
   const ws = r.ws || (hostID === activeHostID() ? app.wsId : '');
   bus.emit('open-in-workspace', { hostID, ws, then: async () => {
+    const targetWs = ws || app.wsId;
+    if (typeof stillFocused === 'function' && !stillFocused({ hostID, wsID: targetWs })) return;
     const ctx = contextOf(app.ws, r.repo);
     if (!ctx) { toast('这次审阅的仓库不在当前工作区里，先在左侧把它加入项目', 'warn'); return; }
     const { openReview } = await import('./review.js');
-    if (typeof stillFocused === 'function' && !stillFocused({ hostID, wsID: app.wsId })) return;
+    if (typeof stillFocused === 'function' && !stillFocused({ hostID, wsID: targetWs })) return;
     if (!await openReview(ctx, { mode: 'agent', run: r.run, repo: r.repo, note: r.note })) toast('未打开这次审阅的对比视图', 'warn');
   } });
 }

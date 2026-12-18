@@ -10,7 +10,7 @@ import { app, hostIdentity } from './state.js';
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { modal, toast, toastError } from './ui.js';
-import { paneChips, addPaneMenuItem, allPanes } from './terminals.js';
+import { paneChips, addPaneMenuItem, allPanes, paneOf } from './terminals.js';
 import { requirementsQuote } from './quote-model.js';
 import { placeQuote } from './quote-to.js';
 import { normalizeUserTurns } from './agentrail-model.js';
@@ -92,6 +92,15 @@ function dismiss(run, hostID = activeHostID(), pane = null) {
   for (const p of allPanes()) {
     if (p !== pane && p.agent?.run === run && sameHost(p.hostID || activeHostID(), hostID)) paint(p);
   }
+  const byWs = typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : app.agentsByWs;
+  for (const list of byWs?.values?.() || []) {
+    for (const c of list || []) {
+      if (c?.run === run && c.terminal) {
+        const fp = paneOf(c.terminal, hostID);
+        if (fp && fp !== pane) paint(fp);
+      }
+    }
+  }
 }
 
 function observeAgents(d) {
@@ -101,6 +110,12 @@ function observeAgents(d) {
   const pending = pendingFor(hostID);
   for (const { run, n } of compactionsGrown(seenFor(hostID), cards)) pending.set(run, n);
   for (const p of allPanes()) if (sameHost(p.hostID || activeHostID(), hostID)) paint(p);
+  for (const c of cards) {
+    if (c?.terminal) {
+      const fp = paneOf(c.terminal, hostID);
+      if (fp) paint(fp);
+    }
+  }
 }
 
 bus.on('agents', observeAgents);

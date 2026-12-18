@@ -200,7 +200,7 @@ async function limitsDialog(lead, hostID = lead?.hostID || activeHostID()) {
     } }],
     init: (c) => { ctl = c; c.box.classList.add('limits-dialog'); },
     onDispose: dispose,
-  }).finally(dispose);
+  }).finally(stopPolling);
   if (!res) return;
   if (hostFocused(hostID)) refreshBgTasks();
   const changes = res.changes || [];

@@ -2079,6 +2079,59 @@ func TestExternalPublishesProvenRowsBeforeColdEnrichment(t *testing.T) {
 	}
 }
 
+func TestExternalColdTouchSourceChangedContinuesAndRetries(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	claude := filepath.Join(home, ".claude")
+	cwd := "/work/repo"
+	pathChanging := liveRecord(t, claude, cwd, sidBusy, "变化中会话")
+	liveRecord(t, claude, cwd, sidWaiting, "稳定会话")
+	register(t, claude, 101, map[string]any{"sessionId": sidBusy, "procStart": "s101", "status": "busy"})
+	register(t, claude, 102, map[string]any{"sessionId": sidWaiting, "procStart": "s102", "status": "waiting"})
+	fakeProcesses(t,
+		procid.Info{PID: 101, PPID: 1, PGID: 101, Session: 101, Name: "claude", Start: "s101"},
+		procid.Info{PID: 102, PPID: 1, PGID: 102, Session: 102, Name: "claude", Start: "s102"},
+	)
+
+	oldReader := recordReader
+	mutatedOnce := false
+	recordReader = func(f *os.File) io.Reader {
+		if !mutatedOnce && f.Name() == pathChanging {
+			mutatedOnce = true
+			// Simulate mid-scan file rewrite/truncation so window.N != 0 triggers ErrSourceChanged.
+			return io.LimitReader(f, 1)
+		}
+		return f
+	}
+	t.Cleanup(func() { recordReader = oldReader })
+
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+
+	rep1, err := src.External(context.Background(), nil, time.Now())
+	if err != nil {
+		t.Fatalf("transient ErrSourceChanged in one live transcript aborted External: %v", err)
+	}
+	got1 := byID(rep1)
+	if len(got1) != 2 {
+		t.Fatalf("expected both proven live rows, got %+v", rep1.Sessions)
+	}
+	if got1[sidBusy].Title != "" {
+		t.Fatalf("failed cold touch unexpectedly enriched title: %+v", got1[sidBusy])
+	}
+	if got1[sidWaiting].Title != "稳定会话" {
+		t.Fatalf("sibling cold enrichment was skipped: %+v", got1[sidWaiting])
+	}
+
+	rep2, err := src.External(context.Background(), nil, time.Now())
+	if err != nil {
+		t.Fatalf("second External failed: %v", err)
+	}
+	got2 := byID(rep2)
+	if got2[sidBusy].Title != "变化中会话" {
+		t.Fatalf("failed cold touch did not retry on next observation: %+v", got2[sidBusy])
+	}
+}
+
 func TestExternalColdAssertionCleanup(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestExternalPublishesProvenRowsBeforeColdEnrichment$/^publish_then_enrich$", "-test.count=1", "-test.timeout=5s", "-test.v")
 	root := t.TempDir()

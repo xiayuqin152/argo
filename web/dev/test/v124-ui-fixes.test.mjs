@@ -288,3 +288,100 @@ test('quote-to placeQuote routes cross-host chat chip directly and switches work
   assert.equal(events[0].hostID, 'host-b');
   assert.equal(events[0].ws, 'ws-b');
 });
+
+test('compact-recall observeAgents paints cross-host floating pane via paneOf on agents-host', async () => {
+  const dom = createDOM();
+  const h = makeH(dom.document);
+  const bus = makeBus();
+  const paneChips = [];
+  const floatingMap = new Map();
+  const cardB = { run: 'run-b', terminal: 't-float-b', usage: { compactions: 1 } };
+  const byHostWs = new Map([['host-b', new Map([['ws-b', [cardB]]])]]);
+  const context = vm.createContext({
+    document: dom.document,
+    window: { localStorage: null },
+    Set, Map, WeakMap, Promise, Object, Array, String, Boolean, Number, encodeURIComponent,
+  });
+  const synth = (specifier, exportsObj) => new SyntheticModule(Object.keys(exportsObj), function () {
+    for (const [k, v] of Object.entries(exportsObj)) this.setExport(k, v);
+  }, { context, identifier: specifier });
+  const stubMap = {
+    './util.js': { h, icon: () => h('svg'), bus },
+    './state.js': {
+      app: {
+        wsId: 'ws-a', settings: {},
+        agents: new Map(),
+        agentsByWs: { bound: (id) => byHostWs.get(id) || new Map() },
+      },
+      hostIdentity: () => 'host-a',
+    },
+    './api.js': { apiFor: () => ({}) },
+    './host-client.js': { activeHostID: () => 'host-a' },
+    './ui.js': { modal: async () => null, toast: noop, toastError: noop },
+    './terminals.js': {
+      paneChips, addPaneMenuItem: noop,
+      allPanes: () => [],
+      paneOf: (id, hostID) => floatingMap.get(`${hostID}:${id}`) || null,
+    },
+    './quote-model.js': { requirementsQuote: () => ({ quote: '' }) },
+    './quote-to.js': { placeQuote: noop },
+    './agentrail-model.js': { normalizeUserTurns: () => [] },
+    './compact-recall-model.js': await import('../../js/compact-recall-model.js'),
+  };
+  const mod = new SourceTextModule(read('compact-recall.js'), { context, identifier: 'compact-recall.js' });
+  await mod.link(async (spec) => synth(spec, stubMap[spec]));
+  await mod.evaluate();
+
+  const fp = { id: 't-float-b', hostID: 'host-b', ws: 'ws-b', agent: { run: 'run-b' }, onHeadUpdate: noop };
+  floatingMap.set('host-b:t-float-b', fp);
+  const chip = paneChips[0](fp);
+  assert.equal(chip.hidden, true);
+  bus.emit('agents-host', { hostID: 'host-b' }); // baseline = 1
+  assert.equal(chip.hidden, true);
+  cardB.usage.compactions = 2;
+  bus.emit('agents-host', { hostID: 'host-b' }); // grew 1 -> 2
+  assert.equal(chip.hidden, false, 'cross-host floating pane recall chip becomes visible on agents-host');
+});
+
+test('interrupt currentCard stamps fp.hostID when falling back to raw fp.card() on cross-host floating pane', async () => {
+  const dom = createDOM();
+  const h = makeH(dom.document);
+  const bus = makeBus();
+  const context = vm.createContext({
+    document: dom.document,
+    Set, Map, Promise, Object, Array, String, Boolean, Number,
+  });
+  const synth = (specifier, exportsObj) => new SyntheticModule(Object.keys(exportsObj), function () {
+    for (const [k, v] of Object.entries(exportsObj)) this.setExport(k, v);
+  }, { context, identifier: specifier });
+  const stubMap = {
+    './util.js': { h, icon: () => h('svg'), bus, cliLogo: () => h('svg'), cliLabel: () => 'Claude' },
+    './time-text.js': { whenText: () => '' },
+    './api.js': { apiFor: () => ({ interruptAgent: async () => {} }) },
+    './host-client.js': { activeHostID: () => 'host-a', normHostID: (x) => x || 'self', sameHostID: (a, b) => (a || 'self') === (b || 'self') },
+    './state.js': {
+      app: { agents: new Map(), agentsByWs: { bound: () => new Map() } },
+      focusRef: () => ({ hostID: 'host-a', wsID: 'ws-a' }),
+      stillFocused: () => true,
+      hostFocused: () => true,
+    },
+    './hosts.js': { catalogOf: () => [] },
+    './ui.js': { modal: async () => null, toast: noop },
+    './terminals.js': {
+      focusedPane: () => ({
+        id: 't-float-b', hostID: 'host-b', agent: { run: 'r-b', engine: 'claude', state: 'working' },
+        card: () => ({ run: 'r-b', engine: 'claude', state: 'working' }),
+      }),
+      allPanes: () => [], visiblePane: () => false,
+    },
+    './commands.js': { register: noop },
+    './interrupt-model.js': await import('../../js/interrupt-model.js'),
+  };
+  const mod = new SourceTextModule(read('interrupt.js'), { context, identifier: 'interrupt.js' });
+  await mod.link(async (spec) => synth(spec, stubMap[spec]));
+  await mod.evaluate();
+
+  const card = mod.namespace.currentCard();
+  assert.equal(card?.hostID, 'host-b', 'currentCard stamps floating pane hostID onto fallback card');
+});
+

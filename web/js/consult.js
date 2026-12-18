@@ -442,7 +442,10 @@ function createConsultPane(leaf, ctx) {
       return e.notSent ? { ok: false, notSent: true, error } : { ok: true, unknown: true, note: error };
     }
     if (r?.cancelled) {
-      await patchReply(record, target, reply, { status: 'error', error: '已取消发送：已离开原工作区或主机，消息未发送' }).catch(() => {});
+      const reason = (!isSafe() || r.scopeChanged)
+        ? '已取消发送：已离开原工作区或主机，消息未发送'
+        : '已取消发送：消息未发送';
+      await patchReply(record, target, reply, { status: 'error', error: reason }).catch(() => {});
       return { ok: false, notSent: true, cancelled: true, error: '已取消' };
     }
     const status = !r.ok ? 'error' : r.pasted ? 'error' : r.queued ? 'queued' : 'waiting';
