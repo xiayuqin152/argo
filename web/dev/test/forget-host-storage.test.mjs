@@ -39,10 +39,19 @@ const ALL = (host) => [
   `loom.race.recentChecks.${host}`,
   `loom.quickOpen.recent.${host}.w1`,
   `loom.quickOpen.recent.${host}|w1`,
+  `argo.chat:${encodeURIComponent(host)}:w1:pane-1`,
+  `loom.drafts:${encodeURIComponent(host)}`,
+  `loom.drafts:${encodeURIComponent(`${host}:chat`)}`,
+  `loom.discuss:${encodeURIComponent(host)}`,
 ];
 
 test('only the removed host\'s keys go; another host and window settings stay', () => {
-  const entries = { 'loom.settings': '{"termFont":15}', 'loom.layout.owner': A, 'loom.focus': JSON.stringify({ hostID: A, wsID: 'w1' }) };
+  const entries = {
+    'loom.settings': '{"termFont":15}',
+    'argo.chat.workingEnter': 'queue',
+    'loom.layout.owner': A,
+    'loom.focus': JSON.stringify({ hostID: A, wsID: 'w1' }),
+  };
   for (const key of ALL(A)) entries[key] = 'a';
   for (const key of ALL(B)) entries[key] = 'b';
   const store = storeOf(entries);
@@ -51,6 +60,7 @@ test('only the removed host\'s keys go; another host and window settings stay', 
   for (const key of ALL(A)) assert.equal(store.has(key), false, `A key removed: ${key}`);
   for (const key of ALL(B)) assert.equal(store.has(key), true, `B key kept: ${key}`);
   assert.equal(store.getItem('loom.settings'), '{"termFont":15}', 'window-wide settings are not touched');
+  assert.equal(store.getItem('argo.chat.workingEnter'), 'queue', 'window-wide chat working-enter preference is not touched');
   assert.equal(store.has('loom.layout.owner'), false, 'the removed host no longer owns the origin');
   assert.equal(store.has('loom.focus'), false, 'the last-focus record of the removed host is gone (R7)');
 });

@@ -119,8 +119,9 @@ export function forgetHostStorage(host, store = storage()) {
   const doomed = new Set();
   const perWorkspace = [LAYOUT_WS, LAYOUT_SAVED_AT, ...OTHER_PER_WORKSPACE, ...FORGET_PER_WORKSPACE];
   const legacyQuickPrefix = `loom.quickOpen.recent.${host}|`;
+  const chatScopePrefix = `argo.chat:${encodeURIComponent(host)}:`;
   const enumerated = eachKey(store, (key) => {
-    if (key.startsWith(legacyQuickPrefix)) { doomed.add(key); return; }
+    if (key.startsWith(legacyQuickPrefix) || key.startsWith(chatScopePrefix)) { doomed.add(key); return; }
     for (const prefix of perWorkspace) {
       const hit = parseSlot(key, prefix);
       if (hit && hit.hostID === host) { doomed.add(key); return; }
@@ -131,6 +132,9 @@ export function forgetHostStorage(host, store = storage()) {
     for (const single of [LAYOUT_LAST_WS, LAYOUT_LAST_WS_SAVED_AT, ...OTHER_PER_HOST, ...FORGET_PER_HOST, HOST_CATALOG_PREFIX]) {
       doomed.add(storageSlot(single, host));
     }
+    doomed.add(`loom.drafts:${encodeURIComponent(host)}`);
+    doomed.add(`loom.drafts:${encodeURIComponent(`${host}:chat`)}`);
+    doomed.add(`loom.discuss:${encodeURIComponent(host)}`);
     // The layout stash of this host (the owner-transition archive).
     doomed.add(LAYOUT_STASH_PREFIX + host);
     // This host owned the origin's canonical layout: the next hydration may

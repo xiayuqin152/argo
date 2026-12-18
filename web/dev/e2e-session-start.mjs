@@ -707,6 +707,10 @@ try {
   await until(`document.querySelector('.chat-process[open]')?.innerText.includes('startup.go')`, '展开过程可定位文件');
   await shot('conversation-expanded');
   await ev(`document.querySelectorAll('.chat-process > summary')[1].click(); 0`);
+  const composerBeforePreview = await ev(`(() => {
+    const r = testPane.chat.composer.getBoundingClientRect();
+    return { width: Math.round(r.width), height: Math.round(r.height) };
+  })()`);
   // Feed a synthetic native catalog through the production frame bridge. Only
   // the Mac client owns the remote page. Verify the frame, focus and ownership.
   await ev(`(() => {
@@ -730,12 +734,31 @@ try {
   await until(`browserPane?.previewBar?.checkVisibility() && browserPane.frame().visible`, 'Agent 使用浏览器时出现小窗');
   ok(await ev(`document.activeElement === testPane.chat.input && browserEvents.panes.size === 1`), '小窗复用同一页且保留输入焦点');
   ok(await ev(`browserPane.previewBar.innerText.includes('build.example.org') && browserPane.previewBar.innerText.includes('读取页面') && !browserPane.previewBar.outerHTML.includes('sample-secret')`), '小窗只展示站点和动作，隐藏网址参数');
+  const composerWithPreview = await ev(`(() => {
+    const r = testPane.chat.composer.getBoundingClientRect();
+    return { width: Math.round(r.width), height: Math.round(r.height) };
+  })()`);
+  ok(composerWithPreview.width === composerBeforePreview.width && composerWithPreview.height === composerBeforePreview.height, '浏览器小窗不挤压输入框宽高');
   const separate = `(() => {
     const a = testPane.chat.composer.getBoundingClientRect(), b = browserPane.el.getBoundingClientRect();
     return a.right <= b.left || a.bottom <= b.top || b.bottom <= a.top;
   })()`;
   ok(await ev(separate), '网页不会遮挡输入框');
   await until(`browserMessages.some(m => m.type === 'browserFrame' && m.visible && m.preview && m.tab === 'page-a' && m.rect.width < 400)`, '复用原有浏览器的原生画面');
+  const dragStart = await ev(`(() => {
+    const bar = browserPane.previewBar.querySelector('.bw-preview-open').getBoundingClientRect();
+    const box = browserPane.el.getBoundingClientRect();
+    return { x: Math.round(bar.left + 28), y: Math.round(bar.top + bar.height / 2), left: Math.round(box.left), top: Math.round(box.top) };
+  })()`);
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: dragStart.x, y: dragStart.y, button: 'none' });
+  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: dragStart.x, y: dragStart.y, button: 'left', buttons: 1, clickCount: 1 });
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: dragStart.x - 160, y: dragStart.y + 90, button: 'left', buttons: 1 });
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: dragStart.x - 160, y: dragStart.y + 90, button: 'left', buttons: 0, clickCount: 1 });
+  await until(`(() => {
+    const box = browserPane.el.getBoundingClientRect();
+    return browserPane.previewBar.checkVisibility() && Math.round(box.left) <= ${dragStart.left - 120} && Math.round(box.top) >= ${dragStart.top + 60};
+  })()`, '拖动浏览器小窗顶栏可移动位置且不会误触发展开');
+  await ev(`delete browserPane.st.previewPos; browserPane.syncPreviewPosition(); 0`);
   ok(await ev(`browserMessages.some(m => m.type === 'layoutSave') && !document.querySelector('.toast')`), '小窗和主会话一起保存布局');
   await ev(`testPane.chat.bottom(); 0`);
   await shot('web-preview');

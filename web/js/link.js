@@ -31,8 +31,8 @@ export const linkDetail = (hostID) => ({ ...entry(of(hostID)), state: stateOf(of
 import { createRttLog } from './rtt-model.js';
 const rttLogs = new HostScopedMap();
 const rttLogFor = (id = activeHostID()) => { let log = rttLogs.bound(id).get('rtt'); if (!log) rttLogs.bound(id).set('rtt', log = createRttLog()); return log; };
-export const rttPoints = () => rttLogFor().points();
-export const rttValues = () => rttLogFor().values();
+export const rttPoints = (hostID) => rttLogFor(of(hostID)).points();
+export const rttValues = (hostID) => rttLogFor(of(hostID)).values();
 export const linkShell = (hostID) => entry(of(hostID)).shell || null;
 
 // Resolves once (immediately when already live/not in a native shell). Used by
