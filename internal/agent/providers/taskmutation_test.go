@@ -448,3 +448,94 @@ func TestTaskMutationOfferIgnoresSameNamedTag(t *testing.T) {
 	}
 	r.noLeftover(t, "mut-tag")
 }
+
+// Regression: removing a finished task's worktree while keeping its branch
+// (e.g. via RemoveTaskWorktree or race loser cleanup via git worktree remove)
+// must still allow StartTaskMutation and RunTaskMutation to complete from
+// t.Worktree.Repo, including when the removed checkout was recorded through a
+// symlinked ancestor directory (e.g. macOS /tmp vs /private/tmp).
+func TestTaskMutationSucceedsAfterWorktreeRemoved(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Run("git-worktree-remove-race-loser", func(t *testing.T) {
+		r := newMutationRepo(t)
+		real, err := filepath.EvalSymlinks(r.wt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := time.Now()
+		writeTaskFixture(t, TaskMeta{
+			ID: "mut-removed", CLI: "dscc", Engine: "claude", Workdir: real, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+			CheckSpec: &TaskCheckSpec{Command: "sh tests/check.sh", Source: CheckSourceTask},
+			Worktree:  &TaskWorktree{Repo: r.repo, Branch: "feat", Base: "master", BaseCommit: r.base, Path: real},
+		}, "p")
+		gitFixture(t, r.repo, "worktree", "remove", "--force", real)
+		if _, err := os.Stat(real); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("worktree still exists: %v", err)
+		}
+		wantCommit := gitFixture(t, r.repo, "rev-parse", "refs/heads/feat")
+		offer := OfferMutation(mustRead(t, "mut-removed"))
+		if offer.Reason != "" || offer.Commit != wantCommit {
+			t.Fatalf("OfferMutation after worktree removal = %+v, want Commit=%s", offer, wantCommit)
+		}
+		if _, err := StartTaskMutation("mut-removed", offer.Command, offer.Commit, r.runner); err != nil {
+			t.Fatalf("StartTaskMutation after worktree removal: %v", err)
+		}
+		var m *TaskMutation
+		awaitTaskCondition(t, func() bool { m = MutationView(mustRead(t, "mut-removed")); return m.State != MutationRunning })
+		if m.State != MutationRed || m.ExitCode == nil || *m.ExitCode != 1 || m.RevertedTotal != 4 || len(m.Tests) != 2 {
+			t.Fatalf("mutation after worktree removal = %+v, want red", m)
+		}
+		r.noLeftover(t, "mut-removed")
+	})
+
+	t.Run("remove-task-worktree-symlinked-parent", func(t *testing.T) {
+		r := newMutationRepo(t)
+		// Create a second worktree under a real parent directory with a symlinked
+		// ancestor alias (modeling macOS /tmp -> /private/tmp), with t.Worktree.Path
+		// recorded through the symlinked parent and t.Workdir recorded resolved
+		// in a subdirectory.
+		realParent := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(realParent); err == nil {
+			realParent = resolved
+		}
+		linkParent := filepath.Join(t.TempDir(), "parent-link")
+		if err := os.Symlink(realParent, linkParent); err != nil {
+			t.Fatal(err)
+		}
+		wtReal := filepath.Join(realParent, "wt-sym")
+		wtViaLink := filepath.Join(linkParent, "wt-sym")
+		gitFixture(t, r.repo, "worktree", "add", "-q", "-b", "feat-sym", wtReal, "refs/heads/feat")
+		// Merge feat-sym into master so RemoveTaskWorktree accepts it while keeping
+		// BaseCommit at r.base (the pre-fix commit).
+		gitFixture(t, r.repo, "merge", "--ff-only", "-q", "refs/heads/feat-sym")
+		done := time.Now()
+		writeTaskFixture(t, TaskMeta{
+			ID: "mut-sym-removed", CLI: "dscc", Engine: "claude",
+			Workdir: filepath.Join(wtReal, "tests"), Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+			CheckSpec: &TaskCheckSpec{Command: "cd .. && sh tests/check.sh", Source: CheckSourceTask},
+			Worktree:  &TaskWorktree{Repo: r.repo, Branch: "feat-sym", Base: "master", BaseCommit: r.base, Path: wtViaLink},
+		}, "p")
+		if _, err := RemoveTaskWorktree("mut-sym-removed", RemoveOptions{Force: true, IgnoreProtection: true}); err != nil {
+			t.Fatalf("RemoveTaskWorktree: %v", err)
+		}
+		if _, err := os.Stat(wtReal); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("worktree still exists after RemoveTaskWorktree: %v", err)
+		}
+		wantCommit := gitFixture(t, r.repo, "rev-parse", "refs/heads/feat-sym")
+		offer := OfferMutation(mustRead(t, "mut-sym-removed"))
+		if offer.Reason != "" || offer.Commit != wantCommit {
+			t.Fatalf("OfferMutation after RemoveTaskWorktree = %+v, want Commit=%s", offer, wantCommit)
+		}
+		if _, err := StartTaskMutation("mut-sym-removed", offer.Command, offer.Commit, r.runner); err != nil {
+			t.Fatalf("StartTaskMutation after RemoveTaskWorktree: %v", err)
+		}
+		var m *TaskMutation
+		awaitTaskCondition(t, func() bool { m = MutationView(mustRead(t, "mut-sym-removed")); return m.State != MutationRunning })
+		if m.State != MutationRed || m.ExitCode == nil || *m.ExitCode != 1 || m.RevertedTotal != 4 || len(m.Tests) != 2 {
+			t.Fatalf("mutation after RemoveTaskWorktree = %+v, want red", m)
+		}
+		r.noLeftover(t, "mut-sym-removed")
+	})
+}

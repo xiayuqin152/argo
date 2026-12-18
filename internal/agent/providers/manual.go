@@ -1767,12 +1767,15 @@ type manualUsagePatch struct {
 }
 
 type manualClaudeUsageRecord struct {
-	Type      string        `json:"type"`
-	Subtype   string        `json:"subtype"`
-	Timestamp string        `json:"timestamp"`
-	Effort    string        `json:"effort"`
-	Content   claudeRawJSON `json:"content"`
-	Message   *struct {
+	Type              string        `json:"type"`
+	Subtype           string        `json:"subtype"`
+	Timestamp         string        `json:"timestamp"`
+	Effort            string        `json:"effort"`
+	IsSidechain       bool          `json:"isSidechain"`
+	ParentToolUseID   string        `json:"parent_tool_use_id"`
+	IsAPIErrorMessage bool          `json:"isApiErrorMessage"`
+	Content           claudeRawJSON `json:"content"`
+	Message           *struct {
 		Model   string           `json:"model"`
 		Content claudeRawJSON    `json:"content"`
 		Usage   *claudeUsageWire `json:"usage"`
@@ -1939,6 +1942,9 @@ func (patch *manualUsagePatch) readRecords(engine string, b []byte, fromStart bo
 			if json.Unmarshal(line, &rec) != nil {
 				return true
 			}
+			if rec.IsSidechain || rec.ParentToolUseID != "" {
+				return true
+			}
 			if !patch.hasEffort && hasLocalCmd {
 				var text claudeLazyString
 				switch {
@@ -1953,6 +1959,9 @@ func (patch *manualUsagePatch) readRecords(engine string, b []byte, fromStart bo
 				}
 			}
 			if rec.Type != "assistant" || rec.Message == nil {
+				return !(patch.hasModel && patch.hasContext && patch.hasEffort)
+			}
+			if rec.IsAPIErrorMessage || rec.Message.Model == "<synthetic>" {
 				return !(patch.hasModel && patch.hasContext && patch.hasEffort)
 			}
 			if !patch.hasEffort {
@@ -2099,6 +2108,9 @@ func (r *manualTitleReader) read() (string, bool, manualMetadata, error) {
 			return bytes.Contains(line, []byte(`"custom-title"`)) ||
 				bytes.Contains(line, []byte(`"ai-title"`)) || bytes.Contains(line, []byte(`"summary"`)) || claudeCompactionRelevant(line)
 		}, func(o object) {
+			if side, _ := o["isSidechain"].(bool); side || str(o["parent_tool_use_id"]) != "" {
+				return
+			}
 			r.titles.apply(o)
 			if str(o["type"]) == "system" && str(o["subtype"]) == "compact_boundary" {
 				r.meta.Count++

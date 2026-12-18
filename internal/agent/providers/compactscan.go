@@ -194,8 +194,10 @@ func isCodexCompaction(line []byte, start codexHistoryStart) bool {
 
 // claudeCompactionLine is the system record Claude Code writes on /compact.
 type claudeCompactionLine struct {
-	Type    string `json:"type"`
-	Subtype string `json:"subtype"`
+	Type            string `json:"type"`
+	Subtype         string `json:"subtype"`
+	IsSidechain     bool   `json:"isSidechain"`
+	ParentToolUseID string `json:"parent_tool_use_id"`
 }
 
 // isClaudeCompaction recognises the system/compact_boundary record that
@@ -205,7 +207,7 @@ func isClaudeCompaction(line []byte) bool {
 	if json.Unmarshal(line, &r) != nil {
 		return false
 	}
-	return r.Type == "system" && r.Subtype == "compact_boundary"
+	return r.Type == "system" && r.Subtype == "compact_boundary" && !r.IsSidechain && r.ParentToolUseID == ""
 }
 
 // compactionPendingNote is what the usage popover says while the count is not

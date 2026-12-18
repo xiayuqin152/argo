@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -156,6 +157,44 @@ func offeredValue(output, id, flag string, valid *regexp.Regexp) string {
 	return ""
 }
 
+// Test hooks for verifying that process-group signals are never sent after
+// cmd.Wait has reaped the leader PID.
+var (
+	killBackgroundProcessGroup = func(pid int, sig syscall.Signal) error {
+		return syscall.Kill(-pid, sig)
+	}
+	waitBackgroundCmd = func(cmd *exec.Cmd) error {
+		return cmd.Wait()
+	}
+)
+
+type backgroundGroup struct {
+	mu     sync.Mutex
+	pid    int
+	reaped bool
+}
+
+func (g *backgroundGroup) kill() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	_ = killBackgroundProcessGroup(g.pid, syscall.SIGKILL)
+}
+
+func (g *backgroundGroup) killAndRelease(killRemaining bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped {
+		return
+	}
+	if killRemaining && g.pid > 0 {
+		_ = killBackgroundProcessGroup(g.pid, syscall.SIGKILL)
+	}
+	g.reaped = true
+}
+
 // runBackground runs one management subcommand and returns its stdout. A
 // non-zero exit is a *BackgroundRefused carrying the CLI's text. The child is
 // in its own process group, so cancellation or a timeout leaves no wrapper
@@ -170,7 +209,7 @@ func runBackground(ctx context.Context, p model.Profile, dir string, timeout tim
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = ChildEnvironment(os.Environ())
 	cmd.Dir = dir
 	if cmd.Dir == "" {
@@ -182,17 +221,13 @@ func runBackground(ctx context.Context, p model.Profile, dir string, timeout tim
 	// A hung wrapper must not leave children behind or keep a socket handler
 	// alive after its viewer disconnected.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 250 * time.Millisecond
 	out, stderr := backgroundBuffer{limit: 4 << 20}, backgroundBuffer{limit: 8 << 10}
 	if p.Alias {
-		err = runBackgroundAlias(cmd, &out, &stderr, timeout)
+		err = runBackgroundAlias(ctx, cmd, &out, &stderr, timeout)
 	} else {
 		cmd.Stdout, cmd.Stderr = &out, &stderr
-		err = cmd.Run()
-		if cmd.Process != nil {
-			_ = cmd.Cancel()
-		}
+		err = runBackgroundDirect(ctx, cmd)
 	}
 	name := p.Name + " " + strings.Join(args[:min(len(args), 2)], " ")
 	if err != nil && ctx.Err() != nil {
@@ -212,6 +247,55 @@ func runBackground(ctx context.Context, p model.Profile, dir string, timeout tim
 	return out.data.Bytes(), nil
 }
 
+func runBackgroundDirect(ctx context.Context, cmd *exec.Cmd) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	group := &backgroundGroup{pid: cmd.Process.Pid}
+	if !hasWaitChildExitNoReap {
+		done := make(chan error, 1)
+		go func() { done <- waitBackgroundCmd(cmd) }()
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+				group.kill()
+			}
+			err := <-done
+			if err == nil {
+				return ctx.Err()
+			}
+			return err
+		}
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- waitChildExitNoReap(group.pid) }()
+	var (
+		waitNoReapErr error
+		canceled      bool
+	)
+	select {
+	case waitNoReapErr = <-exited:
+	case <-ctx.Done():
+		canceled = true
+		group.kill()
+		waitNoReapErr = <-exited
+	}
+	// While the leader pid is still an unreaped zombie pinning PGID pid,
+	// terminate any lingering wrapper children and disable further signals
+	// before cmd.Wait reaps pid.
+	group.killAndRelease(waitNoReapErr == nil)
+	err := waitBackgroundCmd(cmd)
+	if canceled && err == nil {
+		return ctx.Err()
+	}
+	return err
+}
+
 // The shell's stdio goes to /dev/null during startup. Only the command group
 // writes to the capture descriptors, starting with a readiness byte on stdout.
 func backgroundManagementScript(shell, command string) string {
@@ -223,7 +307,10 @@ func backgroundManagementScript(shell, command string) string {
 	return shellCommandGroup(shell, ready+" && "+command) + " >&3 2>&4 3>&- 4>&-"
 }
 
-func runBackgroundAlias(cmd *exec.Cmd, out, stderr *backgroundBuffer, timeout time.Duration) error {
+func runBackgroundAlias(ctx context.Context, cmd *exec.Cmd, out, stderr *backgroundBuffer, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var readers [2]*os.File
 	for i := range readers {
 		read, write, err := os.Pipe()
@@ -252,29 +339,77 @@ func runBackgroundAlias(cmd *exec.Cmd, out, stderr *backgroundBuffer, timeout ti
 			copied <- err
 		}()
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	var err error
-	phase := "登录 shell"
-wait:
-	for {
-		select {
-		case err = <-done:
-			break wait
-		case <-ready:
-			ready = nil
-			timer.Reset(timeout)
-			phase = "后台命令"
-		case <-timer.C:
-			_ = cmd.Cancel()
-			<-done
-			err = fmt.Errorf("%s 超时：%w", phase, context.DeadlineExceeded)
-			break wait
+	group := &backgroundGroup{pid: cmd.Process.Pid}
+	var (
+		err      error
+		timedOut bool
+		canceled bool
+		phase    = "登录 shell"
+	)
+	if !hasWaitChildExitNoReap {
+		done := make(chan error, 1)
+		go func() { done <- waitBackgroundCmd(cmd) }()
+	waitFallback:
+		for {
+			select {
+			case err = <-done:
+				break waitFallback
+			case <-ready:
+				ready = nil
+				timer.Reset(timeout)
+				phase = "后台命令"
+			case <-timer.C:
+				timedOut = true
+				if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+					group.kill()
+				}
+				err = <-done
+				break waitFallback
+			case <-ctx.Done():
+				canceled = true
+				if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+					group.kill()
+				}
+				err = <-done
+				break waitFallback
+			}
 		}
+	} else {
+		exited := make(chan error, 1)
+		go func() { exited <- waitChildExitNoReap(group.pid) }()
+		var waitNoReapErr error
+	wait:
+		for {
+			select {
+			case waitNoReapErr = <-exited:
+				break wait
+			case <-ready:
+				ready = nil
+				timer.Reset(timeout)
+				phase = "后台命令"
+			case <-timer.C:
+				timedOut = true
+				group.kill()
+				waitNoReapErr = <-exited
+				break wait
+			case <-ctx.Done():
+				canceled = true
+				group.kill()
+				waitNoReapErr = <-exited
+				break wait
+			}
+		}
+		// A process started by an rc file can inherit the capture descriptors.
+		// Signal the group while the login shell leader pid is still an unreaped
+		// zombie pinning PGID pid, before cmd.Wait reaps it.
+		group.killAndRelease(waitNoReapErr == nil)
+		err = waitBackgroundCmd(cmd)
 	}
-	// A process started by an rc file can inherit the capture descriptors.
-	// Reap the group before waiting for EOF on the output pipes.
-	_ = cmd.Cancel()
+	if timedOut {
+		err = fmt.Errorf("%s 超时：%w", phase, context.DeadlineExceeded)
+	} else if canceled {
+		err = ctx.Err()
+	}
 	deadline := time.Now().Add(cmd.WaitDelay)
 	for _, read := range readers {
 		if err := read.SetReadDeadline(deadline); err != nil {
@@ -283,7 +418,7 @@ wait:
 	}
 	readErr := errors.Join(<-copied, <-copied)
 	var exit *exec.ExitError
-	if out.ready != nil && (err == nil || errors.As(err, &exit)) {
+	if !timedOut && !canceled && out.ready != nil && (err == nil || errors.As(err, &exit)) {
 		return errors.New("登录 shell 退出，未执行管理命令")
 	}
 	if err != nil {

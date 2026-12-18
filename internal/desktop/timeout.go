@@ -21,7 +21,8 @@ func slowResponse(r *http.Request) bool {
 		"/api/restore", "/api/restore/ended", "/api/doctor", "/api/diag/bundle", "/api/digest", "/api/host/resources", "/api/roles",
 		"/api/attention", "/api/artifact", "/api/artifacts", "/api/image", "/api/download",
 		"/api/download/dir/plan", "/api/download/dir", "/api/runtime/argo",
-		"/api/repositories/scan", "/api/usage/summary", "/api/usage/upstream", "/api/upstream/gate", "/api/files/search":
+		"/api/repositories/scan", "/api/usage/summary", "/api/usage/upstream", "/api/upstream/gate", "/api/files/search",
+		"/api/storage", "/api/device-tools", "/api/model-tiers":
 		return true
 	}
 	for _, namespace := range []string{"/api/ext/", "/api/review/", "/api/terminals", "/api/agents", "/api/sessions", "/api/tasks/", "/api/checkpoints", "/api/workspaces/"} {
