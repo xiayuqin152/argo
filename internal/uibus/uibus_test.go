@@ -629,6 +629,82 @@ func TestTerminalEditUsesTerminalWSForPreferredWS(t *testing.T) {
 	}
 }
 
+func TestSplitTerminalPreservesTargetWorkspaceAndIsolation(t *testing.T) {
+	e := uibustest.New(t)
+	ws2 := e.Twin("ws2")
+	wsDeep := e.Twin("ws-deep")
+	wsOther := e.Twin("ws-other")
+	p1 := e.Connect(e.WS, nil)
+	p2 := e.Connect(ws2, nil)
+	e.Bus.TerminalWS = nil
+	e.Bus.TerminalWSFor = func(id, preferredWS string) (string, error) {
+		switch id {
+		case "t-ws1":
+			return e.WS, nil
+		case "t-ws2":
+			return ws2, nil
+		case "hc-shared":
+			if preferredWS == ws2 {
+				return ws2, nil
+			}
+			return e.WS, nil
+		case "hc-deep":
+			return wsDeep, nil
+		case "hc-other":
+			return wsOther, nil
+		default:
+			return "", &control.Error{Msg: "not found", Code: control.CodeFailed}
+		}
+	}
+
+	ctx := context.Background()
+
+	// Unbound / direct HTTP / approved external-Agent caller preserves ws2 for hc-shared.
+	if _, err := e.Bus.SplitTerminal(ctx, control.Caller{}, ws2, "hc-shared", "right"); err != nil {
+		t.Fatalf("SplitTerminal(unbound, ws2, hc-shared): %v", err)
+	}
+	if ev := next(t, p2); ev.Op != "terminal.split" || ev.WS != ws2 || ev.TargetTerminal != "hc-shared" || ev.Direction != "right" {
+		t.Fatalf("unbound split event = %+v, want WS=%s TargetTerminal=hc-shared Direction=right", ev, ws2)
+	}
+	select {
+	case ev := <-p1.Events:
+		t.Fatalf("unbound split misrouted to ws1: %+v", ev)
+	default:
+	}
+
+	// Plain user inside the shared external terminal itself targeting ws2 routes to ws2.
+	if _, err := e.Bus.SplitTerminal(ctx, control.Caller{Terminal: "hc-shared"}, ws2, "hc-shared", "down"); err != nil {
+		t.Fatalf("SplitTerminal(terminal=hc-shared, ws2, hc-shared): %v", err)
+	}
+	if ev := next(t, p2); ev.Op != "terminal.split" || ev.WS != ws2 || ev.TargetTerminal != "hc-shared" || ev.Direction != "down" {
+		t.Fatalf("external caller split event = %+v, want WS=%s TargetTerminal=hc-shared Direction=down", ev, ws2)
+	}
+
+	// Cross-workspace caller (owned by ws1) targeting ws2 is rejected.
+	if _, err := e.Bus.SplitTerminal(ctx, control.Caller{Terminal: "t-ws1"}, ws2, "hc-shared", "right"); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("ws1 terminal targeting ws2: err = %v, want CodeUsage", err)
+	}
+	// Wrong target workspace for hc-shared is rejected even for an unbound caller.
+	if _, err := e.Bus.SplitTerminal(ctx, control.Caller{}, wsOther, "hc-shared", "right"); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("unbound split with non-matching wsOther: err = %v, want CodeUsage", err)
+	}
+	// Deeper-root terminal hc-deep is rejected when requested under ws2.
+	if _, err := e.Bus.SplitTerminal(ctx, control.Caller{}, ws2, "hc-deep", "right"); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("unbound split of hc-deep under ws2: err = %v, want CodeUsage", err)
+	}
+	// External caller inside hc-shared cannot split a terminal owned by ws1 under ws2.
+	if _, err := e.Bus.SplitTerminal(ctx, control.Caller{Terminal: "hc-shared"}, ws2, "t-ws1", "right"); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("hc-shared caller splitting t-ws1 under ws2: err = %v, want CodeUsage", err)
+	}
+	select {
+	case ev := <-p1.Events:
+		t.Fatalf("rejected splits leaked event to ws1: %+v", ev)
+	case ev := <-p2.Events:
+		t.Fatalf("rejected splits leaked event to ws2: %+v", ev)
+	default:
+	}
+}
+
 type fakeURLTabs struct {
 	reuse     map[string]string // url → tab
 	expected  []string

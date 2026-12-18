@@ -1055,7 +1055,7 @@ func TestExternalTerminalSharedProjectSearchCLIApiAndUIBus(t *testing.T) {
 		}
 
 		// Approved SplitTerminal replay from ws2 run routes to ws2.
-		if _, err := bus.SplitTerminal(ctx, control.Caller{Run: "run-ws2"}, "hc-shared", "down"); err != nil {
+		if _, err := bus.SplitTerminal(ctx, control.Caller{Run: "run-ws2"}, ws2.ID, "hc-shared", "down"); err != nil {
 			t.Fatalf("bus.SplitTerminal(run-ws2, hc-shared): %v", err)
 		}
 		if ev := <-ackEvs; ev.WS != ws2.ID || ev.TargetTerminal != "hc-shared" || ev.Direction != "down" {
@@ -1104,6 +1104,137 @@ func TestExternalTerminalSharedProjectSearchCLIApiAndUIBus(t *testing.T) {
 		}
 		if err := control.Call(ctx, "ui.terminal.diagnostics", map[string]string{"id": "hc-deep"}, &diag); err == nil {
 			t.Fatalf("ws2 diagnostics(hc-deep) unexpectedly succeeded: %+v", diag)
+		}
+	})
+
+	// 4. GET /api/terminals/{id}?ws=... and POST /api/terminals splitDirection preserve non-first workspace
+	t.Run("getTerminal-and-split-preserve-non-first-workspace", func(t *testing.T) {
+		bus := uibus.New(wsStore)
+		bus.Timeout = 2 * time.Second
+		bus.TerminalWS = s.TerminalWorkspace
+		bus.TerminalWSFor = s.TerminalWorkspaceFor
+		s.TerminalSplit = bus.SplitTerminal
+		t.Cleanup(func() { s.TerminalSplit = nil })
+
+		busMux := http.NewServeMux()
+		bus.Register(busMux)
+		postAck := func(ack uibus.Ack) {
+			b, _ := json.Marshal(ack)
+			req := httptest.NewRequest(http.MethodPost, "/api/ui/ack", bytes.NewReader(b))
+			req.Header.Set("Content-Type", "application/json")
+			busMux.ServeHTTP(httptest.NewRecorder(), req)
+		}
+
+		ws1Ch := make(chan uibus.Event, 16)
+		ws2Ch := make(chan uibus.Event, 16)
+		sub1, err := bus.Open(events.Request{WS: ws1.ID}, fakePageSink{ch: ws1Ch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sub1.Close)
+		sub2, err := bus.Open(events.Request{WS: ws2.ID}, fakePageSink{ch: ws2Ch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sub2.Close)
+
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
+		ackEvs := make(chan uibus.Event, 16)
+		for _, ch := range []chan uibus.Event{ws1Ch, ws2Ch} {
+			go func(eventsCh chan uibus.Event) {
+				for {
+					select {
+					case <-done:
+						return
+					case ev := <-eventsCh:
+						ackEvs <- ev
+						postAck(uibus.Ack{ID: ev.ID, OK: true})
+					}
+				}
+			}(ch)
+		}
+
+		apiMux := http.NewServeMux()
+		apiMux.HandleFunc("GET /api/terminals/{id}", s.getTerminal)
+		apiMux.HandleFunc("POST /api/terminals", s.createTerminal)
+		s.apiMux = apiMux
+
+		getTermWS := func(path string) string {
+			t.Helper()
+			r := httptest.NewRequest(http.MethodGet, path, nil)
+			w := httptest.NewRecorder()
+			apiMux.ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d %s", path, w.Code, w.Body)
+			}
+			var got struct{ WS string }
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			return got.WS
+		}
+
+		if got := getTermWS("/api/terminals/hc-shared"); got != ws1.ID {
+			t.Fatalf("GET /api/terminals/hc-shared ws = %q, want %q", got, ws1.ID)
+		}
+		if got := getTermWS("/api/terminals/hc-shared?ws=" + ws2.ID); got != ws2.ID {
+			t.Fatalf("GET /api/terminals/hc-shared?ws=%s ws = %q, want %q", ws2.ID, got, ws2.ID)
+		}
+		// Unrelated workspace hint must not spoof ownership.
+		if got := getTermWS("/api/terminals/hc-shared?ws=" + wsOther.ID); got != ws1.ID {
+			t.Fatalf("GET /api/terminals/hc-shared?ws=%s ws = %q, want %q", wsOther.ID, got, ws1.ID)
+		}
+		// Deeper root always wins over shallow workspace hint.
+		if got := getTermWS("/api/terminals/hc-deep?ws=" + ws2.ID); got != wsDeep.ID {
+			t.Fatalf("GET /api/terminals/hc-deep?ws=%s ws = %q, want %q", ws2.ID, got, wsDeep.ID)
+		}
+
+		// Direct HTTP POST /api/terminals with splitDirection preserves ws2 instead of misrouting to ws1.
+		splitBody, _ := json.Marshal(terminalRequest{WS: ws2.ID, SourceTerminal: "hc-shared", SplitDirection: "right"})
+		req := httptest.NewRequest(http.MethodPost, "/api/terminals", bytes.NewReader(splitBody))
+		rec := httptest.NewRecorder()
+		apiMux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/terminals split = %d %s", rec.Code, rec.Body)
+		}
+		if ev := <-ackEvs; ev.Op != "terminal.split" || ev.WS != ws2.ID || ev.TargetTerminal != "hc-shared" || ev.Direction != "right" {
+			t.Fatalf("direct HTTP split event = %+v, want WS=%s TargetTerminal=hc-shared Direction=right", ev, ws2.ID)
+		}
+
+		// Plain user inside shared external terminal hc-shared targeting ws2 preserves ws2.
+		ctxExternalUser := context.WithValue(context.Background(), cliCallerKey{}, cliCaller{Terminal: "hc-shared"})
+		if _, err := s.createTerminalForCaller(ctxExternalUser, terminalRequest{WS: ws2.ID, SourceTerminal: "hc-shared", SplitDirection: "down"}); err != nil {
+			t.Fatalf("createTerminalForCaller(external user in hc-shared -> ws2): %v", err)
+		}
+		if ev := <-ackEvs; ev.Op != "terminal.split" || ev.WS != ws2.ID || ev.TargetTerminal != "hc-shared" || ev.Direction != "down" {
+			t.Fatalf("external user split event = %+v, want WS=%s TargetTerminal=hc-shared Direction=down", ev, ws2.ID)
+		}
+
+		// Approved replay of an external hosted Agent (Run="", Terminal="", Workspace=ws2) preserves ws2.
+		resp, err := s.executeApproval(context.Background(), agentApproval{
+			Method:     http.MethodPost,
+			Path:       "/api/terminals",
+			Body:       splitBody,
+			Pattern:    "POST /api/terminals",
+			Capability: argocli.WriteOwnWS,
+			Workspace:  ws2.ID,
+		})
+		if err != nil || resp.Status != http.StatusOK {
+			t.Fatalf("executeApproval(external hosted Agent in ws2): status=%d body=%s err=%v", resp.Status, resp.Body, err)
+		}
+		if ev := <-ackEvs; ev.Op != "terminal.split" || ev.WS != ws2.ID || ev.TargetTerminal != "hc-shared" || ev.Direction != "right" {
+			t.Fatalf("approved external Agent split event = %+v, want WS=%s TargetTerminal=hc-shared Direction=right", ev, ws2.ID)
+		}
+
+		// Cross-project and deeper-root splits remain rejected.
+		for _, bad := range []terminalRequest{
+			{WS: wsOther.ID, SourceTerminal: "hc-shared", SplitDirection: "right"},
+			{WS: ws2.ID, SourceTerminal: "hc-deep", SplitDirection: "right"},
+		} {
+			if _, err := s.createTerminalForCaller(context.Background(), bad); err == nil {
+				t.Fatalf("createTerminalForCaller(%+v) unexpectedly succeeded", bad)
+			}
 		}
 	})
 }

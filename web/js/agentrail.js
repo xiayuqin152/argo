@@ -891,7 +891,7 @@ export class AgentRail {
     if (!text) return;
     if (this.pane.agent) {
       this.close();
-      import('./delivery.js').then((m) => m.draftInsert(this.pane.id, text));
+      import('./delivery.js').then((m) => m.draftInsert(this.pane.id, text, this.pane.hostID));
       return;
     }
     const target = this.unmanagedTarget();

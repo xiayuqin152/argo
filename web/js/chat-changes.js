@@ -20,7 +20,7 @@ export function syncChatFeed(chat) {
     // A new CLI may create the transcript directory with its first write.
     // Retry the watch on that transition, even if the source didn't change.
     const { source, freshTranscript: fresh } = chat;
-    if (prev && prev.ws === ws && prev.id === id && prev.session === session && prev.source === source && prev.fresh === fresh) return;
+    if (prev && !host.feed?.retired && (host.pending || host.feed) && prev.ws === ws && prev.id === id && prev.session === session && prev.source === source && prev.fresh === fresh) return;
     host.panes.set(chat, { ws, id, session, source, fresh });
   } else {
     host.panes.delete(chat);

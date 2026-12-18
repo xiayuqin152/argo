@@ -53,7 +53,7 @@ function createSessionVault(leaf, ctx) {
   const resumeAll = h('button.btn.sm.primary', { type: 'button', onclick: async () => {
     resumeAll.disabled = true;
     try {
-      const runs = await pickEndedRuns(at.wsID, hostApi);
+      const runs = await pickEndedRuns(at.wsID, hostApi, undefined, { isCurrent: safe });
       if (!runs?.length || !safe()) return;
       const r = await hostApi.restoreEndedRun({ ws: at.wsID, runs });
       if (!safe()) return;

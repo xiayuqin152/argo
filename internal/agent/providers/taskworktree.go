@@ -633,9 +633,107 @@ func projectAdopted(path string) (bool, error) {
 	return adopted[paths.Canonical(path)], nil
 }
 
-// checkWorktreeChecksIdle refuses to reuse path while any task working there
-// has an Argo check in progress. CheckSettled also reports a vanished runner
-// as settled, so a crashed check does not block continuation forever.
+type checkClaim struct {
+	id   string
+	root string
+}
+
+// checkCheckoutRoot resolves the canonical checkout root for check overlap
+// comparisons. Callers invoke this only for unsettled checks so vanished
+// directories of settled tasks never cause extra work or errors.
+func checkCheckoutRoot(dir, recordedWriteRoot string) string {
+	if recordedWriteRoot != "" {
+		if canon := SessionDir(recordedWriteRoot); canon != "" {
+			return canon
+		}
+		return filepath.Clean(recordedWriteRoot)
+	}
+	if dir == "" {
+		return ""
+	}
+	phys := SessionDir(dir)
+	if phys == "" {
+		phys = filepath.Clean(dir)
+	}
+	if root, err := checkoutWriteRoot(phys); err == nil && root != "" {
+		return root
+	}
+	return phys
+}
+
+func taskCheckRoot(t TaskMeta) string {
+	return checkCheckoutRoot(t.Workdir, t.WriteRoot)
+}
+
+func newCheckClaim(t TaskMeta) checkClaim {
+	return checkClaim{id: t.ID, root: taskCheckRoot(t)}
+}
+
+func checkRootOverlapsTask(checkRoot string, next TaskMeta) bool {
+	if checkRoot == "" {
+		return false
+	}
+	if pathsOverlap(checkRoot, taskCheckRoot(next)) {
+		return true
+	}
+	if next.Autonomy != AutonomyReadonly {
+		for _, dir := range next.AddDirs {
+			if pathsOverlap(checkRoot, checkCheckoutRoot(dir, "")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchingCheckClaim(claims []checkClaim, next TaskMeta) string {
+	if len(claims) == 0 {
+		return ""
+	}
+	nextRoot := taskCheckRoot(next)
+	var addRoots []string
+	if next.Autonomy != AutonomyReadonly && len(next.AddDirs) > 0 {
+		addRoots = make([]string, 0, len(next.AddDirs))
+		for _, dir := range next.AddDirs {
+			addRoots = append(addRoots, checkCheckoutRoot(dir, ""))
+		}
+	}
+	for _, c := range claims {
+		if c.root == "" {
+			continue
+		}
+		if pathsOverlap(c.root, nextRoot) {
+			return c.id
+		}
+		for _, dir := range addRoots {
+			if pathsOverlap(c.root, dir) {
+				return c.id
+			}
+		}
+	}
+	return ""
+}
+
+// activeCheckForTask reports the ID of an ended task whose unsettled Argo check
+// overlaps next's checkout, or empty when no check holds next.
+func activeCheckForTask(tasks []TaskMeta, next TaskMeta) string {
+	var claims []checkClaim
+	for _, t := range tasks {
+		if t.ID == next.ID || !t.Ended() || t.Worktree != nil && t.Worktree.RemovedAt != nil {
+			continue
+		}
+		if !HasCheck(t) || CheckSettled(t) {
+			continue
+		}
+		claims = append(claims, newCheckClaim(t))
+	}
+	return matchingCheckClaim(claims, next)
+}
+
+// checkWorktreeChecksIdle refuses to reuse path while any task working in an
+// overlapping checkout has an Argo check in progress. CheckSettled also reports
+// a vanished runner as settled, so a crashed check does not block continuation
+// forever.
 //
 // A check that only waits for its slot would test the old code next to the
 // new writer, so a continuation of the same task family may go ahead: those
@@ -647,13 +745,47 @@ func checkWorktreeChecksIdle(path, family string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	clean := filepath.Clean(path)
+	return checkWorktreeChecksIdleTasks(tasks, TaskMeta{Workdir: path, Autonomy: AutonomyReadonly}, family)
+}
+
+func checkWorktreeChecksIdleTasks(tasks []TaskMeta, next TaskMeta, family string) ([]string, error) {
+	var nextRoot string
+	var addRoots []string
+	resolved := false
+	overlaps := func(t TaskMeta) bool {
+		if !resolved {
+			nextRoot = taskCheckRoot(next)
+			if next.Autonomy != AutonomyReadonly && len(next.AddDirs) > 0 {
+				addRoots = make([]string, 0, len(next.AddDirs))
+				for _, dir := range next.AddDirs {
+					addRoots = append(addRoots, checkCheckoutRoot(dir, ""))
+				}
+			}
+			resolved = true
+		}
+		checkRoot := taskCheckRoot(t)
+		if checkRoot == "" {
+			return false
+		}
+		if pathsOverlap(checkRoot, nextRoot) {
+			return true
+		}
+		for _, dir := range addRoots {
+			if pathsOverlap(checkRoot, dir) {
+				return true
+			}
+		}
+		return false
+	}
 	var queued []string
 	for _, t := range tasks {
-		if t.Worktree != nil && t.Worktree.RemovedAt != nil || filepath.Clean(t.Workdir) != clean {
+		if t.ID == next.ID || t.Worktree != nil && t.Worktree.RemovedAt != nil {
 			continue
 		}
 		if !HasCheck(t) || CheckSettled(t) {
+			continue
+		}
+		if !overlaps(t) {
 			continue
 		}
 		switch {

@@ -7150,11 +7150,12 @@ export function refreshAgentState() {
     if (flt && flt !== fp && flt.chat?.active && fltRef.visible?.(flt) && flt.unread?.()) markSeen(flt);
   }
 }
-export function visiblePane(key) {
+export function visiblePane(key, targetHostID = activeHostID()) {
   if (document.hidden) return false;
   const hostID = activeHostID();
   const floatPane = floating?.pane || null;
-  if (floatPane?.hostID === hostID && floatPane.key === key) return floating.visible(floatPane);
+  if (floatPane?.hostID === targetHostID && floatPane.key === key) return floating.visible(floatPane);
+  if (targetHostID !== hostID) return false;
   const ctxId = cur();
   if (pendingNewTab?.selected && pendingNewTab.ctx === ctxId) return false;
   const c = ctxId != null ? app.ui?.contexts?.[ctxId] : null;
@@ -8999,4 +9000,7 @@ bus.on('term-scheme', () => {
 });
 bus.on('terminal-renamed', (m) => { if (hostFocused(m.hostID)) applyTerminalTitle(m.hostID, m.terminal, m.title, m.pinned); });
 bus.on('file-dirty', () => renderTabs());
+const syncLiveChatFeeds = () => queueMicrotask(() => { for (const p of viewPanes()) if (p.chat?.canPoll?.()) p.chat.syncChatFeed?.(p.chat); });
+bus.on('host', syncLiveChatFeeds);
+bus.on('caps', syncLiveChatFeeds);
 export const paneOf = (termId, hostID = activeHostID()) => floating?.pane?.hostID === hostID && floating.pane.id === termId ? floating.pane : panes.bound(hostID).get(termKey(termId));

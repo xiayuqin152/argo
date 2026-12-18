@@ -1,11 +1,14 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 
+	"loom/internal/control"
 	"loom/internal/workspace"
 )
 
@@ -142,5 +145,91 @@ func TestWorktreeExternalCLIRefusesUnknownPath(t *testing.T) {
 	stranger := filepath.Join(t.TempDir(), "nowhere")
 	if err := worktreeExternalSet([]string{stranger, "--project", p.ID}, workspace.ExternalShown); err == nil {
 		t.Fatal("arbitrary path was accepted for show")
+	}
+}
+
+func TestWorktreeScanRootPathBeforeFlagAndHelp(t *testing.T) {
+	base, _, scanRoot, _, store, p1 := newExternalCLIFixture(t)
+
+	// Add a second project so --project is required when cwd is outside both repos.
+	repo2 := filepath.Join(base, "repo2")
+	if err := os.MkdirAll(repo2, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "-c", "user.email=t@example.com", "-c", "user.name=t", "-C", repo2, "init", "-q", "-b", "main")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init repo2: %v %s", err, out)
+	}
+	cmd = exec.Command("git", "-c", "user.email=t@example.com", "-c", "user.name=t", "-C", repo2, "commit", "--allow-empty", "-qm", "base")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git commit repo2: %v %s", err, out)
+	}
+	p2, _, err := store.CreateProject("p2", repo2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Documented `<dir> --project ID` and `<dir> --project=ID` forms must work for add/remove/rm,
+	// alongside flag-before-path order.
+	if err := worktreeScanRoot([]string{"add", scanRoot, "--project", p1.ID}); err != nil {
+		t.Fatalf("scan-root add <dir> --project ID: %v", err)
+	}
+	if got, err := store.GetProject(p1.ID); err != nil || len(got.ScanRoots) != 1 {
+		t.Fatalf("p1 scan roots after path-before-flag add: %+v %v", got, err)
+	}
+	if err := worktreeScanRoot([]string{"remove", scanRoot, "--project", p1.ID}); err != nil {
+		t.Fatalf("scan-root remove <dir> --project ID: %v", err)
+	}
+	if got, err := store.GetProject(p1.ID); err != nil || len(got.ScanRoots) != 0 {
+		t.Fatalf("p1 scan roots after path-before-flag remove: %+v %v", got, err)
+	}
+	if err := worktreeScanRoot([]string{"add", scanRoot, "--project=" + p2.ID}); err != nil {
+		t.Fatalf("scan-root add <dir> --project=ID: %v", err)
+	}
+	if got, err := store.GetProject(p2.ID); err != nil || len(got.ScanRoots) != 1 {
+		t.Fatalf("p2 scan roots after --project=ID add: %+v %v", got, err)
+	}
+	if err := worktreeScanRoot([]string{"rm", "--project", p2.ID, scanRoot}); err != nil {
+		t.Fatalf("scan-root rm --project ID <dir>: %v", err)
+	}
+	if got, err := store.GetProject(p2.ID); err != nil || len(got.ScanRoots) != 0 {
+		t.Fatalf("p2 scan roots after flag-before-path rm: %+v %v", got, err)
+	}
+
+	// Explicit help requests exit 0 without requiring workspace state.
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "empty-state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "empty-config"))
+	for _, args := range [][]string{
+		{"-h"},
+		{"--help"},
+		{"help"},
+		{"list", "-h"},
+		{"list", "--help"},
+		{"add", "-h"},
+		{"add", scanRoot, "--help"},
+		{"remove", scanRoot, "-h"},
+		{"rm", scanRoot, "--help"},
+	} {
+		err := worktreeScanRoot(args)
+		if err != nil && !errors.Is(err, flag.ErrHelp) {
+			t.Errorf("worktreeScanRoot(%v): unexpected err %v", args, err)
+		}
+		if code := commandExitCode(err); code != 0 {
+			t.Errorf("worktreeScanRoot(%v): exit %d, want 0", args, code)
+		}
+	}
+
+	// Missing action, unknown action, bad flag, and extra positional args stay exit 2.
+	for _, args := range [][]string{
+		nil,
+		{"unknown"},
+		{"list", "extra"},
+		{"add", "--project", p1.ID},
+		{"add", scanRoot, "extra", "--project", p1.ID},
+		{"add", scanRoot, "--no-such-flag"},
+	} {
+		if code := commandExitCode(worktreeScanRoot(args)); code != control.CodeUsage {
+			t.Errorf("worktreeScanRoot(%v): exit %d, want %d", args, code, control.CodeUsage)
+		}
 	}
 }

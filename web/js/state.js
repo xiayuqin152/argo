@@ -118,8 +118,9 @@ export const app = {
 // The identity that scopes per-host browser records (the Agent catalog, the
 // boot snapshot): the Mac shell's saved hostID, else loomd's health host;
 // empty until one is known, and then nothing is persisted.
-export function hostIdentity() {
-  return activeHostID() === 'self' ? app.pageHostName || '' : activeHostID();
+export function hostIdentity(hostID = activeHostID()) {
+  const h = hostID || activeHostID();
+  return h === 'self' ? app.pageHostName || '' : h;
 }
 // The focused workspace as a value, and the check an async continuation makes
 // before it writes page state: the host and workspace it started under must

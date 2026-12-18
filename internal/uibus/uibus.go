@@ -366,6 +366,10 @@ func (b *Bus) terminalWS(id, preferredWS string) (string, error) {
 }
 
 func (b *Bus) callerWorkspace(req control.Request) (string, error) {
+	return b.callerWorkspaceFor(req, "")
+}
+
+func (b *Bus) callerWorkspaceFor(req control.Request, preferredWS string) (string, error) {
 	if req.TaskRun != "" {
 		m, err := store.ManifestReadOnly(req.TaskRun)
 		if err != nil {
@@ -393,7 +397,7 @@ func (b *Bus) callerWorkspace(req control.Request) (string, error) {
 		}
 	}
 	if req.Terminal != "" && b.hasTerminalWS() {
-		ws, err := b.terminalWS(req.Terminal, "")
+		ws, err := b.terminalWS(req.Terminal, preferredWS)
 		if err != nil {
 			return "", failed("读取调用方终端（%s）失败：%v", req.Terminal, err)
 		}
@@ -668,13 +672,13 @@ func (b *Bus) terminalEdit(ctx context.Context, req control.Request) (any, error
 	if err := decode(req, &p); err != nil {
 		return nil, err
 	}
-	return b.editTerminal(ctx, req, p)
+	return b.editTerminal(ctx, req, p, "")
 }
 
 // SplitTerminal reuses the UI action after the HTTP creation route admitted
 // a user call or replayed the exact user-approved Agent request.
-func (b *Bus) SplitTerminal(ctx context.Context, caller control.Caller, id, direction string) (any, error) {
-	return b.editTerminal(ctx, control.Request{Method: "ui.terminal.split", Run: caller.Run, Terminal: caller.Terminal}, TerminalEditParams{ID: id, Direction: direction})
+func (b *Bus) SplitTerminal(ctx context.Context, caller control.Caller, ws, id, direction string) (any, error) {
+	return b.editTerminal(ctx, control.Request{Method: "ui.terminal.split", Run: caller.Run, Terminal: caller.Terminal}, TerminalEditParams{ID: id, Direction: direction}, ws)
 }
 
 // NewTerminal sends the original new event after the HTTP creation handler
@@ -686,7 +690,7 @@ func (b *Bus) NewTerminal(ctx context.Context, caller control.Caller, ws, cwd, t
 	return b.send(ctx, Event{Op: "terminal.new", WS: ws, Cwd: cwd, Title: title, Focus: focus}, control.Request{Run: caller.Run, Terminal: caller.Terminal})
 }
 
-func (b *Bus) editTerminal(ctx context.Context, req control.Request, p TerminalEditParams) (any, error) {
+func (b *Bus) editTerminal(ctx context.Context, req control.Request, p TerminalEditParams, preferredWS string) (any, error) {
 	if p.ID == "" {
 		return nil, usage("需要终端 ID")
 	}
@@ -699,11 +703,18 @@ func (b *Bus) editTerminal(ctx context.Context, req control.Request, p TerminalE
 	if !b.hasTerminalWS() {
 		return nil, failed("终端元数据不可用")
 	}
-	bound, err := b.callerWorkspace(req)
+	bound, err := b.callerWorkspaceFor(req, preferredWS)
 	if err != nil {
 		return nil, err
 	}
-	ws, err := b.terminalWS(p.ID, bound)
+	if bound != "" && preferredWS != "" && bound != preferredWS {
+		return nil, usage("目标终端不在调用方工作区")
+	}
+	targetPreferred := bound
+	if targetPreferred == "" {
+		targetPreferred = preferredWS
+	}
+	ws, err := b.terminalWS(p.ID, targetPreferred)
 	if err != nil {
 		return nil, err
 	}
@@ -712,6 +723,9 @@ func (b *Bus) editTerminal(ctx context.Context, req control.Request, p TerminalE
 	}
 	if bound != "" && bound != ws {
 		return nil, usage("目标终端不在调用方工作区")
+	}
+	if preferredWS != "" && ws != preferredWS {
+		return nil, usage("目标终端不在请求的工作区")
 	}
 	if _, err := b.store.Get(ws); err != nil {
 		return nil, err

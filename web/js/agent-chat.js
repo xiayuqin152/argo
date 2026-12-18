@@ -1615,7 +1615,7 @@ export class AgentChat {
     }
     if (!this.active && (this.preferred || (this.sessionMode && token && this.terminalToken !== token))) this.setActive(true);
     if (this.active) {
-      this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.renderApprovals();
+      this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.renderApprovals(); this.syncQueue();
       if (!this.loading && this.canPoll() && this.pollDelay > 1200) {
         const card = this.currentCard();
         if (card?.state === 'working' || !!card?.compacting) this.schedulePoll();
@@ -1753,7 +1753,11 @@ export class AgentChat {
     if (this.loading) this.dirtyTranscript = true;
     else this.schedulePoll(Math.max(0, this.nextTranscriptRead - Date.now()));
   }
-  canRender() { return this.canPoll() && activeHostID() === this.p.hostID && visiblePane(this.p.key); }
+  canRender() {
+    return this.canPoll() && (this.p.floating
+      ? visiblePane(this.p.key, this.p.hostID)
+      : activeHostID() === this.p.hostID && visiblePane(this.p.key));
+  }
   canPoll() { return !this.disposed && this.active && this.visible && !document.hidden; }
   schedulePoll() {
     this.syncChatFeed?.(this);

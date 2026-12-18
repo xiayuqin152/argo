@@ -1125,6 +1125,9 @@ func (s *Server) getTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if ws := r.URL.Query().Get("ws"); ws != "" && info.External && info.WS == "" {
+		info = s.resolveExternalTerminal(info, ws)
+	}
 	v := s.terminalViewCachedWithPID(ctx, info, pid, nil, time.Now().Add(listLoadWait))
 	if ctx.Err() == nil {
 		writeJSON(w, http.StatusOK, v)
@@ -1395,7 +1398,7 @@ func (s *Server) createTerminalForCaller(ctx context.Context, body terminalReque
 		if s.TerminalSplit == nil {
 			return nil, invalid("终端拆分 UI 不可用")
 		}
-		return s.TerminalSplit(ctx, from, body.SourceTerminal, body.SplitDirection)
+		return s.TerminalSplit(ctx, from, body.WS, body.SourceTerminal, body.SplitDirection)
 	}
 	if s.TerminalNew == nil {
 		return nil, invalid("新建终端 UI 不可用")

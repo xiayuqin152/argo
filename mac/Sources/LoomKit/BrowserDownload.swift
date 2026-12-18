@@ -8,6 +8,7 @@ import Foundation
 public enum BrowserAgentDownload {
     public static let maxFileBytes: Int64 = 200 * 1024 * 1024
     public static let revoked = "授权已撤销或已切换 workspace，下载已取消"
+    public static let cancelled = "下载已取消"
 
     /// Why the download must stop: the announced or received size is over
     /// the per-file limit.
@@ -18,5 +19,28 @@ public enum BrowserAgentDownload {
     /// The temp file name for WebKit's suggested name.
     public static func fileName(_ suggested: String) -> String {
         BrowserUploadFile.cleanName((suggested as NSString).lastPathComponent)
+    }
+
+    /// When `WKDownload.cancel(_:)` loses the async IPC race against
+    /// `downloadDidFinish(_:)`, decide the terminal state/error instead of
+    /// uploading or saving the already-cancelled/failed download.
+    public static func abortedFinishDisposition(
+        isAgent: Bool,
+        cancelled: Bool,
+        failure: String?
+    ) -> (state: String, error: String?)? {
+        guard cancelled || failure != nil else { return nil }
+        if isAgent {
+            return ("failed", failure ?? Self.cancelled)
+        }
+        if let failure {
+            return ("failed", failure)
+        }
+        return ("canceled", nil)
+    }
+
+    /// Error message when an in-flight Agent upload task is cancelled.
+    public static func uploadCancellationError(userCancelled: Bool) -> String {
+        userCancelled ? cancelled : revoked
     }
 }

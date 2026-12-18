@@ -27,6 +27,48 @@ final class BrowserUserDownloadTests: XCTestCase {
         XCTAssertEqual(BrowserDownloadSend.refusal(size: FileTransferRelay.maxFileBytes), nil)
         XCTAssertNotNil(BrowserDownloadSend.refusal(size: FileTransferRelay.maxFileBytes + 1))
     }
+
+    func testAbortedFinishDispositionAndUploadCancellationError() throws {
+        // Normal finishes proceed without an aborted disposition.
+        XCTAssertNil(BrowserAgentDownload.abortedFinishDisposition(isAgent: true, cancelled: false, failure: nil))
+        XCTAssertNil(BrowserAgentDownload.abortedFinishDisposition(isAgent: false, cancelled: false, failure: nil))
+
+        // Agent download cancelled by user before downloadDidFinish arrives.
+        let agentCancelled = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: true, cancelled: true, failure: nil))
+        XCTAssertEqual(agentCancelled.state, "failed")
+        XCTAssertEqual(agentCancelled.error, BrowserAgentDownload.cancelled)
+
+        // Agent download revoked or over-limit before downloadDidFinish arrives (failure wins over cancelled).
+        let agentRevoked = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: true, cancelled: false, failure: BrowserAgentDownload.revoked))
+        XCTAssertEqual(agentRevoked.state, "failed")
+        XCTAssertEqual(agentRevoked.error, BrowserAgentDownload.revoked)
+
+        let agentRevokedAndCancelled = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: true, cancelled: true, failure: BrowserAgentDownload.revoked))
+        XCTAssertEqual(agentRevokedAndCancelled.state, "failed")
+        XCTAssertEqual(agentRevokedAndCancelled.error, BrowserAgentDownload.revoked)
+
+        let agentOverLimit = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: true, cancelled: false, failure: "超过 200 MiB"))
+        XCTAssertEqual(agentOverLimit.state, "failed")
+        XCTAssertEqual(agentOverLimit.error, "超过 200 MiB")
+
+        // User download cancelled by user before downloadDidFinish arrives.
+        let userCancelled = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: false, cancelled: true, failure: nil))
+        XCTAssertEqual(userCancelled.state, "canceled")
+        XCTAssertNil(userCancelled.error)
+
+        // User download failed (e.g. quarantine mark failure) before downloadDidFinish arrives.
+        let userFailed = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: false, cancelled: false, failure: "无法把文件标记为下载文件"))
+        XCTAssertEqual(userFailed.state, "failed")
+        XCTAssertEqual(userFailed.error, "无法把文件标记为下载文件")
+
+        let userFailedAndCancelled = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: false, cancelled: true, failure: "无法把文件标记为下载文件"))
+        XCTAssertEqual(userFailedAndCancelled.state, "failed")
+        XCTAssertEqual(userFailedAndCancelled.error, "无法把文件标记为下载文件")
+
+        // In-flight Agent upload cancellation distinguishes user cancel from grant revoke.
+        XCTAssertEqual(BrowserAgentDownload.uploadCancellationError(userCancelled: true), BrowserAgentDownload.cancelled)
+        XCTAssertEqual(BrowserAgentDownload.uploadCancellationError(userCancelled: false), BrowserAgentDownload.revoked)
+    }
 }
 
 /// FT46-02: the web tabs the user closed, per workspace, newest first.

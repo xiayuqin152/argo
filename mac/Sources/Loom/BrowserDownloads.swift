@@ -52,6 +52,8 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     private let onAgentFile: ((BrowserDownloadNotice, URL) async throws -> Void)?
     /// Finished Agent downloads being streamed to the dev machine.
     private var uploads: [String: (workspace: String, dir: URL?, task: Task<Void, Never>)] = [:]
+    /// Agent uploads cancelled explicitly via the user's 「取消」 action.
+    private var cancelledUploads: Set<String> = []
     /// B-07: no save panel unless the user asked for one; B-08: where each
     /// finished user download is, for the row's actions.
     private let settings = BrowserDownloadSettings()
@@ -223,6 +225,20 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         let progress = download.progress
         let received = max(0, progress.completedUnitCount), total = max(entry.expected, progress.totalUnitCount)
         stopTimerIfIdle()
+        if let aborted = BrowserAgentDownload.abortedFinishDisposition(
+            isAgent: entry.agent != nil,
+            cancelled: entry.cancelled,
+            failure: entry.failure
+        ) {
+            sheetPrompts.abort(tag: entry.promptTag)
+            if entry.agent != nil {
+                Self.removeDir(entry.dir)
+            } else if let partial = entry.file {
+                try? FileManager.default.removeItem(at: partial)
+            }
+            emit(entry, state: aborted.state, received: received, total: total, error: aborted.error)
+            return
+        }
         if let workspace = entry.agent, let file = entry.file {
             finishAgent(entry, workspace: workspace, file: file, received: received, total: total)
             return
@@ -251,6 +267,10 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
             sheetPrompts.abort(tag: entry.promptTag)
             entry.download.cancel { _ in }
         }
+        if let upload = uploads.removeValue(forKey: id) {
+            cancelledUploads.insert(id)
+            upload.task.cancel()
+        }
     }
 
     /// The row's ✕: the page forgets it; so does this list.
@@ -272,16 +292,26 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         let task = Task { @MainActor [weak self] in
             defer { Self.removeDir(dir) }
             var failure: String?
+            var cancelled = false
             do {
+                try Task.checkCancellation()
                 guard let upload = self?.onAgentFile else { throw LoomError.message("本地浏览器连接已结束") }
                 try await upload(notice, file)
             } catch is CancellationError {
-                failure = BrowserAgentDownload.revoked
+                cancelled = true
             } catch {
-                failure = Task.isCancelled ? BrowserAgentDownload.revoked : "传到远程失败：\(error.localizedDescription)"
+                if Task.isCancelled {
+                    cancelled = true
+                } else {
+                    failure = "传到远程失败：\(error.localizedDescription)"
+                }
             }
             guard let self else { return }
             self.uploads[entry.id] = nil
+            let userCancelled = self.cancelledUploads.remove(entry.id) != nil
+            if cancelled {
+                failure = BrowserAgentDownload.uploadCancellationError(userCancelled: userCancelled)
+            }
             if let failure { self.emit(entry, state: "failed", received: size, total: size, error: failure) }
         }
         uploads[entry.id] = (workspace, dir, task)
@@ -306,7 +336,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         stopTimerIfIdle()
         if let entry, entry.agent != nil {
             Self.removeDir(entry.dir)
-            let cancelled = (error as NSError).code == NSURLErrorCancelled
+            let cancelled = entry.cancelled || (error as NSError).code == NSURLErrorCancelled
             emit(entry, state: "failed", received: max(0, entry.download.progress.completedUnitCount),
                  total: max(entry.expected, entry.download.progress.totalUnitCount),
                  error: entry.failure ?? (cancelled ? "下载已取消" : "网页下载失败：\(error.localizedDescription)"))
@@ -324,7 +354,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
             emit(entry, state: "canceled", received: max(0, entry.download.progress.completedUnitCount),
                  total: max(entry.expected, entry.download.progress.totalUnitCount))
         }
-        guard (error as NSError).code != NSURLErrorCancelled, let window else { return }
+        guard entry?.cancelled != true, (error as NSError).code != NSURLErrorCancelled, let window else { return }
         let alert = NSAlert()
         alert.messageText = "网页下载失败"
         alert.informativeText = error.localizedDescription
@@ -355,6 +385,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
             Self.removeDir(upload.dir)
         }
         uploads.removeAll()
+        cancelledUploads.removeAll()
     }
 
     private func startTimer() {

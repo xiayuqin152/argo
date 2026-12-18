@@ -224,10 +224,14 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 	env := []string{"GIT_INDEX_FILE=" + idx}
 	if opts.copyIndex {
 		// The seeded copy is the staged content: its tree is recorded before
-		// `git add -A` turns the copy into the working tree. Only an exact
-		// copy (or a repository without an index) counts; a torn or skipped
-		// copy leaves Index empty rather than recording a wrong staging area.
-		switch seedIndex(gitDir, idx) {
+		// `git add -A` turns the copy into the working tree. Only an exact,
+		// unlocked copy (or a repository without an index) counts for
+		// snap.Index; when index.lock is observed, snap.Index stays empty
+		// while the private index is still seeded so out-of-cone
+		// sparse-checkout entries and force-tracked ignored files are never
+		// dropped by `git add -A`.
+		res, seedErr := seedIndexCause(gitDir, idx)
+		switch res {
 		case seedCopied, seedMissing:
 			if opts.needIndexTree {
 				if tree, err := s.gitTextEnv(ctx, top, env, "-c", "core.splitIndex=false", "write-tree"); err == nil {
@@ -235,6 +239,24 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 				} else if ctx.Err() != nil {
 					return snap, ctx.Err()
 				}
+			}
+		case seedSkipped:
+			if !opts.allowBusy {
+				if reason := gitx.BusyReason(gitDir); reason != "" {
+					return snap, &busyError{Reason: reason}
+				}
+				var busy *busyError
+				if errors.As(seedErr, &busy) {
+					return snap, busy
+				}
+				return snap, fmt.Errorf("读取索引失败：%w", seedErr)
+			}
+			// opts.allowBusy: never fall back to an empty private index. Git
+			// replaces .git/index atomically by renaming index.lock over it,
+			// so copying the current index file preserves skip-worktree and
+			// force-tracked entries while leaving snap.Index empty.
+			if err := copyIndexFile(filepath.Join(gitDir, "index"), idx, true); err != nil {
+				return snap, fmt.Errorf("读取索引失败：%w", err)
 			}
 		}
 	}
@@ -929,58 +951,67 @@ func (s *Service) listRefs(ctx context.Context, dir, wsID string) ([]string, err
 	return names, nil
 }
 
+const indexLockBusyReason = "index.lock 存在，另一个 git 操作正在进行"
+
 // seedIndex copies the user's real index bytes into the private temporary
-// index. `git add -A` then only has to hash paths whose stat cache changed,
-// instead of re-hashing the whole work tree. The real index is only read.
-// A missing index (new repository) or a concurrent writer leaves the private
-// index empty, which has the same snapshot semantics at a higher cost.
+// index. `git add -A` then only has to hash paths whose stat cache changed
+// and preserves out-of-cone sparse-checkout entries and force-tracked ignored
+// files that do not reappear from an empty index. The real index is only read.
+// A missing index (new repository) returns seedMissing; a concurrent index.lock
+// or read failure removes dest and returns seedSkipped so callers never trust
+// it for snap.Index or fall back to an empty private index silently.
 type seedResult int
 
 const (
 	seedCopied  seedResult = iota // dest is a byte copy of the real index
 	seedMissing                   // the repository has no index file
-	seedSkipped                   // locked or unreadable: dest is empty
+	seedSkipped                   // locked or unreadable: dest was not seeded
 )
 
 func seedIndex(gitDir, dest string) seedResult {
+	res, _ := seedIndexCause(gitDir, dest)
+	return res
+}
+
+func seedIndexCause(gitDir, dest string) (seedResult, error) {
 	if _, err := os.Lstat(filepath.Join(gitDir, "index.lock")); err == nil {
-		return seedSkipped // a writer owns it now; do not race a torn read
+		return seedSkipped, &busyError{Reason: indexLockBusyReason} // a writer owns it now; do not race a torn read
 	}
 	src, err := os.Open(filepath.Join(gitDir, "index"))
 	if errors.Is(err, os.ErrNotExist) {
-		return seedMissing
+		return seedMissing, nil
 	}
 	if err != nil {
-		return seedSkipped
+		return seedSkipped, err
 	}
 	defer src.Close()
 	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return seedSkipped
+		return seedSkipped, err
 	}
 	_, copyErr := io.Copy(out, src)
 	closeErr := out.Close()
 	if copyErr != nil || closeErr != nil {
-		os.Remove(dest) // let git start from an empty index
-		return seedSkipped
+		os.Remove(dest)
+		return seedSkipped, errors.Join(copyErr, closeErr)
 	}
 	// A writer that took the lock while the bytes were copied may have
 	// renamed a new index in place; the copy is still one complete file,
 	// but only an unlocked index at the end proves nobody was mid-write.
 	if _, err := os.Lstat(filepath.Join(gitDir, "index.lock")); err == nil {
 		os.Remove(dest)
-		return seedSkipped
+		return seedSkipped, &busyError{Reason: indexLockBusyReason}
 	}
 	// git trusts an entry's stat data only when the entry is older than the
 	// index file; an entry written in the same timestamp tick as the index
 	// is "racily clean" and gets its content rehashed. A fresh copy would be
 	// newer than every entry and turn a same-size edit made in that tick
 	// into "unchanged", so the copy keeps the real index's mtime.
-	if keepIndexTime(src, dest) != nil {
+	if err := keepIndexTime(src, dest); err != nil {
 		os.Remove(dest)
-		return seedSkipped
+		return seedSkipped, err
 	}
-	return seedCopied
+	return seedCopied, nil
 }
 
 // keepIndexTime gives the copy dest the modification time of the index src

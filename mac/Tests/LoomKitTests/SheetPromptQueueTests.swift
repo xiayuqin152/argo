@@ -390,4 +390,145 @@ final class SheetPromptQueueTests: XCTestCase {
         XCTAssertTrue(hostActions.contains("if let controller = window.windowController as? LoomWindowController"))
         XCTAssertTrue(hostActions.contains("controller.presentAlert(alert, host: host, onFinish: onFinish)"))
     }
+
+    @MainActor
+    func testActiveHostSheetSerializesAndPreventsAbortedTabPromptFromPresenting() async {
+        let queue = SheetPromptQueue<String>()
+        let hostA = UUID(), ctrlA = UUID(), tab1 = UUID()
+        var hostSheetHandle: SheetPromptQueue<String>.Handle?
+        var tabPromptPresented = false
+
+        // PairingSheet / HostEditor active via LoomWindowController.presentSheet.
+        let hostSheet = Task { @MainActor in
+            await queue.run(
+                tag: hostA,
+                cancelledResponse: "abort",
+                present: { hostSheetHandle = $0 },
+                dismiss: {}
+            )
+        }
+        while hostSheetHandle == nil { await Task.yield() }
+
+        // Background tab JS alert queues behind HostActions sheet instead of entering AppKit's queue.
+        let tabPrompt = Task { @MainActor in
+            await queue.run(
+                tags: [hostA, ctrlA, tab1],
+                cancelledResponse: "abort",
+                present: { _ in tabPromptPresented = true },
+                dismiss: {}
+            )
+        }
+        await Task.yield()
+        XCTAssertFalse(tabPromptPresented)
+
+        // Tab closes/navigates before HostActions sheet dismisses.
+        queue.abort(tag: tab1)
+        let tabResult = await tabPrompt.value
+        XCTAssertEqual(tabResult, "abort")
+        XCTAssertFalse(tabPromptPresented)
+
+        hostSheetHandle?.finish("done")
+        let hostResult = await hostSheet.value
+        XCTAssertEqual(hostResult, "done")
+        XCTAssertFalse(tabPromptPresented, "aborted tab prompt must never appear as an orphaned sheet")
+    }
+
+    @MainActor
+    func testQueuedHostPairingSheetAbortsOnConfirmRemoveAndFreesSlot() async {
+        let queue = SheetPromptQueue<String>()
+        let hostA = UUID()
+        var confirmHandle: SheetPromptQueue<String>.Handle?
+        var pairingPresented = false
+        var slotOccupied = false
+        var addHandle: SheetPromptQueue<String>.Handle?
+
+        let confirmRemove = Task { @MainActor in
+            await queue.run(
+                tag: hostA,
+                cancelledResponse: "abort",
+                present: { confirmHandle = $0 },
+                dismiss: {},
+                onFinish: { answer in
+                    if answer == "delete" {
+                        queue.abort(tag: hostA)
+                    }
+                }
+            )
+        }
+        while confirmHandle == nil { await Task.yield() }
+
+        // Status-bar pairHost(hostA) queues behind confirmRemove tagged with hostA.
+        slotOccupied = true
+        let queuedPair = Task { @MainActor in
+            let response = await queue.run(
+                tag: hostA,
+                cancelledResponse: "abort",
+                present: { _ in pairingPresented = true },
+                dismiss: {},
+                onFinish: { _ in slotOccupied = false }
+            )
+            if response == "abort" { slotOccupied = false }
+            return response
+        }
+        await Task.yield()
+        XCTAssertFalse(pairingPresented)
+
+        confirmHandle?.finish("delete")
+        let confirmResult = await confirmRemove.value
+        let pairResult = await queuedPair.value
+        XCTAssertEqual(confirmResult, "delete")
+        XCTAssertEqual(pairResult, "abort")
+        XCTAssertFalse(pairingPresented, "deleted host's queued pairing sheet must never present")
+        XCTAssertFalse(slotOccupied, "aborted queued host sheet must clear HostActions sheet slot")
+
+        // Subsequent untagged sheet (e.g. add new host) presents normally.
+        let addHost = Task { @MainActor in
+            await queue.run(
+                tag: nil,
+                cancelledResponse: "abort",
+                present: { addHandle = $0 },
+                dismiss: {}
+            )
+        }
+        while addHandle == nil { await Task.yield() }
+        addHandle?.finish("done")
+        let addResult = await addHost.value
+        XCTAssertEqual(addResult, "done")
+    }
+
+    func testHostActionsPresentRoutesThroughWindowSheetPromptQueue() throws {
+        let window = try LoomSource.read("LoomWindow.swift")
+        let unbind = try LoomSource.slice(window, from: "func unbind(_ id: UUID)", to: "private func installCallbacks(")
+        let abortInUnbind = try XCTUnwrap(unbind.range(of: "sheetPrompts.abort(tag: id)"))
+        let removeBound = try XCTUnwrap(unbind.range(of: "guard let session = bound.removeValue(forKey: id) else { return }"))
+        XCTAssertLessThan(abortInUnbind.lowerBound, removeBound.lowerBound,
+                          "unbind must abort host-tagged prompts even if the host is not currently bound")
+
+        let presentSheet = try LoomSource.slice(window, from: "func presentSheet(", to: "// MARK: NSWindowDelegate")
+        XCTAssertTrue(presentSheet.contains("sheetPrompts.run("), presentSheet)
+        XCTAssertTrue(presentSheet.contains("tag: host"), presentSheet)
+        XCTAssertTrue(presentSheet.contains("window.beginSheet(panel)"), presentSheet)
+        XCTAssertTrue(presentSheet.contains("parent.endSheet(panel, returnCode: .abort)"), presentSheet)
+        XCTAssertTrue(presentSheet.contains("onFinish: onFinish"), presentSheet)
+
+        let actions = try LoomSource.read("HostActions.swift")
+        let pairAction = try LoomSource.slice(actions, from: "private func pair(existing:", to: "private func edit(")
+        XCTAssertTrue(pairAction.contains("present(on: window, host: existing?.id)"), pairAction)
+
+        let editAction = try LoomSource.slice(actions, from: "private func edit(", to: "private func presentAlert(")
+        XCTAssertTrue(editAction.contains("present(on: window, host: host.id)"), editAction)
+        XCTAssertTrue(editAction.contains("guard let self, let window, let current = HostStore.shared.host(host.id) else { return }"), editAction)
+        XCTAssertFalse(editAction.contains("HostStore.shared.host(host.id) ?? host"),
+                       "HostEditor repair must not resurrect a deleted host")
+
+        let presentBody = try LoomSource.slice(actions, from: "private func present<Content: View>(", to: "private func dismissSheet(")
+        let controllerBranch = try XCTUnwrap(presentBody.range(of: "if let controller = window.windowController as? LoomWindowController"))
+        let controllerCall = try XCTUnwrap(presentBody.range(of: "controller.presentSheet(created, host: host)"))
+        let fallbackBegin = try XCTUnwrap(presentBody.range(of: "window.beginSheet(created) {"))
+        XCTAssertLessThan(controllerBranch.lowerBound, controllerCall.lowerBound)
+        XCTAssertLessThan(controllerCall.lowerBound, fallbackBegin.lowerBound,
+                          "direct window.beginSheet must remain only as the non-LoomWindowController fallback")
+        XCTAssertTrue(presentBody.contains("if let host, HostStore.shared.host(host) == nil"), presentBody)
+        XCTAssertTrue(presentBody.contains("finishSheet(id: id, runAfterDismiss: response != .abort)"), presentBody)
+    }
 }

@@ -255,6 +255,7 @@ export function openTabSearch(anchor, rows) {
     paint({ resetSel: true });
   });
   ul.addEventListener('mousemove', (e) => {
+    if (!dialog.isTop() || menuOpen()) return;
     const target = eventTargetEl(e.target);
     const li = target?.closest?.('li[role="option"]');
     if (!li || target.closest?.('button') !== null) return;
@@ -262,6 +263,7 @@ export function openTabSearch(anchor, rows) {
     if (i >= 0 && i < optionEls.length && optionEls[i] === li && i !== sel) setSel(i, false);
   });
   ul.addEventListener('click', (e) => {
+    if (!dialog.isTop() || menuOpen()) return;
     const target = eventTargetEl(e.target);
     const li = target?.closest?.('li[role="option"]');
     if (!li) return;

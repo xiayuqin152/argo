@@ -1940,6 +1940,7 @@ input[type="checkbox"]:not(.sr-only):not([role="switch"]) { -webkit-appearance: 
 /* Searchable 「更多标签」 list: a compact palette anchored at the strip. */
 .tbs { position: fixed; z-index: 1000; width: min(380px, calc(100vw - 12px)); max-height: 70vh; display: flex; flex-direction: column;
   background: var(--popover); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-floating); overflow: hidden; }
+.tbs:has(~ .backdrop), .tbs:has(~ .usage-backdrop), .tbs:has(~ .monitor-backdrop) { z-index: 850; }
 .tbs-head { display: flex; align-items: center; gap: 8px; padding: 0 10px; height: 40px; border-bottom: 1px solid var(--border); color: var(--muted-foreground); }
 .tbs-head svg { width: 15px; height: 15px; flex: none; }
 .tbs-input { flex: 1; min-width: 0; height: 100%; background: transparent; border: 0; font-size: var(--fs-lg); color: var(--foreground); }
