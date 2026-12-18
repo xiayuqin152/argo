@@ -762,6 +762,132 @@ final class LocalRuntimeStarterTests: XCTestCase {
         XCTAssertEqual(endpoint.port, 34567)
     }
 
+    func testSupervisedMissingOrInvalidServePortDoesNotForcePreferredPort() async throws {
+        final class PortBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _startedPort: Int?
+            private var _chosenPreferred: [Int?] = []
+            private var _reservedPorts: [Int] = []
+
+            var startedPort: Int? { lock.withLock { _startedPort } }
+            func setStartedPort(_ port: Int) { lock.withLock { _startedPort = port } }
+            var chosenPreferred: [Int?] { lock.withLock { _chosenPreferred } }
+            func recordChosen(_ preferred: Int?) { lock.withLock { _chosenPreferred.append(preferred) } }
+            var reservedPorts: [Int] { lock.withLock { _reservedPorts } }
+            func recordReserved(_ port: Int) { lock.withLock { _reservedPorts.append(port) } }
+        }
+
+        // 1. preferredPort: 0 (e.g. fresh LoomHost.local().localPort) with running supervisor
+        //    and missing/zero serve.port must not fail with missing loopback port or invoke portReserver.
+        for (servePort, reason) in [(nil as Int?, "process_gone" as String?), (nil, nil), (0, "process_gone")] {
+            let fixture = try RuntimeFixture()
+            let paths = fixture.paths()
+            try fixture.makeToken(paths)
+            try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data().write(to: paths.link)
+            let bundle = try await fixture.bundle()
+            let box = PortBox()
+            let runner = RecordingRunner { call in
+                if call.arguments == ["version", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+                }
+                if call.arguments == ["status", "--json"] {
+                    if let port = box.startedPort {
+                        return LocalRuntimeCommandResult(exitCode: 0,
+                            stdout: statusJSON(running: true, verified: true, port: port, supervisorRunning: true),
+                            stderr: "")
+                    }
+                    return LocalRuntimeCommandResult(exitCode: 0,
+                        stdout: statusJSON(running: false, verified: false, port: servePort,
+                                           reason: reason, supervisorRunning: true),
+                        stderr: "")
+                }
+                if call.arguments.starts(with: ["serve", "--local", "--daemon", "--port"]),
+                   let port = Int(call.arguments[4]) {
+                    box.setStartedPort(port)
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected \(call.arguments)")
+            }
+            let starter = LocalRuntimeStarter(
+                paths: paths, bundle: bundle, runner: runner,
+                healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                portChooser: { preferred in
+                    box.recordChosen(preferred)
+                    return 34588
+                },
+                portReserver: { port in
+                    box.recordReserved(port)
+                    XCTFail("portReserver must not be invoked when serve.port is missing/invalid")
+                    return false
+                }
+            )
+            let endpoint = try await starter.start(preferredPort: 0, baseEnvironment: [:])
+            XCTAssertEqual(endpoint.port, 34588)
+            XCTAssertEqual(box.startedPort, 34588)
+            XCTAssertEqual(box.chosenPreferred, [nil], "invalid preferredPort 0 must be sanitized to nil")
+            XCTAssertEqual(box.reservedPorts, [])
+        }
+
+        // 2. Non-zero preferredPort that is in excludedPorts must not be forced when serve.port is nil.
+        for (reason, chooserReturnsExcluded) in [("process_gone" as String?, false), (nil, false), ("process_gone", true)] {
+            let fixture = try RuntimeFixture()
+            let paths = fixture.paths()
+            try fixture.makeToken(paths)
+            try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data().write(to: paths.link)
+            let bundle = try await fixture.bundle()
+            let box = PortBox()
+            let runner = RecordingRunner { call in
+                if call.arguments == ["version", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+                }
+                if call.arguments == ["status", "--json"] {
+                    if let port = box.startedPort {
+                        return LocalRuntimeCommandResult(exitCode: 0,
+                            stdout: statusJSON(running: true, verified: true, port: port, supervisorRunning: true),
+                            stderr: "")
+                    }
+                    return LocalRuntimeCommandResult(exitCode: 0,
+                        stdout: statusJSON(running: false, verified: false, port: nil,
+                                           reason: reason, supervisorRunning: true),
+                        stderr: "")
+                }
+                if call.arguments.starts(with: ["serve", "--local", "--daemon", "--port"]),
+                   let port = Int(call.arguments[4]) {
+                    box.setStartedPort(port)
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected \(call.arguments)")
+            }
+            let starter = LocalRuntimeStarter(
+                paths: paths, bundle: bundle, runner: runner,
+                healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                excludedPorts: [34567],
+                portChooser: { preferred in
+                    box.recordChosen(preferred)
+                    return chooserReturnsExcluded ? (preferred ?? 34567) : 34589
+                },
+                portReserver: { port in
+                    box.recordReserved(port)
+                    XCTFail("portReserver must not be invoked when serve.port is nil")
+                    return false
+                }
+            )
+            let endpoint = try await starter.start(preferredPort: 34567, baseEnvironment: [:])
+            XCTAssertEqual(box.reservedPorts, [])
+            XCTAssertEqual(box.chosenPreferred, [34567])
+            XCTAssertNotEqual(endpoint.port, 34567, "excluded preferredPort must not be forced")
+            XCTAssertTrue((1...65535).contains(endpoint.port))
+            if !chooserReturnsExcluded {
+                XCTAssertEqual(endpoint.port, 34589)
+            }
+            XCTAssertEqual(box.startedPort, endpoint.port)
+        }
+    }
+
     func testVersionUpgradeInstallsStopsThenStartsWithLink() async throws {
         let fixture = try RuntimeFixture()
         let paths = fixture.paths()

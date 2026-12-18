@@ -16,6 +16,7 @@ private final class MockLegacyStore: @unchecked Sendable {
     private var _readCalls: [(id: UUID, kind: LocalCredentialStore.Kind, interactive: Bool)] = []
     private var _deleteCalls: [(id: UUID, kind: LocalCredentialStore.Kind)] = []
     var onRead: (@Sendable (_ id: UUID, _ kind: LocalCredentialStore.Kind, _ interactive: Bool) -> Void)?
+    var onDelete: (@Sendable (_ id: UUID, _ kind: LocalCredentialStore.Kind) -> Void)?
     var readBeforeHook = false
 
     private func key(_ id: UUID, _ kind: LocalCredentialStore.Kind) -> String {
@@ -74,6 +75,8 @@ private final class MockLegacyStore: @unchecked Sendable {
     }
 
     func delete(_ id: UUID, _ kind: LocalCredentialStore.Kind) {
+        let hook = lock.withLock { onDelete }
+        hook?(id, kind)
         lock.withLock {
             _deleteCalls.append((id, kind))
             let k = key(id, kind)
@@ -598,6 +601,155 @@ final class LocalCredentialStoreTests: XCTestCase {
         }
         let resolvedSaveMissing = try store.read(hostSaveMissing, kind: .gateway, validate: GatewayCredential.validToken)
         XCTAssertEqual(resolvedSaveMissing, validGatewayToken2)
+
+        // Case 3: readNonInteractive also honors concurrent delete during legacyRead.
+        let hostDeleteNonInteractive = UUID()
+        legacy.seed(validTailcatAddress, for: hostDeleteNonInteractive, kind: .tailcat)
+        legacy.readBeforeHook = true
+        legacy.onRead = { id, _, _ in
+            if id == hostDeleteNonInteractive {
+                store.delete(hostDeleteNonInteractive, kind: .tailcat)
+            }
+        }
+        let resolvedBGDelete = store.readNonInteractive(
+            hostDeleteNonInteractive, kind: .tailcat, validate: TailcatCode.validAddress
+        )
+        XCTAssertEqual(resolvedBGDelete.access, .missing)
+        XCTAssertNil(resolvedBGDelete.token)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL(for: hostDeleteNonInteractive, kind: .tailcat).path))
+    }
+
+    func testConcurrentReadCannotResurrectCredentialDuringDelete() throws {
+        final class OnceFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fired = false
+            func claim() -> Bool {
+                lock.withLock {
+                    if fired { return false }
+                    fired = true
+                    return true
+                }
+            }
+        }
+
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let credDir = root.appendingPathComponent(".loom-credentials", isDirectory: true)
+
+        // Case 1: Legacy-only entry exists; delete pauses upon entering legacyDelete
+        // while a concurrent interactive read runs. After delete finishes, no local
+        // credential file may remain resurrected on disk.
+        do {
+            let legacy = MockLegacyStore()
+            let hostID = UUID()
+            legacy.seed(validGatewayToken, for: hostID, kind: .gateway)
+            let store = makeStore(directory: credDir, legacy: legacy)
+
+            let enteredLegacyDelete = DispatchSemaphore(value: 0)
+            let allowLegacyDelete = DispatchSemaphore(value: 0)
+            let deleteDone = DispatchSemaphore(value: 0)
+            let pausedOnce = OnceFlag()
+            legacy.onDelete = { id, kind in
+                guard id == hostID, kind == .gateway, pausedOnce.claim() else { return }
+                enteredLegacyDelete.signal()
+                _ = allowLegacyDelete.wait(timeout: .now() + 5)
+            }
+
+            DispatchQueue.global().async {
+                store.delete(hostID, kind: .gateway)
+                deleteDone.signal()
+            }
+
+            XCTAssertEqual(enteredLegacyDelete.wait(timeout: .now() + 5), .success)
+            _ = try store.read(hostID, kind: .gateway, validate: GatewayCredential.validToken)
+            allowLegacyDelete.signal()
+            XCTAssertEqual(deleteDone.wait(timeout: .now() + 5), .success)
+
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: store.fileURL(for: hostID, kind: .gateway).path),
+                "concurrent read during delete must not leave a resurrected local file on disk"
+            )
+            XCTAssertNil(legacy.value(for: hostID, kind: .gateway))
+            XCTAssertNil(try store.read(hostID, kind: .gateway, validate: GatewayCredential.validToken))
+            XCTAssertEqual(store.readNonInteractive(hostID, kind: .gateway, validate: GatewayCredential.validToken).access, .missing)
+        }
+
+        // Case 2: Both local file and legacy entry exist; delete must run legacyDelete
+        // before removing the local file, so a concurrent readNonInteractive neither
+        // falls back to legacy nor resurrects the deleted file on disk.
+        do {
+            let legacy = MockLegacyStore()
+            let hostID = UUID()
+            let store = makeStore(directory: credDir, legacy: legacy)
+            try store.save(validGatewayToken, for: hostID, kind: .gateway)
+            legacy.seed(validGatewayToken, for: hostID, kind: .gateway)
+
+            let enteredLegacyDelete = DispatchSemaphore(value: 0)
+            let allowLegacyDelete = DispatchSemaphore(value: 0)
+            let deleteDone = DispatchSemaphore(value: 0)
+            let pausedOnce = OnceFlag()
+            legacy.onDelete = { id, kind in
+                guard id == hostID, kind == .gateway, pausedOnce.claim() else { return }
+                enteredLegacyDelete.signal()
+                _ = allowLegacyDelete.wait(timeout: .now() + 5)
+            }
+
+            DispatchQueue.global().async {
+                store.delete(hostID, kind: .gateway)
+                deleteDone.signal()
+            }
+
+            XCTAssertEqual(enteredLegacyDelete.wait(timeout: .now() + 5), .success)
+            _ = store.readNonInteractive(hostID, kind: .gateway, validate: GatewayCredential.validToken)
+            allowLegacyDelete.signal()
+            XCTAssertEqual(deleteDone.wait(timeout: .now() + 5), .success)
+
+            XCTAssertEqual(legacy.readCount, 0, "local file must remain intact until legacyDelete completes")
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: store.fileURL(for: hostID, kind: .gateway).path),
+                "concurrent readNonInteractive during delete must not resurrect local file on disk"
+            )
+            XCTAssertNil(legacy.value(for: hostID, kind: .gateway))
+            XCTAssertEqual(store.readNonInteractive(hostID, kind: .gateway, validate: GatewayCredential.validToken).access, .missing)
+            XCTAssertNil(try store.read(hostID, kind: .gateway, validate: GatewayCredential.validToken))
+        }
+
+        // Case 3: Legacy-only Tailcat entry exists; concurrent readNonInteractive during
+        // delete must not leave a resurrected .tailcat.cred file on disk.
+        do {
+            let legacy = MockLegacyStore()
+            let hostID = UUID()
+            legacy.seed(validTailcatAddress, for: hostID, kind: .tailcat)
+            let store = makeStore(directory: credDir, legacy: legacy)
+
+            let enteredLegacyDelete = DispatchSemaphore(value: 0)
+            let allowLegacyDelete = DispatchSemaphore(value: 0)
+            let deleteDone = DispatchSemaphore(value: 0)
+            let pausedOnce = OnceFlag()
+            legacy.onDelete = { id, kind in
+                guard id == hostID, kind == .tailcat, pausedOnce.claim() else { return }
+                enteredLegacyDelete.signal()
+                _ = allowLegacyDelete.wait(timeout: .now() + 5)
+            }
+
+            DispatchQueue.global().async {
+                store.delete(hostID, kind: .tailcat)
+                deleteDone.signal()
+            }
+
+            XCTAssertEqual(enteredLegacyDelete.wait(timeout: .now() + 5), .success)
+            _ = store.readNonInteractive(hostID, kind: .tailcat, validate: TailcatCode.validAddress)
+            allowLegacyDelete.signal()
+            XCTAssertEqual(deleteDone.wait(timeout: .now() + 5), .success)
+
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: store.fileURL(for: hostID, kind: .tailcat).path),
+                "concurrent readNonInteractive during delete must not resurrect tailcat credential file"
+            )
+            XCTAssertNil(legacy.value(for: hostID, kind: .tailcat))
+            XCTAssertEqual(store.readNonInteractive(hostID, kind: .tailcat, validate: TailcatCode.validAddress).access, .missing)
+            XCTAssertNil(try store.read(hostID, kind: .tailcat, validate: TailcatCode.validAddress))
+        }
     }
 
     // MARK: - DeviceTokenStore & TailcatCredentialStore roundtrip

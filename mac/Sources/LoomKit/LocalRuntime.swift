@@ -487,9 +487,10 @@ public actor LocalRuntimeStarter {
             throw refusal
         }
 
-        let preferred = status.serve?.port ?? preferredPort
-        let supervised = status.serve != nil && status.supervisor?.running == true
-        let existingPort = (wasRunning || supervised) ? preferred : nil
+        let servePort = status.serve?.port.flatMap { (1...65535).contains($0) ? $0 : nil }
+        let preferred = servePort ?? preferredPort.flatMap { (1...65535).contains($0) ? $0 : nil }
+        let supervised = servePort != nil && status.supervisor?.running == true
+        let existingPort = (wasRunning || supervised) ? servePort : nil
         let reserved = existingPort.map(portReserver) ?? false
 
         // A replacement may already be at the target build. Recheck it once
