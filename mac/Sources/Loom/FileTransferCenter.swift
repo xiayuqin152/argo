@@ -39,11 +39,11 @@ final class FileTransferCenter {
         for item in active.values where item.source == host || item.target == host { item.task.cancel() }
     }
 
-    func handle(_ type: String, body: [String: Any], host: UUID, reply: @escaping ([String: Any]) -> Void) {
+    func handle(_ type: String, body: [String: Any], host: UUID?, reply: @escaping ([String: Any]) -> Void) {
         switch type {
         case "fileDrag":
             offers = offers.filter { $0.value.valid() }
-            guard connections[host] != nil, let id = (body["drag"] as? String).flatMap(UUID.init(uuidString:)),
+            guard let host, connections[host] != nil, let id = (body["drag"] as? String).flatMap(UUID.init(uuidString:)),
                   let objects = body["files"] as? [[String: Any]],
                   let data = try? JSONSerialization.data(withJSONObject: objects),
                   let files = try? JSONDecoder().decode([RemoteTransferFile].self, from: data),
@@ -57,6 +57,10 @@ final class FileTransferCenter {
                 var message = message
                 message["id"] = id.uuidString.lowercased()
                 reply(message)
+            }
+            guard let host else {
+                send(["phase": "error", "error": "目标主机不可用或已移除，请重新拖拽"])
+                return
             }
             guard let sourceID = (body["source"] as? String).flatMap(UUID.init(uuidString:)),
                   let drag = (body["drag"] as? String).flatMap(UUID.init(uuidString:)),
@@ -93,7 +97,7 @@ final class FileTransferCenter {
             }
             active[id] = Active(source: sourceID, target: host, task: task)
         case "fileTransferCancel":
-            if let id = (body["id"] as? String).flatMap(UUID.init(uuidString:)), let job = active[id], job.target == host {
+            if let host, let id = (body["id"] as? String).flatMap(UUID.init(uuidString:)), let job = active[id], job.target == host {
                 job.task.cancel()
             }
         default: break

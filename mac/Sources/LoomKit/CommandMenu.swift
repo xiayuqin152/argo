@@ -151,6 +151,12 @@ public enum CommandMenu {
         file + edit + go + view + agent + tabs + panes + [closeTab, settings]
     }
 
+    /// All command ids accepted by user shortcut overrides, including the
+    /// Help menu items (`keyboardShortcuts`, `userGuide`) and hidden aliases.
+    public static var overridableIds: Set<String> {
+        Set(all.map(\.id)).union(aliases.map(\.id)).union(help.map(\.id))
+    }
+
     /// One evaluation synchronizes the visible native browser pane before a
     /// command can close it. A stale/other-workspace context consumes the key
     /// without falling back to closing the window or a previously focused PTY.
