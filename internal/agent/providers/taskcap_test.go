@@ -2,10 +2,12 @@ package providers
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1094,4 +1096,496 @@ exec "`+realRunner+`" "$@"`)
 			t.Fatalf("drainQueueFromCheck leaked %s into child process:\n%s", leaked, logText)
 		}
 	}
+}
+
+// Regression for taskcap-mutation-runner-pid-ancestry-bypass: on hosts without
+// systemd user scopes, active mutation runners (t.Mutation.RunnerPID/RunnerStart)
+// must stay indexed in taskCapIndex and taskProcessOwners, settle cleanly on
+// finish or crash, stay independent of concurrent checks, and fail closed in
+// brokenCallerError when meta.json is damaged.
+func TestTaskCapEnforcesPIDAncestryDuringActiveMutation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	taskCapIdx.clear()
+	origScope := scopeProbe
+	origGuard := taskDirMtimeGuard
+	origMetaGuard := taskMetaMtimeGuard
+	scopeProbe = func() string { return "no systemd scope" }
+	taskDirMtimeGuard = 0
+	taskMetaMtimeGuard = 0
+	t.Cleanup(func() {
+		scopeProbe = origScope
+		taskDirMtimeGuard = origGuard
+		taskMetaMtimeGuard = origMetaGuard
+		taskCapIdx.clear()
+	})
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("\x7fELF native"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	startSleeper := func() *exec.Cmd {
+		t.Helper()
+		cmd := exec.Command("sleep", "60")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+		})
+		return cmd
+	}
+
+	me := os.Getpid()
+	myStart := ProcessStart(me)
+	done := time.Now().UTC()
+	lvl3 := 3
+	// Use TaskFailed (not just reported_done) because MutationUnavailable allows
+	// mutation checks on any ended worktree task.
+	mutTask := TaskMeta{
+		ID: "l3-mutating", ProtocolVersion: TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Profile: "Claude Code",
+		Autonomy: AutonomyWorkspace, Level: &lvl3, Run: "run-mut",
+		Status: TaskFailed, Created: done, Finished: &done, Workdir: dir,
+		PID: exitedTaskPID(t), ProcessStart: "stale-cli",
+		RunnerPID: exitedTaskPID(t), RunnerStart: "stale-runner",
+		CheckSpec: &TaskCheckSpec{Command: "sh tests/check.sh", Source: CheckSourceTask},
+		Mutation: &TaskMutation{
+			State: MutationRunning, Command: "sh tests/check.sh",
+			RunnerPID: me, RunnerStart: myStart,
+		},
+	}
+	writeTaskRecord(t, mutTask)
+	t.Setenv("LOOM_TASK_ID", "")
+
+	// TaskCapOf, ResolveTaskPeer, TaskCallerOf, TaskExecutionFromPeer, and TaskRunIdentity
+	// must all attribute me to l3-mutating via Mutation.RunnerPID alone.
+	level, from, err := TaskCapOf(me, "")
+	if err != nil || level != AutonomyWorkspace || from != "l3-mutating" {
+		t.Fatalf("TaskCapOf during active mutation = (%q, %q, %v), want (workspace, l3-mutating, nil)", level, from, err)
+	}
+	peer := ResolveTaskPeer(me, "", false)
+	if peer.CapErr != nil || peer.CallerErr != nil || !peer.HasCaller || peer.CallerID != "l3-mutating" || peer.CallerRun != "run-mut" || peer.CapLevel != AutonomyWorkspace {
+		t.Fatalf("ResolveTaskPeer during active mutation = %+v", peer)
+	}
+	caller, err := TaskCallerOf(me)
+	if err != nil || caller == nil || caller.ID != "l3-mutating" || caller.Run != "run-mut" {
+		t.Fatalf("TaskCallerOf during active mutation = (%+v, %v)", caller, err)
+	}
+	execTask, ok, err := TaskExecutionFromPeer(me)
+	if err != nil || !ok || execTask.ID != "l3-mutating" {
+		t.Fatalf("TaskExecutionFromPeer during active mutation = (%+v, %v, %v)", execTask, ok, err)
+	}
+	if run, err := TaskRunIdentity(me, "", ""); err != nil || run != "run-mut" {
+		t.Fatalf("TaskRunIdentity during active mutation = (%q, %v), want run-mut", run, err)
+	}
+	if _, err := TaskRunIdentity(me, "other-run", ""); err == nil {
+		t.Fatal("TaskRunIdentity allowed foreign --run during active mutation")
+	}
+
+	// L3 delegation and autonomy cap must block child launches from inside the mutation runner.
+	tasks, err := ListTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkTaskDelegation(taskProcessOwners(me, tasks)); err == nil || !strings.Contains(err.Error(), "L3 cannot start or continue tasks") {
+		t.Fatalf("checkTaskDelegation during active mutation = %v, want L3 refusal", err)
+	}
+	if _, err := StartTaskSpec(TaskSpec{
+		CLI: "claude", Autonomy: AutonomyFull, Workdir: t.TempDir(), Prompt: "escape",
+	}, "/bin/false"); err == nil || !strings.Contains(err.Error(), "L3 cannot start or continue tasks") {
+		t.Fatalf("StartTaskSpec during L3 active mutation = %v, want L3 refusal", err)
+	}
+	lvl1 := 1
+	mutTask.Level = &lvl1
+	if err := writeTask(mutTask); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StartTaskSpec(TaskSpec{
+		CLI: "claude", Autonomy: AutonomyFull, Workdir: t.TempDir(), Prompt: "escape",
+	}, "/bin/false"); err == nil || !strings.Contains(err.Error(), "后台任务 l3-mutating（自主级别 workspace）") {
+		t.Fatalf("StartTaskSpec --autonomy full during L1 active mutation = %v", err)
+	}
+
+	// Missing RunnerStart must never match PID ancestry (guards against PID reuse).
+	mutTask.Mutation.RunnerStart = ""
+	if err := writeTask(mutTask); err != nil {
+		t.Fatal(err)
+	}
+	if level, from, err := TaskCapOf(me, ""); err != nil || level != "" || from != "" {
+		t.Fatalf("TaskCapOf with empty Mutation.RunnerStart = (%q, %q, %v), want uncapped", level, from, err)
+	}
+	tasks, err = ListTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owners := taskProcessOwners(me, tasks); len(owners) != 0 {
+		t.Fatalf("taskProcessOwners matched empty Mutation.RunnerStart: %+v", owners)
+	}
+
+	// Restoring RunnerStart re-enables tracking; finishing mutation releases and unindexes it.
+	mutTask.Mutation.RunnerStart = myStart
+	if err := writeTask(mutTask); err != nil {
+		t.Fatal(err)
+	}
+	if level, from, err := TaskCapOf(me, ""); err != nil || level != AutonomyWorkspace || from != "l3-mutating" {
+		t.Fatalf("TaskCapOf after restoring RunnerStart = (%q, %q, %v)", level, from, err)
+	}
+	mutTask.Mutation.State = MutationRed
+	if err := writeTask(mutTask); err != nil {
+		t.Fatal(err)
+	}
+	if level, from, err := TaskCapOf(me, ""); err != nil || level != "" || from != "" {
+		t.Fatalf("TaskCapOf after mutation settled = (%q, %q, %v), want uncapped", level, from, err)
+	}
+	taskCapIdx.mu.Lock()
+	_, stillReprobed := taskCapIdx.reprobe["l3-mutating"]
+	_, stillByPID := taskCapIdx.activeByPID[me]
+	taskCapIdx.mu.Unlock()
+	if stillReprobed || stillByPID {
+		t.Fatalf("settled mutation still tracked: reprobe=%v activeByPID=%v", stillReprobed, stillByPID)
+	}
+
+	// Crashed mutation runner: unchanged meta.json stamp must settle on fast path once exited.
+	crashed := startSleeper()
+	cpid := crashed.Process.Pid
+	cstart := ProcessStart(cpid)
+	writeTaskRecord(t, TaskMeta{
+		ID: "crashed-mut", ProtocolVersion: TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Profile: "Claude Code",
+		Autonomy: AutonomyReadonly, Status: TaskDone, Outcome: OutcomeReportedDone,
+		Created: done, Finished: &done, Workdir: dir,
+		CheckSpec: &TaskCheckSpec{Command: "sh tests/check.sh", Source: CheckSourceTask},
+		Mutation: &TaskMutation{
+			State: MutationRunning, Command: "sh tests/check.sh",
+			RunnerPID: cpid, RunnerStart: cstart,
+		},
+	})
+	if level, from, err := TaskCapOf(cpid, ""); err != nil || level != AutonomyReadonly || from != "crashed-mut" {
+		t.Fatalf("TaskCapOf live mutation runner = (%q, %q, %v)", level, from, err)
+	}
+	_ = crashed.Process.Kill()
+	_ = crashed.Wait()
+	if level, from, err := TaskCapOf(cpid, ""); err != nil || level != "" || from != "" {
+		t.Fatalf("TaskCapOf after mutation runner crashed = (%q, %q, %v), want uncapped", level, from, err)
+	}
+	taskCapIdx.mu.Lock()
+	_, crashedReprobe := taskCapIdx.reprobe["crashed-mut"]
+	_, crashedByPID := taskCapIdx.activeByPID[cpid]
+	taskCapIdx.mu.Unlock()
+	if crashedReprobe || crashedByPID {
+		t.Fatalf("crashed mutation runner remained indexed: reprobe=%v activeByPID=%v", crashedReprobe, crashedByPID)
+	}
+
+	// Concurrent active check + active mutation on the same ended task must be tracked
+	// independently so settling one keeps the other enforced.
+	chkProc := startSleeper()
+	mutProc := startSleeper()
+	chkPID, chkStart := chkProc.Process.Pid, ProcessStart(chkProc.Process.Pid)
+	mutPID, mutStart := mutProc.Process.Pid, ProcessStart(mutProc.Process.Pid)
+	writeTaskRecord(t, TaskMeta{
+		ID: "both-active", ProtocolVersion: TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Profile: "Claude Code",
+		Autonomy: AutonomyShell, Status: TaskDone, Outcome: OutcomeReportedDone,
+		Created: done, Finished: &done, Workdir: dir,
+		RunnerPID: chkPID, RunnerStart: chkStart,
+		CheckSpec:    &TaskCheckSpec{Command: "make test", Source: CheckSourceTask},
+		Check:        &TaskCheck{Command: "make test", State: checkRunning, Started: done},
+		Coordination: &TaskCoordination{Messages: []TaskMessage{}, NativeComplete: true},
+		Report:       &TaskReport{Status: "done", Summary: "ok", Verified: []VerifiedStep{{Cmd: "make test", OK: true}}},
+		Mutation: &TaskMutation{
+			State: MutationRunning, Command: "make test",
+			RunnerPID: mutPID, RunnerStart: mutStart,
+		},
+	})
+	if level, from, err := TaskCapOf(chkPID, ""); err != nil || level != AutonomyShell || from != "both-active" {
+		t.Fatalf("concurrent check runner TaskCapOf = (%q, %q, %v)", level, from, err)
+	}
+	if level, from, err := TaskCapOf(mutPID, ""); err != nil || level != AutonomyShell || from != "both-active" {
+		t.Fatalf("concurrent mutation runner TaskCapOf = (%q, %q, %v)", level, from, err)
+	}
+	tasks, err = ListTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owners := taskProcessOwners(chkPID, tasks); len(owners) != 1 || owners[0].task.ID != "both-active" {
+		t.Fatalf("taskProcessOwners(chkPID) = %+v", owners)
+	}
+	if owners := taskProcessOwners(mutPID, tasks); len(owners) != 1 || owners[0].task.ID != "both-active" {
+		t.Fatalf("taskProcessOwners(mutPID) = %+v", owners)
+	}
+	_ = chkProc.Process.Kill()
+	_ = chkProc.Wait()
+	if level, from, err := TaskCapOf(chkPID, ""); err != nil || level != "" || from != "" {
+		t.Fatalf("after check exited, chkPID TaskCapOf = (%q, %q, %v), want uncapped", level, from, err)
+	}
+	if level, from, err := TaskCapOf(mutPID, ""); err != nil || level != AutonomyShell || from != "both-active" {
+		t.Fatalf("after check exited, live mutPID lost cap: (%q, %q, %v)", level, from, err)
+	}
+	_ = mutProc.Process.Kill()
+	_ = mutProc.Wait()
+	if level, from, err := TaskCapOf(mutPID, ""); err != nil || level != "" || from != "" {
+		t.Fatalf("after both exited, mutPID TaskCapOf = (%q, %q, %v), want uncapped", level, from, err)
+	}
+	taskCapIdx.mu.Lock()
+	_, bothReprobe := taskCapIdx.reprobe["both-active"]
+	_, chkLeft := taskCapIdx.activeByPID[chkPID]
+	_, mutLeft := taskCapIdx.activeByPID[mutPID]
+	taskCapIdx.mu.Unlock()
+	if bothReprobe || chkLeft || mutLeft {
+		t.Fatalf("after both exited: reprobe=%v chkLeft=%v mutLeft=%v", bothReprobe, chkLeft, mutLeft)
+	}
+
+	// Damaged meta.json must fail closed for `_mutate` runner descendants via brokenCallerError.
+	rt := callerFixtureProcess(t, "task", "_mutate", "damaged-mut")
+	damagedDir := mustTaskDir(t, "damaged-mut")
+	if err := os.MkdirAll(damagedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	damagedPath := filepath.Join(damagedDir, "meta.json")
+	corruptCallerFile(t, damagedPath)
+	if _, err := TaskCallerOf(rt.PID); err == nil || !strings.Contains(err.Error(), damagedPath) {
+		t.Fatalf("TaskCallerOf on damaged _mutate task = %v, want fail-closed error mentioning %s", err, damagedPath)
+	}
+	brokenPeer := ResolveTaskPeer(rt.PID, "", false)
+	if brokenPeer.CapErr == nil || brokenPeer.CallerErr == nil || !strings.Contains(brokenPeer.CallerErr.Error(), damagedPath) {
+		t.Fatalf("ResolveTaskPeer on damaged _mutate task = %+v", brokenPeer)
+	}
+	if _, err := TaskRunIdentity(rt.PID, "manual-team", ""); err == nil || !strings.Contains(err.Error(), damagedPath) {
+		t.Fatalf("TaskRunIdentity on damaged _mutate task = %v", err)
+	}
+	if run, err := TaskRunIdentity(me, "manual-team", ""); err != nil || run != "manual-team" {
+		t.Fatalf("unrelated caller blocked by damaged _mutate task: (%q, %v)", run, err)
+	}
+}
+
+// End-to-end + cross-process regression: a separate daemon's taskCapIndex (like
+// ptyd, which never sees loomd's in-process taskCapIdx.invalidateID) that already
+// cached a settled ended task must observe StartTaskMutation via its active
+// marker, enforce caps/L3 rules on env -u LOOM_TASK_ID children across both
+// baseline and check stages, evict once finished, and rediscover a retry even
+// after a previous crashed run left a stale marker behind.
+func TestTaskCapCrossProcessDiscoveryDuringRealStartTaskMutation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	r := newMutationRepo(t)
+	taskCapIdx.clear()
+	origScope := scopeProbe
+	origGuard := taskDirMtimeGuard
+	origMetaGuard := taskMetaMtimeGuard
+	scopeProbe = func() string { return "no systemd scope" }
+	taskDirMtimeGuard = 0
+	taskMetaMtimeGuard = 0
+	t.Cleanup(func() {
+		scopeProbe = origScope
+		taskDirMtimeGuard = origGuard
+		taskMetaMtimeGuard = origMetaGuard
+		taskCapIdx.clear()
+	})
+
+	stageDir := t.TempDir()
+	t.Setenv("MUTATION_STAGE_DIR", stageDir)
+	checkCmd := `stage=check
+if grep -q fixed 'impl/v?.txt'; then stage=baseline; fi
+env -u LOOM_TASK_ID sh -c 'printf "%d\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; while [ ! -e "$2" ]; do sleep 0.02; done' _ "$MUTATION_STAGE_DIR/$stage.pid" "$MUTATION_STAGE_DIR/$stage.go"
+grep -q fixed 'impl/v?.txt'`
+
+	done := time.Now().UTC()
+	realWT, _ := filepath.EvalSymlinks(r.wt)
+	lvl3 := 3
+	writeTaskFixture(t, TaskMeta{
+		ID: "xproc-mut", CLI: "dscc", Engine: "claude",
+		Autonomy: AutonomyWorkspace, Level: &lvl3, Run: "run-xproc",
+		Workdir: realWT, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+		CheckSpec: &TaskCheckSpec{Command: checkCmd, Source: CheckSourceTask},
+		Check:     &TaskCheck{Command: checkCmd, State: checkPassed},
+		Worktree:  &TaskWorktree{Repo: r.repo, Branch: "feat", Base: "master", BaseCommit: r.base, Path: r.wt},
+	}, "p")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	tasksDir, err := TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	backdateTasksDir := func() {
+		t.Helper()
+		old := time.Now().Add(-5 * time.Second)
+		if err := os.Chtimes(tasksDir, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate ptyd's separate-process taskCapIndex: warm it while xproc-mut is settled.
+	var ptydIdx taskCapIndex
+	backdateTasksDir()
+	if owners, broken, err := ptydIdx.lookup(os.Getpid(), false); err != nil || len(broken) != 0 || len(owners) != 0 {
+		t.Fatalf("ptyd warmup = (%+v, %+v, %v)", owners, broken, err)
+	}
+	ptydIdx.mu.Lock()
+	_, settledInEntries := ptydIdx.entries["xproc-mut"]
+	_, settledInReprobe := ptydIdx.reprobe["xproc-mut"]
+	ptydDirValid := ptydIdx.dirValid
+	ptydIdx.mu.Unlock()
+	if !settledInEntries || settledInReprobe || !ptydDirValid {
+		t.Fatalf("ptyd warmup state: inEntries=%v inReprobe=%v dirValid=%v, want true/false/true", settledInEntries, settledInReprobe, ptydDirValid)
+	}
+
+	waitPID := func(stage string) int {
+		t.Helper()
+		pidFile := filepath.Join(stageDir, stage+".pid")
+		var pid int
+		awaitTaskCondition(t, func() bool {
+			b, err := os.ReadFile(pidFile)
+			if err != nil {
+				return false
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+			if err != nil || n <= 1 {
+				return false
+			}
+			pid = n
+			return true
+		})
+		return pid
+	}
+	releaseStage := func(stage string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(stageDir, stage+".go"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertEnforced := func(stage string, childPID int) {
+		t.Helper()
+		// Separate-process index (ptyd) must discover the active mutation runner.
+		owners, broken, err := ptydIdx.lookup(childPID, false)
+		if err != nil || len(broken) != 0 || len(owners) != 1 || owners[0].entry.id != "xproc-mut" || owners[0].entry.autonomy != AutonomyWorkspace {
+			t.Fatalf("%s: ptydIdx.lookup(%d) = (owners=%+v, broken=%+v, err=%v)", stage, childPID, owners, broken, err)
+		}
+		if level, from, err := TaskCapOf(childPID, ""); err != nil || level != AutonomyWorkspace || from != "xproc-mut" {
+			t.Fatalf("%s: TaskCapOf(%d) = (%q, %q, %v)", stage, childPID, level, from, err)
+		}
+		peer := ResolveTaskPeer(childPID, "", false)
+		if peer.CapErr != nil || peer.CallerErr != nil || !peer.HasCaller || peer.CallerID != "xproc-mut" || peer.CallerRun != "run-xproc" || peer.CapLevel != AutonomyWorkspace {
+			t.Fatalf("%s: ResolveTaskPeer(%d) = %+v", stage, childPID, peer)
+		}
+		tasks, err := ListTasks()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkTaskDelegation(taskProcessOwners(childPID, tasks)); err == nil || !strings.Contains(err.Error(), "L3 cannot start or continue tasks") {
+			t.Fatalf("%s: checkTaskDelegation(%d) = %v, want L3 refusal", stage, childPID, err)
+		}
+	}
+
+	offer := OfferMutation(mustRead(t, "xproc-mut"))
+	if offer.Reason != "" {
+		t.Fatalf("offer: %+v", offer)
+	}
+	if _, err := StartTaskMutation("xproc-mut", offer.Command, offer.Commit, r.runner); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.WriteFile(filepath.Join(stageDir, "baseline.go"), nil, 0o600)
+		_ = os.WriteFile(filepath.Join(stageDir, "check.go"), nil, 0o600)
+	})
+
+	markerPath := taskMutationMarkerPath(tasksDir, "xproc-mut")
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("expected active mutation marker %s: %v", markerPath, err)
+	}
+
+	basePID := waitPID("baseline")
+	assertEnforced("baseline", basePID)
+	releaseStage("baseline")
+
+	chkPID := waitPID("check")
+	assertEnforced("check", chkPID)
+	releaseStage("check")
+
+	var res *TaskMutation
+	awaitTaskCondition(t, func() bool {
+		res = MutationView(mustRead(t, "xproc-mut"))
+		return res.State != MutationRunning
+	})
+	if res.State != MutationRed {
+		t.Fatalf("mutation result = %+v, want red", res)
+	}
+	awaitTaskCondition(t, func() bool {
+		_, err := os.Stat(markerPath)
+		return errors.Is(err, os.ErrNotExist)
+	})
+	r.noLeftover(t, "xproc-mut")
+
+	// After completion, ptydIdx must evict xproc-mut from reprobe and activeByPID.
+	if owners, broken, err := ptydIdx.lookup(os.Getpid(), false); err != nil || len(broken) != 0 || len(owners) != 0 {
+		t.Fatalf("post-mutation ptydIdx.lookup = (%+v, %+v, %v)", owners, broken, err)
+	}
+	ptydIdx.mu.Lock()
+	_, postReprobe := ptydIdx.reprobe["xproc-mut"]
+	activePIDs := len(ptydIdx.activeByPID)
+	ptydIdx.mu.Unlock()
+	if postReprobe || activePIDs != 0 {
+		t.Fatalf("post-mutation ptydIdx retained state: reprobe=%v activeByPID=%d", postReprobe, activePIDs)
+	}
+
+	// Retry after a crashed runner leaves a stale .mutation-<id> marker behind:
+	// ptyd settles the crashed run, then StartTaskMutation replaces the marker
+	// (updating TasksDir stamp) and ptyd discovers the retried runner.
+	deadSleeper := exec.Command("sleep", "60")
+	if err := deadSleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadPID, deadStart := deadSleeper.Process.Pid, ProcessStart(deadSleeper.Process.Pid)
+	_ = deadSleeper.Process.Kill()
+	_ = deadSleeper.Wait()
+	if _, err := updateTask("xproc-mut", func(m *TaskMeta) bool {
+		m.Mutation = &TaskMutation{State: MutationRunning, Command: checkCmd, RunnerPID: deadPID, RunnerStart: deadStart}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := touchTaskMutationMarker(tasksDir, "xproc-mut"); err != nil {
+		t.Fatal(err)
+	}
+	backdateTasksDir()
+	if owners, broken, err := ptydIdx.lookup(os.Getpid(), false); err != nil || len(broken) != 0 || len(owners) != 0 {
+		t.Fatalf("stale-marker warmup = (%+v, %+v, %v)", owners, broken, err)
+	}
+	ptydIdx.mu.Lock()
+	_, staleReprobe := ptydIdx.reprobe["xproc-mut"]
+	staleValid := ptydIdx.dirValid
+	ptydIdx.mu.Unlock()
+	if staleReprobe || !staleValid {
+		t.Fatalf("stale-marker settle state: reprobe=%v dirValid=%v, want false/true", staleReprobe, staleValid)
+	}
+
+	for _, name := range []string{"baseline.pid", "baseline.go", "check.pid", "check.go"} {
+		_ = os.Remove(filepath.Join(stageDir, name))
+	}
+	if _, err := StartTaskMutation("xproc-mut", offer.Command, offer.Commit, r.runner); err != nil {
+		t.Fatalf("retry StartTaskMutation: %v", err)
+	}
+	retryBasePID := waitPID("baseline")
+	assertEnforced("retry-baseline", retryBasePID)
+	releaseStage("baseline")
+	retryChkPID := waitPID("check")
+	assertEnforced("retry-check", retryChkPID)
+	releaseStage("check")
+	awaitTaskCondition(t, func() bool {
+		res = MutationView(mustRead(t, "xproc-mut"))
+		return res.State != MutationRunning
+	})
+	if res.State != MutationRed {
+		t.Fatalf("retry mutation result = %+v, want red", res)
+	}
+	awaitTaskCondition(t, func() bool {
+		_, err := os.Stat(markerPath)
+		return errors.Is(err, os.ErrNotExist)
+	})
+	r.noLeftover(t, "xproc-mut")
 }

@@ -56,25 +56,28 @@ var (
 )
 
 type taskCapEntry struct {
-	dirID             string
-	id                string // meta.ID (may differ from dirID or be "" if corrupt)
-	autonomy          string
-	ended             bool
-	checkActive       bool
-	checkConfirmable  bool
-	pid               int
-	processStart      string
-	runnerPID         int
-	runnerStart       string
-	processOwnerPID   int
-	processOwnerStart string
-	hasLevel          bool
-	level             int
-	run               string
-	stamp             string
-	warningOrRO       bool
-	absent            bool
-	brokenErr         error
+	dirID               string
+	id                  string // meta.ID (may differ from dirID or be "" if corrupt)
+	autonomy            string
+	ended               bool
+	checkActive         bool
+	checkConfirmable    bool
+	mutationActive      bool
+	pid                 int
+	processStart        string
+	runnerPID           int
+	runnerStart         string
+	mutationRunnerPID   int
+	mutationRunnerStart string
+	processOwnerPID     int
+	processOwnerStart   string
+	hasLevel            bool
+	level               int
+	run                 string
+	stamp               string
+	warningOrRO         bool
+	absent              bool
+	brokenErr           error
 }
 
 // taskCheckPIDAncestryActive reports an ended reported_done task whose runner
@@ -84,6 +87,16 @@ type taskCapEntry struct {
 func taskCheckPIDAncestryActive(t TaskMeta) bool {
 	return t.Ended() && t.Outcome == OutcomeReportedDone &&
 		t.RunnerPID > 0 && t.RunnerStart != "" && CheckInProgress(t)
+}
+
+// taskMutationPIDAncestryActive reports an ended task whose detached
+// `task _mutate` runner is still live for an active mutation check. On hosts
+// without systemd user scopes, keeping Mutation.RunnerPID indexed keeps
+// PID-ancestry autonomy caps, L3 delegation limits, and ControlGate identity
+// intact even if the mutation check unsets LOOM_TASK_ID.
+func taskMutationPIDAncestryActive(t TaskMeta) bool {
+	return t.Ended() && t.Mutation != nil && t.Mutation.State == MutationRunning &&
+		t.Mutation.RunnerPID > 0 && t.Mutation.RunnerStart != "" && mutationAlive(t.Mutation)
 }
 
 // taskCheckConfirmable reports an ended reported_done task whose repo/role
@@ -111,6 +124,13 @@ func (e taskCapEntry) toOwnerMeta() TaskMeta {
 		RunnerStart:       e.runnerStart,
 		ProcessOwnerPID:   e.processOwnerPID,
 		ProcessOwnerStart: e.processOwnerStart,
+	}
+	if e.mutationActive {
+		t.Mutation = &TaskMutation{
+			State:       MutationRunning,
+			RunnerPID:   e.mutationRunnerPID,
+			RunnerStart: e.mutationRunnerStart,
+		}
 	}
 	if e.hasLevel {
 		lvl := e.level
@@ -153,7 +173,7 @@ type taskCapIndex struct {
 	entryGen    map[string]uint64
 	reprobe     map[string]struct{}
 	byMetaID    map[string][]string // non-empty meta.ID -> []dirID
-	activeByPID map[int][]string    // non-ended PID/RunnerPID/ProcessOwnerPID -> []dirID
+	activeByPID map[int][]string    // non-ended or active check/mutation PIDs -> []dirID
 }
 
 var taskCapIdx taskCapIndex
@@ -228,8 +248,8 @@ func (idx *taskCapIndex) unindexEntryLocked(e taskCapEntry) {
 			idx.byMetaID[e.id] = next
 		}
 	}
-	if (!e.ended || e.checkActive) && !e.absent && e.brokenErr == nil {
-		for _, p := range [3]int{e.pid, e.runnerPID, e.processOwnerPID} {
+	if (!e.ended || e.checkActive || e.mutationActive) && !e.absent && e.brokenErr == nil {
+		for _, p := range [4]int{e.pid, e.runnerPID, e.processOwnerPID, e.mutationRunnerPID} {
 			if p <= 0 {
 				continue
 			}
@@ -252,18 +272,27 @@ func (idx *taskCapIndex) indexEntryLocked(e taskCapEntry) {
 		}
 		idx.byMetaID[e.id] = appendUniqueStr(idx.byMetaID[e.id], e.dirID)
 	}
-	if !e.ended || e.checkActive {
+	if !e.ended || e.checkActive || e.mutationActive {
 		if idx.activeByPID == nil {
 			idx.activeByPID = map[int][]string{}
 		}
-		if e.pid > 0 && e.processStart != "" {
-			idx.activeByPID[e.pid] = appendUniqueStr(idx.activeByPID[e.pid], e.dirID)
-		}
-		if e.runnerPID > 0 && e.runnerStart != "" && (e.runnerPID != e.pid || e.processStart == "") {
-			idx.activeByPID[e.runnerPID] = appendUniqueStr(idx.activeByPID[e.runnerPID], e.dirID)
-		}
-		if e.processOwnerPID > 0 && e.processOwnerStart != "" {
-			idx.activeByPID[e.processOwnerPID] = appendUniqueStr(idx.activeByPID[e.processOwnerPID], e.dirID)
+		if !e.ended {
+			if e.pid > 0 && e.processStart != "" {
+				idx.activeByPID[e.pid] = appendUniqueStr(idx.activeByPID[e.pid], e.dirID)
+			}
+			if e.runnerPID > 0 && e.runnerStart != "" && (e.runnerPID != e.pid || e.processStart == "") {
+				idx.activeByPID[e.runnerPID] = appendUniqueStr(idx.activeByPID[e.runnerPID], e.dirID)
+			}
+			if e.processOwnerPID > 0 && e.processOwnerStart != "" {
+				idx.activeByPID[e.processOwnerPID] = appendUniqueStr(idx.activeByPID[e.processOwnerPID], e.dirID)
+			}
+		} else {
+			if e.checkActive && e.runnerPID > 0 && e.runnerStart != "" {
+				idx.activeByPID[e.runnerPID] = appendUniqueStr(idx.activeByPID[e.runnerPID], e.dirID)
+			}
+			if e.mutationActive && e.mutationRunnerPID > 0 && e.mutationRunnerStart != "" {
+				idx.activeByPID[e.mutationRunnerPID] = appendUniqueStr(idx.activeByPID[e.mutationRunnerPID], e.dirID)
+			}
 		}
 	}
 }
@@ -345,21 +374,31 @@ func probeTaskCapEntry(dir, dirID string, prev taskCapEntry, hasPrev, readOnly b
 		stamp = taskFileStamp(info)
 		outsideTick = now.Sub(info.ModTime()) >= taskMetaMtimeGuard && now.Sub(taskMetaCtime(info)) >= taskMetaMtimeGuard
 		if hasPrev && !prev.absent && prev.brokenErr == nil && !prev.warningOrRO && prev.stamp != "" && prev.stamp == stamp && outsideTick {
-			if prev.ended && prev.checkActive {
-				if prev.runnerPID <= 0 || prev.runnerStart == "" || !taskProcessAlive(prev.runnerPID) || ProcessStart(prev.runnerPID) != prev.runnerStart {
-					settled := prev
+			if prev.ended && (prev.checkActive || prev.mutationActive) {
+				settled := prev
+				changed := false
+				if settled.checkActive && (settled.runnerPID <= 0 || settled.runnerStart == "" || !taskProcessAlive(settled.runnerPID) || ProcessStart(settled.runnerPID) != settled.runnerStart) {
 					settled.checkActive = false
 					settled.runnerPID = 0
 					settled.runnerStart = ""
+					changed = true
+				}
+				if settled.mutationActive && (settled.mutationRunnerPID <= 0 || settled.mutationRunnerStart == "" || !taskProcessAlive(settled.mutationRunnerPID) || ProcessStart(settled.mutationRunnerPID) != settled.mutationRunnerStart) {
+					settled.mutationActive = false
+					settled.mutationRunnerPID = 0
+					settled.mutationRunnerStart = ""
+					changed = true
+				}
+				if changed {
 					return taskCapProbeResult{
 						entry:       settled,
-						keepReprobe: settled.checkConfirmable,
+						keepReprobe: settled.checkActive || settled.mutationActive || settled.checkConfirmable,
 					}
 				}
 			}
 			return taskCapProbeResult{
 				entry:       prev,
-				keepReprobe: !prev.ended || prev.checkActive || prev.checkConfirmable,
+				keepReprobe: !prev.ended || prev.checkActive || prev.mutationActive || prev.checkConfirmable,
 			}
 		}
 	}
@@ -381,6 +420,7 @@ func probeTaskCapEntry(dir, dirID string, prev taskCapEntry, hasPrev, readOnly b
 	ended := t.Ended()
 	checkActive := taskCheckPIDAncestryActive(t)
 	checkConfirmable := taskCheckConfirmable(t)
+	mutationActive := taskMutationPIDAncestryActive(t)
 	warnOrRO := doc.Warning != nil || doc.ReadOnly
 	cachedStamp := ""
 	if regular && outsideTick {
@@ -393,6 +433,7 @@ func probeTaskCapEntry(dir, dirID string, prev taskCapEntry, hasPrev, readOnly b
 		ended:            ended,
 		checkActive:      checkActive,
 		checkConfirmable: checkConfirmable,
+		mutationActive:   mutationActive,
 		run:              t.Run,
 		stamp:            cachedStamp,
 		warningOrRO:      warnOrRO,
@@ -404,15 +445,21 @@ func probeTaskCapEntry(dir, dirID string, prev taskCapEntry, hasPrev, readOnly b
 		entry.runnerStart = t.RunnerStart
 		entry.processOwnerPID = t.ProcessOwnerPID
 		entry.processOwnerStart = t.ProcessOwnerStart
-	} else if checkActive {
-		entry.runnerPID = t.RunnerPID
-		entry.runnerStart = t.RunnerStart
+	} else {
+		if checkActive {
+			entry.runnerPID = t.RunnerPID
+			entry.runnerStart = t.RunnerStart
+		}
+		if mutationActive {
+			entry.mutationRunnerPID = t.Mutation.RunnerPID
+			entry.mutationRunnerStart = t.Mutation.RunnerStart
+		}
 	}
 	if t.Level != nil {
 		entry.hasLevel = true
 		entry.level = *t.Level
 	}
-	keepReprobe := !ended || checkActive || checkConfirmable || warnOrRO || !regular || !outsideTick
+	keepReprobe := !ended || checkActive || mutationActive || checkConfirmable || warnOrRO || !regular || !outsideTick
 	return taskCapProbeResult{
 		entry:       entry,
 		keepReprobe: keepReprobe,
@@ -519,13 +566,22 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 			return nil, nil, err
 		}
 		allPresent = make(map[string]struct{}, len(entries))
+		var mutationMarkers []string
 		for _, e := range entries {
 			if !e.IsDir() {
+				if id, ok := strings.CutPrefix(e.Name(), taskMutationMarkerPrefix); ok && validTaskDirID(id) {
+					mutationMarkers = append(mutationMarkers, id)
+				}
 				continue
 			}
 			id := e.Name()
 			allPresent[id] = struct{}{}
 			if _, ok := knownIDs[id]; !ok {
+				probeSet[id] = struct{}{}
+			}
+		}
+		for _, id := range mutationMarkers {
+			if _, ok := allPresent[id]; ok {
 				probeSet[id] = struct{}{}
 			}
 		}
@@ -540,6 +596,9 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 			for id := range probeSet {
 				if _, seen := probeGen[id]; !seen {
 					probeGen[id] = idx.entryGen[id]
+					if e, ok := idx.entries[id]; ok {
+						prevEntries[id] = e
+					}
 				}
 			}
 		}
@@ -645,12 +704,14 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 		if a.start != "" {
 			for _, dirID := range idx.activeByPID[a.pid] {
 				e, ok := idx.entries[dirID]
-				if !ok || (e.ended && !e.checkActive) || e.absent || e.brokenErr != nil {
+				if !ok || (e.ended && !e.checkActive && !e.mutationActive) || e.absent || e.brokenErr != nil {
 					continue
 				}
-				if e.pid == a.pid && e.processStart == a.start ||
+				if (!e.ended && (e.pid == a.pid && e.processStart == a.start ||
 					e.runnerPID == a.pid && e.runnerStart == a.start ||
-					e.processOwnerPID == a.pid && e.processOwnerStart == a.start {
+					e.processOwnerPID == a.pid && e.processOwnerStart == a.start)) ||
+					(e.checkActive && e.runnerPID == a.pid && e.runnerStart == a.start) ||
+					(e.mutationActive && e.mutationRunnerPID == a.pid && e.mutationRunnerStart == a.start) {
 					add(e, a.pid)
 				}
 			}
@@ -825,24 +886,34 @@ type taskProcessOwner struct {
 // first. Environment claims may narrow autonomy, but never establish an
 // owner, team or delegation level. Cgroups also identify adopted children.
 func taskProcessOwners(pid int, tasks []TaskMeta) []taskProcessOwner {
+	type activeTaskPID struct {
+		task  TaskMeta
+		start string
+	}
 	byID := make(map[string]TaskMeta, len(tasks))
-	byPID := map[int][]TaskMeta{}
+	byPID := map[int][]activeTaskPID{}
+	addPID := func(p int, start string, task TaskMeta) {
+		if p > 0 && start != "" {
+			byPID[p] = append(byPID[p], activeTaskPID{task: task, start: start})
+		}
+	}
 	for _, task := range tasks {
 		if task.ID != "" {
 			byID[task.ID] = task
 		}
 		if !task.Ended() {
-			if task.PID > 0 && task.ProcessStart != "" {
-				byPID[task.PID] = append(byPID[task.PID], task)
+			addPID(task.PID, task.ProcessStart, task)
+			if task.RunnerPID != task.PID || task.RunnerStart != task.ProcessStart {
+				addPID(task.RunnerPID, task.RunnerStart, task)
 			}
-			if task.RunnerPID > 0 && task.RunnerStart != "" && (task.RunnerPID != task.PID || task.ProcessStart == "") {
-				byPID[task.RunnerPID] = append(byPID[task.RunnerPID], task)
+			addPID(task.ProcessOwnerPID, task.ProcessOwnerStart, task)
+		} else {
+			if taskCheckPIDAncestryActive(task) {
+				addPID(task.RunnerPID, task.RunnerStart, task)
 			}
-			if task.ProcessOwnerPID > 0 && task.ProcessOwnerStart != "" {
-				byPID[task.ProcessOwnerPID] = append(byPID[task.ProcessOwnerPID], task)
+			if taskMutationPIDAncestryActive(task) {
+				addPID(task.Mutation.RunnerPID, task.Mutation.RunnerStart, task)
 			}
-		} else if taskCheckPIDAncestryActive(task) {
-			byPID[task.RunnerPID] = append(byPID[task.RunnerPID], task)
 		}
 	}
 	var owners []taskProcessOwner
@@ -861,11 +932,9 @@ func taskProcessOwners(pid int, tasks []TaskMeta) []taskProcessOwner {
 		}
 		info, ok := procid.StatMeta(pid)
 		if ok && info.Start != "" {
-			for _, task := range byPID[pid] {
-				if (!task.Ended() && (task.PID == pid && task.ProcessStart == info.Start ||
-					task.ProcessOwnerPID == pid && task.ProcessOwnerStart == info.Start)) ||
-					task.RunnerPID == pid && task.RunnerStart == info.Start {
-					add(task, pid)
+			for _, candidate := range byPID[pid] {
+				if candidate.start == info.Start {
+					add(candidate.task, pid)
 				}
 			}
 		}
@@ -1016,7 +1085,7 @@ func brokenCallerError(peer int, broken []taskReadProblem) error {
 	}
 	for _, p := range ancestors {
 		scoped, runner := cgroupTask(p.PID), ""
-		if len(p.Argv) >= 4 && p.Argv[1] == "task" && (p.Argv[2] == "_run" || p.Argv[2] == "_check") {
+		if len(p.Argv) >= 4 && p.Argv[1] == "task" && (p.Argv[2] == "_run" || p.Argv[2] == "_check" || p.Argv[2] == "_mutate") {
 			runner = p.Argv[3] // restrictive evidence only, as for _agent above
 		}
 		if len(p.Argv) == 3 && p.Argv[1] == taskProcessOwnerArg {

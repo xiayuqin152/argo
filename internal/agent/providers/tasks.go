@@ -1225,7 +1225,7 @@ func (t TaskMeta) MatchesWorkdir(dir string) bool {
 }
 
 // Only send/answer supplies an original execution for review-note delivery.
-func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, error) {
+func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMeta, retErr error) {
 	// Refuse a forbidden caller before creating worktrees or other launch
 	// resources. Recheck under the queue lock before recording the task.
 	callers, err := ListTasks()
@@ -1326,24 +1326,37 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 	if spec.AdoptWorktree && (spec.Worktree != "" || spec.ReuseWorktree != nil) {
 		return TaskMeta{}, errors.New("--adopt-worktree 不能和 --worktree 或复用已有工作树同时使用")
 	}
-	// A task bound to a worktree holds its repository's mutation lock until
-	// its record exists. `worktree remove` takes the same lock, so it can
-	// neither delete a checkout that is still being created nor start its
-	// cleanup after a send/--again has validated and reused that checkout.
-	if spec.Worktree != "" || spec.ReuseWorktree != nil || spec.AdoptWorktree {
-		unlock, err := LockWorktreeMutation(workdir)
-		if err != nil {
-			return TaskMeta{}, err
-		}
-		defer unlock()
-	}
 	if spec.Worktree == "" && !spec.AdoptWorktree && spec.Base != "" {
 		return TaskMeta{}, errors.New("--base 只能和 --worktree 或 --adopt-worktree 一起使用")
 	}
 	if spec.Sparse != "" && spec.Worktree == "" {
 		return TaskMeta{}, errors.New("--sparse 只能和 --worktree 一起使用")
 	}
-	worktree := spec.ReuseWorktree
+	limits, err := LoadTaskLimits()
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	// A task bound to a worktree holds its repository's mutation lock until
+	// its record exists. `worktree remove` takes the same lock, so it can
+	// neither delete a checkout that is still being created nor start its
+	// cleanup after a send/--again has validated and reused that checkout.
+	var worktree *TaskWorktree
+	createdWorktree := false
+	if spec.Worktree != "" || spec.ReuseWorktree != nil || spec.AdoptWorktree {
+		unlock, err := LockWorktreeMutation(workdir)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		defer unlock()
+		defer func() {
+			if retErr != nil && createdWorktree {
+				if rbErr := rollbackTaskWorktreeLocked(worktree); rbErr != nil {
+					retErr = errors.Join(retErr, rbErr)
+				}
+			}
+		}()
+	}
+	worktree = spec.ReuseWorktree
 	var localFF *workspace.FastForward
 	if spec.AdoptWorktree {
 		if worktree, err = planAdoptedWorktree(workdir, spec.Base); err != nil {
@@ -1406,7 +1419,6 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 	if err != nil {
 		return TaskMeta{}, err
 	}
-	createdWorktree := false
 	if spec.Worktree != "" {
 		if err := createTaskWorktree(worktree); err != nil {
 			return TaskMeta{}, err
@@ -1415,15 +1427,8 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 		// The Agent must not start in a checkout whose initialisation failed.
 		// LD tasks wait here; web-launched Agents are gated by the server.
 		if err := prepareTaskWorktree(worktree, spec.SkipWorktreeSetup); err != nil {
-			if rbErr := rollbackTaskWorktreeLocked(worktree); rbErr != nil {
-				err = errors.Join(err, rbErr)
-			}
 			return TaskMeta{}, err
 		}
-	}
-	limits, err := LoadTaskLimits()
-	if err != nil {
-		return TaskMeta{}, err
 	}
 	// The scope probe (systemd-run calls, once per process) before the start
 	// clock: it is the host's, not this task's startup (StartTimeout).
@@ -1598,16 +1603,13 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 	if err != nil {
 		if t.ID != "" {
 			if _, readErr := ReadTask(t.ID); readErr == nil {
+				createdWorktree = false
 				return t, failTask(t, err)
-			}
-		}
-		if createdWorktree {
-			if rbErr := rollbackTaskWorktreeLocked(worktree); rbErr != nil {
-				err = errors.Join(err, rbErr)
 			}
 		}
 		return t, err
 	}
+	createdWorktree = false
 	// A dependency-gated task is written as queued. Drain now so an already
 	// satisfied chain starts without waiting for another command or a runner.
 	if t.Status == TaskQueued {

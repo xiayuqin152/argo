@@ -94,6 +94,54 @@ type TaskMutation struct {
 
 const maxMutationPaths = 100
 
+// taskMutationMarkerPrefix marks an active detached `task _mutate` runner as a
+// regular dotfile inside TasksDir so another process's taskCapIndex (e.g. ptyd)
+// observes the TasksDir stamp change and re-probes the settled ended task's
+// meta.json without keeping every ended task in reprobe.
+const taskMutationMarkerPrefix = ".mutation-"
+
+func taskMutationMarkerPath(tasksDir, id string) string {
+	return filepath.Join(tasksDir, taskMutationMarkerPrefix+id)
+}
+
+func touchTaskMutationMarker(tasksDir, id string) error {
+	f, err := os.CreateTemp(tasksDir, ".tmp-mutation-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, taskMutationMarkerPath(tasksDir, id)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func removeTaskMutationMarkerIfOwned(id string, runnerPID int, runnerStart string) {
+	dir, err := taskDir(id)
+	if err != nil {
+		return
+	}
+	_ = withTaskLock(id, func() error {
+		cur, err := ReadTaskReadOnly(id)
+		if err == nil && cur.Mutation != nil && cur.Mutation.State == MutationRunning &&
+			(cur.Mutation.RunnerPID != runnerPID || (runnerStart != "" && cur.Mutation.RunnerStart != runnerStart)) {
+			return nil
+		}
+		_ = os.Remove(taskMutationMarkerPath(filepath.Dir(dir), id))
+		return nil
+	})
+}
+
 // mutationTestPath reports a test file by its repository path: the guard's
 // test file names (_test.*, *.test.*, test_*.py) or anything under a tests/
 // or Go testdata/ directory. The path is git's, so a symlink is judged by
@@ -209,6 +257,7 @@ func StartTaskMutation(id, command, commit, executable string) (TaskMeta, error)
 			return err
 		}
 		defer log.Close()
+		prevMutation := t.Mutation
 		runner := exec.Command(executable, "task", "_mutate", t.ID)
 		runner.Dir = t.Worktree.Repo
 		runner.Stdout, runner.Stderr = log, log
@@ -224,6 +273,13 @@ func StartTaskMutation(id, command, commit, executable string) (TaskMeta, error)
 		if err := writeTask(t); err != nil {
 			_ = runner.Process.Kill()
 			_, _ = runner.Process.Wait()
+			return err
+		}
+		if err := touchTaskMutationMarker(filepath.Dir(dir), id); err != nil {
+			_ = runner.Process.Kill()
+			_, _ = runner.Process.Wait()
+			t.Mutation = prevMutation
+			_ = writeTask(t)
 			return err
 		}
 		go func() { _, _ = runner.Process.Wait() }()
@@ -251,13 +307,14 @@ func RunTaskMutation(id string) error {
 	if m == nil || m.State != MutationRunning || m.RunnerPID != os.Getpid() {
 		return fmt.Errorf("task %s has no mutation check for this process", id)
 	}
+	defer removeTaskMutationMarkerIfOwned(id, m.RunnerPID, m.RunnerStart)
 	tree, err := TaskFile(id, "mutation-tree")
 	if err != nil {
 		return err
 	}
 	record := func(change func(*TaskMutation)) {
 		if _, err := updateTask(id, func(cur *TaskMeta) bool {
-			if cur.Mutation == nil || cur.Mutation.RunnerPID != m.RunnerPID {
+			if cur.Mutation == nil || cur.Mutation.RunnerPID != m.RunnerPID || (m.RunnerStart != "" && cur.Mutation.RunnerStart != m.RunnerStart) {
 				return false // a newer run owns the record
 			}
 			change(cur.Mutation)

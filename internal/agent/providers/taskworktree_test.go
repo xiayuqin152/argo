@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"loom/internal/gitx"
 	"loom/internal/paths"
 	"loom/internal/workspace"
+	"loom/internal/worktreesetup"
 )
 
 func gitFixture(t *testing.T, dir string, args ...string) string {
@@ -1230,5 +1232,257 @@ func TestTaskWorktreeSameNamedTagGuardsRemovalAndBaseResolution(t *testing.T) {
 	}}, "")
 	if !pf.Supported || len(pf.Rows) != 1 || pf.Rows[0].IntoCommit != mainHead || pf.Rows[0].Error != "" {
 		t.Fatalf("MergePreflight with same-named base tag = %+v, want IntoCommit=%s", pf, mainHead)
+	}
+}
+
+// Regression for starttask-loadtasklimits-orphans-worktree: when LoadTaskLimits
+// fails (e.g. invalid tasks.limit or tasks.maxCPU in config.json), StartTaskSpec
+// and StartRace must not leak a newly created git worktree, branch, or
+// worktreesetup allocation/init state, must leave pre-existing worktrees
+// untouched, and must allow retrying the same --worktree branch once fixed.
+func TestStartTaskSpecInvalidTaskLimitsDoesNotOrphanWorktree(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, tc := range []struct {
+		name  string
+		tasks map[string]any
+		want  string
+	}{
+		{name: "limit_zero", tasks: map[string]any{"limit": 0}, want: "tasks.limit"},
+		{name: "maxCPU_zero", tasks: map[string]any{"maxCPU": 0}, want: "tasks.maxCPU"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := taskTestEnvironment(t)
+			t.Setenv("SHELL", "/bin/sh")
+			t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+			taskTestScript(t, filepath.Join(dir, "claude"), "exit 0")
+			taskTestScript(t, filepath.Join(dir, "codex"), "exit 0")
+
+			repo := newGitRepo(t)
+			wtRoot := filepath.Join(dir, "worktrees")
+
+			// Pre-existing worktree in the same repo must never be touched on failure.
+			existingPath := filepath.Join(dir, "existing-wt")
+			gitFixture(t, repo, "worktree", "add", "-q", "-b", "feat/preexisting", existingPath)
+			existingMarker := filepath.Join(existingPath, "keep.txt")
+			if err := os.WriteFile(existingMarker, []byte("keep\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			setupMarker := filepath.Join(dir, "setup-ran")
+			t.Setenv("ORPHAN_TEST_SETUP_MARKER", setupMarker)
+			if _, err := worktreesetup.SaveConfig(repo, worktreesetup.Config{
+				Init: `printf ran > "$ORPHAN_TEST_SETUP_MARKER"`,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			writeConfig := func(tasksCfg map[string]any) {
+				t.Helper()
+				var cfg map[string]any
+				if err := json.Unmarshal([]byte(taskTestConfig), &cfg); err != nil {
+					t.Fatal(err)
+				}
+				merged := map[string]any{"worktreeRoot": wtRoot}
+				for k, v := range tasksCfg {
+					merged[k] = v
+				}
+				cfg["tasks"] = merged
+				b, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				configPath, err := ConfigPath()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(configPath, b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			writeConfig(tc.tasks)
+			worktreesBefore := gitFixture(t, repo, "worktree", "list", "--porcelain")
+
+			planned, err := planTaskWorktree(repo, "feat-orphan", "", wtRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. StartTaskSpec with --worktree fails cleanly without creating worktree/branch/setup.
+			if got, err := StartTaskSpec(TaskSpec{
+				CLI: "claude", Autonomy: AutonomyFull, Workdir: repo, Worktree: "feat-orphan", Prompt: "test",
+			}, "/bin/false"); err == nil || got.ID != "" || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("StartTaskSpec with invalid limits = (%+v, %v), want error mentioning %q", got, err, tc.want)
+			}
+			if _, err := os.Stat(planned.Path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("orphaned worktree directory left behind at %s: %v", planned.Path, err)
+			}
+			if got := gitFixture(t, repo, "branch", "--list", "feat-orphan"); got != "" {
+				t.Fatalf("orphaned branch left behind: %q", got)
+			}
+			if got := gitFixture(t, repo, "worktree", "list", "--porcelain"); got != worktreesBefore {
+				t.Fatalf("git worktree list changed:\ngot:\n%s\nwant:\n%s", got, worktreesBefore)
+			}
+			if _, err := os.Stat(setupMarker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("worktreesetup init ran despite invalid task limits: %v", err)
+			}
+			if st, _ := worktreesetup.StatusForDir(planned.Path); st.State != worktreesetup.StateNone {
+				t.Fatalf("worktreesetup allocation leaked: %+v", st)
+			}
+
+			// 2. StartRace with invalid limits also leaves zero orphaned worktrees/branches.
+			if _, err := StartRace(RaceSpec{
+				Name: "race-orphan", CLIs: []string{"claude", "codex"},
+				Autonomy: AutonomyFull, Workdir: repo, Prompt: "race test",
+			}, "/bin/false"); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("StartRace with invalid limits = %v, want error mentioning %q", err, tc.want)
+			}
+			if got := gitFixture(t, repo, "worktree", "list", "--porcelain"); got != worktreesBefore {
+				t.Fatalf("StartRace leaked worktrees:\ngot:\n%s\nwant:\n%s", got, worktreesBefore)
+			}
+			if got := gitFixture(t, repo, "branch", "--list", "race/race-orphan/*"); got != "" {
+				t.Fatalf("StartRace leaked branches: %q", got)
+			}
+
+			// 3. Pre-existing worktrees (--adopt-worktree / ReuseWorktree) remain untouched on failure.
+			adoptedPlan, err := planAdoptedWorktree(existingPath, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := StartTaskSpec(TaskSpec{
+				CLI: "claude", Autonomy: AutonomyFull, Workdir: existingPath, AdoptWorktree: true, Prompt: "test",
+			}, "/bin/false"); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("StartTaskSpec --adopt-worktree with invalid limits = %v", err)
+			}
+			if _, err := StartTaskSpec(TaskSpec{
+				CLI: "claude", Autonomy: AutonomyFull, Workdir: existingPath, ReuseWorktree: adoptedPlan, Prompt: "test",
+			}, "/bin/false"); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("StartTaskSpec ReuseWorktree with invalid limits = %v", err)
+			}
+			if b, err := os.ReadFile(existingMarker); err != nil || string(b) != "keep\n" {
+				t.Fatalf("pre-existing worktree was modified or removed: %q %v", b, err)
+			}
+			if got := gitFixture(t, repo, "branch", "--list", "feat/preexisting"); got == "" {
+				t.Fatal("pre-existing worktree branch was deleted")
+			}
+
+			// 4. Fixing config.json lets the exact same --worktree branch succeed cleanly.
+			writeConfig(map[string]any{"limit": 2})
+			runner := testRunner(t, dir)
+			started, err := StartTaskSpec(TaskSpec{
+				CLI: "claude", Autonomy: AutonomyFull, Workdir: repo, Worktree: "feat-orphan", Prompt: "retry test",
+			}, runner)
+			if err != nil {
+				t.Fatalf("retry StartTaskSpec after fixing config.json: %v", err)
+			}
+			if _, err := waitTask(started.ID, 10*time.Second); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Regression companion: any pre-persist validation failure that occurs AFTER
+// createTaskWorktree and prepareTaskWorktree have already created a new git
+// worktree, branch, and worktreesetup allocation must roll them all back via
+// the guarded defer while leaving pre-existing worktrees untouched.
+func TestStartTaskSpecPostWorktreePrePersistValidationRollsBackNewWorktree(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	t.Setenv("SHELL", "/bin/sh")
+	taskTestScript(t, filepath.Join(dir, "claude"), "exit 0")
+	repo := newGitRepo(t)
+	wtRoot := filepath.Join(dir, "worktrees")
+
+	// Pre-existing worktree must stay intact across any rollback.
+	existingPath := filepath.Join(dir, "preexisting")
+	gitFixture(t, repo, "worktree", "add", "-q", "-b", "feat/keep-me", existingPath)
+	worktreesBefore := gitFixture(t, repo, "worktree", "list", "--porcelain")
+
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(taskTestConfig), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg["tasks"] = map[string]any{"worktreeRoot": wtRoot}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath, err := ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worktreesetup.SaveConfig(repo, worktreesetup.Config{Init: "true"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case A: failure between createTaskWorktree+prepareTaskWorktree and withQueueLock
+	// (empty prompt with send != nil after no pending review notes).
+	orig := TaskMeta{
+		ID: "orig-send", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Status: TaskDone, Created: time.Now().UTC(), Workdir: repo,
+	}
+	writeTaskFixture(t, orig, "orig prompt")
+
+	planSend, err := planTaskWorktree(repo, "feat-rollback-send", "", wtRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := startTaskSpec(TaskSpec{
+		CLI: "claude", Autonomy: AutonomyFull, Workdir: repo, Worktree: "feat-rollback-send", Prompt: "",
+	}, "/bin/false", &orig); err == nil || got.ID != "" || !strings.Contains(err.Error(), "prompt") {
+		t.Fatalf("startTaskSpec empty prompt with send = (%+v, %v), want prompt error", got, err)
+	}
+	if _, err := os.Stat(planSend.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree not rolled back on pre-queue validation error: %v", err)
+	}
+	if got := gitFixture(t, repo, "branch", "--list", "feat-rollback-send"); got != "" {
+		t.Fatalf("branch not rolled back on pre-queue validation error: %q", got)
+	}
+	if st, _ := worktreesetup.StatusForDir(planSend.Path); st.State != worktreesetup.StateNone {
+		t.Fatalf("worktreesetup allocation not released on pre-queue validation error: %+v", st)
+	}
+
+	// Case B: failure inside withQueueLock before task persistence (missing --after dependency).
+	planAfter, err := planTaskWorktree(repo, "feat-rollback-after", "", wtRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := StartTaskSpec(TaskSpec{
+		CLI: "claude", Autonomy: AutonomyFull, Workdir: repo, Worktree: "feat-rollback-after",
+		Prompt: "wait for missing", After: []string{"no-such-task"},
+	}, "/bin/false"); err == nil || got.ID != "" {
+		t.Fatalf("StartTaskSpec with missing --after = (%+v, %v), want refusal", got, err)
+	}
+	if _, err := os.Stat(planAfter.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree not rolled back on withQueueLock error: %v", err)
+	}
+	if got := gitFixture(t, repo, "branch", "--list", "feat-rollback-after"); got != "" {
+		t.Fatalf("branch not rolled back on withQueueLock error: %q", got)
+	}
+	if st, _ := worktreesetup.StatusForDir(planAfter.Path); st.State != worktreesetup.StateNone {
+		t.Fatalf("worktreesetup allocation not released on withQueueLock error: %+v", st)
+	}
+
+	// Pre-existing worktree is completely untouched and rolled-back branch names are reusable.
+	if got := gitFixture(t, repo, "worktree", "list", "--porcelain"); got != worktreesBefore {
+		t.Fatalf("git worktree list changed:\ngot:\n%s\nwant:\n%s", got, worktreesBefore)
+	}
+	runner := testRunner(t, dir)
+	reused, err := StartTaskSpec(TaskSpec{
+		CLI: "claude", Autonomy: AutonomyFull, Workdir: repo, Worktree: "feat-rollback-send", Prompt: "retry ok",
+	}, runner)
+	if err != nil {
+		t.Fatalf("retry rolled-back branch failed: %v", err)
+	}
+	if _, err := waitTask(reused.ID, 10*time.Second); err != nil {
+		t.Fatal(err)
 	}
 }
