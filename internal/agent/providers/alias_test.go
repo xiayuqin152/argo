@@ -389,6 +389,110 @@ func TestLoginShellCommandDoesNotEvaluateUnsafeCommandNames(t *testing.T) {
 	}
 }
 
+func TestLoginShellCommandFishQuoting(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("SHELL", "/usr/bin/fish")
+
+	args := []string{
+		"mycc",
+		`a\\b`,
+		`trailing\`,
+		`x\' ; touch /tmp/pwn ; \'y`,
+		`a'b`,
+		"two words",
+	}
+	envEntry := `CLAUDE_CONFIG_DIR=/tmp/O'Brien\cfg\\1`
+	dir := `/tmp/work's\dir\\end\`
+
+	got := LoginShellCommand(args, envEntry)
+	if len(got) != 3 || got[0] != "/usr/bin/fish" || got[1] != "-ilc" {
+		t.Fatalf("LoginShellCommand header = %q", got)
+	}
+	wantEnv := `export 'CLAUDE_CONFIG_DIR=/tmp/O\'Brien\\cfg\\\\1' || exit 1`
+	if !strings.Contains(got[2], wantEnv+"\n") {
+		t.Fatalf("fish env export mismatch:\ngot:  %q\nwant substring: %q", got[2], wantEnv)
+	}
+	wantCall := `mycc 'a\\\\b' 'trailing\\' 'x\\\' ; touch /tmp/pwn ; \\\'y' 'a\'b' 'two words'`
+	if !strings.HasSuffix(got[2], "\n"+wantCall) {
+		t.Fatalf("fish invocation mismatch:\ngot:  %q\nwant suffix: %q", got[2], wantCall)
+	}
+
+	gotIn := LoginShellCommandIn(dir, args, envEntry)
+	wantCD := `builtin cd '/tmp/work\'s\\dir\\\\end\\' || exit 1` + "\n"
+	if !strings.HasPrefix(gotIn[2], wantCD) {
+		t.Fatalf("fish LoginShellCommandIn cd mismatch:\ngot:  %q\nwant prefix: %q", gotIn[2], wantCD)
+	}
+
+	// Verify POSIX shells keep POSIX single-quoting unchanged.
+	t.Setenv("SHELL", "/bin/bash")
+	gotBash := LoginShellCommandIn(dir, []string{"mycc", `a\\b`, `trailing\`, `a'b`}, envEntry)
+	wantBashCD := `command cd '/tmp/work'\''s\dir\\end\' || exit 1` + "\n"
+	if !strings.HasPrefix(gotBash[2], wantBashCD) {
+		t.Fatalf("bash LoginShellCommandIn cd mismatch:\ngot:  %q\nwant prefix: %q", gotBash[2], wantBashCD)
+	}
+	wantBashCall := `mycc 'a\\b' 'trailing\' 'a'\''b'`
+	if !strings.HasSuffix(gotBash[2], "\n"+wantBashCall) {
+		t.Fatalf("bash invocation mismatch:\ngot:  %q\nwant suffix: %q", gotBash[2], wantBashCall)
+	}
+
+	t.Run("exec_with_fish", func(t *testing.T) {
+		fishPath, err := exec.LookPath("fish")
+		if err != nil {
+			t.Skipf("fish unavailable: %v", err)
+		}
+		home := t.TempDir()
+		xdg := filepath.Join(home, "xdg")
+		fishCfgDir := filepath.Join(xdg, "fish")
+		workDir := filepath.Join(home, `work's\dir\`)
+		if err := os.MkdirAll(fishCfgDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(workDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		logFile := filepath.Join(home, "fish-args.log")
+		marker := filepath.Join(home, "injected")
+		cfg := "function mycc\n" +
+			"    printf '%s\\0' \"$PWD\" \"$CLAUDE_CONFIG_DIR\" $argv > " + shellQuoteFor(fishPath, logFile) + "\n" +
+			"end\n"
+		writeAliasFixture(t, filepath.Join(fishCfgDir, "config.fish"), cfg, 0600)
+
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		t.Setenv("SHELL", fishPath)
+
+		testArgs := []string{
+			`a\\b`,
+			`trailing\`,
+			`x\' ; touch ` + marker + ` ; \'y`,
+			`a'b`,
+			"two words",
+		}
+		wantHome := filepath.Join(home, `O'Brien\cfg\\1`)
+		out, err := runAliasLoginShell(t, LoginShellCommandIn(workDir, append([]string{"mycc"}, testArgs...), "CLAUDE_CONFIG_DIR="+wantHome))
+		if err != nil {
+			t.Fatalf("fish login shell failed: %v\n%s", err, out)
+		}
+		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+			t.Fatalf("fish argument broke out of single quotes and executed shell syntax: %v", statErr)
+		}
+		raw, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		realWorkDir, err := filepath.EvalSymlinks(workDir)
+		if err != nil {
+			realWorkDir = workDir
+		}
+		want := strings.Join(append([]string{realWorkDir, wantHome}, testArgs...), "\x00") + "\x00"
+		if string(raw) != want {
+			t.Fatalf("fish verbatim round-trip mismatch:\ngot:  %q\nwant: %q", string(raw), want)
+		}
+	})
+}
+
 func runAliasLoginShell(t *testing.T, argv []string) ([]byte, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

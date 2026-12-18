@@ -118,14 +118,8 @@ func statStamp(path string) fileStamp {
 	return stampFromInfo(info)
 }
 
-// statAnyStamp is statStamp that also accepts directories (so directory mtime,
-// ctime and inode changes can validate caches keyed on directory contents).
-func statAnyStamp(path string) fileStamp {
-	if path == "" {
-		return fileStamp{}
-	}
-	info, err := os.Stat(path)
-	if err != nil {
+func stampAnyFromInfo(info os.FileInfo) fileStamp {
+	if info == nil {
 		return fileStamp{}
 	}
 	st := fileStamp{
@@ -136,6 +130,32 @@ func statAnyStamp(path string) fileStamp {
 	}
 	fillSysStamp(&st, info)
 	return st
+}
+
+// statAnyStamp is statStamp that also accepts directories (so directory mtime,
+// ctime and inode changes can validate caches keyed on directory contents).
+func statAnyStamp(path string) fileStamp {
+	if path == "" {
+		return fileStamp{}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}
+	}
+	return stampAnyFromInfo(info)
+}
+
+// lstatAnyStamp is statAnyStamp using os.Lstat so leaf deletions, replacements
+// and symlink repoints are detected without following symlinks.
+func lstatAnyStamp(path string) fileStamp {
+	if path == "" {
+		return fileStamp{}
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fileStamp{}
+	}
+	return stampAnyFromInfo(info)
 }
 
 // readFileStamped reads path and stats the open file descriptor afterwards so

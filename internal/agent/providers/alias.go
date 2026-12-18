@@ -207,6 +207,17 @@ func shellCommandGroup(shell, command string) string {
 	return "{\n" + command + "\n}"
 }
 
+var fishSingleQuoteReplacer = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+// shellQuoteFor quotes s as a single shell word for shell. Unlike POSIX shells,
+// fish interprets \\ and \' as escape sequences inside single-quoted strings.
+func shellQuoteFor(shell, s string) string {
+	if shellBase(shell) == "fish" {
+		return "'" + fishSingleQuoteReplacer.Replace(s) + "'"
+	}
+	return shellQuote(s)
+}
+
 // Login scripts can change the working directory. Restore it without
 // invoking a function or alias named cd.
 func shellWorkingDir(shell, dir string) string {
@@ -218,7 +229,7 @@ func shellWorkingDir(shell, dir string) string {
 	case "fish", "zsh":
 		cd = "builtin cd "
 	}
-	return cd + shellQuote(dir) + " || exit 1\n"
+	return cd + shellQuoteFor(shell, dir) + " || exit 1\n"
 }
 
 // LoginShellCommandIn keeps interactive launches in the selected workspace.
@@ -260,12 +271,12 @@ esac`, name, missing)
 	// Reapply a declared home after login. Exit on failure: "&&" would
 	// guard only the first command of a multi-command alias.
 	for _, entry := range env {
-		command.WriteString("export " + shellQuote(entry) + " || exit 1\n")
+		command.WriteString("export " + shellQuoteFor(shell, entry) + " || exit 1\n")
 	}
 	command.WriteString(name)
 	for _, arg := range argv[1:] {
 		command.WriteByte(' ')
-		command.WriteString(shellQuote(arg))
+		command.WriteString(shellQuoteFor(shell, arg))
 	}
 	return []string{shell, "-ilc", command.String()}
 }

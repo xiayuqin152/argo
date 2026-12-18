@@ -3,7 +3,8 @@
 // edit that leaves the secret field empty keeps the saved one.
 import { h, icon, bus, asset, ensureStylesheet } from './util.js';
 import { whenText } from './time-text.js';
-import { api, onLinkRecovery } from './api.js';
+import { apiFor, onLinkRecovery } from './api.js';
+import { activeHostID } from './host-client.js';
 import { modal, toast, keyboardFocusIn } from './ui.js';
 import { showError } from './error-detail.js';
 import { digestSettings } from './digest.js';
@@ -11,9 +12,10 @@ import { errorLine } from './error-model.js';
 import { DIGEST, EVENTS, defaultEvents, previewEvents, previewRequest, createLatest, outboxStatusLabel, outboxTone, outboxCounts } from './notifyout-model.js';
 const KIND = { lark: '飞书机器人', json: '通用 Webhook' };
 
-let cache = { publicUrl: '', targets: [] };
 let activeReload = null;
 let activeSync = null;
+let activeAbort = null;
+let activeHost = null;
 let visibilityBound = false;
 let connBound = false;
 let settingsBound = false;
@@ -27,11 +29,6 @@ function panelVisible(el) {
   for (let p = el; p; p = p.parentElement) if (p.hidden) return false;
   return true;
 }
-// One ordered reload stream for the whole page: a settings re-render or a
-// visibility change can start a newer read while an older one is still in
-// flight, and only the newest answer may replace the cache/list.
-let reloadSeq = 0;
-let reloadCtl = null;
 
 function kindLabel(kind) { return KIND[kind] || kind; }
 function eventLabel(name) { return (EVENTS.find((e) => e[0] === name) || [name, name])[1]; }
@@ -39,21 +36,44 @@ function eventLabel(name) { return (EVENTS.find((e) => e[0] === name) || [name, 
 // Settings group for the existing 通知 category.
 export function notifyOutSettings() {
   ensureStylesheet('notifyout', asset('/css/notifyout.css'));
+  activeAbort?.();
+  const hostID = activeHostID();
+  const hostApi = apiFor(hostID);
+  let cache = { publicUrl: '', targets: [] };
+  let reloadSeq = 0;
+  let reloadCtl = null;
+  let digestEl = null;
+  let add = null;
+  let loaded = false, loading = false, dirty = false, savingBase = false;
+
   const err = h('div.error-text', { role: 'alert' });
   const list = h('div.nw-list', h('div.nw-empty', '正在读取…'));
   const status = new Map();
   const base = h('input.text', { type: 'url', 'aria-label': 'Argo 外部地址', placeholder: 'https://argo.example.com', spellcheck: 'false' });
-  const saveBase = h('button.btn.sm', { type: 'button' }, '保存地址');
+  const saveBase = h('button.btn.sm', { type: 'button', disabled: true }, '保存地址');
+  function syncControls() {
+    saveBase.disabled = !loaded || savingBase;
+    if (add) {
+      add.disabled = !loaded || cache.targets.length >= 5;
+      add.title = loaded && cache.targets.length >= 5 ? '最多 5 个通知目标' : '';
+    }
+  }
   saveBase.addEventListener('click', async () => {
+    if (!loaded || savingBase) return;
+    savingBase = true;
+    syncControls();
     try {
       const v = await saveTargets(cache.targets, base.value.trim());
+      if (!group.isConnected) return;
       adopt(v);
-      toast('已保存外部地址');
-    } catch (e) { showError(err, e, '保存失败：'); }
+      if (activeHostID() === hostID) toast('已保存外部地址');
+    } catch (e) {
+      if (group.isConnected) showError(err, e, '保存失败：');
+    } finally {
+      savingBase = false;
+      if (group.isConnected) syncControls();
+    }
   });
-
-  let digestEl = null;
-  let loaded = false, loading = false, dirty = false;
 
   async function reload() {
     const initial = !loaded;
@@ -63,7 +83,7 @@ export function notifyOutSettings() {
     loading = true;
     dirty = false;
     try {
-      const [v, st] = await Promise.all([api.notifyTargets({ signal: ctl.signal }), api.notifyStatus({ signal: ctl.signal })]);
+      const [v, st] = await Promise.all([hostApi.notifyTargets({ signal: ctl.signal }), hostApi.notifyStatus({ signal: ctl.signal })]);
       if (seq !== reloadSeq || !group.isConnected) return; // a newer reload/adopt owns the page now
       if (reloadCtl === ctl) reloadCtl = null;
       status.clear();
@@ -74,6 +94,8 @@ export function notifyOutSettings() {
     } catch (e) {
       if (seq !== reloadSeq || e?.name === 'AbortError' || !group.isConnected) return;
       if (reloadCtl === ctl) reloadCtl = null;
+      loaded = false;
+      syncControls();
       showError(err, e, '读取通知目标失败：');
       list.textContent = '';
       list.append(h('div.nw-empty', '暂时读不到通知目标。'));
@@ -88,6 +110,7 @@ export function notifyOutSettings() {
     reloadCtl?.abort();
     reloadCtl = null;
     loading = false;
+    loaded = true;
     cache = { publicUrl: v?.publicUrl || '', targets: Array.isArray(v?.targets) ? v.targets : [] };
     base.value = cache.publicUrl;
     render();
@@ -97,10 +120,7 @@ export function notifyOutSettings() {
 
   function render() {
     list.textContent = '';
-    if (add) {
-      add.disabled = cache.targets.length >= 5;
-      add.title = add.disabled ? '最多 5 个通知目标' : '';
-    }
+    syncControls();
     if (!cache.targets.length) {
       list.append(h('div.nw-empty', '还没有通知目标。新建一个后，人不在电脑前时会收到飞书或 Webhook 提醒。'));
       return;
@@ -118,9 +138,11 @@ export function notifyOutSettings() {
       type: 'button', role: 'switch', 'aria-checked': t.enabled ? 'true' : 'false',
       title: t.enabled ? '点击停用' : '点击启用',
       onclick: async () => {
+        if (!loaded) return;
         try {
-          adopt(await saveTargets(cache.targets.map((x) => (x.id === t.id ? { ...x, enabled: !t.enabled } : x)), cache.publicUrl));
-        } catch (e) { showError(err, e, '切换失败：'); }
+          const v = await saveTargets(cache.targets.map((x) => (x.id === t.id ? { ...x, enabled: !t.enabled } : x)), cache.publicUrl);
+          if (group.isConnected) adopt(v);
+        } catch (e) { if (group.isConnected) showError(err, e, '切换失败：'); }
       },
     }, t.enabled ? '已启用' : '已停用');
     const test = h('button.btn.sm', {
@@ -129,18 +151,18 @@ export function notifyOutSettings() {
         test.disabled = true;
         test.textContent = '发送中…';
         try {
-          await api.testNotifyTarget(t.id);
-          toast(`测试消息已发送到「${t.name}」`);
+          await hostApi.testNotifyTarget(t.id);
+          if (activeHostID() === hostID) toast(`测试消息已发送到「${t.name}」`);
           basis(t.id, { ok: true, at: new Date().toISOString() });
         } catch (e) {
           const detail = e.body?.status ? `HTTP ${e.body.status}${e.body.code ? ` · 飞书错误码 ${e.body.code}` : ''}：` : '';
-          showError(err, e, `「${t.name}」测试失败：${detail}`);
-          toast(`「${t.name}」测试失败`, 'err');
+          if (group.isConnected) showError(err, e, `「${t.name}」测试失败：${detail}`);
+          if (activeHostID() === hostID) toast(`「${t.name}」测试失败`, 'err');
           basis(t.id, { ok: false, at: new Date().toISOString(), error: `${detail}${errorLine(e)}` });
         } finally {
           test.disabled = false;
           test.textContent = '发送测试消息';
-          render();
+          if (group.isConnected) render();
         }
       },
     }, '发送测试消息');
@@ -171,12 +193,13 @@ export function notifyOutSettings() {
   async function history(t) {
     const list = h('div.nw-history', h('div.nw-empty', '正在读取…'));
     const err = h('div.error-text', { role: 'alert' });
-    let seq = 0;
+    let seq = 0, closed = false;
     async function load() {
+      if (closed) return;
       const n = ++seq;
       try {
-        const v = await api.notifyHistory({ target: t.id, limit: 100 });
-        if (n !== seq) return;
+        const v = await hostApi.notifyHistory({ target: t.id, limit: 100 });
+        if (closed || n !== seq) return;
         err.textContent = '';
         list.textContent = '';
         const records = v?.records || [];
@@ -186,23 +209,27 @@ export function notifyOutSettings() {
         }
         for (const r of records) list.append(historyRow(t, r, load, err));
       } catch (e) {
-        if (n !== seq) return;
+        if (closed || n !== seq) return;
         list.textContent = '';
         list.append(h('div.nw-empty', '暂时读不到投递记录。'));
         showError(err, e, '读取投递记录失败：');
       }
     }
     load();
-    await modal({
-      title: `「${t.name}」的投递记录`,
-      body: h('div.nw-dialog',
-        h('p.hint', '一条记录是一个事件对这个目标的一次外发决定；待投递和发送失败的项目可以立即重试，重试会再次向这个 webhook 发送消息。记录在 Argo 自己的状态目录里，不含目标地址或密钥。'),
-        list, err),
-      buttons: [
-        { label: '刷新', onClick: async () => { await load(); return false; } },
-        { label: '关闭', value: null, primary: true },
-      ],
-    });
+    try {
+      await modal({
+        title: `「${t.name}」的投递记录`,
+        body: h('div.nw-dialog',
+          h('p.hint', '一条记录是一个事件对这个目标的一次外发决定；待投递和发送失败的项目可以立即重试，重试会再次向这个 webhook 发送消息。记录在 Argo 自己的状态目录里，不含目标地址或密钥。'),
+          list, err),
+        buttons: [
+          { label: '刷新', onClick: async () => { await load(); return false; } },
+          { label: '关闭', value: null, primary: true },
+        ],
+      });
+    } finally {
+      closed = true;
+    }
   }
 
   function historyRow(t, r, reload, err) {
@@ -218,8 +245,8 @@ export function notifyOutSettings() {
         b.disabled = true;
         b.textContent = '重试中…';
         try {
-          await api.retryNotifyDelivery(r.id);
-          toast(`已重新排队到「${t.name}」`);
+          await hostApi.retryNotifyDelivery(r.id);
+          if (activeHostID() === hostID) toast(`已重新排队到「${t.name}」`);
           await reload();
         } catch (e2) {
           showError(err, e2, '重试失败：');
@@ -241,17 +268,30 @@ export function notifyOutSettings() {
   // keeps the removed one, secret included, for a minute; the page never has
   // the secret). The delivery history starts empty either way.
   async function remove(t, button) {
+    if (!loaded) return;
     const focus = keyboardFocusIn(button); // the row is redrawn by adopt()
-    try { adopt(await saveTargets(cache.targets.filter((x) => x.id !== t.id), cache.publicUrl)); }
-    catch (e) { err.textContent = '删除失败：' + e.message; return; }
+    try {
+      const v = await saveTargets(cache.targets.filter((x) => x.id !== t.id), cache.publicUrl);
+      if (group.isConnected) adopt(v);
+    } catch (e) {
+      if (group.isConnected) err.textContent = '删除失败：' + e.message;
+      return;
+    }
     toast(`已删除「${t.name}」`, '', { action: { label: '撤销', run: () => restore(t) }, focus });
   }
   async function restore(t) {
     try {
-      adopt(await api.restoreNotifyTarget(t.id));
+      const v = await hostApi.restoreNotifyTarget(t.id);
+      if (group.isConnected) adopt(v);
+      else if (activeHost === hostID) activeReload?.();
       toast(`已恢复「${t.name}」`);
     } catch (e) {
-      if (e.status === 409) { toast(`「${t.name}」已经恢复过`, 'warn'); reload(); return; }
+      if (e.status === 409) {
+        toast(`「${t.name}」已经恢复过`, 'warn');
+        if (group.isConnected) reload();
+        else if (activeHost === hostID) activeReload?.();
+        return;
+      }
       const again = e.status === 404 ? `已超过撤销时间，需要重新新建「${t.name}」${t.hasSecret ? '并重新填写签名密钥' : ''}` : (e.body?.error || e.message);
       toast('撤销失败：' + again, 'err');
     }
@@ -273,13 +313,14 @@ export function notifyOutSettings() {
         ...(t.pendingSecret !== undefined ? { secret: t.pendingSecret } : {}),
       })),
     };
-    const v = await api.updateNotifyTargets(body);
+    const v = await hostApi.updateNotifyTargets(body);
     // A one-shot secret write must not be replayed on the next save.
     for (const t of v.targets || []) delete t.pendingSecret;
     return v;
   }
 
   async function edit(t) {
+    if (!loaded) return;
     const draft = t || { name: '', kind: 'json', url: '', events: defaultEvents(), includeBody: false, onlyWhenAway: true, enabled: true };
     const name = h('input.text', { value: draft.name, 'aria-label': '名称', placeholder: '例如：研发群机器人', spellcheck: 'false' });
     const kind = h('select.text', { 'aria-label': '类型' }, h('option', { value: 'json' }, '通用 Webhook'), h('option', { value: 'lark' }, '飞书群机器人'));
@@ -314,6 +355,7 @@ export function notifyOutSettings() {
     const latest = createLatest();
     let previewCtl = null;
     let previewTimer = 0;
+    let closed = false;
     const chosenEvents = () => [...events].filter(([, cb]) => cb.checked).map(([id]) => id);
     const fillPreviewEvents = () => {
       const want = previewEvents(chosenEvents());
@@ -323,23 +365,25 @@ export function notifyOutSettings() {
     };
     const refreshPreview = async () => {
       previewTimer = 0;
+      if (closed) return;
       const n = latest.next();
       previewCtl?.abort();
       const ctl = previewCtl = new AbortController();
       try {
-        const v = await api.notifyPreview(previewRequest({
+        const v = await hostApi.notifyPreview(previewRequest({
           kind: kind.value, includeBody: includeBody.checked, event: previewEvent.value,
           secretTyped: secret.value, hasSecret: draft.hasSecret, clearSecret: clearSecret.checked,
         }), { signal: ctl.signal });
-        if (!latest.current(n)) return;
+        if (closed || !latest.current(n)) return;
         previewText.textContent = v.text;
         previewErr.textContent = '';
       } catch (e) {
-        if (!latest.current(n) || e?.name === 'AbortError') return;
+        if (closed || !latest.current(n) || e?.name === 'AbortError') return;
         previewErr.textContent = '预览失败：' + e.message;
       }
     };
     const schedulePreview = () => {
+      if (closed) return;
       if (previewTimer) clearTimeout(previewTimer);
       previewTimer = setTimeout(refreshPreview, 80);
     };
@@ -349,58 +393,65 @@ export function notifyOutSettings() {
     fillPreviewEvents();
     refreshPreview();
     let saving = false;
-    await modal({
-      title: t ? '编辑通知目标' : '新建通知目标',
-      body: h('div.nw-dialog',
-        h('div.nw-field', h('label', '名称'), name),
-        h('div.nw-field', h('label', '类型'), kind),
-        h('div.nw-field', h('label', 'Webhook 地址'), url),
-        secretField,
-        h('div.nw-field', h('label', '事件'), evBox),
-        h('div.nw-field', h('label', '内容'), h('div.nw-opts',
-          h('label.nw-check', includeBody, '附带摘要（问题、错误或结果，最多 300 字，令牌和密钥会打码）'),
-          h('p.hint', '不勾时只发事件类型（如「Argo · Agent 等你回答」），每日回顾只发计数；勾选后带工作区名、Agent 标题和摘要，回顾包含当天所有 Agent 的标题。'),
-          h('label.nw-check', away, '仅在我离开时发送'),
-          h('label.nw-check', enabled, '启用'))),
-        h('div.nw-field', h('label', '预览'), h('div.nw-preview-box', previewEvent, previewText, previewErr)),
-        h('p.hint', '地址必须使用 https；本地回环地址（127.0.0.1 / localhost）可用 http。密钥只保存在 Argo 自己的配置目录，接口不会返回。'),
-        localErr),
-      buttons: [
-        { label: '取消', value: null },
-        {
-          label: '保存', primary: true, onClick: async () => {
-            // Save inside the dialog: a server rejection must keep what the
-            // user typed (the old code closed first and lost the form).
-            if (saving) return false;
-            const chosen = [...events].filter(([, cb]) => cb.checked).map(([id]) => id);
-            if (!name.value.trim()) { localErr.textContent = '请填写名称'; return false; }
-            if (!url.value.trim()) { localErr.textContent = '请填写 Webhook 地址'; return false; }
-            if (!chosen.length) { localErr.textContent = '至少选择一个事件'; return false; }
-            const next = {
-              id: t?.id, name: name.value.trim(), kind: kind.value, url: url.value.trim(), events: chosen,
-              includeBody: includeBody.checked, onlyWhenAway: away.checked, enabled: enabled.checked,
-            };
-            if (kind.value === 'lark') {
-              if (secret.value) next.pendingSecret = secret.value;
-              else if (clearSecret.checked) next.pendingSecret = '';
-            }
-            const targets = t ? cache.targets.map((x) => (x.id === t.id ? { ...x, ...next } : x)) : [...cache.targets, next];
-            saving = true;
-            try {
-              adopt(await saveTargets(targets, cache.publicUrl));
-              return true;
-            } catch (e) {
-              showError(localErr, e, '保存失败：');
-              return false;
-            } finally { saving = false; }
+    try {
+      await modal({
+        title: t ? '编辑通知目标' : '新建通知目标',
+        body: h('div.nw-dialog',
+          h('div.nw-field', h('label', '名称'), name),
+          h('div.nw-field', h('label', '类型'), kind),
+          h('div.nw-field', h('label', 'Webhook 地址'), url),
+          secretField,
+          h('div.nw-field', h('label', '事件'), evBox),
+          h('div.nw-field', h('label', '内容'), h('div.nw-opts',
+            h('label.nw-check', includeBody, '附带摘要（问题、错误或结果，最多 300 字，令牌和密钥会打码）'),
+            h('p.hint', '不勾时只发事件类型（如「Argo · Agent 等你回答」），每日回顾只发计数；勾选后带工作区名、Agent 标题和摘要，回顾包含当天所有 Agent 的标题。'),
+            h('label.nw-check', away, '仅在我离开时发送'),
+            h('label.nw-check', enabled, '启用'))),
+          h('div.nw-field', h('label', '预览'), h('div.nw-preview-box', previewEvent, previewText, previewErr)),
+          h('p.hint', '地址必须使用 https；本地回环地址（127.0.0.1 / localhost）可用 http。密钥只保存在 Argo 自己的配置目录，接口不会返回。'),
+          localErr),
+        buttons: [
+          { label: '取消', value: null },
+          {
+            label: '保存', primary: true, onClick: async () => {
+              // Save inside the dialog: a server rejection must keep what the
+              // user typed (the old code closed first and lost the form).
+              if (saving) return false;
+              const chosen = [...events].filter(([, cb]) => cb.checked).map(([id]) => id);
+              if (!name.value.trim()) { localErr.textContent = '请填写名称'; return false; }
+              if (!url.value.trim()) { localErr.textContent = '请填写 Webhook 地址'; return false; }
+              if (!chosen.length) { localErr.textContent = '至少选择一个事件'; return false; }
+              const next = {
+                id: t?.id, name: name.value.trim(), kind: kind.value, url: url.value.trim(), events: chosen,
+                includeBody: includeBody.checked, onlyWhenAway: away.checked, enabled: enabled.checked,
+              };
+              if (kind.value === 'lark') {
+                if (secret.value) next.pendingSecret = secret.value;
+                else if (clearSecret.checked) next.pendingSecret = '';
+              }
+              const targets = t ? cache.targets.map((x) => (x.id === t.id ? { ...x, ...next } : x)) : [...cache.targets, next];
+              saving = true;
+              try {
+                const v = await saveTargets(targets, cache.publicUrl);
+                if (group.isConnected) adopt(v);
+                return true;
+              } catch (e) {
+                showError(localErr, e, '保存失败：');
+                return false;
+              } finally { saving = false; }
+            },
           },
-        },
-      ],
-    });
+        ],
+      });
+    } finally {
+      closed = true;
+      if (previewTimer) { clearTimeout(previewTimer); previewTimer = 0; }
+      previewCtl?.abort();
+      previewCtl = null;
+    }
   }
 
-  const add = h('button.btn.primary', { type: 'button', onclick: () => edit(null) }, icon('plus'), '新建通知目标');
-  add.disabled = false;
+  add = h('button.btn.primary', { type: 'button', disabled: true, onclick: () => edit(null) }, icon('plus'), '新建通知目标');
   const head = h('div.nw-head', h('div', h('h3', '通知外发'),
     h('p.settings-desc', '人不在电脑前时，把「等你回答 / 出错 / 任务结果」推到飞书群机器人或任意 Webhook。')),
     add);
@@ -420,6 +471,8 @@ export function notifyOutSettings() {
   }
   // Keep the list in step when the page becomes visible again; never a
   // resident poller. One module-level listener serves every page open.
+  activeHost = hostID;
+  activeAbort = () => { reloadSeq++; reloadCtl?.abort(); reloadCtl = null; };
   activeReload = requestReload;
   activeSync = sync;
   if (!visibilityBound && typeof document !== 'undefined') {

@@ -294,3 +294,131 @@ func TestServeHelpKeepsLauncherEnvironment(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIParseInterleavedSubcommandHelp(t *testing.T) {
+	t.Run("terminalRun", func(t *testing.T) {
+		for _, base := range [][]string{
+			{"list"},
+			{"read"},
+			{"read", "t1"},
+			{"wait"},
+			{"wait", "t1"},
+		} {
+			for _, hf := range []string{"--help", "-h"} {
+				args := append(append([]string(nil), base...), hf)
+				var out, errb strings.Builder
+				err := terminalRun(args, &out, &errb)
+				if commandExitCode(err) != 0 {
+					t.Errorf("terminalRun(%v): exit %d (err %v), want 0", args, commandExitCode(err), err)
+				}
+				if out.String() != terminalHelp {
+					t.Errorf("terminalRun(%v): stdout = %q, want terminalHelp", args, out.String())
+				}
+				if errb.Len() != 0 {
+					t.Errorf("terminalRun(%v): unexpected stderr = %q", args, errb.String())
+				}
+			}
+		}
+	})
+
+	t.Run("argoCLI", func(t *testing.T) {
+		cases := []struct {
+			base []string
+			want string
+		}{
+			{base: []string{"terminal", "read"}, want: "argo terminal read"},
+			{base: []string{"terminal", "wait"}, want: "argo terminal wait"},
+			{base: []string{"skills", "list"}, want: "argo-cli skills list"},
+			{base: []string{"skills", "show"}, want: "argo-cli skills show"},
+			{base: []string{"skills", "install"}, want: "argo-cli skills install"},
+			{base: []string{"skills", "rollback"}, want: "argo-cli skills rollback"},
+			{base: []string{"skills", "uninstall"}, want: "argo-cli skills uninstall"},
+			{base: []string{"recipe", "list"}, want: "argo-cli recipe list"},
+			{base: []string{"recipe", "run"}, want: "argo-cli recipe run"},
+			{base: []string{"recipe", "run", "r1"}, want: "argo-cli recipe run"},
+			{base: []string{"project", "remove-root"}, want: "argo-cli project remove-root"},
+			{base: []string{"project", "remove-root", "p1"}, want: "argo-cli project remove-root"},
+			{base: []string{"repo", "remove-root"}, want: "argo-cli project remove-root"},
+			{base: []string{"api", "GET"}, want: "argo-cli api METHOD /api/path"},
+			{base: []string{"api", "GET", "/api/health"}, want: "支持的 JSON 接口"},
+			{base: []string{"review", "debate", "status"}, want: "argo review debate status"},
+			{base: []string{"review", "debate", "status", "d1"}, want: "argo review debate status"},
+			{base: []string{"review", "debate", "stop"}, want: "argo review debate stop"},
+			{base: []string{"review", "debate", "stop", "d1"}, want: "argo review debate stop"},
+		}
+		for _, tc := range cases {
+			for _, hf := range []string{"--help", "-h"} {
+				args := append(append([]string(nil), tc.base...), hf)
+				var out, errb strings.Builder
+				err := argoCLI(args, strings.NewReader(""), &out, &errb)
+				if !errors.Is(err, flag.ErrHelp) {
+					t.Errorf("argoCLI(%v): err = %v, want flag.ErrHelp", args, err)
+				}
+				if commandExitCode(err) != 0 {
+					t.Errorf("argoCLI(%v): exit %d (err %v), want 0", args, commandExitCode(err), err)
+				}
+				if !strings.Contains(out.String(), tc.want) {
+					t.Errorf("argoCLI(%v): stdout = %q, want substring %q", args, out.String(), tc.want)
+				}
+				if errb.Len() != 0 {
+					t.Errorf("argoCLI(%v): unexpected stderr = %q", args, errb.String())
+				}
+			}
+		}
+	})
+
+	t.Run("argoReviewDebateAbsorbsErrHelpForReviewMain", func(t *testing.T) {
+		for _, action := range []string{"status", "stop"} {
+			for _, hf := range []string{"--help", "-h"} {
+				var out, errb strings.Builder
+				err := argoReviewDebate([]string{action, hf}, strings.NewReader(""), &out, &errb)
+				if err != nil {
+					t.Errorf("argoReviewDebate(%s %s): err = %v, want nil", action, hf, err)
+				}
+				if out.String() != reviewDebateHelp {
+					t.Errorf("argoReviewDebate(%s %s): stdout = %q, want reviewDebateHelp", action, hf, out.String())
+				}
+				if errb.Len() != 0 {
+					t.Errorf("argoReviewDebate(%s %s): unexpected stderr = %q", action, hf, errb.String())
+				}
+			}
+		}
+	})
+
+	t.Run("reviewDebateShowDirect", func(t *testing.T) {
+		for _, action := range []string{"status", "stop"} {
+			var out, errb strings.Builder
+			err := reviewDebateShow(action, []string{"d123", "--json", "--help"}, &out, &errb)
+			if !errors.Is(err, flag.ErrHelp) {
+				t.Errorf("reviewDebateShow(%s): err = %v, want flag.ErrHelp", action, err)
+			}
+			if out.String() != reviewDebateHelp {
+				t.Errorf("reviewDebateShow(%s): stdout = %q, want reviewDebateHelp", action, out.String())
+			}
+			if errb.Len() != 0 {
+				t.Errorf("reviewDebateShow(%s): unexpected stderr = %q", action, errb.String())
+			}
+		}
+	})
+
+	t.Run("badFlagsKeepStdoutCleanAndExitTwo", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"terminal", "read", "--no-such-flag"},
+			{"skills", "list", "--no-such-flag"},
+			{"recipe", "list", "--no-such-flag"},
+			{"recipe", "run", "--no-such-flag"},
+			{"project", "remove-root", "--no-such-flag"},
+			{"api", "GET", "--no-such-flag"},
+			{"review", "debate", "status", "--no-such-flag"},
+		} {
+			var out, errb strings.Builder
+			err := argoCLI(args, strings.NewReader(""), &out, &errb)
+			if commandExitCode(err) != control.CodeUsage {
+				t.Errorf("argoCLI(%v): exit %d (err %v), want %d", args, commandExitCode(err), err, control.CodeUsage)
+			}
+			if out.Len() != 0 {
+				t.Errorf("argoCLI(%v): bad flag polluted stdout with %q", args, out.String())
+			}
+		}
+	})
+}

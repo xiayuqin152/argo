@@ -587,6 +587,160 @@ func TestClassifyInPlacePermissionAndColdCacheLaunchPermission(t *testing.T) {
 	}
 }
 
+func TestClassifyInPlacePermissionCodexSubcommandsAndShortEq(t *testing.T) {
+	state := t.TempDir()
+	home := t.TempDir()
+	cwd := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", home)
+
+	binDir := t.TempDir()
+	codexBin := filepath.Join(binDir, "codex")
+	if err := os.WriteFile(codexBin, []byte("\x7fELFfake"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"PATH=" + binDir}
+
+	mkManifest := func(id string) model.Manifest {
+		return model.Manifest{
+			Version:    1,
+			ID:         id,
+			Created:    time.Now().UTC(),
+			CWD:        cwd,
+			LaunchID:   "l-" + id,
+			NativeHome: filepath.Join(home, ".codex"),
+			InPlace:    true,
+			Profile:    model.Profile{Name: "codex", Engine: "codex", Command: "codex", Path: codexBin},
+		}
+	}
+
+	cases := []struct {
+		name         string
+		args         []string
+		wantAutonomy string
+		wantLevel    string
+		wantKitSrc   string
+		wantBypass   bool
+	}{
+		{
+			name:         "resume_short_sandbox_readonly",
+			args:         []string{"resume", "-s", "read-only", "sess-1"},
+			wantAutonomy: AutonomyReadonly,
+			wantLevel:    PermissionReadonly,
+			wantKitSrc:   model.PermissionProfileLow,
+		},
+		{
+			name:         "fork_long_sandbox_readonly",
+			args:         []string{"fork", "--sandbox", "read-only", "sess-1"},
+			wantAutonomy: AutonomyReadonly,
+			wantLevel:    PermissionReadonly,
+			wantKitSrc:   model.PermissionProfileLow,
+		},
+		{
+			name:         "resume_yolo",
+			args:         []string{"resume", "--yolo", "sess-1"},
+			wantAutonomy: "",
+			wantLevel:    PermissionFull,
+			wantKitSrc:   model.PermissionProfileFull,
+			wantBypass:   true,
+		},
+		{
+			name:         "resume_dangerous_bypass_last",
+			args:         []string{"resume", "--dangerously-bypass-approvals-and-sandbox", "--last"},
+			wantAutonomy: "",
+			wantLevel:    PermissionFull,
+			wantKitSrc:   model.PermissionProfileFull,
+			wantBypass:   true,
+		},
+		{
+			name:         "short_sandbox_eq_readonly",
+			args:         []string{"-s=read-only"},
+			wantAutonomy: AutonomyReadonly,
+			wantLevel:    PermissionReadonly,
+			wantKitSrc:   model.PermissionProfileLow,
+		},
+		{
+			name:         "short_config_eq_sandbox_readonly",
+			args:         []string{"-c=sandbox_mode=read-only"},
+			wantAutonomy: AutonomyReadonly,
+			wantLevel:    PermissionReadonly,
+			wantKitSrc:   model.PermissionProfileLow,
+		},
+		{
+			name:         "resume_short_sandbox_eq_readonly",
+			args:         []string{"resume", "-s=read-only", "sess-1"},
+			wantAutonomy: AutonomyReadonly,
+			wantLevel:    PermissionReadonly,
+			wantKitSrc:   model.PermissionProfileLow,
+		},
+		{
+			name:         "resume_short_config_eq_sandbox_readonly",
+			args:         []string{"resume", "-c=sandbox_mode=read-only", "sess-1"},
+			wantAutonomy: AutonomyReadonly,
+			wantLevel:    PermissionReadonly,
+			wantKitSrc:   model.PermissionProfileLow,
+		},
+		{
+			name:         "resume_after_double_dash_cannot_spoof_bypass",
+			args:         []string{"resume", "--", "--yolo"},
+			wantAutonomy: AutonomyWorkspace,
+			wantLevel:    PermissionEdits,
+			wantKitSrc:   model.PermissionProfileLow,
+		},
+		{
+			name:         "positional_prompt_cannot_spoof_bypass",
+			args:         []string{"explain --yolo"},
+			wantAutonomy: AutonomyWorkspace,
+			wantLevel:    PermissionEdits,
+			wantKitSrc:   model.PermissionProfileLow,
+		},
+		{
+			name:         "unrelated_flag_value_cannot_spoof_bypass",
+			args:         []string{"resume", "-m", "--yolo", "sess-1"},
+			wantAutonomy: AutonomyWorkspace,
+			wantLevel:    PermissionEdits,
+			wantKitSrc:   model.PermissionProfileLow,
+		},
+		{
+			name:         "variadic_image_stops_at_bypass_flag",
+			args:         []string{"resume", "-i", "shot.png", "--yolo", "sess-1"},
+			wantAutonomy: "",
+			wantLevel:    PermissionFull,
+			wantKitSrc:   model.PermissionProfileFull,
+			wantBypass:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := mkManifest("ip-codex-" + tc.name)
+			aut, perm, kit := ClassifyInPlacePermission(m, tc.args, env)
+			if aut != tc.wantAutonomy || perm.Level != tc.wantLevel || perm.From != "profile" || kit.Source != tc.wantKitSrc {
+				t.Fatalf("args=%q: got aut=%q perm=%+v kit=%+v, want aut=%q level=%q kitSrc=%q",
+					tc.args, aut, perm, kit, tc.wantAutonomy, tc.wantLevel, tc.wantKitSrc)
+			}
+			m.Autonomy = aut
+			if err := store.Create(m); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeKit(m, nil, kit, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := ApprovalsBypassed(m); got != tc.wantBypass {
+				t.Fatalf("args=%q: ApprovalsBypassed=%v, want %v", tc.args, got, tc.wantBypass)
+			}
+			if got := CodexApprovalsShown(m); got != !tc.wantBypass {
+				t.Fatalf("args=%q: CodexApprovalsShown=%v, want %v", tc.args, got, !tc.wantBypass)
+			}
+			cold := LaunchPermission(m, env)
+			if cold.Level != tc.wantLevel || cold.From != "profile" {
+				t.Fatalf("args=%q: cold LaunchPermission=%+v, want level=%q from=profile", tc.args, cold, tc.wantLevel)
+			}
+		})
+	}
+}
+
 func TestHookInPlaceUnboundSessionStart(t *testing.T) {
 	state := t.TempDir()
 	home := t.TempDir()

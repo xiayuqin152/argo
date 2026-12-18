@@ -177,17 +177,18 @@ func profilePermission(p model.Profile, cwd string) (permissionIntent, permissio
 					mark(true, a)
 				}
 			case len(a) > 2 && a[0] == '-' && a[1] != '-':
+				val := strings.TrimPrefix(a[2:], "=")
 				switch a[1] {
 				case 's', 'a', 'p':
 					sw.args = append(sw.args, a)
 					if a[1] == 's' {
-						sw.sandbox = a[2:]
+						sw.sandbox = val
 					}
 					sw.profile = sw.profile || a[1] == 'p'
 					mark(true, a)
 				case 'c':
-					if codexPermissionConfig(a[2:]) {
-						sw.noteCodexConfig("-c", a[2:])
+					if codexPermissionConfig(val) {
+						sw.noteCodexConfig("-c", val)
 						mark(true, a)
 					}
 				}

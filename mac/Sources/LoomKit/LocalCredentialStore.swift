@@ -181,14 +181,17 @@ public final class LocalCredentialStore: @unchecked Sendable {
         }
     }
 
-    /// Removes the local credential file (without following symlinks) and
-    /// best-effort removes any legacy Keychain item non-interactively.
+    /// Best-effort removes any legacy Keychain item non-interactively before
+    /// removing the local credential file (without following symlinks) and
+    /// bumping the mutation counter, so concurrent reads cannot observe a
+    /// missing local file with a post-delete generation while the legacy entry
+    /// still exists and resurrect it to disk.
     public func delete(_ id: UUID, kind: Kind) {
+        legacyDelete(id, kind)
         lock.withLock {
             deleteLocalLocked(for: id, kind: kind)
             bumpMutationLocked(id: id, kind: kind)
         }
-        legacyDelete(id, kind)
     }
 
     // MARK: - Migration

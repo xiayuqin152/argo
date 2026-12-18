@@ -50,9 +50,8 @@ function commandScope() {
 
 export function invalidateQuickCommands() { cache.clear(); }
 
-async function fetchList(projectId = '') {
+async function fetchList(projectId = '', hostID = activeHostID()) {
   const key = projectId || '';
-  const hostID = activeHostID();
   const view = await apiFor(hostID).quickCommands(key);
   const data = { global: Array.isArray(view?.global) ? view.global : [], project: Array.isArray(view?.project) ? view.project : [] };
   cache.bound(hostID).set(key, data);
@@ -61,11 +60,11 @@ async function fetchList(projectId = '') {
 
 // The message commands of a Project for the Agent composer's ; list: the
 // cached rows (null before the first read); loadMessageCommands reads anew.
-export function messageCommands(projectId = '') {
-  const data = cache.get(projectId || '');
+export function messageCommands(projectId = '', hostID = activeHostID()) {
+  const data = cache.bound(hostID).get(projectId || '');
   return data ? M.mergeCommands(data.global, data.project).filter(M.isMessage) : null;
 }
-export const loadMessageCommands = (projectId = '') => fetchList(projectId).then(() => messageCommands(projectId));
+export const loadMessageCommands = (projectId = '', hostID = undefined) => fetchList(projectId, hostID ?? activeHostID()).then(() => messageCommands(projectId, hostID));
 
 // FT43-04: when each command was last run from the palette or the ＋ menu
 // (id → time, page storage, this origin only).

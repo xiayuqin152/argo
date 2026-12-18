@@ -626,6 +626,11 @@ function copyOutput(env, pane, r) {
 // the user filtered there, sent instead of the whole output.
 function sendToAgent(env, pane, r, shown = null) {
   if (!r) return false;
+  const focus = env.focusRef?.();
+  if (pane.released || (focus && ((pane.hostID && pane.hostID !== focus.hostID) || (pane.ws && pane.ws !== focus.wsID)))) {
+    env.toast('请先切回这个终端所在的主机和工作区，再发给 Agent', 'warn');
+    return true;
+  }
   const out = shown ? null : pane.blocks.output(r);
   if (!shown && out === null) { env.toast(OUTPUT_GONE, 'warn'); return true; }
   if (out?.pending) { env.toast('终端还在重放这条命令的输出，稍后再试', 'warn'); return true; }
@@ -634,7 +639,8 @@ function sendToAgent(env, pane, r, shown = null) {
   const text = agentPayload(r.b, { line: r.b.command ? '' : pane.blocks.promptLine(r), output: shown ? shown.output : out.text, partial: shown ? !!shown.partial : out.partial, filter: shown?.filter || '' });
   // The one delivery path (D69, BG196-02): queued while the Agent works,
   // never typed into a dialog; deliver focuses it and says when it queued.
-  env.deliver({ terminal: t.id, text, source: 'command-block' }).then((res) => { if (res.delivered) env.toast(`已发给 ${res.name}（未回车）`); });
+  env.deliver({ terminal: t.id, ...(pane.hostID ? { hostID: pane.hostID } : {}), text, source: 'command-block' })
+    .then((res) => { if (res?.delivered) env.toast(`已发给 ${res.name}（未回车）`); });
   return true;
 }
 

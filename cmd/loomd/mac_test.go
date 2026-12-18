@@ -38,6 +38,84 @@ func TestParseInterspersed(t *testing.T) {
 	}
 }
 
+func TestMacParseInterspersedDoubleDashFlagValue(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		args      []string
+		wantWin   string
+		wantCount int
+		wantJSON  bool
+		wantFG    bool
+		wantPos   []string
+	}{
+		{
+			name:      "double-dash flag value keeps parsing trailing flags",
+			args:      []string{"--win", "--", "e3", "--count", "2", "--json"},
+			wantWin:   "--",
+			wantCount: 2,
+			wantJSON:  true,
+			wantPos:   []string{"e3"},
+		},
+		{
+			name:      "single-dash form with double-dash value",
+			args:      []string{"-win", "--", "e3", "--count", "2", "--json"},
+			wantWin:   "--",
+			wantCount: 2,
+			wantJSON:  true,
+			wantPos:   []string{"e3"},
+		},
+		{
+			name:      "equals-attached double-dash value",
+			args:      []string{"--win=--", "e3", "--count", "2", "--json"},
+			wantWin:   "--",
+			wantCount: 2,
+			wantJSON:  true,
+			wantPos:   []string{"e3"},
+		},
+		{
+			name:      "double-dash value followed by real double-dash terminator",
+			args:      []string{"--win", "--", "--", "e3", "--count", "2", "--json"},
+			wantWin:   "--",
+			wantCount: 0,
+			wantJSON:  false,
+			wantPos:   []string{"e3", "--count", "2", "--json"},
+		},
+		{
+			name:     "bool flag followed by real double-dash terminator",
+			args:     []string{"--json", "--", "e3", "--win", "w1"},
+			wantWin:  "",
+			wantJSON: true,
+			wantPos:  []string{"e3", "--win", "w1"},
+		},
+		{
+			name:     "equals bool flag followed by real double-dash terminator",
+			args:     []string{"--allow-foreground=false", "--", "e3", "--win", "w1"},
+			wantWin:  "",
+			wantFG:   false,
+			wantPos:  []string{"e3", "--win", "w1"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := flag.NewFlagSet("mac", flag.ContinueOnError)
+			win := f.String("win", "", "")
+			count := f.Int("count", 0, "")
+			asJSON := f.Bool("json", false, "")
+			fg := f.Bool("allow-foreground", false, "")
+			pos, err := parseInterspersed(f, tc.args)
+			if err != nil {
+				t.Fatalf("parseInterspersed(%v) unexpected error: %v", tc.args, err)
+			}
+			if *win != tc.wantWin || *count != tc.wantCount || *asJSON != tc.wantJSON || *fg != tc.wantFG || !reflect.DeepEqual(pos, tc.wantPos) {
+				t.Fatalf("parseInterspersed(%v) = (win=%q count=%d json=%v fg=%v pos=%v), want (win=%q count=%d json=%v fg=%v pos=%v)",
+					tc.args, *win, *count, *asJSON, *fg, pos, tc.wantWin, tc.wantCount, tc.wantJSON, tc.wantFG, tc.wantPos)
+			}
+		})
+	}
+}
+
 func TestTargetForms(t *testing.T) {
 	t.Parallel()
 	a := map[string]any{}

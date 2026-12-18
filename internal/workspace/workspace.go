@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"weak"
 
 	"golang.org/x/sys/unix"
 
@@ -317,16 +318,44 @@ func Open() (*Store, error) {
 func OpenAt(path string) *Store {
 	s := &Store{path: path}
 	open.mu.Lock()
-	open.stores = append(open.stores, s)
+	collectOpenStoresLocked(nil)
+	open.stores = append(open.stores, weak.Make(s))
 	open.mu.Unlock()
 	return s
 }
 
-// open lists the stores of this process so the text purge can invalidate
-// their caches while holding their mutexes (BG212-02).
+// open lists live stores of this process via weak pointers so the text purge
+// can invalidate their caches while holding their mutexes (BG212-02) without
+// retaining dropped transient stores.
 var open struct {
 	mu     sync.Mutex
-	stores []*Store
+	stores []weak.Pointer[Store]
+}
+
+// collectOpenStoresLocked drops collected stores in-place, preserving creation
+// order, and returns strong pointers for every live store matched by match.
+func collectOpenStoresLocked(match func(*Store) bool) []*Store {
+	var matched []*Store
+	live := open.stores[:0]
+	for _, wp := range open.stores {
+		s := wp.Value()
+		if s == nil {
+			continue
+		}
+		live = append(live, wp)
+		if match != nil && match(s) {
+			matched = append(matched, s)
+		}
+	}
+	clear(open.stores[len(live):])
+	if cap(open.stores) > 64 && len(live)*4 <= cap(open.stores) {
+		shrunk := make([]weak.Pointer[Store], len(live))
+		copy(shrunk, live)
+		open.stores = shrunk
+	} else {
+		open.stores = live
+	}
+	return matched
 }
 
 var _ = statefile.LockText(stateKind.Name, func(path string, fn func() error) error {
@@ -336,12 +365,7 @@ var _ = statefile.LockText(stateKind.Name, func(path string, fn func() error) er
 		path = filepath.Join(filepath.Dir(path), stateKind.Glob)
 	}
 	open.mu.Lock()
-	var held []*Store
-	for _, s := range open.stores {
-		if s.path == path {
-			held = append(held, s)
-		}
-	}
+	held := collectOpenStoresLocked(func(s *Store) bool { return s.path == path })
 	open.mu.Unlock()
 	for _, s := range held {
 		s.mu.Lock()
@@ -361,7 +385,7 @@ var _ = statefile.LockText(stateKind.Name, func(path string, fn func() error) er
 
 var _ = statefile.OnTextRewritten(func() {
 	open.mu.Lock()
-	stores := append([]*Store(nil), open.stores...)
+	stores := collectOpenStoresLocked(func(*Store) bool { return true })
 	open.mu.Unlock()
 	for _, s := range stores {
 		s.mu.Lock()

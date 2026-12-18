@@ -3,8 +3,12 @@ package server
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -192,4 +196,71 @@ func TestWatchProjectWorktreeSignals(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("watch feed remained open after unsubscribe")
 	}
+}
+
+func TestDeleteProjectKicksLinkedWorktreesAndCleansWatches(t *testing.T) {
+	s := newWatchTestServer(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "main")
+	git(t, base, "init", "-q", "--template=", root)
+	git(t, root, "commit", "--allow-empty", "-qm", "base")
+	common := filepath.Join(root, ".git")
+
+	p, ws := createTestProject(t, s.WS, "delete-me", root)
+
+	var evictMu sync.Mutex
+	var evicted []string
+	origEvict := s.linked.onEvict
+	s.linked.onEvict = func(roots []string) {
+		evictMu.Lock()
+		evicted = append(evicted, roots...)
+		evictMu.Unlock()
+		if origEvict != nil {
+			origEvict(roots)
+		}
+	}
+
+	s.StartLinkedWorktrees()
+	eventually(t, "project repo watched and listed", func() bool {
+		if s.watches.WorktreeWatches()[common] != common {
+			return false
+		}
+		s.linked.mu.Lock()
+		defer s.linked.mu.Unlock()
+		repo := s.linked.repos[common]
+		return repo != nil && len(repo.checkouts) > 0 && len(s.linked.projects[p.ID]) == 1
+	})
+
+	if err := s.WS.Delete(ws.ID); err != nil {
+		t.Fatalf("WS.Delete(%q): %v", ws.ID, err)
+	}
+	req := httptest.NewRequest(http.MethodDelete, "/api/projects/"+p.ID, nil)
+	req.SetPathValue("id", p.ID)
+	rec := httptest.NewRecorder()
+	s.deleteProject(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/projects/%s = %d %s", p.ID, rec.Code, rec.Body)
+	}
+
+	eventually(t, "deleted project unwatched and cleaned from linkedWorktrees", func() bool {
+		if _, watched := s.watches.WorktreeWatches()[common]; watched {
+			return false
+		}
+		s.linked.mu.Lock()
+		_, inRepos := s.linked.repos[common]
+		_, inProjects := s.linked.projects[p.ID]
+		_, inSaved := s.linked.saved[p.ID]
+		byPathLen := len(s.linked.byPath)
+		s.linked.mu.Unlock()
+		if inRepos || inProjects || inSaved || byPathLen != 0 {
+			return false
+		}
+		evictMu.Lock()
+		gotEvict := slices.Contains(evicted, root)
+		evictMu.Unlock()
+		return gotEvict
+	})
 }

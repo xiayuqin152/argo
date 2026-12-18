@@ -90,12 +90,43 @@ func parseInterleaved(f *flag.FlagSet, args []string, usage func(string, ...any)
 		if len(rest) == 0 {
 			return pos, nil
 		}
-		if len(args) > len(rest) && args[len(args)-len(rest)-1] == "--" {
+		if endedWithDoubleDash(f, args[:len(args)-len(rest)]) {
 			return append(pos, rest...), nil
 		}
 		pos = append(pos, rest[0])
 		args = rest[1:]
 	}
+}
+
+// endedWithDoubleDash reports whether the tokens consumed by f.Parse ended at a
+// standalone "--" end-of-flags delimiter rather than a flag whose value is "--".
+func endedWithDoubleDash(f *flag.FlagSet, consumed []string) bool {
+	for i := 0; i < len(consumed); i++ {
+		tok := consumed[i]
+		if tok == "--" {
+			return true
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			return false
+		}
+		name := strings.TrimPrefix(tok, "-")
+		if strings.HasPrefix(name, "-") {
+			name = name[1:]
+		}
+		name, _, hasEq := strings.Cut(name, "=")
+		if hasEq {
+			continue
+		}
+		fl := f.Lookup(name)
+		if fl == nil {
+			continue
+		}
+		if bf, ok := fl.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			continue
+		}
+		i++
+	}
+	return false
 }
 
 func absPath(p string) (string, error) {

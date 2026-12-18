@@ -4774,9 +4774,17 @@ export function initTerminals(area) {
     register, isMac,
     focused: focusedPane,
     focusRef,
-    targets: (p) => contextTerminals(p.ctx),
+    targets: (p) => (p.released || (p.hostID && p.hostID !== activeHostID()) || (p.ws && p.ws !== app.wsId) ? [] : contextTerminals(p.ctx)),
     // delivery.js pulls in the Agent views; loaded on first use.
-    deliver: (o) => import('./delivery.js').then((m) => m.deliver(o)),
+    deliver: (o) => {
+      const focus = focusRef();
+      const hostID = o.hostID || focus.hostID;
+      return import('./delivery.js').then((m) => (
+        !stillFocused(focus) || activeHostID() !== hostID
+          ? { ok: false, notSent: true, error: '已取消' }
+          : m.deliver({ ...o, hostID, valid: () => stillFocused(focus) })
+      ));
+    },
     focusTerminal, toast, contextMenu,
     copy: copyText,
     // FT60-06: 「保存这条命令的输出…」 through the same download as the pane's.
