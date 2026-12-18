@@ -2089,9 +2089,20 @@ func BenchmarkWriteFrameLarge(b *testing.B) {
 	}
 }
 
+func shortHotRestartSocket(t *testing.T) string {
+	t.Helper()
+	// Unix sockaddr_un.sun_path is limited to 104 bytes on macOS (108 on Linux);
+	// t.TempDir() embeds long test/subtest names under TMPDIR and can overflow it.
+	dir, err := os.MkdirTemp("/tmp", "hc-hotrestart-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "hc.sock")
+}
+
 type fakeHotRestartServer struct {
 	ln     net.Listener
-	sock   string
 	pid    atomic.Uint32
 	closed atomic.Bool
 	onStop func()
@@ -2105,7 +2116,7 @@ func startFakeHotRestartServer(t *testing.T, sock string, pid uint32, onStop fun
 	if err != nil {
 		t.Fatalf("listen %s: %v", sock, err)
 	}
-	s := &fakeHotRestartServer{ln: ln, sock: sock, onStop: onStop}
+	s := &fakeHotRestartServer{ln: ln, onStop: onStop}
 	s.pid.Store(pid)
 	s.wg.Add(1)
 	go func() {
@@ -2127,7 +2138,6 @@ func (s *fakeHotRestartServer) Close() {
 		return
 	}
 	_ = s.ln.Close()
-	_ = os.Remove(s.sock)
 	s.wg.Wait()
 }
 
@@ -2180,7 +2190,7 @@ func TestHotRestartShutdownWaitCancelAndPIDVerification(t *testing.T) {
 	)
 
 	t.Run("slow_shutdown_over_600ms_succeeds", func(t *testing.T) {
-		sock := filepath.Join(t.TempDir(), "hc.sock")
+		sock := shortHotRestartSocket(t)
 		var oldSrv *fakeHotRestartServer
 		oldSrv = startFakeHotRestartServer(t, sock, fakeOldPID, func() {
 			go func() {
@@ -2220,7 +2230,7 @@ func TestHotRestartShutdownWaitCancelAndPIDVerification(t *testing.T) {
 		hotRestartShutdownTimeout = 250 * time.Millisecond
 		t.Cleanup(func() { hotRestartShutdownTimeout = orig })
 
-		sock := filepath.Join(t.TempDir(), "hc.sock")
+		sock := shortHotRestartSocket(t)
 		startFakeHotRestartServer(t, sock, fakeOldPID, nil)
 
 		var spawnCalls atomic.Int32
@@ -2248,7 +2258,7 @@ func TestHotRestartShutdownWaitCancelAndPIDVerification(t *testing.T) {
 	})
 
 	t.Run("ctx_cancel_aborts_immediately", func(t *testing.T) {
-		sock := filepath.Join(t.TempDir(), "hc.sock")
+		sock := shortHotRestartSocket(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -2282,7 +2292,7 @@ func TestHotRestartShutdownWaitCancelAndPIDVerification(t *testing.T) {
 	})
 
 	t.Run("post_spawn_same_pid_rejected", func(t *testing.T) {
-		sock := filepath.Join(t.TempDir(), "hc.sock")
+		sock := shortHotRestartSocket(t)
 		var oldSrv *fakeHotRestartServer
 		oldSrv = startFakeHotRestartServer(t, sock, fakeOldPID, func() {
 			go oldSrv.Close()
@@ -2314,19 +2324,22 @@ func TestHotRestartShutdownWaitCancelAndPIDVerification(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			}
-		})
+		var stopChildOnce sync.Once
+		stopChild := func() {
+			stopChildOnce.Do(func() {
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			})
+		}
+		t.Cleanup(stopChild)
 
-		sock := filepath.Join(t.TempDir(), "hc.sock")
+		sock := shortHotRestartSocket(t)
 		var srv *fakeHotRestartServer
 		srv = startFakeHotRestartServer(t, sock, uint32(cmd.Process.Pid), func() {
 			go func() {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
+				stopChild()
 				// External supervisor replaced the server on the same socket
 				// with a new PID without leaving an ErrNoSocket window.
 				srv.pid.Store(fakeNewPID)
