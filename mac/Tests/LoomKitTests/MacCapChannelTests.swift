@@ -534,6 +534,50 @@ final class MacCapChannelServiceTests: XCTestCase {
         MacCapChannelService.revokeSavedPhone(host: UUID(), defaults: defaults)
     }
 
+    @MainActor func testRevokeSavedPhoneClearsUnreadableAndInvalidSavedRecords() async throws {
+        let defaults = try defaults()
+        let peer = ChannelPeer()
+        let untouchedHost = UUID()
+        let untouchedService = MacCapChannelService(host: untouchedHost, transport: peer, defaults: defaults)
+        let keptWeb = try spec("web", target: "127.0.0.1:3000")
+        try await untouchedService.open(keptWeb)
+        untouchedService.suspend()
+
+        let webJSON = try JSONEncoder().encode([keptWeb])
+        let tamperedNonLoopback = Data(
+            String(decoding: webJSON, as: UTF8.self)
+                .replacingOccurrences(of: "127.0.0.1", with: "198.51.100.1")
+                .utf8
+        )
+        let tamperedDecoded = try JSONDecoder().decode([MacCapChannelSpec].self, from: tamperedNonLoopback)
+        XCTAssertEqual(tamperedDecoded.count, 1)
+        XCTAssertFalse(tamperedDecoded[0].needsPhone, "tampered from-mac entry must still be cleared despite needsPhone == false")
+
+        let overLimitSpecs = try (0..<33).map { try spec("ch-\($0)", target: "127.0.0.1:\(3000 + $0)") }
+        let overLimitJSON = try JSONEncoder().encode(overLimitSpecs)
+        let duplicateNameJSON = try JSONEncoder().encode([keptWeb, keptWeb])
+        let futureKindJSON = Data(#"[{"name":"future","kind":"future-kind","target":"","port":8080,"serial":"","tcp":0}]"#.utf8)
+        let corruptBytes = Data("{not-valid-json".utf8)
+
+        for (label, payload) in [
+            ("corrupt-bytes", corruptBytes),
+            ("future-kind", futureKindJSON),
+            ("invalid-spec", tamperedNonLoopback),
+            ("over-32-entries", overLimitJSON),
+            ("duplicate-names", duplicateNameJSON),
+        ] {
+            let host = UUID()
+            let key = "loom.maccap.channels.\(host.uuidString)"
+            defaults.set(payload, forKey: key)
+            XCTAssertThrowsError(try MacCapChannelService(host: host, transport: peer, defaults: defaults).saved(), label)
+            MacCapChannelService.revokeSavedPhone(host: host, defaults: defaults)
+            XCTAssertNil(defaults.object(forKey: key), "\(label) must be removed")
+            XCTAssertTrue(try MacCapChannelService(host: host, transport: peer, defaults: defaults).saved().isEmpty, label)
+        }
+
+        XCTAssertEqual(try MacCapChannelService(host: untouchedHost, transport: peer, defaults: defaults).saved(), [keptWeb])
+    }
+
     @MainActor func testCancellingIdempotentOpenPreservesLiveTransportChannel() async throws {
         let peer = ChannelPeer()
         let service = MacCapChannelService(host: UUID(), transport: peer, defaults: try defaults())

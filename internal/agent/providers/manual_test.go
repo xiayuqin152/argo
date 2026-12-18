@@ -1643,3 +1643,117 @@ func TestManualProcessHomeThroughParentOfLink(t *testing.T) {
 		}
 	}
 }
+
+func TestManualClaudeEnrichmentIgnoresSidechainAPIErrorAndSynthetic(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	rootAt := time.Date(2026, 12, 18, 10, 0, 1, 0, time.UTC)
+
+	rootRecords := []any{
+		object{"type": "user", "sessionId": "c-root", "cwd": dir, "timestamp": "2026-12-18T10:00:00Z", "message": object{"role": "user", "content": "implement fix"}},
+		object{"type": "ai-title", "timestamp": "2026-12-18T10:00:00.5Z", "aiTitle": "Root AI Title"},
+		object{"type": "assistant", "timestamp": rootAt.Format(time.RFC3339Nano), "effort": "high",
+			"message": object{"role": "assistant", "model": "claude-opus-4-6",
+				"usage": object{"input_tokens": 100000.0, "cache_creation_input_tokens": 20000.0, "cache_read_input_tokens": 40000.0}}},
+	}
+	poisonRecords := []any{
+		// (a) sidechain and parent_tool_use_id assistant & local_command records
+		object{"type": "assistant", "isSidechain": true, "timestamp": "2026-12-18T10:00:02Z", "effort": "low",
+			"message": object{"role": "assistant", "model": "claude-haiku-4-5", "usage": object{"input_tokens": 4000.0}}},
+		object{"type": "assistant", "parent_tool_use_id": "toolu_1", "timestamp": "2026-12-18T10:00:03Z", "effort": "medium",
+			"message": object{"role": "assistant", "model": "claude-sonnet-4-6", "usage": object{"input_tokens": 8000.0}}},
+		object{"type": "system", "subtype": "local_command", "isSidechain": true, "timestamp": "2026-12-18T10:00:04Z",
+			"content": "<local-command-stdout>Set effort level to low</local-command-stdout>"},
+		object{"type": "user", "parent_tool_use_id": "toolu_1", "timestamp": "2026-12-18T10:00:05Z",
+			"message": object{"role": "user", "content": "<local-command-stdout>Set effort level to low</local-command-stdout>"}},
+		// (b) isApiErrorMessage:true records (both <synthetic> and non-synthetic model)
+		object{"type": "assistant", "isApiErrorMessage": true, "timestamp": "2026-12-18T10:00:06Z", "effort": "low",
+			"message": object{"role": "assistant", "model": "<synthetic>", "usage": object{"input_tokens": 111.0}}},
+		object{"type": "assistant", "isApiErrorMessage": true, "timestamp": "2026-12-18T10:00:07Z", "effort": "low",
+			"message": object{"role": "assistant", "model": "claude-sonnet-4-6", "usage": object{"input_tokens": 222.0}}},
+		// (c) non-error model:"<synthetic>" record with non-zero usage and effort
+		object{"type": "assistant", "timestamp": "2026-12-18T10:00:08Z", "effort": "low",
+			"message": object{"role": "assistant", "model": "<synthetic>", "usage": object{"input_tokens": 333.0}}},
+		// (d) sidechain custom-title, ai-title, and summary records
+		object{"type": "custom-title", "isSidechain": true, "timestamp": "2026-12-18T10:00:09Z", "customTitle": "Sidechain Custom"},
+		object{"type": "ai-title", "parent_tool_use_id": "toolu_1", "timestamp": "2026-12-18T10:00:10Z", "aiTitle": "Subagent AI"},
+		object{"type": "summary", "isSidechain": true, "timestamp": "2026-12-18T10:00:11Z", "summary": "Sidechain Summary"},
+		// (e) sidechain system/compact_boundary records
+		object{"type": "system", "subtype": "compact_boundary", "isSidechain": true, "timestamp": "2026-12-18T10:00:12Z"},
+		object{"type": "system", "subtype": "compact_boundary", "parent_tool_use_id": "toolu_1", "timestamp": "2026-12-18T10:00:13Z"},
+	}
+
+	assertUnpoisoned := func(t *testing.T, label string, s ManualSession) {
+		t.Helper()
+		if !s.HasUsage || s.Usage.Model != "claude-opus-4-6" || s.Usage.Context != 160000 || !s.Usage.At.Equal(rootAt) ||
+			s.Effort != "high" || s.Usage.Compactions != 0 || s.Title != "Root AI Title" || s.TitleManual {
+			t.Fatalf("%s poisoned: model=%q context=%d at=%v effort=%q compactions=%d title=%q manual=%t hasUsage=%t",
+				label, s.Usage.Model, s.Usage.Context, s.Usage.At, s.Effort, s.Usage.Compactions, s.Title, s.TitleManual, s.HasUsage)
+		}
+	}
+
+	// Cold read with all poison records already present.
+	coldPath := filepath.Join(dir, "cold.jsonl")
+	all := append(append([]any{}, rootRecords...), poisonRecords...)
+	writeLines(t, coldPath, all...)
+	cold := EnrichManualSession(ManualSession{Engine: "claude", ID: "c-cold", Transcript: coldPath}, true)
+	assertUnpoisoned(t, "cold EnrichManualSession", cold)
+
+	rawAll, err := os.ReadFile(coldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, ok := usageFromRecords("claude", rawAll); !ok || u.Model != "claude-opus-4-6" || u.Context != 160000 || !u.At.Equal(rootAt) {
+		t.Fatalf("usageFromRecords poisoned: %+v ok=%t", u, ok)
+	}
+	if got := manualClaudeTitle(coldPath); got != "Root AI Title" {
+		t.Fatalf("manualClaudeTitle = %q, want %q", got, "Root AI Title")
+	}
+
+	// Incremental delta append: read clean root first, then append poison records.
+	deltaPath := filepath.Join(dir, "delta.jsonl")
+	writeLines(t, deltaPath, rootRecords...)
+	initial := EnrichManualSession(ManualSession{Engine: "claude", ID: "c-delta", Transcript: deltaPath}, true)
+	assertUnpoisoned(t, "initial delta EnrichManualSession", initial)
+
+	f, err := os.OpenFile(deltaPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := json.NewEncoder(f)
+	for _, rec := range poisonRecords {
+		if err := enc.Encode(rec); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	afterDelta := EnrichManualSession(ManualSession{Engine: "claude", ID: "c-delta", Transcript: deltaPath}, true)
+	assertUnpoisoned(t, "after-append EnrichManualSession", afterDelta)
+
+	// A genuine root custom-title and root compact_boundary appended later still apply.
+	f, err = os.OpenFile(deltaPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc = json.NewEncoder(f)
+	for _, rec := range []any{
+		object{"type": "custom-title", "timestamp": "2026-12-18T10:00:14Z", "customTitle": "Root Manual Title"},
+		object{"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-18T10:00:15Z"},
+	} {
+		if err := enc.Encode(rec); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	final := EnrichManualSession(ManualSession{Engine: "claude", ID: "c-delta", Transcript: deltaPath}, true)
+	if final.Title != "Root Manual Title" || !final.TitleManual || final.Usage.Compactions != 1 ||
+		final.Usage.Model != "claude-opus-4-6" || final.Usage.Context != 160000 || final.Effort != "high" {
+		t.Fatalf("final root update = %+v", final)
+	}
+}

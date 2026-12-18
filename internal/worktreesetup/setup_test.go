@@ -1075,3 +1075,195 @@ func TestPortFreeProbesWildcardAndLoopback(t *testing.T) {
 		})
 	}
 }
+
+func TestCopyRulesExcludeDotGitMetadata(t *testing.T) {
+	assertGitFileUnchanged := func(t *testing.T, wt, want string) {
+		t.Helper()
+		info, err := os.Lstat(filepath.Join(wt, ".git"))
+		if err != nil {
+			t.Fatalf("lstat worktree .git: %v", err)
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("worktree .git mode = %v, want regular file", info.Mode())
+		}
+		if got := readFile(t, filepath.Join(wt, ".git")); got != want {
+			t.Fatalf("worktree .git modified:\ngot:  %q\nwant: %q", got, want)
+		}
+	}
+
+	for _, pattern := range []string{".*", "*"} {
+		t.Run("root-glob-"+pattern, func(t *testing.T) {
+			testEnv(t)
+			repo := testRepo(t)
+			writeFile(t, filepath.Join(repo, ".env"), "SECRET=1\n")
+			writeFile(t, filepath.Join(repo, ".npmrc"), "registry=https://example.invalid/\n")
+			wt := testWorktree(t, repo, "feat/root-glob")
+			origGit := readFile(t, filepath.Join(wt, ".git"))
+
+			if _, err := SaveConfig(repo, Config{Copy: []string{pattern}, Init: "echo ok > init.txt"}); err != nil {
+				t.Fatal(err)
+			}
+			st, err := RunSync(repo, wt)
+			if err != nil || st.State != StateSucceeded {
+				t.Fatalf("RunSync(%q): err=%v state=%s log=%s", pattern, err, st.State, st.LogTail)
+			}
+			if got := readFile(t, filepath.Join(wt, ".env")); got != "SECRET=1\n" {
+				t.Fatalf(".env = %q", got)
+			}
+			if got := readFile(t, filepath.Join(wt, ".npmrc")); got != "registry=https://example.invalid/\n" {
+				t.Fatalf(".npmrc = %q", got)
+			}
+			if got := strings.TrimSpace(readFile(t, filepath.Join(wt, "init.txt"))); got != "ok" {
+				t.Fatalf("init.txt = %q", got)
+			}
+			assertGitFileUnchanged(t, wt, origGit)
+		})
+	}
+
+	for _, pattern := range []string{"**/config", "**/*", "**"} {
+		t.Run("recursive-glob-"+pattern, func(t *testing.T) {
+			testEnv(t)
+			repo := testRepo(t)
+			writeFile(t, filepath.Join(repo, "services", "app", "config"), "mode=dev\n")
+			wt := testWorktree(t, repo, "feat/recursive")
+			origGit := readFile(t, filepath.Join(wt, ".git"))
+
+			if _, err := SaveConfig(repo, Config{Copy: []string{pattern}, Init: "echo ok > init.txt"}); err != nil {
+				t.Fatal(err)
+			}
+			st, err := RunSync(repo, wt)
+			if err != nil || st.State != StateSucceeded {
+				t.Fatalf("RunSync(%q): err=%v state=%s log=%s", pattern, err, st.State, st.LogTail)
+			}
+			if got := readFile(t, filepath.Join(wt, "services", "app", "config")); got != "mode=dev\n" {
+				t.Fatalf("services/app/config = %q", got)
+			}
+			if got := strings.TrimSpace(readFile(t, filepath.Join(wt, "init.txt"))); got != "ok" {
+				t.Fatalf("init.txt = %q", got)
+			}
+			assertGitFileUnchanged(t, wt, origGit)
+		})
+	}
+
+	t.Run("dotgit-prefix-keeps-other-dotgit-files", func(t *testing.T) {
+		testEnv(t)
+		repo := testRepo(t)
+		writeFile(t, filepath.Join(repo, ".gitconfig.local"), "[user]\nname = local\n")
+		wt := testWorktree(t, repo, "feat/git-prefix")
+		origGit := readFile(t, filepath.Join(wt, ".git"))
+
+		if _, err := SaveConfig(repo, Config{Copy: []string{".git*"}}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := RunSync(repo, wt)
+		if err != nil || st.State != StateSucceeded {
+			t.Fatalf("RunSync(.git*): err=%v state=%s log=%s", err, st.State, st.LogTail)
+		}
+		if got := readFile(t, filepath.Join(wt, ".gitconfig.local")); got != "[user]\nname = local\n" {
+			t.Fatalf(".gitconfig.local = %q", got)
+		}
+		assertGitFileUnchanged(t, wt, origGit)
+	})
+
+	t.Run("directory-walk-skips-nested-dotgit-dir-and-file", func(t *testing.T) {
+		testEnv(t)
+		repo := testRepo(t)
+		writeFile(t, filepath.Join(repo, "vendor", "lib.txt"), "lib\n")
+		writeFile(t, filepath.Join(repo, "vendor", "nested-repo", ".git", "HEAD"), "ref: refs/heads/main\n")
+		writeFile(t, filepath.Join(repo, "vendor", "nested-repo", "code.go"), "package nested\n")
+		writeFile(t, filepath.Join(repo, "vendor", "submod", ".git"), "gitdir: ../.git/modules/submod\n")
+		writeFile(t, filepath.Join(repo, "vendor", "submod", "sub.txt"), "sub\n")
+		wt := testWorktree(t, repo, "feat/vendor")
+
+		if _, err := SaveConfig(repo, Config{Copy: []string{"vendor"}}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := RunSync(repo, wt)
+		if err != nil || st.State != StateSucceeded {
+			t.Fatalf("RunSync(vendor): err=%v state=%s log=%s", err, st.State, st.LogTail)
+		}
+		if got := readFile(t, filepath.Join(wt, "vendor", "lib.txt")); got != "lib\n" {
+			t.Fatalf("vendor/lib.txt = %q", got)
+		}
+		if got := readFile(t, filepath.Join(wt, "vendor", "nested-repo", "code.go")); got != "package nested\n" {
+			t.Fatalf("vendor/nested-repo/code.go = %q", got)
+		}
+		if got := readFile(t, filepath.Join(wt, "vendor", "submod", "sub.txt")); got != "sub\n" {
+			t.Fatalf("vendor/submod/sub.txt = %q", got)
+		}
+		if _, err := os.Lstat(filepath.Join(wt, "vendor", "nested-repo", ".git")); !os.IsNotExist(err) {
+			t.Fatalf("nested .git dir was copied: err=%v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(wt, "vendor", "submod", ".git")); !os.IsNotExist(err) {
+			t.Fatalf("nested .git file was copied: err=%v", err)
+		}
+	})
+
+	t.Run("explicit-dotgit-and-symlink-into-dotgit-fail", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			pattern string
+			setup   func(t *testing.T, repo string)
+		}{
+			{name: "explicit-dotgit", pattern: ".git"},
+			{name: "explicit-dotgit-config", pattern: ".git/config"},
+			{
+				name:    "symlink-into-dotgit",
+				pattern: "git-config-link",
+				setup: func(t *testing.T, repo string) {
+					t.Helper()
+					if err := os.Symlink(filepath.Join(repo, ".git", "config"), filepath.Join(repo, "git-config-link")); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				testEnv(t)
+				repo := testRepo(t)
+				if tc.setup != nil {
+					tc.setup(t, repo)
+				}
+				wt := testWorktree(t, repo, "feat/refuse")
+				origGit := readFile(t, filepath.Join(wt, ".git"))
+
+				if _, err := SaveConfig(repo, Config{Copy: []string{tc.pattern}}); err != nil {
+					t.Fatal(err)
+				}
+				st, err := RunSync(repo, wt)
+				if err == nil || !strings.Contains(err.Error(), ".git") {
+					t.Fatalf("expected .git refusal for %q, got err=%v state=%s", tc.pattern, err, st.State)
+				}
+				if st.State != StateFailed {
+					t.Fatalf("state = %s, want %s", st.State, StateFailed)
+				}
+				assertGitFileUnchanged(t, wt, origGit)
+			})
+		}
+	})
+
+	t.Run("repo-under-dotgit-ancestor-still-copies", func(t *testing.T) {
+		testEnv(t)
+		repo := filepath.Join(t.TempDir(), ".git", "repo")
+		if err := os.MkdirAll(repo, 0700); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, repo, "init", "-q", "-b", "main")
+		writeFile(t, filepath.Join(repo, "tracked.txt"), "tracked")
+		gitRun(t, repo, "add", "tracked.txt")
+		gitRun(t, repo, "commit", "-qm", "base")
+		writeFile(t, filepath.Join(repo, ".env"), "ANCESTOR=1\n")
+		wt := testWorktree(t, repo, "feat/ancestor")
+
+		if _, err := SaveConfig(repo, Config{Copy: []string{".env"}}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := RunSync(repo, wt)
+		if err != nil || st.State != StateSucceeded {
+			t.Fatalf("RunSync under .git ancestor: err=%v state=%s log=%s", err, st.State, st.LogTail)
+		}
+		if got := readFile(t, filepath.Join(wt, ".env")); got != "ANCESTOR=1\n" {
+			t.Fatalf(".env = %q", got)
+		}
+	})
+}

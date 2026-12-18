@@ -43,16 +43,15 @@ struct HostEditor: View {
                 Button("保存") {
                     do {
                         let credentialsChanged = host.transport == .tailcat && !transportCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        if host.transport == .tailcat {
-                            if credentialsChanged {
-                                let code = try TailcatCode(parsing: transportCode)
-                                try code.validateSwitch(to: host)
-                                try TailcatCredentialStore.save(code.address, for: host.id)
-                            } else if try TailcatCredentialStore.read(host.id) == nil {
-                                throw LoomError.message("请粘贴 argo tailcat code 的连接码")
-                            }
+                        let tailcatAddress: String?
+                        if credentialsChanged {
+                            let code = try TailcatCode(parsing: transportCode)
+                            try code.validateSwitch(to: host)
+                            tailcatAddress = code.address
+                        } else {
+                            tailcatAddress = nil
                         }
-                        try HostStore.shared.save(host)
+                        try HostStore.shared.saveEdit(host, tailcatAddress: tailcatAddress)
                         done(HostStore.shared.host(host.id) ?? host, credentialsChanged)
                     } catch {
                         self.error = error.localizedDescription

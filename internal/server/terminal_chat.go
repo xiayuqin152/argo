@@ -1405,6 +1405,7 @@ func (s *Server) serveReferencedChatImage(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) artifactScope(info ptyd.Info, recent func(string) (bool, error)) (artifact.Scope, error) {
+	info = s.resolveExternalTerminal(info, "")
 	if info.WS != "" && s.WS != nil {
 		ws, err := s.WS.Get(info.WS)
 		if err != nil {

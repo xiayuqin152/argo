@@ -964,10 +964,12 @@ func worktreeSetupShow(args []string, out io.Writer) error {
 	if err := parseCommand(fs, args); err != nil {
 		return err
 	}
-	if path == "" && fs.NArg() == 1 {
+	if path == "" {
+		if fs.NArg() != 1 {
+			return usageError(errors.New("用法：argo worktree setup show <path> [--json]"))
+		}
 		path = fs.Arg(0)
-	}
-	if path == "" || fs.NArg() > 1 {
+	} else if fs.NArg() != 0 {
 		return usageError(errors.New("用法：argo worktree setup show <path> [--json]"))
 	}
 	view, err := worktreesetup.LoadConfigView(path)
@@ -1044,10 +1046,12 @@ func worktreeSetupSet(args []string, out io.Writer) error {
 	if err := parseCommand(fs, rest); err != nil {
 		return err
 	}
-	if path == "" && fs.NArg() == 1 {
+	if path == "" {
+		if fs.NArg() != 1 {
+			return usageError(errors.New("用法：argo worktree setup set <path> [flags]"))
+		}
 		path = fs.Arg(0)
-	}
-	if path == "" || fs.NArg() > 1 {
+	} else if fs.NArg() != 0 {
 		return usageError(errors.New("用法：argo worktree setup set <path> [flags]"))
 	}
 	provided := map[string]bool{}
@@ -1059,12 +1063,31 @@ func worktreeSetupSet(args []string, out io.Writer) error {
 			return err
 		}
 	}
-	if *portBase == 0 {
+	if !provided["port-base"] {
 		portBase = nil
 	}
 	view, err := worktreesetup.UpdateConfig(path, portBase, func(cfg *worktreesetup.Config) {
 		if provided["copy"] {
 			cfg.Copy = copy
+			if len(cfg.CopyModes) > 0 {
+				kept := make(map[string]bool, len(copy))
+				for _, p := range copy {
+					if p = strings.TrimSpace(p); p != "" {
+						kept[p] = true
+					}
+				}
+				pruned := map[string]worktreesetup.CopyMode{}
+				for k, mode := range cfg.CopyModes {
+					if trimmed := strings.TrimSpace(k); kept[trimmed] {
+						pruned[trimmed] = mode
+					}
+				}
+				if len(pruned) == 0 {
+					cfg.CopyModes = nil
+				} else {
+					cfg.CopyModes = pruned
+				}
+			}
 		}
 		if provided["init"] {
 			cfg.Init = *initCmd
@@ -1122,10 +1145,12 @@ func worktreeSetupRun(args []string, out io.Writer) error {
 	if err := parseCommand(fs, rest); err != nil {
 		return err
 	}
-	if path == "" && fs.NArg() == 1 {
+	if path == "" {
+		if fs.NArg() != 1 {
+			return usageError(errors.New("用法：argo worktree setup run <path> [--json]"))
+		}
 		path = fs.Arg(0)
-	}
-	if path == "" || fs.NArg() > 1 {
+	} else if fs.NArg() != 0 {
 		return usageError(errors.New("用法：argo worktree setup run <path> [--json]"))
 	}
 	st, err := worktreesetup.RunSync("", path)

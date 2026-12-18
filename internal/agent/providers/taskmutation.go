@@ -16,6 +16,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/binname"
 	"loom/internal/gitx"
+	"loom/internal/paths"
 	"loom/internal/slots"
 )
 
@@ -209,7 +210,7 @@ func StartTaskMutation(id, command, commit, executable string) (TaskMeta, error)
 		}
 		defer log.Close()
 		runner := exec.Command(executable, "task", "_mutate", t.ID)
-		runner.Dir = t.Workdir
+		runner.Dir = t.Worktree.Repo
 		runner.Stdout, runner.Stderr = log, log
 		runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := runner.Start(); err != nil {
@@ -492,16 +493,11 @@ func runMutationCheck(t TaskMeta, tree, command string, timeout time.Duration, l
 
 // mutationDir is the task's directory inside tree. Both sides are resolved
 // first: a worktree recorded through a symlink (macOS /tmp) and a workdir
-// recorded resolved are still the same place.
+// recorded resolved are still the same place, even after the worktree itself
+// has been removed.
 func mutationDir(t TaskMeta, tree string) (string, error) {
-	root, err := filepath.EvalSymlinks(t.Worktree.Path)
-	if err != nil {
-		root = filepath.Clean(t.Worktree.Path) // removed since: the recorded path
-	}
-	work, err := filepath.EvalSymlinks(t.Workdir)
-	if err != nil {
-		work = filepath.Clean(t.Workdir)
-	}
+	root := paths.Canonical(t.Worktree.Path)
+	work := paths.Canonical(t.Workdir)
 	rel, err := filepath.Rel(root, work)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
 		return "", fmt.Errorf("任务目录 %s 不在它的工作树 %s 里", t.Workdir, t.Worktree.Path)

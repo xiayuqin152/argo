@@ -235,6 +235,11 @@ func planUninstall() (*uninstallPlan, error) {
 	if within(paths.Canonical(binDir), realMacRoot) != p.macRuntime {
 		return nil, fmt.Errorf("%s 指向另一套 Argo 安装，拒绝卸载", binDir)
 	}
+	data = filepath.Clean(data)
+	var dataReal string
+	if dataParent := paths.Canonical(filepath.Dir(data)); dataParent != "" && within(dataParent, realMacRoot) == p.macRuntime {
+		dataReal = filepath.Join(dataParent, filepath.Base(data))
+	}
 	ownedDirect := func(link string) (target string, isLink, owned bool) {
 		target, err := os.Readlink(link)
 		if err != nil {
@@ -243,7 +248,7 @@ func planUninstall() (*uninstallPlan, error) {
 		if !filepath.IsAbs(target) {
 			target = filepath.Join(filepath.Dir(link), target)
 		}
-		return target, true, within(target, data)
+		return target, true, withinOwnedDir(target, data, dataReal)
 	}
 	argoLink := filepath.Join(binDir, binname.Name)
 	loomdLink := filepath.Join(binDir, binname.Legacy)
@@ -282,6 +287,17 @@ func planUninstall() (*uninstallPlan, error) {
 		socket, err := paths.ResolveSocketPath(raw)
 		if err != nil {
 			return nil, err
+		}
+		if info.Mode()&os.ModeSocket != 0 && !paths.SameDir(filepath.Dir(socket), state) {
+			cleanState := filepath.Clean(state)
+			for _, d := range p.dirs {
+				if d.path == cleanState && d.real != "" {
+					if alt, altErr := paths.ResolveSocketPath(filepath.Join(d.real, ptyd.SocketName)); altErr == nil && paths.SameDir(filepath.Dir(alt), state) {
+						socket = alt
+					}
+					break
+				}
+			}
 		}
 		if info.Mode()&os.ModeSocket == 0 || !paths.SameDir(filepath.Dir(socket), state) {
 			return nil, fmt.Errorf("无法确认 %s 属于当前安装，拒绝卸载", socket)
@@ -910,7 +926,7 @@ func socketAliases(dirs []ownedDir) []string {
 				continue
 			}
 			for _, d := range dirs {
-				if within(target, d.path) {
+				if withinOwnedDir(target, d.path, d.real) {
 					seen[m] = true
 					out = append(out, m)
 					break
@@ -953,6 +969,38 @@ func readCrontabIfAny() (string, error) {
 func within(path, dir string) bool {
 	rel, err := filepath.Rel(dir, filepath.Clean(path))
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../") && !filepath.IsAbs(rel)
+}
+
+// withinOwnedDir reports whether target lies inside an owned directory using
+// either its configured path or its parent-canonicalized real path (dirReal).
+// For absolute targets whose parent traverses a different symlink spelling, it
+// matches ancestors by basename and canonical parent without ever following a
+// leaf symlink at dir itself.
+func withinOwnedDir(target, dir, dirReal string) bool {
+	if within(target, dir) {
+		return true
+	}
+	if dirReal == "" {
+		return false
+	}
+	if within(target, dirReal) {
+		return true
+	}
+	if !filepath.IsAbs(target) {
+		return false
+	}
+	wantBase := filepath.Base(dirReal)
+	wantParent := filepath.Dir(dirReal)
+	for cur := filepath.Clean(target); ; {
+		if filepath.Base(cur) == wantBase && paths.Canonical(filepath.Dir(cur)) == wantParent {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
 }
 
 // treeSize counts regular files under root, outside the skipped paths.

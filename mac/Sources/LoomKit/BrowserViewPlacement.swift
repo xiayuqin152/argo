@@ -11,12 +11,37 @@ public enum BrowserViewPlacement {
         wasParked || current != target
     }
 
-    /// Scale the complete viewport without changing CSS or input coordinates.
+    /// Virtual desktop viewport for a preview card of `area`: keeps a full
+    /// desktop width (>= 1280, capped at 1920x1600) while matching `area`'s
+    /// aspect ratio so scaling into `area` fills 100% of the card edge-to-edge
+    /// without side/top letterbox bars or non-uniform distortion.
+    public static func previewViewport(
+        for area: CGSize,
+        minWidth: CGFloat = 1280,
+        minHeight: CGFloat = 720,
+        maxWidth: CGFloat = 1920,
+        maxHeight: CGFloat = 1600
+    ) -> CGSize {
+        guard area.width > 0, area.height > 0 else {
+            return CGSize(width: minWidth, height: minHeight)
+        }
+        let aspect = area.height / area.width
+        var width = min(maxWidth, max(minWidth, ceil(minHeight / aspect), area.width)).rounded()
+        var height = max(1, (width * aspect).rounded())
+        if height > maxHeight {
+            height = maxHeight
+            width = max(1, (height / aspect).rounded())
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    /// Preview surface always fills the full `area` reported by `.bw-view`
+    /// because `previewViewport(for:)` already matches `area`'s aspect ratio.
     public static func previewFrame(for viewport: CGSize, in area: CGRect) -> CGRect {
-        let scale = min(area.width / viewport.width, area.height / viewport.height)
-        let width = viewport.width * scale
-        let height = viewport.height * scale
-        return CGRect(x: area.midX - width / 2, y: area.midY - height / 2, width: width, height: height)
+        guard viewport.width > 0, viewport.height > 0, area.width > 0, area.height > 0 else {
+            return area
+        }
+        return area
     }
 
     /// `index` is the view's place among its superview's `count` subviews, nil

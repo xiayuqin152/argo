@@ -93,6 +93,7 @@ func (s *Server) debateAuthor(ws string, ref debateAuthorRef, peer int) (debate.
 		if err != nil {
 			return debate.Side{}, err
 		}
+		info = s.resolveExternalTerminal(info, ws)
 		if !info.Alive || info.WS != ws {
 			return debate.Side{}, invalid("这个终端不在这个工作区，或已退出")
 		}
@@ -453,6 +454,7 @@ func (s *Server) startReviewer(ctx context.Context, d debate.Debate) (debate.Sid
 	if err != nil {
 		return debate.Side{}, err
 	}
+	info = s.resolveExternalTerminal(info, d.WS)
 	req := agentRequest{WS: d.WS, CWD: author.CWD, Profile: d.Reviewer.Profile, Context: info.Context, Cols: info.Cols, Rows: info.Rows, Autonomy: providers.AutonomyReadonly}
 	launch, err := s.resolveAgent(ctx, &req)
 	if err != nil {

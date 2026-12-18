@@ -162,7 +162,7 @@ func FetchRemoteBase(ctx context.Context, root, branch string) (RemoteBase, erro
 		return RemoteBase{}, failed("git fetch origin "+name+" ", err)
 	}
 	rb.Base, rb.Fetched = "origin/"+name, true
-	if rb.Commit, err = revCommit(root, rb.Base); err != nil {
+	if rb.Commit, err = revCommit(root, "refs/remotes/"+rb.Base); err != nil {
 		return RemoteBase{}, fmt.Errorf("%w：fetch 后仓库 %s 里没有 %s", ErrFetch, root, rb.Base)
 	}
 	rb.FastForward = fastForwardWithSwitch(ctx, root, rb.Base)
@@ -218,7 +218,8 @@ func fastForwardLocal(ctx context.Context, root, remoteRef string) *FastForward 
 	if !gitx.BranchExists(root, branch) {
 		return ffSkip(branch, fmt.Sprintf("本地没有 %s 分支，未快进", branch))
 	}
-	want, err := revCommit(root, remoteRef)
+	fullRemoteRef := "refs/remotes/" + remoteRef
+	want, err := revCommit(root, fullRemoteRef)
 	if err != nil {
 		return ffSkip(branch, fmt.Sprintf("没有 %s，未快进", remoteRef))
 	}
@@ -301,7 +302,7 @@ func fastForwardLocal(ctx context.Context, root, remoteRef string) *FastForward 
 		}
 		// The main checkout has the branch: move the branch and its working
 		// tree together, exactly as git merge --ff-only does.
-		if _, err := gitx.Run(ctx, main.Path, nil, "merge", "--ff-only", remoteRef); err != nil {
+		if _, err := gitx.Run(ctx, main.Path, nil, "merge", "--ff-only", fullRemoteRef); err != nil {
 			return ffSkip(branch, "更新本地 "+branch+" 失败："+oneLine(err.Error())+"，未快进")
 		}
 	} else {

@@ -9,8 +9,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -532,4 +534,242 @@ func TestOfferedValueOnlyTakesThisJobsValidValue(t *testing.T) {
 			t.Errorf("%s %s: %q, want %q", tc.id, tc.flag, got, tc.want)
 		}
 	}
+}
+
+func waitBackgroundChildGone(t *testing.T, pid int) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if runtime.GOOS == "linux" {
+			stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+			if os.IsNotExist(err) || strings.Contains(string(stat), ") Z ") {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("background child %d still running: %s %v", pid, stat, err)
+			}
+			continue
+		}
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background child %d still alive", pid)
+		}
+	}
+}
+
+func TestBackgroundNeverSignalsReapedProcessGroup(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+
+	origKill := killBackgroundProcessGroup
+	origWait := waitBackgroundCmd
+	var (
+		mu       sync.Mutex
+		reaped   = map[int]bool{}
+		waitCnt  int
+		killCnt  int
+		postKill []int
+	)
+	killBackgroundProcessGroup = func(pid int, sig syscall.Signal) error {
+		mu.Lock()
+		killCnt++
+		if reaped[pid] {
+			postKill = append(postKill, pid)
+		}
+		mu.Unlock()
+		return origKill(pid, sig)
+	}
+	waitBackgroundCmd = func(cmd *exec.Cmd) error {
+		mu.Lock()
+		waitCnt++
+		if cmd.Process != nil {
+			reaped[cmd.Process.Pid] = true
+		}
+		mu.Unlock()
+		return origWait(cmd)
+	}
+	t.Cleanup(func() {
+		killBackgroundProcessGroup = origKill
+		waitBackgroundCmd = origWait
+	})
+
+	currentWaits := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return waitCnt
+	}
+	checkNoPostReap := func(t *testing.T, label string, minWaits int) {
+		t.Helper()
+		mu.Lock()
+		bad := append([]int(nil), postKill...)
+		waits := waitCnt
+		kills := killCnt
+		mu.Unlock()
+		if len(bad) != 0 {
+			t.Fatalf("%s: killBackgroundProcessGroup called after cmd.Wait for reaped pids %v", label, bad)
+		}
+		if waits < minWaits {
+			t.Fatalf("%s: expected at least %d cmd.Wait calls, got %d", label, minWaits, waits)
+		}
+		if hasWaitChildExitNoReap && kills == 0 {
+			t.Fatalf("%s: expected pre-reap killBackgroundProcessGroup calls to be observed", label)
+		}
+	}
+
+	t.Run("direct-normal-exit-and-refusal", func(t *testing.T) {
+		p := fakeBackgroundCLI(t, `
+case "$1" in
+agents) printf '[{"kind":"background","id":"j1","cwd":"/repo"}]\n' ;;
+logs) printf 'log-ok' ;;
+rm) printf 'refused reason\n' >&2; exit 2 ;;
+*) exit 0 ;;
+esac
+`)
+		before := currentWaits()
+		rows, err := ListBackground(context.Background(), p, "")
+		if err != nil || len(rows) != 1 || rows[0].ID != "j1" {
+			t.Fatalf("ListBackground = %+v, %v", rows, err)
+		}
+		logs, err := BackgroundLogs(context.Background(), p, "j1")
+		if err != nil || string(logs) != "log-ok" {
+			t.Fatalf("BackgroundLogs = %q, %v", logs, err)
+		}
+		_, err = RemoveBackground(context.Background(), p, "j1", "", "")
+		var refused *BackgroundRefused
+		if !errors.As(err, &refused) || refused.Output != "refused reason" {
+			t.Fatalf("RemoveBackground refusal = %+v, %v", refused, err)
+		}
+		checkNoPostReap(t, "direct-normal-exit", before+3)
+	})
+
+	t.Run("direct-wrapper-child-cleanup", func(t *testing.T) {
+		childFile := filepath.Join(t.TempDir(), "direct-child")
+		t.Setenv("BG_DIRECT_CHILD", childFile)
+		p := fakeBackgroundCLI(t, `
+/bin/sleep 60 &
+printf '%s' "$!" > "$BG_DIRECT_CHILD"
+printf '[{"kind":"background","id":"j2","cwd":"/repo"}]\n'
+`)
+		before := currentWaits()
+		rows, err := ListBackground(context.Background(), p, "")
+		if err != nil || len(rows) != 1 || rows[0].ID != "j2" {
+			t.Fatalf("ListBackground with wrapper child = %+v, %v", rows, err)
+		}
+		raw, err := os.ReadFile(childFile)
+		if err != nil {
+			t.Fatalf("read child pid: %v", err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil {
+			t.Fatalf("parse child pid %q: %v", raw, err)
+		}
+		waitBackgroundChildGone(t, pid)
+		checkNoPostReap(t, "direct-wrapper-child-cleanup", before+1)
+	})
+
+	t.Run("alias-without-rc-child", func(t *testing.T) {
+		p := fakeBackgroundCLI(t, `printf '[{"kind":"background","id":"a1","cwd":"/repo"}]\n'`)
+		useBackgroundAlias(t, "bash", "")
+		p.Command, p.Alias = "fixture_bg", true
+		before := currentWaits()
+		rows, err := ListBackground(context.Background(), p, "")
+		if err != nil || len(rows) != 1 || rows[0].ID != "a1" {
+			t.Fatalf("alias without rc child = %+v, %v", rows, err)
+		}
+		checkNoPostReap(t, "alias-without-rc-child", before+1)
+	})
+
+	t.Run("alias-with-rc-child-inheriting-fds", func(t *testing.T) {
+		childFile := filepath.Join(t.TempDir(), "rc-child")
+		t.Setenv("BG_RC_CHILD", childFile)
+		p := fakeBackgroundCLI(t, `printf '[{"kind":"background","id":"a2","cwd":"/repo"}]\n'`)
+		useBackgroundAlias(t, "bash", `
+/bin/sleep 60 >/dev/null 2>&1 &
+printf '%s' "$!" > "$BG_RC_CHILD"
+`)
+		p.Command, p.Alias = "fixture_bg", true
+		before := currentWaits()
+		rows, err := ListBackground(context.Background(), p, "")
+		if err != nil || len(rows) != 1 || rows[0].ID != "a2" {
+			t.Fatalf("alias with rc child = %+v, %v", rows, err)
+		}
+		raw, err := os.ReadFile(childFile)
+		if err != nil {
+			t.Fatalf("read rc child pid: %v", err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil {
+			t.Fatalf("parse rc child pid %q: %v", raw, err)
+		}
+		waitBackgroundChildGone(t, pid)
+		checkNoPostReap(t, "alias-with-rc-child", before+1)
+	})
+
+	t.Run("alias-timeout-races-immediate-exit", func(t *testing.T) {
+		oldTimeout := aliasTimeout
+		t.Cleanup(func() { aliasTimeout = oldTimeout })
+		p := fakeBackgroundCLI(t, `printf '[]'`)
+		useBackgroundAlias(t, "bash", "")
+		p.Command, p.Alias = "fixture_bg", true
+		before := currentWaits()
+		for i := range 12 {
+			aliasTimeout = time.Duration(1+i%6) * time.Millisecond
+			_, _ = runBackground(context.Background(), p, "", time.Duration(1+i%5)*time.Millisecond, "agents", "--json")
+		}
+		checkNoPostReap(t, "alias-timeout-race", before+12)
+	})
+
+	t.Run("context-cancel-races-immediate-exit", func(t *testing.T) {
+		for _, isAlias := range []bool{false, true} {
+			name := "direct"
+			if isAlias {
+				name = "alias"
+			}
+			t.Run(name, func(t *testing.T) {
+				p := fakeBackgroundCLI(t, `printf '[]'`)
+				if isAlias {
+					useBackgroundAlias(t, "bash", "")
+					p.Command, p.Alias = "fixture_bg", true
+				}
+				// Pre-canceled context returns immediately without spawning or signaling.
+				canceledCtx, cancelNow := context.WithCancel(context.Background())
+				cancelNow()
+				beforePre := currentWaits()
+				if _, err := runBackground(canceledCtx, p, "", time.Second, "agents", "--json"); !errors.Is(err, context.Canceled) {
+					t.Fatalf("pre-canceled %s = %v, want context.Canceled", name, err)
+				}
+				if currentWaits() != beforePre {
+					t.Fatalf("pre-canceled %s spawned child unexpectedly", name)
+				}
+
+				before := currentWaits()
+				for i := range 10 {
+					ctx, cancel := context.WithCancel(context.Background())
+					go func(delay time.Duration) {
+						time.Sleep(delay)
+						cancel()
+					}(time.Duration(1+i%5) * time.Millisecond)
+					_, _ = runBackground(ctx, p, "", 2*time.Second, "agents", "--json")
+					cancel()
+				}
+				checkNoPostReap(t, "cancel-race-"+name, before+1)
+			})
+		}
+	})
+
+	t.Run("alias-pre-ready-cancel-returns-context-canceled", func(t *testing.T) {
+		p := fakeBackgroundCLI(t, `printf '[]'`)
+		useBackgroundAlias(t, "bash", `/bin/sleep 5`)
+		p.Command, p.Alias = "fixture_bg", true
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		before := currentWaits()
+		_, err := runBackground(ctx, p, "", 2*time.Second, "agents", "--json")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("pre-ready alias cancel = %v, want context.DeadlineExceeded (not login shell exit error)", err)
+		}
+		checkNoPostReap(t, "alias-pre-ready-cancel", before+1)
+	})
 }

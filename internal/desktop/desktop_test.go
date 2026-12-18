@@ -1324,6 +1324,12 @@ func TestRuntimeArgoSlowResponseProxyTimeout(t *testing.T) {
 		{http.MethodGet, "/api/files/text?path=/a", false},
 		{http.MethodGet, "/api/restore/ended", true},
 		{http.MethodGet, "/api/stats", true},
+		{http.MethodGet, "/api/storage", true},
+		{http.MethodGet, "/api/device-tools", true},
+		{http.MethodGet, "/api/device-tools?check=1", true},
+		{http.MethodGet, "/api/model-tiers", true},
+		{http.MethodGet, "/api/model-tiers?default=1", true},
+		{http.MethodGet, "/api/doctor/cli-env", false},
 		{http.MethodGet, "/api/health", false},
 	} {
 		req := httptest.NewRequest(tc.method, tc.target, nil)
@@ -1350,6 +1356,7 @@ func TestRuntimeArgoSlowResponseProxyTimeout(t *testing.T) {
 	// Fast routes still hit the 60ms proxy header timeout.
 	h.checkFault(prefix+"/"+hostA+"/health", 504, "host_timeout", hostA)
 	h.checkFault(prefix+"/"+hostA+"/files/text?path=/a", 504, "host_timeout", hostA)
+	h.checkFault(prefix+"/"+hostA+"/doctor/cli-env", 504, "host_timeout", hostA)
 
 	// Slow proxied routes outlive Options.Timeout after GotConn.
 	for _, tc := range []struct {
@@ -1367,6 +1374,9 @@ func TestRuntimeArgoSlowResponseProxyTimeout(t *testing.T) {
 		{"/files/search?q=x", "/api/files/search"},
 		{"/restore/ended", "/api/restore/ended"},
 		{"/stats", "/api/stats"},
+		{"/storage", "/api/storage"},
+		{"/device-tools?check=1", "/api/device-tools"},
+		{"/model-tiers", "/api/model-tiers"},
 	} {
 		resp, body := h.request(http.MethodGet, prefix+"/"+hostA+tc.target, nil)
 		if resp.StatusCode != http.StatusOK {

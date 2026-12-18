@@ -714,6 +714,17 @@ func (s *Server) newExternalWorkspaceMatcher() externalWorkspaceMatcher {
 	return newExternalWorkspaceMatcherFromList(list)
 }
 
+func (s *Server) newExternalWorkspaceMatcherReadOnly() externalWorkspaceMatcher {
+	if s == nil || s.WS == nil {
+		return externalWorkspaceMatcher{}
+	}
+	list, _, err := s.WS.ListReadOnlyWithRevision()
+	if err != nil {
+		return externalWorkspaceMatcher{}
+	}
+	return newExternalWorkspaceMatcherFromList(list)
+}
+
 func newExternalWorkspaceMatcherFromList(list []workspace.Workspace) externalWorkspaceMatcher {
 	if len(list) == 0 {
 		return externalWorkspaceMatcher{}
@@ -769,6 +780,27 @@ func (s *Server) resolveExternalTerminal(info ptyd.Info, preferredWS string) pty
 		return info
 	}
 	return s.newExternalWorkspaceMatcher().resolve(info, preferredWS)
+}
+
+func (s *Server) resolveExternalTerminalReadOnly(info ptyd.Info, preferredWS string) ptyd.Info {
+	if !info.External || info.WS != "" {
+		return info
+	}
+	return s.newExternalWorkspaceMatcherReadOnly().resolve(info, preferredWS)
+}
+
+// TerminalWorkspace returns the workspace bound to terminal id, resolving
+// adopted external terminals without triggering workspace migrations or
+// statefile warnings.
+func (s *Server) TerminalWorkspace(id string) (string, error) {
+	if s == nil || s.PTY == nil {
+		return "", errors.New("Argo 正在启动，终端信息尚不可用")
+	}
+	t, err := s.PTY.Get(id)
+	if err != nil {
+		return "", err
+	}
+	return s.resolveExternalTerminalReadOnly(t, "").WS, nil
 }
 
 // setupSummaryCache shares setup and process metadata within one listing.

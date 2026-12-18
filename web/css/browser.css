@@ -204,7 +204,7 @@
    browser. It floats above the session without squeezing the composer, and can
    be dragged by its header bar. Zooming, rearranging the split or switching
    mode restores the pane. */
-.bw-preview-bar, .bw-bar .bw-preview-toggle { display: none; }
+.bw-preview-bar, .bw-preview-resize, .bw-bar .bw-preview-toggle { display: none; }
 [data-workspace-mode="session"] .term-tabview:not(.zoomed) .browser-pair:has(> .split-child:first-child > .chat-active) {
   container: browser-pair / size;
   position: relative;
@@ -220,20 +220,28 @@
     right: var(--bw-preview-right, 18px);
     left: var(--bw-preview-left, auto);
     bottom: auto;
-    width: clamp(255px, 30%, 320px); height: 164px;
+    width: var(--bw-preview-width, clamp(288px, 31%, 356px));
+    height: var(--bw-preview-height, 228px);
   }
   .bw-previewing {
-    border-radius: 16px; background: var(--session-entry); box-shadow: var(--shadow-entry);
+    position: relative; overflow: hidden;
+    border-radius: 12px; background: var(--session-entry); box-shadow: var(--shadow-entry);
     border: 1px solid color-mix(in srgb, var(--foreground) 14%, transparent);
   }
-  .bw-previewing > :not(.bw-preview-bar, .bw-view) { display: none; }
+  .bw-previewing > :not(.bw-preview-bar, .bw-view, .bw-preview-resize) { display: none; }
   .bw-previewing .bw-preview-bar {
-    display: flex; align-items: center; flex: none; gap: 3px; height: 38px; padding: 0 6px 0 9px;
+    display: flex; align-items: center; flex: none; gap: 3px; height: 36px; padding: 0 6px 0 9px;
+    border-bottom: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
     cursor: grab; user-select: none; touch-action: none;
   }
   .bw-previewing .bw-preview-bar.dragging,
   .bw-previewing .bw-preview-bar.dragging .bw-preview-open { cursor: grabbing; }
-  .bw-previewing > .bw-view { margin: 0 6px 7px; }
+  .bw-previewing > .bw-view { margin: 0; border-radius: 0 0 11px 11px; }
+  .bw-previewing > .bw-preview-resize {
+    display: block; position: absolute; right: 0; bottom: 0; z-index: 3;
+    width: 16px; height: 16px; padding: 0; border: 0; background: transparent;
+    cursor: nwse-resize; touch-action: none;
+  }
 }
 .bw-preview-bar button { border: 0; color: var(--muted-foreground); background: none; font-size: var(--fs-sm); border-radius: 6px; height: 26px; }
 .bw-preview-bar button:hover { background: var(--secondary); color: var(--foreground); }
@@ -251,8 +259,9 @@
     right: var(--bw-preview-right, 14px);
     left: var(--bw-preview-left, auto);
     bottom: auto;
-    width: min(320px, calc(100% - 28px)); height: 38px;
+    width: min(320px, calc(100% - 28px)); height: 36px;
   }
   .bw-previewing { border-radius: 12px; }
-  .bw-previewing > .bw-view { display: none; }
+  .bw-previewing > .bw-view,
+  .bw-previewing > .bw-preview-resize { display: none; }
 }

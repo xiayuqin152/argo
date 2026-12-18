@@ -67,12 +67,42 @@ func revCommit(dir, rev string) (string, error) {
 }
 
 // currentBranch is the branch checked out at dir, "HEAD" when detached.
+// Uses full symbolic-ref (not --short) so a same-named tag does not cause git
+// to return "heads/<branch>".
 func currentBranch(dir string) string {
-	out, err := gitx.Run(context.Background(), dir, nil, "symbolic-ref", "--quiet", "--short", "HEAD")
+	out, err := gitx.Run(context.Background(), dir, nil, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil {
 		return "HEAD"
 	}
-	return strings.TrimSpace(string(out))
+	if branch, ok := strings.CutPrefix(strings.TrimSpace(string(out)), "refs/heads/"); ok && branch != "" {
+		return branch
+	}
+	return "HEAD"
+}
+
+func remoteRefExists(dir, ref string) bool {
+	if ref == "" || strings.HasPrefix(ref, "-") {
+		return false
+	}
+	_, err := gitx.Run(context.Background(), dir, nil, "show-ref", "--verify", "--quiet", "refs/remotes/"+ref)
+	return err == nil
+}
+
+// resolveBaseRef qualifies ref so a same-named tag cannot shadow a local branch
+// or remote-tracking ref (git resolves refs/tags/ before refs/heads/ and
+// refs/remotes/). Explicit full refs (refs/...), HEAD, tag-only names, and
+// commit OIDs pass through unchanged.
+func resolveBaseRef(dir, ref string) string {
+	if ref == "" || ref == "HEAD" || strings.HasPrefix(ref, "refs/") {
+		return ref
+	}
+	if gitx.BranchExists(dir, ref) {
+		return "refs/heads/" + ref
+	}
+	if remoteRefExists(dir, ref) {
+		return "refs/remotes/" + ref
+	}
+	return ref
 }
 
 // AddRepoWorktrees makes a worktree on branch for every root, each the top
@@ -126,16 +156,24 @@ func AddRepoWorktreesSparse(roots []string, branch string, bases []string, spars
 		}
 		seen[d] = true
 		p := Created{Root: root, Path: d, Branch: branch, Sparse: dirs}
+		var rev string
 		if gitx.BranchExists(root, branch) {
 			p.Base = branch
+			rev = "refs/heads/" + branch
 		} else {
 			p.NewBranch = true
-			p.Base = base
 			if base == "" {
 				p.Base = currentBranch(root)
+				rev = "HEAD"
+				if p.Base != "HEAD" {
+					rev = "refs/heads/" + p.Base
+				}
+			} else {
+				p.Base = base
+				rev = resolveBaseRef(root, base)
 			}
 		}
-		commit, err := revCommit(root, p.Base)
+		commit, err := revCommit(root, rev)
 		if err != nil {
 			return nil, fmt.Errorf("%w：仓库 %s 里没有 %s", ErrInvalid, root, p.Base)
 		}
