@@ -542,13 +542,26 @@ func (s *Service) releaseLocked(serial string) (hadWait, released bool) {
 func (s *Service) release(serial string) {
 	s.ensureTakesLoaded()
 	s.takeMu.Lock()
-	hadWait, released := s.releaseLocked(serial)
+	anyReleased := false
+	attentionChanged := false
+	for key := range s.takes {
+		if !sameDevice(key, serial) {
+			continue
+		}
+		hadWait, released := s.releaseLocked(key)
+		if released {
+			anyReleased = true
+		}
+		if hadWait {
+			attentionChanged = true
+		}
+	}
 	s.takeMu.Unlock()
-	if released {
+	if anyReleased {
 		s.saveTakes()
 		s.syncControl()
 	}
-	if hadWait {
+	if attentionChanged {
 		s.waitingChanged()
 	}
 }
@@ -584,22 +597,24 @@ func (s *Service) away(serial string, away bool) {
 	s.ensureTakesLoaded()
 	s.takeMu.Lock()
 	defer s.takeMu.Unlock()
-	t := s.takes[serial]
-	if t == nil {
-		return
+	now := s.clock()
+	for key, t := range s.takes {
+		if !sameDevice(key, serial) {
+			continue
+		}
+		if t.timer != nil {
+			t.timer.Stop()
+			t.timer = nil
+		}
+		if !away {
+			t.awayAt = time.Time{}
+			continue
+		}
+		if t.awayAt.IsZero() {
+			t.awayAt = now
+		}
+		s.armLocked(key, t)
 	}
-	if t.timer != nil {
-		t.timer.Stop()
-		t.timer = nil
-	}
-	if !away {
-		t.awayAt = time.Time{}
-		return
-	}
-	if t.awayAt.IsZero() {
-		t.awayAt = s.clock()
-	}
-	s.armLocked(serial, t)
 }
 
 // armLocked starts the hand-back timer for the rest of the 5 minutes since
@@ -714,8 +729,18 @@ func (s *Service) handleTakeover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.takeMu.Lock()
-	t := s.takes[body.Serial]
-	out := map[string]any{"serial": body.Serial, "active": t != nil, "agentWaiting": t != nil && t.waiting}
+	active := false
+	agentWaiting := false
+	for key, t := range s.takes {
+		if !sameDevice(key, body.Serial) {
+			continue
+		}
+		active = true
+		if t.waiting {
+			agentWaiting = true
+		}
+	}
+	out := map[string]any{"serial": body.Serial, "active": active, "agentWaiting": agentWaiting}
 	s.takeMu.Unlock()
 	toolsettings.JSON(w, out)
 }
