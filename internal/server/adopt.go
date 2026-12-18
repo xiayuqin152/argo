@@ -38,6 +38,7 @@ func adoptRefuse(w http.ResponseWriter, code, msg string) {
 func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		AwaitViewer bool   `json:"awaitViewer,omitempty"`
+		WS          string `json:"ws"`
 		Context     string `json:"context"`
 		Cols        int    `json:"cols"`
 		Rows        int    `json:"rows"`
@@ -52,7 +53,11 @@ func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	info = s.resolveExternalTerminal(info, "")
+	info = s.resolveExternalTerminal(info, body.WS)
+	if body.WS != "" && info.WS != body.WS {
+		fail(w, invalid("目标终端不在请求的工作区"))
+		return
+	}
 	if agentOf(info) != nil {
 		adoptRefuse(w, "managed", "它已经是 Argo 托管的 Agent")
 		return

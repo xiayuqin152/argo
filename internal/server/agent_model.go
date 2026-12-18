@@ -384,9 +384,8 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.terminalObservations.clearManualSession(termID, time.Now())
-	info = s.resolveExternalTerminal(info, "")
-	if info.WS != "" {
-		s.agents.publish(agentEvent{WS: info.WS, Terminal: termID, TerminalState: true})
+	for _, ws := range s.terminalWorkspaces(info) {
+		s.agents.publish(agentEvent{WS: ws, Terminal: termID, TerminalState: true})
 	}
 	writeJSON(w, http.StatusOK, modelSwitch{Switched: true, Model: id, Message: out})
 }

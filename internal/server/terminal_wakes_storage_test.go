@@ -508,3 +508,113 @@ func TestTerminalWakesIndexParity(t *testing.T) {
 		t.Fatalf("cleared h.items continueView must be nil: %+v", got)
 	}
 }
+
+func TestSchemaCorruptWakesAndApprovalsQuarantineOnBootAndReload(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, tc := range []struct {
+		name      string
+		component string
+		file      string
+		payload   string
+	}{
+		{"terminal-wakes-v3", "terminal-wakes", "terminal-wakes.json", `{"version":3,"items":"corrupt"}`},
+		{"terminal-wakes-v2", "terminal-wakes", "terminal-wakes.json", `{"version":2,"items":"corrupt"}`},
+		{"agent-approvals-v2", "agent-approvals", "agent-approvals.json", `{"version":2,"items":"corrupt"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var statePath string
+			e := newEnvUsing(t, func(token string, ws *workspace.Store, pty *ptyd.Client, web fs.FS, exe string, extras ...Registrar) (*Server, error) {
+				var err error
+				statePath, err = paths.State(tc.file)
+				if err != nil {
+					return nil, err
+				}
+				write(t, statePath, tc.payload)
+				return newServer(Timing{QueueEvery: time.Hour}, token, ws, pty, web, exe, extras...)
+			})
+
+			// File must be quarantined (original removed, .invalid-* backup present).
+			if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("corrupt %s remained unquarantined on disk: %v", statePath, err)
+			}
+			matches, err := filepath.Glob(statePath + ".invalid-*")
+			if err != nil || len(matches) != 1 {
+				t.Fatalf("quarantine backup for %s = %v, %v; want 1 match", statePath, matches, err)
+			}
+			if tc.name != "terminal-wakes-v2" {
+				// v3/v2 direct loads preserve the exact original corrupt bytes in .invalid-*.
+				if got, err := os.ReadFile(matches[0]); err != nil || string(got) != tc.payload {
+					t.Fatalf("quarantined bytes = %q, %v; want %q", got, err, tc.payload)
+				}
+			}
+
+			// /api/health must surface a warning for the quarantined component.
+			var health struct{ Warnings []statefile.Warning }
+			e.api("GET", "/api/health", nil, &health)
+			if !slices.ContainsFunc(health.Warnings, func(w statefile.Warning) bool {
+				return w.Component == tc.component && strings.Contains(w.Message, matches[0])
+			}) {
+				t.Fatalf("health warnings missing %s quarantine warning: %+v", tc.component, health.Warnings)
+			}
+
+			// Store must start empty and accept subsequent writes cleanly.
+			if tc.component == "terminal-wakes" {
+				if _, err := e.s.wakes.add("term-after", storedWakeOrigin(), "after quarantine", "wake", time.Now().Add(time.Hour)); err != nil {
+					t.Fatalf("wakes.add after quarantine failed: %v", err)
+				}
+				if got := e.s.wakes.list("term-after"); len(got) != 1 {
+					t.Fatalf("wakes.list after quarantine = %+v, want 1 item", got)
+				}
+			} else {
+				if len(e.s.approvals.pending()) != 0 {
+					t.Fatalf("approvals.pending after quarantine = %+v, want empty", e.s.approvals.pending())
+				}
+				if _, err := e.s.approvals.create(t.Context(), argocli.Request{Method: "POST", Path: "/api/workspaces", Body: json.RawMessage(`{}`)}, argocli.Route{Pattern: "POST /api/workspaces", Capability: argocli.WriteGlobal}, cliCaller{Run: "run-after", Agent: true}); err != nil {
+					t.Fatalf("approvals.create after quarantine failed: %v", err)
+				}
+				if len(e.s.approvals.pending()) != 1 {
+					t.Fatalf("approvals.pending after new create = %d, want 1", len(e.s.approvals.pending()))
+				}
+			}
+		})
+	}
+
+	t.Run("runtime-reload-clears-stale-items", func(t *testing.T) {
+		e := newEnvWith(t, Timing{QueueEvery: time.Hour})
+		if _, err := e.s.wakes.add("term-stale", storedWakeOrigin(), "before corrupt", "wake", time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.approvals.create(t.Context(), argocli.Request{Method: "POST", Path: "/api/workspaces", Body: json.RawMessage(`{}`)}, argocli.Route{Pattern: "POST /api/workspaces", Capability: argocli.WriteGlobal}, cliCaller{Run: "run-stale", Agent: true}); err != nil {
+			t.Fatal(err)
+		}
+		if len(e.s.wakes.list("term-stale")) != 1 || len(e.s.approvals.pending()) != 1 {
+			t.Fatal("failed to seed wakes and approvals before runtime reload")
+		}
+
+		write(t, e.s.wakes.path, `{"version":3,"items":"corrupt-reload"}`)
+		e.s.wakes.reload()
+		if got := e.s.wakes.list("term-stale"); len(got) != 0 {
+			t.Fatalf("wakes retained stale items after schema-corrupt reload: %+v", got)
+		}
+		if matches, _ := filepath.Glob(e.s.wakes.path + ".invalid-*"); len(matches) != 1 {
+			t.Fatalf("wakes runtime reload quarantine matches = %v, want 1", matches)
+		}
+		if _, err := e.s.wakes.add("term-fresh", storedWakeOrigin(), "after reload", "wake", time.Now().Add(time.Hour)); err != nil {
+			t.Fatalf("wakes.add after runtime reload quarantine failed: %v", err)
+		}
+
+		write(t, e.s.approvals.path, `{"version":2,"items":"corrupt-reload"}`)
+		e.s.approvals.reload()
+		if got := e.s.approvals.pending(); len(got) != 0 {
+			t.Fatalf("approvals retained stale pending items after schema-corrupt reload: %+v", got)
+		}
+		if matches, _ := filepath.Glob(e.s.approvals.path + ".invalid-*"); len(matches) != 1 {
+			t.Fatalf("approvals runtime reload quarantine matches = %v, want 1", matches)
+		}
+		if _, err := e.s.approvals.create(t.Context(), argocli.Request{Method: "POST", Path: "/api/workspaces", Body: json.RawMessage(`{}`)}, argocli.Route{Pattern: "POST /api/workspaces", Capability: argocli.WriteGlobal}, cliCaller{Run: "run-fresh", Agent: true}); err != nil {
+			t.Fatalf("approvals.create after runtime reload quarantine failed: %v", err)
+		}
+	})
+}

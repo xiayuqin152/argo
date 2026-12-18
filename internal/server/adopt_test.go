@@ -19,6 +19,8 @@ import (
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
+	"loom/internal/workspace"
+	"loom/internal/workspace/workspacetest"
 )
 
 // fakeHandClaude is a Claude Code stand-in typed by hand into a plain
@@ -492,5 +494,206 @@ func TestAdoptUnderAWrapper(t *testing.T) {
 	var v adoptView
 	if err := json.Unmarshal([]byte(body), &v); code != http.StatusOK || err != nil || v.Agent == nil || v.OldTerminalFree {
 		t.Fatalf("adopt under a wrapper: %d %s", code, body)
+	}
+}
+
+func TestAdoptExternalTerminalHonorsRequestedWS(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, fastTiming())
+	fakeAgent(t, e)
+	old := adoptExitWait
+	adoptExitWait = 2 * time.Second
+	t.Cleanup(func() { adoptExitWait = old })
+
+	dirShared := sessionRoot(t, e, "adopt-shared")
+	dirDeep := filepath.Join(dirShared, "sub")
+	dirOther := sessionRoot(t, e, "adopt-other")
+	dirOut := filepath.Join(e.home, "adopt-outside")
+	for _, d := range []string{dirDeep, dirOut} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ws1, err := workspacetest.Create(e.s.WS, "ws1", []workspace.Root{{Path: dirShared, Name: "shared", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := e.s.WS.Create("ws2", ws1.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDeep, err := workspacetest.Create(e.s.WS, "ws-deep", []workspace.Root{{Path: dirDeep, Name: "sub", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsOther, err := workspacetest.Create(e.s.WS, "ws-other", []workspace.Root{{Path: dirOther, Name: "other", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = wsDeep
+
+	idSum := sha256.Sum256([]byte(t.Name()))
+	sid := fmt.Sprintf("6a0c6a7e-4444-4000-8000-%012x", idSum[:6])
+	transcript := filepath.Join(e.home, ".claude", "projects", providersProjectPath(dirShared), sid+".jsonl")
+	write(t, transcript, `{"type":"user","sessionId":"`+sid+`","cwd":"`+dirShared+`","timestamp":"2026-10-31T09:00:00Z","message":{"role":"user","content":"排查问题"}}`+"\n"+
+		`{"type":"assistant","sessionId":"`+sid+`","cwd":"`+dirShared+`","timestamp":"2026-10-31T09:00:01Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"好"}]}}`+"\n")
+
+	bin := filepath.Join(filepath.Dir(e.home), "bin")
+	inLog := filepath.Join(t.TempDir(), "in.log")
+	fakeHandClaude(t, filepath.Join(bin, "claude"), inLog)
+
+	var realTerm terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws1.ID, "cwd": dirShared}, &realTerm)
+	e.api(http.MethodPost, "/api/terminals/"+realTerm.ID+"/input", map[string]any{
+		"data": filepath.Join(bin, "claude") + " --session-id " + sid + "\n",
+	}, nil)
+	waitUnmanaged(t, e, realTerm.ID, func(u *terminalUnmanaged) bool {
+		return u.Engine == "claude" && u.Session != nil
+	})
+	waitScreen(t, e, realTerm.ID, "❯")
+	realInfo, err := e.s.PTY.Get(realTerm.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeExternal := func(id, cwd string) ptyd.Info {
+		info := realInfo
+		info.ID = id
+		info.External = true
+		info.WS = ""
+		info.Context = ""
+		info.CWD = cwd
+		info.CwdNow = cwd
+		return info
+	}
+	extTerms := map[string]ptyd.Info{
+		"ext-shared": makeExternal("ext-shared", dirShared),
+		"ext-deep":   makeExternal("ext-deep", dirDeep),
+		"ext-out":    makeExternal("ext-out", dirOut),
+	}
+
+	realPTY := e.s.PTY
+	t.Cleanup(func() { e.s.PTY = realPTY })
+	e.s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+		return &ptyd.Response{OK: true, Version: ptyd.Version, KeyboardGuard: true}
+	}, func(req ptyd.Request) ptyd.Response {
+		switch req.Op {
+		case "get":
+			if info, ok := extTerms[req.ID]; ok {
+				return ptyd.Response{OK: true, Terminal: &info}
+			}
+			info, err := realPTY.Get(req.ID)
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true, Terminal: &info}
+		case "screen":
+			id := req.ID
+			if _, ok := extTerms[id]; ok {
+				id = realTerm.ID
+			}
+			sc, err := realPTY.Screen(id)
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true, Screen: &sc}
+		case "input":
+			id := req.ID
+			if _, ok := extTerms[id]; ok {
+				id = realTerm.ID
+			}
+			var err error
+			if req.Delivery {
+				_, err = realPTY.InputDeliveryContext(context.Background(), id, req.Data, nil)
+			} else {
+				err = realPTY.Input(id, req.Data)
+			}
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true}
+		case "create":
+			if req.Spec == nil {
+				return ptyd.Response{Error: "missing create spec"}
+			}
+			info, err := realPTY.Create(*req.Spec)
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true, Terminal: &info}
+		case "list":
+			list, err := realPTY.List()
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true, Terminals: list}
+		case "attach":
+			return ptyd.Response{Error: "attach unsupported in fake pty"}
+		default:
+			return ptyd.Response{OK: true}
+		}
+	})
+
+	// Mismatched workspace requests must fail closed before sending any key to the CLI.
+	for _, tc := range []struct {
+		name   string
+		termID string
+		wsID   string
+	}{
+		{"cross-project", "ext-shared", wsOther.ID},
+		{"deeper-root-mismatch", "ext-deep", ws2.ID},
+		{"outside-all-workspaces", "ext-out", ws2.ID},
+		{"owned-terminal-wrong-ws", realTerm.ID, ws2.ID},
+	} {
+		t.Run("refuse/"+tc.name, func(t *testing.T) {
+			w := e.do(http.MethodPost, "/api/terminals/"+tc.termID+"/adopt", map[string]any{
+				"ws":      tc.wsID,
+				"context": "root:" + dirShared,
+			}, bearer)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d %s, want 400", tc.name, w.Code, w.Body)
+			}
+			if got, _ := os.ReadFile(inLog); len(got) != 0 {
+				t.Fatalf("%s: sent keys to live CLI before rejecting workspace mismatch: %q", tc.name, got)
+			}
+		})
+	}
+
+	// Adopting ext-shared from non-first shared-Project workspace ws2 must bind to ws2, not ws1.
+	w := e.do(http.MethodPost, "/api/terminals/ext-shared/adopt", map[string]any{
+		"ws":      ws2.ID,
+		"context": "root:" + dirShared,
+	}, bearer)
+	if w.Code != http.StatusOK {
+		t.Fatalf("adopt ext-shared into ws2: %d %s", w.Code, w.Body)
+	}
+	var got adoptView
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.WS != ws2.ID || got.Agent == nil || got.Agent.Session != sid {
+		t.Fatalf("adopted view = %+v, want WS=%s Session=%s", got, ws2.ID, sid)
+	}
+	if got.OldTerminalFree {
+		t.Fatalf("external terminal reported OldTerminalFree=true: %s", w.Body)
+	}
+	m, err := store.Manifest(got.Agent.Run)
+	if err != nil || m.WorkspaceID != ws2.ID {
+		t.Fatalf("adopted manifest = %+v, %v; want WorkspaceID=%s", m, err, ws2.ID)
+	}
+
+	// Managed adopted terminal must appear in ws2's listing and NOT in ws1's listing.
+	e.s.PTY = realPTY
+	var ws1Terms, ws2Terms []terminalView
+	e.api(http.MethodGet, "/api/terminals?ws="+ws1.ID, nil, &ws1Terms)
+	e.api(http.MethodGet, "/api/terminals?ws="+ws2.ID, nil, &ws2Terms)
+	if slices.ContainsFunc(ws1Terms, func(v terminalView) bool { return v.ID == got.ID }) {
+		t.Fatalf("adopted managed terminal %s leaked into ws1: %+v", got.ID, ws1Terms)
+	}
+	if !slices.ContainsFunc(ws2Terms, func(v terminalView) bool { return v.ID == got.ID && v.WS == ws2.ID }) {
+		t.Fatalf("adopted managed terminal %s missing from ws2: %+v", got.ID, ws2Terms)
 	}
 }

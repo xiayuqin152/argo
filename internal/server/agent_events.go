@@ -1048,17 +1048,29 @@ func (tr *unmanagedTracker) observeWith(ctx context.Context, h *agentHub, list [
 	}
 	seen := map[string]bool{}
 	changed := map[string]string{}
+	markWorkspaces := func(wsKey, termID string) {
+		for _, ws := range strings.Split(wsKey, "\x00") {
+			changed[ws] = termID
+		}
+	}
 	for _, info := range list {
 		if !info.Alive || info.PID <= 0 || agentOf(info) != nil {
 			continue
 		}
+		var wsIDs []string
 		if info.External && info.WS == "" {
 			if matcher == nil {
 				m := h.s.newExternalWorkspaceMatcher()
 				matcher = &m
 			}
-			info = matcher.resolve(info, "")
+			wsIDs = matcher.resolveWorkspaces(info)
+			if len(wsIDs) > 0 {
+				info.WS = wsIDs[0]
+			}
+		} else if info.WS != "" {
+			wsIDs = []string{info.WS}
 		}
+		wsKey := strings.Join(wsIDs, "\x00")
 		var u *terminalUnmanaged
 		var snap *model.Snapshot
 		if cached, ok := polled[info.ID]; ok {
@@ -1095,7 +1107,7 @@ func (tr *unmanagedTracker) observeWith(ctx context.Context, h *agentHub, list [
 			}
 		}
 		seen[info.ID] = true
-		fp := fingerprintUnmanaged(info.WS, u)
+		fp := fingerprintUnmanaged(wsKey, u)
 		if snap != nil && len(snap.Agents) > 0 {
 			lead := snap.Agents[0]
 			turns := lead.UserTurns
@@ -1122,9 +1134,9 @@ func (tr *unmanagedTracker) observeWith(ctx context.Context, h *agentHub, list [
 		if prev, ok := tr.last[info.ID]; !ok || prev != fp {
 			tr.last[info.ID] = fp
 			if tr.seeded {
-				changed[fp.ws] = info.ID
+				markWorkspaces(fp.ws, info.ID)
 				if ok && prev.ws != fp.ws {
-					changed[prev.ws] = info.ID
+					markWorkspaces(prev.ws, info.ID)
 				}
 			}
 		}
@@ -1133,7 +1145,7 @@ func (tr *unmanagedTracker) observeWith(ctx context.Context, h *agentHub, list [
 		if !seen[id] {
 			delete(tr.last, id)
 			if tr.seeded {
-				changed[prev.ws] = id
+				markWorkspaces(prev.ws, id)
 			}
 		}
 	}

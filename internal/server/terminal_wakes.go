@@ -230,8 +230,11 @@ func (h *terminalWakes) reloadLocked() {
 	}
 	if err == nil && d.Data != nil {
 		var f terminalWakesFile
-		err = json.Unmarshal(d.Data, &f)
-		if err == nil {
+		if uerr := json.Unmarshal(d.Data, &f); uerr != nil {
+			if _, qerr := terminalWakesState.Reject(h.path, d, uerr); qerr != nil {
+				err = qerr
+			}
+		} else {
 			items = f.Items
 		}
 	}
@@ -468,9 +471,10 @@ func (h *terminalWakes) changed(id string) {
 		return
 	}
 	if info, err := h.s.PTY.Get(id); err == nil {
-		info = h.s.resolveExternalTerminal(info, "")
-		if info.WS != "" {
-			h.s.agents.publish(agentEvent{WS: info.WS, Terminal: id, Wakes: true})
+		if workspaces := h.s.terminalWorkspaces(info); len(workspaces) > 0 {
+			for _, ws := range workspaces {
+				h.s.agents.publish(agentEvent{WS: ws, Terminal: id, Wakes: true})
+			}
 		} else {
 			h.s.agents.publish(agentEvent{External: true})
 		}

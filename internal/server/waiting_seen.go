@@ -168,14 +168,16 @@ func (s *Server) terminalSeen(w http.ResponseWriter, r *http.Request) {
 			u.Attention = state.Attention(state.Waiting, u.Unread, u.StateAt, time.Now())
 		}
 		if s.agents != nil {
-			ws := view.WS
-			if ws == "" {
-				ws = info.WS
+			workspaces := s.terminalWorkspaces(info)
+			if len(workspaces) == 0 && view.WS != "" {
+				workspaces = []string{view.WS}
 			}
-			if ws == "" {
+			if len(workspaces) == 0 {
 				s.agents.publish(agentEvent{External: true})
 			} else {
-				s.agents.publish(agentEvent{WS: ws, Terminal: info.ID, TerminalState: true})
+				for _, ws := range workspaces {
+					s.agents.publish(agentEvent{WS: ws, Terminal: info.ID, TerminalState: true})
+				}
 			}
 		}
 	}
