@@ -36,6 +36,10 @@ export const markSeen = (list, opts) => {
     emit: () => bus.emit('agents'),
     say: toast,
     kept: { set: (run, at, a) => kept.bound(a?.hostID || hostID).set(run, at) },
+    onUndo: (restored) => {
+      const hostIDs = [...new Set(restored.map((a) => a?.hostID || hostID))];
+      bus.emit('seen-undone', { hostIDs });
+    },
     match: opts?.match,
   });
 };

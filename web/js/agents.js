@@ -10,6 +10,7 @@ import { scheduledChip } from './agent-wakes.js';
 import { SWITCH_CLI_LABEL } from './fork-model.js';
 import { slashTable } from './slash-commands.js';
 import { h, icon, bus, basename, cliLogo, cliLabel, soon, timeTag, morph, patchChildren } from './util.js';
+import { whenText } from './time-text.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { usageMetrics, usagePercent, usageText, busyText, stuckText, isStuck, errorIdentity, memberResumeCard, fallbackText, cacheExpiryNote, nextCacheChange, nextColdSend, recacheNote, nextPatrolChange, stuckLabel, resumeRefusal, loopRecent, loopNudge, quotaNote, quotaResetAt as usageResetAt } from './usage.js';
 import { api, apiFor, LiveSocket, writesPaused } from './api.js';
@@ -137,6 +138,25 @@ bus.on('agent-seen', ({ hostID, run } = {}) => {
     if (!run || list.some((a) => a.run === run)) invalidateAgentListing(targetHost, wsId);
   }
   if (hostFocused(targetHost)) updateBadge();
+});
+bus.on('seen-undone', ({ hostIDs } = {}) => {
+  const targets = Array.isArray(hostIDs) && hostIDs.length ? hostIDs : [activeHostID()];
+  for (const h of targets) {
+    const targetHost = h || activeHostID();
+    const cache = app.agentsByWs.bound(targetHost);
+    for (const [wsId, list] of cache) {
+      keepUnread(list, targetHost);
+      invalidateAgentListing(targetHost, wsId);
+    }
+    const agentMap = typeof app.agents?.bound === 'function'
+      ? app.agents.bound(targetHost)
+      : (hostFocused(targetHost) ? app.agents : null);
+    if (agentMap) keepUnread([...agentMap.values()], targetHost);
+    if (hostFocused(targetHost)) {
+      updateBadge();
+      scheduleExpiry();
+    }
+  }
 });
 // FT79-01: whether a turn ending with a question counts as 「等你回答」 here
 // (sidebar order, overview, badge) follows the same sub-switch.

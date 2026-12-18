@@ -81,8 +81,11 @@ const special = {
 };
 function names(specifier) {
   const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const match = allSources.match(new RegExp(`import\\s+\\{([^}]+)\\}\\s+from\\s+'${escaped}'`));
-  return match ? match[1].split(',').map((name) => name.trim().split(/\s+as\s+/)[0]).filter(Boolean) : [];
+  const out = new Set();
+  for (const match of allSources.matchAll(new RegExp(`import\\s+\\{([^}]+)\\}\\s+from\\s+'${escaped}'`, 'g'))) {
+    for (const name of match[1].split(',').map((s) => s.trim().split(/\s+as\s+/)[0]).filter(Boolean)) out.add(name);
+  }
+  return [...out];
 }
 const modules = new Map();
 async function load(specifier) {

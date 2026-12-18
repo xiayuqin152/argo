@@ -44,6 +44,24 @@ export function fileDrafts(hostID) {
 window.addEventListener('beforeunload', (e) => {
   if ([...textDrafts.values()].some(({ edit }) => edit.dirty || edit.saving)) { e.preventDefault(); e.returnValue = ''; }
 });
+bus.on('hosts-removed', (ids) => {
+  if (!Array.isArray(ids) || !ids.length) return;
+  const gone = new Set(ids);
+  for (const [key, { file }] of textDrafts) {
+    if (gone.has(file.hostID)) textDrafts.delete(key);
+  }
+});
+function liveSiblings(draftKey, exclude = null) {
+  const out = [];
+  for (const group of allPanes()) {
+    if (group?.kind !== 'file' || group.disposed) continue;
+    for (const f of group.files?.values() || []) {
+      const pane = f?.doc;
+      if (pane && !pane.disposed && pane !== exclude && pane.draftKey === draftKey) out.push(pane);
+    }
+  }
+  return out;
+}
 const PDF = (path) => /\.pdf$/i.test(path);
 function fileIdentity({ path, terminal, session, engine, source, skill }) {
   return { path, terminal, session, engine, source, skill };
@@ -87,8 +105,12 @@ class FilePane {
     this.key = group.key; this.ctx = ctx;
     this.file = { ws: leaf.ws, path: leaf.path, terminal: leaf.terminal, session: leaf.session, engine: leaf.engine, source: leaf.source, skill: leaf.skill, ctx, hostID: activeHostID() };
     this.draftKey = JSON.stringify([this.file.hostID, leaf.ws, leaf.path]);
-    const parked = textDrafts.get(this.draftKey);
-    if (parked) { this.edit = parked.edit; this.applySourceInput = parked.applySourceInput; }
+    const parked = this.findExistingDraft();
+    if (parked) {
+      this.edit = parked.edit;
+      this.applySourceInput = parked.applySourceInput;
+      if (parked.textEtag) this.textEtag = parked.textEtag;
+    }
     this.markdown = !leaf.skill && /\.(md|markdown)$/i.test(leaf.path); this.html = !leaf.skill && /\.html?$/i.test(leaf.path); this.source = !this.html;
     this.codeFile = !leaf.skill && !this.markdown && !isImage(leaf.path) && !PDF(leaf.path);
     this.text = ''; this.targetLine = 0; this.disposed = false;
@@ -138,6 +160,39 @@ class FilePane {
   label() { return basename(this.file.path) + (this.edit?.dirty ? ' *' : ''); }
   refit() { this.code?.view.requestMeasure(); }
   focus() { if (this.code) this.code.focus(); else if (this.richEditor) this.richEditor.focus(); else (this.sourceInput || this.body).focus({ preventScroll: true }); notePaneFocus(this.key); this.checkChanged(); }
+  findExistingDraft() {
+    const parked = textDrafts.get(this.draftKey);
+    if (parked) return parked;
+    const sib = liveSiblings(this.draftKey, this).find((p) => p.edit);
+    return sib ? { edit: sib.edit, applySourceInput: sib.applySourceInput, saveNote: sib.note, textEtag: sib.textEtag } : null;
+  }
+  hasLiveSibling() {
+    return !!this.edit && liveSiblings(this.draftKey, this).some((p) => p.edit === this.edit);
+  }
+  syncSiblings({ textChanged = false, note, flash = false, disk = false } = {}) {
+    if (!this.edit) return;
+    for (const pane of liveSiblings(this.draftKey, this)) {
+      if (pane.edit !== this.edit) continue;
+      pane.text = pane.edit.draft;
+      if (disk) {
+        pane.textEtag = this.textEtag;
+        pane.diskGeneration = (pane.diskGeneration || 0) + 1;
+      }
+      if (textChanged) {
+        if (pane.edit.blocked && pane.rich) { pane.rich = false; pane.source = true; }
+        if (pane.code) pane.code.sync(pane.edit.draft);
+        else if (pane.sourceInput) {
+          const nextVal = pane.edit.draft.replace(/\r\n?/g, '\n');
+          if (pane.sourceInput.value !== nextVal) pane.sourceInput.value = nextVal;
+        } else if (pane.richEditor || !pane.source || !pane.body?.firstChild) {
+          pane.render();
+        }
+      }
+      if (flash && note !== undefined) pane.flash(note);
+      else if (note !== undefined) pane.note = note;
+      pane.updateEditUI();
+    }
+  }
   dispose({ closed = false } = {}) {
     this.disposed = true; this.ctl?.abort();
     this.cancelFindInput?.();
@@ -145,7 +200,12 @@ class FilePane {
     this.plainView = null; this.markdownView = null; this.loadedLines = null;
     clearTimeout(this.noteTimer);
     this.richEditor?.destroy(); this.code?.destroy(); this.code = null;
-    if (closed || !this.edit?.dirty && !this.edit?.saving) textDrafts.delete(this.draftKey);
+    const survivor = this.edit ? liveSiblings(this.draftKey, this).find((p) => p.edit === this.edit) : null;
+    const parked = textDrafts.get(this.draftKey);
+    if (!parked || parked.edit === this.edit) {
+      if (!this.edit?.dirty && !this.edit?.saving || (closed && !survivor)) textDrafts.delete(this.draftKey);
+      else if (parked && survivor && parked.file === this.file) parked.file = survivor.file;
+    }
     if (this.blob) URL.revokeObjectURL(this.blob);
   }
   syncSelectedLine() {
@@ -255,6 +315,10 @@ class FilePane {
           if (fromPreview && !this.source) return true;
           const snapshot = res && 'notModified' in res ? (this.textEtag = res.etag || '', res.data) : res;
           this.applySourceInput = applySourceInput;
+          if (!this.edit) {
+            const existing = this.findExistingDraft?.();
+            if (existing?.edit) this.edit = existing.edit;
+          }
           const hadEdit = !!this.edit;
           const result = hadEdit ? this.edit.receive(snapshot) : (this.edit = new TextEditModel(snapshot), 'reloaded');
           this.text = this.edit.draft; this.partial = false; this.loadedLines = null; this.readOnlyCode = false;
@@ -263,6 +327,7 @@ class FilePane {
           } else {
             this.updateEditUI();
           }
+          if (hadEdit) this.syncSiblings?.({ textChanged: result === 'reloaded', disk: true });
           return true;
         } catch (e) {
           if (this.disposed || ctl !== this.ctl || diskGeneration !== (this.diskGeneration || 0)) return false;
@@ -399,8 +464,15 @@ class FilePane {
           ? this.edit.remote
           : (res && 'notModified' in res ? (this.textEtag = res.etag || '', res.data) : res);
         const result = this.edit.receive(snapshot);
-        if (result === 'reloaded') { this.text = this.edit.draft; this.render(); this.flash('文件已更新，已重新加载'); }
-        else this.updateEditUI();
+        if (result === 'reloaded') {
+          this.text = this.edit.draft;
+          this.render();
+          this.flash('文件已更新，已重新加载');
+          this.syncSiblings?.({ textChanged: true, note: '文件已更新，已重新加载', flash: true, disk: true });
+        } else {
+          this.updateEditUI();
+          this.syncSiblings?.({ textChanged: false, disk: !res?.notModified });
+        }
       }).catch((e) => {
         if (!this.disposed && ctl === this.ctl && e.name !== 'AbortError') this.statusEl.textContent = `磁盘检查失败：${e.message}；草稿已保留`;
       }).finally(() => { if (ctl === this.ctl) this.probing = false; });
@@ -676,15 +748,25 @@ class FilePane {
   notifySaveResult(note, { reloaded = false, transient = false } = {}) {
     // Navigation can replace the view while the same draft finishes saving.
     if (textDrafts.get(this.draftKey)?.edit === this.edit) this.rememberDraft(note);
-    for (const group of allPanes()) {
-      const pane = group.kind === 'file' && group.files.get(this.file.path)?.doc;
-      if (!pane || pane.disposed || pane.draftKey !== this.draftKey || pane.edit !== this.edit) continue;
-      if (reloaded) { pane.text = pane.edit.draft; pane.render(); }
+    for (const pane of [this, ...liveSiblings(this.draftKey, this)]) {
+      if (pane.disposed || pane.edit !== this.edit) continue;
+      if (reloaded) {
+        pane.text = pane.edit.draft;
+        if (pane.code) pane.code.sync(pane.edit.draft);
+        else pane.render();
+      }
       if (transient || reloaded) pane.flash(note);
       else { pane.note = note; pane.updateEditUI(); }
     }
   }
-  setDraft(text) { this.edit.edit(text); this.text = text; this.note = ''; this.rememberDraft(); this.updateEditUI(); }
+  setDraft(text) {
+    this.edit.edit(text);
+    this.text = text;
+    this.note = '';
+    this.rememberDraft();
+    this.updateEditUI();
+    this.syncSiblings({ textChanged: true, note: '' });
+  }
   async renderCode(viewState) {
     const generation = this.renderGeneration;
     this.body.replaceChildren(h('div.file-empty', '正在打开…'));
@@ -750,8 +832,10 @@ class FilePane {
     if (this.edit.saving) return;
     const result = this.edit.merge(); this.rich = false; this.source = true;
     this.rememberDraft();
-    this.note = result.conflicts ? `${result.conflicts} 处合并冲突，请编辑标记处` : '已合并磁盘更新，请检查后保存';
+    const note = result.conflicts ? `${result.conflicts} 处合并冲突，请编辑标记处` : '已合并磁盘更新，请检查后保存';
+    this.note = note;
     this.render();
+    this.syncSiblings({ textChanged: true, note });
   }
   async overwriteDraft() {
     if (!this.edit || this.disposed || this.edit.saving) return false;
@@ -782,6 +866,7 @@ class FilePane {
       edit.receive(snapshot); edit.discard();
       this.diskGeneration = generation + 1;
       this.rememberDraft(); this.render();
+      this.syncSiblings({ textChanged: true, note: '', disk: true });
     } catch (e) {
       if (current() && e.name !== 'AbortError') this.statusEl.textContent = `重新读取失败：${e.message}；草稿已保留`;
     }
@@ -792,6 +877,7 @@ class FilePane {
     try {
       const request = this.edit.beginSave(options); this.note = ''; this.textEtag = ''; this.rememberDraft(); this.updateEditUI();
       this.diskGeneration = (this.diskGeneration || 0) + 1;
+      this.syncSiblings({ note: '', disk: true });
       const api = apiFor(this.file.hostID);
       const save = this.markdown ? api.saveMarkdownContent : api.saveSourceContent;
       const snapshot = await save(this.file.ws, this.file.path, request.text, request.revision);

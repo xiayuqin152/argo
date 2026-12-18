@@ -25,7 +25,7 @@ import { waitingSeenRead } from './waiting-seen-reads.js';
 import { contextMenu, toast } from './ui.js';
 import { openAddMenu } from './terminals.js';
 import { closeAgentTerminal, newWorkspace } from './sidebar.js';
-import { createImeGuard, bindImeGuard } from './ime.js';
+import { createImeGuard, bindImeGuard, isImeOwned } from './ime.js';
 import { attentionKind } from './agentstate.js';
 import { attentionCounts, groupByWorkspace, filterAgents, sortCards, SORTS, usageLine, cardClock, nextMatching, spatialTarget,
   OVERVIEW_STATES, MR_FILTERS, filterAndCountCards, hasFilters, sanitizeFilters, loadOverviewFilters, saveOverviewFilters, projectOptions, stateBucket,
@@ -137,6 +137,21 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
   bus.on('agent-seen', ({ hostID } = {}) => {
     const r = hostResults.get(hostID || activeHostID());
     if (r) { r.agentsEtag = ''; r.terminalsEtag = ''; }
+  });
+  bus.on('seen-undone', ({ hostIDs } = {}) => {
+    const targets = Array.isArray(hostIDs) && hostIDs.length ? hostIDs : [activeHostID()];
+    let touched = false;
+    for (const [key, r] of hostResults) {
+      if (!r || !targets.some((h) => sameHostID(key, h))) continue;
+      r.agentsEtag = '';
+      if (Array.isArray(r.agentsData)) keepUnread(r.agentsData, key);
+      if (Array.isArray(r.agents)) keepUnread(r.agents.filter((a) => !a?.unmanaged), key);
+      touched = true;
+    }
+    if (touched && loaded) {
+      syncAgents();
+      if (visible()) render();
+    }
   });
   bus.on('terminal-seen', ({ hostID } = {}) => {
     const r = hostResults.get(hostID || activeHostID());
@@ -320,12 +335,21 @@ function clearFilters() {
   render();
 }
 
+const UPPER_OVERLAY = '.dialog, .palette, .backdrop, .menu, .ws-details-pop, .ports-pop, .tbs, .plan-pop, .usage-pop, #activity-timeline:not([hidden]), [role="dialog"]:not([hidden])';
+const hasUpperOverlay = () => [...document.querySelectorAll(UPPER_OVERLAY)]
+  .some((el) => !el.closest('[hidden], #terminal-grid'));
+
 function onKey(e) {
-  if (document.querySelector('.dialog, .palette, .backdrop, .menu')) return; // a dialog or menu above us owns the keys
+  if (hasUpperOverlay()) return; // a dialog, popover or menu above us owns the keys
   const t = e.target;
   const inFilter = t === filterEl;
   if (inFilter && ime.ownsKeyDown(e)) return;
   if (e.key === 'Escape') {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || isImeOwned(e)) return;
+    const active = document.activeElement;
+    const activeOutside = active && active !== document.body && active !== document.documentElement && !overlay.contains(active);
+    const targetOutside = t && t !== document && t !== document.body && t !== document.documentElement && !overlay.contains(t);
+    if (activeOutside || targetOutside) return;
     consume(e);
     // Text first, then the structured chips, then close.
     if (filterEl.value) setQuery('');

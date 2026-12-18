@@ -201,9 +201,10 @@ export class FileGroup {
     return decision;
   }
   async confirmClose(one) {
-    const documents = () => one ? [one] : Array.from(this.files.values(), f => f.doc).filter(Boolean);
-    if (documents().some(doc => doc.edit?.saving)) { toast('正在保存，请等待保存结果'); return false; }
-    const dirty = documents().filter(doc => doc.edit?.dirty);
+    const closingDocs = () => (one ? [one] : Array.from(this.files.values(), f => f.doc).filter(Boolean))
+      .filter(doc => !doc.hasLiveSibling?.());
+    if (closingDocs().some(doc => doc.edit?.saving)) { toast('正在保存，请等待保存结果'); return false; }
+    const dirty = closingDocs().filter(doc => doc.edit?.dirty);
     if (!dirty.length) return true;
     const drafts = new Map(dirty.map(doc => [doc, doc.edit.draft]));
     const multi = dirty.length > 1;
@@ -216,7 +217,7 @@ export class FileGroup {
         { label: multi ? '全部保存' : '保存', value: 'save', primary: true },
       ],
     });
-    if (this.disposed || documents().some(d => d.edit?.saving || d.edit?.dirty && drafts.get(d) !== d.edit.draft)) return false;
+    if (this.disposed || closingDocs().some(d => d.edit?.saving || d.edit?.dirty && drafts.get(d) !== d.edit.draft)) return false;
     if (choice === 'discard') return true;
     if (choice !== 'save') return false;
     for (const doc of dirty) {
@@ -226,6 +227,6 @@ export class FileGroup {
         return false;
       }
     }
-    return !documents().some(d => d.edit?.dirty || d.edit?.saving);
+    return !closingDocs().some(d => d.edit?.dirty || d.edit?.saving);
   }
 }
