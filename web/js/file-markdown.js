@@ -8,7 +8,7 @@ import { h, icon } from './util.js';
 import { copyText } from './clipboard.js';
 import { parseMarkdown, extractFrontmatter, frontmatterRows, headingSlug } from './markdown-model.js';
 import { highlight } from './highlight-model.js';
-import { mediaURL } from './page-key.js';
+import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 
 const HL_CLASS = { kw: 'hl-kw', str: 'hl-str', num: 'hl-num', com: 'hl-com', tag: 'hl-tag', attr: 'hl-attr' };
 
@@ -97,7 +97,9 @@ function inlineNodes(nodes, opts) {
       case 'image': {
         const src = opts.imageURL(n.src);
         if (!src) return h('span.fmd-img-alt', `[图片：${n.alt || n.src}]`);
-        return h('img.fmd-img', { src: mediaURL(src), alt: n.alt || '', loading: 'lazy' });
+        const img = h('img.fmd-img', { src: mediaURL(src), alt: n.alt || '', loading: 'lazy' });
+        if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, src);
+        return img;
       }
       case 'link': {
         if (!n.relative) {

@@ -5928,7 +5928,11 @@ export function openSession() {
   }
   for (const el of s.tabEls.values()) {
     if (!el.hidden && el._tab) {
-      for (const key of leafKeys(el._tab.tree)) panes.get(key)?.chat?.parkScrollState?.();
+      for (const key of leafKeys(el._tab.tree)) {
+        const p = panes.get(key);
+        p?.deactivate?.();
+        p?.chat?.parkScrollState?.();
+      }
     }
   }
   own.set(draft.id, draft);
@@ -6059,6 +6063,7 @@ function activate(tabId) {
     if (id !== tabId && !el.hidden && el._tab?.tree && typeof panes !== 'undefined' && typeof leafKeys === 'function') {
       for (const k of leafKeys(el._tab.tree)) {
         const p = panes.get(k);
+        p?.deactivate?.();
         if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.parkScrollState?.();
       }
     }
@@ -6945,6 +6950,7 @@ export function showContext(ctx) {
         if (el.hidden || !el._tab?.tree) continue;
         for (const pk of leafKeys(el._tab.tree)) {
           const p = panes.get(pk);
+          p?.deactivate?.();
           if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.parkScrollState?.();
         }
       }

@@ -45,6 +45,10 @@ export class FileGroup {
     if (!this.strip.hidden) this.buttons.get(this.current)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   focus() { this.ensureOpen(); this.activeDocument.focus(); }
+  deactivate() {
+    this.activeDocument?.code?.deactivate();
+    this.activeDocument?.richEditor?.closeMenu();
+  }
   dispose(options) {
     this.disposed = true;
     clearInterval(this.watchTimer);
@@ -94,6 +98,7 @@ export class FileGroup {
     const prev = this.activeDocument;
     if (prev && prev.file.path !== path) {
       prev.code?.deactivate();
+      prev.richEditor?.closeMenu();
       prev.el.hidden = true;
     }
     this.current = path;
