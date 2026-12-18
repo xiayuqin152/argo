@@ -12,7 +12,7 @@ import { fileURL } from './images-model.js';
 import { mediaURL } from './page-key.js';
 import { isImagePath } from './image-diff-core.js';
 import { createImageDiff } from './image-diff-view.js';
-import { app, isFocusedWs, stillFocused } from './state.js';
+import { app, focusRef, isFocusedWs, stillFocused } from './state.js';
 import { noRepoToast } from './repo-hint.js';
 import { syncCheckpointSettings, updateCheckpointSettings } from './checkpoint-settings.js';
 import { hostState } from './host-settings.js';
@@ -530,6 +530,7 @@ function skippedList(items) {
 export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = false, note = null } = {}) {
   ensureStylesheet('checkpoints', asset('/css/checkpoints.css'));
   ensureStylesheet('image-diff', asset('/css/image-diff.css'));
+  const focus = focusRef();
   const hostID = ws?.hostID || activeHostID();
   const hostApi = apiFor(hostID);
   const pinnedWs = ws?.hostID ? ws : { ...ws, hostID };
@@ -537,9 +538,10 @@ export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = f
   try {
     plan = await hostApi.checkpointPlan(ws.id, cp.id, { ...(repo ? { repo } : {}), ...(paths ? { paths } : {}) });
   } catch (e) {
-    toastError('读取恢复计划失败：', e);
+    if (stillFocused(focus)) toastError('读取恢复计划失败：', e);
     return false;
   }
+  if (!stillFocused(focus)) return false;
   const total = plan.files || 0;
   const skippedTotal = plan.skipped || 0;
   const staged = plan.staged || 0;
@@ -622,14 +624,27 @@ export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = f
               // The index changed after this dialog listed it: show the new
               // plan for the same selection and let the user confirm again.
               if (e.status === 409 && e.body?.code === 'plan_changed') {
+                if (!stillFocused(focus)) {
+                  toast('恢复计划已变化，请切回原工作区重新确认恢复', 'warn');
+                  return false;
+                }
                 toastError('', e, { kind: 'warn', suffix: '。已重新读取恢复计划' });
                 openPlan(pinnedWs, cp, { repo, paths: send, resetIndex: reset, note });
                 return false;
               }
-              toastError('恢复失败：', e);
+              if (stillFocused(focus)) toastError('恢复失败：', e);
+              else toast(`检查点恢复失败：${e?.message || e}`, 'err');
               return false;
             }
-            await showResult(res, cp, pinnedWs, hostID);
+            if (!stillFocused(focus)) {
+              const failedCount = res?.failed?.length || 0;
+              const suffix = pinnedWs?.name ? `（${pinnedWs.name}）` : '';
+              if (failedCount) toast(`检查点恢复完成，但有 ${failedCount} 个文件失败${suffix}`, 'warn');
+              else if (res?.empty) toast(`没有需要恢复的文件${suffix}`);
+              else toast(`检查点已恢复${suffix}`);
+              return false;
+            }
+            await showResult(res, cp, pinnedWs, hostID, focus);
             return false;
           } },
         ]
@@ -667,7 +682,8 @@ function unconfirmedEl(list) {
     h('p.hint', '这些文件在确认之后才出现或才有改动，恢复没有动它们；需要的话重新打开恢复确认。')];
 }
 
-async function showResult(res, cp, ws, hostID = ws?.hostID || activeHostID()) {
+async function showResult(res, cp, ws, hostID = ws?.hostID || activeHostID(), focus = focusRef()) {
+  if (!stillFocused(focus)) return;
   const failed = res?.failed || [];
   const skipped = res?.skipped || [];
   const unconfirmed = unconfirmedEl(res?.unconfirmed);

@@ -682,7 +682,7 @@ async function createChatHarness(count = 1) {
   const imports = {
     './util.js': { h, bus: context.bus }, './api.js': { apiFor: context.apiFor },
     './host-client.js': { activeClient: () => ({ hostID: state.hostID }), clientFor: ref => typeof ref === 'string' ? { hostID: ref } : ref },
-    './events.js': { subscribeFeed() {} },
+    './events.js': { subscribeFeed() {}, unsubscribeFeed() {} },
     './ui.js': { toast: body => h('div.toast', body), toastError: (_prefix, error) => { throw error; } },
   };
   await approval.link(specifier => {

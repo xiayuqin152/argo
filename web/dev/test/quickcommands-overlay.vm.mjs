@@ -215,7 +215,7 @@ function watchRecent(p) {
   const writes = [];
   const original = p.util.store.set;
   p.util.store.set = (key, value) => {
-    if (key === 'loom.quickCommands.recent') writes.push(value);
+    if (key.startsWith('loom.quickCommands.recent.')) writes.push(value);
     return original(key, value);
   };
   return writes;

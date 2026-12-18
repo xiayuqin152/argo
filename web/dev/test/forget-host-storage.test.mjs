@@ -37,6 +37,7 @@ const ALL = (host) => [
   `loom.fork.asked.${host}`,
   `loom.task.recentBases.${host}`,
   `loom.race.recentChecks.${host}`,
+  `loom.quickCommands.recent.${host}`,
   `loom.quickOpen.recent.${host}.w1`,
   `loom.quickOpen.recent.${host}|w1`,
   `argo.chat:${encodeURIComponent(host)}:w1:pane-1`,

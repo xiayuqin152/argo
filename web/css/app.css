@@ -2250,6 +2250,7 @@ button.toast-open:focus-visible { outline: 2px solid var(--ring); outline-offset
   display: flex; align-items: center; gap: 10px; max-width: min(760px, calc(100vw - 32px)); padding: 8px 8px 8px 12px;
   background: var(--popover); border: 1px solid color-mix(in srgb, var(--status-bad) 50%, var(--border)); border-radius: var(--radius-md); box-shadow: var(--shadow-floating); font-size: var(--fs-md); }
 .disk-bar + .disk-bar { top: 64px; }
+.disk-bar:has(~ .backdrop), .disk-bar:has(~ .usage-backdrop), .disk-bar:has(~ .monitor-backdrop) { z-index: 850; }
 .disk-bar > svg { width: 15px; height: 15px; flex: none; color: var(--status-bad); }
 .disk-bar .txt { flex: 1; min-width: 0; }
 .disk-bar .nm { color: var(--foreground); font-weight: 500; }

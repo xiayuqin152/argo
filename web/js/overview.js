@@ -186,6 +186,20 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
     const r = hostResults.get(hostID || activeHostID());
     if (r) r.terminalsEtag = '';
   });
+  bus.on('remote-terminal-closed', ({ hostID } = {}) => {
+    if (!hostID) return;
+    let touched = false;
+    for (const [key, r] of hostResults) {
+      if (!r || !sameHostID(key, hostID)) continue;
+      r.agentsEtag = '';
+      r.terminalsEtag = '';
+      r.fetchedAt = 0;
+      touched = true;
+    }
+    if (!touched) return;
+    if (loading) { pending = true; pendingForceAll = true; }
+    else if (visible() && hostScope === HOST_SCOPE_ALL) load({ forceAll: false });
+  });
   // The sidebar's MR badges are the only MR source (no extra read here): when
   // a batch lands or its account scope changes, redraw the MR counts.
   // Other hosts' catalogs only update workspace names and project chips.

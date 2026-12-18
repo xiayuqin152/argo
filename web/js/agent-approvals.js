@@ -3,7 +3,7 @@
 import { h, bus } from './util.js';
 import { apiFor } from './api.js';
 import { activeClient, clientFor } from './host-client.js';
-import { subscribeFeed } from './events.js';
+import { subscribeFeed, unsubscribeFeed } from './events.js';
 import { toast, toastError } from './ui.js';
 
 const cards = new Map();
@@ -149,9 +149,12 @@ function show(client, item, live = false, snapshot = 0) {
 // The feed opens with each pending item, but an empty snapshot has no frames.
 // Read the same UI-only list on every (re)subscription and resolve missing
 // requests by ID. Events that arrived after the list began keep priority.
+let floatingApprovalHost = null;
+let floatingApprovalFeed = null;
+
 async function refresh(client) {
   const hostID = client.hostID;
-  if (activeClient().hostID !== hostID) return;
+  if (activeClient().hostID !== hostID && floatingApprovalHost !== hostID) return;
   const state = stateOf(hostID), seq = state.seq, request = ++state.request;
   try {
     const response = await apiFor(client).agentApprovals();
@@ -189,11 +192,10 @@ async function refresh(client) {
   }
 }
 
-function connect() {
-  for (const card of cards.values()) card.remove();
-  cards.clear();
-  const client = activeClient();
-  subscribeFeed('agent-approvals', '', {}, { client,
+function subscribeApprovalClient(client, { core = true } = {}) {
+  return subscribeFeed('agent-approvals', '', {}, {
+    client,
+    core,
     onState: (state) => { if (state === 'open') void refresh(client); },
     onData: (item) => {
       const decision = stateOf(client.hostID).decisions.get(item.id);
@@ -206,5 +208,38 @@ function connect() {
   });
 }
 
+function syncFloatingApprovals() {
+  const activeID = activeClient().hostID;
+  const wantHost = floatingApprovalHost && floatingApprovalHost !== activeID ? floatingApprovalHost : null;
+  if (floatingApprovalFeed && (floatingApprovalFeed.retired || floatingApprovalFeed.client?.hostID !== wantHost)) {
+    if (!floatingApprovalFeed.retired && floatingApprovalFeed.client?.hostID !== activeID) {
+      unsubscribeFeed('agent-approvals', floatingApprovalFeed);
+    }
+    floatingApprovalFeed = null;
+  }
+  if (wantHost && !floatingApprovalFeed) {
+    floatingApprovalFeed = subscribeApprovalClient(clientFor(wantHost), { core: false });
+  }
+}
+
+function connect() {
+  for (const card of cards.values()) card.remove();
+  cards.clear();
+  const client = activeClient();
+  if (floatingApprovalFeed?.client?.hostID === client.hostID) floatingApprovalFeed = null;
+  subscribeApprovalClient(client, { core: true });
+  syncFloatingApprovals();
+}
+
 connect();
 bus.on('host', connect);
+bus.on('floating-terminal', (st) => {
+  floatingApprovalHost = st?.hostID || null;
+  syncFloatingApprovals();
+});
+bus.on('hosts-removed', (ids = []) => {
+  if (Array.isArray(ids) && ids.includes(floatingApprovalHost)) {
+    floatingApprovalHost = null;
+    syncFloatingApprovals();
+  }
+});

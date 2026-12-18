@@ -48,7 +48,7 @@ function commandScope() {
   return { hostID: focus.hostID, valid: () => generation === scopeGeneration && stillFocused(focus) && app.ui.ctx === ctx };
 }
 
-export function invalidateQuickCommands() { cache.clear(); }
+export function invalidateQuickCommands(hostID = activeHostID()) { cache.bound(hostID).clear(); }
 
 async function fetchList(projectId = '', hostID = activeHostID()) {
   const key = projectId || '';
@@ -69,16 +69,31 @@ export const loadMessageCommands = (projectId = '', hostID = undefined) => fetch
 // FT43-04: when each command was last run from the palette or the ＋ menu
 // (id → time, page storage, this origin only).
 let recent = null;
-function recentUses() {
-  if (recent) return recent;
-  recent = M.parseRecent(store.get(M.RECENT_KEY, {}));
-  if (!recent) { store.reject(M.RECENT_KEY); recent = new Map(); }
-  return recent;
+function recentHostKey(hostID) {
+  const h = hostID || (typeof activeHostID === 'function' ? activeHostID() : '') || 'self';
+  return `${M.RECENT_KEY}.${h}`;
 }
-function noteUse(item) {
+function recentUses(hostID) {
+  if (!recent) recent = new Map();
+  const key = recentHostKey(hostID);
+  if (recent.has(key)) return recent.get(key);
+  let parsed = M.parseRecent(store.get(key, {}));
+  if (!parsed) { store.reject(key); parsed = new Map(); }
+  recent.set(key, parsed);
+  return parsed;
+}
+function noteUse(item, hostID) {
   if (!item?.id) return;
-  recent = M.recordUse(recentUses(), item.id, Date.now());
-  store.set(M.RECENT_KEY, Object.fromEntries(recent));
+  const key = recentHostKey(hostID);
+  const next = M.recordUse(recentUses(hostID), item.id, Date.now());
+  recent.set(key, next);
+  store.set(key, Object.fromEntries(next));
+}
+if (typeof bus?.on === 'function') {
+  bus.on('hosts-removed', (ids = []) => {
+    if (!recent || !Array.isArray(ids)) return;
+    for (const id of ids) recent.delete(recentHostKey(id));
+  });
 }
 
 // FT32-04: commands the user keeps running in this workspace's terminals,
@@ -210,8 +225,9 @@ function messageTarget() {
 }
 
 export async function runQuickCommand(item) {
+  const hostID = typeof activeHostID === 'function' ? activeHostID() : 'self';
   const ok = await runOne(item);
-  if (ok) noteUse(item);
+  if (ok) noteUse(item, hostID);
   return ok;
 }
 
@@ -653,7 +669,10 @@ export function quickCommandSettings(box) {
     h('h2.settings-h', '常用命令'),
     h('p.settings-desc', '在命令面板（运行常用命令…）、终端 ＋ 菜单里直接运行；「发给当前 Agent」的话也能在 Agent 输入框里输入 ; 选用，任何 CLI 都能用。项目命令由该项目的所有工作区共用；数据存放在 Argo 状态目录，不写入仓库。'),
     h('div.qc-toolbar',
-      h('button.btn.primary', { type: 'button', onclick: () => editDialog(null, app.ws?.projectId || '', reload) }, icon('plus'), '新建常用命令'),
+      h('button.btn.primary', { type: 'button', onclick: () => {
+        const hostID = activeHostID();
+        editDialog(null, app.ws?.projectId || '', () => { if (box.isConnected && activeHostID() === hostID) reload(); });
+      } }, icon('plus'), '新建常用命令'),
       err),
     list);
   const sync = () => {
@@ -686,7 +705,9 @@ async function loadGroups() {
 
 async function renderGroups(box, list, err, reload, isCurrent = () => true) {
   // The list's reorder and delete go to the host it was read from (L1).
-  const hostApi = apiFor(activeHostID());
+  const hostID = activeHostID();
+  const hostApi = apiFor(hostID);
+  const safeReload = () => { if (box.isConnected && activeHostID() === hostID) reload(); };
   list.textContent = '';
   list.append(h('div.qc-empty', '正在读取…'));
   let groups;
@@ -712,7 +733,7 @@ async function renderGroups(box, list, err, reload, isCurrent = () => true) {
       ...sug.map((x) => h('div.qc-row',
         icon('terminal'),
         h('div.qc-main', h('div.qc-detail', x.command), h('div.qc-where', suggestionDetail(x) + (x.cwd ? ' · ' + x.cwd : ''))),
-        h('div.qc-acts', h('button.btn.sm', { type: 'button', 'aria-label': suggestionLabel(x), onclick: () => editDialog(null, pid, reload, M.suggestionDraft(x, app.projects.find((p) => p.id === pid)?.path || '', { taskRoots: taskRoots() })) }, '存为常用命令'))))));
+        h('div.qc-acts', h('button.btn.sm', { type: 'button', 'aria-label': suggestionLabel(x), onclick: () => editDialog(null, pid, safeReload, M.suggestionDraft(x, app.projects.find((p) => p.id === pid)?.path || '', { taskRoots: taskRoots() })) }, '存为常用命令'))))));
   }
   for (const group of groups) {
     if (!group.items.length) continue;
@@ -726,9 +747,9 @@ async function renderGroups(box, list, err, reload, isCurrent = () => true) {
     [ids[from], ids[to]] = [ids[to], ids[from]];
     try {
       await hostApi.reorderQuickCommands({ scope: group.projectId ? 'project' : 'global', projectId: group.projectId || undefined, ids });
-      invalidateQuickCommands();
-      reload();
-    } catch (e) { showError(err, e, '排序失败：'); }
+      invalidateQuickCommands(hostID);
+      safeReload();
+    } catch (e) { if (box.isConnected && activeHostID() === hostID) showError(err, e, '排序失败：'); }
   }
   function row(group, item, i) {
     return h('div.qc-row',
@@ -740,17 +761,17 @@ async function renderGroups(box, list, err, reload, isCurrent = () => true) {
       h('div.qc-acts',
         h('button.btn.sm', { type: 'button', title: '上移', 'aria-label': '上移', disabled: i === 0 || undefined, onclick: () => reorder(group, i, i - 1) }, '↑'),
         h('button.btn.sm', { type: 'button', title: '下移', 'aria-label': '下移', disabled: i === group.items.length - 1 || undefined, onclick: () => reorder(group, i, i + 1) }, '↓'),
-        h('button.icon-btn', { type: 'button', title: '编辑', 'aria-label': `编辑 ${item.name}`, onclick: () => editDialog(item, group.projectId, reload) }, icon('edit')),
+        h('button.icon-btn', { type: 'button', title: '编辑', 'aria-label': `编辑 ${item.name}`, onclick: () => editDialog(item, group.projectId, safeReload) }, icon('edit')),
         h('button.icon-btn', { type: 'button', title: '删除', 'aria-label': `删除 ${item.name}`, onclick: (e) => remove(group, item, i, e.currentTarget) }, icon('trash'))));
   }
   // FT141-01: delete at once; 撤销 puts the same id back at the same place
   // (POST /api/quick-commands/restore) from the copy this page still holds.
   async function remove(group, item, index, button) {
     try { await hostApi.deleteQuickCommand(item.id); }
-    catch (e) { showError(err, e, '删除失败：'); return; }
+    catch (e) { if (box.isConnected && activeHostID() === hostID) showError(err, e, '删除失败：'); return; }
     const focus = keyboardFocusIn(button);
-    invalidateQuickCommands();
-    reload();
+    invalidateQuickCommands(hostID);
+    safeReload();
     toast(`已删除「${item.name}」`, '', { action: { label: '撤销', run: () => restore(group, item, index) }, focus });
   }
   async function restore(group, item, index) {
@@ -761,8 +782,8 @@ async function renderGroups(box, list, err, reload, isCurrent = () => true) {
       if (e.status === 409) toast(`「${item.name}」已经恢复过`, 'warn');
       else toastError('撤销失败：', e);
     }
-    invalidateQuickCommands();
-    reload();
+    invalidateQuickCommands(hostID);
+    safeReload();
   }
 }
 
@@ -890,8 +911,8 @@ async function editDialog(item, preferredProjectId, done, draft = null) {
         try {
           if (item) await hostApi.updateQuickCommand(item.id, body);
           else await hostApi.createQuickCommand(body);
-          invalidateQuickCommands();
-          done();
+          invalidateQuickCommands(focus.hostID);
+          if (done !== invalidateQuickCommands) done(focus.hostID);
           return true;
         } catch (e) {
           showError(err, e, '保存失败：');

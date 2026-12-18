@@ -50,9 +50,11 @@ export function keepAwakeRow() {
 // feed in auto mode, so a cached working card cannot go stale after a host
 // switch. First snapshots gate each background workspace's participation.
 export function initKeepAwake({ refreshWs, queueAgentEvent, invalidateListing = () => {} }) {
-  if (!keepAwakeAvailable()) return;
+  const nativeKeepAwake = keepAwakeAvailable();
   const feeds = new Map();      // background hostID -> agentEventsFeed
   const fresh = new Map();      // background hostID -> Set(wsID with a fresh read)
+  let floatingHost = null;
+  let floatingWs = null;
   const listsFor = (hostID) => {
     const scoped = app.agentsByWs.bound(hostID);
     if (hostID === activeHostID()) return scoped.values();
@@ -60,20 +62,25 @@ export function initKeepAwake({ refreshWs, queueAgentEvent, invalidateListing = 
     if (!readable) return [];
     return [...scoped].filter(([wsID]) => readable.has(wsID)).map(([, list]) => list);
   };
-  const publish = createKeepAwakePublisher(
+  const rawPublish = nativeKeepAwake ? createKeepAwakePublisher(
     () => keepAwakePageState(hostViews(), listsFor, deviceControlState()),
-    (message) => post(message));
+    (message) => post(message)) : () => {};
+  const publish = () => { if (nativeKeepAwake) rawPublish(); };
   let controlExpiry = 0;
   const publishControl = () => {
+    if (!nativeKeepAwake) return;
     publish();
     clearTimeout(controlExpiry);
     const next = nextBrowserControlExpiry();
     if (next) controlExpiry = setTimeout(expireBrowserControl, Math.max(0, next - Date.now()) + 20);
   };
-  bus.on('device-control', publishControl);
+  if (nativeKeepAwake) bus.on('device-control', publishControl);
   const syncFeeds = () => {
-    const auto = (keepAwakeState()?.mode || 'auto') === 'auto';
+    const auto = nativeKeepAwake && (keepAwakeState()?.mode || 'auto') === 'auto';
     const wanted = new Set(auto ? hostViews().filter((h) => h.online && h.id !== activeHostID()).map((h) => h.id) : []);
+    if (floatingHost && floatingHost !== activeHostID() && hostViews().some((h) => h.id === floatingHost && h.online)) {
+      wanted.add(floatingHost);
+    }
     for (const [hostID, feed] of [...feeds]) {
       if (wanted.has(hostID)) continue;
       feeds.delete(hostID);
@@ -81,24 +88,49 @@ export function initKeepAwake({ refreshWs, queueAgentEvent, invalidateListing = 
       feed.close();
     }
     for (const hostID of wanted) {
-      if (feeds.has(hostID)) continue;
+      if (feeds.has(hostID)) {
+        feeds.get(hostID).sync();
+        continue;
+      }
       fresh.set(hostID, new Set());
       const feed = agentEventsFeed({
         client: clientFor(hostID), core: false,
-        workspaces: () => (catalogOf(hostID)?.workspaces || []).map((w) => w.id),
+        workspaces: () => {
+          const list = (catalogOf(hostID)?.workspaces || []).map((w) => w.id);
+          return floatingHost === hostID && floatingWs && !list.includes(floatingWs) ? [...list, floatingWs] : list;
+        },
         read: (wsID) => { void refreshWs(wsID, undefined, hostID).then((ok) => {
           if (!ok || feeds.get(hostID) !== feed) return;
           fresh.get(hostID)?.add(wsID);
           publish();
         }); },
-        onEvent: (m) => queueAgentEvent(hostID, m.ws, m),
+        onEvent: (m) => {
+          queueAgentEvent(hostID, m.ws, m);
+          if (floatingHost === hostID) bus.emit('agent-event', { ...(m || {}), hostID });
+        },
+        onTerminalState: (m) => {
+          if (floatingHost === hostID) bus.emit('terminal-state', { ...(m || {}), hostID });
+        },
       });
       feeds.set(hostID, feed);
       feed.sync();
     }
   };
+  bus.on('floating-terminal', (st) => {
+    floatingHost = st?.hostID || null;
+    floatingWs = st?.ws || null;
+    syncFeeds();
+  });
   for (const event of ['agents', 'agents-host']) bus.on(event, publish);
-  for (const event of ['hosts', 'host', 'hosts-removed']) bus.on(event, () => { syncFeeds(); publish(); });
+  for (const event of ['hosts', 'host']) bus.on(event, () => { syncFeeds(); publish(); });
+  bus.on('hosts-removed', (ids = []) => {
+    if (Array.isArray(ids) && ids.includes(floatingHost)) {
+      floatingHost = null;
+      floatingWs = null;
+    }
+    syncFeeds();
+    publish();
+  });
   bus.on('hosts-catalog', () => {
     for (const [hostID, feed] of feeds) {
       const catalog = catalogOf(hostID);

@@ -5,7 +5,7 @@ import { terminalContinueText } from './terminal-continue-model.js';
 import { h, icon, asset, $$, bus, store, isMac, cliLabel, cliLogo, debounce, soon, stamp, patchChildren, timeTag, basename } from './util.js';
 import { fullText, whenText } from './time-text.js';
 import { apiFor, ApiError } from './api.js';
-import { app, saveUiNow, refreshProjectViews, hostFocused, isFocusedWs, stampHost, whileRemovingRoots } from './state.js';
+import { app, saveUiNow, refreshProjectViews, focusRef, stillFocused, hostFocused, isFocusedWs, stampHost, whileRemovingRoots } from './state.js';
 import { activeHostID, HostScopedMap, pageHostID, sameHostID } from './host-client.js';
 import { beginNavigation, navigationIntent } from './navigation.js';
 import { hostViews, hostView, catalogOf, catalogIssue, hostAction, retryCatalog, appendCatalog, noteCatalog, loadCatalog } from './hosts.js';
@@ -1899,14 +1899,22 @@ export async function closeAgentTerminal(ws, item, title) {
   const hostApi = apiFor(hostID);
   // A same-id workspace on another host is not this page's pane.
   if (sameHostID(hostID, activeHostID()) && ws.id === app.wsId && closeTerminal(item.terminalId)) return;
+  const intent = beginNavigation();
+  const origin = focusRef();
   const card = item.agent;
   const bg = card?.state === 'done' ? { count: card.backgroundCommands || 0, names: card.backgroundNames || [] } : null;
-  const { title: q, body, ok } = closePaneText(title, item.managed, bg, item.managed ? await queueNoteOf([item.run], hostID) : '');
-  if (!(await confirmDialog(q, body, { ok, danger: true }))) return;
+  const note = item.managed ? await queueNoteOf([item.run], hostID) : '';
+  if (!intent() || !stillFocused(origin)) return;
+  const { title: q, body, ok } = closePaneText(title, item.managed, bg, note);
+  if (!(await confirmDialog(q, body, { ok, danger: true, navigationIntent: intent }))) return;
   try { await hostApi.deleteTerminal(item.terminalId); }
-  catch (e) { if (e.status !== 404) { toastError('关闭失败：', e); return; } }
-  refreshAgentTerminals();
-  bus.emit('agents-changed');
+  catch (e) { if (e.status !== 404) { if (hostFocused(origin.hostID)) toastError('关闭失败：', e); return; } }
+  if (hostFocused(hostID)) {
+    refreshAgentTerminals();
+    bus.emit('agents-changed');
+  } else {
+    bus.emit('remote-terminal-closed', { hostID, wsID: ws.id, terminalId: item.terminalId, run: item.run || '' });
+  }
 }
 async function openAgentRow(ws, item) {
   const seq = ++navSeq;

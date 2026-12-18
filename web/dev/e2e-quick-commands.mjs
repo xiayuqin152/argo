@@ -772,7 +772,7 @@ try {
   ok(await ev(`!document.querySelector('#qc-pal-list').textContent.includes('存为常用命令') && !document.querySelector('#qc-pal-list').textContent.includes('最近用过')`), 'palette: a saved command is not suggested again; nothing used yet');
   await key('Enter'); // the saved command is the first option
   await wait(async () => (await ev(termText(shell2))).split(sugMark).length - 1 >= 7, 'command typed into the shell');
-  await until(`Number.isFinite(JSON.parse(localStorage.getItem('loom.quickCommands.recent') || '{}')[${JSON.stringify(saved2[0].id)}])`, 'successful command receipt recorded before reopening the palette');
+  await until(`Number.isFinite(JSON.parse(localStorage.getItem('loom.quickCommands.recent.self') || '{}')[${JSON.stringify(saved2[0].id)}])`, 'successful command receipt recorded before reopening the palette');
   await key('P', { ctrl: true, shift: true });
   await until(q('.palette'), 'palette again');
   await type('运行常用命令');
@@ -780,7 +780,7 @@ try {
   await key('Enter');
   await until(`${byText('#qc-pal-list li.qc-sec', '最近用过')}`, '最近用过 section');
   ok(await ev(`(() => { const li = [...document.querySelectorAll('#qc-pal-list li')]; const t = li.map((x) => x.className === 'qc-sec' ? '#' + x.textContent : x.getAttribute('aria-label')?.split('，')[0]); return t[0] === '#最近用过' && t[1] === '最近用过' && t[2] === '#全部常用命令' && t[3] === ${JSON.stringify(sugCommand)}; })()`), 'palette: 最近用过 on top, the full list below in its order');
-  ok(await ev(`(() => { const raw = localStorage.getItem('loom.quickCommands.recent'), v = JSON.parse(raw); return Object.keys(v)[0] === ${JSON.stringify(saved2[0].id)} && Object.values(v).every(Number.isFinite) && !raw.includes(${JSON.stringify(sugMark)}); })()`), 'only command ids and times are stored, newest first');
+  ok(await ev(`(() => { const raw = localStorage.getItem('loom.quickCommands.recent.self'), v = JSON.parse(raw); return Object.keys(v)[0] === ${JSON.stringify(saved2[0].id)} && Object.values(v).every(Number.isFinite) && !raw.includes(${JSON.stringify(sugMark)}); })()`), 'only command ids and times are stored, newest first');
   await snapshot('palette-recent-1280');
   await key('Escape');
 

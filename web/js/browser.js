@@ -9,7 +9,7 @@ import { activeClient, activeHostID, pageHostID, HostScopedMap, HostScopedSet } 
 import { BrowserConnection } from './browser-client.js';
 import { inNativeShell, post as nativePost, shellHas, shellUpgradeToast, SHELL_CAP } from './bridge.js';
 import { mention } from './drop-format.js';
-import { isHttpUrl } from './link-actions.js';
+import { isHttpUrl, linkDestinations } from './link-actions.js';
 import { contextMenu, toast, toastError, modal, confirmDialog, registerDialog, menuOpen } from './ui.js';
 import { register, shortcutOf } from './commands.js';
 import { apiFor } from './api.js';
@@ -3171,6 +3171,12 @@ bus.on('open-url', ({ url, ev, force, ctx, key, hostID, claim, reuse }) => {
   // click, and a program's link the user opened (link-actions.js), all in the
   // context the user is in or chose.
   if (force === 'argo') { openArgo(url, { ctx, key, hostID, claim, reuse }); return; }
+  if (force === 'primary') {
+    const dest = linkDestinations({ native: inNativeShell(), mac: isMac, swap: !!app.settings.browserLinkSwap }).primary;
+    if (dest.kind === 'argo') openArgo(url, { ctx, key, hostID, claim, reuse });
+    else openSystem(url, hostID);
+    return;
+  }
   const act = M.linkAction({ meta: !!ev?.metaKey, ctrl: !!ev?.ctrlKey, shift: !!ev?.shiftKey }, { mac: isMac, swap: !!app.settings.browserLinkSwap });
   if (act === 'external') { openSystem(url, hostID); }
   else if (act === 'loom') openArgo(url, { ctx, key, hostID });
