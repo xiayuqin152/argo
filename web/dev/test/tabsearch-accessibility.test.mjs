@@ -22,12 +22,22 @@ async function tabSearchPage() {
     innerWidth: 1200, innerHeight: 900, URL, URLSearchParams,
   });
   const noop = () => {};
+  const dialogStack = [];
+  let isMenuOpen = false;
   const stubs = {
     'clis.js': { cliIcon: () => null },
     'cli-brand-icons.js': { CLI_BRAND_PATHS: {} },
     'perf.js': { count: noop },
     'page-state.js': { hydratePageState: noop, mirrorWrite: noop },
     'time-text.js': Object.fromEntries(['whenText', 'relText', 'waitText', 'fullText', 'overnight'].map(k => [k, String])),
+    'ui.js': {
+      registerDialog: (spec) => {
+        const entry = { ...spec, isTop: () => dialogStack.at(-1) === entry, remove: () => { const i = dialogStack.indexOf(entry); if (i >= 0) dialogStack.splice(i, 1); } };
+        dialogStack.push(entry);
+        return entry;
+      },
+      menuOpen: () => isMenuOpen,
+    },
   };
   const modules = new Map();
   function moduleFor(file) {

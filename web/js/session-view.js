@@ -87,7 +87,7 @@ class SessionPane {
     this.cliEl = h('select.text.session-cli', { 'aria-label': '用哪个 CLI 恢复', hidden: true, onchange: () => { this.cliPicked = true; } });
     this.answerHostID = activeHostID();
     this.resumeCopy = h('button.btn.sm.session-resume-command', { type: 'button', hidden: !this.external, onclick: () => this.copyResume() }, '复制续接命令');
-    this.answerBtn = h('button.btn.sm.session-answer', { type: 'button', hidden: !this.external, onclick: () => openAnswer({ session: { engine: this.engine, id: this.sid }, ws: this.ws, ctx: this.ctx, external: this.external, hostID: this.answerHostID, title: `${this.title || '其他会话'} · ${this.engine} · ${this.sid}` }) }, '本轮回答');
+    this.answerBtn = h('button.btn.sm.session-answer', { type: 'button', hidden: !this.external, onclick: () => openAnswer({ session: { engine: this.engine, id: this.sid, ...(this.source ? { source: this.source } : {}) }, ws: this.ws, ctx: this.ctx, external: this.external, hostID: this.answerHostID, title: `${this.title || '其他会话'} · ${this.engine} · ${this.sid}` }) }, '本轮回答');
     this.resumeBtn = h('button.btn.sm', { type: 'button', title: '在对应上下文继续这个原生会话（会启动 CLI）', onclick: () => this.launch('resume', this.resumeBtn) }, '恢复');
     this.forkBtn = h('button.btn.sm', { type: 'button', title: '带着上下文另开一个原生会话', onclick: () => this.launch('fork', this.forkBtn) }, '分叉');
     if (this.external) this.resumeBtn.textContent = '在 Argo 里续接';

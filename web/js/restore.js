@@ -268,13 +268,33 @@ export async function refresh(ws = app.wsId) {
 
 // FT63-04: every workspace's offers in one read (the server lists them all
 // without ws). A failed read keeps the last counts; the next trigger retries.
-export async function refreshPending() {
-  const hostID = activeHostID(), hostApi = apiFor(hostID);
+const pendingLoaded = new Set();
+const pendingInFlight = new Map();
+export async function refreshPending(hostID = activeHostID()) {
+  if (!hostID) return null;
+  const hostApi = apiFor(hostID);
   const at = ++pendingSeq;
+  pendingInFlight.set(hostID, (pendingInFlight.get(hostID) || 0) + 1);
   let view;
-  try { view = await hostApi.restoreList(); } catch { return null; }
+  try {
+    view = await hostApi.restoreList();
+  } catch {
+    return null;
+  } finally {
+    const n = (pendingInFlight.get(hostID) || 1) - 1;
+    if (n <= 0) pendingInFlight.delete(hostID);
+    else pendingInFlight.set(hostID, n);
+  }
+  if (!hostDirectory().has(hostID)) return null;
+  pendingLoaded.add(hostID);
   notePending(hostID, at, view, null);
   return app.restorePending.bound(hostID);
+}
+function ensurePendingLoaded(hostID = activeHostID()) {
+  if (!hostID || pendingLoaded.has(hostID) || pendingInFlight.get(hostID)) return;
+  const entry = hostDirectory().get(hostID);
+  if (!entry || entry.state === 'offline') return;
+  void refreshPending(hostID);
 }
 
 function pending(on) {
@@ -448,8 +468,8 @@ register('editHealRules', { title: '编辑自愈规则…', run: () => editHealR
 // A workspace switch is when the offer is for another set of terminals.
 // Runs synchronously when main.js has loaded the saved layout and before it
 // fetches the terminal list, so the copy still has the dead terminals.
-let started = false;
 bus.on('host', () => { refreshSeq++; hide(); offer = null; });
+bus.on('link', ({ hostID } = {}) => { if (hostID && hostID === activeHostID()) ensurePendingLoaded(hostID); });
 bus.on('layout-saving', ({ hostID, wsID, contexts }) => observe(recoveryAt(hostID, wsID), contexts));
 bus.on('terminal-layout-reconcile', ({ phase, hostID, wsID }) => {
   let r = recoveryAt(hostID, wsID);
@@ -494,14 +514,20 @@ function forgetRecovery(hostID, wsID) {
   if (opened.hostID === hostID && (!wsID || opened.ws === wsID)) opened = { hostID: null, ws: null, contexts: {} };
   if (hostID === activeHostID() && (!wsID || wsID === app.wsId)) { refreshSeq++; hide(); offer = null; }
 }
-bus.on('hosts-removed', (ids) => { for (const id of ids) forgetRecovery(id); });
+bus.on('hosts-removed', (ids) => {
+  for (const id of ids) {
+    pendingLoaded.delete(id);
+    app.restorePending.bound(id).clear();
+    forgetRecovery(id);
+  }
+});
 bus.on('workspace-deleted', ({ hostID, wsID }) => forgetRecovery(hostID, wsID));
 function workspacesRead(hostID, workspaces) {
   const present = new Set(workspaces.map((w) => w.id));
   for (const r of recovering.values()) if (r.hostID === hostID && !present.has(r.ws)) forgetRecovery(hostID, r.ws);
   if (opened.hostID === hostID && opened.ws && !present.has(opened.ws)) forgetRecovery(hostID, opened.ws);
 }
-bus.on('workspace-lists', () => workspacesRead(activeHostID(), app.workspaces));
+bus.on('workspace-lists', () => { ensurePendingLoaded(activeHostID()); workspacesRead(activeHostID(), app.workspaces); });
 bus.on('workspace-list-read', ({ hostID, workspaces }) => workspacesRead(hostID, workspaces));
 // An authoritative terminal list can arrive before the offer read, or after
 // edits made since opening. Capture before the first leaf is removed, rather
@@ -511,7 +537,7 @@ bus.on('terminal-layout-prune', () => {
   if (app.wsId) keepSnapshot(app.wsId, true);
 });
 bus.on('workspace', () => {
-  if (!started) { started = true; refreshPending(); }
+  ensurePendingLoaded(activeHostID());
   opened = { hostID: activeHostID(), ws: app.wsId, contexts: M.snapshotContexts(app.ui.contexts) };
   refresh(app.wsId);
 });

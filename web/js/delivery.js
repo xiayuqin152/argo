@@ -96,7 +96,9 @@ export async function deliver({ terminal, run, ctx, text, images = [], submit = 
     : M.resolveTarget({ terminal, run, ctx: ctx ?? app.ui.ctx }, { terms: app.terms, agents: app.agents, pick: targetTerminal });
   if (t.error) { toast(t.error, 'warn'); return { ok: false, notSent: true, error: t.error }; }
   const p = paneOf(t.terminal, hostID);
-  const cwd = p?.info.cwdNow || p?.info.cwd || app.terms.get(t.terminal)?.cwdNow || app.terms.get(t.terminal)?.cwd || '';
+  const termsForHost = typeof app.terms?.bound === 'function' ? app.terms.bound(hostID) : app.terms;
+  const termInfo = termsForHost?.get(t.terminal);
+  const cwd = p?.info.cwdNow || p?.info.cwd || termInfo?.cwdNow || termInfo?.cwd || '';
   const imageList = Array.isArray(images) ? images.filter((img) => typeof img === 'string' && img.length > 0) : [];
   const body = M.cleanText(typeof text === 'function' ? text({ terminal: t.terminal, run: t.run, cwd }) : text);
   if (!body.trim() && !imageList.length) return { ok: false, notSent: true, error: '消息内容为空' };
@@ -105,7 +107,7 @@ export async function deliver({ terminal, run, ctx, text, images = [], submit = 
     onDispatch?.();
   };
   if (!t.run) {
-    const manual = !!target || !!(p?.isAgentPane || app.terms.get(t.terminal)?.unmanaged?.engine);
+    const manual = !!target || !!(p?.isAgentPane || termInfo?.unmanaged?.engine);
     const name = p?.info?.title || '终端';
     const unsupportedMode = notBefore ? '稍后发送' : when === 'queue' ? '排队发送' : when === 'interrupt' ? '打断并发送' : when === 'steer' ? '插话' : '';
     if (unsupportedMode) {
@@ -117,18 +119,25 @@ export async function deliver({ terminal, run, ctx, text, images = [], submit = 
     }
     const discussPrefix = M.DISCUSS_PREFIX || '只读调查，不修改文件。只回答，不执行修改或会改变外部状态的命令。';
     const textBody = body.trim() ? (readonly ? discussPrefix + body : body) : (readonly ? discussPrefix : '');
-    // A manual write can wait behind earlier terminal input. Check the caller
-    // now and again in the queued callback immediately before its HTTP write.
-    if (manual && (!valid() || activeHostID() !== hostID)) return { ok: false, notSent: true, error: '已取消', terminal: t.terminal, run: null, name };
+    // A manual or plain terminal write can wait behind earlier terminal input.
+    // Check the caller now and again in the queued callback immediately before its HTTP write.
+    if (!valid() || activeHostID() !== hostID) return { ok: false, notSent: true, error: '已取消', terminal: t.terminal, run: null, name };
     const payload = textBody ? M.directPayload(textBody, { agent: true }) : '';
     const sent = manual ? await quickSend(t.terminal, payload, submit, { hostID, target, ...(imageList.length ? { images: imageList } : {}), attempt, waitLink, onDispatch: dispatch, valid: () => valid() && activeHostID() === hostID }) : null;
     const plainText = imageList.length ? (textBody ? `${imageList.join(' ')} ${textBody}` : imageList.join(' ')) : textBody;
-    const ok = manual ? sent.ok : await writeTo(t.terminal, M.directPayload(plainText, { bracketedMode: !!p?.bracketedMode, submit }));
-    const unknown = manual ? M.isDeliveryUnknown(sent) : !ok;
+    let plainCancelled = false;
+    const plainValid = () => {
+      if (valid() && activeHostID() === hostID) return true;
+      plainCancelled = true;
+      return false;
+    };
+    const ok = manual ? sent.ok : await writeTo(t.terminal, M.directPayload(plainText, { bracketedMode: !!p?.bracketedMode, submit }), hostID, plainValid);
+    const cancelled = manual ? !!sent?.cancelled : plainCancelled;
+    const unknown = manual ? M.isDeliveryUnknown(sent) : (!ok && !plainCancelled);
     if (unknown && notify) toast(M.UNKNOWN_DELIVERY_MESSAGE, 'warn');
     else if (!ok && sent?.message && notify) toast(sent.message, 'warn');
     if (ok && focus && valid() && activeHostID() === hostID) focusTerminal(t.terminal);
-    return { ok: ok || unknown, delivered: ok, queued: false, unknown, notSent: !!sent?.notSent, status: sent?.status, code: sent?.code, attempt, hostID, target, error: unknown ? '' : sent?.cancelled ? '已取消' : sent?.message || '', note: sent?.message || '', ...(sent?.cancelled ? { cancelled: true } : {}), terminal: t.terminal, run: null, name };
+    return { ok: ok || unknown, delivered: ok, queued: false, unknown, notSent: manual ? !!sent?.notSent : plainCancelled, status: sent?.status, code: sent?.code, attempt, hostID, target, error: unknown ? '' : cancelled ? '已取消' : sent?.message || '', note: sent?.message || '', ...(cancelled ? { cancelled: true } : {}), terminal: t.terminal, run: null, name };
   }
   // FT34-04: an Agent handed to a fork asks once before taking a message.
   const name = agentName(t.run);
@@ -725,7 +734,11 @@ function stageDropText(owner, text) {
   bus.emit('composer-draft');
   return c;
 }
-window.addEventListener('pagehide', () => { for (const [id, c] of composers) saveDraft(id, c.ta.value, c.ta.selectionStart, c.draftOwner); });
+window.addEventListener('pagehide', () => {
+  for (const hostID of composers.hosts()) {
+    for (const [id, c] of composers.bound(hostID)) saveDraft(id, c.ta.value, c.ta.selectionStart, c.draftOwner);
+  }
+});
 // Drafts of runs that ended go a week after this page first saw them gone.
 const sweepDraftsSoon = debounce(() => { const { key, map } = draftsNow(); if (app.wsId) M.sweepDrafts(map, localStore, key, app.wsId, new Set(app.agents.keys())); }, 2000);
 bus.on('agents', (d) => { if (!d?.wsID || d.wsID === app.wsId) sweepDraftsSoon(); });
@@ -1622,7 +1635,7 @@ function composer(p, compact) {
     if (!dropWanted(e.dataTransfer)) return;
     e.preventDefault(); e.stopPropagation(); el.classList.remove('drop-target');
     const dt = e.dataTransfer;
-    const dropOwner = { terminal: id, hostID, run, ws: p.ws, key: M.draftKey(hostIdentity()) };
+    const dropOwner = { terminal: id, hostID, run, ws: p.ws, key: draftOwner.key };
     const generation = owner.generation;
     const cwd = p.info.cwdNow || p.info.cwd;
     let current = composers.bound(hostID).get(id);

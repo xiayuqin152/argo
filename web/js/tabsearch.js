@@ -10,6 +10,7 @@ import { h, icon, bus } from './util.js';
 import { highlight } from './util.js';
 import { createImeGuard, bindImeGuard, isImeOwned } from './ime.js';
 import { captureFocusTarget, restoreFocus } from './focus.js';
+import { registerDialog, menuOpen } from './ui.js';
 import { filterTabRows } from './tabsearch-model.js';
 
 let open = null;
@@ -286,6 +287,7 @@ export function openTabSearch(anchor, rows) {
     }
   });
   box.addEventListener('keydown', (e) => {
+    if (!dialog.isTop() || menuOpen()) return;
     // The guard tracks the input's composition only; a row is not editable.
     if (e.target === input && ime.ownsKeyDown(e)) return;
     const inInput = e.target === input;
@@ -326,9 +328,19 @@ export function openTabSearch(anchor, rows) {
   });
   // A press outside the overlay (including another strip control) closes it
   // and hands the keyboard back to the anchor, mirroring contextMenu.
-  const onMouseDown = (e) => { if (!box.contains(e.target)) close(true); };
+  const dialog = registerDialog({
+    close: () => close(false),
+    onShortcut: (id) => { if (id === 'closeTab') close(true); },
+  });
+  offEvents.push(() => dialog.remove());
+  const onMouseDown = (e) => {
+    if (!dialog.isTop() || menuOpen()) return;
+    if (box.contains(e.target) || anchor?.contains?.(e.target)) return;
+    close(true);
+  };
   document.addEventListener('mousedown', onMouseDown, true);
   offEvents.push(() => document.removeEventListener('mousedown', onMouseDown, true));
+  offEvents.push(bus.on('host', () => close(false)));
 
   // Live state: terminal lifecycle, Agent pushes and renames all flow through
   // these events. Repaint from the providers' current rows; the query and the
@@ -345,6 +357,6 @@ export function openTabSearch(anchor, rows) {
   box.style.top = Math.max(4, Math.min(r.bottom + 4, innerHeight - boxRect.height - 6)) + 'px';
   open = { close, box, input };
   paint();
-  input.focus();
+  if (!closed) input.focus();
   return box;
 }

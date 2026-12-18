@@ -811,7 +811,7 @@ async function openConvoMatch(group, match, state, { focus, intent }) {
   if (match.prompt) {
     const { openAnswer } = await import('./agent-answer.js');
     if (!current()) return;
-    await openAnswer({ run: group.run, ws: group.ws || app.wsId, terminal: group.terminal, ctx: card?.context || '' },
+    await openAnswer({ run: group.run, hostID: focus.hostID, ws: group.ws || focus.wsID || app.wsId, crossWorkspace: state.scope === 'all', terminal: group.terminal, ctx: card?.context || '' },
       { prompt: match.prompt, hit: match, caseSensitive: !!state.caseSensitive });
     return;
   }

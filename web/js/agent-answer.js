@@ -26,6 +26,7 @@ import { chooseQuoteTarget } from './quote-to.js';
 export { answerable };
 
 const answerApi = (src) => (src?.hostID && typeof apiFor === 'function' ? apiFor(src.hostID) : api);
+const pinSource = (src) => (src?.hostID ? src : { ...(src || {}), ws: src?.ws ?? app.wsId, hostID: activeHostID() });
 
 // External sources are tied to the host/workspace where they were opened.
 // A delayed read must never place one host's answer into another host's draft.
@@ -39,7 +40,12 @@ export async function readAnswer(src, pick = {}) {
   checkAnswerSource(src, { allowFloating: true });
   const client = answerApi(src);
   const v = src.session && !src.run?.startsWith('unmanaged:')
-    ? await client.sessionAnswer(src.session.id, { ws: src.ws, engine: src.session.engine, external: src.external ? '1' : undefined })
+    ? await client.sessionAnswer(src.session.id, {
+        ws: src.ws,
+        engine: src.session.engine,
+        ...(src.session.source ? { source: src.session.source } : {}),
+        external: src.external ? '1' : undefined,
+      })
     : await client.agentAnswer(src.run, { ...pick, session: src.session?.id });
   checkAnswerSource(src, { allowFloating: true });
   return v;
@@ -62,14 +68,15 @@ export function answerMenuItems(src) {
 // Agent of the context as a reference chip, from 「〈A 的标题〉· 最后回答」.
 // view: the answer the layer shows (its turn), else the latest is read.
 export async function forwardAnswer(src, { view = null, x, y, anchor = null } = {}) {
+  const pinned = pinSource(src);
   let v = view;
   if (!v) {
-    try { v = await readAnswer(src); } catch (e) { toastError('读取回答失败：', e); return; }
+    try { v = await readAnswer(pinned); } catch (e) { toastError('读取回答失败：', e); return; }
   }
-  try { checkAnswerSource(src); } catch (e) { toastError('转交失败：', e); return; }
-  const r = answerQuote({ source: src.title || (app.agents.get(src.run) ? displayName(src.run) : 'Agent'), text: v?.text, turn: v?.turn && v.turn < v.turns ? v.turn : 0 });
+  try { checkAnswerSource(pinned); } catch (e) { toastError('转交失败：', e); return; }
+  const r = answerQuote({ source: pinned.title || (app.agents.get(pinned.run) ? displayName(pinned.run) : 'Agent'), text: v?.text, turn: v?.turn && v.turn < v.turns ? v.turn : 0 });
   if (r.error) { toast(r.error, 'warn'); return; }
-  chooseQuoteTarget(r.quote, { ctx: src.ctx || app.ui.ctx, exclude: src.terminal, x, y, anchor, title: '转给哪个 Agent' });
+  chooseQuoteTarget(r.quote, { ctx: pinned.ctx || app.ui.ctx, exclude: pinned.terminal, x, y, anchor, title: '转给哪个 Agent' });
 }
 
 // tables: only the answer's tables (FT41-01, 「查看回答里的表格」).
@@ -77,17 +84,18 @@ export async function forwardAnswer(src, { view = null, x, y, anchor = null } = 
 // hit: a session full-text match in that turn (FT10-02); the layer opens
 // scrolled to it, the hit marked.
 export async function openAnswer(src, { tables = false, turn, prompt, hit = null, caseSensitive = false } = {}) {
+  const pinned = pinSource(src);
   let v;
-  try { v = await readAnswer(src, { turn, prompt }); } catch (e) { toastError('读取回答失败：', e); return; }
+  try { v = await readAnswer(pinned, { turn, prompt }); } catch (e) { toastError('读取回答失败：', e); return; }
   const found = tables ? answerTables(v.text) : null;
   if (found && !found.length) { toast(v.text ? '最近一条回答里没有表格' : '这一轮还没有回答', 'warn'); return; }
   let ctl;
   // Each turn is shown with its links probed, so nothing underlines late.
-  const prepare = async (view) => ({ view, link: await linkContext(src, [view.text, ...view.process.map((it) => it.text || '')], () => ctl?.close(null)) });
+  const prepare = async (view) => ({ view, link: await linkContext(pinned, [view.text, ...view.process.map((it) => it.text || '')], () => ctl?.close(null)) });
   let cur = await prepare(v);
-  try { checkAnswerSource(src, { allowFloating: true }); } catch (e) { toastError('读取回答失败：', e); return; }
+  try { checkAnswerSource(pinned, { allowFloating: true }); } catch (e) { toastError('读取回答失败：', e); return; }
   const link = cur.link;
-  const title = src.title || (app.agents.get(src.run) ? displayName(src.run) : '');
+  const title = pinned.title || (app.agents.get(pinned.run) ? displayName(pinned.run) : '');
   if (found) {
     const body = h('div.answer', ...found.map((t) => tableView(t, (c) => inlineNodes(c, link))));
     await modal({ title: `回答里的表格（${found.length}）${title ? ' · ' + title : ''}`, body, init: (c) => { ctl = c; c.box.classList.add('answer-dialog'); } });
@@ -97,7 +105,7 @@ export async function openAnswer(src, { tables = false, turn, prompt, hit = null
   const titleOf = (view) => `${view.turn && view.turn < view.turns ? `第 ${view.turn} 轮回答` : '本轮回答'}${title ? ' · ' + title : ''}`;
   // Stepping keeps the shown turn until the next one is ready (no loading
   // state); the turn before the shown one is fetched ahead.
-  const fetchTurn = turnCache((n) => readAnswer(src, { turn: n }).then(prepare), (p) => p.view.turn >= p.view.turns);
+  const fetchTurn = turnCache((n) => readAnswer(pinned, { turn: n }).then(prepare), (p) => p.view.turn >= p.view.turns);
   const prefetch = (view) => { if (view.turn > 1) fetchTurn(view.turn - 1).catch(() => {}); };
   let seq = 0;
   const go = async (n) => {
@@ -118,22 +126,23 @@ export async function openAnswer(src, { tables = false, turn, prompt, hit = null
   const keep = async (button) => {
     const view = cur.view, part = selectedPart(body);
     try {
-      const l = await answerApi(src).addConclusion(src.run, { turn: view.turn, prompt: view.prompt.nativeId, at: view.at || undefined, question: view.prompt.by === 'argo' ? autoLabel(view.prompt) : view.prompt.text || '', text: part || view.text, part: !!part });
+      checkAnswerSource(pinned, { allowFloating: true });
+      const l = await answerApi(pinned).addConclusion(pinned.run, { turn: view.turn, prompt: view.prompt.nativeId, at: view.at || undefined, question: view.prompt.by === 'argo' ? autoLabel(view.prompt) : view.prompt.text || '', text: part || view.text, part: !!part });
       toast(`${part ? '已把选中部分记为结论' : '已记为结论'}（共 ${l.items.length} 条）`);
-      if (!src.hostID || src.hostID === activeHostID()) bus.emit('agent-conclusions', { run: src.run, items: l.items });
+      if (pinned.hostID === activeHostID()) bus.emit('agent-conclusions', { run: pinned.run, items: l.items });
       if (button.isConnected) button.replaceChildren(icon('check'), '已记为结论');
     } catch (e) { toastError('记为结论失败：', e); }
   };
   const show = () => {
     const view = cur.view;
     const keepBtn = h('button.btn.answer-keep', {
-      type: 'button', hidden: !!src.session, disabled: !view.text || !view.prompt?.nativeId || !view.turn,
+      type: 'button', hidden: !!pinned.session, disabled: !view.text || !view.prompt?.nativeId || !view.turn,
       title: '把这一轮回答记为结论；先选中回答里的一段文字，就只记选中部分',
       onclick: (e) => keep(e.currentTarget),
     }, icon('pin'), selectedPart(body) ? '记选中部分' : '记为结论');
     const copy = h('button.btn.answer-copy', { type: 'button', disabled: !view.text, onclick: () => copyText(view.text, '已复制回答 Markdown') }, icon('copy'), '复制 Markdown');
     const forward = h('button.btn.answer-forward', { type: 'button', disabled: !view.text, title: '把这条回答作为引用放进另一个 Agent 的输入框；不会自动发送',
-      onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); ctl?.close(null); void forwardAnswer(src, { view, x: r.left, y: r.bottom }); } }, icon('send'), '转给其他 Agent…');
+      onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); ctl?.close(null); void forwardAnswer(pinned, { view, x: r.left, y: r.bottom }); } }, icon('send'), '转给其他 Agent…');
     const nav = view.turns > 1 ? h('div.answer-nav', { role: 'group', 'aria-label': '切换回合' },
       h('button.btn.sm', { type: 'button', 'data-nav': 'prev', disabled: view.turn <= 1, title: '上一轮 (←)', onclick: () => go(view.turn - 1) }, '上一轮'),
       h('span.answer-turn', { 'aria-live': 'polite' }, `${view.turn}/${view.turns}`),
@@ -237,17 +246,25 @@ function selectedPart(body) {
 // layer. Approval stays in the terminal (D69): the layer only leads there.
 // src: { run, ws, terminal, ctx, plan, toTerminal }.
 export async function openPlan(src) {
+  const pinned = pinSource(src);
   let v;
-  try { v = await api.agentPlan(src.run, src.plan); } catch (e) { toastError('读取计划失败：', e); return; }
+  try {
+    checkAnswerSource(pinned, { allowFloating: true });
+    v = await answerApi(pinned).agentPlan(pinned.run, pinned.plan);
+    checkAnswerSource(pinned, { allowFloating: true });
+  } catch (e) { toastError('读取计划失败：', e); return; }
   let ctl;
-  const link = await linkContext(src, [v.text], () => ctl?.close(null));
-  const title = app.agents.get(src.run) ? displayName(src.run) : '';
+  const link = await linkContext(pinned, [v.text], () => ctl?.close(null));
+  try { checkAnswerSource(pinned, { allowFloating: true }); } catch (e) { toastError('读取计划失败：', e); return; }
+  const title = app.agents.get(pinned.run) ? displayName(pinned.run) : '';
   const copy = h('button.btn.answer-copy', { type: 'button', onclick: () => copyText(v.text, '已复制计划 Markdown') }, icon('copy'), '复制 Markdown');
   const body = h('div.answer',
     h('div.answer-head', h('div.answer-prompt', '等你批准这份计划；批准、拒绝或修改都在终端里'), copy),
     h('div.answer-body.md', ...renderMarkdown(v.text, link)));
   await modal({ title: title ? `计划 · ${title}` : '计划', body,
-    buttons: src.terminal ? [{ label: '去终端批准', primary: true, onClick: () => { src.toTerminal?.(); } }] : [],
+    buttons: pinned.terminal ? [{ label: '去终端批准', primary: true, onClick: () => {
+      try { checkAnswerSource(pinned, { allowFloating: true }); pinned.toTerminal?.(); } catch (e) { toastError('无法切到终端：', e); }
+    } }] : [],
     init: (c) => { ctl = c; c.box.classList.add('answer-dialog'); } });
 }
 
@@ -261,7 +278,7 @@ async function linkContext(src, texts, close) {
   const run = info?.agent?.run;
   const commitSrc = { hostID, ws: src.ws, dir: cwd, ctx: src.ctx, leave: close, ...(run ? { run } : {}) };
   const [routes, commits] = sameWs
-    ? await Promise.all([probePaths(texts, cwd, src), probeCommits(commitSrc, texts.flatMap((t) => findCommitTokens(t).map((c) => c.text)))])
+    ? await Promise.all([probePaths(texts, cwd, src, hostID), probeCommits(commitSrc, texts.flatMap((t) => findCommitTokens(t).map((c) => c.text)))])
     : [new Map(), new Map()];
   const remoteHost = info?.remote?.host || '';
   return {
@@ -274,14 +291,14 @@ async function linkContext(src, texts, close) {
     routes,
     commits,
     commitSrc,
-    open: (file) => { close(); openLocalPath({ ws: src.ws, terminal: src.terminal, ctx: src.ctx, ...file }); },
+    open: (file) => { close(); openLocalPath({ hostID, ws: src.ws, terminal: src.terminal, ctx: src.ctx, ...file }); },
   };
 }
 
 // The menu and palette copy runs inside the click: WebKit refuses a clipboard
 // write after an await, so the text goes to the clipboard as a promise.
 export async function copyAnswer(source) {
-  const src = typeof source === 'string' ? { run: source } : source;
+  const src = pinSource(typeof source === 'string' ? { run: source, ws: app.wsId } : source);
   const text = readAnswer(src).then((v) => { if (!v.text) throw new Error('这一轮还没有回答'); return v.text; });
   try { await copyLater(text); toast('已复制回答 Markdown'); }
   catch (e) { toastError('复制回答失败：', e); }
@@ -290,13 +307,13 @@ export async function copyAnswer(source) {
 
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 
-async function probePaths(texts, cwd, src) {
+async function probePaths(texts, cwd, src, hostID = src.hostID || activeHostID()) {
   const routes = new Map();
   const files = new Set();
   for (const text of texts) for (const seg of pathSegments(text, cwd, app.home)) if (seg.abs) files.add(seg.abs);
   const list = [...files].slice(0, MAX_PROBES);
   if (!list.length) return routes;
-  const found = await pathRoutes(list.map((path) => ({ ws: src.ws, terminal: src.terminal, path })));
+  const found = await pathRoutes(list.map((path) => ({ hostID, ws: src.ws, terminal: src.terminal, path })));
   list.forEach((path, i) => { if (found[i]) routes.set(path, found[i]); });
   return routes;
 }

@@ -15,8 +15,9 @@ const downloads = new Map(); // fileDownload id → resolve
 export function decorateDrag(e) {
   if (!e.isTrusted || !e.dataTransfer) return;
   const dt = e.dataTransfer;
-  const el = e.target?.closest?.('[data-loom-path], .files-row[data-path], .files-hit[data-path]');
-  const term = e.target?.closest?.('[data-loom-terminal], .pane[data-term]');
+  const target = e.target?.closest ? e.target : e.target?.parentElement;
+  const el = target?.closest?.('[data-loom-path], .files-row[data-path], .files-hit[data-path]');
+  const term = target?.closest?.('[data-loom-terminal], .pane[data-term]');
   let paths = el ? [el.dataset.loomPath || el.dataset.path] : vscodePaths((k) => dt.getData(k), dt.types);
   // A selected absolute path in terminal output can be dragged too. The
   // daemon, not the selected text, decides whether a temp path is authorized.
@@ -26,13 +27,12 @@ export function decorateDrag(e) {
   }
   if ((el || term) && paths.length && paths.every(safeForTerminal)) dt.setData('codefiles', JSON.stringify(paths));
   if (!inNativeShell()) return;
-  const files = sourceFiles(paths, app.wsId, term?.dataset.loomTerminal || term?.dataset.term);
+  const ws = el?.dataset?.loomWs || term?.dataset?.loomWs || term?.dataset?.ws || app.wsId;
+  const files = sourceFiles(paths, ws, term?.dataset?.loomTerminal || term?.dataset?.term);
   const drag = crypto.randomUUID();
-  // The offer belongs to the host the files are on — the one the page shows.
-  // The shell records it under the message's host and later requires the
-  // transfer's `source` to match; using the page host here made every drag on a
-  // dev machine fail (M4).
-  const hostID = activeHostID();
+  // The offer belongs to the host the files are on — the source pane/element's
+  // own host when present, falling back to the host the page shows.
+  const hostID = el?.dataset?.loomHost || term?.dataset?.loomHost || term?.dataset?.host || activeHostID();
   const ref = dragReference(hostID, drag);
   if (!files || !ref) return;
   if (post({ type: 'fileDrag', hostID, drag, files })) {

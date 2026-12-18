@@ -11,14 +11,14 @@ import { stateOf, stateLabel, activityAt, idleText, externalCacheAgent, external
 import { nextCacheChange } from './usage.js';
 import { fullText } from './time-text.js';
 import { openExternalDelivery } from './external-delivery.js';
-const answerSource = (row) => ({ session: { engine: row.engine, id: row.id }, ws: app.wsId, ctx: row.context || app.ui.ctx, hostID: row.hostID, external: true, title: `${row.title || '其他会话'} · ${row.engine} · ${row.id}` });
+const answerSource = (row) => ({ session: { engine: row.engine, id: row.id, ...(row.source ? { source: row.source } : {}) }, ws: app.wsId, ctx: row.context || app.ui.ctx, hostID: row.hostID, external: true, title: `${row.title || '其他会话'} · ${row.engine} · ${row.id}` });
 
 // This is a read and clipboard action. Starting a CLI remains the explicit
 // resume button in the read-only transcript, with its existing 409 guard.
 export async function externalResumeCommand(row) {
   const src = answerSource(row);
   checkAnswerSource(src);
-  const v = await api.sessionResumeCommand(row.id, { ws: src.ws, engine: row.engine, external: '1' });
+  const v = await api.sessionResumeCommand(row.id, { ws: src.ws, engine: row.engine, ...(row.source ? { source: row.source } : {}), external: '1' });
   checkAnswerSource(src);
   return v.command;
 }

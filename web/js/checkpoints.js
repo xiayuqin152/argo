@@ -12,7 +12,7 @@ import { fileURL } from './images-model.js';
 import { mediaURL } from './page-key.js';
 import { isImagePath } from './image-diff-core.js';
 import { createImageDiff } from './image-diff-view.js';
-import { app } from './state.js';
+import { app, isFocusedWs, stillFocused } from './state.js';
 import { noRepoToast } from './repo-hint.js';
 import { syncCheckpointSettings, updateCheckpointSettings } from './checkpoint-settings.js';
 import { hostState } from './host-settings.js';
@@ -363,23 +363,34 @@ async function pickRepo(cp, title) {
 }
 
 async function compare(ws, cp) {
-  if (ws.id !== app.wsId) { toast('先切换到这个工作区，再打开对比', 'warn'); return false; }
+  if (!isFocusedWs(ws)) { toast('先切换到这个工作区，再打开对比', 'warn'); return false; }
+  const origin = { hostID: ws.hostID || activeHostID(), wsID: ws.id };
   let repo = null;
   if (cp.repos.length > 1) {
     repo = await pickRepo(cp, '与当前对比：选择仓库');
-    if (!repo) return false;
+    if (!repo || !stillFocused(origin)) return false;
   } else {
     repo = cp.repos[0];
   }
   try {
-    const cmp = await wsApi(ws).compareCheckpoint(ws.id, cp.id, { repo: repo.root });
+    const cmp = await apiFor(origin.hostID).compareCheckpoint(ws.id, cp.id, { repo: repo.root });
+    const reviewFields = { mode: 'refs', base: cmp.spec.base, head: cmp.spec.head, repo: cmp.repo };
+    if (!stillFocused(origin)) {
+      toast('对比结果已就绪', '', {
+        action: {
+          label: '切回查看',
+          run: () => bus.emit('open-in-workspace', { hostID: origin.hostID, ws: origin.wsID, ctx: rootKey(cmp.repo), then: () => openReview(rootKey(cmp.repo), reviewFields) }),
+        },
+      });
+      return false;
+    }
     const ctx = app.ui.ctx && contextRoots(app.ws, app.ui.ctx).includes(cmp.repo) ? app.ui.ctx : rootKey(cmp.repo);
     lastCompare = {
       checkpoint: cp.id,
-      message: { type: 'review', context: ctx, mode: 'refs', base: cmp.spec.base, head: cmp.spec.head, repo: cmp.repo },
+      message: { type: 'review', context: ctx, ...reviewFields },
       response: cmp,
     };
-    if (!await openReview(ctx, { mode: 'refs', base: cmp.spec.base, head: cmp.spec.head, repo: cmp.repo })) return false;
+    if (!await openReview(ctx, reviewFields)) return false;
     return true;
   } catch (e) {
     toastError('打开对比失败：', e);
@@ -519,9 +530,12 @@ function skippedList(items) {
 export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = false, note = null } = {}) {
   ensureStylesheet('checkpoints', asset('/css/checkpoints.css'));
   ensureStylesheet('image-diff', asset('/css/image-diff.css'));
+  const hostID = ws?.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
+  const pinnedWs = ws?.hostID ? ws : { ...ws, hostID };
   let plan;
   try {
-    plan = await wsApi(ws).checkpointPlan(ws.id, cp.id, { ...(repo ? { repo } : {}), ...(paths ? { paths } : {}) });
+    plan = await hostApi.checkpointPlan(ws.id, cp.id, { ...(repo ? { repo } : {}), ...(paths ? { paths } : {}) });
   } catch (e) {
     toastError('读取恢复计划失败：', e);
     return false;
@@ -603,19 +617,19 @@ export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = f
             if (send && !send.length) { toast('没有选择要恢复的文件', 'warn'); return false; }
             ctl.close(null);
             let res;
-            try { res = await wsApi(ws).restoreCheckpoint(ws.id, cp.id, { ...(repo ? { repo } : {}), ...(send ? { paths: send } : {}), confirm: true, resetIndex: reset, files: confirmedFiles(plan, sel.selected), ...(reset ? { staged: stagedRefs(plan, send) } : {}) }); }
+            try { res = await hostApi.restoreCheckpoint(ws.id, cp.id, { ...(repo ? { repo } : {}), ...(send ? { paths: send } : {}), confirm: true, resetIndex: reset, files: confirmedFiles(plan, sel.selected), ...(reset ? { staged: stagedRefs(plan, send) } : {}) }); }
             catch (e) {
               // The index changed after this dialog listed it: show the new
               // plan for the same selection and let the user confirm again.
               if (e.status === 409 && e.body?.code === 'plan_changed') {
                 toastError('', e, { kind: 'warn', suffix: '。已重新读取恢复计划' });
-                openPlan(ws, cp, { repo, paths: send, resetIndex: reset, note });
+                openPlan(pinnedWs, cp, { repo, paths: send, resetIndex: reset, note });
                 return false;
               }
               toastError('恢复失败：', e);
               return false;
             }
-            await showResult(res, cp, ws);
+            await showResult(res, cp, pinnedWs, hostID);
             return false;
           } },
         ]
@@ -629,10 +643,10 @@ export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = f
 
 // tellAgent sends the restore summary through the one Agent delivery path
 // (queued by loomd while the Agent works, docs/api.md v1.22 #6).
-async function tellAgent(a, res, cp, btn) {
+async function tellAgent(a, res, cp, btn, hostID = activeHostID()) {
   btn.disabled = true;
   try {
-    const out = await apiFor(a.hostID || activeHostID()).enqueue(a.run, { text: agentMessage(res, cpLabel(cp)), submit: true, source: 'checkpoint', when: 'auto' });
+    const out = await apiFor(a.hostID || hostID || activeHostID()).enqueue(a.run, { text: agentMessage(res, cpLabel(cp)), submit: true, source: 'checkpoint', when: 'auto' });
     toast(out.delivered ? `已告诉 Agent「${a.title || 'Agent'}」` : queuedMessage(out, a.title || 'Agent'));
     btn.textContent = out.item?.native ? nativeLabel(out.item) : isDeliveryUnknown(out) ? '接收结果未知' : out.delivered ? '已告诉' : '已排队';
   } catch (e) {
@@ -653,7 +667,7 @@ function unconfirmedEl(list) {
     h('p.hint', '这些文件在确认之后才出现或才有改动，恢复没有动它们；需要的话重新打开恢复确认。')];
 }
 
-async function showResult(res, cp, ws) {
+async function showResult(res, cp, ws, hostID = ws?.hostID || activeHostID()) {
   const failed = res?.failed || [];
   const skipped = res?.skipped || [];
   const unconfirmed = unconfirmedEl(res?.unconfirmed);
@@ -670,13 +684,14 @@ async function showResult(res, cp, ws) {
     });
     return;
   }
-  const agents = ws ? (app.agentsByWs.get(ws.id) || []).filter((a) => a.run && a.terminal) : [];
+  const byWs = typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : app.agentsByWs;
+  const agents = ws ? (byWs?.get(ws.id) || []).filter((a) => a.run && a.terminal) : [];
   const changed = (res.rewritten?.length || 0) + (res.deleted?.length || 0) + (res.unstaged?.length || 0);
   const tell = changed && agents.length
     ? h('div.ck-tell', h('span.hint', '本工作区的 Agent 不会自动知道文件被恢复：'),
         agents.map((a) => {
           const btn = h('button.btn.sm', { type: 'button', dataset: { tell: a.run }, title: '把改写、删除的文件清单发给它，请它重新读取' }, icon('send'), `告诉 Agent${a.title ? `「${a.title}」` : ''}`);
-          btn.onclick = () => tellAgent(a, res, cp, btn);
+          btn.onclick = () => tellAgent(a, res, cp, btn, hostID);
           return btn;
         }))
     : null;
@@ -693,10 +708,11 @@ async function showResult(res, cp, ws) {
   // Undo is the pre-restore checkpoint, narrowed to exactly the paths this
   // restore changed, through the same confirmation as any restore.
   const undoPaths = [...new Set([...(res.rewritten || []), ...(res.deleted || []), ...(res.unstaged || [])].map((f) => f.path))];
+  const pinnedWs = ws?.hostID ? ws : (ws ? { ...ws, hostID } : ws);
   const undo = res.preCheckpoint && undoPaths.length
     ? { label: '撤销这次恢复', primary: true, onClick: (ctl) => {
         ctl.close(null);
-        openPlan(ws, res.preCheckpoint, { paths: undoPaths, resetIndex: !!res.unstaged?.length });
+        openPlan(pinnedWs, res.preCheckpoint, { paths: undoPaths, resetIndex: !!res.unstaged?.length });
         return false;
       } }
     : null;
