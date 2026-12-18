@@ -504,6 +504,17 @@ func TestWaitChildExitNoReapReportsSIGHUPWithoutReaping(t *testing.T) {
 		t.Skip("non-reaping child wait unsupported on this platform")
 	}
 
+	waitZombie := func(t *testing.T, pid int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for !procid.Zombie(pid) {
+			if time.Now().After(deadline) {
+				t.Fatalf("pid %d was reaped or did not reach zombie state before cmd.Wait", pid)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
 	t.Run("sighup", func(t *testing.T) {
 		cmd := exec.Command("/bin/sleep", "30")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -525,9 +536,7 @@ func TestWaitChildExitNoReapReportsSIGHUPWithoutReaping(t *testing.T) {
 		if !sighup {
 			t.Fatalf("waitChildExitNoReap sighup = false, want true")
 		}
-		if !procid.Zombie(pid) {
-			t.Fatalf("pid %d was reaped before cmd.Wait", pid)
-		}
+		waitZombie(t, pid)
 		waitErr := cmd.Wait()
 		var exit *exec.ExitError
 		if !errors.As(waitErr, &exit) {
@@ -549,9 +558,7 @@ func TestWaitChildExitNoReapReportsSIGHUPWithoutReaping(t *testing.T) {
 		if err != nil || sighup {
 			t.Fatalf("waitChildExitNoReap = (%v, %v), want (false, nil)", sighup, err)
 		}
-		if !procid.Zombie(pid) {
-			t.Fatalf("pid %d was reaped before cmd.Wait", pid)
-		}
+		waitZombie(t, pid)
 		if err := cmd.Wait(); err != nil {
 			t.Fatalf("cmd.Wait: %v", err)
 		}

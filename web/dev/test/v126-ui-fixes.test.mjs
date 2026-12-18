@@ -153,21 +153,32 @@ test('agentnotify routes floating-pane and sidebar notifications to target host 
   assert.equal(remoteCard.notify, 'all');
 });
 
-test('seen-all emits seen-marked with each marked card hostID and stateStartedAt', async () => {
-  const { markAllSeen } = await import('../../js/seen-all-model.js');
+test('seen-all emits seen-marked with each marked card hostID and stateStartedAt and restores attention=2 on keepUnread', async () => {
+  const { markAllSeen, keepUnread } = await import('../../js/seen-all-model.js');
   const markedEvents = [];
+  let undoFn = null;
   const nowTs = Date.now();
   const iso = new Date(nowTs - 1000).toISOString();
-  const cardB = { run: 'r-b', hostID: 'host-b', state: 'done', unread: true, stateStartedAt: iso };
+  const cardB = { run: 'r-b', hostID: 'host-b', state: 'done', unread: true, attention: 2, stateStartedAt: iso };
+  const kept = new Map();
   await markAllSeen([cardB], {
     live: () => null,
-    seen: async () => {},
+    seen: async () => { cardB.attention = 0; },
     emit: noop,
-    say: noop,
+    say: (_msg, _kind, opts) => { undoFn = opts?.action?.run || null; },
+    kept: { set: (run, at) => kept.set(run, at) },
     onMarked: (items) => markedEvents.push(items),
     now: () => nowTs,
   });
   assert.deepEqual(markedEvents, [[{ run: 'r-b', hostID: 'host-b', at: iso }]]);
+  assert.equal(cardB.attention, 0);
+  undoFn?.();
+  assert.equal(cardB.unread, true);
+  assert.equal(cardB.attention, 2, 'undo restores attention=2');
+  const freshFromServer = { run: 'r-b', hostID: 'host-b', state: 'done', unread: false, attention: 0, stateStartedAt: iso };
+  keepUnread(kept, [freshFromServer], nowTs);
+  assert.equal(freshFromServer.unread, true);
+  assert.equal(freshFromServer.attention, 2, 'keepUnread restores attention=2 on server-read done card');
 });
 
 test('ui.js pickFolder discards out-of-order browse responses and guards ArrowLeft while current is null', async () => {
