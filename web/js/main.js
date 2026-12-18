@@ -2205,10 +2205,13 @@ const ready = (async () => {
     return cat?.workspaces.some((w) => w.id === last.wsID) ? last : null;
   })();
   if (restore) {
+    retireEvents(pageHostID());
     setActiveHost(restore.hostID);
+    setCaps(hostView(restore.hostID)?.capabilities || []);
     const cat = catalogOf(restore.hostID);
     Object.assign(app, { projects: [...cat.projects], workspaces: [...cat.workspaces], projectLayout: { groups: [], pinnedWorkspaces: [] } });
     wantWs = { hostID: restore.hostID, wsID: restore.wsID, ctx: null };
+    bus.emit('host', restore.hostID);
   } else if (skipCatalog) {
     void loadCatalog(skipCatalog);
   }

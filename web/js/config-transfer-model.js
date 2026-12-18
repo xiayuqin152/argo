@@ -61,7 +61,6 @@ export const PAGE_SETTINGS = Object.freeze({
   // 旧版导出文件里的 `force` 是现在的「跟随 Argo 外观」(browser-dark-model.js)。
   browserDarkMode: { label: '网页暗色', ok: (v) => BROWSER_DARK_MODES.includes(browserDarkMigrate(v)), migrate: browserDarkMigrate },
   browserDarkExceptions: { label: '不强制暗色的网站', ok: validBrowserDarkExceptions },
-  autoResume: { label: '出错后自动续跑', ok: (v) => typeof v === 'boolean' },
   usageIndicator: { label: '状态栏显示今日 Token', ok: (v) => typeof v === 'boolean' },
   takeoverHint: { label: '提示手敲的 Agent CLI 可转托管', ok: (v) => typeof v === 'boolean' },
   webSearchHint: { label: '选 CLI 时提示联网搜索不可用', ok: (v) => typeof v === 'boolean' },

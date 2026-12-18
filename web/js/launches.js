@@ -185,7 +185,10 @@ class LaunchPane {
       this.fill(hostRecords.get(this.id));
       // loomd turns the record into blocked (or starts the Agent) itself and
       // says so on the agents socket; read it at once instead of waiting.
-      if (st.state !== 'pending' && st.state !== 'running') refreshSoon(cur.ws, hostID);
+      if (st.state !== 'pending' && st.state !== 'running') {
+        bumpLaunchSeq(hostID, cur.ws || app.wsId);
+        refreshSoon(cur.ws, hostID);
+      }
     }, hostID);
   }
 
@@ -193,6 +196,7 @@ class LaunchPane {
     if (this.busy) return;
     const hostID = this.hostID;
     const hostRecords = records.bound(hostID);
+    const curWs = hostRecords.get(this.id)?.ws || app.wsId;
     const bound = apiFor(hostID);
     this.busy = true;
     this.errEl.textContent = '';
@@ -200,16 +204,19 @@ class LaunchPane {
     try {
       if (kind === 'skip') {
         const info = await bound.skipLaunch(this.id);
+        bumpLaunchSeq(hostID, curWs);
         hostRecords.delete(this.id);
         if (!hostFocused(hostID)) return;
         launchStarted(this.id, info);
         return;
       }
       const v = await bound.retryLaunch(this.id);
+      bumpLaunchSeq(hostID, v?.ws || curWs);
       hostRecords.set(this.id, v);
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
         this.gone = true;
+        bumpLaunchSeq(hostID, curWs);
         hostRecords.delete(this.id);
         if (hostFocused(hostID)) dropLaunch(this.id);
         return;
@@ -228,6 +235,7 @@ class LaunchPane {
     if (this.busy) return false;
     const hostID = this.hostID;
     const hostRecords = records.bound(hostID);
+    const curWs = hostRecords.get(this.id)?.ws || app.wsId;
     const bound = apiFor(hostID);
     this.busy = true;
     this.errEl.textContent = '';
@@ -249,6 +257,7 @@ class LaunchPane {
     }
     this.busy = false;
     this.gone = true;
+    bumpLaunchSeq(hostID, curWs);
     hostRecords.delete(this.id);
     return true;
   }
@@ -279,11 +288,29 @@ function place(v, ctx, focus, tab = '') {
   return (tab && addPaneColumn(leaf, c, tab)) || addPane(leaf, { ctx: c, focus: focus && !tab });
 }
 
+const refreshSeq = new Map(); // `${hostID}\0${ws}` -> latest sequence
+const refreshControllers = new Map(); // `${hostID}\0${ws}` -> AbortController
+function bumpLaunchSeq(hostID, ws) {
+  if (!hostID || !ws) return 0;
+  const k = `${hostID}\0${ws}`;
+  refreshControllers.get(k)?.abort?.();
+  refreshControllers.delete(k);
+  const next = (refreshSeq.get(k) || 0) + 1;
+  refreshSeq.set(k, next);
+  return next;
+}
+
 export async function refreshLaunches(ws = app.wsId, hostID = activeHostID()) {
   if (!ws || !hostID) return;
+  const k = `${hostID}\0${ws}`;
+  const seq = bumpLaunchSeq(hostID, ws);
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  if (ctl) refreshControllers.set(k, ctl);
   let list;
-  try { list = await apiFor(hostID).launches(ws); } catch { return; } // keep what is shown
-  if (!Array.isArray(list)) return;
+  try { list = await apiFor(hostID).launches(ws, ctl ? { signal: ctl.signal } : undefined); }
+  catch { return; } // keep what is shown
+  finally { if (refreshControllers.get(k) === ctl) refreshControllers.delete(k); }
+  if (refreshSeq.get(k) !== seq || !Array.isArray(list)) return;
   const hostRecords = records.bound(hostID);
   for (const v of list) hostRecords.set(v.id, v);
   if (!hostFocused(hostID) || ws !== app.wsId || workspaceStatus() !== 'ready') return;
@@ -328,6 +355,8 @@ bus.on('hosts-removed', (ids) => {
     batchOf.bound(id).clear();
     requesting.bound(id).clear();
     for (const [k, entry] of [...pending]) if (entry.hostID === id) pending.delete(k);
+    for (const k of [...refreshSeq.keys()]) if (k.startsWith(`${id}\0`)) refreshSeq.delete(k);
+    for (const [k, ctl] of [...refreshControllers]) if (k.startsWith(`${id}\0`)) { ctl?.abort?.(); refreshControllers.delete(k); }
   }
 });
 
@@ -337,6 +366,7 @@ bus.on('launches-changed', (e) => {
 });
 bus.on('launch-pending', ({ launch, ctx, tab, batch, hostID = activeHostID() }) => {
   if (!launch?.id || !hostFocused(hostID)) return;
+  bumpLaunchSeq(hostID, launch.ws || app.wsId);
   records.bound(hostID).set(launch.id, launch);
   if (batch) batchOf.bound(hostID).set(launch.id, batch);
   place(launch, ctx, true, tab);

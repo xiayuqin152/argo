@@ -199,7 +199,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     'html-preview.js': { prepareHTMLPreview: (text, file, roots, options) => request('html-preview', { text, file, roots, ...options }) },
     'file-markdown.js': { renderFileMarkdown: () => [] }, 'file-markdown-model.js': { resolveDocPath: () => null },
     'quick-open-model.js': { noteRecentFile: value => recent.push(value) }, 'file-links.js': { openLocalPath: noop },
-    'bridge.js': { openExternal: noop }, 'clipboard.js': { copyText: noop },
+    'bridge.js': { openExternal: noop }, 'link-actions.js': { openSystem: noop }, 'clipboard.js': { copyText: noop },
     'ui.js': { toast: (...a) => toasts.push(a), modal: modal || noop, confirmDialog: confirmDialog || noop },
     'fuzzy.js': { fuzzy: noop }, 'git-op-model.js': { opText: noop },
     'clis.js': { cliIcon: noop }, 'cli-brand-icons.js': { CLI_BRAND_PATHS: {} },
