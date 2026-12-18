@@ -1,11 +1,15 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -461,5 +465,468 @@ func TestTerminalCompactNotACLI(t *testing.T) {
 	e.api("POST", "/api/terminals", map[string]any{"ws": e.workspace(root), "cwd": root}, &term)
 	if code, body := postCompact(e, term.ID); code != http.StatusConflict || !strings.Contains(body["error"], "没有识别到") {
 		t.Fatalf("plain shell: %d %v", code, body)
+	}
+}
+
+var compactIdleScreen = ptyd.Screen{
+	Lines: []string{
+		"All done.",
+		"────────────────────",
+		"❯ ",
+		"────────────────────",
+	},
+	CursorX: 2,
+	CursorY: 2,
+}
+
+func compactTestUnmanaged(session string, stateAt time.Time) *terminalUnmanaged {
+	origin := terminalAgentIdentity{
+		Engine:  "claude",
+		PID:     42,
+		Start:   "start-42",
+		Started: stateAt,
+		Session: session,
+	}
+	return &terminalUnmanaged{
+		Engine:   "claude",
+		Name:     "Claude Code",
+		State:    string(state.Done),
+		StateAt:  stateAt,
+		Usage:    &usageView{Context: 230000, Level: 1},
+		identity: origin,
+	}
+}
+
+// fakePTYRawForCompactTest is like fakePTYWithHello, but lets handle return nil
+// to drop the connection after reading the request (producing ptyd.ErrNoAnswer
+// after bytes have already hit the socket).
+func fakePTYRawForCompactTest(t *testing.T, hello func() *ptyd.Response, handle func(ptyd.Request) *ptyd.Response) *ptyd.Client {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "compact-pty-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "p.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		ln.Close()
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				if _, _, err := ptyd.ReadFrame(c); err != nil {
+					return
+				}
+				reply := hello()
+				if reply == nil || ptyd.WriteJSON(c, reply) != nil || !reply.OK {
+					return
+				}
+				_, data, err := ptyd.ReadFrame(c)
+				if err != nil {
+					return
+				}
+				var req ptyd.Request
+				if json.Unmarshal(data, &req) != nil {
+					return
+				}
+				resp := handle(req)
+				if resp == nil {
+					return
+				}
+				_ = ptyd.WriteJSON(c, resp)
+			}(conn)
+		}
+	}()
+	return &ptyd.Client{Socket: sock}
+}
+
+func TestTerminalCompactAttemptUncertainWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failStage  string // "paste-remote", "paste-no-answer", "enter-remote"
+		wantWrites int32
+	}{
+		{name: "paste-unconfirmed-remote-error", failStage: "paste-remote", wantWrites: 1},
+		{name: "paste-no-answer", failStage: "paste-no-answer", wantWrites: 1},
+		{name: "enter-unconfirmed-remote-error", failStage: "enter-remote", wantWrites: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			var mu sync.Mutex
+			cur := compactTestUnmanaged("session-1", now)
+
+			origUnmanaged := terminalInputUnmanaged
+			t.Cleanup(func() { terminalInputUnmanaged = origUnmanaged })
+			terminalInputUnmanaged = func(_ *Server, _ context.Context, _ ptyd.Info) (*terminalUnmanaged, *unmanagedNative) {
+				mu.Lock()
+				defer mu.Unlock()
+				cp := *cur
+				return &cp, nil
+			}
+
+			term := ptyd.Info{ID: "term-compact", Alive: true, PID: 42}
+			var writes atomic.Int32
+			s := &Server{
+				ctx:      t.Context(),
+				attempts: newAttemptCache(),
+				timing:   Timing{KnownEnterDelay: 5 * time.Millisecond},
+			}
+			s.PTY = fakePTYRawForCompactTest(t, func() *ptyd.Response {
+				return &ptyd.Response{OK: true, Version: ptyd.Version}
+			}, func(req ptyd.Request) *ptyd.Response {
+				switch req.Op {
+				case "get":
+					return &ptyd.Response{OK: true, Terminal: &term}
+				case "screen":
+					sc := compactIdleScreen
+					return &ptyd.Response{OK: true, Screen: &sc}
+				case "input":
+					n := writes.Add(1)
+					if n == 1 && tc.failStage == "paste-remote" {
+						return &ptyd.Response{Error: "fixture: partial paste write"}
+					}
+					if n == 1 && tc.failStage == "paste-no-answer" {
+						return nil // drop connection after paste hit socket -> ptyd.ErrNoAnswer
+					}
+					if n == 2 && tc.failStage == "enter-remote" {
+						return &ptyd.Response{Error: "fixture: partial enter write"}
+					}
+					return &ptyd.Response{OK: true}
+				default:
+					return &ptyd.Response{OK: true}
+				}
+			})
+
+			mux := http.NewServeMux()
+			s.registerTerminalRoutes(mux)
+			attempt := "compact-uncertain-1"
+			first := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/compact", nil, attempt)
+			if first.Code != http.StatusConflict || !strings.Contains(first.Body.String(), `"code":"guard"`) ||
+				!strings.Contains(first.Body.String(), "终端写入结果未确认") {
+				t.Fatalf("first = %d %s, want 409 guard uncertain", first.Code, first.Body)
+			}
+			assertNotSent(t, first, false)
+			if writes.Load() != tc.wantWrites {
+				t.Fatalf("writes after first = %d, want %d", writes.Load(), tc.wantWrites)
+			}
+
+			// Clear l.compact via StateAt advancing so only attemptCache prevents a duplicate write.
+			mu.Lock()
+			cur.StateAt = time.Now().UTC().Add(time.Minute)
+			mu.Unlock()
+
+			again := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/compact", nil, attempt)
+			if again.Code != first.Code || again.Body.String() != first.Body.String() ||
+				again.Header().Get("X-Loom-Duplicate") != "1" || writes.Load() != tc.wantWrites {
+				t.Fatalf("replay = %d %s dup=%q writes=%d, want %d dup=1 writes=%d",
+					again.Code, again.Body, again.Header().Get("X-Loom-Duplicate"), writes.Load(), first.Code, tc.wantWrites)
+			}
+			assertNotSent(t, again, false)
+		})
+	}
+}
+
+func TestTerminalCompactAttemptPostPasteRetained(t *testing.T) {
+	permScreen := ptyd.Screen{
+		Lines: []string{
+			" git status",
+			"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+			" Do you want to proceed?",
+			" ❯ 1. Yes",
+			"   2. No",
+			" Esc to cancel",
+		},
+		CursorX: 1,
+		CursorY: 3,
+	}
+
+	for _, tc := range []struct {
+		name      string
+		mode      string // "dialog", "session-changed", "canceled", "enter-hello-drop"
+		wantCode  string
+		wantError string
+	}{
+		{name: "post-paste-dialog", mode: "dialog", wantCode: "dialog_enter", wantError: "已填进输入框，回车没有按"},
+		{name: "post-paste-session-changed", mode: "session-changed", wantCode: "guard", wantError: "已填进输入框，回车没有按"},
+		{name: "post-paste-canceled-in-enter-delay", mode: "canceled", wantCode: "guard", wantError: "请求已取消，请勿重复粘贴"},
+		{name: "post-paste-enter-hello-disconnect", mode: "enter-hello-drop", wantCode: "", wantError: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			var mu sync.Mutex
+			cur := compactTestUnmanaged("session-1", now)
+			showDialog := false
+			dropHello := false
+
+			origUnmanaged := terminalInputUnmanaged
+			t.Cleanup(func() { terminalInputUnmanaged = origUnmanaged })
+			terminalInputUnmanaged = func(_ *Server, _ context.Context, _ ptyd.Info) (*terminalUnmanaged, *unmanagedNative) {
+				mu.Lock()
+				defer mu.Unlock()
+				cp := *cur
+				return &cp, nil
+			}
+
+			term := ptyd.Info{ID: "term-compact", Alive: true, PID: 42}
+			var writes atomic.Int32
+			reqCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			enterDelay := 5 * time.Millisecond
+			if tc.mode == "canceled" {
+				enterDelay = time.Second
+			}
+			s := &Server{
+				ctx:      t.Context(),
+				attempts: newAttemptCache(),
+				timing:   Timing{KnownEnterDelay: enterDelay},
+			}
+			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+				mu.Lock()
+				drop := dropHello
+				mu.Unlock()
+				if drop {
+					return nil
+				}
+				return &ptyd.Response{OK: true, Version: ptyd.Version}
+			}, func(req ptyd.Request) ptyd.Response {
+				switch req.Op {
+				case "get":
+					return ptyd.Response{OK: true, Terminal: &term}
+				case "screen":
+					mu.Lock()
+					sc := compactIdleScreen
+					if showDialog {
+						sc = permScreen
+					}
+					mu.Unlock()
+					return ptyd.Response{OK: true, Screen: &sc}
+				case "input":
+					if writes.Add(1) == 1 {
+						mu.Lock()
+						switch tc.mode {
+						case "dialog":
+							showDialog = true
+						case "session-changed":
+							cur.identity.Session = "session-2"
+						case "canceled":
+							cancel()
+						case "enter-hello-drop":
+							dropHello = true
+						}
+						mu.Unlock()
+					}
+					return ptyd.Response{OK: true}
+				default:
+					return ptyd.Response{OK: true}
+				}
+			})
+
+			mux := http.NewServeMux()
+			s.registerTerminalRoutes(mux)
+			attempt := "compact-post-paste-1"
+			first := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/compact", nil, attempt, withSourceContext(reqCtx))
+			if first.Code != http.StatusConflict {
+				t.Fatalf("first = %d %s, want 409", first.Code, first.Body)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(first.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal %q: %v", first.Body.String(), err)
+			}
+			if tc.wantCode != "" && body["code"] != tc.wantCode {
+				t.Fatalf("code = %v, want %q in %s", body["code"], tc.wantCode, first.Body)
+			}
+			if tc.wantError != "" && !strings.Contains(first.Body.String(), tc.wantError) {
+				t.Fatalf("error = %s, want substring %q", first.Body, tc.wantError)
+			}
+			assertNotSent(t, first, false)
+			if writes.Load() != 1 {
+				t.Fatalf("writes after first = %d, want 1", writes.Load())
+			}
+
+			// Restore healthy conditions and advance StateAt so l.compact would no longer block a retry.
+			mu.Lock()
+			showDialog = false
+			dropHello = false
+			cur.StateAt = time.Now().UTC().Add(time.Minute)
+			mu.Unlock()
+
+			again := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/compact", nil, attempt)
+			if again.Code != first.Code || again.Body.String() != first.Body.String() ||
+				again.Header().Get("X-Loom-Duplicate") != "1" || writes.Load() != 1 {
+				t.Fatalf("replay = %d %s dup=%q writes=%d, want %d dup=1 writes=1",
+					again.Code, again.Body, again.Header().Get("X-Loom-Duplicate"), writes.Load(), first.Code)
+			}
+			assertNotSent(t, again, false)
+		})
+	}
+}
+
+func TestTerminalCompactAttemptPrePasteRetryable(t *testing.T) {
+	permScreen := ptyd.Screen{
+		Lines: []string{
+			" git status",
+			"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+			" Do you want to proceed?",
+			" ❯ 1. Yes",
+			"   2. No",
+			" Esc to cancel",
+		},
+		CursorX: 1,
+		CursorY: 3,
+	}
+
+	for _, tc := range []struct {
+		name           string
+		mode           string // "dialog", "cancel-in-get", "cancel-in-unmanaged", "hello-drop"
+		wantFirstCode  int
+		wantEmptyFirst bool
+		wantDialogCode bool
+	}{
+		{name: "pre-paste-dialog", mode: "dialog", wantFirstCode: http.StatusConflict, wantDialogCode: true},
+		{name: "pre-paste-canceled-in-get", mode: "cancel-in-get", wantEmptyFirst: true},
+		{name: "pre-paste-canceled-in-unmanaged", mode: "cancel-in-unmanaged", wantEmptyFirst: true},
+		{name: "pre-paste-hello-disconnect", mode: "hello-drop", wantFirstCode: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			var mu sync.Mutex
+			cur := compactTestUnmanaged("session-1", now)
+			var screenCalls atomic.Int32
+			blockDialog := tc.mode == "dialog"
+			dropPasteHello := tc.mode == "hello-drop"
+			dropNextHello := false
+			cancelUnmanaged := tc.mode == "cancel-in-unmanaged"
+
+			reqCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.mode == "cancel-in-get" {
+				cancel()
+			}
+
+			origUnmanaged := terminalInputUnmanaged
+			t.Cleanup(func() { terminalInputUnmanaged = origUnmanaged })
+			terminalInputUnmanaged = func(_ *Server, ctx context.Context, _ ptyd.Info) (*terminalUnmanaged, *unmanagedNative) {
+				mu.Lock()
+				doCancel := cancelUnmanaged
+				cp := *cur
+				mu.Unlock()
+				if doCancel {
+					cancel()
+					return nil, nil
+				}
+				if ctx.Err() != nil {
+					return nil, nil
+				}
+				return &cp, nil
+			}
+
+			term := ptyd.Info{ID: "term-compact", Alive: true, PID: 42}
+			var writes atomic.Int32
+			s := &Server{
+				ctx:      t.Context(),
+				attempts: newAttemptCache(),
+				timing:   Timing{KnownEnterDelay: 5 * time.Millisecond},
+			}
+			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+				mu.Lock()
+				drop := dropNextHello
+				if drop {
+					dropNextHello = false
+				}
+				mu.Unlock()
+				if drop {
+					return nil
+				}
+				return &ptyd.Response{OK: true, Version: ptyd.Version}
+			}, func(req ptyd.Request) ptyd.Response {
+				switch req.Op {
+				case "get":
+					return ptyd.Response{OK: true, Terminal: &term}
+				case "screen":
+					n := screenCalls.Add(1)
+					mu.Lock()
+					show := blockDialog
+					if dropPasteHello && n == 2 {
+						// Drop the very next dial: InputSubmitContext for the paste.
+						dropNextHello = true
+					}
+					mu.Unlock()
+					sc := compactIdleScreen
+					// Let both composerIdle checks pass, then show dialog on the final paste guard.
+					if show && n >= 3 {
+						sc = permScreen
+					}
+					return ptyd.Response{OK: true, Screen: &sc}
+				case "input":
+					writes.Add(1)
+					return ptyd.Response{OK: true}
+				default:
+					return ptyd.Response{OK: true}
+				}
+			})
+
+			mux := http.NewServeMux()
+			s.registerTerminalRoutes(mux)
+			attempt := "compact-pre-paste-1"
+			first := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/compact", nil, attempt, withSourceContext(reqCtx))
+			if writes.Load() != 0 {
+				t.Fatalf("writes after pre-paste failure = %d, want 0", writes.Load())
+			}
+			if tc.wantEmptyFirst {
+				if first.Body.Len() != 0 {
+					t.Fatalf("canceled pre-paste wrote body: %d %s", first.Code, first.Body)
+				}
+				s.attempts.mu.Lock()
+				n := len(s.attempts.m)
+				s.attempts.mu.Unlock()
+				if n != 0 {
+					t.Fatalf("canceled pre-paste retained %d attempt entries", n)
+				}
+			} else {
+				if first.Code != tc.wantFirstCode {
+					t.Fatalf("first = %d %s, want %d", first.Code, first.Body, tc.wantFirstCode)
+				}
+				assertNotSent(t, first, true)
+				if tc.wantDialogCode {
+					var body map[string]any
+					if err := json.Unmarshal(first.Body.Bytes(), &body); err != nil {
+						t.Fatalf("unmarshal: %v", err)
+					}
+					if body["code"] != "dialog" || strings.Contains(first.Body.String(), "常用命令") || !strings.Contains(first.Body.String(), "没有发送压缩命令") {
+						t.Fatalf("pre-paste dialog = %s", first.Body)
+					}
+				}
+			}
+
+			// Clear the pre-paste blocker and retry with the exact same X-Loom-Attempt.
+			mu.Lock()
+			blockDialog = false
+			dropPasteHello = false
+			cancelUnmanaged = false
+			mu.Unlock()
+
+			retry := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/compact", nil, attempt)
+			if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 2 {
+				t.Fatalf("retry = %d %s dup=%q writes=%d, want 200 dup=\"\" writes=2",
+					retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
+			}
+		})
 	}
 }

@@ -1978,9 +1978,11 @@ func (f *claudeFile) applyUserOrAssistantWire(
 				agent.Fallback = model.ModelFallback{}
 			}
 			if u := msg.Usage; u != nil {
-				if total := int(u.InputTokens) + int(u.CacheCreationInputTokens) + int(u.CacheReadInputTokens); total > 0 {
-					agent.Usage.Context = total
-					agent.Usage.At = stamp
+				if !w.IsAPIErrorMessage && msg.Model != "<synthetic>" {
+					if total := int(u.InputTokens) + int(u.CacheCreationInputTokens) + int(u.CacheReadInputTokens); total > 0 {
+						agent.Usage.Context = total
+						agent.Usage.At = stamp
+					}
 				}
 				if msg.Model != "" && msg.Model != "<synthetic>" {
 					agent.Usage.Model = model.Clip(model.OneLine(msg.Model), 120)
@@ -2021,7 +2023,6 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		if !replayed && (uText != "" || len(uImages) > 0) {
 			addUserTurn(agent, nativeID, uText, stamp, uImages)
 			f.prompt(agent, model.Entry{Time: stamp, Role: "user", NativeID: nativeID, Text: uText})
-			trimUserTurnImages(agent)
 			if agent.AutoContinueHeld && !w.QueueTranscriptOnly && !w.TranscriptOnly && claudeHumanSource(origin.Kind, w.PromptSource, w.TurnOrigin) {
 				imageOnly := len(uImages) > 0 && strings.TrimSpace(claudeContentTextBlocks(blocks)) == ""
 				f.resumeOnPrompt(agent, nativeID, uText, imageOnly, stamp)
@@ -2706,9 +2707,11 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 	message := obj(o["message"])
 	nativeID := str(o["uuid"])
 	if usage := obj(message["usage"]); role == "assistant" && usage != nil {
-		if total := claudeContextTokens(usage); total > 0 {
-			agent.Usage.Context = total
-			agent.Usage.At = stamp
+		if o["isApiErrorMessage"] != true && str(message["model"]) != "<synthetic>" {
+			if total := claudeContextTokens(usage); total > 0 {
+				agent.Usage.Context = total
+				agent.Usage.At = stamp
+			}
 		}
 		if name := claudeModel(message); name != "" {
 			agent.Usage.Model = name

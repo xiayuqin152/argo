@@ -142,4 +142,7 @@ func addUserTurn(a *model.Agent, nativeID, text string, at time.Time, images []m
 	a.UserTurns = model.AddUserTurn(a.UserTurns, model.Entry{
 		Time: at, Text: text, NativeID: nativeID, Images: images,
 	})
+	if len(images) > 0 {
+		trimUserTurnImages(a)
+	}
 }

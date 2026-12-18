@@ -41,6 +41,12 @@ type Status struct {
 	Limits    []Limit   `json:"limits,omitempty"`
 }
 
+// MatchesSession reports whether st belongs to current. Empty session IDs
+// stay compatible with legacy snapshots and unbound runs.
+func (st Status) MatchesSession(current string) bool {
+	return st.SessionID == "" || current == "" || st.SessionID == current
+}
+
 // Cache is statusLine prompt_cache.
 type Cache struct {
 	Warm      bool      `json:"warm"`
@@ -235,7 +241,7 @@ func record(st Status) error {
 	if m.LaunchID != "" && os.Getenv("LOOM_LAUNCH_ID") != m.LaunchID {
 		return errForeign // a late status line of an earlier launch
 	}
-	if current := store.CurrentSession(m); st.SessionID != "" && current != "" && st.SessionID != current {
+	if !st.MatchesSession(store.CurrentSession(m)) {
 		return errForeign
 	}
 	var old Status
@@ -309,6 +315,9 @@ func Tokens(n int) string {
 func Apply(m model.Manifest, u *model.Usage, now time.Time) {
 	var st Status
 	if store.Read(m.ID, StatusFile, &st) != nil {
+		return
+	}
+	if !st.MatchesSession(store.CurrentSession(m)) {
 		return
 	}
 	ApplyStatus(st, u, now)

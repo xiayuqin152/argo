@@ -518,32 +518,44 @@ export function openDigest({ range = 'today', custom = null, hostID = activeHost
 // so a page left open overnight still gets it.
 const hints = new Map(); // hostID -> { count, from, to, label, notes }
 const checkedByHost = new Map(); // hostID -> { zone, day }
+const checkingHosts = new Map(); // hostID -> Promise
 let bootChecked = false;
-export async function checkDigestHint({ now = new Date(), storage } = {}) {
+export function checkDigestHint({ now = new Date(), storage } = {}) {
   bootChecked = true;
-  const hostID = activeHostID(), hostApi = apiFor(hostID);
-  const key = storageSlot(HINT_KEY, hostID);
-  let zone, report;
-  try { zone = (await hostApi.timezone()).timezone; }
-  catch { return null; } // not marked: the next page opened today tries again
-  if (activeHostID() !== hostID) return null;
-  const day = dateIn(zone, now);
-  // The clock's own day: a test's injected now must not look like a new day.
-  checkedByHost.set(hostID, { zone, day: dateIn(zone) });
-  if (!hintDue(day, storage, key)) return null;
-  const range = hintRange(lastHint(storage, key), day);
-  if (!range) return null;
-  try { report = await hostApi.digest(range.from, range.to); }
-  catch { return null; }
-  if (activeHostID() !== hostID) return null;
-  markHint(day, storage, key);
-  const notes = readNotes();
-  const n = unfinishedCount(report, notes);
-  // FT44-04: the user's own notes show on the hint's hover, newest first.
-  if (n > 0) hints.set(hostID, { count: n, ...range, notes: noteList(notes).map((x) => `${x.kind === 'task' ? x.name : x.title || 'Agent'}：${x.text}`) });
-  else hints.delete(hostID);
-  bus.emit('digest-hint');
-  return n;
+  const hostID = activeHostID();
+  if (checkingHosts.has(hostID)) return checkingHosts.get(hostID);
+  const run = (async () => {
+    const hostApi = apiFor(hostID);
+    const key = storageSlot(HINT_KEY, hostID);
+    let zone, report;
+    try { zone = (await hostApi.timezone()).timezone; }
+    catch { return null; } // not marked: the next page opened today tries again
+    if (activeHostID() !== hostID) return null;
+    const day = dateIn(zone, now);
+    const due = hintDue(day, storage, key);
+    const range = due ? hintRange(lastHint(storage, key), day) : null;
+    if (!due || !range) {
+      // The clock's own day: a test's injected now must not look like a new day.
+      checkedByHost.set(hostID, { zone, day: dateIn(zone) });
+      return null;
+    }
+    try { report = await hostApi.digest(range.from, range.to); }
+    catch { return null; }
+    if (activeHostID() !== hostID) return null;
+    checkedByHost.set(hostID, { zone, day: dateIn(zone) });
+    markHint(day, storage, key);
+    const notes = readNotes();
+    const n = unfinishedCount(report, notes);
+    // FT44-04: the user's own notes show on the hint's hover, newest first.
+    if (n > 0) hints.set(hostID, { count: n, ...range, notes: noteList(notes).map((x) => `${x.kind === 'task' ? x.name : x.title || 'Agent'}：${x.text}`) });
+    else hints.delete(hostID);
+    bus.emit('digest-hint');
+    return n;
+  })();
+  checkingHosts.set(hostID, run);
+  return run.finally(() => {
+    if (checkingHosts.get(hostID) === run) checkingHosts.delete(hostID);
+  });
 }
 // The boot check (5 s after ready) does the first one.
 export function recheckDigestHint(now = new Date()) {
@@ -582,7 +594,8 @@ function panelVisible(el) {
 // digestSettings is the settings group under 通知外发.
 export function digestSettings() {
   ensureStylesheet('digest', asset('/css/digest.css'));
-  const hostApi = apiFor(activeHostID());
+  const hostID = activeHostID(), hostApi = apiFor(hostID);
+  const current = () => group.isConnected && activeHostID() === hostID;
   const enabled = h('input', { type: 'checkbox' });
   const time = h('input.text', { type: 'text', inputmode: 'numeric', value: '19:00', placeholder: '19:00', maxlength: '5', 'aria-label': '发送时间（按所选时区）', spellcheck: 'false' });
   const onlyContent = h('input', { type: 'checkbox' });
@@ -591,7 +604,7 @@ export function digestSettings() {
   // 时区: follow this page's zone (the Mac's) or pin one. It also decides
   // where usage statistics start a day.
   const here = pageZone();
-  const zone = h('select.text', { 'aria-label': '时区' },
+  const zone = h('select.text', { 'aria-label': '时区', disabled: true },
     h('option', { value: '' }, `跟随本地（${here || '未知'}）`),
     zoneList().map((z) => h('option', { value: z }, z)));
   const zoneNote = h('span.dg-kind');
@@ -600,30 +613,48 @@ export function digestSettings() {
     // Following this page needs no note; another page's zone or the host's does.
     zoneNote.textContent = info.source === 'manual' || info.timezone === here ? '' : info.source === 'page' ? `当前 ${info.timezone}` : `当前 ${info.timezone}（远程）`;
   }
-  zone.addEventListener('change', async () => {
-    err.textContent = '';
-    try {
-      renderZone(await hostApi.setTimezone(zone.value));
-      toast(zone.value ? `时区已设为 ${zone.value}` : '时区跟随本地');
-      load();
-    } catch (e) {
-      showError(err, e, '保存时区失败：');
-    }
-  });
   const targetsBox = h('div.dg-targets', h('span.dg-empty', '正在读取…'));
   const status = h('div.dg-last');
   const err = h('div.error-text', { role: 'alert' });
-  const save = h('button.btn.sm', { type: 'button' }, '保存');
+  const save = h('button.btn.sm', { type: 'button', disabled: true }, '保存');
   let targetList = [];
-  let loaded = false, loading = false, dirty = false, loadSeq = 0;
+  let loaded = false, loading = false, saving = false, savingZone = false, dirty = false, loadSeq = 0;
+  const syncControls = () => {
+    save.disabled = !loaded || loading || saving;
+    zone.disabled = !loaded || loading || savingZone;
+  };
+  zone.addEventListener('change', async () => {
+    if (!loaded || loading || savingZone) return;
+    const chosenZone = zone.value;
+    savingZone = true;
+    syncControls();
+    err.textContent = '';
+    try {
+      const info = await hostApi.setTimezone(chosenZone);
+      if (!current()) return;
+      renderZone(info);
+      toast(chosenZone ? `时区已设为 ${chosenZone}` : '时区跟随本地');
+      load();
+    } catch (e) {
+      if (current()) showError(err, e, '保存时区失败：');
+    } finally {
+      savingZone = false;
+      if (group.isConnected) syncControls();
+    }
+  });
 
   async function load() {
     const seq = ++loadSeq;
     loading = true;
     dirty = false;
+    err.textContent = '';
+    syncControls();
+    if (!loaded) {
+      targetsBox.replaceChildren(h('span.dg-empty', '正在读取…'));
+    }
     try {
       const [s, n, z] = await Promise.all([hostApi.digestSettings(), hostApi.notifyTargets(), hostApi.timezone()]);
-      if (seq !== loadSeq || !group.isConnected) return;
+      if (seq !== loadSeq || !current()) return;
       loaded = true;
       renderZone(z);
       enabled.checked = !!s.enabled;
@@ -635,11 +666,16 @@ export function digestSettings() {
       renderStatus(s);
       err.textContent = '';
     } catch (e) {
-      if (seq !== loadSeq || !group.isConnected) return;
+      if (seq !== loadSeq || !current()) return;
       showError(err, e, '读取每日回顾设置失败：');
-      targetsBox.textContent = '';
+      if (!loaded) {
+        targetsBox.replaceChildren(h('button.btn.sm.dg-retry', { type: 'button', onclick: () => load() }, '重试'));
+      }
     } finally {
-      if (seq === loadSeq && group.isConnected) loading = false;
+      if (seq === loadSeq) {
+        loading = false;
+        if (group.isConnected) syncControls();
+      }
     }
   }
 
@@ -668,17 +704,21 @@ export function digestSettings() {
   }
 
   save.addEventListener('click', async () => {
-    save.disabled = true;
+    if (!loaded || loading || saving) return;
+    saving = true;
+    syncControls();
     err.textContent = '';
     const targets = [...targetsBox.querySelectorAll('input[type=checkbox]')].filter((c) => c.checked).map((c) => c.value);
     try {
       const s = await hostApi.updateDigestSettings({ enabled: enabled.checked, time: time.value, targets, onlyWhenContent: onlyContent.checked, days: days.value });
+      if (!current()) return;
       renderStatus(s);
       toast('已保存每日回顾设置');
     } catch (e) {
-      showError(err, e, '保存失败：');
+      if (current()) showError(err, e, '保存失败：');
     } finally {
-      save.disabled = false;
+      saving = false;
+      if (group.isConnected) syncControls();
     }
   });
 

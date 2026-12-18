@@ -567,8 +567,10 @@ export class AgentChat {
     this.modelLogo = h('span.chat-model-logo', { 'aria-hidden': 'true' });
     this.modelBtn = h('button.btn.sm.chat-model', { type: 'button', 'aria-label': '切换聊天模型', 'aria-haspopup': 'dialog', title: '查看当前模型并切换后续请求使用的模型', onclick: () => this.changeModel() }, this.modelLogo, this.modelLabel, icon('chevronDown'));
     this.effortLabel = h('span');
-    this.effortBtn = h('button.chat-effort', { type: 'button', 'aria-label': '推理强度', 'aria-haspopup': 'dialog', hidden: true, onclick: () => this.openEffortPopover() },
-      icon('tune'), this.effortLabel, icon('chevronDown'));
+    this.effortBtn = h('button.chat-effort', {
+      type: 'button', 'aria-label': '推理强度', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', hidden: true,
+      onclick: () => (this.effortOpen ? this.closeEffortPopover(true) : this.openEffortPopover()),
+    }, icon('tune'), this.effortLabel, icon('chevronDown'));
     this.accessLabel = h('span');
     this.access = h('button.chat-access', { type: 'button', 'aria-label': '启动权限', hidden: true, onclick: () => this.showStatusCard() }, icon('shield'), this.accessLabel);
     this.stopAction = h('button.chat-stop-action', { type: 'button', hidden: true, 'aria-label': '停止生成', title: '中断当前回复 · Esc', onclick: () => this.stopBtn.click() }, icon('stop'));
@@ -1105,6 +1107,10 @@ export class AgentChat {
     this.lifecycle = { alive, exited, released, ...(releasedRun ? { releasedRun } : {}), awaitingViewer, exitCode };
     this.renderLifecycleBanner();
     this.updateEmptyTitle();
+    if (this.isDead() && (this.uploading || this.uploadControllers?.size || this.uploadFailures?.length || this.uploadReady)) {
+      this.cancelUploads();
+      this.clearUploadState();
+    }
     if (prevDead !== this.isDead()) {
       this.renderBackgroundStatus?.(this.currentCard());
       if (this.active && this.cards) this.renderQuestion();
@@ -1292,6 +1298,9 @@ export class AgentChat {
       if (this.input.placeholder !== hint) this.input.placeholder = hint;
       const locked = !ready || hasPayload || !!this.uploading || card?.state === 'working' || card?.compacting === true || card?.engine !== 'claude';
       if (this.effortBtn.disabled !== locked) this.effortBtn.disabled = locked;
+      if (locked && this.effortOpen) this.closeEffortPopover(false);
+    } else if (this.effortOpen && (!ready || !!this.uploading || card?.state === 'working' || card?.state === 'waiting' || card?.compacting === true || this.currentEngine() !== 'claude')) {
+      this.closeEffortPopover(false);
     }
     if (this.interjectBtn) {
       const sec = decision.secondary;
@@ -1496,6 +1505,7 @@ export class AgentChat {
     if (this.draftSaveTimer && typeof clearTimeout === 'function') clearTimeout(this.draftSaveTimer);
     this.draftSaveTimer = 0;
     this.draftCaretDirty = false;
+    if (this.dropDraft) return false;
     if (!this.identity && !this.unboundWritable) return;
     const draft = { text: this.input.value, caret: this.draftCaret ?? this.input.selectionStart, refs: this.attachments, ws: this.p.ws }, now = Date.now();
     if (!quoteDraftFits(draft, now)) {
@@ -5356,6 +5366,7 @@ export class AgentChat {
   }
   bindAttachments() {
     this.input.addEventListener('paste', (e) => {
+      if (this.disposed || this.isDead() || this.waiting || this.input?.disabled) return;
       const files = [...(e.clipboardData?.files || [])], text = e.clipboardData?.getData('text/plain') || '';
       const hint = pasteImageHint(files.map((f) => f.type), !!text);
       if (hint) { e.preventDefault(); this.notice.textContent = '图片支持 PNG、JPEG、GIF、WebP；请先转换格式'; return; }
@@ -5367,12 +5378,21 @@ export class AgentChat {
       this.addFiles(pick.images, unsupportedImagesText(pick.unsupported));
     });
     const wanted = (dt) => dt && (hasFiles(dt.types) || isVscodeDrag(dt.types) || isRemoteDrag(dt.types) || [...dt.types].includes('text/uri-list'));
-    this.composer.addEventListener('dragover', (e) => { if (wanted(e.dataTransfer)) { e.preventDefault(); e.stopPropagation(); this.composer.classList.add('drop-target'); } });
+    this.composer.addEventListener('dragover', (e) => {
+      if (this.disposed || !wanted(e.dataTransfer)) return;
+      e.preventDefault(); e.stopPropagation();
+      const canDrop = !this.isDead() && !this.waiting && !this.input?.disabled;
+      this.composer.classList.toggle('drop-target', canDrop);
+    });
     this.composer.addEventListener('dragleave', (e) => { if (!this.composer.contains(e.relatedTarget)) this.composer.classList.remove('drop-target'); });
     this.composer.addEventListener('drop', (e) => {
       if (!wanted(e.dataTransfer)) return;
       e.preventDefault(); e.stopPropagation(); this.composer.classList.remove('drop-target');
       if (this.refuseModelAttachment()) return;
+      if (this.disposed || this.isDead()) {
+        if (!this.disposed) this.notice.textContent = '会话已结束，无法添加附件';
+        return;
+      }
       // The Mac shell also attaches a transfer offer to a same-host drag.
       // Keep a local path as a draft reference without copying the file.
       const offer = readRemoteDrag(k => e.dataTransfer.getData(k));
@@ -5382,6 +5402,7 @@ export class AgentChat {
         const paths = vscodePaths((k) => e.dataTransfer.getData(k), e.dataTransfer.types).filter(safeForTerminal);
         if (!paths.length) { this.notice.textContent = '拖入的内容没有可用文件路径'; return; }
         if (!this.identity && !this.unboundWritable) { this.notice.textContent = '正在等待会话身份，请稍后添加附件'; return; }
+        if (this.waiting || this.input?.disabled) return;
         if (this.attachments.length + paths.length > 20) { this.notice.textContent = '一条消息最多添加 20 个附件'; return; }
         for (const path of paths) {
           const img = RASTER_IMAGE_RE.test(path);
@@ -5424,7 +5445,9 @@ export class AgentChat {
     if (this.disposed) return;
     this.syncRun();
     if (this.refuseModelAttachment()) return;
+    if (this.isDead() || this.p?.info?.alive === false) { this.notice.textContent = '会话已结束，无法添加附件'; return; }
     if (!this.identity && !this.unboundWritable) { this.notice.textContent = '正在等待会话身份，请稍后添加附件'; return; }
+    if (this.waiting || this.input?.disabled) return;
     const bad = checkFiles(files);
     if (bad) { this.notice.textContent = bad; return; }
     if (this.attachments.length + files.length > 20) { this.notice.textContent = '一条消息最多添加 20 个附件'; return; }
@@ -5448,14 +5471,14 @@ export class AgentChat {
         const form = new FormData(); form.append('file', file, file.name);
         const result = image ? await hostApi.pasteImage(file, { signal: ctl.signal }) : (await hostApi.upload(form, { signal: ctl.signal }))?.[0];
         // Navigation parks this Chat; its original session still owns the upload.
-        if (ctl.signal.aborted || !this.sameSession(context)) { revokeBatchBlobs(); return; }
+        if (ctl.signal.aborted || !this.sameSession(context) || this.isDead() || this.p?.info?.alive === false || this.waiting || this.input?.disabled) { revokeBatchBlobs(); return; }
         if (!result?.path) throw Error('上传没有返回文件路径');
         this.attachPath(result.path, file.name, image, batch);
         if (image && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
           try { batchBlobs.push({ path: result.path, url: URL.createObjectURL(file), name: file.name || '图片' }); } catch { /* noop */ }
         }
       }
-      if (ctl.signal.aborted || !this.sameSession(context)) { revokeBatchBlobs(); return; }
+      if (ctl.signal.aborted || !this.sameSession(context) || this.isDead() || this.p?.info?.alive === false || this.waiting || this.input?.disabled) { revokeBatchBlobs(); return; }
       if (this.attachments.length + batch.length > 20) throw Error('一条消息最多添加 20 个附件');
       this.editDraft(); this.attachments.push(...batch);
       if (batchBlobs.length) {
@@ -5475,15 +5498,15 @@ export class AgentChat {
       this.updateUploadNotice();
     } catch (e) {
       revokeBatchBlobs();
-      if (!ctl.signal.aborted && this.sameSession(context)) {
+      if (!ctl.signal.aborted && this.sameSession(context) && !this.isDead()) {
         (this.uploadFailures ||= []).push({ files: names, message: e.message, pasteWarning });
         this.updateUploadNotice();
       }
     } finally {
       controllers.delete(ctl);
       if (!ctl.signal.aborted && this.sameSession(context)) {
-        this.uploading--;
-        this.updateUploadNotice();
+        this.uploading = Math.max(0, (this.uploading || 0) - 1);
+        if (!this.isDead()) this.updateUploadNotice();
         this.updateComposer(); this.syncDraftPresence();
       }
     }
@@ -6019,7 +6042,7 @@ export class AgentChat {
       if (this.slashMenuOpen && this.slashMenu && !this.slashMenu.contains?.(target) && target !== this.input) {
         this.closeSlashMenu();
       }
-      if (this.effortOpen && this.effortPopover && !this.effortPopover.contains?.(target)) {
+      if (this.effortOpen && this.effortPopover && !this.effortPopover.contains?.(target) && !this.effortBtn?.contains?.(target)) {
         this.closeEffortPopover(false);
       }
     };
@@ -6368,9 +6391,17 @@ export class AgentChat {
   }
   openEffortPopover() {
     if (this.disposed || !this.effortPopover || !this.active || this.visible === false
-      || (typeof document !== 'undefined' && document.hidden)) return;
+      || (typeof document !== 'undefined' && document.hidden) || !this.isComposerReady() || !!this.uploading || this.currentEngine() !== 'claude') return;
+    if (typeof activeHostID === 'function' && this.p?.hostID && activeHostID() !== this.p.hostID) {
+      this.notice.textContent = '请切到此会话所属主机后再切换推理强度';
+      return;
+    }
     this.closeSlashMenu();
     const card = this.currentCard();
+    if (card?.state === 'working' || card?.state === 'waiting' || card?.compacting === true) {
+      this.notice.textContent = card.compacting ? '正在压缩上下文，请稍候再切换推理强度' : '当前回合结束后再切换推理强度';
+      return;
+    }
     const currentEffort = String(card?.effort || '').toLowerCase();
     const options = EFFORT_OPTIONS.map((opt) => {
       const isCurrent = !!currentEffort && currentEffort === opt.id;
@@ -6383,6 +6414,20 @@ export class AgentChat {
           if (this.input.value || this.attachments.length) {
             this.notice.textContent = '草稿已保留，发送后再切换推理强度。';
             this.focus();
+            return;
+          }
+          if (typeof activeHostID === 'function' && this.p?.hostID && activeHostID() !== this.p.hostID) {
+            this.notice.textContent = '请切到消息所属主机再发送';
+            return;
+          }
+          if (this.uploading) {
+            this.notice.textContent = '附件正在上传，请稍候再切换推理强度';
+            return;
+          }
+          const latestCard = this.currentCard();
+          if (!this.isComposerReady() || !deliverMessage || this.composerReplying || this.currentEngine() !== 'claude'
+            || latestCard?.state === 'working' || latestCard?.state === 'waiting' || latestCard?.compacting === true) {
+            this.notice.textContent = '当前无法切换推理强度，请等待会话就绪后重试';
             return;
           }
           this.input.value = `/effort ${opt.id}`;
@@ -6403,12 +6448,14 @@ export class AgentChat {
       h('div.chat-effort-grid', ...options));
     this.effortPopover.hidden = false;
     this.effortOpen = true;
+    this.effortBtn?.setAttribute?.('aria-expanded', 'true');
     this.bindPopoverOutsideClose();
     this.effortPopover.querySelector?.('.chat-effort-option')?.focus?.({ preventScroll: true });
   }
   closeEffortPopover(restoreFocus = false) {
     if (!this.effortOpen) return;
     this.effortOpen = false;
+    this.effortBtn?.setAttribute?.('aria-expanded', 'false');
     if (this.effortPopover) { this.effortPopover.hidden = true; this.effortPopover.replaceChildren(); }
     this.unbindPopoverOutsideClose();
     if (restoreFocus && !this.disposed) this.focus();
@@ -6544,14 +6591,17 @@ export class AgentChat {
       this.notice.textContent = `发送 Esc 失败：${e?.message || e}`;
     }
   }
-  dispose() {
+  dispose({ saveDraft = true } = {}) {
+    if (!saveDraft) this.dropDraft = true;
     this.dialogProbe?.abort(); this.dialogProbe = null;
     if (this.dialogRefreshTimer) { clearTimeout(this.dialogRefreshTimer); this.dialogRefreshTimer = null; }
     this.closeSlashMenu?.(); this.closeEffortPopover?.(false); this.unbindPopoverOutsideClose?.();
     this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
     this.editingComment = null; this.flushCommentEdit = null; this.unbindCommentEditIme?.(); this.unbindCommentEditIme = null;
     this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.unbindQuestionIme?.();
-    this.saveDraft(); this.disposed = true; this.stopRunTick?.(); this.cancelLayoutPin?.({ keepPendingRestore: true }); this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
+    if (saveDraft && !this.dropDraft) this.saveDraft();
+    else if (this.draftSaveTimer && typeof clearTimeout === 'function') { clearTimeout(this.draftSaveTimer); this.draftSaveTimer = 0; }
+    this.disposed = true; this.stopRunTick?.(); this.cancelLayoutPin?.({ keepPendingRestore: true }); this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
     this.pruneAttachmentPreviews(true);
     this.uploadFailures = []; this.uploadReady = ''; this.uploadReadyVersion = 0;
     this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval();

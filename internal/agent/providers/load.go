@@ -394,9 +394,15 @@ func (st *runState) applyStatuslineCached(m model.Manifest, u *model.Usage, now 
 		st.statuslineCache = statuslineFileCache{}
 		return
 	}
+	current := store.CurrentSession(m)
+	if st.nativeFrozen && st.claude != nil && st.claude.root.ID != "" {
+		current = st.claude.root.ID
+	}
 	stamp := taskFileStamp(info)
 	if st.statuslineCache.valid && st.statuslineCache.path == path && st.statuslineCache.stamp == stamp {
-		usage.ApplyStatus(st.statuslineCache.status, u, now)
+		if st.statuslineCache.status.MatchesSession(current) {
+			usage.ApplyStatus(st.statuslineCache.status, u, now)
+		}
 		return
 	}
 	st.statuslineCache = statuslineFileCache{}
@@ -407,7 +413,9 @@ func (st *runState) applyStatuslineCached(m model.Manifest, u *model.Usage, now 
 	if after, err := os.Stat(path); err == nil && taskFileStamp(after) == stamp {
 		st.statuslineCache = statuslineFileCache{valid: true, path: path, stamp: stamp, status: status}
 	}
-	usage.ApplyStatus(status, u, now)
+	if status.MatchesSession(current) {
+		usage.ApplyStatus(status, u, now)
+	}
 }
 
 func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, member string) (model.Snapshot, map[string]TaskMeta, bool) {

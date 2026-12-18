@@ -38,6 +38,7 @@ import { REASON_TEXT, reasonText } from './browser-reasons.js';
 import { openSettings, settingsOpen, focusSettingsSearch } from './settings.js';
 import { deferRender } from './press.js';
 import { count } from './perf.js';
+import { trackPointer } from './pointer-drag.js';
 import { publishBrowserDark, toggleBrowserDarkException } from './browser-dark.js';
 import { browserDarkExceptionItem } from './browser-dark-model.js';
 import { noteBrowserControl, setBrowserTakeoverControl, resetBrowserControl } from './control-activity.js';
@@ -669,21 +670,154 @@ class BrowserPane {
   makePreview() {
     this.previewSite = h('span.bw-preview-site');
     this.previewAction = h('span.bw-preview-action');
-    const expand = h('button.bw-preview-open', { type: 'button', title: '展开浏览器', 'aria-label': '展开浏览器',
-      onclick: () => this.expandPreview() }, globe(), this.previewSite, this.previewAction);
+    this._previewDragMoved = false;
+    const expand = h('button.bw-preview-open', {
+      type: 'button', title: '拖动移动小窗；点击展开浏览器', 'aria-label': '展开浏览器',
+      onclick: (e) => {
+        if (this._previewDragMoved) {
+          this._previewDragMoved = false;
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        this.expandPreview();
+      },
+      onkeydown: (e) => {
+        const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+        if (!delta || !this.previewBar?.offsetHeight) return;
+        const b = this.previewBounds();
+        if (!b) return;
+        e.preventDefault();
+        const step = e.shiftKey ? 40 : 12;
+        const x = Math.min(b.maxX, Math.max(b.minX, (b.sr.left - b.pr.left) + delta[0] * step));
+        const y = Math.min(b.maxY, Math.max(b.minY, (b.sr.top - b.pr.top) + delta[1] * step));
+        this.setPreviewCoords(b, x, y);
+        saveUiNow();
+        scheduleFrames();
+      },
+    }, globe(), this.previewSite, this.previewAction);
     const take = h('button.bw-preview-take', { type: 'button', hidden: !this.native, title: '展开网页，暂停 Agent 的写操作',
       onclick: () => this.expandPreview(true) }, '接管');
     this.previewBar = h('div.bw-preview-bar', expand, take,
       h('button.icon-btn', { type: 'button', title: '展开浏览器', 'aria-label': '并排查看网页', onclick: () => this.expandPreview() }, icon('maximize')),
       h('button.icon-btn', { type: 'button', title: '收起浏览器，网页在后台保持打开', 'aria-label': '收起浏览器', onclick: () => void this.hidePane() }, icon('chevronDown')));
+    this.previewBar.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !this.previewBar?.offsetHeight) return;
+      if (e.target?.closest?.('.bw-preview-take, .icon-btn')) return;
+      const b0 = this.previewBounds();
+      if (!b0) return;
+      this.endPreviewDrag?.();
+      const startX = b0.sr.left - b0.pr.left;
+      const startY = b0.sr.top - b0.pr.top;
+      const downX = e.clientX, downY = e.clientY;
+      const handle = e.target?.closest?.('.bw-preview-open') || this.previewBar;
+      let moved = false, frame = 0, latest = null;
+      const applyMove = (dx, dy) => {
+        const b = this.previewBounds() || b0;
+        const x = Math.min(b.maxX, Math.max(b.minX, startX + dx));
+        const y = Math.min(b.maxY, Math.max(b.minY, startY + dy));
+        this.setPreviewCoords(b, x, y);
+        scheduleFrames();
+      };
+      this.endPreviewDrag = trackPointer(handle, e, {
+        move: (ev) => {
+          const dx = (ev.clientX ?? downX) - downX;
+          const dy = (ev.clientY ?? downY) - downY;
+          if (!moved) {
+            if (Math.hypot(dx, dy) < 4) return;
+            moved = true;
+            this._previewDragMoved = true;
+            this.previewBar.classList.add('dragging');
+            document.body?.classList?.add('dragging');
+          }
+          latest = { dx, dy };
+          if (typeof requestAnimationFrame !== 'function') { applyMove(dx, dy); return; }
+          if (!frame) frame = requestAnimationFrame(() => {
+            frame = 0;
+            if (latest && !this.disposed) applyMove(latest.dx, latest.dy);
+          });
+        },
+        end: () => {
+          if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
+          frame = 0;
+          if (moved && latest && !this.disposed) applyMove(latest.dx, latest.dy);
+          this.previewBar.classList.remove('dragging');
+          document.body?.classList?.remove('dragging');
+          this.endPreviewDrag = null;
+          if (moved) {
+            saveUiNow();
+            scheduleFrames();
+            setTimeout(() => { this._previewDragMoved = false; }, 0);
+          }
+        },
+      });
+    });
     this.previewToggle = h('button.icon-btn.bw-preview-toggle', { type: 'button', title: '缩至会话小窗', 'aria-label': '缩至会话小窗',
       onclick: () => {
         this.compact = true;
         this.renderPreview(this.cur());
+        this.syncPreviewPosition();
         this.previewBar.querySelector('button').focus({ preventScroll: true });
       } }, icon('restore'));
     this.bar.append(this.previewToggle);
     this.compact = !!this.st.autoBrowser;
+  }
+  previewBounds() {
+    const slot = this.el?.parentElement;
+    const pair = slot?.classList?.contains('split-child') ? slot.parentElement : null;
+    if (!pair?.classList?.contains('browser-pair')) return null;
+    const pr = pair.getBoundingClientRect();
+    const sr = slot.getBoundingClientRect();
+    if (!(pr.width > 0 && pr.height > 0 && sr.width > 0 && sr.height > 0)) return null;
+    const head = pair.querySelector(':scope > .split-child:first-child > .pane-term > .pane-head');
+    const headH = head && head.offsetHeight > 0 ? head.offsetHeight : 36;
+    const minX = 8;
+    const maxX = Math.max(minX, pr.width - sr.width - 8);
+    const minY = Math.min(headH + 8, Math.max(8, pr.height - sr.height - 8));
+    const maxY = Math.max(minY, pr.height - sr.height - 8);
+    return { slot, pair, pr, sr, minX, maxX, minY, maxY };
+  }
+  setPreviewCoords(b, x, y) {
+    const rx = b.maxX > b.minX ? (x - b.minX) / (b.maxX - b.minX) : 1;
+    const ry = b.maxY > b.minY ? (y - b.minY) / (b.maxY - b.minY) : 0;
+    this.st.previewPos = { rx: Math.min(1, Math.max(0, rx)), ry: Math.min(1, Math.max(0, ry)) };
+    this.applyPreviewSlotStyle(b.slot, Math.round(x), Math.round(y));
+  }
+  applyPreviewSlotStyle(slot, x, y) {
+    if (!slot?.style) return;
+    if (this.previewSlot && this.previewSlot !== slot) this.clearPreviewSlotStyle(this.previewSlot);
+    const prev = this._placedPreview;
+    if (this.previewSlot === slot && prev && prev.x === x && prev.y === y) return;
+    this.previewSlot = slot;
+    this._placedPreview = { x, y };
+    slot.style.setProperty('--bw-preview-left', `${x}px`);
+    slot.style.setProperty('--bw-preview-top', `${y}px`);
+    slot.style.setProperty('--bw-preview-right', 'auto');
+  }
+  clearPreviewSlotStyle(slot = this.previewSlot) {
+    if (slot?.style) {
+      slot.style.removeProperty('--bw-preview-left');
+      slot.style.removeProperty('--bw-preview-top');
+      slot.style.removeProperty('--bw-preview-right');
+    }
+    if (!slot || this.previewSlot === slot) {
+      this.previewSlot = null;
+      this._placedPreview = null;
+    }
+  }
+  syncPreviewPosition() {
+    const pos = this.st?.previewPos;
+    const slot = this.el?.parentElement;
+    if (this.previewSlot && this.previewSlot !== slot) this.clearPreviewSlotStyle(this.previewSlot);
+    if (!pos || !Number.isFinite(pos.rx) || !Number.isFinite(pos.ry) || !this.el?.classList?.contains('bw-previewing')) {
+      if (this.previewSlot) this.clearPreviewSlotStyle(slot);
+      return;
+    }
+    const b = this.previewBounds();
+    if (!b) return;
+    const rx = Math.min(1, Math.max(0, pos.rx));
+    const ry = Math.min(1, Math.max(0, pos.ry));
+    this.applyPreviewSlotStyle(b.slot, Math.round(b.minX + rx * (b.maxX - b.minX)), Math.round(b.minY + ry * (b.maxY - b.minY)));
   }
   expandPreview(take = false) {
     const t = this.cur();
@@ -699,8 +833,11 @@ class BrowserPane {
       && !t.takeover && !assistance.has(t.id) && t.owner !== 'user' && !loadErrors.has(t.id)
       && !this.findUI.state.open && recording?.pane !== this.key && picking !== t.id && !this.st.detached;
     if (this.previewToggle.hidden !== !enabled) this.previewToggle.hidden = !enabled;
-    this.el.classList.toggle('bw-previewing', enabled && this.compact);
-    if (!enabled || !this.compact) return;
+    const previewing = enabled && this.compact;
+    this.el.classList.toggle('bw-previewing', previewing);
+    if (previewing) queueMicrotask(() => { if (!this.disposed) this.syncPreviewPosition(); });
+    else this.clearPreviewSlotStyle();
+    if (!previewing) return;
     // Only a host and a verb are needed here. Keep URLs, selectors and typed
     // values out of the card and its accessible labels.
     const act = activity.get(this.st.run || this.st.session || this.st.terminal);
@@ -715,6 +852,7 @@ class BrowserPane {
     if (this.compact) {
       this.compact = false;
       this.el.classList.remove('bw-previewing');
+      this.clearPreviewSlotStyle?.();
       scheduleFrames();
     }
     if (!this.st.autoBrowser) return;
@@ -1856,6 +1994,8 @@ class BrowserPane {
     }, 9000);
   }
   dispose({ closed = false, automatic = false } = {}) {
+    this.endPreviewDrag?.();
+    this.clearPreviewSlotStyle?.();
     this.groupCloseRequest?.cancel(new Error('浏览器窗格已销毁，请刷新核对关闭结果'));
     this.cancelReloadHold();
     if (this.netTimer) clearTimeout(this.netTimer);
@@ -1944,6 +2084,9 @@ function flushFrames() {
   }
   // Phase 2 (WRITE): apply toolbar visibility/labels across all panes.
   for (const item of items) if (item.toolbar) item.pane.applyToolbarForWidth(item.barWidth);
+  for (const p of bpanes.values()) {
+    if (!p.disposed && p.st?.previewPos && p.el?.classList?.contains('bw-previewing')) p.syncPreviewPosition?.();
+  }
   // Phase 3 (READ + POST): measure each pane view once and pass active rects directly to publishOverlay.
   const paneRects = [];
   for (const item of items) {
@@ -3197,7 +3340,12 @@ export function initBrowser() {
     if (e.target?.closest?.('.bw-addr-wrap, .bw-find, .bw-view')) return;
     nativeAction({ type: 'browser', hostID: workspaceHost || activeHostID(), op: 'keyboard', target: 'cancel', ws: app.wsId });
   }, true);
-  window.addEventListener('resize', () => { scheduleFrames(); });
+  window.addEventListener('resize', () => {
+    for (const p of bpanes.values()) {
+      if (!p.disposed && p.st?.previewPos && p.el?.classList?.contains('bw-previewing')) p.syncPreviewPosition?.();
+    }
+    scheduleFrames();
+  });
   const scrollAffectsBrowser = (target) => {
     if (!(target instanceof Element)) return true;
     if (target.closest('.xterm')) return false;

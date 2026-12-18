@@ -129,6 +129,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     }()
     private var control: NWConnection?
     private var controlOpener: StreamOpener?
+    private var pendingOpeners: [UUID: StreamOpener] = [:]
     private var connecting = false
     private var generation = 0
     private var controlBuffer = LineBuffer(max: 1 << 20)
@@ -354,6 +355,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     public func loomdToken(timeout: TimeInterval = 10) async throws -> String {
         let opened = try await open(GatewayHeader(op: .token, credential: credential), timeout: timeout)
         opened.connection.cancel()
+        try Task.checkCancellation()
         guard let token = opened.reply.token, token.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil else {
             throw GatewayError.protocolError("网关返回的访问口令格式不对（应为 64 位十六进制）")
         }
@@ -674,6 +676,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         channelStreams.disconnect()
         controlOpener?.cancel()
         controlOpener = nil
+        let openers = pendingOpeners
+        pendingOpeners = [:]
+        for opener in openers.values { opener.cancel() }
         connecting = false
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
@@ -940,6 +945,13 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             private let lock = NSLock()
             private var cancelled = false
             private var opener: StreamOpener?
+
+            var isCancelled: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return cancelled
+            }
+
             func set(_ o: StreamOpener?) {
                 lock.lock()
                 let cancelNow = cancelled
@@ -947,6 +959,13 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
                 lock.unlock()
                 if cancelNow { o?.cancel() }
             }
+
+            func clear() {
+                lock.lock()
+                opener = nil
+                lock.unlock()
+            }
+
             func cancel() {
                 lock.lock()
                 cancelled = true
@@ -957,21 +976,56 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             }
         }
         let box = OpenerBox()
+        let openID = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<OpenedStream, Error>) in
                 queue.async {
+                    if box.isCancelled || Task.isCancelled {
+                        c.resume(throwing: CancellationError())
+                        return
+                    }
                     if let e = self.haltError { c.resume(throwing: e); return }
-                    guard !self.stopped, self.host.transport != .tailcat || self.control != nil, let endpoint = self.endpoint else { c.resume(throwing: CancellationError()); return }
+                    if self.stopped { c.resume(throwing: CancellationError()); return }
+                    guard self.host.transport != .tailcat || self.control != nil, let endpoint = self.endpoint else {
+                        c.resume(throwing: GatewayError.network("控制连接已断开，请重试"))
+                        return
+                    }
                     let g = self.generation
                     let opener = StreamOpener.open(endpoint, header: header, queue: self.queue, timeout: timeout) { [weak self] result in
-                        guard let self, !self.stopped, g == self.generation else {
+                        box.clear()
+                        self?.pendingOpeners.removeValue(forKey: openID)
+                        if box.isCancelled {
                             if case .success(let opened) = result { opened.connection.cancel() }
-                            c.resume(throwing: CancellationError()); return
+                            c.resume(throwing: CancellationError())
+                            return
+                        }
+                        guard let self else {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            c.resume(throwing: CancellationError())
+                            return
+                        }
+                        if let e = self.haltError {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            c.resume(throwing: e)
+                            return
+                        }
+                        if self.stopped {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            c.resume(throwing: CancellationError())
+                            return
+                        }
+                        guard g == self.generation else {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            c.resume(throwing: GatewayError.network("控制连接已断开，请重试"))
+                            return
                         }
                         if case .failure(let e) = result, e.isFatal { self.halt(e) }
                         c.resume(with: result.mapError { $0 as Error })
                     }
-                    box.set(opener)
+                    if let opener {
+                        self.pendingOpeners[openID] = opener
+                        box.set(opener)
+                    }
                 }
             }
         } onCancel: {

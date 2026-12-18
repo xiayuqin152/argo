@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"loom/internal/agent/state"
+	"loom/internal/ptyd"
 )
 
 const (
@@ -112,7 +113,7 @@ func (s *Server) noteCompactWrite(id string, p *compactPending, stage error, err
 		var refused refusal
 		// A canceled guard or failed handshake precedes the first input.
 		// An uncertain write or an already pasted command keeps its receipt.
-		if stage == errAgentWaiting && (errors.As(err, &refused) || isNotSent(err) || err == context.Canceled || err == context.DeadlineExceeded) {
+		if stage == errAgentWaiting && !uncertainInput(err) && (errors.As(err, &refused) || isNotSent(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			l.compact = nil
 		}
 		return
@@ -149,44 +150,93 @@ func compactHold(u *terminalUnmanaged) string {
 
 // compactTerminal is POST /api/terminals/{id}/compact (write-own-ws).
 func (s *Server) compactTerminal(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	id := r.PathValue("id")
-	info, err := s.PTY.GetContext(r.Context(), id)
+	info, err := s.PTY.GetContext(ctx, id)
 	if err != nil {
-		fail(w, err)
+		if errors.Is(err, ctx.Err()) {
+			return
+		}
+		fail(w, markNotSent(err))
 		return
 	}
 	if agentOf(info) != nil {
-		writeError(w, http.StatusConflict, errors.New("这个会话由 Argo 托管，请刷新后使用托管会话的「现在压缩」"))
+		writeError(w, http.StatusConflict, markNotSent(errors.New("这个会话由 Argo 托管，请刷新后使用托管会话的「现在压缩」")))
 		return
 	}
-	u := s.unmanagedOf(info)
+	u, _ := terminalInputUnmanaged(s, ctx, info)
+	if ctx.Err() != nil {
+		return
+	}
 	switch {
 	case u == nil:
-		writeError(w, http.StatusConflict, errors.New("这个终端里没有识别到正在运行的 Claude Code 或 Codex"))
+		writeError(w, http.StatusConflict, markNotSent(errors.New("这个终端里没有识别到正在运行的 Claude Code 或 Codex")))
 		return
 	case !u.identity.Valid():
-		writeError(w, http.StatusConflict, errors.New("还没有确认这个 CLI 的原生会话，读不到上下文占用，没有发送压缩命令"))
+		writeError(w, http.StatusConflict, markNotSent(errors.New("还没有确认这个 CLI 的原生会话，读不到上下文占用，没有发送压缩命令")))
 		return
 	}
 	text := pasteStart + compactText + pasteEnd
-	err = s.writeTerminalInputContext(r.Context(), id, terminalInput{Data: &text, Submit: true, Guard: true, automatic: true, compact: true, origin: u.identity})
+	err = s.writeTerminalInputContext(ctx, id, terminalInput{Data: &text, Submit: true, Guard: true, automatic: true, compact: true, origin: u.identity})
+	if err == nil {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	var postPaste postPasteErr
+	pasted := errors.As(err, &postPaste)
+	if uncertainInput(err) {
+		keepAttempt(w)
+		writeError(w, http.StatusConflict, withCode(errors.New("终端写入结果未确认，请先在终端核对并手动处理，不要重复发送"), "guard"))
+		return
+	}
+	if pasted {
+		keepAttempt(w)
+		if errors.Is(err, ctx.Err()) {
+			err = guardRefusal(errAgentWaitingEnter, "请求已取消，请勿重复粘贴")
+		}
+	} else if errors.Is(err, ctx.Err()) {
+		return
+	}
 	var refused refusal
 	var held errHeld
+	var remote *ptyd.RemoteError
 	switch {
-	case err == nil:
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	case errors.As(err, &refused):
 		// The shared guard speaks of 「常用命令」; this write is not one.
-		body := map[string]string{"error": strings.Replace(refused.Error(), "常用命令没有发送", "没有发送压缩命令", 1), "code": "guard"}
-		if refused.dialog {
-			body["code"] = "dialog"
+		code := refused.code
+		if code == "" {
+			code = "guard"
 		}
-		writeJSON(w, http.StatusConflict, body)
-	case errors.As(err, &held):
+		if refused.dialog {
+			code = "dialog"
+			if refused.stage == errAgentWaitingEnter {
+				code = "dialog_enter"
+			}
+		}
+		resp := map[string]any{
+			"error": strings.Replace(refused.Error(), "常用命令没有发送", "没有发送压缩命令", 1),
+			"code":  code,
+		}
+		if !pasted && refused.stage == errAgentWaiting {
+			resp["notSent"] = true
+		}
+		writeJSON(w, http.StatusConflict, resp)
+	case errors.As(err, &held), errors.As(err, &remote) && remote.Code() == "terminal_exited":
+		if !pasted {
+			err = markNotSent(err)
+		}
 		writeError(w, http.StatusConflict, err)
 	case errors.Is(err, errWakeOrigin), errors.Is(err, errWakeClosed):
-		writeError(w, http.StatusConflict, errors.New(compactMoved))
+		if pasted {
+			writeError(w, http.StatusConflict, withCode(guardRefusal(errAgentWaitingEnter, compactMovedWhy), "guard"))
+		} else {
+			writeError(w, http.StatusConflict, markNotSent(errors.New(compactMoved)))
+		}
 	default:
-		fail(w, err)
+		if pasted {
+			writeError(w, http.StatusConflict, err)
+		} else {
+			fail(w, err)
+		}
 	}
 }

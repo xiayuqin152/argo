@@ -295,9 +295,10 @@ func (t *nativeTurn) applyClaudeLine(sessionID string, line []byte) error {
 		if err := json.Unmarshal(line, &o); err != nil {
 			return err
 		}
-		// Sidechains belong to another conversation; the registry binds the
-		// root. Never treat their answers as this CLI's completion.
-		if o["isSidechain"] != true && (str(o["sessionId"]) == "" || str(o["sessionId"]) == sessionID) {
+		// Sidechains and subagent records belong to another conversation; the
+		// registry binds the root. Never treat their answers or usage as this
+		// CLI's completion.
+		if o["isSidechain"] != true && str(o["parent_tool_use_id"]) == "" && (str(o["sessionId"]) == "" || str(o["sessionId"]) == sessionID) {
 			t.claude.applyRecord(o, &t.lead, nil, nil, time.Time{})
 			t.claudeCache(o)
 		}
@@ -311,7 +312,7 @@ func (t *nativeTurn) applyClaudeLine(sessionID string, line []byte) error {
 		}
 		return err
 	}
-	if w.IsSidechain || (w.SessionID != "" && w.SessionID != sessionID) {
+	if w.IsSidechain || w.ParentToolUseID != "" || (w.SessionID != "" && w.SessionID != sessionID) {
 		return nil
 	}
 	needFallback, err := t.claude.applyWire(&w, &t.lead, nil, nil, time.Time{})
@@ -343,7 +344,7 @@ func (t *nativeTurn) applyCodexLine(sessionID string, line []byte) error {
 }
 
 func (t *nativeTurn) claudeCacheWire(w *claudeWireRecord) {
-	if w.Type != "assistant" || w.Message == nil || w.Message.Usage == nil {
+	if w.Type != "assistant" || w.Message == nil || w.Message.Usage == nil || w.IsAPIErrorMessage || w.Message.Model == "<synthetic>" {
 		return
 	}
 	u := &t.lead.Usage
@@ -374,8 +375,9 @@ func (t *nativeTurn) claudeCacheWire(w *claudeWireRecord) {
 // result. A positive 1h write selects 1h; read-only/unspecified writes select
 // 5m. Mixed TTL prefixes and server-side cache eviction remain unknown.
 func (t *nativeTurn) claudeCache(o object) {
-	usage := obj(nested(o["message"], "usage"))
-	if str(o["type"]) != "assistant" || usage == nil {
+	msg := obj(o["message"])
+	usage := obj(msg["usage"])
+	if str(o["type"]) != "assistant" || usage == nil || o["isApiErrorMessage"] == true || str(msg["model"]) == "<synthetic>" {
 		return
 	}
 	u := &t.lead.Usage

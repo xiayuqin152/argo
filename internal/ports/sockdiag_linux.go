@@ -22,6 +22,10 @@ const (
 	inetDiagMsgLen   = 72
 )
 
+// sockDiagFamilyFn dumps one address family over NETLINK_SOCK_DIAG. Tests
+// replace it to exercise error-handling paths such as IPv6 disabled.
+var sockDiagFamilyFn = sockDiagFamily
+
 // sockDiagListeners returns every TCP listener of this user in the current
 // network namespace, keyed by socket inode.
 //
@@ -33,10 +37,10 @@ const (
 // cheap (one directory per candidate process).
 func sockDiagListeners() (map[uint64]Listen, error) {
 	out := map[uint64]Listen{}
-	if err := sockDiagFamily(unix.AF_INET, out); err != nil {
+	if err := sockDiagFamilyFn(unix.AF_INET, out); err != nil {
 		return nil, err
 	}
-	if err := sockDiagFamily(unix.AF_INET6, out); err != nil {
+	if err := sockDiagFamilyFn(unix.AF_INET6, out); err != nil {
 		if !errors.Is(err, unix.EAFNOSUPPORT) && !errors.Is(err, unix.EPROTONOSUPPORT) && !errors.Is(err, unix.ENOENT) {
 			return nil, err
 		}
@@ -101,44 +105,52 @@ func sockDiagFamilyOnce(family uint8, out map[uint64]Listen) (interrupted bool, 
 			}
 			return false, fmt.Errorf("sock_diag recv: %w", err)
 		}
-		for off := 0; off+unix.NLMSG_HDRLEN <= n; {
-			length := int(binary.NativeEndian.Uint32(buf[off:]))
-			kind := binary.NativeEndian.Uint16(buf[off+4:])
-			flags := binary.NativeEndian.Uint16(buf[off+6:])
-			if flags&unix.NLM_F_DUMP_INTR != 0 {
-				interrupted = true
-			}
-			if length < unix.NLMSG_HDRLEN || off+length > n {
-				return false, fmt.Errorf("sock_diag: 无效的 netlink 消息长度 %d", length)
-			}
-			switch kind {
-			case unix.NLMSG_DONE:
-				if !interrupted {
-					for k, v := range stage {
-						out[k] = v
-					}
+		done, err := parseSockDiagPackets(buf[:n], family, stage, &interrupted)
+		if err != nil {
+			return false, err
+		}
+		if done {
+			if !interrupted {
+				for k, v := range stage {
+					out[k] = v
 				}
-				return interrupted, nil
-			case unix.NLMSG_ERROR:
-				if length < unix.NLMSG_HDRLEN+4 {
-					return false, errors.New("sock_diag: 过短的错误消息")
-				}
-				code := int32(binary.NativeEndian.Uint32(buf[off+unix.NLMSG_HDRLEN:]))
-				if code == 0 {
-					if !interrupted {
-						for k, v := range stage {
-							out[k] = v
-						}
-					}
-					return interrupted, nil
-				}
-				return false, fmt.Errorf("sock_diag: %v", unix.Errno(-code))
-			default:
-				decodeSockDiagMsg(buf[off+unix.NLMSG_HDRLEN:off+length], family, stage)
 			}
-			off += (length + 3) &^ 3 // NLMSG_ALIGN to 4 bytes
+			return interrupted, nil
 		}
 	}
+}
+
+// parseSockDiagPackets decodes one Recvfrom buffer of netlink messages into
+// stage. It returns done=true on NLMSG_DONE or an NLMSG_ERROR ACK (code == 0).
+func parseSockDiagPackets(pkt []byte, family uint8, stage map[uint64]Listen, interrupted *bool) (done bool, err error) {
+	for off := 0; off+unix.NLMSG_HDRLEN <= len(pkt); {
+		length := int(binary.NativeEndian.Uint32(pkt[off:]))
+		kind := binary.NativeEndian.Uint16(pkt[off+4:])
+		flags := binary.NativeEndian.Uint16(pkt[off+6:])
+		if flags&unix.NLM_F_DUMP_INTR != 0 {
+			*interrupted = true
+		}
+		if length < unix.NLMSG_HDRLEN || length > len(pkt)-off {
+			return false, fmt.Errorf("sock_diag: 无效的 netlink 消息长度 %d", length)
+		}
+		switch kind {
+		case unix.NLMSG_DONE:
+			return true, nil
+		case unix.NLMSG_ERROR:
+			if length < unix.NLMSG_HDRLEN+4 {
+				return false, errors.New("sock_diag: 过短的错误消息")
+			}
+			code := int32(binary.NativeEndian.Uint32(pkt[off+unix.NLMSG_HDRLEN:]))
+			if code == 0 {
+				return true, nil
+			}
+			return false, fmt.Errorf("sock_diag: %w", unix.Errno(-code))
+		default:
+			decodeSockDiagMsg(pkt[off+unix.NLMSG_HDRLEN:off+length], family, stage)
+		}
+		off += (length + 3) &^ 3 // NLMSG_ALIGN to 4 bytes
+	}
+	return false, nil
 }
 
 // decodeSockDiagMsg reads the fixed inet_diag_msg prefix: family, state,
