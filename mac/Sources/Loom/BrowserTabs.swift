@@ -165,7 +165,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var demoStopping = false
     /// FT127-01: the session/revision last pushed to the page.
     private var demoPushed = ""
-    private var demoStarting = false
+    private var demoStartingTab: String?
+    private var demoStartGen: UInt64 = 0
+    private var demoStarting: Bool { demoStartingTab != nil }
+    private weak var demoContentController: WKUserContentController?
+    private var demoStopTimeout: Task<Void, Never>?
+    private var demoStopError: String?
     /// B-06: whether this WebKit gave the tabs 「检查元素」 and the in-app inspector.
     private var inspector: BrowserInspectorStatus = .unsupported
     /// B-04: the action outline each tab shows, and which cue may remove it.
@@ -606,8 +611,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func shutdown() {
         guard !closed else { return }
         cancelGroupCloses()
-        stopDemo()
         closed = true
+        stopDemo()
         failPendingTrackedUI(error: "浏览器窗口已关闭")
         darkMode.shutdown()
         for (url, title) in pendingTitles { _ = addressHistory.updateTitle(url: url, title: title) }
@@ -1022,7 +1027,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if let demo, demo.tab == view.tabID, !demoStopping {
             Task { @MainActor [weak self] in
                 do { try await self?.armDemo(view, session: demo) }
-                catch { self?.stopDemo(error: error.localizedDescription) }
+                catch {
+                    guard let self, self.demo === demo else { return }
+                    self.stopDemo(error: (error as? BrowserError)?.message ?? error.localizedDescription)
+                }
             }
         }
         if view.frameInfos.count > view.frames.docs.count + 200 {
@@ -1176,7 +1184,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         history.clear(view.tabID)
         if hadHistory { pushHistory(view.tabID) }
         if pick?.tab == view.tabID { stopPick() }
-        if demo?.tab == view.tabID { stopDemo() }
+        if demoStartingTab == view.tabID { cancelPendingDemoStart() }
+        if demo?.tab == view.tabID { stopDemo(closingView: view) }
         // FT119-01: the user's recording ends with the tab.
         userObserved.remove(view.tabID)
         shownProblems[view.tabID] = nil
@@ -1466,6 +1475,14 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     // MARK: User demonstration (v1.48)
 
+    private static let demoScriptMarker = "// loom-demo-active\n"
+    private static let demoStopTimeoutDuration: TimeInterval = 1.5
+
+    private func cancelPendingDemoStart() {
+        demoStartGen &+= 1
+        demoStartingTab = nil
+    }
+
     private func recordDemoNavigation(_ tab: String, url: URL) {
         guard let demo, demo.tab == tab else { return }
         do { try demo.navigation(url.absoluteString, observe: false, force: true); pushDemoProgress(demo) }
@@ -1491,27 +1508,48 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             return
         }
         stopPick()
-        demoStarting = true
+        demoStartGen &+= 1
+        let gen = demoStartGen
+        demoStartingTab = tab
         let session = BrowserDemo(tab: tab, ws: t.ws, url: view.url?.absoluteString ?? t.url)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.demoStarting = false }
+            defer {
+                if self.demoStartGen == gen {
+                    self.demoStartingTab = nil
+                }
+            }
             do {
-                guard let source = await BrowserResources.agent(), !self.closed, !view.parked,
-                      self.catalog.tab(tab)?.ws == self.visibleWorkspace else { throw BrowserError("failed", "无法启动演示录制") }
+                let source = await BrowserResources.agent()
+                guard self.demoStartGen == gen, !self.closed else { return }
+                guard let source,
+                      self.demo == nil,
+                      !self.demoStopping,
+                      self.pick == nil,
+                      self.assistance.request(tab) == nil,
+                      self.views[tab] === view,
+                      !view.parked,
+                      view.window != nil,
+                      self.catalog.tab(tab)?.ws == self.visibleWorkspace else {
+                    throw BrowserError("failed", "无法启动演示录制")
+                }
                 // Recording is a user operation, and never borrows an Agent
                 // grant. Takeover excludes the Agent's trusted native events.
                 self.setTakeover(tab, true, notify: true)
                 self.demo = session
                 let content = view.configuration.userContentController
-                content.addUserScript(WKUserScript(source: "// loom-demo-active\n" + source + "\n;__loomDemo.start('\(session.id)');0",
+                self.demoContentController = content
+                self.stripDemoUserScript(from: content)
+                content.addUserScript(WKUserScript(source: Self.demoScriptMarker + source + "\n;__loomDemo.start('\(session.id)');0",
                                                    injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Self.agentWorld))
                 try await self.armDemo(view, session: session)
                 guard self.demo === session, !self.demoStopping else { return }
                 self.pushEvent(["type": "demo", "ws": t.ws, "tab": tab, "active": true, "count": session.steps.count])
             } catch {
                 if self.demo === session { self.stopDemo(error: (error as? BrowserError)?.message ?? error.localizedDescription) }
-                else { self.pushEvent(["type": "demo", "ws": t.ws, "tab": tab, "active": false, "error": error.localizedDescription]) }
+                else if self.demoStartGen == gen, !self.closed {
+                    self.pushEvent(["type": "demo", "ws": t.ws, "tab": tab, "active": false, "error": (error as? BrowserError)?.message ?? error.localizedDescription])
+                }
             }
         }
     }
@@ -1529,9 +1567,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
               let body = message.body as? [String: Any], body["session"] as? String == demo.id,
               let token = body["token"] as? String, view.frames.docs[token] != nil else { return }
         if body["frames"] as? Bool == true {
+            guard !demoStopping else { return }
             Task { @MainActor [weak self] in
                 do { try await self?.armDemo(view, session: demo) }
-                catch { self?.stopDemo(error: (error as? BrowserError)?.message ?? error.localizedDescription) }
+                catch {
+                    guard let self, self.demo === demo else { return }
+                    self.stopDemo(error: (error as? BrowserError)?.message ?? error.localizedDescription)
+                }
             }
             return
         }
@@ -1550,32 +1592,81 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         pushEvent(demo.progress)
     }
 
-    private func stopDemo(error: String? = nil) {
-        guard let session = demo, !demoStopping else { return }
+    private func stripDemoUserScript(from content: WKUserContentController?) {
+        guard let content else { return }
+        let keep = content.userScripts.filter { !$0.source.hasPrefix(Self.demoScriptMarker) }
+        guard keep.count != content.userScripts.count else { return }
+        content.removeAllUserScripts()
+        for script in keep { content.addUserScript(script) }
+    }
+
+    private func finishDemoStop(session: BrowserDemo, error: String?) {
+        guard demo === session else { return }
+        demoStopTimeout?.cancel()
+        demoStopTimeout = nil
+        demoStopError = nil
+        demoContentController = nil
+        demo = nil
+        demoStopping = false
+        if demoReleaseAfterStop == session.tab {
+            demoReleaseAfterStop = nil
+            if !closed { setTakeover(session.tab, false, notify: true) }
+        }
+        guard !closed else { return }
+        var event: [String: Any] = ["type": "demo", "ws": session.ws, "tab": session.tab, "active": false, "demo": session.json]
+        if let error { event["error"] = error }
+        pushEvent(event)
+        page.window?.makeFirstResponder(page)
+    }
+
+    private func stopDemo(error: String? = nil, closingView: LoomBrowserView? = nil) {
+        cancelPendingDemoStart()
+        guard let session = demo else { return }
+        let content = closingView?.configuration.userContentController
+            ?? views[session.tab]?.configuration.userContentController
+            ?? demoContentController
+        stripDemoUserScript(from: content)
+        if let saved = demoContentController, saved !== content {
+            stripDemoUserScript(from: saved)
+        }
+        demoContentController = nil
+        if demoStopping {
+            if closingView != nil || closed {
+                finishDemoStop(session: session, error: error ?? demoStopError)
+            }
+            return
+        }
         demoStopping = true
-        let view = views[session.tab]
-        if let content = view?.configuration.userContentController {
-            let keep = content.userScripts.filter { !$0.source.hasPrefix("// loom-demo-active\n") }
-            content.removeAllUserScripts(); for script in keep { content.addUserScript(script) }
+        demoStopError = error
+        let view = closingView == nil ? views[session.tab] : nil
+        guard !closed,
+              let view,
+              pendingDialog(session.tab)?.blocksScript != true,
+              view.modals == 0 else {
+            finishDemoStop(session: session, error: error)
+            return
+        }
+        demoStopTimeout?.cancel()
+        demoStopTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.demoStopTimeoutDuration))
+            guard !Task.isCancelled, let self, self.demo === session else { return }
+            self.finishDemoStop(session: session, error: error ?? "页面脚本未及时响应，已保留收到的演示步骤")
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
             var failure = error
-            if let view {
-                let f = BrowserPageFrames(view: view)
-                do { for t in try await f.allTargets() { _ = try await f.agent(t, "__loomDemo.stop(); return true") } }
-                catch { failure = failure ?? "部分 frame 已离开，已保留收到的演示步骤" }
+            let f = BrowserPageFrames(view: view, check: { [weak self] in
+                guard let self, self.demo === session else { throw BrowserError.cancelled }
+            })
+            do {
+                for t in try await f.allTargets() {
+                    guard self.demo === session else { return }
+                    _ = try await f.agent(t, "__loomDemo.stop(); return true")
+                }
+            } catch {
+                failure = failure ?? "部分 frame 已离开，已保留收到的演示步骤"
             }
-            guard self.demo === session else { return }
-            self.demo = nil; self.demoStopping = false
-            if self.demoReleaseAfterStop == session.tab {
-                self.demoReleaseAfterStop = nil
-                self.setTakeover(session.tab, false, notify: true)
-            }
-            var event: [String: Any] = ["type": "demo", "ws": session.ws, "tab": session.tab, "active": false, "demo": session.json]
-            if let failure { event["error"] = failure }
-            self.pushEvent(event)
-            self.page.window?.makeFirstResponder(self.page)
+            self.finishDemoStop(session: session, error: failure)
         }
     }
 
@@ -1612,6 +1703,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     // MARK: Element pick (api.md 2026-11-02)
 
     private func startPick(_ tab: String) {
+        cancelPendingDemoStart()
         stopPick()
         guard let t = catalog.tab(tab), let view = views[tab], !view.parked, view.window != nil else {
             pushEvent(["type": "pick", "ws": visibleWorkspace, "tab": tab, "active": false, "error": "这个标签没有显示，不能选取元素"])
@@ -2022,7 +2114,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             agentGranted: !observedWorkspace.isEmpty && BrowserGrant.scope(observedWorkspace, covers: ws),
             agentActing: actors.agentRecent(id, now: DispatchTime.now().uptimeNanoseconds),
             takeover: tab?.takeover == true,
-            demoOrPick: demo?.tab == id || pick?.tab == id,
+            demoOrPick: demo?.tab == id || pick?.tab == id || demoStartingTab == id,
             renderHeld: view.reveal.active,
             downloading: downloads?.running(tab: id) == true,
             dialogOpen: view.modals > 0 || dialogs.pending(id) != nil || armedUploads[id] != nil
@@ -2338,7 +2430,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             }
         case "stop": if let tab { webView(for: tab)?.stopLoading() }
         case "activate":
-            if let demo, tab != demo.tab { stopDemo() }
+            if let activeDemoTab = demo?.tab ?? demoStartingTab, tab != activeDemoTab { stopDemo() }
             if let tab { sendUI(action: "activate", ws: ws, tab: tab) }
         case "reorder":
             if let tabs = body["tabs"] as? [String] { sendUI(action: "reorder", ws: ws, tabs: tabs) }
@@ -2923,6 +3015,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private func releaseTakeover(_ id: String, automatic: Bool = false) {
         guard assistance.request(id) == nil else { return }
         if demo?.tab == id { demoReleaseAfterStop = id; stopDemo(); return }
+        if demoStartingTab == id { cancelPendingDemoStart() }
         setTakeover(id, false, notify: true, automatic: automatic)
     }
 
@@ -2979,7 +3072,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// A help request and a demonstration recording are the user's until they
     /// end them; a release already sent waits for its acknowledgement.
     private func mayReleaseOnItsOwn(_ id: String) -> Bool {
-        guard hostReady, catalog.tab(id)?.takeover == true, assistance.request(id) == nil, demo?.tab != id else { return false }
+        guard hostReady, catalog.tab(id)?.takeover == true, assistance.request(id) == nil, demo?.tab != id, demoStartingTab != id else { return false }
         return !takeoverReleases.pending(id)
     }
 
