@@ -126,13 +126,20 @@ extension DoctorGatewayFailureTests {
             if case .ready = state { ready.fulfill() }
             if case .failed(let error) = state { XCTFail("\(error)"); ready.fulfill() }
         }
+        @Sendable func waitForPeerClose(_ conn: NWConnection) {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, complete, error in
+                if complete || error != nil {
+                    peerClosed.fulfill()
+                } else {
+                    waitForPeerClose(conn)
+                }
+            }
+        }
         listener.newConnectionHandler = { conn in
             guard peerState.accept(conn) else { conn.cancel(); return }
             conn.start(queue: queue)
             accepted.fulfill()
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 64) { _, _, complete, error in
-                if complete || error != nil { peerClosed.fulfill() }
-            }
+            waitForPeerClose(conn)
         }
         listener.start(queue: queue)
         defer {
