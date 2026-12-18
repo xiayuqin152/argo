@@ -122,8 +122,8 @@ type Server struct {
 	// RaceUsage reads a race member's session usage (FT56-04); nil leaves
 	// the comparison without it.
 	RaceUsage func(t providers.TaskMeta) (*providers.RaceUsage, error)
-	// UsageProfilesChanged refreshes model attribution after action=models;
-	// nil leaves it to the usage service's next background scan.
+	// UsageProfilesChanged refreshes model attribution after action=models or
+	// profile import; nil leaves it to the usage service's next background scan.
 	UsageProfilesChanged func()
 	// UpstreamAttention returns the current multi-session upstream burst from
 	// cached native transcripts; nil omits it from the attention snapshot.
@@ -158,7 +158,7 @@ type Server struct {
 	TerminalEnv func() []string
 	// TerminalSplit dispatches the shell-creating UI split after the shared
 	// creation route applied caller scope and any required user approval.
-	TerminalSplit func(context.Context, control.Caller, string, string) (any, error)
+	TerminalSplit func(context.Context, control.Caller, string, string, string) (any, error)
 	// TerminalNew dispatches an admitted UI new request, preserving focus/title.
 	TerminalNew func(context.Context, control.Caller, string, string, string, bool) (any, error)
 	// PathPrefix is the directory TerminalEnv puts in front of PATH (the adb

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,14 +9,20 @@ import (
 	"fmt"
 	"github.com/coder/websocket"
 	"io"
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/argocli"
 	"loom/internal/control"
+	"loom/internal/events"
+	"loom/internal/ptyd"
 	"loom/internal/server"
 	"loom/internal/uibus"
 	"loom/internal/workspace"
+	"loom/internal/workspace/workspacetest"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +30,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1734,3 +1742,321 @@ func TestWorkspaceDetailsHelpLikeValues(t *testing.T) {
 		}
 	})
 }
+
+func TestArgoCLITerminalSplitPreservesCallerWorkspace(t *testing.T) {
+	setup := func(t *testing.T, contextWS string) chan argocli.Request {
+		t.Helper()
+		cliHome(t)
+		for _, key := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+			t.Setenv(key, "")
+		}
+		srv := control.NewServer()
+		t.Cleanup(func() { srv.Close() })
+		calls := make(chan argocli.Request, 8)
+		srv.Handle("cli.context", func(_ context.Context, _ control.Request) (any, error) {
+			out := map[string]any{"run": "", "terminal": "", "task": ""}
+			if contextWS != "" {
+				out["workspace"] = contextWS
+			}
+			return out, nil
+		})
+		srv.Handle("cli.request", func(_ context.Context, req control.Request) (any, error) {
+			var p argocli.Request
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return nil, err
+			}
+			calls <- p
+			if p.Method == "GET" && strings.HasPrefix(p.Path, "/api/terminals/") {
+				ws := "ws-first"
+				if strings.Contains(p.Path, "ws=ws-second") {
+					ws = "ws-second"
+				}
+				return argocli.Response{Status: 200, Body: json.RawMessage(`{"id":"hc-1","ws":"` + ws + `"}`)}, nil
+			}
+			if p.Method == "POST" && p.Path == "/api/terminals" {
+				var body struct{ WS string }
+				if err := json.Unmarshal(p.Body, &body); err != nil {
+					return nil, err
+				}
+				if contextWS != "" && body.WS != contextWS {
+					return argocli.Response{Status: http.StatusForbidden, Body: json.RawMessage(`{"error":"cross workspace"}`)}, nil
+				}
+				return argocli.Response{Status: http.StatusAccepted, Body: json.RawMessage(`{"pending":true,"id":"appr-1"}`)}, nil
+			}
+			return argocli.Response{Status: 200, Body: json.RawMessage(`{"ok":true}`)}, nil
+		})
+		socket, err := control.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Listen(socket); err != nil {
+			t.Fatal(err)
+		}
+		return calls
+	}
+
+	t.Run("bound caller passes workspace hint to GET and POST", func(t *testing.T) {
+		calls := setup(t, "ws-second")
+		var out strings.Builder
+		if err := argoCLI([]string{"terminal", "split", "hc-1", "--direction", "down"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI(terminal split): %v", err)
+		}
+		getReq := <-calls
+		postReq := <-calls
+		if getReq.Method != "GET" || getReq.Path != "/api/terminals/hc-1?ws=ws-second" {
+			t.Fatalf("GET request = %+v, want GET /api/terminals/hc-1?ws=ws-second", getReq)
+		}
+		if postReq.Method != "POST" || postReq.Path != "/api/terminals" {
+			t.Fatalf("POST request = %+v, want POST /api/terminals", postReq)
+		}
+		var body map[string]string
+		if err := json.Unmarshal(postReq.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["ws"] != "ws-second" || body["sourceTerminal"] != "hc-1" || body["splitDirection"] != "down" {
+			t.Fatalf("POST body = %+v, want ws=ws-second sourceTerminal=hc-1 splitDirection=down", body)
+		}
+	})
+
+	t.Run("unbound caller falls back to unhinted GET", func(t *testing.T) {
+		calls := setup(t, "")
+		var out strings.Builder
+		if err := argoCLI([]string{"terminal", "split", "hc-1", "--direction", "right"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI(terminal split unbound): %v", err)
+		}
+		getReq := <-calls
+		postReq := <-calls
+		if getReq.Method != "GET" || getReq.Path != "/api/terminals/hc-1" {
+			t.Fatalf("GET request = %+v, want GET /api/terminals/hc-1", getReq)
+		}
+		var body map[string]string
+		if err := json.Unmarshal(postReq.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["ws"] != "ws-first" || body["sourceTerminal"] != "hc-1" || body["splitDirection"] != "right" {
+			t.Fatalf("POST body = %+v, want ws=ws-first sourceTerminal=hc-1 splitDirection=right", body)
+		}
+	})
+
+	t.Run("end-to-end against real server and uibus on shared project external terminal", func(t *testing.T) {
+		root := cliHome(t)
+		t.Setenv("SHELL", "/bin/false")
+		t.Cleanup(providers.WaitDetectedCLIs)
+
+		dirShared := filepath.Join(root, "shared")
+		dirOther := filepath.Join(root, "other")
+		for _, d := range []string{dirShared, dirOther} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		wsStore := workspace.OpenAt(filepath.Join(root, "workspaces.json"))
+		ws1, err := workspacetest.Create(wsStore, "ws1", []workspace.Root{{Path: dirShared, Name: "repo", Kind: workspace.KindFolder}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws2, err := wsStore.Create("ws2", ws1.ProjectID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wsOther, err := workspacetest.Create(wsStore, "ws-other", []workspace.Root{{Path: dirOther, Name: "other", Kind: workspace.KindFolder}})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := store.Create(model.Manifest{
+			Version: 1, ID: "run-ws2", Created: time.Now(), WorkspaceID: ws2.ID, CWD: dirShared,
+			Profile: model.Profile{Name: "CC", Engine: "claude"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		terms := map[string]ptyd.Info{
+			"hc-shared": {ID: "hc-shared", External: true, WS: "", CWD: dirShared, CwdNow: dirShared, Alive: true, Title: "shared"},
+			"hc-other":  {ID: "hc-other", External: true, WS: "", CWD: dirOther, CwdNow: dirOther, Alive: true, Title: "other"},
+			"t-ws2":     {ID: "t-ws2", External: false, WS: ws2.ID, CWD: dirShared, CwdNow: dirShared, Alive: true, Title: "plain-ws2"},
+		}
+		sockDir, err := os.MkdirTemp("/tmp", "cli-split-pty-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(sockDir) })
+		ptySock := filepath.Join(sockDir, "pty.sock")
+		ln, err := net.Listen("unix", ptySock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ptyWG sync.WaitGroup
+		t.Cleanup(func() {
+			ln.Close()
+			ptyWG.Wait()
+		})
+		ptyWG.Add(1)
+		go func() {
+			defer ptyWG.Done()
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				ptyWG.Add(1)
+				go func(c net.Conn) {
+					defer ptyWG.Done()
+					defer c.Close()
+					c.SetDeadline(time.Now().Add(5 * time.Second))
+					if _, _, err := ptyd.ReadFrame(c); err != nil {
+						return
+					}
+					if ptyd.WriteJSON(c, &ptyd.Response{OK: true, Version: ptyd.Version, PID: os.Getpid()}) != nil {
+						return
+					}
+					for {
+						_, data, err := ptyd.ReadFrame(c)
+						if err != nil {
+							return
+						}
+						var req ptyd.Request
+						if json.Unmarshal(data, &req) != nil {
+							return
+						}
+						switch req.Op {
+						case "get":
+							info, ok := terms[req.ID]
+							if !ok {
+								if ptyd.WriteJSON(c, ptyd.Response{Error: "terminal not found"}) != nil {
+									return
+								}
+								continue
+							}
+							if ptyd.WriteJSON(c, ptyd.Response{OK: true, Terminal: &info}) != nil {
+								return
+							}
+						default:
+							if ptyd.WriteJSON(c, ptyd.Response{OK: true}) != nil {
+								return
+							}
+						}
+					}
+				}(conn)
+			}
+		}()
+
+		s, err := server.New("split-test", wsStore, &ptyd.Client{Socket: ptySock}, nil, "/bin/false")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+
+		bus := uibus.New(wsStore)
+		bus.Timeout = 2 * time.Second
+		bus.TerminalWS = s.TerminalWorkspace
+		bus.TerminalWSFor = s.TerminalWorkspaceFor
+		s.TerminalSplit = bus.SplitTerminal
+
+		busMux := http.NewServeMux()
+		bus.Register(busMux)
+		postAck := func(ack uibus.Ack) {
+			b, _ := json.Marshal(ack)
+			req := httptest.NewRequest(http.MethodPost, "/api/ui/ack", bytes.NewReader(b))
+			req.Header.Set("Content-Type", "application/json")
+			busMux.ServeHTTP(httptest.NewRecorder(), req)
+		}
+
+		ws1Ev := make(chan uibus.Event, 8)
+		ws2Ev := make(chan uibus.Event, 8)
+		sinkOf := func(ch chan uibus.Event) events.Sink {
+			return cliTestEventSink{ch: ch}
+		}
+		sub1, err := bus.Open(events.Request{WS: ws1.ID}, sinkOf(ws1Ev))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sub1.Close)
+		sub2, err := bus.Open(events.Request{WS: ws2.ID}, sinkOf(ws2Ev))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sub2.Close)
+
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
+		dispatched := make(chan uibus.Event, 8)
+		for _, ch := range []chan uibus.Event{ws1Ev, ws2Ev} {
+			go func(eventsCh chan uibus.Event) {
+				for {
+					select {
+					case <-done:
+						return
+					case ev := <-eventsCh:
+						dispatched <- ev
+						postAck(uibus.Ack{ID: ev.ID, OK: true})
+					}
+				}
+			}(ch)
+		}
+
+		ctrl := control.NewServer()
+		s.RegisterCLIControl(ctrl)
+		t.Cleanup(func() { ctrl.Close() })
+		socket, err := control.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.Listen(socket); err != nil {
+			t.Fatal(err)
+		}
+
+		// Managed Agent in non-first workspace ws2 splitting hc-shared gets 202 approval (not 403).
+		t.Setenv("LOOM_RUN_ID", "run-ws2")
+		t.Setenv("LOOM_TERMINAL_ID", "")
+		t.Setenv("LOOM_TASK_ID", "")
+		var out strings.Builder
+		if err := argoCLI([]string{"terminal", "split", "hc-shared", "--direction", "right"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("ws2 Agent argo-cli terminal split hc-shared failed: %v (out=%s)", err, out.String())
+		}
+		var receipt struct {
+			Pending bool   `json:"pending"`
+			ID      string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(out.String()), &receipt); err != nil || !receipt.Pending || receipt.ID == "" {
+			t.Fatalf("ws2 Agent split output = %q (%v), want pending approval receipt", out.String(), err)
+		}
+
+		// Cross-project external terminal hc-other is still rejected with 403 for ws2 Agent.
+		out.Reset()
+		if err := argoCLI([]string{"terminal", "split", "hc-other", "--direction", "right"}, strings.NewReader(""), &out, io.Discard); err == nil || !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), wsOther.ID) {
+			t.Fatalf("ws2 Agent splitting hc-other: err=%v out=%q, want 403 mentioning %s", err, out.String(), wsOther.ID)
+		}
+
+		// Plain user in ws2 terminal splitting hc-shared dispatches directly to ws2 (never ws1).
+		t.Setenv("LOOM_RUN_ID", "")
+		t.Setenv("LOOM_TERMINAL_ID", "t-ws2")
+		out.Reset()
+		if err := argoCLI([]string{"terminal", "split", "hc-shared", "--direction", "down"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("ws2 plain user argo-cli terminal split hc-shared failed: %v", err)
+		}
+		select {
+		case ev := <-dispatched:
+			if ev.Op != "terminal.split" || ev.WS != ws2.ID || ev.TargetTerminal != "hc-shared" || ev.Direction != "down" {
+				t.Fatalf("dispatched split event = %+v, want WS=%s TargetTerminal=hc-shared Direction=down", ev, ws2.ID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for dispatched terminal.split event")
+		}
+	})
+}
+
+type cliTestEventSink struct {
+	ch chan uibus.Event
+}
+
+func (f cliTestEventSink) Send(data []byte) bool {
+	var ev uibus.Event
+	if json.Unmarshal(data, &ev) == nil && ev.Type == "ui" {
+		f.ch <- ev
+	}
+	return true
+}
+
+func (cliTestEventSink) End(string, string) {}

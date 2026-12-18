@@ -263,7 +263,14 @@ func (s *Server) profilesSection() configSection {
 				}
 				list = append(list, p)
 			}
-			return providers.ImportProfiles(list)
+			if err := providers.ImportProfiles(list); err != nil {
+				return err
+			}
+			if s.UsageProfilesChanged != nil {
+				s.UsageProfilesChanged()
+			}
+			s.StartAutoAliases()
+			return nil
 		}}
 }
 

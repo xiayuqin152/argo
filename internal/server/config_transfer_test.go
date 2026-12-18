@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
@@ -668,6 +669,10 @@ func TestConfigTransferLegacyAlias(t *testing.T) {
 		return
 	}
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("SHELL", "/bin/false")
+	t.Cleanup(providers.WaitDetectedCLIs)
 	path, err := providers.ConfigPath()
 	if err != nil {
 		t.Fatal(err)
@@ -679,6 +684,7 @@ func TestConfigTransferLegacyAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{}
+	t.Cleanup(s.bg.Wait)
 	plan := func(entries ...configxfer.Entry) configPlan {
 		t.Helper()
 		m := configxfer.Machine{Sections: map[string][]configxfer.Entry{"profiles": entries}}
@@ -724,12 +730,18 @@ func TestConfigTransferKeepsAliasAndFileOverrides(t *testing.T) {
 		return
 	}
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("SHELL", "/bin/false")
+	t.Cleanup(providers.WaitDetectedCLIs)
 	path, err := providers.ConfigPath()
 	if err != nil {
 		t.Fatal(err)
 	}
 	write(t, path, `{"profiles":[{"command":"persona","alias":true,"hidden":true},{"command":"persona","args":["--model","file"]}]}`)
-	sec := (&Server{}).profilesSection()
+	s := &Server{}
+	t.Cleanup(s.bg.Wait)
+	sec := s.profilesSection()
 	entries, _, err := sec.export()
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("export: %+v, %v", entries, err)
@@ -1743,5 +1755,126 @@ func TestConfigTransferSecretFilterCoversRedactPatterns(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestConfigImportProfilesRefreshesUsageAndAutoAliases(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newHandlerEnv(t, New)
+	bin := filepath.Join(e.home, "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	wrapperPath := filepath.Join(bin, "claude-work")
+	write(t, wrapperPath, "#!/bin/sh\nexit 0\n")
+	if err := os.Chmod(wrapperPath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("LOOM_CLI_PATH", bin)
+	t.Cleanup(providers.WaitDetectedCLIs)
+
+	reloads := 0
+	e.s.UsageProfilesChanged = func() { reloads++ }
+
+	stateDir, err := paths.StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasesPath := filepath.Join(stateDir, "shell", "auto-aliases.sh")
+	write(t, aliasesPath, "# pre-import stale aliases\n")
+
+	importProfile := func(p model.Profile, overwrite bool, wantApplied int) {
+		t.Helper()
+		entry, err := entryOf(providers.ProfileID(p), p.Command, p, profilePaths(p)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := configxfer.Machine{
+			Host:     "other-host",
+			Sections: map[string][]configxfer.Entry{"profiles": {entry}},
+		}
+		var prev struct {
+			Sections []previewSection `json:"sections"`
+		}
+		e.api(http.MethodPost, "/api/config/import/preview", map[string]any{"machine": m}, &prev)
+		if len(prev.Sections) != 1 || prev.Sections[0].ID != "profiles" {
+			t.Fatalf("preview sections = %+v", prev.Sections)
+		}
+		var res importResult
+		e.api(http.MethodPost, "/api/config/import", map[string]any{
+			"machine": m,
+			"apply":   map[string]any{"profiles": map[string]bool{"overwrite": overwrite}},
+			"tokens":  map[string]string{"profiles": prev.Sections[0].Token},
+		}, &res)
+		if len(res.Results) != 1 || res.Results[0].Status != "done" || len(res.Results[0].Applied) != wantApplied {
+			t.Fatalf("import result = %+v, want %d applied", res.Results, wantApplied)
+		}
+	}
+	waitAliases := func(desc string, match func(string) bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		var last string
+		for time.Now().Before(deadline) {
+			if b, err := os.ReadFile(aliasesPath); err == nil {
+				last = string(b)
+				if match(last) {
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for auto-aliases.sh (%s):\n%s", desc, last)
+	}
+
+	// 1. Importing a custom bare-command wrapper with models attribution notifies usage and rewrites auto-aliases.sh.
+	work := model.Profile{
+		Name:    "Work CC",
+		Engine:  "claude",
+		Command: "claude-work",
+		Models:  []string{"claude-sonnet-work"},
+	}
+	importProfile(work, false, 1)
+	if reloads != 1 {
+		t.Fatalf("UsageProfilesChanged calls = %d, want 1", reloads)
+	}
+	waitAliases("include claude-work", func(script string) bool {
+		return strings.Contains(script, "__argo_install_auto_alias 'claude-work' 0")
+	})
+
+	// 2. Re-importing an identical profile applies nothing and must not spuriously invoke UsageProfilesChanged.
+	importProfile(work, false, 0)
+	if reloads != 1 {
+		t.Fatalf("unchanged import unexpectedly invoked UsageProfilesChanged: %d", reloads)
+	}
+
+	// 3. Overwriting with hidden=true refreshes usage and removes claude-work from auto-aliases.sh.
+	hidden := work
+	hidden.Hidden = true
+	importProfile(hidden, true, 1)
+	if reloads != 2 {
+		t.Fatalf("UsageProfilesChanged calls after hide import = %d, want 2", reloads)
+	}
+	waitAliases("remove hidden claude-work", func(script string) bool {
+		return !strings.Contains(script, "__argo_install_auto_alias 'claude-work'")
+	})
+
+	// 4. Failed profile import (invalid profile engine) must not invoke UsageProfilesChanged.
+	invalidProfile := model.Profile{
+		Name:    "Broken CC",
+		Engine:  "invalid-engine",
+		Command: "claude-broken",
+	}
+	entry, err := entryOf(providers.ProfileID(invalidProfile), invalidProfile.Name, invalidProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.profilesSection().apply([]configxfer.Entry{entry}); err == nil {
+		t.Fatal("expected invalid profile import to fail")
+	}
+	if reloads != 2 {
+		t.Fatalf("failed import unexpectedly invoked UsageProfilesChanged: %d, want 2", reloads)
 	}
 }

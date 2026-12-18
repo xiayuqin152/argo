@@ -104,7 +104,17 @@ func argoTerminalUI(args []string, stdout, stderr io.Writer) error {
 		p.Title = *title
 	}
 	if action == "split" {
-		raw, err := argoRequest("GET", "/api/terminals/"+url.PathEscape(p.ID), nil)
+		var current struct {
+			Workspace string `json:"workspace"`
+		}
+		if err := argoControl("cli.context", nil, &current); err != nil {
+			return err
+		}
+		endpoint := "/api/terminals/" + url.PathEscape(p.ID)
+		if current.Workspace != "" {
+			endpoint += "?ws=" + url.QueryEscape(current.Workspace)
+		}
+		raw, err := argoRequest("GET", endpoint, nil)
 		if err != nil {
 			return err
 		}
