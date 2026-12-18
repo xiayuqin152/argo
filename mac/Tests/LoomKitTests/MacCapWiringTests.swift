@@ -162,6 +162,9 @@ final class MacCapWiringTests: XCTestCase {
 
         let revokePhone = try LoomSource.slice(channels, from: "func revokePhone()", to: "\n}\n")
         XCTAssertTrue(revokePhone.contains("let pendingPhone = pending.compactMap"), revokePhone)
+        let savedCatch = try LoomSource.slice(revokePhone, from: "savedPhone = try service.saved()", to: "for name in Set(pendingPhone)")
+        XCTAssertTrue(savedCatch.contains("active.removeAll()"), savedCatch)
+        XCTAssertTrue(savedCatch.contains("service.revoke()"), savedCatch)
         XCTAssertTrue(revokePhone.contains("Set(pendingPhone).union(savedPhone)"), revokePhone)
         XCTAssertTrue(revokePhone.contains("active[name] = nil"), revokePhone)
         XCTAssertTrue(revokePhone.contains("try service.close(name)"), revokePhone)

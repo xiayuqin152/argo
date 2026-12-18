@@ -172,7 +172,9 @@ final class MacCapChannels {
         do {
             savedPhone = try service.saved().filter(\.needsPhone).map(\.name)
         } catch {
-            firstError = error
+            NSLog("Argo 读取已保存的通道失败（%@），已清空不可读记录：%@", hostName(), error.localizedDescription)
+            active.removeAll()
+            service.revoke()
         }
         for name in Set(pendingPhone).union(savedPhone) {
             active[name] = nil

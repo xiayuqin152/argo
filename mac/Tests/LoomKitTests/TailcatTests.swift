@@ -534,6 +534,33 @@ final class TailcatTests: XCTestCase {
         XCTAssertTrue(pairFn.contains("opened.connection.cancel()"), pairFn)
     }
 
+    func testHostEditorEditPrewriteValidationWiring() throws {
+        let editor = try LoomSource.read("HostEditor.swift")
+        XCTAssertFalse(editor.contains("TailcatCredentialStore.save("),
+                       "HostEditor must not write Tailcat credentials before HostStore.saveEdit validates")
+        XCTAssertFalse(editor.contains("TailcatCredentialStore.read("),
+                       "HostEditor must delegate existing Tailcat credential checks to HostStore.saveEdit")
+        XCTAssertTrue(editor.contains("try HostStore.shared.saveEdit(host, tailcatAddress: tailcatAddress)"), editor)
+
+        let store = try LoomSource.read("HostStore.swift")
+        let saveEdit = try LoomSource.slice(store, from: "func saveEdit(", to: "/// Stores a fresh pairing:")
+        XCTAssertTrue(saveEdit.contains("tailcatAddress: String? = nil"), saveEdit)
+        let writableIdx = try XCTUnwrap(saveEdit.range(of: "try archive.requireWritable()")).lowerBound
+        let validateIdx = try XCTUnwrap(saveEdit.range(of: "try named.validate()")).lowerBound
+        let clashIdx = try XCTUnwrap(saveEdit.range(of: "HostNames.clash(named, in: hosts)")).lowerBound
+        let tcValidIdx = try XCTUnwrap(saveEdit.range(of: "TailcatCode.validAddress(tailcatAddress)")).lowerBound
+        let tcSaveIdx = try XCTUnwrap(saveEdit.range(of: "try TailcatCredentialStore.save(tailcatAddress, for: named.id)")).lowerBound
+        let tcReadIdx = try XCTUnwrap(saveEdit.range(of: "TailcatCredentialStore.read(named.id) == nil")).lowerBound
+        let hostSaveIdx = try XCTUnwrap(saveEdit.range(of: "try save(named)")).lowerBound
+        XCTAssertLessThan(writableIdx, tcSaveIdx)
+        XCTAssertLessThan(validateIdx, tcSaveIdx)
+        XCTAssertLessThan(clashIdx, tcSaveIdx)
+        XCTAssertLessThan(tcValidIdx, tcSaveIdx)
+        XCTAssertLessThan(tcSaveIdx, hostSaveIdx)
+        XCTAssertLessThan(clashIdx, tcReadIdx)
+        XCTAssertLessThan(tcReadIdx, hostSaveIdx)
+    }
+
     #if canImport(Network)
     func testGatewayPairingPairCancelsPromptlyAgainstSilentListener() async throws {
         let queue = DispatchQueue(label: "test.gateway.pair.cancel")

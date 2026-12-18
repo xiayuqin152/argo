@@ -210,18 +210,22 @@ public final class MacCapChannelService {
         key = "loom.maccap.channels.\(host.uuidString)"
     }
 
+    private static func decodeSaved(_ data: Data) throws -> [String: MacCapChannelSpec] {
+        let saved = try JSONDecoder().decode([MacCapChannelSpec].self, from: data)
+        guard saved.count <= 32 else { throw MacCapError(.failed, "保存的通道超过 32 条") }
+        var next: [String: MacCapChannelSpec] = [:]
+        for spec in saved {
+            try spec.validate()
+            guard next[spec.name] == nil else { throw MacCapError(.failed, "保存的通道名称重复") }
+            next[spec.name] = spec
+        }
+        return next
+    }
+
     private func load() throws {
         guard !loaded else { return }
         if let data = defaults.data(forKey: key) {
-            let saved = try JSONDecoder().decode([MacCapChannelSpec].self, from: data)
-            guard saved.count <= 32 else { throw MacCapError(.failed, "保存的通道超过 32 条") }
-            var next: [String: MacCapChannelSpec] = [:]
-            for spec in saved {
-                try spec.validate()
-                guard next[spec.name] == nil else { throw MacCapError(.failed, "保存的通道名称重复") }
-                next[spec.name] = spec
-            }
-            specs = next
+            specs = try Self.decodeSaved(data)
         }
         loaded = true
     }
@@ -295,11 +299,14 @@ public final class MacCapChannelService {
 
     public static func revokeSavedPhone(host: UUID, defaults: UserDefaults = .standard) {
         let hostKey = "loom.maccap.channels.\(host.uuidString)"
-        guard let data = defaults.data(forKey: hostKey),
-              let saved = try? JSONDecoder().decode([MacCapChannelSpec].self, from: data) else { return }
-        let kept = saved.filter { !$0.needsPhone }.sorted { $0.name < $1.name }
+        guard let data = defaults.data(forKey: hostKey) else { return }
+        guard let decoded = try? decodeSaved(data) else {
+            revokeSaved(hostKey: hostKey, defaults: defaults)
+            return
+        }
+        let kept = decoded.values.filter { !$0.needsPhone }.sorted { $0.name < $1.name }
         if kept.isEmpty {
-            defaults.removeObject(forKey: hostKey)
+            revokeSaved(hostKey: hostKey, defaults: defaults)
         } else if let encoded = try? JSONEncoder().encode(kept) {
             defaults.set(encoded, forKey: hostKey)
         }

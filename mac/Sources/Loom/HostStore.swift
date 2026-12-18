@@ -108,6 +108,30 @@ final class HostStore: ObservableObject {
         hosts = saved
     }
 
+    /// Saves edits to a paired host: validates archive writability, host fields,
+    /// name clash and any Tailcat address before touching the credential store,
+    /// then persists credentials before saving the host.
+    func saveEdit(_ host: LoomHost, tailcatAddress: String? = nil) throws {
+        try archive.requireWritable()
+        var named = host
+        named.name = named.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !named.isLocal {
+            try named.validate()
+        }
+        if let other = HostNames.clash(named, in: hosts) { throw LoomError.message(HostNames.clashMessage(other.displayName)) }
+        if let tailcatAddress {
+            guard !named.isLocal && named.transport == .tailcat && TailcatCode.validAddress(tailcatAddress) else {
+                throw LoomError.message("内部错误：Tailcat 凭据格式不对")
+            }
+            try TailcatCredentialStore.save(tailcatAddress, for: named.id)
+        } else if !named.isLocal && named.transport == .tailcat {
+            if try TailcatCredentialStore.read(named.id) == nil {
+                throw LoomError.message("请粘贴 argo tailcat code 的连接码")
+            }
+        }
+        try save(named)
+    }
+
     /// Stores a fresh pairing: validates archive writability, host fields, name
     /// clash and any Tailcat address before touching the credential store, then
     /// persists credentials before saving the host so a host is never saved
