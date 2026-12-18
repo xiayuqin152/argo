@@ -793,6 +793,13 @@ func (s *Server) resolveExternalTerminalReadOnly(info ptyd.Info, preferredWS str
 // adopted external terminals without triggering workspace migrations or
 // statefile warnings.
 func (s *Server) TerminalWorkspace(id string) (string, error) {
+	return s.TerminalWorkspaceFor(id, "")
+}
+
+// TerminalWorkspaceFor returns the workspace bound to terminal id, breaking
+// equal-depth external terminal ties in favor of preferredWS when set, without
+// triggering workspace migrations or statefile warnings.
+func (s *Server) TerminalWorkspaceFor(id, preferredWS string) (string, error) {
 	if s == nil || s.PTY == nil {
 		return "", errors.New("Argo 正在启动，终端信息尚不可用")
 	}
@@ -800,7 +807,7 @@ func (s *Server) TerminalWorkspace(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return s.resolveExternalTerminalReadOnly(t, "").WS, nil
+	return s.resolveExternalTerminalReadOnly(t, preferredWS).WS, nil
 }
 
 // setupSummaryCache shares setup and process metadata within one listing.
@@ -1162,6 +1169,17 @@ func (s *Server) searchWorkspaces(ctx context.Context, ids []string, opts ptyd.S
 		if list, err := s.PTY.List(); err == nil {
 			var matcher externalWorkspaceMatcher
 			matcherReady := false
+			preferredWS := ""
+			var idSet map[string]bool
+			if len(ids) > 0 {
+				preferredWS = ids[0]
+			}
+			if len(ids) > 1 {
+				idSet = make(map[string]bool, len(ids))
+				for _, id := range ids {
+					idSet[id] = true
+				}
+			}
 			for _, info := range list {
 				if !info.External || info.WS != "" {
 					continue
@@ -1170,7 +1188,15 @@ func (s *Server) searchWorkspaces(ctx context.Context, ids []string, opts ptyd.S
 					matcher = s.newExternalWorkspaceMatcher()
 					matcherReady = true
 				}
-				resolved := matcher.resolve(info, "")
+				resolved := matcher.resolve(info, preferredWS)
+				if len(ids) > 1 && resolved.WS != "" && !idSet[resolved.WS] {
+					for _, cand := range ids[1:] {
+						if alt := matcher.resolve(info, cand); alt.WS == cand {
+							resolved = alt
+							break
+						}
+					}
+				}
 				if resolved.WS == "" {
 					continue
 				}

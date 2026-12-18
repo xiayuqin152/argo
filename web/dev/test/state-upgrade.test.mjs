@@ -37,7 +37,7 @@ function shellFold(posts, base = {}) {
 }
 const userKeys = (ls) => Object.fromEntries(Object.entries(ls).filter(([k]) => mirroredKey(k)));
 const a2UserKeys = userKeys(A2.localStorage);
-const perHost = ['loom.sidebar.projects.collapsed', 'loom.sidebar.workspaces.collapsed', 'loom.ctxMru', 'loom.agent.recent', 'loom.race.recent', 'loom.fork.recent', 'loom.review.last', 'loom.review.cli', 'loom.automation.notices', 'loom.scheduled.notices'];
+const perHost = ['loom.sidebar.projects.collapsed', 'loom.sidebar.workspaces.collapsed', 'loom.ctxMru', 'loom.agent.recent', 'loom.race.recent', 'loom.fork.recent', 'loom.review.last', 'loom.review.cli', 'loom.automation.notices', 'loom.scheduled.notices', 'loom.selfNotes'];
 function scopedKey(key, host = 'self') {
   if (perHost.includes(key) || ['loom.lastWs', 'loom.layout.lastWs.savedAt'].includes(key)) return key + '.' + host;
   for (const prefix of ['loom.ws.', 'loom.layout.savedAt.', 'loom.closed.', 'loom.restore.']) {

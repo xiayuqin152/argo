@@ -769,7 +769,7 @@ function openPaneMenu(pane, anchor) {
   const takeover = takeoverItem(pane);
   if (takeover) items.push(takeover);
   for (const fn of paneMenuItems) { const it = fn(pane); if (it) items.push(it); }
-  const notify = agentNotifyItems(pane.agent?.run, pane.ws);
+  const notify = agentNotifyItems(pane.agent?.run, pane.ws, { hostID: pane.hostID, card: a });
   if (items.length && notify.length) items.push('-');
   items.push(...notify);
   if (pane.agent) { if (notify.length) items.push('-'); items.push(...agentBudgetItems(pane.agent.run, { anchor: pane.moreBtn, hostID: pane.hostID, ws: pane.ws, card: a })); }
@@ -801,7 +801,7 @@ class TerminalPane {
     // WOW-06: 「上游出错」「等你回答」「退出码 1」 beside the CLI name; a click
     // opens the session info at its error or question block.
     this.stateChip = h('button.pane-agent-state', { type: 'button', hidden: true, 'aria-label': '查看 Agent 状态详情',
-      onclick: () => bus.emit('agent-session-view', { run: this.agent?.run, view: this.stateChip.dataset.kind === 'waiting' ? 'ask' : 'error' }) });
+      onclick: () => bus.emit('agent-session-view', { run: this.agent?.run, hostID: this.hostID, ws: this.ws, ctx: this.ctx, view: this.stateChip.dataset.kind === 'waiting' ? 'ask' : 'error' }) });
     // CLI-8: the CLI's current native model (a wrapper's real model).
     this.modelEl = h('span.pane-model', { hidden: true });
     this.tagEl = h('span.pane-tag', { hidden: true });
@@ -2110,6 +2110,13 @@ class TerminalPane {
   // The operation badge of the repository holding this pane's directory.
   // Rebuilt only when its text changes; true when it did.
   updateGitOp() {
+    if (!hostFocused(this.hostID) || (this.ws && this.ws !== app.wsId)) {
+      if (!this.gitOpKey) return false;
+      this.gitOpKey = '';
+      this.gitOpEl.replaceChildren();
+      this.gitOpEl.hidden = true;
+      return true;
+    }
     const ctx = contextOf(app.ws, this.info.cwdNow || this.info.cwd || '');
     const root = ctx ? ctx.slice('root:'.length) : '';
     const op = root ? app.git.get(root)?.op : null;
@@ -2542,7 +2549,7 @@ class TerminalPane {
     try {
       let t;
       try { t = await apiFor(this.hostID).terminal(this.id); } catch (e) { toastError('重新连接失败：', e, { context: failureContext({ hostID: this.hostID, workspace: this.info.ws, terminal: this.info.id }) }); return false; }
-      if (panes.get(key) !== this) return false;
+      if (paneOf(this.id, this.hostID) !== this) return false;
       Object.assign(this.info, t);
       this.info.remote = t.remote; this.info.remoteEnded = t.remoteEnded;
       const blocks = this.blockList();
@@ -4901,7 +4908,7 @@ export function initTerminals(area) {
   register('resetAgentState', {
     title: '重置 Agent 状态', icon: 'refresh', category: 'Agent',
     enabled: () => !!focusedPane()?.agent,
-    run: () => { const p = focusedPane(); if (!p?.agent) return false; bus.emit('agent-reset', p.agent.run); return true; },
+    run: () => { const p = focusedPane(); if (!p?.agent) return false; bus.emit('agent-reset', { run: p.agent.run, hostID: p.hostID, wsID: p.ws }); return true; },
   });
   // Keyboard entry point for the Agent conversation rail. The terminal owns
   // Tab, so the command palette (Ctrl+Shift+P) is the reliable way to reach
@@ -4923,7 +4930,10 @@ export function initTerminals(area) {
   });
   // v1.41. On non-Mac the second spec (Ctrl+Alt+Shift+T) is the displayed one,
   // so ⌘⇧T and Ctrl+Alt+Shift+T both reopen without conflicting with Ctrl+Shift+T.
-  registerAgentNotifyCommands(() => focusedPane()?.agent?.run);
+  registerAgentNotifyCommands(() => {
+    const p = focusedPane();
+    return p?.agent?.run ? { run: p.agent.run, hostID: p.hostID, ws: p.ws } : null;
+  });
   // FT130-01: the Agent on screen, renamed in its tab like a terminal.
   register('renameAgent', {
     title: '重命名当前 Agent', icon: 'edit', category: 'Agent',
@@ -8150,7 +8160,7 @@ function tabMenu(x, y, tab, p) {
     p.agent ? { label: '查看会话信息', icon: 'agents', onClick: () => bus.emit('open-agent', p.agent.run) } : null,
     p.agent ? interruptItem(app.agents.get(p.agent.run)) : null,
     p.agent ? restartItem(app.agents.get(p.agent.run)) : null,
-    p.agent ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', p.agent.run) } : null,
+    p.agent ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', { run: p.agent.run, hostID: p.hostID, wsID: p.ws }) } : null,
     agentPlan(p) ? { label: `查看计划（${chipText(agentPlan(p))}）`, icon: 'task', onClick: () => showPlanOf(p) } : null,
     '-',
     p.kind === 'terminal' ? { label: '复制当前目录', icon: 'copy', onClick: () => copyText(p.info.cwdNow || p.info.cwd, '已复制当前目录') } : null,

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -526,11 +527,17 @@ func doctorHasFeature(help, feature string) bool {
 	return re.MatchString(help)
 }
 
-type doctorOutput struct{ bytes.Buffer }
+type doctorOutput struct {
+	// Embedding bytes.Buffer would let io.Copy bypass Write via ReadFrom.
+	buf bytes.Buffer
+}
+
+func (b *doctorOutput) Len() int       { return b.buf.Len() }
+func (b *doctorOutput) String() string { return b.buf.String() }
 
 func (b *doctorOutput) Write(p []byte) (int, error) {
-	if room := (64 << 10) - b.Len(); room > 0 {
-		b.Buffer.Write(p[:min(len(p), room)])
+	if room := (64 << 10) - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(len(p), room)])
 	}
 	return len(p), nil
 }
@@ -538,24 +545,124 @@ func (b *doctorOutput) Write(p []byte) (int, error) {
 // doctorProbeTimeout bounds each --version / --help run.
 const doctorProbeTimeout = 5 * time.Second
 
+// Test hooks for verifying that doctor CLI probe process-group signals are
+// never sent after cmd.Wait has reaped the session leader PID.
+var (
+	doctorProbeGrace       = time.Second
+	killDoctorProcessGroup = func(pid int, sig syscall.Signal) error {
+		return syscall.Kill(-pid, sig)
+	}
+	waitDoctorCmd = func(cmd *exec.Cmd) error {
+		return cmd.Wait()
+	}
+)
+
+type doctorProcessGroup struct {
+	mu     sync.Mutex
+	pid    int
+	reaped bool
+}
+
+func (g *doctorProcessGroup) signal(sig syscall.Signal) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	_ = killDoctorProcessGroup(g.pid, sig)
+}
+
+func (g *doctorProcessGroup) finishAndRelease(killRemaining bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped {
+		return
+	}
+	if killRemaining && g.pid > 0 {
+		_ = killDoctorProcessGroup(g.pid, syscall.SIGKILL)
+	}
+	g.reaped = true
+}
+
+func waitDoctorProbe(ctx context.Context, cmd *exec.Cmd, group *doctorProcessGroup) (err error, canceled bool) {
+	if !hasWaitChildExitNoReap {
+		done := make(chan error, 1)
+		go func() {
+			werr := waitDoctorCmd(cmd)
+			group.finishAndRelease(false)
+			done <- werr
+		}()
+		select {
+		case err = <-done:
+			return err, false
+		case <-ctx.Done():
+			if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+				group.signal(syscall.SIGTERM)
+			}
+			grace := time.NewTimer(doctorProbeGrace)
+			select {
+			case err = <-done:
+				grace.Stop()
+				return err, true
+			case <-grace.C:
+				if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+					group.signal(syscall.SIGKILL)
+				}
+				return <-done, true
+			}
+		}
+	}
+	exited := make(chan error, 1)
+	go func() {
+		_, werr := waitChildExitNoReap(group.pid)
+		exited <- werr
+	}()
+	var waitNoReapErr error
+	select {
+	case waitNoReapErr = <-exited:
+	case <-ctx.Done():
+		canceled = true
+		// SIGTERM first: wrapper scripts write per-run settings (with keys) and
+		// remove them in an EXIT trap, which SIGKILL would skip.
+		group.signal(syscall.SIGTERM)
+		grace := time.NewTimer(doctorProbeGrace)
+		select {
+		case waitNoReapErr = <-exited:
+			grace.Stop()
+		case <-grace.C:
+			group.signal(syscall.SIGKILL)
+			waitNoReapErr = <-exited
+		}
+	}
+	// While the session leader PID is still an unreaped zombie pinning PGID pid,
+	// terminate any remaining group members on cancellation and disable further
+	// group signals before cmd.Wait reaps pid.
+	group.finishAndRelease(canceled && waitNoReapErr == nil)
+	return waitDoctorCmd(cmd), canceled
+}
+
 func doctorCLIOutput(parent context.Context, path string, arg string) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, doctorProbeTimeout)
 	defer cancel()
-	cmd := providers.CLIProbeCommand(ctx, path, arg)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	cmd := providers.CLIProbeCommand(context.Background(), path, arg)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	// SIGTERM first: wrapper scripts write per-run settings (with keys) and
-	// remove them in an EXIT trap, which SIGKILL would skip. What is left of
-	// the group after WaitDelay is killed once the leader is reaped.
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.Cancel = nil
 	cmd.WaitDelay = time.Second
 	var out doctorOutput
 	cmd.Stdout, cmd.Stderr = &out, &out
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	group := &doctorProcessGroup{pid: cmd.Process.Pid}
+	err, canceled := waitDoctorProbe(ctx, cmd, group)
+	if canceled || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err() // never expose arbitrary CLI error output in the report
 		}
-		return "", ctx.Err() // never expose arbitrary CLI error output in the report
+		return "", err
 	}
 	if err != nil {
 		return "", err

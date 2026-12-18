@@ -10,8 +10,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"loom/internal/herdrcore"
 	"loom/internal/install"
 	"loom/internal/paths"
+	"loom/internal/procid"
 	"loom/internal/ptyd"
 )
 
@@ -348,6 +351,9 @@ func isForegroundFile(info os.FileInfo) bool {
 
 // Read the claim in the original launch directory, even if it was renamed.
 func foregroundClaimPID(dir *os.Root) int {
+	if dir == nil {
+		return 0
+	}
 	info, err := dir.Lstat(fgClaimedFile)
 	if err != nil || !isForegroundFile(info) {
 		return 0
@@ -639,4 +645,264 @@ func resolveCodexVendorFromEntryScript(scriptPath string) (vendorBin, pkgRoot st
 		}
 	}
 	return "", "", false
+}
+
+// Test hooks for verifying that agent wrapper process-group signals are never
+// sent after cmd.Wait has reaped the child leader PID or to an unverified fgPGID.
+var (
+	agentHangupGrace      = hangupGrace
+	killAgentProcessGroup = func(pid int, sig syscall.Signal) error {
+		return syscall.Kill(-pid, sig)
+	}
+	waitAgentCmd = func(cmd *exec.Cmd) error {
+		return cmd.Wait()
+	}
+)
+
+type agentChildExit struct {
+	sighup bool
+	err    error
+}
+
+type agentChildGroup struct {
+	mu              sync.Mutex
+	pid             int
+	wrapperPGID     int
+	wrapperSID      int
+	fgDir           *os.Root
+	verifiedFGPID   int
+	verifiedFGStart string
+	reaped          bool
+}
+
+func (g *agentChildGroup) signal(sig syscall.Signal) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.signalLocked(sig)
+}
+
+func (g *agentChildGroup) signalIfAlive(p *os.Process, sig syscall.Signal) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	if p != nil && errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+		return
+	}
+	g.signalLocked(sig)
+}
+
+func (g *agentChildGroup) signalLocked(sig syscall.Signal) {
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	// Verify any claimed foreground grandchild PGID before signaling g.pid:
+	// if g.pid exits immediately on sig, its grandchild can be reparented
+	// before a subsequent tree check runs.
+	fgPGID := g.verifiedFGPGIDLocked()
+	_ = killAgentProcessGroup(g.pid, sig)
+	if fgPGID > 0 {
+		_ = killAgentProcessGroup(fgPGID, sig)
+	}
+}
+
+func (g *agentChildGroup) finishAndRelease(killGroups bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped {
+		return
+	}
+	if killGroups {
+		g.signalLocked(syscall.SIGKILL)
+	}
+	g.reaped = true
+}
+
+func (g *agentChildGroup) verifiedFGPGIDLocked() int {
+	fgPGID := foregroundClaimPID(g.fgDir)
+	if fgPGID <= 0 || fgPGID == g.wrapperPGID || fgPGID == g.pid {
+		return 0
+	}
+	if g.fgPGIDOwnedLocked(fgPGID) {
+		return fgPGID
+	}
+	return 0
+}
+
+func (g *agentChildGroup) fgPGIDOwnedLocked(fgPGID int) bool {
+	if fgPGID <= 0 || g.wrapperSID <= 0 {
+		return false
+	}
+	// Fast path: the claimed foreground group leader itself still exists.
+	sid, sErr := unix.Getsid(fgPGID)
+	pgid, pErr := unix.Getpgid(fgPGID)
+	if sErr == nil && pErr == nil {
+		if sid != g.wrapperSID || pgid != fgPGID {
+			return false
+		}
+		if g.wrapperSID == os.Getpid() {
+			// This wrapper is the session leader, so only descendants of this
+			// terminal session can share g.wrapperSID.
+			return true
+		}
+		if g.verifiedFGPID == fgPGID && g.verifiedFGStart != "" && procid.Start(fgPGID) == g.verifiedFGStart {
+			return true
+		}
+		if slices.Contains(procid.Tree(g.pid), fgPGID) {
+			g.verifiedFGPID = fgPGID
+			g.verifiedFGStart = procid.Start(fgPGID)
+			return true
+		}
+		if fg, ok := tcgetpgrp(0); ok && fg == fgPGID {
+			g.verifiedFGPID = fgPGID
+			g.verifiedFGStart = procid.Start(fgPGID)
+			return true
+		}
+		return false
+	}
+	// If the leader itself was reaped by its parent wrapper shell, a descendant
+	// may still keep PGID fgPGID alive inside this session.
+	if !errors.Is(sErr, syscall.ESRCH) && !errors.Is(pErr, syscall.ESRCH) {
+		return false
+	}
+	if syscall.Kill(-fgPGID, 0) != nil {
+		return false
+	}
+	for _, p := range procid.Tree(g.pid) {
+		if p == g.pid {
+			continue
+		}
+		if pPGID, err := unix.Getpgid(p); err == nil && pPGID == fgPGID {
+			if pSID, err := unix.Getsid(p); err == nil && pSID == g.wrapperSID {
+				return true
+			}
+		}
+	}
+	if g.wrapperSID == os.Getpid() {
+		if pids, ok := procid.TakeTreeSnapshot().PIDs(); ok {
+			for _, p := range pids {
+				if p == g.wrapperPGID || p == g.pid {
+					continue
+				}
+				if pPGID, err := unix.Getpgid(p); err == nil && pPGID == fgPGID {
+					if pSID, err := unix.Getsid(p); err == nil && pSID == g.wrapperSID {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// waitAgentChild forwards SIGTERM/SIGHUP to the agent's process groups while
+// keeping cmd.Process.Pid pinned as an unreaped zombie until all group signals
+// have finished and the hangupGrace timer is stopped.
+func waitAgentChild(cmd *exec.Cmd, fgDir *os.Root, signals <-chan os.Signal) (err error, hungUp bool, ttyGone bool) {
+	wrapperSID, _ := unix.Getsid(0)
+	group := &agentChildGroup{
+		pid:         cmd.Process.Pid,
+		wrapperPGID: syscall.Getpgrp(),
+		wrapperSID:  wrapperSID,
+		fgDir:       fgDir,
+	}
+	var hangupTimer *time.Timer
+	stopHangupTimer := func() {
+		if hangupTimer != nil {
+			hangupTimer.Stop()
+		}
+	}
+	defer stopHangupTimer()
+
+	drainSIGHUP := func() {
+		for {
+			select {
+			case sig := <-signals:
+				if sig == syscall.SIGHUP && !hungUp {
+					hungUp, ttyGone = true, ttyHungUp(0)
+				}
+			default:
+				return
+			}
+		}
+	}
+
+	if !hasWaitChildExitNoReap {
+		done := make(chan error, 1)
+		go func() {
+			werr := waitAgentCmd(cmd)
+			group.finishAndRelease(false)
+			done <- werr
+		}()
+	waitFallback:
+		for {
+			select {
+			case err = <-done:
+				stopHangupTimer()
+				drainSIGHUP()
+				break waitFallback
+			case sig := <-signals:
+				switch sig {
+				case syscall.SIGTERM:
+					group.signalIfAlive(cmd.Process, syscall.SIGTERM)
+				case syscall.SIGHUP:
+					if !hungUp {
+						hungUp = true
+						ttyGone = ttyHungUp(0)
+						group.signalIfAlive(cmd.Process, syscall.SIGHUP)
+						group.signalIfAlive(cmd.Process, syscall.SIGCONT)
+						hangupTimer = time.AfterFunc(agentHangupGrace, func() {
+							group.signalIfAlive(cmd.Process, syscall.SIGKILL)
+						})
+					}
+				}
+			}
+		}
+		return err, hungUp, ttyGone
+	}
+
+	exited := make(chan agentChildExit, 1)
+	go func() {
+		sighup, werr := waitChildExitNoReap(group.pid)
+		exited <- agentChildExit{sighup: sighup, err: werr}
+	}()
+	var exitInfo agentChildExit
+wait:
+	for {
+		select {
+		case exitInfo = <-exited:
+			// A group kill signals the whole terminal at once: the agent can
+			// die of it before this loop reads the wrapper's own copy.
+			drainSIGHUP()
+			if !hungUp && (exitInfo.sighup || ttyHungUp(0)) {
+				hungUp, ttyGone = true, ttyHungUp(0)
+			} else if hungUp && !ttyGone && ttyHungUp(0) {
+				ttyGone = true
+			}
+			break wait
+		case sig := <-signals:
+			switch sig {
+			case syscall.SIGTERM:
+				group.signal(syscall.SIGTERM)
+			case syscall.SIGHUP:
+				if !hungUp {
+					hungUp = true
+					ttyGone = ttyHungUp(0)
+					group.signal(syscall.SIGHUP)
+					group.signal(syscall.SIGCONT)
+					hangupTimer = time.AfterFunc(agentHangupGrace, func() {
+						group.signal(syscall.SIGKILL)
+					})
+				}
+			}
+		}
+	}
+	stopHangupTimer()
+	// While cmd.Process.Pid is still an unreaped zombie pinning PGID pid, kill
+	// any surviving processes in the agent's process groups on hangup and
+	// disable further group signals before cmd.Wait reaps pid.
+	group.finishAndRelease(hungUp && exitInfo.err == nil)
+	err = waitAgentCmd(cmd)
+	return err, hungUp, ttyGone
 }

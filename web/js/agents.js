@@ -457,13 +457,15 @@ function scheduleExpiry() {
   if (ts.length) expiryTimer = setTimeout(() => { scheduleExpiry(); bus.emit('agents'); }, Math.min(...ts) - now + 50);
 }
 export const rescheduleAttention = scheduleExpiry;
-async function resetState(run) {
-  // Both calls belong to the host and workspace the user reset on (M6/L7).
-  const hostID = activeHostID(), wsID = app.wsId;
+async function resetState(arg) {
+  const { run, hostID = activeHostID(), wsID = app.wsId } = typeof arg === 'string'
+    ? { run: arg, hostID: activeHostID(), wsID: app.wsId }
+    : (arg || {});
+  if (!run) return;
   try {
     await apiFor(hostID).agentReset(run);
     toast('已重置 Agent 状态');
-    await refreshWs(wsID, new Set([run]), hostID);
+    if (wsID) await refreshWs(wsID, new Set([run]), hostID);
     if (!hostFocused(hostID)) return;
     if (inspector?.run === run) inspector.load();
   } catch (e) { toastError('重置状态失败：', e); }
@@ -713,10 +715,22 @@ export function openDrawer(run, { member = null, intent = beginNavigation(), val
   return true;
 }
 
-bus.on('agent-session-view', ({ run, view, member, intent } = {}) => {
-  if (!openDrawer(run, { member, intent })) return;
-  const selector = { error: '.dr-fail, .heal', ask: '.ask' }[view];
-  if (selector) inspector.reveal(selector);
+bus.on('agent-session-view', ({ run, hostID, ws, ctx, view, member, intent } = {}) => {
+  if (!run) return;
+  const openHere = (navIntent) => {
+    if (!openDrawer(run, { member, ...(navIntent ? { intent: navIntent } : {}) })) return;
+    const selector = { error: '.dr-fail, .heal', ask: '.ask' }[view];
+    if (selector) inspector.reveal(selector);
+  };
+  if ((hostID && hostID !== activeHostID()) || (ws && ws !== app.wsId)) {
+    if (!ws) return;
+    bus.emit('open-in-workspace', {
+      hostID: hostID || activeHostID(), ws, ctx: ctx || null,
+      then: () => { if ((!hostID || hostID === activeHostID()) && ws === app.wsId) openHere(); },
+    });
+    return;
+  }
+  openHere(intent);
 });
 
 export function closeDrawer(restoreFocus = true) {
@@ -1694,7 +1708,7 @@ function loopActions(a) {
     onclick: () => {
       // delivery.js owns the composer (and imports this module): ask it by event.
       let placed = false;
-      if (a.terminal) bus.emit('draft-insert', { terminal: a.terminal, text: loopNudge(a.stuck), done: (ok) => { placed = ok; } });
+      if (a.terminal) bus.emit('draft-insert', { terminal: a.terminal, hostID: a.hostID || activeHostID(), text: loopNudge(a.stuck), done: (ok) => { placed = ok; } });
       if (!placed) toast('这个 Agent 的终端不在当前页面', 'warn');
     } }, '让它停下来想想…');
   return h('div.dr-loop-acts', h('div.dr-loop-btns', show, nudge), list);

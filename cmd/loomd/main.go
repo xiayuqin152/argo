@@ -539,14 +539,6 @@ func agentCommand(args []string) error {
 		preclaimDirectNativeCLI(fg.dir.Name(), cmd.Path, cmd.Process.Pid)
 		return nil
 	}
-	signalAgentGroups := func(sig syscall.Signal) {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, sig)
-		}
-		if fgPGID := foregroundClaimPID(fg.dir); fgPGID > 0 && fgPGID != syscall.Getpgrp() && (cmd.Process == nil || fgPGID != cmd.Process.Pid) {
-			_ = syscall.Kill(-fgPGID, sig)
-		}
-	}
 	if viewerLaunch {
 		ctx, cancel := context.WithTimeout(context.Background(), ptyd.ViewerWaitTimeout)
 		ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
@@ -574,37 +566,7 @@ func agentCommand(args []string) error {
 	}
 	hungUp, ttyGone := false, false
 	if err == nil {
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
-	wait:
-		for {
-			select {
-			case err = <-done:
-				// A group kill signals the whole terminal at once: the agent can
-				// die of it before this loop reads the wrapper's own copy.
-				select {
-				case sig := <-signals:
-					if sig == syscall.SIGHUP && !hungUp {
-						hungUp, ttyGone = true, ttyHungUp(0)
-					}
-				default:
-				}
-				break wait
-			case sig := <-signals:
-				switch sig {
-				case syscall.SIGTERM:
-					signalAgentGroups(syscall.SIGTERM)
-				case syscall.SIGHUP:
-					if !hungUp {
-						hungUp = true
-						ttyGone = ttyHungUp(0)
-						signalAgentGroups(syscall.SIGHUP)
-						signalAgentGroups(syscall.SIGCONT)
-						time.AfterFunc(hangupGrace, func() { signalAgentGroups(syscall.SIGKILL) })
-					}
-				}
-			}
-		}
+		err, hungUp, ttyGone = waitAgentChild(cmd, fg.dir, signals)
 	}
 	code, killedBy := 0, 0
 	if err != nil {
@@ -640,7 +602,6 @@ func agentCommand(args []string) error {
 		}
 	}
 	if hungUp && syscall.Getpgrp() == os.Getpid() {
-		signalAgentGroups(syscall.SIGKILL)
 		syscall.Kill(-syscall.Getpgrp(), syscall.SIGKILL)
 	}
 	if rt.Error != "" {

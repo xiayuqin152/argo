@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -66,24 +67,132 @@ func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	return gitx.Run(ctx, dir, nil, append([]string{literalPaths}, args...)...)
 }
 
+// Test hooks for verifying that review git process-group signals are never
+// sent concurrently with or after cmd.Wait reaps the leader PID.
+var (
+	killReviewGitProcessGroup = func(pid int, sig syscall.Signal) error {
+		return syscall.Kill(-pid, sig)
+	}
+	waitReviewGitCmd = func(cmd *exec.Cmd) error {
+		return cmd.Wait()
+	}
+)
+
+type reviewGitGroup struct {
+	mu          sync.Mutex
+	pid         int
+	reaped      bool
+	killedByCtx bool
+}
+
+func (g *reviewGitGroup) kill(fromCtx bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	if fromCtx {
+		g.killedByCtx = true
+	}
+	_ = killReviewGitProcessGroup(g.pid, syscall.SIGKILL)
+}
+
+func (g *reviewGitGroup) killIfAlive(p *os.Process, fromCtx bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	if p != nil && errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+		return
+	}
+	if fromCtx {
+		g.killedByCtx = true
+	}
+	_ = killReviewGitProcessGroup(g.pid, syscall.SIGKILL)
+}
+
+func (g *reviewGitGroup) finishAndRelease(killRemaining bool) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.reaped {
+		if killRemaining && g.pid > 0 {
+			_ = killReviewGitProcessGroup(g.pid, syscall.SIGKILL)
+		}
+		g.reaped = true
+	}
+	return g.killedByCtx
+}
+
 // Both bounded readers can stop Git mid-command. Even with optional locks
 // off, an auto-refresh interrupted on the way out can leave index.lock.
-func readGitCmd(ctx context.Context, dir string, env, args []string) *exec.Cmd {
+func readGitCmd(dir string, env, args []string) *exec.Cmd {
 	flags := gitx.WithoutHooks("--no-optional-locks", "-c", "diff.autoRefreshIndex=false")
-	cmd := exec.CommandContext(ctx, "git", append(flags, args...)...)
+	cmd := exec.Command("git", append(flags, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"), env...)
 	// A clean filter can outlive Git and keep the patch's pipes open.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if err == syscall.ESRCH {
-			return os.ErrProcessDone
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+func startReadGitWatch(cmdCtx context.Context, cmd *exec.Cmd) (*reviewGitGroup, chan struct{}, <-chan struct{}) {
+	group := &reviewGitGroup{pid: cmd.Process.Pid}
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-cmdCtx.Done():
+			if hasWaitReviewChildExitNoReap {
+				group.kill(true)
+			} else {
+				group.killIfAlive(cmd.Process, true)
+			}
+		case <-stopWatch:
+		}
+	}()
+	return group, stopWatch, watchDone
+}
+
+func finishReadGitCmd(cmdCtx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, group *reviewGitGroup, stopEarly bool, stopWatch chan struct{}, watchDone <-chan struct{}) error {
+	if stopEarly {
+		_ = stdout.Close()
+		if hasWaitReviewChildExitNoReap {
+			group.kill(false)
+		} else {
+			group.killIfAlive(cmd.Process, false)
+		}
+	}
+	if hasWaitReviewChildExitNoReap {
+		waitNoReapErr := waitReviewChildExitNoReap(group.pid)
+		close(stopWatch)
+		// While the git leader PID is still an unreaped zombie pinning PGID
+		// pid, kill any surviving filter children and disable further signals
+		// before cmd.Wait reaps pid.
+		killedByCtx := group.finishAndRelease(waitNoReapErr == nil)
+		<-watchDone
+		err := waitReviewGitCmd(cmd)
+		if !stopEarly && killedByCtx && err == nil && cmdCtx.Err() != nil {
+			return cmdCtx.Err()
 		}
 		return err
 	}
-	cmd.WaitDelay = time.Second
-	return cmd
+	done := make(chan error, 1)
+	go func() {
+		werr := waitReviewGitCmd(cmd)
+		group.finishAndRelease(false)
+		done <- werr
+	}()
+	err := <-done
+	close(stopWatch)
+	<-watchDone
+	killedByCtx := group.finishAndRelease(false)
+	if !stopEarly && killedByCtx && err == nil && cmdCtx.Err() != nil {
+		return cmdCtx.Err()
+	}
+	return err
 }
 
 // gitLimited runs a read-only git command and reads at most maxBytes+1 bytes of
@@ -100,7 +209,10 @@ func gitLimitedEnv(ctx context.Context, dir string, env []string, maxBytes int64
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := readGitCmd(cmdCtx, dir, env, args)
+	if err := cmdCtx.Err(); err != nil {
+		return nil, err
+	}
+	cmd := readGitCmd(dir, env, args)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -110,13 +222,10 @@ func gitLimitedEnv(ctx context.Context, dir string, env []string, maxBytes int64
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	group, stopWatch, watchDone := startReadGitWatch(cmdCtx, cmd)
 	b, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
 	exceeded := int64(len(b)) > maxBytes
-	if exceeded {
-		_ = stdout.Close()
-		cancel()
-	}
-	waitErr := cmd.Wait()
+	waitErr := finishReadGitCmd(cmdCtx, cmd, stdout, group, exceeded, stopWatch, watchDone)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -283,9 +392,15 @@ func streamGit(ctx context.Context, dir string, sep byte, fn func([]byte) bool, 
 }
 
 func streamGitEnv(ctx context.Context, dir string, env []string, sep byte, fn func([]byte) bool, args ...string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := readGitCmd(cmdCtx, dir, env, append([]string{literalPaths}, args...))
+	if err := cmdCtx.Err(); err != nil {
+		return err
+	}
+	cmd := readGitCmd(dir, env, append([]string{literalPaths}, args...))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.StdoutPipe()
@@ -295,6 +410,7 @@ func streamGitEnv(ctx context.Context, dir string, env []string, sep byte, fn fu
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	group, stopWatch, watchDone := startReadGitWatch(cmdCtx, cmd)
 	const maxRecordBytes = 1 << 20
 	r := bufio.NewReaderSize(out, 64<<10)
 	var rec []byte
@@ -353,21 +469,19 @@ func streamGitEnv(ctx context.Context, dir string, env []string, sep byte, fn fu
 			break
 		}
 	}
+	waitErr := finishReadGitCmd(cmdCtx, cmd, out, group, stopped, stopWatch, watchDone)
 	if stopped {
-		_ = out.Close()
-		cancel()
-		_ = cmd.Wait()
 		return ctx.Err()
 	}
-	if err := cmd.Wait(); err != nil {
+	if waitErr != nil {
 		if cmdCtx.Err() != nil {
 			return cmdCtx.Err()
 		}
 		var exit *exec.ExitError
-		if len(args) > 0 && args[0] == "grep" && errors.As(err, &exit) && exit.ExitCode() == 1 && stderr.Len() == 0 {
+		if len(args) > 0 && args[0] == "grep" && errors.As(waitErr, &exit) && exit.ExitCode() == 1 && stderr.Len() == 0 {
 			return nil // git grep: no match
 		}
-		return &gitx.Error{Dir: dir, Args: args, Err: err, Stderr: strings.TrimSpace(stderr.String())}
+		return &gitx.Error{Dir: dir, Args: args, Err: waitErr, Stderr: strings.TrimSpace(stderr.String())}
 	}
 	return nil
 }

@@ -26,7 +26,12 @@ export const seenText = (n, failed = 0) => (n ? `已标记 ${n} 个` : '没有�
 // next read of the cards does not drop the mark again (keepUnread). The card
 // is passed to live/seen/kept too: a card may belong to another host, and its
 // read, write and undo entry must use that host.
-export async function markAllSeen(list, { live, seen, emit, say, kept = new Map(), onUndo, now = () => Date.now(), match = defaultMatch }) {
+function restoreCardUnread(c, now = Date.now()) {
+  c.unread = true;
+  if ('attention' in c && c.attention === 0 && attentionKind(c, now) === 'unread') c.attention = 2;
+}
+
+export async function markAllSeen(list, { live, seen, emit, say, kept = new Map(), onMarked, onUndo, now = () => Date.now(), match = defaultMatch }) {
   const test = typeof match === 'function' ? match : defaultMatch;
   const marked = [];
   let failed = 0;
@@ -38,13 +43,15 @@ export async function markAllSeen(list, { live, seen, emit, say, kept = new Map(
     for (const c of new Set([cur, a])) if (c.state === 'done' && c.stateStartedAt === at) c.unread = false;
     marked.push([a, cur, at]);
   }
+  if (marked.length) onMarked?.(marked.map(([a, , at]) => ({ run: a.run, hostID: a.hostID, at })));
   emit();
   const undo = () => {
     const restored = [];
+    const undoNow = now();
     for (const [a, cur, at] of marked) {
       const latest = live(a.run, a) || cur;
       if (latest.state !== 'done' || latest.stateStartedAt !== at) continue;
-      for (const c of new Set([latest, cur, a])) if (c.state === 'done' && c.stateStartedAt === at) c.unread = true;
+      for (const c of new Set([latest, cur, a])) if (c.state === 'done' && c.stateStartedAt === at) restoreCardUnread(c, undoNow);
       kept.set(a.run, at, a);
       restored.push(a);
     }
@@ -59,10 +66,10 @@ export async function markAllSeen(list, { live, seen, emit, say, kept = new Map(
 // still at the restored turn (same finish time, still done) is unread again;
 // any other card drops its entry. The Agent's own 「已看」 (focusing it)
 // deletes the entry first.
-export function keepUnread(kept, list) {
+export function keepUnread(kept, list, now = Date.now()) {
   for (const a of list || []) {
     if (!kept.has(a?.run)) continue;
-    if (a.state === 'done' && a.stateStartedAt === kept.get(a.run)) a.unread = true;
+    if (a.state === 'done' && a.stateStartedAt === kept.get(a.run)) restoreCardUnread(a, now);
     else kept.delete(a.run);
   }
   return list;

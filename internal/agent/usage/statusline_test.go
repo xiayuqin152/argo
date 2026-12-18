@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -531,5 +532,48 @@ func TestRunChainCommandKillsChildProcessGroupOnTimeout(t *testing.T) {
 
 	if got, ok := runChainCommand("cat", []byte("hello"), time.Second); !ok || got != "hello" {
 		t.Fatalf("normal runChainCommand = (%q, %v), want (\"hello\", true)", got, ok)
+	}
+}
+
+func TestRunChainCommandCapsOutputAtMaxChainOutput(t *testing.T) {
+	if _, ok := any(&limitedBuffer{}).(io.ReaderFrom); ok {
+		t.Fatal("limitedBuffer must not implement io.ReaderFrom (io.Copy would bypass Write)")
+	}
+
+	var buf limitedBuffer
+	payload := "HEAD" + strings.Repeat("b", maxChainOutput+50000)
+	n, err := io.Copy(&buf, strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("io.Copy(&limitedBuffer): %v", err)
+	}
+	if n != int64(len(payload)) {
+		t.Fatalf("io.Copy wrote %d bytes, want %d", n, len(payload))
+	}
+	if buf.Len() != maxChainOutput || buf.String() != payload[:maxChainOutput] {
+		t.Fatalf("limitedBuffer len=%d (want %d), prefix=%q", buf.Len(), maxChainOutput, buf.String()[:min(8, buf.Len())])
+	}
+
+	const bigCmd = "printf 'HEAD'; dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' 'a'"
+	got, ok := runChainCommand(bigCmd, nil, 3*time.Second)
+	if !ok {
+		t.Fatal("runChainCommand failed on oversized stdout")
+	}
+	want := "HEAD" + strings.Repeat("a", maxChainOutput-4)
+	if len(got) != maxChainOutput || got != want {
+		t.Fatalf("runChainCommand len=%d (want %d), prefix=%q", len(got), maxChainOutput, got[:min(8, len(got))])
+	}
+
+	m := newRun(t, "chain-cap-run")
+	t.Setenv("LOOM_RUN_ID", m.ID)
+	t.Setenv("LOOM_LAUNCH_ID", m.LaunchID)
+	if err := store.Write(m.ID, chainFile, statusLine{Type: "command", Command: bigCmd}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := Receive(strings.NewReader(`{"session_id":"root-session"}`), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() != maxChainOutput || out.String() != want {
+		t.Fatalf("Receive output len=%d, want %d", out.Len(), maxChainOutput)
 	}
 }

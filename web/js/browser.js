@@ -10,7 +10,7 @@ import { BrowserConnection } from './browser-client.js';
 import { inNativeShell, post as nativePost, shellHas, shellUpgradeToast, SHELL_CAP } from './bridge.js';
 import { mention } from './drop-format.js';
 import { isHttpUrl } from './link-actions.js';
-import { contextMenu, toast, toastError, modal, confirmDialog } from './ui.js';
+import { contextMenu, toast, toastError, modal, confirmDialog, registerDialog, menuOpen } from './ui.js';
 import { register, shortcutOf } from './commands.js';
 import { apiFor } from './api.js';
 import { hostView, multiHost } from './hosts.js';
@@ -1373,6 +1373,8 @@ class BrowserPane {
     this.creatingGroup = null;
     if (this.st.autoBrowser) this.retain();
     if (recording?.pane === this.key) stopRecording();
+    if (typeof closeHistoryPopover === 'function' && closeHistoryPopover.pane === this.key) closeHistoryPopover();
+    if (typeof closeProblemsPopover === 'function' && closeProblemsPopover.pane === this.key) closeProblemsPopover();
     this.findUI.close(false);
     this.closeSuggestions();
     this.st.tab = null;
@@ -1723,12 +1725,28 @@ class BrowserPane {
     const t = this.cur(), entries = t && histories.get(t.id);
     if (!entries?.length) return;
     const pop = h('div.menu.bw-history-popover', { 'data-native-overlay': true, role: 'dialog', 'aria-label': 'Agent 操作记录', tabindex: '-1' });
-    const close = () => {
+    let closed = false;
+    let dialog = null;
+    const close = (restore = false) => {
+      if (closed) return;
+      closed = true;
+      dialog?.remove();
       pop.remove(); window.removeEventListener('resize', position); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape, true);
       closeHistoryPopover = () => {}; historyPopover = null; this.historyBtn.setAttribute('aria-expanded', 'false'); scheduleFrames();
+      if (restore && this.historyBtn?.isConnected) this.historyBtn.focus();
     };
-    const outside = e => { if (!pop.contains(e.target) && !this.historyBtn.contains(e.target)) close(); };
-    const escape = e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); this.historyBtn.focus(); } };
+    dialog = typeof registerDialog === 'function' ? registerDialog({
+      close: () => close(false),
+      onShortcut: (id) => { if (id === 'closeTab') close(true); },
+    }) : null;
+    const outside = (e) => {
+      if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen())) return;
+      if (!pop.contains(e.target) && !this.historyBtn.contains(e.target)) close(false);
+    };
+    const escape = (e) => {
+      if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || (typeof isImeOwned === 'function' && isImeOwned(e))) return;
+      if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); close(true); }
+    };
     close.pane = this.key;
     close.tab = t.id;
     closeHistoryPopover = close;
@@ -1780,12 +1798,28 @@ class BrowserPane {
     if (!t || t.id !== ev.tab) return;
     const entries = Array.isArray(ev.entries) ? ev.entries.filter((e) => e && (e.kind === 'console' || e.kind === 'network')) : [];
     const pop = h('div.menu.bw-history-popover.bw-problems-popover', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '网页报错', tabindex: '-1' });
-    const close = () => {
+    let closed = false;
+    let dialog = null;
+    const close = (restore = false) => {
+      if (closed) return;
+      closed = true;
+      dialog?.remove();
       pop.remove(); window.removeEventListener('resize', position); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape, true);
       closeProblemsPopover = () => {}; this.problemsBtn.setAttribute('aria-expanded', 'false'); scheduleFrames();
+      if (restore && this.problemsBtn?.isConnected) this.problemsBtn.focus();
     };
-    const outside = (e) => { if (!pop.contains(e.target) && !this.problemsBtn.contains(e.target)) close(); };
-    const escape = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); this.problemsBtn.focus(); } };
+    dialog = typeof registerDialog === 'function' ? registerDialog({
+      close: () => close(false),
+      onShortcut: (id) => { if (id === 'closeTab') close(true); },
+    }) : null;
+    const outside = (e) => {
+      if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen())) return;
+      if (!pop.contains(e.target) && !this.problemsBtn.contains(e.target)) close(false);
+    };
+    const escape = (e) => {
+      if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || (typeof isImeOwned === 'function' && isImeOwned(e))) return;
+      if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); close(true); }
+    };
     close.pane = this.key;
     close.tab = t.id;
     closeProblemsPopover = close;
@@ -2061,6 +2095,12 @@ class BrowserPane {
       }
     }, 9000);
   }
+  deactivate() {
+    if (typeof closeHistoryPopover === 'function' && closeHistoryPopover.pane === this.key) closeHistoryPopover();
+    if (typeof closeProblemsPopover === 'function' && closeProblemsPopover.pane === this.key) closeProblemsPopover();
+    if (typeof liveSteps !== 'undefined' && liveSteps?.pane === this.key) liveSteps.close();
+    this.closeSuggestions();
+  }
   dispose({ closed = false, automatic = false } = {}) {
     this.endPreviewDrag?.();
     this.clearPreviewSlotStyle?.();
@@ -2257,9 +2297,11 @@ function onTabs(ev) {
     if (p.st.tab !== before) {
       // The directory moved this pane to another tab (or to the start page).
       // Do what a user's tab switch does in show(): the old document's find
-      // bar and address list must not survive onto the new one.
+      // bar, popovers and address list must not survive onto the new one.
       p.navigationRequest = null;
       p.creatingGroup = null;
+      if (typeof closeHistoryPopover === 'function' && closeHistoryPopover.pane === p.key) closeHistoryPopover();
+      if (typeof closeProblemsPopover === 'function' && closeProblemsPopover.pane === p.key) closeProblemsPopover();
       p.findUI.close(false);
       p.closeSuggestions();
       moved = true;
@@ -2404,7 +2446,7 @@ function onDownloadSent(ev) {
   if (typeof ev.path !== 'string' || !ev.path) return;
   if (ev.mode === 'path') { toast(`已在远程：${ev.path}（路径已复制）`); return; }
   const target = pickTarget(tab);
-  if (target && draftInsert(target.id, mention(ev.path) + ' ')) toast(`已放进「${target.label()}」的输入框；写好要做什么再发送`);
+  if (target && draftInsert(target.id, mention(ev.path) + ' ', target.hostID)) toast(`已放进「${target.label()}」的输入框；写好要做什么再发送`);
   else toast(`已在远程：${ev.path}；没有可见的 Agent 终端，打开一个 Agent 后再发给它`, 'warn');
 }
 // The subscribe snapshot replaces this workspace's rows with the server's
@@ -2485,11 +2527,27 @@ function showLiveSteps(pane) {
     pop.style.top = (r.bottom + 5) + 'px';
     pop.style.maxHeight = Math.max(120, innerHeight - r.bottom - 16) + 'px';
   };
-  const outside = (e) => { if (!pop.contains(e.target) && !anchor.contains(e.target)) close(); };
-  const escape = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); anchor.focus(); } };
-  const close = () => {
+  let closed = false;
+  let dialog = null;
+  const close = (restore = false) => {
+    if (closed) return;
+    closed = true;
+    dialog?.remove();
     pop.remove(); window.removeEventListener('resize', position); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape, true);
     anchor.setAttribute('aria-expanded', 'false'); liveSteps = null; scheduleFrames();
+    if (restore && anchor?.isConnected !== false) anchor.focus();
+  };
+  dialog = typeof registerDialog === 'function' ? registerDialog({
+    close: () => close(false),
+    onShortcut: (id) => { if (id === 'closeTab') close(true); },
+  }) : null;
+  const outside = (e) => {
+    if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen())) return;
+    if (!pop.contains(e.target) && !anchor.contains(e.target)) close(false);
+  };
+  const escape = (e) => {
+    if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || (typeof isImeOwned === 'function' && isImeOwned(e))) return;
+    if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); close(true); }
   };
   const paint = () => {
     if (!recording) { close(); return; }
@@ -2578,8 +2636,8 @@ async function sendDemo() {
     }
     if (!hostFocused(hostID) || app.wsId !== item.ws) { toast('页面已切换，演示已保存；回到原主机和工作区后继续', 'warn'); return; }
     const text = demoDraft(item.saved.markdown, item.saved.json);
-    const target = item.mode === 'copy' ? null : item.target && paneOf(item.target.id) === item.target && visiblePane(item.target.key) ? item.target : pickTarget(tabById(item.tab));
-    if (target && draftInsert(target.id, text)) toast(`演示「${item.saved.name}」已存进演示库，并放进「${target.label()}」的输入框；补充说明后发送`);
+    const target = item.mode === 'copy' ? null : item.target && paneOf(item.target.id, hostID) === item.target && visiblePane(item.target.key) ? item.target : pickTarget(tabById(item.tab));
+    if (target && draftInsert(target.id, text, target.hostID || hostID)) toast(`演示「${item.saved.name}」已存进演示库，并放进「${target.label()}」的输入框；补充说明后发送`);
     else { await navigator.clipboard.writeText(text); toast(item.mode === 'copy' ? `演示「${item.saved.name}」已存进演示库，引用已复制` : '没有可见的 Agent；演示已存进演示库，引用已复制，粘贴给 Agent 即可'); }
     const own = pendingDemos.bound(hostID);
     if (own.get(item.ws) === item) own.delete(item.ws);
@@ -2605,7 +2663,7 @@ async function demoLibrary(pane) {
         if (!current()) return;
         const target = pickTarget(pane.cur());
         const text = demoDraft(d.markdown, d.json);
-        if (target && draftInsert(target.id, text)) toast(`演示「${d.name}」已放进「${target.label()}」的输入框`);
+        if (target && draftInsert(target.id, text, target.hostID || hostID)) toast(`演示「${d.name}」已放进「${target.label()}」的输入框`);
         else toast('没有可见的 Agent 终端；先打开一个 Agent', 'warn');
       } },
       { label: '复制回放命令', onClick: () => navigator.clipboard.writeText(replayCommand(`demo:${d.id}`, d.vars || [])).then(() => toast('回放命令已复制'), (e) => toast(`复制失败：${e.message || e}`, 'warn')) },
@@ -2647,7 +2705,7 @@ async function sendPick(sel, ev = null) {
     }
     const text = M.pickDraft(sel, [details, shot].filter(Boolean));
     const liveTarget = target && paneOf(target.id, hostID) === target && visiblePane(target.key) ? target : pickTarget(tabById(sel.tab));
-    if (liveTarget && draftInsert(liveTarget.id, text)) {
+    if (liveTarget && draftInsert(liveTarget.id, text, liveTarget.hostID || hostID)) {
       // The user handed this page to the Agent that received the pick; only
       // that run may drive it (the element.md command uses --tab).
       grantPageTo(liveTarget, sel.tab, ws, hostID);
@@ -2717,8 +2775,8 @@ async function sendProblems(tab, chosen, ev) {
       toast('页面已切换，报错没有插入；请回到原主机和工作区重试', 'warn');
       return;
     }
-    const liveTarget = target && paneOf(target.id) === target && visiblePane(target.key) ? target : pickTarget(tab);
-    if (liveTarget && draftInsert(liveTarget.id, text)) { toast(`已放进「${liveTarget.label()}」的输入框；补充说明后发送`); return; }
+    const liveTarget = target && paneOf(target.id, hostID) === target && visiblePane(target.key) ? target : pickTarget(tab);
+    if (liveTarget && draftInsert(liveTarget.id, text, liveTarget.hostID || hostID)) { toast(`已放进「${liveTarget.label()}」的输入框；补充说明后发送`); return; }
     await navigator.clipboard.writeText(text);
     toast('没有可见的 Agent 终端；报错已复制，粘贴给 Agent 即可');
   } catch (e) {
@@ -3289,10 +3347,10 @@ function syncWorkspace() {
   clearTimeout(expiryTimer); expiryTimer = 0;
   for (const t of tabs) known.add(t.id);
   closedWeb = [];
+  problems.clear(); closeProblemsPopover(); problemListWanted = null;
   if (typeof scheduleBadges === 'function') scheduleBadges();
   if (!workspace) return;
   if (inShell() && shellHas(SHELL_CAP.browserReopen)) nativeBrowser('closedTabs');
-  problems.clear(); closeProblemsPopover(); problemListWanted = null;
   if (inShell() && shellHas(SHELL_CAP.browserProblems)) nativeBrowser('problems', { action: 'state' });
   const ws = workspace, hostID = workspaceHost;
   const mine = () => workspace === ws && workspaceHost === hostID;
@@ -3449,6 +3507,14 @@ export function initBrowser() {
   // terminal panes whose headers carry browser badges; coalesce bursts once.
   for (const ev of ['agents', 'terminals-changed', 'context']) bus.on(ev, scheduleBadges);
   bus.on('settings', (s, meta) => { publishBrowserDark(meta?.persisted !== false); renderAll(); });
+  const closeOrphanPopovers = (force = false) => {
+    const canVis = typeof visiblePane === 'function';
+    if (closeHistoryPopover.pane && (force || (canVis && !visiblePane(closeHistoryPopover.pane)))) closeHistoryPopover();
+    if (closeProblemsPopover.pane && (force || (canVis && !visiblePane(closeProblemsPopover.pane)))) closeProblemsPopover();
+    if (liveSteps?.pane && (force || (canVis && !visiblePane(liveSteps.pane)))) liveSteps.close();
+  };
+  for (const ev of ['context', 'terminals-changed', 'pane-zoom']) bus.on(ev, () => closeOrphanPopovers(false));
+  bus.on('host', () => closeOrphanPopovers(true));
   bus.on('manual-reconnect', () => { sock?.retry(); });
   bus.on('browser-open', ({ url }) => { if (M.isWebUrl(url)) openInLoom(url); });
   window.addEventListener('pagehide', () => {

@@ -272,6 +272,13 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 		}
 		return s.TerminalWorkspace(id)
 	}
+	f.ui.TerminalWSFor = func(id, preferredWS string) (string, error) {
+		s := f.srv.Load()
+		if s == nil {
+			return "", errors.New("Argo 正在启动，终端信息尚不可用")
+		}
+		return s.TerminalWorkspaceFor(id, preferredWS)
+	}
 	f.ui.RegisterControl(f.control)
 	f.images = &artifact.Service{Store: store, PTY: func() *ptyd.Client { return f.srv.Load().PTY }, Target: f.ui.Target, Preview: f.ui.Preview}
 	f.images.RegisterControl(f.control)

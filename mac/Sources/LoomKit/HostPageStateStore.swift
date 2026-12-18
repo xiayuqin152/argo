@@ -21,7 +21,7 @@ public enum PageStateKeys {
     private static let scopedExact = [
         "loom.sidebar.projects.collapsed", "loom.sidebar.workspaces.collapsed", "loom.ctxMru",
         "loom.agent.recent", "loom.race.recent", "loom.fork.recent", "loom.review.last", "loom.review.cli",
-        "loom.scheduled.notices", "loom.automation.notices",
+        "loom.scheduled.notices", "loom.automation.notices", "loom.selfNotes",
     ]
     public static func accepts(_ key: String) -> Bool {
         func id(_ value: Substring, max: Int) -> Bool {

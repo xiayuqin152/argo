@@ -575,6 +575,60 @@ func TestTerminalEdit(t *testing.T) {
 	}
 }
 
+func TestTerminalEditUsesTerminalWSForPreferredWS(t *testing.T) {
+	e := uibustest.New(t)
+	ws2 := e.Twin("ws2")
+	otherWS := e.Twin("ws3")
+	p2 := e.Connect(ws2, nil)
+	e.Bus.TerminalWS = nil
+	var seenPreferred []string
+	e.Bus.TerminalWSFor = func(id, preferredWS string) (string, error) {
+		seenPreferred = append(seenPreferred, id+":"+preferredWS)
+		switch id {
+		case "caller-ws2":
+			return ws2, nil
+		case "caller-other":
+			return otherWS, nil
+		case "hc-shared":
+			if preferredWS == ws2 {
+				return ws2, nil
+			}
+			return e.WS, nil
+		default:
+			return "", &control.Error{Msg: "not found", Code: control.CodeFailed}
+		}
+	}
+
+	t.Setenv("LOOM_TERMINAL_ID", "caller-ws2")
+	for _, action := range []string{"focus", "set-title", "split"} {
+		res, err := call("ui.terminal."+action, uibus.TerminalEditParams{ID: "hc-shared", Direction: "right", Title: "shared"})
+		if err != nil || res.Op != "terminal."+action {
+			t.Fatalf("%s(hc-shared) from ws2: %+v %v", action, res, err)
+		}
+		ev := next(t, p2)
+		if ev.WS != ws2 || ev.TargetTerminal != "hc-shared" {
+			t.Fatalf("%s event = %+v, want WS=%s TargetTerminal=hc-shared", action, ev, ws2)
+		}
+	}
+
+	// Non-matching workspace caller still resolves hc-shared to e.WS and is rejected.
+	t.Setenv("LOOM_TERMINAL_ID", "caller-other")
+	if _, err := call("ui.terminal.focus", uibus.TerminalEditParams{ID: "hc-shared"}); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("cross workspace focus(hc-shared): %v", err)
+	}
+	wantCall := "hc-shared:" + ws2
+	found := false
+	for _, c := range seenPreferred {
+		if c == wantCall {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("TerminalWSFor did not receive preferredWS=%s for hc-shared: %v", ws2, seenPreferred)
+	}
+}
+
 type fakeURLTabs struct {
 	reuse     map[string]string // url → tab
 	expected  []string

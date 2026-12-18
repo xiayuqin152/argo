@@ -27,7 +27,7 @@ import { quotaResetAt, coldSend } from './usage.js';
 import { register, shortcutOf } from './commands.js';
 import { addAgentRowExtra, render as renderSidebar } from './sidebar.js';
 import { drawerExtras } from './agents.js';
-import { allPanes, paneOf, focusTerminal, writeTo, quickTo, quickSend, targetTerminal, setAgentPaste, setAgentDeliver, resumeRun, paneChips, addPaneMenuItem } from './terminals.js';
+import { allPanes, paneOf, focusedPane, focusTerminal, writeTo, quickTo, quickSend, targetTerminal, setAgentPaste, setAgentDeliver, resumeRun, paneChips, addPaneMenuItem } from './terminals.js';
 import { inNativeShell, shellHas, SHELL_CAP, shellUpgradeToast, screenCapture } from './bridge.js';
 import * as M from './delivery-model.js';
 import { htmlToMarkdown, richSummary, RICH_MAX } from './rich-paste-model.js';
@@ -1048,10 +1048,17 @@ export function toggleComposer(termId, open, { focus = true, compact = true, hos
 // A reference made elsewhere (an element picked in the browser) goes into the
 // Agent's draft at the caret; the user writes the question and sends.
 // FT129-01: modules that delivery.js imports itself ask through the bus.
-bus.on('draft-insert', ({ terminal, text, done } = {}) => done?.(draftInsert(terminal, text)));
-export function draftInsert(termId, text) {
-  if (!toggleComposer(termId, true, { focus: true })) return false;
-  composers.get(termId).insertText(text);
+bus.on('draft-insert', ({ terminal, text, hostID, done } = {}) => done?.(draftInsert(terminal, text, hostID)));
+export function draftInsert(termId, text, hostID) {
+  const fp = typeof focusedPane === 'function' ? focusedPane() : null;
+  const resolvedHost = hostID || (fp?.id === termId ? fp.hostID : undefined);
+  const p = resolvedHost ? paneOf(termId, resolvedHost) : paneOf(termId);
+  if (p?.chat?.active && typeof p.chat.insertDraft === 'function') {
+    return !!p.chat.insertDraft(text);
+  }
+  if (!toggleComposer(termId, true, { focus: true, ...(resolvedHost ? { hostID: resolvedHost } : {}) })) return false;
+  const own = resolvedHost && typeof composers.bound === 'function' ? composers.bound(resolvedHost) : composers;
+  own.get(termId)?.insertText(text);
   return true;
 }
 function closeComposer(termId, { refocus = true, hostID } = {}) {

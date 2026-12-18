@@ -1791,7 +1791,7 @@ async function readWorkspaces({ manual = false, background = false } = {}) {
           if (want) wantWs = null;
           if (!intent() || want?.intent && !want.intent()) return true;
           const pick = list.find((w) => w.id === want?.wsID) || list.find((w) => w.id === deepWs) || list.find((w) => w.id === last) || list[0];
-          void switchWorkspace(pick.id, want && pick.id === want.wsID ? want.ctx : null, { intent: want?.intent || intent });
+          void switchWorkspace(pick.id, want && pick.id === want.wsID ? want.ctx : null, { focus: !!want?.focus, intent: want?.intent || intent });
         }
         // The host answered and really has no workspace: stop showing "reading".
         if (!app.wsId && !list.length) settleNoWorkspace(hostID);
@@ -2012,6 +2012,7 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
   // A cached workspace can render before health returns. Use this host's
   // registration for the first frame, never the departing host's capabilities.
   const view = hostView(hostID);
+  activeWasOnline = !!view?.online;
   setCaps(hostID === pageHostID() ? boot.capabilities : view?.capabilities);
   applyLayout();
   bus.emit('workspace');
@@ -2026,7 +2027,7 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
   // delay the terminal area (L2). A host that cannot answer keeps the ones its
   // registration listed.
   const health = view?.online ? loadHostHealth(hostID) : Promise.resolve(false);
-  wantWs = ws ? { hostID, wsID: ws, ctx, intent } : null;
+  wantWs = ws ? { hostID, wsID: ws, ctx, focus, intent } : null;
   const reading = readWorkspaces({ manual: true, background: !view?.online });
   // A host that is up is waited for; one that is down answers whenever it comes
   // back, and the page does not hold the caller until then.
@@ -2035,6 +2036,10 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
     const [, , readResult] = await Promise.all([health, opening, reading]);
     if (activeHostID() !== hostID || moveSuperseded(my)) return false; // superseded (N5/X6)
     loaded = readResult;
+    if (loaded && app.wsId && typeof listRead !== 'undefined' && listRead?.id === app.wsId && typeof term?.workspaceStatus === 'function' && term.workspaceStatus() === 'loading') {
+      await listRead.done;
+      if (activeHostID() !== hostID || moveSuperseded(my)) return false;
+    }
   } else { void health; void opening; void reading; }
   if (activeHostID() !== hostID || moveSuperseded(my)) return false;
   // The empty/unknown terminal-area state of a host without a workspace is
@@ -2083,7 +2088,7 @@ bus.on('hosts', () => {
     void loadHostHealth(active.id).then(() => { if (hostFocused(active.id)) { applyLayout(); sidebar.render(); } });
     if (!wsListLoading) void readWorkspaces({ manual: true });
   }
-  activeWasOnline = active.online;
+  activeWasOnline = !!active.online;
   maybeAutoOpen();
 });
 // A host left the list for good: nothing on this page may keep talking to it.
@@ -2398,13 +2403,17 @@ bus.on('digest-open', async (t) => {
   if (!t?.id) return;
   const intent = beginNavigation();
   if (t.hostID && t.hostID !== activeHostID()) {
-    await focusHost(t.hostID, { ws: t.ws || null, intent });
+    try { await focusHost(t.hostID, { ws: t.ws || null, intent }); }
+    catch (e) { (typeof toastError === 'function' ? toastError : toast)('无法打开这台远程：', e); return; }
     if (!intent() || activeHostID() !== t.hostID) return;
   }
   if (t.ws && t.ws !== app.wsId) {
     if (!app.workspaces.some((w) => w.id === t.ws)) { toast('这一行所在的工作区已经不存在了', 'warn'); return; }
     await switchWorkspace(t.ws, null, { intent });
     if (!intent() || app.wsId !== t.ws) return;
+  } else if (typeof listRead !== 'undefined' && listRead?.id === app.wsId && typeof term?.workspaceStatus === 'function' && term.workspaceStatus() === 'loading') {
+    await listRead.done;
+    if (!intent() || (t.ws && app.wsId !== t.ws)) return;
   }
   if (t.kind === 'task') {
     if (!app.ui.ctx) { toast('先选择一个上下文', 'warn'); return; }
@@ -2452,12 +2461,14 @@ bus.on('session-launch', async ({ hostID, session: s, mode, profile = '', autoPr
   if (!s?.id || !ws) return;
   const intent = beginNavigation();
   if (hostID && hostID !== activeHostID()) {
-    await focusHost(hostID, { ws, intent });
+    try { await focusHost(hostID, { ws, intent }); }
+    catch (e) { (typeof toastError === 'function' ? toastError : toast)('无法打开这台远程：', e); return; }
     if (!intent() || activeHostID() !== hostID) return;
   }
   if (!intent()) return;
   if (!app.workspaces.some((w) => w.id === ws)) { toast('这个会话所在的工作区已经不存在了', 'warn'); return; }
   if (app.wsId !== ws) await switchWorkspace(ws, null, { intent });
+  else if (typeof listRead !== 'undefined' && listRead?.id === ws && typeof term?.workspaceStatus === 'function' && term.workspaceStatus() === 'loading') await listRead.done;
   if (!intent() || app.wsId !== ws) return;
   try {
     const r = await launchNativeSession(s, mode === 'fork' ? 'fork' : 'resume', ws, { profile, ...(autoProfile ? { autoProfile } : {}), ...(newTab ? { newTab: true } : {}), ...(drop ? { drop } : {}), intent });
@@ -2471,11 +2482,13 @@ bus.on('session-open', async ({ hostID, session: s, ws = s?.ws, ctx = s?.context
   if (!s?.id || !ws) return;
   const mine = ++sessionOpenSeq;
   if (hostID && hostID !== activeHostID()) {
-    await focusHost(hostID, { ws });
+    try { await focusHost(hostID, { ws }); }
+    catch (e) { (typeof toastError === 'function' ? toastError : toast)('无法打开这台远程：', e); return; }
     if (mine !== sessionOpenSeq || activeHostID() !== hostID) return;
   }
   if (!app.workspaces.some((w) => w.id === ws)) { toast('这个会话所在的工作区已经不存在了', 'warn'); return; }
   if (app.wsId !== ws) await switchWorkspace(ws, ctx, { focus: true });
+  else if (typeof listRead !== 'undefined' && listRead?.id === ws && typeof term?.workspaceStatus === 'function' && term.workspaceStatus() === 'loading') await listRead.done;
   if (mine !== sessionOpenSeq || app.wsId !== ws || hostID && activeHostID() !== hostID) return;
   openSessionView({ ...s, ws }, { ws, ctx, match, query });
 });

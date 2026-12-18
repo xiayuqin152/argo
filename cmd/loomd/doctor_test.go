@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -1013,4 +1014,280 @@ func TestLegacyEditorCheckFollowsLockRatherThanStalePID(t *testing.T) {
 	if c := legacyEditorCheck(state); c != nil {
 		t.Fatalf("old PID after exit: %+v", c)
 	}
+}
+
+func TestDoctorOutputCapsViaIOCopyAndCLIProbe(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := setupTestHome(t)
+
+	// 1. Direct io.Copy must route through Write (not a promoted bytes.Buffer.ReadFrom).
+	var out doctorOutput
+	payload := bytes.Repeat([]byte("a"), 200<<10)
+	n, err := io.Copy(&out, bytes.NewReader(payload))
+	if err != nil || n != int64(len(payload)) {
+		t.Fatalf("io.Copy = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	if out.Len() != 64<<10 {
+		t.Fatalf("io.Copy bypassed 64 KiB cap: got %d bytes", out.Len())
+	}
+
+	// 2. End-to-end doctorCLIOutput through os/exec pipe copy must also cap at 64 KiB.
+	script := filepath.Join(dir, "noisy-cli")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' 'a'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := doctorCLIOutput(context.Background(), script, "--version")
+	if err != nil {
+		t.Fatalf("doctorCLIOutput noisy: %v", err)
+	}
+	if len(got) != 64<<10 {
+		t.Fatalf("doctorCLIOutput len = %d, want %d", len(got), 64<<10)
+	}
+}
+
+func TestDoctorCLIOutputNeverSignalsReapedProcessGroup(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := setupTestHome(t)
+
+	origKill := killDoctorProcessGroup
+	origWait := waitDoctorCmd
+	origGrace := doctorProbeGrace
+
+	type killEvent struct {
+		pid int
+		sig syscall.Signal
+	}
+	var (
+		mu       sync.Mutex
+		reaped   = map[int]bool{}
+		waitCnt  int
+		kills    []killEvent
+		postKill []killEvent
+	)
+	killDoctorProcessGroup = func(pid int, sig syscall.Signal) error {
+		mu.Lock()
+		ev := killEvent{pid: pid, sig: sig}
+		kills = append(kills, ev)
+		if reaped[pid] {
+			postKill = append(postKill, ev)
+		}
+		mu.Unlock()
+		return origKill(pid, sig)
+	}
+	waitDoctorCmd = func(cmd *exec.Cmd) error {
+		mu.Lock()
+		waitCnt++
+		if cmd.Process != nil {
+			reaped[cmd.Process.Pid] = true
+		}
+		mu.Unlock()
+		return origWait(cmd)
+	}
+	t.Cleanup(func() {
+		killDoctorProcessGroup = origKill
+		waitDoctorCmd = origWait
+		doctorProbeGrace = origGrace
+	})
+
+	snapshot := func() (waits int, killLen int, bad []killEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		return waitCnt, len(kills), append([]killEvent(nil), postKill...)
+	}
+	killsSince := func(offset int) []killEvent {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]killEvent(nil), kills[offset:]...)
+	}
+
+	t.Run("normal-exit-does-not-signal", func(t *testing.T) {
+		p := filepath.Join(dir, "ok-cli")
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nprintf '1.2.3\\n'\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		beforeWaits, beforeKills, _ := snapshot()
+		got, err := doctorCLIOutput(context.Background(), p, "--version")
+		if err != nil || strings.TrimSpace(got) != "1.2.3" {
+			t.Fatalf("doctorCLIOutput = (%q, %v)", got, err)
+		}
+		waits, afterKills, bad := snapshot()
+		if waits != beforeWaits+1 || afterKills != beforeKills || len(bad) != 0 {
+			t.Fatalf("normal exit: waits=%d->%d kills=%d->%d bad=%+v", beforeWaits, waits, beforeKills, afterKills, bad)
+		}
+	})
+
+	t.Run("timeout-sigterm-exit-trap-and-pre-reap-sigkill", func(t *testing.T) {
+		doctorProbeGrace = time.Second
+		secret := filepath.Join(dir, "trap.secret")
+		ready := filepath.Join(dir, "trap.ready")
+		p := filepath.Join(dir, "trap-cli")
+		script := "#!/usr/bin/env bash\n" +
+			"trap 'rm -f " + secret + "' EXIT\n" +
+			"echo key > " + secret + "\n" +
+			": > " + ready + "\n" +
+			"/bin/sleep 30\n"
+		if err := os.WriteFile(p, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		_, beforeKills, _ := snapshot()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				if _, err := os.Stat(ready); err == nil {
+					cancel()
+					return
+				}
+			}
+			cancel()
+		}()
+		_, err := doctorCLIOutput(ctx, p, "--version")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("doctorCLIOutput = %v, want context.Canceled", err)
+		}
+		if _, err := os.Stat(secret); !os.IsNotExist(err) {
+			t.Fatalf("EXIT trap did not clean up secret file: %v", err)
+		}
+		_, _, bad := snapshot()
+		if len(bad) != 0 {
+			t.Fatalf("post-reap signals observed: %+v", bad)
+		}
+		gotKills := killsSince(beforeKills)
+		var sawTerm, sawKill bool
+		for _, ev := range gotKills {
+			if ev.sig == syscall.SIGTERM {
+				sawTerm = true
+			}
+			if ev.sig == syscall.SIGKILL {
+				sawKill = true
+			}
+		}
+		if !sawTerm || (hasWaitChildExitNoReap && !sawKill) {
+			t.Fatalf("expected pre-reap SIGTERM and SIGKILL, got %+v", gotKills)
+		}
+	})
+
+	t.Run("timeout-sigterm-ignored-escalates-to-sigkill-pre-reap", func(t *testing.T) {
+		doctorProbeGrace = 80 * time.Millisecond
+		childPIDFile := filepath.Join(dir, "ignore.child.pid")
+		p := filepath.Join(dir, "ignore-term-cli")
+		script := "#!/bin/sh\n" +
+			"trap '' TERM\n" +
+			"/bin/sleep 60 &\n" +
+			"printf '%s' \"$!\" > " + childPIDFile + "\n" +
+			"wait\n"
+		if err := os.WriteFile(p, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		_, beforeKills, _ := snapshot()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var childPID int
+		go func() {
+			for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				if b, err := os.ReadFile(childPIDFile); err == nil {
+					if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+						childPID = pid
+						cancel()
+						return
+					}
+				}
+			}
+			cancel()
+		}()
+		_, err := doctorCLIOutput(ctx, p, "--version")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("doctorCLIOutput = %v, want context.Canceled", err)
+		}
+		if childPID <= 0 {
+			childPID = readTestPIDFile(t, childPIDFile)
+		}
+		t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+		waitTestPIDGone(t, childPID)
+		_, _, bad := snapshot()
+		if len(bad) != 0 {
+			t.Fatalf("post-reap signals observed: %+v", bad)
+		}
+		gotKills := killsSince(beforeKills)
+		if len(gotKills) < 2 || gotKills[0].sig != syscall.SIGTERM || gotKills[1].sig != syscall.SIGKILL {
+			t.Fatalf("expected SIGTERM -> SIGKILL escalation, got %+v", gotKills)
+		}
+	})
+
+	t.Run("timeout-leader-exits-on-sigterm-while-grandchild-ignores-sigterm", func(t *testing.T) {
+		doctorProbeGrace = time.Second
+		childPIDFile := filepath.Join(dir, "stubborn.child.pid")
+		p := filepath.Join(dir, "stubborn-child-cli")
+		script := "#!/bin/sh\n" +
+			"trap '' TERM\n" +
+			"/bin/sleep 60 &\n" +
+			"printf '%s' \"$!\" > " + childPIDFile + "\n" +
+			"trap 'exit 0' TERM\n" +
+			"while :; do /bin/sleep 0.05; done\n"
+		if err := os.WriteFile(p, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var childPID int
+		go func() {
+			for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				if b, err := os.ReadFile(childPIDFile); err == nil {
+					if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+						childPID = pid
+						cancel()
+						return
+					}
+				}
+			}
+			cancel()
+		}()
+		_, err := doctorCLIOutput(ctx, p, "--version")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("doctorCLIOutput = %v, want context.Canceled", err)
+		}
+		if childPID <= 0 {
+			childPID = readTestPIDFile(t, childPIDFile)
+		}
+		t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+		waitTestPIDGone(t, childPID)
+		_, _, bad := snapshot()
+		if len(bad) != 0 {
+			t.Fatalf("post-reap signals observed: %+v", bad)
+		}
+	})
+
+	t.Run("pre-canceled-and-cancel-racing-fast-exit", func(t *testing.T) {
+		p := filepath.Join(dir, "fast-cli")
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nprintf 'ok'\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		canceledCtx, cancelNow := context.WithCancel(context.Background())
+		cancelNow()
+		beforePre, _, _ := snapshot()
+		if _, err := doctorCLIOutput(canceledCtx, p, "--version"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled = %v, want context.Canceled", err)
+		}
+		if afterPre, _, _ := snapshot(); afterPre != beforePre {
+			t.Fatalf("pre-canceled spawned child: %d -> %d", beforePre, afterPre)
+		}
+
+		for i := range 10 {
+			ctx, cancel := context.WithCancel(context.Background())
+			go func(delay time.Duration) {
+				time.Sleep(delay)
+				cancel()
+			}(time.Duration(1+i%5) * time.Millisecond)
+			_, _ = doctorCLIOutput(ctx, p, "--version")
+			cancel()
+		}
+		_, _, bad := snapshot()
+		if len(bad) != 0 {
+			t.Fatalf("post-reap signals during cancel race: %+v", bad)
+		}
+	})
 }

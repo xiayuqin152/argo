@@ -272,11 +272,17 @@ func runChainCommand(command string, input []byte, timeout time.Duration) (strin
 }
 
 // limitedBuffer keeps the first maxChainOutput bytes written to it.
-type limitedBuffer struct{ bytes.Buffer }
+type limitedBuffer struct {
+	// Embedding bytes.Buffer would let io.Copy bypass Write via ReadFrom.
+	buf bytes.Buffer
+}
+
+func (b *limitedBuffer) Len() int       { return b.buf.Len() }
+func (b *limitedBuffer) String() string { return b.buf.String() }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if room := maxChainOutput - b.Len(); room > 0 {
-		b.Buffer.Write(p[:min(len(p), room)])
+	if room := maxChainOutput - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(len(p), room)])
 	}
 	return len(p), nil
 }

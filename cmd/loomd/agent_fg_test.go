@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -11,11 +12,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
+	"loom/internal/procid"
 	"loom/internal/testisolate"
 )
 
@@ -465,4 +471,444 @@ func TestAgentFGStartClearHCLabels(t *testing.T) {
 	if v, ok := call.Labels["argo.launch"]; !ok || v != "" {
 		t.Fatalf("argo.launch label = (%q, %v), want empty clear", v, ok)
 	}
+}
+
+func waitTestPIDGone(t *testing.T, pid int) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(15 * time.Millisecond) {
+		if syscall.Kill(pid, 0) != nil || procid.Zombie(pid) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d still alive", pid)
+		}
+	}
+}
+
+func readTestPIDFile(t *testing.T, path string) int {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if b, err := os.ReadFile(path); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for pid file %s", path)
+		}
+	}
+}
+
+func TestWaitChildExitNoReapReportsSIGHUPWithoutReaping(t *testing.T) {
+	if !hasWaitChildExitNoReap {
+		t.Skip("non-reaping child wait unsupported on this platform")
+	}
+
+	waitZombie := func(t *testing.T, pid int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for !procid.Zombie(pid) {
+			if time.Now().After(deadline) {
+				t.Fatalf("pid %d was reaped or did not reach zombie state before cmd.Wait", pid)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	t.Run("sighup", func(t *testing.T) {
+		cmd := exec.Command("/bin/sleep", "30")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		pid := cmd.Process.Pid
+		t.Cleanup(func() {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			_ = cmd.Wait()
+		})
+		if err := syscall.Kill(-pid, syscall.SIGHUP); err != nil {
+			t.Fatal(err)
+		}
+		sighup, err := waitChildExitNoReap(pid)
+		if err != nil {
+			t.Fatalf("waitChildExitNoReap: %v", err)
+		}
+		if !sighup {
+			t.Fatalf("waitChildExitNoReap sighup = false, want true")
+		}
+		waitZombie(t, pid)
+		waitErr := cmd.Wait()
+		var exit *exec.ExitError
+		if !errors.As(waitErr, &exit) {
+			t.Fatalf("cmd.Wait = %v, want ExitError", waitErr)
+		}
+		if ws, ok := exit.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGHUP {
+			t.Fatalf("wait status = %v, want SIGHUP", exit.Sys())
+		}
+	})
+
+	t.Run("normal-exit", func(t *testing.T) {
+		cmd := exec.Command("/bin/sh", "-c", "exit 0")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		pid := cmd.Process.Pid
+		sighup, err := waitChildExitNoReap(pid)
+		if err != nil || sighup {
+			t.Fatalf("waitChildExitNoReap = (%v, %v), want (false, nil)", sighup, err)
+		}
+		waitZombie(t, pid)
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("cmd.Wait: %v", err)
+		}
+	})
+}
+
+func TestWaitAgentChildNeverSignalsReapedPIDAndStopsHangupTimer(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	setupTestHome(t)
+
+	origKill := killAgentProcessGroup
+	origWait := waitAgentCmd
+	origGrace := agentHangupGrace
+
+	type killEvent struct {
+		pid int
+		sig syscall.Signal
+	}
+	var (
+		mu       sync.Mutex
+		reaped   = map[int]bool{}
+		waitCnt  int
+		kills    []killEvent
+		postKill []killEvent
+	)
+	killAgentProcessGroup = func(pid int, sig syscall.Signal) error {
+		mu.Lock()
+		ev := killEvent{pid: pid, sig: sig}
+		kills = append(kills, ev)
+		if reaped[pid] {
+			postKill = append(postKill, ev)
+		}
+		mu.Unlock()
+		return origKill(pid, sig)
+	}
+	waitAgentCmd = func(cmd *exec.Cmd) error {
+		mu.Lock()
+		waitCnt++
+		if cmd.Process != nil {
+			reaped[cmd.Process.Pid] = true
+		}
+		mu.Unlock()
+		return origWait(cmd)
+	}
+	t.Cleanup(func() {
+		killAgentProcessGroup = origKill
+		waitAgentCmd = origWait
+		agentHangupGrace = origGrace
+	})
+
+	snapshot := func() (waits int, killLen int, bad []killEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		return waitCnt, len(kills), append([]killEvent(nil), postKill...)
+	}
+	killsSince := func(offset int) []killEvent {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]killEvent(nil), kills[offset:]...)
+	}
+
+	t.Run("sighup-fast-exit-stops-timer-and-cleans-group-pre-reap", func(t *testing.T) {
+		agentHangupGrace = 60 * time.Millisecond
+		subPIDFile := filepath.Join(t.TempDir(), "sub.pid")
+		cmd := exec.Command("/bin/sh", "-c",
+			`trap '' HUP; /bin/sleep 60 & printf '%s' "$!" > "$1"; trap 'exit 0' HUP; while :; do /bin/sleep 0.05; done`,
+			"child", subPIDFile)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		childPID := cmd.Process.Pid
+		subPID := readTestPIDFile(t, subPIDFile)
+		t.Cleanup(func() { _ = syscall.Kill(subPID, syscall.SIGKILL) })
+
+		_, beforeKills, _ := snapshot()
+		sigs := make(chan os.Signal, 4)
+		sigs <- syscall.SIGHUP
+		_, hungUp, _ := waitAgentChild(cmd, nil, sigs)
+		if !hungUp {
+			t.Fatal("expected hungUp=true after SIGHUP")
+		}
+		waitTestPIDGone(t, subPID)
+
+		_, afterReturnKills, bad := snapshot()
+		if len(bad) != 0 {
+			t.Fatalf("post-reap signals observed: %+v", bad)
+		}
+		got := killsSince(beforeKills)
+		if !slices.Contains(got, killEvent{pid: childPID, sig: syscall.SIGHUP}) ||
+			!slices.Contains(got, killEvent{pid: childPID, sig: syscall.SIGKILL}) {
+			t.Fatalf("expected pre-reap SIGHUP and SIGKILL for child %d, got %+v", childPID, got)
+		}
+
+		// Wait well past agentHangupGrace: the stopped timer must never fire.
+		time.Sleep(150 * time.Millisecond)
+		_, afterGraceKills, badAfter := snapshot()
+		if afterGraceKills != afterReturnKills || len(badAfter) != 0 {
+			t.Fatalf("hangupGrace timer fired after child exited: before=%d after=%d bad=%+v", afterReturnKills, afterGraceKills, badAfter)
+		}
+	})
+
+	t.Run("sighup-ignored-escalates-to-sigkill-pre-reap", func(t *testing.T) {
+		agentHangupGrace = 60 * time.Millisecond
+		readyFile := filepath.Join(t.TempDir(), "ready")
+		cmd := exec.Command("/bin/sh", "-c", `trap '' HUP; : > "$1"; exec /bin/sleep 30`, "child", readyFile)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		childPID := cmd.Process.Pid
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(readyFile); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("child did not become ready")
+			}
+		}
+
+		_, beforeKills, _ := snapshot()
+		sigs := make(chan os.Signal, 4)
+		sigs <- syscall.SIGHUP
+		err, hungUp, _ := waitAgentChild(cmd, nil, sigs)
+		if !hungUp {
+			t.Fatal("expected hungUp=true")
+		}
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("waitAgentChild err = %v, want ExitError", err)
+		}
+		if ws, ok := exit.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+			t.Fatalf("wait status = %v, want SIGKILL", exit.Sys())
+		}
+		_, _, bad := snapshot()
+		if len(bad) != 0 {
+			t.Fatalf("post-reap signals observed: %+v", bad)
+		}
+		if !slices.Contains(killsSince(beforeKills), killEvent{pid: childPID, sig: syscall.SIGKILL}) {
+			t.Fatalf("expected pre-reap SIGKILL for %d", childPID)
+		}
+	})
+
+	t.Run("direct-child-sighup-cleans-group-pre-reap", func(t *testing.T) {
+		if !hasWaitChildExitNoReap {
+			t.Skip("non-reaping child wait unsupported on this platform")
+		}
+		agentHangupGrace = time.Second
+		subPIDFile := filepath.Join(t.TempDir(), "sub.pid")
+		cmd := exec.Command("/bin/sh", "-c",
+			`trap '' HUP; /bin/sleep 60 & printf '%s' "$!" > "$1"; trap - HUP; exec /bin/sleep 60`,
+			"child", subPIDFile)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		childPID := cmd.Process.Pid
+		subPID := readTestPIDFile(t, subPIDFile)
+		t.Cleanup(func() { _ = syscall.Kill(subPID, syscall.SIGKILL) })
+
+		_, beforeKills, _ := snapshot()
+		sigs := make(chan os.Signal, 4) // wrapper does not receive its own SIGHUP
+		if err := syscall.Kill(childPID, syscall.SIGHUP); err != nil {
+			t.Fatal(err)
+		}
+		_, hungUp, _ := waitAgentChild(cmd, nil, sigs)
+		if !hungUp {
+			t.Fatal("expected hungUp=true from direct child SIGHUP exit")
+		}
+		waitTestPIDGone(t, subPID)
+		_, _, bad := snapshot()
+		if len(bad) != 0 {
+			t.Fatalf("post-reap signals observed: %+v", bad)
+		}
+		if !slices.Contains(killsSince(beforeKills), killEvent{pid: childPID, sig: syscall.SIGKILL}) {
+			t.Fatalf("expected pre-reap SIGKILL cleanup for %d", childPID)
+		}
+	})
+
+	t.Run("unverified-fgpgid-never-signaled-while-owned-fgpgid-is-signaled", func(t *testing.T) {
+		agentHangupGrace = 60 * time.Millisecond
+
+		// 1. Unrelated process in another session (Setsid: true): must never be signaled.
+		otherSess := exec.Command("/bin/sleep", "30")
+		otherSess.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := otherSess.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = syscall.Kill(-otherSess.Process.Pid, syscall.SIGKILL)
+			_ = otherSess.Wait()
+		})
+
+		fg1 := prepareTestForeground(t, "claude")
+		if !claimForeground(fg1.dir.Name(), otherSess.Process.Pid) {
+			t.Fatal("claim otherSess failed")
+		}
+		cmd1 := exec.Command("/bin/sleep", "30")
+		cmd1.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd1.Start(); err != nil {
+			t.Fatal(err)
+		}
+		_, before1, _ := snapshot()
+		sigs1 := make(chan os.Signal, 4)
+		sigs1 <- syscall.SIGTERM
+		sigs1 <- syscall.SIGHUP
+		_, _, _ = waitAgentChild(cmd1, fg1.dir, sigs1)
+		for _, ev := range killsSince(before1) {
+			if ev.pid == otherSess.Process.Pid {
+				t.Fatalf("signaled unrelated cross-session fgPGID %d: %+v", otherSess.Process.Pid, ev)
+			}
+		}
+		if syscall.Kill(otherSess.Process.Pid, 0) != nil {
+			t.Fatalf("unrelated cross-session process %d was killed", otherSess.Process.Pid)
+		}
+
+		// 2. Unrelated sibling process in the SAME session (Setpgid: true): must never be signaled.
+		sameSess := exec.Command("/bin/sleep", "30")
+		sameSess.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := sameSess.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = syscall.Kill(-sameSess.Process.Pid, syscall.SIGKILL)
+			_ = sameSess.Wait()
+		})
+
+		fg2 := prepareTestForeground(t, "claude")
+		if !claimForeground(fg2.dir.Name(), sameSess.Process.Pid) {
+			t.Fatal("claim sameSess failed")
+		}
+		cmd2 := exec.Command("/bin/sleep", "30")
+		cmd2.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd2.Start(); err != nil {
+			t.Fatal(err)
+		}
+		_, before2, _ := snapshot()
+		sigs2 := make(chan os.Signal, 4)
+		sigs2 <- syscall.SIGTERM
+		sigs2 <- syscall.SIGHUP
+		_, _, _ = waitAgentChild(cmd2, fg2.dir, sigs2)
+		for _, ev := range killsSince(before2) {
+			if ev.pid == sameSess.Process.Pid {
+				t.Fatalf("signaled unrelated same-session fgPGID %d: %+v", sameSess.Process.Pid, ev)
+			}
+		}
+		if syscall.Kill(sameSess.Process.Pid, 0) != nil {
+			t.Fatalf("unrelated same-session process %d was killed", sameSess.Process.Pid)
+		}
+
+		// 2b. Dead/reaped PID in fg.claimed: must never be signaled.
+		deadCmd := exec.Command("/bin/sh", "-c", "exit 0")
+		deadCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := deadCmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadPID := deadCmd.Process.Pid
+		if err := deadCmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		fgDead := prepareTestForeground(t, "claude")
+		if !claimForeground(fgDead.dir.Name(), deadPID) {
+			t.Fatal("claim deadPID failed")
+		}
+		cmdDead := exec.Command("/bin/sleep", "30")
+		cmdDead.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmdDead.Start(); err != nil {
+			t.Fatal(err)
+		}
+		_, beforeDead, _ := snapshot()
+		sigsDead := make(chan os.Signal, 4)
+		sigsDead <- syscall.SIGHUP
+		_, _, _ = waitAgentChild(cmdDead, fgDead.dir, sigsDead)
+		for _, ev := range killsSince(beforeDead) {
+			if ev.pid == deadPID {
+				t.Fatalf("signaled already-reaped fgPGID %d: %+v", deadPID, ev)
+			}
+		}
+
+		// 3. Real owned grandchild in its own PGID inside wrapper's session: MUST be signaled.
+		fg3 := prepareTestForeground(t, "codex")
+		claimedPath := filepath.Join(fg3.dir.Name(), fgClaimedFile)
+		cmd3 := exec.Command("/usr/bin/env", "bash", "-c",
+			`set -m; /bin/sleep 60 & printf '%s\n' "$!" > "$1"; wait`,
+			"wrapper", claimedPath)
+		cmd3.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd3.Start(); err != nil {
+			t.Fatal(err)
+		}
+		grandPID := readTestPIDFile(t, claimedPath)
+		t.Cleanup(func() { _ = syscall.Kill(-grandPID, syscall.SIGKILL) })
+		// Wait until bash has put the background job into its own PGID == grandPID.
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if pgid, err := unix.Getpgid(grandPID); err == nil && pgid == grandPID {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("grandchild %d did not move to its own PGID", grandPID)
+			}
+		}
+		_, before3, _ := snapshot()
+		sigs3 := make(chan os.Signal, 4)
+		sigs3 <- syscall.SIGHUP
+		_, hungUp, _ := waitAgentChild(cmd3, fg3.dir, sigs3)
+		if !hungUp {
+			t.Fatal("expected hungUp=true for owned fgPGID case")
+		}
+		waitTestPIDGone(t, grandPID)
+		signaledGrand := false
+		for _, ev := range killsSince(before3) {
+			if ev.pid == grandPID {
+				signaledGrand = true
+				break
+			}
+		}
+		if !signaledGrand {
+			t.Fatalf("owned grandchild fgPGID %d was not signaled; kills=%+v", grandPID, killsSince(before3))
+		}
+		_, _, bad := snapshot()
+		if len(bad) != 0 {
+			t.Fatalf("post-reap signals observed: %+v", bad)
+		}
+	})
+
+	t.Run("signals-racing-immediate-exit-never-signal-post-reap", func(t *testing.T) {
+		agentHangupGrace = 10 * time.Millisecond
+		beforeWaits, _, _ := snapshot()
+		for i := range 10 {
+			cmd := exec.Command("/bin/sh", "-c", "exit 0")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			sigs := make(chan os.Signal, 4)
+			go func(delay time.Duration) {
+				time.Sleep(delay)
+				sigs <- syscall.SIGTERM
+				sigs <- syscall.SIGHUP
+			}(time.Duration(i%4) * time.Millisecond)
+			_, _, _ = waitAgentChild(cmd, nil, sigs)
+		}
+		time.Sleep(40 * time.Millisecond)
+		waits, _, bad := snapshot()
+		if waits < beforeWaits+10 {
+			t.Fatalf("expected at least %d waits, got %d", beforeWaits+10, waits)
+		}
+		if len(bad) != 0 {
+			t.Fatalf("post-reap signals during race: %+v", bad)
+		}
+	})
 }

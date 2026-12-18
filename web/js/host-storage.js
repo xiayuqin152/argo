@@ -27,7 +27,7 @@ export const OTHER_PER_WORKSPACE = ['loom.closed', 'loom.restore'];
 export const OTHER_PER_HOST = [
   'loom.sidebar.projects.collapsed', 'loom.sidebar.workspaces.collapsed',
   'loom.review.last', 'loom.review.cli', 'loom.agent.recent', 'loom.fork.recent', 'loom.race.recent',
-  'loom.automation.notices', 'loom.scheduled.notices', 'loom.ctxMru',
+  'loom.automation.notices', 'loom.scheduled.notices', 'loom.ctxMru', 'loom.selfNotes',
 ];
 // Per-host keys that exist only in scoped form and are never migrated: the
 // unscoped round-1 Agent catalog belonged to whatever host had this origin (F11),
@@ -76,7 +76,33 @@ export function migrateLegacyStorage(storage, hostID) {
   let host;
   try {
     host = hostOf(hostID);
-    if (storage.getItem(HOST_SCOPE_MARKER) === '1') return { ...result, done: true };
+    if (storage.getItem(HOST_SCOPE_MARKER) === '1') {
+      // One-time follow-up move for loom.selfNotes on origins that migrated
+      // before loom.selfNotes joined OTHER_PER_HOST.
+      const legacyNotes = storage.getItem('loom.selfNotes');
+      if (legacyNotes !== null) {
+        let notesOwner = host;
+        try {
+          const recorded = storage.getItem(LAYOUT_OWNER_KEY);
+          if (isHostID(recorded)) notesOwner = recorded;
+          const meta = JSON.parse(storage.getItem('loom.pageState.meta') || 'null');
+          if (isHostID(meta?.host)) notesOwner = meta.host;
+        } catch { /* fall back to layout owner / host */ }
+        const targetKey = storageSlot('loom.selfNotes', notesOwner);
+        if (storage.getItem(targetKey) === null) {
+          storage.setItem(targetKey, legacyNotes);
+          if (storage.getItem(targetKey) === legacyNotes) {
+            storage.removeItem('loom.selfNotes');
+            result.moved++;
+            result.dropped++;
+          }
+        } else {
+          storage.removeItem('loom.selfNotes');
+          result.dropped++;
+        }
+      }
+      return { ...result, done: true };
+    }
   } catch { return result; }
   let owner = host;
   try {
