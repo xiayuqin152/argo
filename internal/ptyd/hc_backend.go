@@ -1832,12 +1832,13 @@ type hcSession struct {
 	reattachMu writeLock
 	display    *herdrcore.Display // guarded by reattachMu after the initial attach
 
-	attMu    sync.Mutex
-	att      *herdrcore.Attachment
-	draining []*herdrcore.Attachment // frames received on previous channels, in order
-	cols     int
-	rows     int
-	term     *terminal
+	attMu        sync.Mutex
+	att          *herdrcore.Attachment
+	draining     []*herdrcore.Attachment // frames received on previous channels, in order
+	cols         int
+	rows         int
+	extResizeGen uint64
+	term         *terminal
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -2322,6 +2323,7 @@ func (s *hcSession) Read(p []byte) (int, error) {
 					continue
 				}
 				s.cols, s.rows = int(ev.Cols), int(ev.Rows)
+				s.extResizeGen++
 				t := s.term
 				s.attMu.Unlock()
 				if t != nil {
@@ -2742,7 +2744,10 @@ func (s *hcSession) setDisplay(d Display) error {
 }
 
 func (s *hcSession) Resize(cols, rows int) error {
-	att := s.currentAttachment()
+	s.attMu.Lock()
+	att := s.att
+	gen := s.extResizeGen
+	s.attMu.Unlock()
 	if s.closed.Load() || att == nil {
 		return os.ErrClosed
 	}
@@ -2755,13 +2760,22 @@ func (s *hcSession) Resize(cols, rows int) error {
 		if att == nil {
 			return errTerminalExited
 		}
+		s.attMu.Lock()
+		gen = s.extResizeGen
+		term := s.term
+		s.attMu.Unlock()
+		if term != nil {
+			term.markResizeSend()
+		}
 		err = att.Resize(uint16(cols), uint16(rows))
 	}
 	if err != nil {
 		return err
 	}
 	s.attMu.Lock()
-	s.cols, s.rows = cols, rows
+	if s.att == att && s.extResizeGen == gen {
+		s.cols, s.rows = cols, rows
+	}
 	s.attMu.Unlock()
 	return nil
 }

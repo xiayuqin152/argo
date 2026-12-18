@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"loom/internal/apierr"
@@ -703,6 +705,21 @@ func (c *Client) ScreenContext(ctx context.Context, id string) (Screen, error) {
 // ErrHasTerminals: RestartIfIdle found live terminals.
 var ErrHasTerminals = errors.New("ptyd 里还有运行中的终端")
 
+// daemonLockFree reports whether the ptyd daemon lock file is not currently
+// held by a running or shutting-down daemon. It never creates the lock file.
+func daemonLockFree(socket string) bool {
+	if socket == "" {
+		return true
+	}
+	f, err := os.OpenFile(socket+".lock", os.O_RDWR, 0)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	return !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN)
+}
+
 // RestartIfIdle replaces a daemon that has no terminals (UD-03): it is
 // stopped and, when the client can spawn one, started again from the
 // caller's binary. With terminals it does nothing and returns
@@ -726,17 +743,27 @@ func (c *Client) RestartIfIdle(stop func(pid int) error) error {
 	}
 	c.invalidateObservation()
 	defer c.invalidateObservation()
-	if err := stop(pid); err != nil {
+	if err := func() error {
+		c.spawnMu.Lock()
+		defer c.spawnMu.Unlock()
+		if err := stop(pid); err != nil {
+			return err
+		}
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			now, err := c.PingWithin(time.Second, time.Second)
+			if err == nil {
+				if now != pid {
+					return nil
+				}
+			} else if daemonLockFree(c.Socket) {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("ptyd（pid %d）10 秒内没有退出", pid)
+			}
+		}
+	}(); err != nil {
 		return err
-	}
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		now, err := c.PingWithin(time.Second, time.Second)
-		if err != nil || now != pid {
-			break
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("ptyd（pid %d）10 秒内没有退出", pid)
-		}
 	}
 	if c.Spawn == nil {
 		return nil

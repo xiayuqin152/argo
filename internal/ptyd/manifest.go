@@ -100,7 +100,8 @@ type persister struct {
 	// this daemon, including the final flush at detach.
 	unclaimed []ManifestEntry
 
-	// Single-goroutine fields owned exclusively by persistLoop.
+	// Single-goroutine fields owned exclusively by persistLoop while running,
+	// and by CloseDetach after stopPersist waits for p.done.
 	lastEntries []byte
 	written     bool
 }
@@ -234,6 +235,10 @@ func (s *Server) writeManifest(p *persister) error {
 	if !ok {
 		return ErrUnavailable
 	}
+	return writeManifestEntries(p, entries)
+}
+
+func writeManifestEntries(p *persister, entries []ManifestEntry) error {
 	if len(p.unclaimed) > 0 {
 		entries = slices.Concat(p.unclaimed, entries)
 		sortEntries(entries)
@@ -256,6 +261,19 @@ func (s *Server) writeManifest(p *persister) error {
 	p.written = true
 	p.lastEntries = cur
 	return nil
+}
+
+// flushDetachManifest synchronously writes the frozen live terminal snapshot
+// during CloseDetach after persistLoop has exited (stopPersist), bypassing
+// liveEntries()'s s.closed gate while preserving p.unclaimed and dedup state.
+func (s *Server) flushDetachManifest(terms []*terminal) error {
+	s.mu.Lock()
+	p := s.persist
+	s.mu.Unlock()
+	if p == nil {
+		return nil
+	}
+	return writeManifestEntries(p, entriesFromTerminals(terms))
 }
 
 // flushPersist makes an Agent→shell transition durable before its wrapper
@@ -317,6 +335,22 @@ func (t *terminal) manifestEntry() (ManifestEntry, bool) {
 	return entry, true
 }
 
+func entriesFromTerminals(terms []*terminal) []ManifestEntry {
+	out := make([]ManifestEntry, 0, len(terms))
+	for _, t := range terms {
+		if entry, ok := t.manifestEntry(); ok {
+			out = append(out, entry)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Created.Equal(out[j].Created) {
+			return out[i].Created.Before(out[j].Created)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
 // liveEntries lists the terminals still running; false once closing.
 func (s *Server) liveEntries() ([]ManifestEntry, bool) {
 	s.mu.Lock()
@@ -331,19 +365,7 @@ func (s *Server) liveEntries() ([]ManifestEntry, bool) {
 		}
 	}
 	s.mu.Unlock()
-	out := make([]ManifestEntry, 0, len(terms))
-	for _, t := range terms {
-		if entry, ok := t.manifestEntry(); ok {
-			out = append(out, entry)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].Created.Equal(out[j].Created) {
-			return out[i].Created.Before(out[j].Created)
-		}
-		return out[i].ID < out[j].ID
-	})
-	return out, true
+	return entriesFromTerminals(terms), true
 }
 
 func sortEntries(list []ManifestEntry) {
