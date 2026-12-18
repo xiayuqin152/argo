@@ -43,6 +43,13 @@ const ALL = (host) => [
   `loom.drafts:${encodeURIComponent(host)}`,
   `loom.drafts:${encodeURIComponent(`${host}:chat`)}`,
   `loom.discuss:${encodeURIComponent(host)}`,
+  `loom.boot.${host}`,
+  `loom.recallPins:${encodeURIComponent(host)}`,
+  `loom.sentHistory:${encodeURIComponent(host)}`,
+  `loom.leave.prefs:${encodeURIComponent(host)}`,
+  `loom.leave.active:${encodeURIComponent(host)}`,
+  `loom.layout.offered.${encodeURIComponent(host)}.w1`,
+  `loom.pageState.stash.${host}`,
 ];
 
 test('only the removed host\'s keys go; another host and window settings stay', () => {
@@ -50,6 +57,7 @@ test('only the removed host\'s keys go; another host and window settings stay', 
     'loom.settings': '{"termFont":15}',
     'argo.chat.workingEnter': 'queue',
     'loom.layout.owner': A,
+    'loom.pageState.meta': JSON.stringify({ v: 1, host: A, keys: {} }),
     'loom.focus': JSON.stringify({ hostID: A, wsID: 'w1' }),
   };
   for (const key of ALL(A)) entries[key] = 'a';
@@ -62,6 +70,7 @@ test('only the removed host\'s keys go; another host and window settings stay', 
   assert.equal(store.getItem('loom.settings'), '{"termFont":15}', 'window-wide settings are not touched');
   assert.equal(store.getItem('argo.chat.workingEnter'), 'queue', 'window-wide chat working-enter preference is not touched');
   assert.equal(store.has('loom.layout.owner'), false, 'the removed host no longer owns the origin');
+  assert.equal(store.has('loom.pageState.meta'), false, 'the removed host no longer owns page-state meta');
   assert.equal(store.has('loom.focus'), false, 'the last-focus record of the removed host is gone (R7)');
 });
 

@@ -579,7 +579,7 @@ export function installCommandBlocks(env) {
     ];
     const menu = env.contextMenu(x, y, items(), { label: '命令块' });
     // The terminal's handoff state comes from loomd once; the rows follow.
-    if (env.handoff?.on() && !pane.isAgentPane && !env.handoff.cached(pane)) env.handoff.load(pane).then(() => menu?._setItems?.(items()), () => {});
+    if (env.handoff?.on(pane) && !pane.isAgentPane && !env.handoff.cached(pane)) env.handoff.load(pane).then(() => menu?._setItems?.(items()), () => {});
   };
 }
 
@@ -587,7 +587,7 @@ export function installCommandBlocks(env) {
 // shell goes to an Agent only when handed off here: this running block (once)
 // or every failure of this terminal. A finished block has 「发给 Agent」.
 function handoffItems(env, pane, b) {
-  if (!env.handoff?.on() || pane.isAgentPane) return [];
+  if (!env.handoff?.on(pane) || pane.isAgentPane) return [];
   const st = env.handoff.cached(pane) || { all: false, blocks: [] };
   const toggle = (seq, value, done) => env.handoff.set(pane, seq, value).then(() => env.toast(done), (e) => env.toast('没有保存：' + (e?.message || e), 'warn'));
   // BG184-01: the menu was built while the command ran; by the click it may

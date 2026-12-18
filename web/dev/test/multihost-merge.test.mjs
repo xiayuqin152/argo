@@ -99,6 +99,9 @@ test('mutating requests after a wait are pinned to their host', () => {
     'team.js': ['saveRoles', 'resetRoles', 'setLedgerItem', 'ledger', 'taskTranscript', 'editProfile'],
     'sidebar.js': ['addProjectRoot', 'updateProject', 'updateWorkspace', 'createWorkspace', 'deleteTerminal'],
     'notifyout.js': ['notifyTargets', 'notifyStatus', 'testNotifyTarget', 'notifyHistory', 'retryNotifyDelivery', 'restoreNotifyTarget', 'updateNotifyTargets', 'notifyPreview'],
+    'resume-paste.js': ['resumeCheck', 'sessionHandoff', 'resumeSession'],
+    'git-op-menu.js': ['enqueue', 'abortPlan', 'abortGit', 'restoreAbortBackup'],
+    'keepfull.js': ['enqueue', 'taskCapacity', 'setTaskCapacity', 'setTaskLimits', 'hostResources'],
   };
   const bad = [];
   for (const [file, names] of Object.entries(banned)) {

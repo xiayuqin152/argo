@@ -929,6 +929,8 @@ bus.on('host', () => {
   indexNext = null;
   indexRead = null;
   indexPoller.pause();
+  bus.emit('index', []);
+  bus.emit('watch-issue', null);
   pendingWatchGit.clear();
   abortActiveGitReads();
   pendingWatchIndexCtx = null;
@@ -1846,9 +1848,9 @@ async function readWorkspaces({ manual = false, background = false } = {}) {
 
 // What a page script error was recorded under (pageerrors.js): the surface in
 // front, never a name or path.
-function showHealthWarnings(list) {
-  applyHealthRead(list);
-  for (const w of freshWarnings(list)) toast(w.message, 'warn');
+function showHealthWarnings(list, hostID = activeHostID()) {
+  applyHealthRead(list, hostID);
+  for (const w of freshWarnings(list, globalThis.sessionStorage, hostID)) toast(w.message, 'warn');
 }
 function currentView() {
   if (settings.settingsOpen()) return 'settings';
@@ -1901,6 +1903,7 @@ async function loadHostHealth(hostID) {
     if (activeHostID() !== hostID) return false;
     if (typeof hl?.home === 'string') app.home = hl.home;
     setCaps(hl?.capabilities);
+    showHealthWarnings(hl?.warnings, hostID);
     return true;
   } catch {
     if (activeHostID() === hostID) setCaps(hostView(hostID)?.capabilities || []);
@@ -2228,8 +2231,7 @@ const ready = (async () => {
     // A persistent warning stays in the status bar as ⚠ N; the toast is
     // deduplicated for this tab session so a reload cannot repeat it (OR-012).
     const warnings = (hl?.warnings || []).filter((w) => w.component !== 'browser' && w.message);
-    showHealthWarnings(warnings);
-    for (const w of freshWarnings(warnings)) toast(w.message, 'warn');
+    showHealthWarnings(warnings, bootHost);
   }, () => { if (activeHostID() === bootHost) setCaps(hostView(bootHost)?.capabilities || []); /* status bar shows it */ });
   if (bootHost === pageHostID() && !Array.isArray(boot.capabilities)) await health;
   await mediaKeyReady;
@@ -2421,16 +2423,6 @@ bus.on('digest-open', async (t) => {
     const r = await launchNativeSession({ id: t.session, engine: t.engine }, 'resume', ws, { intent });
     if (r !== 'stale') toast(r === 'running' ? '这个会话已在运行，已切到它的终端' : '已续接会话');
   } catch (e) { toastError('续接失败：', e); }
-});
-
-// FT126-03: an automation record acts in its own workspace: switch first.
-bus.on('in-workspace', async ({ ws, then } = {}) => {
-  if (ws && ws !== app.wsId) {
-    if (!app.workspaces.some((w) => w.id === ws)) { toast('这条记录所在的工作区已经不存在了', 'warn'); return; }
-    await switchWorkspace(ws);
-    if (app.wsId !== ws) return;
-  }
-  await then?.();
 });
 
 // WF-20: a history row of another workspace resumes (or forks) there: switch

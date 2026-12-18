@@ -772,7 +772,7 @@ function openPaneMenu(pane, anchor) {
   const notify = agentNotifyItems(pane.agent?.run, pane.ws);
   if (items.length && notify.length) items.push('-');
   items.push(...notify);
-  if (pane.agent) { if (notify.length) items.push('-'); items.push(...agentBudgetItems(pane.agent.run, { anchor: pane.moreBtn })); }
+  if (pane.agent) { if (notify.length) items.push('-'); items.push(...agentBudgetItems(pane.agent.run, { anchor: pane.moreBtn, hostID: pane.hostID, ws: pane.ws, card: a })); }
   if (!items.length) { anchor.setAttribute('aria-expanded', 'false'); return; }
   contextMenu(r.left, r.bottom + 4, items, { anchor, label: '会话操作' });
 }
@@ -2280,7 +2280,7 @@ class TerminalPane {
     const moreHidden = !on && !(this.info.alive && this.info.unmanaged?.engine);
     if (this.moreBtn.hidden !== moreHidden) this.moreBtn.hidden = moreHidden;
     this.updateMembersEntry(a);
-    interruptChip(this.stopChip, this.agent?.run);
+    interruptChip(this.stopChip, this.agent?.run, this.hostID);
     if (!showUsage) {
       if (usagePop && usagePane === this) closeUsagePopover();
       return;
@@ -4794,6 +4794,10 @@ export function initTerminals(area) {
     }
     if (batch.changed) bus.emit('terminals-changed', { terminalListChanged: false });
   });
+  bus.on('agent-interrupted', (run, hostID = activeHostID()) => {
+    const fp = floating?.pane;
+    if (fp && fp.agent?.run === run && sameHostID(fp.hostID, hostID) && fp.stopChip) fp.updateAgentInfo();
+  });
   blockMenu = installCommandBlocks({
     register, isMac,
     focused: focusedPane,
@@ -4815,7 +4819,7 @@ export function initTerminals(area) {
     save: (title, text) => { const name = exportFilename(title); downloadText(name, text); return name; },
     rerun: (pane, command) => (blockRerun ? blockRerun(pane, command) : false),
     handoff: {
-      on: () => !!blockHandoff?.on(),
+      on: (pane) => !!blockHandoff?.on(pane),
       cached: (pane) => blockHandoff?.cached(pane) || null,
       load: (pane) => blockHandoff.load(pane),
       set: (pane, seq, on) => blockHandoff.set(pane, seq, on),
@@ -8333,7 +8337,7 @@ export async function openAddMenu(anchor = addMenuAnchor(), { any = false, agent
         title: '超过设置的时间、Token 或估算费用时提醒一次；只提醒，不停止 Agent',
         onClick: () => {
           closeMenu('budget');
-          openBudgetPanel({ initial: launchBudget, title: '新 Agent', anchor,
+          openBudgetPanel({ hostID: menuHost, initial: launchBudget, title: '新 Agent', anchor,
             onSaved: (b) => {
               launchBudget = b && (b.minutes > 0 || b.tokens > 0 || b.cost > 0) ? b : null;
               toast(launchBudget ? `这次启动的预算提醒：${launchBudgetSummary(launchBudget)}` : '这次启动不设预算提醒');

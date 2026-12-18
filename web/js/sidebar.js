@@ -1872,7 +1872,7 @@ function agentMenu(x, y, ws, item, title) {
     plan ? { label: `查看计划（${chipText(plan)}）`, icon: 'task', onClick: () => openPlan(['row:' + item.run], () => liveCard(item.run)?.plan) } : null,
     { label: '复制标题', icon: 'copy', onClick: () => copy(title, '已复制标题') },
     ...(item.managed ? ['-', ...agentNotifyItems(item.run, ws.id)] : []),
-    ...(item.managed ? ['-', ...agentBudgetItems(item.run, { x, y })] : []),
+    ...(item.managed ? ['-', ...agentBudgetItems(item.run, { x, y, hostID: ws.hostID || activeHostID(), ws: ws.id, card })] : []),
     ...(item.run ? ext.agentMenu.flatMap((fn) => fn(ws, item, title) || []) : []),
     '-',
     { label: '关闭终端', icon: 'x', danger: true, onClick: () => closeAgentTerminal(ws, item, title) },

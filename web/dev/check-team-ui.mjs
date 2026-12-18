@@ -581,13 +581,20 @@ focusedHost = 'self'; pageState.ws = null; delete pageState.wsId; profilesNow = 
   const row = (running) => ({ key: 'mycc', running, limit: 30, queued: 0, free: 30 - running, keepFull: true });
   let cap = { total: 40, maxLoad: 0, maxCPU: 0.75, maxMem: 0.5, rows: [row(17), { key: 'dscc', running: 6, limit: 6, queued: 0, free: 0 }], other: 0, active: 23, fillText: '{cli} 运行 {running}/{limit}，空 {free} 个' };
   const lead = { run: 'ld', leader: true, state: 'done', stateStartedAt: new Date(Date.now() - 5 * 60000).toISOString(), queued: 0 };
+  const kfApi = {
+    enqueue: async (run, body) => { sent.push([run, body]); return { delivered: true }; },
+    taskCapacity: async () => cap,
+    hostResources: async () => null,
+    setTaskCapacity: async (body) => { put.push(body); return cap; },
+    setTaskLimits: async (base, next) => { limitsCalls.push([base, next]); const a = limitsAnswers.shift(); if (a instanceof Error) throw a; return a; },
+  };
+  const { HostScopedSet } = await import('../js/host-client.js');
   const kfDeps = {
     './delivery-model.js': deps['./delivery-model.js'],
-    './util.js': { h, icon: (s) => h('span', s), bus: { on: (ev, fn) => { listeners[ev] = fn; } } },
-    './api.js': { api: { enqueue: async (run, body) => { sent.push([run, body]); return { delivered: true }; },
-      taskCapacity: async () => cap, setTaskCapacity: async (body) => { put.push(body); return cap; },
-      setTaskLimits: async (base, next) => { limitsCalls.push([base, next]); const a = limitsAnswers.shift(); if (a instanceof Error) throw a; return a; } } },
-    './state.js': { app: { agents: new Map([['ld', lead]]) } },
+    './util.js': { h, icon: (s) => h('span', s), bus: { on: (ev, fn) => { listeners[ev] = fn; return () => { if (listeners[ev] === fn) delete listeners[ev]; }; } } },
+    './api.js': { api: kfApi, apiFor: () => kfApi },
+    './host-client.js': { activeHostID: () => 'self', HostScopedSet },
+    './state.js': { app: { agents: new Map([['ld', lead]]) }, hostFocused: () => true },
     './ui.js': { toast: (...a) => kfToasts.push(a), toastError: (s, e) => kfToasts.push([s + (e?.message || e), 'err']), modal: async (o) => kfModal(o) }, './settings.js': { addSettingsSection: (cat, fn) => kfSections.push(fn) }, './agents.js': { teamHeaderExtras: headerExtras },
     './error-model.js': await import('../js/error-model.js'),
     './sidebar.js': { addAgentRowExtra: (fn) => rowExtras.push(fn), render: () => sidebarRenders++ },

@@ -612,15 +612,16 @@ export function toast(msg, kind = '', opts) {
       : h('span.toast-text', { id: 'toast-msg-' + (++toastSeq) }, node || text);
     t.append(body);
     // action: {label, run}, or a list of them (FT136-02: 「撤销」 next to another).
-    if (action) {
+    const actionList = action ? [action].flat() : [];
+    if (actionList.length) {
       t._action = true;
       t.classList.add('has-action');
-      [action].flat().forEach((a, i) => t.append(h('button.btn.sm.toast-action', { type: 'button', 'aria-describedby': body.id, onclick: () => { closeToast(t); toastLog.take(t._log, i)?.(); } }, a.label)));
+      actionList.forEach((a, i) => t.append(h('button.btn.sm.toast-action', { type: 'button', 'aria-describedby': body.id, onclick: () => { closeToast(t); toastLog.take(t._log, i)?.(); } }, a.label)));
     }
     if (tools) t.append(toastTools(t, body));
     if (open) {
       t.title = '点击打开';
-      t.addEventListener('click', (e) => { if (!e.target.closest('button') || e.target.closest('.toast-open')) { closeToast(t); toastLog.take(t._log)?.(); } });
+      t.addEventListener('click', (e) => { if (!e.target.closest('button') || e.target.closest('.toast-open')) { closeToast(t); toastLog.take(t._log, actionList.length)?.(); } });
     }
     t.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); closeToast(t); } });
     region.append(t);
@@ -630,9 +631,14 @@ export function toast(msg, kind = '', opts) {
     holdTimer(t, ms);
     if (focus) t.querySelector('button')?.focus();
   }
+  const logActionList = action ? [action].flat() : [];
+  const logActs = [
+    ...logActionList.map(({ label, run }) => ({ label, run })),
+    ...(open ? [{ label: '打开', run: open }] : []),
+  ];
   t._log = toastLog.add(kind, text, {
     where: toastWhere(),
-    acts: action ? [action].flat().map(({ label, run }) => ({ label, run })) : open ? [{ label: '打开', run: open }] : undefined,
+    acts: logActs.length ? logActs : undefined,
     // FT73-03: the requests that failed with the reason this text quotes.
     detail: tools ? failureDetails(text).map((d) => '请求：' + d).join('\n') : '',
   });

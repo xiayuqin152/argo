@@ -7,7 +7,8 @@
 // after every later compaction. Nothing is sent by itself.
 import { h, icon, bus } from './util.js';
 import { app, hostIdentity } from './state.js';
-import { api } from './api.js';
+import { apiFor } from './api.js';
+import { activeHostID } from './host-client.js';
 import { modal, toast, toastError } from './ui.js';
 import { paneChips, addPaneMenuItem, allPanes } from './terminals.js';
 import { requirementsQuote } from './quote-model.js';
@@ -15,24 +16,53 @@ import { placeQuote } from './quote-to.js';
 import { normalizeUserTurns } from './agentrail-model.js';
 import { compactionsGrown, recallItems, chosenTexts, loadPins, setPin, recallHint } from './compact-recall-model.js';
 
-const seen = new Map();    // run -> the compaction count last seen
-const pending = new Map(); // run -> N of the hint still shown
-const chips = new WeakMap(); // pane -> {box, text}
+const sameHost = (a, b) => (a || 'self') === (b || 'self');
+const seenByHost = new Map();    // hostID -> Map(run -> compaction count)
+const pendingByHost = new Map(); // hostID -> Map(run -> N of hint still shown)
+const chips = new WeakMap();     // pane -> {box, text}
+
+const seenFor = (hostID = activeHostID()) => {
+  const id = hostID || 'self';
+  let m = seenByHost.get(id);
+  if (!m) { m = new Map(); seenByHost.set(id, m); }
+  return m;
+};
+const pendingFor = (hostID = activeHostID()) => {
+  const id = hostID || 'self';
+  let m = pendingByHost.get(id);
+  if (!m) { m = new Map(); pendingByHost.set(id, m); }
+  return m;
+};
 
 const storage = (() => { try { return window.localStorage; } catch { return null; } })();
-let pinStore = { key: undefined, pins: new Map() };
-function pinsNow() {
-  const host = hostIdentity();
-  const key = host ? `loom.recallPins:${encodeURIComponent(host)}` : null;
-  if (key !== pinStore.key) pinStore = { key, pins: loadPins(storage, key) };
-  return pinStore;
+const pinStores = new Map(); // storageKey -> { key, pins }
+function pinHost(hostID) {
+  const id = hostID || activeHostID();
+  if (sameHost(id, activeHostID())) return hostIdentity();
+  return id === 'self' ? (app.pageHostName || '') : id;
 }
+function pinsFor(hostID = activeHostID()) {
+  const host = pinHost(hostID);
+  const key = host ? `loom.recallPins:${encodeURIComponent(host)}` : null;
+  if (!key) return { key: null, pins: new Map() };
+  let hit = pinStores.get(key);
+  if (!hit) { hit = { key, pins: loadPins(storage, key) }; pinStores.set(key, hit); }
+  return hit;
+}
+
+bus.on('hosts-removed', (ids) => {
+  for (const id of ids || []) {
+    seenByHost.delete(id);
+    pendingByHost.delete(id);
+    pinStores.delete(`loom.recallPins:${encodeURIComponent(id)}`);
+  }
+});
 
 function paint(pane) {
   const c = chips.get(pane);
   if (!c) return;
   if (!pane.agent) { c.box.hidden = true; return; }
-  const n = pending.get(pane.agent.run);
+  const n = pendingFor(pane.hostID || activeHostID()).get(pane.agent.run);
   c.box.hidden = !n;
   if (n) c.text.textContent = recallHint(n);
 }
@@ -42,7 +72,7 @@ paneChips.push((pane) => {
   const text = h('span');
   const box = h('span.pane-recall', { hidden: true },
     h('button.pane-link', { type: 'button', title: '列出你对这个 Agent 说过的话，勾选几条作为引用重新发给它（不会自动发送）', onclick: () => openRecall(pane) }, text),
-    h('button.icon-btn.pane-recall-x', { type: 'button', title: '不用了', 'aria-label': '关闭压缩提示', onclick: () => dismiss(pane.agent?.run) }, icon('x')));
+    h('button.icon-btn.pane-recall-x', { type: 'button', title: '不用了', 'aria-label': '关闭压缩提示', onclick: () => dismiss(pane.agent?.run, pane.hostID || activeHostID(), pane) }, icon('x')));
   chips.set(pane, { box, text });
   pane.onHeadUpdate?.(() => paint(pane));
   paint(pane);
@@ -50,54 +80,69 @@ paneChips.push((pane) => {
 });
 
 // Conversation mode already marks each compaction in the transcript.
-addPaneMenuItem(pane => {
+addPaneMenuItem((pane) => {
   if (!pane.agent || !pane.chat?.active || app.settings.workspaceMode !== 'session') return null;
   return { label: '回顾我的要求…', onClick: () => openRecall(pane) };
 });
 
-function dismiss(run) {
+function dismiss(run, hostID = activeHostID(), pane = null) {
   if (!run) return;
-  pending.delete(run);
-  for (const p of allPanes()) if (p.agent?.run === run) paint(p);
+  pendingFor(hostID).delete(run);
+  if (pane) paint(pane);
+  for (const p of allPanes()) {
+    if (p !== pane && p.agent?.run === run && sameHost(p.hostID || activeHostID(), hostID)) paint(p);
+  }
 }
 
-// Every card the page holds, all workspaces: a compaction while another
-// workspace is shown is still noticed there.
-bus.on('agents', () => {
-  const cards = [...(app.agentsByWs?.values() || [])].flat();
-  for (const { run, n } of compactionsGrown(seen, cards)) pending.set(run, n);
-  for (const p of allPanes()) paint(p);
-});
+function observeAgents(d) {
+  const hostID = d?.hostID || activeHostID();
+  const byWs = typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : app.agentsByWs;
+  const cards = [...(byWs?.values?.() || [])].flat();
+  const pending = pendingFor(hostID);
+  for (const { run, n } of compactionsGrown(seenFor(hostID), cards)) pending.set(run, n);
+  for (const p of allPanes()) if (sameHost(p.hostID || activeHostID(), hostID)) paint(p);
+}
+
+bus.on('agents', observeAgents);
+bus.on('agents-host', observeAgents);
 bus.on('terminals-changed', () => { for (const p of allPanes()) if (chips.has(p)) paint(p); });
 
 export async function openRecall(pane) {
   const run = pane.agent?.run;
   if (!run) return;
-  const card = app.agents.get(run);
-  let turns = [], ledger = null;
+  const hostID = pane.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
+  const byWs = typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : app.agentsByWs;
+  const card = pane.card?.()
+    || byWs?.get?.(pane.ws)?.find((a) => a.run === run)
+    || (sameHost(hostID, activeHostID()) ? app.agents?.get?.(run) : null);
+  let turns = [], ledger = null, leader = false;
   try {
-    const v = await api.agent(run);
+    const v = await hostApi.agent(run);
+    if (pane.released || pane.agent?.run !== run) return;
     turns = normalizeUserTurns(v?.userTurns);
-    if (card?.leader) ledger = await api.ledger(run).catch(() => null);
+    leader = !!(card?.leader || v?.leader || pane.agent?.leader);
+    if (leader) ledger = await hostApi.ledger(run).catch(() => null);
   } catch (e) { toastError('读取你说过的话失败：', e); return; }
-  const { pins } = pinsNow();
-  const items = recallItems({ turns, ledger, leader: !!card?.leader, pins: pins.get(run) || new Set() });
-  dismiss(run);
+  if (pane.released || pane.agent?.run !== run) return;
+  const { pins } = pinsFor(hostID);
+  const items = recallItems({ turns, ledger, leader, pins: pins.get(run) || new Set() });
+  dismiss(run, hostID, pane);
   if (!items.length) { toast('还没有你对这个 Agent 说过的话', 'warn'); return; }
   const checked = new Set(items.filter((i) => i.checked).map((i) => i.key));
   const rows = items.map((it) => {
     const box = h('input', { type: 'checkbox', checked: checked.has(it.key), 'aria-label': it.text.split('\n')[0],
       onchange: () => { if (box.checked) checked.add(it.key); else checked.delete(it.key); } });
-    const pinned = () => pinsNow().pins.get(run)?.has(it.key) || false;
+    const pinned = () => pinsFor(hostID).pins.get(run)?.has(it.key) || false;
     const pin = h('button.icon-btn.recall-pin', { type: 'button', 'aria-pressed': String(pinned()), title: '钉住：以后每次压缩后默认勾上', 'aria-label': '钉住这条',
-      onclick: () => { const s = pinsNow(); setPin(s.pins, storage, s.key, run, it.key, !pinned()); pin.setAttribute('aria-pressed', String(pinned())); } }, icon('pin'));
+      onclick: () => { const s = pinsFor(hostID); setPin(s.pins, storage, s.key, run, it.key, !pinned()); pin.setAttribute('aria-pressed', String(pinned())); } }, icon('pin'));
     const first = it.text.split('\n')[0];
     const body = it.text.includes('\n') || first.length > 80
       ? h('details.recall-text', h('summary', first), h('div.recall-full', it.text))
       : h('span.recall-text', it.text);
     return h('li.recall-row', { dataset: { key: it.key } }, h('label', box, body), pin);
   });
-  const source = card?.leader && ledger ? '需求台账里还没做完的' : '你说过的话';
+  const source = leader && ledger ? '需求台账里还没做完的' : '你说过的话';
   const body = h('div.recall', h('p.hint', `勾选要重新发给它的几条（${source}，最新在上）；钉住的以后每次压缩后默认勾上。`), h('ol.recall-list', ...rows));
   const confirmed = await modal({ title: '回顾我的要求', body, init: (c) => c.box.classList.add('recall-dialog'), buttons: [
     { label: '取消', value: null },
@@ -107,5 +152,5 @@ export async function openRecall(pane) {
       return q.quote;
     } },
   ] });
-  if (confirmed) await placeQuote(pane.id, confirmed);
+  if (confirmed && !pane.released && pane.agent?.run === run) await placeQuote(pane.id, confirmed, hostID);
 }
