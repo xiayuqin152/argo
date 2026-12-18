@@ -202,15 +202,21 @@ type Options struct {
 type Hub struct {
 	opts Options
 
-	// callbackMu serializes HostChanged and ChannelStats callbacks.
-	// Lock order is strictly callbackMu -> mu (never mu -> callbackMu).
-	callbackMu sync.Mutex
+	// cbMu guards the ordered per-Hub callback queue and on-demand worker that
+	// serializes HostChanged, ChannelStats, and RevokeChannels off serveHost's
+	// WebSocket read goroutine. Never nest cbMu and mu.
+	cbMu      sync.Mutex
+	cbQueue   []hostCallback
+	cbRunning bool
+	cbClosed  bool
+	cbDone    chan struct{}
 
-	mu     sync.Mutex
-	host   *host
-	subs   map[*sub]struct{}
-	nextID int64
-	closed bool
+	mu       sync.Mutex
+	host     *host
+	lastHost *host
+	subs     map[*sub]struct{}
+	nextID   int64
+	closed   bool
 	// inflight is every Agent call that started and has not ended, by its
 	// activity id: a page or host that connects meanwhile gets it first.
 	inflight map[int64]inflightActivity
@@ -270,6 +276,7 @@ func (h *Hub) Close() {
 	for s := range subs {
 		s.stop()
 	}
+	h.closeCallbacks()
 }
 
 // Do validates and runs one op for caller.

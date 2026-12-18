@@ -394,10 +394,16 @@ func (h *Hub) inflightLocked() []inflightActivity {
 	return list
 }
 
-func (h *Hub) send(b []byte) {
+// sendFromHost broadcasts raw to page subscribers only while hs is still the
+// active host, atomically under h.mu with serveHost's host replacement.
+func (h *Hub) sendFromHost(hs *host, raw []byte) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.sendLocked(b)
+	if h.closed || h.host != hs {
+		return false
+	}
+	h.sendLocked(append([]byte(nil), raw...))
+	return true
 }
 
 func (h *Hub) sendLocked(b []byte) {
