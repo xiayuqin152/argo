@@ -509,3 +509,336 @@ func TestCodexSessionExportPreservesCommandAndCustomToolResults(t *testing.T) {
 		{ended: true, failed: false}, // shared_call in turn-2 completed via turn_context attribution
 	})
 }
+
+func TestSessionExportRedactsTitlesAndUntitledFirstPrompt(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	const (
+		ghpToken    = "ghp_1234567890abcdefghij1234567890"
+		skProjToken = "sk-proj-1234567890abcdef1234567890"
+		cnPassword  = "hunter2pass"
+	)
+
+	e := newEnv(t)
+	root := sessionRoot(t, e, "title-redact")
+	ws := e.workspace(root)
+	writeClaude := func(id, extraLines, firstPrompt string) {
+		t.Helper()
+		rec := func(body string) string {
+			return `{"sessionId":"` + id + `","cwd":` + strconvQuote(root) + `,` + body + "}\n"
+		}
+		content := extraLines +
+			rec(`"type":"user","timestamp":"2026-11-06T09:00:00.000Z","uuid":"u1","message":{"role":"user","content":`+strconvQuote(firstPrompt)+`}`) +
+			rec(`"type":"assistant","timestamp":"2026-11-06T09:00:01.000Z","uuid":"a1","message":{"content":[{"type":"text","text":"好的，已完成"}]}`)
+		write(t, filepath.Join(e.home, ".claude", "projects", providers.ClaudeProjectPath(root), id+".jsonl"), content)
+	}
+
+	// (a) CustomTitle with secret + clean turns: title must be masked and Masked=true.
+	t.Run("custom title secret", func(t *testing.T) {
+		id := "5f0c6a7e-7777-4000-8000-000000000101"
+		extra := `{"type":"custom-title","sessionId":"` + id + `","customTitle":"部署 token=` + ghpToken + ` 密码：` + cnPassword + `"}` + "\n"
+		writeClaude(id, extra, "检查服务健康状态")
+		w := e.do(http.MethodGet, "/api/sessions/"+id+"/export?ws="+url.QueryEscape(ws), nil, bearer)
+		if w.Code != http.StatusOK {
+			t.Fatalf("export status=%d body=%s", w.Code, w.Body)
+		}
+		body := w.Body.String()
+		for _, leak := range []string{ghpToken, "ghp_123456789", cnPassword} {
+			if strings.Contains(body, leak) {
+				t.Fatalf("export response leaked %q: %s", leak, body)
+			}
+		}
+		var v exportView
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		if !v.Masked || !strings.Contains(v.Title, "***") {
+			t.Fatalf("expected masked title and Masked=true, got title=%q masked=%v", v.Title, v.Masked)
+		}
+	})
+
+	// (b) NativeTitle (ai-title) with secret + clean turns.
+	t.Run("native title secret", func(t *testing.T) {
+		id := "5f0c6a7e-7777-4000-8000-000000000102"
+		extra := `{"type":"ai-title","sessionId":"` + id + `","aiTitle":"排查 ` + skProjToken + ` 故障"}` + "\n"
+		writeClaude(id, extra, "查看日志")
+		w := e.do(http.MethodGet, "/api/sessions/"+id+"/export?ws="+url.QueryEscape(ws), nil, bearer)
+		if w.Code != http.StatusOK {
+			t.Fatalf("export status=%d body=%s", w.Code, w.Body)
+		}
+		body := w.Body.String()
+		for _, leak := range []string{skProjToken, "sk-proj-12345"} {
+			if strings.Contains(body, leak) {
+				t.Fatalf("export response leaked %q: %s", leak, body)
+			}
+		}
+		var v exportView
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		if !v.Masked || !strings.Contains(v.Title, "***") {
+			t.Fatalf("expected masked native title and Masked=true, got title=%q masked=%v", v.Title, v.Masked)
+		}
+	})
+
+	// (c) run.Title with secret + clean turns.
+	t.Run("run title secret", func(t *testing.T) {
+		id := "5f0c6a7e-7777-4000-8000-000000000103"
+		writeClaude(id, "", "查看配置")
+		m := model.Manifest{
+			ID:            store.NewID(),
+			WorkspaceID:   ws,
+			CWD:           root,
+			Title:         "发布 token=" + ghpToken,
+			LaunchID:      store.UUID(),
+			RootSessionID: id,
+			NativeHome:    filepath.Join(e.home, ".claude"),
+			Created:       time.Now().UTC(),
+			Profile:       model.Profile{Name: "Claude", Engine: "claude", Command: "claude"},
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		w := e.do(http.MethodGet, "/api/sessions/"+id+"/export?ws="+url.QueryEscape(ws), nil, bearer)
+		if w.Code != http.StatusOK {
+			t.Fatalf("export status=%d body=%s", w.Code, w.Body)
+		}
+		body := w.Body.String()
+		for _, leak := range []string{ghpToken, "ghp_123456789"} {
+			if strings.Contains(body, leak) {
+				t.Fatalf("export response leaked %q: %s", leak, body)
+			}
+		}
+		var v exportView
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		if v.Run != m.ID || !v.Masked || !strings.Contains(v.Title, "***") {
+			t.Fatalf("expected run=%s masked title and Masked=true, got run=%q title=%q masked=%v", m.ID, v.Run, v.Title, v.Masked)
+		}
+	})
+
+	// (d) Untitled session whose first prompt starts with a token: must redact before 14-grapheme clipping.
+	for _, tc := range []struct {
+		name   string
+		id     string
+		prompt string
+		leaks  []string
+	}{
+		{
+			name:   "untitled ghp prefix",
+			id:     "5f0c6a7e-7777-4000-8000-000000000104",
+			prompt: ghpToken + " fix auth",
+			leaks:  []string{ghpToken, "ghp_123456789", "ghp_"},
+		},
+		{
+			name:   "untitled sk-proj prefix",
+			id:     "5f0c6a7e-7777-4000-8000-000000000105",
+			prompt: skProjToken + " debug",
+			leaks:  []string{skProjToken, "sk-proj-12345", "sk-proj-"},
+		},
+		{
+			name:   "untitled token only",
+			id:     "5f0c6a7e-7777-4000-8000-000000000106",
+			prompt: ghpToken,
+			leaks:  []string{ghpToken, "ghp_123456789", "ghp_"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeClaude(tc.id, "", tc.prompt)
+			w := e.do(http.MethodGet, "/api/sessions/"+tc.id+"/export?ws="+url.QueryEscape(ws), nil, bearer)
+			if w.Code != http.StatusOK {
+				t.Fatalf("export status=%d body=%s", w.Code, w.Body)
+			}
+			body := w.Body.String()
+			for _, leak := range tc.leaks {
+				if strings.Contains(body, leak) {
+					t.Fatalf("export response leaked %q: %s", leak, body)
+				}
+			}
+			var v exportView
+			if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+				t.Fatal(err)
+			}
+			if !v.Masked || v.Title == "" {
+				t.Fatalf("expected non-empty masked title and Masked=true, got title=%q masked=%v", v.Title, v.Masked)
+			}
+		})
+	}
+}
+
+func TestAgentExportRedactsTitlesAndUntitledFirstPrompt(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	const (
+		ghpToken    = "ghp_1234567890abcdefghij1234567890"
+		skProjToken = "sk-proj-1234567890abcdef1234567890"
+		cnPassword  = "hunter2pass"
+	)
+
+	e := newEnvWith(t, Timing{LoadEvery: 10 * time.Millisecond, PollEvery: time.Hour})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+
+	makeRun := func(t *testing.T, runTitle, extraLines, firstPrompt string) string {
+		t.Helper()
+		sid := store.UUID()
+		m := model.Manifest{
+			ID:            store.NewID(),
+			WorkspaceID:   ws,
+			CWD:           root,
+			Title:         runTitle,
+			LaunchID:      store.UUID(),
+			RootSessionID: sid,
+			NativeHome:    filepath.Join(e.home, "native-"+sid[:8]),
+			Created:       time.Now().UTC(),
+			Profile:       model.Profile{Name: "Fake", Engine: "claude", Command: "fake-cc"},
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		transcript := providers.ClaudeTranscriptPath(m.NativeHome, m.CWD, sid)
+		body := extraLines +
+			`{"type":"user","sessionId":"` + sid + `","cwd":` + strconvQuote(root) + `,"uuid":"u1","message":{"role":"user","content":` + strconvQuote(firstPrompt) + `}}` + "\n" +
+			`{"type":"assistant","sessionId":"` + sid + `","cwd":` + strconvQuote(root) + `,"uuid":"a1","message":{"content":[{"type":"text","text":"已完成"}]}}` + "\n"
+		write(t, transcript, body)
+		now, code := time.Now().UTC(), 0
+		if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: m.LaunchID, Started: now.Add(-time.Minute), Exited: &now, ExitCode: &code, EndReason: model.EndExit}); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(agentMeta{Run: m.ID, Profile: m.Profile.Name, Engine: m.Profile.Engine})
+		info, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws, CWD: root, Command: []string{"/bin/sh"}, EndedAgent: raw, Cols: 80, Rows: 24})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { e.s.PTY.Kill(info.ID) })
+		return m.ID
+	}
+
+	for _, tc := range []struct {
+		name        string
+		runTitle    string
+		extraLines  string
+		firstPrompt string
+		leaks       []string
+	}{
+		{
+			name:        "manifest title secret with clean turns",
+			runTitle:    "部署 token=" + ghpToken,
+			firstPrompt: "检查健康状态",
+			leaks:       []string{ghpToken, "ghp_123456789", "ghp_"},
+		},
+		{
+			name:        "native snap title secret with clean turns",
+			extraLines:  `{"type":"custom-title","customTitle":"密码：` + cnPassword + `"}` + "\n",
+			firstPrompt: "检查健康状态",
+			leaks:       []string{cnPassword},
+		},
+		{
+			name:        "untitled first prompt ghp token",
+			firstPrompt: ghpToken + " fix auth",
+			leaks:       []string{ghpToken, "ghp_123456789", "ghp_"},
+		},
+		{
+			name:        "untitled first prompt sk-proj token",
+			firstPrompt: skProjToken + " debug",
+			leaks:       []string{skProjToken, "sk-proj-12345", "sk-proj-"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID := makeRun(t, tc.runTitle, tc.extraLines, tc.firstPrompt)
+			w := e.do(http.MethodGet, "/api/agents/"+runID+"/export", nil, bearer)
+			if w.Code != http.StatusOK {
+				t.Fatalf("agent export status=%d body=%s", w.Code, w.Body)
+			}
+			body := w.Body.String()
+			for _, leak := range tc.leaks {
+				if strings.Contains(body, leak) {
+					t.Fatalf("agent export leaked %q: %s", leak, body)
+				}
+			}
+			var v exportView
+			if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+				t.Fatal(err)
+			}
+			if !v.Masked || v.Title == "" {
+				t.Fatalf("expected non-empty masked title and Masked=true, got title=%q masked=%v", v.Title, v.Masked)
+			}
+		})
+	}
+}
+
+func TestExportFileRedactsFilename(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	const (
+		ghpToken    = "ghp_1234567890abcdefghij1234567890"
+		cnPassword  = "hunter2pass"
+		webhookUUID = "12345678-1234-1234-1234-1234567890ab"
+	)
+	e := newEnv(t)
+	ws := e.workspace(sessionRoot(t, e, "filename-redact"))
+	for _, tc := range []struct {
+		name  string
+		raw   string
+		leaks []string
+	}{
+		{
+			name:  "github token in filename",
+			raw:   "部署 token=" + ghpToken + ".md",
+			leaks: []string{ghpToken, "ghp_123456789", "ghp_"},
+		},
+		{
+			name:  "chinese password in filename",
+			raw:   "密码：" + cnPassword + ".md",
+			leaks: []string{cnPassword},
+		},
+		{
+			name:  "feishu webhook url path in filename",
+			raw:   "https://open.feishu.cn/open-apis/bot/v2/hook/" + webhookUUID + ".md",
+			leaks: []string{webhookUUID, "12345678-1234"},
+		},
+		{
+			name:  "token past FileNameMax boundary",
+			raw:   strings.Repeat("a", 190) + " " + ghpToken + ".md",
+			leaks: []string{ghpToken, "ghp_"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := e.do(http.MethodPost, "/api/exports", map[string]string{
+				"ws":   ws,
+				"name": tc.raw,
+				"text": "clean export body",
+			}, bearer)
+			if w.Code != http.StatusOK {
+				t.Fatalf("POST /api/exports status=%d body=%s", w.Code, w.Body)
+			}
+			var out struct{ Path string }
+			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || out.Path == "" {
+				t.Fatalf("decode response: %s (%v)", w.Body, err)
+			}
+			base := filepath.Base(out.Path)
+			if !strings.HasSuffix(base, ".md") {
+				t.Fatalf("expected .md filename, got %q", base)
+			}
+			for _, leak := range tc.leaks {
+				if strings.Contains(out.Path, leak) {
+					t.Fatalf("created export path %q leaked %q", out.Path, leak)
+				}
+			}
+			dw := e.do(http.MethodGet, "/api/download?ws="+url.QueryEscape(ws)+"&path="+url.QueryEscape(out.Path), nil, bearer)
+			if dw.Code != http.StatusOK {
+				t.Fatalf("download status=%d body=%s", dw.Code, dw.Body)
+			}
+			cd := dw.Header().Get("Content-Disposition")
+			for _, leak := range tc.leaks {
+				if strings.Contains(cd, leak) {
+					t.Fatalf("Content-Disposition %q leaked %q", cd, leak)
+				}
+			}
+		})
+	}
+}

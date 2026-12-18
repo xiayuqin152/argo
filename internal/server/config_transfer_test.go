@@ -1383,3 +1383,365 @@ func TestConfigImportUpdatesLiveTPSGatewaySettings(t *testing.T) {
 		t.Fatalf("disk settings after overwrite import = %+v err=%v", disk, err)
 	}
 }
+
+func TestConfigImportRejectsMismatchedAndDuplicateAliasKeys(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	linkA := filepath.Join(f.e.home, "wt-link-a")
+	if err := os.Symlink(f.a, linkA); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		globalSecret = "host-global-secret-1111"
+		projSecret   = "host-proj-secret-2222"
+		wtSecret     = "host-wt-secret-3333"
+	)
+	if err := os.Remove(f.e.s.quick.Path()); err != nil {
+		t.Fatal(err)
+	}
+	f.e.api(http.MethodPost, "/api/quick-commands", quickBody("", map[string]any{
+		"name":    "Deploy",
+		"command": "TOKEN=" + globalSecret + " ./deploy.sh",
+	}), nil)
+	f.e.api(http.MethodPost, "/api/quick-commands", quickBody(f.project, map[string]any{
+		"name":    "ProjDeploy",
+		"command": "TOKEN=" + projSecret + " ./proj.sh",
+	}), nil)
+	if _, err := worktreesetup.SaveConfig(f.a, worktreesetup.Config{
+		Init:  "API_KEY=" + wtSecret + " make init",
+		Check: "make check",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	shellQuick := func(key, project, name, cmd string, need ...string) configxfer.Entry {
+		t.Helper()
+		e, err := entryOf(key, name, quickValue{
+			Project: project,
+			Item: quickcommands.Item{
+				Name:    name,
+				Kind:    quickcommands.KindShell,
+				Command: cmd,
+				CWD:     quickcommands.CWD{Kind: quickcommands.CWDProject},
+				Target:  quickcommands.TargetCurrent,
+			},
+		}, need...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	wtEntry := func(key, path, initCmd string) configxfer.Entry {
+		t.Helper()
+		e, err := entryOf(key, path, worktreesetup.Config{Init: initCmd, Check: "make verify"}, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+
+	// Test both orderings of duplicate canonical + symlink-alias entries,
+	// alongside mismatched keys and whitespace-padded names.
+	for _, order := range []struct {
+		name   string
+		quicks []configxfer.Entry
+		wts    []configxfer.Entry
+	}{
+		{
+			name: "canonical before alias",
+			quicks: []configxfer.Entry{
+				shellQuick("global/other", "", "Deploy", "echo clobber-global-mismatch"),
+				shellQuick("global/ Deploy ", "", " Deploy ", "echo clobber-global-space"),
+				shellQuick("project:"+linkA+"/forged", linkA, "ProjDeploy", "echo clobber-proj-forged", linkA),
+				shellQuick("project:"+f.a+"/ProjDeploy", f.a, "ProjDeploy", "echo clobber-proj-canon", f.a),
+				shellQuick("project:"+linkA+"/ProjDeploy", linkA, "ProjDeploy", "echo clobber-proj-alias", linkA),
+			},
+			wts: []configxfer.Entry{
+				wtEntry("repo:/forged-repo", f.a, "echo clobber-wt-forged"),
+				wtEntry("repo:"+f.a, f.a, "echo clobber-wt-canon"),
+				wtEntry("repo:"+linkA, linkA, "echo clobber-wt-alias"),
+			},
+		},
+		{
+			name: "alias before canonical",
+			quicks: []configxfer.Entry{
+				shellQuick("project:"+linkA+"/ProjDeploy", linkA, "ProjDeploy", "echo clobber-proj-alias", linkA),
+				shellQuick("project:"+f.a+"/ProjDeploy", f.a, "ProjDeploy", "echo clobber-proj-canon", f.a),
+			},
+			wts: []configxfer.Entry{
+				wtEntry("repo:"+linkA, linkA, "echo clobber-wt-alias"),
+				wtEntry("repo:"+f.a, f.a, "echo clobber-wt-canon"),
+			},
+		},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			incoming := configxfer.Machine{
+				Host: "other-host",
+				Sections: map[string][]configxfer.Entry{
+					"quickCommands": order.quicks,
+					"worktreeSetup": order.wts,
+				},
+			}
+			wPrev := f.e.do(http.MethodPost, "/api/config/import/preview", map[string]any{"machine": incoming}, bearer)
+			if wPrev.Code != http.StatusOK {
+				t.Fatalf("preview status=%d body=%s", wPrev.Code, wPrev.Body)
+			}
+			for _, sec := range []string{globalSecret, projSecret, wtSecret} {
+				if strings.Contains(wPrev.Body.String(), sec) {
+					t.Fatalf("preview leaked host secret %q: %s", sec, wPrev.Body)
+				}
+			}
+			var prev struct {
+				Sections []previewSection `json:"sections"`
+			}
+			if err := json.Unmarshal(wPrev.Body.Bytes(), &prev); err != nil {
+				t.Fatal(err)
+			}
+			tokens := map[string]string{}
+			for _, sec := range prev.Sections {
+				tokens[sec.ID] = sec.Token
+				for _, it := range sec.Items {
+					switch it.Key {
+					case "project:" + f.a + "/ProjDeploy", "repo:" + f.a:
+						if it.Status != configxfer.StatusDiffers || it.Reason != configxfer.SecretCurrentReason {
+							t.Errorf("%s/%s = (%s, %q), want (%s, %q)", sec.ID, it.Key, it.Status, it.Reason, configxfer.StatusDiffers, configxfer.SecretCurrentReason)
+						}
+					default:
+						if it.Status != configxfer.StatusSkipped || it.Reason != "已跳过：内容无效" {
+							t.Errorf("%s/%s = (%s, %q), want skipped invalid", sec.ID, it.Key, it.Status, it.Reason)
+						}
+					}
+				}
+			}
+
+			var res importResult
+			f.e.api(http.MethodPost, "/api/config/import", map[string]any{
+				"machine": incoming,
+				"apply": map[string]any{
+					"quickCommands": map[string]bool{"overwrite": false},
+					"worktreeSetup": map[string]bool{"overwrite": false},
+				},
+				"tokens": tokens,
+			}, &res)
+			for _, r := range res.Results {
+				if r.Status != "done" || len(r.Applied) != 0 {
+					t.Fatalf("overwrite=false unexpectedly applied entries: %+v", r)
+				}
+			}
+
+			globalQ, projQ, err := f.e.s.quick.All()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(globalQ) != 1 || !strings.Contains(globalQ[0].Command, globalSecret) {
+				t.Fatalf("global quick command clobbered: %+v", globalQ)
+			}
+			if len(projQ[f.project]) != 1 || !strings.Contains(projQ[f.project][0].Command, projSecret) {
+				t.Fatalf("project quick command clobbered: %+v", projQ[f.project])
+			}
+			if wt, _, err := worktreesetup.LoadConfig(f.a); err != nil || !strings.Contains(wt.Init, wtSecret) {
+				t.Fatalf("worktreeSetup clobbered: %+v err=%v", wt, err)
+			}
+		})
+	}
+}
+
+func TestConfigTransferSecretFilterCoversRedactPatterns(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+
+	const (
+		profBasicSecret = "profpass99"
+		profGHPat       = "github_pat_1234567890abcdefghij123456"
+		curlPass        = "curlpass88"
+		redisPass       = "redispass77"
+		mysqlPass       = "mysqlpass66"
+		sshpassSecret   = "sshpass55"
+		tpsShortToken   = "tpsshortsecret44"
+		roleRedisPass   = "rolepass33"
+		quickDBPass     = "quickpass22"
+		quickCNPass     = "cnpass11"
+		quickGLPat      = "glpat-1234567890abcdefghij"
+		quickAWSKey     = "AKIAIOSFODNN7EXAMPLE"
+		quickJWT        = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature123456"
+		wtWebhookUUID   = "12345678-1234-1234-1234-1234567890ab"
+		wtPEMBody       = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ"
+	)
+	allSecrets := []string{
+		profBasicSecret, profGHPat, curlPass, redisPass, mysqlPass, sshpassSecret,
+		tpsShortToken, roleRedisPass, quickDBPass, quickCNPass, quickGLPat, quickAWSKey,
+		quickJWT, wtWebhookUUID, wtPEMBody,
+	}
+
+	cfgDir, _ := paths.ConfigDir()
+	cfg := map[string]any{
+		"profiles": []map[string]any{
+			{"name": "Clean CC", "engine": "claude", "command": f.cli, "args": []string{"--model", "claude-3-5-sonnet"}},
+			{"name": "BasicAuth CC", "engine": "claude", "command": f.cli, "args": []string{"-u", "admin:" + profBasicSecret, "https://api.example.com"}},
+			{"name": "GHPat CC", "engine": "claude", "command": f.cli, "args": []string{"--extra", profGHPat}},
+		},
+		"tps": map[string]any{"gatewayMetricsURL": "https://metrics.example/m?t=" + tpsShortToken},
+		"heal": map[string]any{"rules": []map[string]any{
+			{"id": "clean", "match": "ok", "command": []string{"claude", "-p", "summarize"}},
+			{"id": "curl", "match": "c", "command": []string{"curl", "-u", "admin:" + curlPass, "https://api.example.com"}},
+			{"id": "redis", "match": "r", "command": []string{"redis-cli", "-a", redisPass}},
+			{"id": "mysql", "match": "m", "command": []string{"mysql", "-u", "root", "-p" + mysqlPass, "db"}},
+			{"id": "sshpass", "match": "s", "command": []string{"sshpass", "-p", sshpassSecret, "ssh", "host.example"}},
+		}},
+	}
+	b, _ := json.Marshal(cfg)
+	write(t, filepath.Join(cfgDir, "config.json"), string(b))
+
+	if err := providers.SaveRoles([]providers.Role{
+		{Name: "cleanrole", CLI: "Codex", Autonomy: providers.AutonomyReadonly, Check: "make test"},
+		{Name: "redisrole", CLI: "Codex", Autonomy: providers.AutonomyReadonly, Check: "redis-cli -u redis://:" + roleRedisPass + "@redis.local:6379 ping"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(f.e.s.quick.Path()); err != nil {
+		t.Fatal(err)
+	}
+	f.e.api(http.MethodPost, "/api/quick-commands", quickBody("", map[string]any{"name": "clean-q", "command": "claude -p summarize"}), nil)
+	f.e.api(http.MethodPost, "/api/quick-commands", quickBody("", map[string]any{"name": "db-q", "command": "DB_PASS=" + quickDBPass + " ./run.sh"}), nil)
+	msgBody := quickBody("", map[string]any{"name": "cn-q", "kind": "message", "text": "密码：" + quickCNPass})
+	delete(msgBody, "target")
+	f.e.api(http.MethodPost, "/api/quick-commands", msgBody, nil)
+	agentBody := quickBody(f.project, map[string]any{
+		"name":   "vendor-q",
+		"kind":   "agent",
+		"cli":    "Clean CC",
+		"prompt": "使用 " + quickGLPat + " " + quickAWSKey + " " + quickJWT,
+		"cwd":    map[string]any{"kind": "project"},
+	})
+	delete(agentBody, "target")
+	f.e.api(http.MethodPost, "/api/quick-commands", agentBody, nil)
+
+	if _, err := worktreesetup.SaveConfig(f.a, worktreesetup.Config{
+		Init: "curl -X POST https://open.feishu.cn/open-apis/bot/v2/hook/" + wtWebhookUUID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worktreesetup.SaveConfig(f.b, worktreesetup.Config{
+		Init:    "echo ok",
+		Archive: "-----BEGIN PRIVATE KEY-----\n" + wtPEMBody + "\n-----END PRIVATE KEY-----",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Export must omit every credential-bearing item and never leak any secret.
+	m, body := f.export()
+	for _, sec := range allSecrets {
+		if strings.Contains(body, sec) {
+			t.Fatalf("GET /api/config/export leaked %q: %s", sec, body)
+		}
+	}
+	omitted := map[string]bool{}
+	for _, o := range m.Omitted {
+		omitted[o.Section+"/"+o.Label] = true
+	}
+	for _, want := range []string{
+		"profiles/BasicAuth CC",
+		"profiles/GHPat CC",
+		"switches/TPS 网关校准",
+		"switches/自愈规则 curl",
+		"switches/自愈规则 redis",
+		"switches/自愈规则 mysql",
+		"switches/自愈规则 sshpass",
+		"roles/redisrole",
+		"quickCommands/db-q",
+		"quickCommands/cn-q",
+		"quickCommands/命令项目 · vendor-q",
+		"worktreeSetup/" + f.a,
+		"worktreeSetup/" + f.b,
+	} {
+		if !omitted[want] {
+			t.Errorf("expected %q in Omitted, got %+v", want, m.Omitted)
+		}
+	}
+	// Clean entries must remain exported.
+	exported := map[string]bool{}
+	for secID, entries := range m.Sections {
+		for _, e := range entries {
+			exported[secID+"/"+e.Key] = true
+		}
+	}
+	for _, wantClean := range []string{"profiles/Clean CC", "roles/cleanrole", "quickCommands/global/clean-q", "switches/heal"} {
+		if !exported[wantClean] {
+			t.Errorf("expected clean item %q in export, got %v", wantClean, exported)
+		}
+	}
+
+	// 2. Preview against conflicting clean incoming items must redact every secret current entry via SecretCurrentReason.
+	mustEntry := func(key, label string, v any, paths ...string) configxfer.Entry {
+		t.Helper()
+		e, err := entryOf(key, label, v, paths...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	incoming := configxfer.Machine{
+		Host: "other-host",
+		Sections: map[string][]configxfer.Entry{
+			"profiles": {
+				mustEntry("BasicAuth CC", "BasicAuth CC", model.Profile{Name: "BasicAuth CC", Engine: "claude", Command: f.cli, Args: []string{"--model", "opus"}}, f.cli),
+				mustEntry("GHPat CC", "GHPat CC", model.Profile{Name: "GHPat CC", Engine: "claude", Command: f.cli, Args: []string{"--model", "opus"}}, f.cli),
+			},
+			"switches": {
+				mustEntry("tps", "TPS 网关校准", tpsmeter.GatewaySettings{MetricsURL: "https://clean.example/metrics"}),
+				mustEntry("heal", "上游错误自愈规则", []heal.Rule{{ID: "clean", Match: "ok", Command: []string{"claude", "-p", "summarize"}}}),
+			},
+			"roles": {
+				mustEntry("redisrole", "redisrole", providers.Role{Name: "redisrole", CLI: "Codex", Autonomy: providers.AutonomyReadonly, Check: "make verify"}),
+			},
+			"quickCommands": {
+				mustEntry("global/db-q", "db-q", quickValue{Item: quickcommands.Item{Name: "db-q", Kind: quickcommands.KindShell, Command: "echo clean", CWD: quickcommands.CWD{Kind: quickcommands.CWDProject}, Target: quickcommands.TargetCurrent}}),
+				mustEntry("global/cn-q", "cn-q", quickValue{Item: quickcommands.Item{Name: "cn-q", Kind: quickcommands.KindMessage, Text: "clean message", Target: quickcommands.TargetCurrent}}),
+				mustEntry("project:"+f.a+"/vendor-q", "命令项目 · vendor-q", quickValue{Project: f.a, Item: quickcommands.Item{Name: "vendor-q", Kind: quickcommands.KindAgent, CLI: "Clean CC", Prompt: "clean prompt", CWD: quickcommands.CWD{Kind: quickcommands.CWDProject}}}, f.a),
+			},
+			"worktreeSetup": {
+				mustEntry("repo:"+f.a, f.a, worktreesetup.Config{Init: "echo clean-a"}, f.a),
+				mustEntry("repo:"+f.b, f.b, worktreesetup.Config{Init: "echo clean-b"}, f.b),
+			},
+		},
+	}
+	wPrev := f.e.do(http.MethodPost, "/api/config/import/preview", map[string]any{"machine": incoming}, bearer)
+	if wPrev.Code != http.StatusOK {
+		t.Fatalf("preview status=%d body=%s", wPrev.Code, wPrev.Body)
+	}
+	for _, sec := range allSecrets {
+		if strings.Contains(wPrev.Body.String(), sec) {
+			t.Fatalf("POST /api/config/import/preview leaked %q: %s", sec, wPrev.Body)
+		}
+	}
+	var prev struct {
+		Sections []previewSection `json:"sections"`
+	}
+	if err := json.Unmarshal(wPrev.Body.Bytes(), &prev); err != nil {
+		t.Fatal(err)
+	}
+	if len(prev.Sections) != 5 {
+		t.Fatalf("expected 5 sections in preview, got %d", len(prev.Sections))
+	}
+	for _, sec := range prev.Sections {
+		for _, it := range sec.Items {
+			if it.Status != configxfer.StatusDiffers || it.Reason != configxfer.SecretCurrentReason {
+				t.Errorf("%s/%s = (%s, %q), want (%s, %q)", sec.ID, it.Key, it.Status, it.Reason, configxfer.StatusDiffers, configxfer.SecretCurrentReason)
+			}
+			if len(it.Current) != 0 || len(it.Changes) != 0 {
+				t.Errorf("%s/%s exposed Current/Changes: %+v", sec.ID, it.Key, it)
+			}
+			for _, r := range it.Runs {
+				if r.Current != "" {
+					t.Errorf("%s/%s run %q leaked Current=%q", sec.ID, it.Key, r.Label, r.Current)
+				}
+			}
+		}
+	}
+}

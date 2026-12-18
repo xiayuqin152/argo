@@ -4,7 +4,7 @@
 import { h, icon, bus, morph, patchChildren, inert } from './util.js';
 import { app, focusRef, stillFocused } from './state.js';
 import { apiFor, onLinkRecovery, api } from './api.js';
-import { activeHostID, pageHostID } from './host-client.js';
+import { activeHostID, pageHostID, sameHostID } from './host-client.js';
 import { hostView } from './hosts.js';
 import { toast, modal } from './ui.js';
 import { openExternal, inNativeShell, post as nativePost } from './bridge.js';
@@ -43,11 +43,11 @@ function whoOf(p) {
   return name ? `终端「${name}」` : '';
 }
 
-function announce(ws, list, eph) {
-  for (const p of notices(ws, list, eph)) {
+function announce(hostID, ws, list, eph) {
+  for (const p of notices(ws, list, eph, hostID)) {
     toast(portNoticeText(p, whoOf(p)), '', { action: [
-      { label: 'Argo 打开', run: () => act(p, 'argo') },
-      { label: '系统浏览器', run: () => act(p, 'system') },
+      { label: 'Argo 打开', run: () => act(p, 'argo', hostID) },
+      { label: '系统浏览器', run: () => act(p, 'system', hostID) },
     ] });
   }
 }
@@ -110,8 +110,8 @@ function hostSignature() {
   const view = hostView(activeHostID());
   return `${activeHostID()}|${inNativeShell() ? 1 : 0}|${view?.browserViaDevMachine === true ? 1 : view?.browserViaDevMachine === false ? 0 : '?'}`;
 }
-function openModel() {
-  return portOpenModel({ view: hostView(activeHostID()), hostID: activeHostID(), pageHostID: pageHostID(), inShell: inNativeShell() });
+function openModel(hostID = activeHostID()) {
+  return portOpenModel({ view: hostView(hostID), hostID, pageHostID: pageHostID(), inShell: inNativeShell() });
 }
 
 // Rows are keyed and updated in place (morph), so a refresh keeps the
@@ -141,7 +141,8 @@ function renderPop(itemModel, channels) {
   const portGroup = [h('div.ports-group-head', { key: 'ports-head' }, h('span', '工作区监听端口'), h('span', ports.length ? `${ports.length} 个` : ''))];
   if (lastError) portGroup.push(h('div.ports-err', { key: 'err', role: 'alert' }, `扫描失败：${lastError}`));
   if (!ports.length && !lastError) portGroup.push(h('div.ports-empty', { key: 'empty' }, '当前工作区的终端没有监听端口'));
-  const model = openModel();
+  const hostID = activeHostID();
+  const model = openModel(hostID);
   for (const p of ports) {
     const meta = [p.process, p.title].filter(Boolean).join(' · ');
     const acts = [
@@ -149,10 +150,10 @@ function renderPop(itemModel, channels) {
       model.argo === 'hidden' ? null : h('button', {
         type: 'button',
         title: model.argo === 'blocked-egress' ? '远程浏览器未出网：用系统浏览器打开' : '在 Argo 浏览器打开',
-        onclick: () => { act(p, 'argo'); },
+        onclick: () => { act(p, 'argo', hostID); },
       }, 'Argo'),
-      h('button', { type: 'button', title: '在系统浏览器打开', onclick: () => { act(p, 'system'); } }, '系统'),
-      model.copy ? h('button', { type: 'button', title: '复制地址', onclick: () => { act(p, 'copy'); } }, '复制') : null,
+      h('button', { type: 'button', title: '在系统浏览器打开', onclick: () => { act(p, 'system', hostID); } }, '系统'),
+      model.copy ? h('button', { type: 'button', title: '复制地址', onclick: () => { act(p, 'copy', hostID); } }, '复制') : null,
     ];
     portGroup.push(h('div.ports-row', { key: `port:${p.address}:${p.port}:${p.terminal}`, dataset: { key: `${p.address}:${p.port}` }, title: `${p.address}:${p.port}  PID ${p.pid}${p.worktree ? `  工作树 ${p.worktree}（${p.portRange}）` : ''}`, 'aria-label': portLabel(p) },
       h('div.ports-main',
@@ -205,10 +206,11 @@ function position() {
   pop.style.left = `${left}px`;
 }
 
-function act(p, kind) {
+function act(p, kind, hostID = activeHostID()) {
   const url = portUrl(p.port);
   if (!url) return;
-  const model = openModel();
+  const targetHost = hostID || activeHostID();
+  const model = openModel(targetHost);
   if (kind === 'copy') {
     if (!model.copy) { toast('复制的是本地地址，对远程上的端口没有意义', 'warn'); return; }
     navigator.clipboard?.writeText(url).then(() => toast(`已复制 ${url}`), () => toast('复制失败', 'err'));
@@ -216,13 +218,12 @@ function act(p, kind) {
   }
   if (kind === 'argo') {
     if (model.argo !== 'allow') {
-      if (model.argo === 'blocked-egress') offerSystemBrowser(p);
+      if (model.argo === 'blocked-egress') offerSystemBrowser(p, targetHost);
       return;
     }
-    if (!app.ui.ctx) { toast('先选择一个上下文，再在 Argo 浏览器打开', 'warn'); return; }
-    // The pane belongs to the focused host; its browser egress (checked above
-    // from the shell's real switch) makes localhost resolve on that machine.
-    bus.emit('open-url', { url, force: 'argo' });
+    if (sameHostID(targetHost, activeHostID()) && !app.ui.ctx) { toast('先选择一个上下文，再在 Argo 浏览器打开', 'warn'); return; }
+    // Pass hostID so browser.js enforces U159 loopback isolation if focus moved.
+    bus.emit('open-url', { url, force: 'argo', hostID: targetHost });
     closePop();
     return;
   }
@@ -231,15 +232,15 @@ function act(p, kind) {
   // and only for the page's own host.
   if (model.system === 'blocked') { toast('这台远程的端口需要 Mac 客户端经隧道打开', 'warn'); return; }
   closePop();
-  if (model.system === 'shell') nativePost({ type: 'openPort', port: p.port, hostID: activeHostID() });
+  if (model.system === 'shell') nativePost({ type: 'openPort', port: p.port, hostID: targetHost });
   else openExternal(url);
 }
 
 // The dev machine's browser does not egress through the dev machine: opening
 // its localhost in the Argo browser would reach this Mac's port. Say why, and
 // offer the path that still works (the shell tunnels the system browser).
-function offerSystemBrowser(p) {
-  offerSystemBrowserPort(p.port);
+function offerSystemBrowser(p, hostID = activeHostID()) {
+  offerSystemBrowserPort(p.port, hostID);
 }
 
 // Shared with the terminal-link routes (browser.js/link-actions.js), which
@@ -384,7 +385,7 @@ async function refresh({ manual = false } = {}) {
     ports = normalizePorts(r);
     unowned = normalizeUnowned(r);
     lastError = null;
-    announce(ws, ports, normalizeEphemeral(r));
+    announce(focus.hostID, ws, ports, normalizeEphemeral(r));
   } catch (e) {
     if (refreshing !== read || !stillFocused(focus)) return;
     lastError = e?.message || '端口扫描失败';

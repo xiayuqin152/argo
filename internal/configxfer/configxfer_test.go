@@ -103,6 +103,63 @@ func TestSecretFilters(t *testing.T) {
 	}
 }
 
+func TestSecretFiltersCoverRedactPatterns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		text string
+		want bool
+	}{
+		{"empty-username url", "redis://:s3cr3t@redis.local:6379", true},
+		{"curl -u", "curl -u admin:hunter2 https://api.example.com", true},
+		{"redis-cli -a", "redis-cli -a mysecret ping", true},
+		{"mysql -p", "mysql -u root -phunter2 db", true},
+		{"sshpass -p", "sshpass -p mysecret ssh host.example", true},
+		{"github fine-grained pat", "github_pat_1234567890abcdefghij123456", true},
+		{"gitlab pat", "glpat-1234567890abcdefghij", true},
+		{"aws access key", "AKIAIOSFODNN7EXAMPLE", true},
+		{"jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature123456", true},
+		{"feishu bot webhook", "https://open.feishu.cn/open-apis/bot/v2/hook/12345678-1234-1234-1234-1234567890ab", true},
+		{"pem private key", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n-----END PRIVATE KEY-----", true},
+		{"short DB_PASS", "DB_PASS=hunter2pass ./deploy.sh", true},
+		{"short MYSQL_PWD", "MYSQL_PWD=hunter2pass mysql db", true},
+		{"chinese password", "密码：hunter2pass", true},
+		{"short query token ?t=", "https://metrics.example/m?t=supersecret123", true},
+		{"query ?pass=", "https://metrics.example/m?pass=hunter2pass", true},
+		{"query ?auth=", "https://metrics.example/m?auth=hunter2pass", true},
+		{"clean claude -p", "claude -p summarize the diff", false},
+		{"clean ssh -p", "ssh -p 2222 dev.example.com", false},
+		{"clean metrics url", "https://gw.example.com/metrics?timeout=3", false},
+	} {
+		if got := SecretText(tc.text); got != tc.want {
+			t.Errorf("%s: SecretText(%q) = %v, want %v", tc.name, tc.text, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"curl -u multi-arg", []string{"curl", "-u", "admin:hunter2", "https://api.example.com"}, true},
+		{"leading -u profile args", []string{"-u", "admin:hunter2", "https://api.example.com"}, true},
+		{"leading --user=", []string{"--user=admin:hunter2", "https://api.example.com"}, true},
+		{"redis-cli -a multi-arg", []string{"redis-cli", "-a", "mysecret"}, true},
+		{"mysql -p multi-arg", []string{"mysql", "-u", "root", "-phunter2", "db"}, true},
+		{"sshpass -p multi-arg", []string{"sshpass", "-p", "mysecret", "ssh", "host.example"}, true},
+		{"docker login -p multi-arg", []string{"docker", "login", "-u", "bot", "-p", "mysecret", "registry.example"}, true},
+		{"vendor token in arg", []string{"--extra", "github_pat_1234567890abcdefghij123456"}, true},
+		{"empty-username url in arg", []string{"redis-cli", "-u", "redis://:s3cr3t@redis.local:6379"}, true},
+		{"clean model args", []string{"--model", "claude-3-5-sonnet"}, false},
+		{"clean claude -p args", []string{"claude", "-p", "summarize"}, false},
+		{"clean ssh -p args", []string{"ssh", "-p", "2222", "host.example"}, false},
+		{"empty args", nil, false},
+	} {
+		if got := SecretArgs(tc.args); got != tc.want {
+			t.Errorf("%s: SecretArgs(%q) = %v, want %v", tc.name, tc.args, got, tc.want)
+		}
+	}
+}
+
 func TestSecretURL(t *testing.T) {
 	for _, tc := range []struct {
 		name string

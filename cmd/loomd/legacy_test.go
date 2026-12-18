@@ -110,10 +110,15 @@ func (m *oldMachine) symlink(target, link string) {
 	}
 }
 
+// oldSystemdUnit is the literal 12-line systemd user unit Argo 1.0.9 wrote.
+func oldSystemdUnit(exe string) string {
+	return "[Unit]\nDescription=Loom daemon (loomd serve)\nAfter=network-online.target\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nKillMode=process\nExecStart=" + exe + " serve --daemon\n\n[Install]\nWantedBy=default.target\n"
+}
+
 // oldAutostart is loomd.service (systemd) or the crontab line, as 1.0.9 wrote them.
 func (m *oldMachine) oldAutostart(systemd bool) {
 	if systemd {
-		m.write(m.unit, "[Unit]\nDescription=Loom daemon\n[Service]\nExecStart="+m.layout.LegacyLink()+" serve --daemon\n", 0644)
+		m.write(m.unit, oldSystemdUnit(m.layout.LegacyLink()), 0644)
 		return
 	}
 	m.write(m.tab, "0 3 * * * backup.sh\n@reboot "+m.layout.LegacyLink()+" serve --daemon >/dev/null 2>&1 "+legacyCronMarker+"\n", 0600)
@@ -324,7 +329,7 @@ func TestLegacyAutostartPreservesCustomLaunch(t *testing.T) {
 		edit    func(*oldMachine)
 	}{
 		{"arguments", true, func(m *oldMachine) {
-			m.write(m.unit, "[Unit]\nDescription=Loom daemon\n[Service]\nExecStart="+m.layout.LegacyLink()+" serve --daemon --local --port 7430 --token-file /private/fixture\n", 0600)
+			m.write(m.unit, strings.Replace(oldSystemdUnit(m.layout.LegacyLink()), " serve --daemon\n", " serve --daemon --local --port 7430 --token-file /private/fixture\n", 1), 0600)
 		}},
 		{"default bin alias", true, func(m *oldMachine) {
 			m.write(m.unit, "[Service]\nExecStart="+m.layout.LegacyLink()+" serve --daemon --port 7430\n", 0600)
@@ -333,7 +338,10 @@ func TestLegacyAutostartPreservesCustomLaunch(t *testing.T) {
 			m.layout.Link = filepath.Join(alias, "argo")
 		}},
 		{"environment", true, func(m *oldMachine) {
-			m.write(m.unit, "[Unit]\nDescription=Loom daemon\n[Service]\nEnvironment=EXAMPLE=private-value\nExecStart="+m.layout.LegacyLink()+" serve --daemon\n", 0600)
+			m.write(m.unit, strings.Replace(oldSystemdUnit(m.layout.LegacyLink()), "[Service]\n", "[Service]\nEnvironment=EXAMPLE=private-value\n", 1), 0600)
+		}},
+		{"truncated unit", true, func(m *oldMachine) {
+			m.write(m.unit, "[Unit]\nDescription=Loom daemon\n[Service]\nExecStart="+m.layout.LegacyLink()+" serve --daemon\n", 0600)
 		}},
 		{"drop-in", true, func(m *oldMachine) {
 			m.write(filepath.Join(m.unit+".d", "override.conf"), "[Service]\nEnvironmentFile=/private/fixture\n", 0600)
@@ -343,7 +351,7 @@ func TestLegacyAutostartPreservesCustomLaunch(t *testing.T) {
 		}},
 		{"symlink", true, func(m *oldMachine) {
 			target := filepath.Join(m.base, "custom.service")
-			m.write(target, "[Unit]\nDescription=Loom daemon\n[Service]\nExecStart="+m.layout.LegacyLink()+" serve --daemon\n", 0600)
+			m.write(target, oldSystemdUnit(m.layout.LegacyLink()), 0600)
 			m.symlink(target, m.unit)
 		}},
 		{"custom target", true, func(m *oldMachine) {

@@ -75,7 +75,7 @@ test('reopen takes the closed record out of the place it started on', () => {
 test('mutating requests after a wait are pinned to their host', () => {
   const banned = {
     'race.js': ['pickRace', 'startRace', 'race', 'shareRace', 'roles'],
-    'worktrees.js': ['removeWorktree', 'removeSafeWorktrees', 'pruneWorktrees', 'worktrees'],
+    'worktrees.js': ['removeWorktree', 'removeSafeWorktrees', 'pruneWorktrees', 'worktrees', 'gitObjects'],
     'sessions.js': ['resumeSession', 'forkSession', 'restoreEndedRun', 'restoreEnded', 'sessions', 'searchSessionBodies'],
     'agentrail.js': ['agent'],
     'worktreesetup.js': ['worktreeSetupStatus', 'worktreeSetup', 'runWorktreeSetup', 'saveWorktreeSetup'],

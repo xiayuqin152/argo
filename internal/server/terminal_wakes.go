@@ -617,8 +617,7 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 					it.Status, it.FinishedAt = "discarded", now.UTC()
 				}
 			}
-			var refused refusal
-			if wakeMayHaveWritten(err) || it.Destination.Kind != "" && errors.As(err, &refused) {
+			if wakeMayHaveWritten(err) {
 				it.Status, it.FinishedAt = "discarded", now.UTC()
 			}
 			it.Reason = err.Error()

@@ -633,3 +633,243 @@ func TestAcceptSurvivesEMFILE(t *testing.T) {
 		t.Fatalf("echo after EMFILE: %q %v", buf, err)
 	}
 }
+
+type shutdownUpdateMac struct {
+	mu           sync.Mutex
+	denyTarget   string
+	blockTargets map[string]bool
+	openEntered  chan string
+	openTargets  []string
+	closeCount   atomic.Int32
+	blockClose   bool
+}
+
+func (f *shutdownUpdateMac) Request(ctx context.Context, op string, args any) error {
+	if op == "channel.close" {
+		f.mu.Lock()
+		block := f.blockClose
+		f.mu.Unlock()
+		if block {
+			f.closeCount.Add(1)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (f *shutdownUpdateMac) RequestResult(ctx context.Context, op string, args any) (json.RawMessage, error) {
+	if op == "channel.open" {
+		if s, ok := args.(Spec); ok {
+			f.mu.Lock()
+			f.openTargets = append(f.openTargets, s.Target)
+			deny := f.denyTarget == s.Target
+			block := f.blockTargets[s.Target]
+			if block {
+				f.blockClose = true
+			}
+			f.mu.Unlock()
+			if deny {
+				return nil, errors.New("Mac 拒绝新转发")
+			}
+			if block {
+				select {
+				case f.openEntered <- s.Target:
+				default:
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+		}
+	}
+	return json.RawMessage(`{}`), nil
+}
+
+func (f *shutdownUpdateMac) targets() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.openTargets...)
+}
+
+func TestShutdownDuringUpdateAbortsRollbackAndPreservesSavedSpec(t *testing.T) {
+	verifyPreserved := func(t *testing.T, dir, name, wantTarget string) {
+		t.Helper()
+		m2, err := New(Options{Dir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m2.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer m2.Shutdown()
+		info, ok := m2.Get(name)
+		if !ok || info.Target != wantTarget {
+			t.Fatalf("restored channel %q = %+v (ok=%v), want target %q", name, info, ok, wantTarget)
+		}
+	}
+
+	t.Run("Shutdown racing Update blocked in new open", func(t *testing.T) {
+		e := newTestEnv(t, 41)
+		orig := Spec{Name: "editing", Kind: FromMac, Target: "localhost:3000"}
+		if _, err := e.m.Open(context.Background(), orig); err != nil {
+			t.Fatal(err)
+		}
+		peer := &shutdownUpdateMac{
+			blockTargets: map[string]bool{
+				"localhost:3100": true,
+				"localhost:3000": true, // if rollback fires, it would block for announceWait (2m)
+			},
+			openEntered: make(chan string, 4),
+		}
+		e.m.opts.Mac = peer
+
+		updDone := make(chan error, 1)
+		go func() {
+			_, err := e.m.Update(context.Background(), orig.Name, Spec{Name: orig.Name, Kind: FromMac, Target: "localhost:3100"})
+			updDone <- err
+		}()
+		select {
+		case got := <-peer.openEntered:
+			if got != "localhost:3100" {
+				t.Fatalf("entered target = %q, want localhost:3100", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Update did not reach channel.open")
+		}
+
+		shutDone := make(chan struct{})
+		go func() {
+			e.m.Shutdown()
+			close(shutDone)
+		}()
+
+		select {
+		case err := <-updDone:
+			if err == nil {
+				t.Fatal("Update succeeded during Shutdown")
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Update stalled during Shutdown (rollback or close RPC hung)")
+		}
+		select {
+		case <-shutDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Shutdown stalled waiting for Update")
+		}
+
+		if targets := peer.targets(); len(targets) != 1 || targets[0] != "localhost:3100" {
+			t.Fatalf("unexpected channel.open calls during Shutdown: %v", targets)
+		}
+		if closes := peer.closeCount.Load(); closes != 0 {
+			t.Fatalf("openLocked sent %d rollback channel.close RPCs during Shutdown, want 0", closes)
+		}
+		verifyPreserved(t, e.dir, orig.Name, orig.Target)
+	})
+
+	t.Run("BeginShutdown before control ctx cancel avoids rollback", func(t *testing.T) {
+		e := newTestEnv(t, 41)
+		orig := Spec{Name: "editing", Kind: FromMac, Target: "localhost:3000"}
+		if _, err := e.m.Open(context.Background(), orig); err != nil {
+			t.Fatal(err)
+		}
+		peer := &shutdownUpdateMac{
+			blockTargets: map[string]bool{
+				"localhost:3100": true,
+				"localhost:3000": true,
+			},
+			openEntered: make(chan string, 4),
+		}
+		e.m.opts.Mac = peer
+
+		editCtx, editCancel := context.WithCancel(context.Background())
+		defer editCancel()
+		updDone := make(chan error, 1)
+		go func() {
+			_, err := e.m.Update(editCtx, orig.Name, Spec{Name: orig.Name, Kind: FromMac, Target: "localhost:3100"})
+			updDone <- err
+		}()
+		select {
+		case <-peer.openEntered:
+		case <-time.After(time.Second):
+			t.Fatal("Update did not reach channel.open")
+		}
+
+		// Mirrors wire.go: f.channels.BeginShutdown(); f.control.Close()
+		e.m.BeginShutdown()
+		editCancel()
+
+		select {
+		case err := <-updDone:
+			if err == nil {
+				t.Fatal("Update succeeded after BeginShutdown")
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Update stalled after BeginShutdown + ctx cancel")
+		}
+		e.m.Shutdown()
+
+		if targets := peer.targets(); len(targets) != 1 || targets[0] != "localhost:3100" {
+			t.Fatalf("unexpected channel.open calls after BeginShutdown: %v", targets)
+		}
+		if closes := peer.closeCount.Load(); closes != 0 {
+			t.Fatalf("openLocked sent %d rollback channel.close RPCs after BeginShutdown, want 0", closes)
+		}
+		verifyPreserved(t, e.dir, orig.Name, orig.Target)
+	})
+
+	t.Run("Shutdown during rollback open skips fallback bind and save", func(t *testing.T) {
+		e := newTestEnv(t, 41)
+		orig := Spec{Name: "editing", Kind: FromMac, Target: "localhost:3000"}
+		if _, err := e.m.Open(context.Background(), orig); err != nil {
+			t.Fatal(err)
+		}
+		peer := &shutdownUpdateMac{
+			denyTarget:   "localhost:3100",
+			blockTargets: map[string]bool{"localhost:3000": true},
+			openEntered:  make(chan string, 4),
+		}
+		e.m.opts.Mac = peer
+
+		updDone := make(chan error, 1)
+		go func() {
+			_, err := e.m.Update(context.Background(), orig.Name, Spec{Name: orig.Name, Kind: FromMac, Target: "localhost:3100"})
+			updDone <- err
+		}()
+		select {
+		case got := <-peer.openEntered:
+			if got != "localhost:3000" {
+				t.Fatalf("entered rollback target = %q, want localhost:3000", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Update did not reach rollback channel.open")
+		}
+
+		shutDone := make(chan struct{})
+		go func() {
+			e.m.Shutdown()
+			close(shutDone)
+		}()
+
+		select {
+		case err := <-updDone:
+			if err == nil {
+				t.Fatal("Update succeeded during Shutdown in rollback")
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Update stalled during Shutdown in rollback")
+		}
+		select {
+		case <-shutDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Shutdown stalled waiting for rollback Update")
+		}
+
+		if closes := peer.closeCount.Load(); closes != 0 {
+			t.Fatalf("rollback openLocked sent %d channel.close RPCs during Shutdown, want 0", closes)
+		}
+		if _, err := os.Stat(mustSocketPath(t, e.m, orig.Name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("fallback listener socket leaked after Shutdown: %v", err)
+		}
+		verifyPreserved(t, e.dir, orig.Name, orig.Target)
+	})
+}

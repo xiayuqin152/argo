@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -12,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/herdrcore"
 	"loom/internal/install"
+	"loom/internal/procid"
+	"loom/internal/ptyd"
 	"loom/internal/testisolate"
 )
 
@@ -351,5 +357,543 @@ func TestE2EUninstallStopsLoomdAndRemovesItsState(t *testing.T) {
 	}
 	if _, err := os.Stat(e.bin); err != nil {
 		t.Fatalf("the binary outside Argo's directories was removed: %v", err)
+	}
+}
+
+// FollowsLegacy upgrades keep ~/.local/bin/loomd pointing into the version store
+// and point ~/.local/bin/argo at loomd (with argo-cli -> argo or -> loomd).
+// Uninstall must remove all three instead of leaving dangling aliases behind.
+func TestUninstallRemovesFollowsLegacyArgoAlias(t *testing.T) {
+	testisolate.RequirePrivate(t)
+	for _, cliTarget := range []string{"argo", "loomd"} {
+		t.Run("argo-cli->"+cliTarget, func(t *testing.T) {
+			m := newOldMachine(t, false)
+			binDir := filepath.Dir(m.layout.Link)
+			version := filepath.Join(m.home, ".local", "share", "loom", "bin", "0.1.0-abcdef12", "argo")
+			m.write(version, "#!/bin/sh\n", 0700)
+			m.symlink(version, m.layout.LegacyLink())
+			m.symlink("loomd", m.layout.Link)
+			cliAlias := filepath.Join(binDir, "argo-cli")
+			m.symlink(cliTarget, cliAlias)
+
+			var out bytes.Buffer
+			if err := uninstallCommand([]string{"--dry-run"}, strings.NewReader(""), &out); err != nil {
+				t.Fatalf("dry-run: %v\n%s", err, out.String())
+			}
+			listing := out.String()
+			for _, want := range []string{"~/.local/bin/argo", "~/.local/bin/loomd", "~/.local/bin/argo-cli"} {
+				if !strings.Contains(listing, want) {
+					t.Fatalf("dry-run lacks %q:\n%s", want, listing)
+				}
+			}
+			if strings.Contains(listing, "不在 Argo 的目录里") {
+				t.Fatalf("owned FollowsLegacy alias was marked as foreign:\n%s", listing)
+			}
+
+			out.Reset()
+			if err := uninstallCommand(nil, strings.NewReader("yes\n"), &out); err != nil {
+				t.Fatalf("%v\n%s", err, out.String())
+			}
+			for _, p := range []string{m.layout.Link, m.layout.LegacyLink(), cliAlias, filepath.Join(m.home, ".local", "share", "loom")} {
+				if _, err := os.Lstat(p); !os.IsNotExist(err) {
+					t.Fatalf("%s survived uninstall (err=%v):\n%s", p, err, out.String())
+				}
+			}
+		})
+	}
+}
+
+// An argo -> loomd alias whose loomd is foreign must not be removed.
+func TestUninstallKeepsArgoAliasToForeignLoomd(t *testing.T) {
+	testisolate.RequirePrivate(t)
+	for _, kind := range []string{"symlink", "regular"} {
+		t.Run(kind, func(t *testing.T) {
+			m := newOldMachine(t, false)
+			binDir := filepath.Dir(m.layout.Link)
+			foreign := filepath.Join(m.home, "src", "other", "loomd")
+			m.write(foreign, "#!/bin/sh\n", 0700)
+			if kind == "symlink" {
+				m.symlink(foreign, m.layout.LegacyLink())
+			} else {
+				os.Remove(m.layout.LegacyLink())
+				m.write(m.layout.LegacyLink(), "#!/bin/sh\necho mine\n", 0700)
+			}
+			m.symlink("loomd", m.layout.Link)
+			cliAlias := filepath.Join(binDir, "argo-cli")
+			m.symlink("argo", cliAlias)
+
+			var out bytes.Buffer
+			if err := uninstallCommand(nil, strings.NewReader("yes\n"), &out); err != nil {
+				t.Fatalf("%v\n%s", err, out.String())
+			}
+			if kind == "symlink" {
+				if got, err := os.Readlink(m.layout.LegacyLink()); err != nil || got != foreign {
+					t.Fatalf("foreign loomd link changed: %q (%v)", got, err)
+				}
+			} else {
+				if b, err := os.ReadFile(m.layout.LegacyLink()); err != nil || string(b) != "#!/bin/sh\necho mine\n" {
+					t.Fatalf("foreign loomd file changed: %q (%v)", b, err)
+				}
+			}
+			if got, err := os.Readlink(m.layout.Link); err != nil || got != "loomd" {
+				t.Fatalf("argo alias to foreign loomd changed: %q (%v)", got, err)
+			}
+			if got, err := os.Readlink(cliAlias); err != nil || got != "argo" {
+				t.Fatalf("argo-cli alias to foreign chain changed: %q (%v)", got, err)
+			}
+		})
+	}
+}
+
+func buildFakeHerdrCoreBinary(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	writeFile(t, src, `package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type req struct {
+	ID     json.RawMessage `+"`json:\"id\"`"+`
+	Method string          `+"`json:\"method\"`"+`
+}
+
+func main() {
+	holderChild := flag.Bool("holder-child", false, "")
+	sock := flag.String("socket", "", "")
+	live := flag.Uint("live", 0, "")
+	terminalsJSON := flag.String("terminals", "[]", "")
+	stopDelay := flag.Duration("stop-delay", 0, "")
+	withHolder := flag.Bool("with-holder", false, "")
+	flag.Parse()
+
+	if *holderChild {
+		time.Sleep(24 * time.Hour)
+		return
+	}
+
+	var holderCmd *exec.Cmd
+	var holderPID int
+	if *withHolder {
+		exe, err := os.Executable()
+		if err != nil {
+			os.Exit(2)
+		}
+		holderCmd = exec.Command(exe, "--holder-child")
+		if err := holderCmd.Start(); err != nil {
+			os.Exit(3)
+		}
+		holderPID = holderCmd.Process.Pid
+	}
+
+	_ = os.Remove(*sock)
+	ln, err := net.Listen("unix", *sock)
+	if err != nil {
+		if holderCmd != nil {
+			_ = holderCmd.Process.Kill()
+			_ = holderCmd.Wait()
+		}
+		os.Exit(4)
+	}
+
+	var stopOnce sync.Once
+	triggerStop := func() {
+		stopOnce.Do(func() {
+			go func() {
+				_ = ln.Close()
+				_ = os.Remove(*sock)
+				if *stopDelay > 0 {
+					time.Sleep(*stopDelay)
+				}
+				if holderCmd != nil {
+					_ = syscall.Kill(holderCmd.Process.Pid, syscall.SIGKILL)
+					_ = holderCmd.Wait()
+				}
+				os.Exit(0)
+			}()
+		})
+	}
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			time.Sleep(24 * time.Hour)
+			return
+		}
+		go func(c net.Conn) {
+			defer c.Close()
+			br := bufio.NewReader(c)
+			for {
+				line, err := br.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var r req
+				if json.Unmarshal(line, &r) != nil {
+					return
+				}
+				id := string(r.ID)
+				if id == "" {
+					id = "1"
+				}
+				switch r.Method {
+				case "hello":
+					fmt.Fprintf(c, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"generation\":1,\"version\":\"0.1.22\",\"core\":{\"id\":\"c1\",\"name\":\"default\"},\"framed\":false,\"methods\":[\"hello\",\"server.status\",\"server.stop\",\"terminal.list\"],\"features\":[]}}\n", id)
+				case "server.status":
+					holders := "[]"
+					if holderPID > 0 {
+						holders = fmt.Sprintf("[{\"pid\":%d,\"instance\":\"h1\",\"current\":true,\"terminals\":%d}]", holderPID, *live)
+					}
+					fmt.Fprintf(c, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"core\":{\"id\":\"c1\",\"name\":\"default\"},\"version\":\"0.1.22\",\"pid\":%d,\"holders\":%s,\"live\":%d,\"finished\":0}}\n", id, os.Getpid(), holders, *live)
+				case "terminal.list":
+					fmt.Fprintf(c, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"terminals\":%s,\"hidden_finished\":0,\"machines\":[]}}\n", id, *terminalsJSON)
+				case "server.stop":
+					fmt.Fprintf(c, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopped\":true}}\n", id)
+					triggerStop()
+					return
+				default:
+					fmt.Fprintf(c, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32601,\"message\":\"unknown\"}}\n", id)
+				}
+			}
+		}(conn)
+	}
+}
+`, 0600)
+	bin := filepath.Join(dir, "herdr-core")
+	if out, err := exec.Command(goTool(t), "build", "-o", bin, src).CombinedOutput(); err != nil {
+		t.Fatalf("build fake herdr-core: %v %s", err, out)
+	}
+	return bin
+}
+
+type fakeHC struct {
+	sock        string
+	pid         int
+	start       string
+	holderPID   int
+	holderStart string
+	done        chan error
+}
+
+func startFakeHerdrCore(t *testing.T, templateBin, destBin string, owned bool, extraArgs ...string) *fakeHC {
+	t.Helper()
+	raw, err := os.ReadFile(templateBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(destBin), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(destBin, raw, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sockDir, err := os.MkdirTemp("/tmp", "hc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "hc.sock")
+
+	args := append([]string{"--socket", sock}, extraArgs...)
+	cmd := exec.Command(destBin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+	})
+
+	ownedCopy := owned
+	cl, err := herdrcore.NewClient(herdrcore.ClientOptions{Socket: sock, Owned: &ownedCopy, AutoStart: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st *herdrcore.StatusResult
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		st, err = cl.ServerStatus(ctx)
+		cancel()
+		if err == nil && st != nil && st.PID > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err != nil || st == nil || st.PID == 0 {
+		t.Fatalf("fake herdr-core did not become ready on %s: %v", sock, err)
+	}
+	fh := &fakeHC{
+		sock:  sock,
+		pid:   int(st.PID),
+		start: procid.Start(int(st.PID)),
+		done:  done,
+	}
+	if len(st.Holders) > 0 && st.Holders[0].PID > 0 {
+		fh.holderPID = int(st.Holders[0].PID)
+		fh.holderStart = procid.Start(fh.holderPID)
+	}
+	t.Setenv("ARGO_HC_DISABLED", "")
+	if owned {
+		t.Setenv("ARGO_HC_SOCKET", sock)
+		t.Setenv("HC_SOCKET", "")
+	} else {
+		t.Setenv("ARGO_HC_SOCKET", "")
+		t.Setenv("HC_SOCKET", sock)
+	}
+	return fh
+}
+
+func startFakePTYDServer(t *testing.T, stateHome string, daemonPID int, terms []ptyd.Info) string {
+	t.Helper()
+	dir := filepath.Join(stateHome, "loom")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, ptyd.SocketName)
+	_ = os.Remove(sock)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				for {
+					kind, payload, err := ptyd.ReadFrame(c)
+					if err != nil || kind != ptyd.FrameJSON {
+						return
+					}
+					var req ptyd.Request
+					if json.Unmarshal(payload, &req) != nil {
+						return
+					}
+					switch req.Op {
+					case "hello":
+						_ = ptyd.WriteJSON(c, ptyd.Response{OK: true, Version: ptyd.Version, PID: daemonPID})
+					case "list":
+						_ = ptyd.WriteJSON(c, ptyd.Response{OK: true, Terminals: terms})
+					default:
+						_ = ptyd.WriteJSON(c, ptyd.Response{OK: false, Error: "unsupported"})
+					}
+				}
+			}(conn)
+		}
+	}()
+	return sock
+}
+
+func TestUninstallWaitsForDataDirHerdrCoreStop(t *testing.T) {
+	testisolate.RequirePrivate(t)
+	templateBin := buildFakeHerdrCoreBinary(t)
+
+	for _, tc := range []struct {
+		name  string
+		owned bool
+	}{
+		{"owned delayed exit with holder", true},
+		{"shared idle delayed exit with holder", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, data := privateHome(t)
+			hcBin := filepath.Join(data, "herdr-core", "herdr-core")
+			fh := startFakeHerdrCore(t, templateBin, hcBin, tc.owned, "--live", "0", "--with-holder", "--stop-delay", "250ms")
+
+			var out bytes.Buffer
+			if err := uninstallCommand(nil, strings.NewReader("yes\n"), &out); err != nil {
+				t.Fatalf("uninstall failed while waiting for herdr-core stop: %v\n%s", err, out.String())
+			}
+			if !strings.Contains(out.String(), "已卸载 Argo") {
+				t.Fatalf("unexpected output:\n%s", out.String())
+			}
+			if !processGone(fh.pid, fh.start) {
+				t.Fatalf("herdr-core pid %d still running after uninstall", fh.pid)
+			}
+			if fh.holderPID > 0 && !processGone(fh.holderPID, fh.holderStart) {
+				t.Fatalf("herdr-core holder pid %d still running after uninstall", fh.holderPID)
+			}
+			if _, err := os.Lstat(data); !os.IsNotExist(err) {
+				t.Fatalf("data dir %s survived uninstall: %v", data, err)
+			}
+		})
+	}
+
+	t.Run("owned already unlinked socket waits for priorProcs", func(t *testing.T) {
+		_, data := privateHome(t)
+		hcBin := filepath.Join(data, "herdr-core", "herdr-core")
+		fh := startFakeHerdrCore(t, templateBin, hcBin, true, "--live", "0", "--with-holder", "--stop-delay", "250ms")
+
+		plan, err := planUninstall()
+		if err != nil {
+			t.Fatal(err)
+		}
+		priorProcs, err := plan.checkRemoval(true)
+		if err != nil {
+			t.Fatalf("checkRemoval(true): %v", err)
+		}
+		if len(priorProcs) < 2 {
+			t.Fatalf("expected server + holder in priorProcs, got %+v", priorProcs)
+		}
+		// Simulate ptyd's releaseOwnedSocket having already stopped herdr-core
+		// and unlinked its socket while the daemon & holder are still exiting.
+		ownedTrue := true
+		cl, err := herdrcore.NewClient(herdrcore.ClientOptions{Socket: fh.sock, Owned: &ownedTrue, AutoStart: false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := cl.ServerStop(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(time.Second); exists(fh.sock) && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		}
+
+		stopOwnedOrIdleDataDirHerdrCore(plan.dirs, priorProcs)
+		if _, err := plan.checkRemoval(false); err != nil {
+			t.Fatalf("checkRemoval(false) after ErrNoSocket wait: %v", err)
+		}
+		if !processGone(fh.pid, fh.start) || !processGone(fh.holderPID, fh.holderStart) {
+			t.Fatal("expected both server and holder to have exited")
+		}
+	})
+}
+
+func TestUninstallRefusesBusySharedDataDirHerdrCoreBeforeStop(t *testing.T) {
+	testisolate.RequirePrivate(t)
+	hcTemplate := buildFakeHerdrCoreBinary(t)
+	fakeServeBin := fakeLoomdBinary(t)
+
+	t.Run("no argo terminals refuses before stopping serve", func(t *testing.T) {
+		_, data := privateHome(t)
+		serveCmd := startFakeLoomd(t, fakeServeBin, "serve", "--port", strconv.Itoa(fakeLocalPort))
+		serve := fakeLocalStatus(serveCmd, nil, fakeLocalPort)
+		writeFakeServeIdentity(t, serve)
+
+		hcBin := filepath.Join(data, "herdr-core", "herdr-core")
+		fh := startFakeHerdrCore(t, hcTemplate, hcBin, false,
+			"--live", "1",
+			"--with-holder",
+			"--terminals", `[{"address":"t9","state":"live","labels":{}}]`,
+		)
+
+		var out bytes.Buffer
+		err := uninstallCommand(nil, strings.NewReader("yes\n"), &out)
+		if err == nil || !strings.Contains(err.Error(), "没有停止任何进程") {
+			t.Fatalf("expected pre-stop refusal, got err=%v\n%s", err, out.String())
+		}
+		if processGone(serve.PID, serve.Start) {
+			t.Fatal("serve was stopped although shared data-dir herdr-core had non-Argo live terminals")
+		}
+		if processGone(fh.pid, fh.start) {
+			t.Fatal("busy shared herdr-core was stopped")
+		}
+		if _, statErr := os.Stat(data); statErr != nil {
+			t.Fatalf("data dir was removed despite refusal: %v", statErr)
+		}
+	})
+
+	for _, tc := range []struct {
+		name          string
+		live          string
+		terminalsJSON string
+		wantAccept    bool
+	}{
+		{
+			name:          "all live terminals belong to this ptyd",
+			live:          "1",
+			terminalsJSON: `[{"address":"t1","state":"live","labels":{"argo.owned":"1"}}]`,
+			wantAccept:    true,
+		},
+		{
+			name:          "live argo.owned terminal belongs to another instance",
+			live:          "1",
+			terminalsJSON: `[{"address":"t9","state":"live","labels":{"argo.owned":"1"}}]`,
+			wantAccept:    false,
+		},
+		{
+			name:          "extra non-argo live terminal alongside ptyd terminal",
+			live:          "2",
+			terminalsJSON: `[{"address":"t1","state":"live","labels":{"argo.owned":"1"}},{"address":"t9","state":"live","labels":{}}]`,
+			wantAccept:    false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, data := privateHome(t)
+			stateHome, err := os.MkdirTemp("/tmp", "ag-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.RemoveAll(stateHome) })
+			t.Setenv("XDG_STATE_HOME", stateHome)
+
+			serveCmd := startFakeLoomd(t, fakeServeBin, "serve", "--port", strconv.Itoa(fakeLocalPort))
+			serve := fakeLocalStatus(serveCmd, nil, fakeLocalPort)
+			writeFakeServeIdentity(t, serve)
+
+			ptydCmd := exec.Command(fakeServeBin, "ptyd")
+			ptydCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := ptydCmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			ptydDone := make(chan error, 1)
+			go func() { ptydDone <- ptydCmd.Wait() }()
+			t.Cleanup(func() {
+				_ = syscall.Kill(-ptydCmd.Process.Pid, syscall.SIGKILL)
+				<-ptydDone
+			})
+
+			startFakePTYDServer(t, stateHome, ptydCmd.Process.Pid, []ptyd.Info{
+				{ID: "term-1", Title: "shell", Alive: true, External: false, HCAddr: "t1"},
+			})
+
+			hcBin := filepath.Join(data, "herdr-core", "herdr-core")
+			fh := startFakeHerdrCore(t, hcTemplate, hcBin, false,
+				"--live", tc.live,
+				"--with-holder",
+				"--terminals", tc.terminalsJSON,
+			)
+
+			plan, err := planUninstall()
+			if err != nil {
+				t.Fatal(err)
+			}
+			hcProcs, err := plan.checkRemoval(true)
+			if tc.wantAccept {
+				if err != nil {
+					t.Fatalf("expected checkRemoval(true) to accept, got: %v", err)
+				}
+				if len(hcProcs) < 2 {
+					t.Fatalf("expected server+holder procs captured, got %+v", hcProcs)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "没有停止任何进程") {
+				t.Fatalf("expected pre-stop refusal, got procs=%+v err=%v", hcProcs, err)
+			}
+			if processGone(serve.PID, serve.Start) || processGone(fh.pid, fh.start) {
+				t.Fatal("processes should remain untouched on pre-stop refusal")
+			}
+		})
 	}
 }

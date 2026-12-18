@@ -353,12 +353,18 @@ function ledgerRow(item, refresh, hostApi, close = () => {}) {
   const reason = h('input.text', { type: 'text', value: item.reason || '', placeholder: '原因', 'aria-label': `台账 ${item.id} 的原因` });
   const by = h('input.text', { type: 'text', value: item.supersededBy || '', placeholder: '取代项，如 3', spellcheck: 'false', 'aria-label': `台账 ${item.id} 的取代项` });
   let saving = false;
+  const trimVal = (v) => (typeof v === 'string' ? v.trim() : '');
   const showHint = (text) => { hint.textContent = text; hint.className = 'ledger-hint' + (text ? ' err' : ''); };
   const save = async () => {
     if (saving) return;
+    const values = { evidence: evidence.value, task: task.value, reason: reason.value, supersededBy: by.value };
+    if (status.value === item.status && ledgerFields(status.value).every((k) => trimVal(values[k]) === trimVal(item[k]))) {
+      showHint('');
+      return;
+    }
     let body;
     try {
-      body = ledgerChange(status.value, { evidence: evidence.value, task: task.value, reason: reason.value, supersededBy: by.value });
+      body = ledgerChange(status.value, values);
     } catch (e) { showHint(errorLine(e)); return; }
     showHint('');
     saving = true;
@@ -367,7 +373,10 @@ function ledgerRow(item, refresh, hostApi, close = () => {}) {
   };
   const bind = (input) => {
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
-    input.addEventListener('blur', () => save());
+    input.addEventListener('blur', (e) => {
+      if (e?.relatedTarget && fields.contains(e.relatedTarget)) return;
+      save();
+    });
     input.addEventListener('input', () => showHint(''));
   };
   for (const input of [evidence, task, reason, by]) bind(input);
@@ -552,6 +561,12 @@ export async function openLedger(p) {
     if (!current()) return;
     data = next;
     open.textContent = `共 ${data.items.length} 项 · 待办 ${data.open} 项`;
+    const active = document.activeElement;
+    const heldFocus = active && body.contains(active) ? {
+      label: active.getAttribute?.('aria-label') || '',
+      item: active.closest?.('.ledger-row')?.dataset?.item || '',
+      assignment: !!active.classList?.contains?.('ledger-assignment'),
+    } : null;
     assignmentButtons.clear();
     body.replaceChildren(...data.items.map((it) => {
       const row = ledgerRow({ ...it, _run: run }, refresh, hostApi, () => closeLedger?.(null));
@@ -567,6 +582,17 @@ export async function openLedger(p) {
       return row;
     }));
     updateAssignments();
+    if (heldFocus && (!document.activeElement || document.activeElement === document.body)) {
+      const rows = body.querySelectorAll('.ledger-row');
+      const targetRow = heldFocus.item ? [...rows].find((r) => r.dataset?.item === heldFocus.item) : null;
+      const byAria = heldFocus.label
+        ? [...body.querySelectorAll('input, select, button, textarea')].find((el) => el.getAttribute?.('aria-label') === heldFocus.label)
+        : null;
+      const restore = byAria
+        || (heldFocus.assignment && targetRow?.querySelector('.ledger-assignment'))
+        || targetRow?.querySelector('.ledger-status');
+      restore?.focus?.();
+    }
     for (const id of selected) if (!data.items.some((it) => it.id === id && !it.assignment && ['open', 'doing'].includes(it.status))) selected.delete(id);
     assign.disabled = selected.size === 0;
     if (!data.items.length) body.append(h('div.team-msg', '还没有用户消息。主 Agent 收到真实用户消息后会自动记在这里。'));

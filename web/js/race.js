@@ -348,13 +348,14 @@ export async function openRaceStart() {
     // FT56-01: the base, with FT43-02's recent bases of this repository.
     const base = h('input.text', { id: 'race-base', type: 'text', spellcheck: 'false', placeholder: '可选：留空用仓库当前分支，例如 integrate/argo-next' });
     const baseRecent = h('div.recent-chips', { role: 'group', 'aria-label': '最近用过的基线', hidden: true });
-    const paintBases = () => recentChips(baseRecent, recentBasesFor([repo.value]), (v) => { base.value = v; base.focus(); });
+    const paintBases = () => recentChips(baseRecent, recentBasesFor([repo.value], focus.hostID), (v) => { base.value = v; base.focus(); });
     repo.addEventListener('change', paintBases);
     paintBases();
     const check = h('input.text', { id: 'race-check', type: 'text', spellcheck: 'false', placeholder: '可选：每个成员汇报完成后在它的工作树里运行，例如 go test ./...' });
     // FT43-02: the last 3 check commands per repository, as fill buttons.
     const checkChips = h('div.recent-chips', { role: 'group', 'aria-label': '最近用过的检查命令', hidden: true });
-    const paintChecks = () => recentChips(checkChips, recentFor(store.get(RECENT_CHECKS, {}), [repo.value]), (v) => { check.value = v; check.focus(); });
+    const checksKey = recentChecksKey(focus.hostID);
+    const paintChecks = () => recentChips(checkChips, recentFor(store.get(checksKey, {}), [repo.value]), (v) => { check.value = v; check.focus(); });
     repo.addEventListener('change', paintChecks);
     paintChecks();
     const err = h('div.error-text', { role: 'alert' });
@@ -375,8 +376,8 @@ export async function openRaceStart() {
         const v = await startApi.startRace(body);
         rememberRace(v.id, focus.hostID);
         store.set(LAST_AUTONOMY_KEY, rememberAutonomy(store.get(LAST_AUTONOMY_KEY, {}), 'race', body.autonomy));
-        if (check.value.trim()) store.set(RECENT_CHECKS, rememberValue(store.get(RECENT_CHECKS, {}), [repo.value], check.value, 3));
-        if (body.base) rememberBase([repo.value], body.base);
+        if (check.value.trim()) store.set(checksKey, rememberValue(store.get(checksKey, {}), [repo.value], check.value, 3));
+        if (body.base) rememberBase([repo.value], body.base, focus.hostID);
         return v;
       } catch (e) { showError(err, e, '启动失败：'); busy = false; return false; }
     };
@@ -405,6 +406,7 @@ export async function openRaceStart() {
 }
 
 const RECENT_CHECKS = 'loom.race.recentChecks';
+const recentChecksKey = (hostID = activeHostID()) => storageSlot(RECENT_CHECKS, hostID);
 
 register('raceStart', {
   title: '同题对比…', run: () => openRaceStart(), icon: 'branch', category: 'Agent',

@@ -1634,3 +1634,160 @@ func TestAgentTeamViewReadsContinueAndTrustOutsideRunLock(t *testing.T) {
 		t.Fatalf("team() trust notice = %+v, %v", got2.v.TrustNotice, got2.err)
 	}
 }
+
+func TestPlanContinueRespectsScheduleWakeup(t *testing.T) {
+	t.Run("defers-while-wakeup-active-and-resumes-after", func(t *testing.T) {
+		if isolate(t) {
+			return
+		}
+		s := newContinueServer(t)
+		c := s.continues
+		if _, err := c.updateSettings(boolPtr(true), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		const run = "run-schedule-wakeup"
+		testRun(t, run)
+		info := ptyd.Info{ID: "term-wakeup", WS: "ws1", Alive: true}
+		plan := &model.Plan{
+			Items: []model.PlanItem{
+				{Text: "step 1", Status: model.PlanDone},
+				{Text: "step 2", Status: model.PlanPending},
+				{Text: "step 3", Status: model.PlanPending},
+			},
+			Done:  1,
+			Total: 3,
+		}
+		t0 := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+		v := doneView(t0, plan)
+		v.Wakeup = &wakeupView{At: t0.Add(5 * time.Minute), Prompt: "check build"}
+		writes := stubContinue(t, info, nil, v, nil)
+
+		c.scheduleRetry(run, time.Hour)
+		c.handleDoneView(run, info, v)
+		if len(*writes) != 0 {
+			t.Fatalf("plan continuation preempted active wakeup: writes=%q", *writes)
+		}
+		c.mu.Lock()
+		_, hasRetry := c.retries[run]
+		c.mu.Unlock()
+		if hasRetry {
+			t.Fatal("active wakeup did not cancel armed retry timer")
+		}
+		st, err := c.stateFor(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Plan != (planContinueState{}) {
+			t.Fatalf("active wakeup mutated continueState.Plan: %+v", st.Plan)
+		}
+
+		// Overdue wakeups also stay held (the stuck rule handles them).
+		vOverdue := doneView(t0, plan)
+		vOverdue.Wakeup = &wakeupView{At: t0.Add(-10 * time.Minute), Prompt: "check build", Overdue: true}
+		c.scheduleRetry(run, time.Hour)
+		c.handleDoneView(run, info, vOverdue)
+		if len(*writes) != 0 {
+			t.Fatalf("plan continuation preempted overdue wakeup: writes=%q", *writes)
+		}
+		c.mu.Lock()
+		_, hasRetry = c.retries[run]
+		c.mu.Unlock()
+		if hasRetry {
+			t.Fatal("overdue wakeup did not cancel armed retry timer")
+		}
+		st, err = c.stateFor(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Plan != (planContinueState{}) {
+			t.Fatalf("overdue wakeup mutated continueState.Plan: %+v", st.Plan)
+		}
+
+		// A subsequent done turn without a scheduled wakeup resumes plan continuation normally.
+		t1 := t0.Add(6 * time.Minute)
+		vNext := doneView(t1, plan)
+		continueTeamView = func(*Server, string, string) (teamView, error) { return vNext, nil }
+		c.handleDoneView(run, info, vNext)
+		if len(*writes) != 1 {
+			t.Fatalf("subsequent done turn without wakeup writes = %d, want 1", len(*writes))
+		}
+		st, err = c.stateFor(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Plan.Sent != 1 || st.Plan.Status != "sent" || !st.Plan.LastDoneAt.Equal(t1) {
+			t.Fatalf("plan state after resuming without wakeup = %+v", st.Plan)
+		}
+	})
+
+	t.Run("real-claude-transcript-schedule-wakeup", func(t *testing.T) {
+		if isolate(t) {
+			return
+		}
+		s := newContinueServer(t)
+		c := s.continues
+		if _, err := c.updateSettings(boolPtr(true), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		info := ptyd.Info{ID: "term-wake-claude", WS: "ws1", Alive: true}
+		writes := stubContinue(t, info, nil, teamView{}, nil)
+
+		m := model.Manifest{
+			ID:            "run-wake-transcript",
+			WorkspaceID:   "ws1",
+			Resume:        true,
+			Created:       time.Now().UTC().Add(-time.Minute),
+			Profile:       model.Profile{Engine: "claude"},
+			RootSessionID: "root-wake",
+			NativeHome:    t.TempDir(),
+			CWD:           t.TempDir(),
+		}
+		m.Transcript = providers.ClaudeTranscriptPath(m.NativeHome, m.CWD, m.RootSessionID)
+		if err := os.MkdirAll(filepath.Dir(m.Transcript), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now().UTC().Add(-5 * time.Second)
+		stamp := func(d time.Duration) string { return at.Add(d).Format(time.RFC3339Nano) }
+		writeNativeTranscript(t, m.Transcript,
+			`{"type":"user","timestamp":"`+stamp(0)+`","uuid":"u1","message":{"role":"user","content":"run checks"}}`,
+			`{"type":"assistant","timestamp":"`+stamp(time.Millisecond)+`","uuid":"a1","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"todo1","name":"TodoWrite","input":{"todos":[{"content":"build","status":"completed"},{"content":"deploy","status":"pending"}]}},{"type":"tool_use","id":"toolu_w","name":"ScheduleWakeup","input":{"delaySeconds":300,"prompt":"check build result","reason":"wait for build","noop":false}}]}}`,
+			`{"type":"user","timestamp":"`+stamp(2*time.Millisecond)+`","uuid":"r1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"todo1","content":"ok"},{"type":"tool_result","tool_use_id":"toolu_w","content":"Next wakeup scheduled for 12:05:00 (in 300s)."}]}}`,
+			`{"type":"assistant","timestamp":"`+stamp(3*time.Millisecond)+`","uuid":"a2","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Waiting 5 minutes for the build."}]}}`,
+		)
+		now := time.Now().UTC()
+		snap := providers.Load(m)
+		raw := state.Of(snap, time.Time{}, now)
+		if raw.State != state.Done || raw.Interrupted || !planUnfinished(snap.Agents[0].Plan) {
+			t.Fatalf("unexpected fixture state: state=%+v plan=%+v warnings=%v", raw, snap.Agents[0].Plan, snap.Warnings)
+		}
+		v := buildTeam(m, info.ID, snap, now, "")
+		v.View = new(state.Tracker).Update(raw, now)
+		v.evidenceAt = raw.At
+		applyWakeup(&v, now)
+		if v.Wakeup == nil {
+			t.Fatalf("expected applyWakeup to set Wakeup on done turn: lastWake=%+v", v.lastWake)
+		}
+
+		c.scheduleRetry(m.ID, time.Hour)
+		c.evaluateView(info, m.ID, v)
+		if len(*writes) != 0 {
+			t.Fatalf("evaluateView preempted real ScheduleWakeup: writes=%q", *writes)
+		}
+		c.mu.Lock()
+		_, hasRetry := c.retries[m.ID]
+		c.mu.Unlock()
+		if hasRetry {
+			t.Fatal("evaluateView with ScheduleWakeup did not cancel retry")
+		}
+		st, err := c.stateFor(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Plan != (planContinueState{}) {
+			t.Fatalf("evaluateView with ScheduleWakeup mutated state: %+v", st.Plan)
+		}
+	})
+}

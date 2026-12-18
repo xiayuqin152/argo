@@ -376,3 +376,155 @@ func TestQueryAndDeviceStreamKeepTheContextCauseWhenTheCloseWins(t *testing.T) {
 		}
 	}
 }
+
+// hangingTransportADB answers host:version (so EnablePhone succeeds) and then
+// accepts host:transport* without replying until stopped, simulating a slow or
+// hung Mac adb server / device adbd during phoneStream's handshake.
+func hangingTransportADB(t *testing.T, version int) (addr string, entered <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	hit := make(chan struct{}, 8)
+	t.Cleanup(func() {
+		close(stop)
+		ln.Close()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				req, err := readRequest(br)
+				if err != nil {
+					return
+				}
+				if req == "host:version" {
+					v := fmt.Sprintf("%04x", version)
+					fmt.Fprintf(c, "OKAY%04x%s", len(v), v)
+					return
+				}
+				if strings.HasPrefix(req, "host:transport") {
+					select {
+					case hit <- struct{}{}:
+					default:
+					}
+					<-stop
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), hit
+}
+
+func TestPhoneStreamCancelUnblocksCloseDisableAndShutdown(t *testing.T) {
+	for _, op := range []string{"close", "disable-phone", "shutdown"} {
+		t.Run(op, func(t *testing.T) {
+			// Create hangingTransportADB before newTestEnv so newTestEnv's
+			// Shutdown cleanup runs while the fake ADB server is still hung.
+			adbAddr, entered := hangingTransportADB(t, 41)
+			e := newTestEnv(t, 41)
+			e.rev.set(ADBName, adbAddr)
+			if _, err := e.m.EnablePhone(context.Background(), false); err != nil {
+				t.Fatal(err)
+			}
+			info, err := e.m.Open(context.Background(), Spec{Name: "phone-8080", Kind: Phone, Port: 8080})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := dialUnix(t, info.Socket)
+			defer client.Close()
+
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("phoneStream did not reach host:transport handshake")
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				switch op {
+				case "close":
+					done <- e.m.Close(context.Background(), "phone-8080")
+				case "disable-phone":
+					done <- e.m.DisablePhone(context.Background())
+				case "shutdown":
+					e.m.Shutdown()
+					done <- nil
+				}
+			}()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("%s returned error: %v", op, err)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatalf("%s stalled waiting on phoneStream handshake", op)
+			}
+		})
+	}
+}
+
+func TestPhoneStreamRespectsContextDeadlineAndCancel(t *testing.T) {
+	adbAddr, entered := hangingTransportADB(t, 41)
+	e := newTestEnv(t, 41)
+	e.rev.set(ADBName, adbAddr)
+	if _, err := e.m.EnablePhone(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	spec := Spec{Name: "phone-8080", Kind: Phone, Port: 8080}
+
+	t.Run("deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		stream, err := e.m.phoneStream(ctx, spec)
+		if stream != nil {
+			stream.Close()
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("phoneStream took %v, expected <=500ms", elapsed)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("phoneStream deadline err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		// Drain any pending signal from the deadline subtest.
+		for len(entered) > 0 {
+			<-entered
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			stream, err := e.m.phoneStream(ctx, spec)
+			if stream != nil {
+				stream.Close()
+			}
+			errCh <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("phoneStream did not reach host:transport handshake")
+		}
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("phoneStream cancel err = %v, want context.Canceled", err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("phoneStream did not abort after ctx cancel")
+		}
+	})
+}

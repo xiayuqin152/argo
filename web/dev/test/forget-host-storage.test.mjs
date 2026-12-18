@@ -34,6 +34,9 @@ const ALL = (host) => [
   `loom.agent.profiles.${host}`, // the + menu's CLI catalog of that host (b_merge)
   `loom.board.mergeInto.${host}`,
   `loom.digestHintDay.${host}`,
+  `loom.fork.asked.${host}`,
+  `loom.task.recentBases.${host}`,
+  `loom.race.recentChecks.${host}`,
   `loom.quickOpen.recent.${host}.w1`,
   `loom.quickOpen.recent.${host}|w1`,
 ];
