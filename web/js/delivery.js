@@ -762,41 +762,50 @@ function markDraft(id) {
 }
 // ---------- 「只讨论」 (FT172-01) ----------
 let discussStore = { key: undefined, set: new Set() };
-function discussNow() {
-  const key = M.discussKey(hostIdentity());
+function discussNow(hostID) {
+  const key = M.discussKey(hostIdentity(hostID));
   if (key !== discussStore.key) discussStore = { key, set: M.loadDiscuss(localStore, key) };
   return discussStore;
 }
-const discussOn = (run) => !!run && discussNow().set.has(run);
+const discussOn = (run, hostID) => !!run && discussNow(hostID).set.has(run);
 const discussTags = new WeakMap(); // pane -> its 「讨论中」 tag
-function setDiscussOn(run, on) {
-  const { key, set } = discussNow();
+const discussPanes = new Map();    // "${hostID}\0${id}" -> live TerminalPane (removed on terminal-disposed)
+function syncDiscussTargets(visit) {
+  const seen = new Set();
+  for (const p of [...allPanes(), ...discussPanes.values()]) {
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    visit(p);
+  }
+}
+function setDiscussOn(run, on, hostID = activeHostID()) {
+  const { key, set } = discussNow(hostID);
   M.setDiscuss(set, localStore, key, run, on);
-  for (const p of allPanes()) {
-    if (p.agent?.run !== run) continue;
+  syncDiscussTargets((p) => {
+    if (p.agent?.run !== run || (p.hostID && p.hostID !== hostID)) return;
     const tag = discussTags.get(p);
     if (tag) tag.hidden = !on;
-    const box = p.el.querySelector('.dq-discuss input');
+    const box = p.el?.querySelector?.('.dq-discuss input');
     if (box) box.checked = on;
-  }
+  });
 }
 function paintDiscussTag(pane) {
   const tag = discussTags.get(pane);
   if (!tag) return;
-  tag.hidden = !pane.agent || !discussOn(pane.agent.run);
+  tag.hidden = !pane.agent || !discussOn(pane.agent.run, pane.hostID);
 }
 paneChips.push((pane) => {
   if (!pane.agent) return null;
-  const tag = h('span.dq-discuss-tag', { hidden: !discussOn(pane.agent.run), title: '「只讨论」开着：每条消息都请 Agent 只回答、先别动手；在输入框里关掉' }, '讨论中');
+  const tag = h('span.dq-discuss-tag', { hidden: !discussOn(pane.agent.run, pane.hostID), title: '「只讨论」开着：每条消息都请 Agent 只回答、先别动手；在输入框里关掉' }, '讨论中');
   discussTags.set(pane, tag);
+  if (pane.id) discussPanes.set(`${pane.hostID || activeHostID()}\0${pane.id}`, pane);
   pane.onHeadUpdate?.(() => paintDiscussTag(pane));
   return tag;
 });
 window.addEventListener('storage', (e) => {
-  if (e.key && e.key === discussStore.key) {
-    discussStore = { key: e.key, set: M.loadDiscuss(localStore, e.key) };
-    for (const p of allPanes()) paintDiscussTag(p);
-  }
+  if (!e.key || !e.key.startsWith('loom.discuss')) return;
+  if (e.key === discussStore.key) discussStore = { key: e.key, set: M.loadDiscuss(localStore, e.key) };
+  syncDiscussTargets((p) => paintDiscussTag(p));
 });
 // ---------- image chips (FT22-01) ----------
 // Pasted and dropped images wait as chips (thumbnail, name, size, ×) on the
@@ -1079,6 +1088,7 @@ function closeComposer(termId, { refocus = true, hostID } = {}) {
 // A permanent close preserves its draft before dropping the last owner.
 bus.on('terminal-disposed', ({ hostID, id, closed = false } = {}) => {
   if (!hostID) return;
+  if (typeof discussPanes !== 'undefined') discussPanes.delete(`${hostID}\0${id}`);
   if (closed) imageOwners.bound(hostID).delete(id);
   const own = composers.bound(hostID), c = own.get(id);
   if (!c) return;
@@ -1163,8 +1173,8 @@ function composer(p, compact) {
   const interruptBtn = h('button.btn.sm.dq-interrupt', { type: 'button', hidden: true, onclick: () => send('interrupt') }, '打断并发送');
   const closeBtn = h('button.icon-btn.dq-close', { type: 'button', title: '收起输入框，草稿保留 (Esc)', 'aria-label': '收起消息输入框，草稿保留', onclick: () => closeComposer(id, { hostID }) }, icon('x'));
   // FT172-01: 「只讨论」 asks the Agent to answer only, per Agent until off.
-  const discussBox = h('input.sr-only', { type: 'checkbox', role: 'switch', id: `dq-discuss-${id}`, 'aria-label': '只讨论，先别动手', checked: discussOn(run),
-    onchange: () => setDiscussOn(run, discussBox.checked) });
+  const discussBox = h('input.sr-only', { type: 'checkbox', role: 'switch', id: `dq-discuss-${id}`, 'aria-label': '只讨论，先别动手', checked: discussOn(run, hostID),
+    onchange: () => setDiscussOn(run, discussBox.checked, hostID) });
   discussBox.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); discussBox.click(); } });
   const discuss = h('label.switch.dq-discuss', { for: `dq-discuss-${id}`, title: '每条消息前加一句「只读调查，不修改文件。只回答，不执行修改或会改变外部状态的命令。」\n只是文字约束，不切换 CLI 的权限档' }, discussBox, h('span.knob'), '只讨论');
   // FT44-03: a cold cache over a long context, said beside the send button;
@@ -1476,7 +1486,7 @@ function composer(p, compact) {
         const ref = prepared?.snapshot ? codeRefFor(prepared.snapshot, tc, roots, prepared.snapshotPath, code) : prepared?.text;
         return withCodeContext(M.withImages(retargetDrops(text, dropsNow, tc, roots), images), joinCodeContexts([...pinTexts, ref]));
       };
-      state.attempt = { picker, readonly: discussOn(run), id: newAttemptID(), draft: text, text: body, textFor, when, notBefore, submit, prepared, pins, images: images.map((i) => i.id), imageList: images, at: startedAt, ref, targets, done: new Map() };
+      state.attempt = { picker, readonly: discussOn(run, hostID), id: newAttemptID(), draft: text, text: body, textFor, when, notBefore, submit, prepared, pins, images: images.map((i) => i.id), imageList: images, at: startedAt, ref, targets, done: new Map() };
       await perform(state.attempt);
     } catch (e) {
       finishCodeContext(prepared, false);

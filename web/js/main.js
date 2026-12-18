@@ -1486,9 +1486,19 @@ const newAgentIn = async (wsId, ctx, cwd) => {
   if (!intent() || !stillFocused({ hostID, wsID: wsId }) || (ctx && app.ui.ctx !== ctx) || term.workspaceStatus() !== 'ready') return false;
   return term.openAddMenu(undefined, { agentsOnly: true, cwd });
 };
-bus.on('open-here', ({ dir, agent }) => {
-  const ctx = contextOf(app.ws, dir);
-  if (ctx) (agent ? newAgentIn : newTerminalIn)(app.wsId, ctx, dir);
+bus.on('open-here', ({ hostID, ws, ctx: fallbackCtx = null, dir, agent } = {}) => {
+  const targetHost = hostID || activeHostID();
+  const targetWs = ws || app.wsId;
+  const launch = () => {
+    const resolved = contextOf(app.ws, dir) || (fallbackCtx && contextExists(app.ws, fallbackCtx) ? fallbackCtx : null);
+    if (resolved) return (agent ? newAgentIn : newTerminalIn)(app.wsId, resolved, dir);
+  };
+  if (targetHost !== activeHostID() || (targetWs && targetWs !== app.wsId)) {
+    if (!targetWs) return;
+    bus.emit('open-in-workspace', { hostID: targetHost, ws: targetWs, ctx: fallbackCtx, then: launch });
+    return;
+  }
+  launch();
 });
 // UX-C02: Agents and plain terminals of every workspace, by name or cwd, grouped by
 // workspace with their status. The rows come from the summaries and the

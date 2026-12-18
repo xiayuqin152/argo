@@ -341,8 +341,11 @@ async function restore(ws, { ids, andEnded = false } = {}) {
 // refused or skipped here). The list is read fresh: loomd adds a run's cost
 // once it has read the run. → the checked runs, [] when none is offered,
 // null when cancelled. The session library uses it too.
-export async function pickEndedRuns(ws, hostApi = apiFor(activeHostID()), onRead = () => {}) {
+export async function pickEndedRuns(ws, hostApi = apiFor(activeHostID()), onRead = () => {}, { isCurrent } = {}) {
+  const focus = focusRef();
+  const check = isCurrent || (() => stillFocused(focus));
   const view = await hostApi.restoreEnded(ws);
+  if (!check()) return null;
   onRead(view);
   const agents = Array.isArray(view?.agents) ? view.agents : [];
   if (!agents.length) return [];
@@ -384,7 +387,7 @@ async function resumeEnded(ws) {
         if (!currentRecovery(r)) return;
         r.endedUnknown = false;
         for (const id of endedTerminalIDs(ended)) { r.pending.add(id); r.known.delete(id); }
-      });
+      }, { isCurrent: () => currentRecovery(r) && stillFocused(focus) });
     } catch (e) {
       if (currentRecovery(r)) r.endedUnknown = true;
       if (stillFocused(focus)) toastError('读取可续接的 Agent 失败：', e, { kind: 'warn' });
@@ -445,18 +448,22 @@ async function dismiss(ws, mode, { ids, runs }) {
 // FT167-01: the palette's way in. Each reads the offers fresh: the bar may
 // have been dismissed or covered by a toast.
 async function restoreCommand() {
-  const ws = app.wsId;
+  const focus = focusRef();
+  const ws = focus.wsID;
   const now = await refresh(ws);
+  if (!stillFocused(focus)) return;
   if (!now) { toast('读取待恢复列表失败', 'warn'); return; }
   if (M.summary(now.view).count) { if (!bar?.querySelector('.restore-pick')) togglePick(); return; }
   if (M.barState(now.view, now.ended)) { await resumeEnded(ws); return; }
   toast('没有需要恢复的终端');
 }
 async function resumeCommand() {
-  const hostApi = apiFor(activeHostID());
-  const ws = app.wsId;
+  const focus = focusRef();
+  const hostApi = apiFor(focus.hostID);
+  const ws = focus.wsID;
   let ended;
-  try { ended = await hostApi.restoreEnded(ws); } catch (e) { toastError('读取可续接的 Agent 失败：', e, { kind: 'warn' }); return; }
+  try { ended = await hostApi.restoreEnded(ws); } catch (e) { if (stillFocused(focus)) toastError('读取可续接的 Agent 失败：', e, { kind: 'warn' }); return; }
+  if (!stillFocused(focus)) return;
   if (!M.barState(null, ended)) { toast('没有被 ptyd 重启打断、可以续接的 Agent'); return; }
   await resumeEnded(ws);
 }

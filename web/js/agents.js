@@ -694,8 +694,8 @@ function renderSessionPanes(run) {
   inspector.render();
 }
 
-export function patchSessionDetail(run, patch) {
-  if (inspector?.run !== run || !inspector.detail) return;
+export function patchSessionDetail(run, patch, hostID = null) {
+  if (inspector?.run !== run || !inspector.detail || (hostID && inspector.hostID && inspector.hostID !== hostID)) return;
   inspector.detailConditional = null;
   inspector.detailPatchSeq++;
   Object.assign(inspector.detail, patch);

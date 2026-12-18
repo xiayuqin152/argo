@@ -77,7 +77,7 @@ export function openPathMenu(file, ev, route, focusTerminal) {
   // its directory). A path is a link only once loomd stat'ed it, which it
   // does only inside the workspace, so the directory always has a context.
   const dir = route === 'dir' ? file.path : dirname(file.path);
-  const here = (label, icon, agent) => ({ label, icon, title: dir, onClick: () => bus.emit('open-here', { dir, agent }) });
+  const here = (label, icon, agent) => ({ label, icon, title: dir, onClick: () => bus.emit('open-here', { hostID: file.hostID || activeHostID(), ws: file.ws || app.wsId, ctx: file.ctx || null, dir, agent }) });
   // The Mac apps this Mac has (VS Code/Cursor/Zed/Finder/custom), with a
   // remote host reached through the user's own ssh config alias.
   const external = openInAppItems({ hostID: file.hostID || activeHostID(), paths: [file.path], isDir: route === 'dir', line: file.line });
