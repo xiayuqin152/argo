@@ -551,6 +551,8 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 	idx.mu.Unlock()
 
 	var allPresent map[string]struct{}
+	var markerSet map[string]struct{}
+	unsweptMarkers := false
 	if needReadDir {
 		entries, err := readTaskCapDir(dir)
 		if errors.Is(err, os.ErrNotExist) {
@@ -580,9 +582,19 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 				probeSet[id] = struct{}{}
 			}
 		}
+		if len(mutationMarkers) > 0 {
+			markerSet = make(map[string]struct{}, len(mutationMarkers))
+		}
 		for _, id := range mutationMarkers {
 			if _, ok := allPresent[id]; ok {
 				probeSet[id] = struct{}{}
+				markerSet[id] = struct{}{}
+			} else if !readOnly {
+				if rmErr := os.Remove(taskMutationMarkerPath(dir, id)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					unsweptMarkers = true
+				}
+			} else {
+				unsweptMarkers = true
 			}
 		}
 		// Avoid probing IDs that ReadDir just showed are gone.
@@ -608,7 +620,25 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 	results := make(map[string]taskCapProbeResult, len(probeSet))
 	for dirID := range probeSet {
 		prev, hasPrev := prevEntries[dirID]
-		results[dirID] = probeTaskCapEntry(dir, dirID, prev, hasPrev, readOnly, now)
+		res := probeTaskCapEntry(dir, dirID, prev, hasPrev, readOnly, now)
+		_, hadMarker := markerSet[dirID]
+		wasActive := hasPrev && prev.mutationActive
+		if (hadMarker || wasActive) && !res.dirMissing && !res.entry.absent && res.entry.brokenErr == nil && !res.entry.mutationActive {
+			if !readOnly {
+				if !sweepDeadTaskMutationMarker(dir, dirID) {
+					res.keepReprobe = true
+					unsweptMarkers = true
+				}
+			} else {
+				if hadMarker {
+					unsweptMarkers = true
+				}
+				if wasActive {
+					res.keepReprobe = true
+				}
+			}
+		}
+		results[dirID] = res
 	}
 
 	idx.mu.Lock()
@@ -661,7 +691,7 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 				delete(idx.reprobe, dirID)
 			}
 		}
-		if outsideDirTick {
+		if outsideDirTick && !unsweptMarkers {
 			idx.dirStamp = curDirStamp
 			idx.dirValid = true
 		} else {

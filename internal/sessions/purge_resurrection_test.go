@@ -18,7 +18,11 @@ import (
 func TestTextRewrittenInvalidatesSnapshotRefreshAndRebuilds(t *testing.T) {
 	ix, home, cache := newIndex(t)
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	defaultCache := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "loom", "sessions", "index.json")
+	cacheRoot, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultCache := filepath.Join(cacheRoot, "loom", "sessions", "index.json")
 	writeFile(t, defaultCache, `{"version":4,"files":{"stale":{"first_prompt":"SECRET_DEFAULT"}}}`)
 
 	sid := "5f0c6a7e-0000-4000-8000-000000000101"

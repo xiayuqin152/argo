@@ -153,7 +153,8 @@ func resolveCompare(ctx context.Context, repo string, s Spec, sharedIdx *worktre
 		var baseSha string
 		var err error
 		if base == "" {
-			d, err := DefaultBaseOf(ctx, repo)
+			var d DefaultBaseInfo
+			d, err = DefaultBaseOf(ctx, repo)
 			if err != nil {
 				return c, err
 			}
