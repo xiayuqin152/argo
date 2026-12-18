@@ -1794,6 +1794,7 @@ button.sb-item:hover { background: color-mix(in oklab, var(--accent) 50%, transp
 .ports-pop { position: fixed; z-index: 950; width: min(440px, calc(100vw - 16px)); max-height: min(50vh, 430px); overflow-y: auto;
   bottom: calc(var(--statusbar-h) + 5px); background: var(--popover); border: 1px solid var(--border);
   border-radius: var(--radius-md); box-shadow: var(--shadow-floating); padding: 5px; font-size: var(--fs-md); }
+.ports-pop:has(~ .backdrop), .ports-pop:has(~ .usage-backdrop), .ports-pop:has(~ .monitor-backdrop) { z-index: 850; }
 /* WN: 「工作区详情」——备注与需求/MR/文档链接，贴在侧栏菜单或总览分组旁的小弹层。 */
 .ws-detail-mark { flex: none; display: inline-flex; color: var(--muted-foreground); }
 .ws-detail-mark svg { width: 12px; height: 12px; }
@@ -1802,9 +1803,10 @@ button.sb-item:hover { background: color-mix(in oklab, var(--accent) 50%, transp
 .ws-sparse { flex: none; max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 0 5px; height: 18px; display: inline-flex; align-items: center; border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--status-warn) 14%, transparent); color: var(--muted-foreground); font-size: var(--fs-sm); }
-.ws-details-pop { position: fixed; z-index: 960; width: min(460px, calc(100vw - 16px)); max-height: min(72vh, 620px); overflow-y: auto;
+.ws-details-pop { position: fixed; z-index: 890; width: min(460px, calc(100vw - 16px)); max-height: min(72vh, 620px); overflow-y: auto;
   background: var(--popover); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-floating);
   padding: 10px 12px 12px; font-size: var(--fs-md); }
+.ws-details-pop:has(~ .backdrop), .ws-details-pop:has(~ .usage-backdrop), .ws-details-pop:has(~ .monitor-backdrop) { z-index: 850; }
 .ws-details-top { display: flex; align-items: center; gap: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
 .ws-details-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ws-details-body { display: flex; flex-direction: column; gap: 12px; padding-top: 10px; }

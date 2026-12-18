@@ -6,7 +6,8 @@ import { app, focusRef, stillFocused } from './state.js';
 import { apiFor, onLinkRecovery, api } from './api.js';
 import { activeHostID, pageHostID, sameHostID } from './host-client.js';
 import { hostView } from './hosts.js';
-import { toast, modal } from './ui.js';
+import { toast, modal, registerDialog, menuOpen } from './ui.js';
+import { createImeGuard, bindImeGuard, isImeOwned } from './ime.js';
 import { openExternal, inNativeShell, post as nativePost } from './bridge.js';
 import { register } from './commands.js';
 import { channelStatus, channelPanel, refreshChannels, newForward } from './channels.js';
@@ -21,6 +22,9 @@ let unownedOpen = false;
 let lastError = null;
 let item = null;
 let pop = null;
+let popDialog = null;
+let popIme = null;
+let unbindPopIme = null;
 let channelBody = null;
 let timer = 0;
 let refreshing = null; // the read owning the current host/workspace
@@ -282,6 +286,12 @@ function openPop() {
   lastSignature = '';
   pop = h('div.ports-pop', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '监听端口与设备通道', tabindex: '-1' });
   (document.getElementById('overlays') || document.body).append(pop);
+  popIme = createImeGuard();
+  unbindPopIme = bindImeGuard(pop, popIme);
+  popDialog = registerDialog({
+    close: () => closePop(false),
+    onShortcut: (id) => { if (id === 'closeTab' || id === 'openPorts') closePop(true); },
+  });
   item?.setAttribute('aria-expanded', 'true');
   renderPop();
   document.addEventListener('mousedown', onOutside, true);
@@ -293,18 +303,24 @@ function openPop() {
   schedule();
 }
 
-function closePop() {
+function closePop(restoreFocus = true) {
   if (!pop) return;
   // A keyboard user inside the popover goes back to the status-bar item
   // instead of falling to <body> when the popover is removed.
   const back = pop.contains(document.activeElement);
+  const d = popDialog;
+  popDialog = null;
+  d?.remove();
+  unbindPopIme?.();
+  unbindPopIme = null;
+  popIme = null;
   pop.remove();
   pop = null;
   channelBody = null;
   item?.setAttribute('aria-expanded', 'false');
   document.removeEventListener('mousedown', onOutside, true);
   document.removeEventListener('keydown', onKey, true);
-  if (back && item?.isConnected && !item.hidden) item.focus({ preventScroll: true });
+  if (restoreFocus && back && item?.isConnected && !item.hidden) item.focus({ preventScroll: true });
   schedule();
 }
 
@@ -314,16 +330,17 @@ function toggle() {
 }
 
 function onOutside(e) {
-  if (!pop) return;
+  if (!pop || (popDialog && !popDialog.isTop()) || menuOpen()) return;
   if (pop.contains(e.target) || item?.contains(e.target)) return;
-  closePop();
+  closePop(false);
 }
 
 function onKey(e) {
-  if (e.key === 'Escape' && pop) {
+  if (!pop || (popDialog && !popDialog.isTop()) || menuOpen() || popIme?.ownsKeyDown(e) || isImeOwned(e)) return;
+  if (e.key === 'Escape' && !e.defaultPrevented) {
     e.preventDefault();
     e.stopPropagation();
-    closePop();
+    closePop(true);
     item?.focus();
     return;
   }
@@ -428,6 +445,7 @@ export function initPorts() {
   }
   let soon = 0;
   const clearSoon = () => { clearTimeout(soon); soon = 0; };
+  bus.on('host', () => closePop(false));
   bus.on('workspace', () => {
     clearSoon();
     ports = [];

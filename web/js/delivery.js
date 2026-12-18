@@ -1191,7 +1191,7 @@ function composer(p, compact) {
     legacyHint.textContent = `${count} 张旧附图待恢复…`;
   }
   refreshLegacy();
-  const unmask = [maskField(ta), maskField(lastText)]; // FT124-03: dots while presenting when it holds a credential
+  const unmask = [maskField(ta, undefined, hostID), maskField(lastText, undefined, hostID)]; // FT124-03: dots while presenting when it holds a credential
   let items = [], optionEls = [], sel = -1, at = null, seq = 0, cut = '';
   // FT177-01: the @ list's 会话 group, its worker rows folded until opened.
   let sessionList = [], workersOpen = false;
@@ -1999,6 +1999,11 @@ export async function screenshotToAgent(termId, hostID = activeHostID()) {
     toast('截图期间这个 Agent 已经结束，截图没有放进输入框', 'warn');
     return;
   }
+  if (p.chat?.active && typeof p.chat.addFiles === 'function') {
+    if (activeHostID() === hostID && p.chat.visible) p.chat.focus?.();
+    await p.chat.addFiles([file]);
+    return;
+  }
   if (activeHostID() === hostID && !toggleComposer(termId, true, { focus: true, hostID })) return;
   const generation = owner.generation;
   await uploadImages(owner, [file], '', generation);
@@ -2012,6 +2017,8 @@ register('agentScreenshot', {
 addPaneMenuItem((pane) => (pane.agent && pane.info.alive && inNativeShell()
   ? { label: '截图发给这个 Agent…', icon: 'pick', onClick: () => screenshotToAgent(pane.id, pane.hostID) } : null));
 function focusedAgentPane() {
+  const fp = typeof focusedPane === 'function' ? focusedPane() : null;
+  if (fp?.kind === 'terminal' && fp.agent && fp.info?.alive !== false) return fp;
   const t = targetTerminal(app.ui.ctx);
   const p = t && paneOf(t.id);
   return p?.agent ? p : null;

@@ -6,7 +6,7 @@
 // delivery.js (queued while the Agent works, v1.22 #6).
 import { pageKey } from './page-key.js';
 import { h, cliLabel, asset, ensureStylesheet } from './util.js';
-import { clientFor, pageHostID } from './host-client.js';
+import { activeHostID, clientFor, pageHostID, sameHostID } from './host-client.js';
 import { clearAuthFailed, reportUnauthorized } from './host-auth.js';
 import { toast } from './ui.js';
 import { paneOf, captureDropTarget, writeTo, focusTerminal, pasteWatchers } from './terminals.js';
@@ -20,12 +20,16 @@ import { inNativeShell, shellHas, SHELL_CAP } from './bridge.js';
 // The terminal a drop on element `el` goes to: {termId, host, pane} or null.
 function targetOf(el) {
   if (!(el instanceof Element)) return null;
-  let termId = null, host = null;
+  let termId = null, host = null, hostID;
   const paneEl = el.closest('.pane[data-term]');
   const row = !paneEl && el.closest('.t-row.agent-row');
-  if (paneEl) { termId = paneEl.dataset.term; host = paneEl; }
-  else if (row) { termId = row.dataset.id.slice('agent:'.length); host = row; }
-  const pane = termId && paneOf(termId);
+  if (paneEl) { termId = paneEl.dataset.term; host = paneEl; hostID = paneEl.dataset.host || undefined; }
+  else if (row) {
+    termId = row.dataset.id.slice('agent:'.length);
+    host = row;
+    hostID = row.dataset.host || row.closest('[data-ws-card-host]')?.dataset.wsCardHost || undefined;
+  }
+  const pane = termId && paneOf(termId, hostID);
   return pane && pane.kind === 'terminal' ? { termId, host, pane } : null;
 }
 const nameOf = (p) => targetName({ agent: p.agent, unmanaged: p.info?.unmanaged, title: p.label() }, cliLabel);
@@ -84,6 +88,10 @@ window.addEventListener('drop', (e) => {
   if (!t) return;
   e.preventDefault();
   e.stopPropagation();
+  if (t.pane.hostID && !sameHostID(t.pane.hostID, activeHostID())) {
+    toast('请先切回这个终端所在的主机，再拖入文件', 'warn');
+    return;
+  }
   t.context = captureDropTarget(t.pane);
   if (!t.context) return;
   if (remote) transferDrop(dt, t, insert);

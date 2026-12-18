@@ -8,9 +8,9 @@ import { h, icon, bus, morph } from './util.js';
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app } from './state.js';
-import { toastError } from './ui.js';
+import { toastError, registerDialog, menuOpen } from './ui.js';
 import { renderFileMarkdown } from './file-markdown.js';
-import { openExternal } from './bridge.js';
+import { openSystem } from './link-actions.js';
 import { LINK_KINDS, LINK_KIND_LABELS, LINK_MAX, NOTE_MAX, TITLE_MAX, linkKindLabel, cleanLinkDraft, normalizeDetails, createLinkFactsCache } from './workspace-notes-model.js';
 import { WORKSPACE_STATUSES, normalizeWorkspaceStatus } from './workspace-status-model.js';
 import { setWorkspaceStatus } from './workspace-status.js';
@@ -19,6 +19,7 @@ import { workspaceLineageDetails } from './workspace-lineage.js';
 let pop = null;   // the one open popover
 let st = null;    // its state
 let nodes = null; // its stable nodes
+let wsDialog = null;
 let outside = null, onKey = null;
 // The internal adapter (MR link state and the existing MR detail), injected
 // by main.js the way the overview receives its MR source: core files never
@@ -68,8 +69,11 @@ export function openWorkspaceDetails(ws, { x = 0, y = 0, anchor = null } = {}) {
   return true;
 }
 
-export function closeWorkspaceDetails() {
+export function closeWorkspaceDetails(restoreFocus = true) {
   if (st) { st.dead = true; st.releaseSaveFocus?.(); }
+  const d = wsDialog;
+  wsDialog = null;
+  d?.remove();
   if (!pop) return;
   const focusInside = pop.contains(document.activeElement);
   const keep = st?.anchor?.isConnected ? st.anchor : st?.returnFocus?.isConnected ? st.returnFocus : null;
@@ -82,7 +86,7 @@ export function closeWorkspaceDetails() {
   document.removeEventListener('keydown', onKey, true);
   window.removeEventListener('resize', place);
   st = null; nodes = null; outside = null; onKey = null;
-  if (focusInside && back) back.focus({ preventScroll: true });
+  if (restoreFocus !== false && focusInside && back) back.focus({ preventScroll: true });
 }
 
 export const workspaceDetailsOpen = () => !!pop;
@@ -149,8 +153,16 @@ function build() {
     h('div.ws-details-top', nodes.title, nodes.close),
     h('div.ws-details-body', nodes.conflict, nodes.lineage, nodes.statusSection, nodes.notes, nodes.links));
   (document.getElementById('overlays') || document.body).append(pop);
+  wsDialog = typeof registerDialog === 'function' ? registerDialog({
+    close: () => closeWorkspaceDetails(false),
+    onShortcut: (id) => { if (id === 'closeTab') closeWorkspaceDetails(true); },
+  }) : null;
 
-  outside = (e) => { if (pop && !pop.contains(e.target)) closeWorkspaceDetails(); };
+  outside = (e) => {
+    if (!pop || (wsDialog && !wsDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen())) return;
+    if (document.querySelector('.menu') || document.querySelector('.dialog')) return;
+    if (!pop.contains(e.target)) closeWorkspaceDetails(false);
+  };
   onKey = (e) => {
     if (!pop) return;
     if (st?.editing && e.target === nodes.textarea && e.key === 'Enter' && (e.ctrlKey || e.metaKey)
@@ -159,13 +171,13 @@ function build() {
       void saveNotes();
       return;
     }
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !e.defaultPrevented) {
       if (e.isComposing || e.keyCode === 229) return;
       // A menu or dialog opened from here owns its own Escape.
-      if (document.querySelector('.menu') || document.querySelector('.dialog')) return;
+      if ((wsDialog && !wsDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || document.querySelector('.menu') || document.querySelector('.dialog')) return;
       e.preventDefault(); e.stopPropagation();
       if (st?.editing) cancelEdit();
-      else closeWorkspaceDetails();
+      else closeWorkspaceDetails(true);
       return;
     }
     if (e.key === 'Tab' && pop.contains(document.activeElement)) {
@@ -309,9 +321,10 @@ function paintNotes() {
     nodes.notesView.replaceChildren(h('p.ws-details-hint', '还没有备注。写清楚为什么建这个工作区、对应哪个需求、现在卡在哪；支持 Markdown。'));
     return true;
   }
+  const hostID = st.hostID;
   nodes.notesView.replaceChildren(h('div.ws-notes-md', ...renderFileMarkdown(st.text, {
     linkTarget: () => null,
-    onExternal: (href) => openExternal(href),
+    onExternal: (href) => openSystem(href, hostID),
   })));
   return true;
 }
@@ -513,7 +526,7 @@ async function openLink(l) {
       if (mrSource.open(l.url)) { closeWorkspaceDetails(); return; }
     } catch { /* fall through to the plain link */ }
   }
-  openExternal(l.url);
+  openSystem(l.url, st?.hostID);
 }
 
 async function removeLink(l, force = false) {

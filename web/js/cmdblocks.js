@@ -566,6 +566,10 @@ export function installCommandBlocks(env) {
           // Scope is captured before the dynamic import. Only the block's own
           // command/cwd are used; never reconstruct a command from its output.
           const focus = env.focusRef();
+          if (pane.released || (focus && ((pane.hostID && pane.hostID !== focus.hostID) || (pane.ws && pane.ws !== focus.wsID)))) {
+            env.toast('请先切回这个终端所在的主机和工作区，再存为常用命令', 'warn');
+            return false;
+          }
           const cwd = b.cwd || pane.info?.cwdNow || pane.info?.cwd || '';
           return import('./quickcommands.js').then((m) => m.saveCommandBlock({ command: b.command, commandTextState: b.commandTextState, cwd }, focus));
         } },
