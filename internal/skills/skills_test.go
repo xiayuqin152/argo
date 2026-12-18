@@ -1,9 +1,11 @@
 package skills
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -463,5 +465,79 @@ func TestSkillsGitArchiveNoCheckoutHooksOrFilters(t *testing.T) {
 	run("-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "submodule fixture")
 	if _, err = FromGit(context.Background(), repo, "skills/demo"); err == nil || !strings.Contains(err.Error(), "子模块") {
 		t.Fatal("silently omitted submodule", err)
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func TestSkillsBoundedBufferAndFromGitCapOutput(t *testing.T) {
+	// 1. boundedBuffer must not promote (*bytes.Buffer).ReadFrom.
+	var bb boundedBuffer
+	if _, ok := any(&bb).(io.ReaderFrom); ok {
+		t.Fatal("boundedBuffer must not implement io.ReaderFrom")
+	}
+
+	// 2. Exact cap fits; one extra byte overflows via io.Copy.
+	if n, err := io.Copy(&bb, io.LimitReader(zeroReader{}, maxGitOutputBytes)); err != nil || n != maxGitOutputBytes {
+		t.Fatalf("io.Copy exact cap = (%d, %v), want (%d, nil)", n, err, maxGitOutputBytes)
+	}
+	if bb.overflow || bb.Len() != maxGitOutputBytes {
+		t.Fatalf("exact cap state: overflow=%v len=%d", bb.overflow, bb.Len())
+	}
+	if _, err := io.Copy(&bb, bytes.NewReader([]byte{0})); !errors.Is(err, errGitOutputLimit) {
+		t.Fatalf("io.Copy past cap err = %v, want %v", err, errGitOutputLimit)
+	}
+	if !bb.overflow || bb.Len() != maxGitOutputBytes {
+		t.Fatalf("overflow state: overflow=%v len=%d", bb.overflow, bb.Len())
+	}
+
+	// 3. os/exec pipe copy must enforce the cap via Write rather than ReadFrom.
+	var cmdOut boundedBuffer
+	cmd := exec.Command("dd", "if=/dev/zero", "bs=1048576", "count=37")
+	cmd.Stdout = &cmdOut
+	if err := cmd.Run(); err == nil {
+		t.Fatalf("expected oversized exec.Cmd to fail, buffered %d bytes", cmdOut.Len())
+	}
+	if !cmdOut.overflow || cmdOut.Len() > maxGitOutputBytes {
+		t.Fatalf("exec.Cmd bypassed cap: overflow=%v len=%d max=%d", cmdOut.overflow, cmdOut.Len(), maxGitOutputBytes)
+	}
+
+	// 4. End-to-end FromGit rejects an archive exceeding the 36 MiB git output cap
+	// inside git() before tar unpacking buffers the oversized archive.
+	base := t.TempDir()
+	t.Setenv("HOME", filepath.Join(base, "home"))
+	if err := os.MkdirAll(os.Getenv("HOME"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(base, "repo")
+	fixture(t, repo, "oversized")
+	run := func(args ...string) string {
+		t.Helper()
+		c := exec.Command("git", args...)
+		b, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %s %v", args, b, err)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	run("init", repo)
+	run("-C", repo, "add", ".")
+	hashCmd := exec.Command("git", "-C", repo, "hash-object", "-w", "--stdin")
+	hashCmd.Stdin = io.LimitReader(zeroReader{}, maxGitOutputBytes+(1<<20))
+	blobHashOut, err := hashCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git hash-object: %s %v", blobHashOut, err)
+	}
+	blobHash := strings.TrimSpace(string(blobHashOut))
+	run("-C", repo, "update-index", "--add", "--cacheinfo", "100644,"+blobHash+",big.bin")
+	run("-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "oversized fixture")
+
+	if _, err := FromGit(context.Background(), repo, ""); !errors.Is(err, errGitOutputLimit) {
+		t.Fatalf("FromGit oversized archive err = %v, want %v", err, errGitOutputLimit)
 	}
 }

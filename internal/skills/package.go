@@ -197,13 +197,26 @@ func (p Package) Write(dir string) error {
 	return nil
 }
 
-type boundedBuffer struct{ bytes.Buffer }
+const maxGitOutputBytes = MaxBytes + (4 << 20)
+
+var errGitOutputLimit = errors.New("git 输出超过技能大小上限")
+
+type boundedBuffer struct {
+	// Embedding bytes.Buffer would let os/exec's io.Copy bypass Write via ReadFrom.
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (b *boundedBuffer) Bytes() []byte  { return b.buf.Bytes() }
+func (b *boundedBuffer) Len() int       { return b.buf.Len() }
+func (b *boundedBuffer) String() string { return b.buf.String() }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > MaxBytes+(4<<20) {
-		return 0, errors.New("git 输出超过技能大小上限")
+	if b.overflow || len(p) > maxGitOutputBytes-b.buf.Len() {
+		b.overflow = true
+		return 0, errGitOutputLimit
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
 
 func git(ctx context.Context, args ...string) ([]byte, error) {
@@ -218,6 +231,9 @@ func git(ctx context.Context, args ...string) ([]byte, error) {
 	cmd.Stderr = &stderr
 	cmd.Stdout = &stdout
 	err := cmd.Run()
+	if stdout.overflow || stderr.overflow {
+		return nil, fmt.Errorf("git %s: %w", args[0], errGitOutputLimit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
 	}
