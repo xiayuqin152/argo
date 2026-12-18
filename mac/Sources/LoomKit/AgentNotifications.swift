@@ -433,13 +433,15 @@ public struct AgentNotifier: Sendable {
             // reconnect must not replay what already happened. Viewing a
             // question acknowledges its reminder, even if it remains waiting.
             guard let before else {
-                if agent.state == "waiting", agent.notifyNewWaiting == true, fresh, !firstSnapshot {
-                    effects += waitingEffects(agent, questions: runQuestions, watching: watching, settings: settings)
-                    continue
-                }
                 // An old budget notice is history, not news: the first sight
                 // of a run records it without posting.
                 if let at = agent.budgetAt, !at.isEmpty { budgetPosted[run] = at }
+                if agent.state == "waiting", agent.notifyNewWaiting == true, !firstSnapshot {
+                    if fresh || watching {
+                        effects += waitingEffects(agent, questions: runQuestions, watching: watching, settings: settings)
+                    }
+                    continue
+                }
                 if agent.state == "waiting" {
                     for question in runQuestions {
                         handledWaiting[run, default: []].insert(waitingIdentifier(agent, question))
