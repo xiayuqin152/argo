@@ -288,7 +288,7 @@ type raceFile struct {
 
 // The purge of internal data rewrites a race record under its lock.
 var _ = statefile.LockText(raceKind.Name, func(path string, fn func() error) error {
-	return withRaceLock(strings.TrimSuffix(filepath.Base(path), ".json"), fn)
+	return withRaceLock(strings.TrimSuffix(filepath.Base(raceKind.LivePath(path)), ".json"), fn)
 })
 
 func withRaceLock(id string, change func() error) error {

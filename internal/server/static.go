@@ -1154,6 +1154,7 @@ func (s *staticFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Security-Policy", policy)
 	h.Set("Content-Type", f.kind)
 	body, etag := f.data, f.etag
+	gzipLen := ""
 	if f.canGzip() {
 		// The bytes depend on Accept-Encoding, so every cache must key on it.
 		h.Set("Vary", "Accept-Encoding")
@@ -1161,20 +1162,65 @@ func (s *staticFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if gz, gzEtag := f.gzipped(); gz != nil {
 				body, etag = gz, gzEtag
 				h.Set("Content-Encoding", "gzip")
+				gzipLen = strconv.Itoa(len(body))
 			}
 		}
 	}
 	h.Set("ETag", etag)
-	// ServeContent leaves Content-Length out when Content-Encoding is set
-	// (net/http/fs.go); set it here for GET and HEAD. Range handling and 304
-	// override or delete it as usual.
-	h.Set("Content-Length", strconv.Itoa(len(body)))
 	if f.hash != "" {
 		h.Set("Cache-Control", "public, max-age=31536000, immutable")
 	} else {
 		h.Set("Cache-Control", "no-cache")
 	}
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
+	cw := &staticContentWriter{ResponseWriter: w, gzipLen: gzipLen}
+	http.ServeContent(cw, r, "", time.Time{}, bytes.NewReader(body))
+}
+
+// staticContentWriter adjusts representation headers once http.ServeContent
+// selects the final status: restoring Content-Length on 200 gzip responses
+// (which ServeContent omits when Content-Encoding is set) and stripping
+// representation headers on 304/412 empty-body responses so HTTP framing and
+// keep-alive stay valid.
+type staticContentWriter struct {
+	http.ResponseWriter
+	gzipLen     string
+	wroteHeader bool
+}
+
+func (w *staticContentWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *staticContentWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	w.wroteHeader = true
+	h := w.Header()
+	switch code {
+	case http.StatusOK:
+		if w.gzipLen != "" && h.Get("Content-Length") == "" {
+			h.Set("Content-Length", w.gzipLen)
+		}
+	case http.StatusNotModified:
+		h.Del("Content-Encoding")
+		h.Del("Content-Length")
+	case http.StatusPreconditionFailed:
+		h.Del("Content-Length")
+		h.Del("Content-Encoding")
+		h.Del("Content-Type")
+		h.Del("Cache-Control")
+		h.Del("ETag")
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *staticContentWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 var (
