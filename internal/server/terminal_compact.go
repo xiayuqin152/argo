@@ -44,8 +44,9 @@ const (
 var compactEngines = map[string]bool{"claude": true, "codex": true}
 
 // compactPending is one terminal's memory-only submission receipt. It lives in
-// submitLock, so terminal close reaps it and a terminal id can never inherit a
-// receipt from an earlier incarnation. Server.submitMu protects every field.
+// submitLock, so terminal close reaps it and pending checks origin identity so
+// a reused external terminal id never inherits a receipt from an earlier
+// incarnation. Server.submitMu protects every field.
 type compactPending struct {
 	origin  terminalAgentIdentity
 	at      time.Time
@@ -91,6 +92,9 @@ func (s *Server) beginCompact(id string, u *terminalUnmanaged, now time.Time) (*
 	s.submitMu.Lock()
 	defer s.submitMu.Unlock()
 	l := s.submitLocks[id]
+	if l == nil {
+		return nil, "终端已退出，没有发送压缩命令"
+	}
 	if l.compact != nil && l.compact.pending(u, now) {
 		return nil, l.compact.why()
 	}

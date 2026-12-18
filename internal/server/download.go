@@ -141,6 +141,7 @@ func (s *Server) downloadPathFor(ws workspace.Workspace, path, terminal string, 
 	if err != nil {
 		return "", false, err
 	}
+	info = s.resolveExternalTerminal(info, ws.ID)
 	scope, err := artifact.NewScope(ws, &info, func(p string) (bool, error) {
 		ok, err := s.PTY.FileInRecentOutput(terminal, p)
 		if !ok && err == nil && dir {

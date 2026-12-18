@@ -281,8 +281,7 @@ func TestManagedModelCanceledDelivery(t *testing.T) {
 				return reply
 			})
 			mux := http.NewServeMux()
-			mux.HandleFunc("POST /api/agents/{run}/model", s.agentModel)
-			s.registerQueue(mux)
+			s.registerAgentRoutes(mux)
 			base := "/api/agents/" + m.ID
 			body := map[string]string{"model": "claude-sonnet-4-6"}
 			w := boundaryRequest(mux, "POST", base+"/model", body, "", withSourceContext(ctx))
@@ -692,6 +691,231 @@ func TestManagedModelAttemptAfterInput(t *testing.T) {
 		if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 2 || !strings.Contains(retry.Body.String(), `"switched":true`) {
 			t.Fatalf("retry after dialog cleared: %d %s dup=%q writes=%d", retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
 		}
+	})
+}
+
+func TestAgentModelIdempotentAttempts(t *testing.T) {
+	setupManaged := func(t *testing.T) (*Server, model.Manifest, ptyd.Info, string) {
+		t.Helper()
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		transcriptPath := providers.ClaudeTranscriptPath(m.NativeHome, m.CWD, m.RootSessionID)
+		write(t, transcriptPath, `{"type":"user","timestamp":"2026-11-02T10:00:00Z","uuid":"u1","message":{"role":"user","content":"fixture"}}`+"\n")
+		notificationHook(t, m, "SessionStart", map[string]any{"source": "startup", "transcript_path": transcriptPath})
+		notificationHook(t, m, "UserPromptSubmit", map[string]any{"prompt": "fixture"})
+		notificationHook(t, m, "Stop", nil)
+		oldWait, oldResumeTerminal := modelSwitchWait, resumeTerminal
+		t.Cleanup(func() {
+			modelSwitchWait, resumeTerminal = oldWait, oldResumeTerminal
+		})
+		modelSwitchWait = 5 * time.Second
+		return s, m, term, transcriptPath
+	}
+
+	appendModelAck := func(t *testing.T, transcriptPath string) {
+		t.Helper()
+		ts := time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+		line := `{"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to claude-sonnet-4-6 for this session only</local-command-stdout>","timestamp":"` + ts + `"}` + "\n"
+		f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Errorf("open transcript: %v", err)
+			return
+		}
+		if _, err := f.WriteString(line); err != nil {
+			t.Errorf("append transcript: %v", err)
+		}
+		_ = f.Close()
+	}
+
+	for _, tc := range []struct {
+		name      string
+		body      map[string]any
+		wantRes   bool
+		wantCalls int32
+	}{
+		{"ok-resume-false", map[string]any{"model": "claude-sonnet-4-6", "resume": false}, false, 0},
+		{"ok-default-resume", map[string]any{"model": "claude-sonnet-4-6"}, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m, term, transcriptPath := setupManaged(t)
+			var resumeCalls atomic.Int32
+			resumeTerminal = func(*Server, string) (ptyd.Info, error) {
+				resumeCalls.Add(1)
+				return term, nil
+			}
+			var writes atomic.Int32
+			s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+				screen := idleScreen
+				if req.Op == "input-agent" && writes.Add(1) == 2 {
+					appendModelAck(t, transcriptPath)
+				}
+				return ptyd.Response{OK: true, Terminal: &term, Terminals: []ptyd.Info{term}, Screen: &screen}
+			})
+			mux := http.NewServeMux()
+			s.registerAgentRoutes(mux)
+			path := "/api/agents/" + m.ID + "/model"
+			first := boundaryRequest(mux, http.MethodPost, path, tc.body, "agent-model-ok-1")
+			if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"switched":true`) {
+				t.Fatalf("first = %d %s", first.Code, first.Body)
+			}
+			if gotRes := strings.Contains(first.Body.String(), `"resume":`); gotRes != tc.wantRes {
+				t.Fatalf("resume field presence = %v, want %v; body = %s", gotRes, tc.wantRes, first.Body)
+			}
+			replay := boundaryRequest(mux, http.MethodPost, path, tc.body, "agent-model-ok-1")
+			if replay.Code != first.Code || replay.Body.String() != first.Body.String() ||
+				replay.Header().Get("X-Loom-Duplicate") != "1" || writes.Load() != 2 || resumeCalls.Load() != tc.wantCalls {
+				t.Fatalf("replay = %d %s dup=%q writes=%d resumeCalls=%d (want 2/%d)",
+					replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), writes.Load(), resumeCalls.Load(), tc.wantCalls)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		wantStatus int
+		message    string
+	}{
+		{"post-ack-canceled", http.StatusConflict, "未自动续跑"},
+		{"post-ack-claim-error", http.StatusNotFound, "没有这个 Agent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m, term, transcriptPath := setupManaged(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			if tc.name == "post-ack-claim-error" {
+				resumeTerminal = func(*Server, string) (ptyd.Info, error) {
+					return ptyd.Info{}, errNoAgent
+				}
+			}
+
+			var postAckLocked atomic.Bool
+			var postAckDone chan struct{}
+			if tc.name == "post-ack-canceled" {
+				postAckDone = make(chan struct{})
+				t.Cleanup(func() {
+					if postAckLocked.Load() {
+						<-postAckDone
+					}
+				})
+			}
+
+			var writes atomic.Int32
+			s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+				screen := idleScreen
+				if tc.name == "post-ack-canceled" && req.Op == "get" && writes.Load() == 2 && postAckLocked.CompareAndSwap(false, true) {
+					unlock := s.agents.lockRun(m.ID)
+					go func() {
+						defer close(postAckDone)
+						defer unlock()
+						deadline := time.Now().Add(3 * time.Second)
+						for time.Now().Before(deadline) {
+							var saved runQueue
+							if err := saved.load(m.ID); err == nil && saved.doc.SubmittedAt.IsZero() {
+								break
+							}
+							time.Sleep(time.Millisecond)
+						}
+						cancel()
+					}()
+				}
+				if req.Op == "input-agent" && writes.Add(1) == 2 {
+					appendModelAck(t, transcriptPath)
+				}
+				return ptyd.Response{OK: true, Terminal: &term, Terminals: []ptyd.Info{term}, Screen: &screen}
+			})
+
+			mux := http.NewServeMux()
+			s.registerAgentRoutes(mux)
+			// Omit resume so default wantResume=true executes lines 265-275.
+			reqBody := map[string]any{"model": "claude-sonnet-4-6"}
+			post := func(c context.Context) *httptest.ResponseRecorder {
+				return boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/model", reqBody, "agent-model-retry-1", withSourceContext(c))
+			}
+			first := post(ctx)
+			var saved runQueue
+			if err := saved.load(m.ID); err != nil {
+				t.Fatal(err)
+			}
+			if !saved.doc.SubmittedAt.IsZero() {
+				t.Fatalf("expected ackCommand to clear SubmittedAt, got %+v", saved.doc)
+			}
+			again := post(t.Context())
+			if first.Code != tc.wantStatus || !strings.Contains(first.Body.String(), tc.message) ||
+				again.Code != first.Code || again.Body.String() != first.Body.String() ||
+				again.Header().Get("X-Loom-Duplicate") != "1" || writes.Load() != 2 {
+				t.Fatalf("first=%d %s replay=%d %s dup=%q writes=%d",
+					first.Code, first.Body, again.Code, again.Body, again.Header().Get("X-Loom-Duplicate"), writes.Load())
+			}
+			assertNotSent(t, first, false)
+			assertNotSent(t, again, false)
+		})
+	}
+
+	t.Run("pre-write-dialog-retryable", func(t *testing.T) {
+		s, m, term, transcriptPath := setupManaged(t)
+		permScreen := ptyd.Screen{
+			Lines: []string{
+				" git status",
+				"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+				" Do you want to proceed?",
+				" ❯ 1. Yes",
+				"   2. Yes, and don't ask again for git status",
+				"   3. No",
+				" Esc to cancel",
+			},
+			CursorX: 1,
+			CursorY: 3,
+		}
+		var dialogOpen atomic.Bool
+		dialogOpen.Store(true)
+		var writes atomic.Int32
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			screen := idleScreen
+			if dialogOpen.Load() {
+				screen = permScreen
+			}
+			if req.Op == "input-agent" && writes.Add(1) == 2 {
+				appendModelAck(t, transcriptPath)
+			}
+			return ptyd.Response{OK: true, Terminal: &term, Terminals: []ptyd.Info{term}, Screen: &screen}
+		})
+		mux := http.NewServeMux()
+		s.registerAgentRoutes(mux)
+		path := "/api/agents/" + m.ID + "/model"
+		reqBody := map[string]any{"model": "claude-sonnet-4-6", "resume": false}
+		first := boundaryRequest(mux, http.MethodPost, path, reqBody, "agent-dialog-retry-1")
+		if first.Code != http.StatusConflict || !strings.Contains(first.Body.String(), `"code":"dialog"`) || writes.Load() != 0 {
+			t.Fatalf("pre-write dialog: %d %s writes=%d", first.Code, first.Body, writes.Load())
+		}
+		dialogOpen.Store(false)
+		retry := boundaryRequest(mux, http.MethodPost, path, reqBody, "agent-dialog-retry-1")
+		if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 2 || !strings.Contains(retry.Body.String(), `"switched":true`) {
+			t.Fatalf("retry after dialog cleared: %d %s dup=%q writes=%d", retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
+		}
+		replay := boundaryRequest(mux, http.MethodPost, path, reqBody, "agent-dialog-retry-1")
+		if replay.Code != http.StatusOK || replay.Header().Get("X-Loom-Duplicate") != "1" || replay.Body.String() != retry.Body.String() || writes.Load() != 2 {
+			t.Fatalf("replay after retry: %d %s dup=%q writes=%d", replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), writes.Load())
+		}
+	})
+
+	t.Run("invalid-attempt-header", func(t *testing.T) {
+		s, m, term, _ := setupManaged(t)
+		var writes atomic.Int32
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			if req.Op == "input-agent" {
+				writes.Add(1)
+			}
+			screen := idleScreen
+			return ptyd.Response{OK: true, Terminal: &term, Terminals: []ptyd.Info{term}, Screen: &screen}
+		})
+		mux := http.NewServeMux()
+		s.registerAgentRoutes(mux)
+		w := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/model", map[string]any{"model": "claude-sonnet-4-6"}, "bad!")
+		if w.Code != http.StatusBadRequest || writes.Load() != 0 {
+			t.Fatalf("invalid attempt: %d %s writes=%d", w.Code, w.Body, writes.Load())
+		}
+		assertNotSent(t, w, true)
 	})
 }
 

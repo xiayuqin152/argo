@@ -817,11 +817,11 @@ func (s *Server) noHookDialog(ctx context.Context, c noHookCLI, id string) bool 
 
 // submitLock serialises Loom's submits into one terminal, from the paste to
 // its Enter. waiters counts the submits that hold the mutex or are waiting for
-// it; closed marks a terminal that has been deleted. A terminal id is never
-// reused, so an entry only disappears once its terminal is closed and the
-// last submit has released it. That keeps the same mutex for every submit
-// that overlaps a close (the paste→Enter ordering a replacement lock would
-// break) and stops a closed terminal from leaving the mutex behind.
+// it; closed marks a terminal that has been deleted. While submits are in
+// flight, the entry stays in s.submitLocks so overlapping submits and a reused
+// external terminal id (hc-<addr>) keep serialising on the same mutex; once
+// the last submit releases a still-closed entry it is removed so a deleted
+// terminal does not leave its mutex behind.
 type submitLock struct {
 	mu      contextMutex
 	waiters int
@@ -848,8 +848,8 @@ func (s *Server) lockSubmitContext(ctx context.Context, id string) (func(), erro
 	}
 	s.submitMu.Lock()
 	l := s.submitLocks[id]
-	for l == nil && s.PTY != nil {
-		pty, gen := s.PTY, s.submitDropGen
+	for (l == nil || l.closed) && s.PTY != nil {
+		pty, gen, wasClosed := s.PTY, s.submitDropGen, l != nil && l.closed
 		s.submitMu.Unlock()
 
 		// Only a definitive not-found answer skips locking a live request.
@@ -863,16 +863,29 @@ func (s *Server) lockSubmitContext(ctx context.Context, id string) (func(), erro
 
 		s.submitMu.Lock()
 		l = s.submitLocks[id]
-		// Reuse a concurrent registration. Retry a lookup that raced a close.
-		if l == nil && s.submitDropGen == gen {
+		// Retry a lookup that raced a close; a concurrent live registration is
+		// reused on the next loop check.
+		if s.submitDropGen != gen {
+			continue
+		}
+		if l == nil {
 			if s.submitLocks == nil {
 				s.submitLocks = map[string]*submitLock{}
 			}
-			l = &submitLock{}
+			l = &submitLock{closed: wasClosed && getErr != nil}
 			s.submitLocks[id] = l
+			if l.closed {
+				break
+			}
+		} else if l.closed {
+			if getErr == nil {
+				l.closed = false
+			} else {
+				break
+			}
 		}
 	}
-	if l == nil || l.closed {
+	if l == nil || (s.PTY == nil && l.closed) {
 		s.submitMu.Unlock()
 		return func() {}, nil
 	}
@@ -899,8 +912,8 @@ func (s *Server) lockSubmitContext(ctx context.Context, id string) (func(), erro
 
 // dropSubmitLock marks terminal id's lock as belonging to a closed terminal
 // and removes it when no submit holds or waits for it. With a submit in
-// flight the entry stays (its id is never reused, so it is not recreated);
-// the last release then removes it.
+// flight the entry stays until the last release removes it, or until a reused
+// external terminal id probes live again in lockSubmitContext and reopens it.
 func (s *Server) dropSubmitLock(id string) {
 	s.submitMu.Lock()
 	defer s.submitMu.Unlock()

@@ -695,7 +695,11 @@ func (s *Server) approvalOriginCurrent(ctx context.Context, item agentApproval) 
 		return false
 	}
 	info, err := s.PTY.GetContext(ctx, item.Terminal)
-	if err != nil || info.WS != item.Workspace {
+	if err != nil {
+		return false
+	}
+	info = s.resolveExternalTerminalReadOnly(info, item.Workspace)
+	if info.WS != item.Workspace {
 		return false
 	}
 	_, err = s.manualInputSession(ctx, info, item.Origin)
