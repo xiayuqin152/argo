@@ -25,6 +25,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"loom/internal/redact"
 )
 
 // Format and Version identify an export file.
@@ -411,13 +413,15 @@ var (
 
 // SecretText reports text that looks like it carries a credential: an
 // assignment to a credential-named variable, a bearer header, a known token
-// shape, or a URL with a password.
+// shape, a URL with a password, or anything redact.Contains flags.
 func SecretText(s string) bool {
-	return secretAssign.MatchString(s) || secretShape.MatchString(s)
+	return secretAssign.MatchString(s) || secretShape.MatchString(s) || redact.Contains(s)
 }
 
 // SecretArgs reports an argv carrying a credential: a credential-named flag
-// (`--api-key`, `-token`) or any argument SecretText flags.
+// (`--api-key`, `-token`), any argument SecretText flags, or a multi-argument
+// CLI credential form (such as `-u user:pass` or `redis-cli -a secret`) that
+// redact.Contains flags.
 func SecretArgs(args []string) bool {
 	for _, a := range args {
 		name, _, _ := strings.Cut(a, "=")
@@ -425,7 +429,7 @@ func SecretArgs(args []string) bool {
 			return true
 		}
 	}
-	return false
+	return len(args) > 0 && redact.Contains(" "+strings.Join(args, " "))
 }
 
 // secretQueryWords names a query parameter segment that carries a credential

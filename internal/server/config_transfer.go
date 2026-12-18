@@ -409,7 +409,7 @@ func (s *Server) switchesSection() configSection {
 				if err := json.Unmarshal(raw, &g); err != nil {
 					return nil, nil, err
 				}
-				if configxfer.SecretURL(g.MetricsURL) {
+				if configxfer.SecretURL(g.MetricsURL) || configxfer.SecretText(g.MetricsURL) {
 					if forExport {
 						omitted = append(omitted, configxfer.Omitted{Section: "switches", Label: labels["tps"], Reason: "网关指标地址里有凭据"})
 						continue
@@ -689,6 +689,13 @@ func (s *Server) quickSection() configSection {
 		if err := s.validateQuickCommandWithProject(&it, projectID, preloaded); err != nil {
 			return quickcommands.Imported{}, errors.New(strings.TrimPrefix(err.Error(), errInvalid.Error()+"："))
 		}
+		wantKey := "global/" + it.Name
+		if preloaded != nil {
+			wantKey = "project:" + preloaded.Path + "/" + it.Name
+		}
+		if e.Key != wantKey {
+			return quickcommands.Imported{}, errors.New("内容无效")
+		}
 		return quickcommands.Imported{ProjectID: projectID, Item: it}, nil
 	}
 	return configSection{id: "quickCommands", label: "常用命令",
@@ -810,7 +817,7 @@ func (s *Server) quickSection() configSection {
 		},
 		localize: func(e configxfer.Entry) configxfer.Entry {
 			var v quickValue
-			if json.Unmarshal(e.Value, &v) != nil || v.Project == "" || !containsPath(e.Paths, v.Project) {
+			if json.Unmarshal(e.Value, &v) != nil || v.Project == "" || !containsPath(e.Paths, v.Project) || e.Key != "project:"+v.Project+"/"+v.Item.Name {
 				return e
 			}
 			proj, ok := lookupProject(v.Project)
@@ -942,7 +949,7 @@ func (s *Server) worktreeSetupSection() configSection {
 			return out, nil
 		},
 		localize: func(e configxfer.Entry) configxfer.Entry {
-			if strings.HasPrefix(e.Key, "repo:") && len(e.Paths) == 1 {
+			if len(e.Paths) == 1 && e.Key == "repo:"+e.Paths[0] {
 				if c, err := resolve(e.Paths[0]); err == nil {
 					e.Key = "repo:" + c.Repo
 				}
@@ -961,8 +968,12 @@ func (s *Server) worktreeSetupSection() configSection {
 			if !strings.HasPrefix(e.Key, "repo:") || len(e.Paths) != 1 || json.Unmarshal(e.Value, &cfg) != nil {
 				return "已跳过：内容无效"
 			}
-			if _, err := resolve(e.Paths[0]); err != nil {
+			c, err := resolve(e.Paths[0])
+			if err != nil {
 				return "已跳过：" + err.Error()
+			}
+			if e.Key != "repo:"+c.Repo {
+				return "已跳过：内容无效"
 			}
 			return ""
 		},

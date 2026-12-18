@@ -12,9 +12,11 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/redact"
 	"loom/internal/sessions"
@@ -48,6 +50,121 @@ type exportView struct {
 	Skipped int `json:"skipped"`
 	// Masked says redact.Text changed some text.
 	Masked bool `json:"masked"`
+
+	// titleMasked records whether an explicit title was already redacted before
+	// writeExport. autoTitle defers automatic title formatting until writeExport
+	// has read the unmasked turns so credentials are masked before truncation.
+	titleMasked bool
+	autoTitle   *exportAutoTitle
+}
+
+type exportAutoTitle struct {
+	session     bool
+	firstPrompt string
+	legacyTitle string
+	created     time.Time
+	project     string
+	prefix      string
+}
+
+func (a *exportAutoTitle) resolve(turns []exportTurn) (title string, masked bool) {
+	if a.session {
+		raw := firstExportPrompt(turns)
+		if raw == "" && strings.TrimSpace(a.firstPrompt) != "" {
+			raw = a.firstPrompt
+		}
+		var theme string
+		if raw != "" {
+			m := redact.Text(raw)
+			masked = m != raw
+			theme = model.Clip(sessions.PromptTheme(m), 40)
+		} else if a.legacyTitle != "" {
+			m := redact.Text(a.legacyTitle)
+			masked = m != a.legacyTitle
+			theme = m
+		}
+		title = model.FormatAutoTitle(theme, a.created, a.project, time.Local)
+		if a.prefix != "" {
+			title = a.prefix + " · " + title
+		}
+		return title, masked
+	}
+	var raw string
+	for _, t := range turns {
+		if strings.TrimSpace(t.Prompt) == "" {
+			continue
+		}
+		m := redact.Text(t.Prompt)
+		if candidate := providers.LatestPromptTitle(m, nil); candidate != "" {
+			masked = m != t.Prompt
+			raw = candidate
+			break
+		}
+	}
+	if raw == "" && a.firstPrompt != "" {
+		m := redact.Text(a.firstPrompt)
+		masked = m != a.firstPrompt
+		raw = m
+	}
+	return model.FormatAutoTitle(raw, a.created, a.project, time.Local), masked
+}
+
+func firstExportPrompt(turns []exportTurn) string {
+	for _, t := range turns {
+		if strings.TrimSpace(t.Prompt) != "" {
+			return t.Prompt
+		}
+	}
+	return ""
+}
+
+func setSessionExportTitle(v *exportView, sess sessions.Session, run model.Manifest, hasRun bool, worker sessionWorker, project string) {
+	if title := strings.TrimSpace(run.Title); hasRun && title != "" {
+		masked := redact.Text(title)
+		v.Title, v.titleMasked = masked, masked != title
+		return
+	}
+	if sess.CustomTitle != "" {
+		masked := redact.Text(sess.CustomTitle)
+		v.Title, v.titleMasked = masked, masked != sess.CustomTitle
+		return
+	}
+	if sess.NativeTitle != "" {
+		masked := redact.Text(sess.NativeTitle)
+		v.Title, v.titleMasked = masked, masked != sess.NativeTitle
+		return
+	}
+	var prefix string
+	if sess.Kind == sessions.KindHeadless && sess.NativeTitle == "" {
+		prefix = programTitlePrefix(sess.CWD, worker.worktree)
+	}
+	v.autoTitle = &exportAutoTitle{
+		session:     true,
+		firstPrompt: sess.FirstPrompt,
+		legacyTitle: sess.Title,
+		created:     sess.Created,
+		project:     project,
+		prefix:      prefix,
+	}
+}
+
+func setAgentExportTitle(v *exportView, m model.Manifest, snap model.Snapshot, lead model.Agent, project string) {
+	if model.OneLine(m.Title) != "" {
+		masked := redact.Text(m.Title)
+		v.Title, v.titleMasked = model.OneLine(masked), masked != m.Title
+		return
+	}
+	if model.TitleLine(snap.Title) != "" {
+		masked := redact.Text(snap.Title)
+		v.Title, v.titleMasked = model.TitleLine(masked), masked != snap.Title
+		return
+	}
+	v.autoTitle = &exportAutoTitle{
+		firstPrompt: lead.Task,
+		created:     titleCreated(m, snap),
+		project:     project,
+	}
+	v.Title, v.titleMasked = v.autoTitle.resolve(nil)
 }
 
 // exportTurn is one user prompt and what followed it until the next one.
@@ -113,8 +230,8 @@ func (s *Server) sessionExport(w http.ResponseWriter, r *http.Request) {
 	if sessionTitleNeedsWorker(sess, run, hasRun) {
 		worker = sessionWorkers()[key]
 	}
-	v := exportView{Engine: sess.Engine, ID: sess.ID, CWD: sess.CWD,
-		Title: displaySessionTitle(sess, run, hasRun, worker, s.projectNameForWorkspace(ws))}
+	v := exportView{Engine: sess.Engine, ID: sess.ID, CWD: sess.CWD}
+	setSessionExportTitle(&v, sess, run, hasRun, worker, s.projectNameForWorkspace(ws))
 	if hasRun {
 		v.Run = run.ID
 	}
@@ -154,7 +271,13 @@ func (h *agentHub) exportSource(run string) (exportView, string, error) {
 		return exportView{}, "", nil
 	}
 	m, lead := e.manifest, e.snap.Agents[0]
-	return exportView{Engine: m.Profile.Engine, ID: lead.ID, CWD: m.CWD, Run: m.ID}, lead.Source, nil
+	var project string
+	if h.s != nil {
+		project = h.s.projectName(m.WorkspaceID)
+	}
+	v := exportView{Engine: m.Profile.Engine, ID: lead.ID, CWD: m.CWD, Run: m.ID}
+	setAgentExportTitle(&v, m, e.snap, lead, project)
+	return v, lead.Source, nil
 }
 
 func (s *Server) writeExport(w http.ResponseWriter, r *http.Request, v exportView, sess sessions.Session) {
@@ -174,7 +297,14 @@ func (s *Server) writeExport(w http.ResponseWriter, r *http.Request, v exportVie
 	if v.Run != "" {
 		markAutoTurns(v.Run, v.Turns)
 	}
-	v.Masked = maskTurns(v.Turns)
+	titleMasked := v.titleMasked
+	if v.autoTitle != nil {
+		v.Title, titleMasked = v.autoTitle.resolve(v.Turns)
+	}
+	if m := redact.Text(v.Title); m != v.Title {
+		v.Title, titleMasked = m, true
+	}
+	v.Masked = maskTurns(v.Turns) || titleMasked
 	v.Turns, v.Earlier = boundTurns(v.Turns, exportMaxText)
 	writeJSON(w, http.StatusOK, v)
 }
