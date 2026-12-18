@@ -340,9 +340,9 @@ func (e *Extension) start(ctx context.Context) error {
 			e.client = nil
 			e.proxy = nil
 		}
+		e.mgr.invalidateCapabilities()
 		close(done)
 		e.mu.Unlock()
-		e.mgr.invalidateCapabilities()
 		if exitedClient != nil {
 			exitedClient.CloseIdleConnections()
 		}
@@ -414,8 +414,8 @@ func (e *Extension) start(ctx context.Context) error {
 	}
 	e.client = client
 	e.proxy = proxy
-	e.mu.Unlock()
 	e.mgr.invalidateCapabilities()
+	e.mu.Unlock()
 	return nil
 }
 
@@ -513,6 +513,7 @@ func (e *Extension) stop() {
 		default:
 		}
 	}
+	e.mgr.invalidateCapabilities()
 	e.mu.Unlock()
 	if client != nil {
 		client.CloseIdleConnections()
