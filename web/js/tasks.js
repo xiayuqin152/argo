@@ -12,6 +12,7 @@
 import { h, icon, bus, basename, cliLabel, store } from './util.js';
 import { apiFor, ApiError } from './api.js';
 import { activeHostID } from './host-client.js';
+import { storageSlot } from './host-storage.js';
 import { app, focusRef, stillFocused, hostFocused, isFocusedWs, refreshProjectViews } from './state.js';
 import { modal, toast, toastError } from './ui.js';
 import { showError } from './error-detail.js';
@@ -36,16 +37,20 @@ const repoName = (r) => r.name || r.repo || basename(r.path);
 // an empty field keeps meaning 「origin 的默认分支」.
 const RECENT_BASES = 'loom.task.recentBases';
 export const RECENT_MAX = 5;
-export const recentBasesFor = (repos) => recentFor(store.get(RECENT_BASES, {}), repos);
-export function rememberBase(repos, value) { store.set(RECENT_BASES, rememberValue(store.get(RECENT_BASES, {}), repos, value, RECENT_MAX)); }
+const recentBasesKey = (hostID = activeHostID()) => storageSlot(RECENT_BASES, hostID);
+export const recentBasesFor = (repos, hostID = activeHostID()) => recentFor(store.get(recentBasesKey(hostID), {}), repos);
+export function rememberBase(repos, value, hostID = activeHostID()) {
+  const key = recentBasesKey(hostID);
+  store.set(key, rememberValue(store.get(key, {}), repos, value, RECENT_MAX));
+}
 // recentChips renders 「最近：a · b」 for values into box (empty: hidden).
 export function recentChips(box, values, pick, label = '最近：') {
   box.replaceChildren(...(values.length ? [h('span.hint', label), ...values.map((v) => h('button.btn.sm.code', { type: 'button', title: `填入 ${v}`, onclick: () => pick(v) }, v))] : []));
   box.hidden = !values.length;
 }
-const baseChips = (base, repos) => {
+const baseChips = (base, repos, hostID = activeHostID()) => {
   const box = h('div.recent-chips', { role: 'group', 'aria-label': '最近用过的基线', hidden: true });
-  const paint = () => recentChips(box, recentBasesFor(repos()), (v) => { base.value = v; base.focus(); });
+  const paint = () => recentChips(box, recentBasesFor(repos(), hostID), (v) => { base.value = v; base.focus(); });
   return { box, paint };
 };
 const bases = (repos) => repos.map((x) => `${x.name || basename(x.root || x.path)}（${x.newBranch === false ? `已有分支 ${x.base || x.branch}，未用基线` : `基于 ${x.base || '当前分支'}`}）`).join('、');
@@ -494,7 +499,7 @@ export async function newTaskDialog(ws, { repos: pre = [], name: preName = '', r
   const suggest = h('div.suggest', { hidden: true });
   const progress = baseProgress(all, wsApi(ws));
   const agents = agentFields({ hostID, repos: { paths: () => picker.selected(), name: (p) => repoName(all.find((r) => r.path === p) || { path: p }) }, preset: preAgent });
-  const recentBases = baseChips(base, () => picker.selected());
+  const recentBases = baseChips(base, () => picker.selected(), hostID);
   let launch = null, created = null, nonce;
   const finish = async (btn) => {
     btn.disabled = true; btn.textContent = `正在${after.label}…`;
@@ -582,7 +587,7 @@ export async function newTaskDialog(ws, { repos: pre = [], name: preName = '', r
           notePending({ hostID, ws: ws.id, name: n, nonce, launch: agent ? { ...agent, requirement } : null, after: after?.label || '', at: Date.now() });
           const res = await apiFor(hostID).createTask(ws.id, { name: n, repos, nonce, ...(b ? { base: b } : {}), ...(Object.keys(chosen).length ? { bases: chosen } : {}), ...(requirement ? { requirement } : {}), ...pick.body });
           launch = agent && { ...agent, requirement };
-          if (b) rememberBase(repos, b);
+          if (b) rememberBase(repos, b, hostID);
           if (!after) return res;
           created = res;
           for (const x of form.querySelectorAll('input, textarea, select, button')) x.disabled = true;
@@ -622,7 +627,7 @@ export async function addRepoDialog(ws, task) {
   const suggest = h('div.suggest', { hidden: true });
   const progress = baseProgress(free, wsApi(ws));
   const agents = agentFields({ hostID, single: true });
-  const recentBases = baseChips(base, () => picker.selected());
+  const recentBases = baseChips(base, () => picker.selected(), hostID);
   let launch = null;
   picker.el.addEventListener('change', progress.reset);
   picker.el.addEventListener('change', recentBases.paint);
@@ -670,7 +675,7 @@ export async function addRepoDialog(ws, task) {
           b = got.bases[repo] || '';
         }
         btn.textContent = '正在创建 worktree…';
-        try { const res = await apiFor(hostID).addTaskRepo(ws.id, task, { repo, ...(b ? { base: b } : {}), ...pick.body }); launch = agent; if (typed) rememberBase([repo], typed); return res; }
+        try { const res = await apiFor(hostID).addTaskRepo(ws.id, task, { repo, ...(b ? { base: b } : {}), ...pick.body }); launch = agent; if (typed) rememberBase([repo], typed, hostID); return res; }
         catch (e) { showError(err, e); btn.disabled = false; btn.textContent = '添加'; return false; }
       } },
     ],

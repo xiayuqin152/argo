@@ -160,23 +160,30 @@ export async function refreshProjectViews() {
 // re-read) and skip removingRoot(path). A failed re-read settles too: the
 // reads then use the view they have.
 let viewsStale = null;
-const removing = new Map(); // checkout path -> removals of this page in flight
+const removing = new HostScopedMap(); // checkout path -> removals of this page in flight, per host
 // whileRemovingRoots runs a removal request of this page (single, batch,
 // prune) for paths. Only those paths are skipped, from the request until the
 // re-read after its answer (the server re-lists before it answers, so that
 // re-read no longer lists what it removed); other roots keep updating.
-export async function whileRemovingRoots(paths, remove) {
-  for (const p of paths) removing.set(p, (removing.get(p) || 0) + 1);
+export async function whileRemovingRoots(paths, remove, hostID = activeHostID()) {
+  const targetHost = hostID || activeHostID();
+  const map = removing.bound(targetHost);
+  for (const p of paths) map.set(p, (map.get(p) || 0) + 1);
+  const release = () => {
+    for (const p of paths) {
+      const n = (map.get(p) || 0) - 1;
+      if (n > 0) map.set(p, n); else map.delete(p);
+    }
+  };
   try { return await remove(); } finally {
-    refreshProjectViews().catch(() => { /* the view it has stays; the next frame reads again */ }).finally(() => {
-      for (const p of paths) {
-        const n = (removing.get(p) || 0) - 1;
-        if (n > 0) removing.set(p, n); else removing.delete(p);
-      }
-    });
+    if (hostFocused(targetHost)) {
+      refreshProjectViews().catch(() => { /* the view it has stays; the next frame reads again */ }).finally(release);
+    } else {
+      release();
+    }
   }
 }
-export const removingRoot = (path) => removing.has(path);
+export const removingRoot = (path, hostID = activeHostID()) => removing.bound(hostID).has(path);
 export function markProjectViewsStale() {
   if (viewsStale) return;
   let resolve;
