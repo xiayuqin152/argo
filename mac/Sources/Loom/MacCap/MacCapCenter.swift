@@ -345,10 +345,17 @@ final class MacCapCenter: NSObject, ObservableObject, NSMenuDelegate {
     @objc private func closePhoneChannel(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let id = UUID(uuidString: raw) else { return }
         bridges[id]?.revokePhoneChannels()
+        MacCapChannelService.revokeSavedPhone(host: id)
     }
 
     func deviceToolsChanged() {
         for bridge in bridges.values { bridge.revokePhoneChannels() }
+        let hosts = Set(HostStore.shared.hosts.map(\.id))
+            .union(policies.keys)
+            .union(MacCapChannelService.storedHosts())
+        for host in hosts {
+            MacCapChannelService.revokeSavedPhone(host: host)
+        }
     }
 
     @objc func showPermissions(_ sender: Any?) { MacCapOnboarding.show() }

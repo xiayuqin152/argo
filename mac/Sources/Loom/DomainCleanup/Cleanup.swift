@@ -31,8 +31,12 @@ final class DomainCleanupConsumer {
     func shutdown() { coordinator.shutdown() }
     func drain(port: Int, token: String) { coordinator.drain(port: port, token: token) }
 
+    private var isClosedOrRemoved: Bool {
+        coordinator.isClosed || HostStore.shared.host(hostID) == nil
+    }
+
     private func activeSession() throws -> URLSession {
-        guard !coordinator.isClosed else { throw CancellationError() }
+        guard !isClosedOrRemoved else { throw CancellationError() }
         if let session { return session }
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]; config.httpCookieStorage = nil; config.urlCache = nil
@@ -57,23 +61,25 @@ final class DomainCleanupConsumer {
     private func consume(port: Int, token: String, isCurrent: @MainActor () -> Bool) async throws {
         let path = "/api/cleanup/mac?client=\(hostID.uuidString)"
         let state = try JSONDecoder().decode(DomainCleanupState.self, from: await request(port: port, token: token, path: path))
+        try Task.checkCancellation()
+        guard isCurrent(), !isClosedOrRemoved else { throw CancellationError() }
         let journal = DomainCleanupJournal(file: DomainCleanupJournal.file(host: hostID))
         var saved = try journal.load() // corruption fails explicitly, never replay deletion
+        let isClosed: @MainActor () -> Bool = { [weak self] in self?.isClosedOrRemoved ?? true }
         for scope in state.pending {
             try Task.checkCancellation()
-            guard isCurrent() else { throw CancellationError() }
+            guard isCurrent(), !isClosed() else { throw CancellationError() }
             guard scope.isValid else { throw LoomError.message("服务端清理范围格式错误，未执行") }
-            let receipt: DomainCleanupReceipt
-            if let previous = saved[scope.id] { receipt = previous }
-            else {
-                saved[scope.id] = DomainCleanupReceipt(id: scope.id, client: hostID.uuidString, records: 0, cookies: 0, tabs: 0, keychain: 0, error: "Mac 清理执行中断，部分结果未知；未重复删除。需要再次清理时请重新确认。")
-                try journal.save(saved) // abort before any deletion if persistence fails
-                let result = await DomainPurge.perform(scope, hostID: hostID)
+            let receipt = try await journal.recordPurge(
+                scopeID: scope.id,
+                hostID: hostID,
+                into: &saved,
+                isClosed: isClosed
+            ) {
+                let result = await DomainPurge.perform(scope, hostID: self.hostID, isClosed: isClosed)
                 // Keep UTF-8 under the daemon's 4000-byte receipt limit.
                 let error = String(decoding: result.errors.joined(separator: "；").utf8.prefix(3996), as: UTF8.self)
-                receipt = DomainCleanupReceipt(id: scope.id, client: hostID.uuidString, records: result.records, cookies: result.cookies, tabs: result.tabs, keychain: result.keychain, error: error.isEmpty ? nil : error)
-                saved[scope.id] = receipt
-                try journal.save(saved)
+                return DomainCleanupReceipt(id: scope.id, client: self.hostID.uuidString, records: result.records, cookies: result.cookies, tabs: result.tabs, keychain: result.keychain, error: error.isEmpty ? nil : error)
             }
             try Task.checkCancellation()
             guard isCurrent() else { throw CancellationError() }

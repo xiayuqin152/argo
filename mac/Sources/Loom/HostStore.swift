@@ -177,6 +177,7 @@ final class HostStore: ObservableObject {
             catch { failures.append("\(what)：\(error.localizedDescription)") }
         }
         hosts.removeAll { $0.id == id }
+        HostSessionCenter.shared.remove(id)
         DeviceTokenStore.delete(id)
         TailcatCredentialStore.delete(id)
         MacCapCenter.shared.forget(id)

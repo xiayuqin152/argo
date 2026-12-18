@@ -305,6 +305,138 @@ final class DomainCleanupTests: XCTestCase {
         XCTAssertFalse(coordinator.isRunning)
     }
 
+    @MainActor
+    func testRecordPurgeDoesNotResurrectDeletedJournalAfterShutdown() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("loom-cleanup-resurrect-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let journal = DomainCleanupJournal(file: dir.appendingPathComponent("host.json"))
+        let hostID = UUID()
+        let purgeEntered = AsyncGate()
+        let releasePurge = AsyncGate()
+        let finished = AsyncGate()
+        var errors: [String] = []
+
+        var coordinatorRef: DomainCleanupDrainCoordinator?
+        let coordinator = DomainCleanupDrainCoordinator(
+            work: { _, _, _ in
+                defer { finished.signal() }
+                var saved = try journal.load()
+                _ = try await journal.recordPurge(
+                    scopeID: "req-1",
+                    hostID: hostID,
+                    into: &saved,
+                    isClosed: { coordinatorRef?.isClosed ?? true }
+                ) {
+                    purgeEntered.signal()
+                    await releasePurge.wait()
+                    return DomainCleanupReceipt(id: "req-1", client: hostID.uuidString, records: 2, cookies: 3, tabs: 1, keychain: 0, error: nil)
+                }
+            },
+            onError: { errors.append($0.localizedDescription) }
+        )
+        coordinatorRef = coordinator
+
+        coordinator.drain(port: 5001, token: "tok")
+        await purgeEntered.wait()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journal.file.path), "interrupted placeholder is persisted before purge runs")
+
+        // Simulate permanent host deletion while DomainPurge.perform is suspended.
+        coordinator.shutdown()
+        try journal.delete()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.file.path))
+
+        releasePurge.signal()
+        await finished.wait()
+        await Task.yield()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.file.path),
+                       "unwinding purge after permanent shutdown must never resurrect the deleted journal")
+        XCTAssertTrue(errors.isEmpty, "shutdown cancellation must not publish an error")
+    }
+
+    @MainActor
+    func testRecordPurgeStillSavesCompletedReceiptOnTransientStopForReconnectAck() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("loom-cleanup-stop-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let journal = DomainCleanupJournal(file: dir.appendingPathComponent("host.json"))
+        let hostID = UUID()
+        let purgeEntered = AsyncGate()
+        let releasePurge = AsyncGate()
+        let secondDone = AsyncGate()
+        var purgeCount = 0
+        var ackedReceipts: [DomainCleanupReceipt] = []
+        var errors: [String] = []
+
+        var coordinatorRef: DomainCleanupDrainCoordinator?
+        let coordinator = DomainCleanupDrainCoordinator(
+            work: { port, _, isCurrent in
+                var saved = try journal.load()
+                let receipt = try await journal.recordPurge(
+                    scopeID: "req-2",
+                    hostID: hostID,
+                    into: &saved,
+                    isClosed: { coordinatorRef?.isClosed ?? true }
+                ) {
+                    purgeCount += 1
+                    purgeEntered.signal()
+                    await releasePurge.wait()
+                    return DomainCleanupReceipt(id: "req-2", client: hostID.uuidString, records: 4, cookies: 5, tabs: 1, keychain: 2, error: nil)
+                }
+                guard isCurrent() else { throw CancellationError() }
+                ackedReceipts.append(receipt)
+                if port == 5002 { secondDone.signal() }
+            },
+            onError: { errors.append($0.localizedDescription) }
+        )
+        coordinatorRef = coordinator
+
+        coordinator.drain(port: 5001, token: "old")
+        await purgeEntered.wait()
+
+        // Transient disconnect (stop leaves isClosed == false) followed by reconnect.
+        coordinator.stop()
+        XCTAssertFalse(coordinator.isClosed)
+        coordinator.drain(port: 5002, token: "new")
+        releasePurge.signal()
+        await secondDone.wait()
+        await Task.yield()
+
+        XCTAssertEqual(purgeCount, 1, "reconnect must reuse persisted receipt instead of replaying deletion")
+        XCTAssertEqual(ackedReceipts.count, 1)
+        XCTAssertEqual(ackedReceipts.first?.records, 4)
+        XCTAssertEqual(ackedReceipts.first?.cookies, 5)
+        XCTAssertEqual(ackedReceipts.first?.tabs, 1)
+        XCTAssertEqual(ackedReceipts.first?.keychain, 2)
+        XCTAssertNil(ackedReceipts.first?.error, "completed receipt must replace the interrupted placeholder on transient stop")
+        XCTAssertTrue(errors.isEmpty)
+    }
+
+    @MainActor
+    func testRecordPurgeWhenAlreadyClosedNeverWritesOrRunsPerform() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("loom-cleanup-closed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let journal = DomainCleanupJournal(file: dir.appendingPathComponent("host.json"))
+        var saved: [String: DomainCleanupReceipt] = [:]
+        var performed = false
+
+        do {
+            _ = try await journal.recordPurge(
+                scopeID: "req-3",
+                hostID: UUID(),
+                into: &saved,
+                isClosed: { true }
+            ) {
+                performed = true
+                return DomainCleanupReceipt(id: "req-3", client: "", records: 0, cookies: 0, tabs: 0, keychain: 0, error: nil)
+            }
+            XCTFail("closed journal recordPurge must throw CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertFalse(performed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.file.path))
+    }
+
     func testConsumerAndHostSessionDomainCleanupWiring() throws {
         let cleanup = try LoomSource.read("DomainCleanup/Cleanup.swift")
         XCTAssertTrue(cleanup.contains("DomainCleanupDrainCoordinator("))
@@ -313,10 +445,41 @@ final class DomainCleanupTests: XCTestCase {
         XCTAssertTrue(cleanup.contains("self?.session?.invalidateAndCancel()"))
         XCTAssertTrue(cleanup.contains("self?.session = nil"))
         XCTAssertTrue(cleanup.contains("func shutdown() { coordinator.shutdown() }"))
+        XCTAssertTrue(cleanup.contains("coordinator.isClosed || HostStore.shared.host(hostID) == nil"))
         let consume = try LoomSource.slice(cleanup, from: "private func consume(", to: "private func publish(")
+        XCTAssertTrue(consume.contains("journal.recordPurge("), consume)
+        XCTAssertTrue(consume.contains("DomainPurge.perform(scope, hostID: self.hostID, isClosed: isClosed)"), consume)
+        XCTAssertFalse(consume.contains("journal.save("), "consume must persist through journal.recordPurge so shutdown never resurrects deleted journals")
         let guardIdx = try XCTUnwrap(consume.range(of: "guard isCurrent() else { return }", options: .backwards)).lowerBound
         let publishIdx = try XCTUnwrap(consume.range(of: "publish(detail)")).lowerBound
         XCTAssertLessThan(guardIdx, publishIdx, "stale cleanup results must not publish after stop/shutdown")
+
+        let purge = try LoomSource.read("DomainCleanup/Purge.swift")
+        let perform = try LoomSource.slice(purge, from: "static func perform(", to: "// MARK: Matching")
+        XCTAssertTrue(perform.contains("isClosed: @MainActor () -> Bool = { false }"), perform)
+        let fetchIdx = try XCTUnwrap(perform.range(of: "WKWebsiteDataStore.fetchAllDataStoreIdentifiers")).lowerBound
+        let postFetchGuardIdx = try XCTUnwrap(perform.range(of: "guard !isClosed() else { return result }", range: fetchIdx..<perform.endIndex)).lowerBound
+        let hostStoreIdx = try XCTUnwrap(perform.range(of: "await purge(WKWebsiteDataStore(forIdentifier: hostID)")).lowerBound
+        let defaultStoreIdx = try XCTUnwrap(perform.range(of: "await purge(WKWebsiteDataStore.default()")).lowerBound
+        let postHostGuardIdx = try XCTUnwrap(perform.range(of: "guard !isClosed() else { return result }", range: hostStoreIdx..<defaultStoreIdx)).lowerBound
+        let keychainIdx = try XCTUnwrap(perform.range(of: "purgeKeychainSync(domains)")).lowerBound
+        let preKeychainGuardIdx = try XCTUnwrap(perform.range(of: "guard !isClosed() else { return result }", range: defaultStoreIdx..<keychainIdx)).lowerBound
+        XCTAssertLessThan(fetchIdx, postFetchGuardIdx, "must check isClosed after fetchAllDataStoreIdentifiers")
+        XCTAssertLessThan(postFetchGuardIdx, hostStoreIdx, "must not instantiate deleted host WKWebsiteDataStore after shutdown")
+        XCTAssertLessThan(hostStoreIdx, postHostGuardIdx)
+        XCTAssertLessThan(postHostGuardIdx, defaultStoreIdx)
+        XCTAssertLessThan(defaultStoreIdx, preKeychainGuardIdx)
+        XCTAssertLessThan(preKeychainGuardIdx, keychainIdx)
+
+        let purgeStore = try LoomSource.slice(purge, from: "private static func purge(", to: "// MARK: Keychain")
+        XCTAssertGreaterThanOrEqual(purgeStore.components(separatedBy: "guard !isClosed() else { return }").count - 1, 5,
+                                    "purge helper must check isClosed across every WebKit suspension point")
+
+        let hostStore = try LoomSource.read("HostStore.swift")
+        let deleteBody = try LoomSource.slice(hostStore, from: "func delete(_ id: UUID, completion:", to: "/// Local ports")
+        let sessionRemoveIdx = try XCTUnwrap(deleteBody.range(of: "HostSessionCenter.shared.remove(id)")).lowerBound
+        let journalDeleteIdx = try XCTUnwrap(deleteBody.range(of: "DomainCleanupJournal(file: DomainCleanupJournal.file(host: id)).delete()")).lowerBound
+        XCTAssertLessThan(sessionRemoveIdx, journalDeleteIdx, "HostStore.delete must shut down any live session before deleting the cleanup journal")
 
         let session = try LoomSource.read("HostSession.swift")
         XCTAssertTrue(session.contains("private var domainCleanup: DomainCleanupConsumer?"))

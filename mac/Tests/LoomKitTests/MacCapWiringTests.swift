@@ -271,4 +271,20 @@ final class MacCapWiringTests: XCTestCase {
         let clip = try LoomSource.slice(auto, from: "private func clipboardAllowed(", to: "private func visibleBoxes(")
         XCTAssertTrue(clip.contains("center.existingPolicy(tabs.hostID)"), clip)
     }
+
+    func testDeviceToolsChangedRevokesOfflineSavedPhoneChannels() throws {
+        let center = try LoomSource.read("MacCap/MacCapCenter.swift")
+        let close = try LoomSource.slice(center, from: "@objc private func closePhoneChannel(", to: "func deviceToolsChanged()")
+        XCTAssertTrue(close.contains("bridges[id]?.revokePhoneChannels()"), close)
+        XCTAssertTrue(close.contains("MacCapChannelService.revokeSavedPhone(host: id)"), close)
+
+        let changed = try LoomSource.slice(center, from: "func deviceToolsChanged()", to: "@objc func showPermissions(")
+        let liveIdx = try XCTUnwrap(changed.range(of: "for bridge in bridges.values { bridge.revokePhoneChannels() }")).lowerBound
+        let storedIdx = try XCTUnwrap(changed.range(of: "MacCapChannelService.storedHosts()")).lowerBound
+        let revokeSavedIdx = try XCTUnwrap(changed.range(of: "MacCapChannelService.revokeSavedPhone(host: host)")).lowerBound
+        XCTAssertLessThan(liveIdx, revokeSavedIdx)
+        XCTAssertLessThan(storedIdx, revokeSavedIdx)
+        XCTAssertTrue(changed.contains("HostStore.shared.hosts.map(\\.id)"), changed)
+        XCTAssertTrue(changed.contains("policies.keys"), changed)
+    }
 }

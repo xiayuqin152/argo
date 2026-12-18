@@ -578,6 +578,61 @@ final class MacCapChannelServiceTests: XCTestCase {
         XCTAssertEqual(try MacCapChannelService(host: untouchedHost, transport: peer, defaults: defaults).saved(), [keptWeb])
     }
 
+    @MainActor func testStoredHostsEnumeratesChannelRecordsAndRevokesOfflinePhoneChannelsAcrossReconnect() async throws {
+        let defaults = try defaults()
+        let hostMixed = UUID(), hostPhoneOnly = UUID(), hostUnreadable = UUID(), hostWrongType = UUID()
+        let unrelatedPolicyHost = UUID()
+        let peerMixed = ChannelPeer(), peerPhoneOnly = ChannelPeer()
+
+        let web = try spec("web", target: "127.0.0.1:3000")
+        let adb = try MacCapChannelSpec(channel(["name": "adb", "kind": "adb", "target": "127.0.0.1:5037", "tcp": 15037]))
+        let usbmux = try MacCapChannelSpec(channel(["name": "usbmux", "kind": "usbmux", "target": "/var/run/usbmuxd"]))
+        let hdc = try MacCapChannelSpec(channel(["name": "hdc", "kind": "hdc", "target": "127.0.0.1:8710"]))
+        let rawAdb = try spec("raw-adb", target: "127.0.0.1:5037")
+
+        let serviceMixed = MacCapChannelService(host: hostMixed, transport: peerMixed, defaults: defaults)
+        for s in [web, adb, usbmux, hdc, rawAdb] { try await serviceMixed.open(s) }
+        serviceMixed.suspend()
+
+        let servicePhoneOnly = MacCapChannelService(host: hostPhoneOnly, transport: peerPhoneOnly, defaults: defaults)
+        try await servicePhoneOnly.open(adb)
+        servicePhoneOnly.suspend()
+
+        let unreadableKey = "loom.maccap.channels.\(hostUnreadable.uuidString)"
+        let wrongTypeKey = "loom.maccap.channels.\(hostWrongType.uuidString)"
+        defaults.set(Data("{corrupt".utf8), forKey: unreadableKey)
+        defaults.set("not-data", forKey: wrongTypeKey)
+        defaults.set(Data("{}".utf8), forKey: "loom.maccap.\(unrelatedPolicyHost.uuidString)")
+        defaults.set(Data("{}".utf8), forKey: "loom.maccap.\(unrelatedPolicyHost.uuidString).corrupt")
+        defaults.set(Data("[]".utf8), forKey: "loom.maccap.channels.not-a-uuid")
+
+        let discovered = Set(MacCapChannelService.storedHosts(defaults: defaults))
+        XCTAssertEqual(discovered, [hostMixed, hostPhoneOnly, hostUnreadable, hostWrongType])
+        XCTAssertThrowsError(try MacCapChannelService(host: hostWrongType, transport: ChannelPeer(), defaults: defaults).saved())
+
+        // Simulate deviceToolsChanged() revoking saved phone channels for offline hosts.
+        for host in discovered {
+            MacCapChannelService.revokeSavedPhone(host: host, defaults: defaults)
+        }
+
+        // Offline mixed host preserves non-phone channels and never auto-restores revoked phone channels on reconnect.
+        let reconnectedMixed = MacCapChannelService(host: hostMixed, transport: peerMixed, defaults: defaults)
+        XCTAssertEqual(try reconnectedMixed.saved(), [web])
+        let toRestoreMixed = try reconnectedMixed.reconcile([web, adb, usbmux, hdc, rawAdb])
+        XCTAssertEqual(toRestoreMixed, [web])
+
+        // Offline phone-only host drops its record completely so TCP-bound adb cannot auto-restore on reconnect.
+        XCTAssertNil(defaults.object(forKey: "loom.maccap.channels.\(hostPhoneOnly.uuidString)"))
+        let reconnectedPhoneOnly = MacCapChannelService(host: hostPhoneOnly, transport: peerPhoneOnly, defaults: defaults)
+        XCTAssertTrue(try reconnectedPhoneOnly.reconcile([adb]).isEmpty)
+
+        // Unreadable and wrong-type records are removed so hasPhone never stays stuck true.
+        XCTAssertNil(defaults.object(forKey: unreadableKey))
+        XCTAssertNil(defaults.object(forKey: wrongTypeKey))
+        XCTAssertTrue(try MacCapChannelService(host: hostUnreadable, transport: ChannelPeer(), defaults: defaults).saved().isEmpty)
+        XCTAssertTrue(try MacCapChannelService(host: hostWrongType, transport: ChannelPeer(), defaults: defaults).saved().isEmpty)
+    }
+
     @MainActor func testCancellingIdempotentOpenPreservesLiveTransportChannel() async throws {
         let peer = ChannelPeer()
         let service = MacCapChannelService(host: UUID(), transport: peer, defaults: try defaults())
