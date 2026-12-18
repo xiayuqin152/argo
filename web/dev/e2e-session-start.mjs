@@ -745,10 +745,16 @@ try {
   })()`;
   ok(await ev(separate), '网页不会遮挡输入框');
   await until(`browserMessages.some(m => m.type === 'browserFrame' && m.visible && m.preview && m.tab === 'page-a' && m.rect.width < 400)`, '复用原有浏览器的原生画面');
+  ok(await ev(`(() => {
+    const card = browserPane.el.getBoundingClientRect();
+    const view = browserPane.view.getBoundingClientRect();
+    const bar = browserPane.previewBar.getBoundingClientRect();
+    return Math.abs(view.width - (card.width - 2)) <= 2 && Math.abs(view.top - bar.bottom) <= 2 && Math.abs(view.bottom - (card.bottom - 1)) <= 2;
+  })()`), '浏览器小窗画面区域无黑边留白完整铺满卡片');
   const dragStart = await ev(`(() => {
     const bar = browserPane.previewBar.querySelector('.bw-preview-open').getBoundingClientRect();
     const box = browserPane.el.getBoundingClientRect();
-    return { x: Math.round(bar.left + 28), y: Math.round(bar.top + bar.height / 2), left: Math.round(box.left), top: Math.round(box.top) };
+    return { x: Math.round(bar.left + 28), y: Math.round(bar.top + bar.height / 2), left: Math.round(box.left), top: Math.round(box.top), width: Math.round(box.width), height: Math.round(box.height) };
   })()`);
   await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: dragStart.x, y: dragStart.y, button: 'none' });
   await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: dragStart.x, y: dragStart.y, button: 'left', buttons: 1, clickCount: 1 });
@@ -758,7 +764,19 @@ try {
     const box = browserPane.el.getBoundingClientRect();
     return browserPane.previewBar.checkVisibility() && Math.round(box.left) <= ${dragStart.left - 120} && Math.round(box.top) >= ${dragStart.top + 60};
   })()`, '拖动浏览器小窗顶栏可移动位置且不会误触发展开');
-  await ev(`delete browserPane.st.previewPos; browserPane.syncPreviewPosition(); 0`);
+  const resizeGrip = await ev(`(() => {
+    const g = browserPane.previewResize.getBoundingClientRect();
+    return { x: Math.round(g.left + g.width / 2), y: Math.round(g.top + g.height / 2) };
+  })()`);
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: resizeGrip.x, y: resizeGrip.y, button: 'none' });
+  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: resizeGrip.x, y: resizeGrip.y, button: 'left', buttons: 1, clickCount: 1 });
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: resizeGrip.x + 60, y: resizeGrip.y + 50, button: 'left', buttons: 1 });
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: resizeGrip.x + 60, y: resizeGrip.y + 50, button: 'left', buttons: 0, clickCount: 1 });
+  await until(`(() => {
+    const box = browserPane.el.getBoundingClientRect();
+    return browserPane.previewBar.checkVisibility() && Math.round(box.width) >= ${dragStart.width + 45} && Math.round(box.height) >= ${dragStart.height + 35};
+  })()`, '拖动浏览器小窗右下角可调整大小且不会误触发展开');
+  await ev(`delete browserPane.st.previewPos; delete browserPane.st.previewSize; browserPane.syncPreviewPosition(); 0`);
   ok(await ev(`browserMessages.some(m => m.type === 'layoutSave') && !document.querySelector('.toast')`), '小窗和主会话一起保存布局');
   await ev(`testPane.chat.bottom(); 0`);
   await shot('web-preview');

@@ -642,9 +642,9 @@ class BrowserPane {
     this.netSticky = false;
     this.downloadBar = h('div.bw-downloads', { hidden: true, 'aria-label': '网页下载' });
     if (this.st.terminal) this.makePreview();
-    this.el = h('div.pane.bw-pane', { dataset: { pane: this.key, browser: this.id } }, this.head, this.bar, this.assistBar, this.agentBar, this.connectionState, this.netHint, this.downloadBar, this.previewBar, this.view);
+    this.el = h('div.pane.bw-pane', { dataset: { pane: this.key, browser: this.id } }, this.head, this.bar, this.assistBar, this.agentBar, this.connectionState, this.netHint, this.downloadBar, this.previewBar, this.view, this.previewResize);
     for (const type of ['pointerdown', 'keydown']) this.el.addEventListener(type, (event) => {
-      if (event.isTrusted && !this.previewBar?.contains(event.target)) this.retain();
+      if (event.isTrusted && !this.previewBar?.contains(event.target) && !this.previewResize?.contains(event.target)) this.retain();
     }, true);
     this.el.addEventListener('focusin', () => { notePaneFocus(this.key); this.sendFrame(true); });
     this.el.addEventListener('mousedown', () => { notePaneFocus(this.key); this.sendFrame(true); });
@@ -752,6 +752,59 @@ class BrowserPane {
         },
       });
     });
+    this.previewResize = h('button.bw-preview-resize', {
+      type: 'button', tabindex: '-1', title: '拖动调整小窗大小', 'aria-label': '调整浏览器小窗大小',
+      onclick: (e) => { e.preventDefault(); e.stopPropagation(); },
+    });
+    this.previewResize.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !this.previewBar?.offsetHeight) return;
+      const b0 = this.previewBounds();
+      if (!b0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.endPreviewDrag?.();
+      const startX = b0.sr.left - b0.pr.left;
+      const startY = b0.sr.top - b0.pr.top;
+      const startW = b0.sr.width;
+      const startH = b0.sr.height;
+      const downX = e.clientX, downY = e.clientY;
+      let frame = 0, latest = null;
+      const applySize = (dx, dy) => {
+        const pr = b0.pair.getBoundingClientRect();
+        const maxW = Math.max(240, Math.min(720, pr.width - startX - 8));
+        const maxH = Math.max(168, Math.min(540, pr.height - startY - 8));
+        const w = Math.round(Math.min(maxW, Math.max(240, startW + dx)));
+        const h = Math.round(Math.min(maxH, Math.max(168, startH + dy)));
+        this.st.previewSize = { w, h };
+        b0.slot.style.setProperty('--bw-preview-width', `${w}px`);
+        b0.slot.style.setProperty('--bw-preview-height', `${h}px`);
+        const b = this.previewBounds();
+        if (b) this.setPreviewCoords(b, Math.min(b.maxX, Math.max(b.minX, startX)), Math.min(b.maxY, Math.max(b.minY, startY)));
+        scheduleFrames();
+      };
+      document.body?.classList?.add('dragging');
+      this.endPreviewDrag = trackPointer(this.previewResize, e, {
+        move: (ev) => {
+          latest = { dx: (ev.clientX ?? downX) - downX, dy: (ev.clientY ?? downY) - downY };
+          if (typeof requestAnimationFrame !== 'function') { applySize(latest.dx, latest.dy); return; }
+          if (!frame) frame = requestAnimationFrame(() => {
+            frame = 0;
+            if (latest && !this.disposed) applySize(latest.dx, latest.dy);
+          });
+        },
+        end: () => {
+          if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
+          frame = 0;
+          if (latest && !this.disposed) applySize(latest.dx, latest.dy);
+          document.body?.classList?.remove('dragging');
+          this.endPreviewDrag = null;
+          if (latest) {
+            saveUiNow();
+            scheduleFrames();
+          }
+        },
+      });
+    });
     this.previewToggle = h('button.icon-btn.bw-preview-toggle', { type: 'button', title: '缩至会话小窗', 'aria-label': '缩至会话小窗',
       onclick: () => {
         this.compact = true;
@@ -799,6 +852,8 @@ class BrowserPane {
       slot.style.removeProperty('--bw-preview-left');
       slot.style.removeProperty('--bw-preview-top');
       slot.style.removeProperty('--bw-preview-right');
+      slot.style.removeProperty('--bw-preview-width');
+      slot.style.removeProperty('--bw-preview-height');
     }
     if (!slot || this.previewSlot === slot) {
       this.previewSlot = null;
@@ -807,10 +862,23 @@ class BrowserPane {
   }
   syncPreviewPosition() {
     const pos = this.st?.previewPos;
+    const size = this.st?.previewSize;
     const slot = this.el?.parentElement;
     if (this.previewSlot && this.previewSlot !== slot) this.clearPreviewSlotStyle(this.previewSlot);
-    if (!pos || !Number.isFinite(pos.rx) || !Number.isFinite(pos.ry) || !this.el?.classList?.contains('bw-previewing')) {
+    if (!this.el?.classList?.contains('bw-previewing')) {
       if (this.previewSlot) this.clearPreviewSlotStyle(slot);
+      return;
+    }
+    if (size && Number.isFinite(size.w) && Number.isFinite(size.h) && slot?.style) {
+      const pr = slot.parentElement?.getBoundingClientRect?.();
+      const w = Math.round(Math.min(Math.max(240, (pr?.width || 800) - 16), Math.max(240, size.w)));
+      const h = Math.round(Math.min(Math.max(168, (pr?.height || 600) - 52), Math.max(168, size.h)));
+      this.previewSlot = slot;
+      slot.style.setProperty('--bw-preview-width', `${w}px`);
+      slot.style.setProperty('--bw-preview-height', `${h}px`);
+    }
+    if (!pos || !Number.isFinite(pos.rx) || !Number.isFinite(pos.ry)) {
+      if (!size && this.previewSlot) this.clearPreviewSlotStyle(slot);
       return;
     }
     const b = this.previewBounds();
@@ -2085,7 +2153,7 @@ function flushFrames() {
   // Phase 2 (WRITE): apply toolbar visibility/labels across all panes.
   for (const item of items) if (item.toolbar) item.pane.applyToolbarForWidth(item.barWidth);
   for (const p of bpanes.values()) {
-    if (!p.disposed && p.st?.previewPos && p.el?.classList?.contains('bw-previewing')) p.syncPreviewPosition?.();
+    if (!p.disposed && (p.st?.previewPos || p.st?.previewSize) && p.el?.classList?.contains('bw-previewing')) p.syncPreviewPosition?.();
   }
   // Phase 3 (READ + POST): measure each pane view once and pass active rects directly to publishOverlay.
   const paneRects = [];

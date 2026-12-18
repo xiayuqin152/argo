@@ -1898,7 +1898,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                                  width: pane.rect.width, height: pane.rect.height)
                 if let rect = containerRect(css), rect.width > 1, rect.height > 1 {
                     let area = rect.integral
-                    let viewport = view.lastShownSize ?? parkedFrame().size
+                    let viewport = pane.preview ? BrowserViewPlacement.previewViewport(for: area.size) : (view.lastShownSize ?? parkedFrame().size)
                     let placed = pane.preview ? BrowserViewPlacement.previewFrame(for: viewport, in: area) : area
                     let covered = BrowserOverlayCoverage.holes(in: placed, overlays: overlayInContainer)
                     sleepBook.shown(id)
@@ -1906,8 +1906,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                     // Keep the same WebView at the same frame for menus and tab
                     // activation. Reparent only when bringing back a hidden tab.
                     if pane.preview {
-                        // Scale the parent. WebKit retains its desktop layout,
-                        // input coordinates and the user's page zoom.
+                        // Scale the parent. WebKit renders a widescreen desktop
+                        // viewport matching `area`'s aspect ratio so the preview
+                        // fills the entire card edge-to-edge without black bars.
                         let surface: BrowserPreviewSurface
                         if let current = view.previewSurface {
                             surface = current
@@ -1921,6 +1922,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                         if surface.frame != placed { surface.frame = placed }
                         if surface.bounds != bounds { surface.bounds = bounds }
                         if view.frame != bounds { view.frame = bounds }
+                        if abs(viewport.width - view.fitWidth) > 0.5 {
+                            view.fitWidth = viewport.width
+                            scheduleFit(view, delays: [Self.fitDebounce])
+                        }
                         view.keyboardPending = false
                         view.keyboardYielded = false
                     } else {
@@ -4571,5 +4576,16 @@ private final class OffscreenCaptureDelegate: NSObject, WKNavigationDelegate, WK
 /// Pointer events go to Argo's preview controls, never to a scaled-down
 /// website. Expansion and takeover move the same WebView back in place.
 private final class BrowserPreviewSurface: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        layer?.masksToBounds = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
