@@ -75,12 +75,21 @@ func (s *Server) postConditionWake(w http.ResponseWriter, r *http.Request, text 
 		fail(w, err)
 		return
 	}
-	source = s.resolveExternalTerminal(source, "")
 	target, err := s.PTY.Get(p.Terminal)
-	if err == nil {
-		target = s.resolveExternalTerminal(target, source.WS)
+	if err != nil {
+		writeError(w, http.StatusForbidden, errors.New("条件目标必须是本主机同工作区的终端"))
+		return
 	}
-	if err != nil || target.WS != source.WS || source.WS == "" {
+	preferredWS := target.WS
+	if preferredWS == "" {
+		preferredWS = source.WS
+	}
+	if preferredWS == "" {
+		preferredWS = cliCallerFrom(r.Context()).Workspace
+	}
+	source = s.resolveExternalTerminal(source, preferredWS)
+	target = s.resolveExternalTerminal(target, source.WS)
+	if target.WS != source.WS || source.WS == "" {
 		writeError(w, http.StatusForbidden, errors.New("条件目标必须是本主机同工作区的终端"))
 		return
 	}

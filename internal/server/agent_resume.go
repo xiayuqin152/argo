@@ -740,7 +740,7 @@ func (h *agentHub) settleAutoResume(run string, st state.State) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.marks.AutoResumeCount == 0 {
+	if e.marksErr != nil || e.marks.AutoResumeCount == 0 {
 		return
 	}
 	if st == state.Working && !madeProgressSince(e.snap, st, e.marks.AutoResumeAt) {
