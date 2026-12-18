@@ -47,11 +47,16 @@ type turnAnswer struct {
 
 type claudeTurnLine struct {
 	navClaudeLine
-	ParentUUID string `json:"parentUuid"`
-	Attachment struct {
+	ParentUUID        string `json:"parentUuid"`
+	LogicalParentUUID string `json:"logicalParentUuid"`
+	Attachment        struct {
 		SourceUUID string `json:"source_uuid"`
 		DeliveryID string `json:"delivery_id"`
 	} `json:"attachment"`
+}
+
+func (r *claudeTurnLine) parentUUID() string {
+	return cmp.Or(r.ParentUUID, r.LogicalParentUUID)
 }
 
 func (r *claudeTurnLine) commandIDs() [3]string {
@@ -67,11 +72,15 @@ func (r *claudeTurnLine) decode(line []byte, message bool) bool {
 	}
 	// A nested field before type can hide a system or progress row from
 	// the prefix filter. Its message schema is independent of its links.
-	var link struct{ UUID, ParentUUID string }
+	var link struct {
+		UUID              string `json:"uuid"`
+		ParentUUID        string `json:"parentUuid"`
+		LogicalParentUUID string `json:"logicalParentUuid"`
+	}
 	if json.Unmarshal(line, &link) != nil {
 		return false
 	}
-	*r = claudeTurnLine{ParentUUID: link.ParentUUID}
+	*r = claudeTurnLine{ParentUUID: link.ParentUUID, LogicalParentUUID: link.LogicalParentUUID}
 	r.UUID = link.UUID
 	return true
 }
@@ -122,19 +131,29 @@ func (a *claudeTurnAnswers) claim(idx int, row *claudeTurnLine, queued bool) {
 	clear(a.queued)
 }
 
-// A skipped record can bridge a chain only if it has a parentUuid field.
-// Inspect the fragments already read by the reverse scan. A split or escaped
-// key remains a candidate for the normal JSON decoder.
+var (
+	chatParentKey        = []byte(`"parentUuid"`)
+	chatLogicalParentKey = []byte(`"logicalParentUuid"`)
+)
+
+// A skipped record can bridge a chain only if it has a parentUuid or
+// logicalParentUuid field (Claude Code resets parentUuid to null on
+// compact_boundary records and keeps the pre-compaction link in
+// logicalParentUuid). Inspect the fragments already read by the reverse scan.
+// A split or escaped key remains a candidate for the normal JSON decoder.
 func mayHaveChatParent(fragment []byte) bool {
-	const key = `"parentUuid"`
 	for {
 		i := bytes.IndexByte(fragment, '"')
 		if i < 0 {
 			return false
 		}
 		fragment = fragment[i:]
-		n := min(len(fragment), len(key))
-		if bytes.EqualFold(fragment[:n], []byte(key[:n])) || bytes.IndexByte(fragment[:n], '\\') >= 0 {
+		n1 := min(len(fragment), len(chatParentKey))
+		if bytes.EqualFold(fragment[:n1], chatParentKey[:n1]) {
+			return true
+		}
+		n2 := min(len(fragment), len(chatLogicalParentKey))
+		if bytes.EqualFold(fragment[:n2], chatLogicalParentKey[:n2]) || bytes.IndexByte(fragment[:n2], '\\') >= 0 {
 			return true
 		}
 		fragment = fragment[1:]
@@ -166,6 +185,8 @@ func (a *claudeTurnAnswers) claimOrdinary(idx int, prompt string, chunk []byte, 
 				uuid, _, plain = navPlainString(line, value)
 			case bytes.EqualFold(key, []byte("parentUuid")):
 				prev, _, plain = navPlainString(line, value)
+			case bytes.EqualFold(key, []byte("logicalParentUuid")):
+				plain = false
 			}
 		})
 		if !ok || !plain {
@@ -202,13 +223,14 @@ func (r *claudeTurnLine) toolLinks() []claudeToolLink {
 }
 
 func (a *claudeTurnAnswers) observe(start int64, row *claudeTurnLine, wantAssistant bool) {
+	parent := row.parentUUID()
 	// A tool result without a parent can follow a different conversation's
 	// relay. Carry its answer to the matching call before resuming the chain.
 	if row.Type == "assistant" && len(a.tools) != 0 {
 		for _, b := range row.toolLinks() {
 			if b.Type == "tool_use" {
-				if reply := a.tools[b.ID]; reply.offset > a.pending[row.ParentUUID].offset {
-					a.pending[row.ParentUUID] = reply
+				if reply := a.tools[b.ID]; reply.offset > a.pending[parent].offset {
+					a.pending[parent] = reply
 				}
 				delete(a.tools, b.ID)
 			}
@@ -218,9 +240,9 @@ func (a *claudeTurnAnswers) observe(start int64, row *claudeTurnLine, wantAssist
 	if reply, ok := a.pending[row.UUID]; row.UUID != "" && ok {
 		delete(a.pending, row.UUID)
 		// A broken chain must never become an unlinked fallback.
-		if row.ParentUUID != "" {
-			if reply.offset > a.pending[row.ParentUUID].offset {
-				a.pending[row.ParentUUID] = reply
+		if parent != "" {
+			if reply.offset > a.pending[parent].offset {
+				a.pending[parent] = reply
 			}
 			return
 		}
@@ -232,12 +254,12 @@ func (a *claudeTurnAnswers) observe(start int64, row *claudeTurnLine, wantAssist
 			}
 		}
 	}
-	if !wantAssistant || a.pending[row.ParentUUID].text != "" {
+	if !wantAssistant || a.pending[parent].text != "" {
 		return
 	}
 	text := decodeAssistantAnswerClaude(&row.navClaudeLine)
 	if excerpt := chatAnswerExcerpt(text, maxChatAnswerRunes); excerpt != "" {
-		a.pending[row.ParentUUID] = turnAnswer{offset: start, text: excerpt}
+		a.pending[parent] = turnAnswer{offset: start, text: excerpt}
 	}
 }
 

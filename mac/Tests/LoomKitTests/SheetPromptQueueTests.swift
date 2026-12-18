@@ -145,15 +145,83 @@ final class SheetPromptQueueTests: XCTestCase {
         XCTAssertEqual(resB, "ok-b")
     }
 
+    @MainActor
+    func testAbortDocumentOrTabTagDismissesActiveAndQueuedWhilePreservingOtherTags() async {
+        let queue = SheetPromptQueue<String>()
+        let docTag = UUID(), hostTag = UUID()
+        var docHandle: SheetPromptQueue<String>.Handle?
+        var docQueuedPresented = false
+        var docDismissed = 0
+        var hostHandle: SheetPromptQueue<String>.Handle?
+
+        let activeDoc = Task { @MainActor in
+            await queue.run(tag: docTag, cancelledResponse: "abort",
+                            present: { docHandle = $0 },
+                            dismiss: { docDismissed += 1 })
+        }
+        while docHandle == nil { await Task.yield() }
+
+        let queuedDoc = Task { @MainActor in
+            await queue.run(tag: docTag, cancelledResponse: "abort",
+                            present: { _ in docQueuedPresented = true },
+                            dismiss: {})
+        }
+        let queuedHost = Task { @MainActor in
+            await queue.run(tag: hostTag, cancelledResponse: "abort",
+                            present: { hostHandle = $0 },
+                            dismiss: {})
+        }
+        await Task.yield()
+
+        queue.abort(tag: docTag)
+        let rActive = await activeDoc.value
+        let rQueued = await queuedDoc.value
+        XCTAssertEqual(rActive, "abort")
+        XCTAssertEqual(rQueued, "abort")
+        XCTAssertEqual(docDismissed, 1)
+        XCTAssertFalse(docQueuedPresented)
+
+        while hostHandle == nil { await Task.yield() }
+        hostHandle?.finish("ok-host")
+        let rHost = await queuedHost.value
+        XCTAssertEqual(rHost, "ok-host")
+    }
+
     func testWindowAndBrowserTabsWireSheetPromptQueue() throws {
         let window = try LoomSource.read("LoomWindow.swift")
         XCTAssertTrue(window.contains("private let sheetPrompts = SheetPromptQueue<NSApplication.ModalResponse>()"))
+        XCTAssertTrue(window.contains("private let documentPromptTag = UUID()"))
         XCTAssertTrue(window.contains("sheetPrompts.abort(tag: id)"))
         XCTAssertTrue(window.contains("sheetPrompts.abortAll(closing: true)"))
+        let load = try LoomSource.slice(window, from: "private func load() {", to: "webView.load(")
+        XCTAssertTrue(load.contains("sheetPrompts.abort(tag: documentPromptTag)"), load)
+        let commit = try LoomSource.slice(window, from: "func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!)", to: "private func reportSystemOpenRefusal(")
+        XCTAssertTrue(commit.contains("sheetPrompts.abort(tag: documentPromptTag)"), commit)
+        let crash = try LoomSource.slice(window, from: "func webViewWebContentProcessDidTerminate(_ webView: WKWebView)", to: "private func exportConfiguration(")
+        XCTAssertTrue(crash.contains("sheetPrompts.abort(tag: documentPromptTag)"), crash)
+        let openPanel = try LoomSource.slice(window, from: "runOpenPanelWith parameters: WKOpenPanelParameters", to: "func webView(_ webView: WKWebView, createWebViewWith")
+        XCTAssertTrue(openPanel.contains("tag: documentPromptTag"), openPanel)
+        let jsModal = try LoomSource.slice(window, from: "private func showJSModalAlert(", to: "private func showAlert(_ alert: NSAlert")
+        XCTAssertTrue(jsModal.contains("showAlert(alert, host: documentPromptTag)"), jsModal)
 
         let tabs = try LoomSource.read("BrowserTabs.swift")
         XCTAssertTrue(tabs.contains("private let sheetPrompts = SheetPromptQueue<NSApplication.ModalResponse>()"))
         XCTAssertTrue(tabs.contains("sheetPrompts.abortAll(closing: closed)"))
-        XCTAssertTrue(tabs.contains("await presentNativeAlert(alert, on: window)"))
+        XCTAssertTrue(tabs.contains("let promptTag = UUID()"))
+        XCTAssertTrue(tabs.contains("private func presentNativeAlert(_ alert: NSAlert, on window: NSWindow, tag: UUID? = nil)"))
+        XCTAssertTrue(tabs.contains("private func presentNativeOpenPanel(_ panel: NSOpenPanel, on window: NSWindow, tag: UUID? = nil)"))
+        XCTAssertTrue(tabs.contains("await presentNativeAlert(alert, on: window, tag: (webView as? LoomBrowserView)?.promptTag)"))
+        XCTAssertTrue(tabs.contains("await self.presentNativeAlert(alert, on: window, tag: activeView.promptTag)"))
+        let tabsDrop = try LoomSource.slice(tabs, from: "private func drop(_ view: LoomBrowserView) {", to: "private func release(")
+        XCTAssertTrue(tabsDrop.contains("sheetPrompts.abort(tag: view.promptTag)"), tabsDrop)
+        let tabsCommit = try LoomSource.slice(tabs, from: "func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {", to: "view.commits += 1")
+        XCTAssertTrue(tabsCommit.contains("sheetPrompts.abort(tag: view.promptTag)"), tabsCommit)
+        let tabsCrash = try LoomSource.slice(tabs, from: "func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {", to: "private func reloadAfterCrash(")
+        XCTAssertTrue(tabsCrash.contains("sheetPrompts.abort(tag: view.promptTag)"), tabsCrash)
+        let tabsPanel = try LoomSource.slice(tabs, from: "runOpenPanelWith parameters:", to: "/// B-12: ask the page to pick dev-machine files")
+        XCTAssertTrue(tabsPanel.contains("await presentNativeOpenPanel(panel, on: window, tag: view.promptTag)"), tabsPanel)
+        XCTAssertTrue(tabsPanel.contains("await presentNativeOpenPanel(panel, on: window, tag: (webView as? LoomBrowserView)?.promptTag)"), tabsPanel)
+        XCTAssertTrue(tabsPanel.contains("guard response != .abort else { return nil }"), tabsPanel)
+        XCTAssertFalse(tabsPanel.contains("await panel.beginSheetModal(for: window)"), "BrowserTabs open panel must go through sheetPrompts")
     }
 }

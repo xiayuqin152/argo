@@ -3,10 +3,12 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -409,5 +411,125 @@ func TestClearedReachesTheCard(t *testing.T) {
 	e.api(http.MethodGet, "/api/agents/"+run, nil, &v)
 	if v.Cleared == nil || !v.Cleared.Equal(*c.Cleared) {
 		t.Fatalf("session view cleared = %v, card %v", v.Cleared, c.Cleared)
+	}
+}
+
+func TestAgentHubEntryWithRunLockDoesNotHoldHubMuAcrossDiskIO(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	s := &Server{}
+	h := newAgentHub(s)
+	s.agents = h
+
+	runA, runB := store.NewID(), store.NewID()
+	testRun(t, runA)
+	testRun(t, runB)
+
+	// Warm runB in h.runs and mark it followed.
+	eB, err := h.entry(runB)
+	if err != nil || eB == nil {
+		t.Fatalf("warm entry(runB): e=%v err=%v", eB, err)
+	}
+	h.setFollow(runB, true)
+
+	// Replace runA's attention.json with a FIFO so loadMarks() blocks mid-read.
+	dirA, err := store.Dir(runA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(dirA, marksFile)
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	type entryRes struct {
+		e   *agentRun
+		err error
+	}
+	doneA := make(chan entryRes, 1)
+	go func() {
+		e, err := h.entry(runA)
+		doneA <- entryRes{e: e, err: err}
+		close(doneA)
+	}()
+
+	// Opening the FIFO with O_WRONLY|O_NONBLOCK succeeds only once runA's
+	// loadMarks() has opened it for reading; keeping w open holds loadMarks()
+	// blocked in read() deterministically.
+	var writer *os.File
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		f, openErr := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if openErr == nil {
+			writer = f
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if writer == nil {
+		t.Fatal("runA entry() never opened attention.json FIFO in loadMarks()")
+	}
+	closed := false
+	closeWriter := func() {
+		if !closed {
+			closed = true
+			_, _ = writer.WriteString("{}\n")
+			_ = writer.Close()
+		}
+	}
+	t.Cleanup(func() {
+		closeWriter()
+		select {
+		case <-doneA:
+		case <-time.After(3 * time.Second):
+		}
+	})
+
+	// While runA is blocked in loadMarks(), cached h.entry(runB) and h.followed(runB)
+	// must complete immediately without blocking on global h.mu.
+	otherDone := make(chan error, 1)
+	go func() {
+		got, err := h.entry(runB)
+		if err != nil || got != eB {
+			otherDone <- fmt.Errorf("entry(runB) = %v, %v; want %v", got, err, eB)
+			return
+		}
+		if !h.followed(runB) {
+			otherDone <- fmt.Errorf("followed(runB) = false, want true")
+			return
+		}
+		h.setFollow(runB, false)
+		if h.followed(runB) {
+			otherDone <- fmt.Errorf("followed(runB) still true after setFollow(false)")
+			return
+		}
+		otherDone <- nil
+	}()
+	select {
+	case err := <-otherDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("h.entry(runB)/h.followed(runB) blocked on global agentHub.mu during runA disk I/O")
+	}
+
+	// Confirm runA is still blocked until we close the FIFO writer.
+	select {
+	case res := <-doneA:
+		t.Fatalf("runA finished before FIFO closed: %+v", res)
+	default:
+	}
+
+	closeWriter()
+	select {
+	case res := <-doneA:
+		if res.err != nil || res.e == nil || res.e.marksErr != nil {
+			t.Fatalf("runA entry after FIFO unblock = %+v", res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runA entry did not finish after FIFO writer closed")
 	}
 }

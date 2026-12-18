@@ -60,20 +60,36 @@ export function defaultUi() {
 // fields and a window cannot roll back settings another window changed
 // (web/js/settings-sync.js).
 const settingsWrites = new Set();
+const transientSettings = new Set();
 function trackedSettings(value) {
   return new Proxy(value, {
     set(target, key, next) {
-      if (typeof key === 'string') settingsWrites.add(key);
+      if (typeof key === 'string') {
+        transientSettings.delete(key);
+        settingsWrites.add(key);
+      }
       target[key] = next;
       return true;
     },
     deleteProperty(target, key) {
-      if (typeof key === 'string') settingsWrites.add(key);
+      if (typeof key === 'string') {
+        transientSettings.delete(key);
+        settingsWrites.add(key);
+      }
       return delete target[key];
     },
   });
 }
 const settingsValue = { ...DEFAULT_SETTINGS, ...savedSettings };
+
+// Host-owned settings restored for an unconfirmed/switched host or optimistic
+// rollback update in-memory `app.settings` without queueing `loom.settings`
+// persistence or letting an unrelated save resurrect the previous host's value.
+export function setTransientSetting(key, value) {
+  settingsValue[key] = value;
+  settingsWrites.delete(key);
+  transientSettings.add(key);
+}
 
 export const app = {
   projects: [],
@@ -381,8 +397,10 @@ export function saveSettings() {
   } else {
     // The page now runs on the record it wrote, other windows' fields included.
     // Write the raw value, not through the proxy: these are not local edits.
-    Object.assign(settingsValue, merged);
-    sanitizeStoredSettings(settingsValue);
+    const nextSnapshot = sanitizeStoredSettings({ ...merged });
+    for (const [k, v] of Object.entries(nextSnapshot)) {
+      if (!transientSettings.has(k)) settingsValue[k] = v;
+    }
     settingsWrites.clear();
   }
   bus.emit('settings', app.settings, { persisted });
@@ -398,7 +416,7 @@ window.addEventListener('storage', (event) => {
   try { record = JSON.parse(event.newValue); } catch { return; }
   if (!record || typeof record !== 'object' || Array.isArray(record)) return;
   const sanitized = sanitizeStoredSettings({ ...record }, { onlyPresent: true });
-  const applied = applyExternalSettings(settingsValue, sanitized, settingsWrites);
+  const applied = applyExternalSettings(settingsValue, sanitized, new Set([...settingsWrites, ...transientSettings]));
   if (!applied.length) return;
   bus.emit('settings', app.settings);
   bus.emit('settings-external', { keys: applied });

@@ -152,3 +152,188 @@ func TestUpstreamErrorsSurviveForkAndSeparateHomes(t *testing.T) {
 		t.Errorf("surviving error copy: %+v", got.ByCLI)
 	}
 }
+
+func TestUpstreamWorkflowSubagentsCountAsOneSession(t *testing.T) {
+	base := t.TempDir()
+	claude := filepath.Join(base, "claude")
+	const sid = "dddddddd-0000-0000-0000-000000000001"
+	stamp := fixedNow().Add(-time.Minute).Format(time.RFC3339)
+	const text = "API Error: 503 no eligible upstream account"
+
+	proj := filepath.Join(claude, "projects", "-w")
+	writeFile(t, filepath.Join(proj, sid+".jsonl"), claudeRecord("main-1", stamp, "/w", "vendor/model-a", 10, 2, 0, 0))
+	wfDir := filepath.Join(proj, sid, "subagents", "workflows", "wf_1")
+	writeFile(t, filepath.Join(wfDir, "agent-a1.jsonl"),
+		claudeUpstreamError("wf-e1", stamp, "vendor/model-a", text)+
+			claudeUpstreamError("wf-e2", stamp, "vendor/model-a", text))
+	writeFile(t, filepath.Join(wfDir, "agent-a2.jsonl"),
+		claudeUpstreamError("wf-e3", stamp, "vendor/model-a", text)+
+			claudeUpstreamError("wf-e4", stamp, "vendor/model-a", text))
+	writeFile(t, filepath.Join(wfDir, "journal.jsonl"), claudeUpstreamError("wf-journal", stamp, "vendor/model-a", text))
+
+	svc, err := New(Options{
+		StateFile: filepath.Join(base, "usage.json"),
+		Location:  fixedNow().Location(),
+		Now:       fixedNow,
+		Homes:     []Home{{Path: claude, Engine: "claude", Label: "Claude Code"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan(t, svc)
+
+	status := svc.upstreamStatus(1, time.Hour, 4, 2)
+	if status.Errors != 4 {
+		t.Fatalf("Errors = %d, want 4", status.Errors)
+	}
+	if len(status.ByKind) != 1 || status.ByKind[0].Sessions != 1 {
+		t.Fatalf("parallel workflow subagents inflated session count: %+v", status.ByKind)
+	}
+	if status.Burst != nil || svc.upstreamBurst(time.Hour, 4, 2) != nil {
+		t.Fatalf("single session workflow agents falsely tripped 2-session burst: status=%+v", status.Burst)
+	}
+	if single := svc.upstreamBurst(time.Hour, 4, 1); single == nil || single.Sessions != 1 || single.Errors != 4 {
+		t.Fatalf("1-session burst check = %+v, want sessions=1 errors=4", single)
+	}
+}
+
+func TestUpstreamClaudeSyntheticModelAttributionAndCacheSelfHeal(t *testing.T) {
+	base := t.TempDir()
+	claude := filepath.Join(base, "claude")
+	statePath := filepath.Join(base, "usage-stats.json")
+	now := fixedNow()
+	const sid1 = "eeeeeeee-0000-0000-0000-000000000001"
+	const sid2 = "eeeeeeee-0000-0000-0000-000000000002"
+	const cleanSID = "eeeeeeee-0000-0000-0000-000000000003"
+	const errText = "API Error: 503 no eligible upstream account"
+
+	proj := filepath.Join(claude, "projects", "-w")
+	path1 := filepath.Join(proj, sid1+".jsonl")
+	path2 := filepath.Join(proj, sid2+".jsonl")
+	cleanPath := filepath.Join(proj, cleanSID+".jsonl")
+
+	synthErr := func(id, stamp string) string {
+		return line(map[string]any{
+			"type": "assistant", "timestamp": stamp, "cwd": "/work/upstream", "uuid": "u-" + id,
+			"isApiErrorMessage": true, "error": "server_error",
+			"message": map[string]any{
+				"id": id, "model": "<synthetic>", "role": "assistant",
+				"usage":   map[string]any{"input_tokens": 50, "output_tokens": 25},
+				"content": []any{map[string]any{"type": "text", "text": errText}},
+			},
+		})
+	}
+
+	writeFile(t, path1,
+		claudeRecord("ok-1", now.Add(-2*time.Minute).Format(time.RFC3339), "/work/upstream", "vendor/model-a", 10, 5, 0, 0)+
+			synthErr("err-1", now.Add(-time.Minute).Format(time.RFC3339)))
+	writeFile(t, path2, synthErr("err-2", now.Add(-time.Minute).Format(time.RFC3339)))
+	writeFile(t, cleanPath, claudeRecord("clean-1", now.Add(-3*time.Minute).Format(time.RFC3339), "/work/upstream", "vendor/model-a", 7, 1, 0, 0))
+
+	opts := Options{
+		StateFile: statePath,
+		Location:  now.Location(),
+		Now:       func() time.Time { return now },
+		Homes: []Home{
+			{Path: claude, Engine: "claude", Label: "Claude Code", Wrappers: []Wrapper{{Name: "Shared CC", Command: "sharedcc", Models: []string{"vendor/*"}}}},
+		},
+	}
+	svc, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan(t, svc)
+
+	status := svc.UpstreamStatus(1)
+	byModel := map[string]UpstreamRank{}
+	for _, r := range status.ByModel {
+		byModel[r.Name] = r
+	}
+	if _, poisoned := byModel["<synthetic>"]; poisoned {
+		t.Fatalf("UpstreamStatus.ByModel poisoned with <synthetic>: %+v", status.ByModel)
+	}
+	if got := byModel["vendor/model-a"]; got.Errors != 1 || got.Requests != 2 {
+		t.Fatalf("ByModel[vendor/model-a] = %+v, want errors=1 requests=2", got)
+	}
+	if got := byModel["未知"]; got.Errors != 1 || got.Requests != 0 {
+		t.Fatalf("ByModel[未知] = %+v, want errors=1 requests=0", got)
+	}
+	byCLI := map[string]UpstreamRank{}
+	for _, r := range status.ByCLI {
+		byCLI[r.Name] = r
+	}
+	if got := byCLI["Shared CC"]; got.Errors != 1 || got.Requests != 2 {
+		t.Fatalf("ByCLI[Shared CC] = %+v, want errors=1 requests=2 (all=%+v)", got, status.ByCLI)
+	}
+	if sum := svc.Summary(1); sum.Totals.Requests != 2 || sum.Totals.Input != 17 || sum.Totals.Output != 6 {
+		t.Fatalf("synthetic error record billed into Summary: %+v", sum.Totals)
+	}
+
+	if err := svc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	rawCache, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawCache), "<synthetic>") {
+		t.Fatalf("persisted cache contains <synthetic>: %s", rawCache)
+	}
+	svc.mu.RLock()
+	if got := svc.files[path1].Model; got != "vendor/model-a" {
+		svc.mu.RUnlock()
+		t.Fatalf("fileState[%s].Model = %q, want vendor/model-a", path1, got)
+	}
+	svc.mu.RUnlock()
+
+	// Poison the persisted cache with a legacy "<synthetic>" fileState and verify
+	// loadCache evicts only the poisoned entry, marks dirty, and self-heals on rescan.
+	svc.mu.Lock()
+	poisoned := *svc.files[path1]
+	poisoned.Model = "<synthetic>"
+	poisoned.Errors = []UpstreamError{{At: now.Add(-time.Minute), Kind: providers.UpstreamNoEligible, Model: "<synthetic>"}}
+	filesCopy := map[string]*fileState{
+		path1:     &poisoned,
+		cleanPath: svc.files[cleanPath],
+	}
+	svc.mu.Unlock()
+	if err := svc.saveCache(filesCopy, svc.opts.Timezone); err != nil {
+		t.Fatal(err)
+	}
+
+	svc2, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, tz, _ := svc2.zone()
+	loaded := svc2.loadCache(loc, tz)
+	if _, exists := loaded[path1]; exists {
+		t.Fatalf("loadCache failed to evict poisoned Claude entry")
+	}
+	if _, exists := loaded[cleanPath]; !exists {
+		t.Fatalf("loadCache evicted unpoisoned Claude entry")
+	}
+	svc2.mu.RLock()
+	dirty := svc2.dirty
+	svc2.mu.RUnlock()
+	if !dirty {
+		t.Fatalf("loadCache did not mark service dirty after evicting poisoned entry")
+	}
+
+	scan(t, svc2)
+	healed := svc2.UpstreamStatus(1)
+	for _, r := range healed.ByModel {
+		if r.Name == "<synthetic>" {
+			t.Fatalf("healed UpstreamStatus still has <synthetic>: %+v", healed.ByModel)
+		}
+	}
+	foundVendor := false
+	for _, r := range healed.ByModel {
+		if r.Name == "vendor/model-a" && r.Errors == 1 && r.Requests == 2 {
+			foundVendor = true
+		}
+	}
+	if !foundVendor {
+		t.Fatalf("healed UpstreamStatus missing vendor/model-a attribution: %+v", healed.ByModel)
+	}
+}

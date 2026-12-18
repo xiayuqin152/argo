@@ -2,16 +2,16 @@
 
 体验、性能、正确性和新功能分别验证。测量使用临时目录中的合成数据。涉及主机、权限和会话归属的用例同时检查正常路径及失败后的状态。
 
-## 当前进度 · 12 月 18 日 05:40（北京时间）
+## 当前进度 · 12 月 18 日 07:05（北京时间）
 
 | 方向 | 已验收 | 正在处理或需要复测 |
 | --- | --- | --- |
-| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁、远程服务端一键检测与无损升级、跨宿主回环链接与悬浮输入框主机隔离、审阅散落文件删除绑定原宿主、异步斜杠菜单与划词栏 `Escape` 分层及 MR 首选仓防卡死 | macOS 实体机安装与真机人工复核 |
-| 性能 | 大工作区热开、任务汇总、实时会话唤醒、长会话有界回放共享（113.5 → 2.43 ms）、聊天图片 304 校验缓存、跨屏 SGR 弱显零分配快进、消除无更新能力宿主的 30s 轮询风暴、高频采样下 `hostres` 速率基线锚定与 Tailcat 停机秒级取消 | 持续关注超长运行开销 |
-| 正确性 | 抢先输入与握手后归属复核、会话注销与队列接管死锁消除、`ControlGate` 符号索引/`browser`/`ui.*`/`agent.continue` 全链路跨工作区隔离、检查点图片无跟随描述符读取与限量防阻塞、终端 WebSocket 停机联动回收、状态栏子进程组清理与 `macsim` 读协程退出 | `v1.0.111` GitHub 编译发布与 macOS 实体机复核 |
-| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复、Linux 远程服务端在线一键热升级、网关 SOCKS5 半关闭透传、实时会话传输改配自动重连及外部终端实时聊天与唤醒广播补齐 | `v1.0.111` GitHub 编译发布与 macOS 实体机复核 |
+| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁、远程服务端一键检测与无损升级、跨宿主设置瞬态隔离、全局终端搜索弹窗栈接入、用量浮层 `Escape` 避让与悬浮终端 `swapTerminal` 原位替换 | macOS 实体机安装与真机人工复核 |
+| 性能 | 大工作区热开、任务汇总、实时会话唤醒、长会话有界回放共享（113.5 → 2.43 ms）、聊天图片 304 校验缓存、跨屏 SGR 弱显零分配快进、`gitStatusCache`/`trustNotices`/`continueEngine` 有界 LRU 淘汰及 `agentHub`/`trustNotices`/`continueEngine` 磁盘 I/O 移出全局锁 | 持续关注超长运行开销 |
+| 正确性 | 抢先输入与握手后归属复核、会话注销与队列接管死锁消除、`ControlGate` 符号索引/`browser`/`ui.*`/`agent.continue` 跨工作区隔离、Claude 自动压缩 `logicalParentUuid` 链路不断裂、Workflow 子代理计量归属与 `<synthetic>` 占位模型过滤、macOS 隧道/体检取消与崩溃页原生弹窗回收 | `v1.0.112` GitHub 编译发布与 macOS 实体机复核 |
+| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复、Linux 远程服务端在线一键热升级、网关 SOCKS5 半关闭透传、实时会话传输改配自动重连及外部终端实时聊天与唤醒广播补齐 | `v1.0.112` GitHub 编译发布与 macOS 实体机复核 |
 
-v1.0.90 至 v1.0.110 已发布。[v1.0.110](https://github.com/xiayuqin152/argo/releases/tag/v1.0.110)（[PR #66](https://github.com/xiayuqin152/argo/pull/66)，build 5267，`41beefb`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.111` 收口第 3 轮扫描前 15 项高优跨工作区信任边界、检查点符号链接/FIFO 防护、守护停机与子进程/连接泄漏、外部终端唤醒及前端交互缺陷，全量回归后由 GitHub Actions 编译发布。
+v1.0.90 至 v1.0.111 已发布。[v1.0.111](https://github.com/xiayuqin152/argo/releases/tag/v1.0.111)（[PR #67](https://github.com/xiayuqin152/argo/pull/67)，build 5268，`52f075b`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.112` 收口第 3 轮扫描剩余 15 项 Claude 压缩链路与 Workflow 子代理计量、服务端全局锁剥离与缓存有界化、macOS 原生隧道/体检/弹窗/文件传输并发及前端多宿主与悬浮终端缺陷，全量回归后由 GitHub Actions 编译发布。
 
 ### v1.0.98 · 本地使用、独立升级与代码区（已发布）
 
@@ -140,12 +140,20 @@ v1.0.90 至 v1.0.110 已发布。[v1.0.110](https://github.com/xiayuqin152/argo/
 - [x] 网关代理、技能事务、速率采样与 CLI 自启动加固（`internal/gateway`、`internal/skills`、`internal/hostres`、`cmd/loomd`）：`dialViaSOCKS5` 保留底层传输 `CloseWrite()` 半关闭能力；`skills.Store.Apply` 失败时自动清理未提交 `versions/<id>` 消除同毫秒重试死锁；`hostres` 在高频轮询下锚定满 `minSpan` 的历史样本并处理时钟回拨；`switchUnit` 在 `enable` 前失败时清理新建残留单元文件避免掩盖 crontab 自启动；`argo workspace details` 支持值本身为 `-h`/`--help` 的写入参数。
 - [x] macOS 实时连接改配与前端多宿主生命周期修复（`mac/Sources`、`web/js`）：`HostSession` 在修改存活主机的传输方式、地址端口、凭据或重新配对后立即排空旧隧道并重连，`HostStore.savePairing` 先校验 Tailcat 冲突再落盘并在切回直连时清理旧凭据，`GatewayPairing.pair` 支持任务取消即时断连；前端 `config-transfer.js`、`board.js`、`commit-links.js` 与 `worktreesetup.js` 全面固定发起宿主 `hostApi`、隔离跨宿主缓存与存储，并在弹窗销毁时中止后台试运行轮询。
 
-### v1.0.111 · 跨工作区控制门禁闭环、检查点无跟随读取、停机与子进程防泄漏及前端分层修复
+### v1.0.111 · 跨工作区控制门禁闭环、检查点无跟随读取、停机与子进程防泄漏及前端分层修复（已发布）
 
-- [x] 控制门禁与跨工作区信任边界闭环（`internal/server`、`internal/browser`）：`ControlGate` 与 `browser.Hub.RegisterControl` 为 `browser`、`ui.*` 及 `agent.continue` 补齐后台任务与未导出环境同侪身份恢复；对无绑定范围的已验证 Agent/任务拒绝访问全局用户浏览器，非通知 `ui.*` 在无法解析 cgroup 范围时失败关闭，`agent.continue` 强制校验目标工作区归属一致后再执行取消。
+- [x] [PR #67](https://github.com/xiayuqin152/argo/pull/67) 对应 [正式版 5268](https://github.com/xiayuqin152/argo/releases/tag/v1.0.111)，提交 `52f075b`，GitHub Actions 编译签名发布全部 7 项正式资产。
+- [x] 控制门禁与跨工作区信任边界闭环（`internal/server`、`internal/browser`、`internal/ptyd`）：`ControlGate` 与 `browser.Hub.RegisterControl` 为 `browser`、`ui.*` 及 `agent.continue` 补齐后台任务与未导出环境同侪身份恢复，并忽略 `argo serve`/`ptyd` 自身继承的外层宿主 scope；对无绑定范围的已验证 Agent/任务拒绝访问全局用户浏览器，非通知 `ui.*` 在无法解析内层 cgroup 范围时失败关闭，`agent.continue` 强制校验目标工作区归属一致后再执行取消。
 - [x] 检查点无跟随读取、守护停机与进程组防泄漏（`internal/checkpoints`、`internal/tailtransport`、`internal/agent/usage`、`internal/gateway/macsim`）：`checkpoints` 工作树图片读取与差异对比改用描述符相对 `O_NOFOLLOW|O_NONBLOCK` 逐级打开与 `MaxImageBytes+1` 限量读取，阻断符号链接 TOCTOU 穿越、FIFO 阻塞与超大文件内存暴涨；`tailtransport.Manager.Close()` 先取消生命周期上下文立即打断挂起的 `StartSaved`/`enable`，消除超过 5 秒 `StopGrace` 导致的 `SIGKILL`；`usage.runChain` 使用独立进程组在超时后整组清理状态栏子进程；`macsim.Tunnel.runControl` 协调关闭无缓冲读协程消除泄漏。
 - [x] 终端 WebSocket 停机回收、赛马监控与外部终端唤醒（`internal/server`）：`terminalIO`、`createTerminalIO` 与 `pipeTerminal` 绑定 `Server.ctx` 并用 `WaitGroup` 汇聚辅助协程，确保 `Server.Close()` 干净回收劫持连接与 `ptyd.Stream`；`raceWatch` 串行化扫描并在首轮热身或按需扫描检测到变更时正常唤醒订阅者；`chatFeed.watch` 与 `terminalWakes.changed` 补齐未绑定外部终端的工作区解析与 `External` 兜底广播。
 - [x] 前端多宿主删除保护、异步菜单与快捷键分层修复（`web/js`）：`review.js` `removeLoose` 确认框与删除请求绑定原宿主/工作区并在切走时自动关闭；`agent-chat.js` 追踪异步斜杠命令表加载以支持 `Escape` 取消查询且不误停运行中会话，失焦或隐藏时关闭挂起浮层；`agent-chat-selection.js` `Escape` 避让打开的弹窗/菜单与非本窗格焦点；`change-view.js` 修复 MR 审阅下非候选 `preferred` 仓库置空选择器导致的永久加载卡死。
+
+### v1.0.112 · Claude 压缩链路与子代理计量、服务端锁剥离与有界缓存、macOS 原生并发与悬浮终端修复
+
+- [x] Claude 压缩链路、Workflow 子代理归属与 `<synthetic>` 过滤（`internal/sessions`、`internal/agent/providers`、`internal/usagestats`）：为 `ReadChatUserTurns` 与提供方轮次归属桥接 `compact_boundary` 的 `logicalParentUuid`（含未落盘 `preservedSegment` 兜底），消除自动压缩后前序回答与工具调用断链；支持发现 `<session>/subagents/workflows/<run>/` 下的嵌套子代理记录并排除 `journal.jsonl`；过滤 Claude `<synthetic>` 占位模型避免污染会话模型与上游错误归因，自动失效历史受污染缓存条目。
+- [x] 服务端缓存有界化与全局锁磁盘 I/O 剥离（`internal/server`）：`gitStatusCache` 增加 `maxGitStatusCache=256` 空闲 LRU 淘汰并在删除工作树/工作区时即时清理；`trustNotices` 增加 512 上限淘汰并将 `store.Write` 移出 `t.mu`；`agentHub.entryWithRunLock` 在读取 `store.Manifest` 与 `attention.json` 前释放全局 `h.mu`；`continueEngine.mu` 改为纯内存叶锁，通过 `settingsMu` 与按运行 `runLocks` 执行落盘并将 `continues.view`/`trust.card` 移出 `agentRun.mu`。
+- [x] macOS 隧道/体检取消、崩溃页弹窗回收与文件传输串行化（`mac/Sources`）：`Tunnel.openChannel` 使用请求级令牌异步取消避免阻塞 `@MainActor` 或误拆存活通道；`LoomWindow` 与 `BrowserTabs` 按文档/标签标记原生 JS 弹窗与 `NSOpenPanel`，在重载、崩溃或关页时立即中止并恢复 `PageWatchdog`；`DoctorModel.run` 用代次 `defer` 复位 `running` 并为 `DoctorGateway` 全部探测接入取消处理器；`FileTransferCenter` 接入 `SheetPromptQueue` 并在断连时取消挂起确认与传输任务。
+- [x] 前端跨宿主设置瞬态隔离、全局搜索弹窗栈与悬浮终端交换（`web/js`）：`state.js` 与 `host-settings.js` 引入 `setTransientSetting`，切宿主时瞬态复位未确认服务端设置且不被 `saveSettings()`/`storage` 覆盖；`termsrch.js` 将 `openWorkspaceSearch` 注册至全局弹窗栈以支持 `closeTab`、顶层 `Escape` 避让与跨宿主销毁；`terminals.js` 用量浮层改为冒泡 `Escape` 并补齐销毁清理，`swapTerminal` 在 `floating.replace()` 前捕获 `p.ctx` 并同步重挂浮层防止崩溃。
 
 ### v1.0.97 · 聊天中的协作进度和跨客户端会话
 

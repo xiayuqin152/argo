@@ -1,12 +1,15 @@
 package server
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -773,4 +776,313 @@ func TestTrustNoticeClaudeCacheConcurrentSingleflight(t *testing.T) {
 		}()
 	}
 	wg2.Wait()
+}
+
+func TestTrustNoticesEvictsOnHubPruneAndBoundsCache(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	tn := newTrustNotices()
+
+	// 1. Probing more than maxTrustCachedRuns directly bounds all per-run maps.
+	total := maxTrustCachedRuns + 150
+	for i := range total {
+		run := fmt.Sprintf("probe-run-%04d", i)
+		if i%50 == 0 {
+			dir := mustDir(t, run)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(dir, trustNoticeFile), `{broken`)
+		}
+		_ = tn.card(run)
+	}
+	tn.mu.RLock()
+	nRead, nCounts, nRuns, nBroken, nErrs, nOrder := len(tn.read), len(tn.counts), len(tn.runs), len(tn.broken), len(tn.errs), len(tn.order)
+	tn.mu.RUnlock()
+	for name, n := range map[string]int{
+		"read": nRead, "counts": nCounts, "runs": nRuns, "broken": nBroken, "errs": nErrs, "order": nOrder,
+	} {
+		if n > maxTrustCachedRuns {
+			t.Fatalf("trustNotices.%s grew past cap: %d > %d", name, n, maxTrustCachedRuns)
+		}
+	}
+
+	// 2. agentHub.prune and agentHub.forget drop evicted runs from trustNotices
+	// while preserving live runs and per-daemon t.paths deduplication.
+	s := &Server{trust: newTrustNotices()}
+	h := newAgentHub(s)
+	s.agents = h
+	oldCap := maxClosedCachedRuns
+	maxClosedCachedRuns = 1
+	t.Cleanup(func() { maxClosedCachedRuns = oldCap })
+
+	mkNotice := func(run, dirPath string) {
+		if err := os.MkdirAll(mustDir(t, run), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if added, err := s.trust.add(run, trustNotice{
+			Path:  dirPath,
+			CWD:   dirPath,
+			Items: []trustItem{{Kind: "hook", File: filepath.Join(dirPath, ".claude", "settings.json")}},
+		}); err != nil || !added {
+			t.Fatalf("add %s: added=%v err=%v", run, added, err)
+		}
+	}
+	mkNotice("live-run", "/repo/live")
+	mkNotice("closed-old", "/repo/old")
+	mkNotice("closed-new", "/repo/new")
+
+	h.mu.Lock()
+	h.runs["live-run"] = &agentRun{lastAccess: 10}
+	h.runs["closed-old"] = &agentRun{lastAccess: 1}
+	h.runs["closed-new"] = &agentRun{lastAccess: 2}
+	h.mu.Unlock()
+
+	h.prune(map[string]bool{"live-run": true})
+	s.trust.mu.RLock()
+	_, oldInRead := s.trust.read["closed-old"]
+	_, oldInRuns := s.trust.runs["closed-old"]
+	_, newInRead := s.trust.read["closed-new"]
+	_, liveInRead := s.trust.read["live-run"]
+	oldPathKept := s.trust.paths["/repo/old"]
+	s.trust.mu.RUnlock()
+	if oldInRead || oldInRuns {
+		t.Fatal("evicted closed-old remained in trustNotices after prune")
+	}
+	if !newInRead || !liveInRead {
+		t.Fatalf("retained runs dropped on prune: new=%v live=%v", newInRead, liveInRead)
+	}
+	if !oldPathKept {
+		t.Fatal("t.paths dedup entry was erroneously cleared on prune")
+	}
+
+	// forget drops everything not in keep.
+	h.forget(map[string]bool{"live-run": true})
+	s.trust.mu.RLock()
+	_, newAfterForget := s.trust.read["closed-new"]
+	_, liveAfterForget := s.trust.read["live-run"]
+	s.trust.mu.RUnlock()
+	if newAfterForget {
+		t.Fatal("closed-new remained in trustNotices after forget")
+	}
+	if !liveAfterForget {
+		t.Fatal("live-run was dropped by forget")
+	}
+}
+
+func TestTrustNoticesWriteOutsideGlobalLockAndPathDedup(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	tn := newTrustNotices()
+
+	runA, runB, runC, runDup := store.NewID(), store.NewID(), store.NewID(), store.NewID()
+	for _, r := range []string{runA, runB, runC, runDup} {
+		if err := os.MkdirAll(mustDir(t, r), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed runB as already cached.
+	if added, err := tn.add(runB, trustNotice{
+		Path:  "/repo/b",
+		CWD:   "/repo/b",
+		Items: []trustItem{{Kind: "mcp", File: "/repo/b/.mcp.json"}},
+	}); err != nil || !added {
+		t.Fatalf("seed runB: added=%v err=%v", added, err)
+	}
+
+	// 1. Pause add(runA, "/repo/a") mid-write: unrelated reads/writes must not block,
+	// while a concurrent add for the same path waits and deduplicates on success.
+	addStarted := make(chan struct{})
+	addRelease := make(chan struct{})
+	var aWrites atomic.Int32
+	tn.writeFn = func(run, name string, value any) error {
+		if run == runA {
+			aWrites.Add(1)
+			close(addStarted)
+			<-addRelease
+		}
+		return store.Write(run, name, value)
+	}
+
+	addADone := make(chan bool, 1)
+	go func() {
+		added, err := tn.add(runA, trustNotice{
+			Path:  "/repo/a",
+			CWD:   "/repo/a",
+			Items: []trustItem{{Kind: "hook", File: "/repo/a/.claude/settings.json"}},
+		})
+		if err != nil {
+			t.Errorf("add(runA) err: %v", err)
+		}
+		addADone <- added
+	}()
+	<-addStarted
+
+	// Unrelated cached card/get and unrelated path add must complete immediately.
+	unrelatedDone := make(chan error, 1)
+	go func() {
+		c := tn.card(runB)
+		if c == nil || c.MCP != 1 {
+			unrelatedDone <- fmt.Errorf("card(runB) = %+v", c)
+			return
+		}
+		if n, err := tn.get(runB); err != nil || n == nil || n.Path != "/repo/b" {
+			unrelatedDone <- fmt.Errorf("get(runB) = %+v, %v", n, err)
+			return
+		}
+		if added, err := tn.add(runC, trustNotice{Path: "/repo/c", CWD: "/repo/c"}); err != nil || !added {
+			unrelatedDone <- fmt.Errorf("add(runC) = %v, %v", added, err)
+			return
+		}
+		unrelatedDone <- nil
+	}()
+	select {
+	case err := <-unrelatedDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("unrelated reads/writes blocked while add(runA) held write I/O")
+	}
+
+	// Duplicate add for the same path "/repo/a" waits on runA and then deduplicates.
+	dupDone := make(chan bool, 1)
+	go func() {
+		added, err := tn.add(runDup, trustNotice{Path: "/repo/a", CWD: "/repo/a"})
+		if err != nil {
+			t.Errorf("add(runDup) err: %v", err)
+		}
+		dupDone <- added
+	}()
+	select {
+	case added := <-dupDone:
+		t.Fatalf("duplicate path add returned early while runA was writing: added=%v", added)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(addRelease)
+	if !<-addADone {
+		t.Fatal("add(runA) returned added=false, want true")
+	}
+	if <-dupDone {
+		t.Fatal("duplicate path add returned added=true, want false")
+	}
+	if aWrites.Load() != 1 {
+		t.Fatalf("writes for /repo/a = %d, want 1", aWrites.Load())
+	}
+
+	// 2. If the first add for a path fails its write, a waiting add for that path succeeds.
+	runFail, runRetry := store.NewID(), store.NewID()
+	for _, r := range []string{runFail, runRetry} {
+		if err := os.MkdirAll(mustDir(t, r), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failStarted := make(chan struct{})
+	failRelease := make(chan struct{})
+	tn.mu.Lock()
+	tn.writeFn = func(run, name string, value any) error {
+		if run == runFail {
+			close(failStarted)
+			<-failRelease
+			return errors.New("simulated fsync error")
+		}
+		return store.Write(run, name, value)
+	}
+	tn.mu.Unlock()
+
+	failDone := make(chan error, 1)
+	go func() {
+		_, err := tn.add(runFail, trustNotice{Path: "/repo/retry", CWD: "/repo/retry"})
+		failDone <- err
+	}()
+	<-failStarted
+
+	retryDone := make(chan bool, 1)
+	go func() {
+		added, err := tn.add(runRetry, trustNotice{Path: "/repo/retry", CWD: "/repo/retry"})
+		if err != nil {
+			t.Errorf("retry add err: %v", err)
+		}
+		retryDone <- added
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(failRelease)
+	if err := <-failDone; err == nil {
+		t.Fatal("expected runFail add to return error")
+	}
+	if !<-retryDone {
+		t.Fatal("waiting add did not succeed after first writer failed")
+	}
+
+	// 3. Pause seen(runA) mid-write: unrelated card(runB) and seen(runB) must not block.
+	seenStarted := make(chan struct{})
+	seenRelease := make(chan struct{})
+	tn.mu.Lock()
+	tn.writeFn = func(run, name string, value any) error {
+		if run == runA {
+			close(seenStarted)
+			<-seenRelease
+		}
+		return store.Write(run, name, value)
+	}
+	tn.mu.Unlock()
+
+	seenADone := make(chan error, 1)
+	go func() { seenADone <- tn.seen(runA) }()
+	<-seenStarted
+
+	otherSeenDone := make(chan error, 1)
+	go func() {
+		if c := tn.card(runB); c == nil || c.MCP != 1 {
+			otherSeenDone <- fmt.Errorf("card(runB) during seen(runA) = %+v", c)
+			return
+		}
+		otherSeenDone <- tn.seen(runB)
+	}()
+	select {
+	case err := <-otherSeenDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("unrelated card/seen blocked while seen(runA) held write I/O")
+	}
+
+	close(seenRelease)
+	if err := <-seenADone; err != nil {
+		t.Fatalf("seen(runA) err: %v", err)
+	}
+	if c := tn.card(runA); c != nil {
+		t.Fatalf("card(runA) after seen = %+v, want nil", c)
+	}
+
+	// 4. Race stress: concurrent load/card/add/seen/drop under -race.
+	tn.mu.Lock()
+	tn.writeFn = nil
+	tn.mu.Unlock()
+	var wg sync.WaitGroup
+	stressRuns := []string{runA, runB, runC, runRetry}
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 30 {
+				r := stressRuns[i%len(stressRuns)]
+				_ = tn.card(r)
+				_, _ = tn.get(r)
+				if i%5 == 0 {
+					tn.drop(r)
+				}
+				if i%7 == 0 {
+					_ = tn.seen(r)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

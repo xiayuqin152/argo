@@ -482,7 +482,8 @@ func claudeParseRecord(b []byte) bool {
 // again with the whole line, including its newline.
 func (f *claudeFile) keepRecord(b []byte) bool {
 	return claudeParseRecord(b) || (f.owners.current != nil || f.inRelay || len(f.calls) != 0) &&
-		(!bytes.HasSuffix(b, []byte("\n")) || bytes.Contains(b, []byte(`"uuid"`)) && bytes.Contains(b, []byte(`"parentUuid"`)))
+		(!bytes.HasSuffix(b, []byte("\n")) || bytes.Contains(b, []byte(`"uuid"`)) &&
+			(bytes.Contains(b, []byte(`"parentUuid"`)) || bytes.Contains(b, []byte(`"logicalParentUuid"`))))
 }
 
 // ClaudeRunTranscript is the lead transcript a Claude run reads now (its
@@ -1293,12 +1294,12 @@ func claudeInterruptWire(contentStr string, blocks []claudeContentBlockWire) boo
 
 // Esc follows the same parent chain as a reply. An old branch's stop
 // must not interrupt the latest question or dismiss its pending ask.
-func (f *claudeFile) interrupt(a *model.Agent, uuid, parent string, at time.Time) {
-	if parent == "" {
+func (f *claudeFile) interrupt(a *model.Agent, ref claudeRecordRef, at time.Time) {
+	if ref.parent() == "" {
 		f.inRelay = false // Esc is a user action, even just after a relay
 	}
 	if f.owners.current != nil || f.inRelay {
-		owner := f.recordOwner(a, uuid, parent)
+		owner := f.recordOwner(a, ref.UUID, ref.ParentUUID, ref.LogicalParentUUID)
 		f.owners.interrupt(a, owner, f.jsonl.offset)
 		if owner != f.owners.current {
 			return
@@ -2091,7 +2092,7 @@ func (f *claudeFile) applyUserOrAssistantWire(
 	case w.Type == "user":
 		switch {
 		case claudeInterruptWire(contentStr, blocks):
-			f.interrupt(agent, w.UUID, w.ParentUUID, stamp)
+			f.interrupt(agent, w.claudeRecordRef, stamp)
 		case started:
 			f.clearAsk(agent, stamp)
 			model.SetAgentStatus(agent, model.Active, stamp)
@@ -2127,7 +2128,7 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 			f.finishRecord(agent, w.claudeRecordRef)
 		}
 	}()
-	if f.jsonl.path != "" && agent.ParentID == "" && f.earlierReply(agent, w.Type, w.Subtype, w.UUID, w.ParentUUID) != nil {
+	if f.jsonl.path != "" && agent.ParentID == "" && f.earlierReply(agent, w.Type, w.Subtype, w.claudeRecordRef) != nil {
 		// Keep history-only handling of late assistant blocks in applyRecord.
 		return w.Type == "assistant", nil
 	}
@@ -2575,7 +2576,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 	defer f.finishRecord(agent, ref)
 	var prior *model.PromptRef
 	if f.jsonl.path != "" && agent.ParentID == "" {
-		prior = f.earlierReply(agent, str(o["type"]), str(o["subtype"]), ref.UUID, ref.ParentUUID)
+		prior = f.earlierReply(agent, str(o["type"]), str(o["subtype"]), ref)
 		if prior != nil && o["type"] == "system" {
 			return
 		}
@@ -2913,7 +2914,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		// other harness text are not a turn, and Esc ends the one running.
 		switch {
 		case claudeInterrupt(content):
-			f.interrupt(agent, nativeID, str(o["parentUuid"]), stamp)
+			f.interrupt(agent, ref, stamp)
 		case started:
 			// A text prompt, one with images (an array content), or a
 			// harness-triggered turn (scheduled wakeup, peer, teammate/agent).

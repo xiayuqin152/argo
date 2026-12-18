@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1222,5 +1225,412 @@ func TestConcurrentHandleDoneViewReturnsDuplicateWithoutClobberingState(t *testi
 				t.Fatalf("LastDoneAt = %v, want zero", st.Plan.LastDoneAt)
 			}
 		})
+	}
+}
+
+func TestContinueEngineDiskIOOutsideGlobalMu(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s := newContinueServer(t)
+	c := s.continues
+	if _, err := c.updateSettings(boolPtr(true), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	runA, runB, runC, runD := "run-io-a", "run-io-b", "run-io-c", "run-io-d"
+	for _, r := range []string{runA, runB, runC, runD} {
+		testRun(t, r)
+	}
+	// Warm runA, runB, runD in c.states.
+	if _, err := c.mutate(runA, func(st *continueState) { st.Plan.Sent = 1 }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.mutate(runB, func(st *continueState) { st.Plan.Sent = 2 }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.view(runD); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pause mutate(runA) mid-write: cached view(runB), view(runA), mutate(runC),
+	// and drop(runD) must all complete without blocking on c.mu.
+	writeStarted := make(chan struct{})
+	writeRelease := make(chan struct{})
+	c.mu.Lock()
+	c.writeStateFn = func(run, name string, value any) error {
+		if run == runA {
+			close(writeStarted)
+			<-writeRelease
+		}
+		return store.Write(run, name, value)
+	}
+	c.mu.Unlock()
+
+	mutADone := make(chan error, 1)
+	go func() {
+		_, err := c.mutate(runA, func(st *continueState) { st.Plan.Sent = 3 })
+		mutADone <- err
+	}()
+	<-writeStarted
+
+	otherDone := make(chan error, 1)
+	go func() {
+		vB, err := c.view(runB)
+		if err != nil || vB.Plan.Sent != 2 {
+			otherDone <- fmt.Errorf("view(runB) = %+v, %v", vB, err)
+			return
+		}
+		vA, err := c.view(runA)
+		if err != nil || vA.Plan.Sent != 1 {
+			otherDone <- fmt.Errorf("cached view(runA) during write = %+v, %v (want pre-write Sent=1)", vA, err)
+			return
+		}
+		if _, err := c.mutate(runC, func(st *continueState) { st.Plan.Sent = 4 }); err != nil {
+			otherDone <- fmt.Errorf("mutate(runC) = %v", err)
+			return
+		}
+		c.drop(runD)
+		otherDone <- nil
+	}()
+	select {
+	case err := <-otherDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("unrelated continueEngine calls blocked on global c.mu while mutate(runA) wrote to disk")
+	}
+
+	close(writeRelease)
+	if err := <-mutADone; err != nil {
+		t.Fatalf("mutate(runA) err: %v", err)
+	}
+	if vA, err := c.view(runA); err != nil || vA.Plan.Sent != 3 {
+		t.Fatalf("view(runA) after mutate = %+v, %v", vA, err)
+	}
+
+	// 2. A failed write in mutate must not corrupt cached c.states[runA].
+	c.mu.Lock()
+	c.writeStateFn = func(run, name string, value any) error {
+		return errors.New("simulated disk full")
+	}
+	c.mu.Unlock()
+	if _, err := c.mutate(runA, func(st *continueState) { st.Plan.Sent = 99 }); err == nil {
+		t.Fatal("expected mutate error on write failure")
+	}
+	if vA, err := c.view(runA); err != nil || vA.Plan.Sent != 3 {
+		t.Fatalf("failed mutate corrupted cached state: %+v, %v", vA, err)
+	}
+
+	// 3. Pause updateSettings mid-write: cached view(runB) must not block on c.mu.
+	setStarted := make(chan struct{})
+	setRelease := make(chan struct{})
+	c.mu.Lock()
+	c.writeStateFn = nil
+	c.writeSettingsFn = func(path string, value any) error {
+		close(setStarted)
+		<-setRelease
+		return continueSettingsKind.Write(path, value)
+	}
+	c.mu.Unlock()
+
+	updDone := make(chan error, 1)
+	go func() {
+		limit := 5
+		_, err := c.updateSettings(nil, &limit, nil)
+		updDone <- err
+	}()
+	<-setStarted
+
+	viewBDone := make(chan error, 1)
+	go func() {
+		vB, err := c.view(runB)
+		if err != nil || vB.Plan.Sent != 2 {
+			viewBDone <- fmt.Errorf("view(runB) during updateSettings = %+v, %v", vB, err)
+			return
+		}
+		viewBDone <- nil
+	}()
+	select {
+	case err := <-viewBDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("view(runB) blocked while updateSettings wrote auto-continue.json")
+	}
+	close(setRelease)
+	if err := <-updDone; err != nil {
+		t.Fatalf("updateSettings err: %v", err)
+	}
+	c.mu.Lock()
+	c.writeSettingsFn = nil
+	c.mu.Unlock()
+
+	// 4. drop(run) during in-flight loadState or mutate returns immediately and
+	// prevents resurrecting the dropped entry into c.states.
+	c.drop(runA)
+	readStarted := make(chan struct{})
+	readRelease := make(chan struct{})
+	c.mu.Lock()
+	c.readStateFn = func(run, name string, value any) error {
+		if run == runA {
+			close(readStarted)
+			<-readRelease
+		}
+		return store.Read(run, name, value)
+	}
+	c.mu.Unlock()
+
+	loadDone := make(chan error, 1)
+	go func() {
+		_, err := c.stateFor(runA)
+		loadDone <- err
+	}()
+	<-readStarted
+	c.drop(runA)
+	close(readRelease)
+	if err := <-loadDone; err != nil {
+		t.Fatalf("stateFor(runA) err: %v", err)
+	}
+	c.mu.Lock()
+	_, resurrectedRead := c.states[runA]
+	c.readStateFn = nil
+	c.mu.Unlock()
+	if resurrectedRead {
+		t.Fatal("dropped runA was resurrected into c.states by in-flight loadState")
+	}
+
+	dropWriteStarted := make(chan struct{})
+	dropWriteRelease := make(chan struct{})
+	c.mu.Lock()
+	c.writeStateFn = func(run, name string, value any) error {
+		if run == runA {
+			close(dropWriteStarted)
+			<-dropWriteRelease
+		}
+		return store.Write(run, name, value)
+	}
+	c.mu.Unlock()
+	mutDropDone := make(chan error, 1)
+	go func() {
+		_, err := c.mutate(runA, func(st *continueState) { st.Plan.Sent = 4 })
+		mutDropDone <- err
+	}()
+	<-dropWriteStarted
+	c.drop(runA)
+	close(dropWriteRelease)
+	if err := <-mutDropDone; err != nil {
+		t.Fatalf("mutate(runA) with concurrent drop err: %v", err)
+	}
+	c.mu.Lock()
+	_, resurrectedWrite := c.states[runA]
+	c.writeStateFn = nil
+	c.mu.Unlock()
+	if resurrectedWrite {
+		t.Fatal("dropped runA was resurrected into c.states by in-flight mutate")
+	}
+}
+
+func TestContinueEngineStatesBoundedWithoutPrune(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s := newContinueServer(t)
+	c := s.continues
+	c.mu.Lock()
+	c.loaded = true
+	c.settings = continueSettings{}.withDefaults()
+	c.mu.Unlock()
+
+	// Seed a retrying run and a hot run, then query well beyond maxContinueCachedStates
+	// without running agentHub.poll or prune.
+	const retryRun = "run-retrying"
+	const hotRun = "run-hot"
+	if _, err := c.view(retryRun); err != nil {
+		t.Fatal(err)
+	}
+	c.scheduleRetry(retryRun, time.Hour)
+	if _, err := c.view(hotRun); err != nil {
+		t.Fatal(err)
+	}
+
+	total := maxContinueCachedStates + 200
+	for i := range total {
+		run := fmt.Sprintf("closed-run-%04d", i)
+		if _, err := c.view(run); err != nil {
+			t.Fatalf("view(%s): %v", run, err)
+		}
+		if i%100 == 0 {
+			// Keep hotRun recently accessed.
+			if _, err := c.view(hotRun); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c.mu.Lock()
+		n := len(c.states)
+		c.mu.Unlock()
+		if n > maxContinueCachedStates {
+			t.Fatalf("c.states exceeded cap at %d: %d > %d", i, n, maxContinueCachedStates)
+		}
+	}
+
+	c.mu.Lock()
+	_, hasRetryRun := c.states[retryRun]
+	_, hasHotRun := c.states[hotRun]
+	_, hasCold0 := c.states["closed-run-0000"]
+	finalLen := len(c.states)
+	c.mu.Unlock()
+	if finalLen != maxContinueCachedStates {
+		t.Fatalf("len(c.states) = %d, want %d", finalLen, maxContinueCachedStates)
+	}
+	if !hasRetryRun {
+		t.Fatal("run with active retry was evicted from c.states")
+	}
+	if !hasHotRun {
+		t.Fatal("recently accessed hotRun was evicted from c.states")
+	}
+	if hasCold0 {
+		t.Fatal("oldest idle run was not evicted from c.states")
+	}
+}
+
+func TestAgentTeamViewReadsContinueAndTrustOutsideRunLock(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s := newContinueServer(t)
+	s.trust = newTrustNotices()
+	s.loadEvery.Store(int64(time.Hour))
+	s.continues.mu.Lock()
+	s.continues.loaded = true
+	s.continues.settings = continueSettings{}.withDefaults()
+	s.continues.mu.Unlock()
+
+	run := "run-team-outside-lock"
+	m := model.Manifest{Version: 1, ID: run, LaunchID: "L1", WorkspaceID: "ws1", Profile: model.Profile{Name: "Fake", Engine: "claude"}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	close(ready)
+	entry := &agentRun{
+		manifest: m,
+		loader:   s.agents.teams.Loader(),
+		snap:     model.Snapshot{Revision: "r1", Agents: []model.Agent{{ID: "lead", Status: model.Done, Seen: time.Now()}}},
+		loadedAt: time.Now(),
+		ready:    ready,
+	}
+	s.agents.mu.Lock()
+	s.agents.runs[run] = entry
+	s.agents.mu.Unlock()
+
+	if err := store.Write(run, continueStateFile, &continueState{Plan: planContinueState{Sent: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	readStarted := make(chan struct{})
+	readRelease := make(chan struct{})
+	s.continues.mu.Lock()
+	s.continues.readStateFn = func(id, name string, value any) error {
+		if id == run {
+			close(readStarted)
+			<-readRelease
+		}
+		return store.Read(id, name, value)
+	}
+	s.continues.mu.Unlock()
+
+	type teamRes struct {
+		v   teamView
+		err error
+	}
+	teamDone := make(chan teamRes, 1)
+	go func() {
+		v, err := s.agents.team(run, "")
+		teamDone <- teamRes{v: v, err: err}
+	}()
+
+	select {
+	case <-readStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("team() did not reach continues.view()")
+	}
+
+	// While continues.view(run) is blocked on disk I/O, entry.mu MUST already be unlocked.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := entry.mu.LockContext(ctx); err != nil {
+		close(readRelease)
+		t.Fatalf("entry.mu was still held while teamWithEvent called continues.view(): %v", err)
+	}
+	entry.mu.Unlock()
+
+	close(readRelease)
+	got := <-teamDone
+	if got.err != nil || got.v.Continue.Plan.Sent != 2 {
+		t.Fatalf("team() = %+v, %v (want Continue.Plan.Sent=2)", got.v.Continue, got.err)
+	}
+
+	// Verify trust.card(run) also executes after entry.mu is unlocked.
+	s.continues.mu.Lock()
+	s.continues.readStateFn = nil
+	s.continues.mu.Unlock()
+	s.trust.drop(run)
+	dir, err := store.Dir(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(dir, trustNoticeFile)
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trustTeamDone := make(chan teamRes, 1)
+	go func() {
+		v, err := s.agents.team(run, "")
+		trustTeamDone <- teamRes{v: v, err: err}
+		close(trustTeamDone)
+	}()
+
+	var writer *os.File
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		f, openErr := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if openErr == nil {
+			writer = f
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if writer == nil {
+		t.Fatal("team() never opened trust-notice.json FIFO inside trust.card()")
+	}
+	wroteTrust := false
+	finishTrust := func() {
+		if !wroteTrust {
+			wroteTrust = true
+			_, _ = writer.WriteString(`{"path":"/r","items":[{"kind":"hook","file":"/r/.claude/settings.json"}]}`)
+			_ = writer.Close()
+		}
+	}
+	t.Cleanup(func() {
+		finishTrust()
+		select {
+		case <-trustTeamDone:
+		case <-time.After(3 * time.Second):
+		}
+	})
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel2()
+	if err := entry.mu.LockContext(ctx2); err != nil {
+		finishTrust()
+		t.Fatalf("entry.mu was still held while teamWithEvent called trust.card(): %v", err)
+	}
+	entry.mu.Unlock()
+
+	finishTrust()
+	got2 := <-trustTeamDone
+	if got2.err != nil || got2.v.TrustNotice == nil || got2.v.TrustNotice.Hooks != 1 {
+		t.Fatalf("team() trust notice = %+v, %v", got2.v.TrustNotice, got2.err)
 	}
 }

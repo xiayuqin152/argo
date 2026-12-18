@@ -224,3 +224,53 @@ func TestSessionCacheKeepsMalformedLineWarningAcrossPolls(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionUsageIncludesClaudeWorkflowSubagentsAndSkipsJournal(t *testing.T) {
+	home := t.TempDir()
+	main := filepath.Join(home, "projects", "-w", sid+".jsonl")
+	sub := filepath.Join(home, "projects", "-w", sid, "subagents", "agent-sub.jsonl")
+	wfDir := filepath.Join(home, "projects", "-w", sid, "subagents", "workflows", "wf_1")
+	wf1 := filepath.Join(wfDir, "agent-w1.jsonl")
+	wf2 := filepath.Join(wfDir, "agent-w2.jsonl")
+	journal := filepath.Join(wfDir, "journal.jsonl")
+	hidden := filepath.Join(wfDir, ".hidden.jsonl")
+
+	writeLines(t, main, claudeLine("m1", 100, 10, 0, 0))
+	writeLines(t, sub, claudeLine("s1", 20, 2, 0, 0))
+	writeLines(t, wf1, claudeLine("m1", 100, 10, 0, 0), claudeLine("w1", 30, 3, 0, 0))
+	writeLines(t, wf2, claudeLine("w2", 40, 4, 0, 0))
+	// Journal and hidden files must never be listed or counted.
+	writeLines(t, journal, claudeLine("j1", 999, 99, 0, 0))
+	writeLines(t, hidden, claudeLine("h1", 888, 88, 0, 0))
+
+	wantPaths := []string{main, sub, wf1, wf2}
+	gotSession := SessionTranscripts("claude", home, "/w", sid)
+	gotWith := WithSubagents("claude", main)
+	for name, got := range map[string][]string{"SessionTranscripts": gotSession, "WithSubagents": gotWith} {
+		if len(got) != len(wantPaths) || got[0] != main {
+			t.Fatalf("%s = %v, want %v", name, got, wantPaths)
+		}
+		for i, want := range wantPaths {
+			if got[i] != want {
+				t.Fatalf("%s[%d] = %q, want %q (all=%v)", name, i, got[i], want, got)
+			}
+		}
+	}
+
+	cfg := writePriceConfig(t, `{"usage":{"currency":"USD","pricing":{"claude-sonnet-4-5":{"input":3,"output":15}}}}`)
+	svc, err := New(Options{StateFile: filepath.Join(t.TempDir(), "s.json"), ConfigFile: cfg, Homes: []Home{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.SessionUsage("claude", home, "/w", sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Found || got.Input != 190 || got.Output != 19 || got.Requests != 4 || got.Total != 209 {
+		t.Fatalf("SessionUsage = %+v, want input=190 output=19 requests=4 total=209", got)
+	}
+	wantCost := (190*3 + 19*15) / 1e6
+	if got.Cost == nil || *got.Cost != wantCost || got.CostPartial || got.Currency != "USD" {
+		t.Fatalf("cost = %v partial=%v currency=%q, want %v", got.Cost, got.CostPartial, got.Currency, wantCost)
+	}
+}

@@ -12,13 +12,17 @@ final class DoctorModel: ObservableObject {
     @Published private(set) var timestamp = ""
 
     private static let isoFormatter = ISO8601DateFormatter()
+    private var runGeneration: UInt64 = 0
 
     func run(host: LoomHost?) async {
+        runGeneration &+= 1
+        let gen = runGeneration
         running = true
+        defer { if runGeneration == gen { running = false } }
         remote = nil
         timestamp = Self.isoFormatter.string(from: Date())
         let signing = await Task.detached(priority: .userInitiated) { Self.readSigningIdentity() }.value
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, runGeneration == gen else { return }
         local = [
             DoctorCheck(id: "mac.accessibility", label: "辅助功能", status: MacCapPermissions.accessibility ? .ok : .warn,
                         detail: MacCapPermissions.accessibility ? "已授予" : "未授予；可在系统设置 → 隐私与安全性 → 辅助功能中开启"),
@@ -29,25 +33,25 @@ final class DoctorModel: ObservableObject {
             signing,
         ]
         let notification = await UNUserNotificationCenter.current().notificationSettings()
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, runGeneration == gen else { return }
         let allowed = notification.authorizationStatus == .authorized || notification.authorizationStatus == .provisional
         local.append(DoctorCheck(id: "mac.notifications", label: "通知", status: allowed ? .ok : .warn,
                                  detail: allowed ? "已允许" : "未允许；可在系统设置 → 通知 → Argo 中开启"))
         let pageErrors = await Task.detached { Result { try PageErrorLog.shared.entries() } }.value
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, runGeneration == gen else { return }
         local.append(PageErrorLog.doctorCheck(pageErrors, now: Date()))
-        if let host, !Task.isCancelled {
+        if let host, !Task.isCancelled, runGeneration == gen {
             do {
                 let hostID = host.id
                 let tokenResult = await Task.detached(priority: .userInitiated) { Result { try DeviceTokenStore.read(hostID) } }.value
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, runGeneration == gen else { return }
                 guard let token = try tokenResult.get() else {
                     throw LoomError.message("本地凭据存储里没有这台远程的设备凭据，请重新配对")
                 }
                 let tailcatAddress: String?
                 if host.transport == .tailcat {
                     let tailcatResult = await Task.detached(priority: .userInitiated) { Result { try TailcatCredentialStore.read(hostID) } }.value
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, runGeneration == gen else { return }
                     guard let address = try tailcatResult.get() else {
                         throw LoomError.message("本地凭据存储里没有 Tailcat 凭据，请编辑远程并粘贴 argo tailcat code 的连接码")
                     }
@@ -56,7 +60,7 @@ final class DoctorModel: ObservableObject {
                     tailcatAddress = nil
                 }
                 var result = await DoctorGateway.inspect(host: host, token: token, tailcatAddress: tailcatAddress)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, runGeneration == gen else { return }
                 // What the running tunnel did with its own streams lately: the
                 // checks above open their own, so they cannot show this.
                 if let report = HostSessionCenter.shared.tunnelOpenReport(for: host.id) {
@@ -66,11 +70,11 @@ final class DoctorModel: ObservableObject {
                 }
                 remote = result
             } catch {
+                guard !Task.isCancelled, runGeneration == gen else { return }
                 remote = DoctorGatewayResult(checks: [DoctorCheck(id: "mac.credential", label: "远程凭据", status: .error,
                                                                   detail: error.localizedDescription)], report: nil)
             }
         }
-        running = false
     }
 
     var text: String {

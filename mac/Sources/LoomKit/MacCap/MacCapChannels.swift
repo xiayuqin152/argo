@@ -195,6 +195,7 @@ public final class MacCapChannelService {
     private let host: UUID
     private let ports: ArgoLocalPorts
     private var specs: [String: MacCapChannelSpec] = [:]
+    private var openOnTransport: Set<String> = []
     private var loaded = false
     private var revision = 0
     private var pending: [String: MacCapChannelSpec] = [:]
@@ -243,14 +244,22 @@ public final class MacCapChannelService {
         let reserved = Set(specs.keys).union(pending.keys)
         guard reserved.contains(spec.name) || reserved.count < 32 else { throw MacCapError(.denied, "最多同时开 32 条通道") }
         let rev = revision
+        let alreadyOpen = openOnTransport.contains(spec.name) && specs[spec.name] == spec
         guard !Task.isCancelled else { throw MacCapError(.aborted, "通道操作已中止") }
         pending[spec.name] = spec
         defer { pending[spec.name] = nil; cancelled.remove(spec.name) }
         let resolved = try await transport.openChannel(spec)
-        guard rev == revision, !cancelled.contains(spec.name), !Task.isCancelled else {
+        if rev != revision || cancelled.contains(spec.name) {
             transport.closeChannel(spec.name)
             throw MacCapError(.aborted, "通道操作已中止")
         }
+        if Task.isCancelled {
+            if !alreadyOpen {
+                transport.closeChannel(spec.name)
+            }
+            throw MacCapError(.aborted, "通道操作已中止")
+        }
+        openOnTransport.insert(resolved.name)
         specs[spec.name] = resolved
         try save()
         return resolved
@@ -258,6 +267,7 @@ public final class MacCapChannelService {
 
     public func close(_ name: String) throws {
         if pending[name] != nil { cancelled.insert(name) }
+        openOnTransport.remove(name)
         transport.closeChannel(name)
         try load()
         specs[name] = nil
@@ -266,7 +276,10 @@ public final class MacCapChannelService {
 
     public func suspend(closeTransport: Bool = true) {
         revision += 1
-        if closeTransport { transport.closeChannels() }
+        if closeTransport {
+            openOnTransport.removeAll()
+            transport.closeChannels()
+        }
     }
 
     public func revoke() {

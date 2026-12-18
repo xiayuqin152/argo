@@ -132,6 +132,25 @@ test('terminal replacements ignore missing metadata and terminals on another hos
   assert.deepEqual(f.saves, []);
 });
 
+test('swapTerminal reads real TerminalPane ctx getter before replace() nulls floating.pane and attaches synchronously before renderContext', () => {
+  const f = replacementFixture({ foreign: false, collapsed: false });
+  // Simulate returning from another workspace where termCtx does NOT have old.id,
+  // and old.ctx is the real getter reading floating.state.ctx while floating.owns(this) is true.
+  f.c.termCtx.clear();
+  Object.defineProperty(f.old, 'ctx', {
+    get() { return f.floating.owns(this) ? f.floating.state.ctx : f.c.termCtx.get(this.id); },
+  });
+  let ownedAtRender = null;
+  f.c.renderContext = (ctx) => {
+    ownedAtRender = f.floating.owns(f.next);
+    f.renders.push(ctx);
+  };
+  assert.equal(f.c.swap(f.old.id, f.info), true);
+  assert.deepEqual(f.renders, [binding.ctx], 'renderContext receives floating.state.ctx, never undefined');
+  assert.equal(ownedAtRender, true, 'floating.owns(next) is already true when renderContext runs');
+  assert.equal(f.c.app.terms.get(f.next.id)?.hostID, binding.hostID, 'replacement info carries hostID');
+});
+
 test('a late old-terminal resolve cannot replace the restarted floating terminal', async () => {
   const f = replacementFixture();
   let finishOld;

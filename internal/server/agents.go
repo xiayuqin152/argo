@@ -284,12 +284,14 @@ func (h *agentHub) entryContext(ctx context.Context, run string) (*agentRun, err
 // attention.json with a mark being saved just as the previous entry expires.
 func (h *agentHub) entryWithRunLock(run string) (*agentRun, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if e := h.runs[run]; e != nil {
 		h.accessSeq++
 		e.lastAccess = h.accessSeq
+		h.mu.Unlock()
 		return e, nil
 	}
+	h.mu.Unlock()
+
 	if _, err := store.Dir(run); err != nil {
 		return nil, errNoAgent
 	}
@@ -304,6 +306,14 @@ func (h *agentHub) entryWithRunLock(run string) (*agentRun, error) {
 	}
 	e := &agentRun{manifest: m, loader: h.teams.Loader(), ready: make(chan struct{})}
 	_ = e.loadMarks() // logged and kept on the run for automatic continuation
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if existing := h.runs[run]; existing != nil {
+		h.accessSeq++
+		existing.lastAccess = h.accessSeq
+		return existing, nil
+	}
 	h.accessSeq++
 	e.lastAccess = h.accessSeq
 	h.runs[run] = e
@@ -465,8 +475,8 @@ func effectiveClosedCachedRuns() int {
 
 func (h *agentHub) forget(keep map[string]bool) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	droppedFiles := false
+	var evicted []string
 	for run, e := range h.runs {
 		if !keep[run] {
 			e.forgotten.Store(true)
@@ -476,6 +486,7 @@ func (h *agentHub) forget(keep map[string]bool) {
 			}
 			delete(h.runs, run)
 			delete(h.follow, run)
+			evicted = append(evicted, run)
 			// The run left the hub: forget its automatic-continuation counters
 			// and any deferred retry as well.
 			if h.s != nil && h.s.continues != nil {
@@ -490,6 +501,10 @@ func (h *agentHub) forget(keep map[string]bool) {
 	}
 	if droppedFiles {
 		h.filesGen.Add(1)
+	}
+	h.mu.Unlock()
+	if len(evicted) > 0 && h.s != nil && h.s.trust != nil {
+		h.s.trust.dropRuns(evicted)
 	}
 }
 
@@ -542,6 +557,7 @@ func (h *agentHub) prune(keep map[string]bool) {
 	if limit < 0 {
 		limit = 0
 	}
+	var evicted []string
 	if closedCount > limit {
 		type closedEntry struct {
 			run        string
@@ -559,14 +575,20 @@ func (h *agentHub) prune(keep map[string]bool) {
 			}
 			return cmp.Compare(a.run, b.run)
 		})
+		evicted = make([]string, 0, closedCount-limit)
 		for _, c := range closed[:closedCount-limit] {
 			delete(h.runs, c.run)
+			evicted = append(evicted, c.run)
 		}
 	}
 	if droppedFiles {
 		h.filesGen.Add(1)
 	}
 	h.mu.Unlock()
+
+	if len(evicted) > 0 && h.s != nil && h.s.trust != nil {
+		h.s.trust.dropRuns(evicted)
+	}
 
 	// Drop live PTY observation caches outside h.mu to preserve e.mu -> h.mu
 	// lock order; recheck closed under e.mu in case markActive resumed the run.
@@ -1577,10 +1599,6 @@ retry:
 			e.workingAt[ob.pid] = ob.working
 		}
 	}
-	// Automatic continuation state is read after the cached team view so a
-	// schedule armed or fired since the last revision is visible at once.
-	v.Continue, _ = h.s.continues.view(run)
-	v.TrustNotice = h.s.trust.card(run)
 	if h.s.PhoneWaits != nil {
 		v = withPhoneWaits(v, run, h.s.PhoneWaits(run))
 	}
@@ -1604,6 +1622,15 @@ retry:
 		ev.launch, ev.order = launchOf(manifest), order
 	}
 	e.mu.Unlock()
+
+	// Automatic continuation and trust notice states are read outside e.mu so
+	// cold loads or corrupt per-run files never stall other readers of run.
+	if h.s.continues != nil {
+		res.Continue, _ = h.s.continues.view(run)
+	}
+	if h.s.trust != nil {
+		res.TrustNotice = h.s.trust.card(run)
+	}
 
 	if needGetWithPID {
 		if gotInfo, gotPID, gerr := h.s.PTY.GetWithPIDContext(ctx, terminal); gerr == nil && (pid == 0 || pid == gotPID) {

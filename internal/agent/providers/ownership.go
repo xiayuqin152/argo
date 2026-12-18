@@ -164,48 +164,83 @@ func (l *Loader) PromptAt(offset int64) string {
 
 // A queued command and its later user row can use different record UUIDs.
 // Keep direct prompt lookups independent of the bounded intermediate links.
-func (f *claudeFile) recordOwner(a *model.Agent, uuid, parent string) *model.PromptRef {
+func (f *claudeFile) recordOwner(a *model.Agent, uuid, parent, logicalParent string) *model.PromptRef {
 	p := &f.owners
 	resolve := func(id string) *model.PromptRef {
+		if id == "" {
+			return nil
+		}
 		if owner, ok := p.links.get(id); ok {
 			return owner
 		}
 		return f.queuedAliases.m[id]
+	}
+	resolveParent := func(id string) *model.PromptRef {
+		if owner := resolve(id); owner != nil {
+			return owner
+		}
+		for _, turn := range slices.Backward(a.UserTurns) {
+			if turn.NativeID == id {
+				return turn.Owner
+			}
+		}
+		return nil
 	}
 	if known := resolve(uuid); known != nil {
 		return known
 	}
 	// A new input (even without a UUID) starts its own branch. Its
 	// incoming parent links to the conversation before that input.
-	if parent == "" || p.input {
+	if p.input {
 		if f.inRelay {
 			return relayBranch
 		}
 		return p.current
 	}
-	if owner := resolve(parent); owner != nil {
-		return owner
-	}
-	for _, turn := range slices.Backward(a.UserTurns) {
-		if turn.NativeID == parent {
-			return turn.Owner
+	if parent == "" {
+		// Claude Code resets parentUuid to null on compact_boundary and puts the
+		// predecessor in logicalParentUuid. Resolve it when present in the
+		// transcript; fall back to the parentless default on a miss so
+		// preservedSegment boundaries referencing unpersisted records do not
+		// falsely detach the post-compaction turn.
+		if logicalParent != "" {
+			if owner := resolveParent(logicalParent); owner != nil {
+				return owner
+			}
 		}
+		if f.inRelay {
+			return relayBranch
+		}
+		return p.current
+	}
+	if owner := resolveParent(parent); owner != nil {
+		return owner
 	}
 	return detached
 }
 
 type claudeRecordRef struct {
-	SessionID  string `json:"sessionId"`
-	UUID       string `json:"uuid"`
-	ParentUUID string `json:"parentUuid"`
+	SessionID         string `json:"sessionId"`
+	UUID              string `json:"uuid"`
+	ParentUUID        string `json:"parentUuid"`
+	LogicalParentUUID string `json:"logicalParentUuid"`
+}
+
+func (r claudeRecordRef) parent() string {
+	return firstNonEmpty(r.ParentUUID, r.LogicalParentUUID)
 }
 
 func claudeRecordRefOf(o object) claudeRecordRef {
-	return claudeRecordRef{SessionID: str(o["sessionId"]), UUID: str(o["uuid"]), ParentUUID: str(o["parentUuid"])}
+	return claudeRecordRef{
+		SessionID:         str(o["sessionId"]),
+		UUID:              str(o["uuid"]),
+		ParentUUID:        str(o["parentUuid"]),
+		LogicalParentUUID: str(o["logicalParentUuid"]),
+	}
 }
 
 func (f *claudeFile) rememberParent(ref claudeRecordRef) {
-	if len(f.calls) != 0 && ref.UUID != "" && ref.ParentUUID != "" {
+	if len(f.calls) != 0 && ref.UUID != "" && ref.parent() != "" {
 		f.parents.put(ref.UUID, ref)
 	}
 }
@@ -215,7 +250,7 @@ func (f *claudeFile) finishRecord(a *model.Agent, ref claudeRecordRef) {
 	if f.jsonl.path == "" || a.ParentID != "" {
 		return
 	}
-	owner := f.recordOwner(a, ref.UUID, ref.ParentUUID)
+	owner := f.recordOwner(a, ref.UUID, ref.ParentUUID, ref.LogicalParentUUID)
 	if f.resultOwner != nil && !f.owners.input {
 		owner = f.resultOwner
 	}
@@ -266,7 +301,7 @@ func (f *claudeFile) startCall(a *model.Agent, ref claudeRecordRef, id, name str
 		return c
 	}
 	if f.jsonl.path != "" && a.ParentID == "" {
-		c.owner = f.recordOwner(a, ref.UUID, ref.ParentUUID)
+		c.owner = f.recordOwner(a, ref.UUID, ref.ParentUUID, ref.LogicalParentUUID)
 		if c.owner == nil {
 			c.owner = standalone
 		}
@@ -302,7 +337,8 @@ func (f *claudeFile) openCall(id, uuid, session string) (index int, known bool) 
 // records. A broken explicit chain cannot settle a new call with the same
 // ID, even after the old receipt has left the bounded window.
 func (f *claudeFile) takeCall(a *model.Agent, ref claudeRecordRef, id string) (*claudeInvocation, *model.PromptRef) {
-	parent, session := ref.ParentUUID, ref.SessionID
+	refParent := ref.parent()
+	parent, session := refParent, ref.SessionID
 	match := -1
 	for depth := 0; parent != "" && depth <= len(f.parents.m); depth++ {
 		if i, known := f.openCall(id, parent, session); known {
@@ -325,7 +361,7 @@ func (f *claudeFile) takeCall(a *model.Agent, ref claudeRecordRef, id string) (*
 		if session != "" && link.SessionID != "" && session != link.SessionID {
 			return nil, detached
 		}
-		session, parent = firstNonEmpty(session, link.SessionID), link.ParentUUID
+		session, parent = firstNonEmpty(session, link.SessionID), link.parent()
 	}
 	if match < 0 {
 		// Direct evidence above takes precedence over a reused receipt UUID.
@@ -334,7 +370,7 @@ func (f *claudeFile) takeCall(a *model.Agent, ref claudeRecordRef, id string) (*
 			var replay bool
 			for _, prev := range f.returned.m {
 				if prev.id == id && prev.receipt == ref.UUID && prev.inSession(session) &&
-					(ref.ParentUUID == "" || prev.receiptParent == ref.ParentUUID) {
+					(refParent == "" || prev.receiptParent == refParent) {
 					if replay && owner != prev.owner {
 						return nil, detached
 					}
@@ -347,7 +383,7 @@ func (f *claudeFile) takeCall(a *model.Agent, ref claudeRecordRef, id string) (*
 		}
 		// Only older logs missing one end of the link can use ID alone.
 		if i, known := f.openCall(id, "", session); known {
-			if i < 0 || ref.ParentUUID != "" && f.calls[i].uuid != "" {
+			if i < 0 || refParent != "" && f.calls[i].uuid != "" {
 				return nil, detached
 			}
 			match = i
@@ -360,14 +396,14 @@ func (f *claudeFile) takeCall(a *model.Agent, ref claudeRecordRef, id string) (*
 	} else {
 		// A self-contained task receipt or image may outlive its call row.
 		c = &claudeInvocation{claudeCallRef: claudeCallRef{id: id, owner: detached}}
-		if ref.ParentUUID != "" {
-			c.owner = f.recordOwner(a, "", ref.ParentUUID)
+		if refParent != "" {
+			c.owner = f.recordOwner(a, "", refParent, "")
 		}
 	}
 	if key := firstNonEmpty(c.uuid, ref.UUID); key != "" && id != "" {
 		done := c.claudeCallRef
 		done.session = firstNonEmpty(c.session, session)
-		done.receipt, done.receiptParent = ref.UUID, ref.ParentUUID
+		done.receipt, done.receiptParent = ref.UUID, refParent
 		f.returned.put(id+"\x00"+key, done)
 	}
 	return c, c.owner
@@ -395,7 +431,7 @@ func (f *claudeFile) newCommand(a *model.Agent, keys []string) bool {
 		return true
 	}
 	for _, id := range keys {
-		if owner := f.recordOwner(a, "", id); owner != detached {
+		if owner := f.recordOwner(a, "", id, ""); owner != detached {
 			f.linkCommand(keys, owner)
 			break
 		}
@@ -420,11 +456,11 @@ func (f *claudeFile) relay(o object) {
 
 // Only a known different branch can disqualify a receipt. A missing
 // parent outside the tail window carries no such evidence.
-func (f *claudeFile) earlierReply(a *model.Agent, kind, subtype, uuid, parent string) *model.PromptRef {
+func (f *claudeFile) earlierReply(a *model.Agent, kind, subtype string, ref claudeRecordRef) *model.PromptRef {
 	if kind != "assistant" && !(kind == "system" && (subtype == "turn_duration" || subtype == "api_error")) {
 		return nil
 	}
-	owner := f.recordOwner(a, uuid, parent)
+	owner := f.recordOwner(a, ref.UUID, ref.ParentUUID, ref.LogicalParentUUID)
 	if owner == detached || owner == f.owners.current {
 		return nil
 	}
