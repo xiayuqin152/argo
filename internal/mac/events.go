@@ -139,10 +139,11 @@ func write(ctx context.Context, conn *websocket.Conn, b []byte) error {
 	return conn.Write(ctx, websocket.MessageText, b)
 }
 
-func (h *Hub) publish(v any) {
+// publishLocked sends v to all current subscribers; h.mu is held.
+func (h *Hub) publishLocked(v any) {
 	b, err := json.Marshal(v)
 	if err == nil {
-		h.send(b)
+		h.sendLocked(b)
 	}
 }
 

@@ -424,3 +424,83 @@ func TestBrowserAuditOrigin(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserAuditLoadRejectsCorruptV1Schema(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.json")
+	corrupt := []byte(`{"version":1,"items":"corrupt"}`)
+	if err := os.WriteFile(path, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := New(Options{Layout: Layout{State: dir}})
+	if err != nil {
+		t.Fatalf("New crashed on schema-corrupt v1 audit.json: %v", err)
+	}
+	defer h.Close()
+
+	w := h.AuditWarning()
+	if w == nil || w.Backup == "" {
+		t.Fatalf("missing quarantine warning for corrupt v1 audit.json: %+v", w)
+	}
+	if !strings.HasPrefix(filepath.Base(w.Backup), "audit.json.invalid-") {
+		t.Fatalf("unexpected quarantine path: %s", w.Backup)
+	}
+	backed, err := os.ReadFile(w.Backup)
+	if err != nil || !bytes.Equal(backed, corrupt) {
+		t.Fatalf("quarantined bytes mismatch: err=%v got=%q", err, backed)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("corrupt audit.json was not moved aside: %v", err)
+	}
+	items := readAudit(t, h)
+	if len(items) != 0 {
+		t.Fatalf("expected empty audit after quarantine, got %+v", items)
+	}
+	// Clean writes must work once the corrupt file has been quarantined.
+	if err := auditKind.Write(path, auditFile{Version: 1}); err != nil {
+		t.Fatalf("write after quarantine failed: %v", err)
+	}
+}
+
+func TestBrowserAuditLoadRejectsIncompatibleNewerVersion(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.json")
+	newer := []byte(`{"version":2,"items":{"byHost":{}}}`)
+	if err := os.WriteFile(path, newer, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := New(Options{Layout: Layout{State: dir}})
+	if err != nil {
+		t.Fatalf("New crashed on incompatible v2 audit.json: %v", err)
+	}
+	defer h.Close()
+
+	w := h.AuditWarning()
+	if w == nil || w.Reason != "newer-version" || w.Backup != "" {
+		t.Fatalf("expected read-only newer-version warning without quarantine: %+v", w)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(after, newer) {
+		t.Fatalf("newer-version audit.json was altered: err=%v got=%q", err, after)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".invalid-") {
+			t.Fatalf("newer-version audit.json was quarantined: %s", entry.Name())
+		}
+	}
+	items := readAudit(t, h)
+	if len(items) != 0 {
+		t.Fatalf("expected empty audit for incompatible v2 schema, got %+v", items)
+	}
+	if err := auditKind.Write(path, auditFile{Version: 1}); err == nil {
+		t.Fatal("statefile allowed downgrade overwrite of v2 audit.json")
+	} else if _, ok := err.(*statefile.ReadOnlyError); !ok {
+		t.Fatalf("wrong write error: %v", err)
+	}
+}

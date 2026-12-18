@@ -202,6 +202,10 @@ type Options struct {
 type Hub struct {
 	opts Options
 
+	// callbackMu serializes HostChanged and ChannelStats callbacks.
+	// Lock order is strictly callbackMu -> mu (never mu -> callbackMu).
+	callbackMu sync.Mutex
+
 	mu     sync.Mutex
 	host   *host
 	subs   map[*sub]struct{}
