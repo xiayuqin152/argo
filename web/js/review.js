@@ -3,7 +3,6 @@
 // Wire formats live in review-format.js and web/docs/review.md.
 import { h, icon, bus, cliLabel, store, asset, ensureStylesheet, stamp } from './util.js';
 import { apiFor } from './api.js';
-import { activeHostID, sameHostID, HostScopedMap } from './host-client.js';
 import { newAttemptID } from './link.js';
 import { dispatchNotes } from './review-send.js';
 import { app, focusRef, stillFocused } from './state.js';
@@ -76,11 +75,14 @@ const reviewTargetContext = (a) => a.run ? contextOfRun(a.run) : a.context || co
 
 // The pane button and its shortcut open the same native comparison. Capture
 // the originating host and workspace before lazy-loading any view code.
+const sameHost = (a, b) => (a || 'self') === (b || 'self');
+const currentHostID = () => focusRef()?.hostID || 'self';
+
 export async function showChanges({ hostID: reqHostID, ws: reqWs, ctx: reqCtx, run, terminal, cwd, commit, repo, path, review, title } = {}) {
   const current = focusRef();
   const targetHost = reqHostID || current.hostID;
-  const targetWs = reqWs || (sameHostID(targetHost, current.hostID) ? current.wsID : '');
-  const crossHostOrWs = !sameHostID(targetHost, current.hostID) || (reqWs && reqWs !== current.wsID);
+  const targetWs = reqWs || (sameHost(targetHost, current.hostID) ? current.wsID : '');
+  const crossHostOrWs = !sameHost(targetHost, current.hostID) || (reqWs && reqWs !== current.wsID);
   const crossCtx = !crossHostOrWs && reqCtx && reqCtx !== app.ui.ctx && contextExists(app.ws, reqCtx);
   if (crossHostOrWs || crossCtx) {
     if (!targetWs) { toast('请先切换到对应主机的工作区', 'warn'); return false; }
@@ -89,7 +91,7 @@ export async function showChanges({ hostID: reqHostID, ws: reqWs, ctx: reqCtx, r
       ws: targetWs,
       ctx: reqCtx || null,
       then: () => {
-        if (sameHostID(targetHost, activeHostID()) && targetWs === app.wsId) {
+        if (sameHost(targetHost, currentHostID()) && targetWs === app.wsId) {
           void showChanges({ run, terminal, cwd, commit, repo, path, review, title });
         }
       },
@@ -482,15 +484,21 @@ endedExtras.push((p) => {
 // pane head says so until the user clicks it, which opens the note's file at
 // its line and clears the notice. No
 // sidebar dot (removed in v2); nothing persists across a reload.
-const replied = new HostScopedMap(); // run -> {ws, note, repo, path, line}, per host
+const repliedByHost = new Map(); // hostID -> Map(run -> {ws, note, repo, path, line})
+const repliedFor = (hostID) => {
+  const key = hostID || currentHostID();
+  let map = repliedByHost.get(key);
+  if (!map) { map = new Map(); repliedByHost.set(key, map); }
+  return map;
+};
 const repliedBtns = new WeakMap(); // pane -> button
 const paintReplied = (pane) => {
   const b = repliedBtns.get(pane);
-  if (b) b.hidden = !pane.agent || !replied.bound(pane.hostID || activeHostID()).has(pane.agent.run);
+  if (b) b.hidden = !pane.agent || !repliedFor(pane.hostID).has(pane.agent.run);
 };
 paneChips.push((pane) => {
   if (!pane.agent) return null;
-  const btn = h('button.pane-link.rv-replied', { type: 'button', hidden: !replied.bound(pane.hostID || activeHostID()).has(pane.agent.run), title: '这个 Agent 回复了你在审阅里的评论；点击在编辑器里查看并清除提示',
+  const btn = h('button.pane-link.rv-replied', { type: 'button', hidden: !repliedFor(pane.hostID).has(pane.agent.run), title: '这个 Agent 回复了你在审阅里的评论；点击在编辑器里查看并清除提示',
     onclick: () => openReplied(pane) }, icon('bell'), h('span', '回复了你的评论 · 查看'));
   repliedBtns.set(pane, btn);
   pane.onHeadUpdate?.(() => paintReplied(pane));
@@ -500,13 +508,13 @@ paneChips.push((pane) => {
 function openReplied(pane) {
   const run = pane.agent?.run;
   if (!run) return;
-  const hostID = pane.hostID || activeHostID();
-  const r = replied.bound(hostID).get(run);
-  replied.bound(hostID).delete(run);
+  const hostID = pane.hostID || currentHostID();
+  const r = repliedFor(hostID).get(run);
+  repliedFor(hostID).delete(run);
   paintReplied(pane);
-  for (const p of allPanes()) if (p !== pane && p.agent?.run === run && sameHostID(p.hostID || activeHostID(), hostID)) paintReplied(p);
+  for (const p of allPanes()) if (p !== pane && p.agent?.run === run && sameHost(p.hostID || currentHostID(), hostID)) paintReplied(p);
   if (!r) return;
-  const targetWs = pane.ws || r.ws || (sameHostID(hostID, activeHostID()) ? app.wsId : '');
+  const targetWs = pane.ws || r.ws || (sameHost(hostID, currentHostID()) ? app.wsId : '');
   const openHere = () => {
     const ctx = (r.path && contextOf(app.ws, r.path)) || contextOfRun(run) || pane.ctx || app.ui.ctx;
     if (!ctx || !r.path) { reviewAgent(run); return; }
@@ -515,26 +523,26 @@ function openReplied(pane) {
     bus.emit('open-path', { ctx, path: r.path, line: r.line });
   };
   const current = focusRef();
-  if (!sameHostID(hostID, current.hostID) || (targetWs && targetWs !== current.wsID)) {
+  if (!sameHost(hostID, current.hostID) || (targetWs && targetWs !== current.wsID)) {
     if (!targetWs) return;
     bus.emit('open-in-workspace', {
       hostID,
       ws: targetWs,
       ctx: pane.ctx || null,
-      then: () => { if (sameHostID(hostID, activeHostID()) && targetWs === app.wsId) openHere(); },
+      then: () => { if (sameHost(hostID, currentHostID()) && targetWs === app.wsId) openHere(); },
     });
     return;
   }
   openHere();
 }
 bus.on('review-replied', ({ hostID, ws, run, note, repo, path, line } = {}) => {
-  const targetHost = hostID || activeHostID();
-  replied.bound(targetHost).set(run, { ws: ws || '', note, repo, path, line });
-  for (const p of allPanes()) if (p.agent?.run === run && sameHostID(p.hostID || activeHostID(), targetHost)) paintReplied(p);
+  const targetHost = hostID || currentHostID();
+  repliedFor(targetHost).set(run, { ws: ws || '', note, repo, path, line });
+  for (const p of allPanes()) if (p.agent?.run === run && sameHost(p.hostID || currentHostID(), targetHost)) paintReplied(p);
 });
 bus.on('hosts-removed', (ids) => {
   if (!Array.isArray(ids)) return;
-  for (const id of ids) replied.bound(id).clear();
+  for (const id of ids) repliedByHost.delete(id || 'self');
 });
 bus.on('terminals-changed', () => { for (const p of allPanes()) if (repliedBtns.has(p)) paintReplied(p); });
 

@@ -114,22 +114,6 @@ test('native drag offers, progress, completion and cancellation preserve the dro
   assert.equal(remoteOffer.type, 'fileDrag');
   assert.equal(remoteOffer.hostID, REMOTE, 'the offer names the host the files are on');
   assert.equal(readRemoteDrag(dt.getData).host, REMOTE, 'the drag reference names the same host as the fileDrag');
-
-  // ---- floating terminal from host A dragged while viewing REMOTE ----
-  const FLOAT_HOST = '11111111-2222-4333-8444-555555555555';
-  sent.length = 0;
-  data.clear();
-  data.set('text/plain', '/host-a/floating-artifact.tar.gz');
-  const floatTermEl = {
-    dataset: { term: 'float-term-a', host: FLOAT_HOST, ws: 'float-ws-a' },
-    closest: (s) => (s.includes('.pane[data-term]') ? floatTermEl : null),
-  };
-  // Simulate WebKit Text-node target (no .closest on target, only .parentElement):
-  decorateDrag({ ...event, target: { parentElement: floatTermEl } });
-  const floatOffer = sent.at(-1);
-  assert.equal(floatOffer.hostID, FLOAT_HOST, 'floating terminal drag uses pane dataset.host instead of activeHostID()');
-  assert.deepEqual(floatOffer.files, [{ ws: 'float-ws-a', path: '/host-a/floating-artifact.tar.gz', terminal: 'float-term-a' }]);
-  assert.equal(readRemoteDrag(dt.getData).host, FLOAT_HOST);
   target.context = { hostID: REMOTE };
   const remoteRun = transferDrop(dt, target, insert);
   const remoteRequest = sent.at(-1);
@@ -171,4 +155,21 @@ test('native drag offers, progress, completion and cancellation preserve the dro
   assert.equal(uploadReq.path, '/Users/demo/shot.png');
   window.loomFileTransfer.receive({ id: uploadReq.id, phase: 'done', file: { path: '/remote/uploads/shot.png' } });
   assert.deepEqual(await uploadPromise, { id: uploadReq.id, phase: 'done', file: { path: '/remote/uploads/shot.png' } });
+
+  // ---- floating terminal from host A dragged while viewing REMOTE ----
+  setActiveHost(REMOTE);
+  const FLOAT_HOST = '11111111-2222-4333-8444-555555555555';
+  sent.length = 0;
+  data.clear();
+  data.set('text/plain', '/host-a/floating-artifact.tar.gz');
+  const floatTermEl = {
+    dataset: { term: 'float-term-a', host: FLOAT_HOST, ws: 'float-ws-a' },
+    closest: (s) => (s.includes('.pane[data-term]') ? floatTermEl : null),
+  };
+  // Simulate WebKit Text-node target (no .closest on target, only .parentElement):
+  decorateDrag({ ...event, target: { parentElement: floatTermEl } });
+  const floatOffer = sent.at(-1);
+  assert.equal(floatOffer.hostID, FLOAT_HOST, 'floating terminal drag uses pane dataset.host instead of activeHostID()');
+  assert.deepEqual(floatOffer.files, [{ ws: 'float-ws-a', path: '/host-a/floating-artifact.tar.gz', terminal: 'float-term-a' }]);
+  assert.equal(readRemoteDrag(dt.getData).host, FLOAT_HOST);
 });

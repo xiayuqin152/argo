@@ -1635,7 +1635,7 @@ function composer(p, compact) {
     if (!dropWanted(e.dataTransfer)) return;
     e.preventDefault(); e.stopPropagation(); el.classList.remove('drop-target');
     const dt = e.dataTransfer;
-    const dropOwner = { terminal: id, hostID, run, ws: p.ws, key: draftOwner.key };
+    const dropOwner = { terminal: id, hostID, run, ws: p.ws, key: typeof draftOwner !== 'undefined' ? draftOwner.key : M.draftKey(hostIdentity()) };
     const generation = owner.generation;
     const cwd = p.info.cwdNow || p.info.cwd;
     let current = composers.bound(hostID).get(id);

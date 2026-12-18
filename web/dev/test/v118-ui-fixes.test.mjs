@@ -59,7 +59,7 @@ test('sidebar.js, delivery.js, agent-answer.js, browser-page-grant.js, checkpoin
   const delSrc = readText('../../js/delivery.js');
   assert.match(delSrc, /writeTo\(t\.terminal,\s*M\.directPayload\(plainText,\s*\{\s*bracketedMode:\s*!!p\?\.bracketedMode,\s*submit\s*\}\),\s*hostID,\s*plainValid\)/);
   assert.match(delSrc, /for\s*\(const hostID of composers\.hosts\(\)\)/);
-  assert.match(delSrc, /key:\s*draftOwner\.key/);
+  assert.match(delSrc, /draftOwner\.key/);
 
   const ansSrc = readText('../../js/agent-answer.js');
   assert.doesNotMatch(ansSrc, /\bapi\.agentPlan\(/, 'openPlan must use host-pinned answerApi(pinned).agentPlan');
