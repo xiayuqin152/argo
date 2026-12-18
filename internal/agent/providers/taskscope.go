@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"loom/internal/userscope"
@@ -35,13 +36,29 @@ func newScopeProbe() func() string { return sync.OnceValue(userscope.Probe) }
 func ScopeUnavailable() string { return scopeProbe() }
 
 // taskScopeUnit names the scope of one process of a task: part is "r<N>"
-// for the CLI's N-th attempt, "check" for the default check or "mutation"
-// for its run with the fix taken out (FT29-05).
+// for the CLI's N-th attempt, "check-<nonce>" for a check run or
+// "mutation-<nonce>" for a mutation verification run (FT29-05).
 func taskScopeUnit(id, part string) string { return "argo-task-" + id + "-" + part + ".scope" }
 
+var taskScopeSeq atomic.Uint64
+
+// taskRunScopeUnit names a per-invocation transient scope for a task's check
+// or mutation run: each invocation gets a distinct numeric suffix
+// (<unixNano>-<pid>-<seq>) so back-to-back stages (baseline -> check) and
+// retries never collide on an unloading or still-populated systemd scope.
+func taskRunScopeUnit(id, kind string) string {
+	now := time.Now().UnixNano()
+	if now < 0 {
+		now = 0
+	}
+	return taskScopeUnit(id, fmt.Sprintf("%s-%d-%d-%d", kind, now, os.Getpid(), taskScopeSeq.Add(1)))
+}
+
 // taskScopePattern accepts the prefix of Argo 1.0.9 (loom) as well: tasks it
-// started are still running in such scopes after an upgrade.
-var taskScopePattern = regexp.MustCompile(`^(?:argo|loom)-task-(.+)-(?:r[0-9]+|check|mutation)\.scope$`)
+// started are still running in such scopes after an upgrade. Numeric-only
+// suffixes on check/mutation keep greedy (.+) unambiguous even when a task ID
+// contains "-check" or "-mutation".
+var taskScopePattern = regexp.MustCompile(`^(?:argo|loom)-task-(.+)-(?:r[0-9]+|check(?:-[0-9]+)*|mutation(?:-[0-9]+)*)\.scope$`)
 
 // inScope rewrites cmd to start in the systemd user scope unit, and returns
 // the unit, or "" and why not (userscope.Wrap).

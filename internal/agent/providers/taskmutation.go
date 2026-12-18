@@ -565,7 +565,7 @@ func runMutationCheck(t TaskMeta, tree, command string, timeout time.Duration, l
 	}
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	inScope(cmd, taskScopeUnit(t.ID, "mutation"))
+	inScope(cmd, taskRunScopeUnit(t.ID, "mutation"))
 	if err := cmd.Start(); err != nil {
 		return MutationError, nil, err.Error()
 	}

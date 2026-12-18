@@ -690,7 +690,7 @@ func runTaskCheck(t TaskMeta) {
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// The task's isolation (D76): loomd treats the check as the task.
-	inScope(cmd, taskScopeUnit(t.ID, "check"))
+	inScope(cmd, taskRunScopeUnit(t.ID, "check"))
 	if err := cmd.Start(); err != nil {
 		finish(checkError, nil, err.Error())
 		return
