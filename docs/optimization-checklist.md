@@ -2,16 +2,16 @@
 
 体验、性能、正确性和新功能分别验证。测量使用临时目录中的合成数据。涉及主机、权限和会话归属的用例同时检查正常路径及失败后的状态。
 
-## 当前进度 · 12 月 18 日 09:40（北京时间）
+## 当前进度 · 12 月 18 日 10:35（北京时间）
 
 | 方向 | 已验收 | 正在处理或需要复测 |
 | --- | --- | --- |
-| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁、远程服务端一键检测与无损升级、所见即所得 Markdown 保真、每日回顾/定时任务/任务管理/悬浮分叉跨宿主隔离与 `409` 跨工作区会话重定向收口 | macOS 实体机安装与真机人工复核 |
-| 性能 | 大工作区热开、任务汇总、实时会话唤醒、长会话有界回放共享（113.5 → 2.43 ms）、聊天图片 304 校验缓存、跨屏 SGR 弱显零分配快进、服务端全局锁磁盘 I/O 剥离、扩展守护 `Capabilities` 单飞缓存与 `desktop.Router.Hosts` 锁外 RPC | 持续关注超长运行开销 |
-| 正确性 | 抢先输入与握手后归属复核、会话注销与队列接管死锁消除、`ControlGate` 全链路跨工作区隔离（含 `task.stuck`）、无初始提交工作树清理、辩论消息存活与会话身份复核、手机接管 `sameDevice` 通配释放、macOS 域名清理单飞代次协调与宿主删除防存储状态污染 | `v1.0.114` GitHub 编译发布与 macOS 实体机复核 |
-| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复、Linux 远程服务端在线一键热升级、网关 SOCKS5 半关闭透传、`review.list`/`review.comment` 相对路径与非仓库根 MR 自动发现 | `v1.0.114` GitHub 编译发布与 macOS 实体机复核 |
+| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁、远程服务端一键检测与无损升级、自定义快捷键 `Meta` 抬键释放与 `Escape` 分层、HTML/数据查看器异常恢复、聊天排队回执重绑同步、只读工具组前插滚动锚点与展开委派实时计时 | macOS 实体机安装与真机人工复核 |
+| 性能 | 大工作区热开、任务汇总、实时会话唤醒、长会话有界回放共享（113.5 → 2.43 ms）、聊天图片 304 校验缓存、跨屏 SGR 弱显零分配快进、服务端全局锁磁盘 I/O 剥离、关闭稀疏检出后的无 Git 零进程快路径保持 | 持续关注超长运行开销 |
+| 正确性 | 抢先输入与握手后归属复核、会话注销与队列接管死锁消除、`ControlGate` 全链路跨工作区隔离、Codex 会话导出成败回填、保险箱 `end=any\|exit` 清理过滤、问题回复部分写入 `keepAttempt` 幂等、续跑遵守 `CodexClear` 栅栏、生成代码索引与稀疏检出指纹刷新、macOS 端口回环碰撞探测与通知防吞 | `v1.0.115` GitHub 编译发布与 macOS 实体机复核 |
+| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复、Linux 远程服务端在线一键热升级、网关 SOCKS5 半关闭透传、macOS 重启后通知「继续…」按钮常驻 | `v1.0.115` GitHub 编译发布与 macOS 实体机复核 |
 
-v1.0.90 至 v1.0.113 已发布。[v1.0.113](https://github.com/xiayuqin152/argo/releases/tag/v1.0.113)（[PR #69](https://github.com/xiayuqin152/argo/pull/69)，build 5270，`8df26bd`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.114` 收口第 4 轮扫描剩余 12 项工作树/审阅控制/手机接管、辩论队列与 `task.stuck` 隔离、macOS 域名清理与宿主数据回收及前端日报/定时/任务/分叉/会话切换缺陷，全量回归后由 GitHub Actions 编译发布。
+v1.0.90 至 v1.0.114 已发布。[v1.0.114](https://github.com/xiayuqin152/argo/releases/tag/v1.0.114)（[PR #70](https://github.com/xiayuqin152/argo/pull/70)，build 5271，`4ca91c6`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.115` 收口第 5 轮扫描全部 19 项会话导出/保险箱清理/回复幂等/队列栅栏、Git 稀疏检出与生成代码符号索引、macOS 通知与音效及前端快捷键/预览/聊天滚动与计时缺陷，全量回归后由 GitHub Actions 编译发布。
 
 ### v1.0.98 · 本地使用、独立升级与代码区（已发布）
 
@@ -164,12 +164,20 @@ v1.0.90 至 v1.0.113 已发布。[v1.0.113](https://github.com/xiayuqin152/argo/
 - [x] 隐私门禁与跨平台构建打包脚本加固（`scripts`、`mac/build.sh`）：`privacy_check.py --range` 拒绝缺少 `..`/`...` 的单引用参数防止漏检或新增文件崩溃；`mac/build.sh` Mach-O `bindfix` 使用 `& 0xF0` 掩码兼容 `SET_DYLIB_ORDINAL_IMM`（`ordinal <= 15`）；`build-tailcat.sh` 与 `build-argo.sh` 规范化相对输出路径并避免 `export` 吞错；`build-linux-release.sh` 替换 GNU 专属 `sha256sum` 与 `mv -T` 为跨平台实现。
 - [x] 所见即所得 Markdown、图像差异与只读文档图片修复（`web/js`）：`rich-markdown-model.js` 同时按 `end.a` 与 `end.b` 裁剪前后缀重叠解决删除重复词丢字，并统一用 `tableCell` AST 序列化保留表格转义竖线；`rich-markdown.js`、`file-group.js` 与 `terminals.js` 在正文点击、编辑变更与标签切换时关闭工具菜单；`image-diff-view.js` 在回退读取成功后新建未污染 `<canvas>` 并回收重试 Blob；`file-markdown.js` 本地图片接入 `retryImageWithMediaKey`。
 
-### v1.0.114 · 无提交工作树与审阅控制修复、辩论队列与 `task.stuck` 隔离、macOS 域名清理协调及跨宿主收口
+### v1.0.114 · 无提交工作树与审阅控制修复、辩论队列与 `task.stuck` 隔离、macOS 域名清理协调及跨宿主收口（已发布）
 
+- [x] [PR #70](https://github.com/xiayuqin152/argo/pull/70) 对应 [正式版 5271](https://github.com/xiayuqin152/argo/releases/tag/v1.0.114)，提交 `4ca91c6`，GitHub Actions 编译签名发布全部 7 项正式资产。
 - [x] 工作树无提交 HEAD、审阅控制路径与手机接管匹配（`internal/worktrees`、`internal/review`、`internal/phone`）：`parseRaw` 忽略全零 unborn `HEAD` 使无提交失效工作树可正常预检与修剪；`review.list`/`review.comment` 统一支持相对 `--repo` 路径，且 `review.comment --mr` 支持从非 Git 工作区根目录自动匹配检出；`phone` 释放、暂离与状态查询统一通过 `sameDevice` 匹配默认设备与指定序列号接管锁。
 - [x] 辩论投递存活校验与 `task.stuck` 跨工作区门禁（`internal/server`）：`debateHub.snapRun` 核验 `runtime.json` 退出状态并在队列投递时清理已结束辩论在切会话后残留的 `debateSource` 条目；`ControlGate` 与 `task.stuck` 补齐调用方身份恢复与只读工作区归属过滤。
 - [x] macOS 域名清理单飞协调与宿主删除存储隔离（`mac/Sources`）：新增 `DomainCleanupDrainCoordinator` 保证断线与重连期间 `DomainPurge` 严格单飞串行、取消错误静默并在销毁时关闭 `URLSession`；`BrowserTabsController.purgeStore` 委托 `HostDataPurge` 延迟删除且 `HostStore.delete` 不再因瞬态清理失败污染 `storageError`。
 - [x] 前端日报、定时任务、项目任务、悬浮分叉与会话跳转跨宿主收口（`web/js`）：`digest.js` 提示键值与合入分支/回答查阅按源宿主绑定；`scheduled.js` 演示库、通知打开与「接着问」绑定源宿主并抑制隐藏预检菜单；`tasks.js` 与 `endTerminal` 透传 `ws.hostID` 防误关当前宿主同名窗格；`fork.js` 支持跨工作区/跨宿主悬浮窗格分叉；`main.js`/`sessions.js` 在 `open-in-workspace` 被中途取代时回调 `onCancel` 消除 Promise 悬挂。
+
+### v1.0.115 · 会话导出与保险箱清理闭环、稀疏检出与生成代码索引、macOS 通知修复及前端预览与滚动加固
+
+- [x] 会话导出、保险箱清理、空搜索词拦截与回复/队列栅栏（`internal/sessions`、`internal/agent/providers`、`internal/server`）：新增 `ExportRecordWanted` 保留 Codex `CommandExecution` 与 `custom_tool_call_output` 成败状态；`createSessionCleanupPlan` 对齐 `vaultMatchesEnd` 执行 `end=any|exit` 与存活会话过滤；`compileSearch` 拒绝空白搜索词全量误匹配；`replyToQuestion` 在部分写入报错时调用 `keepAttempt` 保证重试幂等；`runsOfSession` 与 `adoptSession` 遵守 `CodexClear` 栅栏防止跨清空串入退役会话。
+- [x] Git 稀疏检出、生成代码索引与端口冲突探测（`internal/gitx`、`internal/index`、`internal/worktreesetup`）：`SparseDirs` 兼容 `git sparse-checkout disable` 后的配置快路径与 `exit 128`；`listGenerated` 支持含被跟踪锚点文件或被忽略祖先目录的生成代码索引；`gitHeadFingerprint` 纳入稀疏检出指纹使常驻索引随规则更新刷新；`portFree` 同时探测通配地址与 `127.0.0.1`/`[::1]` 回环监听消除 macOS 端口段碰撞。
+- [x] macOS 等待通知防吞、并发提示音与重启通知操作（`mac/Sources`）：`AgentNotifier.update` 在 `fresh: false` 快照下不再将新建等待提问误写入 `handledWaiting`；`NotificationSoundPlayer` 每次播放复制独立 `NSSound` 实例避免重叠吞音；`NotifyReply.registered()` 启动即静态注册 `continueCategory` 保留重启后「继续…」操作按钮。
+- [x] 前端快捷键捕获、HTML/数据查看器、快速打开清理与聊天队列/滚动/计时修复（`web/js`）：`custom-shortcuts.js` 在 macOS `Meta` 抬键时解除连发抑制并避让顶层弹窗/输入法；`html-preview.js` 防护残缺标签空指针并修正 CSS `Range: bytes=0-(textBytes-1)`；`data-viewer.js`/`data-preview.js` 修复 JSON 记录重载失败空白、预解析字符串展开与销毁取消；快速打开最近文件迁移至标准 `storageSlot` 随删机清理；`agent-chat.js` 与 `agent-chat-delegation.js` 修复身份绑定后排队回执同步、前插合并只读工具组滚动锚点及展开委派行实时计时。
 
 ### v1.0.97 · 聊天中的协作进度和跨客户端会话
 
