@@ -158,18 +158,20 @@ final class CommandMenuTests: XCTestCase {
         guard let node = ["/usr/bin/node", "/usr/local/bin/node"].first(where: FileManager.default.isExecutableFile(atPath:)) else {
             throw XCTSkip("node not installed")
         }
-        let focus = ["type": "focus", "pane": "browser:b1", "tab": "tab1", "ws": "ws1"]
+        let hostID = "11111111-1111-1111-1111-111111111111"
+        let focus = ["type": "focus", "hostID": hostID, "pane": "browser:b1", "tab": "tab1", "ws": "ws1"]
+        let missingHostFocus = ["type": "focus", "pane": "browser:b1", "tab": "tab1", "ws": "ws1"]
         func run(_ id: String, preview: Bool = false, file: Bool = false, shortcut: Bool = true,
-                 browser: Bool = false, accepted: Bool = true, command: Bool = true, control: Bool = false,
-                 reject: [String] = []) throws -> String {
+                 browser: Bool = false, customFocus: [String: String]? = nil, accepted: Bool = true,
+                 command: Bool = true, control: Bool = false, reject: [String] = []) throws -> String {
             let script = CommandMenu.script(id, keyDown: shortcut, command: command, control: control,
-                                            browserFocus: browser ? focus : nil)
+                                            browserFocus: customFocus ?? (browser ? focus : nil))
             let rejected = (try? JSONSerialization.data(withJSONObject: reject)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
             let setup = """
             const calls=[];
             const reject=new Set(\(rejected));
             const document={activeElement:{tagName:'\(preview ? "IFRAME" : "TEXTAREA")',closest:s=>s==='.file-view-pane' && \(file)}};
-            const window={loom:{command:id=>{calls.push(id);return !reject.has(id)},browser:context=>{calls.push(context.pane);return \(accepted)}}};
+            const window={loom:{command:id=>{calls.push(id);return !reject.has(id)},browser:context=>{calls.push(context.pane);if(typeof context?.hostID!=='string'||!context.hostID)return false;return \(accepted)}}};
             const handled=\(script);
             console.log(JSON.stringify({handled,calls}));
             """
@@ -180,6 +182,8 @@ final class CommandMenuTests: XCTestCase {
                        "the native responder overrides the main page's stale preview focus")
         XCTAssertEqual(try run("closeTab", browser: true, accepted: false), #"{"handled":true,"calls":["browser:b1"]}"#,
                        "a stale focus must not fall back to closing a PTY/window")
+        XCTAssertEqual(try run("closeTab", customFocus: missingHostFocus), #"{"handled":true,"calls":["browser:b1"]}"#,
+                       "a focus event missing hostID is rejected without invoking window.loom.command")
         // The new browser keys: the menu announces the native view's tab first.
         XCTAssertEqual(try run("find", browser: true), #"{"handled":true,"calls":["browser:b1","find"]}"#)
         XCTAssertEqual(try run("browserReload", browser: true), #"{"handled":true,"calls":["browser:b1","browserReload"]}"#)
@@ -207,5 +211,14 @@ final class CommandMenuTests: XCTestCase {
                        "Control-Command globals remain available inside previews")
         XCTAssertEqual(try run("find"), #"{"handled":true,"calls":["find"]}"#)
         XCTAssertEqual(try run("settingsPanel", preview: true), #"{"handled":true,"calls":["settingsPanel"]}"#)
+    }
+
+    func testCommandFocusIncludesHostIDForNativeBrowserGuard() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let focus = try LoomSource.slice(tabs, from: "func commandFocus(", to: "private func noticeUserInput(")
+        XCTAssertTrue(focus.contains("return focusEvent(view)"), "commandFocus delegates to focusEvent")
+        let event = try LoomSource.slice(focus, from: "private func focusEvent(", to: "private func inputTargetTab(")
+        XCTAssertTrue(event.contains(#""hostID": hostID.uuidString.lowercased()"#),
+                      "focusEvent must include hostID so CommandMenu.script satisfies onNativeBrowser's host guard")
     }
 }
