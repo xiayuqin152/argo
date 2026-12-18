@@ -68,9 +68,12 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
   const chipLabel = h('span');
   const chip = h('button.btn.sm.ms-to', { type: 'button', id: `ms-to-${n}`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => openPicker() }, icon('agents'), chipLabel);
   // Managed Agents and hand-started CLIs alike: a pick is a targetKey.
-  const cands = () => M.candidates({ ws: app.ws, agents: deliverableAgents(app.terms, app.agents.values(), app.wsId), terms: app.terms, run });
+  const cands = () => (currentOwner()
+    ? M.candidates({ ws: app.ws, agents: deliverableAgents(app.terms, app.agents.values(), app.wsId), terms: app.terms, run })
+    : { task: null, sameTask: [], others: [] });
   // Allocation-free presence check matching deliverableAgents + M.candidates.
   function hasOtherTarget() {
+    if (!currentOwner()) return false;
     const terms = app.terms;
     for (const a of app.agents.values()) {
       if (a && a.run !== run && a.terminal && terms.has(a.terminal) && terms.get(a.terminal)?.alive !== false && a.exitCode == null && !a.endReason) {
@@ -97,6 +100,7 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
   // its own directory; the hover lists what each one gets.
   const refNote = h('span.ms-refnote', { hidden: true, tabindex: '0' }, '引用按各自目录换算');
   const describeRefs = () => {
+    if (!currentOwner()) return;
     const r = refs?.() || { drops: [], code: null };
     const lines = [...picked()].map((t) => {
       const forms = M.refForms(r, t === run ? (pane.info?.cwdNow || pane.info?.cwd || '') : targetCwd(t), app.ws?.roots || []);
@@ -109,6 +113,16 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
   refNote.addEventListener('focus', describeRefs);
   let lastChipHidden, lastClearHidden, lastRefHidden, lastSendText, lastSendAria, lastChipText, lastChipMany, lastChipTitle, lastChipAria;
   function paintChip() {
+    if (!currentOwner()) {
+      if (lastChipHidden !== true) { chip.hidden = true; lastChipHidden = true; }
+      if (lastClearHidden !== true) { clear.hidden = true; lastClearHidden = true; }
+      if (lastRefHidden !== true) { refNote.hidden = true; lastRefHidden = true; }
+      if (sendBtn) {
+        if (sendBtnSpan && lastSendText !== '发送') { sendBtnSpan.textContent = '发送'; lastSendText = '发送'; }
+        if (lastSendAria !== sendAria) { sendBtn.setAttribute('aria-label', sendAria); lastSendAria = sendAria; }
+      }
+      return;
+    }
     const set = picked();
     const only = set.size === 1 && set.has(run);
     const chipHidden = only && !hasOtherTarget();
@@ -164,6 +178,7 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
     update(set);
   }
   function openPicker() {
+    if (!currentOwner()) return;
     const r = chip.getBoundingClientRect();
     menu = contextMenu(r.left, r.top, items(), { anchor: chip, label: '发送对象', wide: true });
     // The composer sits at the pane bottom: open upwards from the chip.
@@ -175,24 +190,39 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
     if (repaintTimer) return;
     repaintTimer = setTimeout(() => { repaintTimer = 0; repaint(); }, 16);
   };
+  const unbindAll = () => { offAgents(); offTerminals(); offHost(); offWs(); };
+  const closePicker = () => {
+    if (menu) { menu._close?.(); menu.remove?.(); menu = null; }
+  };
   const repaint = () => {
-    if (!ta.isConnected && !document.contains(chip)) { offAgents(); offTerminals(); return; }
+    if (!ta.isConnected && !document.contains(chip)) { unbindAll(); return; }
     paintChip();
-    if (menu?.isConnected) menu._setItems(items());
+    if (!currentOwner()) closePicker();
+    else if (menu?.isConnected) menu._setItems(items());
   };
   const onAgents = (d) => {
-    if (!ta.isConnected && !document.contains(chip)) { offAgents(); offTerminals(); return; }
-    if (typeof app !== 'undefined' && d?.wsID && d.wsID !== app.wsId) return;
+    if (!ta.isConnected && !document.contains(chip)) { unbindAll(); return; }
+    if (d?.hostID && d.hostID !== hostID) return;
+    if (d?.wsID && d.wsID !== ws) return;
     if (typeof scheduleRepaint === 'function') scheduleRepaint();
     else repaint();
   };
   const onTerminals = () => {
-    if (!ta.isConnected && !document.contains(chip)) { offAgents(); offTerminals(); return; }
+    if (!ta.isConnected && !document.contains(chip)) { unbindAll(); return; }
+    if (typeof scheduleRepaint === 'function') scheduleRepaint();
+    else repaint();
+  };
+  const onScope = () => {
+    if (!ta.isConnected && !document.contains(chip)) { unbindAll(); return; }
+    hideList();
+    if (!currentOwner()) closePicker();
     if (typeof scheduleRepaint === 'function') scheduleRepaint();
     else repaint();
   };
   const offAgents = bus.on('agents', onAgents);
   const offTerminals = bus.on('terminals-changed', onTerminals);
+  const offHost = bus.on('host', onScope);
+  const offWs = bus.on('workspace', onScope);
   place(refNote);
   place(chip);
   place(clear);
@@ -232,12 +262,20 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
   // FT102-02: one row per target; a row moves to that Agent, a queued one
   // opens that Agent's queue.
   function renderDetail(sum) {
+    const ownHost = typeof hostID !== 'undefined' ? hostID : undefined;
+    const ownWs = typeof ws !== 'undefined' ? ws : undefined;
+    const agentsMap = ownHost && typeof app.agents?.bound === 'function' ? app.agents.bound(ownHost) : app.agents;
     detail.replaceChildren(...sum.rows.map((r) => {
-      const term = app.agents.get(r.run)?.terminal || keyTerminal(r.run);
+      const term = agentsMap?.get(r.run)?.terminal || keyTerminal(r.run);
       return h('li', { dataset: { kind: r.kind, run: r.run } },
         h('button.ms-detail-go', { type: 'button', disabled: !term || undefined, title: term ? `切到 ${r.name}` : '这个 Agent 已经不在了',
-          onclick: () => { if (term) focusTerminal(term); } }, r.text),
-        ['queued', 'native', 'unknown'].includes(r.kind) && r.run && !keyTerminal(r.run) ? h('button.dq-last-act', { type: 'button', 'aria-label': `查看 ${r.name} 的消息状态`, onclick: () => openQueue(r.run) }, '查看队列') : null);
+          onclick: () => {
+            if (!term) return;
+            if (ownHost && typeof activeHostID === 'function' && activeHostID() !== ownHost) return;
+            if (ownWs && app.wsId && app.wsId !== ownWs) return;
+            focusTerminal(term);
+          } }, r.text),
+        ['queued', 'native', 'unknown'].includes(r.kind) && r.run && !keyTerminal(r.run) ? h('button.dq-last-act', { type: 'button', 'aria-label': `查看 ${r.name} 的消息状态`, onclick: () => (ownHost ? openQueue(r.run, { hostID: ownHost }) : openQueue(r.run)) }, '查看队列') : null);
     }));
     detailToggle.hidden = false;
     detailToggle.textContent = `明细（${sum.rows.length}）`;
@@ -254,8 +292,10 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
     grow();
   };
   function recall(e) {
+    rememberHistory();
+    const historyList = historyKey ? hostHistory(historyKey).list : new Map();
     const r = M.recallKey({ key: e.key, alt: e.altKey, value: ta.value, start: ta.selectionStart, end: ta.selectionEnd }, nav,
-      (all) => M.recallList(hostHistory().list, run, all));
+      (all) => M.recallList(historyList, run, all));
     if (!r) return false;
     e.preventDefault();
     setText(r.value, r.caret);
@@ -267,11 +307,12 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
   // ---------- ; snippets ----------
   const list = h('ul.dq-complete.ms-snippets', { role: 'listbox', id: `ms-sn-${n}`, hidden: true, 'aria-label': '常用话术' });
   ta.closest('.dq-composer')?.prepend(list);
-  let shown = [], optionEls = [], sel = 0, query = null;
-  const projectId = () => app.ws?.projectId || '';
+  let shown = [], optionEls = [], sel = 0, query = null, lookupSeq = 0, blurTimer = 0;
+  const projectId = () => (currentOwner() ? app.ws?.projectId || '' : '');
   // The cached list answers at once; this read brings commands added elsewhere.
-  loadMessageCommands(projectId()).catch(() => {});
+  if (currentOwner()) loadMessageCommands(projectId(), hostID).catch(() => {});
   function hideList() {
+    lookupSeq++;
     if (list.hidden) return;
     shown = []; optionEls = []; query = null; list.hidden = true;
     ta.setAttribute('aria-controls', `dq-lb-${id}`);
@@ -299,20 +340,29 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
     ta.setAttribute('aria-expanded', 'true');
     ta.setAttribute('aria-activedescendant', `${list.id}-${sel}`);
   }
-  function lookup() {
+  function lookup(fromLoad = false) {
+    const gen = ++lookupSeq;
+    if (!currentOwner() || !ta.isConnected) { hideList(); return; }
     query = M.semiQuery(ta.value, ta.selectionStart);
     if (!query) { hideList(); return; }
-    const all = messageCommands(projectId());
+    const pid = projectId();
+    const all = messageCommands(pid, hostID);
     if (!all) { // first use before the read finished: show when it lands
-      const want = ta.value;
-      loadMessageCommands(projectId()).then(() => { if (ta.value === want) lookup(); }).catch(() => {});
+      if (fromLoad) { hideList(); return; }
+      const want = ta.value, caret = ta.selectionStart;
+      loadMessageCommands(pid, hostID).then(() => {
+        if (gen !== lookupSeq || !ta.isConnected || document.activeElement !== ta || !currentOwner()) return;
+        if (ta.value === want && ta.selectionStart === caret) lookup(true);
+      }).catch(() => {});
       return;
     }
     // FT137-04: with no message commands yet, offer what this page's history
     // says the user keeps sending; picking one opens the new form, it never
     // inserts or sends.
+    rememberHistory();
+    const historyList = historyKey ? hostHistory(historyKey).list : new Map();
     shown = all.length ? M.matchSnippets(all, query.q).slice(0, 8)
-      : M.messageSuggestions(hostHistory().list, { existing: all }).map((s) => ({ ...s, suggested: true })).slice(0, 8);
+      : M.messageSuggestions(historyList, { existing: all }).map((s) => ({ ...s, suggested: true })).slice(0, 8);
     sel = 0;
     showList();
   }
@@ -335,7 +385,13 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
     if (nav && ta.value !== nav.value) nav = null;
     lookup();
   });
-  ta.addEventListener('blur', () => setTimeout(hideList, 100));
+  ta.addEventListener('focus', () => {
+    if (blurTimer && typeof clearTimeout === 'function') { clearTimeout(blurTimer); blurTimer = 0; }
+  });
+  ta.addEventListener('blur', () => {
+    lookupSeq++;
+    blurTimer = setTimeout(() => { blurTimer = 0; hideList(); }, 100);
+  });
 
   return {
     keydown(e) {
@@ -343,6 +399,8 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const prevSel = sel; sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + shown.length) % shown.length; updateSelection(prevSel, sel); return true; }
         if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') { e.preventDefault(); pick(sel); return true; }
         if (e.key === 'Escape') { e.preventDefault(); hideList(); return true; }
+      } else if (e.key === 'Escape') {
+        lookupSeq++;
       }
       if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.ctrlKey && !e.metaKey) return recall(e);
       // ⌥↩ is a newline, except right after a multi-send: then it sends this

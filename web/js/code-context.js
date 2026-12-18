@@ -266,6 +266,9 @@ export async function preparePins(pins) {
 export function addQuote(termId, quote) {
   const p = paneOf(termId);
   if (!validPane(p)) { toast('引用要放进一个可见的 Agent 输入框', 'warn'); return false; }
+  if (p.chat?.active && quote?.kind !== 'restored' && typeof p.chat.addQuoteChip === 'function') {
+    return !!p.chat.addQuoteChip(quote);
+  }
   ensureStylesheet('code-context', asset('/css/code-context.css'));
   if (!contexts.addQuote(scopeOf(p), quote)) { toast(`一条消息最多带 ${MAX_CODE_CONTEXTS} 段引用，先发送或删掉一些`, 'warn'); return false; }
   ensureComposer?.(termId);
@@ -280,6 +283,14 @@ const quoteTargets = (p) => contextTerminals(app.ui.ctx).map((t) => paneOf(t.id)
 // another Agent of the context instead. A code reference that becomes a pin
 // there is re-taken against that Agent's directory (its @path is relative).
 function moveReference(entry, to) {
+  if (entry?.quote && to?.chat?.active && typeof to.chat.addQuoteChip === 'function') {
+    if (!contexts.isPinned(entry)) { toast('没有改发：引用已经变了', 'warn'); return; }
+    if (!to.chat.addQuoteChip(entry.quote)) return;
+    contexts.unpin(entry);
+    grantPageTo(to, entry.quote.tab, entry.quote.ws);
+    renderCodeContexts();
+    return;
+  }
   const moved = contexts.move(entry, scopeOf(to));
   if (!moved) { toast(`没有改发：引用已经变了，或「${to.label()}」已带 ${MAX_CODE_CONTEXTS} 段引用`, 'warn'); return; }
   // A web quote moved to another Agent hands it the page too (AG-12).

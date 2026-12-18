@@ -19,7 +19,7 @@ function section(source, start, end) {
 function deferred() { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j; }); return { promise, resolve, reject }; }
 const tick = () => new Promise(setImmediate);
 
-export function createMultisendPage() {
+export function createMultisendPage(opts = {}) {
   const dom = createDOM(), { document, window, Node, storage } = dom;
   document.head = document.createElement('head'); document.append(document.head);
   window.localStorage = storage;
@@ -52,7 +52,7 @@ export function createMultisendPage() {
     parts.forEach(append); return node;
   }
   let host = 'host-a', picker;
-  const identities = new Map(), notices = [], views = [], sends = [];
+  const identities = new Map(), notices = [], views = [], sends = [], queues = [], focusedTerms = [];
   const handlers = new Map(), posts = [], gates = [];
   const bus = {
     on(type, fn) { if (!handlers.has(type)) handlers.set(type, new Set()); handlers.get(type).add(fn); return () => handlers.get(type).delete(fn); },
@@ -66,10 +66,15 @@ export function createMultisendPage() {
     h, document, window, Node, Event, bus, app, hostIdentity, HostScopedMap,
     activeHostID: () => host, paneOf: (id, hostID = host) => panes.get(hostID + ':' + id),
     cliLabel: x => x || 'Codex', icon: () => '', asset: x => x,
-    composerAddons: addons, openQueue() {}, targetCwd: () => '/synthetic', focusTerminal() {},
-    messageCommands: () => [], loadMessageCommands: async () => [], saveMessageSuggestion() {},
+    composerAddons: addons,
+    openQueue: (run, qOpts) => queues.push({ run, opts: qOpts }),
+    targetCwd: () => '/synthetic',
+    focusTerminal: (term) => focusedTerms.push(term),
+    messageCommands: opts.messageCommands || (() => []),
+    loadMessageCommands: opts.loadMessageCommands || (async () => []),
+    saveMessageSuggestion() {},
     stateLabel: () => '', M: multi, displayName: x => x, deliverableAgents, targetKey, keyTerminal,
-    preview: delivery.preview, setTimeout,
+    preview: delivery.preview, setTimeout, clearTimeout,
     contextMenu(_x, _y, items) {
       picker = { items, style: {}, getBoundingClientRect: () => ({ height: 20 }) }; return picker;
     },
@@ -125,7 +130,7 @@ export function createMultisendPage() {
     });
     return { perform, currentSendOwner };
   }
-  return { app, posts, storage, mount, performFor, notices, views, sends,
+  return { app, posts, storage, mount, performFor, notices, views, sends, queues, focusedTerms, document, bus,
     history: id => multi.loadHistory(storage, multi.historyKey(id)),
     setIdentity: (id, identity) => identities.set(id, identity),
     async waitForPosts(count) { for (let i = 0; i < 20 && posts.length !== count; i++) await tick(); assert.equal(posts.length, count); },
