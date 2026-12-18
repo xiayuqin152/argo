@@ -1315,6 +1315,45 @@ func TestHostEpochLinearizesStaleCallbacksAndLateOpen(t *testing.T) {
 			t.Fatalf("late hs1 open completion regressed hs2 stats: %+v, want State=ready Conns=4", info)
 		}
 	})
+
+	t.Run("same_epoch_reopen_from_error_and_mac_opening_stats_transitions", func(t *testing.T) {
+		e := newEnv(t)
+		m := newWiredChannelManager(t, e)
+		replyOK := func(r request) map[string]any { return map[string]any{"result": map[string]any{}, "effect": "L0"} }
+		hs1 := e.host(replyOK)
+
+		openTestToMacChannel(t, e, m, "web", 3055)
+		sendChannelStats(t, hs1.conn, channel.Stats{Name: "web", State: "error", LastError: "transient"})
+		waitFor(t, func() bool {
+			list := m.List()
+			return len(list) == 1 && list[0].State == "error"
+		})
+
+		// Reopening on the same host epoch must transition back from "error" to "ready".
+		info, err := m.Open(context.Background(), channel.Spec{Name: "web", Kind: channel.ToMac, Port: 3055})
+		if err != nil || info.State != "ready" {
+			t.Fatalf("same-epoch reopen from error = (%+v, %v), want State=ready", info, err)
+		}
+
+		// Mac-reported State="opening" on an already-open channel must still transition
+		// to "disconnected" on disconnect and "restoring" on reconnect.
+		sendChannelStats(t, hs1.conn, channel.Stats{Name: "web", State: "opening"})
+		waitFor(t, func() bool {
+			list := m.List()
+			return len(list) == 1 && list[0].State == "opening"
+		})
+		hs1.conn.CloseNow()
+		waitFor(t, func() bool {
+			list := m.List()
+			return !e.hub.Connected() && len(list) == 1 && list[0].State == "disconnected"
+		})
+		hs2 := e.host(replyOK)
+		defer hs2.conn.CloseNow()
+		waitFor(t, func() bool {
+			list := m.List()
+			return len(list) == 1 && list[0].State == "restoring"
+		})
+	})
 }
 
 type gatedEpochMac struct {

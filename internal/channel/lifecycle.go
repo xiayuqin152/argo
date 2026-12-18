@@ -162,7 +162,7 @@ func (m *Manager) HostChanged(connected bool) {
 		} else {
 			if !liveHost {
 				for _, l := range m.open {
-					if l.info.State == "opening" {
+					if l.opening {
 						continue
 					}
 					l.stateEpoch = 0
@@ -177,7 +177,7 @@ func (m *Manager) HostChanged(connected bool) {
 		hasEpoch = true
 	}
 	for _, l := range m.open {
-		if l.info.State == "opening" {
+		if l.opening {
 			continue
 		}
 		if connected {
