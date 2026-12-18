@@ -144,9 +144,29 @@ class PrivacyCheckTest(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 pc.main(["--root", tmp, "--range", f"{base}....HEAD"])
 
-            # Reset index/worktree to clean branch off base for gitlink, rename, and --right-only checks.
+            # Single-ref arguments without '..' or '...' must be rejected rather than
+            # silently scanning stale blobs or crashing with missing-blob errors.
+            for bad_range in ("HEAD~1", "HEAD", base, ""):
+                with self.subTest(bad_range=bad_range, kind="added-file"):
+                    with self.assertRaises(ValueError):
+                        pc.main(["--root", tmp, "--range", bad_range])
+
+            # Reset index/worktree to clean branch off base for modified-file, gitlink, rename, and --right-only checks.
             git("reset", "--hard", base)
-            git("checkout", "-b", "clean-branch")
+
+            # Also verify single-ref rejection when HEAD modifies an existing tracked file with a leak.
+            git("checkout", "-b", "modify-leak", base)
+            with open(os.path.join(tmp, "a.txt"), "w") as f:
+                f.write("base\nleak 10.20.30.40\n")
+            git("add", "a.txt")
+            git("commit", "-m", "modify a.txt with leak")
+            self.assertEqual(pc.main(["--root", tmp, "--range", "HEAD~1..HEAD"]), 1)
+            for bad_range in ("HEAD~1", "HEAD", base):
+                with self.subTest(bad_range=bad_range, kind="modified-file"):
+                    with self.assertRaises(ValueError):
+                        pc.main(["--root", tmp, "--range", bad_range])
+
+            git("checkout", "-b", "clean-branch", base)
             git("update-index", "--add", "--cacheinfo", f"160000,{base},vendor/submod")
             git("commit", "-m", "add clean gitlink")
             self.assertEqual(pc.main(["--root", tmp, "--range", f"{base}..HEAD"]), 0)

@@ -378,7 +378,9 @@ def scan_range(root, rev_range, words):
     elif ".." in rev_range:
         head_ref = rev_range.split("..", 1)[1] or "HEAD"
     else:
-        head_ref = rev_range
+        raise ValueError(
+            f"--range requires an explicit commit range (A..B or A...B), got {rev_range!r}"
+        )
     head = git("rev-parse", "--verify", f"{head_ref}^{{commit}}", root=root).decode("utf-8").strip()
     raw = git("diff", "--raw", "--no-abbrev", "--diff-filter=ACMRT", "-z", rev_range, root=root)
     tokens = raw.decode("utf-8", errors="replace").split("\0")
@@ -441,7 +443,7 @@ def main(argv=None):
     words = private_words(args.root)
     if args.staged:
         hits = scan_staged(args.root, words)
-    elif args.rev_range:
+    elif args.rev_range is not None:
         hits = scan_range(args.root, args.rev_range, words)
     else:
         hits = scan_tracked(args.root, words)

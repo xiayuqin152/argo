@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Exercise the Linux release entry point and installer with an offline builder."""
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -157,6 +160,93 @@ class BuildLinuxReleaseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 42, result.stderr)
         self.assertIn("mock arm64 build failed", result.stderr)
         self.assertEqual({path.name: path.read_bytes() for path in self.output.iterdir()}, previous)
+
+    def _make_portable_bin(self, *, with_shasum: bool) -> tuple[Path, Path, Path]:
+        bin_dir = self.root / ("portable-shasum-bin" if with_shasum else "portable-py-bin")
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        for tool in ("dirname", "mkdir", "mktemp", "rm", "sed", "chmod", "cut"):
+            src = shutil.which(tool)
+            self.assertIsNotNone(src, f"missing host tool {tool}")
+            dst = bin_dir / tool
+            if not dst.exists():
+                dst.symlink_to(src)
+        py_dst = bin_dir / "python3"
+        if not py_dst.exists():
+            py_dst.symlink_to(sys.executable)
+
+        mv_log = self.root / f"mv-{bin_dir.name}.log"
+        bsd_mv = bin_dir / "mv"
+        bsd_mv.write_text(
+            f"""#!/bin/bash
+printf '%s\\n' "$*" >> "{mv_log}"
+for arg in "$@"; do
+    if [ "$arg" = "-T" ]; then
+        echo "mv: illegal option -- T" >&2
+        exit 64
+    fi
+done
+echo "unexpected mv invocation" >&2
+exit 65
+""",
+            encoding="utf-8",
+        )
+        bsd_mv.chmod(bsd_mv.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        shasum_log = self.root / f"shasum-{bin_dir.name}.log"
+        if with_shasum:
+            shasum = bin_dir / "shasum"
+            shasum.write_text(
+                f"""#!/bin/bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "{shasum_log}"
+[ "$1" = "-a" ] && [ "$2" = "256" ]
+"{sys.executable}" -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest() + "  -")'
+""",
+                encoding="utf-8",
+            )
+            shasum.chmod(shasum.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return bin_dir, shasum_log, mv_log
+
+    def test_portable_without_gnu_sha256sum_and_mv_t(self):
+        for with_shasum in (True, False):
+            with self.subTest(with_shasum=with_shasum):
+                if self.output.exists():
+                    shutil.rmtree(self.output)
+                bin_dir, shasum_log, mv_log = self._make_portable_bin(with_shasum=with_shasum)
+                out_arg = f"{self.output.name}/" if with_shasum else self.output.name
+                result = self.invoke(out_arg, VERSION, "5247", COMMIT, PATH=str(bin_dir))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(mv_log.exists(), "portable rename must not invoke mv -T")
+                if with_shasum:
+                    self.assertEqual(len(shasum_log.read_text(encoding="utf-8").splitlines()), 2)
+
+                hashes = {
+                    arch: hashlib.sha256((self.output / f"argo-linux-{arch}").read_bytes()).hexdigest()
+                    for arch in ("amd64", "arm64")
+                }
+                manifest = json.loads((self.output / "argo-linux.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["sha256"], hashes)
+                installer = (self.output / "argo-install.sh").read_text(encoding="utf-8")
+                for arch, digest in hashes.items():
+                    self.assertIn(f"{arch}_sha256='{digest}'", installer)
+
+                # Non-empty destination must still be refused without merging or leaking staging dirs.
+                before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+                conflict = self.invoke(out_arg, VERSION, "5248", COMMIT, PATH=str(bin_dir))
+                self.assertNotEqual(conflict.returncode, 0)
+                self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, before)
+                self.assertEqual(list(self.output.parent.glob(".argo-linux-release.*")), [])
+
+
+def load_tests(loader, standard_tests, pattern):
+    """Also execute scripts/build_tailcat_test.py when Makefile's check-scripts runs this module."""
+    sibling = Path(__file__).resolve().with_name("build_tailcat_test.py")
+    if sibling.is_file():
+        spec = importlib.util.spec_from_file_location("build_tailcat_test", sibling)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        standard_tests.addTests(loader.loadTestsFromModule(mod))
+    return standard_tests
 
 
 if __name__ == "__main__":
