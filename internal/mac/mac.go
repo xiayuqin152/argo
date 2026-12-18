@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -206,11 +207,12 @@ type Hub struct {
 	// cbMu guards the ordered per-Hub callback queue and on-demand worker that
 	// serializes HostChanged, ChannelStats, and RevokeChannels off serveHost's
 	// WebSocket read goroutine. Never nest cbMu and mu.
-	cbMu      sync.Mutex
-	cbQueue   []hostCallback
-	cbRunning bool
-	cbClosed  bool
-	cbDone    chan struct{}
+	cbMu          sync.Mutex
+	cbQueue       []hostCallback
+	cbRunning     bool
+	cbClosed      bool
+	cbDone        chan struct{}
+	cbActiveEpoch atomic.Uint64
 
 	mu        sync.Mutex
 	host      *host
@@ -357,10 +359,17 @@ func (h *Hub) RequestEpoch(ctx context.Context, op string, args any) (json.RawMe
 	return reply.Result, reply.hostEpoch, nil
 }
 
-func (h *Hub) HostEpoch() uint64 {
+func (h *Hub) CurrentHostEpoch() (uint64, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.hostEpoch
+	if h.closed || h.host == nil {
+		return h.hostEpoch, false
+	}
+	return h.host.epoch, true
+}
+
+func (h *Hub) ActiveCallbackEpoch() uint64 {
+	return h.cbActiveEpoch.Load()
 }
 
 // CheckArgs decodes the params of op and checks every argument.

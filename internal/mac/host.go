@@ -329,8 +329,11 @@ func (h *Hub) runCallback(cb hostCallback) {
 	case cbHostConnected:
 		h.mu.Lock()
 		mine := !h.closed && h.host == cb.hs
+		epoch := cb.hs.epoch
 		h.mu.Unlock()
 		if mine && h.opts.HostChanged != nil {
+			h.cbActiveEpoch.Store(epoch)
+			defer h.cbActiveEpoch.Store(0)
 			h.opts.HostChanged(true)
 		}
 	case cbHostDisconnected:
@@ -338,13 +341,17 @@ func (h *Hub) runCallback(cb hostCallback) {
 		disconnected := !h.closed && h.host == nil
 		h.mu.Unlock()
 		if disconnected && h.opts.HostChanged != nil {
+			h.cbActiveEpoch.Store(0)
 			h.opts.HostChanged(false)
 		}
 	case cbChannelStats:
 		h.mu.Lock()
 		mine := !h.closed && h.host == cb.hs
+		epoch := cb.hs.epoch
 		h.mu.Unlock()
 		if mine && h.opts.ChannelStats != nil {
+			h.cbActiveEpoch.Store(epoch)
+			defer h.cbActiveEpoch.Store(0)
 			h.opts.ChannelStats(cb.stats)
 		}
 	case cbRevokeChannels:

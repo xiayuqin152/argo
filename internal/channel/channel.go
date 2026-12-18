@@ -58,7 +58,8 @@ type Mac interface {
 
 type hostEpochMac interface {
 	RequestEpoch(ctx context.Context, op string, args any) (json.RawMessage, uint64, error)
-	HostEpoch() uint64
+	CurrentHostEpoch() (epoch uint64, connected bool)
+	ActiveCallbackEpoch() uint64
 }
 
 // Channel kinds.
@@ -551,8 +552,15 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 					return Info{}, control.Disconnected("通道授权已撤销")
 				}
 				m.mu.Lock()
-				l.info.State = "ready"
-				l.readyEpoch = reopenEpoch
+				if m.closed {
+					m.mu.Unlock()
+					return Info{}, errors.New("Argo 正在停止")
+				}
+				if m.open[s.Name] != l || reopen.Err() != nil {
+					m.mu.Unlock()
+					return Info{}, control.Disconnected("通道授权已撤销")
+				}
+				m.setOpenedStateLocked(l, reopenEpoch)
 				info = m.snapshot(l)
 				m.mu.Unlock()
 			}
@@ -640,8 +648,11 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 		m.mu.Unlock()
 		return fail(errors.New("Argo 正在停止"))
 	}
-	l.info.State = "ready"
-	l.readyEpoch = openEpoch
+	if m.open[s.Name] != l || ctx.Err() != nil {
+		m.mu.Unlock()
+		return fail(&control.Error{Msg: "通道打开已取消（权限已撤销或调用方断开）", Code: control.CodeDisconnected})
+	}
+	m.setOpenedStateLocked(l, openEpoch)
 	m.mu.Unlock()
 	saveAttempted = true
 	if err := m.save(); err != nil {
@@ -651,6 +662,24 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.snapshot(l), nil
+}
+
+func (m *Manager) setOpenedStateLocked(l *live, openEpoch uint64) {
+	if em, ok := m.opts.Mac.(hostEpochMac); ok {
+		curEpoch, liveHost := em.CurrentHostEpoch()
+		if !liveHost {
+			l.readyEpoch = 0
+			l.info.State = "disconnected"
+			return
+		}
+		if curEpoch > openEpoch {
+			l.readyEpoch = openEpoch
+			l.info.State = "restoring"
+			return
+		}
+	}
+	l.readyEpoch = openEpoch
+	l.info.State = "ready"
 }
 
 // Close ends a channel: listeners and live connections close and the

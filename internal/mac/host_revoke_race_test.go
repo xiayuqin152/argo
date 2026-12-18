@@ -1107,3 +1107,169 @@ func TestHostReplacementDuringRevokeAndUpdateRollbackDoesNotDeadlock(t *testing.
 	}
 }
 
+func TestHostEpochLinearizesStaleCallbacksAndLateOpen(t *testing.T) {
+	t.Run("stale_disconnect_paused_before_manager_lock_preserves_new_host_ready", func(t *testing.T) {
+		e := newEnv(t)
+		m := newWiredChannelManager(t, e)
+
+		inDisconnect := make(chan struct{})
+		releaseDisconnect := make(chan struct{})
+		var gateOnce, relOnce sync.Once
+		defer relOnce.Do(func() { close(releaseDisconnect) })
+
+		e.hub.opts.HostChanged = func(connected bool) {
+			if !connected {
+				gateOnce.Do(func() {
+					close(inDisconnect)
+					<-releaseDisconnect
+				})
+			}
+			m.HostChanged(connected)
+		}
+
+		replyOK := func(r request) map[string]any { return map[string]any{"result": map[string]any{}, "effect": "L0"} }
+		hs1 := e.host(replyOK)
+		hs1.conn.CloseNow()
+		select {
+		case <-inDisconnect:
+		case <-time.After(5 * time.Second):
+			t.Fatal("hs1 disconnect callback never entered")
+		}
+
+		// Connect hs2 and open "web" directly on hs2 BEFORE hs1's paused
+		// HostChanged(false) acquires m.mu.
+		hs2 := e.host(replyOK)
+		defer hs2.conn.CloseNow()
+		openTestToMacChannel(t, e, m, "web", 3050)
+
+		relOnce.Do(func() { close(releaseDisconnect) })
+		e.hub.waitCallbacks()
+
+		list := m.List()
+		if len(list) != 1 || list[0].State != "ready" {
+			t.Fatalf("stale HostChanged(false) + queued HostChanged(true) demoted hs2-confirmed channel: %+v", list)
+		}
+	})
+
+	t.Run("stale_stats_paused_before_manager_lock_ignored_for_new_host", func(t *testing.T) {
+		e := newEnv(t)
+		m := newWiredChannelManager(t, e)
+
+		inStats := make(chan struct{})
+		releaseStats := make(chan struct{})
+		var gateOnce, relOnce sync.Once
+		defer relOnce.Do(func() { close(releaseStats) })
+
+		e.hub.opts.ChannelStats = func(stats []channel.Stats) {
+			gateOnce.Do(func() {
+				close(inStats)
+				<-releaseStats
+			})
+			m.UpdateStats(stats)
+		}
+
+		replyOK := func(r request) map[string]any { return map[string]any{"result": map[string]any{}, "effect": "L0"} }
+		hs1 := e.host(replyOK)
+		openTestToMacChannel(t, e, m, "web", 3051)
+		sendChannelStats(t, hs1.conn, channel.Stats{Name: "web", State: "error", LastError: "stale-hs1-err"})
+		select {
+		case <-inStats:
+		case <-time.After(5 * time.Second):
+			t.Fatal("hs1 ChannelStats never entered")
+		}
+
+		// Replace hs1 with hs2 and reopen/open a second channel on hs2 while hs1's
+		// UpdateStats is still paused before m.mu.
+		hs2 := e.host(replyOK)
+		defer hs2.conn.CloseNow()
+		hs1.conn.CloseNow()
+		openTestToMacChannel(t, e, m, "fresh", 3052)
+
+		relOnce.Do(func() { close(releaseStats) })
+		e.hub.waitCallbacks()
+
+		list := m.List()
+		byName := map[string]channel.Info{}
+		for _, c := range list {
+			byName[c.Name] = c
+		}
+		if byName["fresh"].State != "ready" || byName["fresh"].LastError != "" {
+			t.Fatalf("fresh channel opened on hs2 corrupted by stale hs1 stats: %+v", byName["fresh"])
+		}
+		if byName["web"].State != "restoring" || byName["web"].LastError != "" {
+			t.Fatalf("pre-existing channel corrupted by stale hs1 stats: %+v", byName["web"])
+		}
+	})
+
+	t.Run("open_reply_from_old_host_after_replacement_lands_in_restoring", func(t *testing.T) {
+		e := newEnv(t)
+		inCall := make(chan struct{})
+		releaseCall := make(chan struct{})
+		var gateOnce, relOnce sync.Once
+		defer relOnce.Do(func() { close(releaseCall) })
+
+		wrapped := &gatedEpochMac{
+			Hub:   e.hub,
+			after: func() { gateOnce.Do(func() { close(inCall); <-releaseCall }) },
+		}
+		m, err := channel.New(channel.Options{
+			Dir:       filepath.Join(t.TempDir(), "channels"),
+			Mac:       wrapped,
+			Connected: e.hub.Connected,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.Shutdown)
+		e.hub.opts.Channels = m.List
+		e.hub.opts.ChannelStats = m.UpdateStats
+		e.hub.opts.HostChanged = m.HostChanged
+		e.hub.opts.RevokeChannels = m.Revoke
+
+		replyOK := func(r request) map[string]any { return map[string]any{"result": map[string]any{}, "effect": "L0"} }
+		hs1 := e.host(replyOK)
+
+		openDone := make(chan channel.Info, 1)
+		go func() {
+			info, err := m.Open(context.Background(), channel.Spec{Name: "web", Kind: channel.ToMac, Port: 3053})
+			if err != nil {
+				t.Errorf("Open failed: %v", err)
+			}
+			openDone <- info
+		}()
+
+		select {
+		case <-inCall:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Open never finished RequestEpoch on hs1")
+		}
+
+		// Replace hs1 with hs2 and let cbHostConnected(hs2) finish while Open is
+		// still paused between RequestEpoch(hs1) and m.mu.Lock().
+		hs2 := e.host(replyOK)
+		defer hs2.conn.CloseNow()
+		hs1.conn.CloseNow()
+		e.hub.waitCallbacks()
+
+		relOnce.Do(func() { close(releaseCall) })
+		info := <-openDone
+		if info.State != "restoring" {
+			t.Fatalf("channel confirmed only on replaced hs1 reported State=%q, want restoring", info.State)
+		}
+	})
+}
+
+type gatedEpochMac struct {
+	*Hub
+	after func()
+}
+
+func (g *gatedEpochMac) RequestEpoch(ctx context.Context, op string, args any) (json.RawMessage, uint64, error) {
+	res, ep, err := g.Hub.RequestEpoch(ctx, op, args)
+	if err == nil && op == "channel.open" && g.after != nil {
+		g.after()
+	}
+	return res, ep, err
+}
+
+
