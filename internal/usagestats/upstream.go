@@ -132,7 +132,8 @@ func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstError
 	byCLI, byModel, byKind := map[string]*upstreamAccum{}, map[string]*upstreamAccum{}, map[string]*upstreamAccum{}
 	var totalRequests int64
 	totalErrors := 0
-	hourStart := now.Truncate(time.Hour).Add(-23 * time.Hour)
+	curHour := now.Add(-time.Duration(now.Minute())*time.Minute - time.Duration(now.Second())*time.Second - time.Duration(now.Nanosecond()))
+	hourStart := curHour.Add(-23 * time.Hour)
 	hourly := make([]UpstreamHour, 24)
 	for i := range hourly {
 		hourly[i] = UpstreamHour{At: hourStart.Add(time.Duration(i) * time.Hour), ByKind: map[string]int{}}

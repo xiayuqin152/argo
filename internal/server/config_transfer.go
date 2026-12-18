@@ -501,7 +501,9 @@ func (s *Server) switchesSection() configSection {
 					case "tps":
 						var g tpsmeter.GatewaySettings
 						if err = json.Unmarshal(e.Value, &g); err == nil {
-							err = tpsmeter.SaveGatewaySettings(g)
+							if err = tpsmeter.SaveGatewaySettings(g); err == nil {
+								s.TPS.SetGatewaySettings(g)
+							}
 						}
 					case "heal":
 						var rules []heal.Rule

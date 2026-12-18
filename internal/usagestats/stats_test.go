@@ -347,6 +347,97 @@ func TestRangeSelectsLocalCalendarDays(t *testing.T) {
 	}
 }
 
+func TestRangeOutOfRetentionAndEmptyIntervals(t *testing.T) {
+	base := t.TempDir()
+	claude, codex := filepath.Join(base, "claude"), filepath.Join(base, "codex")
+	cf := filepath.Join(claude, "projects", "-work", "s1.jsonl")
+	// fixedNow is 2026-11-02 12:00 +08:00; 31-day retention starts at 2026-10-03.
+	writeFile(t, cf,
+		claudeRecord("earliest", "2026-10-03T10:00:00+08:00", "/work/proj-a", "claude-sonnet-4-5-20250929", 1000, 500, 0, 0)+
+			claudeRecord("second", "2026-10-04T10:00:00+08:00", "/work/elsewhere", "claude-sonnet-4-5-20250929", 200, 100, 0, 0)+
+			claudeRecord("today", "2026-11-02T10:00:00+08:00", "/work/proj-a", "claude-sonnet-4-5-20250929", 300, 50, 0, 0),
+	)
+	config := filepath.Join(base, "config.json")
+	writeFile(t, config, `{"usage":{"currency":"USD","pricing":{"claude-sonnet-4-5":{"input":3,"output":15}}}}`)
+
+	svc := newTestService(t, claude, codex, config)
+	defer svc.Close()
+	scan(t, svc)
+	loc := fixedNow().Location()
+
+	assertEmpty := func(name string, got Summary) {
+		t.Helper()
+		if got.Days != 0 || got.FirstDay != "" || got.TodayDate != "2026-11-02" || len(got.Daily) != 0 {
+			t.Fatalf("%s: span = days:%d firstDay:%q todayDate:%q daily:%d", name, got.Days, got.FirstDay, got.TodayDate, len(got.Daily))
+		}
+		if got.Totals != (Bucket{}) || got.Today != (Bucket{}) {
+			t.Fatalf("%s: totals=%+v today=%+v, want zero buckets", name, got.Totals, got.Today)
+		}
+		if len(got.ByCLI) != 0 || len(got.ByModel) != 0 || len(got.ByWorkspace) != 0 || len(got.ByAgent) != 0 || len(got.ByOther) != 0 {
+			t.Fatalf("%s: non-empty rankings cli=%d model=%d ws=%d agent=%d other=%d", name, len(got.ByCLI), len(got.ByModel), len(got.ByWorkspace), len(got.ByAgent), len(got.ByOther))
+		}
+	}
+
+	// Wholly before retention (must not fabricate earliest day's usage).
+	assertEmpty("before-retention", svc.Range(
+		time.Date(2026, 9, 1, 0, 0, 0, 0, loc),
+		time.Date(2026, 9, 2, 0, 0, 0, 0, loc),
+	))
+	assertEmpty("ending-at-earliest-midnight", svc.RangeWithin(
+		time.Date(2026, 10, 1, 0, 0, 0, 0, loc),
+		time.Date(2026, 10, 3, 0, 0, 0, 0, loc),
+		[]string{"/work/proj-a"},
+	))
+	// Pre-1970 / zero times must not wrap uint32 day numbers.
+	assertEmpty("pre-1970", svc.Range(
+		time.Time{},
+		time.Date(1969, 12, 31, 12, 0, 0, 0, loc),
+	))
+	// Wholly in the future.
+	assertEmpty("future-next-day", svc.Range(
+		time.Date(2026, 11, 3, 0, 0, 0, 0, loc),
+		time.Date(2026, 11, 4, 0, 0, 0, 0, loc),
+	))
+	assertEmpty("future-far", svc.Range(
+		time.Date(2026, 11, 10, 0, 0, 0, 0, loc),
+		time.Date(2026, 11, 11, 0, 0, 0, 0, loc),
+	))
+	// Empty and inverted half-open ranges.
+	midnight := time.Date(2026, 11, 2, 0, 0, 0, 0, loc)
+	noon := time.Date(2026, 11, 2, 12, 0, 0, 0, loc)
+	assertEmpty("empty-midnight", svc.Range(midnight, midnight))
+	assertEmpty("empty-noon", svc.Range(noon, noon))
+	assertEmpty("inverted", svc.Range(noon, midnight))
+
+	// Partially overlapping retention start returns only [earliest, last].
+	partial := svc.Range(
+		time.Date(2026, 9, 25, 0, 0, 0, 0, loc),
+		time.Date(2026, 10, 5, 0, 0, 0, 0, loc),
+	)
+	if partial.Days != 2 || partial.FirstDay != "2026-10-03" || len(partial.Daily) != 2 ||
+		partial.Daily[0].Date != "2026-10-03" || partial.Daily[1].Date != "2026-10-04" ||
+		partial.Totals.Input != 1200 || partial.Totals.Output != 600 || partial.Totals.Requests != 2 || partial.Totals.Cost == nil {
+		t.Fatalf("partial overlap before retention: %+v", partial)
+	}
+
+	// Pre-1970 start extending into retention clamps firstDay to earliest without wraparound.
+	fromZero := svc.Range(time.Time{}, time.Date(2026, 10, 4, 0, 0, 0, 0, loc))
+	if fromZero.Days != 1 || fromZero.FirstDay != "2026-10-03" || len(fromZero.Daily) != 1 ||
+		fromZero.Totals.Input != 1000 || fromZero.Totals.Output != 500 || fromZero.Totals.Cost == nil {
+		t.Fatalf("zero-time start overlapping retention: %+v", fromZero)
+	}
+
+	// Partially overlapping future clamps lastDay to today.
+	futureOverlap := svc.Range(
+		time.Date(2026, 11, 2, 0, 0, 0, 0, loc),
+		time.Date(2026, 11, 5, 0, 0, 0, 0, loc),
+	)
+	if futureOverlap.Days != 1 || futureOverlap.FirstDay != "2026-11-02" || len(futureOverlap.Daily) != 1 ||
+		futureOverlap.Totals.Input != 300 || futureOverlap.Totals.Output != 50 || futureOverlap.Totals.Cost == nil {
+		t.Fatalf("partial overlap into future: %+v", futureOverlap)
+	}
+}
+
 func TestCodexTokenCountWithoutSplitUsesTotal(t *testing.T) {
 	base := t.TempDir()
 	claude, codex := filepath.Join(base, "claude"), filepath.Join(base, "codex")

@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"loom/internal/paths"
 	"loom/internal/quickcommands"
 	"loom/internal/tpsmeter"
+	"loom/internal/usagestats"
 	"loom/internal/worktreesetup"
 )
 
@@ -1286,5 +1288,98 @@ func TestConfigTransferOverwriteFalsePreservesSecretEntriesAndChecksConflict(t *
 	}
 	if wt, _, _ := worktreesetup.LoadConfig(f.a); wt.Init != "make clean-init" {
 		t.Fatalf("overwrite=true did not replace worktreeSetup: %+v", wt)
+	}
+}
+
+func TestConfigImportUpdatesLiveTPSGatewaySettings(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer badSrv.Close()
+
+	gw := tpsmeter.NewGateway(tpsmeter.GatewaySettings{}, badSrv.Client(), nil)
+	healthChanges := 0
+	gw.HealthChanged = func() { healthChanges++ }
+	tpsSvc := tpsmeter.New(tpsmeter.Options{
+		Gateway: gw,
+		Homes:   func() []usagestats.Home { return nil },
+	})
+	t.Cleanup(tpsSvc.Close)
+
+	e := newHandlerEnv(t, New, tpsSvc)
+	e.s.TPS = tpsSvc
+
+	importTPS := func(url string, overwrite bool) {
+		t.Helper()
+		entry, err := entryOf("tps", "TPS 网关校准", tpsmeter.GatewaySettings{MetricsURL: url})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := configxfer.Machine{
+			Host:     "other-host",
+			Sections: map[string][]configxfer.Entry{"switches": {entry}},
+		}
+		var prev struct {
+			Sections []previewSection `json:"sections"`
+		}
+		e.api(http.MethodPost, "/api/config/import/preview", map[string]any{"machine": m}, &prev)
+		if len(prev.Sections) != 1 || prev.Sections[0].ID != "switches" {
+			t.Fatalf("preview sections: %+v", prev.Sections)
+		}
+		var res importResult
+		e.api(http.MethodPost, "/api/config/import", map[string]any{
+			"machine": m,
+			"apply":   map[string]any{"switches": map[string]bool{"overwrite": overwrite}},
+			"tokens":  map[string]string{"switches": prev.Sections[0].Token},
+		}, &res)
+		if len(res.Results) != 1 || res.Results[0].Status != "done" || len(res.Results[0].Applied) != 1 || res.Results[0].Applied[0] != "tps" {
+			t.Fatalf("import result: %+v", res.Results)
+		}
+	}
+
+	getSettings := func() tpsmeter.GatewaySettings {
+		t.Helper()
+		var got tpsmeter.GatewaySettings
+		e.api(http.MethodGet, "/api/tps/settings", nil, &got)
+		return got
+	}
+
+	// 1. Live gateway starts empty; importing switches/tps immediately updates GET /api/tps/settings.
+	if got := getSettings(); got.MetricsURL != "" {
+		t.Fatalf("initial /api/tps/settings = %+v, want empty", got)
+	}
+	const importedURL = "https://gw.example.com/metrics"
+	importTPS(importedURL, false)
+	if got := getSettings(); got.MetricsURL != importedURL {
+		t.Fatalf("live /api/tps/settings after import = %+v, want %q", got, importedURL)
+	}
+	if disk, err := tpsmeter.LoadGatewaySettings(); err != nil || disk.MetricsURL != importedURL {
+		t.Fatalf("disk settings after import = %+v err=%v", disk, err)
+	}
+
+	// 2. Point live gateway at a failing endpoint so a health warning is active, then overwrite via import.
+	var putOut tpsmeter.GatewaySettings
+	e.api(http.MethodPut, "/api/tps/settings", tpsmeter.GatewaySettings{MetricsURL: badSrv.URL + "/metrics"}, &putOut)
+	gw.Speeds(t.Context())
+	if len(gw.HealthWarnings()) != 1 || healthChanges != 1 {
+		t.Fatalf("expected active health warning before import overwrite: warnings=%+v changes=%d", gw.HealthWarnings(), healthChanges)
+	}
+
+	const replacedURL = "https://gw2.example.com/metrics"
+	importTPS(replacedURL, true)
+	if got := getSettings(); got.MetricsURL != replacedURL {
+		t.Fatalf("live /api/tps/settings after overwrite import = %+v, want %q", got, replacedURL)
+	}
+	if warnings := gw.HealthWarnings(); len(warnings) != 0 {
+		t.Fatalf("stale gateway health warning remained after import: %+v", warnings)
+	}
+	if healthChanges != 2 {
+		t.Fatalf("healthChanges = %d, want 2 after import cleared warning", healthChanges)
+	}
+	if disk, err := tpsmeter.LoadGatewaySettings(); err != nil || disk.MetricsURL != replacedURL {
+		t.Fatalf("disk settings after overwrite import = %+v err=%v", disk, err)
 	}
 }

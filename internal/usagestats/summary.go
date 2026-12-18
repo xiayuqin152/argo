@@ -364,30 +364,36 @@ func (s *Service) RangeWithin(from, to time.Time, roots []string) Summary {
 // than the fixed 31-day retention.
 func (s *Service) Range(from, to time.Time) Summary { return s.RangeWithin(from, to, nil) }
 
+func signedDayNumber(t time.Time, loc *time.Location) int64 {
+	y, m, d := t.In(loc).Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix() / 86400
+}
+
 // rangeDays is the local day span of [from,to), clamped to the retention.
+// Empty, inverted, or wholly out-of-retention ranges return (0, 0, 0).
 func (s *Service) rangeDays(from, to time.Time) (uint32, uint32, int) {
-	loc, _, _ := s.zone()
-	first := from.In(loc)
-	// to is exclusive: the last included day is the local day of to-1ns.
-	last := to.Add(-time.Nanosecond).In(loc)
-	firstDay := dayNumber(first, loc)
-	lastDay := dayNumber(last, loc)
-	if lastDay < firstDay {
-		lastDay = firstDay
+	if !from.Before(to) {
+		return 0, 0, 0
 	}
-	now := s.now().In(loc)
-	todayDay := dayNumber(now, loc)
-	earliest := todayDay - uint32(historyDays-1)
+	loc, _, _ := s.zone()
+	firstDay := signedDayNumber(from, loc)
+	// to is exclusive: the last included day is the local day of to-1ns.
+	lastDay := signedDayNumber(to.Add(-time.Nanosecond), loc)
+	todayDay := signedDayNumber(s.now(), loc)
+	earliest := todayDay - int64(historyDays-1)
+	if earliest < 0 {
+		earliest = 0
+	}
 	if firstDay < earliest {
 		firstDay = earliest
 	}
 	if lastDay > todayDay {
 		lastDay = todayDay
 	}
-	if lastDay < firstDay {
-		lastDay = firstDay
+	if firstDay > lastDay {
+		return 0, 0, 0
 	}
-	return firstDay, lastDay, int(lastDay-firstDay) + 1
+	return uint32(firstDay), uint32(lastDay), int(lastDay-firstDay) + 1
 }
 
 // aggregate sums the buckets of [firstDay,lastDay]; keep, when set, admits a
@@ -397,7 +403,13 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 	now := s.now().In(loc)
 	todayDay := dayNumber(now, loc)
 	today := dayString(todayDay)
-	first := dayString(firstDay)
+	if days < 0 || (days > 0 && firstDay > lastDay) {
+		days = 0
+	}
+	first := ""
+	if days > 0 {
+		first = dayString(firstDay)
+	}
 
 	s.mu.RLock()
 	files := s.files
@@ -443,8 +455,10 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 	}
 
 	daily := map[uint32]*accum{}
-	for day := firstDay; day <= lastDay; day++ {
-		daily[day] = &accum{}
+	if days > 0 {
+		for day := firstDay; day <= lastDay; day++ {
+			daily[day] = &accum{}
+		}
 	}
 	total := &accum{}
 	byCLI := map[string]*accum{}
@@ -458,14 +472,17 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 	costOverflow := map[string]bool{}
 	sumOverflow := map[string]bool{}
 
-	paths := make([]string, 0, len(files))
-	for path, st := range files {
-		if st == nil || len(st.Buckets) == 0 {
-			continue
+	var paths []string
+	if days > 0 {
+		paths = make([]string, 0, len(files))
+		for path, st := range files {
+			if st == nil || len(st.Buckets) == 0 {
+				continue
+			}
+			paths = append(paths, path)
 		}
-		paths = append(paths, path)
+		sort.Strings(paths)
 	}
-	sort.Strings(paths)
 	cwdLabels := make(map[string]string, 64)
 	for _, path := range paths {
 		st := files[path]
@@ -666,8 +683,10 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 		out.Pricing.UnpricedModels = append(out.Pricing.UnpricedModels, model)
 	}
 	sort.Strings(out.Pricing.UnpricedModels)
-	for day := firstDay; day <= lastDay; day++ {
-		out.Daily = append(out.Daily, Day{Date: dayString(day), Bucket: daily[day].result()})
+	if days > 0 {
+		for day := firstDay; day <= lastDay; day++ {
+			out.Daily = append(out.Daily, Day{Date: dayString(day), Bucket: daily[day].result()})
+		}
 	}
 	return out
 }
