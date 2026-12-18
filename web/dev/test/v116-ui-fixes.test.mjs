@@ -46,15 +46,18 @@ test('agents.js imports whenText and loopActions renders looping Agent failures 
     toast() {},
   });
 
+  const todayNoon = new Date();
+  todayNoon.setHours(12, 2, 3, 0);
+  const todayStart = new Date(todayNoon.getTime() - 120000);
   const node = loopActions({
     terminal: 't1',
     stuck: {
       suspected: true,
       reason: 'loop',
-      since: '2026-12-18T01:00:00Z',
+      since: todayStart.toISOString(),
       action: 'go test ./...',
       failures: 3,
-      recent: [{ at: '2026-12-18T01:02:03Z', error: 'exit status 1' }],
+      recent: [{ at: todayNoon.toISOString(), error: 'exit status 1' }],
     },
   });
   const ul = node.kids.find((k) => k.tag === 'ul.dr-loop-recent');

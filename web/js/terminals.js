@@ -5152,7 +5152,7 @@ function renderTabs() {
   const renameTarget = renaming && panes.get(renaming.key) === renaming.pane && currentRename?.dataset.renameId === renaming.id ? currentRename.closest('.tab') : null;
   const liveTabs = new Map(); // existing tab → fresh contents, morphed after all rows are built
   let restore = null;
-  if (!t) { tabsEl.textContent = ''; tabsSignature = ''; if (renaming) renaming.rendering = false; return; }
+  if (!t) { tabsEl.textContent = ''; tabsSignature = ''; if (renaming) renaming.rendering = false; if (typeof clearRenameLatest === 'function') clearRenameLatest(); else syncRenameLatest?.(); return; }
   const prevByTab = new Map();
   for (const child of tabsEl.children || []) {
     const id = child.dataset?.tab;
@@ -5358,6 +5358,10 @@ function renderTabs() {
 // instruction by the first prompt's rule; Enter still confirms. It is never
 // applied on its own. The strip clips its overflow, so the button floats.
 let renameLatestEl = null;
+function clearRenameLatest() {
+  renameLatestEl?.remove();
+  renameLatestEl = null;
+}
 function renameLatestTitle(ren) {
   const p = ren && panes.get(termKey(ren.id));
   const latest = p?.agent ? app.agents.get(p.agent.run)?.latestTitle || '' : '';
@@ -5366,7 +5370,7 @@ function renameLatestTitle(ren) {
 function syncRenameLatest() {
   const latest = renaming && !renaming.saving ? renameLatestTitle(renaming) : '';
   const input = latest ? tabsEl.querySelector(`.tab-rename[data-rename-id="${CSS.escape(renaming.id)}"]`) : null;
-  if (!input) { renameLatestEl?.remove(); renameLatestEl = null; return; }
+  if (!input) { clearRenameLatest(); return; }
   if (!renameLatestEl) {
     renameLatestEl = h('button.tab-rename-latest', { 'data-native-overlay': true,
       type: 'button', tabindex: '-1', id: 'tab-rename-latest',
@@ -6485,6 +6489,8 @@ export const liveTerminals = () => ({ live: pool.live().length, max: pool.max })
 // Keep the previous workspace's terminal panes parked in the pool (their
 // sockets keep receiving output); only this workspace's DOM is rebuilt.
 function clearWorkspaceView() {
+  if (typeof renaming !== 'undefined') renaming = null;
+  if (typeof clearRenameLatest === 'function') clearRenameLatest();
   for (const pending of pendingNewTabs.values()) pending.el.remove();
   pendingNewTabs.clear();
   pendingNewTab = null;
@@ -6517,6 +6523,8 @@ export function retireHost(hostID) {
   own.clear();
   spaces.bound(hostID).clear();
   termCtx.bound(hostID).clear();
+  if (typeof renaming !== 'undefined' && renaming && (sameHostID(renaming.pane?.hostID, hostID) || sameHostID(hostID, activeHostID()))) renaming = null;
+  if (typeof clearRenameLatest === 'function' && sameHostID(hostID, activeHostID())) clearRenameLatest();
   if (typeof syncRemotePoller === 'function') syncRemotePoller();
 }
 
@@ -6643,6 +6651,7 @@ export function beginWorkspace({ state = 'loading', message = '', retry = null, 
   settling = false;
   workspaceState = state;
   workspaceIssue = { message, retry, pair };
+  if (typeof app !== 'undefined' && app) app.terms = typeof HostScopedMap === 'function' ? new HostScopedMap() : new Map();
   clearWorkspaceView();
   emptyCtxEl?.remove(); emptyCtxEl = null;
   if (tabsEl) tabsEl.textContent = '';
@@ -7012,7 +7021,13 @@ export function dropLaunch(id) {
   return false;
 }
 export function showContext(ctx) {
+  if (!ctx) {
+    if (typeof renaming !== 'undefined') renaming = null;
+    if (typeof clearRenameLatest === 'function') clearRenameLatest();
+  }
   if (workspaceState !== 'ready') {
+    if (typeof renaming !== 'undefined') renaming = null;
+    if (typeof clearRenameLatest === 'function') clearRenameLatest();
     for (const s of spaces.values()) s.el.hidden = true;
     if (tabsEl) tabsEl.textContent = '';
     renderWorkspaceNotice();
@@ -8106,6 +8121,7 @@ async function commitRename(p, { refocus = false, state = renaming } = {}) {
   }
   st.saving = true;
   st.error = null;
+  if (typeof clearRenameLatest === 'function') clearRenameLatest();
   // Keep the strip (and the element the user just clicked) alive while the
   // request runs; disabling this input is enough to stop a second commit.
   const liveInput = renaming === st ? tabsEl?.querySelector(`.tab-rename[data-rename-id="${CSS.escape(p.id)}"]`) : null;
