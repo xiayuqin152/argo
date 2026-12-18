@@ -232,7 +232,7 @@ func argoCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		group = "profile"
 	case "browser", "ui", "task", "worktree", "index", "review", "ledger", "slot", "digest", "mac", "phone", "channel", "device", "app":
 		if group == "review" && len(rest) > 0 && rest[0] == "debate" {
-			return argoReviewDebate(rest[1:], stdin, stdout, stderr)
+			return runReviewDebate(rest[1:], stdin, stdout, stderr)
 		}
 		if group == "channel" {
 			return channelMain(rest, "argo-cli")
@@ -376,6 +376,8 @@ func isArgoSelfFork(args []string) bool {
 	return selfOnly
 }
 
+const argoProjectRemoveRootHelp = "argo-cli project remove-root <id> --path DIR [--plan TOKEN]\nremove-root 不带 --plan 时只输出影响计划；确认后重复同一命令并加 --plan TOKEN 才解除登记，不删除目录或 Git。\n"
+
 func argoGroupHelp(group string, w io.Writer) error {
 	canonical := group
 	switch group {
@@ -410,8 +412,7 @@ func argoGroupHelp(group string, w io.Writer) error {
 		fmt.Fprint(w, argoWorkspaceDetailsHelp)
 	}
 	if canonical == "project" {
-		fmt.Fprintln(w, "argo-cli project remove-root <id> --path DIR [--plan TOKEN]")
-		fmt.Fprintln(w, "remove-root 不带 --plan 时只输出影响计划；确认后重复同一命令并加 --plan TOKEN 才解除登记，不删除目录或 Git。")
+		fmt.Fprint(w, argoProjectRemoveRootHelp)
 	}
 	return nil
 }
@@ -756,6 +757,9 @@ func argoProjectRemoveRoot(args []string, stdout, stderr io.Writer) error {
 	plan := f.String("plan", "", "影响计划 token；为空时只读取计划")
 	pos, err := parseInterleaved(f, args, terminalUsage)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, argoProjectRemoveRootHelp)
+		}
 		return err
 	}
 	if len(pos) != 1 || *path == "" {
@@ -904,17 +908,21 @@ func argoInput(data, file string, stdin io.Reader) ([]byte, error) {
 	return []byte(data), nil
 }
 
+func printArgoAPIHelp(stdout io.Writer) {
+	fmt.Fprintln(stdout, "argo-cli api METHOD /api/path [--data JSON | --file FILE] [--json]\n支持的 JSON 接口：")
+	routes := make([]string, 0, len(argocli.JSONRoutes))
+	for _, route := range argocli.JSONRoutes {
+		routes = append(routes, route.Pattern)
+	}
+	sort.Strings(routes)
+	for _, r := range routes {
+		fmt.Fprintln(stdout, " ", r)
+	}
+}
+
 func argoAPI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(stdout, "argo-cli api METHOD /api/path [--data JSON | --file FILE] [--json]\n支持的 JSON 接口：")
-		routes := make([]string, 0, len(argocli.JSONRoutes))
-		for _, route := range argocli.JSONRoutes {
-			routes = append(routes, route.Pattern)
-		}
-		sort.Strings(routes)
-		for _, r := range routes {
-			fmt.Fprintln(stdout, " ", r)
-		}
+		printArgoAPIHelp(stdout)
 		return nil
 	}
 	f := flag.NewFlagSet("argo-cli api", flag.ContinueOnError)
@@ -924,6 +932,9 @@ func argoAPI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	f.Bool("json", true, "JSON")
 	pos, err := parseInterleaved(f, args, terminalUsage)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printArgoAPIHelp(stdout)
+		}
 		return err
 	}
 	if len(pos) != 2 {
