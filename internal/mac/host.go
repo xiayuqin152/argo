@@ -140,6 +140,7 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 	if old != nil {
 		old.replaced = true
 	}
+	h.publishLocked(hostEvent{Type: "host", Connected: true})
 	// Device operations already running are counted by the new host too
 	// (beginActivity/endActivity write behind this snapshot under wmu).
 	var running []inflightActivity
@@ -174,10 +175,9 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 			old.conn.Close(4000, "replaced")
 		}()
 	}
-	if h.opts.HostChanged != nil {
-		h.opts.HostChanged(true)
+	if err == nil {
+		h.notifyHostConnected(hs)
 	}
-	h.publish(hostEvent{Type: "host", Connected: true})
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -198,18 +198,58 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 	current := h.host == hs
 	if current {
 		h.host = nil
+		h.publishLocked(hostEvent{Type: "host", Connected: false})
 	}
 	close(hs.done)
 	for _, p := range hs.pending {
 		p.interruptOutput()
 	}
 	h.mu.Unlock()
-	conn.Close(websocket.StatusNormalClosure, "")
 	if current {
-		if h.opts.HostChanged != nil {
-			h.opts.HostChanged(false)
-		}
-		h.publish(hostEvent{Type: "host", Connected: false})
+		h.notifyHostDisconnected()
+	}
+	conn.Close(websocket.StatusNormalClosure, "")
+}
+
+func (h *Hub) notifyHostConnected(hs *host) {
+	if h.opts.HostChanged == nil {
+		return
+	}
+	h.callbackMu.Lock()
+	defer h.callbackMu.Unlock()
+	h.mu.Lock()
+	mine := h.host == hs
+	h.mu.Unlock()
+	if mine {
+		h.opts.HostChanged(true)
+	}
+}
+
+func (h *Hub) notifyHostDisconnected() {
+	if h.opts.HostChanged == nil {
+		return
+	}
+	h.callbackMu.Lock()
+	defer h.callbackMu.Unlock()
+	h.mu.Lock()
+	disconnected := h.host == nil
+	h.mu.Unlock()
+	if disconnected {
+		h.opts.HostChanged(false)
+	}
+}
+
+func (h *Hub) notifyChannelStats(hs *host, stats []channel.Stats) {
+	if h.opts.ChannelStats == nil {
+		return
+	}
+	h.callbackMu.Lock()
+	defer h.callbackMu.Unlock()
+	h.mu.Lock()
+	mine := h.host == hs
+	h.mu.Unlock()
+	if mine {
+		h.opts.ChannelStats(stats)
 	}
 }
 
@@ -258,13 +298,10 @@ func (h *Hub) receive(hs *host, m hostMessage, raw []byte) {
 			}
 		}
 	case "channel-stats":
-		h.mu.Lock()
-		mine := h.host == hs
-		h.mu.Unlock()
-		if mine && len(raw) <= maxEvent && h.opts.ChannelStats != nil {
+		if len(raw) <= maxEvent && h.opts.ChannelStats != nil {
 			var event struct{ Channels []channel.Stats }
 			if json.Unmarshal(raw, &event) == nil && len(event.Channels) <= 32 {
-				h.opts.ChannelStats(event.Channels)
+				h.notifyChannelStats(hs, event.Channels)
 			}
 		}
 	case "macActivity", "status", "channels-revoked":

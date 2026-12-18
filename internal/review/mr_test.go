@@ -916,3 +916,42 @@ func TestControlOpenMRBoundWorkspaceDoesNotFallbackToFirstWorkspace(t *testing.T
 		t.Fatalf("refused open calls emitted unexpected events: %+v", opened)
 	}
 }
+
+func TestOpenMRSelectsSourceBranchWorktreeDespiteSameNamedTag(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	f := &fakeMR{on: true}
+	e.svc.MR = f
+
+	// Put main checkout in a directory named "main" (score 1) and add a worktree
+	// checked out on "feature" with a same-named tag "feature" (must still score 2).
+	mainCheckout := newRepo(t, filepath.Join(e.base, "home/ws-mr/main"))
+	run(t, mainCheckout, "remote", "add", "origin", "git@git.example.com:g/r.git")
+	run(t, mainCheckout, "update-ref", "refs/remotes/origin/main", "main")
+	wt := filepath.Join(e.base, "home/ws-mr/wt-feature")
+	run(t, mainCheckout, "worktree", "add", "-q", "-b", "feature", wt)
+	write(t, filepath.Join(wt, "src/app.go"), "package app\n\nfunc A() {}\nfunc B() {}\n")
+	run(t, wt, "commit", "-q", "-am", "feature change")
+	run(t, wt, "tag", "feature")
+	f.head = run(t, wt, "rev-parse", "HEAD")
+
+	rMain, err := workspace.MakeRoot(mainCheckout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rWT, err := workspace.MakeRoot(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := workspacetest.Create(e.svc.WS, "mr-tag", []workspace.Root{rMain, rWT})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := e.svc.openMR(ctx, ws, MRRef{Repo: "g/r", Number: 12, URL: "mr:g/r!12"}, "", false)
+	if err != nil {
+		t.Fatalf("openMR: %v", err)
+	}
+	if opened.Repo != wt {
+		t.Fatalf("openMR selected %q, want feature worktree %q (main=%q)", opened.Repo, wt, mainCheckout)
+	}
+}

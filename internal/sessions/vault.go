@@ -104,12 +104,13 @@ func (ix *Index) SnapshotAfterRefresh(ctx, scanCtx context.Context, wait time.Du
 func (ix *Index) refresh(ctx context.Context, force bool) (*scanCompletion, bool) {
 	ix.vaultMu.Lock()
 	defer ix.vaultMu.Unlock()
-	cold := ix.vaultStatus.Updated.IsZero()
+	purged := ix.purgePending()
+	cold := ix.vaultStatus.Updated.IsZero() || purged
 	if scan := ix.vaultRefresh; scan != nil {
-		ix.vaultRescan = ix.vaultRescan || force
+		ix.vaultRescan = ix.vaultRescan || force || purged
 		return scan, cold
 	}
-	if !force {
+	if !force && !purged {
 		if !cold && !ix.vaultDirty && time.Since(ix.vaultStatus.Updated) < 30*time.Second {
 			return nil, false
 		}
@@ -124,10 +125,11 @@ func (ix *Index) refresh(ctx context.Context, force bool) (*scanCompletion, bool
 		for {
 			err := ix.Scan(ctx)
 			ix.vaultMu.Lock()
-			// Title invalidation may arrive after this pass read that session.
-			// Coalesce it into one further pass instead of caching a stale
-			// publish for 30 seconds. Ordinary reads never queue another pass.
-			again := ix.vaultRescan && err == nil && ctx.Err() == nil
+			// Title invalidation or a concurrent purge may arrive after this pass
+			// read that session. Coalesce it into one further pass instead of
+			// caching a stale publish for 30 seconds. Ordinary reads never queue
+			// another pass.
+			again := (ix.vaultRescan || ix.purgePending()) && err == nil && ctx.Err() == nil
 			ix.vaultRescan = false
 			if again {
 				ix.vaultMu.Unlock()
@@ -150,8 +152,33 @@ func (ix *Index) Snapshot() ([]Session, ScanStatus) {
 	ix.vaultMu.Lock()
 	defer ix.vaultMu.Unlock()
 	status := ix.vaultStatus
+	if ix.purgePending() {
+		status.Updated = time.Time{}
+		status.SourceErrors = nil
+		return nil, status
+	}
 	status.SourceErrors = append([]SourceReadError(nil), status.SourceErrors...)
 	return append([]Session{}, ix.vaultSnapshot...), status
+}
+
+func (ix *Index) clearVaultLocked(dirty bool) {
+	ix.vaultMu.Lock()
+	ix.vaultSnapshot = nil
+	ix.lastPublishedStates = nil
+	ix.vaultStatus.Updated = time.Time{}
+	if dirty {
+		ix.vaultDirty = true
+	}
+	ix.vaultGen++
+	ix.vaultStatus.Generation = ix.vaultGen
+	ix.vaultMu.Unlock()
+}
+
+func (ix *Index) resetVaultScanLocked() {
+	ix.vaultMu.Lock()
+	ix.vaultStatus.Scanned, ix.vaultStatus.Total, ix.vaultStatus.Error = 0, 0, ""
+	ix.vaultStatus.SourceErrors = nil
+	ix.vaultMu.Unlock()
 }
 
 // SnapshotGeneration is the stamp of the current published snapshot: it
@@ -204,7 +231,7 @@ func (ix *Index) vaultScannedFrom(prevStates, next map[string]*fileState) {
 	scanned := ix.vaultStatus.Scanned
 	partial := ix.vaultStatus.Updated.IsZero() && scanned >= 32 && scanned&(scanned-1) == 0
 	ix.vaultMu.Unlock()
-	if partial {
+	if partial && !ix.purgePending() {
 		// Preserve cached rows while a cold process checks the remaining
 		// files; progress must not briefly replace thousands of rows by 32.
 		merged := make(map[string]*fileState, len(prevStates)+len(next))
@@ -483,10 +510,19 @@ func (ix *Index) delete(ctx context.Context, engine, id, source string, expected
 	if err != nil {
 		return TrashEntry{}, err
 	}
+	if ix.purgePending() {
+		ix.dropPurgedDeleteLocked()
+		return entry, nil
+	}
+	startPurges := ix.purged.Load()
 	delete(ix.states, target.Path)
 	ix.unsaved = true
 	ix.publishVault(ix.states)
 	if err := saveCache(ix.cachePath, ix.states); err != nil {
+		if purges.Load() != startPurges {
+			ix.dropPurgedDeleteLocked()
+			return entry, nil
+		}
 		// Use the same pinned, no-replace recovery chain even if the delete
 		// request was canceled while saving the derived index.
 		_, moveErr := ix.restoreTrash(context.Background(), entry.Token)
@@ -496,6 +532,21 @@ func (ix *Index) delete(ctx context.Context, engine, id, source string, expected
 		}
 		return TrashEntry{}, errors.Join(fmt.Errorf("保存索引失败：%w", err), moveErr)
 	}
+	if purges.Load() != startPurges {
+		ix.dropPurgedDeleteLocked()
+		return entry, nil
+	}
 	ix.unsaved = false
 	return entry, nil
+}
+
+// dropPurgedDeleteLocked discards pre-purge in-memory state and any cache file
+// written during a delete that raced with a purge, without rolling back the
+// already-completed transcript move to trash. ix.mu is held.
+func (ix *Index) dropPurgedDeleteLocked() {
+	dropCacheFile(ix.cachePath)
+	ix.states = nil
+	ix.loaded = false
+	ix.unsaved = false
+	ix.clearVaultLocked(true)
 }

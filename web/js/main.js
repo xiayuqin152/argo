@@ -1021,7 +1021,9 @@ bus.on('choose-focus', (id) => {
 });
 bus.on('run', (id) => runCommand(id));
 const refreshAgentStateSoon = soon(() => term.refreshAgentState());
-bus.on('agents', (d) => { if (!d?.wsID || d.wsID === app.wsId) refreshAgentStateSoon(); sidebar.renderSoon(); });
+const currentFloatingState = () => term.floatingTerminalState?.() || app.ui?.floatingTerminal || null;
+bus.on('agents', (d) => { if (!d?.wsID || d.wsID === app.wsId || d.wsID === currentFloatingState()?.ws) refreshAgentStateSoon(); sidebar.renderSoon(); });
+bus.on('agents-host', (d) => { if (d?.hostID && d.hostID === currentFloatingState()?.hostID) refreshAgentStateSoon(); });
 bus.on('terminals-changed', (change) => { if (!change?.sidebarRendered) sidebar.renderSoon(); });
 // restore.js has already remapped the saved tab/split ids: correct the panes
 // from a validated list (in place when they are live). A failed read is shown

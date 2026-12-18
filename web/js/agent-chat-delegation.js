@@ -18,11 +18,24 @@ function rowElapsed(row) {
   return isOngoing(row) ? chatElapsed(row.started) : '';
 }
 
-function openDelegateSide(e, task = '') {
-  e.preventDefault();
-  e.stopPropagation();
-  if (task) openBgTask(task);
-  else bus.emit('show-delegates');
+function openDelegateSide(e, pane = null, task = '') {
+  e?.preventDefault?.();
+  e?.stopPropagation?.();
+  const hostID = pane?.hostID || activeHostID();
+  const ws = pane?.ws || app.wsId;
+  const dispatch = () => {
+    if (task) openBgTask(task);
+    else bus.emit('show-delegates', { hostID, ws, ctx: pane?.ctx || null, terminal: pane?.id });
+  };
+  if ((hostID && hostID !== activeHostID()) || (ws && ws !== app.wsId)) {
+    if (!ws) return;
+    bus.emit('open-in-workspace', {
+      hostID, ws, ctx: pane?.ctx || null,
+      then: () => { if (hostID === activeHostID() && ws === app.wsId) dispatch(); },
+    });
+    return;
+  }
+  dispatch();
 }
 
 // Roster updates use the existing run summary. Only a reader opening a row
@@ -40,7 +53,7 @@ class DelegateRow {
     this.label = h('span.delegate-model');
     this.openBtn = h('button.delegate-open-btn', {
       type: 'button', 'aria-label': '查看详情', title: '在侧栏或执行记录中打开',
-      onclick: (e) => openDelegateSide(e, this.row?.task || ''),
+      onclick: (e) => openDelegateSide(e, this.chat?.p, this.row?.task || ''),
     }, '↗');
     this.el = h('details.delegate-row',
       h('summary.delegate-row-head', this.dot, this.phase, h('span.delegate-copy', this.title, this.preview),
@@ -85,11 +98,10 @@ class DelegateRow {
       this.compare.textContent = task.hidden ? '对比任务' : '收起对比';
       this.show();
     } }, '对比任务');
-    this.more = h('button.delegate-more', { type: 'button', onclick: () => {
+    this.more = h('button.delegate-more', { type: 'button', onclick: (e) => {
       const { task } = this.row;
       if (!this.canRead()) return;
-      if (task) openBgTask(task);
-      else bus.emit('show-delegates');
+      openDelegateSide(e, this.chat?.p, task || '');
     } }, '查看执行过程');
     this.retry = h('button.delegate-more', { type: 'button', onclick: () => { this.error = null; this.show(); } }, '重试');
     this.receipts = h('div.delegate-receipts');
@@ -172,7 +184,7 @@ export class ChatDelegations {
     const count = h('span.delegate-count');
     const sideBtn = h('button.delegate-side-btn', {
       type: 'button', title: '在右侧面板查看全部子代理与历史轮次',
-      onclick: (e) => openDelegateSide(e),
+      onclick: (e) => openDelegateSide(e, this.chat?.p),
     }, '侧栏详情');
     const extra = h('div.delegate-extra', { hidden: true });
     const body = h('div.delegate-list');
@@ -217,7 +229,7 @@ export class ChatDelegations {
           (row.tone === 'active' && row.started) ? null : h('span.delegate-state', row.state),
           h('button.delegate-open-btn', {
             type: 'button', 'aria-label': `查看 ${row.title}`, title: '查看执行详情',
-            onclick: (e) => openDelegateSide(e, row.task || (row.id?.startsWith('task:') ? row.id.slice(5) : '')),
+            onclick: (e) => openDelegateSide(e, this.chat?.p, row.task || (row.id?.startsWith('task:') ? row.id.slice(5) : '')),
           }, '↗'));
         line._row = row;
         return line;

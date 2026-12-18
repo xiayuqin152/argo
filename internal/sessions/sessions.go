@@ -121,7 +121,7 @@ type Index struct {
 	vaultRescan         bool            // forced invalidation arriving during a background scan
 	vaultDirty          bool            // native changes since the last scan began
 	opts                Options
-	purged              uint64 // purges seen
+	purged              atomic.Uint64 // purges seen; atomic so vaultMu readers never take mu
 
 	favoritesMu       sync.Mutex
 	favoritesLoaded   bool
@@ -253,7 +253,11 @@ type cacheFile struct {
 
 // New returns an index. The cache is read on the first scan, after HOME and
 // XDG_* are known to the process.
-func New(opts Options) *Index { return &Index{opts: opts, purged: purges.Load()} }
+func New(opts Options) *Index {
+	ix := &Index{opts: opts}
+	ix.purged.Store(purges.Load())
+	return ix
+}
 
 // cacheKind is the history index in the D68 inventory: a cache rebuilt from
 // the native records, which copies their titles and first prompts, so the
@@ -263,8 +267,29 @@ var cacheKind = statefile.Register(statefile.Kind{
 	Text: statefile.UserText, Purge: purgeCache,
 })
 
-// purges counts purgeCache calls; an Index that saw fewer drops its cache.
+// purges counts purgeCache and statefile.TextRewritten notifications; an Index
+// that saw fewer drops its in-memory copy and cache before reading or saving.
 var purges atomic.Uint64
+
+var _ = statefile.OnTextRewritten(func() {
+	if err := purgeCache(); err != nil {
+		log.Printf("sessions: purge index after text rewrite: %v", err)
+	}
+})
+
+func (ix *Index) purgePending() bool {
+	return purges.Load() != ix.purged.Load()
+}
+
+func dropCacheFile(cache string) {
+	if cache == "" {
+		return
+	}
+	if err := os.Remove(cache); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("sessions: drop the purged index %s: %v", cache, err)
+	}
+	cleanCacheTemps(cache)
+}
 
 // purgeCache removes the default index file and makes every Index of this
 // process drop its in-memory copy and its own file before its next scan.
@@ -300,6 +325,13 @@ func (ix *Index) ListWithStatus(ctx context.Context, q string) ([]Session, ScanS
 		return nil, ScanStatus{}, err
 	}
 	ix.vaultMu.Lock()
+	if ix.purgePending() {
+		status := ix.vaultStatus
+		status.Updated = time.Time{}
+		status.SourceErrors = nil
+		ix.vaultMu.Unlock()
+		return []Session{}, status, nil
+	}
 	snap := ix.vaultSnapshot
 	status := ix.vaultStatus
 	status.SourceErrors = append([]SourceReadError(nil), status.SourceErrors...)
@@ -332,6 +364,9 @@ func (ix *Index) Lookup(ctx context.Context, engine, id string, selections ...Se
 	defer unlock()
 	if err := ix.scanGated(ctx); err != nil {
 		return Session{}, false, err
+	}
+	if ix.purgePending() {
+		return Session{}, false, nil
 	}
 	var selection Selection
 	if len(selections) > 0 {
@@ -485,40 +520,54 @@ func (ix *Index) Scan(ctx context.Context) error {
 // The caller holds both scanGate and ix.mu on entry and on return.
 func (ix *Index) scanGated(ctx context.Context) (scanErr error) {
 	ix.beginVaultScan()
-	claudeHomes, codexHomes := ix.homes()
-	ix.scanningClaude, ix.scanningCodex = claudeHomes, codexHomes
-	cache, err := ix.cacheLocation()
-	if err != nil {
-		ix.scanningClaude, ix.scanningCodex = nil, nil
-		ix.endVaultScan(err)
-		return err
-	}
-	ix.loadLocked(cache)
-	prevStates := maps.Clone(ix.states)
-	prevUnsaved := ix.unsaved
-	ix.publishVault(prevStates)
-
-	ix.mu.Unlock()
-	next, dirty, workErr := ix.scanWork(ctx, claudeHomes, codexHomes, prevStates, prevUnsaved)
-	var unsaved bool
-	if workErr == nil && dirty {
-		unsaved = saveCache(cache, next) != nil
-	}
-	ix.mu.Lock()
 	defer func() {
 		ix.scanningClaude, ix.scanningCodex = nil, nil
 		ix.endVaultScan(scanErr)
 	}()
-	if workErr != nil {
-		return workErr
+	for {
+		claudeHomes, codexHomes := ix.homes()
+		ix.scanningClaude, ix.scanningCodex = claudeHomes, codexHomes
+		cache, err := ix.cacheLocation()
+		if err != nil {
+			return err
+		}
+		ix.loadCacheLocked(cache, false)
+		startPurges := ix.purged.Load()
+		prevStates := maps.Clone(ix.states)
+		prevUnsaved := ix.unsaved
+		ix.publishVault(prevStates)
+
+		ix.mu.Unlock()
+		next, dirty, workErr := ix.scanWork(ctx, claudeHomes, codexHomes, prevStates, prevUnsaved)
+		var unsaved bool
+		if workErr == nil && dirty && purges.Load() == startPurges {
+			unsaved = saveCache(cache, next) != nil
+		}
+		ix.mu.Lock()
+		if purges.Load() != startPurges {
+			// A purge arrived while scanWork or saveCache ran outside ix.mu.
+			// Drop any pre-purge cache file and snapshot before rebuilding.
+			ix.loadCacheLocked(cache, false)
+			if workErr != nil {
+				return workErr
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			ix.resetVaultScanLocked()
+			continue
+		}
+		if workErr != nil {
+			return workErr
+		}
+		ix.states = next
+		ix.scannedClaude, ix.scannedCodex = claudeHomes, codexHomes
+		ix.publishVault(next)
+		if dirty {
+			ix.unsaved = unsaved
+		}
+		return nil
 	}
-	ix.states = next
-	ix.scannedClaude, ix.scannedCodex = claudeHomes, codexHomes
-	ix.publishVault(next)
-	if dirty {
-		ix.unsaved = unsaved
-	}
-	return nil
 }
 
 // scanLocked is the synchronous scan helper used by white-box tests.
@@ -528,27 +577,53 @@ func (ix *Index) scanLocked(ctx context.Context) (scanErr error) {
 		ix.scanningClaude, ix.scanningCodex = nil, nil
 		ix.endVaultScan(scanErr)
 	}()
-	claudeHomes, codexHomes := ix.homes()
-	ix.scanningClaude, ix.scanningCodex = claudeHomes, codexHomes
-	cache, err := ix.cacheLocation()
-	if err != nil {
-		return err
+	for {
+		claudeHomes, codexHomes := ix.homes()
+		ix.scanningClaude, ix.scanningCodex = claudeHomes, codexHomes
+		cache, err := ix.cacheLocation()
+		if err != nil {
+			return err
+		}
+		ix.loadCacheLocked(cache, false)
+		startPurges := ix.purged.Load()
+		ix.publishVault(ix.states)
+		next, dirty, err := ix.scanWork(ctx, claudeHomes, codexHomes, ix.states, ix.unsaved)
+		if purges.Load() != startPurges {
+			ix.loadCacheLocked(cache, false)
+			if err != nil {
+				return err
+			}
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+			ix.resetVaultScanLocked()
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		var unsaved bool
+		if dirty {
+			// A cache failure must not hide the sessions; unsaved makes the next
+			// scan retry even when no transcript changed (a rebuild is minutes).
+			unsaved = saveCache(cache, next) != nil
+			if purges.Load() != startPurges {
+				ix.loadCacheLocked(cache, false)
+				if cerr := ctx.Err(); cerr != nil {
+					return cerr
+				}
+				ix.resetVaultScanLocked()
+				continue
+			}
+		}
+		ix.states = next
+		ix.scannedClaude, ix.scannedCodex = claudeHomes, codexHomes
+		ix.publishVault(next)
+		if dirty {
+			ix.unsaved = unsaved
+		}
+		return nil
 	}
-	ix.loadLocked(cache)
-	ix.publishVault(ix.states)
-	next, dirty, err := ix.scanWork(ctx, claudeHomes, codexHomes, ix.states, ix.unsaved)
-	if err != nil {
-		return err
-	}
-	ix.states = next
-	ix.scannedClaude, ix.scannedCodex = claudeHomes, codexHomes
-	ix.publishVault(next)
-	if dirty {
-		// A cache failure must not hide the sessions; unsaved makes the next
-		// scan retry even when no transcript changed (a rebuild is minutes).
-		ix.unsaved = saveCache(cache, ix.states) != nil
-	}
-	return nil
 }
 
 func (ix *Index) scanWork(ctx context.Context, claudeHomes, codexHomes []string, prevStates map[string]*fileState, prevUnsaved bool) (map[string]*fileState, bool, error) {
@@ -734,11 +809,20 @@ func (ix *Index) scanHomeFiles(ctx context.Context, engine, home string, files [
 // (tests, or a daemon restarted with XDG_CACHE_HOME changed) must not reuse
 // another location's offsets.
 func (ix *Index) loadLocked(cache string) {
-	if n := purges.Load(); n != ix.purged {
-		ix.purged, ix.loaded = n, false
-		if err := os.Remove(cache); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("sessions: drop the purged index %s: %v", cache, err)
+	ix.loadCacheLocked(cache, true)
+}
+
+func (ix *Index) loadCacheLocked(cache string, markVaultDirty bool) {
+	if n := purges.Load(); n != ix.purged.Load() {
+		if ix.cachePath != "" && ix.cachePath != cache {
+			dropCacheFile(ix.cachePath)
 		}
+		dropCacheFile(cache)
+		ix.states = map[string]*fileState{}
+		ix.loaded, ix.cachePath, ix.unsaved = true, cache, false
+		ix.clearVaultLocked(markVaultDirty)
+		ix.purged.Store(n)
+		return
 	}
 	if ix.loaded && ix.cachePath == cache {
 		return
@@ -767,49 +851,62 @@ func (ix *Index) Touch(ctx context.Context, engine, home, path string) (Session,
 		return Session{}, false, err
 	}
 	defer unlock()
-	cache, err := ix.cacheLocation()
-	if err != nil {
-		return Session{}, false, err
-	}
-	ix.loadLocked(cache)
-	prev := ix.states[path]
-	// Keep the scan gate so states stay serialized, but do not hold ix.mu
-	// while a cold record read blocks. Other observers can still read homes
-	// and published metadata; peek/recent remain non-blocking as before.
-	ix.mu.Unlock()
-	st, changed, readErr := ix.updateDirect(ctx, engine, home, path, prev)
-	ix.mu.Lock()
-	if readErr != nil {
-		return Session{}, false, readErr
-	}
-	if st == nil {
-		if prev != nil {
-			delete(ix.states, path)
+	for {
+		cache, err := ix.cacheLocation()
+		if err != nil {
+			return Session{}, false, err
+		}
+		ix.loadLocked(cache)
+		startPurges := ix.purged.Load()
+		prev := ix.states[path]
+		// Keep the scan gate so states stay serialized, but do not hold ix.mu
+		// while a cold record read blocks. Other observers can still read homes
+		// and published metadata; peek/recent remain non-blocking as before.
+		ix.mu.Unlock()
+		st, changed, readErr := ix.updateDirect(ctx, engine, home, path, prev)
+		ix.mu.Lock()
+		if purges.Load() != startPurges {
+			ix.loadLocked(cache)
+			if readErr != nil {
+				return Session{}, false, readErr
+			}
+			if err := ctx.Err(); err != nil {
+				return Session{}, false, err
+			}
+			continue
+		}
+		if readErr != nil {
+			return Session{}, false, readErr
+		}
+		if st == nil {
+			if prev != nil {
+				delete(ix.states, path)
+				ix.unsaved = true
+				if prev.Root {
+					ix.InvalidateVault()
+				}
+			}
+			return Session{}, false, nil
+		}
+		if engine == "codex" && st.ID != "" {
+			// A native rename need not append to the rollout. Reuse the same
+			// title index as a full library scan. A failed read keeps the last title.
+			if titles := providers.CodexThreadTitles(home); titles != nil {
+				title := titles[st.ID]
+				changed = changed || st.CustomTitle != title
+				st.CustomTitle = title
+			}
+		}
+		ix.states[path] = st
+		if changed || prev == nil {
 			ix.unsaved = true
-			if prev.Root {
+			if st.Root || (prev != nil && prev.Root) {
 				ix.InvalidateVault()
 			}
 		}
-		return Session{}, false, nil
+		s, ok := sessionOf(st)
+		return s, ok, nil
 	}
-	if engine == "codex" && st.ID != "" {
-		// A native rename need not append to the rollout. Reuse the same
-		// title index as a full library scan. A failed read keeps the last title.
-		if titles := providers.CodexThreadTitles(home); titles != nil {
-			title := titles[st.ID]
-			changed = changed || st.CustomTitle != title
-			st.CustomTitle = title
-		}
-	}
-	ix.states[path] = st
-	if changed || prev == nil {
-		ix.unsaved = true
-		if st.Root || (prev != nil && prev.Root) {
-			ix.InvalidateVault()
-		}
-	}
-	s, ok := sessionOf(st)
-	return s, ok, nil
 }
 
 // SyncNativeTitle refreshes an already-indexed session after Argo wrote a
@@ -841,6 +938,10 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if ix.purgePending() {
+		return
+	}
+	startPurges := ix.purged.Load()
 	changed := false
 	switch engine {
 	case "codex":
@@ -888,6 +989,9 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 				ix.mu.Unlock()
 				st, ch, err := ix.updateDirect(ctx, "claude", homeDir, path, prev)
 				ix.mu.Lock()
+				if purges.Load() != startPurges {
+					return
+				}
 				if err == nil && st != nil {
 					ix.states[key] = st
 					changed = ch
@@ -895,7 +999,7 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 			}
 		}
 	}
-	if !changed {
+	if !changed || purges.Load() != startPurges {
 		return
 	}
 	ix.unsaved = true
@@ -920,6 +1024,9 @@ func (ix *Index) peek(path string) (s Session, ok, busy bool) {
 	defer func() { gate <- struct{}{} }()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if ix.purgePending() {
+		return Session{}, false, false
+	}
 	if st := ix.states[path]; st != nil {
 		s, ok = sessionOf(st)
 	}
@@ -937,6 +1044,9 @@ func (ix *Index) recent(since time.Time) ([]Session, bool) {
 	defer func() { gate <- struct{}{} }()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if ix.purgePending() {
+		return nil, false
+	}
 	return ix.sessionsSince(since), false
 }
 

@@ -150,8 +150,11 @@ func resolveCompare(ctx context.Context, repo string, s Spec, sharedIdx *worktre
 		c.BaseRef, c.Base, c.HeadRef, c.Uncommitted = "HEAD", base, "", true
 	case KindBranch:
 		base, label := s.Base, s.Base
+		var baseSha string
+		var err error
 		if base == "" {
-			d, err := DefaultBaseOf(ctx, repo)
+			var d DefaultBaseInfo
+			d, err = DefaultBaseOf(ctx, repo)
 			if err != nil {
 				return c, err
 			}
@@ -160,11 +163,20 @@ func resolveCompare(ctx context.Context, repo string, s Spec, sharedIdx *worktre
 			case BaseBranch:
 				// WF-10: the commit Argo recorded when it created the branch.
 				label, c.TaskBase = "任务基线 "+short(d.Ref), true
-			case BaseTask, BaseTaskCommit:
+			case BaseTask:
 				c.TaskBase = true
+				base = resolveBaseRef(ctx, repo, d.Ref)
+			case BaseTaskCommit:
+				c.TaskBase = true
+			case BaseOrigin:
+				base = "refs/remotes/" + d.Ref
+			case BaseMain, BaseMaster:
+				base = "refs/heads/" + d.Ref
 			}
+			baseSha, err = commitOfRef(ctx, repo, base, label)
+		} else {
+			baseSha, err = commitOf(ctx, repo, base)
 		}
-		baseSha, err := commitOf(ctx, repo, base)
 		if err != nil {
 			return c, err
 		}

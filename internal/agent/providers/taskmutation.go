@@ -3,6 +3,7 @@ package providers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -93,6 +94,100 @@ type TaskMutation struct {
 }
 
 const maxMutationPaths = 100
+
+// taskMutationMarkerPrefix marks an active detached `task _mutate` runner as a
+// regular dotfile inside TasksDir so another process's taskCapIndex (e.g. ptyd)
+// observes the TasksDir stamp change and re-probes the settled ended task's
+// meta.json without keeping every ended task in reprobe.
+const taskMutationMarkerPrefix = ".mutation-"
+
+func taskMutationMarkerPath(tasksDir, id string) string {
+	return filepath.Join(tasksDir, taskMutationMarkerPrefix+id)
+}
+
+func touchTaskMutationMarker(tasksDir, id string) error {
+	f, err := os.CreateTemp(tasksDir, ".tmp-mutation-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, taskMutationMarkerPath(tasksDir, id)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func removeTaskMutationMarkerIfOwned(id string, runnerPID int, runnerStart string) {
+	dir, err := taskDir(id)
+	if err != nil {
+		return
+	}
+	_ = removeTaskMutationMarkerInDirIfOwned(filepath.Dir(dir), id, runnerPID, runnerStart)
+}
+
+func removeTaskMutationMarkerInDirIfOwned(tasksDir, id string, runnerPID int, runnerStart string) bool {
+	tDir := filepath.Join(tasksDir, id)
+	if _, err := os.Stat(tDir); errors.Is(err, os.ErrNotExist) {
+		rmErr := os.Remove(taskMutationMarkerPath(tasksDir, id))
+		return rmErr == nil || errors.Is(rmErr, os.ErrNotExist)
+	} else if err != nil {
+		return false
+	}
+	lockPath := filepath.Join(tDir, "lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	lockMode := syscall.LOCK_EX
+	if runnerPID == 0 {
+		lockMode |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), lockMode); err != nil {
+		return false
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	metaBytes, err := os.ReadFile(filepath.Join(tDir, "meta.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		if _, dirErr := os.Stat(tDir); errors.Is(dirErr, os.ErrNotExist) {
+			rmErr := os.Remove(taskMutationMarkerPath(tasksDir, id))
+			return rmErr == nil || errors.Is(rmErr, os.ErrNotExist)
+		}
+		return false
+	}
+	if err != nil {
+		return false
+	}
+	var cur TaskMeta
+	if err := json.Unmarshal(metaBytes, &cur); err != nil {
+		return false
+	}
+	if cur.Mutation != nil && cur.Mutation.State == MutationRunning {
+		if runnerPID == 0 {
+			if taskMutationPIDAncestryActive(cur) {
+				return true
+			}
+		} else if cur.Mutation.RunnerPID != runnerPID || (runnerStart != "" && cur.Mutation.RunnerStart != runnerStart) {
+			return true
+		}
+	}
+	rmErr := os.Remove(taskMutationMarkerPath(tasksDir, id))
+	return rmErr == nil || errors.Is(rmErr, os.ErrNotExist)
+}
+
+func sweepDeadTaskMutationMarker(tasksDir, id string) bool {
+	return removeTaskMutationMarkerInDirIfOwned(tasksDir, id, 0, "")
+}
 
 // mutationTestPath reports a test file by its repository path: the guard's
 // test file names (_test.*, *.test.*, test_*.py) or anything under a tests/
@@ -209,6 +304,7 @@ func StartTaskMutation(id, command, commit, executable string) (TaskMeta, error)
 			return err
 		}
 		defer log.Close()
+		prevMutation := t.Mutation
 		runner := exec.Command(executable, "task", "_mutate", t.ID)
 		runner.Dir = t.Worktree.Repo
 		runner.Stdout, runner.Stderr = log, log
@@ -226,7 +322,20 @@ func StartTaskMutation(id, command, commit, executable string) (TaskMeta, error)
 			_, _ = runner.Process.Wait()
 			return err
 		}
-		go func() { _, _ = runner.Process.Wait() }()
+		tasksDir := filepath.Dir(dir)
+		runnerPID := runner.Process.Pid
+		runnerStart := t.Mutation.RunnerStart
+		if err := touchTaskMutationMarker(tasksDir, id); err != nil {
+			_ = runner.Process.Kill()
+			_, _ = runner.Process.Wait()
+			t.Mutation = prevMutation
+			_ = writeTask(t)
+			return err
+		}
+		go func() {
+			_, _ = runner.Process.Wait()
+			_ = removeTaskMutationMarkerInDirIfOwned(tasksDir, id, runnerPID, runnerStart)
+		}()
 		result = t
 		return nil
 	})
@@ -251,13 +360,14 @@ func RunTaskMutation(id string) error {
 	if m == nil || m.State != MutationRunning || m.RunnerPID != os.Getpid() {
 		return fmt.Errorf("task %s has no mutation check for this process", id)
 	}
+	defer removeTaskMutationMarkerIfOwned(id, m.RunnerPID, m.RunnerStart)
 	tree, err := TaskFile(id, "mutation-tree")
 	if err != nil {
 		return err
 	}
 	record := func(change func(*TaskMutation)) {
 		if _, err := updateTask(id, func(cur *TaskMeta) bool {
-			if cur.Mutation == nil || cur.Mutation.RunnerPID != m.RunnerPID {
+			if cur.Mutation == nil || cur.Mutation.RunnerPID != m.RunnerPID || (m.RunnerStart != "" && cur.Mutation.RunnerStart != m.RunnerStart) {
 				return false // a newer run owns the record
 			}
 			change(cur.Mutation)

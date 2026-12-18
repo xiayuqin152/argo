@@ -104,3 +104,80 @@ func TestDefaultBaseLabels(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewBranchResolutionIgnoresSameNamedTag(t *testing.T) {
+	base := isolate(t)
+	ctx := context.Background()
+	repo := newRepo(t, filepath.Join(base, "home/r"))
+	oldMain := run(t, repo, "rev-parse", "HEAD")
+
+	// Create a tag named "main" at the older commit, then advance branch "main".
+	run(t, repo, "tag", "main", oldMain)
+	write(t, filepath.Join(repo, "README.md"), "main moved on\n")
+	run(t, repo, "add", "README.md")
+	run(t, repo, "commit", "-q", "-m", "advance main")
+	newMain := run(t, repo, "rev-parse", "HEAD")
+
+	// Check out branch "v1" with a same-named tag "v1", proving symbolic-ref --short
+	// outputs "heads/v1" while currentBranch returns "v1".
+	run(t, repo, "checkout", "-q", "-b", "v1", newMain)
+	write(t, filepath.Join(repo, "src/v1.go"), "package app\n\nfunc V1() {}\n")
+	run(t, repo, "add", "src/v1.go")
+	run(t, repo, "commit", "-q", "-m", "v1 commit")
+	run(t, repo, "tag", "v1")
+	if short := run(t, repo, "symbolic-ref", "-q", "--short", "HEAD"); short != "heads/v1" {
+		t.Fatalf("precondition: symbolic-ref --short HEAD = %q, want heads/v1", short)
+	}
+	if got := currentBranch(ctx, repo); got != "v1" {
+		t.Fatalf("currentBranch = %q, want v1", got)
+	}
+
+	// DefaultBaseOf falls back to main when no branch-base is recorded, and Resolve
+	// must compare against refs/heads/main (newMain), not refs/tags/main (oldMain).
+	c, err := Resolve(ctx, repo, Spec{Kind: KindBranch})
+	if err != nil {
+		t.Fatalf("Resolve(KindBranch) without branch base: %v", err)
+	}
+	if c.Branch != "v1" || c.BaseSource != BaseMain || c.BaseRef != "main" || c.Base != newMain {
+		t.Fatalf("Resolve(KindBranch) = %+v, want Branch=v1 BaseSource=%s BaseRef=main Base=%s (not tag %s)", c, BaseMain, newMain, oldMain)
+	}
+
+	// Record branch.v1.argoBase and verify DefaultBaseOf + Resolve find it despite tag v1.
+	if err := gitx.SetBranchBase(repo, "v1", newMain); err != nil {
+		t.Fatal(err)
+	}
+	d, err := DefaultBaseOf(ctx, repo)
+	if err != nil || d.Source != BaseBranch || d.Ref != newMain {
+		t.Fatalf("DefaultBaseOf on branch v1 with tag v1 = %+v err=%v, want BaseBranch %s", d, err, newMain)
+	}
+	c, err = Resolve(ctx, repo, Spec{Kind: KindBranch})
+	if err != nil {
+		t.Fatalf("Resolve(KindBranch) with branch base: %v", err)
+	}
+	if c.Branch != "v1" || c.BaseSource != BaseBranch || c.Base != newMain || !c.TaskBase {
+		t.Fatalf("Resolve(KindBranch) with branch base = %+v, want Branch=v1 BaseSource=%s Base=%s", c, BaseBranch, newMain)
+	}
+
+	// Slash branch with same-named tag.
+	run(t, repo, "checkout", "-q", "-b", "release/v1")
+	run(t, repo, "tag", "release/v1")
+	if got := currentBranch(ctx, repo); got != "release/v1" {
+		t.Fatalf("currentBranch(release/v1) = %q, want release/v1", got)
+	}
+
+	// Literal branch named "heads/v1" retains its full name.
+	run(t, repo, "checkout", "-q", "-b", "heads/v1")
+	if got := currentBranch(ctx, repo); got != "heads/v1" {
+		t.Fatalf("currentBranch(heads/v1) = %q, want heads/v1", got)
+	}
+
+	// Detached HEAD and non-branch symbolic ref return "".
+	run(t, repo, "checkout", "-q", "--detach", "HEAD")
+	if got := currentBranch(ctx, repo); got != "" {
+		t.Fatalf("currentBranch(detached) = %q, want empty", got)
+	}
+	run(t, repo, "symbolic-ref", "HEAD", "refs/tags/v1")
+	if got := currentBranch(ctx, repo); got != "" {
+		t.Fatalf("currentBranch(refs/tags/v1) = %q, want empty", got)
+	}
+}

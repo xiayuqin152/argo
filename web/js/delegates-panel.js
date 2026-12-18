@@ -235,9 +235,28 @@ export function initDelegatesPanel(panel) {
       if (pane.hostID === app.hostId && pane.ws === app.wsId) pane.updateMembersEntry?.();
     }
   });
-  bus.on('show-delegates', async ({ terminal, intent } = {}) => {
-    if (terminal && focusedPane()?.id !== terminal) {
-      if (!await openTerminal(terminal, { intent }) || !intent()) return;
+  bus.on('show-delegates', async ({ hostID, ws, ctx, terminal, intent } = {}) => {
+    const targetHost = hostID || app.hostId;
+    const isSameFocused = () => {
+      const fp = focusedPane();
+      return !!fp && fp.id === terminal && (!targetHost || fp.hostID === targetHost) && (!ws || fp.ws === ws);
+    };
+    if ((targetHost && targetHost !== app.hostId) || (ws && ws !== app.wsId)) {
+      if (!ws) return;
+      bus.emit('open-in-workspace', {
+        hostID: targetHost, ws, ctx: ctx || null,
+        then: async () => {
+          if (targetHost !== app.hostId || ws !== app.wsId) return;
+          if (terminal && !isSameFocused()) {
+            if (!await openTerminal(terminal, { hostID: targetHost, ws })) return;
+          }
+          setRightPanel('delegates');
+        },
+      });
+      return;
+    }
+    if (terminal && !isSameFocused()) {
+      if (!await openTerminal(terminal, { hostID: targetHost, ws, ...(intent ? { intent } : {}) }) || (intent && !intent())) return;
     }
     setRightPanel('delegates');
   });

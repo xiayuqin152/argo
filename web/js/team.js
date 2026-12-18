@@ -1228,15 +1228,17 @@ function taskDependencyItem(m, pane, scope) {
   const c = m.task, after = Array.isArray(c.after) ? [...c.after] : [];
   if (!pane || !after.length) return null;
   const run = pane.run, selected = String(m.id), visit = pane.memberOpenIntent;
-  const intent = navigationIntent(), signature = JSON.stringify(after);
-  const current = () => intent() && stillFocused(scope) && !pane.disposed && pane.run === run
+  const signature = JSON.stringify(after);
+  const sameTask = () => stillFocused(scope) && !pane.disposed && pane.run === run
     && String(pane.selected) === selected && pane.memberOpenIntent === visit
     && pane.member?.data?.task?.id === c.id
     && JSON.stringify(pane.member.data.task.after) === signature;
   return {
     label: `查看前置任务（${after.length}）`, icon: 'agents',
     onClick: () => {
-      if (!current()) { toast('当前任务或团队已变化，请重新打开前置任务', 'warn'); return; }
+      if (!sameTask()) { toast('当前任务或团队已变化，请重新打开前置任务', 'warn'); return; }
+      const intent = navigationIntent();
+      const current = () => intent() && sameTask();
       let closed = false, ctl = null;
       const body = h('div.tc-confirm');
       const cancel = () => { closed = true; ctl?.close(null, { restoreFocus: false }); };
@@ -1269,7 +1271,7 @@ function taskDependencyItem(m, pane, scope) {
           h('p.hint', '以下是登记的前置执行；当前排队原因以这条任务的记录为准。'), h('ol', rows)].filter(Boolean));
         if (scroll) scroll.scrollTop = top;
       };
-      modal({ title: '前置任务', body,
+      modal({ title: '前置任务', body, navigationIntent: intent,
         buttons: [{ label: '刷新列表', onClick: () => { render(); return false; } }, { label: '关闭', value: null }],
         init(controller) { ctl = controller; render(); },
         onDispose() { closed = true; offHost(); offWorkspace(); offLayout(); offPanes(); offAgents(); },

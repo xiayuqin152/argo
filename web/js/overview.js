@@ -227,8 +227,11 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
 export function openOverview({ only: o = null, away: filter = null, focus = null, allProjects = false } = {}) {
   if (!overlay) return false;
   ensureStylesheet('overview', asset('/css/overview.css'));
+  const prevMode = viewMode;
+  const prevScope = hostScope;
+  const prevHasFilters = hasFilters(filters);
+  if (allProjects || o || filter || focus) viewMode = 'agents';
   if (allProjects) {
-    viewMode = 'agents';
     filters = sanitizeFilters(null);
     saveOverviewFilters(filterStore, filters);
     setHostScope(HOST_SCOPE_CURRENT, { reload: false });
@@ -237,7 +240,14 @@ export function openOverview({ only: o = null, away: filter = null, focus = null
   const refilter = filter !== away || o !== only;
   away = filter;
   only = o;
-  if (open) { if (visible()) { if (refilter || focus) render(); else refreshHeader(); } return true; }
+  if (open) {
+    if (visible()) {
+      if (hostScope !== prevScope && !loaded) void load();
+      else if (refilter || focus || viewMode !== prevMode || hostScope !== prevScope || (allProjects && prevHasFilters)) render();
+      else refreshHeader();
+    }
+    return true;
+  }
   open = true;
   prevFocus = document.activeElement;
   prevTarget = captureFocusTarget(prevFocus);
