@@ -192,6 +192,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var grantApproval = BrowserGrantApproval()
     private var activePrompts: [UInt: () -> Void] = [:]
     private var promptSeq: UInt = 0
+    private var nativePromptEpoch: UInt = 0
     private let sheetPrompts: SheetPromptQueue<NSApplication.ModalResponse>
     private let controllerPromptTag = UUID()
     /// Tabs awaiting a server closedAck; the canonical catalog is unchanged
@@ -462,10 +463,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             alert.addButton(withTitle: "取消")
             alert.addButton(withTitle: "打开")
             alert.alertStyle = .warning
+            let startPromptEpoch = nativePromptEpoch
             Task { @MainActor [weak self, weak window] in
-                guard let self, let window, !self.closed else { return }
+                guard let self, let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
                 let response = await self.presentNativeAlert(alert, on: window)
-                if !self.closed, response == .alertSecondButtonReturn { NSWorkspace.shared.open(file) }
+                if !self.closed, self.nativePromptEpoch == startPromptEpoch, response == .alertSecondButtonReturn { NSWorkspace.shared.open(file) }
             }
         case "agent", "path":
             guard let mode = BrowserDownloadSend(rawValue: action) else { return }
@@ -514,8 +516,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.messageText = "没能放开第三方 Cookie"
         alert.informativeText = BrowserCookies.degradedNotice(cookieState)
         alert.addButton(withTitle: "好")
+        let startPromptEpoch = nativePromptEpoch
         Task { @MainActor [weak self, weak window] in
-            guard let self, let window, !self.closed else { return }
+            guard let self, let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
             _ = await self.presentNativeAlert(alert, on: window)
         }
     }
@@ -673,6 +676,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Resolve WKUIDelegate/file-picker continuations on disconnect, revoke or
     /// window teardown. Otherwise WebKit can keep a page's JS blocked forever.
     private func abortNativePrompts() {
+        nativePromptEpoch &+= 1
         sheetPrompts.abort(tag: controllerPromptTag)
         let abort = activePrompts.values
         activePrompts.removeAll()
@@ -2340,11 +2344,17 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.addButton(withTitle: "允许")
         alert.addButton(withTitle: "取消")
         alert.alertStyle = .warning
+        let startPromptEpoch = nativePromptEpoch
         Task { @MainActor [weak self, weak window] in
-            guard let self, let window, !self.closed else { return }
+            guard let self, let window, !self.closed,
+                  self.nativePromptEpoch == startPromptEpoch,
+                  self.grantApproval.accepts(ticket, connected: self.hostConnected,
+                                             ready: self.hostReady, epoch: self.epoch,
+                                             displayedWorkspace: self.visibleWorkspace) else { return }
             let response = await self.presentNativeAlert(alert, on: window)
             guard response == .alertFirstButtonReturn,
                   !self.closed,
+                  self.nativePromptEpoch == startPromptEpoch,
                   self.grantApproval.accepts(ticket, connected: self.hostConnected,
                                              ready: self.hostReady, epoch: self.epoch,
                                              displayedWorkspace: self.visibleWorkspace) else { return }
@@ -2619,12 +2629,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.addButton(withTitle: "清除")
         alert.addButton(withTitle: "取消")
         alert.alertStyle = .warning
+        let startPromptEpoch = nativePromptEpoch
         Task { @MainActor [weak self, weak window] in
             guard let self else { return }
             defer { self.clearingHistory = false }
-            guard let window, !self.closed else { return }
+            guard let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
             let response = await self.presentNativeAlert(alert, on: window)
-            guard response == .alertFirstButtonReturn, !self.closed else { return }
+            guard response == .alertFirstButtonReturn, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
             self.addressHistory.removeAll()
             for task in self.titleTasks.values { task.cancel() }
             self.titleTasks.removeAll()
@@ -2990,8 +3001,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.messageText = "浏览器操作失败"
         alert.informativeText = text
         alert.addButton(withTitle: "好")
+        let startPromptEpoch = nativePromptEpoch
         Task { @MainActor [weak self, weak window] in
-            guard let self, let window, !self.closed else { return }
+            guard let self, let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
             _ = await self.presentNativeAlert(alert, on: window)
         }
     }

@@ -147,21 +147,20 @@ final class HostActions {
         alert.buttons.first?.hasDestructiveAction = true
         Task { @MainActor [weak self, weak window] in
             guard let self, let window else { return }
-            let response = await self.presentAlert(alert, on: window, host: host.id) { response in
+            _ = await self.presentAlert(alert, on: window, host: host.id) { [weak self, weak window] response in
                 guard response == .alertFirstButtonReturn else { return }
                 AppDelegate.shared?.removeHost(host.id)
-            }
-            guard response == .alertFirstButtonReturn else { return }
-            HostStore.shared.delete(host.id) { [weak self, weak window] failures in
-                guard let self, let window, !failures.isEmpty else { return }
-                let failure = NSAlert()
-                failure.alertStyle = .warning
-                failure.messageText = "「\(host.displayName)」已删除，但本地数据没有全部清理"
-                failure.informativeText = failures.joined(separator: "\n")
-                failure.addButton(withTitle: "好")
-                Task { @MainActor [weak self, weak window] in
-                    guard let self, let window else { return }
-                    _ = await self.presentAlert(failure, on: window)
+                HostStore.shared.delete(host.id) { [weak self, weak window] failures in
+                    guard let self, let window, !failures.isEmpty else { return }
+                    let failure = NSAlert()
+                    failure.alertStyle = .warning
+                    failure.messageText = "「\(host.displayName)」已删除，但本地数据没有全部清理"
+                    failure.informativeText = failures.joined(separator: "\n")
+                    failure.addButton(withTitle: "好")
+                    Task { @MainActor [weak self, weak window] in
+                        guard let self, let window else { return }
+                        _ = await self.presentAlert(failure, on: window)
+                    }
                 }
             }
         }

@@ -19,6 +19,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         /// BG75-01: the page that started it, named in the executable question.
         let origin: URL?
         let promptTag = UUID()
+        var cancelled = false
         var name = ""
         var expected: Int64 = 0
         var started = false
@@ -42,6 +43,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     private let sheetPrompts: SheetPromptQueue<NSApplication.ModalResponse>
     private let promptTag = UUID()
     private let inheritedPromptTags: Set<UUID>
+    private var promptEpoch: UInt = 0
     private var active: [ObjectIdentifier: Entry] = [:]
     private var closed = false
     private var sequence = 0
@@ -118,13 +120,18 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         alert.addButton(withTitle: "仍要下载")
         alert.alertStyle = .warning
         let entryTag = entry.promptTag
+        let startEpoch = promptEpoch
         Task { @MainActor [weak self, weak window] in
-            guard let self, let window, !self.closed else {
+            guard let self, let window, !self.closed,
+                  self.promptEpoch == startEpoch,
+                  let activeEntry = self.active[key], !activeEntry.cancelled else {
                 completionHandler(nil)
                 return
             }
             let response = await self.presentAlert(alert, on: window, tag: entryTag)
-            guard !self.closed, response == .alertSecondButtonReturn, let current = self.active[key] else {
+            guard !self.closed, self.promptEpoch == startEpoch,
+                  response == .alertSecondButtonReturn,
+                  let current = self.active[key], !current.cancelled else {
                 completionHandler(nil)
                 return
             }
@@ -145,13 +152,18 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         panel.nameFieldStringValue = entry.name
         panel.canCreateDirectories = true
         let entryTag = entry.promptTag
+        let startEpoch = promptEpoch
         Task { @MainActor [weak self, weak window] in
-            guard let self, let window, !self.closed else {
+            guard let self, let window, !self.closed,
+                  self.promptEpoch == startEpoch,
+                  let activeEntry = self.active[key], !activeEntry.cancelled else {
                 completionHandler(nil)
                 return
             }
             let result = await self.presentSavePanel(panel, on: window, tag: entryTag)
-            guard !self.closed, result == .OK, let url = panel.url, let current = self.active[key] else {
+            guard !self.closed, self.promptEpoch == startEpoch,
+                  result == .OK, let url = panel.url,
+                  let current = self.active[key], !current.cancelled else {
                 completionHandler(nil)
                 return
             }
@@ -233,7 +245,9 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
 
     /// The row's 「取消」 for a download still running.
     func cancel(id: String) {
-        for entry in active.values where entry.id == id {
+        for (key, var entry) in active where entry.id == id {
+            entry.cancelled = true
+            active[key] = entry
             sheetPrompts.abort(tag: entry.promptTag)
             entry.download.cancel { _ in }
         }
@@ -314,13 +328,15 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         let alert = NSAlert()
         alert.messageText = "网页下载失败"
         alert.informativeText = error.localizedDescription
+        let startEpoch = promptEpoch
         Task { @MainActor [weak self, weak window] in
-            guard let self, let window, !self.closed else { return }
+            guard let self, let window, !self.closed, self.promptEpoch == startEpoch else { return }
             _ = await self.presentAlert(alert, on: window)
         }
     }
 
     func cancelPrompts() {
+        promptEpoch &+= 1
         sheetPrompts.abort(tag: promptTag)
     }
 
