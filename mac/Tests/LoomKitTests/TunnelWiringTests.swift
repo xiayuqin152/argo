@@ -585,4 +585,142 @@ extension TunnelWiringTests {
             XCTAssertTrue(call.contains("toLocal:"), "every Tunnel.join call must forward toLocal bytes: \(call)")
         }
     }
+
+    /// Transient control drops during `Tunnel.open` (e.g. `loomdToken`) must
+    /// cancel tracked `pendingOpeners` immediately and report a retryable
+    /// `GatewayError.network`, reserving `CancellationError` for caller task
+    /// cancellation or an explicitly stopped/deallocated tunnel.
+    func testTunnelOpenDistinguishesControlDropsFromCancellationAndCancelsInDropControl() throws {
+        XCTAssertTrue(source.contains("private var pendingOpeners: [UUID: StreamOpener] = [:]"))
+
+        let drop = try LoomSource.slice(source, from: "private func dropControl()", to: "/// `cause` is this side's name")
+        let bumpGen = try XCTUnwrap(drop.range(of: "generation += 1")).lowerBound
+        let drainOpeners = try XCTUnwrap(drop.range(of: "let openers = pendingOpeners")).lowerBound
+        let clearOpeners = try XCTUnwrap(drop.range(of: "pendingOpeners = [:]")).lowerBound
+        let cancelOpeners = try XCTUnwrap(drop.range(of: "for opener in openers.values { opener.cancel() }")).lowerBound
+        XCTAssertLessThan(bumpGen, drainOpeners, "generation must advance before pendingOpeners are cancelled")
+        XCTAssertLessThan(drainOpeners, clearOpeners)
+        XCTAssertLessThan(clearOpeners, cancelOpeners)
+
+        let openFn = try LoomSource.slice(source, from: "private func open(_ header: GatewayHeader", to: "private func openStream(")
+        XCTAssertTrue(openFn.contains("var isCancelled: Bool"))
+        XCTAssertTrue(openFn.contains("func clear()"))
+
+        let preOpen = try LoomSource.slice(openFn, from: "queue.async {", to: "let opener = StreamOpener.open(")
+        let preCancel = try XCTUnwrap(preOpen.range(of: "if box.isCancelled || Task.isCancelled")).lowerBound
+        let preHalt = try XCTUnwrap(preOpen.range(of: "if let e = self.haltError")).lowerBound
+        let preStopped = try XCTUnwrap(preOpen.range(of: "if self.stopped")).lowerBound
+        let preTailcat = try XCTUnwrap(preOpen.range(of: "guard self.host.transport != .tailcat || self.control != nil, let endpoint = self.endpoint else")).lowerBound
+        XCTAssertLessThan(preCancel, preHalt)
+        XCTAssertLessThan(preHalt, preStopped)
+        XCTAssertLessThan(preStopped, preTailcat)
+        let tailcatGuard = String(preOpen[preTailcat...])
+        XCTAssertTrue(tailcatGuard.contains("GatewayError.network("),
+                      "Tailcat control == nil while !stopped must throw retryable GatewayError.network")
+        XCTAssertFalse(tailcatGuard.contains("CancellationError()"),
+                       "Tailcat control == nil must not throw CancellationError")
+
+        let completion = try LoomSource.slice(openFn, from: "let opener = StreamOpener.open(", to: "if let opener {")
+        let clearBox = try XCTUnwrap(completion.range(of: "box.clear()")).lowerBound
+        let removePending = try XCTUnwrap(completion.range(of: "self?.pendingOpeners.removeValue(forKey: openID)")).lowerBound
+        let checkBoxCancel = try XCTUnwrap(completion.range(of: "if box.isCancelled")).lowerBound
+        let checkSelf = try XCTUnwrap(completion.range(of: "guard let self else")).lowerBound
+        let checkHalt = try XCTUnwrap(completion.range(of: "if let e = self.haltError")).lowerBound
+        let checkStopped = try XCTUnwrap(completion.range(of: "if self.stopped")).lowerBound
+        let checkGen = try XCTUnwrap(completion.range(of: "guard g == self.generation else")).lowerBound
+        let checkFatal = try XCTUnwrap(completion.range(of: "if case .failure(let e) = result, e.isFatal")).lowerBound
+        XCTAssertLessThan(clearBox, checkBoxCancel)
+        XCTAssertLessThan(removePending, checkBoxCancel)
+        XCTAssertLessThan(checkBoxCancel, checkSelf)
+        XCTAssertLessThan(checkSelf, checkHalt)
+        XCTAssertLessThan(checkHalt, checkStopped)
+        XCTAssertLessThan(checkStopped, checkGen)
+        XCTAssertLessThan(checkGen, checkFatal)
+
+        let genBranch = try LoomSource.slice(completion, from: "guard g == self.generation else", to: "if case .failure(let e) = result, e.isFatal")
+        XCTAssertTrue(genBranch.contains("opened.connection.cancel()"))
+        XCTAssertTrue(genBranch.contains("GatewayError.network("),
+                      "generation mismatch while !stopped must throw retryable GatewayError.network")
+        XCTAssertFalse(genBranch.contains("CancellationError()"),
+                       "generation mismatch must not throw CancellationError")
+
+        let register = try LoomSource.slice(openFn, from: "if let opener {", to: "} onCancel:")
+        XCTAssertTrue(register.contains("self.pendingOpeners[openID] = opener"))
+        XCTAssertTrue(register.contains("box.set(opener)"))
+    }
+
+    /// `HostSession.runRemote` may only swallow `CancellationError` when the
+    /// session is stopped, superseded by a newer connect pass, or its task was
+    /// actually cancelled; any unexpected `CancellationError` on an active pass
+    /// must tear down the tunnel and transition `HostSessionCore` out of
+    /// `.reconnecting`.
+    func testRunRemoteOnlySwallowsCancellationWhenPassIsStoppedSupersededOrCancelled() throws {
+        let host = read(relative: "Sources/Loom/HostSession.swift")
+        let remote = try LoomSource.slice(host, from: "private func runRemote(seq: Int) async {", to: "private func runLocal(seq: Int) async {")
+        let cancelCatch = try LoomSource.slice(remote, from: "} catch is CancellationError {", to: "} catch {")
+        let activeGuard = try XCTUnwrap(cancelCatch.range(of: "guard !stopped, connectSeq == seq, !Task.isCancelled else { return }")).lowerBound
+        let stopCall = try XCTUnwrap(cancelCatch.range(of: "stopTunnel()")).lowerBound
+        XCTAssertLessThan(activeGuard, stopCall)
+        XCTAssertTrue(cancelCatch.contains("GatewayError.network("))
+        XCTAssertTrue(cancelCatch.contains("core.connectFailed("))
+        XCTAssertTrue(cancelCatch.contains("retryable: RecoveryFailure.isRetryable(error)"))
+        XCTAssertTrue(cancelCatch.contains("pushConnection()"))
+        XCTAssertTrue(cancelCatch.contains("onStatus?("))
+        XCTAssertTrue(cancelCatch.contains("claimPendingExternalRound()"))
+    }
+
+    /// Drives `HostSessionCore` through a control drop during `loomdToken()`:
+    /// transitioning via `connectFailed(..., retryable: true)` moves the host
+    /// out of `.reconnecting` so menu-bar actions and external wake/network
+    /// recovery can start a fresh connect pass instead of stranding a zombie.
+    @MainActor
+    func testControlDropDuringTokenOpenTransitionsCoreOutOfReconnectingAndEnablesRecovery() {
+        let id = UUID()
+        let core = HostSessionCore(hostID: id, kind: .remote, name: "dev-box")
+
+        XCTAssertTrue(core.beginConnect(manual: false))
+        core.transportStarting(attempt: 1, max: 3)
+        core.markLinkUp()
+        XCTAssertNil(core.token)
+
+        // Control stream drops while `loomdToken` is in flight (attempt 1/3).
+        core.transportQueue.sync { _ = core.transportBudget.recordFailure() }
+        core.transportExited(message: "网关关闭了控制连接", attempt: 1, max: 3)
+        XCTAssertEqual(core.state, .reconnecting(attempt: 1, max: 3))
+
+        // If `runRemote` left the tunnel alive, a later `hello` with `token == nil`
+        // only flips `link = .live` while keeping `.reconnecting` and blocking new rounds.
+        XCTAssertEqual(core.externalRoundDecision(hasTunnel: true, connectInFlight: false),
+                       .init(recordPending: false, action: .forwardToTunnel))
+
+        // With the fix, `Tunnel.open` throws retryable `GatewayError.network`
+        // and `runRemote` tears down the tunnel and records `connectFailed`.
+        let dropError = GatewayError.network("控制连接已断开，请重试")
+        XCTAssertFalse(dropError is CancellationError)
+        XCTAssertTrue(RecoveryFailure.isRetryable(dropError))
+
+        core.connectFailed(reason: dropError.localizedDescription, pairingRequired: false,
+                           retryable: RecoveryFailure.isRetryable(dropError))
+        XCTAssertEqual(core.state, .failed(reason: dropError.localizedDescription))
+        XCTAssertEqual(core.menuStatus, .failed(reason: dropError.localizedDescription))
+        XCTAssertTrue(core.failedRetryable)
+        XCTAssertTrue(core.canStartExternalRound)
+        XCTAssertTrue(core.claimsPendingRound(true))
+        XCTAssertEqual(core.externalRoundDecision(hasTunnel: false, connectInFlight: false),
+                       .init(recordPending: false, action: .startRound))
+
+        // If that control drop also exhausted the 3/3 automatic budget before
+        // `onState(.exhausted)` arrived on @MainActor, `connectFailed` preserves
+        // `.reconnectStopped` while still allowing an external recovery round.
+        core.transportQueue.sync {
+            _ = core.transportBudget.recordFailure()
+            _ = core.transportBudget.recordFailure()
+        }
+        core.connectFailed(reason: dropError.localizedDescription, pairingRequired: false,
+                           retryable: RecoveryFailure.isRetryable(dropError))
+        XCTAssertEqual(core.state, .reconnectStopped(attempt: 3, max: 3))
+        XCTAssertTrue(core.canStartExternalRound)
+        XCTAssertEqual(core.externalRoundDecision(hasTunnel: false, connectInFlight: false),
+                       .init(recordPending: false, action: .startRound))
+    }
 }

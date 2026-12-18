@@ -604,6 +604,14 @@ final class HostSession {
             onPage?(ports.0, token)
             activateHostServices()
         } catch is CancellationError {
+            guard !stopped, connectSeq == seq, !Task.isCancelled else { return }
+            let error = GatewayError.network("连接已中断，请重试")
+            stopTunnel()
+            core.connectFailed(reason: error.localizedDescription, pairingRequired: false,
+                               retryable: RecoveryFailure.isRetryable(error))
+            pushConnection()
+            onStatus?(error.localizedDescription, false, true)
+            claimPendingExternalRound()
         } catch {
             guard !stopped, connectSeq == seq else { return }
             stopTunnel()
