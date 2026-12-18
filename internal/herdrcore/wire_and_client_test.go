@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -2086,4 +2087,283 @@ func BenchmarkWriteFrameLarge(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func shortHotRestartSocket(t *testing.T) string {
+	t.Helper()
+	// Unix sockaddr_un.sun_path is limited to 104 bytes on macOS (108 on Linux);
+	// t.TempDir() embeds long test/subtest names under TMPDIR and can overflow it.
+	dir, err := os.MkdirTemp("/tmp", "hc-hotrestart-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "hc.sock")
+}
+
+type fakeHotRestartServer struct {
+	ln     net.Listener
+	pid    atomic.Uint32
+	closed atomic.Bool
+	onStop func()
+	wg     sync.WaitGroup
+}
+
+func startFakeHotRestartServer(t *testing.T, sock string, pid uint32, onStop func()) *fakeHotRestartServer {
+	t.Helper()
+	_ = os.Remove(sock)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen %s: %v", sock, err)
+	}
+	s := &fakeHotRestartServer{ln: ln, onStop: onStop}
+	s.pid.Store(pid)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go s.serveConn(conn)
+		}
+	}()
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func (s *fakeHotRestartServer) Close() {
+	if s.closed.Swap(true) {
+		return
+	}
+	_ = s.ln.Close()
+	s.wg.Wait()
+}
+
+func (s *fakeHotRestartServer) serveConn(conn net.Conn) {
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	for {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.Unmarshal(line, &req); err != nil {
+			return
+		}
+		id := string(bytes.TrimSpace(req.ID))
+		var resp string
+		switch req.Method {
+		case "hello":
+			resp = `{"jsonrpc":"2.0","id":` + id + `,"result":{"generation":1,"version":"0.1.22","core":{"id":"c1","name":"test"},"framed":false}}`
+		case "server.status":
+			resp = `{"jsonrpc":"2.0","id":` + id + `,"result":{"version":"0.1.22","pid":` + strconv.FormatUint(uint64(s.pid.Load()), 10) + `,"core":{"id":"c1","name":"test"}}}`
+		case "server.restart":
+			resp = `{"jsonrpc":"2.0","id":` + id + `,"result":{"ok":true}}`
+			_, _ = conn.Write([]byte(resp + "\n"))
+			if s.onStop != nil {
+				s.onStop()
+			}
+			return
+		default:
+			resp = `{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32601,"message":"unknown method"}}`
+		}
+		if _, err := conn.Write([]byte(resp + "\n")); err != nil {
+			return
+		}
+	}
+}
+
+// Regression (schp-4): HotRestart must wait beyond 600ms for slow shutdowns,
+// fail on shutdown timeout instead of returning (true, nil) against the old
+// daemon, honor ctx cancellation promptly, detect supervisor replacement, and
+// reject a post-spawn server still serving the old PID.
+func TestHotRestartShutdownWaitCancelAndPIDVerification(t *testing.T) {
+	const (
+		fakeOldPID uint32 = 0x3fffffff
+		fakeNewPID uint32 = 0x3ffffffe
+	)
+
+	t.Run("slow_shutdown_over_600ms_succeeds", func(t *testing.T) {
+		sock := shortHotRestartSocket(t)
+		var oldSrv *fakeHotRestartServer
+		oldSrv = startFakeHotRestartServer(t, sock, fakeOldPID, func() {
+			go func() {
+				time.Sleep(750 * time.Millisecond)
+				oldSrv.Close()
+			}()
+		})
+
+		var spawnedAfterClose atomic.Bool
+		var spawnCalls atomic.Int32
+		c, err := NewClient(ClientOptions{
+			Socket: sock,
+			StartFunc: func(context.Context, string, string, bool) error {
+				spawnCalls.Add(1)
+				if oldSrv.closed.Load() {
+					spawnedAfterClose.Store(true)
+				}
+				startFakeHotRestartServer(t, sock, fakeNewPID, nil)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		restarted, err := c.HotRestart(context.Background(), "/fake/herdr-core")
+		if err != nil || !restarted {
+			t.Fatalf("HotRestart = (%v, %v), want (true, nil)", restarted, err)
+		}
+		if !spawnedAfterClose.Load() || spawnCalls.Load() != 1 {
+			t.Fatalf("spawnedAfterClose=%v spawnCalls=%d, want true and 1", spawnedAfterClose.Load(), spawnCalls.Load())
+		}
+	})
+
+	t.Run("shutdown_timeout_returns_error_instead_of_accepting_old_server", func(t *testing.T) {
+		orig := hotRestartShutdownTimeout
+		hotRestartShutdownTimeout = 250 * time.Millisecond
+		t.Cleanup(func() { hotRestartShutdownTimeout = orig })
+
+		sock := shortHotRestartSocket(t)
+		startFakeHotRestartServer(t, sock, fakeOldPID, nil)
+
+		var spawnCalls atomic.Int32
+		c, err := NewClient(ClientOptions{
+			Socket: sock,
+			StartFunc: func(context.Context, string, string, bool) error {
+				spawnCalls.Add(1)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		restarted, err := c.HotRestart(context.Background(), "/fake/herdr-core")
+		if err == nil || restarted {
+			t.Fatalf("HotRestart = (%v, %v), want (false, timeout error)", restarted, err)
+		}
+		if !strings.Contains(err.Error(), "did not shut down") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if spawnCalls.Load() != 0 {
+			t.Fatalf("StartFunc called %d times despite shutdown timeout, want 0", spawnCalls.Load())
+		}
+	})
+
+	t.Run("ctx_cancel_aborts_immediately", func(t *testing.T) {
+		sock := shortHotRestartSocket(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		startFakeHotRestartServer(t, sock, fakeOldPID, func() {
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				cancel()
+			}()
+		})
+
+		c, err := NewClient(ClientOptions{
+			Socket: sock,
+			StartFunc: func(context.Context, string, string, bool) error {
+				t.Error("StartFunc should not be called when ctx is canceled")
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		start := time.Now()
+		restarted, err := c.HotRestart(ctx, "/fake/herdr-core")
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) || restarted {
+			t.Fatalf("HotRestart = (%v, %v), want (false, context.Canceled)", restarted, err)
+		}
+		if elapsed > 300*time.Millisecond {
+			t.Fatalf("HotRestart took %v after ctx cancel, want prompt abort (<300ms)", elapsed)
+		}
+	})
+
+	t.Run("post_spawn_same_pid_rejected", func(t *testing.T) {
+		sock := shortHotRestartSocket(t)
+		var oldSrv *fakeHotRestartServer
+		oldSrv = startFakeHotRestartServer(t, sock, fakeOldPID, func() {
+			go oldSrv.Close()
+		})
+
+		c, err := NewClient(ClientOptions{
+			Socket: sock,
+			StartFunc: func(context.Context, string, string, bool) error {
+				// Simulate a daemon returning the exact same old PID after spawn.
+				startFakeHotRestartServer(t, sock, fakeOldPID, nil)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		restarted, err := c.HotRestart(context.Background(), "/fake/herdr-core")
+		if err == nil || restarted {
+			t.Fatalf("HotRestart = (%v, %v), want (false, same-PID verification error)", restarted, err)
+		}
+		if !strings.Contains(err.Error(), strconv.FormatUint(uint64(fakeOldPID), 10)) {
+			t.Fatalf("expected error mentioning old pid %d, got: %v", fakeOldPID, err)
+		}
+	})
+
+	t.Run("real_pid_exits_and_supervisor_already_replaced", func(t *testing.T) {
+		cmd := exec.Command("/bin/sleep", "30")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var stopChildOnce sync.Once
+		stopChild := func() {
+			stopChildOnce.Do(func() {
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			})
+		}
+		t.Cleanup(stopChild)
+
+		sock := shortHotRestartSocket(t)
+		var srv *fakeHotRestartServer
+		srv = startFakeHotRestartServer(t, sock, uint32(cmd.Process.Pid), func() {
+			go func() {
+				stopChild()
+				// External supervisor replaced the server on the same socket
+				// with a new PID without leaving an ErrNoSocket window.
+				srv.pid.Store(fakeNewPID)
+			}()
+		})
+
+		var spawnCalls atomic.Int32
+		c, err := NewClient(ClientOptions{
+			Socket: sock,
+			StartFunc: func(context.Context, string, string, bool) error {
+				spawnCalls.Add(1)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		restarted, err := c.HotRestart(context.Background(), "/fake/herdr-core")
+		if err != nil || !restarted {
+			t.Fatalf("HotRestart = (%v, %v), want (true, nil)", restarted, err)
+		}
+		if spawnCalls.Load() != 0 {
+			t.Fatalf("StartFunc called %d times when supervisor already replaced daemon, want 0", spawnCalls.Load())
+		}
+	})
 }

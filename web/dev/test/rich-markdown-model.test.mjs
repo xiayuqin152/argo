@@ -251,4 +251,33 @@ test('Markdown round trips and local editing', async (t) => {
     assert.equal(deepQuoteModel.doc.firstChild.type.name, 'source_block');
     assert.equal(deepQuoteModel.serialize(), deepQuoteSource);
   });
+  await t.test('patchInline preserves repeated-character/word deletions and escaped pipes in table cells', () => {
+    for (const [source, needle, replacement, expected] of [
+      ['hello world\n', 'hello', 'helo', 'helo world\n'],
+      ['1000\n', '1000', '100', '100\n'],
+      ['aaa\n', 'aaa', 'aa', 'aa\n'],
+      ['foo foo\n', 'foo foo', 'foo', 'foo\n'],
+      ['**aa** bb\n', 'aa', 'a', '**a** bb\n'],
+    ]) {
+      const model = parseRichMarkdown(source);
+      const nextDoc = replaceText(model, needle, replacement);
+      assert.equal(model.serialize(nextDoc), expected, `${source.trim()} -> ${expected.trim()}`);
+    }
+
+    // Editing a table cell containing an escaped pipe (`a\|b` -> `a\|bc`) or inserting `|` after `\` keeps a 2-column table.
+    const tableSrc = '| col1 | col2 |\n| --- | --- |\n| a\\|b | ok |\n';
+    const tableModel = parseRichMarkdown(tableSrc);
+    const editedPipe = tableModel.serialize(replaceText(tableModel, 'a|b', 'a|bc'));
+    const reparsedPipe = parseRichMarkdown(editedPipe);
+    assert.equal(reparsedPipe.doc.firstChild.type.name, 'table');
+    assert.equal(reparsedPipe.doc.firstChild.child(1).childCount, 2, `escaped pipe must stay 2 columns: ${editedPipe}`);
+    assert.equal(reparsedPipe.doc.firstChild.child(1).child(0).textContent, 'a|bc');
+
+    const slashSrc = '| col1 | col2 |\n| --- | --- |\n| a\\\\b | ok |\n';
+    const slashModel = parseRichMarkdown(slashSrc);
+    const editedSlash = slashModel.serialize(replaceText(slashModel, 'a\\b', 'a\\|b'));
+    const reparsedSlash = parseRichMarkdown(editedSlash);
+    assert.equal(reparsedSlash.doc.firstChild.child(1).childCount, 2, `pipe inserted after literal backslash must stay 2 columns: ${editedSlash}`);
+    assert.equal(reparsedSlash.doc.firstChild.child(1).child(0).textContent, 'a\\|b');
+  });
 });

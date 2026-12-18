@@ -300,7 +300,7 @@ export class MarkdownDocument {
       const prefix = /^[ \t]*\|/.exec(template)?.[0] || '', suffix = /\|[ \t]*$/.exec(template)?.[0] || '';
       return prefix + children(row).map((cell) => {
         const cr = this.records.get(cell.attrs.origin);
-        if (!cr || !columns.has(cell.attrs.origin)) return ' ' + print({ type: 'paragraph', children: phrasing(cell.firstChild) }).replace(/(?<!\\)\|/g, '\\|') + ' ';
+        if (!cr || !columns.has(cell.attrs.origin)) return ' ' + print({ type: 'tableCell', children: phrasing(cell.firstChild) }) + ' ';
         const value = cr.node.content.eq(cell.content) ? this.source.slice(cr.start, cr.end) : this.patchInline(cell, cr);
         const column = columns.get(cell.attrs.origin), oldRow = cellRows.get(cell.attrs.origin);
         let body = value;
@@ -318,8 +318,10 @@ export class MarkdownDocument {
     const start = previous.content.findDiffStart(inline.content);
     const end = previous.content.findDiffEnd(inline.content);
     if (start === null || !end) return this.source.slice(r.start, r.end);
-    if (end.a < start) { end.b += start - end.a; end.a = start; }
+    const overlap = start - Math.min(end.a, end.b);
+    if (overlap > 0) { end.a += overlap; end.b += overlap; }
     const delta = end.b - end.a;
+    const container = r.ast.type === 'tableCell' ? 'tableCell' : 'paragraph';
     const spans = r.inlineSpans.filter((s) => s.from <= start && s.to >= end.a).sort((a, b) => (a.to - a.from) - (b.to - b.from));
     for (const span of spans) {
       const a = span.ast;
@@ -329,17 +331,16 @@ export class MarkdownDocument {
       if (!sameMarks) continue;
       const raw = this.source.slice(a.position.start.offset, a.position.end.offset);
       let value = now.textBetween(0, now.size);
-      if (raw.replace(/\r\n?/g, '\n') === a.value) {
+      if (raw.replace(/\r\n?/g, '\n') === a.value && !(start > span.from && a.value[start - span.from - 1] === '\\')) {
         const from = start - span.from, oldTo = end.a - span.from, newTo = end.b - span.from;
         const inserted = value.slice(from, newTo);
         // Give the serializer the surrounding word context: a space typed at
         // the end of a heading is not a leading space of a fresh paragraph.
         const head = from && a.value[from - 1] !== '\n' ? 'a' : '';
         const tail = oldTo < a.value.length && a.value[oldTo] !== '\n' ? 'a' : '';
-        let escaped = inserted ? print({ type: 'paragraph', children: [{ type: 'text', value: head + inserted + tail }] }).slice(head.length, tail ? -tail.length : undefined) : '';
-        if (r.ast.type === 'tableCell') escaped = escaped.replace(/(?<!\\)\|/g, '\\|');
+        const escaped = inserted ? print({ type: container, children: [{ type: 'text', value: head + inserted + tail }] }).slice(head.length, tail ? -tail.length : undefined) : '';
         value = raw.slice(0, offsetInRaw(raw, from)) + escaped.replace(/\r?\n/g, this.eol) + raw.slice(offsetInRaw(raw, oldTo));
-      } else value = print({ type: 'paragraph', children: [{ type: 'text', value }] });
+      } else value = print({ type: container, children: [{ type: 'text', value }] }).replace(/\r?\n/g, this.eol);
       return this.source.slice(r.start, a.position.start.offset) + value + this.source.slice(a.position.end.offset, r.end);
     }
     // A mark/image/link edit rewrites only the touched top-level inline nodes.
@@ -349,12 +350,10 @@ export class MarkdownDocument {
     if (touched.length) {
       const first = touched[0], last = touched.at(-1);
       const fragment = inline.content.cut(first.from, last.to + delta);
-      let value = print({ type: 'paragraph', children: phrasing(schemaParagraph(fragment)) });
-      if (r.ast.type === 'tableCell') value = value.replace(/(?<!\\)\|/g, '\\|');
+      const value = print({ type: container, children: phrasing(schemaParagraph(fragment)) });
       return this.source.slice(r.start, first.ast.position.start.offset) + value.replace(/\r?\n/g, this.eol) + this.source.slice(last.ast.position.end.offset, r.end);
     }
-    let value = print({ type: 'paragraph', children: phrasing(inline) });
-    if (r.ast.type === 'tableCell') value = value.replace(/(?<!\\)\|/g, '\\|');
+    const value = print({ type: container, children: phrasing(inline) });
     return this.source.slice(r.start, r.inlineStart) + value.replace(/\r?\n/g, this.eol) + this.source.slice(r.inlineEnd, r.end);
   }
   patch(node) {

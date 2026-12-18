@@ -132,17 +132,27 @@ func (d *Router) list(w http.ResponseWriter, _ *http.Request) {
 func (d *Router) Hosts() []Host {
 	d.mu.Lock()
 	list := make([]Host, 0, len(d.hosts)+1)
+	hasLocal := false
 	if d.localID == "" {
-		list = append(list, Host{ID: "self", Name: "本地", Kind: "local", State: "online", Capabilities: d.capabilities()})
+		list = append(list, Host{ID: "self", Name: "本地", Kind: "local", State: "online"})
+		hasLocal = true
 	}
 	for _, rt := range d.hosts {
 		h := rt.public()
 		if h.Kind == "local" {
-			h.Capabilities = d.capabilities()
+			hasLocal = true
 		}
 		list = append(list, h)
 	}
 	d.mu.Unlock()
+	if hasLocal {
+		caps := d.capabilities()
+		for i := range list {
+			if list[i].Kind == "local" {
+				list[i].Capabilities = append([]string{}, caps...)
+			}
+		}
+	}
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].Kind != list[j].Kind {
 			return list[i].Kind == "local"

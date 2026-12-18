@@ -131,6 +131,7 @@ export class RichMarkdownEditor {
         this.view.updateState(this.view.state.apply(tr));
         if (tr.docChanged) this.onChange(this.model.serialize(this.view.state.doc));
         if (this.slash && !this.isDead()) this.slashMenu();
+        else if (this.menu && !this.slash && !this.isDead()) this.closeMenu();
       },
       handleKeyDown: (_view, e) => this.menuKey(e),
       handleClickOn: (_v, _pos, node, _nodePos, e) => {
@@ -157,7 +158,7 @@ export class RichMarkdownEditor {
         },
       },
     });
-    this.outside = (e) => { if (this.menu && !this.menu.contains(e.target) && !this.view.dom.contains(e.target)) this.closeMenu(); };
+    this.outside = (e) => { if (this.menu && !this.menu.contains(e.target) && (!this.slash || !this.view.dom.contains(e.target))) this.closeMenu(); };
     document.addEventListener('pointerdown', this.outside);
     this.themeObserver = new MutationObserver(() => {
       if (this.isDead()) return;
@@ -269,7 +270,7 @@ export class RichMarkdownEditor {
     } else return false;
     e.preventDefault(); e.stopPropagation(); return true;
   }
-  closeMenu() { this.menu?.remove(); this.menu = null; this.slash = null; }
+  closeMenu() { clearTimeout(this.slashTimer); this.slashTimer = 0; this.menu?.remove(); this.menu = null; this.slash = null; }
   highlight(query) { if (this.isDead()) return; this.query = query; this.view.updateState(this.view.state); }
   destroy() {
     if (this.destroyed) return;

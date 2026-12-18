@@ -57,7 +57,9 @@ func (h *harness) pageCookie() string {
 func newHarness(t testing.TB, options Options) *harness {
 	t.Helper()
 	options.Token = mainToken
-	options.Capabilities = func() []string { return []string{"serve.local", "projects"} }
+	if options.Capabilities == nil {
+		options.Capabilities = func() []string { return []string{"serve.local", "projects"} }
+	}
 	h := &harness{t: t, d: New(options)}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	h.ctx = ctx
@@ -1305,6 +1307,23 @@ func TestRuntimeArgoSlowResponseProxyTimeout(t *testing.T) {
 		{http.MethodGet, "/api/runtime/argo", true},
 		{http.MethodGet, "/api/runtime/argo?check=1", true},
 		{http.MethodPost, "/api/runtime/argo/update", true},
+		{http.MethodGet, "/api/sessions", true},
+		{http.MethodGet, "/api/sessions/abc/export", true},
+		{http.MethodGet, "/api/sessions/vault?body=1&q=x", true},
+		{http.MethodGet, "/api/sessions/sources", true},
+		{http.MethodGet, "/api/sessions/trash", true},
+		{http.MethodGet, "/api/sessions/abc/details", true},
+		{http.MethodGet, "/api/sessions/abc/transcript", true},
+		{http.MethodGet, "/api/sessions/search?q=x", true},
+		{http.MethodGet, "/api/sessions2", false},
+		{http.MethodGet, "/api/repositories/scan", true},
+		{http.MethodGet, "/api/usage/summary", true},
+		{http.MethodGet, "/api/usage/upstream", true},
+		{http.MethodGet, "/api/upstream/gate", true},
+		{http.MethodGet, "/api/files/search?q=x", true},
+		{http.MethodGet, "/api/files/text?path=/a", false},
+		{http.MethodGet, "/api/restore/ended", true},
+		{http.MethodGet, "/api/stats", true},
 		{http.MethodGet, "/api/health", false},
 	} {
 		req := httptest.NewRequest(tc.method, tc.target, nil)
@@ -1328,21 +1347,226 @@ func TestRuntimeArgoSlowResponseProxyTimeout(t *testing.T) {
 	})
 	h.bind(hostA, a.URL, tokenA)
 
-	// Fast route still hits the 60ms proxy header timeout.
+	// Fast routes still hit the 60ms proxy header timeout.
 	h.checkFault(prefix+"/"+hostA+"/health", 504, "host_timeout", hostA)
+	h.checkFault(prefix+"/"+hostA+"/files/text?path=/a", 504, "host_timeout", hostA)
 
-	// Slow proxied GET /api/hosts/{id}/runtime/argo?check=1 outlives the header timeout.
-	resp, body := h.request(http.MethodGet, prefix+"/"+hostA+"/runtime/argo?check=1", nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /api/hosts/%s/runtime/argo?check=1 = %d %s, want 200", hostA, resp.StatusCode, body)
+	// Slow proxied routes outlive Options.Timeout after GotConn.
+	for _, tc := range []struct {
+		target   string
+		wantPath string
+	}{
+		{"/runtime/argo?check=1", "/api/runtime/argo"},
+		{"/sessions/abc/export", "/api/sessions/abc/export"},
+		{"/sessions/vault?body=1&q=x", "/api/sessions/vault"},
+		{"/sessions/sources", "/api/sessions/sources"},
+		{"/repositories/scan", "/api/repositories/scan"},
+		{"/usage/summary", "/api/usage/summary"},
+		{"/usage/upstream", "/api/usage/upstream"},
+		{"/upstream/gate", "/api/upstream/gate"},
+		{"/files/search?q=x", "/api/files/search"},
+		{"/restore/ended", "/api/restore/ended"},
+		{"/stats", "/api/stats"},
+	} {
+		resp, body := h.request(http.MethodGet, prefix+"/"+hostA+tc.target, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/hosts/%s%s = %d %s, want 200", hostA, tc.target, resp.StatusCode, body)
+		}
+		var got struct {
+			Path    string `json:"path"`
+			Checked bool   `json:"checked"`
+		}
+		if err := json.Unmarshal(body, &got); err != nil || got.Path != tc.wantPath || !got.Checked {
+			t.Fatalf("GET %s unexpected proxied body: %s (err=%v)", tc.target, body, err)
+		}
 	}
-	var got struct {
-		Path    string `json:"path"`
-		Check   string `json:"check"`
-		Checked bool   `json:"checked"`
+}
+
+func TestHostsDoesNotHoldRouterMutexAcrossCapabilitiesRPC(t *testing.T) {
+	// Verify nil/empty Capabilities still serializes as JSON [] (never null).
+	dEmpty := New(Options{Token: mainToken, Capabilities: func() []string { return nil }})
+	defer dEmpty.Close()
+	if raw, err := json.Marshal(dEmpty.Hosts()); err != nil || !bytes.Contains(raw, []byte(`"capabilities":[]`)) {
+		t.Fatalf("nil capabilities JSON = %s (err=%v), want empty array []", raw, err)
 	}
-	if err := json.Unmarshal(body, &got); err != nil || got.Path != "/api/runtime/argo" || got.Check != "1" || !got.Checked {
-		t.Fatalf("unexpected proxied body: %s (err=%v)", body, err)
+
+	for _, tc := range []struct {
+		name      string
+		bindLocal bool
+	}{
+		{"unregistered self local host", false},
+		{"registered local host", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			var released sync.Once
+			defer released.Do(func() { close(release) })
+
+			h := newHarness(t, Options{
+				Capabilities: func() []string {
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+					<-release
+					return []string{"serve.local", "ext.slow"}
+				},
+			})
+
+			a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, http.StatusOK, map[string]string{"owner": "A", "path": r.URL.Path})
+			})
+			b := upstream(t, tokenB, func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, http.StatusOK, map[string]string{"owner": "B", "path": r.URL.Path})
+			})
+
+			if tc.bindLocal {
+				h.bindLocal()
+				h.bind(hostA, a.URL, tokenA)
+			} else {
+				h.connect()
+			}
+
+			type hostsResp struct {
+				status int
+				body   []byte
+				err    error
+			}
+			hostsDone := make(chan hostsResp, 1)
+			go func() {
+				req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, h.srv.URL+prefix, nil)
+				if err != nil {
+					hostsDone <- hostsResp{err: err}
+					return
+				}
+				req.Header.Set("Authorization", "Bearer "+mainToken)
+				resp, err := h.client.Do(req)
+				if err != nil {
+					hostsDone <- hostsResp{err: err}
+					return
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				hostsDone <- hostsResp{status: resp.StatusCode, body: body, err: err}
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("GET /api/hosts did not invoke Options.Capabilities")
+			}
+
+			// While GET /api/hosts is blocked inside Options.Capabilities, dispatch() and apply() must not stall.
+			sendCmd := func(m message) error {
+				raw, err := json.Marshal(m)
+				if err != nil {
+					return err
+				}
+				if err := h.native.Write(h.ctx, websocket.MessageText, raw); err != nil {
+					return err
+				}
+				_, rb, err := h.native.Read(h.ctx)
+				if err != nil {
+					return err
+				}
+				var out reply
+				if err := json.Unmarshal(rb, &out); err != nil {
+					return err
+				}
+				if !out.OK {
+					return context.DeadlineExceeded
+				}
+				return nil
+			}
+			opDone := make(chan error, 1)
+			go func() {
+				if tc.bindLocal {
+					req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, h.srv.URL+prefix+"/"+hostA+"/projects", nil)
+					if err != nil {
+						opDone <- err
+						return
+					}
+					req.Header.Set("Authorization", "Bearer "+mainToken)
+					resp, err := h.client.Do(req)
+					if err != nil {
+						opDone <- err
+						return
+					}
+					body, _ := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"owner":"A"`)) {
+						opDone <- context.DeadlineExceeded
+						return
+					}
+					if err := sendCmd(message{
+						Op: "register", HostID: hostB, Kind: "remote", Name: "远程 B",
+						Endpoint: strings.TrimPrefix(b.URL, "http://"), Bearer: tokenB,
+					}); err != nil {
+						opDone <- err
+						return
+					}
+				} else {
+					// Unregistered self: local registration via apply() and dispatch() lookup must both proceed immediately.
+					if err := sendCmd(message{
+						Op: "register", HostID: localID, Kind: "local", Name: "本地",
+						Endpoint: strings.TrimPrefix(h.srv.URL, "http://"), Bearer: mainToken,
+					}); err != nil {
+						opDone <- err
+						return
+					}
+					req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, h.srv.URL+prefix+"/"+localID+"/projects", nil)
+					if err != nil {
+						opDone <- err
+						return
+					}
+					req.Header.Set("Authorization", "Bearer "+mainToken)
+					resp, err := h.client.Do(req)
+					if err != nil {
+						opDone <- err
+						return
+					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						opDone <- context.DeadlineExceeded
+						return
+					}
+				}
+				opDone <- nil
+			}()
+
+			select {
+			case err := <-opDone:
+				if err != nil {
+					t.Fatalf("concurrent dispatch/apply failed while Capabilities blocked: %v", err)
+				}
+			case <-time.After(1 * time.Second):
+				t.Fatal("dispatch/apply stalled on Router.mu while Options.Capabilities was blocked")
+			}
+
+			released.Do(func() { close(release) })
+			got := <-hostsDone
+			if got.err != nil || got.status != http.StatusOK {
+				t.Fatalf("GET /api/hosts failed: status=%d err=%v body=%s", got.status, got.err, got.body)
+			}
+			var hosts []Host
+			if err := json.Unmarshal(got.body, &hosts); err != nil {
+				t.Fatalf("decode hosts: %v (%s)", err, got.body)
+			}
+			foundLocal := false
+			for _, host := range hosts {
+				if host.Kind == "local" {
+					foundLocal = true
+					if !slices.Equal(host.Capabilities, []string{"serve.local", "ext.slow"}) {
+						t.Fatalf("local host capabilities = %v, want [serve.local ext.slow]", host.Capabilities)
+					}
+				}
+			}
+			if !foundLocal {
+				t.Fatalf("missing local host in response: %+v", hosts)
+			}
+		})
 	}
 }
 

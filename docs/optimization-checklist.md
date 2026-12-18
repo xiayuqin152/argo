@@ -2,16 +2,16 @@
 
 体验、性能、正确性和新功能分别验证。测量使用临时目录中的合成数据。涉及主机、权限和会话归属的用例同时检查正常路径及失败后的状态。
 
-## 当前进度 · 12 月 18 日 07:05（北京时间）
+## 当前进度 · 12 月 18 日 08:40（北京时间）
 
 | 方向 | 已验收 | 正在处理或需要复测 |
 | --- | --- | --- |
-| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁、远程服务端一键检测与无损升级、跨宿主设置瞬态隔离、全局终端搜索弹窗栈接入、用量浮层 `Escape` 避让与悬浮终端 `swapTerminal` 原位替换 | macOS 实体机安装与真机人工复核 |
-| 性能 | 大工作区热开、任务汇总、实时会话唤醒、长会话有界回放共享（113.5 → 2.43 ms）、聊天图片 304 校验缓存、跨屏 SGR 弱显零分配快进、`gitStatusCache`/`trustNotices`/`continueEngine` 有界 LRU 淘汰及 `agentHub`/`trustNotices`/`continueEngine` 磁盘 I/O 移出全局锁 | 持续关注超长运行开销 |
-| 正确性 | 抢先输入与握手后归属复核、会话注销与队列接管死锁消除、`ControlGate` 符号索引/`browser`/`ui.*`/`agent.continue` 跨工作区隔离、Claude 自动压缩 `logicalParentUuid` 链路不断裂、Workflow 子代理计量归属与 `<synthetic>` 占位模型过滤、macOS 隧道/体检取消与崩溃页原生弹窗回收 | `v1.0.112` GitHub 编译发布与 macOS 实体机复核 |
-| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复、Linux 远程服务端在线一键热升级、网关 SOCKS5 半关闭透传、实时会话传输改配自动重连及外部终端实时聊天与唤醒广播补齐 | `v1.0.112` GitHub 编译发布与 macOS 实体机复核 |
+| 界面 | 用户消息靠右、Claude 确认菜单与多步问答内嵌提交、子代理进度卡片、侧栏实时计数与紫色未看、滑动不重建闪烁、远程服务端一键检测与无损升级、所见即所得 Markdown 重复词删除与转义竖线保真、表格工具菜单生命周期回收、图像差异未污染画布重建与只读 Markdown 图片 `mediaKey` 重试 | macOS 实体机安装与真机人工复核 |
+| 性能 | 大工作区热开、任务汇总、实时会话唤醒、长会话有界回放共享（113.5 → 2.43 ms）、聊天图片 304 校验缓存、跨屏 SGR 弱显零分配快进、服务端全局锁磁盘 I/O 剥离、扩展守护 `Capabilities` 单飞缓存消除命令级同步 RPC 风暴与 `desktop.Router.Hosts` 锁外 RPC | 持续关注超长运行开销 |
+| 正确性 | 抢先输入与握手后归属复核、会话注销与队列接管死锁消除、`ControlGate` 全链路跨工作区隔离、`ptyd` 停机快照冻结与空闲重启锁等待、终端 `resize` 串行化、`herdr-core` 热重启旧 PID 核验与 `noexec /tmp` 暂存、配置导入含凭据条目保护、扩展回收后防误杀进程组与打包/`privacy_check` 便携闭环 | `v1.0.113` GitHub 编译发布与 macOS 实体机复核 |
+| 功能 | 双模式、目录内发起会话、文件树与搜索拖拽、外部会话发现与接管保护、Claude `AskUserQuestion` 多步问答修复、Linux 远程服务端在线一键热升级、网关 SOCKS5 半关闭透传、本地桌面代理长耗时子路由超时放宽及外部终端实时唤醒 | `v1.0.113` GitHub 编译发布与 macOS 实体机复核 |
 
-v1.0.90 至 v1.0.111 已发布。[v1.0.111](https://github.com/xiayuqin152/argo/releases/tag/v1.0.111)（[PR #67](https://github.com/xiayuqin152/argo/pull/67)，build 5268，`52f075b`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.112` 收口第 3 轮扫描剩余 15 项 Claude 压缩链路与 Workflow 子代理计量、服务端全局锁剥离与缓存有界化、macOS 原生隧道/体检/弹窗/文件传输并发及前端多宿主与悬浮终端缺陷，全量回归后由 GitHub Actions 编译发布。
+v1.0.90 至 v1.0.112 已发布。[v1.0.112](https://github.com/xiayuqin152/argo/releases/tag/v1.0.112)（[PR #68](https://github.com/xiayuqin152/argo/pull/68)，build 5269，`db400a9`）已由 GitHub Actions 编译签名发布 7 项正式资产。`v1.0.113` 收口第 4 轮扫描前 19 项 `ptyd`/`herdr-core` 热重启与尺寸同步、配置迁移凭据保护与扩展/桌面代理锁竞争、所见即所得 Markdown 与图像差异前端缺陷及跨平台构建脚本便携性修复，全量回归后由 GitHub Actions 编译发布。
 
 ### v1.0.98 · 本地使用、独立升级与代码区（已发布）
 
@@ -148,12 +148,20 @@ v1.0.90 至 v1.0.111 已发布。[v1.0.111](https://github.com/xiayuqin152/argo/
 - [x] 终端 WebSocket 停机回收、赛马监控与外部终端唤醒（`internal/server`）：`terminalIO`、`createTerminalIO` 与 `pipeTerminal` 绑定 `Server.ctx` 并用 `WaitGroup` 汇聚辅助协程，确保 `Server.Close()` 干净回收劫持连接与 `ptyd.Stream`；`raceWatch` 串行化扫描并在首轮热身或按需扫描检测到变更时正常唤醒订阅者；`chatFeed.watch` 与 `terminalWakes.changed` 补齐未绑定外部终端的工作区解析与 `External` 兜底广播。
 - [x] 前端多宿主删除保护、异步菜单与快捷键分层修复（`web/js`）：`review.js` `removeLoose` 确认框与删除请求绑定原宿主/工作区并在切走时自动关闭；`agent-chat.js` 追踪异步斜杠命令表加载以支持 `Escape` 取消查询且不误停运行中会话，失焦或隐藏时关闭挂起浮层；`agent-chat-selection.js` `Escape` 避让打开的弹窗/菜单与非本窗格焦点；`change-view.js` 修复 MR 审阅下非候选 `preferred` 仓库置空选择器导致的永久加载卡死。
 
-### v1.0.112 · Claude 压缩链路与子代理计量、服务端锁剥离与有界缓存、macOS 原生并发与悬浮终端修复
+### v1.0.112 · Claude 压缩链路与子代理计量、服务端锁剥离与有界缓存、macOS 原生并发与悬浮终端修复（已发布）
 
+- [x] [PR #68](https://github.com/xiayuqin152/argo/pull/68) 对应 [正式版 5269](https://github.com/xiayuqin152/argo/releases/tag/v1.0.112)，提交 `db400a9`，GitHub Actions 编译签名发布全部 7 项正式资产。
 - [x] Claude 压缩链路、Workflow 子代理归属与 `<synthetic>` 过滤（`internal/sessions`、`internal/agent/providers`、`internal/usagestats`）：为 `ReadChatUserTurns` 与提供方轮次归属桥接 `compact_boundary` 的 `logicalParentUuid`（含未落盘 `preservedSegment` 兜底），消除自动压缩后前序回答与工具调用断链；支持发现 `<session>/subagents/workflows/<run>/` 下的嵌套子代理记录并排除 `journal.jsonl`；过滤 Claude `<synthetic>` 占位模型避免污染会话模型与上游错误归因，自动失效历史受污染缓存条目。
 - [x] 服务端缓存有界化与全局锁磁盘 I/O 剥离（`internal/server`）：`gitStatusCache` 增加 `maxGitStatusCache=256` 空闲 LRU 淘汰并在删除工作树/工作区时即时清理；`trustNotices` 增加 512 上限淘汰并将 `store.Write` 移出 `t.mu`；`agentHub.entryWithRunLock` 在读取 `store.Manifest` 与 `attention.json` 前释放全局 `h.mu`；`continueEngine.mu` 改为纯内存叶锁，通过 `settingsMu` 与按运行 `runLocks` 执行落盘并将 `continues.view`/`trust.card` 移出 `agentRun.mu`。
 - [x] macOS 隧道/体检取消、崩溃页弹窗回收与文件传输串行化（`mac/Sources`）：`Tunnel.openChannel` 使用请求级令牌异步取消避免阻塞 `@MainActor` 或误拆存活通道；`LoomWindow` 与 `BrowserTabs` 按文档/标签标记原生 JS 弹窗与 `NSOpenPanel`，在重载、崩溃或关页时立即中止并恢复 `PageWatchdog`；`DoctorModel.run` 用代次 `defer` 复位 `running` 并为 `DoctorGateway` 全部探测接入取消处理器；`FileTransferCenter` 接入 `SheetPromptQueue` 并在断连时取消挂起确认与传输任务。
 - [x] 前端跨宿主设置瞬态隔离、全局搜索弹窗栈与悬浮终端交换（`web/js`）：`state.js` 与 `host-settings.js` 引入 `setTransientSetting`，切宿主时瞬态复位未确认服务端设置且不被 `saveSettings()`/`storage` 覆盖；`termsrch.js` 将 `openWorkspaceSearch` 注册至全局弹窗栈以支持 `closeTab`、顶层 `Escape` 避让与跨宿主销毁；`terminals.js` 用量浮层改为冒泡 `Escape` 并补齐销毁清理，`swapTerminal` 在 `floating.replace()` 前捕获 `p.ctx` 并同步重挂浮层防止崩溃。
+
+### v1.0.113 · `ptyd`/`herdr-core` 热重启闭环、配置凭据保护与扩展缓存、所见即所得 Markdown 修复与打包便携性
+
+- [x] `ptyd` 与 `herdr-core` 热重启及尺寸同步（`internal/ptyd`、`internal/herdrcore`）：`Server.CloseDetach` 先置位 `s.closed`、关闭监听并排空在途变更后再写出最终快照，消除并发创建孤儿化；`RestartIfIdle` 等待旧实例释放 `ptyd-v1.sock.lock` 后再拉起新进程；通过 `resizeMu` 与代次校验串行化并发 `resize` 与外部重对齐；`HotRestart` 校验旧 PID 退出与上下文取消；`herdrcore.Update` 优先在私有数据目录暂存避免 `noexec /tmp` 执行失败。
+- [x] 配置迁移凭据保护、扩展能力缓存与桌面代理加固（`internal/configxfer`、`internal/extmgr`、`internal/desktop`、`internal/server`）：为含凭据现有条目记录摘要标记，杜绝 `overwrite=false` 误覆盖本地密钥配置；为 `extmgr.Manager.Capabilities` 增加单飞与代次失效缓存（并在退出通道关闭前原子失效），消除命令解析同步 RPC 风暴；`Extension.stop` 避免向已回收进程组重复发送信号；`desktop.Router.Hosts` 将 `Capabilities` RPC 移出 `d.mu`，并为 `slowResponse` 补齐会话与扫描长耗时路由。
+- [x] 隐私门禁与跨平台构建打包脚本加固（`scripts`、`mac/build.sh`）：`privacy_check.py --range` 拒绝缺少 `..`/`...` 的单引用参数防止漏检或新增文件崩溃；`mac/build.sh` Mach-O `bindfix` 使用 `& 0xF0` 掩码兼容 `SET_DYLIB_ORDINAL_IMM`（`ordinal <= 15`）；`build-tailcat.sh` 与 `build-argo.sh` 规范化相对输出路径并避免 `export` 吞错；`build-linux-release.sh` 替换 GNU 专属 `sha256sum` 与 `mv -T` 为跨平台实现。
+- [x] 所见即所得 Markdown、图像差异与只读文档图片修复（`web/js`）：`rich-markdown-model.js` 同时按 `end.a` 与 `end.b` 裁剪前后缀重叠解决删除重复词丢字，并统一用 `tableCell` AST 序列化保留表格转义竖线；`rich-markdown.js`、`file-group.js` 与 `terminals.js` 在正文点击、编辑变更与标签切换时关闭工具菜单；`image-diff-view.js` 在回退读取成功后新建未污染 `<canvas>` 并回收重试 Blob；`file-markdown.js` 本地图片接入 `retryImageWithMediaKey`。
 
 ### v1.0.97 · 聊天中的协作进度和跨客户端会话
 

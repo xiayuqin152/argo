@@ -354,31 +354,40 @@ func (s *Server) Close() {
 	})
 }
 
-// CloseDetach flushes the live manifest and stops listening without hanging up
+// CloseDetach stops accepting new requests, waits for in-flight RPCs to
+// finish, flushes the frozen live manifest, and detaches without hanging up
 // or killing any underlying herdr-core terminal, allowing a replacement ptyd
 // to readopt every live terminal with zero terminal loss.
 func (s *Server) CloseDetach() {
 	s.closeOnce.Do(func() {
-		_ = s.flushPersist()
 		s.mu.Lock()
 		s.closed = true
 		ln := s.listener
 		backend := s.backend
-		terms := make([]*terminal, 0, len(s.terms))
-		for _, t := range s.terms {
-			terms = append(terms, t)
-		}
 		s.mu.Unlock()
-		s.stopPersist()
 		if ln != nil {
 			ln.Close()
 		}
 		s.disconnectClients()
-		for _, t := range terms {
+		s.wg.Wait()
+		s.stopPersist()
+		s.mu.Lock()
+		allTerms := make([]*terminal, 0, len(s.terms))
+		liveTerms := make([]*terminal, 0, len(s.terms))
+		for _, t := range s.terms {
+			allTerms = append(allTerms, t)
+			if !t.removing {
+				liveTerms = append(liveTerms, t)
+			}
+		}
+		s.mu.Unlock()
+		if err := s.flushDetachManifest(liveTerms); err != nil {
+			log.Printf("ptyd: flush detach manifest: %v", err)
+		}
+		for _, t := range allTerms {
 			t.detaching.Store(true)
 			t.close()
 		}
-		s.wg.Wait()
 		if backend != nil {
 			backend.CloseDetach()
 		}
@@ -1685,6 +1694,10 @@ func (t *terminal) verifyKill(pid int, start string, noClients bool) error {
 // remove ends a terminal and forgets it once its process has exited.
 func (s *Server) remove(t *terminal) error {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("ptyd is shutting down")
+	}
 	if s.terms[t.meta.ID] != t {
 		s.mu.Unlock()
 		return errTerminalIdentityChanged
@@ -1807,9 +1820,12 @@ type terminal struct {
 	titleSig      string   // the announced title without spinner glyphs
 	oscCwd        string   // the shell's latest OSC 7 directory
 	blocks        blockLog // command blocks (blocks.go)
-	clients       map[*client]struct{}
-	viewMu        sync.Mutex // orders focused resize/display through the backend write
-	closedClients bool
+	clients        map[*client]struct{}
+	viewMu         sync.Mutex // orders focused resize/display through the backend write
+	resizeMu       sync.Mutex // lock order: viewMu -> resizeMu -> reattachMu/tr.mu -> t.mu
+	extResizeGen   uint64     // guarded by mu; bumped on every applyExternalResize
+	resizeStartGen uint64     // guarded by mu (written under resizeMu); extResizeGen when resize started
+	closedClients  bool
 	closing       atomic.Bool
 	detaching     atomic.Bool
 
@@ -2714,10 +2730,18 @@ func (t *terminal) startupInput(stage int, data []byte, path, run string, output
 	return sess.WriteStartup(t, stage, data, path, run, outputEnd, cols, rows)
 }
 
+func (t *terminal) markResizeSend() {
+	t.mu.Lock()
+	t.resizeStartGen = t.extResizeGen
+	t.mu.Unlock()
+}
+
 func (t *terminal) resize(cols, rows int) error {
 	if cols < 2 || cols > 1000 || rows < 1 || rows > 1000 {
 		return errInvalidSize
 	}
+	t.resizeMu.Lock()
+	defer t.resizeMu.Unlock()
 	t.mu.Lock()
 	if !t.meta.Alive {
 		t.mu.Unlock()
@@ -2727,6 +2751,7 @@ func (t *terminal) resize(cols, rows int) error {
 		t.mu.Unlock()
 		return nil
 	}
+	t.resizeStartGen = t.extResizeGen
 	sess := t.session()
 	t.mu.Unlock()
 	if sess == nil {
@@ -2741,7 +2766,7 @@ func (t *terminal) resize(cols, rows int) error {
 		defer tr.mu.Unlock()
 	}
 	t.mu.Lock()
-	if !t.meta.Alive || (t.meta.Cols == cols && t.meta.Rows == rows) {
+	if !t.meta.Alive || t.extResizeGen != t.resizeStartGen || (t.meta.Cols == cols && t.meta.Rows == rows) {
 		t.mu.Unlock()
 		return nil
 	}
@@ -2767,6 +2792,7 @@ func (t *terminal) applyExternalResize(cols, rows int) {
 		defer tr.mu.Unlock()
 	}
 	t.mu.Lock()
+	t.extResizeGen++
 	if !t.meta.Alive || (t.meta.Cols == cols && t.meta.Rows == rows) {
 		t.mu.Unlock()
 		return

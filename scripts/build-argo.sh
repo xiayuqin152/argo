@@ -3,11 +3,13 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="${1:?usage: scripts/build-argo.sh OUTPUT [go build flags]}"; shift
+[[ "$out" = /* ]] || out="$PWD/$out"
 work="$(mktemp -d "${TMPDIR:-/tmp}/argo-build.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 go_bin="${GO:-go}"
 os="${GOOS:-linux}"; arch="${GOARCH:-$("$go_bin" env GOARCH)}"
-export TAILCAT_GO="${TAILCAT_GO:-$go_bin}" TAILCAT_MODCACHE="${TAILCAT_MODCACHE:-$("$go_bin" env GOMODCACHE)}"
+tailcat_modcache="${TAILCAT_MODCACHE:-$("$go_bin" env GOMODCACHE)}"
+export TAILCAT_GO="${TAILCAT_GO:-$go_bin}" TAILCAT_MODCACHE="$tailcat_modcache"
 "$root/scripts/build-tailcat.sh" "$work/helper" "$os" "$arch"
 "$root/scripts/stage-herdr-core.sh" "$work/herdr-core.tar.gz" "$os" "$arch"
 python3 "$root/scripts/tailcat-notices.py" "$work/notices"
@@ -32,4 +34,5 @@ with (work/'tailcat.txt').open('wb') as f:
     str(root/'internal/herdrcore/seed.payload'):str(work/'herdr-core.tar.gz'),
 }}))
 PY
+mkdir -p -- "$(dirname -- "$out")"
 (cd "$root" && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" "$go_bin" build -overlay "$work/overlay.json" -tags tailcatbundle,herdrcorebundle "$@" -o "$out" ./cmd/loomd)

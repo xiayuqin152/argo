@@ -498,7 +498,7 @@ def parse_stream(b, base, size, label):
         out.append({
             "stream": label, "ordinal": ordinal,
             "ordinal_off": base + ordinal_off if ordinal_off is not None else None,
-            "ordinal_op": d[ordinal_off] if ordinal_off is not None else None,
+            "ordinal_op": d[ordinal_off] & 0xF0 if ordinal_off is not None else None,
             "symbol": symbol, "weak": bool(flags & 1), "type": bind_type,
             "count": count,
         })

@@ -17,13 +17,14 @@ func slowResponse(r *http.Request) bool {
 	}
 	p := r.URL.Path
 	switch p {
-	case "/api/git/status", "/api/worktrees", "/api/worktrees/precheck", "/api/browse", "/api/stat",
-		"/api/restore", "/api/doctor", "/api/diag/bundle", "/api/digest", "/api/host/resources", "/api/sessions", "/api/roles",
+	case "/api/git/status", "/api/worktrees", "/api/worktrees/precheck", "/api/browse", "/api/stat", "/api/stats",
+		"/api/restore", "/api/restore/ended", "/api/doctor", "/api/diag/bundle", "/api/digest", "/api/host/resources", "/api/roles",
 		"/api/attention", "/api/artifact", "/api/artifacts", "/api/image", "/api/download",
-		"/api/download/dir/plan", "/api/download/dir", "/api/runtime/argo":
+		"/api/download/dir/plan", "/api/download/dir", "/api/runtime/argo",
+		"/api/repositories/scan", "/api/usage/summary", "/api/usage/upstream", "/api/upstream/gate", "/api/files/search":
 		return true
 	}
-	for _, namespace := range []string{"/api/ext/", "/api/review/", "/api/terminals", "/api/agents", "/api/tasks/", "/api/checkpoints", "/api/workspaces/"} {
+	for _, namespace := range []string{"/api/ext/", "/api/review/", "/api/terminals", "/api/agents", "/api/sessions", "/api/tasks/", "/api/checkpoints", "/api/workspaces/"} {
 		if p == strings.TrimSuffix(namespace, "/") || strings.HasPrefix(p, strings.TrimSuffix(namespace, "/")+"/") {
 			return true
 		}

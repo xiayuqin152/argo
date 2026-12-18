@@ -16,6 +16,7 @@ import (
 	"loom/internal/heal"
 	"loom/internal/notify"
 	"loom/internal/paths"
+	"loom/internal/quickcommands"
 	"loom/internal/tpsmeter"
 	"loom/internal/worktreesetup"
 )
@@ -1035,5 +1036,255 @@ func TestConfigImportQuickCommandsSymlinksAndFirstMatch(t *testing.T) {
 	}
 	if len(global) != 1 || len(byProj[firstID]) != 2 || len(byProj[second.ID]) != 0 {
 		t.Fatalf("first-match parity violated: global=%d first=%d second=%d", len(global), len(byProj[firstID]), len(byProj[second.ID]))
+	}
+}
+
+func TestConfigTransferOverwriteFalsePreservesSecretEntriesAndChecksConflict(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+
+	const (
+		profSecret   = "sk-profsecret0123456789abcdef"
+		tpsSecret    = "tps-secret-token-88888"
+		healSecret   = "heal-secret-token-77777"
+		roleSecret   = "role-bearer-secret-66666"
+		quickSecret  = "quick-secret-token-55555"
+		promptSecret = "prompt-secret-token-44444"
+		wtSecret     = "wt-secret-token-33333"
+	)
+	allSecrets := []string{profSecret, tpsSecret, healSecret, roleSecret, quickSecret, promptSecret, wtSecret}
+
+	// Configure credential-bearing host entries in every section that filters secrets on export.
+	cfgDir, _ := paths.ConfigDir()
+	cfg := map[string]any{
+		"profiles": []map[string]any{
+			{"name": "Corp CC", "engine": "claude", "command": f.cli, "args": []string{"--api-key", profSecret}},
+		},
+		"tps": map[string]any{"gatewayMetricsURL": "https://metrics.example/m?access_token=" + tpsSecret},
+		"heal": map[string]any{"rules": []map[string]any{
+			{"id": "r1", "match": "x", "command": []string{"echo", "clean"}},
+			{"id": "r2", "match": "y", "command": []string{"login", "--token", healSecret}},
+		}},
+	}
+	b, _ := json.Marshal(cfg)
+	write(t, filepath.Join(cfgDir, "config.json"), string(b))
+
+	if err := providers.SaveRoles([]providers.Role{
+		{Name: "secrole", CLI: "Codex", Desc: "host role", Autonomy: providers.AutonomyReadonly, Check: "curl -H 'Authorization: Bearer " + roleSecret + "' https://ci.example"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(f.e.s.quick.Path()); err != nil {
+		t.Fatal(err)
+	}
+	// First "deploy" holds a secret; second duplicate-name "deploy" is clean.
+	// Store.Import replaces the first matching name, so current must classify "deploy" as secret.
+	f.e.api(http.MethodPost, "/api/quick-commands", quickBody("", map[string]any{"name": "deploy", "command": "TOKEN=" + quickSecret + " ./deploy.sh"}), nil)
+	f.e.api(http.MethodPost, "/api/quick-commands", quickBody("", map[string]any{"name": "deploy", "command": "echo harmless"}), nil)
+	projAgentBody := quickBody(f.project, map[string]any{
+		"name": "proj-agent", "kind": "agent", "cli": "Corp CC",
+		"prompt": "export API_TOKEN=" + promptSecret,
+		"cwd":    map[string]any{"kind": "project"},
+	})
+	delete(projAgentBody, "target")
+	f.e.api(http.MethodPost, "/api/quick-commands", projAgentBody, nil)
+
+	if _, err := worktreesetup.SaveConfig(f.a, worktreesetup.Config{Init: "API_KEY=" + wtSecret + " make", Check: "make check"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build an incoming Machine reusing every credential-bearing host key with clean values.
+	profEntry, err := entryOf("Corp CC", "Corp CC", model.Profile{Name: "Corp CC", Engine: "claude", Command: f.cli, Args: []string{"--model", "opus"}}, f.cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpsEntry, err := entryOf("tps", "TPS 网关校准", tpsmeter.GatewaySettings{MetricsURL: "https://clean.example/metrics"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Incoming heal matches ONLY the clean rule r1: must still be StatusDiffers, not StatusSame!
+	healEntry, err := entryOf("heal", "上游错误自愈规则", []heal.Rule{{ID: "r1", Match: "x", Command: []string{"echo", "clean"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleEntry, err := entryOf("secrole", "secrole", providers.Role{Name: "secrole", CLI: "Codex", Desc: "incoming role", Autonomy: providers.AutonomyReadonly, Check: "make verify"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	quickGlobalEntry, err := entryOf("global/deploy", "deploy", quickValue{
+		Item: quickcommands.Item{
+			Name:    "deploy",
+			Kind:    quickcommands.KindShell,
+			Command: "echo replaced",
+			CWD:     quickcommands.CWD{Kind: quickcommands.CWDProject},
+			Target:  quickcommands.TargetCurrent,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	quickProjEntry, err := entryOf("project:"+f.a+"/proj-agent", "命令项目 · proj-agent", quickValue{
+		Project: f.a,
+		Item:    quickcommands.Item{Name: "proj-agent", Kind: quickcommands.KindAgent, CLI: "Corp CC", Prompt: "clean prompt", CWD: quickcommands.CWD{Kind: quickcommands.CWDProject}},
+	}, f.a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtEntry, err := entryOf("repo:"+f.a, f.a, worktreesetup.Config{Init: "make clean-init", Check: "make verify"}, f.a)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	incoming := configxfer.Machine{
+		Host: "other-host",
+		Sections: map[string][]configxfer.Entry{
+			"profiles":      {profEntry},
+			"switches":      {tpsEntry, healEntry},
+			"roles":         {roleEntry},
+			"quickCommands": {quickGlobalEntry, quickProjEntry},
+			"worktreeSetup": {wtEntry},
+		},
+	}
+
+	// 1. Preview must classify every matching secret entry as StatusDiffers with zero secret bytes leaked.
+	wPrev := f.e.do(http.MethodPost, "/api/config/import/preview", map[string]any{"machine": incoming}, bearer)
+	if wPrev.Code != http.StatusOK {
+		t.Fatalf("preview: %d %s", wPrev.Code, wPrev.Body)
+	}
+	rawPreview := wPrev.Body.String()
+	for _, secret := range allSecrets {
+		if strings.Contains(rawPreview, secret) {
+			t.Fatalf("preview response leaked secret %q: %s", secret, rawPreview)
+		}
+	}
+	var prevOut struct {
+		Sections []previewSection `json:"sections"`
+	}
+	if err := json.Unmarshal(wPrev.Body.Bytes(), &prevOut); err != nil {
+		t.Fatal(err)
+	}
+	plans := prevOut.Sections
+	if len(plans) != 5 {
+		t.Fatalf("expected 5 sections, got %d", len(plans))
+	}
+	for _, sec := range plans {
+		for _, it := range sec.Items {
+			if it.Status != configxfer.StatusDiffers {
+				t.Errorf("%s/%s status = %q, want %q", sec.ID, it.Key, it.Status, configxfer.StatusDiffers)
+			}
+			if it.Reason != configxfer.SecretCurrentReason {
+				t.Errorf("%s/%s reason = %q, want %q", sec.ID, it.Key, it.Reason, configxfer.SecretCurrentReason)
+			}
+			if len(it.Current) != 0 || len(it.Changes) != 0 {
+				t.Errorf("%s/%s unexpectedly exposed Current/Changes: %+v", sec.ID, it.Key, it)
+			}
+			for _, r := range it.Runs {
+				if r.Current != "" {
+					t.Errorf("%s/%s run %q leaked Current=%q", sec.ID, it.Key, r.Label, r.Current)
+				}
+			}
+			// Every runnable item still shows incoming command text in full (BG58-01).
+			if it.Key != "tps" && len(it.Runs) == 0 {
+				t.Errorf("%s/%s missing incoming Runs", sec.ID, it.Key)
+			}
+		}
+	}
+
+	// 2. Import with overwrite=false must preserve EVERY credential-bearing host entry intact.
+	applyNoOverwrite := map[string]any{}
+	tokens := map[string]string{}
+	for _, sec := range plans {
+		applyNoOverwrite[sec.ID] = map[string]bool{"overwrite": false}
+		tokens[sec.ID] = sec.Token
+	}
+	var res importResult
+	f.e.api(http.MethodPost, "/api/config/import", map[string]any{
+		"machine": incoming,
+		"apply":   applyNoOverwrite,
+		"tokens":  tokens,
+	}, &res)
+	for _, r := range res.Results {
+		if r.Status != "done" || len(r.Applied) != 0 {
+			t.Fatalf("overwrite=false applied items unexpectedly: %+v", r)
+		}
+	}
+
+	profs, _ := providers.ConfiguredProfiles()
+	if len(profs) != 1 || !strings.Contains(strings.Join(profs[0].Args, " "), profSecret) {
+		t.Fatalf("profile secret clobbered: %+v", profs)
+	}
+	if g, _ := tpsmeter.LoadGatewaySettings(); !strings.Contains(g.MetricsURL, tpsSecret) {
+		t.Fatalf("tps secret clobbered: %+v", g)
+	}
+	if rules, _, _, _ := heal.Rules(); len(rules) != 2 || !strings.Contains(strings.Join(rules[1].Command, " "), healSecret) {
+		t.Fatalf("heal secret clobbered: %+v", rules)
+	}
+	if r, err := providers.FindRole("secrole"); err != nil || !strings.Contains(r.Check, roleSecret) {
+		t.Fatalf("role secret clobbered: %+v err=%v", r, err)
+	}
+	globalQ, projQ, _ := f.e.s.quick.All()
+	if len(globalQ) != 2 || !strings.Contains(globalQ[0].Command, quickSecret) {
+		t.Fatalf("global quick command secret clobbered: %+v", globalQ)
+	}
+	if len(projQ[f.project]) != 1 || !strings.Contains(projQ[f.project][0].Prompt, promptSecret) {
+		t.Fatalf("project quick command secret clobbered: %+v", projQ[f.project])
+	}
+	if wt, _, _ := worktreesetup.LoadConfig(f.a); !strings.Contains(wt.Init, wtSecret) {
+		t.Fatalf("worktreeSetup secret clobbered: %+v", wt)
+	}
+
+	// 3. Mutating a credential-bearing entry between preview and import must trigger 409 config_changed.
+	if _, err := worktreesetup.SaveConfig(f.a, worktreesetup.Config{Init: "API_KEY=wt-rotated-secret make", Check: "make check"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := configfile.Update(func(m map[string]json.RawMessage) error {
+		tb, err := json.Marshal(tpsmeter.GatewaySettings{MetricsURL: "https://metrics.example/m?access_token=tps-rotated-secret"})
+		if err != nil {
+			return err
+		}
+		m["tps"] = tb
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wConflict := f.e.do(http.MethodPost, "/api/config/import", map[string]any{
+		"machine": incoming,
+		"apply":   applyNoOverwrite,
+		"tokens":  tokens,
+	}, bearer)
+	if wConflict.Code != http.StatusConflict || !strings.Contains(wConflict.Body.String(), "config_changed") ||
+		!strings.Contains(wConflict.Body.String(), "开关与网络") || !strings.Contains(wConflict.Body.String(), "工作树初始化") {
+		t.Fatalf("expected 409 config_changed for mutated secret entries, got %d %s", wConflict.Code, wConflict.Body)
+	}
+
+	// 4. Re-preview and import with overwrite=true replaces the entries when explicitly confirmed.
+	plans2 := f.preview(incoming)
+	var resOver importResult
+	f.e.api(http.MethodPost, "/api/config/import", importBody(incoming, plans2), &resOver)
+	for _, r := range resOver.Results {
+		if r.Status != "done" || len(r.Applied) == 0 {
+			t.Fatalf("overwrite=true failed: %+v", r)
+		}
+	}
+	if profs, _ := providers.ConfiguredProfiles(); len(profs) != 1 || strings.Join(profs[0].Args, " ") != "--model opus" {
+		t.Fatalf("overwrite=true did not replace profile: %+v", profs)
+	}
+	if g, _ := tpsmeter.LoadGatewaySettings(); g.MetricsURL != "https://clean.example/metrics" {
+		t.Fatalf("overwrite=true did not replace tps: %+v", g)
+	}
+	if rules, _, _, _ := heal.Rules(); len(rules) != 1 || rules[0].ID != "r1" {
+		t.Fatalf("overwrite=true did not replace heal: %+v", rules)
+	}
+	if r, err := providers.FindRole("secrole"); err != nil || r.Check != "make verify" {
+		t.Fatalf("overwrite=true did not replace role: %+v err=%v", r, err)
+	}
+	if globalQ, projQ, _ := f.e.s.quick.All(); globalQ[0].Command != "echo replaced" || projQ[f.project][0].Prompt != "clean prompt" {
+		t.Fatalf("overwrite=true did not replace quick commands: %+v %+v", globalQ, projQ[f.project])
+	}
+	if wt, _, _ := worktreesetup.LoadConfig(f.a); wt.Init != "make clean-init" {
+		t.Fatalf("overwrite=true did not replace worktreeSetup: %+v", wt)
 	}
 }

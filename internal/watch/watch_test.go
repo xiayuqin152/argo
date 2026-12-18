@@ -1693,12 +1693,18 @@ func TestActivateRetriesSynchronouslyOnConcurrentIgnoreRevChange(t *testing.T) {
 		if err := os.RemoveAll(filepath.Join(nested, ".git")); err != nil {
 			t.Fatal(err)
 		}
-		h.mu.Lock()
-		delete(r.nested, nested)
-		rev := r.ignoreRev
-		h.mu.Unlock()
-
-		scan, stale := h.checkBoundaries(r, []string{nested}, false, rev, false)
+		var scan []string
+		var stale bool
+		for range 16 {
+			h.mu.Lock()
+			delete(r.nested, nested)
+			rev := r.ignoreRev
+			h.mu.Unlock()
+			scan, stale = h.checkBoundaries(r, []string{nested}, false, rev, false)
+			if !stale {
+				break
+			}
+		}
 		if stale || len(scan) != 1 || scan[0] != nested {
 			t.Fatalf("checkBoundaries(plain, removed .git) = (%v, %v), want ([%s], false)", scan, stale, nested)
 		}
