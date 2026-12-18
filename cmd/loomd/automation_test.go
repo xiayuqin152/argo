@@ -11,6 +11,8 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/automation"
 	"loom/internal/server"
+	"loom/internal/workspace"
+	"loom/internal/workspace/workspacetest"
 )
 
 func TestE2EAutomationSettingsAreOffAndFullyWired(t *testing.T) {
@@ -91,5 +93,117 @@ func TestAutomationBranchOwnerRequiresUniqueExactCheckout(t *testing.T) {
 	views[1].Snapshot.Agents[0].Interrupted = true
 	if _, err := ownerInSnapshots(context.Background(), repo, branch, views[:2]); err == nil {
 		t.Fatal("interrupted owner selected")
+	}
+}
+
+func TestAutomationSameNamedTagDoesNotShadowBranch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := t.TempDir()
+	base, _ = filepath.EvalSymlinks(base)
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "runtime"))
+
+	repo := filepath.Join(base, "repo")
+	if err := os.Mkdir(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	gitRun := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	gitRun("init", "-q", "-b", "v1")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "a.txt")
+	gitRun("commit", "-q", "-m", "init")
+	gitRun("tag", "v1")
+	if short := gitRun("symbolic-ref", "--quiet", "--short", "HEAD"); short != "heads/v1" {
+		t.Fatalf("precondition: symbolic-ref --short HEAD = %q, want heads/v1", short)
+	}
+
+	store := workspace.OpenAt(filepath.Join(base, "workspaces.json"))
+	ws, err := workspacetest.Create(store, "auto-tag", []workspace.Root{{Path: repo, Name: "repo", Kind: "repo"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &features{}
+	f.srv.Store(&server.Server{WS: store})
+	ctx := context.Background()
+
+	got, err := f.branchAt(ctx, ws.ID, repo, "v1")
+	if err != nil {
+		t.Fatalf("branchAt with same-named tag: %v", err)
+	}
+	if got != (automation.Branch{WS: ws.ID, Repo: repo, Name: "v1"}) {
+		t.Fatalf("branchAt = %+v, want Name=v1", got)
+	}
+	gotEmptyWant, err := f.branchAt(ctx, ws.ID, repo, "")
+	if err != nil || gotEmptyWant.Name != "v1" {
+		t.Fatalf("branchAt(want=\"\") = %+v err=%v, want Name=v1", gotEmptyWant, err)
+	}
+	if _, err := f.branchAt(ctx, ws.ID, repo, "other"); err == nil || !strings.Contains(err.Error(), "当前分支 v1 与失败来源分支 other 不一致") {
+		t.Fatalf("branchAt mismatch err = %v", err)
+	}
+
+	views := []server.AgentSnapshot{{
+		Manifest: model.Manifest{ID: "owner-v1", WorkspaceID: ws.ID, CWD: repo},
+		Snapshot: model.Snapshot{Agents: []model.Agent{{Status: model.Active}}},
+	}}
+	if owner, err := ownerInSnapshots(ctx, repo, got, views); err != nil || owner != "owner-v1" {
+		t.Fatalf("ownerInSnapshots on branch v1 with tag v1 = (%q, %v), want owner-v1", owner, err)
+	}
+
+	// Slash branch with same-named tag.
+	gitRun("checkout", "-q", "-b", "release/v1")
+	gitRun("tag", "release/v1")
+	gotSlash, err := f.branchAt(ctx, ws.ID, repo, "release/v1")
+	if err != nil || gotSlash.Name != "release/v1" {
+		t.Fatalf("branchAt(release/v1) = %+v err=%v", gotSlash, err)
+	}
+	if owner, err := ownerInSnapshots(ctx, repo, gotSlash, views); err != nil || owner != "owner-v1" {
+		t.Fatalf("ownerInSnapshots(release/v1) = (%q, %v), want owner-v1", owner, err)
+	}
+
+	// Literal branch named "heads/v1" retains its exact name.
+	gitRun("checkout", "-q", "-b", "heads/v1")
+	gotHeads, err := f.branchAt(ctx, ws.ID, repo, "heads/v1")
+	if err != nil || gotHeads.Name != "heads/v1" {
+		t.Fatalf("branchAt(heads/v1) = %+v err=%v", gotHeads, err)
+	}
+
+	// Detached HEAD and non-branch symbolic ref must fail in both branchAt and ownerInSnapshots.
+	gitRun("checkout", "-q", "--detach", "HEAD")
+	if _, err := f.branchAt(ctx, ws.ID, repo, ""); err == nil {
+		t.Fatal("branchAt succeeded on detached HEAD")
+	}
+	if _, err := ownerInSnapshots(ctx, repo, got, views); err == nil {
+		t.Fatal("ownerInSnapshots succeeded on detached HEAD")
+	}
+	gitRun("symbolic-ref", "HEAD", "refs/tags/v1")
+	if _, err := f.branchAt(ctx, ws.ID, repo, ""); err == nil || !strings.Contains(err.Error(), "未检出本地分支") {
+		t.Fatalf("branchAt(refs/tags/v1) err = %v, want non-branch ref error", err)
+	}
+	if _, err := ownerInSnapshots(ctx, repo, automation.Branch{WS: ws.ID, Repo: repo, Name: "refs/tags/v1"}, views); err == nil || !strings.Contains(err.Error(), "未检出本地分支") {
+		t.Fatalf("ownerInSnapshots(refs/tags/v1) err = %v, want non-branch ref error", err)
 	}
 }

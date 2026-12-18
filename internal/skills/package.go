@@ -246,6 +246,9 @@ func FromGit(ctx context.Context, url, subdir string) (Package, error) {
 	if !(filepath.IsAbs(url) || strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "ssh://") || strings.HasPrefix(url, "git@")) || strings.ContainsAny(url, "\x00\r\n") {
 		return Package{}, errors.New("git 地址须为绝对路径、HTTPS 或 SSH")
 	}
+	if subdir == "." {
+		subdir = ""
+	}
 	if subdir != "" && (!fs.ValidPath(subdir) || strings.ContainsAny(subdir, "\\:")) {
 		return Package{}, errors.New("非法 git 子目录")
 	}
@@ -261,9 +264,11 @@ func FromGit(ctx context.Context, url, subdir string) (Package, error) {
 	if err != nil {
 		return Package{}, err
 	}
-	ref := "HEAD"
+	// Use a tree-ish for repository-root archives so git archive omits the
+	// commit-level pax_global_header entry.
+	ref := "HEAD^{tree}"
 	if subdir != "" {
-		ref += ":" + subdir
+		ref = "HEAD:" + subdir
 	}
 	entries, err := git(ctx, "-C", dir, "ls-tree", "-r", "-z", ref)
 	if err != nil {
@@ -278,8 +283,12 @@ func FromGit(ctx context.Context, url, subdir string) (Package, error) {
 	if err != nil {
 		return Package{}, err
 	}
-	p := Package{Source: url, Commit: strings.TrimSpace(string(commit)), Files: []File{}, Profiles: []string{}}
-	tr := tar.NewReader(bytes.NewReader(b))
+	return unpackGitArchive(url, strings.TrimSpace(string(commit)), b)
+}
+
+func unpackGitArchive(url, commit string, archive []byte) (Package, error) {
+	p := Package{Source: url, Commit: commit, Files: []File{}, Profiles: []string{}}
+	tr := tar.NewReader(bytes.NewReader(archive))
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -288,7 +297,7 @@ func FromGit(ctx context.Context, url, subdir string) (Package, error) {
 		if err != nil {
 			return Package{}, err
 		}
-		if h.Typeflag == tar.TypeDir {
+		if h.Typeflag == tar.TypeDir || h.Typeflag == tar.TypeXGlobalHeader {
 			continue
 		}
 		if h.Typeflag != tar.TypeReg || h.Size > MaxBytes {

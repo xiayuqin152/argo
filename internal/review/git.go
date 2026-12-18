@@ -255,9 +255,13 @@ func commitOf(ctx context.Context, repo, ref string) (string, error) {
 	if err := checkRef(ref); err != nil {
 		return "", err
 	}
+	return commitOfRef(ctx, repo, ref, ref)
+}
+
+func commitOfRef(ctx context.Context, repo, ref, label string) (string, error) {
 	sha, err := gitLine(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	if err != nil || sha == "" {
-		return "", invalid("找不到引用 %s", ref)
+		return "", invalid("找不到引用 %s", label)
 	}
 	return sha, nil
 }
@@ -267,8 +271,32 @@ func hasCommit(ctx context.Context, repo, sha string) bool {
 	if !ValidRef(sha) {
 		return false
 	}
-	_, err := git(ctx, repo, "cat-file", "-e", sha+"^{commit}")
+	return hasCommitRef(ctx, repo, sha)
+}
+
+func hasCommitRef(ctx context.Context, repo, ref string) bool {
+	if ref == "" || strings.HasPrefix(ref, "-") {
+		return false
+	}
+	_, err := git(ctx, repo, "cat-file", "-e", ref+"^{commit}")
 	return err == nil
+}
+
+// resolveBaseRef qualifies ref so a same-named tag cannot shadow a local branch
+// or remote-tracking ref (git resolves refs/tags/ before refs/heads/ and
+// refs/remotes/). Explicit full refs (refs/...), HEAD, tag-only names, and
+// commit OIDs pass through unchanged.
+func resolveBaseRef(ctx context.Context, repo, ref string) string {
+	if ref == "" || ref == "HEAD" || strings.HasPrefix(ref, "refs/") || !ValidRef(ref) {
+		return ref
+	}
+	if _, err := git(ctx, repo, "show-ref", "--verify", "--quiet", "refs/heads/"+ref); err == nil {
+		return "refs/heads/" + ref
+	}
+	if _, err := git(ctx, repo, "show-ref", "--verify", "--quiet", "refs/remotes/"+ref); err == nil {
+		return "refs/remotes/" + ref
+	}
+	return ref
 }
 
 // Where a default base came from (DefaultBaseInfo.Source).
@@ -324,7 +352,7 @@ func DefaultBaseOf(ctx context.Context, repo string) (DefaultBaseInfo, error) {
 
 func defaultBaseOf(ctx context.Context, repo string) (DefaultBaseInfo, error) {
 	w := taskWorktreeOf(repo)
-	if w != nil && ValidRef(w.Base) && hasCommit(ctx, repo, w.Base) {
+	if w != nil && ValidRef(w.Base) && hasCommitRef(ctx, repo, resolveBaseRef(ctx, repo, w.Base)) {
 		return DefaultBaseInfo{Ref: w.Base, Source: BaseTask}, nil
 	}
 	if sha := gitx.BranchBase(ctx, repo, currentBranch(ctx, repo)); sha != "" && hasCommit(ctx, repo, sha) {
@@ -334,8 +362,7 @@ func defaultBaseOf(ctx context.Context, repo string) (DefaultBaseInfo, error) {
 		return DefaultBaseInfo{Ref: w.BaseCommit, Source: BaseTaskCommit, TaskBase: w.Base}, nil
 	}
 	if target, err := gitLine(ctx, repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"); err == nil && target != "" {
-		name := strings.TrimPrefix(target, "refs/remotes/")
-		if ValidRef(name) {
+		if name, ok := strings.CutPrefix(target, "refs/remotes/"); ok && ValidRef(name) {
 			if _, err := git(ctx, repo, "rev-parse", "--verify", "--quiet", target); err == nil {
 				return DefaultBaseInfo{Ref: name, Source: BaseOrigin}, nil
 			}
@@ -376,12 +403,18 @@ func resolvedPath(p string) string {
 }
 
 // currentBranch is the checked-out branch name, "" when detached.
+// Uses full symbolic-ref (not --short) so a same-named tag does not cause git
+// to return "heads/<branch>".
 func currentBranch(ctx context.Context, repo string) string {
-	b, err := gitLine(ctx, repo, "symbolic-ref", "-q", "--short", "HEAD")
+	ref, err := gitLine(ctx, repo, "symbolic-ref", "-q", "HEAD")
 	if err != nil {
 		return ""
 	}
-	return b
+	branch, ok := strings.CutPrefix(ref, "refs/heads/")
+	if !ok || branch == "" {
+		return ""
+	}
+	return branch
 }
 
 // streamGit runs a read-only git command and hands each NUL- or

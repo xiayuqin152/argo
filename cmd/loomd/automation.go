@@ -234,6 +234,22 @@ func (n nativeAutomationAgents) Owner(ctx context.Context, branch automation.Bra
 	return ownerInSnapshots(ctx, root.Real, branch, views)
 }
 
+// headBranch returns the local branch checked out at dir. It reads the full
+// symbolic-ref target (not --short) so a same-named tag cannot make git return
+// "heads/<branch>".
+func headBranch(ctx context.Context, dir string) (string, error) {
+	out, err := gitx.Run(ctx, dir, nil, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	ref := strings.TrimSpace(string(out))
+	branch, ok := strings.CutPrefix(ref, "refs/heads/")
+	if !ok || branch == "" {
+		return "", fmt.Errorf("%s 的 HEAD 指向 %q，未检出本地分支", dir, ref)
+	}
+	return branch, nil
+}
+
 func ownerInSnapshots(ctx context.Context, root string, branch automation.Branch, views []server.AgentSnapshot) (string, error) {
 	var owner string
 	for _, view := range views {
@@ -258,11 +274,11 @@ func ownerInSnapshots(ctx context.Context, root string, branch automation.Branch
 		if filepath.Clean(strings.TrimSpace(string(out))) != root {
 			continue
 		}
-		out, err = gitx.Run(ctx, root, nil, "symbolic-ref", "--quiet", "--short", "HEAD")
+		current, err := headBranch(ctx, root)
 		if err != nil {
 			return "", err
 		}
-		if strings.TrimSpace(string(out)) != branch.Name {
+		if current != branch.Name {
 			continue
 		}
 		if owner != "" {
