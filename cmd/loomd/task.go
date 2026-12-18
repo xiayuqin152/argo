@@ -639,8 +639,16 @@ func queueText(t providers.TaskMeta) string {
 }
 
 func taskWorktree(args []string) error {
-	if len(args) == 0 || args[0] != "remove" {
-		return usageError(errors.New("usage: argo task worktree remove <id> [--force] [--ignore-protection] [--ignore-occupants]"))
+	const usage = "usage: argo task worktree remove <id> [--force] [--ignore-protection] [--ignore-occupants]"
+	if len(args) == 0 {
+		return usageError(errors.New(usage))
+	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Println(usage)
+		return nil
+	}
+	if args[0] != "remove" {
+		return usageError(errors.New(usage))
 	}
 	f := flag.NewFlagSet("task worktree remove", flag.ContinueOnError)
 	force := f.Bool("force", false, "also delete files matched by .gitignore")

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"loom/internal/hostenv"
 )
 
 // Admission of Argo checks (FT115-01). A default check is usually the
@@ -84,6 +86,58 @@ func stripTaskCallerEnv(environ []string) []string {
 	return out
 }
 
+func lookupEnvValue(environ []string, name string) string {
+	prefix := name + "="
+	val := ""
+	for _, entry := range environ {
+		if v, ok := strings.CutPrefix(entry, prefix); ok {
+			val = v
+		}
+	}
+	return val
+}
+
+func hcDisabledInEnv(environ []string) bool {
+	v := strings.TrimSpace(lookupEnvValue(environ, "ARGO_HC_DISABLED"))
+	return v != "" && v != "0" && !strings.EqualFold(v, "false")
+}
+
+func stripEnvKey(environ []string, name string) []string {
+	prefix := name + "="
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// detachedTaskRunnerEnv prepares the environment for a trusted detached Argo
+// helper (`task _run`, `task _check`, `task _mutate`, `task _drain`). It strips
+// inherited HC_* pane variables and caller LOOM_* identity variables while
+// keeping ARGO_HC_SOCKET and ARGO_HERDR_CORE_* intact so finishing non-full
+// runners and queue wakers can drain queued AutonomyFull tasks cleanly.
+// Untrusted worker and check children enforce per-task herdr-core isolation via
+// hostenv.StripTaskHC.
+//
+// When a restricted background task worker itself invokes a command that drains
+// the queue or starts a waker, its inherited ARGO_HC_DISABLED came from
+// StripTaskHC(..., false) (task-scoped) rather than the operator; drop it so
+// unrelated queued AutonomyFull tasks are not poisoned (non-full tasks always
+// re-apply ARGO_HC_DISABLED=1 inside runTaskAttempt and checkProcess).
+func detachedTaskRunnerEnv(environ []string) []string {
+	claimed := lookupEnvValue(environ, envTaskID)
+	env := hostenv.StripHC(stripTaskCallerEnv(environ))
+	if hcDisabledInEnv(env) {
+		if level, _, err := TaskCapOfReadOnly(os.Getpid(), claimed); err == nil && level != "" && level != AutonomyFull {
+			env = stripEnvKey(env, "ARGO_HC_DISABLED")
+		}
+	}
+	return env
+}
+
 // drainQueueFromCheck triggers queue draining outside the checking runner's
 // process tree: on hosts without systemd user scopes, the check runner's PID
 // stays indexed for PID-ancestry autonomy/L3 checks while the check runs, so
@@ -119,7 +173,7 @@ func drainQueueFromCheck() error {
 	logPath := filepath.Join(dir, ".drain.log")
 	sh := exec.Command("/bin/sh", "-c", `"$1" task _drain --once </dev/null >>"$2" 2>&1 &`, "argo-check-drain", executable, logPath)
 	sh.Dir = dir
-	sh.Env = stripTaskCallerEnv(os.Environ())
+	sh.Env = hostenv.StripHC(stripTaskCallerEnv(os.Environ()))
 	sh.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return sh.Run()
 }

@@ -28,8 +28,11 @@ func TestCLIUsageErrorsExitTwo(t *testing.T) {
 		{"task", "list", "--no-such-flag"},
 		{"task", "status", "--no-such-flag"},
 		{"task", "wait", "--no-such-flag", "x"},
+		{"task", "race"},
 		{"task", "race", "start", "--name", "x", "--no-such-flag"},
 		{"task", "race", "nope"},
+		{"task", "worktree"},
+		{"task", "worktree", "nope"},
 		{"slot"},
 		{"slot", "nope"},
 		{"slot", "run", "--no-such-flag"},
@@ -141,6 +144,16 @@ func TestCLIHelpAndSuccessExitZero(t *testing.T) {
 	for _, args := range [][]string{
 		{"task", "-h"},
 		{"task", "list", "-h"},
+		{"task", "race", "-h"},
+		{"task", "race", "--help"},
+		{"task", "race", "help"},
+		{"task", "race", "status", "-h"},
+		{"task", "race", "status", "--help"},
+		{"task", "race", "pick", "-h"},
+		{"task", "race", "pick", "--help"},
+		{"task", "worktree", "-h"},
+		{"task", "worktree", "--help"},
+		{"task", "worktree", "help"},
 		{"slot", "--help"},
 		{"slot", "run", "-h"},
 		{"ledger", "--help"},
@@ -188,6 +201,59 @@ func TestCLIHelpAndSuccessExitZero(t *testing.T) {
 	}
 	if code := uiMain([]string{"nope"}, io.Discard, io.Discard); code != control.CodeUsage {
 		t.Errorf("ui nope: exit %d", code)
+	}
+}
+
+// Regression for cli-task-race-help-exit2-and-collectids-double-dash:
+// collectIDs must stop parsing flags once a standalone "--" delimiter is
+// reached while still allowing non-bool flags whose value is literally "--".
+func TestCollectIDsHonorsDoubleDash(t *testing.T) {
+	newFS := func() (*flag.FlagSet, *bool, *string) {
+		f := flag.NewFlagSet("test-collect", flag.ContinueOnError)
+		f.SetOutput(io.Discard)
+		active := f.Bool("active", false, "active")
+		runFlag := f.String("run", "", "run")
+		return f, active, runFlag
+	}
+
+	// 1) Flags after "--" stay positional arguments (including "--help").
+	f, active, _ := newFS()
+	got, err := collectIDs(f, []string{"--", "t1", "--active", "--help"})
+	if err != nil {
+		t.Fatalf("collectIDs(-- t1 --active --help): %v", err)
+	}
+	if *active {
+		t.Fatal("--active after -- was parsed as a flag")
+	}
+	if strings.Join(got, "|") != "t1|--active|--help" {
+		t.Fatalf("got %q, want t1|--active|--help", got)
+	}
+
+	// 2) "--" after a positional arg stops subsequent flag parsing.
+	f, active, _ = newFS()
+	got, err = collectIDs(f, []string{"t1", "--", "--active", "--help"})
+	if err != nil || *active || strings.Join(got, "|") != "t1|--active|--help" {
+		t.Fatalf("collectIDs(t1 -- --active --help) = %q active=%v err=%v", got, *active, err)
+	}
+
+	// 3) A flag taking "--" as its value is NOT an end-of-flags delimiter.
+	f, active, runFlag := newFS()
+	got, err = collectIDs(f, []string{"--run", "--", "t1", "--active"})
+	if err != nil || *runFlag != "--" || !*active || strings.Join(got, "|") != "t1" {
+		t.Fatalf("collectIDs(--run -- t1 --active) = %q run=%q active=%v err=%v", got, *runFlag, *active, err)
+	}
+
+	// 4) Real commands reject post-"--" flags as extra positional arguments (exit 2)
+	// rather than activating --force / --yes / --merge.
+	for _, args := range [][]string{
+		{"task", "worktree", "remove", "--", "t1", "--force"},
+		{"task", "check", "--", "t1", "--yes"},
+		{"task", "race", "pick", "--", "r1", "m1", "--merge"},
+	} {
+		err := run(args)
+		if code := commandExitCode(err); code != control.CodeUsage {
+			t.Errorf("argo %v: exit %d, want %d (err %v)", args, code, control.CodeUsage, err)
+		}
 	}
 }
 

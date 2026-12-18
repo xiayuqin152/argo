@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"loom/internal/hostenv"
 	"loom/internal/worktreesetup"
 )
 
@@ -162,6 +163,7 @@ func checkProcess(t TaskMeta, command string) (*exec.Cmd, error) {
 		cmd.Env = append(cmd.Env, env...)
 	}
 	cmd.Env = taskRecordedHomeEnvironment(cmd.Env, t)
+	cmd.Env = hostenv.StripTaskHC(cmd.Env, t.Autonomy == AutonomyFull)
 	return cmd, nil
 }
 
@@ -261,6 +263,7 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 			now := time.Now().UTC()
 			t.CheckSpec.ConfirmedAt, t.Check = &now, nil // a retry drops the interrupted claim
 			runner := exec.Command(executable, "task", "_check", t.ID)
+			runner.Env = detachedTaskRunnerEnv(os.Environ())
 			runner.Dir = t.Workdir
 			runner.Stdout, runner.Stderr = log, log
 			runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

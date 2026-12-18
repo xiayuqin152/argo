@@ -956,6 +956,70 @@ func TestOpenMRSelectsSourceBranchWorktreeDespiteSameNamedTag(t *testing.T) {
 	}
 }
 
+// Regression for review-compare-explicit-base-and-mr-tag-shadow:
+// when MRInfo.BaseCommit is empty, openMR and checkNoteOnMRCached must qualify
+// the fallback target branch as refs/remotes/<remote>/<target> so a same-named
+// tag or local branch cannot shadow it or suppress NeedFetch.
+func TestOpenMRAndSubmitIgnoreTagAndLocalBranchShadowingTarget(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	f := &fakeMR{on: true}
+	e.svc.MR = f
+
+	run(t, e.repo, "remote", "add", "origin", "git@git.example.com:g/r.git")
+	oldMain := run(t, e.repo, "rev-parse", "HEAD")
+	write(t, filepath.Join(e.repo, "README.md"), "new main\n")
+	run(t, e.repo, "add", "README.md")
+	run(t, e.repo, "commit", "-q", "-m", "advance main")
+	newMain := run(t, e.repo, "rev-parse", "HEAD")
+
+	run(t, e.repo, "checkout", "-q", "-b", "feature", newMain)
+	write(t, filepath.Join(e.repo, "src/app.go"), "package app\n\nfunc A() {}\nfunc B() {}\n")
+	run(t, e.repo, "commit", "-q", "-am", "feature change")
+	f.head = run(t, e.repo, "rev-parse", "HEAD")
+
+	// Shadow "origin/main" with both a tag and a local branch at oldMain while
+	// refs/remotes/origin/main does NOT exist yet. openMR must report NeedFetch.
+	run(t, e.repo, "tag", "origin/main", oldMain)
+	run(t, e.repo, "branch", "origin/main", oldMain)
+	opened, err := e.svc.openMR(ctx, e.ws, MRRef{Repo: "g/r", Number: 15, URL: "mr:g/r!15"}, e.repo, false)
+	if err != nil {
+		t.Fatalf("openMR before remote ref exists: %v", err)
+	}
+	if !opened.NeedFetch || opened.Spec != nil {
+		t.Fatalf("openMR suppressed NeedFetch via tag/local shadow: %+v", opened)
+	}
+
+	// Now populate refs/remotes/origin/main at newMain while keeping both shadows at oldMain.
+	run(t, e.repo, "update-ref", "refs/remotes/origin/main", newMain)
+	opened, err = e.svc.openMR(ctx, e.ws, MRRef{Repo: "g/r", Number: 15, URL: "mr:g/r!15"}, e.repo, false)
+	if err != nil {
+		t.Fatalf("openMR with remote ref: %v", err)
+	}
+	if opened.NeedFetch || opened.Spec == nil || opened.Spec.Base != "refs/remotes/origin/main" {
+		t.Fatalf("openMR = %+v, want NeedFetch=false Spec.Base=refs/remotes/origin/main", opened)
+	}
+	c, err := Resolve(ctx, e.repo, *opened.Spec)
+	if err != nil || c.Base != newMain || c.Head != f.head {
+		t.Fatalf("Resolve(MR Spec) = %+v err=%v, want Base=%s Head=%s (shadow=%s)", c, err, newMain, f.head, oldMain)
+	}
+
+	// checkNoteOnMR must also resolve the MR base to refs/remotes/origin/main (newMain),
+	// not refs/tags/origin/main or refs/heads/origin/main (oldMain).
+	pos, err := checkNoteOnMR(ctx, Note{
+		Repo: e.repo, Path: "src/app.go", Side: SideOld, StartLine: 1, EndLine: 1,
+		Ref: newMain, MR: &MRLink{URL: "mr:g/r!15"},
+	}, MRRef{Repo: "g/r", Number: 15, URL: "mr:g/r!15"}, MRInfo{
+		SourceBranch: "feature", TargetBranch: "main", HeadCommit: f.head,
+	})
+	if err != nil {
+		t.Fatalf("checkNoteOnMR with shadowed origin/main: %v", err)
+	}
+	if pos.OldCommit != newMain || pos.NewCommit != f.head {
+		t.Fatalf("checkNoteOnMR position = %+v, want OldCommit=%s NewCommit=%s", pos, newMain, f.head)
+	}
+}
+
 func TestControlCallerWorkspacesIsolation(t *testing.T) {
 	e := newTestEnv(t)
 	ctx := context.Background()

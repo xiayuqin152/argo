@@ -123,6 +123,13 @@ func TestHCBoundaryHelpers(t *testing.T) {
 	if got := StripTaskHC(in, false); !slices.Equal(got, []string{"PATH=/bin", "ARGO_HC_DISABLED=1"}) {
 		t.Fatalf("StripTaskHC(non-full) = %q", got)
 	}
+	withDisabled := append(slices.Clone(in), "ARGO_HC_DISABLED=1")
+	if got := StripTaskHC(withDisabled, true); !slices.Equal(got, []string{"PATH=/bin", "ARGO_HC_SOCKET=/tmp/argo-hc.sock", "ARGO_HERDR_CORE_SEED=/tmp/seed", "ARGO_HC_DISABLED=1"}) {
+		t.Fatalf("StripTaskHC(full, operator-disabled) = %q", got)
+	}
+	if got := StripTaskHC(withDisabled, false); !slices.Equal(got, []string{"PATH=/bin", "ARGO_HC_DISABLED=1"}) {
+		t.Fatalf("StripTaskHC(non-full, operator-disabled) = %q", got)
+	}
 	wantAgent := []string{
 		"PATH=/bin",
 		"HC_TERMINAL_ID=t3",

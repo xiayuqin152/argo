@@ -1834,7 +1834,7 @@ func spawnTaskRunnerLocked(t TaskMeta) (TaskMeta, error) {
 	}
 	defer log.Close()
 	runner := exec.Command(executable, "task", "_run", t.ID)
-	runner.Env = hostenv.StripTaskHC(os.Environ(), t.Autonomy == AutonomyFull)
+	runner.Env = detachedTaskRunnerEnv(os.Environ())
 	// Out of the caller's scope: a runner a worker's loomd started must not
 	// count as that worker (D75).
 	inScope(runner, runnerScopeUnit(t.ID))

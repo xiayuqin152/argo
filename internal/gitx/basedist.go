@@ -99,7 +99,7 @@ func (b *BaseDistances) compare(ctx context.Context, key distanceKey, stamp dist
 			return distEntry{stamp: stamp.value, dist: d}
 		}
 	}
-	rev := key.base + "...refs/heads/" + key.branch
+	rev := resolveDistanceBase(ctx, key.repo, key.base) + "...refs/heads/" + key.branch
 	out, err := Run(ctx, key.repo, nil, "rev-list", "--left-right", "--count", "--end-of-options", rev)
 	result := distEntry{err: err}
 	if result.err == nil {
@@ -131,6 +131,19 @@ func (b *BaseDistances) compare(ctx context.Context, key distanceKey, stamp dist
 		distCache.Unlock()
 	}
 	return result
+}
+
+func resolveDistanceBase(ctx context.Context, repo, base string) string {
+	if base == "" || base == "HEAD" || strings.HasPrefix(base, "refs/") || isHexOID(base) || !cacheableRefInput(base, true) {
+		return base
+	}
+	if _, err := Run(ctx, repo, nil, "show-ref", "--verify", "--quiet", "refs/heads/"+base); err == nil {
+		return "refs/heads/" + base
+	}
+	if _, err := Run(ctx, repo, nil, "show-ref", "--verify", "--quiet", "refs/remotes/"+base); err == nil {
+		return "refs/remotes/" + base
+	}
+	return base
 }
 
 func unknownDistanceRef(err error, rev string) bool {
