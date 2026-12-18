@@ -52,4 +52,29 @@ final class FileDownloadWiringTests: XCTestCase {
         XCTAssertTrue(body.contains("\"skipped\": skipped"))
         XCTAssertTrue(ShellCapability.all.contains(ShellCapability.fileDownloadDir))
     }
+
+    func testFileTransferHandlesUnboundTargetHostWithoutStrandingOverlay() throws {
+        let window = try LoomSource.read("LoomWindow.swift")
+        let route = try LoomSource.slice(window, from: "case \"fileDrag\", \"fileTransfer\", \"fileTransferCancel\":", to: "case \"fileDownload\":")
+        XCTAssertTrue(route.contains("FileTransferCenter.shared.handle(type, body: body, host: target)"), route)
+        XCTAssertFalse(route.contains("guard let target else { return }"), "unbound target host must reach FileTransferCenter so fileTransfer resolves with phase: error")
+
+        let center = try LoomSource.read("FileTransferCenter.swift")
+        let handle = try LoomSource.slice(center, from: "func handle(", to: "private var confirming:")
+        XCTAssertTrue(handle.contains("func handle(_ type: String, body: [String: Any], host: UUID?, reply: @escaping ([String: Any]) -> Void)"), handle)
+
+        let drag = try LoomSource.slice(handle, from: "case \"fileDrag\":", to: "case \"fileTransfer\":")
+        XCTAssertTrue(drag.contains("guard let host, connections[host] != nil,"), drag)
+
+        let transfer = try LoomSource.slice(handle, from: "case \"fileTransfer\":", to: "case \"fileTransferCancel\":")
+        let sendDecl = try XCTUnwrap(transfer.range(of: "let send: ([String: Any]) -> Void = { message in"))
+        let hostGuard = try XCTUnwrap(transfer.range(of: "guard let host else {"))
+        let sourceGuard = try XCTUnwrap(transfer.range(of: "guard let sourceID ="))
+        XCTAssertTrue(sendDecl.lowerBound < hostGuard.lowerBound && hostGuard.lowerBound < sourceGuard.lowerBound,
+                      "nil host must reply via send(...) before resolving source/target connections")
+        XCTAssertTrue(transfer.contains("send([\"phase\": \"error\", \"error\": \"目标主机不可用或已移除，请重新拖拽\"])"), transfer)
+
+        let cancel = try LoomSource.slice(handle, from: "case \"fileTransferCancel\":", to: "default:")
+        XCTAssertTrue(cancel.contains("if let host, let id = (body[\"id\"] as? String).flatMap(UUID.init(uuidString:)), let job = active[id], job.target == host {"), cancel)
+    }
 }

@@ -148,17 +148,21 @@ export class ChatDelegations {
     this.roster = [];
     this.groups = new Set();
     this.standalone = new Map();
+    this.calls = [];
+    this.timing = false;
     this.off = bus.on('bgtasks', () => this.sync());
-    this.jumpText = h('span');
-    this.time = h('time');
-    this.jump = h('button.delegate-jump', { hidden: true, type: 'button', onclick: () => this.reveal() },
-      this.jumpText, this.time, h('span', '定位', icon('arrowUp')));
-    this.observer = new IntersectionObserver(entries => {
-      for (const { target, isIntersecting } of entries) {
-        if (this.groups.has(target)) target.inView = isIntersecting;
-      }
-      this.updateJump();
-    }, { root: chat.scroller });
+    // Active delegations stay pinned at the bottom above the composer so the
+    // user can inspect or expand running subagents/tasks in place without
+    // jumping away from the current reading position.
+    this.dock = h('div.chat-delegate-dock', { hidden: true });
+  }
+  makeSlot() {
+    const slot = h('div.delegate-slot');
+    const group = this.makeGroup();
+    group._homeSlot = slot;
+    slot.group = group;
+    slot.append(group);
+    return slot;
   }
   makeGroup() {
     const title = h('span.delegate-heading');
@@ -227,31 +231,10 @@ export class ChatDelegations {
     this.chat.syncNodes(group.roster, delegationThreads(children), () => new DelegateRow(this.chat).el, () => true, true);
     return true;
   }
-  updateJump() {
-    let active = 0, since = '', target, timing = false;
-    for (const group of this.groups) {
-      if (!group.progress.active) continue;
-      if (group.inView !== false) {
-        if (group.progress.since) timing = true;
-        continue;
-      }
-      target = group;
-      active += group.progress.active;
-      const start = group.progress.since;
-      if (start && (!since || Date.parse(start) < Date.parse(since))) since = start;
-    }
-    this.target = target;
-    this.jump.hidden = !target;
-    this.jumpSince = since;
-    this.timing = timing || !!since;
-    if (target) setText(this.jumpText, active === 1 ? target.activeTitle + ' · 进行中' : `${active} 项进行中 · ${target.activeTitle}`);
-    this.tick();
-    if (this.timing) this.chat.syncRunTick(true);
-  }
   tick() {
     for (const group of this.groups) {
-      if (group.inView !== false && group.progress.since) setText(group.duration, chatElapsed(group.progress.since));
-      if (group.open && group.inView !== false) {
+      if (group.progress?.since) setText(group.duration, chatElapsed(group.progress.since));
+      if (group.open && group.progress?.active > 0) {
         for (const el of group.roster.children) {
           const r = el.entry?.row;
           if (r && isOngoing(r) && r.started) setText(el.entry.elapsed, rowElapsed(r));
@@ -263,16 +246,25 @@ export class ChatDelegations {
         }
       }
     }
-    if (!this.jump.hidden) setText(this.time, this.jumpSince ? chatElapsed(this.jumpSince) : '');
   }
-  reveal() {
-    const group = this.target;
-    if (!group?.isConnected) return;
-    this.chat.stuck = false;
-    this.chat.cancelLayoutPin();
-    group.open = true;
-    group.querySelector('summary').focus({ preventScroll: true });
-    group.scrollIntoView({ block: 'center' });
+  placeHome(group) {
+    if (group._homeSlot) {
+      if (group.parentNode !== group._homeSlot) group._homeSlot.append(group);
+      return;
+    }
+    const id = group._homeTurnId;
+    const turn = id && Array.from(this.chat.list.children).find(node => node.dataset.id === id);
+    if (turn) {
+      const footer = turn._turnBody.querySelector('.chat-turn-footer');
+      if (footer) {
+        if (group.parentNode !== footer) footer.prepend(group);
+      } else if (group.parentNode !== turn) {
+        if (turn._turnBody.after) turn._turnBody.after(group);
+        else turn.append(group);
+      }
+    } else if (group.parentNode) {
+      group.remove();
+    }
   }
   sync(card = this.chat.currentCard()) {
     const chat = this.chat;
@@ -290,11 +282,16 @@ export class ChatDelegations {
     this.tasks = tasks;
     if (changed) {
       this.projection = chat.renderedProjection;
-      const rows = Array.from(chat.list.querySelectorAll('.delegate-row'), el => el.entry);
+      const slots = Array.from(chat.list.querySelectorAll('.delegate-slot'));
+      this.calls = slots.map(s => s.group).filter(Boolean);
+      const liveCallSet = new Set(this.calls);
+      for (const child of [...this.dock.children]) {
+        if (child._homeSlot && !liveCallSet.has(child)) child.remove();
+      }
+      const rows = this.calls.flatMap(g => Array.from(g.roster.querySelectorAll('.delegate-row'), el => el.entry));
       const keep = new Set(rows);
       for (const row of this.rows) if (!keep.has(row)) row.cancel();
       this.rows = rows;
-      this.calls = Array.from(chat.list.querySelectorAll('.chat-turn-body > .delegate-group'));
     }
     const threads = this.rows.map(row => row.el.chatItem.children);
     const projected = projectDelegations(threads.map(calls => calls.at(-1)), card, tasks || [], run);
@@ -308,11 +305,12 @@ export class ChatDelegations {
     });
     const linked = new Set(projected.filter(row => row.id).map(row => row.task ? row.id : 'native:' + row.id));
     const batches = delegateBatches(this.roster, linked, this.projection.groups);
+    const orderedGroups = [...this.calls];
     const groups = new Set(this.calls);
     for (const group of this.calls) group.additional = [];
     for (const [id, rows] of batches) {
       const turn = id && Array.from(chat.list.children).find(node => node.dataset.id === id);
-      let group = turn && this.calls.find(g => turn.contains(g));
+      let group = turn && turn.querySelector('.delegate-slot')?.group;
       if (!group) {
         group = this.standalone.get(id);
         if (!group) {
@@ -320,15 +318,11 @@ export class ChatDelegations {
           group.classList.add('delegate-batch');
           this.standalone.set(id, group);
         }
-        if (turn) {
-          // Scripted work has no native call row. Give it the same position
-          // as one, after the answer and before its change summary.
-          const footer = turn._turnBody.querySelector('.chat-turn-footer');
-          if (footer) {
-            if (group.parentNode !== footer) footer.prepend(group);
-          } else if (group.parentNode !== turn) turn._turnBody.after(group);
-        } else if (!group.isConnected) chat.list.after(group);
-        groups.add(group);
+        group._homeTurnId = id;
+        if (!groups.has(group)) {
+          groups.add(group);
+          orderedGroups.push(group);
+        }
       }
       group.additional = rows;
     }
@@ -337,9 +331,8 @@ export class ChatDelegations {
       group.remove();
       this.standalone.delete(id);
     }
-    for (const group of this.groups) if (!groups.has(group)) this.observer.unobserve(group);
-    for (const group of groups) {
-      if (!this.groups.has(group)) this.observer.observe(group);
+    const activeGroups = [];
+    for (const group of orderedGroups) {
       const rows = Array.from(group.roster.children, el => el.entry.row).concat(group.additional);
       const progress = delegationProgress(rows);
       const { active, done, failed, blocked, stopped, total } = progress;
@@ -368,25 +361,43 @@ export class ChatDelegations {
       // One model repeated on every row adds no distinction.
       const model = rows.find(row => row.model)?.model;
       group.classList.toggle('delegate-mixed', rows.some(row => row.model && row.model !== model));
+      if (live && active > 0) activeGroups.push(group);
+      else this.placeHome(group);
       if (group.open) this.showExtra(group);
     }
+    let sameDock = this.dock.children.length === activeGroups.length;
+    if (sameDock) {
+      for (let i = 0; i < activeGroups.length; i++) {
+        if (this.dock.children[i] !== activeGroups[i]) { sameDock = false; break; }
+      }
+    }
+    if (!sameDock) {
+      for (const group of activeGroups) this.dock.append(group);
+    }
+    this.dock.hidden = activeGroups.length === 0;
     this.groups = groups;
-    this.updateJump();
+    this.timing = activeGroups.some(g => !!g.progress?.since);
+    this.tick();
+    if (this.timing) this.chat.syncRunTick(true);
   }
   pause() {
-    this.observer.disconnect();
-    this.groups.clear();
-    this.updateJump();
+    this.timing = false;
     this.projection = null;
     for (const row of this.rows) row.cancel();
   }
   reset() {
     this.pause();
+    this.groups.clear();
     this.rows = [];
     this.roster = [];
     this.members = this.tasks = this.run = null;
     for (const group of this.standalone.values()) group.remove();
     this.standalone.clear();
+    for (const child of [...this.dock.children]) {
+      if (child._homeSlot?.isConnected) child._homeSlot.append(child);
+      else child.remove();
+    }
+    this.dock.hidden = true;
     this.calls = [];
   }
   dispose() { this.off(); this.reset(); }

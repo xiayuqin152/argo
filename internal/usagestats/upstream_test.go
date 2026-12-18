@@ -337,3 +337,130 @@ func TestUpstreamClaudeSyntheticModelAttributionAndCacheSelfHeal(t *testing.T) {
 		t.Fatalf("healed UpstreamStatus missing vendor/model-a attribution: %+v", healed.ByModel)
 	}
 }
+
+func TestUpstreamHourlyBucketsAlignToLocalHourInNonWholeTimezones(t *testing.T) {
+	const errText = "API Error: 503 no eligible upstream account"
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	npt := time.FixedZone("NPT", 5*3600+45*60)
+	nst := time.FixedZone("NST", -(3*3600 + 30*60))
+
+	cases := []struct {
+		name         string
+		loc          *time.Location
+		now          time.Time
+		errors       []time.Time
+		wantFirstAt  time.Time
+		wantPrevAt   time.Time
+		wantCurrAt   time.Time
+		wantFirstErr int
+		wantPrevErr  int
+		wantCurrErr  int
+	}{
+		{
+			name: "ist-quarter-past-separates-adjacent-hours",
+			loc:  ist,
+			now:  time.Date(2026, 11, 2, 14, 15, 30, 500_000_000, ist),
+			errors: []time.Time{
+				time.Date(2026, 11, 1, 14, 59, 59, 0, ist), // just outside 24h window
+				time.Date(2026, 11, 1, 15, 10, 0, 0, ist),  // Hourly[0]
+				time.Date(2026, 11, 2, 13, 45, 0, 0, ist),  // Hourly[22]
+				time.Date(2026, 11, 2, 14, 5, 0, 0, ist),   // Hourly[23]
+			},
+			wantFirstAt:  time.Date(2026, 11, 1, 15, 0, 0, 0, ist),
+			wantPrevAt:   time.Date(2026, 11, 2, 13, 0, 0, 0, ist),
+			wantCurrAt:   time.Date(2026, 11, 2, 14, 0, 0, 0, ist),
+			wantFirstErr: 1,
+			wantPrevErr:  1,
+			wantCurrErr:  1,
+		},
+		{
+			name: "ist-forty-five-past-keeps-same-hour-together",
+			loc:  ist,
+			now:  time.Date(2026, 11, 2, 14, 45, 0, 0, ist),
+			errors: []time.Time{
+				time.Date(2026, 11, 2, 14, 5, 0, 0, ist),  // Hourly[23]
+				time.Date(2026, 11, 2, 14, 35, 0, 0, ist), // Hourly[23]
+			},
+			wantFirstAt:  time.Date(2026, 11, 1, 15, 0, 0, 0, ist),
+			wantPrevAt:   time.Date(2026, 11, 2, 13, 0, 0, 0, ist),
+			wantCurrAt:   time.Date(2026, 11, 2, 14, 0, 0, 0, ist),
+			wantFirstErr: 0,
+			wantPrevErr:  0,
+			wantCurrErr:  2,
+		},
+		{
+			name: "npt-plus-0545-aligns-to-local-hour",
+			loc:  npt,
+			now:  time.Date(2026, 11, 2, 14, 10, 0, 0, npt),
+			errors: []time.Time{
+				time.Date(2026, 11, 2, 13, 50, 0, 0, npt), // Hourly[22]
+				time.Date(2026, 11, 2, 14, 5, 0, 0, npt),  // Hourly[23]
+			},
+			wantFirstAt:  time.Date(2026, 11, 1, 15, 0, 0, 0, npt),
+			wantPrevAt:   time.Date(2026, 11, 2, 13, 0, 0, 0, npt),
+			wantCurrAt:   time.Date(2026, 11, 2, 14, 0, 0, 0, npt),
+			wantFirstErr: 0,
+			wantPrevErr:  1,
+			wantCurrErr:  1,
+		},
+		{
+			name: "nst-minus-0330-aligns-to-local-hour",
+			loc:  nst,
+			now:  time.Date(2026, 11, 2, 14, 15, 0, 0, nst),
+			errors: []time.Time{
+				time.Date(2026, 11, 2, 13, 45, 0, 0, nst), // Hourly[22]
+				time.Date(2026, 11, 2, 14, 5, 0, 0, nst),  // Hourly[23]
+			},
+			wantFirstAt:  time.Date(2026, 11, 1, 15, 0, 0, 0, nst),
+			wantPrevAt:   time.Date(2026, 11, 2, 13, 0, 0, 0, nst),
+			wantCurrAt:   time.Date(2026, 11, 2, 14, 0, 0, 0, nst),
+			wantFirstErr: 0,
+			wantPrevErr:  1,
+			wantCurrErr:  1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			claude := filepath.Join(base, "claude")
+			var lines strings.Builder
+			for i, at := range tc.errors {
+				lines.WriteString(claudeUpstreamError("err-"+string(rune('a'+i)), at.Format(time.RFC3339Nano), "vendor/model-a", errText))
+			}
+			writeFile(t, filepath.Join(claude, "projects", "-work-upstream", "s1.jsonl"), lines.String())
+
+			svc, err := New(Options{
+				StateFile: filepath.Join(base, "usage.json"),
+				Location:  tc.loc,
+				Now:       func() time.Time { return tc.now },
+				Homes:     []Home{{Path: claude, Engine: "claude", Label: "Claude Code"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.Close()
+			scan(t, svc)
+
+			status := svc.UpstreamStatus(2)
+			if len(status.Hourly) != 24 {
+				t.Fatalf("len(Hourly) = %d, want 24", len(status.Hourly))
+			}
+			for i, h := range status.Hourly {
+				local := h.At.In(tc.loc)
+				if local.Minute() != 0 || local.Second() != 0 || local.Nanosecond() != 0 {
+					t.Fatalf("Hourly[%d].At = %s, want exact local hour boundary", i, local.Format(time.RFC3339Nano))
+				}
+			}
+			if !status.Hourly[0].At.Equal(tc.wantFirstAt) || status.Hourly[0].Errors != tc.wantFirstErr {
+				t.Fatalf("Hourly[0] = (%s, %d), want (%s, %d)", status.Hourly[0].At.In(tc.loc), status.Hourly[0].Errors, tc.wantFirstAt, tc.wantFirstErr)
+			}
+			if !status.Hourly[22].At.Equal(tc.wantPrevAt) || status.Hourly[22].Errors != tc.wantPrevErr {
+				t.Fatalf("Hourly[22] = (%s, %d), want (%s, %d)", status.Hourly[22].At.In(tc.loc), status.Hourly[22].Errors, tc.wantPrevAt, tc.wantPrevErr)
+			}
+			if !status.Hourly[23].At.Equal(tc.wantCurrAt) || status.Hourly[23].Errors != tc.wantCurrErr {
+				t.Fatalf("Hourly[23] = (%s, %d), want (%s, %d)", status.Hourly[23].At.In(tc.loc), status.Hourly[23].Errors, tc.wantCurrAt, tc.wantCurrErr)
+			}
+		})
+	}
+}

@@ -559,9 +559,13 @@ func rollbackRace(created []TaskMeta, cause error) error {
 		case err != nil || !cur.Ended() || cur.Worktree == nil:
 			problems = append(problems, fmt.Errorf("回滚：成员任务 %s 没有结束或无法读取，保留它的目录和工作树", t.ID))
 			continue
+		case CheckInProgress(cur) || runnerBusy(cur.ID):
+			problems = append(problems, fmt.Errorf("回滚：成员任务 %s 的复核或 runner 仍在运行，保留它的目录和工作树", t.ID))
+			continue
 		default:
 			if err := rollbackTaskWorktree(cur.Worktree); err != nil {
 				problems = append(problems, err)
+				continue
 			}
 		}
 		if dir, err := taskDir(t.ID); err == nil {
@@ -1328,24 +1332,41 @@ func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (
 			return raceConflict("不能选 %s，下面的败者工作树不能删除，什么都没有改：\n  %s", member, strings.Join(problems, "\n  "))
 		}
 		doMerge := merge && rec.Merged == nil
-		target := ""
 		if doMerge {
-			var err error
-			if target, err = checkRaceMerge(rec, win, tasks[member], into, loadTasks); err != nil {
+			if err := func() error {
+				unlock, err := LockWorktreeMutation(rec.Repo)
+				if err != nil {
+					return err
+				}
+				defer unlock()
+				winTask, err := RefreshTask(win.Task)
+				if err != nil {
+					return fmt.Errorf("读取成员 %s 的任务失败：%v", win.Name, err)
+				}
+				if !winTask.Ended() {
+					return raceConflict("成员 %s 的任务仍为 %s；等它结束或 argo task stop %s 后再选", win.Name, winTask.Status, winTask.ID)
+				}
+				if raceCheckView(rec, winTask).State == "checking" {
+					return raceConflict("成员 %s 的检查还在运行；等它结束再选，免得在检查脚下删掉工作树", win.Name)
+				}
+				target, err := checkRaceMerge(rec, win, winTask, into, ListTasks)
+				if err != nil {
+					return err
+				}
+				commit, err := mergeRaceWinner(rec, win, target)
+				if err != nil {
+					return err
+				}
+				rec.Merged = &RaceMerge{Commit: commit, At: time.Now().UTC()}
+				if into != "" {
+					rec.Merged.Into = target
+				}
+				return nil
+			}(); err != nil {
 				return err
 			}
 		}
 		out = RacePickResult{Race: id, Winner: member, Branch: win.Branch, Removed: []RaceRemoved{}, Kept: []string{}}
-		if doMerge {
-			commit, err := mergeRaceWinner(rec, win, target)
-			if err != nil {
-				return err
-			}
-			rec.Merged = &RaceMerge{Commit: commit, At: time.Now().UTC()}
-			if into != "" {
-				rec.Merged.Into = target
-			}
-		}
 		if rec.Winner == "" {
 			now := time.Now().UTC()
 			rec.Winner, rec.PickedAt = member, &now

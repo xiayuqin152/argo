@@ -188,6 +188,13 @@ func (s *Service) Stats() TailStats {
 	return s.stats
 }
 
+// SetGatewaySettings updates the live calibration gateway's settings.
+func (s *Service) SetGatewaySettings(g GatewaySettings) {
+	if s != nil && s.opts.Gateway != nil {
+		s.opts.Gateway.SetSettings(g)
+	}
+}
+
 func (s *Service) run(ctx context.Context, done, prevDone chan struct{}) {
 	defer close(done)
 	if prevDone != nil {

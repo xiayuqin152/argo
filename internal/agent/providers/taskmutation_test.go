@@ -426,3 +426,25 @@ func TestTaskMutationRemoveMutationTreeFastPathAndFallback(t *testing.T) {
 		t.Fatalf("unrelated user stale worktree was pruned:\n%s", list)
 	}
 }
+
+func TestTaskMutationOfferIgnoresSameNamedTag(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	r := newMutationRepo(t)
+	// Same-named tag at base commit shadows refs/heads/feat for unqualified refs.
+	gitFixture(t, r.repo, "tag", "feat", r.base)
+	wantCommit := gitFixture(t, r.repo, "rev-parse", "refs/heads/feat")
+	if wantCommit == r.base {
+		t.Fatal("fixture branch did not advance beyond base")
+	}
+	r.task(t, "mut-tag", "sh tests/check.sh")
+	offer := OfferMutation(mustRead(t, "mut-tag"))
+	if offer.Reason != "" || offer.Commit != wantCommit {
+		t.Fatalf("OfferMutation with same-named tag = %+v, want Commit=%s", offer, wantCommit)
+	}
+	if m := r.run(t, "mut-tag"); m.State != MutationRed || m.Commit != wantCommit {
+		t.Fatalf("mutation run with same-named tag = %+v, want red on %s", m, wantCommit)
+	}
+	r.noLeftover(t, "mut-tag")
+}

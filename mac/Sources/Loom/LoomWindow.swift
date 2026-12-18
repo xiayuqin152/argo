@@ -1818,7 +1818,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             case .page(let page): KeepAwakeCenter.shared.update(self, page: page)
             }
         case "fileDrag", "fileTransfer", "fileTransferCancel":
-            guard let target else { return }
             FileTransferCenter.shared.handle(type, body: body, host: target) { [weak self] message in
                 self?.evaluate(FileTransferCenter.script(message))
             }

@@ -8,6 +8,7 @@ import {
 import { applySourceChanges, sourceFormat, sourceBody, positionAt, offsetAt, sourceLanguage, indentation } from './code-source-model.js';
 import { h, icon, bus, basename, fileRootLabels, asset, ensureStylesheet, isMac } from './util.js';
 import { navigateSource } from './code-navigation.js';
+import { notePaneFocus } from './terminals.js';
 import { registerSource, focusSource, deactivateSource, stageCodeContext, forgetSource } from './code-context.js';
 import { sourceReference } from './code-selection.js';
 import { app } from './state.js';
@@ -116,7 +117,7 @@ export class CodeView {
         highlightActiveLine(), highlightActiveLineGutter(), search({ top: true }), highlightSelectionMatches(),
         Prec.highest(keymap.of(bindings)), keymap.of([...historyKeymap, ...searchKeymap, ...foldKeymap, ...defaultKeymap, indentWithTab]),
         EditorView.updateListener.of(update => {
-          if (!readonly && update.docChanged) {
+          if (!readonly && !this.syncing && update.docChanged) {
             const draft = update.state.doc.eq(this.original) ? this.baseline : applySourceChanges(pane.edit.draft, update.changes, this.format);
             this.version++;
             pane.setDraft(draft);
@@ -220,8 +221,28 @@ export class CodeView {
     this.forward.disabled = !this.pane.group.future.length;
   }
   navigate(action, at) {
+    if (!this.view) return false;
+    if (!this.view.hasFocus) this.focus();
+    notePaneFocus(this.pane.key);
     navigateSource(action, this.pane, at);
     return true;
+  }
+  sync(text) {
+    if (!this.view) return;
+    this.baseline = text;
+    this.format = sourceFormat(text);
+    const body = sourceBody(text);
+    const normalized = body.replace(/\r\n?/g, '\n');
+    if (this.view.state.doc.toString() !== normalized) {
+      this.syncing = true;
+      try {
+        this.view.dispatch({ changes: { from: 0, to: this.view.state.doc.length, insert: body } });
+      } finally {
+        this.syncing = false;
+      }
+    }
+    this.original = this.view.state.doc;
+    this.version++;
   }
   find(replace = false, view = this.view) {
     openSearchPanel(view);

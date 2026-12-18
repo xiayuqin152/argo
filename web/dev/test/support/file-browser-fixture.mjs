@@ -47,8 +47,21 @@ class Element {
     if (k === 'class') this.className = String(v);
   }
   getAttribute(k) { return this.attrs[k] ?? null; }
+  get firstChild() { return this.childNodes[0] || null; }
+  get firstElementChild() { return this.childNodes.find(n => n.nodeType === 1) || null; }
   get classList() {
-    return { add: (...names) => { this.className = [this.className, ...names].filter(Boolean).join(' '); } };
+    const tokens = () => this.className.split(/\s+/).filter(Boolean);
+    return {
+      add: (...names) => { this.className = [...new Set([...tokens(), ...names.filter(Boolean)])].join(' '); },
+      remove: (...names) => { const rm = new Set(names); this.className = tokens().filter(c => !rm.has(c)).join(' '); },
+      contains: (name) => tokens().includes(name),
+      toggle: (name, force) => {
+        const cur = tokens();
+        const on = force === undefined ? !cur.includes(name) : !!force;
+        this.className = (on ? [...new Set([...cur, name])] : cur.filter(c => c !== name)).join(' ');
+        return on;
+      },
+    };
   }
   get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; }
   contains(node) {
@@ -147,9 +160,11 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     createTreeWalker: root => textWalker(root),
   };
   document.body = new Element('body', document); document.activeElement = document.body;
+  const windowListeners = new Map();
   const context = vm.createContext({
     console, AbortController, AbortSignal, DOMException, URLSearchParams, TextDecoder, Uint8Array, Blob,
-    Node: Element, NodeFilter: { SHOW_TEXT: 4 }, CSS: { escape: String }, document, navigator: { platform: 'Linux' }, window: { addEventListener() {} },
+    Node: Element, NodeFilter: { SHOW_TEXT: 4 }, CSS: { escape: String }, document, navigator: { platform: 'Linux' },
+    window: { addEventListener(t, fn) { if (!windowListeners.has(t)) windowListeners.set(t, []); windowListeners.get(t).push(fn); } },
     setTimeout: (fn, ms) => { const id = ++timerID; timers.set(id, { fn, at: now + ms }); return id; },
     clearTimeout: id => timers.delete(id),
     setInterval: fn => { const id = ++timerID; intervals.set(id, fn); return id; }, clearInterval: id => intervals.delete(id),
@@ -205,7 +220,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
   Object.assign(context, await evaluate('ime.js', 'createImeGuard, bindImeGuard'));
   Object.assign(context, await evaluate('file-read.js', 'readRange, lines'));
   Object.assign(context, await evaluate('file-group.js', 'FileGroup'));
-  const view = await evaluate('file-view.js', 'openFileView');
+  const view = await evaluate('file-view.js', 'openFileView, fileDrafts');
   Object.assign(context, view);
   const explorer = await evaluate('file-explorer.js', 'initFileExplorer, renderFiles, setRightPanel');
   const bus = context.bus;
@@ -215,6 +230,12 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     app, reads, opened, toasts, panes, types, urls, revoked, recent, events, menus, root, timers, intervals,
     explorer, view,
     bus, document, hostID: () => hostID,
+    beforeUnload() {
+      let prevented = false;
+      const ev = { preventDefault() { prevented = true; }, returnValue: undefined };
+      for (const fn of windowListeners.get('beforeunload') || []) fn(ev);
+      return prevented;
+    },
     search: root.querySelector('.files-search'), list: root.querySelector('.files-list'), hint: root.querySelector('.files-hint'),
     tick(ms) {
       now += ms;

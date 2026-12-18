@@ -77,11 +77,14 @@ func (w *TaskWorktree) MatchesCheckoutPath(root, admin string) bool {
 // commit, or for an adopted worktree the current merge-base of its base ref
 // and branch (falling back to the recorded commit when git cannot tell).
 func (w *TaskWorktree) baseOf() string {
-	base := firstNonEmpty(w.BaseCommit, w.Base)
+	base := w.BaseCommit
+	if base == "" {
+		base = resolveBaseRef(w.Repo, w.Base)
+	}
 	if !w.Adopted {
 		return base
 	}
-	if sha, err := gitTrim(w.Repo, "merge-base", "--end-of-options", w.Base, "refs/heads/"+w.Branch); err == nil && sha != "" {
+	if sha, err := gitTrim(w.Repo, "merge-base", "--end-of-options", resolveBaseRef(w.Repo, w.Base), "refs/heads/"+w.Branch); err == nil && sha != "" {
 		return sha
 	}
 	return base
@@ -168,10 +171,11 @@ func planAdoptedWorktree(dir, base string) (*TaskWorktree, error) {
 	if base == "" {
 		base = currentBranchRef(repo)
 	}
-	if _, err := gitTrim(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", base+"^{commit}"); err != nil {
+	resolvedBase := resolveBaseRef(repo, base)
+	if _, err := gitTrim(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", resolvedBase+"^{commit}"); err != nil {
 		return nil, fmt.Errorf("仓库 %s 里没有 base %q", repo, base)
 	}
-	commit, err := gitTrim(repo, "merge-base", "--end-of-options", base, "refs/heads/"+branch)
+	commit, err := gitTrim(repo, "merge-base", "--end-of-options", resolvedBase, "refs/heads/"+branch)
 	if err != nil || commit == "" {
 		return nil, fmt.Errorf("分支 %s 和 base %s 没有共同祖先；用 --base 指定它的来源分支", branch, base)
 	}
@@ -242,10 +246,23 @@ func gitTrim(dir string, args ...string) (string, error) {
 }
 
 func currentBranchRef(repo string) string {
-	if out, err := gitTrim(repo, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil && out != "" {
-		return out
+	if ref, err := gitTrim(repo, "symbolic-ref", "--quiet", "HEAD"); err == nil {
+		if branch, ok := strings.CutPrefix(ref, "refs/heads/"); ok && branch != "" {
+			return branch
+		}
 	}
 	return "HEAD"
+}
+
+// resolveBaseRef qualifies ref as refs/heads/<ref> when a local branch of that
+// name exists so a same-named tag cannot shadow it (git resolves refs/tags/
+// before refs/heads/). Explicit full refs (refs/...), HEAD, remote refs,
+// tag-only names and commit hashes pass through unchanged.
+func resolveBaseRef(repo, ref string) string {
+	if ref != "" && ref != "HEAD" && !strings.HasPrefix(ref, "refs/") && gitx.BranchExists(repo, ref) {
+		return "refs/heads/" + ref
+	}
+	return ref
 }
 
 // worktreeDest is where a task's checkout for branch goes (FT111-01). By
@@ -324,7 +341,7 @@ func planTaskWorktreeAtSparse(repoDir, branch, base, pinned, root, sparse string
 	commit := pinned
 	if commit == "" {
 		var err error
-		if commit, err = gitTrim(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", baseRef+"^{commit}"); err != nil || commit == "" {
+		if commit, err = gitTrim(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", resolveBaseRef(repo, baseRef)+"^{commit}"); err != nil || commit == "" {
 			return nil, fmt.Errorf("仓库 %s 里没有 base %q", repo, baseRef)
 		}
 	}
@@ -918,10 +935,12 @@ func checkTaskWorktreeRemovableWith(ctx context.Context, t TaskMeta, requireMerg
 	// "Merged into base" means the base ref as it is now, not only the
 	// commit the branch started from (a later merge advances the base).
 	baseCommit := w.BaseCommit
-	if sha, err := gitTrim(w.Repo, "rev-parse", "--verify", "--quiet", w.Base+"^{commit}"); err == nil && sha != "" {
-		baseCommit = sha
+	if w.Base != "" {
+		if sha, err := gitTrim(w.Repo, "rev-parse", "--verify", "--quiet", "--end-of-options", resolveBaseRef(w.Repo, w.Base)+"^{commit}"); err == nil && sha != "" {
+			baseCommit = sha
+		}
 	}
-	if _, err := gitTrim(w.Repo, "merge-base", "--is-ancestor", w.Branch, baseCommit); err != nil {
+	if _, err := gitTrim(w.Repo, "merge-base", "--is-ancestor", "--end-of-options", "refs/heads/"+w.Branch, baseCommit); err != nil {
 		return fmt.Errorf("分支 %s 尚未合入 base %s，拒绝删除工作树", w.Branch, w.Base)
 	}
 	return nil

@@ -26,7 +26,7 @@ export const seenText = (n, failed = 0) => (n ? `已标记 ${n} 个` : '没有�
 // next read of the cards does not drop the mark again (keepUnread). The card
 // is passed to live/seen/kept too: a card may belong to another host, and its
 // read, write and undo entry must use that host.
-export async function markAllSeen(list, { live, seen, emit, say, kept = new Map(), now = () => Date.now(), match = defaultMatch }) {
+export async function markAllSeen(list, { live, seen, emit, say, kept = new Map(), onUndo, now = () => Date.now(), match = defaultMatch }) {
   const test = typeof match === 'function' ? match : defaultMatch;
   const marked = [];
   let failed = 0;
@@ -40,11 +40,15 @@ export async function markAllSeen(list, { live, seen, emit, say, kept = new Map(
   }
   emit();
   const undo = () => {
+    const restored = [];
     for (const [a, cur, at] of marked) {
-      if (cur.state !== 'done' || cur.stateStartedAt !== at) continue;
-      for (const c of new Set([cur, a])) if (c.state === 'done' && c.stateStartedAt === at) c.unread = true;
+      const latest = live(a.run, a) || cur;
+      if (latest.state !== 'done' || latest.stateStartedAt !== at) continue;
+      for (const c of new Set([latest, cur, a])) if (c.state === 'done' && c.stateStartedAt === at) c.unread = true;
       kept.set(a.run, at, a);
+      restored.push(a);
     }
+    if (restored.length) onUndo?.(restored);
     emit();
   };
   say(seenText(marked.length, failed), failed ? 'warn' : '', marked.length ? { action: { label: '撤销', run: undo } } : undefined);

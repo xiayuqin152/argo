@@ -1035,6 +1035,44 @@ func TestHistoryCodexTotalOnly(t *testing.T) {
 	}
 }
 
+func TestServiceSetGatewaySettingsUpdatesGatewayAndClearsHealth(t *testing.T) {
+	// Nil service and service without a Gateway are safe no-ops.
+	var nilSvc *Service
+	nilSvc.SetGatewaySettings(GatewaySettings{MetricsURL: "https://gw.example.com/metrics"})
+	noGW := New(Options{Homes: func() []usagestats.Home { return nil }})
+	defer noGW.Close()
+	noGW.SetGatewaySettings(GatewaySettings{MetricsURL: "https://gw.example.com/metrics"})
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer badSrv.Close()
+
+	clk := newClock(t0)
+	gw := NewGateway(GatewaySettings{MetricsURL: badSrv.URL + "/metrics"}, badSrv.Client(), clk.now)
+	healthChanges := 0
+	gw.HealthChanged = func() { healthChanges++ }
+	svc := New(Options{Gateway: gw, Homes: func() []usagestats.Home { return nil }, Now: clk.now})
+	defer svc.Close()
+
+	gw.Speeds(t.Context())
+	if len(gw.HealthWarnings()) != 1 || healthChanges != 1 {
+		t.Fatalf("expected active gateway warning before update: warnings=%+v changes=%d", gw.HealthWarnings(), healthChanges)
+	}
+
+	const nextURL = "https://gw.example.com/metrics"
+	svc.SetGatewaySettings(GatewaySettings{MetricsURL: nextURL})
+	if got := gw.Settings(); got.MetricsURL != nextURL {
+		t.Fatalf("gateway settings = %+v, want %q", got, nextURL)
+	}
+	if warnings := gw.HealthWarnings(); len(warnings) != 0 {
+		t.Fatalf("gateway warnings not cleared after SetGatewaySettings: %+v", warnings)
+	}
+	if healthChanges != 2 {
+		t.Fatalf("healthChanges = %d, want 2", healthChanges)
+	}
+}
+
 // TestTailPerformance measures the tail's CPU with 20 transcripts each
 // written once a second (the machine's measured rate is about 24 KB/s over
 // 89 files). Opt-in: TPS_PERF=<seconds>; TPS_PERF_BASE=1 runs the writer
