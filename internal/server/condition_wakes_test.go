@@ -1,10 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +18,8 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
+	"loom/internal/argocli"
+	"loom/internal/auth"
 	"loom/internal/ptyd"
 	"loom/internal/statefile"
 )
@@ -1207,5 +1212,371 @@ func TestConditionSourceAndDeliverDueTransientPTYError(t *testing.T) {
 			})
 		}
 	})
+}
+
+// Regression test: an unbound external herdr-core terminal in a shared-Project
+// non-first workspace must resolve using preferredWS (target/source/caller) in
+// postConditionWake so same-workspace condition wakes succeed symmetrically and
+// complete observation/delivery, while cross-project, deeper-root, outside, and
+// cross-workspace bound wakes remain strictly rejected with HTTP 403.
+func TestConditionWakeExternalSourceSharedProjectPreferredWS(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{QueueEvery: time.Hour, KnownEnterDelay: 5 * time.Millisecond})
+	base := t.TempDir()
+	dirShared := filepath.Join(base, "repo")
+	dirDeep := filepath.Join(dirShared, "sub")
+	dirOther := filepath.Join(base, "other")
+	dirOut := filepath.Join(base, "outside")
+	for _, d := range []string{dirShared, dirDeep, dirOther, dirOut} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wsA := e.workspace(dirShared)
+	wsAObj, err := e.s.WS.Get(wsA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsBObj, err := e.s.WS.Create("wsB", wsAObj.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsB := wsBObj.ID
+	wsDeep := e.workspace(dirDeep)
+	wsOther := e.workspace(dirOther)
+
+	// Start real unmanaged codex CLIs and shell targets on e.s.PTY (untouched by proxy).
+	realExt, extLog := wakeTerminal(t, e, wsA, dirShared, "codex")
+	realWSB, _ := wakeTerminal(t, e, wsB, dirShared, "codex")
+	realWSA, _ := wakeTerminal(t, e, wsA, dirShared, "codex")
+	tWSB := readTerm(t, e, wsB, "echo READY; read x; exit 0")
+	waitScreen(t, e, tWSB, "READY")
+	tWSB2 := readTerm(t, e, wsB, "echo READY; read x; exit 0")
+	waitScreen(t, e, tWSB2, "READY")
+	tDeep := readTerm(t, e, wsDeep, "echo READY; read x; exit 0")
+	waitScreen(t, e, tDeep, "READY")
+	tOther := readTerm(t, e, wsOther, "echo READY; read x; exit 0")
+	waitScreen(t, e, tOther, "READY")
+	realExt2 := readTerm(t, e, wsA, "echo READY; read x; exit 0")
+	waitScreen(t, e, realExt2, "READY")
+
+	extPeer := wakeOrigin(t, e, realExt.ID).PID
+	wsBPeer := wakeOrigin(t, e, realWSB.ID).PID
+	wsAPeer := wakeOrigin(t, e, realWSA.ID).PID
+
+	type extAlias struct {
+		realID string
+		cwd    string
+	}
+	aliases := map[string]extAlias{
+		"hc-shared":   {realID: realExt.ID, cwd: dirShared},
+		"hc-shared-2": {realID: realExt2, cwd: dirShared},
+		"hc-deep":     {realID: realExt.ID, cwd: dirDeep},
+		"hc-out":      {realID: realExt.ID, cwd: dirOut},
+	}
+	aliasOrder := []string{"hc-shared", "hc-shared-2", "hc-deep", "hc-out"}
+
+	realPTY := e.s.PTY
+	proxyPTY := fakePTYWithHello(t, func() *ptyd.Response {
+		return &ptyd.Response{OK: true, Version: ptyd.Version, KeyboardGuard: true}
+	}, func(req ptyd.Request) ptyd.Response {
+		mapID := func(id string) string {
+			if a, ok := aliases[id]; ok {
+				return a.realID
+			}
+			return id
+		}
+		switch req.Op {
+		case "get":
+			if a, ok := aliases[req.ID]; ok {
+				info, err := realPTY.Get(a.realID)
+				if err != nil {
+					return ptyd.Response{Error: err.Error()}
+				}
+				info.ID = req.ID
+				info.External = true
+				info.WS = ""
+				info.Context = ""
+				info.CWD = a.cwd
+				info.CwdNow = a.cwd
+				return ptyd.Response{OK: true, Terminal: &info}
+			}
+			info, err := realPTY.Get(req.ID)
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true, Terminal: &info}
+		case "list":
+			list, err := realPTY.List()
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			for _, id := range aliasOrder {
+				a := aliases[id]
+				info, err := realPTY.Get(a.realID)
+				if err != nil {
+					continue
+				}
+				info.ID = id
+				info.External = true
+				info.WS = ""
+				info.Context = ""
+				info.CWD = a.cwd
+				info.CwdNow = a.cwd
+				list = append(list, info)
+			}
+			return ptyd.Response{OK: true, Terminals: list}
+		case "screen":
+			sc, err := realPTY.Screen(mapID(req.ID))
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true, Screen: &sc}
+		case "input":
+			var err error
+			if req.Delivery && req.User != nil && !*req.User {
+				_, err = realPTY.InputDeliveryContext(context.Background(), mapID(req.ID), req.Data, nil)
+			} else {
+				user := req.User == nil || *req.User
+				err = realPTY.InputOrigin(mapID(req.ID), req.Data, user)
+			}
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true}
+		default:
+			return ptyd.Response{Error: "unexpected op: " + req.Op}
+		}
+	})
+
+	cloneSignal := func(id string) *signalWatch {
+		e.s.signalMu.Lock()
+		src := e.s.signalWatch[id]
+		e.s.signalMu.Unlock()
+		ready := make(chan struct{})
+		close(ready)
+		w := &signalWatch{ready: ready}
+		if src != nil {
+			src.mu.Lock()
+			w.owner = src.owner
+			w.signals = src.snapshotLocked()
+			src.mu.Unlock()
+		}
+		return w
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := &Server{
+		ctx:             ctx,
+		cancel:          cancel,
+		Token:           testToken,
+		BrowserSessions: auth.MemorySessions(testToken),
+		WS:              e.s.WS,
+		PTY:             proxyPTY,
+		timing:          Timing{QueueEvery: time.Hour, KnownEnterDelay: 5 * time.Millisecond},
+		signalWatch: map[string]*signalWatch{
+			"hc-shared": cloneSignal(realExt.ID),
+			realWSB.ID:  cloneSignal(realWSB.ID),
+			realWSA.ID:  cloneSignal(realWSA.ID),
+		},
+	}
+	srv.agents = newAgentHub(srv)
+	srv.wakes = &terminalWakes{s: srv, path: filepath.Join(t.TempDir(), "terminal-wakes.json")}
+	srv.conditions = newConditionHub(srv)
+	t.Cleanup(cancel)
+
+	mux := http.NewServeMux()
+	srv.registerRoutes(mux)
+	srv.apiMux = mux
+
+	postCLI := func(caller cliCaller, sourceID string, body map[string]any) argocli.Response {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := srv.cliRequest(context.Background(), mux, argocli.Request{
+			Method: http.MethodPost,
+			Path:   "/api/terminals/" + sourceID + "/wakes",
+			Body:   raw,
+		}, caller)
+		if err != nil {
+			t.Fatalf("cliRequest(%s): %v", sourceID, err)
+		}
+		return resp
+	}
+
+	postHTTP := func(sourceID string, body map[string]any) *httptest.ResponseRecorder {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/terminals/"+sourceID+"/wakes", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// Confirm GET /api/terminals?ws=wsB presents both hc-shared and tWSB with WS=wsB.
+	listReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/terminals?ws="+wsB, nil)
+	listW := httptest.NewRecorder()
+	mux.ServeHTTP(listW, listReq)
+	if listW.Code != http.StatusOK {
+		t.Fatalf("GET /api/terminals?ws=%s = %d %s", wsB, listW.Code, listW.Body.String())
+	}
+	var listed []terminalView
+	if err := json.Unmarshal(listW.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	listedWS := map[string]string{}
+	for _, tv := range listed {
+		listedWS[tv.ID] = tv.WS
+	}
+	if listedWS["hc-shared"] != wsB || listedWS[tWSB] != wsB {
+		t.Fatalf("GET /api/terminals?ws=%s missing hc-shared or %s: %+v", wsB, tWSB, listedWS)
+	}
+
+	// 1. CLI path: external source hc-shared (caller.Workspace resolved to first sibling wsA)
+	//    watching normal Argo terminal tWSB in non-first workspace wsB must succeed and record Workspace=wsB.
+	extCallerWSA := cliCaller{Terminal: "hc-shared", Workspace: wsA, Agent: true, Peer: extPeer}
+	r := postCLI(extCallerWSA, "hc-shared", map[string]any{
+		"text":      "watch-wsB-cli",
+		"condition": conditionRequest{Terminal: tWSB, Kind: "exit", MaxWaitMS: 60000},
+	})
+	if r.Status != http.StatusOK {
+		t.Fatalf("CLI external source hc-shared -> %s (wsB) = %d %s, want 200", tWSB, r.Status, r.Body)
+	}
+	var cliWake terminalWake
+	decodeAgentResponse(t, r, &cliWake)
+	if cliWake.Condition.Workspace != wsB || cliWake.Status != "observing" {
+		t.Fatalf("CLI wake = %+v, want observing with Condition.Workspace=%s", cliWake, wsB)
+	}
+
+	// 2. Direct HTTP path: external source hc-shared watching tWSB2 in wsB must also succeed with Workspace=wsB.
+	w := postHTTP("hc-shared", map[string]any{
+		"text":      "watch-wsB-http",
+		"condition": conditionRequest{Terminal: tWSB2, Kind: "exit", MaxWaitMS: 60000},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("HTTP external source hc-shared -> %s (wsB) = %d %s, want 200", tWSB2, w.Code, w.Body.String())
+	}
+	var httpWake terminalWake
+	if err := json.Unmarshal(w.Body.Bytes(), &httpWake); err != nil {
+		t.Fatal(err)
+	}
+	if httpWake.Condition.Workspace != wsB || httpWake.Status != "observing" {
+		t.Fatalf("HTTP wake = %+v, want observing with Condition.Workspace=%s", httpWake, wsB)
+	}
+
+	// 3. End-to-end observation & delivery on wsB: when tWSB exits, advanceConditions resolves
+	//    the wake to pending/met (not discarded) and deliverDue delivers to hc-shared via conditionSource.
+	if err := realPTY.Input(tWSB, []byte("done\n")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		info, err := realPTY.Get(tWSB)
+		if err == nil && !info.Alive {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("target %s did not exit", tWSB)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	srv.wakes.advanceConditions(time.Now())
+	var metWake terminalWake
+	for _, it := range srv.wakes.list("hc-shared") {
+		if it.ID == cliWake.ID {
+			metWake = it
+			break
+		}
+	}
+	if metWake.Status != "pending" || metWake.Condition.Outcome != "met" {
+		t.Fatalf("after %s exit, wake = %+v, want pending/met", tWSB, metWake)
+	}
+	if err := srv.conditionSource(&metWake); err != nil {
+		t.Fatalf("conditionSource for external source in wsB: %v", err)
+	}
+	srv.wakes.deliverDue(maxTime(time.Now(), metWake.NotBefore))
+	for _, it := range srv.wakes.list("hc-shared") {
+		if it.ID == cliWake.ID && it.Status != "delivered" {
+			t.Fatalf("after deliverDue, wake = %+v, want delivered", it)
+		}
+	}
+	waitWakeText(t, extLog, "watch-wsB-cli")
+	// Cancel the second wake so hc-shared has headroom for the next checks.
+	if err := srv.wakes.cancel("hc-shared", httpWake.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Symmetric reverse direction: normal terminal in wsB watching external hc-shared succeeds with Workspace=wsB.
+	wsBCaller := cliCaller{Terminal: realWSB.ID, Workspace: wsB, Agent: true, Peer: wsBPeer}
+	r = postCLI(wsBCaller, realWSB.ID, map[string]any{
+		"text":      "watch-ext-from-wsB",
+		"condition": conditionRequest{Terminal: "hc-shared", Kind: "exit", MaxWaitMS: 60000},
+	})
+	if r.Status != http.StatusOK {
+		t.Fatalf("reverse wake %s (wsB) -> hc-shared = %d %s, want 200", realWSB.ID, r.Status, r.Body)
+	}
+	var revWake terminalWake
+	decodeAgentResponse(t, r, &revWake)
+	if revWake.Condition.Workspace != wsB {
+		t.Fatalf("reverse wake workspace = %q, want %q", revWake.Condition.Workspace, wsB)
+	}
+
+	// 5. Both source and target unbound external terminals use caller's preferredWS (wsB).
+	extCallerWSB := cliCaller{Terminal: "hc-shared", Workspace: wsB, Agent: true, Peer: extPeer}
+	r = postCLI(extCallerWSB, "hc-shared", map[string]any{
+		"text":      "watch-ext-to-ext",
+		"condition": conditionRequest{Terminal: "hc-shared-2", Kind: "exit", MaxWaitMS: 60000},
+	})
+	if r.Status != http.StatusOK {
+		t.Fatalf("external -> external with caller wsB = %d %s, want 200", r.Status, r.Body)
+	}
+	var extToExt terminalWake
+	decodeAgentResponse(t, r, &extToExt)
+	if extToExt.Condition.Workspace != wsB {
+		t.Fatalf("external -> external workspace = %q, want %q", extToExt.Condition.Workspace, wsB)
+	}
+
+	// 6. Strict isolation boundaries must all remain HTTP 403.
+	for _, tc := range []struct {
+		name     string
+		sourceID string
+		targetID string
+		caller   *cliCaller
+	}{
+		{name: "cross-project external to other", sourceID: "hc-shared", targetID: tOther},
+		{name: "deeper-root external to shared wsB", sourceID: "hc-deep", targetID: tWSB2},
+		{name: "shared external to deeper-root wsDeep", sourceID: "hc-shared", targetID: tDeep},
+		{name: "outside external to wsB", sourceID: "hc-out", targetID: tWSB2},
+		{name: "missing target", sourceID: "hc-shared", targetID: "other-host:t1"},
+		{name: "bound wsA to bound wsB", sourceID: realWSA.ID, targetID: tWSB2, caller: &cliCaller{Terminal: realWSA.ID, Workspace: wsA, Agent: true, Peer: wsAPeer}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := map[string]any{
+				"text":      "should-reject",
+				"condition": conditionRequest{Terminal: tc.targetID, Kind: "exit", MaxWaitMS: 60000},
+			}
+			if tc.caller != nil {
+				resp := postCLI(*tc.caller, tc.sourceID, body)
+				if resp.Status != http.StatusForbidden {
+					t.Fatalf("%s via CLI = %d %s, want 403", tc.name, resp.Status, resp.Body)
+				}
+				return
+			}
+			rec := postHTTP(tc.sourceID, body)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s via HTTP = %d %s, want 403", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
 }
 

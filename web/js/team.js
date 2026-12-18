@@ -434,7 +434,10 @@ export function ledgerDispatchForm(p, items, hostApi, handlers) {
   let configured = false, roles = [];
   const controls = [prompt, role, tier, worktree, confirmed];
   const showError = (text) => { hint.textContent = text; hint.className = 'ledger-hint err'; };
-  const open = () => draft.handlers.openExecution(draft.receipt.execution);
+  const open = () => {
+    if (p.ledgerDispatchDraft === draft && !draft.receipt?.associationError) p.ledgerDispatchDraft = null;
+    draft.handlers.openExecution(draft.receipt.execution);
+  };
   const showReceipt = () => {
     const r = draft.receipt, task = r.execution;
     receipt.replaceChildren(h('p', `负责人：${task.role} / ${task.cli} · 模型：${task.model || 'CLI 默认（模型未知）'} · 状态：${T.stateLabel(task.state)} · ${task.id}`),
@@ -444,12 +447,13 @@ export function ledgerDispatchForm(p, items, hostApi, handlers) {
     else { hint.className = 'ledger-hint'; hint.textContent = '已派发并关联；完成状态与证据仍需另行确认。'; }
   };
   const update = () => {
-    for (const el of controls) el.disabled = draft.pending || !!draft.payload;
+    for (const el of controls) el.disabled = draft.pending || !!draft.payload || !!draft.receipt;
     submit.disabled = !configured || draft.pending || !!draft.receipt;
     submit.textContent = draft.pending ? '正在派发…' : draft.payload ? '重试原请求' : '确认并派发';
     repair.hidden = !draft.receipt?.associationError;
     repair.disabled = draft.pending;
-    cancel.disabled = draft.pending || !!draft.receipt || !!draft.payload;
+    cancel.disabled = draft.pending || !!draft.receipt?.associated;
+    cancel.textContent = draft.receipt ? '关闭' : '取消编辑';
   };
   const send = async () => {
     if (draft.pending || draft.receipt) return;
@@ -496,8 +500,9 @@ export function ledgerDispatchForm(p, items, hostApi, handlers) {
     }
   } }, '仅补关联');
   const cancel = h('button.btn.sm', { type: 'button', onclick: () => {
-    if (draft.pending || draft.payload) return;
-    p.ledgerDispatchDraft = null; draft.element.remove();
+    if (draft.pending || draft.receipt?.associated) return;
+    if (p.ledgerDispatchDraft === draft) p.ledgerDispatchDraft = null;
+    draft.element.remove();
   } }, '取消编辑');
   draft.element = h('section.ledger-dispatch', { 'aria-label': '分派待办给worker' }, h('h3', `分派 ${items.length} 项待办`),
     h('ul', items.map((it) => h('li', `[${it.id}] ${it.text || it.summary}`))),

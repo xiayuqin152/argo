@@ -62,11 +62,13 @@ function download(name, text) {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
-let busy = false;
+let busyOwner = null;
+let importInFlight = 0;
 async function exportConfig() {
-  if (busy) return;
+  if (busyOwner || importInFlight > 0) return;
   const hostID = activeHostID(), hostApi = apiFor(hostID);
-  busy = true;
+  const token = {};
+  busyOwner = token;
   try {
     const [own, shell] = await Promise.all([hostApi.configExport(), askShell()]);
     const machines = [{ name: shell?.currentName || own.host, current: true, ...own }];
@@ -85,7 +87,7 @@ async function exportConfig() {
   } catch (e) {
     toastError('导出配置失败：', e);
   } finally {
-    busy = false;
+    if (busyOwner === token) busyOwner = null;
   }
 }
 
@@ -102,11 +104,13 @@ function chooseFile() {
 }
 
 async function importConfig() {
-  if (busy) return;
+  if (busyOwner || importInFlight > 0) return;
   // An old shell has no file chooser for the page; say so instead of a dead button.
   if (inNativeShell() && !shellHas(SHELL_CAP.configTransfer)) { toast(shellUpgradeToast('导入配置'), 'warn'); return; }
   const hostID = activeHostID(), hostApi = apiFor(hostID);
-  busy = true;
+  const token = {};
+  busyOwner = token;
+  let handedToDialog = false;
   try {
     const f = await chooseFile();
     if (!f || activeHostID() !== hostID) return;
@@ -119,11 +123,12 @@ async function importConfig() {
     const index = M.pickMachine(doc.machines, { host: health?.host || '' });
     const plans = await preview(hostApi, doc.machines[index]);
     if (activeHostID() !== hostID) return;
-    await importDialog({ doc, index, plans, hostID, hostApi }, f.name);
+    handedToDialog = true;
+    await importDialog({ doc, index, plans, hostID, hostApi, token }, f.name);
   } catch (e) {
     if (activeHostID() === hostID) toastError('导入配置失败：', e);
   } finally {
-    busy = false;
+    if (!handedToDialog && busyOwner === token) busyOwner = null;
   }
 }
 
@@ -236,33 +241,76 @@ function importDialog(state, fileLabel) {
     h('p.ct-note', M.CREDENTIAL_NOTE),
     source ? h('div.form-row', h('label', '来源主机'), source) : null,
     list, exec, err);
+  const token = state.token || {};
   let dialogCtl = null;
-  const offHost = bus.on('host', () => { if (!stillOnHost()) dialogCtl?.close(null); });
+  let inFlight = false;
+  let disposed = false;
+  const releaseOwner = () => { if (busyOwner === token) busyOwner = null; };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    offHost();
+    releaseOwner();
+  };
+  const offHost = bus.on('host', () => { if (!stillOnHost()) { dialogCtl?.close(null); dispose(); } });
   return modal({
     title: '导入配置', body,
     init: (ctl) => { dialogCtl = ctl; },
+    onDispose: dispose,
+    onLate: () => {},
     buttons: [
       { label: '取消', value: null },
       { label: '导入所选', primary: true, onClick: async (ctl) => {
-        if (!stillOnHost()) { (ctl || dialogCtl)?.close(null); return true; }
-        err.textContent = '';
-        const result = await runImport({ ...state, hostApi }, choices);
-        if (result?.changed) {
-          if (stillOnHost()) {
-            try { state.plans = await preview(hostApi, state.doc.machines[state.index]); if (stillOnHost()) fill(); } catch { /* keep the old list */ }
-            err.textContent = result.changed;
-          }
+        if (!stillOnHost()) { (ctl || dialogCtl)?.close(null); dispose(); return true; }
+        if (importInFlight > 0 || (busyOwner && busyOwner !== token)) {
+          err.textContent = '已有另一项配置导出或导入正在进行，请稍后再试';
           return false;
         }
-        if (result?.error) { err.textContent = result.error; return false; }
-        if (result) {
-          if (stillOnHost()) showResult(result);
-          else toast('原主机的配置导入已完成');
+        busyOwner = token;
+        err.textContent = '';
+        inFlight = true;
+        importInFlight++;
+        try {
+          const result = await runImport({ ...state, hostApi }, choices);
+          if (result?.changed) {
+            if (!disposed && stillOnHost()) {
+              try { state.plans = await preview(hostApi, state.doc.machines[state.index]); if (!disposed && stillOnHost()) fill(); } catch { /* keep the old list */ }
+              if (!disposed && stillOnHost()) {
+                err.textContent = result.changed;
+                return false;
+              }
+            }
+            (ctl || dialogCtl)?.close(null);
+            dispose();
+            toast((stillOnHost() ? '配置导入未完成：' : '原主机配置导入未完成：') + result.changed, 'err');
+            return true;
+          }
+          if (result?.error) {
+            if (!disposed && stillOnHost()) {
+              err.textContent = result.error;
+              return false;
+            }
+            (ctl || dialogCtl)?.close(null);
+            dispose();
+            toast(result.error, 'err');
+            return true;
+          }
+          if (result) {
+            if (stillOnHost()) showResult(result);
+            else toast('原主机的配置导入已完成');
+          }
+          return true;
+        } finally {
+          inFlight = false;
+          importInFlight--;
+          if (disposed || dialogCtl?.background) releaseOwner();
         }
-        return true;
       } },
     ],
-  }).finally(() => { offHost(); });
+  }).finally(() => {
+    if (!inFlight && !dialogCtl?.background) dispose();
+    else releaseOwner();
+  });
 }
 
 // Writes the confirmed categories: loomd first (it backs up both halves),

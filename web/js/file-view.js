@@ -14,7 +14,7 @@ import { resolveDocPath } from './file-markdown-model.js';
 import { prepareHTMLPreview } from './html-preview.js';
 import { noteRecentFile } from './quick-open-model.js';
 import { openLocalPath } from './file-links.js';
-import { openExternal } from './bridge.js';
+import { openSystem } from './link-actions.js';
 import { downloadFile } from './path-menu.js';
 import { copyText } from './clipboard.js';
 import { toast, confirmDialog } from './ui.js';
@@ -285,7 +285,7 @@ class FilePane {
       },
       linkTarget: (dest) => this.targetOf(dest),
       onOpenLink: (target) => this.openTarget(target),
-      onExternal: (href) => openExternal(href),
+      onExternal: (href) => openSystem(href, this.file.hostID),
     });
   }
   readText(signal, etag = '') {
@@ -803,7 +803,7 @@ class FilePane {
         if (this.disposed || generation !== this.renderGeneration) return;
         const editor = new RichMarkdownEditor({ text: this.edit.draft, onChange: (text) => { if (!this.disposed && this.richEditor === editor) this.setDraft(text); },
           imageURL: (src) => /^https?:\/\//i.test(src) ? src : (() => { const target = this.targetOf(src); return target ? fileURL({ ...this.file, path: target.path }) : null; })(),
-          onLink: (dest) => { const target = this.targetOf(dest); if (target) this.openTarget(target); else if (/^(https?:|mailto:)/i.test(dest)) openExternal(dest); },
+          onLink: (dest) => { const target = this.targetOf(dest); if (target) this.openTarget(target); else if (/^(https?:|mailto:)/i.test(dest)) openSystem(dest, this.file.hostID); },
         });
         this.richEditor = editor;
         this.body.replaceChildren(editor.el);

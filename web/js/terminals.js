@@ -4552,14 +4552,19 @@ export function initTerminals(area) {
     if (!changed && enterMode === settings.workingEnterMode) return;
     mode = settings.workspaceMode;
     enterMode = settings.workingEnterMode;
-    for (const pane of panes.values()) {
+    for (const pane of new Set([...pool.panes.values(), ...viewPanes()])) {
       const chat = pane.chat;
       if (!chat || chat.toggle.hidden) continue;
       if (changed) {
         chat.clearPreference();
         const active = mode === 'session';
-        if (chat.active !== active) chat.setActive(active, pane.el.contains(document.activeElement));
-        else if (active) pane.placeChatDetails(chat);
+        if (chat.active !== active) {
+          const hadFocus = pane.el.isConnected && pane.el.contains(document.activeElement);
+          chat.setActive(active, false);
+          if (hadFocus) (active ? chat.focus() : pane.focus());
+        } else {
+          pane.placeChatDetails(active ? chat : null);
+        }
       }
       if (chat.active) chat.updateDeliveryControls(chat.currentCard());
     }

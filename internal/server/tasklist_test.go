@@ -740,6 +740,12 @@ func TestTaskIndexRediscoversConfirmedCheckAfterEviction(t *testing.T) {
 		Check:        &providers.TaskCheck{State: providers.CheckStateRunning, Started: finished},
 	}
 	protocolTaskFixture(t, meta, "")
+	unlockWt, err := providers.LockWorktreeMutation(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockWt()
+	_ = providers.DrainQueue()
 	tasksDir := mustTasksDir(t)
 	past := time.Now().Add(-10 * time.Second)
 	if err := os.Chtimes(tasksDir, past, past); err != nil {

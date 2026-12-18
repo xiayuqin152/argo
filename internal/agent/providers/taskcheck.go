@@ -183,61 +183,116 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 	refuse := func(format string, a ...any) error {
 		return fmt.Errorf("%w：%s", ErrCheckNotConfirmable, fmt.Sprintf(format, a...))
 	}
+	first, err := ReadTask(id)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	// Follow the global lock hierarchy (LockWorktreeMutation -> withQueueLock
+	// -> withTaskLock) so check confirmation cannot race worktree deletion,
+	// merge, task launch, queue draining, or another check confirmation.
+	lockTarget := checkConfirmLockTarget(first)
+	lockKey := WorktreeMutationLockKey(lockTarget)
+	unlock, err := LockWorktreeMutationKey(lockKey)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	defer unlock()
 	var result TaskMeta
-	err = withTaskLock(id, func() error {
-		t, err := ReadTask(id)
-		if err != nil {
-			return err
-		}
-		switch {
-		case !CheckAwaitsConfirm(t):
-			return refuse("任务 %s 没有等待确认的复核（可能已经确认过）", id)
-		case strings.TrimSpace(command) != t.CheckSpec.Command:
-			return refuse("复核命令已不是确认框里的那条")
-		case !t.Ended() || t.Outcome != OutcomeReportedDone || t.Check != nil && t.Check.State != checkRunning:
-			return refuse("任务 %s 不是已汇报完成、还没复核的状态", id)
-		}
-		// An unrelated unreadable record must not block every confirmation;
-		// a queued task for this checkout would start during the check.
-		tasks, err := ListTasksLenient()
-		if err != nil {
-			// The readable records still decide; the broken ones are reported.
-			fmt.Fprintln(os.Stderr, "argo task: confirm check: unreadable task records:", err)
-		}
-		for _, o := range tasks {
-			if o.ID == t.ID || o.Ended() || filepath.Clean(o.Workdir) != filepath.Clean(t.Workdir) {
-				continue
+	err = withQueueLock(func() error {
+		return withTaskLock(id, func() error {
+			t, err := ReadTask(id)
+			if err != nil {
+				return err
 			}
-			if o.Status == TaskQueued {
-				return refuse("任务 %s 在排队，要在同一目录里运行；等它跑完或取消后再复核", o.ID)
+			switch {
+			case !CheckAwaitsConfirm(t):
+				return refuse("任务 %s 没有等待确认的复核（可能已经确认过）", id)
+			case strings.TrimSpace(command) != t.CheckSpec.Command:
+				return refuse("复核命令已不是确认框里的那条")
+			case !t.Ended() || t.Outcome != OutcomeReportedDone || t.Check != nil && t.Check.State != checkRunning:
+				return refuse("任务 %s 不是已汇报完成、还没复核的状态", id)
+			case t.Worktree != nil && t.Worktree.RemovedAt != nil:
+				return refuse("任务的工作树已删除：%s", t.Worktree.Path)
 			}
-			return refuse("任务 %s 正在同一目录里运行，等它结束后再复核", o.ID)
-		}
-		log, err := os.OpenFile(filepath.Join(dir, "runner.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-		if err != nil {
-			return err
-		}
-		defer log.Close()
-		now := time.Now().UTC()
-		t.CheckSpec.ConfirmedAt, t.Check = &now, nil // a retry drops the interrupted claim
-		runner := exec.Command(executable, "task", "_check", t.ID)
-		runner.Dir = t.Workdir
-		runner.Stdout, runner.Stderr = log, log
-		runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		if err := runner.Start(); err != nil {
-			return err
-		}
-		t.RunnerPID, t.RunnerStart = runner.Process.Pid, runnerStartToken(runner.Process.Pid)
-		if err := writeTask(t); err != nil {
-			_ = runner.Process.Kill()
-			_, _ = runner.Process.Wait()
-			return err
-		}
-		go func() { _, _ = runner.Process.Wait() }()
-		result = t
-		return nil
+			if t.Worktree != nil {
+				w := *t.Worktree
+				if err := checkReusableWorktree(&w); err != nil {
+					return refuse("%v", err)
+				}
+			}
+			if info, err := os.Stat(t.Workdir); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return refuse("任务的工作目录不存在：%s", t.Workdir)
+				}
+				return err
+			} else if !info.IsDir() {
+				return refuse("任务的工作目录不是目录：%s", t.Workdir)
+			}
+			if currentTarget := checkConfirmLockTarget(t); currentTarget != lockTarget || WorktreeMutationLockKey(currentTarget) != lockKey {
+				return refuse("任务 %s 的工作树记录在确认期间发生变化，请重试", id)
+			}
+			// An unrelated unreadable record must not block every confirmation;
+			// a queued task or active check for this checkout would share it.
+			tasks, err := ListTasksLenient()
+			if err != nil {
+				// The readable records still decide; the broken ones are reported.
+				fmt.Fprintln(os.Stderr, "argo task: confirm check: unreadable task records:", err)
+			}
+			for _, o := range tasks {
+				if o.ID == t.ID || !sameCheckWorkdir(o.Workdir, t.Workdir) {
+					continue
+				}
+				if o.Ended() {
+					if CheckInProgress(o) {
+						return refuse("任务 %s 的复核正在同一目录排队或运行，等它结束后再复核", o.ID)
+					}
+					continue
+				}
+				if o.Status == TaskQueued {
+					return refuse("任务 %s 在排队，要在同一目录里运行；等它跑完或取消后再复核", o.ID)
+				}
+				return refuse("任务 %s 正在同一目录里运行，等它结束后再复核", o.ID)
+			}
+			log, err := os.OpenFile(filepath.Join(dir, "runner.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+			if err != nil {
+				return err
+			}
+			defer log.Close()
+			now := time.Now().UTC()
+			t.CheckSpec.ConfirmedAt, t.Check = &now, nil // a retry drops the interrupted claim
+			runner := exec.Command(executable, "task", "_check", t.ID)
+			runner.Dir = t.Workdir
+			runner.Stdout, runner.Stderr = log, log
+			runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			if err := runner.Start(); err != nil {
+				return err
+			}
+			t.RunnerPID, t.RunnerStart = runner.Process.Pid, runnerStartToken(runner.Process.Pid)
+			if err := writeTask(t); err != nil {
+				_ = runner.Process.Kill()
+				_, _ = runner.Process.Wait()
+				return err
+			}
+			go func() { _, _ = runner.Process.Wait() }()
+			result = t
+			return nil
+		})
 	})
 	return result, err
+}
+
+func checkConfirmLockTarget(t TaskMeta) string {
+	if t.Worktree != nil && t.Worktree.Repo != "" {
+		return t.Worktree.Repo
+	}
+	return t.Workdir
+}
+
+func sameCheckWorkdir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return filepath.Clean(a) == filepath.Clean(b) || SameSessionDir(a, b)
 }
 
 // RunConfirmedCheck is `loomd task _check <id>`: the check a user confirmed.

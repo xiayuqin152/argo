@@ -691,7 +691,7 @@ export function createApi(hostClient) {
   launchHints: (ws) => req('GET', `/api/agents/launch-hints?ws=${enc(ws)}`, undefined, { quiet: true }),
   createAgent: (body, options) => launchRequest('/api/agents', withDisplay(body), options),
   // FT72-02 pending launches (an Agent waiting for its worktree's initialisation).
-  launches: (ws) => req('GET', `/api/launches?${qs({ ws })}`, undefined, { quiet: true }),
+  launches: (ws, { signal = null } = {}) => req('GET', `/api/launches?${qs({ ws })}`, undefined, { quiet: true, signal }),
   cancelLaunch: (id) => req('POST', `/api/launches/${enc(id)}/cancel`),
   skipLaunch: (id) => req('POST', `/api/launches/${enc(id)}/skip`),
   retryLaunch: (id) => req('POST', `/api/launches/${enc(id)}/retry`),

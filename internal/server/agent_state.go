@@ -55,8 +55,10 @@ const marksFile = "attention.json"
 // and resume/continue report the real cause instead of silently starting from
 // zero.
 func (e *agentRun) loadMarks() error {
-	err := store.Read(e.manifest.ID, marksFile, &e.marks)
+	var marks agentMarks
+	err := store.Read(e.manifest.ID, marksFile, &marks)
 	if err == nil {
+		e.marks = marks
 		e.track.SeenAt, e.track.ResetAt = e.marks.SeenAt, e.marks.ResetAt
 		return nil
 	}
@@ -83,10 +85,19 @@ func runFile(run, name string) string {
 	return filepath.Join(dir, name)
 }
 
-// saveMarks persists the tracker's marks; e is locked.
+// saveMarks persists the tracker's marks; e is locked. A corrupt or unreadable
+// attention.json is kept in place and never overwritten.
 func (e *agentRun) saveMarks() error {
-	e.marks.SeenAt, e.marks.ResetAt = e.track.SeenAt, e.track.ResetAt
-	return store.Write(e.manifest.ID, marksFile, e.marks)
+	if e.marksErr != nil {
+		return errors.New(marksErrorMessage(e.manifest.ID, e.marksErr))
+	}
+	marks := e.marks
+	marks.SeenAt, marks.ResetAt = e.track.SeenAt, e.track.ResetAt
+	if err := store.Write(e.manifest.ID, marksFile, marks); err != nil {
+		return err
+	}
+	e.marks = marks
+	return nil
 }
 
 // interrupt records evidence that nothing of run runs any more (its PTY
@@ -138,6 +149,9 @@ func (h *agentHub) interruptContext(ctx context.Context, run string, at time.Tim
 	if exit != nil {
 		e.marks.ExitMarked = true
 		e.marks.ExitLaunch = e.manifest.LaunchID
+		if e.marksErr != nil {
+			return nil
+		}
 		return e.saveMarks()
 	}
 	return nil
@@ -235,10 +249,17 @@ func (h *agentHub) mark(ctx context.Context, run, terminal string, reset bool, i
 		return err
 	}
 	defer e.mu.Unlock()
+	prevTrack := e.track
 	if reset {
+		prevWaiting := e.marks.WaitingSeen
 		e.track.Reset(time.Now())
 		e.marks.WaitingSeen = nil
-		return e.saveMarks()
+		if err := e.saveMarks(); err != nil {
+			e.track = prevTrack
+			e.marks.WaitingSeen = prevWaiting
+			return err
+		}
+		return nil
 	}
 	if launchOf(e.manifest) != launch {
 		return nil // the response will show the new launch, still unread
@@ -251,5 +272,9 @@ func (h *agentHub) mark(ctx context.Context, run, terminal string, reset bool, i
 		// the questions just observed until this entry has a newer view.
 		e.waitingCurrent = waitingQuestionIDs(viewed)
 	}
-	return e.acknowledgeWaiting(ids)
+	if err := e.acknowledgeWaiting(ids); err != nil {
+		e.track = prevTrack
+		return err
+	}
+	return nil
 }
