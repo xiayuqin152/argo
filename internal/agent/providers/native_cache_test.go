@@ -48,6 +48,94 @@ func TestNativeTurnsClaudeCacheFollowsLastAssistantUsage(t *testing.T) {
 	}
 }
 
+func TestNativeTurnsClaudeCacheIgnoresSyntheticErrorsAndSubagents(t *testing.T) {
+	s, appendRecords := nativeTurnFixture(t, "claude")
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	makeAssistant := func(at time.Time, modelName string, usage map[string]any) map[string]any {
+		return map[string]any{
+			"type": "assistant", "sessionId": s.ID, "uuid": "u-" + at.Format(time.RFC3339Nano),
+			"timestamp": at.Format(time.RFC3339Nano),
+			"message": map[string]any{
+				"role": "assistant", "model": modelName, "content": "answer", "usage": usage,
+			},
+		}
+	}
+
+	var tails NativeTurns
+	check := func(wantAt time.Time, wantTTL time.Duration, wantTokens int, wantModel string) {
+		t.Helper()
+		a, err := tails.Snapshot(context.Background(), s)
+		if err != nil {
+			t.Fatalf("Snapshot: %v", err)
+		}
+		if a.Usage.Context != wantTokens || !a.Usage.At.Equal(wantAt) || a.Usage.Model != wantModel {
+			t.Fatalf("usage = %+v, want context=%d at=%v model=%q", a.Usage, wantTokens, wantAt, wantModel)
+		}
+		if a.Usage.Cache == nil || !a.Usage.Cache.ExpiresAt.Equal(wantAt.Add(wantTTL)) {
+			t.Fatalf("cache = %+v, want expires=%v", a.Usage.Cache, wantAt.Add(wantTTL))
+		}
+	}
+
+	// Normal assistant turn sets 180k context and a 1h prompt cache TTL.
+	appendRecords(makeAssistant(t0, "claude-opus-4-6", map[string]any{
+		"input_tokens":                1000,
+		"cache_creation_input_tokens": 79_000,
+		"cache_read_input_tokens":     100_000,
+		"cache_creation":              map[string]any{"ephemeral_1h_input_tokens": 79_000},
+	}))
+	check(t0, time.Hour, 180_000, "claude-opus-4-6")
+
+	// Wire path: synthetic API error (zero tokens), API error with non-zero tokens,
+	// <synthetic> model with non-zero tokens, and subagent parent_tool_use_id.
+	wireErrZero := makeAssistant(t0.Add(10*time.Minute), "<synthetic>", map[string]any{
+		"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+	})
+	wireErrZero["isApiErrorMessage"] = true
+
+	wireErrNonZero := makeAssistant(t0.Add(11*time.Minute), "claude-opus-4-6", map[string]any{"input_tokens": 500})
+	wireErrNonZero["isApiErrorMessage"] = true
+
+	wireSyntheticNonZero := makeAssistant(t0.Add(12*time.Minute), "<synthetic>", map[string]any{"input_tokens": 700})
+
+	wireSubagent := makeAssistant(t0.Add(13*time.Minute), "claude-haiku-4-5", map[string]any{"input_tokens": 500})
+	wireSubagent["isSidechain"] = false
+	wireSubagent["parent_tool_use_id"] = "toolu_sub_wire"
+
+	appendRecords(wireErrZero, wireErrNonZero, wireSyntheticNonZero, wireSubagent)
+	check(t0, time.Hour, 180_000, "claude-opus-4-6")
+
+	// Fallback path: non-bool isMeta forces *json.UnmarshalTypeError -> fallback() -> applyRecord + claudeCache.
+	fallbackErrZero := makeAssistant(t0.Add(14*time.Minute), "<synthetic>", map[string]any{
+		"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+	})
+	fallbackErrZero["isMeta"] = "force-fallback"
+	fallbackErrZero["isApiErrorMessage"] = true
+
+	fallbackErrNonZero := makeAssistant(t0.Add(15*time.Minute), "claude-opus-4-6", map[string]any{"input_tokens": 600})
+	fallbackErrNonZero["isMeta"] = "force-fallback"
+	fallbackErrNonZero["isApiErrorMessage"] = true
+
+	fallbackSyntheticNonZero := makeAssistant(t0.Add(16*time.Minute), "<synthetic>", map[string]any{"input_tokens": 800})
+	fallbackSyntheticNonZero["isMeta"] = "force-fallback"
+
+	fallbackSubagent := makeAssistant(t0.Add(17*time.Minute), "claude-haiku-4-5", map[string]any{"input_tokens": 400})
+	fallbackSubagent["isMeta"] = "force-fallback"
+	fallbackSubagent["isSidechain"] = false
+	fallbackSubagent["parent_tool_use_id"] = "toolu_sub_fallback"
+
+	appendRecords(fallbackErrZero, fallbackErrNonZero, fallbackSyntheticNonZero, fallbackSubagent)
+	check(t0, time.Hour, 180_000, "claude-opus-4-6")
+
+	// Confirm the fallback path still updates usage/cache for genuine assistant records.
+	tReal := t0.Add(18 * time.Minute)
+	fallbackReal := makeAssistant(tReal, "claude-sonnet-4-6", map[string]any{
+		"input_tokens": 2000, "cache_read_input_tokens": 50_000,
+	})
+	fallbackReal["isMeta"] = "force-fallback"
+	appendRecords(fallbackReal)
+	check(tReal, 5*time.Minute, 52_000, "claude-sonnet-4-6")
+}
+
 func TestNativeTurnsCodexDoesNotInferCacheTTL(t *testing.T) {
 	s, appendRecords := nativeTurnFixture(t, "codex")
 	appendRecords(map[string]any{"type": "event_msg", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "payload": map[string]any{"type": "token_count", "info": map[string]any{"last_token_usage": map[string]any{"input_tokens": 1000, "cached_input_tokens": 900, "total_tokens": 1100}}}})

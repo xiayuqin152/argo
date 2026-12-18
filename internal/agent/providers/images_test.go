@@ -234,3 +234,207 @@ func TestClaudeImageRecordAndRetention(t *testing.T) {
 		t.Fatal("image budget retained old screenshots and dropped the latest")
 	}
 }
+
+func TestClaudeUserTurnImageRetentionAcrossApplyRecordAndQueuedCommands(t *testing.T) {
+	t.Parallel()
+	paddedPNG := func(size int, marker byte) string {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 2, 3))); err != nil {
+			t.Fatal(err)
+		}
+		raw := append(buf.Bytes(), make([]byte, size)...)
+		raw[len(raw)-1] = marker
+		return base64.StdEncoding.EncodeToString(raw)
+	}
+	imageBlock := func(data string) map[string]any {
+		return map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": data}}
+	}
+	retainedBytes := func(a model.Agent) int {
+		total := 0
+		for _, turn := range a.UserTurns {
+			for _, img := range turn.Images {
+				total += len(img.Data)
+			}
+		}
+		return total
+	}
+	maxEnc := base64.StdEncoding.EncodedLen(maxRetainedImageBytes)
+	largeFirst := paddedPNG(12<<20, 1)
+	largeSecond := paddedPNG(12<<20, 2)
+
+	t.Run("large user records (>8 MiB applyRecord path)", func(t *testing.T) {
+		rec1, err := json.Marshal(map[string]any{
+			"type": "user", "uuid": "u-large-1", "timestamp": "2026-12-12T01:00:00Z",
+			"message": map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "text", "text": "first large screenshot"},
+				imageBlock(largeFirst),
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec2, err := json.Marshal(map[string]any{
+			"type": "user", "uuid": "u-large-2", "timestamp": "2026-12-12T01:01:00Z",
+			"message": map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "text", "text": "second large screenshot"},
+				imageBlock(largeSecond),
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int64(len(rec1)) <= maxRecord || int64(len(rec2)) <= maxRecord {
+			t.Fatalf("expected records > %d bytes, got %d and %d", maxRecord, len(rec1), len(rec2))
+		}
+		path := filepath.Join(t.TempDir(), "large-user-turns.jsonl")
+		if err := os.WriteFile(path, append(append(rec1, '\n'), append(rec2, '\n')...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var a model.Agent
+		if err := newClaudeFile(path).parse(&a, nil, map[string]string{}, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(a.UserTurns) != 2 {
+			t.Fatalf("UserTurns = %d, want 2", len(a.UserTurns))
+		}
+		if got := retainedBytes(a); got > maxEnc {
+			t.Fatalf("retained UserTurns image bytes = %d > budget %d", got, maxEnc)
+		}
+		if len(a.UserTurns[0].Images) != 0 {
+			t.Fatalf("oldest turn images were not trimmed: %d", len(a.UserTurns[0].Images))
+		}
+		if len(a.UserTurns[1].Images) != 1 || a.UserTurns[1].Images[0].Data != largeSecond {
+			t.Fatalf("latest turn did not retain its image")
+		}
+	})
+
+	t.Run("queued_command attachments (<8 MiB applyWire fallback)", func(t *testing.T) {
+		var buf bytes.Buffer
+		var lastData string
+		for i := 0; i < 4; i++ {
+			data := paddedPNG(5500<<10, byte(i+1))
+			lastData = data
+			rec, err := json.Marshal(map[string]any{
+				"type": "attachment", "uuid": "att-small-" + string(rune('1'+i)),
+				"timestamp": time.Date(2026, 12, 12, 2, i, 0, 0, time.UTC).Format(time.RFC3339),
+				"attachment": map[string]any{
+					"type":        "queued_command",
+					"commandMode": "prompt",
+					"source_uuid": "q-small-" + string(rune('1'+i)),
+					"origin":      map[string]any{"kind": "human"},
+					"prompt": []any{
+						map[string]any{"type": "text", "text": "queued prompt"},
+						imageBlock(data),
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if int64(len(rec)) > maxRecord {
+				t.Fatalf("expected queued record %d <= %d bytes to hit applyWire fallback, got %d", i, maxRecord, len(rec))
+			}
+			buf.Write(rec)
+			buf.WriteByte('\n')
+		}
+		// Replay of the last queued prompt as a user record must remain bounded.
+		replay, err := json.Marshal(map[string]any{
+			"type": "user", "uuid": "q-small-4", "timestamp": "2026-12-12T02:05:00Z",
+			"message": map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "text", "text": "queued prompt"},
+				imageBlock(lastData),
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf.Write(replay)
+		buf.WriteByte('\n')
+
+		path := filepath.Join(t.TempDir(), "queued-small.jsonl")
+		if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var a model.Agent
+		if err := newClaudeFile(path).parse(&a, nil, map[string]string{}, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(a.UserTurns) != 4 {
+			t.Fatalf("UserTurns = %d, want 4", len(a.UserTurns))
+		}
+		if got := retainedBytes(a); got > maxEnc {
+			t.Fatalf("retained UserTurns image bytes = %d > budget %d", got, maxEnc)
+		}
+		if len(a.UserTurns[0].Images) != 0 {
+			t.Fatalf("oldest queued turn images were not trimmed: %d", len(a.UserTurns[0].Images))
+		}
+		if len(a.UserTurns[3].Images) != 1 || a.UserTurns[3].Images[0].Data != lastData {
+			t.Fatalf("latest queued turn did not retain its image")
+		}
+	})
+
+	t.Run("queued_command attachments (>8 MiB acceptLarge path)", func(t *testing.T) {
+		makeQueued := func(id, ts, data string) []byte {
+			raw, err := json.Marshal(map[string]any{
+				"type": "attachment", "uuid": "att-" + id, "timestamp": ts,
+				"attachment": map[string]any{
+					"type":        "queued_command",
+					"commandMode": "prompt",
+					"source_uuid": id,
+					"origin":      map[string]any{"kind": "human"},
+					"prompt":      []any{imageBlock(data)},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+		rec1 := makeQueued("q-large-1", "2026-12-12T03:00:00Z", largeFirst)
+		rec2 := makeQueued("q-large-2", "2026-12-12T03:01:00Z", largeSecond)
+		path := filepath.Join(t.TempDir(), "queued-large.jsonl")
+		if err := os.WriteFile(path, append(append(rec1, '\n'), append(rec2, '\n')...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var a model.Agent
+		if err := newClaudeFile(path).parse(&a, nil, map[string]string{}, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(a.UserTurns) != 2 {
+			t.Fatalf("UserTurns = %d, want 2", len(a.UserTurns))
+		}
+		if got := retainedBytes(a); got > maxEnc {
+			t.Fatalf("retained UserTurns image bytes = %d > budget %d", got, maxEnc)
+		}
+		if len(a.UserTurns[0].Images) != 0 {
+			t.Fatalf("oldest large queued turn images were not trimmed: %d", len(a.UserTurns[0].Images))
+		}
+		if len(a.UserTurns[1].Images) != 1 || a.UserTurns[1].Images[0].Data != largeSecond {
+			t.Fatalf("latest large queued turn did not retain its image")
+		}
+	})
+
+	t.Run("addUserTurnRecord path", func(t *testing.T) {
+		f := newClaudeFile(filepath.Join(t.TempDir(), "peer.jsonl"))
+		var a model.Agent
+		t0 := time.Date(2026, 12, 12, 4, 0, 0, 0, time.UTC)
+		rec1 := object{
+			"type": "user", "uuid": "p-1",
+			"message": object{"role": "user", "content": []any{imageBlock(largeFirst)}},
+		}
+		rec2 := object{
+			"type": "user", "uuid": "p-2",
+			"message": object{"role": "user", "content": []any{imageBlock(largeSecond)}},
+		}
+		if !f.addUserTurnRecord(&a, rec1, t0) || !f.addUserTurnRecord(&a, rec2, t0.Add(time.Minute)) {
+			t.Fatal("addUserTurnRecord rejected valid image turns")
+		}
+		if got := retainedBytes(a); got > maxEnc {
+			t.Fatalf("retained UserTurns image bytes = %d > budget %d", got, maxEnc)
+		}
+		if len(a.UserTurns) != 2 || len(a.UserTurns[0].Images) != 0 || len(a.UserTurns[1].Images) != 1 || a.UserTurns[1].Images[0].Data != largeSecond {
+			t.Fatalf("addUserTurnRecord retention mismatch: turns=%d firstImgs=%d secondImgs=%d", len(a.UserTurns), len(a.UserTurns[0].Images), len(a.UserTurns[1].Images))
+		}
+	})
+}
