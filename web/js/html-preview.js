@@ -38,6 +38,7 @@ function documentAttributes(text, warnings) {
       else if (c === '"' || c === "'") quote = c;
       else if (c === '>') break;
     }
+    if (end >= text.length) break;
     i = end + 1;
     const tag = /^<(\/)?([a-z][a-z0-9:-]*)(?=[\t\n\r\f />])/i.exec(text.slice(start, end + 1));
     if (!tag) continue;
@@ -48,6 +49,7 @@ function documentAttributes(text, warnings) {
       const holder = document.createElement('template');
       holder.innerHTML = '<div' + text.slice(start + 1 + tag[2].length, end + 1) + '</div>';
       const div = holder.content.querySelector('div');
+      if (!div) continue;
       result[name] = [...div.attributes].map(a => ` ${a.name}="${attributeText(a.value)}"`).join('');
       if (cssResources(div.getAttribute('style') || '')) warnings.add('CSS url/@import/字体资源未支持');
     }
@@ -165,7 +167,7 @@ export async function prepareHTMLPreview(text, file, roots, { signal, current, t
       const ref = { hostID: file.hostID, ws: file.ws, terminal: file.terminal, path: target.path };
       const response = await clientFor(file.hostID).fetch(fileURL(ref, kind === 'image' ? true : 'download', { leaf: true }), {
         credentials: 'same-origin', signal,
-        ...(kind === 'css' ? { headers: { Range: `bytes=0-${textBytes}` } } : {}),
+        ...(kind === 'css' ? { headers: { Range: `bytes=0-${textBytes - 1}` } } : {}),
       });
       if (signal.aborted || !current()) await response.body?.cancel().catch(() => {});
       check();

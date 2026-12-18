@@ -3,6 +3,7 @@
 // so node tests cover the behaviour without a browser.
 import { fuzzy } from './fuzzy.js';
 import { store } from './util.js';
+import { storageSlot } from './host-storage.js';
 
 export const RECENT_MAX = 50;
 export const QUICK_LIMIT = 100;
@@ -176,10 +177,17 @@ export function entryOf(path, roots) {
 
 // recentKey keeps one MRU per host and workspace; absolute paths are unique
 // inside it and the picker filters to the current context's roots.
-const recentKey = (hostID, ws) => `loom.quickOpen.recent.${hostID}|${ws}`;
+const recentKey = (hostID, ws) => {
+  if (!hostID || !ws) return '';
+  try { return storageSlot('loom.quickOpen.recent', hostID, ws); }
+  catch { return ''; }
+};
+const legacyRecentKey = (hostID, ws) => `loom.quickOpen.recent.${hostID}|${ws}`;
 
 export function readRecent(hostID, ws) {
-  const list = store.get(recentKey(hostID, ws), []);
+  const key = recentKey(hostID, ws);
+  let list = key ? store.get(key, null) : null;
+  if (list === null) list = store.get(legacyRecentKey(hostID, ws), []);
   return Array.isArray(list) ? list.filter((p) => typeof p === 'string' && p.startsWith('/')).slice(0, RECENT_MAX) : [];
 }
 
@@ -187,9 +195,12 @@ export function readRecent(hostID, ws) {
 export function noteRecentFile(file) {
   if (!file?.path || !file.hostID || !file.ws) return;
   const key = recentKey(file.hostID, file.ws);
+  if (!key) return;
   const list = readRecent(file.hostID, file.ws).filter((p) => p !== file.path);
   list.unshift(file.path);
-  store.set(key, list.slice(0, RECENT_MAX));
+  if (store.set(key, list.slice(0, RECENT_MAX))) {
+    try { globalThis.localStorage?.removeItem?.(legacyRecentKey(file.hostID, file.ws)); } catch { /* ignore */ }
+  }
 }
 
 // rankFiles answers the picker: parsed query, the selected line, how many

@@ -162,7 +162,7 @@ test('B33: applyStoredShortcuts and unrelated edits preserve dynamically hidden 
     './state.js': { app, saveSettings: () => { saves++; } },
     './settings.js': { settingsCategories: categories, settingsOpen: () => true },
     './bridge.js': { inNativeShell: () => false, shellHas: () => false, post: () => {}, SHELL_CAP: { shortcutOverrides: 'shortcut.overrides' } },
-    './ui.js': { dialogOpen: () => false, consumeDialogShortcut: () => false, toast: (...a) => toasts.push(a) },
+    './ui.js': { dialogOpen: () => false, menuOpen: () => false, consumeDialogShortcut: () => false, toast: (...a) => toasts.push(a) },
     './ime.js': { isImeOwned: () => false },
   };
   const loaded = await loadModule('custom-shortcuts.js', {
@@ -235,7 +235,7 @@ test('B33: rebinding a visible command to hidden focusTab2 key prompts conflict 
     './state.js': { app, saveSettings: () => {} },
     './settings.js': { settingsCategories: categories, settingsOpen: () => true },
     './bridge.js': { inNativeShell: () => false, shellHas: () => false, post: () => {}, SHELL_CAP: { shortcutOverrides: 'shortcut.overrides' } },
-    './ui.js': { dialogOpen: () => false, consumeDialogShortcut: () => false, toast: () => {} },
+    './ui.js': { dialogOpen: () => false, menuOpen: () => false, consumeDialogShortcut: () => false, toast: () => {} },
     './ime.js': { isImeOwned: () => false },
   };
   const loaded = await loadModule('custom-shortcuts.js', {

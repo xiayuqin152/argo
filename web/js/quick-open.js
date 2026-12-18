@@ -60,6 +60,12 @@ function fetchRoot(host, ws, root, hit, refresh, signal) {
       return entry;
     });
 }
+bus.on('hosts-removed', (ids) => {
+  for (const id of ids || []) {
+    const p = id + '|';
+    for (const k of cache.keys()) if (k.startsWith(p)) cache.delete(k);
+  }
+});
 
 function entriesForRoot(hit, sortedRoots, sortedPrefixes, rootsKey) {
   if (hit.compiled && hit.compiled.rootsKey === rootsKey) return hit.compiled.list;

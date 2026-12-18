@@ -28,7 +28,8 @@ export async function resolve(specifier, context, nextResolve) {
     export const SHELL_CAP = { shortcutOverrides: 'shortcut.overrides' };
   `);
   if (specifier === './ui.js') return source(`
-    export const dialogOpen = () => false;
+    export const dialogOpen = () => !!${FIXTURE}.dialogOpen?.();
+    export const menuOpen = () => !!${FIXTURE}.menuOpen?.();
     export const consumeDialogShortcut = () => false;
     export const toast = (...args) => ${FIXTURE}.toasts.push(args);
   `);

@@ -34,6 +34,8 @@ const ALL = (host) => [
   `loom.agent.profiles.${host}`, // the + menu's CLI catalog of that host (b_merge)
   `loom.board.mergeInto.${host}`,
   `loom.digestHintDay.${host}`,
+  `loom.quickOpen.recent.${host}.w1`,
+  `loom.quickOpen.recent.${host}|w1`,
 ];
 
 test('only the removed host\'s keys go; another host and window settings stay', () => {

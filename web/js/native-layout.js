@@ -22,7 +22,7 @@ import {
 } from './layout-model.js';
 import {
   HOST_CATALOG_PREFIX, LAYOUT_LAST_WS, LAYOUT_LAST_WS_SAVED_AT, LAYOUT_OWNER_KEY, LAYOUT_SAVED_AT, LAYOUT_WS,
-  FORGET_PER_HOST, OTHER_PER_HOST, OTHER_PER_WORKSPACE, parseSlot, storageSlot,
+  FORGET_PER_HOST, FORGET_PER_WORKSPACE, OTHER_PER_HOST, OTHER_PER_WORKSPACE, parseSlot, storageSlot,
 } from './host-storage.js';
 
 export { LAYOUT_OWNER_KEY };
@@ -117,8 +117,10 @@ function clearCanonicalLayout(store, host) {
 export function forgetHostStorage(host, store = storage()) {
   if (!store || !validHost(host)) return false;
   const doomed = new Set();
-  const perWorkspace = [LAYOUT_WS, LAYOUT_SAVED_AT, ...OTHER_PER_WORKSPACE];
+  const perWorkspace = [LAYOUT_WS, LAYOUT_SAVED_AT, ...OTHER_PER_WORKSPACE, ...FORGET_PER_WORKSPACE];
+  const legacyQuickPrefix = `loom.quickOpen.recent.${host}|`;
   const enumerated = eachKey(store, (key) => {
+    if (key.startsWith(legacyQuickPrefix)) { doomed.add(key); return; }
     for (const prefix of perWorkspace) {
       const hit = parseSlot(key, prefix);
       if (hit && hit.hostID === host) { doomed.add(key); return; }
