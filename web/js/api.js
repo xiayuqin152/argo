@@ -472,7 +472,7 @@ export function createApi(hostClient) {
   // FT25-01: `step` (seconds) asks for buckets, e.g. 300 for 6 / 24 hours.
   hostMetrics: (since, step) => req('GET', `/api/host/metrics${since || step ? `?${qs({ since, step })}` : ''}`, undefined, { quiet: true }),
   // R9: managed device-bridge tools (adb / built-in iOS usbmux) status + self-update.
-  deviceTools: () => req('GET', '/api/device-tools', undefined, { quiet: true }),
+  deviceTools: () => req('GET', '/api/device-tools', undefined, { quiet: true, ...SLOW_READ }),
   updateDeviceTools: (id) => req('POST', '/api/device-tools/update', id ? { id } : undefined),
   configureDeviceTool: (body) => req('PUT', '/api/device-tools/config', body),
   debateSettings: () => req('GET', '/api/review-debates/settings'),
@@ -597,7 +597,7 @@ export function createApi(hostClient) {
   checkpointUsage: (ws) => req('GET', `/api/checkpoints/usage?${qs({ ws })}`, undefined, { quiet: true }),
   pruneCheckpoints: (ws, body) => req('POST', `/api/checkpoints/prune?${qs({ ws })}`, body),
   // FT14-02 Settings › 数据与隐私: what is stored on this host (stat only)
-  storage: () => req('GET', '/api/storage', undefined, { quiet: true }),
+  storage: () => req('GET', '/api/storage', undefined, { quiet: true, ...SLOW_READ }),
   cleanStorage: (id) => req('POST', `/api/storage/${enc(id)}/clean`),
   herdrCoreRuntime: () => req('GET', '/api/runtime/herdr-core', undefined, { quiet: true }),
   updateHerdrCoreRuntime: (body = {}) => req('POST', '/api/runtime/herdr-core/update', body),
