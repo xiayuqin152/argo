@@ -1107,3 +1107,198 @@ func TestExternalTerminalSharedProjectSearchCLIApiAndUIBus(t *testing.T) {
 		}
 	})
 }
+
+func TestDeleteExternalTerminalCleansBrowserTabsAcrossWorkspaces(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	dir1 := filepath.Join(home, "repo1")
+	dir2 := filepath.Join(home, "repo2")
+	outside := filepath.Join(home, "outside")
+	for _, d := range []string{dir1, dir2, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wsStore := workspace.OpenAt(filepath.Join(t.TempDir(), "workspaces.json"))
+	r1, err := workspace.MakeRoot(dir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := workspace.MakeRoot(dir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws1, err := workspacetest.Create(wsStore, "ws1", []workspace.Root{r1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws1Tie, err := workspacetest.Create(wsStore, "ws1-tie", []workspace.Root{r1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := workspacetest.Create(wsStore, "ws2", []workspace.Root{r2})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	browserDir := t.TempDir()
+	seed := map[string]any{
+		"version":  1,
+		"next":     20,
+		"revision": 1,
+		"tabs": []browser.Tab{
+			// Shared Project non-first workspace (ws1Tie) tab owned by hc-shared.
+			{ID: "t1", WS: ws1Tie.ID, Group: "b1", URL: "https://shared.example/", Owner: "terminal:hc-shared", Created: "2026-01-01T00:00:01Z"},
+			// Two-workspace cd case: hc-moved opened tabs in both ws1 and ws2 before cd to dir2.
+			{ID: "t2", WS: ws1.ID, Group: "b2", URL: "https://moved-w1.example/", Owner: "terminal:hc-moved", Created: "2026-01-01T00:00:02Z"},
+			{ID: "t3", WS: ws2.ID, Group: "b3", URL: "https://moved-w2.example/", Owner: "terminal:hc-moved", Created: "2026-01-01T00:00:03Z"},
+			// Outside-origin case: hc-outside started in outside, opened tab in ws1, returned to outside.
+			{ID: "t4", WS: ws1.ID, Group: "b4", URL: "https://outside.example/", Owner: "terminal:hc-outside", Created: "2026-01-01T00:00:04Z"},
+			// Unrelated terminal and Argo-owned terminal tabs (ws2 tab of t-owned checks single-WS scoping).
+			{ID: "t5", WS: ws1Tie.ID, Group: "b5", URL: "https://keep.example/", Owner: "terminal:hc-keep", Created: "2026-01-01T00:00:05Z"},
+			{ID: "t6", WS: ws1.ID, Group: "b6", URL: "https://owned-w1.example/", Owner: "terminal:t-owned", Created: "2026-01-01T00:00:06Z"},
+			{ID: "t7", WS: ws2.ID, Group: "b7", URL: "https://owned-w2.example/", Owner: "terminal:t-owned", Created: "2026-01-01T00:00:07Z"},
+		},
+		"groups": []browser.Group{
+			{ID: "b1", WS: ws1Tie.ID, Session: ws1Tie.ID + "/terminal/hc-shared", Terminal: "hc-shared", Current: "t1"},
+			{ID: "b2", WS: ws1.ID, Session: ws1.ID + "/terminal/hc-moved", Terminal: "hc-moved", Current: "t2"},
+			{ID: "b3", WS: ws2.ID, Session: ws2.ID + "/terminal/hc-moved", Terminal: "hc-moved", Current: "t3"},
+			{ID: "b4", WS: ws1.ID, Session: ws1.ID + "/terminal/hc-outside", Terminal: "hc-outside", Current: "t4"},
+			{ID: "b5", WS: ws1Tie.ID, Session: ws1Tie.ID + "/terminal/hc-keep", Terminal: "hc-keep", Current: "t5"},
+			{ID: "b6", WS: ws1.ID, Session: ws1.ID + "/terminal/t-owned", Terminal: "t-owned", Current: "t6"},
+			{ID: "b7", WS: ws2.ID, Session: ws2.ID + "/terminal/t-owned", Terminal: "t-owned", Current: "t7"},
+		},
+		"current": map[string]string{
+			ws1Tie.ID + "/terminal/hc-shared": "t1",
+			ws1.ID + "/terminal/hc-moved":     "t2",
+			ws2.ID + "/terminal/hc-moved":     "t3",
+			ws1.ID + "/terminal/hc-outside":   "t4",
+			ws1Tie.ID + "/terminal/hc-keep":   "t5",
+			ws1.ID + "/terminal/t-owned":      "t6",
+			ws2.ID + "/terminal/t-owned":      "t7",
+		},
+		"active":  map[string]string{},
+		"origins": map[string]bool{},
+	}
+	rawSeed, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(browserDir, "tabs.json"), rawSeed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hub, err := browser.New(browser.Options{Layout: browser.Layout{State: browserDir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.Close)
+
+	var termsMu sync.Mutex
+	terms := map[string]ptyd.Info{
+		"hc-shared":  {ID: "hc-shared", External: true, WS: "", CWD: dir1, CwdNow: dir1, Alive: true, PID: os.Getpid()},
+		"hc-moved":   {ID: "hc-moved", External: true, WS: "", CWD: dir1, CwdNow: dir2, Alive: true, PID: os.Getpid()},
+		"hc-outside": {ID: "hc-outside", External: true, WS: "", CWD: outside, CwdNow: outside, Alive: true, PID: os.Getpid()},
+		"t-owned":    {ID: "t-owned", External: false, WS: ws1.ID, CWD: dir1, CwdNow: dir1, Alive: true, PID: os.Getpid()},
+	}
+	var closedCalls []string
+	s := &Server{
+		ctx: context.Background(),
+		WS:  wsStore,
+		PTY: fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			termsMu.Lock()
+			defer termsMu.Unlock()
+			switch req.Op {
+			case "get":
+				if info, ok := terms[req.ID]; ok {
+					return ptyd.Response{OK: true, Terminal: &info}
+				}
+				return ptyd.Response{Error: "terminal not found"}
+			case "kill":
+				delete(terms, req.ID)
+				return ptyd.Response{OK: true}
+			default:
+				return ptyd.Response{OK: true}
+			}
+		}),
+		OnTerminalClosed: func(ws, id string) {
+			closedCalls = append(closedCalls, ws+"|"+id)
+			hub.TerminalClosed(ws, id)
+		},
+	}
+	s.agents = newAgentHub(s)
+
+	del := func(id string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodDelete, "/api/terminals/"+id, nil)
+		req.SetPathValue("id", id)
+		rec := httptest.NewRecorder()
+		s.deleteTerminal(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("DELETE /api/terminals/%s = %d %s", id, rec.Code, rec.Body.String())
+		}
+	}
+
+	del("hc-shared")
+	del("hc-moved")
+	del("hc-outside")
+	del("t-owned")
+
+	wantCalls := []string{"|hc-shared", "|hc-moved", "|hc-outside", ws1.ID + "|t-owned"}
+	if !reflect.DeepEqual(closedCalls, wantCalls) {
+		t.Fatalf("OnTerminalClosed calls = %v, want %v", closedCalls, wantCalls)
+	}
+
+	savedBytes, err := os.ReadFile(filepath.Join(browserDir, "tabs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved struct {
+		Tabs    []browser.Tab     `json:"tabs"`
+		Groups  []browser.Group   `json:"groups"`
+		Current map[string]string `json:"current"`
+	}
+	if err := json.Unmarshal(savedBytes, &saved); err != nil {
+		t.Fatal(err)
+	}
+	tabIDs := map[string]bool{}
+	for _, tab := range saved.Tabs {
+		tabIDs[tab.ID] = true
+	}
+	for _, leaked := range []string{"t1", "t2", "t3", "t4", "t6"} {
+		if tabIDs[leaked] {
+			t.Fatalf("tab %s leaked in tabs.json after terminal delete: %+v", leaked, saved.Tabs)
+		}
+	}
+	if !tabIDs["t5"] {
+		t.Fatalf("unrelated hc-keep tab t5 was removed: %+v", saved.Tabs)
+	}
+	if !tabIDs["t7"] {
+		t.Fatalf("owned terminal's other-workspace tab t7 should remain untouched: %+v", saved.Tabs)
+	}
+	for _, leakedKey := range []string{
+		ws1Tie.ID + "/terminal/hc-shared",
+		ws1.ID + "/terminal/hc-moved",
+		ws2.ID + "/terminal/hc-moved",
+		ws1.ID + "/terminal/hc-outside",
+		ws1.ID + "/terminal/t-owned",
+	} {
+		if _, ok := saved.Current[leakedKey]; ok {
+			t.Fatalf("Current[%q] leaked in tabs.json", leakedKey)
+		}
+	}
+	if _, ok := saved.Current[ws1Tie.ID+"/terminal/hc-keep"]; !ok {
+		t.Fatalf("unrelated hc-keep Current missing: %+v", saved.Current)
+	}
+	if _, ok := saved.Current[ws2.ID+"/terminal/t-owned"]; !ok {
+		t.Fatalf("t-owned ws2 Current missing: %+v", saved.Current)
+	}
+	if len(saved.Groups) != 2 {
+		t.Fatalf("remaining groups = %+v, want only b5 and b7", saved.Groups)
+	}
+}

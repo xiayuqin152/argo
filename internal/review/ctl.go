@@ -69,6 +69,31 @@ type CommentParams struct {
 
 func usage(msg string) error { return &control.Error{Msg: msg, Code: control.CodeUsage} }
 
+func asControlFailed(err error) error {
+	var ce *control.Error
+	if errors.As(err, &ce) {
+		return err
+	}
+	return &control.Error{Msg: err.Error(), Code: control.CodeFailed}
+}
+
+func pickBoundWorkspace(allowed []workspace.Workspace, cwd string) workspace.Workspace {
+	if len(allowed) == 1 || cwd == "" {
+		return allowed[0]
+	}
+	for _, cand := range allowed {
+		if _, err := repoIn(cand, cwd); err == nil {
+			return cand
+		}
+	}
+	for _, cand := range allowed {
+		if _, err := cand.Resolve(cwd); err == nil {
+			return cand
+		}
+	}
+	return allowed[0]
+}
+
 // asControl gives client mistakes the usage exit status.
 func asControl(err error) error {
 	if err == nil {
@@ -115,17 +140,24 @@ func (s *Service) RegisterControl(c *control.Server) {
 		if !ValidNoteID(p.ID) {
 			return nil, usage("讨论串 id 不合法：" + p.ID)
 		}
-		scopeRun := firstNonEmpty(req.Run, req.TaskRun)
-		ws, bound, err := s.runWorkspace(scopeRun)
+		allowed, bound, err := s.callerWorkspaces(ctx, req)
 		if err != nil {
-			return nil, &control.Error{Msg: err.Error(), Code: control.CodeFailed}
+			return nil, asControlFailed(err)
 		}
 		n, err := s.Notes.Get(p.ID)
 		if err != nil {
 			return nil, asControl(err)
 		}
+		var ws workspace.Workspace
 		if bound {
-			if noteInWS(ws, n) != nil {
+			found := false
+			for _, cand := range allowed {
+				if noteInWS(cand, n) == nil {
+					ws, found = cand, true
+					break
+				}
+			}
+			if !found {
 				return nil, &control.Error{Msg: "讨论串不存在或不在当前工作区内", Code: control.CodeFailed}
 			}
 		} else {
@@ -208,15 +240,14 @@ func (s *Service) ctlList(ctx context.Context, req control.Request, p ListParams
 		return nil, err
 	}
 	path := firstNonEmpty(repo, p.CWD)
-	ws, top, err := s.findWorkspace(firstNonEmpty(req.Run, req.TaskRun), path)
+	ws, top, err := s.findWorkspaceForRequest(ctx, req, path)
 	if err != nil {
-		return nil, usage(err.Error())
+		return nil, err
 	}
 	return s.listNotes(ctx, ws, top, "", p.Open)
 }
 
 func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams) (OpenResult, error) {
-	scopeRun := firstNonEmpty(req.Run, req.TaskRun)
 	var err error
 	if p.Repo, err = resolveRepoParam(p.Repo, p.CWD); err != nil {
 		return OpenResult{}, err
@@ -227,18 +258,26 @@ func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams
 		if err != nil {
 			return OpenResult{}, err
 		}
-		ws, bound, err := s.runWorkspace(scopeRun)
+		allowed, bound, err := s.callerWorkspaces(ctx, req)
 		if err != nil {
-			return OpenResult{}, &control.Error{Msg: err.Error(), Code: control.CodeFailed}
+			return OpenResult{}, asControlFailed(err)
 		}
+		var ws workspace.Workspace
 		repo := ""
 		if bound {
 			if p.Repo != "" {
-				top, err := repoIn(ws, p.Repo)
-				if err != nil {
+				matched := false
+				for _, cand := range allowed {
+					if top, err := repoIn(cand, p.Repo); err == nil {
+						ws, repo, matched = cand, top, true
+						break
+					}
+				}
+				if !matched {
 					return OpenResult{}, usage("该路径不在 Agent 所属的 Argo 工作区内：" + p.Repo)
 				}
-				repo = top
+			} else {
+				ws = pickBoundWorkspace(allowed, p.CWD)
 			}
 		} else {
 			var top string
@@ -267,9 +306,9 @@ func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams
 		}
 		return OpenResult{WS: ws.ID, Repo: mr.Repo, Spec: mr.Spec, MR: ref.URL, NeedFetch: mr.NeedFetch}, nil
 	}
-	ws, top, err := s.findWorkspace(scopeRun, path)
+	ws, top, err := s.findWorkspaceForRequest(ctx, req, path)
 	if err != nil {
-		return OpenResult{}, usage(err.Error())
+		return OpenResult{}, err
 	}
 	spec := Spec{Kind: KindWorktree, Base: p.Base, Head: p.Head, Mode: p.Mode}
 	switch {

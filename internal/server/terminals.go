@@ -1724,10 +1724,15 @@ func (s *Server) deleteTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	s.terminalObservations.remove(id)
 	s.dropSubmitLock(id)
+	unboundExternal := info.External && info.WS == ""
 	info = s.resolveExternalTerminal(info, "")
 	s.agentTerminalEnded(info, true)
 	if s.OnTerminalClosed != nil {
-		s.OnTerminalClosed(info.WS, info.ID)
+		ws := info.WS
+		if unboundExternal {
+			ws = ""
+		}
+		s.OnTerminalClosed(ws, info.ID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

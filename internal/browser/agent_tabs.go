@@ -2,6 +2,7 @@ package browser
 
 import (
 	"log"
+	"slices"
 	"strings"
 	"time"
 )
@@ -37,20 +38,64 @@ func sessionOwner(ws, session string) string {
 }
 
 // TerminalClosed also covers Agents started manually in a normal terminal.
+// When ws is empty (an adopted external terminal with no fixed workspace), it
+// closes matching groups, tabs, and Current entries across every workspace.
 func (h *Hub) TerminalClosed(ws, terminal string) {
-	if ws == "" || terminal == "" {
+	if terminal == "" {
 		return
 	}
+	type target struct{ ws, key string }
+	var targets []target
+	seen := map[target]bool{}
+	add := func(w, key string) {
+		if w == "" || key == "" {
+			return
+		}
+		t := target{ws: w, key: key}
+		if !seen[t] {
+			seen[t] = true
+			targets = append(targets, t)
+		}
+	}
 	h.mu.Lock()
-	keys := []string{ws + "/terminal/" + terminal}
-	for _, g := range h.state.Groups {
-		if g.WS == ws && g.Terminal == terminal && g.Session != "" && g.Session != keys[0] {
-			keys = append(keys, g.Session)
+	if ws != "" {
+		add(ws, ws+"/terminal/"+terminal)
+		for _, g := range h.state.Groups {
+			if g.WS == ws && g.Terminal == terminal && g.Session != "" {
+				add(ws, g.Session)
+			}
+		}
+	} else {
+		owner := "terminal:" + terminal
+		suffix := "/terminal/" + terminal
+		for _, g := range h.state.Groups {
+			if g.WS == "" || g.Session == "" {
+				continue
+			}
+			if g.Terminal == terminal || g.Session == g.WS+suffix {
+				add(g.WS, g.Session)
+			}
+		}
+		for _, t := range h.state.Tabs {
+			if t.WS != "" && t.Owner == owner {
+				add(t.WS, t.WS+suffix)
+			}
+		}
+		var curKeys []string
+		for key := range h.state.Current {
+			if w, ok := strings.CutSuffix(key, suffix); ok && w != "" && !strings.Contains(w, "/") {
+				curKeys = append(curKeys, key)
+			}
+		}
+		slices.Sort(curKeys)
+		for _, key := range curKeys {
+			w, _ := strings.CutSuffix(key, suffix)
+			add(w, key)
 		}
 	}
 	h.mu.Unlock()
-	for _, key := range keys {
-		h.closeSession(ws, key, sessionOwner(ws, key))
+	for _, t := range targets {
+		h.closeSession(t.ws, t.key, sessionOwner(t.ws, t.key))
 	}
 }
 

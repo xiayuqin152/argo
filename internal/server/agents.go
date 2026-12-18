@@ -322,26 +322,39 @@ func (h *agentHub) entryWithRunLock(run string) (*agentRun, error) {
 
 // reloadManifests rereads the manifest of every run in the hub after the
 // purge of internal data rewrote their titles (BG123-01); a rename or a
-// view would otherwise keep the old title.
+// view would otherwise keep the old title. Each run is read and updated under
+// lockRun -> entry.mu (matching withManifest) so a stale unlocked read cannot
+// revert a concurrent restart/rename/switch mutation.
 func (h *agentHub) reloadManifests() {
 	h.mu.Lock()
-	runs := make(map[string]*agentRun, len(h.runs))
-	for id, e := range h.runs {
-		runs[id] = e
+	ids := make([]string, 0, len(h.runs))
+	for id := range h.runs {
+		ids = append(ids, id)
 	}
 	h.mu.Unlock()
-	for id, e := range runs {
-		m, err := store.Manifest(id)
-		if err != nil {
-			continue
-		}
-		e.mu.Lock()
-		h.setManifestLocked(e, m)
-		e.mu.Unlock()
+	for _, id := range ids {
+		func() {
+			unlock := h.lockRun(id)
+			defer unlock()
+			h.mu.Lock()
+			cur := h.runs[id]
+			h.mu.Unlock()
+			if cur == nil {
+				return
+			}
+			cur.mu.Lock()
+			defer cur.mu.Unlock()
+			m, err := store.Manifest(id)
+			if err != nil {
+				return
+			}
+			h.setManifestLocked(cur, m)
+		}()
 	}
 	if h.s != nil && h.s.queue != nil {
 		h.s.queue.invalidateTeamsCache()
 	}
+	invalidateNewestRunsCache()
 }
 
 // lockRun takes the run's manifest lock. It does not depend on the run's
