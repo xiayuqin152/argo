@@ -504,3 +504,56 @@ func TestSyncLocalDefaultFetchesOnlyWhenEnabled(t *testing.T) {
 		t.Fatalf("unreachable origin: %+v", ff)
 	}
 }
+
+func TestFetchRemoteBaseAndFastForwardIgnoreShadowingOriginRefs(t *testing.T) {
+	t.Run("shadowing-tag", func(t *testing.T) {
+		clone, _, newer, old := ffClone(t)
+		gitTest(t, clone, "tag", "origin/trunk", old)
+		enableLocalMainFastForward(t)
+
+		rb, err := FetchRemoteBase(context.Background(), clone, "feat-shadow-tag")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rb.Base != "origin/trunk" || rb.Commit != newer {
+			t.Fatalf("FetchRemoteBase with shadowing tag = %+v, want Commit=%s", rb, newer)
+		}
+		if rb.FastForward == nil || !rb.FastForward.Updated || rb.FastForward.To != newer {
+			t.Fatalf("FastForward with shadowing tag = %+v, want Updated to %s", rb.FastForward, newer)
+		}
+		if got := gitOut(t, clone, "rev-parse", "refs/heads/trunk"); got != newer {
+			t.Fatalf("local trunk = %s, want %s", got, newer)
+		}
+
+		created, err := AddRepoWorktrees([]string{clone}, "feat-shadow-tag", []string{rb.Base})
+		if err != nil || len(created) != 1 {
+			t.Fatalf("AddRepoWorktrees(%q): %+v, %v", rb.Base, created, err)
+		}
+		if created[0].Commit != newer {
+			t.Fatalf("created Commit = %s, want %s", created[0].Commit, newer)
+		}
+		if head := gitOut(t, created[0].Path, "rev-parse", "HEAD"); head != newer {
+			t.Fatalf("worktree HEAD = %s, want %s", head, newer)
+		}
+	})
+
+	t.Run("shadowing-local-branch", func(t *testing.T) {
+		clone, _, newer, old := ffClone(t)
+		gitTest(t, clone, "branch", "origin/trunk", old)
+		enableLocalMainFastForward(t)
+
+		rb, err := FetchRemoteBase(context.Background(), clone, "feat-shadow-branch")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rb.Base != "origin/trunk" || rb.Commit != newer {
+			t.Fatalf("FetchRemoteBase with shadowing branch = %+v, want Commit=%s", rb, newer)
+		}
+		if rb.FastForward == nil || !rb.FastForward.Updated || rb.FastForward.To != newer {
+			t.Fatalf("FastForward with shadowing branch = %+v, want Updated to %s", rb.FastForward, newer)
+		}
+		if got := gitOut(t, clone, "rev-parse", "refs/heads/trunk"); got != newer {
+			t.Fatalf("local trunk = %s, want %s", got, newer)
+		}
+	})
+}
