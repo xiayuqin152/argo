@@ -582,9 +582,9 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     func unbind(_ id: UUID) {
         guard id != hostID else { return }
         layoutWriter.forget(hostID: id)
+        sheetPrompts.abort(tag: id)
         guard let session = bound.removeValue(forKey: id) else { return }
         clearPageStatus(hostID: id)
-        sheetPrompts.abort(tag: id)
         retireApprovalClient(id)
         AttentionCenter.shared.clearVisible(host: id, window: ObjectIdentifier(self))
         browsers.removeValue(forKey: id)?.shutdown()
@@ -2562,6 +2562,36 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         onFinish: (@MainActor (NSApplication.ModalResponse) -> Void)? = nil
     ) async -> NSApplication.ModalResponse {
         await showAlert(alert, host: host, onFinish: onFinish)
+    }
+
+    func presentSheet(
+        _ panel: NSWindow,
+        host: UUID? = nil,
+        onFinish: (@MainActor (NSApplication.ModalResponse) -> Void)? = nil
+    ) async -> NSApplication.ModalResponse {
+        guard let window, !closed else { return .abort }
+        return await sheetPrompts.run(
+            tag: host,
+            cancelledResponse: .abort,
+            present: { [weak self, weak window] handle in
+                guard let self, !self.closed, let window else {
+                    handle.finish(.abort)
+                    return
+                }
+                window.beginSheet(panel) { response in
+                    MainActor.assumeIsolated { handle.finish(response) }
+                }
+            },
+            dismiss: { [weak window, weak panel] in
+                guard let panel else { return }
+                if let parent = panel.sheetParent ?? window {
+                    parent.endSheet(panel, returnCode: .abort)
+                } else {
+                    panel.orderOut(nil)
+                }
+            },
+            onFinish: onFinish
+        )
     }
 
     // MARK: NSWindowDelegate

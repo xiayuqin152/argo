@@ -62,7 +62,7 @@ final class HostActions {
 
     private func pair(existing: LoomHost?, window: NSWindow?) {
         guard writable(window) else { return }
-        present(on: window) { close in
+        present(on: window, host: existing?.id) { close in
             PairingSheet(existing: existing) { saved, isExisting in
                 // A host that was already saved (paired again) must restart with
                 // its fresh pairing credentials even if an old tunnel or connect
@@ -84,7 +84,7 @@ final class HostActions {
 
     private func edit(_ host: LoomHost, window: NSWindow?) {
         guard writable(window) else { return }
-        present(on: window) { close in
+        present(on: window, host: host.id) { close in
             HostEditor(host: host) { saved, credentialsChanged in
                 if credentialsChanged {
                     HostSessionCenter.shared.existingSession(saved.id)?.reconnectForCredentialsChange()
@@ -92,8 +92,7 @@ final class HostActions {
                 close()
             } repair: { [weak self, weak window] in
                 self?.dismissSheet { [weak self, weak window] in
-                    guard let self, let window else { return }
-                    let current = HostStore.shared.host(host.id) ?? host
+                    guard let self, let window, let current = HostStore.shared.host(host.id) else { return }
                     self.pair(existing: current, window: window)
                 }
             } cancel: {
@@ -173,7 +172,11 @@ final class HostActions {
     /// instead of capturing the window: capturing it would make a cycle through
     /// the hosting view. Closing the parent window or finishing `beginSheet`
     /// always clears the slot so a later sheet is never locked out.
-    private func present<Content: View>(on window: NSWindow?, _ content: (@escaping () -> Void) -> Content) {
+    private func present<Content: View>(
+        on window: NSWindow?,
+        host: UUID? = nil,
+        _ content: (@escaping () -> Void) -> Content
+    ) {
         guard let window, sheet == nil else { return }
         sheetID &+= 1
         let id = sheetID
@@ -196,6 +199,24 @@ final class HostActions {
             MainActor.assumeIsolated {
                 self?.handleParentWindowClose(id: id)
             }
+        }
+        if let controller = window.windowController as? LoomWindowController {
+            Task { @MainActor [weak self, weak controller] in
+                guard let self, self.sheetID == id, self.sheet === created else { return }
+                guard let controller else {
+                    self.finishSheet(id: id, runAfterDismiss: false)
+                    return
+                }
+                if let host, HostStore.shared.host(host) == nil {
+                    self.finishSheet(id: id, runAfterDismiss: false)
+                    return
+                }
+                let response = await controller.presentSheet(created, host: host) { [weak self] response in
+                    self?.finishSheet(id: id, runAfterDismiss: response != .abort)
+                }
+                self.finishSheet(id: id, runAfterDismiss: response != .abort)
+            }
+            return
         }
         window.beginSheet(created) { [weak self] _ in
             MainActor.assumeIsolated {

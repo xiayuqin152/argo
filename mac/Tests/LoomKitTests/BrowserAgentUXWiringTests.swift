@@ -273,6 +273,39 @@ final class BrowserUserDownloadWiringTests: XCTestCase {
         XCTAssertLessThan(cancelUpload.lowerBound, removeUploadDir.lowerBound,
                           "close() must remove in-flight upload temp directories after cancelling their tasks")
     }
+
+    func testCancelStopsInFlightUploadsAndFinishGuardsCancelledOrFailedState() throws {
+        let dl = try LoomSource.read("BrowserDownloads.swift")
+        XCTAssertTrue(dl.contains("private var cancelledUploads: Set<String> = []"))
+
+        let finish = try LoomSource.slice(dl, from: "func downloadDidFinish(", to: "/// The row's 「取消」")
+        let guardAborted = try XCTUnwrap(finish.range(of: "BrowserAgentDownload.abortedFinishDisposition("))
+        let finishAgentCall = try XCTUnwrap(finish.range(of: "finishAgent(entry,"))
+        let keepCall = try XCTUnwrap(finish.range(of: "MacFileDownload.keep("))
+        XCTAssertLessThan(guardAborted.lowerBound, finishAgentCall.lowerBound,
+                          "downloadDidFinish must reject cancelled/failed entries before starting finishAgent upload")
+        XCTAssertLessThan(guardAborted.lowerBound, keepCall.lowerBound,
+                          "downloadDidFinish must reject cancelled/failed entries before keeping/overwriting user files")
+        XCTAssertTrue(finish.contains("Self.removeDir(entry.dir)"), finish)
+        XCTAssertTrue(finish.contains("FileManager.default.removeItem(at: partial)"), finish)
+        XCTAssertTrue(finish.contains("emit(entry, state: aborted.state, received: received, total: total, error: aborted.error)"), finish)
+
+        let cancel = try LoomSource.slice(dl, from: "func cancel(id: String)", to: "func forget(id: String)")
+        let removeUpload = try XCTUnwrap(cancel.range(of: "if let upload = uploads.removeValue(forKey: id)"))
+        let markCancelled = try XCTUnwrap(cancel.range(of: "cancelledUploads.insert(id)"))
+        let cancelTask = try XCTUnwrap(cancel.range(of: "upload.task.cancel()"))
+        XCTAssertLessThan(removeUpload.lowerBound, markCancelled.lowerBound)
+        XCTAssertLessThan(markCancelled.lowerBound, cancelTask.lowerBound,
+                          "cancel(id:) must mark the upload as user-cancelled before cancelling its task")
+
+        let finishAgent = try LoomSource.slice(dl, from: "private func finishAgent(", to: "private static func removeDir(")
+        XCTAssertTrue(finishAgent.contains("try Task.checkCancellation()"), finishAgent)
+        XCTAssertTrue(finishAgent.contains("let userCancelled = self.cancelledUploads.remove(entry.id) != nil"), finishAgent)
+        XCTAssertTrue(finishAgent.contains("BrowserAgentDownload.uploadCancellationError(userCancelled: userCancelled)"), finishAgent)
+
+        let close = try LoomSource.slice(dl, from: "func close() {", to: "private func startTimer()")
+        XCTAssertTrue(close.contains("cancelledUploads.removeAll()"), close)
+    }
 }
 
 /// FT46-02 call sites: only the user's own close is recorded, after the server committed it.
