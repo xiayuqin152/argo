@@ -24,4 +24,22 @@ final class LayoutWriterWiringTests: XCTestCase {
         XCTAssertEqual(ShellCapability.layoutPatch, "layout.patch")
         XCTAssertTrue(ShellCapability.all.contains(ShellCapability.layoutPatch))
     }
+
+    func testHostDeletionRetiresLayoutWriterAndSerializesFileRemoval() throws {
+        let window = try LoomSource.read("LoomWindow.swift")
+        let unbind = try LoomSource.slice(window, from: "func unbind(_ id: UUID)", to: "private func installCallbacks(")
+        let forget = try XCTUnwrap(unbind.range(of: "layoutWriter.forget(hostID: id)"))
+        let removeBound = try XCTUnwrap(unbind.range(of: "guard let session = bound.removeValue(forKey: id) else { return }"))
+        XCTAssertLessThan(forget.lowerBound, removeBound.lowerBound,
+                          "unbind must retire layoutWriter state even if the host was not currently bound")
+
+        let store = try LoomSource.read("HostStore.swift")
+        let deleteBody = try LoomSource.slice(store, from: "func delete(_ id: UUID, completion:", to: "/// Local ports")
+        let removeHost = try XCTUnwrap(deleteBody.range(of: "hosts.removeAll { $0.id == id }"))
+        let deleteLayout = try XCTUnwrap(deleteBody.range(of: "try HostLayoutWriter.delete(hostID: id, from: layouts)"))
+        XCTAssertLessThan(removeHost.lowerBound, deleteLayout.lowerBound,
+                          "HostStore.delete must remove the host before deleting its layout on HostLayoutWriter.queue")
+        XCTAssertFalse(deleteBody.contains("layouts.delete(hostID:"),
+                       "HostStore.delete must not unlink Layouts/<id>.json directly off HostLayoutWriter.queue")
+    }
 }

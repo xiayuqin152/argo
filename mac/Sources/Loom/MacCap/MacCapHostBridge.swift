@@ -20,8 +20,13 @@ final class MacCapHostBridge {
     private unowned let center: MacCapCenter
     private let transport: any MacCapChannelTransport
     private lazy var channels = MacCapChannels(hostID: hostID, hostName: { [unowned self] in hostName }, transport: transport,
-        policy: { [unowned self] in center.policy(hostID) }, audit: { [weak self] action, spec, error in
-            guard let self, let op = MacCapOp.named(action) else { return }
+        policy: { [unowned self] in
+            guard !stopped, let policy = center.existingPolicy(hostID) else {
+                return MacCapHostPolicy(enabled: false, unrestricted: false, allowAllTools: false)
+            }
+            return policy
+        }, audit: { [weak self] action, spec, error in
+            guard let self, !self.stopped, let op = MacCapOp.named(action) else { return }
             let request = MacCapRequest(id: 0, op: op, run: nil, terminal: nil, args: [:])
             let verb = action == "channel.close" ? "同步关闭" : "恢复"
             record(request, cap: .channels, target: "\(verb) \(spec.auditTarget)",
@@ -215,6 +220,7 @@ final class MacCapHostBridge {
     }
 
     func pushState() {
+        guard !stopped, HostStore.shared.host(hostID) != nil else { return }
         send(["type": "status", "state": center.stateJSON(hostID)])
     }
 
@@ -430,6 +436,9 @@ final class MacCapHostBridge {
 
     private func execute(_ r: MacCapRequest, gen: Int) async -> [String: Any] {
         if r.op.name == "status" {
+            guard !stopped, HostStore.shared.host(hostID) != nil else {
+                return MacCapJSON.error(r.id, MacCapError(.aborted, "Mac 能力已关闭"))
+            }
             var state = center.stateJSON(hostID)
             state["secureInput"] = MacCapInput.secureInputActive()
             state["ops"] = MacCapOp.hostNames
@@ -459,7 +468,7 @@ final class MacCapHostBridge {
         do {
             if r.op.name == "run" {
                 guard let argv = r.args["argv"] as? [String] else { throw MacCapError.usage("argv 必须是字符串数组") }
-                let policy = center.policy(hostID)
+                guard !stopped, let policy = center.existingPolicy(hostID) else { throw MacCapError(.aborted, "Mac 能力已关闭") }
                 _ = try MacCapToolRule.resolve(r.requiredString("tool"), args: argv, rules: policy.toolRules, allowAll: policy.allowAllTools)
             }
             if r.op.name == "open" {
@@ -481,7 +490,7 @@ final class MacCapHostBridge {
             var needs = [cap]
             if r.op.name == "simulator.install" { needs.append(.files) }
             if r.op.name == "channel.open", try MacCapChannelSpec(r).needsPhone { needs.append(.phone) }
-            guard gen == generation, !Task.isCancelled else { throw MacCapError(.aborted, "Mac 能力已关闭") }
+            guard !stopped, gen == generation, !Task.isCancelled, center.existingPolicy(hostID) != nil else { throw MacCapError(.aborted, "Mac 能力已关闭") }
             runningNeeds[r.id] = Set(needs)
             var asks: [MacCapability] = []
             for need in needs {
@@ -494,8 +503,8 @@ final class MacCapHostBridge {
             if !asks.isEmpty { try await ask(r, caps: asks, target: target) }
             // The switch or individual capability grants may have narrowed
             // while the non-modal approval card was open.
-            guard gen == generation, !Task.isCancelled else { throw MacCapError(.aborted, "Mac 能力已关闭") }
-            if let error = MacCapPolicyEngine.revalidateAfterAsk(needs: needs, asked: asks, policy: center.policy(hostID), session: sessionGrants, caller: r.grantee) {
+            guard !stopped, gen == generation, !Task.isCancelled, let currentPolicy = center.existingPolicy(hostID) else { throw MacCapError(.aborted, "Mac 能力已关闭") }
+            if let error = MacCapPolicyEngine.revalidateAfterAsk(needs: needs, asked: asks, policy: currentPolicy, session: sessionGrants, caller: r.grantee) {
                 throw error
             }
             // PM-07: nothing asks under 「一直允许」; say so once per connection.
@@ -504,11 +513,13 @@ final class MacCapHostBridge {
                 Notifier.post(title: notice.title, body: notice.body, hostName: hostName, hostID: hostID)
             }
         } catch let error as MacCapError {
-            let failure = center.policy(hostID).enabled ? error : MacCapError(.disabled, "Mac 能力已关闭，操作已中止")
+            guard !stopped else { return MacCapJSON.error(r.id, error) }
+            let failure = (center.existingPolicy(hostID)?.enabled == true) ? error : MacCapError(.disabled, "Mac 能力已关闭，操作已中止")
             record(r, cap: cap, target: target, effect: nil, error: failure)
             return MacCapJSON.error(r.id, failure)
         } catch {
             let wrapped = MacCapError(.failed, error.localizedDescription)
+            guard !stopped else { return MacCapJSON.error(r.id, wrapped) }
             record(r, cap: cap, target: target, effect: nil, error: wrapped)
             return MacCapJSON.error(r.id, wrapped)
         }
@@ -523,11 +534,13 @@ final class MacCapHostBridge {
             record(r, cap: cap, target: completedTarget, effect: effect, error: (result["exitCode"] as? Int).flatMap { $0 == 0 ? nil : MacCapError(.failed, "Mac 工具退出码 \($0)") }, overwrote: (result["overwrote"] as? Bool) == true, warning: result["warning"] as? String)
             return MacCapJSON.result(r.id, result, effect: effect)
         } catch let error as MacCapError {
-            let failure = center.policy(hostID).enabled ? error : MacCapError(.disabled, "Mac 能力已关闭，操作已中止")
+            guard !stopped else { return MacCapJSON.error(r.id, error) }
+            let failure = (center.existingPolicy(hostID)?.enabled == true) ? error : MacCapError(.disabled, "Mac 能力已关闭，操作已中止")
             record(r, cap: cap, target: target, effect: nil, error: failure)
             return MacCapJSON.error(r.id, failure)
         } catch {
             let wrapped = MacCapError(.failed, error.localizedDescription)
+            guard !stopped else { return MacCapJSON.error(r.id, wrapped) }
             record(r, cap: cap, target: target, effect: nil, error: wrapped)
             return MacCapJSON.error(r.id, wrapped)
         }
@@ -538,7 +551,8 @@ final class MacCapHostBridge {
     private func copyBrowserScreenshot(_ r: MacCapRequest) -> [String: Any] {
         let target = "\(r.int("bytes") ?? 0) 字节 PNG"
         do {
-            try BrowserScreenshotCopy.authorize(center.policy(hostID))
+            guard !stopped, let policy = center.existingPolicy(hostID) else { throw MacCapError(.clipboardOff, "截图复制已取消") }
+            try BrowserScreenshotCopy.authorize(policy)
             guard !Task.isCancelled else { throw MacCapError(.clipboardOff, "截图复制已取消") }
             let png = try BrowserScreenshotCopy.png(r.args)
             guard let image = NSBitmapImageRep(data: png), image.pixelsWide > 0, image.pixelsHigh > 0 else {
@@ -574,8 +588,8 @@ final class MacCapHostBridge {
         let answer = await withTaskCancellationHandler { await running.value } onCancel: {
             Task { @MainActor in card.dismiss() }
         }
-        let current = center.policy(hostID)
-        guard current.enabled, !Task.isCancelled, caps.allSatisfy({ current.grant($0) != .off }) else {
+        guard !stopped, !Task.isCancelled, let current = center.existingPolicy(hostID),
+              current.enabled, caps.allSatisfy({ current.grant($0) != .off }) else {
             throw MacCapError(.aborted, "Mac 能力授权已收紧")
         }
         switch answer {
@@ -598,7 +612,7 @@ final class MacCapHostBridge {
         switch r.op.name {
         case "run":
             guard let argv = r.args["argv"] as? [String], let timeout = r.int("timeoutMs"), (1...3600000).contains(timeout) else { throw MacCapError.usage("Mac 工具参数或超时无效") }
-            let policy = center.policy(hostID)
+            guard !stopped, let policy = center.existingPolicy(hostID) else { throw MacCapError(.aborted, "操作已中止（连接中断）") }
             let path = try MacCapToolRule.resolve(r.requiredString("tool"), args: argv, rules: policy.toolRules, allowAll: policy.allowAllTools)
             guard gen == generation, !Task.isCancelled else { throw MacCapError(.aborted, "操作已中止（连接中断）") }
             let relay = MacCapRunRelay()
@@ -674,7 +688,7 @@ final class MacCapHostBridge {
     private func authorizePairRecord(_ id: String) async throws {
         let r = MacCapRequest(id: 0, op: MacCapOp.named("device.pair-record")!, run: nil, terminal: nil, args: [:])
         do {
-            guard !stopped, center.policy(hostID).enabled, center.policy(hostID).grant(.phone) != .off, !Task.isCancelled else {
+            guard !stopped, let current = center.existingPolicy(hostID), current.enabled, current.grant(.phone) != .off, !Task.isCancelled else {
                 throw MacCapError(.disabled, "Mac 能力已关闭")
             }
             if !pairRecordsAllowed {
@@ -686,7 +700,7 @@ final class MacCapHostBridge {
                     ], timeout: MacCapLimits.askTimeout)
                 let answer = await withTaskCancellationHandler { await card.result } onCancel: { Task { @MainActor in card.dismiss() } }
                 guard answer == "session", !stopped, generation == gen, pairEpoch == epoch,
-                      center.policy(hostID).enabled, center.policy(hostID).grant(.phone) != .off, !Task.isCancelled else {
+                      let after = center.existingPolicy(hostID), after.enabled, after.grant(.phone) != .off, !Task.isCancelled else {
                     throw MacCapError(.denied, "用户未允许读取 iPhone 配对密钥")
                 }
                 pairRecordsAllowed = true
@@ -700,7 +714,7 @@ final class MacCapHostBridge {
     }
 
     private func filePolicy() -> MacCapFilePolicy {
-        MacCapFilePolicy(home: FileManager.default.homeDirectoryForCurrentUser.path, roots: center.policy(hostID).fileRoots)
+        MacCapFilePolicy(home: FileManager.default.homeDirectoryForCurrentUser.path, roots: center.existingPolicy(hostID)?.fileRoots ?? [])
     }
 
     private func open(_ target: MacCapOpenTarget) async throws -> [String: Any] {
@@ -747,18 +761,20 @@ final class MacCapHostBridge {
 
     private func record(_ r: MacCapRequest, cap: MacCapability, target: String, effect: MacCapEffect?, error: MacCapError?,
                         overwrote: Bool = false, warning: String? = nil) {
+        guard !stopped, let savedHost = HostStore.shared.host(hostID) else { return }
         let result: String
         switch error?.code {
         case nil: result = overwrote ? "ok-overwrote" : "ok"
         case .denied?, .disabled?, .secureInput?, .clipboardOff?: result = "denied"
         default: result = "error"
         }
-        let entry = MacCapAuditEntry(host: hostID.uuidString, hostName: hostName, caller: r.caller, terminal: r.terminal,
+        let entry = MacCapAuditEntry(host: hostID.uuidString, hostName: savedHost.labeledName, caller: r.caller, terminal: r.terminal,
                                      capability: cap.rawValue, op: r.op.name, target: target, level: effect?.level.rawValue,
                                      via: effect?.via, result: result, code: error?.code.rawValue, error: error?.message,
                                      escalated: error?.escalation != nil || effect?.level == .l3, warning: warning)
         let log = center.audit
-        Task.detached(priority: .utility) { try? log.append(entry) }
+        let expectedGeneration = log.generation(for: entry.host)
+        Task.detached(priority: .utility) { try? log.append(entry, expectedGeneration: expectedGeneration) }
     }
 
     /// What the call touches, without its contents.

@@ -181,7 +181,7 @@ final class HostStore: ObservableObject {
         TailcatCredentialStore.delete(id)
         MacCapCenter.shared.forget(id)
         attempt("Mac 能力审计日志") { try MacCapCenter.shared.audit.remove(host: id.uuidString) }
-        attempt("布局文件") { try layouts.delete(hostID: id) }
+        attempt("布局文件") { try HostLayoutWriter.delete(hostID: id, from: layouts) }
         attempt("页面挂起记录") { try PageHangStore().delete(hostID: id) }
         attempt("域名清理记录") {
             try DomainCleanupJournal(file: DomainCleanupJournal.file(host: id)).delete()

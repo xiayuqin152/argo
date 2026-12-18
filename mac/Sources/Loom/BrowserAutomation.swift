@@ -1956,7 +1956,8 @@ final class BrowserAutomation {
         let caller = r.run.map { "agent:\($0)" } ?? "cli"
         let target = "浏览器截图 \(r.tab ?? "")" + (bytes.map { " \($0) 字节 PNG" } ?? "")
         let error: MacCapError?
-        switch MacCapPolicyEngine.decide(.clipboard, policy: center.policy(tabs.hostID)) {
+        let policy = center.existingPolicy(tabs.hostID) ?? MacCapHostPolicy(enabled: false, unrestricted: false, allowAllTools: false)
+        switch MacCapPolicyEngine.decide(.clipboard, policy: policy) {
         case .allow: error = nil
         case .deny(let e): error = e
         case .ask: error = MacCapError(.denied, "Mac 能力的「剪贴板」设为每次询问；--copy 只在允许时可用（在 Mac 能力设置里改为允许，或去掉 --copy）")

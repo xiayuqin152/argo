@@ -579,7 +579,9 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// A host was removed: its browser and callbacks go; the page learns from the
     /// next host list.
     func unbind(_ id: UUID) {
-        guard id != hostID, let session = bound.removeValue(forKey: id) else { return }
+        guard id != hostID else { return }
+        layoutWriter.forget(hostID: id)
+        guard let session = bound.removeValue(forKey: id) else { return }
         clearPageStatus(hostID: id)
         sheetPrompts.abort(tag: id)
         retireApprovalClient(id)
