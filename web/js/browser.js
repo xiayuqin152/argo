@@ -756,6 +756,7 @@ class BrowserPane {
       onclick: () => {
         this.compact = true;
         this.renderPreview(this.cur());
+        this.syncPreviewPosition();
         this.previewBar.querySelector('button').focus({ preventScroll: true });
       } }, icon('restore'));
     this.bar.append(this.previewToggle);

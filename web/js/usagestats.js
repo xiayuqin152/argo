@@ -845,7 +845,6 @@ bus.on('conn', (state) => { if (state === 'ok' && error) load(true); });
 // The totals are the focused host's: drop the old host's and read the new one's.
 bus.on('host', () => {
   seq++; summary = null; upstream = null; upstreamError = null; error = ''; activeRead = null; claiming = null; removing = null; pricingEdit = null;
-  addingProjects.clear();
   emitUsage(); panel?.render();
   load(true);
 });

@@ -594,7 +594,8 @@ function panelVisible(el) {
 // digestSettings is the settings group under 通知外发.
 export function digestSettings() {
   ensureStylesheet('digest', asset('/css/digest.css'));
-  const hostApi = apiFor(activeHostID());
+  const hostID = activeHostID(), hostApi = apiFor(hostID);
+  const current = () => group.isConnected && activeHostID() === hostID;
   const enabled = h('input', { type: 'checkbox' });
   const time = h('input.text', { type: 'text', inputmode: 'numeric', value: '19:00', placeholder: '19:00', maxlength: '5', 'aria-label': '发送时间（按所选时区）', spellcheck: 'false' });
   const onlyContent = h('input', { type: 'checkbox' });
@@ -612,40 +613,49 @@ export function digestSettings() {
     // Following this page needs no note; another page's zone or the host's does.
     zoneNote.textContent = info.source === 'manual' || info.timezone === here ? '' : info.source === 'page' ? `当前 ${info.timezone}` : `当前 ${info.timezone}（远程）`;
   }
-  zone.addEventListener('change', async () => {
-    if (!loaded) return;
-    err.textContent = '';
-    try {
-      renderZone(await hostApi.setTimezone(zone.value));
-      toast(zone.value ? `时区已设为 ${zone.value}` : '时区跟随本地');
-      load();
-    } catch (e) {
-      showError(err, e, '保存时区失败：');
-    }
-  });
   const targetsBox = h('div.dg-targets', h('span.dg-empty', '正在读取…'));
   const status = h('div.dg-last');
   const err = h('div.error-text', { role: 'alert' });
   const save = h('button.btn.sm', { type: 'button', disabled: true }, '保存');
   let targetList = [];
-  let loaded = false, loading = false, saving = false, dirty = false, loadSeq = 0;
+  let loaded = false, loading = false, saving = false, savingZone = false, dirty = false, loadSeq = 0;
+  const syncControls = () => {
+    save.disabled = !loaded || loading || saving;
+    zone.disabled = !loaded || loading || savingZone;
+  };
+  zone.addEventListener('change', async () => {
+    if (!loaded || loading || savingZone) return;
+    const chosenZone = zone.value;
+    savingZone = true;
+    syncControls();
+    err.textContent = '';
+    try {
+      const info = await hostApi.setTimezone(chosenZone);
+      if (!current()) return;
+      renderZone(info);
+      toast(chosenZone ? `时区已设为 ${chosenZone}` : '时区跟随本地');
+      load();
+    } catch (e) {
+      if (current()) showError(err, e, '保存时区失败：');
+    } finally {
+      savingZone = false;
+      if (group.isConnected) syncControls();
+    }
+  });
 
   async function load() {
     const seq = ++loadSeq;
     loading = true;
     dirty = false;
     err.textContent = '';
+    syncControls();
     if (!loaded) {
-      save.disabled = true;
-      zone.disabled = true;
       targetsBox.replaceChildren(h('span.dg-empty', '正在读取…'));
     }
     try {
       const [s, n, z] = await Promise.all([hostApi.digestSettings(), hostApi.notifyTargets(), hostApi.timezone()]);
-      if (seq !== loadSeq || !group.isConnected) return;
+      if (seq !== loadSeq || !current()) return;
       loaded = true;
-      zone.disabled = false;
-      save.disabled = saving;
       renderZone(z);
       enabled.checked = !!s.enabled;
       time.value = s.time || '19:00';
@@ -656,13 +666,16 @@ export function digestSettings() {
       renderStatus(s);
       err.textContent = '';
     } catch (e) {
-      if (seq !== loadSeq || !group.isConnected) return;
+      if (seq !== loadSeq || !current()) return;
       showError(err, e, '读取每日回顾设置失败：');
       if (!loaded) {
         targetsBox.replaceChildren(h('button.btn.sm.dg-retry', { type: 'button', onclick: () => load() }, '重试'));
       }
     } finally {
-      if (seq === loadSeq && group.isConnected) loading = false;
+      if (seq === loadSeq) {
+        loading = false;
+        if (group.isConnected) syncControls();
+      }
     }
   }
 
@@ -691,20 +704,21 @@ export function digestSettings() {
   }
 
   save.addEventListener('click', async () => {
-    if (!loaded || saving) return;
+    if (!loaded || loading || saving) return;
     saving = true;
-    save.disabled = true;
+    syncControls();
     err.textContent = '';
     const targets = [...targetsBox.querySelectorAll('input[type=checkbox]')].filter((c) => c.checked).map((c) => c.value);
     try {
       const s = await hostApi.updateDigestSettings({ enabled: enabled.checked, time: time.value, targets, onlyWhenContent: onlyContent.checked, days: days.value });
+      if (!current()) return;
       renderStatus(s);
       toast('已保存每日回顾设置');
     } catch (e) {
-      showError(err, e, '保存失败：');
+      if (current()) showError(err, e, '保存失败：');
     } finally {
       saving = false;
-      save.disabled = !loaded;
+      if (group.isConnected) syncControls();
     }
   });
 

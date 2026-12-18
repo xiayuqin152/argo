@@ -1703,7 +1703,7 @@ class TerminalPane {
           this.info.unmanagedExited = this.info.unmanaged || this.info.unmanagedExited;
           this.info.unmanaged = undefined;
           this.update(); renderTabs();
-          if (this.chat?.active) this.chat.onLifecycleChange?.();
+          this.chat?.onLifecycleChange?.();
           reconcileBroadcast(tabOf(this.ctx, this.key));
           if (typeof syncRemotePoller === 'function') syncRemotePoller();
           // A manual CLI's terminal has no server-side agent event; the count
@@ -1733,7 +1733,7 @@ class TerminalPane {
           this.linkInfo = {};
           this.refreshLinkNotice();
           this.showBanner('终端已不存在', true);
-          if (this.chat?.active) this.chat.onLifecycleChange?.();
+          this.chat?.onLifecycleChange?.();
           if (typeof syncRemotePoller === 'function') syncRemotePoller();
           bus.emit('terminal-ended');
           return;
@@ -2208,7 +2208,7 @@ class TerminalPane {
     if (current) app.terms.set(this.id, this.info);
     if (this.info.alive !== false && typeof AgentChat === 'function') AgentChat.clearStoredPreference?.(this);
     this.update();
-    if (hadAgent && this.chat?.active) this.chat.onLifecycleChange?.();
+    if (hadAgent) this.chat?.onLifecycleChange?.();
     if (isFloating(this)) floating.paint();
     if (!current) return;
     renderTabs();

@@ -150,7 +150,8 @@ test('terminals.js & agent-chat.js: closeHost drops drafts before blur/dispose, 
 
   const chatSrc = readText('../../js/agent-chat.js');
   assert.match(chatSrc, /if \(this\.dropDraft\) return false;/);
-  assert.match(chatSrc, /if \(this\.isDead\(\)\) \{\s*this\.cancelUploads\(\);\s*this\.clearUploadState\(\);\s*\}/);
+  assert.match(chatSrc, /if \(this\.isDead\(\) && \(this\.uploading \|\| this\.uploadControllers\?\.size \|\| this\.uploadFailures\?\.length \|\| this\.uploadReady\)\)/);
+  assert.match(chatSrc, /const canDrop = !this\.isDead\(\) && !this\.waiting && !this\.input\?\.disabled;/);
   assert.match(chatSrc, /onclick: \(\) => \(this\.effortOpen \? this\.closeEffortPopover\(true\) : this\.openEffortPopover\(\)\)/);
   assert.match(chatSrc, /!this\.effortPopover\.contains\?\.\(target\) && !this\.effortBtn\?\.contains\?\.\(target\)/);
 });

@@ -1107,11 +1107,11 @@ export class AgentChat {
     this.lifecycle = { alive, exited, released, ...(releasedRun ? { releasedRun } : {}), awaitingViewer, exitCode };
     this.renderLifecycleBanner();
     this.updateEmptyTitle();
+    if (this.isDead() && (this.uploading || this.uploadControllers?.size || this.uploadFailures?.length || this.uploadReady)) {
+      this.cancelUploads();
+      this.clearUploadState();
+    }
     if (prevDead !== this.isDead()) {
-      if (this.isDead()) {
-        this.cancelUploads();
-        this.clearUploadState();
-      }
       this.renderBackgroundStatus?.(this.currentCard());
       if (this.active && this.cards) this.renderQuestion();
       if (this.receipts && this.pending?.length) this.renderPending();
@@ -5379,8 +5379,10 @@ export class AgentChat {
     });
     const wanted = (dt) => dt && (hasFiles(dt.types) || isVscodeDrag(dt.types) || isRemoteDrag(dt.types) || [...dt.types].includes('text/uri-list'));
     this.composer.addEventListener('dragover', (e) => {
-      if (this.disposed || this.isDead() || this.waiting || this.input?.disabled) return;
-      if (wanted(e.dataTransfer)) { e.preventDefault(); e.stopPropagation(); this.composer.classList.add('drop-target'); }
+      if (this.disposed || !wanted(e.dataTransfer)) return;
+      e.preventDefault(); e.stopPropagation();
+      const canDrop = !this.isDead() && !this.waiting && !this.input?.disabled;
+      this.composer.classList.toggle('drop-target', canDrop);
     });
     this.composer.addEventListener('dragleave', (e) => { if (!this.composer.contains(e.relatedTarget)) this.composer.classList.remove('drop-target'); });
     this.composer.addEventListener('drop', (e) => {
@@ -5443,7 +5445,7 @@ export class AgentChat {
     if (this.disposed) return;
     this.syncRun();
     if (this.refuseModelAttachment()) return;
-    if (this.isDead()) { this.notice.textContent = '会话已结束，无法添加附件'; return; }
+    if (this.isDead() || this.p?.info?.alive === false) { this.notice.textContent = '会话已结束，无法添加附件'; return; }
     if (!this.identity && !this.unboundWritable) { this.notice.textContent = '正在等待会话身份，请稍后添加附件'; return; }
     if (this.waiting || this.input?.disabled) return;
     const bad = checkFiles(files);
@@ -5469,14 +5471,14 @@ export class AgentChat {
         const form = new FormData(); form.append('file', file, file.name);
         const result = image ? await hostApi.pasteImage(file, { signal: ctl.signal }) : (await hostApi.upload(form, { signal: ctl.signal }))?.[0];
         // Navigation parks this Chat; its original session still owns the upload.
-        if (ctl.signal.aborted || !this.sameSession(context) || this.isDead()) { revokeBatchBlobs(); return; }
+        if (ctl.signal.aborted || !this.sameSession(context) || this.isDead() || this.p?.info?.alive === false || this.waiting || this.input?.disabled) { revokeBatchBlobs(); return; }
         if (!result?.path) throw Error('上传没有返回文件路径');
         this.attachPath(result.path, file.name, image, batch);
         if (image && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
           try { batchBlobs.push({ path: result.path, url: URL.createObjectURL(file), name: file.name || '图片' }); } catch { /* noop */ }
         }
       }
-      if (ctl.signal.aborted || !this.sameSession(context) || this.isDead()) { revokeBatchBlobs(); return; }
+      if (ctl.signal.aborted || !this.sameSession(context) || this.isDead() || this.p?.info?.alive === false || this.waiting || this.input?.disabled) { revokeBatchBlobs(); return; }
       if (this.attachments.length + batch.length > 20) throw Error('一条消息最多添加 20 个附件');
       this.editDraft(); this.attachments.push(...batch);
       if (batchBlobs.length) {
@@ -5496,15 +5498,15 @@ export class AgentChat {
       this.updateUploadNotice();
     } catch (e) {
       revokeBatchBlobs();
-      if (!ctl.signal.aborted && this.sameSession(context)) {
+      if (!ctl.signal.aborted && this.sameSession(context) && !this.isDead()) {
         (this.uploadFailures ||= []).push({ files: names, message: e.message, pasteWarning });
         this.updateUploadNotice();
       }
     } finally {
       controllers.delete(ctl);
       if (!ctl.signal.aborted && this.sameSession(context)) {
-        this.uploading--;
-        this.updateUploadNotice();
+        this.uploading = Math.max(0, (this.uploading || 0) - 1);
+        if (!this.isDead()) this.updateUploadNotice();
         this.updateComposer(); this.syncDraftPresence();
       }
     }
