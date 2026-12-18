@@ -167,6 +167,7 @@ type Reply struct {
 	Result     json.RawMessage `json:"result"`
 	Effect     string          `json:"effect,omitempty"`
 	Escalation string          `json:"escalation,omitempty"`
+	hostEpoch  uint64
 }
 
 // Caller identifies who ran `loomd mac` (for the Mac's audit log).
@@ -211,10 +212,11 @@ type Hub struct {
 	cbClosed  bool
 	cbDone    chan struct{}
 
-	mu       sync.Mutex
-	host     *host
-	lastHost *host
-	subs     map[*sub]struct{}
+	mu        sync.Mutex
+	host      *host
+	lastHost  *host
+	hostEpoch uint64
+	subs      map[*sub]struct{}
 	nextID   int64
 	closed   bool
 	// inflight is every Agent call that started and has not ended, by its
@@ -334,20 +336,31 @@ func (h *Hub) Request(ctx context.Context, op string, args any) error {
 }
 
 func (h *Hub) RequestResult(ctx context.Context, op string, args any) (json.RawMessage, error) {
+	res, _, err := h.RequestEpoch(ctx, op, args)
+	return res, err
+}
+
+func (h *Hub) RequestEpoch(ctx context.Context, op string, args any) (json.RawMessage, uint64, error) {
 	b, err := json.Marshal(args)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var m map[string]any
 	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	caller := control.CallerFromContext(ctx)
 	reply, err := h.call(ctx, op, m, Caller{Run: caller.Run, Terminal: caller.Terminal}, ForegroundWait)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return reply.Result, nil
+	return reply.Result, reply.hostEpoch, nil
+}
+
+func (h *Hub) HostEpoch() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hostEpoch
 }
 
 // CheckArgs decodes the params of op and checks every argument.

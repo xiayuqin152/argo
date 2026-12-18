@@ -1004,3 +1004,106 @@ func TestRevokeHostReplacementConcurrentStress(t *testing.T) {
 		return false
 	})
 }
+
+func TestHostReplacementDuringRevokeAndUpdateRollbackDoesNotDeadlock(t *testing.T) {
+	e := newEnv(t)
+	m := newWiredChannelManager(t, e)
+
+	revokeEntered := make(chan struct{}, 1)
+	revokeDone := make(chan struct{}, 1)
+	e.hub.opts.RevokeChannels = func(phoneOnly bool) {
+		select {
+		case revokeEntered <- struct{}{}:
+		default:
+		}
+		m.Revoke(phoneOnly)
+		select {
+		case revokeDone <- struct{}{}:
+		default:
+		}
+	}
+
+	openEditedOnHS1 := make(chan struct{})
+	releaseHS1 := make(chan struct{})
+	var openOnce, releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(releaseHS1) })
+
+	hs1 := dialAsyncHost(t, e, func(h *asyncTestHost, r request) {
+		if r.Op == "channel.open" {
+			if port, _ := r.Args["port"].(float64); int(port) == 3041 {
+				openOnce.Do(func() { close(openEditedOnHS1) })
+				<-releaseHS1
+				return
+			}
+		}
+		h.writeJSON(t, map[string]any{"id": r.ID, "result": map[string]any{}, "effect": "L0"})
+	})
+
+	openTestToMacChannel(t, e, m, "web", 3040)
+
+	updateErr := make(chan error, 1)
+	go func() {
+		_, err := m.Update(context.Background(), "web", channel.Spec{Name: "web", Kind: channel.ToMac, Port: 3041})
+		updateErr <- err
+	}()
+
+	select {
+	case <-openEditedOnHS1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("edited channel.open never reached hs1")
+	}
+
+	// Queue phone-only revoke on hs1; callback worker enters m.Revoke(true) and
+	// blocks waiting for m.Update to release m.opMu.
+	hs1.writeJSON(t, map[string]any{"type": "channels-revoked", "scope": "phone"})
+	select {
+	case <-revokeEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RevokeChannels never started")
+	}
+
+	// Connect replacement host hs2 while m.Revoke(true) holds the callback worker
+	// and m.Update holds m.opMu. hs2 must enter its read loop immediately so
+	// m.Update's fail() close and rollback channel.open(3040) on hs2 succeed
+	// without circularly waiting on notifyHostConnected -> cbQueue -> m.opMu.
+	var hs2Ops []string
+	var hs2Mu sync.Mutex
+	hs2 := e.host(func(r request) map[string]any {
+		hs2Mu.Lock()
+		hs2Ops = append(hs2Ops, r.Op)
+		hs2Mu.Unlock()
+		return map[string]any{"result": map[string]any{}, "effect": "L0"}
+	})
+	defer hs2.conn.CloseNow()
+
+	select {
+	case err := <-updateErr:
+		if err == nil {
+			t.Fatal("expected Update across replaced hs1 to return replacement error after rolling back on hs2")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Manager.Update rollback deadlocked during host replacement while RevokeChannels waited on opMu")
+	}
+
+	select {
+	case <-revokeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RevokeChannels did not finish after Manager.Update released opMu")
+	}
+
+	e.hub.waitCallbacks()
+
+	// Queued cbHostConnected(hs2) must NOT demote the channel that already
+	// rolled back to "ready" directly on hs2 back to "restoring".
+	list := m.List()
+	if len(list) != 1 || list[0].Name != "web" || list[0].Port != 3040 || list[0].State != "ready" {
+		t.Fatalf("rolled-back channel state after hs2 HostChanged(true) = %+v, want ready on port 3040", list)
+	}
+	hs2Mu.Lock()
+	gotOps := append([]string(nil), hs2Ops...)
+	hs2Mu.Unlock()
+	if len(gotOps) < 2 {
+		t.Fatalf("expected hs2 to serve fail-close and rollback-open RPCs, got %v", gotOps)
+	}
+}
+

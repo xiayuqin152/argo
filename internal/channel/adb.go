@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -230,10 +231,18 @@ func Query(ctx context.Context, socket, req string) (string, error) {
 // same moment; when the close wins, the read sees net.ErrClosed and the
 // timeout or cancellation would otherwise be lost.
 func ctxIOError(ctx context.Context, err error) error {
-	if err == nil || ctx.Err() == nil {
-		return err
+	if err == nil {
+		return nil
 	}
-	return fmt.Errorf("%w（%v）", ctx.Err(), err)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("%w（%v）", ctxErr, err)
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		if dl, ok := ctx.Deadline(); ok && !time.Now().Before(dl) {
+			return fmt.Errorf("%w（%v）", context.DeadlineExceeded, err)
+		}
+	}
+	return err
 }
 
 // ServerVersion asks the adb server behind socket for host:version.

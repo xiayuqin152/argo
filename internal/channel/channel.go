@@ -56,6 +56,11 @@ type Mac interface {
 	RequestResult(ctx context.Context, op string, args any) (json.RawMessage, error)
 }
 
+type hostEpochMac interface {
+	RequestEpoch(ctx context.Context, op string, args any) (json.RawMessage, uint64, error)
+	HostEpoch() uint64
+}
+
 // Channel kinds.
 const (
 	FromMac = "from-mac" // dev machine → Mac service (unix socket here, optional TCP)
@@ -173,6 +178,10 @@ type live struct {
 	bytesIn  atomic.Int64
 	bytesOut atomic.Int64
 	cancel   context.CancelFunc
+	// readyEpoch is the Mac host epoch that confirmed channel.open for this
+	// channel, so a queued HostChanged(true) for that same host never demotes
+	// a channel already opened on it back to "restoring".
+	readyEpoch uint64
 	// refusedLog is when a refusal was last logged and how many came since:
 	// another user's process can retry at will, the log gets one line a minute.
 	refusedLog    time.Time
@@ -529,7 +538,13 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 				}
 				l.cancel = cancel
 				m.mu.Unlock()
-				if err := m.opts.Mac.Request(reopen, "channel.open", s); err != nil {
+				var reopenEpoch uint64
+				if em, ok := m.opts.Mac.(hostEpochMac); ok {
+					var err error
+					if _, reopenEpoch, err = em.RequestEpoch(reopen, "channel.open", s); err != nil {
+						return Info{}, err
+					}
+				} else if err := m.opts.Mac.Request(reopen, "channel.open", s); err != nil {
 					return Info{}, err
 				}
 				if err := reopen.Err(); err != nil {
@@ -537,6 +552,7 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 				}
 				m.mu.Lock()
 				l.info.State = "ready"
+				l.readyEpoch = reopenEpoch
 				info = m.snapshot(l)
 				m.mu.Unlock()
 			}
@@ -591,7 +607,16 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	}
 	actx, cancel := context.WithTimeout(ctx, announceWait)
 	announced = true
-	result, err := m.opts.Mac.RequestResult(actx, "channel.open", s)
+	var (
+		result    json.RawMessage
+		openEpoch uint64
+		err       error
+	)
+	if em, ok := m.opts.Mac.(hostEpochMac); ok {
+		result, openEpoch, err = em.RequestEpoch(actx, "channel.open", s)
+	} else {
+		result, err = m.opts.Mac.RequestResult(actx, "channel.open", s)
+	}
 	cancel()
 	if err != nil {
 		return fail(err)
@@ -616,6 +641,7 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 		return fail(errors.New("Argo 正在停止"))
 	}
 	l.info.State = "ready"
+	l.readyEpoch = openEpoch
 	m.mu.Unlock()
 	saveAttempted = true
 	if err := m.save(); err != nil {

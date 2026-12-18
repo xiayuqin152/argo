@@ -43,7 +43,8 @@ type host struct {
 	sentActivity     map[int64]bool         // guarded by wmu
 	pending          map[int64]*pendingCall // guarded by Hub.mu
 	done             chan struct{}
-	replaced         bool // guarded by Hub.mu
+	replaced         bool   // guarded by Hub.mu
+	epoch            uint64 // guarded by Hub.mu
 }
 
 // hostRequest is loomd → host.
@@ -154,6 +155,8 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	old := h.host
+	h.hostEpoch++
+	hs.epoch = h.hostEpoch
 	h.host = hs
 	h.lastHost = hs
 	if old != nil {
@@ -373,12 +376,15 @@ func (h *Hub) closeCallbacks() {
 
 func (h *Hub) notifyHostConnected(hs *host) {
 	if h.opts.HostChanged == nil {
-		h.waitCallbacks()
 		return
 	}
-	done := make(chan struct{})
-	h.enqueueCallback(hostCallback{kind: cbHostConnected, hs: hs, done: done})
-	<-done
+	h.mu.Lock()
+	mine := !h.closed && h.host == hs
+	h.mu.Unlock()
+	if !mine {
+		return
+	}
+	h.enqueueCallback(hostCallback{kind: cbHostConnected, hs: hs})
 }
 
 func (h *Hub) notifyHostDisconnected() {
@@ -597,7 +603,7 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 			if len(rep.Result) == 0 || string(rep.Result) == "null" {
 				rep.Result = json.RawMessage("{}")
 			}
-			return &Reply{Result: rep.Result, Effect: rep.Effect, Escalation: rep.Escalation}, nil
+			return &Reply{Result: rep.Result, Effect: rep.Effect, Escalation: rep.Escalation, hostEpoch: hs.epoch}, nil
 		case <-hs.done:
 			h.mu.Lock()
 			replaced := hs.replaced

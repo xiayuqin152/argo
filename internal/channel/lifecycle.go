@@ -126,6 +126,12 @@ func (m *Manager) UpdateStats(stats []Stats) {
 }
 
 func (m *Manager) HostChanged(connected bool) {
+	var epoch uint64
+	if connected {
+		if em, ok := m.opts.Mac.(hostEpochMac); ok {
+			epoch = em.HostEpoch()
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, l := range m.open {
@@ -133,8 +139,12 @@ func (m *Manager) HostChanged(connected bool) {
 			continue
 		}
 		if connected {
+			if epoch != 0 && l.info.State == "ready" && l.readyEpoch >= epoch {
+				continue
+			}
 			l.info.State = "restoring"
 		} else {
+			l.readyEpoch = 0
 			l.info.State = "disconnected"
 		}
 	}
