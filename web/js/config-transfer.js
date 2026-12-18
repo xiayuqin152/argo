@@ -273,20 +273,20 @@ function importDialog(state, fileLabel) {
         try {
           const result = await runImport({ ...state, hostApi }, choices);
           if (result?.changed) {
-            if (stillOnHost()) {
-              try { state.plans = await preview(hostApi, state.doc.machines[state.index]); if (stillOnHost()) fill(); } catch { /* keep the old list */ }
-              if (stillOnHost()) {
+            if (!disposed && stillOnHost()) {
+              try { state.plans = await preview(hostApi, state.doc.machines[state.index]); if (!disposed && stillOnHost()) fill(); } catch { /* keep the old list */ }
+              if (!disposed && stillOnHost()) {
                 err.textContent = result.changed;
                 return false;
               }
             }
             (ctl || dialogCtl)?.close(null);
             dispose();
-            toast('原主机配置导入未完成：' + result.changed, 'err');
+            toast((stillOnHost() ? '配置导入未完成：' : '原主机配置导入未完成：') + result.changed, 'err');
             return true;
           }
           if (result?.error) {
-            if (stillOnHost()) {
+            if (!disposed && stillOnHost()) {
               err.textContent = result.error;
               return false;
             }

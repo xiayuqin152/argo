@@ -148,3 +148,96 @@ test('main.js boot restore retires pageHostID events and emits host transition',
   assert.match(block, /setActiveHost\(restore\.hostID\)/);
   assert.match(block, /bus\.emit\('host',\s*restore\.hostID\)/);
 });
+
+test('config-transfer.js surfaces error toast on Host A -> Host B -> Host A round trip after dialog disposal', async () => {
+  const dom = createDOM();
+  const h = makeH(dom.document);
+  const bus = makeBus();
+  let currentHost = 'host-a';
+  let pendingImport = null;
+  const toasts = [];
+  const dialogs = [];
+  let pickedFile = null;
+
+  const origCreate = dom.document.createElement.bind(dom.document);
+  dom.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag === 'input') {
+      el.click = () => {
+        if ((el.type === 'file' || el.getAttribute?.('type') === 'file') && pickedFile) {
+          el.files = [pickedFile];
+          dom.dispatch(el, 'change');
+        }
+      };
+    }
+    return el;
+  };
+
+  const context = vm.createContext({
+    document: dom.document,
+    Blob, URL: { createObjectURL: () => 'blob:x', revokeObjectURL: noop },
+    Set, Map, Promise, Object, Array, String, Boolean, Number, Date, JSON,
+    setTimeout: () => 1, clearTimeout: noop,
+  });
+  const synth = (specifier, exportsObj) => new SyntheticModule(Object.keys(exportsObj), function () {
+    for (const [k, v] of Object.entries(exportsObj)) this.setExport(k, v);
+  }, { context, identifier: specifier });
+  const M = await import('../../js/config-transfer-model.js');
+  const stubMap = {
+    './time-text.js': { fullText: String },
+    './util.js': { h, store: { get: () => [], set: () => true, unreadable: () => false }, asset: String, ensureStylesheet: noop, bus },
+    './state.js': { app: { settings: { termFont: 14 } }, saveSettings: noop },
+    './api.js': {
+      apiFor: () => ({
+        health: async () => ({ host: 'HostA' }),
+        configPreview: async () => ({ sections: [{ id: 'roles', label: '角色', token: 't1', items: [{ key: 'coder', label: 'coder', status: 'new' }] }] }),
+        configImport: () => new Promise((resolve, reject) => { pendingImport = { resolve, reject }; }),
+      }),
+    },
+    './host-client.js': { activeHostID: () => currentHost },
+    './host-storage.js': { storageSlot: (p, id) => `${p}.${id}` },
+    './ui.js': {
+      modal: (options) => new Promise((resolve) => {
+        const ctl = { box: h('div'), background: false, close: (v) => { resolve(v); options.onDispose?.(v); } };
+        options.init?.(ctl);
+        dialogs.push({ ...options, ctl });
+        dom.document.body.append(options.body);
+      }),
+      toast: (msg, kind) => toasts.push([msg, kind]),
+      toastError: noop,
+    },
+    './bridge.js': { inNativeShell: () => false, post: () => false, shellHas: () => false, shellUpgradeToast: () => '', SHELL_CAP: {} },
+    './config-transfer-model.js': M,
+    './settings.js': { closeSettings: noop, openSettings: noop, settingsOpen: () => false },
+  };
+  const mod = new SourceTextModule(read('config-transfer.js'), { context, identifier: 'config-transfer.js' });
+  await mod.link(async (spec) => synth(spec, stubMap[spec]));
+  await mod.evaluate();
+
+  const fileDoc = M.buildFile({ page: { settings: { termFont: 16 }, agentRecent: [] }, machines: [{ name: 'HostA', host: 'HostA', sections: { roles: {} } }], now: new Date(0) });
+  pickedFile = { name: 'cfg.json', text: async () => JSON.stringify(fileDoc) };
+  const footer = mod.namespace.configTransferFooter();
+  const importBtn = [...footer.querySelectorAll('button')].find((b) => b.textContent === '导入配置…');
+  dom.dispatch(importBtn, 'click');
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(dialogs.length, 1);
+
+  const primary = dialogs[0].buttons.find((b) => b.primary);
+  const clickPromise = primary.onClick(dialogs[0].ctl);
+  await new Promise((r) => setImmediate(r));
+  assert.ok(pendingImport, 'configImport in flight');
+
+  // Switch Host A -> Host B (disposing the dialog via offHost) -> Host A while configImport is still in flight
+  currentHost = 'host-b';
+  bus.emit('host', 'host-b');
+  currentHost = 'host-a';
+  bus.emit('host', 'host-a');
+
+  // Reject with 409 config_changed
+  pendingImport.reject(Object.assign(new Error('配置已变化'), { status: 409, body: { code: 'config_changed' } }));
+  const ret = await clickPromise;
+  assert.equal(ret, true);
+  assert.equal(toasts.length, 1, 'must emit explicit error toast instead of silently swallowing into disposed dialog');
+  assert.match(toasts[0][0], /配置导入未完成：配置已变化/);
+  assert.equal(toasts[0][1], 'err');
+});
