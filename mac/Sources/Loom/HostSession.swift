@@ -16,9 +16,7 @@ final class HostSession {
     /// The window's browser tabs; nil while detached.
     private weak var tabs: BrowserTabsController?
     private var browserHost: BrowserHostConnection?
-    private lazy var domainCleanup = DomainCleanupConsumer(hostID: hostID) { [weak self] js in
-        self?.onEvaluate?(js)
-    }
+    private var domainCleanup: DomainCleanupConsumer?
 
     private var tunnel: Tunnel?
     private var connectTask: Task<Void, Never>?
@@ -782,7 +780,7 @@ final class HostSession {
                         self.core.transportOnline(port: self.localPort, token: token,
                                                   capabilities: self.core.capabilities)
                     }
-                    self.domainCleanup.drain(port: self.localPort, token: token)
+                    self.domainCleanupConsumer().drain(port: self.localPort, token: token)
                 }
                 self.core.markLinkUp()
                 self.pushConnection()
@@ -1037,9 +1035,18 @@ final class HostSession {
         browserHost?.retry()
     }
 
+    private func domainCleanupConsumer() -> DomainCleanupConsumer {
+        if let domainCleanup { return domainCleanup }
+        let consumer = DomainCleanupConsumer(hostID: hostID) { [weak self] js in
+            self?.onEvaluate?(js)
+        }
+        domainCleanup = consumer
+        return consumer
+    }
+
     func drainDomainCleanup() {
-        guard let token = core.token else { return }
-        domainCleanup.drain(port: localPort, token: token)
+        guard !stopped, let token = core.token else { return }
+        domainCleanupConsumer().drain(port: localPort, token: token)
     }
 
     // The page and its hosts can become ready in either order. Both operations
@@ -1215,7 +1222,7 @@ final class HostSession {
         supersededConnectTask = nil
         stopLocalMonitor()
         stopTunnel(forTermination: forTermination, timeout: timeout)
-        domainCleanup.stop()
+        domainCleanup?.shutdown()
         core.shutdown()
     }
 
@@ -1225,7 +1232,7 @@ final class HostSession {
     func disconnectByUser() {
         stopped = true
         disconnect()
-        domainCleanup.stop()
+        domainCleanup?.stop()
         core.disconnectedByUser()
         pushConnection()
     }
@@ -1244,7 +1251,7 @@ final class HostSession {
         supersededConnectTask = nil
         stopLocalMonitor()
         stopTunnel()
-        domainCleanup.stop()
+        domainCleanup?.shutdown()
         core.removed()
     }
 

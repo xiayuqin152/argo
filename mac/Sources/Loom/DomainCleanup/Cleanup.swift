@@ -8,35 +8,39 @@ import LoomKit
 final class DomainCleanupConsumer {
     private let hostID: UUID
     private let reply: (String) -> Void
-    private var task: Task<Void, Never>?
-    private var requested = false
-    private var connection: (port: Int, token: String)?
-    private let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = [:]; config.httpCookieStorage = nil; config.urlCache = nil
-        return URLSession(configuration: config)
-    }()
+    private var session: URLSession?
+    private lazy var coordinator = DomainCleanupDrainCoordinator(
+        work: { [weak self] port, token, isCurrent in
+            guard let self else { return }
+            try await self.consume(port: port, token: token, isCurrent: isCurrent)
+        },
+        onError: { [weak self] error in
+            guard let self else { return }
+            self.publish(["type": "domainCleanupState", "client": self.hostID.uuidString, "error": "Mac 清理待处理：\(error.localizedDescription)"])
+        },
+        onShutdown: { [weak self] in
+            self?.session?.invalidateAndCancel()
+            self?.session = nil
+        }
+    )
 
     init(hostID: UUID, reply: @escaping (String) -> Void) {
         self.hostID = hostID; self.reply = reply
     }
-    func stop() { task?.cancel(); requested = false; connection = nil }
-    func drain(port: Int, token: String) {
-        connection = (port, token)
-        requested = true
-        guard task == nil else { return }
-        task = Task { @MainActor in
-            defer { task = nil }
-            while requested && !Task.isCancelled {
-                requested = false
-                guard let current = connection else { return }
-                do { try await consume(port: current.port, token: current.token) }
-                catch {
-                    publish(["type": "domainCleanupState", "client": hostID.uuidString, "error": "Mac 清理待处理：\(error.localizedDescription)"])
-                }
-            }
-        }
+    func stop() { coordinator.stop() }
+    func shutdown() { coordinator.shutdown() }
+    func drain(port: Int, token: String) { coordinator.drain(port: port, token: token) }
+
+    private func activeSession() throws -> URLSession {
+        guard !coordinator.isClosed else { throw CancellationError() }
+        if let session { return session }
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]; config.httpCookieStorage = nil; config.urlCache = nil
+        let created = URLSession(configuration: config)
+        session = created
+        return created
     }
+
     private func request(port: Int, token: String, path: String, body: Data? = nil) async throws -> Data {
         guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else { throw LoomError.message("清理请求地址错误") }
         var request = URLRequest(url: url, timeoutInterval: 15)
@@ -46,17 +50,18 @@ final class DomainCleanupConsumer {
             request.setValue("http://127.0.0.1:\(port)", forHTTPHeaderField: "Origin")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await activeSession().data(for: request)
         guard let response = response as? HTTPURLResponse, response.statusCode == 200 else { throw LoomError.message("无法读写清理回执") }
         return data
     }
-    private func consume(port: Int, token: String) async throws {
+    private func consume(port: Int, token: String, isCurrent: @MainActor () -> Bool) async throws {
         let path = "/api/cleanup/mac?client=\(hostID.uuidString)"
         let state = try JSONDecoder().decode(DomainCleanupState.self, from: await request(port: port, token: token, path: path))
         let journal = DomainCleanupJournal(file: DomainCleanupJournal.file(host: hostID))
         var saved = try journal.load() // corruption fails explicitly, never replay deletion
         for scope in state.pending {
             try Task.checkCancellation()
+            guard isCurrent() else { throw CancellationError() }
             guard scope.isValid else { throw LoomError.message("服务端清理范围格式错误，未执行") }
             let receipt: DomainCleanupReceipt
             if let previous = saved[scope.id] { receipt = previous }
@@ -71,10 +76,14 @@ final class DomainCleanupConsumer {
                 try journal.save(saved)
             }
             try Task.checkCancellation()
+            guard isCurrent() else { throw CancellationError() }
             _ = try await request(port: port, token: token, path: "/api/cleanup/mac/ack", body: JSONEncoder().encode(receipt))
         }
+        try Task.checkCancellation()
+        guard isCurrent() else { return }
         let final = try await request(port: port, token: token, path: path)
         guard var detail = try JSONSerialization.jsonObject(with: final) as? [String: Any] else { throw LoomError.message("清理回执格式错误") }
+        guard isCurrent() else { return }
         detail["type"] = "domainCleanupState"; detail["client"] = hostID.uuidString
         publish(detail)
     }
