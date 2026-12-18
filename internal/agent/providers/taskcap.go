@@ -56,28 +56,29 @@ var (
 )
 
 type taskCapEntry struct {
-	dirID               string
-	id                  string // meta.ID (may differ from dirID or be "" if corrupt)
-	autonomy            string
-	ended               bool
-	checkActive         bool
-	checkConfirmable    bool
-	mutationActive      bool
-	pid                 int
-	processStart        string
-	runnerPID           int
-	runnerStart         string
-	mutationRunnerPID   int
-	mutationRunnerStart string
-	processOwnerPID     int
-	processOwnerStart   string
-	hasLevel            bool
-	level               int
-	run                 string
-	stamp               string
-	warningOrRO         bool
-	absent              bool
-	brokenErr           error
+	dirID                 string
+	id                    string // meta.ID (may differ from dirID or be "" if corrupt)
+	autonomy              string
+	ended                 bool
+	checkActive           bool
+	checkConfirmable      bool
+	mutationActive        bool
+	pid                   int
+	processStart          string
+	runnerPID             int
+	runnerStart           string
+	mutationRunnerPID     int
+	mutationRunnerStart   string
+	processOwnerPID       int
+	processOwnerStart     string
+	hasLevel              bool
+	level                 int
+	run                   string
+	stamp                 string
+	warningOrRO           bool
+	absent                bool
+	brokenErr             error
+	mutationMarkerUnswept bool
 }
 
 // taskCheckPIDAncestryActive reports an ended reported_done task whose runner
@@ -376,6 +377,7 @@ func probeTaskCapEntry(dir, dirID string, prev taskCapEntry, hasPrev, readOnly b
 		if hasPrev && !prev.absent && prev.brokenErr == nil && !prev.warningOrRO && prev.stamp != "" && prev.stamp == stamp && outsideTick {
 			if prev.ended && (prev.checkActive || prev.mutationActive) {
 				settled := prev
+				settled.mutationMarkerUnswept = false
 				changed := false
 				if settled.checkActive && (settled.runnerPID <= 0 || settled.runnerStart == "" || !taskProcessAlive(settled.runnerPID) || ProcessStart(settled.runnerPID) != settled.runnerStart) {
 					settled.checkActive = false
@@ -396,9 +398,11 @@ func probeTaskCapEntry(dir, dirID string, prev taskCapEntry, hasPrev, readOnly b
 					}
 				}
 			}
+			clean := prev
+			clean.mutationMarkerUnswept = false
 			return taskCapProbeResult{
-				entry:       prev,
-				keepReprobe: !prev.ended || prev.checkActive || prev.mutationActive || prev.checkConfirmable,
+				entry:       clean,
+				keepReprobe: !clean.ended || clean.checkActive || clean.mutationActive || clean.checkConfirmable,
 			}
 		}
 	}
@@ -622,20 +626,12 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 		prev, hasPrev := prevEntries[dirID]
 		res := probeTaskCapEntry(dir, dirID, prev, hasPrev, readOnly, now)
 		_, hadMarker := markerSet[dirID]
-		wasActive := hasPrev && prev.mutationActive
-		if (hadMarker || wasActive) && !res.dirMissing && !res.entry.absent && res.entry.brokenErr == nil && !res.entry.mutationActive {
-			if !readOnly {
-				if !sweepDeadTaskMutationMarker(dir, dirID) {
-					res.keepReprobe = true
-					unsweptMarkers = true
-				}
-			} else {
-				if hadMarker {
-					unsweptMarkers = true
-				}
-				if wasActive {
-					res.keepReprobe = true
-				}
+		needsSweep := hadMarker || (!needReadDir && hasPrev && (prev.mutationActive || prev.mutationMarkerUnswept))
+		if needsSweep && !res.dirMissing && !res.entry.mutationActive {
+			if res.entry.absent || res.entry.brokenErr != nil || readOnly || !sweepDeadTaskMutationMarker(dir, dirID) {
+				res.entry.mutationMarkerUnswept = true
+				res.keepReprobe = true
+				unsweptMarkers = true
 			}
 		}
 		results[dirID] = res
@@ -671,9 +667,13 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 			idx.opGen++
 			idx.entryGen[dirID] = idx.opGen
 		} else {
-			if _, exists := idx.entries[dirID]; !exists {
+			if existing, exists := idx.entries[dirID]; !exists {
 				idx.setEntryLocked(res.entry, true)
 			} else {
+				if res.entry.mutationMarkerUnswept && !existing.mutationMarkerUnswept {
+					existing.mutationMarkerUnswept = true
+					idx.entries[dirID] = existing
+				}
 				idx.reprobe[dirID] = struct{}{}
 			}
 		}
@@ -698,6 +698,10 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 			idx.dirStamp = ""
 			idx.dirValid = false
 		}
+		idx.dirGen++
+	} else if unsweptMarkers && idx.dirValid {
+		idx.dirStamp = ""
+		idx.dirValid = false
 		idx.dirGen++
 	}
 

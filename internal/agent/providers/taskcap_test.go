@@ -1589,3 +1589,115 @@ grep -q fixed 'impl/v?.txt'`
 	})
 	r.noLeftover(t, "xproc-mut")
 }
+
+func TestTaskCapMutationMarkerSweepConvergence(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	origGuard := taskDirMtimeGuard
+	origMetaGuard := taskMetaMtimeGuard
+	taskDirMtimeGuard = 0
+	taskMetaMtimeGuard = 0
+	t.Cleanup(func() {
+		taskDirMtimeGuard = origGuard
+		taskMetaMtimeGuard = origMetaGuard
+	})
+
+	sleeper := exec.Command("sleep", "60")
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = sleeper.Process.Kill()
+		_ = sleeper.Wait()
+	})
+	pid, start := sleeper.Process.Pid, ProcessStart(sleeper.Process.Pid)
+	done := time.Now().Add(-time.Minute).UTC()
+	writeTaskRecord(t, TaskMeta{
+		ID: "sweep-conv", ProtocolVersion: TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Profile: "Claude Code",
+		Autonomy: AutonomyReadonly, Status: TaskDone, Outcome: OutcomeReportedDone,
+		Created: done, Finished: &done, Workdir: t.TempDir(),
+		Mutation: &TaskMutation{State: MutationRunning, Command: "true", RunnerPID: pid, RunnerStart: start},
+	})
+	tasksDir, err := TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerPath := taskMutationMarkerPath(tasksDir, "sweep-conv")
+	if err := touchTaskMutationMarker(tasksDir, "sweep-conv"); err != nil {
+		t.Fatal(err)
+	}
+
+	var idx taskCapIndex
+	// 1. Warm index while mutation is alive -> dirValid=true, mutationActive=true.
+	if owners, _, err := idx.lookup(pid, true); err != nil || len(owners) != 1 {
+		t.Fatalf("alive lookup: owners=%+v err=%v", owners, err)
+	}
+	if !idx.dirValid {
+		t.Fatal("expected dirValid=true while runner alive")
+	}
+
+	// 2. Kill runner without removing marker and without changing TasksDir stamp (!needReadDir):
+	// a readOnly lookup observes exit first, keeps pending sweep, and invalidates dirValid;
+	// the following writable lookup sweeps .mutation-<id> and converges to O(1).
+	_ = sleeper.Process.Kill()
+	_ = sleeper.Wait()
+	if owners, _, err := idx.lookup(pid, true); err != nil || len(owners) != 0 {
+		t.Fatalf("readOnly post-crash lookup: owners=%+v err=%v", owners, err)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("readOnly lookup must not delete marker: %v", err)
+	}
+	if owners, _, err := idx.lookup(os.Getpid(), false); err != nil || len(owners) != 0 {
+		t.Fatalf("writable sweep lookup: owners=%+v err=%v", owners, err)
+	}
+	if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("writable lookup did not sweep dead marker: %v", err)
+	}
+	if !idx.dirValid || len(idx.reprobe) != 0 {
+		t.Fatalf("did not converge to O(1) after writable sweep: dirValid=%v reprobe=%v", idx.dirValid, idx.reprobe)
+	}
+
+	// 3. Normal completion (marker already gone on disk) observed by a readOnly-only index
+	// must converge to dirValid=true and empty reprobe in one readOnly lookup.
+	sleeper2 := exec.Command("sleep", "60")
+	if err := sleeper2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = sleeper2.Process.Kill()
+		_ = sleeper2.Wait()
+	})
+	pid2, start2 := sleeper2.Process.Pid, ProcessStart(sleeper2.Process.Pid)
+	writeTaskRecord(t, TaskMeta{
+		ID: "ro-normal", ProtocolVersion: TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Profile: "Claude Code",
+		Autonomy: AutonomyReadonly, Status: TaskDone, Outcome: OutcomeReportedDone,
+		Created: done, Finished: &done, Workdir: t.TempDir(),
+		Mutation: &TaskMutation{State: MutationRunning, Command: "true", RunnerPID: pid2, RunnerStart: start2},
+	})
+	if err := touchTaskMutationMarker(tasksDir, "ro-normal"); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-5 * time.Second)
+	if err := os.Chtimes(tasksDir, past, past); err != nil {
+		t.Fatal(err)
+	}
+	var roIdx taskCapIndex
+	if owners, _, err := roIdx.lookup(pid2, true); err != nil || len(owners) != 1 {
+		t.Fatalf("roIdx alive lookup: owners=%+v err=%v", owners, err)
+	}
+	_ = sleeper2.Process.Kill()
+	_ = sleeper2.Wait()
+	if err := os.Remove(taskMutationMarkerPath(tasksDir, "ro-normal")); err != nil {
+		t.Fatal(err)
+	}
+	if owners, _, err := roIdx.lookup(pid2, true); err != nil || len(owners) != 0 {
+		t.Fatalf("roIdx post-normal lookup: owners=%+v err=%v", owners, err)
+	}
+	if !roIdx.dirValid || len(roIdx.reprobe) != 0 {
+		t.Fatalf("readOnly normal completion did not converge to O(1): dirValid=%v reprobe=%v", roIdx.dirValid, roIdx.reprobe)
+	}
+}
