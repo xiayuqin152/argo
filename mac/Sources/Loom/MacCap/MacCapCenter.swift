@@ -83,6 +83,14 @@ final class MacCapCenter: NSObject, ObservableObject, NSMenuDelegate {
         return policy
     }
 
+    /// Read-only lookup for callers that must not materialize a default entry in
+    /// `policies` for a host that was already forgotten/removed.
+    func existingPolicy(_ host: UUID) -> MacCapHostPolicy? {
+        if let cached = policies[host] { return cached }
+        guard HostStore.shared.host(host) != nil else { return nil }
+        return policy(host)
+    }
+
     /// While the stored value is unreadable a change lives only in memory.
     private func persist(_ policy: MacCapHostPolicy, _ host: UUID) {
         if !policyStore.write(policy, host: host) { unreadablePolicies.insert(host) }
@@ -169,8 +177,9 @@ final class MacCapCenter: NSObject, ObservableObject, NSMenuDelegate {
 
     /// The connection ended: `session` grants go back to asking.
     func endSession(_ host: UUID) {
-        let next = MacCapPolicyEngine.endSession(policy(host))
-        guard next != policy(host) else { return }
+        guard let current = existingPolicy(host) else { return }
+        let next = MacCapPolicyEngine.endSession(current)
+        guard next != current else { return }
         objectWillChange.send()
         policies[host] = next
         persist(next, host)
@@ -207,7 +216,8 @@ final class MacCapCenter: NSObject, ObservableObject, NSMenuDelegate {
         bridges[host]?.stop()
         bridges[host] = nil
         policies.removeValue(forKey: host)
-        UserDefaults.standard.removeObject(forKey: MacCapPolicyStore.key(host))
+        unreadablePolicies.remove(host)
+        policyStore.remove(host)
         MacCapChannelService.revokeSaved(host: host)
         objectWillChange.send()
         refreshActivity()
@@ -229,19 +239,21 @@ final class MacCapCenter: NSObject, ObservableObject, NSMenuDelegate {
     /// `screenshot --copy` — land in the same audit log as `clip.set`.
     /// Contents are never recorded, only their size.
     func auditBrowserClipboard(_ host: UUID, caller: String, target: String, error: MacCapError?) {
+        guard let savedHost = HostStore.shared.host(host) else { return }
         let result: String
         switch error?.code {
         case nil: result = "ok"
         case .denied?, .disabled?: result = "denied"
         default: result = "error"
         }
-        let entry = MacCapAuditEntry(host: host.uuidString, hostName: HostStore.shared.host(host)?.displayName ?? "", caller: caller,
+        let entry = MacCapAuditEntry(host: host.uuidString, hostName: savedHost.displayName, caller: caller,
                                      terminal: nil, capability: MacCapability.clipboard.rawValue, op: "browser.screenshot.copy",
                                      target: String(target.prefix(300)), level: error == nil ? MacCapLevel.l0.rawValue : nil,
                                      via: error == nil ? "pasteboard" : nil, result: result, code: error?.code.rawValue,
                                      error: error?.message, escalated: false)
         let log = audit
-        Task.detached(priority: .utility) { try? log.append(entry) }
+        let expectedGeneration = log.generation(for: entry.host)
+        Task.detached(priority: .utility) { try? log.append(entry, expectedGeneration: expectedGeneration) }
     }
 
     // MARK: Activity

@@ -155,6 +155,13 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 	rv.OnAgentReply = func(run string, n review.Note) {
 		f.ui.Post(uibus.Event{Op: "review.replied", Run: run, Repo: n.Repo, Path: filepath.Join(n.Repo, filepath.FromSlash(n.Path)), Line: n.StartLine, Note: n.ID})
 	}
+	rv.CallerWorkspaces = func(ctx context.Context, req control.Request) ([]string, bool, error) {
+		s := f.srv.Load()
+		if s == nil {
+			return nil, true, errServerStarting
+		}
+		return s.ReviewCallerWorkspaces(ctx, req)
+	}
 	f.browser, err = browser.New(browser.Options{
 		Workspace:   func(ws string) error { _, e := store.Get(ws); return e },
 		Token:       func() string { return token },

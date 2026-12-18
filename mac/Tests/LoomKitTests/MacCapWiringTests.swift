@@ -221,4 +221,54 @@ final class MacCapWiringTests: XCTestCase {
         let relayWrite = try XCTUnwrap(perform.range(of: "runRelays[r.id] = relay"))
         XCTAssertLessThan(genGuard.lowerBound, relayWrite.lowerBound, "stale-generation task must not overwrite new generation's runRelays")
     }
+
+    func testHostDeletionSuppressesLateBridgeAuditAndPolicyRepopulation() throws {
+        let center = try LoomSource.read("MacCap/MacCapCenter.swift")
+        let existing = try LoomSource.slice(center, from: "func existingPolicy(", to: "private func persist(")
+        XCTAssertTrue(existing.contains("guard HostStore.shared.host(host) != nil else { return nil }"), existing)
+
+        let endSession = try LoomSource.slice(center, from: "func endSession(", to: "// MARK: Bridges")
+        XCTAssertTrue(endSession.contains("guard let current = existingPolicy(host) else { return }"), endSession)
+
+        let forget = try LoomSource.slice(center, from: "func forget(", to: "func stateJSON(")
+        XCTAssertTrue(forget.contains("unreadablePolicies.remove(host)"), forget)
+        XCTAssertTrue(forget.contains("policyStore.remove(host)"), forget)
+
+        let clipboardAudit = try LoomSource.slice(center, from: "func auditBrowserClipboard(", to: "// MARK: Activity")
+        XCTAssertTrue(clipboardAudit.contains("guard let savedHost = HostStore.shared.host(host) else { return }"), clipboardAudit)
+        XCTAssertTrue(clipboardAudit.contains("let expectedGeneration = log.generation(for: entry.host)"), clipboardAudit)
+        XCTAssertTrue(clipboardAudit.contains("log.append(entry, expectedGeneration: expectedGeneration)"), clipboardAudit)
+
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        let channelsInit = try LoomSource.slice(bridge, from: "private lazy var channels =", to: "private let session:")
+        XCTAssertTrue(channelsInit.contains("guard !stopped, let policy = center.existingPolicy(hostID)"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("guard let self, !self.stopped, let op = MacCapOp.named(action)"), channelsInit)
+
+        let ask = try LoomSource.slice(bridge, from: "private func ask(", to: "private struct Box")
+        XCTAssertTrue(ask.contains("guard !stopped, !Task.isCancelled, let current = center.existingPolicy(hostID)"), ask)
+        XCTAssertFalse(ask.contains("center.policy(hostID)"), "ask must not repopulate policies after stop/forget")
+
+        let execute = try LoomSource.slice(bridge, from: "private func execute(", to: "private func copyBrowserScreenshot(")
+        let firstCatch = try LoomSource.slice(execute, from: "} catch let error as MacCapError {", to: "center.begin()")
+        XCTAssertTrue(firstCatch.contains("guard !stopped else"), firstCatch)
+        XCTAssertTrue(firstCatch.contains("center.existingPolicy(hostID)"), firstCatch)
+        XCTAssertFalse(firstCatch.contains("center.policy(hostID)"), firstCatch)
+
+        let secondCatch = try LoomSource.slice(execute, from: "let (result, effect) = try await perform(", to: "\n    }\n")
+        XCTAssertTrue(secondCatch.contains("guard !stopped else"), secondCatch)
+        XCTAssertTrue(secondCatch.contains("center.existingPolicy(hostID)"), secondCatch)
+        XCTAssertFalse(secondCatch.contains("center.policy(hostID)"), secondCatch)
+
+        let record = try LoomSource.slice(bridge, from: "private func record(", to: "static func auditTarget(")
+        XCTAssertTrue(record.contains("guard !stopped, let savedHost = HostStore.shared.host(hostID) else { return }"), record)
+        XCTAssertTrue(record.contains("let expectedGeneration = log.generation(for: entry.host)"), record)
+        XCTAssertTrue(record.contains("log.append(entry, expectedGeneration: expectedGeneration)"), record)
+
+        let pair = try LoomSource.slice(bridge, from: "private func authorizePairRecord(", to: "private func filePolicy()")
+        XCTAssertFalse(pair.contains("center.policy(hostID)"), "authorizePairRecord must use existingPolicy")
+
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let clip = try LoomSource.slice(auto, from: "private func clipboardAllowed(", to: "private func visibleBoxes(")
+        XCTAssertTrue(clip.contains("center.existingPolicy(tabs.hostID)"), clip)
+    }
 }

@@ -56,6 +56,12 @@ type Mac interface {
 	RequestResult(ctx context.Context, op string, args any) (json.RawMessage, error)
 }
 
+type hostEpochMac interface {
+	RequestEpoch(ctx context.Context, op string, args any) (json.RawMessage, uint64, error)
+	CurrentHostEpoch() (epoch uint64, connected bool)
+	ActiveCallbackEpoch() uint64
+}
+
 // Channel kinds.
 const (
 	FromMac = "from-mac" // dev machine → Mac service (unix socket here, optional TCP)
@@ -173,6 +179,11 @@ type live struct {
 	bytesIn  atomic.Int64
 	bytesOut atomic.Int64
 	cancel   context.CancelFunc
+	opening  bool // true only while openLocked is initially announcing a new channel
+	// stateEpoch is the highest Mac host epoch that authoritatively confirmed or
+	// reported l.info.State, preventing queued HostChanged(true) or late older-epoch
+	// open completions from regressing state already reported by the current host.
+	stateEpoch uint64
 	// refusedLog is when a refusal was last logged and how many came since:
 	// another user's process can retry at will, the log gets one line a minute.
 	refusedLog    time.Time
@@ -522,23 +533,75 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 				}
 				reopen, cancel := context.WithTimeout(ctx, announceWait)
 				defer cancel()
+				revokeCtx, revokeCancel := context.WithCancel(context.Background())
+				defer revokeCancel()
+				stopRevoke := context.AfterFunc(revokeCtx, cancel)
+				defer stopRevoke()
 				m.mu.Lock()
 				if m.closed {
 					m.mu.Unlock()
 					return Info{}, errors.New("Argo 正在停止")
 				}
-				l.cancel = cancel
-				m.mu.Unlock()
-				if err := m.opts.Mac.Request(reopen, "channel.open", s); err != nil {
-					return Info{}, err
-				}
-				if err := reopen.Err(); err != nil {
+				if m.open[s.Name] != l {
+					m.mu.Unlock()
 					return Info{}, control.Disconnected("通道授权已撤销")
 				}
+				l.cancel = revokeCancel
+				m.mu.Unlock()
+				rollbackRevoked := func() {
+					m.mu.Lock()
+					revoked := !m.closed && m.open[s.Name] != l
+					m.mu.Unlock()
+					if revoked && m.opts.Mac != nil {
+						rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+						_ = m.opts.Mac.Request(rbCtx, "channel.close", map[string]string{"name": s.Name})
+						rbCancel()
+					}
+				}
+				var (
+					reopenEpoch uint64
+					err         error
+				)
+				if em, ok := m.opts.Mac.(hostEpochMac); ok {
+					_, reopenEpoch, err = em.RequestEpoch(reopen, "channel.open", s)
+				} else {
+					err = m.opts.Mac.Request(reopen, "channel.open", s)
+				}
+				if err != nil {
+					m.mu.Lock()
+					closed := m.closed
+					revoked := !closed && (m.open[s.Name] != l || revokeCtx.Err() != nil)
+					m.mu.Unlock()
+					rollbackRevoked()
+					if closed {
+						return Info{}, errors.New("Argo 正在停止")
+					}
+					if revoked {
+						return Info{}, control.Disconnected("通道授权已撤销")
+					}
+					return Info{}, err
+				}
 				m.mu.Lock()
-				l.info.State = "ready"
+				if m.closed {
+					m.mu.Unlock()
+					return Info{}, errors.New("Argo 正在停止")
+				}
+				if m.open[s.Name] != l || revokeCtx.Err() != nil {
+					needClose := m.open[s.Name] != l
+					m.mu.Unlock()
+					if needClose && m.opts.Mac != nil {
+						rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+						_ = m.opts.Mac.Request(rbCtx, "channel.close", map[string]string{"name": s.Name})
+						rbCancel()
+					}
+					return Info{}, control.Disconnected("通道授权已撤销")
+				}
+				m.setOpenedStateLocked(l, reopenEpoch)
 				info = m.snapshot(l)
 				m.mu.Unlock()
+				if err := ctx.Err(); err != nil {
+					return Info{}, err
+				}
 			}
 			return info, nil
 		}
@@ -548,7 +611,7 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 		m.mu.Unlock()
 		return Info{}, usage("最多同时开 %d 条通道", maxChannels)
 	}
-	l := &live{info: Info{Spec: s, Created: time.Now().UTC(), State: "opening"}, conns: map[net.Conn]struct{}{}, stop: make(chan struct{}), preparedTCP: prepared}
+	l := &live{info: Info{Spec: s, Created: time.Now().UTC(), State: "opening"}, opening: true, conns: map[net.Conn]struct{}{}, stop: make(chan struct{}), preparedTCP: prepared}
 	prepared = nil
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -560,6 +623,7 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	fail := func(err error) (Info, error) {
 		m.mu.Lock()
 		closed := m.closed
+		l.opening = false
 		if m.open[s.Name] == l {
 			delete(m.open, s.Name)
 		}
@@ -591,7 +655,16 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	}
 	actx, cancel := context.WithTimeout(ctx, announceWait)
 	announced = true
-	result, err := m.opts.Mac.RequestResult(actx, "channel.open", s)
+	var (
+		result    json.RawMessage
+		openEpoch uint64
+		err       error
+	)
+	if em, ok := m.opts.Mac.(hostEpochMac); ok {
+		result, openEpoch, err = em.RequestEpoch(actx, "channel.open", s)
+	} else {
+		result, err = m.opts.Mac.RequestResult(actx, "channel.open", s)
+	}
 	cancel()
 	if err != nil {
 		return fail(err)
@@ -615,7 +688,12 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 		m.mu.Unlock()
 		return fail(errors.New("Argo 正在停止"))
 	}
-	l.info.State = "ready"
+	if m.open[s.Name] != l || ctx.Err() != nil {
+		m.mu.Unlock()
+		return fail(&control.Error{Msg: "通道打开已取消（权限已撤销或调用方断开）", Code: control.CodeDisconnected})
+	}
+	l.opening = false
+	m.setOpenedStateLocked(l, openEpoch)
 	m.mu.Unlock()
 	saveAttempted = true
 	if err := m.save(); err != nil {
@@ -627,12 +705,35 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	return m.snapshot(l), nil
 }
 
+func (m *Manager) setOpenedStateLocked(l *live, openEpoch uint64) {
+	if em, ok := m.opts.Mac.(hostEpochMac); ok {
+		curEpoch, liveHost := em.CurrentHostEpoch()
+		if !liveHost {
+			l.stateEpoch = 0
+			l.info.State = "disconnected"
+			return
+		}
+		if curEpoch > openEpoch {
+			if l.stateEpoch >= curEpoch && (l.info.State == "ready" || l.info.State == "error") {
+				return
+			}
+			if openEpoch > l.stateEpoch {
+				l.stateEpoch = openEpoch
+			}
+			l.info.State = "restoring"
+			return
+		}
+	}
+	l.stateEpoch = openEpoch
+	l.info.State = "ready"
+}
+
 // Close ends a channel: listeners and live connections close and the
 // socket is removed at once; the Mac is told when it is connected.
 func (m *Manager) Close(ctx context.Context, name string) error {
 	m.mu.Lock()
 	pending := m.open[name]
-	opening := pending != nil && pending.info.State == "opening"
+	opening := pending != nil && pending.opening
 	if pending != nil && pending.cancel != nil {
 		pending.cancel()
 	}

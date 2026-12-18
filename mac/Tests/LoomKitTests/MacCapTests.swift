@@ -1271,6 +1271,51 @@ final class MacCapAuditTests: XCTestCase {
         // Removing a host that never wrote a log is not an error.
         XCTAssertNoThrow(try log.remove(host: "never-written"))
     }
+
+    func testStaleExpectedGenerationCannotResurrectRemovedHostLog() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("loom-audit-gen-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = MacCapAuditLog(directory: dir, maxBytes: 1200, keep: 2)
+
+        try log.append(entry(1, host: "gone"))
+        try log.append(entry(1, host: "keep"))
+        let staleGoneGen = log.generation(for: "gone")
+        let keepGen = log.generation(for: "keep")
+
+        try log.remove(host: "gone")
+
+        XCTAssertEqual(log.generation(for: "gone"), staleGoneGen &+ 1)
+        XCTAssertEqual(log.generation(for: "keep"), keepGen)
+
+        // A detached append queued before host deletion must not recreate the removed log.
+        try log.append(entry(2, host: "gone"), expectedGeneration: staleGoneGen)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: log.fileURL(host: "gone").path))
+        XCTAssertTrue(log.recent(host: "gone").isEmpty)
+
+        // Another host's queued append at its unchanged generation still succeeds.
+        try log.append(entry(2, host: "keep"), expectedGeneration: keepGen)
+        XCTAssertEqual(log.recent(host: "keep").count, 2)
+
+        // Sanitized host keys share the same generation table as fileURL.
+        let specialGen = log.generation(for: "a/b")
+        try log.remove(host: "a:b")
+        try log.append(entry(3, host: "a/b"), expectedGeneration: specialGen)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: log.fileURL(host: "a/b").path))
+
+        // A fresh generation captured after removal allows subsequent writes.
+        let freshGen = log.generation(for: "gone")
+        try log.append(entry(4, host: "gone"), expectedGeneration: freshGen)
+        XCTAssertEqual(log.recent(host: "gone").map(\.caller), ["agent:r4"])
+
+        // Dropping a stale write before any directory exists does not even create the directory.
+        let emptyDir = FileManager.default.temporaryDirectory.appendingPathComponent("loom-audit-empty-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: emptyDir) }
+        let emptyLog = MacCapAuditLog(directory: emptyDir)
+        let preDeleteGen = emptyLog.generation(for: "never-written")
+        try emptyLog.remove(host: "never-written")
+        try emptyLog.append(entry(5, host: "never-written"), expectedGeneration: preDeleteGen)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: emptyDir.path))
+    }
 }
 
 final class MacCapProtocolTests: XCTestCase {
@@ -1742,6 +1787,34 @@ final class MacCapKillSwitchTests: XCTestCase {
         XCTAssertTrue(all.contains("policyStore.storedHosts()"), "not only the hosts the list can read")
         let off = try XCTUnwrap(all.range(of: "policyStore.switchOffUnreadable(host)"), "unreadable values are stored off")
         XCTAssertLessThan(off.lowerBound, try XCTUnwrap(all.range(of: "setEnabled(false, for: host)")).lowerBound)
+    }
+
+    func testPolicyStoreRemoveDeletesPolicyAndAllCorruptBackupsForOneHostOnly() throws {
+        let suite = "maccap-policy-remove-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacCapPolicyStore(defaults: defaults, diagnostics: ShellDiagnostics())
+        let gone = UUID(), keep = UUID()
+        let goneKey = MacCapPolicyStore.key(gone), keepKey = MacCapPolicyStore.key(keep)
+
+        XCTAssertTrue(store.write(MacCapHostPolicy(enabled: false), host: gone))
+        defaults.set(Data("corrupt1".utf8), forKey: goneKey + ".corrupt")
+        defaults.set(Data("corrupt2".utf8), forKey: goneKey + ".corrupt-1700000000")
+        defaults.set(Data("corrupt3".utf8), forKey: goneKey + ".corrupt-1700000001")
+
+        XCTAssertTrue(store.write(MacCapHostPolicy(enabled: true), host: keep))
+        defaults.set(Data("keep-corrupt".utf8), forKey: keepKey + ".corrupt")
+
+        store.remove(gone)
+
+        XCTAssertEqual(store.read(gone), .absent)
+        XCTAssertNil(defaults.object(forKey: goneKey))
+        XCTAssertNil(defaults.object(forKey: goneKey + ".corrupt"))
+        XCTAssertNil(defaults.object(forKey: goneKey + ".corrupt-1700000000"))
+        XCTAssertNil(defaults.object(forKey: goneKey + ".corrupt-1700000001"))
+
+        XCTAssertEqual(store.read(keep), .stored(MacCapHostPolicy(enabled: true)))
+        XCTAssertEqual(defaults.data(forKey: keepKey + ".corrupt"), Data("keep-corrupt".utf8))
     }
 }
 

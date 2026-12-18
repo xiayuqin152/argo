@@ -52,6 +52,7 @@ class LaunchPane {
     this.info = { cwd: records.bound(this.hostID).get(leaf.id)?.cwd || leaf.cwd || '' };
     this.phase = null;
     this.busy = false;
+    this.disposed = false;
     this.timer = 0;
     this.unwatch = null;
     this.logoEl = h('span.launch-logo');
@@ -80,6 +81,8 @@ class LaunchPane {
   // Agent is being started — it will take this slot).
   beforeClose() { return this.gone ? true : this.requestCancel(); }
   dispose() {
+    this.disposed = true;
+    this.watching = '';
     clearInterval(this.timer);
     this.timer = 0;
     this.unwatch?.();
@@ -90,6 +93,7 @@ class LaunchPane {
   }
 
   render() {
+    if (this.disposed) return;
     const v = this.view();
     this.info.cwd = v.cwd || this.info.cwd;
     this.nameEl.textContent = this.label();
@@ -177,7 +181,7 @@ class LaunchPane {
     if (!want) return;
     const hostID = this.hostID;
     this.unwatch = watchSetup(want, (st) => {
-      if (!hostFocused(hostID)) return;
+      if (this.disposed || !hostFocused(hostID)) return;
       const hostRecords = records.bound(hostID);
       const cur = hostRecords.get(this.id);
       if (!cur || this.phase !== 'waiting') return;
@@ -221,18 +225,18 @@ class LaunchPane {
         if (hostFocused(hostID)) dropLaunch(this.id);
         return;
       }
-      if (hostFocused(hostID)) this.errEl.textContent = (kind === 'skip' ? '启动失败：' : '重试失败：') + e.message;
+      if (!this.disposed && hostFocused(hostID)) this.errEl.textContent = (kind === 'skip' ? '启动失败：' : '重试失败：') + e.message;
     } finally {
       this.busy = false;
     }
-    if (hostFocused(hostID) && (this.el.isConnected || hostRecords.has(this.id))) this.render();
+    if (!this.disposed && hostFocused(hostID) && (this.el.isConnected || hostRecords.has(this.id))) this.render();
   }
   // Every 取消启动 (buttons, pane ✕, tab ✕) is one path: closePane →
   // beforeClose → requestCancel.
   cancel() { return closePane(this.key, { ask: false }); }
   // true when the launch no longer exists (cancelled now, or gone already).
   async requestCancel() {
-    if (this.busy) return false;
+    if (this.busy || this.disposed) return false;
     const hostID = this.hostID;
     const hostRecords = records.bound(hostID);
     const curWs = hostRecords.get(this.id)?.ws || app.wsId;
@@ -244,7 +248,7 @@ class LaunchPane {
     catch (e) {
       if (!(e instanceof ApiError && e.status === 404)) {
         this.busy = false;
-        if (!hostFocused(hostID)) return false;
+        if (this.disposed || !hostFocused(hostID)) return false;
         const msg = e instanceof ApiError && e.body?.code === 'launch_launching'
           ? '没有取消：Agent 正在启动，启动后会出现在这个标签里'
           : '取消失败：' + e.message;

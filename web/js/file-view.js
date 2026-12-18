@@ -51,6 +51,22 @@ bus.on('hosts-removed', (ids) => {
     if (gone.has(file.hostID)) textDrafts.delete(key);
   }
 });
+bus.on('workspace-deleted', ({ hostID, wsID } = {}) => {
+  if (!wsID) return;
+  const targetHost = hostID || activeHostID();
+  for (const [key, { file }] of textDrafts) {
+    if (file.ws === wsID && file.hostID === targetHost) textDrafts.delete(key);
+  }
+});
+function pruneDraftWorkspaces(hostID, workspaces) {
+  if (!hostID || !Array.isArray(workspaces)) return;
+  const present = new Set(workspaces.map((w) => w.id));
+  for (const [key, { file }] of textDrafts) {
+    if (file.hostID === hostID && file.ws && !present.has(file.ws)) textDrafts.delete(key);
+  }
+}
+bus.on('workspace-lists', () => pruneDraftWorkspaces(activeHostID(), app.workspaces));
+bus.on('workspace-list-read', ({ hostID, workspaces } = {}) => pruneDraftWorkspaces(hostID, workspaces));
 function liveSiblings(draftKey, exclude = null) {
   const out = [];
   for (const group of allPanes()) {

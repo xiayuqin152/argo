@@ -42,6 +42,10 @@ type Service struct {
 	// OnAgentReply is told when an Agent answers a note through `loomd review
 	// reply` (WF-08: the page notes it once on that Agent's pane head).
 	OnAgentReply func(run string, n Note)
+	// CallerWorkspaces resolves the allowed workspace IDs for a control call.
+	// bound=false marks an unrestricted plain user caller; bound=true confines
+	// the call to the returned workspace IDs.
+	CallerWorkspaces func(context.Context, control.Request) ([]string, bool, error)
 
 	hub hub
 
@@ -1073,6 +1077,86 @@ func (s *Service) runWorkspace(run string) (workspace.Workspace, bool, error) {
 		return workspace.Workspace{}, false, fmt.Errorf("无法读取 Agent 所属的 Argo 工作区：%w", err)
 	}
 	return ws, true, nil
+}
+
+// callerWorkspaces resolves the workspaces a control caller is allowed to
+// access. Plain user callers return (nil, false, nil); Agent callers return a
+// non-empty allowed workspace list with bound=true, or fail closed.
+func (s *Service) callerWorkspaces(ctx context.Context, req control.Request) ([]workspace.Workspace, bool, error) {
+	if s.CallerWorkspaces != nil {
+		ids, bound, err := s.CallerWorkspaces(ctx, req)
+		if err != nil {
+			return nil, true, err
+		}
+		if !bound {
+			return nil, false, nil
+		}
+		if len(ids) == 0 {
+			return nil, true, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+		}
+		out := make([]workspace.Workspace, 0, len(ids))
+		seen := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			ws, err := s.WS.Get(id)
+			if err != nil {
+				return nil, true, fmt.Errorf("无法读取 Agent 所属的 Argo 工作区：%w", err)
+			}
+			out = append(out, ws)
+		}
+		if len(out) == 0 {
+			return nil, true, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+		}
+		return out, true, nil
+	}
+	scopeRun := firstNonEmpty(req.Run, req.TaskRun)
+	if scopeRun != "" {
+		ws, bound, err := s.runWorkspace(scopeRun)
+		if err != nil {
+			return nil, true, err
+		}
+		if bound {
+			return []workspace.Workspace{ws}, true, nil
+		}
+		if req.Agent {
+			return nil, true, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+		}
+		return nil, false, nil
+	}
+	if req.Agent || req.Task != "" {
+		return nil, true, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+	}
+	return nil, false, nil
+}
+
+// findWorkspaceForRequest picks the workspace and repository top level for a
+// control request, confining bound callers to their verified workspaces.
+func (s *Service) findWorkspaceForRequest(ctx context.Context, req control.Request, path string) (workspace.Workspace, string, error) {
+	allowed, bound, err := s.callerWorkspaces(ctx, req)
+	if err != nil {
+		return workspace.Workspace{}, "", asControlFailed(err)
+	}
+	if bound {
+		for _, ws := range allowed {
+			if top, err := repoIn(ws, path); err == nil {
+				return ws, top, nil
+			}
+		}
+		return workspace.Workspace{}, "", usage("该路径不在 Agent 所属的 Argo 工作区内：" + path)
+	}
+	list, err := s.WS.List()
+	if err != nil {
+		return workspace.Workspace{}, "", asControlFailed(err)
+	}
+	for _, ws := range list {
+		if top, err := repoIn(ws, path); err == nil {
+			return ws, top, nil
+		}
+	}
+	return workspace.Workspace{}, "", usage("该路径不在任何 Argo 工作区内：" + path)
 }
 
 // findWorkspace picks the workspace for an agent CLI call: the run's own

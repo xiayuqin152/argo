@@ -955,3 +955,147 @@ func TestOpenMRSelectsSourceBranchWorktreeDespiteSameNamedTag(t *testing.T) {
 		t.Fatalf("openMR selected %q, want feature worktree %q (main=%q)", opened.Repo, wt, mainCheckout)
 	}
 }
+
+func TestControlCallerWorkspacesIsolation(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	f := &fakeMR{on: true}
+	e.svc.MR = f
+
+	// Second workspace sharing e.repo (Shared Project) and third isolated workspace wsB.
+	rootA, err := workspace.MakeRoot(e.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsA2, err := workspacetest.Create(e.svc.WS, "wsA-shared", []workspace.Root{rootA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoB := newRepo(t, filepath.Join(e.base, "home/repos/other/main"))
+	rootB, err := workspace.MakeRoot(repoB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsB, err := workspacetest.Create(e.svc.WS, "wsB", []workspace.Root{rootB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := filepath.Join(e.base, "home/outside")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	run(t, e.repo, "remote", "add", "origin", "git@git.example.com:g/rA.git")
+	run(t, repoB, "remote", "add", "origin", "git@git.example.com:g/rB.git")
+	f.head = run(t, repoB, "rev-parse", "HEAD")
+
+	nA, err := e.svc.createNote(ctx, e.ws, e.repo, NewNote{Path: "src/app.go", StartLine: 1, EndLine: 1, Body: "note in wsA"}, AuthorUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nB, err := e.svc.createNote(ctx, wsB, repoB, NewNote{Path: "src/app.go", StartLine: 1, EndLine: 1, Body: "note in wsB"}, AuthorUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var opened []Event
+	e.svc.Open = func(_ context.Context, _ control.Request, ev Event) error {
+		opened = append(opened, ev)
+		return nil
+	}
+
+	var (
+		scopeIDs   []string
+		scopeBound bool
+		scopeErr   error
+	)
+	e.svc.CallerWorkspaces = func(_ context.Context, _ control.Request) ([]string, bool, error) {
+		return scopeIDs, scopeBound, scopeErr
+	}
+	startControl(t, e.svc)
+	t.Setenv("LOOM_RUN_ID", "")
+
+	// 1. Bound caller scoped to [wsA, wsA2] (e.g., standalone task in Shared Project):
+	//    foreign wsB is rejected across list, open (repo & MR+fetch), and reply.
+	scopeIDs, scopeBound, scopeErr = []string{e.ws.ID, wsA2.ID}, true, nil
+
+	var list []Note
+	if err := control.Call(ctx, MethodList, ListParams{CWD: e.repo, Repo: repoB}, &list); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("cross-ws review.list err = %v (code %d), want CodeUsage", err, control.ExitCode(err))
+	}
+	if err := control.Call(ctx, MethodList, ListParams{CWD: e.repo}, &list); err != nil || len(list) != 1 || list[0].ID != nA.ID {
+		t.Fatalf("same-ws review.list = (%+v, %v), want [%s]", list, err, nA.ID)
+	}
+
+	if err := control.Call(ctx, MethodOpen, OpenParams{CWD: e.repo, Repo: repoB}, nil); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("cross-ws review.open err = %v (code %d), want CodeUsage", err, control.ExitCode(err))
+	}
+	if err := control.Call(ctx, MethodOpen, OpenParams{CWD: e.repo, Repo: repoB, MR: "g/rB!7", Fetch: true}, nil); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("cross-ws review.open --mr err = %v (code %d), want CodeUsage", err, control.ExitCode(err))
+	}
+	if len(opened) != 0 {
+		t.Fatalf("rejected cross-ws review.open emitted events: %+v", opened)
+	}
+	var openRes OpenResult
+	if err := control.Call(ctx, MethodOpen, OpenParams{CWD: e.repo}, &openRes); err != nil || openRes.WS != e.ws.ID {
+		t.Fatalf("same-ws review.open = (%+v, %v), want WS=%s", openRes, err, e.ws.ID)
+	}
+
+	chB, cancelB := e.svc.hub.subscribe(wsB.ID)
+	defer cancelB()
+	if err := control.Call(ctx, MethodReply, ReplyParams{ID: nB.ID, Body: "injected"}, nil); control.ExitCode(err) != control.CodeFailed {
+		t.Fatalf("cross-ws review.reply err = %v (code %d), want CodeFailed", err, control.ExitCode(err))
+	}
+	if stored, err := e.svc.Notes.Get(nB.ID); err != nil || len(stored.Messages) != 1 {
+		t.Fatalf("cross-ws review.reply mutated noteB: %+v %v", stored, err)
+	}
+	select {
+	case ev := <-chB:
+		t.Fatalf("cross-ws review.reply emitted SSE to wsB: %+v", ev)
+	default:
+	}
+	if err := control.Call(ctx, MethodReply, ReplyParams{ID: nA.ID, Body: "ok-in-wsA"}, nil); err != nil {
+		t.Fatalf("same-ws review.reply failed: %v", err)
+	}
+
+	// 2. Bound caller scoped to [wsB] opening MR from outsideDir must NOT fall back to list[0] (e.ws).
+	scopeIDs, scopeBound, scopeErr = []string{wsB.ID}, true, nil
+	openRes = OpenResult{}
+	if err := control.Call(ctx, MethodOpen, OpenParams{CWD: outsideDir, MR: "g/rA!9"}, &openRes); err != nil {
+		t.Fatalf("bound wsB MR open from outsideDir failed: %v", err)
+	}
+	if openRes.WS != wsB.ID || openRes.Repo != "" {
+		t.Fatalf("bound wsB MR open = %+v, want WS=%s Repo='' (must not fall back to list[0])", openRes, wsB.ID)
+	}
+
+	// 3. Fail-closed error from CallerWorkspaces rejects list, open, and reply.
+	scopeIDs, scopeBound, scopeErr = nil, true, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+	if err := control.Call(ctx, MethodList, ListParams{CWD: e.repo}, nil); control.ExitCode(err) != control.CodeFailed {
+		t.Fatalf("unbound agent list = %v, want CodeFailed", err)
+	}
+	if err := control.Call(ctx, MethodOpen, OpenParams{CWD: e.repo}, nil); control.ExitCode(err) != control.CodeFailed {
+		t.Fatalf("unbound agent open = %v, want CodeFailed", err)
+	}
+	if err := control.Call(ctx, MethodReply, ReplyParams{ID: nA.ID, Body: "nope"}, nil); control.ExitCode(err) != control.CodeFailed {
+		t.Fatalf("unbound agent reply = %v, want CodeFailed", err)
+	}
+
+	// 4. Plain user caller (bound=false) remains unrestricted across workspaces.
+	scopeIDs, scopeBound, scopeErr = nil, false, nil
+	list = nil
+	if err := control.Call(ctx, MethodList, ListParams{CWD: e.repo, Repo: repoB}, &list); err != nil || len(list) != 1 || list[0].ID != nB.ID {
+		t.Fatalf("plain user review.list(repoB) = (%+v, %v), want [%s]", list, err, nB.ID)
+	}
+	if err := control.Call(ctx, MethodReply, ReplyParams{ID: nB.ID, Body: "user-ok"}, nil); err != nil {
+		t.Fatalf("plain user review.reply(noteB) failed: %v", err)
+	}
+
+	// 5. Even without CallerWorkspaces wired, req.Agent=true with no run fails closed.
+	e.svc.CallerWorkspaces = nil
+	if _, err := e.svc.ctlList(ctx, control.Request{Agent: true}, ListParams{CWD: e.repo}); control.ExitCode(err) != control.CodeFailed {
+		t.Fatalf("unwired Agent ctlList = %v, want CodeFailed", err)
+	}
+	if _, err := e.svc.ctlOpen(ctx, control.Request{Agent: true}, OpenParams{CWD: e.repo}); control.ExitCode(err) != control.CodeFailed {
+		t.Fatalf("unwired Agent ctlOpen = %v, want CodeFailed", err)
+	}
+}

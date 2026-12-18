@@ -864,57 +864,98 @@ func isHexHash(s string) bool {
 	return true
 }
 
+// baseCommitCandidates returns the peeled commit specs for ref in precedence
+// order: local branch, remote-tracking ref, then bare ref, so a same-named tag
+// cannot shadow a branch or remote base. Explicit full refs (refs/...) and
+// HEAD are resolved as given.
+func baseCommitCandidates(ref string) []string {
+	if ref == "" {
+		return nil
+	}
+	if ref == "HEAD" || strings.HasPrefix(ref, "refs/") {
+		return []string{ref + "^{commit}"}
+	}
+	return []string{
+		"refs/heads/" + ref + "^{commit}",
+		"refs/remotes/" + ref + "^{commit}",
+		ref + "^{commit}",
+	}
+}
+
+// resolveBaseCommit resolves ref to a commit hash, preferring local branches
+// and remote-tracking refs over same-named tags.
+func resolveBaseCommit(ctx context.Context, repo, ref string) string {
+	for _, spec := range baseCommitCandidates(ref) {
+		if commit, err := gitTrim(ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", spec); err == nil && isHexHash(commit) {
+			return commit
+		}
+	}
+	return ""
+}
+
 func batchResolveCommits(ctx context.Context, repo string, bases []string) map[string]string {
 	out := make(map[string]string, len(bases))
 	if len(bases) == 0 {
 		return out
 	}
-	resolveSingle := func(b string) {
-		if commit, err := gitTrim(ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", b+"^{commit}"); err == nil && commit != "" {
-			out[b] = commit
-		} else {
-			out[b] = ""
-		}
-	}
 	if len(bases) == 1 {
-		resolveSingle(bases[0])
+		out[bases[0]] = resolveBaseCommit(ctx, repo, bases[0])
 		return out
 	}
-	var batchable []string
+	type batchItem struct {
+		base  string
+		count int
+	}
+	var items []batchItem
 	var stdin strings.Builder
+	totalSpecs := 0
 	for _, b := range bases {
-		if strings.ContainsAny(b, " \t\r\n\x00") {
-			resolveSingle(b)
+		if b == "" {
+			out[b] = ""
 			continue
 		}
-		batchable = append(batchable, b)
-		stdin.WriteString(b)
-		stdin.WriteString("^{commit}\n")
+		if strings.ContainsAny(b, " \t\r\n\x00") {
+			out[b] = resolveBaseCommit(ctx, repo, b)
+			continue
+		}
+		cands := baseCommitCandidates(b)
+		items = append(items, batchItem{base: b, count: len(cands)})
+		for _, spec := range cands {
+			stdin.WriteString(spec)
+			stdin.WriteByte('\n')
+		}
+		totalSpecs += len(cands)
 	}
-	if len(batchable) == 0 {
+	if len(items) == 0 {
 		return out
 	}
 	raw, err := gitx.Run(ctx, repo, []byte(stdin.String()), "cat-file", "--batch-check=%(objecttype) %(objectname)")
 	if err != nil {
-		for _, b := range batchable {
-			resolveSingle(b)
+		for _, item := range items {
+			out[item.base] = resolveBaseCommit(ctx, repo, item.base)
 		}
 		return out
 	}
 	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
-	if len(lines) != len(batchable) {
-		for _, b := range batchable {
-			resolveSingle(b)
+	if len(raw) == 0 || len(lines) != totalSpecs {
+		for _, item := range items {
+			out[item.base] = resolveBaseCommit(ctx, repo, item.base)
 		}
 		return out
 	}
-	for i, line := range lines {
-		b := batchable[i]
-		if oid, ok := strings.CutPrefix(strings.TrimSpace(line), "commit "); ok && isHexHash(oid) {
-			out[b] = oid
-		} else {
-			out[b] = ""
+	idx := 0
+	for _, item := range items {
+		commit := ""
+		for j := 0; j < item.count; j++ {
+			line := lines[idx+j]
+			if commit == "" {
+				if oid, ok := strings.CutPrefix(strings.TrimSpace(line), "commit "); ok && isHexHash(oid) {
+					commit = oid
+				}
+			}
 		}
+		out[item.base] = commit
+		idx += item.count
 	}
 	return out
 }
@@ -1032,7 +1073,7 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 				if commit := baseCommits[t.Worktree.Base]; commit != "" {
 					e.Base, e.BaseCommit = t.Worktree.Base, commit
 				}
-			} else if commit, err := gitTrim(ctx, repo.Path, "rev-parse", "--verify", "--quiet", t.Worktree.Base+"^{commit}"); err == nil && commit != "" {
+			} else if commit := resolveBaseCommit(ctx, repo.Path, t.Worktree.Base); commit != "" {
 				e.Base, e.BaseCommit = t.Worktree.Base, commit
 			}
 			baseResolved = true

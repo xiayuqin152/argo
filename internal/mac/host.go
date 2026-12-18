@@ -17,6 +17,24 @@ import (
 	"loom/internal/control"
 )
 
+type callbackKind int
+
+const (
+	cbBarrier callbackKind = iota
+	cbHostConnected
+	cbHostDisconnected
+	cbChannelStats
+	cbRevokeChannels
+)
+
+type hostCallback struct {
+	kind      callbackKind
+	hs        *host
+	stats     []channel.Stats
+	phoneOnly bool
+	done      chan struct{}
+}
+
 // host is one connection of the Mac app.
 type host struct {
 	conn             *websocket.Conn
@@ -25,7 +43,8 @@ type host struct {
 	sentActivity     map[int64]bool         // guarded by wmu
 	pending          map[int64]*pendingCall // guarded by Hub.mu
 	done             chan struct{}
-	replaced         bool // guarded by Hub.mu
+	replaced         bool   // guarded by Hub.mu
+	epoch            uint64 // guarded by Hub.mu
 }
 
 // hostRequest is loomd → host.
@@ -136,7 +155,10 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	old := h.host
+	h.hostEpoch++
+	hs.epoch = h.hostEpoch
 	h.host = hs
+	h.lastHost = hs
 	if old != nil {
 		old.replaced = true
 	}
@@ -211,46 +233,201 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 	conn.Close(websocket.StatusNormalClosure, "")
 }
 
+func (h *Hub) enqueueCallback(cb hostCallback) {
+	h.cbMu.Lock()
+	if h.cbClosed {
+		h.cbMu.Unlock()
+		if cb.done != nil {
+			close(cb.done)
+		}
+		return
+	}
+	switch cb.kind {
+	case cbChannelStats:
+		for i := len(h.cbQueue) - 1; i >= 0; i-- {
+			cur := h.cbQueue[i]
+			if cur.kind == cbBarrier || cur.kind == cbHostConnected || cur.kind == cbHostDisconnected || cur.hs != cb.hs {
+				break
+			}
+			if cur.kind == cbChannelStats {
+				copy(h.cbQueue[i:], h.cbQueue[i+1:])
+				h.cbQueue[len(h.cbQueue)-1] = hostCallback{}
+				h.cbQueue = h.cbQueue[:len(h.cbQueue)-1]
+				break
+			}
+		}
+		h.cbQueue = append(h.cbQueue, cb)
+	case cbRevokeChannels:
+		merged := false
+		for i := len(h.cbQueue) - 1; i >= 0; i-- {
+			cur := h.cbQueue[i]
+			if cur.kind == cbBarrier || cur.kind == cbHostConnected || cur.kind == cbHostDisconnected || cur.hs != cb.hs {
+				break
+			}
+			if cur.kind == cbRevokeChannels {
+				h.cbQueue[i].phoneOnly = h.cbQueue[i].phoneOnly && cb.phoneOnly
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			h.cbQueue = append(h.cbQueue, cb)
+		}
+	default:
+		h.cbQueue = append(h.cbQueue, cb)
+	}
+	if !h.cbRunning {
+		h.cbRunning = true
+		h.cbDone = make(chan struct{})
+		go h.drainCallbacks()
+	}
+	h.cbMu.Unlock()
+}
+
+func (h *Hub) waitCallbacks() {
+	h.cbMu.Lock()
+	if h.cbClosed || !h.cbRunning {
+		h.cbMu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	h.cbQueue = append(h.cbQueue, hostCallback{kind: cbBarrier, done: done})
+	h.cbMu.Unlock()
+	<-done
+}
+
+func (h *Hub) drainCallbacks() {
+	for {
+		h.cbMu.Lock()
+		if len(h.cbQueue) == 0 {
+			h.cbRunning = false
+			done := h.cbDone
+			h.cbDone = nil
+			h.cbMu.Unlock()
+			close(done)
+			return
+		}
+		cb := h.cbQueue[0]
+		h.cbQueue[0] = hostCallback{}
+		h.cbQueue = h.cbQueue[1:]
+		if len(h.cbQueue) == 0 {
+			h.cbQueue = nil
+		}
+		closed := h.cbClosed
+		h.cbMu.Unlock()
+		if !closed {
+			h.runCallback(cb)
+		}
+		if cb.done != nil {
+			close(cb.done)
+		}
+	}
+}
+
+func (h *Hub) runCallback(cb hostCallback) {
+	switch cb.kind {
+	case cbHostConnected:
+		h.mu.Lock()
+		mine := !h.closed && h.host == cb.hs
+		epoch := cb.hs.epoch
+		h.mu.Unlock()
+		if mine && h.opts.HostChanged != nil {
+			h.cbActiveEpoch.Store(epoch)
+			defer h.cbActiveEpoch.Store(0)
+			h.opts.HostChanged(true)
+		}
+	case cbHostDisconnected:
+		h.mu.Lock()
+		disconnected := !h.closed && h.host == nil
+		h.mu.Unlock()
+		if disconnected && h.opts.HostChanged != nil {
+			h.cbActiveEpoch.Store(0)
+			h.opts.HostChanged(false)
+		}
+	case cbChannelStats:
+		h.mu.Lock()
+		mine := !h.closed && h.host == cb.hs
+		epoch := cb.hs.epoch
+		h.mu.Unlock()
+		if mine && h.opts.ChannelStats != nil {
+			h.cbActiveEpoch.Store(epoch)
+			defer h.cbActiveEpoch.Store(0)
+			h.opts.ChannelStats(cb.stats)
+		}
+	case cbRevokeChannels:
+		h.mu.Lock()
+		valid := !h.closed && (h.host == cb.hs || (h.host == nil && h.lastHost == cb.hs))
+		h.mu.Unlock()
+		if valid && h.opts.RevokeChannels != nil {
+			h.opts.RevokeChannels(cb.phoneOnly)
+		}
+	}
+}
+
+func (h *Hub) closeCallbacks() {
+	h.cbMu.Lock()
+	h.cbClosed = true
+	dropped := h.cbQueue
+	h.cbQueue = nil
+	done := h.cbDone
+	h.cbMu.Unlock()
+	for _, cb := range dropped {
+		if cb.done != nil {
+			close(cb.done)
+		}
+	}
+	if done != nil {
+		<-done
+	}
+}
+
 func (h *Hub) notifyHostConnected(hs *host) {
 	if h.opts.HostChanged == nil {
 		return
 	}
-	h.callbackMu.Lock()
-	defer h.callbackMu.Unlock()
 	h.mu.Lock()
-	mine := h.host == hs
+	mine := !h.closed && h.host == hs
 	h.mu.Unlock()
-	if mine {
-		h.opts.HostChanged(true)
+	if !mine {
+		return
 	}
+	h.enqueueCallback(hostCallback{kind: cbHostConnected, hs: hs})
 }
 
 func (h *Hub) notifyHostDisconnected() {
 	if h.opts.HostChanged == nil {
+		h.waitCallbacks()
 		return
 	}
-	h.callbackMu.Lock()
-	defer h.callbackMu.Unlock()
-	h.mu.Lock()
-	disconnected := h.host == nil
-	h.mu.Unlock()
-	if disconnected {
-		h.opts.HostChanged(false)
-	}
+	done := make(chan struct{})
+	h.enqueueCallback(hostCallback{kind: cbHostDisconnected, done: done})
+	<-done
 }
 
 func (h *Hub) notifyChannelStats(hs *host, stats []channel.Stats) {
 	if h.opts.ChannelStats == nil {
 		return
 	}
-	h.callbackMu.Lock()
-	defer h.callbackMu.Unlock()
 	h.mu.Lock()
-	mine := h.host == hs
+	mine := !h.closed && h.host == hs
 	h.mu.Unlock()
-	if mine {
-		h.opts.ChannelStats(stats)
+	if !mine {
+		return
 	}
+	h.enqueueCallback(hostCallback{kind: cbChannelStats, hs: hs, stats: stats})
+}
+
+func (h *Hub) notifyRevokeChannels(hs *host, phoneOnly bool) {
+	if h.opts.RevokeChannels == nil {
+		return
+	}
+	h.mu.Lock()
+	mine := !h.closed && h.host == hs
+	h.mu.Unlock()
+	if !mine {
+		return
+	}
+	h.enqueueCallback(hostCallback{kind: cbRevokeChannels, hs: hs, phoneOnly: phoneOnly})
 }
 
 // ping notices a host that went away without closing (a sleeping Mac).
@@ -307,21 +484,26 @@ func (h *Hub) receive(hs *host, m hostMessage, raw []byte) {
 	case "macActivity", "status", "channels-revoked":
 		// The Mac's own state changes (switch on/off, a foreground takeover
 		// starting or ending) go to the pages unchanged.
-		h.mu.Lock()
-		mine := h.host == hs
-		h.mu.Unlock()
-		if mine && len(raw) <= maxEvent {
-			if h.opts.RevokeChannels != nil {
-				var event struct {
-					Type  string
-					Scope string
-					State struct{ Enabled *bool }
-				}
-				if json.Unmarshal(raw, &event) == nil && (event.Type == "channels-revoked" || (event.Type == "status" && event.State.Enabled != nil && !*event.State.Enabled)) {
-					h.opts.RevokeChannels(event.Scope == "phone")
-				}
+		if len(raw) > maxEvent {
+			return
+		}
+		var revoke, phoneOnly bool
+		if h.opts.RevokeChannels != nil && (m.Type == "channels-revoked" || m.Type == "status") {
+			var event struct {
+				Type  string
+				Scope string
+				State struct{ Enabled *bool }
 			}
-			h.send(append([]byte(nil), raw...))
+			if json.Unmarshal(raw, &event) == nil && (event.Type == "channels-revoked" || (event.Type == "status" && event.State.Enabled != nil && !*event.State.Enabled)) {
+				revoke = true
+				phoneOnly = event.Type == "channels-revoked" && event.Scope == "phone"
+			}
+		}
+		if !h.sendFromHost(hs, raw) {
+			return
+		}
+		if revoke {
+			h.notifyRevokeChannels(hs, phoneOnly)
 		}
 	}
 }
@@ -428,7 +610,7 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 			if len(rep.Result) == 0 || string(rep.Result) == "null" {
 				rep.Result = json.RawMessage("{}")
 			}
-			return &Reply{Result: rep.Result, Effect: rep.Effect, Escalation: rep.Escalation}, nil
+			return &Reply{Result: rep.Result, Effect: rep.Effect, Escalation: rep.Escalation, hostEpoch: hs.epoch}, nil
 		case <-hs.done:
 			h.mu.Lock()
 			replaced := hs.replaced

@@ -714,6 +714,8 @@ async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNa
   if (app.wsId) saveUiNow();
   term.leaveWorkspace(app.wsId);
   app.wsId = id;
+  if (typeof agents !== 'undefined' && typeof agents?.syncWorkspaceAgents === 'function') agents.syncWorkspaceAgents(id);
+  else app.agents = typeof HostScopedMap === 'function' ? new HostScopedMap() : new Map();
   rememberWorkspace(id);
   if (id) rememberFocus(activeHostID(), id);
   app.ui = id ? loadUi(id) : loadUi('-');
@@ -1472,8 +1474,18 @@ setPicker((wsId, ctx, target) => target
 // The sidebar's 新建终端 / 新建 Agent… (cwd: the context's default root unless
 // given). FT131-02: a terminal path's 「在这里新建…」 uses the same two, in the
 // context the directory belongs to.
-const newTerminalIn = async (wsId, ctx, cwd) => { await switchWorkspace(wsId, ctx); term.newTerminal(cwd); };
-const newAgentIn = async (wsId, ctx, cwd) => { await switchWorkspace(wsId, ctx); term.openAddMenu(undefined, { agentsOnly: true, cwd }); };
+const newTerminalIn = async (wsId, ctx, cwd) => {
+  const hostID = activeHostID(), intent = beginNavigation();
+  await switchWorkspace(wsId, ctx, { intent });
+  if (!intent() || !stillFocused({ hostID, wsID: wsId }) || (ctx && app.ui.ctx !== ctx) || term.workspaceStatus() !== 'ready') return false;
+  return term.newTerminal(cwd);
+};
+const newAgentIn = async (wsId, ctx, cwd) => {
+  const hostID = activeHostID(), intent = beginNavigation();
+  await switchWorkspace(wsId, ctx, { intent });
+  if (!intent() || !stillFocused({ hostID, wsID: wsId }) || (ctx && app.ui.ctx !== ctx) || term.workspaceStatus() !== 'ready') return false;
+  return term.openAddMenu(undefined, { agentsOnly: true, cwd });
+};
 bus.on('open-here', ({ dir, agent }) => {
   const ctx = contextOf(app.ws, dir);
   if (ctx) (agent ? newAgentIn : newTerminalIn)(app.wsId, ctx, dir);
@@ -1764,10 +1776,15 @@ async function readWorkspaces({ manual = false, background = false } = {}) {
         if (!Array.isArray(list) || !Array.isArray(projects) || !projectLayout || !Array.isArray(projectLayout.groups) || !Array.isArray(projectLayout.pinnedWorkspaces)) { shapeBad = true; throw new Error('项目、工作区或侧栏布局格式异常'); }
         wsListCycle.reset();
         wsListPermanentStop = false;
+        const prevWsIds = listsRead.has(hostID) ? new Set((app.workspaces || []).map((w) => w.id)) : null;
         app.projects = stampHost(projects, hostID);
         app.workspaces = stampHost(list, hostID);
         app.projectLayout = projectLayout;
         listsRead.add(hostID);
+        if (prevWsIds) {
+          const nextWsIds = new Set(list.map((w) => w.id));
+          for (const oldId of prevWsIds) if (!nextWsIds.has(oldId)) bus.emit('workspace-deleted', { hostID, wsID: oldId });
+        }
         noteCatalog(hostID, projects, list);
         bus.emit('workspace-lists');
         // Boot/offline recovery may have opened the Agent feed on an empty list.
@@ -2011,6 +2028,9 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
   Object.assign(app, { projects: cat ? [...cat.projects] : [], workspaces: cat ? [...cat.workspaces] : [], projectLayout: { groups: [], pinnedWorkspaces: [] }, wsId: null, profiles: [], home: null });
   app.ui = loadUi('-');
   app.git = new HostScopedMap();
+  app.terms = typeof HostScopedMap === 'function' ? new HostScopedMap() : new Map();
+  if (typeof agents !== 'undefined' && typeof agents?.syncWorkspaceAgents === 'function') agents.syncWorkspaceAgents(null);
+  else app.agents = typeof HostScopedMap === 'function' ? new HostScopedMap() : new Map();
   // A cached workspace can render before health returns. Use this host's
   // registration for the first frame, never the departing host's capabilities.
   const view = hostView(hostID);

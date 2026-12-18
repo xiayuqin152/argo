@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"loom/internal/procid"
 	"loom/internal/supervise"
 	"loom/internal/userscope"
+	"loom/internal/workspace"
 )
 
 // The control socket only checks that its peer is the same user, and the
@@ -435,13 +437,95 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	// Only a successful caller and capability check can authorize skipping
 	// the terminal creation check. A broken record can hide the owner.
 	req.TaskUnowned = needCaller && !ownedTask && req.Task == ""
-	if (taskStuckCall || worktreeProtectCall) && !ownedTask {
-		// Only a peer proven to belong to a task may scope task.stuck or
-		// worktree.protection via req.Task; an unverified LOOM_TASK_ID env var
-		// must never grant that task's workspace scope.
+	if (taskStuckCall || worktreeProtectCall || reviewCall) && !ownedTask {
+		// Only a peer proven to belong to a task may scope task.stuck,
+		// worktree.protection, or review.* via req.Task; an unverified
+		// LOOM_TASK_ID env var must never grant that task's workspace scope.
 		req.Task = ""
 	}
 	return nil
+}
+
+func (s *Server) standaloneReviewWorkspaces(taskID string) ([]string, bool, error) {
+	callerMeta, err := providers.ReadTaskReadOnly(taskID)
+	if err != nil {
+		return nil, true, &control.Error{Msg: err.Error(), Code: control.CodeFailed}
+	}
+	if callerMeta.Run != "" {
+		wsID, err := s.reportCallerWorkspace("", "", callerMeta.Run)
+		if err != nil {
+			return nil, true, &control.Error{Msg: err.Error(), Code: control.CodeFailed}
+		}
+		if wsID == "" || s.WS == nil {
+			return nil, true, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+		}
+		return []string{wsID}, true, nil
+	}
+	if callerMeta.WorkspaceID != "" {
+		if s.WS == nil {
+			return nil, true, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+		}
+		return []string{callerMeta.WorkspaceID}, true, nil
+	}
+	if s.WS != nil {
+		list, _, err := s.WS.ListReadOnlyWithRevision()
+		if err != nil {
+			return nil, true, &control.Error{Msg: err.Error(), Code: control.CodeFailed}
+		}
+		var wsIDs []string
+		for _, w := range list {
+			loc, err := s.workspaceTaskLocations(w.ID)
+			if err != nil {
+				if errors.Is(err, workspace.ErrNotFound) {
+					continue
+				}
+				return nil, true, &control.Error{Msg: err.Error(), Code: control.CodeFailed}
+			}
+			if loc.includes(&callerMeta) {
+				wsIDs = append(wsIDs, w.ID)
+			}
+		}
+		if len(wsIDs) > 0 {
+			return wsIDs, true, nil
+		}
+	}
+	return nil, true, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+}
+
+// ReviewCallerWorkspaces resolves the verified workspace scope for a review.*
+// control call. Plain human user callers return (nil, false, nil); any Agent
+// caller (interactive run, background task, unmanaged Agent terminal, external
+// hosted Agent, or unresolved Agent scope) returns its allowed workspace IDs
+// with bound=true, or fails closed.
+func (s *Server) ReviewCallerWorkspaces(_ context.Context, req control.Request) ([]string, bool, error) {
+	isAgent := req.Agent || req.Run != "" || req.TaskRun != "" || req.Task != ""
+	var wsID string
+	if isAgent {
+		switch {
+		case req.TaskRun != "" || req.Run != "" || req.Terminal != "":
+			ws, err := s.reportCallerWorkspace(req.Run, req.Terminal, req.TaskRun)
+			if err != nil {
+				return nil, true, &control.Error{Msg: err.Error(), Code: control.CodeFailed}
+			}
+			wsID = ws
+		case req.Task != "":
+			return s.standaloneReviewWorkspaces(req.Task)
+		default:
+			return nil, true, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+		}
+	} else if req.Terminal == "" && req.Task == "" && s.WS != nil && req.Peer > 0 {
+		if ext := s.externalPeer(req.Peer); ext != nil {
+			isAgent = true
+			wsID = ext.Workspace
+		}
+	}
+	if !isAgent {
+		return nil, false, nil
+	}
+	if wsID == "" || s.WS == nil {
+		return nil, true, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+	}
+	return []string{wsID}, true, nil
 }
 
 // processAncestors is pid and its parents, nearest first (empty for 0).

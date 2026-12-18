@@ -480,4 +480,116 @@ final class HostLayoutWriterTests: XCTestCase {
         XCTAssertEqual(store.fileState(hostID: host), .newer)
     }
 
+    // MARK: host deletion synchronization and barrier cleanup
+
+    func testForgetAndSerializedDeleteRetireQueuedSavesWithoutResurrection() throws {
+        let pageDir = dir.appendingPathComponent("PageState", isDirectory: true)
+        let pageStates = HostPageStateStore(directory: pageDir)
+        let w = HostLayoutWriter(store: store, pageStates: pageStates, queue: writerQueue, callbackQueue: callbacks,
+                                 onFailure: { XCTFail("retired host saves must not trigger layout failure") },
+                                 onPageStateFailure: { XCTFail("retired host pageState saves must not trigger failure") })
+        // Seed initial files for both hosts.
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/initial"))], savedAt: 10), merge: true)
+        w.save(hostID: other, snapshot: snapshot(["w1": (10, ui("root:/other0"))], host: other, savedAt: 10), merge: true)
+        XCTAssertTrue(flush(w))
+        let writesBeforeDelete = writerQueue.sync { w.writes }
+
+        // Block the writer queue, enqueue saves (including an invalid save and pageState) for the deleted host plus a save for `other`.
+        let gate = DispatchSemaphore(value: 0)
+        writerQueue.async { gate.wait() }
+        w.save(hostID: host, snapshot: snapshot(["w2": (20, ui("root:/late"))], savedAt: 20), merge: true)
+        w.save(hostID: host, snapshot: snapshot(["bad/id": (25, ui("root:/bad"))], savedAt: 25), merge: true)
+        w.save(hostID: host, snapshot: snapshot(["w3": (30, ui("root:/replace"))], savedAt: 30), merge: false)
+        w.savePageState(hostID: host, key: "loom.settings", value: "{\"termFont\":16}", at: 30)
+        w.save(hostID: other, snapshot: snapshot(["w2": (40, ui("root:/other2"))], host: other, savedAt: 40), merge: true)
+
+        // Unbind calls forget(hostID:) while the saves are still queued, then HostStore.delete serializes file removal on the queue.
+        w.forget(hostID: host)
+        gate.signal()
+        try HostLayoutWriter.delete(hostID: host, from: store, queue: writerQueue)
+
+        XCTAssertTrue(flush(w), "barrier must succeed cleanly after deleted host is forgotten")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL(host).path), "queued saves must not resurrect deleted layout file")
+        XCTAssertNil(record(host))
+        XCTAssertTrue(pageStates.entries(hostID: host).isEmpty, "queued pageState writes for deleted host are retired")
+        XCTAssertEqual(writerQueue.sync { w.writes }, writesBeforeDelete + 1, "only other host wrote to disk")
+        XCTAssertEqual(ctx(record(other), "w2"), "root:/other2", "other host layout is preserved")
+    }
+
+    func testDeleteSynchronizesWithInFlightDrainWithoutResurrectingFile() throws {
+        let w = writer()
+        let gate = DispatchSemaphore(value: 0)
+        writerQueue.async { gate.wait() }
+        // Queue saves on `w` WITHOUT calling forget before the drain starts, simulating a second writer or already-running drain.
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/inflight"))], savedAt: 10), merge: true)
+        w.save(hostID: other, snapshot: snapshot(["w1": (10, ui("root:/other"))], host: other, savedAt: 10), merge: true)
+
+        gate.signal()
+        try HostLayoutWriter.delete(hostID: host, from: store, queue: writerQueue)
+        XCTAssertTrue(flush(w))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL(host).path),
+                       "serialized delete must remove any file written by an in-flight drain without resurrection")
+        XCTAssertEqual(ctx(record(other), "w1"), "root:/other")
+
+        // Instance delete(hostID:) also clears queued saves, cached draft, and on-disk file atomically on queue.
+        w.save(hostID: host, snapshot: snapshot(["w1": (20, ui("root:/again"))], savedAt: 20), merge: true)
+        XCTAssertTrue(flush(w))
+        let beforeDeleteHits = hits(w)
+        try w.delete(hostID: host)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL(host).path))
+        // Writing again after delete must miss cache (cached draft was cleared).
+        w.save(hostID: host, snapshot: snapshot(["w2": (30, ui("root:/fresh"))], savedAt: 30), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), beforeDeleteHits, "delete must clear cached snapshot")
+        XCTAssertEqual(Set(workspaces(record(host)).keys), ["w2"])
+    }
+
+    func testForgetClearsDeletedHostFailuresWithoutClearingOtherHosts() throws {
+        let w = writer()
+        // Record failures on both `host` and `other`.
+        w.save(hostID: host, snapshot: snapshot(["w1": (1, ui("root:/bad"))], host: other), merge: false)
+        w.save(hostID: other, snapshot: snapshot(["w1": (1, ui("root:/bad"))], host: host), merge: false)
+        XCTAssertFalse(flush(w))
+
+        // Deleting `host` clears only `host`'s failure; `other`'s failure still keeps barrier false.
+        try w.delete(hostID: host)
+        XCTAssertFalse(flush(w), "forgetting one host must not clear another host's failure")
+
+        // Once `other` succeeds, barrier recovers to true even though `host` never saves again.
+        w.save(hostID: other, snapshot: snapshot(["w1": (2, ui("root:/good"))], host: other), merge: false)
+        XCTAssertTrue(flush(w), "deleted host failure must not poison barrier")
+
+        // Also verify a barrier already queued before forget(hostID:) is not poisoned by a deleted host's prior failure.
+        w.save(hostID: host, snapshot: snapshot(["w1": (3, ui("root:/bad2"))], host: other), merge: true)
+        XCTAssertFalse(flush(w))
+        let gate = DispatchSemaphore(value: 0)
+        writerQueue.async { gate.wait() }
+        w.save(hostID: host, snapshot: snapshot(["w1": (4, ui("root:/would-fix"))]), merge: true)
+        let barrierDone = expectation(description: "queued barrier")
+        var barrierOK = false
+        w.barrier { ok in barrierOK = ok; barrierDone.fulfill() }
+        w.forget(hostID: host)
+        gate.signal()
+        wait(for: [barrierDone], timeout: 10)
+        XCTAssertTrue(barrierOK, "forgetting a host before a queued barrier clears its prior failure")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL(host).path))
+    }
+
+    func testDeletePropagatesRealIOErrorsWithoutPoisoningBarrier() throws {
+        let w = writer()
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a"))], savedAt: 10), merge: true)
+        XCTAssertTrue(flush(w))
+        // Also record a failure for `host` before attempting delete.
+        w.save(hostID: host, snapshot: snapshot(["w1": (11, ui("root:/bad"))], host: other), merge: true)
+        XCTAssertFalse(flush(w))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+        guard !FileManager.default.isWritableFile(atPath: dir.path) else {
+            throw XCTSkip("目录仍可写（例如以 root 运行），无法构造删除失败")
+        }
+        XCTAssertThrowsError(try w.delete(hostID: host))
+        XCTAssertTrue(flush(w), "retiring the deleted host clears its failure state even if unlink fails")
+    }
+
 }

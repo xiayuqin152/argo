@@ -493,10 +493,13 @@ function updateBadge() {
   }
   setBadge(waiting, error);
 }
-export function showWorkspace() {
-  const list = app.agentsByWs.get(app.wsId) || [];
+export function syncWorkspaceAgents(wsId = app.wsId) {
+  const list = wsId ? app.agentsByWs.get(wsId) || [] : [];
   app.agents = new HostScopedMap(undefined, list.map((a) => [a.run, a]));
-  refreshWs(app.wsId);
+}
+export function showWorkspace() {
+  syncWorkspaceAgents(app.wsId);
+  if (app.wsId) refreshWs(app.wsId);
 }
 // The cwd an agent's paths and operations follow: its CwdChanged value while
 // it is inside this workspace, else the terminal's own cwd.

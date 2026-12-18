@@ -2786,7 +2786,7 @@ func TestControlGateWorktreeProtectionWorkspaceIsolation(t *testing.T) {
 				return "", nil, nil
 			}
 			assertDenied("unresolved-"+unit+"-"+forgedTask, repo1)
-			assertDenied("unresolved-empty-"+unit+"-"+forgedTask)
+			assertDenied("unresolved-empty-" + unit + "-" + forgedTask)
 		}
 	}
 	t.Setenv("LOOM_TASK_ID", "")
@@ -2808,5 +2808,469 @@ func TestControlGateWorktreeProtectionWorkspaceIsolation(t *testing.T) {
 	got, err = callProtect(repo1, repo2, wt2, outsideDir)
 	if err != nil || len(got[repo1].Reasons) != 1 || len(got[repo2].Reasons) != 1 || len(got[wt2].Reasons) != 1 || len(got[outsideDir].Reasons) != 1 {
 		t.Fatalf("unbound user shell expected all paths unrestricted, got (%+v, %v)", got, err)
+	}
+}
+
+// ControlGate + ReviewCallerWorkspaces must enforce fail-closed cross-workspace
+// isolation on review.list, review.open, and review.reply for standalone
+// background tasks, unmanaged Agent terminals, unresolved Agent scopes, and
+// forged LOOM_TASK_ID callers while leaving plain human users unrestricted.
+func TestControlGateReviewFullCallerScopeIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	origScope := scopeMembers
+	t.Cleanup(func() { scopeMembers = origScope })
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	initGitRepo := func(name string) string {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{
+			{"init"},
+			{"config", "user.name", "Test"},
+			{"config", "user.email", "test@example.com"},
+		} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		write(t, filepath.Join(dir, "a.txt"), "hello\n")
+		for _, args := range [][]string{
+			{"add", "a.txt"},
+			{"commit", "-m", "init"},
+		} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			return realDir
+		}
+		return dir
+	}
+
+	repo1 := initGitRepo("rev-full-repo1")
+	repo2 := initGitRepo("rev-full-repo2")
+	outsideDir := filepath.Join(t.TempDir(), "outside")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, ws1, err := e.s.WS.CreateProject("rev-ws1", repo1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ws2, err := e.s.WS.CreateProject("rev-ws2", repo2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rev, err := review.New(e.s.WS, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var openedEvents []review.Event
+	rev.Open = func(_ context.Context, _ control.Request, ev review.Event) error {
+		openedEvents = append(openedEvents, ev)
+		return nil
+	}
+	rev.CallerWorkspaces = e.s.ReviewCallerWorkspaces
+
+	note1, err := rev.Notes.Create(repo1, review.NewNote{
+		Path: "a.txt", Side: review.SideNew, StartLine: 1, EndLine: 1,
+		Anchor: review.Anchor{Selected: "hello"}, Body: "note in ws1",
+	}, "user", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	note2, err := rev.Notes.Create(repo2, review.NewNote{
+		Path: "a.txt", Side: review.SideNew, StartLine: 1, EndLine: 1,
+		Anchor: review.Anchor{Selected: "hello"}, Body: "note in ws2",
+	}, "user", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := control.NewServer()
+	ctrl.SetGate(e.s.ControlGate)
+	rev.RegisterControl(ctrl)
+	ctrlSock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(ctrlSock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeTask := func(meta providers.TaskMeta) {
+		t.Helper()
+		meta.ProtocolVersion = providers.TaskProtocolVersion
+		meta.Engine = "claude"
+		meta.Status = providers.TaskRunning
+		meta.ProcessStart = providers.ProcessStart(meta.PID)
+		meta.Created = time.Now()
+		raw, _ := json.Marshal(meta)
+		write(t, filepath.Join(tasksDir, meta.ID, "meta.json"), string(raw))
+	}
+
+	ctx := context.Background()
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	assertNote2Unchanged := func(label string, wantMsgs int) {
+		t.Helper()
+		stored, err := rev.Notes.Get(note2.ID)
+		if err != nil || len(stored.Messages) != wantMsgs {
+			t.Fatalf("%s: note2 messages = %d (err=%v), want %d", label, len(stored.Messages), err, wantMsgs)
+		}
+	}
+
+	// 1. Standalone readonly task in ws1 (Run == "", WorkspaceID == "", Workdir == repo1).
+	makeTask(providers.TaskMeta{
+		ID: "rev-standalone-ro", Autonomy: providers.AutonomyReadonly,
+		Workdir: repo1, PID: os.Getpid(),
+	})
+	var notes []review.Note
+	if err := control.Call(ctx, review.MethodList, review.ListParams{CWD: repo1, Repo: repo2}, &notes); err == nil {
+		t.Fatalf("standalone readonly task listed ws2 notes: %+v", notes)
+	}
+	openedBefore := len(openedEvents)
+	if err := control.Call(ctx, review.MethodOpen, review.OpenParams{CWD: repo1, Repo: repo2}, nil); err == nil {
+		t.Fatal("standalone readonly task opened ws2 repo")
+	}
+	if len(openedEvents) != openedBefore {
+		t.Fatalf("refused standalone readonly review.open emitted events: %+v", openedEvents[openedBefore:])
+	}
+	if err := control.Call(ctx, review.MethodReply, review.ReplyParams{ID: note2.ID, Body: "ro-inject"}, nil); err == nil {
+		t.Fatal("standalone readonly task replied to ws2 note")
+	}
+	assertNote2Unchanged("standalone-ro", 1)
+	notes = nil
+	if err := control.Call(ctx, review.MethodList, review.ListParams{CWD: repo1}, &notes); err != nil || len(notes) != 1 || notes[0].ID != note1.ID {
+		t.Fatalf("standalone readonly task own-ws review.list = (%+v, %v), want [note1]", notes, err)
+	}
+	var openRes review.OpenResult
+	if err := control.Call(ctx, review.MethodOpen, review.OpenParams{CWD: repo1}, &openRes); err != nil || openRes.WS != ws1.ID {
+		t.Fatalf("standalone readonly task own-ws review.open = (%+v, %v), want ws1", openRes, err)
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "rev-standalone-ro"))
+
+	// 2. Standalone full-autonomy task in ws1 (Run == "", Workdir == repo1).
+	makeTask(providers.TaskMeta{
+		ID: "rev-standalone-full", Autonomy: providers.AutonomyFull,
+		Workdir: repo1, PID: os.Getpid(),
+	})
+	if err := control.Call(ctx, review.MethodList, review.ListParams{CWD: repo1, Repo: repo2}, &notes); err == nil {
+		t.Fatalf("standalone full task listed ws2 notes: %+v", notes)
+	}
+	openedBefore = len(openedEvents)
+	if err := control.Call(ctx, review.MethodOpen, review.OpenParams{CWD: repo1, Repo: repo2}, nil); err == nil {
+		t.Fatal("standalone full task opened ws2 repo")
+	}
+	if len(openedEvents) != openedBefore {
+		t.Fatalf("refused standalone full review.open emitted events: %+v", openedEvents[openedBefore:])
+	}
+	if err := control.Call(ctx, review.MethodReply, review.ReplyParams{ID: note2.ID, Body: "full-inject"}, nil); err == nil {
+		t.Fatal("standalone full task replied to ws2 note")
+	}
+	assertNote2Unchanged("standalone-full", 1)
+	if err := control.Call(ctx, review.MethodReply, review.ReplyParams{ID: note1.ID, Body: "standalone-ws1-ok"}, nil); err != nil {
+		t.Fatalf("standalone full task own-ws review.reply failed: %v", err)
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "rev-standalone-full"))
+
+	// 3. Standalone task with explicit WorkspaceID == ws1.ID (even if Workdir is outsideDir).
+	makeTask(providers.TaskMeta{
+		ID: "rev-standalone-wsid", Autonomy: providers.AutonomyFull,
+		WorkspaceID: ws1.ID, Workdir: outsideDir, PID: os.Getpid(),
+	})
+	if err := control.Call(ctx, review.MethodList, review.ListParams{Repo: repo2}, &notes); err == nil {
+		t.Fatalf("standalone WorkspaceID=ws1 listed ws2: %+v", notes)
+	}
+	if err := control.Call(ctx, review.MethodReply, review.ReplyParams{ID: note2.ID, Body: "inject"}, nil); err == nil {
+		t.Fatal("standalone WorkspaceID=ws1 replied to ws2 note")
+	}
+	notes = nil
+	if err := control.Call(ctx, review.MethodList, review.ListParams{Repo: repo1}, &notes); err != nil || len(notes) != 1 || notes[0].ID != note1.ID {
+		t.Fatalf("standalone WorkspaceID=ws1 own-ws list = (%+v, %v)", notes, err)
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "rev-standalone-wsid"))
+
+	// 4. Standalone task outside all workspaces fails closed on list, open, and reply.
+	makeTask(providers.TaskMeta{
+		ID: "rev-standalone-outside", Autonomy: providers.AutonomyFull,
+		Workdir: outsideDir, PID: os.Getpid(),
+	})
+	for _, tc := range []struct {
+		method string
+		params any
+	}{
+		{review.MethodList, review.ListParams{Repo: repo1}},
+		{review.MethodOpen, review.OpenParams{Repo: repo1}},
+		{review.MethodReply, review.ReplyParams{ID: note1.ID, Body: "nope"}},
+	} {
+		if err := control.Call(ctx, tc.method, tc.params, nil); control.ExitCode(err) != control.CodeFailed {
+			t.Fatalf("standalone outside %s = %v (code %d), want CodeFailed", tc.method, err, control.ExitCode(err))
+		}
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "rev-standalone-outside"))
+
+	// 5. Unmanaged Agent CLI inside plain Argo terminal in ws1:
+	//    ControlGate detects the live foreground `claude` process via unmanagedOf
+	//    and sets req.Terminal = unmanagedTermWS1, req.Agent = true, req.Run = "", req.TaskRun = "".
+	fakeClaude := filepath.Join(t.TempDir(), "claude")
+	if err := os.Symlink("/bin/cat", fakeClaude); err != nil {
+		t.Fatal(err)
+	}
+	unmanagedTermWS1, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws1.ID, CWD: repo1, Command: []string{fakeClaude}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.s.PTY.Kill(unmanagedTermWS1.ID) })
+	plainTermWS1, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws1.ID, CWD: repo1, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.s.PTY.Kill(plainTermWS1.ID) })
+
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == os.Getpid() {
+			return userscope.TerminalUnit(unmanagedTermWS1.ID), []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+
+	if err := control.Call(ctx, review.MethodList, review.ListParams{CWD: repo1, Repo: repo2}, &notes); err == nil {
+		t.Fatalf("unmanaged Agent in ws1 listed ws2 notes: %+v", notes)
+	}
+	openedBefore = len(openedEvents)
+	if err := control.Call(ctx, review.MethodOpen, review.OpenParams{CWD: repo1, Repo: repo2}, nil); err == nil {
+		t.Fatal("unmanaged Agent in ws1 opened ws2 repo")
+	}
+	if len(openedEvents) != openedBefore {
+		t.Fatalf("refused unmanaged Agent review.open emitted events: %+v", openedEvents[openedBefore:])
+	}
+	if err := control.Call(ctx, review.MethodReply, review.ReplyParams{ID: note2.ID, Body: "unmanaged-inject"}, nil); err == nil {
+		t.Fatal("unmanaged Agent in ws1 replied to ws2 note")
+	}
+	assertNote2Unchanged("unmanaged-ws1", 1)
+	notes = nil
+	if err := control.Call(ctx, review.MethodList, review.ListParams{CWD: repo1}, &notes); err != nil || len(notes) != 1 || notes[0].ID != note1.ID {
+		t.Fatalf("unmanaged Agent own-ws review.list = (%+v, %v)", notes, err)
+	}
+	if err := control.Call(ctx, review.MethodOpen, review.OpenParams{CWD: repo1}, &openRes); err != nil || openRes.WS != ws1.ID {
+		t.Fatalf("unmanaged Agent own-ws review.open = (%+v, %v)", openRes, err)
+	}
+	if err := control.Call(ctx, review.MethodReply, review.ReplyParams{ID: note1.ID, Body: "unmanaged-ws1-ok"}, nil); err != nil {
+		t.Fatalf("unmanaged Agent own-ws review.reply failed: %v", err)
+	}
+
+	// 6. Unresolved Agent cgroup scopes fail closed on list, open, and reply.
+	for _, unit := range []string{"argo-runner-missing.scope", "argo-term-stale.scope"} {
+		scopeMembers = func(pid int) (string, []int, error) {
+			if pid == os.Getpid() {
+				return unit, []int{pid}, nil
+			}
+			return "", nil, nil
+		}
+		for _, tc := range []struct {
+			method string
+			params any
+		}{
+			{review.MethodList, review.ListParams{Repo: repo1}},
+			{review.MethodOpen, review.OpenParams{Repo: repo1}},
+			{review.MethodReply, review.ReplyParams{ID: note1.ID, Body: "nope"}},
+		} {
+			if err := control.Call(ctx, tc.method, tc.params, nil); control.ExitCode(err) != control.CodeFailed {
+				t.Fatalf("unresolved %s %s = %v (code %d), want CodeFailed", unit, tc.method, err, control.ExitCode(err))
+			}
+		}
+	}
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	// 7. Unverified LOOM_TASK_ID pointing at a live standalone task in ws2 must
+	//    be cleared by ControlGate and fail closed (cannot spoof ws2 scope).
+	otherProc := exec.Command("/bin/sleep", "60")
+	if err := otherProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = otherProc.Process.Kill(); _ = otherProc.Wait() })
+	makeTask(providers.TaskMeta{
+		ID: "rev-live-ws2-task", Autonomy: providers.AutonomyFull,
+		WorkspaceID: ws2.ID, Workdir: repo2, PID: otherProc.Process.Pid,
+	})
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "rev-live-ws2-task")) })
+
+	gateReq := control.Request{Method: review.MethodList, Task: "rev-live-ws2-task"}
+	if err := e.s.ControlGate(os.Getpid(), &gateReq); err != nil {
+		t.Fatalf("ControlGate(forged LOOM_TASK_ID): %v", err)
+	}
+	if gateReq.Task != "" || !gateReq.Agent {
+		t.Fatalf("ControlGate must clear unverified req.Task and keep Agent=true: %+v", gateReq)
+	}
+	t.Setenv("LOOM_TASK_ID", "rev-live-ws2-task")
+	for _, tc := range []struct {
+		method string
+		params any
+	}{
+		{review.MethodList, review.ListParams{Repo: repo2}},
+		{review.MethodOpen, review.OpenParams{Repo: repo2}},
+		{review.MethodReply, review.ReplyParams{ID: note2.ID, Body: "spoof"}},
+	} {
+		if err := control.Call(ctx, tc.method, tc.params, nil); control.ExitCode(err) != control.CodeFailed {
+			t.Fatalf("forged LOOM_TASK_ID %s = %v (code %d), want CodeFailed", tc.method, err, control.ExitCode(err))
+		}
+	}
+	assertNote2Unchanged("forged-task", 1)
+	t.Setenv("LOOM_TASK_ID", "")
+
+	// 8. Plain human user terminal in ws1 (no Agent CLI in foreground) remains unrestricted.
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == os.Getpid() {
+			return userscope.TerminalUnit(plainTermWS1.ID), []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+	notes = nil
+	if err := control.Call(ctx, review.MethodList, review.ListParams{Repo: repo2}, &notes); err != nil || len(notes) != 1 || notes[0].ID != note2.ID {
+		t.Fatalf("plain user terminal review.list(repo2) = (%+v, %v)", notes, err)
+	}
+	if err := control.Call(ctx, review.MethodOpen, review.OpenParams{Repo: repo2}, &openRes); err != nil || openRes.WS != ws2.ID {
+		t.Fatalf("plain user terminal review.open(repo2) = (%+v, %v)", openRes, err)
+	}
+	if err := control.Call(ctx, review.MethodReply, review.ReplyParams{ID: note2.ID, Body: "human-term-ok"}, nil); err != nil {
+		t.Fatalf("plain user terminal review.reply(note2) failed: %v", err)
+	}
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	// 9. Plain unbound human user shell outside Argo remains unrestricted.
+	notes = nil
+	if err := control.Call(ctx, review.MethodList, review.ListParams{Repo: repo2}, &notes); err != nil || len(notes) != 1 || notes[0].ID != note2.ID {
+		t.Fatalf("plain user shell review.list(repo2) = (%+v, %v)", notes, err)
+	}
+	if err := control.Call(ctx, review.MethodReply, review.ReplyParams{ID: note2.ID, Body: "human-shell-ok"}, nil); err != nil {
+		t.Fatalf("plain user shell review.reply(note2) failed: %v", err)
+	}
+}
+
+func TestReviewCallerWorkspacesExternalHostedPeer(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newHostedFixture(t, "claude")
+	ids, bound, err := f.e.s.ReviewCallerWorkspaces(context.Background(), control.Request{Peer: f.pid})
+	if err != nil || !bound || len(ids) != 1 || ids[0] != f.ws {
+		t.Fatalf("ReviewCallerWorkspaces(hosted peer %d) = (%v, %v, %v), want ([%s], true, nil)", f.pid, ids, bound, err, f.ws)
+	}
+	// An unrelated non-Agent peer remains unrestricted.
+	ids, bound, err = f.e.s.ReviewCallerWorkspaces(context.Background(), control.Request{Peer: os.Getpid()})
+	if err != nil || bound || len(ids) != 0 {
+		t.Fatalf("ReviewCallerWorkspaces(unrelated peer) = (%v, %v, %v), want (nil, false, nil)", ids, bound, err)
+	}
+
+	// End-to-end check: hosted external Agent peer in f.ws cannot list/open/reply
+	// across into ws2 while still accessing f.ws.
+	initRepo := func(dir string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, "a.txt"), "hello\n")
+		for _, args := range [][]string{
+			{"init"},
+			{"config", "user.name", "Test"},
+			{"config", "user.email", "test@example.com"},
+			{"add", "a.txt"},
+			{"commit", "-m", "init"},
+		} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+	}
+	initRepo(f.root)
+	repo2 := filepath.Join(f.e.home, "hosted-other-repo")
+	initRepo(repo2)
+	_, ws2, err := f.e.s.WS.CreateProject("hosted-ws2", repo2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ws2
+
+	rev, err := review.New(f.e.s.WS, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev.Open = func(_ context.Context, _ control.Request, _ review.Event) error { return nil }
+	rev.CallerWorkspaces = func(ctx context.Context, req control.Request) ([]string, bool, error) {
+		req.Peer = f.pid
+		return f.e.s.ReviewCallerWorkspaces(ctx, req)
+	}
+	note1, err := rev.Notes.Create(f.root, review.NewNote{
+		Path: "a.txt", Side: review.SideNew, StartLine: 1, EndLine: 1,
+		Anchor: review.Anchor{Selected: "hello"}, Body: "note in hosted ws",
+	}, "user", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	note2, err := rev.Notes.Create(repo2, review.NewNote{
+		Path: "a.txt", Side: review.SideNew, StartLine: 1, EndLine: 1,
+		Anchor: review.Anchor{Selected: "hello"}, Body: "note in ws2",
+	}, "user", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := control.NewServer()
+	ctrl.SetGate(func(_ int, req *control.Request) error {
+		return f.e.s.ControlGate(f.pid, req)
+	})
+	rev.RegisterControl(ctrl)
+	sock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(sock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	ctx := context.Background()
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	var notes []review.Note
+	if err := control.Call(ctx, review.MethodList, review.ListParams{CWD: f.root, Repo: repo2}, &notes); err == nil {
+		t.Fatalf("external hosted Agent listed ws2 notes: %+v", notes)
+	}
+	if err := control.Call(ctx, review.MethodOpen, review.OpenParams{CWD: f.root, Repo: repo2}, nil); err == nil {
+		t.Fatal("external hosted Agent opened ws2 repo")
+	}
+	if err := control.Call(ctx, review.MethodReply, review.ReplyParams{ID: note2.ID, Body: "ext-inject"}, nil); err == nil {
+		t.Fatal("external hosted Agent replied to ws2 note")
+	}
+	notes = nil
+	if err := control.Call(ctx, review.MethodList, review.ListParams{CWD: f.root}, &notes); err != nil || len(notes) != 1 || notes[0].ID != note1.ID {
+		t.Fatalf("external hosted Agent own-ws list = (%+v, %v)", notes, err)
+	}
+	if err := control.Call(ctx, review.MethodReply, review.ReplyParams{ID: note1.ID, Body: "ext-ok"}, nil); err != nil {
+		t.Fatalf("external hosted Agent own-ws reply failed: %v", err)
 	}
 }
