@@ -38,6 +38,17 @@ var geminiDialogText = []string{"allow execution of", "allow once", "allow for t
 // would be NORMAL-mode keys or a shell command there.
 const geminiPlaceholder = "type your message or @path/to/file"
 
+func isGeminiCommandOrPath(c string) bool {
+	if c == "" {
+		return false
+	}
+	spec, ok := agentCommandSpec(filepath.Base(c))
+	if !ok {
+		spec, ok = agentPackageSpec(c)
+	}
+	return ok && spec.ID == "gemini"
+}
+
 // ComposerKind names the prompt recogniser for a profile's CLI: "claude",
 // "codex", "gemini", or "" when Loom cannot recognise its empty input box
 // (BG14-01: such a CLI is never typed into by Loom). A CLI of another engine
@@ -49,14 +60,28 @@ func ComposerKind(p model.Profile) string {
 		return p.Engine
 	}
 	for _, c := range []string{p.Command, p.Path} {
-		if c == "" {
-			continue
+		if isGeminiCommandOrPath(c) {
+			return "gemini"
 		}
-		spec, ok := agentCommandSpec(filepath.Base(c))
-		if !ok {
-			spec, ok = agentPackageSpec(c)
-		}
-		if ok && spec.ID == "gemini" {
+	}
+	return ""
+}
+
+// SkillCLI returns the canonical CLI identifier ("claude", "codex", or
+// "gemini") for default native-home resolution and skill discovery/selection,
+// or "" for unknown "other" CLIs so callers remain fail-closed. Real Gemini
+// CLI profiles carry Engine "other" (because validateProfiles accepts only
+// claude, codex, or other) and are matched via Command, Path, or Links.
+func SkillCLI(p model.Profile) string {
+	switch p.Engine {
+	case "claude", "codex", "gemini":
+		return p.Engine
+	}
+	if kind := ComposerKind(p); kind != "" {
+		return kind
+	}
+	for _, link := range p.Links {
+		if isGeminiCommandOrPath(link) {
 			return "gemini"
 		}
 	}

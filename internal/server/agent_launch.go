@@ -30,6 +30,7 @@ import (
 type profileView struct {
 	Name      string `json:"name"`
 	Engine    string `json:"engine"` // claude, codex or other
+	SkillCLI  string `json:"skillCLI,omitempty"`
 	Command   string `json:"command"`
 	Path      string `json:"path"`
 	Version   string `json:"version"`
@@ -80,7 +81,7 @@ func (s *Server) agentProfiles(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	login := s.loginEnvSnapshot()
 	for _, p := range profiles {
-		v := profileView{Name: p.Name, Engine: p.Engine, Command: p.Command, Path: p.Path, Version: p.Version, Available: p.Available, Source: p.Source, Hidden: p.Hidden, Alias: p.Alias, FallbackModels: p.FallbackModels}
+		v := profileView{Name: p.Name, Engine: p.Engine, SkillCLI: providers.SkillCLI(p.Profile), Command: p.Command, Path: p.Path, Version: p.Version, Available: p.Available, Source: p.Source, Hidden: p.Hidden, Alias: p.Alias, FallbackModels: p.FallbackModels}
 		v.Args, v.NativeHome, v.Models = p.Args, p.NativeHome, p.Models
 		v.SessionHome, v.SessionHomeSource = providers.EffectiveHome(p.Profile, login)
 		if p.Available && !p.Hidden && (p.Engine == "claude" || p.Engine == "codex") {
