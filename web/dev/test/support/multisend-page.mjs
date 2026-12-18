@@ -105,7 +105,7 @@ export function createMultisendPage(opts = {}) {
       app.agents.set(key, { run: key, terminal: terminal + '-other-' + i, profile: 'Codex' });
       app.terms.set(terminal + '-other-' + i, { alive: true, agent: { run: key } });
     }
-    const root = h('div.dq-composer'), ta = h('textarea'); root.append(ta); document.body.append(root);
+    const root = h('div.dq-composer', h('div.dq-last', h('button.dq-last-hide'))), ta = h('textarea'); root.append(ta); document.body.append(root);
     const owner = lifetime.imageOwner(terminal, hostID);
     const state = vm.runInNewContext(`${section(deliverySource, '  let state = owner.composer;', '  const currentSendOwner =')}; state`, {
       owner, run, ws: pane.ws, draftKey: delivery.draftKey(hostIdentity()),

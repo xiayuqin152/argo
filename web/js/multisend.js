@@ -190,20 +190,20 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
     if (repaintTimer) return;
     repaintTimer = setTimeout(() => { repaintTimer = 0; repaint(); }, 16);
   };
+  const repaint = () => {
+    if (!ta.isConnected && !document.contains(chip)) { unbindAll(); return; }
+    paintChip();
+    if (typeof currentOwner === 'function' && !currentOwner()) closePicker();
+    else if (menu?.isConnected) menu._setItems(items());
+  };
   const unbindAll = () => { offAgents(); offTerminals(); offHost(); offWs(); };
   const closePicker = () => {
     if (menu) { menu._close?.(); menu.remove?.(); menu = null; }
   };
-  const repaint = () => {
-    if (!ta.isConnected && !document.contains(chip)) { unbindAll(); return; }
-    paintChip();
-    if (!currentOwner()) closePicker();
-    else if (menu?.isConnected) menu._setItems(items());
-  };
   const onAgents = (d) => {
     if (!ta.isConnected && !document.contains(chip)) { unbindAll(); return; }
-    if (d?.hostID && d.hostID !== hostID) return;
-    if (d?.wsID && d.wsID !== ws) return;
+    if (typeof hostID !== 'undefined' && d?.hostID && d.hostID !== hostID) return;
+    if (typeof ws !== 'undefined' && d?.wsID && d.wsID !== ws) return;
     if (typeof scheduleRepaint === 'function') scheduleRepaint();
     else repaint();
   };
@@ -214,8 +214,8 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
   };
   const onScope = () => {
     if (!ta.isConnected && !document.contains(chip)) { unbindAll(); return; }
-    hideList();
-    if (!currentOwner()) closePicker();
+    if (typeof hideList === 'function') hideList();
+    if (typeof currentOwner === 'function' && !currentOwner()) closePicker();
     if (typeof scheduleRepaint === 'function') scheduleRepaint();
     else repaint();
   };

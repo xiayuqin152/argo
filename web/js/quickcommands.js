@@ -64,7 +64,7 @@ export function messageCommands(projectId = '', hostID = activeHostID()) {
   const data = cache.bound(hostID).get(projectId || '');
   return data ? M.mergeCommands(data.global, data.project).filter(M.isMessage) : null;
 }
-export const loadMessageCommands = (projectId = '', hostID = activeHostID()) => fetchList(projectId, hostID).then(() => messageCommands(projectId, hostID));
+export const loadMessageCommands = (projectId = '', hostID = undefined) => fetchList(projectId, hostID ?? activeHostID()).then(() => messageCommands(projectId, hostID));
 
 // FT43-04: when each command was last run from the palette or the ＋ menu
 // (id → time, page storage, this origin only).

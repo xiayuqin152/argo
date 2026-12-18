@@ -146,12 +146,12 @@ test('multisend.js: floating pane isolates cross-host targets/history/openQueue/
   assert.equal(floatA.ta.value, 'msg on A', 'floating pane recalls its own host-a history, never host-b');
 
   // Clicking 查看队列 on floatA's detail row while on host-b passes { hostID: 'host-a' } and clicking 切到 does NOT focus wrong host's terminal:
-  const detailBtns = [...floatA.root.parentNode.querySelectorAll('button')];
+  const detailBtns = [...floatA.root.querySelectorAll('button')];
   const queueBtn = detailBtns.find((b) => b.textContent === '查看队列');
   const goBtn = detailBtns.find((b) => b.classList.contains('ms-detail-go'));
   assert.ok(queueBtn && goBtn);
   queueBtn.onclick();
-  assert.deepEqual(f.queues.at(-1), { run: 'other-a', opts: { hostID: 'host-a' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(f.queues.at(-1))), { run: 'run-a', opts: { hostID: 'host-a' } });
   goBtn.onclick();
   assert.deepEqual(f.focusedTerms, [], 'focusTerminal blocked while viewing host-b');
 
@@ -205,7 +205,10 @@ test('cmdblocks.js: sendToAgent refuses off-host/off-workspace/released panes an
     append(...k) { this.children.push(...k); }, setAttribute() {}, addEventListener() {}, textContent: '',
   });
   const prevDoc = globalThis.document;
-  globalThis.document = { createElement: () => mkEl() };
+  const prevNode = globalThis.Node;
+  class FakeNode {}
+  globalThis.Node = FakeNode;
+  globalThis.document = { createElement: () => Object.assign(new FakeNode(), mkEl()) };
   try {
     const pane = { id: 'float-shell', hostID: 'host-a', ws: 'ws-a', released: false, el: mkEl(), term, write(b) { if (typeof b === 'function') b(); } };
     const blocks = new CommandBlocks(pane);
@@ -251,6 +254,8 @@ test('cmdblocks.js: sendToAgent refuses off-host/off-workspace/released panes an
     assert.equal(deliveries[0].terminal, 'agent-1');
   } finally {
     globalThis.document = prevDoc;
+    if (prevNode === undefined) delete globalThis.Node;
+    else globalThis.Node = prevNode;
   }
 });
 
@@ -316,8 +321,13 @@ test('notifyout.js & network-settings.js: host-pinned APIs, pre-load disabled bu
   const netModel = await import('../../js/network-model.js');
   const gwRefusals = await import('../../js/gateway-refusals.js');
   const gwDrops = await import('../../js/gateway-disconnects.js');
+  const busHandlers = new Map();
+  const testBus = {
+    on(ev, fn) { if (!busHandlers.has(ev)) busHandlers.set(ev, new Set()); busHandlers.get(ev).add(fn); return () => busHandlers.get(ev).delete(fn); },
+    emit(ev, d) { for (const fn of [...(busHandlers.get(ev) || [])]) fn(d); },
+  };
   const deps = {
-    './util.js': { h, put, icon: () => h('svg'), bus: { on() {} }, asset: (x) => x, ensureStylesheet() {} },
+    './util.js': { h, put, icon: () => h('svg'), bus: testBus, asset: (x) => x, ensureStylesheet() {} },
     './time-text.js': { whenText: () => '10:00' },
     './api.js': { apiFor: apiByHost, onLinkRecovery() {} },
     './host-client.js': { activeHostID: () => activeHost },
@@ -353,6 +363,7 @@ test('notifyout.js & network-settings.js: host-pinned APIs, pre-load disabled bu
   hiddenHost.hidden = false;
   const groupA2 = notifyMod.namespace.notifyOutSettings();
   dom.document.body.append(groupA2);
+  testBus.emit('settings-visibility');
   await new Promise(setImmediate);
   await new Promise(setImmediate);
   assert.equal(groupA2.querySelector('.nw-base-row button').disabled, false, 'enabled once loaded');
@@ -383,6 +394,7 @@ test('notifyout.js & network-settings.js: host-pinned APIs, pre-load disabled bu
   activeHost = 'host-fail';
   const groupFail = notifyMod.namespace.notifyOutSettings();
   dom.document.body.append(groupFail);
+  testBus.emit('settings-visibility');
   await new Promise(setImmediate);
   await new Promise(setImmediate);
   assert.equal(groupFail.querySelector('.nw-head button').disabled, true);
