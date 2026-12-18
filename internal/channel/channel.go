@@ -179,10 +179,10 @@ type live struct {
 	bytesIn  atomic.Int64
 	bytesOut atomic.Int64
 	cancel   context.CancelFunc
-	// readyEpoch is the Mac host epoch that confirmed channel.open for this
-	// channel, so a queued HostChanged(true) for that same host never demotes
-	// a channel already opened on it back to "restoring".
-	readyEpoch uint64
+	// stateEpoch is the highest Mac host epoch that authoritatively confirmed or
+	// reported l.info.State, preventing queued HostChanged(true) or late older-epoch
+	// open completions from regressing state already reported by the current host.
+	stateEpoch uint64
 	// refusedLog is when a refusal was last logged and how many came since:
 	// another user's process can retry at will, the log gets one line a minute.
 	refusedLog    time.Time
@@ -537,6 +537,10 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 					m.mu.Unlock()
 					return Info{}, errors.New("Argo 正在停止")
 				}
+				if m.open[s.Name] != l {
+					m.mu.Unlock()
+					return Info{}, control.Disconnected("通道授权已撤销")
+				}
 				l.cancel = cancel
 				m.mu.Unlock()
 				var reopenEpoch uint64
@@ -548,9 +552,6 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 				} else if err := m.opts.Mac.Request(reopen, "channel.open", s); err != nil {
 					return Info{}, err
 				}
-				if err := reopen.Err(); err != nil {
-					return Info{}, control.Disconnected("通道授权已撤销")
-				}
 				m.mu.Lock()
 				if m.closed {
 					m.mu.Unlock()
@@ -558,6 +559,9 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 				}
 				if m.open[s.Name] != l || reopen.Err() != nil {
 					m.mu.Unlock()
+					rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+					_ = m.opts.Mac.Request(rbCtx, "channel.close", map[string]string{"name": s.Name})
+					rbCancel()
 					return Info{}, control.Disconnected("通道授权已撤销")
 				}
 				m.setOpenedStateLocked(l, reopenEpoch)
@@ -668,17 +672,22 @@ func (m *Manager) setOpenedStateLocked(l *live, openEpoch uint64) {
 	if em, ok := m.opts.Mac.(hostEpochMac); ok {
 		curEpoch, liveHost := em.CurrentHostEpoch()
 		if !liveHost {
-			l.readyEpoch = 0
+			l.stateEpoch = 0
 			l.info.State = "disconnected"
 			return
 		}
+		if l.stateEpoch >= curEpoch && (l.info.State == "ready" || l.info.State == "error") {
+			return
+		}
 		if curEpoch > openEpoch {
-			l.readyEpoch = openEpoch
+			if openEpoch > l.stateEpoch {
+				l.stateEpoch = openEpoch
+			}
 			l.info.State = "restoring"
 			return
 		}
 	}
-	l.readyEpoch = openEpoch
+	l.stateEpoch = openEpoch
 	l.info.State = "ready"
 }
 

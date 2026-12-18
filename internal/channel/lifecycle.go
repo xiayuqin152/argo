@@ -122,16 +122,12 @@ func (m *Manager) UpdateStats(stats []Stats) {
 		if l == nil || s.Conns < 0 || s.Conns > maxConns || s.BytesIn < 0 || s.BytesOut < 0 || (s.State != "ready" && s.State != "opening" && s.State != "error") {
 			continue
 		}
-		if hasEpoch && l.readyEpoch > curEpoch {
+		if hasEpoch && l.stateEpoch > curEpoch {
 			continue
 		}
 		l.info.State = s.State
 		if hasEpoch {
-			if s.State == "ready" {
-				l.readyEpoch = curEpoch
-			} else {
-				l.readyEpoch = 0
-			}
+			l.stateEpoch = curEpoch
 		}
 		if l.info.Kind == ToMac {
 			l.info.LastError = s.LastError
@@ -169,7 +165,7 @@ func (m *Manager) HostChanged(connected bool) {
 					if l.info.State == "opening" {
 						continue
 					}
-					l.readyEpoch = 0
+					l.stateEpoch = 0
 					l.info.State = "disconnected"
 				}
 				return
@@ -185,12 +181,12 @@ func (m *Manager) HostChanged(connected bool) {
 			continue
 		}
 		if connected {
-			if hasEpoch && l.info.State == "ready" && l.readyEpoch >= curEpoch {
+			if hasEpoch && l.stateEpoch >= curEpoch && (l.info.State == "ready" || l.info.State == "error") {
 				continue
 			}
 			l.info.State = "restoring"
 		} else {
-			l.readyEpoch = 0
+			l.stateEpoch = 0
 			l.info.State = "disconnected"
 		}
 	}

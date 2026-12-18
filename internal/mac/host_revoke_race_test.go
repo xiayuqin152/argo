@@ -1257,6 +1257,64 @@ func TestHostEpochLinearizesStaleCallbacksAndLateOpen(t *testing.T) {
 			t.Fatalf("channel confirmed only on replaced hs1 reported State=%q, want restoring", info.State)
 		}
 	})
+
+	t.Run("open_reply_from_old_host_preserves_new_host_stats_already_applied", func(t *testing.T) {
+		e := newEnv(t)
+		inCall := make(chan struct{})
+		releaseCall := make(chan struct{})
+		var gateOnce, relOnce sync.Once
+		defer relOnce.Do(func() { close(releaseCall) })
+
+		wrapped := &gatedEpochMac{
+			Hub:   e.hub,
+			after: func() { gateOnce.Do(func() { close(inCall); <-releaseCall }) },
+		}
+		m, err := channel.New(channel.Options{
+			Dir:       filepath.Join(t.TempDir(), "channels"),
+			Mac:       wrapped,
+			Connected: e.hub.Connected,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.Shutdown)
+		e.hub.opts.Channels = m.List
+		e.hub.opts.ChannelStats = m.UpdateStats
+		e.hub.opts.HostChanged = m.HostChanged
+		e.hub.opts.RevokeChannels = m.Revoke
+
+		replyOK := func(r request) map[string]any { return map[string]any{"result": map[string]any{}, "effect": "L0"} }
+		hs1 := e.host(replyOK)
+
+		openDone := make(chan channel.Info, 1)
+		go func() {
+			info, err := m.Open(context.Background(), channel.Spec{Name: "web", Kind: channel.ToMac, Port: 3054})
+			if err != nil {
+				t.Errorf("Open failed: %v", err)
+			}
+			openDone <- info
+		}()
+
+		select {
+		case <-inCall:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Open never finished RequestEpoch on hs1")
+		}
+
+		// Replace hs1 with hs2 AND deliver hs2's ready stats (Conns: 4) before
+		// Open resumes into m.mu. setOpenedStateLocked must preserve hs2's state.
+		hs2 := e.host(replyOK)
+		defer hs2.conn.CloseNow()
+		hs1.conn.CloseNow()
+		sendChannelStats(t, hs2.conn, channel.Stats{Name: "web", State: "ready", Conns: 4})
+		e.hub.waitCallbacks()
+
+		relOnce.Do(func() { close(releaseCall) })
+		info := <-openDone
+		if info.State != "ready" || info.Conns != 4 {
+			t.Fatalf("late hs1 open completion regressed hs2 stats: %+v, want State=ready Conns=4", info)
+		}
+	})
 }
 
 type gatedEpochMac struct {
