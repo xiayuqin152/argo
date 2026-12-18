@@ -68,17 +68,23 @@ func TestWorkspaceTextRewriteDoesNotCreateMoreCopies(t *testing.T) {
 }
 
 //go:noinline
-func spawnTransientStores(t *testing.T, path string, n int) []weak.Pointer[Store] {
+func spawnTransientStores(t *testing.T, path string, n int) ([]weak.Pointer[Store], int) {
 	t.Helper()
+	strong := make([]*Store, 0, n)
 	weaks := make([]weak.Pointer[Store], 0, n)
 	for range n {
 		s := OpenAt(path)
 		if _, err := s.AdoptedWorktreePaths(); err != nil {
 			t.Fatalf("AdoptedWorktreePaths: %v", err)
 		}
+		strong = append(strong, s)
 		weaks = append(weaks, weak.Make(s))
 	}
-	return weaks
+	open.mu.Lock()
+	lenAfterSpawn := len(open.stores)
+	open.mu.Unlock()
+	runtime.KeepAlive(strong)
+	return weaks, lenAfterSpawn
 }
 
 func TestOpenAtCompactsCollectedTransientStores(t *testing.T) {
@@ -104,10 +110,7 @@ func TestOpenAtCompactsCollectedTransientStores(t *testing.T) {
 	}
 
 	const count = 64
-	weaks := spawnTransientStores(t, path, count)
-	open.mu.Lock()
-	lenAfterSpawn := len(open.stores)
-	open.mu.Unlock()
+	weaks, lenAfterSpawn := spawnTransientStores(t, path, count)
 	if lenAfterSpawn < count+1 {
 		t.Fatalf("expected at least %d open stores after spawn, got %d", count+1, lenAfterSpawn)
 	}
