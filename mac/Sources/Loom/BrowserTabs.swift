@@ -675,6 +675,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     /// Resolve WKUIDelegate/file-picker continuations on disconnect, revoke or
     /// window teardown. Otherwise WebKit can keep a page's JS blocked forever.
+    private func abortViewPrompts(_ view: LoomBrowserView) {
+        view.promptEpoch &+= 1
+        sheetPrompts.abort(tag: view.promptTag)
+    }
+
     private func abortNativePrompts() {
         nativePromptEpoch &+= 1
         sheetPrompts.abort(tag: controllerPromptTag)
@@ -1203,7 +1208,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         // The page is going away: its waiting dialog or chooser is dismissed.
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
-        sheetPrompts.abort(tag: view.promptTag)
+        abortViewPrompts(view)
         if let armed = armedUploads.removeValue(forKey: view.tabID), armed.outcome == nil {
             armed.outcome = "标签已关闭"
         }
@@ -1220,7 +1225,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Agent bookkeeping stay. A sleeping tab (FT65-02) loses only this.
     private func release(_ view: LoomBrowserView) {
         yieldKeyboard(of: view, pageFocus: true)
-        sheetPrompts.abort(tag: view.promptTag)
+        abortViewPrompts(view)
         while view.agentSchedulingHolds > 0 { releaseAgentRender(view) }
         while view.reveal.active { releaseRender(view) }
         view.overlayHoles = []
@@ -3351,6 +3356,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             return
         }
         let appName = FileManager.default.displayName(atPath: appURL.path)
+        let startPromptEpoch = nativePromptEpoch
+        let startViewEpoch = activeView.promptEpoch
         Task { @MainActor [weak self, weak activeView, weak window] in
             guard let self else { return }
             defer {
@@ -3358,6 +3365,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                                             now: DispatchTime.now().uptimeNanoseconds)
             }
             guard !self.closed, let window, let activeView,
+                  self.nativePromptEpoch == startPromptEpoch,
+                  activeView.promptEpoch == startViewEpoch,
                   self.views[activeView.tabID] === activeView || self.provisional[activeView.tabID] === activeView else { return }
             activeView.modals += 1
             defer { activeView.modals -= 1 }
@@ -3372,7 +3381,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 alert.suppressionButton?.title = "总是允许 \(originHost) 打开「\(appName)」"
             }
             let response = await self.presentNativeAlert(alert, on: window, tag: activeView.promptTag)
-            guard !self.closed, response == .alertFirstButtonReturn else { return }
+            guard !self.closed, response == .alertFirstButtonReturn,
+                  self.nativePromptEpoch == startPromptEpoch,
+                  activeView.promptEpoch == startViewEpoch,
+                  self.views[activeView.tabID] === activeView || self.provisional[activeView.tabID] === activeView else { return }
             if let originHost, alert.suppressionButton?.state == .on {
                 self.externalApps.allow(originHost: originHost, scheme: scheme)
             }
@@ -3390,7 +3402,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         // BG62-01: the document that opened a 「从远程选择…」 is gone.
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
-        sheetPrompts.abort(tag: view.promptTag)
+        abortViewPrompts(view)
         view.commits += 1
         // FT119-01: the toolbar counts the new document's problems.
         observeBuffers[view.tabID]?.pageStarted()
@@ -3724,7 +3736,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         guard let view = webView as? LoomBrowserView else { return }
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
-        sheetPrompts.abort(tag: view.promptTag)
+        abortViewPrompts(view)
         let agentUsing = catalog.tab(view.tabID).map { $0.isAgent || actors.agentRecent($0.id, now: DispatchTime.now().uptimeNanoseconds) } ?? false
         switch BrowserCrashAction.after(crash: view.crashes.shouldReload(), visible: !view.parked && view.window != nil, agentUsing: agentUsing) {
         case .reloadNow:
@@ -4224,6 +4236,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 final class LoomBrowserView: WKWebView {
     fileprivate var previewSurface: BrowserPreviewSurface? { superview as? BrowserPreviewSurface }
     let promptTag = UUID()
+    var promptEpoch: UInt = 0
     var tabID = ""
     /// Opener tab ID while this view is still a freshly opened popup (`window.open`).
     var openerTabID: String?

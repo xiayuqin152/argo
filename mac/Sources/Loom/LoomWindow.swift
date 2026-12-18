@@ -118,6 +118,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private let flushCoordinator = LayoutFlushCoordinator()
     private let sheetPrompts = SheetPromptQueue<NSApplication.ModalResponse>()
     private let documentPromptTag = UUID()
+    private var documentPromptEpoch: UInt = 0
     private var closeFlushPending = false
     private var allowClose = false
     private let overlay = NSVisualEffectView()
@@ -762,10 +763,15 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         return await showAlert(alert, host: id) { $0 == .alertSecondButtonReturn }
     }
 
+    private func abortDocumentPrompts() {
+        documentPromptEpoch &+= 1
+        sheetPrompts.abort(tag: documentPromptTag)
+    }
+
     private func load() {
         guard !closed, let token = session.token,
               let url = URL(string: "http://127.0.0.1:\(session.localPort)/?t=\(token)") else { return }
-        sheetPrompts.abort(tag: documentPromptTag)
+        abortDocumentPrompts()
         retireApprovalDocument()
         // This call replaces the document. A notification click before the new
         // page is ready would run in the old one and be lost with it, so hold
@@ -984,18 +990,18 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     private func showBrowserHostFailure(_ id: UUID) {
-        guard !closed, window != nil else { return }
+        guard !closed, window != nil, let session = bound[id] else { return }
         let alert = NSAlert()
         alert.messageText = "「\(hostName(id))」的本地浏览器连接已停止"
         alert.informativeText = BrowserReconnectPolicy.exhaustedMessage
         alert.addButton(withTitle: "重试")
         alert.addButton(withTitle: "关闭")
         alert.alertStyle = .warning
-        Task { @MainActor [weak self] in
-            guard let self, !self.closed else { return }
+        Task { @MainActor [weak self, weak session] in
+            guard let self, !self.closed, let session, self.bound[id] === session else { return }
             let response = await self.showAlert(alert, host: id)
-            guard !self.closed, response == .alertFirstButtonReturn else { return }
-            self.bound[id]?.retryBrowserHost()
+            guard !self.closed, response == .alertFirstButtonReturn, self.bound[id] === session else { return }
+            session.retryBrowserHost()
         }
     }
 
@@ -1704,8 +1710,9 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         alert.messageText = "没有完成"
         alert.informativeText = text
         alert.addButton(withTitle: "好")
+        let startEpoch = documentPromptEpoch
         Task { @MainActor [weak self] in
-            guard let self, !self.closed else { return }
+            guard let self, !self.closed, self.documentPromptEpoch == startEpoch else { return }
             _ = await self.showAlert(alert, host: self.documentPromptTag)
         }
     }
@@ -2305,7 +2312,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             committedLocalOrigin = origin
         }
         retireApprovalClients()
-        sheetPrompts.abort(tag: documentPromptTag)
+        abortDocumentPrompts()
         guard !closed else { return }
         KeepAwakeCenter.shared.detach(self)
         for tabs in browsers.values { tabs.pageDidReset() }
@@ -2386,7 +2393,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         // The document and its panes died with the renderer; do not leave a
         // native view or a stale popup snapshot over the page that follows.
         for tabs in browsers.values { tabs.pageDidReset() }
-        sheetPrompts.abort(tag: documentPromptTag)
+        abortDocumentPrompts()
         handleWatchdog(watchdog.reset(now: Date()))
         attention.suspend()
         pageCalls.suspend()
