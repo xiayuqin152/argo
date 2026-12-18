@@ -2900,11 +2900,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     func closeAgentTab(_ id: String) {
         _ = pendingOpens.abandon(id)
-        if let view = views.removeValue(forKey: id) {
-            drop(view)
-        } else {
-            forgetTabState(id)
-        }
+        if let view = views.removeValue(forKey: id) { drop(view) } else { forgetTabState(id) }
         lastState[id] = nil
         stateSeq[id] = nil
     }
@@ -2913,11 +2909,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// catalog. A canonical tab with the same ID must never be removed here.
     func closeUncommitted(_ id: String) {
         guard catalog.tab(id) == nil, pendingOpens.abandon(id) != nil else { return }
-        if let view = views.removeValue(forKey: id) {
-            drop(view)
-        } else {
-            forgetTabState(id)
-        }
+        if let view = views.removeValue(forKey: id) { drop(view) } else { forgetTabState(id) }
         lastState[id] = nil
         stateSeq[id] = nil
         layout()

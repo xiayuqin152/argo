@@ -1935,7 +1935,7 @@ func writeTerminalInputErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.As(err, &held), errors.As(err, &remote) && remote.Code() == "terminal_exited":
 	default:
 		if !pasted {
-			fail(w, err)
+			fail(w, markNotSent(err))
 			return
 		}
 	}

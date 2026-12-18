@@ -201,7 +201,7 @@ func TestSnapshotCapturesOutOfConeTrackedEdits(t *testing.T) {
 				t.Fatalf("WorktreeIndex: %v", err)
 			}
 			defer done()
-			diffCmd := exec.Command("git", "--no-optional-locks", "diff", "--name-status", wc)
+			diffCmd := exec.Command("git", "--no-optional-locks", "-c", "index.sparse=false", "diff", "--name-status", wc)
 			diffCmd.Dir = wt
 			diffCmd.Env = append(os.Environ(), "GIT_INDEX_FILE="+privIdx)
 			if diffOut, err := diffCmd.Output(); err != nil || strings.TrimSpace(string(diffOut)) != "" {
@@ -561,5 +561,280 @@ func TestRestoreSparseCheckoutRecoversDeletedUntrackedOutOfConeFile(t *testing.T
 	}
 	if _, err := os.Stat(filepath.Join(wt, "b/tracked.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("out-of-cone tracked b/tracked.txt should remain absent: %v", err)
+	}
+}
+
+// Regression for Git 2.39.5 SIGSEGV when WorktreeIndex / Snapshot run on a
+// --cone --sparse-index worktree whose out-of-cone directory contains ONLY an
+// untracked file (no materialized tracked files in that directory).
+func TestSparseIndexUntrackedOnlyOutOfConeSnapshotAndWorktreeIndex(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	repo := filepath.Join(base, "repo")
+	initRepo(t, repo, map[string]string{
+		"a/f.txt":          "a1\n",
+		"b/tracked.txt":    "b1\n",
+		"b/sub/nested.txt": "sub1\n",
+	})
+
+	wt := filepath.Join(base, "wt")
+	gitRun(t, repo, "worktree", "add", "-q", "--no-checkout", "-b", "sparse-untracked-only", wt, "HEAD")
+	sparseModes[1].init(t, wt) // --cone --sparse-index
+	gitRun(t, wt, "checkout", "-q", "HEAD")
+
+	if se := gitRun(t, wt, "--no-optional-locks", "ls-files", "--sparse"); !strings.Contains(se, "b/") {
+		t.Fatalf("expected collapsed sparse-index entry b/, got:\n%s", se)
+	}
+
+	// Materialize ONLY an untracked file under out-of-cone b/, leaving all
+	// tracked files in b/ absent on disk.
+	writeFile(t, filepath.Join(wt, "b/new.txt"), "new-only\n")
+	if _, err := os.Stat(filepath.Join(wt, "b/tracked.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("b/tracked.txt should remain absent: %v", err)
+	}
+
+	wtGitDir := gitRun(t, wt, "rev-parse", "--absolute-git-dir")
+	indexBefore := mustReadBytes(t, filepath.Join(wtGitDir, "index"))
+
+	store := workspace.OpenAt(filepath.Join(base, "workspaces.json"))
+	_, ws, err := store.CreateProject("sparse-untracked-only", wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(Options{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	// 1) Checkpoint Snapshot (add --sparse -A + write-tree) captures b/new.txt
+	// while preserving absent CE_SKIP_WORKTREE entries under b/.
+	cp, err := svc.Create(ws.ID, TriggerManual, "untracked-only out-of-cone", "")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	tree := cp.Checkpoint.Repos[0].Tree
+	for p, want := range map[string]string{
+		"a/f.txt":          "a1",
+		"b/new.txt":        "new-only",
+		"b/tracked.txt":    "b1",
+		"b/sub/nested.txt": "sub1",
+	} {
+		if got := gitRun(t, wt, "show", tree+":"+p); got != want {
+			t.Errorf("Snapshot tree %s = %q, want %q", p, got, want)
+		}
+	}
+
+	// 2) WorktreeCommit + WorktreeIndex (add --sparse -N) must succeed without
+	// crashing and produce an empty diff against the working tree.
+	ctx := context.Background()
+	wc, _, err := WorktreeCommit(ctx, wt, 0, nil)
+	if err != nil {
+		t.Fatalf("WorktreeCommit: %v", err)
+	}
+	if got := gitRun(t, wt, "show", wc+":b/new.txt"); got != "new-only" {
+		t.Fatalf("WorktreeCommit b/new.txt = %q, want new-only", got)
+	}
+	privIdx, done, err := WorktreeIndex(ctx, wt, 0)
+	if err != nil {
+		t.Fatalf("WorktreeIndex: %v", err)
+	}
+	defer done()
+	diffCmd := exec.Command("git", "--no-optional-locks", "-c", "index.sparse=false", "diff", "--name-status", wc)
+	diffCmd.Dir = wt
+	diffCmd.Env = append(os.Environ(), "GIT_INDEX_FILE="+privIdx)
+	if diffOut, err := diffCmd.CombinedOutput(); err != nil || strings.TrimSpace(string(diffOut)) != "" {
+		t.Fatalf("git diff <WorktreeCommit> via WorktreeIndex = %q (err=%v), want empty", diffOut, err)
+	}
+
+	// Real .git/index must stay byte-for-byte untouched.
+	if !bytes.Equal(indexBefore, mustReadBytes(t, filepath.Join(wtGitDir, "index"))) {
+		t.Fatal("Snapshot/WorktreeIndex mutated real .git/index")
+	}
+}
+
+// Restoring a checkpoint that captured out-of-cone tracked edits (both unstaged
+// and staged) after `git reset --hard && git sparse-checkout reapply` must
+// recover those edits onto disk (and into the index when ResetIndex=true) and
+// clear CE_SKIP_WORKTREE on paths materialized onto disk, both at the same HEAD
+// and after an unrelated in-cone commit (while still ignoring pure HEAD drift
+// on untouched absent out-of-cone paths).
+func TestRestoreSparseCheckoutRecoversCheckpointOutOfConeEditsAfterReapply(t *testing.T) {
+	for _, mode := range sparseModes {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, staged := range []bool{false, true} {
+				caseName := "unstaged"
+				if staged {
+					caseName = "staged"
+				}
+				t.Run(caseName, func(t *testing.T) {
+					for _, advanceHead := range []bool{false, true} {
+						headName := "same-head"
+						if advanceHead {
+							headName = "after-in-cone-commit"
+						}
+						t.Run(headName, func(t *testing.T) {
+							base := t.TempDir()
+							t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+							t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+							repo := filepath.Join(base, "repo")
+							initRepo(t, repo, map[string]string{
+								"a/f.txt":         "a1\n",
+								"b/f.txt":         "b1\n",
+								"b/untouched.txt": "u1\n",
+							})
+
+							wt := filepath.Join(base, "wt")
+							gitRun(t, repo, "worktree", "add", "-q", "--no-checkout", "-b", "recover-"+mode.name+"-"+caseName+"-"+headName, wt, "HEAD")
+							mode.init(t, wt)
+							gitRun(t, wt, "checkout", "-q", "HEAD")
+
+							store := workspace.OpenAt(filepath.Join(base, "workspaces.json"))
+							_, ws, err := store.CreateProject("sparse-recover", wt)
+							if err != nil {
+								t.Fatal(err)
+							}
+							svc, err := New(Options{Store: store})
+							if err != nil {
+								t.Fatal(err)
+							}
+							defer svc.Close()
+
+							// Materialize and edit out-of-cone tracked b/f.txt.
+							writeFile(t, filepath.Join(wt, "b/f.txt"), "b-edited\n")
+							if staged {
+								gitRun(t, wt, "add", "--sparse", "b/f.txt")
+								writeFile(t, filepath.Join(wt, "b/new.txt"), "b-new\n")
+								gitRun(t, wt, "add", "--sparse", "b/new.txt")
+							}
+							cp1, err := svc.Create(ws.ID, TriggerManual, "out-of-cone edit", "")
+							if err != nil {
+								t.Fatalf("Create CP1: %v", err)
+							}
+
+							// Revert & re-sparsify so b/ is absent on disk with CE_SKIP_WORKTREE.
+							gitRun(t, wt, "reset", "-q", "--hard", "HEAD")
+							if err := os.RemoveAll(filepath.Join(wt, "b")); err != nil {
+								t.Fatal(err)
+							}
+							gitRun(t, wt, "sparse-checkout", "reapply")
+
+							if advanceHead {
+								// Commit an unrelated in-cone edit AND an untouched out-of-cone
+								// pure-HEAD-drift edit on main, then fast-forward wt.
+								writeFile(t, filepath.Join(repo, "a/f.txt"), "a2\n")
+								writeFile(t, filepath.Join(repo, "b/untouched.txt"), "u2\n")
+								gitRun(t, repo, "add", "-A")
+								gitRun(t, repo, "commit", "-qm", "C2")
+								gitRun(t, wt, "merge", "-q", "--ff-only", "main")
+							}
+
+							if _, err := os.Stat(filepath.Join(wt, "b")); !errors.Is(err, os.ErrNotExist) {
+								t.Fatalf("b/ should be absent before Restore: %v", err)
+							}
+							lsBefore := gitRun(t, wt, "--no-optional-locks", "-c", "core.sparseCheckout=false", "ls-files", "-v")
+							if !strings.Contains(lsBefore, "S b/f.txt") || !strings.Contains(lsBefore, "S b/untouched.txt") {
+								t.Fatalf("expected S b/f.txt and S b/untouched.txt before Restore, got:\n%s", lsBefore)
+							}
+
+							plan, err := svc.PlanRestore(ws.ID, cp1.Checkpoint.ID, "", nil)
+							if err != nil {
+								t.Fatalf("PlanRestore: %v", err)
+							}
+							rp := plan.Repos[0]
+
+							var wantRewrite []string
+							if advanceHead {
+								wantRewrite = append(wantRewrite, "a/f.txt")
+							}
+							wantRewrite = append(wantRewrite, "b/f.txt")
+							if staged {
+								wantRewrite = append(wantRewrite, "b/new.txt")
+							}
+							if got := changeRels(rp.Rewrite); !slices.Equal(got, wantRewrite) {
+								t.Fatalf("Rewrite = %v, want %v", got, wantRewrite)
+							}
+							if len(rp.Delete) != 0 {
+								t.Fatalf("Delete = %v, want empty", rp.Delete)
+							}
+
+							var wantStaged []string
+							if advanceHead {
+								wantStaged = append(wantStaged, "a/f.txt")
+							}
+							if staged {
+								wantStaged = append(wantStaged, "b/f.txt", "b/new.txt")
+							}
+							if got := stagedRels(rp.Staged); !slices.Equal(got, wantStaged) {
+								t.Fatalf("Staged = %v, want %v", got, wantStaged)
+							}
+
+							res, err := svc.Restore(ws.ID, cp1.Checkpoint.ID, "", nil, confirmPlan(plan, staged))
+							if err != nil {
+								t.Fatalf("Restore: %v", err)
+							}
+							if len(res.Failed) != 0 {
+								t.Fatalf("Restore failures: %+v", res.Failed)
+							}
+							if got := readFile(t, filepath.Join(wt, "b/f.txt")); got != "b-edited\n" {
+								t.Fatalf("b/f.txt = %q, want b-edited", got)
+							}
+							if advanceHead {
+								if got := readFile(t, filepath.Join(wt, "a/f.txt")); got != "a1\n" {
+									t.Fatalf("a/f.txt = %q, want a1", got)
+								}
+							}
+							if _, err := os.Stat(filepath.Join(wt, "b/untouched.txt")); !errors.Is(err, os.ErrNotExist) {
+								t.Fatalf("untouched out-of-cone b/untouched.txt should remain absent: %v", err)
+							}
+
+							// CE_SKIP_WORKTREE must be cleared on materialized b/f.txt (and b/new.txt),
+							// while untouched absent b/untouched.txt keeps S.
+							lsAfter := gitRun(t, wt, "--no-optional-locks", "-c", "core.sparseCheckout=false", "ls-files", "-v")
+							if !strings.Contains(lsAfter, "H b/f.txt") {
+								t.Fatalf("expected H b/f.txt (CE_SKIP_WORKTREE cleared) after Restore, got:\n%s", lsAfter)
+							}
+							if !strings.Contains(lsAfter, "S b/untouched.txt") {
+								t.Fatalf("expected S b/untouched.txt preserved after Restore, got:\n%s", lsAfter)
+							}
+							if staged {
+								if got := readFile(t, filepath.Join(wt, "b/new.txt")); got != "b-new\n" {
+									t.Fatalf("b/new.txt = %q, want b-new", got)
+								}
+								if !strings.Contains(lsAfter, "H b/new.txt") {
+									t.Fatalf("expected H b/new.txt after staged Restore, got:\n%s", lsAfter)
+								}
+								if got := gitRun(t, wt, "show", ":b/f.txt"); got != "b-edited" {
+									t.Fatalf("staged :b/f.txt = %q, want b-edited", got)
+								}
+								if got := gitRun(t, wt, "show", ":b/new.txt"); got != "b-new" {
+									t.Fatalf("staged :b/new.txt = %q, want b-new", got)
+								}
+							}
+							stCmd := exec.Command("git", "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all")
+							stCmd.Dir = wt
+							stOut, err := stCmd.CombinedOutput()
+							if err != nil {
+								t.Fatalf("git status: %v\n%s", err, stOut)
+							}
+							stLines := strings.Split(strings.TrimRight(string(stOut), "\n"), "\n")
+							if slices.ContainsFunc(stLines, func(l string) bool { return strings.Contains(l, "b/untouched.txt") }) {
+								t.Fatalf("unexpected status on b/untouched.txt:\n%s", stOut)
+							}
+							if staged {
+								if !slices.Contains(stLines, "M  b/f.txt") || !slices.Contains(stLines, "A  b/new.txt") {
+									t.Fatalf("expected staged M/A for b/f.txt and b/new.txt, got:\n%s", stOut)
+								}
+							} else {
+								if !slices.Contains(stLines, " M b/f.txt") {
+									t.Fatalf("expected unstaged M for b/f.txt, got:\n%s", stOut)
+								}
+							}
+						})
+					}
+				})
+			}
+		})
 	}
 }

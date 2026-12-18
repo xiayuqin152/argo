@@ -62,6 +62,7 @@ type RepoPlan struct {
 	target   Repo     // includes the checkout observed for a legacy checkpoint
 	root     *os.Root // held only while executing a restore
 	observed map[string]os.FileInfo
+	skipWT   map[string]bool // absent CE_SKIP_WORKTREE paths in Rewrite to clear on materialization
 }
 
 // HeadDrift is HEAD and the branch at the checkpoint (From*) and now (To*).
@@ -488,37 +489,36 @@ func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, err
 	if err != nil {
 		return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
 	}
-	var deletedSparse []string
-	if len(sparseExcluded) > 0 {
+	var absentSparseRewrite []string
+	if len(skipWT) > 0 || len(sparseExcluded) > 0 {
 		for i := 0; i+1 < len(fields); i += 2 {
-			if fields[i] == "D" && sc.has(fields[i+1]) && sparseExcluded[fields[i+1]] {
-				deletedSparse = append(deletedSparse, fields[i+1])
+			status, name := fields[i], fields[i+1]
+			if status != "A" && sc.has(name) && (skipWT[name] || sparseExcluded[name]) {
+				absentSparseRewrite = append(absentSparseRewrite, name)
 			}
 		}
 	}
 	var cpWorktreeChanged map[string]bool
-	if len(deletedSparse) > 0 {
-		base := r.Index
-		if base == "" {
-			base = r.Head
-		}
-		cpWorktreeChanged, err = s.checkpointTreeDiffPaths(ctx, r.Path, base, r.Tree, deletedSparse)
+	if len(absentSparseRewrite) > 0 {
+		cpWorktreeChanged, err = s.checkpointWorktreeChangedPaths(ctx, r.Path, r.Head, r.Index, r.Tree, absentSparseRewrite)
 		if err != nil {
 			return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
 		}
 	}
+	var rewriteSkipWT map[string]bool
 	for i := 0; i+1 < len(fields); i += 2 {
 		status, name := fields[i], fields[i+1]
 		if !sc.has(name) {
 			continue
 		}
-		// Absent out-of-cone sparse-checkout entries must neither appear as
-		// phantom deletions nor be materialized onto disk outside the cone.
-		if skipWT[name] {
-			continue
-		}
-		if status == "D" && sparseExcluded[name] && !cpWorktreeChanged[name] {
-			continue
+		// Absent out-of-cone sparse-checkout entries representing pure HEAD
+		// drift must neither appear as phantom deletions nor be materialized
+		// onto disk outside the cone. Entries the checkpoint itself modified
+		// or added relative to r.Head/r.Index remain restorable.
+		if skipWT[name] || sparseExcluded[name] {
+			if status == "A" || !cpWorktreeChanged[name] {
+				continue
+			}
 		}
 		// The invariant: a restore may only touch paths whose current
 		// content the pre-restore checkpoint fully recorded, and may only
@@ -539,13 +539,18 @@ func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, err
 			rp.Delete = append(rp.Delete, change)
 		default: // M, D, T, C
 			rp.Rewrite = append(rp.Rewrite, change)
+			if skipWT[name] {
+				if rewriteSkipWT == nil {
+					rewriteSkipWT = map[string]bool{}
+				}
+				rewriteSkipWT[name] = true
+			}
 		}
 	}
-	for _, c := range rawStaged {
-		if !c.Carried && (skipWT[c.Rel] || sparseExcluded[c.Rel]) {
-			continue
-		}
-		rp.Staged = append(rp.Staged, c)
+	rp.skipWT = rewriteSkipWT
+	rp.Staged, _, err = s.filterStagedSparseWithState(ctx, r.Path, r.Head, r.Index, rawStaged, skipWT, sparseExcluded)
+	if err != nil {
+		return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
 	}
 	for _, s := range skipped {
 		rp.Skipped = append(rp.Skipped, s)
@@ -709,6 +714,7 @@ func (s *Service) restoreRepos(ctx context.Context, plans []RepoPlan) (rewritten
 			}
 			readyRewrite = append(readyRewrite, f)
 		}
+		var repoRewritten []FileChange
 		if len(readyRewrite) > 0 {
 			if _, err := s.restoreFiles(ctx, rp.Path, commit, readyRewrite); err != nil {
 				// Report per file rather than one opaque failure.
@@ -716,11 +722,17 @@ func (s *Service) restoreRepos(ctx context.Context, plans []RepoPlan) (rewritten
 					if e := s.restoreOne(ctx, rp.Path, commit, f.Rel); e != nil {
 						failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: e.Error()})
 					} else {
-						rewritten = append(rewritten, f)
+						repoRewritten = append(repoRewritten, f)
 					}
 				}
 			} else {
-				rewritten = append(rewritten, readyRewrite...)
+				repoRewritten = readyRewrite
+			}
+		}
+		if len(repoRewritten) > 0 {
+			rewritten = append(rewritten, repoRewritten...)
+			if skipFails := s.clearSkipWorktree(ctx, rp.Path, rp.Root, repoRewritten, rp.skipWT); len(skipFails) > 0 {
+				failures = append(failures, skipFails...)
 			}
 		}
 	}
@@ -1132,7 +1144,7 @@ func (s *Service) indexResets(ctx context.Context, plan Plan, pre Checkpoint) (m
 			return nil, nil, err
 		}
 		gitDir, commonDir, _ := gitx.Dirs(rp.Path)
-		kept, absentSparse, err := s.filterStagedSparse(ctx, rp.Path, gitDir, commonDir, cp, changes)
+		kept, absentSparse, err := s.filterStagedSparse(ctx, rp.Path, gitDir, commonDir, rp.target.Head, cp, changes)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -362,9 +362,10 @@ func splitIndexEnv(ctx context.Context, repo, gitDir, common, dir string, env []
 
 // WorktreeIndex adds intent-to-add entries for the untracked files included
 // by WorktreeCommit to a private copy of the user's index. With GIT_INDEX_FILE
-// set to this copy, `git diff <snapshot>` lines up untracked files on both
-// sides without recording anything in the repository (BG1-12). Call done
-// to remove the index.
+// set to this copy (and -c index.sparse=false so Git does not re-collapse
+// out-of-cone intent-to-add entries on sparse-index repos), `git diff
+// <snapshot>` lines up untracked files on both sides without recording
+// anything in the repository (BG1-12). Call done to remove the index.
 func WorktreeIndex(ctx context.Context, repo string, maxFileSize int64) (index string, done func(), err error) {
 	env, discard, err := IndexReadEnv(ctx, repo, true)
 	if err != nil {
@@ -405,8 +406,11 @@ func WorktreeIndex(ctx context.Context, repo string, maxFileSize int64) (index s
 		for _, rel := range picked.Untracked {
 			spec.WriteString(rel + "\x00")
 		}
-		// The private index also needs untracked files outside the cone.
-		args := gitx.WithoutHooks("--literal-pathspecs", "-c", "core.splitIndex=false",
+		// The private index also needs untracked files outside the cone. Keep
+		// index.sparse=false so Git 2.39 does not re-collapse the expanded
+		// private index around out-of-cone CE_INTENT_TO_ADD entries (which
+		// segfaults when an out-of-cone directory has only untracked files).
+		args := gitx.WithoutHooks("--literal-pathspecs", "-c", "core.splitIndex=false", "-c", "index.sparse=false",
 			"add", "--sparse", "-N", "--pathspec-from-file=-", "--pathspec-file-nul")
 		if _, err := s.git(ctx, repo, env, spec.Bytes(), args...); err != nil {
 			done()

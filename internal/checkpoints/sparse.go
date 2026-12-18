@@ -300,26 +300,78 @@ func (s *Service) checkpointTreeDiffPaths(ctx context.Context, repo, base, tree 
 	return changed, nil
 }
 
-// filterStagedSparse omits pure HEAD-drift (!Carried) entries on absent
-// out-of-cone paths and returns the remaining staged entries alongside the set
-// of kept paths that are absent out-of-cone (so resetIndex can preserve
-// CE_SKIP_WORKTREE on entries restored into the index).
-func (s *Service) filterStagedSparse(ctx context.Context, repo, gitDir, commonDir, oidTemplate string, staged []StagedChange) (kept []StagedChange, absentSparse map[string]bool, err error) {
-	if len(staged) == 0 {
-		return staged, nil, nil
+// checkpointWorktreeChangedPaths reports which paths in want were modified,
+// added, or deleted in the checkpoint's working tree snapshot relative to the
+// checkpoint's HEAD commit or staged index tree. On an unborn branch
+// (head == ""), every path in want is considered changed by the checkpoint.
+func (s *Service) checkpointWorktreeChangedPaths(ctx context.Context, repo, head, index, tree string, want []string) (map[string]bool, error) {
+	if len(want) == 0 {
+		return nil, nil
 	}
-	rels := make([]string, len(staged))
-	for i, c := range staged {
-		rels[i] = c.Rel
+	if head == "" {
+		all := make(map[string]bool, len(want))
+		for _, rel := range want {
+			all[rel] = true
+		}
+		return all, nil
 	}
-	skipWT, sparseExcluded, err := s.absentSparseState(ctx, repo, gitDir, commonDir, oidTemplate, rels)
+	changed, err := s.checkpointTreeDiffPaths(ctx, repo, head, tree, want)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	if index == "" || index == tree {
+		return changed, nil
+	}
+	var remaining []string
+	for _, rel := range want {
+		if !changed[rel] {
+			remaining = append(remaining, rel)
+		}
+	}
+	if len(remaining) == 0 {
+		return changed, nil
+	}
+	idxChanged, err := s.checkpointTreeDiffPaths(ctx, repo, index, tree, remaining)
+	if err != nil {
+		return nil, err
+	}
+	if len(idxChanged) == 0 {
+		return changed, nil
+	}
+	if changed == nil {
+		return idxChanged, nil
+	}
+	for rel := range idxChanged {
+		changed[rel] = true
+	}
+	return changed, nil
+}
+
+// filterStagedSparseWithState omits pure HEAD-drift (!Carried and unchanged in
+// the checkpoint's index relative to cpHead) entries on absent out-of-cone
+// paths using precomputed skipWT/sparseExcluded maps, and returns the
+// remaining staged entries alongside the subset that are absent out-of-cone.
+func (s *Service) filterStagedSparseWithState(ctx context.Context, repo, cpHead, cpIndex string, staged []StagedChange, skipWT, sparseExcluded map[string]bool) (kept []StagedChange, absentSparse map[string]bool, err error) {
+	if len(staged) == 0 {
+		return []StagedChange{}, nil, nil
+	}
+	var checkCP []string
+	for _, c := range staged {
+		if !c.Carried && (skipWT[c.Rel] || sparseExcluded[c.Rel]) {
+			checkCP = append(checkCP, c.Rel)
+		}
+	}
+	var cpIndexChanged map[string]bool
+	if len(checkCP) > 0 {
+		cpIndexChanged, err = s.checkpointTreeDiffPaths(ctx, repo, cpHead, cpIndex, checkCP)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	kept = make([]StagedChange, 0, len(staged))
 	for _, c := range staged {
 		isAbsentSparse := skipWT[c.Rel] || sparseExcluded[c.Rel]
-		if isAbsentSparse && !c.Carried {
+		if isAbsentSparse && !c.Carried && !cpIndexChanged[c.Rel] {
 			continue
 		}
 		kept = append(kept, c)
@@ -331,6 +383,59 @@ func (s *Service) filterStagedSparse(ctx context.Context, repo, gitDir, commonDi
 		}
 	}
 	return kept, absentSparse, nil
+}
+
+// filterStagedSparse computes absent out-of-cone sparse state for staged and
+// applies filterStagedSparseWithState so planRepo and indexResets agree.
+func (s *Service) filterStagedSparse(ctx context.Context, repo, gitDir, commonDir, cpHead, cpIndex string, staged []StagedChange) (kept []StagedChange, absentSparse map[string]bool, err error) {
+	if len(staged) == 0 {
+		return []StagedChange{}, nil, nil
+	}
+	rels := make([]string, len(staged))
+	for i, c := range staged {
+		rels[i] = c.Rel
+	}
+	skipWT, sparseExcluded, err := s.absentSparseState(ctx, repo, gitDir, commonDir, cpIndex, rels)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.filterStagedSparseWithState(ctx, repo, cpHead, cpIndex, staged, skipWT, sparseExcluded)
+}
+
+// clearSkipWorktree clears CE_SKIP_WORKTREE on paths that were absent with
+// CE_SKIP_WORKTREE before Restore and have just been materialized onto disk,
+// so Git's index reflects the materialized working-tree files.
+func (s *Service) clearSkipWorktree(ctx context.Context, repoPath, repoRoot string, done []FileChange, skipWT map[string]bool) []Failure {
+	if len(done) == 0 || len(skipWT) == 0 {
+		return nil
+	}
+	var toClear []FileChange
+	for _, f := range done {
+		if !skipWT[f.Rel] {
+			continue
+		}
+		if _, err := os.Lstat(f.Path); err == nil {
+			toClear = append(toClear, f)
+		}
+	}
+	if len(toClear) == 0 {
+		return nil
+	}
+	var stdin bytes.Buffer
+	for _, f := range toClear {
+		stdin.WriteString(f.Rel)
+		stdin.WriteByte(0)
+	}
+	if _, err := s.git(ctx, repoPath, nil, stdin.Bytes(), "update-index", "--no-skip-worktree", "-z", "--stdin"); err == nil {
+		return nil
+	}
+	var failures []Failure
+	for _, f := range toClear {
+		if _, err := s.git(ctx, repoPath, nil, []byte(f.Rel+"\x00"), "update-index", "--no-skip-worktree", "-z", "--stdin"); err != nil {
+			failures = append(failures, Failure{Repo: repoRoot, Path: f.Path, Rel: f.Rel, Err: err.Error(), Index: true})
+		}
+	}
+	return failures
 }
 
 // reapplySkipWorktree restores the CE_SKIP_WORKTREE bit on absent out-of-cone
