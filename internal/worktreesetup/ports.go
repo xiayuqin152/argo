@@ -23,14 +23,29 @@ func segmentFree(start int) bool {
 }
 
 func portFree(port int) bool {
-	// Binding the wildcard address catches listeners on every interface,
-	// which is what a dev server bound to 0.0.0.0 looks like. IPv6 may be
-	// disabled; a failure there is not evidence that the port is taken.
-	if !bindFree("tcp4", fmt.Sprintf("0.0.0.0:%d", port)) {
+	return portFreeWith(port, bindFree)
+}
+
+func portFreeWith(port int, free func(network, addr string) bool) bool {
+	// Binding wildcard addresses catches listeners on every interface, while
+	// explicit loopback probes are required alongside them: on macOS/BSD, Go's
+	// net.Listen sets SO_REUSEADDR, allowing wildcard binds to succeed
+	// alongside active 127.0.0.1 or [::1] listeners. IPv6 may be disabled; a
+	// failure there is not evidence that the port is taken.
+	if !free("tcp4", fmt.Sprintf("0.0.0.0:%d", port)) {
 		return false
 	}
-	if !bindFree("tcp6", fmt.Sprintf("[::]:%d", port)) {
-		if ipv6Disabled() {
+	if !free("tcp4", fmt.Sprintf("127.0.0.1:%d", port)) {
+		return false
+	}
+	if !free("tcp6", fmt.Sprintf("[::]:%d", port)) {
+		if !free("tcp6", "[::]:0") {
+			return true
+		}
+		return false
+	}
+	if !free("tcp6", fmt.Sprintf("[::1]:%d", port)) {
+		if !free("tcp6", "[::1]:0") {
 			return true
 		}
 		return false
@@ -45,15 +60,6 @@ func bindFree(network, addr string) bool {
 	}
 	_ = l.Close()
 	return true
-}
-
-func ipv6Disabled() bool {
-	l, err := net.Listen("tcp6", "[::]:0")
-	if err != nil {
-		return true
-	}
-	_ = l.Close()
-	return false
 }
 
 func portInSegment(port, start int) bool {

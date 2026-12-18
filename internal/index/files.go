@@ -399,11 +399,12 @@ func readSourceInto(path string, maxSize int64, buf *[]byte) (content []byte, in
 	return dst[:readN], info, true, nil
 }
 
-// gitHeadFingerprint identifies the checked-out commit of a git root
-// without running git: the HEAD file plus the ref it points to (loose ref
-// in the worktree's or the common git dir, else packed-refs metadata). It
-// returns "" for non-git roots. Linked worktrees (".git" file with
-// "gitdir:") are supported.
+// gitHeadFingerprint identifies the checked-out commit and sparse-checkout
+// state of a git root without running git: the HEAD file plus the ref it
+// points to (loose ref in the worktree's or the common git dir, else
+// packed-refs metadata), and stat metadata of sparse-checkout control files
+// when info/sparse-checkout is present. It returns "" for non-git roots.
+// Linked worktrees (".git" file with "gitdir:") are supported.
 func gitHeadFingerprint(root string) string {
 	hasDotGit, gitDir, commonDir, err := gitx.InspectGitRoot(root)
 	if !hasDotGit || err != nil {
@@ -414,35 +415,75 @@ func gitHeadFingerprint(root string) string {
 		return ""
 	}
 	h := strings.TrimRight(string(head), " \t\r\n")
+	fp := ""
 	ref, ok := strings.CutPrefix(h, "ref:")
 	if !ok {
-		return h // detached HEAD: the commit itself
+		fp = h // detached HEAD: the commit itself
+	} else {
+		ref = strings.TrimLeft(ref, " \t")
+		if !strings.HasPrefix(ref, "refs/") || strings.ContainsRune(ref, '\\') {
+			return ""
+		}
+		dirs := []string{gitDir}
+		if commonDir != "" && commonDir != gitDir {
+			dirs = append(dirs, commonDir)
+		}
+		for _, d := range dirs {
+			base := filepath.Clean(d)
+			refPath := filepath.Clean(filepath.Join(base, filepath.FromSlash(ref)))
+			rel, err := filepath.Rel(base, refPath)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				continue
+			}
+			if v, ok := gitx.ReadGitFile(refPath); ok {
+				fp = h + "@" + strings.TrimSpace(string(v))
+				break
+			}
+		}
+		if fp == "" {
+			for _, d := range dirs {
+				if st, err := os.Stat(filepath.Join(d, "packed-refs")); err == nil {
+					fp = fmt.Sprintf("%s@packed:%d:%d", h, st.ModTime().UnixNano(), st.Size())
+					break
+				}
+			}
+		}
+		if fp == "" {
+			fp = h
+		}
 	}
-	ref = strings.TrimLeft(ref, " \t")
-	if !strings.HasPrefix(ref, "refs/") || strings.ContainsRune(ref, '\\') {
+	if fp == "" {
 		return ""
 	}
-	dirs := []string{gitDir}
-	if commonDir != "" && commonDir != gitDir {
-		dirs = append(dirs, commonDir)
+	return fp + sparseCheckoutFingerprint(gitDir, commonDir)
+}
+
+func formatFileVersion(v fileVersion) string {
+	return fmt.Sprintf("%d:%d:%d:%d:%d", v.dev, v.ino, v.size, v.mtime, v.ctime)
+}
+
+func sparseCheckoutFingerprint(gitDir, commonDir string) string {
+	st, err := os.Stat(filepath.Join(gitDir, "info", "sparse-checkout"))
+	if err != nil {
+		return ""
 	}
-	for _, d := range dirs {
-		base := filepath.Clean(d)
-		refPath := filepath.Clean(filepath.Join(base, filepath.FromSlash(ref)))
-		rel, err := filepath.Rel(base, refPath)
-		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			continue
-		}
-		if v, ok := gitx.ReadGitFile(refPath); ok {
-			return h + "@" + strings.TrimSpace(string(v))
-		}
+	var b strings.Builder
+	b.WriteString("|sparse:")
+	b.WriteString(formatFileVersion(versionOf(st)))
+	wtSt, wtErr := os.Stat(filepath.Join(gitDir, "config.worktree"))
+	if wtErr == nil {
+		b.WriteString("|wtcfg:")
+		b.WriteString(formatFileVersion(versionOf(wtSt)))
 	}
-	for _, d := range dirs {
-		if st, err := os.Stat(filepath.Join(d, "packed-refs")); err == nil {
-			return fmt.Sprintf("%s@packed:%d:%d", h, st.ModTime().UnixNano(), st.Size())
-		}
+	cfgDir := gitDir
+	if wtErr != nil && commonDir != "" && commonDir != gitDir {
+		cfgDir = commonDir
 	}
-	return h
+	if cfgSt, err := os.Stat(filepath.Join(cfgDir, "config")); err == nil {
+		b.WriteString("|cfg:")
+		b.WriteString(formatFileVersion(versionOf(cfgSt)))
+	}
+	return b.String()
 }
 
 // listGenerated lists the indexable files of the git-ignored directories
@@ -471,24 +512,92 @@ func listGenerated(ctx context.Context, root, gitDir string, include []string, l
 	}
 	// Keep the same repository as the ordinary listing. An operational
 	// error here must not turn an existing generated tree into a deletion.
-	env := []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + gitx.RealPath(root)}
+	realRoot := gitx.RealPath(root)
+	env := []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + realRoot}
 	dirs, err := gitx.RunEnv(ctx, root, env, nil, args...)
 	if err != nil {
 		return listing{}, err
 	}
-	// Intersect the notified paths with Git's ignored directories. Either
-	// can be the parent: a moved package or a file inside a generated tree.
+	hasBare := false
+	for _, in := range include {
+		if !strings.Contains(in, "/") {
+			hasBare = true
+			break
+		}
+	}
+	validDir := gitx.NewWorktreeDirCheck(realRoot)
+	checkouts := checkoutDirs{}
+	// Intersect the notified paths with Git's ignored entries. Either can be
+	// the parent: a moved package, an ignored ancestor, or a file inside a
+	// partially-tracked generated tree.
 	var paths []string
 	parents := map[string]bool{}
-	for dir := range strings.SplitSeq(string(dirs), "\x00") {
-		rel, ok := strings.CutSuffix(dir, "/")
-		if !ok || !includes(include, rel) {
+	for entry := range strings.SplitSeq(string(dirs), "\x00") {
+		if entry == "" {
 			continue
 		}
-		if scope == nil || underPath(scope, rel) {
-			paths = append(paths, rel)
-		} else {
-			parents[rel] = true
+		rel, isDir := strings.CutSuffix(entry, "/")
+		if !isDir {
+			// Individual ignored file emitted when an included directory holds
+			// a tracked file (e.g. .gitkeep/.gitignore) or ignores contents via *.
+			if LangOf(entry) != "" && !hiddenPath(entry) && !skipComponent(entry) &&
+				underInclude(include, path.Dir(entry)) && (scope == nil || underPath(scope, entry)) {
+				paths = append(paths, entry)
+			}
+			continue
+		}
+		if underInclude(include, rel) {
+			if scope == nil || underPath(scope, rel) {
+				paths = append(paths, rel)
+			} else {
+				parents[rel] = true
+			}
+			continue
+		}
+		// rel is a wholly-ignored directory that may be an ancestor of
+		// configured include entries (e.g. .gitignore ignores build/ while
+		// include names build/gen-cpp or bare gen-cpp).
+		if hiddenPath(rel) || skipComponent(rel) || checkouts.nested(realRoot, rel) != "" {
+			continue
+		}
+		prefix := rel + "/"
+		for _, in := range include {
+			if !strings.Contains(in, "/") || !strings.HasPrefix(in, prefix) {
+				continue
+			}
+			if underInclude(include, path.Dir(in)) || hiddenPath(in) || skipComponent(in) {
+				continue
+			}
+			if scope == nil || underPath(scope, in) {
+				if validDir(in) {
+					paths = append(paths, in)
+				}
+			} else {
+				parents[in] = true
+			}
+		}
+		if hasBare {
+			if scope == nil || underPath(scope, rel) {
+				if err := walkIgnoredBareIncludes(ctx, realRoot, rel, include, &paths); err != nil {
+					return listing{}, err
+				}
+			} else {
+				for p := range scope {
+					if !strings.HasPrefix(p, prefix) || hiddenPath(p) || skipComponent(p) {
+						continue
+					}
+					if underInclude(include, p) || underInclude(include, path.Dir(p)) {
+						paths = append(paths, p)
+						continue
+					}
+					if !validDir(p) || checkouts.nested(realRoot, p) != "" {
+						continue
+					}
+					if err := walkIgnoredBareIncludes(ctx, realRoot, p, include, &paths); err != nil {
+						return listing{}, err
+					}
+				}
+			}
 		}
 	}
 	for p := range scope {
@@ -496,10 +605,60 @@ func listGenerated(ctx context.Context, root, gitDir string, include []string, l
 			paths = append(paths, p)
 		}
 	}
+	paths = prunePaths(paths)
 	if len(paths) == 0 {
 		return listing{}, nil
 	}
 	return walkPathspec(ctx, root, limit, paths)
+}
+
+func walkIgnoredBareIncludes(ctx context.Context, realRoot, startRel string, include []string, out *[]string) error {
+	start := filepath.Join(realRoot, filepath.FromSlash(startRel))
+	fi, err := os.Lstat(start)
+	if err != nil || !fi.IsDir() {
+		return nil
+	}
+	return filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") || name == "node_modules" {
+			return fs.SkipDir
+		}
+		if _, err := os.Lstat(filepath.Join(p, ".git")); err == nil {
+			return fs.SkipDir
+		}
+		dRel := startRel
+		if p != start {
+			dRel = startRel + filepath.ToSlash(strings.TrimPrefix(p, start))
+		}
+		if includes(include, dRel) {
+			*out = append(*out, dRel)
+			return fs.SkipDir
+		}
+		return nil
+	})
+}
+
+func prunePaths(paths []string) []string {
+	if len(paths) <= 1 {
+		return paths
+	}
+	slices.Sort(paths)
+	kept := make(map[string]bool, len(paths))
+	out := paths[:0]
+	for _, p := range paths {
+		if underPath(kept, p) {
+			continue
+		}
+		kept[p] = true
+		out = append(out, p)
+	}
+	return out
 }
 
 func underPath(paths map[string]bool, p string) bool {
@@ -539,10 +698,24 @@ func includes(include []string, rel string) bool {
 }
 
 // IncludesGeneratedDir reports whether an ignored, slash-separated directory
-// under a root is part of a configured generated tree. Its descendants need
-// watches too, even before the first source file exists.
+// under a root is part of (or an ancestor on the path to) a configured
+// generated tree. Its descendants need watches too, even before the first
+// source file exists.
 func (m *Manager) IncludesGeneratedDir(rel string) bool {
-	return !hiddenPath(rel) && !skipComponent(rel) && underInclude(m.cfg.include, rel)
+	if rel == "" || rel == "." || hiddenPath(rel) || skipComponent(rel) {
+		return false
+	}
+	return underInclude(m.cfg.include, rel) || ancestorOfInclude(m.cfg.include, rel)
+}
+
+func ancestorOfInclude(include []string, rel string) bool {
+	prefix := rel + "/"
+	for _, in := range include {
+		if strings.HasPrefix(in, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func underInclude(include []string, dir string) bool {
