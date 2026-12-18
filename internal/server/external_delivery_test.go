@@ -683,3 +683,97 @@ func TestHostedWakeRestoresAnUnchangedHoldAfterItsIntentReceipt(t *testing.T) {
 		t.Fatalf("busy wake wrote input: %q %v", b, err)
 	}
 }
+
+func TestHostedWakeHoldsOnPrePasteScreenRefusalAndDeliversWhenIdle(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, tc := range []struct {
+		mode   string
+		marker string
+	}{
+		{mode: "busy", marker: "esc to interrupt"},
+		{mode: "dialog", marker: "Enter to confirm"},
+		{mode: "draft", marker: "已有草稿"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			f := newHostedFixture(t, "claude")
+			_, origin, d, err := f.e.s.hostedSession(f.ws, f.engine, f.sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, f.control, tc.mode)
+			eventually(t, "fixture screen mode "+tc.mode, func() bool {
+				b, _ := f.tmux("-S", f.socket, "capture-pane", "-p", "-t", f.pane).Output()
+				return strings.Contains(string(b), tc.marker)
+			})
+			text := "hold until idle"
+			it, err := f.e.s.wakes.addDestination(externalRun(f.engine, f.sid), origin, text, "wake", time.Now(), d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				f.e.s.wakes.deliverDue(time.Now())
+				items := f.e.s.wakes.list(it.Terminal)
+				if len(items) != 1 || items[0].Status != "pending" || items[0].Reason == "" {
+					t.Fatalf("pre-paste refusal %s tick %d discarded wake: %+v", tc.mode, i, items)
+				}
+			}
+			f.e.s.wakes.reload()
+			if items := f.e.s.wakes.list(it.Terminal); len(items) != 1 || items[0].Status != "pending" {
+				t.Fatalf("pending wake after %s did not survive reload: %+v", tc.mode, items)
+			}
+			if b, err := os.ReadFile(f.log); err != nil || len(b) != 0 {
+				t.Fatalf("pre-paste refusal %s wrote bytes: %q %v", tc.mode, b, err)
+			}
+
+			write(t, f.control, "idle")
+			eventually(t, "fixture returned to idle", func() bool {
+				screen, err := (hostedDeliveryTarget{f.e.s, d, origin}).verify()
+				return err == nil && providers.ComposerIdle(f.engine, screen.Lines, screen.CursorX, screen.CursorY)
+			})
+			f.e.s.wakes.deliverDue(time.Now())
+			items := f.e.s.wakes.list(it.Terminal)
+			if len(items) != 1 || items[0].Status != "delivered" || items[0].Reason != "" {
+				t.Fatalf("held wake did not deliver once idle: %+v", items)
+			}
+			want := pasteStart + text + pasteEnd + "\r"
+			waitWakeText(t, f.log, want)
+			if b, err := os.ReadFile(f.log); err != nil || string(b) != want {
+				t.Fatalf("delivered payload = %q (err=%v), want %q", b, err, want)
+			}
+		})
+	}
+
+	t.Run("dialog-after-paste-still-discards", func(t *testing.T) {
+		f := newHostedFixture(t, "claude")
+		_, origin, d, err := f.e.s.hostedSession(f.ws, f.engine, f.sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, f.control, "dialog-after-paste")
+		// Wait briefly for the fixture loop to observe control mode before delivery.
+		time.Sleep(60 * time.Millisecond)
+		text := "paste once only"
+		it, err := f.e.s.wakes.addDestination(externalRun(f.engine, f.sid), origin, text, "wake", time.Now(), d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.e.s.wakes.deliverDue(time.Now())
+		items := f.e.s.wakes.list(it.Terminal)
+		if len(items) != 1 || items[0].Status != "discarded" || items[0].Reason == "" {
+			t.Fatalf("post-paste refusal must discard wake: %+v", items)
+		}
+		want := pasteStart + text + pasteEnd
+		waitWakeText(t, f.log, want)
+		if b, err := os.ReadFile(f.log); err != nil || string(b) != want {
+			t.Fatalf("post-paste log = %q (err=%v), want %q", b, err, want)
+		}
+		write(t, f.control, "idle")
+		f.e.s.wakes.reload()
+		f.e.s.wakes.deliverDue(time.Now().Add(time.Second))
+		if b, err := os.ReadFile(f.log); err != nil || string(b) != want {
+			t.Fatalf("post-paste refusal was replayed: %q (err=%v)", b, err)
+		}
+	})
+}

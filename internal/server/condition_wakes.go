@@ -251,6 +251,8 @@ func (s *Server) conditionSource(it *terminalWake) error {
 
 func conditionResolved(it *terminalWake, outcome string, now time.Time) {
 	it.Condition.Outcome, it.Condition.ResolvedAt = outcome, now.UTC()
+	it.Condition.Context = ""
+	it.Condition.Content = conditionContent(*it)
 	it.Status, it.NotBefore, it.Reason = "pending", now.UTC(), ""
 }
 

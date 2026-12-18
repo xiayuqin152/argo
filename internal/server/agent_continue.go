@@ -997,7 +997,7 @@ func (c *continueEngine) handleDoneView(run string, info ptyd.Info, v teamView) 
 	if !info.Alive || v.State != state.Done || v.Interrupted {
 		return
 	}
-	if v.autoContinueHeld {
+	if v.autoContinueHeld || v.Wakeup != nil {
 		c.cancelRetry(run)
 		return
 	}
