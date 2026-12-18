@@ -66,11 +66,26 @@ test('rich-markdown.js & file-group.js: non-slash table menu closes on editor cl
     'closeMenu cancels pending slashTimer');
 
   // Verify FileGroup.show() and FileGroup.deactivate() close richEditor menu alongside code.deactivate().
-  const context = vm.createContext({ Map, Array, clearInterval });
+  const context = vm.createContext({ Map, Set, Array, clearInterval });
   const synthetic = (values) => new vm.SyntheticModule(Object.keys(values), function () {
     for (const [k, v] of Object.entries(values)) this.setExport(k, v);
   }, { context });
-  const makeEl = () => ({ hidden: false, children: [], querySelector: () => null, append(...k) { this.children.push(...k); }, replaceChildren(...k) { this.children = k; } });
+  const makeEl = (_spec, _attrs, ...kids) => {
+    const children = kids.filter((k) => k && typeof k === 'object' && !('onclick' in k && !('children' in k)));
+    return {
+      hidden: false,
+      textContent: '',
+      title: '',
+      children,
+      get firstElementChild() { return this.children[0]; },
+      classList: { toggle() {} },
+      setAttribute() {},
+      scrollIntoView() {},
+      querySelector: () => null,
+      append(...k) { this.children.push(...k); },
+      replaceChildren(...k) { this.children = k; },
+    };
+  };
   const deps = {
     './util.js': { h: makeEl, basename: (p) => p, icon: () => makeEl(), bus: { emit() {} } },
     './terminals.js': { closePane() {}, savePaneLeaf() {} },
