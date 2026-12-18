@@ -2395,6 +2395,10 @@ ready.then(() => setTimeout(() => { checkpoints.syncCheckpointSettings().catch((
 bus.on('digest-open', async (t) => {
   if (!t?.id) return;
   const intent = beginNavigation();
+  if (t.hostID && t.hostID !== activeHostID()) {
+    await focusHost(t.hostID, { ws: t.ws || null, intent });
+    if (!intent() || activeHostID() !== t.hostID) return;
+  }
   if (t.ws && t.ws !== app.wsId) {
     if (!app.workspaces.some((w) => w.id === t.ws)) { toast('这一行所在的工作区已经不存在了', 'warn'); return; }
     await switchWorkspace(t.ws, null, { intent });
@@ -2433,16 +2437,24 @@ bus.on('in-workspace', async ({ ws, then } = {}) => {
 // first, then launch with that workspace, so the terminal never lands here.
 // FT134-01/FT135-01: a toast's 「打开任务」/「切过去并启动」 for a task made
 // in the background: switch there, then (if that worked) run `then`.
-bus.on('open-in-workspace', async ({ hostID, ws, ctx = null, then } = {}) => {
+bus.on('open-in-workspace', async ({ hostID, ws, ctx = null, then, onCancel } = {}) => {
   const intent = beginNavigation();
-  if (hostID && hostID !== activeHostID()) {
-    await focusHost(hostID, { ws, intent });
-    if (!intent() || activeHostID() !== hostID) return;
+  let ran = false;
+  try {
+    if (hostID && hostID !== activeHostID()) {
+      await focusHost(hostID, { ws, intent });
+      if (!intent() || activeHostID() !== hostID) return;
+    }
+    if (!app.workspaces.some((w) => w.id === ws)) { toast('这个工作区已经不存在了', 'warn'); return; }
+    const target = { hostID: hostID || activeHostID(), wsID: ws };
+    await switchWorkspace(ws, ctx, { focus: true, intent });
+    if (intent() && stillFocused(target)) {
+      ran = true;
+      await then?.();
+    }
+  } finally {
+    if (!ran) onCancel?.({ stale: !intent() });
   }
-  if (!app.workspaces.some((w) => w.id === ws)) { toast('这个工作区已经不存在了', 'warn'); return; }
-  const target = { hostID: hostID || activeHostID(), wsID: ws };
-  await switchWorkspace(ws, ctx, { focus: true, intent });
-  if (intent() && stillFocused(target)) await then?.();
 });
 bus.on('session-launch', async ({ hostID, session: s, mode, profile = '', autoProfile = '', newTab = false, ws = s?.ws, drop = null } = {}) => {
   if (!s?.id || !ws) return;

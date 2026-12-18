@@ -611,6 +611,7 @@ test('openDigest skips timezone for custom range, caches timezone across range s
     const stubs = {
       'api.js': { api, apiFor: () => api },
       'host-client.js': { activeHostID: () => 'self' },
+      'host-storage.js': { storageSlot: (prefix, hostID) => `${prefix}.${hostID}` },
       'caps.js': { hasCap: () => false, CAP: {} },
       'commands.js': { register: noop },
       'ui.js': {

@@ -790,7 +790,10 @@ func parseRaw(out string) []rawWorktree {
 		}
 		switch key {
 		case "HEAD":
-			cur.Head = val
+			// Git emits an all-zero OID for an unborn worktree; treat it as no commit.
+			if !isZeroHash(val) {
+				cur.Head = val
+			}
 		case "branch":
 			cur.Branch = strings.TrimPrefix(val, "refs/heads/")
 		case "detached":

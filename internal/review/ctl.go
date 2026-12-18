@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"loom/internal/control"
+	"loom/internal/workspace"
 )
 
 // Control methods used by `loomd review` (cmd/loomd/review.go).
@@ -162,15 +163,7 @@ func (s *Service) RegisterControl(c *control.Server) {
 		if err := params(req, &p); err != nil {
 			return nil, err
 		}
-		path := p.Repo
-		if path == "" {
-			path = p.CWD
-		}
-		ws, top, err := s.findWorkspace(firstNonEmpty(req.Run, req.TaskRun), path)
-		if err != nil {
-			return nil, usage(err.Error())
-		}
-		list, err := s.listNotes(ctx, ws, top, "", p.Open)
+		list, err := s.ctlList(ctx, req, p)
 		return list, asControl(err)
 	})
 	c.Handle(MethodComment, func(ctx context.Context, req control.Request) (any, error) {
@@ -183,13 +176,50 @@ func (s *Service) RegisterControl(c *control.Server) {
 	})
 }
 
+func resolveRepoParam(repo, cwd string) (string, error) {
+	if repo == "" || filepath.IsAbs(repo) {
+		return repo, nil
+	}
+	if !filepath.IsAbs(cwd) {
+		return "", usage("使用相对 --repo 路径时，cwd 必须是绝对路径")
+	}
+	return filepath.Join(cwd, repo), nil
+}
+
+func (s *Service) workspaceContaining(path string) (workspace.Workspace, bool, error) {
+	if path == "" {
+		return workspace.Workspace{}, false, nil
+	}
+	list, err := s.WS.List()
+	if err != nil {
+		return workspace.Workspace{}, false, err
+	}
+	for _, ws := range list {
+		if _, err := ws.Resolve(path); err == nil {
+			return ws, true, nil
+		}
+	}
+	return workspace.Workspace{}, false, nil
+}
+
+func (s *Service) ctlList(ctx context.Context, req control.Request, p ListParams) ([]Note, error) {
+	repo, err := resolveRepoParam(p.Repo, p.CWD)
+	if err != nil {
+		return nil, err
+	}
+	path := firstNonEmpty(repo, p.CWD)
+	ws, top, err := s.findWorkspace(firstNonEmpty(req.Run, req.TaskRun), path)
+	if err != nil {
+		return nil, usage(err.Error())
+	}
+	return s.listNotes(ctx, ws, top, "", p.Open)
+}
+
 func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams) (OpenResult, error) {
 	scopeRun := firstNonEmpty(req.Run, req.TaskRun)
-	if p.Repo != "" && !filepath.IsAbs(p.Repo) {
-		if !filepath.IsAbs(p.CWD) {
-			return OpenResult{}, usage("使用相对 --repo 路径时，cwd 必须是绝对路径")
-		}
-		p.Repo = filepath.Join(p.CWD, p.Repo)
+	var err error
+	if p.Repo, err = resolveRepoParam(p.Repo, p.CWD); err != nil {
+		return OpenResult{}, err
 	}
 	path := firstNonEmpty(p.Repo, p.CWD)
 	if p.MR != "" {
@@ -267,21 +297,53 @@ func (s *Service) ctlComment(ctx context.Context, req control.Request, p Comment
 	if req.Run == "" {
 		return Note{}, usage("review comment 只能在 Argo 启动的 Agent 里使用（缺少 LOOM_RUN_ID）")
 	}
+	var err error
+	if p.Repo, err = resolveRepoParam(p.Repo, p.CWD); err != nil {
+		return Note{}, err
+	}
 	in := NewNote{Path: p.Path, Side: p.Side, StartLine: p.StartLine, EndLine: p.EndLine, Body: p.Body}
 	if in.EndLine == 0 {
 		in.EndLine = in.StartLine
 	}
-	path := firstNonEmpty(p.Repo, p.CWD)
-	ws, top, wsErr := s.findWorkspace(req.Run, path)
+	var ws workspace.Workspace
+	var top string
 	if p.MR != "" {
 		_, ref, err := s.parseMR(p.MR)
 		if err != nil {
 			return Note{}, err
 		}
-		if wsErr != nil {
-			return Note{}, usage("当前目录不在 Argo 工作区内，请用 --repo 指定 MR 的本地检出")
+		var bound bool
+		ws, bound, err = s.runWorkspace(req.Run)
+		if err != nil {
+			return Note{}, &control.Error{Msg: err.Error(), Code: control.CodeFailed}
 		}
-		mr, err := s.openMR(ctx, ws, ref, p.Repo, false)
+		repo := ""
+		if bound {
+			if p.Repo != "" {
+				top, err := repoIn(ws, p.Repo)
+				if err != nil {
+					return Note{}, usage("该路径不在 Agent 所属的 Argo 工作区内：" + p.Repo)
+				}
+				repo = top
+			}
+		} else if p.Repo != "" {
+			ws, repo, err = s.findWorkspace("", p.Repo)
+			if err != nil {
+				return Note{}, usage(err.Error())
+			}
+		} else {
+			ws, _, err = s.findWorkspace("", p.CWD)
+			if err != nil {
+				var ok bool
+				if ws, ok, err = s.workspaceContaining(p.CWD); err != nil {
+					return Note{}, &control.Error{Msg: err.Error(), Code: control.CodeFailed}
+				}
+				if !ok {
+					return Note{}, usage("当前目录不在 Argo 工作区内，请用 --repo 指定 MR 的本地检出")
+				}
+			}
+		}
+		mr, err := s.openMR(ctx, ws, ref, repo, false)
 		if err != nil {
 			return Note{}, err
 		}
@@ -298,16 +360,24 @@ func (s *Service) ctlComment(ctx context.Context, req control.Request, p Comment
 			}
 			in.Ref = c.Base
 		}
-	} else if wsErr != nil {
-		return Note{}, usage(wsErr.Error())
-	} else if in.Side == SideOld {
-		in.Ref = "HEAD" // old side of the uncommitted changes
+	} else {
+		path := firstNonEmpty(p.Repo, p.CWD)
+		ws, top, err = s.findWorkspace(req.Run, path)
+		if err != nil {
+			return Note{}, usage(err.Error())
+		}
+		if in.Side == SideOld {
+			in.Ref = "HEAD" // old side of the uncommitted changes
+		}
 	}
 	cwd := p.CWD
 	if p.MR != "" {
 		cwd = top // MR paths are the MR's repository paths
 	}
 	rel, err := relToRepo(top, cwd, in.Path)
+	if err != nil && p.MR == "" && p.Repo != "" && in.Path != "" && !filepath.IsAbs(in.Path) {
+		rel, err = relToRepo(top, top, in.Path)
+	}
 	if err != nil {
 		return Note{}, err
 	}

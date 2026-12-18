@@ -171,12 +171,11 @@ final class HostStore: ObservableObject {
         UserDefaults.standard.removeObject(forKey: LegacyBrowserTabsCleanup.defaultsKey(host: id))
         NSWindow.removeFrame(usingName: "loom.window.\(id.uuidString)")
         persist()
+        let syncFailures = failures
         BrowserTabsController.purgeStore(hostID: id) { error in
-            Task { @MainActor in
-                if let error { failures.append("浏览器数据：\(error.localizedDescription)") }
-                if !failures.isEmpty { self.storageError = failures.joined(separator: "\n") }
-                completion?(failures)
-            }
+            var reported = syncFailures
+            if let error { reported.append("浏览器数据：\(error.localizedDescription)") }
+            completion?(reported)
         }
     }
 

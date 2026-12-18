@@ -1168,8 +1168,17 @@ func (h *queueHub) deliverReadyContext(ctx context.Context, run string, terms ma
 		notify = true
 	}
 	for _, it := range slices.Clone(q.doc.Items) {
-		if it.Native == nil && it.DeliveryUnknown == "" && it.Target != nil && it.Source != debateSource && (!it.Parked || it.sessionFeedback()) {
-			if err := h.checkIdentity(q, t, it); errors.Is(err, errWakeOrigin) {
+		if it.Native == nil && it.DeliveryUnknown == "" && (!it.Parked || it.sessionFeedback()) {
+			var err error
+			switch {
+			case it.Source == debateSource:
+				if dh := h.s.debate(); dh != nil {
+					err = dh.inactiveQueueIdentity(run, it.ID)
+				}
+			case it.Target != nil:
+				err = h.checkIdentity(q, t, it)
+			}
+			if errors.Is(err, errWakeOrigin) {
 				if err := h.discardSession(run, q, it, err); err != nil {
 					return 0, err
 				}

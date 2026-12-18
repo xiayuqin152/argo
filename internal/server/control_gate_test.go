@@ -2123,3 +2123,331 @@ func TestCLIScopeIdentityIgnoresInheritedOuterDaemonScope(t *testing.T) {
 	}
 }
 
+func TestControlGateTaskStuckWorkspaceIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	origScope, origInherited := scopeMembers, inheritedDaemonScope
+	t.Cleanup(func() {
+		scopeMembers = origScope
+		inheritedDaemonScope = origInherited
+	})
+	inheritedDaemonScope = ""
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	repo1, repo2 := e.repos()
+	ws1 := e.workspace(repo1)
+	ws2 := e.workspace(repo2)
+	outsideDir := t.TempDir()
+
+	setupRun := func(id, ws, root string, wrapperPID int) ptyd.Info {
+		t.Helper()
+		sid := store.UUID()
+		m := model.Manifest{
+			Version: 1, ID: id, WorkspaceID: ws, CWD: root, Created: time.Now().UTC(),
+			LaunchID: "l-" + id, RootSessionID: sid, Autonomy: providers.AutonomyFull,
+			NativeHome: filepath.Join(e.home, "native-"+id),
+			Profile:    model.Profile{Name: "CC", Engine: "claude", Command: "claude"},
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		transcript := providers.ClaudeTranscriptPath(m.NativeHome, m.CWD, sid)
+		write(t, transcript, `{"type":"user","cwd":`+strconvQuote(root)+`,"message":{"role":"user","content":"stuck-check"}}`+"\n")
+		if err := store.Write(id, "runtime.json", model.Runtime{
+			LaunchID: m.LaunchID, PID: wrapperPID, ProcessStart: providers.ProcessStart(wrapperPID), Started: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rawAgent, _ := json.Marshal(agentMeta{Run: id, Launch: m.LaunchID, Profile: m.Profile.Name, Engine: m.Profile.Engine})
+		info, err := e.s.PTY.Create(ptyd.CreateSpec{
+			WS: ws, CWD: root, Command: []string{"/bin/cat"}, Agent: rawAgent, Cols: 80, Rows: 24,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = e.s.PTY.Kill(info.ID) })
+		return info
+	}
+
+	leadProc := exec.Command("/bin/sleep", "60")
+	if err := leadProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = leadProc.Process.Kill(); _ = leadProc.Wait() })
+	otherProc := exec.Command("/bin/sleep", "60")
+	if err := otherProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = otherProc.Process.Kill(); _ = otherProc.Wait() })
+
+	_ = setupRun("stuck-run1", ws1, repo1, leadProc.Process.Pid)
+	_ = setupRun("stuck-run2", ws2, repo2, otherProc.Process.Pid)
+
+	plainTerm, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws1, CWD: repo1, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.s.PTY.Kill(plainTerm.ID) })
+
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLoopEvents := func(id, cmd string) {
+		t.Helper()
+		var lines []string
+		for i := 0; i < 6; i++ {
+			at := time.Now().Add(time.Duration(i-10) * time.Second).UTC().Format(time.RFC3339Nano)
+			tid := "toolu_" + string(rune('a'+i))
+			lines = append(lines,
+				`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"`+tid+`","name":"Bash","input":{"command":`+strconvQuote(cmd)+`}}]},"parent_tool_use_id":null,"timestamp":"`+at+`"}`,
+				`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Exit code 1\nFAIL","is_error":true,"tool_use_id":"`+tid+`"}]},"parent_tool_use_id":null,"timestamp":"`+at+`"}`)
+		}
+		write(t, filepath.Join(tasksDir, id, "events.jsonl"), strings.Join(lines, "\n")+"\n")
+	}
+	makeTask := func(meta providers.TaskMeta, stuckCmd string) {
+		t.Helper()
+		meta.ProtocolVersion = providers.TaskProtocolVersion
+		if meta.Engine == "" {
+			meta.Engine = "claude"
+		}
+		if meta.Status == "" {
+			meta.Status = providers.TaskRunning
+		}
+		if meta.Created.IsZero() {
+			now := time.Now()
+			meta.Created = now
+			meta.Started = &now
+		}
+		if meta.PID > 0 && meta.ProcessStart == "" {
+			meta.ProcessStart = providers.ProcessStart(meta.PID)
+		}
+		raw, _ := json.Marshal(meta)
+		write(t, filepath.Join(tasksDir, meta.ID, "meta.json"), string(raw))
+		if stuckCmd != "" {
+			writeLoopEvents(meta.ID, stuckCmd)
+		}
+	}
+
+	// Create running stuck tasks in ws1, ws2, and outside all workspaces.
+	outsideCallerID := "caller-outside"
+	makeTask(providers.TaskMeta{
+		ID: "stuck-ws1", Run: "stuck-run1", WorkspaceID: ws1, Workdir: repo1,
+		Autonomy: providers.AutonomyFull, PID: otherProc.Process.Pid,
+	}, "go test ./ws1")
+	makeTask(providers.TaskMeta{
+		ID: "stuck-ws2", Run: "stuck-run2", WorkspaceID: ws2, Workdir: repo2,
+		Autonomy: providers.AutonomyFull, PID: otherProc.Process.Pid,
+	}, "go test ./ws2-secret")
+	makeTask(providers.TaskMeta{
+		ID: "stuck-outside-child", Workdir: outsideDir, ParentTaskID: &outsideCallerID,
+		Autonomy: providers.AutonomyFull, PID: otherProc.Process.Pid,
+	}, "go test ./outside-child")
+	makeTask(providers.TaskMeta{
+		ID: "stuck-outside-other", Workdir: outsideDir,
+		Autonomy: providers.AutonomyFull, PID: otherProc.Process.Pid,
+	}, "go test ./outside-other")
+
+	// 1. Unit checks on ControlGate for task.stuck.
+	for _, forgedTask := range []string{"", "forged-unverified-task", "stuck-ws2"} {
+		req := control.Request{Method: "task.stuck", Task: forgedTask}
+		if err := e.s.ControlGate(leadProc.Process.Pid, &req); err != nil || req.Run != "stuck-run1" || req.Task != "" {
+			t.Fatalf("ControlGate(interactive, task=%q, task.stuck) = (%+v, %v), want Run=stuck-run1 Task=''", forgedTask, req, err)
+		}
+	}
+	for _, autonomy := range []string{providers.AutonomyReadonly, providers.AutonomyShell, providers.AutonomyFull} {
+		taskProc := exec.Command("/bin/sleep", "60")
+		if err := taskProc.Start(); err != nil {
+			t.Fatal(err)
+		}
+		id := "unit-bg-" + autonomy
+		makeTask(providers.TaskMeta{
+			ID: id, Run: "stuck-run1", WorkspaceID: ws1, Workdir: repo1,
+			Autonomy: autonomy, PID: taskProc.Process.Pid,
+		}, "")
+		req := control.Request{Method: "task.stuck"}
+		err := e.s.ControlGate(taskProc.Process.Pid, &req)
+		_ = taskProc.Process.Kill()
+		_ = taskProc.Wait()
+		_ = os.RemoveAll(filepath.Join(tasksDir, id))
+		if err != nil || req.Task != id || req.TaskRun != "stuck-run1" || req.Run != "" || req.Terminal != "" || !req.Agent {
+			t.Fatalf("ControlGate(bg %s, task.stuck) = (%+v, %v), want Task=%s TaskRun=stuck-run1 Run='' Agent=true", autonomy, req, err, id)
+		}
+	}
+	plainReq := control.Request{Method: "task.stuck"}
+	if err := e.s.ControlGate(plainTerm.PID, &plainReq); err != nil || plainReq.Terminal != plainTerm.ID || plainReq.Run != "" || plainReq.Agent {
+		t.Fatalf("ControlGate(plainTerm, task.stuck) = (%+v, %v), want Terminal=%s Run='' Agent=false", plainReq, err, plainTerm.ID)
+	}
+	orphanPID := spawnUnownedSleep(t)
+	shellReq := control.Request{Method: "task.stuck"}
+	if err := e.s.ControlGate(orphanPID, &shellReq); err != nil || shellReq.Run != "" || shellReq.Terminal != "" || shellReq.Task != "" || shellReq.Agent {
+		t.Fatalf("ControlGate(unbound shell, task.stuck) = (%+v, %v), want unbound non-Agent", shellReq, err)
+	}
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == orphanPID {
+			return "argo-runner-missing.scope", []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+	forgedScopeReq := control.Request{Method: "task.stuck", Task: "stuck-ws2"}
+	if err := e.s.ControlGate(orphanPID, &forgedScopeReq); err != nil || !forgedScopeReq.Agent || forgedScopeReq.Task != "" || forgedScopeReq.Run != "" || forgedScopeReq.TaskRun != "" {
+		t.Fatalf("ControlGate(unresolved scope + forged task, task.stuck) = (%+v, %v), want Agent=true Task='' Run='' TaskRun=''", forgedScopeReq, err)
+	}
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	// 2. End-to-end checks wiring ControlGate + RegisterTaskStuckControl.
+	ctrl := control.NewServer()
+	ctrl.SetGate(e.s.ControlGate)
+	e.s.RegisterTaskStuckControl(ctrl)
+	ctrlSock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(ctrlSock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	callStuck := func(ids ...string) (map[string]*providers.TaskStuck, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var res struct {
+			Stuck map[string]*providers.TaskStuck `json:"stuck"`
+		}
+		err := control.Call(ctx, "task.stuck", map[string]any{"ids": ids}, &res)
+		return res.Stuck, err
+	}
+
+	assertWS1Only := func(label string, stuck map[string]*providers.TaskStuck, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: task.stuck failed: %v", label, err)
+		}
+		if st := stuck["stuck-ws1"]; st == nil || st.Reason != "loop" {
+			t.Fatalf("%s: expected ws1 stuck task, got %+v", label, stuck)
+		}
+		if _, leaked := stuck["stuck-ws2"]; leaked {
+			t.Fatalf("%s: leaked cross-workspace ws2 task: %+v", label, stuck["stuck-ws2"])
+		}
+	}
+
+	setRun1PID := func(pid int) {
+		t.Helper()
+		if err := store.Write("stuck-run1", "runtime.json", model.Runtime{
+			LaunchID: "l-stuck-run1", PID: pid, ProcessStart: providers.ProcessStart(pid), Started: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	// 2a. Owned background tasks in ws1 across readonly, workspace-shell, and full autonomy.
+	for _, autonomy := range []string{providers.AutonomyReadonly, providers.AutonomyShell, providers.AutonomyFull} {
+		id := "e2e-owned-" + autonomy
+		makeTask(providers.TaskMeta{
+			ID: id, Run: "stuck-run1", WorkspaceID: ws1, Workdir: repo1,
+			Autonomy: autonomy, PID: os.Getpid(),
+		}, "")
+		stuck, err := callStuck("stuck-ws1", "stuck-ws2")
+		_ = os.RemoveAll(filepath.Join(tasksDir, id))
+		assertWS1Only("owned-"+autonomy, stuck, err)
+	}
+
+	// 2b. Standalone background task in ws1 with WorkspaceID set.
+	makeTask(providers.TaskMeta{
+		ID: "e2e-standalone-wsid", WorkspaceID: ws1, Workdir: repo1,
+		Autonomy: providers.AutonomyReadonly, PID: os.Getpid(),
+	}, "")
+	stuck, err := callStuck("stuck-ws1", "stuck-ws2")
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-standalone-wsid"))
+	assertWS1Only("standalone-with-wsid", stuck, err)
+
+	// 2c. Standalone background task in ws1 without WorkspaceID (resolved via Workdir).
+	makeTask(providers.TaskMeta{
+		ID: "e2e-standalone-workdir", Workdir: repo1,
+		Autonomy: providers.AutonomyReadonly, PID: os.Getpid(),
+	}, "")
+	stuck, err = callStuck("stuck-ws1", "stuck-ws2")
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-standalone-workdir"))
+	assertWS1Only("standalone-workdir", stuck, err)
+
+	// 2d. Standalone background task outside all workspaces: only self and direct children allowed.
+	makeTask(providers.TaskMeta{
+		ID: outsideCallerID, Workdir: outsideDir,
+		Autonomy: providers.AutonomyReadonly, PID: os.Getpid(),
+	}, "go test ./outside-self")
+	stuck, err = callStuck(outsideCallerID, "stuck-outside-child", "stuck-outside-other", "stuck-ws1", "stuck-ws2")
+	_ = os.RemoveAll(filepath.Join(tasksDir, outsideCallerID))
+	if err != nil {
+		t.Fatalf("standalone-outside: task.stuck failed: %v", err)
+	}
+	if stuck[outsideCallerID] == nil || stuck["stuck-outside-child"] == nil {
+		t.Fatalf("standalone-outside: expected self and direct child, got %+v", stuck)
+	}
+	for _, forbidden := range []string{"stuck-outside-other", "stuck-ws1", "stuck-ws2"} {
+		if _, leaked := stuck[forbidden]; leaked {
+			t.Fatalf("standalone-outside: leaked forbidden task %s: %+v", forbidden, stuck[forbidden])
+		}
+	}
+
+	// 2e. Interactive Agent in ws1: env set, env unset, env unset + forged LOOM_TASK_ID.
+	setRun1PID(os.Getpid())
+	for _, tc := range []struct {
+		name, runEnv, taskEnv string
+	}{
+		{"env-set", "stuck-run1", ""},
+		{"env-unset", "", ""},
+		{"env-unset-forged-unknown-task", "", "forged-unverified-task"},
+		{"env-unset-forged-ws2-task", "", "stuck-ws2"},
+	} {
+		t.Setenv("LOOM_RUN_ID", tc.runEnv)
+		t.Setenv("LOOM_TASK_ID", tc.taskEnv)
+		stuck, err := callStuck("stuck-ws1", "stuck-ws2")
+		assertWS1Only("interactive-"+tc.name, stuck, err)
+	}
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+	setRun1PID(leadProc.Process.Pid)
+
+	// 2f. Unresolved Agent cgroup scopes fail closed even with a forged LOOM_TASK_ID.
+	for _, unit := range []string{"argo-runner-missing.scope", "argo-term-stale.scope"} {
+		for _, forgedTask := range []string{"", "stuck-ws2"} {
+			t.Setenv("LOOM_TASK_ID", forgedTask)
+			scopeMembers = func(pid int) (string, []int, error) {
+				if pid == os.Getpid() {
+					return unit, []int{pid}, nil
+				}
+				return "", nil, nil
+			}
+			if _, err := callStuck("stuck-ws1", "stuck-ws2"); control.ExitCode(err) != control.CodeFailed {
+				t.Fatalf("unresolved scope %s (forgedTask=%q) did not fail closed: err=%v (code %d)", unit, forgedTask, err, control.ExitCode(err))
+			}
+		}
+	}
+	t.Setenv("LOOM_TASK_ID", "")
+
+	// 2g. Plain human user terminal in ws1 remains unrestricted (sees both workspaces).
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == os.Getpid() {
+			return userscope.TerminalUnit(plainTerm.ID), []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+	stuck, err = callStuck("stuck-ws1", "stuck-ws2")
+	if err != nil || stuck["stuck-ws1"] == nil || stuck["stuck-ws2"] == nil {
+		t.Fatalf("plain user terminal expected both stuck tasks, got (%+v, %v)", stuck, err)
+	}
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	// 2h. Unbound user shell outside Argo remains unrestricted (sees both workspaces).
+	stuck, err = callStuck("stuck-ws1", "stuck-ws2")
+	if err != nil || stuck["stuck-ws1"] == nil || stuck["stuck-ws2"] == nil {
+		t.Fatalf("unbound user shell expected both stuck tasks, got (%+v, %v)", stuck, err)
+	}
+}

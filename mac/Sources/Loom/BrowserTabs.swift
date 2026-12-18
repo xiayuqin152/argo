@@ -347,20 +347,19 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// cannot be delivered (BrowserCookies), not one per host.
     private static var cookieNoticeShown = false
 
-    /// The host was removed: forget its profile. Drop the cached store first
-    /// (looking up an identifier would create a new one) and let WebKit delete
-    /// the cookies and other website data this host left behind. The caller
-    /// tells the user when WebKit refuses (for example while a page still uses
-    /// the store); this is not silently folded into success.
+    /// The host was removed: drop the cached store reference and let
+    /// `HostDataPurge` remain the single owner of deferred WebKit data-store
+    /// deletion (500 ms teardown delay + durable next-launch retry), avoiding
+    /// an immediate teardown race while terminating WebContent processes still
+    /// hold the store.
     static func purgeStore(hostID: UUID, completion: @escaping (Error?) -> Void = { _ in }) {
         stores.removeValue(forKey: hostID)
-        WKWebsiteDataStore.remove(forIdentifier: hostID) { error in
-            if let error {
-                NSLog("Argo: 删除远程的浏览器数据失败（%@）：%@",
-                      hostID.uuidString, error.localizedDescription)
-            }
-            completion(error)
+        let queued = DataStorePurgeQueue().pending
+        if !HostDataStores.all(hostID).allSatisfy(queued.contains) {
+            HostDataPurge.shared.remove(host: hostID, name: HostStore.shared.host(hostID)?.displayName ?? "远程")
         }
+        let error: Error? = nil
+        completion(error)
     }
 
     /// This host's third-party cookie policy and what the store did with it. The

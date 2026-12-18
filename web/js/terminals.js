@@ -761,7 +761,7 @@ function openPaneMenu(pane, anchor) {
       label: '最近检查', sub: pane.checkEl.textContent, warn: pane.checkEl.dataset.tone === 'bad',
       onClick: () => { pane.chat.setActive(false, true); pane.jumpToCheck(); },
     });
-    if (run) items.push({ label: '分叉会话…', icon: 'branch', onClick: () => bus.emit('fork-open', { run }) });
+    if (run) items.push({ label: '分叉会话…', icon: 'branch', onClick: () => bus.emit('fork-open', { run, source: { hostID: pane.hostID, ws: pane.ws, terminal: pane.id } }) });
   }
   if ((pane.agent && answerable(a)) || (!pane.agent && pane.info.unmanaged?.session?.id)) items.push(...answerMenuItems(answerSource(pane)));
   // FT81-01: a narrow pane hides the 「未托管」 tag; its entry stays here.
@@ -7878,7 +7878,7 @@ export async function endTerminal(id, { hostID = activeHostID(), failedFork = nu
     if (p && focus.wsID === failedFork.ws && panes.get(key) === p) {
       await closePane(key, { ask: false }); return !panes.bound(hostID).has(key);
     }
-  } else if (panes.has(key)) { await closePane(key, { ask: false }); return !panes.has(key); }
+  } else if (hostID === activeHostID() && panes.has(key)) { await closePane(key, { ask: false }); return !panes.bound(hostID).has(key); }
   try { await hostApi.deleteTerminal(id); return true; }
   catch (e) { if (e instanceof ApiError && e.status === 404) return true; if (failedFork) throw e; return false; }
 }

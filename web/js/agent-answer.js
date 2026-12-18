@@ -31,7 +31,9 @@ const answerApi = (src) => (src?.hostID && typeof apiFor === 'function' ? apiFor
 // A delayed read must never place one host's answer into another host's draft.
 export function checkAnswerSource(src, { allowFloating = false } = {}) {
   if (allowFloating && src?.floating) return;
-  if (src.hostID && (src.hostID !== activeHostID() || src.ws !== app.wsId)) throw new Error('主机或工作区已切换，请重新打开回答');
+  if (src.hostID && (src.hostID !== activeHostID() || (!src.crossWorkspace && src.ws !== app.wsId))) {
+    throw new Error('主机或工作区已切换，请重新打开回答');
+  }
 }
 export async function readAnswer(src, pick = {}) {
   checkAnswerSource(src, { allowFloating: true });
