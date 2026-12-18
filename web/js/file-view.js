@@ -315,6 +315,7 @@ class FilePane {
           if (fromPreview && !this.source) return true;
           const snapshot = res && 'notModified' in res ? (this.textEtag = res.etag || '', res.data) : res;
           this.applySourceInput = applySourceInput;
+          const hadOwnEdit = !!this.edit;
           if (!this.edit) {
             const existing = this.findExistingDraft?.();
             if (existing?.edit) this.edit = existing.edit;
@@ -322,7 +323,10 @@ class FilePane {
           const hadEdit = !!this.edit;
           const result = hadEdit ? this.edit.receive(snapshot) : (this.edit = new TextEditModel(snapshot), 'reloaded');
           this.text = this.edit.draft; this.partial = false; this.loadedLines = null; this.readOnlyCode = false;
-          if (!hadEdit || result === 'reloaded' || !this.body.firstChild) {
+          const modeMismatch = this.markdown
+            ? (this.rich ? !this.richEditor : (this.source !== false ? !this.sourceInput : !this.markdownView))
+            : (this.source !== false ? !this.code : !this.htmlPreview);
+          if (!hadOwnEdit || result === 'reloaded' || !this.body.firstChild || modeMismatch) {
             this.render(); this.scrollToLine(); if (keepScroll) this.body.scrollTop = top;
           } else {
             this.updateEditUI();

@@ -583,7 +583,8 @@ export class AgentChat {
       h('div.chat-compose-actions', this.extraBtn, this.attachBtn, this.modelBtn, this.effortBtn, this.access,
         this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.stopAction, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
-    this.dockStatus = h('div.chat-dock-status', this.lifecycleBar, this.runStatus, this.bgStatus, this.queuePanel, this.receipts, this.inlineCardHost, this.notice);
+    this.delegations = typeof ChatDelegations === 'function' ? new ChatDelegations(this) : null;
+    this.dockStatus = h('div.chat-dock-status', ...(this.delegations?.dock ? [this.delegations.dock] : []), this.lifecycleBar, this.runStatus, this.bgStatus, this.queuePanel, this.receipts, this.inlineCardHost, this.notice);
     this.metaPath = h('span.chat-meta-path', icon('folder'));
     this.speedLabel = h('span');
     this.firstTokenLabel = h('span');
@@ -598,10 +599,9 @@ export class AgentChat {
       else if (this.toggle && pane.head?.insertBefore) pane.head.insertBefore(this.navigation.actions, this.toggle);
       else pane.head?.append?.(this.navigation.actions);
     }
-    this.delegations = typeof ChatDelegations === 'function' ? new ChatDelegations(this) : null;
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
     this.selectionBar = typeof ChatSelectionBar === 'function' ? new ChatSelectionBar(this) : null;
-    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), ...(this.delegations?.jump ? [this.delegations.jump] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
+    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
     this.el = h('section.agent-chat', { hidden: true, 'aria-label': 'Agent 聊天' }, this.navigation.el, this.stage,
       this.attention, this.dock);
     if (this.navigation?.wide) this.el.classList?.toggle?.('chat-wide', true);
@@ -2549,7 +2549,7 @@ export class AgentChat {
         }, icon('file'), h('span.chat-changes-label'), h('span.change-counts'), icon('chevron'));
         return h('div.chat-turn-footer', button);
       }
-      if (it.kind === 'delegations') return this.delegations.makeGroup();
+      if (it.kind === 'delegations') return this.delegations.makeSlot();
       if (it.kind === 'process') return this.makeProcessNode();
       if (it.kind === 'turn-images') {
         const { gallery, indexOf } = this.buildImageGallery(it.images);
@@ -2576,7 +2576,7 @@ export class AgentChat {
         }
         return true;
       }
-      if (it.kind === 'delegations') return this.delegations.updateGroup(node, it.children);
+      if (it.kind === 'delegations') return this.delegations.updateGroup(node.group || node, it.children);
       if (it.kind === 'process') return this.updateProcessNode(node, it);
       if (it.kind === 'turn-images') {
         if (node._turnImagesKey === it.key) return true;

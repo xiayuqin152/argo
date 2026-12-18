@@ -161,7 +161,8 @@ test('overlapping-context FilePanes share one TextEditModel, sync sibling editor
     view: {
       state: { doc: { get length() { return docText.length; }, toString: () => docText } },
       dispatch({ changes }) {
-        docText = docText.slice(0, changes.from) + changes.insert + docText.slice(changes.to);
+        const normalizedInsert = String(changes.insert).replace(/\r\n?/g, '\n');
+        docText = docText.slice(0, changes.from) + normalizedInsert + docText.slice(changes.to);
         if (!fakeCodeView.syncing) fakeCodeView.listenerUpdates++;
       },
     },
@@ -177,7 +178,7 @@ test('overlapping-context FilePanes share one TextEditModel, sync sibling editor
   // Now apply an incremental insertion of "2" at end of line 2 (offset 16 in LF doc):
   const afterEdit = applySourceChanges(
     fakeCodeView.baseline,
-    { iterChanges: (cb) => cb(16, 16, 16, 17, { toString: () => '2' }) },
+    { iterChanges: (cb) => cb(16, 16, 16, 17, { length: 1, sliceString: () => '2' }) },
     fakeCodeView.format,
   );
   assert.equal(afterEdit, '// header\r\nhello12\r\n', 'subsequent edit applies at exact synchronized CRLF offset');
@@ -193,10 +194,96 @@ test('overlapping-context FilePanes share one TextEditModel, sync sibling editor
   assert.equal(f.view.fileDrafts('host-b').length, 1);
 
   f.bus.emit('hosts-removed', ['host-a']);
-  assert.deepEqual(f.view.fileDrafts('host-a'), [], 'removed host drafts are pruned');
+  assert.deepEqual(Array.from(f.view.fileDrafts('host-a')), [], 'removed host drafts are pruned');
   assert.equal(f.view.fileDrafts('host-b').length, 1, 'remaining host drafts stay intact');
 
   f.bus.emit('hosts-removed', ['host-b']);
-  assert.deepEqual(f.view.fileDrafts('host-b'), []);
+  assert.deepEqual(Array.from(f.view.fileDrafts('host-b')), []);
   assert.equal(f.beforeUnload(), false, 'beforeunload no longer trapped once removed hosts are pruned');
 });
+
+test('agent-chat-delegation.js: active delegation groups stay pinned in bottom .chat-delegate-dock without .delegate-jump and return inline when done', async () => {
+  const delSrc = readText('../../js/agent-chat-delegation.js');
+  const chatSrc = readText('../../js/agent-chat.js');
+  assert.doesNotMatch(delSrc, /delegate-jump/, 'floating .delegate-jump jump-up pill must be removed');
+  assert.match(delSrc, /chat-delegate-dock/, 'ChatDelegations mounts bottom .chat-delegate-dock');
+  assert.match(chatSrc, /\.\.\.\(this\.delegations\?\.dock\s*\?\s*\[this\.delegations\.dock\]\s*:\s*\[\]\)/,
+    'AgentChat places delegations.dock at the top of dockStatus above runStatus/composer');
+
+  // Exercise real ChatDelegations DOM movement between .chat-delegate-dock (active > 0) and inline .delegate-slot (active === 0):
+  const { createDOM } = await import('./support/overlay-dom.mjs');
+  const dom = createDOM();
+  const h = (sel, ...parts) => {
+    const props = parts[0] && typeof parts[0] === 'object' && !parts[0].nodeType ? parts.shift() : {};
+    const el = dom.document.createElement(sel.split(/[.#]/)[0] || 'div');
+    for (const m of sel.matchAll(/([.#])([\w-]+)/g)) {
+      if (m[1] === '#') el.id = m[2]; else el.classList.add(m[2]);
+    }
+    for (const [k, v] of Object.entries(props)) {
+      if (k.startsWith('on') && typeof v === 'function') { el[k] = v; el.addEventListener(k.slice(2), v); }
+      else if (k === 'dataset') Object.assign(el.dataset, v);
+      else if (v != null && v !== false) el.setAttribute(k, v === true ? '' : v);
+    }
+    for (const p of parts.flat(Infinity)) if (p != null && p !== false) el.append(p);
+    return el;
+  };
+  const delModel = await import('../../js/agent-chat-delegation-model.js');
+  const toolsModel = await import('../../js/agent-chat-tools-model.js');
+  let tasks = [];
+  const ctx = vm.createContext({
+    document: dom.document, AbortController, Date, Array, Set, Map, String, Number, Math,
+  });
+  const syn = (vals) => new vm.SyntheticModule(Object.keys(vals), function () {
+    for (const [k, v] of Object.entries(vals)) this.setExport(k, v);
+  }, { context: ctx });
+  const deps = {
+    './util.js': { h, bus: { on: () => () => {}, emit() {} }, icon: () => h('svg') },
+    './api.js': { apiFor: () => ({}) },
+    './state.js': { app: { hostId: 'self', wsId: 'w1' } },
+    './host-client.js': { activeHostID: () => 'self' },
+    './bgtasks.js': { bgTasks: () => tasks, openBgTask() {} },
+    './agent-chat-tools-model.js': toolsModel,
+    './agent-chat-delegation-model.js': delModel,
+  };
+  const mod = new vm.SourceTextModule(delSrc, { context: ctx });
+  await mod.link((n) => syn(deps[n]));
+  await mod.evaluate();
+
+  const list = h('div.chat-list');
+  const turnBody = h('div.chat-turn-body');
+  const turn = h('article.chat-turn', { dataset: { id: 't1' } }, turnBody);
+  turn._turnBody = turnBody;
+  list.append(turn);
+  const chat = {
+    list,
+    mode: 'latest',
+    p: { exited: false, hostID: 'self', ws: 'w1', agent: { run: 'run-1' } },
+    renderedProjection: { groups: [{ kind: 'user', at: '2026-12-18T00:00:00Z' }, { kind: 'assistant', id: 't1' }] },
+    canPoll: () => true,
+    currentCard: () => card,
+    syncRunTick() {},
+    syncNodes(parent, items, make, update) {
+      parent.replaceChildren(...items.map((it) => { const el = make(it); el.chatItem = it; update?.(el, it); return el; }));
+    },
+  };
+  let card = { run: 'run-1', members: [{ id: 'm1', name: 'investigate:1', status: 'active', started: '2026-12-18T00:01:00Z' }] };
+  const delegations = new mod.namespace.ChatDelegations(chat);
+  dom.document.body.append(list, delegations.dock);
+
+  const slot = delegations.makeSlot();
+  turnBody.append(slot);
+  delegations.updateGroup(slot.group, [{ id: 'c1', delegate: { id: 'm1', title: 'investigate:1', tone: 'active', started: '2026-12-18T00:01:00Z' } }]);
+
+  // While m1 is running (active > 0), group moves into bottom dock and slot is empty:
+  delegations.sync(card);
+  assert.equal(delegations.dock.hidden, false, 'bottom dock is visible while tasks are active');
+  assert.equal(slot.group.parentNode, delegations.dock, 'active delegation group is pinned in bottom dock');
+  assert.equal(slot.children.length, 0, 'historical turn slot is empty while group is docked');
+
+  // Once m1 finishes (active === 0), group returns inline to its turn slot and bottom dock hides:
+  card = { run: 'run-1', members: [{ id: 'm1', name: 'investigate:1', status: 'complete', started: '2026-12-18T00:01:00Z', ended: '2026-12-18T00:02:00Z' }] };
+  delegations.sync(card);
+  assert.equal(delegations.dock.hidden, true, 'bottom dock hides once all delegations finish');
+  assert.equal(slot.group.parentNode, slot, 'completed delegation group returns inline to its turn');
+});
+

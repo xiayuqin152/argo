@@ -232,7 +232,8 @@ export class CodeView {
     this.baseline = text;
     this.format = sourceFormat(text);
     const body = sourceBody(text);
-    if (this.view.state.doc.toString() !== body) {
+    const normalized = body.replace(/\r\n?/g, '\n');
+    if (this.view.state.doc.toString() !== normalized) {
       this.syncing = true;
       try {
         this.view.dispatch({ changes: { from: 0, to: this.view.state.doc.length, insert: body } });

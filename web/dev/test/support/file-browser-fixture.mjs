@@ -47,8 +47,21 @@ class Element {
     if (k === 'class') this.className = String(v);
   }
   getAttribute(k) { return this.attrs[k] ?? null; }
+  get firstChild() { return this.childNodes[0] || null; }
+  get firstElementChild() { return this.childNodes.find(n => n.nodeType === 1) || null; }
   get classList() {
-    return { add: (...names) => { this.className = [this.className, ...names].filter(Boolean).join(' '); } };
+    const tokens = () => this.className.split(/\s+/).filter(Boolean);
+    return {
+      add: (...names) => { this.className = [...new Set([...tokens(), ...names.filter(Boolean)])].join(' '); },
+      remove: (...names) => { const rm = new Set(names); this.className = tokens().filter(c => !rm.has(c)).join(' '); },
+      contains: (name) => tokens().includes(name),
+      toggle: (name, force) => {
+        const cur = tokens();
+        const on = force === undefined ? !cur.includes(name) : !!force;
+        this.className = (on ? [...new Set([...cur, name])] : cur.filter(c => c !== name)).join(' ');
+        return on;
+      },
+    };
   }
   get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; }
   contains(node) {

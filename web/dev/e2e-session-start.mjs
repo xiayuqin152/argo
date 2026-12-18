@@ -392,12 +392,13 @@ try {
       try {
         await testPane.chat.load('latest');
         const list = testPane.chat.list, turn = list.lastElementChild;
-        const message = turn.querySelector('.chat-message'), progress = turn.querySelector('.delegate-group');
+        const message = turn.querySelector('.chat-message'), progress = testPane.chat.delegations.dock.querySelector('.delegate-group');
         const changes = turn.querySelector('.chat-changes');
-        return list.querySelectorAll('.delegate-group').length === 1 && !!message && !!progress && !progress.open && !!changes
+        return testPane.chat.delegations.dock.querySelectorAll('.delegate-group').length === 1 && !list.querySelector('.delegate-group')
+          && !!message && !!progress && !progress.open && !!changes
           && progress.classList.contains('delegate-batch') === ${scripted}
-          && message.getBoundingClientRect().bottom <= progress.getBoundingClientRect().top
-          && progress.getBoundingClientRect().bottom <= changes.getBoundingClientRect().top;
+          && message.getBoundingClientRect().bottom <= changes.getBoundingClientRect().top
+          && changes.getBoundingClientRect().bottom <= progress.getBoundingClientRect().top;
       } finally {
         samplePage.items = items;
         await testPane.chat.load('latest');
@@ -489,7 +490,7 @@ try {
   ok(await ev(`!gitFixture.calls.some(q=>q.route==='vscode') && !!document.querySelector('.change-file-head button')`), '打开 Git 改动不启动嵌入式 IDE');
   await ev(`document.querySelector('.change-dialog .dlg-close').click(); window.fetch=gitFixture.get; gitFixture.setCaps([...gitFixture.caps, rosterCaps.CAP.taskHistory]); delete window.gitFixture; 0`);
   await until(`!document.querySelector('.change-dialog')`, '关闭文件改动');
-  const inlineTeam = `document.querySelector('.chat-turn .delegate-group')`;
+  const inlineTeam = `document.querySelector('.chat-delegate-dock .delegate-group')`;
   await until(`${inlineTeam}?.querySelectorAll('.delegate-row').length === 2`, '同一批协作任务在正文中折为一行');
   ok(await ev(`detailReads.length === 0 && ${noChildren} && !${inlineTeam}.open && !testPane.chat.el.innerText.includes('采用哪次构建')
     && !testPane.chat.el.innerText.includes('验证冷启动') && !testPane.chat.el.innerText.includes('待答复')`), '默认只显示步骤摘要，不把子任务问题交给用户');
@@ -571,13 +572,13 @@ try {
   await until(`rosterReads.at(-1).query.run === fixtureLead.run && !rosterReads.at(-1).query.teamRun && ${roster}.querySelector('[aria-busy=false]') && !${roster}.innerText.includes('重建本地索引')`, '旧服务沿用精确 run 范围，不混入其他任务');
   await ev(`document.querySelector('[aria-label="收起右侧面板"]').click(); delete window.readRoster; rosterCaps.setCaps(rosterCaps.was); 0`);
   ok(await ev(`(() => {
-    const group = ${inlineTeam}, turn = group.closest('.chat-turn'), summary = group.querySelector('summary');
-    const answer = [...turn.querySelectorAll('.chat-message')].at(-1).querySelector('.chat-message-content');
+    const group = ${inlineTeam}, dock = group.closest('.chat-delegate-dock'), summary = group.querySelector('summary');
+    const composer = testPane.chat.composer;
     const rect = summary.getBoundingClientRect(), text = el => group.querySelector(el).getBoundingClientRect();
-    return rect.top >= answer.getBoundingClientRect().bottom && getComputedStyle(answer).borderInlineStartWidth === '0px'
+    return !!dock && rect.bottom <= composer.getBoundingClientRect().top
       && Math.abs(text('.delegate-current').top - text('.delegate-heading').top) < 5 && text('.delegate-current').width > 160
       && text('.delegate-current').right <= text('.delegate-count').left && summary.scrollWidth <= summary.clientWidth;
-  })()`), '子任务跟随本轮回答，宽屏进度与完成数同一行，最终回复保留正文样式');
+  })()`), '运行中子任务常驻底部输入区上方，宽屏进度与完成数同一行');
   ok(await ev(`(() => {
     const bar = document.querySelector('.ws-card[data-active="true"] > .ws-row');
     const count = bar.querySelector('.ws-agents-toggle');
@@ -589,12 +590,11 @@ try {
     pad.id = 'scroll-distance';
     pad.style.minHeight = '1200px';
     testPane.chat.list.append(pad);
-    testPane.chat.bottom();
+    testPane.chat.scroller.scrollTop = 0;
   })()`);
-  const jump = `testPane.chat.el.querySelector('.delegate-jump')`;
-  await until(`${jump}.checkVisibility() && ${jump}.innerText.includes('检查窗口恢复')`, '仅在任务滚出视口后出现底部定位');
-  await ev(`${jump}.click(); 0`);
-  await until(`${inlineTeam}.open && ${jump}.hidden && !detailReads.length`, '定位后展开名单、收起底部提示且不读详情');
+  await until(`${inlineTeam}.checkVisibility() && ${inlineTeam}.innerText.includes('检查窗口恢复') && !testPane.chat.el.querySelector('.delegate-jump')`, '滚离底部时运行中子任务仍常驻底部无需定位跳转');
+  await ev(`${inlineTeam}.querySelector(':scope > summary').click(); 0`);
+  await until(`${inlineTeam}.open && !detailReads.length`, '底部直接展开名单且不读详情');
   await ev(`document.getElementById('scroll-distance').remove(); testPane.chat.bottom(); 0`);
   await until(`${inlineTeam}.innerText.includes('验证冷启动') && ${inlineTeam}.innerText.includes('检查窗口恢复')`, '展开过程后才看到协作列表');
   ok(await ev(`detailReads.length === 0 && !${inlineTeam}.querySelector('.delegate-detail')`), '成员列表无需下载任务详情');

@@ -1141,7 +1141,20 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 }
 
 
-.delegate-group, .delegate-jump {
+.delegate-slot:empty { display: none; }
+.chat-delegate-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+  min-width: 0;
+  max-height: min(46vh, 340px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.chat-delegate-dock[hidden] { display: none; }
+.chat-delegate-dock > .delegate-group { margin: 0; }
+.delegate-group {
   --delegation-ink: color-mix(in srgb, var(--foreground) 82%, transparent);
   --delegate-line: color-mix(in srgb, var(--foreground) 11%, transparent);
   --delegate-meta: max(var(--fs-sm), calc(var(--fs-reading) * .78));
@@ -1149,8 +1162,6 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   color: var(--muted-foreground);
   font-size: var(--chat-step-size);
   font-variant-numeric: tabular-nums;
-}
-.delegate-group {
   margin: 6px 0 4px;
   border: 1px solid var(--border);
   border-radius: 13px;
@@ -1164,8 +1175,10 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 .delegate-group[data-tone="error"] {
   border-color: color-mix(in srgb, var(--status-bad) 34%, var(--border));
 }
-.delegate-group > summary, .delegate-jump {
-  display: flex;
+.delegate-group > summary {
+  display: grid;
+  grid-template-columns: 12px auto auto minmax(0, 1fr) auto auto auto 14px;
+  row-gap: 2px;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
@@ -1179,12 +1192,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   &::-webkit-details-marker { display: none; }
   & .i { width: 14px; height: 14px; flex: none; color: currentColor; }
 }
-.delegate-group > summary {
-  display: grid;
-  grid-template-columns: 12px auto auto minmax(0, 1fr) auto auto auto 14px;
-  row-gap: 2px;
-}
-.delegate-heading, .delegate-jump > span:first-child {
+.delegate-heading {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .delegate-group:is([open], [data-tone="active"]) .delegate-heading { color: var(--foreground); font-weight: 600; }
@@ -1202,7 +1210,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   background: color-mix(in srgb, var(--agent-working) 15%, transparent);
 }
 .delegate-fraction:empty { display: none; }
-.delegate-count, .delegate-elapsed, .delegate-jump time {
+.delegate-count, .delegate-elapsed {
   margin-inline-start: auto;
   font-size: var(--delegate-meta);
   white-space: nowrap;
@@ -1228,7 +1236,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 }
 #main[data-right-panel="delegates"] .delegate-side-btn { display: none; }
 .delegate-group > summary > .i { grid-column: 8; }
-.delegate-group, .delegate-jump { -webkit-tap-highlight-color: transparent; }
+.delegate-group { -webkit-tap-highlight-color: transparent; }
 .agent-chat .delegate-light {
   width: 9px; height: 9px; border-radius: 50%; margin-inline: 1.5px;
   background: var(--agent-done);
@@ -1239,28 +1247,6 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   animation: chat-pulse 1.6s ease-in-out infinite;
 }
 .agent-chat .delegate-group[data-tone="error"] .delegate-light { background: var(--status-bad); }
-.agent-chat .delegate-jump {
-  position: absolute;
-  left: 50%;
-  bottom: 12px;
-  transform: translateX(-50%);
-  z-index: 8;
-  width: auto;
-  max-width: min(560px, calc(100% - 32px));
-  padding: 6px 13px;
-  margin: 0;
-  border-radius: 9999px;
-  border: 1px solid color-mix(in srgb, var(--agent-working) 32%, var(--border));
-  background: var(--popover);
-  box-shadow: var(--shadow-floating);
-}
-.agent-chat .chat-stage:has(> .chat-jump:not([hidden])) > .delegate-jump {
-  bottom: 50px;
-}
-.agent-chat .delegate-jump::before {
-  content: ''; flex: none; width: 7px; height: 7px; border-radius: 50%;
-  background: var(--agent-working); box-shadow: 0 0 0 3px color-mix(in srgb, var(--agent-working) 20%, transparent);
-}
 .delegate-current, .delegate-preview {
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
   color: var(--muted-foreground); font-size: var(--delegate-meta);
@@ -1339,7 +1325,6 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 }
 @media (pointer: coarse) { .delegate-group > summary, .delegate-row > .delegate-row-head { min-height: 44px; } }
 .delegate-group[open] > summary .i { transform: rotate(90deg); }
-.delegate-jump > span:last-child { white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }
 #main[data-right-panel="delegates"] .pane-members { display: none; }
 .delegate-row {
   container: delegation / inline-size;
