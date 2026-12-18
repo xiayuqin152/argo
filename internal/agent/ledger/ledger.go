@@ -182,7 +182,7 @@ type ledgerFile struct {
 
 // The purge of internal data rewrites a ledger under its lock (BG212-02).
 var _ = statefile.LockText(ledgerKind.Name, func(path string, fn func() error) error {
-	return withLock(strings.TrimSuffix(filepath.Base(path), ".json"), fn)
+	return withLock(strings.TrimSuffix(filepath.Base(ledgerKind.LivePath(path)), ".json"), fn)
 })
 
 // withLock serialises changes to one run's ledger across the server and CLI.

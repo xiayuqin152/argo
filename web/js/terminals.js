@@ -434,6 +434,7 @@ const {
 } = createBroadcastController({
   activeTab, tabPanes, panes, tabOf: (ctx, key) => tabOf(ctx, key),
   dedupeHeads: (tab) => dedupeHeads(tab), renderTabs: () => renderTabs(),
+  isFloating: (p) => isFloating(p),
 });
 export { broadcasting, broadcastCount, broadcastSummary, setBroadcastMember, startBroadcast, stopBroadcast, toggleBroadcast };
 // What pasteGuard needs from a pane: an unopened xterm counts as 2004 off,
@@ -3062,15 +3063,25 @@ class TerminalPane {
   // focus, reveal) it re-fits to its own host and claims that size. Input
   // activity records the wanted grid immediately; its resize must precede
   // the key bytes on the wire, after already received output has been parsed.
+  isActiveBroadcastTarget() {
+    if (this.released || this.chat?.active || (typeof isFloating === 'function' && isFloating(this)) || document.hidden
+      || (typeof activeHostID === 'function' && this.hostID !== activeHostID())
+      || (typeof app !== 'undefined' && this.ws !== app.wsId)
+      || typeof activeTab !== 'function' || typeof broadcastMember !== 'function') return false;
+    if (typeof pendingNewTab !== 'undefined' && pendingNewTab?.selected && pendingNewTab.ctx === this.ctx) return false;
+    const tab = activeTab();
+    return !!tab && tabOf(this.ctx, this.key) === tab && broadcastMember(this) === true;
+  }
   claimOnActivity() {
     if (this.released || !this.term || !this.canClaimGeometry() || !this.opened) return;
     const proposed = this.measuredGrid();
     const g = this.inputGeometry();
     if (!proposed) {
       // A visible split can shrink to just its header while a fit is
-      // queued. It has no grid to claim. Keep the confirmed PTY size
-      // instead of blocking broadcast on an obsolete measurement.
-      if (g.wanted && g.known && !g.fit && !g.remote && !this.syncing && this.sock?.open && this.isOnScreen()) {
+      // queued, and a zoomed-out active broadcast target cannot measure its
+      // own box either. Keep the confirmed PTY size instead of blocking
+      // broadcast on an obsolete measurement.
+      if (g.wanted && g.known && !g.fit && !g.remote && !this.syncing && this.sock?.open && (this.isOnScreen() || this.isActiveBroadcastTarget?.())) {
         g.wanted = null;
         g.waiter?.check();
       }
@@ -4681,6 +4692,12 @@ export function initTerminals(area) {
         if (tab && (zoomed.get(tab.id)?.key === p.key || el?.dataset.zoom === p.key)) {
           setZoom(ctx, tab, null);
         }
+        if (tab && typeof broadcasts !== 'undefined' && broadcasts.has(tab.id) && !reconcileBroadcast(tab)) {
+          applyBroadcast(tab);
+          renderTabs();
+          bus.emit('broadcast-changed');
+          bus.emit('terminals-changed');
+        }
       }
       syncPaneCloseButtons();
     },
@@ -4691,6 +4708,13 @@ export function initTerminals(area) {
       if (p.hostID !== activeHostID() || p.ws !== app.wsId) return;
       termCtx.set(p.id, state.ctx);
       if (spaces.has(state.ctx)) renderContext(state.ctx);
+      const tab = tabOf(state.ctx, p.key);
+      if (tab && typeof broadcasts !== 'undefined' && broadcasts.has(tab.id)) {
+        applyBroadcast(tab);
+        renderTabs();
+        bus.emit('broadcast-changed');
+        bus.emit('terminals-changed');
+      }
       if (focus && visiblePane(p.key)) p.focus();
       syncTermBodyRail(bodyEl);
     },
@@ -5784,7 +5808,7 @@ function buildNode(tab, n) {
   return box;
 }
 function splitDivider(n, tab) {
-  return h('div.pane-divider', { role: 'separator', tabindex: '0', title: '拖动调整大小，双击均分窗格', 'aria-orientation': n.d === 'h' ? 'vertical' : 'horizontal', 'aria-label': '调整终端拆分', 'aria-valuenow': Math.round(n.r * 100), 'aria-valuemin': 10, 'aria-valuemax': 90, ondblclick: () => equalizeTab(tab) });
+  return h('div.pane-divider', { role: 'separator', tabindex: '0', title: '拖动调整大小，双击均分窗格', 'aria-orientation': n.d === 'h' ? 'vertical' : 'horizontal', 'aria-label': '调整终端拆分', 'aria-valuenow': Math.round(n.r * 100), 'aria-valuemin': 10, 'aria-valuemax': 90, ondblclick: (e) => equalizeTab(e?.currentTarget?.closest?.('.term-tabview')?._tab || tab) });
 }
 function bindSplitDivider(sash, n, a, b, box) {
   const curNode = () => box._splitMount?.node || n;
@@ -6762,6 +6786,19 @@ function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
     const hideAll = typeof pendingNewTab !== 'undefined' && !!(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
     const revealed = (tab) => tab.id === c.active && !hideAll && (was?.active !== c.active || !!s?.tabEls.get(tab.id)?.hidden);
     const redraw = c.tabs.filter((tab) => was?.tabs.get(tab.id) !== sig(tab) || !drawn(tab) || revealed(tab));
+    const redrawSet = new Set(redraw);
+    if (s) {
+      for (const tab of c.tabs) {
+        if (redrawSet.has(tab)) continue;
+        const el = s.tabEls.get(tab.id);
+        if (!el) continue;
+        el._tab = tab;
+        if (el._treeRoot && !tab.tree?.k && typeof syncMountedSplit === 'function' && !syncMountedSplit(tab, tab.tree, el._treeRoot)) {
+          redraw.push(tab);
+          redrawSet.add(tab);
+        }
+      }
+    }
     const dropped = [];
     if ((was && was.tabs.size) || s?.tabEls?.size) {
       const liveTabIds = new Set(c.tabs.map((tab) => tab.id));
@@ -7494,10 +7531,12 @@ async function split(key, dir, { connect = '' } = {}) {
 function equalizeTab(tab) {
   const ctx = panes.get(leafKeys(tab?.tree)[0])?.ctx;
   if (!tab?.tree || !ctx) return false;
-  if (tab.tree.k) { toast('当前标签只有一个窗格'); return false; }
-  tab.tree = equalizeAll(tab.tree);
+  const live = typeof ctxUi === 'function' ? ctxUi(ctx)?.tabs?.find((t) => t.id === tab.id) : tab;
+  if (!live?.tree) return false;
+  if (live.tree.k) { toast('当前标签只有一个窗格'); return false; }
+  live.tree = equalizeAll(live.tree);
   saveUiNow();
-  renderTab(ctx, tab);
+  renderTab(ctx, live);
   return true;
 }
 export function equalizeFocused() {

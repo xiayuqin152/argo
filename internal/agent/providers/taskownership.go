@@ -932,7 +932,7 @@ func NativeHomePath(p model.Profile, environ ...[]string) (string, string) {
 			return os.Getenv(key)
 		}
 	}
-	return defaultNativeHome(p.Engine, getenv)
+	return defaultNativeHome(SkillCLI(p), getenv)
 }
 
 // Wrappers that change the native environment must declare native_home.

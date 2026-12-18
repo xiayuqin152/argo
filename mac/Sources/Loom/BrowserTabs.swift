@@ -3041,12 +3041,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 break
             }
         }
-        let target: String?
-        if event.type == .keyDown {
-            target = (window.firstResponder as? NSView).flatMap(viewTab)
-        } else {
-            target = views.first { !$0.value.parked && $0.value.overlayHoles.isEmpty && $0.value.bounds.contains($0.value.convert(event.locationInWindow, from: nil)) }?.key
-        }
+        let target = inputTargetTab(for: event, in: window)
         guard let target, target != pick?.tab else { return }
         noteTabUse(target)
     }
@@ -3066,7 +3061,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     private func viewTab(_ responder: NSView) -> String? {
-        views.first { !$0.value.parked && $0.value.window === page.window && responder.isDescendant(of: $0.value) }?.key
+        views.first { !$0.value.parked && !$0.value.isHidden && $0.value.previewSurface == nil && $0.value.window === page.window && responder.isDescendant(of: $0.value) }?.key
     }
 
     /// A help request and a demonstration recording are the user's until they
@@ -3188,7 +3183,25 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private func focusEvent(_ view: LoomBrowserView) -> [String: String] {
         let pane = panes.panes.filter { $0.value.visible && $0.value.tab == view.tabID && $0.value.ws == visibleWorkspace }
             .max { $0.value.order < $1.value.order }?.key ?? ""
-        return ["type": "focus", "pane": pane, "tab": view.tabID, "ws": visibleWorkspace]
+        return ["type": "focus", "hostID": hostID.uuidString.lowercased(), "pane": pane, "tab": view.tabID, "ws": visibleWorkspace]
+    }
+
+    private func inputTargetTab(for event: NSEvent, in window: NSWindow) -> String? {
+        if event.type == .keyDown {
+            return (window.firstResponder as? NSView).flatMap(viewTab)
+        }
+        guard let contentView = window.contentView else { return nil }
+        let point = contentView.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+        guard let hit = contentView.hitTest(point) else { return nil }
+        return views.first {
+            let view = $0.value
+            return view.window === window && BrowserTakeover.pointerTargetsView(
+                parked: view.parked,
+                hidden: view.isHidden,
+                hasOverlayHoles: !view.overlayHoles.isEmpty,
+                inPreview: view.previewSurface != nil,
+                hitInView: hit.isDescendant(of: view))
+        }?.key
     }
 
     private func noticeUserInput(_ event: NSEvent) {
@@ -3214,21 +3227,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             return
         }
         // Picking an element is not using the page: the overlay takes the input.
-        for (id, view) in views where !view.parked && id != pick?.tab {
-            let inside: Bool
-            if event.type == .keyDown {
-                inside = (window.firstResponder as? NSView)?.isDescendant(of: view) ?? false
-            } else {
-                inside = view.bounds.contains(view.convert(event.locationInWindow, from: nil))
-            }
-            if inside {
-                // What this click or key opens (a confirm, a chooser, a
-                // download) is the user's, whoever acted before (BG5-01).
-                actors.userUsed(id, now: DispatchTime.now().uptimeNanoseconds)
-                if event.type != .keyDown { pushEvent(focusEvent(view)) }
-                if let tab = catalog.tab(id), tab.isAgent { setTakeover(id, true, notify: true) }
-            }
-        }
+        guard let id = inputTargetTab(for: event, in: window), id != pick?.tab, let view = views[id] else { return }
+        // What this click or key opens (a confirm, a chooser, a
+        // download) is the user's, whoever acted before (BG5-01).
+        actors.userUsed(id, now: DispatchTime.now().uptimeNanoseconds)
+        if event.type != .keyDown { pushEvent(focusEvent(view)) }
+        if let tab = catalog.tab(id), tab.isAgent { setTakeover(id, true, notify: true) }
     }
 
     // MARK: WKNavigationDelegate
