@@ -76,18 +76,21 @@ type fileStamp struct {
 }
 
 // gitStamp covers every place git status' answer can change without a working
-// tree file event: the index, HEAD, the current branch's ref, its upstream
-// ref, packed-refs and FETCH_HEAD. All of it is stat-only. A push or fetch
+// tree file event: the index, HEAD, config (common and worktree-local),
+// info/sparse-checkout, the current branch's ref, its upstream ref,
+// packed-refs and FETCH_HEAD. All of it is stat-only. A push or fetch
 // updates refs/remotes/<remote>/<branch> without touching index or HEAD, and
 // a commit --allow-empty or reset --soft moves only the branch ref.
 type gitStamp struct {
-	index      fileStamp
-	head       fileStamp
-	config     fileStamp
-	branchRef  fileStamp
-	upstream   fileStamp
-	packedRefs fileStamp
-	fetchHead  fileStamp
+	index          fileStamp
+	head           fileStamp
+	config         fileStamp
+	worktreeConfig fileStamp
+	sparseCheckout fileStamp
+	branchRef      fileStamp
+	upstream       fileStamp
+	packedRefs     fileStamp
+	fetchHead      fileStamp
 	// op: a rebase step or a `git rebase --quit` changes no index or HEAD.
 	op    gitx.Operation
 	known bool
@@ -306,6 +309,8 @@ func stampOf(root string) gitStamp {
 	}
 	st.index = statStamp(filepath.Join(gitDir, "index"))
 	st.config = statStamp(filepath.Join(common, "config"))
+	st.worktreeConfig = statStamp(filepath.Join(gitDir, "config.worktree"))
+	st.sparseCheckout = statStamp(filepath.Join(gitDir, "info", "sparse-checkout"))
 	st.packedRefs = statStamp(filepath.Join(common, "packed-refs"))
 	st.fetchHead = statStamp(filepath.Join(gitDir, "FETCH_HEAD"))
 	if op := gitx.ReadOperation(gitDir); op != nil {
@@ -716,6 +721,8 @@ func (c *gitStatusCache) stampOf(root string) gitStamp {
 	}
 	st.index = statStamp(filepath.Join(gitDir, "index"))
 	st.config = statStamp(filepath.Join(common, "config"))
+	st.worktreeConfig = statStamp(filepath.Join(gitDir, "config.worktree"))
+	st.sparseCheckout = statStamp(filepath.Join(gitDir, "info", "sparse-checkout"))
 	st.packedRefs = statStamp(filepath.Join(common, "packed-refs"))
 	st.fetchHead = statStamp(filepath.Join(gitDir, "FETCH_HEAD"))
 	if op := gitx.ReadOperation(gitDir); op != nil {

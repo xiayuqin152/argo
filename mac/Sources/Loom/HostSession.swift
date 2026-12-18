@@ -877,8 +877,6 @@ final class HostSession {
         FileTransferCenter.shared.disconnect(hostID)
         AttentionCenter.shared.disconnect(hostID)
         MacCapCenter.shared.disconnect(hostID, forTermination: forTermination)
-        AttentionCenter.shared.link(hostID, live: false)
-        MacCapCenter.shared.link(hostID, live: false)
     }
 
     // MARK: Local monitor

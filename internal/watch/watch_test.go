@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 func git(t *testing.T, dir string, args ...string) {
@@ -1769,5 +1771,468 @@ func BenchmarkDirectoryBurst(b *testing.B) {
 	}
 	if n := h.Watched(); n != len(dirs)+1 {
 		b.Fatalf("after repeated batches watched %d paths", n)
+	}
+}
+
+func TestGitTimerWaitsForActiveRefreshAndBlocksCoversGitStatus(t *testing.T) {
+	h, rec := setup(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(base, "repo")
+	write(t, filepath.Join(repo, "a.txt"), "base\n")
+	git(t, repo, "init", "-q")
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-qm", "init")
+	git(t, repo, "branch", "beta/y")
+
+	sub, err := h.SubscribeContext([]string{repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	if err := sub.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sub.CatchUp(context.Background(), repo, func() {})
+	eventually(t, "initial CoversGitStatus true", func() bool {
+		return h.CoversGitStatus(repo) && sub.ContinuouslyCovered(repo)
+	})
+
+	// Drain initial watch event.
+drainInit:
+	for {
+		select {
+		case <-sub.C:
+		default:
+			break drainInit
+		}
+	}
+	rec.mu.Lock()
+	clear(rec.git)
+	rec.mu.Unlock()
+
+	h.mu.Lock()
+	r := h.roots[repo]
+	h.mu.Unlock()
+	if r == nil {
+		t.Fatal("root missing")
+	}
+
+	// Unown refs/heads while keeping r.gitDir owned (mirroring a loose ref
+	// directory removal handled by handle()) so refreshGitWatches blocks on
+	// fsMu without needing an unrelated HEAD event first.
+	refsHeadsDir := filepath.Join(repo, ".git", "refs", "heads")
+	betaDir := filepath.Join(refsHeadsDir, "beta")
+	var toRemove []string
+	h.mu.Lock()
+	h.unownLocked(true, refsHeadsDir, r, &toRemove)
+	h.mu.Unlock()
+	h.removeWatches(toRemove)
+
+	h.fsMu.Lock()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		h.refreshGitWatches(r)
+	}()
+
+	eventually(t, "refreshGitWatches active while holding fsMu", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return r.gitRefreshing && r.gitRefreshDone != nil
+	})
+
+	// With r.gitTimer == nil and r.gitDir still owned, active r.gitRefreshing
+	// alone must prevent CoversGitStatus / ContinuouslyCovered from returning true.
+	if h.CoversGitStatus(repo) || sub.ContinuouslyCovered(repo) {
+		h.fsMu.Unlock()
+		<-done1
+		t.Fatal("CoversGitStatus/ContinuouslyCovered returned true during active refreshGitWatches")
+	}
+
+	// Switch HEAD to beta/y and trigger the git debounce timer while goroutine #1
+	// is still blocked in refreshGitWatches.
+	headPath := filepath.Join(repo, ".git", "HEAD")
+	if err := os.WriteFile(headPath, []byte("ref: refs/heads/beta/y\n"), 0644); err != nil {
+		h.fsMu.Unlock()
+		<-done1
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.gitChangedLocked(r)
+	h.mu.Unlock()
+
+	eventually(t, "gitTimer fired and waiting on active refresh", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return r.gitTimer != nil && r.gitTimerFiring && r.gitRefreshPending
+	})
+
+	// Give the timer extra time while fsMu is held: flushGit must NOT clear
+	// r.gitTimer, call OnGit, broadcast {type:"git"}, or allow CoversGitStatus.
+	time.Sleep(2 * GitDebounce)
+	h.mu.Lock()
+	timerPresent := r.gitTimer != nil
+	timerFiring := r.gitTimerFiring
+	h.mu.Unlock()
+	rec.mu.Lock()
+	earlyOnGit := rec.git[repo]
+	rec.mu.Unlock()
+	if !timerPresent || !timerFiring || earlyOnGit != 0 || h.CoversGitStatus(repo) || sub.ContinuouslyCovered(repo) {
+		h.fsMu.Unlock()
+		<-done1
+		t.Fatalf("premature completion while refresh in flight: timer=%v firing=%v onGit=%d covers=%v cont=%v",
+			timerPresent, timerFiring, earlyOnGit, h.CoversGitStatus(repo), sub.ContinuouslyCovered(repo))
+	}
+	select {
+	case ev := <-sub.C:
+		if ev.Type == "git" {
+			h.fsMu.Unlock()
+			<-done1
+			t.Fatalf("premature git broadcast while refresh in flight: %+v", ev)
+		}
+	default:
+	}
+
+	// Release fsMu: goroutine #1 completes the coalesced beta/y pass, then
+	// flushGit clears r.gitTimer, invokes OnGit, and broadcasts {type:"git"}.
+	h.fsMu.Unlock()
+	select {
+	case <-done1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refreshGitWatches did not finish after releasing fsMu")
+	}
+
+	eventually(t, "OnGit invoked after refresh installed watches", func() bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return rec.git[repo] > 0
+	})
+	gotGitEvent := false
+	for deadline := time.After(5 * time.Second); !gotGitEvent; {
+		select {
+		case ev := <-sub.C:
+			if ev.Type == "git" && ev.Root == repo {
+				gotGitEvent = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for git broadcast after refresh completed")
+		}
+	}
+
+	eventually(t, "git watch state settled on beta/y and covered", func() bool {
+		h.mu.Lock()
+		_, ownsBeta := r.gitDirs[betaDir]
+		betaTarget := r.gitRefTargets[betaDir]["y"]
+		settled := ownsBeta && betaTarget && r.gitTimer == nil && !r.gitTimerFiring && !r.gitRefreshing && r.gitRefreshDone == nil
+		h.mu.Unlock()
+		return settled && h.CoversGitStatus(repo) && sub.ContinuouslyCovered(repo)
+	})
+
+	// Ref-only commit on beta/y must still deliver OnGit.
+	rec.mu.Lock()
+	clear(rec.git)
+	rec.mu.Unlock()
+	git(t, repo, "commit", "-q", "--allow-empty", "-m", "beta-after-wait")
+	eventually(t, "commit on beta/y observed after waited refresh", func() bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return rec.git[repo] > 0
+	})
+}
+
+func TestGitTimerSplitLockOverflowAndHeadSwitchRecovery(t *testing.T) {
+	t.Run("overflow in split-lock window repopulates gitDirs", func(t *testing.T) {
+		h, rec := setup(t)
+		base, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(base, "repo")
+		write(t, filepath.Join(repo, "a.txt"), "base\n")
+		git(t, repo, "init", "-q")
+		git(t, repo, "add", ".")
+		git(t, repo, "commit", "-qm", "init")
+
+		sub, err := h.Subscribe([]string{repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sub.Close()
+		if err := sub.Ready(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		h.mu.Lock()
+		r := h.roots[repo]
+		h.mu.Unlock()
+
+		// Pause flushGit on a synthetic refresh channel so we can deterministically
+		// hit the exact window after finishGitRefreshLocked releases gitRefreshing
+		// and before flushGit re-acquires h.mu to clear r.gitTimer.
+		waitCh := make(chan struct{})
+		h.mu.Lock()
+		r.gitRefreshing = true
+		r.gitRefreshPending = false
+		r.gitRefreshDone = waitCh
+		h.gitChangedLocked(r)
+		h.mu.Unlock()
+
+		eventually(t, "flushGit entered waiting loop", func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return r.gitTimer != nil && r.gitTimerFiring && r.gitRefreshPending
+		})
+
+		// End the synthetic refresh AND simulate ErrEventOverflow's detach +
+		// gitChangedLocked atomically before flushGit can acquire h.mu.
+		var remove []string
+		h.mu.Lock()
+		h.finishGitRefreshLocked(r, waitCh)
+		h.detachRootLocked(r, &remove)
+		h.gitChangedLocked(r)
+		pendingSet := r.gitRefreshPending
+		dirsEmpty := len(r.gitDirs) == 0
+		h.mu.Unlock()
+		h.removeWatches(remove)
+
+		if !pendingSet || !dirsEmpty {
+			t.Fatalf("expected split-lock overflow to detach and mark pending: pending=%v dirsEmpty=%v", pendingSet, dirsEmpty)
+		}
+
+		eventually(t, "flushGit re-populated gitDirs after split-lock overflow", func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			_, ownsGit := r.gitDirs[r.gitDir]
+			return ownsGit && r.commonDir != "" && r.gitTimer == nil && !r.gitTimerFiring && !r.gitRefreshing
+		})
+
+		// Also exercise real watchError(ErrEventOverflow) directly and ensure
+		// git watches recover and deliver subsequent commits.
+		h.watchError(fsnotify.ErrEventOverflow)
+		eventually(t, "watchError overflow repopulated gitDirs", func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			_, ownsGit := r.gitDirs[r.gitDir]
+			return ownsGit && r.gitTimer == nil && !r.gitTimerFiring && !r.gitRefreshing
+		})
+
+		rec.mu.Lock()
+		clear(rec.git)
+		rec.mu.Unlock()
+		git(t, repo, "commit", "-q", "--allow-empty", "-m", "after-overflow")
+		eventually(t, "OnGit delivered after overflow recovery", func() bool {
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			return rec.git[repo] > 0
+		})
+	})
+
+	t.Run("HEAD branch switch in split-lock window installs new branch watch", func(t *testing.T) {
+		h, rec := setup(t)
+		base, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(base, "repo")
+		write(t, filepath.Join(repo, "a.txt"), "base\n")
+		git(t, repo, "init", "-q")
+		git(t, repo, "add", ".")
+		git(t, repo, "commit", "-qm", "init")
+		git(t, repo, "branch", "alpha/x")
+		git(t, repo, "branch", "beta/y")
+		git(t, repo, "checkout", "-q", "alpha/x")
+
+		sub, err := h.Subscribe([]string{repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sub.Close()
+		if err := sub.Ready(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		h.mu.Lock()
+		r := h.roots[repo]
+		h.mu.Unlock()
+		betaDir := filepath.Join(repo, ".git", "refs", "heads", "beta")
+
+		waitCh := make(chan struct{})
+		h.mu.Lock()
+		r.gitRefreshing = true
+		r.gitRefreshPending = false
+		r.gitRefreshDone = waitCh
+		h.gitChangedLocked(r)
+		h.mu.Unlock()
+
+		eventually(t, "flushGit entered waiting loop", func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return r.gitTimer != nil && r.gitTimerFiring && r.gitRefreshPending
+		})
+
+		headPath := filepath.Join(repo, ".git", "HEAD")
+		h.mu.Lock()
+		h.finishGitRefreshLocked(r, waitCh)
+		// Write HEAD and invoke gitChangedLocked strictly inside the split-lock
+		// window (r.gitTimer != nil, r.gitTimerFiring == true, !r.gitRefreshing).
+		writeErr := os.WriteFile(headPath, []byte("ref: refs/heads/beta/y\n"), 0644)
+		h.gitChangedLocked(r)
+		pendingSet := r.gitRefreshPending
+		h.mu.Unlock()
+		if writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		if !pendingSet {
+			t.Fatal("expected split-lock gitChangedLocked to set gitRefreshPending")
+		}
+
+		eventually(t, "flushGit installed beta/y watch after split-lock HEAD switch", func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			_, ownsBeta := r.gitDirs[betaDir]
+			return ownsBeta && r.gitRefTargets[betaDir]["y"] && r.gitTimer == nil && !r.gitTimerFiring && !r.gitRefreshing
+		})
+
+		rec.mu.Lock()
+		clear(rec.git)
+		rec.mu.Unlock()
+		git(t, repo, "commit", "-q", "--allow-empty", "-m", "beta-commit-after-split-lock")
+		eventually(t, "OnGit delivered for new branch after split-lock HEAD switch", func() bool {
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			return rec.git[repo] > 0
+		})
+	})
+}
+
+func TestWatchSparseCheckoutAndWorktreeConfigEvents(t *testing.T) {
+	h, rec := setup(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainRepo := filepath.Join(base, "main")
+	write(t, filepath.Join(mainRepo, "src", "a.go"), "package src\n")
+	write(t, filepath.Join(mainRepo, "docs", "b.md"), "# docs\n")
+	git(t, mainRepo, "init", "-q")
+	git(t, mainRepo, "add", ".")
+	git(t, mainRepo, "commit", "-qm", "init")
+
+	wtSparse := filepath.Join(base, "wt-sparse")
+	git(t, mainRepo, "worktree", "add", "-q", "--no-checkout", "-b", "feat-sparse", wtSparse)
+	git(t, wtSparse, "sparse-checkout", "set", "--cone", "--", "src")
+	git(t, wtSparse, "checkout", "-q")
+
+	wtPlain := filepath.Join(base, "wt-plain")
+	git(t, mainRepo, "worktree", "add", "-q", "-b", "feat-plain", wtPlain)
+
+	sub, err := h.Subscribe([]string{mainRepo, wtSparse, wtPlain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	if err := sub.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	gitCount := func(root string) int {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return rec.git[root]
+	}
+	resetCounts := func() {
+		time.Sleep(100 * time.Millisecond)
+		rec.mu.Lock()
+		clear(rec.git)
+		rec.mu.Unlock()
+	}
+
+	h.mu.Lock()
+	rMain := h.roots[mainRepo]
+	rSparse := h.roots[wtSparse]
+	rPlain := h.roots[wtPlain]
+	mainGitDir := rMain.gitDir
+	sparseGitDir := rSparse.gitDir
+	plainGitDir := rPlain.gitDir
+	h.mu.Unlock()
+
+	// 1. Modifying config.worktree on wtSparse fires OnGit for wtSparse only.
+	resetCounts()
+	git(t, wtSparse, "config", "--worktree", "core.sparseCheckout", "false")
+	eventually(t, "wtSparse config.worktree triggers OnGit", func() bool { return gitCount(wtSparse) > 0 })
+	time.Sleep(150 * time.Millisecond)
+	for _, other := range []string{mainRepo, wtPlain} {
+		if n := gitCount(other); n != 0 {
+			t.Errorf("wtSparse config.worktree cross-fired on %s (%d events)", filepath.Base(other), n)
+		}
+	}
+
+	// 2. Modifying <gitDir>/info/sparse-checkout on wtSparse fires OnGit for wtSparse only.
+	resetCounts()
+	sparseFile := filepath.Join(sparseGitDir, "info", "sparse-checkout")
+	write(t, sparseFile, "/*\n!/*/\n/src/\n/docs/\n")
+	eventually(t, "wtSparse info/sparse-checkout triggers OnGit", func() bool { return gitCount(wtSparse) > 0 })
+	time.Sleep(150 * time.Millisecond)
+	for _, other := range []string{mainRepo, wtPlain} {
+		if n := gitCount(other); n != 0 {
+			t.Errorf("wtSparse info/sparse-checkout cross-fired on %s (%d events)", filepath.Base(other), n)
+		}
+	}
+
+	// 3. Creating <gitDir>/info after watch activation on wtPlain installs the watch
+	//    on <gitDir>/info and fires OnGit on subsequent sparse-checkout edits.
+	plainInfoDir := filepath.Join(plainGitDir, "info")
+	if _, err := os.Stat(plainInfoDir); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to not exist before sparse setup, err=%v", plainInfoDir, err)
+	}
+	resetCounts()
+	plainSparseFile := filepath.Join(plainInfoDir, "sparse-checkout")
+	write(t, plainSparseFile, "/*\n!/*/\n/src/\n")
+	eventually(t, "wtPlain newly created info triggers OnGit and installs watch", func() bool {
+		h.mu.Lock()
+		_, ownsInfo := rPlain.gitDirs[plainInfoDir]
+		targetSet := rPlain.gitRefTargets[plainInfoDir]["sparse-checkout"]
+		h.mu.Unlock()
+		return ownsInfo && targetSet && gitCount(wtPlain) > 0
+	})
+	time.Sleep(150 * time.Millisecond)
+	for _, other := range []string{mainRepo, wtSparse} {
+		if n := gitCount(other); n != 0 {
+			t.Errorf("wtPlain info creation cross-fired on %s (%d events)", filepath.Base(other), n)
+		}
+	}
+	resetCounts()
+	write(t, plainSparseFile, "/*\n!/*/\n/src/\n/docs/\n")
+	eventually(t, "wtPlain subsequent sparse-checkout edit triggers OnGit", func() bool { return gitCount(wtPlain) > 0 })
+	time.Sleep(150 * time.Millisecond)
+	for _, other := range []string{mainRepo, wtSparse} {
+		if n := gitCount(other); n != 0 {
+			t.Errorf("wtPlain sparse-checkout edit cross-fired on %s (%d events)", filepath.Base(other), n)
+		}
+	}
+
+	// 4. Main checkout config.worktree and info/sparse-checkout fire OnGit for
+	//    mainRepo only, never cross-firing on linked worktrees sharing commonDir.
+	resetCounts()
+	git(t, mainRepo, "config", "--worktree", "status.showUntrackedFiles", "no")
+	eventually(t, "mainRepo config.worktree triggers OnGit", func() bool { return gitCount(mainRepo) > 0 })
+	time.Sleep(150 * time.Millisecond)
+	for _, other := range []string{wtSparse, wtPlain} {
+		if n := gitCount(other); n != 0 {
+			t.Errorf("mainRepo config.worktree cross-fired on %s (%d events)", filepath.Base(other), n)
+		}
+	}
+
+	resetCounts()
+	write(t, filepath.Join(mainGitDir, "info", "sparse-checkout"), "/*\n!/*/\n/src/\n")
+	eventually(t, "mainRepo info/sparse-checkout triggers OnGit", func() bool { return gitCount(mainRepo) > 0 })
+	time.Sleep(150 * time.Millisecond)
+	for _, other := range []string{wtSparse, wtPlain} {
+		if n := gitCount(other); n != 0 {
+			t.Errorf("mainRepo info/sparse-checkout cross-fired on %s (%d events)", filepath.Base(other), n)
+		}
 	}
 }

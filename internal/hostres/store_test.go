@@ -4,6 +4,7 @@ package hostres
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -199,5 +200,106 @@ func TestMetricsAggregateByStep(t *testing.T) {
 	}
 	if !first.At.Equal(time.Date(2026, 11, 6, 0, 5, 0, 0, time.UTC)) {
 		t.Fatalf("a bucket is stamped with its end: %v", first.At)
+	}
+}
+
+func TestLastByte(t *testing.T) {
+	dir := t.TempDir()
+	if _, empty, err := lastByte(filepath.Join(dir, "missing.jsonl")); !errors.Is(err, os.ErrNotExist) || empty {
+		t.Fatalf("missing: empty=%v err=%v", empty, err)
+	}
+	emptyPath := filepath.Join(dir, "empty.jsonl")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if last, empty, err := lastByte(emptyPath); err != nil || !empty || last != 0 {
+		t.Fatalf("empty file: last=%q empty=%v err=%v", last, empty, err)
+	}
+	nlPath := filepath.Join(dir, "nl.jsonl")
+	if err := os.WriteFile(nlPath, []byte("{\"a\":1}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if last, empty, err := lastByte(nlPath); err != nil || empty || last != '\n' {
+		t.Fatalf("newline file: last=%q empty=%v err=%v", last, empty, err)
+	}
+	tornPath := filepath.Join(dir, "torn.jsonl")
+	if err := os.WriteFile(tornPath, []byte("{\"a\":1}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if last, empty, err := lastByte(tornPath); err != nil || empty || last != '}' {
+		t.Fatalf("torn file: last=%q empty=%v err=%v", last, empty, err)
+	}
+}
+
+// A 0-byte day file left behind by an earlier failed O_CREATE + Write (e.g.
+// transient ENOSPC or crash before writing bytes) must still receive the
+// storeHeader on the next flush so a subsequent restart recovers the day's
+// points instead of quarantining the whole file.
+func TestFlushIntoEmptyDayFileWritesHeader(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "hostmetrics")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dayPath := filepath.Join(sub, "2026-11-06.jsonl")
+	if err := os.WriteFile(dayPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	clk := &clock{t: time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)}
+	m, proc := persistModule(t, dir, clk)
+	c := baseCounters()
+	m.tick(clk.now()) // baseline
+	step := func(n int) {
+		for i := 0; i < n; i++ {
+			clk.add(time.Minute)
+			c.user += 60
+			c.idle += 540
+			c.write(t, proc)
+			m.tick(clk.now())
+		}
+	}
+	step(3)
+	if err := m.flush(); err != nil {
+		t.Fatalf("first flush into empty day file: %v", err)
+	}
+	body, err := os.ReadFile(dayPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHeader := `{"kind":"hostmetrics","version":1}` + "\n"
+	if !strings.HasPrefix(string(body), wantHeader) {
+		t.Fatalf("missing header after flushing into empty day file:\n%s", body)
+	}
+	if n := strings.Count(string(body), "\n"); n != 1+3 {
+		t.Fatalf("%d lines after first flush, want header + 3 points:\n%s", n, body)
+	}
+
+	// A second flush appends only points without repeating the header.
+	step(2)
+	if err := m.flush(); err != nil {
+		t.Fatalf("second flush: %v", err)
+	}
+	body, err = os.ReadFile(dayPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(body), "\n"); n != 1+5 {
+		t.Fatalf("%d lines after second flush, want header + 5 points:\n%s", n, body)
+	}
+
+	// Restarting against the same StateDir must recover all 5 points with no
+	// quarantine warnings or backup files.
+	restarted, _ := persistModule(t, dir, clk)
+	warnings := restarted.load()
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected load warnings: %v", warnings)
+	}
+	if got := files(t, dir); strings.Join(got, ",") != "2026-11-06.jsonl" {
+		t.Fatalf("files after restart: %v", got)
+	}
+	got := restarted.history.after(time.Time{})
+	if len(got) != 5 || !got[0].At.Equal(time.Date(2026, 11, 6, 10, 1, 0, 0, time.UTC)) || deref(got[4].CPU) != 10.0 {
+		t.Fatalf("recovered %d points: %+v", len(got), got)
 	}
 }

@@ -121,8 +121,10 @@ type root struct {
 	invalidating      int                 // status invalidations running outside the lock
 	fileTimer         *time.Timer
 	gitTimer          *time.Timer
+	gitTimerFiring    bool
 	gitRefreshing     bool
 	gitRefreshPending bool
+	gitRefreshDone    chan struct{}
 }
 
 // Sub is one subscription. When C fills, pending refreshes coalesce by
@@ -275,7 +277,7 @@ func (s *Sub) continuouslyCoveredLocked(r *root) bool {
 // Git stamps miss unstaged edits and info/exclude changes. A visible
 // directory without a watch can also change without triggering a batch.
 func (r *root) statusCurrentLocked() bool {
-	return r.gitSkips == 0 && r.fileTimer == nil && r.gitTimer == nil && r.invalidating == 0 && r.coveredLocked()
+	return r.gitSkips == 0 && r.fileTimer == nil && r.gitTimer == nil && !r.gitRefreshing && r.invalidating == 0 && r.coveredLocked()
 }
 
 // CatchUp schedules one refresh per fully watched root, shared by overlapping
@@ -1516,43 +1518,74 @@ func (h *Hub) flushFiles(r *root) {
 
 func (h *Hub) gitChangedLocked(r *root) {
 	if r.gitTimer != nil {
-		if r.gitRefreshing {
+		if r.gitRefreshing || r.gitTimerFiring {
 			r.gitRefreshPending = true
 		}
 		return
 	}
-	r.gitTimer = h.afterLocked(GitDebounce, func() {
-		// Cover a newly created info directory before re-reading its rules.
-		h.refreshGitWatches(r)
-		h.mu.Lock()
+	r.gitTimer = h.afterLocked(GitDebounce, func() { h.flushGit(r) })
+}
+
+func (h *Hub) flushGit(r *root) {
+	h.mu.Lock()
+	if !h.activeLocked(r) {
 		r.gitTimer = nil
+		h.mu.Unlock()
+		return
+	}
+	r.gitTimerFiring = true
+	if r.gitDir != "" {
+		r.gitRefreshPending = true
+	}
+	for {
 		if !h.activeLocked(r) {
+			r.gitTimer = nil
+			r.gitTimerFiring = false
 			h.mu.Unlock()
 			return
 		}
-		if r.ruleScopes != nil {
-			h.enqueueDirsLocked(r, recheckRules)
+		if r.gitRefreshing {
+			wait := r.gitRefreshDone
+			h.mu.Unlock()
+			<-wait
+			h.mu.Lock()
+			continue
 		}
-		r.invalidating++
-		h.mu.Unlock()
-		// Invalidate before telling anyone: the page refreshes on the event
-		// below, and a cache still holding the pre-change answer would serve
-		// that refresh stale.
-		if h.OnGit != nil {
-			h.OnGit(r.path)
+		if r.gitRefreshPending && r.gitDir != "" {
+			dir, doneCh := h.startGitRefreshLocked(r)
+			h.mu.Unlock()
+			h.runGitRefreshLoop(r, dir, doneCh)
+			h.mu.Lock()
+			continue
 		}
-		h.mu.Lock()
-		r.invalidating--
-		if h.activeLocked(r) {
-			h.broadcastLocked(r, "git")
-		}
-		h.mu.Unlock()
-	})
+		break
+	}
+	// Cover a newly created info directory before re-reading its rules.
+	r.gitTimer = nil
+	r.gitTimerFiring = false
+	if r.ruleScopes != nil {
+		h.enqueueDirsLocked(r, recheckRules)
+	}
+	r.invalidating++
+	h.mu.Unlock()
+	// Invalidate before telling anyone: the page refreshes on the event
+	// below, and a cache still holding the pre-change answer would serve
+	// that refresh stale.
+	if h.OnGit != nil {
+		h.OnGit(r.path)
+	}
+	h.mu.Lock()
+	r.invalidating--
+	if h.activeLocked(r) {
+		h.broadcastLocked(r, "git")
+	}
+	h.mu.Unlock()
 }
 
-// The checkout owns HEAD and index; packed refs and the exclude rules
-// belong to the common directory. Other targets are exact child names.
+// The checkout owns HEAD, index and config.worktree; packed refs and the
+// exclude rules belong to the common directory. Other targets are exact child
+// names.
 func (r *root) matchesGitEventLocked(dir, base string) bool {
-	return dir == r.gitDir && (base == "HEAD" || base == "index" || slices.Contains(gitx.OperationFiles, base)) ||
+	return dir == r.gitDir && (base == "HEAD" || base == "index" || base == "config.worktree" || slices.Contains(gitx.OperationFiles, base)) ||
 		(dir == r.gitDir || dir == r.commonDir) && base == "packed-refs" || r.gitRefTargets[dir][base]
 }

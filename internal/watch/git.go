@@ -9,31 +9,29 @@ import (
 	"loom/internal/gitx"
 )
 
-// Watch the current branch's ref as well as HEAD and index. A commit can
-// move the ref without rewriting HEAD, including in a linked worktree.
-// Calls are serialized per root so concurrent refreshes never overwrite a
-// newer HEAD/ref watch set with a stale snapshot.
-func (h *Hub) refreshGitWatches(r *root) {
-	h.mu.Lock()
-	if !h.activeLocked(r) || r.gitDir == "" {
-		h.mu.Unlock()
-		return
-	}
-	if r.gitRefreshing {
-		r.gitRefreshPending = true
-		h.mu.Unlock()
-		return
-	}
+func (h *Hub) startGitRefreshLocked(r *root) (string, chan struct{}) {
+	doneCh := make(chan struct{})
 	r.gitRefreshing = true
-	dir := r.gitDir
-	h.mu.Unlock()
+	r.gitRefreshPending = false
+	r.gitRefreshDone = doneCh
+	return r.gitDir, doneCh
+}
 
+func (h *Hub) finishGitRefreshLocked(r *root, doneCh chan struct{}) {
+	r.gitRefreshing = false
+	r.gitRefreshPending = false
+	if r.gitRefreshDone == doneCh {
+		r.gitRefreshDone = nil
+	}
+	close(doneCh)
+}
+
+func (h *Hub) runGitRefreshLoop(r *root, dir string, doneCh chan struct{}) {
 	done := false
 	defer func() {
 		if !done {
 			h.mu.Lock()
-			r.gitRefreshing = false
-			r.gitRefreshPending = false
+			h.finishGitRefreshLocked(r, doneCh)
 			h.mu.Unlock()
 		}
 	}()
@@ -49,8 +47,7 @@ func (h *Hub) refreshGitWatches(r *root) {
 			vanishedRetries = 0
 		}
 		if (!r.gitRefreshPending && !retryVanished) || !h.activeLocked(r) || r.gitDir == "" {
-			r.gitRefreshing = false
-			r.gitRefreshPending = false
+			h.finishGitRefreshLocked(r, doneCh)
 			done = true
 			h.mu.Unlock()
 			return
@@ -59,6 +56,26 @@ func (h *Hub) refreshGitWatches(r *root) {
 		dir = r.gitDir
 		h.mu.Unlock()
 	}
+}
+
+// Watch the current branch's ref as well as HEAD and index. A commit can
+// move the ref without rewriting HEAD, including in a linked worktree.
+// Calls are serialized per root so concurrent refreshes never overwrite a
+// newer HEAD/ref watch set with a stale snapshot.
+func (h *Hub) refreshGitWatches(r *root) {
+	h.mu.Lock()
+	if !h.activeLocked(r) || r.gitDir == "" {
+		h.mu.Unlock()
+		return
+	}
+	if r.gitRefreshing {
+		r.gitRefreshPending = true
+		h.mu.Unlock()
+		return
+	}
+	dir, doneCh := h.startGitRefreshLocked(r)
+	h.mu.Unlock()
+	h.runGitRefreshLoop(r, dir, doneCh)
 }
 
 func (h *Hub) refreshGitWatchesOnce(r *root, dir string) bool {
@@ -89,6 +106,15 @@ func (h *Hub) refreshGitWatchesOnce(r *root, dir string) bool {
 	if st, err := os.Lstat(info); err == nil && st.IsDir() {
 		want[info] = true
 		addTarget(info, "exclude")
+	}
+	// info/sparse-checkout belongs to each checkout's private gitDir (which
+	// equals common for the main checkout). Watch its parent too so creating
+	// or replacing info installs a watch on the new directory.
+	gitInfo := filepath.Join(dir, "info")
+	addTarget(dir, "info")
+	if st, err := os.Lstat(gitInfo); err == nil && st.IsDir() {
+		want[gitInfo] = true
+		addTarget(gitInfo, "sparse-checkout")
 	}
 	if b, ok := gitx.ReadGitFile(filepath.Join(dir, "HEAD")); ok {
 		if ref, ok := strings.CutPrefix(string(b), "ref:"); ok {

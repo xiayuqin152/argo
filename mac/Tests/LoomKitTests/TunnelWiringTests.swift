@@ -160,6 +160,222 @@ final class TunnelWiringTests: XCTestCase {
         XCTAssertTrue(bridge.contains("recovery.needsRound"))
     }
 
+    /// A stopped AttentionHost must never resurrect on its invalidated
+    /// URLSession or poison the host's shared HostStreamRecovery budget when
+    /// probeLocal restarts streams between unbind and rebind, or when a
+    /// wake/network event arrives while listen(_:) unwinds.
+    func testStoppedAttentionHostCannotResurrectOrPoisonRecoveryBudget() throws {
+        let attention = read(relative: "Sources/Loom/AttentionHost.swift")
+        XCTAssertTrue(attention.contains("private var stopped = false"))
+
+        let initBody = try LoomSource.slice(attention, from: "init(host: LoomHost", to: "private func restartAfterExternalEvent()")
+        XCTAssertTrue(initBody.contains("return !self.stopped && self.linkAvailable && self.stream == nil"))
+
+        let external = try LoomSource.slice(attention, from: "private func restartAfterExternalEvent()", to: "func link(_ live: Bool)")
+        let stoppedGuard = try XCTUnwrap(external.range(of: "guard !stopped else { return }")).lowerBound
+        let linkGuard = try XCTUnwrap(external.range(of: "guard linkAvailable")).lowerBound
+        XCTAssertLessThan(stoppedGuard, linkGuard)
+
+        let link = try LoomSource.slice(attention, from: "func link(_ live: Bool)", to: "func start()")
+        XCTAssertTrue(link.contains("guard !stopped else { return }"))
+
+        let start = try LoomSource.slice(attention, from: "    func start() {", to: "    func pause() {")
+        XCTAssertTrue(start.contains("guard !stopped else { return }"))
+        XCTAssertTrue(start.contains("guard linkAvailable, stream == nil else { return }"))
+
+        let stop = try LoomSource.slice(attention, from: "    func stop() {", to: "    func refreshSnapshot()")
+        for line in ["guard !stopped else { return }", "stopped = true", "linkAvailable = false",
+                     "onChange = nil", "onSnapshot = nil",
+                     "recovery.onExternalRestart = nil", "recovery.needsRound = { false }",
+                     "pause()", "client.close()"] {
+            XCTAssertTrue(stop.contains(line), line)
+        }
+
+        let refresh = try LoomSource.slice(attention, from: "func refreshSnapshot()", to: "private func startRefresh(")
+        XCTAssertTrue(refresh.contains("guard !stopped, supported, stream != nil else { return }"))
+
+        let startRefresh = try LoomSource.slice(attention, from: "private func startRefresh(", to: "private func listen(")
+        XCTAssertTrue(startRefresh.contains("guard let self, !self.stopped, gen == self.generation else { return }"))
+        XCTAssertTrue(startRefresh.contains("guard !self.stopped, gen == self.generation else { return }"))
+
+        let listen = try LoomSource.slice(attention, from: "private func listen(_ gen: Int)", to: "private func reload(_ gen: Int)")
+        XCTAssertTrue(listen.contains("guard !Task.isCancelled, !stopped, gen == generation else { return }"))
+        XCTAssertTrue(listen.contains("guard let self, !self.stopped, gen == self.generation else { return }"))
+        XCTAssertTrue(listen.contains("while !Task.isCancelled, !stopped, gen == generation"))
+        XCTAssertTrue(listen.contains("guard !stopped, gen == generation else { return }"))
+        let listenCatch = try LoomSource.slice(listen, from: "} catch {", to: "    }\n")
+        XCTAssertTrue(listenCatch.contains("guard !Task.isCancelled, !stopped, gen == generation else { return }"))
+        XCTAssertTrue(listenCatch.contains("guard let self, !self.stopped else { return }"))
+
+        let reload = try LoomSource.slice(attention, from: "private func reload(_ gen: Int)", to: "private func changed()")
+        XCTAssertEqual(reload.components(separatedBy: "guard !stopped, gen == generation else { throw CancellationError() }").count - 1, 2)
+
+        let changedRange = try XCTUnwrap(attention.range(of: "private func changed()"))
+        let changed = String(attention[changedRange.lowerBound...])
+        XCTAssertTrue(changed.contains("guard !stopped else { return }"))
+        XCTAssertTrue(changed.contains("guard let self, !self.stopped, gen == self.generation else { return }"))
+        XCTAssertTrue(changed.contains("while !self.stopped, gen == self.generation, self.dirty"))
+        XCTAssertTrue(changed.contains("if !Task.isCancelled, !self.stopped, gen == self.generation"))
+
+        let session = read(relative: "Sources/Loom/HostSession.swift")
+        let unbind = try LoomSource.slice(session, from: "private func unbindDependents(", to: "// MARK: Local monitor")
+        XCTAssertTrue(unbind.contains("AttentionCenter.shared.disconnect(hostID)"))
+        XCTAssertTrue(unbind.contains("MacCapCenter.shared.disconnect(hostID, forTermination: forTermination)"))
+        XCTAssertFalse(unbind.contains("AttentionCenter.shared.link(hostID, live: false)"))
+        XCTAssertFalse(unbind.contains("MacCapCenter.shared.link(hostID, live: false)"))
+    }
+
+    /// Mirrors AttentionHost's recovery handoff on @MainActor against the real
+    /// HostStreamRecovery: (1) probeLocal's unbind -> restartStreams(linkRecovered: true)
+    /// -> rebind sequence and any already-queued external restart never resurrect
+    /// the stopped monitor or burn the replacement monitor's budget, and (2) an
+    /// external wake/network event after stopTunnel does not consume the 30 s gate.
+    @MainActor
+    func testStoppedAttentionRecoveryDetachesBeforeExternalRestartAndPreservesGate() async {
+        @MainActor
+        final class FakeMonitor {
+            let recovery: HostStreamRecovery
+            private var stopped = false
+            private var linkAvailable = true
+            private var stream: Task<Void, Never>?
+            private var generation = 0
+            private var gate: CheckedContinuation<Void, Never>?
+            private var suspended: CheckedContinuation<Void, Never>?
+            var externalTasks: [Task<Void, Never>] = []
+            var listenTasks: [Task<Void, Never>] = []
+            var startCount = 0
+            var snapshotCalls = 0
+            var failedCalls = 0
+
+            init(recovery: HostStreamRecovery) {
+                self.recovery = recovery
+                recovery.onExternalRestart = { [weak self] in
+                    let task: Task<Void, Never> = Task { @MainActor in self?.restartAfterExternalEvent() }
+                    self?.externalTasks.append(task)
+                }
+                recovery.needsRound = { [weak self] in
+                    guard let self else { return false }
+                    return !self.stopped && self.linkAvailable && self.stream == nil
+                }
+            }
+
+            func restartAfterExternalEvent() {
+                guard !stopped else { return }
+                guard linkAvailable, stream == nil, !recovery.isExhausted else { return }
+                start()
+            }
+
+            func start() {
+                guard !stopped else { return }
+                guard linkAvailable, stream == nil, !recovery.isExhausted else { return }
+                startCount += 1
+                recovery.pause()
+                generation += 1
+                let gen = generation
+                let task: Task<Void, Never> = Task { [weak self] in await self?.listen(gen) }
+                stream = task
+                listenTasks.append(task)
+            }
+
+            func stop() {
+                guard !stopped else { return }
+                stopped = true
+                linkAvailable = false
+                recovery.onExternalRestart = nil
+                recovery.needsRound = { false }
+                generation += 1
+                recovery.pause()
+                stream?.cancel(); stream = nil
+            }
+
+            func waitUntilSuspended() async {
+                if gate != nil { return }
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    suspended = cont
+                }
+            }
+
+            func releaseUnwind() {
+                gate?.resume()
+                gate = nil
+            }
+
+            func drain() async {
+                for task in externalTasks { await task.value }
+                for task in listenTasks { await task.value }
+            }
+
+            private func listen(_ gen: Int) async {
+                guard !Task.isCancelled, !stopped, gen == generation else { return }
+                snapshotCalls += 1
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    gate = cont
+                    suspended?.resume()
+                    suspended = nil
+                }
+                guard !Task.isCancelled, !stopped, gen == generation else { return }
+                failedCalls += 1
+                _ = recovery.failed()
+            }
+        }
+
+        // Scenario 1: probeLocal unbind -> restartStreams(linkRecovered: true) -> rebind
+        let recovery = HostStreamRecovery()
+        let old = FakeMonitor(recovery: recovery)
+        old.start()
+        // Wait until old's listen(_:) is suspended, retaining `old` strongly.
+        await old.waitUntilSuspended()
+
+        // Queue a pre-stop external restart task to verify the `!stopped` guard
+        // even if a Task was already scheduled before stop() detached the hook.
+        recovery.onExternalRestart?()
+        old.stop()
+        XCTAssertTrue(recovery.restartAfterExternalEvent(now: 100, linkRecovered: true))
+
+        let replacement = FakeMonitor(recovery: recovery)
+        replacement.start()
+        // Idempotent second stop on the old monitor must not clobber replacement.
+        old.stop()
+
+        await replacement.waitUntilSuspended()
+        old.releaseUnwind()
+        await old.drain()
+
+        XCTAssertEqual(old.startCount, 1, "stopped monitor must never resurrect")
+        XCTAssertEqual(old.snapshotCalls, 1, "stopped monitor must never hit invalidated URLSession")
+        XCTAssertEqual(old.failedCalls, 0, "unwinding stopped monitor must not call recovery.failed()")
+        XCTAssertEqual(replacement.startCount, 1)
+        XCTAssertFalse(recovery.isExhausted)
+        XCTAssertEqual(recovery.failed().count, 1, "replacement keeps its full 3/3 failure budget")
+        replacement.stop()
+        replacement.releaseUnwind()
+        await replacement.drain()
+
+        // Scenario 2: stopTunnel -> wake/network recovery must not consume the 30 s gate
+        let recovery2 = HostStreamRecovery()
+        let old2 = FakeMonitor(recovery: recovery2)
+        old2.start()
+        await old2.waitUntilSuspended()
+        old2.stop()
+
+        XCTAssertFalse(recovery2.needsRound())
+        XCTAssertFalse(recovery2.restartAfterExternalEvent(now: 200, linkRecovered: false))
+        old2.releaseUnwind()
+        await old2.drain()
+        XCTAssertEqual(old2.startCount, 1)
+        XCTAssertEqual(old2.failedCalls, 0)
+
+        let replacement2 = FakeMonitor(recovery: recovery2)
+        XCTAssertTrue(recovery2.needsRound())
+        XCTAssertTrue(recovery2.restartAfterExternalEvent(now: 201, linkRecovered: false),
+                      "stopped monitor must not have consumed the 30 s external-round gate")
+        await replacement2.waitUntilSuspended()
+        XCTAssertEqual(replacement2.startCount, 1)
+        replacement2.stop()
+        replacement2.releaseUnwind()
+        await replacement2.drain()
+    }
+
     /// The app-level monitor must use the shared policy: a wake without a
     /// network waits for the path, and a path that stayed satisfied probes.
     func testTheMonitorUsesTheExternalEventPolicy() {

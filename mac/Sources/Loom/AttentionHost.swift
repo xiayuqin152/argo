@@ -25,6 +25,7 @@ final class AttentionHost {
     private var generation = 0
     private let recovery: HostStreamRecovery
     let supported: Bool
+    private var stopped = false
     private var linkAvailable = true
     /// Ticket order and refresh coalescing of this stream's reloads (O1).
     private var plan = AttentionRefreshPlan()
@@ -39,7 +40,7 @@ final class AttentionHost {
         }
         recovery.needsRound = { [weak self] in
             guard let self else { return false }
-            return self.linkAvailable && self.stream == nil
+            return !self.stopped && self.linkAvailable && self.stream == nil
         }
     }
 
@@ -48,6 +49,7 @@ final class AttentionHost {
     /// link is still down; a healthy stream must not be disturbed, and an
     /// outage must not spend this stream's budget.
     private func restartAfterExternalEvent() {
+        guard !stopped else { return }
         guard linkAvailable, supported, stream == nil, !recovery.isExhausted else { return }
         status = "正在连接"
         onChange?()
@@ -57,13 +59,15 @@ final class AttentionHost {
     /// The tunnel link changed. While it is down no external event may start
     /// this stream (its attempts would fail before the network is back).
     func link(_ live: Bool) {
+        guard !stopped else { return }
         linkAvailable = live
         if live { start() } else { pause() }
     }
 
     func start() {
+        guard !stopped else { return }
         guard supported else { status = "Argo 尚未支持通知回复，请升级远程组件"; onChange?(); return }
-        guard stream == nil else { return }
+        guard linkAvailable, stream == nil else { return }
         guard !recovery.isExhausted else { return }
         recovery.pause()
         generation += 1
@@ -84,7 +88,17 @@ final class AttentionHost {
         onChange?()
     }
 
-    func stop() { pause(); client.close() }
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        linkAvailable = false
+        onChange = nil
+        onSnapshot = nil
+        recovery.onExternalRestart = nil
+        recovery.needsRound = { false }
+        pause()
+        client.close()
+    }
 
     /// Visibility or a switch changed: ask for a snapshot requested after
     /// it. The cached one, and any response already in flight, may still show
@@ -92,7 +106,7 @@ final class AttentionHost {
     /// suppressed notices. A request while one is in flight runs again after
     /// it. A failure leaves the cached snapshot alone and posts nothing.
     func refreshSnapshot() {
-        guard supported, stream != nil else { return }
+        guard !stopped, supported, stream != nil else { return }
         plan.inputsChanged()
         guard plan.requestRefresh() else { return }
         startRefresh(generation)
@@ -100,14 +114,15 @@ final class AttentionHost {
 
     private func startRefresh(_ gen: Int) {
         Task { [weak self] in
-            guard let self else { return }
+            guard let self, !self.stopped, gen == self.generation else { return }
             try? await self.reload(gen)
-            guard gen == self.generation else { return }
+            guard !self.stopped, gen == self.generation else { return }
             if self.plan.refreshFinished() { self.startRefresh(gen) }
         }
     }
 
     private func listen(_ gen: Int) async {
+        guard !Task.isCancelled, !stopped, gen == generation else { return }
         let current = client.events()
         socket = current
         current.resume()
@@ -115,7 +130,7 @@ final class AttentionHost {
         let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
             current.sendPing { [weak self] error in
                 Task { @MainActor in
-                    guard let self, gen == self.generation else { return }
+                    guard let self, !self.stopped, gen == self.generation else { return }
                     if error != nil { current.cancel(with: .abnormalClosure, reason: nil) }
                     else {
                         self.recovery.validated()
@@ -129,15 +144,15 @@ final class AttentionHost {
         RunLoop.main.add(timer, forMode: .common)
         do {
             try await reload(gen)
-            while !Task.isCancelled, gen == generation {
+            while !Task.isCancelled, !stopped, gen == generation {
                 _ = try await current.receive()
                 try Task.checkCancellation()
-                guard gen == generation else { return }
+                guard !stopped, gen == generation else { return }
                 recovery.validated()
                 changed()
             }
         } catch {
-            guard !Task.isCancelled, gen == generation else { return }
+            guard !Task.isCancelled, !stopped, gen == generation else { return }
             current.cancel(with: .goingAway, reason: nil)
             socket = nil
             stream = nil
@@ -150,16 +165,20 @@ final class AttentionHost {
                 : "通知连接中断（\(failure.count)/3），自动重连中：\(error.localizedDescription)"
             onChange?()
             if let delay = failure.delay {
-                recovery.scheduleRetry(after: delay) { [weak self] in self?.start() }
+                recovery.scheduleRetry(after: delay) { [weak self] in
+                    guard let self, !self.stopped else { return }
+                    self.start()
+                }
             }
         }
     }
 
     private func reload(_ gen: Int) async throws {
+        guard !stopped, gen == generation else { throw CancellationError() }
         let ticket = plan.ticket()
         let value = try await client.snapshot()
         try Task.checkCancellation()
-        guard gen == generation else { throw CancellationError() }
+        guard !stopped, gen == generation else { throw CancellationError() }
         recovery.validated()
         let wasOnline = online
         let previousStatus = status
@@ -176,20 +195,21 @@ final class AttentionHost {
     }
 
     private func changed() {
+        guard !stopped else { return }
         dirty = true
         guard refresh == nil else { return }
         let gen = generation
         refresh = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !self.stopped, gen == self.generation else { return }
             do {
                 // A socket's initial run events arrive together; fetch once.
                 try await Task.sleep(nanoseconds: 150_000_000)
-                while self.dirty {
+                while !self.stopped, gen == self.generation, self.dirty {
                     self.dirty = false
                     try await self.reload(gen)
                 }
             } catch {
-                if !Task.isCancelled, gen == self.generation {
+                if !Task.isCancelled, !self.stopped, gen == self.generation {
                     self.online = false; self.status = "状态未知：\(error.localizedDescription)"
                     self.onChange?()
                     self.socket?.cancel(with: .abnormalClosure, reason: nil)

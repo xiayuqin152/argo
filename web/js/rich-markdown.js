@@ -75,7 +75,11 @@ export class RichMarkdownEditor {
     this.el = h('div.rich-markdown-editor');
     this.toolbar = h('div.rmd-toolbar', { role: 'toolbar', 'aria-label': 'Markdown 编辑工具栏' });
     this.mount = h('div.rmd-mount'); this.el.append(this.toolbar, this.mount);
-    const run = (fn) => { if (this.isDead()) return; fn(); if (!this.isDead()) this.view.focus(); };
+    const run = (fn) => {
+      if (this.isDead()) return;
+      const res = fn();
+      if (!this.isDead() && typeof res?.then !== 'function') this.view.focus();
+    };
     this.commands = [
       ...[1, 2, 3].map((level) => ({ id: 'h' + level, label: '标题 ' + level, short: 'H' + level, run: () => this.command(setBlockType(schema.nodes.heading, { level })) })),
       { id: 'paragraph', label: '正文', short: '正文', run: () => this.command(setBlockType(schema.nodes.paragraph)) },
@@ -259,10 +263,11 @@ export class RichMarkdownEditor {
     this.closeMenu();
     if (!command || this.isDead()) return;
     if (slash) this.view.dispatch(this.view.state.tr.delete(slash.from, slash.to));
-    command.run(); if (!this.isDead()) this.view.focus();
+    const res = command.run();
+    if (!this.isDead() && typeof res?.then !== 'function') this.view.focus();
   }
   menuKey(e) {
-    if (!this.menu) return false;
+    if (!this.menu || e?.isComposing || e?.keyCode === 229) return false;
     if (e.key === 'Escape') { this.closeMenu(); if (!this.isDead()) this.view.focus(); }
     else if (e.key === 'Enter') this.pickMenu();
     else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {

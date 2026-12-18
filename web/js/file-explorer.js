@@ -111,14 +111,17 @@ export function initFileExplorer(node) {
     let current = root;
     for (const part of parts) {
       if (epoch !== directoryEpoch) return;
+      if (selected !== path) break;
       const child = current.replace(/\/$/, '') + '/' + part;
       if (child === path && !directories.get(current)?.items.some(entry => entry.path === child && entry.dir)) break;
       current = child;
       expanded.add(current);
       await readDirectory(current, scope, false, false);
     }
-    if (epoch !== directoryEpoch || search.value.trim() || selected !== path) return;
+    if (epoch !== directoryEpoch || rightPanel() !== 'files' || search.value.trim()) return;
+    refreshNeeded = false;
     paintTree();
+    if (selected !== path) return;
     const row = list.querySelector(`[data-path="${CSS.escape(path)}"]`);
     row?.scrollIntoView({ block: 'nearest' });
     if (focus && document.activeElement === focus) (row || search).focus({ preventScroll: true });
