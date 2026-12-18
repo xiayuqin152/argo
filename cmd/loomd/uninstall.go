@@ -54,8 +54,10 @@ const uninstallHelp = `Usage:
 type uninstallPlan struct {
 	serve, supervisor, ptydPID int
 	ptydStart                  string
+	ptydSocket                 string   // resolved ptyd socket path when ptyd was contacted
 	macRuntime                 bool     // the Mac app's private installation
 	terminalPIDs               []int    // leader PIDs of live terminals in ptyd
+	terminalHCAddrs            []string // herdr-core addresses of live owned terminals in ptyd
 	terminals                  []string // still running in ptyd
 	units                      []string // systemd unit files (argo.service, and loomd.service of 1.0.9)
 	cron                       bool     // crontab @reboot line present (either marker)
@@ -233,13 +235,22 @@ func planUninstall() (*uninstallPlan, error) {
 	if within(paths.Canonical(binDir), realMacRoot) != p.macRuntime {
 		return nil, fmt.Errorf("%s 指向另一套 Argo 安装，拒绝卸载", binDir)
 	}
-	for _, name := range []string{binname.Name, binname.Legacy} {
-		link := filepath.Join(binDir, name)
-		if target, err := os.Readlink(link); err == nil {
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(link), target)
-			}
-			if within(target, data) {
+	ownedDirect := func(link string) (target string, isLink, owned bool) {
+		target, err := os.Readlink(link)
+		if err != nil {
+			return "", false, false
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(link), target)
+		}
+		return target, true, within(target, data)
+	}
+	argoLink := filepath.Join(binDir, binname.Name)
+	loomdLink := filepath.Join(binDir, binname.Legacy)
+	_, _, loomdOwned := ownedDirect(loomdLink)
+	for _, link := range []string{argoLink, loomdLink} {
+		if target, isLink, owned := ownedDirect(link); isLink {
+			if owned || (link == argoLink && loomdOwned && install.DirectAlias(argoLink, loomdLink)) {
 				p.links = append(p.links, link)
 			} else {
 				p.keep = append(p.keep, fmt.Sprintf("%s：指向 %s，不在 Argo 的目录里", tilde(link, home), target))
@@ -278,11 +289,15 @@ func planUninstall() (*uninstallPlan, error) {
 		c := &ptyd.Client{Socket: socket}
 		if list, pid, err := c.ListWithPID(); err == nil {
 			p.ptydPID, p.ptydStart = pid, procid.Start(pid)
+			p.ptydSocket = socket
 			for _, t := range list {
 				if t.Alive && !t.External {
 					p.terminals = append(p.terminals, terminalLabel(t))
 					if t.PID > 0 {
 						p.terminalPIDs = append(p.terminalPIDs, t.PID)
+					}
+					if t.HCAddr != "" {
+						p.terminalHCAddrs = append(p.terminalHCAddrs, t.HCAddr)
 					}
 				}
 			}
@@ -404,7 +419,8 @@ func (p *uninstallPlan) print(w io.Writer) {
 func (p *uninstallPlan) run(w io.Writer) error {
 	// BG97-03: a program from Argo's directories that the stop below does
 	// not end would make the deletion refuse after loomd is already down.
-	if err := p.checkRemoval(true); err != nil {
+	priorHCProcs, err := p.checkRemoval(true)
+	if err != nil {
 		return err
 	}
 	// Stop first and keep every file when anything refuses: a half-removed
@@ -420,8 +436,8 @@ func (p *uninstallPlan) run(w io.Writer) error {
 		}
 		fmt.Fprintf(w, "已停止 ptyd（pid %d）\n", p.ptydPID)
 	}
-	stopOwnedOrIdleDataDirHerdrCore(p.dirs)
-	if err := p.checkRemoval(false); err != nil {
+	stopOwnedOrIdleDataDirHerdrCore(p.dirs, priorHCProcs)
+	if _, err := p.checkRemoval(false); err != nil {
 		return err
 	}
 	// Rescan for checkouts created since the prompt. Only deletion needs
@@ -511,7 +527,183 @@ func imageIn(pid int, dirs []ownedDir) string {
 	return ""
 }
 
-func ownedHerdrCorePIDsInDirs(dirs []ownedDir) []int {
+const (
+	herdrCoreStopWait = 5 * time.Second
+	herdrCoreStopPoll = 25 * time.Millisecond
+)
+
+type procIdentity struct {
+	pid   int
+	start string
+}
+
+func sameLiveProc(p procIdentity) bool {
+	if p.pid <= 0 || p.start == "" {
+		return false
+	}
+	info, ok := procid.StatMeta(p.pid)
+	return ok && !info.Zombie && info.Start == p.start
+}
+
+func captureProcIdentities(pids []int) []procIdentity {
+	var out []procIdentity
+	seen := make(map[procIdentity]bool, len(pids))
+	for _, pid := range pids {
+		if pid <= 0 {
+			continue
+		}
+		start := procid.Start(pid)
+		if start == "" {
+			continue
+		}
+		id := procIdentity{pid: pid, start: start}
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func mergeProcIdentities(a, b []procIdentity) []procIdentity {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	out := make([]procIdentity, 0, len(a)+len(b))
+	seen := make(map[procIdentity]bool, len(a)+len(b))
+	for _, list := range [][]procIdentity{a, b} {
+		for _, p := range list {
+			if p.pid <= 0 || p.start == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func waitProcsGone(procs []procIdentity, timeout time.Duration) bool {
+	if len(procs) == 0 {
+		return true
+	}
+	allGone := func() bool {
+		for _, p := range procs {
+			if sameLiveProc(p) {
+				return false
+			}
+		}
+		return true
+	}
+	if allGone() {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(herdrCoreStopPoll)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		<-ticker.C
+		if allGone() {
+			return true
+		}
+	}
+	return allGone()
+}
+
+func herdrCoreStatusPIDs(st *herdrcore.StatusResult) []int {
+	if st == nil {
+		return nil
+	}
+	seen := make(map[int]bool, 2+len(st.Holders))
+	var pids []int
+	add := func(pid uint32) {
+		p := int(pid)
+		if p > 0 && !seen[p] {
+			seen[p] = true
+			pids = append(pids, p)
+		}
+	}
+	add(st.PID)
+	for _, h := range st.Holders {
+		add(h.PID)
+	}
+	if st.Holder != nil {
+		add(st.Holder.PID)
+	}
+	return pids
+}
+
+func isHerdrCoreClosedErr(err error) bool {
+	return errors.Is(err, herdrcore.ErrNoSocket) ||
+		errors.Is(err, herdrcore.ErrDisconnected) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNRESET)
+}
+
+func (p *uninstallPlan) liveOwnedHCAddrs(ctx context.Context) (map[string]bool, bool) {
+	if p.ptydPID <= 0 {
+		return nil, false
+	}
+	if p.ptydStart != "" && !sameLiveProc(procIdentity{pid: p.ptydPID, start: p.ptydStart}) {
+		return nil, false
+	}
+	if p.ptydSocket != "" {
+		list, pid, err := (&ptyd.Client{Socket: p.ptydSocket}).ListWithPIDContext(ctx)
+		if err == nil {
+			if pid != p.ptydPID || (p.ptydStart != "" && !sameLiveProc(procIdentity{pid: pid, start: p.ptydStart})) {
+				return nil, false
+			}
+			addrs := make(map[string]bool, len(list))
+			for _, t := range list {
+				if t.Alive && !t.External && t.HCAddr != "" {
+					addrs[t.HCAddr] = true
+				}
+			}
+			return addrs, true
+		}
+		if errors.Is(err, ptyd.ErrUnavailable) {
+			return nil, false
+		}
+	}
+	addrs := make(map[string]bool, len(p.terminalHCAddrs))
+	for _, addr := range p.terminalHCAddrs {
+		if addr != "" {
+			addrs[addr] = true
+		}
+	}
+	return addrs, true
+}
+
+func (p *uninstallPlan) herdrCoreIdleAfterStop(ctx context.Context, cl *herdrcore.Client, live uint) bool {
+	if live == 0 {
+		return true
+	}
+	if p.ptydPID <= 0 {
+		return false
+	}
+	ownedAddrs, ok := p.liveOwnedHCAddrs(ctx)
+	if !ok || uint(len(ownedAddrs)) < live {
+		return false
+	}
+	listRes, err := cl.TerminalList(ctx, herdrcore.ListParams{})
+	if err != nil || listRes == nil {
+		return false
+	}
+	for _, ht := range listRes.Terminals {
+		if ht.Remote() || ht.State == "finished" {
+			continue
+		}
+		if ht.Labels["argo.owned"] != "1" || !ownedAddrs[ht.Address] {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *uninstallPlan) stoppableHerdrCoreProcs() []procIdentity {
 	sock, owned, err := herdrcore.ResolveSocketReadOnly()
 	if err != nil || sock == "" {
 		return nil
@@ -521,57 +713,78 @@ func ownedHerdrCorePIDsInDirs(dirs []ownedDir) []int {
 	if err != nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	st, err := cl.ServerStatus(ctx)
 	if err != nil || st == nil {
 		return nil
 	}
-	var candidatePIDs []int
-	if st.PID > 0 {
-		candidatePIDs = append(candidatePIDs, int(st.PID))
-	}
-	for _, h := range st.Holders {
-		if h.PID > 0 {
-			candidatePIDs = append(candidatePIDs, int(h.PID))
-		}
+	candidatePIDs := herdrCoreStatusPIDs(st)
+	if len(candidatePIDs) == 0 {
+		return nil
 	}
 	if owned {
-		return candidatePIDs
+		return captureProcIdentities(candidatePIDs)
 	}
-	// Shared (!owned): only count herdr-core if its binary lives inside Argo's
-	// owned dirs (e.g. extracted seed) and will be idle once Argo terminals stop.
+	// Shared (!owned): only exclude herdr-core processes running from Argo's
+	// owned dirs (e.g. extracted seed) when herdr-core will actually be idle
+	// once this Argo installation's terminals stop.
 	var matched []int
 	for _, pid := range candidatePIDs {
-		if imageIn(pid, dirs) != "" {
+		if imageIn(pid, p.dirs) != "" {
 			matched = append(matched, pid)
 		}
 	}
-	return matched
+	if len(matched) == 0 || !p.herdrCoreIdleAfterStop(ctx, cl, st.Live) {
+		return nil
+	}
+	return captureProcIdentities(matched)
 }
 
-func stopOwnedOrIdleDataDirHerdrCore(dirs []ownedDir) {
+func stopOwnedOrIdleDataDirHerdrCore(dirs []ownedDir, priorProcs []procIdentity) {
 	sock, owned, err := herdrcore.ResolveSocketReadOnly()
 	if err != nil || sock == "" {
+		waitProcsGone(priorProcs, herdrCoreStopWait)
 		return
 	}
 	ownedCopy := owned
 	cl, err := herdrcore.NewClient(herdrcore.ClientOptions{Socket: sock, Owned: &ownedCopy, AutoStart: false})
 	if err != nil {
+		waitProcsGone(priorProcs, herdrCoreStopWait)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if owned {
-		_, _ = cl.ServerStop(ctx)
-		return
-	}
 	st, err := cl.ServerStatus(ctx)
-	if err != nil || st == nil || st.Live > 0 {
+	if err != nil {
+		if isHerdrCoreClosedErr(err) {
+			waitProcsGone(priorProcs, herdrCoreStopWait)
+		}
 		return
 	}
-	if imageIn(int(st.PID), dirs) != "" {
-		_, _ = cl.ServerStop(ctx)
+	if st == nil {
+		return
+	}
+	statusPIDs := herdrCoreStatusPIDs(st)
+	if !owned {
+		if st.Live > 0 {
+			return
+		}
+		inDirs := false
+		for _, pid := range statusPIDs {
+			if imageIn(pid, dirs) != "" {
+				inDirs = true
+				break
+			}
+		}
+		if !inDirs {
+			return
+		}
+	}
+	targets := mergeProcIdentities(priorProcs, captureProcIdentities(statusPIDs))
+	_, stopErr := cl.ServerStop(ctx)
+	if stopErr == nil || isHerdrCoreClosedErr(stopErr) {
+		waitProcsGone(targets, herdrCoreStopWait)
 	}
 }
 
@@ -632,27 +845,31 @@ func stopPTYDStarted(pid int, start string) error {
 
 // A changed XDG parent can redirect both stop and removal to another install.
 // Check the listed roots before each step, including symlink roots as links.
-func (p *uninstallPlan) checkRemoval(beforeStop bool) error {
+func (p *uninstallPlan) checkRemoval(beforeStop bool) ([]procIdentity, error) {
 	for path, confirmed := range p.entries {
 		info, err := os.Lstat(path)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !os.SameFile(info, confirmed) {
-			return fmt.Errorf("%s 在确认后已变化，没有删除任何文件，请重新执行 argo uninstall", path)
+			return nil, fmt.Errorf("%s 在确认后已变化，没有删除任何文件，请重新执行 argo uninstall", path)
 		}
 	}
 	// One snapshot per check on both Darwin and Linux. Before stopping,
 	// exclude just the process trees that the stop will end.
 	var roots []int
+	var hcProcs []procIdentity
 	if beforeStop {
+		hcProcs = p.stoppableHerdrCoreProcs()
 		roots = append([]int{p.serve, p.supervisor, p.ptydPID}, p.terminalPIDs...)
-		roots = append(roots, ownedHerdrCorePIDsInDirs(p.dirs)...)
+		for _, proc := range hcProcs {
+			roots = append(roots, proc.pid)
+		}
 	}
 	tree := procid.TakeTreeSnapshot()
 	pids, ok := tree.PIDs()
 	if !ok {
-		return errors.New("无法读取进程列表，没有删除任何文件")
+		return nil, errors.New("无法读取进程列表，没有删除任何文件")
 	}
 	skip := map[int]bool{os.Getpid(): true}
 	for _, root := range roots {
@@ -670,13 +887,13 @@ func (p *uninstallPlan) checkRemoval(beforeStop bool) error {
 		}
 	}
 	if len(left) == 0 {
-		return nil
+		return hcProcs, nil
 	}
 	sort.Strings(left)
 	if beforeStop {
-		return fmt.Errorf("没有停止任何进程、没有删除任何文件：这些进程在运行 Argo 目录里的程序，先结束它们再重试：%s", strings.Join(left, "；"))
+		return nil, fmt.Errorf("没有停止任何进程、没有删除任何文件：这些进程在运行 Argo 目录里的程序，先结束它们再重试：%s", strings.Join(left, "；"))
 	}
-	return fmt.Errorf("没有删除任何文件：这些进程仍在运行 Argo 目录里的程序，先结束它们再重试：%s", strings.Join(left, "；"))
+	return nil, fmt.Errorf("没有删除任何文件：这些进程仍在运行 Argo 目录里的程序，先结束它们再重试：%s", strings.Join(left, "；"))
 }
 
 // socketAliases are the /tmp/loom-<uid>-<hash> symlinks paths.EnsureSocketPath

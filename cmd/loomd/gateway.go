@@ -255,7 +255,19 @@ const (
 	legacyUnitName   = binname.Legacy + ".service"
 	cronMarker       = "# argo-autostart"
 	legacyCronMarker = "# loom-autostart"
-	legacyUnit       = "[Unit]\nDescription=Loom daemon\n[Service]\nExecStart=%s serve --daemon\n"
+	legacyUnit       = `[Unit]
+Description=Loom daemon (loomd serve)
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+KillMode=process
+ExecStart=%s serve --daemon
+
+[Install]
+WantedBy=default.target
+`
 )
 
 // Limit ASCII to characters literal in both ExecStart and cron. Even a

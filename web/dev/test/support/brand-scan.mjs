@@ -27,7 +27,7 @@ const OLD_NAME = /(?<![\w.-])(?:loomd|Loom)(?![\w-])/g;
 // match is allowed, and nothing else in the literal is); why: required.
 export const ALLOWED = [
   {
-    files: /^cmd\/loomd\/gateway\.go$/, re: /Description=Loom daemon/g,
+    files: /^cmd\/loomd\/gateway\.go$/, re: /Description=Loom daemon \(loomd serve\)/g,
     why: 'Only an exact match to the old generated systemd unit may be migrated. Custom units must be preserved.',
   },
   {
