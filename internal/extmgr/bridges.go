@@ -243,8 +243,29 @@ func (m *Manager) httpDomainCleanupEvents(w http.ResponseWriter, r *http.Request
 	proxy.ServeHTTP(w, req)
 }
 
-// Capabilities queries every running extension's capabilities endpoint.
+var (
+	capCacheTTL      = 5 * time.Second
+	capCacheErrorTTL = 2 * time.Second
+	capCallTimeout   = 1500 * time.Millisecond
+)
+
+func (m *Manager) invalidateCapabilities() {
+	if m == nil {
+		return
+	}
+	m.capMu.Lock()
+	m.capGen++
+	m.capExpires = time.Time{}
+	m.capCached = nil
+	m.capMu.Unlock()
+}
+
+// Capabilities queries every running extension's capabilities endpoint,
+// caching the merged result briefly and deduplicating concurrent refreshes.
 func (m *Manager) Capabilities() []string {
+	if m == nil {
+		return nil
+	}
 	var targets []*Extension
 	for _, ext := range m.Extensions() {
 		if ext.Manifest.Contributes.CapabilitiesEndpoint != "" {
@@ -254,18 +275,78 @@ func (m *Manager) Capabilities() []string {
 	if len(targets) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+
+	for {
+		now := time.Now()
+		m.capMu.Lock()
+		if !m.capExpires.IsZero() && now.Before(m.capExpires) {
+			out := slices.Clone(m.capCached)
+			m.capMu.Unlock()
+			return out
+		}
+		if wait := m.capInFlight; wait != nil {
+			waitGen := m.capGen
+			m.capMu.Unlock()
+			<-wait
+			m.capMu.Lock()
+			if m.capGen == waitGen && !m.capExpires.IsZero() && time.Now().Before(m.capExpires) {
+				out := slices.Clone(m.capCached)
+				m.capMu.Unlock()
+				return out
+			}
+			m.capMu.Unlock()
+			continue
+		}
+		inFlight := make(chan struct{})
+		m.capInFlight = inFlight
+		gen := m.capGen
+		m.capMu.Unlock()
+
+		return m.refreshCapabilities(targets, inFlight, gen)
+	}
+}
+
+func (m *Manager) refreshCapabilities(targets []*Extension, inFlight chan struct{}, gen uint64) []string {
+	var (
+		caps   []string
+		hadErr bool
+		done   bool
+	)
+	defer func() {
+		m.capMu.Lock()
+		if done && m.capGen == gen {
+			ttl := capCacheTTL
+			if hadErr {
+				ttl = capCacheErrorTTL
+			}
+			m.capCached = slices.Clone(caps)
+			m.capExpires = time.Now().Add(ttl)
+		}
+		if m.capInFlight == inFlight {
+			m.capInFlight = nil
+		}
+		close(inFlight)
+		m.capMu.Unlock()
+	}()
+	caps, hadErr = queryCapabilities(targets)
+	done = true
+	return slices.Clone(caps)
+}
+
+func queryCapabilities(targets []*Extension) ([]string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), capCallTimeout)
 	defer cancel()
 	if len(targets) == 1 {
 		var resp struct {
 			Capabilities []string `json:"capabilities"`
 		}
-		if err := targets[0].callJSON(ctx, http.MethodGet, targets[0].Manifest.Contributes.CapabilitiesEndpoint, nil, &resp); err == nil {
-			return resp.Capabilities
+		if err := targets[0].callJSON(ctx, http.MethodGet, targets[0].Manifest.Contributes.CapabilitiesEndpoint, nil, &resp); err != nil {
+			return nil, true
 		}
-		return nil
+		return resp.Capabilities, false
 	}
 	results := make([][]string, len(targets))
+	errs := make([]bool, len(targets))
 	var wg sync.WaitGroup
 	wg.Add(len(targets))
 	for i, ext := range targets {
@@ -274,17 +355,25 @@ func (m *Manager) Capabilities() []string {
 			var resp struct {
 				Capabilities []string `json:"capabilities"`
 			}
-			if err := ext.callJSON(ctx, http.MethodGet, ext.Manifest.Contributes.CapabilitiesEndpoint, nil, &resp); err == nil {
-				results[i] = resp.Capabilities
+			if err := ext.callJSON(ctx, http.MethodGet, ext.Manifest.Contributes.CapabilitiesEndpoint, nil, &resp); err != nil {
+				errs[i] = true
+				return
 			}
+			results[i] = resp.Capabilities
 		}(i, ext)
 	}
 	wg.Wait()
-	var out []string
-	for _, caps := range results {
+	var (
+		out    []string
+		hadErr bool
+	)
+	for i, caps := range results {
+		if errs[i] {
+			hadErr = true
+		}
 		out = append(out, caps...)
 	}
-	return out
+	return out, hadErr
 }
 
 // DoctorTools returns external CLI names contributed by enabled extensions.
@@ -358,7 +447,9 @@ func (m *Manager) SetConfigSwitch(key string, value bool) error {
 	for _, ext := range m.Extensions() {
 		for _, sw := range ext.Manifest.Contributes.ConfigSwitches {
 			if sw.Key == key {
-				return ext.callJSON(ctx, http.MethodPost, "/_ext/config/switch", map[string]any{"key": key, "value": value}, nil)
+				err := ext.callJSON(ctx, http.MethodPost, "/_ext/config/switch", map[string]any{"key": key, "value": value}, nil)
+				m.invalidateCapabilities()
+				return err
 			}
 		}
 	}

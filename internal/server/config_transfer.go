@@ -91,6 +91,14 @@ func entryOf(key, label string, v any, paths ...string) (configxfer.Entry, error
 	return configxfer.Entry{Key: key, Label: label, Value: b, Paths: paths}, err
 }
 
+func secretEntryOf(key, label string, v any, paths ...string) (configxfer.Entry, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return configxfer.Entry{}, err
+	}
+	return configxfer.SecretEntry(key, label, b, paths...), nil
+}
+
 func statePath(name string) string {
 	p, err := paths.State(name)
 	if err != nil {
@@ -188,6 +196,33 @@ func (s *Server) profilesSection() configSection {
 				out = append(out, e)
 			}
 			return out, omitted, nil
+		},
+		current: func() ([]configxfer.Entry, error) {
+			list, err := providers.ConfiguredProfiles()
+			if err != nil {
+				return nil, err
+			}
+			out := make([]configxfer.Entry, 0, len(list))
+			for _, p := range list {
+				label := p.Name
+				if label == "" {
+					label = p.Command
+				}
+				var (
+					e   configxfer.Entry
+					err error
+				)
+				if configxfer.SecretArgs(p.Args) {
+					e, err = secretEntryOf(providers.ProfileID(p), label, p, profilePaths(p)...)
+				} else {
+					e, err = entryOf(providers.ProfileID(p), label, p, profilePaths(p)...)
+				}
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, e)
+			}
+			return out, nil
 		},
 		localize: func(e configxfer.Entry) configxfer.Entry {
 			// Older exports keyed unnamed aliases by the bare command.
@@ -301,47 +336,49 @@ func (s *Server) extConfigKey(key string) (ExtConfigKey, bool) {
 }
 
 func (s *Server) switchesSection() configSection {
-	return configSection{id: "switches", label: "开关与网络",
-		files: func() []string { return []string{configJSONPath()} },
-		export: func() ([]configxfer.Entry, []configxfer.Omitted, error) {
-			cfg, _, err := configfile.Read()
-			if err != nil {
-				return nil, nil, err
+	read := func(forExport bool) ([]configxfer.Entry, []configxfer.Omitted, error) {
+		cfg, _, err := configfile.Read()
+		if err != nil {
+			return nil, nil, err
+		}
+		var out []configxfer.Entry
+		var omitted []configxfer.Omitted
+		order := make([]string, 0, len(s.ExtConfigKeys)+len(switchOrder))
+		labels := maps.Clone(switchLabels)
+		for _, ek := range s.ExtConfigKeys {
+			order = append(order, ek.Key)
+			labels[ek.Key] = ek.Label
+		}
+		order = append(order, switchOrder...)
+		for _, key := range order {
+			raw, ok := cfg[key]
+			if !ok || string(raw) == "null" {
+				continue
 			}
-			var out []configxfer.Entry
-			var omitted []configxfer.Omitted
-			order := make([]string, 0, len(s.ExtConfigKeys)+len(switchOrder))
-			labels := maps.Clone(switchLabels)
-			for _, ek := range s.ExtConfigKeys {
-				order = append(order, ek.Key)
-				labels[ek.Key] = ek.Label
-			}
-			order = append(order, switchOrder...)
-			for _, key := range order {
-				raw, ok := cfg[key]
-				if !ok || string(raw) == "null" {
+			var (
+				v      any = raw
+				secret bool
+			)
+			switch key {
+			case "network":
+				st, err := fetch.LoadNetworkSettings()
+				if err != nil {
+					return nil, nil, err
+				}
+				var clean bool
+				if st.Proxy, clean = stripProxyPassword(st.Proxy); !clean && forExport {
+					omitted = append(omitted, configxfer.Omitted{Section: "switches", Label: "远程代理的密码", Reason: "凭据需重新填写"})
+				}
+				v = st
+			case "heal":
+				rules, def, _, err := heal.Rules()
+				if err != nil {
+					return nil, nil, err
+				}
+				if def {
 					continue
 				}
-				var v any = raw
-				switch key {
-				case "network":
-					st, err := fetch.LoadNetworkSettings()
-					if err != nil {
-						return nil, nil, err
-					}
-					var clean bool
-					if st.Proxy, clean = stripProxyPassword(st.Proxy); !clean {
-						omitted = append(omitted, configxfer.Omitted{Section: "switches", Label: "远程代理的密码", Reason: "凭据需重新填写"})
-					}
-					v = st
-				case "heal":
-					rules, def, _, err := heal.Rules()
-					if err != nil {
-						return nil, nil, err
-					}
-					if def {
-						continue
-					}
+				if forExport {
 					kept := []heal.Rule{}
 					for _, r := range rules {
 						if configxfer.SecretArgs(r.Command) {
@@ -351,28 +388,55 @@ func (s *Server) switchesSection() configSection {
 						kept = append(kept, r)
 					}
 					v = kept
-				case "tps":
-					// The metrics URL is the whole of this item, so one that
-					// carries a credential is omitted as an item, not exported
-					// under another field name: its query token or userinfo
-					// would leave the host with it.
-					var g tpsmeter.GatewaySettings
-					if err := json.Unmarshal(raw, &g); err != nil {
-						return nil, nil, err
+				} else {
+					if rules == nil {
+						rules = []heal.Rule{}
 					}
-					if configxfer.SecretURL(g.MetricsURL) {
+					for _, r := range rules {
+						if configxfer.SecretArgs(r.Command) {
+							secret = true
+							break
+						}
+					}
+					v = rules
+				}
+			case "tps":
+				// The metrics URL is the whole of this item, so one that
+				// carries a credential is omitted as an item, not exported
+				// under another field name: its query token or userinfo
+				// would leave the host with it.
+				var g tpsmeter.GatewaySettings
+				if err := json.Unmarshal(raw, &g); err != nil {
+					return nil, nil, err
+				}
+				if configxfer.SecretURL(g.MetricsURL) {
+					if forExport {
 						omitted = append(omitted, configxfer.Omitted{Section: "switches", Label: labels["tps"], Reason: "网关指标地址里有凭据"})
 						continue
 					}
-					v = g
+					secret = true
 				}
-				e, err := entryOf(key, labels[key], v)
-				if err != nil {
-					return nil, nil, err
-				}
-				out = append(out, e)
+				v = g
 			}
-			return out, omitted, nil
+			var e configxfer.Entry
+			if secret {
+				e, err = secretEntryOf(key, labels[key], v)
+			} else {
+				e, err = entryOf(key, labels[key], v)
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			out = append(out, e)
+		}
+		return out, omitted, nil
+	}
+	return configSection{id: "switches", label: "开关与网络",
+		files:  func() []string { return []string{configJSONPath()} },
+		export: func() ([]configxfer.Entry, []configxfer.Omitted, error) { return read(true) },
+		current: func() ([]configxfer.Entry, error) {
+			entries, _, err := read(false)
+			return entries, err
 		},
 		skip: func(e configxfer.Entry) string {
 			var err error
@@ -463,25 +527,47 @@ func (s *Server) rolesSection() configSection {
 			return []string{p}
 		},
 		export: func() ([]configxfer.Entry, []configxfer.Omitted, error) {
-			entries, custom, err := roleEntries()
+			roles, custom, err := providers.LoadRoles()
 			if err != nil || !custom {
 				return nil, nil, err
 			}
 			var out []configxfer.Entry
 			var omitted []configxfer.Omitted
-			for _, e := range entries {
-				var r providers.Role
-				if json.Unmarshal(e.Value, &r) == nil && configxfer.SecretText(r.Check) {
+			for _, r := range roles {
+				if configxfer.SecretText(r.Check) {
 					omitted = append(omitted, configxfer.Omitted{Section: "roles", Label: r.Name, Reason: "复核命令里有凭据"})
 					continue
+				}
+				e, err := entryOf(strings.ToLower(r.Name), r.Name, r)
+				if err != nil {
+					return nil, nil, err
 				}
 				out = append(out, e)
 			}
 			return out, omitted, nil
 		},
 		current: func() ([]configxfer.Entry, error) {
-			entries, _, err := roleEntries()
-			return entries, err
+			roles, _, err := providers.LoadRoles()
+			if err != nil {
+				return nil, err
+			}
+			out := make([]configxfer.Entry, 0, len(roles))
+			for _, r := range roles {
+				var (
+					e   configxfer.Entry
+					err error
+				)
+				if configxfer.SecretText(r.Check) {
+					e, err = secretEntryOf(strings.ToLower(r.Name), r.Name, r)
+				} else {
+					e, err = entryOf(strings.ToLower(r.Name), r.Name, r)
+				}
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, e)
+			}
+			return out, nil
 		},
 		skip: func(e configxfer.Entry) string {
 			var r providers.Role
@@ -522,24 +608,6 @@ func (s *Server) rolesSection() configSection {
 			}
 			return providers.SaveRoles(roles)
 		}}
-}
-
-// roleEntries is the role table that applies here; custom is false for the
-// built-in defaults (only a roles.json is exported).
-func roleEntries() ([]configxfer.Entry, bool, error) {
-	roles, custom, err := providers.LoadRoles()
-	if err != nil {
-		return nil, false, err
-	}
-	out := make([]configxfer.Entry, 0, len(roles))
-	for _, r := range roles {
-		e, err := entryOf(strings.ToLower(r.Name), r.Name, r)
-		if err != nil {
-			return nil, false, err
-		}
-		out = append(out, e)
-	}
-	return out, custom, nil
 }
 
 // ---- quick commands (quick-commands.json) ----
@@ -677,6 +745,67 @@ func (s *Server) quickSection() configSection {
 			}
 			return out, omitted, nil
 		},
+		current: func() ([]configxfer.Entry, error) {
+			global, projects, err := s.quick.All()
+			if err != nil {
+				return nil, err
+			}
+			plist, err := loadProjects()
+			if err != nil {
+				return nil, err
+			}
+			var out []configxfer.Entry
+			add := func(projectPath, projectName string, items []quickcommands.Item) error {
+				seen := map[string]int{}
+				for _, it := range items {
+					// Match quickcommands.Store.Import's first-match-by-name replacement
+					// before checking for credentials so a secret first entry protects
+					// its key even if a later duplicate name is clean.
+					seen[it.Name]++
+					if seen[it.Name] > 1 {
+						continue
+					}
+					label := it.Name
+					if projectName != "" {
+						label = projectName + " · " + it.Name
+					}
+					key := "global/" + it.Name
+					var need []string
+					if projectPath != "" {
+						key = "project:" + projectPath + "/" + it.Name
+						need = append(need, projectPath)
+					}
+					if it.CWD.Kind == quickcommands.CWDPath && it.CWD.Path != "" {
+						need = append(need, it.CWD.Path)
+					}
+					it.ID = ""
+					val := quickValue{Project: projectPath, Item: it}
+					var (
+						e   configxfer.Entry
+						err error
+					)
+					if configxfer.SecretText(it.Command) || configxfer.SecretText(it.Prompt) || configxfer.SecretText(it.Text) {
+						e, err = secretEntryOf(key, label, val, need...)
+					} else {
+						e, err = entryOf(key, label, val, need...)
+					}
+					if err != nil {
+						return err
+					}
+					out = append(out, e)
+				}
+				return nil
+			}
+			if err := add("", "", global); err != nil {
+				return nil, err
+			}
+			for _, p := range plist {
+				if err := add(p.Path, p.Name, projects[p.ID]); err != nil {
+					return nil, err
+				}
+			}
+			return out, nil
+		},
 		localize: func(e configxfer.Entry) configxfer.Entry {
 			var v quickValue
 			if json.Unmarshal(e.Value, &v) != nil || v.Project == "" || !containsPath(e.Paths, v.Project) {
@@ -778,6 +907,37 @@ func (s *Server) worktreeSetupSection() configSection {
 				out = append(out, e)
 			}
 			return out, omitted, nil
+		},
+		current: func() ([]configxfer.Entry, error) {
+			base, repos, err := worktreesetup.Configs()
+			if err != nil {
+				return nil, err
+			}
+			var out []configxfer.Entry
+			if base != 0 {
+				e, err := entryOf(portBaseKey, "端口起点", base)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, e)
+			}
+			for _, repo := range slices.Sorted(maps.Keys(repos)) {
+				cfg := repos[repo]
+				var (
+					e   configxfer.Entry
+					err error
+				)
+				if configxfer.SecretText(cfg.Init) || configxfer.SecretText(cfg.Archive) || configxfer.SecretText(cfg.Check) {
+					e, err = secretEntryOf("repo:"+repo, repo, cfg, repo)
+				} else {
+					e, err = entryOf("repo:"+repo, repo, cfg, repo)
+				}
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, e)
+			}
+			return out, nil
 		},
 		localize: func(e configxfer.Entry) configxfer.Entry {
 			if strings.HasPrefix(e.Key, "repo:") && len(e.Paths) == 1 {

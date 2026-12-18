@@ -33,6 +33,12 @@ import (
 // overridden in tests to exercise foreign-UID refusal.
 var checkExtPeerCred = peercred.Check
 
+// killExtProcessGroup signals an extension daemon's process group;
+// overridden in tests to verify already-reaped PIDs are never signaled.
+var killExtProcessGroup = func(pid int, sig syscall.Signal) error {
+	return syscall.Kill(-pid, sig)
+}
+
 // Manager discovers installed extensions, supervises their out-of-process
 // daemons, mounts their HTTP/Web routes, and exposes host bridge interfaces.
 type Manager struct {
@@ -43,12 +49,19 @@ type Manager struct {
 	startCancel context.CancelFunc
 	readyCh     chan struct{}
 	wg          sync.WaitGroup
+
+	capMu       sync.Mutex
+	capCached   []string
+	capExpires  time.Time
+	capGen      uint64
+	capInFlight chan struct{}
 }
 
 // Extension is one discovered extension and its optional running daemon.
 type Extension struct {
 	Installed
 	web *webBundle
+	mgr *Manager
 
 	mu       sync.Mutex
 	cmd      *exec.Cmd
@@ -81,7 +94,7 @@ func NewFromDir(dir string) (*Manager, error) {
 func newManagerFromList(list []Installed) *Manager {
 	m := &Manager{}
 	for _, inst := range list {
-		ext := &Extension{Installed: inst}
+		ext := &Extension{Installed: inst, mgr: m}
 		if inst.Manifest.Contributes.Web != nil {
 			wb, err := loadWebBundle(inst.Manifest.ID, inst.Dir, *inst.Manifest.Contributes.Web)
 			if err != nil {
@@ -255,6 +268,7 @@ func (m *Manager) Close() {
 	for _, ext := range exts {
 		ext.stop()
 	}
+	m.invalidateCapabilities()
 }
 
 func (e *Extension) start(ctx context.Context) error {
@@ -322,11 +336,13 @@ func (e *Extension) start(ctx context.Context) error {
 		var exitedClient *http.Client
 		if e.done == done {
 			exitedClient = e.client
+			e.cmd = nil
 			e.client = nil
 			e.proxy = nil
 		}
 		close(done)
 		e.mu.Unlock()
+		e.mgr.invalidateCapabilities()
 		if exitedClient != nil {
 			exitedClient.CloseIdleConnections()
 		}
@@ -399,6 +415,7 @@ func (e *Extension) start(ctx context.Context) error {
 	e.client = client
 	e.proxy = proxy
 	e.mu.Unlock()
+	e.mgr.invalidateCapabilities()
 	return nil
 }
 
@@ -488,23 +505,44 @@ func (e *Extension) stop() {
 	e.sockPath = ""
 	e.client = nil
 	e.proxy = nil
+	doneClosed := done == nil
+	if !doneClosed {
+		select {
+		case <-done:
+			doneClosed = true
+		default:
+		}
+	}
 	e.mu.Unlock()
 	if client != nil {
 		client.CloseIdleConnections()
 	}
 
-	if cmd != nil && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if !doneClosed && cmd != nil && cmd.Process != nil && cmd.Process.Pid > 0 {
+		if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+			_ = killExtProcessGroup(cmd.Process.Pid, syscall.SIGTERM)
+			timer := time.NewTimer(2 * time.Second)
+			select {
+			case <-done:
+				timer.Stop()
+			case <-timer.C:
+				select {
+				case <-done:
+				default:
+					if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+						_ = killExtProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+					}
+					<-done
+				}
+			}
+		} else {
 			<-done
 		}
 	}
 	if sock != "" {
 		_ = os.Remove(sock)
 	}
+	e.mgr.invalidateCapabilities()
 }
 
 func (e *Extension) runningClient() (*http.Client, bool) {

@@ -364,3 +364,77 @@ func TestPlanWithTokenParity(t *testing.T) {
 		t.Fatal("Chosen differs between detail=false and Plan")
 	}
 }
+
+func TestSecretCurrentEntryDiffersRedactsAndUpdatesToken(t *testing.T) {
+	const rawSecret = "sk-topsecret1234567890abcdef"
+	secA := SecretEntry("corp", "Corp CLI", json.RawMessage(`{"args":["--api-key","`+rawSecret+`"]}`))
+	secASameCanon := SecretEntry("corp", "Corp CLI", json.RawMessage(`{ "args" : [ "--api-key" , "`+rawSecret+`" ] }`))
+	secB := SecretEntry("corp", "Corp CLI", json.RawMessage(`{"args":["--api-key","sk-rotated9876543210fedcba"]}`))
+	plainSame := entry("corp", `{"args":["--api-key","`+rawSecret+`"]}`)
+
+	// SecretEntry never serializes secret metadata or raw secret bytes into JSON.
+	if b, err := json.Marshal(secA); err != nil || strings.Contains(string(b), rawSecret) || strings.Contains(string(b), "SecretDigest") {
+		t.Fatalf("SecretEntry leaked into JSON: %s (err=%v)", b, err)
+	}
+
+	// Token is canonical-invariant for SecretEntry, changes on secret edits, and differs from non-secret entries.
+	if Token([]Entry{secA}) != Token([]Entry{secASameCanon}) {
+		t.Fatal("secret token depended on JSON formatting")
+	}
+	if Token([]Entry{secA}) == Token([]Entry{secB}) {
+		t.Fatal("secret token ignored secret value edit")
+	}
+	if Token([]Entry{secA}) == Token([]Entry{plainSame}) {
+		t.Fatal("secret entry collided with non-secret entry token")
+	}
+	if Token([]Entry{secA}) == Token(nil) {
+		t.Fatal("secret entry ignored in token")
+	}
+
+	// Even when incoming carries clean values or matches raw JSON, cur.Secret forces StatusDiffers with no leaked current bytes.
+	incoming := []Entry{
+		entry("corp", `{"args":["--model","opus"]}`),
+		entry("newItem", `{"args":["--fast"]}`),
+	}
+	current := []Entry{secA}
+	runs := func(e Entry) []Run {
+		return []Run{{Label: "启动命令", Text: string(e.Value)}}
+	}
+	exists := func(string) bool { return true }
+
+	planItems := Plan(incoming, current, exists, nil, runs)
+	detailItems, detailToken := PlanWithToken(incoming, current, exists, nil, runs, true)
+	briefItems, briefToken := PlanWithToken(incoming, current, exists, nil, runs, false)
+
+	wantToken := Token(current)
+	if detailToken != wantToken || briefToken != wantToken {
+		t.Fatalf("tokens mismatch: detail=%q brief=%q want=%q", detailToken, briefToken, wantToken)
+	}
+	if !reflect.DeepEqual(detailItems, planItems) {
+		t.Fatalf("PlanWithToken(detail=true) != Plan:\n got=%+v\nwant=%+v", detailItems, planItems)
+	}
+
+	corp := detailItems[0]
+	if corp.Status != StatusDiffers || corp.Reason != SecretCurrentReason {
+		t.Fatalf("corp item = %+v, want StatusDiffers with SecretCurrentReason", corp)
+	}
+	if len(corp.Current) != 0 || len(corp.Changes) != 0 {
+		t.Fatalf("corp item leaked Current/Changes: %+v", corp)
+	}
+	if len(corp.Runs) != 1 || corp.Runs[0].Text != `{"args":["--model","opus"]}` || corp.Runs[0].Current != "" {
+		t.Fatalf("corp runs = %+v, want incoming run with empty Current", corp.Runs)
+	}
+	if b, _ := json.Marshal(detailItems); strings.Contains(string(b), rawSecret) {
+		t.Fatalf("preview JSON leaked raw secret: %s", b)
+	}
+
+	if briefItems[0].Status != StatusDiffers || briefItems[0].Reason != SecretCurrentReason || len(briefItems[0].Runs) != 0 || len(briefItems[0].Changes) != 0 {
+		t.Fatalf("brief corp item = %+v", briefItems[0])
+	}
+	if chosen := Chosen(briefItems, false); chosen["corp"] || !chosen["newItem"] {
+		t.Fatalf("overwrite=false selected secret-backed key: %v", chosen)
+	}
+	if chosen := Chosen(briefItems, true); !chosen["corp"] || !chosen["newItem"] {
+		t.Fatalf("overwrite=true omitted secret-backed key: %v", chosen)
+	}
+}
