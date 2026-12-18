@@ -37,8 +37,10 @@ export function openConsults({ draft = null, record = '' } = {}) {
   return !!pane;
 }
 
+const paneInFocusedWs = (pane) => stillFocused({ hostID: pane.hostID ?? focusRef().hostID, wsID: pane.ws ?? app.wsId });
+
 // The Agent pane's menu opens the same tab, not a centered dialog.
-addPaneMenuItem((pane) => pane.agent ? {
+addPaneMenuItem((pane) => (pane.agent && paneInFocusedWs(pane)) ? {
   label: '发起只读会诊…', icon: 'agents', title: '把一个问题发给选定的多个 Agent；不建 worktree，不改权限档',
   onClick: () => openConsults({ draft: { question: '', evidence: '' } }),
 } : null);
@@ -50,12 +52,18 @@ composerAddons.push(({ pane, ta, notice, place }) => {
   place(btn);
   async function stage() {
     if (btn.disabled) return;
+    if (!paneInFocusedWs(pane)) {
+      notice.textContent = '请切到这个 Agent 所属工作区再发起会诊';
+      notice.dataset.kind = 'warn';
+      return;
+    }
     btn.disabled = true;
     let prepared = null;
     try {
       const pins = pinnedCodeContexts(pane.id);
       const pinTexts = await preparePins(pins);
       prepared = await prepareCodeContext(pane.id, codeContextFor(pane.id));
+      if (!paneInFocusedWs(pane)) return;
       openConsults({ draft: { question: ta.value, evidence: joinCodeContexts([...pinTexts, prepared?.text]) } });
     } catch (e) {
       notice.textContent = '带入会诊失败：' + errorLine(e);
@@ -88,7 +96,7 @@ function createConsultPane(leaf, ctx) {
   const safe = () => !disposed && stillFocused(at);
   const visible = () => safe() && !document.hidden && el.isConnected && el.offsetParent !== null;
   const current = () => records.find((c) => c.id === selectedId) || null;
-  const agentOf = (run) => app.agents.get(run) || null;
+  const agentOf = (run) => (stillFocused(at) ? app.agents.get(run) || null : null);
 
   function say(text, kind = '') {
     status = text;
@@ -277,11 +285,11 @@ function createConsultPane(leaf, ctx) {
       previous.length ? h('details.consult-previous', { key: `previous-${target.run}` }, h('summary', `此前的回答与追问（${previous.length}）`), previous.map((r, i) => replyAnswer(record, target, r, r.question ? `追问：${r.question}` : `第 ${i + 1} 次回答`, previousAnswers))) : null,
       latest.question ? h('div.consult-follow-question', `本次追问：${latest.question}`) : null,
       replyAnswer(record, target, latest, previous.length ? '最新回答' : '', previousAnswers),
-      latest.status === 'queued' && card ? h('button.btn.sm', { type: 'button', onclick: () => openQueue(target.run) }, '查看排队') : null,
+      latest.status === 'queued' && card ? h('button.btn.sm', { type: 'button', onclick: () => openQueue(target.run, { hostID: at.hostID }) }, '查看排队') : null,
       (latest.status === 'timeout' || (latest.status === 'error' && !latest.answer)) ? h('button.btn.sm.consult-retry-read', { type: 'button', disabled: busy, onclick: () => retryRead(record, target, latest) }, '重试收集') : null,
       h('div.consult-column-actions',
         h('button.btn.sm.consult-follow', { type: 'button', disabled: busy || !terminal || !card, title: card ? '只追问这位 Agent，其他列不受影响' : '这个 Agent 已不在当前工作区', onclick: () => { followRun = followRun === target.run ? '' : target.run; confirm = null; render(); if (followRun) mainEl.querySelector(`[data-run="${CSS.escape(target.run)}"] .consult-follow-input`)?.focus(); } }, '追问这位 Agent'),
-        card?.terminal ? h('button.btn.sm', { type: 'button', onclick: () => focusTerminal(card.terminal) }, '打开 Agent') : null),
+        card?.terminal ? h('button.btn.sm', { type: 'button', onclick: () => { if (safe()) focusTerminal(card.terminal); } }, '打开 Agent') : null),
       followupNode(target));
   }
 
@@ -348,7 +356,9 @@ function createConsultPane(leaf, ctx) {
     formSeq++;
     draft.question = String(next.question || '');
     draft.evidence = String(next.evidence || '');
-    if (!draft.picked.size) draft.picked = new Set(candidateList().map((a) => a.run));
+    const list = candidateList(), liveRuns = new Set(list.map((a) => a.run));
+    for (const r of [...draft.picked]) if (!liveRuns.has(r)) draft.picked.delete(r);
+    if (!draft.picked.size) draft.picked = new Set(liveRuns);
     showForm = true; confirm = null; followRun = '';
     render();
     mainEl.querySelector('.consult-question')?.focus();
@@ -361,7 +371,9 @@ function createConsultPane(leaf, ctx) {
 
   async function startCreate(confirmedAgents = null) {
     if (busy) return;
-    const list = candidateList(), selected = list.filter((a) => draft.picked.has(a.run));
+    const list = candidateList(), liveRuns = new Set(list.map((a) => a.run));
+    for (const r of [...draft.picked]) if (!liveRuns.has(r)) draft.picked.delete(r);
+    const selected = list.filter((a) => draft.picked.has(a.run));
     if (!draft.question.trim()) { say('先填写会诊问题', 'warn'); return; }
     if (selected.length < M.CONSULT_MIN_AGENTS || selected.length > M.CONSULT_MAX_AGENTS) { say('一次会诊请选择 2–8 个仍在运行的 Agent', 'warn'); return; }
     const risky = M.nonReadonly(selected);
@@ -378,51 +390,77 @@ function createConsultPane(leaf, ctx) {
       });
       const record = apply(res.item);
       selectedId = record.id; showForm = false;
-      say('记录已保存，正在逐个投递…'); render();
-      const targets = sendTargets([...draft.picked], { run: '', terminal: '' });
+      if (safe()) { say('记录已保存，正在逐个投递…'); render(); }
+      const targets = sendTargets(record.targets.map((t) => t.run), { run: '', terminal: '' });
       const all = await deliverEach(new Map(), targets, async (t) => {
         const target = record.targets.find((x) => x.run === t.run);
-        return deliverOne(record, target, M.latestReply(target), M.consultMessage({ question: record.question, evidence: record.evidence, consult: record.id, reply: target.replies[0].id }));
+        const reply = M.latestReply(target);
+        return deliverOne(record, target, reply, M.consultMessage({ question: record.question, evidence: record.evidence, consult: record.id, reply: reply.id }));
       });
-      say(`${sendSummary(all, displayName).state}；各列独立收集${all.some(x => x.r.recordError) ? '；部分投递结果保存失败，请查看原会话' : ''}`);
+      if (safe()) {
+        say(`${sendSummary(all, displayName).state}；各列独立收集${all.some(x => x.r.recordError) ? '；部分投递结果保存失败，请查看原会话' : ''}`);
+      }
     } catch (e) {
-      say('发起会诊失败：' + errorLine(e), 'err');
+      if (safe()) say('发起会诊失败：' + errorLine(e), 'err');
     } finally {
-      busy = false; render(); schedulePoll(0);
+      busy = false;
+      if (safe()) { render(); schedulePoll(0); }
     }
   }
 
   // Snapshot the native turn count before delivery, then use the shared queue
   // with its read-only instruction. The record is already durable at this point.
   async function deliverOne(record, target, reply, text) {
+    const isSafe = () => (typeof safe === 'function' ? safe() : true);
+    const targetHost = typeof at !== 'undefined' ? at.hostID : undefined;
+    if (!isSafe()) {
+      await patchReply(record, target, reply, { status: 'error', error: '已取消发送：已离开原工作区或主机，消息未发送' }).catch(() => {});
+      return { ok: false, notSent: true, cancelled: true, error: '已取消' };
+    }
     try {
       const before = await hostApi.agentAnswer(target.run);
+      if (!isSafe()) {
+        await patchReply(record, target, reply, { status: 'error', error: '已取消发送：已离开原工作区或主机，消息未发送' }).catch(() => {});
+        return { ok: false, notSent: true, cancelled: true, error: '已取消' };
+      }
       await patchReply(record, target, reply, { status: 'sending', fromTurn: before.turns || 0, error: '' });
     } catch (e) {
       const error = errorLine(e);
       await patchReply(record, target, reply, { status: 'error', error: `发送前准备失败：${error}` }).catch(() => {});
       return { ok: false, notSent: true, error };
     }
+    if (!isSafe()) {
+      await patchReply(record, target, reply, { status: 'error', error: '已取消发送：已离开原工作区或主机，消息未发送' }).catch(() => {});
+      return { ok: false, notSent: true, cancelled: true, error: '已取消' };
+    }
     let r;
     try {
-      r = await deliver({ run: target.run, text, submit: true, source: 'consult', when: 'auto', readonly: true, focus: false, notify: false });
+      r = await deliver({ run: target.run, ...(targetHost ? { hostID: targetHost } : {}), valid: isSafe, text, submit: true, source: 'consult', when: 'auto', readonly: true, focus: false, notify: false });
     } catch (e) {
       const error = errorLine(e);
       await patchReply(record, target, reply, { status: e.notSent ? 'error' : 'waiting', error: e.notSent ? `发送失败：${error}` : UNKNOWN_DELIVERY_MESSAGE }).catch(() => {});
       return e.notSent ? { ok: false, notSent: true, error } : { ok: true, unknown: true, note: error };
+    }
+    if (r?.cancelled) {
+      const reason = (!isSafe() || r.scopeChanged)
+        ? '已取消发送：已离开原工作区或主机，消息未发送'
+        : '已取消发送：消息未发送';
+      await patchReply(record, target, reply, { status: 'error', error: reason }).catch(() => {});
+      return { ok: false, notSent: true, cancelled: true, error: '已取消' };
     }
     const status = !r.ok ? 'error' : r.pasted ? 'error' : r.queued ? 'queued' : 'waiting';
     const error = r.unknown || r.native && r.native.state !== 'accepted' ? UNKNOWN_DELIVERY_MESSAGE : !r.ok ? `发送失败：${r.error || '未知原因'}` : r.pasted ? `消息只粘贴、没有提交：${r.note || '请先到终端处理当前问题'}` : '';
     try {
       await patchReply(record, target, reply, { status, error });
     } catch (e) {
-      say(`投递结果保存失败：${errorLine(e)}；请查看原会话`, 'warn');
+      if (isSafe()) say(`投递结果保存失败：${errorLine(e)}；请查看原会话`, 'warn');
       return { ...r, recordError: errorLine(e) };
     }
     return r;
   }
 
   async function startFollowup(run, confirmed) {
+    const isSafe = () => (typeof safe === 'function' ? safe() : true);
     const record = current(), target = record?.targets.find((t) => t.run === run);
     if (!record || !target || busy) return;
     const question = (followDrafts.get(run) || '').trim();
@@ -438,6 +476,7 @@ function createConsultPane(leaf, ctx) {
       const freshRecord = res.item, freshTarget = freshRecord.targets.find((t) => t.run === run);
       const latest = M.latestReply(freshTarget);
       const result = await deliverOne(freshRecord, freshTarget, latest, M.followupMessage({ question, consult: freshRecord.id, reply: latest.id }));
+      if (!isSafe()) return;
       if (result.ok) {
         followDrafts.delete(run); followRun = '';
         const state = result.delivered ? `已追问 ${target.name}` : sendSummary([{ key: run, run, r: result }], () => target.name).rows[0].text;
@@ -446,9 +485,10 @@ function createConsultPane(leaf, ctx) {
         say(`追问 ${target.name} 失败：${result.error || '未知原因'}`, 'err');
       }
     } catch (e) {
-      say('追问失败：' + errorLine(e), 'err');
+      if (isSafe()) say('追问失败：' + errorLine(e), 'err');
     } finally {
-      busy = false; render(); schedulePoll(0);
+      busy = false;
+      if (isSafe()) { render(); schedulePoll(0); }
     }
   }
 

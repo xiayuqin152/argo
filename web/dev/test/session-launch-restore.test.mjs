@@ -329,11 +329,13 @@ test('pasted resume treats the recorded CLI as a default and preserves an explic
   assert.ok(start >= 0 && end > start);
   for (const choice of ['saved', 'new-choice']) {
     const calls = [];
+    const api = { resumeSession: async (id, body) => { calls.push([id, plain(body)]); return { id: 'resumed', context: 'root:/repo' }; }, resumeCheck: async () => ({ fresh: true }) };
     const sandbox = {
-      cur: { check: { session: { id: 'native', engine: 'codex', source: 'home-a', profile: 'saved' } }, parsed: { rest: '' } }, busy: false,
-      app: { wsId: 'ws' }, run: 'empty-run', pane: { ctx: 'root:/repo', key: 'empty', id: 'empty' },
+      cur: { check: { session: { id: 'native', engine: 'codex', source: 'home-a', profile: 'saved' } }, parsed: { rest: '' } }, busy: false, talked: false,
+      app: { wsId: 'ws' }, hostID: 'self', paneWs: 'ws', onPaneScope: () => true, show: () => {},
+      run: 'empty-run', pane: { ctx: 'root:/repo', key: 'empty', id: 'empty' },
       resumeProfile,
-      api: { resumeSession: async (id, body) => { calls.push([id, plain(body)]); return { id: 'resumed', context: 'root:/repo' }; }, resumeCheck: async () => ({ fresh: true }) },
+      api, hostApi: api,
       adoptTerminal: () => ({ key: 'resumed' }), revealPane: () => {}, closePane: async () => {},
     };
     const here = vm.runInNewContext(source.slice(start, end) + '\nhere', sandbox);
@@ -352,11 +354,13 @@ test('pasted resume keeps a removed saved launch ahead of the automatic fallback
     { name: 'explicit picker', choice: 'new-choice', want: { profile: 'new-choice' } },
   ]) {
     const calls = [];
+    const api = { resumeSession: async (id, body) => { calls.push([id, plain(body)]); return { id: 'resumed', context: 'root:/repo' }; }, resumeCheck: async () => ({ fresh: true }) };
     const sandbox = {
-      cur: { check: { session: { id: 'native', engine: 'codex', profile: '', profileMissing: 'saved' } }, parsed: { rest: '' } }, busy: false,
-      app: { wsId: 'ws' }, run: 'empty-run', pane: { ctx: 'root:/repo', key: 'empty', id: 'empty', agent: { engine: 'codex', profile: 'current' } },
+      cur: { check: { session: { id: 'native', engine: 'codex', profile: '', profileMissing: 'saved' } }, parsed: { rest: '' } }, busy: false, talked: false,
+      app: { wsId: 'ws' }, hostID: 'self', paneWs: 'ws', onPaneScope: () => true, show: () => {},
+      run: 'empty-run', pane: { ctx: 'root:/repo', key: 'empty', id: 'empty', agent: { engine: 'codex', profile: 'current' } },
       resumeProfile,
-      api: { resumeSession: async (id, body) => { calls.push([id, plain(body)]); return { id: 'resumed', context: 'root:/repo' }; }, resumeCheck: async () => ({ fresh: true }) },
+      api, hostApi: api,
       adoptTerminal: () => ({ key: 'resumed' }), revealPane: () => {}, closePane: async () => {},
     };
     const here = vm.runInNewContext(source.slice(start, end) + '\nhere', sandbox);

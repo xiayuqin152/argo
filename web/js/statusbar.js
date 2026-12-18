@@ -6,7 +6,7 @@ import { activeHostID, hostDirectory, pageHostID } from './host-client.js';
 import { hostViews, hostView, hostAction, readRouter, routerProblem } from './hosts.js';
 import { authFailed } from './host-auth.js';
 import { stateText, summarize, statusLine } from './hosts-model.js';
-import { connection, connectionDetail, api } from './api.js';
+import { connection, connectionDetail, apiFor } from './api.js';
 import { linkRtt, linkUnknown, linkExhausted, linkDetail, rttValues } from './link.js';
 import { rttStats, rttSummary } from './rtt-model.js';
 import { broadcastSummary, focusedPane } from './terminals.js';
@@ -110,6 +110,7 @@ export function initStatusbar(node) {
   const announceEvents = new Set(['conn', 'link', 'agents', 'agent-terminals', 'terminals-changed', 'host', 'hosts']);
   for (const ev of ['conn', 'hosts', 'hosts-auth', 'hosts-catalog', 'host', 'leave', 'agents', 'git', 'workspace', 'context', 'link', 'rtt', 'hostres', 'terminals-changed', 'terminal-focus', 'agent-terminals', 'broadcast-changed', 'usage', 'tps', 'settings', 'health-warnings', 'digest-hint', 'background', 'presentation', 'keep-awake', 'bgtasks']) {
     bus.on(ev, () => {
+      if (ev === 'host') { index = []; watchIssue = null; }
       if (summaryEvents.has(ev)) summaryDirty = true;
       if (announceEvents.has(ev)) { announceDirty = true; announceSoon(); }
       const target = EVENT_SLOTS[ev];
@@ -529,12 +530,14 @@ const openAgentsOverview = () => {
   return openOverview({ focus: agentSummary(cards, manual).top, allProjects: true });
 };
 function openHealthMenu(e) {
+  const hostID = activeHostID();
+  const bound = apiFor(hostID);
   const anchor = e.currentTarget;
   const r = anchor.getBoundingClientRect();
-  contextMenu(r.left, r.bottom + 4, warningMenuItems(healthWarnings(), {
-    busy: retriesInFlight(),
-    retry: (w) => retryWarning(w, { request: api.healthRetry, report: (msg) => toast(msg, 'err') }),
-    settings: (cat) => { void import('./settings.js').then((m) => m.openSettings(cat)); },
+  contextMenu(r.left, r.bottom + 4, warningMenuItems(healthWarnings(hostID), {
+    busy: retriesInFlight(hostID),
+    retry: (w) => retryWarning(w, { hostID, request: bound.healthRetry, report: (msg) => toast(msg, 'err') }),
+    settings: (cat) => { if (activeHostID() === hostID) void import('./settings.js').then((m) => m.openSettings(cat)); },
   }), { label: '健康警告', wide: true, anchor });
 }
 // The same branches as the connection item above, reduced to CONN_TEXT keys.

@@ -1106,14 +1106,16 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 	}
 	for _, task := range cold {
 		s, ok, err := ix.Touch(ctx, task.engine, task.home, task.path)
-		if err == nil {
-			err = ctx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return rep, ctxErr
 		}
-		if err == nil {
-			err = l.ctx.Err()
+		if closeErr := l.ctx.Err(); closeErr != nil {
+			return rep, closeErr
 		}
 		if err != nil {
-			return rep, err
+			l.finishTouch(task, Session{}, false, false)
+			coldDone++
+			continue
 		}
 		l.finishTouch(task, s, ok, true)
 		coldDone++

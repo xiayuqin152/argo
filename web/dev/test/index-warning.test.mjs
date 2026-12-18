@@ -214,7 +214,7 @@ test('statusbar renders indexWarning as a warn detailItem button with clickable 
     './hosts.js': { hostViews: () => [], hostView: () => null, hostAction: noop, readRouter: noop, routerProblem: () => '' },
     './host-auth.js': { authFailed: () => false },
     './hosts-model.js': { stateText: () => '', summarize: () => null, statusLine: () => '' },
-    './api.js': { connection: () => 'ok', connectionDetail: () => ({ state: 'ok' }), api: {} },
+    './api.js': { connection: () => 'ok', connectionDetail: () => ({ state: 'ok' }), api: {}, apiFor: () => ({}) },
     './bridge.js': { post: noop },
     './link.js': { linkRtt: () => null, linkUnknown: () => false, linkExhausted: () => false, linkDetail: () => ({}), rttValues: () => [] },
     './rtt-model.js': { rttStats: () => null, rttSummary: () => '' },

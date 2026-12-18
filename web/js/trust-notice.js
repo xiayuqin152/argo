@@ -5,14 +5,16 @@
 // the user opens it. 「查看」 lists each file with its entries and the command
 // text, with 「打开文件」.
 import { h, icon, bus } from './util.js';
-import { api } from './api.js';
-import { app } from './state.js';
+import { apiFor } from './api.js';
+import { app, focusRef } from './state.js';
 import { modal, toast, toastError } from './ui.js';
 import { paneChips, allPanes } from './terminals.js';
 import { contextOfRun } from './agents.js';
 import { trustNoticeText, groupByFile, effectText, ITEM_KIND } from './trust-notice-model.js';
 
 const chips = new WeakMap(); // pane -> button
+const currentHostID = () => focusRef()?.hostID || 'self';
+const sameHost = (a, b) => (a || 'self') === (b || 'self');
 
 function paint(pane) {
   const b = chips.get(pane);
@@ -29,25 +31,54 @@ function paint(pane) {
 paneChips.push((pane) => {
   if (!pane.agent) return null;
   // Named before the first notice too: a pane without one keeps it hidden.
-  const btn = h('button.pane-link.pane-trust', { type: 'button', hidden: true, title: '目录信任提示', 'aria-label': '目录信任提示', onclick: () => openTrustNotice(pane.agent?.run) },
+  const btn = h('button.pane-link.pane-trust', { type: 'button', hidden: true, title: '目录信任提示', 'aria-label': '目录信任提示', onclick: () => openTrustNotice(pane) },
     icon('warn'), h('span'));
   chips.set(pane, btn);
   pane.onHeadUpdate?.(() => paint(pane));
   paint(pane);
   return btn;
 });
-bus.on('agents', (d) => { for (const p of allPanes()) if (chips.has(p) && (!d?.wsID || p.ws === d.wsID)) paint(p); });
+bus.on('agents', (d) => {
+  const host = d?.hostID || currentHostID();
+  for (const p of allPanes()) {
+    if (chips.has(p) && sameHost(p.hostID || currentHostID(), host) && (!d?.wsID || p.ws === d.wsID)) paint(p);
+  }
+});
 bus.on('terminals-changed', () => { for (const p of allPanes()) if (chips.has(p)) paint(p); });
 
-async function openTrustNotice(run) {
+async function openTrustNotice(pane) {
+  const run = pane?.agent?.run;
   if (!run) return;
+  const hostID = pane.hostID || currentHostID();
+  const targetWs = pane.ws || (sameHost(hostID, currentHostID()) ? app.wsId : '');
+  const paneCtx = pane.ctx || null;
+  const hostApi = apiFor(hostID);
   let n;
-  try { n = await api.trustNotice(run); } catch (e) { toastError('读取目录信任提示失败：', e); return; }
-  // Opened is seen: the pane head stops showing it (loomd pushes the card).
-  api.trustNoticeSeen(run).catch((e) => toastError('没能记下「已查看」，提示会保留：', e));
-  const ctx = contextOfRun(run) || app.ui.ctx;
+  try { n = await hostApi.trustNotice(run); } catch (e) { toastError('读取目录信任提示失败：', e); return; }
+  if (pane.released || pane.agent?.run !== run) return;
+  // Opened is seen: hide immediately for cross-host floating panes too.
+  hostApi.trustNoticeSeen(run).then(
+    () => { const card = pane.card?.(); if (card?.trustNotice) delete card.trustNotice; paint(pane); },
+    (e) => toastError('没能记下「已查看」，提示会保留：', e),
+  );
   let ctl = null;
-  const open = (file) => { ctl?.close(null); bus.emit('open-path', { ctx, path: file }); };
+  const openHere = (file) => {
+    const ctx = (sameHost(hostID, currentHostID()) && contextOfRun(run)) || paneCtx || app.ui?.ctx;
+    bus.emit('open-path', { ctx, path: file });
+  };
+  const open = (file) => {
+    ctl?.close(null);
+    const current = focusRef();
+    if (!sameHost(hostID, current.hostID) || (targetWs && targetWs !== current.wsID)) {
+      if (!targetWs) { toast('无法定位该目录所属的工作区', 'warn'); return; }
+      bus.emit('open-in-workspace', {
+        hostID, ws: targetWs, ctx: paneCtx,
+        then: () => { if (sameHost(hostID, currentHostID()) && targetWs === app.wsId) openHere(file); },
+      });
+      return;
+    }
+    openHere(file);
+  };
   const where = n.path === n.cwd
     ? `Claude Code 启动时询问是否信任 ${n.path}，Argo 替你确认了，以后在这里启动不再询问。`
     : `Claude Code 启动时询问是否信任 ${n.cwd}，Argo 替你确认了。信任记录在 ${n.path}，这个仓库下的其他目录和工作树以后也不再询问。`;

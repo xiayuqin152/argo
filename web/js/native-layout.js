@@ -24,9 +24,12 @@ import {
   HOST_CATALOG_PREFIX, LAYOUT_LAST_WS, LAYOUT_LAST_WS_SAVED_AT, LAYOUT_OWNER_KEY, LAYOUT_SAVED_AT, LAYOUT_WS,
   FORGET_PER_HOST, FORGET_PER_WORKSPACE, OTHER_PER_HOST, OTHER_PER_WORKSPACE, parseSlot, storageSlot,
 } from './host-storage.js';
+import { mirrorWrite } from './page-state.js';
 
 export { LAYOUT_OWNER_KEY };
 export const LAYOUT_STASH_PREFIX = 'loom.layout.stash.';
+const PAGE_STATE_STASH_PREFIX = 'loom.pageState.stash.';
+const PAGE_STATE_META_KEY = 'loom.pageState.meta';
 // Same key hosts.js uses for rememberFocus/lastFocus; a window-wide record.
 const FOCUS_KEY = 'loom.focus';
 
@@ -118,10 +121,12 @@ export function forgetHostStorage(host, store = storage()) {
   if (!store || !validHost(host)) return false;
   const doomed = new Set();
   const perWorkspace = [LAYOUT_WS, LAYOUT_SAVED_AT, ...OTHER_PER_WORKSPACE, ...FORGET_PER_WORKSPACE];
+  const encodedHost = encodeURIComponent(host);
   const legacyQuickPrefix = `loom.quickOpen.recent.${host}|`;
-  const chatScopePrefix = `argo.chat:${encodeURIComponent(host)}:`;
+  const chatScopePrefix = `argo.chat:${encodedHost}:`;
+  const layoutOfferedPrefix = `loom.layout.offered.${encodedHost}.`;
   const enumerated = eachKey(store, (key) => {
-    if (key.startsWith(legacyQuickPrefix) || key.startsWith(chatScopePrefix)) { doomed.add(key); return; }
+    if (key.startsWith(legacyQuickPrefix) || key.startsWith(chatScopePrefix) || key.startsWith(layoutOfferedPrefix)) { doomed.add(key); return; }
     for (const prefix of perWorkspace) {
       const hit = parseSlot(key, prefix);
       if (hit && hit.hostID === host) { doomed.add(key); return; }
@@ -132,21 +137,33 @@ export function forgetHostStorage(host, store = storage()) {
     for (const single of [LAYOUT_LAST_WS, LAYOUT_LAST_WS_SAVED_AT, ...OTHER_PER_HOST, ...FORGET_PER_HOST, HOST_CATALOG_PREFIX]) {
       doomed.add(storageSlot(single, host));
     }
-    doomed.add(`loom.drafts:${encodeURIComponent(host)}`);
+    doomed.add(`loom.boot.${host}`);
+    doomed.add(`loom.drafts:${encodedHost}`);
     doomed.add(`loom.drafts:${encodeURIComponent(`${host}:chat`)}`);
-    doomed.add(`loom.discuss:${encodeURIComponent(host)}`);
-    // The layout stash of this host (the owner-transition archive).
+    doomed.add(`loom.discuss:${encodedHost}`);
+    doomed.add(`loom.recallPins:${encodedHost}`);
+    doomed.add(`loom.sentHistory:${encodedHost}`);
+    doomed.add(`loom.leave.prefs:${encodedHost}`);
+    doomed.add(`loom.leave.active:${encodedHost}`);
+    // The layout and page-state stashes of this host (owner-transition archives).
     doomed.add(LAYOUT_STASH_PREFIX + host);
+    doomed.add(PAGE_STATE_STASH_PREFIX + host);
     // This host owned the origin's canonical layout: the next hydration may
     // claim it again instead of staying pinned to a host that no longer exists.
     if (store.getItem(LAYOUT_OWNER_KEY) === host) doomed.add(LAYOUT_OWNER_KEY);
+    if (parseJSON(store.getItem(PAGE_STATE_META_KEY))?.host === host) doomed.add(PAGE_STATE_META_KEY);
     // The last-focused host (hosts.js writes `{hostID, wsID}` here). It is a
     // window-wide key, so it is removed only when it names this host (R7).
     const focus = parseJSON(store.getItem(FOCUS_KEY));
     if (focus && focus.hostID === host) doomed.add(FOCUS_KEY);
   } catch { return false; }
+  const isLiveStore = store === storage();
   let ok = true;
-  for (const key of doomed) if (!removeItem(store, key)) ok = false;
+  for (const key of doomed) {
+    const existed = isLiveStore && readStrict(store, key).value !== null;
+    if (!removeItem(store, key)) ok = false;
+    else if (existed) mirrorWrite(key, null);
+  }
   return ok;
 }
 

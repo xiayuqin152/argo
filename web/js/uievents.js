@@ -116,12 +116,12 @@ export function connectUiEvents(wsId, h) {
     onState: (state) => {
       if (state !== 'open') return;
       lastThemeReport = '';
-      healthSocketOpened();
+      healthSocketOpened(hostID);
       if (leaving) sendFeed('ui', { type: 'leave' }); else maybePresent();
       reportTheme();
     },
     onData: (m) => {
-      if (m?.type === 'health') { applyHealthPush(m); return; } // FT16-01, no receipt
+      if (m?.type === 'health') { applyHealthPush(m, hostID); return; } // FT16-01, no receipt
       if (m?.type !== 'ui' || typeof m.id !== 'string' || typeof m.op !== 'string') return;
       // WF-08: a one-way notice (no receipt, no workspace switch): an Agent
       // answered a review note; review.js marks that Agent's pane head.

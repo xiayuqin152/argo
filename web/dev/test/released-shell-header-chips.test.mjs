@@ -115,7 +115,12 @@ async function loadChipModules() {
         agent: async (run) => { calls.push(['agent', run]); return { userTurns: [] }; },
         ledger: async () => null,
       },
-      apiFor: () => ({}),
+      apiFor: () => ({
+        trustNotice: async (run) => { calls.push(['trustNotice', run]); return { path: '/repo', cwd: '/repo', items: [] }; },
+        trustNoticeSeen: async () => {},
+        agent: async (run) => { calls.push(['agent', run]); return { userTurns: [] }; },
+        ledger: async () => null,
+      }),
     },
     './ui.js': { modal: async () => null, toast: (m) => calls.push(['toast', m]), toastError: (m) => calls.push(['toastError', m]), confirmDialog: async () => false },
     './error-detail.js': { showError: noop },

@@ -918,10 +918,12 @@ export function revealSetting(key) {
 // ---- switches loomd owns (shared with checkpoint startup/dialogs) ----
 function hostWrite(key, value, message) {
   const src = sourceOf(key);
+  const hostID = activeHostID();
   return writeHost(src, { [src.fields[key]]: value }, {
+    hostID,
     onError: (err) => toastError(message, err, { kind: 'warn' }),
   }).then(() => {
-    if (open && (key === 'browserAgentTools' || key === 'phoneAgentTools')) refreshToolDrift();
+    if (open && activeHostID() === hostID && (key === 'browserAgentTools' || key === 'phoneAgentTools')) refreshToolDrift(hostID);
     return true;
   }, () => false);
 }

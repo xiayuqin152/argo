@@ -371,7 +371,7 @@ test('digest resume does not revive after navigation during its Agent refresh', 
   f.sandbox.bus.on = (name, fn) => { assert.equal(name, 'digest-open'); digest = fn; };
   f.sandbox.agents = { refreshWs: () => new Promise(resolve => { finish = resolve; }) };
   f.sandbox.app.agents = new Map();
-  vm.runInContext(section(read('main.js'), "bus.on('digest-open'", '// FT126-03'), f.sandbox);
+  vm.runInContext(section(read('main.js'), "bus.on('digest-open'", '// WF-20'), f.sandbox);
   const pending = digest({ id: 'older-run', session: 'older-native', engine: 'claude', ws: 'w1' });
   f.sandbox.beginNavigation();
   f.host('beta'); f.app.wsId = 'w2';

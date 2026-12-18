@@ -7,7 +7,7 @@
 // place for the three steps (pick, tick, confirm). Rules: profile-switch-model.js.
 import { bus, cliLabel, cliLogo } from './util.js';
 import { app } from './state.js';
-import { api } from './api.js';
+import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { cachedProfiles, refreshProfiles } from './profiles-cache.js';
 import { recentCLIs, useCLI } from './terminals.js';
@@ -111,8 +111,9 @@ async function choose(state, name) {
   state.target = name;
   state.reading = true;
   redraw(state);
+  const hostApi = apiFor(state.host);
   let check, cards;
-  try { [check, cards] = await Promise.all([api.profileSwitch(name), api.agents()]); }
+  try { [check, cards] = await Promise.all([hostApi.profileSwitch(name), hostApi.agents()]); }
   catch (e) {
     if (!live(state)) return;
     closeMenu('action');
@@ -121,8 +122,9 @@ async function choose(state, name) {
   }
   if (!live(state)) return;
   state.reading = false;
-  state.cards = new Map(cards.map((a) => [a.run, a]));
-  state.rows = switchRows(check, cards, { label: cliLabel, wsName });
+  const stamped = (cards || []).map((a) => (a?.hostID ? a : { ...a, hostID: state.host }));
+  state.cards = new Map(stamped.map((a) => [a.run, a]));
+  state.rows = switchRows(check, stamped, { label: cliLabel, wsName });
   if (!state.rows.length) {
     closeMenu('action');
     toast(`新建 Agent 默认用 ${cliLabel(name)}`);
@@ -146,8 +148,11 @@ function execute(state, list, confirmed) {
   const { target, cards: read } = state;
   closeMenu('action');
   // The page's live cards say whether a turn started since the list was read.
-  const cards = list.map((r) => cardOf(r.run) || read.get(r.run)).filter(Boolean);
-  void restartOnProfile(cards, target, { confirmed, label: cliLabel(target) });
+  const cards = list.map((r) => {
+    const c = cardOf(r.run, state.host) || read.get(r.run);
+    return c ? (c.hostID ? c : { ...c, hostID: state.host }) : null;
+  }).filter(Boolean);
+  void restartOnProfile(cards, target, { confirmed, label: cliLabel(target), hostID: state.host });
 }
 
 register('switchProfile', {

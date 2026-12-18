@@ -90,13 +90,17 @@ const historyErrorOf = (run) => app.agents.get(run)?.nativeSourcesError || '';
 // duplicate check, how long it may wait for an unknown link, and a cancel.
 export async function deliver({ terminal, run, ctx, text, images = [], submit = false, source = '', when = 'auto', notBefore = null, readonly = false, focus = true, notify = true, attempt = '', waitLink = 0, signal = null, onDispatch = null, valid = () => true, hostID = activeHostID(), target = null } = {}) {
   const hostApi = apiFor(hostID);
+  const termsForHost = typeof app.terms?.bound === 'function' ? app.terms.bound(hostID) : app.terms;
+  const agentsForHost = typeof app.agents?.bound === 'function' ? app.agents.bound(hostID) : app.agents;
   const pane = !target && terminal ? paneOf(terminal, hostID) : null;
+  if (!target && !pane?.floating && (!valid() || activeHostID() !== hostID)) {
+    return { ok: false, notSent: true, cancelled: true, error: '已取消' };
+  }
   const t = target ? { terminal, run: target.run || null }
     : pane?.floating ? { terminal, run: run || pane.agent?.run || null }
-    : M.resolveTarget({ terminal, run, ctx: ctx ?? app.ui.ctx }, { terms: app.terms, agents: app.agents, pick: targetTerminal });
+    : M.resolveTarget({ terminal, run, ctx: ctx ?? app.ui.ctx }, { terms: termsForHost, agents: agentsForHost, pick: hostID === activeHostID() ? targetTerminal : () => null });
   if (t.error) { toast(t.error, 'warn'); return { ok: false, notSent: true, error: t.error }; }
   const p = paneOf(t.terminal, hostID);
-  const termsForHost = typeof app.terms?.bound === 'function' ? app.terms.bound(hostID) : app.terms;
   const termInfo = termsForHost?.get(t.terminal);
   const cwd = p?.info.cwdNow || p?.info.cwd || termInfo?.cwdNow || termInfo?.cwd || '';
   const imageList = Array.isArray(images) ? images.filter((img) => typeof img === 'string' && img.length > 0) : [];
@@ -142,7 +146,10 @@ export async function deliver({ terminal, run, ctx, text, images = [], submit = 
   // FT34-04: an Agent handed to a fork asks once before taking a message.
   const name = agentName(t.run);
   if (target && hostID !== activeHostID()) return { ok: false, notSent: true, error: '请切到消息所属主机再发送' };
-  if (!(await confirmHanded(t.run, { valid })) || !valid() || activeHostID() !== hostID) return { ok: false, notSent: true, error: '已取消', terminal: t.terminal, run: t.run };
+  if (!valid() || activeHostID() !== hostID) return { ok: false, notSent: true, cancelled: true, scopeChanged: true, error: '已取消', terminal: t.terminal, run: t.run };
+  const confirmedHanded = await confirmHanded(t.run, { valid });
+  if (!valid() || activeHostID() !== hostID) return { ok: false, notSent: true, cancelled: true, scopeChanged: true, error: '已取消', terminal: t.terminal, run: t.run };
+  if (!confirmedHanded) return { ok: false, notSent: true, cancelled: true, error: '已取消', terminal: t.terminal, run: t.run };
   try {
     const bodyText = body.trim() ? body : '';
     const res = await hostApi.enqueue(t.run, { text: bodyText, ...(imageList.length ? { images: imageList } : {}), submit, source, when, ...(target ? { target } : {}), ...(readonly ? { readonly: true } : {}), ...(notBefore ? { notBefore: new Date(notBefore).toISOString() } : {}) }, { attempt, waitLink, signal, onDispatch: dispatch });
