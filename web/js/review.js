@@ -75,8 +75,30 @@ const reviewTargetContext = (a) => a.run ? contextOfRun(a.run) : a.context || co
 
 // The pane button and its shortcut open the same native comparison. Capture
 // the originating host and workspace before lazy-loading any view code.
-export async function showChanges({ run, terminal, cwd, commit, repo, path, review, title } = {}) {
-  const { hostID, wsID: ws } = focusRef();
+const sameHost = (a, b) => (a || 'self') === (b || 'self');
+const currentHostID = () => focusRef()?.hostID || 'self';
+
+export async function showChanges({ hostID: reqHostID, ws: reqWs, ctx: reqCtx, run, terminal, cwd, commit, repo, path, review, title } = {}) {
+  const current = focusRef();
+  const targetHost = reqHostID || current.hostID;
+  const targetWs = reqWs || (sameHost(targetHost, current.hostID) ? current.wsID : '');
+  const crossHostOrWs = !sameHost(targetHost, current.hostID) || (reqWs && reqWs !== current.wsID);
+  const crossCtx = !crossHostOrWs && reqCtx && reqCtx !== app.ui.ctx && contextExists(app.ws, reqCtx);
+  if (crossHostOrWs || crossCtx) {
+    if (!targetWs) { toast('请先切换到对应主机的工作区', 'warn'); return false; }
+    bus.emit('open-in-workspace', {
+      hostID: targetHost,
+      ws: targetWs,
+      ctx: reqCtx || null,
+      then: () => {
+        if (sameHost(targetHost, currentHostID()) && targetWs === app.wsId) {
+          void showChanges({ run, terminal, cwd, commit, repo, path, review, title });
+        }
+      },
+    });
+    return true;
+  }
+  const { hostID, wsID: ws } = current;
   const ctx = app.ui.ctx;
   if (!ctx || !ws) { toast('请先打开工作区', 'warn'); return false; }
   const card = run && app.agents.get(run);
@@ -91,7 +113,7 @@ export async function showChanges({ run, terminal, cwd, commit, repo, path, revi
   } catch (err) { toastError('打开文件改动失败：', err); return false; }
 }
 bus.on('agent-review', showChanges);
-bus.on('commit-review', ({ ctx, repo, base, head, dir, commit } = {}) => {
+bus.on('commit-review', ({ hostID, ws, ctx, repo, base, head, dir, commit } = {}) => {
   // FT87-01: a commit of the drawer's 提交 list, refs mode against its parent,
   // in the run's checkout.
   if (ctx && typeof repo === 'string' && repo && !commit) {
@@ -108,7 +130,7 @@ bus.on('commit-review', ({ ctx, repo, base, head, dir, commit } = {}) => {
   }
   // FT33-03: a pane-head commit notice opens that commit against its parent.
   if (typeof commit === 'string' && /^[0-9a-f]{7,40}$/.test(commit)) {
-    showChanges({ repo, commit });
+    showChanges({ hostID, ws, ctx, repo, commit });
   }
 });
 
@@ -462,15 +484,21 @@ endedExtras.push((p) => {
 // pane head says so until the user clicks it, which opens the note's file at
 // its line and clears the notice. No
 // sidebar dot (removed in v2); nothing persists across a reload.
-const replied = new Map(); // run -> {note, repo, path, line}
+const repliedByHost = new Map(); // hostID -> Map(run -> {ws, note, repo, path, line})
+const repliedFor = (hostID) => {
+  const key = hostID || currentHostID();
+  let map = repliedByHost.get(key);
+  if (!map) { map = new Map(); repliedByHost.set(key, map); }
+  return map;
+};
 const repliedBtns = new WeakMap(); // pane -> button
 const paintReplied = (pane) => {
   const b = repliedBtns.get(pane);
-  if (b) b.hidden = !pane.agent || !replied.has(pane.agent.run);
+  if (b) b.hidden = !pane.agent || !repliedFor(pane.hostID).has(pane.agent.run);
 };
 paneChips.push((pane) => {
   if (!pane.agent) return null;
-  const btn = h('button.pane-link.rv-replied', { type: 'button', hidden: !replied.has(pane.agent.run), title: '这个 Agent 回复了你在审阅里的评论；点击在编辑器里查看并清除提示',
+  const btn = h('button.pane-link.rv-replied', { type: 'button', hidden: !repliedFor(pane.hostID).has(pane.agent.run), title: '这个 Agent 回复了你在审阅里的评论；点击在编辑器里查看并清除提示',
     onclick: () => openReplied(pane) }, icon('bell'), h('span', '回复了你的评论 · 查看'));
   repliedBtns.set(pane, btn);
   pane.onHeadUpdate?.(() => paintReplied(pane));
@@ -480,19 +508,41 @@ paneChips.push((pane) => {
 function openReplied(pane) {
   const run = pane.agent?.run;
   if (!run) return;
-  const r = replied.get(run);
-  replied.delete(run);
-  for (const p of allPanes()) if (p.agent?.run === run) paintReplied(p);
+  const hostID = pane.hostID || currentHostID();
+  const r = repliedFor(hostID).get(run);
+  repliedFor(hostID).delete(run);
+  paintReplied(pane);
+  for (const p of allPanes()) if (p !== pane && p.agent?.run === run && sameHost(p.hostID || currentHostID(), hostID)) paintReplied(p);
   if (!r) return;
-  const ctx = (r.path && contextOf(app.ws, r.path)) || contextOfRun(run) || app.ui.ctx;
-  if (!ctx || !r.path) { reviewAgent(run); return; }
-  // The same explicit open as a terminal file link: the editor shows the
-  // file's own root, then the message goes to that window.
-  bus.emit('open-path', { ctx, path: r.path, line: r.line });
+  const targetWs = pane.ws || r.ws || (sameHost(hostID, currentHostID()) ? app.wsId : '');
+  const openHere = () => {
+    const ctx = (r.path && contextOf(app.ws, r.path)) || contextOfRun(run) || pane.ctx || app.ui.ctx;
+    if (!ctx || !r.path) { reviewAgent(run); return; }
+    // The same explicit open as a terminal file link: the editor shows the
+    // file's own root, then the message goes to that window.
+    bus.emit('open-path', { ctx, path: r.path, line: r.line });
+  };
+  const current = focusRef();
+  if (!sameHost(hostID, current.hostID) || (targetWs && targetWs !== current.wsID)) {
+    if (!targetWs) return;
+    bus.emit('open-in-workspace', {
+      hostID,
+      ws: targetWs,
+      ctx: pane.ctx || null,
+      then: () => { if (sameHost(hostID, currentHostID()) && targetWs === app.wsId) openHere(); },
+    });
+    return;
+  }
+  openHere();
 }
-bus.on('review-replied', ({ run, note, repo, path, line } = {}) => {
-  replied.set(run, { note, repo, path, line });
-  for (const p of allPanes()) if (p.agent?.run === run) paintReplied(p);
+bus.on('review-replied', ({ hostID, ws, run, note, repo, path, line } = {}) => {
+  const targetHost = hostID || currentHostID();
+  repliedFor(targetHost).set(run, { ws: ws || '', note, repo, path, line });
+  for (const p of allPanes()) if (p.agent?.run === run && sameHost(p.hostID || currentHostID(), targetHost)) paintReplied(p);
+});
+bus.on('hosts-removed', (ids) => {
+  if (!Array.isArray(ids)) return;
+  for (const id of ids) repliedByHost.delete(id || 'self');
 });
 bus.on('terminals-changed', () => { for (const p of allPanes()) if (repliedBtns.has(p)) paintReplied(p); });
 
@@ -651,11 +701,16 @@ export async function sendReviewNotes({ ctx, repo, notes, mode, current }) {
   const terminal = agentTerminal(target);
   const selected = app.terms.get(terminal);
   const run = target.run || selected.agent?.run;
-  const session = selected.unmanaged?.session;
+  const unmanagedSessionKey = (s) => (typeof s === 'string' ? s : s?.source || s?.id || '');
+  const engine = selected.unmanaged?.engine || '';
+  const sessionKey = unmanagedSessionKey(selected.unmanaged?.session);
   const sameTarget = () => {
     if (!valid()) return false;
     const live = app.terms.get(terminal);
-    return live && live.alive !== false && (run ? live.agent?.run === run : session && live.unmanaged?.session === session);
+    if (!live || live.alive === false) return false;
+    if (run) return live.agent?.run === run;
+    return !live.agent?.run && Boolean(engine) && live.unmanaged?.engine === engine
+      && (!sessionKey || unmanagedSessionKey(live.unmanaged?.session) === sessionKey);
   };
   const to = { terminal, run, name: target.name };
   return dispatchNotes({ ...data, to }, {
@@ -704,6 +759,6 @@ C('reviewAgent', '查看文件改动', () => {
   // The Mac menu and the command palette are explicit review requests.
   if (commandSource() === 'key' && runCommand('browserHardReload')) return true;
   const p = focusedPane();
-  if (p?.kind === 'terminal') return showChanges({ run: p.agent?.run, terminal: p.id, cwd: p.info.cwdNow || p.info.cwd });
+  if (p?.kind === 'terminal') return showChanges({ hostID: p.hostID, ws: p.ws, ctx: p.ctx, run: p.agent?.run, terminal: p.id, cwd: p.info.cwdNow || p.info.cwd });
   return showChanges({ run: agentOfContext(app.ui.ctx, true)?.run });
 }, { icon: 'diff', key: 'Mod+Shift+R', hidden: () => false, enabled: () => !!getCommand('browserHardReload')?.enabled?.() || !!app.ui.ctx, keywords: '改动 diff 变更 审阅 review agent' }); // EX1-07: the pane head's 「改动」 from the keyboard

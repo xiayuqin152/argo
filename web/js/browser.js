@@ -12,7 +12,7 @@ import { mention } from './drop-format.js';
 import { isHttpUrl } from './link-actions.js';
 import { contextMenu, toast, toastError, modal, confirmDialog } from './ui.js';
 import { register, shortcutOf } from './commands.js';
-import { api, apiFor } from './api.js';
+import { apiFor } from './api.js';
 import { hostView, multiHost } from './hosts.js';
 import { isLoopbackUrl, loopbackOpenPlan } from './host-egress-model.js';
 import { openSystem, refuseLoopback } from './link-actions.js';
@@ -748,10 +748,12 @@ class BrowserPane {
     return this.creatingGroup;
   }
   async rename(name) {
+    if (this.disposed || this.ws !== workspace || this.hostID !== workspaceHost) return;
     this.retain();
     const group = await this.ensureGroup();
-    if (!group) return;
+    if (!group || this.disposed || this.ws !== workspace || this.hostID !== workspaceHost) return;
     await apiFor(this.hostID).renameBrowserGroup(this.ws, group, name);
+    if (this.disposed || this.ws !== workspace || this.hostID !== workspaceHost || this.st.group !== group) return;
     if (this.group()) this.group().name = name;
     this.st.name = name;
     saveUiNow();
@@ -1358,7 +1360,7 @@ class BrowserPane {
       this.agentBar.replaceChildren(globe('bw-fav'),
         h('span.t', { title: '这个页面是你交给它们的；换到别的网站后自动收回' }, `已交给 ${grantNames.map((n) => `「${n}」`).join('')}`),
         ...grants.map((r, i) => h('button.btn.sm', { type: 'button', dataset: { revokeGrant: r }, title: `收回「${grantNames[i]}」对这个页面的操作权限`,
-          'aria-label': `收回交给「${grantNames[i]}」的页面`, onclick: () => revokeGrant(t, r) }, grants.length > 1 ? `撤销「${grantNames[i]}」` : '撤销')));
+          'aria-label': `收回交给「${grantNames[i]}」的页面`, onclick: () => revokeGrant(t, r, this.hostID, this.ws) }, grants.length > 1 ? `撤销「${grantNames[i]}」` : '撤销')));
     } else {
       const act = run ? activity.get(run) : null;
       const live = M.busyActivity(act) && act.tab === t.id;
@@ -2216,7 +2218,7 @@ function onPick(ev) {
   else if (picking === ev.tab) picking = null;
   renderAll();
   if (ev.error) toast(ev.error, 'warn');
-  if (ev.selection && typeof ev.selection.pageRef === 'string') void sendPick(ev.selection);
+  if (ev.selection && typeof ev.selection.pageRef === 'string') void sendPick(ev.selection, ev);
 }
 function onDemo(ev) {
   const hostID = ev.hostID || workspaceHost || activeHostID();
@@ -2414,9 +2416,11 @@ function pickTarget(tab) {
   const own = run && paneOf(app.agents.get(run)?.terminal);
   return own?.agent && visiblePane(own.key) ? own : codeReferenceTarget();
 }
-async function sendPick(sel) {
-  const target = pickTarget(tabById(sel.tab));
-  const hostID = activeHostID();
+async function sendPick(sel, ev = null) {
+  const tab = tabById(sel.tab);
+  const target = pickTarget(tab);
+  const hostID = ev?.hostID || workspaceHost || activeHostID();
+  const ws = ev?.ws || tab?.ws || app.wsId;
   const hostApi = apiFor(hostID);
   try {
     const upload = async (blob, name) => {
@@ -2426,16 +2430,17 @@ async function sendPick(sel) {
     };
     const shot = sel.png ? await upload(new Blob([Uint8Array.from(atob(sel.png), (c) => c.charCodeAt(0))], { type: 'image/png' }), 'element.png') : '';
     const details = await upload(new Blob([M.pickDetails(sel, { shot })], { type: 'text/markdown' }), 'element.md');
-    if (!hostFocused(hostID)) {
-      toast('页面已切换到另一台远程，这次选取没有插入；请回到那台远程重新选取', 'warn');
+    if (!hostFocused(hostID) || app.wsId !== ws) {
+      toast('页面已切换，这次选取没有插入；请回到原主机和工作区重新选取', 'warn');
       return;
     }
     const text = M.pickDraft(sel, [details, shot].filter(Boolean));
-    if (target && draftInsert(target.id, text)) {
+    const liveTarget = target && paneOf(target.id, hostID) === target && visiblePane(target.key) ? target : pickTarget(tabById(sel.tab));
+    if (liveTarget && draftInsert(liveTarget.id, text)) {
       // The user handed this page to the Agent that received the pick; only
       // that run may drive it (the element.md command uses --tab).
-      grantPageTo(target, sel.tab, tabById(sel.tab)?.ws || app.wsId);
-      const t = toast(`已放进「${target.label()}」的输入框；写好问题再发送`, '', 8000);
+      grantPageTo(liveTarget, sel.tab, ws, hostID);
+      const t = toast(`已放进「${liveTarget.label()}」的输入框；写好问题再发送`, '', 8000);
       // FT42-03: the table itself, for a spreadsheet or a message. The click is the gesture the clipboard needs.
       if (sel.table?.tsv && t) t.append(h('button.btn.sm', { type: 'button', onclick: () => navigator.clipboard.writeText(sel.table.tsv).then(() => toast('表格已复制为 TSV'), (e) => toast(`复制失败：${e.message || e}`, 'warn')) }, '复制为 TSV'));
       return;
@@ -2443,7 +2448,9 @@ async function sendPick(sel) {
     await navigator.clipboard.writeText(text);
     toast('没有可见的 Agent 终端；元素引用已复制，粘贴给 Agent 即可');
   } catch (e) {
-    toastError('元素没有发给 Agent：', e, { kind: 'warn', suffix: target ? '' : '（先打开一个 Agent 终端再选取）' });
+    if (hostFocused(hostID) && app.wsId === ws) {
+      toastError('元素没有发给 Agent：', e, { kind: 'warn', suffix: target ? '' : '（先打开一个 Agent 终端再选取）' });
+    }
   }
 }
 // FT42-02: 「把选中文字引用给 Agent」 from the palette, the 选取元素 menu or
@@ -2472,6 +2479,7 @@ quoteRoutes.push({ active: () => inShell() && !!shortcutBrowser(), run: () => qu
 // quote (U158), and are never sent by themselves.
 function onQuote(ev) {
   if (ev.error) { toast(ev.error, 'warn'); return; }
+  const hostID = ev.hostID || workspaceHost || activeHostID();
   const tab = tabById(ev.tab);
   const ws = ev.ws || tab?.ws;
   const r = webQuote({ kind: ev.kind, text: ev.text, title: ev.title, url: ev.url, tab: ev.tab, ws });
@@ -2481,7 +2489,7 @@ function onQuote(ev) {
   if (addQuote(target.id, r.quote)) {
     // The user handed the page to this Agent; the quote text promises
     // `loomd browser --tab`, which needs the grant for exactly this run.
-    grantPageTo(target, ev.tab, ws);
+    grantPageTo(target, ev.tab, ws, hostID);
     toast(`已放进「${target.label()}」的输入框；写好问题再发送`);
   }
 }
@@ -2546,8 +2554,10 @@ function flashAgents() {
 }
 // The user takes a page back from an Agent run it was handed to; the tab list
 // that follows says it is done.
-function revokeGrant(tab, run) {
-  api.revokeBrowserPage(tab.ws || workspace, tab.id, run).catch((e) => toastError('没有收回页面：', e, { kind: 'warn' }));
+function revokeGrant(tab, run, hostID = workspaceHost || activeHostID(), ws = tab?.ws || workspace) {
+  const targetHost = hostID || workspaceHost || activeHostID();
+  apiFor(targetHost).revokeBrowserPage(ws || tab?.ws || workspace, tab.id, run)
+    .catch((e) => { if (hostFocused(targetHost)) toastError('没有收回页面：', e, { kind: 'warn' }); });
 }
 function onActivity(m) {
   const a = M.activityFrom(m);

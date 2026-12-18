@@ -4,6 +4,7 @@
 // Nothing shows while there is no conclusion.
 import { h, icon, bus } from './util.js';
 import { api } from './api.js';
+import { activeHostID } from './host-client.js';
 import { app } from './state.js';
 import { toast, toastError } from './ui.js';
 import { drawerSections, contextOfRun, patchSessionDetail } from './agents.js';
@@ -32,7 +33,7 @@ async function putBack(run, c) {
 }
 
 function row(a, c, readOnly) {
-  const open = () => openAnswer({ run: a.run, ws: app.wsId, terminal: a.terminal, ctx: contextOfRun(a.run) }, { prompt: c.prompt });
+  const open = () => openAnswer({ run: a.run, hostID: a.hostID || activeHostID(), ws: a.ws || app.wsId, terminal: a.terminal, ctx: contextOfRun(a.run) }, { prompt: c.prompt });
   const question = line(c.question) || `第 ${c.turn} 轮`;
   return h('div.list-row.cc-row', {
     role: 'listitem', tabindex: '0', title: `${question}\n${c.text}`, 'aria-label': `结论：${question}，打开那一轮的回答`,

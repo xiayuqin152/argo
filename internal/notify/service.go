@@ -272,8 +272,13 @@ func New(o Options) (*Service, error) {
 	if o.Timeout <= 0 {
 		o.Timeout = defaultTimeout
 	}
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if o.Client == nil {
-		o.Client = &http.Client{Timeout: o.Timeout}
+		o.Client = &http.Client{Timeout: o.Timeout, CheckRedirect: noRedirect}
+	} else if o.Client.CheckRedirect == nil {
+		c := *o.Client
+		c.CheckRedirect = noRedirect
+		o.Client = &c
 	}
 	if o.RateLimit <= 0 {
 		o.RateLimit = defaultRateLimit
@@ -1643,12 +1648,12 @@ func (s *Service) post(t Target, m Message) (int, int, error) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.URL, strings.NewReader(string(raw)))
 	if err != nil {
-		return 0, 0, fmt.Errorf("构造请求失败：%s", sanitizeErr(err, t.URL))
+		return 0, 0, fmt.Errorf("构造请求失败：%s", sanitizeErr(err, t))
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	resp, err := s.opts.Client.Do(req)
 	if err != nil {
-		return 0, 0, fmt.Errorf("请求失败：%s", sanitizeErr(err, t.URL))
+		return 0, 0, fmt.Errorf("请求失败：%s", sanitizeErr(err, t))
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -1663,32 +1668,121 @@ func (s *Service) post(t Target, m Message) (int, int, error) {
 			}
 		}
 		if r.Code != nil && *r.Code != 0 {
-			return resp.StatusCode, *r.Code, fmt.Errorf("飞书返回错误 %d：%s", *r.Code, clipClean(r.Msg, 200))
+			return resp.StatusCode, *r.Code, fmt.Errorf("飞书返回错误 %d：%s", *r.Code, clipClean(scrubTargetText(r.Msg, t), 200))
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return resp.StatusCode, 0, fmt.Errorf("HTTP %d：%s", resp.StatusCode, clipClean(string(b), 200))
+			return resp.StatusCode, 0, fmt.Errorf("HTTP %d：%s", resp.StatusCode, clipClean(scrubTargetText(string(b), t), 200))
 		}
 		return resp.StatusCode, 0, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, 0, fmt.Errorf("HTTP %d：%s", resp.StatusCode, clipClean(string(b), 200))
+		return resp.StatusCode, 0, fmt.Errorf("HTTP %d：%s", resp.StatusCode, clipClean(scrubTargetText(string(b), t), 200))
 	}
 	return resp.StatusCode, 0, nil
 }
 
-// sanitizeErr removes the URL (and therefore its query and secret) from the
-// transport error. Feishu bot tokens are part of the path, so only the host is
-// logged.
-func sanitizeErr(err error, raw string) string {
+type scrubRule struct {
+	old  string
+	repl string
+}
+
+// scrubTargetText removes target secrets, URL path/query components, and
+// general credentials from outbound error text before it is clipped, persisted,
+// or logged.
+func scrubTargetText(s string, t Target) string {
+	s = strings.ToValidUTF8(model.Clean(s), "")
+	if s == "" {
+		return ""
+	}
+	var rules []scrubRule
+	add := func(old, repl string) {
+		if old == "" {
+			return
+		}
+		for _, r := range rules {
+			if r.old == old {
+				return
+			}
+		}
+		rules = append(rules, scrubRule{old: old, repl: repl})
+	}
+	if t.URL != "" {
+		add(t.URL, redactedURL(t.URL))
+		if u, err := url.Parse(t.URL); err == nil {
+			if reqURI := u.RequestURI(); reqURI != "" && reqURI != "/" {
+				add(reqURI, "/…")
+			}
+			if u.RawQuery != "" && u.Path != "" && u.Path != "/" {
+				add(u.Path+"?"+u.RawQuery, "/…")
+			}
+			if ep := u.EscapedPath(); ep != "" && ep != "/" {
+				add(ep, "/…")
+			}
+			if u.Path != "" && u.Path != "/" {
+				add(u.Path, "/…")
+				if escaped := strings.ReplaceAll(u.Path, "/", `\/`); escaped != u.Path {
+					add(escaped, "/…")
+				}
+			}
+			if u.RawQuery != "" {
+				add(u.RawQuery, redact.Mask)
+				if strings.Contains(u.RawQuery, "&") {
+					add(strings.ReplaceAll(u.RawQuery, "&", "&amp;"), redact.Mask)
+					add(strings.ReplaceAll(u.RawQuery, "&", "\\u0026"), redact.Mask)
+				}
+			}
+			if u.User != nil {
+				if pass, ok := u.User.Password(); ok && pass != "" {
+					add(pass, redact.Mask)
+				}
+			}
+		}
+	}
+	if t.Secret != "" {
+		add(t.Secret, redact.Mask)
+	}
+	if len(rules) > 0 {
+		// Longer patterns first so a shorter component (e.g. a path or secret
+		// contained inside the full URL) cannot split a longer match starting
+		// at the same offset.
+		sort.SliceStable(rules, func(i, j int) bool {
+			return len(rules[i].old) > len(rules[j].old)
+		})
+		pairs := make([]string, 0, len(rules)*2)
+		for _, r := range rules {
+			pairs = append(pairs, r.old, r.repl)
+		}
+		s = strings.NewReplacer(pairs...).Replace(s)
+	}
+	if t.Secret != "" {
+		s = strings.ReplaceAll(s, t.Secret, redact.Mask)
+	}
+	return redact.Text(s)
+}
+
+// sanitizeErr removes the URL (and therefore its query and secret), target
+// credentials, and general secret patterns from the transport error. Feishu
+// bot tokens are part of the path, so only the host is kept.
+func sanitizeErr(err error, t Target) string {
+	if err == nil {
+		return ""
+	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return fmt.Sprintf("%s %s：%v", ue.Op, redactedURL(ue.URL), ue.Err)
+		inner := ""
+		if ue.Err != nil {
+			inner = sanitizeErr(ue.Err, t)
+		}
+		if ue.URL != "" && ue.URL != t.URL {
+			inner = scrubTargetText(inner, Target{URL: ue.URL})
+		}
+		out := fmt.Sprintf("%s %s：%s", ue.Op, redactedURL(ue.URL), inner)
+		if t.Secret != "" {
+			out = strings.ReplaceAll(out, t.Secret, redact.Mask)
+		}
+		return out
 	}
-	s := err.Error()
-	if raw != "" {
-		s = strings.ReplaceAll(s, raw, redactedURL(raw))
-	}
-	return s
+	return scrubTargetText(err.Error(), t)
 }
 
 func clipClean(s string, max int) string {

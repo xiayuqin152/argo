@@ -514,4 +514,77 @@ final class BrowserDialogAndHandbackWiringTests: XCTestCase {
         let askSeq = try XCTUnwrap(ask.range(of: "remoteChooserSeq += 1")).lowerBound
         XCTAssertLessThan(askGuard, askSeq, "remoteChooser must bail out before arming timeout/continuation when closed")
     }
+
+    func testDemoCleanupHandlesSharedContentControllerDialogsTimeoutAndStartRace() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+
+        // 1) Shared WKUserContentController script cleanup when closing a tab (views already removed before drop).
+        XCTAssertTrue(tabs.contains("private weak var demoContentController: WKUserContentController?"))
+        XCTAssertTrue(tabs.contains("private static let demoScriptMarker = \"// loom-demo-active\\n\""))
+
+        let drop = try LoomSource.slice(tabs, from: "private func drop(_ view: LoomBrowserView) {", to: "private func release(")
+        XCTAssertTrue(drop.contains("if demoStartingTab == view.tabID { cancelPendingDemoStart() }"),
+                      "dropping a tab cancels any pending demo start for it")
+        XCTAssertTrue(drop.contains("if demo?.tab == view.tabID { stopDemo(closingView: view) }"),
+                      "dropping the recording tab passes closingView so stopDemo strips the shared WKUserContentController")
+
+        let stop = try LoomSource.slice(tabs, from: "private func stopDemo(", to: "// MARK: Quote to an Agent")
+        let cancelIdx = try XCTUnwrap(stop.range(of: "cancelPendingDemoStart()")).lowerBound
+        let sessionGuardIdx = try XCTUnwrap(stop.range(of: "guard let session = demo else { return }")).lowerBound
+        XCTAssertLessThan(cancelIdx, sessionGuardIdx, "stopDemo must cancel a pending demo start before checking demo != nil")
+        XCTAssertTrue(stop.contains("closingView?.configuration.userContentController"))
+        XCTAssertTrue(stop.contains("?? demoContentController"))
+        XCTAssertTrue(stop.contains("stripDemoUserScript(from: content)"))
+        XCTAssertTrue(stop.contains("if demoStopping {\n            if closingView != nil || closed {\n                finishDemoStop(session: session, error: error ?? demoStopError)\n            }\n            return\n        }"),
+                      "closing a tab or shutting down while stopDemo is already in flight must finalize immediately instead of wedging")
+        XCTAssertTrue(stop.contains("let view = closingView == nil ? views[session.tab] : nil"),
+                      "closing a tab must skip page JS teardown on the dying view")
+
+        // 2) Dialog-blocked and timeout-bounded stopDemo finalization.
+        XCTAssertTrue(stop.contains("pendingDialog(session.tab)?.blocksScript != true"),
+                      "stopDemo must not await callAsyncJavaScript while a blocking JS dialog is open")
+        XCTAssertTrue(stop.contains("view.modals == 0"),
+                      "stopDemo must not await callAsyncJavaScript while a native modal dialog is open")
+        XCTAssertTrue(stop.contains("demoStopTimeout = Task { @MainActor [weak self] in"),
+                      "stopDemo must race JS teardown against an unstructured timeout task")
+        XCTAssertTrue(stop.contains("Task.sleep(for: .seconds(Self.demoStopTimeoutDuration))"))
+        XCTAssertFalse(stop.contains("withTaskGroup") || stop.contains("withThrowingTaskGroup"),
+                       "stopDemo must not use a task group because WKWebView callAsyncJavaScript ignores Task cancellation")
+
+        let finish = try LoomSource.slice(tabs, from: "private func finishDemoStop(", to: "private func stopDemo(")
+        XCTAssertTrue(finish.contains("guard demo === session else { return }"), "finalizer must be idempotent per session")
+        XCTAssertTrue(finish.contains("demoStopTimeout?.cancel()"))
+        XCTAssertTrue(finish.contains("demo = nil"))
+        XCTAssertTrue(finish.contains("demoStopping = false"))
+
+        // 3) demoStarting generation token, cancellation hooks, and post-await mutual-exclusion re-checks.
+        XCTAssertTrue(tabs.contains("private var demoStartingTab: String?"))
+        XCTAssertTrue(tabs.contains("private var demoStartGen: UInt64 = 0"))
+        XCTAssertTrue(tabs.contains("private var demoStarting: Bool { demoStartingTab != nil }"))
+
+        let start = try LoomSource.slice(tabs, from: "private func startDemo(", to: "private func armDemo(")
+        let awaitAgent = try XCTUnwrap(start.range(of: "let source = await BrowserResources.agent()")).lowerBound
+        let postAwait = String(start[awaitAgent...])
+        XCTAssertTrue(postAwait.contains("guard self.demoStartGen == gen, !self.closed else { return }"),
+                      "cancelled or closed startDemo must bail out silently after awaiting BrowserResources.agent()")
+        for check in ["self.demo == nil", "!self.demoStopping", "self.pick == nil", "self.assistance.request(tab) == nil",
+                      "self.views[tab] === view", "!view.parked", "view.window != nil",
+                      "self.catalog.tab(tab)?.ws == self.visibleWorkspace"] {
+            XCTAssertTrue(postAwait.contains(check), "startDemo must re-check \(check) after await")
+        }
+        XCTAssertTrue(start.contains("if self.demoStartGen == gen {\n                    self.demoStartingTab = nil\n                }"),
+                      "defer must not clear demoStartingTab for a newer generation")
+        XCTAssertTrue(start.contains("self.demoContentController = content"))
+
+        let pick = try LoomSource.slice(tabs, from: "private func startPick(", to: "private func stopPick(")
+        XCTAssertTrue(pick.contains("cancelPendingDemoStart()"), "startPick must cancel any in-flight demo start")
+
+        let activate = try LoomSource.slice(tabs, from: "case \"activate\":", to: "case \"reorder\":")
+        XCTAssertTrue(activate.contains("demo?.tab ?? demoStartingTab"),
+                      "activating another tab must also cancel an in-flight demo start")
+
+        let sleep = try LoomSource.slice(tabs, from: "private func sleepFacts(", to: "private func sleepCheck(")
+        XCTAssertTrue(sleep.contains("demoStartingTab == id"),
+                      "sleepFacts must keep a tab awake while demo recording is starting")
+    }
 }

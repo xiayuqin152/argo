@@ -4,12 +4,13 @@
 //
 // 入口：命令面板「活动时间线」与侧栏全局导航；点回会话走注入的 openAgent
 // （与总览卡片同一条路），点回文件先切到该工作区再开只读文件标签。
-import { h, icon, timeTag, debounce, asset, ensureStylesheet } from './util.js';
+import { h, icon, bus, timeTag, debounce, asset, ensureStylesheet } from './util.js';
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app } from './state.js';
 import { contextOf } from './contexts.js';
-import { modal, toast } from './ui.js';
+import { modal, toast, registerDialog, menuOpen } from './ui.js';
+import { isImeOwned } from './ime.js';
 import { captureFocusTarget, restoreFocus } from './focus.js';
 import { openFileView } from './file-view.js';
 import {
@@ -21,12 +22,12 @@ const PAGE_SIZE = 200; // 一次渲染的最大行数，超出本地分页，避
 let overlay = null, headEl = null, listEl = null, moreLocalBtn = null, moreRemoteBtn = null, summaryEl = null;
 let wsSelEl = null, runSelEl = null, customEl = null, clearBtn = null;
 const chipEls = new Map();
-let open = false, loading = false, loadSeq = 0, abortCtl = null;
-let prevTarget = null;
-let items = []; // 已加载页合并去重后的升序事件
+let open = false, loading = false, loadSeq = 0, abortCtl = null, dialog = null;
+let prevEl = null, prevTarget = null;
+let items = [], itemsHostID = ''; // 已加载页合并去重后的升序事件
 let nextCursor = '';
 let shown = PAGE_SIZE; // 本地已展开的渲染窗口
-let openAgentFn = null, switchWorkspaceFn = null;
+let openAgentFn = null, switchWorkspaceFn = null, hostBound = false;
 
 let lastSources = null, lastSourcesHost = '';
 let syncedWsItems = null, syncedWsIds = new Set();
@@ -36,6 +37,7 @@ let cachedFilteredItems = null, cachedFilterSig = '', cachedFiltered = [];
 let renderedItemsRef = null, renderedFilterSig = '', renderedWorkspacesRef = null, renderedCount = 0;
 
 function resetCaches() {
+  itemsHostID = '';
   lastSources = null;
   lastSourcesHost = '';
   syncedWsItems = null;
@@ -80,23 +82,24 @@ async function load() {
       from: win.from, to: win.to, ws: state.ws, run: state.run,
       types: [...state.types], q: state.q, limit: 500,
     }), { signal: ctl.signal });
-    if (seq !== loadSeq || !open) return; // 一次更新的请求作废
-    if (res.sources && hostID === activeHostID()) {
+    if (seq !== loadSeq || !open || hostID !== activeHostID()) return; // 一次更新的请求作废
+    if (res.sources) {
       lastSources = res.sources;
       lastSourcesHost = hostID;
     }
     items = mergeEvents([res]);
+    itemsHostID = hostID;
     nextCursor = res.nextCursor || '';
     shown = PAGE_SIZE;
   } catch (e) {
-    if (seq !== loadSeq || !open || e?.name === 'AbortError') return;
-    items = []; nextCursor = '';
+    if (seq !== loadSeq || !open || hostID !== activeHostID() || e?.name === 'AbortError') return;
+    items = []; itemsHostID = ''; nextCursor = '';
     toast('读取活动时间线失败：' + (e?.message || e), 'err');
   } finally {
     if (seq === loadSeq) {
       loading = false;
       if (abortCtl === ctl) abortCtl = null;
-      if (open) render();
+      if (open && hostID === activeHostID()) render();
     }
   }
 }
@@ -104,33 +107,35 @@ async function load() {
 // 向更早时间翻页：带上当前全部过滤条件与服务端游标，把新页并入已加载流。
 async function loadEarlier() {
   if (!nextCursor || loading) return;
+  const hostID = activeHostID();
+  if (itemsHostID && itemsHostID !== hostID) return;
   const seq = ++loadSeq;
   const ctl = new AbortController();
   abortCtl = ctl;
   loading = true;
   renderChrome();
   const win = timeWindow(state.preset, new Date(), { from: state.customFrom, to: state.customTo });
-  const hostID = activeHostID();
   try {
     const res = await apiFor(hostID).activity(buildQuery({
       from: win.from, to: win.to, ws: state.ws, run: state.run,
       types: [...state.types], q: state.q, limit: 500, cursor: nextCursor,
     }), { signal: ctl.signal });
-    if (seq !== loadSeq || !open) return;
-    if (res.sources && hostID === activeHostID()) {
+    if (seq !== loadSeq || !open || hostID !== activeHostID() || (itemsHostID && itemsHostID !== hostID)) return;
+    if (res.sources) {
       lastSources = res.sources;
       lastSourcesHost = hostID;
     }
     items = mergeEvents([{ items }, res]);
+    itemsHostID = hostID;
     nextCursor = res.nextCursor || '';
   } catch (e) {
-    if (seq !== loadSeq || !open || e?.name === 'AbortError') return;
+    if (seq !== loadSeq || !open || hostID !== activeHostID() || e?.name === 'AbortError') return;
     toast('读取更早活动失败：' + (e?.message || e), 'err');
   } finally {
     if (seq === loadSeq) {
       loading = false;
       if (abortCtl === ctl) abortCtl = null;
-      if (open) render();
+      if (open && hostID === activeHostID()) render();
     }
   }
 }
@@ -219,7 +224,18 @@ function buildChrome() {
       moreRemoteBtn,
       moreLocalBtn));
   document.body.append(overlay);
-  document.addEventListener('keydown', onKey, true);
+  if (!hostBound) {
+    hostBound = true;
+    bus.on('host', () => {
+      state.ws = '';
+      state.run = '';
+      if (wsSelEl) wsSelEl.value = '';
+      if (runSelEl) runSelEl.value = '';
+      lastSources = null;
+      lastSourcesHost = '';
+      closeTimeline({ restore: false });
+    });
+  }
 }
 
 // syncSelects 在数据到达后刷新两个下拉的选项，保留用户当前选择（选中的
@@ -261,7 +277,7 @@ function syncSelects() {
 const scheduleReload = debounce(() => { if (!open) return; shown = PAGE_SIZE; load(); }, 120);
 
 function onKey(e) {
-  if (!open || e.key !== 'Escape' || e.isComposing) return;
+  if (!open || !dialog?.isTop() || menuOpen() || e.defaultPrevented || e.key !== 'Escape' || isImeOwned(e)) return;
   e.preventDefault(); e.stopPropagation();
   closeTimeline();
 }
@@ -290,20 +306,23 @@ function row(ev, wsById) {
 }
 
 async function openTarget(ev, target) {
+  const hostID = itemsHostID || activeHostID();
+  if (hostID !== activeHostID()) return;
   try {
     if (target.kind === 'file') {
       if (target.ws && target.ws !== app.wsId) {
         if (!app.workspaces.some((w) => w.id === target.ws)) { toast('文件所在工作区已经不存在了', 'warn'); return; }
         await switchWorkspaceFn(target.ws, target.ctx);
+        if (activeHostID() !== hostID || app.wsId !== target.ws) return;
       }
-      const pane = openFileView({ ws: target.ws, path: target.path, line: target.line || undefined, ctx: target.ctx });
+      const pane = openFileView({ hostID, ws: target.ws, path: target.path, line: target.line || undefined, ctx: target.ctx });
       if (!pane) { toast('无法打开这个文件', 'warn'); return; }
       // 落点在另一块面板，关闭时间线并把焦点交给文件标签。
       closeTimeline({ restore: false });
       return;
     }
     // 会话点回：与总览卡片同一条导航路径，成功后导航会自己聚焦终端。
-    const ok = await openAgentFn({ ws: target.ws, run: target.run, terminal: target.terminal });
+    const ok = await openAgentFn({ hostID, ws: target.ws, run: target.run, terminal: target.terminal });
     if (ok === false) return;
     closeTimeline({ restore: false });
   } catch (e) {
@@ -377,7 +396,13 @@ export function openTimeline() {
   if (!overlay) initTimeline();
   if (open) { overlay.focus(); return true; }
   open = true;
-  prevTarget = captureFocusTarget(document.activeElement);
+  prevEl = document.activeElement;
+  prevTarget = captureFocusTarget(prevEl);
+  dialog = registerDialog({
+    close: () => closeTimeline({ restore: false }),
+    onShortcut: (id) => { if (id === 'closeTab' || id === 'activityTimeline') closeTimeline(); },
+  });
+  document.addEventListener('keydown', onKey, true);
   overlay.hidden = false;
   overlay.focus();
   load();
@@ -391,11 +416,17 @@ export function closeTimeline({ restore = true } = {}) {
   loadSeq++; // 作废一切在途响应
   abortCtl?.abort();
   abortCtl = null;
+  document.removeEventListener('keydown', onKey, true);
+  dialog?.remove();
+  dialog = null;
   items = []; nextCursor = ''; shown = PAGE_SIZE; // 关闭即释放
   resetCaches();
   overlay.hidden = true;
   listEl.replaceChildren();
-  if (restore) restoreFocus(prevTarget);
+  const el = prevEl, target = prevTarget;
+  prevEl = null;
+  prevTarget = null;
+  if (restore) restoreFocus(el, target);
   return true;
 }
 
@@ -412,8 +443,9 @@ export async function showSources() {
     let sources = lastSources && lastSourcesHost === hostID ? lastSources : null;
     if (!sources) {
       const res = await apiFor(hostID).activity(buildQuery({ limit: 1 }));
+      if (activeHostID() !== hostID) return;
       sources = res.sources || {};
-      if (res.sources && activeHostID() === hostID) {
+      if (res.sources) {
         lastSources = res.sources;
         lastSourcesHost = hostID;
       }

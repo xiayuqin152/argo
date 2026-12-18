@@ -753,7 +753,13 @@ function activity(ws, terminals = agentTerminals()) {
 }
 // FT63-04: terminals a dead ptyd left in another workspace (restore.js reads
 // them all); the current workspace has the restore bar instead.
-const restoreWaiting = (ws) => (ws.id === app.wsId ? 0 : app.restorePending.get(ws.id)?.n || 0);
+const restoreWaiting = (ws, hostID = activeHostID(), focused = hostID === activeHostID()) => {
+  if (focused && ws.id === app.wsId) return 0;
+  const map = typeof app.restorePending?.bound === 'function'
+    ? app.restorePending.bound(hostID)
+    : (focused ? app.restorePending : null);
+  return map?.get(ws.id)?.n || 0;
+};
 // Project rows only raise what needs the user; totals live on the workspace rows.
 function projectBadge(a) {
   return a.waiting ? h('span.needs-you', String(a.waiting), h('span.ny-word', ' 等你回答')) : a.errors ? statusEl('error', { sm: true }) : null;
@@ -1408,7 +1414,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         focused && ws.id === app.wsId && !filtering ? sshDrops() : null,
         // FT30-01: the row's operation badge (git status, current workspace only).
         focused && ws.id === app.wsId ? opsOf(app.git, ws.roots.map((r) => r.path)).map((x) => [x.root, opText(x.op)]) : null,
-        focused && ws.id === app.wsId ? sparseRoots(app.git, ws.roots.map((r) => r.path)) : null, restoreWaiting(ws)]);
+        focused && ws.id === app.wsId ? sparseRoots(app.git, ws.roots.map((r) => r.path)) : null, restoreWaiting(ws, hostID, focused)]);
     }
     const headKey = shown.some((d) => d.key === null)
       ? null
@@ -1461,7 +1467,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       // 2026-11: a partial (sparse) checkout is named on the workspace card.
       // app.git holds the roots whose status was read (the tree's rows).
       const sparse = focused && ws.id === app.wsId ? sparseRoots(app.git, ws.roots.map((r) => r.path)) : [];
-      const toRestore = restoreWaiting(ws);
+      const toRestore = restoreWaiting(ws, hostID, focused);
       const wsDirectoryName = basename(ws.path) || ws.path;
       const cardRows = [];
       const working = sessionMode ? items.filter(it => { const ind = itemInd(it); return ind === 'working' || ind === 'background'; }).length : 0;
@@ -1860,7 +1866,7 @@ function agentMenu(x, y, ws, item, title) {
     // restart per menu.
     card && !card.hookFailure ? restartItem(card) : null,
     card?.hookFailure ? { label: RESTART_LABEL, icon: 'refresh', title: HOOK_FAILURE_TEXT, onClick: () => there(() => bus.emit('agent-restart-keep', item.run)) } : null,
-    ...(answerable(card) ? answerMenuItems({ run: item.run, ws: ws.id, terminal: item.terminalId, ctx: item.context }) : []),
+    ...(answerable(card) ? answerMenuItems({ run: item.run, hostID: ws.hostID || activeHostID(), ws: ws.id, crossWorkspace: ws.id !== app.wsId, terminal: item.terminalId, ctx: item.context }) : []),
     { label: '重命名…', icon: 'edit', onClick: () => renameAgentRow(item, card, title) },
     // UN-L: the row's plan chip is not a Tab stop; this is its keyboard way in.
     plan ? { label: `查看计划（${chipText(plan)}）`, icon: 'task', onClick: () => openPlan(['row:' + item.run], () => liveCard(item.run)?.plan) } : null,

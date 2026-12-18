@@ -125,7 +125,7 @@ export function connectUiEvents(wsId, h) {
       if (m?.type !== 'ui' || typeof m.id !== 'string' || typeof m.op !== 'string') return;
       // WF-08: a one-way notice (no receipt, no workspace switch): an Agent
       // answered a review note; review.js marks that Agent's pane head.
-      if (m.op === 'review.replied') { if (str(m.run) && str(m.note)) bus.emit('review-replied', { run: m.run, note: m.note, repo: m.repo || '', path: m.path || '', line: posInt(m.line) }); return; }
+      if (m.op === 'review.replied') { if (str(m.run) && str(m.note)) bus.emit('review-replied', { hostID, ws: m.ws || '', run: m.run, note: m.note, repo: m.repo || '', path: m.path || '', line: posInt(m.line) }); return; }
       handle(m, hostID);
     },
   });

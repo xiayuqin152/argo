@@ -70,7 +70,7 @@ import { sshDrop, stillDropped, reconnectInput, dropText, latestCommand } from '
 import { stripPasteMarkers, pasteDecision, pasteGuard, pasteLarge, pasteMatchesSelection, referenceFor, pickTarget, findPathTokens, findUrls, resolveTermPath } from './linkage.js';
 import { handleTerminalLink, isHttpUrl, terminalLinkHint, isLoopbackUrl, remoteLinkHint, remotePathHint } from './link-actions.js';
 import { optionForcesSelection, selectDragHint } from './term-select.js';
-import { openTabSearch } from './tabsearch.js';
+import { openTabSearch, tabSearchOpen, closeTabSearch } from './tabsearch.js';
 import { inNativeShell, terminalSignal, writeClipboardText, clipboardImage, canAskClipboardImage } from './bridge.js';
 import { parseOsc52, osc52Accepted, isControlV, InputHold, clipboardImageFile, pastedImages, tooManyImagesText, unsupportedImagesText } from './clip-model.js';
 import { terminalSignalMessage, commandDoneMessage, answersProgramStatus, PROGRAM_STATUS_REPLY, osc7Dir } from './termsignal-model.js';
@@ -855,7 +855,7 @@ class TerminalPane {
     this.scopeBtn = h('button.pane-scope', { type: 'button', title: '切换工作区', onclick: () => bus.emit('run', 'switchContext') });
     this.changeBtn = h('button.pane-link', { type: 'button', hidden: true,
       title: `查看会话涉及的文件或工作区未提交改动 (${shortcutOf('reviewAgent')})`,
-      onclick: () => bus.emit('agent-review', { run: this.agent?.run, terminal: this.id, cwd: this.info.cwdNow || this.info.cwd }) }, icon('diff'), h('span', '文件改动'));
+      onclick: () => bus.emit('agent-review', { hostID: this.hostID, ws: this.ws, ctx: this.ctx, run: this.agent?.run, terminal: this.id, cwd: this.info.cwdNow || this.info.cwd }) }, icon('diff'), h('span', '文件改动'));
     this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '查看子代理和任务', 'aria-label': '查看子代理和任务', onclick: () => bus.emit('show-delegates', { terminal: this.id, intent: beginNavigation() }) }, '子代理');
     this.moreBtn = h('button.icon-btn.pane-more', { type: 'button', hidden: true, title: '会话操作', 'aria-label': '会话操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
       onclick: (e) => openPaneMenu(this, e.currentTarget) }, icon('more'));
@@ -919,7 +919,7 @@ class TerminalPane {
     this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.stopChip, this._chipAnchor, this.cacheEl, this.usageEl, this.checkEl, this.scopeBtn, this.changeBtn, this.membersBtn,
         this._actsEl, this.moreBtn, this.closeBtn);
     this.mountPanePlugins();
-    this.el = h('div.pane.pane-term', { dataset: { pane: this.key, term: this.id } },
+    this.el = h('div.pane.pane-term', { dataset: { pane: this.key, term: this.id, ...(this.hostID ? { host: this.hostID } : {}), ...(this.ws ? { ws: this.ws } : {}) } },
       this.head, this.sshEl, this.host, this.banner);
     this.el.addEventListener('mousedown', (e) => {
       const target = e.target?.closest ? e.target : e.target?.parentElement;
@@ -4575,7 +4575,7 @@ export function initTerminals(area) {
   tabsEl.addEventListener('pointerleave', () => tabsEl.style.removeProperty('--tab-w'));
   addBtn = h('button.tab-new', { type: 'button', title: `新建终端、浏览器或 Agent (${shortcutOf('newTerminal')})；按住 ${isMac ? 'Option' : 'Alt'} 点击可选任意根目录`, 'aria-label': '新建终端、浏览器或 Agent', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
     onclick: (e) => openAddMenu(e.currentTarget, { any: e.altKey }) }, icon('plus'));
-  moreBtn = h('button.tab-more', { type: 'button', hidden: true, title: '更多标签', 'aria-label': '更多标签', 'aria-haspopup': 'menu', onclick: (e) => openMoreTabs(e.currentTarget) }, icon('chevronDown'));
+  moreBtn = h('button.tab-more', { type: 'button', hidden: true, title: '更多标签', 'aria-label': '更多标签', 'aria-haspopup': 'menu', onclick: (e) => { if (tabSearchOpen()) closeTabSearch(true); else openMoreTabs(e.currentTarget); } }, icon('chevronDown'));
   const reader = h('button.reader-open', { type: 'button', 'aria-pressed': 'false',
     oncontextmenu: e => {
       e.preventDefault();
