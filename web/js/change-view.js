@@ -88,8 +88,11 @@ class ChangeView {
     this.content = h('div.change-content', this.nav, this.detail);
     this.body = h('div.change-body', this.bar, this.summary, this.notice, this.content);
   }
-  current() {
+  inActiveScope() {
     return this.source.hostID === activeHostID() && this.source.ws === app.wsId && this.source.ctx === app.ui.ctx;
+  }
+  current() {
+    return typeof this.source.valid === 'function' ? Boolean(this.source.valid()) : this.inActiveScope();
   }
   show(title, load) {
     if (!this.current()) return;
@@ -102,6 +105,14 @@ class ChangeView {
         this.dialog = ctl;
         ctl.box.classList.add('change-dialog');
         for (const event of ['host', 'workspace', 'context']) off.push(bus.on(event, closeOnSwitch));
+        off.push(bus.on('hosts-removed', (ids) => {
+          if (Array.isArray(ids) && ids.includes(this.source.hostID)) this.dialog.close(null, { restoreFocus: false });
+        }));
+        off.push(bus.on('terminal-disposed', (ev) => {
+          if (this.source.terminal && ev?.hostID === this.source.hostID && ev?.id === this.source.terminal) {
+            this.dialog.close(null, { restoreFocus: false });
+          }
+        }));
         load();
       },
       onDispose: () => {
@@ -169,8 +180,27 @@ class ChangeView {
     this.fileRead?.abort();
     const open = file.open && file.status !== 'D' ? (line = 0) => {
       if (!this.current()) return;
+      const target = {
+        hostID: this.source.hostID,
+        ws: this.source.ws,
+        ctx: this.source.ctx,
+        terminal: this.source.terminal,
+        path: file.absolute || file.path,
+        line,
+      };
       this.dialog.close(null, { restoreFocus: false });
-      void openLocalPath({ ...this.source, path: file.absolute || file.path, line });
+      if (this.inActiveScope()) {
+        void openLocalPath(target);
+        return;
+      }
+      bus.emit('open-in-workspace', {
+        hostID: target.hostID,
+        ws: target.ws,
+        ctx: target.ctx || null,
+        then: () => {
+          if (target.hostID === activeHostID() && target.ws === app.wsId) void openLocalPath(target);
+        },
+      });
     } : null;
     const header = h('div.change-file-head', h('div.change-path',
       h('bdi', file.oldPath ? `${file.oldPath} → ${file.path}` : file.path),

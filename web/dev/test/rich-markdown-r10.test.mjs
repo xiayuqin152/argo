@@ -160,3 +160,51 @@ test('F06: mermaidLibrary awaits ensureMediaKey before creating script, cleans f
   assert.equal(await mermaidLibrary(), fakeMermaid);
   assert.equal(scripts.length, 2);
 });
+
+test('v120: RichMarkdownEditor avoids synchronous view.focus() on async prompt commands and ignores IME keys in menuKey', () => {
+  const classStart = source.indexOf('export class RichMarkdownEditor {');
+  const classSrc = source.slice(classStart).replace('export class ', 'class ');
+  const ctx = vm.createContext({
+    schema: richSchema,
+    safeDestination,
+    promptDialog: () => new Promise(() => {}),
+    toast() {},
+    setTimeout,
+    clearTimeout,
+    document: { removeEventListener() {}, body: { append() {} } },
+    TextSelection: { near: (x) => x },
+    h: () => ({ append() {}, remove() {}, querySelectorAll: () => [], style: {} }),
+  });
+  const RichMarkdownEditor = vm.runInContext(`(${classSrc})`, ctx);
+  const editor = Object.create(RichMarkdownEditor.prototype);
+  editor.destroyed = false;
+  let focusCalls = 0;
+  editor.view = {
+    isDestroyed: false,
+    focus() { focusCalls++; },
+    dispatch() {},
+    state: { tr: { delete() { return this; } }, selection: { from: 0, to: 0 } },
+  };
+
+  // 1. pickMenu on async command (returns Promise) must NOT steal focus synchronously:
+  editor.menu = { remove() {} };
+  editor.slash = null;
+  editor.menuIndex = 0;
+  editor.menuCommands = [{ label: '链接', run: () => editor.link() }];
+  editor.pickMenu();
+  assert.equal(focusCalls, 0, 'async prompt command does not steal focus onto ProseMirror while promptDialog is open');
+
+  // Synchronous command DOES focus ProseMirror:
+  editor.menu = { remove() {} };
+  editor.menuCommands = [{ label: '加粗', run: () => true }];
+  editor.pickMenu();
+  assert.equal(focusCalls, 1, 'synchronous command focuses ProseMirror');
+
+  // 2. menuKey ignores IME composition events:
+  editor.menu = { remove() {} };
+  editor.menuIndex = 0;
+  editor.menuCommands = [{ label: '正文', run: () => { throw new Error('must not run during IME'); } }];
+  assert.equal(editor.menuKey({ key: 'Enter', isComposing: true, preventDefault() { throw new Error('no preventDefault'); } }), false);
+  assert.equal(editor.menuKey({ key: 'Escape', keyCode: 229, preventDefault() { throw new Error('no preventDefault'); } }), false);
+});
+

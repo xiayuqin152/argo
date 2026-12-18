@@ -2543,7 +2543,11 @@ export class AgentChat {
             try {
               const { openTurnChanges } = await import('./change-view.js');
               if (!button.isConnected || !this.sameSession(context)) return;
-              openTurnChanges(button._changes, { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id });
+              const hostID = this.p.hostID, ws = this.p.ws, ctx = this.p.ctx, terminal = this.p.id;
+              openTurnChanges(button._changes, {
+                hostID, ws, ctx, terminal,
+                valid: () => !this.disposed && !this.p.released && (this.p.floating || (hostID === activeHostID() && ws === app.wsId && ctx === app.ui.ctx)),
+              });
             } catch (error) { toast(error.message, 'err'); }
           },
         }, icon('file'), h('span.chat-changes-label'), h('span.change-counts'), icon('chevron'));
