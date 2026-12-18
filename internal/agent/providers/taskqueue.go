@@ -811,11 +811,11 @@ func drainTasksLocked(ctx context.Context, tasks []TaskMeta) (*TaskMeta, time.Ti
 	now := time.Now()
 	active := activeTasks(tasks, now)
 	byID := make(map[string]TaskMeta, len(tasks))
-	checking := map[string]string{} // directory → task whose Argo check runs there
+	var checking []checkClaim // tasks whose unsettled Argo check holds an overlapping checkout
 	for _, t := range tasks {
 		byID[t.ID] = t
-		if t.Ended() && HasCheck(t) && !CheckSettled(t) {
-			checking[filepath.Clean(t.Workdir)] = t.ID
+		if t.Ended() && !(t.Worktree != nil && t.Worktree.RemovedAt != nil) && HasCheck(t) && !CheckSettled(t) {
+			checking = append(checking, newCheckClaim(t))
 		}
 	}
 	sort.SliceStable(queued, func(i, j int) bool {
@@ -870,8 +870,10 @@ func drainTasksLocked(ctx context.Context, tasks []TaskMeta) (*TaskMeta, time.Ti
 		}
 		// A check must not share its checkout with a new CLI round (BG55-02);
 		// the check's runner drains the queue when it ends.
-		if id := checking[filepath.Clean(t.Workdir)]; reason == "" && id != "" {
-			reason, message = QueueCheck, "等任务 "+id+" 的 Argo 复核结束"
+		if reason == "" {
+			if id := matchingCheckClaim(checking, t); id != "" {
+				reason, message = QueueCheck, "等任务 "+id+" 的 Argo 复核结束"
+			}
 		}
 		// Every queued task is checked, even after the global limit is
 		// reached, so each one records why it waits. A per-CLI limit may

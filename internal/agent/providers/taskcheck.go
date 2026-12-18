@@ -240,14 +240,18 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 				// The readable records still decide; the broken ones are reported.
 				fmt.Fprintln(os.Stderr, "argo task: confirm check: unreadable task records:", err)
 			}
+			checkRoot := taskCheckRoot(t)
 			for _, o := range tasks {
-				if o.ID == t.ID || !sameCheckWorkdir(o.Workdir, t.Workdir) {
+				if o.ID == t.ID || o.Worktree != nil && o.Worktree.RemovedAt != nil {
 					continue
 				}
 				if o.Ended() {
-					if CheckInProgress(o) {
-						return refuse("任务 %s 的复核正在同一目录排队或运行，等它结束后再复核", o.ID)
+					if !CheckInProgress(o) || !checkRootOverlapsTask(checkRoot, o) {
+						continue
 					}
+					return refuse("任务 %s 的复核正在同一目录排队或运行，等它结束后再复核", o.ID)
+				}
+				if !checkRootOverlapsTask(checkRoot, o) {
 					continue
 				}
 				if o.Status == TaskQueued {
@@ -289,13 +293,6 @@ func checkConfirmLockTarget(t TaskMeta) string {
 		return t.Worktree.Repo
 	}
 	return t.Workdir
-}
-
-func sameCheckWorkdir(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	return filepath.Clean(a) == filepath.Clean(b) || SameSessionDir(a, b)
 }
 
 // RunConfirmedCheck is `loomd task _check <id>`: the check a user confirmed.

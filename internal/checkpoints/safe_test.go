@@ -1,6 +1,7 @@
 package checkpoints
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"os"
@@ -664,5 +665,57 @@ func TestSeedIndexRemovesTempDestOnLockRace(t *testing.T) {
 	}
 	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("seedIndex left copied temp dest behind on index.lock race: %v", err)
+	}
+}
+
+func TestSnapshotAllowBusyFalseReturnsBusyOnSeedIndexLockRace(t *testing.T) {
+	f := newFixture(t, Options{})
+	repo := f.repos[0]
+	gitDir := filepath.Join(repo, ".git")
+	idxPath := filepath.Join(gitDir, "index")
+	origIdx, err := os.ReadFile(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(idxPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(idxPath, 0600); err != nil {
+		_ = os.WriteFile(idxPath, origIdx, 0600)
+		t.Skipf("mkfifo: %v", err)
+	}
+	defer func() {
+		_ = os.Remove(filepath.Join(gitDir, "index.lock"))
+		_ = os.Remove(idxPath)
+		_ = os.WriteFile(idxPath, origIdx, 0600)
+	}()
+
+	writerDone := make(chan error, 1)
+	go func() {
+		w, err := os.OpenFile(idxPath, os.O_WRONLY, 0)
+		if err != nil {
+			writerDone <- err
+			return
+		}
+		_, werr := w.Write(origIdx)
+		// Create index.lock after gitx.BusyReason passed and while seedIndex is copying.
+		lerr := os.WriteFile(filepath.Join(gitDir, "index.lock"), []byte("lock"), 0600)
+		cerr := w.Close()
+		if werr != nil {
+			writerDone <- werr
+		} else if lerr != nil {
+			writerDone <- lerr
+		} else {
+			writerDone <- cerr
+		}
+	}()
+
+	_, err = f.svc.snapshot(context.Background(), repo, false)
+	if werr := <-writerDone; werr != nil {
+		t.Fatal(werr)
+	}
+	var busy *busyError
+	if !errors.As(err, &busy) || !strings.Contains(busy.Reason, "index.lock") {
+		t.Fatalf("snapshot(allowBusy=false) on seedIndex lock race = %v, want *busyError mentioning index.lock", err)
 	}
 }

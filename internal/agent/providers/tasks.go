@@ -1241,7 +1241,6 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 		return TaskMeta{}, err
 	}
 	var role Role
-	var superseded []string // queued checks this continuation cancels once sent (BG217-01)
 	if spec.Role != "" && !spec.Resume {
 		var err error
 		role, err = FindRole(spec.Role)
@@ -1384,21 +1383,10 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 		if err := checkReusableWorktree(worktree); err != nil {
 			return TaskMeta{}, err
 		}
-		// send/--again must not edit the checkout while this race member's
-		// --check command is still running there.
-		if superseded, err = checkWorktreeChecksIdle(worktree.Path, spec.TaskID); err != nil {
-			return TaskMeta{}, err
-		}
 		workdir = worktree.Path
 	}
 	if err := checkTaskProfile(p, workdir, spec.Autonomy); err != nil {
 		return TaskMeta{}, err
-	}
-	if worktree == nil && (spec.Prev != "" || spec.Again != "") {
-		// The same rule for a continuation in an ordinary checkout.
-		if superseded, err = checkWorktreeChecksIdle(workdir, spec.TaskID); err != nil {
-			return TaskMeta{}, err
-		}
 	}
 	// A new worktree does not exist yet; its repository holds the default.
 	checkRepo := workdir
@@ -1557,11 +1545,30 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 				return fmt.Errorf("task %s is not the latest execution of its family%s", orig.ID, hint)
 			}
 		}
+		// Serialize active --check exclusion inside withQueueLock before
+		// creating the task directory: continuations refuse with
+		// ErrCheckRunning (while superseding same-family queued checks only
+		// after publish); new and adopted tasks overlapping an active or
+		// queued check wait in the queue with QueueCheck (BG55-02).
+		var superseded []string // queued checks this continuation cancels once sent (BG217-01)
+		checkHoldID := ""
+		if spec.ReuseWorktree != nil || spec.Prev != "" || spec.Again != "" {
+			if superseded, err = checkWorktreeChecksIdleTasks(tasks, t, spec.TaskID); err != nil {
+				return err
+			}
+			if err := supersededChecksQueued(superseded); err != nil {
+				return err
+			}
+		} else {
+			checkHoldID = activeCheckForTask(tasks, t)
+		}
 		// Decide before the record exists: a load that cannot be read is an
 		// error for the caller, not a failed task.
 		admit := admission{limits: limits}
 		if len(t.After) == 0 {
-			if t.QueueReason, t.QueueMessage, err = admit.hold(context.Background(), activeTasks(tasks, time.Now()), t); err != nil {
+			if checkHoldID != "" {
+				t.QueueReason, t.QueueMessage = QueueCheck, "等任务 "+checkHoldID+" 的 Argo 复核结束"
+			} else if t.QueueReason, t.QueueMessage, err = admit.hold(context.Background(), activeTasks(tasks, time.Now()), t); err != nil {
 				return err
 			}
 		}
@@ -1572,6 +1579,13 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 		if err != nil {
 			return err
 		}
+		persisted := false
+		defer func() {
+			if !persisted {
+				_ = os.RemoveAll(dir)
+				t.ID, t.TaskID = "", spec.TaskID
+			}
+		}()
 		t.ID = id
 		if t.TaskID == "" {
 			t.TaskID = id
@@ -1579,20 +1593,19 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 		if err := os.WriteFile(filepath.Join(dir, "prompt.md"), []byte(spec.Prompt), 0600); err != nil {
 			return err
 		}
-		if err := supersededChecksQueued(superseded); err != nil {
-			return err
-		}
 		if len(t.After) > 0 || t.QueueReason != "" {
 			t.Status = TaskQueued
 			if err := writeTask(t); err != nil {
 				return err
 			}
+			persisted = true
 			cancelSupersededChecks(superseded)
 			return nil
 		}
 		if err := writeTask(t); err != nil {
 			return err
 		}
+		persisted = true
 		if t, err = spawnTaskRunner(t); err != nil {
 			return err
 		}

@@ -278,9 +278,14 @@ func copyIndexFile(from, to string, allowMissing bool) error {
 	}
 	_, err = io.Copy(dst, src)
 	if err = errors.Join(err, dst.Close()); err != nil {
+		os.Remove(to)
 		return err
 	}
-	return keepIndexTime(src, to)
+	if err := keepIndexTime(src, to); err != nil {
+		os.Remove(to)
+		return err
+	}
+	return nil
 }
 
 // IndexReadEnv keeps incidental writes by Git out of a preview's repository.

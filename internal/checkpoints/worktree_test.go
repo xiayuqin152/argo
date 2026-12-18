@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"loom/internal/gitx"
+	"loom/internal/workspace"
 )
 
 // RV-01/RV-07: the review's snapshot holds tracked changes and untracked,
@@ -804,6 +805,132 @@ func TestSnapshotLinkedWorktreeSparseCheckout(t *testing.T) {
 				if sparseEntries := gitRun(t, wt, "ls-files", "--sparse"); !strings.Contains(sparseEntries, "other/") {
 					t.Fatalf("real sparse-index collapsed entry other/ was expanded: %q", sparseEntries)
 				}
+			}
+		})
+	}
+}
+
+func TestSnapshotPreservesSparseAndForceTrackedIgnoredWhenIndexLocked(t *testing.T) {
+	for _, sparseIndex := range []bool{false, true} {
+		name := "cone"
+		if sparseIndex {
+			name = "sparse-index"
+		}
+		t.Run(name, func(t *testing.T) {
+			base := t.TempDir()
+			t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+			repo := filepath.Join(base, "repo")
+			initRepo(t, repo, map[string]string{
+				"dir1/a.txt": "a\n",
+				"dir2/b.txt": "b\n",
+				".gitignore": "*.gen\n",
+			})
+			writeFile(t, filepath.Join(repo, "foo.gen"), "generated\n")
+			gitRun(t, repo, "add", "-f", "foo.gen")
+			gitRun(t, repo, "commit", "-qm", "force-track ignored")
+
+			ctx := context.Background()
+			wt := filepath.Join(base, "wt")
+			if sparseIndex {
+				gitRun(t, repo, "worktree", "add", "-q", "--no-checkout", "-b", "feat-lock-"+name, wt, "HEAD")
+				gitRun(t, wt, "sparse-checkout", "init", "--cone", "--sparse-index")
+				gitRun(t, wt, "sparse-checkout", "set", "dir1")
+				gitRun(t, wt, "checkout", "-q", "HEAD")
+			} else {
+				if err := gitx.AddWorktree(ctx, repo, wt, []string{"-b", "feat-lock-" + name, wt, "HEAD"}, []string{"dir1"}); err != nil {
+					t.Fatalf("AddWorktree: %v", err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(wt, "dir2", "b.txt")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("dir2/b.txt should be outside sparse checkout: %v", err)
+			}
+
+			// Create a clean checkpoint before index.lock appears, so CompareCheckpoint can run while locked.
+			store := workspace.OpenAt(filepath.Join(base, "workspaces.json"))
+			_, ws, err := store.CreateProject("sparse-lock", wt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc, err := New(Options{Store: store})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.Close()
+			res, err := svc.Create(ws.ID, TriggerManual, "clean", "")
+			if err != nil {
+				t.Fatalf("Create before lock: %v", err)
+			}
+
+			// Simulate an active/stale index.lock.
+			wtGitDir := gitRun(t, wt, "rev-parse", "--absolute-git-dir")
+			lockPath := filepath.Join(wtGitDir, "index.lock")
+			if err := os.WriteFile(lockPath, []byte("lock"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(lockPath)
+
+			// 1) WorktreeCommit must preserve out-of-cone dir2/b.txt and force-tracked foo.gen.
+			c, _, err := WorktreeCommit(ctx, wt, 0, nil)
+			if err != nil {
+				t.Fatalf("WorktreeCommit under index.lock: %v", err)
+			}
+			if diff := gitRun(t, wt, "diff-tree", "-r", "--name-status", "--no-renames", "HEAD", c); diff != "" {
+				t.Fatalf("WorktreeCommit under index.lock dropped tracked files:\n%s", diff)
+			}
+
+			// 2) WorktreeCommitPair must also preserve them.
+			baseC, overC, _, baseErr, overErr := WorktreeCommitPair(ctx, wt, 0, nil)
+			if baseErr != nil || overErr != nil {
+				t.Fatalf("WorktreeCommitPair under index.lock: baseErr=%v overErr=%v", baseErr, overErr)
+			}
+			if diff := gitRun(t, wt, "diff-tree", "-r", "--name-status", "--no-renames", "HEAD", baseC); diff != "" {
+				t.Fatalf("WorktreeCommitPair base under index.lock dropped tracked files:\n%s", diff)
+			}
+			if baseC != overC {
+				t.Fatalf("WorktreeCommitPair without override diverged: %s != %s", baseC, overC)
+			}
+
+			// 3) snapshot(allowBusy=true) preserves snap.Tree while leaving snap.Index empty.
+			snap, err := svc.snapshot(ctx, wt, true)
+			if err != nil {
+				t.Fatalf("snapshot(allowBusy=true) under index.lock: %v", err)
+			}
+			if snap.Index != "" {
+				t.Fatalf("snap.Index = %q under index.lock, want empty", snap.Index)
+			}
+			if diff := gitRun(t, wt, "diff-tree", "-r", "--name-status", "--no-renames", "HEAD", snap.Tree); diff != "" {
+				t.Fatalf("snapshot(allowBusy=true) under index.lock dropped tracked files:\n%s", diff)
+			}
+
+			// 4) CompareCheckpoint must not skip on index.lock and must not mark tracked files deleted.
+			cmp, err := svc.CompareCheckpoint(ws.ID, res.Checkpoint.ID, wt)
+			if err != nil {
+				t.Fatalf("CompareCheckpoint under index.lock: %v", err)
+			}
+			if diff := gitRun(t, wt, "diff-tree", "-r", "--name-status", "--no-renames", cmp.BaseCommit, cmp.HeadCommit); diff != "" {
+				t.Fatalf("CompareCheckpoint under index.lock dropped tracked files:\n%s", diff)
+			}
+
+			// 5) Fail closed when .git/index exists as a non-regular unreadable path (never fall back to empty index).
+			idxPath := filepath.Join(wtGitDir, "index")
+			origIdx := mustReadBytes(t, idxPath)
+			if err := os.Remove(idxPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(idxPath, 0700); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				_ = os.Remove(idxPath)
+				_ = os.WriteFile(idxPath, origIdx, 0600)
+			}()
+			if _, err := svc.snapshot(ctx, wt, true); err == nil {
+				t.Fatal("snapshot(allowBusy=true) succeeded on unreadable directory index; want fail-closed error")
+			}
+			os.Remove(lockPath)
+			if _, err := svc.snapshot(ctx, wt, false); err == nil {
+				t.Fatal("snapshot(allowBusy=false) succeeded on unreadable directory index; want fail-closed error")
 			}
 		})
 	}

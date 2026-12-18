@@ -799,11 +799,30 @@ func worktreeScanRoot(args []string) error {
 		return usageError(errors.New("usage: argo worktree scan-root list|add|remove [<dir>] [--project ID]"))
 	}
 	action := args[0]
+	switch action {
+	case "-h", "--help", "help":
+		fmt.Print(worktreeHelp)
+		return nil
+	case "list", "ls", "add", "remove", "rm":
+	default:
+		return usageError(fmt.Errorf("unknown scan-root action %q; use list, add or remove", action))
+	}
 	f := flag.NewFlagSet("worktree scan-root", flag.ContinueOnError)
 	project := f.String("project", "", "project id")
 	asJSON := f.Bool("json", false, "print as JSON")
-	if err := parseCommand(f, args[1:]); err != nil {
+	pos, err := parseInterspersed(f, args[1:])
+	if err != nil {
 		return err
+	}
+	switch action {
+	case "list", "ls":
+		if len(pos) != 0 {
+			return usageError(errors.New("usage: argo worktree scan-root list [--project ID] [--json]"))
+		}
+	case "add", "remove", "rm":
+		if len(pos) != 1 {
+			return usageError(errors.New("usage: argo worktree scan-root add|remove <目录> [--project ID]"))
+		}
 	}
 	store, err := workspace.Open()
 	if err != nil {
@@ -817,9 +836,6 @@ func worktreeScanRoot(args []string) error {
 	}
 	switch action {
 	case "list", "ls":
-		if f.NArg() != 0 {
-			return usageError(errors.New("usage: argo worktree scan-root list [--project ID] [--json]"))
-		}
 		roots, err := cliScanRoots(store, id)
 		if err != nil {
 			return worktreeErr(err)
@@ -837,10 +853,7 @@ func worktreeScanRoot(args []string) error {
 		}
 		return nil
 	case "add", "remove", "rm":
-		if f.NArg() != 1 {
-			return usageError(errors.New("usage: argo worktree scan-root add|remove <目录> [--project ID]"))
-		}
-		path, err := filepath.Abs(f.Arg(0))
+		path, err := filepath.Abs(pos[0])
 		if err != nil {
 			return usageError(err)
 		}

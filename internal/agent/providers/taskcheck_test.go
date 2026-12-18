@@ -695,3 +695,242 @@ func TestConfirmTaskCheckRefusesRemovedOrMissingWorktree(t *testing.T) {
 		t.Fatalf("refused ConfirmTaskCheck spawned runner: %v", err)
 	}
 }
+
+func TestStartTaskSpecHoldsNewAndAdoptedTasksDuringActiveCheck(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	taskTestScript(t, filepath.Join(dir, "dscc"), "cat")
+	repo := newGitRepo(t)
+	sub := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	repoLink := filepath.Join(t.TempDir(), "repo-link")
+	if err := os.Symlink(repo, repoLink); err != nil {
+		t.Fatal(err)
+	}
+	wt := filepath.Join(t.TempDir(), "adopted-wt")
+	gitFixture(t, repo, "worktree", "add", "-q", "-b", "feat/adopt-check", wt)
+
+	done := time.Now().UTC()
+	// A settled check whose directory vanished must never trigger errors.
+	writeTaskFixture(t, TaskMeta{
+		ID: "settled-gone", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: filepath.Join(dir, "vanished-dir"), Status: TaskDone, Created: done, Finished: &done,
+		Outcome: OutcomeReportedDone,
+		CheckSpec: &TaskCheckSpec{Command: "true", Source: CheckSourceTask},
+		Check:     &TaskCheck{Command: "true", State: checkPassed, Started: done, Finished: &done},
+	}, "p")
+
+	// Running check on repo root.
+	writeTaskFixture(t, TaskMeta{
+		ID: "chk-repo", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: repo, Status: TaskDone, Created: done, Finished: &done,
+		Outcome: OutcomeReportedDone, RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid()),
+		CheckSpec: &TaskCheckSpec{Command: "make test", Source: CheckSourceTask},
+		Check:     &TaskCheck{Command: "make test", State: checkRunning, Started: done},
+	}, "p")
+
+	ranMarker := filepath.Join(dir, "writer-ran")
+	runner := taskTestScript(t, filepath.Join(dir, "runner"), "touch "+ranMarker+"\nexit 0")
+
+	// Brand-new writer tasks targeting repo, repo/sub, or a symlink alias must be held with QueueCheck.
+	for _, tc := range []struct {
+		name    string
+		workdir string
+	}{
+		{"exact", repo},
+		{"subdir", sub},
+		{"symlink", repoLink},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, err := StartTaskSpec(TaskSpec{
+				CLI: "dscc", Autonomy: AutonomyShell, Workdir: tc.workdir, Prompt: "write " + tc.name,
+			}, runner)
+			if err != nil {
+				t.Fatalf("StartTaskSpec(%s): %v", tc.name, err)
+			}
+			t.Cleanup(func() { os.RemoveAll(mustTaskDir(t, task.ID)) })
+			if task.Status != TaskQueued || task.QueueReason != QueueCheck {
+				t.Fatalf("StartTaskSpec(%s) = status %q reason %q, want queued/check", tc.name, task.Status, task.QueueReason)
+			}
+			if err := DrainQueue(); err != nil {
+				t.Fatalf("DrainQueue(%s): %v", tc.name, err)
+			}
+			if fresh := mustRead(t, task.ID); fresh.Status != TaskQueued || fresh.QueueReason != QueueCheck {
+				t.Fatalf("after DrainQueue(%s) = status %q reason %q, want queued/check", tc.name, fresh.Status, fresh.QueueReason)
+			}
+			if _, err := os.Stat(ranMarker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("writer runner executed concurrently with active check (%s): %v", tc.name, err)
+			}
+		})
+	}
+
+	// Queued (not yet started) check in linked worktree wt must also hold --adopt-worktree.
+	queuedAt := done
+	writeTaskFixture(t, TaskMeta{
+		ID: "chk-wt", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: wt, Status: TaskDone, Created: done, Finished: &done,
+		Outcome: OutcomeReportedDone, RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid()),
+		CheckSpec: &TaskCheckSpec{Command: "make test", Source: CheckSourceTask},
+		Check:     &TaskCheck{Command: "make test", State: checkRunning, Queued: &queuedAt},
+	}, "p")
+	adopted, err := StartTaskSpec(TaskSpec{
+		CLI: "dscc", Autonomy: AutonomyShell, Workdir: wt, AdoptWorktree: true, Prompt: "adopt work",
+	}, runner)
+	if err != nil {
+		t.Fatalf("StartTaskSpec(--adopt-worktree): %v", err)
+	}
+	if adopted.Status != TaskQueued || adopted.QueueReason != QueueCheck {
+		t.Fatalf("--adopt-worktree during queued check = status %q reason %q, want queued/check", adopted.Status, adopted.QueueReason)
+	}
+	if _, err := os.Stat(ranMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("adopted writer executed concurrently with queued check: %v", err)
+	}
+
+	// Once wt's check settles, DrainQueue starts the adopted task.
+	if _, err := updateTask("chk-wt", func(m *TaskMeta) bool { m.Check.State = checkPassed; return true }); err != nil {
+		t.Fatal(err)
+	}
+	if err := DrainQueue(); err != nil {
+		t.Fatalf("DrainQueue after check settled: %v", err)
+	}
+	awaitTaskCondition(t, func() bool {
+		_, err := os.Stat(ranMarker)
+		return err == nil
+	})
+}
+
+func TestContinuationSerializedWithConfirmCheckAndNoLeakedTaskDir(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_TASK_TEST_RUNNER", "1")
+	t.Setenv("TASK_TEST_EXECUTABLE", binary)
+	taskTestScript(t, filepath.Join(dir, "dscc"), "cat")
+	repo := newGitRepo(t)
+	sub := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	done := time.Now().UTC()
+	const command = "true"
+
+	// Overlapping subdir continuation must be refused with ErrCheckRunning and leak no task dir.
+	writeTaskFixture(t, TaskMeta{
+		ID: "orig-sub", TaskID: "orig-sub", ProtocolVersion: TaskProtocolVersion,
+		CLI: "dscc", Engine: "claude", Profile: "DeepSeek CC", Autonomy: AutonomyFull,
+		Workdir: sub, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+	}, "work in sub")
+	writeTaskFixture(t, TaskMeta{
+		ID: "chk-root", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: repo, Status: TaskDone, Created: done, Finished: &done,
+		Outcome: OutcomeReportedDone, RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid()),
+		CheckSpec: &TaskCheckSpec{Command: command, Source: CheckSourceTask},
+		Check:     &TaskCheck{Command: command, State: checkRunning, Started: done},
+	}, "root check")
+
+	tasksDir, err := TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	countDirs := func() map[string]bool {
+		entries, err := os.ReadDir(tasksDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for _, e := range entries {
+			if e.IsDir() {
+				out[e.Name()] = true
+			}
+		}
+		return out
+	}
+	beforeDirs := countDirs()
+	if _, err := AgainTask("orig-sub", TaskSpec{AutoLimit: -1}, "/bin/true"); !errors.Is(err, ErrCheckRunning) {
+		t.Fatalf("AgainTask in subdir during root check = %v, want ErrCheckRunning", err)
+	}
+	if after := countDirs(); len(after) != len(beforeDirs) {
+		t.Fatalf("failed continuation leaked task directory: before=%v after=%v", beforeDirs, after)
+	}
+	os.RemoveAll(mustTaskDir(t, "chk-root"))
+	os.RemoveAll(mustTaskDir(t, "orig-sub"))
+
+	// Race ConfirmTaskCheck vs AgainTask in a non-worktree checkout:
+	// withQueueLock must serialize them so exactly one wins and no orphan dir is leaked.
+	plain := t.TempDir()
+	writeTaskFixture(t, TaskMeta{
+		ID: "race-orig", TaskID: "race-orig", ProtocolVersion: TaskProtocolVersion,
+		CLI: "dscc", Engine: "claude", Profile: "DeepSeek CC", Autonomy: AutonomyWorkspace,
+		Workdir: plain, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+		CheckSpec:    &TaskCheckSpec{Command: command, Source: CheckSourceRepo},
+		Coordination: &TaskCoordination{Messages: []TaskMessage{}, NativeComplete: true},
+		Report:       &TaskReport{Status: "done", Summary: "ok", Verified: []VerifiedStep{{Cmd: command, OK: true}}},
+	}, "initial prompt")
+
+	gate := testisolate.NewGate(t)
+	checkRunner := taskTestScript(t, filepath.Join(dir, "check-runner"),
+		gate.Command()+" || exit $?\n"+`exec "$TASK_TEST_EXECUTABLE" -test.run='^TestTaskRunnerProcess$' -- "$@"`)
+	contRunner := taskTestScript(t, filepath.Join(dir, "cont-runner"),
+		gate.Command()+" || exit $?\nexit 0")
+
+	type againRes struct {
+		meta TaskMeta
+		err  error
+	}
+	start := make(chan struct{})
+	confirmCh := make(chan error, 1)
+	againCh := make(chan againRes, 1)
+	go func() {
+		<-start
+		_, err := ConfirmTaskCheck("race-orig", command, checkRunner)
+		confirmCh <- err
+	}()
+	go func() {
+		<-start
+		m, err := AgainTask("race-orig", TaskSpec{AutoLimit: -1}, contRunner)
+		againCh <- againRes{meta: m, err: err}
+	}()
+	close(start)
+	confirmErr := <-confirmCh
+	again := <-againCh
+	gate.Release()
+
+	switch {
+	case confirmErr == nil && errors.Is(again.err, ErrCheckRunning):
+		// ConfirmTaskCheck won; AgainTask saw the active check under withQueueLock.
+		awaitTaskCondition(t, func() bool {
+			m := mustRead(t, "race-orig")
+			return m.Check != nil && CheckSettled(m) && !taskRunnerAlive(m)
+		})
+	case again.err == nil && errors.Is(confirmErr, ErrCheckNotConfirmable):
+		// AgainTask won; ConfirmTaskCheck saw the running/queued continuation under withQueueLock.
+		awaitTaskCondition(t, func() bool {
+			return !taskRunnerAlive(mustRead(t, again.meta.ID))
+		})
+	default:
+		t.Fatalf("ConfirmTaskCheck vs AgainTask not mutually exclusive: confirmErr=%v againErr=%v", confirmErr, again.err)
+	}
+
+	// Verify no orphaned task directory without meta.json exists under TasksDir.
+	entries, err := os.ReadDir(tasksDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(tasksDir, e.Name(), "meta.json")); err != nil {
+			t.Fatalf("orphaned task dir without meta.json: %s (%v)", e.Name(), err)
+		}
+	}
+}
