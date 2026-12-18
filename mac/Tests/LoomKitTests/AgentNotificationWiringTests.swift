@@ -263,7 +263,20 @@ final class AgentNotificationWiringTests: XCTestCase {
                         "socket?.cancel(with: .goingAway, reason: nil); socket = nil", "ping?.invalidate(); ping = nil"] {
             XCTAssertTrue(pause.contains(cleanup), cleanup)
         }
-        XCTAssertTrue(host.contains("func stop() { pause(); client.close() }"))
+        let stop = try LoomSource.slice(host, from: "    func stop() {", to: "    func refreshSnapshot()")
+        for line in ["guard !stopped else { return }", "stopped = true", "linkAvailable = false",
+                     "onChange = nil", "onSnapshot = nil",
+                     "recovery.onExternalRestart = nil", "recovery.needsRound = { false }",
+                     "pause()", "client.close()"] {
+            XCTAssertTrue(stop.contains(line), line)
+        }
+        let detachRestart = try XCTUnwrap(stop.range(of: "recovery.onExternalRestart = nil")).lowerBound
+        let detachNeeds = try XCTUnwrap(stop.range(of: "recovery.needsRound = { false }")).lowerBound
+        let pauseCall = try XCTUnwrap(stop.range(of: "pause()")).lowerBound
+        let closeCall = try XCTUnwrap(stop.range(of: "client.close()")).lowerBound
+        XCTAssertLessThan(detachRestart, pauseCall)
+        XCTAssertLessThan(detachNeeds, pauseCall)
+        XCTAssertLessThan(pauseCall, closeCall)
         XCTAssertTrue(host.contains("Timer(timeInterval: 15, repeats: true) { [weak self] _ in"))
         XCTAssertTrue(host.contains("RunLoop.main.add(timer, forMode: .common)"))
         XCTAssertTrue(host.contains("stream = Task { [weak self] in await self?.listen(gen) }"))
