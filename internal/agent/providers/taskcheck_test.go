@@ -403,3 +403,295 @@ func TestCheckHoldsTheCheckout(t *testing.T) {
 		t.Fatal("still held after the check")
 	}
 }
+
+func TestConfirmTaskCheckSerializesWithWorktreeAndQueueLocks(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	repo := newGitRepo(t)
+	wtRoot := filepath.Join(t.TempDir(), "argo-worktrees")
+	plan, err := planTaskWorktree(repo, "feat/check-lock", "HEAD", wtRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTaskWorktree(plan); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "runner-invoked")
+	runner := taskTestScript(t, filepath.Join(dir, "runner"), "touch "+marker+"\nexit 0")
+	const command = "true"
+	done := time.Now().UTC()
+
+	writeConfirmable := func(id string, wt *TaskWorktree) {
+		t.Helper()
+		writeTaskFixture(t, TaskMeta{
+			ID: id, CLI: "dscc", Engine: "claude", Autonomy: AutonomyWorkspace,
+			Workdir: plan.Path, WriteRoot: plan.Path, Worktree: wt,
+			Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+			CheckSpec:    &TaskCheckSpec{Command: command, Source: CheckSourceRepo},
+			Coordination: &TaskCoordination{Messages: []TaskMessage{}, NativeComplete: true},
+			Report:       &TaskReport{Status: "done", Summary: "ok", Verified: []VerifiedStep{{Cmd: command, OK: true}}},
+		}, "p")
+	}
+
+	// 1) ConfirmTaskCheck must block on LockWorktreeMutation and re-read under the lock.
+	wtCopy := *plan
+	writeConfirmable("lock-wt", &wtCopy)
+	unlock, err := LockWorktreeMutation(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type confirmRes struct {
+		meta TaskMeta
+		err  error
+	}
+	ch := make(chan confirmRes, 1)
+	go func() {
+		m, err := ConfirmTaskCheck("lock-wt", command, runner)
+		ch <- confirmRes{m, err}
+	}()
+	select {
+	case got := <-ch:
+		unlock()
+		t.Fatalf("ConfirmTaskCheck bypassed LockWorktreeMutation: %+v %v", got.meta, got.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// Simulate worktree removal completing while LockWorktreeMutation is held.
+	removedAt := time.Now().UTC()
+	if _, err := updateTask("lock-wt", func(m *TaskMeta) bool {
+		m.Worktree.RemovedAt = &removedAt
+		return true
+	}); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+	if got := <-ch; !errors.Is(got.err, ErrCheckNotConfirmable) {
+		t.Fatalf("ConfirmTaskCheck after worktree removal under lock: %+v %v", got.meta, got.err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused ConfirmTaskCheck spawned runner: %v", err)
+	}
+
+	// 2) ConfirmTaskCheck must block on withQueueLock and observe tasks published under it.
+	wtCopy2 := *plan
+	writeConfirmable("lock-q", &wtCopy2)
+	release, err := lockQueue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch2 := make(chan confirmRes, 1)
+	go func() {
+		m, err := ConfirmTaskCheck("lock-q", command, runner)
+		ch2 <- confirmRes{m, err}
+	}()
+	select {
+	case got := <-ch2:
+		release()
+		t.Fatalf("ConfirmTaskCheck bypassed withQueueLock: %+v %v", got.meta, got.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// Simulate StartTaskSpec publishing a queued task in the same checkout under withQueueLock.
+	writeTaskFixture(t, TaskMeta{
+		ID: "queued-sibling", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: plan.Path, WriteRoot: plan.Path, Status: TaskQueued, Created: time.Now().UTC(), Outcome: OutcomeRunning,
+	}, "p")
+	release()
+	if got := <-ch2; !errors.Is(got.err, ErrCheckNotConfirmable) {
+		t.Fatalf("ConfirmTaskCheck did not observe queued task published under queue lock: %+v %v", got.meta, got.err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused ConfirmTaskCheck spawned runner: %v", err)
+	}
+}
+
+func TestConfirmTaskCheckRefusesActiveCheckAndSymlinkAlias(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_TASK_TEST_RUNNER", "1")
+	t.Setenv("TASK_TEST_EXECUTABLE", binary)
+
+	realWorkdir := filepath.Join(dir, "checkout")
+	if err := os.MkdirAll(realWorkdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	linkWorkdir := filepath.Join(dir, "checkout-link")
+	if err := os.Symlink(realWorkdir, linkWorkdir); err != nil {
+		t.Fatal(err)
+	}
+
+	hold := testisolate.NewGate(t)
+	runner := taskTestScript(t, filepath.Join(dir, "runner"),
+		hold.Command()+" || exit $?\n"+`exec "$TASK_TEST_EXECUTABLE" -test.run='^TestTaskRunnerProcess$' -- "$@"`)
+	const command = "true"
+	done := time.Now().UTC()
+
+	writeEnded := func(id, wd string, edit func(*TaskMeta)) {
+		t.Helper()
+		m := TaskMeta{
+			ID: id, CLI: "dscc", Engine: "claude", Autonomy: AutonomyWorkspace,
+			Workdir: wd, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+			CheckSpec:    &TaskCheckSpec{Command: command, Source: CheckSourceRepo},
+			Coordination: &TaskCoordination{Messages: []TaskMessage{}, NativeComplete: true},
+			Report:       &TaskReport{Status: "done", Summary: "ok", Verified: []VerifiedStep{{Cmd: command, OK: true}}},
+		}
+		if edit != nil {
+			edit(&m)
+		}
+		writeTaskFixture(t, m, "p")
+	}
+
+	// Sequential check-vs-check across symlinked workdir alias.
+	writeEnded("chk-1", realWorkdir, nil)
+	writeEnded("chk-2", linkWorkdir, nil)
+	if _, err := ConfirmTaskCheck("chk-1", command, runner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfirmTaskCheck("chk-2", command, runner); !errors.Is(err, ErrCheckNotConfirmable) {
+		t.Fatalf("expected ErrCheckNotConfirmable while sibling check chk-1 is in progress, got: %v", err)
+	}
+	hold.Release()
+	awaitTaskCondition(t, func() bool {
+		m := mustRead(t, "chk-1")
+		return m.Check != nil && CheckSettled(m) && !taskRunnerAlive(m)
+	})
+	// Once chk-1 has settled, chk-2 can be confirmed cleanly.
+	if _, err := ConfirmTaskCheck("chk-2", command, runner); err != nil {
+		t.Fatalf("expected chk-2 to confirm after chk-1 settled, got: %v", err)
+	}
+	awaitTaskCondition(t, func() bool {
+		m := mustRead(t, "chk-2")
+		return m.Check != nil && CheckSettled(m) && !taskRunnerAlive(m)
+	})
+
+	// Automatic (full-autonomy) check in progress on an ended task also blocks confirmation.
+	writeEnded("auto-chk", realWorkdir, func(m *TaskMeta) {
+		m.Autonomy = AutonomyFull
+		m.CheckSpec = &TaskCheckSpec{Command: command, Source: CheckSourceTask}
+		m.Check = &TaskCheck{Command: command, State: checkRunning, Started: done}
+		m.RunnerPID, m.RunnerStart = os.Getpid(), ProcessStart(os.Getpid())
+	})
+	writeEnded("chk-3", linkWorkdir, nil)
+	if _, err := ConfirmTaskCheck("chk-3", command, runner); !errors.Is(err, ErrCheckNotConfirmable) {
+		t.Fatalf("expected ErrCheckNotConfirmable while automatic check auto-chk is running, got: %v", err)
+	}
+	os.RemoveAll(mustTaskDir(t, "auto-chk"))
+
+	// Concurrent ConfirmTaskCheck calls for two ended tasks in the same checkout:
+	// exactly one wins and the other is refused with ErrCheckNotConfirmable.
+	concGate := testisolate.NewGate(t)
+	concRunner := taskTestScript(t, filepath.Join(dir, "conc-runner"),
+		concGate.Command()+" || exit $?\n"+`exec "$TASK_TEST_EXECUTABLE" -test.run='^TestTaskRunnerProcess$' -- "$@"`)
+	writeEnded("conc-1", realWorkdir, nil)
+	writeEnded("conc-2", linkWorkdir, nil)
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	for _, id := range []string{"conc-1", "conc-2"} {
+		id := id
+		go func() {
+			<-start
+			_, err := ConfirmTaskCheck(id, command, concRunner)
+			errs <- err
+		}()
+	}
+	close(start)
+	e1, e2 := <-errs, <-errs
+	concGate.Release()
+	wins, refused := 0, 0
+	for _, e := range []error{e1, e2} {
+		switch {
+		case e == nil:
+			wins++
+		case errors.Is(e, ErrCheckNotConfirmable):
+			refused++
+		default:
+			t.Fatalf("unexpected concurrent ConfirmTaskCheck error: %v", e)
+		}
+	}
+	if wins != 1 || refused != 1 {
+		t.Fatalf("concurrent ConfirmTaskCheck: wins=%d refused=%d (e1=%v e2=%v)", wins, refused, e1, e2)
+	}
+	for _, id := range []string{"conc-1", "conc-2"} {
+		if m := mustRead(t, id); m.CheckSpec.ConfirmedAt != nil {
+			awaitTaskCondition(t, func() bool {
+				cur := mustRead(t, id)
+				return cur.Check != nil && CheckSettled(cur) && !taskRunnerAlive(cur)
+			})
+		}
+	}
+}
+
+func TestConfirmTaskCheckRefusesRemovedOrMissingWorktree(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	repo := newGitRepo(t)
+	wtRoot := filepath.Join(t.TempDir(), "argo-worktrees")
+	plan, err := planTaskWorktree(repo, "feat/check-removed", "HEAD", wtRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTaskWorktree(plan); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "runner-invoked")
+	runner := taskTestScript(t, filepath.Join(dir, "runner"), "touch "+marker+"\nexit 0")
+	const command = "true"
+	done := time.Now().UTC()
+
+	writeCase := func(id, wd string, wt *TaskWorktree) {
+		t.Helper()
+		writeTaskFixture(t, TaskMeta{
+			ID: id, CLI: "dscc", Engine: "claude", Autonomy: AutonomyWorkspace,
+			Workdir: wd, Worktree: wt, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+			CheckSpec:    &TaskCheckSpec{Command: command, Source: CheckSourceRepo},
+			Coordination: &TaskCoordination{Messages: []TaskMessage{}, NativeComplete: true},
+			Report:       &TaskReport{Status: "done", Summary: "ok", Verified: []VerifiedStep{{Cmd: command, OK: true}}},
+		}, "p")
+	}
+
+	// Case 1: RemovedAt != nil while the path still exists (reused/recreated directory).
+	removedAt := time.Now().UTC()
+	wtRemovedReused := *plan
+	wtRemovedReused.RemovedAt = &removedAt
+	writeCase("wt-removed-reused", plan.Path, &wtRemovedReused)
+	if _, err := ConfirmTaskCheck("wt-removed-reused", command, runner); !errors.Is(err, ErrCheckNotConfirmable) {
+		t.Fatalf("removed worktree at reused path: got %v, want ErrCheckNotConfirmable", err)
+	}
+	if m := mustRead(t, "wt-removed-reused"); m.CheckSpec.ConfirmedAt != nil {
+		t.Fatalf("refused check mutated ConfirmedAt: %+v", m.CheckSpec)
+	}
+
+	// Case 2: RemovedAt != nil and the directory is deleted from disk (must return 409, not ENOENT).
+	gitFixture(t, repo, "worktree", "remove", "--force", plan.Path)
+	writeCase("wt-removed-gone", plan.Path, &wtRemovedReused)
+	if _, err := ConfirmTaskCheck("wt-removed-gone", command, runner); !errors.Is(err, ErrCheckNotConfirmable) {
+		t.Fatalf("removed worktree deleted from disk: got %v, want ErrCheckNotConfirmable", err)
+	}
+
+	// Case 3: Worktree record has RemovedAt == nil, but the worktree directory was deleted externally.
+	wtMissing := *plan
+	writeCase("wt-missing", plan.Path, &wtMissing)
+	if _, err := ConfirmTaskCheck("wt-missing", command, runner); !errors.Is(err, ErrCheckNotConfirmable) {
+		t.Fatalf("externally deleted worktree: got %v, want ErrCheckNotConfirmable", err)
+	}
+
+	// Case 4: Ordinary non-worktree task whose Workdir no longer exists.
+	missingDir := filepath.Join(dir, "deleted-workdir")
+	writeCase("plain-missing", missingDir, nil)
+	if _, err := ConfirmTaskCheck("plain-missing", command, runner); !errors.Is(err, ErrCheckNotConfirmable) {
+		t.Fatalf("deleted non-worktree workdir: got %v, want ErrCheckNotConfirmable", err)
+	}
+
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused ConfirmTaskCheck spawned runner: %v", err)
+	}
+}
