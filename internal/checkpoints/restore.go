@@ -465,9 +465,59 @@ func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, err
 	for _, d := range r.SkippedDirs {
 		skipDir(d, "创建检查点时超过未跟踪总量上限，未被记录，无法恢复，也不会被删除")
 	}
+	rp.Staged = []StagedChange{}
+	var rawStaged []StagedChange
+	if r.Index == "" || snap.Index == "" {
+		rp.IndexUnknown = true
+	} else if r.Index != snap.Index {
+		rawStaged, err = s.stagedChanges(ctx, r.Path, r.Index, snap.Index, snap.Head, sc)
+		if err != nil {
+			return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
+		}
+	}
+	candidateRels := make([]string, 0, len(fields)/2+len(rawStaged))
+	for i := 0; i+1 < len(fields); i += 2 {
+		if sc.has(fields[i+1]) {
+			candidateRels = append(candidateRels, fields[i+1])
+		}
+	}
+	for _, c := range rawStaged {
+		candidateRels = append(candidateRels, c.Rel)
+	}
+	skipWT, sparseExcluded, err := s.absentSparseState(ctx, r.Path, snap.GitDir, snap.CommonDir, r.Tree, candidateRels)
+	if err != nil {
+		return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
+	}
+	var deletedSparse []string
+	if len(sparseExcluded) > 0 {
+		for i := 0; i+1 < len(fields); i += 2 {
+			if fields[i] == "D" && sc.has(fields[i+1]) && sparseExcluded[fields[i+1]] {
+				deletedSparse = append(deletedSparse, fields[i+1])
+			}
+		}
+	}
+	var cpWorktreeChanged map[string]bool
+	if len(deletedSparse) > 0 {
+		base := r.Index
+		if base == "" {
+			base = r.Head
+		}
+		cpWorktreeChanged, err = s.checkpointTreeDiffPaths(ctx, r.Path, base, r.Tree, deletedSparse)
+		if err != nil {
+			return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
+		}
+	}
 	for i := 0; i+1 < len(fields); i += 2 {
 		status, name := fields[i], fields[i+1]
 		if !sc.has(name) {
+			continue
+		}
+		// Absent out-of-cone sparse-checkout entries must neither appear as
+		// phantom deletions nor be materialized onto disk outside the cone.
+		if skipWT[name] {
+			continue
+		}
+		if status == "D" && sparseExcluded[name] && !cpWorktreeChanged[name] {
 			continue
 		}
 		// The invariant: a restore may only touch paths whose current
@@ -491,6 +541,12 @@ func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, err
 			rp.Rewrite = append(rp.Rewrite, change)
 		}
 	}
+	for _, c := range rawStaged {
+		if !c.Carried && (skipWT[c.Rel] || sparseExcluded[c.Rel]) {
+			continue
+		}
+		rp.Staged = append(rp.Staged, c)
+	}
 	for _, s := range skipped {
 		rp.Skipped = append(rp.Skipped, s)
 	}
@@ -503,16 +559,6 @@ func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, err
 			return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
 		}
 		rp.Head.Ahead = ahead
-	}
-	rp.Staged = []StagedChange{}
-	if r.Index == "" || snap.Index == "" {
-		rp.IndexUnknown = true
-	} else if r.Index != snap.Index {
-		staged, err := s.stagedChanges(ctx, r.Path, r.Index, snap.Index, snap.Head, sc)
-		if err != nil {
-			return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
-		}
-		rp.Staged = staged
 	}
 	return rp, nil
 }
@@ -956,9 +1002,10 @@ func (s *Service) Restore(wsID, cpID, repo string, selected []string, opts Resto
 	// The index reset is computed against what the pre-restore checkpoint
 	// recorded, so exactly the replaced entries can be undone from it.
 	var unstage map[string][]FileChange
+	var absentSparseByRepo map[string]map[string]bool
 	var unconfirmed []Failure
 	if resetIndex {
-		if unstage, err = s.indexResets(context.Background(), plan, pre.Checkpoint); err != nil {
+		if unstage, absentSparseByRepo, err = s.indexResets(context.Background(), plan, pre.Checkpoint); err != nil {
 			return RestoreResult{}, fmt.Errorf("无法核对恢复前检查点的暂存区，已取消恢复：%w", err)
 		}
 		// The index may still change between the check above and the
@@ -1019,7 +1066,7 @@ func (s *Service) Restore(wsID, cpID, repo string, selected []string, opts Resto
 	}
 	res.Rewritten, res.Deleted, res.Failed = s.restoreRepos(context.Background(), plan.Repos)
 	if resetIndex {
-		res.Unstaged, res.Failed = s.resetIndex(context.Background(), plan, unstage, res.Failed)
+		res.Unstaged, res.Failed = s.resetIndex(context.Background(), plan, unstage, absentSparseByRepo, res.Failed)
 		res.Failed = append(res.Failed, unconfirmed...)
 	}
 	return res, nil
@@ -1057,44 +1104,57 @@ func stagedMismatch(plan Plan, confirmed map[StagedRef]bool) string {
 }
 
 // indexResets lists, per repository, the index entries that differ between
-// the pre-restore checkpoint's recorded index and the target checkpoint's.
-func (s *Service) indexResets(ctx context.Context, plan Plan, pre Checkpoint) (map[string][]FileChange, error) {
-	preIndex := map[string]string{}
+// the pre-restore checkpoint's recorded index and the target checkpoint's,
+// applying the same absent non-carried sparse filter as planRepo. It also
+// returns the kept paths that are absent out-of-cone so resetIndex can restore
+// their CE_SKIP_WORKTREE bits after `git restore --staged`.
+func (s *Service) indexResets(ctx context.Context, plan Plan, pre Checkpoint) (map[string][]FileChange, map[string]map[string]bool, error) {
+	preRepo := map[string]Repo{}
 	for _, r := range pre.Repos {
-		preIndex[r.Path] = r.Index
+		preRepo[r.Path] = r
 	}
 	out := map[string][]FileChange{}
+	absentSparseByRepo := map[string]map[string]bool{}
 	for _, rp := range plan.Repos {
 		if len(rp.Staged) == 0 {
 			continue
 		}
-		cur, cp := preIndex[rp.Path], rp.target.Index
+		before := preRepo[rp.Path]
+		cur, cp := before.Index, rp.target.Index
 		if cur == "" || cp == "" {
-			return nil, fmt.Errorf("%w：仓库 %s 的暂存区未被恢复前检查点记录", ErrUnsafe, rp.Name)
+			return nil, nil, fmt.Errorf("%w：仓库 %s 的暂存区未被恢复前检查点记录", ErrUnsafe, rp.Name)
 		}
 		if cur == cp {
 			continue
 		}
-		changes, err := s.stagedChanges(ctx, rp.Path, cp, cur, "", plan.scopes[rp.Path])
+		changes, err := s.stagedChanges(ctx, rp.Path, cp, cur, before.Head, plan.scopes[rp.Path])
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		for _, c := range changes {
+		gitDir, commonDir, _ := gitx.Dirs(rp.Path)
+		kept, absentSparse, err := s.filterStagedSparse(ctx, rp.Path, gitDir, commonDir, cp, changes)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(absentSparse) > 0 {
+			absentSparseByRepo[rp.Path] = absentSparse
+		}
+		for _, c := range kept {
 			out[rp.Path] = append(out[rp.Path], c.FileChange)
 		}
 	}
-	return out, nil
+	return out, absentSparseByRepo, nil
 }
 
 // restoreStagedOne resets one index entry (the per-file fallback).
 func (s *Service) restoreStagedOne(ctx context.Context, repo, source, rel string) error {
-	_, err := s.git(ctx, repo, nil, nil, "restore", "--source="+source, "--staged", "--", literalSpec(rel))
+	_, err := s.git(ctx, repo, nil, nil, "restore", "--source="+source, "--staged", "--ignore-skip-worktree-bits", "--", literalSpec(rel))
 	return err
 }
 
 // resetIndex sets the listed index entries to the checkpoint's staged tree:
 // `git restore --staged` only writes the index (no work tree, HEAD or branch).
-func (s *Service) resetIndex(ctx context.Context, plan Plan, unstage map[string][]FileChange, failures []Failure) ([]FileChange, []Failure) {
+func (s *Service) resetIndex(ctx context.Context, plan Plan, unstage map[string][]FileChange, absentSparseByRepo map[string]map[string]bool, failures []Failure) ([]FileChange, []Failure) {
 	var done []FileChange
 	for _, r := range plan.Checkpoint.Repos {
 		files := unstage[r.Path]
@@ -1106,16 +1166,21 @@ func (s *Service) resetIndex(ctx context.Context, plan Plan, unstage map[string]
 			input.WriteString(literalSpec(f.Rel))
 			input.WriteByte(0)
 		}
-		if _, err := s.git(ctx, r.Path, nil, input.Bytes(), "restore", "--source="+r.Index, "--staged", "--pathspec-from-file=-", "--pathspec-file-nul"); err == nil {
-			done = append(done, files...)
-			continue
-		}
-		for _, f := range files {
-			if err := s.restoreStagedOne(ctx, r.Path, r.Index, f.Rel); err != nil {
-				failures = append(failures, Failure{Repo: r.Root, Path: f.Path, Rel: f.Rel, Err: err.Error(), Index: true})
-			} else {
-				done = append(done, f)
+		var repoDone []FileChange
+		if _, err := s.git(ctx, r.Path, nil, input.Bytes(), "restore", "--source="+r.Index, "--staged", "--ignore-skip-worktree-bits", "--pathspec-from-file=-", "--pathspec-file-nul"); err == nil {
+			repoDone = files
+		} else {
+			for _, f := range files {
+				if err := s.restoreStagedOne(ctx, r.Path, r.Index, f.Rel); err != nil {
+					failures = append(failures, Failure{Repo: r.Root, Path: f.Path, Rel: f.Rel, Err: err.Error(), Index: true})
+				} else {
+					repoDone = append(repoDone, f)
+				}
 			}
+		}
+		done = append(done, repoDone...)
+		if skipFails := s.reapplySkipWorktree(ctx, r.Path, r.Root, repoDone, absentSparseByRepo[r.Path]); len(skipFails) > 0 {
+			failures = append(failures, skipFails...)
 		}
 	}
 	return done, failures

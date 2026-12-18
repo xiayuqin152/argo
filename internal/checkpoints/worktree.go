@@ -386,13 +386,28 @@ func WorktreeIndex(ctx context.Context, repo string, maxFileSize int64) (index s
 		return "", nil, err
 	}
 	if len(picked.Untracked) > 0 {
+		// Git 2.39 `add -N` does not expand collapsed sparse-directory entries
+		// before inserting an out-of-cone intent-to-add path, which corrupts a
+		// sparse-index copy. Expand the private index first when sparse rules
+		// are present; real .git/index and objects stay untouched via env.
+		if gitDir, _, ok := gitx.Dirs(repo); ok {
+			if _, serr := os.Stat(filepath.Join(gitDir, "info", "sparse-checkout")); serr == nil {
+				if _, ierr := os.Stat(idx); ierr == nil {
+					expand := gitx.WithoutHooks("-c", "core.splitIndex=false", "-c", "index.sparse=false", "update-index", "--index-info")
+					if _, err := s.git(ctx, repo, env, []byte{}, expand...); err != nil {
+						done()
+						return "", nil, err
+					}
+				}
+			}
+		}
 		var spec bytes.Buffer
 		for _, rel := range picked.Untracked {
 			spec.WriteString(rel + "\x00")
 		}
 		// The private index also needs untracked files outside the cone.
-		args := gitx.WithoutHooks("--literal-pathspecs", "-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false",
-			"add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul")
+		args := gitx.WithoutHooks("--literal-pathspecs", "-c", "core.splitIndex=false",
+			"add", "--sparse", "-N", "--pathspec-from-file=-", "--pathspec-file-nul")
 		if _, err := s.git(ctx, repo, env, spec.Bytes(), args...); err != nil {
 			done()
 			return "", nil, err

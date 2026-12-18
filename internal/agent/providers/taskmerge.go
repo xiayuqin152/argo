@@ -2,7 +2,9 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,10 +16,100 @@ import (
 // worker branches in its own checkout of the repository (for example
 // integrate/argo-next), not in the main checkout.
 
+func mergeTaskOverlapsTarget(t TaskMeta, canonTarget string) (writeOverlap bool, addDir string, checkOverlap bool) {
+	if t.Worktree != nil && t.Worktree.RemovedAt != nil {
+		return false, "", false
+	}
+	if !t.Ended() {
+		if t.Autonomy != AutonomyReadonly {
+			if pathsOverlap(taskCheckRoot(t), canonTarget) {
+				writeOverlap = true
+			} else {
+				for _, dir := range t.AddDirs {
+					if pathsOverlap(checkCheckoutRoot(dir, ""), canonTarget) {
+						addDir = dir
+						break
+					}
+				}
+			}
+		}
+		if HasCheck(t) && pathsOverlap(taskCheckRoot(t), canonTarget) {
+			checkOverlap = true
+		}
+		return writeOverlap, addDir, checkOverlap
+	}
+	if CheckInProgress(t) && pathsOverlap(taskCheckRoot(t), canonTarget) {
+		checkOverlap = true
+	}
+	return false, "", checkOverlap
+}
+
+// mergeTargetBusyReason reports why merging into target is currently unsafe
+// (a live overlapping writer task, a live --add-dir writer, or an unsettled
+// Argo --check), returning "" when target is idle. Non-ended overlapping tasks
+// are refreshed so dead/crashed tasks do not permanently wedge merges.
+func mergeTargetBusyReason(target string, tasks []TaskMeta) string {
+	canonTarget := checkCheckoutRoot(target, "")
+	if canonTarget == "" {
+		canonTarget = filepath.Clean(target)
+	}
+	for _, t := range tasks {
+		writeOverlap, addDir, checkOverlap := mergeTaskOverlapsTarget(t, canonTarget)
+		if !writeOverlap && addDir == "" && !checkOverlap {
+			continue
+		}
+		if !t.Ended() && t.Status != TaskQueued {
+			if fresh, err := RefreshTask(t.ID); err == nil {
+				t = fresh
+			} else if errors.Is(err, os.ErrNotExist) {
+				continue
+			} else {
+				var incomplete taskCleanupIncompleteError
+				if errors.As(err, &incomplete) && !fresh.Ended() {
+					t = fresh
+				}
+			}
+			if t.Worktree != nil && t.Worktree.RemovedAt != nil {
+				continue
+			}
+		}
+		if !t.Ended() {
+			if t.Autonomy == AutonomyReadonly {
+				continue
+			}
+			if writeOverlap {
+				return fmt.Sprintf("目标 %s 正被任务 %s（%s）写入，等它结束再合并", target, t.ID, t.Status)
+			}
+			if addDir != "" {
+				return fmt.Sprintf("目标 %s 在运行中任务 %s（%s）的附加目录 %s 里，等它结束再合并", target, t.ID, t.Status, addDir)
+			}
+			continue
+		}
+		if CheckInProgress(t) && pathsOverlap(taskCheckRoot(t), canonTarget) {
+			if checkQueued(t.Check) {
+				return fmt.Sprintf("目标 %s 中任务 %s 的复核还在排队，等它结束或取消后再合并", target, t.ID)
+			}
+			return fmt.Sprintf("目标 %s 中任务 %s 的检查还在运行，等它结束后再合并", target, t.ID)
+		}
+	}
+	return ""
+}
+
+func checkMergeTargetBusy(target string, tasks []TaskMeta) error {
+	if reason := mergeTargetBusyReason(target, tasks); reason != "" {
+		return raceConflict("%s", reason)
+	}
+	return nil
+}
+
 // checkMergeInto verifies that into is a checkout of repo's repository on a
-// branch, clean, and not the workdir of an unfinished writer task. It
+// branch, clean, and free of live writer tasks or unsettled Argo --checks. It
 // returns the checkout's top level and branch.
 func checkMergeInto(repo, into string) (string, string, error) {
+	return checkMergeIntoWith(repo, into, ListTasks)
+}
+
+func checkMergeIntoWith(repo, into string, loadTasks func() ([]TaskMeta, error)) (string, string, error) {
 	abs, err := filepath.Abs(into)
 	if err != nil {
 		return "", "", err
@@ -52,15 +144,15 @@ func checkMergeInto(repo, into string) (string, string, error) {
 	} else if dirty != "" {
 		return "", "", raceConflict("目标 %s 有未提交改动，先提交或清理", top)
 	}
-	tasks, err := ListTasks()
+	if loadTasks == nil {
+		loadTasks = ListTasks
+	}
+	tasks, err := loadTasks()
 	if err != nil {
 		return "", "", err
 	}
-	for _, t := range tasks {
-		if t.Ended() || t.Autonomy == AutonomyReadonly || t.WriteRoot == "" || !pathsOverlap(t.WriteRoot, top) {
-			continue
-		}
-		return "", "", raceConflict("目标 %s 正被任务 %s（%s）写入，等它结束再合并", top, t.ID, t.Status)
+	if err := checkMergeTargetBusy(top, tasks); err != nil {
+		return "", "", err
 	}
 	return top, branch, nil
 }
