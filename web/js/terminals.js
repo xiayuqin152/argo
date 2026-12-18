@@ -380,7 +380,11 @@ const viewPanes = () => [...new Set([...panes.values(), ...(floating?.pane ? [fl
 export const floatingTerminalState = () => sanitizeFloatingTerminal(floating?.state);
 export const floatTerminal = (id) => floating?.open(panes.get(termKey(id))) || false;
 function carryFloatingLayout() {
-  if (!floating || !app.wsId) return;
+  if (!floating) return;
+  if (!app.wsId) {
+    if (floatingLoaded) app.ui.floatingTerminal = floatingTerminalState();
+    return;
+  }
   if (!floatingLoaded) {
     floatingLoaded = true;
     floating.restore(app.ui.floatingTerminal);
@@ -857,7 +861,7 @@ class TerminalPane {
     this.changeBtn = h('button.pane-link', { type: 'button', hidden: true,
       title: `查看会话涉及的文件或工作区未提交改动 (${shortcutOf('reviewAgent')})`,
       onclick: () => bus.emit('agent-review', { hostID: this.hostID, ws: this.ws, ctx: this.ctx, run: this.agent?.run, terminal: this.id, cwd: this.info.cwdNow || this.info.cwd }) }, icon('diff'), h('span', '文件改动'));
-    this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '查看子代理和任务', 'aria-label': '查看子代理和任务', onclick: () => bus.emit('show-delegates', { terminal: this.id, intent: beginNavigation() }) }, '子代理');
+    this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '查看子代理和任务', 'aria-label': '查看子代理和任务', onclick: () => bus.emit('show-delegates', { hostID: this.hostID, ws: this.ws, ctx: this.ctx, terminal: this.id, intent: beginNavigation() }) }, '子代理');
     this.moreBtn = h('button.icon-btn.pane-more', { type: 'button', hidden: true, title: '会话操作', 'aria-label': '会话操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
       onclick: (e) => openPaneMenu(this, e.currentTarget) }, icon('more'));
     // 拆分窗格头部右侧的小 ×（pane-close.js）；点击就是关闭窗格 ⌘W 的同一个函数。
@@ -4006,6 +4010,7 @@ function onFocus(key) {
   if (isFloating(p)) {
     p.el.classList.add('focused');
     if (p.unread?.()) markSeen(p);
+    bus.emit('terminal-focus', key);
     return;
   }
   const s = spaces.get(p?.ctx);
@@ -4694,6 +4699,7 @@ export function initTerminals(area) {
   floating = new FloatingTerminal({
     save: (state) => { app.ui.floatingTerminal = sanitizeFloatingTerminal(state); saveUiNow(); },
     pin: (p, on) => on ? pool.pin(poolKey(p.id, p.hostID)) : pool.unpin(poolKey(p.id, p.hostID)),
+    visibilityChanged: () => bus.emit('floating-terminal'),
     // 窗格被搬进浮层后原 tabview 里只剩占位：若它正是当前放大窗格则先退出放大，再重算小 × 显隐。
     layoutChanged: () => {
       const p = floating?.pane;
@@ -7099,10 +7105,14 @@ const visibleCache = {
 };
 export function refreshAgentState() {
   const hasVis = typeof visiblePane === 'function' && typeof cur === 'function';
+  const fltRef = typeof floating !== 'undefined' ? floating : null;
   const dedupeTabs = new Set();
-  for (const p of panes.values()) {
+  const list = typeof viewPanes === 'function' ? viewPanes() : [...panes.values(), ...(fltRef?.pane ? [fltRef.pane] : [])];
+  for (const p of new Set(list)) {
     if (!p.update) continue;
-    if (!hasVis || visiblePane(p.key) || p.chat?.active) {
+    const floatOwned = typeof isFloating === 'function' ? isFloating(p) : !!fltRef?.owns?.(p);
+    const vis = floatOwned ? !!fltRef?.visible?.(p) : (!hasVis || visiblePane(p.key));
+    if (vis || p.chat?.active) {
       p._updateDirty = false;
       p.update({ dedupe: false });
       const view = p.el?.closest?.('.term-tabview');
@@ -7115,12 +7125,14 @@ export function refreshAgentState() {
   renderTabs();
   // the focused agent terminal is being looked at: its new output is seen
   const a = document.activeElement?.closest?.('.pane')?.dataset.pane;
-  const fp = a && panes.get(a);
+  const fp = a && ((fltRef?.hasFocus?.() && fltRef.pane?.key === a) ? fltRef.pane : panes.get(a));
   if (fp?.unread?.() && document.hasFocus?.()) markSeen(fp);
   if (document.hasFocus?.() && !document.hidden) {
     const tab = typeof activeTab === 'function' ? activeTab() : null;
     const ap = tab && panes.get(tab.focus || leafKeys(tab.tree)[0]);
     if (ap && ap !== fp && ap.chat?.active && (!hasVis || visiblePane(ap.key)) && ap.unread?.()) markSeen(ap);
+    const flt = fltRef?.pane;
+    if (flt && flt !== fp && flt.chat?.active && fltRef.visible?.(flt) && flt.unread?.()) markSeen(flt);
   }
 }
 export function visiblePane(key) {

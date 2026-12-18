@@ -2478,31 +2478,38 @@ export async function openFocusPicker(ws = app.ws) {
 // A directory removal is two requests around one explicit confirmation. A
 // changed plan closes this dialog and opens the fresh server plan; an ordinary
 // failure stays in place with its error and keyboard focus.
-async function removeProjectDirectory(hostApi, project, path) {
+async function removeProjectDirectory(hostID, hostApi, project, path, alive = () => hostFocused(hostID)) {
   let plan;
   try { plan = await hostApi.projectRootRemovalPlan(project.id, path); }
   catch (e) { return { removed: false, error: e }; }
   for (;;) {
+    if (!alive()) return { removed: false, error: null };
     const text = projectRootRemovalText(plan);
     const err = h('div.error-text', { role: 'alert' });
     const body = h('div.root-removal-plan', ...text.body.map((line) => h('p', line)), err);
+    let ctlRef = null;
+    const offHost = bus.on('host', () => { if (!hostFocused(hostID)) ctlRef?.close?.(null); });
     const buttons = [{ label: text.blocked ? '关闭' : '取消', value: null }];
     if (!text.blocked) buttons.push({ label: text.ok, danger: true, onClick: async (ctl) => {
+      if (!hostFocused(hostID)) { ctl.close(null); return false; }
       const btn = ctl.box.querySelector('footer .btn.danger');
       btn.disabled = true; err.textContent = '';
       try {
-        await whileRemovingRoots([path], () => hostApi.removeProjectRoot(project.id, path, plan.token));
+        await whileRemovingRoots([path], () => hostApi.removeProjectRoot(project.id, path, plan.token), hostID);
         // The registration write succeeded. A view refresh failure is not a
         // reason to retry that write; the next worktrees frame also re-reads.
-        try { await refreshProjectViews(); }
-        catch (e) { toastError('解除登记已保存，但刷新项目目录失败：', e); }
+        if (hostFocused(hostID)) {
+          try { await refreshProjectViews(); }
+          catch (e) { if (hostFocused(hostID)) toastError('解除登记已保存，但刷新项目目录失败：', e); }
+        }
         return true;
       } catch (e) {
         if (e instanceof ApiError && e.status === 409 && e.body?.plan) return { changed: e.body.plan };
-        showError(err, e); return false;
-      } finally { btn.disabled = false; btn.focus(); }
+        if (hostFocused(hostID)) showError(err, e);
+        return false;
+      } finally { btn.disabled = false; if (btn.isConnected) btn.focus(); }
     } });
-    const result = await modal({ title: text.title, body, buttons, center: true });
+    const result = await modal({ title: text.title, body, buttons, center: true, init: (c) => { ctlRef = c; }, onDispose: () => offHost() }).finally(() => offHost());
     if (result?.changed) { plan = result.changed; continue; }
     return { removed: result === true, error: null };
   }
@@ -2538,8 +2545,9 @@ export async function projectDirectories(project) {
           saving = true; err.textContent = '';
           for (const button of $$('button', list)) button.disabled = true;
           add.disabled = true;
-          const outcome = await removeProjectDirectory(hostApi, p, root.path);
+          const outcome = await removeProjectDirectory(hostID, hostApi, p, root.path, () => list.isConnected && hostFocused(hostID));
           saving = false;
+          if (!list.isConnected || !hostFocused(hostID)) return;
           if (outcome.error) showError(err, outcome.error);
           paint();
           const targetRoot = outcome.removed ? nextFocus : root.path;

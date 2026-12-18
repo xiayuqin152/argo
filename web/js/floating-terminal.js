@@ -127,6 +127,7 @@ export class FloatingTerminal {
     if (!this.state.collapsed) { pane.ensureOpen(); pane.refit(); if (focus) pane.focus(); }
     else if (!pane.sock) pane.connect();
     if (chatScroll) pane.chat?.restoreScrollState?.(chatScroll);
+    this.env.visibilityChanged?.();
   }
   open(pane) {
     if (!pane || pane.kind !== 'terminal') return false;
@@ -135,8 +136,8 @@ export class FloatingTerminal {
     this.serial++;
     this.state = { hostID: pane.hostID, ws: pane.ws, id: pane.id, ctx: pane.ctx,
       collapsed: false, rect: floatingRect(null, this.bounds()) };
-    this.attach(pane);
     this.save();
+    this.attach(pane);
     return true;
   }
   async restore(raw) {
@@ -186,6 +187,7 @@ export class FloatingTerminal {
     this.pane?.ensureOpen();
     this.pane?.focus();
     this.save();
+    this.env.visibilityChanged?.();
     return true;
   }
   collapse() {
@@ -195,6 +197,7 @@ export class FloatingTerminal {
     this.paint();
     this.trigger.focus();
     this.save();
+    this.env.visibilityChanged?.();
     return true;
   }
   noteOutput(pane) {
@@ -234,6 +237,7 @@ export class FloatingTerminal {
     this.paint();
     this.save();
     if (focus && (!pane || !pane.host.offsetWidth)) this.env.focus();
+    this.env.visibilityChanged?.();
     return true;
   }
   forget(pane) { if (this.owns(pane)) this.close({ focus: false }); }

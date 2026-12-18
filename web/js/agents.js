@@ -72,8 +72,21 @@ function visibleLists() {
   if (document.visibilityState !== 'visible' || !document.hasFocus()) return { runs: [], terminals: [] };
   const terminals = [];
   for (const t of app.terms.values()) if (t.id && visiblePane('terminal:' + t.id)) terminals.push(t.id);
+  const cards = [...app.agents.values()];
+  const ft = app.ui?.floatingTerminal;
+  if (ft?.id && !ft.collapsed && (!ft.hostID || ft.hostID === activeHostID()) && visiblePane('terminal:' + ft.id)) {
+    if (!terminals.includes(ft.id)) terminals.push(ft.id);
+    if (ft.ws && ft.ws !== app.wsId) {
+      const fPane = paneOf(ft.id, activeHostID());
+      for (const c of app.agentsByWs.get(ft.ws) || []) {
+        if ((c.terminal === ft.id || (fPane?.agent?.run && c.run === fPane.agent.run)) && !cards.some((x) => x.run === c.run)) {
+          cards.push(c);
+        }
+      }
+    }
+  }
   return {
-    runs: visibleRuns(app.agents.values(), (terminal) => visiblePane('terminal:' + terminal), (tab) => tabShown(tab)),
+    runs: visibleRuns(cards, (terminal) => visiblePane('terminal:' + terminal), (tab) => tabShown(tab)),
     terminals: terminals.sort(),
   };
 }
@@ -121,9 +134,9 @@ document.addEventListener('visibilitychange', () => {
 });
 for (const event of ['agents', 'agents-changed', 'terminal-focus', 'terminal-will-focus', 'choose-focus',
                      'context', 'workspace', 'workspace-updated', 'terminals-changed',
-                     'browser-shown', 'pane-zoom']) {
+                     'browser-shown', 'pane-zoom', 'floating-terminal']) {
   bus.on(event, (detail) => {
-    if (event === 'agents' && detail?.wsID && detail.wsID !== app.wsId) return;
+    if (event === 'agents' && detail?.wsID && detail.wsID !== app.wsId && detail.wsID !== app.ui?.floatingTerminal?.ws) return;
     if (event === 'agents' && !detail) updateBadge();
     if (event === 'workspace') closeForeignInspector();
     publishVisible();
@@ -746,10 +759,14 @@ bus.on('code-diff', () => closeDrawer(false));
 
 export function toggleDrawer() {
   if (closeDrawer()) return true;
+  const fp = focusedPane();
+  if (fp?.agent?.run && ((fp.hostID && fp.hostID !== activeHostID()) || (fp.ws && fp.ws !== app.wsId))) {
+    bus.emit('agent-session-view', { run: fp.agent.run, hostID: fp.hostID, ws: fp.ws, ctx: fp.ctx });
+    return true;
+  }
   const ctx = app.ui.ctx;
   const list = [...app.agents.values()];
-  const current = focusedPane()?.agent;
-  const run = current?.run || list.find(a => contextOfRun(a.run) === ctx && a.state === 'waiting')?.run
+  const run = fp?.agent?.run || list.find(a => contextOfRun(a.run) === ctx && a.state === 'waiting')?.run
     || list.find(a => contextOfRun(a.run) === ctx)?.run || list.find(a => a.state === 'waiting')?.run || list[0]?.run;
   if (!run) { toast('当前工作区还没有 Agent', 'warn'); return true; }
   return openDrawer(run);
