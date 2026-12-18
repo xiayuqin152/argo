@@ -209,13 +209,14 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	indexCall := req.Method == "index.def" || req.Method == "index.symbols"
 	browserCall := req.Method == "browser"
 	agentContinue := req.Method == "agent.continue"
-	recoverPeer := cli || uiCall || promote || reviewCall || indexCall || browserCall || agentContinue
+	taskStuckCall := req.Method == "task.stuck"
+	recoverPeer := cli || uiCall || promote || reviewCall || indexCall || browserCall || agentContinue || taskStuckCall
 	claimedTask := req.Task
 	ownedTask := false
 	var target struct{ Method, Path string }
 	reportRead := req.Method == "cli.request" && json.Unmarshal(req.Params, &target) == nil && isTaskReportComparison(target.Method, target.Path)
-	readOnlyCap := reportRead || req.Method == "ui.terminal.diagnostics"
-	needCaller := cli || uiCall || reviewCall || indexCall || browserCall || agentContinue || strings.HasPrefix(req.Method, "terminal.")
+	readOnlyCap := reportRead || req.Method == "ui.terminal.diagnostics" || taskStuckCall
+	needCaller := cli || uiCall || reviewCall || indexCall || browserCall || agentContinue || taskStuckCall || strings.HasPrefix(req.Method, "terminal.")
 	var peerTask providers.TaskPeerCap
 	if needCaller {
 		peerTask = providers.ResolveTaskPeer(peer, claimedTask, readOnlyCap)
@@ -267,7 +268,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		if scope.agent {
 			req.Agent = true
 		}
-		if req.Run == "" && !ownedTask && !scope.user && (req.Task == "" || reviewCall || indexCall || uiCall || browserCall || agentContinue) {
+		if req.Run == "" && !ownedTask && !scope.user && (req.Task == "" || reviewCall || indexCall || uiCall || browserCall || agentContinue || taskStuckCall) {
 			// An Agent can unset LOOM_RUN_ID. Recover the live wrapper from the
 			// connecting process as a fallback when no scope is available.
 			peerRunChecked = true
@@ -433,6 +434,12 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	// Only a successful caller and capability check can authorize skipping
 	// the terminal creation check. A broken record can hide the owner.
 	req.TaskUnowned = needCaller && !ownedTask && req.Task == ""
+	if taskStuckCall && !ownedTask {
+		// Only a peer proven to belong to a task may scope task.stuck via
+		// req.Task; an unverified LOOM_TASK_ID env var must never grant that
+		// task's workspace scope.
+		req.Task = ""
+	}
 	return nil
 }
 
