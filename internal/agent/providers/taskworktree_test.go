@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -1112,4 +1113,122 @@ func TestRunTaskCheckLegacyRecordGuardsWorktreeWhileQueued(t *testing.T) {
 		}
 		<-blockerDone
 	})
+}
+
+func TestTaskWorktreeSameNamedTagGuardsRemovalAndBaseResolution(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	repo := newGitRepo(t)
+	if real, err := filepath.EvalSymlinks(repo); err == nil {
+		repo = real
+	}
+	gitFixture(t, repo, "branch", "-M", "main")
+	c0 := gitFixture(t, repo, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(repo, "base.go"), []byte("package base // nolint\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, repo, "add", "-A")
+	gitFixture(t, repo, "commit", "-qm", "advance main")
+	c1 := gitFixture(t, repo, "rev-parse", "HEAD")
+	// Tag named "main" at the older commit c0 shadows refs/heads/main for unqualified refs
+	// and makes `git symbolic-ref --short HEAD` output "heads/main".
+	gitFixture(t, repo, "tag", "main", c0)
+
+	if got := currentBranchRef(repo); got != "main" {
+		t.Fatalf("currentBranchRef = %q, want main", got)
+	}
+	root := filepath.Join(t.TempDir(), "argo-worktrees")
+	plan, err := planTaskWorktree(repo, "feat/x", "", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Base != "main" || plan.BaseCommit != c1 {
+		t.Fatalf("implicit base plan = (%q, %s), want (main, %s)", plan.Base, plan.BaseCommit, c1)
+	}
+	explicit, err := planTaskWorktree(repo, "feat/x2", "main", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicit.BaseCommit != c1 {
+		t.Fatalf("explicit base plan commit = %s, want %s (branch tip, not tag %s)", explicit.BaseCommit, c1, c0)
+	}
+	if err := createTaskWorktree(plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plan.Path, "work.txt"), []byte("work\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, plan.Path, "add", "-A")
+	gitFixture(t, plan.Path, "commit", "-qm", "unmerged work")
+	// Same-named tag at base commit must not trick RemoveTaskWorktree into treating feat/x as merged.
+	gitFixture(t, repo, "tag", "feat/x", c1)
+
+	meta := TaskMeta{
+		ID: "wt-tag-guard", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan,
+		Status: TaskDone, Created: time.Now(),
+	}
+	writeTaskFixture(t, meta, "do work")
+	if _, err := RemoveTaskWorktree(meta.ID, RemoveOptions{}); err == nil || !strings.Contains(err.Error(), "尚未合入 base") {
+		t.Fatalf("unmerged branch with same-named tag at base: got %v, want 尚未合入 base refusal", err)
+	}
+	if _, err := os.Stat(plan.Path); err != nil {
+		t.Fatalf("unmerged worktree was deleted: %v", err)
+	}
+
+	// After merging refs/heads/feat/x into main, removal must resolve refs/heads/main
+	// (not the older refs/tags/main at c0) and succeed.
+	gitFixture(t, repo, "merge", "--no-ff", "-qm", "merge feat/x", "refs/heads/feat/x")
+	removed, err := RemoveTaskWorktree(meta.ID, RemoveOptions{})
+	if err != nil {
+		t.Fatalf("merged removal with same-named base tag at older commit failed: %v", err)
+	}
+	if removed.Worktree == nil || removed.Worktree.RemovedAt == nil {
+		t.Fatalf("removed_at not recorded: %+v", removed.Worktree)
+	}
+	if _, err := os.Stat(plan.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("merged worktree still exists: %v", err)
+	}
+
+	// Adopted worktree, baseOf, InspectTaskDiffSource, taskGuard, and MergePreflight
+	// must all resolve local branch "main" instead of refs/tags/main at c0.
+	mainHead := gitFixture(t, repo, "rev-parse", "refs/heads/main")
+	wtAdopted := filepath.Join(t.TempDir(), "adopted-wt")
+	gitFixture(t, repo, "worktree", "add", "-q", "-b", "feat/adopted", wtAdopted, "refs/heads/main")
+	if err := os.WriteFile(filepath.Join(wtAdopted, "clean.go"), []byte("package clean\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, wtAdopted, "add", "-A")
+	gitFixture(t, wtAdopted, "commit", "-qm", "adopted work")
+	adoptedHead := gitFixture(t, wtAdopted, "rev-parse", "HEAD")
+
+	adopted, err := planAdoptedWorktree(wtAdopted, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adopted.Base != "main" || adopted.BaseCommit != mainHead {
+		t.Fatalf("planAdoptedWorktree = (%q, %s), want (main, %s)", adopted.Base, adopted.BaseCommit, mainHead)
+	}
+	if got := adopted.baseOf(); got != mainHead {
+		t.Fatalf("baseOf = %s, want %s", got, mainHead)
+	}
+	diffSrc := InspectTaskDiffSource(context.Background(), adopted, &TaskReport{Commits: []string{adoptedHead}})
+	if diffSrc.BaseCommit != mainHead || diffSrc.Status != "match" {
+		t.Fatalf("InspectTaskDiffSource = %+v, want BaseCommit=%s Status=match", diffSrc, mainHead)
+	}
+	// Without BaseCommit, taskGuard uses merge-base(main, HEAD); resolving refs/tags/main
+	// at c0 would falsely include c1's base.go `// nolint` hit.
+	guard := taskGuard(&TaskWorktree{Repo: repo, Branch: "feat/adopted", Base: "main", Path: wtAdopted, Adopted: true})
+	if guard.Error != "" || len(guard.Hits) != 0 {
+		t.Fatalf("taskGuard with same-named base tag = %+v, want 0 hits", guard)
+	}
+	pf := MergePreflight([]BoardRow{{
+		Family: "adopted-fam", Name: "adopted", State: TaskDone,
+		Worktree: &BoardDiff{Repo: repo, Branch: "feat/adopted", Base: "main", Path: wtAdopted},
+	}}, "")
+	if !pf.Supported || len(pf.Rows) != 1 || pf.Rows[0].IntoCommit != mainHead || pf.Rows[0].Error != "" {
+		t.Fatalf("MergePreflight with same-named base tag = %+v, want IntoCommit=%s", pf, mainHead)
+	}
 }

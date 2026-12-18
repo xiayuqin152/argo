@@ -42,8 +42,9 @@ func checkMergeInto(repo, into string) (string, string, error) {
 	if c := common(top); c == "" || c != common(repo) {
 		return "", "", raceInvalid("%s 不是仓库 %s 的检出", top, repo)
 	}
-	branch, err := gitTrim(top, "symbolic-ref", "--quiet", "--short", "HEAD")
-	if err != nil || branch == "" {
+	ref, err := gitTrim(top, "symbolic-ref", "--quiet", "HEAD")
+	branch, ok := strings.CutPrefix(ref, "refs/heads/")
+	if err != nil || !ok || branch == "" {
 		return "", "", raceConflict("目标 %s 没有检出分支（detached HEAD），没有可以合并进去的分支", top)
 	}
 	if dirty, err := gitTrim(top, "status", "--porcelain", "--untracked-files=all"); err != nil {
@@ -110,10 +111,34 @@ func MergeTask(id, into string) (TaskMergeResult, error) {
 	if err != nil {
 		return TaskMergeResult{}, err
 	}
+	var repo string
+	for _, r := range familyRounds(tasks, family) {
+		if r.Worktree != nil {
+			repo = r.Worktree.Repo
+		}
+	}
+	if repo == "" {
+		return TaskMergeResult{}, raceInvalid("任务 %s 没有工作树，没有可合并的分支", family)
+	}
+	unlock, err := LockWorktreeMutation(repo)
+	if err != nil {
+		return TaskMergeResult{}, err
+	}
+	defer unlock()
+	tasks, err = ListTasks()
+	if err != nil {
+		return TaskMergeResult{}, err
+	}
 	rounds := familyRounds(tasks, family)
+	if len(rounds) == 0 {
+		return TaskMergeResult{}, raceConflict("任务 %s 的记录在合并期间已不存在", family)
+	}
 	last := rounds[len(rounds)-1]
 	if !last.Ended() {
 		return TaskMergeResult{}, raceConflict("任务 %s 的最新一轮 %s 还在 %s，结束后再合并", family, last.ID, last.Status)
+	}
+	if CheckInProgress(last) {
+		return TaskMergeResult{}, raceConflict("任务 %s 的最新一轮 %s 的复核还在运行，结束后再合并", family, last.ID)
 	}
 	var w *TaskWorktree
 	for _, r := range rounds {
@@ -124,6 +149,9 @@ func MergeTask(id, into string) (TaskMergeResult, error) {
 	if w == nil {
 		return TaskMergeResult{}, raceInvalid("任务 %s 没有工作树，没有可合并的分支", family)
 	}
+	if w.Repo != repo {
+		return TaskMergeResult{}, raceConflict("任务 %s 的工作树记录在合并期间发生变化，请重试", family)
+	}
 	if w.RemovedAt == nil {
 		if dirty, err := gitTrim(w.Path, "status", "--porcelain", "--untracked-files=all"); err != nil {
 			return TaskMergeResult{}, fmt.Errorf("读取任务工作树状态失败：%v", err)
@@ -131,11 +159,6 @@ func MergeTask(id, into string) (TaskMergeResult, error) {
 			return TaskMergeResult{}, raceConflict("任务工作树 %s 还有未提交改动，先在那里提交", w.Path)
 		}
 	}
-	unlock, err := LockWorktreeMutation(w.Repo)
-	if err != nil {
-		return TaskMergeResult{}, err
-	}
-	defer unlock()
 	top, target, err := checkMergeInto(w.Repo, into)
 	if err != nil {
 		return TaskMergeResult{}, err

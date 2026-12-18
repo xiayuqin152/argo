@@ -817,3 +817,128 @@ func TestMergeTaskIgnoresATagNamedLikeTheBranch(t *testing.T) {
 		t.Fatalf("recorded head %s", r.Head)
 	}
 }
+
+func TestTaskMergeIgnoresSameNamedTargetBranchTag(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"} {
+		t.Setenv(k, "fixture")
+	}
+	for _, k := range []string{"GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
+		t.Setenv(k, "fixture@invalid")
+	}
+	repo := newGitRepo(t)
+	if real, err := filepath.EvalSymlinks(repo); err == nil {
+		repo = real
+	}
+	integ := filepath.Join(filepath.Dir(repo), "integ-target-tag")
+	gitFixture(t, repo, "worktree", "add", "-q", "-b", "next", integ)
+	// Same-named tag on the integration branch causes `symbolic-ref --short HEAD`
+	// to return "heads/next".
+	gitFixture(t, repo, "tag", "next", "HEAD")
+
+	plan, err := planTaskWorktree(repo, "feat/target-tag", "next", filepath.Join(dir, "wt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTaskWorktree(plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plan.Path, "ok.txt"), []byte("ok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, plan.Path, "add", "-A")
+	gitFixture(t, plan.Path, "commit", "-qm", "work")
+	writeTaskFixture(t, TaskMeta{
+		ID: "tg-target", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan,
+		Status: TaskDone, Created: time.Now(),
+	}, "x")
+
+	res, err := MergeTask("tg-target", integ)
+	if err != nil {
+		t.Fatalf("MergeTask with same-named target branch tag failed: %v", err)
+	}
+	if res.Target != "next" {
+		t.Fatalf("MergeTask target branch = %q, want next", res.Target)
+	}
+	if _, err := os.Stat(filepath.Join(integ, "ok.txt")); err != nil {
+		t.Fatalf("merged file missing in integration checkout: %v", err)
+	}
+}
+
+func TestTaskMergeRechecksFamilyUnderWorktreeMutationLock(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"} {
+		t.Setenv(k, "fixture")
+	}
+	for _, k := range []string{"GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
+		t.Setenv(k, "fixture@invalid")
+	}
+	repo := newGitRepo(t)
+	if real, err := filepath.EvalSymlinks(repo); err == nil {
+		repo = real
+	}
+	integ := filepath.Join(filepath.Dir(repo), "integ-lock")
+	gitFixture(t, repo, "worktree", "add", "-q", "-b", "next", integ)
+	plan, err := planTaskWorktree(repo, "feat/recheck", "next", filepath.Join(dir, "wt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTaskWorktree(plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plan.Path, "x.txt"), []byte("x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, plan.Path, "add", "-A")
+	gitFixture(t, plan.Path, "commit", "-qm", "work")
+	baseCreated := time.Now().UTC().Add(-time.Minute)
+	writeTaskFixture(t, TaskMeta{
+		ID: "mr1", TaskID: "mr1", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan,
+		Status: TaskDone, Created: baseCreated,
+	}, "round 1")
+
+	beforeHead := gitFixture(t, integ, "rev-parse", "HEAD")
+	unlock, err := LockWorktreeMutation(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type mergeOutcome struct {
+		res TaskMergeResult
+		err error
+	}
+	done := make(chan mergeOutcome, 1)
+	go func() {
+		res, err := MergeTask("mr1", integ)
+		done <- mergeOutcome{res, err}
+	}()
+	select {
+	case got := <-done:
+		unlock()
+		t.Fatalf("MergeTask proceeded while LockWorktreeMutation was held: %+v %v", got.res, got.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// Publish a newer non-ended round in the same family while the repo mutation lock is held.
+	writeTaskFixture(t, TaskMeta{
+		ID: "mr2", TaskID: "mr1", Prev: "mr1", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan,
+		Status: TaskRunning, Created: time.Now().UTC(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid()),
+	}, "round 2")
+	unlock()
+
+	got := <-done
+	var re *RaceError
+	if got.err == nil || !errors.As(got.err, &re) || re.Kind != "conflict" || !strings.Contains(got.err.Error(), "mr2") {
+		t.Fatalf("MergeTask did not re-check family rounds under LockWorktreeMutation: %+v %v", got.res, got.err)
+	}
+	if head := gitFixture(t, integ, "rev-parse", "HEAD"); head != beforeHead {
+		t.Fatalf("refused MergeTask changed integration checkout HEAD: %s -> %s", beforeHead, head)
+	}
+}

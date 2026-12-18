@@ -160,7 +160,7 @@ func taskGuard(w *TaskWorktree) TaskGuard {
 	base := w.BaseCommit
 	if base == "" {
 		// An adopted worktree is measured from the live merge-base.
-		out, err := run("merge-base", w.Base, "HEAD")
+		out, err := run("merge-base", "--end-of-options", resolveBaseRef(w.Path, w.Base), "HEAD")
 		if err != nil {
 			g.Error = "找不到 base：" + err.Error()
 			return g

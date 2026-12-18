@@ -136,7 +136,7 @@ func MutationUnavailable(t TaskMeta) string {
 
 // mutationBranchCommit is the commit the task's branch points at now.
 func mutationBranchCommit(w *TaskWorktree) (string, error) {
-	out, err := gitx.Run(context.Background(), w.Repo, nil, "rev-parse", "--verify", "--end-of-options", w.Branch+"^{commit}")
+	out, err := gitx.Run(context.Background(), w.Repo, nil, "rev-parse", "--verify", "--end-of-options", "refs/heads/"+w.Branch+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("读不到分支 %s：%w", w.Branch, err)
 	}
