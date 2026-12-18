@@ -300,7 +300,7 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 		}
 	}
 	if terminalCreate && caller.Agent {
-		ws, err := s.cliTargetWorkspace(r, p.Body)
+		ws, err := s.cliTargetWorkspace(r, p.Body, caller.Workspace)
 		if err == nil && ws != caller.Workspace {
 			err = fmt.Errorf("目标工作区 %s 不属于调用方工作区 %s", ws, caller.Workspace)
 		}
@@ -322,7 +322,7 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 	if caller.Agent && route.Pattern == "POST /api/sessions/{id}/resume" {
 		var body sessionAction
 		if json.Unmarshal(p.Body, &body) == nil && body.NewTab {
-			wsID, err := s.cliTargetWorkspace(r, p.Body)
+			wsID, err := s.cliTargetWorkspace(r, p.Body, caller.Workspace)
 			if err == nil && wsID != caller.Workspace {
 				err = fmt.Errorf("目标工作区 %s 不属于调用方工作区 %s", wsID, caller.Workspace)
 			}
@@ -433,7 +433,7 @@ func (s *Server) dispatchCLIRequest(r *http.Request, p argocli.Request, handler 
 			}
 		}
 		if caller.Agent && route.Capability == argocli.WriteOwnWS {
-			ws, err := s.cliTargetWorkspace(routed, p.Body)
+			ws, err := s.cliTargetWorkspace(routed, p.Body, caller.Workspace)
 			if err == nil && ws != caller.Workspace {
 				err = fmt.Errorf("目标工作区 %s 不属于调用方工作区 %s", ws, caller.Workspace)
 			}
@@ -484,7 +484,7 @@ func cliPathValue(pattern string, r *http.Request, name string) string {
 // cliTargetWorkspace resolves the one resource scope used by both the guard
 // and the handler. Path, query and body must agree: accepting the first value
 // would let ?ws=A hide a write whose body actually targets B.
-func (s *Server) cliTargetWorkspace(r *http.Request, body json.RawMessage) (string, error) {
+func (s *Server) cliTargetWorkspace(r *http.Request, body json.RawMessage, preferredWS string) (string, error) {
 	candidates := []string{}
 	add := func(ws string) {
 		if ws == "" {
@@ -510,20 +510,6 @@ func (s *Server) cliTargetWorkspace(r *http.Request, body json.RawMessage) (stri
 		}
 		add(m.WorkspaceID)
 	}
-	if id := r.PathValue("id"); id != "" && strings.HasPrefix(r.URL.Path, "/api/terminals/") {
-		if s.PTY == nil {
-			return "", errors.New("终端元数据不可用")
-		}
-		term, err := s.PTY.Get(id)
-		if err != nil {
-			return "", err
-		}
-		term = s.resolveExternalTerminal(term, "")
-		if term.WS == "" {
-			return "", errors.New("目标终端没有工作区")
-		}
-		add(term.WS)
-	}
 	for _, ws := range r.URL.Query()["ws"] {
 		add(ws)
 	}
@@ -542,6 +528,24 @@ func (s *Server) cliTargetWorkspace(r *http.Request, body json.RawMessage) (stri
 	add(input.WS)
 	add(input.Workspace)
 	add(input.Target.WS)
+	if id := r.PathValue("id"); id != "" && strings.HasPrefix(r.URL.Path, "/api/terminals/") {
+		if s.PTY == nil {
+			return "", errors.New("终端元数据不可用")
+		}
+		term, err := s.PTY.Get(id)
+		if err != nil {
+			return "", err
+		}
+		termPreferred := preferredWS
+		if termPreferred == "" && len(candidates) == 1 {
+			termPreferred = candidates[0]
+		}
+		term = s.resolveExternalTerminal(term, termPreferred)
+		if term.WS == "" {
+			return "", errors.New("目标终端没有工作区")
+		}
+		add(term.WS)
+	}
 	if len(candidates) == 0 {
 		return "", errors.New("无法确定目标工作区，拒绝 Agent 写入")
 	}

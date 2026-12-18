@@ -210,13 +210,14 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	browserCall := req.Method == "browser"
 	agentContinue := req.Method == "agent.continue"
 	taskStuckCall := req.Method == "task.stuck"
-	recoverPeer := cli || uiCall || promote || reviewCall || indexCall || browserCall || agentContinue || taskStuckCall
+	worktreeProtectCall := req.Method == "worktree.protection"
+	recoverPeer := cli || uiCall || promote || reviewCall || indexCall || browserCall || agentContinue || taskStuckCall || worktreeProtectCall
 	claimedTask := req.Task
 	ownedTask := false
 	var target struct{ Method, Path string }
 	reportRead := req.Method == "cli.request" && json.Unmarshal(req.Params, &target) == nil && isTaskReportComparison(target.Method, target.Path)
-	readOnlyCap := reportRead || req.Method == "ui.terminal.diagnostics" || taskStuckCall
-	needCaller := cli || uiCall || reviewCall || indexCall || browserCall || agentContinue || taskStuckCall || strings.HasPrefix(req.Method, "terminal.")
+	readOnlyCap := reportRead || req.Method == "ui.terminal.diagnostics" || taskStuckCall || worktreeProtectCall
+	needCaller := cli || uiCall || reviewCall || indexCall || browserCall || agentContinue || taskStuckCall || worktreeProtectCall || strings.HasPrefix(req.Method, "terminal.")
 	var peerTask providers.TaskPeerCap
 	if needCaller {
 		peerTask = providers.ResolveTaskPeer(peer, claimedTask, readOnlyCap)
@@ -268,7 +269,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		if scope.agent {
 			req.Agent = true
 		}
-		if req.Run == "" && !ownedTask && !scope.user && (req.Task == "" || reviewCall || indexCall || uiCall || browserCall || agentContinue || taskStuckCall) {
+		if req.Run == "" && !ownedTask && !scope.user && (req.Task == "" || reviewCall || indexCall || uiCall || browserCall || agentContinue || taskStuckCall || worktreeProtectCall) {
 			// An Agent can unset LOOM_RUN_ID. Recover the live wrapper from the
 			// connecting process as a fallback when no scope is available.
 			peerRunChecked = true
@@ -434,10 +435,10 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	// Only a successful caller and capability check can authorize skipping
 	// the terminal creation check. A broken record can hide the owner.
 	req.TaskUnowned = needCaller && !ownedTask && req.Task == ""
-	if taskStuckCall && !ownedTask {
-		// Only a peer proven to belong to a task may scope task.stuck via
-		// req.Task; an unverified LOOM_TASK_ID env var must never grant that
-		// task's workspace scope.
+	if (taskStuckCall || worktreeProtectCall) && !ownedTask {
+		// Only a peer proven to belong to a task may scope task.stuck or
+		// worktree.protection via req.Task; an unverified LOOM_TASK_ID env var
+		// must never grant that task's workspace scope.
 		req.Task = ""
 	}
 	return nil

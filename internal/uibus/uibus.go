@@ -253,6 +253,10 @@ type Bus struct {
 	// TerminalWS returns the workspace of a terminal (the caller's
 	// LOOM_TERMINAL_ID); nil when no terminal metadata is available.
 	TerminalWS func(id string) (string, error)
+	// TerminalWSFor returns the workspace of a terminal, breaking equal-depth
+	// external terminal ties in favor of preferredWS when set. Falls back to
+	// TerminalWS when nil.
+	TerminalWSFor func(id, preferredWS string) (string, error)
 	// TerminalApproval converts a verified Agent's new/split into the
 	// server's existing terminal creation approval, before sending any event.
 	TerminalApproval func(context.Context, control.Request, Event) (any, error)
@@ -347,6 +351,20 @@ type target struct {
 // callerWorkspace uses a task's verified team, then the calling Agent's run
 // manifest (LOOM_RUN_ID), else the terminal (LOOM_TERMINAL_ID).
 // "" means a call from outside Loom, or a run started outside any workspace.
+func (b *Bus) hasTerminalWS() bool {
+	return b.TerminalWSFor != nil || b.TerminalWS != nil
+}
+
+func (b *Bus) terminalWS(id, preferredWS string) (string, error) {
+	if b.TerminalWSFor != nil {
+		return b.TerminalWSFor(id, preferredWS)
+	}
+	if b.TerminalWS != nil {
+		return b.TerminalWS(id)
+	}
+	return "", failed("终端元数据不可用")
+}
+
 func (b *Bus) callerWorkspace(req control.Request) (string, error) {
 	if req.TaskRun != "" {
 		m, err := store.ManifestReadOnly(req.TaskRun)
@@ -374,8 +392,8 @@ func (b *Bus) callerWorkspace(req control.Request) (string, error) {
 			return m.WorkspaceID, nil
 		}
 	}
-	if req.Terminal != "" && b.TerminalWS != nil {
-		ws, err := b.TerminalWS(req.Terminal)
+	if req.Terminal != "" && b.hasTerminalWS() {
+		ws, err := b.terminalWS(req.Terminal, "")
 		if err != nil {
 			return "", failed("读取调用方终端（%s）失败：%v", req.Terminal, err)
 		}
@@ -678,19 +696,19 @@ func (b *Bus) editTerminal(ctx context.Context, req control.Request, p TerminalE
 	if req.Method == "ui.terminal.split" && p.Direction != "right" && p.Direction != "down" {
 		return nil, usage("direction 必须是 right 或 down")
 	}
-	if b.TerminalWS == nil {
+	if !b.hasTerminalWS() {
 		return nil, failed("终端元数据不可用")
 	}
-	ws, err := b.TerminalWS(p.ID)
+	bound, err := b.callerWorkspace(req)
+	if err != nil {
+		return nil, err
+	}
+	ws, err := b.terminalWS(p.ID, bound)
 	if err != nil {
 		return nil, err
 	}
 	if ws == "" {
 		return nil, usage("终端未绑定工作区")
-	}
-	bound, err := b.callerWorkspace(req)
-	if err != nil {
-		return nil, err
 	}
 	if bound != "" && bound != ws {
 		return nil, usage("目标终端不在调用方工作区")

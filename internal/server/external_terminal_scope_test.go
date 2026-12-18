@@ -19,11 +19,14 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/argocli"
 	"loom/internal/browser"
 	"loom/internal/control"
 	"loom/internal/debate"
+	"loom/internal/events"
 	"loom/internal/ptyd"
 	"loom/internal/statefile"
+	"loom/internal/uibus"
 	"loom/internal/workspace"
 	"loom/internal/workspace/workspacetest"
 )
@@ -586,17 +589,35 @@ func TestExternalTerminalCallerWorkspaceScreenshotReportsApprovalsAndTerminalWS(
 		if got, err := s.TerminalWorkspace("hc-w1"); err != nil || got != ws1.ID {
 			t.Fatalf("TerminalWorkspace(hc-w1) = (%q, %v), want (%q, nil)", got, err, ws1.ID)
 		}
+		if got, err := s.TerminalWorkspaceFor("hc-w1", ws1Tie.ID); err != nil || got != ws1Tie.ID {
+			t.Fatalf("TerminalWorkspaceFor(hc-w1, ws1Tie) = (%q, %v), want (%q, nil)", got, err, ws1Tie.ID)
+		}
+		if got, err := s.TerminalWorkspaceFor("hc-w1", ws2.ID); err != nil || got != ws1.ID {
+			t.Fatalf("TerminalWorkspaceFor(hc-w1, ws2) = (%q, %v), want (%q, nil)", got, err, ws1.ID)
+		}
 		if got, err := s.TerminalWorkspace("hc-out"); err != nil || got != "" {
 			t.Fatalf("TerminalWorkspace(hc-out) = (%q, %v), want (\"\", nil)", got, err)
+		}
+		if got, err := s.TerminalWorkspaceFor("hc-out", ws1Tie.ID); err != nil || got != "" {
+			t.Fatalf("TerminalWorkspaceFor(hc-out, ws1Tie) = (%q, %v), want (\"\", nil)", got, err)
 		}
 		if _, err := s.TerminalWorkspace("missing"); !ptyd.NotFound(err) {
 			t.Fatalf("TerminalWorkspace(missing) err = %v, want NotFound", err)
 		}
+		if _, err := s.TerminalWorkspaceFor("missing", ws1Tie.ID); !ptyd.NotFound(err) {
+			t.Fatalf("TerminalWorkspaceFor(missing, ws1Tie) err = %v, want NotFound", err)
+		}
 		if _, err := (*Server)(nil).TerminalWorkspace("hc-w1"); err == nil {
 			t.Fatal("nil Server TerminalWorkspace unexpectedly succeeded")
 		}
+		if _, err := (*Server)(nil).TerminalWorkspaceFor("hc-w1", ws1Tie.ID); err == nil {
+			t.Fatal("nil Server TerminalWorkspaceFor unexpectedly succeeded")
+		}
 		if _, err := (&Server{}).TerminalWorkspace("hc-w1"); err == nil {
 			t.Fatal("nil PTY TerminalWorkspace unexpectedly succeeded")
+		}
+		if _, err := (&Server{}).TerminalWorkspaceFor("hc-w1", ws1Tie.ID); err == nil {
+			t.Fatal("nil PTY TerminalWorkspaceFor unexpectedly succeeded")
 		}
 
 		rawAfter, err := os.ReadFile(wsFile)
@@ -656,6 +677,433 @@ func TestExternalTerminalCallerWorkspaceScreenshotReportsApprovalsAndTerminalWS(
 		s.approvalFeedback(*itemOut)
 		if itemOut.FeedbackError == "" {
 			t.Fatal("approvalFeedback did not reject outside terminal hc-out")
+		}
+	})
+}
+
+type fakePageSink struct {
+	ch chan uibus.Event
+}
+
+func (f fakePageSink) Send(payload []byte) bool {
+	var ev uibus.Event
+	if json.Unmarshal(payload, &ev) == nil && ev.Op != "" {
+		f.ch <- ev
+	}
+	return true
+}
+
+func (fakePageSink) End(string, string) {}
+
+// TestExternalTerminalSharedProjectSearchCLIApiAndUIBus verifies that shared-
+// Project non-first workspaces break equal-depth external herdr-core terminal
+// ties consistently across searchWorkspaces, cliTargetWorkspace/dispatchCLIRequest,
+// and uibus terminal actions + diagnostics without weakening cross-project or
+// deeper-root isolation.
+func TestExternalTerminalSharedProjectSearchCLIApiAndUIBus(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	dirShared := filepath.Join(root, "repo")
+	dirDeep := filepath.Join(dirShared, "sub")
+	dirOther := filepath.Join(root, "other")
+	dirOut := filepath.Join(root, "outside")
+	for _, d := range []string{dirShared, dirDeep, dirOther, dirOut} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wsStore := workspace.OpenAt(filepath.Join(root, "workspaces.json"))
+	ws1, err := workspacetest.Create(wsStore, "ws1", []workspace.Root{{Path: dirShared, Name: "repo", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := wsStore.Create("ws2", ws1.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDeep, err := workspacetest.Create(wsStore, "ws-deep", []workspace.Root{{Path: dirDeep, Name: "sub", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsOther, err := workspacetest.Create(wsStore, "ws-other", []workspace.Root{{Path: dirOther, Name: "other", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, run := range []struct{ id, ws, cwd string }{
+		{"run-ws1", ws1.ID, dirShared},
+		{"run-ws2", ws2.ID, dirShared},
+		{"run-other", wsOther.ID, dirOther},
+	} {
+		if err := store.Create(model.Manifest{
+			Version: 1, ID: run.id, Created: time.Now(), WorkspaceID: run.ws, CWD: run.cwd,
+			Profile: model.Profile{Name: "CC", Engine: "claude"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	terms := map[string]ptyd.Info{
+		"hc-shared": {ID: "hc-shared", External: true, WS: "", CWD: dirShared, CwdNow: dirShared, Alive: true, Title: "shared"},
+		"hc-deep":   {ID: "hc-deep", External: true, WS: "", CWD: dirDeep, CwdNow: dirDeep, Alive: true, Title: "deep"},
+		"hc-other":  {ID: "hc-other", External: true, WS: "", CWD: dirOther, CwdNow: dirOther, Alive: true, Title: "other"},
+		"hc-out":    {ID: "hc-out", External: true, WS: "", CWD: dirOut, CwdNow: dirOut, Alive: true, Title: "out"},
+		"t-ws2":     {ID: "t-ws2", External: false, WS: ws2.ID, CWD: dirShared, CwdNow: dirShared, Alive: true, Title: "plain-ws2"},
+		"t-other":   {ID: "t-other", External: false, WS: wsOther.ID, CWD: dirOther, CwdNow: dirOther, Alive: true, Title: "plain-other"},
+	}
+	termOrder := []string{"hc-shared", "hc-deep", "hc-other", "hc-out", "t-ws2", "t-other"}
+
+	s := &Server{
+		WS:    wsStore,
+		Token: testToken,
+		PTY: fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			switch req.Op {
+			case "list":
+				list := make([]ptyd.Info, 0, len(termOrder))
+				for _, id := range termOrder {
+					list = append(list, terms[id])
+				}
+				return ptyd.Response{OK: true, Terminals: list}
+			case "get":
+				info, ok := terms[req.ID]
+				if !ok {
+					return ptyd.Response{Error: "terminal not found"}
+				}
+				return ptyd.Response{OK: true, Terminal: &info}
+			case "search":
+				include := make(map[string]bool, len(req.IncludeIDs))
+				for _, id := range req.IncludeIDs {
+					include[id] = true
+				}
+				var hits []ptyd.SearchTerminal
+				for _, id := range termOrder {
+					info := terms[id]
+					if req.ID != "" && info.ID != req.ID {
+						continue
+					}
+					owned := info.WS == req.WS
+					inferred := info.External && info.WS == "" && include[info.ID]
+					if !owned && !inferred {
+						continue
+					}
+					hits = append(hits, ptyd.SearchTerminal{
+						ID: info.ID, WS: info.WS, Title: info.Title, Alive: info.Alive,
+						Matches: []ptyd.SearchMatch{{Line: 1, Text: "needle in " + info.ID}},
+					})
+				}
+				return ptyd.Response{OK: true, Search: hits, TerminalsMatched: len(hits)}
+			case "write", "rename":
+				if _, ok := terms[req.ID]; !ok {
+					return ptyd.Response{Error: "terminal not found"}
+				}
+				return ptyd.Response{OK: true}
+			default:
+				return ptyd.Response{OK: true}
+			}
+		}),
+	}
+
+	// 1. searchWorkspaces & GET /api/terminals/search
+	t.Run("searchWorkspaces", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/terminals/search", s.searchTerminals)
+
+		search := func(query string) ptyd.SearchResult {
+			t.Helper()
+			r := httptest.NewRequest(http.MethodGet, "/api/terminals/search?"+query, nil)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET /api/terminals/search?%s = %d %s", query, w.Code, w.Body)
+			}
+			var res ptyd.SearchResult
+			if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+				t.Fatal(err)
+			}
+			return res
+		}
+
+		// Non-first workspace ws2 finds hc-shared (and its own t-ws2), never hc-deep/hc-other/hc-out.
+		gotWS2 := search("ws=" + ws2.ID + "&q=needle")
+		foundByID := map[string]string{}
+		for _, term := range gotWS2.Terminals {
+			foundByID[term.ID] = term.WS
+		}
+		if foundByID["hc-shared"] != ws2.ID {
+			t.Fatalf("ws2 search missed hc-shared: %+v", gotWS2.Terminals)
+		}
+		for _, forbidden := range []string{"hc-deep", "hc-other", "hc-out"} {
+			if _, leaked := foundByID[forbidden]; leaked {
+				t.Fatalf("ws2 search leaked %s: %+v", forbidden, gotWS2.Terminals)
+			}
+		}
+
+		// Single-terminal expand search on hc-shared from ws2 finds hc-shared.
+		gotSingle := search("ws=" + ws2.ID + "&id=hc-shared&q=needle")
+		if len(gotSingle.Terminals) != 1 || gotSingle.Terminals[0].ID != "hc-shared" || gotSingle.Terminals[0].WS != ws2.ID {
+			t.Fatalf("ws2 single-terminal search = %+v, want [hc-shared in ws2]", gotSingle.Terminals)
+		}
+
+		// scope=all started from ws2 attributes hc-shared once to ws2 (never duplicated to ws1).
+		gotAll := search("ws=" + ws2.ID + "&scope=all&q=needle")
+		sharedCount := 0
+		allWS := map[string]string{}
+		for _, term := range gotAll.Terminals {
+			if term.ID == "hc-shared" {
+				sharedCount++
+			}
+			allWS[term.ID] = term.WS
+		}
+		if sharedCount != 1 || allWS["hc-shared"] != ws2.ID || allWS["hc-deep"] != wsDeep.ID || allWS["hc-other"] != wsOther.ID {
+			t.Fatalf("scope=all from ws2 = %+v (sharedCount=%d)", gotAll.Terminals, sharedCount)
+		}
+		if _, leaked := allWS["hc-out"]; leaked {
+			t.Fatalf("scope=all leaked hc-out: %+v", gotAll.Terminals)
+		}
+
+		// Unrelated project wsOther never gets hc-shared.
+		gotOther := search("ws=" + wsOther.ID + "&q=needle")
+		for _, term := range gotOther.Terminals {
+			if term.ID == "hc-shared" {
+				t.Fatalf("wsOther search leaked hc-shared: %+v", gotOther.Terminals)
+			}
+		}
+
+		// Subset ids omitting ws1 still resolves hc-shared to ws2.
+		gotSubset, err := s.searchWorkspaces(context.Background(), []string{wsOther.ID, ws2.ID}, ptyd.SearchOptions{Query: "needle"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subsetWS := map[string]string{}
+		for _, term := range gotSubset.Terminals {
+			subsetWS[term.ID] = term.WS
+		}
+		if subsetWS["hc-shared"] != ws2.ID || subsetWS["hc-other"] != wsOther.ID {
+			t.Fatalf("subset searchWorkspaces = %+v, want hc-shared->ws2 and hc-other->wsOther", gotSubset.Terminals)
+		}
+	})
+
+	// 2. cliTargetWorkspace & dispatchCLIRequest WriteOwnWS routes
+	t.Run("cliTargetWorkspace-and-dispatchCLIRequest", func(t *testing.T) {
+		okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		})
+		dispatch := func(caller cliCaller, method, path, pattern string, body any) argocli.Response {
+			t.Helper()
+			var raw json.RawMessage
+			if body != nil {
+				b, err := json.Marshal(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw = b
+			}
+			r := httptest.NewRequest(method, "http://127.0.0.1"+path, bytes.NewReader(raw))
+			r.Header.Set("Authorization", "Bearer "+testToken)
+			r.Header.Set("Content-Type", "application/json")
+			resp, err := s.dispatchCLIRequest(r, argocli.Request{Method: method, Path: path, Body: raw}, okHandler, argocli.Route{Pattern: pattern, Capability: argocli.WriteOwnWS}, caller)
+			if err != nil {
+				t.Fatalf("dispatchCLIRequest(%s %s): %v", method, path, err)
+			}
+			return resp
+		}
+
+		agentWS2 := cliCaller{Agent: true, Run: "run-ws2", Workspace: ws2.ID}
+		agentOther := cliCaller{Agent: true, Run: "run-other", Workspace: wsOther.ID}
+
+		// All four WriteOwnWS terminal routes succeed for ws2 Agent against hc-shared.
+		for _, tc := range []struct {
+			method, path, pattern string
+			body                  any
+		}{
+			{http.MethodPost, "/api/terminals/hc-shared/input", "POST /api/terminals/{id}/input", map[string]string{"data": "hi\n"}},
+			{http.MethodPut, "/api/terminals/hc-shared", "PUT /api/terminals/{id}", map[string]string{"title": "renamed"}},
+			{http.MethodPost, "/api/terminals/hc-shared/interrupt", "POST /api/terminals/{id}/interrupt", map[string]any{}},
+			{http.MethodPost, "/api/terminals/hc-shared/compact", "POST /api/terminals/{id}/compact", map[string]any{}},
+		} {
+			resp := dispatch(agentWS2, tc.method, tc.path, tc.pattern, tc.body)
+			if resp.Status != http.StatusOK {
+				t.Fatalf("ws2 Agent %s %s = %d %s, want 200", tc.method, tc.path, resp.Status, resp.Body)
+			}
+		}
+
+		// Conflicting explicit ?ws=ws1 or body.ws=ws1 is rejected even for ws2 Agent.
+		if resp := dispatch(agentWS2, http.MethodPost, "/api/terminals/hc-shared/input?ws="+ws1.ID, "POST /api/terminals/{id}/input", map[string]string{"data": "hi\n"}); resp.Status != http.StatusForbidden {
+			t.Fatalf("conflicting query ws accepted: %d %s", resp.Status, resp.Body)
+		}
+		if resp := dispatch(agentWS2, http.MethodPost, "/api/terminals/hc-shared/input", "POST /api/terminals/{id}/input", map[string]string{"ws": ws1.ID, "data": "hi\n"}); resp.Status != http.StatusForbidden {
+			t.Fatalf("conflicting body ws accepted: %d %s", resp.Status, resp.Body)
+		}
+
+		// Cross-project Agent (wsOther) targeting hc-shared is rejected with 403.
+		if resp := dispatch(agentOther, http.MethodPost, "/api/terminals/hc-shared/input", "POST /api/terminals/{id}/input", map[string]string{"data": "hi\n"}); resp.Status != http.StatusForbidden {
+			t.Fatalf("wsOther Agent targeting hc-shared accepted: %d %s", resp.Status, resp.Body)
+		}
+
+		// Deeper-root external terminal hc-deep is rejected for ws2 Agent.
+		if resp := dispatch(agentWS2, http.MethodPost, "/api/terminals/hc-deep/input", "POST /api/terminals/{id}/input", map[string]string{"data": "hi\n"}); resp.Status != http.StatusForbidden {
+			t.Fatalf("ws2 Agent targeting hc-deep accepted: %d %s", resp.Status, resp.Body)
+		}
+
+		// Outside external terminal hc-out is rejected for ws2 Agent.
+		if resp := dispatch(agentWS2, http.MethodPost, "/api/terminals/hc-out/input", "POST /api/terminals/{id}/input", map[string]string{"data": "hi\n"}); resp.Status != http.StatusForbidden {
+			t.Fatalf("ws2 Agent targeting hc-out accepted: %d %s", resp.Status, resp.Body)
+		}
+
+		// Direct cliTargetWorkspace with empty preferredWS accepts unambiguous explicit ?ws=ws2
+		// for hc-shared and rejects cross-project ?ws=wsOther.
+		rOK := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/terminals/hc-shared/input?ws="+ws2.ID, nil)
+		rOK.SetPathValue("id", "hc-shared")
+		if got, err := s.cliTargetWorkspace(rOK, nil, ""); err != nil || got != ws2.ID {
+			t.Fatalf("cliTargetWorkspace(hc-shared, ?ws=ws2) = (%q, %v), want (%q, nil)", got, err, ws2.ID)
+		}
+		rBad := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/terminals/hc-shared/input?ws="+wsOther.ID, nil)
+		rBad.SetPathValue("id", "hc-shared")
+		if got, err := s.cliTargetWorkspace(rBad, nil, ""); err == nil {
+			t.Fatalf("cliTargetWorkspace(hc-shared, ?ws=wsOther) unexpectedly succeeded with %q", got)
+		}
+	})
+
+	// 3. uibus terminal actions + diagnostics wired to Server.TerminalWorkspaceFor
+	t.Run("uibus-terminal-ops-and-diagnostics", func(t *testing.T) {
+		bus := uibus.New(wsStore)
+		bus.Timeout = 2 * time.Second
+		bus.TerminalWS = s.TerminalWorkspace
+		bus.TerminalWSFor = s.TerminalWorkspaceFor
+		busMux := http.NewServeMux()
+		bus.Register(busMux)
+
+		evCh := make(chan uibus.Event, 16)
+		sub, err := bus.Open(events.Request{WS: ws2.ID}, fakePageSink{ch: evCh})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sub.Close)
+		// Mark page present so diagnostics routes to it.
+		if in, ok := sub.(interface{ Inbound(json.RawMessage) }); ok {
+			in.Inbound(json.RawMessage(`{"type":"present"}`))
+		}
+
+		postAck := func(ack uibus.Ack) {
+			b, _ := json.Marshal(ack)
+			req := httptest.NewRequest(http.MethodPost, "/api/ui/ack", bytes.NewReader(b))
+			req.Header.Set("Content-Type", "application/json")
+			busMux.ServeHTTP(httptest.NewRecorder(), req)
+		}
+
+		// Background ack responder for ws2 page events.
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
+		ackEvs := make(chan uibus.Event, 16)
+		go func() {
+			for {
+				select {
+				case <-done:
+					return
+				case ev := <-evCh:
+					ackEvs <- ev
+					if ev.Op == "terminal.diagnostics" {
+						payload, _ := json.Marshal(map[string]any{
+							"schemaVersion": 1, "source": "page-localStorage+xterm-public-api", "hostID": "self",
+							"ws": ev.WS, "id": ev.TargetTerminal, "moduleVersion": "0123456789abcdef01234567",
+							"savedScrollback": 10000, "savedReason": "", "settingsScrollback": 10000,
+							"scrollback": 5000, "rows": 24, "normal": map[string]int{"baseY": 0, "length": 24},
+							"activeBuffer": "normal", "opened": true, "released": false, "unavailableReason": "",
+						})
+						postAck(uibus.Ack{ID: ev.ID, OK: true, Result: payload})
+					} else {
+						postAck(uibus.Ack{ID: ev.ID, OK: true})
+					}
+				}
+			}
+		}()
+
+		ctrl := control.NewServer()
+		bus.RegisterControl(ctrl)
+		sock, err := control.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.Listen(sock); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ctrl.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Focus, set-title, and split from ws2 (plain terminal and managed run) route to ws2.
+		t.Setenv("LOOM_RUN_ID", "")
+		t.Setenv("LOOM_TERMINAL_ID", "t-ws2")
+		for _, tc := range []struct {
+			method string
+			params uibus.TerminalEditParams
+		}{
+			{"ui.terminal.focus", uibus.TerminalEditParams{ID: "hc-shared"}},
+			{"ui.terminal.set-title", uibus.TerminalEditParams{ID: "hc-shared", Title: "ws2-title"}},
+			{"ui.terminal.split", uibus.TerminalEditParams{ID: "hc-shared", Direction: "right"}},
+		} {
+			var res uibus.Result
+			if err := control.Call(ctx, tc.method, tc.params, &res); err != nil {
+				t.Fatalf("ws2 plain terminal %s(hc-shared): %v", tc.method, err)
+			}
+			ev := <-ackEvs
+			if ev.WS != ws2.ID || ev.TargetTerminal != "hc-shared" {
+				t.Fatalf("%s event = %+v, want WS=%s TargetTerminal=hc-shared", tc.method, ev, ws2.ID)
+			}
+		}
+
+		// Approved SplitTerminal replay from ws2 run routes to ws2.
+		if _, err := bus.SplitTerminal(ctx, control.Caller{Run: "run-ws2"}, "hc-shared", "down"); err != nil {
+			t.Fatalf("bus.SplitTerminal(run-ws2, hc-shared): %v", err)
+		}
+		if ev := <-ackEvs; ev.WS != ws2.ID || ev.TargetTerminal != "hc-shared" || ev.Direction != "down" {
+			t.Fatalf("SplitTerminal event = %+v, want WS=%s TargetTerminal=hc-shared Direction=down", ev, ws2.ID)
+		}
+
+		// ui.terminal.diagnostics from ws2 plain terminal and from ws2 run inside hc-shared itself.
+		for _, caller := range []struct{ name, run, term string }{
+			{"ws2-plain-terminal", "", "t-ws2"},
+			{"ws2-run-in-hc-shared", "run-ws2", "hc-shared"},
+		} {
+			t.Setenv("LOOM_RUN_ID", caller.run)
+			t.Setenv("LOOM_TERMINAL_ID", caller.term)
+			var diag uibus.TerminalDiagnostics
+			if err := control.Call(ctx, "ui.terminal.diagnostics", map[string]string{"id": "hc-shared"}, &diag); err != nil {
+				t.Fatalf("%s diagnostics(hc-shared): %v", caller.name, err)
+			}
+			if diag.Status != "known" || diag.WS != ws2.ID || diag.ID != "hc-shared" {
+				t.Fatalf("%s diagnostics = %+v, want known in ws2", caller.name, diag)
+			}
+			if ev := <-ackEvs; ev.WS != ws2.ID || ev.TargetTerminal != "hc-shared" {
+				t.Fatalf("%s diagnostics event = %+v", caller.name, ev)
+			}
+		}
+
+		// Cross-project wsOther caller is rejected on focus, set-title, split, and diagnostics.
+		t.Setenv("LOOM_RUN_ID", "run-other")
+		t.Setenv("LOOM_TERMINAL_ID", "t-other")
+		for _, method := range []string{"ui.terminal.focus", "ui.terminal.set-title", "ui.terminal.split"} {
+			var res uibus.Result
+			if err := control.Call(ctx, method, uibus.TerminalEditParams{ID: "hc-shared", Direction: "right", Title: "nope"}, &res); err == nil {
+				t.Fatalf("wsOther %s(hc-shared) unexpectedly succeeded", method)
+			}
+		}
+		var diag uibus.TerminalDiagnostics
+		if err := control.Call(ctx, "ui.terminal.diagnostics", map[string]string{"id": "hc-shared"}, &diag); err == nil {
+			t.Fatalf("wsOther diagnostics(hc-shared) unexpectedly succeeded: %+v", diag)
+		}
+
+		// Deeper-root hc-deep is rejected for ws2 caller on focus and diagnostics.
+		t.Setenv("LOOM_RUN_ID", "run-ws2")
+		t.Setenv("LOOM_TERMINAL_ID", "t-ws2")
+		var res uibus.Result
+		if err := control.Call(ctx, "ui.terminal.focus", uibus.TerminalEditParams{ID: "hc-deep"}, &res); err == nil {
+			t.Fatal("ws2 focus(hc-deep) unexpectedly succeeded")
+		}
+		if err := control.Call(ctx, "ui.terminal.diagnostics", map[string]string{"id": "hc-deep"}, &diag); err == nil {
+			t.Fatalf("ws2 diagnostics(hc-deep) unexpectedly succeeded: %+v", diag)
 		}
 	})
 }

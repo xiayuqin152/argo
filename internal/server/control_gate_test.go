@@ -28,6 +28,7 @@ import (
 	"loom/internal/supervise"
 	"loom/internal/uibus"
 	"loom/internal/userscope"
+	"loom/internal/worktrees"
 )
 
 // BG9-01: the control socket's caller is decided by loomd from the peer
@@ -2449,5 +2450,363 @@ func TestControlGateTaskStuckWorkspaceIsolation(t *testing.T) {
 	stuck, err = callStuck("stuck-ws1", "stuck-ws2")
 	if err != nil || stuck["stuck-ws1"] == nil || stuck["stuck-ws2"] == nil {
 		t.Fatalf("unbound user shell expected both stuck tasks, got (%+v, %v)", stuck, err)
+	}
+}
+
+type recordingProtectionExtra struct {
+	reasons map[string]worktrees.Protection
+	calls   int
+}
+
+func (*recordingProtectionExtra) Register(*http.ServeMux) {}
+
+func (p *recordingProtectionExtra) WorktreeProtection(_ context.Context, paths []string) map[string]worktrees.Protection {
+	p.calls++
+	out := make(map[string]worktrees.Protection, len(paths))
+	for _, path := range paths {
+		out[path] = p.reasons[path]
+	}
+	return out
+}
+
+// TestControlGateWorktreeProtectionWorkspaceIsolation verifies that
+// worktree.protection enforces ControlGate caller/peer recovery and fail-closed
+// workspace isolation for interactive Agents and background tasks while keeping
+// plain human user terminals and unbound user shells unrestricted.
+func TestControlGateWorktreeProtectionWorkspaceIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	oldScope := scopeMembers
+	t.Cleanup(func() { scopeMembers = oldScope })
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	fake := &recordingProtectionExtra{reasons: map[string]worktrees.Protection{}}
+	e := newEnv(t, fake)
+	repo1, repo2 := e.repos()
+	ws1 := e.workspace(repo1)
+	ws2 := e.workspace(repo2)
+
+	wt1 := filepath.Join(e.home, "wts", "ws1-linked")
+	git(t, repo1, "worktree", "add", "-q", "-b", "wt-ws1", wt1)
+	wt2 := filepath.Join(e.home, "wts", "ws2-linked")
+	git(t, repo2, "worktree", "add", "-q", "-b", "wt-ws2", wt2)
+
+	outsideDir := filepath.Join(e.home, "outside-wt-dir")
+	outsideWT := filepath.Join(e.home, "outside-wt-own")
+	otherOutside := filepath.Join(e.home, "outside-wt-other")
+	for _, dir := range []string{outsideDir, outsideWT, otherOutside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Symlink escape inside repo1 pointing to repo2, and dangling symlink inside repo1.
+	symlinkEscape := filepath.Join(repo1, "escape-to-ws2")
+	if err := os.Symlink(repo2, symlinkEscape); err != nil {
+		t.Fatal(err)
+	}
+	danglingEscape := filepath.Join(repo1, "dangling-to-ws2")
+	if err := os.Symlink(filepath.Join(repo2, "removed-wt"), danglingEscape); err != nil {
+		t.Fatal(err)
+	}
+	// Forged .git files outside repo1 pointing at repo1's admin dirs.
+	forgedLinked := filepath.Join(e.home, "forged-linked")
+	if err := os.MkdirAll(forgedLinked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(forgedLinked, ".git"), "gitdir: "+filepath.Join(repo1, ".git", "worktrees", "ws1-linked")+"\n")
+	forgedMain := filepath.Join(e.home, "forged-main")
+	if err := os.MkdirAll(forgedMain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(forgedMain, ".git"), "gitdir: "+filepath.Join(repo1, ".git")+"\n")
+
+	fake.reasons[repo1] = worktrees.Protection{Reasons: []worktrees.KeepReason{{Kind: "review", Label: "ws1-repo-note"}}}
+	fake.reasons[wt1] = worktrees.Protection{Reasons: []worktrees.KeepReason{{Kind: "review", Label: "ws1-wt-note"}}}
+	fake.reasons[repo2] = worktrees.Protection{Reasons: []worktrees.KeepReason{{Kind: "review", Label: "ws2-secret-note"}}}
+	fake.reasons[wt2] = worktrees.Protection{Reasons: []worktrees.KeepReason{{Kind: "review", Label: "ws2-wt-secret"}}}
+	fake.reasons[outsideDir] = worktrees.Protection{Reasons: []worktrees.KeepReason{{Kind: "editor", Label: "outside-note"}}}
+	fake.reasons[outsideWT] = worktrees.Protection{Reasons: []worktrees.KeepReason{{Kind: "editor", Label: "outside-wt-note"}}}
+
+	setupRun := func(id, ws, root string, wrapperPID int) {
+		t.Helper()
+		m := model.Manifest{
+			Version: 1, ID: id, LaunchID: "l-" + id, WorkspaceID: ws, CWD: root, Created: time.Now(),
+			Profile: model.Profile{Name: "CC", Engine: "claude", Command: "claude"},
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Write(id, "runtime.json", model.Runtime{
+			LaunchID: m.LaunchID, PID: wrapperPID, ProcessStart: providers.ProcessStart(wrapperPID), Started: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rawAgent, _ := json.Marshal(agentMeta{Run: id, Launch: m.LaunchID, Profile: m.Profile.Name, Engine: m.Profile.Engine})
+		info, err := e.s.PTY.Create(ptyd.CreateSpec{
+			WS: ws, CWD: root, Command: []string{"/bin/cat"}, Agent: rawAgent, Cols: 80, Rows: 24,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = e.s.PTY.Kill(info.ID) })
+	}
+
+	leadProc := exec.Command("/bin/sleep", "60")
+	if err := leadProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = leadProc.Process.Kill(); _ = leadProc.Wait() })
+	otherProc := exec.Command("/bin/sleep", "60")
+	if err := otherProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = otherProc.Process.Kill(); _ = otherProc.Wait() })
+
+	setupRun("wt-run1", ws1, repo1, leadProc.Process.Pid)
+	setupRun("wt-run2", ws2, repo2, otherProc.Process.Pid)
+
+	plainTerm, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws1, CWD: repo1, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.s.PTY.Kill(plainTerm.ID) })
+
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeTask := func(meta providers.TaskMeta) {
+		t.Helper()
+		meta.ProtocolVersion = providers.TaskProtocolVersion
+		if meta.Engine == "" {
+			meta.Engine = "claude"
+		}
+		if meta.Status == "" {
+			meta.Status = providers.TaskRunning
+		}
+		if meta.Created.IsZero() {
+			now := time.Now()
+			meta.Created = now
+			meta.Started = &now
+		}
+		if meta.PID > 0 && meta.ProcessStart == "" {
+			meta.ProcessStart = providers.ProcessStart(meta.PID)
+		}
+		raw, _ := json.Marshal(meta)
+		write(t, filepath.Join(tasksDir, meta.ID, "meta.json"), string(raw))
+	}
+	makeTask(providers.TaskMeta{
+		ID: "wt-task-ws2", Run: "wt-run2", WorkspaceID: ws2, Workdir: repo2,
+		Autonomy: providers.AutonomyFull, PID: otherProc.Process.Pid,
+	})
+
+	// 1. Direct ControlGate checks for worktree.protection.
+	for _, forgedTask := range []string{"", "forged-unknown-task", "wt-task-ws2"} {
+		req := control.Request{Method: "worktree.protection", Task: forgedTask}
+		if err := e.s.ControlGate(leadProc.Process.Pid, &req); err != nil || req.Run != "wt-run1" || req.Task != "" {
+			t.Fatalf("ControlGate(interactive, task=%q, worktree.protection) = (%+v, %v), want Run=wt-run1 Task=''", forgedTask, req, err)
+		}
+	}
+	for _, autonomy := range []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell, providers.AutonomyFull} {
+		taskProc := exec.Command("/bin/sleep", "60")
+		if err := taskProc.Start(); err != nil {
+			t.Fatal(err)
+		}
+		id := "unit-wt-bg-" + autonomy
+		makeTask(providers.TaskMeta{
+			ID: id, Run: "wt-run1", WorkspaceID: ws1, Workdir: repo1,
+			Autonomy: autonomy, PID: taskProc.Process.Pid,
+		})
+		req := control.Request{Method: "worktree.protection"}
+		err := e.s.ControlGate(taskProc.Process.Pid, &req)
+		_ = taskProc.Process.Kill()
+		_ = taskProc.Wait()
+		_ = os.RemoveAll(filepath.Join(tasksDir, id))
+		if err != nil || req.Task != id || req.TaskRun != "wt-run1" || req.Run != "" || req.Terminal != "" || !req.Agent {
+			t.Fatalf("ControlGate(bg %s, worktree.protection) = (%+v, %v), want Task=%s TaskRun=wt-run1 Run='' Agent=true", autonomy, req, err, id)
+		}
+	}
+	plainReq := control.Request{Method: "worktree.protection"}
+	if err := e.s.ControlGate(plainTerm.PID, &plainReq); err != nil || plainReq.Terminal != plainTerm.ID || plainReq.Run != "" || plainReq.Agent {
+		t.Fatalf("ControlGate(plainTerm, worktree.protection) = (%+v, %v), want Terminal=%s Run='' Agent=false", plainReq, err, plainTerm.ID)
+	}
+	orphanPID := spawnUnownedSleep(t)
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == orphanPID {
+			return "argo-runner-missing.scope", []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+	forgedScopeReq := control.Request{Method: "worktree.protection", Task: "wt-task-ws2"}
+	if err := e.s.ControlGate(orphanPID, &forgedScopeReq); err != nil || !forgedScopeReq.Agent || forgedScopeReq.Task != "" || forgedScopeReq.Run != "" || forgedScopeReq.TaskRun != "" {
+		t.Fatalf("ControlGate(unresolved scope + forged task, worktree.protection) = (%+v, %v), want Agent=true Task='' Run='' TaskRun=''", forgedScopeReq, err)
+	}
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	// 2. End-to-end checks wiring ControlGate + RegisterWorktreeControl.
+	ctrl := control.NewServer()
+	ctrl.SetGate(e.s.ControlGate)
+	e.s.RegisterWorktreeControl(ctrl)
+	ctrlSock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(ctrlSock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	callProtect := func(reqPaths ...string) (map[string]worktrees.Protection, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var res struct {
+			Worktrees map[string]worktrees.Protection `json:"worktrees"`
+		}
+		err := control.Call(ctx, "worktree.protection", map[string]any{"paths": reqPaths}, &res)
+		return res.Worktrees, err
+	}
+
+	assertDenied := func(label string, reqPaths ...string) {
+		t.Helper()
+		before := fake.calls
+		got, err := callProtect(reqPaths...)
+		if control.ExitCode(err) != control.CodeFailed {
+			t.Fatalf("%s(%v): got (%+v, %v), want CodeFailed", label, reqPaths, got, err)
+		}
+		if fake.calls != before {
+			t.Fatalf("%s(%v): ProtectWorktrees called %d times on rejected request", label, reqPaths, fake.calls-before)
+		}
+	}
+
+	assertWS1Scoped := func(label string) {
+		t.Helper()
+		got, err := callProtect(repo1, wt1)
+		if err != nil || len(got[repo1].Reasons) != 1 || got[repo1].Reasons[0].Label != "ws1-repo-note" ||
+			len(got[wt1].Reasons) != 1 || got[wt1].Reasons[0].Label != "ws1-wt-note" {
+			t.Fatalf("%s: allowed ws1 paths failed: (%+v, %v)", label, got, err)
+		}
+		for _, bad := range [][]string{
+			{repo2},
+			{wt2},
+			{repo1, repo2},
+			{symlinkEscape},
+			{danglingEscape},
+			{forgedLinked},
+			{forgedMain},
+			{outsideDir},
+		} {
+			assertDenied(label, bad...)
+		}
+	}
+
+	setRun1PID := func(pid int) {
+		t.Helper()
+		if err := store.Write("wt-run1", "runtime.json", model.Runtime{
+			LaunchID: "l-wt-run1", PID: pid, ProcessStart: providers.ProcessStart(pid), Started: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	// 2a. Owned background tasks in ws1 across readonly, workspace, workspace-shell, and full autonomy.
+	for _, autonomy := range []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell, providers.AutonomyFull} {
+		id := "e2e-wt-owned-" + autonomy
+		makeTask(providers.TaskMeta{
+			ID: id, Run: "wt-run1", WorkspaceID: ws1, Workdir: repo1,
+			Autonomy: autonomy, PID: os.Getpid(),
+		})
+		assertWS1Scoped("owned-" + autonomy)
+		_ = os.RemoveAll(filepath.Join(tasksDir, id))
+	}
+
+	// 2b. Standalone background task in ws1 with WorkspaceID set.
+	makeTask(providers.TaskMeta{
+		ID: "e2e-wt-standalone-wsid", WorkspaceID: ws1, Workdir: repo1,
+		Autonomy: providers.AutonomyReadonly, PID: os.Getpid(),
+	})
+	assertWS1Scoped("standalone-wsid")
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-wt-standalone-wsid"))
+
+	// 2c. Standalone background task in ws1 without WorkspaceID (resolved via Workdir).
+	makeTask(providers.TaskMeta{
+		ID: "e2e-wt-standalone-workdir", Workdir: repo1,
+		Autonomy: providers.AutonomyReadonly, PID: os.Getpid(),
+	})
+	assertWS1Scoped("standalone-workdir")
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-wt-standalone-workdir"))
+
+	// 2d. Standalone background task outside all workspaces: only its own workdir and worktree allowed.
+	makeTask(providers.TaskMeta{
+		ID: "e2e-wt-standalone-outside", Workdir: outsideDir,
+		Worktree: &providers.TaskWorktree{Path: outsideWT, Repo: outsideDir},
+		Autonomy: providers.AutonomyReadonly, PID: os.Getpid(),
+	})
+	got, err := callProtect(outsideDir, outsideWT)
+	if err != nil || len(got[outsideDir].Reasons) != 1 || len(got[outsideWT].Reasons) != 1 {
+		t.Fatalf("standalone-outside own paths failed: (%+v, %v)", got, err)
+	}
+	for _, bad := range [][]string{{repo1}, {repo2}, {otherOutside}, {outsideDir, repo2}} {
+		assertDenied("standalone-outside", bad...)
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-wt-standalone-outside"))
+
+	// 2e. Interactive Agent in ws1: env set, env unset, env unset + forged LOOM_TASK_ID.
+	setRun1PID(os.Getpid())
+	for _, tc := range []struct {
+		name, runEnv, taskEnv string
+	}{
+		{"env-set", "wt-run1", ""},
+		{"env-unset", "", ""},
+		{"env-unset-forged-unknown-task", "", "forged-unverified-task"},
+		{"env-unset-forged-ws2-task", "", "wt-task-ws2"},
+	} {
+		t.Setenv("LOOM_RUN_ID", tc.runEnv)
+		t.Setenv("LOOM_TASK_ID", tc.taskEnv)
+		assertWS1Scoped("interactive-" + tc.name)
+	}
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+	setRun1PID(leadProc.Process.Pid)
+
+	// 2f. Unresolved Agent cgroup scopes fail closed even with a forged LOOM_TASK_ID or empty paths.
+	for _, unit := range []string{"argo-runner-missing.scope", "argo-term-stale.scope"} {
+		for _, forgedTask := range []string{"", "wt-task-ws2"} {
+			t.Setenv("LOOM_TASK_ID", forgedTask)
+			scopeMembers = func(pid int) (string, []int, error) {
+				if pid == os.Getpid() {
+					return unit, []int{pid}, nil
+				}
+				return "", nil, nil
+			}
+			assertDenied("unresolved-"+unit+"-"+forgedTask, repo1)
+			assertDenied("unresolved-empty-"+unit+"-"+forgedTask)
+		}
+	}
+	t.Setenv("LOOM_TASK_ID", "")
+
+	// 2g. Plain human user terminal in ws1 remains unrestricted (sees both workspaces and outside).
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == os.Getpid() {
+			return userscope.TerminalUnit(plainTerm.ID), []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+	got, err = callProtect(repo1, repo2, wt2, outsideDir)
+	if err != nil || len(got[repo1].Reasons) != 1 || len(got[repo2].Reasons) != 1 || len(got[wt2].Reasons) != 1 || len(got[outsideDir].Reasons) != 1 {
+		t.Fatalf("plain user terminal expected all paths unrestricted, got (%+v, %v)", got, err)
+	}
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	// 2h. Unbound user shell outside Argo remains unrestricted.
+	got, err = callProtect(repo1, repo2, wt2, outsideDir)
+	if err != nil || len(got[repo1].Reasons) != 1 || len(got[repo2].Reasons) != 1 || len(got[wt2].Reasons) != 1 || len(got[outsideDir].Reasons) != 1 {
+		t.Fatalf("unbound user shell expected all paths unrestricted, got (%+v, %v)", got, err)
 	}
 }

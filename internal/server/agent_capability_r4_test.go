@@ -61,7 +61,7 @@ func TestCLIWriteOwnWSRejectsMismatchedScopesEverywhere(t *testing.T) {
 			default:
 				r.SetPathValue("id", "resource")
 			}
-			got, err := e.s.cliTargetWorkspace(r, body)
+			got, err := e.s.cliTargetWorkspace(r, body, "")
 			if err == nil || got == a.ID {
 				t.Fatalf("query/body mismatch accepted: workspace=%q err=%v", got, err)
 			}
