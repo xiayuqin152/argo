@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -369,4 +370,167 @@ func TestGitStatusCacheEvictsOnLinkedDropAndWorkspaceDelete(t *testing.T) {
 	if bAfterWSDelete {
 		t.Fatal("deleteWorkspace did not evict workspace root from gitCache")
 	}
+}
+
+func TestGitStatusCacheDetectsSparseCheckoutAndWorktreeConfigChanges(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newGitStatusCache()
+
+	readRealStatus := func(root string, calls *atomic.Int32) func(context.Context) gitStatusResult {
+		return func(ctx context.Context) gitStatusResult {
+			calls.Add(1)
+			st, truncated, err := gitx.ReadStatusLimit(ctx, root, gitx.StatusLimit)
+			if err != nil {
+				return gitStatusResult{err: err}
+			}
+			sparse, err := gitx.SparseDirs(ctx, root)
+			if err != nil {
+				return gitStatusResult{err: err}
+			}
+			return gitStatusResult{
+				found: true,
+				status: &repoStatus{
+					Root:      root,
+					Branch:    st.Branch,
+					Files:     st.Files,
+					Truncated: truncated,
+					Sparse:    sparse,
+				},
+			}
+		}
+	}
+
+	t.Run("linked sparse worktree config.worktree and info/sparse-checkout", func(t *testing.T) {
+		base := t.TempDir()
+		mainRepo := filepath.Join(base, "main")
+		if err := os.MkdirAll(filepath.Join(mainRepo, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(mainRepo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mainRepo, "src", "a.go"), []byte("package src\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mainRepo, "docs", "b.md"), []byte("# docs\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, mainRepo, "init", "-q", "-b", "main")
+		gitIn(t, mainRepo, "add", ".")
+		gitIn(t, mainRepo, "commit", "-qm", "init")
+
+		wt := filepath.Join(base, "wt-sparse")
+		gitIn(t, mainRepo, "worktree", "add", "-q", "--no-checkout", "-b", "feat-sparse", wt)
+		gitIn(t, wt, "sparse-checkout", "set", "--cone", "--", "src")
+		gitIn(t, wt, "checkout", "-q")
+
+		// Add an untracked file inside the sparse cone so status.showUntrackedFiles
+		// via config.worktree visibly changes repoStatus.Files.
+		if err := os.WriteFile(filepath.Join(wt, "src", "untracked.txt"), []byte("hi\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		gitDir, _, ok := gitx.Dirs(wt)
+		if !ok {
+			t.Fatal("gitx.Dirs(wt) returned ok=false")
+		}
+
+		var calls atomic.Int32
+		compute := readRealStatus(wt, &calls)
+
+		st1 := c.stampOf(wt)
+		if !st1.known || !st1.worktreeConfig.ok || !st1.sparseCheckout.ok || st1 != stampOf(wt) {
+			t.Fatalf("initial stamp mismatch: cached=%+v stateless=%+v", st1, stampOf(wt))
+		}
+		res1 := c.get(ctx, wt, true, compute)
+		if res1.err != nil || !res1.found || !slices.Equal(res1.status.Sparse, []string{"src"}) || len(res1.status.Files) != 1 {
+			t.Fatalf("initial get = %+v (status=%+v)", res1, res1.status)
+		}
+		// Warm hit must not recompute.
+		if resHit := c.get(ctx, wt, true, compute); resHit.err != nil || calls.Load() != 1 {
+			t.Fatalf("expected warm cache hit (calls=%d): %+v", calls.Load(), resHit)
+		}
+
+		// 1. Disabling sparse checkout via worktree config preserves index/HEAD
+		//    but must change gitStamp and invalidate the cached Sparse slice.
+		gitIn(t, wt, "config", "--worktree", "core.sparseCheckout", "false")
+		st2 := c.stampOf(wt)
+		if st2 == st1 || st2 != stampOf(wt) || st2.worktreeConfig == st1.worktreeConfig || st2.index != st1.index {
+			t.Fatalf("after core.sparseCheckout=false:\nst1=%+v\nst2=%+v\nstateless=%+v", st1, st2, stampOf(wt))
+		}
+		res2 := c.get(ctx, wt, true, compute)
+		if res2.err != nil || calls.Load() != 2 || len(res2.status.Sparse) != 0 {
+			t.Fatalf("after core.sparseCheckout=false: calls=%d status=%+v err=%v", calls.Load(), res2.status, res2.err)
+		}
+
+		// 2. Setting core.excludesFile via worktree config must change gitStamp
+		//    and recompute repoStatus.Files so the newly ignored file disappears.
+		wtIgnore := filepath.Join(base, "wt-excludes")
+		if err := os.WriteFile(wtIgnore, []byte("untracked.txt\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, wt, "config", "--worktree", "core.excludesFile", wtIgnore)
+		st3 := c.stampOf(wt)
+		if st3 == st2 || st3 != stampOf(wt) || st3.worktreeConfig == st2.worktreeConfig || st3.index != st2.index {
+			t.Fatalf("after core.excludesFile:\nst2=%+v\nst3=%+v\nstateless=%+v", st2, st3, stampOf(wt))
+		}
+		res3 := c.get(ctx, wt, true, compute)
+		if res3.err != nil || calls.Load() != 3 || len(res3.status.Files) != 0 {
+			t.Fatalf("after core.excludesFile: calls=%d status=%+v err=%v", calls.Load(), res3.status, res3.err)
+		}
+
+		// 3. Re-enable sparseCheckout and mutate <gitDir>/info/sparse-checkout
+		//    without touching index: gitStamp must change and recompute Sparse.
+		gitIn(t, wt, "config", "--worktree", "core.sparseCheckout", "true")
+		res4 := c.get(ctx, wt, true, compute)
+		if res4.err != nil || calls.Load() != 4 || !slices.Equal(res4.status.Sparse, []string{"src"}) {
+			t.Fatalf("after re-enabling sparseCheckout: calls=%d status=%+v err=%v", calls.Load(), res4.status, res4.err)
+		}
+		st4 := c.stampOf(wt)
+
+		sparseFile := filepath.Join(gitDir, "info", "sparse-checkout")
+		if err := os.WriteFile(sparseFile, []byte("/*\n!/*/\n/src/\n/docs/\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		st5 := c.stampOf(wt)
+		if st5 == st4 || st5 != stampOf(wt) || st5.sparseCheckout == st4.sparseCheckout || st5.index != st4.index {
+			t.Fatalf("after info/sparse-checkout edit:\nst4=%+v\nst5=%+v\nstateless=%+v", st4, st5, stampOf(wt))
+		}
+		res5 := c.get(ctx, wt, true, compute)
+		if res5.err != nil || calls.Load() != 5 || !slices.Contains(res5.status.Sparse, "src") || !slices.Contains(res5.status.Sparse, "docs") {
+			t.Fatalf("after info/sparse-checkout edit: calls=%d status=%+v err=%v", calls.Load(), res5.status, res5.err)
+		}
+	})
+
+	t.Run("unborn repo sparse-checkout add without index", func(t *testing.T) {
+		unborn := filepath.Join(t.TempDir(), "unborn")
+		if err := os.MkdirAll(unborn, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, unborn, "init", "-q", "-b", "main")
+		gitIn(t, unborn, "sparse-checkout", "set", "--cone", "--", "src")
+
+		var calls atomic.Int32
+		compute := readRealStatus(unborn, &calls)
+
+		st1 := c.stampOf(unborn)
+		if !st1.known || st1.index.ok || !st1.sparseCheckout.ok || st1 != stampOf(unborn) {
+			t.Fatalf("initial unborn stamp mismatch: cached=%+v stateless=%+v", st1, stampOf(unborn))
+		}
+		res1 := c.get(ctx, unborn, true, compute)
+		if res1.err != nil || !res1.found || !slices.Equal(res1.status.Sparse, []string{"src"}) {
+			t.Fatalf("initial unborn get = %+v (status=%+v)", res1, res1.status)
+		}
+
+		gitIn(t, unborn, "sparse-checkout", "add", "docs")
+		st2 := c.stampOf(unborn)
+		if st2 == st1 || st2 != stampOf(unborn) || st2.index.ok || st2.sparseCheckout == st1.sparseCheckout {
+			t.Fatalf("after unborn sparse-checkout add:\nst1=%+v\nst2=%+v\nstateless=%+v", st1, st2, stampOf(unborn))
+		}
+		res2 := c.get(ctx, unborn, true, compute)
+		if res2.err != nil || calls.Load() != 2 || !slices.Contains(res2.status.Sparse, "src") || !slices.Contains(res2.status.Sparse, "docs") {
+			t.Fatalf("after unborn sparse-checkout add: calls=%d status=%+v err=%v", calls.Load(), res2.status, res2.err)
+		}
+	})
 }
