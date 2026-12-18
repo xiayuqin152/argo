@@ -523,6 +523,10 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 				reopen, cancel := context.WithTimeout(ctx, announceWait)
 				defer cancel()
 				m.mu.Lock()
+				if m.closed {
+					m.mu.Unlock()
+					return Info{}, errors.New("Argo 正在停止")
+				}
 				l.cancel = cancel
 				m.mu.Unlock()
 				if err := m.opts.Mac.Request(reopen, "channel.open", s); err != nil {
@@ -555,6 +559,7 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	saveAttempted := false
 	fail := func(err error) (Info, error) {
 		m.mu.Lock()
+		closed := m.closed
 		if m.open[s.Name] == l {
 			delete(m.open, s.Name)
 		}
@@ -565,7 +570,7 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 				log.Printf("channel %q: saving failed-open rollback: %v", s.Name, cleanupErr)
 			}
 		}
-		if announced && m.opts.Mac != nil {
+		if announced && !closed && m.opts.Mac != nil {
 			rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			if cleanupErr := m.opts.Mac.Request(rollback, "channel.close", map[string]string{"name": s.Name}); cleanupErr != nil {
 				log.Printf("channel %q: opening rollback: %v", s.Name, cleanupErr)
@@ -606,6 +611,10 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 		return fail(&control.Error{Msg: "通道打开已取消（权限已撤销或调用方断开）", Code: control.CodeDisconnected})
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return fail(errors.New("Argo 正在停止"))
+	}
 	l.info.State = "ready"
 	m.mu.Unlock()
 	saveAttempted = true
@@ -689,10 +698,24 @@ func (m *Manager) Get(name string) (Info, bool) {
 	return m.snapshot(l), true
 }
 
+// BeginShutdown marks the manager as stopping and cancels pending open/consent
+// waits without taking opMu, so callers draining control/HTTP handlers before
+// Shutdown do not trigger rollback opens or close RPCs.
+func (m *Manager) BeginShutdown() {
+	m.mu.Lock()
+	m.closed = true
+	for _, l := range m.open {
+		if l.cancel != nil {
+			l.cancel()
+		}
+	}
+	m.mu.Unlock()
+}
+
 // Shutdown stops listening (serve is exiting) but keeps the channels
 // recorded, so the next serve listens again.
 func (m *Manager) Shutdown() {
-	m.RevokePending()
+	m.BeginShutdown()
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	m.mu.Lock()

@@ -1816,3 +1816,348 @@ func TestLocalHostStreamWriterImplementsFlusherForSSE(t *testing.T) {
 		})
 	}
 }
+
+func TestNeedsRemoteBrowserSessionAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		method, target string
+		want           bool
+	}{
+		{http.MethodPost, "/api/browser/grant", true},
+		{http.MethodDelete, "/api/browser/grant", true},
+		{http.MethodPost, "/api/browser/evidence", true},
+		{http.MethodPost, "/api/workspaces/w1/agents/r1/dispatch", true},
+		{http.MethodPost, "/api/workspaces/w1/agents/r1/dispatch/e1/link", true},
+
+		{http.MethodGet, "/api/browser/grant", false},
+		{http.MethodPut, "/api/browser/grant", false},
+		{http.MethodGet, "/api/browser/evidence", false},
+		{http.MethodDelete, "/api/browser/evidence", false},
+		{http.MethodPost, "/api/browser/grant/extra", false},
+		{http.MethodGet, "/api/workspaces/w1/agents/r1/dispatch", false},
+		{http.MethodPost, "/api/workspaces/w1/agents/r1/dispatch/", false},
+		{http.MethodPost, "/api/workspaces/w1/agents/r1/dispatch/e1/other", false},
+		{http.MethodPost, "/api/workspaces/./agents/r1/dispatch", false},
+		{http.MethodPost, "/api/workspaces/../agents/r1/dispatch", false},
+		{http.MethodPost, "/api/workspaces//agents/r1/dispatch", false},
+		{http.MethodPost, "/api/workspaces/w1/agents/r1/dispatch/../link", false},
+		{http.MethodPost, "/api/agent-approvals/req1/approve", false},
+		{http.MethodPost, "/api/agent-approvals/req1/reject", false},
+		{http.MethodPost, "/api/projects", false},
+		{http.MethodGet, "/api/projects", false},
+	} {
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		if got := needsRemoteBrowserSession(req); got != tc.want {
+			t.Errorf("needsRemoteBrowserSession(%s %s) = %v, want %v", tc.method, tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestRemoteBrowserSessionGatedRoutes(t *testing.T) {
+	h := newHarness(t, Options{})
+	h.bindLocal()
+
+	type seenReq struct {
+		method         string
+		path           string
+		browserSession bool
+		auth           string
+		cookie         string
+		pageKey        string
+		secFetchSite   string
+		origin         string
+		body           string
+	}
+	seen := make(chan seenReq, 32)
+	remoteSessions := auth.MemorySessions(tokenA)
+	remote := httptest.NewServer(auth.New(tokenA, remoteSessions).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bs := auth.BrowserSession(r)
+		reqBody, _ := io.ReadAll(r.Body)
+		seen <- seenReq{
+			method:         r.Method,
+			path:           r.URL.Path,
+			browserSession: bs,
+			auth:           r.Header.Get("Authorization"),
+			cookie:         r.Header.Get("Cookie"),
+			pageKey:        r.Header.Get(auth.PageKeyHeader),
+			secFetchSite:   r.Header.Get("Sec-Fetch-Site"),
+			origin:         r.Header.Get("Origin"),
+			body:           string(reqBody),
+		}
+		switch r.URL.Path {
+		case "/api/browser/grant",
+			"/api/browser/evidence",
+			"/api/workspaces/w1/agents/r1/dispatch",
+			"/api/workspaces/w1/agents/r1/dispatch/e1/link",
+			"/api/agent-approvals/req1/approve",
+			"/api/agent-approvals/req1/reject":
+			if !bs {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "browser session required"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": r.URL.Path})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"browserSession": bs, "path": r.URL.Path})
+		}
+	})))
+	t.Cleanup(remote.Close)
+	h.bind(hostA, remote.URL, tokenA)
+
+	localIDVal, err := h.sessions.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	localCookie := auth.CookieName(strings.TrimPrefix(h.srv.URL, "http://")) + "=" + localIDVal
+	localPageKey := h.sessions.PageKey(localIDVal)
+	browserHdr := func() http.Header {
+		return http.Header{
+			"Cookie":           {localCookie},
+			auth.PageKeyHeader: {localPageKey},
+			"Origin":           {h.srv.URL},
+			"Sec-Fetch-Site":   {"same-origin"},
+		}
+	}
+
+	// 1. All 5 non-approval BrowserSession-gated remote endpoints succeed for
+	// a local browser session, preserve POST bodies, reuse one remote session,
+	// and never leak local credentials or remote Set-Cookie headers.
+	allowlisted := []struct {
+		method, leaf, wantPath, payload string
+	}{
+		{http.MethodPost, "browser/grant", "/api/browser/grant", `{"tab":"t1","run":"r1"}`},
+		{http.MethodDelete, "browser/grant?tab=t1&run=r1", "/api/browser/grant", ""},
+		{http.MethodPost, "browser/evidence", "/api/browser/evidence", `{"tab":"t1"}`},
+		{http.MethodPost, "workspaces/w1/agents/r1/dispatch", "/api/workspaces/w1/agents/r1/dispatch", `{"items":["1"],"confirmed":true}`},
+		{http.MethodPost, "workspaces/w1/agents/r1/dispatch/e1/link", "/api/workspaces/w1/agents/r1/dispatch/e1/link", `{"items":["1"]}`},
+	}
+	var cachedRemoteCookie string
+	for _, tc := range allowlisted {
+		req, err := http.NewRequestWithContext(h.ctx, tc.method, h.srv.URL+prefix+"/"+hostA+"/"+tc.leaf, strings.NewReader(tc.payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header = browserHdr()
+		resp, err := h.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("browser session %s %s: status=%d body=%s", tc.method, tc.leaf, resp.StatusCode, body)
+		}
+		if len(resp.Header.Values("Set-Cookie")) != 0 {
+			t.Fatalf("remote Set-Cookie leaked on %s %s", tc.method, tc.leaf)
+		}
+		got := <-seen
+		if !got.browserSession || got.path != tc.wantPath || got.body != tc.payload || got.auth != "" || got.secFetchSite != "same-origin" || got.origin != remote.URL {
+			t.Fatalf("remote did not receive valid browser session on %s %s: %+v", tc.method, tc.leaf, got)
+		}
+		if strings.Contains(got.cookie, localIDVal) || got.pageKey == localPageKey || got.pageKey == "" {
+			t.Fatalf("local credential leaked or remote pageKey missing on %s %s: %+v", tc.method, tc.leaf, got)
+		}
+		if cachedRemoteCookie == "" {
+			cachedRemoteCookie = got.cookie
+		} else if got.cookie != cachedRemoteCookie {
+			t.Fatalf("remote session not reused across %s %s: got %q, want %q", tc.method, tc.leaf, got.cookie, cachedRemoteCookie)
+		}
+	}
+	if n := remoteSessions.Len(); n != 1 {
+		t.Fatalf("remoteSessions.Len() = %d after 5 allowlisted calls, want 1", n)
+	}
+
+	// 2. Revoking the remote session recovers automatically on the next request
+	// and caches the newly issued remote session.
+	if err := remoteSessions.RevokeAll(); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/browser/grant", browserHdr())
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("post-revoke browser/grant: status=%d body=%s", resp.StatusCode, body)
+	}
+	gotAfterRevoke := <-seen
+	if !gotAfterRevoke.browserSession || gotAfterRevoke.cookie == "" || gotAfterRevoke.cookie == cachedRemoteCookie {
+		t.Fatalf("expected fresh remote session after revocation, got %+v (old=%q)", gotAfterRevoke, cachedRemoteCookie)
+	}
+	if resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/browser/evidence", browserHdr()); resp.StatusCode != http.StatusOK {
+		t.Fatalf("reuse after revoke: status=%d body=%s", resp.StatusCode, body)
+	}
+	if gotReuse := <-seen; gotReuse.cookie != gotAfterRevoke.cookie {
+		t.Fatalf("new remote session not reused: got %q, want %q", gotReuse.cookie, gotAfterRevoke.cookie)
+	}
+	if n := remoteSessions.Len(); n != 1 {
+		t.Fatalf("remoteSessions.Len() = %d after recovery, want 1", n)
+	}
+
+	// 3. Local Bearer callers must never gain remote BrowserSession authority.
+	for _, tc := range allowlisted {
+		resp, body := h.request(tc.method, prefix+"/"+hostA+"/"+tc.leaf, http.Header{
+			"Authorization": {"Bearer " + mainToken},
+			"Origin":        {h.srv.URL},
+		})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("bearer %s %s: status=%d body=%s, want 403", tc.method, tc.leaf, resp.StatusCode, body)
+		}
+		got := <-seen
+		if got.browserSession || got.auth != "Bearer "+tokenA || got.cookie != "" || got.pageKey != "" {
+			t.Fatalf("bearer caller unexpectedly got browser session on %s %s: %+v", tc.method, tc.leaf, got)
+		}
+	}
+
+	// 4. /api/agent-approvals/* and ordinary routes continue using Bearer auth
+	// even for local browser sessions (approvals keep the native bridge guard).
+	for _, leaf := range []string{"agent-approvals/req1/approve", "agent-approvals/req1/reject"} {
+		resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/"+leaf, browserHdr())
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("approval %s via desktop proxy: status=%d body=%s, want 403", leaf, resp.StatusCode, body)
+		}
+		got := <-seen
+		if got.browserSession || got.auth != "Bearer "+tokenA || got.cookie != "" || got.pageKey != "" {
+			t.Fatalf("approval %s unexpectedly used browser session: %+v", leaf, got)
+		}
+	}
+	resp, body = h.request(http.MethodPost, prefix+"/"+hostA+"/projects", browserHdr())
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ordinary route projects: status=%d body=%s", resp.StatusCode, body)
+	}
+	if got := <-seen; got.browserSession || got.auth != "Bearer "+tokenA || got.cookie != "" {
+		t.Fatalf("ordinary route used browser session: %+v", got)
+	}
+
+	// 5. Closing the route clears the cached remote session cookie.
+	h.d.mu.Lock()
+	rt := h.d.hosts[hostA]
+	h.d.mu.Unlock()
+	rt.mu.Lock()
+	beforeClose := rt.browserCookie
+	rt.mu.Unlock()
+	if beforeClose == "" {
+		t.Fatal("expected cached browserCookie before close")
+	}
+	if out := h.command(message{Op: "offline", HostID: hostA}); !out.OK {
+		t.Fatal(out.Message)
+	}
+	rt.mu.Lock()
+	afterClose := rt.browserCookie
+	rt.mu.Unlock()
+	if afterClose != "" {
+		t.Fatalf("browserCookie survived route close: %q", afterClose)
+	}
+}
+
+func TestRemoteBrowserSessionHandshakeErrors(t *testing.T) {
+	issueLocalBrowserHdr := func(t *testing.T, h *harness) http.Header {
+		t.Helper()
+		id, err := h.sessions.Issue()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return http.Header{
+			"Cookie":           {auth.CookieName(strings.TrimPrefix(h.srv.URL, "http://")) + "=" + id},
+			auth.PageKeyHeader: {h.sessions.PageKey(id)},
+			"Origin":           {h.srv.URL},
+			"Sec-Fetch-Site":   {"same-origin"},
+		}
+	}
+
+	t.Run("remote 401 surfaces host header and notSent", func(t *testing.T) {
+		h := newHarness(t, Options{})
+		h.bindLocal()
+		var leafHits atomic.Int64
+		// Remote daemon expects tokenB while router registered tokenA.
+		remote := upstream(t, tokenB, func(w http.ResponseWriter, r *http.Request) {
+			leafHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		h.bind(hostA, remote.URL, tokenA)
+
+		resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/browser/grant", issueLocalBrowserHdr(t, h))
+		if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("X-Loom-Remote-Host") != hostA {
+			t.Fatalf("handshake 401: status=%d header=%q body=%s", resp.StatusCode, resp.Header.Get("X-Loom-Remote-Host"), body)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("decode 401 body: %v (%s)", err, body)
+		}
+		if raw["notSent"] != true || raw["hostID"] != hostA {
+			t.Fatalf("handshake 401 fault missing notSent/hostID: %s", body)
+		}
+		if leafHits.Load() != 0 {
+			t.Fatalf("leaf handler executed despite handshake 401: hits=%d", leafHits.Load())
+		}
+	})
+
+	t.Run("handshake timeout returns 504 notSent", func(t *testing.T) {
+		h := newHarness(t, Options{Timeout: 40 * time.Millisecond})
+		h.bindLocal()
+		slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		t.Cleanup(slow.Close)
+		h.bind(hostA, slow.URL, tokenA)
+
+		resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/browser/grant", issueLocalBrowserHdr(t, h))
+		var out fault
+		if err := json.Unmarshal(body, &out); err != nil || resp.StatusCode != http.StatusGatewayTimeout || out.Code != "host_timeout" || !out.NotSent {
+			t.Fatalf("handshake timeout: status=%d fault=%+v err=%v", resp.StatusCode, out, err)
+		}
+	})
+
+	t.Run("invalid handshake redirect or cookie rejected pre-send", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			respond func(w http.ResponseWriter, r *http.Request)
+		}{
+			{
+				name: "foreign location",
+				respond: func(w http.ResponseWriter, r *http.Request) {
+					http.SetCookie(w, &http.Cookie{Name: auth.CookieName(r.Host), Value: tokenA, Path: "/", HttpOnly: true})
+					w.Header().Set("Location", "https://evil.example/#loom-key="+tokenB)
+					w.WriteHeader(http.StatusSeeOther)
+				},
+			},
+			{
+				name: "non-httponly cookie",
+				respond: func(w http.ResponseWriter, r *http.Request) {
+					http.SetCookie(w, &http.Cookie{Name: auth.CookieName(r.Host), Value: tokenA, Path: "/", HttpOnly: false})
+					w.Header().Set("Location", "/#loom-key="+tokenB)
+					w.WriteHeader(http.StatusSeeOther)
+				},
+			},
+			{
+				name: "missing cookie on fresh handshake",
+				respond: func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Location", "/#loom-key="+tokenB)
+					w.WriteHeader(http.StatusSeeOther)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHarness(t, Options{})
+				h.bindLocal()
+				var apiHits atomic.Int64
+				bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/" {
+						tc.respond(w, r)
+						return
+					}
+					apiHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				t.Cleanup(bad.Close)
+				h.bind(hostA, bad.URL, tokenA)
+
+				resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/browser/grant", issueLocalBrowserHdr(t, h))
+				var out fault
+				if err := json.Unmarshal(body, &out); err != nil || resp.StatusCode != http.StatusBadGateway || out.Code != "host_unreachable" || !out.NotSent {
+					t.Fatalf("bad handshake %s: status=%d fault=%+v err=%v", tc.name, resp.StatusCode, out, err)
+				}
+				if apiHits.Load() != 0 {
+					t.Fatalf("leaf endpoint called after invalid handshake %s", tc.name)
+				}
+			})
+		}
+	})
+}

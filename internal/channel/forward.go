@@ -129,6 +129,10 @@ func (m *Manager) Update(ctx context.Context, name string, s Spec) (Info, error)
 		return Info{}, err
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return Info{}, errors.New("Argo 正在停止")
+	}
 	delete(m.open, name)
 	m.mu.Unlock()
 	m.unbind(old)
@@ -139,32 +143,45 @@ func (m *Manager) Update(ctx context.Context, name string, s Spec) (Info, error)
 		return info, nil
 	}
 	m.mu.Lock()
-	revoked := m.editRevoked(revision)
+	stop := m.closed || m.editRevoked(revision)
 	m.mu.Unlock()
-	if revoked {
+	if stop {
 		return Info{}, err
 	}
 	rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), announceWait)
 	defer cancel()
 	if _, restoreErr := m.openLocked(rollback, original.Spec, &revision, nil); restoreErr != nil {
+		m.mu.Lock()
+		stop := m.closed || m.editRevoked(revision)
+		m.mu.Unlock()
+		if stop {
+			return Info{}, err
+		}
 		l := &live{info: Info{Spec: original.Spec, Created: original.Created, State: "error", LastError: restoreErr.Error()}, conns: map[net.Conn]struct{}{}, stop: make(chan struct{})}
 		if bindErr := m.bind(l); bindErr != nil {
 			l.info.Error = bindErr.Error()
 		}
 		m.mu.Lock()
-		// A revoke can remove an opening entry without taking opMu. Do not
-		// resurrect an intent after permission has been revoked.
-		revoked := m.editRevoked(revision)
-		if !revoked {
+		// A revoke or shutdown can arrive without taking opMu. Do not
+		// resurrect an intent or listener after permission was revoked or
+		// shutdown started.
+		stop = m.closed || m.editRevoked(revision)
+		if !stop {
 			m.open[name] = l
 		}
 		m.mu.Unlock()
-		if revoked {
+		if stop {
 			m.unbind(l)
-		} else {
-			m.serve(l)
+			return Info{}, err
 		}
+		m.serve(l)
 		err = errors.Join(err, fmt.Errorf("恢复原转发失败：%w", restoreErr))
+	}
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return Info{}, err
 	}
 	return Info{}, errors.Join(err, m.save())
 }

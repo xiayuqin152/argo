@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,11 +28,12 @@ type route struct {
 	transport      *http.Transport
 	headerTimeout  time.Duration
 
-	mu      sync.Mutex
-	address string
-	bearer  string
-	closed  bool
-	conns   map[*routeConn]struct{}
+	mu            sync.Mutex
+	address       string
+	bearer        string
+	browserCookie string
+	closed        bool
+	conns         map[*routeConn]struct{}
 }
 
 func newRoute(d *Router, owner *session, m message, address string) *route {
@@ -80,7 +83,7 @@ func (rt *route) close() {
 		return
 	}
 	rt.closed = true
-	rt.bearer, rt.address = "", ""
+	rt.bearer, rt.address, rt.browserCookie = "", "", ""
 	connections := make([]*routeConn, 0, len(rt.conns))
 	for conn := range rt.conns {
 		connections = append(connections, conn)
@@ -176,6 +179,157 @@ func location(value string, request *http.Request, hostID string) (string, error
 	return resolved.String(), nil
 }
 
+var errBrowserSession = errors.New("无法验证目标宿主的用户会话")
+
+func validPathSegment(s string) bool {
+	return s != "" && s != "." && s != ".."
+}
+
+// needsRemoteBrowserSession matches ONLY the 5 non-approval BrowserSession-gated
+// leaf endpoints. /api/agent-approvals/* is intentionally excluded so it retains
+// its stricter native Swift WebKit main-frame loomApproval bridge.
+func needsRemoteBrowserSession(r *http.Request) bool {
+	p := r.URL.Path
+	if p == "" || p[0] != '/' || path.Clean(p) != p || strings.ContainsAny(p, "\\\x00") {
+		return false
+	}
+	switch p {
+	case "/api/browser/grant":
+		return r.Method == http.MethodPost || r.Method == http.MethodDelete
+	case "/api/browser/evidence":
+		return r.Method == http.MethodPost
+	}
+	if r.Method != http.MethodPost {
+		return false
+	}
+	segs := strings.Split(p[1:], "/")
+	if len(segs) == 6 {
+		return segs[0] == "api" && segs[1] == "workspaces" && validPathSegment(segs[2]) &&
+			segs[3] == "agents" && validPathSegment(segs[4]) && segs[5] == "dispatch"
+	}
+	if len(segs) == 8 {
+		return segs[0] == "api" && segs[1] == "workspaces" && validPathSegment(segs[2]) &&
+			segs[3] == "agents" && validPathSegment(segs[4]) && segs[5] == "dispatch" &&
+			validPathSegment(segs[6]) && segs[7] == "link"
+	}
+	return false
+}
+
+// remoteBrowserSession obtains or reuses a route-owned browser session on the
+// remote daemon without leaking local credentials or churn on web-sessions.json.
+func (rt *route) remoteBrowserSession(ctx context.Context, address, bearer string) (cookieName, cookieVal, pageKey string, unauthorized bool, err error) {
+	cookieName = auth.CookieName(address)
+	rt.mu.Lock()
+	if rt.closed {
+		rt.mu.Unlock()
+		return "", "", "", false, context.Canceled
+	}
+	reqCookie := rt.browserCookie
+	rt.mu.Unlock()
+
+	hctx, cancel := context.WithTimeout(ctx, rt.headerTimeout)
+	defer cancel()
+
+	handshakeURL := &url.URL{
+		Scheme:   "http",
+		Host:     address,
+		Path:     "/",
+		RawQuery: url.Values{"t": {bearer}}.Encode(),
+	}
+	req, err := http.NewRequestWithContext(hctx, http.MethodGet, handshakeURL.String(), nil)
+	if err != nil {
+		return "", "", "", false, errBrowserSession
+	}
+	req.Header.Set("Origin", "http://"+address)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	if reqCookie != "" {
+		req.Header.Set("Cookie", cookieName+"="+reqCookie)
+	}
+
+	client := &http.Client{
+		Transport: rt.transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		// Never return *url.Error raw: it contains handshakeURL with ?t=<bearer>.
+		var network net.Error
+		switch {
+		case rt.ctx.Err() != nil:
+			return "", "", "", false, context.Canceled
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(hctx.Err(), context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
+			return "", "", "", false, context.DeadlineExceeded
+		case errors.Is(err, context.Canceled):
+			return "", "", "", false, context.Canceled
+		default:
+			return "", "", "", false, errBrowserSession
+		}
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+	}()
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		rt.mu.Lock()
+		rt.browserCookie = ""
+		rt.mu.Unlock()
+		return "", "", "", true, nil
+	}
+	if resp.StatusCode != http.StatusSeeOther {
+		return "", "", "", false, errBrowserSession
+	}
+
+	loc := resp.Header.Get("Location")
+	if loc == "" || strings.ContainsAny(loc, "\\\r\n") {
+		return "", "", "", false, errBrowserSession
+	}
+	redirect, err := url.Parse(loc)
+	if err != nil || redirect.IsAbs() || redirect.Scheme != "" || redirect.Host != "" || redirect.User != nil ||
+		redirect.Opaque != "" || redirect.Path != "/" || redirect.RawQuery != "" || redirect.ForceQuery || redirect.Fragment == "" {
+		return "", "", "", false, errBrowserSession
+	}
+	fields, err := url.ParseQuery(redirect.Fragment)
+	if err != nil || len(fields) != 1 || len(fields["loom-key"]) != 1 {
+		return "", "", "", false, errBrowserSession
+	}
+	pageKey = fields["loom-key"][0]
+	if !auth.ValidToken(pageKey) {
+		return "", "", "", false, errBrowserSession
+	}
+
+	nextCookie := reqCookie
+	if len(resp.Header.Values("Set-Cookie")) > 0 {
+		var issued *http.Cookie
+		for _, c := range resp.Cookies() {
+			if c.Name == cookieName {
+				if issued != nil {
+					return "", "", "", false, errBrowserSession
+				}
+				issued = c
+			}
+		}
+		if issued == nil || !issued.HttpOnly || issued.Path != "/" || (issued.Domain != "" && issued.Domain != "127.0.0.1") || issued.MaxAge < 0 || !auth.ValidToken(issued.Value) {
+			return "", "", "", false, errBrowserSession
+		}
+		nextCookie = issued.Value
+	}
+	if !auth.ValidToken(nextCookie) {
+		return "", "", "", false, errBrowserSession
+	}
+
+	rt.mu.Lock()
+	if rt.closed {
+		rt.mu.Unlock()
+		return "", "", "", false, context.Canceled
+	}
+	rt.browserCookie = nextCookie
+	rt.mu.Unlock()
+	return cookieName, nextCookie, pageKey, false, nil
+}
+
 func (rt *route) proxy(w http.ResponseWriter, r *http.Request) {
 	rt.mu.Lock()
 	if rt.closed {
@@ -192,6 +346,29 @@ func (rt *route) proxy(w http.ResponseWriter, r *http.Request) {
 	if rt.ctx.Err() != nil {
 		failNotSent(w, 503, rt.id, "host_offline", "宿主已断线，请重新连接该宿主")
 		return
+	}
+	useBrowserSession := auth.BrowserSession(r) && needsRemoteBrowserSession(r)
+	var browserCookieName, browserCookie, browserPageKey string
+	if useBrowserSession {
+		var unauthorized bool
+		var err error
+		browserCookieName, browserCookie, browserPageKey, unauthorized, err = rt.remoteBrowserSession(ctx, address, bearer)
+		if unauthorized {
+			w.Header().Set("X-Loom-Remote-Host", rt.id)
+			failNotSent(w, http.StatusUnauthorized, rt.id, "host_unauthorized", "目标宿主拒绝了连接凭据，请重新配对")
+			return
+		}
+		if err != nil {
+			status, code, message := 502, "host_unreachable", "无法连接目标宿主；检查远程网络后，在侧栏该宿主行点「重连」"
+			switch {
+			case rt.ctx.Err() != nil:
+				status, code, message = 503, "host_offline", "宿主已断线，请重新连接该宿主"
+			case errors.Is(err, context.DeadlineExceeded):
+				status, code, message = 504, "host_timeout", "目标宿主响应超时；稍后重试，或检查远程网络"
+			}
+			failNotSent(w, status, rt.id, code, message)
+			return
+		}
 	}
 	// Connection acquisition is always bounded. For audited slow APIs the
 	// leaf handler owns the business deadline once a connection is acquired.
@@ -221,8 +398,14 @@ func (rt *route) proxy(w http.ResponseWriter, r *http.Request) {
 			stripCredentials(pr.Out)
 			pr.Out.URL.Scheme, pr.Out.URL.Host = "http", address
 			pr.Out.Host = address
-			pr.Out.Header.Set("Authorization", "Bearer "+bearer)
 			pr.Out.Header.Set("Origin", "http://"+address)
+			if useBrowserSession {
+				pr.Out.Header.Set("Cookie", browserCookieName+"="+browserCookie)
+				pr.Out.Header.Set(auth.PageKeyHeader, browserPageKey)
+				pr.Out.Header.Set("Sec-Fetch-Site", "same-origin")
+			} else {
+				pr.Out.Header.Set("Authorization", "Bearer "+bearer)
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			headerTimer.Stop()
@@ -233,6 +416,13 @@ func (rt *route) proxy(w http.ResponseWriter, r *http.Request) {
 			// header is set by the router, which is the only path that talks to
 			// a dev machine; a direct page-host 401 has no header.
 			if resp.StatusCode == http.StatusUnauthorized {
+				if useBrowserSession {
+					rt.mu.Lock()
+					if rt.browserCookie == browserCookie {
+						rt.browserCookie = ""
+					}
+					rt.mu.Unlock()
+				}
 				resp.Header.Set("X-Loom-Remote-Host", rt.id)
 			}
 			if v := resp.Header.Get("Location"); v != "" {

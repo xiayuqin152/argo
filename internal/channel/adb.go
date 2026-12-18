@@ -263,7 +263,17 @@ func (m *Manager) phoneStream(ctx context.Context, s Spec) (io.ReadWriteCloser, 
 	if err != nil {
 		return nil, err
 	}
-	c.SetDeadline(time.Now().Add(requestWait))
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	fail := func(err error) (io.ReadWriteCloser, error) {
+		stop()
+		c.Close()
+		return nil, ctxIOError(ctx, err)
+	}
+	deadline := time.Now().Add(requestWait)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	c.SetDeadline(deadline)
 	transport := "host:transport-any"
 	if s.Serial != "" {
 		transport = "host:transport:" + s.Serial
@@ -271,16 +281,17 @@ func (m *Manager) phoneStream(ctx context.Context, s Spec) (io.ReadWriteCloser, 
 	br := bufio.NewReader(c)
 	for _, req := range []string{transport, "tcp:" + strconv.Itoa(s.Port)} {
 		if _, err := c.Write(encodeRequest(req)); err != nil {
-			c.Close()
-			return nil, err
+			return fail(err)
 		}
 		if err := readStatus(br); err != nil {
-			c.Close()
-			return nil, err
+			return fail(err)
 		}
 	}
 	c.SetDeadline(time.Time{})
-	return &bufferedConn{Conn: c, r: br}, nil
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	return &cancelConn{bufferedConn: &bufferedConn{Conn: c, r: br}, stop: stop}, nil
 }
 
 // bufferedConn reads through the bufio.Reader that may hold early bytes.

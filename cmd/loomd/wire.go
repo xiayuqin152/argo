@@ -863,6 +863,7 @@ func (f *features) close() {
 	f.usage.Close()
 	f.tps.Close()
 	f.hostres.Close()
+	f.channels.BeginShutdown()
 	f.control.Close()
 	if f.scmAgents != nil {
 		f.scmAgents()
