@@ -1302,3 +1302,396 @@ func TestDeleteExternalTerminalCleansBrowserTabsAcrossWorkspaces(t *testing.T) {
 		t.Fatalf("remaining groups = %+v, want only b5 and b7", saved.Groups)
 	}
 }
+
+func TestExternalTerminalSharedProjectEventsFanOut(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	dirShared := filepath.Join(root, "repo")
+	dirDeep := filepath.Join(dirShared, "sub")
+	dirOther := filepath.Join(root, "other")
+	dirOut := filepath.Join(root, "outside")
+	for _, d := range []string{dirShared, dirDeep, dirOther, dirOut} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wsStore := workspace.OpenAt(filepath.Join(root, "workspaces.json"))
+	ws1, err := workspacetest.Create(wsStore, "ws1", []workspace.Root{{Path: dirShared, Name: "repo", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := wsStore.Create("ws2", ws1.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDeep, err := workspacetest.Create(wsStore, "ws-deep", []workspace.Root{{Path: dirDeep, Name: "sub", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsOther, err := workspacetest.Create(wsStore, "ws-other", []workspace.Root{{Path: dirOther, Name: "other", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ms := providers.ManualSession{
+		Engine:       "claude",
+		ID:           "ext-events-sess",
+		PID:          os.Getpid(),
+		ProcessStart: providers.ProcessStart(os.Getpid()),
+		Transcript:   filepath.Join(t.TempDir(), "ext-events.jsonl"),
+	}
+	write(t, ms.Transcript, `{"type":"user","sessionId":"ext-events-sess"}`+"\n")
+	origin := ms.Identity()
+
+	origFG, origBind := chatForegroundProcesses, unmanagedBindManualSession
+	origLive, origInput, origWait := chatLiveUnmanagedIdentity, terminalInputUnmanaged, modelSwitchWait
+	t.Cleanup(func() {
+		chatForegroundProcesses, unmanagedBindManualSession = origFG, origBind
+		chatLiveUnmanagedIdentity, terminalInputUnmanaged, modelSwitchWait = origLive, origInput, origWait
+	})
+	chatForegroundProcesses = func(int) []providers.ForegroundProcess {
+		return []providers.ForegroundProcess{{Name: "claude", PID: ms.PID, Start: ms.ProcessStart}}
+	}
+	unmanagedBindManualSession = func(*Server, context.Context, string, []providers.ForegroundProcess, string) (providers.ManualSession, bool, bool) {
+		return ms, true, false
+	}
+	chatLiveUnmanagedIdentity = func(*Server, ptyd.Info) (string, string, string, terminalAgentIdentity, string) {
+		return "claude", "claude", "Claude", origin, ms.Transcript
+	}
+	terminalInputUnmanaged = func(*Server, context.Context, ptyd.Info) (*terminalUnmanaged, *unmanagedNative) {
+		return &terminalUnmanaged{Engine: "claude", identity: origin}, &unmanagedNative{Session: ms}
+	}
+	modelSwitchWait = 2 * time.Second
+	stubScreen(t, idleScreen, nil)
+
+	var termsMu sync.Mutex
+	terms := map[string]ptyd.Info{
+		"hc-shared": {ID: "hc-shared", External: true, WS: "", CWD: dirShared, CwdNow: dirShared, Alive: true, PID: os.Getpid(), Title: "init-shared"},
+		"hc-deep":   {ID: "hc-deep", External: true, WS: "", CWD: dirDeep, CwdNow: dirDeep, Alive: true, PID: os.Getpid(), Title: "init-deep"},
+		"hc-out":    {ID: "hc-out", External: true, WS: "", CWD: dirOut, CwdNow: dirOut, Alive: true, PID: os.Getpid(), Title: "init-out"},
+	}
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	t.Cleanup(srvCancel)
+	s := &Server{
+		ctx:      srvCtx,
+		WS:       wsStore,
+		Token:    testToken,
+		timing:   Timing{PollEvery: time.Hour},
+		attempts: newAttemptCache(),
+		PTY: fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			termsMu.Lock()
+			defer termsMu.Unlock()
+			switch req.Op {
+			case "get":
+				if info, ok := terms[req.ID]; ok {
+					return ptyd.Response{OK: true, Terminal: &info}
+				}
+				return ptyd.Response{Error: "terminal not found"}
+			case "rename":
+				info, ok := terms[req.ID]
+				if !ok {
+					return ptyd.Response{Error: "terminal not found"}
+				}
+				info.Title = req.Title
+				info.Pinned = req.Title != ""
+				terms[req.ID] = info
+				return ptyd.Response{OK: true}
+			case "screen":
+				return ptyd.Response{OK: true, Screen: &idleScreen}
+			case "input":
+				if string(req.Data) == "\r" {
+					f, err := os.OpenFile(ms.Transcript, os.O_APPEND|os.O_WRONLY, 0o600)
+					if err == nil {
+						_, _ = f.WriteString(`{"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to claude-sonnet-4-6 for this session only</local-command-stdout>","timestamp":"` + time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano) + `"}` + "\n")
+						_ = f.Close()
+					}
+				}
+				return ptyd.Response{OK: true}
+			case "attach":
+				return ptyd.Response{Error: "attach unsupported in fake pty"}
+			default:
+				return ptyd.Response{OK: true}
+			}
+		}),
+	}
+	s.ends = newEndRecorder(s)
+	s.agents = newAgentHub(s)
+	s.wakes = &terminalWakes{s: s, path: filepath.Join(t.TempDir(), "terminal-wakes.json")}
+	t.Cleanup(func() {
+		srvCancel()
+		s.bg.Wait()
+	})
+
+	subWS1, stopWS1 := s.agents.subscribeFor(ws1.ID, agentFeedEvents)
+	defer stopWS1()
+	subWS2, stopWS2 := s.agents.subscribeFor(ws2.ID, agentFeedEvents)
+	defer stopWS2()
+	subDeep, stopDeep := s.agents.subscribeFor(wsDeep.ID, agentFeedEvents)
+	defer stopDeep()
+	subOther, stopOther := s.agents.subscribeFor(wsOther.ID, agentFeedEvents)
+	defer stopOther()
+	subAll, stopAll := s.agents.subscribeFor("", agentFeedEvents)
+	defer stopAll()
+
+	drain := func() {
+		for _, sub := range []*agentSub{subWS1, subWS2, subDeep, subOther, subAll} {
+			for {
+				select {
+				case <-sub.C:
+				default:
+					goto next
+				}
+			}
+		next:
+		}
+	}
+	expectEvent := func(t *testing.T, sub *agentSub, desc string, match func(agentEvent) bool) {
+		t.Helper()
+		select {
+		case ev := <-sub.C:
+			if !match(ev) {
+				t.Fatalf("%s: unexpected event %+v", desc, ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s: timed out waiting for event", desc)
+		}
+	}
+	expectNone := func(t *testing.T, sub *agentSub, desc string) {
+		t.Helper()
+		select {
+		case ev := <-sub.C:
+			t.Fatalf("%s: unexpected leaked event %+v", desc, ev)
+		default:
+		}
+	}
+
+	// 1. terminalWakes.changed
+	t.Run("terminalWakes.changed", func(t *testing.T) {
+		drain()
+		s.wakes.changed("hc-shared")
+		expectEvent(t, subWS1, "wakes ws1", func(ev agentEvent) bool { return ev.WS == ws1.ID && ev.Terminal == "hc-shared" && ev.Wakes })
+		expectEvent(t, subWS2, "wakes ws2", func(ev agentEvent) bool { return ev.WS == ws2.ID && ev.Terminal == "hc-shared" && ev.Wakes })
+		expectNone(t, subDeep, "wakes wsDeep")
+		expectNone(t, subOther, "wakes wsOther")
+
+		drain()
+		s.wakes.changed("hc-deep")
+		expectEvent(t, subDeep, "wakes deep", func(ev agentEvent) bool { return ev.WS == wsDeep.ID && ev.Terminal == "hc-deep" && ev.Wakes })
+		expectNone(t, subWS1, "wakes deep->ws1")
+		expectNone(t, subWS2, "wakes deep->ws2")
+
+		drain()
+		s.wakes.changed("hc-out")
+		expectEvent(t, subAll, "wakes out", func(ev agentEvent) bool { return ev.External })
+		expectNone(t, subWS1, "wakes out->ws1")
+		expectNone(t, subWS2, "wakes out->ws2")
+	})
+
+	// 2. renameTerminal
+	t.Run("renameTerminal", func(t *testing.T) {
+		mux := http.NewServeMux()
+		s.registerTerminalRoutes(mux)
+
+		drain()
+		r := httptest.NewRequest(http.MethodPut, "/api/terminals/hc-shared", strings.NewReader(`{"title":"Shared Title"}`))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("PUT /api/terminals/hc-shared = %d %s", w.Code, w.Body)
+		}
+		expectEvent(t, subWS1, "rename ws1", func(ev agentEvent) bool {
+			return ev.WS == ws1.ID && ev.Terminal == "hc-shared" && ev.Title == "Shared Title" && ev.Pinned != nil && *ev.Pinned
+		})
+		expectEvent(t, subWS2, "rename ws2", func(ev agentEvent) bool {
+			return ev.WS == ws2.ID && ev.Terminal == "hc-shared" && ev.Title == "Shared Title" && ev.Pinned != nil && *ev.Pinned
+		})
+		expectNone(t, subDeep, "rename wsDeep")
+		expectNone(t, subOther, "rename wsOther")
+
+		drain()
+		rOut := httptest.NewRequest(http.MethodPut, "/api/terminals/hc-out", strings.NewReader(`{"title":"Out Title"}`))
+		rOut.Header.Set("Content-Type", "application/json")
+		wOut := httptest.NewRecorder()
+		mux.ServeHTTP(wOut, rOut)
+		if wOut.Code != http.StatusOK {
+			t.Fatalf("PUT /api/terminals/hc-out = %d %s", wOut.Code, wOut.Body)
+		}
+		expectEvent(t, subAll, "rename out", func(ev agentEvent) bool {
+			return ev.WS == "" && ev.Terminal == "hc-out" && ev.Title == "Out Title"
+		})
+		expectNone(t, subWS1, "rename out->ws1")
+		expectNone(t, subWS2, "rename out->ws2")
+	})
+
+	// 3. applyHerdrAppTitleEvent
+	t.Run("applyHerdrAppTitleEvent", func(t *testing.T) {
+		termsMu.Lock()
+		sh := terms["hc-shared"]
+		sh.Title, sh.Pinned = "App Shared", true
+		terms["hc-shared"] = sh
+		out := terms["hc-out"]
+		out.Title, out.Pinned = "App Out", true
+		terms["hc-out"] = out
+		termsMu.Unlock()
+
+		drain()
+		s.applyHerdrAppTitleEvent(ptyd.Event{
+			Type: "title", ID: "hc-shared", Title: "App Shared", Source: "herdr-app", Agent: json.RawMessage("{}"),
+		})
+		expectEvent(t, subWS1, "app-title ws1", func(ev agentEvent) bool {
+			return ev.WS == ws1.ID && ev.Terminal == "hc-shared" && ev.Title == "App Shared"
+		})
+		expectEvent(t, subWS2, "app-title ws2", func(ev agentEvent) bool {
+			return ev.WS == ws2.ID && ev.Terminal == "hc-shared" && ev.Title == "App Shared"
+		})
+		expectNone(t, subDeep, "app-title wsDeep")
+		expectNone(t, subOther, "app-title wsOther")
+
+		drain()
+		s.applyHerdrAppTitleEvent(ptyd.Event{
+			Type: "title", ID: "hc-out", Title: "App Out", Source: "herdr-app", Agent: json.RawMessage("{}"),
+		})
+		expectEvent(t, subAll, "app-title out", func(ev agentEvent) bool {
+			return ev.WS == "" && ev.Terminal == "hc-out" && ev.Title == "App Out"
+		})
+		expectNone(t, subWS1, "app-title out->ws1")
+		expectNone(t, subWS2, "app-title out->ws2")
+	})
+
+	// 4. terminalSeen
+	t.Run("terminalSeen", func(t *testing.T) {
+		mux := http.NewServeMux()
+		s.registerTerminalRoutes(mux)
+		for _, id := range []string{"hc-shared", "hc-out"} {
+			o := s.terminalObservations.entry(id)
+			o.mu.Lock()
+			o.pid = os.Getpid()
+			o.checked = time.Now()
+			o.procs = []providers.ForegroundProcess{{PID: ms.PID, Start: ms.ProcessStart, Name: "claude", Argv: []string{"claude"}}}
+			o.mu.Unlock()
+		}
+
+		drain()
+		r := httptest.NewRequest(http.MethodPost, "/api/terminals/hc-shared/seen", strings.NewReader(`{"waitingIDs":["q1"]}`))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("POST /api/terminals/hc-shared/seen = %d %s", w.Code, w.Body)
+		}
+		expectEvent(t, subWS1, "seen ws1", func(ev agentEvent) bool { return ev.WS == ws1.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectEvent(t, subWS2, "seen ws2", func(ev agentEvent) bool { return ev.WS == ws2.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectNone(t, subDeep, "seen wsDeep")
+		expectNone(t, subOther, "seen wsOther")
+
+		drain()
+		rOut := httptest.NewRequest(http.MethodPost, "/api/terminals/hc-out/seen", strings.NewReader(`{"waitingIDs":["q1"]}`))
+		rOut.Header.Set("Content-Type", "application/json")
+		wOut := httptest.NewRecorder()
+		mux.ServeHTTP(wOut, rOut)
+		if wOut.Code != http.StatusOK {
+			t.Fatalf("POST /api/terminals/hc-out/seen = %d %s", wOut.Code, wOut.Body)
+		}
+		expectEvent(t, subAll, "seen out", func(ev agentEvent) bool { return ev.External })
+		expectNone(t, subWS1, "seen out->ws1")
+		expectNone(t, subWS2, "seen out->ws2")
+	})
+
+	// 5. terminalModel
+	t.Run("terminalModel", func(t *testing.T) {
+		mux := http.NewServeMux()
+		s.registerTerminalRoutes(mux)
+
+		drain()
+		payload, _ := json.Marshal(map[string]any{"model": "claude-sonnet-4-6", "target": origin})
+		r := httptest.NewRequest(http.MethodPost, "/api/terminals/hc-shared/model", bytes.NewReader(payload))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("POST /api/terminals/hc-shared/model = %d %s", w.Code, w.Body)
+		}
+		var sw modelSwitch
+		if err := json.Unmarshal(w.Body.Bytes(), &sw); err != nil || !sw.Switched {
+			t.Fatalf("model switch response = %s %v", w.Body, err)
+		}
+		expectEvent(t, subWS1, "model ws1", func(ev agentEvent) bool { return ev.WS == ws1.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectEvent(t, subWS2, "model ws2", func(ev agentEvent) bool { return ev.WS == ws2.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectNone(t, subDeep, "model wsDeep")
+		expectNone(t, subOther, "model wsOther")
+	})
+
+	// 6. unmanagedTracker.observeWith (state change, CWD fallback, workspace transition, exit, and outside fallback)
+	t.Run("unmanagedTracker.observeWith", func(t *testing.T) {
+		drain()
+		var tr unmanagedTracker
+		t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		sharedInfo := ptyd.Info{ID: "hc-shared", External: true, WS: "", CWD: dirShared, CwdNow: dirShared, Alive: true, PID: os.Getpid()}
+		outInfo := ptyd.Info{ID: "hc-out", External: true, WS: "", CWD: dirOut, CwdNow: dirOut, Alive: true, PID: os.Getpid()}
+
+		// Seed initial state.
+		tr.observeWith(context.Background(), s.agents, []ptyd.Info{sharedInfo, outInfo}, t0, map[string]*terminalUnmanaged{
+			"hc-shared": {Engine: "claude", State: "working"},
+			"hc-out":    {Engine: "claude", State: "working"},
+		}, nil)
+		expectNone(t, subWS1, "seed ws1")
+		expectNone(t, subWS2, "seed ws2")
+
+		// Transition hc-shared working -> done: BOTH ws1 and ws2 receive TerminalState.
+		tr.observeWith(context.Background(), s.agents, []ptyd.Info{sharedInfo, outInfo}, t0.Add(2*time.Second), map[string]*terminalUnmanaged{
+			"hc-shared": {Engine: "claude", State: "done"},
+			"hc-out":    {Engine: "claude", State: "working"},
+		}, nil)
+		expectEvent(t, subWS1, "tracker state ws1", func(ev agentEvent) bool { return ev.WS == ws1.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectEvent(t, subWS2, "tracker state ws2", func(ev agentEvent) bool { return ev.WS == ws2.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectNone(t, subDeep, "tracker state wsDeep")
+		expectNone(t, subOther, "tracker state wsOther")
+
+		// CwdNow outside all workspaces falls back to CWD (dirShared) and still fans out to BOTH ws1 and ws2.
+		drain()
+		fallbackInfo := sharedInfo
+		fallbackInfo.CwdNow = dirOut
+		tr.observeWith(context.Background(), s.agents, []ptyd.Info{fallbackInfo, outInfo}, t0.Add(4*time.Second), map[string]*terminalUnmanaged{
+			"hc-shared": {Engine: "claude", State: "working"},
+			"hc-out":    {Engine: "claude", State: "working"},
+		}, nil)
+		expectEvent(t, subWS1, "tracker fallback ws1", func(ev agentEvent) bool { return ev.WS == ws1.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectEvent(t, subWS2, "tracker fallback ws2", func(ev agentEvent) bool { return ev.WS == ws2.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectNone(t, subDeep, "tracker fallback wsDeep")
+
+		// Moving hc-shared into dirDeep notifies departed ws1 & ws2 AND arrived wsDeep.
+		drain()
+		movedInfo := sharedInfo
+		movedInfo.CwdNow = dirDeep
+		tr.observeWith(context.Background(), s.agents, []ptyd.Info{movedInfo, outInfo}, t0.Add(6*time.Second), map[string]*terminalUnmanaged{
+			"hc-shared": {Engine: "claude", State: "working"},
+			"hc-out":    {Engine: "claude", State: "working"},
+		}, nil)
+		expectEvent(t, subWS1, "tracker depart ws1", func(ev agentEvent) bool { return ev.WS == ws1.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectEvent(t, subWS2, "tracker depart ws2", func(ev agentEvent) bool { return ev.WS == ws2.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectEvent(t, subDeep, "tracker arrive wsDeep", func(ev agentEvent) bool { return ev.WS == wsDeep.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectNone(t, subOther, "tracker move wsOther")
+
+		// Outside terminal hc-out state change preserves External: true fallback.
+		drain()
+		tr.observeWith(context.Background(), s.agents, []ptyd.Info{movedInfo, outInfo}, t0.Add(8*time.Second), map[string]*terminalUnmanaged{
+			"hc-shared": {Engine: "claude", State: "working"},
+			"hc-out":    {Engine: "claude", State: "done"},
+		}, nil)
+		expectEvent(t, subAll, "tracker out", func(ev agentEvent) bool { return ev.External })
+		expectNone(t, subWS1, "tracker out->ws1")
+		expectNone(t, subWS2, "tracker out->ws2")
+
+		// Terminal exit notifies its last matching workspace(s).
+		drain()
+		tr.observeWith(context.Background(), s.agents, []ptyd.Info{outInfo}, t0.Add(10*time.Second), map[string]*terminalUnmanaged{
+			"hc-out": {Engine: "claude", State: "done"},
+		}, nil)
+		expectEvent(t, subDeep, "tracker exit wsDeep", func(ev agentEvent) bool { return ev.WS == wsDeep.ID && ev.Terminal == "hc-shared" && ev.TerminalState })
+		expectNone(t, subWS1, "tracker exit ws1")
+		expectNone(t, subWS2, "tracker exit ws2")
+	})
+}

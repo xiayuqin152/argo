@@ -988,6 +988,7 @@ func ensureQueueWaker(t TaskMeta) error {
 	}
 	defer log.Close()
 	waker := exec.Command(executable, "task", "_drain")
+	waker.Env = detachedTaskRunnerEnv(os.Environ())
 	inScope(waker, runnerScopeUnit("drain"))
 	waker.Dir = dir
 	waker.Stdout, waker.Stderr = log, log

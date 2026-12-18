@@ -258,6 +258,16 @@ func commitOf(ctx context.Context, repo, ref string) (string, error) {
 	return commitOfRef(ctx, repo, ref, ref)
 }
 
+// commitOfBranchOrRef resolves a validated ref to a commit id, preferring local
+// branches and remote-tracking refs over same-named tags while preserving the
+// original ref text in error messages.
+func commitOfBranchOrRef(ctx context.Context, repo, ref string) (string, error) {
+	if err := checkRef(ref); err != nil {
+		return "", err
+	}
+	return commitOfRef(ctx, repo, resolveBaseRef(ctx, repo, ref), ref)
+}
+
 func commitOfRef(ctx context.Context, repo, ref, label string) (string, error) {
 	sha, err := gitLine(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	if err != nil || sha == "" {
@@ -282,12 +292,25 @@ func hasCommitRef(ctx context.Context, repo, ref string) bool {
 	return err == nil
 }
 
+func isHexOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
 // resolveBaseRef qualifies ref so a same-named tag cannot shadow a local branch
 // or remote-tracking ref (git resolves refs/tags/ before refs/heads/ and
-// refs/remotes/). Explicit full refs (refs/...), HEAD, tag-only names, and
-// commit OIDs pass through unchanged.
+// refs/remotes/). Explicit full refs (refs/...), HEAD, tag-only names, rev
+// expressions, and commit OIDs pass through unchanged.
 func resolveBaseRef(ctx context.Context, repo, ref string) string {
-	if ref == "" || ref == "HEAD" || strings.HasPrefix(ref, "refs/") || !ValidRef(ref) {
+	if ref == "" || ref == "HEAD" || ref == "@" || strings.HasPrefix(ref, "refs/") || isHexOID(ref) || strings.ContainsAny(ref, "^~") || !ValidRef(ref) {
 		return ref
 	}
 	if _, err := git(ctx, repo, "show-ref", "--verify", "--quiet", "refs/heads/"+ref); err == nil {

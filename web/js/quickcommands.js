@@ -331,21 +331,31 @@ function askBusy(running) {
 // terminal as it is after the dialog: one that ended meanwhile gets nothing.
 export async function rerunInTerminal(pane, command) {
   if (!command || !pane || pane.isAgentPane) return false;
-  if (!pane.info?.alive) { toast('这个终端已退出', 'warn'); return false; }
+  if (pane.released || !pane.info?.alive) { toast('这个终端已退出', 'warn'); return false; }
+  const hostID = pane.hostID || activeHostID();
+  const valid = () => !pane.released && term.paneOf(pane.id, hostID) === pane && !!pane.info?.alive;
   const item = { kind: 'shell', command };
   const running = M.runningCommand(pane.blocks);
   if (running) {
+    const focus = focusRef();
     const choice = await askBusy(running);
     if (choice === 'new') {
+      if (!stillFocused(focus) || (pane.hostID && pane.hostID !== focus.hostID) || (pane.ws && pane.ws !== focus.wsID)) {
+        toast('请先切回这个终端所在的主机和工作区，再在新终端里运行', 'warn');
+        return false;
+      }
       const info = await term.newTerminal(pane.info.cwdNow || pane.info.cwd);
       if (!info) return false;
-      return typeCommand(info.id, item, { bracketedMode: !!term.paneOf(info.id)?.bracketedMode });
+      return typeCommand(info.id, item, { hostID: focus.hostID, valid: () => stillFocused(focus), bracketedMode: !!term.paneOf(info.id, focus.hostID)?.bracketedMode });
     }
     if (choice !== 'send') return false;
-    if (term.paneOf(pane.id) !== pane || !pane.info?.alive) { toast('这个终端已退出，命令没有发送', 'warn'); return false; }
+    if (!valid()) { toast('这个终端已退出，命令没有发送', 'warn'); return false; }
   }
-  const ok = await typeCommand(pane.id, item, { bracketedMode: !!pane.bracketedMode }, true);
-  if (ok) term.focusTerminal(pane.id);
+  const ok = await typeCommand(pane.id, item, { hostID, valid, bracketedMode: !!pane.bracketedMode }, true);
+  if (ok) {
+    if (pane.floating) pane.focus?.();
+    else if (hostID === activeHostID()) term.focusTerminal(pane.id);
+  }
   return ok;
 }
 term.setBlockRerun(rerunInTerminal);
@@ -360,7 +370,7 @@ async function typeCommand(id, item, opts, existing = false) {
   // A whole command waits for an unknown link like the composer and is
   // typed once even if its answer is lost (FT37-01).
   const whole = submit ? { attempt: newAttemptID(), waitLink: LINK_WAIT_MS } : {};
-  if (submit && writesPaused()) toast(`等连接恢复后发送（最多 ${LINK_WAIT_MS / 1000} 秒）`);
+  if (submit && writesPaused(opts.hostID)) toast(`等连接恢复后发送（最多 ${LINK_WAIT_MS / 1000} 秒）`);
   const r = await term.quickSend(id, data, submit, { ...whole, hostID: opts.hostID, valid: opts.valid });
   if (r.code === 'dialog_enter' || r.code === 'guard' || (r.code === 'dialog' && !r.unknown)) { blocked(id, item, r, opts); return r.ok; }
   if (r.unknown) { toast('接收结果未知 · 请查看原会话', 'warn'); return true; }
@@ -382,7 +392,12 @@ function blocked(id, item, { code, message }, { hostID = activeHostID(), valid =
       const { deliver } = await import('./delivery.js');
       return deliver({ run, text: item.command || '', submit: item.appendEnter !== false, source: 'quick-command', when: 'queue', focus: false, hostID, valid });
     }
-    : () => valid() && term.focusTerminal(id);
+    : () => {
+      if (!valid()) return false;
+      const p = term.paneOf(id, hostID);
+      if (p?.floating) { p.focus?.(); return true; }
+      return hostID === activeHostID() ? term.focusTerminal(id) : false;
+    };
   toast(M.blockedText(item, message), 'warn', { action: { label: n.label, run: run1 } });
 }
 

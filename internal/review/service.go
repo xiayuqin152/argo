@@ -873,7 +873,7 @@ func (s *Service) openMR(ctx context.Context, ws workspace.Workspace, ref MRRef,
 	}
 	head, base := out.Info.HeadCommit, out.Info.BaseCommit
 	if base == "" && out.Info.TargetBranch != "" {
-		base = out.Remote + "/" + out.Info.TargetBranch
+		base = "refs/remotes/" + out.Remote + "/" + out.Info.TargetBranch
 	}
 	if !ValidRef(head) || !ValidRef(base) || !hasCommit(ctx, best, head) || !hasCommit(ctx, best, base) {
 		out.NeedFetch = true
@@ -1021,7 +1021,7 @@ func checkNoteOnMRCached(ctx context.Context, n Note, ref MRRef, info MRInfo, ca
 			if remote == "" || info.TargetBranch == "" {
 				return Position{}, invalid("无法确认 MR 的 base 版本，评论 %s 不能发布", where)
 			}
-			base = remote + "/" + info.TargetBranch
+			base = "refs/remotes/" + remote + "/" + info.TargetBranch
 		}
 		sha, err := cache.commitOf(ctx, n.Repo, base)
 		if err != nil {

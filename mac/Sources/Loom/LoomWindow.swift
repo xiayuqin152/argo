@@ -94,7 +94,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// notification, 管理远程…). Delivered once the page can take them.
     private var pendingNavigation = PendingShellNavigation()
     private var hostsPushPending = false
-    private lazy var browserDownloads = BrowserDownloads(window: window)
+    private lazy var browserDownloads = BrowserDownloads(window: window, sheetPrompts: sheetPrompts)
 
     private let webView: WKWebView
     private var approvalClients: [UUID: NativeAgentApprovalClient] = [:]
@@ -118,6 +118,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private let flushCoordinator = LayoutFlushCoordinator()
     private let sheetPrompts = SheetPromptQueue<NSApplication.ModalResponse>()
     private let documentPromptTag = UUID()
+    private var documentPromptEpoch: UInt = 0
     private var closeFlushPending = false
     private var allowClose = false
     private let overlay = NSVisualEffectView()
@@ -549,7 +550,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         guard !closed, bound[session.hostID] == nil, let content = window?.contentView else { return }
         let id = session.hostID
         bound[id] = session
-        let tabs = BrowserTabsController(hostID: id, page: webView)
+        let tabs = BrowserTabsController(hostID: id, page: webView, sheetPrompts: sheetPrompts)
         tabs.hostName = { [weak self] in self?.hostName(id) ?? "远程" }
         tabs.attach(container: content)
         browsers[id] = tabs
@@ -765,6 +766,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private func load() {
         guard !closed, let token = session.token,
               let url = URL(string: "http://127.0.0.1:\(session.localPort)/?t=\(token)") else { return }
+        documentPromptEpoch &+= 1
         sheetPrompts.abort(tag: documentPromptTag)
         retireApprovalDocument()
         // This call replaces the document. A notification click before the new
@@ -984,18 +986,18 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     private func showBrowserHostFailure(_ id: UUID) {
-        guard !closed, let window else { return }
+        guard !closed, window != nil, let session = bound[id] else { return }
         let alert = NSAlert()
         alert.messageText = "「\(hostName(id))」的本地浏览器连接已停止"
         alert.informativeText = BrowserReconnectPolicy.exhaustedMessage
         alert.addButton(withTitle: "重试")
         alert.addButton(withTitle: "关闭")
         alert.alertStyle = .warning
-        alert.beginSheetModal(for: window) { [weak self] response in
-            Task { @MainActor in
-                guard let self, response == .alertFirstButtonReturn else { return }
-                self.bound[id]?.retryBrowserHost()
-            }
+        Task { @MainActor [weak self, weak session] in
+            guard let self, !self.closed, let session, self.bound[id] === session else { return }
+            let response = await self.showAlert(alert, host: id)
+            guard !self.closed, response == .alertFirstButtonReturn, self.bound[id] === session else { return }
+            session.retryBrowserHost()
         }
     }
 
@@ -1699,12 +1701,16 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     private func showPageCallError(_ text: String) {
-        guard let window else { return }
+        guard !closed, window != nil else { return }
         let alert = NSAlert()
         alert.messageText = "没有完成"
         alert.informativeText = text
         alert.addButton(withTitle: "好")
-        alert.beginSheetModal(for: window)
+        let startEpoch = documentPromptEpoch
+        Task { @MainActor [weak self] in
+            guard let self, !self.closed, self.documentPromptEpoch == startEpoch else { return }
+            _ = await self.showAlert(alert, host: self.documentPromptTag)
+        }
     }
 
     private func fallback(_ id: String) {
@@ -2302,6 +2308,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             committedLocalOrigin = origin
         }
         retireApprovalClients()
+        documentPromptEpoch &+= 1
         sheetPrompts.abort(tag: documentPromptTag)
         guard !closed else { return }
         KeepAwakeCenter.shared.detach(self)
@@ -2383,6 +2390,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         // The document and its panes died with the renderer; do not leave a
         // native view or a stale popup snapshot over the page that follows.
         for tabs in browsers.values { tabs.pageDidReset() }
+        documentPromptEpoch &+= 1
         sheetPrompts.abort(tag: documentPromptTag)
         handleWatchdog(watchdog.reset(now: Date()))
         attention.suspend()
@@ -2520,7 +2528,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         return await showAlert(alert, host: documentPromptTag)
     }
 
-    private func showAlert(_ alert: NSAlert, host: UUID? = nil) async -> NSApplication.ModalResponse {
+    private func showAlert(_ alert: NSAlert, host: UUID? = nil, onFinish: (@MainActor (NSApplication.ModalResponse) -> Void)? = nil) async -> NSApplication.ModalResponse {
         guard let window, !closed else { return .abort }
         return await sheetPrompts.run(
             tag: host,
@@ -2539,12 +2547,21 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 if let parent = sheet.sheetParent ?? window {
                     parent.endSheet(sheet, returnCode: .abort)
                 }
-            }
+            },
+            onFinish: onFinish
         )
     }
 
     private func showAlert<T>(_ alert: NSAlert, host: UUID? = nil, transform: (NSApplication.ModalResponse) -> T) async -> T {
         transform(await showAlert(alert, host: host))
+    }
+
+    func presentAlert(
+        _ alert: NSAlert,
+        host: UUID? = nil,
+        onFinish: (@MainActor (NSApplication.ModalResponse) -> Void)? = nil
+    ) async -> NSApplication.ModalResponse {
+        await showAlert(alert, host: host, onFinish: onFinish)
     }
 
     // MARK: NSWindowDelegate

@@ -98,7 +98,7 @@ func (s *Server) RegisterCLIControl(c *control.Server) {
 		}
 		s.Handler() // initialise the full API mux once, including fixed endpoints
 		// clone is write-global, denied to Agent/task callers by default.
-		ctx = context.WithValue(ctx, repoCloneCLIKey{}, req.Run == "" && req.Task == "")
+		ctx = context.WithValue(ctx, repoCloneCLIKey{}, req.Run == "" && req.Task == "" && !req.Agent)
 		r, handler, route, err := s.prepareCLIRequest(ctx, s.apiMux, p)
 		if err != nil {
 			return nil, err
@@ -214,6 +214,8 @@ func callerRestrictedAutonomy(caller cliCaller) (string, error) {
 
 type repoCloneCLIKey struct{}
 
+const errRepoCloneAgentDenied = "仓库克隆属于 write-global，Agent 默认不能调用；请由用户在新建项目中克隆"
+
 func (s *Server) prepareCLIRequest(ctx context.Context, mux *http.ServeMux, p argocli.Request) (*http.Request, http.Handler, argocli.Route, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, argocli.Route{}, err
@@ -248,7 +250,7 @@ func (s *Server) prepareCLIRequest(ctx context.Context, mux *http.ServeMux, p ar
 	}
 	handler, pattern := mux.Handler(r)
 	if pattern == "POST /api/repositories/clone" && ctx.Value(repoCloneCLIKey{}) != true {
-		return bad("仓库克隆属于 write-global，Agent 默认不能调用；请由用户在新建项目中克隆")
+		return bad(errRepoCloneAgentDenied)
 	}
 	route, ok := argocli.LookupRoute(pattern)
 	if !ok {
@@ -271,6 +273,9 @@ func (s *Server) cliRequest(ctx context.Context, mux *http.ServeMux, p argocli.R
 }
 
 func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route argocli.Route, p argocli.Request, caller cliCaller) (argocli.Response, error) {
+	if (caller.Agent || caller.Task != "") && route.Pattern == "POST /api/repositories/clone" {
+		return argocli.Response{}, &control.Error{Msg: errRepoCloneAgentDenied, Code: control.CodeUsage}
+	}
 	if caller.Agent && route.Capability != argocli.Read {
 		level, err := callerRestrictedAutonomy(caller)
 		if err != nil {

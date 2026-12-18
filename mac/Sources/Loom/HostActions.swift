@@ -102,6 +102,24 @@ final class HostActions {
         }
     }
 
+    private func presentAlert(
+        _ alert: NSAlert,
+        on window: NSWindow,
+        host: UUID? = nil,
+        onFinish: (@MainActor (NSApplication.ModalResponse) -> Void)? = nil
+    ) async -> NSApplication.ModalResponse {
+        if let controller = window.windowController as? LoomWindowController {
+            return await controller.presentAlert(alert, host: host, onFinish: onFinish)
+        }
+        let response: NSApplication.ModalResponse = await withCheckedContinuation { continuation in
+            alert.beginSheetModal(for: window) { response in
+                MainActor.assumeIsolated { continuation.resume(returning: response) }
+            }
+        }
+        onFinish?(response)
+        return response
+    }
+
     private func writable(_ window: NSWindow?) -> Bool {
         guard HostStore.shared.isReadOnly, let window else { return true }
         let alert = NSAlert()
@@ -109,7 +127,10 @@ final class HostActions {
         alert.messageText = "远程列表现在是只读的"
         alert.informativeText = HostStore.shared.storageError ?? "保存远程的文件不可写，请检查后重启 Argo。"
         alert.addButton(withTitle: "好")
-        alert.beginSheetModal(for: window)
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window else { return }
+            _ = await self.presentAlert(alert, on: window)
+        }
         return false
     }
 
@@ -124,18 +145,23 @@ final class HostActions {
         alert.addButton(withTitle: "删除")
         alert.addButton(withTitle: "取消")
         alert.buttons.first?.hasDestructiveAction = true
-        alert.beginSheetModal(for: window) { response in
-            guard response == .alertFirstButtonReturn else { return }
-            Task { @MainActor in
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, HostStore.shared.host(host.id) != nil else { return }
+            _ = await self.presentAlert(alert, on: window, host: host.id) { [weak self, weak window] response in
+                guard response == .alertFirstButtonReturn else { return }
+                guard HostStore.shared.host(host.id) != nil else { return }
                 AppDelegate.shared?.removeHost(host.id)
-                HostStore.shared.delete(host.id) { [weak window] failures in
-                    guard let window, !failures.isEmpty else { return }
+                HostStore.shared.delete(host.id) { [weak self, weak window] failures in
+                    guard let self, let window, !failures.isEmpty else { return }
                     let failure = NSAlert()
                     failure.alertStyle = .warning
                     failure.messageText = "「\(host.displayName)」已删除，但本地数据没有全部清理"
                     failure.informativeText = failures.joined(separator: "\n")
                     failure.addButton(withTitle: "好")
-                    failure.beginSheetModal(for: window)
+                    Task { @MainActor [weak self, weak window] in
+                        guard let self, let window else { return }
+                        _ = await self.presentAlert(failure, on: window)
+                    }
                 }
             }
         }

@@ -16,24 +16,34 @@ import { modal, toast, toastError } from './ui.js';
 import { errorView, showError } from './error-detail.js';
 import { SCOPE_TEXT, hasFindings, introText, keysText, lossText, fixNoteText, manualText, unreadText, omittedText } from './cli-env-model.js';
 
-// Whether the last scan found something, for the settings search.
-let found = false;
-export const cliEnvFound = () => found;
+// Whether the last scan found something, per host, for the settings search.
+const foundByHost = new Map();
+export const cliEnvFound = () => !!foundByHost.get(activeHostID());
 
 export function cliEnvSettings() {
-  const hostApi = apiFor(activeHostID());
+  const hostID = activeHostID();
+  const hostApi = apiFor(hostID);
+  let previewing = false;
   const body = h('div.cli-env-body', { role: 'status', 'aria-live': 'polite' });
   const box = h('div.set-group.cli-env', { role: 'group', 'aria-labelledby': 'cli-env-h', hidden: true },
     h('h3#cli-env-h', 'CLI 设置里的环境变量'), body);
+  const visibleBox = () => {
+    if (activeHostID() !== hostID || !box.isConnected) return false;
+    for (let p = box; p; p = p.parentElement) if (p.hidden) return false;
+    return true;
+  };
 
   const load = async () => {
     try {
       const report = await hostApi.cliEnv();
-      found = hasFindings(report);
-      box.hidden = !found;
+      const has = hasFindings(report);
+      foundByHost.set(hostID, has);
+      if (activeHostID() !== hostID || !box.isConnected) return;
+      box.hidden = !has;
       body.replaceChildren(...render(report));
     } catch (e) {
-      found = false;
+      foundByHost.set(hostID, false);
+      if (activeHostID() !== hostID || !box.isConnected) return;
       // A host on an older Argo has no such check: nothing to show there.
       if (e?.status === 404) { box.hidden = true; return; }
       box.hidden = false;
@@ -55,44 +65,49 @@ export function cliEnvSettings() {
   ].filter(Boolean);
 
   async function previewDialog(file) {
-    let plan;
-    try { plan = await hostApi.cliEnvPreview(file); } catch (e) {
-      toastError('生成修复预览失败：', e);
-      return;
-    }
-    const diff = h('pre.cli-env-diff', { tabindex: 0, 'aria-label': '修复预览：要改的一行' });
-    const fill = () => diff.replaceChildren(...diffLines(plan.diff));
-    fill();
-    const note = h('p.hint', fixNoteText(plan));
-    const err = h('div.error-text', { role: 'alert' });
-    await modal({
-      title: '修复 CLI 设置里的 PATH',
-      body: [h('p', h('code', plan.file)), diff, note, err],
-      buttons: [
-        { label: '取消', value: null },
-        { label: '确认修改', primary: true, onClick: async () => {
-          err.replaceChildren();
-          try {
-            const res = await hostApi.cliEnvFix(plan.file, plan.revision);
-            toast(`已修改 ${res.file}，旧文件备份在 ${res.backup}`);
-            await load();
-            return true;
-          } catch (e) {
-            if (e.status === 409) {
-              // The file or the login shell's PATH changed since the preview: show the new diff.
-              try {
-                plan = await hostApi.cliEnvPreview(file);
-                fill();
-                err.replaceChildren('设置文件或登录 shell 的 PATH 在预览后变了，上面已按最新内容重新生成：请再核对一遍，再点「确认修改」');
-              } catch (e2) { showError(err, e2, '重新生成预览失败：'); }
+    if (previewing) return;
+    previewing = true;
+    try {
+      let plan;
+      try { plan = await hostApi.cliEnvPreview(file); } catch (e) {
+        if (visibleBox()) toastError('生成修复预览失败：', e);
+        return;
+      }
+      if (!visibleBox()) return;
+      const diff = h('pre.cli-env-diff', { tabindex: 0, 'aria-label': '修复预览：要改的一行' });
+      const fill = () => diff.replaceChildren(...diffLines(plan.diff));
+      fill();
+      const note = h('p.hint', fixNoteText(plan));
+      const err = h('div.error-text', { role: 'alert' });
+      await modal({
+        title: '修复 CLI 设置里的 PATH',
+        body: [h('p', h('code', plan.file)), diff, note, err],
+        buttons: [
+          { label: '取消', value: null },
+          { label: '确认修改', primary: true, onClick: async () => {
+            err.replaceChildren();
+            try {
+              const res = await hostApi.cliEnvFix(plan.file, plan.revision);
+              toast(`已修改 ${res.file}，旧文件备份在 ${res.backup}`);
+              await load();
+              return true;
+            } catch (e) {
+              if (e.status === 409) {
+                // The file or the login shell's PATH changed since the preview: show the new diff.
+                try {
+                  plan = await hostApi.cliEnvPreview(file);
+                  fill();
+                  err.replaceChildren('设置文件或登录 shell 的 PATH 在预览后变了，上面已按最新内容重新生成：请再核对一遍，再点「确认修改」');
+                } catch (e2) { showError(err, e2, '重新生成预览失败：'); }
+                return false;
+              }
+              showError(err, e, '修改失败：');
               return false;
             }
-            showError(err, e, '修改失败：');
-            return false;
-          }
-        } },
-      ],
-    });
+          } },
+        ],
+      });
+    } finally { previewing = false; }
   }
 
   load();

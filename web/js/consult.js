@@ -13,7 +13,7 @@ import { deliverEach, sendTargets, sendSummary } from './multisend-model.js';
 import { displayName } from './agent-name.js';
 import { autonomyLabel } from './autonomy.js';
 import { renderFileMarkdown } from './file-markdown.js';
-import { openExternal } from './bridge.js';
+import { openSystem } from './link-actions.js';
 import { copyText } from './clipboard.js';
 import { whenText } from './time-text.js';
 import { errorLine } from './error-model.js';
@@ -224,7 +224,7 @@ function createConsultPane(leaf, ctx) {
   }
 
   function answerNodes(text) {
-    return renderFileMarkdown(text, { linkTarget: () => null, onExternal: (href) => openExternal(href) });
+    return renderFileMarkdown(text, { linkTarget: () => null, onExternal: (href) => openSystem(href, at.hostID) });
   }
 
   function existingAnswers() {

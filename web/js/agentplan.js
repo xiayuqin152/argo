@@ -8,12 +8,30 @@
 // In the session drawer the chip is a plain Tab stop (tabStop). Opened from the
 // keyboard, the popover takes the focus and Esc gives it back.
 import { h, bus } from './util.js';
+import { registerDialog, dialogOpen, menuOpen } from './ui.js';
+import { isImeOwned } from './ime.js';
 import { captureFocusTarget, restoreFocus } from './focus.js';
 import { planOf, planDone, currentStep, planHidden, chipText, chipLabel, stepMark } from './agentplan-model.js';
 
 let pop = null;       // the open popover element
 let open = null;      // {key, resolve, pinned, anchor, back}
+let planDialog = null;
 let hoverTimer = null, leaveTimer = null;
+
+function syncPlanDialog() {
+  if (open?.pinned && pop) {
+    if (!planDialog && typeof registerDialog === 'function') {
+      planDialog = registerDialog({
+        close: () => close(false),
+        onShortcut: (id) => { if (id === 'closeTab' || id === 'showAgentPlan') close(true); },
+      });
+    }
+  } else if (planDialog) {
+    const d = planDialog;
+    planDialog = null;
+    d.remove();
+  }
+}
 
 // A plan chip for plan (null → no chip). key names the owner (run or run/member)
 // so the popover can find its chip again after a re-render; resolve() returns
@@ -59,12 +77,13 @@ export function openPlan(keys, resolve) {
 
 function show(anchor, key, resolve, pinned, keyboard = false) {
   const back = keyboard && !pop?.contains(document.activeElement) ? document.activeElement : open?.back || null;
-  if (open?.key === key) { open.pinned ||= pinned; open.anchor = anchor; if (keyboard) { open.back = back; open.backTarget = captureFocusTarget(back); } fill(); if (keyboard) pop?.focus(); return; }
+  if (open?.key === key) { open.pinned ||= pinned; open.anchor = anchor; if (keyboard) { open.back = back; open.backTarget = captureFocusTarget(back); } syncPlanDialog(); fill(); if (keyboard) pop?.focus(); return; }
   close();
   open = { key, resolve, pinned, anchor, back: keyboard ? back : null, backTarget: keyboard ? captureFocusTarget(back) : null };
   pop = h('div.plan-pop', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '计划进度', tabindex: '-1',
     onpointerenter: () => clearTimeout(leaveTimer), onpointerleave: (e) => { if (e.pointerType === 'mouse') leaveSoon(); } });
-  document.body.append(pop);
+  (document.getElementById?.('overlays') || document.body).append(pop);
+  syncPlanDialog();
   fill();
   if (keyboard) pop?.focus();
 }
@@ -76,14 +95,17 @@ function leaveSoon() {
 
 // A popover that holds the keyboard gives it back to where it was opened from
 // (the row, the tab, the chip, the terminal), or to the node that replaced it.
-function close() {
+function close(restore = true) {
   clearTimeout(hoverTimer); clearTimeout(leaveTimer);
+  const d = planDialog;
+  planDialog = null;
+  d?.remove();
   if (!pop) return;
   if (open.anchor?.classList?.contains('plan-chip')) open.anchor.setAttribute('aria-expanded', 'false');
   const had = pop.contains(document.activeElement);
   const { back, backTarget } = open;
   pop.remove(); pop = null; open = null;
-  if (had && back) restoreFocus(back, backTarget);
+  if (restore !== false && had && back) restoreFocus(back, backTarget);
 }
 
 // Re-reads the plan and anchors the popover to the owner's current chip, which
@@ -124,13 +146,21 @@ function position(anchor) {
 }
 
 document.addEventListener('pointerdown', (e) => {
-  if (pop && !pop.contains(e.target) && !e.target.closest?.('.plan-chip')) close();
+  if (!pop || (planDialog && !planDialog.isTop()) || menuOpen()) return;
+  if (!pop.contains(e.target) && !e.target.closest?.('.plan-chip')) close(false);
 }, true);
-document.addEventListener('keydown', (e) => { if (pop && e.key === 'Escape') { e.stopPropagation(); close(); } }, true);
-window.addEventListener('resize', close);
+document.addEventListener('keydown', (e) => {
+  if (!pop || e.key !== 'Escape' || e.defaultPrevented || isImeOwned(e) || menuOpen()) return;
+  if (planDialog ? !planDialog.isTop() : dialogOpen()) return;
+  e.preventDefault();
+  e.stopPropagation();
+  close(true);
+}, true);
+window.addEventListener('resize', () => close(false));
 // The chip belongs to one workspace/context. Keyboard navigation can switch
 // without a pointerdown, which would otherwise leave the old popover floating
 // over the new page; the sidebar also rebuilds its rows before agents updates.
-bus.on('workspace', close);
-bus.on('context', close);
+bus.on('host', () => close(false));
+bus.on('workspace', () => close(false));
+bus.on('context', () => close(false));
 bus.on('agents', () => { if (open) fill(); });

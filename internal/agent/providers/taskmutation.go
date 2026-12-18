@@ -306,6 +306,7 @@ func StartTaskMutation(id, command, commit, executable string) (TaskMeta, error)
 		defer log.Close()
 		prevMutation := t.Mutation
 		runner := exec.Command(executable, "task", "_mutate", t.ID)
+		runner.Env = detachedTaskRunnerEnv(os.Environ())
 		runner.Dir = t.Worktree.Repo
 		runner.Stdout, runner.Stderr = log, log
 		runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

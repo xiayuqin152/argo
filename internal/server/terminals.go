@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -773,6 +774,61 @@ func (m externalWorkspaceMatcher) resolve(info ptyd.Info, preferredWS string) pt
 		}
 	}
 	return info
+}
+
+func (m externalWorkspaceMatcher) matchDirWorkspaces(dir string) []string {
+	dir = providers.SessionDir(dir)
+	if dir == "" {
+		return nil
+	}
+	bestDepth := -1
+	var wsIDs []string
+	for _, entry := range m.entries {
+		entryBest := -1
+		for _, r := range entry.scope.roots {
+			if !workspace.Within(dir, r.spelling) {
+				continue
+			}
+			if depth := len(r.spelling); depth > entryBest {
+				entryBest = depth
+			}
+		}
+		if entryBest < 0 || entryBest < bestDepth {
+			continue
+		}
+		if entryBest > bestDepth {
+			bestDepth = entryBest
+			wsIDs = wsIDs[:0]
+		}
+		if !slices.Contains(wsIDs, entry.id) {
+			wsIDs = append(wsIDs, entry.id)
+		}
+	}
+	return wsIDs
+}
+
+func (m externalWorkspaceMatcher) resolveWorkspaces(info ptyd.Info) []string {
+	if !info.External || info.WS != "" {
+		if info.WS != "" {
+			return []string{info.WS}
+		}
+		return nil
+	}
+	wsIDs := m.matchDirWorkspaces(info.CwdNow)
+	if len(wsIDs) == 0 && info.CWD != info.CwdNow {
+		wsIDs = m.matchDirWorkspaces(info.CWD)
+	}
+	return wsIDs
+}
+
+func (s *Server) terminalWorkspaces(info ptyd.Info) []string {
+	if !info.External || info.WS != "" {
+		if info.WS != "" {
+			return []string{info.WS}
+		}
+		return nil
+	}
+	return s.newExternalWorkspaceMatcher().resolveWorkspaces(info)
 }
 
 func (s *Server) resolveExternalTerminal(info ptyd.Info, preferredWS string) ptyd.Info {
@@ -1623,13 +1679,18 @@ func (s *Server) renameTerminal(w http.ResponseWriter, r *http.Request) {
 		effectiveTitle = strings.TrimSpace(info.Title)
 	}
 	s.syncUnmanagedNativeTitle(info, oldTitle, effectiveTitle)
-	info = s.resolveExternalTerminal(info, "")
 	// A hand-started CLI has no Agent run, so the client cannot learn about
 	// this rename from the Agent revision stream alone. The events socket is
 	// workspace-scoped and already open in every window; send the resolved
 	// title there so sidebars and tabs in other clients change immediately.
 	pinned := info.Pinned
-	s.agents.publish(agentEvent{Terminal: info.ID, WS: info.WS, Title: info.Title, Pinned: &pinned})
+	if workspaces := s.terminalWorkspaces(info); len(workspaces) > 0 {
+		for _, ws := range workspaces {
+			s.agents.publish(agentEvent{Terminal: info.ID, WS: ws, Title: info.Title, Pinned: &pinned})
+		}
+	} else {
+		s.agents.publish(agentEvent{Terminal: info.ID, WS: "", Title: info.Title, Pinned: &pinned})
+	}
 	writeJSON(w, http.StatusOK, s.terminalView(info))
 }
 
@@ -1643,7 +1704,6 @@ func (s *Server) applyHerdrAppTitleEvent(ev ptyd.Event) {
 	if err != nil {
 		return
 	}
-	info = s.resolveExternalTerminal(info, "")
 	title := strings.TrimSpace(ev.Title)
 	if title != "" && (model.OneLine(title) != title || len([]rune(title)) > 200) {
 		return
@@ -1660,6 +1720,7 @@ func (s *Server) applyHerdrAppTitleEvent(ev ptyd.Event) {
 		}
 	}
 	if meta != nil {
+		info = s.resolveExternalTerminal(info, "")
 		m, _, _, err := s.agents.renameFrom(meta.Run, title, false, &info)
 		if err != nil {
 			return
@@ -1668,7 +1729,13 @@ func (s *Server) applyHerdrAppTitleEvent(ev ptyd.Event) {
 		return
 	}
 	pinned := info.Pinned
-	s.agents.publish(agentEvent{Terminal: info.ID, WS: info.WS, Title: info.Title, Pinned: &pinned})
+	if workspaces := s.terminalWorkspaces(info); len(workspaces) > 0 {
+		for _, ws := range workspaces {
+			s.agents.publish(agentEvent{Terminal: info.ID, WS: ws, Title: info.Title, Pinned: &pinned})
+		}
+	} else {
+		s.agents.publish(agentEvent{Terminal: info.ID, WS: "", Title: info.Title, Pinned: &pinned})
+	}
 }
 
 func (s *Server) deleteTerminal(w http.ResponseWriter, r *http.Request) {

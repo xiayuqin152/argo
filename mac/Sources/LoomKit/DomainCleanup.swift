@@ -85,6 +85,39 @@ public struct DomainCleanupJournal {
         try JSONEncoder().encode(receipts).write(to: file, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
+
+    /// Runs `perform` for an unrecorded `scopeID`, persisting the interrupted
+    /// placeholder beforehand and the completed receipt afterward unless
+    /// `isClosed()` became true (permanent host removal or app shutdown), so a
+    /// deleted host's journal is never recreated. Transient disconnects
+    /// (`stop()`) leave `isClosed() == false`, preserving completed receipt
+    /// persistence for the next reconnect ACK.
+    @MainActor
+    public func recordPurge(
+        scopeID: String,
+        hostID: UUID,
+        into saved: inout [String: DomainCleanupReceipt],
+        isClosed: @MainActor () -> Bool,
+        perform: @MainActor () async -> DomainCleanupReceipt
+    ) async throws -> DomainCleanupReceipt {
+        if let previous = saved[scopeID] { return previous }
+        guard !isClosed() else { throw CancellationError() }
+        saved[scopeID] = DomainCleanupReceipt(
+            id: scopeID,
+            client: hostID.uuidString,
+            records: 0,
+            cookies: 0,
+            tabs: 0,
+            keychain: 0,
+            error: "Mac 清理执行中断，部分结果未知；未重复删除。需要再次清理时请重新确认。"
+        )
+        try save(saved) // abort before any deletion if persistence fails
+        let receipt = await perform()
+        guard !isClosed() else { throw CancellationError() }
+        saved[scopeID] = receipt
+        try save(saved)
+        return receipt
+    }
 }
 
 /// Edits only the old Mac tab archive during an explicitly confirmed purge.

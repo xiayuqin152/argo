@@ -302,21 +302,22 @@ func (a *agentApprovals) removePendingLocked(target *agentApproval) {
 
 func (a *agentApprovals) reloadLocked() error {
 	doc, err := approvalState.Load(a.path)
+	var items []*agentApproval
 	if err == nil && doc.ReadOnly {
 		err = &statefile.ReadOnlyError{Kind: approvalState, Path: a.path, Version: doc.From}
 	}
 	if err == nil && doc.Data != nil {
 		var f approvalFile
-		if err = json.Unmarshal(doc.Data, &f); err == nil {
-			a.items = f.Items
+		if uerr := json.Unmarshal(doc.Data, &f); uerr != nil {
+			if _, qerr := approvalState.Reject(a.path, doc, uerr); qerr != nil {
+				err = qerr
+			}
+		} else {
+			items = f.Items
 		}
-	} else if err == nil {
-		a.items = nil
 	}
 	a.loadErr = err
-	if err != nil {
-		a.items = nil
-	}
+	a.items = items
 	a.rebuildIndexesLocked()
 	return err
 }

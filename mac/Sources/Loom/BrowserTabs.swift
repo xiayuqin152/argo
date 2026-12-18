@@ -192,7 +192,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var grantApproval = BrowserGrantApproval()
     private var activePrompts: [UInt: () -> Void] = [:]
     private var promptSeq: UInt = 0
-    private let sheetPrompts = SheetPromptQueue<NSApplication.ModalResponse>()
+    private var nativePromptEpoch: UInt = 0
+    private let sheetPrompts: SheetPromptQueue<NSApplication.ModalResponse>
+    private let controllerPromptTag = UUID()
     /// Tabs awaiting a server closedAck; the canonical catalog is unchanged
     /// until the server commits.
     private var pendingClose: Set<String> = []
@@ -388,9 +390,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var catalogSeeded = false
     private var clearingHistory = false
 
-    init(hostID: UUID, page: WKWebView) {
+    init(hostID: UUID, page: WKWebView, sheetPrompts: SheetPromptQueue<NSApplication.ModalResponse>) {
         self.hostID = hostID
         self.page = page
+        self.sheetPrompts = sheetPrompts
         let dataStore: WKWebsiteDataStore
         if let existing = Self.stores[hostID] {
             dataStore = existing
@@ -460,8 +463,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             alert.addButton(withTitle: "取消")
             alert.addButton(withTitle: "打开")
             alert.alertStyle = .warning
-            alert.beginSheetModal(for: window) { response in
-                if response == .alertSecondButtonReturn { NSWorkspace.shared.open(file) }
+            let startPromptEpoch = nativePromptEpoch
+            Task { @MainActor [weak self, weak window] in
+                guard let self, let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
+                let response = await self.presentNativeAlert(alert, on: window)
+                if !self.closed, self.nativePromptEpoch == startPromptEpoch, response == .alertSecondButtonReturn { NSWorkspace.shared.open(file) }
             }
         case "agent", "path":
             guard let mode = BrowserDownloadSend(rawValue: action) else { return }
@@ -510,13 +516,17 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.messageText = "没能放开第三方 Cookie"
         alert.informativeText = BrowserCookies.degradedNotice(cookieState)
         alert.addButton(withTitle: "好")
-        alert.beginSheetModal(for: window)
+        let startPromptEpoch = nativePromptEpoch
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
+            _ = await self.presentNativeAlert(alert, on: window)
+        }
     }
 
     var catalogRevision: Int { catalog.revision }
     func attach(container: NSView) {
         self.container = container
-        downloads = BrowserDownloads(window: container.window, onEvent: { [weak self] notice in
+        downloads = BrowserDownloads(window: container.window, sheetPrompts: sheetPrompts, promptTags: [hostID, controllerPromptTag], onEvent: { [weak self] notice in
             guard let self, !self.closed, self.catalog.tab(notice.tab) != nil else { return }
             self.onDownload?(notice)
         }, onAgentFile: { [weak self] notice, file in
@@ -666,7 +676,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Resolve WKUIDelegate/file-picker continuations on disconnect, revoke or
     /// window teardown. Otherwise WebKit can keep a page's JS blocked forever.
     private func abortNativePrompts() {
-        sheetPrompts.abortAll(closing: closed)
+        nativePromptEpoch &+= 1
+        sheetPrompts.abort(tag: controllerPromptTag)
         let abort = activePrompts.values
         activePrompts.removeAll()
         for close in abort { close() }
@@ -1192,6 +1203,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         // The page is going away: its waiting dialog or chooser is dismissed.
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
+        view.promptEpoch &+= 1
         sheetPrompts.abort(tag: view.promptTag)
         if let armed = armedUploads.removeValue(forKey: view.tabID), armed.outcome == nil {
             armed.outcome = "标签已关闭"
@@ -1209,6 +1221,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Agent bookkeeping stay. A sleeping tab (FT65-02) loses only this.
     private func release(_ view: LoomBrowserView) {
         yieldKeyboard(of: view, pageFocus: true)
+        view.promptEpoch &+= 1
         sheetPrompts.abort(tag: view.promptTag)
         while view.agentSchedulingHolds > 0 { releaseAgentRender(view) }
         while view.reveal.active { releaseRender(view) }
@@ -2333,21 +2346,22 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.addButton(withTitle: "允许")
         alert.addButton(withTitle: "取消")
         alert.alertStyle = .warning
-        let token = trackPrompt { [weak alert] in
-            guard let sheet = alert?.window, let parent = sheet.sheetParent else { return }
-            parent.endSheet(sheet, returnCode: .abort)
-        }
-        alert.beginSheetModal(for: window) { [weak self] response in
-            Task { @MainActor in
-                self?.untrackPrompt(token)
-                guard let self, response == .alertFirstButtonReturn,
-                      !self.closed,
-                      self.grantApproval.accepts(ticket, connected: self.hostConnected,
-                                                 ready: self.hostReady, epoch: self.epoch,
-                                                 displayedWorkspace: self.visibleWorkspace) else { return }
-                self.grantApproval.invalidate()
-                self.onGrantRequest?(ws)
-            }
+        let startPromptEpoch = nativePromptEpoch
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, !self.closed,
+                  self.nativePromptEpoch == startPromptEpoch,
+                  self.grantApproval.accepts(ticket, connected: self.hostConnected,
+                                             ready: self.hostReady, epoch: self.epoch,
+                                             displayedWorkspace: self.visibleWorkspace) else { return }
+            let response = await self.presentNativeAlert(alert, on: window)
+            guard response == .alertFirstButtonReturn,
+                  !self.closed,
+                  self.nativePromptEpoch == startPromptEpoch,
+                  self.grantApproval.accepts(ticket, connected: self.hostConnected,
+                                             ready: self.hostReady, epoch: self.epoch,
+                                             displayedWorkspace: self.visibleWorkspace) else { return }
+            self.grantApproval.invalidate()
+            self.onGrantRequest?(ws)
         }
     }
 
@@ -2617,18 +2631,19 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.addButton(withTitle: "清除")
         alert.addButton(withTitle: "取消")
         alert.alertStyle = .warning
-        alert.beginSheetModal(for: window) { [weak self] response in
-            Task { @MainActor in
-                guard let self else { return }
-                self.clearingHistory = false
-                guard response == .alertFirstButtonReturn, !self.closed else { return }
-                self.addressHistory.removeAll()
-                for task in self.titleTasks.values { task.cancel() }
-                self.titleTasks.removeAll()
-                self.pendingTitles.removeAll()
-                self.titleThrottle.reset()
-                self.pushEvent(["type": "browserHistory", "ws": ws, "cleared": true])
-            }
+        let startPromptEpoch = nativePromptEpoch
+        Task { @MainActor [weak self, weak window] in
+            guard let self else { return }
+            defer { self.clearingHistory = false }
+            guard let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
+            let response = await self.presentNativeAlert(alert, on: window)
+            guard response == .alertFirstButtonReturn, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
+            self.addressHistory.removeAll()
+            for task in self.titleTasks.values { task.cancel() }
+            self.titleTasks.removeAll()
+            self.pendingTitles.removeAll()
+            self.titleThrottle.reset()
+            self.pushEvent(["type": "browserHistory", "ws": ws, "cleared": true])
         }
     }
 
@@ -2988,7 +3003,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.messageText = "浏览器操作失败"
         alert.informativeText = text
         alert.addButton(withTitle: "好")
-        alert.beginSheetModal(for: window)
+        let startPromptEpoch = nativePromptEpoch
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
+            _ = await self.presentNativeAlert(alert, on: window)
+        }
     }
 
     private func setTakeover(_ id: String, _ on: Bool, notify: Bool, automatic: Bool = false) {
@@ -3334,6 +3353,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             return
         }
         let appName = FileManager.default.displayName(atPath: appURL.path)
+        let startPromptEpoch = nativePromptEpoch
+        let startViewEpoch = activeView.promptEpoch
         Task { @MainActor [weak self, weak activeView, weak window] in
             guard let self else { return }
             defer {
@@ -3341,6 +3362,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                                             now: DispatchTime.now().uptimeNanoseconds)
             }
             guard !self.closed, let window, let activeView,
+                  self.nativePromptEpoch == startPromptEpoch,
+                  activeView.promptEpoch == startViewEpoch,
                   self.views[activeView.tabID] === activeView || self.provisional[activeView.tabID] === activeView else { return }
             activeView.modals += 1
             defer { activeView.modals -= 1 }
@@ -3355,7 +3378,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 alert.suppressionButton?.title = "总是允许 \(originHost) 打开「\(appName)」"
             }
             let response = await self.presentNativeAlert(alert, on: window, tag: activeView.promptTag)
-            guard !self.closed, response == .alertFirstButtonReturn else { return }
+            guard !self.closed, response == .alertFirstButtonReturn,
+                  self.nativePromptEpoch == startPromptEpoch,
+                  activeView.promptEpoch == startViewEpoch,
+                  self.views[activeView.tabID] === activeView || self.provisional[activeView.tabID] === activeView else { return }
             if let originHost, alert.suppressionButton?.state == .on {
                 self.externalApps.allow(originHost: originHost, scheme: scheme)
             }
@@ -3373,6 +3399,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         // BG62-01: the document that opened a 「从远程选择…」 is gone.
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
+        view.promptEpoch &+= 1
         sheetPrompts.abort(tag: view.promptTag)
         view.commits += 1
         // FT119-01: the toolbar counts the new document's problems.
@@ -3707,6 +3734,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         guard let view = webView as? LoomBrowserView else { return }
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
+        view.promptEpoch &+= 1
         sheetPrompts.abort(tag: view.promptTag)
         let agentUsing = catalog.tab(view.tabID).map { $0.isAgent || actors.agentRecent($0.id, now: DispatchTime.now().uptimeNanoseconds) } ?? false
         switch BrowserCrashAction.after(crash: view.crashes.shouldReload(), visible: !view.parked && view.window != nil, agentUsing: agentUsing) {
@@ -3845,9 +3873,15 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         return response
     }
 
+    private func promptTags(_ tag: UUID? = nil) -> Set<UUID> {
+        var tags: Set<UUID> = [hostID, controllerPromptTag]
+        if let tag { tags.insert(tag) }
+        return tags
+    }
+
     private func presentNativeAlert(_ alert: NSAlert, on window: NSWindow, tag: UUID? = nil) async -> NSApplication.ModalResponse {
         await sheetPrompts.run(
-            tag: tag,
+            tags: promptTags(tag),
             cancelledResponse: .abort,
             present: { [weak self, weak window] handle in
                 guard let self, !self.closed, let window else {
@@ -3869,7 +3903,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private func presentNativeOpenPanel(_ panel: NSOpenPanel, on window: NSWindow, tag: UUID? = nil) async -> NSApplication.ModalResponse {
         await sheetPrompts.run(
-            tag: tag,
+            tags: promptTags(tag),
             cancelledResponse: .abort,
             present: { [weak self, weak window] handle in
                 guard let self, !self.closed, let window else {
@@ -4201,6 +4235,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 final class LoomBrowserView: WKWebView {
     fileprivate var previewSurface: BrowserPreviewSurface? { superview as? BrowserPreviewSurface }
     let promptTag = UUID()
+    var promptEpoch: UInt = 0
     var tabID = ""
     /// Opener tab ID while this view is still a freshly opened popup (`window.open`).
     var openerTabID: String?

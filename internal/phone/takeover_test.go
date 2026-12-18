@@ -1,6 +1,7 @@
 package phone
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 
 	"loom/internal/channel"
 	"loom/internal/control"
+	"loom/internal/statefile"
 )
 
 // fakeClock is the takeover clock; the tests move it instead of waiting.
@@ -901,6 +903,92 @@ func TestTakeoverWildcardAndExplicitSerialReleaseAwayBack(t *testing.T) {
 			if changes[i] != want[i] {
 				t.Fatalf("control changes = %v, want %v", changes, want)
 			}
+		}
+	})
+}
+
+func TestTakeoverLoadQuarantinesSchemaCorruptFile(t *testing.T) {
+	t.Run("schema-corrupt-v1-quarantined-not-clobbered", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "phone", "takeovers.json")
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		corrupt := []byte(`{"version":1,"takeovers":"corrupt"}`)
+		if err := os.WriteFile(path, corrupt, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		clock := &fakeClock{t: time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)}
+		s := &Service{StateDir: dir, now: clock.now}
+		s.after = func(d time.Duration, f func()) *time.Timer { return time.NewTimer(time.Hour) }
+		s.afterHard = func(d time.Duration, f func()) *time.Timer { return time.NewTimer(time.Hour) }
+		s.LoadTakeovers()
+
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("corrupt takeovers.json remained unquarantined on disk: %v", err)
+		}
+		matches, err := filepath.Glob(path + ".invalid-*")
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("quarantine backup matches = %v, %v; want 1", matches, err)
+		}
+		if got, err := os.ReadFile(matches[0]); err != nil || !bytes.Equal(got, corrupt) {
+			t.Fatalf("quarantined bytes = %q, %v; want %q", got, err, corrupt)
+		}
+		foundWarning := false
+		for _, w := range statefile.Warnings() {
+			if w.Component == takeoversKind.Name && w.Backup == matches[0] {
+				foundWarning = true
+				break
+			}
+		}
+		if !foundWarning {
+			t.Fatalf("statefile.Warnings() missing phone-takeovers quarantine warning for %s: %+v", matches[0], statefile.Warnings())
+		}
+
+		// A subsequent write creates a clean file while keeping the quarantined backup intact.
+		s.userInput("R1")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read new takeovers.json: %v", err)
+		}
+		var saved savedTakeovers
+		if err := json.Unmarshal(raw, &saved); err != nil || len(saved.Takeovers) != 1 || saved.Takeovers[0].Serial != "R1" {
+			t.Fatalf("saved takeovers after recovery = %q, %+v, %v", raw, saved, err)
+		}
+		if got, err := os.ReadFile(matches[0]); err != nil || !bytes.Equal(got, corrupt) {
+			t.Fatalf("quarantined backup altered after write: %q, %v", got, err)
+		}
+	})
+
+	t.Run("newer-version-readonly-untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "phone", "takeovers.json")
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		future := []byte(`{"version":2,"takeovers":"future-shape"}`)
+		if err := os.WriteFile(path, future, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		clock := &fakeClock{t: time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)}
+		s := &Service{StateDir: dir, now: clock.now}
+		s.after = func(d time.Duration, f func()) *time.Timer { return time.NewTimer(time.Hour) }
+		s.afterHard = func(d time.Duration, f func()) *time.Timer { return time.NewTimer(time.Hour) }
+		s.LoadTakeovers()
+
+		if matches, _ := filepath.Glob(path + ".invalid-*"); len(matches) != 0 {
+			t.Fatalf("newer-version takeovers.json was quarantined: %v", matches)
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, future) {
+			t.Fatalf("newer-version takeovers.json modified on load: %q, %v", got, err)
+		}
+
+		// Subsequent saveTakes must leave the newer-version file untouched on disk.
+		s.userInput("R2")
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, future) {
+			t.Fatalf("newer-version takeovers.json overwritten by saveTakes: %q, %v", got, err)
 		}
 	})
 }

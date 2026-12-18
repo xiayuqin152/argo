@@ -179,7 +179,9 @@ func (s *Service) loadTakesUnderSaveMu() bool {
 	}
 	var saved savedTakeovers
 	if err := json.Unmarshal(doc.Data, &saved); err != nil {
-		log.Printf("phone: 接管记录无法解析：%v", err)
+		if _, qerr := takeoversKind.Reject(path, doc, err); qerr != nil {
+			log.Printf("phone: 隔离损坏的接管记录失败：%v", qerr)
+		}
 		return false
 	}
 	s.takeMu.Lock()

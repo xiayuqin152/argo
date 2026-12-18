@@ -175,7 +175,7 @@ func resolveCompare(ctx context.Context, repo string, s Spec, sharedIdx *worktre
 			}
 			baseSha, err = commitOfRef(ctx, repo, base, label)
 		} else {
-			baseSha, err = commitOf(ctx, repo, base)
+			baseSha, err = commitOfBranchOrRef(ctx, repo, base)
 		}
 		if err != nil {
 			return c, err
@@ -200,11 +200,11 @@ func resolveCompare(ctx context.Context, repo string, s Spec, sharedIdx *worktre
 		if s.Base == "" || s.Head == "" {
 			return c, invalid("需要 base 和 head")
 		}
-		headSha, err := commitOf(ctx, repo, s.Head)
+		headSha, err := commitOfBranchOrRef(ctx, repo, s.Head)
 		if err != nil {
 			return c, err
 		}
-		baseSha, err := commitOf(ctx, repo, s.Base)
+		baseSha, err := commitOfBranchOrRef(ctx, repo, s.Base)
 		rootBase := false
 		if err != nil && c.Kind == KindRefs {
 			// Commit links supply the empty tree for a root commit. Commit

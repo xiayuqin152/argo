@@ -181,3 +181,81 @@ func TestReviewBranchResolutionIgnoresSameNamedTag(t *testing.T) {
 		t.Fatalf("currentBranch(refs/tags/v1) = %q, want empty", got)
 	}
 }
+
+// Regression for review-compare-explicit-base-and-mr-tag-shadow:
+// explicit bare branch and remote-tracking refs in KindBranch and KindRefs must
+// prefer refs/heads/ and refs/remotes/ over same-named tags (including
+// non-commit blob tags), while preserving display labels, explicit refs/tags/,
+// and tag-only names.
+func TestResolveExplicitRefsIgnoreSameNamedTags(t *testing.T) {
+	base := isolate(t)
+	ctx := context.Background()
+	repo := newRepo(t, filepath.Join(base, "home/explicit-tag"))
+	c1 := run(t, repo, "rev-parse", "HEAD")
+
+	// Tag "main" and "feat" at c1, then advance branch "main" to c2 and "feat" to c3.
+	run(t, repo, "tag", "main", c1)
+	write(t, filepath.Join(repo, "README.md"), "main at c2\n")
+	run(t, repo, "add", "README.md")
+	run(t, repo, "commit", "-q", "-m", "main c2")
+	c2 := run(t, repo, "rev-parse", "HEAD")
+
+	run(t, repo, "update-ref", "refs/remotes/origin/main", c2)
+	run(t, repo, "tag", "origin/main", c1)
+
+	run(t, repo, "branch", "release", c2)
+	blob := run(t, repo, "rev-parse", "HEAD:README.md")
+	run(t, repo, "tag", "release", blob)
+
+	run(t, repo, "tag", "v1.0", c1)
+
+	run(t, repo, "checkout", "-q", "-b", "feat", c2)
+	write(t, filepath.Join(repo, "src/feat.go"), "package app\n\nfunc Feat() {}\n")
+	run(t, repo, "add", "src/feat.go")
+	run(t, repo, "commit", "-q", "-m", "feat c3")
+	c3 := run(t, repo, "rev-parse", "HEAD")
+	run(t, repo, "tag", "feat", c1)
+
+	// 1. KindBranch with explicit bare Base="main" must agree with default KindBranch (c2, not tag c1).
+	c, err := Resolve(ctx, repo, Spec{Kind: KindBranch, Base: "main"})
+	if err != nil {
+		t.Fatalf("Resolve(KindBranch, Base=main): %v", err)
+	}
+	if c.Base != c2 || c.BaseRef != "main" {
+		t.Fatalf("Resolve(KindBranch, Base=main) = %+v, want Base=%s BaseRef=main (tag=%s)", c, c2, c1)
+	}
+
+	// 2. KindBranch with non-commit blob tag shadowing branch "release".
+	c, err = Resolve(ctx, repo, Spec{Kind: KindBranch, Base: "release"})
+	if err != nil || c.Base != c2 || c.BaseRef != "release" {
+		t.Fatalf("Resolve(KindBranch, Base=release) = %+v err=%v, want Base=%s BaseRef=release", c, err, c2)
+	}
+
+	// 3. KindBranch with explicit bare remote ref "origin/main".
+	c, err = Resolve(ctx, repo, Spec{Kind: KindBranch, Base: "origin/main"})
+	if err != nil || c.Base != c2 || c.BaseRef != "origin/main" {
+		t.Fatalf("Resolve(KindBranch, Base=origin/main) = %+v err=%v, want Base=%s", c, err, c2)
+	}
+
+	// 4. KindRefs with bare branch names for both Base and Head shadowed by tags.
+	c, err = Resolve(ctx, repo, Spec{Kind: KindRefs, Base: "main", Head: "feat", Mode: ModeDirect})
+	if err != nil || c.Base != c2 || c.Head != c3 || c.BaseRef != "main" || c.HeadRef != "feat" {
+		t.Fatalf("Resolve(KindRefs, main..feat) = %+v err=%v, want Base=%s Head=%s", c, err, c2, c3)
+	}
+
+	// 5. KindRefs with bare remote ref "origin/main" and Head="feat".
+	c, err = Resolve(ctx, repo, Spec{Kind: KindRefs, Base: "origin/main", Head: "feat", Mode: ModeDirect})
+	if err != nil || c.Base != c2 || c.Head != c3 {
+		t.Fatalf("Resolve(KindRefs, origin/main..feat) = %+v err=%v, want Base=%s Head=%s", c, err, c2, c3)
+	}
+
+	// 6. Explicit refs/tags/main and tag-only v1.0 still resolve to tag commit c1.
+	c, err = Resolve(ctx, repo, Spec{Kind: KindRefs, Base: "refs/tags/main", Head: "feat", Mode: ModeDirect})
+	if err != nil || c.Base != c1 || c.Head != c3 {
+		t.Fatalf("Resolve(KindRefs, refs/tags/main..feat) = %+v err=%v, want Base=%s Head=%s", c, err, c1, c3)
+	}
+	c, err = Resolve(ctx, repo, Spec{Kind: KindRefs, Base: "v1.0", Head: "feat", Mode: ModeDirect})
+	if err != nil || c.Base != c1 || c.Head != c3 {
+		t.Fatalf("Resolve(KindRefs, v1.0..feat) = %+v err=%v, want Base=%s Head=%s", c, err, c1, c3)
+	}
+}

@@ -201,13 +201,17 @@ public final class MacCapChannelService {
     private var pending: [String: MacCapChannelSpec] = [:]
     private var cancelled: Set<String> = []
 
+    private static let keyPrefix = "loom.maccap.channels."
+
+    private static func key(_ host: UUID) -> String { keyPrefix + host.uuidString }
+
     public init(host: UUID, transport: any MacCapChannelTransport, defaults: UserDefaults = .standard,
                 ports: ArgoLocalPorts = .shared) {
         self.transport = transport
         self.defaults = defaults
         self.host = host
         self.ports = ports
-        key = "loom.maccap.channels.\(host.uuidString)"
+        key = Self.key(host)
     }
 
     private static func decodeSaved(_ data: Data) throws -> [String: MacCapChannelSpec] {
@@ -224,7 +228,8 @@ public final class MacCapChannelService {
 
     private func load() throws {
         guard !loaded else { return }
-        if let data = defaults.data(forKey: key) {
+        if let raw = defaults.object(forKey: key) {
+            guard let data = raw as? Data else { throw MacCapError(.failed, "保存的通道格式错误") }
             specs = try Self.decodeSaved(data)
         }
         loaded = true
@@ -293,14 +298,23 @@ public final class MacCapChannelService {
         Self.revokeSaved(hostKey: key, defaults: defaults)
     }
 
+    /// Every host with a stored channel record in `defaults`, including offline
+    /// hosts and hosts whose archive entry is unreadable.
+    public static func storedHosts(defaults: UserDefaults = .standard) -> [UUID] {
+        defaults.dictionaryRepresentation().keys.compactMap { key in
+            guard key.hasPrefix(keyPrefix) else { return nil }
+            return UUID(uuidString: String(key.dropFirst(keyPrefix.count)))
+        }
+    }
+
     public static func revokeSaved(host: UUID, defaults: UserDefaults = .standard) {
-        revokeSaved(hostKey: "loom.maccap.channels.\(host.uuidString)", defaults: defaults)
+        revokeSaved(hostKey: Self.key(host), defaults: defaults)
     }
 
     public static func revokeSavedPhone(host: UUID, defaults: UserDefaults = .standard) {
-        let hostKey = "loom.maccap.channels.\(host.uuidString)"
-        guard let data = defaults.data(forKey: hostKey) else { return }
-        guard let decoded = try? decodeSaved(data) else {
+        let hostKey = Self.key(host)
+        guard let raw = defaults.object(forKey: hostKey) else { return }
+        guard let data = raw as? Data, let decoded = try? decodeSaved(data) else {
             revokeSaved(hostKey: hostKey, defaults: defaults)
             return
         }

@@ -86,6 +86,7 @@ async function fixture(t, { hidden = false } = {}) {
     './agent-name.js': synthetic({ displayName: String }),
     './autonomy.js': synthetic({ autonomyLabel }),
     './bridge.js': synthetic({ openExternal: noop }),
+    './link-actions.js': synthetic({ openSystem: noop }),
     './clipboard.js': synthetic({ copyText: noop }),
     './time-text.js': synthetic({ whenText }),
     './error-model.js': synthetic({ errorLine }),
