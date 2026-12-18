@@ -921,6 +921,16 @@ func AgentRunFromPeerReadOnly(peer int) (string, error) {
 	return agentRunFromPeer(peer, true)
 }
 
+func agentWrapperRun(argv []string) (string, bool) {
+	if len(argv) < 4 || argv[1] != "_agent" || argv[2] == "" {
+		return "", false
+	}
+	if argv[3] == "--" || (len(argv) >= 5 && argv[3] == "--await-viewer" && argv[4] == "--") {
+		return argv[2], true
+	}
+	return "", false
+}
+
 func agentRunFromPeer(peer int, readOnly bool) (string, error) {
 	ancestors, err := callerAncestors(peer)
 	if err != nil {
@@ -932,9 +942,9 @@ func agentRunFromPeer(peer int, readOnly bool) (string, error) {
 		byPID[p.PID] = distance
 		// argv is restrictive evidence only. It cannot grant a run: a
 		// readable manifest and matching runtime PID/start are still required.
-		if len(p.Argv) >= 4 && p.Argv[1] == "_agent" && p.Argv[3] == "--" {
-			if _, seen := wrappers[p.Argv[2]]; !seen {
-				wrappers[p.Argv[2]] = distance
+		if run, ok := agentWrapperRun(p.Argv); ok {
+			if _, seen := wrappers[run]; !seen {
+				wrappers[run] = distance
 			}
 		}
 	}
