@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +22,7 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/argocli"
+	"loom/internal/artifact"
 	"loom/internal/browser"
 	"loom/internal/control"
 	"loom/internal/debate"
@@ -1825,4 +1828,235 @@ func TestExternalTerminalSharedProjectEventsFanOut(t *testing.T) {
 		expectNone(t, subWS1, "tracker exit ws1")
 		expectNone(t, subWS2, "tracker exit ws2")
 	})
+}
+
+func TestExternalTerminalArtifactRoutesAndPreview(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base, err := os.MkdirTemp("/tmp", "argo-ext-art-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	base, err = filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	origScope := scopeMembers
+	t.Cleanup(func() { scopeMembers = origScope })
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	dir1 := filepath.Join(base, "ws1")
+	dirSub := filepath.Join(dir1, "sub")
+	dir2 := filepath.Join(base, "ws2")
+	outside := filepath.Join(base, "outside")
+	for _, d := range []string{dir1, dirSub, dir2, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	writePNG := func(path string) string {
+		t.Helper()
+		if err := os.WriteFile(path, pngBuf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	imgWS1 := writePNG(filepath.Join(dir1, "pic.png"))
+	docWS1 := filepath.Join(dir1, "doc.md")
+	write(t, docWS1, "# ws1\n")
+	imgSub := writePNG(filepath.Join(dirSub, "sub.png"))
+	imgWS2 := writePNG(filepath.Join(dir2, "secret.png"))
+	tmpGranted := writePNG(filepath.Join(base, "printed.png"))
+
+	wsStore := workspace.OpenAt(filepath.Join(base, "workspaces.json"))
+	ws1, err := workspacetest.Create(wsStore, "ws1", []workspace.Root{{Path: dir1, Name: "ws1", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws1Tie, err := wsStore.Create("ws1-tie", ws1.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsSub, err := workspacetest.Create(wsStore, "wsSub", []workspace.Root{{Path: dirSub, Name: "sub", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := workspacetest.Create(wsStore, "ws2", []workspace.Root{{Path: dir2, Name: "ws2", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	activePeerTerm := "hc-w1"
+	terms := map[string]ptyd.Info{
+		"hc-w1":  {ID: "hc-w1", External: true, WS: "", CWD: dir1, CwdNow: dir1, Alive: true},
+		"hc-sub": {ID: "hc-sub", External: true, WS: "", CWD: dirSub, CwdNow: dirSub, Alive: true},
+		"hc-out": {ID: "hc-out", External: true, WS: "", CWD: outside, CwdNow: outside, Alive: true},
+	}
+	s := &Server{
+		WS:    wsStore,
+		Token: testToken,
+		PTY: fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "get":
+				info, ok := terms[req.ID]
+				if !ok {
+					return ptyd.Response{Error: "terminal not found"}
+				}
+				if req.ID == activePeerTerm {
+					info.PID = os.Getpid()
+				}
+				return ptyd.Response{OK: true, Terminal: &info}
+			case "list":
+				out := make([]ptyd.Info, 0, len(terms))
+				for id, info := range terms {
+					if id == activePeerTerm {
+						info.PID = os.Getpid()
+					}
+					out = append(out, info)
+				}
+				return ptyd.Response{OK: true, Terminals: out}
+			case "file-grant":
+				if _, ok := terms[req.ID]; !ok {
+					return ptyd.Response{Error: "terminal not found"}
+				}
+				return ptyd.Response{OK: true, Allowed: req.Path == tmpGranted}
+			default:
+				return ptyd.Response{OK: true}
+			}
+		}),
+	}
+
+	bus := uibus.New(wsStore)
+	bus.TerminalWS = s.TerminalWorkspace
+	bus.TerminalWSFor = s.TerminalWorkspaceFor
+	type previewHit struct {
+		ws    string
+		cands []string
+		path  string
+	}
+	var hits []previewHit
+	art := &artifact.Service{
+		Store:              wsStore,
+		PTY:                func() *ptyd.Client { return s.PTY },
+		ResolveTerminal:    s.ResolveExternalTerminal,
+		TerminalWorkspaces: s.TerminalWorkspaces,
+		Target:             bus.Target,
+		Preview: func(_ context.Context, _ control.Request, ws string, cands []string, path string) (any, error) {
+			hits = append(hits, previewHit{ws: ws, cands: append([]string(nil), cands...), path: path})
+			return map[string]string{"op": "preview", "path": path}, nil
+		},
+	}
+
+	mux := http.NewServeMux()
+	art.Register(mux)
+	getCode := func(method, route, wsID, path, termID string) int {
+		t.Helper()
+		q := url.Values{"ws": {wsID}, "path": {path}, "terminal": {termID}}
+		r := httptest.NewRequest(method, route+"?"+q.Encode(), nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w.Code
+	}
+
+	// 1. /api/image and /api/artifact (GET + HEAD) with Server.ResolveExternalTerminal.
+	for _, tc := range []struct {
+		name, method, route, wsID, path, termID string
+		want                                    int
+	}{
+		{"img-ws1", http.MethodGet, "/api/image", ws1.ID, imgWS1, "hc-w1", http.StatusOK},
+		{"img-ws1-head", http.MethodHead, "/api/image", ws1.ID, imgWS1, "hc-w1", http.StatusOK},
+		{"img-ws1-tie", http.MethodGet, "/api/image", ws1Tie.ID, imgWS1, "hc-w1", http.StatusOK},
+		{"art-ws1", http.MethodGet, "/api/artifact", ws1.ID, docWS1, "hc-w1", http.StatusOK},
+		{"tmp-ws1", http.MethodGet, "/api/image", ws1.ID, tmpGranted, "hc-w1", http.StatusOK},
+		{"tmp-ws1-tie", http.MethodGet, "/api/artifact", ws1Tie.ID, tmpGranted, "hc-w1", http.StatusOK},
+		{"img-ws1-in-ws2", http.MethodGet, "/api/image", ws2.ID, imgWS2, "hc-w1", http.StatusForbidden},
+		{"tmp-ws1-in-ws2", http.MethodGet, "/api/image", ws2.ID, tmpGranted, "hc-w1", http.StatusForbidden},
+		{"sub-in-wsSub", http.MethodGet, "/api/image", wsSub.ID, imgSub, "hc-sub", http.StatusOK},
+		{"sub-in-parent-ws1", http.MethodGet, "/api/image", ws1.ID, imgSub, "hc-sub", http.StatusForbidden},
+		{"out-in-ws1", http.MethodGet, "/api/image", ws1.ID, imgWS1, "hc-out", http.StatusForbidden},
+	} {
+		if code := getCode(tc.method, tc.route, tc.wsID, tc.path, tc.termID); code != tc.want {
+			t.Errorf("%s: HTTP %d, want %d", tc.name, code, tc.want)
+		}
+	}
+
+	// 2. ui.preview over real control.Server + ControlGate recovering req.Terminal="hc-*".
+	ctrl := control.NewServer()
+	ctrl.SetGate(s.ControlGate)
+	art.RegisterControl(ctrl)
+	sock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(sock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	callPreview := func(path string) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return control.Call(ctx, "ui.preview", map[string]string{"path": path}, nil)
+	}
+
+	// hc-w1 (equal-depth tie ws1/ws1Tie): workspace file & granted temp succeed; ws2 fails.
+	hits = nil
+	if err := callPreview(imgWS1); err != nil {
+		t.Fatalf("ui.preview(hc-w1, imgWS1) failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].ws != "" || !reflect.DeepEqual(hits[0].cands, []string{ws1.ID, ws1Tie.ID}) {
+		t.Fatalf("ui.preview(hc-w1, imgWS1) hits = %+v, want cands=[%s %s]", hits, ws1.ID, ws1Tie.ID)
+	}
+	hits = nil
+	if err := callPreview(tmpGranted); err != nil {
+		t.Fatalf("ui.preview(hc-w1, tmpGranted) failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].ws != "" || !reflect.DeepEqual(hits[0].cands, []string{ws1.ID, ws1Tie.ID}) {
+		t.Fatalf("ui.preview(hc-w1, tmpGranted) hits = %+v, want cands=[%s %s]", hits, ws1.ID, ws1Tie.ID)
+	}
+	hits = nil
+	if err := callPreview(imgWS2); err == nil || len(hits) != 0 {
+		t.Fatalf("ui.preview(hc-w1, imgWS2): err=%v hits=%+v, want error", err, hits)
+	}
+
+	// hc-sub (deeper root wsSub): sub.png succeeds in wsSub; parent ws1 pic.png fails.
+	mu.Lock()
+	activePeerTerm = "hc-sub"
+	mu.Unlock()
+	hits = nil
+	if err := callPreview(imgSub); err != nil {
+		t.Fatalf("ui.preview(hc-sub, imgSub) failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].ws != wsSub.ID || len(hits[0].cands) != 0 {
+		t.Fatalf("ui.preview(hc-sub, imgSub) hits = %+v, want ws=%s", hits, wsSub.ID)
+	}
+	hits = nil
+	if err := callPreview(imgWS1); err == nil || len(hits) != 0 {
+		t.Fatalf("ui.preview(hc-sub, imgWS1): err=%v hits=%+v, want error", err, hits)
+	}
+
+	// hc-out (outside all workspaces): fails closed.
+	mu.Lock()
+	activePeerTerm = "hc-out"
+	mu.Unlock()
+	hits = nil
+	if err := callPreview(imgWS1); err == nil || len(hits) != 0 {
+		t.Fatalf("ui.preview(hc-out, imgWS1): err=%v hits=%+v, want error", err, hits)
+	}
 }

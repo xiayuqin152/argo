@@ -299,6 +299,9 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			return err
 		}
 		req.Session = key
+		if !ownedTask && req.Task == "" && !req.Agent && s.externalPeer(peer) != nil {
+			req.Agent = true
+		}
 	}
 	var level, from string
 	var err error
@@ -408,14 +411,36 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		}
 		return &control.Error{Msg: fmt.Sprintf("后台任务 %s（自主级别 %s）不能调用 %s：后台任务只能用 argo ui 显示内容、做只读的 review/扩展/index 查询", from, level, req.Method), Code: control.CodeFailed}
 	}
+	var extPeer *hostedCaller
+	extChecked := false
+	getExtPeer := func() *hostedCaller {
+		if !extChecked {
+			extPeer = s.externalPeer(peer)
+			extChecked = true
+		}
+		return extPeer
+	}
 	if terminalCreate {
 		if req.Task != "" || level != "" {
 			return &control.Error{Msg: "后台任务不能自动新建终端标签。执行命令请用原生 shell 工具；验收用已有 task check，读取任务输出用 argo task read <id>", Code: control.CodeFailed}
 		}
 		// Main Agents reach the bus's creation-approval adapter, never its
 		// ordinary user dispatch. A task was refused above even with outer claims.
-		if req.Run != "" || s.externalPeer(peer) != nil {
+		if req.Run != "" || getExtPeer() != nil {
 			req.Agent = true
+		}
+	}
+	if uiCall && req.Method != "ui.notify" && req.Method != "ui.terminal.diagnostics" && req.Run == "" && req.Terminal == "" && req.TaskRun == "" && req.Task == "" && !ownedTask && !scope.agent && !scope.user {
+		if ext := getExtPeer(); ext != nil {
+			if ext.Workspace == "" {
+				return &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+			}
+			req.Agent = true
+			if req.Method == "ui.url" {
+				if key, err := browserSessionKey(peer); err == nil {
+					req.Session = key
+				}
+			}
 		}
 	}
 	if uiCall && scope.agent && req.Run == "" && req.Terminal == "" && req.TaskRun == "" && req.Method != "ui.notify" {
@@ -430,16 +455,16 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		} else if run != "" {
 			return &control.Error{Msg: "仅允许在普通终端的用户交互 shell 中执行自动托管", Code: control.CodeFailed}
 		}
-		if s.externalPeer(peer) != nil {
+		if getExtPeer() != nil {
 			return &control.Error{Msg: "仅允许在普通终端的用户交互 shell 中执行自动托管", Code: control.CodeFailed}
 		}
 	}
 	// Only a successful caller and capability check can authorize skipping
 	// the terminal creation check. A broken record can hide the owner.
 	req.TaskUnowned = needCaller && !ownedTask && req.Task == ""
-	if (taskStuckCall || worktreeProtectCall || reviewCall) && !ownedTask {
+	if (taskStuckCall || worktreeProtectCall || reviewCall || indexCall) && !ownedTask {
 		// Only a peer proven to belong to a task may scope task.stuck,
-		// worktree.protection, or review.* via req.Task; an unverified
+		// worktree.protection, review.*, or index.* via req.Task; an unverified
 		// LOOM_TASK_ID env var must never grant that task's workspace scope.
 		req.Task = ""
 	}
