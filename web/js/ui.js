@@ -908,16 +908,25 @@ export function pickFolder({ title = '选择文件夹', start, multi = false, ho
     list.setAttribute('aria-activedescendant', 'bo-' + sel);
     optionEls[sel]?.scrollIntoView({ block: 'nearest' });
   };
+  let browseSeq = 0;
+  let closed = false;
   const go = async (p) => {
-    try { current = await api.browse(p, { repos: multi }); sel = 0; picked = false; checked.clear(); err.textContent = ''; render(); }
-    catch (e) { showError(err, e); }
+    const my = ++browseSeq;
+    try {
+      const next = await api.browse(p, { repos: multi });
+      if (closed || my !== browseSeq) return;
+      current = next; sel = 0; picked = false; checked.clear(); err.textContent = ''; render();
+    } catch (e) {
+      if (closed || my !== browseSeq) return;
+      showError(err, e);
+    }
   };
   list.addEventListener('keydown', (e) => {
     const rows = list._rows || [];
-    if (e.key === 'ArrowDown') { e.preventDefault(); sel = Math.min(sel + 1, rows.length - 1); picked = true; mark(); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); sel = Math.max(sel - 1, 0); picked = true; mark(); }
+    if (e.key === 'ArrowDown') { e.preventDefault(); if (rows.length) { sel = Math.min(sel + 1, rows.length - 1); picked = true; mark(); } }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); if (rows.length) { sel = Math.max(sel - 1, 0); picked = true; mark(); } }
     else if (e.key === 'ArrowRight' || (e.key === 'Enter' && !e.metaKey && !e.ctrlKey)) { e.preventDefault(); if (rows[sel]) go(rows[sel].path); }
-    else if (e.key === 'ArrowLeft' || e.key === 'Backspace') { e.preventDefault(); if (current.parent) go(current.parent); }
+    else if (e.key === 'ArrowLeft' || e.key === 'Backspace') { e.preventDefault(); if (current?.parent) go(current.parent); }
   });
   const pathIme = createImeGuard();
   bindImeGuard(pathInput, pathIme);
@@ -930,6 +939,7 @@ export function pickFolder({ title = '选择文件夹', start, multi = false, ho
         ? '双击或回车进入文件夹。勾选「这里的仓库」可一次加入多个，仓库的 worktree 会自动出现；未勾选时选用当前目录。不会扫描更深的目录。'
         : '双击或回车进入文件夹；「选择此文件夹」选用列表中选中的文件夹，未选中时选用当前目录。')),
     init: (ctl) => { choose = ctl.box.querySelector('footer .btn.primary'); syncRepos(false); },
+    onDispose: () => { closed = true; browseSeq++; },
     buttons: [
       { label: '取消', value: null },
       { label: '选择此文件夹', primary: true, onClick: () => {

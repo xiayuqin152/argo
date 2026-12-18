@@ -1860,7 +1860,7 @@ function agentMenu(x, y, ws, item, title) {
     { label: '打开', icon: 'terminal', onClick: () => openAgentRow(ws, item) },
     card && earlyEnd(card) ? { label: RETRY_FORK, icon: 'branch', onClick: () => bus.emit('fork-retry', { card }) } : null,
     card ? { label: '查看会话信息', icon: 'agents', onClick: () => there(() => bus.emit('open-agent', item.run)) } : null,
-    card ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', item.run) } : null,
+    card ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', { run: item.run, hostID: ws.hostID || activeHostID(), wsID: ws.id }) } : null,
     card ? interruptItem(card) : null,
     // A failed status hook has its own restart entry (FT68-01, below); one
     // restart per menu.
@@ -1871,7 +1871,7 @@ function agentMenu(x, y, ws, item, title) {
     // UN-L: the row's plan chip is not a Tab stop; this is its keyboard way in.
     plan ? { label: `查看计划（${chipText(plan)}）`, icon: 'task', onClick: () => openPlan(['row:' + item.run], () => liveCard(item.run)?.plan) } : null,
     { label: '复制标题', icon: 'copy', onClick: () => copy(title, '已复制标题') },
-    ...(item.managed ? ['-', ...agentNotifyItems(item.run, ws.id)] : []),
+    ...(item.managed ? ['-', ...agentNotifyItems(item.run, ws.id, { hostID: ws.hostID || activeHostID(), card })] : []),
     ...(item.managed ? ['-', ...agentBudgetItems(item.run, { x, y, hostID: ws.hostID || activeHostID(), ws: ws.id, card })] : []),
     ...(item.run ? ext.agentMenu.flatMap((fn) => fn(ws, item, title) || []) : []),
     '-',

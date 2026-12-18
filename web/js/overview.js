@@ -138,16 +138,45 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
     const r = hostResults.get(hostID || activeHostID());
     if (r) { r.agentsEtag = ''; r.terminalsEtag = ''; }
   });
+  bus.on('seen-marked', ({ items } = {}) => {
+    if (!Array.isArray(items) || !items.length) return;
+    let touched = false;
+    for (const { run, hostID, at } of items) {
+      if (!run) continue;
+      for (const [key, r] of hostResults) {
+        if (!r || !sameHostID(key, hostID || activeHostID())) continue;
+        r.agentsEtag = '';
+        r.fetchedAt = 0;
+        for (const list of [r.agentsData, r.agents]) {
+          if (!Array.isArray(list)) continue;
+          for (const c of list) {
+            if (c?.run === run && c.state === 'done' && c.stateStartedAt === at) {
+              c.unread = false;
+              if (c.attention === 2) c.attention = 0;
+            }
+          }
+        }
+        touched = true;
+      }
+    }
+    if (loading) { pending = true; pendingForceAll = true; }
+    if (touched && loaded) {
+      syncAgents();
+      if (visible()) render();
+    }
+  });
   bus.on('seen-undone', ({ hostIDs } = {}) => {
     const targets = Array.isArray(hostIDs) && hostIDs.length ? hostIDs : [activeHostID()];
     let touched = false;
     for (const [key, r] of hostResults) {
       if (!r || !targets.some((h) => sameHostID(key, h))) continue;
       r.agentsEtag = '';
+      r.fetchedAt = 0;
       if (Array.isArray(r.agentsData)) keepUnread(r.agentsData, key);
       if (Array.isArray(r.agents)) keepUnread(r.agents.filter((a) => !a?.unmanaged), key);
       touched = true;
     }
+    if (loading) { pending = true; pendingForceAll = true; }
     if (touched && loaded) {
       syncAgents();
       if (visible()) render();

@@ -16,11 +16,11 @@ import { formatCost } from './usagestats-model.js';
 import { showError } from './error-detail.js';
 import { digestRange, pageZone, zoneList, dateIn } from './tz.js';
 import { HINT_KEY, rowTarget, requirementTarget, markdownWithout, unfinishedCount, hintDue, markHint, lastHint, hintRange, recheckDue, rowName, notedRows, outgoing, effectCounts } from './digest-model.js';
-import { readNotes as readStored, noteList } from './self-notes-model.js';
+import { NOTES_KEY, readNotes as readStored, noteList } from './self-notes-model.js';
 import { answerable, openAnswer } from './agent-answer.js';
 import { app } from './state.js';
 
-const readNotes = () => readStored(store); // FT44-04 notes (page user state)
+const readNotes = (hostID = activeHostID()) => readStored(store, storageSlot(NOTES_KEY, hostID)); // FT44-04 notes (per-host user state)
 
 const RANGES = [
   ['today', '今天'],
@@ -471,7 +471,7 @@ export function openDigest({ range = 'today', custom = null, hostID = activeHost
     const workspaces = data.workspaces || [];
     const merged = (data.merged || []).some((m) => m.total > 0);
     currency = data.usage?.currency || 'USD';
-    const noted = notedRows(data, readNotes());
+    const noted = notedRows(data, readNotes(hostID));
     if (!workspaces.length && !merged && !noted.length) {
       // FT32-05: an empty 今天 (the day has not started) offers the earlier ranges.
       body.append(h('div.dg-empty-state', h('p.dg-empty', '这段时间没有需要回顾的内容。'),
@@ -544,7 +544,7 @@ export function checkDigestHint({ now = new Date(), storage } = {}) {
     if (activeHostID() !== hostID) return null;
     checkedByHost.set(hostID, { zone, day: dateIn(zone) });
     markHint(day, storage, key);
-    const notes = readNotes();
+    const notes = readNotes(hostID);
     const n = unfinishedCount(report, notes);
     // FT44-04: the user's own notes show on the hint's hover, newest first.
     if (n > 0) hints.set(hostID, { count: n, ...range, notes: noteList(notes).map((x) => `${x.kind === 'task' ? x.name : x.title || 'Agent'}：${x.text}`) });

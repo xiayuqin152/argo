@@ -29,7 +29,7 @@ const ALL = (host) => [
   `loom.sidebar.repoHint.off.${host}`,
   `loom.review.last.${host}`, `loom.review.cli.${host}`,
   `loom.agent.recent.${host}`, `loom.fork.recent.${host}`, `loom.race.recent.${host}`,
-  `loom.automation.notices.${host}`, `loom.scheduled.notices.${host}`, `loom.ctxMru.${host}`,
+  `loom.automation.notices.${host}`, `loom.scheduled.notices.${host}`, `loom.ctxMru.${host}`, `loom.selfNotes.${host}`,
   `loom.hostCatalog.${host}`, `loom.layout.stash.${host}`,
   `loom.agent.profiles.${host}`, // the + menu's CLI catalog of that host (b_merge)
   `loom.board.mergeInto.${host}`,

@@ -53,7 +53,7 @@ function rolesSection() {
     h('p.team-note', '角色定义职责与权限，Lead 另按任务难度从「模型档位」选 CLI 和模型，用 argo task start --role <角色> --tier <档位ID> 派发。派发时读当前表；实现与评审使用独立会话，优先不同 CLI。'));
   const body = h('div', h('div.team-msg', '正在读取…'));
   box.append(body);
-  let roles = [], profiles = [], custom = false, msg = null, saving = false, isolation = '';
+  let roles = [], profiles = [], custom = false, msg = null, saving = false, sending = false, isolation = '';
   let draftVersion = 0;
   let undo = null, undoTimer = null; // FT46-03: the table 「恢复默认」 replaced
   const known = () => new Set([...profiles.flatMap((p) => [p.name, p.command]),
@@ -89,18 +89,34 @@ function rolesSection() {
     msgEl.textContent = m.text;
     if (undo && m.undo) msgEl.append(' ', h('button.btn.sm', { type: 'button', title: '写回恢复默认之前的角色表', onclick: undoReset }, '撤销'));
     // FT150-02: a running Leader keeps the table it started with.
-    const leaders = m.leaders ? T.liveLeaders(app.agents?.values()) : [];
+    const leaders = m.leaders && activeHostID() === host ? T.liveLeaders(app.agents?.values()) : [];
     if (leaders.length) msgEl.append(h('span', ` · ${T.rolesNotice(leaders.length)} `),
-      h('button.btn.sm', { type: 'button', title: '给每个正在跑的主 Agent 发一条只含新角色表的说明（正忙的排队，不打断）', onclick: () => tellLeaders(leaders) }, '发给它们'));
+      h('button.btn.sm', { type: 'button', disabled: sending || undefined, title: '给每个正在跑的主 Agent 发一条只含新角色表的说明（正忙的排队，不打断）', onclick: () => tellLeaders(leaders) }, '发给它们'));
   };
+  const visibleBox = () => activeHostID() === host && box.isConnected && !box.closest?.('[hidden]');
   const tellLeaders = async (leaders) => {
-    let table;
-    try { table = (await hostApi.runLeadPrompt(leaders[0].run)).roles; } catch (e) { msg = { text: '读取角色表失败：' + errorLine(e), cls: 'err' }; renderMsg(); return; }
-    const all = [];
-    for (const a of leaders) all.push({ key: a.run, run: a.run, r: await deliver({ run: a.run, text: T.rolesMessage(table), submit: true, source: 'roles', when: 'auto', focus: false, notify: false }) });
-    const summary = sendSummary(all, run => run);
-    msg = { text: summary.state, cls: all.every(x => x.r.ok && !x.r.unknown && !x.r.pasted && (!x.r.native || x.r.native.state === 'accepted')) ? '' : 'warn' };
+    if (sending || !visibleBox()) return;
+    const focus = focusRef();
+    sending = true;
     renderMsg();
+    const stillHere = () => stillFocused(focus) && visibleBox();
+    try {
+      let table;
+      try { table = (await hostApi.runLeadPrompt(leaders[0].run)).roles; }
+      catch (e) { if (stillHere()) msg = { text: '读取角色表失败：' + errorLine(e), cls: 'err' }; return; }
+      if (!stillHere()) return;
+      const all = [];
+      for (const a of leaders) {
+        if (!stillHere()) return;
+        all.push({ key: a.run, run: a.run, r: await deliver({ run: a.run, hostID: host, valid: stillHere, text: T.rolesMessage(table), submit: true, source: 'roles', when: 'auto', focus: false, notify: false }) });
+      }
+      if (!stillHere()) return;
+      const summary = sendSummary(all, run => run);
+      msg = { text: summary.state, cls: all.every(x => x.r.ok && !x.r.unknown && !x.r.pasted && (!x.r.native || x.r.native.state === 'accepted')) ? '' : 'warn' };
+    } finally {
+      sending = false;
+      if (box.isConnected) renderMsg();
+    }
   };
   const save = async () => {
     const version = draftVersion;
@@ -133,7 +149,8 @@ function rolesSection() {
   };
   const preview = async () => {
     let d;
-    try { d = await hostApi.defaultRoles(); } catch (e) { msg = { text: '读取默认角色表失败：' + errorLine(e), cls: 'err' }; renderMsg(); return; }
+    try { d = await hostApi.defaultRoles(); } catch (e) { if (visibleBox()) { msg = { text: '读取默认角色表失败：' + errorLine(e), cls: 'err' }; renderMsg(); } return; }
+    if (!visibleBox()) return;
     modal({ title: '默认角色表（只看，不会改动）', center: true,
       body: h('table.role-table', h('caption.sr-only', '默认角色表'),
         h('thead', h('tr', ...['角色', 'CLI', '自主级别', '用途'].map((t) => h('th', { scope: 'col' }, t)))),
@@ -1162,9 +1179,11 @@ function syncButton(c, a) {
 // dialog names the command and the branch commit; the server refuses (409)
 // when either changed, or the task did, since it opened.
 async function confirmMutation(c) {
-  const hostApi = apiFor(activeHostID());
+  const focus = focusRef();
+  const hostApi = apiFor(focus.hostID);
   let offer;
-  try { offer = await hostApi.taskMutation(c.id); } catch (e) { toastError('读取变异验证失败：', e); return; }
+  try { offer = await hostApi.taskMutation(c.id); } catch (e) { if (stillFocused(focus)) toastError('读取变异验证失败：', e); return; }
+  if (!stillFocused(focus)) return;
   if (offer.reason) { toast('不能做变异验证：' + offer.reason, 'warn'); return; }
   const ok = await modal({
     title: '变异验证：去掉修复再跑 check？', center: true,
@@ -1174,9 +1193,9 @@ async function confirmMutation(c) {
       h('p.hint', '测试文件按 _test.*、*.test.*、test_*.py、tests/ 与 testdata/ 目录识别；测试写在源文件里的语言（如 Rust 的 #[cfg(test)]）拆不开。会占一个重活名额（heavy），跑完删除临时工作树。')),
     buttons: [{ label: '取消', value: false }, { label: '开始', value: true, primary: true }],
   });
-  if (!ok) return;
-  try { await hostApi.startTaskMutation(c.id, offer.command, offer.commit); bus.emit('agents'); }
-  catch (e) { toastError('没有开始变异验证：', e); }
+  if (!ok || !stillFocused(focus)) return;
+  try { await hostApi.startTaskMutation(c.id, offer.command, offer.commit); if (stillFocused(focus)) bus.emit('agents'); }
+  catch (e) { if (stillFocused(focus)) toastError('没有开始变异验证：', e); }
 }
 function taskParentItem(m, a, { open, pane }, scope) {
   if (!pane) return null;
