@@ -241,6 +241,11 @@ func TestHelperSleep(t *testing.T) {
 	if os.Getenv("DRIFT_HELPER") != "1" {
 		t.Skip("helper")
 	}
+	if ready := os.Getenv("DRIFT_READY_FILE"); ready != "" {
+		if err := os.WriteFile(ready, []byte("ready"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	time.Sleep(30 * time.Second)
 }
 
@@ -253,13 +258,21 @@ func TestProcIdentityWithRealProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := func(exe string) *exec.Cmd {
+		t.Helper()
+		readyFile := filepath.Join(t.TempDir(), "ready")
 		cmd := exec.Command(exe, "-test.run=^TestHelperSleep$")
-		cmd.Env = append(os.Environ(), "DRIFT_HELPER=1")
+		cmd.Env = append(os.Environ(), "DRIFT_HELPER=1", "DRIFT_READY_FILE="+readyFile)
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-		return cmd
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if b, err := os.ReadFile(readyFile); err == nil && string(b) == "ready" {
+				return cmd
+			}
+		}
+		t.Fatalf("helper %s (pid %d) did not signal readiness within 10s", exe, cmd.Process.Pid)
+		return nil
 	}
 	self := start(os.Args[0])
 	// Started through a symlink (~/.local/bin/loomd → the version), still
@@ -281,7 +294,6 @@ func TestProcIdentityWithRealProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := start(copyPath)
-	time.Sleep(200 * time.Millisecond) // both exec'd
 	if !p.Same(self.Process.Pid) || !p.Same(viaLink.Process.Pid) || p.Same(other.Process.Pid) {
 		t.Fatalf("same: self %v link %v other %v", p.Same(self.Process.Pid), p.Same(viaLink.Process.Pid), p.Same(other.Process.Pid))
 	}
@@ -307,7 +319,6 @@ func TestProcIdentityWithRealProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	beforeSwitch := start(installLink)
-	time.Sleep(200 * time.Millisecond)
 	os.Remove(installLink)
 	if err := os.Symlink(os.Args[0], installLink); err != nil {
 		t.Fatal(err)
