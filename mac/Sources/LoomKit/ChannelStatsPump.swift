@@ -19,8 +19,12 @@ public final class ChannelStatsPump: @unchecked Sendable {
     private let compute: () -> Stats
     private var timer: DispatchSourceTimer?
     private var lastDelivered: Stats?
-    /// Called on `destination` with the latest value.
-    public var deliver: (@Sendable (Stats) -> Void)?
+    /// Called on `destination` with the latest value. Replacing the consumer
+    /// clears deduplication state so a reattached observer receives the next
+    /// snapshot even if it matches the previous consumer's last delivery.
+    public var deliver: (@Sendable (Stats) -> Void)? {
+        didSet { lastDelivered = nil }
+    }
 
     public init(queue: DispatchQueue, interval: TimeInterval = 2,
                 destination: DispatchQueue = .main,
@@ -50,6 +54,12 @@ public final class ChannelStatsPump: @unchecked Sendable {
         lastDelivered = nil
     }
 
+    /// Clears deduplication state so the next periodic tick delivers even if
+    /// the live snapshot matches what was sent before a reconnect or reset.
+    public func reset() {
+        lastDelivered = nil
+    }
+
     private func publishIfChanged() {
         guard let deliver else { return }
         let stats = compute()
@@ -61,7 +71,10 @@ public final class ChannelStatsPump: @unchecked Sendable {
     /// Computes now on the caller's queue and delivers asynchronously, so the
     /// computation and the consumer never share a queue.
     public func publish() {
-        guard let deliver else { return }
+        guard let deliver else {
+            lastDelivered = nil
+            return
+        }
         let stats = compute()
         lastDelivered = stats
         destination.async { deliver(stats) }

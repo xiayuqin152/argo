@@ -661,6 +661,75 @@ final class BrowserHandshakeTests: XCTestCase {
         XCTAssertEqual(handshake.start(revision: 9), 9)
         XCTAssertFalse(handshake.initialReadySettled)
     }
+
+    func testInactiveGrantStateAndPreReadyUIResultDoNotSettleInitialHandshake() {
+        var handshake = BrowserHandshake()
+        XCTAssertEqual(handshake.start(revision: 42), 42)
+
+        // Inactive grantState frames (host_not_ready, usage, workspace_not_found, expired)
+        // can arrive while loomd still has !hs.ready and must never settle initial handshake.
+        handshake.observeGrantState(active: false)
+        XCTAssertFalse(handshake.initialReadySettled)
+
+        // uiResult with client_unavailable / usage / empty code can arrive before !hs.ready clears.
+        handshake.observeUIResult(ok: false, code: "client_unavailable")
+        XCTAssertFalse(handshake.initialReadySettled)
+        handshake.observeUIResult(ok: false, code: "usage")
+        XCTAssertFalse(handshake.initialReadySettled)
+        handshake.observeUIResult(ok: false, code: "")
+        XCTAssertFalse(handshake.initialReadySettled)
+
+        // Subsequent catalog revisions continue emitting ready until server proves readiness.
+        XCTAssertEqual(handshake.catalog(revision: 43), 43)
+        XCTAssertEqual(handshake.catalog(revision: 44), 44)
+        XCTAssertFalse(handshake.initialReadySettled)
+
+        // Active grantState proves hs.ready == true on loomd.
+        handshake.observeGrantState(active: true)
+        XCTAssertTrue(handshake.initialReadySettled)
+        XCTAssertNil(handshake.catalog(revision: 45))
+
+        // Post-ready uiResult (ok: true, or a post-ready domain error) also settles initial readiness.
+        var byOK = BrowserHandshake()
+        _ = byOK.start(revision: 10)
+        byOK.observeUIResult(ok: true, code: "")
+        XCTAssertTrue(byOK.initialReadySettled)
+
+        var byPostReadyError = BrowserHandshake()
+        _ = byPostReadyError.start(revision: 10)
+        byPostReadyError.observeUIResult(ok: false, code: "tab_not_found")
+        XCTAssertTrue(byPostReadyError.initialReadySettled)
+    }
+
+    func testShouldRetryPendingGrantGuardsAgainstSpinLoopAndRetriesAfterNewerReady() {
+        var handshake = BrowserHandshake()
+        XCTAssertEqual(handshake.start(revision: 42), 42)
+        let firstIssuedAt = handshake.readySentRevision
+        XCTAssertEqual(firstIssuedAt, 42)
+
+        // If host_not_ready arrives before a newer catalog advanced readySentRevision,
+        // do not retry immediately (wait for catalog -> ready -> reconcileGrant to avoid spin loop).
+        XCTAssertFalse(handshake.shouldRetryPendingGrant(reason: "host_not_ready", issuedAtReadyRevision: firstIssuedAt))
+
+        // Normal loomd wire order: catalog(43) -> ready(43) precedes grantState(host_not_ready) for rev 42's grant.
+        XCTAssertEqual(handshake.catalog(revision: 43), 43)
+        XCTAssertTrue(handshake.shouldRetryPendingGrant(reason: "host_not_ready", issuedAtReadyRevision: firstIssuedAt))
+
+        // Non-host_not_ready rejections never trigger an automatic retry.
+        for reason in ["expired", "usage", "workspace_not_found", "user", ""] {
+            XCTAssertFalse(handshake.shouldRetryPendingGrant(reason: reason, issuedAtReadyRevision: firstIssuedAt), reason)
+        }
+
+        // Retried grant issued at rev 43 does not spin before rev 44, and retries after rev 44.
+        let secondIssuedAt = handshake.readySentRevision
+        XCTAssertFalse(handshake.shouldRetryPendingGrant(reason: "host_not_ready", issuedAtReadyRevision: secondIssuedAt))
+        XCTAssertEqual(handshake.catalog(revision: 44), 44)
+        XCTAssertTrue(handshake.shouldRetryPendingGrant(reason: "host_not_ready", issuedAtReadyRevision: secondIssuedAt))
+
+        // Disconnected handshake never retries.
+        handshake.disconnected()
+        XCTAssertFalse(handshake.shouldRetryPendingGrant(reason: "host_not_ready", issuedAtReadyRevision: secondIssuedAt))
+    }
 }
 
 final class BrowserReconnectPolicyTests: XCTestCase {

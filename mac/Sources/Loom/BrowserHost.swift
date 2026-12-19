@@ -27,7 +27,7 @@ final class BrowserHostConnection {
     private var supportsAll = false
     private let access = BrowserAgentAccess.shared
     private var grant: BrowserGrant?
-    private var pendingGrant: (token: String, workspace: String)?
+    private var pendingGrant: (token: String, workspace: String, readyRevision: Int)?
     private var commandTasks: [Int: Task<Void, Never>] = [:]
     private var deadlineTasks: [Int: Task<Void, Never>] = [:]
     private var commands = BrowserCommandBook()
@@ -381,8 +381,8 @@ final class BrowserHostConnection {
 
     private func handleGrantState(_ object: [String: Any]) {
         guard let epoch = object["epoch"] as? String, epoch == self.epoch else { return }
-        handshake.settleInitial()
         let active = (object["active"] as? Bool) ?? false
+        handshake.observeGrantState(active: active)
         let token = object["token"] as? String
         let workspace = object["workspace"] as? String ?? ""
         let reason = object["reason"] as? String ?? ""
@@ -405,7 +405,14 @@ final class BrowserHostConnection {
             // An ack for some older token is ignored: it must never replace or
             // clear the current grant.
         } else if token == nil || pendingGrant?.token == token || grant?.token == token {
-            clearGrant(reason: reason, sendToServer: false)
+            let rejectedPending = (token == nil || pendingGrant?.token == token) ? pendingGrant : nil
+            let shouldRetry = rejectedPending.map {
+                handshake.shouldRetryPendingGrant(reason: reason, issuedAtReadyRevision: $0.readyRevision)
+            } ?? false
+            clearGrant(reason: shouldRetry ? "" : reason, sendToServer: false)
+            if shouldRetry, let rejectedPending {
+                reconcileGrant(requested: supportsAll ? nil : rejectedPending.workspace)
+            }
         }
     }
 
@@ -448,7 +455,7 @@ final class BrowserHostConnection {
         guard ready, pendingGrant == nil, grant?.workspace != ws else { return }
         if grant != nil { clearGrant(reason: "", sendToServer: false) }
         let token = "g_" + UUID().uuidString.lowercased()
-        pendingGrant = (token, ws)
+        pendingGrant = (token, ws, handshake.readySentRevision)
         send(["type": "grant", "epoch": epoch, "token": token, "workspace": ws])
     }
 
@@ -636,8 +643,9 @@ final class BrowserHostConnection {
     private func handleUIResult(_ object: [String: Any]) {
         guard let epoch = object["epoch"] as? String, epoch == self.epoch,
               let requestId = object["requestId"] as? String else { return }
-        handshake.settleInitial()
-        tabs.uiResult(requestId: requestId, ok: (object["ok"] as? Bool) ?? false,
+        let ok = (object["ok"] as? Bool) ?? false
+        handshake.observeUIResult(ok: ok, code: object["code"] as? String ?? "")
+        tabs.uiResult(requestId: requestId, ok: ok,
                       error: object["error"] as? String)
     }
 

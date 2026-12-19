@@ -328,7 +328,16 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             }
             self.statsPump = pump
             pump.deliver = observe
+            pump.reset()
             pump.start()
+        }
+    }
+
+    /// Computes fresh live channel statistics asynchronously on the tunnel
+    /// queue and pushes them to the observer without blocking the caller.
+    public func publishChannelStats() {
+        queue.async {
+            self.statsPump?.publish()
         }
     }
 
@@ -337,7 +346,10 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     }
 
     public func closeChannels() {
-        queue.sync { channelStreams.closeAll() }
+        queue.sync {
+            channelStreams.closeAll()
+            statsPump?.reset()
+        }
     }
 
     /// The hello of the live control stream; waits for the next one when the
