@@ -4,10 +4,10 @@
 // header with a 「对比」 button, the comparison is a dialog with one line per
 // member, and 「同题对比…」 in the command palette starts a race. Every action
 // calls the same API the CLI uses (POST/GET /api/tasks/race…).
-import { h, icon, store, basename, cliLogo, asset, ensureStylesheet, debounce, morph } from './util.js';
+import { h, icon, store, basename, cliLogo, asset, ensureStylesheet, debounce, morph, bus } from './util.js';
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
-import { app, focusRef, stillFocused } from './state.js';
+import { app, focusRef, stillFocused, hostFocused } from './state.js';
 import { refreshProfiles as loadProfiles } from './profiles-cache.js';
 import { storageSlot } from './host-storage.js';
 import { webSearchHint } from './websearch-model.js';
@@ -185,7 +185,7 @@ export function openRaceCompare(id, hostID = activeHostID()) {
   });
   const load = () => poller.refresh();
   const openPick = async (member) => {
-    const r = await R.pickSafely((v, m) => pickDialog(v, m, raceApi), view, member);
+    const r = await R.pickSafely((v, m) => pickDialog(v, m, raceApi, () => !closed), view, member);
     if (r.error) { toast(`无法选择 ${member}：${r.error}`, 'err'); return; }
     if (r.done) { toast(`已选择 ${member}`); load(); }
   };
@@ -194,6 +194,7 @@ export function openRaceCompare(id, hostID = activeHostID()) {
     title: `同题对比 ${id}`, center: true, body,
     buttons: [{ label: '关闭', value: null }],
     init: (ctl) => ctl.box.classList.add('race-dialog'),
+    onDispose: () => { closed = true; unbindVisibility(); },
   }).then(() => { closed = true; unbindVisibility(); });
   return poller.start();
 }
@@ -213,7 +214,8 @@ function ignoredConfirm(files) {
   }).then((v) => v === true);
 }
 
-async function pickDialog(view, member, raceApi) {
+async function pickDialog(view, member, raceApi, parentOpen = () => true) {
+  const openedHost = activeHostID();
   const plan = R.pickPlan(view, member);
   const merge = h('input', { type: 'checkbox', id: 'race-merge' }); // off: the user's checkout is not touched
   const mergeNote = h('div.race-merge-note', { role: 'status', 'aria-live': 'polite' });
@@ -226,7 +228,12 @@ async function pickDialog(view, member, raceApi) {
     ? h('ul.race-plan', plan.remove.map((r) => h('li', h('code', r.path), r.dirty ? h('span.bad', '（有未提交改动，会被拒绝）') : null)))
     : h('p.hint', '没有：其他成员的工作树都已删除。');
   let busy = false;
-  const submit = async (force = false) => {
+  let pickDisposed = false;
+  let switchedHost = false;
+  let pickCtl = null;
+  const offHost = typeof bus?.on === 'function' ? bus.on('host', () => { switchedHost = true; }) : null;
+  const canPrompt = (ctl) => !pickDisposed && !switchedHost && parentOpen() && hostFocused(openedHost) && !ctl?.background;
+  const submit = async (force = false, ctl = pickCtl) => {
     if (busy) return false;
     busy = true; err.textContent = '正在处理…'; note.textContent = '';
     try {
@@ -235,13 +242,30 @@ async function pickDialog(view, member, raceApi) {
     } catch (e) {
       busy = false;
       const files = R.ignoredRefusal(e);
-      if (!files) { showError(err, e); return false; }
+      if (!files) {
+        if (ctl?.background && (!parentOpen() || !hostFocused(openedHost) || switchedHost)) {
+          ctl.close(null);
+          toastError(`选择 ${member} 失败：`, e);
+          return false;
+        }
+        showError(err, e);
+        return false;
+      }
       err.textContent = '';
+      if (!canPrompt(ctl)) {
+        ctl?.close(null);
+        toast('败者工作树含有被忽略的文件，请回到同题对比窗口确认后再选定', 'warn');
+        return false;
+      }
       if (!await ignoredConfirm(files)) {
         note.textContent = R.ignoredCancelNote(view);
         return false;
       }
-      return submit(true);
+      if (!canPrompt(ctl)) {
+        ctl?.close(null);
+        return false;
+      }
+      return submit(true, ctl);
     }
   };
   return modal({
@@ -255,8 +279,9 @@ async function pickDialog(view, member, raceApi) {
       h('p.hint', '合并只在仓库主检出干净、当前就在 base 分支、胜者的改动都已提交时执行；不满足会拒绝并给出手动合并命令；冲突会自动中止。'),
       plan.winnerDirty ? h('p.hint', '胜者工作树里还有未提交改动，要合并需要先提交。') : null,
       note, err),
-    buttons: [{ label: '取消', value: null }, { label: '选它', primary: true, onClick: () => submit() }],
-    init: (ctl) => ctl.box.classList.add('race-pick-dialog'),
+    buttons: [{ label: '取消', value: null }, { label: '选它', primary: true, onClick: (ctl) => submit(false, ctl) }],
+    init: (ctl) => { pickCtl = ctl; ctl.box.classList.add('race-pick-dialog'); },
+    onDispose: () => { pickDisposed = true; offHost?.(); },
   });
 }
 

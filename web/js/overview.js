@@ -255,14 +255,17 @@ export function openOverview({ only: o = null, away: filter = null, focus = null
   away = filter;
   only = o;
   if (open) {
+    bus.emit('overview-visibility', true);
     if (visible()) {
       if (hostScope !== prevScope && !loaded) void load();
       else if (refilter || focus || viewMode !== prevMode || hostScope !== prevScope || (allProjects && prevHasFilters)) render();
       else refreshHeader();
+      if (!overlay.contains(document.activeElement)) overlay.focus();
     }
     return true;
   }
   open = true;
+  bus.emit('overview-visibility', true);
   prevFocus = document.activeElement;
   prevTarget = captureFocusTarget(prevFocus);
   query = ''; sortBy = 'attention'; launching = false;
@@ -388,7 +391,7 @@ function clearFilters() {
   render();
 }
 
-const UPPER_OVERLAY = '.dialog, .palette, .backdrop, .menu, .ws-details-pop, .ports-pop, .tbs, .plan-pop, .usage-pop, #activity-timeline:not([hidden]), [role="dialog"]:not([hidden])';
+const UPPER_OVERLAY = '.dialog, .palette, .backdrop, .menu, .ws-details-pop, .ports-pop, .tbs, .plan-pop, .usage-pop, .panel-shade:not([hidden]), #activity-timeline:not([hidden]), [role="dialog"]:not([hidden])';
 const hasUpperOverlay = () => [...document.querySelectorAll(UPPER_OVERLAY)]
   .some((el) => !el.closest('[hidden], #terminal-grid'));
 

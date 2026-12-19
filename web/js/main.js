@@ -202,6 +202,7 @@ function setSidebarWidth(width) {
 }
 function showSidebar(visible) {
   if (compactWindow.matches) {
+    if (visible && mainEl.classList?.contains?.('settings-active')) return;
     sidebarDrawer = visible;
     if (visible && files.rightPanel() !== 'none') { files.setRightPanel('none'); return; }
   } else {
@@ -224,10 +225,13 @@ function applyLayout() {
   // workspace/host layouts no longer choose the window's sidebar width.
   if (app.wsId && !Number.isFinite(app.settings.sidebarWidth)) setSidebarWidth(u.sizes.sidebar);
   const projects = app.projects?.length || 0;
-  const panelMode = files.rightPanel();
-  const fileVisible = (panelMode === 'files' && projects > 0) || (['history', 'delegates'].includes(panelMode) && !!app.wsId);
   const compact = compactWindow.matches;
-  if (fileVisible || !compact) sidebarDrawer = false;
+  const settingsActive = !!(mainEl.classList?.contains?.('settings-active'));
+  const rawPanel = files.rightPanel();
+  if (compact && settingsActive && rawPanel !== 'none') files.setRightPanel?.('none');
+  const panelMode = compact && settingsActive ? 'none' : rawPanel;
+  const fileVisible = (panelMode === 'files' && projects > 0) || (['history', 'delegates'].includes(panelMode) && !!app.wsId);
+  if (fileVisible || !compact || settingsActive) sidebarDrawer = false;
   const sidebarVisible = compact ? sidebarDrawer : !u.sidebarHidden;
   mainEl.classList.toggle('compact-panels', compact);
   panelShade.hidden = !compact || !(sidebarVisible || fileVisible);
@@ -1221,7 +1225,8 @@ bus.on('settings-visibility', (open) => {
   else { applyLayout(); requestAnimationFrame(() => term.refitAll()); }
 });
 bus.on('overview-visibility', (open) => {
-  if (!open) term.revealVisibleChats?.();
+  if (open) dismissPanel();
+  else term.revealVisibleChats?.();
 });
 settings.initSettings(settingsEl);
 // UX-C03 「回到上一个终端」: one key jumps between the two terminals focused

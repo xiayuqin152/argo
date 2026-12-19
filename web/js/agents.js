@@ -1851,22 +1851,37 @@ bus.on('agent-reset', (run) => resetState(run));
 // focusedAgentPane). It used to take the first visible Agent pane, so with
 // two Agents side by side it stopped the wrong one (AG-08). It stops the
 // plan continuation for that run only and says which run.
-function focusedAgentCard() {
+function focusedAgentTarget() {
+  const fp = focusedPane();
+  if (fp?.kind === 'terminal' && fp.agent?.run && fp.info?.alive !== false) {
+    const hostID = fp.hostID || activeHostID();
+    const wsID = fp.ws || app.wsId;
+    const card = (wsID && app.agentsByWs.bound(hostID).get(wsID)?.find((a) => a.run === fp.agent.run)) || fp.card?.() || fp.agent;
+    return card ? { card, run: fp.agent.run, hostID, wsID } : null;
+  }
   const t = targetTerminal(app.ui.ctx);
   const run = t && paneOf(t.id)?.agent?.run;
-  return (run && app.agents.get(run)) || null;
+  const card = (run && app.agents.get(run)) || null;
+  return card ? { card, run, hostID: activeHostID(), wsID: app.wsId } : null;
+}
+function focusedAgentCard() {
+  return focusedAgentTarget()?.card || null;
 }
 register('cancelAutoContinue', {
   title: '取消自动续跑', icon: 'x', category: 'Agent',
-  enabled: () => !!focusedAgentCard(),
+  enabled: () => !!focusedAgentTarget(),
   run: async () => {
-    const a = focusedAgentCard();
-    if (!a) return false;
+    const target = focusedAgentTarget();
+    if (!target) return false;
+    const { card: a, run, hostID, wsID } = target;
     try {
-      const v = await api.cancelAgentContinue(a.run);
-      a.continue = v;
-      bus.emit('agents');
-      toast(`已取消「${a.title || cliLabel(a.profile)}」的自动续跑`);
+      const v = await apiFor(hostID).cancelAgentContinue(run);
+      const live = (wsID && app.agentsByWs.bound(hostID).get(wsID)?.find((x) => x.run === run))
+        || (hostFocused(hostID) ? app.agents.get(run) : null) || a;
+      if (live) live.continue = v;
+      if (hostFocused(hostID)) bus.emit('agents', { wsID, hostID });
+      else bus.emit('agents-host', { hostID, wsID });
+      toast(`已取消「${live?.title || a.title || cliLabel(live?.profile || a.profile)}」的自动续跑`);
     } catch (e) { toastError('取消失败：', e); }
     return true;
   },

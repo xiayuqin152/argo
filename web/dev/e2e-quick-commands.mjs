@@ -939,6 +939,8 @@ try {
     });
   });
   const sec = (label) => `[...document.querySelectorAll('.ct-sec')].find((x) => x.querySelector('.ct-head')?.textContent.includes(${JSON.stringify(label)}))`;
+  // Dismiss the export confirmation toast sitting over .settings-foot before clicking 导入配置….
+  await ev(`document.querySelectorAll('.toasts .toast').forEach((t) => t.remove())`);
   const chosen = chooseExport();
   await click(byText('.settings-foot button', '导入配置…'));
   await chosen;
