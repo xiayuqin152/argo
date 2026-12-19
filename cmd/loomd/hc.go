@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 
@@ -156,11 +155,14 @@ func hcStatusCommand(args []string, stdout io.Writer) error {
 }
 
 func requireFullTaskAutonomy(action string) error {
-	level, from, err := providers.TaskCapOf(os.Getpid(), os.Getenv("LOOM_TASK_ID"))
+	level, from, fromAgent, err := providers.CallerAutonomyCapReadOnly()
 	if err != nil {
 		return fmt.Errorf("无法校验任务权限（%s）：%w", action, err)
 	}
 	if level != "" && level != providers.AutonomyFull {
+		if fromAgent {
+			return fmt.Errorf("Agent %s（自主级别 %s）无权执行 %s", from, level, action)
+		}
 		return fmt.Errorf("后台任务 %s（自主级别 %s）无权执行 %s", from, level, action)
 	}
 	return nil

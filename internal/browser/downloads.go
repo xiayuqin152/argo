@@ -100,6 +100,7 @@ type downloadBook struct {
 	list         map[string][]*Download
 	byKey        map[string]*Download // epoch + "/" + Mac download id
 	reserved     map[string]int64     // bytes being written, per workspace
+	inFlight     map[string]int       // active uploads, per workspace (including 0-byte)
 	changed      chan struct{}        // closed on every change
 	dirtySeq     uint64
 	completedGen map[string]uint64
@@ -111,6 +112,7 @@ func newDownloadBook() downloadBook {
 		list:         map[string][]*Download{},
 		byKey:        map[string]*Download{},
 		reserved:     map[string]int64{},
+		inFlight:     map[string]int{},
 		changed:      make(chan struct{}),
 		completedGen: map[string]uint64{},
 	}
@@ -576,6 +578,12 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	gen := h.dl.completedGen[ws]
 	h.mu.Unlock()
+	if h.opts.Workspace != nil {
+		if err := h.opts.Workspace(ws); err != nil {
+			writeFault(w, fault(404, "workspace_not_found", err.Error()))
+			return
+		}
+	}
 	used, sizeErr := h.sweepDownloadsAndSize(dir)
 
 	var (
@@ -638,6 +646,12 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 		if curGen := h.dl.completedGen[ws]; curGen != gen {
 			gen = curGen
 			h.mu.Unlock()
+			if h.opts.Workspace != nil {
+				if err := h.opts.Workspace(ws); err != nil {
+					writeFault(w, fault(404, "workspace_not_found", err.Error()))
+					return
+				}
+			}
 			used, sizeErr = treeSize(dir)
 			continue
 		}
@@ -665,6 +679,10 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.dl.reserved[ws] += size
+		if h.dl.inFlight == nil {
+			h.dl.inFlight = map[string]int{}
+		}
+		h.dl.inFlight[ws]++
 		d.uploading = true
 		d.Received, d.Total = size, size
 		h.mu.Unlock()
@@ -689,6 +707,12 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 	var orphanPath string
 	h.mu.Lock()
 	h.dl.reserved[ws] -= size
+	if h.dl.inFlight != nil {
+		h.dl.inFlight[ws]--
+		if h.dl.inFlight[ws] <= 0 {
+			delete(h.dl.inFlight, ws)
+		}
+	}
 	d.uploading = false
 	h.bumpDownloadGenLocked(ws)
 	if err == nil {
@@ -946,7 +970,7 @@ func (h *Hub) BackupData(ws, dir, _ string) error {
 		return err
 	}
 	h.mu.Lock()
-	if h.dl.reserved[ws] > 0 {
+	if h.dl.reserved[ws] > 0 || h.dl.inFlight[ws] > 0 {
 		h.mu.Unlock()
 		return errors.New("还有 Agent 下载没有完成，等它完成后再删除")
 	}

@@ -259,3 +259,136 @@ func TestResolveExplicitRefsIgnoreSameNamedTags(t *testing.T) {
 		t.Fatalf("Resolve(KindRefs, v1.0..feat) = %+v err=%v, want Base=%s Head=%s", c, err, c1, c3)
 	}
 }
+
+// Regression test: Grep, fileLines, blobsOf, blobOf, createNote, and
+// mrCheckCache.commitOf must resolve bare branch/remote refs via
+// commitOfBranchOrRef so same-named tags cannot shadow branches, while
+// preserving explicit refs/tags/<name>, tag-only names, and GrepResult.Ref.
+func TestGrepViewedAndNotesIgnoreSameNamedTags(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	e := newTestEnv(t)
+	run(t, e.repo, "checkout", "-q", "-b", "release")
+	write(t, filepath.Join(e.repo, "a.txt"), "needle\nsecond\n")
+	run(t, e.repo, "add", "a.txt")
+	run(t, e.repo, "commit", "-q", "-m", "release v1")
+	shaA := run(t, e.repo, "rev-parse", "HEAD")
+	run(t, e.repo, "tag", "release", shaA)
+	run(t, e.repo, "tag", "tagonly", shaA)
+
+	write(t, filepath.Join(e.repo, "a.txt"), "branch-v2\nsecond\n")
+	run(t, e.repo, "add", "a.txt")
+	run(t, e.repo, "commit", "-q", "-m", "release v2")
+	shaB := run(t, e.repo, "rev-parse", "HEAD")
+
+	// Branch shadowed by a non-commit blob tag: bare commitOf fails with 400,
+	// while commitOfBranchOrRef resolves refs/heads/blobtag.
+	run(t, e.repo, "branch", "blobtag", shaB)
+	blobID := run(t, e.repo, "rev-parse", "HEAD:a.txt")
+	run(t, e.repo, "tag", "blobtag", blobID)
+
+	// Switch working tree back to main so ref resolution is exercised directly.
+	run(t, e.repo, "checkout", "-q", "main")
+
+	// 1. Grep resolves branch tip (shaB) for bare "release" and "blobtag",
+	// preserves caller Ref label, and keeps explicit refs/tags/release + tagonly.
+	res, err := Grep(ctx, e.repo, "release", "needle")
+	if err != nil {
+		t.Fatalf("Grep(release, needle): %v", err)
+	}
+	if res.Ref != "release" || len(res.Matches) != 0 {
+		t.Fatalf("Grep(release, needle) = %+v, want Ref=release and 0 matches", res)
+	}
+	res, err = Grep(ctx, e.repo, "release", "branch-v2")
+	if err != nil {
+		t.Fatalf("Grep(release, branch-v2): %v", err)
+	}
+	if res.Ref != "release" || len(res.Matches) != 1 || res.Matches[0].Path != "a.txt" || res.Matches[0].Line != 1 {
+		t.Fatalf("Grep(release, branch-v2) = %+v, want 1 match on a.txt:1 with Ref=release", res)
+	}
+	res, err = Grep(ctx, e.repo, "blobtag", "branch-v2")
+	if err != nil || res.Ref != "blobtag" || len(res.Matches) != 1 {
+		t.Fatalf("Grep(blobtag, branch-v2) = %+v err=%v, want 1 match", res, err)
+	}
+	res, err = Grep(ctx, e.repo, "refs/tags/release", "needle")
+	if err != nil || res.Ref != "refs/tags/release" || len(res.Matches) != 1 {
+		t.Fatalf("Grep(refs/tags/release, needle) = %+v err=%v, want 1 match from tag", res, err)
+	}
+	res, err = Grep(ctx, e.repo, "tagonly", "needle")
+	if err != nil || res.Ref != "tagonly" || len(res.Matches) != 1 {
+		t.Fatalf("Grep(tagonly, needle) = %+v err=%v, want 1 match from tagonly", res, err)
+	}
+
+	// 2. Viewed endpoints (blobOf via POST, blobsOf via GET) resolve branch shaB.
+	if code := e.do(t, "POST", "/api/review/viewed", map[string]any{
+		"ws": e.ws.ID, "repo": e.repo, "ref": "release", "path": "a.txt", "viewed": true,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("POST /api/review/viewed ref=release: %d", code)
+	}
+	var viewed struct{ Paths []string }
+	if code := e.do(t, "GET", "/api/review/viewed?"+q("ws", e.ws.ID, "repo", e.repo, "ref", "release"), nil, &viewed); code != http.StatusOK {
+		t.Fatalf("GET /api/review/viewed ref=release: %d", code)
+	}
+	if len(viewed.Paths) != 1 || viewed.Paths[0] != "a.txt" {
+		t.Fatalf("viewed at ref=release = %+v, want [a.txt]", viewed.Paths)
+	}
+	viewed.Paths = nil
+	if code := e.do(t, "GET", "/api/review/viewed?"+q("ws", e.ws.ID, "repo", e.repo, "ref", shaB), nil, &viewed); code != http.StatusOK {
+		t.Fatalf("GET /api/review/viewed ref=shaB: %d", code)
+	}
+	if len(viewed.Paths) != 1 || viewed.Paths[0] != "a.txt" {
+		t.Fatalf("viewed at shaB = %+v, want [a.txt] (POST must have hashed shaB, not tag shaA)", viewed.Paths)
+	}
+	viewed.Paths = nil
+	if code := e.do(t, "GET", "/api/review/viewed?"+q("ws", e.ws.ID, "repo", e.repo, "ref", shaA), nil, &viewed); code != http.StatusOK {
+		t.Fatalf("GET /api/review/viewed ref=shaA: %d", code)
+	}
+	if len(viewed.Paths) != 0 {
+		t.Fatalf("viewed at tag shaA = %+v, want empty", viewed.Paths)
+	}
+	viewed.Paths = nil
+	if code := e.do(t, "GET", "/api/review/viewed?"+q("ws", e.ws.ID, "repo", e.repo, "ref", "blobtag"), nil, &viewed); code != http.StatusOK {
+		t.Fatalf("GET /api/review/viewed ref=blobtag: %d", code)
+	}
+	if len(viewed.Paths) != 1 || viewed.Paths[0] != "a.txt" {
+		t.Fatalf("viewed at blobtag = %+v, want [a.txt]", viewed.Paths)
+	}
+
+	// 3. Notes (fileLines + createNote MR SHA pinning + mrCheckCache.commitOf).
+	var symNote Note
+	if code := e.do(t, "POST", "/api/review/notes", map[string]any{
+		"ws": e.ws.ID, "repo": e.repo, "ref": "release", "path": "a.txt",
+		"startLine": 1, "endLine": 1, "body": "check branch v2", "expectedText": "branch-v2",
+	}, &symNote); code != http.StatusCreated {
+		t.Fatalf("POST /api/review/notes ref=release: %d", code)
+	}
+	if symNote.Anchor.Selected != "branch-v2" {
+		t.Fatalf("symbolic note anchor = %q, want branch-v2", symNote.Anchor.Selected)
+	}
+	if code := e.do(t, "POST", "/api/review/notes", map[string]any{
+		"ws": e.ws.ID, "repo": e.repo, "ref": "release", "path": "a.txt",
+		"startLine": 1, "endLine": 1, "body": "stale tag text", "expectedText": "needle",
+	}, nil); code == http.StatusCreated {
+		t.Fatal("POST /api/review/notes accepted tag text 'needle' instead of branch text 'branch-v2'")
+	}
+
+	// MR note creation pins symbolic "release" to shaB (not tag shaA).
+	mrNote, err := e.svc.createNote(ctx, e.ws, e.repo, NewNote{
+		Path: "a.txt", Ref: "release", StartLine: 1, EndLine: 1,
+		Body: "mr comment", MR: "https://example.test/org/repo/pull/42",
+	}, AuthorUser, "")
+	if err != nil {
+		t.Fatalf("createNote with mr + ref=release: %v", err)
+	}
+	if mrNote.Ref != shaB || mrNote.Anchor.Selected != "branch-v2" {
+		t.Fatalf("MR note pinned to ref=%s selected=%q, want shaB=%s selected=branch-v2 (tag shaA=%s)", mrNote.Ref, mrNote.Anchor.Selected, shaB, shaA)
+	}
+
+	// mrCheckCache.commitOf also resolves branch shaB over tag shaA.
+	cache := &mrCheckCache{}
+	gotSHA, err := cache.commitOf(ctx, e.repo, "release")
+	if err != nil || gotSHA != shaB {
+		t.Fatalf("mrCheckCache.commitOf(release) = (%s, %v), want %s", gotSHA, err, shaB)
+	}
+}
