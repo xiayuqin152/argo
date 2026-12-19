@@ -43,12 +43,14 @@ function createSessionVault(leaf, ctx) {
   const at = { ...focusRef(), wsID: leaf.id }, hostApi = apiFor(at.hostID);
   const filters = { engine: '', project: '', ws: '', who: '', hideEmpty: true, favorites: false, q: '', body: false, task: '', older: 0 };
   let stopped = false, generation = 0, detailGeneration = 0, restoreGeneration = 0, timer, request, detailRequest, restoreRequest, cleanupRequest;
-  let restoreLoaded = false;
+  let restoreLoaded = false, menuSeq = 0, locationSeq = 0, menuRequest = null;
+  const cancelOverlays = () => { menuSeq++; locationSeq++; menuRequest?.abort(); menuRequest = null; };
   let rows = [], nextOffset = 0, currentOffset = 0, profiles = cachedProfiles() || [], selected = '', selectedSource = '', detail = null, deleteArmed = false;
   let installView = null;
   const picked = new Map();
   const safe = () => !stopped && stillFocused(at);
-  const visible = () => safe() && !document.hidden && el.isConnected && el.offsetParent !== null;
+  const visible = () => safe() && !document.hidden && el.isConnected && el.offsetParent !== null
+    && !(typeof document !== 'undefined' && document.getElementById?.('overview') && !document.getElementById('overview').hidden);
   const resumeNote = h('span'), resumeMem = h('span.session-resume-mem');
   const resumeAll = h('button.btn.sm.primary', { type: 'button', onclick: async () => {
     resumeAll.disabled = true;
@@ -162,8 +164,11 @@ function createSessionVault(leaf, ctx) {
   };
   const jumpWorkspace = (s) => navigate({ ws: s.ws, context: s.context });
   const location = async (d, kind) => {
-    const v = await hostApi.sessionLocation(d.id, d.engine, kind, d.source);
-    if (!safe()) return;
+    const seq = ++locationSeq;
+    let v;
+    try { v = await hostApi.sessionLocation(d.id, d.engine, kind, d.source); }
+    catch (e) { if (e?.name !== 'AbortError' && seq === locationSeq && visible()) toastError('', e); return; }
+    if (!visible() || seq !== locationSeq) return;
     modal({ title: kind === 'log' ? '日志所在文件夹' : '工作目录', body: h('div', h('p', v.path),
       h('div.vault-location', ...v.items.map((item) => h('div', { class: item.selected ? 'selected' : '' }, `${item.dir ? '▸ ' : ''}${item.name}${item.selected ? ' ← 当前日志' : ''}`))),
       v.truncated ? h('p.hint', '当前目录仅显示前 200 项') : '',
@@ -228,10 +233,32 @@ function createSessionVault(leaf, ctx) {
     ].filter(Boolean);
   };
   const menu = async (s, event) => {
-    const d = detail && sameFavorite(detail, s) ? detail : await hostApi.sessionDetails(s.id, s.engine, chosen(s), undefined, s.source);
-    if (!safe()) return;
+    const seq = ++menuSeq;
+    menuRequest?.abort();
+    menuRequest = null;
+    const rawTarget = event?.currentTarget || null;
+    const isBtn = rawTarget?.tagName === 'BUTTON' || rawTarget?.classList?.contains?.('icon-btn');
+    const anchor = isBtn ? rawTarget : null;
+    const hasCoords = !!(event?.clientX || event?.clientY);
+    const rect = !hasCoords && typeof rawTarget?.getBoundingClientRect === 'function' ? rawTarget.getBoundingClientRect() : null;
+    const x = hasCoords ? event.clientX : (rect ? rect.left : 8);
+    const y = hasCoords ? event.clientY : (rect ? rect.bottom + 4 : 8);
+    let d = detail && sameFavorite(detail, s) ? detail : null;
+    if (!d) {
+      const ctl = menuRequest = typeof AbortController === 'function' ? new AbortController() : null;
+      try {
+        d = await hostApi.sessionDetails(s.id, s.engine, chosen(s), ctl?.signal, s.source);
+      } catch (e) {
+        if (menuRequest === ctl) menuRequest = null;
+        if (e?.name !== 'AbortError' && seq === menuSeq && visible()) toastError('', e);
+        return;
+      } finally {
+        if (menuRequest === ctl) menuRequest = null;
+      }
+    }
+    if (!visible() || seq !== menuSeq || (anchor && anchor.isConnected === false)) return;
     if (!sameFavorite(s, d) || !rows.some(row => sameFavorite(row, s))) { toast('会话来源已变化，请刷新后重新选择', 'warn'); return; }
-    contextMenu(event.clientX, event.clientY, actions(d), { label: '会话操作' });
+    contextMenu(x, y, actions(d), anchor ? { anchor, label: '会话操作' } : { label: '会话操作' });
   };
   function paintDetails(d) {
     const s = d;
@@ -243,7 +270,7 @@ function createSessionVault(leaf, ctx) {
       h('div.vault-detail-actions', favoriteButton(s), picker, button('在新 tab 恢复', () => resume(s, true), s.empty), button('在原 worktree 恢复', () => resume(s, false), !s.ws || s.empty), button('打开日志', () => openLog(d)),
         d.terminal ? button('跳到原窗格', () => { navigate({ ws: d.terminalWS || at.wsID, terminal: d.terminal }); }) : '',
         button('删除本地会话…', () => armDelete(d), !d.deletable),
-        button('更多操作', () => { const b = details.querySelector('.vault-detail-actions').getBoundingClientRect(); contextMenu(b.left, b.bottom, actions(d), { label: '会话操作' }); })),
+        h('button.btn.sm', { type: 'button', onclick: (e) => { cancelOverlays(); const anchor = e?.currentTarget || null; const b = (typeof anchor?.getBoundingClientRect === 'function' ? anchor : details.querySelector('.vault-detail-actions')).getBoundingClientRect(); contextMenu(b.left, b.bottom, actions(d), anchor ? { anchor, label: '会话操作' } : { label: '会话操作' }); } }, '更多操作')),
       deleteArmed ? h('section.vault-delete-confirm', { role: 'group', 'aria-label': '删除本地会话确认' },
         h('strong', '删除本地会话？'),
         h('p', `将把「${s.title}」的本地原始日志移入 Argo 回收站：`),
@@ -398,7 +425,7 @@ function createSessionVault(leaf, ctx) {
     currentOffset = 0;
     timer = setTimeout(() => load({ skipRestore: true }), 200);
   });
-  const visibility = () => { clearTimeout(timer); timer = null; if (visible()) load({ offset: currentOffset }); };
+  const visibility = () => { clearTimeout(timer); timer = null; if (visible()) load({ offset: currentOffset }); else cancelOverlays(); };
   const el = h('div.pane.session-vault-pane', { dataset: { pane: key } }, h('div.session-vault',
     h('div.vault-toolbar', input, mode, refresh, trash, cleanup, createPaneCloseButton(() => closePane(key))), h('div.vault-filters', engine, project, older, workspace, who, taskFilter, h('label', favorites, '仅看收藏'), h('label', hideEmpty, '隐藏空会话')), resumeBar, status,
     h('div.vault-columns', h('div.vault-results', list, h('div.vault-pagination', previous, more)), details)));
@@ -418,8 +445,9 @@ function createSessionVault(leaf, ctx) {
     if (identity.hostID !== at.hostID || !safe()) return;
     paintRows(); if (detail && sameFavorite(detail, identity)) paintDetails(detail);
   });
-  const offWorkspace = bus.on('workspace', cancelStaleCleanup);
-  const offHost = bus.on('host', cancelStaleCleanup);
+  const offWorkspace = bus.on('workspace', () => { cancelOverlays(); cancelStaleCleanup(); });
+  const offHost = bus.on('host', () => { cancelOverlays(); cancelStaleCleanup(); });
+  const offVaultOverlays = ['overview-visibility', 'settings-visibility', 'overlay-open', 'context'].map((ev) => bus.on(ev, cancelOverlays));
   document.addEventListener('visibilitychange', visibility);
   refreshProfiles().then((p) => { if (safe()) { profiles = p; if (detail) paintDetails(detail); } }).catch((e) => { if (safe()) status.textContent = `读取 CLI 列表失败：${e.message}`; });
   updateTask(ctx);
@@ -442,8 +470,9 @@ function createSessionVault(leaf, ctx) {
     },
     dispose() {
       installView?.stop();
-      stopped = true; generation++; detailGeneration++; restoreGeneration++; clearTimeout(timer); request?.abort(); detailRequest?.abort(); restoreRequest?.abort(); cleanupRequest?.abort();
+      stopped = true; cancelOverlays(); generation++; detailGeneration++; restoreGeneration++; clearTimeout(timer); request?.abort(); detailRequest?.abort(); restoreRequest?.abort(); cleanupRequest?.abort();
       offFavorite(); offFavoritePending(); offWorkspace(); offHost();
+      for (const off of offVaultOverlays) off();
       document.removeEventListener('visibilitychange', visibility);
     },
   };

@@ -764,7 +764,8 @@ export const addPaneMenuItem = (fn) => { paneMenuItems.push(fn); };
 function openPaneMenu(pane, anchor) {
   const r = anchor.getBoundingClientRect();
   anchor.setAttribute('aria-expanded', 'true');
-  const a = pane.card();
+  const rawCard = pane.card();
+  const a = rawCard && !rawCard.hostID && pane.hostID ? { ...rawCard, hostID: pane.hostID } : rawCard;
   const items = [interruptItem(a), restartItem(a)].filter(Boolean);
   if (app.settings.workspaceMode === 'session' && pane.chat?.active) {
     const choices = (key, label, options) => ({ label, options, value: app.settings[key],
@@ -6273,6 +6274,7 @@ export function focusTerminal(id, { intent = beginNavigation(), valid = () => tr
   }
   const tab = tabOf(p.ctx, key);
   if (!tab) return false;
+  if (typeof document !== 'undefined' && (!!document.getElementById?.('main')?.classList?.contains?.('settings-active') || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden))) bus.emit('reveal-center');
   const owner = document.activeElement;
   if (p.ctx !== cur()) bus.emit('want-context', p.ctx, { intent });
   tab.focus = key;
@@ -7678,7 +7680,9 @@ async function closePaneOnce(p, key, { ask = true, batch = null, focusOwner, emp
   if (asked) {
     // An Agent's conversation is in the session library and can be resumed;
     // only a plain shell is truly unrecoverable (OR-013).
-    const { title, body, ok } = closePaneText(p.label(), !!p.agent, bgOf([p]), await queueNoteOf([p.agent?.run]));
+    const note = await queueNoteOf([p.agent?.run], p.hostID || (typeof activeHostID === 'function' ? activeHostID() : undefined));
+    if (!stillFocused(focus) || panes.get(key) !== p) return;
+    const { title, body, ok } = closePaneText(p.label(), !!p.agent, bgOf([p]), note);
     if (!(await confirmDialog(title, body, { ok, danger: true }))) return;
   }
   // The page moved on while the dialog was open: keep the live terminal and
@@ -7734,7 +7738,9 @@ async function closeFloatingPane(p) {
       const closedWs = p.ws || app.wsId;
       const key = p.key;
       if (asksBeforeClose(p)) {
-        const { title, body, ok } = closePaneText(p.label(), !!p.agent, bgOf([p]), await queueNoteOf([p.agent?.run], hostID));
+        const note = await queueNoteOf([p.agent?.run], hostID);
+        if (p.released || (typeof isFloating === 'function' && !isFloating(p))) return false;
+        const { title, body, ok } = closePaneText(p.label(), !!p.agent, bgOf([p]), note);
         if (!(await confirmDialog(title, body, { ok, danger: true }))) return false;
       }
       if (p.released || (typeof isFloating === 'function' && !isFloating(p))) return false;
@@ -7788,15 +7794,20 @@ async function closeFloatingPane(p) {
 // FT13-02 「重启」: the restarted Agent's new terminal takes the old pane's
 // place (same tab, same split, focus). False when this page does not show the
 // old one; the new terminal is then placed like any other on the next load.
-export function swapTerminal(oldId, info) {
+export function swapTerminal(oldId, info, hostID = activeHostID()) {
+  const eqHost = (a, b) => (typeof sameHostID === 'function' ? sameHostID(a, b) : String(a || 'self').toLowerCase() === String(b || 'self').toLowerCase());
+  const activeHost = activeHostID();
+  const sameActiveHost = eqHost(hostID, activeHost);
   const key = termKey(oldId);
-  const p = floating?.pane?.id === oldId && floating.pane.hostID === activeHostID() ? floating.pane : panes.get(key);
-  if (!p || !info?.id || panes.has(termKey(info.id))) return false;
+  const p = floating?.pane?.id === oldId && eqHost(floating.pane.hostID || activeHost, hostID)
+    ? floating.pane
+    : (sameActiveHost ? panes.get(key) : null);
+  if (!p || !info?.id || (sameActiveHost && panes.has(termKey(info.id)))) return false;
   const ctx = p.ctx;
   const floated = floating?.owns(p);
   if (floated) {
     floating.replace(info.id);
-    if (p.ws !== app.wsId) {
+    if (p.ws !== app.wsId || !sameActiveHost || !eqHost(p.hostID || activeHost, activeHost)) {
       p.dispose({ closed: true });
       floating.resolve();
       bus.emit('terminals-changed');
@@ -8808,7 +8819,10 @@ export function addPane(leaf, { ctx = cur(), nextTo = null, dir = 'h', share = 0
   }
   saveUiNow();
   renderContext(ctx, [tab]);
-  if (focus && ctx === cur()) focusNextFrame(() => p.focus(), { valid: () => !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
+  if (focus && ctx === cur()) {
+    if (typeof document !== 'undefined' && (!!document.getElementById?.('main')?.classList?.contains?.('settings-active') || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden))) bus.emit('reveal-center');
+    focusNextFrame(() => p.focus(), { valid: () => !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
+  }
   else if (prev && prev !== document.activeElement && document.contains(prev)) prev.focus();
   bus.emit('terminals-changed', { terminalListChanged: p.kind === 'terminal' });
   return p;
@@ -8886,7 +8900,10 @@ export function revealPane(key, { focus = false, intent, valid = () => true } = 
   if (p.ctx !== cur()) bus.emit('want-context', p.ctx, { intent });
   const tab = tabOf(p.ctx, key);
   if (!tab) return false;
-  if (focus) tab.focus = key;
+  if (focus) {
+    if (typeof document !== 'undefined' && (!!document.getElementById?.('main')?.classList?.contains?.('settings-active') || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden))) bus.emit('reveal-center');
+    tab.focus = key;
+  }
   activate(tab.id);
   if (focus) focusNextFrame(() => p.focus(), { valid: () => (!intent || intent()) && valid() && !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
   return true;
@@ -9146,4 +9163,4 @@ bus.on('file-dirty', () => renderTabs());
 const syncLiveChatFeeds = () => queueMicrotask(() => { for (const p of viewPanes()) if (p.chat?.canPoll?.()) p.chat.syncChatFeed?.(p.chat); });
 bus.on('host', syncLiveChatFeeds);
 bus.on('caps', syncLiveChatFeeds);
-export const paneOf = (termId, hostID = activeHostID()) => floating?.pane?.hostID === hostID && floating.pane.id === termId ? floating.pane : panes.bound(hostID).get(termKey(termId));
+export const paneOf = (termId, hostID = activeHostID()) => floating?.pane && sameHostID(floating.pane.hostID, hostID) && floating.pane.id === termId ? floating.pane : panes.bound(hostID).get(termKey(termId));

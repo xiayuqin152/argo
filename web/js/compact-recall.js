@@ -122,50 +122,69 @@ bus.on('agents', observeAgents);
 bus.on('agents-host', observeAgents);
 bus.on('terminals-changed', () => { for (const p of allPanes()) if (chips.has(p)) paint(p); });
 
+const inFlightRecall = new WeakMap();
+const isRecallOccluded = () => typeof document !== 'undefined' && (
+  !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+  || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+);
+
 export async function openRecall(pane) {
-  const run = pane.agent?.run;
-  if (!run) return;
-  const hostID = pane.hostID || activeHostID();
-  const hostApi = apiFor(hostID);
-  const byWs = typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : app.agentsByWs;
-  const card = pane.card?.()
-    || byWs?.get?.(pane.ws)?.find((a) => a.run === run)
-    || (sameHost(hostID, activeHostID()) ? app.agents?.get?.(run) : null);
-  let turns = [], ledger = null, leader = false;
+  const run = pane?.agent?.run;
+  if (!run || inFlightRecall.has(pane)) return;
+  inFlightRecall.set(pane, true);
   try {
-    const v = await hostApi.agent(run);
-    if (pane.released || pane.agent?.run !== run) return;
-    turns = normalizeUserTurns(v?.userTurns);
-    leader = !!(card?.leader || v?.leader || pane.agent?.leader);
-    if (leader) ledger = await hostApi.ledger(run).catch(() => null);
-  } catch (e) { toastError('读取你说过的话失败：', e); return; }
-  if (pane.released || pane.agent?.run !== run) return;
-  const { pins } = pinsFor(hostID);
-  const items = recallItems({ turns, ledger, leader, pins: pins.get(run) || new Set() });
-  dismiss(run, hostID, pane);
-  if (!items.length) { toast('还没有你对这个 Agent 说过的话', 'warn'); return; }
-  const checked = new Set(items.filter((i) => i.checked).map((i) => i.key));
-  const rows = items.map((it) => {
-    const box = h('input', { type: 'checkbox', checked: checked.has(it.key), 'aria-label': it.text.split('\n')[0],
-      onchange: () => { if (box.checked) checked.add(it.key); else checked.delete(it.key); } });
-    const pinned = () => pinsFor(hostID).pins.get(run)?.has(it.key) || false;
-    const pin = h('button.icon-btn.recall-pin', { type: 'button', 'aria-pressed': String(pinned()), title: '钉住：以后每次压缩后默认勾上', 'aria-label': '钉住这条',
-      onclick: () => { const s = pinsFor(hostID); setPin(s.pins, storage, s.key, run, it.key, !pinned()); pin.setAttribute('aria-pressed', String(pinned())); } }, icon('pin'));
-    const first = it.text.split('\n')[0];
-    const body = it.text.includes('\n') || first.length > 80
-      ? h('details.recall-text', h('summary', first), h('div.recall-full', it.text))
-      : h('span.recall-text', it.text);
-    return h('li.recall-row', { dataset: { key: it.key } }, h('label', box, body), pin);
-  });
-  const source = leader && ledger ? '需求台账里还没做完的' : '你说过的话';
-  const body = h('div.recall', h('p.hint', `勾选要重新发给它的几条（${source}，最新在上）；钉住的以后每次压缩后默认勾上。`), h('ol.recall-list', ...rows));
-  const confirmed = await modal({ title: '回顾我的要求', body, init: (c) => c.box.classList.add('recall-dialog'), buttons: [
-    { label: '取消', value: null },
-    { label: '重新发给它', primary: true, onClick: () => {
-      const q = requirementsQuote(chosenTexts(items, checked));
-      if (q.error) { toast(q.error, 'warn'); return false; }
-      return q.quote;
-    } },
-  ] });
-  if (confirmed && !pane.released && pane.agent?.run === run) await placeQuote(pane.id, confirmed, hostID);
+    const hostID = pane.hostID || activeHostID();
+    const startActiveHost = activeHostID();
+    const startWs = app.wsId;
+    const startCtx = app.ui?.ctx;
+    const stillVisible = () => !pane.released
+      && pane.agent?.run === run
+      && (!pane.el || (pane.el.isConnected !== false && !pane.el.closest?.('[hidden]')))
+      && sameHost(activeHostID(), startActiveHost)
+      && (pane.floating ? true : (app.wsId === startWs && app.ui?.ctx === startCtx && !isRecallOccluded()));
+    const hostApi = apiFor(hostID);
+    const byWs = typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : app.agentsByWs;
+    const card = pane.card?.()
+      || byWs?.get?.(pane.ws)?.find((a) => a.run === run)
+      || (sameHost(hostID, activeHostID()) ? app.agents?.get?.(run) : null);
+    let turns = [], ledger = null, leader = false;
+    try {
+      const v = await hostApi.agent(run);
+      if (!stillVisible()) return;
+      turns = normalizeUserTurns(v?.userTurns);
+      leader = !!(card?.leader || v?.leader || pane.agent?.leader);
+      if (leader) ledger = await hostApi.ledger(run).catch(() => null);
+    } catch (e) { if (stillVisible()) toastError('读取你说过的话失败：', e); return; }
+    if (!stillVisible()) return;
+    const { pins } = pinsFor(hostID);
+    const items = recallItems({ turns, ledger, leader, pins: pins.get(run) || new Set() });
+    dismiss(run, hostID, pane);
+    if (!items.length) { toast('还没有你对这个 Agent 说过的话', 'warn'); return; }
+    const checked = new Set(items.filter((i) => i.checked).map((i) => i.key));
+    const rows = items.map((it) => {
+      const box = h('input', { type: 'checkbox', checked: checked.has(it.key), 'aria-label': it.text.split('\n')[0],
+        onchange: () => { if (box.checked) checked.add(it.key); else checked.delete(it.key); } });
+      const pinned = () => pinsFor(hostID).pins.get(run)?.has(it.key) || false;
+      const pin = h('button.icon-btn.recall-pin', { type: 'button', 'aria-pressed': String(pinned()), title: '钉住：以后每次压缩后默认勾上', 'aria-label': '钉住这条',
+        onclick: () => { const s = pinsFor(hostID); setPin(s.pins, storage, s.key, run, it.key, !pinned()); pin.setAttribute('aria-pressed', String(pinned())); } }, icon('pin'));
+      const first = it.text.split('\n')[0];
+      const body = it.text.includes('\n') || first.length > 80
+        ? h('details.recall-text', h('summary', first), h('div.recall-full', it.text))
+        : h('span.recall-text', it.text);
+      return h('li.recall-row', { dataset: { key: it.key } }, h('label', box, body), pin);
+    });
+    const source = leader && ledger ? '需求台账里还没做完的' : '你说过的话';
+    const body = h('div.recall', h('p.hint', `勾选要重新发给它的几条（${source}，最新在上）；钉住的以后每次压缩后默认勾上。`), h('ol.recall-list', ...rows));
+    const confirmed = await modal({ title: '回顾我的要求', body, init: (c) => c.box.classList.add('recall-dialog'), buttons: [
+      { label: '取消', value: null },
+      { label: '重新发给它', primary: true, onClick: () => {
+        const q = requirementsQuote(chosenTexts(items, checked));
+        if (q.error) { toast(q.error, 'warn'); return false; }
+        return q.quote;
+      } },
+    ] });
+    if (confirmed && !pane.released && pane.agent?.run === run) await placeQuote(pane.id, confirmed, hostID);
+  } finally {
+    inFlightRecall.delete(pane);
+  }
 }
