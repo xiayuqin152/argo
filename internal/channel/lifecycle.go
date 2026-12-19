@@ -39,9 +39,11 @@ func (m *Manager) Revoke(phoneOnly bool) {
 		l.stopOnce.Do(func() { close(l.stop) })
 		closed = append(closed, l)
 	}
+	m.pendingUnbind = append(m.pendingUnbind, closed...)
 	m.mu.Unlock()
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.drainPendingUnbind()
 	for _, l := range closed {
 		m.unbind(l)
 	}

@@ -710,9 +710,13 @@ func (f *features) start(s *server.Server) error {
 	s.WorkspaceData = []wsdata.Owner{f.checkpoints, f.browser, f.browser.Demos()}
 	s.CheckpointKeep = func() int { return f.checkpoints.Settings().Keep }
 	s.SweepDownloads = f.browser.SweepDownloads
-	// A closed Agent terminal ends its run: the browser hub closes the tabs it
-	// owned, and every phone activity gets its done event even if no call returns.
+	// A closed Agent terminal ends its run: the IDE endpoint stops, the browser
+	// hub closes the tabs it owned, and every phone activity gets its done event
+	// even if no call returns.
 	s.OnAgentTerminalClosed = func(ws, run string) {
+		if f.ide != nil {
+			f.ide.StopSession(run)
+		}
 		f.browser.AgentTerminalClosed(ws, run)
 		f.mac.EndRunActivity(run)
 	}
@@ -815,6 +819,11 @@ func (f *features) start(s *server.Server) error {
 	s.TerminalNew = f.ui.NewTerminal
 	f.ui.TerminalApproval = s.ApproveUITerminal
 	s.AgentIDE = f.agentIDE
+	s.StopAgentIDE = func(run string) {
+		if f.ide != nil {
+			f.ide.StopSession(run)
+		}
+	}
 	s.ConfigSwitches = f.configSwitches()
 	if f.notify != nil {
 		s.ConfigNotify = f.notify

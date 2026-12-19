@@ -141,10 +141,16 @@ func Verify(path string) error {
 // Install verifies archive and unpacks it into InstallDir via the generic
 // registry. It returns the adb path.
 func Install(archive string) (string, error) {
-	if _, err := spec.ArtifactFor(devicetools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}); err != nil {
+	art, err := spec.ArtifactFor(devicetools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH})
+	if err != nil {
 		return "", err
 	}
-	if _, err := spec.Install(archive); err != nil {
+	lock, err := devicetools.AcquireLock(context.Background(), spec.PublicIDString())
+	if err != nil {
+		return "", err
+	}
+	defer lock.Release()
+	if _, err := lock.InstallArtifact(spec, archive, art); err != nil {
 		return "", err
 	}
 	if err := spec.Activate(); err != nil {

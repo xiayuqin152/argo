@@ -188,6 +188,10 @@ type Server struct {
 	// environment. Errors are logged and the agent runs without it; nil
 	// disables IDE integration.
 	AgentIDE func(run string, engine string, ws, context, cwd string) ([]string, error)
+	// StopAgentIDE ends any active IDE session for run without closing browser
+	// tabs or ending Mac run activity (used on restart post-exit cleanup and
+	// launch/attach failure rollback). Idempotent; nil disables it.
+	StopAgentIDE func(run string)
 	// AgentEnv adds launch-scoped overrides (v1.26: local OTLP exporter).
 	AgentEnv func(model.Manifest) ([]string, error)
 	// UserZone is the user's timezone (usertz): times loomd writes for

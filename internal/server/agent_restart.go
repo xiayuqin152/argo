@@ -215,6 +215,9 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 		if !s.canRetryRestart(m) {
 			return restartResult{}, errNoAgent
 		}
+		if s.StopAgentIDE != nil {
+			s.StopAgentIDE(run)
+		}
 		return s.relaunchMode(m, to, "", "", "", cols, rows, update, expectedSession, fresh, awaitViewer)
 	}
 	released := endedAgentOf(info) != nil
@@ -243,6 +246,9 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 		// keep it open and start the resumed Agent beside it. No old terminal
 		// is named, so the page opens a new tab instead of swapping the shell
 		// out of its pane.
+		if s.StopAgentIDE != nil {
+			s.StopAgentIDE(run)
+		}
 		return s.relaunchMode(m, to, "", info.Context, title, cols, rows, update, expectedSession, fresh, awaitViewer)
 	}
 	if err := s.PTY.Kill(info.ID); err != nil {
@@ -261,6 +267,9 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 		}
 	}
 	s.ends.settle(run)
+	if s.StopAgentIDE != nil {
+		s.StopAgentIDE(run)
+	}
 	return s.relaunchMode(m, to, info.ID, info.Context, title, cols, rows, update, expectedSession, fresh, awaitViewer)
 }
 

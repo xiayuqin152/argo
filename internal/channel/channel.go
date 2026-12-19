@@ -158,6 +158,7 @@ type Manager struct {
 	opMu          sync.Mutex // serializes lifecycle and atomic persistence
 	mu            sync.Mutex
 	open          map[string]*live
+	pendingUnbind []*live // revoked channels awaiting unbind under opMu
 	closed        bool
 	revision      uint64 // revocation invalidates pending edits and their rollback
 	phoneRevision uint64
@@ -170,16 +171,19 @@ type Manager struct {
 type live struct {
 	preparedTCP net.Listener // an edit reserves its new TCP port before changing the Mac
 
-	info     Info
-	ln       []net.Listener
-	conns    map[net.Conn]struct{}
-	wg       sync.WaitGroup
-	stop     chan struct{}
-	stopOnce sync.Once
-	bytesIn  atomic.Int64
-	bytesOut atomic.Int64
-	cancel   context.CancelFunc
-	opening  bool // true only while openLocked is initially announcing a new channel
+	info       Info
+	ln         []net.Listener
+	socketPath string      // bound unix socket path; read by unbind without mutating info.Socket
+	socketInfo os.FileInfo // bound unix socket inode identity for safe unlink
+	conns      map[net.Conn]struct{}
+	wg         sync.WaitGroup
+	stop       chan struct{}
+	stopOnce   sync.Once
+	unbindOnce sync.Once
+	bytesIn    atomic.Int64
+	bytesOut   atomic.Int64
+	cancel     context.CancelFunc
+	opening    bool // true only while openLocked is initially announcing a new channel
 	// stateEpoch is the highest Mac host epoch that authoritatively confirmed or
 	// reported l.info.State, preventing queued HostChanged(true) or late older-epoch
 	// open completions from regressing state already reported by the current host.
@@ -378,6 +382,7 @@ func keepSpecs(list []Info) []Info {
 func (m *Manager) Start() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.drainPendingUnbind()
 	if err := paths.PrivateDir(m.opts.Dir); err != nil {
 		return err
 	}
@@ -506,7 +511,24 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	if err := CheckSpec(s); err != nil {
 		return Info{}, nil, err
 	}
-	m.mu.Lock()
+	// Drain any revoked channels that deleted themselves from m.open before
+	// taking m.opMu, and hold m.mu with m.pendingUnbind empty until we either
+	// inspect m.open[s.Name] or reserve the new *live. This avoids an AB-BA
+	// deadlock with Revoke (which waits on m.opMu) while ensuring old Unix and
+	// fixed-port TCP listeners close before a replacement binds.
+	for {
+		m.mu.Lock()
+		if len(m.pendingUnbind) > 0 {
+			pending := m.pendingUnbind
+			m.pendingUnbind = nil
+			m.mu.Unlock()
+			for _, old := range pending {
+				m.unbind(old)
+			}
+			continue
+		}
+		break
+	}
 	if revision != nil && m.editRevoked(*revision) {
 		m.mu.Unlock()
 		return Info{}, nil, control.Disconnected("通道授权已撤销")
@@ -745,6 +767,7 @@ func (m *Manager) Close(ctx context.Context, name string) error {
 	m.mu.Unlock()
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.drainPendingUnbind()
 	m.mu.Lock()
 	l, ok := m.open[name]
 	if ok {
@@ -777,6 +800,7 @@ func (m *Manager) rollbackCreated(ctx context.Context, name string, created *liv
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.drainPendingUnbind()
 	m.mu.Lock()
 	if m.closed || m.open[name] != created {
 		m.mu.Unlock()
@@ -857,6 +881,7 @@ func (m *Manager) Shutdown() {
 	m.BeginShutdown()
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.drainPendingUnbind()
 	m.mu.Lock()
 	m.closed = true
 	ls := make([]*live, 0, len(m.open))
@@ -867,6 +892,7 @@ func (m *Manager) Shutdown() {
 	for _, l := range ls {
 		m.unbind(l)
 	}
+	m.drainPendingUnbind()
 }
 
 // snapshot copies l's info; m.mu is held.
@@ -909,10 +935,40 @@ func (m *Manager) save() error {
 	return m.writeEnvironment()
 }
 
+// drainPendingUnbind unbinds every channel removed by Revoke under m.mu before
+// taking m.opMu. Callers must hold m.opMu and must not hold m.mu.
+func (m *Manager) drainPendingUnbind() {
+	for {
+		m.mu.Lock()
+		if len(m.pendingUnbind) == 0 {
+			m.mu.Unlock()
+			return
+		}
+		pending := m.pendingUnbind
+		m.pendingUnbind = nil
+		m.mu.Unlock()
+		for _, l := range pending {
+			m.unbind(l)
+		}
+	}
+}
+
+func removeOwnedSocket(path string, expected os.FileInfo) {
+	if path == "" || expected == nil {
+		return
+	}
+	if cur, err := os.Lstat(path); err == nil && os.SameFile(cur, expected) {
+		_ = os.Remove(path)
+	}
+}
+
 // bind creates the listeners of l (none for to-mac).
 func (m *Manager) bind(l *live) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if liveStopped(l) {
+		return &control.Error{Msg: "通道打开已取消（权限已撤销或调用方断开）", Code: control.CodeDisconnected}
+	}
 	s := l.info.Spec
 	if s.Kind == ToMac {
 		return nil
@@ -930,13 +986,24 @@ func (m *Manager) bind(l *live) error {
 	if err != nil {
 		return err
 	}
-	uln.SetUnlinkOnClose(true)
+	// Unlink only our own socket inode in unbind/error cleanup so a stale
+	// listener can never unlink a replacement channel's live socket by pathname.
+	uln.SetUnlinkOnClose(false)
+	sockInfo, err := os.Lstat(path)
+	if err != nil {
+		uln.Close()
+		_ = os.Remove(path)
+		return err
+	}
 	if err := os.Chmod(path, 0600); err != nil {
 		uln.Close()
+		removeOwnedSocket(path, sockInfo)
 		return err
 	}
 	l.ln = append(l.ln, uln)
 	l.info.Socket = path
+	l.socketPath = path
+	l.socketInfo = sockInfo
 	if s.TCP != 0 || s.autoTCP {
 		tln := l.preparedTCP
 		if tln == nil {
@@ -944,7 +1011,11 @@ func (m *Manager) bind(l *live) error {
 		}
 		if err != nil {
 			uln.Close()
+			removeOwnedSocket(path, sockInfo)
 			l.ln = nil
+			l.info.Socket = ""
+			l.socketPath = ""
+			l.socketInfo = nil
 			return err
 		}
 		l.preparedTCP = nil
@@ -956,24 +1027,36 @@ func (m *Manager) bind(l *live) error {
 }
 
 // unbind closes the listeners and every live connection, then waits.
+// It is idempotent and never acquires m.opMu or mutates l.info.Socket.
 func (m *Manager) unbind(l *live) {
-	if l.preparedTCP != nil {
-		l.preparedTCP.Close()
+	if l == nil {
+		return
+	}
+	l.unbindOnce.Do(func() {
+		m.mu.Lock()
+		prepared := l.preparedTCP
 		l.preparedTCP = nil
-	}
-	l.stopOnce.Do(func() { close(l.stop) })
-	for _, ln := range l.ln {
-		ln.Close()
-	}
-	m.mu.Lock()
-	for c := range l.conns {
-		c.Close()
-	}
-	m.mu.Unlock()
-	l.wg.Wait()
-	if l.info.Socket != "" {
-		os.Remove(l.info.Socket)
-	}
+		lns := l.ln
+		sockPath := l.socketPath
+		sockInfo := l.socketInfo
+		m.mu.Unlock()
+		if prepared != nil {
+			prepared.Close()
+		}
+		if l.stop != nil {
+			l.stopOnce.Do(func() { close(l.stop) })
+		}
+		for _, ln := range lns {
+			ln.Close()
+		}
+		m.mu.Lock()
+		for c := range l.conns {
+			c.Close()
+		}
+		m.mu.Unlock()
+		l.wg.Wait()
+		removeOwnedSocket(sockPath, sockInfo)
+	})
 }
 
 // serve starts accepting on l's listeners.
