@@ -58,7 +58,8 @@ export class FloatingTerminal {
     const mainEl = this.mainEl?.isConnected ? this.mainEl : (this.mainEl = document.getElementById('main'));
     const side = this.sideEl?.isConnected ? this.sideEl : (this.sideEl = document.getElementById('sidebar'));
     const main = mainEl.getBoundingClientRect();
-    const left = side?.offsetWidth ? side.getBoundingClientRect().right : main.left;
+    const compact = !!(mainEl.classList?.contains?.('compact-panels'));
+    const left = !compact && side?.offsetWidth ? side.getBoundingClientRect().right : main.left;
     return { x: left + 8, y: main.top + 8, width: Math.max(1, main.right - left - 16), height: Math.max(1, main.height - 16) };
   }
   save() { this.env.save(this.state); }

@@ -59,7 +59,7 @@ function toggle(anchor, key, resolve, keyboard) {
 // The keyboard way in: prefer the first visible chip among `keys`. When a
 // narrow tab hides every chip, use that chip's own visible tab/row so the
 // popover stays with the same run instead of depending on the sidebar.
-export function openPlan(keys, resolve) {
+export function openPlan(keys, resolve, { fallbackAnchor = null } = {}) {
   const chips = keys.map((k) => document.querySelector(`.plan-chip[data-plan-key="${CSS.escape(k)}"]`)).filter(Boolean);
   for (const chip of chips) {
     if (chip.offsetParent === null) continue;
@@ -70,6 +70,10 @@ export function openPlan(keys, resolve) {
     const anchor = chip.closest('.tab, .t-row');
     if (!anchor || anchor.offsetParent === null) continue;
     show(anchor, chip.dataset.planKey, resolve, true, true);
+    return !!pop;
+  }
+  if (fallbackAnchor && fallbackAnchor.isConnected && fallbackAnchor.offsetParent !== null) {
+    show(fallbackAnchor, keys[0] || 'floating', resolve, true, true);
     return !!pop;
   }
   return false;
@@ -164,3 +168,4 @@ bus.on('host', () => close(false));
 bus.on('workspace', () => close(false));
 bus.on('context', () => close(false));
 bus.on('agents', () => { if (open) fill(); });
+bus.on('agents-host', () => { if (open) fill(); });

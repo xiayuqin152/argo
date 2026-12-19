@@ -101,6 +101,7 @@ function createHarness() {
   const dialogStack = [];
   let isMenuOpen = false;
   let restoredCalls = [];
+  let navSeq = 0;
 
   const context = {
     document, window, Node, AbortController, Date, Set, Map,
@@ -115,6 +116,7 @@ function createHarness() {
     activeHostID: () => hostID,
     app,
     contextOf: () => null,
+    beginNavigation: () => { const n = ++navSeq; return () => n === navSeq; },
     modal: async (opts) => { modals.push(opts); return true; },
     toast: (...a) => toasts.push(a),
     registerDialog: (spec) => {

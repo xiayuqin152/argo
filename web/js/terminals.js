@@ -52,7 +52,7 @@ import { paneHeadState, permissionMark, paneStateChip } from './panehead-model.j
 import { createPaneCloseButton, PANE_CLOSE_SEL, paneCloseVisible, paneCloseTitle } from './pane-close.js';
 import { gitOpBadge } from './git-op.js';
 import { opText } from './git-op-model.js';
-import { contextMenu, confirmDialog, toast, closeMenu, noProjectState, modal, toastError, ctxMeter, paintCtxMeter, dialogOpen, menuOpen } from './ui.js';
+import { contextMenu, confirmDialog, promptDialog, toast, closeMenu, noProjectState, modal, toastError, ctxMeter, paintCtxMeter, dialogOpen, menuOpen, registerDialog } from './ui.js';
 import { statusText, statusShape } from './status-words.js';
 import { errorLine } from './error-model.js';
 import { failureContext } from './failure-diagnostics-model.js';
@@ -534,6 +534,7 @@ function usageRows(u) {
 // Feature modules add actions under the popover's rows: fn(pane) → Node |
 // null, called on every refill (FT7-02 「现在压缩」).
 export const usagePopActions = [];
+let usageDialog = null;
 function fillUsagePopover(pane) {
   if (!usagePop) return;
   const body = usagePop.querySelector('.up-body');
@@ -551,6 +552,9 @@ function positionUsagePop(anchor) {
   usagePop.style.top = `${top}px`;
 }
 export function closeUsagePopover({ focus = false } = {}) {
+  const d = usageDialog;
+  usageDialog = null;
+  d?.remove();
   if (!usagePop) return;
   const anchor = usageAnchor;
   usagePop.remove(); usagePop = null; usagePane = null; usageAnchor = null;
@@ -565,18 +569,22 @@ function toggleUsagePopover(pane, anchor) {
       h('button.icon-btn', { type: 'button', title: '关闭', 'aria-label': '关闭用量详情', onclick: () => closeUsagePopover({ focus: true }) }, icon('x'))),
     h('div.up-body'));
   document.body.append(usagePop);
+  usageDialog = typeof registerDialog === 'function' ? registerDialog({
+    close: () => closeUsagePopover({ focus: false }),
+    onShortcut: (id) => { if (id === 'closeTab') closeUsagePopover({ focus: true }); },
+  }) : null;
   fillUsagePopover(pane);
   anchor.setAttribute('aria-expanded', 'true');
   positionUsagePop(anchor);
   usagePop.focus();
 }
 document.addEventListener('pointerdown', (e) => {
-  if (!usagePop) return;
+  if (!usagePop || (usageDialog && !usageDialog.isTop()) || menuOpen()) return;
   if (usagePop.contains(e.target) || usageAnchor?.contains(e.target)) return;
   closeUsagePopover();
 }, true);
 document.addEventListener('keydown', (e) => {
-  if (!usagePop || e.key !== 'Escape' || e.defaultPrevented || isImeOwned(e) || dialogOpen() || menuOpen()) return;
+  if (!usagePop || e.key !== 'Escape' || e.defaultPrevented || isImeOwned(e) || (usageDialog ? !usageDialog.isTop() : dialogOpen()) || menuOpen()) return;
   e.preventDefault(); e.stopPropagation();
   closeUsagePopover({ focus: true });
 }, false);
@@ -4733,7 +4741,7 @@ export function initTerminals(area) {
       }
       syncPaneCloseButtons();
     },
-    search: (p) => p && openTerminalSearch(p),
+    search: (p) => p && (p.chat?.active ? (p.chat.navigation.open('search'), true) : openTerminalSearch(p)),
     focus: () => { if (!focusActive()) addBtn?.focus(); },
     dragEnded: () => resizeGate.dragEnded(),
     returnPane: (p, state, focus) => {
@@ -4857,11 +4865,26 @@ export function initTerminals(area) {
       set: (pane, seq, on) => blockHandoff.set(pane, seq, on),
     },
   });
+  const centerOccludedByView = () => typeof document !== 'undefined' && (
+    !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+    || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+  );
+  bus.on('workspace-deleted', ({ hostID, wsID } = {}) => {
+    if (floating?.state && wsID && sameHostID(floating.state.hostID, hostID || activeHostID()) && floating.state.ws === wsID) {
+      floating.close({ focus: false });
+    }
+  });
+  bus.on('settings-visibility', (open) => { if (open && !floating?.hasFocus()) closeTerminalSearch(); });
+  bus.on('overview-visibility', (open) => { if (open && !floating?.hasFocus()) closeTerminalSearch(); });
   installTermSearch({
     register, isMac, focusedPane, paneOf, revealPane, toast,
     openTerminalSearch,
     isActivePane: (pane) => {
       if (isFloating(pane)) return floating.hasFocus();
+      if (typeof document !== 'undefined' && (
+        !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+        || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+      )) return false;
       const tab = activeTab();
       return pane.ctx === cur() && !!tab && panes.get(tab.focus || leafKeys(tab.tree)[0]) === pane;
     },
@@ -4892,7 +4915,7 @@ export function initTerminals(area) {
   // K-05: with a browser pane focused the key opens the inspector instead (browser.js browserInspect).
   register('broadcastInput', {
     title: '广播输入到本标签的所有终端', icon: 'send', category: '终端', key: 'Mod+Alt+I',
-    enabled: () => { if (getCommand('browserInspect')?.enabled?.()) return true; const tab = activeTab(); return !!tab?.tree && (broadcasting(tab) || broadcastPanesOf(tab).length >= 2); },
+    enabled: () => { if (centerOccludedByView()) return false; if (getCommand('browserInspect')?.enabled?.()) return true; const tab = activeTab(); return !!tab?.tree && (broadcasting(tab) || broadcastPanesOf(tab).length >= 2); },
     run: () => runCommand('browserInspect') || toggleBroadcast(),
   });
   // FT60-02: back to the newest output from anywhere in the scrollback.
@@ -4960,15 +4983,16 @@ export function initTerminals(area) {
     return p?.agent?.run ? { run: p.agent.run, hostID: p.hostID, ws: p.ws } : null;
   });
   // FT130-01: the Agent on screen, renamed in its tab like a terminal.
+  const renameAgentTarget = () => (floating?.hasFocus() && floating.pane?.agent ? floating.pane : (!centerOccludedByView() ? tabLabelPane(activeTab()) : null));
   register('renameAgent', {
     title: '重命名当前 Agent', icon: 'edit', category: 'Agent',
-    enabled: () => !!tabLabelPane(activeTab())?.agent,
-    run: () => rename(tabLabelPane(activeTab())),
+    enabled: () => !!renameAgentTarget()?.agent,
+    run: () => rename(renameAgentTarget()),
   });
   register('reopenClosedTerminal', {
     title: '重新打开关闭的终端', icon: 'restore', category: '终端',
     key: ['Mod+Shift+T', 'Mod+Ctrl+Shift+T'],
-    enabled: () => !!app.wsId,
+    enabled: () => !!app.wsId && !centerOccludedByView(),
     run: () => reopenHandlers.some((fn) => fn()) || reopenLastClosed(),
   });
   register('recentlyClosed', {
@@ -8232,18 +8256,48 @@ async function commitRename(p, { refocus = false, state = renaming } = {}) {
     return false;
   }
 }
-function rename(p) { return beginRename(p); }
+function rename(p) {
+  if (!canRename(p)) return false;
+  if (!isFloating(p) && p.hostID === activeHostID() && (T()?.tabs || []).some((tab) => tabLabelPane(tab) === p)) {
+    return beginRename(p);
+  }
+  void renamePaneDialog(p);
+  return true;
+}
+async function renamePaneDialog(p) {
+  const original = renameTitle(p);
+  const next = await promptDialog(`重命名${p.agent ? ' Agent' : '终端'}`, { value: original, label: '标题（留空恢复自动标题）' });
+  if (next == null) return false;
+  const trimmed = next.trim();
+  if (trimmed === original) return true;
+  try {
+    if (typeof p.rename === 'function') {
+      await p.rename(trimmed);
+    } else if (p.agent) {
+      await agentRename(p, trimmed);
+      if (isFloating(p)) floating?.paint();
+    } else {
+      const info = await apiFor(p.hostID).renameTerminal(p.id, trimmed);
+      applyTerminalTitle(p.hostID, p.id, info.title, info.pinned === true);
+    }
+    toast('已重命名');
+    return true;
+  } catch (e) {
+    toastError('重命名失败：', e);
+    return false;
+  }
+}
 // The pane a tab is named after (its label), the one its rename edits.
 function tabLabelPane(tab) {
   return tab ? panes.get(tab.focus) || panes.get(leafKeys(tab.tree)[0]) || null : null;
 }
 // UN-L: the plan chip of an Agent pane, opened from the keyboard (tab menu,
 // palette). The tab's chip is the anchor; the sidebar row's is the fallback.
-const agentPlan = (p) => (p?.agent ? planOf({ plan: app.agents.get(p.agent.run)?.plan }) : null);
+const agentPlan = (p) => (p?.agent ? planOf({ plan: p.card?.()?.plan }) : null);
 function showPlanOf(p) {
   if (!agentPlan(p)) return false;
   const run = p.agent.run;
-  return openPlan(['tab:' + run, 'row:' + run], () => app.agents.get(run)?.plan);
+  return openPlan(['tab:' + run, 'row:' + run], () => p.card?.()?.plan, { fallbackAnchor: isFloating(p) ? p.head : null });
 }
 function tabMenu(x, y, tab, p) {
   const ids = (T()?.tabs || []).map((t) => t.id);
@@ -9045,7 +9099,9 @@ export function applyTerminalTitle(hostID, id, title, pinned) {
     info.title = title;
     if (typeof pinned === 'boolean') info.pinned = pinned;
   }
-  const p = focused ? (floating?.pane?.hostID === hostID && floating.pane.id === id ? floating.pane : panes.get(termKey(id))) : null;
+  const p = floating?.pane && sameHostID(floating.pane.hostID, hostID) && floating.pane.id === id
+    ? floating.pane
+    : (focused ? panes.get(termKey(id)) : null);
   if (p) {
     // Title observations supersede the pending GET just like complete ones.
     p.wsTitle = null;
@@ -9055,7 +9111,7 @@ export function applyTerminalTitle(hostID, id, title, pinned) {
     if (typeof pinned === 'boolean') p.info.pinned = pinned;
     p.update();
     if (isFloating(p)) floating.paint();
-    renderTabs();
+    if (focused) renderTabs();
   }
   bus.emit('terminal-title', { hostID, id, title, pinned });
 }

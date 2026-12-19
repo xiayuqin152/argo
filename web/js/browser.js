@@ -3235,12 +3235,34 @@ register('find', {
   title: '查找', icon: 'search', category: '浏览器', key: isMac ? 'Mod+F' : 'Mod+Shift+F',
   // Strict: the browser pane that really has the keyboard, or a terminal with
   // its own search. A stale tab.focus browser pane must not swallow the key.
-  enabled: () => { if (settingsOpen()) return true; const b = shortcutBrowser(); if (b) return true; const p = focusedPane(); return !!p?.canFindMember?.() || (!!p?.term && !!p?.searchAddon); },
+  enabled: () => {
+    const p = focusedPane();
+    if (p?.floating && typeof document !== 'undefined' && document.activeElement?.closest?.('.floating-terminal')) {
+      return !!p.chat?.active || !!p.canFindMember?.() || (!!p.term && !!p.searchAddon);
+    }
+    if (settingsOpen()) return true;
+    const ov = typeof document !== 'undefined' && document.getElementById?.('overview');
+    if (ov && !ov.hidden) return !!ov.querySelector?.('input[type="search"], .ov-filter');
+    const b = shortcutBrowser();
+    if (b) return true;
+    return !!p?.canFindMember?.() || (!!p?.term && !!p?.searchAddon);
+  },
   run: () => {
+    const p = focusedPane();
+    if (p?.floating && typeof document !== 'undefined' && document.activeElement?.closest?.('.floating-terminal')) {
+      if (p.canFindMember?.()) return p.openFind();
+      if (p.chat?.active) { p.chat.navigation.open('search'); return true; }
+      return openTerminalSearch(p);
+    }
     if (settingsOpen()) return focusSettingsSearch();
+    const ov = typeof document !== 'undefined' && document.getElementById?.('overview');
+    if (ov && !ov.hidden) {
+      const f = ov.querySelector?.('input[type="search"], .ov-filter');
+      if (f) { f.focus(); f.select?.(); return true; }
+      return false;
+    }
     const b = shortcutBrowser();
     if (b) return b.openFind();
-    const p = focusedPane();
     if (p?.canFindMember?.()) return p.openFind();
     if (p?.chat?.active) { p.chat.navigation.open('search'); return true; }
     return p ? openTerminalSearch(p) : false;
@@ -3256,7 +3278,14 @@ register('browserInspect', {
 const findingPane = () => { const p = shortcutBrowser(); return p?.findUI?.state.open ? p : null; };
 // TM-13: without a browser find bar the same keys go on with the focused
 // terminal's search (Mac only: elsewhere Ctrl+G belongs to the shell).
-const findingTerminal = () => { if (!isMac) return null; const p = focusedPane(); return canStepTerminalSearch(p) ? p : null; };
+const findingTerminal = () => {
+  if (!isMac) return null;
+  const p = focusedPane();
+  if (!p) return null;
+  if (!p.floating && (settingsOpen() || (typeof document !== 'undefined' && !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)))) return null;
+  if (p.floating && typeof document !== 'undefined' && !document.activeElement?.closest?.('.floating-terminal')) return null;
+  return canStepTerminalSearch(p) ? p : null;
+};
 const findStep = (dir) => () => {
   const b = inShell() && findingPane();
   if (b) return !!b.findUI.step(dir);

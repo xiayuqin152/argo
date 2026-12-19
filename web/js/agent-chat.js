@@ -5,6 +5,7 @@ import { apiFor } from './api.js';
 import { approvalSnapshotVersion, agentApprovalCard } from './agent-approvals.js';
 import { app } from './state.js';
 import { activeHostID } from './host-client.js';
+import { registerDialog, menuOpen } from './ui.js';
 import { visiblePane } from './terminals.js';
 import { renderMarkdown, renderPersonaRelay } from './session-markdown.js';
 import { inNativeShell } from './bridge.js';
@@ -616,7 +617,7 @@ export class AgentChat {
       this.p.markSeen();
       if (this.ime.ownsKeyDown(e)) return;
       if (this.handleSlashKeyDown(e)) return;
-      if (e.key === 'Escape' && this.effortOpen) {
+      if (e.key === 'Escape' && this.effortOpen && (!this.effortDialog || this.effortDialog.isTop()) && !(typeof menuOpen === 'function' && menuOpen())) {
         e.preventDefault();
         this.closeEffortPopover(true);
         return;
@@ -667,7 +668,7 @@ export class AgentChat {
     };
     this.el.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229 || this.ime.composing || this.navigation.ime.composing) return;
-      if (e.key === 'Escape' && this.effortOpen) {
+      if (e.key === 'Escape' && this.effortOpen && (!this.effortDialog || this.effortDialog.isTop()) && !(typeof menuOpen === 'function' && menuOpen())) {
         e.preventDefault(); e.stopPropagation(); this.closeEffortPopover(true); return;
       }
       onFindKeyDown(e);
@@ -6047,7 +6048,8 @@ export class AgentChat {
       if (this.slashMenuOpen && this.slashMenu && !this.slashMenu.contains?.(target) && target !== this.input) {
         this.closeSlashMenu();
       }
-      if (this.effortOpen && this.effortPopover && !this.effortPopover.contains?.(target) && !this.effortBtn?.contains?.(target)) {
+      if (this.effortOpen && (!this.effortDialog || this.effortDialog.isTop()) && !(typeof menuOpen === 'function' && menuOpen())
+        && this.effortPopover && !this.effortPopover.contains?.(target) && !this.effortBtn?.contains?.(target)) {
         this.closeEffortPopover(false);
       }
     };
@@ -6454,10 +6456,27 @@ export class AgentChat {
     this.effortPopover.hidden = false;
     this.effortOpen = true;
     this.effortBtn?.setAttribute?.('aria-expanded', 'true');
+    this.effortDialog?.remove();
+    this.effortDialog = typeof registerDialog === 'function' ? registerDialog({
+      close: () => this.closeEffortPopover(false),
+      onShortcut: (id) => { if (id === 'closeTab') this.closeEffortPopover(true); },
+    }) : null;
+    this.unsubEffortHost?.();
+    this.unsubEffortWorkspace?.();
+    this.unsubEffortHost = typeof bus?.on === 'function' ? bus.on('host', () => this.closeEffortPopover(false)) : null;
+    this.unsubEffortWorkspace = typeof bus?.on === 'function' ? bus.on('workspace', () => this.closeEffortPopover(false)) : null;
     this.bindPopoverOutsideClose();
     this.effortPopover.querySelector?.('.chat-effort-option')?.focus?.({ preventScroll: true });
   }
   closeEffortPopover(restoreFocus = false) {
+    const d = this.effortDialog;
+    this.effortDialog = null;
+    d?.remove();
+    const uh = this.unsubEffortHost, uw = this.unsubEffortWorkspace;
+    this.unsubEffortHost = null;
+    this.unsubEffortWorkspace = null;
+    uh?.();
+    uw?.();
     if (!this.effortOpen) return;
     this.effortOpen = false;
     this.effortBtn?.setAttribute?.('aria-expanded', 'false');
