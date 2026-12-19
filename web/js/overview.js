@@ -120,7 +120,7 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
       hostScopeEl,
       sortEl,
       stopAllBtn,
-      h('button.icon-btn', { type: 'button', title: '刷新', 'aria-label': '刷新总览', onclick: () => load() }, icon('refresh')),
+      h('button.icon-btn', { type: 'button', title: '刷新', 'aria-label': '刷新总览', onclick: () => load({ manual: true }) }, icon('refresh')),
       h('button.icon-btn', { type: 'button', title: '关闭 (Esc)', 'aria-label': '关闭总览', onclick: () => closeOverview() }, icon('x'))),
     filtersEl,
     bodyEl);
@@ -581,13 +581,17 @@ function syncAgents() {
   agents = mergeHostCards(results).agents;
 }
 
-async function load({ forceAll = true } = {}) {
+async function load({ forceAll = true, manual = false } = {}) {
   if (!visible()) return;
-  // Coalesce calls while one read is in flight without bumping `seq`, so an
-  // in-flight read for the same host and scope still commits when it lands
-  // while `pending` schedules one follow-up refresh. Host/scope/visibility
-  // transitions bump `seq` and abort `loadController` explicitly.
+  // Coalesce passive calls while one read is in flight without bumping `seq`, so
+  // an in-flight read for the same host and scope still commits when it lands
+  // while `pending` schedules one follow-up refresh. Explicit user refreshes and
+  // host/scope/visibility transitions bump `seq` and abort `loadController`.
   if (loading) {
+    if (manual) {
+      ++seq;
+      loadController?.abort();
+    }
     pending = true;
     if (forceAll) pendingForceAll = true;
     return;

@@ -1468,7 +1468,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       // app.git holds the roots whose status was read (the tree's rows).
       const sparse = focused && ws.id === app.wsId ? sparseRoots(app.git, ws.roots.map((r) => r.path)) : [];
       const toRestore = restoreWaiting(ws, hostID, focused);
-      const wsDirectoryName = basename(ws.path) || ws.path;
+      const wsDirectoryName = (ws.path ? basename(ws.path) : '') || ws.path || '';
       const cardRows = [];
       const working = sessionMode ? items.filter(it => { const ind = itemInd(it); return ind === 'working' || ind === 'background'; }).length : 0;
       const activityTitle = working ? `${working} 个进行中，共 ${items.length} 个会话` : '';

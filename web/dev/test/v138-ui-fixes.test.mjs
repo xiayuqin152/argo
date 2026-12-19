@@ -146,6 +146,7 @@ test('Spec #4: session-start prunes drafts and revokes image objectURLs across w
   makeDraft('host-a', 'ws-1');
   makeDraft('host-a', 'ws-2');
   makeDraft('host-b', 'ws-remote');
+  makeDraft('host-c', 'ws-bg-gone');
   assert.equal(revoked.length, 0);
 
   // 1. workspace-deleted revokes blob and clears restored workspace draft:
@@ -162,7 +163,11 @@ test('Spec #4: session-start prunes drafts and revokes image objectURLs across w
   bus.emit('workspace-lists');
   assert.deepEqual(revoked, ['blob:test-1', 'blob:test-2']);
 
-  // 3. hosts-removed prunes removed remote host-b:
+  // 3. workspace-list-read prunes absent background-host workspace ws-bg-gone:
+  bus.emit('workspace-list-read', { hostID: 'host-c', workspaces: [{ id: 'ws-c-live' }] });
+  assert.deepEqual(revoked, ['blob:test-1', 'blob:test-2', 'blob:test-4']);
+
+  // 4. hosts-removed prunes removed remote host-b:
   bus.emit('hosts-removed', ['HOST-B']);
-  assert.deepEqual(revoked, ['blob:test-1', 'blob:test-2', 'blob:test-3']);
+  assert.deepEqual(revoked, ['blob:test-1', 'blob:test-2', 'blob:test-4', 'blob:test-3']);
 });
