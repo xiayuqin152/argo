@@ -21,6 +21,23 @@ func deadTestPID(t *testing.T) int {
 	return pid
 }
 
+// liveTestPID starts a short-lived sibling child process (not os.Getpid() and
+// not an ancestor of the test process) so sibling task fixtures appear alive
+// without turning the test process itself into that restricted task caller.
+func liveTestPID(t *testing.T) (int, string) {
+	t.Helper()
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	pid := cmd.Process.Pid
+	return pid, ProcessStart(pid)
+}
+
 // Regression for providers-race-and-task-merge-miss-live-writers-and-active-checks:
 // PickRace --merge (into == "") must refuse to merge into rec.Repo while a live
 // writer task, a live --add-dir writer, or an unsettled Argo --check overlaps
@@ -32,8 +49,7 @@ func TestPickRaceMergeIntoMainCheckoutChecksWritersAddDirsAndChecks(t *testing.T
 	e := raceEnv(t)
 	rec := e.fixtureRace(t, "rbusy", "alpha", "beta")
 	now := time.Now().UTC()
-	selfPID := os.Getpid()
-	selfStart := ProcessStart(selfPID)
+	selfPID, selfStart := liveTestPID(t)
 	deadPID := deadTestPID(t)
 
 	otherRepo := newGitRepo(t)
@@ -182,8 +198,7 @@ func TestMergeTaskAndPickRaceIntoChecksAddDirsActiveChecksAndCrashedWriters(t *t
 	// Prepare a finished race for PickRaceInto --into.
 	rec := e.fixtureRace(t, "rinto", "alpha", "beta")
 
-	selfPID := os.Getpid()
-	selfStart := ProcessStart(selfPID)
+	selfPID, selfStart := liveTestPID(t)
 	deadPID := deadTestPID(t)
 
 	integState := func() string {
@@ -334,8 +349,7 @@ func TestMergeTaskAndCheckRaceMergeVerifyWorktreeIdentityAndSourceBusy(t *testin
 
 	now := time.Now().UTC()
 	earlier := now.Add(-2 * time.Minute)
-	selfPID := os.Getpid()
-	selfStart := ProcessStart(selfPID)
+	selfPID, selfStart := liveTestPID(t)
 	deadPID := deadTestPID(t)
 
 	// Two-round family: r1 (earlier) and r2 (latest), both ended.
@@ -520,8 +534,7 @@ func TestTaskWorktreeRemoveAndRacePickRespectAddDirs(t *testing.T) {
 
 	otherRepo := newGitRepo(t)
 	now := time.Now().UTC()
-	selfPID := os.Getpid()
-	selfStart := ProcessStart(selfPID)
+	selfPID, selfStart := liveTestPID(t)
 	deadPID := deadTestPID(t)
 
 	// Set up a merged worktree with an ignored file to also ensure live --add-dir

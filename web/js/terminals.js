@@ -5555,7 +5555,11 @@ function setZoom(ctx, tab, next, handoffKey = null) {
   // Only xterm's own focus: PaneTerminal.focus() also refits, and the
   // ResizeObserver already does that once; a second refit in the next frame
   // would send the same resize twice.
-  if (p && !isFloating(p) && p.ctx === cur() && !el.hidden && !p.el.contains(document.activeElement)) { if (p.term) { p.term.focus(); onFocus(key); } else p.focus?.(); }
+  const isOccluded = typeof centerOccluded === 'function' ? centerOccluded() : (typeof document !== 'undefined' && (
+    !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+    || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+  ));
+  if (p && !isFloating(p) && !isOccluded && p.ctx === cur() && !el.hidden && !p.el.contains(document.activeElement)) { if (p.term) { p.term.focus(); onFocus(key); } else p.focus?.(); }
   if (!next && before && ctx === cur() && !el.hidden) {
     if (typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab?.tree) {
       for (const k of leafKeys(tab.tree)) {
@@ -5640,10 +5644,10 @@ bus.on('terminals-changed', () => {
 // a terminal's screen it belongs to the program, so there ⌘⇧↩, the bar or a
 // double-click on the header restore.
 window.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || e.defaultPrevented || !zoomed.size) return;
+  if (e.key !== 'Escape' || e.defaultPrevented || !zoomed.size || centerOccluded() || dialogOpen() || menuOpen() || isImeOwned(e) || floating?.hasFocus?.()) return;
   const tab = activeTab();
   const zoomedKey = tab && cur() ? zoomKey(tab) : null;
-  if (!escRestoresZoom({ key: e.key, zoomed: zoomedKey, defaultPrevented: e.defaultPrevented, inside: !!e.target.closest?.(ESC_OWNERS) })) return;
+  if (!escRestoresZoom({ key: e.key, zoomed: zoomedKey, defaultPrevented: e.defaultPrevented, inside: !!e.target?.closest?.(ESC_OWNERS) })) return;
   e.preventDefault();
   exitPaneZoom(tab);
 });

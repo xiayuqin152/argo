@@ -198,6 +198,9 @@ type TaskMergeResult struct {
 // records the family as merged (UT-09). The family's latest round must have
 // ended and its worktree must hold no uncommitted work.
 func MergeTask(id, into string) (TaskMergeResult, error) {
+	if err := checkCallerFullAutonomyReadOnly("合并任务分支"); err != nil {
+		return TaskMergeResult{}, err
+	}
 	auth, err := callerTaskTeamAuth()
 	if err != nil {
 		return TaskMergeResult{}, err

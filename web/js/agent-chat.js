@@ -6465,10 +6465,44 @@ export class AgentChat {
     this.unsubEffortWorkspace?.();
     this.unsubEffortHost = typeof bus?.on === 'function' ? bus.on('host', () => this.closeEffortPopover(false)) : null;
     this.unsubEffortWorkspace = typeof bus?.on === 'function' ? bus.on('workspace', () => this.closeEffortPopover(false)) : null;
+    if (this.onEffortKeyDown && typeof document !== 'undefined') {
+      document.removeEventListener?.('keydown', this.onEffortKeyDown, true);
+      this.onEffortKeyDown = null;
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this.onEffortKeyDown = (e) => {
+        if (!this.effortOpen || this.disposed || (this.effortDialog && !this.effortDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen())) return;
+        const imeOwned = (typeof isImeOwned === 'function' ? isImeOwned(e) : (e?.isComposing === true || e?.keyCode === 229))
+          || !!this.ime?.composing || !!this.navigation?.ime?.composing;
+        if (imeOwned) return;
+        if (e.key === 'Escape' && !e.defaultPrevented) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeEffortPopover(true);
+          return;
+        }
+        if (e.key === 'Tab' && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          const items = [...(this.effortPopover?.querySelectorAll?.('button:not([disabled]), [tabindex]:not([tabindex="-1"])') || [])]
+            .filter((el) => !el.hidden && !el.disabled && (el.offsetParent === undefined || el.offsetParent !== null));
+          e.preventDefault();
+          if (!items.length) return;
+          const active = typeof document !== 'undefined' ? document.activeElement : null;
+          const i = items.indexOf(active);
+          const next = e.shiftKey
+            ? (i <= 0 ? items[items.length - 1] : items[i - 1])
+            : (i < 0 || i >= items.length - 1 ? items[0] : items[i + 1]);
+          next?.focus?.({ preventScroll: true });
+        }
+      };
+      document.addEventListener('keydown', this.onEffortKeyDown, true);
+    }
     this.bindPopoverOutsideClose();
     this.effortPopover.querySelector?.('.chat-effort-option')?.focus?.({ preventScroll: true });
   }
   closeEffortPopover(restoreFocus = false) {
+    const kd = this.onEffortKeyDown;
+    this.onEffortKeyDown = null;
+    if (kd && typeof document !== 'undefined') document.removeEventListener?.('keydown', kd, true);
     const d = this.effortDialog;
     this.effortDialog = null;
     d?.remove();

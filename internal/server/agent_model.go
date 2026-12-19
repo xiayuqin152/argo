@@ -139,7 +139,7 @@ func (s *Server) agentModel(w http.ResponseWriter, r *http.Request) {
 		Target *terminalAgentIdentity `json:"target,omitempty"`
 	}
 	if err := decode(r, 1<<12, &body); err != nil {
-		fail(w, err)
+		fail(w, markNotSent(err))
 		return
 	}
 	wantResume := body.Resume == nil || *body.Resume
@@ -149,11 +149,11 @@ func (s *Server) agentModel(w http.ResponseWriter, r *http.Request) {
 func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request, run, rawModel string, target *terminalAgentIdentity, wantResume bool) {
 	id, err := validateSwitchModelID(rawModel)
 	if err != nil {
-		fail(w, err)
+		fail(w, markNotSent(err))
 		return
 	}
 	if target != nil && !target.Valid() {
-		fail(w, invalid("无效的会话身份"))
+		fail(w, markNotSent(invalid("无效的会话身份")))
 		return
 	}
 	ctx := r.Context()
@@ -162,11 +162,11 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		if ctx.Err() != nil {
 			return
 		}
-		agentFail(w, err)
+		agentFail(w, markNotSent(err))
 		return
 	}
 	if m.Profile.Engine != "claude" {
-		fail(w, invalid("这个 CLI 的 /model 不带模型名，请用「打开 /model」在终端里选"))
+		fail(w, markNotSent(invalid("这个 CLI 的 /model 不带模型名，请用「打开 /model」在终端里选")))
 		return
 	}
 	origin, binding := managedBinding(m)
@@ -314,22 +314,25 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 		Resume *bool                  `json:"resume,omitempty"`
 	}
 	if err := decode(r, 1<<12, &body); err != nil {
-		fail(w, err)
+		fail(w, markNotSent(err))
 		return
 	}
 	id, err := validateSwitchModelID(body.Model)
 	if err != nil {
-		fail(w, err)
+		fail(w, markNotSent(err))
 		return
 	}
 	if body.Target != nil && !body.Target.Valid() {
-		fail(w, invalid("无效的会话身份"))
+		fail(w, markNotSent(invalid("无效的会话身份")))
 		return
 	}
 	termID := r.PathValue("id")
 	info, err := s.PTY.GetContext(r.Context(), termID)
 	if err != nil {
-		fail(w, err)
+		if r.Context().Err() != nil {
+			return
+		}
+		fail(w, markNotSent(err))
 		return
 	}
 	if a := agentOf(info); a != nil {
@@ -338,11 +341,11 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Target == nil || !body.Target.Valid() || body.Target.Run != "" {
-		fail(w, invalid("需要手动启动会话的当前身份"))
+		fail(w, markNotSent(invalid("需要手动启动会话的当前身份")))
 		return
 	}
 	if body.Target.Engine != "claude" {
-		fail(w, invalid("这个 CLI 的 /model 不带模型名，请用「打开 /model」在终端里选"))
+		fail(w, markNotSent(invalid("这个 CLI 的 /model 不带模型名，请用「打开 /model」在终端里选")))
 		return
 	}
 	uEngine, _, _, liveOrigin, transcriptPath := chatLiveUnmanagedIdentity(s, info)

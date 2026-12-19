@@ -925,7 +925,7 @@ export function ensureStylesheet(id, href) {
 }
 
 // ---------- paths ----------
-export const basename = (p) => p.replace(/\/+$/, '').split('/').pop();
+export const basename = (p) => String(p ?? '').replace(/\/+$/, '').split('/').pop();
 
 // Two worktrees for the same task often share a final directory name.
 // Prefer the repository label and qualify collisions with just enough path.

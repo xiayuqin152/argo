@@ -1,6 +1,8 @@
 // A draft belongs to the visible workspace context. Opening a shell, closing
 // the draft tab or repainting tabs leaves it in memory. Only a launch consumes it.
-import { h, cliLabel, modKey, icon } from './util.js';
+import { h, bus, cliLabel, modKey, icon } from './util.js';
+import { activeHostID, sameHostID } from './host-client.js';
+import { app } from './state.js';
 import { groupProfiles, lastCLI, levelBlocked, profileTitle } from './clis.js';
 import { AUTONOMY, levelOf } from './autonomy.js';
 import { cachedProfiles, refreshProfiles } from './profiles-cache.js';
@@ -11,9 +13,44 @@ import { viewImage } from './images.js';
 
 const drafts = new Map();
 
+function revokeImageURL(url) {
+  if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
+}
+function pruneDraftEntry(key, draft) {
+  for (const img of draft.images || []) revokeImageURL(img?.url);
+  if (Array.isArray(draft.images)) draft.images.length = 0;
+  draft.text = '';
+  drafts.delete(key);
+  draft.onPrune?.();
+}
+bus.on('hosts-removed', (ids) => {
+  if (!Array.isArray(ids) || !ids.length) return;
+  for (const [key, draft] of [...drafts]) {
+    if (ids.some((id) => sameHostID(id, draft.hostID))) pruneDraftEntry(key, draft);
+  }
+});
+bus.on('workspace-deleted', ({ hostID, wsID } = {}) => {
+  if (!wsID) return;
+  const targetHost = hostID || activeHostID();
+  for (const [key, draft] of [...drafts]) {
+    if (draft.wsID === wsID && sameHostID(draft.hostID, targetHost)) pruneDraftEntry(key, draft);
+  }
+});
+function pruneDraftWorkspaces(hostID, workspaces) {
+  if (!hostID || !Array.isArray(workspaces)) return;
+  const present = new Set(workspaces.map((w) => w.id));
+  for (const [key, draft] of [...drafts]) {
+    if (draft.wsID && sameHostID(draft.hostID, hostID) && !present.has(draft.wsID)) pruneDraftEntry(key, draft);
+  }
+}
+bus.on('workspace-lists', () => pruneDraftWorkspaces(activeHostID(), app.workspaces));
+bus.on('workspace-list-read', ({ hostID, workspaces } = {}) => pruneDraftWorkspaces(hostID, workspaces));
+
 export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, done, configure }) {
   const key = JSON.stringify([hostID, wsID, ctx, cwd]);
-  const draft = drafts.get(key) || { images: [] };
+  const draft = drafts.get(key) || { hostID, wsID, images: [] };
+  draft.hostID = hostID;
+  draft.wsID = wsID;
   const text = h('textarea.start-input', { rows: 1, placeholder: '描述任务、提问，或粘贴一段报错…', 'aria-label': '新会话内容', spellcheck: 'false' });
   text.value = draft.text || '';
   const cli = h('select.start-cli', { 'aria-label': '启动 CLI' });
@@ -76,7 +113,7 @@ export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, do
           onclick: () => viewImage({ hostID }, { images: draft.images.map(img => ({ url: img.url, name: img.file.name })), index: i }) },
           h('img', { src: url, alt: name, draggable: 'false' })),
         h('button.start-image-remove', { type: 'button', title: '移除图片', 'aria-label': `移除 ${name}`, onclick: () => {
-          URL.revokeObjectURL(url);
+          revokeImageURL(url);
           draft.images.splice(i, 1);
           warning = '';
           paintImages();
@@ -144,11 +181,11 @@ export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, do
     if (ime.composing || send.disabled || !valid()) return;
     remember();
     warning = '';
-    draft.pending = launch(cli.value, level.value, text.value, draft.images).then((started) => {
+    draft.pending = launch(cli.value, level.value, text.value, [...draft.images]).then((started) => {
       if (started) {
         drafts.delete(key);
         draft.text = '';
-        for (const { url } of draft.images) URL.revokeObjectURL(url);
+        for (const { url } of draft.images) revokeImageURL(url);
         draft.images.length = 0;
       }
       draft.pending = null;
@@ -157,6 +194,13 @@ export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, do
     sync();
     observe();
   }
+  draft.onPrune = () => {
+    if (!box.isConnected) return;
+    text.value = '';
+    warning = '';
+    paintImages();
+    sync();
+  };
   paintImages();
   fill();
   const initialCLI = cli.value;

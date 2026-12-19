@@ -800,11 +800,16 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 		Source string                `json:"source,omitempty"` // source returned alongside the chat identity
 	}
 	if err := decode(r, 4096, &body); err != nil {
-		fail(w, err)
+		fail(w, markNotSent(err))
 		return
 	}
 	if !body.Target.Valid() || body.Target.Run != "" {
-		fail(w, invalid("需要手动启动会话的当前身份；托管 Agent 请使用 run 打断接口"))
+		fail(w, markNotSent(invalid("需要手动启动会话的当前身份；托管 Agent 请使用 run 打断接口")))
+		return
+	}
+	key := interruptKey(body.Target.Engine)
+	if key == "" {
+		writeError(w, http.StatusConflict, markNotSent(errHeld{"这个 CLI 的打断键还没有核对过，请在它的终端里打断"}))
 		return
 	}
 	id := r.PathValue("id")
@@ -818,17 +823,23 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, withCode(markNotSent(err), "session_changed"))
 			return
 		}
-		writeError(w, http.StatusConflict, err)
+		writeError(w, http.StatusConflict, markNotSent(err))
 	}
 	// An in-flight submit can start another turn while we wait for its
 	// lock. Pin this turn first, then recheck it under the lock after hello.
 	info, err := s.PTY.GetContext(ctx, id)
 	if err != nil {
-		fail(w, err)
+		if ctx.Err() != nil {
+			return
+		}
+		fail(w, markNotSent(err))
 		return
 	}
 	_, check, err := s.chatInputCheck(ctx, info, &body.Target, body.Source, true)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		writeTargetConflict(err)
 		return
 	}
@@ -837,8 +848,11 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	notWorking := errors.New("Agent 已不在运行")
-	err = interruptInput(s, ctx, info, []byte(interruptKey(body.Target.Engine)), func() error {
+	err = interruptInput(s, ctx, info, []byte(key), func() error {
 		screen, err := s.screenContext(ctx, id)
 		if err != nil {
 			return err
@@ -852,13 +866,23 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"sent": false, "reason": "not_working"})
 		return
 	}
-	var held errHeld
-	if errors.Is(err, errWakeClosed) || errors.Is(err, errWakeOrigin) || errors.As(err, &held) {
-		writeTargetConflict(err)
-		return
-	}
 	if err != nil {
-		fail(w, err)
+		if uncertainInput(err) {
+			keepAttempt(w)
+			writeError(w, http.StatusConflict, withCode(errors.New("终端写入结果未确认，请先在终端核对并手动处理，不要重复发送"), "guard"))
+			return
+		}
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return
+		}
+		var held errHeld
+		var remote *ptyd.RemoteError
+		if errors.Is(err, errWakeClosed) || errors.Is(err, errWakeOrigin) || errors.As(err, &held) ||
+			errors.As(err, &remote) && remote.Code() == "terminal_exited" {
+			writeTargetConflict(err)
+			return
+		}
+		fail(w, markNotSent(err))
 		return
 	}
 	// Keep the submit lock until the CLI consumes Esc. A second window must
@@ -936,12 +960,12 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.ContentLength != 0 {
 		if err := decode(r, 4096, &body); err != nil {
-			fail(w, err)
+			fail(w, markNotSent(err))
 			return
 		}
 	}
 	if body.Target != nil && !body.Target.Valid() {
-		fail(w, invalid("无效的会话身份"))
+		fail(w, markNotSent(invalid("无效的会话身份")))
 		return
 	}
 	id := r.PathValue("id")
@@ -953,22 +977,39 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 	defer unlock()
 	info, err := s.PTY.GetContext(ctx, id)
 	if err != nil {
-		fail(w, err)
+		if ctx.Err() != nil {
+			return
+		}
+		fail(w, markNotSent(err))
 		return
 	}
 	profile, check, err := s.chatInputCheck(ctx, info, body.Target, "", false)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		writeError(w, http.StatusConflict, markNotSent(err))
 		return
 	}
 	engine := profile.Engine
 	screen, err := s.screenContext(ctx, id)
 	if err != nil {
-		fail(w, err)
+		if ctx.Err() != nil {
+			return
+		}
+		var remote *ptyd.RemoteError
+		if errors.As(err, &remote) && remote.Code() == "terminal_exited" {
+			writeError(w, http.StatusConflict, markNotSent(err))
+			return
+		}
+		fail(w, markNotSent(err))
 		return
 	}
 	if !terminalDialogOpen(engine, screen) {
 		writeJSON(w, http.StatusOK, map[string]any{"sent": false, "reason": "no_dialog"})
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	err = interruptInput(s, ctx, info, []byte("\x1b"), func() error {
@@ -985,12 +1026,22 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		var held errHeld
-		if errors.As(err, &held) || errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) {
-			writeError(w, http.StatusConflict, err)
+		if uncertainInput(err) {
+			keepAttempt(w)
+			writeError(w, http.StatusConflict, withCode(errors.New("终端写入结果未确认，请先在终端核对并手动处理，不要重复发送"), "guard"))
 			return
 		}
-		fail(w, err)
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return
+		}
+		var held errHeld
+		var remote *ptyd.RemoteError
+		if errors.As(err, &held) || errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) ||
+			errors.As(err, &remote) && remote.Code() == "terminal_exited" {
+			writeError(w, http.StatusConflict, markNotSent(err))
+			return
+		}
+		fail(w, markNotSent(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sent": true})

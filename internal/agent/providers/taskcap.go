@@ -16,6 +16,7 @@ import (
 
 	"loom/internal/agent/store"
 	"loom/internal/procid"
+	"loom/internal/worktreesetup"
 )
 
 // A worker must not use loomd to get more than it was given (BG1-04): a
@@ -1486,6 +1487,77 @@ func checkCallerConfirmCheck(c callerCap) error {
 		return fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能确认运行复核命令；请由用户自行确认", c.from, c.limit)
 	}
 	return fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能确认运行复核命令；请由用户自行确认", c.from, c.limit)
+}
+
+// checkCallerFullAutonomyReadOnly rejects restricted background tasks and
+// restricted interactive Agents (readonly, workspace, workspace-shell) from
+// WriteGlobal/Destructive task worktree/merge/race-pick mutations and from
+// triggering unsandboxed repo archive hooks (D76). Uses callerTaskCapReadOnly
+// so unaffiliated human terminals and loomd serve HTTP handlers remain BG55-02
+// safe (no metadata migration and unrelated corrupt task records do not block
+// them), while full-autonomy callers remain allowed subject to team scoping.
+func checkCallerFullAutonomyReadOnly(action string) error {
+	c, err := callerTaskCapReadOnly()
+	if err != nil {
+		return err
+	}
+	if c.limit == "" || c.limit == AutonomyFull {
+		return nil
+	}
+	if c.fromAgent {
+		return fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），无权%s；请由用户或 full 自主级别的负责人执行", c.from, c.limit, action)
+	}
+	return fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），无权%s；请由用户或 full 自主级别的负责人执行", c.from, c.limit, action)
+}
+
+// checkCallerWorktreeCreate prevents a readonly background task or readonly
+// interactive Agent from mutating Git refs/worktrees (or fast-forwarding the
+// local default branch) via `task start --worktree` or `task race start`.
+// Uncapped callers (human terminals, loomd serve HTTP, full-autonomy Agents)
+// remain allowed to launch readonly tasks/races in new worktrees.
+func checkCallerWorktreeCreate(c callerCap, isRace bool) error {
+	if c.limit != AutonomyReadonly {
+		return nil
+	}
+	op := "通过 --worktree 创建工作树"
+	if isRace {
+		op = "创建同题比较工作树"
+	}
+	if c.fromAgent {
+		return fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能%s（readonly 不能修改 Git 分支或工作树）", c.from, c.limit, op)
+	}
+	return fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能%s（readonly 不能修改 Git 分支或工作树）", c.from, c.limit, op)
+}
+
+// checkCallerWorktreeInit prevents a capped worker or restricted interactive
+// Agent from bypassing D76 / `argo worktree setup run` by triggering an
+// unsandboxed repo `worktree-setup` `init` command via `task start --worktree`
+// or `task race start`. Unreadable worktree-setup.json fails closed before any
+// Git/worktree mutation.
+func checkCallerWorktreeInit(c callerCap, workdir string, isRace bool) error {
+	if c.limit == "" || c.limit == AutonomyFull {
+		return nil
+	}
+	cfg, _, err := worktreesetup.LoadConfig(workdir)
+	if err != nil {
+		if errors.Is(err, worktreesetup.ErrNotRepository) || errors.Is(err, worktreesetup.ErrInvalid) {
+			return nil
+		}
+		return err
+	}
+	if strings.TrimSpace(cfg.Init) == "" {
+		return nil
+	}
+	if isRace {
+		if c.fromAgent {
+			return fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能在配置了仓库初始化命令（worktree-setup init）的仓库中启动同题比较；请由用户执行", c.from, c.limit)
+		}
+		return fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能在配置了仓库初始化命令（worktree-setup init）的仓库中启动同题比较；请由用户执行", c.from, c.limit)
+	}
+	if c.fromAgent {
+		return fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能通过 --worktree 自动执行仓库初始化命令（worktree-setup init）；改用 --skip-setup，或由用户自行执行", c.from, c.limit)
+	}
+	return fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能通过 --worktree 自动执行仓库初始化命令（worktree-setup init）；改用 --skip-setup，或由用户自行执行", c.from, c.limit)
 }
 
 // taskIdentityEnvironment sets LOOM_TASK_ID for a task's CLI, replacing one
