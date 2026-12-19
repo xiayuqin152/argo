@@ -1692,7 +1692,20 @@ progressExtras.push(async (ws, root) => {
   try { list = (await req).tasks; }
   catch (e) { return { key: 'check', text: '复核未知', tone: 'none', need: '', title: errorLine(e), unknown: { what: '复核', why: errorLine(e) } }; }
   const cell = T.progressCheckCell(list, root);
-  return cell && { ...cell, onClick: () => openTaskProcess(cell.task) };
+  const target = { hostID, wsID: ws.id };
+  const ctxKey = root ? 'root:' + root : null;
+  return cell && {
+    ...cell,
+    onClick: () => {
+      if (stillFocused(target)) { openTaskProcess(cell.task); return; }
+      bus.emit('open-in-workspace', {
+        hostID,
+        ws: ws.id,
+        ctx: ctxKey,
+        then: () => { if (stillFocused(target)) openTaskProcess(cell.task); },
+      });
+    },
+  };
 });
 function openTaskProcess(id) {
   const key = 'transcript:' + id;

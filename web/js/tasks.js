@@ -766,13 +766,32 @@ export async function deleteTaskDialog(ws, task) {
 //     read; the summary says so apart from 「还差」 (FT103-01).
 export const progressExtras = [];
 
-const openCore = (cell, w, task) => {
+const openCore = (cell, w, ws, hostID = ws?.hostID || activeHostID()) => {
   const key = rootKey(w.root);
-  if (cell.key === 'changes') return import('./review.js').then((m) => m.reviewWorktree(key));
-  if (cell.key === 'base') return import('./review.js').then((m) => m.reviewTask(key));
-  if (cell.key === 'push') { bus.emit('want-context', key); return newTerminal(w.root); }
-  if (cell.key === 'agent' && cell.terminal) { if (!focusTerminal(cell.terminal) && cell.context) bus.emit('want-context', cell.context); return null; }
-  return null;
+  const target = { hostID, wsID: ws?.id };
+  const runInWorkspace = () => {
+    if (!stillFocused(target)) return null;
+    if (cell.key === 'changes') return import('./review.js').then((m) => (stillFocused(target) ? m.reviewWorktree(key) : false));
+    if (cell.key === 'base') return import('./review.js').then((m) => (stillFocused(target) ? m.reviewTask(key) : false));
+    if (cell.key === 'push') {
+      if (app.ui.ctx !== key) bus.emit('want-context', key);
+      if (!stillFocused(target) || app.ui.ctx !== key) return false;
+      return newTerminal(w.root);
+    }
+    if (cell.key === 'agent' && cell.terminal) {
+      if (!focusTerminal(cell.terminal) && cell.context) bus.emit('want-context', cell.context);
+      return null;
+    }
+    return null;
+  };
+  if (stillFocused(target)) return runInWorkspace();
+  bus.emit('open-in-workspace', {
+    hostID,
+    ws: ws.id,
+    ctx: cell.key === 'agent' ? (cell.context || key) : key,
+    then: () => { if (stillFocused(target)) runInWorkspace(); },
+  });
+  return true;
 };
 
 export async function taskProgressDialog(ws, task) {
@@ -797,9 +816,9 @@ export async function taskProgressDialog(ws, task) {
     cells: [...(focused ? [progressAgentCell(cards, w.root, hostTerms)] : []), ...progressCells(w), ...(await extras(w.root))] })));
   if (!hostFocused(hostID)) return false;
   const cell = (c, w) => {
-    const act = c.onClick || ((['changes', 'base', 'push'].includes(c.key) && !w.error) || (c.key === 'agent' && c.terminal) ? () => openCore(c, w, task) : null);
+    const act = c.onClick || ((['changes', 'base', 'push'].includes(c.key) && !w.error) || (c.key === 'agent' && c.terminal) ? () => openCore(c, w, ws, hostID) : null);
     const attrs = { dataset: { key: c.key, tone: c.tone || 'none' }, title: c.title || '' };
-    return act ? h('button.tp-cell', { ...attrs, type: 'button', onclick: () => { ctl?.close(null); act(); } }, c.text) : h('span.tp-cell', attrs, c.text);
+    return act ? h('button.tp-cell', { ...attrs, type: 'button', onclick: () => { ctl?.close(null, { restoreFocus: false }); act(); } }, c.text) : h('span.tp-cell', attrs, c.text);
   };
   const table = h('div.tp-rows', { role: 'list', 'aria-label': '各仓库进度' }, rows.map((r) => h('div.tp-row', { role: 'listitem' },
     h('span.tp-name', { title: r.w.root }, icon('repo'), r.name, r.w.branch ? h('small', r.w.branch) : null),
