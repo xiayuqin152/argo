@@ -14,9 +14,30 @@ import { agentContext } from './contexts.js';
 const onHost = (file) => ({ ...file, hostID: file.hostID || activeHostID() });
 import { openDataPreview } from './data-preview.js';
 
-let hoverTimer, bubble;
+let hoverTimer, bubble, hoverBound = false;
+function onHoverPointerDown() { if (bubble) leaveImage(); }
+function onHoverKeyDown(e) {
+  if (!bubble || e?.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+  leaveImage();
+}
+function bindHoverDismiss() {
+  if (hoverBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  hoverBound = true;
+  document.addEventListener('pointerdown', onHoverPointerDown, true);
+  document.addEventListener('keydown', onHoverKeyDown, true);
+}
+function unbindHoverDismiss() {
+  if (!hoverBound) return;
+  hoverBound = false;
+  if (typeof document !== 'undefined') {
+    document.removeEventListener?.('pointerdown', onHoverPointerDown, true);
+    document.removeEventListener?.('keydown', onHoverKeyDown, true);
+  }
+}
 export function leaveImage() {
   clearTimeout(hoverTimer);
+  hoverTimer = 0;
+  unbindHoverDismiss();
   const img = bubble?.querySelector('img');
   // A detached image can still fail after another hover owns the bubble.
   img?.removeEventListener('error', leaveImage);
@@ -28,11 +49,15 @@ export function hoverImage(ev, file) {
   file = onHost(file);
   leaveImage();
   const x = ev.clientX, y = ev.clientY;
+  const startHost = activeHostID(), startWs = app?.wsId;
   hoverTimer = setTimeout(() => {
+    hoverTimer = 0;
+    if (activeHostID() !== startHost || app?.wsId !== startWs) return;
     const img = h('img', { src: mediaURL(fileURL(file)), alt: basename(file.path) });
     bubble = h('div.image-hover', { 'data-native-overlay': true, role: 'tooltip', style: { left: Math.max(4, Math.min(x, window.innerWidth - 250)) + 'px', top: Math.max(4, Math.min(y + 18, window.innerHeight - 210)) + 'px' } }, img);
     img.addEventListener('error', leaveImage, { once: true });
     document.body.append(bubble);
+    bindHoverDismiss();
   }, 400);
 }
 
@@ -459,6 +484,9 @@ export async function previewArtifact(file) {
   }
 }
 
-bus.on('workspace', leaveImage);
+for (const ev of ['workspace', 'host', 'hosts-removed', 'context', 'terminal-focus', 'settings-visibility', 'overview-visibility', 'floating-terminal', 'pane-zoom', 'overlay-open']) {
+  bus.on(ev, leaveImage);
+}
+bus.on('overlay', (on) => { if (on) leaveImage(); });
 window.addEventListener('blur', leaveImage);
 document.addEventListener('scroll', leaveImage, true);

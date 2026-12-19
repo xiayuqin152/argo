@@ -19,7 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/control"
 	"loom/internal/fetch"
 	"loom/internal/install"
@@ -735,6 +737,115 @@ func TestUpdateCLIUsageAndTaskCap(t *testing.T) {
 	}
 	if err := s.ControlGate(os.Getpid(), &control.Request{Method: updateMethod, Task: "limited"}); err == nil || !strings.Contains(err.Error(), updateMethod) {
 		t.Fatalf("limited task bypassed the control gate: %v", err)
+	}
+}
+
+func TestRequireFullTaskAutonomyInteractiveAgentAndCorruptTask(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home := setupTestHome(t)
+	t.Setenv("LOOM_TASK_ID", "")
+	t.Setenv("LOOM_RUN_ID", "")
+
+	// Clean home: strictly read-only, creates nothing and reports no warnings.
+	if err := requireFullTaskAutonomy("argo update"); err != nil {
+		t.Fatalf("clean unaffiliated caller: %v", err)
+	}
+	requireEmptyHome(t, home)
+
+	// Unrelated corrupt task record must not block an unaffiliated user terminal.
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptDir := filepath.Join(tasksDir, "unrelated-corrupt")
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "meta.json"), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireFullTaskAutonomy("argo hc restart"); err != nil {
+		t.Fatalf("unaffiliated caller blocked by unrelated corrupt task: %v", err)
+	}
+
+	// Claiming the corrupt task fails closed.
+	t.Setenv("LOOM_TASK_ID", "unrelated-corrupt")
+	if err := requireFullTaskAutonomy("argo update"); err == nil {
+		t.Fatal("claimed corrupt LOOM_TASK_ID must fail closed")
+	}
+	t.Setenv("LOOM_TASK_ID", "")
+
+	writeInteractiveRun := func(id, autonomy string, pid int) {
+		t.Helper()
+		m := model.Manifest{
+			Version: 1, ID: id, Created: time.Now().UTC(), CWD: home,
+			Profile:  model.Profile{Engine: "claude", Command: "claude", Name: "Claude Code"},
+			Autonomy: autonomy,
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		if pid > 0 {
+			rt := model.Runtime{PID: pid, ProcessStart: providers.ProcessStart(pid), Started: time.Now()}
+			if err := store.Write(id, "runtime.json", rt); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	removeRun := func(id string) {
+		if d, err := store.Dir(id); err == nil {
+			_ = os.RemoveAll(d)
+		}
+	}
+
+	// Sentinel --binary that creates a marker file if executed by probeUpdate.
+	marker := filepath.Join(t.TempDir(), "probe-ran")
+	sentinel := filepath.Join(t.TempDir(), "sentinel-argo")
+	if err := os.WriteFile(sentinel, []byte("#!/bin/sh\necho ran > '"+marker+"'\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restricted interactive Agents (readonly, workspace, workspace-shell) must be
+	// refused before probeUpdate executes --binary and before hc restart/update touch herdr-core.
+	for _, level := range []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell} {
+		runID := "agent-" + level
+		writeInteractiveRun(runID, level, os.Getpid())
+
+		wantPrefix := "Agent " + runID + "（自主级别 " + level + "）无权执行 "
+		if err := updateCommand([]string{"--binary", sentinel}, io.Discard); err == nil || !strings.Contains(err.Error(), wantPrefix+"argo update") {
+			removeRun(runID)
+			t.Fatalf("updateCommand under interactive Agent %s: %v", level, err)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			removeRun(runID)
+			t.Fatalf("probeUpdate executed --binary under restricted interactive Agent %s", level)
+		}
+		if err := hcRestartCommand(nil, io.Discard); err == nil || !strings.Contains(err.Error(), wantPrefix+"argo hc restart") {
+			removeRun(runID)
+			t.Fatalf("hcRestartCommand under interactive Agent %s: %v", level, err)
+		}
+		if err := hcUpdateCommand([]string{"--from", sentinel}, io.Discard); err == nil || !strings.Contains(err.Error(), wantPrefix+"argo hc update") {
+			removeRun(runID)
+			t.Fatalf("hcUpdateCommand under interactive Agent %s: %v", level, err)
+		}
+		removeRun(runID)
+	}
+
+	// Full-autonomy interactive Agent is allowed.
+	writeInteractiveRun("agent-full", providers.AutonomyFull, os.Getpid())
+	defer removeRun("agent-full")
+	if err := requireFullTaskAutonomy("argo hc restart"); err != nil {
+		t.Fatalf("full interactive Agent refused: %v", err)
+	}
+	removeRun("agent-full")
+
+	// Restricted background task keeps "后台任务 <id>（自主级别 <level>）无权执行 <action>".
+	writeTeamTask(t, providers.TaskMeta{ID: "bg-limited", Autonomy: providers.AutonomyShell, Status: providers.TaskRunning, Created: time.Now()})
+	t.Setenv("LOOM_TASK_ID", "bg-limited")
+	if err := requireFullTaskAutonomy("argo hc update"); err == nil || !strings.Contains(err.Error(), "后台任务 bg-limited（自主级别 workspace-shell）无权执行 argo hc update") {
+		t.Fatalf("restricted background task error = %v", err)
 	}
 }
 

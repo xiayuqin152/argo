@@ -21,6 +21,7 @@ export const dialogOpen = () => stack.length > 0;
 export function registerDialog(dialog) {
   if (typeof closeMenu === 'function' && typeof menuOpen === 'function' && menuOpen()) closeMenu('replace');
   stack.push(dialog);
+  if (typeof bus !== 'undefined') bus?.emit?.('overlay-open');
   return {
     isTop: () => stack[stack.length - 1] === dialog,
     remove: () => { const i = stack.indexOf(dialog); if (i >= 0) stack.splice(i, 1); },
@@ -451,6 +452,7 @@ function makeMenuItem(it) {
 export function contextMenu(x, y, items, { wide = false, anchor = null, label = '菜单', focusIndex = 0 } = {}) {
   const carried = menuEl?.contains(document.activeElement) ? menuEl._origin : null;
   closeMenu('replace');
+  if (typeof bus !== 'undefined') bus?.emit?.('overlay-open');
   const prev = carried ? carried.prev : document.activeElement;
   const prevTarget = carried ? carried.prevTarget : captureFocusTarget(prev);
   const el = h('div.menu' + (wide ? '.wide' : ''), { 'data-native-overlay': true, role: 'menu', 'aria-label': label });

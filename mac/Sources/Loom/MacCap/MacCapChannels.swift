@@ -20,6 +20,10 @@ final class MacCapChannels {
     /// outbound `channel-stats` so loomd transitions failed channels from
     /// `restoring` to `error`.
     private(set) var restoreErrors: [String: String] = [:]
+    /// Subset of `restoreErrors` keys belonging to phone-scoped channels
+    /// (including unconsented phone channels absent from `pending` and saved
+    /// storage), so `revokePhone()` purges them cleanly.
+    private var phoneRestoreErrors: Set<String> = []
 
     init(hostID: UUID, hostName: @escaping () -> String, transport: any MacCapChannelTransport,
          policy: @escaping () -> MacCapHostPolicy,
@@ -39,8 +43,23 @@ final class MacCapChannels {
     }
 
     private func clearRestoreError(_ name: String, notify: Bool = true) {
+        phoneRestoreErrors.remove(name)
         guard restoreErrors.removeValue(forKey: name) != nil else { return }
         if notify { onRestoreErrorsChange() }
+    }
+
+    /// Suspends active transport channels after `synchronize` throws (e.g.
+    /// corrupt local `UserDefaults` storage) and publishes bounded error stats
+    /// for every channel in `snapshot` so loomd exits `"restoring"`.
+    func failSynchronize(_ snapshot: [MacCapChannelSpec], error: Error) {
+        let hadRestoreErrors = !restoreErrors.isEmpty
+        suspend()
+        let message = MacCapChannelRestorePolicy.synchronizeErrorMessage(for: error)
+        for spec in snapshot {
+            restoreErrors[spec.name] = message
+            if spec.needsPhone { phoneRestoreErrors.insert(spec.name) }
+        }
+        if hadRestoreErrors || !restoreErrors.isEmpty { onRestoreErrorsChange() }
     }
 
     func run(_ request: MacCapRequest) async throws -> [String: Any] {
@@ -112,7 +131,7 @@ final class MacCapChannels {
     func synchronize(_ current: [MacCapChannelSpec]) throws -> MacCapChannelRevokeScope? {
         // Apply the first frame synchronously, before the bridge handles any
         // later live requests. A delayed restore must not overwrite their state.
-        let hadRestoreErrors = !restoreErrors.isEmpty
+        let previousErrors = restoreErrors
         let plan = try service.synchronize(current, policy: policy()) { spec, error in
             if pending[spec.name] != nil { cancelled.insert(spec.name) }
             active[spec.name] = nil
@@ -121,7 +140,12 @@ final class MacCapChannels {
         }
         synchronized = true
         restoreErrors.removeAll()
-        if hadRestoreErrors { onRestoreErrorsChange() }
+        phoneRestoreErrors.removeAll()
+        for spec in plan.unrestorable {
+            restoreErrors[spec.name] = MacCapChannelRestorePolicy.unrestorableErrorMessage
+            if spec.needsPhone { phoneRestoreErrors.insert(spec.name) }
+        }
+        if restoreErrors != previousErrors { onRestoreErrorsChange() }
         restore(plan.restore)
         return plan.revokeScope
     }
@@ -164,6 +188,7 @@ final class MacCapChannels {
                                 canRestore: spec.canRestore(policy: policy()),
                                 alreadyActive: active[spec.name] == spec
                             ) {
+                                if spec.needsPhone { phoneRestoreErrors.insert(spec.name) }
                                 recordRestoreError(spec.name, failure.message)
                             }
                         }
@@ -186,6 +211,7 @@ final class MacCapChannels {
         restoring?.cancel()
         active.removeAll()
         restoreErrors.removeAll()
+        phoneRestoreErrors.removeAll()
         service.suspend(closeTransport: closeTransport)
     }
 
@@ -218,11 +244,13 @@ final class MacCapChannels {
         } catch {
             NSLog("Argo 读取已保存的通道失败（%@），已清空不可读记录：%@", hostName(), error.localizedDescription)
             active.removeAll()
+            phoneRestoreErrors.removeAll()
             if !restoreErrors.isEmpty { restoreErrors.removeAll(); errorsChanged = true }
             service.revoke()
         }
         for name in Set(pendingPhone).union(savedPhone) {
             active[name] = nil
+            phoneRestoreErrors.remove(name)
             if restoreErrors.removeValue(forKey: name) != nil { errorsChanged = true }
             do {
                 try service.close(name)
@@ -230,6 +258,10 @@ final class MacCapChannels {
                 if firstError == nil { firstError = error }
             }
         }
+        for name in phoneRestoreErrors {
+            if restoreErrors.removeValue(forKey: name) != nil { errorsChanged = true }
+        }
+        phoneRestoreErrors.removeAll()
         if errorsChanged { onRestoreErrorsChange() }
         if synchronized {
             do {

@@ -74,7 +74,14 @@ export async function quoteSelection(p) {
   return addQuote(target.id, r.quote);
 }
 
-const focusedTerminal = () => { const p = focusedPane(); return p?.kind === 'terminal' ? p : null; };
+const focusedTerminal = () => {
+  const p = focusedPane();
+  if (typeof document !== 'undefined' && (
+    !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+    || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+  ) && !(p?.floating && document.activeElement?.closest?.('.floating-terminal'))) return null;
+  return p?.kind === 'terminal' ? p : null;
+};
 
 // FT42-02: the same key and command quote from whatever holds the keyboard.
 // A module whose pane can quote (browser.js: the page's selection) adds

@@ -998,6 +998,153 @@ func TestTaskCapConfirmableCheckStaysIndexedAcrossConfirmAndRetry(t *testing.T) 
 	}
 }
 
+func TestCallerAutonomyCapReadOnly(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	taskCapIdx.clear()
+	t.Cleanup(func() { taskCapIdx.clear() })
+	t.Setenv("LOOM_TASK_ID", "")
+	t.Setenv("LOOM_RUN_ID", "")
+
+	writeInteractiveRun := func(id, autonomy string, pid int) {
+		t.Helper()
+		m := model.Manifest{
+			Version: 1, ID: id, Created: time.Now().UTC(), CWD: dir,
+			Profile:  model.Profile{Engine: "claude", Command: "claude", Name: "Claude Code"},
+			Autonomy: autonomy,
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		if pid > 0 {
+			rt := model.Runtime{PID: pid, ProcessStart: ProcessStart(pid), Started: time.Now()}
+			if err := store.Write(id, "runtime.json", rt); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	removeRun := func(id string) {
+		if d, err := store.Dir(id); err == nil {
+			_ = os.RemoveAll(d)
+		}
+	}
+
+	// 1. Unaffiliated caller is uncapped even with unrelated corrupt task & session records.
+	corruptTaskDir, err := taskDir("unrelated-corrupt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(corruptTaskDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptTaskDir, "meta.json"), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptRunDir, err := store.Dir("unrelated-corrupt-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(corruptRunDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptRunDir, "manifest.json"), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	level, from, fromAgent, err := CallerAutonomyCapReadOnly()
+	if err != nil || level != "" || from != "" || fromAgent {
+		t.Fatalf("unaffiliated caller with unrelated corrupt records = (%q, %q, %v, %v), want uncapped", level, from, fromAgent, err)
+	}
+
+	// 2. Claiming the corrupt task via LOOM_TASK_ID fails closed.
+	t.Setenv("LOOM_TASK_ID", "unrelated-corrupt")
+	if _, _, _, err := CallerAutonomyCapReadOnly(); err == nil {
+		t.Fatal("corrupt claimed LOOM_TASK_ID must fail closed")
+	}
+	t.Setenv("LOOM_TASK_ID", "")
+
+	// 3. Restricted interactive Agents via runtime.json (PID/ProcessStart) are capped.
+	for _, wantLevel := range []string{AutonomyReadonly, AutonomyWorkspace, AutonomyShell} {
+		runID := "run-" + wantLevel
+		writeInteractiveRun(runID, wantLevel, os.Getpid())
+		level, from, fromAgent, err := CallerAutonomyCapReadOnly()
+		removeRun(runID)
+		if err != nil || level != wantLevel || from != runID || !fromAgent {
+			t.Fatalf("interactive Agent %s = (%q, %q, %v, %v), want (%q, %q, true, nil)", wantLevel, level, from, fromAgent, err, wantLevel, runID)
+		}
+	}
+
+	// 4. Full-autonomy interactive Agents ("" and "full") remain uncapped.
+	for _, tc := range []struct{ id, aut string }{
+		{"run-full-empty", ""},
+		{"run-full-explicit", AutonomyFull},
+	} {
+		writeInteractiveRun(tc.id, tc.aut, os.Getpid())
+		level, from, fromAgent, err := CallerAutonomyCapReadOnly()
+		removeRun(tc.id)
+		if err != nil || level != "" || from != "" || fromAgent {
+			t.Fatalf("full interactive Agent (%q) = (%q, %q, %v, %v), want uncapped", tc.aut, level, from, fromAgent, err)
+		}
+	}
+
+	// 5. LOOM_RUN_ID narrowing: restricted run caps, nonexistent run ignored, corrupt manifest fails closed.
+	writeInteractiveRun("claimed-shell", AutonomyShell, 0)
+	defer removeRun("claimed-shell")
+	t.Setenv("LOOM_RUN_ID", "claimed-shell")
+	level, from, fromAgent, err = CallerAutonomyCapReadOnly()
+	if err != nil || level != AutonomyShell || from != "claimed-shell" || !fromAgent {
+		t.Fatalf("LOOM_RUN_ID restricted = (%q, %q, %v, %v), want (workspace-shell, claimed-shell, true, nil)", level, from, fromAgent, err)
+	}
+	t.Setenv("LOOM_RUN_ID", "no-such-run")
+	level, from, fromAgent, err = CallerAutonomyCapReadOnly()
+	if err != nil || level != "" || from != "" || fromAgent {
+		t.Fatalf("LOOM_RUN_ID nonexistent = (%q, %q, %v, %v), want uncapped", level, from, fromAgent, err)
+	}
+	t.Setenv("LOOM_RUN_ID", "unrelated-corrupt-run")
+	if _, _, _, err := CallerAutonomyCapReadOnly(); err == nil {
+		t.Fatal("corrupt LOOM_RUN_ID manifest must fail closed")
+	}
+	t.Setenv("LOOM_RUN_ID", "")
+
+	// 6. Full-autonomy task with TaskMeta.Run pointing to a restricted Agent stays capped (by ancestry and by LOOM_TASK_ID).
+	writeTaskRecord(t, TaskMeta{
+		ID: "nested-full-ancestry", ProtocolVersion: TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Profile: "Claude Code",
+		Autonomy: AutonomyFull, Status: TaskRunning, Created: time.Now(),
+		Workdir: dir, Run: "claimed-shell", PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid()),
+	})
+	level, from, fromAgent, err = CallerAutonomyCapReadOnly()
+	if err != nil || level != AutonomyShell || from != "claimed-shell" || !fromAgent {
+		t.Fatalf("nested full task (ancestry) = (%q, %q, %v, %v), want (workspace-shell, claimed-shell, true, nil)", level, from, fromAgent, err)
+	}
+	// Mark done so only LOOM_TASK_ID claims it.
+	doneTask, _ := ReadTask("nested-full-ancestry")
+	doneTask.Status, doneTask.PID = TaskDone, 0
+	if err := writeTask(doneTask); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_TASK_ID", "nested-full-ancestry")
+	level, from, fromAgent, err = CallerAutonomyCapReadOnly()
+	if err != nil || level != AutonomyShell || from != "claimed-shell" || !fromAgent {
+		t.Fatalf("nested full task (LOOM_TASK_ID) = (%q, %q, %v, %v), want (workspace-shell, claimed-shell, true, nil)", level, from, fromAgent, err)
+	}
+
+	// 7. Restricted background task returns fromAgent == false.
+	writeTaskRecord(t, TaskMeta{
+		ID: "bg-ro", ProtocolVersion: TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Profile: "Claude Code",
+		Autonomy: AutonomyReadonly, Status: TaskRunning, Created: time.Now(),
+		Workdir: dir,
+	})
+	t.Setenv("LOOM_TASK_ID", "bg-ro")
+	level, from, fromAgent, err = CallerAutonomyCapReadOnly()
+	if err != nil || level != AutonomyReadonly || from != "bg-ro" || fromAgent {
+		t.Fatalf("restricted background task = (%q, %q, %v, %v), want (readonly, bg-ro, false, nil)", level, from, fromAgent, err)
+	}
+}
+
 // K13: drainQueueFromCheck must use single-shot `task _drain --once` so it
 // immediately drains newly unblocked queued tasks even when another waker holds
 // .drain.lock, and must strip caller identity env vars before spawning.

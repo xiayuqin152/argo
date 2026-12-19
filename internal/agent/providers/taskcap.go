@@ -832,6 +832,7 @@ func callerTaskCapReadOnly() (callerCap, error) {
 	}
 	var level, from string
 	var fromAgent bool
+	var claimedTaskRun string
 	consider := func(l, id string) {
 		if !ValidAutonomy(l) {
 			return
@@ -851,6 +852,7 @@ func callerTaskCapReadOnly() (callerCap, error) {
 		if _, err := taskDir(claimed); err == nil {
 			if t, _, err := readTask(claimed, true, 0); err == nil {
 				consider(t.Autonomy, t.ID)
+				claimedTaskRun = t.Run
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return callerCap{}, err
 			}
@@ -902,12 +904,30 @@ func callerTaskCapReadOnly() (callerCap, error) {
 			}
 		}
 	}
+	if claimedTaskRun != "" && !seenRuns[claimedTaskRun] {
+		seenRuns[claimedTaskRun] = true
+		if err := applyRun(claimedTaskRun, true); err != nil {
+			return callerCap{}, err
+		}
+	}
 	if claimedRun := os.Getenv("LOOM_RUN_ID"); claimedRun != "" && !seenRuns[claimedRun] {
 		if err := applyRun(claimedRun, true); err != nil {
 			return callerCap{}, err
 		}
 	}
 	return callerCap{limit: level, from: from, fromAgent: fromAgent}, nil
+}
+
+// CallerAutonomyCapReadOnly returns the strictest autonomy cap applying to the
+// current process from its background task ancestry/LOOM_TASK_ID and enclosing
+// interactive Agent runs/LOOM_RUN_ID, without migrating metadata or letting an
+// unrelated corrupt task record block unaffiliated callers (BG55-02).
+func CallerAutonomyCapReadOnly() (level, from string, fromAgent bool, err error) {
+	cap, err := callerTaskCapReadOnly()
+	if err != nil {
+		return "", "", false, err
+	}
+	return cap.limit, cap.from, cap.fromAgent, nil
 }
 
 // TaskCapOf is callerTaskCap for another process: pid and its ancestors, and

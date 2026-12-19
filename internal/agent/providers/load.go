@@ -451,6 +451,10 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	}
 	files := fileRevision(m)
 	runtime, runtimeErr := state.readLaunchRuntimeCached(m)
+	hookSince := m.Created
+	if runtimeErr == nil && runtime.Started.After(hookSince) {
+		hookSince = runtime.Started
+	}
 	var exitCutoff time.Time
 	if runtimeErr == nil && runtime.Exited != nil && !runtime.Exited.IsZero() {
 		exitCutoff = runtime.Exited.Add(exitFlushGrace)
@@ -473,7 +477,7 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	state.exitCutoff = exitCutoff
 	switch m.Profile.Engine {
 	case "claude":
-		loadClaude(m, &s, state, ctx)
+		loadClaude(m, &s, state, ctx, hookSince)
 	case "codex":
 		loadCodex(m, &s, state, ctx)
 	}

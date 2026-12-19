@@ -185,13 +185,22 @@ export const openInterruptPicker = () => openAgentPicker({
 
 // ---------- palette ----------
 // The current Agent: the focused pane's, else the only Agent pane on screen.
+const isCenterOccluded = () => typeof document !== 'undefined' && (
+  !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+  || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+);
 export function currentCard() {
-  const fp = focusedPane();
+  const occluded = isCenterOccluded();
+  const rawFp = focusedPane();
+  const fp = occluded
+    ? (rawFp?.floating && typeof document !== 'undefined' && document.activeElement?.closest?.('.floating-terminal') ? rawFp : null)
+    : rawFp;
   const run = fp?.agent?.run;
   if (run) {
     const c = cardOf(run, fp.hostID) || fp.card?.() || null;
     return c ? (c.hostID ? c : { ...c, hostID: fp.hostID }) : null;
   }
+  if (occluded) return null;
   const shown = allPanes().filter((p) => p.agent?.run && visiblePane(p.key));
   if (shown.length !== 1) return null;
   const c = cardOf(shown[0].agent.run, shown[0].hostID);

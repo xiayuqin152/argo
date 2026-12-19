@@ -682,12 +682,42 @@ final class BrowserDialogAndHandbackWiringTests: XCTestCase {
         XCTAssertLessThan(stageIdx, fulfillCall)
         XCTAssertLessThan(fulfillCall, chooserHanded, "chooser path marks handedToWebKit only after fulfillChooser succeeds")
 
-        let armCall = try XCTUnwrap(upload.range(of: "let upload = tabs.armUpload(tab: id, urls: urls)")).lowerBound
+        let armCall = try XCTUnwrap(upload.range(of: "let upload = try tabs.armUpload(tab: id, urls: urls)")).lowerBound
         let assignArmed = try XCTUnwrap(upload[armCall...].range(of: "armed = upload")).lowerBound
         let outcomeCheck = try XCTUnwrap(upload[assignArmed...].range(of: "guard outcome.isEmpty else")).lowerBound
         let armedHanded = try XCTUnwrap(upload[outcomeCheck...].range(of: "handedToWebKit = true")).lowerBound
         XCTAssertLessThan(armCall, assignArmed)
         XCTAssertLessThan(outcomeCheck, armedHanded)
+    }
+
+    func testConcurrentSameTabUploadIsRejectedBeforeStagingAndAtArmUpload() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        XCTAssertTrue(tabs.contains("private var uploadReservations = BrowserUploadReservations()"))
+
+        let begin = try LoomSource.slice(tabs, from: "func beginUpload(", to: "func stageUpload(")
+        XCTAssertTrue(begin.contains("guard armedUploads[tab] == nil else { throw BrowserUploadReservations.busyError }"), begin)
+        XCTAssertTrue(begin.contains("return try uploadReservations.reserve(tab)"), begin)
+        XCTAssertTrue(begin.contains("uploadReservations.release(tab, token: token)"), begin)
+
+        // stageUpload itself must stay free of Agent uploadReservations so remoteChooserAnswer works normally.
+        let stage = try LoomSource.slice(tabs, from: "func stageUpload(", to: "func armUpload(")
+        XCTAssertFalse(stage.contains("uploadReservations"), "remoteChooserAnswer shares stageUpload without Agent upload reservation")
+
+        let arm = try LoomSource.slice(tabs, from: "func armUpload(", to: "func discardStagedUpload(")
+        XCTAssertTrue(arm.contains("func armUpload(tab: String, urls: [URL]) throws -> BrowserArmedUpload"), arm)
+        XCTAssertTrue(arm.contains("guard armedUploads[tab] == nil else { throw BrowserUploadReservations.busyError }"), arm)
+        XCTAssertTrue(arm.contains("if armedUploads[tab] === armed { armedUploads[tab] = nil }"), arm)
+
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let upload = try LoomSource.slice(auto, from: "private func upload(", to: "// MARK: Drag")
+        let beginIdx = try XCTUnwrap(upload.range(of: "let reservation = try tabs.beginUpload(tab: id)")).lowerBound
+        let stageIdx = try XCTUnwrap(upload.range(of: "let (dir, urls) = try await tabs.stageUpload(")).lowerBound
+        XCTAssertLessThan(beginIdx, stageIdx, "per-tab upload reservation must be acquired before stageUpload downloads files")
+
+        let deferSlice = try LoomSource.slice(upload, from: "defer {", to: "try check(view)")
+        let disarmIdx = try XCTUnwrap(deferSlice.range(of: "if let armed { tabs.disarmUpload(tab: id, armed) }")).lowerBound
+        let endIdx = try XCTUnwrap(deferSlice.range(of: "tabs.endUpload(tab: id, token: reservation)")).lowerBound
+        XCTAssertLessThan(disarmIdx, endIdx, "defer must disarm armedUploads before releasing the per-tab reservation")
     }
 
     func testClosedTabAgentDownloadUploadsWithCapturedWorkspaceAndForwardsTerminalErrors() throws {

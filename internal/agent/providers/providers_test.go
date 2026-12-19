@@ -1304,7 +1304,7 @@ func TestClaudeSubDirCachingAndBatchedTasks(t *testing.T) {
 
 	// First load with empty subagents dir: c.subFiles must be non-nil empty slice.
 	s1 := model.Snapshot{Agents: []model.Agent{{ID: rootID, Name: "Lead", Kind: "claude"}}}
-	loadClaude(m, &s1, &state, nil)
+	loadClaude(m, &s1, &state, nil, m.Created)
 	if state.claude == nil || state.claude.subFiles == nil || len(state.claude.subFiles) != 0 {
 		t.Fatalf("empty subagents dir not cached as non-nil slice: %#v", state.claude.subFiles)
 	}
@@ -1317,7 +1317,7 @@ func TestClaudeSubDirCachingAndBatchedTasks(t *testing.T) {
 		t.Fatal(err)
 	}
 	s2 := model.Snapshot{Agents: []model.Agent{{ID: rootID, Name: "Lead", Kind: "claude"}}}
-	loadClaude(m, &s2, &state, nil)
+	loadClaude(m, &s2, &state, nil, m.Created)
 	if len(state.claude.subFiles) != 1 || agentByID(&s2, "sub1") == nil {
 		t.Fatalf("sub1 not discovered after dir change: subFiles=%v agents=%+v", state.claude.subFiles, s2.Agents)
 	}

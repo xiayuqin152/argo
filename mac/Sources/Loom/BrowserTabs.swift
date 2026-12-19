@@ -271,6 +271,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// and keys (BG5-01 dialog/chooser/download routing).
     private var actors = BrowserTabActors()
     private var armedUploads: [String: BrowserArmedUpload] = [:]
+    private var uploadReservations = BrowserUploadReservations()
     private let grantPrompts = BrowserGrantPromptModel()
     private var grantBanner: NSHostingView<BrowserGrantBanner>?
     /// Private staging directories of `upload`, removed with their tab.
@@ -666,6 +667,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         sleepCovers.removeAll()
         for armed in armedUploads.values where armed.outcome == nil { armed.outcome = "浏览器窗口已关闭" }
         armedUploads.removeAll()
+        uploadReservations.clearAll()
         for id in Array(uploadDirs.keys) { removeUploadDirs(for: id) }
         overlayRects = []; overlayFocus = BrowserOverlayFocus()
         downloads?.close(); downloads = nil
@@ -771,7 +773,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             forgetTabState(id)
             takeoverReleases.forget(id)
         }
-        for id in Set(uploadDirs.keys).union(sleepCovers.keys).union(armedUploads.keys)
+        for id in Set(uploadDirs.keys).union(sleepCovers.keys).union(armedUploads.keys).union(uploadReservations.tabs)
         where (!incoming.contains(id) && !pendingOpens.contains(id) || groupClosures.contains(id)) && views[id] == nil {
             forgetTabState(id)
         }
@@ -1226,6 +1228,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if let armed = armedUploads.removeValue(forKey: view.tabID), armed.outcome == nil {
             armed.outcome = "标签已关闭"
         }
+        uploadReservations.forget(view.tabID)
         removeUploadDirs(for: view.tabID)
         actors.forget(view.tabID)
         crashNotes.forget(view.tabID)
@@ -1276,6 +1279,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if let armed = armedUploads.removeValue(forKey: id), armed.outcome == nil {
             armed.outcome = "标签已关闭"
         }
+        uploadReservations.forget(id)
         removeUploadDirs(for: id)
         let hadHistory = history.hasEntries(id)
         history.clear(id)
@@ -2191,6 +2195,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             renderHeld: view.reveal.active,
             downloading: downloads?.running(tab: id) == true,
             dialogOpen: view.modals > 0 || dialogs.pending(id) != nil || armedUploads[id] != nil
+                || uploadReservations.isReserved(id)
                 || remoteChoosers.values.contains { $0.tab == id },
             recording: userObserved.contains(id),
             unsaved: unsaved)
@@ -4146,6 +4151,15 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         resume(d, .files(urls))
     }
 
+    func beginUpload(tab: String) throws -> UUID {
+        guard armedUploads[tab] == nil else { throw BrowserUploadReservations.busyError }
+        return try uploadReservations.reserve(tab)
+    }
+
+    func endUpload(tab: String, token: UUID) {
+        uploadReservations.release(tab, token: token)
+    }
+
     /// Downloads `upload` files from the dev machine through the managed
     /// /api/download path into a private directory kept until the tab closes
     /// (the page reads the files when it submits).
@@ -4186,7 +4200,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         return (dir, urls)
     }
 
-    func armUpload(tab: String, urls: [URL]) -> BrowserArmedUpload {
+    func armUpload(tab: String, urls: [URL]) throws -> BrowserArmedUpload {
+        guard armedUploads[tab] == nil else { throw BrowserUploadReservations.busyError }
         let armed = BrowserArmedUpload(urls: urls)
         armedUploads[tab] = armed
         return armed

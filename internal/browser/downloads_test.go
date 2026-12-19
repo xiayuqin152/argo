@@ -936,3 +936,168 @@ func TestAgentDownloadConcurrentDuplicatePOSTRejected(t *testing.T) {
 		t.Fatalf("completed record clobbered: %+v", got)
 	}
 }
+
+// A 0-byte upload has reserved[ws] == 0 while uploading; BackupData must still
+// refuse while inFlight[ws] > 0 so storeDownload cannot recreate a deleted
+// workspace's download directory and break RestoreData. Also verifies that a
+// download arriving after workspace deletion is rejected by opts.Workspace and
+// never recreates the directory.
+func TestDownloadBackupRefusesDuringZeroByteUploadAndPostDeleteRejected(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	var deleted atomic.Bool
+	e := newBrokerEnvWith(t, func(opts *Options) {
+		opts.Workspace = func(ws string) error {
+			if ws == "w1" && !deleted.Load() {
+				return nil
+			}
+			return os.ErrNotExist
+		}
+	})
+	f := e.dial(t)
+	t.Cleanup(func() { f.conn.CloseNow() })
+	e.waitReady(t, f)
+	f.grant("w1")
+	tab, _ := sessionOpenPage(t, e, f, mustCaller("w1", "r1"), "https://a.test/", false)
+	dir, err := paths.BrowserDownloads("w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an earlier download so <downloads>/w1 already exists on disk.
+	if status, out := e.postDownload(t, f.epoch, tab.ID, "d1", "prior.txt", "prior", nil); status != http.StatusOK {
+		t.Fatalf("prior download: %d %+v", status, out)
+	}
+
+	// Hold dlSaveMu so a 0-byte receiveDownload pauses deterministically between
+	// h.mu.Unlock() (inFlight["w1"] == 1, reserved["w1"] == 0) and storeDownload().
+	e.h.dlSaveMu.Lock()
+	done := make(chan int, 1)
+	go func() {
+		status, _ := e.postDownload(t, f.epoch, tab.ID, "d2", "empty.txt", "", nil)
+		done <- status
+	}()
+	waitFor(t, func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		return e.h.dl.inFlight["w1"] == 1 && e.h.dl.reserved["w1"] == 0
+	})
+
+	backup := t.TempDir()
+	if err := e.h.BackupData("w1", backup, "b1"); err == nil || !strings.Contains(err.Error(), "还有 Agent 下载没有完成") {
+		e.h.dlSaveMu.Unlock()
+		t.Fatalf("BackupData during 0-byte upload = %v, want in-flight refusal", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, tab.ID, "prior.txt")); err != nil {
+		e.h.dlSaveMu.Unlock()
+		t.Fatalf("BackupData moved downloads despite refusal: %v", err)
+	}
+
+	e.h.dlSaveMu.Unlock()
+	select {
+	case st := <-done:
+		if st != http.StatusOK {
+			t.Fatalf("0-byte upload status = %d, want 200", st)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("0-byte upload did not finish after dlSaveMu released")
+	}
+	e.h.mu.Lock()
+	inFlightAfter := e.h.dl.inFlight["w1"]
+	_, inFlightPresent := e.h.dl.inFlight["w1"]
+	e.h.mu.Unlock()
+	if inFlightAfter != 0 || inFlightPresent {
+		t.Fatalf("inFlight after completion = %d (present=%v), want 0/absent", inFlightAfter, inFlightPresent)
+	}
+	if info, err := os.Stat(filepath.Join(dir, tab.ID, "empty.txt")); err != nil || info.Size() != 0 {
+		t.Fatalf("empty.txt stat: info=%v err=%v", info, err)
+	}
+
+	// Now BackupData succeeds cleanly.
+	deleted.Store(true)
+	if err := e.h.BackupData("w1", backup, "b1"); err != nil {
+		t.Fatalf("BackupData after upload completed: %v", err)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("downloads dir still exists after BackupData: %v", err)
+	}
+
+	// Post-deletion uploads (0-byte or non-empty) must be rejected without
+	// recreating <downloads>/w1, leaving RestoreData intact.
+	for _, tc := range []struct {
+		id, name, body string
+	}{
+		{"d3", "late-empty.txt", ""},
+		{"d4", "late-data.txt", "hello"},
+	} {
+		status, out := e.postDownload(t, f.epoch, tab.ID, tc.id, tc.name, tc.body, nil)
+		if status != http.StatusNotFound || out["code"] != "workspace_not_found" {
+			t.Fatalf("post-delete upload %s: status=%d body=%+v, want 404 workspace_not_found", tc.id, status, out)
+		}
+		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+			t.Fatalf("post-delete upload %s recreated downloads dir: %v", tc.id, err)
+		}
+	}
+
+	deleted.Store(false)
+	if err := e.h.RestoreData("w1", backup); err != nil {
+		t.Fatalf("RestoreData failed: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, tab.ID, "prior.txt")); err != nil || string(b) != "prior" {
+		t.Fatalf("restored prior.txt: %q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, tab.ID, "empty.txt")); err != nil || len(b) != 0 {
+		t.Fatalf("restored empty.txt: %q %v", b, err)
+	}
+}
+
+// Ring-buffer eviction past maxDownloadRecords (200) must neither lose track of
+// inFlight[ws] in BackupData nor falsely abort a legitimate slow upload.
+func TestDownloadBackupRefusesEvictedActiveUpload(t *testing.T) {
+	e, f, tab, dir := downloadEnv(t)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const part1, part2 = "slow-", "upload"
+	pw, resCh := e.startStreamingDownload(t, f.epoch, tab.ID, "d1", "slow.bin", int64(len(part1+part2)))
+	if _, err := pw.Write([]byte(part1)); err != nil {
+		t.Fatalf("write part1: %v", err)
+	}
+	waitFor(t, func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		return e.h.dl.inFlight["w1"] == 1
+	})
+
+	// Evict d1 from h.dl.list["w1"] and h.dl.byKey by noting > maxDownloadRecords newer downloads.
+	e.h.mu.Lock()
+	for i := 2; i <= maxDownloadRecords+5; i++ {
+		e.h.noteDownloadLocked("w1", tab.ID, fmt.Sprintf("%s/d%d", f.epoch, i), "r1", fmt.Sprintf("f%d.txt", i))
+	}
+	evicted := e.h.dl.byKey[f.epoch+"/d1"] == nil
+	e.h.dl.reserved["w1"] = 0 // isolate inFlight check even without reserved bytes
+	e.h.mu.Unlock()
+	if !evicted {
+		t.Fatal("expected d1 to be evicted from byKey")
+	}
+
+	if err := e.h.BackupData("w1", t.TempDir(), "b1"); err == nil || !strings.Contains(err.Error(), "还有 Agent 下载没有完成") {
+		t.Fatalf("BackupData while evicted upload active = %v, want refusal", err)
+	}
+
+	e.h.mu.Lock()
+	e.h.dl.reserved["w1"] = int64(len(part1 + part2))
+	e.h.mu.Unlock()
+	if _, err := pw.Write([]byte(part2)); err != nil {
+		t.Fatalf("write part2: %v", err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatalf("close pipe: %v", err)
+	}
+	res := <-resCh
+	if res.err != nil || res.status != http.StatusOK {
+		t.Fatalf("evicted slow upload: status=%d body=%+v err=%v, want 200", res.status, res.body, res.err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, tab.ID, "slow.bin")); err != nil || string(b) != part1+part2 {
+		t.Fatalf("stored slow.bin: %q %v", b, err)
+	}
+}

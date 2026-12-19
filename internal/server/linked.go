@@ -1012,9 +1012,9 @@ func (l *linkedWorktrees) list(ctx context.Context, common string) (*linkedRepo,
 	merged := map[string]bool{}
 	baseName, baseCommit, err := worktrees.RepoBase(ctx, common)
 	if err == nil && baseCommit != "" {
-		if out, err := gitx.Run(ctx, common, nil, "for-each-ref", "--merged="+baseCommit, "--format=%(refname:short)", "refs/heads/"); err == nil {
-			for _, b := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-				if b != "" {
+		if out, err := gitx.Run(ctx, common, nil, "for-each-ref", "--merged="+baseCommit, "--format=%(refname)", "refs/heads/"); err == nil {
+			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+				if b, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "refs/heads/"); ok && b != "" {
 					merged[b] = true
 				}
 			}

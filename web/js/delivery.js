@@ -2027,8 +2027,16 @@ register('agentScreenshot', {
 addPaneMenuItem((pane) => (pane.agent && pane.info.alive && inNativeShell()
   ? { label: '截图发给这个 Agent…', icon: 'pick', onClick: () => screenshotToAgent(pane.id, pane.hostID) } : null));
 function focusedAgentPane() {
-  const fp = typeof focusedPane === 'function' ? focusedPane() : null;
+  const occluded = typeof document !== 'undefined' && (
+    !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+    || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+  );
+  const rawFp = typeof focusedPane === 'function' ? focusedPane() : null;
+  const fp = occluded
+    ? (rawFp?.floating && typeof document !== 'undefined' && document.activeElement?.closest?.('.floating-terminal') ? rawFp : null)
+    : rawFp;
   if (fp?.kind === 'terminal' && fp.agent && fp.info?.alive !== false) return fp;
+  if (occluded) return null;
   const t = targetTerminal(app.ui.ctx);
   const p = t && paneOf(t.id);
   return p?.agent ? p : null;

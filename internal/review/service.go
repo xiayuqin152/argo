@@ -235,7 +235,7 @@ func fileLines(ctx context.Context, ws workspace.Workspace, repo, ref, path stri
 			return nil, err
 		}
 	} else {
-		sha, err := commitOf(ctx, repo, ref)
+		sha, err := commitOfBranchOrRef(ctx, repo, ref)
 		if err != nil {
 			return nil, err
 		}
@@ -270,7 +270,7 @@ func (s *Service) createNote(ctx context.Context, ws workspace.Workspace, repo s
 	// A note for an MR keeps the commit its lines are on (RP-4): a symbolic
 	// ref resolved at publish time could name another version.
 	if in.MR != "" && in.Ref != "" {
-		sha, err := commitOf(ctx, repo, in.Ref)
+		sha, err := commitOfBranchOrRef(ctx, repo, in.Ref)
 		if err != nil {
 			return Note{}, err
 		}
@@ -599,7 +599,7 @@ func blobsOf(ctx context.Context, ws workspace.Workspace, repo, ref string, path
 	var sha string
 	if ref != "" {
 		var err error
-		if sha, err = commitOf(ctx, repo, ref); err != nil {
+		if sha, err = commitOfBranchOrRef(ctx, repo, ref); err != nil {
 			return out
 		}
 	}
@@ -613,7 +613,11 @@ func blobsOf(ctx context.Context, ws workspace.Workspace, repo, ref string, path
 			continue
 		}
 		if strings.ContainsAny(p, "\n\r") {
-			if b, err := blobOf(ctx, ws, repo, ref, p); err == nil {
+			r := ref
+			if sha != "" {
+				r = sha
+			}
+			if b, err := blobOf(ctx, ws, repo, r, p); err == nil {
 				out[p] = b
 			}
 			continue
@@ -772,7 +776,7 @@ func blobOf(ctx context.Context, ws workspace.Workspace, repo, ref, path string)
 		return "", err
 	}
 	if ref != "" {
-		sha, err := commitOf(ctx, repo, ref)
+		sha, err := commitOfBranchOrRef(ctx, repo, ref)
 		if err != nil {
 			return "", err
 		}
@@ -969,7 +973,7 @@ func (c *mrCheckCache) commitOf(ctx context.Context, repo, ref string) (string, 
 			return sha, nil
 		}
 	}
-	sha, err := commitOf(ctx, repo, ref)
+	sha, err := commitOfBranchOrRef(ctx, repo, ref)
 	if err != nil {
 		return "", err
 	}

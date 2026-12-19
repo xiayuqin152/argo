@@ -632,6 +632,17 @@ final class BrowserAutomation {
     private func upload(_ r: BrowserRequest, id: String, view: LoomBrowserView, workspace: String) async throws -> Any {
         let files = try BrowserUploadFile.parse(r.args["files"])
         guard let transfer else { throw BrowserError("failed", "本地文件传输连接不可用") }
+        let reservation = try tabs.beginUpload(tab: id)
+        var stagedDir: URL?
+        var handedToWebKit = false
+        var armed: BrowserArmedUpload?
+        defer {
+            if let armed { tabs.disarmUpload(tab: id, armed) }
+            if !handedToWebKit && armed?.outcome != "" {
+                if let dir = stagedDir { tabs.discardStagedUpload(tab: id, dir: dir) }
+            }
+            tabs.endUpload(tab: id, token: reservation)
+        }
         let chooser = tabs.pendingDialog(id).map { $0.kind == "file" } ?? false
         let target = BrowserTarget.from(r)
         guard chooser || target != nil else {
@@ -639,14 +650,7 @@ final class BrowserAutomation {
         }
         if let target, case .point = target { throw BrowserError.badArgs("upload 只接受元素引用（如 @e12）") }
         let (dir, urls) = try await tabs.stageUpload(tab: id, files: files, ws: workspace, endpoint: transfer)
-        var handedToWebKit = false
-        var armed: BrowserArmedUpload?
-        defer {
-            if let armed { tabs.disarmUpload(tab: id, armed) }
-            if !handedToWebKit && armed?.outcome != "" {
-                tabs.discardStagedUpload(tab: id, dir: dir)
-            }
-        }
+        stagedDir = dir
         try check(view)
         let names = files.map(\.name)
         if chooser {
@@ -657,7 +661,7 @@ final class BrowserAutomation {
         guard case .ref(let raw)? = target else { throw BrowserError.badArgs("upload 需要元素引用（如 @e12）") }
         let f = frames(view)
         let (t, ref) = try f.route(raw)
-        let upload = tabs.armUpload(tab: id, urls: urls)
+        let upload = try tabs.armUpload(tab: id, urls: urls)
         armed = upload
         let how = try await f.refCall(t, ref: ref, "return __loomAgent.chooseFile(ref, count)", ["ref": ref, "count": urls.count]) as? [String: Any]
         let method = how?["method"] as? String ?? "click"
