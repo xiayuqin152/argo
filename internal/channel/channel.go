@@ -487,32 +487,37 @@ func CheckMacTarget(t string) error {
 // and serves connections only once the Mac agreed. Opening the same spec
 // again returns the open channel.
 func (m *Manager) Open(ctx context.Context, s Spec) (Info, error) {
+	info, _, err := m.openWithLive(ctx, s)
+	return info, err
+}
+
+func (m *Manager) openWithLive(ctx context.Context, s Spec) (Info, *live, error) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	return m.openLocked(ctx, s, nil, nil)
 }
 
-func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision, prepared net.Listener) (Info, error) {
+func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision, prepared net.Listener) (Info, *live, error) {
 	defer func() {
 		if prepared != nil {
 			prepared.Close()
 		}
 	}()
 	if err := CheckSpec(s); err != nil {
-		return Info{}, err
+		return Info{}, nil, err
 	}
 	m.mu.Lock()
 	if revision != nil && m.editRevoked(*revision) {
 		m.mu.Unlock()
-		return Info{}, control.Disconnected("通道授权已撤销")
+		return Info{}, nil, control.Disconnected("通道授权已撤销")
 	}
 	if m.closed {
 		m.mu.Unlock()
-		return Info{}, errors.New("Argo 正在停止")
+		return Info{}, nil, errors.New("Argo 正在停止")
 	}
 	if m.foreignNames[s.Name] {
 		m.mu.Unlock()
-		return Info{}, usage("通道名 %s 已被更新版本的 Argo 保存的通道使用，换一个名称", s.Name)
+		return Info{}, nil, usage("通道名 %s 已被更新版本的 Argo 保存的通道使用，换一个名称", s.Name)
 	}
 	if l, ok := m.open[s.Name]; ok {
 		info := m.snapshot(l)
@@ -525,11 +530,11 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 		}
 		if info.Spec == s && info.Error == "" {
 			if m.opts.Connected != nil && !m.opts.Connected() {
-				return Info{}, control.Disconnected("通道")
+				return Info{}, nil, control.Disconnected("通道")
 			}
 			if info.State != "ready" {
 				if m.opts.Mac == nil {
-					return Info{}, control.Disconnected("通道")
+					return Info{}, nil, control.Disconnected("通道")
 				}
 				reopen, cancel := context.WithTimeout(ctx, announceWait)
 				defer cancel()
@@ -540,11 +545,11 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 				m.mu.Lock()
 				if m.closed {
 					m.mu.Unlock()
-					return Info{}, errors.New("Argo 正在停止")
+					return Info{}, nil, errors.New("Argo 正在停止")
 				}
 				if m.open[s.Name] != l {
 					m.mu.Unlock()
-					return Info{}, control.Disconnected("通道授权已撤销")
+					return Info{}, nil, control.Disconnected("通道授权已撤销")
 				}
 				l.cancel = revokeCancel
 				m.mu.Unlock()
@@ -574,17 +579,17 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 					m.mu.Unlock()
 					rollbackRevoked()
 					if closed {
-						return Info{}, errors.New("Argo 正在停止")
+						return Info{}, nil, errors.New("Argo 正在停止")
 					}
 					if revoked {
-						return Info{}, control.Disconnected("通道授权已撤销")
+						return Info{}, nil, control.Disconnected("通道授权已撤销")
 					}
-					return Info{}, err
+					return Info{}, nil, err
 				}
 				m.mu.Lock()
 				if m.closed {
 					m.mu.Unlock()
-					return Info{}, errors.New("Argo 正在停止")
+					return Info{}, nil, errors.New("Argo 正在停止")
 				}
 				if m.open[s.Name] != l || revokeCtx.Err() != nil {
 					needClose := m.open[s.Name] != l
@@ -594,22 +599,22 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 						_ = m.opts.Mac.Request(rbCtx, "channel.close", map[string]string{"name": s.Name})
 						rbCancel()
 					}
-					return Info{}, control.Disconnected("通道授权已撤销")
+					return Info{}, nil, control.Disconnected("通道授权已撤销")
 				}
 				m.setOpenedStateLocked(l, reopenEpoch)
 				info = m.snapshot(l)
 				m.mu.Unlock()
 				if err := ctx.Err(); err != nil {
-					return Info{}, err
+					return Info{}, nil, err
 				}
 			}
-			return info, nil
+			return info, nil, nil
 		}
-		return Info{}, usage("通道 %s 已存在（%s）；先 argo channel close %s", s.Name, describe(info.Spec), s.Name)
+		return Info{}, nil, usage("通道 %s 已存在（%s）；先 argo channel close %s", s.Name, describe(info.Spec), s.Name)
 	}
 	if len(m.open) >= maxChannels {
 		m.mu.Unlock()
-		return Info{}, usage("最多同时开 %d 条通道", maxChannels)
+		return Info{}, nil, usage("最多同时开 %d 条通道", maxChannels)
 	}
 	l := &live{info: Info{Spec: s, Created: time.Now().UTC(), State: "opening"}, opening: true, conns: map[net.Conn]struct{}{}, stop: make(chan struct{}), preparedTCP: prepared}
 	prepared = nil
@@ -620,7 +625,7 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	m.mu.Unlock()
 	announced := false
 	saveAttempted := false
-	fail := func(err error) (Info, error) {
+	fail := func(err error) (Info, *live, error) {
 		m.mu.Lock()
 		closed := m.closed
 		l.opening = false
@@ -641,7 +646,7 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 			}
 			cancel()
 		}
-		return Info{}, err
+		return Info{}, nil, err
 	}
 	if err := paths.PrivateDir(m.opts.Dir); err != nil {
 		return fail(err)
@@ -702,7 +707,7 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	m.serve(l)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.snapshot(l), nil
+	return m.snapshot(l), l, nil
 }
 
 func (m *Manager) setOpenedStateLocked(l *live, openEpoch uint64) {
@@ -761,6 +766,39 @@ func (m *Manager) Close(ctx context.Context, name string) error {
 		cancel()
 	}
 	return saveErr
+}
+
+// rollbackCreated closes a newly created channel instance on setup failure
+// without affecting pre-existing or concurrently replaced channels, and skips
+// local removal and Mac RPCs once shutdown has begun.
+func (m *Manager) rollbackCreated(ctx context.Context, name string, created *live) bool {
+	if created == nil {
+		return false
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.mu.Lock()
+	if m.closed || m.open[name] != created {
+		m.mu.Unlock()
+		return false
+	}
+	delete(m.open, name)
+	m.mu.Unlock()
+	m.unbind(created)
+	if err := m.save(); err != nil {
+		log.Printf("channel %q: saving rollback: %v", name, err)
+	}
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if !closed && m.opts.Mac != nil {
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		if err := m.opts.Mac.Request(rbCtx, "channel.close", map[string]string{"name": name}); err != nil {
+			log.Printf("channel %q: telling the Mac: %v", name, err)
+		}
+		cancel()
+	}
+	return true
 }
 
 // errNoChannel is Close's cause for a name that is not open.
@@ -1042,23 +1080,23 @@ func (m *Manager) handle(l *live, c net.Conn) {
 	switch s.Kind {
 	case FromMac, HDC:
 		if targetPort(s.Target) == 5037 {
-			proxyADB(c, func() (io.ReadWriteCloser, error) { return m.reverse(ctx, s.Name) })
+			proxyADB(c, func() (io.ReadWriteCloser, error) { return m.reverseLive(ctx, l, s.Name) })
 			return
 		}
-		up, err := m.reverse(ctx, s.Name)
+		up, err := m.reverseLive(ctx, l, s.Name)
 		if err != nil {
 			return
 		}
 		pipeContext(ctx, c, up)
 	case USBMux:
-		proxyUSBMux(ctx, c, func(callCtx context.Context) (io.ReadWriteCloser, error) { return m.reverse(callCtx, s.Name) }, func(callCtx context.Context, id string) error {
+		proxyUSBMux(ctx, c, func(callCtx context.Context) (io.ReadWriteCloser, error) { return m.reverseLive(callCtx, l, s.Name) }, func(callCtx context.Context, id string) error {
 			if m.opts.Mac == nil {
 				return control.Disconnected("配对记录授权")
 			}
 			return m.opts.Mac.Request(callCtx, "device.pair-record", map[string]string{"pairRecordID": id})
 		})
 	case ADB:
-		proxyADB(c, func() (io.ReadWriteCloser, error) { return m.reverse(ctx, s.Name) })
+		proxyADB(c, func() (io.ReadWriteCloser, error) { return m.reverseLive(ctx, l, s.Name) })
 	case Phone:
 		up, err := m.phoneStream(ctx, s)
 		if err != nil {
@@ -1068,32 +1106,91 @@ func (m *Manager) handle(l *live, c net.Conn) {
 	}
 }
 
+func liveStopped(l *live) bool {
+	if l == nil || l.stop == nil {
+		return false
+	}
+	select {
+	case <-l.stop:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *Manager) reverse(ctx context.Context, name string) (io.ReadWriteCloser, error) {
+	m.mu.Lock()
+	orig := m.open[name]
+	m.mu.Unlock()
+	return m.reverseLive(ctx, orig, name)
+}
+
+func (m *Manager) reverseLive(ctx context.Context, orig *live, name string) (io.ReadWriteCloser, error) {
 	lifetime := ctx
 	if m.opts.Reverse == nil {
 		return nil, errNoReverse
 	}
+	if err := lifetime.Err(); err != nil {
+		return nil, err
+	}
+	var (
+		hasEpoch   bool
+		startEpoch uint64
+		startLive  bool
+	)
+	m.mu.Lock()
+	if m.closed || liveStopped(orig) || (orig != nil && m.open[name] != nil && m.open[name] != orig) {
+		m.mu.Unlock()
+		return nil, context.Canceled
+	}
+	registered := orig != nil && m.open[name] == orig
+	if em, ok := m.opts.Mac.(hostEpochMac); ok {
+		startEpoch, startLive = em.CurrentHostEpoch()
+		hasEpoch = true
+	}
+	m.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, reverseWait)
 	defer cancel()
 	up, err := m.opts.Reverse.OpenReverse(ctx, name)
 	m.mu.Lock()
-	l := m.open[name]
-	if l != nil {
-		if err != nil {
-			l.info.LastError = err.Error()
-			l.info.State = "error"
-		} else {
-			l.info.LastError = ""
-			l.info.State = "ready"
+	sameLive := orig != nil && m.open[name] == orig
+	stale := m.closed || lifetime.Err() != nil || liveStopped(orig) || (registered && !sameLive) || (m.open[name] != nil && m.open[name] != orig)
+	if sameLive && !stale && !orig.opening {
+		allowState := true
+		var curEpoch uint64
+		if hasEpoch {
+			em := m.opts.Mac.(hostEpochMac)
+			var curLive bool
+			curEpoch, curLive = em.CurrentHostEpoch()
+			allowState = startLive && curLive && curEpoch == startEpoch && orig.stateEpoch <= curEpoch
+		}
+		if allowState {
+			if err != nil {
+				orig.info.LastError = err.Error()
+				orig.info.State = "error"
+			} else {
+				orig.info.LastError = ""
+				orig.info.State = "ready"
+			}
+			if hasEpoch {
+				orig.stateEpoch = curEpoch
+			}
 		}
 	}
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	if stale {
+		up.Close()
+		if lifetime.Err() != nil {
+			return nil, lifetime.Err()
+		}
+		return nil, context.Canceled
+	}
 	stream := up
-	if l != nil {
-		stream = &meteredStream{ReadWriteCloser: up, in: &l.bytesIn, out: &l.bytesOut}
+	if sameLive {
+		stream = &meteredStream{ReadWriteCloser: up, in: &orig.bytesIn, out: &orig.bytesOut}
 	}
 	return &managedStream{ReadWriteCloser: stream, stop: context.AfterFunc(lifetime, func() { up.Close() })}, nil
 }

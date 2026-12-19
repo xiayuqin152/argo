@@ -138,7 +138,7 @@ func (m *Manager) Update(ctx context.Context, name string, s Spec) (Info, error)
 	m.unbind(old)
 	reserved := prepared
 	prepared = nil
-	info, err := m.openLocked(ctx, s, &revision, reserved)
+	info, _, err := m.openLocked(ctx, s, &revision, reserved)
 	if err == nil {
 		return info, nil
 	}
@@ -150,7 +150,7 @@ func (m *Manager) Update(ctx context.Context, name string, s Spec) (Info, error)
 	}
 	rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), announceWait)
 	defer cancel()
-	if _, restoreErr := m.openLocked(rollback, original.Spec, &revision, nil); restoreErr != nil {
+	if _, _, restoreErr := m.openLocked(rollback, original.Spec, &revision, nil); restoreErr != nil {
 		m.mu.Lock()
 		stop := m.closed || m.editRevoked(revision)
 		m.mu.Unlock()

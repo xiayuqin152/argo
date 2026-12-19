@@ -748,12 +748,12 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 	// used longest ago, and a group whose current page is gone moves its most
 	// recently used one, instead of opening more pages.
 	reason := ""
-	if tab == "" && !c.User {
+	if !c.User {
 		if fresh {
 			if t, why := h.navTargetLocked(c, true); t != nil {
-				tab, fresh, reason = t.ID, false, why
+				tab, fresh, explicitTab, reason = t.ID, false, false, why
 			}
-		} else if g != nil && h.findLocked(g.Current) == nil {
+		} else if tab == "" && g != nil && h.findLocked(g.Current) == nil {
 			if t := h.mostRecentLocked(h.ownPagesLocked(c)); t != nil {
 				tab = t.ID
 			}
