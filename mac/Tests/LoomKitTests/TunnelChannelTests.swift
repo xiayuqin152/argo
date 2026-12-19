@@ -325,6 +325,63 @@ final class TunnelChannelTests: XCTestCase {
             // Expected.
         }
     }
+
+    func testPortRefusalRecordsErrorStatWithoutOverwritingLiveChannelConflicts() throws {
+        let queue = DispatchQueue(label: "loom.test.channels.refusal")
+        let ports = ArgoLocalPorts()
+        let hostA = UUID(), hostB = UUID()
+        XCTAssertTrue(ports.claim(41001, .init(host: hostB, hostName: "other", service: "页面隧道")))
+        let channels = TunnelChannels(queue: queue, host: hostA, hostName: "dev", ports: ports,
+                                      open: { _, _, _, done in done(.failure(.protocolError("unused"))) },
+                                      refuse: { _, _ in })
+        let refusedSpec = try MacCapChannelSpec(MacCapRequest.parse([
+            "id": 1, "op": "channel.open",
+            "args": ["name": "blocked", "kind": "to-mac", "port": 3000, "localPort": 41001],
+        ]).get())
+
+        let refused = expectation(description: "port refusal failed")
+        queue.async {
+            channels.open(refusedSpec) { result in
+                if case .success = result { XCTFail("refused port must fail") }
+                refused.fulfill()
+            }
+        }
+        wait(for: [refused], timeout: 5)
+        let stats = queue.sync { channels.stats() }
+        XCTAssertEqual(stats.count, 1)
+        XCTAssertEqual(stats.first?.name, "blocked")
+        XCTAssertEqual(stats.first?.state, "error")
+        XCTAssertFalse((stats.first?.lastError ?? "").isEmpty)
+
+        // Conflicting open on an already-ready channel must not overwrite its ready stat with error.
+        let liveSpec = try MacCapChannelSpec(MacCapRequest.parse([
+            "id": 2, "op": "channel.open",
+            "args": ["name": "live", "kind": "from-mac", "target": "127.0.0.1:41002"],
+        ]).get())
+        let conflictSpec = try MacCapChannelSpec(MacCapRequest.parse([
+            "id": 3, "op": "channel.open",
+            "args": ["name": "live", "kind": "from-mac", "target": "127.0.0.1:41003"],
+        ]).get())
+        let opened = expectation(description: "live opened")
+        let conflicted = expectation(description: "conflict failed")
+        queue.async {
+            channels.open(liveSpec) { result in
+                if case .failure(let error) = result { XCTFail("\(error)") }
+                opened.fulfill()
+            }
+        }
+        wait(for: [opened], timeout: 5)
+        queue.async {
+            channels.open(conflictSpec) { result in
+                if case .success = result { XCTFail("conflict must fail") }
+                conflicted.fulfill()
+            }
+        }
+        wait(for: [conflicted], timeout: 5)
+        let liveStat = queue.sync { channels.stats().first(where: { $0.name == "live" }) }
+        XCTAssertEqual(liveStat?.state, "ready")
+        XCTAssertNil(liveStat?.lastError)
+    }
 }
 #endif
 
@@ -347,5 +404,40 @@ final class TunnelChannelCancellationWiringTests: XCTestCase {
         let openBody = try LoomSource.slice(appChannels, from: "private func open(", to: "func synchronize(")
         XCTAssertTrue(openBody.contains("let wasActive = active[spec.name] == spec"), openBody)
         XCTAssertTrue(openBody.contains("if !wasActive || rev != revision || cancelled.contains(spec.name) || !policyAllows()"), openBody)
+    }
+
+    func testRestorePreflightAndTunnelOpenErrorsPublishErrorStatsAndCleanUpAcrossLifecycle() throws {
+        let appChannels = try LoomSource.read("MacCap/MacCapChannels.swift")
+        XCTAssertTrue(appChannels.contains("private(set) var restoreErrors: [String: String] = [:]"))
+        let runBody = try LoomSource.slice(appChannels, from: "func run(", to: "private func open(")
+        XCTAssertTrue(runBody.contains("clearRestoreError(name)"), runBody)
+        let openBody = try LoomSource.slice(appChannels, from: "private func open(", to: "func synchronize(")
+        XCTAssertTrue(openBody.contains("clearRestoreError(spec.name)"), openBody)
+        XCTAssertTrue(openBody.contains("clearRestoreError(resolved.name)"), openBody)
+        let syncBody = try LoomSource.slice(appChannels, from: "func synchronize(", to: "private func restore(")
+        XCTAssertTrue(syncBody.contains("restoreErrors.removeAll()"), syncBody)
+        let restoreBody = try LoomSource.slice(appChannels, from: "private func restore(", to: "func suspend(")
+        XCTAssertTrue(restoreBody.contains("catch is CancellationError"), restoreBody)
+        XCTAssertTrue(restoreBody.contains("MacCapChannelRestorePolicy.shouldRecordTerminalError("), restoreBody)
+        XCTAssertTrue(restoreBody.contains("recordRestoreError(spec.name, failure.message)"), restoreBody)
+        let suspendBody = try LoomSource.slice(appChannels, from: "func suspend(", to: "func revoke()")
+        XCTAssertTrue(suspendBody.contains("restoreErrors.removeAll()"), suspendBody)
+        let revokePhone = try LoomSource.slice(appChannels, from: "func revokePhone()", to: "\n}\n")
+        XCTAssertTrue(revokePhone.contains("restoreErrors.removeValue(forKey: name)"), revokePhone)
+
+        let tunnelChannels = try LoomSource.read("TunnelChannels.swift", target: "LoomKit")
+        let openFn = try LoomSource.slice(tunnelChannels, from: "func open(_ spec: MacCapChannelSpec", to: "private static func errorMessage(")
+        let conflictSection = try LoomSource.slice(openFn, from: "if let old = entries[spec.name]", to: "errors[spec.name] = nil")
+        XCTAssertFalse(conflictSection.contains("errors["), "already-open conflict must not overwrite live channel stat")
+        XCTAssertTrue(openFn.contains("errors[spec.name] = refusal.message"), openFn)
+        let timeoutSection = try LoomSource.slice(openFn, from: "queue.asyncAfter(", to: "        }\n")
+        let closeInTimeout = try XCTUnwrap(timeoutSection.range(of: "self.close(spec.name)")).lowerBound
+        let errInTimeout = try XCTUnwrap(timeoutSection.range(of: "self.errors[spec.name] = reason")).lowerBound
+        XCTAssertLessThan(closeInTimeout, errInTimeout, "timeout error must be recorded after close() clears old error")
+
+        let readySection = try LoomSource.slice(tunnelChannels, from: "case .ready:", to: "case .failed")
+        let closeInReady = try XCTUnwrap(readySection.range(of: "self.close(spec.name)")).lowerBound
+        let errInReady = try XCTUnwrap(readySection.range(of: "self.errors[spec.name] = Self.errorMessage(error)")).lowerBound
+        XCTAssertLessThan(closeInReady, errInReady, ".ready failure error must be recorded after close()")
     }
 }

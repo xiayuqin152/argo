@@ -836,18 +836,18 @@ func (h *Hub) handleState(hs *host, m hostMessage) {
 func (h *Hub) handleClosed(hs *host, m hostMessage) {
 	id := messageTabID(m.Tab)
 	h.mu.Lock()
-	current := h.host == hs && hs.ready
-	h.mu.Unlock()
-	if !current {
+	if h.host != hs {
+		h.mu.Unlock()
+		return
+	}
+	if !hs.ready {
+		h.mu.Unlock()
+		_ = hs.send(context.Background(), map[string]any{"type": "closedAck", "epoch": hs.epoch, "tab": id, "ok": false, "code": "client_unavailable", "error": "本地浏览器尚未就绪", "revision": 0})
 		return
 	}
 	if m.Reason != "user_close" && m.Reason != "web_close" {
-		_ = hs.send(context.Background(), map[string]any{"type": "closedAck", "epoch": hs.epoch, "tab": id, "ok": false, "code": "usage", "error": "closed 只接受 user_close/web_close", "revision": 0})
-		return
-	}
-	h.mu.Lock()
-	if h.host != hs || !hs.ready {
 		h.mu.Unlock()
+		_ = hs.send(context.Background(), map[string]any{"type": "closedAck", "epoch": hs.epoch, "tab": id, "ok": false, "code": "usage", "error": "closed 只接受 user_close/web_close", "revision": 0})
 		return
 	}
 	t := h.findLocked(id)

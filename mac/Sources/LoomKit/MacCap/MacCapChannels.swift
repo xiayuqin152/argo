@@ -422,3 +422,48 @@ public struct MacCapChannelSyncPlan: Equatable, Sendable {
         return MacCapChannelSyncPlan(restore: restorable, closeSaved: closeSaved, revokeScope: revokeScope)
     }
 }
+
+extension MacCapChannelStats {
+    public static let maxChannels = 32
+
+    /// Merges live transport stats with terminal pre-transport restore errors.
+    /// Live transport entries take precedence on name collisions, entries are
+    /// ordered deterministically by channel name, and the merged count never
+    /// exceeds loomd's 32-channel wire limit.
+    public static func merge(transport: [MacCapChannelStats], restoreErrors: [String: String]) -> [MacCapChannelStats] {
+        var byName: [String: MacCapChannelStats] = [:]
+        byName.reserveCapacity(min(Self.maxChannels, transport.count + restoreErrors.count))
+        for stat in transport.sorted(by: { $0.name < $1.name }) {
+            guard byName.count < Self.maxChannels || byName[stat.name] != nil else { break }
+            byName[stat.name] = stat
+        }
+        for name in restoreErrors.keys.sorted() {
+            guard byName.count < Self.maxChannels else { break }
+            guard byName[name] == nil, let message = restoreErrors[name], !message.isEmpty else { continue }
+            byName[name] = MacCapChannelStats(name: name, state: "error", conns: 0, bytesIn: 0, bytesOut: 0, lastError: message)
+        }
+        return byName.values.sorted { $0.name < $1.name }
+    }
+}
+
+public enum MacCapChannelRestorePolicy {
+    /// Returns true only when a restore failure is terminal and the channel
+    /// should publish `state: "error"` to loomd instead of staying stuck in
+    /// `"restoring"` or surfacing spurious errors after cancellation, close,
+    /// suspension, or policy narrowing.
+    public static func shouldRecordTerminalError(
+        error: MacCapError,
+        elapsed: TimeInterval,
+        isTaskCancelled: Bool,
+        revisionMatches: Bool,
+        channelCancelled: Bool,
+        stillSaved: Bool,
+        canRestore: Bool,
+        alreadyActive: Bool
+    ) -> Bool {
+        guard !isTaskCancelled, revisionMatches, !channelCancelled,
+              stillSaved, canRestore, !alreadyActive else { return false }
+        guard error.code != .aborted else { return false }
+        return ChannelListenerRetry.restoreDelay(error: error, elapsed: elapsed) == nil
+    }
+}

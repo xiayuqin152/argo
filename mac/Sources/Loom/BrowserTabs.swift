@@ -892,6 +892,14 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         pushEvent(event)
     }
 
+    /// Re-publishes every live tab's current state after a stale-hello
+    /// reconciliation `ready` (when `hostReady` was already true so `becameReady`
+    /// did not fire again).
+    func resyncLiveTabs() {
+        guard !closed, hostConnected, hostReady else { return }
+        for view in views.values { refresh(view, trigger: .resync) }
+    }
+
     private func pushTabs() {
         KeepAwakeCenter.shared.control(.browser,
             active: catalog.tabs.contains { $0.takeover && $0.isAgent }, owner: self)
@@ -3022,8 +3030,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private func userClose(_ id: String, reason: String) {
         guard catalog.tab(id) != nil, !pendingClose.contains(id) else { return }
-        guard hostConnected else {
-            showNativeError("本地浏览器尚未连接，关闭没有提交；页面和目录保持不变。")
+        guard hostConnected, hostReady, let onUserClose else {
+            showNativeError("本地浏览器尚未就绪，关闭没有提交；页面和目录保持不变。")
             return
         }
         // Keep the tab/view in the canonical catalog until the server
@@ -3033,7 +3041,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             closingInfo[id] = (t.ws, views[id]?.url?.absoluteString ?? t.url, views[id]?.title ?? t.title, reason == "user_close")
         }
         layout()
-        onUserClose?(id, reason)
+        onUserClose(id, reason)
     }
 
     /// Server ack for a user/web close. Success removes the local page after

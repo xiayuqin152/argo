@@ -302,4 +302,95 @@ final class MacCapWiringTests: XCTestCase {
         XCTAssertTrue(channelsBranch.contains("if let revokeScope = try channels.synchronize(MacCapChannelSpec.snapshot(object[\"channels\"]))"), channelsBranch)
         XCTAssertTrue(channelsBranch.contains("send([\"type\": \"channels-revoked\", \"scope\": revokeScope.rawValue])"), channelsBranch)
     }
+
+    /// Bug #4: MacCapHostBridge must attach a weak-owner URLSessionWebSocketDelegate
+    /// relay, track socket ownership via BrowserSocketOwner, and treat close code 4000
+    /// (replaced) as permanently terminal across delegate, receive, ping, send, and dropped.
+    func testMacCapHostBridgeHandlesClose4000WithoutReplacementLoop() throws {
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        XCTAssertTrue(bridge.contains("private final class MacCapCloseRelay: NSObject, URLSessionWebSocketDelegate"))
+        XCTAssertTrue(bridge.contains("weak var owner: MacCapHostBridge?"))
+        XCTAssertTrue(bridge.contains("URLSession(configuration: config, delegate: relay, delegateQueue: nil)"))
+        XCTAssertTrue(bridge.contains("private var sockets = BrowserSocketOwner()"))
+
+        let stop = try LoomSource.slice(bridge, from: "func stop(", to: "func abortAll(")
+        let guardStoppedIdx = try XCTUnwrap(stop.range(of: "guard !stopped else { return }")).lowerBound
+        let clearSocketsIdx = try XCTUnwrap(stop.range(of: "sockets.clear()")).lowerBound
+        let endSessionIdx = try XCTUnwrap(stop.range(of: "center.endSession(hostID)")).lowerBound
+        XCTAssertLessThan(guardStoppedIdx, clearSocketsIdx, "stop must be idempotent for duplicate replaced/4000 callbacks")
+        XCTAssertLessThan(clearSocketsIdx, endSessionIdx)
+
+        let link = try LoomSource.slice(bridge, from: "func link(", to: "private func restartAfterExternalEvent()")
+        XCTAssertTrue(link.contains("sockets.clear()"), link)
+
+        let connect = try LoomSource.slice(bridge, from: "private func connect()", to: "private func ping(_ gen: Int)")
+        XCTAssertTrue(connect.contains("sockets.begin(generation: gen, taskIdentifier: task.taskIdentifier)"), connect)
+
+        let ping = try LoomSource.slice(bridge, from: "private func ping(_ gen: Int)", to: "private func receive(")
+        XCTAssertTrue(ping.contains("task.closeCode == .invalid ? nil : task.closeCode.rawValue"), ping)
+        XCTAssertTrue(ping.contains("self.dropped(gen, code: code)"), ping)
+
+        let receive = try LoomSource.slice(bridge, from: "private func receive(", to: "fileprivate func socketClosed(")
+        XCTAssertTrue(receive.contains("task.closeCode == .invalid ? nil : task.closeCode.rawValue"), receive)
+        XCTAssertTrue(receive.contains("self.dropped(gen, code: code)"), receive)
+
+        let closed = try LoomSource.slice(bridge, from: "fileprivate func socketClosed(", to: "private func dropped(")
+        XCTAssertTrue(closed.contains("guard !stopped else { return }"), closed)
+        XCTAssertTrue(closed.contains("BrowserReconnectPolicy.isPermanentClose(code)"), closed)
+        XCTAssertTrue(closed.contains("sockets.ownsPermanentClose(taskIdentifier: taskIdentifier)"), closed)
+        XCTAssertTrue(closed.contains("guard let owned = sockets.current, owned.taskIdentifier == taskIdentifier"), closed)
+
+        let dropped = try LoomSource.slice(bridge, from: "private func dropped(", to: "private func send(")
+        let permanentIdx = try XCTUnwrap(dropped.range(of: "if BrowserReconnectPolicy.isPermanentClose(code) || BrowserReconnectPolicy.isPermanentClose(taskCode)")).lowerBound
+        let genBumpIdx = try XCTUnwrap(dropped.range(of: "generation += 1")).lowerBound
+        let dropCurrentIdx = try XCTUnwrap(dropped.range(of: "sockets.dropCurrent()")).lowerBound
+        let cancelIdx = try XCTUnwrap(dropped.range(of: "task?.cancel(with: .abnormalClosure, reason: nil)")).lowerBound
+        let failedIdx = try XCTUnwrap(dropped.range(of: "let failure = recovery.failed()")).lowerBound
+        XCTAssertLessThan(permanentIdx, genBumpIdx, "4000 must stop before bumping generation or spending recovery budget")
+        XCTAssertLessThan(genBumpIdx, dropCurrentIdx)
+        XCTAssertLessThan(dropCurrentIdx, cancelIdx)
+        XCTAssertLessThan(cancelIdx, failedIdx)
+
+        let send = try LoomSource.slice(bridge, from: "private func send(", to: "// MARK: Requests")
+        XCTAssertTrue(send.contains("task.closeCode == .invalid ? nil : task.closeCode.rawValue"), send)
+        XCTAssertTrue(send.contains("self?.dropped(gen, code: code)"), send)
+    }
+
+    /// Exercises BrowserSocketOwner + BrowserReconnectPolicy.isPermanentClose + HostStreamRecovery
+    /// across all close-4000 races without double-counting ordinary disconnects.
+    func testMacCapSocketOwnershipAndClose4000Races() {
+        var sockets = BrowserSocketOwner()
+        let recovery = HostStreamRecovery(queue: DispatchQueue(label: "maccap-close-4000"))
+
+        // Race 1: send/ping fails before closeCode is populated, schedules retry,
+        // then late didCloseWith(4000) arrives for the immediately dropped task.
+        sockets.begin(generation: 1, taskIdentifier: 101)
+        sockets.dropCurrent()
+        let f1 = recovery.failed()
+        XCTAssertEqual(f1.count, 1)
+        XCTAssertNotNil(f1.delay)
+        XCTAssertTrue(BrowserReconnectPolicy.isPermanentClose(4000))
+        XCTAssertTrue(sockets.ownsPermanentClose(taskIdentifier: 101),
+                      "late 4000 on immediately dropped task must still cancel retry and stop")
+        recovery.pause()
+        sockets.clear()
+        XCTAssertFalse(sockets.ownsPermanentClose(taskIdentifier: 101))
+
+        // Race 2: ordinary close 1006 after receive already called dropCurrent() must
+        // not double-count against the 3-failure budget.
+        let r2 = HostStreamRecovery(queue: DispatchQueue(label: "maccap-close-1006"))
+        sockets.begin(generation: 2, taskIdentifier: 202)
+        sockets.dropCurrent()
+        XCTAssertEqual(r2.failed().count, 1)
+        XCTAssertNil(sockets.current, "ordinary close callback sees no live owner and skips second failed()")
+        XCTAssertFalse(r2.isExhausted)
+        // Next genuine failure is still count 2 (not 3).
+        XCTAssertEqual(r2.failed().count, 2)
+
+        // Race 3: once a newer socket calls begin(), a stale 4000 from an older task
+        // must be ignored so it cannot kill the healthy connection.
+        sockets.begin(generation: 3, taskIdentifier: 303)
+        XCTAssertFalse(sockets.ownsPermanentClose(taskIdentifier: 202))
+        XCTAssertTrue(sockets.ownsPermanentClose(taskIdentifier: 303))
+    }
 }

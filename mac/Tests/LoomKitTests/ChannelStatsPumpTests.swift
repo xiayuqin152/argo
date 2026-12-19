@@ -240,5 +240,117 @@ final class ChannelStatsPumpTests: XCTestCase {
         let channelsInit = try LoomSource.slice(bridge, from: "private lazy var channels =", to: "private let session:")
         XCTAssertTrue(channelsInit.contains("if action == \"channel.open\", error == nil"), channelsInit)
         XCTAssertTrue(channelsInit.contains("self.transport.publishChannelStats()"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("onRestoreErrorsChange:"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("self.sendMergedChannelStats()"), channelsInit)
+
+        let mergePush = try LoomSource.slice(bridge, from: "    private func pushChannelStats(", to: "    func stop(")
+        XCTAssertTrue(mergePush.contains("MacCapChannelStats.merge(transport: lastTransportStats, restoreErrors: channels.restoreErrors)"), mergePush)
+    }
+
+    func testMergedChannelStatsReportsPreflightErrorsDeduplicatesAndCapsAt32() {
+        // Empty transport + preflight restore errors emits state: "error" with lastError, sorted deterministically.
+        let emptyMerged = MacCapChannelStats.merge(
+            transport: [],
+            restoreErrors: [
+                "usbmux": "Mac 的 /var/run/usbmuxd 不可用",
+                "hdc": "Mac 的 hdc server 未监听 127.0.0.1:8710，请先在 Mac 启动服务",
+                "blank": "",
+            ]
+        )
+        XCTAssertEqual(emptyMerged, [
+            MacCapChannelStats(name: "hdc", state: "error", conns: 0, bytesIn: 0, bytesOut: 0,
+                               lastError: "Mac 的 hdc server 未监听 127.0.0.1:8710，请先在 Mac 启动服务"),
+            MacCapChannelStats(name: "usbmux", state: "error", conns: 0, bytesIn: 0, bytesOut: 0,
+                               lastError: "Mac 的 /var/run/usbmuxd 不可用"),
+        ])
+
+        // Live transport stats win on name collision and output is deterministically sorted by name.
+        let liveWeb = MacCapChannelStats(name: "web", state: "ready", conns: 2, bytesIn: 100, bytesOut: 200)
+        let liveAdb = MacCapChannelStats(name: "adb", state: "opening", conns: 0, bytesIn: 0, bytesOut: 0)
+        let merged = MacCapChannelStats.merge(
+            transport: [liveWeb, liveAdb],
+            restoreErrors: ["adb": "stale preflight", "hdc": "hdc down"]
+        )
+        XCTAssertEqual(merged, [
+            liveAdb,
+            MacCapChannelStats(name: "hdc", state: "error", conns: 0, bytesIn: 0, bytesOut: 0, lastError: "hdc down"),
+            liveWeb,
+        ])
+
+        // Cap at loomd's 32-entry limit; live transport entries are prioritized over restoreErrors.
+        let live30 = (0..<30).map { i in
+            MacCapChannelStats(name: String(format: "live-%02d", i), state: "ready", conns: 0, bytesIn: 0, bytesOut: 0)
+        }
+        var extraErrors: [String: String] = [:]
+        for i in 0..<10 { extraErrors[String(format: "err-%02d", i)] = "preflight \(i)" }
+        let capped = MacCapChannelStats.merge(transport: live30, restoreErrors: extraErrors)
+        XCTAssertEqual(capped.count, MacCapChannelStats.maxChannels)
+        XCTAssertEqual(capped.filter { $0.state == "ready" }.count, 30)
+        XCTAssertEqual(capped.filter { $0.state == "error" }.count, 2)
+        XCTAssertEqual(capped.map(\.name), capped.map(\.name).sorted())
+    }
+
+    func testRestoreTerminalErrorPolicyFiltersTransientCancelledAndNarrowedFailures() {
+        // Immediate non-retryable preflight/refusal errors record at elapsed == 0.
+        for code: MacCapCode in [.denied, .notFound, .usage] {
+            XCTAssertTrue(MacCapChannelRestorePolicy.shouldRecordTerminalError(
+                error: MacCapError(code, "terminal"),
+                elapsed: 0,
+                isTaskCancelled: false,
+                revisionMatches: true,
+                channelCancelled: false,
+                stillSaved: true,
+                canRestore: true,
+                alreadyActive: false
+            ), "code \(code) should immediately publish terminal error")
+        }
+
+        // Transient errors stay restoring while retry budget remains, then record once exhausted.
+        for code: MacCapCode in [.failed, .timeout, .unavailable] {
+            XCTAssertFalse(MacCapChannelRestorePolicy.shouldRecordTerminalError(
+                error: MacCapError(code, "transient"),
+                elapsed: 10,
+                isTaskCancelled: false,
+                revisionMatches: true,
+                channelCancelled: false,
+                stillSaved: true,
+                canRestore: true,
+                alreadyActive: false
+            ))
+            XCTAssertTrue(MacCapChannelRestorePolicy.shouldRecordTerminalError(
+                error: MacCapError(code, "exhausted"),
+                elapsed: 35,
+                isTaskCancelled: false,
+                revisionMatches: true,
+                channelCancelled: false,
+                stillSaved: true,
+                canRestore: true,
+                alreadyActive: false
+            ))
+        }
+
+        // Aborted, cancelled, suspended, closed, policy-narrowed, or already-active channels never publish error.
+        let terminal = MacCapError(.notFound, "missing")
+        XCTAssertFalse(MacCapChannelRestorePolicy.shouldRecordTerminalError(
+            error: MacCapError(.aborted, "aborted"), elapsed: 0, isTaskCancelled: false, revisionMatches: true,
+            channelCancelled: false, stillSaved: true, canRestore: true, alreadyActive: false))
+        XCTAssertFalse(MacCapChannelRestorePolicy.shouldRecordTerminalError(
+            error: terminal, elapsed: 0, isTaskCancelled: true, revisionMatches: true,
+            channelCancelled: false, stillSaved: true, canRestore: true, alreadyActive: false))
+        XCTAssertFalse(MacCapChannelRestorePolicy.shouldRecordTerminalError(
+            error: terminal, elapsed: 0, isTaskCancelled: false, revisionMatches: false,
+            channelCancelled: false, stillSaved: true, canRestore: true, alreadyActive: false))
+        XCTAssertFalse(MacCapChannelRestorePolicy.shouldRecordTerminalError(
+            error: terminal, elapsed: 0, isTaskCancelled: false, revisionMatches: true,
+            channelCancelled: true, stillSaved: true, canRestore: true, alreadyActive: false))
+        XCTAssertFalse(MacCapChannelRestorePolicy.shouldRecordTerminalError(
+            error: terminal, elapsed: 0, isTaskCancelled: false, revisionMatches: true,
+            channelCancelled: false, stillSaved: false, canRestore: true, alreadyActive: false))
+        XCTAssertFalse(MacCapChannelRestorePolicy.shouldRecordTerminalError(
+            error: terminal, elapsed: 0, isTaskCancelled: false, revisionMatches: true,
+            channelCancelled: false, stillSaved: true, canRestore: false, alreadyActive: false))
+        XCTAssertFalse(MacCapChannelRestorePolicy.shouldRecordTerminalError(
+            error: terminal, elapsed: 0, isTaskCancelled: false, revisionMatches: true,
+            channelCancelled: false, stillSaved: true, canRestore: true, alreadyActive: true))
     }
 }

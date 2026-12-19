@@ -723,4 +723,129 @@ extension TunnelWiringTests {
         XCTAssertEqual(core.externalRoundDecision(hasTunnel: false, connectInFlight: false),
                        .init(recordPending: false, action: .startRound))
     }
+
+    /// Bug #3: listen(_:) failure must bump generation and cancel tracked
+    /// snapshotRefresh so an in-flight refreshSnapshot() completion can never
+    /// resurrect a dead or 3/3-exhausted AttentionHost as online = true.
+    func testAttentionHostListenFailureBumpsGenerationCancelsRefreshAndGuardsReload() throws {
+        let attention = read(relative: "Sources/Loom/AttentionHost.swift")
+        XCTAssertTrue(attention.contains("private var snapshotRefresh: Task<Void, Never>?"))
+        XCTAssertFalse(attention.contains("refreshing"))
+
+        let pause = try LoomSource.slice(attention, from: "    func pause() {", to: "    func stop()")
+        XCTAssertTrue(pause.contains("snapshotRefresh?.cancel(); snapshotRefresh = nil"), pause)
+
+        let startRefresh = try LoomSource.slice(attention, from: "private func startRefresh(", to: "private func listen(")
+        let storeIdx = try XCTUnwrap(startRefresh.range(of: "snapshotRefresh = Task")).lowerBound
+        let secondGuardIdx = try XCTUnwrap(startRefresh.range(of: "guard !self.stopped, gen == self.generation else { return }")).lowerBound
+        let clearIdx = try XCTUnwrap(startRefresh.range(of: "self.snapshotRefresh = nil")).lowerBound
+        let recurseIdx = try XCTUnwrap(startRefresh.range(of: "if self.plan.refreshFinished() { self.startRefresh(gen) }")).lowerBound
+        XCTAssertLessThan(storeIdx, secondGuardIdx)
+        XCTAssertLessThan(secondGuardIdx, clearIdx, "stale generation must not clobber a newer generation's snapshotRefresh")
+        XCTAssertLessThan(clearIdx, recurseIdx)
+
+        let listen = try LoomSource.slice(attention, from: "private func listen(_ gen: Int)", to: "private func reload(_ gen: Int)")
+        let pingBody = try LoomSource.slice(listen, from: "current.sendPing", to: "do {")
+        XCTAssertTrue(pingBody.contains("guard self.socket === current, self.stream != nil else { return }"), pingBody)
+
+        let listenCatch = try LoomSource.slice(listen, from: "} catch {", to: "    }\n")
+        let genBumpIdx = try XCTUnwrap(listenCatch.range(of: "generation += 1")).lowerBound
+        let cancelRefreshIdx = try XCTUnwrap(listenCatch.range(of: "snapshotRefresh?.cancel(); snapshotRefresh = nil")).lowerBound
+        let failedIdx = try XCTUnwrap(listenCatch.range(of: "let failure = recovery.failed()")).lowerBound
+        XCTAssertLessThan(genBumpIdx, failedIdx, "listen catch must increment generation before reporting failure")
+        XCTAssertLessThan(cancelRefreshIdx, failedIdx, "listen catch must cancel snapshotRefresh before reporting failure")
+
+        let reload = try LoomSource.slice(attention, from: "private func reload(_ gen: Int)", to: "private func changed()")
+        XCTAssertEqual(reload.components(separatedBy: "guard stream != nil else { throw CancellationError() }").count - 1, 2,
+                       "reload must verify stream != nil both before and after awaiting client.snapshot()")
+        XCTAssertFalse(reload.contains("socket != nil"), "reload must not reject valid pre-listen refreshes before socket assignment")
+
+        let changedRange = try XCTUnwrap(attention.range(of: "private func changed()"))
+        let changed = String(attention[changedRange.lowerBound...])
+        XCTAssertFalse(changed.contains("generation += 1"),
+                       "changed() catch cancels socket to drive listen() catch; bumping generation there would strand retry")
+    }
+
+    @MainActor
+    func testInFlightSnapshotAfterExhaustedFailureCannotResurrectOnline() async {
+        @MainActor
+        final class SimulatedAttentionHost {
+            let recovery = HostStreamRecovery(queue: .main)
+            var generation = 0
+            var streamActive = false
+            var online = false
+            var status = "正在连接"
+            var validatedCalls = 0
+            private var snapshotRefresh: Task<Void, Never>?
+            private var snapshotGate: CheckedContinuation<Void, Never>?
+            private var snapshotEntered: CheckedContinuation<Void, Never>?
+
+            func start() {
+                generation += 1
+                streamActive = true
+            }
+
+            func startRefresh() {
+                let gen = generation
+                snapshotRefresh?.cancel()
+                snapshotRefresh = Task { [weak self] in
+                    guard let self, gen == self.generation, self.streamActive else { return }
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        self.snapshotGate = cont
+                        self.snapshotEntered?.resume()
+                        self.snapshotEntered = nil
+                    }
+                    guard !Task.isCancelled, gen == self.generation, self.streamActive else { return }
+                    self.validatedCalls += 1
+                    self.recovery.validated()
+                    self.online = true
+                    self.status = "已连接"
+                    self.snapshotRefresh = nil
+                }
+            }
+
+            func waitForSnapshotFlight() async {
+                if snapshotGate != nil { return }
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    snapshotEntered = cont
+                }
+            }
+
+            func failStream() {
+                generation += 1
+                streamActive = false
+                snapshotRefresh?.cancel(); snapshotRefresh = nil
+                let failure = recovery.failed()
+                online = false
+                status = failure.exhausted ? "已停止（3/3）" : "中断（\(failure.count)/3）"
+            }
+
+            func finishInFlightSnapshot() async {
+                snapshotGate?.resume()
+                snapshotGate = nil
+                await Task.yield()
+                await Task.yield()
+            }
+        }
+
+        let host = SimulatedAttentionHost()
+        // Burn failures 1 and 2, then start generation 3 with an in-flight snapshot.
+        host.start(); host.failStream()
+        host.start(); host.failStream()
+        host.start()
+        host.startRefresh()
+        await host.waitForSnapshotFlight()
+
+        // 3rd consecutive failure exhausts recovery and bumps generation.
+        host.failStream()
+        XCTAssertTrue(host.recovery.isExhausted)
+        XCTAssertFalse(host.online)
+
+        // When the in-flight snapshot finally resolves, it must not resurrect online or validate recovery.
+        await host.finishInFlightSnapshot()
+        XCTAssertFalse(host.online)
+        XCTAssertEqual(host.validatedCalls, 0)
+        XCTAssertEqual(host.status, "已停止（3/3）")
+        XCTAssertTrue(host.recovery.isExhausted)
+    }
 }
