@@ -85,11 +85,36 @@ func TestUsageSummaryThroughCLI(t *testing.T) {
 			if len(seen) != 0 {
 				t.Fatalf("the refused tz still reached the handler: %v", seen)
 			}
+
+			upOK := agentCLI(t, e, caller, "GET", "/api/usage/upstream?days=3", nil)
+			if upOK.Status != http.StatusOK {
+				t.Fatalf("upstream read: %d %s", upOK.Status, upOK.Body)
+			}
+			upRefresh := agentCLI(t, e, caller, "GET", "/api/usage/upstream?days=1&refresh=1", nil)
+			if upRefresh.Status != http.StatusOK {
+				t.Fatalf("upstream refresh=1 stays a read: %d %s", upRefresh.Status, upRefresh.Body)
+			}
+			if len(seen) != 0 {
+				t.Fatalf("plain upstream read reported a zone: %v", seen)
+			}
+			upBad := agentCLI(t, e, caller, "GET", "/api/usage/upstream?days=3&tz=Pacific%2FHonolulu", nil)
+			if upBad.Status != http.StatusBadRequest || !strings.Contains(string(upBad.Body), "tz") {
+				t.Fatalf("upstream tz must be refused: %d %s", upBad.Status, upBad.Body)
+			}
+			if len(seen) != 0 {
+				t.Fatalf("refused upstream tz still reached ObserveTZ: %v", seen)
+			}
 		})
 	}
 	// The page's own request keeps reporting its zone (the daemon follows it).
+	seen = nil
 	rec := e.do("GET", "/api/usage/summary?days=1&tz=Asia%2FTokyo", nil, bearer)
 	if rec.Code != http.StatusOK || len(seen) != 1 || seen[0] != "Asia/Tokyo" {
 		t.Fatalf("page read: %d, observed %v", rec.Code, seen)
+	}
+	seen = nil
+	rec = e.do("GET", "/api/usage/upstream?days=1&tz=Pacific%2FHonolulu", nil, bearer)
+	if rec.Code != http.StatusOK || len(seen) != 1 || seen[0] != "Pacific/Honolulu" {
+		t.Fatalf("page upstream read: %d, observed %v", rec.Code, seen)
 	}
 }

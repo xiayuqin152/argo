@@ -1410,14 +1410,49 @@ func liveWorktreeTasks(path, exclude string) ([]string, error) {
 }
 
 func raceLiveWorktreeTasksFrom(tasks []TaskMeta, path, exclude string) []string {
+	return raceWorktreeBusyTasks(tasks, path, exclude, true)
+}
+
+func raceMergeSourceBusyTasks(tasks []TaskMeta, path, exclude string) []string {
+	return raceWorktreeBusyTasks(tasks, path, exclude, false)
+}
+
+func raceWorktreeBusyTasks(tasks []TaskMeta, path, exclude string, deleting bool) []string {
+	canonTarget := paths.Canonical(path)
+	if canonTarget == "" {
+		return nil
+	}
+	matchesLive := func(t TaskMeta) bool {
+		if deleting {
+			return taskUsesWorktreePath(t, path)
+		}
+		if t.Autonomy != AutonomyReadonly {
+			return taskOwnCheckoutOverlapsWorktree(t, canonTarget, true) || taskAddDirsOverlapWorktree(t, canonTarget, true)
+		}
+		// Readonly observers cannot mutate the winner checkout during a
+		// non-destructive merge, unless they carry a check that may just have
+		// transitioned into CheckInProgress.
+		return HasCheck(t) && taskOwnCheckoutOverlapsWorktree(t, canonTarget, true)
+	}
 	var ids []string
 	for _, t := range tasks {
-		if t.ID == exclude || !taskUsesWorktreePath(t, path) {
+		if t.ID == exclude || (t.Ended() && !CheckInProgress(t)) {
 			continue
 		}
-		if !t.Ended() {
+		if t.Ended() {
+			if taskCheckOverlapsWorktree(t, canonTarget) {
+				ids = append(ids, t.ID)
+			}
+			continue
+		}
+		if !matchesLive(t) {
+			continue
+		}
+		if t.Status != TaskQueued {
 			if fresh, err := RefreshTask(t.ID); err == nil {
 				t = fresh
+			} else if errors.Is(err, os.ErrNotExist) {
+				continue
 			} else {
 				var incomplete taskCleanupIncompleteError
 				if errors.As(err, &incomplete) && !fresh.Ended() {
@@ -1425,7 +1460,17 @@ func raceLiveWorktreeTasksFrom(tasks []TaskMeta, path, exclude string) []string 
 				}
 			}
 		}
-		if !t.Ended() || CheckInProgress(t) {
+		if !t.Ended() {
+			if deleting {
+				if taskUsesWorktreePath(t, path) {
+					ids = append(ids, t.ID)
+				}
+			} else if t.Autonomy != AutonomyReadonly && (taskOwnCheckoutOverlapsWorktree(t, canonTarget, true) || taskAddDirsOverlapWorktree(t, canonTarget, true)) {
+				ids = append(ids, t.ID)
+			}
+			continue
+		}
+		if taskCheckOverlapsWorktree(t, canonTarget) {
 			ids = append(ids, t.ID)
 		}
 	}
@@ -1490,9 +1535,13 @@ func checkRaceMerge(rec RaceRecord, win RaceMember, t TaskMeta, into string, loa
 	if t.Worktree == nil || t.Worktree.RemovedAt != nil {
 		return "", refuse("胜者 %s 的工作树已不存在，无法确认它的改动都已提交", win.Name)
 	}
+	wt := *t.Worktree
+	if err := checkReusableWorktree(&wt); err != nil {
+		return "", refuse("%v", err)
+	}
 	if all, err := getTasks(); err != nil {
 		return "", fmt.Errorf("检查胜者工作树占用失败：%v", err)
-	} else if users := raceLiveWorktreeTasksFrom(all, t.Worktree.Path, win.Task); len(users) > 0 {
+	} else if users := raceMergeSourceBusyTasks(all, t.Worktree.Path, win.Task); len(users) > 0 {
 		return "", refuse("胜者 %s 的工作树 %s 仍被任务 %s 使用，等它结束再合并", win.Name, t.Worktree.Path, strings.Join(users, ", "))
 	}
 	if dirty, err := gitTrim(t.Worktree.Path, "status", "--porcelain", "--untracked-files=all"); err != nil {

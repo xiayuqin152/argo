@@ -240,13 +240,13 @@ html.loom-mac:not(.loom-fullscreen) #app::before { content: ''; flex: none; heig
 }
 #main.compact-panels #center { min-width: 0; }
 #main.compact-panels :is(#sidebar, #files) {
-  position: absolute; top: 0; bottom: 0; z-index: 9;
+  position: absolute; top: 0; bottom: 0; z-index: 20;
   box-shadow: var(--shadow-floating);
 }
 #main.compact-panels #sidebar { left: 0; border-radius: 0 14px 14px 0; }
 #main.compact-panels #files { right: 0; border-radius: 14px 0 0 14px; overflow: hidden; }
 .panel-shade:not([hidden]) {
-  position: absolute; inset: 0; z-index: 8; width: 100%; border: 0;
+  position: absolute; inset: 0; z-index: 19; width: 100%; border: 0;
   background: var(--scrim); cursor: default;
 }
 .sb-head { height: 32px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 8px 0 16px; }

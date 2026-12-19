@@ -270,6 +270,7 @@ async function runOne(item) {
   if (M.isMessage(item)) {
     const p = messageTarget();
     if (!p) { toast('当前没有 Agent，先打开或切到一个 Agent 终端', 'warn'); return false; }
+    if (p.hostID && p.hostID !== hostID) { toast('请先切到该浮动 Agent 所在的主机再发送常用话术', 'warn'); return false; }
     const run = p.agent?.run;
     const targetValid = () => valid() && term.paneOf(p.id, hostID) === p && !!p.agent && p.agent.run === run && p.info?.alive !== false;
     // delivery.js pulls in the Agent views; settings.js imports this module
@@ -279,15 +280,18 @@ async function runOne(item) {
     const r = await deliver({ terminal: p.id, text: item.text || '', submit: true, source: 'quick-command', hostID, valid: targetValid });
     return r.ok;
   }
-  const ctx = app.ui.ctx;
-  if (!ctx) { toast('先选择一个目录，再运行常用命令', 'warn'); return false; }
-  const ws = app.ws;
-  if (!ws) { toast('当前没有工作区', 'warn'); return false; }
-  const project = app.projects.find((p) => p.id === ws.projectId);
   const pane = focusedTerminal();
-  const terminalCwd = pane ? (pane.info?.cwdNow || pane.info?.cwd || '') : '';
-  const cwd = M.resolveCwd(item, { projectPath: project?.path || ws.path || '', terminalCwd });
-  if (!cwd) {
+  const isCurrentTarget = item.kind !== 'agent' && (item.target || 'current') === 'current';
+  const targetHost = isCurrentTarget && pane?.hostID ? pane.hostID : hostID;
+  const ctx = app.ui.ctx;
+  if (!isCurrentTarget && !ctx) { toast('先选择一个目录，再运行常用命令', 'warn'); return false; }
+  const ws = app.ws;
+  if (!isCurrentTarget && !ws) { toast('当前没有工作区', 'warn'); return false; }
+  const project = ws ? app.projects.find((p) => p.id === ws.projectId) : null;
+  const cwdPane = isCurrentTarget ? pane : (pane && (!pane.hostID || pane.hostID === hostID) ? pane : null);
+  const terminalCwd = cwdPane ? (cwdPane.info?.cwdNow || cwdPane.info?.cwd || '') : '';
+  const cwd = M.resolveCwd(item, { projectPath: project?.path || ws?.path || '', terminalCwd });
+  if (!isCurrentTarget && !cwd) {
     toast(item.cwd?.kind === 'current' ? '当前没有可用终端目录，先打开一个终端' : '没有可用的项目目录', 'warn');
     return false;
   }
@@ -310,7 +314,7 @@ async function runOne(item) {
 
   if (!pane) { toast('当前没有终端，先打开一个终端或把这条命令改成「新终端」', 'warn'); return false; }
   if (!pane.info?.alive) { toast('当前终端已退出', 'warn'); return false; }
-  const targetValid = () => valid() && term.paneOf(pane.id, hostID) === pane && !!pane.info?.alive;
+  const targetValid = () => valid() && term.paneOf(pane.id, targetHost) === pane && !!pane.info?.alive;
   const isAgent = M.needsAgentConfirm(item, { agent: !!pane.agent, unmanagedEngine: pane.info?.unmanaged?.engine || '' });
   const running = M.runningCommand(pane.blocks);
   if (isAgent) {
@@ -320,6 +324,11 @@ async function runOne(item) {
     const choice = await askBusy(running);
     if (choice === 'new') {
       if (!valid()) return false;
+      if (targetHost !== hostID || (pane.ws && pane.ws !== app.wsId)) {
+        toast('请先切回这个终端所在的工作区再在新终端运行');
+        return false;
+      }
+      if (!cwd) { toast('没有可用的终端目录', 'warn'); return false; }
       const info = await term.newTerminal(cwd);
       if (!info || !valid()) return false;
       const created = term.paneOf(info.id);
@@ -328,8 +337,11 @@ async function runOne(item) {
     if (choice !== 'send') return false;
   }
   if (!targetValid()) return false;
-  const ok = await typeCommand(pane.id, item, { agent: isAgent, bracketedMode: !!pane.bracketedMode, hostID, valid: targetValid }, true);
-  if (ok && targetValid()) term.focusTerminal(pane.id);
+  const ok = await typeCommand(pane.id, item, { agent: isAgent, bracketedMode: !!pane.bracketedMode, hostID: targetHost, valid: targetValid }, true);
+  if (ok && targetValid()) {
+    if (pane.floating) pane.focus?.();
+    else if (targetHost === activeHostID()) term.focusTerminal(pane.id);
+  }
   return ok;
 }
 
@@ -405,6 +417,7 @@ function blocked(id, item, { code, message }, { hostID = activeHostID(), valid =
   const run1 = n.action === 'queue'
     ? async () => {
       if (!valid()) return false;
+      if (hostID !== activeHostID()) { toast('请先切到该 Agent 所在的主机再排队常用命令', 'warn'); return false; }
       const { deliver } = await import('./delivery.js');
       return deliver({ run, text: item.command || '', submit: item.appendEnter !== false, source: 'quick-command', when: 'queue', focus: false, hostID, valid });
     }
@@ -429,7 +442,13 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
   if (palette) { palette.input.focus(); return true; }
   const scope = focusRef();
   const shell = focusedTerminal();
-  const bound = { ctx: app.ui.ctx, key: shell?.key || (shell?.id ? 'terminal:' + shell.id : ''), shell: shell?.id || '', message: messageTarget()?.id || '' };
+  const msg = messageTarget();
+  const bound = {
+    ctx: app.ui.ctx,
+    key: shell?.key || (shell?.id ? 'terminal:' + shell.id : ''),
+    shell: shell?.id || '', shellHost: shell?.hostID || scope.hostID,
+    message: msg?.id || '', messageHost: msg?.hostID || scope.hostID,
+  };
   const projectId = app.ws?.projectId || '';
   const listId = 'qc-pal-list';
   const title = recipesOnly ? '运行 Agent 配方' : '运行常用命令';
@@ -574,9 +593,9 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
     else if (event) onKey(event);
   } });
   document.addEventListener('keydown', onKey, true);
-  const alive = (id) => !id || !!term.paneOf(id)?.info?.alive;
+  const alive = (id, hID) => !id || !!term.paneOf(id, hID)?.info?.alive;
   const scopeChanged = () => {
-    if (!stillFocused(scope) || app.ui.ctx !== bound.ctx || !alive(bound.shell) || !alive(bound.message)) close(false);
+    if (!stillFocused(scope) || app.ui.ctx !== bound.ctx || !alive(bound.shell, bound.shellHost) || !alive(bound.message, bound.messageHost)) close(false);
   };
   const focusChanged = (key) => { if (key !== bound.key) close(false); else scopeChanged(); };
   for (const event of ['host', 'workspace', 'context', 'terminals-changed']) offScope.push(bus.on(event, scopeChanged));

@@ -31,6 +31,9 @@ final class MacCapHostBridge {
             let verb = action == "channel.close" ? "同步关闭" : "恢复"
             record(request, cap: .channels, target: "\(verb) \(spec.auditTarget)",
                    effect: error == nil ? MacCapEffect(.l0, "gateway") : nil, error: error)
+            if action == "channel.open", error == nil {
+                self.transport.publishChannelStats()
+            }
         })
     private let session: URLSession
     private var task: URLSessionWebSocketTask?
@@ -93,12 +96,12 @@ final class MacCapHostBridge {
             guard let self else { throw MacCapError(.denied, "Mac 授权会话已结束") }
             try await self.authorizePairRecord(id)
         }
-        connect()
         // Tunnel computes on its own queue and pushes here: the main thread
         // never waits behind splice traffic for a stats snapshot.
         transport.observeChannelStats { [weak self] stats in
             MainActor.assumeIsolated { self?.pushChannelStats(stats) }
         }
+        connect()
     }
 
     private func pushChannelStats(_ stats: [MacCapChannelStats]) {
@@ -267,6 +270,7 @@ final class MacCapHostBridge {
         self.lastSentStats = nil
         task.resume()
         send(["type": "status", "ops": MacCapOp.hostNames, "state": center.stateJSON(hostID)])
+        transport.publishChannelStats()
         receive(task, gen)
         pingTimer?.invalidate()
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in

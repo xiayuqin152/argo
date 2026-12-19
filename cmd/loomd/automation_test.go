@@ -207,3 +207,77 @@ func TestAutomationSameNamedTagDoesNotShadowBranch(t *testing.T) {
 		t.Fatalf("ownerInSnapshots(refs/tags/v1) err = %v, want non-branch ref error", err)
 	}
 }
+
+// Regression for automation-owner-aborts-on-unrelated-agent-missing-cwd:
+// An unrelated live agent whose worktree/CWD was deleted (or is empty, ENOTDIR,
+// or non-worktree .git dir) must not abort owner lookup for the active branch,
+// while ambiguity ("多个") and real context/permission errors remain fail-closed.
+func TestAutomationOwnerSkipsMissingOrNonWorktreeUnrelatedAgentCWD(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := t.TempDir()
+	base, _ = filepath.EvalSymlinks(base)
+	repo := filepath.Join(base, "repo")
+	if err := os.Mkdir(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "-q", "-b", "feat/live", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	regularFile := filepath.Join(base, "not-a-dir")
+	if err := os.WriteFile(regularFile, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	branch := automation.Branch{WS: "ws", Repo: repo, Name: "feat/live"}
+	view := func(id, cwd string) server.AgentSnapshot {
+		return server.AgentSnapshot{
+			Manifest: model.Manifest{ID: id, WorkspaceID: "ws", CWD: cwd},
+			Snapshot: model.Snapshot{Agents: []model.Agent{{Status: model.Active}}},
+		}
+	}
+
+	deletedBefore := filepath.Join(base, "wt-deleted-before")
+	deletedAfter := filepath.Join(base, "wt-deleted-after")
+	views := []server.AgentSnapshot{
+		view("stale-before", deletedBefore),
+		view("empty-cwd", ""),
+		view("enotdir-cwd", filepath.Join(regularFile, "child")),
+		view("dotgit-cwd", filepath.Join(repo, ".git")),
+		view("live-owner", repo),
+		view("stale-after", deletedAfter),
+	}
+	owner, err := ownerInSnapshots(context.Background(), repo, branch, views)
+	if err != nil || owner != "live-owner" {
+		t.Fatalf("ownerInSnapshots with deleted/non-worktree unrelated agents = (%q, %v), want (live-owner, nil)", owner, err)
+	}
+
+	// Ambiguity check stays fail-closed even alongside deleted unrelated agents.
+	ambigViews := append(views, view("second-owner", repo))
+	if _, err := ownerInSnapshots(context.Background(), repo, branch, ambigViews); err == nil || !strings.Contains(err.Error(), "多个") {
+		t.Fatalf("expected ambiguity error, got %v", err)
+	}
+
+	// Canceled context must fail closed rather than reporting "no online owner".
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ownerInSnapshots(canceledCtx, repo, branch, []server.AgentSnapshot{view("live-owner", repo)}); err == nil || strings.Contains(err.Error(), "没有在线的负责 Agent") {
+		t.Fatalf("canceled context should fail closed, got %v", err)
+	}
+
+	// Permission error on an existing unreadable parent dir must fail closed (when not running as root).
+	if os.Geteuid() != 0 {
+		noPerm := filepath.Join(base, "no-perm")
+		if err := os.Mkdir(noPerm, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(noPerm, 0000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(noPerm, 0700) })
+		permViews := []server.AgentSnapshot{view("unreadable", filepath.Join(noPerm, "sub")), view("live-owner", repo)}
+		if _, err := ownerInSnapshots(context.Background(), repo, branch, permViews); err == nil {
+			t.Fatal("permission error on CWD must fail closed, not be swallowed")
+		}
+	}
+}

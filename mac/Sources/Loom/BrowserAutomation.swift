@@ -638,18 +638,27 @@ final class BrowserAutomation {
             throw BrowserError.badArgs("页面没有打开的文件选择框；upload 需要 @eN 指向文件输入框或上传按钮")
         }
         if let target, case .point = target { throw BrowserError.badArgs("upload 只接受元素引用（如 @e12）") }
-        let urls = try await tabs.stageUpload(tab: id, files: files, ws: workspace, endpoint: transfer)
+        let (dir, urls) = try await tabs.stageUpload(tab: id, files: files, ws: workspace, endpoint: transfer)
+        var handedToWebKit = false
+        var armed: BrowserArmedUpload?
+        defer {
+            if let armed { tabs.disarmUpload(tab: id, armed) }
+            if !handedToWebKit && armed?.outcome != "" {
+                tabs.discardStagedUpload(tab: id, dir: dir)
+            }
+        }
         try check(view)
         let names = files.map(\.name)
         if chooser {
             try tabs.fulfillChooser(tab: id, urls: urls)
+            handedToWebKit = true
             return ["files": names, "via": "chooser"]
         }
         guard case .ref(let raw)? = target else { throw BrowserError.badArgs("upload 需要元素引用（如 @e12）") }
         let f = frames(view)
         let (t, ref) = try f.route(raw)
-        let armed = tabs.armUpload(tab: id, urls: urls)
-        defer { tabs.disarmUpload(tab: id, armed) }
+        let upload = tabs.armUpload(tab: id, urls: urls)
+        armed = upload
         let how = try await f.refCall(t, ref: ref, "return __loomAgent.chooseFile(ref, count)", ["ref": ref, "count": urls.count]) as? [String: Any]
         let method = how?["method"] as? String ?? "click"
         if method != "input" {
@@ -657,13 +666,14 @@ final class BrowserAutomation {
             try click(view, p.point, count: 1, right: false)
         }
         let end = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
-        while armed.outcome == nil, DispatchTime.now().uptimeNanoseconds < end {
+        while upload.outcome == nil, DispatchTime.now().uptimeNanoseconds < end {
             try await sleep(view, 50_000_000)
         }
-        guard let outcome = armed.outcome else {
+        guard let outcome = upload.outcome else {
             throw BrowserError("failed", "操作 @\(ref) 后页面没有打开文件选择框（@eN 应指向 <input type=file> 或会打开它的按钮）")
         }
         guard outcome.isEmpty else { throw BrowserError.badArgs(outcome) }
+        handedToWebKit = true
         return ["files": names, "via": method]
     }
 

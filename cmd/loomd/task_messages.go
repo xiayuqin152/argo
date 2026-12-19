@@ -38,24 +38,28 @@ func taskList(args []string) error {
 	if err != nil {
 		return err
 	}
-	var problems []error
 	var tasks []providers.TaskMeta
+	var drainErr, listErr error
 	if *counts {
-		tasks, err = providers.ListTasksReadOnlyUnordered()
+		tasks, listErr = providers.ListTasksReadOnlyUnordered()
 	} else {
-		var drainErr error
-		tasks, drainErr, err = providers.ListTasksAfterDrain()
-		if drainErr != nil {
-			problems = append(problems, fmt.Errorf("队列检查失败，未启动排队任务：%w", drainErr))
-		}
+		tasks, drainErr, listErr = providers.ListTasksAfterDrain()
 	}
-	if err != nil {
+	if listErr != nil {
 		// One damaged record must not hide the readable tasks; print every
 		// broken id and file path and exit 1 after listing the rest.
-		for _, line := range strings.Split(err.Error(), "\n") {
-			fmt.Fprintln(os.Stderr, "argo: 跳过损坏的任务记录："+line)
+		for _, line := range strings.Split(listErr.Error(), "\n") {
+			if line != "" {
+				fmt.Fprintln(os.Stderr, "argo: 跳过损坏的任务记录："+line)
+			}
 		}
-		problems = append(problems, err)
+		if drainErr != nil {
+			for _, line := range strings.Split(drainErr.Error(), "\n") {
+				if line != "" {
+					fmt.Fprintln(os.Stderr, "argo: 队列检查失败，未启动排队任务："+line)
+				}
+			}
+		}
 	}
 	var latestIDs map[string]string
 	if *summary || *latest {
@@ -107,8 +111,23 @@ func taskList(args []string) error {
 			}
 		}
 	}
-	if len(problems) > 0 {
-		return &control.Error{Msg: "部分后台任务记录无法读取，已跳过列表中的这些项（原文件保持原样）；每条后面写了只换回那一条的恢复命令", Code: control.CodeFailed}
+	if listErr != nil && drainErr != nil {
+		return &control.Error{
+			Msg:  "部分后台任务记录无法读取，已跳过列表中的这些项（原文件保持原样）；每条后面写了只换回那一条的恢复命令；队列检查失败，未启动排队任务：" + model.OneLine(drainErr.Error()),
+			Code: control.CodeFailed,
+		}
+	}
+	if listErr != nil {
+		return &control.Error{
+			Msg:  "部分后台任务记录无法读取，已跳过列表中的这些项（原文件保持原样）；每条后面写了只换回那一条的恢复命令",
+			Code: control.CodeFailed,
+		}
+	}
+	if drainErr != nil {
+		return &control.Error{
+			Msg:  "队列检查失败，未启动排队任务：" + model.OneLine(drainErr.Error()),
+			Code: control.CodeFailed,
+		}
 	}
 	return nil
 }

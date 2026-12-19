@@ -980,7 +980,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
 
   // Only the entries the user just confirmed are sent; the server removes
   // nothing outside that list (WS-1).
-  async function runSafe(entries, includeIgnored, staleOnly) {
+  async function runSafe(entries, includeIgnored, staleOnly, projectID = state.project) {
     if (!hostFocused(state.hostID)) {
       toast('已切换到其他主机，批量删除已取消', 'warn');
       return;
@@ -992,7 +992,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
       return;
     }
     try {
-      const res = await whileRemovingRoots(entries.map((e) => e.path), () => dialogApi.removeSafeWorktrees(state.project, M.batchRequest(entries, { deleteBranch: deleteBranch.checked, includeIgnored, staleOnly })), state.hostID);
+      const res = await whileRemovingRoots(entries.map((e) => e.path), () => dialogApi.removeSafeWorktrees(projectID, M.batchRequest(entries, { deleteBranch: deleteBranch.checked, includeIgnored, staleOnly })), state.hostID);
       const removed = res.removed?.length || 0;
       const failed = res.failed?.length || 0;
       toast(`已删除 ${removed} 个${failed ? `，${failed} 个失败` : ''}`);
@@ -1011,6 +1011,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
   // The 「陈旧可删」 preset runs the same two steps with staleOnly: the server
   // picks only stale entries and re-checks each one before removing it.
   async function safeRemove() {
+    const originProject = state.project;
     const batch = M.batchPlan(state.list || [], state.filter);
     if (batch.kind === 'none') return;
     const staleOnly = batch.kind === 'stale';
@@ -1026,10 +1027,10 @@ export async function openWorktrees({ projectId, filter } = {}) {
       const ok = await confirmDialog(staleOnly ? '批量删除陈旧的工作树？' : '批量删除可安全删除的工作树？',
         `将删除 ${plain.length} 个工作树：没有运行中的 Agent/终端、没有其他进程占用、没有改动、已合入 base、未锁定${staleOnly ? '，且最后提交和目录修改都在 14 天前' : ''}。${deleteBranch.checked ? '已合入的分支会一并删除' : '分支会保留'}。${archived ? `其中 ${archived} 个删除前会先运行归档命令。` : ''}${withIgnored.length ? `另有 ${withIgnored.length} 个含有被忽略文件的工作树，会在下一步单独确认。` : ''}`,
         { ok: `删除 ${plain.length} 个`, danger: true });
-      if (!ok) return;
-      await runSafe(plain, false, staleOnly);
+      if (!ok || state.closed || !hostFocused(state.hostID) || state.project !== originProject) return;
+      await runSafe(plain, false, staleOnly, originProject);
     }
-    if (!withIgnored.length) return;
+    if (!withIgnored.length || state.closed || !hostFocused(state.hostID) || state.project !== originProject) return;
     const rows = h('ul.wt-files', withIgnored.map((e) => h('li',
       h('code', e.path), h('div.wt-reasons.wt-ignored', M.ignoredText(e)))));
     const second = await modal({
@@ -1039,15 +1040,16 @@ export async function openWorktrees({ projectId, filter } = {}) {
         rows),
       buttons: [{ label: '保留它们', value: false }, { label: `仍然删除 ${withIgnored.length} 个`, value: true, danger: true }],
     });
-    if (second !== true) return;
-    await runSafe(withIgnored, true, staleOnly);
+    if (second !== true || state.closed || !hostFocused(state.hostID) || state.project !== originProject) return;
+    await runSafe(withIgnored, true, staleOnly, originProject);
   }
 
   // BG80-01: list the records first, clear only the confirmed ones. A record
   // whose HEAD commit nothing else holds stays unless its 「先保存提交」 is
   // ticked (the server then creates refs/argo/rescue/… before clearing).
   async function prune() {
-    if (state.project === 'all') return;
+    const originProject = state.project;
+    if (originProject === 'all') return;
     const plan = M.prunePlan(state.list);
     if (!plan.length) return;
     const rescue = new Set();
@@ -1069,11 +1071,11 @@ export async function openWorktrees({ projectId, filter } = {}) {
       buttons: [{ label: '取消', value: false }, { label: `清理 ${count()} 个`, value: true, danger: true }],
       init: (ctl) => { okEl = ctl.box.querySelector('footer .danger'); update(); },
     });
-    if (ok !== true) return;
+    if (ok !== true || state.closed || !hostFocused(state.hostID) || state.project !== originProject) return;
     const body = M.pruneRequest(plan, rescue);
     if (!body.paths.length) return;
     try {
-      const res = await whileRemovingRoots(body.paths, () => dialogApi.pruneWorktrees(state.project, body), state.hostID);
+      const res = await whileRemovingRoots(body.paths, () => dialogApi.pruneWorktrees(originProject, body), state.hostID);
       const failed = res.failed || [];
       const saved = (res.rescued || []).map((r) => `${basename(r.path)} → ${r.ref}`);
       reloadAfter(`已清理 ${res.removedCount || 0} 个失效记录${saved.length ? `，已保存提交：${saved.join('、')}` : ''}`);

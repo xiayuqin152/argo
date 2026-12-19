@@ -388,6 +388,31 @@ public struct BrowserHandshake: Equatable, Sendable {
         initialReadySettled = true
     }
 
+    /// Only an active `grantState` proves `hs.ready == true` on loomd; inactive
+    /// frames (`host_not_ready`, `usage`, `workspace_not_found`, ungranted
+    /// `expired`) can arrive while the server is still waiting for a matching
+    /// initial `ready`.
+    public mutating func observeGrantState(active: Bool) {
+        if active { initialReadySettled = true }
+    }
+
+    /// Only a `uiResult` that passed loomd's readiness check proves
+    /// `hs.ready == true`; `client_unavailable` and `usage` can be sent while
+    /// `!hs.ready`.
+    public mutating func observeUIResult(ok: Bool, code: String) {
+        if ok || (!code.isEmpty && code != "client_unavailable" && code != "usage") {
+            initialReadySettled = true
+        }
+    }
+
+    /// A `host_not_ready` rejection for a pending grant may retry immediately
+    /// only when a newer `ready` revision has already been sent since that
+    /// grant was issued; otherwise wait for the incoming `catalog` -> `ready`
+    /// -> `reconcileGrant()` to avoid a tight retry spin loop.
+    public func shouldRetryPendingGrant(reason: String, issuedAtReadyRevision: Int) -> Bool {
+        ready && reason == "host_not_ready" && readySentRevision > issuedAtReadyRevision
+    }
+
     public mutating func disconnected() {
         ready = false
     }

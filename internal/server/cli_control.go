@@ -418,7 +418,7 @@ func (s *Server) dispatchCLIRequest(r *http.Request, p argocli.Request, handler 
 		// tz is the page's zone report: the handler persists it as the user's
 		// observed zone and re-cuts every day boundary. That is a write, so a
 		// read route must not carry it (the summary then uses the user's zone).
-		if route.Pattern == "GET /api/usage/summary" && routed.URL.Query().Has("tz") {
+		if (route.Pattern == "GET /api/usage/summary" || route.Pattern == "GET /api/usage/upstream") && routed.URL.Query().Has("tz") {
 			writeError(w, http.StatusBadRequest, errors.New("tz 会改写 Argo 记录的用户时区，argo-cli 不能传；用量按用户当前时区切天"))
 			return
 		}

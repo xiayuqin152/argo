@@ -294,3 +294,386 @@ func TestMergeTaskAndPickRaceIntoChecksAddDirsActiveChecksAndCrashedWriters(t *t
 		t.Fatalf("integ-crashed should have been refreshed to ended: %+v err=%v", refreshed, err)
 	}
 }
+
+// Regression for taskmerge-and-race-merge-skip-worktree-identity-and-source-busy:
+// MergeTask and checkRaceMerge must run checkReusableWorktree (returning 409
+// conflict RaceError; checkRaceMerge including manualMerge) so switched/detached
+// source worktrees never silently merge stale branch tips. MergeTask must also
+// guard source worktree occupancy across earlier rounds and sibling writers/checks
+// (with "任务工作树" wording, refreshing crashed tasks, allowing readonly observers,
+// and preserving w.RemovedAt != nil behavior).
+func TestMergeTaskAndCheckRaceMergeVerifyWorktreeIdentityAndSourceBusy(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	dir := filepath.Dir(e.repo)
+	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"} {
+		t.Setenv(k, "fixture")
+	}
+	for _, k := range []string{"GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
+		t.Setenv(k, "fixture@invalid")
+	}
+
+	integ := filepath.Join(dir, "integ-src")
+	gitFixture(t, e.repo, "worktree", "add", "-q", "-b", "next", integ)
+	otherRepo := newGitRepo(t)
+
+	plan, err := planTaskWorktree(e.repo, "feat/src-guard", "next", filepath.Join(dir, "wt-src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTaskWorktree(plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plan.Path, "c1.txt"), []byte("c1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, plan.Path, "add", "-A")
+	gitFixture(t, plan.Path, "commit", "-qm", "c1")
+
+	now := time.Now().UTC()
+	earlier := now.Add(-2 * time.Minute)
+	selfPID := os.Getpid()
+	selfStart := ProcessStart(selfPID)
+	deadPID := deadTestPID(t)
+
+	// Two-round family: r1 (earlier) and r2 (latest), both ended.
+	writeTaskFixture(t, TaskMeta{
+		ID: "fam-r1", TaskID: "fam-r1", CLI: "claude", Engine: "claude", Autonomy: AutonomyReadonly,
+		Workdir: plan.Path, WriteRoot: "", Worktree: plan,
+		Status: TaskDone, Outcome: OutcomeReportedDone, Created: earlier, Finished: &earlier,
+	}, "r1")
+	writeTaskFixture(t, TaskMeta{
+		ID: "fam-r2", TaskID: "fam-r1", Prev: "fam-r1", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan,
+		Status: TaskDone, Outcome: OutcomeReportedDone, Created: now, Finished: &now,
+	}, "r2")
+
+	assertMergeConflict := func(why string, wants ...string) error {
+		t.Helper()
+		before := gitFixture(t, integ, "rev-parse", "HEAD")
+		_, err := MergeTask("fam-r2", integ)
+		var re *RaceError
+		if err == nil || !errors.As(err, &re) || re.Kind != "conflict" {
+			t.Fatalf("%s: expected conflict RaceError, got %v", why, err)
+		}
+		for _, w := range wants {
+			if !strings.Contains(err.Error(), w) {
+				t.Fatalf("%s: error %v lacks %q", why, err, w)
+			}
+		}
+		if after := gitFixture(t, integ, "rev-parse", "HEAD"); after != before {
+			t.Fatalf("%s mutated integration HEAD: %s -> %s", why, before, after)
+		}
+		return err
+	}
+
+	// 1) Switched branch in clean worktree must refuse MergeTask with 409 conflict.
+	gitFixture(t, plan.Path, "checkout", "-q", "-b", "feat/src-guard-fix")
+	if err := os.WriteFile(filepath.Join(plan.Path, "c2.txt"), []byte("real fix\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, plan.Path, "add", "-A")
+	gitFixture(t, plan.Path, "commit", "-qm", "real fix")
+	assertMergeConflict("switched branch", "feat/src-guard-fix", "feat/src-guard")
+
+	// 2) Detached HEAD in clean worktree must refuse MergeTask with 409 conflict.
+	gitFixture(t, plan.Path, "checkout", "-q", "--detach", "HEAD")
+	assertMergeConflict("detached HEAD", "detached HEAD")
+
+	// Restore branch feat/src-guard.
+	gitFixture(t, plan.Path, "checkout", "-q", "feat/src-guard")
+
+	// 3) Earlier family round with confirmed active --check blocks MergeTask.
+	confirmedAt := now
+	writeTaskFixture(t, TaskMeta{
+		ID: "fam-r1", TaskID: "fam-r1", CLI: "claude", Engine: "claude", Autonomy: AutonomyReadonly,
+		Workdir: plan.Path, WriteRoot: "", Worktree: plan,
+		Status: TaskDone, Outcome: OutcomeReportedDone, Created: earlier, Finished: &earlier,
+		RunnerPID: selfPID, RunnerStart: selfStart,
+		CheckSpec: &TaskCheckSpec{Command: "go test ./...", Source: CheckSourceRepo, ConfirmedAt: &confirmedAt},
+		Check:     &TaskCheck{State: checkRunning, Command: "go test ./...", Started: now},
+	}, "r1")
+	assertMergeConflict("earlier round confirmed check", "fam-r1")
+	// Settle earlier round check.
+	writeTaskFixture(t, TaskMeta{
+		ID: "fam-r1", TaskID: "fam-r1", CLI: "claude", Engine: "claude", Autonomy: AutonomyReadonly,
+		Workdir: plan.Path, WriteRoot: "", Worktree: plan,
+		Status: TaskDone, Outcome: OutcomeReportedDone, Created: earlier, Finished: &earlier,
+		CheckSpec: &TaskCheckSpec{Command: "go test ./...", Source: CheckSourceRepo, ConfirmedAt: &confirmedAt},
+		Check:     &TaskCheck{State: checkPassed, Command: "go test ./...", Started: now, Finished: &now},
+	}, "r1")
+
+	// 4) Live sibling --add-dir writer on source worktree blocks MergeTask with "任务工作树" label (not "目标").
+	writeTaskFixture(t, TaskMeta{
+		ID: "src-adddir-writer", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{plan.Path}, Status: TaskRunning,
+		PID: selfPID, RunnerPID: selfPID, RunnerStart: selfStart, Created: now,
+	}, "p")
+	err = assertMergeConflict("source --add-dir writer", "src-adddir-writer", "任务工作树")
+	if strings.Contains(err.Error(), "目标 "+plan.Path) {
+		t.Fatalf("source busy message must not mislabel source worktree as 目标: %v", err)
+	}
+	writeTaskFixture(t, TaskMeta{
+		ID: "src-adddir-writer", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{plan.Path}, Status: TaskDone, Finished: &now, Created: now,
+	}, "p")
+
+	// 5) Crashed sibling writer + live readonly observer on source worktree must NOT wedge MergeTask.
+	writeTaskFixture(t, TaskMeta{
+		ID: "src-crashed-writer", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: plan.Path, WriteRoot: plan.Path, Status: TaskRunning,
+		PID: deadPID, RunnerPID: deadPID, RunnerStart: "dead-start", Created: now.Add(-time.Hour),
+	}, "p")
+	writeTaskFixture(t, TaskMeta{
+		ID: "src-ro-observer", CLI: "claude", Engine: "claude", Autonomy: AutonomyReadonly,
+		Workdir: plan.Path, WriteRoot: "", Status: TaskRunning,
+		PID: selfPID, RunnerPID: selfPID, RunnerStart: selfStart, Created: now,
+	}, "p")
+	mres, err := MergeTask("fam-r2", integ)
+	if err != nil || mres.Commit == "" {
+		t.Fatalf("MergeTask after crashed writer + ro observer should succeed: %+v %v", mres, err)
+	}
+	if fresh, err := ReadTask("src-crashed-writer"); err != nil || !fresh.Ended() {
+		t.Fatalf("src-crashed-writer should be refreshed to ended: %+v %v", fresh, err)
+	}
+
+	// 6) Explicit w.RemovedAt != nil preserves merging the kept branch even after worktree directory is gone.
+	plan2, err := planTaskWorktree(e.repo, "feat/src-removed", "next", filepath.Join(dir, "wt-src-rem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTaskWorktree(plan2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plan2.Path, "rem.txt"), []byte("rem\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, plan2.Path, "add", "-A")
+	gitFixture(t, plan2.Path, "commit", "-qm", "rem")
+	gitFixture(t, e.repo, "worktree", "remove", "--force", plan2.Path)
+	remAt := now
+	plan2.RemovedAt = &remAt
+	writeTaskFixture(t, TaskMeta{
+		ID: "fam-removed", TaskID: "fam-removed", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: plan2.Path, WriteRoot: plan2.Path, Worktree: plan2,
+		Status: TaskDone, Outcome: OutcomeReportedDone, Created: now, Finished: &now,
+	}, "rem")
+	if res, err := MergeTask("fam-removed", integ); err != nil || res.Commit == "" {
+		t.Fatalf("MergeTask with RemovedAt != nil should merge kept branch: %+v %v", res, err)
+	}
+
+	// 7) checkRaceMerge (PickRace --merge) must refuse switched branch and detached HEAD with conflict + manualMerge.
+	rec := e.fixtureRace(t, "rid", "alpha", "beta")
+	alpha := rec.Members[0]
+	gitFixture(t, alpha.Path, "checkout", "-q", "-b", "alpha-switched")
+	if err := os.WriteFile(filepath.Join(alpha.Path, "real.txt"), []byte("real\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, alpha.Path, "add", "-A")
+	gitFixture(t, alpha.Path, "commit", "-qm", "real fix")
+	mustRefuse(t, e, rec, "alpha", true, "conflict", "alpha-switched", manual(rec, "alpha"))
+
+	gitFixture(t, alpha.Path, "checkout", "-q", "--detach", "HEAD")
+	mustRefuse(t, e, rec, "alpha", true, "conflict", "detached HEAD", manual(rec, "alpha"))
+
+	// Restore branch on alpha, verify --add-dir writer blocks PickRace --merge, while ro --add-dir observer does not.
+	gitFixture(t, alpha.Path, "checkout", "-q", alpha.Branch)
+	writeTaskFixture(t, TaskMeta{
+		ID: "win-adddir-writer", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{alpha.Path}, Status: TaskRunning,
+		PID: selfPID, RunnerPID: selfPID, RunnerStart: selfStart, Created: now,
+	}, "p")
+	mustRefuse(t, e, rec, "alpha", true, "conflict", "win-adddir-writer", manual(rec, "alpha"))
+	writeTaskFixture(t, TaskMeta{
+		ID: "win-adddir-writer", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{alpha.Path}, Status: TaskDone, Finished: &now, Created: now,
+	}, "p")
+	writeTaskFixture(t, TaskMeta{
+		ID: "win-ro-adddir", CLI: "claude", Engine: "claude", Autonomy: AutonomyReadonly,
+		Workdir: otherRepo, WriteRoot: "", AddDirs: []string{alpha.Path}, Status: TaskRunning,
+		PID: selfPID, RunnerPID: selfPID, RunnerStart: selfStart, Created: now,
+	}, "p")
+	if res, err := PickRace(rec.ID, "alpha", true, RemoveOptions{}); err != nil || res.Merged == nil {
+		t.Fatalf("PickRace --merge with readonly --add-dir observer should succeed: %+v %v", res, err)
+	}
+}
+
+// Regression for taskworktree-uses-path-ignores-add-dirs:
+// RemoveTaskWorktree and PickRace loser removal must respect TaskMeta.AddDirs
+// (including symlinks, subdirs, and parent dirs for writers, and exact/subdir
+// AddDirs for readonly readers), while never letting WorkspaceKit ancestor
+// readonly tasks or ended tasks' AddDirs checks falsely block deletion.
+func TestTaskWorktreeRemoveAndRacePickRespectAddDirs(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	wsRoot := filepath.Dir(e.repo)
+	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"} {
+		t.Setenv(k, "fixture")
+	}
+	for _, k := range []string{"GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
+		t.Setenv(k, "fixture@invalid")
+	}
+
+	otherRepo := newGitRepo(t)
+	now := time.Now().UTC()
+	selfPID := os.Getpid()
+	selfStart := ProcessStart(selfPID)
+	deadPID := deadTestPID(t)
+
+	// Set up a merged worktree with an ignored file to also ensure live --add-dir
+	// refusal takes precedence over IgnoredFilesError.
+	plan, err := planTaskWorktree(e.repo, "feat/adddir-rm", "HEAD", filepath.Join(wsRoot, "wt-adddir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTaskWorktree(plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plan.Path, ".gitignore"), []byte("*.tmp\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, plan.Path, "add", ".gitignore")
+	gitFixture(t, plan.Path, "commit", "-qm", "ignore rule")
+	gitFixture(t, e.repo, "merge", "--ff-only", plan.Branch)
+	if err := os.WriteFile(filepath.Join(plan.Path, "keep.tmp"), []byte("ignored\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wtSub := filepath.Join(plan.Path, "sub")
+	if err := os.MkdirAll(wtSub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	wtLink := filepath.Join(wsRoot, "wt-adddir-link")
+	if err := os.Symlink(plan.Path, wtLink); err != nil {
+		t.Fatal(err)
+	}
+	writeTaskFixture(t, TaskMeta{
+		ID: "wt-owner", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan,
+		Status: TaskDone, Outcome: OutcomeReportedDone, Created: now, Finished: &now,
+	}, "owner")
+
+	mustBlockRemove := func(why, wantID string) {
+		t.Helper()
+		_, err := RemoveTaskWorktree("wt-owner", RemoveOptions{})
+		if err == nil {
+			t.Fatalf("%s: RemoveTaskWorktree succeeded unexpectedly", why)
+		}
+		var ie *IgnoredFilesError
+		if errors.As(err, &ie) {
+			t.Fatalf("%s: sibling refusal was masked as IgnoredFilesError: %v", why, err)
+		}
+		if !strings.Contains(err.Error(), wantID) {
+			t.Fatalf("%s: error %v lacks task ID %q", why, err, wantID)
+		}
+		if _, statErr := os.Stat(plan.Path); statErr != nil {
+			t.Fatalf("%s: worktree was deleted: %v", why, statErr)
+		}
+	}
+
+	// 1) Queued writer with --add-dir pointing to worktree (via symlink) blocks RemoveTaskWorktree.
+	writeTaskFixture(t, TaskMeta{
+		ID: "q-adddir-writer", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{wtLink},
+		Status: TaskQueued, Created: now,
+	}, "p")
+	mustBlockRemove("queued --add-dir writer via symlink", "q-adddir-writer")
+	os.RemoveAll(mustTaskDir(t, "q-adddir-writer"))
+
+	// 2) Running writer with --add-dir pointing to parent dir containing worktree blocks RemoveTaskWorktree.
+	writeTaskFixture(t, TaskMeta{
+		ID: "parent-adddir-writer", CLI: "claude", Engine: "claude", Autonomy: AutonomyWorkspace,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{wsRoot},
+		Status: TaskRunning, PID: selfPID, RunnerPID: selfPID, RunnerStart: selfStart, Created: now,
+	}, "p")
+	mustBlockRemove("parent --add-dir writer", "parent-adddir-writer")
+	os.RemoveAll(mustTaskDir(t, "parent-adddir-writer"))
+
+	// 3) Running readonly task whose --add-dir is inside the worktree blocks deletion (must not unlink reader's dir).
+	writeTaskFixture(t, TaskMeta{
+		ID: "ro-child-adddir", CLI: "claude", Engine: "claude", Autonomy: AutonomyReadonly,
+		Workdir: otherRepo, WriteRoot: "", AddDirs: []string{wtSub},
+		Status: TaskRunning, PID: selfPID, RunnerPID: selfPID, RunnerStart: selfStart, Created: now,
+	}, "p")
+	mustBlockRemove("readonly --add-dir inside worktree", "ro-child-adddir")
+	os.RemoveAll(mustTaskDir(t, "ro-child-adddir"))
+
+	// 4) Non-blocking cases:
+	// (a) Live readonly task at parent workspace root (-w wsRoot and --add-dir wsRoot) must NOT block.
+	writeTaskFixture(t, TaskMeta{
+		ID: "ro-workspace-ancestor", CLI: "claude", Engine: "claude", Autonomy: AutonomyReadonly,
+		Workdir: wsRoot, WriteRoot: "", AddDirs: []string{wsRoot},
+		Status: TaskRunning, PID: selfPID, RunnerPID: selfPID, RunnerStart: selfStart, Created: now,
+	}, "p")
+	// (b) Ended task in otherRepo with CheckInProgress and AddDirs pointing to worktree must NOT trigger ErrCheckRunning.
+	writeTaskFixture(t, TaskMeta{
+		ID: "ended-adddir-check", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{plan.Path},
+		Status: TaskDone, Outcome: OutcomeReportedDone, Finished: &now, Created: now,
+		RunnerPID: selfPID, RunnerStart: selfStart,
+		CheckSpec: &TaskCheckSpec{Command: "make test", Source: CheckSourceTask},
+		Check:     &TaskCheck{Command: "make test", State: checkRunning, Started: now},
+	}, "p")
+	// (c) Crashed --add-dir writer is refreshed and does NOT wedge removal.
+	writeTaskFixture(t, TaskMeta{
+		ID: "crashed-adddir-writer", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{plan.Path},
+		Status: TaskRunning, PID: deadPID, RunnerPID: deadPID, RunnerStart: "dead-start", Created: now.Add(-time.Hour),
+	}, "p")
+	// Remove the ignored file so RemoveTaskWorktree succeeds cleanly once non-blocking tasks are ignored.
+	os.Remove(filepath.Join(plan.Path, "keep.tmp"))
+	if _, err := RemoveTaskWorktree("wt-owner", RemoveOptions{}); err != nil {
+		t.Fatalf("RemoveTaskWorktree blocked by non-blocking ancestor/ended-adddir/crashed tasks: %v", err)
+	}
+	if fresh, err := ReadTask("crashed-adddir-writer"); err != nil || !fresh.Ended() {
+		t.Fatalf("crashed-adddir-writer should be refreshed to ended: %+v %v", fresh, err)
+	}
+
+	// 5) Nested worktree inside main repo: writer with --add-dir /repo/sub must NOT falsely match /repo/.worktrees/nested.
+	repoSub := filepath.Join(e.repo, "sub")
+	if err := os.MkdirAll(repoSub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	nestedPath := filepath.Join(e.repo, ".worktrees", "nested")
+	nestedPlan, err := planTaskWorktree(e.repo, "feat/nested", "HEAD", nestedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTaskWorktree(nestedPlan); err != nil {
+		t.Fatal(err)
+	}
+	writeTaskFixture(t, TaskMeta{
+		ID: "nested-owner", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: nestedPlan.Path, WriteRoot: nestedPlan.Path, Worktree: nestedPlan,
+		Status: TaskDone, Outcome: OutcomeReportedDone, Created: now, Finished: &now,
+	}, "nested")
+	writeTaskFixture(t, TaskMeta{
+		ID: "sibling-sub-adddir", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{repoSub},
+		Status: TaskRunning, PID: selfPID, RunnerPID: selfPID, RunnerStart: selfStart, Created: now,
+	}, "p")
+	if _, err := RemoveTaskWorktree("nested-owner", RemoveOptions{}); err != nil {
+		t.Fatalf("RemoveTaskWorktree on nested worktree falsely blocked by sibling --add-dir /repo/sub: %v", err)
+	}
+	os.RemoveAll(mustTaskDir(t, "sibling-sub-adddir"))
+
+	// 6) PickRace loser removal refuses when a live --add-dir task references the loser's worktree.
+	rec := e.fixtureRace(t, "radddir", "alpha", "beta")
+	beta := rec.Members[1]
+	writeTaskFixture(t, TaskMeta{
+		ID: "loser-adddir-writer", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{beta.Path},
+		Status: TaskRunning, PID: selfPID, RunnerPID: selfPID, RunnerStart: selfStart, Created: now,
+	}, "p")
+	mustRefuse(t, e, rec, "alpha", false, "conflict", "loser-adddir-writer")
+	if _, err := os.Stat(beta.Path); err != nil {
+		t.Fatalf("loser worktree deleted under live --add-dir writer: %v", err)
+	}
+	os.RemoveAll(mustTaskDir(t, "loser-adddir-writer"))
+	if _, err := PickRace(rec.ID, "alpha", false, RemoveOptions{}); err != nil {
+		t.Fatalf("PickRace without --merge should succeed with ancestor readonly task: %v", err)
+	}
+}

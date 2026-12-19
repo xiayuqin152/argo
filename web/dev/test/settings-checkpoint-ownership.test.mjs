@@ -95,8 +95,8 @@ test('the production checkpoint dialog uses the same read ownership before touch
     assert.deepEqual(mirror(), before);
     assert.equal(saves, 0);
     const close = all(overlays).find((el) => el.classList.contains('dlg-close'));
-    assert.ok(close, 'production dialog was rendered');
-    close.click(); await dialog;
+    assert.equal(close, undefined, 'stale checkpoint dialog is suppressed after host switch');
+    await dialog;
   } finally {
     all(overlays).find((el) => el.classList.contains('dlg-close'))?.click();
     if (dialog) await dialog;

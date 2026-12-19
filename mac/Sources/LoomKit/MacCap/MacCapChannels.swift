@@ -175,6 +175,9 @@ public protocol MacCapChannelTransport: Sendable {
     /// arrive on the main queue every 2 s, so the caller never has to read
     /// them synchronously from the data queue. Default: no stats to push.
     func observeChannelStats(_ observe: (@Sendable ([MacCapChannelStats]) -> Void)?)
+    /// Asynchronously computes and delivers a fresh live channel-stats snapshot
+    /// to the active observer, bypassing periodic deduplication. Default: no-op.
+    func publishChannelStats()
     func openChannel(_ spec: MacCapChannelSpec) async throws -> MacCapChannelSpec
     func closeChannel(_ name: String)
     func closeChannels()
@@ -183,6 +186,7 @@ public protocol MacCapChannelTransport: Sendable {
 
 public extension MacCapChannelTransport {
     func observeChannelStats(_ observe: (@Sendable ([MacCapChannelStats]) -> Void)?) {}
+    func publishChannelStats() {}
 }
 
 /// Per-host saved intent. Suspending closes every live stream while keeping

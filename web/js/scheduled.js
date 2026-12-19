@@ -573,6 +573,7 @@ export function scheduledSection(box) {
     if (target.kind === 'terminal') return openTerminal(run, item);
     try {
       const t = await hostApi.taskTranscript(target.id, 0, 0);
+      if (!panelVisible(box) || !hostFocused(hostID)) return;
       const offer = continueOffer(t);
       const picked = await modal({
         title: `任务 ${target.id}`,
@@ -585,9 +586,9 @@ export function scheduledSection(box) {
           offer.hint ? h('p.hint', offer.hint) : null),
         buttons: taskButtons(offer),
       });
-      if (picked === 'continue') await continueTask(target.id, run.ws || item?.workspaceId, hostID);
+      if (picked === 'continue' && hostFocused(hostID)) await continueTask(target.id, run.ws || item?.workspaceId, hostID);
     } catch (e) {
-      toastError('读取任务失败：', e);
+      if (hostFocused(hostID)) toastError('读取任务失败：', e);
     }
   }
 
@@ -597,35 +598,50 @@ export function scheduledSection(box) {
 
   // ---------- demo replay (FT127-03) ----------
   async function pickDemo() {
-    let current = '';
-    try { current = (await import('./main.js'))._debug?.currentWorkspace?.() || ''; } catch { /* page without a workspace */ }
-    const wsSel = h('select', { 'aria-label': '工作区' }, workspaces.map((w) => h('option', { value: w.id, selected: w.id === current }, w.name)));
+    const current = hostFocused(hostID) ? (app.wsId || '') : '';
+    const initialWs = workspaces.some((w) => w.id === current) ? current : (workspaces[0]?.id || '');
+    const wsSel = h('select', { 'aria-label': '工作区' }, workspaces.map((w) => h('option', { value: w.id, selected: w.id === initialWs }, w.name)));
+    if (initialWs) wsSel.value = initialWs;
     const rows = h('div.sched-runs');
     const note = h('p.sched-warning', { role: 'alert', hidden: true });
     let close = () => {};
+    let fillSeq = 0;
     const fill = async () => {
+      const seq = ++fillSeq;
+      const ws = wsSel.value;
       note.hidden = true;
+      if (!ws) {
+        rows.replaceChildren(h('div.sched-empty', '还没有工作区。'));
+        return;
+      }
+      rows.replaceChildren(h('div.sched-empty', '正在读取…'));
       let demos = [];
-      try { demos = (await hostApi.listDemos(wsSel.value)).demos || []; }
-      catch (e) { rows.replaceChildren(h('div.sched-empty', '读取演示库失败：' + e.message)); return; }
+      try { demos = (await hostApi.listDemos(ws)).demos || []; }
+      catch (e) {
+        if (seq !== fillSeq) return;
+        rows.replaceChildren(h('div.sched-empty', '读取演示库失败：' + e.message));
+        return;
+      }
+      if (seq !== fillSeq) return;
       rows.replaceChildren(...(demos.length ? demos.map((d) => h('button.sched-run', {
         type: 'button', onclick: () => {
-          if (scheduleDemoReplay(wsSel.value, d, (msg) => { note.textContent = msg; note.hidden = false; })) close();
+          if (!panelVisible(box) || !hostFocused(hostID)) { close(); return; }
+          if (scheduleDemoReplay(ws, d, (msg) => { note.textContent = msg; note.hidden = false; })) close();
         },
       }, h('span.sched-run-main', h('span', d.name || d.id), h('span.sched-run-sum',
         `${d.steps ?? '?'} 步` + (d.vars?.length ? ` · 需要变量 ${d.vars.join('、')}` : '')))))
         : [h('div.sched-empty', '这个工作区的演示库是空的。在浏览器里录一段演示并交出后，它会出现在这里。')]));
     };
     wsSel.addEventListener('change', fill);
-    if (!wsSel.value && workspaces[0]) wsSel.value = workspaces[0].id;
     await fill();
-    if (!panelVisible(box)) return;
+    if (!panelVisible(box) || !hostFocused(hostID)) return;
     await modal({
       title: '定时回放演示',
       body: h('div.sched-demo-pick', h('div.sched-row', h('div.lbl', '工作区'), h('div.sched-ctrl', wsSel)), note, rows,
         h('p.hint', '用 Shell 方式在后台终端里运行 argo browser replay，任一步失败即退出码非 0；默认「只在失败时」通知。')),
       buttons: [{ label: '取消', value: null }],
       init: (ctl) => { close = () => ctl.close(null); },
+      onDispose: () => { fillSeq++; },
     });
   }
 

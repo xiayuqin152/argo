@@ -22,7 +22,7 @@ export function registerDialog(dialog) {
   stack.push(dialog);
   return {
     isTop: () => stack[stack.length - 1] === dialog,
-    remove: () => stack.splice(stack.indexOf(dialog), 1),
+    remove: () => { const i = stack.indexOf(dialog); if (i >= 0) stack.splice(i, 1); },
   };
 }
 export function consumeDialogShortcut(id, event) {
@@ -87,9 +87,15 @@ export function modal({ title, body, buttons = [], center = false, init, labelId
     // close(v, {restoreFocus: false}): the caller moves the keyboard itself
     // (FT58-03: a picked directory's terminal), so it does not go back to the opener.
     const ctl = { close: (v, { restoreFocus: back = true } = {}) => { if (pending) handedOff = true; if (!back) keepFocus = true; done(v); dispose(v); }, box, navigationIntent, get background() { return background && !shown; } };
-    let shown = false, settled = false, background = false, asking = false, handedOff = false, disposed = false;
+    const originHost = typeof activeHostID === 'function' ? activeHostID() : 'self';
+    let shown = false, settled = false, background = false, asking = false, handedOff = false, disposed = false, originRemoved = false;
     let pending = 0, busyTimer = 0, restored = false, keepFocus = false, job = null;
     let fields = null; // trackFields(body), from after init: its fills are the baseline
+    const offRemoved = typeof bus?.on === 'function' ? bus.on('hosts-removed', (ids = []) => {
+      if (!Array.isArray(ids) || !ids.includes(originHost)) return;
+      originRemoved = true;
+      if (!shown && !pending) dispose(null);
+    }) : null;
     for (const b of buttons) {
       foot.append(h('button.btn' + (b.primary ? '.primary' : '') + (b.danger ? '.danger' : ''), {
         type: 'button', onclick: () => press(b),
@@ -106,6 +112,7 @@ export function modal({ title, body, buttons = [], center = false, init, labelId
       catch (e) { if (background && !shown) failed(e?.message); throw e; }
       finally { submitting(-1); }
       if (handedOff) { handedOff = false; return; }
+      if (originRemoved && !shown) { dispose(null); return; }
       if (shown) { if (r !== false) done(r === undefined ? b.value : r); return; }
       if (!background) return; // another button's result closed it meanwhile
       if (r === false) failed();
@@ -129,6 +136,7 @@ export function modal({ title, body, buttons = [], center = false, init, labelId
     function dispose(v) {
       if (disposed) return;
       disposed = true;
+      offRemoved?.();
       onDispose?.(v);
     }
     function finish(v, late = false) {
@@ -142,10 +150,25 @@ export function modal({ title, body, buttons = [], center = false, init, labelId
     // open for a reason it shows itself (an error, a choice to make, or a
     // keep-open action's new state). Say so and offer it back as it was.
     function failed(msg) {
-      if (disposed) return;
+      if (disposed || originRemoved) { dispose(null); return; }
       const why = msg || $$('.error-text, [role=alert]', box).map((x) => (x.querySelector('.err-summary') || x).textContent.trim()).filter(Boolean).join('；');
+      const curHost = typeof activeHostID === 'function' ? activeHostID() : originHost;
+      if (curHost !== originHost) {
+        dispose(null);
+        if (why) toast(`「${titleText()}」没有完成：${why}`, 'err');
+        else toast(`「${titleText()}」已在后台处理完，请切回原主机重新操作`, 'warn');
+        return;
+      }
       if (draftKey && why) keepDraft(draftKey, fields?.changes() || []);
-      const reopen = { label: '打开', run: () => { if (shown || disposed) return; show(); ($$('[aria-invalid="true"], input, select, textarea', box)[0] || closeBtn).focus(); } };
+      const reopen = { label: '打开', run: () => {
+        if (shown || disposed || originRemoved) return;
+        if ((typeof activeHostID === 'function' ? activeHostID() : originHost) !== originHost) {
+          toast('请先切回打开该窗口的主机再重新打开', 'warn');
+          return;
+        }
+        show();
+        ($$('[aria-invalid="true"], input, select, textarea', box)[0] || closeBtn).focus();
+      } };
       if (why) toast(`「${titleText()}」没有完成：${why}`, 'err', { action: reopen });
       else toast(`「${titleText()}」已在后台处理完`, '', { action: reopen });
     }

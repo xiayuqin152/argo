@@ -49,6 +49,10 @@ func mergeTaskOverlapsTarget(t TaskMeta, canonTarget string) (writeOverlap bool,
 // Argo --check), returning "" when target is idle. Non-ended overlapping tasks
 // are refreshed so dead/crashed tasks do not permanently wedge merges.
 func mergeTargetBusyReason(target string, tasks []TaskMeta) string {
+	return mergeCheckoutBusyReason("目标", target, tasks)
+}
+
+func mergeCheckoutBusyReason(label, target string, tasks []TaskMeta) string {
 	canonTarget := checkCheckoutRoot(target, "")
 	if canonTarget == "" {
 		canonTarget = filepath.Clean(target)
@@ -78,18 +82,18 @@ func mergeTargetBusyReason(target string, tasks []TaskMeta) string {
 				continue
 			}
 			if writeOverlap {
-				return fmt.Sprintf("目标 %s 正被任务 %s（%s）写入，等它结束再合并", target, t.ID, t.Status)
+				return fmt.Sprintf("%s %s 正被任务 %s（%s）写入，等它结束再合并", label, target, t.ID, t.Status)
 			}
 			if addDir != "" {
-				return fmt.Sprintf("目标 %s 在运行中任务 %s（%s）的附加目录 %s 里，等它结束再合并", target, t.ID, t.Status, addDir)
+				return fmt.Sprintf("%s %s 在运行中任务 %s（%s）的附加目录 %s 里，等它结束再合并", label, target, t.ID, t.Status, addDir)
 			}
 			continue
 		}
 		if CheckInProgress(t) && pathsOverlap(taskCheckRoot(t), canonTarget) {
 			if checkQueued(t.Check) {
-				return fmt.Sprintf("目标 %s 中任务 %s 的复核还在排队，等它结束或取消后再合并", target, t.ID)
+				return fmt.Sprintf("%s %s 中任务 %s 的复核还在排队，等它结束或取消后再合并", label, target, t.ID)
 			}
-			return fmt.Sprintf("目标 %s 中任务 %s 的检查还在运行，等它结束后再合并", target, t.ID)
+			return fmt.Sprintf("%s %s 中任务 %s 的检查还在运行，等它结束后再合并", label, target, t.ID)
 		}
 	}
 	return ""
@@ -232,6 +236,26 @@ func MergeTask(id, into string) (TaskMergeResult, error) {
 	if CheckInProgress(last) {
 		return TaskMergeResult{}, raceConflict("任务 %s 的最新一轮 %s 的复核还在运行，结束后再合并", family, last.ID)
 	}
+	for _, r := range rounds[:len(rounds)-1] {
+		if !r.Ended() && r.Status != TaskQueued {
+			if fresh, err := RefreshTask(r.ID); err == nil {
+				r = fresh
+			} else if errors.Is(err, os.ErrNotExist) {
+				continue
+			} else {
+				var incomplete taskCleanupIncompleteError
+				if errors.As(err, &incomplete) && !fresh.Ended() {
+					r = fresh
+				}
+			}
+		}
+		if !r.Ended() {
+			return TaskMergeResult{}, raceConflict("任务 %s 的历史轮次 %s 还在 %s，结束后再合并", family, r.ID, r.Status)
+		}
+		if CheckInProgress(r) {
+			return TaskMergeResult{}, raceConflict("任务 %s 的历史轮次 %s 的复核还在运行，结束后再合并", family, r.ID)
+		}
+	}
 	var w *TaskWorktree
 	for _, r := range rounds {
 		if r.Worktree != nil {
@@ -245,13 +269,20 @@ func MergeTask(id, into string) (TaskMergeResult, error) {
 		return TaskMergeResult{}, raceConflict("任务 %s 的工作树记录在合并期间发生变化，请重试", family)
 	}
 	if w.RemovedAt == nil {
+		wt := *w
+		if err := checkReusableWorktree(&wt); err != nil {
+			return TaskMergeResult{}, raceConflict("%v", err)
+		}
+		if reason := mergeCheckoutBusyReason("任务工作树", w.Path, tasks); reason != "" {
+			return TaskMergeResult{}, raceConflict("%s", reason)
+		}
 		if dirty, err := gitTrim(w.Path, "status", "--porcelain", "--untracked-files=all"); err != nil {
 			return TaskMergeResult{}, fmt.Errorf("读取任务工作树状态失败：%v", err)
 		} else if dirty != "" {
 			return TaskMergeResult{}, raceConflict("任务工作树 %s 还有未提交改动，先在那里提交", w.Path)
 		}
 	}
-	top, target, err := checkMergeInto(w.Repo, into)
+	top, target, err := checkMergeIntoWith(w.Repo, into, func() ([]TaskMeta, error) { return tasks, nil })
 	if err != nil {
 		return TaskMergeResult{}, err
 	}

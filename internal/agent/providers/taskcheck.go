@@ -201,6 +201,40 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 	defer unlock()
 	var result TaskMeta
 	err = withQueueLock(func() error {
+		var tasks []TaskMeta
+		scanned := false
+		if pre, preErr := ReadTask(id); preErr == nil && confirmTargetBasicOK(pre, command, lockTarget, lockKey) {
+			// An unrelated unreadable record must not block every confirmation;
+			// reconcile overlapping non-ended tasks here under LockWorktreeMutationKey
+			// and withQueueLock BEFORE acquiring withTaskLock(id) so withTaskLock(o.ID)
+			// is never nested inside withTaskLock(id).
+			var listErr error
+			tasks, listErr = ListTasksLenient()
+			if listErr != nil {
+				// The readable records still decide; the broken ones are reported.
+				fmt.Fprintln(os.Stderr, "argo task: confirm check: unreadable task records:", listErr)
+			}
+			scanned = true
+			checkRoot := taskCheckRoot(pre)
+			for i := range tasks {
+				o := tasks[i]
+				if o.ID == id || o.Worktree != nil && o.Worktree.RemovedAt != nil {
+					continue
+				}
+				if !o.Ended() && o.Status != TaskQueued && checkRootOverlapsTask(checkRoot, o) {
+					if fresh, rerr := RefreshTask(o.ID); rerr == nil {
+						tasks[i] = fresh
+					} else if errors.Is(rerr, os.ErrNotExist) {
+						tasks[i].ID = ""
+					} else {
+						var incomplete taskCleanupIncompleteError
+						if errors.As(rerr, &incomplete) && !fresh.Ended() {
+							tasks[i] = fresh
+						}
+					}
+				}
+			}
+		}
 		return withTaskLock(id, func() error {
 			t, err := ReadTask(id)
 			if err != nil {
@@ -233,16 +267,19 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 			if currentTarget := checkConfirmLockTarget(t); currentTarget != lockTarget || WorktreeMutationLockKey(currentTarget) != lockKey {
 				return refuse("任务 %s 的工作树记录在确认期间发生变化，请重试", id)
 			}
-			// An unrelated unreadable record must not block every confirmation;
-			// a queued task or active check for this checkout would share it.
-			tasks, err := ListTasksLenient()
-			if err != nil {
-				// The readable records still decide; the broken ones are reported.
-				fmt.Fprintln(os.Stderr, "argo task: confirm check: unreadable task records:", err)
+			if !scanned {
+				// An unrelated unreadable record must not block every confirmation;
+				// a queued task or active check for this checkout would share it.
+				var listErr error
+				tasks, listErr = ListTasksLenient()
+				if listErr != nil {
+					// The readable records still decide; the broken ones are reported.
+					fmt.Fprintln(os.Stderr, "argo task: confirm check: unreadable task records:", listErr)
+				}
 			}
 			checkRoot := taskCheckRoot(t)
 			for _, o := range tasks {
-				if o.ID == t.ID || o.Worktree != nil && o.Worktree.RemovedAt != nil {
+				if o.ID == "" || o.ID == t.ID || o.Worktree != nil && o.Worktree.RemovedAt != nil {
 					continue
 				}
 				if o.Ended() {
@@ -286,6 +323,23 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 		})
 	})
 	return result, err
+}
+
+func confirmTargetBasicOK(t TaskMeta, command, lockTarget, lockKey string) bool {
+	if !CheckAwaitsConfirm(t) || t.CheckSpec == nil || strings.TrimSpace(command) != t.CheckSpec.Command {
+		return false
+	}
+	if !t.Ended() || t.Outcome != OutcomeReportedDone || t.Check != nil && t.Check.State != checkRunning {
+		return false
+	}
+	if t.Worktree != nil && t.Worktree.RemovedAt != nil {
+		return false
+	}
+	if info, err := os.Stat(t.Workdir); err != nil || !info.IsDir() {
+		return false
+	}
+	currentTarget := checkConfirmLockTarget(t)
+	return currentTarget == lockTarget && WorktreeMutationLockKey(currentTarget) == lockKey
 }
 
 func checkConfirmLockTarget(t TaskMeta) string {

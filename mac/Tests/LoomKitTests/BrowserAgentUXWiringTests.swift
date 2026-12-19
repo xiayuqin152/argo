@@ -104,6 +104,29 @@ final class BrowserGlobalGrantWiringTests: XCTestCase {
         XCTAssertTrue(snap.contains("config.afterScreenUpdates = view.window?.occlusionState.contains(.visible) == true"),
                       "occluded / screen-asleep snapshots must not wait for WindowServer presentation commits")
     }
+
+    func testHostNotReadyGrantRejectionPreservesHandshakeAndRetriesOnlyAfterNewerReady() throws {
+        let host = try LoomSource.read("BrowserHost.swift")
+        XCTAssertTrue(host.contains("private var pendingGrant: (token: String, workspace: String, readyRevision: Int)?"))
+
+        let allow = try LoomSource.slice(host, from: "private func allowGrant(", to: "private func revokeGrant(")
+        XCTAssertTrue(allow.contains("pendingGrant = (token, ws, handshake.readySentRevision)"), allow)
+
+        let grantState = try LoomSource.slice(host, from: "private func handleGrantState(", to: "private func handleHeartbeatAck(")
+        XCTAssertTrue(grantState.contains("handshake.observeGrantState(active: active)"), grantState)
+        XCTAssertFalse(grantState.contains("handshake.settleInitial()"),
+                       "inactive grantState (including host_not_ready) must never settle initial handshake")
+        let shouldRetryIdx = try XCTUnwrap(grantState.range(of: "handshake.shouldRetryPendingGrant(reason: reason, issuedAtReadyRevision: $0.readyRevision)")).lowerBound
+        let clearIdx = try XCTUnwrap(grantState.range(of: "clearGrant(reason: shouldRetry ? \"\" : reason, sendToServer: false)")).lowerBound
+        let retryIdx = try XCTUnwrap(grantState.range(of: "reconcileGrant(requested: supportsAll ? nil : rejectedPending.workspace)")).lowerBound
+        XCTAssertLessThan(shouldRetryIdx, clearIdx)
+        XCTAssertLessThan(clearIdx, retryIdx, "must clear rejected pendingGrant before re-reconciling")
+
+        let uiResult = try LoomSource.slice(host, from: "private func handleUIResult(", to: "private func handleRollback(")
+        XCTAssertTrue(uiResult.contains("handshake.observeUIResult(ok: ok, code:"), uiResult)
+        XCTAssertFalse(uiResult.contains("handshake.settleInitial()"),
+                       "pre-ready client_unavailable/usage uiResult must never settle initial handshake")
+    }
 }
 
 /// BG5-01 call sites: what the user starts in a tab stays the user's.
@@ -517,7 +540,13 @@ final class BrowserDialogAndHandbackWiringTests: XCTestCase {
         XCTAssertLessThan(dropIdx, assignIdx, "adopt must drop any pre-created view before assigning views[tab.id]")
         XCTAssertTrue(adopt.contains("drop(existing)"))
         XCTAssertTrue(adopt.contains("lastState[tab.id] = nil"))
-        XCTAssertTrue(adopt.contains("if replacedExisting { refresh(view, trigger: .resync) }"))
+        let loadIdx = try XCTUnwrap(adopt.range(of: "loadInitial(view, tab: tab)")).lowerBound
+        let refreshIdx = try XCTUnwrap(adopt.range(of: "refresh(view, trigger: .resync)")).lowerBound
+        let pushIdx = try XCTUnwrap(adopt.range(of: "pushTabs()")).lowerBound
+        XCTAssertLessThan(loadIdx, refreshIdx, "adopt must unconditionally resync provisional view state after loadInitial")
+        XCTAssertLessThan(refreshIdx, pushIdx)
+        XCTAssertFalse(adopt.contains("if replacedExisting"),
+                       "newly adopted provisional and popup tabs must not skip refresh(view, trigger: .resync)")
 
         let prepare = try LoomSource.slice(tabs, from: "func prepareAgentOpen(", to: "func closeAgentTab(")
         let prepDropIdx = try XCTUnwrap(prepare.range(of: "if let existing = views.removeValue(forKey: meta.id), existing !== view")).lowerBound
@@ -619,5 +648,45 @@ final class BrowserDialogAndHandbackWiringTests: XCTestCase {
         let sleep = try LoomSource.slice(tabs, from: "private func sleepFacts(", to: "private func sleepCheck(")
         XCTAssertTrue(sleep.contains("demoStartingTab == id"),
                       "sleepFacts must keep a tab awake while demo recording is starting")
+    }
+
+    func testFailedUploadDiscardsOnlyItsStagingDirAndPreservesWebKitAcceptedUploads() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let stage = try LoomSource.slice(tabs, from: "func stageUpload(", to: "func armUpload(")
+        XCTAssertTrue(stage.contains("async throws -> (dir: URL, urls: [URL])"), stage)
+        XCTAssertTrue(stage.contains("return (dir, urls)"), stage)
+
+        let discard = try LoomSource.slice(tabs, from: "func discardStagedUpload(", to: "private func removeStaging(")
+        XCTAssertTrue(discard.contains("uploadDirs[tab]?.removeAll { $0 == dir }"), discard)
+        XCTAssertTrue(discard.contains("if uploadDirs[tab]?.isEmpty == true { uploadDirs[tab] = nil }"), discard)
+        XCTAssertTrue(discard.contains("removeStaging(dir)"), discard)
+        XCTAssertFalse(discard.contains("removeUploadDirs("), "must remove only the failed staging dir, not earlier uploads")
+
+        let answer = try LoomSource.slice(tabs, from: "private func remoteChooserAnswer(", to: "final class LoomBrowserView")
+        XCTAssertTrue(answer.contains("let (dir, urls) = try await self.stageUpload(tab: waiting.tab, files: files, ws: waiting.ws, endpoint: endpoint)"), answer)
+        XCTAssertTrue(answer.contains("self.discardStagedUpload(tab: waiting.tab, dir: dir)"), answer)
+
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let upload = try LoomSource.slice(auto, from: "private func upload(", to: "// MARK: Drag")
+        let stageIdx = try XCTUnwrap(upload.range(of: "let (dir, urls) = try await tabs.stageUpload(")).lowerBound
+        let deferSlice = try LoomSource.slice(upload, from: "defer {", to: "try check(view)")
+        let disarmIdx = try XCTUnwrap(deferSlice.range(of: "if let armed { tabs.disarmUpload(tab: id, armed) }")).lowerBound
+        let guardIdx = try XCTUnwrap(deferSlice.range(of: "if !handedToWebKit && armed?.outcome != \"\"")).lowerBound
+        let discardIdx = try XCTUnwrap(deferSlice.range(of: "tabs.discardStagedUpload(tab: id, dir: dir)")).lowerBound
+        XCTAssertLessThan(disarmIdx, guardIdx, "must disarm before checking outcome so runOpenPanelWith cannot accept later")
+        XCTAssertLessThan(guardIdx, discardIdx, "must preserve staging dir once WebKit accepted URLs")
+        XCTAssertFalse(upload.contains("removeUploadDirs("), "failed upload must never wipe earlier uploads on the same tab")
+
+        let fulfillCall = try XCTUnwrap(upload.range(of: "try tabs.fulfillChooser(tab: id, urls: urls)")).lowerBound
+        let chooserHanded = try XCTUnwrap(upload[fulfillCall...].range(of: "handedToWebKit = true")).lowerBound
+        XCTAssertLessThan(stageIdx, fulfillCall)
+        XCTAssertLessThan(fulfillCall, chooserHanded, "chooser path marks handedToWebKit only after fulfillChooser succeeds")
+
+        let armCall = try XCTUnwrap(upload.range(of: "let upload = tabs.armUpload(tab: id, urls: urls)")).lowerBound
+        let assignArmed = try XCTUnwrap(upload[armCall...].range(of: "armed = upload")).lowerBound
+        let outcomeCheck = try XCTUnwrap(upload[assignArmed...].range(of: "guard outcome.isEmpty else")).lowerBound
+        let armedHanded = try XCTUnwrap(upload[outcomeCheck...].range(of: "handedToWebKit = true")).lowerBound
+        XCTAssertLessThan(armCall, assignArmed)
+        XCTAssertLessThan(outcomeCheck, armedHanded)
     }
 }

@@ -934,3 +934,159 @@ func TestContinuationSerializedWithConfirmCheckAndNoLeakedTaskDir(t *testing.T) 
 		}
 	}
 }
+
+// Regression for taskcheck-confirm-wedges-on-crashed-overlapping-task:
+// ConfirmTaskCheck must reconcile crashed/timed-out overlapping non-ended tasks
+// under LockWorktreeMutationKey -> withQueueLock BEFORE withTaskLock(id) so a
+// dead sibling never permanently wedges check confirmation, while preserving
+// refusal for live/starting-within-timeout siblings, lenient skipping of
+// unrelated corrupt records, and avoiding mutating unrelated checkouts or on
+// unconfirmable requests.
+func TestConfirmTaskCheckRefreshesCrashedOverlappingTasks(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_TASK_TEST_RUNNER", "1")
+	t.Setenv("TASK_TEST_EXECUTABLE", binary)
+	runner := taskTestScript(t, filepath.Join(dir, "runner"),
+		`exec "$TASK_TEST_EXECUTABLE" -test.run='^TestTaskRunnerProcess$' -- "$@"`)
+
+	repo := newGitRepo(t)
+	sub := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	repoLink := filepath.Join(t.TempDir(), "repo-link")
+	if err := os.Symlink(repo, repoLink); err != nil {
+		t.Fatal(err)
+	}
+	otherRepo := newGitRepo(t)
+
+	const command = "true"
+	now := time.Now().UTC()
+	old := now.Add(-time.Hour)
+	deadPID := exitedTaskPID(t)
+
+	writeConfirmable := func(id, wd string) {
+		t.Helper()
+		writeTaskFixture(t, TaskMeta{
+			ID: id, CLI: "dscc", Engine: "claude", Autonomy: AutonomyWorkspace,
+			Workdir: wd, Status: TaskDone, Created: now, Finished: &now, Outcome: OutcomeReportedDone,
+			CheckSpec:    &TaskCheckSpec{Command: command, Source: CheckSourceRepo},
+			Coordination: &TaskCoordination{Messages: []TaskMessage{}, NativeComplete: true},
+			Report:       &TaskReport{Status: "done", Summary: "ok", Verified: []VerifiedStep{{Cmd: command, OK: true}}},
+		}, "p")
+	}
+	awaitSettled := func(id string) {
+		t.Helper()
+		awaitTaskCondition(t, func() bool {
+			m := mustRead(t, id)
+			return m.Check != nil && CheckSettled(m) && !taskRunnerAlive(m)
+		})
+	}
+
+	// Unrelated crashed task in otherRepo must never be touched by ConfirmTaskCheck on repo.
+	writeTaskFixture(t, TaskMeta{
+		ID: "unrelated-crashed", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, Status: TaskRunning,
+		PID: deadPID, RunnerPID: deadPID, RunnerStart: "dead", Created: old,
+	}, "p")
+
+	// Unrelated corrupt meta.json must not block confirmation (BG55-02).
+	if err := os.MkdirAll(mustTaskDir(t, "junk-corrupt"), 0700); err != nil ||
+		os.WriteFile(filepath.Join(mustTaskDir(t, "junk-corrupt"), "meta.json"), []byte("{not json"), 0600) != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Obviously unconfirmable request (wrong command) must NOT mutate overlapping crashed sibling.
+	writeConfirmable("ask-wrong", repo)
+	writeTaskFixture(t, TaskMeta{
+		ID: "crashed-same", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: repo, WriteRoot: repo, Status: TaskRunning,
+		PID: deadPID, RunnerPID: deadPID, RunnerStart: "dead", Created: old,
+	}, "p")
+	if _, err := ConfirmTaskCheck("ask-wrong", "different-cmd", runner); !errors.Is(err, ErrCheckNotConfirmable) {
+		t.Fatalf("wrong command got %v, want ErrCheckNotConfirmable", err)
+	}
+	if m := mustRead(t, "crashed-same"); m.Status != TaskRunning {
+		t.Fatalf("unconfirmable request mutated crashed-same: %+v", m)
+	}
+
+	// 2) Crashed TaskRunning in same dir, subdir, symlink alias, --add-dir, plus timed-out TaskStarting
+	// are all reconciled and allow ConfirmTaskCheck to succeed.
+	writeTaskFixture(t, TaskMeta{
+		ID: "crashed-sub", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: sub, WriteRoot: "", Status: TaskRunning,
+		PID: deadPID, RunnerPID: deadPID, RunnerStart: "dead", Created: old,
+	}, "p")
+	writeTaskFixture(t, TaskMeta{
+		ID: "crashed-link", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: repoLink, WriteRoot: "", Status: TaskRunning,
+		PID: deadPID, RunnerPID: deadPID, RunnerStart: "dead", Created: old,
+	}, "p")
+	writeTaskFixture(t, TaskMeta{
+		ID: "crashed-adddir", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{repo}, Status: TaskRunning,
+		PID: deadPID, RunnerPID: deadPID, RunnerStart: "dead", Created: old,
+	}, "p")
+	writeTaskFixture(t, TaskMeta{
+		ID: "timedout-starting", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: repo, WriteRoot: repo, Status: TaskStarting,
+		PID: 0, RunnerPID: deadPID, RunnerStart: "dead", Created: old,
+	}, "p")
+
+	// Confirm while junk-corrupt is present; hold runner until junk-corrupt is removed
+	// because RunConfirmedCheck's final DrainQueue scans strictly.
+	hold := testisolate.NewGate(t)
+	gatedRunner := taskTestScript(t, filepath.Join(dir, "gated-runner"),
+		hold.Command()+" || exit $?\n"+`exec "$TASK_TEST_EXECUTABLE" -test.run='^TestTaskRunnerProcess$' -- "$@"`)
+
+	if _, err := ConfirmTaskCheck("ask-wrong", command, gatedRunner); err != nil {
+		t.Fatalf("ConfirmTaskCheck with crashed overlapping siblings failed: %v", err)
+	}
+	os.RemoveAll(mustTaskDir(t, "junk-corrupt"))
+	hold.Release()
+	awaitSettled("ask-wrong")
+
+	for _, id := range []string{"crashed-same", "crashed-sub", "crashed-link", "crashed-adddir", "timedout-starting"} {
+		if m := mustRead(t, id); !m.Ended() {
+			t.Fatalf("overlapping crashed task %s was not converged to ended: %+v", id, m)
+		}
+	}
+	if m := mustRead(t, "unrelated-crashed"); m.Status != TaskRunning {
+		t.Fatalf("unrelated checkout task was unexpectedly mutated: %+v", m)
+	}
+
+	// 3) Overlapping TaskStarting within StartTimeout must still refuse with ErrCheckNotConfirmable.
+	writeConfirmable("ask-fresh-start", repo)
+	writeTaskFixture(t, TaskMeta{
+		ID: "fresh-starting", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: repo, WriteRoot: repo, Status: TaskStarting,
+		PID: 0, RunnerPID: deadPID, RunnerStart: "dead", Created: time.Now().UTC(),
+	}, "p")
+	if _, err := ConfirmTaskCheck("ask-fresh-start", command, runner); !errors.Is(err, ErrCheckNotConfirmable) {
+		t.Fatalf("fresh TaskStarting within StartTimeout got %v, want ErrCheckNotConfirmable", err)
+	}
+	os.RemoveAll(mustTaskDir(t, "fresh-starting"))
+
+	// 4) Overlapping live TaskRunning must still refuse with ErrCheckNotConfirmable.
+	writeTaskFixture(t, TaskMeta{
+		ID: "live-sibling", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: repo, WriteRoot: repo, Status: TaskRunning,
+		PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid()),
+		RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid()), Created: now,
+	}, "p")
+	if _, err := ConfirmTaskCheck("ask-fresh-start", command, runner); !errors.Is(err, ErrCheckNotConfirmable) {
+		t.Fatalf("live overlapping task got %v, want ErrCheckNotConfirmable", err)
+	}
+	os.RemoveAll(mustTaskDir(t, "live-sibling"))
+	if _, err := ConfirmTaskCheck("ask-fresh-start", command, runner); err != nil {
+		t.Fatalf("ConfirmTaskCheck after removing live sibling failed: %v", err)
+	}
+	awaitSettled("ask-fresh-start")
+}

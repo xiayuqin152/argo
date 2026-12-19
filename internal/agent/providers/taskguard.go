@@ -150,22 +150,58 @@ func taskGuard(w *TaskWorktree) TaskGuard {
 	g := TaskGuard{Hits: []GuardHit{}, At: time.Now().UTC()}
 	ctx, cancel := context.WithTimeout(context.Background(), guardTimeout)
 	defer cancel()
-	run := func(args ...string) (string, error) {
-		out, err := gitx.Run(ctx, w.Path, nil, append([]string{"-c", "core.quotePath=false"}, args...)...)
+	runIn := func(dir string, args ...string) (string, error) {
+		out, err := gitx.Run(ctx, dir, nil, append([]string{"-c", "core.quotePath=false"}, args...)...)
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("扫描超过 %s，没有扫完", guardTimeout)
 		}
 		return string(out), err
 	}
+	run := func(args ...string) (string, error) {
+		return runIn(w.Path, args...)
+	}
 	base := w.BaseCommit
-	if base == "" {
-		// An adopted worktree is measured from the live merge-base.
-		out, err := run("merge-base", "--end-of-options", resolveBaseRef(w.Path, w.Base), "HEAD")
-		if err != nil {
+	if w.Adopted || base == "" {
+		// An adopted worktree is measured from the live merge-base; w.Base is
+		// resolved in w.Repo so detached-HEAD main checkouts (w.Base == "HEAD")
+		// do not collapse to w.Path's own HEAD.
+		liveBase, err := func() (string, error) {
+			if w.Base == "" {
+				return "", fmt.Errorf("base 为空")
+			}
+			wtHead, err := run("rev-parse", "--verify", "--quiet", "HEAD")
+			if err != nil {
+				return "", err
+			}
+			wtHead = strings.TrimSpace(wtHead)
+			if wtHead == "" {
+				return "", fmt.Errorf("工作树 HEAD 为空")
+			}
+			baseDir := firstNonEmpty(w.Repo, w.Path)
+			resolvedBase := resolveBaseRefContext(ctx, baseDir, w.Base)
+			if ctx.Err() != nil {
+				return "", fmt.Errorf("扫描超过 %s，没有扫完", guardTimeout)
+			}
+			out, err := runIn(baseDir, "merge-base", "--end-of-options", resolvedBase, wtHead)
+			if err != nil {
+				return "", err
+			}
+			sha := strings.TrimSpace(out)
+			if sha == "" {
+				return "", fmt.Errorf("merge-base 返回空")
+			}
+			return sha, nil
+		}()
+		if ctx.Err() != nil {
+			g.Error = fmt.Sprintf("扫描超过 %s，没有扫完", guardTimeout)
+			return g
+		}
+		if err == nil {
+			base = liveBase
+		} else if base == "" {
 			g.Error = "找不到 base：" + err.Error()
 			return g
 		}
-		base = strings.TrimSpace(out)
 	}
 	diff, err := run("diff", "--no-color", "--no-ext-diff", "-M", base)
 	if err != nil {

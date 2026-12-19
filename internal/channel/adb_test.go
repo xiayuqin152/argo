@@ -3,12 +3,14 @@ package channel
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -525,6 +527,286 @@ func TestPhoneStreamRespectsContextDeadlineAndCancel(t *testing.T) {
 			}
 		case <-time.After(500 * time.Millisecond):
 			t.Fatal("phoneStream did not abort after ctx cancel")
+		}
+	})
+}
+
+type ctxInspectMac struct {
+	mu           sync.Mutex
+	onStart      func(context.Context) error
+	closeCtxErrs []error
+	closeCallers []control.Caller
+	closeCount   int
+}
+
+func (f *ctxInspectMac) Request(ctx context.Context, op string, args any) error {
+	if op == "phone.start" && f.onStart != nil {
+		return f.onStart(ctx)
+	}
+	if op == "channel.close" {
+		f.mu.Lock()
+		f.closeCount++
+		f.closeCtxErrs = append(f.closeCtxErrs, ctx.Err())
+		f.closeCallers = append(f.closeCallers, control.CallerFromContext(ctx))
+		f.mu.Unlock()
+		return ctx.Err()
+	}
+	return ctx.Err()
+}
+
+func (f *ctxInspectMac) RequestResult(ctx context.Context, op string, args any) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), ctx.Err()
+}
+
+func TestEnableADBPreservesPreExistingBridgeAndUsesUncanceledRollback(t *testing.T) {
+	t.Run("canceled-during-phone-start-rolls-back-with-live-ctx-and-caller", func(t *testing.T) {
+		started := make(chan struct{})
+		mac := &ctxInspectMac{}
+		mac.onStart = func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		adb := newFakeADB(t, 41)
+		rev := &fakeReverse{targets: map[string]string{ADBName: adb.addr}}
+		m, err := New(Options{Dir: t.TempDir(), Mac: mac, Reverse: rev, ADBVersion: func() (int, error) { return 41, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer m.Shutdown()
+
+		caller := control.Caller{Run: "run-adb-1", Terminal: "term-adb-1"}
+		ctx, cancel := context.WithCancel(control.WithCaller(context.Background(), caller))
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := m.enableADB(ctx, Spec{Name: ADBName, Kind: ADB, Target: ADBTarget}, true, true)
+			errCh <- err
+		}()
+		<-started
+		cancel()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("enableADB err = %v, want context.Canceled", err)
+		}
+		if _, ok := m.Get(ADBName); ok {
+			t.Fatal("freshly opened adb channel remained open after canceled phone.start")
+		}
+		mac.mu.Lock()
+		defer mac.mu.Unlock()
+		if mac.closeCount != 1 {
+			t.Fatalf("channel.close count = %d, want 1", mac.closeCount)
+		}
+		if mac.closeCtxErrs[0] != nil {
+			t.Fatalf("rollback channel.close received canceled ctx: %v", mac.closeCtxErrs[0])
+		}
+		if mac.closeCallers[0] != caller {
+			t.Fatalf("rollback channel.close lost caller: got %+v, want %+v", mac.closeCallers[0], caller)
+		}
+	})
+
+	t.Run("canceled-during-server-version-rolls-back-with-live-ctx", func(t *testing.T) {
+		mac := &ctxInspectMac{}
+		// Fake reverse points to a hanging TCP server that never answers host:version.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		versionHit := make(chan struct{}, 1)
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					select {
+					case versionHit <- struct{}{}:
+					default:
+					}
+					_, _ = io.Copy(io.Discard, c)
+				}(c)
+			}
+		}()
+		rev := &fakeReverse{targets: map[string]string{ADBName: ln.Addr().String()}}
+		m, err := New(Options{Dir: t.TempDir(), Mac: mac, Reverse: rev, ADBVersion: func() (int, error) { return 41, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer m.Shutdown()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := m.EnablePhone(ctx, false)
+			errCh <- err
+		}()
+		<-versionHit
+		cancel()
+		err = <-errCh
+		if err == nil || !strings.Contains(err.Error(), "Mac 上的 adb server 没有响应") || !strings.Contains(err.Error(), "已关闭手机通道") {
+			t.Fatalf("unexpected error for freshly rolled-back adb: %v", err)
+		}
+		if _, ok := m.Get(ADBName); ok {
+			t.Fatal("freshly opened adb channel remained open after canceled ServerVersion")
+		}
+		mac.mu.Lock()
+		defer mac.mu.Unlock()
+		if mac.closeCount != 1 || mac.closeCtxErrs[0] != nil {
+			t.Fatalf("rollback channel.close count=%d ctxErrs=%v, want 1 nil", mac.closeCount, mac.closeCtxErrs)
+		}
+	})
+
+	t.Run("secondary-caller-failure-preserves-preexisting-live-bridge", func(t *testing.T) {
+		mac := &ctxInspectMac{}
+		adb := newFakeADB(t, 40) // Mac version 40 vs local 41
+		rev := &fakeReverse{targets: map[string]string{ADBName: adb.addr}}
+		m, err := New(Options{Dir: t.TempDir(), Mac: mac, Reverse: rev, ADBVersion: func() (int, error) { return 41, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer m.Shutdown()
+
+		// Pre-existing healthy adb bridge opened for phone tools (no local version check).
+		st, err := m.EnablePhoneForTools(context.Background())
+		if err != nil || st.Remote != 40 {
+			t.Fatalf("EnablePhoneForTools: %+v %v", st, err)
+		}
+
+		// Secondary EnablePhone fails on version mismatch but must NOT close the live bridge.
+		_, err = m.EnablePhone(context.Background(), false)
+		if err == nil || !strings.Contains(err.Error(), "版本不一致") || !strings.Contains(err.Error(), "argo adb install") {
+			t.Fatalf("expected version mismatch error, got: %v", err)
+		}
+		if strings.Contains(err.Error(), "已关闭手机通道") {
+			t.Fatalf("error claimed channel was closed when pre-existing bridge stayed open: %v", err)
+		}
+		if _, ok := m.Get(ADBName); !ok {
+			t.Fatal("pre-existing live adb bridge was destroyed by secondary version mismatch")
+		}
+		if got := roundTrip(t, st.Channel.Socket, "host:version"); got != "OKAY00040028" {
+			t.Fatalf("pre-existing bridge stopped serving: %q", got)
+		}
+
+		// Secondary caller with canceled ctx failing ServerVersion must also preserve the live bridge.
+		cctx, ccancel := context.WithCancel(context.Background())
+		ccancel()
+		_, err = m.EnablePhoneForTools(cctx)
+		if err == nil || !strings.Contains(err.Error(), "Mac 上的 adb server 没有响应") {
+			t.Fatalf("expected server-version error on canceled secondary caller, got: %v", err)
+		}
+		if strings.Contains(err.Error(), "已关闭手机通道") {
+			t.Fatalf("error claimed channel was closed when pre-existing bridge stayed open: %v", err)
+		}
+		if _, ok := m.Get(ADBName); !ok {
+			t.Fatal("pre-existing live adb bridge was destroyed by secondary canceled caller")
+		}
+		mac.mu.Lock()
+		closes := mac.closeCount
+		mac.mu.Unlock()
+		if closes != 0 {
+			t.Fatalf("unexpected channel.close RPCs for pre-existing bridge: %d", closes)
+		}
+	})
+
+	t.Run("begin-shutdown-skips-rollback-rpc-and-preserves-state", func(t *testing.T) {
+		started := make(chan struct{})
+		mac := &ctxInspectMac{}
+		mac.onStart = func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		adb := newFakeADB(t, 41)
+		rev := &fakeReverse{targets: map[string]string{ADBName: adb.addr}}
+		m, err := New(Options{Dir: t.TempDir(), Mac: mac, Reverse: rev, ADBVersion: func() (int, error) { return 41, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer m.Shutdown()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := m.enableADB(ctx, Spec{Name: ADBName, Kind: ADB, Target: ADBTarget}, true, true)
+			errCh <- err
+		}()
+		<-started
+		m.BeginShutdown()
+		cancel()
+		<-errCh
+
+		mac.mu.Lock()
+		closes := mac.closeCount
+		mac.mu.Unlock()
+		if closes != 0 {
+			t.Fatalf("enableADB sent %d rollback channel.close RPCs during BeginShutdown, want 0", closes)
+		}
+	})
+
+	t.Run("concurrent-replacement-not-torn-down-by-stale-rollback", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		mac := &ctxInspectMac{}
+		mac.onStart = func(ctx context.Context) error {
+			close(started)
+			<-release
+			return errors.New("start failed")
+		}
+		adb := newFakeADB(t, 41)
+		rev := &fakeReverse{targets: map[string]string{ADBName: adb.addr}}
+		m, err := New(Options{Dir: t.TempDir(), Mac: mac, Reverse: rev, ADBVersion: func() (int, error) { return 41, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer m.Shutdown()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := m.enableADB(context.Background(), Spec{Name: ADBName, Kind: ADB, Target: ADBTarget}, true, true)
+			errCh <- err
+		}()
+		<-started
+		// Replace the adb channel while the first enableADB is blocked in phone.start.
+		if err := m.Close(context.Background(), ADBName); err != nil {
+			t.Fatal(err)
+		}
+		replacement, err := m.Open(context.Background(), Spec{Name: ADBName, Kind: ADB, Target: ADBTarget})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mac.mu.Lock()
+		closesBefore := mac.closeCount
+		mac.mu.Unlock()
+
+		close(release)
+		if err := <-errCh; err == nil {
+			t.Fatal("expected first enableADB to fail")
+		}
+		got, ok := m.Get(ADBName)
+		if !ok || got.Socket != replacement.Socket {
+			t.Fatalf("stale enableADB rollback tore down replacement bridge: ok=%v got=%+v", ok, got)
+		}
+		mac.mu.Lock()
+		closesAfter := mac.closeCount
+		mac.mu.Unlock()
+		if closesAfter != closesBefore {
+			t.Fatalf("stale rollback sent channel.close for replacement bridge (%d -> %d)", closesBefore, closesAfter)
 		}
 	})
 }

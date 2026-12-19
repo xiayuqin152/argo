@@ -2848,13 +2848,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             if let view = provisional.removeValue(forKey: pid) { drop(view) }
             return
         }
-        let replacedExisting: Bool
         if let existing = views.removeValue(forKey: tab.id), existing !== view {
             drop(existing)
             lastState[tab.id] = nil
-            replacedExisting = true
-        } else {
-            replacedExisting = false
         }
         view.tabID = tab.id
         views[tab.id] = view
@@ -2865,7 +2861,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         syncObservation(view)
         loadInitial(view, tab: tab)
-        if replacedExisting { refresh(view, trigger: .resync) }
+        refresh(view, trigger: .resync)
         pushTabs()
         layout()
     }
@@ -4118,7 +4114,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// /api/download path into a private directory kept until the tab closes
     /// (the page reads the files when it submits).
     func stageUpload(tab: String, files: [BrowserUploadFile], ws: String,
-                     endpoint: FileTransferEndpoint) async throws -> [URL] {
+                     endpoint: FileTransferEndpoint) async throws -> (dir: URL, urls: [URL]) {
         guard !closed, views[tab] != nil else {
             throw BrowserError("tab_not_found", "标签 \(tab) 已关闭")
         }
@@ -4151,7 +4147,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             removeStaging(dir)
             throw BrowserError("tab_not_found", "标签 \(tab) 已关闭")
         }
-        return urls
+        return (dir, urls)
     }
 
     func armUpload(tab: String, urls: [URL]) -> BrowserArmedUpload {
@@ -4162,6 +4158,15 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     func disarmUpload(tab: String, _ armed: BrowserArmedUpload) {
         if armedUploads[tab] === armed { armedUploads[tab] = nil }
+    }
+
+    /// Removes one staged upload directory from bookkeeping and disk when an
+    /// upload fails or cancels before WebKit accepts its URLs. Idempotent if
+    /// tab teardown already removed it, and leaves earlier uploads untouched.
+    func discardStagedUpload(tab: String, dir: URL) {
+        uploadDirs[tab]?.removeAll { $0 == dir }
+        if uploadDirs[tab]?.isEmpty == true { uploadDirs[tab] = nil }
+        removeStaging(dir)
     }
 
     private func removeStaging(_ dir: URL) {
@@ -4259,14 +4264,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let urls = try await self.stageUpload(tab: waiting.tab, files: files, ws: waiting.ws, endpoint: endpoint)
+                let (dir, urls) = try await self.stageUpload(tab: waiting.tab, files: files, ws: waiting.ws, endpoint: endpoint)
                 if !self.finishRemoteChooser(id, urls) {
-                    if let dir = urls.first?.deletingLastPathComponent().deletingLastPathComponent(),
-                       dir.lastPathComponent.hasPrefix("argo-upload-") {
-                        self.uploadDirs[waiting.tab]?.removeAll { $0 == dir }
-                        if self.uploadDirs[waiting.tab]?.isEmpty == true { self.uploadDirs[waiting.tab] = nil }
-                        self.removeStaging(dir)
-                    }
+                    self.discardStagedUpload(tab: waiting.tab, dir: dir)
                 }
             } catch {
                 if self.finishRemoteChooser(id, nil) {

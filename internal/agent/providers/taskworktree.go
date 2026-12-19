@@ -254,13 +254,40 @@ func currentBranchRef(repo string) string {
 	return "HEAD"
 }
 
-// resolveBaseRef qualifies ref as refs/heads/<ref> when a local branch of that
-// name exists so a same-named tag cannot shadow it (git resolves refs/tags/
-// before refs/heads/). Explicit full refs (refs/...), HEAD, remote refs,
-// tag-only names and commit hashes pass through unchanged.
+// resolveBaseRef qualifies ref as refs/heads/<ref> (or refs/remotes/<ref>) when
+// a matching branch exists so a same-named tag cannot shadow it (git resolves
+// refs/tags/ before refs/heads/ and refs/remotes/). Explicit full refs
+// (refs/...), HEAD, @, rev expressions, tag-only names and commit hashes pass
+// through unchanged.
 func resolveBaseRef(repo, ref string) string {
-	if ref != "" && ref != "HEAD" && !strings.HasPrefix(ref, "refs/") && gitx.BranchExists(repo, ref) {
+	return resolveBaseRefContext(context.Background(), repo, ref)
+}
+
+func isHexOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveBaseRefContext(ctx context.Context, repo, ref string) string {
+	if ref == "" || ref == "HEAD" || ref == "@" ||
+		strings.HasPrefix(ref, "refs/") || strings.HasPrefix(ref, "-") ||
+		isHexOID(ref) ||
+		strings.ContainsAny(ref, "^~:") || strings.Contains(ref, "@{") || strings.Contains(ref, "..") {
+		return ref
+	}
+	if _, err := gitx.Run(ctx, repo, nil, "show-ref", "--verify", "--quiet", "--", "refs/heads/"+ref); err == nil {
 		return "refs/heads/" + ref
+	}
+	if _, err := gitx.Run(ctx, repo, nil, "show-ref", "--verify", "--quiet", "--", "refs/remotes/"+ref); err == nil {
+		return "refs/remotes/" + ref
 	}
 	return ref
 }
@@ -904,25 +931,76 @@ func RemoveTaskWorktree(id string, o RemoveOptions) (TaskMeta, error) {
 // checkout dirty, so they are refused separately unless o.Force says the user
 // confirmed losing them. Non-Git work is read from the same protection
 // snapshot as the worktree manager; an unreadable snapshot always refuses.
-func taskUsesWorktreePath(other TaskMeta, target string) bool {
-	if other.Worktree != nil && other.Worktree.RemovedAt != nil {
+func taskOwnCheckoutOverlapsWorktree(other TaskMeta, canonTarget string, bidirectional bool) bool {
+	if canonTarget == "" || (other.Worktree != nil && other.Worktree.RemovedAt != nil) {
 		return false
+	}
+	match := func(p string) bool {
+		canon := paths.Canonical(p)
+		if canon == "" {
+			return false
+		}
+		if within(canonTarget, canon) {
+			return true
+		}
+		return bidirectional && within(canon, canonTarget)
+	}
+	if other.Worktree != nil && match(other.Worktree.Path) {
+		return true
+	}
+	if match(other.Workdir) {
+		return true
+	}
+	if bidirectional && match(other.WriteRoot) {
+		return true
+	}
+	return false
+}
+
+func taskAddDirsOverlapWorktree(other TaskMeta, canonTarget string, bidirectional bool) bool {
+	if canonTarget == "" {
+		return false
+	}
+	for _, dir := range other.AddDirs {
+		canon := paths.Canonical(dir)
+		if canon == "" {
+			continue
+		}
+		if within(canonTarget, canon) {
+			return true
+		}
+		if bidirectional && within(canon, canonTarget) {
+			return true
+		}
+	}
+	return false
+}
+
+// taskCheckOverlapsWorktree reports whether an ended task's unsettled Argo
+// --check (which runs in other.Workdir, not other.AddDirs) overlaps canonTarget.
+func taskCheckOverlapsWorktree(other TaskMeta, canonTarget string) bool {
+	if !CheckInProgress(other) {
+		return false
+	}
+	return taskOwnCheckoutOverlapsWorktree(other, canonTarget, true)
+}
+
+func taskUsesWorktreePath(other TaskMeta, target string) bool {
+	if other.Ended() {
+		if !CheckInProgress(other) {
+			return false
+		}
+		return taskCheckOverlapsWorktree(other, paths.Canonical(target))
 	}
 	canonTarget := paths.Canonical(target)
 	if canonTarget == "" {
 		return false
 	}
-	if other.Worktree != nil && other.Worktree.Path != "" {
-		if paths.SameDir(other.Worktree.Path, target) || within(canonTarget, paths.Canonical(other.Worktree.Path)) {
-			return true
-		}
+	writer := other.Autonomy != AutonomyReadonly
+	if taskOwnCheckoutOverlapsWorktree(other, canonTarget, writer) {
+		return true
 	}
-	if other.Workdir != "" {
-		if paths.SameDir(other.Workdir, target) || within(canonTarget, paths.Canonical(other.Workdir)) {
-			return true
-		}
-	}
-	return false
+	return taskAddDirsOverlapWorktree(other, canonTarget, writer)
 }
 
 // checkWorktreeSiblingTasks refuses removing a checkout while any other task
@@ -936,14 +1014,20 @@ func checkWorktreeSiblingTasks(t TaskMeta, path string, tasks []TaskMeta) error 
 			return fmt.Errorf("检查工作树占用失败：%v", err)
 		}
 	}
+	canonTarget := paths.Canonical(path)
 	var live []string
 	for _, other := range tasks {
-		if other.ID == t.ID || !taskUsesWorktreePath(other, path) {
+		if other.ID == t.ID || (other.Ended() && !CheckInProgress(other)) {
 			continue
 		}
-		if !other.Ended() {
+		if !taskUsesWorktreePath(other, path) {
+			continue
+		}
+		if !other.Ended() && other.Status != TaskQueued {
 			if fresh, err := RefreshTask(other.ID); err == nil {
 				other = fresh
+			} else if errors.Is(err, os.ErrNotExist) {
+				continue
 			} else {
 				var incomplete taskCleanupIncompleteError
 				if errors.As(err, &incomplete) && !fresh.Ended() {
@@ -952,10 +1036,12 @@ func checkWorktreeSiblingTasks(t TaskMeta, path string, tasks []TaskMeta) error 
 			}
 		}
 		if !other.Ended() {
-			live = append(live, other.ID)
+			if taskUsesWorktreePath(other, path) {
+				live = append(live, other.ID)
+			}
 			continue
 		}
-		if CheckInProgress(other) {
+		if taskCheckOverlapsWorktree(other, canonTarget) {
 			return fmt.Errorf("%w：工作树 %s 中任务 %s 的复核还在排队或运行，等复核结束后再删除工作树", ErrCheckRunning, path, other.ID)
 		}
 	}
