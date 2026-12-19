@@ -357,7 +357,7 @@ func (s *Service) filterStagedSparseWithState(ctx context.Context, repo, cpHead,
 	}
 	var checkCP []string
 	for _, c := range staged {
-		if !c.Carried && (skipWT[c.Rel] || sparseExcluded[c.Rel]) {
+		if !c.Carried && (skipWT[c.Rel] || sparseExcluded[c.Rel]) && !(cpHead == "" && c.Status == "A") {
 			checkCP = append(checkCP, c.Rel)
 		}
 	}
@@ -371,7 +371,7 @@ func (s *Service) filterStagedSparseWithState(ctx context.Context, repo, cpHead,
 	kept = make([]StagedChange, 0, len(staged))
 	for _, c := range staged {
 		isAbsentSparse := skipWT[c.Rel] || sparseExcluded[c.Rel]
-		if isAbsentSparse && !c.Carried && !cpIndexChanged[c.Rel] {
+		if isAbsentSparse && !c.Carried && ((cpHead == "" && c.Status == "A") || !cpIndexChanged[c.Rel]) {
 			continue
 		}
 		kept = append(kept, c)

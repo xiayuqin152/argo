@@ -838,3 +838,370 @@ func TestRestoreSparseCheckoutRecoversCheckpointOutOfConeEditsAfterReapply(t *te
 		})
 	}
 }
+
+// Regression for Git 2.39.5 --cone --sparse-index: restoring a staged
+// out-of-cone addition (Status == "A", absent from the checkpoint index) or
+// staged out-of-cone deletion (Status == "D") via Restore(..., ResetIndex:true)
+// and per-file restoreStagedOne must succeed even when the out-of-cone
+// directory is collapsed in the sparse index, without materializing it or
+// leaving false working-tree deletions.
+func TestRestoreSparseIndexStagedOutOfConeAddAndDeleteResetIndex(t *testing.T) {
+	setup := func(t *testing.T) (repo, wt string, svc *Service, wsID string, cp0 Checkpoint, cAdd, cDel string) {
+		t.Helper()
+		base := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+		repo = filepath.Join(base, "repo")
+		initRepo(t, repo, map[string]string{
+			"a/f.txt":    "a1\n",
+			"b/f.txt":    "b1\n",
+			"b/del.txt":  "bdel\n",
+			"c/only.txt": "conly\n",
+		})
+		c1 := gitRun(t, repo, "rev-parse", "HEAD")
+
+		gitRun(t, repo, "checkout", "-q", "-b", "add-out", c1)
+		writeFile(t, filepath.Join(repo, "b/added.txt"), "badded\n")
+		gitRun(t, repo, "add", "b/added.txt")
+		gitRun(t, repo, "commit", "-qm", "add out-of-cone")
+		cAdd = gitRun(t, repo, "rev-parse", "HEAD")
+
+		gitRun(t, repo, "checkout", "-q", "-b", "del-out", c1)
+		gitRun(t, repo, "rm", "-q", "b/del.txt", "c/only.txt")
+		gitRun(t, repo, "commit", "-qm", "delete out-of-cone")
+		cDel = gitRun(t, repo, "rev-parse", "HEAD")
+
+		wt = filepath.Join(base, "wt")
+		gitRun(t, repo, "worktree", "add", "-q", "--no-checkout", "-b", "sparse-wt", wt, c1)
+		sparseModes[1].init(t, wt) // --cone --sparse-index
+		gitRun(t, wt, "checkout", "-q", "HEAD")
+
+		store := workspace.OpenAt(filepath.Join(base, "workspaces.json"))
+		_, ws, err := store.CreateProject("sparse-index-staged", wt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc, err = New(Options{Store: store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(svc.Close)
+
+		res, err := svc.Create(ws.ID, TriggerManual, "clean C1", "")
+		if err != nil {
+			t.Fatalf("Create cp0: %v", err)
+		}
+		return repo, wt, svc, ws.ID, res.Checkpoint, cAdd, cDel
+	}
+
+	t.Run("staged-out-of-cone-addition", func(t *testing.T) {
+		_, wt, svc, wsID, cp0, cAdd, _ := setup(t)
+
+		gitRun(t, wt, "cherry-pick", "--no-commit", cAdd)
+		if _, err := os.Stat(filepath.Join(wt, "b")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("b/ should remain absent after cherry-pick --no-commit: %v", err)
+		}
+		if se := gitRun(t, wt, "--no-optional-locks", "ls-files", "--sparse"); !strings.Contains(se, "b/") {
+			t.Fatalf("expected collapsed sparse-index entry b/, got:\n%s", se)
+		}
+
+		plan, err := svc.PlanRestore(wsID, cp0.ID, "", nil)
+		if err != nil {
+			t.Fatalf("PlanRestore: %v", err)
+		}
+		rp := plan.Repos[0]
+		if len(rp.Rewrite) != 0 || len(rp.Delete) != 0 {
+			t.Fatalf("expected empty worktree plan, got Rewrite=%v Delete=%v", changeRels(rp.Rewrite), changeRels(rp.Delete))
+		}
+		if got := stagedRels(rp.Staged); !slices.Equal(got, []string{"b/added.txt"}) {
+			t.Fatalf("Staged = %v, want [b/added.txt]", got)
+		}
+		if rp.Staged[0].Status != "A" || !rp.Staged[0].Carried {
+			t.Fatalf("Staged[0] = %+v, want Status=A Carried=true", rp.Staged[0])
+		}
+
+		res, err := svc.Restore(wsID, cp0.ID, "", nil, confirmPlan(plan, true))
+		if err != nil {
+			t.Fatalf("Restore (ResetIndex=true): %v", err)
+		}
+		if len(res.Failed) != 0 {
+			t.Fatalf("Restore (ResetIndex=true) failures: %+v", res.Failed)
+		}
+		if len(res.Unstaged) != 1 || res.Unstaged[0].Rel != "b/added.txt" {
+			t.Fatalf("Unstaged = %+v, want [b/added.txt]", res.Unstaged)
+		}
+		if _, err := os.Stat(filepath.Join(wt, "b")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("out-of-cone b/ was materialized: %v", err)
+		}
+		if st := status(t, wt); st != "" {
+			t.Fatalf("expected clean status after resetting staged out-of-cone addition, got:\n%s", st)
+		}
+		ls := gitRun(t, wt, "--no-optional-locks", "-c", "core.sparseCheckout=false", "ls-files", "-v")
+		if strings.Contains(ls, "b/added.txt") {
+			t.Fatalf("b/added.txt should have been removed from index:\n%s", ls)
+		}
+		if !strings.Contains(ls, "S b/f.txt") || !strings.Contains(ls, "S b/del.txt") {
+			t.Fatalf("expected S b/f.txt and S b/del.txt preserved:\n%s", ls)
+		}
+
+		// Also cover the per-file restoreStagedOne fallback on a collapsed sparse-index entry.
+		gitRun(t, wt, "cherry-pick", "--no-commit", cAdd)
+		gitRun(t, wt, "sparse-checkout", "reapply")
+		if se := gitRun(t, wt, "--no-optional-locks", "ls-files", "--sparse"); !strings.Contains(se, "b/") {
+			t.Fatalf("expected collapsed sparse-index entry b/ before restoreStagedOne, got:\n%s", se)
+		}
+		if err := svc.restoreStagedOne(context.Background(), wt, cp0.Repos[0].Index, "b/added.txt"); err != nil {
+			t.Fatalf("restoreStagedOne(b/added.txt): %v", err)
+		}
+		if st := status(t, wt); st != "" {
+			t.Fatalf("expected clean status after restoreStagedOne, got:\n%s", st)
+		}
+	})
+
+	t.Run("staged-out-of-cone-deletion", func(t *testing.T) {
+		_, wt, svc, wsID, cp0, _, cDel := setup(t)
+
+		gitRun(t, wt, "cherry-pick", "--no-commit", cDel)
+		if _, err := os.Stat(filepath.Join(wt, "b")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("b/ should remain absent after cherry-pick --no-commit: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(wt, "c")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("c/ should remain absent after cherry-pick --no-commit: %v", err)
+		}
+		if se := gitRun(t, wt, "--no-optional-locks", "ls-files", "--sparse"); !strings.Contains(se, "b/") {
+			t.Fatalf("expected collapsed sparse-index entry b/, got:\n%s", se)
+		}
+
+		plan, err := svc.PlanRestore(wsID, cp0.ID, "", nil)
+		if err != nil {
+			t.Fatalf("PlanRestore: %v", err)
+		}
+		rp := plan.Repos[0]
+		if len(rp.Rewrite) != 0 || len(rp.Delete) != 0 {
+			t.Fatalf("expected empty worktree plan, got Rewrite=%v Delete=%v", changeRels(rp.Rewrite), changeRels(rp.Delete))
+		}
+		if got := stagedRels(rp.Staged); !slices.Equal(got, []string{"b/del.txt", "c/only.txt"}) {
+			t.Fatalf("Staged = %v, want [b/del.txt c/only.txt]", got)
+		}
+		for _, sc := range rp.Staged {
+			if sc.Status != "D" || !sc.Carried {
+				t.Fatalf("Staged entry = %+v, want Status=D Carried=true", sc)
+			}
+		}
+
+		res, err := svc.Restore(wsID, cp0.ID, "", nil, confirmPlan(plan, true))
+		if err != nil {
+			t.Fatalf("Restore (ResetIndex=true): %v", err)
+		}
+		if len(res.Failed) != 0 {
+			t.Fatalf("Restore (ResetIndex=true) failures: %+v", res.Failed)
+		}
+		if len(res.Unstaged) != 2 {
+			t.Fatalf("Unstaged = %+v, want 2 entries", res.Unstaged)
+		}
+		if _, err := os.Stat(filepath.Join(wt, "b")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("out-of-cone b/ was materialized: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(wt, "c")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("out-of-cone c/ was materialized: %v", err)
+		}
+		if st := status(t, wt); st != "" {
+			t.Fatalf("expected clean status after resetting staged out-of-cone deletion, got:\n%s", st)
+		}
+		ls := gitRun(t, wt, "--no-optional-locks", "-c", "core.sparseCheckout=false", "ls-files", "-v")
+		for _, want := range []string{"S b/del.txt", "S b/f.txt", "S c/only.txt"} {
+			if !strings.Contains(ls, want) {
+				t.Errorf("expected %q in ls-files -v:\n%s", want, ls)
+			}
+		}
+
+		// Also cover restoreStagedOne on a collapsed sparse-index staged deletion.
+		gitRun(t, wt, "cherry-pick", "--no-commit", cDel)
+		gitRun(t, wt, "sparse-checkout", "reapply")
+		if se := gitRun(t, wt, "--no-optional-locks", "ls-files", "--sparse"); !strings.Contains(se, "b/") {
+			t.Fatalf("expected collapsed sparse-index entry b/ before restoreStagedOne, got:\n%s", se)
+		}
+		if err := svc.restoreStagedOne(context.Background(), wt, cp0.Repos[0].Index, "b/del.txt"); err != nil {
+			t.Fatalf("restoreStagedOne(b/del.txt): %v", err)
+		}
+		if got := gitRun(t, wt, "show", ":b/del.txt"); got != "bdel" {
+			t.Fatalf("staged :b/del.txt = %q, want bdel", got)
+		}
+	})
+}
+
+// Regression for filterStagedSparseWithState on unborn-branch checkpoints:
+// restoring an unborn-branch checkpoint (cpHead == "") with ResetIndex=true
+// after advancing to an initial commit under sparse-checkout must treat absent
+// out-of-cone files with Status == "A" (absent from both unborn HEAD and
+// cpIndex) as pure HEAD drift instead of staging deletions of them, while still
+// restoring any out-of-cone entries that were actually staged in the checkpoint.
+func TestRestoreSparseCheckoutUnbornCheckpointAfterInitialCommit(t *testing.T) {
+	for _, mode := range sparseModes {
+		t.Run(mode.name, func(t *testing.T) {
+			initUnborn := func(t *testing.T) (repo string, svc *Service, wsID string) {
+				t.Helper()
+				base := t.TempDir()
+				t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+				t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+				repo = filepath.Join(base, "repo")
+				if err := os.MkdirAll(repo, 0755); err != nil {
+					t.Fatal(err)
+				}
+				gitRun(t, repo, "init", "-q", "-b", "main")
+				gitRun(t, repo, "config", "user.name", "Test")
+				gitRun(t, repo, "config", "user.email", "test@example.com")
+				mode.init(t, repo)
+
+				store := workspace.OpenAt(filepath.Join(base, "workspaces.json"))
+				_, ws, err := store.CreateProject("sparse-unborn", repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				svc, err = New(Options{Store: store})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(svc.Close)
+				return repo, svc, ws.ID
+			}
+
+			t.Run("absent-out-of-cone-only", func(t *testing.T) {
+				repo, svc, wsID := initUnborn(t)
+				writeFile(t, filepath.Join(repo, "a/f.txt"), "a0\n")
+
+				cp0, err := svc.Create(wsID, TriggerManual, "unborn checkpoint", "")
+				if err != nil {
+					t.Fatalf("Create cp0: %v", err)
+				}
+				if got := cp0.Checkpoint.Repos[0].Head; got != "" {
+					t.Fatalf("cp0.Head = %q, want empty (unborn)", got)
+				}
+
+				// Advance from unborn branch to initial commit including an out-of-cone file.
+				writeFile(t, filepath.Join(repo, "a/f.txt"), "a1\n")
+				writeFile(t, filepath.Join(repo, "b/out.txt"), "b1\n")
+				gitRun(t, repo, "add", "--sparse", "a/f.txt", "b/out.txt")
+				gitRun(t, repo, "commit", "-qm", "initial")
+				if err := os.RemoveAll(filepath.Join(repo, "b")); err != nil {
+					t.Fatal(err)
+				}
+				gitRun(t, repo, "sparse-checkout", "reapply")
+				if _, err := os.Stat(filepath.Join(repo, "b")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("b/ should be absent after reapply: %v", err)
+				}
+
+				plan, err := svc.PlanRestore(wsID, cp0.Checkpoint.ID, "", nil)
+				if err != nil {
+					t.Fatalf("PlanRestore: %v", err)
+				}
+				rp := plan.Repos[0]
+				if got := changeRels(rp.Rewrite); !slices.Equal(got, []string{"a/f.txt"}) {
+					t.Fatalf("Rewrite = %v, want [a/f.txt]", got)
+				}
+				if len(rp.Delete) != 0 {
+					t.Fatalf("Delete = %v, want empty", changeRels(rp.Delete))
+				}
+				if got := stagedRels(rp.Staged); !slices.Equal(got, []string{"a/f.txt"}) {
+					t.Fatalf("Staged = %v, want [a/f.txt]", got)
+				}
+
+				res, err := svc.Restore(wsID, cp0.Checkpoint.ID, "", nil, confirmPlan(plan, true))
+				if err != nil {
+					t.Fatalf("Restore (ResetIndex=true): %v", err)
+				}
+				if len(res.Failed) != 0 {
+					t.Fatalf("Restore (ResetIndex=true) failures: %+v", res.Failed)
+				}
+				if got := readFile(t, filepath.Join(repo, "a/f.txt")); got != "a0\n" {
+					t.Fatalf("a/f.txt = %q, want a0", got)
+				}
+				if _, err := os.Stat(filepath.Join(repo, "b")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("out-of-cone b/ was materialized: %v", err)
+				}
+				lsAfter := gitRun(t, repo, "--no-optional-locks", "-c", "core.sparseCheckout=false", "ls-files", "-v")
+				if !strings.Contains(lsAfter, "S b/out.txt") {
+					t.Fatalf("expected S b/out.txt preserved in index, got:\n%s", lsAfter)
+				}
+				if st := status(t, repo); strings.Contains(st, "b/out.txt") {
+					t.Fatalf("unexpected status on absent out-of-cone b/out.txt:\n%s", st)
+				}
+			})
+
+			t.Run("preserves-staged-out-of-cone", func(t *testing.T) {
+				repo, svc, wsID := initUnborn(t)
+				writeFile(t, filepath.Join(repo, "a/f.txt"), "a0\n")
+				writeFile(t, filepath.Join(repo, "b/cp-staged.txt"), "cp\n")
+				gitRun(t, repo, "add", "--sparse", "a/f.txt", "b/cp-staged.txt")
+
+				cp0, err := svc.Create(wsID, TriggerManual, "unborn with staged out-of-cone", "")
+				if err != nil {
+					t.Fatalf("Create cp0: %v", err)
+				}
+				if got := cp0.Checkpoint.Repos[0].Head; got != "" {
+					t.Fatalf("cp0.Head = %q, want empty (unborn)", got)
+				}
+
+				// Advance to initial commit modifying b/cp-staged.txt and adding new absent b/out.txt.
+				writeFile(t, filepath.Join(repo, "a/f.txt"), "a1\n")
+				writeFile(t, filepath.Join(repo, "b/cp-staged.txt"), "c1\n")
+				writeFile(t, filepath.Join(repo, "b/out.txt"), "b1\n")
+				gitRun(t, repo, "add", "--sparse", "a/f.txt", "b/cp-staged.txt", "b/out.txt")
+				gitRun(t, repo, "commit", "-qm", "initial")
+				if err := os.RemoveAll(filepath.Join(repo, "b")); err != nil {
+					t.Fatal(err)
+				}
+				gitRun(t, repo, "sparse-checkout", "reapply")
+
+				plan, err := svc.PlanRestore(wsID, cp0.Checkpoint.ID, "", nil)
+				if err != nil {
+					t.Fatalf("PlanRestore: %v", err)
+				}
+				rp := plan.Repos[0]
+				if got := changeRels(rp.Rewrite); !slices.Equal(got, []string{"a/f.txt", "b/cp-staged.txt"}) {
+					t.Fatalf("Rewrite = %v, want [a/f.txt b/cp-staged.txt]", got)
+				}
+				if len(rp.Delete) != 0 {
+					t.Fatalf("Delete = %v, want empty", changeRels(rp.Delete))
+				}
+				if got := stagedRels(rp.Staged); !slices.Equal(got, []string{"a/f.txt", "b/cp-staged.txt"}) {
+					t.Fatalf("Staged = %v, want [a/f.txt b/cp-staged.txt]", got)
+				}
+
+				res, err := svc.Restore(wsID, cp0.Checkpoint.ID, "", nil, confirmPlan(plan, true))
+				if err != nil {
+					t.Fatalf("Restore (ResetIndex=true): %v", err)
+				}
+				if len(res.Failed) != 0 {
+					t.Fatalf("Restore (ResetIndex=true) failures: %+v", res.Failed)
+				}
+				if got := readFile(t, filepath.Join(repo, "a/f.txt")); got != "a0\n" {
+					t.Fatalf("a/f.txt = %q, want a0", got)
+				}
+				if got := readFile(t, filepath.Join(repo, "b/cp-staged.txt")); got != "cp\n" {
+					t.Fatalf("b/cp-staged.txt = %q, want cp", got)
+				}
+				if got := gitRun(t, repo, "show", ":b/cp-staged.txt"); got != "cp" {
+					t.Fatalf("staged :b/cp-staged.txt = %q, want cp", got)
+				}
+				if _, err := os.Stat(filepath.Join(repo, "b/out.txt")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("absent out-of-cone b/out.txt was materialized: %v", err)
+				}
+				lsAfter := gitRun(t, repo, "--no-optional-locks", "-c", "core.sparseCheckout=false", "ls-files", "-v")
+				if !strings.Contains(lsAfter, "H b/cp-staged.txt") {
+					t.Fatalf("expected H b/cp-staged.txt after Restore, got:\n%s", lsAfter)
+				}
+				if !strings.Contains(lsAfter, "S b/out.txt") {
+					t.Fatalf("expected S b/out.txt preserved in index, got:\n%s", lsAfter)
+				}
+				st := status(t, repo)
+				if strings.Contains(st, "b/out.txt") {
+					t.Fatalf("unexpected status on absent out-of-cone b/out.txt:\n%s", st)
+				}
+				if !strings.Contains(st, "M  b/cp-staged.txt") {
+					t.Fatalf("expected staged M on b/cp-staged.txt, got:\n%s", st)
+				}
+			})
+		})
+	}
+}

@@ -1160,7 +1160,7 @@ func (s *Service) indexResets(ctx context.Context, plan Plan, pre Checkpoint) (m
 
 // restoreStagedOne resets one index entry (the per-file fallback).
 func (s *Service) restoreStagedOne(ctx context.Context, repo, source, rel string) error {
-	_, err := s.git(ctx, repo, nil, nil, "restore", "--source="+source, "--staged", "--ignore-skip-worktree-bits", "--", literalSpec(rel))
+	_, err := s.git(ctx, repo, nil, nil, "-c", "index.sparse=false", "restore", "--source="+source, "--staged", "--ignore-skip-worktree-bits", "--", literalSpec(rel))
 	return err
 }
 
@@ -1179,7 +1179,7 @@ func (s *Service) resetIndex(ctx context.Context, plan Plan, unstage map[string]
 			input.WriteByte(0)
 		}
 		var repoDone []FileChange
-		if _, err := s.git(ctx, r.Path, nil, input.Bytes(), "restore", "--source="+r.Index, "--staged", "--ignore-skip-worktree-bits", "--pathspec-from-file=-", "--pathspec-file-nul"); err == nil {
+		if _, err := s.git(ctx, r.Path, nil, input.Bytes(), "-c", "index.sparse=false", "restore", "--source="+r.Index, "--staged", "--ignore-skip-worktree-bits", "--pathspec-from-file=-", "--pathspec-file-nul"); err == nil {
 			repoDone = files
 		} else {
 			for _, f := range files {
