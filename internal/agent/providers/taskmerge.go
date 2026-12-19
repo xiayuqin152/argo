@@ -246,107 +246,111 @@ func MergeTask(id, into string) (TaskMergeResult, error) {
 		return TaskMergeResult{}, err
 	}
 	defer unlock()
-	tasks, err = ListTasks()
-	if err != nil {
-		return TaskMergeResult{}, err
-	}
-	rounds := familyRounds(tasks, family)
-	if len(rounds) == 0 {
-		return TaskMergeResult{}, raceConflict("任务 %s 的记录在合并期间已不存在", family)
-	}
-	for _, r := range rounds {
-		if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
-			return TaskMergeResult{}, err
-		}
-	}
-	last := rounds[len(rounds)-1]
-	if !last.Ended() {
-		return TaskMergeResult{}, raceConflict("任务 %s 的最新一轮 %s 还在 %s，结束后再合并", family, last.ID, last.Status)
-	}
-	if CheckInProgress(last) {
-		return TaskMergeResult{}, raceConflict("任务 %s 的最新一轮 %s 的复核还在运行，结束后再合并", family, last.ID)
-	}
-	for _, r := range rounds[:len(rounds)-1] {
-		if !r.Ended() && r.Status != TaskQueued {
-			if fresh, err := RefreshTask(r.ID); err == nil {
-				r = fresh
-			} else if errors.Is(err, os.ErrNotExist) {
-				continue
-			} else {
-				var incomplete taskCleanupIncompleteError
-				if errors.As(err, &incomplete) && !fresh.Ended() {
-					r = fresh
-				}
-			}
-		}
-		if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
-			return TaskMergeResult{}, err
-		}
-		if !r.Ended() {
-			return TaskMergeResult{}, raceConflict("任务 %s 的历史轮次 %s 还在 %s，结束后再合并", family, r.ID, r.Status)
-		}
-		if CheckInProgress(r) {
-			return TaskMergeResult{}, raceConflict("任务 %s 的历史轮次 %s 的复核还在运行，结束后再合并", family, r.ID)
-		}
-	}
-	var w *TaskWorktree
-	for _, r := range rounds {
-		if r.Worktree != nil {
-			w = r.Worktree
-		}
-	}
-	if w == nil {
-		return TaskMergeResult{}, raceInvalid("任务 %s 没有工作树，没有可合并的分支", family)
-	}
-	if w.Repo != repo {
-		return TaskMergeResult{}, raceConflict("任务 %s 的工作树记录在合并期间发生变化，请重试", family)
-	}
-	if w.RemovedAt == nil {
-		wt := *w
-		if err := checkReusableWorktree(&wt); err != nil {
-			return TaskMergeResult{}, raceConflict("%v", err)
-		}
-		if reason := mergeCheckoutBusyReason("任务工作树", w.Path, tasks); reason != "" {
-			return TaskMergeResult{}, raceConflict("%s", reason)
-		}
-		if dirty, err := gitTrim(w.Path, "status", "--porcelain", "--untracked-files=all"); err != nil {
-			return TaskMergeResult{}, fmt.Errorf("读取任务工作树状态失败：%v", err)
-		} else if dirty != "" {
-			return TaskMergeResult{}, raceConflict("任务工作树 %s 还有未提交改动，先在那里提交", w.Path)
-		}
-	}
-	top, target, err := checkMergeIntoWith(w.Repo, into, func() ([]TaskMeta, error) { return tasks, nil })
-	if err != nil {
-		return TaskMergeResult{}, err
-	}
-	if filepath.Clean(top) == filepath.Clean(w.Path) {
-		return TaskMergeResult{}, raceInvalid("目标就是任务自己的工作树")
-	}
-	if n, err := gitTrim(top, "rev-list", "--count", "HEAD..refs/heads/"+w.Branch); err != nil {
-		return TaskMergeResult{}, fmt.Errorf("读取分支 %s 失败：%v", w.Branch, err)
-	} else if n == "0" {
-		return TaskMergeResult{}, raceConflict("分支 %s 已经都在 %s 里，没有可合并的内容", w.Branch, target)
-	}
-	head, _ := gitTrim(top, "rev-parse", "--verify", "--quiet", "refs/heads/"+w.Branch)
-	manual := fmt.Sprintf("git -C %s merge --no-ff refs/heads/%s", top, w.Branch) // not a same-named tag (BG74-02)
-	commit, err := mergeBranch(top, w.Branch, fmt.Sprintf("Merge %s (task %s)", w.Branch, family), manual)
-	if err != nil {
-		return TaskMergeResult{}, err
-	}
-	out := TaskMergeResult{Family: family, Branch: w.Branch, Into: top, Target: target, Commit: commit}
-	err = withTaskLock(family, func() error {
-		r, err := readTaskReview(family, true)
+	var out TaskMergeResult
+	err = withQueueLock(func() error {
+		tasks, err := ListTasks()
 		if err != nil {
 			return err
 		}
-		if r == nil {
-			r = &taskReviewFile{}
+		rounds := familyRounds(tasks, family)
+		if len(rounds) == 0 {
+			return raceConflict("任务 %s 的记录在合并期间已不存在", family)
 		}
-		r.State, r.Head, r.Merge, r.Into, r.At = ReviewMerged, head, commit, top, time.Now().UTC()
-		return r.write(family, nil)
+		for _, r := range rounds {
+			if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+				return err
+			}
+		}
+		last := rounds[len(rounds)-1]
+		if !last.Ended() {
+			return raceConflict("任务 %s 的最新一轮 %s 还在 %s，结束后再合并", family, last.ID, last.Status)
+		}
+		if CheckInProgress(last) {
+			return raceConflict("任务 %s 的最新一轮 %s 的复核还在运行，结束后再合并", family, last.ID)
+		}
+		for _, r := range rounds[:len(rounds)-1] {
+			if !r.Ended() && r.Status != TaskQueued {
+				if fresh, err := RefreshTask(r.ID); err == nil {
+					r = fresh
+				} else if errors.Is(err, os.ErrNotExist) {
+					continue
+				} else {
+					var incomplete taskCleanupIncompleteError
+					if errors.As(err, &incomplete) && !fresh.Ended() {
+						r = fresh
+					}
+				}
+			}
+			if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+				return err
+			}
+			if !r.Ended() {
+				return raceConflict("任务 %s 的历史轮次 %s 还在 %s，结束后再合并", family, r.ID, r.Status)
+			}
+			if CheckInProgress(r) {
+				return raceConflict("任务 %s 的历史轮次 %s 的复核还在运行，结束后再合并", family, r.ID)
+			}
+		}
+		var w *TaskWorktree
+		for _, r := range rounds {
+			if r.Worktree != nil {
+				w = r.Worktree
+			}
+		}
+		if w == nil {
+			return raceInvalid("任务 %s 没有工作树，没有可合并的分支", family)
+		}
+		if w.Repo != repo {
+			return raceConflict("任务 %s 的工作树记录在合并期间发生变化，请重试", family)
+		}
+		if w.RemovedAt == nil {
+			wt := *w
+			if err := checkReusableWorktree(&wt); err != nil {
+				return raceConflict("%v", err)
+			}
+			if reason := mergeCheckoutBusyReason("任务工作树", w.Path, tasks); reason != "" {
+				return raceConflict("%s", reason)
+			}
+			if dirty, err := gitTrim(w.Path, "status", "--porcelain", "--untracked-files=all"); err != nil {
+				return fmt.Errorf("读取任务工作树状态失败：%v", err)
+			} else if dirty != "" {
+				return raceConflict("任务工作树 %s 还有未提交改动，先在那里提交", w.Path)
+			}
+		}
+		top, target, err := checkMergeIntoWith(w.Repo, into, func() ([]TaskMeta, error) { return tasks, nil })
+		if err != nil {
+			return err
+		}
+		if filepath.Clean(top) == filepath.Clean(w.Path) {
+			return raceInvalid("目标就是任务自己的工作树")
+		}
+		if n, err := gitTrim(top, "rev-list", "--count", "HEAD..refs/heads/"+w.Branch); err != nil {
+			return fmt.Errorf("读取分支 %s 失败：%v", w.Branch, err)
+		} else if n == "0" {
+			return raceConflict("分支 %s 已经都在 %s 里，没有可合并的内容", w.Branch, target)
+		}
+		head, _ := gitTrim(top, "rev-parse", "--verify", "--quiet", "refs/heads/"+w.Branch)
+		manual := fmt.Sprintf("git -C %s merge --no-ff refs/heads/%s", top, w.Branch) // not a same-named tag (BG74-02)
+		commit, err := mergeBranch(top, w.Branch, fmt.Sprintf("Merge %s (task %s)", w.Branch, family), manual)
+		if err != nil {
+			return err
+		}
+		out = TaskMergeResult{Family: family, Branch: w.Branch, Into: top, Target: target, Commit: commit}
+		err = withTaskLock(family, func() error {
+			r, err := readTaskReview(family, true)
+			if err != nil {
+				return err
+			}
+			if r == nil {
+				r = &taskReviewFile{}
+			}
+			r.State, r.Head, r.Merge, r.Into, r.At = ReviewMerged, head, commit, top, time.Now().UTC()
+			return r.write(family, nil)
+		})
+		if err != nil {
+			return fmt.Errorf("已把 %s 合并到 %s（%s），但写入审查记录失败：%w", w.Branch, top, commit, err)
+		}
+		return nil
 	})
-	if err != nil {
-		return out, fmt.Errorf("已把 %s 合并到 %s（%s），但写入审查记录失败：%w", w.Branch, top, commit, err)
-	}
-	return out, nil
+	return out, err
 }

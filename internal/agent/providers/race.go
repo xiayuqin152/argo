@@ -1375,32 +1375,34 @@ func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (
 					return err
 				}
 				defer unlock()
-				winTask, err := RefreshTask(win.Task)
-				if err != nil {
-					return fmt.Errorf("读取成员 %s 的任务失败：%v", win.Name, err)
-				}
-				if err := auth.authorizeRun("task", win.Task, winTask.Run); err != nil {
-					return err
-				}
-				if !winTask.Ended() {
-					return raceConflict("成员 %s 的任务仍为 %s；等它结束或 argo task stop %s 后再选", win.Name, winTask.Status, winTask.ID)
-				}
-				if raceCheckView(rec, winTask).State == "checking" {
-					return raceConflict("成员 %s 的检查还在运行；等它结束再选，免得在检查脚下删掉工作树", win.Name)
-				}
-				target, err := checkRaceMerge(rec, win, winTask, into, ListTasks)
-				if err != nil {
-					return err
-				}
-				commit, err := mergeRaceWinner(rec, win, target)
-				if err != nil {
-					return err
-				}
-				rec.Merged = &RaceMerge{Commit: commit, At: time.Now().UTC()}
-				if into != "" {
-					rec.Merged.Into = target
-				}
-				return nil
+				return withQueueLock(func() error {
+					winTask, err := RefreshTask(win.Task)
+					if err != nil {
+						return fmt.Errorf("读取成员 %s 的任务失败：%v", win.Name, err)
+					}
+					if err := auth.authorizeRun("task", win.Task, winTask.Run); err != nil {
+						return err
+					}
+					if !winTask.Ended() {
+						return raceConflict("成员 %s 的任务仍为 %s；等它结束或 argo task stop %s 后再选", win.Name, winTask.Status, winTask.ID)
+					}
+					if raceCheckView(rec, winTask).State == "checking" {
+						return raceConflict("成员 %s 的检查还在运行；等它结束再选，免得在检查脚下删掉工作树", win.Name)
+					}
+					target, err := checkRaceMerge(rec, win, winTask, into, ListTasks)
+					if err != nil {
+						return err
+					}
+					commit, err := mergeRaceWinner(rec, win, target)
+					if err != nil {
+						return err
+					}
+					rec.Merged = &RaceMerge{Commit: commit, At: time.Now().UTC()}
+					if into != "" {
+						rec.Merged.Into = target
+					}
+					return nil
+				})
 			}(); err != nil {
 				return err
 			}

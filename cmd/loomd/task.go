@@ -1438,6 +1438,9 @@ func taskCheck(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := providers.AuthorizeConfirmTaskCheck(id); err != nil {
+		return err
+	}
 	t, err := providers.RefreshTask(id)
 	if err != nil {
 		return err

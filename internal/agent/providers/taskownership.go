@@ -180,13 +180,25 @@ func checkTaskOwnership(tasks []TaskMeta, next TaskMeta) error {
 			}
 		}
 	}
-	if next.SessionID != "" {
-		if err := checkInteractiveSession(next.Engine, next.NativeHome, next.SessionID); err != nil {
-			return err
-		}
-		if next.Resume {
-			return CheckExternalSession(next.Engine, next.NativeHome, next.SessionID)
-		}
+	return checkTaskSessionOwnership(next)
+}
+
+// checkTaskSessionOwnership verifies that no live interactive Argo Agent or
+// (for resumed tasks) external CLI currently holds t's native session. Fresh
+// (!t.Resume) tasks never query CheckExternalSession (BG20-01).
+func checkTaskSessionOwnership(t TaskMeta) error {
+	return checkTaskSessionOwnershipExcept(t, nil)
+}
+
+func checkTaskSessionOwnershipExcept(t TaskMeta, skip func(pid int) bool) error {
+	if t.SessionID == "" {
+		return nil
+	}
+	if err := checkInteractiveSession(t.Engine, t.NativeHome, t.SessionID); err != nil {
+		return err
+	}
+	if t.Resume {
+		return CheckExternalSessionExcept(t.Engine, t.NativeHome, t.SessionID, skip)
 	}
 	return nil
 }

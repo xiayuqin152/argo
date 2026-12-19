@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -485,6 +486,35 @@ func lockWorktreeKey(ctx context.Context, key string, mode int) (func(), error) 
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 	}, nil
+}
+
+// lockWorktreeTargets acquires deduplicated worktree locks in sorted
+// lexicographic key order so multi-repo launches never self-deadlock on
+// duplicate keys or AB-BA deadlock across repositories.
+func lockWorktreeTargets(ctx context.Context, modes map[string]int) (func(), error) {
+	if len(modes) == 0 {
+		return func() {}, nil
+	}
+	keys := make([]string, 0, len(modes))
+	for key := range modes {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	unlocks := make([]func(), 0, len(keys))
+	release := func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}
+	for _, key := range keys {
+		unlock, err := lockWorktreeKey(ctx, key, modes[key])
+		if err != nil {
+			release()
+			return nil, err
+		}
+		unlocks = append(unlocks, unlock)
+	}
+	return release, nil
 }
 
 func createTaskWorktree(w *TaskWorktree) error {
@@ -1137,11 +1167,48 @@ func (m *TaskWorktreeMatcher) MatchCanon(canonTarget string) []TaskWorktreeUse {
 	return out
 }
 
+// reconcileWorktreeSiblingTasks lists tasks and refreshes overlapping non-ended,
+// non-queued siblings BEFORE acquiring withTaskLock(t.ID) so withTaskLock(other.ID)
+// is never nested inside withTaskLock(t.ID).
+func reconcileWorktreeSiblingTasks(t TaskMeta, path string) ([]TaskMeta, error) {
+	tasks, err := ListTasks()
+	if err != nil {
+		return nil, fmt.Errorf("检查工作树占用失败：%v", err)
+	}
+	if tasks == nil {
+		tasks = []TaskMeta{}
+	}
+	for i := range tasks {
+		other := tasks[i]
+		if other.ID == "" || other.ID == t.ID || other.Ended() || other.Status == TaskQueued {
+			continue
+		}
+		if !taskUsesWorktreePath(other, path) {
+			continue
+		}
+		if fresh, err := RefreshTask(other.ID); err == nil {
+			tasks[i] = fresh
+		} else if errors.Is(err, os.ErrNotExist) {
+			tasks[i].ID = ""
+		} else {
+			var incomplete taskCleanupIncompleteError
+			if errors.As(err, &incomplete) && !fresh.Ended() {
+				tasks[i] = fresh
+			}
+		}
+	}
+	return tasks, nil
+}
+
 // checkWorktreeSiblingTasks refuses removing a checkout while any other task
 // sharing that directory is still queued/starting/running or has a queued or
 // running Argo --check. When tasks is nil, ListTasks is read fresh (and fails
 // closed on error) so removeTaskWorktree re-verifies under LockWorktreeMutation.
 func checkWorktreeSiblingTasks(t TaskMeta, path string, tasks []TaskMeta) error {
+	return checkWorktreeSiblingTasksMode(t, path, tasks, true)
+}
+
+func checkWorktreeSiblingTasksMode(t TaskMeta, path string, tasks []TaskMeta, refresh bool) error {
 	if tasks == nil {
 		var err error
 		if tasks, err = ListTasks(); err != nil {
@@ -1151,13 +1218,13 @@ func checkWorktreeSiblingTasks(t TaskMeta, path string, tasks []TaskMeta) error 
 	canonTarget := paths.Canonical(path)
 	var live []string
 	for _, other := range tasks {
-		if other.ID == t.ID || (other.Ended() && !CheckInProgress(other)) {
+		if other.ID == "" || other.ID == t.ID || (other.Ended() && !CheckInProgress(other)) {
 			continue
 		}
 		if !taskUsesWorktreePath(other, path) {
 			continue
 		}
-		if !other.Ended() && other.Status != TaskQueued {
+		if refresh && !other.Ended() && other.Status != TaskQueued {
 			if fresh, err := RefreshTask(other.ID); err == nil {
 				other = fresh
 			} else if errors.Is(err, os.ErrNotExist) {
@@ -1190,6 +1257,10 @@ func checkTaskWorktreeRemovable(ctx context.Context, t TaskMeta, requireMerged b
 }
 
 func checkTaskWorktreeRemovableWith(ctx context.Context, t TaskMeta, requireMerged bool, o RemoveOptions, archived bool, tasks []TaskMeta) error {
+	return checkTaskWorktreeRemovableMode(ctx, t, requireMerged, o, archived, tasks, true)
+}
+
+func checkTaskWorktreeRemovableMode(ctx context.Context, t TaskMeta, requireMerged bool, o RemoveOptions, archived bool, tasks []TaskMeta, refreshSiblings bool) error {
 	w := t.Worktree
 	if w == nil {
 		return errors.New("这个任务没有 Argo 工作树")
@@ -1226,7 +1297,7 @@ func checkTaskWorktreeRemovableWith(ctx context.Context, t TaskMeta, requireMerg
 	if err := checkReusableWorktree(w); err != nil {
 		return err
 	}
-	if err := checkWorktreeSiblingTasks(t, w.Path, tasks); err != nil {
+	if err := checkWorktreeSiblingTasksMode(t, w.Path, tasks, refreshSiblings); err != nil {
 		return err
 	}
 	if err := checkWorktreeProtection(ctx, []string{w.Path}, o.IgnoreProtection); err != nil {
@@ -1314,71 +1385,111 @@ func removeTaskWorktreeWithAuth(id string, requireMerged bool, o RemoveOptions, 
 	if first.Worktree == nil {
 		return out, checkTaskWorktreeRemovable(context.Background(), first, requireMerged, o, false)
 	}
-	// take the repository lock before the task lock: a concurrent send/--again
-	// must either finish publishing its successor or see the removal, never
-	// start its runner in a checkout this call is deleting.
+	// Follow the global lock hierarchy (LockWorktreeMutation -> withQueueLock
+	// -> withTaskLock). Run pre-archive checks and user archive scripts under
+	// LockWorktreeMutation without holding withQueueLock or withTaskLock(id) so
+	// archive hooks cannot stall the global queue or deadlock on argo task CLI
+	// calls, then take withQueueLock -> sibling refresh -> withTaskLock(id) for
+	// the post-archive recheck and forced removal.
 	unlock, err := LockWorktreeMutation(first.Worktree.Repo)
 	if err != nil {
 		return out, err
 	}
 	defer unlock()
+	pre, err := ReadTask(id)
+	if err != nil {
+		return out, err
+	}
+	if err := auth.authorizeRun("task", id, pre.Run); err != nil {
+		return out, err
+	}
+	if pre.Worktree != nil && pre.Worktree.Repo != first.Worktree.Repo {
+		return out, errors.New("任务的工作树记录在删除期间发生变化，请重试")
+	}
+	if err := checkTaskWorktreeRemovable(context.Background(), pre, requireMerged, o, false); err != nil {
+		return out, err
+	}
+	w := pre.Worktree
+	// BG2-02: the checks above judged a quiet checkout. The user may
+	// resume the task or open a terminal there while the archive runs, so
+	// HEAD, the status and live terminals are read again after it, right
+	// before the forced removal.
+	head, headErr := gitTrim(w.Path, "rev-parse", "--verify", "--quiet", "HEAD")
+	if headErr != nil {
+		// A race loser whose checkout the user already removed has no
+		// HEAD to compare; checkQuietAfterArchive below accepts that the
+		// directory is gone and the removal only drops the registration.
+		if _, statErr := os.Stat(w.Path); !errors.Is(statErr, os.ErrNotExist) {
+			return out, fmt.Errorf("无法读取 HEAD，保留不删：%v", headErr)
+		}
+	}
+	cfg, _, cfgErr := worktreesetup.LoadConfig(w.Path)
+	archives := strings.TrimSpace(cfg.Archive) != ""
+	// The archive command runs before anything is deleted; a failure
+	// keeps the worktree and is reported to the caller.
+	if cfgErr != nil || archives {
+		if err := worktreesetup.BeforeRemove(w.Path); err != nil {
+			return out, err
+		}
+	}
 	var releaseErr error
 	var removed bool
-	err = withTaskLock(id, func() error {
-		t, err := ReadTask(id)
-		if err != nil {
-			return err
-		}
-		if err := auth.authorizeRun("task", id, t.Run); err != nil {
-			return err
-		}
-		if t.Worktree != nil && t.Worktree.Repo != first.Worktree.Repo {
-			return errors.New("任务的工作树记录在删除期间发生变化，请重试")
-		}
-		if err := checkTaskWorktreeRemovable(context.Background(), t, requireMerged, o, false); err != nil {
-			return err
-		}
-		w := t.Worktree
-		// BG2-02: the checks above judged a quiet checkout. The user may
-		// resume the task or open a terminal there while the archive runs, so
-		// HEAD, the status and live terminals are read again after it, right
-		// before the forced removal.
-		head, headErr := gitTrim(w.Path, "rev-parse", "--verify", "--quiet", "HEAD")
-		if headErr != nil {
-			// A race loser whose checkout the user already removed has no
-			// HEAD to compare; checkQuietAfterArchive below accepts that the
-			// directory is gone and the removal only drops the registration.
-			if _, statErr := os.Stat(w.Path); !errors.Is(statErr, os.ErrNotExist) {
-				return fmt.Errorf("无法读取 HEAD，保留不删：%v", headErr)
+	err = withQueueLock(func() error {
+		// Reconcile overlapping sibling tasks under LockWorktreeMutation ->
+		// withQueueLock BEFORE acquiring withTaskLock(id) so RefreshTask(other.ID)
+		// never nests withTaskLock(other.ID) inside withTaskLock(id).
+		var tasks []TaskMeta
+		if _, statErr := os.Stat(w.Path); statErr == nil {
+			var listErr error
+			tasks, listErr = reconcileWorktreeSiblingTasks(pre, w.Path)
+			if listErr != nil {
+				return listErr
 			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
 		}
-		cfg, _, cfgErr := worktreesetup.LoadConfig(w.Path)
-		archives := strings.TrimSpace(cfg.Archive) != ""
-		// The archive command runs before anything is deleted; a failure
-		// keeps the worktree and is reported to the caller.
-		if cfgErr != nil || archives {
-			if err := worktreesetup.BeforeRemove(w.Path); err != nil {
+		return withTaskLock(id, func() error {
+			t, err := ReadTask(id)
+			if err != nil {
 				return err
 			}
-		}
-		if err := checkQuietAfterArchive(context.Background(), w.Path, head, archives, t, requireMerged, o); err != nil {
-			return err
-		}
-		// The archive command may create its own temporary files; the
-		// cleanliness/merge checks above already ran, so force is limited to
-		// whatever the archive itself produced.
-		if err := w.detachShared(); err != nil {
-			return err
-		}
-		if _, err := gitx.Run(context.Background(), w.Repo, nil, "worktree", "remove", "--force", w.Path); err != nil {
-			return fmt.Errorf("删除工作树失败：%v", err)
-		}
-		removed = true
-		releaseErr = worktreesetup.Release(w.Path)
-		now := time.Now().UTC()
-		t.Worktree.RemovedAt = &now
-		out = t
-		return writeTask(t)
+			if err := auth.authorizeRun("task", id, t.Run); err != nil {
+				return err
+			}
+			if t.Worktree == nil {
+				return checkTaskWorktreeRemovableMode(context.Background(), t, requireMerged, o, archives, tasks, false)
+			}
+			if t.Worktree.Repo != first.Worktree.Repo {
+				return errors.New("任务的工作树记录在删除期间发生变化，请重试")
+			}
+			if !t.Ended() {
+				return fmt.Errorf("任务仍为 %s；结束后才能删除工作树", t.Status)
+			}
+			if t.Worktree.RemovedAt != nil {
+				return fmt.Errorf("任务的工作树已经删除（%s）", t.Worktree.RemovedAt.Format(time.RFC3339))
+			}
+			if err := checkQuietAfterArchiveWith(context.Background(), w.Path, head, archives, pre, &t, requireMerged, o, tasks, false); err != nil {
+				return err
+			}
+			if t.Worktree.CheckoutID == "" {
+				t.Worktree.CheckoutID = pre.Worktree.CheckoutID
+			}
+			// The archive command may create its own temporary files; the
+			// cleanliness/merge checks above already ran, so force is limited to
+			// whatever the archive itself produced.
+			if err := t.Worktree.detachShared(); err != nil {
+				return err
+			}
+			if _, err := gitx.Run(context.Background(), t.Worktree.Repo, nil, "worktree", "remove", "--force", t.Worktree.Path); err != nil {
+				return fmt.Errorf("删除工作树失败：%v", err)
+			}
+			removed = true
+			releaseErr = worktreesetup.Release(t.Worktree.Path)
+			now := time.Now().UTC()
+			t.Worktree.RemovedAt = &now
+			out = t
+			return writeTask(t)
+		})
 	})
 	if !removed {
 		return out, err
@@ -1419,6 +1530,10 @@ func checkNoTerminalsIn(path string) error {
 // be its own output (worktree setup's documented contract), like ignored
 // files, which stay covered by force.
 func checkQuietAfterArchive(ctx context.Context, path, head string, archived bool, t TaskMeta, requireMerged bool, o RemoveOptions) error {
+	return checkQuietAfterArchiveWith(ctx, path, head, archived, t, nil, requireMerged, o, nil, true)
+}
+
+func checkQuietAfterArchiveWith(ctx context.Context, path, head string, archived bool, prev TaskMeta, freshPtr *TaskMeta, requireMerged bool, o RemoveOptions, tasks []TaskMeta, refreshSiblings bool) error {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		// Already gone (a race loser the user removed by hand): nothing in
 		// it can be lost, the removal only drops the registration.
@@ -1431,22 +1546,30 @@ func checkQuietAfterArchive(ctx context.Context, path, head string, archived boo
 	if now != head {
 		return fmt.Errorf("归档期间工作树有了新提交（%.8s → %.8s），保留不删：%s", head, now, path)
 	}
-	fresh, err := ReadTask(t.ID)
-	if err != nil {
-		return fmt.Errorf("归档后读取任务记录失败，保留不删：%v", err)
+	var fresh TaskMeta
+	if freshPtr != nil {
+		fresh = *freshPtr
+	} else {
+		var err error
+		fresh, err = ReadTask(prev.ID)
+		if err != nil {
+			return fmt.Errorf("归档后读取任务记录失败，保留不删：%v", err)
+		}
 	}
 	w := fresh.Worktree
 	if w == nil || filepath.Clean(w.Path) != filepath.Clean(path) ||
-		w.Repo != t.Worktree.Repo || w.Branch != t.Worktree.Branch ||
-		w.GitDir != "" && t.Worktree.GitDir != "" && w.GitDir != t.Worktree.GitDir ||
-		w.CheckoutID != "" && w.CheckoutID != t.Worktree.CheckoutID {
+		w.Repo != prev.Worktree.Repo || w.Branch != prev.Worktree.Branch ||
+		w.GitDir != "" && prev.Worktree.GitDir != "" && w.GitDir != prev.Worktree.GitDir ||
+		w.CheckoutID != "" && w.CheckoutID != prev.Worktree.CheckoutID {
 		return fmt.Errorf("归档期间任务的工作树记录变了，保留不删：%s", path)
 	}
-	w.CheckoutID = t.Worktree.CheckoutID
+	wCopy := *w
+	wCopy.CheckoutID = prev.Worktree.CheckoutID
+	fresh.Worktree = &wCopy
 	// Re-apply the complete refusal set: setup, check, occupants, protection,
 	// status, merge and task identity. The archived flag allows the archive
 	// command's own untracked output, exactly as the pre-archive check does not.
-	return checkTaskWorktreeRemovable(ctx, fresh, requireMerged, o, archived)
+	return checkTaskWorktreeRemovableMode(ctx, fresh, requireMerged, o, archived, tasks, refreshSiblings)
 }
 
 // MarkWorktreeRemoved records that an explicitly removed (or pruned) checkout

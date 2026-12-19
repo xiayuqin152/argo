@@ -56,15 +56,22 @@ func startTaskAlias(ctx context.Context, cmd *exec.Cmd, t *TaskMeta, launch func
 	if err != nil {
 		return err
 	}
-	// Publish the actual home and recheck cancellation under the lock
-	// before allowing the same shell to expand the alias.
-	return withTaskLock(t.ID, func() error {
-		if err := launch(env); err != nil || t.Status != TaskRunning {
+	// Publish the actual home and recheck cancellation and session ownership
+	// under the global lock order (.queue.lock -> <id>/meta.lock when checking
+	// session ownership) before allowing the same shell to expand the alias.
+	commit := func() error {
+		return withTaskLock(t.ID, func() error {
+			if err := launch(env); err != nil || t.Status != TaskRunning {
+				return err
+			}
+			_, err := proceed.WriteString("ok\n")
 			return err
-		}
-		_, err := proceed.WriteString("ok\n")
-		return err
-	})
+		})
+	}
+	if t.SessionID != "" {
+		return withQueueLock(commit)
+	}
+	return commit()
 }
 
 // Slow rc files must not delay a stop or a lost runner. Only re-read task

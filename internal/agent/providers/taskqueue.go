@@ -1067,10 +1067,16 @@ func timeHeldRecorded() *TaskMeta {
 // claimAndSpawn marks a queued task pending and starts its runner. It runs
 // under the queue lock, so two processes cannot claim the same task.
 func claimAndSpawn(ctx context.Context, t TaskMeta) (TaskMeta, error) {
-	// Interactive writers may have arrived while this task was queued.
+	if err := ctx.Err(); err != nil {
+		return t, err
+	}
+	// Interactive writers or session owners may have arrived while this task was queued.
 	var launchErr error
 	if !t.ForceShared && t.Origin != TaskOriginSchedule {
 		launchErr = checkInteractiveWriters(t)
+	}
+	if launchErr == nil {
+		launchErr = checkTaskSessionOwnership(t)
 	}
 	if launchErr == nil {
 		scopeProbe() // before Dispatched starts the StartTimeout clock, as in StartTaskSpec

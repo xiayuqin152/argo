@@ -816,6 +816,100 @@ func callerTaskCap() (level, from string, fromAgent bool, err error) {
 	return level, from, fromAgent, nil
 }
 
+// callerTaskCapReadOnly resolves the calling process's autonomy cap without
+// migrating metadata or letting an unrelated unreadable task record block an
+// unaffiliated caller (BG55-02). A corrupt task record still fails closed when
+// it matches the caller's cgroup/runner ancestry or its LOOM_TASK_ID claim.
+func callerTaskCapReadOnly() (callerCap, error) {
+	pid := os.Getpid()
+	claimed := os.Getenv(envTaskID)
+	owners, broken, err := taskCapIdx.lookup(pid, true)
+	if err != nil {
+		return callerCap{}, err
+	}
+	if err := brokenCallerError(pid, broken); err != nil {
+		return callerCap{}, err
+	}
+	var level, from string
+	var fromAgent bool
+	consider := func(l, id string) {
+		if !ValidAutonomy(l) {
+			return
+		}
+		if level == "" {
+			level, from = l, id
+		} else if m := stricterAutonomy(level, l); m != level {
+			level, from = m, id
+		}
+	}
+	if claimed != "" {
+		for _, problem := range broken {
+			if problem.id == claimed {
+				return callerCap{}, problem.err
+			}
+		}
+		if _, err := taskDir(claimed); err == nil {
+			if t, _, err := readTask(claimed, true, 0); err == nil {
+				consider(t.Autonomy, t.ID)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return callerCap{}, err
+			}
+		}
+	}
+	for _, owner := range owners {
+		consider(owner.entry.autonomy, owner.entry.id)
+	}
+	applyRun := func(runID string, ignoreMissing bool) error {
+		if runID == "" {
+			return nil
+		}
+		m, err := store.ManifestReadOnly(runID)
+		if err != nil {
+			if ignoreMissing && errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if m.Autonomy == "" || m.Autonomy == AutonomyFull {
+			return nil
+		}
+		if !ValidAutonomy(m.Autonomy) {
+			return fmt.Errorf("Agent %s 自主级别无效：%q", runID, m.Autonomy)
+		}
+		if level == "" {
+			level, from, fromAgent = m.Autonomy, runID, true
+		} else if combined := stricterAutonomy(level, m.Autonomy); combined != level {
+			level, from, fromAgent = combined, runID, true
+		}
+		return nil
+	}
+	peerRun, err := AgentRunFromPeerReadOnly(pid)
+	if err != nil {
+		return callerCap{}, err
+	}
+	if err := applyRun(peerRun, false); err != nil {
+		return callerCap{}, err
+	}
+	seenRuns := map[string]bool{}
+	if peerRun != "" {
+		seenRuns[peerRun] = true
+	}
+	for _, owner := range owners {
+		if r := owner.entry.run; r != "" && !seenRuns[r] {
+			seenRuns[r] = true
+			if err := applyRun(r, true); err != nil {
+				return callerCap{}, err
+			}
+		}
+	}
+	if claimedRun := os.Getenv("LOOM_RUN_ID"); claimedRun != "" && !seenRuns[claimedRun] {
+		if err := applyRun(claimedRun, true); err != nil {
+			return callerCap{}, err
+		}
+	}
+	return callerCap{limit: level, from: from, fromAgent: fromAgent}, nil
+}
+
 // TaskCapOf is callerTaskCap for another process: pid and its ancestors, and
 // the task id it claims (LOOM_TASK_ID, which can only narrow). The control
 // socket uses it for the connecting process (BG9-01).
@@ -1313,6 +1407,21 @@ func checkCallerExplicitCheck(c callerCap, check *TaskCheckSpec, race *TaskRace)
 		return fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能通过 --check 运行自定义复核命令；去掉 --check，或由用户自行确认仓库/角色默认复核", c.from, c.limit)
 	}
 	return fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能通过 --check 运行自定义复核命令；去掉 --check，或由用户自行确认仓库/角色默认复核", c.from, c.limit)
+}
+
+// checkCallerConfirmCheck prevents a capped worker or restricted interactive
+// Agent from bypassing D76 by confirming an awaiting default check (which runs
+// unsandboxed as the user). Unaffiliated user terminals, loomd serve HTTP
+// handlers, and full-autonomy callers remain allowed (with team scoping
+// enforced separately).
+func checkCallerConfirmCheck(c callerCap) error {
+	if c.limit == "" || c.limit == AutonomyFull {
+		return nil
+	}
+	if c.fromAgent {
+		return fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能确认运行复核命令；请由用户自行确认", c.from, c.limit)
+	}
+	return fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能确认运行复核命令；请由用户自行确认", c.from, c.limit)
 }
 
 // taskIdentityEnvironment sets LOOM_TASK_ID for a task's CLI, replacing one

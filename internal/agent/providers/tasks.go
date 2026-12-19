@@ -1335,18 +1335,41 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 	if err != nil {
 		return TaskMeta{}, err
 	}
-	// A task bound to a worktree holds its repository's mutation lock until
-	// its record exists. `worktree remove` takes the same lock, so it can
-	// neither delete a checkout that is still being created nor start its
-	// cleanup after a send/--again has validated and reused that checkout.
+	// Acquire deduplicated worktree locks in sorted key order before queue/task
+	// locks so worktree creation/reuse/adopt (LOCK_EX) and plain tasks using
+	// workdir or --add-dir (LOCK_SH) serialize cleanly with worktree removal
+	// and merges without self-deadlock or multi-repo AB-BA deadlocks.
+	mutatesWorktree := spec.Worktree != "" || spec.ReuseWorktree != nil || spec.AdoptWorktree
+	lockModes := map[string]int{}
+	addWorktreeLock := func(dir string, mode int) {
+		if dir == "" {
+			return
+		}
+		key := WorktreeMutationLockKey(dir)
+		if cur, ok := lockModes[key]; !ok || mode == syscall.LOCK_EX && cur != syscall.LOCK_EX {
+			lockModes[key] = mode
+		}
+	}
+	if mutatesWorktree {
+		addWorktreeLock(workdir, syscall.LOCK_EX)
+		if spec.ReuseWorktree != nil {
+			addWorktreeLock(spec.ReuseWorktree.Repo, syscall.LOCK_EX)
+			addWorktreeLock(spec.ReuseWorktree.Path, syscall.LOCK_EX)
+		}
+	} else {
+		addWorktreeLock(workdir, syscall.LOCK_SH)
+	}
+	for _, dir := range addDirs {
+		addWorktreeLock(dir, syscall.LOCK_SH)
+	}
+	unlockWorktrees, err := lockWorktreeTargets(context.Background(), lockModes)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	defer unlockWorktrees()
 	var worktree *TaskWorktree
 	createdWorktree := false
-	if spec.Worktree != "" || spec.ReuseWorktree != nil || spec.AdoptWorktree {
-		unlock, err := LockWorktreeMutation(workdir)
-		if err != nil {
-			return TaskMeta{}, err
-		}
-		defer unlock()
+	if mutatesWorktree {
 		defer func() {
 			if retErr != nil && createdWorktree {
 				if rbErr := rollbackTaskWorktreeLocked(worktree); rbErr != nil {
@@ -1354,6 +1377,38 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 				}
 			}
 		}()
+	}
+	verifyLockedDir := func(label, dir string, checkKey bool) error {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("%s: %w", label, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s: %s is not a directory", label, dir)
+		}
+		real, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return fmt.Errorf("%s: %w", label, err)
+		}
+		if real != dir {
+			return fmt.Errorf("%s 目录已变化：%s", label, dir)
+		}
+		if checkKey {
+			if _, ok := lockModes[WorktreeMutationLockKey(dir)]; !ok {
+				return fmt.Errorf("%s 的工作树归属在启动期间发生变化，请重试：%s", label, dir)
+			}
+		}
+		return nil
+	}
+	if spec.ReuseWorktree == nil {
+		if err := verifyLockedDir("task workdir", workdir, true); err != nil {
+			return TaskMeta{}, err
+		}
+	}
+	for _, dir := range addDirs {
+		if err := verifyLockedDir("--add-dir", dir, true); err != nil {
+			return TaskMeta{}, err
+		}
 	}
 	worktree = spec.ReuseWorktree
 	var localFF *workspace.FastForward
@@ -1479,6 +1534,19 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 		t.SessionID = store.UUID()
 	}
 	err = withQueueLock(func() error {
+		// Re-verify plain workdir and --add-dir directories inside withQueueLock
+		// so a task that waited behind a winning RemoveTaskWorktree never
+		// persists a record targeting a deleted checkout.
+		if spec.Worktree == "" && spec.ReuseWorktree == nil {
+			if err := verifyLockedDir("task workdir", workdir, false); err != nil {
+				return err
+			}
+		}
+		for _, dir := range addDirs {
+			if err := verifyLockedDir("--add-dir", dir, false); err != nil {
+				return err
+			}
+		}
 		tasks, err := ListTasks()
 		if err != nil {
 			return err
@@ -2287,6 +2355,19 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 				return err
 			}
 		}
+		// Re-verify session ownership right before starting the CLI (or letting
+		// an alias login shell expand) so a session resumed externally or via
+		// /resume during queue/retry backoff is never written by two CLIs at once.
+		if env != nil {
+			var skip func(int) bool
+			if cmd.Process != nil {
+				selfPID := cmd.Process.Pid
+				skip = func(pid int) bool { return pid == selfPID }
+			}
+			if err := checkTaskSessionOwnershipExcept(t, skip); err != nil {
+				return err
+			}
+		}
 		if cmd.Process == nil {
 			// An alias starts just the login shell first.
 			// startTaskAlias waits outside the lock, then comes back to
@@ -2307,6 +2388,9 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	}
 	if p.Alias {
 		err = startTaskAlias(ctx, cmd, &t, launch)
+	} else if t.SessionID != "" {
+		// Global lock order: .queue.lock -> <id>/meta.lock (never reversed).
+		err = withQueueLock(func() error { return withTaskLock(t.ID, func() error { return launch(cmd.Env) }) })
 	} else {
 		err = withTaskLock(t.ID, func() error { return launch(cmd.Env) })
 	}
