@@ -939,7 +939,7 @@ function requirementItems(ws, it) {
   const shown = req || requirementSources.map((fn) => fn(ws, it.name)).find(Boolean) || null;
   const items = [];
   if (shown) items.push({ header: '需求：' + requirementLine(shown, 60), title: requirementText(shown) });
-  if (shown?.url) items.push({ label: '打开需求链接', icon: 'link', title: shown.url, onClick: () => bus.emit('open-url', { url: shown.url, ctx: it.key }) });
+  if (shown?.url) items.push({ label: '打开需求链接', icon: 'link', title: shown.url, onClick: () => bus.emit('open-url', { url: shown.url, force: 'primary', ctx: it.key, hostID: ws.hostID || activeHostID() }) });
   items.push({ label: req ? '编辑需求…' : '填写需求…', icon: 'edit', onClick: () => editRequirementDialog(ws, it.name, req) });
   return items;
 }

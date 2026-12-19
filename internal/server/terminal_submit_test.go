@@ -554,5 +554,12 @@ func TestTerminalSubmitProgramInputAndBadRequestSetNotSent(t *testing.T) {
 	if body["code"] != "program_input" || body["notSent"] != true || body["error"] != errProgramInput.Error() {
 		t.Fatalf("program_input body = %s, want code=program_input, notSent=true, exact error", w.Body.String())
 	}
+
+	// Non-existent terminal -> 404 with notSent:true.
+	w = e.do(http.MethodPost, "/api/terminals/missing/input", map[string]any{"data": "hello", "submit": true}, bearer)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("missing terminal status = %d %s, want 404", w.Code, w.Body)
+	}
+	assertNotSent(t, w, true)
 }
 

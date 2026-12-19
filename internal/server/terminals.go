@@ -845,6 +845,28 @@ func (s *Server) resolveExternalTerminalReadOnly(info ptyd.Info, preferredWS str
 	return s.newExternalWorkspaceMatcherReadOnly().resolve(info, preferredWS)
 }
 
+// ResolveExternalTerminal resolves an adopted external terminal's workspace,
+// breaking equal-depth root ties in favor of preferredWS. Bound or non-external
+// terminals are returned unchanged.
+func (s *Server) ResolveExternalTerminal(info ptyd.Info, preferredWS string) ptyd.Info {
+	if s == nil {
+		return info
+	}
+	return s.resolveExternalTerminal(info, preferredWS)
+}
+
+// TerminalWorkspaces returns the candidate workspace IDs for info, resolving
+// adopted external terminals by deepest matching root.
+func (s *Server) TerminalWorkspaces(info ptyd.Info) []string {
+	if s == nil {
+		if info.WS != "" {
+			return []string{info.WS}
+		}
+		return nil
+	}
+	return s.terminalWorkspaces(info)
+}
+
 // TerminalWorkspace returns the workspace bound to terminal id, resolving
 // adopted external terminals without triggering workspace migrations or
 // statefile warnings.
@@ -1913,7 +1935,7 @@ func writeTerminalInputErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.As(err, &held), errors.As(err, &remote) && remote.Code() == "terminal_exited":
 	default:
 		if !pasted {
-			fail(w, err)
+			fail(w, markNotSent(err))
 			return
 		}
 	}

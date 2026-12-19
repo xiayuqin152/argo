@@ -1824,7 +1824,7 @@ class TerminalPane {
         agentShell
           ? h('button.btn.sm.pane-agent-shell', { type: 'button', title: '新标签打开同目录的普通 shell，保留这个 Agent 的标签、输出和记录', onclick: () => openExitedAgentShell(this) }, '打开同目录终端')
           : h('button.btn.sm.pane-reopen', { type: 'button', title: '在这个窗格、退出时的目录里新开一个终端，旧输出留在上方', onclick: () => reopenHere(this) }, '在此重新打开'),
-        h('button.btn.sm', { type: 'button', onclick: () => closePane(this.key) }, '关闭'));
+        h('button.btn.sm', { type: 'button', onclick: () => (typeof isFloating === 'function' && isFloating(this) && panes.get(this.key) !== this ? closeFloatingPane(this) : closePane(this.key)) }, '关闭'));
     } else {
       this.banner.setAttribute('role', 'status');
       this.banner.removeAttribute('aria-label');
@@ -4402,7 +4402,14 @@ function canOpenExitedAgentShell(p) {
   return p?.info?.alive === false && card?.terminal === p.id && Number.isInteger(card.exitCode) && (reason === 'exit' || reason === 'signal' || reason === 'oom');
 }
 async function openExitedAgentShell(p) {
-  if (!canOpenExitedAgentShell(p) || reopeningHere.has(p) || p.hostID !== activeHostID() || p.ws !== app.wsId) return false;
+  if (!canOpenExitedAgentShell(p) || reopeningHere.has(p)) return false;
+  if (p.hostID !== activeHostID() || p.ws !== app.wsId) {
+    if (typeof isFloating === 'function' && isFloating(p) && p.ws) {
+      bus.emit('open-here', { hostID: p.hostID || activeHostID(), ws: p.ws, ctx: p.ctx || null, dir: p.info.cwdNow || p.info.cwd, agent: false });
+      return true;
+    }
+    return false;
+  }
   reopeningHere.add(p);
   try { return !!await newTerminal(p.info.cwd, { source: p.id }); }
   finally { reopeningHere.delete(p); }
@@ -4412,7 +4419,12 @@ async function reopenHere(p) {
   const hostID = p.hostID || activeHostID();
   const ws = p.ws || app.wsId, ctx = p.ctx, key = p.key;
   const focus = { hostID, wsID: ws };
-  if (!ws || !stillFocused(focus) || !tabOf(ctx, key)) return false;
+  if (!ws || !stillFocused(focus) || !tabOf(ctx, key)) {
+    if (typeof isFloating === 'function' && isFloating(p) && typeof toast === 'function') {
+      toast('请先切回这个终端所在的主机和工作区，再在此重新打开', 'warn');
+    }
+    return false;
+  }
   const hostApi = apiFor(hostID);
   reopeningHere.add(p);
   try {
@@ -4699,7 +4711,7 @@ export function initTerminals(area) {
   floating = new FloatingTerminal({
     save: (state) => { app.ui.floatingTerminal = sanitizeFloatingTerminal(state); saveUiNow(); },
     pin: (p, on) => on ? pool.pin(poolKey(p.id, p.hostID)) : pool.unpin(poolKey(p.id, p.hostID)),
-    visibilityChanged: () => bus.emit('floating-terminal'),
+    visibilityChanged: () => bus.emit('floating-terminal', floating?.state ? { hostID: floating.state.hostID, ws: floating.state.ws, id: floating.state.id, collapsed: !!floating.state.collapsed } : null),
     // 窗格被搬进浮层后原 tabview 里只剩占位：若它正是当前放大窗格则先退出放大，再重算小 × 显隐。
     layoutChanged: () => {
       const p = floating?.pane;
@@ -7673,6 +7685,66 @@ async function closePaneOnce(p, key, { ask = true, batch = null, focusOwner, emp
   if (panes.get(key) !== p) return !!closedRec; // a concurrent close already updated the page
   dropClosedPane(p, key, { owner: focusOwner, automatic: emptyBrowser });
   return !!closedRec;
+}
+async function closeFloatingPane(p) {
+  if (!p || p.kind !== 'terminal') return false;
+  let closing = closingPanes.get(p);
+  if (!closing) {
+    closing = (async () => {
+      const hostID = p.hostID || activeHostID();
+      const closedWs = p.ws || app.wsId;
+      const key = p.key;
+      if (asksBeforeClose(p)) {
+        const { title, body, ok } = closePaneText(p.label(), !!p.agent, bgOf([p]), await queueNoteOf([p.agent?.run], hostID));
+        if (!(await confirmDialog(title, body, { ok, danger: true }))) return false;
+      }
+      if (p.released || (typeof isFloating === 'function' && !isFloating(p))) return false;
+      const card = p.card?.() || null;
+      const u = p.info?.unmanaged || p.info?.unmanagedExited;
+      const a = p.info?.agent;
+      const source = a ? a.source : u?.session?.source;
+      const byWs = typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : null;
+      const wsCards = (closedWs && byWs?.get(closedWs)) || [];
+      const closedRec = {
+        kind: a ? 'agent' : u?.engine ? 'unmanaged' : 'shell',
+        context: p.ctx || '', cwd: p.info?.cwdNow || p.info?.cwd || '', title: p.label(),
+        pinned: p.info?.pinned === true, pane: key, tabId: null, placement: null, tabIndex: null,
+        engine: a?.engine || u?.engine || '', profile: a?.profile || u?.name || '',
+        session: a?.session || u?.session?.id || '', ...(source ? { source } : {}),
+        run: a?.run || '', leader: a?.leader === true || card?.leader === true,
+        fork: a?.fork || card?.fork?.run || '', race: raceOfRun(wsCards, a?.run || ''),
+        closedAt: new Date().toISOString(),
+      };
+      bus.emit('terminal-close-start', { hostID, wsID: closedWs, id: p.id });
+      try { await apiFor(hostID).deleteTerminal(p.id); }
+      catch (e) {
+        if (!(e instanceof ApiError && e.status === 404)) {
+          bus.emit('terminal-close-failed', { hostID, wsID: closedWs, id: p.id });
+          toastError('关闭失败：', e);
+          return false;
+        }
+      }
+      if (closedWs) recordClosedPane(p, key, closedRec, closedWs, hostID);
+      const v = typeof visited?.bound === 'function' ? visited.bound(hostID) : null;
+      if (closedWs && v?.has(closedWs)) v.set(closedWs, v.get(closedWs).filter((t) => t?.id !== p.id));
+      bus.emit('terminal-closed', { hostID, wsID: closedWs, id: p.id });
+      if (stillFocused({ hostID, wsID: closedWs }) && panes.get(key) === p) {
+        dropClosedPane(p, key);
+      } else {
+        p.dispose({ closed: true });
+        forgetTerminal(p.id, hostID);
+        if (hostFocused(hostID)) {
+          bus.emit('agents-changed');
+          bus.emit('terminals-changed', { terminalListChanged: true });
+        } else {
+          bus.emit('remote-terminal-closed', { hostID, wsID: closedWs, terminalId: p.id, run: a?.run || '' });
+        }
+      }
+      return true;
+    })().finally(() => closingPanes.delete(p));
+    closingPanes.set(p, closing);
+  }
+  return closing;
 }
 // FT13-02 「重启」: the restarted Agent's new terminal takes the old pane's
 // place (same tab, same split, focus). False when this page does not show the

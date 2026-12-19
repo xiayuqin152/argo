@@ -10,6 +10,7 @@ import { externalSessionsPanel } from './external-sessions.js';
 import { app } from './state.js';
 import { activeHostID, hostDirectory } from './host-client.js';
 import { modal, toast, toastError, contextMenu, confirmDialog } from './ui.js';
+import { isImeOwned } from './ime.js';
 import { copyText } from './clipboard.js';
 import { cachedProfiles, refreshProfiles } from './profiles-cache.js';
 import { sessionCliChoice, snippetParts, matchRoleLabel } from './sessions-model.js';
@@ -565,10 +566,10 @@ async function showMore(s, row) {
   try {
     detail = await apiFor(host).sessionDetails(s.id, s.engine, chosen(s), undefined, s.source);
   } catch (e) {
-    if (host === currentHost()) toastError('读取会话详情失败：', e);
+    if (host === currentHost() && (typeof visible !== 'function' || visible())) toastError('读取会话详情失败：', e);
     return;
   }
-  if (host !== currentHost()) return;
+  if (host !== currentHost() || (typeof visible === 'function' && !visible()) || row?.isConnected === false) return;
   if (!sameFavorite(s, detail) || !rows.some(row => sameFavorite(row, s))) { toast('会话来源已变化，请刷新后重新选择', 'warn'); return; }
   const rect = row.getBoundingClientRect();
   const profile = chosen(s) || s.profile || '';
@@ -643,7 +644,7 @@ function searchRow() {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(reload, 200);
     },
-    onkeydown: (e) => { if (e.key === 'Escape') { searchEl.value = ''; filters.q = ''; reload(); } },
+    onkeydown: (e) => { if (e.key === 'Escape' && !(typeof isImeOwned === 'function' && isImeOwned(e))) { searchEl.value = ''; filters.q = ''; reload(); } },
   });
   bodyBtn = h('button.ahp-body-btn', {
     type: 'button', 'aria-pressed': String(filters.body), title: '搜索对话正文（更慢）',
@@ -789,7 +790,14 @@ export function initAgentHistoryPanel(node) {
     reload();
   }, 80);
   bus.on('workspace', () => { closeExternal(); onWorkspace(); });
-  bus.on('workspaces-changed', onWorkspace);
+  const onHostWorkspaces = ({ hostID } = {}) => {
+    if (!active) return;
+    if (hostID && hostID !== currentHost()) return;
+    if (!hostID && !followActiveHost() && currentHost() !== activeHostID()) return;
+    reload();
+  };
+  bus.on('workspace-lists', () => onHostWorkspaces());
+  bus.on('workspace-deleted', onHostWorkspaces);
   document.addEventListener('visibilitychange', () => {
     if (active) syncPanelVisibility();
   });

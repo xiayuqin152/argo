@@ -60,6 +60,10 @@ type Options struct {
 	Layout    Layout
 	Workspace func(string) error
 	Resolve   func(context.Context, control.Caller, string) (string, error)
+	// ExternalWS resolves a live external hosted Agent peer (e.g. a Claude Code
+	// or Codex CLI running in local tmux) to its verified workspace ID. Non-hosted
+	// callers return ("", false).
+	ExternalWS func(peer int) (ws string, ok bool)
 	// Copy puts a successfully captured screenshot on the native Mac
 	// clipboard through the existing Mac capability grant/audit path.
 	Copy func(context.Context, []byte) error
@@ -335,12 +339,32 @@ func (h *Hub) RegisterControl(s *control.Server) {
 		if h.opts.Resolve == nil {
 			return nil, usage("workspace resolver 未就绪")
 		}
-		if r.Agent && r.Run == "" && r.Terminal == "" && r.TaskRun == "" {
-			return nil, fault(403, "scope_mismatch", "后台任务或受管 Agent 没有可信的工作区绑定")
+		var ws string
+		var err error
+		if r.Run == "" && r.Terminal == "" && r.TaskRun == "" {
+			if r.Task == "" && h.opts.ExternalWS != nil && r.Peer > 0 {
+				if extWS, ok := h.opts.ExternalWS(r.Peer); ok {
+					if extWS == "" {
+						return nil, fault(403, "scope_mismatch", "后台任务或受管 Agent 没有可信的工作区绑定")
+					}
+					if p.WS != "" && p.WS != extWS {
+						return nil, fault(403, "scope_mismatch", "workspace 与可信 caller 元数据不一致")
+					}
+					ws, err = h.opts.Resolve(ctx, control.Caller{}, extWS)
+					if err != nil {
+						return nil, resolveFault(err)
+					}
+				}
+			}
+			if ws == "" && r.Agent {
+				return nil, fault(403, "scope_mismatch", "后台任务或受管 Agent 没有可信的工作区绑定")
+			}
 		}
-		ws, err := h.opts.Resolve(ctx, control.Caller{Run: r.Run, Terminal: r.Terminal, TaskRun: r.TaskRun}, p.WS)
-		if err != nil {
-			return nil, resolveFault(err)
+		if ws == "" {
+			ws, err = h.opts.Resolve(ctx, control.Caller{Run: r.Run, Terminal: r.Terminal, TaskRun: r.TaskRun}, p.WS)
+			if err != nil {
+				return nil, resolveFault(err)
+			}
 		}
 		v, err := h.Do(ctx, Caller{WS: ws, Run: r.Run, Terminal: r.Terminal, Session: r.Session}, p)
 		if err != nil {

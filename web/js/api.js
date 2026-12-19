@@ -326,7 +326,7 @@ async function request(hostClient, method, path, body, { quiet = false, signal =
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = null; }
     if (!res.ok) {
-      const e = refusal(res.status, data, `${method} ${path}`);
+      const e = refusal(res.status, data, `${method} ${path}`, hostClient.hostID);
       const msg = e.message;
       // Only the page's own daemon asks for its access token. A dev machine's
       // refusal is a pairing problem for that host, shown on its row (M1).
@@ -349,10 +349,10 @@ async function request(hostClient, method, path, body, { quiet = false, signal =
 }
 // loomd's error answer (status, apierr body) as the ApiError a caller gets;
 // also the create socket's error frame (N8), so both say the same.
-function refusal(status, data, request) {
+function refusal(status, data, request, hostID) {
   // FT47-02: a write the disk refused raises one banner per mount
   // (disk-banner.js); the caller still gets the error.
-  if (isDiskCode(data?.code)) bus.emit('disk-refused', data);
+  if (isDiskCode(data?.code)) bus.emit('disk-refused', data, hostID);
   return noted(new ApiError(status, data?.error || `请求失败（HTTP ${status}）`, data, request));
 }
 
@@ -381,7 +381,7 @@ async function repositoryStream(hostClient, method, path, body, { signal, onEven
   const res = await hostClient.fetch(path, { method, credentials: 'same-origin', signal,
     headers: keyHeaders({ Accept: 'application/x-ndjson', ...(body ? { 'Content-Type': 'application/json' } : {}) }),
     ...(body ? { body: JSON.stringify(body) } : {}) });
-  if (!res.ok) { const data = await res.json(); throw refusal(res.status, data, `${method} ${path}`); }
+  if (!res.ok) { const data = await res.json(); throw refusal(res.status, data, `${method} ${path}`, hostClient.hostID); }
   return readRepoStream(res.body.getReader(), onEvent);
 }
 // A CLI can ask HC for colors before its first viewer opens. Subscribe to
@@ -1107,7 +1107,7 @@ function createTerminalIO(hostClient, body) {
       if (settled) return;
       if (!refused) { fail(noted(new ApiError(0, '无法连接 Argo', null, detail))); return; }
       const { type, status, ...data } = refused;
-      fail(refusal(status, data, detail));
+      fail(refusal(status, data, detail, hostClient.hostID));
     };
     ws.onerror = () => { /* onclose follows */ };
   });

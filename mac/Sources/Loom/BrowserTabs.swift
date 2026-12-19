@@ -653,6 +653,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         for view in Array(ephemeralCaptures.values) { releaseOffscreenCaptureView(view) }
         views.removeAll(); provisional.removeAll()
         ephemeralCaptures.removeAll(); ephemeralDelegates.removeAll()
+        for id in Array(sleepBook.sleeping) { forgetTabState(id) }
+        sleepBook = BrowserSleepBook()
+        for cover in sleepCovers.values { cover.removeFromSuperview() }
+        sleepCovers.removeAll()
+        for armed in armedUploads.values where armed.outcome == nil { armed.outcome = "浏览器窗口已关闭" }
+        armedUploads.removeAll()
+        for id in Array(uploadDirs.keys) { removeUploadDirs(for: id) }
         overlayRects = []; overlayFocus = BrowserOverlayFocus()
         downloads?.close(); downloads = nil
         // No `closed` frame here: window/app teardown must preserve the server catalog.
@@ -753,18 +760,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         // A sleeping tab has no view; it leaves with its record.
         for id in sleepBook.sleeping where !incoming.contains(id) {
-            sleepBook.forget(id)
-            lastState[id] = nil
-            stateSeq[id] = nil
-            pendingClose.remove(id)
+            forgetTabState(id)
             takeoverReleases.forget(id)
-            history.clear(id)
-            pushHistory(id)
-            userObserved.remove(id)
-            shownProblems[id] = nil
-            actors.forget(id)
-            crashNotes.forget(id)
-            stateCoalescer.forget(tab: id)
+        }
+        for id in Set(uploadDirs.keys).union(sleepCovers.keys).union(armedUploads.keys)
+        where (!incoming.contains(id) && !pendingOpens.contains(id) || groupClosures.contains(id)) && views[id] == nil {
+            forgetTabState(id)
         }
         var merged: [BrowserTab] = []
         merged.reserveCapacity(next.tabs.count)
@@ -1208,7 +1209,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if let armed = armedUploads.removeValue(forKey: view.tabID), armed.outcome == nil {
             armed.outcome = "标签已关闭"
         }
-        for dir in uploadDirs.removeValue(forKey: view.tabID) ?? [] { removeStaging(dir) }
+        removeUploadDirs(for: view.tabID)
         actors.forget(view.tabID)
         crashNotes.forget(view.tabID)
         stateCoalescer.forget(tab: view.tabID)
@@ -1248,6 +1249,43 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private static func uptimeSeconds() -> Double {
         Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+    }
+
+    /// Removes non-view bookkeeping and staged upload directories for a tab
+    /// that has no live `WKWebView` (sleeping tab closed/evicted or group/host teardown).
+    private func forgetTabState(_ id: String) {
+        sleepBook.forget(id)
+        sleepCovers.removeValue(forKey: id)?.removeFromSuperview()
+        if let armed = armedUploads.removeValue(forKey: id), armed.outcome == nil {
+            armed.outcome = "标签已关闭"
+        }
+        removeUploadDirs(for: id)
+        let hadHistory = history.hasEntries(id)
+        history.clear(id)
+        if hadHistory { pushHistory(id) }
+        userObserved.remove(id)
+        shownProblems[id] = nil
+        observeBuffers[id] = nil
+        if let d = dialogs.take(id) { resume(d, .answered(.dismiss)) }
+        for (cid, waiting) in remoteChoosers where waiting.tab == id { finishRemoteChooser(cid, nil) }
+        actors.forget(id)
+        crashNotes.forget(id)
+        stateTrailing.removeValue(forKey: id)?.cancel()
+        stateCoalescer.forget(tab: id)
+        lastState[id] = nil
+        stateSeq[id] = nil
+        pendingClose.remove(id)
+        closingInfo[id] = nil
+        takeoverReleases.forget(id)
+        takeoverIdle.forget(id)
+        idleReported.remove(id)
+        syncSleepTimer()
+    }
+
+    private func removeUploadDirs(for id: String) {
+        for dir in uploadDirs.removeValue(forKey: id) ?? [] {
+            removeStaging(dir)
+        }
     }
 
     private func refresh(_ view: LoomBrowserView, trigger: BrowserTabStateCoalescer.Trigger = .changed) {
@@ -2200,7 +2238,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             }
         }
         releaseRender(view)
-        guard !closed, views[id] === view, let tab = catalog.tab(id) else {
+        guard !closed, !pendingClose.contains(id), views[id] === view, let tab = catalog.tab(id) else {
             sleepBook.abort(ticket)
             return
         }
@@ -2209,6 +2247,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         let hold = BrowserSleep.hold(sleepFacts(id, view: view, unsaved: unsaved))
         guard sleepBook.commit(ticket, hold: hold, record: record, now: Self.uptimeSeconds()) == .slept else { return }
         syncSleepTimer()
+        removeUploadDirs(for: id)
         views[id] = nil
         release(view)
         pushSleeping(tab.ws)
@@ -2861,7 +2900,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     func closeAgentTab(_ id: String) {
         _ = pendingOpens.abandon(id)
-        if let view = views.removeValue(forKey: id) { drop(view) }
+        if let view = views.removeValue(forKey: id) { drop(view) } else { forgetTabState(id) }
         lastState[id] = nil
         stateSeq[id] = nil
     }
@@ -2870,7 +2909,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// catalog. A canonical tab with the same ID must never be removed here.
     func closeUncommitted(_ id: String) {
         guard catalog.tab(id) == nil, pendingOpens.abandon(id) != nil else { return }
-        if let view = views.removeValue(forKey: id) { drop(view) }
+        if let view = views.removeValue(forKey: id) { drop(view) } else { forgetTabState(id) }
         lastState[id] = nil
         stateSeq[id] = nil
         layout()
@@ -2984,9 +3023,15 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             pushClosedTabs(info.ws)
         }
         if ok {
-            if let view = views.removeValue(forKey: tab) { drop(view) }
+            if let view = views.removeValue(forKey: tab) {
+                drop(view)
+            } else {
+                forgetTabState(tab)
+            }
             lastState[tab] = nil; stateSeq[tab] = nil
             takeoverReleases.forget(tab)
+            takeoverIdle.forget(tab)
+            idleReported.remove(tab)
             catalog.tabs.removeAll { $0.id == tab }
             for ws in catalog.active.filter({ $0.value == tab }).map(\.key) { catalog.active[ws] = nil }
             catalog.current = catalog.current.filter { $0.value != tab }

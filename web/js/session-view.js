@@ -129,6 +129,7 @@ class SessionPane {
   canReadNative() { return !this.disposed && this.intersecting && this.answerHostID === activeHostID() && visiblePane(this.key); }
   onAgentEvent(m) {
     if (this.disposed || !m?.run || !m.revision || m.removed || m.ws !== this.ws) return;
+    if (m.hostID && m.hostID !== this.answerHostID) return;
     if (this.nativeRevisions.get(m.run) === m.revision) return;
     this.nativeRevisions.set(m.run, m.revision);
     this.needsNativeRead = true;

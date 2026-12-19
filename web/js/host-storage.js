@@ -35,7 +35,7 @@ export const OTHER_PER_HOST = [
 // a host removes these too.
 export const FORGET_PER_HOST = [
   'loom.agent.profiles', 'loom.sidebar.repoHint.off', 'loom.board.mergeInto', 'loom.digestHintDay',
-  'loom.fork.asked', 'loom.task.recentBases', 'loom.race.recentChecks',
+  'loom.fork.asked', 'loom.task.recentBases', 'loom.race.recentChecks', 'loom.quickCommands.recent',
 ];
 export const FORGET_PER_WORKSPACE = ['loom.quickOpen.recent'];
 // F9: everything the page keeps for a removed host (the shell's list is the

@@ -234,7 +234,7 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 		switch res {
 		case seedCopied, seedMissing:
 			if opts.needIndexTree {
-				if tree, err := s.gitTextEnv(ctx, top, env, "-c", "core.splitIndex=false", "write-tree"); err == nil {
+				if tree, err := s.gitTextEnv(ctx, top, env, "-c", "core.splitIndex=false", "-c", "index.sparse=false", "write-tree"); err == nil {
 					snap.Index = tree
 				} else if ctx.Err() != nil {
 					return snap, ctx.Err()
@@ -265,7 +265,10 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 	if err != nil {
 		return snap, err
 	}
-	// `git add -A` respects .gitignore for untracked files. Oversize untracked
+	// `git add --sparse -A` respects .gitignore for untracked files while
+	// leaving core.sparseCheckout active so Git clears CE_SKIP_WORKTREE on
+	// present-on-disk out-of-cone tracked edits, admits out-of-cone untracked
+	// files, and preserves absent CE_SKIP_WORKTREE entries. Oversize untracked
 	// files, secret-like names and skipped directories are excluded by literal
 	// pathspec, so their content is never hashed.
 	var pathspec bytes.Buffer
@@ -275,10 +278,10 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 		pathspec.WriteString(rel)
 		pathspec.WriteByte(0)
 	}
-	if _, err := s.git(ctx, top, env, pathspec.Bytes(), "-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+	if _, err := s.git(ctx, top, env, pathspec.Bytes(), "-c", "core.splitIndex=false", "-c", "index.sparse=false", "add", "--sparse", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
 		return snap, err
 	}
-	tree, err := s.gitTextEnv(ctx, top, env, "-c", "core.splitIndex=false", "write-tree")
+	tree, err := s.gitTextEnv(ctx, top, env, "-c", "core.splitIndex=false", "-c", "index.sparse=false", "write-tree")
 	if err != nil {
 		return snap, err
 	}

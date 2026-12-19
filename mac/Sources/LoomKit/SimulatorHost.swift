@@ -35,6 +35,7 @@ public actor SimulatorHost {
     private var pending: [String: Pending] = [:]
     private var reservations: [String: String] = [:] // UDID → scope
     private var jobs: [String: Task<Void, Error>] = [:] // cancel + drain before releasing a device
+    private var detaching: Set<String> = [] // session IDs currently draining/releasing
 
     public init(command: @escaping Command = { p, a, t in try await SimulatorHost.execute(p, a, t) },
                 developerDirectoryOverride: @escaping @Sendable () -> String? = { ProcessInfo.processInfo.environment["DEVELOPER_DIR"] },
@@ -75,11 +76,13 @@ public actor SimulatorHost {
         default: break
         }
         if op == "disconnect", let token = args["session"] as? String, let job = pending[scope], job.id == token {
+            pending[scope] = nil
+            detaching.insert(token)
+            defer { detaching.remove(token) }
             job.task.cancel()
             _ = await job.task.result
-            if pending[scope]?.id == token { pending[scope] = nil; reservations[job.udid] = nil }
-            if let published = bindings[scope], published.id == token { await detach(published) }
-            else { await input.release(session: token) }
+            await input.release(session: token)
+            if reservations[job.udid] == scope { reservations[job.udid] = nil }
             return ["disconnected": true]
         }
         guard let token = args["session"] as? String, SimulatorProtocol.uuid(token),
@@ -92,6 +95,7 @@ public actor SimulatorHost {
             throw MacCapError(.unavailable, "模拟器已关闭或不可用，请刷新设备并重新连接；未发送操作")
         }
         guard bindings[scope]?.id == token else { throw MacCapError(.aborted, "模拟器连接已切换；未发送操作") }
+        try Task.checkCancellation()
         if op == "screenshot" {
             let data = try await toolchain.run(["simctl", "io", device.udid, "screenshot", "--type=png", "-"], 30)
             guard bindings[scope]?.id == token else { throw MacCapError(.aborted, "模拟器连接已切换，已丢弃旧画面") }
@@ -107,22 +111,22 @@ public actor SimulatorHost {
             if event == .button("home") {
                 // Upstream uses SpringBoard launch for a single home press:
                 // Xcode 26 drops the legacy home HID event on Face ID devices.
-                work = Task { _ = try await toolchain.run(["simctl", "launch", device.udid, "com.apple.springboard"], 30) }
+                work = Task { try Task.checkCancellation(); _ = try await toolchain.run(["simctl", "launch", device.udid, "com.apple.springboard"], 30) }
             } else {
                 work = Task { try Task.checkCancellation(); try await input.send(session: token, udid: device.udid, input: event) }
             }
         case "launch":
             guard let id = args["bundleId"] as? String, SimulatorProtocol.bundleID(id) else { throw MacCapError.usage("App 标识无效") }
-            work = Task { _ = try await toolchain.run(["simctl", "launch", device.udid, id], 45) }
+            work = Task { try Task.checkCancellation(); _ = try await toolchain.run(["simctl", "launch", device.udid, id], 45) }
         case "install":
             guard let raw = args["path"] as? String, let filePolicy else { throw MacCapError(.denied, "安装需要授权 Mac 上 .app 所在的文件夹") }
             let path = try filePolicy.resolve(raw)
             appID = try SimulatorApp.validate(path, policy: filePolicy)
-            work = Task { _ = try await toolchain.run(["simctl", "install", device.udid, path], 120) }
+            work = Task { try Task.checkCancellation(); _ = try await toolchain.run(["simctl", "install", device.udid, path], 120) }
         default: throw MacCapError.usage("不支持的模拟器操作")
         }
         jobs[token] = work
-        defer { jobs[token] = nil }
+        defer { if jobs[token] == work { jobs[token] = nil } }
         try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
         guard bindings[scope]?.id == token else { throw MacCapError(.aborted, "模拟器连接已结束") }
         var result: [String: Any] = ["ok": true, "session": token, "udid": device.udid]
@@ -162,6 +166,7 @@ public actor SimulatorHost {
             return try await finish(job, scope: scope)
         }
         let (list, toolchain) = try await inventory(toolchain: bindings[scope]?.toolchain)
+        try Task.checkCancellation()
         guard let device = list.first(where: { $0.udid == udid }), device.available else { throw MacCapError(.notFound, "所选 iOS 模拟器不存在或 runtime 不可用，请在 Xcode 中检查后刷新") }
         // Recheck after the inventory await: concurrent connect requests share
         // one boot/input preparation, including requests from another page.
@@ -174,10 +179,14 @@ public actor SimulatorHost {
             throw MacCapError(.unavailable, "请先断开当前模拟器，再选择另一台设备")
         }
         guard !bindings.values.contains(where: { $0.id == requestID }),
-              !pending.values.contains(where: { $0.id == requestID }) else {
+              !pending.values.contains(where: { $0.id == requestID }),
+              !detaching.contains(requestID) else {
             throw MacCapError.usage("连接请求标识已被使用，请重新连接")
         }
-        if let other = reservations[udid], other != scope { throw MacCapError(.denied, "此模拟器已被另一个工作区连接，请选择其他设备或先在原工作区断开") }
+        if let other = reservations[udid] {
+            if other == scope { throw MacCapError(.unavailable, "此模拟器正在断开连接，请稍后重试") }
+            throw MacCapError(.denied, "此模拟器已被另一个工作区连接，请选择其他设备或先在原工作区断开")
+        }
         guard device.state == "Booted" || device.state == "Shutdown" else { throw MacCapError(.unavailable, "模拟器当前状态为 \(device.state)，请等设备操作结束后重试") }
         let id = requestID, input = self.input
         reservations[udid] = scope
@@ -215,26 +224,59 @@ public actor SimulatorHost {
             // waiter once and use ownership, including any published binding.
             let hasOtherWaiters = waiter.finish(cancelled: Task.isCancelled)
             if bindings[scope]?.id == job.id || (Task.isCancelled && hasOtherWaiters) { throw error }
-            if pending[scope]?.id == job.id { pending[scope] = nil; reservations[job.udid] = nil }
-            await input.release(session: job.id)
+            if pending[scope]?.id == job.id {
+                pending[scope] = nil
+                detaching.insert(job.id)
+                defer { detaching.remove(job.id) }
+                await input.release(session: job.id)
+                if reservations[job.udid] == scope { reservations[job.udid] = nil }
+            }
             throw error
         }
     }
 
     private func detach(_ binding: Binding) async {
-        if let work = jobs[binding.id] { work.cancel(); _ = await work.result }
+        guard bindings[binding.scope]?.id == binding.id else { return }
+        bindings[binding.scope] = nil
+        await drainAndRelease(binding)
+    }
+
+    private func drainAndRelease(_ binding: Binding) async {
+        detaching.insert(binding.id)
+        defer { detaching.remove(binding.id) }
+        if let work = jobs.removeValue(forKey: binding.id) {
+            work.cancel()
+            _ = await work.result
+        }
         await input.release(session: binding.id)
-        if bindings[binding.scope]?.id == binding.id { bindings[binding.scope] = nil; reservations[binding.device.udid] = nil }
+        if reservations[binding.device.udid] == binding.scope {
+            reservations[binding.device.udid] = nil
+        }
     }
 
     public func abort(owner: String) async {
-        for (scope, job) in pending where scope.hasPrefix(owner + "\0") {
-            pending[scope] = nil; job.task.cancel()
+        let prefix = owner + "\0"
+        let pendingJobs = pending.filter { $0.key.hasPrefix(prefix) }
+        for (scope, job) in pendingJobs {
+            pending[scope] = nil
+            detaching.insert(job.id)
+            job.task.cancel()
+        }
+        let activeBindings = bindings.values.filter { $0.owner == owner }
+        for bound in activeBindings {
+            bindings[bound.scope] = nil
+            detaching.insert(bound.id)
+            jobs[bound.id]?.cancel()
+        }
+        for (scope, job) in pendingJobs {
+            defer { detaching.remove(job.id) }
             _ = await job.task.result
             await input.release(session: job.id)
             if reservations[job.udid] == scope { reservations[job.udid] = nil }
         }
-        for bound in bindings.values.filter({ $0.owner == owner }) { await detach(bound) }
+        for bound in activeBindings {
+            await drainAndRelease(bound)
+        }
     }
 
     public static func execute(_ path: String, _ args: [String], _ timeout: TimeInterval) async throws -> Data {

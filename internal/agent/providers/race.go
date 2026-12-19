@@ -1445,8 +1445,24 @@ func checkRaceMerge(rec RaceRecord, win RaceMember, t TaskMeta, into string, loa
 	refuse := func(format string, a ...any) error {
 		return raceConflict("不合并：%s。什么都没有改；可以自己处理后手动合并：%s", fmt.Sprintf(format, a...), manualMerge(path, win))
 	}
+	if loadTasks == nil {
+		loadTasks = ListTasks
+	}
+	var all []TaskMeta
+	var loaded bool
+	getTasks := func() ([]TaskMeta, error) {
+		if !loaded {
+			var err error
+			all, err = loadTasks()
+			if err != nil {
+				return nil, err
+			}
+			loaded = true
+		}
+		return all, nil
+	}
 	if into != "" {
-		top, _, err := checkMergeInto(rec.Repo, into)
+		top, _, err := checkMergeIntoWith(rec.Repo, into, getTasks)
 		if err != nil {
 			return "", err
 		}
@@ -1463,14 +1479,18 @@ func checkRaceMerge(rec RaceRecord, win RaceMember, t TaskMeta, into string, loa
 		} else if dirty != "" {
 			return "", refuse("主检出 %s 有未提交改动", rec.Repo)
 		}
+		tasks, err := getTasks()
+		if err != nil {
+			return "", fmt.Errorf("检查主检出占用失败：%v", err)
+		}
+		if reason := mergeTargetBusyReason(rec.Repo, tasks); reason != "" {
+			return "", refuse("%s", reason)
+		}
 	}
 	if t.Worktree == nil || t.Worktree.RemovedAt != nil {
 		return "", refuse("胜者 %s 的工作树已不存在，无法确认它的改动都已提交", win.Name)
 	}
-	if loadTasks == nil {
-		loadTasks = ListTasks
-	}
-	if all, err := loadTasks(); err != nil {
+	if all, err := getTasks(); err != nil {
 		return "", fmt.Errorf("检查胜者工作树占用失败：%v", err)
 	} else if users := raceLiveWorktreeTasksFrom(all, t.Worktree.Path, win.Task); len(users) > 0 {
 		return "", refuse("胜者 %s 的工作树 %s 仍被任务 %s 使用，等它结束再合并", win.Name, t.Worktree.Path, strings.Join(users, ", "))

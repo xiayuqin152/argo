@@ -173,6 +173,13 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 			}
 			return s.CallerWorkspace(ctx, c, ws)
 		},
+		ExternalWS: func(peer int) (string, bool) {
+			s := f.srv.Load()
+			if s == nil {
+				return "", false
+			}
+			return s.ExternalPeerWorkspace(peer)
+		},
 		Describe: func(c browser.Caller) string {
 			if s := f.srv.Load(); s != nil {
 				return s.BrowserAgentLabel(c)
@@ -286,8 +293,40 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 		}
 		return s.TerminalWorkspaceFor(id, preferredWS)
 	}
+	f.ui.ExternalWS = func(peer int) (string, bool) {
+		s := f.srv.Load()
+		if s == nil {
+			return "", false
+		}
+		return s.ExternalPeerWorkspace(peer)
+	}
 	f.ui.RegisterControl(f.control)
-	f.images = &artifact.Service{Store: store, PTY: func() *ptyd.Client { return f.srv.Load().PTY }, Target: f.ui.Target, Preview: f.ui.Preview}
+	f.images = &artifact.Service{
+		Store: store,
+		PTY: func() *ptyd.Client {
+			if s := f.srv.Load(); s != nil {
+				return s.PTY
+			}
+			return nil
+		},
+		ResolveTerminal: func(info ptyd.Info, preferredWS string) ptyd.Info {
+			if s := f.srv.Load(); s != nil {
+				return s.ResolveExternalTerminal(info, preferredWS)
+			}
+			return info
+		},
+		TerminalWorkspaces: func(info ptyd.Info) []string {
+			if s := f.srv.Load(); s != nil {
+				return s.TerminalWorkspaces(info)
+			}
+			if info.WS != "" {
+				return []string{info.WS}
+			}
+			return nil
+		},
+		Target:  f.ui.Target,
+		Preview: f.ui.Preview,
+	}
 	f.images.RegisterControl(f.control)
 	f.browser.RegisterControl(f.control)
 	// Claude Code opens files and read-only previews through the same bus as argo ui.

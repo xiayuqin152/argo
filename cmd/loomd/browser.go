@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -137,6 +139,7 @@ type browserStep struct {
 	params browser.Params
 	shot   string
 	pdf    string
+	asJSON bool
 }
 
 func browserCommand(args []string) error {
@@ -186,15 +189,32 @@ func browserCommand(args []string) error {
 	if rest[0] == "mcp" {
 		return browserMCP(rest[1:], workspace, grantWait)
 	}
-	// --json may also follow the command.
-	rest, j := pluck(rest, "--json")
-	asJSON = asJSON || j
 
 	var steps []browserStep
 	var p browser.Params
 	if rest[0] == "batch" {
-		cmds, bail := rest[1:], false
-		cmds, bail = pluck(cmds, "--bail")
+		var cmds []string
+		bail := false
+		afterDoubleDash := false
+		for _, w := range rest[1:] {
+			if afterDoubleDash {
+				cmds = append(cmds, w)
+				continue
+			}
+			switch w {
+			case "--":
+				afterDoubleDash = true
+			case "-h", "--help":
+				fmt.Print(browserHelp)
+				return nil
+			case "--bail":
+				bail = true
+			case "--json":
+				asJSON = true
+			default:
+				cmds = append(cmds, w)
+			}
+		}
 		if len(cmds) == 0 {
 			lines, err := readLines(os.Stdin)
 			if err != nil {
@@ -212,9 +232,14 @@ func browserCommand(args []string) error {
 				continue
 			}
 			st, err := parseBrowserStep(words)
+			if errors.Is(err, flag.ErrHelp) {
+				fmt.Print(browserHelp)
+				return nil
+			}
 			if err != nil {
 				return err
 			}
+			asJSON = asJSON || st.asJSON
 			if st.params.Tab == "" {
 				st.params.Tab = tab
 			}
@@ -223,9 +248,14 @@ func browserCommand(args []string) error {
 		}
 	} else {
 		st, err := parseBrowserStep(rest)
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Print(browserHelp)
+			return nil
+		}
 		if err != nil {
 			return err
 		}
+		asJSON = asJSON || st.asJSON
 		if st.params.Tab == "" {
 			st.params.Tab = tab
 		}
@@ -352,6 +382,9 @@ func browserMCP(args []string, workspace string, grantWait int64) error {
 	printConfig := false
 	for _, a := range args {
 		switch a {
+		case "-h", "--help", "help":
+			fmt.Print(browserHelp)
+			return nil
 		case "--print-config":
 			printConfig = true
 		default:
@@ -409,21 +442,47 @@ const browserMCPConfig = `# 开启「设置 › 浏览器 › 为 Agent 自动�
 mcp_servers.%s=%s
 `
 
-// pluck removes every flag from words and reports whether it was there.
-func pluck(words []string, flag string) ([]string, bool) {
-	out, found := words[:0:0], false
-	for _, w := range words {
-		if w == flag {
-			found = true
-			continue
-		}
-		out = append(out, w)
-	}
-	return out, found
-}
-
 func usageErr(format string, args ...any) error {
 	return &control.Error{Msg: fmt.Sprintf(format, args...), Code: control.CodeUsage}
+}
+
+// knownBrowserOps are the subcommands handled by parseBrowserStep. Checking
+// membership before honoring -h/--help keeps unknown commands like
+// `argo browser nope --help` returning exit 2.
+var knownBrowserOps = map[string]bool{
+	"tabs": true, "open": true, "use": true, "goto": true, "back": true, "forward": true, "reload": true,
+	"snapshot": true, "find": true, "click": true, "hover": true, "fill": true, "select": true,
+	"type": true, "press": true, "scroll": true, "drag": true, "wait": true,
+	"screenshot": true, "pdf": true, "console": true, "network": true, "dialog": true,
+	"upload": true, "downloads": true, "history": true, "ask-user": true, "eval": true,
+	"text": true, "close": true, "replay": true,
+}
+
+// stripReplayCommonFlags extracts --json and detects -h/--help for `replay`,
+// skipping values of replay's value-taking flags and stopping at "--".
+func stripReplayCommonFlags(words []string) (filtered []string, asJSON bool, help bool) {
+	filtered = make([]string, 0, len(words))
+	for i := 0; i < len(words); i++ {
+		w := words[i]
+		switch w {
+		case "--":
+			filtered = append(filtered, words[i:]...)
+			return filtered, asJSON, false
+		case "-h", "--help":
+			return nil, false, true
+		case "--json":
+			asJSON = true
+		case "--from", "--to", "--var", "--tab":
+			filtered = append(filtered, w)
+			if i+1 < len(words) {
+				i++
+				filtered = append(filtered, words[i])
+			}
+		default:
+			filtered = append(filtered, w)
+		}
+	}
+	return filtered, asJSON, false
 }
 
 // actionOps wait for their ref to become actionable (--timeout).
@@ -438,9 +497,24 @@ var feedbackOps = map[string]bool{"click": true, "hover": true, "fill": true, "s
 
 // parseBrowserStep parses one command line (without loomd browser).
 func parseBrowserStep(words []string) (browserStep, error) {
+	if len(words) == 0 {
+		return browserStep{}, usageErr("缺少命令")
+	}
 	op, words := words[0], words[1:]
+	if op == "batch" {
+		return browserStep{}, usageErr("batch 不能嵌套")
+	}
+	if !knownBrowserOps[op] {
+		return browserStep{}, usageErr("未知的浏览器命令 %q（argo browser --help）", op)
+	}
 	if op == "replay" {
-		return parseReplayStep(words)
+		filtered, asJSON, help := stripReplayCommonFlags(words)
+		if help {
+			return browserStep{}, flag.ErrHelp
+		}
+		st, err := parseReplayStep(filtered)
+		st.asJSON = asJSON
+		return st, err
 	}
 	st := browserStep{params: browser.Params{Op: op}}
 	args := map[string]any{}
@@ -458,6 +532,10 @@ func parseBrowserStep(words []string) (browserStep, error) {
 		case w == "--":
 			pos = append(pos, words[i+1:]...)
 			i = len(words)
+		case w == "-h" || w == "--help":
+			return st, flag.ErrHelp
+		case w == "--json":
+			st.asJSON = true
 		case w == "--tab":
 			v, err := next()
 			if err != nil {

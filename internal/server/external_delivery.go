@@ -421,7 +421,7 @@ type hostedCaller struct {
 }
 
 func (s *Server) externalPeer(peer int) *hostedCaller {
-	if peer <= 0 {
+	if s == nil || s.WS == nil || peer <= 0 {
 		return nil
 	}
 	distances := processAncestorDistances(peer)
@@ -469,4 +469,15 @@ func (s *Server) externalPeer(peer int) *hostedCaller {
 		return nil
 	}
 	return nil
+}
+
+// ExternalPeerWorkspace resolves a live external hosted Agent peer (e.g. a
+// Claude Code or Codex CLI running in local tmux) to its verified workspace ID.
+// Non-hosted peers return ("", false).
+func (s *Server) ExternalPeerWorkspace(peer int) (string, bool) {
+	ext := s.externalPeer(peer)
+	if ext == nil {
+		return "", false
+	}
+	return ext.Workspace, true
 }

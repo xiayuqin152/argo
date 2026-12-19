@@ -260,6 +260,10 @@ type Bus struct {
 	// TerminalApproval converts a verified Agent's new/split into the
 	// server's existing terminal creation approval, before sending any event.
 	TerminalApproval func(context.Context, control.Request, Event) (any, error)
+	// ExternalWS resolves a live external hosted Agent peer (e.g. a Claude Code
+	// or Codex CLI running in local tmux) to its verified workspace ID. Non-hosted
+	// callers return ("", false).
+	ExternalWS func(peer int) (ws string, ok bool)
 	// Tabs, when set, attributes the browser tab a link opens to its caller
 	// and reuses a page the caller already has open.
 	Tabs URLTabs
@@ -402,6 +406,21 @@ func (b *Bus) callerWorkspaceFor(req control.Request, preferredWS string) (strin
 			return "", failed("读取调用方终端（%s）失败：%v", req.Terminal, err)
 		}
 		return ws, nil
+	}
+	if req.Run == "" && req.Terminal == "" && req.TaskRun == "" {
+		// Preserve ui.terminal.diagnostics's strictly read-only / zero-warning
+		// invariant: diagnostics already fails closed on empty workspace.
+		if req.Method != "ui."+terminalDiagnosticsOp && b.ExternalWS != nil && req.Peer > 0 {
+			if ws, ok := b.ExternalWS(req.Peer); ok {
+				if ws == "" {
+					return "", failed("Agent 调用方没有可信的工作区绑定")
+				}
+				return ws, nil
+			}
+		}
+		if req.Agent {
+			return "", failed("Agent 调用方没有可信的工作区绑定")
+		}
 	}
 	return "", nil
 }
@@ -762,7 +781,10 @@ func (b *Bus) url(ctx context.Context, req control.Request) (any, error) {
 		}
 	}
 	// A loop calling webbrowser.open must not flood the window (BG121-02).
-	caller := firstNonEmpty(req.Terminal, req.Run)
+	caller := firstNonEmpty(req.Terminal, req.Run, req.TaskRun, req.Session)
+	if caller == "" && ws != "" && req.Peer > 0 {
+		caller = fmt.Sprintf("peer:%d", req.Peer)
+	}
 	now := b.now()
 	b.mu.Lock()
 	if b.urls == nil {

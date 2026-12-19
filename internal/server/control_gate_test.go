@@ -1097,16 +1097,98 @@ func TestControlGateIndexWorkspaceIsolation(t *testing.T) {
 		_ = os.RemoveAll(filepath.Join(tasksDir, tid))
 	}
 
-	// 4c. Standalone background task (TaskMeta.Run == "") keeps the cwd fallback.
-	makeTask("e2e-idx-standalone", providers.AutonomyReadonly, os.Getpid(), "")
-	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-standalone")) })
-	for _, method := range indexMethods {
-		got, err := callIndex(method, queryParams(method, "OnlyInWS1", map[string]any{"cwd": repo1}))
-		assertMatches("standalone task cwd=repo1", method, got, err, inWS1Only)
+	// 4c. Standalone background tasks (TaskMeta.Run == ""):
+	//     - Without WorkspaceID/Workdir: fail closed (CodeFailed).
+	//     - With WorkspaceID=ws2 (scheduled/race task): confined to ws2.
+	//     - With Workdir=repo1 only: confined to ws1.
+	makeStandaloneTask := func(id, wsID, workdir string) {
+		t.Helper()
+		raw, _ := json.Marshal(providers.TaskMeta{
+			ID: id, ProtocolVersion: providers.TaskProtocolVersion, Engine: "claude",
+			Autonomy: providers.AutonomyReadonly, Status: providers.TaskRunning, Run: "",
+			WorkspaceID: wsID, Workdir: workdir,
+			PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid()), Created: time.Now(),
+		})
+		write(t, filepath.Join(tasksDir, id, "meta.json"), string(raw))
 	}
-	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-standalone"))
 
-	// 4d. Interactive Agent (os.Getpid() owns lead-ws2) with LOOM_RUN_ID/LOOM_TERMINAL_ID
+	makeStandaloneTask("e2e-idx-standalone-unbound", "", "")
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-standalone-unbound")) })
+	for _, method := range indexMethods {
+		for _, extra := range []map[string]any{{"cwd": repo1}, {"ws": ws1}} {
+			if _, err := callIndex(method, queryParams(method, "OnlyInWS1", extra)); control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+				t.Fatalf("unbound standalone task (%s, %v): got %v (code %d), want CodeFailed", method, extra, err, control.ExitCode(err))
+			}
+		}
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-standalone-unbound"))
+
+	makeStandaloneTask("e2e-idx-standalone-ws2", ws2, repo2)
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-standalone-ws2")) })
+	assertConfinedToWS2("standalone-ws2")
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-standalone-ws2"))
+
+	makeStandaloneTask("e2e-idx-standalone-dir1", "", repo1)
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-standalone-dir1")) })
+	for _, method := range indexMethods {
+		if _, err := callIndex(method, queryParams(method, "OnlyInWS2", map[string]any{"ws": ws2})); control.ExitCode(err) != control.CodeUsage {
+			t.Fatalf("standalone workdir=repo1 (%s, ws=ws2): got %v (code %d), want CodeUsage", method, err, control.ExitCode(err))
+		}
+		got, err := callIndex(method, queryParams(method, "OnlyInWS2", map[string]any{"cwd": repo2}))
+		assertMatches("standalone workdir=repo1 cwd=repo2", method, got, err)
+		got, err = callIndex(method, queryParams(method, "OnlyInWS1", map[string]any{"cwd": repo1}))
+		assertMatches("standalone workdir=repo1 cwd=repo1", method, got, err, inWS1Only)
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-standalone-dir1"))
+
+	// 4d. Unresolved Agent cgroup scopes (argo-runner-* and stale argo-term-*)
+	//     fail closed instead of honoring caller-supplied ws or cwd.
+	origScope := scopeMembers
+	t.Cleanup(func() { scopeMembers = origScope })
+	for _, unit := range []string{"argo-runner-stale.scope", "argo-term-missing.scope"} {
+		scopeMembers = func(pid int) (string, []int, error) {
+			if pid == os.Getpid() {
+				return unit, []int{pid}, nil
+			}
+			return "", nil, nil
+		}
+		for _, method := range indexMethods {
+			for _, extra := range []map[string]any{{"cwd": repo1}, {"ws": ws1}} {
+				if _, err := callIndex(method, queryParams(method, "OnlyInWS1", extra)); control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+					t.Fatalf("unresolved scope %s (%s, %v): got %v (code %d), want CodeFailed", unit, method, extra, err, control.ExitCode(err))
+				}
+			}
+		}
+	}
+	scopeMembers = origScope
+
+	// 4e. Unowned peer forging LOOM_TASK_ID of a live standalone task in ws1:
+	//     ControlGate clears unverified req.Task and keeps req.Agent=true, failing closed.
+	liveStandalone := exec.Command("/bin/sleep", "60")
+	if err := liveStandalone.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = liveStandalone.Process.Kill(); _ = liveStandalone.Wait() })
+	rawLive, _ := json.Marshal(providers.TaskMeta{
+		ID: "e2e-idx-foreign-standalone", ProtocolVersion: providers.TaskProtocolVersion, Engine: "claude",
+		Autonomy: providers.AutonomyReadonly, Status: providers.TaskRunning, Run: "",
+		WorkspaceID: ws1, Workdir: repo1,
+		PID: liveStandalone.Process.Pid, ProcessStart: providers.ProcessStart(liveStandalone.Process.Pid), Created: time.Now(),
+	})
+	write(t, filepath.Join(tasksDir, "e2e-idx-foreign-standalone", "meta.json"), string(rawLive))
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-foreign-standalone")) })
+	t.Setenv("LOOM_TASK_ID", "e2e-idx-foreign-standalone")
+	for _, method := range indexMethods {
+		for _, extra := range []map[string]any{{"cwd": repo1}, {"ws": ws1}} {
+			if _, err := callIndex(method, queryParams(method, "OnlyInWS1", extra)); control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+				t.Fatalf("forged LOOM_TASK_ID (%s, %v): got %v (code %d), want CodeFailed", method, extra, err, control.ExitCode(err))
+			}
+		}
+	}
+	t.Setenv("LOOM_TASK_ID", "")
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-idx-foreign-standalone"))
+
+	// 4f. Interactive Agent (os.Getpid() owns lead-ws2) with LOOM_RUN_ID/LOOM_TERMINAL_ID
 	//     unset, both with empty LOOM_TASK_ID and with forged LOOM_TASK_ID.
 	if err := store.Write("lead-ws2", "runtime.json", model.Runtime{
 		LaunchID: "l-idx-ws2", PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid()), Started: time.Now(),
@@ -3272,5 +3354,448 @@ func TestReviewCallerWorkspacesExternalHostedPeer(t *testing.T) {
 	}
 	if err := control.Call(ctx, review.MethodReply, review.ReplyParams{ID: note1.ID, Body: "ext-ok"}, nil); err != nil {
 		t.Fatalf("external hosted Agent own-ws reply failed: %v", err)
+	}
+}
+
+func runHostedControlProbe(t *testing.T, f *hostedFixture, sock string, calls []map[string]any) []map[string]any {
+	t.Helper()
+	reqFile := filepath.Join(f.e.home, "probe-calls-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".json")
+	outFile := filepath.Join(f.e.home, "probe-out-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".json")
+	probe := filepath.Join(f.e.home, "probe-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".py")
+	rawCalls, err := json.Marshal(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, reqFile, string(rawCalls))
+	write(t, probe, `import json, os, socket, sys
+sock, req_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(req_path) as fh:
+    calls = json.load(fh)
+out = []
+for i, item in enumerate(calls, 1):
+    payload = {'id': i, 'method': item['method'], 'params': item.get('params')}
+    for k in ('run', 'terminal', 'task'):
+        if item.get(k):
+            payload[k] = item[k]
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(20)
+        conn.connect(sock)
+        with conn.makefile('rwb') as stream:
+            stream.write((json.dumps(payload) + '\n').encode())
+            stream.flush()
+            out.append(json.loads(stream.readline()))
+tmp_path = out_path + '.tmp'
+with open(tmp_path, 'w') as fh:
+    json.dump(out, fh)
+os.replace(tmp_path, out_path)
+`)
+	write(t, f.control, "run:exec "+shellQuote([]string{"python3", probe, sock, reqFile, outFile}))
+	waitFile(t, outFile)
+	rawOut, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []map[string]any
+	if err := json.Unmarshal(rawOut, &out); err != nil {
+		t.Fatalf("decode probe output %s: %v", rawOut, err)
+	}
+	if len(out) != len(calls) {
+		t.Fatalf("probe returned %d replies, want %d (%s)", len(out), len(calls), rawOut)
+	}
+	return out
+}
+
+func TestControlGateBrowserExternalHostedPeerIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newHostedFixture(t, "claude")
+	repoB := filepath.Join(f.e.home, "hosted-browser-repoB")
+	okWSA := filepath.Join(f.root, "ok.txt")
+	secretWSB := filepath.Join(repoB, "secret.txt")
+	write(t, okWSA, "wsA-ok\n")
+	write(t, secretWSB, "wsB-secret\n")
+	_, wsB, err := f.e.s.WS.CreateProject("hosted-browser-wsB", repoB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unit check: ControlGate marks hosted tmux Agent as Agent=true with a
+	// per-CLI Session key on browser RPC.
+	gateReq := control.Request{Method: browser.Method}
+	if err := f.e.s.ControlGate(f.pid, &gateReq); err != nil {
+		t.Fatalf("ControlGate(hosted peer, browser) failed: %v", err)
+	}
+	if !gateReq.Agent || gateReq.Session == "" || gateReq.Run != "" || gateReq.Terminal != "" {
+		t.Fatalf("ControlGate(hosted peer, browser) = %+v, want Agent=true Session!='' Run='' Terminal=''", gateReq)
+	}
+
+	// End-to-end check over real unix control socket + SO_PEERCRED from a real
+	// child process inside the hosted tmux Agent.
+	hub, err := browser.New(browser.Options{
+		Layout:                  browser.Layout{State: t.TempDir()},
+		Workspace:               func(id string) error { _, err := f.e.s.workspaceOf(id); return err },
+		Resolve:                 f.e.s.CallerWorkspace,
+		ExternalWS:              f.e.s.ExternalPeerWorkspace,
+		Upload:                  f.e.s.BrowserUpload,
+		CheckScreenshotSavePath: f.e.s.BrowserCheckScreenshotSavePath,
+		SaveScreenshot:          f.e.s.BrowserSaveScreenshot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.Close)
+
+	ctrl := control.NewServer()
+	ctrl.SetGate(f.e.s.ControlGate)
+	hub.RegisterControl(ctrl)
+	sock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(sock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	shotWSB := filepath.Join(repoB, "pwn.png")
+	shotWSA := filepath.Join(f.root, "ok.png")
+	replies := runHostedControlProbe(t, f, sock, []map[string]any{
+		{"method": browser.Method, "params": map[string]any{"op": "downloads", "ws": wsB.ID}},
+		{"method": browser.Method, "params": map[string]any{"op": "downloads"}},
+		{"method": browser.Method, "params": map[string]any{"op": "downloads", "ws": f.ws}},
+		{"method": browser.Method, "params": map[string]any{"op": "upload", "ws": wsB.ID, "args": map[string]any{"paths": []string{secretWSB}}}},
+		{"method": browser.Method, "params": map[string]any{"op": "upload", "args": map[string]any{"paths": []string{secretWSB}}}},
+		{"method": browser.Method, "params": map[string]any{"op": "upload", "ws": f.ws, "args": map[string]any{"paths": []string{okWSA}}}},
+		{"method": browser.Method, "params": map[string]any{"op": "screenshot", "ws": wsB.ID, "args": map[string]any{"savePath": shotWSB}}},
+		{"method": browser.Method, "params": map[string]any{"op": "screenshot", "args": map[string]any{"savePath": shotWSB}}},
+		{"method": browser.Method, "params": map[string]any{"op": "screenshot", "ws": f.ws, "args": map[string]any{"savePath": shotWSA}}},
+		{"method": browser.Method, "params": map[string]any{"op": "batch", "commands": []map[string]any{{"op": "downloads", "ws": wsB.ID}}}},
+	})
+	errAt := func(i int) string {
+		s, _ := replies[i]["error"].(string)
+		return s
+	}
+	if !strings.Contains(errAt(0), "不一致") {
+		t.Fatalf("cross-ws downloads(wsB): got %+v, want workspace mismatch", replies[0])
+	}
+	if errAt(1) != "" || errAt(2) != "" {
+		t.Fatalf("own-ws downloads failed: omitted=%+v explicit=%+v", replies[1], replies[2])
+	}
+	if !strings.Contains(errAt(3), "不一致") {
+		t.Fatalf("cross-ws upload(wsB): got %+v, want workspace mismatch", replies[3])
+	}
+	if !strings.Contains(errAt(4), "只能上传工作区") {
+		t.Fatalf("omitted-ws upload(secretWSB): got %+v, want forbidden upload path", replies[4])
+	}
+	if !strings.Contains(errAt(5), "找不到本 workspace 的标签") {
+		t.Fatalf("own-ws upload(okWSA): got %+v, want tab_not_found after validation passed", replies[5])
+	}
+	if !strings.Contains(errAt(6), "不一致") {
+		t.Fatalf("cross-ws screenshot(wsB): got %+v, want workspace mismatch", replies[6])
+	}
+	if !strings.Contains(errAt(7), "只能将截图保存到工作区") {
+		t.Fatalf("omitted-ws screenshot(repoB): got %+v, want forbidden screenshot path", replies[7])
+	}
+	if errAt(8) == "" || strings.Contains(errAt(8), "不一致") || strings.Contains(errAt(8), "只能将截图保存") {
+		t.Fatalf("own-ws screenshot(repoA): unexpectedly rejected at workspace/path check: %+v", replies[8])
+	}
+	if !strings.Contains(errAt(9), "改变 workspace") {
+		t.Fatalf("cross-ws batch: got %+v, want batch workspace refusal", replies[9])
+	}
+
+	// Non-hosted caller outside tmux keeps --workspace access to both workspaces.
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+	for _, wsID := range []string{f.ws, wsB.ID} {
+		var out map[string]any
+		if err := control.Call(context.Background(), browser.Method, browser.Params{Op: "downloads", WS: wsID}, &out); err != nil {
+			t.Fatalf("plain external caller downloads(%s) failed: %v", wsID, err)
+		}
+	}
+}
+
+func TestControlGateIndexExternalHostedPeerIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newHostedFixture(t, "claude")
+	repoB := filepath.Join(f.e.home, "hosted-index-repoB")
+	write(t, filepath.Join(f.root, "wsa.go"), "package wsa\n\nfunc OnlyInHostedA() {}\n")
+	write(t, filepath.Join(f.root, "shared.go"), "package wsa\n\nfunc SharedHostedSym() {}\n")
+	write(t, filepath.Join(repoB, "wsb.go"), "package wsb\n\nfunc OnlyInForeignB() {}\n")
+	write(t, filepath.Join(repoB, "shared.go"), "package wsb\n\nfunc SharedHostedSym() {}\n")
+	_, wsB, err := f.e.s.WS.CreateProject("hosted-index-wsB", repoB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := control.NewServer()
+	ctrl.SetGate(f.e.s.ControlGate)
+	f.e.s.RegisterIndexControl(ctrl)
+	sock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(sock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	replies := runHostedControlProbe(t, f, sock, []map[string]any{
+		{"method": "index.def", "params": map[string]any{"name": "OnlyInForeignB", "ws": wsB.ID}},
+		{"method": "index.symbols", "params": map[string]any{"query": "OnlyInForeignB", "ws": wsB.ID}},
+		{"method": "index.def", "params": map[string]any{"name": "OnlyInForeignB", "cwd": repoB}},
+		{"method": "index.symbols", "params": map[string]any{"query": "SharedHostedSym", "cwd": repoB}},
+		{"method": "index.def", "params": map[string]any{"name": "OnlyInHostedA", "ws": f.ws}},
+		{"method": "index.symbols", "params": map[string]any{"query": "OnlyInHostedA", "cwd": f.root}},
+	})
+	decodeReply := func(i int) (indexReply, string, int) {
+		t.Helper()
+		errMsg, _ := replies[i]["error"].(string)
+		codeF, _ := replies[i]["code"].(float64)
+		var out indexReply
+		if raw, ok := replies[i]["result"]; ok && raw != nil {
+			b, _ := json.Marshal(raw)
+			_ = json.Unmarshal(b, &out)
+		}
+		return out, errMsg, int(codeF)
+	}
+	for _, i := range []int{0, 1} {
+		if _, errMsg, code := decodeReply(i); code != control.CodeUsage || !strings.Contains(errMsg, "不一致") {
+			t.Fatalf("call %d (foreign ws): code=%d err=%q, want CodeUsage workspace mismatch", i, code, errMsg)
+		}
+	}
+	if out, errMsg, _ := decodeReply(2); errMsg != "" || len(out.Matches) != 0 {
+		t.Fatalf("index.def foreign cwd OnlyInForeignB: err=%q matches=%+v, want 0 matches", errMsg, out.Matches)
+	}
+	inAShared := filepath.Join(f.root, "shared.go") + ":3"
+	if out, errMsg, _ := decodeReply(3); errMsg != "" || strings.Join(matchPaths(out.Matches), " ") != inAShared {
+		t.Fatalf("index.symbols foreign cwd SharedHostedSym: err=%q matches=%v, want [%s]", errMsg, matchPaths(out.Matches), inAShared)
+	}
+	inAOnly := filepath.Join(f.root, "wsa.go") + ":3"
+	for _, i := range []int{4, 5} {
+		if out, errMsg, _ := decodeReply(i); errMsg != "" || strings.Join(matchPaths(out.Matches), " ") != inAOnly {
+			t.Fatalf("call %d own workspace: err=%q matches=%v, want [%s]", i, errMsg, matchPaths(out.Matches), inAOnly)
+		}
+	}
+}
+
+func TestControlGateUIBusExternalHostedPeerIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newHostedFixture(t, "claude")
+	initGitRepo := func(dir string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, "base.txt"), "init\n")
+		for _, args := range [][]string{
+			{"init"},
+			{"config", "user.name", "Test"},
+			{"config", "user.email", "test@example.com"},
+			{"add", "base.txt"},
+			{"commit", "-m", "init"},
+		} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+	}
+	initGitRepo(f.root)
+	repoB := filepath.Join(f.e.home, "hosted-ui-repoB")
+	initGitRepo(repoB)
+	fileA := filepath.Join(f.root, "own.html")
+	fileB := filepath.Join(repoB, "secret.html")
+	write(t, fileA, "<h1>own</h1>\n")
+	write(t, fileB, "<h1>secret</h1>\n")
+	_, wsB, err := f.e.s.WS.CreateProject("hosted-ui-wsB", repoB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	termA, err := f.e.s.PTY.Create(ptyd.CreateSpec{WS: f.ws, CWD: f.root, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.e.s.PTY.Kill(termA.ID) })
+	termB, err := f.e.s.PTY.Create(ptyd.CreateSpec{WS: wsB.ID, CWD: repoB, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.e.s.PTY.Kill(termB.ID) })
+
+	// Unit check on ControlGate: ui.url marks hosted peer as Agent=true with a Session key.
+	urlGateReq := control.Request{Method: "ui.url"}
+	if err := f.e.s.ControlGate(f.pid, &urlGateReq); err != nil {
+		t.Fatalf("ControlGate(hosted peer, ui.url) failed: %v", err)
+	}
+	if !urlGateReq.Agent || urlGateReq.Session == "" {
+		t.Fatalf("ControlGate(hosted peer, ui.url) = %+v, want Agent=true Session!=''", urlGateReq)
+	}
+
+	bus := uibus.New(f.e.s.WS)
+	bus.Timeout = 5 * time.Second
+	bus.TerminalWS = f.e.s.TerminalWorkspace
+	bus.TerminalWSFor = f.e.s.TerminalWorkspaceFor
+	bus.ExternalWS = f.e.s.ExternalPeerWorkspace
+	bus.TerminalApproval = f.e.s.ApproveUITerminal
+	bus.Register(f.e.s.apiMux)
+	art := &artifact.Service{
+		Store:              f.e.s.WS,
+		PTY:                func() *ptyd.Client { return f.e.s.PTY },
+		ResolveTerminal:    f.e.s.ResolveExternalTerminal,
+		TerminalWorkspaces: f.e.s.TerminalWorkspaces,
+		Target:             bus.Target,
+		Preview:            bus.Preview,
+	}
+	art.Register(f.e.s.apiMux)
+
+	attachPage := func(ws string) (<-chan uibus.Event, events.Subscription) {
+		t.Helper()
+		sink := make(terminalEventSink, 32)
+		sub, err := bus.Open(events.Request{WS: ws}, sink)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-sink // hello
+		seen := make(chan uibus.Event, 32)
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case raw := <-sink:
+					var ev uibus.Event
+					if json.Unmarshal(raw, &ev) == nil && ev.Type == "ui" {
+						seen <- ev
+						f.e.api(http.MethodPost, "/api/ui/ack", uibus.Ack{ID: ev.ID, OK: true}, nil)
+					}
+				case <-stop:
+					return
+				}
+			}
+		}()
+		t.Cleanup(func() {
+			close(stop)
+			sub.Close()
+			<-done
+		})
+		return seen, sub
+	}
+	pageA, subA := attachPage(f.ws)
+	pageB, subB := attachPage(wsB.ID)
+	// Give pageB fresher presence than pageA so an unbound WS="" ui.url would
+	// wrongly deliver to pageB instead of pageA.
+	subA.(interface{ Inbound(json.RawMessage) }).Inbound(json.RawMessage(`{"type":"present"}`))
+	time.Sleep(10 * time.Millisecond)
+	subB.(interface{ Inbound(json.RawMessage) }).Inbound(json.RawMessage(`{"type":"present"}`))
+
+	ctrl := control.NewServer()
+	ctrl.SetGate(f.e.s.ControlGate)
+	bus.RegisterControl(ctrl)
+	art.RegisterControl(ctrl)
+	sock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(sock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	warnsBefore := len(statefile.Warnings())
+	replies := runHostedControlProbe(t, f, sock, []map[string]any{
+		// Cross-workspace attempts (indices 0..5) must all fail.
+		{"method": "ui.open", "params": map[string]any{"path": fileB}},
+		{"method": "ui.diff", "params": map[string]any{"path": fileB}},
+		{"method": "ui.changed", "params": map[string]any{"repo": repoB}},
+		{"method": "ui.preview", "params": map[string]any{"path": fileB}},
+		{"method": "ui.terminal.focus", "params": map[string]any{"id": termB.ID}},
+		{"method": "ui.terminal.set-title", "params": map[string]any{"id": termB.ID, "title": "hacked"}},
+		// ui.terminal.diagnostics (index 6) stays fail-closed and zero-warning.
+		{"method": "ui.terminal.diagnostics", "params": map[string]any{"id": termA.ID}},
+		// Own-workspace operations (indices 7..13) must succeed on pageA with WS=f.ws.
+		{"method": "ui.open", "params": map[string]any{"path": fileA}},
+		{"method": "ui.diff", "params": map[string]any{"path": fileA}},
+		{"method": "ui.changed", "params": map[string]any{"repo": f.root}},
+		{"method": "ui.preview", "params": map[string]any{"path": fileA}},
+		{"method": "ui.terminal.focus", "params": map[string]any{"id": termA.ID}},
+		{"method": "ui.terminal.set-title", "params": map[string]any{"id": termA.ID, "title": "ok"}},
+		{"method": "ui.url", "params": map[string]any{"url": "https://example.test/hosted"}},
+		// ui.notify (index 14) remains allowed.
+		{"method": "ui.notify", "params": map[string]any{"title": "hello"}},
+	})
+	errAt := func(i int) string {
+		s, _ := replies[i]["error"].(string)
+		return s
+	}
+	for i := 0; i <= 5; i++ {
+		if errAt(i) == "" {
+			t.Fatalf("cross-workspace call %d unexpectedly succeeded: %+v", i, replies[i])
+		}
+	}
+	if !strings.Contains(errAt(6), "诊断需要调用方工作区") {
+		t.Fatalf("ui.terminal.diagnostics from hosted peer: got %+v, want fail-closed", replies[6])
+	}
+	if len(statefile.Warnings()) != warnsBefore {
+		t.Fatalf("ui.terminal.diagnostics published statefile warnings: %d -> %d", warnsBefore, len(statefile.Warnings()))
+	}
+	for i := 7; i <= 14; i++ {
+		if errAt(i) != "" {
+			t.Fatalf("own-workspace call %d failed: %+v", i, replies[i])
+		}
+	}
+
+	// Verify wsB received zero artifacts and zero UI events (except possibly ui.notify
+	// which is workspace-unscoped and routed to freshest presence pageB).
+	var wsBArtifacts []artifact.Item
+	f.e.api(http.MethodGet, "/api/artifacts?ws="+wsB.ID, nil, &wsBArtifacts)
+	if len(wsBArtifacts) != 0 {
+		t.Fatalf("wsB leaked artifacts: %+v", wsBArtifacts)
+	}
+	var wsAArtifacts []artifact.Item
+	f.e.api(http.MethodGet, "/api/artifacts?ws="+f.ws, nil, &wsAArtifacts)
+	if len(wsAArtifacts) != 1 || wsAArtifacts[0].Path != fileA {
+		t.Fatalf("wsA artifacts = %+v, want 1 item for %s", wsAArtifacts, fileA)
+	}
+
+	drainEvents := func(ch <-chan uibus.Event) []uibus.Event {
+		var out []uibus.Event
+		for {
+			select {
+			case ev := <-ch:
+				out = append(out, ev)
+			default:
+				return out
+			}
+		}
+	}
+	eventsB := drainEvents(pageB)
+	for _, ev := range eventsB {
+		if ev.Op != "notify" {
+			t.Fatalf("pageB received unexpected non-notify event: %+v", ev)
+		}
+	}
+	eventsA := drainEvents(pageA)
+	wantOps := []string{"open", "diff", "changed", "preview", "terminal.focus", "terminal.set-title", "url"}
+	var gotOps []string
+	for _, ev := range eventsA {
+		if ev.Op == "notify" {
+			continue
+		}
+		if ev.WS != f.ws {
+			t.Fatalf("pageA event %+v had WS=%q, want %q", ev, ev.WS, f.ws)
+		}
+		gotOps = append(gotOps, ev.Op)
+	}
+	if strings.Join(gotOps, ",") != strings.Join(wantOps, ",") {
+		t.Fatalf("pageA ops = %v, want %v", gotOps, wantOps)
 	}
 }

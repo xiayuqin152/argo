@@ -57,7 +57,7 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
   // it only while this owner is focused, then keep it for a late receipt.
   let historyKey = null;
   const rememberHistory = () => {
-    if (!historyKey && currentOwner()) historyKey = M.historyKey(hostIdentity());
+    if (currentOwner()) historyKey = M.historyKey(hostIdentity());
   };
   rememberHistory();
   const n = ++seq;

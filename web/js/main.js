@@ -2516,15 +2516,17 @@ let sessionOpenSeq = 0;
 bus.on('session-open', async ({ hostID, session: s, ws = s?.ws, ctx = s?.context, match = null, query = '' } = {}) => {
   if (!s?.id || !ws) return;
   const mine = ++sessionOpenSeq;
+  const intent = typeof beginNavigation === 'function' ? beginNavigation() : () => true;
   if (hostID && hostID !== activeHostID()) {
-    try { await focusHost(hostID, { ws }); }
-    catch (e) { (typeof toastError === 'function' ? toastError : toast)('无法打开这台远程：', e); return; }
-    if (mine !== sessionOpenSeq || activeHostID() !== hostID) return;
+    let focused;
+    try { focused = await focusHost(hostID, { ws, intent }); }
+    catch (e) { if (intent()) (typeof toastError === 'function' ? toastError : toast)('无法打开这台远程：', e); return; }
+    if (focused === false || !intent() || mine !== sessionOpenSeq || activeHostID() !== hostID) return;
   }
-  if (!app.workspaces.some((w) => w.id === ws)) { toast('这个会话所在的工作区已经不存在了', 'warn'); return; }
-  if (app.wsId !== ws) await switchWorkspace(ws, ctx, { focus: true });
+  if (!app.workspaces.some((w) => w.id === ws)) { if (intent()) toast('这个会话所在的工作区已经不存在了', 'warn'); return; }
+  if (app.wsId !== ws) await switchWorkspace(ws, ctx, { focus: true, intent });
   else if (typeof listRead !== 'undefined' && listRead?.id === ws && typeof term?.workspaceStatus === 'function' && term.workspaceStatus() === 'loading') await listRead.done;
-  if (mine !== sessionOpenSeq || app.wsId !== ws || hostID && activeHostID() !== hostID) return;
+  if (!intent() || mine !== sessionOpenSeq || app.wsId !== ws || (hostID && activeHostID() !== hostID)) return;
   openSessionView({ ...s, ws }, { ws, ctx, match, query });
 });
 

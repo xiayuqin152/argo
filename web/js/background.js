@@ -20,7 +20,8 @@ let profiles = [];
 let profilesLoaded = false; // the focused host's catalog was read, even when it is empty
 let controls, chooser, messageEl, retry;
 const attaching = new Set();
-const acting = new Set(); // background row ids with a logs/stop/rm request in flight
+const acting = new Set(); // "${hostID}\0${id}" background row ids with a logs/stop/rm request in flight
+const actingKey = (hostID, id) => `${hostID || activeHostID()}\0${id}`;
 const enabled = () => !!app.wsId;
 const repaint = () => bus.emit('agents');
 
@@ -129,34 +130,44 @@ export async function attachBackgroundSession({ ws, profile, id }, { hostID = ac
 // and only 「仍然删除」 sends back the value that refusal reported. A newer
 // refusal (the worktree moved meanwhile) replaces it and asks again.
 async function backgroundAction(a, action) {
-  const hostApi = apiFor(activeHostID());
-  const id = a.run, ws = app.wsId, body = { ws, profile: a.profile, id: a.background.id };
-  if (acting.has(id)) return;
-  if (action === 'stop' && !await confirmDialog('停止后台会话', `停止「${a.title}」？对话会保留，之后可以再接入。`, { ok: '停止' })) return;
+  const scope = focusRef();
+  const hostID = scope.hostID, hostApi = apiFor(hostID);
+  const id = a.run, ws = scope.wsID, body = { ws, profile: a.profile, id: a.background.id };
+  const key = actingKey(hostID, id);
+  if (acting.has(key)) return;
+  if (action === 'stop' && (!await confirmDialog('停止后台会话', `停止「${a.title}」？对话会保留，之后可以再接入。`, { ok: '停止' }) || !stillFocused(scope))) return;
   // Claude Code 2.1.289 stops a running job before it decides on the
   // worktree, so a refused rm still leaves the job stopped.
   const running = a.state === 'working' || a.state === 'waiting';
-  if (action === 'rm' && !await confirmDialog('删除后台会话', `删除「${a.title}」和它的 worktree？${running ? '会话会先被停止；' : ''}有未推送的提交或未提交的改动时，CLI 会保留 worktree 并说明原因。`, { ok: '删除', danger: true })) return;
-  acting.add(id); repaint();
+  if (action === 'rm' && (!await confirmDialog('删除后台会话', `删除「${a.title}」和它的 worktree？${running ? '会话会先被停止；' : ''}有未推送的提交或未提交的改动时，CLI 会保留 worktree 并说明原因。`, { ok: '删除', danger: true }) || !stillFocused(scope))) return;
+  acting.add(key); if (hostFocused(hostID)) repaint();
   try {
     for (let extra = {}; ;) {
       try {
         const r = await hostApi.backgroundAction(action, { ...body, ...extra });
         if (action === 'logs') {
+          if (!stillFocused(scope)) return;
           const { viewText } = await import('./data-viewer.js');
+          if (!stillFocused(scope)) return;
           viewText(r.text || '（没有输出）', { title: `${a.title} · 最近输出`, sub: `${a.profile} · ${a.background.id}` });
-        } else toast(action === 'stop' ? `已停止「${a.title}」` : `已删除「${a.title}」`);
+        } else {
+          toast(action === 'stop' ? `已停止「${a.title}」` : `已删除「${a.title}」`);
+        }
         return;
       } catch (e) {
         if (action !== 'rm' || e.status !== 409) throw e;
+        if (!stillFocused(scope)) {
+          toast(`后台会话「${a.title}」未删除（请切回原工作区处理）`, 'warn');
+          return;
+        }
         const value = e.body?.discard ? { discard: e.body.discard } : e.body?.forceRemove ? { forceRemove: e.body.forceRemove } : null;
-        if (!await refusal(a, e.body?.output || e.message, value)) return;
+        if (!await refusal(a, e.body?.output || e.message, value) || !stillFocused(scope)) return;
         extra = value;
       }
     }
   } catch (e) {
-    toast(`${({ logs: '读取最近输出', stop: '停止后台会话', rm: '删除后台会话' })[action]}失败：${e.message}`, 'err');
-  } finally { acting.delete(id); repaint(); }
+    if (stillFocused(scope)) toast(`${({ logs: '读取最近输出', stop: '停止后台会话', rm: '删除后台会话' })[action]}失败：${e.message}`, 'err');
+  } finally { acting.delete(key); if (hostFocused(hostID)) repaint(); }
 }
 
 // The CLI's refusal verbatim. With a value it offers 「仍然删除」, which
@@ -169,7 +180,7 @@ function refusal(a, output, value) {
 }
 
 function rowMenu(a, x, y, anchor, attach) {
-  const busy = unknown || acting.has(a.run);
+  const busy = unknown || acting.has(actingKey(activeHostID(), a.run));
   contextMenu(x, y, [
     { header: a.title },
     { label: '接入', icon: 'terminal', disabled: unknown, onClick: attach },
@@ -198,6 +209,6 @@ export function backgroundRow(a, lvl) {
     title: `${a.title}\n${a.background.cwd}\n${a.background.id} · ${label}`, dataset: { id }, style: { '--lvl': lvl }, onclick: attach,
     oncontextmenu: (e) => { e.preventDefault(); e.stopPropagation(); rowMenu(a, e.clientX, e.clientY, more, attach); } },
     h('span.tw', { 'aria-hidden': 'true' }), cliLogo(a.profile), h('span.nm', a.title),
-    h('span.bg-status', acting.has(id) ? '处理中…' : label), h('button.btn.sm', { type: 'button', disabled: unknown || attaching.has(id),
+    h('span.bg-status', acting.has(actingKey(focus.hostID, id)) ? '处理中…' : label), h('button.btn.sm', { type: 'button', disabled: unknown || attaching.has(id),
       'aria-label': `接入后台会话 ${a.title}`, onclick: (e) => { e.stopPropagation(); attach(); } }, attaching.has(id) ? '接入中…' : '接入'), more);
 }
