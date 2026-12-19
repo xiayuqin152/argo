@@ -1115,7 +1115,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .zoom-restore > svg.i { width: 14px; height: 14px; }
 /* One existing pane borrowed across workspaces. The frame stays below menus
    and popovers and within #main excluding the sidebar/statusbar. */
-.floating-terminal { position: fixed; z-index: 45; display: flex; flex-direction: column; box-sizing: border-box;
+.floating-terminal { position: fixed; z-index: 18; display: flex; flex-direction: column; box-sizing: border-box;
   border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--pane); box-shadow: var(--shadow-floating); overflow: hidden; }
 .floating-terminal-head { display: flex; align-items: center; gap: 2px; height: 32px; flex: none; padding: 0 5px; border-bottom: 1px solid var(--seam); }
 .floating-terminal-move { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--foreground); text-align: left; cursor: grab; touch-action: none; }
@@ -1130,7 +1130,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .floating-terminal-move:focus-visible, .floating-terminal-resize:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .floating-terminal-slot { display: flex; align-items: center; justify-content: center; text-align: center; color: var(--muted-foreground); }
 .floating-terminal-slot .btn + .btn { margin-left: 6px; }
-.floating-terminal-trigger { position: fixed; z-index: 45; box-shadow: var(--shadow-floating); max-width: calc(100vw - 16px); }
+.floating-terminal-trigger { position: fixed; z-index: 18; box-shadow: var(--shadow-floating); max-width: calc(100vw - 16px); }
 .floating-terminal-dot { display: none; width: 6px; height: 6px; border-radius: 50%; background: var(--status-warn); }
 .floating-terminal-trigger.new-activity .floating-terminal-dot { display: inline-block; }
 .floating-terminal-message { align-self: center; padding: 12px; font-size: var(--fs-md); color: var(--muted-foreground); }

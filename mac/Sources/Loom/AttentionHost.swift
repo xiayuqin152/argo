@@ -19,6 +19,7 @@ final class AttentionHost {
 
     private var stream: Task<Void, Never>?
     private var refresh: Task<Void, Never>?
+    private var snapshotRefresh: Task<Void, Never>?
     private var socket: URLSessionWebSocketTask?
     private var ping: Timer?
     private var dirty = false
@@ -81,6 +82,7 @@ final class AttentionHost {
         recovery.pause()
         stream?.cancel(); stream = nil
         refresh?.cancel(); refresh = nil
+        snapshotRefresh?.cancel(); snapshotRefresh = nil
         socket?.cancel(with: .goingAway, reason: nil); socket = nil
         ping?.invalidate(); ping = nil
         online = false
@@ -113,10 +115,12 @@ final class AttentionHost {
     }
 
     private func startRefresh(_ gen: Int) {
-        Task { [weak self] in
+        snapshotRefresh?.cancel()
+        snapshotRefresh = Task { [weak self] in
             guard let self, !self.stopped, gen == self.generation else { return }
             try? await self.reload(gen)
             guard !self.stopped, gen == self.generation else { return }
+            self.snapshotRefresh = nil
             if self.plan.refreshFinished() { self.startRefresh(gen) }
         }
     }
@@ -131,6 +135,7 @@ final class AttentionHost {
             current.sendPing { [weak self] error in
                 Task { @MainActor in
                     guard let self, !self.stopped, gen == self.generation else { return }
+                    guard self.socket === current, self.stream != nil else { return }
                     if error != nil { current.cancel(with: .abnormalClosure, reason: nil) }
                     else {
                         self.recovery.validated()
@@ -153,11 +158,13 @@ final class AttentionHost {
             }
         } catch {
             guard !Task.isCancelled, !stopped, gen == generation else { return }
+            generation += 1
             current.cancel(with: .goingAway, reason: nil)
             socket = nil
             stream = nil
             ping?.invalidate(); ping = nil
             refresh?.cancel(); refresh = nil
+            snapshotRefresh?.cancel(); snapshotRefresh = nil
             let failure = recovery.failed()
             online = false
             status = failure.exhausted
@@ -175,10 +182,12 @@ final class AttentionHost {
 
     private func reload(_ gen: Int) async throws {
         guard !stopped, gen == generation else { throw CancellationError() }
+        guard stream != nil else { throw CancellationError() }
         let ticket = plan.ticket()
         let value = try await client.snapshot()
         try Task.checkCancellation()
         guard !stopped, gen == generation else { throw CancellationError() }
+        guard stream != nil else { throw CancellationError() }
         recovery.validated()
         let wasOnline = online
         let previousStatus = status

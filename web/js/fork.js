@@ -57,7 +57,7 @@ function currentRun() {
 }
 
 // openForkDialog forks a run; mode 'handoff' preselects the summary (精简重开).
-export async function openForkDialog(run = currentRun(), { mode = '', target = null, source = null, valid = () => true, intent = beginNavigation() } = {}) {
+export async function openForkDialog(run = currentRun(), { mode = '', target = null, source = null, waitClose = true, valid = () => true, intent = beginNavigation() } = {}) {
   ensureStylesheet('fork', asset('/css/fork.css'));
   const focus = focusRef();
   if (!intent() || !valid()) return false;
@@ -108,7 +108,7 @@ export async function openForkDialog(run = currentRun(), { mode = '', target = n
   const exited = term.paneOf(a.terminal, sourceHostID)?.info?.alive === false;
   return forkDialog({
     hostID: sourceHostID,
-    validSource, intent,
+    validSource, intent, waitClose,
     title: a.title || cliLabel(a.profile), engine: a.engine, profile: a.profile, mode, placement: true, draftId: a.run,
     context: a.usage?.context,
     note: exited ? '源 Agent 的 CLI 已退出，已保存的原会话记录仍可只读参考。' : '',
@@ -280,28 +280,28 @@ async function forkDialog(src) {
     } catch (e) { showError(err, e, '分叉失败：'); busy = false; return false; }
   };
   open = true;
-  try {
-    await modal({
-      title: `${src.other ? '换 CLI 接着做' : '分叉'}「${src.title}」`, center: true, draftKey: 'fork:' + src.draftId, // a draft belongs to its source
-      body: h('div.fork-dialog',
-        h('div.form-row', h('label', { for: 'fork-prompt' }, '新指令'), prompt,
-          h('p.hint.fork-submit-hint', `Enter 换行；${modKey}Enter 或「分叉」提交；Esc 取消。`)),
-        h('div.fork-cols' + (src.placement ? '' : '.one'),
-          h('div.form-row', h('label', { for: 'fork-cli' }, '用什么 Agent'), cli),
-          src.placement ? h('div.form-row', h('label', { for: 'fork-place' }, '位置'), placement) : null),
-        ctxGroup, ctxNote,
-        mode,
-        handoffContexts,
-        preview,
-        h('div.form-row', ro),
-        handGroup,
-        src.note ? h('p.hint.fork-exited', src.note) : null,
-        h('p.hint.fork-note', CONTEXT_NOTE, '；源 Agent 正在执行的那一步不会带过去。'),
-        err),
-      buttons: [{ label: '取消', value: null }, { label: '分叉', primary: true, onClick: submit }],
-      init: () => setTimeout(() => prompt.focus(), 0),
-    });
-  } finally { open = false; loadPreview.cancel?.(); pvCtl?.abort(); }
+  const modalDone = modal({
+    title: `${src.other ? '换 CLI 接着做' : '分叉'}「${src.title}」`, center: true, draftKey: 'fork:' + src.draftId, // a draft belongs to its source
+    body: h('div.fork-dialog',
+      h('div.form-row', h('label', { for: 'fork-prompt' }, '新指令'), prompt,
+        h('p.hint.fork-submit-hint', `Enter 换行；${modKey}Enter 或「分叉」提交；Esc 取消。`)),
+      h('div.fork-cols' + (src.placement ? '' : '.one'),
+        h('div.form-row', h('label', { for: 'fork-cli' }, '用什么 Agent'), cli),
+        src.placement ? h('div.form-row', h('label', { for: 'fork-place' }, '位置'), placement) : null),
+      ctxGroup, ctxNote,
+      mode,
+      handoffContexts,
+      preview,
+      h('div.form-row', ro),
+      handGroup,
+      src.note ? h('p.hint.fork-exited', src.note) : null,
+      h('p.hint.fork-note', CONTEXT_NOTE, '；源 Agent 正在执行的那一步不会带过去。'),
+      err),
+    buttons: [{ label: '取消', value: null }, { label: '分叉', primary: true, onClick: submit }],
+    init: () => setTimeout(() => prompt.focus(), 0),
+  }).finally(() => { open = false; loadPreview.cancel?.(); pvCtl?.abort(); });
+  if (src.waitClose === false) return true;
+  await modalDone;
   return true;
 }
 

@@ -23,7 +23,7 @@ test('BUG-02: destroyed RichMarkdownEditor ignores late promptDialog confirmatio
     toast() {},
     setTimeout,
     clearTimeout,
-    document: { removeEventListener() {} },
+    document: { removeEventListener() {}, getElementById: () => null },
     TextSelection: { near: (x) => x },
     h: () => ({ append() {}, remove() {}, querySelectorAll: () => [], style: {} }),
   });
@@ -171,7 +171,7 @@ test('v120: RichMarkdownEditor avoids synchronous view.focus() on async prompt c
     toast() {},
     setTimeout,
     clearTimeout,
-    document: { removeEventListener() {}, body: { append() {} } },
+    document: { removeEventListener() {}, getElementById: () => null, body: { append() {} } },
     TextSelection: { near: (x) => x },
     h: () => ({ append() {}, remove() {}, querySelectorAll: () => [], style: {} }),
   });

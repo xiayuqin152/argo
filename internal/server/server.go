@@ -535,16 +535,20 @@ func (s *Server) sleep(d time.Duration) bool {
 func (s *Server) sleepContext(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
+	var serverDone <-chan struct{}
+	if s != nil && s.ctx != nil {
+		serverDone = s.ctx.Done()
+	}
 	select {
 	case <-t.C:
 	case <-ctx.Done():
-	case <-s.ctx.Done():
+	case <-serverDone:
 	}
 	// A cancellation and the timer may both be ready.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.ctx.Err() != nil {
+	if s != nil && s.ctx != nil && s.ctx.Err() != nil {
 		return errors.New("Argo 正在退出")
 	}
 	return nil

@@ -405,6 +405,15 @@ public struct BrowserHandshake: Equatable, Sendable {
         }
     }
 
+    /// Only a `closedAck` that passed loomd's readiness check proves
+    /// `hs.ready == true`; `client_unavailable` and `usage` can be sent while
+    /// `!hs.ready`.
+    public mutating func observeClosedAck(ok: Bool, code: String) {
+        if ok || (!code.isEmpty && code != "client_unavailable" && code != "usage") {
+            initialReadySettled = true
+        }
+    }
+
     /// A `host_not_ready` rejection for a pending grant may retry immediately
     /// only when a newer `ready` revision has already been sent since that
     /// grant was issued; otherwise wait for the incoming `catalog` -> `ready`

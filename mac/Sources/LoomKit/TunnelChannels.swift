@@ -208,16 +208,26 @@ final class TunnelChannels: @unchecked Sendable {
         }
         errors[spec.name] = nil
         let target: ChannelTarget?
-        do { target = try spec.reverseTarget } catch { done(.failure(error)); return }
+        do { target = try spec.reverseTarget } catch {
+            errors[spec.name] = Self.errorMessage(error)
+            done(.failure(error))
+            return
+        }
         let entry = Entry(spec: spec, target: target, openToken: token)
         entries[spec.name] = entry
         guard spec.kind == .toMac else { done(.success(spec)); return }
         let plan: ChannelListenerPlan
-        do { plan = try ChannelListenerPlan(spec) } catch { close(spec.name); done(.failure(error)); return }
+        do { plan = try ChannelListenerPlan(spec) } catch {
+            close(spec.name)
+            errors[spec.name] = Self.errorMessage(error)
+            done(.failure(error))
+            return
+        }
         // BG107-01: never listen on a port Argo holds for a host.
         if plan.requestedPort != 0, let own = try? ChannelTarget(host: "127.0.0.1", port: plan.requestedPort),
            let refusal = ports.refusal(target: own, channelHost: host) {
             entries[spec.name] = nil
+            errors[spec.name] = refusal.message
             done(.failure(refusal))
             return
         }
@@ -225,9 +235,15 @@ final class TunnelChannels: @unchecked Sendable {
         listen(plan, entry: entry)
         queue.asyncAfter(deadline: .now() + ChannelListenerRetry.window + 10) { [weak self, weak entry] in
             guard let self, let entry, self.entries[spec.name] === entry, entry.ready != nil else { return }
-            entry.finish(.failure(MacCapError(.timeout, "监听 \(plan.address) 超时")))
+            let reason = "监听 \(plan.address) 超时"
+            entry.finish(.failure(MacCapError(.timeout, reason)))
             self.close(spec.name)
+            self.errors[spec.name] = reason
         }
+    }
+
+    private static func errorMessage(_ error: Error) -> String {
+        (error as? MacCapError)?.message ?? error.localizedDescription
     }
 
     private func listen(_ plan: ChannelListenerPlan, entry: Entry) {
@@ -269,6 +285,7 @@ final class TunnelChannels: @unchecked Sendable {
                     } catch {
                         entry.finish(.failure(error))
                         self.close(spec.name)
+                        self.errors[spec.name] = Self.errorMessage(error)
                     }
                 case .failed(let error): self.listenFailed(plan, entry: entry, error: error)
                 default: break

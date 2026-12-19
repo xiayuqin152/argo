@@ -12,6 +12,7 @@ import { contextOf } from './contexts.js';
 import { modal, toast, registerDialog, menuOpen } from './ui.js';
 import { isImeOwned } from './ime.js';
 import { captureFocusTarget, restoreFocus } from './focus.js';
+import { beginNavigation } from './navigation.js';
 import { openFileView } from './file-view.js';
 import {
   EVENT_TYPES, TYPE_LABEL, timeWindow, mergeEvents, filterEvents, pageOf,
@@ -23,6 +24,7 @@ let overlay = null, headEl = null, listEl = null, moreLocalBtn = null, moreRemot
 let wsSelEl = null, runSelEl = null, customEl = null, clearBtn = null;
 const chipEls = new Map();
 let open = false, loading = false, loadSeq = 0, abortCtl = null, dialog = null;
+let openTargetSeq = 0, sourcesSeq = 0, sourcesAbortCtl = null, sourcesInFlight = false;
 let prevEl = null, prevTarget = null;
 let items = [], itemsHostID = ''; // 已加载页合并去重后的升序事件
 let nextCursor = '';
@@ -233,6 +235,11 @@ function buildChrome() {
       if (runSelEl) runSelEl.value = '';
       lastSources = null;
       lastSourcesHost = '';
+      openTargetSeq++;
+      sourcesSeq++;
+      sourcesAbortCtl?.abort();
+      sourcesAbortCtl = null;
+      sourcesInFlight = false;
       closeTimeline({ restore: false });
     });
   }
@@ -307,25 +314,30 @@ function row(ev, wsById) {
 
 async function openTarget(ev, target) {
   const hostID = itemsHostID || activeHostID();
-  if (hostID !== activeHostID()) return;
+  if (!open || hostID !== activeHostID()) return;
+  const seq = ++openTargetSeq;
+  const intent = typeof beginNavigation === 'function' ? beginNavigation() : () => true;
+  const stillValid = () => open && seq === openTargetSeq && intent() && activeHostID() === hostID;
   try {
     if (target.kind === 'file') {
       if (target.ws && target.ws !== app.wsId) {
         if (!app.workspaces.some((w) => w.id === target.ws)) { toast('文件所在工作区已经不存在了', 'warn'); return; }
-        await switchWorkspaceFn(target.ws, target.ctx);
-        if (activeHostID() !== hostID || app.wsId !== target.ws) return;
+        await switchWorkspaceFn(target.ws, target.ctx, { intent });
+        if (!stillValid() || app.wsId !== target.ws) return;
       }
-      const pane = openFileView({ hostID, ws: target.ws, path: target.path, line: target.line || undefined, ctx: target.ctx });
+      const pane = openFileView({ hostID, ws: target.ws, path: target.path, line: target.line || undefined, ctx: target.ctx, intent });
+      if (!stillValid()) return;
       if (!pane) { toast('无法打开这个文件', 'warn'); return; }
       // 落点在另一块面板，关闭时间线并把焦点交给文件标签。
       closeTimeline({ restore: false });
       return;
     }
     // 会话点回：与总览卡片同一条导航路径，成功后导航会自己聚焦终端。
-    const ok = await openAgentFn({ hostID, ws: target.ws, run: target.run, terminal: target.terminal });
-    if (ok === false) return;
+    const ok = await openAgentFn({ hostID, ws: target.ws, run: target.run, terminal: target.terminal }, { intent });
+    if (!stillValid() || ok === false) return;
     closeTimeline({ restore: false });
   } catch (e) {
+    if (!stillValid()) return;
     toast('打开目标失败：' + (e?.message || e), 'err');
   }
 }
@@ -414,6 +426,11 @@ export function closeTimeline({ restore = true } = {}) {
   open = false;
   loading = false;
   loadSeq++; // 作废一切在途响应
+  openTargetSeq++;
+  sourcesSeq++;
+  sourcesAbortCtl?.abort();
+  sourcesAbortCtl = null;
+  sourcesInFlight = false;
   abortCtl?.abort();
   abortCtl = null;
   document.removeEventListener('keydown', onKey, true);
@@ -438,17 +455,26 @@ export function toggleTimeline() {
 
 // 数据口径说明：展示各类来源和明确的采集范围。
 export async function showSources() {
+  if (sourcesInFlight) return;
+  const startedOpen = open;
+  const seq = ++sourcesSeq;
+  const hostID = activeHostID();
+  let ctl = null;
+  sourcesInFlight = true;
   try {
-    const hostID = activeHostID();
     let sources = lastSources && lastSourcesHost === hostID ? lastSources : null;
     if (!sources) {
-      const res = await apiFor(hostID).activity(buildQuery({ limit: 1 }));
-      if (activeHostID() !== hostID) return;
+      ctl = new AbortController();
+      sourcesAbortCtl = ctl;
+      const res = await apiFor(hostID).activity(buildQuery({ limit: 1 }), { signal: ctl.signal });
+      if (seq !== sourcesSeq || ctl.signal.aborted || (startedOpen && !open) || activeHostID() !== hostID) return;
       sources = res.sources || {};
       if (res.sources) {
         lastSources = res.sources;
         lastSourcesHost = hostID;
       }
+    } else if (seq !== sourcesSeq || (startedOpen && !open) || activeHostID() !== hostID) {
+      return;
     }
     const missing = sources.missing || [];
     await modal({
@@ -461,6 +487,12 @@ export async function showSources() {
       buttons: [{ label: '知道了', value: true, primary: true }],
     });
   } catch (e) {
+    if (seq !== sourcesSeq || ctl?.signal.aborted || (startedOpen && !open) || activeHostID() !== hostID || e?.name === 'AbortError') return;
     toast('读取数据口径失败：' + (e?.message || e), 'err');
+  } finally {
+    if (seq === sourcesSeq) {
+      sourcesInFlight = false;
+      if (sourcesAbortCtl === ctl) sourcesAbortCtl = null;
+    }
   }
 }

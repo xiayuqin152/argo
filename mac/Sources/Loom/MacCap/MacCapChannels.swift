@@ -9,20 +9,38 @@ final class MacCapChannels {
     private let hostName: () -> String
     private let policy: () -> MacCapHostPolicy
     private let audit: (String, MacCapChannelSpec, MacCapError?) -> Void
+    private let onRestoreErrorsChange: () -> Void
     private var restoring: Task<Void, Never>?
     private var revision = 0
     private var pending: [String: MacCapChannelSpec] = [:]
     private var active: [String: MacCapChannelSpec] = [:]
     private var cancelled: Set<String> = []
     private var synchronized = false
+    /// Terminal pre-transport restore errors keyed by channel name, merged into
+    /// outbound `channel-stats` so loomd transitions failed channels from
+    /// `restoring` to `error`.
+    private(set) var restoreErrors: [String: String] = [:]
 
     init(hostID: UUID, hostName: @escaping () -> String, transport: any MacCapChannelTransport,
          policy: @escaping () -> MacCapHostPolicy,
-         audit: @escaping (String, MacCapChannelSpec, MacCapError?) -> Void) {
+         audit: @escaping (String, MacCapChannelSpec, MacCapError?) -> Void,
+         onRestoreErrorsChange: @escaping () -> Void = {}) {
         service = MacCapChannelService(host: hostID, transport: transport)
         self.hostName = hostName
         self.policy = policy
         self.audit = audit
+        self.onRestoreErrorsChange = onRestoreErrorsChange
+    }
+
+    private func recordRestoreError(_ name: String, _ message: String) {
+        guard !message.isEmpty, restoreErrors[name] != message else { return }
+        restoreErrors[name] = message
+        onRestoreErrorsChange()
+    }
+
+    private func clearRestoreError(_ name: String, notify: Bool = true) {
+        guard restoreErrors.removeValue(forKey: name) != nil else { return }
+        if notify { onRestoreErrorsChange() }
     }
 
     func run(_ request: MacCapRequest) async throws -> [String: Any] {
@@ -30,6 +48,7 @@ final class MacCapChannels {
             let name = try MacCapChannelSpec.name(request)
             if pending[name] != nil { cancelled.insert(name) }
             active[name] = nil
+            clearRestoreError(name)
             try service.close(name)
             return [:]
         }
@@ -68,6 +87,7 @@ final class MacCapChannels {
             }
         }
         try check()
+        clearRestoreError(spec.name)
         try await confirmation?()
         try check()
         if spec.kind == .adb { _ = try await MacCapPhone.startServer() }
@@ -85,46 +105,66 @@ final class MacCapChannels {
             throw error
         }
         active[resolved.name] = resolved
+        clearRestoreError(resolved.name)
         return resolved
     }
 
     func synchronize(_ current: [MacCapChannelSpec]) throws -> MacCapChannelRevokeScope? {
         // Apply the first frame synchronously, before the bridge handles any
         // later live requests. A delayed restore must not overwrite their state.
+        let hadRestoreErrors = !restoreErrors.isEmpty
         let plan = try service.synchronize(current, policy: policy()) { spec, error in
             if pending[spec.name] != nil { cancelled.insert(spec.name) }
             active[spec.name] = nil
+            clearRestoreError(spec.name, notify: false)
             audit("channel.close", spec, error)
         }
         synchronized = true
+        restoreErrors.removeAll()
+        if hadRestoreErrors { onRestoreErrorsChange() }
         restore(plan.restore)
         return plan.revokeScope
     }
 
     private func restore(_ candidates: [MacCapChannelSpec]) {
+        let rev = revision
         let previous = restoring
         previous?.cancel()
         restoring = Task { @MainActor [weak self] in
             await previous?.value
-            guard let self else { return }
+            guard let self, !Task.isCancelled, rev == self.revision else { return }
             do {
                 let started = ProcessInfo.processInfo.systemUptime
                 var pendingRestore = candidates
                 while !pendingRestore.isEmpty {
                     var retry: [MacCapChannelSpec] = []
                     for spec in pendingRestore {
-                        guard !Task.isCancelled else { return }
+                        guard !Task.isCancelled, rev == self.revision else { return }
                         // Recheck both saved intent and grants after every delay.
                         guard try service.saved().contains(spec), spec.canRestore(policy: policy()) else { continue }
                         if active[spec.name] == spec { continue }
                         do {
                             let resolved = try await open(spec)
                             audit("channel.open", resolved, nil)
+                        } catch is CancellationError {
+                            return
                         } catch {
                             let failure = error as? MacCapError ?? MacCapError(.failed, error.localizedDescription)
                             audit("channel.open", spec, failure)
-                            if ChannelListenerRetry.restoreDelay(error: failure, elapsed: ProcessInfo.processInfo.systemUptime - started) != nil {
+                            let elapsed = ProcessInfo.processInfo.systemUptime - started
+                            if ChannelListenerRetry.restoreDelay(error: failure, elapsed: elapsed) != nil {
                                 retry.append(spec)
+                            } else if MacCapChannelRestorePolicy.shouldRecordTerminalError(
+                                error: failure,
+                                elapsed: elapsed,
+                                isTaskCancelled: Task.isCancelled,
+                                revisionMatches: rev == self.revision,
+                                channelCancelled: cancelled.contains(spec.name),
+                                stillSaved: (try? service.saved().contains(spec)) == true,
+                                canRestore: spec.canRestore(policy: policy()),
+                                alreadyActive: active[spec.name] == spec
+                            ) {
+                                recordRestoreError(spec.name, failure.message)
                             }
                         }
                     }
@@ -145,6 +185,7 @@ final class MacCapChannels {
         revision += 1
         restoring?.cancel()
         active.removeAll()
+        restoreErrors.removeAll()
         service.suspend(closeTransport: closeTransport)
     }
 
@@ -171,21 +212,25 @@ final class MacCapChannels {
         for name in pendingPhone { cancelled.insert(name) }
         var savedPhone: [String] = []
         var firstError: Error?
+        var errorsChanged = false
         do {
             savedPhone = try service.saved().filter(\.needsPhone).map(\.name)
         } catch {
             NSLog("Argo 读取已保存的通道失败（%@），已清空不可读记录：%@", hostName(), error.localizedDescription)
             active.removeAll()
+            if !restoreErrors.isEmpty { restoreErrors.removeAll(); errorsChanged = true }
             service.revoke()
         }
         for name in Set(pendingPhone).union(savedPhone) {
             active[name] = nil
+            if restoreErrors.removeValue(forKey: name) != nil { errorsChanged = true }
             do {
                 try service.close(name)
             } catch {
                 if firstError == nil { firstError = error }
             }
         }
+        if errorsChanged { onRestoreErrorsChange() }
         if synchronized {
             do {
                 let pendingRestore = try service.saved().filter { active[$0.name] != $0 }

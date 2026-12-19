@@ -1309,7 +1309,7 @@ C('gitPanel', '查看工作区改动', () => {
   if (commandSource() === 'key' && runCommand('browserFindPrevious')) return true;
   return showChanges();
 }, 'Mod+Shift+G', { icon: 'diff', category: '视图', enabled: needCtx });
-C('save', '保存文件', () => term.focusedPane().activeDocument.save(), 'Mod+S', { category: '文件', enabled: () => !!term.focusedPane()?.activeDocument?.edit });
+C('save', '保存文件', () => term.focusedPane().activeDocument.save(), 'Mod+S', { category: '文件', enabled: () => centerVisible() && !!term.focusedPane()?.activeDocument?.edit, why: whyCenter('先打开可编辑的文件') });
 C('toggleSidebar', '显示/隐藏侧栏', () => { showSidebar(sideEl.classList.contains('collapsed')); return true; }, 'Mod+Shift+B', { icon: 'sidebarLeft', category: '视图' });
 C('toggleWorkspaceMode', '切换工作模式（会话 / 终端）', () => {
   app.settings.workspaceMode = app.settings.workspaceMode === 'terminal' ? 'session' : 'terminal';
@@ -1418,7 +1418,7 @@ const attentionIO = {
     return app.agentsByWs.bound(hostID).get(ws);
   },
   focusTerminal: (id, opts) => term.openTerminal(id, { revealLatest: true, ...opts }), openDrawer: agents.openDrawer, openRace: openRaceCompare,
-  openFork: (target, opts) => openForkDialog(target.run, { mode: 'handoff', target, ...opts }),
+  openFork: (target, opts) => openForkDialog(target.run, { mode: 'handoff', target, waitClose: false, ...opts }),
   showTab: (tab, run, opts) => browser.showTab(tab, { run, ...opts }),
   attachBackground: attachBackgroundSession,
   openExternalSession: (s) => openSessionView(s, { external: true, ctx: app.ui.ctx }),
@@ -1636,7 +1636,7 @@ overview.initOverview({ host: center, pick: (a) => openAgentCard(a), pickWorkspa
 let timelineReady = null;
 function loadTimeline() {
   return timelineReady ||= import('./activity-timeline.js').then((m) => {
-    m.initTimeline({ openAgent: (a) => a.run?.startsWith('external:') ? focusAttention(a, attentionIO) : openAgentCard(a), switchWorkspace });
+    m.initTimeline({ openAgent: (a, opts) => a.run?.startsWith('external:') ? focusAttention(a, attentionIO, opts?.intent) : openAgentCard(a, () => false, opts?.intent), switchWorkspace });
     return m;
   }).catch((err) => {
     timelineReady = null;

@@ -1839,6 +1839,14 @@ func (s *Server) deleteTerminal(w http.ResponseWriter, r *http.Request) {
 // just created), not keys the user types: it is refused for a terminal whose
 // foreground is an Agent CLI, whose messages go through the queue (deliver)
 // or a quick command, both checked against dialogs (D69, BG196-03).
+type submitBoxState struct {
+	preEmpty   bool
+	keyboard   ptyd.KeyboardState
+	retryEnter bool
+}
+
+var errSubmitRetrySkip = errors.New("submit retry no longer needed")
+
 type terminalInput struct {
 	Target      *terminalAgentIdentity `json:"target,omitempty"`
 	Data        *string                `json:"data"`
@@ -1848,6 +1856,7 @@ type terminalInput struct {
 	Guard       bool                   `json:"guard"`
 	Program     bool                   `json:"program"`
 	keyboard    ptyd.KeyboardState     // first prompt check, shared by all parts of this submit
+	submitBox   *submitBoxState        // bordered Claude/Codex pre-paste empty-box & retry state
 	automatic   bool
 	origin      terminalAgentIdentity
 	waitAfter   time.Time
@@ -1970,10 +1979,39 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 	return s.writeTerminalInputContext(context.Background(), id, body)
 }
 
+// rewriteChatRefusal adapts shared quick-command refusal wording ("常用命令没有发送")
+// when /api/terminals/{id}/input is carrying an ordinary Chat message (body.Target != nil).
+func rewriteChatRefusal(err error) error {
+	if err == nil {
+		return nil
+	}
+	var post postPasteErr
+	if errors.As(err, &post) {
+		if inner := rewriteChatRefusal(post.err); inner != post.err {
+			return postPasteErr{err: inner}
+		}
+		return err
+	}
+	var refused refusal
+	if errors.As(err, &refused) && strings.Contains(refused.msg, "常用命令没有发送；") {
+		refused.msg = strings.ReplaceAll(refused.msg, "常用命令没有发送；", "消息没有发送；")
+		return refused
+	}
+	return err
+}
+
 // The submit lock covers both the state check and the existing read-before-write guards.
-func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body terminalInput) error {
+func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body terminalInput) (retErr error) {
+	if body.Target != nil {
+		defer func() {
+			retErr = rewriteChatRefusal(retErr)
+		}()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if body.Submit {
+		body.submitBox = &submitBoxState{}
 	}
 	if len(body.Images) > 0 {
 		images, err := checkQueueImages(body.Images)
@@ -2239,12 +2277,12 @@ func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body 
 					}
 				}
 				checkScreen := func() error {
-					return s.screenTakesInputContext(ctx, id, engine, stage, false, true, &body.keyboard)
+					return s.screenTakesInputContext(ctx, id, engine, stage, false, true, &body.keyboard, body.submitBox)
 				}
 				if err := s.verifyModelSource(ctx, info, *command, checkScreen); err != nil {
 					return err
 				}
-				if stage == errAgentWaitingEnter {
+				if stage == errAgentWaitingEnter && command.submittedAt.IsZero() {
 					command.submittedAt = time.Now()
 				}
 				return nil
@@ -2333,35 +2371,144 @@ func (s *Server) writeTerminalParts(ctx context.Context, id, engine string, body
 	}
 	raw := body.text()
 	writeText := len(body.Images) == 0 || (raw != "" && raw != pasteStart+pasteEnd)
+	var preTextLines []string
 	for i, img := range body.Images {
 		if err := write(bracketedPaste(img+" "), stage()); err != nil {
 			return wrapErr(err)
 		}
 		wroteAny = true
+		var screen ptyd.Screen
 		var err error
-		chipCount, _, err = s.waitImagePaste(ctx, id, engine, chipCount)
+		chipCount, screen, err = s.waitImagePaste(ctx, id, engine, chipCount)
 		if err != nil {
 			if i == len(body.Images)-1 && !writeText && !body.Submit {
 				return nil // the copy completed before the settling wait
 			}
 			return wrapErr(err)
 		}
+		preTextLines = screen.Lines
 	}
+	unwrappedText := strings.TrimSuffix(strings.TrimPrefix(raw, pasteStart), pasteEnd)
+	hasText := writeText && strings.TrimSpace(unwrappedText) != ""
 	if writeText {
 		if err := write([]byte(raw), stage()); err != nil {
 			return wrapErr(err)
 		}
 		wroteAny = wroteAny || raw != ""
 	}
+	if !hasText {
+		preTextLines = nil
+	}
+	hasContent := len(body.Images) > 0 || hasText
 	if body.Submit {
 		if err := s.sleepContext(ctx, s.timing.enterDelay(engine)); err != nil {
 			return wrapErr(err)
 		}
+		sawEchoedDraft := false
+		if body.submitBox != nil && body.submitBox.preEmpty && hasContent && (engine == "claude" || engine == "codex") {
+			var err error
+			sawEchoedDraft, err = s.waitPasteRendered(ctx, id, engine, body.submitBox.keyboard, preTextLines)
+			if err != nil {
+				return wrapErr(err)
+			}
+		}
 		if err := write([]byte("\r"), errAgentWaitingEnter); err != nil {
 			return wrapErr(err)
 		}
+		if sawEchoedDraft && s.shouldRetrySubmitEnter(ctx, id, engine, body.submitBox.keyboard) {
+			body.submitBox.retryEnter = true
+			_ = write([]byte("\r"), errAgentWaitingEnter)
+			body.submitBox.retryEnter = false
+		}
 	}
 	return nil
+}
+
+const (
+	pasteRenderPoll   = 15 * time.Millisecond
+	pasteRenderWait   = 200 * time.Millisecond
+	pasteRenderSettle = 35 * time.Millisecond
+)
+
+var submitClearCheckpoints = [...]time.Duration{
+	40 * time.Millisecond,
+	50 * time.Millisecond, // cumulative 90ms
+	70 * time.Millisecond, // cumulative 160ms (past Claude Code's 150ms post-paste submit debounce)
+}
+
+func inputBoxEmpty(engine string, sc ptyd.Screen) bool {
+	switch engine {
+	case "claude":
+		return providers.ClaudeInputBoxEmptyWithDim(sc.Lines, sc.DimRows)
+	case "codex":
+		return providers.CodexInputBoxEmptyWithDim(sc.Lines, sc.DimRows)
+	default:
+		return false
+	}
+}
+
+func screenShowsDialog(engine string, sc ptyd.Screen) bool {
+	return providers.DialogShown(engine, sc.Lines) || (engine == "claude" && providers.ClaudePermissionShown(sc.Lines))
+}
+
+// waitPasteRendered polls a live bordered Claude/Codex TUI after pasting into
+// an empty box until the pasted draft renders on screen, then sleeps one settle
+// beat so Ink/React commits its submit handler closure before the first Enter.
+// Returns sawDraft=true only when the echoed draft was actually observed.
+func (s *Server) waitPasteRendered(ctx context.Context, id, engine string, preKeyboard ptyd.KeyboardState, priorLines []string) (bool, error) {
+	deadline := time.Now().Add(pasteRenderWait)
+	for {
+		sc, err := s.screenContext(ctx, id)
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, nil
+		}
+		if screenShowsDialog(engine, sc) || sc.Keyboard != preKeyboard {
+			return false, nil
+		}
+		hasDraft := screenHasDraft(engine, sc)
+		if hasDraft && (len(priorLines) == 0 || !slices.Equal(sc.Lines, priorLines)) {
+			if err := s.sleepContext(ctx, pasteRenderSettle); err != nil {
+				return true, err
+			}
+			return true, nil
+		}
+		if !time.Now().Before(deadline) {
+			return hasDraft, nil
+		}
+		wait := pasteRenderPoll
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if err := s.sleepContext(ctx, wait); err != nil {
+			return false, err
+		}
+	}
+}
+
+// shouldRetrySubmitEnter verifies whether our freshly-pasted draft cleared
+// after the first Enter. It returns true only if after ~160ms no dialog
+// appeared, no external keyboard input occurred, and the draft is still sitting
+// unsent inside the input box.
+func (s *Server) shouldRetrySubmitEnter(ctx context.Context, id, engine string, expectedKeyboard ptyd.KeyboardState) bool {
+	for _, wait := range submitClearCheckpoints {
+		if err := s.sleepContext(ctx, wait); err != nil {
+			return false
+		}
+		sc, err := s.screenContext(ctx, id)
+		if err != nil {
+			return false
+		}
+		if screenShowsDialog(engine, sc) || sc.Keyboard != expectedKeyboard {
+			return false
+		}
+		if !screenHasDraft(engine, sc) {
+			return false
+		}
+	}
+	return true
 }
 
 // postPasteErr marks a failure after paste bytes were already sent,
@@ -2388,7 +2535,7 @@ func (s *Server) quickWrite(ctx context.Context, info ptyd.Info, engine string, 
 		keys = &body.keyboard
 	}
 	atInput := func() error {
-		if err := s.screenTakesInputContext(ctx, info.ID, engine, stage, !body.Submit && !body.automatic, body.Submit, keys); err != nil {
+		if err := s.screenTakesInputContext(ctx, info.ID, engine, stage, !body.Submit && !body.automatic, body.Submit, keys, body.submitBox); err != nil {
 			return err
 		}
 		if body.destination != nil && body.origin.Run == "" {
@@ -2437,10 +2584,10 @@ func (s *Server) screenTakesInput(id, engine string, stage error) error {
 }
 
 func (s *Server) screenTakesInputFor(id, engine string, stage error, allowMultiLineDraft, allowParkedEmptyBox bool) error {
-	return s.screenTakesInputContext(context.Background(), id, engine, stage, allowMultiLineDraft, allowParkedEmptyBox, nil)
+	return s.screenTakesInputContext(context.Background(), id, engine, stage, allowMultiLineDraft, allowParkedEmptyBox, nil, nil)
 }
 
-func (s *Server) screenTakesInputContext(ctx context.Context, id, engine string, stage error, allowMultiLineDraft, allowParkedEmptyBox bool, keys *ptyd.KeyboardState) error {
+func (s *Server) screenTakesInputContext(ctx context.Context, id, engine string, stage error, allowMultiLineDraft, allowParkedEmptyBox bool, keys *ptyd.KeyboardState, box *submitBoxState) error {
 	screen, err := s.screenContext(ctx, id)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -2493,6 +2640,14 @@ func (s *Server) screenTakesInputContext(ctx context.Context, id, engine string,
 			*keys = screen.Keyboard
 		} else if *keys != screen.Keyboard {
 			return guardRefusal(stage, "终端输入已变化")
+		}
+	}
+	if box != nil {
+		if stage == errAgentWaiting {
+			box.preEmpty = inputBoxEmpty(engine, screen)
+			box.keyboard = screen.Keyboard
+		} else if stage == errAgentWaitingEnter && box.retryEnter && !screenHasDraft(engine, screen) {
+			return errSubmitRetrySkip
 		}
 	}
 	return nil

@@ -701,6 +701,35 @@ final class BrowserHandshakeTests: XCTestCase {
         XCTAssertTrue(byPostReadyError.initialReadySettled)
     }
 
+    func testPreReadyClosedAckDoesNotSettleInitialHandshakeWhilePostReadyAckDoes() {
+        var handshake = BrowserHandshake()
+        XCTAssertEqual(handshake.start(revision: 42), 42)
+
+        // Pre-ready client_unavailable / usage / empty code must not settle initial handshake.
+        handshake.observeClosedAck(ok: false, code: "client_unavailable")
+        XCTAssertFalse(handshake.initialReadySettled)
+        handshake.observeClosedAck(ok: false, code: "usage")
+        XCTAssertFalse(handshake.initialReadySettled)
+        handshake.observeClosedAck(ok: false, code: "")
+        XCTAssertFalse(handshake.initialReadySettled)
+
+        // Stale-hello reconciliation still emits ready for subsequent catalog revisions.
+        XCTAssertEqual(handshake.catalog(revision: 43), 43)
+        XCTAssertEqual(handshake.catalog(revision: 44), 44)
+        XCTAssertFalse(handshake.initialReadySettled)
+
+        // Post-ready ok: true settles initial readiness.
+        handshake.observeClosedAck(ok: true, code: "")
+        XCTAssertTrue(handshake.initialReadySettled)
+        XCTAssertNil(handshake.catalog(revision: 45))
+
+        // Post-ready domain error (e.g. failed persistence) also proves readiness.
+        var byFailed = BrowserHandshake()
+        _ = byFailed.start(revision: 10)
+        byFailed.observeClosedAck(ok: false, code: "failed")
+        XCTAssertTrue(byFailed.initialReadySettled)
+    }
+
     func testShouldRetryPendingGrantGuardsAgainstSpinLoopAndRetriesAfterNewerReady() {
         var handshake = BrowserHandshake()
         XCTAssertEqual(handshake.start(revision: 42), 42)

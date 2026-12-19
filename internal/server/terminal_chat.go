@@ -753,14 +753,10 @@ func (s *Server) waitChatDraftContext(ctx context.Context, id string, expected t
 	deadline := time.Now().Add(time.Second)
 	repainted := false
 	eval := func(screen ptyd.Screen) (dialog, hasDraft bool) {
-		if providers.DialogShown(expected.Engine, screen.Lines) || (expected.Engine == "claude" && providers.ClaudePermissionShown(screen.Lines)) {
+		if screenShowsDialog(expected.Engine, screen) {
 			return true, false
 		}
-		draft := providers.ComposerDraftFull(expected.Engine, screen.Lines, screen.CursorX, screen.CursorY, screen.CursorHidden, screen.DimRows)
-		if !draft && expected.Engine == "claude" && !(!screen.CursorHidden && providers.PromptEmptyCursor("claude", screen.Lines, screen.CursorX, screen.CursorY)) {
-			draft = providers.ClaudeInputBoxOpen(screen.Lines) && !providers.ClaudeInputBoxEmptyWithDim(screen.Lines, screen.DimRows)
-		}
-		return false, draft
+		return false, screenHasDraft(expected.Engine, screen)
 	}
 	for {
 		if err := s.verifyChatTargetContext(ctx, id, expected); err != nil {

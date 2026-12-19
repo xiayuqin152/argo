@@ -864,7 +864,7 @@ class SessionInfo {
     this.selected = member;
     this.detailPatchSeq = 0;
     this.seq = this.memberSeq = 0;
-    this.body = h('div.agent-session-body', { tabindex: '-1', role: 'region', 'aria-label': '会话信息' });
+    this.body = h('div.agent-session-body', { tabindex: '-1', role: 'region', 'aria-label': '会话信息', dataset: { run } });
   }
   close(restoreFocus = true) {
     this.dialog.close(null, { restoreFocus });

@@ -753,4 +753,71 @@ final class BrowserDialogAndHandbackWiringTests: XCTestCase {
         XCTAssertTrue(apply.contains("if epochChanged { idleReported.removeAll() }"), apply)
         XCTAssertTrue(apply.contains("if epochChanged { closedProvisionals.clearAll() }"), apply)
     }
+
+    func testHelloAndCatalogSendReadyBeforeCatalogAppliedAndStateResync() throws {
+        let host = try LoomSource.read("BrowserHost.swift")
+
+        let hello = try LoomSource.slice(host, from: "private func handleHello(", to: "private func handleCatalog(")
+        let helloApplyIdx = try XCTUnwrap(hello.range(of: "let applied = apply(catalog) {")).lowerBound
+        let helloStartIdx = try XCTUnwrap(hello.range(of: "let readyRevision = handshake.start(revision: catalog.revision)")).lowerBound
+        let helloReadyIdx = try XCTUnwrap(hello.range(of: "send([\"type\": \"ready\"")).lowerBound
+        let helloGuardIdx = try XCTUnwrap(hello.range(of: "guard applied else { return }")).lowerBound
+        let helloReconcileIdx = try XCTUnwrap(hello.range(of: "reconcileGrant()")).lowerBound
+        XCTAssertLessThan(helloApplyIdx, helloStartIdx, "handleHello must not mark handshake ready before apply(catalog)")
+        XCTAssertLessThan(helloStartIdx, helloReadyIdx)
+        XCTAssertLessThan(helloReadyIdx, helloGuardIdx)
+        XCTAssertLessThan(helloGuardIdx, helloReconcileIdx)
+
+        let catalog = try LoomSource.slice(host, from: "private func handleCatalog(", to: "private func apply(")
+        let catApplyIdx = try XCTUnwrap(catalog.range(of: "let applied = apply(catalog) {")).lowerBound
+        let catHandshakeIdx = try XCTUnwrap(catalog.range(of: "if let readyRevision = handshake.catalog(revision: catalog.revision)")).lowerBound
+        let catReadyIdx = try XCTUnwrap(catalog.range(of: "send([\"type\": \"ready\"")).lowerBound
+        let catGuardIdx = try XCTUnwrap(catalog.range(of: "guard applied else { return }")).lowerBound
+        let catResyncIdx = try XCTUnwrap(catalog.range(of: "tabs.resyncLiveTabs()")).lowerBound
+        XCTAssertLessThan(catApplyIdx, catHandshakeIdx)
+        XCTAssertLessThan(catHandshakeIdx, catReadyIdx)
+        XCTAssertLessThan(catReadyIdx, catGuardIdx)
+        XCTAssertLessThan(catGuardIdx, catResyncIdx, "stale-hello reconciliation must resync live tab state after sending ready")
+
+        let apply = try LoomSource.slice(host, from: "private func apply(_ catalog:", to: "private func pruneOpenTabs()")
+        let applyTabsIdx = try XCTUnwrap(apply.range(of: "tabs.applyCatalog(catalog, epoch: epoch)")).lowerBound
+        let beforeReceiptIdx = try XCTUnwrap(apply.range(of: "beforeReceipt()")).lowerBound
+        let receiptIdx = try XCTUnwrap(apply.range(of: "\"type\": \"catalogApplied\"")).lowerBound
+        let pruneIdx = try XCTUnwrap(apply.range(of: "pruneOpenTabs()")).lowerBound
+        let setHostIdx = try XCTUnwrap(apply.range(of: "tabs.setHostState(connected: true, ready: true")).lowerBound
+        XCTAssertLessThan(applyTabsIdx, beforeReceiptIdx, "local catalog application must precede ready")
+        XCTAssertLessThan(beforeReceiptIdx, receiptIdx, "ready must precede catalogApplied on the wire")
+        XCTAssertLessThan(receiptIdx, pruneIdx)
+        XCTAssertLessThan(pruneIdx, setHostIdx, "becameReady state resync must run after ready and catalogApplied")
+
+        let sendState = try LoomSource.slice(host, from: "private func sendState(", to: "private func sendClosed(")
+        XCTAssertTrue(sendState.contains("guard !stopped, ready, !epoch.isEmpty else { return }"),
+                      "sendState must guard on ready so synchronous KVO during applyCatalog cannot emit pre-ready state frames")
+
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let resync = try LoomSource.slice(tabs, from: "func resyncLiveTabs()", to: "private func pushTabs()")
+        XCTAssertTrue(resync.contains("guard !closed, hostConnected, hostReady else { return }"), resync)
+        XCTAssertTrue(resync.contains("refresh(view, trigger: .resync)"), resync)
+    }
+
+    func testClosedAckObserveReadinessAndPreReadyCloseNeverWedgesPendingClose() throws {
+        let host = try LoomSource.read("BrowserHost.swift")
+        let closedAck = try LoomSource.slice(host, from: "private func handleClosedAck(", to: "private func handleUIResult(")
+        XCTAssertTrue(closedAck.contains("handshake.observeClosedAck(ok: ok, code:"), closedAck)
+        XCTAssertFalse(closedAck.contains("handshake.settleInitial()"),
+                       "pre-ready closedAck(client_unavailable) must never settle initial handshake")
+
+        let sendClosed = try LoomSource.slice(host, from: "private func sendClosed(", to: "private func sendDialog(")
+        XCTAssertTrue(sendClosed.contains("guard !stopped, ready, !epoch.isEmpty, task != nil else"), sendClosed)
+        XCTAssertTrue(sendClosed.contains("tabs.closedAck(tab: tab, ok: false, error: BrowserError.hostNotReady.message)"),
+                      "early-returning sendClosed must clear pendingClose via closedAck(ok: false)")
+
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let userClose = try LoomSource.slice(tabs, from: "private func userClose(", to: "/// Server ack for a user/web close.")
+        let readyGuardIdx = try XCTUnwrap(userClose.range(of: "guard hostConnected, hostReady, let onUserClose else")).lowerBound
+        let insertIdx = try XCTUnwrap(userClose.range(of: "pendingClose.insert(id)")).lowerBound
+        let callIdx = try XCTUnwrap(userClose.range(of: "onUserClose(id, reason)")).lowerBound
+        XCTAssertLessThan(readyGuardIdx, insertIdx, "userClose must require hostConnected && hostReady && onUserClose before inserting pendingClose")
+        XCTAssertLessThan(insertIdx, callIdx, "pendingClose.insert must precede onUserClose so synchronous closedAck(ok: false) cleans up cleanly")
+    }
 }

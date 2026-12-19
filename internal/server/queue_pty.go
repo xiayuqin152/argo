@@ -1057,6 +1057,7 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 	// A dialog between pastes stops the message without Enter. A transport
 	// failure after any part was pasted leaves the whole delivery unknown.
 	chipCount := 0
+	preEmptyBox := false
 	checkScreen := func() error {
 		screen := h.inputScreen(ctx, t, !pasted && (checkDraft || it.Target != nil && it.Submit), !pasted)
 		if screen.draft {
@@ -1073,6 +1074,7 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 		}
 		if !pasted {
 			mark.Keyboard = screen.Keyboard
+			preEmptyBox = inputBoxEmpty(t.engine, screen.Screen)
 			if opt.RefuseWorking && (providers.ComposerRunning(t.engine, screen.Lines, screen.CursorY) ||
 				providers.ComposerRunning(t.engine, screen.Lines, -1) || providers.ComposerBusy(t.engine, screen.Lines)) {
 				return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
@@ -1122,6 +1124,7 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 		}
 		return err
 	}
+	var preTextLines []string
 	for _, img := range it.Images {
 		if err = paste(bracketedPaste(img + " ")); err != nil {
 			if pasted {
@@ -1136,10 +1139,12 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 		if err != nil {
 			return markMaybeSent(err)
 		}
+		preTextLines = screen.Lines
 		if t.engine == "claude" && chipCount == len(it.Images) {
 			mark.ImageChips = providers.PasteImageChips(screen.Lines, chipCount)
 		}
 	}
+	hasText := strings.TrimSpace(it.Text) != ""
 	if it.Text != "" {
 		if err = paste(bracketedPaste(it.Text)); err != nil {
 			if pasted {
@@ -1150,6 +1155,10 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 		// A later identity or Enter refusal must not replay this successful paste.
 		pasted = true
 	}
+	if !hasText {
+		preTextLines = nil
+	}
+	hasContent := len(it.Images) > 0 || hasText
 	if it.Submit {
 		// Only a fully acknowledged paste can be recovered with Enter alone.
 		keepPasted := func() error {
@@ -1167,7 +1176,18 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 			}
 			return keepPasted()
 		}
-		if err := h.submitPTY(ctx, q, t, it, mark, checkPastedOrigin); err != nil {
+		sawEchoedDraft := false
+		if preEmptyBox && hasContent && (t.engine == "claude" || t.engine == "codex") {
+			var waitErr error
+			sawEchoedDraft, waitErr = h.s.waitPasteRendered(ctx, termID, t.engine, mark.Keyboard, preTextLines)
+			if waitErr != nil {
+				if err := checkPastedOrigin(); err != nil {
+					return markMaybeSent(err)
+				}
+				return keepPasted()
+			}
+		}
+		if err := h.submitPTY(ctx, q, t, it, mark, checkPastedOrigin, sawEchoedDraft); err != nil {
 			if noHooks(t.engine) && errors.Is(err, errKeyboardChanged) {
 				return markMaybeSent(errNoEnter{msg: errKeyboardChanged.msg})
 			}
@@ -1256,7 +1276,7 @@ func (h *queueHub) checkEnter(ctx context.Context, t target, it queueItem, mark 
 
 // A clear can take effect even if loomd dies before the Enter acknowledgement.
 // Save its fence at the existing queue checkpoint before writing the key.
-func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queueItem, mark *pastedMark, checkOrigin func() error) error {
+func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queueItem, mark *pastedMark, checkOrigin func() error, retryOnStuckDraft bool) error {
 	keys, since := mark.Keyboard, mark.At
 	// An explicit confirmation may approve restored, readable text. Its
 	// own handshake is still a race window. Never rebind a fold or an image.
@@ -1273,6 +1293,22 @@ func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queu
 			return err
 		}
 		return checkOrigin()
+	}
+	maybeRetry := func(postEnterAt time.Time) {
+		if !retryOnStuckDraft || !h.s.shouldRetrySubmitEnter(ctx, t.info.ID, t.engine, keys) {
+			return
+		}
+		retryCtx := ptyd.WithKeyboard(ctx, keys, postEnterAt)
+		_ = queueWriteAgentInput(h.s, retryCtx, t.info, []byte("\r"), true, func() error {
+			if err := check(); err != nil {
+				return err
+			}
+			sc, err := h.s.screenContext(retryCtx, t.info.ID)
+			if err != nil || screenShowsDialog(t.engine, sc) || sc.Keyboard != keys || !screenHasDraft(t.engine, sc) {
+				return errSubmitRetrySkip
+			}
+			return nil
+		})
 	}
 	if t.engine != "codex" || !it.clearsSession(t.engine) {
 		if ctx.Err() != nil {
@@ -1297,6 +1333,9 @@ func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queu
 		// Reserve it even after the user dismisses the unknown receipt.
 		if input != nil && (err == nil || errors.Is(err, errAgentInputUnknown)) {
 			q.doc.inputs = append(q.doc.inputs, *input)
+		}
+		if err == nil {
+			maybeRetry(time.Now().UTC())
 		}
 		return err
 	}
@@ -1327,6 +1366,9 @@ func (h *queueHub) submitPTY(ctx context.Context, q *runQueue, t target, it queu
 			}
 		}
 		return err
+	}
+	if err == nil {
+		maybeRetry(time.Now().UTC())
 	}
 	q.doc = fenced
 	q.submitted(time.Time{}, nil)
@@ -1484,7 +1526,7 @@ func (h *queueHub) submitPasted(ctx context.Context, q *runQueue, t target, it q
 	if err != nil {
 		return false, markNotSent(err)
 	}
-	if err := h.submitPTY(ctx, q, t, it, it.Pasted, checkDraftOwner); err != nil {
+	if err := h.submitPTY(ctx, q, t, it, it.Pasted, checkDraftOwner, false); err != nil {
 		if !errors.Is(err, errAgentInputUnknown) {
 			if rerr := q.refusePTY(t.run, it, queued); rerr != nil {
 				return false, markMaybeSent(errors.Join(err, rerr))

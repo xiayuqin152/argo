@@ -167,6 +167,55 @@ func (s *Snapshot) stamp() string {
 	return b.String()
 }
 
+// Test hooks for verifying that login-shell process-group signals are never
+// sent concurrently with or after cmd.Wait reaps the session leader PID.
+var (
+	killLoginEnvProcessGroup = func(pid int, sig syscall.Signal) error {
+		return syscall.Kill(-pid, sig)
+	}
+	waitLoginEnvCmd = func(cmd *exec.Cmd) error {
+		return cmd.Wait()
+	}
+)
+
+type loginEnvGroup struct {
+	mu     sync.Mutex
+	pid    int
+	reaped bool
+}
+
+func (g *loginEnvGroup) signal(sig syscall.Signal) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	_ = killLoginEnvProcessGroup(g.pid, sig)
+}
+
+func (g *loginEnvGroup) signalIfAlive(p *os.Process, sig syscall.Signal) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	if p != nil && errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+		return
+	}
+	_ = killLoginEnvProcessGroup(g.pid, sig)
+}
+
+func (g *loginEnvGroup) finishAndRelease(sendSignal bool, sig syscall.Signal) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.reaped {
+		if sendSignal && g.pid > 0 {
+			_ = killLoginEnvProcessGroup(g.pid, sig)
+		}
+		g.reaped = true
+	}
+}
+
 func (s *Snapshot) capture() ([]string, error) {
 	timeout := s.Timeout
 	if timeout <= 0 {
@@ -199,21 +248,54 @@ func (s *Snapshot) capture() ([]string, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err = <-done:
+	group := &loginEnvGroup{pid: cmd.Process.Pid}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	if hasWaitLoginEnvChildExitNoReap {
+		exited := make(chan error, 1)
+		go func() {
+			exited <- waitLoginEnvChildExitNoReap(group.pid)
+		}()
+		timedOut := false
+		var waitNoReapErr error
+		select {
+		case waitNoReapErr = <-exited:
+			// What the rc files left in the background of the shell's own group
+			// (`cmd &`, nohup) ends with the snapshot while the leader zombie
+			// still pins PGID pid; a daemon in its own session is outside it.
+			group.finishAndRelease(waitNoReapErr == nil, syscall.SIGTERM)
+		case <-timer.C:
+			timedOut = true
+			group.signal(syscall.SIGKILL)
+			waitNoReapErr = <-exited
+			group.finishAndRelease(waitNoReapErr == nil, syscall.SIGKILL)
+		}
+		err = waitLoginEnvCmd(cmd)
+		if timedOut {
+			return nil, fmt.Errorf("登录 shell %s 在 %s 内没有结束", filepath.Base(s.Shell), timeout)
+		}
 		if errors.Is(err, exec.ErrWaitDelay) {
 			err = nil
 		}
-		// What the rc files left in the background of the shell's own group
-		// (`cmd &`, nohup) ends with the snapshot; a daemon that started
-		// its own session is beyond reach and outside this group.
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-	case <-time.After(timeout):
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-done
-		return nil, fmt.Errorf("登录 shell %s 在 %s 内没有结束", filepath.Base(s.Shell), timeout)
+	} else {
+		done := make(chan error, 1)
+		go func() {
+			werr := waitLoginEnvCmd(cmd)
+			group.finishAndRelease(false, 0)
+			done <- werr
+		}()
+		select {
+		case err = <-done:
+			group.finishAndRelease(false, 0)
+			if errors.Is(err, exec.ErrWaitDelay) {
+				err = nil
+			}
+		case <-timer.C:
+			group.signalIfAlive(cmd.Process, syscall.SIGKILL)
+			<-done
+			group.finishAndRelease(false, 0)
+			return nil, fmt.Errorf("登录 shell %s 在 %s 内没有结束", filepath.Base(s.Shell), timeout)
+		}
 	}
 	i := bytes.LastIndex(out.Bytes(), []byte(marker))
 	if i < 0 {

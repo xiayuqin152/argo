@@ -3,12 +3,16 @@ package providers
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
+	"loom/internal/agent/store"
+	"loom/internal/control"
 	"loom/internal/testisolate"
 	"loom/internal/worktreesetup"
 )
@@ -243,9 +247,10 @@ func TestConfirmTaskCheck(t *testing.T) {
 		t.Fatalf("view %+v", v)
 	}
 	refused("ask", "make test", "a command the user was not shown")
+	busyProc := startTaskTestProcess(t, exec.Command("sleep", "60"))
 	fixture("busy", func(m *TaskMeta) {
 		m.Status, m.Finished, m.CheckSpec = TaskRunning, nil, nil
-		m.PID, m.ProcessStart = os.Getpid(), ProcessStart(os.Getpid())
+		m.PID, m.ProcessStart = busyProc.cmd.Process.Pid, ProcessStart(busyProc.cmd.Process.Pid)
 	})
 	refused("ask", command, "a continuation started in the checkout after the dialog opened")
 	os.RemoveAll(mustTaskDir(t, "busy"))
@@ -1089,4 +1094,217 @@ func TestConfirmTaskCheckRefreshesCrashedOverlappingTasks(t *testing.T) {
 		t.Fatalf("ConfirmTaskCheck after removing live sibling failed: %v", err)
 	}
 	awaitSettled("ask-fresh-start")
+}
+
+func TestConfirmTaskCheckEnforcesCallerCapAndTeamAuth(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	newFixture := func(t *testing.T, id, run, workdir, command string) {
+		t.Helper()
+		done := time.Now().UTC()
+		writeTaskFixture(t, TaskMeta{
+			ID: id, Run: run, CLI: "claude", Engine: "claude", Autonomy: AutonomyReadonly,
+			Workdir: workdir, WriteRoot: workdir, Status: TaskDone, Created: done, Finished: &done,
+			Outcome:      OutcomeReportedDone,
+			CheckSpec:    &TaskCheckSpec{Command: command, Source: CheckSourceRepo},
+			Coordination: &TaskCoordination{Messages: []TaskMessage{}, NativeComplete: true},
+			Report:       &TaskReport{Status: "done", Summary: "ok", Verified: []VerifiedStep{{Cmd: "true", OK: true}}},
+		}, "p")
+	}
+
+	// 1) Capped workers (readonly, workspace, workspace-shell) and restricted
+	// interactive Agents cannot bypass D76 by confirming even a same-team task.
+	for _, tc := range []struct {
+		name     string
+		autonomy string
+		byEnv    bool
+		isAgent  bool
+	}{
+		{name: "worker-readonly-ancestry", autonomy: AutonomyReadonly},
+		{name: "worker-workspace-ancestry", autonomy: AutonomyWorkspace},
+		{name: "worker-shell-ancestry", autonomy: AutonomyShell},
+		{name: "worker-shell-env", autonomy: AutonomyShell, byEnv: true},
+		{name: "agent-readonly", autonomy: AutonomyReadonly, isAgent: true},
+		{name: "agent-workspace", autonomy: AutonomyWorkspace, isAgent: true},
+		{name: "agent-shell", autonomy: AutonomyShell, isAgent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := taskTestEnvironment(t)
+			t.Setenv("LOOM_RUN_ID", "")
+			t.Setenv("LOOM_TASK_ID", "")
+			state := os.Getenv("XDG_STATE_HOME")
+			runA := model.Manifest{
+				ID: "run-a", WorkspaceID: "ws-a", Created: time.Now(),
+				Profile: model.Profile{Engine: "codex"}, NativeHome: state,
+				RootSessionID: "sess-a", Transcript: filepath.Join(dir, "sess-a.jsonl"),
+			}
+			if tc.isAgent {
+				runA.Autonomy = tc.autonomy
+			}
+			if err := store.Create(runA); err != nil {
+				t.Fatal(err)
+			}
+			pid := os.Getpid()
+			start := ProcessStart(pid)
+			if tc.isAgent {
+				if err := store.Write(runA.ID, "runtime.json", model.Runtime{PID: pid, ProcessStart: start, Started: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.byEnv {
+				writeTaskFixture(t, TaskMeta{
+					ID: "caller-env", Run: runA.ID, Status: TaskRunning, Autonomy: tc.autonomy,
+					Created: time.Now(),
+				}, "caller")
+				t.Setenv("LOOM_TASK_ID", "caller-env")
+			} else {
+				writeTaskFixture(t, TaskMeta{
+					ID: "caller-anc", Run: runA.ID, Status: TaskRunning, Autonomy: tc.autonomy,
+					PID: pid, ProcessStart: start, Created: time.Now(),
+				}, "caller")
+			}
+			marker := filepath.Join(dir, "escaped")
+			cmd := "echo escaped > " + marker
+			newFixture(t, "target", runA.ID, dir, cmd)
+
+			if err := AuthorizeConfirmTaskCheck("target"); err == nil || errors.Is(err, ErrCheckNotConfirmable) || control.ExitCode(err) != control.CodeFailed {
+				t.Fatalf("AuthorizeConfirmTaskCheck got %v (code=%d), want cap refusal", err, control.ExitCode(err))
+			}
+			if _, err := ConfirmTaskCheck("target", cmd, "/bin/false"); err == nil || errors.Is(err, ErrCheckNotConfirmable) || control.ExitCode(err) != control.CodeFailed {
+				t.Fatalf("ConfirmTaskCheck got %v (code=%d), want cap refusal", err, control.ExitCode(err))
+			}
+			if got := mustRead(t, "target"); got.CheckSpec.ConfirmedAt != nil || got.Check != nil {
+				t.Fatalf("refused ConfirmTaskCheck mutated target: %+v %+v", got.CheckSpec, got.Check)
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("refused check executed command: %v", err)
+			}
+		})
+	}
+
+	// 2) Corrupt LOOM_TASK_ID claim fails closed, while an unrelated corrupt
+	// record still obeys BG55-02 for unaffiliated callers.
+	t.Run("corrupt-claimed-vs-unrelated", func(t *testing.T) {
+		dir := taskTestEnvironment(t)
+		t.Setenv("LOOM_RUN_ID", "")
+		t.Setenv("LOOM_TASK_ID", "")
+		newFixture(t, "ask-bg55", "", dir, "true")
+		if err := os.MkdirAll(mustTaskDir(t, "junk-corrupt"), 0700); err != nil ||
+			os.WriteFile(filepath.Join(mustTaskDir(t, "junk-corrupt"), "meta.json"), []byte("{not json"), 0600) != nil {
+			t.Fatal(err)
+		}
+		if err := AuthorizeConfirmTaskCheck("ask-bg55"); err != nil {
+			t.Fatalf("BG55-02: unrelated corrupt record blocked unaffiliated AuthorizeConfirmTaskCheck: %v", err)
+		}
+		t.Setenv("LOOM_TASK_ID", "junk-corrupt")
+		if err := AuthorizeConfirmTaskCheck("ask-bg55"); err == nil || errors.Is(err, ErrCheckNotConfirmable) {
+			t.Fatalf("corrupt claimed LOOM_TASK_ID must fail closed, got: %v", err)
+		}
+		if _, err := ConfirmTaskCheck("ask-bg55", "true", "/bin/false"); err == nil || errors.Is(err, ErrCheckNotConfirmable) {
+			t.Fatalf("ConfirmTaskCheck with corrupt claimed LOOM_TASK_ID must fail closed, got: %v", err)
+		}
+	})
+
+	// 3) Full-autonomy callers (agent, task, task-without-run) are team-scoped;
+	// unaffiliated terminal stays unrestricted and preserves 404/409 semantics.
+	for _, caller := range []string{"agent", "task", "task-without-run", "terminal"} {
+		t.Run("team-"+caller, func(t *testing.T) {
+			dir := taskTestEnvironment(t)
+			state := os.Getenv("XDG_STATE_HOME")
+			t.Setenv("LOOM_RUN_ID", "")
+			t.Setenv("LOOM_TASK_ID", "")
+
+			orig := model.Manifest{
+				ID: "team-a-orig", WorkspaceID: "ws-a", Created: time.Now().Add(-time.Hour),
+				Profile: model.Profile{Engine: "codex"}, NativeHome: state,
+				RootSessionID: "native-a", Transcript: filepath.Join(dir, "native-a.jsonl"),
+			}
+			resumed := orig
+			resumed.ID, resumed.Resume, resumed.Created = "team-a-resumed", true, time.Now()
+			teamB := model.Manifest{
+				ID: "team-b", WorkspaceID: "ws-b", Created: time.Now(),
+				Profile: model.Profile{Engine: "codex"}, NativeHome: state,
+				RootSessionID: "native-b", Transcript: filepath.Join(dir, "native-b.jsonl"),
+			}
+			for _, m := range []model.Manifest{orig, resumed, teamB} {
+				if err := store.Create(m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pid := os.Getpid()
+			start := ProcessStart(pid)
+			switch caller {
+			case "agent":
+				if err := store.Write(resumed.ID, "runtime.json", model.Runtime{PID: pid, ProcessStart: start, Started: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+			case "task", "task-without-run":
+				callerRun := resumed.ID
+				if caller == "task-without-run" {
+					callerRun = ""
+				}
+				writeTaskFixture(t, TaskMeta{
+					ID: "caller-full", Run: callerRun, Status: TaskRunning, Autonomy: AutonomyFull,
+					Workdir: filepath.Join(dir, "caller-wd"), WriteRoot: filepath.Join(dir, "caller-wd"),
+					PID: pid, ProcessStart: start, Created: time.Now(),
+				}, "caller")
+			}
+			// Spoof env vars to team-b to prove kernel identity overrides env claims.
+			t.Setenv("LOOM_RUN_ID", teamB.ID)
+			t.Setenv("LOOM_TASK_ID", "nonexistent-claim")
+
+			binary, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("LOOM_TASK_TEST_RUNNER", "1")
+			t.Setenv("TASK_TEST_EXECUTABLE", binary)
+			runner := taskTestScript(t, filepath.Join(dir, "runner"),
+				`exec "$TASK_TEST_EXECUTABLE" -test.run='^TestTaskRunnerProcess$' -- "$@"`)
+
+			for _, targetRun := range []string{orig.ID, teamB.ID, ""} {
+				allowed := caller == "terminal" ||
+					(caller == "task-without-run" && targetRun == "") ||
+					((caller == "agent" || caller == "task") && targetRun == orig.ID)
+				tag := strings.ReplaceAll(firstNonEmpty(targetRun, "standalone"), "-", "")
+				wd := filepath.Join(dir, "wd-"+tag)
+				if err := os.MkdirAll(wd, 0700); err != nil {
+					t.Fatal(err)
+				}
+				id := "chk-" + tag
+				newFixture(t, id, targetRun, wd, "true")
+
+				authErr := AuthorizeConfirmTaskCheck(id)
+				confirmed, err := ConfirmTaskCheck(id, "true", runner)
+				if !allowed {
+					for name, gotErr := range map[string]error{"AuthorizeConfirmTaskCheck": authErr, "ConfirmTaskCheck": err} {
+						if gotErr == nil || !strings.Contains(gotErr.Error(), "caller's team") ||
+							errors.Is(gotErr, ErrCheckNotConfirmable) || control.ExitCode(gotErr) != control.CodeFailed {
+							t.Fatalf("%s(%s) caller=%s: got %v (code=%d), want caller's team failure", name, targetRun, caller, gotErr, control.ExitCode(gotErr))
+						}
+					}
+					if got := mustRead(t, id); got.CheckSpec.ConfirmedAt != nil || got.Check != nil {
+						t.Fatalf("foreign ConfirmTaskCheck mutated %s: %+v", id, got)
+					}
+				} else {
+					if authErr != nil {
+						t.Fatalf("AuthorizeConfirmTaskCheck(%s) caller=%s: %v", targetRun, caller, authErr)
+					}
+					if err != nil {
+						t.Fatalf("ConfirmTaskCheck(%s) caller=%s: %v", targetRun, caller, err)
+					}
+					awaitTaskCondition(t, func() bool {
+						m := mustRead(t, confirmed.ID)
+						return m.Check != nil && CheckSettled(m) && !taskRunnerAlive(m)
+					})
+				}
+			}
+
+			if caller == "terminal" {
+				if _, err := ConfirmTaskCheck("no-such-task", "true", runner); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unaffiliated missing task got %v, want os.ErrNotExist", err)
+				}
+			}
+		})
+	}
 }

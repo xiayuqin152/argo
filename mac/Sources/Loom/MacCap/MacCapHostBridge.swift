@@ -34,8 +34,14 @@ final class MacCapHostBridge {
             if action == "channel.open", error == nil {
                 self.transport.publishChannelStats()
             }
+        }, onRestoreErrorsChange: { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.sendMergedChannelStats()
+            self.transport.publishChannelStats()
         })
     private let session: URLSession
+    private let closeRelay: MacCapCloseRelay
+    private var sockets = BrowserSocketOwner()
     private var task: URLSessionWebSocketTask?
     private var generation = 0
     private let recovery: HostStreamRecovery
@@ -64,6 +70,7 @@ final class MacCapHostBridge {
     /// Capabilities whose first 「一直允许」 call was announced (PM-07).
     private var firstUse = MacCapFirstUse()
     private var simulatorOwner = UUID().uuidString
+    private var lastTransportStats: [MacCapChannelStats] = []
     private var lastSentStats: [MacCapChannelStats]?
 
     init(hostID: UUID, hostName: String, port: Int, token: String,
@@ -80,7 +87,10 @@ final class MacCapHostBridge {
         config.connectionProxyDictionary = [:]
         config.httpCookieStorage = nil
         config.urlCache = nil
-        session = URLSession(configuration: config)
+        let relay = MacCapCloseRelay()
+        self.closeRelay = relay
+        self.session = URLSession(configuration: config, delegate: relay, delegateQueue: nil)
+        relay.owner = self
         recovery.onExternalRestart = { [weak self] in
             Task { @MainActor in self?.restartAfterExternalEvent() }
         }
@@ -105,14 +115,22 @@ final class MacCapHostBridge {
     }
 
     private func pushChannelStats(_ stats: [MacCapChannelStats]) {
+        lastTransportStats = stats
+        sendMergedChannelStats()
+    }
+
+    private func sendMergedChannelStats() {
         guard !stopped, task != nil else { return }
-        guard stats != lastSentStats else { return }
-        lastSentStats = stats
-        send(["type": "channel-stats", "channels": stats.map(\.json)])
+        let merged = MacCapChannelStats.merge(transport: lastTransportStats, restoreErrors: channels.restoreErrors)
+        guard merged != lastSentStats else { return }
+        lastSentStats = merged
+        send(["type": "channel-stats", "channels": merged.map(\.json)])
     }
 
     func stop(forTermination: Bool = false) {
+        guard !stopped else { return }
         stopped = true
+        sockets.clear()
         recovery.pause()
         transport.observeChannelStats(nil)
         generation += 1
@@ -120,6 +138,8 @@ final class MacCapHostBridge {
         pingTimer = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
+        lastTransportStats = []
+        lastSentStats = nil
         abortAll("Argo 与远程的连接已断开", closeChannels: !forTermination)
         clearRequestTracking()
         center.endSession(hostID)
@@ -235,10 +255,13 @@ final class MacCapHostBridge {
         if live {
             connect()
         } else {
+            sockets.clear()
             recovery.pause()
             generation += 1
             pingTimer?.invalidate(); pingTimer = nil
             task?.cancel(with: .goingAway, reason: nil); task = nil
+            lastTransportStats = []
+            lastSentStats = nil
             abortAll("远程连接中断")
             clearRequestTracking()
             center.endSession(hostID)
@@ -267,8 +290,10 @@ final class MacCapHostBridge {
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = MacCapLimits.maxFrame
         self.task = task
+        self.lastTransportStats = []
         self.lastSentStats = nil
         task.resume()
+        sockets.begin(generation: gen, taskIdentifier: task.taskIdentifier)
         send(["type": "status", "ops": MacCapOp.hostNames, "state": center.stateJSON(hostID)])
         transport.publishChannelStats()
         receive(task, gen)
@@ -284,20 +309,22 @@ final class MacCapHostBridge {
     private func ping(_ gen: Int) {
         guard gen == generation, let task else { return }
         task.sendPing { [weak self] error in
+            let code = task.closeCode == .invalid ? nil : task.closeCode.rawValue
             Task { @MainActor in
                 guard let self, gen == self.generation else { return }
-                if error != nil { self.dropped(gen) } else { self.recovery.validated() }
+                if error != nil { self.dropped(gen, code: code) } else { self.recovery.validated() }
             }
         }
     }
 
     private func receive(_ task: URLSessionWebSocketTask, _ gen: Int) {
         task.receive { [weak self] result in
+            let code = task.closeCode == .invalid ? nil : task.closeCode.rawValue
             Task { @MainActor in
                 guard let self, gen == self.generation else { return }
                 switch result {
                 case .failure:
-                    self.dropped(gen)
+                    self.dropped(gen, code: code)
                 case .success(let message):
                     self.recovery.validated()
                     if case .string(let text) = message { self.handle(text) }
@@ -307,12 +334,37 @@ final class MacCapHostBridge {
         }
     }
 
-    private func dropped(_ gen: Int) {
+    /// Called by the URLSession WebSocket delegate. Close 4000 must stop even
+    /// when the preceding `replaced` JSON frame never reached this process or
+    /// an outbound send/ping failed first.
+    fileprivate func socketClosed(code: Int, taskIdentifier: Int) {
+        guard !stopped else { return }
+        if BrowserReconnectPolicy.isPermanentClose(code) {
+            if sockets.ownsPermanentClose(taskIdentifier: taskIdentifier) {
+                stop()
+            }
+            return
+        }
+        guard let owned = sockets.current, owned.taskIdentifier == taskIdentifier,
+              owned.generation == generation, let current = task,
+              current.taskIdentifier == taskIdentifier else { return }
+        dropped(generation, code: code)
+    }
+
+    private func dropped(_ gen: Int, code: Int? = nil) {
         guard gen == generation, !stopped else { return }
+        let taskCode = task.flatMap { $0.closeCode == .invalid ? nil : $0.closeCode.rawValue }
+        if BrowserReconnectPolicy.isPermanentClose(code) || BrowserReconnectPolicy.isPermanentClose(taskCode) {
+            stop()
+            return
+        }
         generation += 1
+        sockets.dropCurrent()
         pingTimer?.invalidate(); pingTimer = nil
         task?.cancel(with: .abnormalClosure, reason: nil)
         task = nil
+        lastTransportStats = []
+        lastSentStats = nil
         abortAll("连接中断")
         clearRequestTracking()
         center.endSession(hostID)
@@ -337,7 +389,8 @@ final class MacCapHostBridge {
         let gen = generation
         task.send(.string(text)) { [weak self] error in
             guard error != nil else { return }
-            Task { @MainActor in self?.dropped(gen) }
+            let code = task.closeCode == .invalid ? nil : task.closeCode.rawValue
+            Task { @MainActor in self?.dropped(gen, code: code) }
         }
     }
 
@@ -839,6 +892,23 @@ final class MacCapHostBridge {
         case "tree": return "读取界面"
         case "screenshot": return "截取窗口"
         default: return "操作界面（\(op)）"
+        }
+    }
+}
+
+/// URLSession delegate that turns the transport close code into the MacCap
+/// bridge callback on the main actor. A weak owner avoids a session/self
+/// retain cycle.
+private final class MacCapCloseRelay: NSObject, URLSessionWebSocketDelegate {
+    weak var owner: MacCapHostBridge?
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+                    reason: Data?) {
+        let code = closeCode.rawValue
+        let taskIdentifier = webSocketTask.taskIdentifier
+        Task { @MainActor [weak owner] in
+            owner?.socketClosed(code: code, taskIdentifier: taskIdentifier)
         }
     }
 }

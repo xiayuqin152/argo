@@ -172,12 +172,42 @@ func checkProcess(t TaskMeta, command string) (*exec.Cmd, error) {
 // command shown is not the task's, or the checkout is busy again.
 var ErrCheckNotConfirmable = errors.New("这个复核现在不能确认运行")
 
+// AuthorizeConfirmTaskCheck verifies read-only that the calling process has
+// both the autonomy capability (D76) and team authorization to inspect and
+// confirm task id's awaiting default check without converging or mutating it.
+func AuthorizeConfirmTaskCheck(id string) error {
+	_, err := authorizeConfirmTaskCheckReadOnly(id)
+	return err
+}
+
+func authorizeConfirmTaskCheckReadOnly(id string) (taskTeamAuth, error) {
+	cap, err := callerTaskCapReadOnly()
+	if err != nil {
+		return taskTeamAuth{}, err
+	}
+	if err := checkCallerConfirmCheck(cap); err != nil {
+		return taskTeamAuth{}, err
+	}
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return taskTeamAuth{}, err
+	}
+	if _, err := auth.authorizeTaskReadOnly(id); err != nil {
+		return taskTeamAuth{}, err
+	}
+	return auth, nil
+}
+
 // ConfirmTaskCheck records the user's confirmation of a check that awaits it
 // (D76) and starts it as the user in a detached `loomd task _check <id>`,
 // which becomes the task's runner for CheckSettled. command is the one the
 // user was shown; it must still be the task's. The checkout must be idle: a
 // continuation started after the dialog opened would share it.
 func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
+	auth, err := authorizeConfirmTaskCheckReadOnly(id)
+	if err != nil {
+		return TaskMeta{}, err
+	}
 	dir, err := taskDir(id)
 	if err != nil {
 		return TaskMeta{}, err
@@ -187,6 +217,9 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 	}
 	first, err := ReadTask(id)
 	if err != nil {
+		return TaskMeta{}, err
+	}
+	if err := auth.authorizeRun("task", id, first.Run); err != nil {
 		return TaskMeta{}, err
 	}
 	// Follow the global lock hierarchy (LockWorktreeMutation -> withQueueLock
@@ -203,7 +236,7 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 	err = withQueueLock(func() error {
 		var tasks []TaskMeta
 		scanned := false
-		if pre, preErr := ReadTask(id); preErr == nil && confirmTargetBasicOK(pre, command, lockTarget, lockKey) {
+		if pre, preErr := ReadTask(id); preErr == nil && auth.authorizeRun("task", id, pre.Run) == nil && confirmTargetBasicOK(pre, command, lockTarget, lockKey) {
 			// An unrelated unreadable record must not block every confirmation;
 			// reconcile overlapping non-ended tasks here under LockWorktreeMutationKey
 			// and withQueueLock BEFORE acquiring withTaskLock(id) so withTaskLock(o.ID)
@@ -238,6 +271,9 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 		return withTaskLock(id, func() error {
 			t, err := ReadTask(id)
 			if err != nil {
+				return err
+			}
+			if err := auth.authorizeRun("task", id, t.Run); err != nil {
 				return err
 			}
 			switch {

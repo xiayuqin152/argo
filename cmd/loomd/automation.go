@@ -49,17 +49,29 @@ func newAutomation(f *features, ws *workspace.Store, exe string) (*automation.Se
 // of its name. Native terminal members have no role.
 type taskRoles struct{}
 
-func (taskRoles) ForAgent(_ context.Context, run, member string) (automation.Role, error) {
+func (taskRoles) ForAgent(ctx context.Context, run, member string) (automation.Role, error) {
 	id, ok := strings.CutPrefix(member, "task:")
 	if !ok {
 		return automation.Role{}, nil
 	}
-	t, err := providers.ReadTask(id)
+	t, err := providers.ReadTaskReadOnly(id)
 	if err != nil {
 		return automation.Role{}, err
 	}
-	if t.Run != run {
+	if run == "" || t.Run == "" {
 		return automation.Role{}, fmt.Errorf("任务 %s 不属于 %s", id, run)
+	}
+	if t.Run != run {
+		if err := ctx.Err(); err != nil {
+			return automation.Role{}, err
+		}
+		runs, _, err := providers.WorkspaceTeamRuns(ctx, run, "")
+		if err != nil {
+			return automation.Role{}, err
+		}
+		if !runs[t.Run] {
+			return automation.Role{}, fmt.Errorf("任务 %s 不属于 %s", id, run)
+		}
 	}
 	return automation.Role{Name: strings.ToLower(t.Role), CLI: t.CLI, ReadOnly: t.Autonomy == providers.AutonomyReadonly}, nil
 }
@@ -158,7 +170,7 @@ func (n nativeAutomationAgents) SubscribeAgents(ctx context.Context) (<-chan aut
 					ev := automation.AgentEvent{Run: view.Manifest.ID, Member: a.ID, WS: view.Manifest.WorkspaceID, CWD: view.Manifest.CWD, CLI: view.Manifest.Profile.Command,
 						Status: string(a.Status), At: a.StatusAt, Started: a.Started, Interrupted: a.Interrupted, Initial: view.Initial || a.StatusAt.Before(started)}
 					if strings.HasPrefix(a.ID, "task:") {
-						meta, err := providers.ReadTask(strings.TrimPrefix(a.ID, "task:"))
+						meta, err := providers.ReadTaskReadOnly(strings.TrimPrefix(a.ID, "task:"))
 						if err != nil {
 							select {
 							case out <- automation.AgentEvent{Error: fmt.Errorf("读取任务 %s：%w", a.ID, err)}:
@@ -208,7 +220,7 @@ func taskChain(t providers.TaskMeta) (string, error) {
 		if prev == "" {
 			return providers.TaskMemberID(t.ID), nil
 		}
-		next, err := providers.ReadTask(prev)
+		next, err := providers.ReadTaskReadOnly(prev)
 		if err != nil {
 			return "", err
 		}

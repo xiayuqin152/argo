@@ -2,13 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/automation"
 	"loom/internal/server"
 	"loom/internal/workspace"
@@ -279,5 +284,255 @@ func TestAutomationOwnerSkipsMissingOrNonWorktreeUnrelatedAgentCWD(t *testing.T)
 		if _, err := ownerInSnapshots(context.Background(), repo, branch, permViews); err == nil {
 			t.Fatal("permission error on CWD must fail closed, not be swallowed")
 		}
+	}
+}
+
+type stubReviewChanges struct{ cs automation.ChangeSet }
+
+func (s stubReviewChanges) Changes(context.Context, automation.AgentEvent) (automation.ChangeSet, error) {
+	return s.cs, nil
+}
+
+type stubReviewer struct {
+	reqs []automation.ReviewRequest
+}
+
+func (r *stubReviewer) Review(_ context.Context, req automation.ReviewRequest) (automation.ReviewResult, error) {
+	r.reqs = append(r.reqs, req)
+	return automation.ReviewResult{TaskID: "rev-1", Findings: []automation.Finding{}}, nil
+}
+
+type stubNotes struct{}
+
+func (stubNotes) CreateFinding(context.Context, automation.FindingNote) (string, error) {
+	return "note-1", nil
+}
+
+type stubDelivery struct{ delivered []string }
+
+func (d *stubDelivery) Deliver(_ context.Context, run, _ string, _ automation.Origin) error {
+	d.delivered = append(d.delivered, run)
+	return nil
+}
+
+type stubRolesWithReviewer struct{ taskRoles }
+
+func (stubRolesWithReviewer) Reviewer(context.Context) (automation.Role, error) {
+	return automation.Role{Name: "reviewer", CLI: "codex", ReadOnly: true}, nil
+}
+
+type stubAgentSource struct{}
+
+func (stubAgentSource) SubscribeAgents(ctx context.Context) (<-chan automation.AgentEvent, error) {
+	ch := make(chan automation.AgentEvent)
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch, nil
+}
+
+// Regression for automation-foragent-exact-run-breaks-resumed-teams:
+// taskRoles.ForAgent must recognize team membership across resumed Lead runs
+// (explicit TeamID and historical session resume) so pre-resume tasks and their
+// send/--again continuations complete automated cross-review without error
+// notices, while rejecting standalone tasks, empty runs, forks, foreign
+// workspaces/engines, and corrupt bindings.
+func TestTaskRolesForAgentResumedTeamsAndHandleAgent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "runtime"))
+
+	nativeA := filepath.Join(base, "native-a")
+	if err := os.MkdirAll(nativeA, 0700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	runA := model.Manifest{
+		ID: "run-a", WorkspaceID: "ws-a", Created: now.Add(-2 * time.Hour),
+		Profile: model.Profile{Engine: "claude", Command: "claude"}, NativeHome: nativeA,
+		RootSessionID: "sess-a", Transcript: filepath.Join(nativeA, "sess-a.jsonl"),
+	}
+	runBExplicit := model.Manifest{
+		ID: "run-b-explicit", WorkspaceID: "ws-a", Created: now.Add(-time.Hour),
+		Profile: model.Profile{Engine: "claude", Command: "claude"}, NativeHome: nativeA,
+		Resume: true, TeamID: runA.ID,
+		RootSessionID: "sess-a", Transcript: filepath.Join(nativeA, "sess-a.jsonl"),
+	}
+	runCHist := model.Manifest{
+		ID: "run-c-hist", WorkspaceID: "ws-a", Created: now.Add(-30 * time.Minute),
+		Profile: model.Profile{Engine: "claude", Command: "claude"}, NativeHome: nativeA,
+		Resume: true,
+		RootSessionID: "sess-a", Transcript: filepath.Join(nativeA, "sess-a.jsonl"),
+	}
+	runFork := model.Manifest{
+		ID: "run-fork", WorkspaceID: "ws-a", Created: now,
+		Profile: model.Profile{Engine: "claude", Command: "claude"}, NativeHome: nativeA,
+		Resume: false,
+		RootSessionID: "sess-a", Transcript: filepath.Join(nativeA, "sess-a.jsonl"),
+	}
+	runOtherWS := model.Manifest{
+		ID: "run-other-ws", WorkspaceID: "ws-b", Created: now,
+		Profile: model.Profile{Engine: "claude", Command: "claude"}, NativeHome: nativeA,
+		Resume: true, TeamID: runA.ID,
+		RootSessionID: "sess-a", Transcript: filepath.Join(nativeA, "sess-a.jsonl"),
+	}
+	runOtherEng := model.Manifest{
+		ID: "run-other-eng", WorkspaceID: "ws-a", Created: now,
+		Profile: model.Profile{Engine: "codex", Command: "codex"}, NativeHome: nativeA,
+		Resume: true, TeamID: runA.ID,
+		RootSessionID: "sess-a", Transcript: filepath.Join(nativeA, "sess-a.jsonl"),
+	}
+	runCorrupt := model.Manifest{
+		ID: "run-corrupt", WorkspaceID: "ws-a", Created: now,
+		Profile: model.Profile{Engine: "claude", Command: "claude"}, NativeHome: nativeA,
+		Resume: true, TeamID: runA.ID,
+	}
+	for _, m := range []model.Manifest{runA, runBExplicit, runCHist, runFork, runOtherWS, runOtherEng, runCorrupt} {
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Corrupt binding.json on runCorrupt so TeamRuns fails closed for it.
+	corruptDir, err := store.Dir(runCorrupt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "binding.json"), []byte("{not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTask := func(m providers.TaskMeta) {
+		t.Helper()
+		dir := filepath.Join(tasksDir, m.ID)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(struct {
+			Version int `json:"version"`
+			providers.TaskMeta
+		}{Version: 2, TaskMeta: m})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "meta.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTask(providers.TaskMeta{ID: "t-coder", Run: runA.ID, Role: "coder", CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyFull, Status: providers.TaskDone})
+	writeTask(providers.TaskMeta{ID: "t-cont", Prev: "t-coder", Run: runA.ID, Role: "coder", CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyFull, Status: providers.TaskDone})
+	writeTask(providers.TaskMeta{ID: "t-scout", Run: runA.ID, Role: "scout", CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyReadonly, Status: providers.TaskDone})
+	writeTask(providers.TaskMeta{ID: "t-standalone", Run: "", Role: "coder", CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyFull, Status: providers.TaskDone})
+	writeTask(providers.TaskMeta{ID: "t-fork", Run: runFork.ID, Role: "coder", CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyFull, Status: providers.TaskDone})
+	writeTask(providers.TaskMeta{ID: "t-other-ws", Run: runOtherWS.ID, Role: "coder", CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyFull, Status: providers.TaskDone})
+	writeTask(providers.TaskMeta{ID: "t-other-eng", Run: runOtherEng.ID, Role: "coder", CLI: "codex", Engine: "codex", Autonomy: providers.AutonomyFull, Status: providers.TaskDone})
+
+	ctx := context.Background()
+	roles := taskRoles{}
+
+	// Native terminal member returns empty role, nil err.
+	if r, err := roles.ForAgent(ctx, runBExplicit.ID, "lead"); err != nil || r != (automation.Role{}) {
+		t.Fatalf("non-task member: (%+v, %v)", r, err)
+	}
+	// Exact match (fast path), explicit resume, continued round, non-coder, and historical resume succeed.
+	for _, tc := range []struct {
+		run, member, wantName string
+		wantRO                bool
+	}{
+		{runA.ID, "task:t-coder", "coder", false},
+		{runBExplicit.ID, "task:t-coder", "coder", false},
+		{runBExplicit.ID, "task:t-cont", "coder", false},
+		{runBExplicit.ID, "task:t-scout", "scout", true},
+		{runCHist.ID, "task:t-coder", "coder", false},
+	} {
+		got, err := roles.ForAgent(ctx, tc.run, tc.member)
+		if err != nil || got.Name != tc.wantName || got.ReadOnly != tc.wantRO {
+			t.Fatalf("ForAgent(%q, %q) = (%+v, %v), want name=%q ro=%v", tc.run, tc.member, got, err, tc.wantName, tc.wantRO)
+		}
+	}
+	// Standalone, empty run, fork, foreign workspace, foreign engine, and corrupt binding are rejected.
+	for _, tc := range []struct{ run, member string }{
+		{"", "task:t-standalone"},
+		{"", "task:t-coder"},
+		{runBExplicit.ID, "task:t-standalone"},
+		{runBExplicit.ID, "task:t-fork"},
+		{runBExplicit.ID, "task:t-other-ws"},
+		{runBExplicit.ID, "task:t-other-eng"},
+		{runCorrupt.ID, "task:t-coder"},
+	} {
+		if got, err := roles.ForAgent(ctx, tc.run, tc.member); err == nil {
+			t.Fatalf("ForAgent(%q, %q) unexpectedly succeeded: %+v", tc.run, tc.member, got)
+		}
+	}
+	// Cancelled context fails closed on cross-run team lookup.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := roles.ForAgent(canceled, runBExplicit.ID, "task:t-coder"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ForAgent with canceled ctx got %v, want context.Canceled", err)
+	}
+
+	// End-to-end HandleAgent on resumed Lead runBExplicit:
+	// pre-resume continued coder task succeeds cross-review targeting runBExplicit,
+	// and pre-resume non-coder task with file edits emits zero errors/notices.
+	rev := &stubReviewer{}
+	del := &stubDelivery{}
+	svc, err := automation.New(automation.Options{
+		Agents: stubAgentSource{},
+		Roles:  stubRolesWithReviewer{},
+		Changes: stubReviewChanges{cs: automation.ChangeSet{
+			Repo: base, Branch: "feat/x", Base: "abc", Revision: "def",
+			Patch: "+hello\n", Paths: []string{"main.go"},
+		}},
+		Reviewer: rev,
+		Notes:    stubNotes{},
+		Delivery: del,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Start()
+	t.Cleanup(svc.Close)
+	on := true
+	if _, err := svc.UpdateSettings(automation.SettingsPatch{CrossReview: &on}); err != nil {
+		t.Fatal(err)
+	}
+	// Non-coder task from runA completing under resumed runBExplicit must not emit errors.
+	if err := svc.HandleAgent(ctx, automation.AgentEvent{
+		Run: runBExplicit.ID, Member: "task:t-scout", Chain: "task:t-scout",
+		WS: "ws-a", CWD: base, CLI: "claude", Status: "done",
+		At: now, Started: now.Add(-time.Minute), Paths: []string{"notes.md"},
+	}); err != nil {
+		t.Fatalf("HandleAgent(non-coder) returned error: %v", err)
+	}
+	if len(rev.reqs) != 0 {
+		t.Fatalf("non-coder triggered review: %+v", rev.reqs)
+	}
+	if notices := svc.Status().Notices; len(notices) != 0 {
+		t.Fatalf("non-coder emitted error notices: %+v", notices)
+	}
+	// Continued coder task from runA completing under resumed runBExplicit triggers review targeting runBExplicit.
+	if err := svc.HandleAgent(ctx, automation.AgentEvent{
+		Run: runBExplicit.ID, Member: "task:t-cont", Chain: "task:t-coder",
+		WS: "ws-a", CWD: base, CLI: "claude", Status: "done",
+		At: now.Add(time.Second), Started: now.Add(-time.Minute), Paths: []string{"main.go"},
+	}); err != nil {
+		t.Fatalf("HandleAgent(resumed coder) returned error: %v", err)
+	}
+	if len(rev.reqs) != 1 || rev.reqs[0].Agent.Run != runBExplicit.ID {
+		t.Fatalf("expected 1 review targeting resumed run %s, got %+v", runBExplicit.ID, rev.reqs)
+	}
+	notices := svc.Status().Notices
+	if len(notices) != 1 || notices[0].Level != "info" || notices[0].Kind != "review" {
+		t.Fatalf("resumed team cross-review notices = %+v, want single info review notice", notices)
 	}
 }

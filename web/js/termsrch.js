@@ -228,8 +228,14 @@ class TerminalSearchBar {
   }
 }
 
+const centerOccluded = () => typeof document !== 'undefined' && (
+  !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+  || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+);
+
 export function openTerminalSearch(pane) {
   if (!pane?.term || !pane.searchAddon) return false;
+  if (!pane.floating && centerOccluded()) return false;
   if (bar?.pane === pane) {
     const value = selectionQuery(pane, bar.state.regex);
     if (!value) { bar.input.focus(); return true; }
@@ -311,7 +317,11 @@ function closeOverlay(restore = true) {
   overlay = null;
   o.clear?.();
   o.el.remove();
-  if (restore) env?.focusedPane?.()?.focus?.();
+  if (restore) {
+    const fp = env?.focusedPane?.();
+    if (centerOccluded() && !fp?.floating) o.prev?.focus?.();
+    else fp?.focus?.();
+  }
 }
 
 // A group's full result (FT168-01 「显示全部」) is capped like any search.
@@ -707,7 +717,8 @@ export function openWorkspaceSearch(query = '') {
     document.removeEventListener('keydown', onKey, true);
     unbindIme();
   };
-  overlay = { el: back, input, clear, state, focus };
+  const prev = typeof document !== 'undefined' ? document.activeElement : null;
+  overlay = { el: back, input, clear, state, focus, prev };
   paintScope();
   input.focus();
   paint();
@@ -775,6 +786,15 @@ async function jumpToMatch(group, match, state, { focus, intent, valid, signal }
       if (!pane) return no(CLOSED);
     }
     if (!current()) return no(CANCELLED);
+    if (typeof centerOccluded === 'function' && centerOccluded()) {
+      const [{ settingsOpen, closeSettings }, { overviewOpen, closeOverview }] = await Promise.all([
+        import('./settings.js'),
+        import('./overview.js'),
+      ]);
+      if (!current()) return no(CANCELLED);
+      if (settingsOpen()) closeSettings({ focus: false });
+      if (overviewOpen()) closeOverview();
+    }
     if (!env.revealPane(pane.key, { focus: true, intent, valid: current })) return no(CLOSED);
     if (!(await waitFor(() => !current() || live(), 4000))) return no('终端回放还没完成，稍后再试');
     if (!current()) return no(CANCELLED);
@@ -844,7 +864,7 @@ export function installTermSearch(e) {
   // terminal-only wording of the same search.
   register('terminalSearch', {
     title: '在当前终端中搜索', icon: 'search', category: '终端',
-    enabled: () => { const p = e.focusedPane?.(); return !!p?.term && !!p?.searchAddon; },
+    enabled: () => { const p = e.focusedPane?.(); return !!p?.term && !!p?.searchAddon && (p.floating ? (e.isActivePane ? e.isActivePane(p) : true) : !centerOccluded()); },
     run: () => {
       const pane = e.focusedPane?.();
       return pane ? openTerminalSearch(pane) : false;

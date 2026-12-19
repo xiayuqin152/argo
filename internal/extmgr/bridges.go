@@ -479,32 +479,88 @@ func (m *Manager) ScrubTitle(s string) string {
 }
 
 // WorktreeProtection implements server's worktreeProtector interface across all
-// extensions declaring worktree_protection.
+// extensions declaring worktree_protection. It fails closed: if any declaring
+// extension is not ready/running, fails IPC, returns HTTP >=400, or omits a
+// requested path, a non-empty Error is recorded on every affected path.
 func (m *Manager) WorktreeProtection(ctx context.Context, paths []string) map[string]worktrees.Protection {
 	out := make(map[string]worktrees.Protection, len(paths))
+	unique := make([]string, 0, len(paths))
 	for _, p := range paths {
-		out[p] = worktrees.Protection{}
+		if _, seen := out[p]; !seen {
+			out[p] = worktrees.Protection{}
+			unique = append(unique, p)
+		}
 	}
+	if m == nil || len(unique) == 0 {
+		return out
+	}
+	var targets []*Extension
 	for _, ext := range m.Extensions() {
-		if !ext.Manifest.Contributes.WorktreeProtection {
-			continue
+		if ext.Manifest.Contributes.WorktreeProtection {
+			targets = append(targets, ext)
+		}
+	}
+	if len(targets) == 0 {
+		return out
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	needWait := false
+	for _, ext := range targets {
+		if _, ok := ext.runningClient(); !ok {
+			needWait = true
+			break
+		}
+	}
+	var waitErr error
+	if needWait {
+		waitErr = m.WaitReady(ctx)
+	}
+	appendErr := func(p, msg string) {
+		msg = model.OneLine(msg)
+		if msg == "" {
+			return
+		}
+		cur := out[p]
+		if cur.Error != "" {
+			cur.Error += "；"
+		}
+		cur.Error += msg
+		out[p] = cur
+	}
+	for _, ext := range targets {
+		if waitErr != nil {
+			if _, ok := ext.runningClient(); !ok {
+				msg := fmt.Sprintf("无法从扩展 %s 读取工作树保护状态：%v", ext.Manifest.ID, waitErr)
+				for _, p := range unique {
+					appendErr(p, msg)
+				}
+				continue
+			}
 		}
 		var resp struct {
 			Worktrees map[string]worktrees.Protection `json:"worktrees"`
 		}
-		if err := ext.callJSON(ctx, http.MethodPost, "/_ext/worktree/protection", map[string]any{"paths": paths}, &resp); err != nil {
+		if err := ext.callJSON(ctx, http.MethodPost, "/_ext/worktree/protection", map[string]any{"paths": unique}, &resp); err != nil {
+			msg := fmt.Sprintf("无法从扩展 %s 读取工作树保护状态：%v", ext.Manifest.ID, err)
+			for _, p := range unique {
+				appendErr(p, msg)
+			}
 			continue
 		}
-		for p, got := range resp.Worktrees {
+		for _, p := range unique {
+			got, ok := resp.Worktrees[p]
+			if !ok {
+				appendErr(p, fmt.Sprintf("扩展 %s 未返回工作树保护状态", ext.Manifest.ID))
+				continue
+			}
 			cur := out[p]
 			cur.Reasons = append(cur.Reasons, got.Reasons...)
-			if got.Error != "" {
-				if cur.Error != "" {
-					cur.Error += "；"
-				}
-				cur.Error += got.Error
-			}
 			out[p] = cur
+			if got.Error != "" {
+				appendErr(p, got.Error)
+			}
 		}
 	}
 	return out
@@ -963,17 +1019,32 @@ func mapMRError(kind, msg string) error {
 	case "no_mr":
 		return review.ErrNoMR
 	case "invalid":
+		if msg == "" {
+			return review.ErrInvalid
+		}
 		return fmt.Errorf("%w: %s", review.ErrInvalid, msg)
 	case "unavailable":
+		if msg == "" {
+			return review.ErrBackendUnavailable
+		}
 		return fmt.Errorf("%w: %s", review.ErrBackendUnavailable, msg)
 	case "not_logged_in":
 		return review.ErrNotLoggedIn
 	case "identity_changed":
 		return review.ErrIdentityChanged
 	case "failed":
+		if msg == "" {
+			return review.ErrBackendFailed
+		}
 		return fmt.Errorf("%w: %s", review.ErrBackendFailed, msg)
 	default:
-		return errors.New(msg)
+		if msg != "" {
+			return errors.New(msg)
+		}
+		if kind != "" {
+			return fmt.Errorf("%w: %s", review.ErrBackendFailed, kind)
+		}
+		return review.ErrBackendFailed
 	}
 }
 
@@ -983,22 +1054,31 @@ type mrEnvelope struct {
 	Kind  string `json:"kind"`
 }
 
-func (e *mrEnvelope) mrError() (string, string) {
-	return e.Kind, e.Error
+func (e *mrEnvelope) mrStatus() (bool, string, string) {
+	return e.OK, e.Kind, e.Error
 }
 
 type mrResponse interface {
-	mrError() (kind, msg string)
+	mrStatus() (ok bool, kind, msg string)
 }
 
 func (b *extMRBackend) rpc(ctx context.Context, payload any, out mrResponse) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ext := b.ext()
 	if ext == nil {
 		return review.ErrNoMR
 	}
 	client, ok := ext.runningClient()
 	if !ok {
-		return review.ErrNoMR
+		if err := b.m.WaitReady(ctx); err != nil {
+			return fmt.Errorf("%w: %v", review.ErrBackendUnavailable, err)
+		}
+		client, ok = ext.runningClient()
+		if !ok {
+			return fmt.Errorf("%w: extension %s is not running", review.ErrBackendUnavailable, ext.Manifest.ID)
+		}
 	}
 	rawReq, err := json.Marshal(payload)
 	if err != nil {
@@ -1023,10 +1103,28 @@ func (b *extMRBackend) rpc(ctx context.Context, payload any, out mrResponse) err
 		out = &env
 	}
 	unmarshalErr := json.Unmarshal(raw, out)
-	if kind, msg := out.mrError(); msg != "" {
+	respOK, kind, msg := out.mrStatus()
+	if msg != "" || kind != "" {
 		return mapMRError(kind, msg)
 	}
-	return unmarshalErr
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		sentinel := review.ErrBackendFailed
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			sentinel = review.ErrBackendUnavailable
+		}
+		if snippet := model.OneLineBounded(string(raw), 200); snippet != "" {
+			return fmt.Errorf("%w: extension HTTP %d: %s", sentinel, resp.StatusCode, snippet)
+		}
+		return fmt.Errorf("%w: extension HTTP %d", sentinel, resp.StatusCode)
+	}
+	if unmarshalErr != nil {
+		return unmarshalErr
+	}
+	if !respOK {
+		return fmt.Errorf("%w: extension MR RPC returned ok=false", review.ErrBackendFailed)
+	}
+	return nil
 }
 
 func (b *extMRBackend) rpcRaw(ctx context.Context, payload any) (json.RawMessage, error) {

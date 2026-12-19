@@ -1,7 +1,7 @@
 import { EditorState, EditorView, TextSelection, Plugin, Decoration, DecorationSet, history, undo, redo, keymap, baseKeymap, setBlockType, toggleMark, wrapInList, splitListItem, liftListItem, sinkListItem, tableEditing, addRowAfter, deleteRow, addColumnAfter, deleteColumn, deleteTable, goToNextCell, exitCode, katex } from '../vendor/rich-markdown/rich-markdown.mjs';
 import { parseRichMarkdown, richSchema as schema, safeDestination } from './rich-markdown-model.js';
-import { h } from './util.js';
-import { promptDialog, toast } from './ui.js';
+import { bus, h } from './util.js';
+import { promptDialog, toast, registerDialog, menuOpen } from './ui.js';
 import { clientFor, pageHostID } from './host-client.js';
 import { ensureMediaKey, mediaURL, retryImageWithMediaKey } from './page-key.js';
 
@@ -162,8 +162,15 @@ export class RichMarkdownEditor {
         },
       },
     });
-    this.outside = (e) => { if (this.menu && !this.menu.contains(e.target) && (!this.slash || !this.view.dom.contains(e.target))) this.closeMenu(); };
+    this.outside = (e) => {
+      if ((this.menuDialog && !this.menuDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen())) return;
+      if (this.menu && !this.menu.contains(e.target) && (!this.slash || !this.view.dom.contains(e.target))) this.closeMenu();
+    };
     document.addEventListener('pointerdown', this.outside);
+    this.offHost = typeof bus?.on === 'function' ? bus.on('host', () => this.closeMenu()) : null;
+    this.offWorkspace = typeof bus?.on === 'function' ? bus.on('workspace', () => this.closeMenu()) : null;
+    this.onWindowBlur = () => this.closeMenu();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('blur', this.onWindowBlur);
     this.themeObserver = new MutationObserver(() => {
       if (this.isDead()) return;
       // Rebuild node previews for a theme change without changing the document.
@@ -242,12 +249,25 @@ export class RichMarkdownEditor {
     this.openMenu(commands, rect, true);
   }
   openMenu(commands, rect, slash) {
+    if (this.isDead()) return;
     this.menu?.remove(); if (!slash) this.slash = null;
     this.menuCommands = commands; this.menuIndex = 0;
     this.menu = h('div.rmd-menu', { role: 'menu', 'aria-label': slash ? '插入 Markdown 块' : '表格行列操作', 'data-native-overlay': true, onkeydown: (e) => this.menuKey(e) });
     for (const [i, cmd] of commands.entries()) this.menu.append(h('button', { type: 'button', role: 'menuitem', tabindex: '-1', onmousedown: (e) => e.preventDefault(), onmouseenter: () => { this.menuIndex = i; this.highlightMenu(); }, onclick: () => this.pickMenu() }, cmd.label));
     if (!commands.length) this.menu.append(h('span', '没有匹配的块'));
-    document.body.append(this.menu);
+    (document.getElementById('overlays') || document.body).append(this.menu);
+    if (!this.menuDialog && typeof registerDialog === 'function') {
+      this.menuDialog = registerDialog({
+        close: () => this.closeMenu(),
+        onShortcut: (id) => {
+          if (id === 'closeTab') {
+            const restore = !!this.menu?.contains?.(document.activeElement) || !this.slash;
+            this.closeMenu();
+            if (restore && !this.isDead()) this.view.focus();
+          }
+        },
+      });
+    }
     this.menu.style.left = Math.max(8, Math.min(rect.left, innerWidth - 240)) + 'px';
     this.menu.style.top = Math.max(8, Math.min(rect.bottom + 4, innerHeight - this.menu.offsetHeight - 8)) + 'px';
     this.highlightMenu();
@@ -267,7 +287,7 @@ export class RichMarkdownEditor {
     if (!this.isDead() && typeof res?.then !== 'function') this.view.focus();
   }
   menuKey(e) {
-    if (!this.menu || e?.isComposing || e?.keyCode === 229) return false;
+    if (!this.menu || (this.menuDialog && !this.menuDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || e?.isComposing || e?.keyCode === 229) return false;
     if (e.key === 'Escape') { this.closeMenu(); if (!this.isDead()) this.view.focus(); }
     else if (e.key === 'Enter') this.pickMenu();
     else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -275,13 +295,15 @@ export class RichMarkdownEditor {
     } else return false;
     e.preventDefault(); e.stopPropagation(); return true;
   }
-  closeMenu() { clearTimeout(this.slashTimer); this.slashTimer = 0; this.menu?.remove(); this.menu = null; this.slash = null; }
+  closeMenu() { clearTimeout(this.slashTimer); this.slashTimer = 0; const d = this.menuDialog; this.menuDialog = null; d?.remove(); this.menu?.remove(); this.menu = null; this.slash = null; }
   highlight(query) { if (this.isDead()) return; this.query = query; this.view.updateState(this.view.state); }
   destroy() {
     if (this.destroyed) return;
     this.destroyed = true;
     clearTimeout(this.slashTimer); this.slashTimer = 0;
-    this.closeMenu(); this.themeObserver.disconnect(); document.removeEventListener('pointerdown', this.outside); this.view.destroy();
+    this.closeMenu(); this.offHost?.(); this.offWorkspace?.();
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function' && this.onWindowBlur) window.removeEventListener('blur', this.onWindowBlur);
+    this.themeObserver.disconnect(); document.removeEventListener('pointerdown', this.outside); this.view.destroy();
   }
   focus() { if (!this.isDead()) this.view.focus(); }
 }
