@@ -445,14 +445,18 @@ func startRaceLocked(spec RaceSpec, executable string) (RaceRecord, error) {
 			return RaceRecord{}, raceInvalid("--check-timeout 需要同时设置 --check")
 		}
 	}
+	limit, from, fromAgent, err := callerTaskCap()
+	if err != nil {
+		return RaceRecord{}, err
+	}
+	cap := callerCap{limit: limit, from: from, fromAgent: fromAgent}
 	if strings.TrimSpace(spec.Check) != "" {
-		limit, from, fromAgent, err := callerTaskCap()
-		if err != nil {
+		if err := checkCallerExplicitCheck(cap, nil, &TaskRace{Check: spec.Check}); err != nil {
 			return RaceRecord{}, err
 		}
-		if err := checkCallerExplicitCheck(callerCap{limit: limit, from: from, fromAgent: fromAgent}, nil, &TaskRace{Check: spec.Check}); err != nil {
-			return RaceRecord{}, err
-		}
+	}
+	if err := checkCallerWorktreeCreate(cap, true); err != nil {
+		return RaceRecord{}, err
 	}
 	prompt, with := spec.Prompt, []TaskWithFile(nil)
 	if len(spec.With) > 0 {
@@ -464,6 +468,9 @@ func startRaceLocked(spec RaceSpec, executable string) (RaceRecord, error) {
 	workdir, err := resolveTaskWorkdir(spec.Workdir)
 	if err != nil {
 		return RaceRecord{}, raceInvalid("仓库目录：%v", err)
+	}
+	if err := checkCallerWorktreeInit(cap, workdir, true); err != nil {
+		return RaceRecord{}, err
 	}
 	root, err := LoadTaskWorktreeRoot()
 	if err != nil {
@@ -1255,6 +1262,9 @@ func authorizeRaceReadOnly(auth *taskTeamAuth, id string, rec RaceRecord) error 
 // PickRaceInto is PickRace whose --merge goes into the integration checkout
 // into instead of the main checkout (UT-10); empty into is PickRace.
 func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (RacePickResult, error) {
+	if err := checkCallerFullAutonomyReadOnly("选定同题比较结果"); err != nil {
+		return RacePickResult{}, err
+	}
 	auth, err := callerTaskTeamAuth()
 	if err != nil {
 		return RacePickResult{}, err

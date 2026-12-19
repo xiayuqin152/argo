@@ -97,13 +97,13 @@ func TestWorktreeExternalCLIScanAndAdopt(t *testing.T) {
 	}
 
 	// With one project the id is inferred; show then adopt.
-	if err := worktreeExternalSet([]string{extWT}, workspace.ExternalShown); err != nil {
+	if err := worktreeExternalSet([]string{extWT}, "show", workspace.ExternalShown); err != nil {
 		t.Fatalf("show: %v", err)
 	}
 	if state := extState(t, store, p.ID, extWT); state != workspace.ExternalShown {
 		t.Fatalf("shown state = %q", state)
 	}
-	if err := worktreeExternalSet([]string{extWT, "--project", p.ID}, workspace.ExternalAdopted); err != nil {
+	if err := worktreeExternalSet([]string{extWT, "--project", p.ID}, "adopt", workspace.ExternalAdopted); err != nil {
 		t.Fatalf("adopt: %v", err)
 	}
 	if state := extState(t, store, p.ID, extWT); state != workspace.ExternalAdopted {
@@ -111,13 +111,13 @@ func TestWorktreeExternalCLIScanAndAdopt(t *testing.T) {
 	}
 
 	// Release keeps it shown; hide forgets it.
-	if err := worktreeExternalSet([]string{extWT}, workspace.ExternalShown); err != nil {
+	if err := worktreeExternalSet([]string{extWT}, "release", workspace.ExternalShown); err != nil {
 		t.Fatalf("release: %v", err)
 	}
 	if state := extState(t, store, p.ID, extWT); state != workspace.ExternalShown {
 		t.Fatalf("released state = %q", state)
 	}
-	if err := worktreeExternalSet([]string{extWT}, workspace.ExternalHidden); err != nil {
+	if err := worktreeExternalSet([]string{extWT}, "hide", workspace.ExternalHidden); err != nil {
 		t.Fatalf("hide: %v", err)
 	}
 	if state := extState(t, store, p.ID, extWT); state != workspace.ExternalHidden {
@@ -143,7 +143,7 @@ func TestWorktreeExternalCLIRefusesUnknownPath(t *testing.T) {
 	}
 	// A path no scan root reaches cannot be shown.
 	stranger := filepath.Join(t.TempDir(), "nowhere")
-	if err := worktreeExternalSet([]string{stranger, "--project", p.ID}, workspace.ExternalShown); err == nil {
+	if err := worktreeExternalSet([]string{stranger, "--project", p.ID}, "show", workspace.ExternalShown); err == nil {
 		t.Fatal("arbitrary path was accepted for show")
 	}
 }

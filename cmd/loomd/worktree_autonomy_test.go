@@ -162,6 +162,9 @@ func TestWorktreeMutatorsEnforceAutonomyAndOperatorBoundary(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), wantSubstr) {
 				t.Fatalf("worktree %s: got %v, want %q", verb, err, wantSubstr)
 			}
+			if strings.Contains(wantSubstr, "argo worktree ") && !strings.Contains(err.Error(), "argo worktree "+verb) {
+				t.Fatalf("worktree %s: action label mismatch: got %v, want %q", verb, err, "argo worktree "+verb)
+			}
 		}
 	}
 
@@ -269,7 +272,7 @@ func TestWorktreeMutatorsEnforceAutonomyAndOperatorBoundary(t *testing.T) {
 		if err := worktreeScanRoot([]string{"add", scanRoot, "--project", projectID}); err != nil {
 			t.Fatalf("human scan-root add failed: %v", err)
 		}
-		if err := worktreeExternalSet([]string{extWT, "--project", projectID}, workspace.ExternalShown); err != nil {
+		if err := worktreeExternalSet([]string{extWT, "--project", projectID}, "show", workspace.ExternalShown); err != nil {
 			t.Fatalf("human external show failed: %v", err)
 		}
 		if err := worktreeSetupRun([]string{wt}, io.Discard); err != nil {

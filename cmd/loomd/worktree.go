@@ -107,13 +107,13 @@ func worktreeCommand(args []string) error {
 	case "scan-root":
 		return worktreeScanRoot(args[1:])
 	case "show":
-		return worktreeExternalSet(args[1:], workspace.ExternalShown)
+		return worktreeExternalSet(args[1:], "show", workspace.ExternalShown)
 	case "hide":
-		return worktreeExternalSet(args[1:], workspace.ExternalHidden)
+		return worktreeExternalSet(args[1:], "hide", workspace.ExternalHidden)
 	case "adopt":
-		return worktreeExternalSet(args[1:], workspace.ExternalAdopted)
+		return worktreeExternalSet(args[1:], "adopt", workspace.ExternalAdopted)
 	case "release":
-		return worktreeExternalSet(args[1:], workspace.ExternalShown)
+		return worktreeExternalSet(args[1:], "release", workspace.ExternalShown)
 	case "setup":
 		return worktreeSetupCommand(args[1:], os.Stdout)
 	}
@@ -896,7 +896,7 @@ func worktreeScanRoot(args []string) error {
 }
 
 // worktreeExternalSet shows, hides, adopts or releases one external worktree.
-func worktreeExternalSet(args []string, state string) error {
+func worktreeExternalSet(args []string, verb, state string) error {
 	var path string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		path, args = args[0], args[1:]
@@ -919,13 +919,8 @@ func worktreeExternalSet(args []string, state string) error {
 		return usageError(err)
 	}
 	actionName := "argo worktree external"
-	switch state {
-	case workspace.ExternalShown:
-		actionName = "argo worktree show"
-	case workspace.ExternalHidden:
-		actionName = "argo worktree hide"
-	case workspace.ExternalAdopted:
-		actionName = "argo worktree adopt"
+	if verb != "" {
+		actionName = "argo worktree " + verb
 	}
 	if err := requireOperatorCLI(actionName, false, "外部工作树状态修改属于 write-global，请改用 argo-cli api POST /api/projects/<ID>/worktrees/external 提交用户审批"); err != nil {
 		return err

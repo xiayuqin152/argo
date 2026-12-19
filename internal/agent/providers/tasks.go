@@ -1271,6 +1271,11 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 	if err := checkCallerExplicitCheck(cap, spec.Check, spec.Race); err != nil {
 		return TaskMeta{}, err
 	}
+	if spec.Worktree != "" {
+		if err := checkCallerWorktreeCreate(cap, false); err != nil {
+			return TaskMeta{}, err
+		}
+	}
 	if spec.Autonomy == "" {
 		spec.Autonomy = AutonomyFull
 	}
@@ -1330,6 +1335,11 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 	}
 	if spec.Sparse != "" && spec.Worktree == "" {
 		return TaskMeta{}, errors.New("--sparse 只能和 --worktree 一起使用")
+	}
+	if spec.Worktree != "" && !spec.SkipWorktreeSetup {
+		if err := checkCallerWorktreeInit(cap, workdir, false); err != nil {
+			return TaskMeta{}, err
+		}
 	}
 	limits, err := LoadTaskLimits()
 	if err != nil {

@@ -610,13 +610,22 @@ func rollbackTaskWorktreeLocked(w *TaskWorktree) error {
 	if err := checkRollbackWorktreeUse(w); err != nil {
 		return err
 	}
-	if err := worktreesetup.BeforeRemove(w.Path); err != nil {
-		return err
+	// Do not let a capped caller (workspace / workspace-shell / readonly)
+	// trigger unsandboxed repo archive hooks by intentionally failing a
+	// `--worktree` launch after creation (D76).
+	cap, capErr := callerTaskCapReadOnly()
+	if capErr != nil {
+		return fmt.Errorf("回滚：无法校验调用方权限，保留工作树 %s：%w", w.Path, capErr)
 	}
-	// The archive can take time. A setup or outside process that appeared
-	// while it ran needs the same refusal before any shared links are detached.
-	if err := checkRollbackWorktreeUse(w); err != nil {
-		return err
+	if cap.limit == "" || cap.limit == AutonomyFull {
+		if err := worktreesetup.BeforeRemove(w.Path); err != nil {
+			return err
+		}
+		// The archive can take time. A setup or outside process that appeared
+		// while it ran needs the same refusal before any shared links are detached.
+		if err := checkRollbackWorktreeUse(w); err != nil {
+			return err
+		}
 	}
 	if err := w.detachShared(); err != nil {
 		return err
@@ -951,6 +960,9 @@ func checkReusableWorktree(w *TaskWorktree) error {
 // that files matched by .gitignore are deleted with the checkout;
 // o.IgnoreProtection acknowledges the keep reasons a refusal listed.
 func RemoveTaskWorktree(id string, o RemoveOptions) (TaskMeta, error) {
+	if err := checkCallerFullAutonomyReadOnly("删除任务工作树"); err != nil {
+		return TaskMeta{}, err
+	}
 	auth, err := callerTaskTeamAuth()
 	if err != nil {
 		return TaskMeta{}, err
