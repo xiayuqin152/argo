@@ -1,16 +1,22 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"loom/internal/agent/providers"
+	"loom/internal/control"
 	"loom/internal/herdrcore"
+	"loom/internal/paths"
 )
 
 const hcHelp = `Usage:
@@ -166,6 +172,74 @@ func requireFullTaskAutonomy(action string) error {
 		return fmt.Errorf("后台任务 %s（自主级别 %s）无权执行 %s", from, level, action)
 	}
 	return nil
+}
+
+// requireOperatorCLI enforces that the calling process is an unaffiliated human
+// operator rather than a background task or Agent (managed, unmanaged-terminal,
+// reparented cgroup, or external hosted session).
+//
+// When requireDaemon is true (for daemon-backed commands such as `argo digest`),
+// a live control socket is mandatory so `--port` / `--token-file` or a forged
+// XDG_STATE_HOME cannot skip daemon-side ControlGate verification.
+//
+// When requireDaemon is false (for offline-capable commands such as
+// `argo worktree` mutators), local read-only identity checks still run offline
+// without creating state files, and ControlGate is queried whenever control.sock
+// is present.
+func requireOperatorCLI(action string, requireDaemon bool, hint string) error {
+	id, err := providers.CallerIdentityReadOnly()
+	if err != nil {
+		return fmt.Errorf("无法校验任务权限（%s）：%w", action, err)
+	}
+	if id.Limit != "" && id.Limit != providers.AutonomyFull {
+		if id.FromAgent {
+			return fmt.Errorf("Agent %s（自主级别 %s）无权执行 %s", id.From, id.Limit, action)
+		}
+		return fmt.Errorf("后台任务 %s（自主级别 %s）无权执行 %s", id.From, id.Limit, action)
+	}
+	if id.TaskID != "" {
+		return operatorRefusal(fmt.Sprintf("后台任务 %s 不能直接执行 %s", id.TaskID, action), hint)
+	}
+	if id.RunID != "" {
+		return operatorRefusal(fmt.Sprintf("Agent %s 不能直接执行 %s", id.RunID, action), hint)
+	}
+	stateDir, err := paths.StateDir()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "control.sock")); errors.Is(err, os.ErrNotExist) {
+		if !requireDaemon {
+			return nil
+		}
+		return fmt.Errorf("当前 Argo 控制服务未运行，无法校验 %s 权限（请先启动 Argo）", action)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var res struct {
+		Operator bool `json:"operator"`
+	}
+	err = control.Call(ctx, "cli.operator", map[string]string{"action": action}, &res)
+	if err != nil {
+		if !requireDaemon && (errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)) {
+			return nil
+		}
+		var ce *control.Error
+		if errors.As(err, &ce) && hint != "" && !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ECONNREFUSED) && ce.Code == control.CodeFailed {
+			return &control.Error{Msg: ce.Msg + "；" + hint, Code: ce.Code}
+		}
+		return err
+	}
+	if !res.Operator {
+		return operatorRefusal(fmt.Sprintf("当前调用方无权直接执行 %s", action), hint)
+	}
+	return nil
+}
+
+func operatorRefusal(msg, hint string) error {
+	if hint != "" {
+		return errors.New(msg + "；" + hint)
+	}
+	return errors.New(msg)
 }
 
 func hcUpdateCommand(args []string, stdout io.Writer) error {

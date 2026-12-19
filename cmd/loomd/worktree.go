@@ -537,6 +537,9 @@ func worktreeRemove(args []string) error {
 	if !filepath.IsAbs(path) {
 		return usageError(errors.New("需要一个绝对路径"))
 	}
+	if err := requireOperatorCLI("argo worktree remove", false, "删除工作树属于 destructive，仅允许用户交互终端直接执行（后台任务工作树请用 argo task worktree remove）"); err != nil {
+		return err
+	}
 	store, err := workspace.Open()
 	if err != nil {
 		return worktreeErr(err)
@@ -626,6 +629,19 @@ func worktreePrune(args []string) error {
 	if err := parseCommand(f, args); err != nil {
 		return err
 	}
+	paths := make([]string, 0, f.NArg())
+	for _, p := range f.Args() {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return usageError(err)
+		}
+		paths = append(paths, abs)
+	}
+	if len(paths) > 0 {
+		if err := requireOperatorCLI("argo worktree prune", false, "清理失效工作树记录属于 destructive，仅允许用户交互终端直接执行"); err != nil {
+			return err
+		}
+	}
 	store, err := workspace.Open()
 	if err != nil {
 		return worktreeErr(err)
@@ -635,14 +651,6 @@ func worktreePrune(args []string) error {
 		if id, err = worktreeDefaultProject(store); err != nil {
 			return usageError(err)
 		}
-	}
-	paths := make([]string, 0, f.NArg())
-	for _, p := range f.Args() {
-		abs, err := filepath.Abs(p)
-		if err != nil {
-			return usageError(err)
-		}
-		paths = append(paths, abs)
 	}
 	if len(paths) == 0 {
 		prunable, err := worktrees.New(worktrees.Options{Store: store}).ListPrunable(context.Background(), id)
@@ -823,6 +831,16 @@ func worktreeScanRoot(args []string) error {
 		if len(pos) != 1 {
 			return usageError(errors.New("usage: argo worktree scan-root add|remove <目录> [--project ID]"))
 		}
+		if _, err := filepath.Abs(pos[0]); err != nil {
+			return usageError(err)
+		}
+		actionName := "argo worktree scan-root remove"
+		if action == "add" {
+			actionName = "argo worktree scan-root add"
+		}
+		if err := requireOperatorCLI(actionName, false, "扫描根修改属于 write-global，请改用 argo-cli api POST /api/projects/<ID>/worktrees/scan-roots（或 /remove）提交用户审批"); err != nil {
+			return err
+		}
 	}
 	store, err := workspace.Open()
 	if err != nil {
@@ -899,6 +917,18 @@ func worktreeExternalSet(args []string, state string) error {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return usageError(err)
+	}
+	actionName := "argo worktree external"
+	switch state {
+	case workspace.ExternalShown:
+		actionName = "argo worktree show"
+	case workspace.ExternalHidden:
+		actionName = "argo worktree hide"
+	case workspace.ExternalAdopted:
+		actionName = "argo worktree adopt"
+	}
+	if err := requireOperatorCLI(actionName, false, "外部工作树状态修改属于 write-global，请改用 argo-cli api POST /api/projects/<ID>/worktrees/external 提交用户审批"); err != nil {
+		return err
 	}
 	store, err := workspace.Open()
 	if err != nil {
@@ -1079,6 +1109,9 @@ func worktreeSetupSet(args []string, out io.Writer) error {
 	if !provided["port-base"] {
 		portBase = nil
 	}
+	if err := requireOperatorCLI("argo worktree setup set", false, "工作树初始化配置属于 write-global，请改用 argo-cli settings set worktree --repo <仓库绝对路径> --data <JSON> 提交用户审批"); err != nil {
+		return err
+	}
 	view, err := worktreesetup.UpdateConfig(path, portBase, func(cfg *worktreesetup.Config) {
 		if provided["copy"] {
 			cfg.Copy = copy
@@ -1165,6 +1198,9 @@ func worktreeSetupRun(args []string, out io.Writer) error {
 		path = fs.Arg(0)
 	} else if fs.NArg() != 0 {
 		return usageError(errors.New("用法：argo worktree setup run <path> [--json]"))
+	}
+	if err := requireOperatorCLI("argo worktree setup run", false, "运行工作树初始化命令属于 write-global，仅允许用户交互终端直接执行"); err != nil {
+		return err
 	}
 	st, err := worktreesetup.RunSync("", path)
 	if *asJSON {

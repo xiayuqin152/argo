@@ -201,6 +201,9 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	if req.Method == supervise.MethodReport && req.Run == "" && req.Terminal == "" && req.Task == "" && s.isVerifiedSupervisor(peer, req.Params) {
 		return nil
 	}
+	if req.Method == "cli.operator" {
+		return s.controlGateOperator(peer, req)
+	}
 	scope := cliScopeIdentity{}
 	cli := req.Method == "cli.request" || req.Method == "cli.context"
 	uiCall := strings.HasPrefix(req.Method, "ui.")
@@ -467,6 +470,88 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		// worktree.protection, review.*, or index.* via req.Task; an unverified
 		// LOOM_TASK_ID env var must never grant that task's workspace scope.
 		req.Task = ""
+	}
+	return nil
+}
+
+// controlGateOperator verifies that peer is an unaffiliated human operator
+// (not a background task, managed interactive Agent, reparented runner/term
+// Agent scope, unmanaged Agent CLI in a plain terminal, or external hosted
+// session). All disk reads are strictly read-only and ignore unrelated corrupt
+// task records (BG55-02) while failing closed on caller-owned corrupt records.
+func (s *Server) controlGateOperator(peer int, req *control.Request) error {
+	peerID, err := providers.PeerIdentityReadOnly(peer, req.Task, req.Run)
+	if err != nil {
+		return err
+	}
+	scope, _ := s.cliScopeIdentity(peer)
+	if !scope.agent && !scope.user {
+		scope, err = s.cliPeerTerminal(peer)
+		if err != nil {
+			return err
+		}
+	}
+	if req.Run != "" || req.Terminal != "" {
+		ancestors := processAncestors(peer)
+		if req.Run != "" && !s.runOwns(req.Run, ancestors) && scope.run != req.Run {
+			return &control.Error{Msg: fmt.Sprintf("LOOM_RUN_ID=%s 不属于发起调用的进程（它不在这个 Agent 的进程树或 scope 里）；请从该 Agent 的终端或它的 scope 中调用", req.Run), Code: control.CodeUsage}
+		}
+		if req.Terminal != "" && !s.terminalOwns(req.Terminal, ancestors) && scope.terminal != req.Terminal {
+			return &control.Error{Msg: fmt.Sprintf("LOOM_TERMINAL_ID=%s 不属于发起调用的进程（它不在这个终端的进程树或 scope 里）；不在该终端里运行时去掉 LOOM_TERMINAL_ID", req.Terminal), Code: control.CodeUsage}
+		}
+	}
+	if req.Task != "" && peerID.TaskID == "" {
+		return &control.Error{Msg: fmt.Sprintf("LOOM_TASK_ID=%q 未指向有效的后台任务，请核对任务执行 ID", req.Task), Code: control.CodeUsage}
+	}
+	level, from, fromAgent := peerID.Limit, peerID.From, peerID.FromAgent
+	if scope.run != "" {
+		m, err := store.ManifestReadOnly(scope.run)
+		if err != nil {
+			return err
+		}
+		if m.Autonomy != "" && m.Autonomy != providers.AutonomyFull {
+			if !providers.ValidAutonomy(m.Autonomy) {
+				return fmt.Errorf("Agent %s 自主级别无效：%q", scope.run, m.Autonomy)
+			}
+			if level == "" {
+				level, from, fromAgent = m.Autonomy, scope.run, true
+			} else if combined := providers.StricterAutonomy(level, m.Autonomy); combined != level {
+				level, from, fromAgent = combined, scope.run, true
+			}
+		}
+	}
+	action := req.Method
+	var p struct {
+		Action string `json:"action"`
+	}
+	if len(req.Params) > 0 && json.Unmarshal(req.Params, &p) == nil && strings.TrimSpace(p.Action) != "" {
+		action = strings.TrimSpace(p.Action)
+	}
+	if level != "" && level != providers.AutonomyFull {
+		req.Agent = true
+		if fromAgent {
+			return &control.Error{Msg: fmt.Sprintf("Agent %s（自主级别 %s）无权执行 %s", from, level, action), Code: control.CodeFailed}
+		}
+		return &control.Error{Msg: fmt.Sprintf("后台任务 %s（自主级别 %s）无权执行 %s", from, level, action), Code: control.CodeFailed}
+	}
+	if peerID.TaskID != "" {
+		req.Task, req.Agent = peerID.TaskID, true
+		return &control.Error{Msg: fmt.Sprintf("后台任务 %s 不能直接执行 %s", peerID.TaskID, action), Code: control.CodeFailed}
+	}
+	if run := firstNonEmpty(req.Run, firstNonEmpty(scope.run, peerID.RunID)); run != "" {
+		req.Run, req.Agent = run, true
+		return &control.Error{Msg: fmt.Sprintf("Agent %s 不能直接执行 %s", run, action), Code: control.CodeFailed}
+	}
+	if scope.agent {
+		req.Agent = true
+		return &control.Error{Msg: fmt.Sprintf("Agent 终端不能直接执行 %s", action), Code: control.CodeFailed}
+	}
+	if ext := s.externalPeer(peer); ext != nil {
+		req.Agent = true
+		return &control.Error{Msg: fmt.Sprintf("外部托管 Agent 会话（%s）不能直接执行 %s", ext.Session, action), Code: control.CodeFailed}
+	}
+	if scope.terminal != "" && req.Terminal == "" {
+		req.Terminal = scope.terminal
 	}
 	return nil
 }

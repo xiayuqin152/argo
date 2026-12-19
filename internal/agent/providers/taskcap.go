@@ -816,81 +816,95 @@ func callerTaskCap() (level, from string, fromAgent bool, err error) {
 	return level, from, fromAgent, nil
 }
 
-// callerTaskCapReadOnly resolves the calling process's autonomy cap without
-// migrating metadata or letting an unrelated unreadable task record block an
-// unaffiliated caller (BG55-02). A corrupt task record still fails closed when
-// it matches the caller's cgroup/runner ancestry or its LOOM_TASK_ID claim.
-func callerTaskCapReadOnly() (callerCap, error) {
-	pid := os.Getpid()
-	claimed := os.Getenv(envTaskID)
+// CallerIdentity describes a process's task/Agent identity and strictest
+// autonomy cap resolved strictly read-only without migrating metadata or
+// letting an unrelated unreadable task record block unaffiliated callers
+// (BG55-02).
+type CallerIdentity struct {
+	Limit     string
+	From      string
+	FromAgent bool
+	TaskID    string
+	RunID     string
+}
+
+func callerIdentityReadOnly(pid int, claimedTask, claimedRun string) (CallerIdentity, error) {
 	owners, broken, err := taskCapIdx.lookup(pid, true)
 	if err != nil {
-		return callerCap{}, err
+		return CallerIdentity{}, err
 	}
 	if err := brokenCallerError(pid, broken); err != nil {
-		return callerCap{}, err
+		return CallerIdentity{}, err
 	}
-	var level, from string
-	var fromAgent bool
-	var claimedTaskRun string
+	var out CallerIdentity
 	consider := func(l, id string) {
 		if !ValidAutonomy(l) {
 			return
 		}
-		if level == "" {
-			level, from = l, id
-		} else if m := stricterAutonomy(level, l); m != level {
-			level, from = m, id
+		if out.Limit == "" {
+			out.Limit, out.From = l, id
+		} else if m := stricterAutonomy(out.Limit, l); m != out.Limit {
+			out.Limit, out.From = m, id
 		}
 	}
-	if claimed != "" {
-		for _, problem := range broken {
-			if problem.id == claimed {
-				return callerCap{}, problem.err
-			}
-		}
-		if _, err := taskDir(claimed); err == nil {
-			if t, _, err := readTask(claimed, true, 0); err == nil {
-				consider(t.Autonomy, t.ID)
-				claimedTaskRun = t.Run
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return callerCap{}, err
-			}
-		}
-	}
+	var claimedTaskRun string
 	for _, owner := range owners {
+		if out.TaskID == "" {
+			out.TaskID = owner.entry.id
+		}
 		consider(owner.entry.autonomy, owner.entry.id)
 	}
-	applyRun := func(runID string, ignoreMissing bool) error {
+	if claimedTask != "" {
+		for _, problem := range broken {
+			if problem.id == claimedTask {
+				return CallerIdentity{}, problem.err
+			}
+		}
+		if _, err := taskDir(claimedTask); err == nil {
+			if t, _, err := readTask(claimedTask, true, 0); err == nil {
+				consider(t.Autonomy, t.ID)
+				claimedTaskRun = t.Run
+				if out.TaskID == "" {
+					out.TaskID = t.ID
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return CallerIdentity{}, err
+			}
+		}
+	}
+	applyRun := func(runID string, ignoreMissing bool) (bool, error) {
 		if runID == "" {
-			return nil
+			return false, nil
 		}
 		m, err := store.ManifestReadOnly(runID)
 		if err != nil {
 			if ignoreMissing && errors.Is(err, os.ErrNotExist) {
-				return nil
+				return false, nil
 			}
-			return err
+			return false, err
 		}
 		if m.Autonomy == "" || m.Autonomy == AutonomyFull {
-			return nil
+			return true, nil
 		}
 		if !ValidAutonomy(m.Autonomy) {
-			return fmt.Errorf("Agent %s 自主级别无效：%q", runID, m.Autonomy)
+			return true, fmt.Errorf("Agent %s 自主级别无效：%q", runID, m.Autonomy)
 		}
-		if level == "" {
-			level, from, fromAgent = m.Autonomy, runID, true
-		} else if combined := stricterAutonomy(level, m.Autonomy); combined != level {
-			level, from, fromAgent = combined, runID, true
+		if out.Limit == "" {
+			out.Limit, out.From, out.FromAgent = m.Autonomy, runID, true
+		} else if combined := stricterAutonomy(out.Limit, m.Autonomy); combined != out.Limit {
+			out.Limit, out.From, out.FromAgent = combined, runID, true
 		}
-		return nil
+		return true, nil
 	}
 	peerRun, err := AgentRunFromPeerReadOnly(pid)
 	if err != nil {
-		return callerCap{}, err
+		return CallerIdentity{}, err
 	}
-	if err := applyRun(peerRun, false); err != nil {
-		return callerCap{}, err
+	if peerRun != "" {
+		out.RunID = peerRun
+	}
+	if _, err := applyRun(peerRun, false); err != nil {
+		return CallerIdentity{}, err
 	}
 	seenRuns := map[string]bool{}
 	if peerRun != "" {
@@ -899,23 +913,53 @@ func callerTaskCapReadOnly() (callerCap, error) {
 	for _, owner := range owners {
 		if r := owner.entry.run; r != "" && !seenRuns[r] {
 			seenRuns[r] = true
-			if err := applyRun(r, true); err != nil {
-				return callerCap{}, err
+			if _, err := applyRun(r, true); err != nil {
+				return CallerIdentity{}, err
 			}
 		}
 	}
 	if claimedTaskRun != "" && !seenRuns[claimedTaskRun] {
 		seenRuns[claimedTaskRun] = true
-		if err := applyRun(claimedTaskRun, true); err != nil {
-			return callerCap{}, err
+		if _, err := applyRun(claimedTaskRun, true); err != nil {
+			return CallerIdentity{}, err
 		}
 	}
-	if claimedRun := os.Getenv("LOOM_RUN_ID"); claimedRun != "" && !seenRuns[claimedRun] {
-		if err := applyRun(claimedRun, true); err != nil {
-			return callerCap{}, err
+	if claimedRun != "" {
+		if seenRuns[claimedRun] {
+			if out.RunID == "" {
+				out.RunID = claimedRun
+			}
+		} else {
+			exists, err := applyRun(claimedRun, true)
+			if err != nil {
+				return CallerIdentity{}, err
+			}
+			if exists && out.RunID == "" {
+				out.RunID = claimedRun
+			}
 		}
 	}
-	return callerCap{limit: level, from: from, fromAgent: fromAgent}, nil
+	return out, nil
+}
+
+// CallerIdentityReadOnly resolves the current process's task/Agent identity
+// and strictest autonomy cap without migrating metadata or letting an unrelated
+// corrupt task record block unaffiliated callers (BG55-02).
+func CallerIdentityReadOnly() (CallerIdentity, error) {
+	return callerIdentityReadOnly(os.Getpid(), os.Getenv(envTaskID), os.Getenv("LOOM_RUN_ID"))
+}
+
+// PeerIdentityReadOnly is CallerIdentityReadOnly for a connecting socket peer.
+func PeerIdentityReadOnly(peer int, claimedTask, claimedRun string) (CallerIdentity, error) {
+	return callerIdentityReadOnly(peer, claimedTask, claimedRun)
+}
+
+func callerTaskCapReadOnly() (callerCap, error) {
+	id, err := CallerIdentityReadOnly()
+	if err != nil {
+		return callerCap{}, err
+	}
+	return callerCap{limit: id.Limit, from: id.From, fromAgent: id.FromAgent}, nil
 }
 
 // CallerAutonomyCapReadOnly returns the strictest autonomy cap applying to the
@@ -923,11 +967,11 @@ func callerTaskCapReadOnly() (callerCap, error) {
 // interactive Agent runs/LOOM_RUN_ID, without migrating metadata or letting an
 // unrelated corrupt task record block unaffiliated callers (BG55-02).
 func CallerAutonomyCapReadOnly() (level, from string, fromAgent bool, err error) {
-	cap, err := callerTaskCapReadOnly()
+	id, err := CallerIdentityReadOnly()
 	if err != nil {
 		return "", "", false, err
 	}
-	return cap.limit, cap.from, cap.fromAgent, nil
+	return id.Limit, id.From, id.FromAgent, nil
 }
 
 // TaskCapOf is callerTaskCap for another process: pid and its ancestors, and

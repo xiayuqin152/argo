@@ -176,6 +176,12 @@ func digestCommand(args []string) error {
 	if *yesterday && *days > 0 {
 		return usageError(errors.New("--yesterday 和 --days 只能选一个"))
 	}
+	if *days > 31 {
+		return usageError(errors.New("--days 必须在 1–31 之间"))
+	}
+	if err := requireOperatorCLI("argo digest", true, "每日复盘聚合全机跨工作区数据，仅允许用户交互终端直接执行"); err != nil {
+		return err
+	}
 	loc, err := serverZone(*port, *tokenFile)
 	if err != nil {
 		return err
@@ -187,9 +193,6 @@ func digestCommand(args []string) error {
 		query.Set("from", w.From.Format(time.RFC3339))
 		query.Set("to", w.To.Format(time.RFC3339))
 	} else if *days > 0 {
-		if *days > 31 {
-			return usageError(errors.New("--days 必须在 1–31 之间"))
-		}
 		w := digest.Days(now, loc, *days)
 		query.Set("from", w.From.Format(time.RFC3339))
 		query.Set("to", w.To.Format(time.RFC3339))
@@ -240,6 +243,15 @@ func digestSend(args []string) error {
 	if f.NArg() > 0 {
 		return usageError(errors.New("usage: argo digest send [--target ID] [--yesterday|--days N]"))
 	}
+	if *yesterday && *days > 0 {
+		return usageError(errors.New("--yesterday 和 --days 只能选一个"))
+	}
+	if *days > 31 {
+		return usageError(errors.New("--days 必须在 1–31 之间"))
+	}
+	if err := requireOperatorCLI("argo digest send", true, "外发每日复盘通知属于 write-global，仅允许用户交互终端直接执行"); err != nil {
+		return err
+	}
 	loc, err := serverZone(*port, *tokenFile)
 	if err != nil {
 		return err
@@ -253,9 +265,6 @@ func digestSend(args []string) error {
 		w := digest.Yesterday(now, loc)
 		body["from"], body["to"] = w.From.Format(time.RFC3339), w.To.Format(time.RFC3339)
 	} else if *days > 0 {
-		if *days > 31 {
-			return usageError(errors.New("--days 必须在 1–31 之间"))
-		}
 		w := digest.Days(now, loc, *days)
 		body["from"], body["to"] = w.From.Format(time.RFC3339), w.To.Format(time.RFC3339)
 	}

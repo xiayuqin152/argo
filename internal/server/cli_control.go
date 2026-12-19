@@ -126,6 +126,12 @@ func (s *Server) RegisterCLIControl(c *control.Server) {
 		}
 		return out, nil
 	})
+	c.Handle("cli.operator", func(_ context.Context, req control.Request) (any, error) {
+		if req.Agent || req.Run != "" || req.Task != "" {
+			return nil, &control.Error{Msg: "仅允许用户交互终端直接执行该操作", Code: control.CodeFailed}
+		}
+		return map[string]any{"operator": true}, nil
+	})
 }
 
 func (s *Server) resolveCLICaller(ctx context.Context, req control.Request, reportRead bool) (cliCaller, error) {
