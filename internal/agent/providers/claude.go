@@ -522,8 +522,8 @@ func claudeTranscript(m model.Manifest, binding Binding) string {
 	return binding.Transcript
 }
 
-func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx context.Context) {
-	if state.nativeFrozen && state.claude != nil {
+func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx context.Context, hookSince time.Time) {
+	if state.nativeFrozen && state.claude != nil && state.claude.since.Equal(hookSince) {
 		c := state.claude
 		s.Agents[0].ID = c.root.ID
 		s.Agents[0].Source = c.path
@@ -614,17 +614,18 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 		after = m.Created
 	}
 	newSession := func() *claudeSession {
-		c := newClaudeSession(path, s.Agents[0], m.Created)
+		c := newClaudeSession(path, s.Agents[0], hookSince)
 		c.main.owners.index = &promptIndex{history: state.history}
 		c.main.resumePrompts = make(map[string]bool)
 		return c
 	}
 	c := state.claude
-	if c == nil || c.path != path {
-		if c != nil && state.keep {
-			state.rebuild = true // rebound: the new session is read from its start elsewhere
+	if c == nil || c.path != path || !c.since.Equal(hookSince) {
+		if c != nil && state.keep && (c.path != path || c.parsed()) {
+			state.rebuild = true // rebound or relaunched: the session is read from its start elsewhere
 			return
 		}
+		state.nativeFrozen = false
 		c = newSession()
 	}
 	c.before = state.exitCutoff
@@ -746,6 +747,13 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 		return
 	}
 	loadExternal(s, launches, state.external, externalHome())
+}
+
+// parsed reports whether this session has read any native transcript records.
+// Before a transcript exists on disk, Refresh has nothing to discard when
+// runtime.Started updates hookSince (see Loader.Refresh).
+func (c *claudeSession) parsed() bool {
+	return c.observed || (c.main != nil && c.main.jsonl.offset > 0) || len(c.subs) > 0 || len(c.runs) > 0
 }
 
 func (c *claudeSession) openCalls() map[string]map[string]bool {
