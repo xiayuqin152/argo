@@ -1418,7 +1418,7 @@ const attentionIO = {
     return app.agentsByWs.bound(hostID).get(ws);
   },
   focusTerminal: (id, opts) => term.openTerminal(id, { revealLatest: true, ...opts }), openDrawer: agents.openDrawer, openRace: openRaceCompare,
-  openFork: (target, opts) => openForkDialog(target.run, { mode: 'handoff', target, ...opts }),
+  openFork: (target, opts) => openForkDialog(target.run, { mode: 'handoff', target, waitClose: false, ...opts }),
   showTab: (tab, run, opts) => browser.showTab(tab, { run, ...opts }),
   attachBackground: attachBackgroundSession,
   openExternalSession: (s) => openSessionView(s, { external: true, ctx: app.ui.ctx }),
