@@ -173,6 +173,7 @@ final class MacCapChannels {
                         } catch is CancellationError {
                             return
                         } catch {
+                            guard !Task.isCancelled, rev == self.revision else { return }
                             let failure = error as? MacCapError ?? MacCapError(.failed, error.localizedDescription)
                             audit("channel.open", spec, failure)
                             let elapsed = ProcessInfo.processInfo.systemUptime - started
@@ -200,6 +201,7 @@ final class MacCapChannels {
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled, rev == self.revision else { return }
                 NSLog("Argo 通道恢复失败（%@）：%@", hostName(), error.localizedDescription)
             }
         }

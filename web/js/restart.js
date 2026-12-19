@@ -9,45 +9,52 @@ import { apiFor } from './api.js';
 import { app, focusRef, stillFocused } from './state.js';
 import { register } from './commands.js';
 import { modal, toast } from './ui.js';
-import { allPanes, swapTerminal, adoptTerminal, defaultSize, codexContextDialog } from './terminals.js';
+import { allPanes, paneOf, swapTerminal, adoptTerminal, defaultSize, codexContextDialog } from './terminals.js';
 import { interruptAgent, openAgentPicker, currentCard, cardOf, titleOf } from './interrupt.js';
 import { interruptBlock } from './interrupt-model.js';
 import { restartBlock, busyNow, batchText } from './restart-model.js';
 
 const restarting = new Set(); // `${hostID}\0${run}` with a request in flight on this page
 const restartKey = (hostID, run) => `${hostID || 'self'}\u0000${run}`;
+const eqHost = (x, y) => String(x || 'self').toLowerCase() === String(y || 'self').toLowerCase();
 
-const paneOfRun = (run, hostID = focusRef().hostID) => (
-  focusRef().hostID === hostID
-    ? allPanes().find((p) => p.kind === 'terminal' && p.agent?.run === run && (!p.hostID || p.hostID === hostID)) || null
-    : null
-);
+const paneOfRun = (run, hostID = focusRef().hostID, termID = '') => {
+  if (typeof paneOf === 'function' && termID) {
+    const fp = paneOf(termID, hostID);
+    if (fp?.kind === 'terminal' && !fp.released && fp.agent?.run === run && eqHost(fp.hostID || hostID, hostID)) return fp;
+  }
+  return eqHost(focusRef().hostID, hostID)
+    ? allPanes().find((p) => p.kind === 'terminal' && p.agent?.run === run && eqHost(p.hostID || hostID, hostID)) || null
+    : null;
+};
 
 // send asks loomd once; busy (409 code busy) comes back as {busy: message}.
 // profile restarts it on that CLI of its engine instead (「切换默认 CLI」).
-async function send(a, force, profile, options = {}, focus = focusRef(), { hostID = focus?.hostID || a?.hostID || focusRef().hostID, requireFocus = !!focus } = {}) {
+async function send(a, force, profile, options = {}, focus = focusRef(), { hostID = focus?.hostID || a?.hostID || focusRef().hostID, requireFocus = !!focus, floatingPane = null } = {}) {
   const targetHost = hostID || 'self';
-  if (requireFocus && (!stillFocused(focus) || (a?.hostID && a.hostID !== targetHost))) return { stale: true };
+  const floatingLive = () => !!(floatingPane && !floatingPane.released && floatingPane.floating && floatingPane.agent?.run === a?.run && (typeof paneOf !== 'function' || paneOf(floatingPane.id, targetHost) === floatingPane));
+  if (requireFocus && !floatingLive() && (!stillFocused(focus) || (a?.hostID && !eqHost(a.hostID, targetHost)))) return { stale: true };
   const key = restartKey(targetHost, a.run);
-  const pane = paneOfRun(a.run, targetHost);
+  const pane = floatingLive() ? floatingPane : paneOfRun(a.run, targetHost, a?.terminal);
   restarting.add(key);
   pane?.showBanner?.('正在重启，接着原会话…');
   try {
     const res = await apiFor(targetHost).restartAgent(a.run, { force, ...(profile ? { profile } : {}), ...options, ...defaultSize() });
-    const onScope = requireFocus ? stillFocused(focus) : focusRef().hostID === targetHost;
+    const liveFloat = floatingLive();
+    const onScope = liveFloat || (requireFocus ? stillFocused(focus) : eqHost(focusRef().hostID, targetHost));
     if (!onScope) return { res, ...(requireFocus ? { stale: true } : {}) };
     // The old pane gives its place to the new terminal; a page that no longer
     // shows it (another workspace) gets it on its next visit. A CLI that had
     // already exited left a shell in its terminal: loomd names no old terminal,
     // the shell stays and the resumed Agent opens in a new tab.
-    const curPane = paneOfRun(a.run, targetHost) || pane;
-    if (res.old || curPane) swapTerminal(res.old || curPane.id, res.terminal);
-    else if (a.ws === app.wsId) adoptTerminal(res.terminal, { placement: 'tab', focus: true });
-    bus.emit('agents-changed');
+    const curPane = (liveFloat ? floatingPane : null) || paneOfRun(a.run, targetHost, a?.terminal) || pane;
+    if (res.old || curPane) swapTerminal(res.old || curPane.id, res.terminal, targetHost);
+    else if (eqHost(focusRef().hostID, targetHost) && a.ws === app.wsId) adoptTerminal(res.terminal, { placement: 'tab', focus: true });
+    if (eqHost(focusRef().hostID, targetHost)) bus.emit('agents-changed');
     return { res };
   } catch (e) {
-    if (focusRef().hostID === targetHost) pane?.showBanner?.(null);
-    const stale = requireFocus && !stillFocused(focus);
+    if (pane && !pane.released && (eqHost(focusRef().hostID, targetHost) || pane.floating)) pane.showBanner?.(null);
+    const stale = requireFocus && !floatingLive() && !stillFocused(focus);
     if (e.status === 409 && e.body?.code === 'busy') return { busy: e.message, ...(stale ? { stale: true } : {}) };
     return { error: e.message, ...(stale ? { stale: true } : {}) };
   } finally {
@@ -59,39 +66,46 @@ async function send(a, force, profile, options = {}, focus = focusRef(), { hostI
 // restart, or force it (the CLI no longer reacts).
 export async function restartAgent(a) {
   const focus = focusRef();
-  if (a?.hostID && a.hostID !== focus.hostID) return null;
+  const targetHost = a?.hostID || focus.hostID;
+  const candPane = a?.terminal && typeof paneOf === 'function' ? paneOf(a.terminal, targetHost) : null;
+  const floatingPane = candPane?.floating && !candPane.released && candPane.agent?.run === a?.run && eqHost(candPane.hostID || targetHost, targetHost) ? candPane : null;
+  if (a?.hostID && !eqHost(a.hostID, focus.hostID) && !floatingPane) return null;
+  const validScope = () => (floatingPane
+    ? !floatingPane.released && floatingPane.floating && floatingPane.agent?.run === a?.run && (typeof paneOf !== 'function' || paneOf(floatingPane.id, targetHost) === floatingPane)
+    : stillFocused(focus));
   const block = restartBlock(a);
   if (block) { toast(`${a ? `「${titleOf(a)}」` : ''}${block}`, 'warn'); return null; }
-  if (restarting.has(restartKey(focus.hostID, a.run))) return null;
+  if (restarting.has(restartKey(targetHost, a.run))) return null;
   let options = {};
   if (a.leader && a.engine === 'codex') {
     try {
-      const detail = await apiFor(focus.hostID).agent(a.run);
-      if (!stillFocused(focus)) return null;
+      const detail = await apiFor(targetHost).agent(a.run);
+      if (!validScope()) return null;
       const picked = await codexContextDialog({ initial: detail.codexContext, action: '按此选项重启', title: '重启 Codex LD（接着当前会话）' });
-      if (!picked || !stillFocused(focus)) return null;
+      if (!picked || !validScope()) return null;
       options = picked;
-    } catch (e) { if (stillFocused(focus)) toast(`读取 LD 上下文选项失败：${e.message}`, 'err'); return null; }
+    } catch (e) { if (validScope()) toast(`读取 LD 上下文选项失败：${e.message}`, 'err'); return null; }
   }
   // The card already says a turn runs: ask before the request (loomd checks
   // again and answers 409 busy when the turn started since).
-  let out = busyNow(a) ? { busy: a.state === 'waiting' ? '它在等你回答：先在终端里回答或拒绝再重启，或强制重启。' : '先打断再重启，或强制重启（这一轮还没写进会话的内容会丢）。' } : await send(a, false, undefined, options, focus);
-  if (!stillFocused(focus)) return null;
+  const sendOpts = { hostID: targetHost, requireFocus: true, floatingPane };
+  let out = busyNow(a) ? { busy: a.state === 'waiting' ? '它在等你回答：先在终端里回答或拒绝再重启，或强制重启。' : '先打断再重启，或强制重启（这一轮还没写进会话的内容会丢）。' } : await send(a, false, undefined, options, focus, sendOpts);
+  if (!validScope()) return null;
   if (out.busy) {
     const stop = !interruptBlock(a);
     const pick = await modal({ title: `「${titleOf(a)}」还在运行这一轮`, center: true, body: h('p', out.busy),
       buttons: [{ label: '取消', value: null },
         stop ? { label: '先打断再重启', value: 'stop', primary: true } : null,
         { label: '强制重启', value: 'force', danger: true }].filter(Boolean) });
-    if (!stillFocused(focus)) return null;
+    if (!validScope()) return null;
     if (pick === 'stop') {
-      const res = await interruptAgent({ ...a, hostID: focus.hostID });
-      if (!stillFocused(focus) || (!res?.stopped && res?.reason !== 'not_working')) return null;
-      out = await send(a, false, undefined, options, focus);
-    } else if (pick === 'force') out = await send(a, true, undefined, options, focus);
+      const res = await interruptAgent({ ...a, hostID: targetHost });
+      if (!validScope() || (!res?.stopped && res?.reason !== 'not_working')) return null;
+      out = await send(a, false, undefined, options, focus, sendOpts);
+    } else if (pick === 'force') out = await send(a, true, undefined, options, focus, sendOpts);
     else return null;
   }
-  if (!stillFocused(focus)) return null;
+  if (!validScope()) return null;
   if (out.res) toast(`已重启「${titleOf(a)}」，接着原会话`);
   else toast(`重启「${titleOf(a)}」失败：${out.busy || out.error}`, 'err');
   return out.res || null;

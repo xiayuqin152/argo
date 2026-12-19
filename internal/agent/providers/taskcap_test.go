@@ -1145,6 +1145,85 @@ func TestCallerAutonomyCapReadOnly(t *testing.T) {
 	}
 }
 
+func TestCallerIdentityReadOnly(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	taskCapIdx.clear()
+	t.Cleanup(func() { taskCapIdx.clear() })
+	t.Setenv("LOOM_TASK_ID", "")
+	t.Setenv("LOOM_RUN_ID", "")
+
+	// Clean home + unrelated corrupt records stay unaffiliated (BG55-02).
+	corruptTaskDir, err := taskDir("id-unrelated-corrupt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(corruptTaskDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptTaskDir, "meta.json"), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := CallerIdentityReadOnly()
+	if err != nil || id != (CallerIdentity{}) {
+		t.Fatalf("unaffiliated caller = (%+v, %v), want empty", id, err)
+	}
+
+	// Nonexistent env claims do not falsely mark an unaffiliated caller.
+	t.Setenv("LOOM_TASK_ID", "no-such-task")
+	t.Setenv("LOOM_RUN_ID", "no-such-run")
+	id, err = CallerIdentityReadOnly()
+	if err != nil || id != (CallerIdentity{}) {
+		t.Fatalf("unknown env claims = (%+v, %v), want empty", id, err)
+	}
+	t.Setenv("LOOM_TASK_ID", "")
+	t.Setenv("LOOM_RUN_ID", "")
+
+	// Full-autonomy interactive Agent is identified via RunID while Limit stays empty.
+	fullRun := model.Manifest{
+		Version: 1, ID: "id-agent-full", Created: time.Now().UTC(), CWD: dir,
+		Profile:  model.Profile{Engine: "claude", Command: "claude", Name: "Claude Code"},
+		Autonomy: AutonomyFull,
+	}
+	if err := store.Create(fullRun); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(fullRun.ID, "runtime.json", model.Runtime{PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid()), Started: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	id, err = CallerIdentityReadOnly()
+	if d, derr := store.Dir(fullRun.ID); derr == nil {
+		_ = os.RemoveAll(d)
+	}
+	if err != nil || id.RunID != fullRun.ID || id.Limit != "" || id.TaskID != "" {
+		t.Fatalf("full interactive Agent = (%+v, %v), want RunID=%q Limit=''", id, err, fullRun.ID)
+	}
+
+	// Full-autonomy background task is identified via TaskID (both ancestry and LOOM_TASK_ID).
+	writeTaskRecord(t, TaskMeta{
+		ID: "id-bg-full", ProtocolVersion: TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Profile: "Claude Code",
+		Autonomy: AutonomyFull, Status: TaskRunning, Created: time.Now(),
+		PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid()), Workdir: dir,
+	})
+	id, err = CallerIdentityReadOnly()
+	if err != nil || id.TaskID != "id-bg-full" || id.Limit != AutonomyFull || id.FromAgent {
+		t.Fatalf("full background task (ancestry) = (%+v, %v)", id, err)
+	}
+	if d, derr := taskDir("id-bg-full"); derr == nil {
+		_ = os.RemoveAll(d)
+	}
+	taskCapIdx.clear()
+
+	// Claimed corrupt LOOM_TASK_ID fails closed.
+	t.Setenv("LOOM_TASK_ID", "id-unrelated-corrupt")
+	if _, err := CallerIdentityReadOnly(); err == nil {
+		t.Fatal("claimed corrupt LOOM_TASK_ID must fail closed")
+	}
+}
+
 // K13: drainQueueFromCheck must use single-shot `task _drain --once` so it
 // immediately drains newly unblocked queued tasks even when another waker holds
 // .drain.lock, and must strip caller identity env vars before spawning.

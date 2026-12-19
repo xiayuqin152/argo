@@ -229,8 +229,8 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		if !claimed {
 			return err
 		}
-		if isNotSent(err) {
-			// No input exchange started. Restore the prior dedupe state
+		if isNotSent(err) || isAgentInputRefused(err) {
+			// No input exchange wrote bytes. Restore the prior dedupe state
 			// under the same hook lock so a user retry remains possible.
 			if hadClaim {
 				claims[body.Agent] = previous
@@ -346,9 +346,12 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var refused terminalOnly
+	var held errHeld
+	var remote *ptyd.RemoteError
 	if errors.As(err, &refused) {
 		writeError(w, refused.status, err)
-	} else if errors.Is(err, errStaleQuestion) {
+	} else if errors.Is(err, errStaleQuestion) || errors.As(err, &held) ||
+		errors.As(err, &remote) && remote.Code() == "terminal_exited" {
 		writeError(w, http.StatusConflict, err)
 	} else if err != nil {
 		fail(w, err)
@@ -560,7 +563,7 @@ func (s *Server) finishReviewSubmit(ctx context.Context, run, agent, base, termI
 		if !claimed {
 			return nil
 		}
-		if isNotSent(werr) {
+		if isNotSent(werr) || isAgentInputRefused(werr) {
 			if hadClaim {
 				claims[agent] = previous
 			} else {

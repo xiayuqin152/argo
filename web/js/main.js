@@ -364,7 +364,7 @@ let inputAt = 0;
 const noteInput = () => { inputAt = Date.now(); };
 window.addEventListener('keydown', noteInput, true);
 window.addEventListener('pointerdown', noteInput, true);
-const allowAgentFocus = () => !dialogOpen() && !menuOpen() && !activeInput(Date.now(), inputAt);
+const allowAgentFocus = () => !dialogOpen() && !menuOpen() && !settings.settingsOpen() && !overview.overviewOpen() && !activeInput(Date.now(), inputAt);
 
 // ---------- workspaces and contexts ----------
 let wsSeq = 0;
@@ -696,14 +696,14 @@ const prefetch = new WsPrefetch({
 });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { prefetch.leave(); prefetch.cancel(); } });
 
-async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNavigation(), valid = () => true, bootPrefetched = null, provisional = false } = {}) {
+async function switchWorkspace(id, ctx = null, { focus = false, auto = false, passive = false, intent = beginNavigation(), valid = () => true, bootPrefetched = null, provisional = false } = {}) {
   if (!intent() || !valid()) return false;
   sidebar.revealWorkspace(id, { preserveFilter: true });
   closeMenu();
   closeTabSearch();
-  closeSettingsForNavigation();
+  if (!auto && !passive && !provisional) closeSettingsForNavigation();
   if (id && app.wsId === id) {
-    if (ctx) switchContext(ctx, { focus, intent });
+    if (ctx) switchContext(ctx, { focus, passive: auto || passive || provisional, intent });
     else if (focus) focusHere();
     if (term.workspaceStatus() !== 'ready' && term.workspaceStatus() !== 'loading') retryWorkspaceTerminals(id, { manual: true });
     // Callers follow a switch with "act on this terminal" (Agent row, card, new
@@ -744,7 +744,7 @@ async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNa
   // Show the selected context while the terminal list is being
   // confirmed; loadWorkspaceTerminals already put the terminal area in that
   // explicit loading state, or drew a revisit's live panes.
-  if (want) switchContext(want, { force: true, intent, ...(provisional ? { save: false } : {}) });
+  if (want) switchContext(want, { force: true, passive: auto || passive || provisional, intent, ...(provisional ? { save: false } : {}) });
   else { app.ui.ctx = null; term.showContext(null); sidebar.render(); }
   // A revisit's panes are live: the keyboard goes there now, not after the read.
   if (revisit && focus) focusHere();
@@ -1217,7 +1217,9 @@ function showAuth() {
 // ---------- settings page (contents owned by settings.js) ----------
 function closeSettingsForNavigation() {
   if (settings.settingsOpen()) settings.closeSettings({ focus: false });
+  if (overview.overviewOpen()) overview.closeOverview({ restore: false });
 }
+bus.on('reveal-center', closeSettingsForNavigation);
 bus.on('settings-visibility', (open) => {
   mainEl.classList.toggle('settings-active', !!open);
   settingsEl.hidden = !open;
@@ -1277,6 +1279,9 @@ const whyCenter = (fallback = '先在侧栏选一个仓库或任务') => () => (
     : overview.overviewOpen() ? '先关闭总览'
       : typeof fallback === 'function' ? fallback() : fallback
 );
+const filesWsVisible = () => needWs() && !settings.settingsOpen();
+const filesCtxVisible = () => needCtx() && !settings.settingsOpen();
+const whyNotSettings = (fallback = '先在侧栏选一个仓库或任务') => () => (settings.settingsOpen() ? '先关闭设置' : fallback);
 C('switchContext', '切换上下文…', () => openPalette('contexts'), ['Mod+K', 'Mod+Ctrl+K'], { icon: 'search', category: '上下文', enabled: needWs });
 C('commandPalette', '命令面板…', () => openPalette('commands'), 'Mod+Shift+P', { icon: 'chevron' });
 // FT8-01: the Mac 「帮助 › 键盘快捷键」 item and the palette entry.
@@ -1298,13 +1303,13 @@ C('taskHistory', '后台任务', () => {
   }).catch((e) => toastError('打开后台任务失败：', e));
   return true;
 }, undefined, { icon: 'task', category: 'Agent', enabled: needWs, keywords: '任务历史 搜索 续跑 轮次 汇报 worker task history' });
-C('workspaceFiles', '显示/隐藏文件面板', () => { files.setRightPanel(files.rightPanel() === 'files' ? 'none' : 'files'); return true; }, 'Mod+B', { icon: 'files', category: '视图', enabled: needWs });
-C('findWorkspaceFile', '查找工作区文件…', () => { files.focusFileSearch(); return true; }, undefined, { icon: 'search', category: '视图', enabled: needCtx });
+C('workspaceFiles', '显示/隐藏文件面板', () => { files.setRightPanel(files.rightPanel() === 'files' ? 'none' : 'files'); return true; }, 'Mod+B', { icon: 'files', category: '视图', enabled: filesWsVisible, why: whyNotSettings('先选择一个工作区') });
+C('findWorkspaceFile', '查找工作区文件…', () => { files.focusFileSearch(); return true; }, undefined, { icon: 'search', category: '视图', enabled: filesCtxVisible, why: whyNotSettings() });
 C('quickOpen', '快速打开文件…', () => {
   if (!app.ws || !app.ui.ctx || !contextExists(app.ws, app.ui.ctx)) { toast('先打开一个有文件夹的工作区', 'warn'); return false; }
   return import('./quick-open.js').then((m) => m.openQuickOpen()).catch((e) => toastError('打开快速打开失败：', e));
 }, 'Mod+P', { icon: 'search', category: '视图', enabled: needCtx });
-C('focusFiles', '聚焦文件树', () => { files.focusTree(); return true; }, 'Mod+Shift+E', { icon: 'files', category: '视图', enabled: needCtx });
+C('focusFiles', '聚焦文件树', () => { files.focusTree(); return true; }, 'Mod+Shift+E', { icon: 'files', category: '视图', enabled: filesCtxVisible, why: whyNotSettings() });
 C('gitPanel', '查看工作区改动', () => {
   if (commandSource() === 'key' && runCommand('browserFindPrevious')) return true;
   return showChanges();
@@ -1381,10 +1386,10 @@ C('nextAttention', '下一个等你处理的 Agent', () => nextAttention(), 'Mod
 C('leaveNow', '我先走了…', () => openLeave(), null, { icon: 'clock', category: 'Agent' });
 C('skillsCenter', '技能中心…', () => openSkills(), undefined, { icon: 'files', category: 'Agent', enabled: needCtx, why: '先在侧栏选一个仓库或任务', keywords: '技能 skills 安装 更新 回滚' });
 C('readonlyConsult', '只读多 Agent 会诊…', () => openConsults(), undefined, { icon: 'agents', category: 'Agent', enabled: needCtx, why: '先在侧栏选一个仓库或任务', keywords: '会诊 只读 多 Agent 比较 共识 分歧 consult' });
-C('sessionLibrary', '历史会话…', () => openSessions(), 'Mod+Shift+H', { icon: 'clock', category: 'Agent', enabled: needCtx, keywords: '历史 会话 恢复 resume 继续 会话历史' });
+C('sessionLibrary', '历史会话…', () => openSessions(), 'Mod+Shift+H', { icon: 'clock', category: 'Agent', enabled: filesCtxVisible, why: whyNotSettings(), keywords: '历史 会话 恢复 resume 继续 会话历史' });
 C('sessionLibraryManage', '在整页中管理历史会话…', () => openSessionsPage(), undefined, { icon: 'files', category: 'Agent', enabled: needCtx, why: '先在侧栏选一个仓库或任务', keywords: '历史 会话 回收站 批量 清理 管理' });
-C('sessionBodySearch', '搜索历史会话正文…', () => openSessions({ focus: true }), undefined, { icon: 'search', category: 'Agent', enabled: needCtx });
-C('externalSessions', '查看外部终端中的会话…', () => openSessions({ external: true }), undefined, { category: 'Agent', enabled: needCtx, why: '先选择一个工作区', keywords: '其他会话 外部会话 tmux 续接' });
+C('sessionBodySearch', '搜索历史会话正文…', () => openSessions({ focus: true }), undefined, { icon: 'search', category: 'Agent', enabled: filesCtxVisible, why: whyNotSettings() });
+C('externalSessions', '查看外部终端中的会话…', () => openSessions({ external: true }), undefined, { category: 'Agent', enabled: filesCtxVisible, why: whyNotSettings('先选择一个工作区'), keywords: '其他会话 外部会话 tmux 续接' });
 C('activeSessions', '活动会话…', () => sidebar.openActivities(app.ws), undefined, { icon: 'agents', category: 'Agent', enabled: needWs });
 C('recentToasts', '最近的提示', () => showRecentToasts(), undefined, { icon: 'bell', category: '视图' });
 C('perfDiag', '性能诊断', () => loadPerfdiag().then((m) => m.run()).catch((e) => toastError('性能诊断失败：', e)), undefined, { icon: 'chart', category: '诊断' });
@@ -1824,7 +1829,7 @@ async function readWorkspaces({ manual = false, background = false } = {}) {
         // Another client may have deleted the workspace this page is on. Do
         // not keep rendering it against a server that no longer knows it.
         if (app.wsId && !list.some((w) => w.id === app.wsId)) {
-          void switchWorkspace(list[0]?.id || null);
+          void switchWorkspace(list[0]?.id || null, null, { passive: true });
           return true;
         }
         // A manual retry after the initial workspace-list failure must also
@@ -1836,7 +1841,7 @@ async function readWorkspaces({ manual = false, background = false } = {}) {
           if (want) wantWs = null;
           if (!intent() || want?.intent && !want.intent()) return true;
           const pick = list.find((w) => w.id === want?.wsID) || list.find((w) => w.id === deepWs) || list.find((w) => w.id === last) || list[0];
-          void switchWorkspace(pick.id, want && pick.id === want.wsID ? want.ctx : null, { focus: !!want?.focus, intent: want?.intent || intent });
+          void switchWorkspace(pick.id, want && pick.id === want.wsID ? want.ctx : null, { focus: !!want?.focus, passive: !want, intent: want?.intent || intent });
         }
         // The host answered and really has no workspace: stop showing "reading".
         if (!app.wsId && !list.length) settleNoWorkspace(hostID);
@@ -2406,7 +2411,7 @@ const ready = (async () => {
   // An unreachable terminal list returns after one attempt and schedules the
   // next (D-reconnect), so boot becomes ready instead of hanging. A deep-linked
   // terminal is focused by the terminal-list success path above.
-  const opening = switchWorkspace(first?.id || null, null, { intent: navigationIntent() });
+  const opening = switchWorkspace(first?.id || null, null, { passive: true, intent: navigationIntent() });
   if (bootDown) void opening; else await opening;
   if (!bootDown && bootOpening) await bootOpening;
   if (bootCached) agents.syncWorkspaces();

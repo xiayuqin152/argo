@@ -31,7 +31,11 @@ func withCode(err error, code string) error {
 }
 
 func queueFail(w http.ResponseWriter, err error) {
+	if isAgentInputRefused(err) {
+		err = markNotSent(err)
+	}
 	var held errHeld
+	var remote *ptyd.RemoteError
 	switch {
 	case errors.Is(err, errWakeOrigin):
 		writeError(w, http.StatusConflict, withCode(err, "session_changed"))
@@ -40,6 +44,9 @@ func queueFail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, withCode(err, "dialog"))
 		return
 	case errors.As(err, &held):
+		writeError(w, http.StatusConflict, err)
+		return
+	case errors.As(err, &remote) && remote.Code() == "terminal_exited":
 		writeError(w, http.StatusConflict, err)
 		return
 	}

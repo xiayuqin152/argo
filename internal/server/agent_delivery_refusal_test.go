@@ -1,0 +1,941 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	"loom/internal/ptyd"
+)
+
+func TestOriginInputResultClassification(t *testing.T) {
+	if got := originInputResult([]byte("x"), true, nil); got != nil {
+		t.Fatalf("nil error = %v, want nil", got)
+	}
+	for _, tc := range []struct {
+		name      string
+		data      []byte
+		started   bool
+		err       error
+		wantNot   bool
+		wantUncer bool
+	}{
+		{name: "not-started-no-answer", data: []byte("x"), started: false, err: ptyd.ErrNoAnswer, wantNot: true},
+		{name: "empty-data-no-answer", data: nil, started: true, err: ptyd.ErrNoAnswer, wantNot: true},
+		{name: "keyboard-changed", data: []byte("x"), started: true, err: ptyd.ErrKeyboardChanged, wantNot: true},
+		{name: "terminal-not-found", data: []byte("x"), started: true, err: &ptyd.RemoteError{Msg: "terminal not found"}, wantNot: true},
+		{name: "terminal-exited", data: []byte("x"), started: true, err: &ptyd.RemoteError{Msg: "terminal has exited"}, wantNot: true},
+		{name: "agent-input-unsupported", data: []byte("x"), started: true, err: ptyd.ErrAgentInputUnsupported, wantNot: true},
+		{name: "ptyd-unavailable", data: []byte("x"), started: true, err: ptyd.ErrUnavailable, wantNot: true},
+		{name: "started-no-answer", data: []byte("x"), started: true, err: ptyd.ErrNoAnswer, wantUncer: true},
+		{name: "started-generic-remote", data: []byte("x"), started: true, err: &ptyd.RemoteError{Msg: "write failed"}, wantUncer: true},
+		{name: "started-unexpected-fail-closed", data: []byte("x"), started: true, err: errors.New("unexpected io error"), wantUncer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := originInputResult(tc.data, tc.started, tc.err)
+			if isNotSent(got) != tc.wantNot {
+				t.Fatalf("isNotSent(%v) = %v, want %v", got, isNotSent(got), tc.wantNot)
+			}
+			if uncertainInput(got) != tc.wantUncer {
+				t.Fatalf("uncertainInput(%v) = %v, want %v", got, uncertainInput(got), tc.wantUncer)
+			}
+		})
+	}
+}
+
+func TestAgentReplyDefiniteRefusalsRollBackClaimAndEmitNotSent(t *testing.T) {
+	cases := []struct {
+		name       string
+		ptyErr     string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "unsupported-op", ptyErr: `unknown op "input-agent"`, wantStatus: http.StatusInternalServerError},
+		{name: "identity-changed", ptyErr: "terminal identity changed", wantStatus: http.StatusConflict},
+		{name: "terminal-exited", ptyErr: "terminal has exited", wantStatus: http.StatusConflict, wantCode: "terminal_exited"},
+		{name: "terminal-not-found", ptyErr: "terminal not found", wantStatus: http.StatusNotFound, wantCode: "terminal_not_found"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m, term := managedInputFixture(t)
+			s.attempts = newAttemptCache()
+			markSignalsReady(s, term.ID)
+			askQuestion(t, m, "q1")
+			e, err := s.agents.load(m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			qid := questionIdentity(m, e.snap.Agents[0])
+			e.mu.Unlock()
+
+			var failNext atomic.Bool
+			failNext.Store(true)
+			var writes atomic.Int32
+			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+				return &ptyd.Response{OK: true, Version: ptyd.Version}
+			}, func(req ptyd.Request) ptyd.Response {
+				switch req.Op {
+				case "list":
+					return ptyd.Response{OK: true, Terminals: []ptyd.Info{term}}
+				case "get":
+					return ptyd.Response{OK: true, Terminal: &term}
+				case "screen":
+					return ptyd.Response{OK: true, Screen: &idleScreen}
+				case "input-agent":
+					writes.Add(1)
+					if failNext.Swap(false) {
+						return ptyd.Response{OK: false, Error: tc.ptyErr}
+					}
+					return ptyd.Response{OK: true}
+				default:
+					return ptyd.Response{OK: true}
+				}
+			})
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /api/agents/{run}/reply", s.idempotent(s.replyToQuestion))
+			body := map[string]any{"terminal": term.ID, "questionID": qid, "text": "同意"}
+
+			first := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/reply", body, "reply-refusal-1")
+			if first.Code != tc.wantStatus {
+				t.Fatalf("first status = %d %s, want %d", first.Code, first.Body, tc.wantStatus)
+			}
+			assertNotSent(t, first, true)
+			if tc.wantCode != "" {
+				var resp map[string]any
+				if err := json.Unmarshal(first.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("unmarshal: %v", err)
+				}
+				if resp["code"] != tc.wantCode {
+					t.Fatalf("code = %v, want %q (%s)", resp["code"], tc.wantCode, first.Body)
+				}
+			}
+
+			// Verify question-replies.json claim was rolled back so a fresh attempt works.
+			var claims map[string]string
+			if err := store.Read(m.ID, "question-replies.json", &claims); err != nil && !os.IsNotExist(err) {
+				t.Fatalf("read claims: %v", err)
+			}
+			if claims[""] != "" {
+				t.Fatalf("claim was not rolled back: %+v", claims)
+			}
+
+			// Retry with a fresh attempt after ptyd recovery succeeds (not burned with 409 stale).
+			retry := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/reply", body, "reply-refusal-2")
+			if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 2 {
+				t.Fatalf("retry = %d %s dup=%q writes=%d", retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
+			}
+		})
+	}
+}
+
+func TestAgentReplySecondStepRefusalOmitsNotSentAndRetainsAttempt(t *testing.T) {
+	s, m, term := managedInputFixture(t)
+	s.attempts = newAttemptCache()
+	markSignalsReady(s, term.ID)
+	// Custom free-text reply for a question with options uses multi-step key
+	// writes (option selection -> paste -> Enter), so step 0 succeeds and step 1
+	// hits terminal_exited.
+	askQuestion(t, m, "q-multi")
+	e, err := s.agents.load(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qid := questionIdentity(m, e.snap.Agents[0])
+	e.mu.Unlock()
+
+	var step atomic.Int32
+	s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+		return &ptyd.Response{OK: true, Version: ptyd.Version}
+	}, func(req ptyd.Request) ptyd.Response {
+		switch req.Op {
+		case "list":
+			return ptyd.Response{OK: true, Terminals: []ptyd.Info{term}}
+		case "get":
+			return ptyd.Response{OK: true, Terminal: &term}
+		case "screen":
+			return ptyd.Response{OK: true, Screen: &idleScreen}
+		case "input-agent":
+			if step.Add(1) == 1 {
+				return ptyd.Response{OK: true}
+			}
+			return ptyd.Response{OK: false, Error: "terminal has exited"}
+		default:
+			return ptyd.Response{OK: true}
+		}
+	})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/agents/{run}/reply", s.idempotent(s.replyToQuestion))
+	body := map[string]any{"terminal": term.ID, "questionID": qid, "text": "custom free-form answer"}
+
+	first := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/reply", body, "reply-multi-1")
+	if first.Code != http.StatusConflict {
+		t.Fatalf("first = %d %s, want 409", first.Code, first.Body)
+	}
+	assertNotSent(t, first, false)
+	if step.Load() != 2 {
+		t.Fatalf("input-agent calls = %d, want 2", step.Load())
+	}
+
+	replay := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/reply", body, "reply-multi-1")
+	if replay.Code != http.StatusConflict || replay.Header().Get("X-Loom-Duplicate") != "1" || step.Load() != 2 {
+		t.Fatalf("replay = %d %s dup=%q steps=%d", replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), step.Load())
+	}
+	assertNotSent(t, replay, false)
+}
+
+func markSignalsReady(s *Server, termID string) {
+	ready := make(chan struct{})
+	close(ready)
+	s.signalWatch = map[string]*signalWatch{termID: {ready: ready}}
+}
+
+func TestQueueFirstPasteDefiniteRefusalsEmitNotSentAndRollBack(t *testing.T) {
+	cases := []struct {
+		name       string
+		ptyErr     string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "terminal-exited", ptyErr: "terminal has exited", wantStatus: http.StatusConflict, wantCode: "terminal_exited"},
+		{name: "terminal-not-found", ptyErr: "terminal not found", wantStatus: http.StatusNotFound, wantCode: "terminal_not_found"},
+		{name: "identity-changed", ptyErr: "terminal identity changed", wantStatus: http.StatusConflict},
+		{name: "unsupported-op", ptyErr: `unknown op "input-agent"`, wantStatus: http.StatusInternalServerError},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m, term := managedInputFixture(t)
+			s.attempts = newAttemptCache()
+			s.timing = Timing{KnownEnterDelay: time.Millisecond}
+			markSignalsReady(s, term.ID)
+			stubScreen(t, idleScreen, nil)
+			notificationHook(t, m, "Stop", nil)
+
+			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+				return &ptyd.Response{OK: true, Version: ptyd.Version}
+			}, func(req ptyd.Request) ptyd.Response {
+				switch req.Op {
+				case "list":
+					return ptyd.Response{OK: true, Terminals: []ptyd.Info{term}}
+				case "get":
+					return ptyd.Response{OK: true, Terminal: &term}
+				case "screen":
+					return ptyd.Response{OK: true, Screen: &idleScreen}
+				case "input-agent":
+					return ptyd.Response{OK: false, Error: tc.ptyErr}
+				default:
+					return ptyd.Response{OK: true}
+				}
+			})
+
+			mux := http.NewServeMux()
+			s.registerQueue(mux)
+			body := map[string]any{"text": "hello", "when": "now", "submit": true}
+			w := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/queue", body, "queue-refusal-1")
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d %s, want %d", w.Code, w.Body, tc.wantStatus)
+			}
+			assertNotSent(t, w, true)
+			if tc.wantCode != "" {
+				var resp map[string]any
+				if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("unmarshal: %v", err)
+				}
+				if resp["code"] != tc.wantCode {
+					t.Fatalf("code = %v, want %q (%s)", resp["code"], tc.wantCode, w.Body)
+				}
+			}
+
+			// First-paste refusal must roll back the queue item.
+			getW := boundaryRequest(mux, http.MethodGet, "/api/agents/"+m.ID+"/queue", nil, "")
+			var view queueView
+			if err := json.Unmarshal(getW.Body.Bytes(), &view); err != nil {
+				t.Fatalf("unmarshal queue: %v (%s)", err, getW.Body)
+			}
+			if len(view.Items) != 0 {
+				t.Fatalf("queue items = %+v, want empty after first-paste refusal", view.Items)
+			}
+		})
+	}
+}
+
+func TestQueuePostPasteEnterIdentityAndExitRefusalsDoNotKeepPasted(t *testing.T) {
+	t.Run("post-paste-enter-identity-changed-returns-409-and-unknown", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		s.timing = Timing{KnownEnterDelay: time.Millisecond}
+		markSignalsReady(s, term.ID)
+		stubScreen(t, idleScreen, nil)
+		notificationHook(t, m, "Stop", nil)
+
+		var calls atomic.Int32
+		s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+			return &ptyd.Response{OK: true, Version: ptyd.Version}
+		}, func(req ptyd.Request) ptyd.Response {
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{term}}
+			case "get":
+				return ptyd.Response{OK: true, Terminal: &term}
+			case "screen":
+				return ptyd.Response{OK: true, Screen: &idleScreen}
+			case "input-agent":
+				if calls.Add(1) == 1 {
+					return ptyd.Response{OK: true}
+				}
+				return ptyd.Response{OK: false, Error: "terminal identity changed"}
+			default:
+				return ptyd.Response{OK: true}
+			}
+		})
+
+		mux := http.NewServeMux()
+		s.registerQueue(mux)
+		body := map[string]any{"text": "OLD-RUN-QUEUE-MESSAGE", "when": "now", "submit": true}
+		w := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/queue", body, "queue-handoff-1")
+		if w.Code != http.StatusConflict {
+			t.Fatalf("post-paste enter identity-changed = %d %s, want 409 (not 200 Pasted)", w.Code, w.Body)
+		}
+		assertNotSent(t, w, false)
+
+		getW := boundaryRequest(mux, http.MethodGet, "/api/agents/"+m.ID+"/queue", nil, "")
+		var view queueView
+		if err := json.Unmarshal(getW.Body.Bytes(), &view); err != nil {
+			t.Fatalf("unmarshal queue: %v", err)
+		}
+		if len(view.Items) != 1 || view.Items[0].DeliveryUnknown == "" || view.Items[0].Pasted != nil {
+			t.Fatalf("queue after post-paste handoff = %+v, want 1 DeliveryUnknown item (not Pasted)", view.Items)
+		}
+	})
+
+	t.Run("post-paste-enter-terminal-exited-marks-unknown-not-pasted", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		s.timing = Timing{KnownEnterDelay: time.Millisecond}
+		markSignalsReady(s, term.ID)
+		stubScreen(t, idleScreen, nil)
+		notificationHook(t, m, "Stop", nil)
+
+		var calls atomic.Int32
+		s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+			return &ptyd.Response{OK: true, Version: ptyd.Version}
+		}, func(req ptyd.Request) ptyd.Response {
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{term}}
+			case "get":
+				return ptyd.Response{OK: true, Terminal: &term}
+			case "screen":
+				return ptyd.Response{OK: true, Screen: &idleScreen}
+			case "input-agent":
+				if calls.Add(1) == 1 {
+					return ptyd.Response{OK: true}
+				}
+				return ptyd.Response{OK: false, Error: "terminal has exited"}
+			default:
+				return ptyd.Response{OK: true}
+			}
+		})
+
+		mux := http.NewServeMux()
+		s.registerQueue(mux)
+		body := map[string]any{"text": "OLD-RUN-EXITED-BEFORE-ENTER", "when": "now", "submit": true}
+		w := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/queue", body, "queue-exit-enter-1")
+		var res DeliverResult
+		if w.Code == http.StatusOK {
+			if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if res.Pasted {
+				t.Fatalf("post-paste terminal_exited falsely entered keepPasted: %s", w.Body)
+			}
+		} else {
+			assertNotSent(t, w, false)
+		}
+
+		getW := boundaryRequest(mux, http.MethodGet, "/api/agents/"+m.ID+"/queue", nil, "")
+		var view queueView
+		if err := json.Unmarshal(getW.Body.Bytes(), &view); err != nil {
+			t.Fatalf("unmarshal queue: %v", err)
+		}
+		if len(view.Items) != 1 || view.Items[0].DeliveryUnknown == "" || view.Items[0].Pasted != nil {
+			t.Fatalf("queue after post-paste terminal_exited = %+v, want 1 DeliveryUnknown item (not Pasted)", view.Items)
+		}
+	})
+
+	t.Run("multichunk-paste-identity-changed-returns-409-without-notsent", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		s.timing = Timing{KnownEnterDelay: time.Millisecond}
+		markSignalsReady(s, term.ID)
+		stubScreen(t, idleScreen, nil)
+		notificationHook(t, m, "Stop", nil)
+
+		s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+			return &ptyd.Response{OK: true, Version: ptyd.Version}
+		}, func(req ptyd.Request) ptyd.Response {
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{term}}
+			case "get":
+				return ptyd.Response{OK: true, Terminal: &term}
+			case "screen":
+				return ptyd.Response{OK: true, Screen: &idleScreen}
+			case "input-agent":
+				return ptyd.Response{OK: false, Error: "terminal identity changed"}
+			default:
+				return ptyd.Response{OK: true}
+			}
+		})
+
+		mux := http.NewServeMux()
+		s.registerQueue(mux)
+		bigText := strings.Repeat("a", hcSingleChunkLimit+512)
+		body := map[string]any{"text": bigText, "when": "now", "submit": true}
+		w := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/queue", body, "queue-multichunk-1")
+		if w.Code != http.StatusConflict {
+			t.Fatalf("multichunk identity-changed = %d %s, want 409", w.Code, w.Body)
+		}
+		assertNotSent(t, w, false)
+
+		getW := boundaryRequest(mux, http.MethodGet, "/api/agents/"+m.ID+"/queue", nil, "")
+		var view queueView
+		if err := json.Unmarshal(getW.Body.Bytes(), &view); err != nil {
+			t.Fatalf("unmarshal queue: %v", err)
+		}
+		if len(view.Items) != 1 || view.Items[0].DeliveryUnknown == "" {
+			t.Fatalf("queue after multichunk identity-changed = %+v, want 1 DeliveryUnknown item", view.Items)
+		}
+	})
+}
+
+func TestTerminalCompactDefaultPrePasteRefusalsSetNotSent(t *testing.T) {
+	cases := []struct {
+		name       string
+		failOp     string // "second-get" or "input"
+		ptyErr     string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "second-get-not-found", failOp: "second-get", ptyErr: "terminal not found", wantStatus: http.StatusNotFound, wantCode: "terminal_not_found"},
+		{name: "second-get-unavailable", failOp: "second-get", ptyErr: ptyd.ErrUnavailable.Error(), wantStatus: http.StatusServiceUnavailable, wantCode: "ptyd_unavailable"},
+		{name: "input-not-found", failOp: "input", ptyErr: "terminal not found", wantStatus: http.StatusNotFound, wantCode: "terminal_not_found"},
+		{name: "input-terminal-exited", failOp: "input", ptyErr: "terminal has exited", wantStatus: http.StatusConflict, wantCode: "terminal_exited"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			cur := compactTestUnmanaged("session-compact-refusal", now)
+			origUnmanaged := terminalInputUnmanaged
+			t.Cleanup(func() { terminalInputUnmanaged = origUnmanaged })
+			terminalInputUnmanaged = func(_ *Server, ctx context.Context, _ ptyd.Info) (*terminalUnmanaged, *unmanagedNative) {
+				if ctx.Err() != nil {
+					return nil, nil
+				}
+				cp := *cur
+				return &cp, nil
+			}
+
+			term := ptyd.Info{ID: "term-compact-refusal", Alive: true, PID: 42}
+			var mu sync.Mutex
+			shouldFail := true
+			getCalls := 0
+			var writes atomic.Int32
+
+			s := &Server{
+				ctx:      t.Context(),
+				attempts: newAttemptCache(),
+				timing:   Timing{KnownEnterDelay: 5 * time.Millisecond},
+			}
+			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+				return &ptyd.Response{OK: true, Version: ptyd.Version}
+			}, func(req ptyd.Request) ptyd.Response {
+				switch req.Op {
+				case "get":
+					mu.Lock()
+					getCalls++
+					// get #1: compactTerminal:159, get #2: lockSubmitContext, get #3: writeTerminalInputContext:2082.
+					fail := tc.failOp == "second-get" && shouldFail && getCalls == 3
+					if fail {
+						shouldFail = false
+					}
+					mu.Unlock()
+					if fail {
+						return ptyd.Response{OK: false, Error: tc.ptyErr}
+					}
+					return ptyd.Response{OK: true, Terminal: &term}
+				case "screen":
+					sc := compactIdleScreen
+					return ptyd.Response{OK: true, Screen: &sc}
+				case "input":
+					mu.Lock()
+					fail := tc.failOp == "input" && shouldFail
+					if fail {
+						shouldFail = false
+					}
+					mu.Unlock()
+					if fail {
+						return ptyd.Response{OK: false, Error: tc.ptyErr}
+					}
+					writes.Add(1)
+					return ptyd.Response{OK: true}
+				default:
+					return ptyd.Response{OK: true}
+				}
+			})
+
+			mux := http.NewServeMux()
+			s.registerTerminalRoutes(mux)
+			attempt := "compact-default-refusal-" + tc.name
+			first := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/compact", nil, attempt)
+			if first.Code != tc.wantStatus {
+				t.Fatalf("first = %d %s, want %d", first.Code, first.Body, tc.wantStatus)
+			}
+			assertNotSent(t, first, true)
+			if tc.wantCode != "" {
+				var resp map[string]any
+				if err := json.Unmarshal(first.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("unmarshal: %v", err)
+				}
+				if resp["code"] != tc.wantCode {
+					t.Fatalf("code = %v, want %q (%s)", resp["code"], tc.wantCode, first.Body)
+				}
+			}
+			if writes.Load() != 0 {
+				t.Fatalf("writes after refusal = %d, want 0", writes.Load())
+			}
+
+			// Same X-Loom-Attempt remains retryable and succeeds once recovered.
+			retry := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/compact", nil, attempt)
+			if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 2 {
+				t.Fatalf("retry = %d %s dup=%q writes=%d", retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
+			}
+		})
+	}
+}
+
+func TestTerminalDialogTerminalExitedAndPreWriteRefusals(t *testing.T) {
+	dialogScreen := ptyd.Screen{
+		Lines: []string{
+			" git status",
+			"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+			" Do you want to proceed?",
+			" ❯ 1. Yes",
+			"   2. No",
+			" Esc to cancel",
+		},
+		CursorX: 1,
+		CursorY: 3,
+	}
+	menu, ok := providers.ClaudeDialogMenu(dialogScreen.Lines)
+	if !ok {
+		t.Fatal("fixture did not parse as Claude dialog menu")
+	}
+
+	cases := []struct {
+		name       string
+		managed    bool
+		ptyErr     string
+		wantStatus int
+		wantCode   string
+		wantMsg    string
+	}{
+		{name: "managed-terminal-exited", managed: true, ptyErr: "terminal has exited", wantStatus: http.StatusConflict, wantCode: "terminal_exited", wantMsg: "终端已退出"},
+		{name: "unmanaged-terminal-exited", managed: false, ptyErr: "terminal has exited", wantStatus: http.StatusConflict, wantCode: "terminal_exited", wantMsg: "终端已退出"},
+		{name: "managed-terminal-not-found", managed: true, ptyErr: "terminal not found", wantStatus: http.StatusNotFound, wantCode: "terminal_not_found"},
+		{name: "unmanaged-terminal-not-found", managed: false, ptyErr: "terminal not found", wantStatus: http.StatusNotFound, wantCode: "terminal_not_found"},
+		{name: "managed-unsupported-op", managed: true, ptyErr: `unknown op "input-agent"`, wantStatus: http.StatusInternalServerError},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var s *Server
+			var term ptyd.Info
+			if tc.managed {
+				s, _, term = managedInputFixture(t)
+				s.attempts = newAttemptCache()
+				markSignalsReady(s, term.ID)
+			} else {
+				origProcs := chatForegroundProcesses
+				t.Cleanup(func() { chatForegroundProcesses = origProcs })
+				chatForegroundProcesses = func(int) []providers.ForegroundProcess {
+					return []providers.ForegroundProcess{{PID: 42, Name: "claude", Argv: []string{"claude"}}}
+				}
+				s = agentEventStreamFixture(t)
+				s.attempts = newAttemptCache()
+				term = ptyd.Info{ID: "term-unmanaged-dialog", Alive: true, PID: 42}
+				markSignalsReady(s, term.ID)
+			}
+
+			var failOnce atomic.Bool
+			failOnce.Store(true)
+			var writes atomic.Int32
+			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+				return &ptyd.Response{OK: true, Version: ptyd.Version}
+			}, func(req ptyd.Request) ptyd.Response {
+				switch req.Op {
+				case "get":
+					return ptyd.Response{OK: true, Terminal: &term}
+				case "screen":
+					return ptyd.Response{OK: true, Screen: &dialogScreen}
+				case "input", "input-agent":
+					if failOnce.Swap(false) {
+						return ptyd.Response{OK: false, Error: tc.ptyErr}
+					}
+					writes.Add(1)
+					return ptyd.Response{OK: true}
+				default:
+					return ptyd.Response{OK: true}
+				}
+			})
+
+			mux := http.NewServeMux()
+			s.registerTerminalRoutes(mux)
+			body := map[string]any{
+				"fingerprint": menu.Fingerprint,
+				"index":       0,
+				"label":       menu.Options[0],
+			}
+			attempt := "dialog-refusal-" + tc.name
+			first := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/dialog", body, attempt)
+			if first.Code != tc.wantStatus {
+				t.Fatalf("first = %d %s, want %d", first.Code, first.Body, tc.wantStatus)
+			}
+			assertNotSent(t, first, true)
+			var resp map[string]any
+			if err := json.Unmarshal(first.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if tc.wantCode != "" && resp["code"] != tc.wantCode {
+				t.Fatalf("code = %v, want %q (%s)", resp["code"], tc.wantCode, first.Body)
+			}
+			if tc.wantMsg != "" && !strings.Contains(first.Body.String(), tc.wantMsg) {
+				t.Fatalf("body = %s, want localized %q", first.Body, tc.wantMsg)
+			}
+
+			retry := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/dialog", body, attempt)
+			if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 1 {
+				t.Fatalf("retry = %d %s dup=%q writes=%d", retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
+			}
+		})
+	}
+
+	t.Run("canceled-during-hello-aborts-cleanly-and-remains-retryable", func(t *testing.T) {
+		s, _, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		markSignalsReady(s, term.ID)
+		reqCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var armed, canceled atomic.Bool
+		var writes atomic.Int32
+		s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+			if armed.Load() && canceled.CompareAndSwap(false, true) {
+				cancel()
+			}
+			return &ptyd.Response{OK: true, Version: ptyd.Version}
+		}, func(req ptyd.Request) ptyd.Response {
+			switch req.Op {
+			case "get":
+				return ptyd.Response{OK: true, Terminal: &term}
+			case "screen":
+				armed.Store(true)
+				return ptyd.Response{OK: true, Screen: &dialogScreen}
+			case "input-agent":
+				writes.Add(1)
+				return ptyd.Response{OK: true}
+			default:
+				return ptyd.Response{OK: true}
+			}
+		})
+
+		mux := http.NewServeMux()
+		s.registerTerminalRoutes(mux)
+		body := map[string]any{
+			"fingerprint": menu.Fingerprint,
+			"index":       0,
+			"label":       menu.Options[0],
+		}
+		attempt := "dialog-cancel-1"
+		first := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/dialog", body, attempt, withSourceContext(reqCtx))
+		if first.Body.Len() != 0 || writes.Load() != 0 {
+			t.Fatalf("canceled dialog = %d %q writes=%d, want empty body & 0 writes", first.Code, first.Body.String(), writes.Load())
+		}
+		s.attempts.mu.Lock()
+		retained := len(s.attempts.m)
+		s.attempts.mu.Unlock()
+		if retained != 0 {
+			t.Fatalf("canceled dialog retained %d attempt entries", retained)
+		}
+
+		retry := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/dialog", body, attempt)
+		if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 1 {
+			t.Fatalf("retry = %d %s dup=%q writes=%d", retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
+		}
+	})
+}
+
+func TestAgentInterruptPreWriteRefusalsTerminalExitedAndCancel(t *testing.T) {
+	t.Run("nonexistent-run-404-notsent", func(t *testing.T) {
+		s, _, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		markSignalsReady(s, term.ID)
+		s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+			return &ptyd.Response{OK: true, Version: ptyd.Version}
+		}, func(req ptyd.Request) ptyd.Response {
+			return ptyd.Response{OK: true, Terminal: &term, Terminals: []ptyd.Info{term}}
+		})
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /api/agents/{run}/interrupt", s.idempotent(s.agentInterrupt))
+		w := boundaryRequest(mux, http.MethodPost, "/api/agents/does-not-exist/interrupt", nil, "int-404-attempt")
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("nonexistent run = %d %s, want 404", w.Code, w.Body)
+		}
+		assertNotSent(t, w, true)
+	})
+
+	t.Run("unsupported-engine-and-concurrent-409-notsent", func(t *testing.T) {
+		s, _, _ := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		home := t.TempDir()
+		gm := model.Manifest{
+			ID: store.NewID(), LaunchID: store.NewID(), CWD: home, NativeHome: home,
+			WorkspaceID: "ws", RootSessionID: "root-g", Profile: model.Profile{Engine: "gemini"},
+		}
+		if err := store.Create(gm); err != nil {
+			t.Fatal(err)
+		}
+		meta, _ := json.Marshal(agentMeta{Run: gm.ID, Launch: gm.LaunchID, Engine: "gemini"})
+		gterm := ptyd.Info{ID: "term-gemini", WS: gm.WorkspaceID, Alive: true, Agent: meta}
+		markSignalsReady(s, gterm.ID)
+		s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+			return &ptyd.Response{OK: true, Version: ptyd.Version}
+		}, func(req ptyd.Request) ptyd.Response {
+			return ptyd.Response{OK: true, Terminal: &gterm, Terminals: []ptyd.Info{gterm}}
+		})
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /api/agents/{run}/interrupt", s.idempotent(s.agentInterrupt))
+		w := boundaryRequest(mux, http.MethodPost, "/api/agents/"+gm.ID+"/interrupt", nil, "int-unsupported")
+		if w.Code != http.StatusConflict {
+			t.Fatalf("unsupported engine = %d %s, want 409", w.Code, w.Body)
+		}
+		assertNotSent(t, w, true)
+	})
+
+	t.Run("concurrent-interrupt-409-notsent", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		markSignalsReady(s, term.ID)
+		notificationHook(t, m, "UserPromptSubmit", map[string]any{"prompt": "working"})
+		s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+			return &ptyd.Response{OK: true, Version: ptyd.Version}
+		}, func(req ptyd.Request) ptyd.Response {
+			return ptyd.Response{OK: true, Terminal: &term, Terminals: []ptyd.Info{term}, Screen: &busyScreen}
+		})
+		q, err := s.queue.getContext(t.Context(), m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.mu.Lock()
+		q.interrupting = true
+		q.mu.Unlock()
+		defer func() {
+			q.mu.Lock()
+			q.interrupting = false
+			q.mu.Unlock()
+			s.queue.releaseContext(t.Context(), m.ID, q)
+		}()
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /api/agents/{run}/interrupt", s.idempotent(s.agentInterrupt))
+		w := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/interrupt", nil, "int-concurrent")
+		if w.Code != http.StatusConflict {
+			t.Fatalf("concurrent interrupt = %d %s, want 409", w.Code, w.Body)
+		}
+		assertNotSent(t, w, true)
+	})
+
+	for _, tc := range []struct {
+		name       string
+		ptyErr     string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "terminal-exited", ptyErr: "terminal has exited", wantStatus: http.StatusConflict, wantCode: "terminal_exited"},
+		{name: "terminal-not-found", ptyErr: "terminal not found", wantStatus: http.StatusNotFound, wantCode: "terminal_not_found"},
+		{name: "identity-changed", ptyErr: "terminal identity changed", wantStatus: http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldWait := interruptWait
+			interruptWait = 10 * time.Millisecond
+			t.Cleanup(func() { interruptWait = oldWait })
+
+			s, m, term := managedInputFixture(t)
+			s.attempts = newAttemptCache()
+			markSignalsReady(s, term.ID)
+			notificationHook(t, m, "UserPromptSubmit", map[string]any{"prompt": "working"})
+			stubScreen(t, busyScreen, nil)
+
+			var failOnce atomic.Bool
+			failOnce.Store(true)
+			var writes atomic.Int32
+			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+				return &ptyd.Response{OK: true, Version: ptyd.Version}
+			}, func(req ptyd.Request) ptyd.Response {
+				switch req.Op {
+				case "list":
+					return ptyd.Response{OK: true, Terminals: []ptyd.Info{term}}
+				case "get":
+					return ptyd.Response{OK: true, Terminal: &term}
+				case "screen":
+					return ptyd.Response{OK: true, Screen: &busyScreen}
+				case "input-agent":
+					if failOnce.Swap(false) {
+						return ptyd.Response{OK: false, Error: tc.ptyErr}
+					}
+					writes.Add(1)
+					return ptyd.Response{OK: true}
+				default:
+					return ptyd.Response{OK: true}
+				}
+			})
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /api/agents/{run}/interrupt", s.idempotent(s.agentInterrupt))
+			attempt := "int-pty-" + tc.name
+			first := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/interrupt", nil, attempt)
+			if first.Code != tc.wantStatus {
+				t.Fatalf("first = %d %s, want %d", first.Code, first.Body, tc.wantStatus)
+			}
+			assertNotSent(t, first, true)
+			if tc.wantCode != "" {
+				var resp map[string]any
+				if err := json.Unmarshal(first.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("unmarshal: %v", err)
+				}
+				if resp["code"] != tc.wantCode {
+					t.Fatalf("code = %v, want %q (%s)", resp["code"], tc.wantCode, first.Body)
+				}
+			}
+
+			retry := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/interrupt", nil, attempt)
+			if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 1 {
+				t.Fatalf("retry = %d %s dup=%q writes=%d", retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
+			}
+		})
+	}
+
+	t.Run("canceled-prewrite-aborts-cleanly-without-500", func(t *testing.T) {
+		oldWait := interruptWait
+		interruptWait = 10 * time.Millisecond
+		t.Cleanup(func() { interruptWait = oldWait })
+
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		markSignalsReady(s, term.ID)
+		notificationHook(t, m, "UserPromptSubmit", map[string]any{"prompt": "working"})
+		reqCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var armed, canceled atomic.Bool
+		var writes atomic.Int32
+		stubScreen(t, busyScreen, nil)
+		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			armed.Store(true)
+			return busyScreen, nil
+		}
+		s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+			if armed.Load() && canceled.CompareAndSwap(false, true) {
+				cancel()
+			}
+			return &ptyd.Response{OK: true, Version: ptyd.Version}
+		}, func(req ptyd.Request) ptyd.Response {
+			switch req.Op {
+			case "list":
+				return ptyd.Response{OK: true, Terminals: []ptyd.Info{term}}
+			case "get":
+				return ptyd.Response{OK: true, Terminal: &term}
+			case "input-agent":
+				writes.Add(1)
+				return ptyd.Response{OK: true}
+			default:
+				return ptyd.Response{OK: true}
+			}
+		})
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /api/agents/{run}/interrupt", s.idempotent(s.agentInterrupt))
+		attempt := "int-cancel-1"
+		first := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/interrupt", nil, attempt, withSourceContext(reqCtx))
+		if first.Body.Len() != 0 || writes.Load() != 0 {
+			t.Fatalf("canceled interrupt = %d %q writes=%d, want empty body & 0 writes", first.Code, first.Body.String(), writes.Load())
+		}
+		s.attempts.mu.Lock()
+		retained := len(s.attempts.m)
+		s.attempts.mu.Unlock()
+		if retained != 0 {
+			t.Fatalf("canceled interrupt retained %d attempt entries", retained)
+		}
+
+		retry := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/interrupt", nil, attempt)
+		if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 1 {
+			t.Fatalf("retry = %d %s dup=%q writes=%d", retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
+		}
+	})
+
+	t.Run("uncertain-write-still-keeps-attempt-even-if-context-cancels", func(t *testing.T) {
+		s, m, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		markSignalsReady(s, term.ID)
+		notificationHook(t, m, "UserPromptSubmit", map[string]any{"prompt": "working"})
+		stubScreen(t, busyScreen, nil)
+		s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+			return &ptyd.Response{OK: true, Version: ptyd.Version}
+		}, func(req ptyd.Request) ptyd.Response {
+			return ptyd.Response{OK: true, Terminal: &term, Terminals: []ptyd.Info{term}, Screen: &busyScreen}
+		})
+
+		reqCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		origInput := interruptInput
+		t.Cleanup(func() { interruptInput = origInput })
+		var calls atomic.Int32
+		interruptInput = func(_ *Server, _ context.Context, _ ptyd.Info, _ []byte, _ func() error) error {
+			calls.Add(1)
+			cancel()
+			return errors.Join(errAgentInputUnknown, ptyd.ErrNoAnswer, context.Canceled)
+		}
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /api/agents/{run}/interrupt", s.idempotent(s.agentInterrupt))
+		attempt := "int-uncertain-cancel"
+		first := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/interrupt", nil, attempt, withSourceContext(reqCtx))
+		if first.Body.Len() == 0 || first.Code < 400 {
+			t.Fatalf("uncertain interrupt = %d %s, want retained error response", first.Code, first.Body)
+		}
+		assertNotSent(t, first, false)
+
+		replay := boundaryRequest(mux, http.MethodPost, "/api/agents/"+m.ID+"/interrupt", nil, attempt)
+		if replay.Header().Get("X-Loom-Duplicate") != "1" || calls.Load() != 1 {
+			t.Fatalf("replay = %d %s dup=%q calls=%d, want duplicate replay with 1 call", replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), calls.Load())
+		}
+		assertNotSent(t, replay, false)
+	})
+}

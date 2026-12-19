@@ -240,7 +240,7 @@ func (s *Server) compactTerminal(w http.ResponseWriter, r *http.Request) {
 		if pasted {
 			writeError(w, http.StatusConflict, err)
 		} else {
-			fail(w, err)
+			fail(w, markNotSent(err))
 		}
 	}
 }
