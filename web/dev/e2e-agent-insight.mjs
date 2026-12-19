@@ -283,9 +283,10 @@ try {
   const wd = await waitFor(async () => { const d = await api('GET', `/api/agents/${WRUN}`); return d.workflows?.[0]?.phase === 2 && d.said && d.members?.length === 3 ? d : null; }, 'Argo 读出工作流和「说」');
   ok(wd.said.text === '根因已确认，接下来补测试' && wd.status === 'active', '主 Agent 工作中，「说」取本轮最后一段文字的首行');
   ok(wd.workflows[0].name === 'empty-trace' && wd.workflows[0].done === 1 && wd.workflows[0].failed === 1 && wd.workflows[0].agents === 3, '工作流进度：3 个 Agent，1 完成 1 出错');
+  await ev(`__loom.app.settings.workspaceMode = 'terminal'; __loom.bus.emit('settings', __loom.app.settings); __loom.sidebar.render()`);
   const wrow = `document.querySelector('.t-row[data-id="agent:${wfAgent.id}"]')`;
-  await until(`${wrow}?.title.includes('工作流 empty-trace · 阶段 2/2 Simulate')`, '侧栏行悬停显示工作流阶段 2/2');
-  ok(await ev(`${wrow}.title.includes('说：根因已确认，接下来补测试') && ${wrow}.title.includes('工作流 empty-trace · 阶段 2/2 Simulate')`), '侧栏悬停写出「说」和工作流阶段');
+  await until(`${wrow}?.title.includes('empty-trace · 运行中 · 阶段 2/2 Simulate')`, '侧栏行悬停显示工作流阶段 2/2');
+  ok(await ev(`${wrow}.title.includes('说：根因已确认，接下来补测试') && ${wrow}.title.includes('empty-trace · 运行中 · 阶段 2/2 Simulate')`), '侧栏悬停写出「说」和工作流阶段');
   ok(await ev(`${wrow}.title.split('\\n').includes('sim:python · 已 不到 1 分钟')`), '侧栏悬停逐个列出运行中的子 Agent 和各自时长（FT70-04）');
   await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(WRUN)})`);
   const wpane = `document.querySelector('.agent-session-body[data-run="${WRUN}"]')`;
@@ -313,7 +314,7 @@ try {
       { type: 'workflow_agent', agentId: 's1', label: 'sim:python', phaseTitle: 'Simulate', state: 'progress' }] }));
   await waitFor(async () => (await api('GET', `/api/agents/${WRUN}`)).members.find((m) => m.id === 's1')?.status === 'stopped', '被停掉的工作流成员为「已停止」');
   ok(true, '工作流 killed：运行中的成员记为已停止，不算出错');
-  await until(`!${wrow}?.title.includes('工作流 empty-trace')`, '侧栏的工作流标记消失');
+  await until(`!${wrow}?.title.includes('empty-trace · 运行中')`, '侧栏的工作流标记消失');
   ok(true, '工作流结束后侧栏不再显示工作流标记');
   ok(errors.length === 0, `页面没有异常${errors.length ? '：' + errors.join(' | ') : ''}`);
 } catch (e) {
