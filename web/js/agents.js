@@ -1770,10 +1770,14 @@ function loopActions(a) {
   const nudge = h('button.btn.sm', { type: 'button', title: '把一句纠偏的话放进它的输入框，你改好再发',
     onclick: () => {
       // delivery.js owns the composer (and imports this module): ask it by event.
+      const hostID = a.hostID || activeHostID();
+      if (a.terminal && typeof inspector !== 'undefined' && inspector?.run === a.run && typeof paneOf === 'function' && paneOf(a.terminal, hostID)) {
+        inspector.close(false);
+        if (typeof focusTerminal === 'function') focusTerminal(a.terminal);
+      }
       let placed = false;
-      if (a.terminal) bus.emit('draft-insert', { terminal: a.terminal, hostID: a.hostID || activeHostID(), text: loopNudge(a.stuck), done: (ok) => { placed = ok; } });
+      if (a.terminal) bus.emit('draft-insert', { terminal: a.terminal, hostID, text: loopNudge(a.stuck), done: (ok) => { placed = ok; } });
       if (!placed) toast('这个 Agent 的终端不在当前页面', 'warn');
-      else if (typeof inspector !== 'undefined' && inspector?.run === a.run) { inspector.close(false); if (typeof focusTerminal === 'function') focusTerminal(a.terminal); }
     } }, '让它停下来想想…');
   return h('div.dr-loop-acts', h('div.dr-loop-btns', show, nudge), list);
 }
