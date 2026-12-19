@@ -49,7 +49,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     private var sequence = 0
     private var timer: Timer?
     private let onEvent: ((BrowserDownloadNotice) -> Void)?
-    private let onAgentFile: ((BrowserDownloadNotice, URL) async throws -> Void)?
+    private let onAgentFile: ((BrowserDownloadNotice, URL, String) async throws -> Void)?
     /// Finished Agent downloads being streamed to the dev machine.
     private var uploads: [String: (workspace: String, dir: URL?, task: Task<Void, Never>)] = [:]
     /// Agent uploads cancelled explicitly via the user's 「取消」 action.
@@ -63,7 +63,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
          sheetPrompts: SheetPromptQueue<NSApplication.ModalResponse>,
          promptTags: Set<UUID> = [],
          onEvent: ((BrowserDownloadNotice) -> Void)? = nil,
-         onAgentFile: ((BrowserDownloadNotice, URL) async throws -> Void)? = nil) {
+         onAgentFile: ((BrowserDownloadNotice, URL, String) async throws -> Void)? = nil) {
         self.window = window
         self.sheetPrompts = sheetPrompts
         self.inheritedPromptTags = promptTags
@@ -296,7 +296,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
             do {
                 try Task.checkCancellation()
                 guard let upload = self?.onAgentFile else { throw LoomError.message("本地浏览器连接已结束") }
-                try await upload(notice, file)
+                try await upload(notice, file, workspace)
             } catch is CancellationError {
                 cancelled = true
             } catch {

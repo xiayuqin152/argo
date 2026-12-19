@@ -198,6 +198,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Tabs awaiting a server closedAck; the canonical catalog is unchanged
     /// until the server commits.
     private var pendingClose: Set<String> = []
+    /// Provisional popups closed via `webViewDidClose(_:)` before `adopted` or
+    /// `adoptError` arrived.
+    private var closedProvisionals = BrowserClosedProvisionals()
     private var groupClosures = BrowserGroupClosures()
     private var groupCloseTimeouts: [String: Task<Void, Never>] = [:]
     private enum TrackedUIOutcome {
@@ -527,13 +530,16 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func attach(container: NSView) {
         self.container = container
         downloads = BrowserDownloads(window: container.window, sheetPrompts: sheetPrompts, promptTags: [hostID, controllerPromptTag], onEvent: { [weak self] notice in
-            guard let self, !self.closed, self.catalog.tab(notice.tab) != nil else { return }
+            guard let self, !self.closed,
+                  BrowserAgentDownload.shouldForwardEvent(agent: notice.agent, state: notice.state, tabExists: self.catalog.tab(notice.tab) != nil) else { return }
             self.onDownload?(notice)
-        }, onAgentFile: { [weak self] notice, file in
-            guard let self, !self.closed, let tab = self.catalog.tab(notice.tab), let upload = self.onAgentDownload else {
+        }, onAgentFile: { [weak self] notice, file, workspace in
+            guard let self, !self.closed,
+                  let ws = BrowserAgentDownload.uploadWorkspace(tabWorkspace: self.catalog.tab(notice.tab)?.ws, capturedWorkspace: workspace),
+                  let upload = self.onAgentDownload else {
                 throw BrowserError("client_unavailable", "本地浏览器连接已结束")
             }
-            try await upload(notice, file, tab.ws)
+            try await upload(notice, file, ws)
         })
         guard inputMonitor == nil else { return }
         inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { [weak self] event in
@@ -652,6 +658,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         for view in provisional.values { drop(view) }
         for view in Array(ephemeralCaptures.values) { releaseOffscreenCaptureView(view) }
         views.removeAll(); provisional.removeAll()
+        closedProvisionals.clearAll()
         ephemeralCaptures.removeAll(); ephemeralDelegates.removeAll()
         for id in Array(sleepBook.sleeping) { forgetTabState(id) }
         sleepBook = BrowserSleepBook()
@@ -729,6 +736,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         self.epoch = epoch
         // Idle reports belong to one connection; the next check repeats them.
         if epochChanged { idleReported.removeAll() }
+        if epochChanged { closedProvisionals.clearAll() }
         for source in next.tabs where !source.takeover {
             takeoverIdle.forget(source.id)
             idleReported.remove(source.id)
@@ -928,6 +936,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         invalidateGrantPrompts()
         for view in provisional.values { drop(view) }
         provisional.removeAll()
+        closedProvisionals.clearAll()
         for view in Array(ephemeralCaptures.values) { releaseOffscreenCaptureView(view) }
         ephemeralCaptures.removeAll(); ephemeralDelegates.removeAll()
         abandonUncommitted()
@@ -1103,7 +1112,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     func webView(for id: String, load: Bool = true) -> LoomBrowserView? {
-        guard !groupClosures.contains(id) else { return nil }
+        guard !groupClosures.contains(id), !pendingClose.contains(id) else { return nil }
         if let view = views[id] { return view }
         guard !closed, let tab = catalog.tab(id) else { return nil }
         let view = makeView(tabID: id)
@@ -2844,10 +2853,27 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     func adopt(provisional pid: String, tab: BrowserTab, epoch: String) {
-        guard !closed, epoch == self.epoch, let view = provisional.removeValue(forKey: pid) else {
+        guard !closed, epoch == self.epoch else {
+            closedProvisionals.clear(pid)
             if let view = provisional.removeValue(forKey: pid) { drop(view) }
             return
         }
+        guard let view = provisional.removeValue(forKey: pid) else {
+            if closedProvisionals.consumeForAdopt(pid, closed: closed, epochMatches: epoch == self.epoch) {
+                if let existing = views.removeValue(forKey: tab.id) {
+                    drop(existing)
+                    lastState[tab.id] = nil
+                    stateSeq[tab.id] = nil
+                }
+                if catalog.tab(tab.id) == nil {
+                    catalog.tabs.append(tab)
+                    catalog.tabs.sort { $0.order < $1.order }
+                }
+                userClose(tab.id, reason: "web_close")
+            }
+            return
+        }
+        closedProvisionals.clear(pid)
         if let existing = views.removeValue(forKey: tab.id), existing !== view {
             drop(existing)
             lastState[tab.id] = nil
@@ -2867,6 +2893,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     func rejectProvisional(_ pid: String, epoch: String, code: String, error: String) {
+        closedProvisionals.clear(pid)
         guard let view = provisional.removeValue(forKey: pid) else { return }
         drop(view)
         // No local catalog entry is invented; the page will see the server
@@ -3815,6 +3842,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func webViewDidClose(_ webView: WKWebView) {
         guard let view = webView as? LoomBrowserView else { return }
         if let pending = provisional.removeValue(forKey: view.tabID) {
+            if !closed { closedProvisionals.markClosed(view.tabID) }
             drop(pending)
         } else {
             userClose(view.tabID, reason: "web_close")

@@ -687,4 +687,161 @@ final class MacCapChannelServiceTests: XCTestCase {
         }
         XCTAssertFalse(peer.contains("web"), "cancelling a non-live restore open must close the newly opened channel")
     }
+
+    @MainActor func testSynchronizeRevokesOfflineNarrowedChannelsAndPhoneWithoutCollateralWipe() async throws {
+        let defaults = try defaults()
+        let host = UUID()
+        let peer = ChannelPeer()
+        let service = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        let web = try spec("web", target: "127.0.0.1:3000")
+        let toMac = try MacCapChannelSpec(channel(["name": "dash", "kind": "to-mac", "port": 34420, "label": "旧标签"]))
+        let toMacRelabeled = try MacCapChannelSpec(channel(["name": "dash", "kind": "to-mac", "port": 34420, "label": "新标签"]))
+        let adb = try MacCapChannelSpec(channel(["name": "adb", "kind": "adb", "target": "127.0.0.1:5037", "tcp": 15037]))
+        let phone = try MacCapChannelSpec(channel(["name": "phone-8080", "kind": "phone", "port": 8080]))
+        let changedWeb = try spec("web", target: "127.0.0.1:3001")
+        let extraWeb = try spec("extra", target: "127.0.0.1:3002")
+
+        var allowAll = MacCapHostPolicy(enabled: true)
+        allowAll.setGrant(.always, for: .channels)
+        allowAll.setGrant(.always, for: .phone)
+
+        // 1) Offline .channels narrowing deletes saved specs; reconnect with live non-phone
+        // (and optional phone) channels must emit scope "all" so loomd does not wedge in "restoring".
+        try await service.open(web)
+        try await service.open(adb)
+        service.suspend()
+        MacCapChannelService.revokeSaved(host: host, defaults: defaults)
+        let afterAllRevoke = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        let allPlan = try afterAllRevoke.synchronize([web, adb], policy: allowAll)
+        XCTAssertEqual(allPlan.revokeScope, .all)
+        XCTAssertTrue(allPlan.restore.isEmpty)
+        XCTAssertTrue(try afterAllRevoke.saved().isEmpty)
+
+        // 2) Offline .phone narrowing / deviceToolsChanged deletes only saved phone specs;
+        // reconnect with mixed [web, adb] must emit scope "phone" and keep restoring web.
+        try await afterAllRevoke.open(web)
+        try await afterAllRevoke.open(adb)
+        afterAllRevoke.suspend()
+        MacCapChannelService.revokeSavedPhone(host: host, defaults: defaults)
+        let afterPhoneRevoke = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        let phonePlan = try afterPhoneRevoke.synchronize([web, adb], policy: allowAll)
+        XCTAssertEqual(phonePlan.revokeScope, .phone)
+        XCTAssertEqual(phonePlan.restore, [web])
+        XCTAssertEqual(try afterPhoneRevoke.saved(), [web])
+
+        // 3) Offline .phone revoke with phone-only live snapshot emits minimal scope "phone".
+        let phoneOnlyPlan = try MacCapChannelService(host: UUID(), transport: ChannelPeer(), defaults: defaults)
+            .synchronize([adb], policy: allowAll)
+        XCTAssertEqual(phoneOnlyPlan.revokeScope, .phone)
+        XCTAssertTrue(phoneOnlyPlan.restore.isEmpty)
+
+        // 4) Empty snapshot (including failed-bind error entries filtered by snapshot) never revokes.
+        let failedOnly = try MacCapChannelSpec.snapshot([["name": "broken", "kind": "to-mac", "port": 3000, "error": "port busy"]])
+        var restricted = MacCapHostPolicy(enabled: false)
+        restricted.setGrant(.off, for: .channels)
+        let emptyPlan = try MacCapChannelService(host: UUID(), transport: ChannelPeer(), defaults: defaults)
+            .synchronize(failedOnly, policy: restricted)
+        XCTAssertNil(emptyPlan.revokeScope)
+        XCTAssertTrue(emptyPlan.restore.isEmpty)
+
+        // 5) Mixed consented + unconsented snapshots never emit a coarse scope that would
+        // wipe a restorable channel on loomd (no split-brain or collateral damage).
+        let mixedHost = UUID()
+        let mixedService = MacCapChannelService(host: mixedHost, transport: ChannelPeer(), defaults: defaults)
+        try await mixedService.open(toMac)
+        mixedService.suspend()
+        let reconnectedMixed = MacCapChannelService(host: mixedHost, transport: ChannelPeer(), defaults: defaults)
+        let mixedNonPhone = try reconnectedMixed.synchronize([toMacRelabeled, changedWeb, extraWeb], policy: allowAll)
+        XCTAssertNil(mixedNonPhone.revokeScope, "must not emit 'all' while toMac is restorable")
+        XCTAssertEqual(mixedNonPhone.restore, [toMac], "label-ignoring equality must preserve daemon-relabeled channel")
+
+        // Mixed consented non-phone + unconsented non-phone + unconsented phone still revokes "phone".
+        let mixedWithPhone = try reconnectedMixed.synchronize([toMacRelabeled, extraWeb, adb], policy: allowAll)
+        XCTAssertEqual(mixedWithPhone.revokeScope, .phone)
+        XCTAssertEqual(mixedWithPhone.restore, [toMac])
+
+        // Mixed consented phone + unconsented phone must NOT emit "phone".
+        let mixedPhoneHost = UUID()
+        let mixedPhoneSvc = MacCapChannelService(host: mixedPhoneHost, transport: ChannelPeer(), defaults: defaults)
+        try await mixedPhoneSvc.open(adb)
+        mixedPhoneSvc.suspend()
+        let reconnectedPhone = MacCapChannelService(host: mixedPhoneHost, transport: ChannelPeer(), defaults: defaults)
+        let mixedPhonePlan = try reconnectedPhone.synchronize([adb, phone], policy: allowAll)
+        XCTAssertNil(mixedPhonePlan.revokeScope, "must not emit 'phone' while adb is restorable")
+        XCTAssertEqual(mixedPhonePlan.restore, [adb])
+
+        // Mixed unconsented non-phone + consented phone must NOT emit "all".
+        let mixedNonPhonePlusConsentedPhone = try reconnectedPhone.synchronize([extraWeb, adb], policy: allowAll)
+        XCTAssertNil(mixedNonPhonePlusConsentedPhone.revokeScope, "must not emit 'all' while adb is restorable")
+        XCTAssertEqual(mixedNonPhonePlusConsentedPhone.restore, [adb])
+    }
+
+    @MainActor func testSynchronizeRevokesNonRestorableAskAndEndedSessionChannelsAndClearsSaved() async throws {
+        let defaults = try defaults()
+        let host = UUID()
+        let peer = ChannelPeer()
+        let service = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        let web = try spec("web", target: "127.0.0.1:3000")
+        let adb = try MacCapChannelSpec(channel(["name": "adb", "kind": "adb", "target": "127.0.0.1:5037"]))
+
+        // 1) .session before endSession still restores (canRestore == true); after endSession
+        // it reverts to .ask and reconnect must revoke "all" and clear saved consent.
+        try await service.open(web)
+        service.suspend()
+        var sessionPolicy = MacCapHostPolicy(enabled: true)
+        sessionPolicy.setGrant(.session, for: .channels)
+        let beforeEnd = try MacCapChannelService(host: host, transport: peer, defaults: defaults)
+            .synchronize([web], policy: sessionPolicy)
+        XCTAssertNil(beforeEnd.revokeScope)
+        XCTAssertEqual(beforeEnd.restore, [web])
+        XCTAssertTrue(beforeEnd.closeSaved.isEmpty)
+
+        var closedNames: [String] = []
+        let afterEndService = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        let afterEnd = try afterEndService.synchronize([web], policy: MacCapPolicyEngine.endSession(sessionPolicy)) { spec, error in
+            XCTAssertNil(error)
+            closedNames.append(spec.name)
+        }
+        XCTAssertEqual(afterEnd.revokeScope, .all)
+        XCTAssertTrue(afterEnd.restore.isEmpty)
+        XCTAssertEqual(afterEnd.closeSaved, [web])
+        XCTAssertEqual(closedNames, ["web"])
+        XCTAssertTrue(try afterEndService.saved().isEmpty, "non-restorable .ask/.session specs must be removed from UserDefaults")
+        XCTAssertTrue(try MacCapChannelService(host: host, transport: peer, defaults: defaults).saved().isEmpty)
+
+        // 2) Mixed [web, adb] where .channels is .always and .phone was .session -> endSession (.ask):
+        // reconnect must revoke "phone", clear adb from saved specs (so hasPhone becomes false),
+        // and restore web.
+        let mixedHost = UUID()
+        let mixedService = MacCapChannelService(host: mixedHost, transport: ChannelPeer(), defaults: defaults)
+        try await mixedService.open(web)
+        try await mixedService.open(adb)
+        mixedService.suspend()
+        var phoneSession = MacCapHostPolicy(enabled: true)
+        phoneSession.setGrant(.always, for: .channels)
+        phoneSession.setGrant(.session, for: .phone)
+        let reconnected = MacCapChannelService(host: mixedHost, transport: ChannelPeer(), defaults: defaults)
+        var phoneClosed: [String] = []
+        let plan = try reconnected.synchronize([web, adb], policy: MacCapPolicyEngine.endSession(phoneSession)) { spec, error in
+            XCTAssertNil(error)
+            phoneClosed.append(spec.name)
+        }
+        XCTAssertEqual(plan.revokeScope, .phone)
+        XCTAssertEqual(plan.restore, [web])
+        XCTAssertEqual(plan.closeSaved, [adb])
+        XCTAssertEqual(phoneClosed, ["adb"])
+        XCTAssertEqual(try reconnected.saved(), [web])
+        XCTAssertFalse(try reconnected.saved().contains { $0.needsPhone }, "hasPhone must not stay stuck true after revoking .ask/.session phone channel")
+
+        // 3) Disabled master switch with stale saved channel clears saved and revokes "all".
+        let disabledHost = UUID()
+        let disabledSvc = MacCapChannelService(host: disabledHost, transport: ChannelPeer(), defaults: defaults)
+        try await disabledSvc.open(web)
+        disabledSvc.suspend()
+        let disabledReconnected = MacCapChannelService(host: disabledHost, transport: ChannelPeer(), defaults: defaults)
+        let disabledPlan = try disabledReconnected.synchronize([web], policy: MacCapHostPolicy(enabled: false))
+        XCTAssertEqual(disabledPlan.revokeScope, .all)
+        XCTAssertTrue(disabledPlan.restore.isEmpty)
+        XCTAssertTrue(try disabledReconnected.saved().isEmpty)
+    }
 }

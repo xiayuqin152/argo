@@ -88,15 +88,17 @@ final class MacCapChannels {
         return resolved
     }
 
-    func synchronize(_ current: [MacCapChannelSpec]) throws {
+    func synchronize(_ current: [MacCapChannelSpec]) throws -> MacCapChannelRevokeScope? {
         // Apply the first frame synchronously, before the bridge handles any
         // later live requests. A delayed restore must not overwrite their state.
-        let candidates = try service.reconcile(current) { spec, error in
+        let plan = try service.synchronize(current, policy: policy()) { spec, error in
+            if pending[spec.name] != nil { cancelled.insert(spec.name) }
             active[spec.name] = nil
             audit("channel.close", spec, error)
         }
         synchronized = true
-        restore(candidates)
+        restore(plan.restore)
+        return plan.revokeScope
     }
 
     private func restore(_ candidates: [MacCapChannelSpec]) {

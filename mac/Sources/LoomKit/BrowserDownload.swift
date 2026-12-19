@@ -43,4 +43,21 @@ public enum BrowserAgentDownload {
     public static func uploadCancellationError(userCancelled: Bool) -> String {
         userCancelled ? cancelled : revoked
     }
+
+    /// Whether a download notice should be forwarded to loomd. Closed tabs only
+    /// forward terminal Agent `failed`/`canceled` notices (matching loomd's
+    /// `handleEvent` fallback) so closed-tab `inProgress` ticks and non-Agent
+    /// notices stay filtered out.
+    public static func shouldForwardEvent(agent: Bool, state: String, tabExists: Bool) -> Bool {
+        if tabExists { return true }
+        return agent && (state == "failed" || state == "canceled")
+    }
+
+    /// Resolves the workspace for uploading a finished Agent download. Prefers
+    /// the live tab's workspace when present, falling back to the workspace
+    /// captured when the download started if the tab closed in flight.
+    public static func uploadWorkspace(tabWorkspace: String?, capturedWorkspace: String) -> String? {
+        if let ws = tabWorkspace, !ws.isEmpty { return ws }
+        return capturedWorkspace.isEmpty ? nil : capturedWorkspace
+    }
 }

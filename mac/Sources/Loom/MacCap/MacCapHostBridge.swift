@@ -347,7 +347,9 @@ final class MacCapHostBridge {
         guard let object = MacCapJSON.decode(text) else { return }
         if (object["type"] as? String) == "channels" {
             do {
-                try channels.synchronize(MacCapChannelSpec.snapshot(object["channels"]))
+                if let revokeScope = try channels.synchronize(MacCapChannelSpec.snapshot(object["channels"])) {
+                    send(["type": "channels-revoked", "scope": revokeScope.rawValue])
+                }
             } catch {
                 channels.suspend()
                 NSLog("Argo 通道清单同步失败（%@）：%@", hostName, String(describing: error))

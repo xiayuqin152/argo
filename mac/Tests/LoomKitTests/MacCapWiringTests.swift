@@ -287,4 +287,19 @@ final class MacCapWiringTests: XCTestCase {
         XCTAssertTrue(changed.contains("HostStore.shared.hosts.map(\\.id)"), changed)
         XCTAssertTrue(changed.contains("policies.keys"), changed)
     }
+
+    func testChannelSynchronizeEmitsRevokeScopeOnBridge() throws {
+        let channels = try LoomSource.read("MacCap/MacCapChannels.swift")
+        let syncBody = try LoomSource.slice(channels, from: "func synchronize(", to: "private func restore(")
+        XCTAssertTrue(syncBody.contains("-> MacCapChannelRevokeScope?"), syncBody)
+        XCTAssertTrue(syncBody.contains("service.synchronize(current, policy: policy())"), syncBody)
+        XCTAssertTrue(syncBody.contains("restore(plan.restore)"), syncBody)
+        XCTAssertTrue(syncBody.contains("return plan.revokeScope"), syncBody)
+
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        let handle = try LoomSource.slice(bridge, from: "private func handle(", to: "let request: MacCapRequest")
+        let channelsBranch = try LoomSource.slice(handle, from: "== \"channels\"", to: "== \"replaced\"")
+        XCTAssertTrue(channelsBranch.contains("if let revokeScope = try channels.synchronize(MacCapChannelSpec.snapshot(object[\"channels\"]))"), channelsBranch)
+        XCTAssertTrue(channelsBranch.contains("send([\"type\": \"channels-revoked\", \"scope\": revokeScope.rawValue])"), channelsBranch)
+    }
 }
