@@ -72,6 +72,7 @@ const extras = (file) => pathMenuExtras.map((fn) => fn(file)).filter(Boolean);
 
 // route is pathRoute's answer for the link: preview | code | dir.
 export function openPathMenu(file, ev, route, focusTerminal) {
+  leavePath(true);
   const rel = relativePath(file.path, roots());
   // FT131-02: a terminal or an Agent in the directory (a file: a terminal in
   // its directory). A path is a link only once loomd stat'ed it, which it
@@ -110,27 +111,62 @@ export function openPathMenu(file, ev, route, focusTerminal) {
 
 // ---------- code peek (FT31-02) ----------
 
-let timer = 0, hideTimer = 0, peek = null, seq = 0;
+let timer = 0, hideTimer = 0, peek = null, seq = 0, peekBound = false;
+
+function onPeekPointerDown(e) {
+  if (!peek || peek.contains?.(e?.target)) return;
+  leavePath(true);
+}
+function onPeekKeyDown(e) {
+  if (!peek || e?.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+  if (peek.contains?.(typeof document !== 'undefined' ? document.activeElement : null)) {
+    e.preventDefault?.();
+    e.stopPropagation?.();
+  }
+  leavePath(true);
+}
+function bindPeekDismiss() {
+  if (peekBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  peekBound = true;
+  document.addEventListener('pointerdown', onPeekPointerDown, true);
+  document.addEventListener('keydown', onPeekKeyDown, true);
+}
+function unbindPeekDismiss() {
+  if (!peekBound) return;
+  peekBound = false;
+  if (typeof document !== 'undefined') {
+    document.removeEventListener?.('pointerdown', onPeekPointerDown, true);
+    document.removeEventListener?.('keydown', onPeekKeyDown, true);
+  }
+}
 
 export function hoverPath(ev, file, route) {
   leavePath(true);
   if (!file.line || route === 'dir' || !route) return;
   const x = ev.clientX, y = ev.clientY, mine = ++seq;
-  timer = setTimeout(() => showPeek(file, x, y, mine), PEEK_DELAY);
+  const startHost = typeof activeHostID === 'function' ? activeHostID() : '';
+  const startWs = app?.wsId;
+  timer = setTimeout(() => showPeek(file, x, y, mine, startHost, startWs), PEEK_DELAY);
 }
 
 // leavePath hides the peek; the pointer may still move into it.
 export function leavePath(now = false) {
-  clearTimeout(timer);
-  clearTimeout(hideTimer);
+  if (typeof clearTimeout === 'function') {
+    clearTimeout(timer);
+    clearTimeout(hideTimer);
+  }
+  timer = 0;
+  hideTimer = 0;
   seq++;
-  if (!peek) return;
-  if (now) { peek.remove(); peek = null; return; }
+  if (!peek) { unbindPeekDismiss(); return; }
+  if (now) { peek.remove(); peek = null; unbindPeekDismiss(); return; }
   const el = peek;
-  hideTimer = setTimeout(() => { if (peek === el && !el.matches(':hover')) { el.remove(); peek = null; } }, 250);
+  hideTimer = setTimeout(() => {
+    if (peek === el && !el.matches(':hover')) { el.remove(); peek = null; unbindPeekDismiss(); }
+  }, 250);
 }
 
-async function showPeek(file, x, y, mine) {
+async function showPeek(file, x, y, mine, startHost, startWs) {
   let body;
   try {
     const r = await readRange(file, PEEK_BYTES);
@@ -145,6 +181,7 @@ async function showPeek(file, x, y, mine) {
     body = h('div.peek-note', errorView(e));
   }
   if (mine !== seq) return; // the pointer left while the file was read
+  if ((typeof activeHostID === 'function' && activeHostID() !== startHost) || app?.wsId !== startWs) return;
   const acts = [{ label: '打开', onClick: () => openLocalPath(file) }, ...extras(file)];
   peek = h('div.code-peek', { 'data-native-overlay': true, role: 'group', 'aria-label': '代码速览', style: { left: Math.max(4, Math.min(x, innerWidth - 560)) + 'px', top: Math.max(4, Math.min(y + 16, innerHeight - 260)) + 'px' } },
     h('div.peek-head', h('span.peek-path', { title: where(file) }, basename(file.path) + ':' + file.line),
@@ -152,8 +189,12 @@ async function showPeek(file, x, y, mine) {
     body);
   peek.addEventListener('mouseleave', () => leavePath());
   document.body.append(peek);
+  bindPeekDismiss();
 }
 
-bus.on('workspace', () => leavePath(true));
+for (const ev of ['workspace', 'host', 'hosts-removed', 'context', 'terminal-focus', 'settings-visibility', 'overview-visibility', 'floating-terminal', 'pane-zoom', 'overlay-open']) {
+  bus.on(ev, () => leavePath(true));
+}
+bus.on('overlay', (on) => { if (on) leavePath(true); });
 window.addEventListener('blur', () => leavePath(true));
 document.addEventListener('scroll', () => leavePath(true), true);

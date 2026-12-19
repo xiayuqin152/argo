@@ -3961,6 +3961,7 @@ class TerminalPane {
     }
     return out;
   }
+  deactivate() { leaveImage(); leavePath(true); }
   dispose({ closed = false } = {}) { const dropDraft = !!arguments[0]?.dropDraft; switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose({ saveDraft: !dropDraft }); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; if (this._webglRetryTimer && typeof clearTimeout === 'function') clearTimeout(this._webglRetryTimer); this._webglRetryTimer = 0; if (this._webglStableTimer && typeof clearTimeout === 'function') clearTimeout(this._webglStableTimer); this._webglStableTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this._linkBlockCache = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
 }
 registerPaneType('terminal', { create: (leaf, _ctx, opts = {}) => {
@@ -4053,6 +4054,17 @@ export function focusedPane() {
   const t = T();
   const tab = t?.tabs.find((x) => x.id === t.active);
   return (tab && panes.get(tab.focus || leafKeys(tab.tree)[0])) || null;
+}
+export function centerOccluded() {
+  return typeof document !== 'undefined' && (
+    !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+    || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+  );
+}
+export function visibleFocusedPane() {
+  if (floating?.hasFocus()) return floating.pane;
+  if (centerOccluded()) return null;
+  return focusedPane();
 }
 async function copyText(text, msg = '已复制') {
   try { await navigator.clipboard.writeText(text); toast(msg); return true; }
@@ -4840,7 +4852,7 @@ export function initTerminals(area) {
   });
   blockMenu = installCommandBlocks({
     register, isMac,
-    focused: focusedPane,
+    focused: visibleFocusedPane,
     focusRef,
     targets: (p) => (p.released || (p.hostID && p.hostID !== activeHostID()) || (p.ws && p.ws !== app.wsId) ? [] : contextTerminals(p.ctx)),
     // delivery.js pulls in the Agent views; loaded on first use.
@@ -4923,8 +4935,8 @@ export function initTerminals(area) {
   // the Ctrl+Alt alias, plain Ctrl+End stays the shell's).
   register('scrollTerminalBottom', {
     title: '滚到最底部', icon: 'chevronDown', category: '终端', key: 'Mod+End',
-    enabled: () => { const p = focusedPane(); return p?.kind === 'terminal' && !!p.term; },
-    run: () => { const p = focusedPane(); if (p?.kind !== 'terminal' || !p.term) return false; p.scrollToBottom(); return true; },
+    enabled: () => { const p = visibleFocusedPane(); return p?.kind === 'terminal' && !!p.term; },
+    run: () => { const p = visibleFocusedPane(); if (p?.kind !== 'terminal' || !p.term) return false; p.scrollToBottom(); return true; },
   });
   // FT160-01: one pane out of (or back into) the tab's broadcast.
   register('excludeBroadcastPane', {
@@ -9028,7 +9040,7 @@ export function zoomTerminals(dir, pane = focusedPane(), size = null) {
 }
 // The keyboard is in a terminal pane (its xterm or its Agent composer).
 export function keyboardInTerminal() {
-  const p = focusedPane();
+  const p = visibleFocusedPane();
   return p?.kind === 'terminal' && !!p.term && p.el.contains(document.activeElement) ? p : null;
 }
 export const terminalFontSize = termFontSize;

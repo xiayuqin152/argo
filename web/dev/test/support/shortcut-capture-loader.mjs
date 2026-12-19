@@ -28,9 +28,24 @@ export async function resolve(specifier, context, nextResolve) {
     export const SHELL_CAP = { shortcutOverrides: 'shortcut.overrides' };
   `);
   if (specifier === './ui.js') return source(`
-    export const dialogOpen = () => !!${FIXTURE}.dialogOpen?.();
+    const stack = [];
+    const extOpen = () => !!${FIXTURE}.dialogOpen?.();
+    export const dialogOpen = () => extOpen() || stack.length > 0;
     export const menuOpen = () => !!${FIXTURE}.menuOpen?.();
-    export const consumeDialogShortcut = () => false;
+    export function registerDialog(dialog) {
+      stack.push(dialog);
+      return {
+        isTop: () => !extOpen() && stack[stack.length - 1] === dialog,
+        remove: () => { const i = stack.indexOf(dialog); if (i >= 0) stack.splice(i, 1); },
+      };
+    }
+    export function consumeDialogShortcut(id, event) {
+      if (menuOpen() || extOpen()) return true;
+      const top = stack[stack.length - 1];
+      if (!top) return false;
+      top.onShortcut?.(id, event);
+      return true;
+    }
     export const toast = (...args) => ${FIXTURE}.toasts.push(args);
   `);
   return nextResolve(specifier, context);

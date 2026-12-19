@@ -584,7 +584,10 @@ function setFollow(run, on, detail, hostID = activeHostID()) {
 // error identity across clients; the automatic claim is loomd's own (FT154-01).
 async function resume(a, focus = true) {
   const r = await claimResume(a);
-  if ((r.sent || r.reason === 'duplicate') && focus) focusTerminal(a.terminal);
+  if ((r.sent || r.reason === 'duplicate') && focus) {
+    if (typeof inspector !== 'undefined' && inspector?.run === a.run) inspector.close(false);
+    focusTerminal(a.terminal);
+  }
   if (r.sent) return true;
   toast(resumeRefusal(r), r.reason === 'failed' ? 'err' : 'warn');
   return false;
@@ -867,7 +870,7 @@ class SessionInfo {
     this.body = h('div.agent-session-body', { tabindex: '-1', role: 'region', 'aria-label': '会话信息', dataset: { run } });
   }
   close(restoreFocus = true) {
-    this.dialog.close(null, { restoreFocus });
+    this.dialog?.close(null, { restoreFocus });
   }
   reveal(selector) {
     const target = this.body.querySelector(selector);
@@ -1348,7 +1351,7 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
         // FT76-02: with notes the options stack as 「标题 / 灰字说明」 buttons;
         // BG124-02: each keeps its label as its morph key.
         h('div.opts' + (choices.options.some((o) => o.note) ? '.with-notes' : ''),
-          ...(a.terminal ? choices.options.map((o) => h('button.btn.sm.ask-opt', { type: 'button', title: o.note || o.label, dataset: { key: 'ask:' + o.label }, onclick: async () => { if (await answerAsk(a, o.label, p) && p.selected === null) focusTerminal(a.terminal); } },
+          ...(a.terminal ? choices.options.map((o) => h('button.btn.sm.ask-opt', { type: 'button', title: o.note || o.label, dataset: { key: 'ask:' + o.label }, onclick: async () => { if (await answerAsk(a, o.label, p) && p.selected === null && !(a.ask?.count > 1)) { p.close(false); focusTerminal(a.terminal); } } },
             h('span.ask-opt-label', o.label), o.note ? h('span.ask-opt-note', o.note) : null)) : []),
           choices.plan ? h('button.btn.sm', { type: 'button', title: '只读查看 Agent 写好的计划；批准仍在终端里', onclick: () => openPlan({ run: a.run, hostID: a.hostID || p.hostID || activeHostID(), ws: a.ws || p.ws, terminal: a.terminal, ctx: a.context, plan: choices.plan, toTerminal: () => p.toTerminal(a) }) }, icon('eye'), '查看计划') : null,
           a.terminal ? h('button.btn.sm', { type: 'button', dataset: { key: 'ask-terminal' }, onclick: () => p.toTerminal(a) }, labels.go) : null),
@@ -1649,7 +1652,10 @@ function askReply(p, a) {
     // Apply the receipt to its own draft and focus only the mounted reply.
     if (ok && isCurrent() && p.body.isConnected && p.askDraft === draft && draft.id === questionID && draft.value === text && input.value === text) {
       draft.value = ''; draft.focused = false; input.value = '';
-      if (input.isConnected && p.selected === null) focusTerminal(a.terminal);
+      if (input.isConnected && p.selected === null && !(a.ask?.count > 1)) {
+        p.close(false);
+        focusTerminal(a.terminal);
+      }
     }
   }
   return h('div.ask-free', attrs, input, btn);
@@ -1742,7 +1748,10 @@ async function switchModel(a, model) {
     if (!r.switched) toast(r.message || `没有换成 ${model}`, 'warn');
     else if (r.resume?.sent) {
       toast(`已换成 ${model} 并发送续跑`, 'ok');
-      if (intent() && hostFocused(hostID) && app.wsId === wsID) focusTerminal(a.terminal);
+      if (intent() && hostFocused(hostID) && app.wsId === wsID) {
+        if (typeof inspector !== 'undefined' && inspector?.run === a.run) inspector.close(false);
+        focusTerminal(a.terminal);
+      }
     } else toast(`已换成 ${model}；续跑没有发送${r.resume?.message ? '：' + r.resume.message : ''}`, 'warn');
   } catch (e) { toastError('换模型失败：', e); }
   finally { switchingModels.delete(key); }
@@ -1764,6 +1773,7 @@ function loopActions(a) {
       let placed = false;
       if (a.terminal) bus.emit('draft-insert', { terminal: a.terminal, hostID: a.hostID || activeHostID(), text: loopNudge(a.stuck), done: (ok) => { placed = ok; } });
       if (!placed) toast('这个 Agent 的终端不在当前页面', 'warn');
+      else if (typeof inspector !== 'undefined' && inspector?.run === a.run) { inspector.close(false); if (typeof focusTerminal === 'function') focusTerminal(a.terminal); }
     } }, '让它停下来想想…');
   return h('div.dr-loop-acts', h('div.dr-loop-btns', show, nudge), list);
 }

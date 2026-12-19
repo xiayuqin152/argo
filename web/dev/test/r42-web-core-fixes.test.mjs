@@ -157,12 +157,19 @@ test('B33: applyStoredShortcuts and unrelated edits preserve dynamically hidden 
       return m ? row(m[1]) : null;
     },
   };
+  const uiStack1 = [];
   const stubs = {
     './util.js': { h, isMac: true, bus, asset: (p) => p, ensureStylesheet: () => null },
     './state.js': { app, saveSettings: () => { saves++; } },
     './settings.js': { settingsCategories: categories, settingsOpen: () => true },
     './bridge.js': { inNativeShell: () => false, shellHas: () => false, post: () => {}, SHELL_CAP: { shortcutOverrides: 'shortcut.overrides' } },
-    './ui.js': { dialogOpen: () => false, menuOpen: () => false, consumeDialogShortcut: () => false, toast: (...a) => toasts.push(a) },
+    './ui.js': {
+      dialogOpen: () => uiStack1.length > 0,
+      menuOpen: () => false,
+      registerDialog: (d) => { uiStack1.push(d); return { isTop: () => uiStack1.at(-1) === d, remove: () => { const i = uiStack1.indexOf(d); if (i >= 0) uiStack1.splice(i, 1); } }; },
+      consumeDialogShortcut: (id, ev) => { const top = uiStack1.at(-1); if (!top) return false; top.onShortcut?.(id, ev); return true; },
+      toast: (...a) => toasts.push(a),
+    },
     './ime.js': { isImeOwned: () => false },
   };
   const loaded = await loadModule('custom-shortcuts.js', {
@@ -230,12 +237,19 @@ test('B33: rebinding a visible command to hidden focusTab2 key prompts conflict 
       return m ? row(m[1]) : null;
     },
   };
+  const uiStack2 = [];
   const stubs = {
     './util.js': { h, isMac: true, bus, asset: (p) => p, ensureStylesheet: () => null },
     './state.js': { app, saveSettings: () => {} },
     './settings.js': { settingsCategories: categories, settingsOpen: () => true },
     './bridge.js': { inNativeShell: () => false, shellHas: () => false, post: () => {}, SHELL_CAP: { shortcutOverrides: 'shortcut.overrides' } },
-    './ui.js': { dialogOpen: () => false, menuOpen: () => false, consumeDialogShortcut: () => false, toast: () => {} },
+    './ui.js': {
+      dialogOpen: () => uiStack2.length > 0,
+      menuOpen: () => false,
+      registerDialog: (d) => { uiStack2.push(d); return { isTop: () => uiStack2.at(-1) === d, remove: () => { const i = uiStack2.indexOf(d); if (i >= 0) uiStack2.splice(i, 1); } }; },
+      consumeDialogShortcut: (id, ev) => { const top = uiStack2.at(-1); if (!top) return false; top.onShortcut?.(id, ev); return true; },
+      toast: () => {},
+    },
     './ime.js': { isImeOwned: () => false },
   };
   const loaded = await loadModule('custom-shortcuts.js', {

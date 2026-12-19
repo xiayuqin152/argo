@@ -3185,7 +3185,14 @@ bus.on('open-url', ({ url, ev, force, ctx, key, hostID, claim, reuse }) => {
 register('newBrowser', { title: '新建浏览器窗格', run: () => newBrowserPane(), icon: 'link', category: '浏览器', enabled: () => !!app.ui.ctx });
 // ⌘= ⌘- ⌘0 act on the focused native browser pane and on nothing else (the key is left alone
 // elsewhere); the shell applies the level and answers with a `zoom` event.
-const focusedBrowser = () => { const p = focusedPane(); return p?.kind === 'browser' && p.native && p.cur() ? p : null; };
+const focusedBrowser = () => {
+  if (typeof document !== 'undefined' && (
+    !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+    || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+  )) return null;
+  const p = focusedPane();
+  return p?.kind === 'browser' && p.native && p.cur() ? p : null;
+};
 // The new keys (⌘F/⌘L/⌘R/⌘[/⌘]) must act only on the pane that really has the
 // keyboard: DOM focus inside that pane, or the native view whose focus the
 // shell injected for this tab — and the pane must be visible. `focusedPane()`

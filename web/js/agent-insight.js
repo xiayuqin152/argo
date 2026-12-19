@@ -109,7 +109,8 @@ memberResults.push((rec, a, p) => {
   const toggle = () => { if (open) p.resultOpen.delete(key); else p.resultOpen.add(key); p.render(); };
   const quote = () => {
     if (!a.terminal || !focusTerminal(a.terminal)) { toast('主 Agent 的终端已经关闭', 'warn'); return; }
-    if (draftInsert(a.terminal, resultQuote(name, r))) toast('已放进主 Agent 的输入框；补充说明后发送');
+    p.close?.(false);
+    if (draftInsert(a.terminal, resultQuote(name, r), a.hostID || p.hostID)) toast('已放进主 Agent 的输入框；补充说明后发送');
   };
   const copy = async () => {
     try { await navigator.clipboard.writeText(r.text); toast('已复制交回的结果'); }
