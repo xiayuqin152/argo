@@ -220,7 +220,7 @@ func MutationUnavailable(t TaskMeta) string {
 	switch cmd, _ := mutationCommand(t); {
 	case cmd == "":
 		return "这个任务没有 check（task start --check，或仓库 / 角色的默认 check）"
-	case t.Worktree == nil || t.Worktree.BaseCommit == "":
+	case t.Worktree == nil || (t.Worktree.BaseCommit == "" && (!t.Worktree.Adopted || t.Worktree.Base == "")):
 		return "不是 Argo 工作树任务，没有 base 可以恢复"
 	case !t.Ended():
 		return "任务还在运行，结束后再做"
@@ -237,6 +237,48 @@ func mutationBranchCommit(w *TaskWorktree) (string, error) {
 		return "", fmt.Errorf("读不到分支 %s：%w", w.Branch, err)
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// mutationBaseCommit resolves the base commit for a mutation check against the
+// already-resolved branch commit SHA. Non-adopted worktrees stay strictly
+// pinned to w.BaseCommit; adopted worktrees resolve live merge-base against
+// w.Base in w.Repo (falling back to w.BaseCommit only when live base resolution
+// fails, e.g. a deleted base ref).
+func mutationBaseCommit(w *TaskWorktree, commit string) (string, error) {
+	if w == nil {
+		return "", errors.New("不是 Argo 工作树任务，没有 base 可以恢复")
+	}
+	if !w.Adopted {
+		if w.BaseCommit == "" {
+			return "", errors.New("不是 Argo 工作树任务，没有 base 可以恢复")
+		}
+		return w.BaseCommit, nil
+	}
+	var mbErr error
+	if w.Base != "" {
+		baseRef := resolveBaseRef(w.Repo, w.Base)
+		out, err := gitx.Run(context.Background(), w.Repo, nil, "merge-base", "--end-of-options", baseRef, commit)
+		if err == nil {
+			if sha := strings.TrimSpace(string(out)); sha != "" {
+				return sha, nil
+			}
+		} else {
+			mbErr = err
+		}
+	}
+	if w.BaseCommit != "" {
+		out, err := gitx.Run(context.Background(), w.Repo, nil, "rev-parse", "--verify", "--end-of-options", w.BaseCommit+"^{commit}")
+		if err == nil {
+			if sha := strings.TrimSpace(string(out)); sha != "" {
+				return sha, nil
+			}
+		}
+		return "", fmt.Errorf("读不到基线提交 %s：%w", shortCommit(w.BaseCommit), err)
+	}
+	if mbErr != nil {
+		return "", fmt.Errorf("读不到基线 %s 的共同祖先：%w", w.Base, mbErr)
+	}
+	return "", errors.New("不是 Argo 工作树任务，没有 base 可以恢复")
 }
 
 // MutationOffer is what the confirmation dialog shows: the command and the
@@ -259,7 +301,11 @@ func OfferMutation(t TaskMeta) MutationOffer {
 	if err != nil {
 		return MutationOffer{Reason: err.Error()}
 	}
-	return MutationOffer{Command: cmd, Commit: commit, Base: t.Worktree.BaseCommit, Branch: t.Worktree.Branch}
+	base, err := mutationBaseCommit(t.Worktree, commit)
+	if err != nil {
+		return MutationOffer{Reason: err.Error()}
+	}
+	return MutationOffer{Command: cmd, Commit: commit, Base: base, Branch: t.Worktree.Branch}
 }
 
 // ErrMutationRefused is a start the task's state no longer allows (HTTP 409):
@@ -298,6 +344,10 @@ func StartTaskMutation(id, command, commit, executable string) (TaskMeta, error)
 		if commit != now {
 			return refuse("分支 %s 在确认后有了新提交（%s），请重新打开再确认", t.Worktree.Branch, shortCommit(now))
 		}
+		base, err := mutationBaseCommit(t.Worktree, commit)
+		if err != nil {
+			return refuse("%v", err)
+		}
 		logPath := filepath.Join(dir, "mutation.log")
 		log, err := os.OpenFile(filepath.Join(dir, "runner.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err != nil {
@@ -314,7 +364,7 @@ func StartTaskMutation(id, command, commit, executable string) (TaskMeta, error)
 			return err
 		}
 		t.Mutation = &TaskMutation{
-			State: MutationRunning, Command: cmd, Commit: commit, Base: t.Worktree.BaseCommit, Queued: time.Now().UTC(),
+			State: MutationRunning, Command: cmd, Commit: commit, Base: base, Queued: time.Now().UTC(),
 			Reverted: []string{}, Tests: []string{}, Tail: []string{}, Log: logPath,
 			RunnerPID: runner.Process.Pid, RunnerStart: runnerStartToken(runner.Process.Pid),
 		}

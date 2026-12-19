@@ -539,3 +539,142 @@ func TestTaskMutationSucceedsAfterWorktreeRemoved(t *testing.T) {
 		r.noLeftover(t, "mut-sym-removed")
 	})
 }
+
+func TestTaskMutationAdoptedUsesLiveMergeBaseAfterRebase(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_TASK_TEST_RUNNER", "1")
+	t.Setenv("TASK_TEST_EXECUTABLE", binary)
+	runner := taskTestScript(t, filepath.Join(dir, "runner"), `exec "$TASK_TEST_EXECUTABLE" -test.run='^TestTaskRunnerProcess$' -- "$@"`)
+
+	write := func(root, name, body string) {
+		t.Helper()
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil || os.WriteFile(p, []byte(body), 0600) != nil {
+			t.Fatal(name, err)
+		}
+	}
+
+	// C1: initial master commit when adopted worktree was originally created.
+	repo := newGitRepo(t)
+	write(repo, "base_helper.txt", "v1\n")
+	write(repo, "fix.txt", "bug\n")
+	gitFixture(t, repo, "add", "-A")
+	gitFixture(t, repo, "commit", "-qm", "c1")
+	c1 := gitFixture(t, repo, "rev-parse", "HEAD")
+
+	wt := filepath.Join(t.TempDir(), "adopted-wt")
+	gitFixture(t, repo, "worktree", "add", "-q", "-b", "feat-adopted", wt)
+
+	// C2: master advances with an unrelated required non-test helper change.
+	write(repo, "base_helper.txt", "v2\n")
+	gitFixture(t, repo, "add", "base_helper.txt")
+	gitFixture(t, repo, "commit", "-qm", "c2-base-helper")
+	c2 := gitFixture(t, repo, "rev-parse", "HEAD")
+
+	// Rebase adopted feat-adopted onto C2, adding a fix and a false-green test
+	// that checks base_helper.txt (from C2) rather than fix.txt.
+	gitFixture(t, wt, "rebase", "master")
+	write(wt, "fix.txt", "fixed\n")
+	write(wt, "tests/check.sh", "grep -q '^v2$' base_helper.txt\n")
+	gitFixture(t, wt, "add", "-A")
+	gitFixture(t, wt, "commit", "-qm", "fix-after-rebase")
+	head := gitFixture(t, wt, "rev-parse", "HEAD")
+
+	// Also create a same-named tag "master" at C1 to prove resolveBaseRef
+	// prefers refs/heads/master (C2) over the shadowing tag.
+	gitFixture(t, repo, "tag", "master", c1)
+
+	done := time.Now()
+	writeTaskFixture(t, TaskMeta{
+		ID: "mut-adopted", CLI: "dscc", Engine: "claude", Workdir: wt, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+		CheckSpec: &TaskCheckSpec{Command: "sh tests/check.sh", Source: CheckSourceTask},
+		Worktree:  &TaskWorktree{Repo: repo, Branch: "feat-adopted", Base: "master", BaseCommit: c1, Path: wt, Adopted: true},
+	}, "p")
+
+	offer := OfferMutation(mustRead(t, "mut-adopted"))
+	if offer.Reason != "" || offer.Base != c2 || offer.Commit != head {
+		t.Fatalf("OfferMutation for rebased adopted worktree = %+v, want Base=%s Commit=%s", offer, c2, head)
+	}
+	if _, err := StartTaskMutation("mut-adopted", offer.Command, offer.Commit, runner); err != nil {
+		t.Fatalf("StartTaskMutation: %v", err)
+	}
+	var m *TaskMutation
+	awaitTaskCondition(t, func() bool { m = MutationView(mustRead(t, "mut-adopted")); return m.State != MutationRunning })
+	// Reverting only fix.txt (not C2's base_helper.txt) must detect the false green.
+	if m.State != MutationGreen || m.Base != c2 || m.RevertedTotal != 1 || len(m.Reverted) != 1 || m.Reverted[0] != "fix.txt" {
+		t.Fatalf("adopted rebased mutation = %+v, want MutationGreen reverting only fix.txt against %s", m, c2)
+	}
+
+	// Empty BaseCommit on an Adopted task with Base != "" is allowed in-memory
+	// by MutationUnavailable (no git subprocesses) and resolved in OfferMutation.
+	noBaseCommit := TaskMeta{
+		ID: "mut-adopted-empty-bc", Status: TaskDone, Finished: &done,
+		CheckSpec: &TaskCheckSpec{Command: "true", Source: CheckSourceTask},
+		Worktree:  &TaskWorktree{Repo: "/nonexistent/repo", Path: "/nonexistent/wt", Branch: "feat", Base: "master", Adopted: true},
+	}
+	if why := MutationUnavailable(noBaseCommit); why != "" {
+		t.Fatalf("MutationUnavailable rejected Adopted with empty BaseCommit: %q", why)
+	}
+	noBaseNonAdopted := noBaseCommit
+	noBaseNonAdopted.Worktree = &TaskWorktree{Repo: repo, Path: wt, Branch: "feat-adopted", Base: "master", Adopted: false}
+	if why := MutationUnavailable(noBaseNonAdopted); !strings.Contains(why, "没有 base") {
+		t.Fatalf("MutationUnavailable for non-adopted empty BaseCommit = %q", why)
+	}
+
+	// Non-adopted worktree with BaseCommit: c1 stays strictly pinned to c1.
+	writeTaskFixture(t, TaskMeta{
+		ID: "mut-pinned", CLI: "dscc", Engine: "claude", Workdir: wt, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+		CheckSpec: &TaskCheckSpec{Command: "sh tests/check.sh", Source: CheckSourceTask},
+		Worktree:  &TaskWorktree{Repo: repo, Branch: "feat-adopted", Base: "master", BaseCommit: c1, Path: wt, Adopted: false},
+	}, "p")
+	pinnedOffer := OfferMutation(mustRead(t, "mut-pinned"))
+	if pinnedOffer.Reason != "" || pinnedOffer.Base != c1 {
+		t.Fatalf("non-adopted worktree must stay pinned to BaseCommit %s, got %+v", c1, pinnedOffer)
+	}
+
+	// Adopted worktree with detached-HEAD main repo (Base: "HEAD") resolves HEAD in w.Repo (C2), not w.Path.
+	gitFixture(t, repo, "checkout", "-q", "--detach", c2)
+	writeTaskFixture(t, TaskMeta{
+		ID: "mut-adopted-detached", CLI: "dscc", Engine: "claude", Workdir: wt, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+		CheckSpec: &TaskCheckSpec{Command: "sh tests/check.sh", Source: CheckSourceTask},
+		Worktree:  &TaskWorktree{Repo: repo, Branch: "feat-adopted", Base: "HEAD", BaseCommit: c1, Path: wt, Adopted: true},
+	}, "p")
+	detachedOffer := OfferMutation(mustRead(t, "mut-adopted-detached"))
+	if detachedOffer.Reason != "" || detachedOffer.Base != c2 {
+		t.Fatalf("adopted detached-HEAD offer = %+v, want Base=%s", detachedOffer, c2)
+	}
+
+	// Deleted base ref falls back to recorded BaseCommit when valid, and refuses
+	// before spawning a runner if neither live base nor BaseCommit resolves.
+	writeTaskFixture(t, TaskMeta{
+		ID: "mut-adopted-fallback", CLI: "dscc", Engine: "claude", Workdir: wt, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+		CheckSpec: &TaskCheckSpec{Command: "sh tests/check.sh", Source: CheckSourceTask},
+		Worktree:  &TaskWorktree{Repo: repo, Branch: "feat-adopted", Base: "deleted-base-branch", BaseCommit: c1, Path: wt, Adopted: true},
+	}, "p")
+	fbOffer := OfferMutation(mustRead(t, "mut-adopted-fallback"))
+	if fbOffer.Reason != "" || fbOffer.Base != c1 {
+		t.Fatalf("deleted base ref fallback offer = %+v, want Base=%s", fbOffer, c1)
+	}
+	writeTaskFixture(t, TaskMeta{
+		ID: "mut-adopted-unresolvable", CLI: "dscc", Engine: "claude", Workdir: wt, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+		CheckSpec: &TaskCheckSpec{Command: "sh tests/check.sh", Source: CheckSourceTask},
+		Worktree:  &TaskWorktree{Repo: repo, Branch: "feat-adopted", Base: "deleted-base-branch", BaseCommit: "", Path: wt, Adopted: true},
+	}, "p")
+	unresOffer := OfferMutation(mustRead(t, "mut-adopted-unresolvable"))
+	if unresOffer.Reason == "" {
+		t.Fatalf("expected unresolvable adopted base to produce OfferMutation Reason, got %+v", unresOffer)
+	}
+	if _, err := StartTaskMutation("mut-adopted-unresolvable", "sh tests/check.sh", head, runner); !errors.Is(err, ErrMutationRefused) {
+		t.Fatalf("expected ErrMutationRefused for unresolvable adopted base, got %v", err)
+	}
+	if mustRead(t, "mut-adopted-unresolvable").Mutation != nil {
+		t.Fatal("StartTaskMutation spawned/recorded mutation despite unresolvable base")
+	}
+}

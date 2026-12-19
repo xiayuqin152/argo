@@ -433,6 +433,66 @@ func sameTaskTeam(run, target string) (bool, error) {
 	return runs[target], err
 }
 
+// taskTeamAuth holds the calling process's kernel-backed team identity
+// resolved once before acquiring any queue, task, worktree, or race lock.
+// Unaffiliated callers (user terminals and loomd serve HTTP handlers) have
+// scoped=false and bypass team scoping.
+type taskTeamAuth struct {
+	run        string
+	scoped     bool
+	teamLoaded bool
+	team       map[string]bool
+}
+
+func callerTaskTeamAuth() (taskTeamAuth, error) {
+	run, scoped, err := verifiedTaskRun(os.Getpid())
+	if err != nil {
+		return taskTeamAuth{}, err
+	}
+	return taskTeamAuth{run: run, scoped: scoped}, nil
+}
+
+func (a *taskTeamAuth) authorizeRun(kind, id, targetRun string) error {
+	if a == nil || !a.scoped {
+		return nil
+	}
+	if a.run == targetRun {
+		return nil
+	}
+	if a.run == "" || targetRun == "" {
+		return fmt.Errorf("%s %s does not belong to the caller's team", kind, model.OneLine(id))
+	}
+	if !a.teamLoaded {
+		runs, err := TeamRuns(a.run)
+		if err != nil {
+			return err
+		}
+		a.team = runs
+		a.teamLoaded = true
+	}
+	if !a.team[targetRun] {
+		return fmt.Errorf("%s %s does not belong to the caller's team", kind, model.OneLine(id))
+	}
+	return nil
+}
+
+// authorizeTaskReadOnly reads id without migrating or converging it and
+// verifies team membership when a.scoped is true. When unscoped, it returns
+// without reading so callers keep their exact missing-target error paths.
+func (a *taskTeamAuth) authorizeTaskReadOnly(id string) (TaskMeta, error) {
+	if a == nil || !a.scoped {
+		return TaskMeta{}, nil
+	}
+	target, err := ReadTaskReadOnly(id)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	if err := a.authorizeRun("task", id, target.Run); err != nil {
+		return TaskMeta{}, err
+	}
+	return target, nil
+}
+
 func taskRunMatches(t TaskMeta, run string) error {
 	ok, err := sameTaskTeam(run, t.Run)
 	if err != nil {

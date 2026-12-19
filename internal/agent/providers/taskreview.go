@@ -174,8 +174,31 @@ type ReviewChange struct {
 // to. accepted without a head takes the family branch's tip; a notes file is
 // copied and replaces notes that were not sent yet.
 func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return TaskReview{}, err
+	}
+	preTarget, err := auth.authorizeTaskReadOnly(id)
+	if err != nil {
+		return TaskReview{}, err
+	}
+	var roTasks []TaskMeta
+	if auth.scoped {
+		roTasks, err = ListTasksReadOnly()
+		if err != nil {
+			return TaskReview{}, err
+		}
+		for _, r := range familyRounds(roTasks, FamilyID(preTarget)) {
+			if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+				return TaskReview{}, err
+			}
+		}
+	}
 	t, err := ReadTask(id)
 	if err != nil {
+		return TaskReview{}, err
+	}
+	if err := auth.authorizeRun("task", id, t.Run); err != nil {
 		return TaskReview{}, err
 	}
 	family := FamilyID(t)
@@ -186,11 +209,17 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 	}
 	var w *TaskWorktree
 	if c.Head != "" || c.Merge != "" || c.State == ReviewAccepted {
-		tasks, err := ListTasks()
-		if err != nil {
-			return TaskReview{}, err
+		tasks := roTasks
+		if !auth.scoped {
+			tasks, err = ListTasks()
+			if err != nil {
+				return TaskReview{}, err
+			}
 		}
 		for _, r := range familyRounds(tasks, family) {
+			if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+				return TaskReview{}, err
+			}
 			if r.Worktree != nil {
 				w = r.Worktree
 			}
@@ -211,6 +240,24 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 	}
 	var out taskReviewFile
 	err = withTaskLock(family, func() error {
+		if auth.scoped {
+			curTask, err := ReadTaskReadOnly(id)
+			if err != nil {
+				return err
+			}
+			if err := auth.authorizeRun("task", id, curTask.Run); err != nil {
+				return err
+			}
+			if family != id {
+				if famTask, err := ReadTaskReadOnly(family); err == nil {
+					if err := auth.authorizeRun("task", family, famTask.Run); err != nil {
+						return err
+					}
+				} else if !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+		}
 		cur, err := readTaskReview(family, true)
 		if err != nil {
 			return err

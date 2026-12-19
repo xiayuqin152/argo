@@ -2526,13 +2526,35 @@ func (t *TaskMeta) recordFailure(cause error) {
 
 // StopTask requests cancellation; the runner ends the group and records stopped.
 func StopTask(id string) error {
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return err
+	}
+	if _, err := auth.authorizeTaskReadOnly(id); err != nil {
+		return err
+	}
 	// Creation and dispatch already take queue -> task. Take the same order,
 	// and retain it while following a persisted automatic handoff.
+	return withQueueLock(func() error { return stopTaskLockedWithAuth(id, &auth) })
+}
+
+// stopTask stops id from already-authorized internal paths (auto-continue race
+// cleanup, race start rollback) without re-running caller team checks.
+func stopTask(id string) error {
 	return withQueueLock(func() error { return stopTaskLocked(id) })
 }
 
 func stopTaskLocked(id string) error {
+	return stopTaskLockedWithAuth(id, nil)
+}
+
+func stopTaskLockedWithAuth(id string, auth *taskTeamAuth) error {
+	var authErr error
 	t, err := updateTask(id, func(t *TaskMeta) bool {
+		if err := auth.authorizeRun("task", id, t.Run); err != nil {
+			authErr = err
+			return false
+		}
 		// The queue lock excludes dispatch. A queued task can release its
 		// checkout now, without waiting for another drain.
 		if t.Status == TaskQueued {
@@ -2561,6 +2583,9 @@ func stopTaskLocked(id string) error {
 		t.StopRequested = true
 		return true
 	})
+	if authErr != nil {
+		return authErr
+	}
 	if err != nil || !t.Ended() || t.Status == TaskCancelled {
 		return err
 	}
@@ -2568,7 +2593,10 @@ func stopTaskLocked(id string) error {
 	if err != nil || next.ID == "" {
 		return err
 	}
-	return stopTaskLocked(next.ID)
+	if err := auth.authorizeRun("task", next.ID, next.Run); err != nil {
+		return err
+	}
+	return stopTaskLockedWithAuth(next.ID, auth)
 }
 
 func signalTaskGroup(pid int, signal syscall.Signal) error {

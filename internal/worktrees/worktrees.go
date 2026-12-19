@@ -456,6 +456,7 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 		tasks = nil
 	}
 	tasksByPath := tasksForPath(tasks)
+	taskMatcher := providers.NewTaskWorktreeMatcher(tasks)
 	terminals, terr := s.terminals()
 	if terr != nil {
 		warnings = append(warnings, "读取运行中的终端失败："+terr.Error()+"; 不会把工作树当作空闲")
@@ -607,7 +608,7 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 	}
 	// One process scan answers every row; a second scan per row would read
 	// /proc hundreds of times. Argo's own terminals' processes are excluded.
-	occ := s.scanOccupants(ctx, worktreePaths, terminals, tasks)
+	occ := s.scanOccupants(ctx, worktreePaths, terminals, tasksByPath, taskMatcher)
 	if occ.err != nil {
 		warnings = append(warnings, "无法读取工作树里的进程："+occ.err.Error()+"；占用者显示为「无法判断」，不会当作没有进程")
 	}
@@ -619,7 +620,7 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			entries[i] = s.describe(ctx, j.repo, j.raw, j.baseName, j.baseCommit, tasksByPath, aliveTerms, terr, tasksUnknown, occ, protections[protectionKey(j.raw.Path)], adopted, saved, j.commitTimes, j.baseCommits)
+			entries[i] = s.describe(ctx, j.repo, j.raw, j.baseName, j.baseCommit, tasksByPath, taskMatcher, aliveTerms, terr, tasksUnknown, occ, protections[protectionKey(j.raw.Path)], adopted, saved, j.commitTimes, j.baseCommits)
 		}()
 	}
 	wg.Wait()
@@ -1040,7 +1041,7 @@ func (t aliveTerminal) coversCanon(root string) bool {
 // set e.Adopted, so every delete path refuses through the one ErrAdopted
 // guard. `saved` marks the Project's own root paths (everything else that is
 // not a task checkout is an external, view-only worktree).
-func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, baseName, baseCommit string, tasksByPath map[string][]providers.TaskMeta, terminals []aliveTerminal, terminalsErr error, tasksUnknown bool, occ occupancy, protection Protection, adopted, saved map[string]bool, commitTimes map[string]time.Time, baseCommits map[string]string) Entry {
+func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, baseName, baseCommit string, tasksByPath map[string][]providers.TaskMeta, taskMatcher *providers.TaskWorktreeMatcher, terminals []aliveTerminal, terminalsErr error, tasksUnknown bool, occ occupancy, protection Protection, adopted, saved map[string]bool, commitTimes map[string]time.Time, baseCommits map[string]string) Entry {
 	if s.onDescribe != nil {
 		s.onDescribe()
 	}
@@ -1163,12 +1164,14 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 		}
 	}
 
+	seenTasks := make(map[string]bool, len(tasks))
 	for _, t := range tasks {
+		seenTasks[t.ID] = true
 		// A queued task owns its checkout just as much as a running one: it
 		// will start there as soon as a slot or dependency frees. Removing it
 		// would make the queue fail at dispatch time.
 		running := providers.TaskWorking(t) || t.Status == providers.TaskQueued || providers.CheckInProgress(t)
-		if providers.CheckInProgress(t) {
+		if providers.CheckInProgress(t) && (t.Worktree == nil || t.Worktree.RemovedAt == nil) {
 			e.CheckBusy = true
 		}
 		status := t.Status
@@ -1189,6 +1192,30 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 				Status: status, Running: running,
 			})
 		}
+	}
+	// Non-owning active/queued/checking tasks that target this checkout via -w,
+	// WriteRoot, or --add-dir keep the worktree in use without altering its
+	// ownership metadata (Adopted, Base, External, or worktreeRemoved status).
+	for _, use := range taskMatcher.MatchCanon(canon) {
+		t := use.Task
+		if seenTasks[t.ID] {
+			if use.CheckBusy {
+				e.CheckBusy = true
+			}
+			continue
+		}
+		seenTasks[t.ID] = true
+		if use.CheckBusy {
+			e.CheckBusy = true
+		}
+		label := t.Name
+		if label == "" {
+			label = t.ID
+		}
+		e.Associations = append(e.Associations, Association{
+			Kind: "task", ID: t.ID, Label: label, Status: t.Status,
+			Running: true, Dispatched: t.Run != "",
+		})
 	}
 	// External: not a Project directory and not any task's checkout.
 	if !e.Main && len(tasks) == 0 && !saved[canon] {
@@ -1308,36 +1335,53 @@ type occupancy struct {
 	err    error
 }
 
-func (s *Service) scanOccupants(ctx context.Context, paths []string, terminals []Terminal, tasks []providers.TaskMeta) occupancy {
-	if len(paths) == 0 {
+func (s *Service) scanOccupants(ctx context.Context, scanPaths []string, terminals []Terminal, tasksByPath map[string][]providers.TaskMeta, taskMatcher *providers.TaskWorktreeMatcher) occupancy {
+	if len(scanPaths) == 0 {
 		return occupancy{}
 	}
 	if s.opts.Occupants == nil {
 		return occupancy{err: errOccupantsUnsupported}
 	}
 	var exclude []int
+	seenExclude := map[int]bool{}
+	addExclude := func(pid int) {
+		if pid > 0 && !seenExclude[pid] {
+			seenExclude[pid] = true
+			exclude = append(exclude, pid)
+		}
+	}
 	for _, t := range terminals {
-		if t.Alive && t.PID > 0 {
-			exclude = append(exclude, t.PID)
+		if t.Alive {
+			addExclude(t.PID)
 		}
 	}
-	// Argo's own task/race trees are not outside occupants. The daemon scanner
-	// already drops its descendants, but the CLI scanner runs in a different
-	// process, so name the managed task/runner pids explicitly.
-	for _, t := range tasks {
+	// Argo's own task/race trees are not outside occupants when the task is
+	// actually represented as an association for at least one scanned worktree.
+	// Unmatched tasks (e.g. a readonly task in a parent directory whose child
+	// cds into a worktree) are never hidden from OccupantScanner.
+	seenTask := map[string]bool{}
+	excludeTask := func(t providers.TaskMeta) {
+		if seenTask[t.ID] {
+			return
+		}
+		seenTask[t.ID] = true
 		if !providers.TaskWorking(t) && t.Status != providers.TaskQueued && !providers.CheckInProgress(t) {
-			continue
+			return
 		}
-		// Exclude the managed tree only while the recorded start identity still
-		// matches: a reused pid is somebody else's process and must be seen.
-		if t.PID > 0 && t.ProcessStart != "" && providers.ProcessStart(t.PID) == t.ProcessStart {
-			exclude = append(exclude, t.PID)
-		}
-		if t.RunnerPID > 0 && t.RunnerStart != "" && providers.ProcessStart(t.RunnerPID) == t.RunnerStart {
-			exclude = append(exclude, t.RunnerPID)
+		for _, pid := range providers.TaskOccupantExclude(t) {
+			addExclude(pid)
 		}
 	}
-	byPath, err := s.opts.Occupants(ctx, paths, exclude)
+	for _, p := range scanPaths {
+		canon := paths.Canonical(p)
+		for _, t := range tasksByPath[canon] {
+			excludeTask(t)
+		}
+		for _, use := range taskMatcher.MatchCanon(canon) {
+			excludeTask(use.Task)
+		}
+	}
+	byPath, err := s.opts.Occupants(ctx, scanPaths, exclude)
 	return occupancy{byPath: byPath, err: err}
 }
 

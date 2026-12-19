@@ -296,7 +296,7 @@ func autoContinueTask(id string) {
 		return true
 	})
 	if stopped {
-		werr = StopTask(next.ID)
+		werr = stopTask(next.ID)
 	}
 	if werr != nil {
 		fmt.Fprintln(os.Stderr, "argo task: auto-continue:", werr)
