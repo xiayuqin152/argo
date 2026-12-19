@@ -241,7 +241,8 @@ final class MacCapWiringTests: XCTestCase {
 
         let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
         let channelsInit = try LoomSource.slice(bridge, from: "private lazy var channels =", to: "private let session:")
-        XCTAssertTrue(channelsInit.contains("guard !stopped, let policy = center.existingPolicy(hostID)"), channelsInit)
+        XCTAssertFalse(channelsInit.contains("[unowned self]"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("guard let self, !self.stopped, let policy = self.center.existingPolicy(self.hostID)"), channelsInit)
         XCTAssertTrue(channelsInit.contains("guard let self, !self.stopped, let op = MacCapOp.named(action)"), channelsInit)
 
         let ask = try LoomSource.slice(bridge, from: "private func ask(", to: "private struct Box")
@@ -418,5 +419,38 @@ final class MacCapWiringTests: XCTestCase {
         sockets.begin(generation: 3, taskIdentifier: 303)
         XCTAssertFalse(sockets.ownsPermanentClose(taskIdentifier: 202))
         XCTAssertTrue(sockets.ownsPermanentClose(taskIdentifier: 303))
+    }
+
+    /// Regression for mac-maccap-restore-unowned-bridge-sigtrap:
+    /// MacCapChannels' unstructured restore Task can outlive MacCapHostBridge
+    /// across disconnect/reconnect/forget. All closures passed from
+    /// MacCapHostBridge to MacCapChannels must capture self weakly, and
+    /// restore(_:) catch blocks must exit immediately on cancellation/revision
+    /// mismatch before auditing, querying policy(), or logging.
+    func testChannelsClosuresCaptureBridgeWeaklyAndRestoreGuardsCancellation() throws {
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        let channelsInit = try LoomSource.slice(bridge, from: "private lazy var channels =", to: "private let session:")
+        XCTAssertFalse(channelsInit.contains("[unowned self]"), "MacCapChannels closures must never use [unowned self]")
+        XCTAssertTrue(channelsInit.contains("hostName: { [weak self, connectName = self.connectName] in self?.hostName ?? connectName }"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("policy: { [weak self] in"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("guard let self, !self.stopped, let policy = self.center.existingPolicy(self.hostID) else {"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("return MacCapHostPolicy(enabled: false, unrestricted: false, allowAllTools: false)"), channelsInit)
+        XCTAssertFalse(channelsInit.contains("center.policy("), "policy closure must not repopulate deleted host policies")
+
+        let channels = try LoomSource.read("MacCap/MacCapChannels.swift")
+        let restoreBody = try LoomSource.slice(channels, from: "private func restore(", to: "func suspend(")
+        let innerCatch = try LoomSource.slice(restoreBody, from: "} catch is CancellationError {", to: "guard !retry.isEmpty else { return }")
+        let innerGuard = try XCTUnwrap(innerCatch.range(of: "guard !Task.isCancelled, rev == self.revision else { return }")).lowerBound
+        let innerAudit = try XCTUnwrap(innerCatch.range(of: "audit(\"channel.open\", spec, failure)")).lowerBound
+        let innerPolicy = try XCTUnwrap(innerCatch.range(of: "MacCapChannelRestorePolicy.shouldRecordTerminalError(")).lowerBound
+        XCTAssertLessThan(innerGuard, innerAudit, "cancelled/superseded restore must not emit error audit or evaluate policy()")
+        XCTAssertLessThan(innerGuard, innerPolicy, "cancelled/superseded restore must exit before evaluating shouldRecordTerminalError arguments")
+        XCTAssertTrue(innerCatch.contains("channelCancelled: cancelled.contains(spec.name)"),
+                      "single-channel close must still allow sibling channels in pendingRestore to continue")
+
+        let outerCatch = try LoomSource.slice(restoreBody, from: "pendingRestore = retry", to: "\n        }\n    }")
+        let outerGuard = try XCTUnwrap(outerCatch.range(of: "guard !Task.isCancelled, rev == self.revision else { return }")).lowerBound
+        let outerLog = try XCTUnwrap(outerCatch.range(of: "NSLog(\"Argo 通道恢复失败")).lowerBound
+        XCTAssertLessThan(outerGuard, outerLog, "cancelled/superseded restore must not log or read hostName()")
     }
 }

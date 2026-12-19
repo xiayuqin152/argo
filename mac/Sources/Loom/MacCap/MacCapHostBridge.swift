@@ -19,9 +19,9 @@ final class MacCapHostBridge {
     private let token: String
     private unowned let center: MacCapCenter
     private let transport: any MacCapChannelTransport
-    private lazy var channels = MacCapChannels(hostID: hostID, hostName: { [unowned self] in hostName }, transport: transport,
-        policy: { [unowned self] in
-            guard !stopped, let policy = center.existingPolicy(hostID) else {
+    private lazy var channels = MacCapChannels(hostID: hostID, hostName: { [weak self, connectName = self.connectName] in self?.hostName ?? connectName }, transport: transport,
+        policy: { [weak self] in
+            guard let self, !self.stopped, let policy = self.center.existingPolicy(self.hostID) else {
                 return MacCapHostPolicy(enabled: false, unrestricted: false, allowAllTools: false)
             }
             return policy
