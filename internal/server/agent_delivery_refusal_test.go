@@ -1176,7 +1176,7 @@ func TestCancelTerminalDialogRefusalsTerminalExitedUncertainAndCancel(t *testing
 			}
 
 			mux := http.NewServeMux()
-			mux.HandleFunc("POST /api/terminals/{id}/cancel-dialog", s.idempotent(s.cancelTerminalDialog))
+			s.registerTerminalRoutes(mux)
 			attempt := "cancel-uncertain-" + tc.name
 			first := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/cancel-dialog", map[string]any{}, attempt, withSourceContext(reqCtx))
 			if first.Code != http.StatusConflict {
@@ -1192,8 +1192,10 @@ func TestCancelTerminalDialogRefusalsTerminalExitedUncertainAndCancel(t *testing
 			}
 
 			replay := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/cancel-dialog", map[string]any{}, attempt)
-			if replay.Header().Get("X-Loom-Duplicate") != "1" || calls.Load() != 1 {
-				t.Fatalf("replay = %d %s dup=%q calls=%d, want duplicate replay", replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), calls.Load())
+			if replay.Code != first.Code || replay.Body.String() != first.Body.String() ||
+				replay.Header().Get("X-Loom-Duplicate") != "1" || calls.Load() != 1 {
+				t.Fatalf("replay = %d %s dup=%q calls=%d, want duplicate replay of %d %s",
+					replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), calls.Load(), first.Code, first.Body)
 			}
 		})
 	}
@@ -1417,7 +1419,7 @@ func TestInterruptTerminalRefusalsTerminalExitedUncertainAndCancel(t *testing.T)
 		}
 
 		mux := http.NewServeMux()
-		mux.HandleFunc("POST /api/terminals/{id}/interrupt", s.idempotent(s.interruptTerminal))
+		s.registerTerminalRoutes(mux)
 		attempt := "term-int-uncertain"
 		first := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/interrupt", map[string]any{"target": target}, attempt, withSourceContext(reqCtx))
 		if first.Code != http.StatusConflict {
@@ -1433,8 +1435,10 @@ func TestInterruptTerminalRefusalsTerminalExitedUncertainAndCancel(t *testing.T)
 		}
 
 		replay := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/interrupt", map[string]any{"target": target}, attempt)
-		if replay.Header().Get("X-Loom-Duplicate") != "1" || calls.Load() != 1 {
-			t.Fatalf("replay = %d %s dup=%q calls=%d, want duplicate replay", replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), calls.Load())
+		if replay.Code != first.Code || replay.Body.String() != first.Body.String() ||
+			replay.Header().Get("X-Loom-Duplicate") != "1" || calls.Load() != 1 {
+			t.Fatalf("replay = %d %s dup=%q calls=%d, want duplicate replay of %d %s",
+				replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), calls.Load(), first.Code, first.Body)
 		}
 	})
 
@@ -1750,4 +1754,294 @@ func TestModelSwitchPreWriteRefusalsNotSentAndTerminalModelCancel(t *testing.T) 
 		}
 		assertNotSent(t, retry, true)
 	})
+}
+
+func TestTerminalCancelDialogAndInterruptIdempotentViaHandler(t *testing.T) {
+	dialogScreen := ptyd.Screen{
+		Lines: []string{
+			" Select model",
+			" ❯ 1. Sonnet",
+			" Esc to cancel",
+		},
+		CursorX: 1,
+		CursorY: 1,
+	}
+
+	withAttempt := func(id string) reqOpt {
+		return func(r *http.Request) {
+			if id != "" {
+				r.Header.Set("X-Loom-Attempt", id)
+			}
+		}
+	}
+
+	assertNoRetainedAttempts := func(t *testing.T, s *Server) {
+		t.Helper()
+		s.attempts.mu.Lock()
+		n := len(s.attempts.m)
+		s.attempts.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("retained %d attempt entries, want 0", n)
+		}
+	}
+
+	type routeCase struct {
+		name           string
+		suffix         string
+		activeScreen   ptyd.Screen
+		noActionReason string
+		makeBody       func(terminalAgentIdentity) map[string]any
+	}
+
+	routes := []routeCase{
+		{
+			name:           "cancel-dialog",
+			suffix:         "/cancel-dialog",
+			activeScreen:   dialogScreen,
+			noActionReason: "no_dialog",
+			makeBody:       func(terminalAgentIdentity) map[string]any { return map[string]any{} },
+		},
+		{
+			name:           "interrupt",
+			suffix:         "/interrupt",
+			activeScreen:   busyScreen,
+			noActionReason: "not_working",
+			makeBody:       func(target terminalAgentIdentity) map[string]any { return map[string]any{"target": target} },
+		},
+	}
+
+	setup := func(t *testing.T, rc routeCase) (
+		e *env,
+		path string,
+		body map[string]any,
+		active *atomic.Bool,
+		ptyErr *atomic.Value,
+		ptyCalls *atomic.Int32,
+		writes *atomic.Int32,
+	) {
+		t.Helper()
+		oldWait := interruptWait
+		interruptWait = 10 * time.Millisecond
+		t.Cleanup(func() { interruptWait = oldWait })
+
+		e = newHandlerEnv(t, New)
+		target := stubManualModel(t)
+		term := ptyd.Info{ID: "term-" + rc.name + "-idem", Alive: true, PID: os.Getpid()}
+
+		active = &atomic.Bool{}
+		active.Store(true)
+		ptyErr = &atomic.Value{}
+		ptyErr.Store("")
+		ptyCalls = &atomic.Int32{}
+		writes = &atomic.Int32{}
+
+		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			if active.Load() {
+				return rc.activeScreen, nil
+			}
+			return idleScreen, nil
+		}
+		e.s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+			return &ptyd.Response{OK: true, Version: ptyd.Version}
+		}, func(req ptyd.Request) ptyd.Response {
+			ptyCalls.Add(1)
+			switch req.Op {
+			case "get":
+				return ptyd.Response{OK: true, Terminal: &term}
+			case "input", "input-agent":
+				if msg := ptyErr.Load().(string); msg != "" {
+					return ptyd.Response{OK: false, Error: msg}
+				}
+				writes.Add(1)
+				active.Store(false)
+				return ptyd.Response{OK: true}
+			default:
+				return ptyd.Response{OK: true}
+			}
+		})
+
+		path = "/api/terminals/" + term.ID + rc.suffix
+		body = rc.makeBody(target)
+		return e, path, body, active, ptyErr, ptyCalls, writes
+	}
+
+	for _, rc := range routes {
+		t.Run(rc.name, func(t *testing.T) {
+			t.Run("200-sent-true-replay", func(t *testing.T) {
+				e, path, body, _, _, _, writes := setup(t, rc)
+				attempt := "idem-ok-sent-" + rc.name
+
+				first := e.do(http.MethodPost, path, body, bearer, withAttempt(attempt))
+				if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"sent":true`) {
+					t.Fatalf("first = %d %s, want 200 sent:true", first.Code, first.Body)
+				}
+				if first.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 1 {
+					t.Fatalf("first dup=%q writes=%d, want empty dup & 1 write", first.Header().Get("X-Loom-Duplicate"), writes.Load())
+				}
+
+				replay := e.do(http.MethodPost, path, body, bearer, withAttempt(attempt))
+				if replay.Code != first.Code || replay.Body.String() != first.Body.String() ||
+					replay.Header().Get("X-Loom-Duplicate") != "1" || writes.Load() != 1 {
+					t.Fatalf("replay = %d %s dup=%q writes=%d, want cached %d %s dup=1 writes=1",
+						replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), writes.Load(), first.Code, first.Body)
+				}
+			})
+
+			t.Run("200-sent-false-replay", func(t *testing.T) {
+				e, path, body, active, _, _, writes := setup(t, rc)
+				active.Store(false)
+				attempt := "idem-ok-noop-" + rc.name
+
+				first := e.do(http.MethodPost, path, body, bearer, withAttempt(attempt))
+				if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"sent":false`) ||
+					!strings.Contains(first.Body.String(), rc.noActionReason) || writes.Load() != 0 {
+					t.Fatalf("first = %d %s writes=%d, want 200 sent:false (%s) & 0 writes",
+						first.Code, first.Body, writes.Load(), rc.noActionReason)
+				}
+
+				// Even if the screen becomes active afterwards, replaying the same
+				// attempt returns the cached 200 response without writing to the PTY.
+				active.Store(true)
+				replay := e.do(http.MethodPost, path, body, bearer, withAttempt(attempt))
+				if replay.Code != first.Code || replay.Body.String() != first.Body.String() ||
+					replay.Header().Get("X-Loom-Duplicate") != "1" || writes.Load() != 0 {
+					t.Fatalf("replay = %d %s dup=%q writes=%d, want cached %d %s dup=1 writes=0",
+						replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), writes.Load(), first.Code, first.Body)
+				}
+			})
+
+			t.Run("uncertain-write-409-guard-replay", func(t *testing.T) {
+				e, path, body, _, _, _, _ := setup(t, rc)
+				reqCtx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				origInput := interruptInput
+				t.Cleanup(func() { interruptInput = origInput })
+				var calls atomic.Int32
+				interruptInput = func(_ *Server, _ context.Context, _ ptyd.Info, _ []byte, _ func() error) error {
+					calls.Add(1)
+					cancel()
+					return errors.Join(markMaybeSent(ptyd.ErrNoAnswer), context.Canceled)
+				}
+
+				attempt := "idem-guard-409-" + rc.name
+				first := e.do(http.MethodPost, path, body, bearer, withAttempt(attempt), withSourceContext(reqCtx))
+				if first.Code != http.StatusConflict {
+					t.Fatalf("first = %d %s, want 409", first.Code, first.Body)
+				}
+				assertNotSent(t, first, false)
+				var resp map[string]any
+				if err := json.Unmarshal(first.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("unmarshal: %v", err)
+				}
+				if resp["code"] != "guard" {
+					t.Fatalf("code = %v, want guard (%s)", resp["code"], first.Body)
+				}
+
+				replay := e.do(http.MethodPost, path, body, bearer, withAttempt(attempt))
+				if replay.Code != first.Code || replay.Body.String() != first.Body.String() ||
+					replay.Header().Get("X-Loom-Duplicate") != "1" || calls.Load() != 1 {
+					t.Fatalf("replay = %d %s dup=%q calls=%d, want cached %d %s dup=1 calls=1",
+						replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), calls.Load(), first.Code, first.Body)
+				}
+			})
+
+			t.Run("prewrite-refusal-retryable", func(t *testing.T) {
+				e, path, body, _, ptyErr, _, writes := setup(t, rc)
+				ptyErr.Store("terminal has exited")
+				attempt := "idem-refusal-" + rc.name
+
+				first := e.do(http.MethodPost, path, body, bearer, withAttempt(attempt))
+				if first.Code != http.StatusConflict || writes.Load() != 0 {
+					t.Fatalf("first = %d %s writes=%d, want 409 & 0 writes", first.Code, first.Body, writes.Load())
+				}
+				assertNotSent(t, first, true)
+				assertNoRetainedAttempts(t, e.s)
+
+				// Precondition clears: retrying with the same X-Loom-Attempt executes cleanly.
+				ptyErr.Store("")
+				retry := e.do(http.MethodPost, path, body, bearer, withAttempt(attempt))
+				if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" ||
+					!strings.Contains(retry.Body.String(), `"sent":true`) || writes.Load() != 1 {
+					t.Fatalf("retry = %d %s dup=%q writes=%d, want fresh 200 sent:true & 1 write",
+						retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
+				}
+
+				// Replaying after the successful retry returns the cached 200 response.
+				replay := e.do(http.MethodPost, path, body, bearer, withAttempt(attempt))
+				if replay.Code != retry.Code || replay.Body.String() != retry.Body.String() ||
+					replay.Header().Get("X-Loom-Duplicate") != "1" || writes.Load() != 1 {
+					t.Fatalf("replay = %d %s dup=%q writes=%d, want duplicate 200 & 1 write",
+						replay.Code, replay.Body, replay.Header().Get("X-Loom-Duplicate"), writes.Load())
+				}
+			})
+
+			t.Run("prewrite-cancel-retryable", func(t *testing.T) {
+				e, path, body, _, _, _, writes := setup(t, rc)
+				term := ptyd.Info{ID: "term-" + rc.name + "-idem", Alive: true, PID: os.Getpid()}
+				reqCtx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				var cancelOnce atomic.Bool
+				cancelOnce.Store(true)
+				e.s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+					if cancelOnce.Swap(false) {
+						cancel()
+					}
+					return &ptyd.Response{OK: true, Version: ptyd.Version}
+				}, func(req ptyd.Request) ptyd.Response {
+					switch req.Op {
+					case "get":
+						return ptyd.Response{OK: true, Terminal: &term}
+					case "input", "input-agent":
+						writes.Add(1)
+						return ptyd.Response{OK: true}
+					default:
+						return ptyd.Response{OK: true}
+					}
+				})
+
+				attempt := "idem-cancel-" + rc.name
+				first := e.do(http.MethodPost, path, body, bearer, withAttempt(attempt), withSourceContext(reqCtx))
+				if first.Body.Len() != 0 || writes.Load() != 0 {
+					t.Fatalf("canceled = %d %q writes=%d, want empty body & 0 writes", first.Code, first.Body.String(), writes.Load())
+				}
+				assertNoRetainedAttempts(t, e.s)
+
+				retry := e.do(http.MethodPost, path, body, bearer, withAttempt(attempt))
+				if retry.Code != http.StatusOK || retry.Header().Get("X-Loom-Duplicate") != "" ||
+					!strings.Contains(retry.Body.String(), `"sent":true`) || writes.Load() != 1 {
+					t.Fatalf("retry after cancel = %d %s dup=%q writes=%d, want fresh 200 & 1 write",
+						retry.Code, retry.Body, retry.Header().Get("X-Loom-Duplicate"), writes.Load())
+				}
+			})
+
+			t.Run("invalid-attempt-header", func(t *testing.T) {
+				e, path, body, _, _, ptyCalls, writes := setup(t, rc)
+				w := e.do(http.MethodPost, path, body, bearer, withAttempt("bad!"))
+				if w.Code != http.StatusBadRequest || ptyCalls.Load() != 0 || writes.Load() != 0 {
+					t.Fatalf("invalid attempt = %d %s ptyCalls=%d writes=%d, want 400 & 0 calls",
+						w.Code, w.Body, ptyCalls.Load(), writes.Load())
+				}
+				assertNotSent(t, w, true)
+				assertNoRetainedAttempts(t, e.s)
+			})
+
+			t.Run("missing-attempt-header-passes-through", func(t *testing.T) {
+				e, path, body, active, _, _, writes := setup(t, rc)
+				first := e.do(http.MethodPost, path, body, bearer)
+				if first.Code != http.StatusOK || first.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 1 {
+					t.Fatalf("first = %d %s dup=%q writes=%d, want 200 & 1 write",
+						first.Code, first.Body, first.Header().Get("X-Loom-Duplicate"), writes.Load())
+				}
+				active.Store(true)
+				second := e.do(http.MethodPost, path, body, bearer)
+				if second.Code != http.StatusOK || second.Header().Get("X-Loom-Duplicate") != "" || writes.Load() != 2 {
+					t.Fatalf("second = %d %s dup=%q writes=%d, want 200 & 2 writes",
+						second.Code, second.Body, second.Header().Get("X-Loom-Duplicate"), writes.Load())
+				}
+				assertNoRetainedAttempts(t, e.s)
+			})
+		})
+	}
 }
