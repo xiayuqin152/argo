@@ -94,14 +94,18 @@ func newDigest(f *features) (*digest.Service, error) {
 			}
 			return nil
 		},
-		ValidBranch: func(repo, branch string) error {
-			if _, err := gitx.Run(context.Background(), repo, nil, "rev-parse", "--verify", "--quiet", "--end-of-options", branch+"^{commit}"); err != nil {
-				return fmt.Errorf("仓库里没有分支 %s", branch)
-			}
-			return nil
-		},
-		TestHook: os.Getenv("LOOM_DIGEST_TEST_HOOK") == "1",
+		ValidBranch: validDigestBranch,
+		TestHook:    os.Getenv("LOOM_DIGEST_TEST_HOOK") == "1",
 	})
+}
+
+func validDigestBranch(repo, branch string) error {
+	ctx := context.Background()
+	resolved := digest.ResolveBranchRef(ctx, repo, branch)
+	if _, err := gitx.Run(ctx, repo, nil, "rev-parse", "--verify", "--quiet", "--end-of-options", resolved+"^{commit}"); err != nil {
+		return fmt.Errorf("仓库里没有分支 %s", branch)
+	}
+	return nil
 }
 
 // digestUsage is the review's usage: the whole machine, or, for a review

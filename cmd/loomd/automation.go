@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"loom/internal/agent/model"
@@ -259,19 +260,28 @@ func ownerInSnapshots(ctx context.Context, root string, branch automation.Branch
 		if len(view.Snapshot.Agents) == 0 || view.Snapshot.Agents[0].Interrupted {
 			continue
 		}
+		if view.Manifest.CWD == "" {
+			continue
+		}
 		cwd, err := filepath.EvalSymlinks(view.Manifest.CWD)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				continue
+			}
 			return "", err
 		}
 		rel, err := filepath.Rel(root, cwd)
 		if err != nil || rel != "." && !filepath.IsLocal(rel) {
 			continue
 		}
-		out, err := gitx.Run(ctx, cwd, nil, "rev-parse", "--show-toplevel")
+		top, err := gitx.TopLevel(ctx, cwd)
 		if err != nil {
+			if ctx.Err() == nil && (errors.Is(err, gitx.ErrNotWorkTree) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+				continue
+			}
 			return "", err
 		}
-		if filepath.Clean(strings.TrimSpace(string(out))) != root {
+		if filepath.Clean(top) != root {
 			continue
 		}
 		current, err := headBranch(ctx, root)
