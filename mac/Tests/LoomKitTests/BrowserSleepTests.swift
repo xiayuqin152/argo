@@ -195,7 +195,7 @@ final class BrowserSleepWiringTests: XCTestCase {
         let facts = try LoomSource.slice(tabs(), from: "    private func sleepFacts(", to: "    private func sleepCheck()")
         for needle in ["sleepSettings.enabled", "BrowserGrant.scope(observedWorkspace", "actors.agentRecent", "takeover",
                        "demo?.tab == id || pick?.tab == id", "view.reveal.active", "downloads?.running(tab: id)",
-                       "view.modals > 0", "dialogs.pending(id)", "remoteChoosers", "userObserved.contains(id)"] {
+                       "view.modals > 0", "dialogs.pending(id)", "uploadReservations.isReserved(id)", "remoteChoosers", "userObserved.contains(id)"] {
             XCTAssertTrue(facts.contains(needle), needle)
         }
         // Every page dialog and chooser counts while it is open.
@@ -252,7 +252,7 @@ final class BrowserSleepWiringTests: XCTestCase {
         // 2) Shared non-view cleanup helper covers sleepBook, sleepCovers, armedUploads, uploadDirs, and per-tab state.
         let forget = try LoomSource.slice(text, from: "    private func forgetTabState(_ id: String) {", to: "    private func refresh(")
         for needle in ["sleepBook.forget(id)", "sleepCovers.removeValue(forKey: id)?.removeFromSuperview()",
-                       "armedUploads.removeValue(forKey: id)", "removeUploadDirs(for: id)",
+                       "armedUploads.removeValue(forKey: id)", "uploadReservations.forget(id)", "removeUploadDirs(for: id)",
                        "history.clear(id)", "userObserved.remove(id)", "shownProblems[id] = nil",
                        "observeBuffers[id] = nil", "dialogs.take(id)", "remoteChoosers",
                        "actors.forget(id)", "crashNotes.forget(id)",
@@ -266,16 +266,17 @@ final class BrowserSleepWiringTests: XCTestCase {
         XCTAssertTrue(removeHelper.contains("for dir in uploadDirs.removeValue(forKey: id) ?? []"))
         XCTAssertTrue(removeHelper.contains("removeStaging(dir)"))
 
-        // 3) Live view drop uses removeUploadDirs.
+        // 3) Live view drop uses removeUploadDirs and clears uploadReservations.
         let drop = try LoomSource.slice(text, from: "    private func drop(_ view: LoomBrowserView) {", to: "    private func release(")
+        XCTAssertTrue(drop.contains("uploadReservations.forget(view.tabID)"))
         XCTAssertTrue(drop.contains("removeUploadDirs(for: view.tabID)"))
 
         // 4) applyCatalog cleans sleeping tabs and sweeps any orphaned non-view upload/sleep/armed entries.
         let apply = try LoomSource.slice(text, from: "    func applyCatalog(", to: "    private func updateTab(")
         let sleepingLoop = try LoomSource.slice(apply, from: "for id in sleepBook.sleeping where !incoming.contains(id)", to: "var merged:")
         XCTAssertTrue(sleepingLoop.contains("forgetTabState(id)"), "applyCatalog sleeping loop must forget all sleeping tab state and uploadDirs")
-        XCTAssertTrue(sleepingLoop.contains("Set(uploadDirs.keys).union(sleepCovers.keys).union(armedUploads.keys)"),
-                      "applyCatalog must sweep any remaining non-view uploadDirs/sleepCovers/armedUploads for vanished tabs")
+        XCTAssertTrue(sleepingLoop.contains("Set(uploadDirs.keys).union(sleepCovers.keys).union(armedUploads.keys).union(uploadReservations.tabs)"),
+                      "applyCatalog must sweep any remaining non-view uploadDirs/sleepCovers/armedUploads/uploadReservations for vanished tabs")
 
         // 5) closedAck cleans sleeping tab state before removing the tab from catalog.
         let ack = try LoomSource.slice(text, from: "    func closedAck(tab: String, ok: Bool", to: "    private func showNativeError(")
@@ -299,6 +300,7 @@ final class BrowserSleepWiringTests: XCTestCase {
         XCTAssertTrue(shutdown.contains("sleepCovers.removeAll()"))
         XCTAssertTrue(shutdown.contains("for armed in armedUploads.values where armed.outcome == nil"))
         XCTAssertTrue(shutdown.contains("armedUploads.removeAll()"))
+        XCTAssertTrue(shutdown.contains("uploadReservations.clearAll()"))
         XCTAssertTrue(shutdown.contains("for id in Array(uploadDirs.keys) { removeUploadDirs(for: id) }"))
     }
 }

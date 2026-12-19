@@ -715,6 +715,7 @@ final class MacCapChannelServiceTests: XCTestCase {
         let allPlan = try afterAllRevoke.synchronize([web, adb], policy: allowAll)
         XCTAssertEqual(allPlan.revokeScope, .all)
         XCTAssertTrue(allPlan.restore.isEmpty)
+        XCTAssertTrue(allPlan.unrestorable.isEmpty, "scope .all covers all channels")
         XCTAssertTrue(try afterAllRevoke.saved().isEmpty)
 
         // 2) Offline .phone narrowing / deviceToolsChanged deletes only saved phone specs;
@@ -727,6 +728,7 @@ final class MacCapChannelServiceTests: XCTestCase {
         let phonePlan = try afterPhoneRevoke.synchronize([web, adb], policy: allowAll)
         XCTAssertEqual(phonePlan.revokeScope, .phone)
         XCTAssertEqual(phonePlan.restore, [web])
+        XCTAssertTrue(phonePlan.unrestorable.isEmpty, "scope .phone covers adb while web restores")
         XCTAssertEqual(try afterPhoneRevoke.saved(), [web])
 
         // 3) Offline .phone revoke with phone-only live snapshot emits minimal scope "phone".
@@ -734,6 +736,7 @@ final class MacCapChannelServiceTests: XCTestCase {
             .synchronize([adb], policy: allowAll)
         XCTAssertEqual(phoneOnlyPlan.revokeScope, .phone)
         XCTAssertTrue(phoneOnlyPlan.restore.isEmpty)
+        XCTAssertTrue(phoneOnlyPlan.unrestorable.isEmpty)
 
         // 4) Empty snapshot (including failed-bind error entries filtered by snapshot) never revokes.
         let failedOnly = try MacCapChannelSpec.snapshot([["name": "broken", "kind": "to-mac", "port": 3000, "error": "port busy"]])
@@ -743,9 +746,11 @@ final class MacCapChannelServiceTests: XCTestCase {
             .synchronize(failedOnly, policy: restricted)
         XCTAssertNil(emptyPlan.revokeScope)
         XCTAssertTrue(emptyPlan.restore.isEmpty)
+        XCTAssertTrue(emptyPlan.unrestorable.isEmpty)
 
         // 5) Mixed consented + unconsented snapshots never emit a coarse scope that would
-        // wipe a restorable channel on loomd (no split-brain or collateral damage).
+        // wipe a restorable channel on loomd (no split-brain or collateral damage), and
+        // surface remaining unrestorable channels so Mac publishes terminal error stats.
         let mixedHost = UUID()
         let mixedService = MacCapChannelService(host: mixedHost, transport: ChannelPeer(), defaults: defaults)
         try await mixedService.open(toMac)
@@ -754,13 +759,18 @@ final class MacCapChannelServiceTests: XCTestCase {
         let mixedNonPhone = try reconnectedMixed.synchronize([toMacRelabeled, changedWeb, extraWeb], policy: allowAll)
         XCTAssertNil(mixedNonPhone.revokeScope, "must not emit 'all' while toMac is restorable")
         XCTAssertEqual(mixedNonPhone.restore, [toMac], "label-ignoring equality must preserve daemon-relabeled channel")
+        XCTAssertEqual(mixedNonPhone.unrestorable, [changedWeb, extraWeb],
+                       "mismatched and unconsented channels must be reported unrestorable while relabeled consented channel is excluded")
 
-        // Mixed consented non-phone + unconsented non-phone + unconsented phone still revokes "phone".
+        // Mixed consented non-phone + unconsented non-phone + unconsented phone still revokes "phone"
+        // and reports only the non-phone unconsented channel as unrestorable.
         let mixedWithPhone = try reconnectedMixed.synchronize([toMacRelabeled, extraWeb, adb], policy: allowAll)
         XCTAssertEqual(mixedWithPhone.revokeScope, .phone)
         XCTAssertEqual(mixedWithPhone.restore, [toMac])
+        XCTAssertEqual(mixedWithPhone.unrestorable, [extraWeb],
+                       "scope .phone covers adb; only non-phone extraWeb remains unrestorable")
 
-        // Mixed consented phone + unconsented phone must NOT emit "phone".
+        // Mixed consented phone + unconsented phone must NOT emit "phone", and reports unconsented phone unrestorable.
         let mixedPhoneHost = UUID()
         let mixedPhoneSvc = MacCapChannelService(host: mixedPhoneHost, transport: ChannelPeer(), defaults: defaults)
         try await mixedPhoneSvc.open(adb)
@@ -769,11 +779,13 @@ final class MacCapChannelServiceTests: XCTestCase {
         let mixedPhonePlan = try reconnectedPhone.synchronize([adb, phone], policy: allowAll)
         XCTAssertNil(mixedPhonePlan.revokeScope, "must not emit 'phone' while adb is restorable")
         XCTAssertEqual(mixedPhonePlan.restore, [adb])
+        XCTAssertEqual(mixedPhonePlan.unrestorable, [phone])
 
-        // Mixed unconsented non-phone + consented phone must NOT emit "all".
+        // Mixed unconsented non-phone + consented phone must NOT emit "all", and reports extraWeb unrestorable.
         let mixedNonPhonePlusConsentedPhone = try reconnectedPhone.synchronize([extraWeb, adb], policy: allowAll)
         XCTAssertNil(mixedNonPhonePlusConsentedPhone.revokeScope, "must not emit 'all' while adb is restorable")
         XCTAssertEqual(mixedNonPhonePlusConsentedPhone.restore, [adb])
+        XCTAssertEqual(mixedNonPhonePlusConsentedPhone.unrestorable, [extraWeb])
     }
 
     @MainActor func testSynchronizeRevokesNonRestorableAskAndEndedSessionChannelsAndClearsSaved() async throws {
@@ -842,6 +854,35 @@ final class MacCapChannelServiceTests: XCTestCase {
         let disabledPlan = try disabledReconnected.synchronize([web], policy: MacCapHostPolicy(enabled: false))
         XCTAssertEqual(disabledPlan.revokeScope, .all)
         XCTAssertTrue(disabledPlan.restore.isEmpty)
+        XCTAssertTrue(disabledPlan.unrestorable.isEmpty)
         XCTAssertTrue(try disabledReconnected.saved().isEmpty)
+    }
+
+    func testSynchronizeErrorMessagesAreBoundedNonEmptyAndFitWireLimit() throws {
+        XCTAssertFalse(MacCapChannelRestorePolicy.unrestorableErrorMessage.isEmpty)
+        XCTAssertFalse(MacCapChannelRestorePolicy.synchronizeFallbackErrorMessage.isEmpty)
+
+        // Concise MacCapError preserves its Chinese message.
+        let short = MacCapChannelRestorePolicy.synchronizeErrorMessage(for: MacCapError(.failed, "保存的通道格式错误"))
+        XCTAssertEqual(short, "通道同步失败：保存的通道格式错误")
+
+        // Unbounded MacCapError is truncated, and blank/non-MacCapError falls back to the concise Chinese summary.
+        let huge = MacCapChannelRestorePolicy.synchronizeErrorMessage(for: MacCapError(.failed, String(repeating: "错", count: 4000)))
+        XCTAssertLessThanOrEqual(huge.count, 180)
+        XCTAssertTrue(huge.hasSuffix("…"))
+        XCTAssertEqual(MacCapChannelRestorePolicy.synchronizeErrorMessage(for: MacCapError(.failed, "   ")),
+                       MacCapChannelRestorePolicy.synchronizeFallbackErrorMessage)
+        XCTAssertEqual(MacCapChannelRestorePolicy.synchronizeErrorMessage(for: NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: String(repeating: "x", count: 10_000)])),
+                       MacCapChannelRestorePolicy.synchronizeFallbackErrorMessage)
+
+        // Repeating the bounded message across 32 channels stays well below loomd's 64 KiB maxEvent limit.
+        var errors: [String: String] = [:]
+        for i in 0..<MacCapChannelStats.maxChannels {
+            errors[String(format: "ch-%02d-long-channel-name-padding", i)] = huge
+        }
+        let merged = MacCapChannelStats.merge(transport: [], restoreErrors: errors)
+        XCTAssertEqual(merged.count, MacCapChannelStats.maxChannels)
+        let encoded = try XCTUnwrap(MacCapJSON.encode(["type": "channel-stats", "channels": merged.map(\.json)]))
+        XCTAssertLessThan(encoded.utf8.count, 64 * 1024)
     }
 }

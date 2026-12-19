@@ -290,17 +290,43 @@ final class MacCapWiringTests: XCTestCase {
 
     func testChannelSynchronizeEmitsRevokeScopeOnBridge() throws {
         let channels = try LoomSource.read("MacCap/MacCapChannels.swift")
+        XCTAssertTrue(channels.contains("private var phoneRestoreErrors: Set<String> = []"), channels)
+        let failSync = try LoomSource.slice(channels, from: "func failSynchronize(", to: "func run(")
+        let suspendIdx = try XCTUnwrap(failSync.range(of: "suspend()")).lowerBound
+        let errAssignIdx = try XCTUnwrap(failSync.range(of: "restoreErrors[spec.name] = message")).lowerBound
+        let notifyIdx = try XCTUnwrap(failSync.range(of: "onRestoreErrorsChange()")).lowerBound
+        XCTAssertLessThan(suspendIdx, errAssignIdx, "failSynchronize must suspend before populating restoreErrors")
+        XCTAssertLessThan(errAssignIdx, notifyIdx, "failSynchronize must notify after populating restoreErrors")
+        XCTAssertTrue(failSync.contains("MacCapChannelRestorePolicy.synchronizeErrorMessage(for: error)"), failSync)
+        XCTAssertTrue(failSync.contains("if spec.needsPhone { phoneRestoreErrors.insert(spec.name) }"), failSync)
+
         let syncBody = try LoomSource.slice(channels, from: "func synchronize(", to: "private func restore(")
         XCTAssertTrue(syncBody.contains("-> MacCapChannelRevokeScope?"), syncBody)
         XCTAssertTrue(syncBody.contains("service.synchronize(current, policy: policy())"), syncBody)
+        XCTAssertTrue(syncBody.contains("let previousErrors = restoreErrors"), syncBody)
+        XCTAssertTrue(syncBody.contains("for spec in plan.unrestorable"), syncBody)
+        XCTAssertTrue(syncBody.contains("MacCapChannelRestorePolicy.unrestorableErrorMessage"), syncBody)
+        XCTAssertTrue(syncBody.contains("if spec.needsPhone { phoneRestoreErrors.insert(spec.name) }"), syncBody)
+        XCTAssertTrue(syncBody.contains("if restoreErrors != previousErrors { onRestoreErrorsChange() }"), syncBody)
         XCTAssertTrue(syncBody.contains("restore(plan.restore)"), syncBody)
         XCTAssertTrue(syncBody.contains("return plan.revokeScope"), syncBody)
+
+        let revokePhone = try LoomSource.slice(channels, from: "func revokePhone()", to: "\n}\n")
+        XCTAssertTrue(revokePhone.contains("for name in phoneRestoreErrors"), revokePhone)
+        XCTAssertTrue(revokePhone.contains("phoneRestoreErrors.removeAll()"), revokePhone)
 
         let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
         let handle = try LoomSource.slice(bridge, from: "private func handle(", to: "let request: MacCapRequest")
         let channelsBranch = try LoomSource.slice(handle, from: "== \"channels\"", to: "== \"replaced\"")
-        XCTAssertTrue(channelsBranch.contains("if let revokeScope = try channels.synchronize(MacCapChannelSpec.snapshot(object[\"channels\"]))"), channelsBranch)
+        let parseIdx = try XCTUnwrap(channelsBranch.range(of: "let snapshot = try MacCapChannelSpec.snapshot(object[\"channels\"])")).lowerBound
+        let syncIdx = try XCTUnwrap(channelsBranch.range(of: "if let revokeScope = try channels.synchronize(snapshot)")).lowerBound
+        let clearStatsIdx = try XCTUnwrap(channelsBranch.range(of: "lastTransportStats = []")).lowerBound
+        let failSyncIdx = try XCTUnwrap(channelsBranch.range(of: "channels.failSynchronize(snapshot, error: error)")).lowerBound
+        XCTAssertLessThan(parseIdx, syncIdx)
+        XCTAssertLessThan(syncIdx, clearStatsIdx)
+        XCTAssertLessThan(clearStatsIdx, failSyncIdx, "must clear stale lastTransportStats before failSynchronize publishes error stats")
         XCTAssertTrue(channelsBranch.contains("send([\"type\": \"channels-revoked\", \"scope\": revokeScope.rawValue])"), channelsBranch)
+        XCTAssertTrue(channelsBranch.contains("channels.suspend()"), channelsBranch)
     }
 
     /// Bug #4: MacCapHostBridge must attach a weak-owner URLSessionWebSocketDelegate

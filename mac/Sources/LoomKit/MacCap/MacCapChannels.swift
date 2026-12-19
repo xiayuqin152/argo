@@ -390,23 +390,27 @@ public struct MacCapChannelSyncPlan: Equatable, Sendable {
     public let restore: [MacCapChannelSpec]
     public let closeSaved: [MacCapChannelSpec]
     public let revokeScope: MacCapChannelRevokeScope?
+    public let unrestorable: [MacCapChannelSpec]
 
-    public init(restore: [MacCapChannelSpec], closeSaved: [MacCapChannelSpec], revokeScope: MacCapChannelRevokeScope?) {
+    public init(restore: [MacCapChannelSpec], closeSaved: [MacCapChannelSpec],
+                revokeScope: MacCapChannelRevokeScope?, unrestorable: [MacCapChannelSpec] = []) {
         self.restore = restore
         self.closeSaved = closeSaved
         self.revokeScope = revokeScope
+        self.unrestorable = unrestorable
     }
 
     /// Computes which channels Mac should restore, which non-restorable local
-    /// saved specs must be cleared, and what coarse `channels-revoked` scope
+    /// saved specs must be cleared, what coarse `channels-revoked` scope
     /// (if any) can be sent to loomd without tearing down any restorable live
-    /// channel.
+    /// channel, and which remaining unrestorable channels need terminal error
+    /// stats so they do not stay stuck in `"restoring"`.
     public static func plan(current: [MacCapChannelSpec], candidates: [MacCapChannelSpec],
                             policy: MacCapHostPolicy) -> MacCapChannelSyncPlan {
         let restorable = candidates.filter { current.contains($0) && $0.canRestore(policy: policy) }
         let closeSaved = candidates.filter { !$0.canRestore(policy: policy) }
         guard !current.isEmpty else {
-            return MacCapChannelSyncPlan(restore: [], closeSaved: closeSaved, revokeScope: nil)
+            return MacCapChannelSyncPlan(restore: [], closeSaved: closeSaved, revokeScope: nil, unrestorable: [])
         }
         let hasUnrestorableNonPhone = current.contains { !$0.needsPhone && !restorable.contains($0) }
         let hasUnrestorablePhone = current.contains { $0.needsPhone && !restorable.contains($0) }
@@ -419,7 +423,17 @@ public struct MacCapChannelSyncPlan: Equatable, Sendable {
         } else {
             revokeScope = nil
         }
-        return MacCapChannelSyncPlan(restore: restorable, closeSaved: closeSaved, revokeScope: revokeScope)
+        let unrestorable: [MacCapChannelSpec]
+        switch revokeScope {
+        case .all:
+            unrestorable = []
+        case .phone:
+            unrestorable = current.filter { !$0.needsPhone && !restorable.contains($0) }
+        case nil:
+            unrestorable = current.filter { !restorable.contains($0) }
+        }
+        return MacCapChannelSyncPlan(restore: restorable, closeSaved: closeSaved,
+                                     revokeScope: revokeScope, unrestorable: unrestorable)
     }
 }
 
@@ -447,6 +461,22 @@ extension MacCapChannelStats {
 }
 
 public enum MacCapChannelRestorePolicy {
+    public static let unrestorableErrorMessage = "此通道未在本 Mac 保存授权或配置已变更，未自动恢复；请在远程重新打开"
+    public static let synchronizeFallbackErrorMessage = "本 Mac 通道授权记录读取失败，未自动恢复；请重新打开或关闭后重试"
+
+    /// Returns a concise, bounded non-empty Chinese error message safe to repeat
+    /// across up to 32 channels within loomd's 64 KiB wire frame limit.
+    public static func synchronizeErrorMessage(for error: Error) -> String {
+        if let capError = error as? MacCapError {
+            let trimmed = capError.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let bounded = trimmed.count > 160 ? String(trimmed.prefix(160)) + "…" : trimmed
+                return "通道同步失败：\(bounded)"
+            }
+        }
+        return synchronizeFallbackErrorMessage
+    }
+
     /// Returns true only when a restore failure is terminal and the channel
     /// should publish `state: "error"` to loomd instead of staying stuck in
     /// `"restoring"` or surfacing spurious errors after cancellation, close,
