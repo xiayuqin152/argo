@@ -246,7 +246,7 @@ func (m *Manager) StartSession(run string, info SessionInfo) ([]string, error) {
 	for _, r := range roots {
 		sv.Roots = append(sv.Roots, r.Path)
 	}
-	if _, err := m.open(sv, ln, dir); err != nil {
+	if _, err := m.open(sv, ln, dir, true); err != nil {
 		return nil, err
 	}
 	return []string{
@@ -286,8 +286,10 @@ func savedDir() (string, error) {
 }
 
 // open serves sv on ln, writes its lock file and its record, and registers
-// the session.
-func (m *Manager) open(sv saved, ln net.Listener, lockDir string) (*Session, error) {
+// the session. When replace is true (StartSession), an existing session for
+// sv.Run is forgotten and closed atomically without racing on the shared saved
+// record path; Restore passes replace=false so it never clobbers a newer session.
+func (m *Manager) open(sv saved, ln net.Listener, lockDir string, replace bool) (*Session, error) {
 	sdir, err := savedDir()
 	if err != nil {
 		ln.Close()
@@ -320,10 +322,21 @@ func (m *Manager) open(sv saved, ln net.Listener, lockDir string) (*Session, err
 		s.close()
 		return nil, errors.New("Argo 正在关闭")
 	}
-	if _, dup := m.sessions[sv.Run]; dup {
-		m.mu.Unlock()
-		s.close()
-		return nil, errors.New("这个 Agent 已有 IDE 会话")
+	var prev *Session
+	if existing, dup := m.sessions[sv.Run]; dup {
+		if !replace {
+			m.mu.Unlock()
+			s.close()
+			return nil, errors.New("这个 Agent 已有 IDE 会话")
+		}
+		// Wake any pending manual-context clear and remove the prior saved
+		// record under prev.manualMu before writing the replacement's record
+		// at the same <state>/ide/<run>.json path.
+		existing.signalClose()
+		existing.manualMu.Lock()
+		existing.forget()
+		existing.manualMu.Unlock()
+		prev = existing
 	}
 	// Serialize the initial record with manual context changes for this run.
 	s.manualMu.Lock()
@@ -333,8 +346,12 @@ func (m *Manager) open(sv saved, ln net.Listener, lockDir string) (*Session, err
 	s.saved = filepath.Join(sdir, sv.Run+".json")
 	err = writeAtomic(s.saved, b)
 	s.manualMu.Unlock()
+	if prev != nil {
+		prev.close()
+	}
 	if err != nil {
-		m.StopSession(sv.Run)
+		m.stopSessionIf(sv.Run, s)
+		s.close()
 		return nil, err
 	}
 	go func() { _ = s.srv.Serve(ln) }()
@@ -400,7 +417,7 @@ func (m *Manager) Restore(live map[string]bool) {
 			_ = os.Remove(path)
 			continue
 		}
-		if _, err := m.open(sv, ln, dir); err != nil {
+		if _, err := m.open(sv, ln, dir, false); err != nil {
 			log.Printf("ide: 恢复 %s：%v", sv.Run, err)
 		}
 	}
@@ -416,9 +433,13 @@ func writeAtomic(path string, b []byte) error {
 
 // StopSession ends one agent's endpoint and removes its lock file.
 func (m *Manager) StopSession(run string) {
+	m.stopSessionIf(run, nil)
+}
+
+func (m *Manager) stopSessionIf(run string, target *Session) {
 	m.mu.Lock()
 	s := m.sessions[run]
-	if s != nil {
+	if s != nil && (target == nil || s == target) {
 		// Wake a pending clear before waiting for the last record write.
 		// A replacement must not reuse the record until it is removed.
 		s.signalClose()
@@ -426,6 +447,8 @@ func (m *Manager) StopSession(run string) {
 		s.forget()
 		s.manualMu.Unlock()
 		delete(m.sessions, run)
+	} else {
+		s = nil
 	}
 	m.mu.Unlock()
 	if s != nil {
@@ -437,6 +460,7 @@ func (m *Manager) StopSession(run string) {
 func (s *Session) forget() {
 	if s.saved != "" {
 		_ = os.Remove(s.saved)
+		_ = os.Remove(s.saved + ".tmp")
 	}
 }
 
@@ -498,15 +522,15 @@ func (m *Manager) reap() {
 		return
 	}
 	m.mu.Lock()
-	var gone []string
+	var gone []*Session
 	for run, s := range m.sessions {
 		if !live[run] && time.Since(s.started) > m.opts.StartGrace {
-			gone = append(gone, run)
+			gone = append(gone, s)
 		}
 	}
 	m.mu.Unlock()
-	for _, run := range gone {
-		m.StopSession(run)
+	for _, s := range gone {
+		m.stopSessionIf(s.Run, s)
 	}
 }
 

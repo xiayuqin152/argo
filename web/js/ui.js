@@ -19,6 +19,7 @@ export const dialogOpen = () => stack.length > 0;
 // Modal-like surfaces (including the palette) share ordering, cancellation
 // and shortcut ownership with modal(), while keeping their own local keys.
 export function registerDialog(dialog) {
+  if (typeof closeMenu === 'function' && typeof menuOpen === 'function' && menuOpen()) closeMenu('replace');
   stack.push(dialog);
   return {
     isTop: () => stack[stack.length - 1] === dialog,
@@ -26,6 +27,10 @@ export function registerDialog(dialog) {
   };
 }
 export function consumeDialogShortcut(id, event) {
+  if (menuOpen()) {
+    if (id === 'closeTab') closeMenu('escape');
+    return true;
+  }
   const top = stack[stack.length - 1];
   if (!top) return false;
   top.onShortcut?.(id, event);
@@ -69,8 +74,10 @@ const bgJobs = new Set();
 export const backgroundJobs = () => [...bgJobs];
 export function modal({ title, body, buttons = [], center = false, init, labelId, draftKey, onLate, onDispose, navigationIntent = null, focusScope, canRestoreFocus } = {}) {
   return new Promise((resolve) => {
-    const prev = document.activeElement;
-    const prevTarget = captureFocusTarget(prev);
+    const menuCarried = typeof menuOpen === 'function' && menuOpen() && menuEl?.contains?.(document.activeElement) ? menuEl._origin : null;
+    if (typeof closeMenu === 'function' && typeof menuOpen === 'function' && menuOpen()) closeMenu('replace');
+    const prev = menuCarried ? menuCarried.prev : document.activeElement;
+    const prevTarget = menuCarried ? menuCarried.prevTarget : captureFocusTarget(prev);
     const tid = labelId || 'dlg-' + Math.random().toString(36).slice(2);
     const foot = h('footer');
     const closeBtn = h('button.icon-btn.dlg-close', { type: 'button', 'aria-label': '关闭', title: '关闭 (Esc)', onclick: () => request('close') }, icon('x'));
@@ -319,7 +326,10 @@ export function promptDialog(title, { value = '', placeholder = '', label = '', 
 // ---------- context menu ----------
 let menuEl = null;
 const NO_RESTORE_MENU_REASONS = new Set(['blur', 'outside', 'replace', 'programmatic']);
-export const menuOpen = () => !!menuEl;
+export const menuOpen = () => {
+  if (menuEl && menuEl.isConnected === false) menuEl = null;
+  return !!menuEl;
+};
 export function closeMenu(reason = 'programmatic') { if (menuEl) { const m = menuEl; menuEl = null; m._cleanup?.(); m._restore?.(reason); m.remove(); } }
 // items: [{label, id, icon, logo, key, sub, warn, mark, onClick, disabled, danger, checked, keep} | '-' | {header}]
 // `warn` paints `sub` in the warning color (FT21-01); `mark` is a node after

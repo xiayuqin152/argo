@@ -99,6 +99,12 @@ export async function openCheckpoints(ws = app.ws) {
   openingCheckpoints.add(openKey);
   let closed = false;
   let pruning = false;
+  let removing = false;
+  const removeGuard = {
+    isOpen: () => !closed && stillFocused(focus),
+    canStart: () => !removing && !closed && stillFocused(focus),
+    setBusy: (on) => { removing = on; },
+  };
   const list = h('div.ck-list');
   const err = h('div.error-text', { role: 'alert' });
   const hint = h('p.hint', '按这个工作区关注的所有仓库整体创建。创建不改动 HEAD、分支、暂存区或 stash；恢复只改工作树文件（可选同时重置暂存区），不移动 HEAD、不切换分支、不撤销提交。' + IGNORED);
@@ -113,6 +119,7 @@ export async function openCheckpoints(ws = app.ws) {
   // The list and the automatic switch (its state and last failure) load
   // together, so the first paint already says whether auto is off.
   const paint = async () => {
+    if (closed) return;
     err.textContent = '';
     let checkpoints, settings = null;
     try {
@@ -245,7 +252,7 @@ export async function openCheckpoints(ws = app.ws) {
         skippedFiles.length ? h('div.ck-skipped', `跳过大文件：${skippedFiles.slice(0, 3).join('、')}${skippedFiles.length > 3 ? ` 等 ${skippedFiles.length} 个` : ''}`) : null,
         dirs ? h('div.ck-skipped', dirs) : null,
         secrets.length ? h('div.ck-skipped.ck-secrets', `未收录：疑似密钥文件 ${secrets.slice(0, 3).join('、')}${secrets.length > 3 ? ` 等 ${secrets.length} 个` : ''}（未跟踪的这类文件检查点不记录）`) : null,
-        untracked.length ? untrackedEl(hostApi, untracked, paint) : null),
+        untracked.length ? untrackedEl(hostApi, untracked, paint, removeGuard) : null),
       h('div.ck-actions',
         h('button.btn.sm', { type: 'button', dataset: { pin: cp.pinned ? '1' : '0' }, title: cp.pinned ? '取消固定后按保留数量参与清理' : '固定后不会被自动清理或「清理旧检查点」删除', onclick: async () => {
           try { await hostApi.pinCheckpoint(ws.id, cp.id, !cp.pinned); if (!closed) await paint(); }
@@ -286,56 +293,80 @@ export async function openCheckpoints(ws = app.ws) {
 
 // FT14-03 ②③: the untracked files a checkpoint recorded, each removable
 // from every checkpoint (a secret that should never have been saved).
-function untrackedEl(hostApi, repos, repaint) {
+function untrackedEl(hostApi, repos, repaint, guard = null) {
   const box = h('div.ck-untracked', { hidden: true });
   const toggle = h('button.ck-untracked-toggle', { type: 'button', 'aria-expanded': 'false', onclick: () => {
     box.hidden = !box.hidden;
     toggle.setAttribute('aria-expanded', String(!box.hidden));
     if (!box.hidden && !box.childElementCount) {
       box.append(...repos.map((r) => h('div.ck-files',
-        r.untracked?.map((rel) => h('div.ck-file', { dataset: { untracked: rel } },
-          h('span.ck-file-path', repos.length > 1 ? `${r.name}/${rel}` : rel),
-          h('button.btn.sm', { type: 'button', title: '从这台主机上全部检查点中移除这个文件', onclick: () => removeFromAll(hostApi, r.path, rel).then((done) => done && repaint()) }, '移除…'))) || [],
+        r.untracked?.map((rel) => {
+          const btn = h('button.btn.sm', { type: 'button', title: '从这台主机上全部检查点中移除这个文件', onclick: async () => {
+            if (guard && !guard.canStart()) return;
+            btn.disabled = true;
+            try {
+              const done = await removeFromAll(hostApi, r.path, rel, guard);
+              if (done && (!guard || guard.isOpen())) await repaint();
+            } finally {
+              btn.disabled = false;
+            }
+          } }, '移除…');
+          return h('div.ck-file', { dataset: { untracked: rel } },
+            h('span.ck-file-path', repos.length > 1 ? `${r.name}/${rel}` : rel), btn);
+        }) || [],
         r.untrackedCount > (r.untracked?.length || 0) ? h('div.hint', `…另有 ${r.untrackedCount - (r.untracked?.length || 0)} 个未列出`) : null)));
     }
   } }, repos.map(untrackedText).join('；'));
   return h('div.ck-note', toggle, box);
 }
 
-async function removeFromAll(hostApi, repo, rel) {
-  let preview;
-  try { preview = await hostApi.removeCheckpointPath({ repo, path: rel, preview: true }); }
-  catch (e) { toastError('读取失败：', e); return false; }
-  const ok = await modal({
-    title: '从全部检查点中移除',
-    body: h('div.ck-dialog',
-      h('p', `将改写 ${preview.checkpoints} 个检查点（${preview.workspaces} 个工作区），去掉 ${rel}。工作树里的文件不受影响。`),
-      h('p.hint', '这份内容如果没有别的分支、标签、stash 或暂存区再引用，会同时从仓库的对象库里删除，无法撤销。')),
-    buttons: [{ label: '取消', value: null }, { label: '移除', value: 'ok', primary: true }],
-    init: (c) => c.box.classList.add('ck-narrow'),
-  });
-  if (ok !== 'ok') return false;
-  let res;
-  try { res = await hostApi.removeCheckpointPath({ repo, path: rel, confirm: true }); }
-  catch (e) { toastError('移除失败：', e); return true; }
-  const lines = [`已从 ${res.checkpoints} 个检查点中移除 ${rel}。`];
-  if (res.objectDeleted) lines.push('它的内容已从仓库对象库删除。');
-  if (res.stillReachable) lines.push('仓库里的分支、标签、stash、reflog 或暂存区仍然引用这份内容，所以对象保留。');
-  if (res.unknown) lines.push('没能及时确认这份内容是否还被引用，对象保留。');
-  await modal({
-    title: '已移除',
-    body: h('div.ck-dialog', ...lines.map((l) => h('p', l)),
-      res.packed ? h('p.hint', '这份内容在仓库的打包文件里，只有 git gc --prune=now 才能彻底删除；它会同时删除仓库里其他所有不再被引用的对象（例如已经 drop 的 stash），执行期间不要在这个仓库里运行 git 或 Agent。') : null),
-    buttons: res.packed
-      ? [{ label: '以后再说', value: null }, { label: '执行 git gc --prune=now', primary: true, onClick: async (c) => {
-          try { await hostApi.gcRepo({ repo, confirm: true }); toast('已执行 git gc --prune=now'); c.close(null); }
-          catch (e) { toastError('git gc 失败：', e); }
-          return false;
-        } }]
-      : [{ label: '关闭', value: null, primary: true }],
-    init: (c) => c.box.classList.add('ck-narrow'),
-  });
-  return true;
+async function removeFromAll(hostApi, repo, rel, guard = null) {
+  const isOpen = () => !guard || guard.isOpen();
+  if (guard && !guard.canStart()) return false;
+  guard?.setBusy(true);
+  try {
+    let preview;
+    try { preview = await hostApi.removeCheckpointPath({ repo, path: rel, preview: true }); }
+    catch (e) { if (isOpen()) toastError('读取失败：', e); return false; }
+    if (!isOpen()) return false;
+    const ok = await modal({
+      title: '从全部检查点中移除',
+      body: h('div.ck-dialog',
+        h('p', `将改写 ${preview.checkpoints} 个检查点（${preview.workspaces} 个工作区），去掉 ${rel}。工作树里的文件不受影响。`),
+        h('p.hint', '这份内容如果没有别的分支、标签、stash 或暂存区再引用，会同时从仓库的对象库里删除，无法撤销。')),
+      buttons: [{ label: '取消', value: null }, { label: '移除', value: 'ok', primary: true }],
+      init: (c) => c.box.classList.add('ck-narrow'),
+    });
+    if (ok !== 'ok' || !isOpen()) return false;
+    let res;
+    try { res = await hostApi.removeCheckpointPath({ repo, path: rel, confirm: true }); }
+    catch (e) { toastError('移除失败：', e); return true; }
+    if (!isOpen()) {
+      toast(`已从 ${res.checkpoints} 个检查点中移除 ${rel}`);
+      return true;
+    }
+    const lines = [`已从 ${res.checkpoints} 个检查点中移除 ${rel}。`];
+    if (res.objectDeleted) lines.push('它的内容已从仓库对象库删除。');
+    if (res.stillReachable) lines.push('仓库里的分支、标签、stash、reflog 或暂存区仍然引用这份内容，所以对象保留。');
+    if (res.unknown) lines.push('没能及时确认这份内容是否还被引用，对象保留。');
+    await modal({
+      title: '已移除',
+      body: h('div.ck-dialog', ...lines.map((l) => h('p', l)),
+        res.packed ? h('p.hint', '这份内容在仓库的打包文件里，只有 git gc --prune=now 才能彻底删除；它会同时删除仓库里其他所有不再被引用的对象（例如已经 drop 的 stash），执行期间不要在这个仓库里运行 git 或 Agent。') : null),
+      buttons: res.packed
+        ? [{ label: '以后再说', value: null }, { label: '执行 git gc --prune=now', primary: true, onClick: async (c) => {
+            if (!isOpen()) { c.close(null); return false; }
+            try { await hostApi.gcRepo({ repo, confirm: true }); toast('已执行 git gc --prune=now'); c.close(null); }
+            catch (e) { if (!isOpen()) c.close(null); toastError('git gc 失败：', e); }
+            return false;
+          } }]
+        : [{ label: '关闭', value: null, primary: true }],
+      init: (c) => c.box.classList.add('ck-narrow'),
+    });
+    return true;
+  } finally {
+    guard?.setBusy(false);
+  }
 }
 
 // D73/FT16-04: one prompt in the pane head of the first Agent that changed a

@@ -173,7 +173,7 @@
 /* The page is zoomed (U148): a quiet pill, accented when the user chose the level. */
 .bw-zoom { flex:none; padding:0 6px; white-space:nowrap; font-size:var(--fs-sm); font-variant-numeric:tabular-nums; color:var(--muted-foreground); }
 .bw-zoom.manual { color:var(--foreground); }
-.bw-history-popover { position:fixed; z-index:1500; width:350px; max-width:calc(100vw - 16px); display:flex; flex-direction:column; padding:6px; background:var(--popover); border:1px solid var(--border); border-radius:var(--radius-md); color:var(--foreground); box-shadow:var(--shadow-floating); font-size:var(--fs-md); }
+.bw-history-popover { position:fixed; z-index:850; width:350px; max-width:calc(100vw - 16px); display:flex; flex-direction:column; padding:6px; background:var(--popover); border:1px solid var(--border); border-radius:var(--radius-md); color:var(--foreground); box-shadow:var(--shadow-floating); font-size:var(--fs-md); }
 .bw-history-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:4px 5px 8px; flex:none; }
 .bw-history-list { min-height:0; overflow:auto; display:flex; flex-direction:column; }
 .bw-history-entry { display:flex; flex-direction:column; flex:none; gap:3px; padding:8px; text-align:left; background:transparent; border:0; border-top:1px solid var(--border); color:var(--muted-foreground); font:inherit; line-height:1.5; overflow-wrap:anywhere; cursor:pointer; }

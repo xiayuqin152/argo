@@ -1016,7 +1016,7 @@ bus.on('right-panel', applyLayout);
 compactWindow.addEventListener('change', event => files.usePanelDrawer(event.matches));
 for (const event of ['file-selected', 'workspace', 'context', 'settings-visibility']) bus.on(event, dismissPanel);
 mainEl.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || event.defaultPrevented || panelShade.hidden || dialogOpen() || menuOpen()) return;
+  if (event.key !== 'Escape' || event.defaultPrevented || isImeOwned(event) || panelShade.hidden || dialogOpen() || menuOpen()) return;
   event.preventDefault();
   dismissPanel();
   focusPaneRegion();
@@ -1271,6 +1271,12 @@ async function focusLastTerminal() {
 const C = (id, title, runFn, key, extra = {}) => register(id, { title, run: runFn, key, ...extra });
 const needCtx = () => !!app.ui.ctx;
 const needWs = () => !!app.ws;
+const centerVisible = () => needCtx() && !settings.settingsOpen() && !overview.overviewOpen();
+const whyCenter = (fallback = '先在侧栏选一个仓库或任务') => () => (
+  settings.settingsOpen() ? '先关闭设置'
+    : overview.overviewOpen() ? '先关闭总览'
+      : typeof fallback === 'function' ? fallback() : fallback
+);
 C('switchContext', '切换上下文…', () => openPalette('contexts'), ['Mod+K', 'Mod+Ctrl+K'], { icon: 'search', category: '上下文', enabled: needWs });
 C('commandPalette', '命令面板…', () => openPalette('commands'), 'Mod+Shift+P', { icon: 'chevron' });
 // FT8-01: the Mac 「帮助 › 键盘快捷键」 item and the palette entry.
@@ -1310,7 +1316,7 @@ C('toggleWorkspaceMode', '切换工作模式（会话 / 终端）', () => {
   saveSettings();
   return true;
 }, undefined, { category: '视图', keywords: '聊天 界面 会话 终端 chat terminal' });
-C('focusTerminal', '聚焦终端', () => { if (!term.focusCurrent()) term.newTerminal(); return true; }, 'Mod+Ctrl+`', { icon: 'terminal', category: '终端', enabled: needCtx });
+C('focusTerminal', '聚焦终端', () => { if (!term.focusCurrent()) term.newTerminal(); return true; }, 'Mod+Ctrl+`', { icon: 'terminal', category: '终端', enabled: centerVisible, why: whyCenter() });
 C('focusLastTerminal', '回到上一个终端', () => focusLastTerminal(), 'Mod+Ctrl+\\', { icon: 'back', category: '终端', enabled: needWs });
 // A-01: keyboard regions (regions.js). The sidebar command also shows a
 // collapsed sidebar; F6 rotation skips it instead.
@@ -1350,17 +1356,22 @@ C('focusStatusbar', '聚焦状态栏', () => regionHooks.focus('statusbar'), und
 // The keys are handled by regions.js (commands.js never takes an unmodified key); registered here for the palette label.
 C('focusNextRegion', '聚焦下一个区域（侧栏、标签栏、窗格、状态栏）', () => cycleRegion(1), 'F6', { icon: 'chevron', category: '视图' });
 C('focusPrevRegion', '聚焦上一个区域', () => cycleRegion(-1), 'Shift+F6', { icon: 'back', category: '视图' });
-C('newTerminal', '新建终端', () => { term.newTerminalFromFocused(); return true; }, ['Mod+T', 'Mod+Ctrl+T'], { icon: 'terminal', category: '终端', enabled: needCtx });
+C('newTerminal', '新建终端', () => { term.newTerminalFromFocused(); return true; }, ['Mod+T', 'Mod+Ctrl+T'], { icon: 'terminal', category: '终端', enabled: centerVisible, why: whyCenter() });
 C('newSession', '新会话', () => { closeSettingsForNavigation(); overview.closeOverview(); return term.openSession(); }, 'Mod+N', { icon: 'edit', category: 'Agent', enabled: needCtx, keywords: '新建 对话 提问 Agent chat' });
-C('newAgent', '新建 Agent…', () => term.openAddMenu(undefined, { agentsOnly: true }), 'Mod+Shift+N', { icon: 'agents', category: 'Agent', enabled: needCtx });
-C('newLeader', '新建团队 Leader…', () => term.openAddMenu(undefined, { agentsOnly: true, leader: true }), undefined, { icon: 'agents', category: 'Agent', enabled: needCtx });
-C('splitTerminal', '向右拆分终端', () => { term.splitFocused('h'); return true; }, 'Mod+D', { icon: 'splitH', category: '终端', enabled: needCtx });
-C('splitTerminalDown', '向下拆分终端', () => { term.splitFocused('v'); return true; }, 'Mod+Shift+D', { icon: 'splitV', category: '终端', enabled: needCtx });
-C('equalizePanes', '均分窗格', () => term.equalizeFocused(), undefined, { icon: 'splitH', category: '终端', enabled: needCtx });
-C('zoomPane', '放大 / 还原当前窗格', () => term.togglePaneZoom(), 'Mod+Shift+Enter', { icon: 'maximize', category: '终端', enabled: () => needCtx() && !composerHasFocus() && term.canZoomPane(), why: '当前标签只有一个窗格', keywords: '放大 还原 最大化 全屏 窗格 zoom maximize' });
-C('unsplitPane', '取消拆分（移到独立标签）', () => term.unsplitFocused(), undefined, { icon: 'restore', category: '终端', enabled: () => needCtx() && term.canUnsplit() });
-C('unsplitAllPanes', '全部取消拆分', () => term.unsplitAllFocused(), undefined, { icon: 'restore', category: '终端', enabled: () => needCtx() && term.canUnsplit() });
-C('closeTab', '关闭窗格', () => term.closeFocused(), 'Mod+W', { icon: 'x', category: '终端', enabled: needCtx });
+C('newAgent', '新建 Agent…', () => term.openAddMenu(undefined, { agentsOnly: true }), 'Mod+Shift+N', { icon: 'agents', category: 'Agent', enabled: centerVisible, why: whyCenter() });
+C('newLeader', '新建团队 Leader…', () => term.openAddMenu(undefined, { agentsOnly: true, leader: true }), undefined, { icon: 'agents', category: 'Agent', enabled: centerVisible, why: whyCenter() });
+C('splitTerminal', '向右拆分终端', () => { term.splitFocused('h'); return true; }, 'Mod+D', { icon: 'splitH', category: '终端', enabled: centerVisible, why: whyCenter() });
+C('splitTerminalDown', '向下拆分终端', () => { term.splitFocused('v'); return true; }, 'Mod+Shift+D', { icon: 'splitV', category: '终端', enabled: centerVisible, why: whyCenter() });
+C('equalizePanes', '均分窗格', () => term.equalizeFocused(), undefined, { icon: 'splitH', category: '终端', enabled: centerVisible, why: whyCenter() });
+C('zoomPane', '放大 / 还原当前窗格', () => term.togglePaneZoom(), 'Mod+Shift+Enter', { icon: 'maximize', category: '终端', enabled: () => centerVisible() && !composerHasFocus() && term.canZoomPane(), why: whyCenter(() => (!needCtx() ? '先在侧栏选一个仓库或任务' : '当前标签只有一个窗格')), keywords: '放大 还原 最大化 全屏 窗格 zoom maximize' });
+C('unsplitPane', '取消拆分（移到独立标签）', () => term.unsplitFocused(), undefined, { icon: 'restore', category: '终端', enabled: () => centerVisible() && term.canUnsplit(), why: whyCenter(() => (!needCtx() ? '先在侧栏选一个仓库或任务' : '当前标签没有拆分的窗格')) });
+C('unsplitAllPanes', '全部取消拆分', () => term.unsplitAllFocused(), undefined, { icon: 'restore', category: '终端', enabled: () => centerVisible() && term.canUnsplit(), why: whyCenter(() => (!needCtx() ? '先在侧栏选一个仓库或任务' : '当前标签没有拆分的窗格')) });
+C('closeTab', '关闭窗格', () => {
+  if (term.floatingHasFocus?.()) return term.closeFocused();
+  if (settings.settingsOpen()) { settings.closeSettings(); return true; }
+  if (overview.overviewOpen()) { overview.closeOverview(); return true; }
+  return term.closeFocused();
+}, 'Mod+W', { icon: 'x', category: '终端', enabled: () => needCtx() || settings.settingsOpen() || overview.overviewOpen() || !!term.floatingHasFocus?.() });
 C('agentsPanel', 'Agent 会话信息', () => agents.toggleDrawer(), 'Mod+Shift+A', { icon: 'agents', category: 'Agent' });
 C('overview', '总览', () => overview.toggleOverview(), 'Mod+Shift+O', { icon: 'layout', category: 'Agent' });
 C('activityTimeline', '活动时间线', () => loadTimeline().then((m) => m.toggleTimeline()).catch((e) => toastError('打开活动时间线失败：', e)), undefined, { icon: 'clock', category: 'Agent',
@@ -1391,13 +1402,13 @@ C('newProject', '新建项目…', () => sidebar.newProject(), undefined, { icon
 C('openFolder', '用文件夹新建项目…', () => sidebar.newProject(), 'Mod+O', { icon: 'folderPlus', category: '项目' });
 C('newTask', '新建任务…', () => newTaskDialog(app.ws), undefined, { icon: 'branch', category: '工作区', enabled: canCreateTask });
 C('filterContexts', '筛选侧栏', () => { if (sideEl.classList.contains('collapsed')) showSidebar(true); sidebar.focusFilter(); return true; }, undefined, { icon: 'search', category: '上下文' });
-for (let n = 1; n <= 9; n++) C(`focusTab${n}`, n < 9 ? `切到第 ${n} 个终端标签` : '切到最后一个终端标签', () => term.focusTab(n), `Mod+${n}`, { hidden: n > 1 && n < 9, category: '终端', icon: 'terminal', enabled: needCtx });
-C('nextTab', '下一个标签', () => term.cycleTab(1), ['Mod+Shift+]', 'Ctrl+Tab'], { category: '终端', icon: 'chevron', enabled: needCtx });
-C('prevTab', '上一个标签', () => term.cycleTab(-1), ['Mod+Shift+[', 'Ctrl+Shift+Tab'], { category: '终端', icon: 'back', enabled: needCtx });
-C('focusPaneLeft', '焦点移到左边的窗格', () => term.focusPaneToward('left'), 'Mod+Alt+ArrowLeft', { category: '终端', icon: 'splitH', enabled: needCtx });
-C('focusPaneRight', '焦点移到右边的窗格', () => term.focusPaneToward('right'), 'Mod+Alt+ArrowRight', { category: '终端', icon: 'splitH', enabled: needCtx });
-C('focusPaneUp', '焦点移到上面的窗格', () => term.focusPaneToward('up'), 'Mod+Alt+ArrowUp', { category: '终端', icon: 'splitV', enabled: needCtx });
-C('focusPaneDown', '焦点移到下面的窗格', () => term.focusPaneToward('down'), 'Mod+Alt+ArrowDown', { category: '终端', icon: 'splitV', enabled: needCtx });
+for (let n = 1; n <= 9; n++) C(`focusTab${n}`, n < 9 ? `切到第 ${n} 个终端标签` : '切到最后一个终端标签', () => term.focusTab(n), `Mod+${n}`, { hidden: n > 1 && n < 9, category: '终端', icon: 'terminal', enabled: centerVisible, why: whyCenter() });
+C('nextTab', '下一个标签', () => term.cycleTab(1), ['Mod+Shift+]', 'Ctrl+Tab'], { category: '终端', icon: 'chevron', enabled: centerVisible, why: whyCenter() });
+C('prevTab', '上一个标签', () => term.cycleTab(-1), ['Mod+Shift+[', 'Ctrl+Shift+Tab'], { category: '终端', icon: 'back', enabled: centerVisible, why: whyCenter() });
+C('focusPaneLeft', '焦点移到左边的窗格', () => term.focusPaneToward('left'), 'Mod+Alt+ArrowLeft', { category: '终端', icon: 'splitH', enabled: centerVisible, why: whyCenter() });
+C('focusPaneRight', '焦点移到右边的窗格', () => term.focusPaneToward('right'), 'Mod+Alt+ArrowRight', { category: '终端', icon: 'splitH', enabled: centerVisible, why: whyCenter() });
+C('focusPaneUp', '焦点移到上面的窗格', () => term.focusPaneToward('up'), 'Mod+Alt+ArrowUp', { category: '终端', icon: 'splitV', enabled: centerVisible, why: whyCenter() });
+C('focusPaneDown', '焦点移到下面的窗格', () => term.focusPaneToward('down'), 'Mod+Alt+ArrowDown', { category: '终端', icon: 'splitV', enabled: centerVisible, why: whyCenter() });
 const attentionIO = {
   beginNavigation,
   agent: (run, hostID) => apiFor(hostID).agent(run), terminal: (id, hostID) => apiFor(hostID).terminal(id),
@@ -2137,7 +2148,7 @@ bus.on('hosts-removed', (ids) => {
     if (bootEarlyHost === id) closeBootEarly();
     if (bootTerminals?.hostID === id) bootTerminals = null;
     if (bootProvisional?.hostID === id) bootProvisional = null;
-    agents.retireHost(id);
+    agents.closeHost(id);
     term.closeHost(id);
     browser.retireHost(id);
     retireEvents(id);

@@ -54,8 +54,30 @@ func CheckInProgress(t TaskMeta) bool { return HasCheck(t) && !CheckSettled(t) }
 // CancelTaskCheck cancels id's check while it waits; why ends up in its
 // error. A check that already runs is ErrCheckNotQueued.
 func CancelTaskCheck(id, why string) (TaskMeta, error) {
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	if _, err := auth.authorizeTaskReadOnly(id); err != nil {
+		return TaskMeta{}, err
+	}
+	return cancelTaskCheckWithAuth(id, why, &auth)
+}
+
+// cancelTaskCheck cancels a queued check from already-authorized internal
+// queue/continuation paths holding withQueueLock.
+func cancelTaskCheck(id, why string) (TaskMeta, error) {
+	return cancelTaskCheckWithAuth(id, why, nil)
+}
+
+func cancelTaskCheckWithAuth(id, why string, auth *taskTeamAuth) (TaskMeta, error) {
 	cancelled := false
+	var authErr error
 	t, err := updateTask(id, func(m *TaskMeta) bool {
+		if err := auth.authorizeRun("task", id, m.Run); err != nil {
+			authErr = err
+			return false
+		}
 		if !checkQueued(m.Check) {
 			return false
 		}
@@ -65,6 +87,9 @@ func CancelTaskCheck(id, why string) (TaskMeta, error) {
 		cancelled = true
 		return true
 	})
+	if authErr != nil {
+		return TaskMeta{}, authErr
+	}
 	if err == nil && !cancelled {
 		err = ErrCheckNotQueued
 	}
@@ -247,7 +272,7 @@ func admitCheckLocked(id string) (started time.Time, message string, wake time.T
 			return time.Time{}, "", time.Time{}, errCheckCancelled
 		}
 		if q := t.Check.Queued; limits.CheckWait > 0 && q != nil && now.Sub(*q) >= limits.CheckWait {
-			if _, err := CancelTaskCheck(id, fmt.Sprintf("排队超过 %s 没能开始，已放弃（没有运行）", limits.CheckWait)); err != nil && !errors.Is(err, ErrCheckNotQueued) {
+			if _, err := cancelTaskCheck(id, fmt.Sprintf("排队超过 %s 没能开始，已放弃（没有运行）", limits.CheckWait)); err != nil && !errors.Is(err, ErrCheckNotQueued) {
 				return time.Time{}, "", time.Time{}, err
 			}
 			return time.Time{}, "", time.Time{}, errCheckCancelled

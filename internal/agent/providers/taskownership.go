@@ -365,21 +365,76 @@ func checkInteractiveWriters(next TaskMeta) error {
 	if err != nil {
 		return err
 	}
-	var agents []string
+	type interactiveConflict struct {
+		target string
+		desc   string
+	}
+	type addDirScope struct {
+		dir  string
+		root string
+	}
+	evalCache := make(map[string]ownershipResolvedPath, len(runs)+len(next.AddDirs))
+	var addScopes []addDirScope
+	for _, raw := range next.AddDirs {
+		if raw == "" {
+			continue
+		}
+		dir, ok := ownershipEvalSymlinks(evalCache, raw)
+		if !ok {
+			dir = paths.Canonical(raw)
+		}
+		if dir == "" {
+			continue
+		}
+		addScopes = append(addScopes, addDirScope{dir: dir, root: checkCheckoutRoot(dir, "")})
+	}
+	matchTarget := func(dir string) (string, bool) {
+		if within(next.WriteRoot, dir) {
+			return next.WriteRoot, true
+		}
+		dirRootLoaded := false
+		dirRoot := ""
+		for _, scope := range addScopes {
+			if within(scope.dir, dir) {
+				return scope.dir, true
+			}
+			// Match an Agent elsewhere in the same Git checkout as a subdir
+			// --add-dir (e.g. Agent at /repoA, --add-dir /repoA/pkg), without
+			// falsely matching a non-git parent (/ws) or a nested worktree
+			// (/repoA/.worktrees/wt1).
+			if scope.root != "" && scope.root != scope.dir && within(scope.root, dir) {
+				if !dirRootLoaded {
+					dirRoot = checkCheckoutRoot(dir, "")
+					dirRootLoaded = true
+				}
+				if dirRoot == scope.root {
+					return scope.root, true
+				}
+			}
+		}
+		return "", false
+	}
+	var conflicts []interactiveConflict
 	teamWriters, exempt := 0, -1
 	for _, c := range broken {
 		if c.Run != next.Run && RunProcessAlive(c.Run) {
-			agents = append(agents, fmt.Sprintf("记录读不出的 Agent %s（%s，无法确认它的工作目录）", c.Run, c.Path))
+			conflicts = append(conflicts, interactiveConflict{
+				target: next.WriteRoot,
+				desc:   fmt.Sprintf("记录读不出的 Agent %s（%s，无法确认它的工作目录）", c.Run, c.Path),
+			})
 		}
 	}
-	evalCache := make(map[string]ownershipResolvedPath, len(runs))
 	for _, m := range runs {
 		if m.Demo || m.CWD == "" {
 			continue
 		}
 		dir, ok := ownershipEvalSymlinks(evalCache, m.CWD)
-		if !ok || !within(next.WriteRoot, dir) {
-			continue // outside the checkout, or its directory is gone
+		if !ok {
+			continue // its directory is gone
+		}
+		target, matched := matchTarget(dir)
+		if !matched {
+			continue // outside the write root and add-dirs (including parent directories)
 		}
 		name := firstNonEmpty(m.Title, m.Profile.Name, m.Profile.Command)
 		rt, err := readWrapperProcessCached(m.ID)
@@ -387,7 +442,7 @@ func checkInteractiveWriters(next TaskMeta) error {
 		if alive && team[m.ID] {
 			teamWriters++
 			if m.ID != next.Run && (continuing || callerAncestors()[rt.PID] == rt.ProcessStart) {
-				exempt = len(agents)
+				exempt = len(conflicts)
 			}
 		}
 		if m.ID == next.Run {
@@ -396,26 +451,48 @@ func checkInteractiveWriters(next TaskMeta) error {
 		var corrupt *store.CorruptError
 		switch {
 		case errors.As(err, &corrupt):
-			agents = append(agents, fmt.Sprintf("%s（%s，进程记录 %s 读不出，无法确认是否还在运行）", name, m.ID, corrupt.Path))
+			conflicts = append(conflicts, interactiveConflict{
+				target: target,
+				desc:   fmt.Sprintf("%s（%s，进程记录 %s 读不出，无法确认是否还在运行）", name, m.ID, corrupt.Path),
+			})
 		case alive:
-			agents = append(agents, fmt.Sprintf("%s（%s）", name, m.ID))
+			conflicts = append(conflicts, interactiveConflict{
+				target: target,
+				desc:   fmt.Sprintf("%s（%s）", name, m.ID),
+			})
 		case errors.Is(err, os.ErrNotExist) && time.Since(m.Created) < StartTimeout:
 			// Created in this checkout and about to write there: its wrapper
 			// has not recorded its process yet (BG20-02). SessionBusy counts
 			// only recorded writers; a writer check must not let a new Agent
 			// and a task start in one checkout at the same moment.
-			agents = append(agents, fmt.Sprintf("%s（%s，刚启动）", name, m.ID))
+			conflicts = append(conflicts, interactiveConflict{
+				target: target,
+				desc:   fmt.Sprintf("%s（%s，刚启动）", name, m.ID),
+			})
 		}
 	}
 	// Two live runs of this team still compete for the checkout, even if
 	// one of them is the caller or the original exact-run owner.
 	if teamWriters == 1 && exempt >= 0 {
-		agents = append(agents[:exempt], agents[exempt+1:]...)
+		conflicts = append(conflicts[:exempt], conflicts[exempt+1:]...)
 	}
-	if len(agents) == 0 {
+	if len(conflicts) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%w: checkout %s 里有正在运行的交互 Agent：%s。同一个检出同时只能有一个写入者；换一个工作树（--worktree 或 --adopt-worktree），或确认它不会同时改文件后加 --force-shared", ErrInteractiveWriter, next.WriteRoot, strings.Join(agents, "、"))
+	var targets []string
+	seenTarget := make(map[string]bool, len(conflicts))
+	descs := make([]string, 0, len(conflicts))
+	for _, c := range conflicts {
+		if c.target != "" && !seenTarget[c.target] {
+			seenTarget[c.target] = true
+			targets = append(targets, c.target)
+		}
+		descs = append(descs, c.desc)
+	}
+	if len(targets) == 0 {
+		targets = []string{next.WriteRoot}
+	}
+	return fmt.Errorf("%w: checkout %s 里有正在运行的交互 Agent：%s。同一个检出同时只能有一个写入者；换一个工作树（--worktree 或 --adopt-worktree），或确认它不会同时改文件后加 --force-shared", ErrInteractiveWriter, strings.Join(targets, "、"), strings.Join(descs, "、"))
 }
 
 // sessionBusy gives an ErrTaskSessionBusy refusal its Chinese next step for
@@ -756,15 +833,65 @@ func LiveWritersIn(path string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	resolvePath := func(p string) string {
+		if p == "" {
+			return ""
+		}
+		if dir, ok := ownershipEvalSymlinks(evalCache, p); ok {
+			return dir
+		}
+		return paths.Canonical(p)
+	}
+	rootCheckoutLoaded := false
+	rootCheckout := ""
 	for _, t := range tasks {
-		if t.Ended() || !TaskWorking(t) || t.Workdir == "" {
+		if t.Ended() {
+			if !CheckInProgress(t) || (t.Worktree != nil && t.Worktree.RemovedAt != nil) {
+				continue
+			}
+			// An ended task's --check executes in t.Workdir (never t.AddDirs).
+			// Avoid promoting to bidirectional checkCheckoutRoot overlap so a
+			// check in /repo/sub never falsely blocks nested worktree /repo/.worktrees/wt.
+			matched := false
+			if t.Workdir != "" {
+				if dir := resolvePath(t.Workdir); dir != "" && pathsOverlap(root, dir) {
+					matched = true
+				}
+			}
+			if !matched {
+				if !rootCheckoutLoaded {
+					rootCheckout = checkCheckoutRoot(root, "")
+					rootCheckoutLoaded = true
+				}
+				if tCheckRoot := taskCheckRoot(t); tCheckRoot != "" && rootCheckout != "" && tCheckRoot == rootCheckout {
+					matched = true
+				}
+			}
+			if matched {
+				add(firstNonEmpty(t.Name, t.ID))
+			}
 			continue
 		}
-		dir, ok := ownershipEvalSymlinks(evalCache, t.Workdir)
-		if !ok || !within(root, dir) {
+		if !TaskWorking(t) {
 			continue
 		}
-		add(firstNonEmpty(t.Name, t.ID))
+		matched := false
+		if t.Workdir != "" {
+			if dir, ok := ownershipEvalSymlinks(evalCache, t.Workdir); ok && within(root, dir) {
+				matched = true
+			}
+		}
+		if !matched && t.Autonomy != AutonomyReadonly {
+			for _, addDir := range t.AddDirs {
+				if dir := resolvePath(addDir); dir != "" && pathsOverlap(root, dir) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			add(firstNonEmpty(t.Name, t.ID))
+		}
 	}
 	if TerminalsIn != nil {
 		names, err := TerminalsIn(root)

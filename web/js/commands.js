@@ -26,7 +26,7 @@
 //   window.loom.command(id) returns false for ids the page did not handle so
 //   the Mac shell keeps the native menu's default.
 import { isMac } from './util.js';
-import { dialogOpen, consumeDialogShortcut } from './ui.js';
+import { dialogOpen, menuOpen, consumeDialogShortcut } from './ui.js';
 import { keyName, withTerminalAlias, displaySpec } from './keylabel.js';
 import { isImeOwned } from './ime.js';
 import { codeKeyName as codeKey, parseSpec as parseKey } from './shortcuts-model.js';
@@ -165,7 +165,8 @@ function onKeyDown(e) {
   if (!(e.metaKey || e.ctrlKey || e.altKey)) return;
   // CodeMirror handles editing and navigation in its own keymap. Keep app
   // shortcuts (open, close, switch tabs, sidebars) outside that set.
-  if (e.target.closest?.('.cm-editor') && !dialogOpen()) {
+  const overlayOpen = dialogOpen() || menuOpen();
+  if (e.target.closest?.('.cm-editor') && !overlayOpen) {
     const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
     if (mod && !e.altKey && (e.shiftKey ? ['KeyO', 'KeyF'] : ['KeyT', 'KeyS', 'KeyL', 'KeyF', 'KeyH', 'KeyD']).includes(e.code)) return;
     if (e.ctrlKey && !e.metaKey && (e.code === 'KeyG' || isMac && e.code === 'Minus')) return;
@@ -180,7 +181,7 @@ function onKeyDown(e) {
       if (!matches(k, e, eventKey)) continue;
       if (!isMac && inTerminal && !(e.shiftKey || e.altKey)) return; // leave plain Ctrl+X to the shell
       if (c.textKey && inText) continue;
-      if (!dialogOpen() && c.enabled && !c.enabled()) continue;
+      if (!overlayOpen && c.enabled && !c.enabled()) continue;
       e.preventDefault();
       e.stopPropagation();
       runShortcut(c.id, 'key', e);

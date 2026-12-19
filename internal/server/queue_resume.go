@@ -96,21 +96,63 @@ func (h *queueHub) adopt(run string, from []string) (int, error) {
 	return h.adoptSession(run, from, "", "")
 }
 
+type adoptResult struct {
+	moved     int
+	watchGen  uint64
+	needWatch bool
+	needKick  bool
+}
+
+// holdForAdoptLocked updates q's startup hold when messages are adopted for
+// launch. If launchAgent already armed or finished a readiness watch for this
+// exact launch, it preserves that state instead of superseding or wedging it.
+// q.mu must be held.
+func (q *runQueue) holdForAdoptLocked(launch string) (watchGen uint64, needWatch bool, needKick bool, prevCancel context.CancelFunc) {
+	if launch != "" && q.startLaunch == launch {
+		if q.startReady && !q.starting {
+			return 0, false, true, nil
+		}
+		if q.starting {
+			return 0, false, false, nil
+		}
+	}
+	prevCancel = q.startCancel
+	q.startCancel = nil
+	q.startGen++
+	q.starting = true
+	q.startWaitDone = false
+	q.startLaunch = launch
+	q.startReady = false
+	return q.startGen, true, false, prevCancel
+}
+
 func (h *queueHub) adoptSession(run string, from []string, home, session string) (int, error) {
 	dst, err := h.get(run)
 	if err != nil {
 		return 0, err
 	}
 	defer h.release(run, dst)
-	moved := 0
+	res, err := h.adoptInto(run, dst, from, home, session, "")
+	return res.moved, err
+}
+
+func (h *queueHub) adoptInto(run string, dst *runQueue, from []string, home, session, launch string) (adoptResult, error) {
+	var out adoptResult
 	for _, src := range from {
-		n, err := h.adoptFromSession(run, dst, src, home, session)
-		moved += n
+		res, err := h.adoptFromSessionLaunch(run, dst, src, home, session, launch)
+		out.moved += res.moved
+		if res.needWatch {
+			out.needWatch = true
+			out.watchGen = res.watchGen
+			out.needKick = false
+		} else if res.needKick && !out.needWatch {
+			out.needKick = true
+		}
 		if err != nil {
-			return moved, err
+			return out, err
 		}
 	}
-	return moved, nil
+	return out, nil
 }
 
 // Enter can land between the last live poll and terminal close. With no
@@ -144,14 +186,25 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 }
 
 func (h *queueHub) adoptFromSession(run string, dst *runQueue, src, home, session string) (int, error) {
+	res, err := h.adoptFromSessionLaunch(run, dst, src, home, session, "")
+	return res.moved, err
+}
+
+func (h *queueHub) adoptFromSessionLaunch(run string, dst *runQueue, src, home, session, launch string) (adoptResult, error) {
 	if src == run {
-		return 0, nil
+		return adoptResult{}, nil
 	}
 	q, err := h.get(src)
 	if err != nil {
-		return 0, err
+		return adoptResult{}, err
 	}
 	defer h.release(src, q)
+	var prevCancel context.CancelFunc
+	defer func() {
+		if prevCancel != nil {
+			prevCancel()
+		}
+	}()
 	// Lock both queues in canonical run-ID order so concurrent adoptions in
 	// opposite directions cannot AB-BA deadlock.
 	if src < run {
@@ -169,7 +222,7 @@ func (h *queueHub) adoptFromSession(run string, dst *runQueue, src, home, sessio
 		m, err := store.ManifestReadOnly(src)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				return 0, nil
+				return adoptResult{}, nil
 			}
 		} else if m.Profile.Engine == "codex" {
 			checkHome, checkSession := home, session
@@ -180,7 +233,7 @@ func (h *queueHub) adoptFromSession(run string, dst *runQueue, src, home, sessio
 					berr = nil
 				}
 				if berr != nil {
-					return 0, nil
+					return adoptResult{}, nil
 				}
 				if b.SessionID == "" && b.Transcript != "" {
 					b = providers.CodexRootBinding(providers.RunSessionHomeFor(m, b), "", b)
@@ -191,12 +244,12 @@ func (h *queueHub) adoptFromSession(run string, dst *runQueue, src, home, sessio
 				}
 			}
 			if checkSession != "" && q.doc.CodexClear.covers(m.LaunchID, checkSession, checkHome) {
-				return 0, nil
+				return adoptResult{}, nil
 			}
 		}
 	}
 	if err := q.reconcileResumePaste(src); err != nil {
-		return 0, err
+		return adoptResult{}, err
 	}
 	dstItems, dstLater, dstHidden := slices.Clone(dst.doc.Items), dst.later, slices.Clone(dst.hidden)
 	seen := make(map[string]bool, len(dst.doc.Items)+len(dst.later)+len(dst.doc.Sent)+len(dst.hidden)+len(dst.doc.RetiredLater))
@@ -247,7 +300,7 @@ func (h *queueHub) adoptFromSession(run string, dst *runQueue, src, home, sessio
 	}
 	if len(take)+len(takeLater) == 0 {
 		dst.doc.Items, dst.hidden = dstItems, dstHidden
-		return 0, nil
+		return adoptResult{}, nil
 	}
 	// The new run holds them first; the source is written only then, and a
 	// failed source write puts the new run back.
@@ -277,7 +330,7 @@ func (h *queueHub) adoptFromSession(run string, dst *runQueue, src, home, sessio
 	dst.later = append(append([]queueItem{}, dstLater...), takeLater...)
 	if err := saveDst(); err != nil {
 		undoDst()
-		return 0, err
+		return adoptResult{}, err
 	}
 	oldDoc, oldLater, oldHidden := q.doc, q.later, q.hidden
 	oldDoc.RetiredLater = slices.Clone(q.doc.RetiredLater)
@@ -308,7 +361,7 @@ func (h *queueHub) adoptFromSession(run string, dst *runQueue, src, home, sessio
 	if err := q.save(src); err != nil {
 		q.doc, q.later, q.hidden = oldDoc, oldLater, oldHidden
 		undoDst()
-		return 0, err
+		return adoptResult{}, err
 	}
 	if laterDropped {
 		if err := q.savePlainLater(src); err != nil {
@@ -317,12 +370,17 @@ func (h *queueHub) adoptFromSession(run string, dst *runQueue, src, home, sessio
 				log.Printf("queue %s: undo of a failed move to %s: %v", src, run, rerr)
 			}
 			undoDst()
-			return 0, err
+			return adoptResult{}, err
 		}
 	}
-	dst.starting = true
-	dst.startWaitDone = false
-	return len(take) + len(takeLater), nil
+	watchGen, needWatch, needKick, cancel := dst.holdForAdoptLocked(launch)
+	prevCancel = cancel
+	return adoptResult{
+		moved:     len(take) + len(takeLater),
+		watchGen:  watchGen,
+		needWatch: needWatch,
+		needKick:  needKick,
+	}, nil
 }
 
 // splitDedup separates the unique messages the user sent (up to *room of them,
@@ -362,36 +420,24 @@ func (s *Server) adoptQueues(m model.Manifest, term, home, session string) {
 	if len(from) == 0 {
 		return
 	}
-	n, err := s.queue.adoptSession(m.ID, from, home, session)
+	dst, err := s.queue.get(m.ID)
+	if err != nil {
+		log.Printf("queue %s: moving the queued messages of the resumed session: %v", m.ID, err)
+		return
+	}
+	defer s.queue.release(m.ID, dst)
+	res, err := s.queue.adoptInto(m.ID, dst, from, home, session, m.LaunchID)
 	if err != nil {
 		log.Printf("queue %s: moving the queued messages of the resumed session: %v", m.ID, err)
 	}
-	if n == 0 {
+	if res.moved == 0 {
 		return
 	}
-	s.goBG(func() {
-		if err := s.waitReady(s.ctx, term, m, false); err != nil {
-			if errors.Is(err, errViewerStart) {
-				log.Printf("queue %s: %v; queued messages retained", m.ID, err)
-				if q, qerr := s.queue.get(m.ID); qerr == nil {
-					q.mu.Lock()
-					if q.starting {
-						q.startWaitDone = true
-					}
-					q.mu.Unlock()
-					s.queue.release(m.ID, q)
-				}
-				return
-			}
-			log.Printf("queue %s: %v; delivering by the normal rules", m.ID, err)
-		}
-		if q, err := s.queue.get(m.ID); err == nil {
-			q.mu.Lock()
-			q.starting = false
-			q.startWaitDone = false
-			q.mu.Unlock()
-			s.queue.release(m.ID, q)
-		}
+	if res.needWatch {
+		s.watchQueueStartGen(term, m, dst, false, res.watchGen)
+		return
+	}
+	if res.needKick {
 		s.queue.kick(m.ID)
-	})
+	}
 }

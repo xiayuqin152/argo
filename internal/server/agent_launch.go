@@ -494,16 +494,21 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 		}
 		// Keep the same queue pinned until ptyd publishes the terminal.
 		defer s.queue.release(m.ID, q)
-		if err := q.beginStart(m.ID, opening); err != nil {
-			return ptyd.Info{}, err
+		gen, beginErr := q.beginStartLaunch(m.ID, m.LaunchID, opening)
+		if beginErr != nil {
+			return ptyd.Info{}, beginErr
 		}
 		defer func() {
 			if err != nil {
-				q.finishStart(false)
+				q.finishStartGen(gen, false)
 				return
 			}
-			s.watchQueueStart(info.ID, m, q, hasOpening)
+			s.watchQueueStartGen(info.ID, m, q, hasOpening, gen)
 		}()
+	} else {
+		// Supersede any lingering startup watcher from an earlier launch of
+		// this run without creating or loading a queue when none is cached.
+		s.queue.cancelStartIfPresent(m.ID)
 	}
 	p := m.Profile
 	if m.Resume && (p.NativeHome != "" || !providers.IsNativeCommand(p)) {
@@ -550,13 +555,22 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 		if path, err := agentusage.SettingsPath(m.ID); err == nil {
 			env = append(env, agentusage.SettingsEnv+"="+path)
 		}
+		ideStarted := false
 		if s.AgentIDE != nil {
 			ideEnv, err := s.AgentIDE(m.ID, p.Engine, ws, context, cwd)
 			if err != nil {
 				log.Printf("agent %s: IDE integration: %v", m.ID, err)
 			} else {
+				ideStarted = true
 				env = append(env, ideEnv...)
 			}
+		}
+		if ideStarted && s.StopAgentIDE != nil {
+			defer func() {
+				if err != nil {
+					s.StopAgentIDE(m.ID)
+				}
+			}()
 		}
 	}
 	if s.AgentEnv != nil {

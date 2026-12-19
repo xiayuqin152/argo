@@ -436,8 +436,15 @@ type runQueue struct {
 	// starting holds automatic delivery while a new or resumed CLI comes up.
 	// startWaitDone marks a failed readiness wait so the delivery loop can
 	// recover the queue on live readiness or release it when the run exits.
+	// startGen / startLaunch / startReady / startCancel bind each readiness
+	// watcher to a single launch so stale or duplicate watchers cannot clear
+	// a newer launch's hold.
 	starting      bool
 	startWaitDone bool
+	startGen      uint64
+	startLaunch   string
+	startReady    bool
+	startCancel   context.CancelFunc
 	// switchingModel claims an idle restart without holding mu across restore,
 	// which itself initializes this queue for protected viewer startup.
 	switchingModel bool
@@ -708,19 +715,61 @@ func (h *queueHub) release(run string, q *runQueue) {
 func (h *queueHub) releaseContext(ctx context.Context, run string, q *runQueue) {
 	// An abandoned waiter can drop its reference without waiting for the
 	// current writer. Leave the emptiness check to that writer on release.
+	var evictedCancel context.CancelFunc
 	locked := q.mu.TryLock() || q.mu.LockContext(ctx) == nil
 	if locked {
-		defer q.mu.Unlock()
+		defer func() {
+			q.mu.Unlock()
+			if evictedCancel != nil {
+				evictedCancel()
+			}
+		}()
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	q.users--
 	if locked && q.users == 0 && len(q.doc.Items) == 0 && len(q.later) == 0 && q.doc.SubmittedAt.IsZero() && !q.starting && q.doc.CodexClear == nil && !q.laterDirty {
 		delete(h.runs, run)
+		evictedCancel = q.startCancel
+		q.startCancel = nil
+		q.startGen++
 		return
 	}
 	h.gen++
 	q.gen = h.gen
+}
+
+// cancelStartIfPresent supersedes any in-flight startup readiness watcher on
+// an already-cached queue for run without allocating a cache entry or reading
+// from disk. Used by non-opening, non-viewer relaunches so a prior launch's
+// watcher cannot outlive its terminal or mutate the queue after relaunch.
+func (h *queueHub) cancelStartIfPresent(run string) {
+	if h == nil || run == "" {
+		return
+	}
+	h.mu.Lock()
+	q := h.runs[run]
+	if q != nil {
+		q.users++
+	}
+	h.mu.Unlock()
+	if q == nil {
+		return
+	}
+	defer h.release(run, q)
+	q.mu.Lock()
+	prevCancel := q.startCancel
+	q.startCancel = nil
+	q.startGen++
+	q.startLaunch = ""
+	q.startReady = false
+	if q.starting {
+		q.startWaitDone = true
+	}
+	q.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 }
 
 func (it queueItem) clearsSession(engine string) bool {
@@ -996,6 +1045,7 @@ func (h *queueHub) deliverAll() {
 	}
 	h.mu.Unlock()
 	for _, item := range offline {
+		var evictedCancel context.CancelFunc
 		item.q.mu.Lock()
 		if item.q.laterDirty && item.q.laterErr == "" {
 			if err := item.q.saveLater(item.run); err != nil {
@@ -1013,9 +1063,15 @@ func (h *queueHub) deliverAll() {
 			// any run touched after snapGen may belong to a terminal created
 			// concurrently with agentTerminals().
 			delete(h.runs, item.run)
+			evictedCancel = item.q.startCancel
+			item.q.startCancel = nil
+			item.q.startGen++
 		}
 		h.mu.Unlock()
 		item.q.mu.Unlock()
+		if evictedCancel != nil {
+			evictedCancel()
+		}
 	}
 	var runs, steering []string
 	for run, q := range all {
@@ -1047,13 +1103,22 @@ func (h *queueHub) maybeClearTimedOutStarting(q *runQueue, t target) bool {
 	return h.maybeClearTimedOutStartingContext(context.Background(), q, t)
 }
 
+func (q *runQueue) clearStartHoldLocked(liveReady bool) {
+	if q.startCancel != nil {
+		q.startCancel()
+		q.startCancel = nil
+	}
+	q.starting = false
+	q.startWaitDone = false
+	q.startReady = liveReady && q.startLaunch != ""
+}
+
 func (h *queueHub) maybeClearTimedOutStartingContext(ctx context.Context, q *runQueue, t target) bool {
 	if !q.starting || !q.startWaitDone {
 		return false
 	}
 	if !t.info.Alive || t.exited() {
-		q.starting = false
-		q.startWaitDone = false
+		q.clearStartHoldLocked(false)
 		return true
 	}
 	if t.info.AwaitingViewer {
@@ -1072,8 +1137,7 @@ func (h *queueHub) maybeClearTimedOutStartingContext(ctx context.Context, q *run
 	if !ready {
 		return false
 	}
-	q.starting = false
-	q.startWaitDone = false
+	q.clearStartHoldLocked(true)
 	return true
 }
 

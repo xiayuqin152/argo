@@ -378,6 +378,7 @@ let floating = null, floatingLoaded = false;
 const isFloating = (p) => floating?.owns(p) || false;
 const viewPanes = () => [...new Set([...panes.values(), ...(floating?.pane ? [floating.pane] : [])])];
 export const floatingTerminalState = () => sanitizeFloatingTerminal(floating?.state);
+export const floatingHasFocus = () => !!floating?.hasFocus();
 export const floatTerminal = (id) => floating?.open(panes.get(termKey(id))) || false;
 function carryFloatingLayout() {
   if (!floating) return;
@@ -1340,6 +1341,7 @@ class TerminalPane {
   set agentReleased(v) { this.releasedRun = v ? (this.releasedRun || true) : null; }
   get isAgentPane() { return !!this.agent || !!this.info?.unmanaged?.engine; }
   get bracketedMode() { return !!this.term?.modes?.bracketedPasteMode; }
+  closeHints() { if (typeof closeTermHints === 'function') closeTermHints(this); }
   setBroadcastHint(on) {
     if (this.bcastHint) this.bcastHint.hidden = !on;
     (this.head || this.bcastHint?.parentElement)?.classList?.toggle('bcast-excluded', !!on);
@@ -6137,6 +6139,7 @@ function activate(tabId) {
       for (const k of leafKeys(el._tab.tree)) {
         const p = panes.get(k);
         p?.deactivate?.();
+        p?.closeHints?.();
         if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.parkScrollState?.();
       }
     }

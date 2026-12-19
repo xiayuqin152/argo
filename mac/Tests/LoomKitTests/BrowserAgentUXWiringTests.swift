@@ -689,4 +689,68 @@ final class BrowserDialogAndHandbackWiringTests: XCTestCase {
         XCTAssertLessThan(armCall, assignArmed)
         XCTAssertLessThan(outcomeCheck, armedHanded)
     }
+
+    func testClosedTabAgentDownloadUploadsWithCapturedWorkspaceAndForwardsTerminalErrors() throws {
+        let dl = try LoomSource.read("BrowserDownloads.swift")
+        XCTAssertTrue(dl.contains("private let onAgentFile: ((BrowserDownloadNotice, URL, String) async throws -> Void)?"))
+        XCTAssertTrue(dl.contains("onAgentFile: ((BrowserDownloadNotice, URL, String) async throws -> Void)? = nil)"))
+        let finishAgent = try LoomSource.slice(dl, from: "private func finishAgent(", to: "private static func removeDir(")
+        XCTAssertTrue(finishAgent.contains("try await upload(notice, file, workspace)"), finishAgent)
+
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let attach = try LoomSource.slice(tabs, from: "func attach(container: NSView) {", to: "private func syncSleepTimer()")
+        XCTAssertTrue(attach.contains("BrowserAgentDownload.shouldForwardEvent(agent: notice.agent, state: notice.state, tabExists: self.catalog.tab(notice.tab) != nil)"), attach)
+        XCTAssertTrue(attach.contains("onAgentFile: { [weak self] notice, file, workspace in"), attach)
+        XCTAssertTrue(attach.contains("let ws = BrowserAgentDownload.uploadWorkspace(tabWorkspace: self.catalog.tab(notice.tab)?.ws, capturedWorkspace: workspace)"), attach)
+        XCTAssertTrue(attach.contains("try await upload(notice, file, ws)"), attach)
+    }
+
+    func testProvisionalPopupCloseBeforeAdoptEmitsWebCloseAndBlocksPendingCloseWebViewAllocation() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        XCTAssertTrue(tabs.contains("private var closedProvisionals = BrowserClosedProvisionals()"))
+
+        // webViewDidClose records pre-adopt close before dropping the provisional view.
+        let didClose = try LoomSource.slice(tabs, from: "func webViewDidClose(_ webView: WKWebView) {", to: "func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage")
+        let markIdx = try XCTUnwrap(didClose.range(of: "closedProvisionals.markClosed(view.tabID)")).lowerBound
+        let dropIdx = try XCTUnwrap(didClose.range(of: "drop(pending)")).lowerBound
+        XCTAssertLessThan(markIdx, dropIdx)
+
+        // adopt validates !closed && epoch == self.epoch before consuming closedProvisionals,
+        // drops any pre-existing view from an early catalog race, ensures catalog membership,
+        // and submits userClose(..., reason: "web_close") without allocating a WKWebView.
+        let adopt = try LoomSource.slice(tabs, from: "func adopt(provisional pid: String", to: "func rejectProvisional(")
+        let epochGuardIdx = try XCTUnwrap(adopt.range(of: "guard !closed, epoch == self.epoch else")).lowerBound
+        let consumeIdx = try XCTUnwrap(adopt.range(of: "closedProvisionals.consumeForAdopt(pid, closed: closed, epochMatches: epoch == self.epoch)")).lowerBound
+        let closeIdx = try XCTUnwrap(adopt.range(of: "userClose(tab.id, reason: \"web_close\")")).lowerBound
+        let pushIdx = try XCTUnwrap(adopt.range(of: "pushTabs()")).lowerBound
+        XCTAssertLessThan(epochGuardIdx, consumeIdx)
+        XCTAssertLessThan(consumeIdx, closeIdx)
+        XCTAssertLessThan(closeIdx, pushIdx)
+        let closedBranch = String(adopt[consumeIdx..<closeIdx])
+        XCTAssertTrue(closedBranch.contains("if let existing = views.removeValue(forKey: tab.id)"), closedBranch)
+        XCTAssertTrue(closedBranch.contains("drop(existing)"), closedBranch)
+        XCTAssertFalse(closedBranch.contains("pushTabs()"), "early-return closed-provisional branch must not call pushTabs()")
+
+        // rejectProvisional clears closedProvisionals BEFORE checking provisional[pid] so adoptError
+        // for an already-closed popup never leaks or displays a spurious alert.
+        let reject = try LoomSource.slice(tabs, from: "func rejectProvisional(", to: "func prepareAgentOpen(")
+        let clearIdx = try XCTUnwrap(reject.range(of: "closedProvisionals.clear(pid)")).lowerBound
+        let removeIdx = try XCTUnwrap(reject.range(of: "guard let view = provisional.removeValue(forKey: pid) else { return }")).lowerBound
+        XCTAssertLessThan(clearIdx, removeIdx)
+
+        // webView(for:) refuses tabs in pendingClose so in-flight catalog/browserFrame/Agent calls
+        // during closed -> closedAck cannot allocate a fresh WKWebView and reload the URL a second time.
+        let webViewFor = try LoomSource.slice(tabs, from: "func webView(for id: String, load: Bool = true)", to: "private func loadInitial(")
+        XCTAssertTrue(webViewFor.contains("!groupClosures.contains(id)"), webViewFor)
+        XCTAssertTrue(webViewFor.contains("!pendingClose.contains(id)"), webViewFor)
+
+        // Lifecycle cleanup clears closedProvisionals on shutdown, hostStopped, and epochChanged.
+        let shutdown = try LoomSource.slice(tabs, from: "func shutdown() {", to: "// No `closed` frame here")
+        XCTAssertTrue(shutdown.contains("closedProvisionals.clearAll()"), shutdown)
+        let stopped = try LoomSource.slice(tabs, from: "func hostStopped(reason: String) {", to: "abandonUncommitted()")
+        XCTAssertTrue(stopped.contains("closedProvisionals.clearAll()"), stopped)
+        let apply = try LoomSource.slice(tabs, from: "func applyCatalog(_ next: BrowserCatalog", to: "for source in next.tabs where oldWSByID[source.id]")
+        XCTAssertTrue(apply.contains("if epochChanged { idleReported.removeAll() }"), apply)
+        XCTAssertTrue(apply.contains("if epochChanged { closedProvisionals.clearAll() }"), apply)
+    }
 }

@@ -76,7 +76,19 @@ func (m *Manager) Update(ctx context.Context, name string, s Spec) (Info, error)
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	m.mu.Lock()
+	for {
+		m.mu.Lock()
+		if len(m.pendingUnbind) > 0 {
+			pending := m.pendingUnbind
+			m.pendingUnbind = nil
+			m.mu.Unlock()
+			for _, revoked := range pending {
+				m.unbind(revoked)
+			}
+			continue
+		}
+		break
+	}
 	if m.closed {
 		m.mu.Unlock()
 		return Info{}, errors.New("Argo 正在停止")

@@ -195,6 +195,9 @@ func expirePendingPromote(key pendingPromoteKey, entry *pendingPromoteEntry) {
 		if dir, err := store.Dir(entry.manifest.ID); err == nil {
 			_ = os.RemoveAll(dir)
 		}
+		if key.srv != nil && key.srv.StopAgentIDE != nil {
+			key.srv.StopAgentIDE(entry.manifest.ID)
+		}
 		if key.srv != nil && key.srv.OnAgentTerminalClosed != nil {
 			key.srv.OnAgentTerminalClosed(entry.ws, entry.manifest.ID)
 		}
@@ -318,6 +321,9 @@ func (s *Server) handlePromote(ctx context.Context, req control.Request) (any, e
 	cleanupRun := func() {
 		if dir, err := store.Dir(m.ID); err == nil {
 			_ = os.RemoveAll(dir)
+		}
+		if s.StopAgentIDE != nil {
+			s.StopAgentIDE(m.ID)
 		}
 		if s.OnAgentTerminalClosed != nil {
 			s.OnAgentTerminalClosed(eval.term.WS, m.ID)
@@ -459,6 +465,9 @@ func (s *Server) handlePromoteAttach(ctx context.Context, req control.Request) (
 		Start:     entry.peerStart,
 		AutoTitle: entry.autoTitle,
 	}); err != nil {
+		if s.StopAgentIDE != nil {
+			s.StopAgentIDE(entry.manifest.ID)
+		}
 		return nil, &control.Error{Msg: "原位托管绑定失败：" + err.Error(), Code: control.CodeFailed}
 	}
 	s.terminalObservations.startManagedSession(entry.termID)

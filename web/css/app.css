@@ -2237,7 +2237,7 @@ button.toast-open:focus-visible { outline: 2px solid var(--ring); outline-offset
 .auto-records .toast-log { max-height: 320px; }
 .tl-acts { margin-left: auto; display: flex; gap: 4px; }
 /* v1.22 #8: the terminals a dead ptyd left open, offered above the status bar. */
-.restore-bar { position: fixed; left: 50%; bottom: calc(var(--statusbar-h) + 12px); transform: translateX(-50%); z-index: 900;
+.restore-bar { position: fixed; left: 50%; bottom: calc(var(--statusbar-h) + 12px); transform: translateX(-50%); z-index: 850;
   display: flex; align-items: center; gap: 10px; max-width: min(760px, calc(100vw - 32px)); padding: 8px 10px 8px 12px;
   background: var(--popover); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-floating); font-size: var(--fs-md); }
 .restore-bar > svg { width: 15px; height: 15px; flex: none; color: var(--muted-foreground); }

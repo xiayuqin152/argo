@@ -159,7 +159,7 @@ async function createHarness(hidden, { search = false, mac = true, scrollback = 
     './term-fit.js': { OverlayScrollbarFitAddon: class { fit() {} } },
     './term-scheme.js': { bindXtermTheme: () => noop, currentScheme: () => ({ mode: 'dark' }) },
     './state.js': { app },
-    './ui.js': { dialogOpen: () => false, consumeDialogShortcut: () => false },
+    './ui.js': { dialogOpen: () => false, menuOpen: () => false, consumeDialogShortcut: () => false },
     './util.js': null,
   };
   const real = new Set(['team.js', 'polling.js', 'termsrch.js', 'termsrch-model.js', 'dependency-error.js', 'termsrch-addon.js', 'termsrch-client.js', 'termsrch-reader.js', 'ime.js', 'commands.js', 'keylabel.js', 'shortcuts-model.js', 'terminal-themes.js', 'terminal-theme-data.js'].map(file => root + file));

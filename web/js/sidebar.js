@@ -343,7 +343,7 @@ export function initSidebar(node, hk) {
   searchEl = h('input', { type: 'search', placeholder: '搜索项目、会话或任务', 'aria-label': '筛选项目、工作区与 Agent', spellcheck: 'false',
     oninput: () => { q = searchEl.value.trim(); render(); },
     onkeydown: (e) => {
-      if (searchIme?.ownsKeyDown(e)) return;
+      if (searchIme?.ownsKeyDown(e)) { if (e.key === 'Escape') e.stopPropagation?.(); return; }
       if (e.key === 'Escape' && (searchEl.value || statusFilter !== 'all')) {
         e.preventDefault(); e.stopPropagation();
         if (searchEl.value) { searchEl.value = ''; q = ''; }

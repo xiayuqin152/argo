@@ -53,8 +53,8 @@ export function initFileExplorer(node) {
     else { list.append(h('div.files-message', '搜索中…')); searchLater(seq); }
   },
     onkeydown: (e) => {
-      if (searchIme.ownsKeyDown(e)) return;
-      if (e.key === 'Escape') { search.value = ''; refreshFiles(); }
+      if (searchIme.ownsKeyDown(e)) { if (e.key === 'Escape') e.stopPropagation?.(); return; }
+      if (e.key === 'Escape' && search.value) { e.stopPropagation?.(); search.value = ''; refreshFiles(); }
       if (e.key === 'ArrowDown') { e.preventDefault(); list.querySelector('[role=treeitem],.files-hit')?.focus(); }
     } });
   bindImeGuard(search, searchIme);

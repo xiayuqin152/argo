@@ -893,6 +893,7 @@ func (s *Service) lookup(ctx context.Context, projectID, path string) (repoRef, 
 	_, repos, saved := s.projectRepos([]workspace.Project{p})
 	tasks, tasksErr := providers.ListTasks()
 	tasksByPath := tasksForPath(tasks)
+	taskMatcher := providers.NewTaskWorktreeMatcher(tasks)
 	terminals, terr := s.terminals()
 	aliveTerms := canonicalTerminals(terminals)
 	adopted, err := s.opts.Store.AdoptedWorktreePaths()
@@ -915,8 +916,8 @@ func (s *Service) lookup(ctx context.Context, projectID, path string) (repoRef, 
 				key := protectionKey(raw.Path)
 				protection = s.opts.Protect(ctx, []string{key})[key]
 			}
-			occ := s.scanOccupants(ctx, []string{filepath.Clean(raw.Path)}, terminals, tasks)
-			entry := s.describe(ctx, repo, raw, baseName, baseCommit, tasksByPath, aliveTerms, terr, tasksErr != nil, occ, protection, adopted, saved, nil, nil)
+			occ := s.scanOccupants(ctx, []string{filepath.Clean(raw.Path)}, terminals, tasksByPath, taskMatcher)
+			entry := s.describe(ctx, repo, raw, baseName, baseCommit, tasksByPath, taskMatcher, aliveTerms, terr, tasksErr != nil, occ, protection, adopted, saved, nil, nil)
 			if terr != nil && !raw.Main {
 				return repo, raw, entry, fmt.Errorf("%w：%v", ErrTerminalsFail, terr)
 			}

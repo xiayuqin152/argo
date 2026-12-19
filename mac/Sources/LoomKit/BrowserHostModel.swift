@@ -514,6 +514,43 @@ public struct BrowserPendingOpens: Equatable, Sendable {
     }
 }
 
+/// Provisional popup IDs whose WKWebView closed via `webViewDidClose(_:)`
+/// before loomd's `adopted` or `adoptError` frame arrived. Late `adopted`
+/// responses immediately emit `closed(reason: "web_close")` without allocating
+/// a second WKWebView, while `adoptError`, epoch changes, disconnect, and
+/// shutdown clear pending IDs without surfacing spurious errors.
+public struct BrowserClosedProvisionals: Equatable, Sendable {
+    public private(set) var ids: Set<String> = []
+
+    public init() {}
+
+    public var isEmpty: Bool { ids.isEmpty }
+
+    public func contains(_ id: String) -> Bool { ids.contains(id) }
+
+    public mutating func markClosed(_ id: String) {
+        ids.insert(id)
+    }
+
+    @discardableResult
+    public mutating func clear(_ id: String) -> Bool {
+        ids.remove(id) != nil
+    }
+
+    /// Consumes a pre-closed provisional on `adopted`. Only valid while the
+    /// controller is open and the epoch matches; mismatches still clear `id`
+    /// without authorizing a `closed` frame.
+    public mutating func consumeForAdopt(_ id: String, closed: Bool, epochMatches: Bool) -> Bool {
+        let wasClosed = ids.remove(id) != nil
+        guard !closed, epochMatches else { return false }
+        return wasClosed
+    }
+
+    public mutating func clearAll() {
+        ids.removeAll()
+    }
+}
+
 /// Active command bookkeeping. Records are bounded to commands that still have
 /// a running task; cancel/expiry/finish remove them.
 public struct BrowserActiveCommand: Equatable, Sendable {

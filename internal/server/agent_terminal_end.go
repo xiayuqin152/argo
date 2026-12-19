@@ -85,6 +85,9 @@ func (s *Server) agentTerminalEnded(info ptyd.Info, userClosed bool) {
 	if userClosed && agentOf(info) != nil && info.Alive {
 		s.ends.userClosed(m.Run, time.Now())
 	}
+	if s.StopAgentIDE != nil {
+		s.StopAgentIDE(m.Run)
+	}
 	if s.OnAgentTerminalClosed != nil {
 		s.OnAgentTerminalClosed(info.WS, m.Run)
 	}

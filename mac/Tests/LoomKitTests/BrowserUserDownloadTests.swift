@@ -69,6 +69,33 @@ final class BrowserUserDownloadTests: XCTestCase {
         XCTAssertEqual(BrowserAgentDownload.uploadCancellationError(userCancelled: true), BrowserAgentDownload.cancelled)
         XCTAssertEqual(BrowserAgentDownload.uploadCancellationError(userCancelled: false), BrowserAgentDownload.revoked)
     }
+
+    func testClosedTabAgentDownloadEventForwardingAndWorkspaceResolution() {
+        // Live tabs forward every download state for both Agent and user downloads.
+        for agent in [false, true] {
+            for state in ["inProgress", "completed", "failed", "canceled"] {
+                XCTAssertTrue(BrowserAgentDownload.shouldForwardEvent(agent: agent, state: state, tabExists: true),
+                              "live tab must forward agent=\(agent) state=\(state)")
+            }
+        }
+
+        // Closed tabs forward ONLY terminal Agent failed/canceled notices (matching loomd handleEvent).
+        XCTAssertTrue(BrowserAgentDownload.shouldForwardEvent(agent: true, state: "failed", tabExists: false))
+        XCTAssertTrue(BrowserAgentDownload.shouldForwardEvent(agent: true, state: "canceled", tabExists: false))
+        XCTAssertFalse(BrowserAgentDownload.shouldForwardEvent(agent: true, state: "inProgress", tabExists: false))
+        XCTAssertFalse(BrowserAgentDownload.shouldForwardEvent(agent: true, state: "completed", tabExists: false))
+        for state in ["inProgress", "completed", "failed", "canceled"] {
+            XCTAssertFalse(BrowserAgentDownload.shouldForwardEvent(agent: false, state: state, tabExists: false),
+                           "closed non-Agent tab must never forward state=\(state)")
+        }
+
+        // Upload workspace prefers live tab workspace and falls back to captured workspace when tab closed.
+        XCTAssertEqual(BrowserAgentDownload.uploadWorkspace(tabWorkspace: "ws1", capturedWorkspace: "ws1"), "ws1")
+        XCTAssertEqual(BrowserAgentDownload.uploadWorkspace(tabWorkspace: nil, capturedWorkspace: "ws1"), "ws1")
+        XCTAssertEqual(BrowserAgentDownload.uploadWorkspace(tabWorkspace: "", capturedWorkspace: "ws1"), "ws1")
+        XCTAssertNil(BrowserAgentDownload.uploadWorkspace(tabWorkspace: nil, capturedWorkspace: ""))
+        XCTAssertNil(BrowserAgentDownload.uploadWorkspace(tabWorkspace: "", capturedWorkspace: ""))
+    }
 }
 
 /// FT46-02: the web tabs the user closed, per workspace, newest first.

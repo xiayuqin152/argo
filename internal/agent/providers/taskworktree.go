@@ -845,7 +845,7 @@ func supersededChecksQueued(ids []string) error {
 // cancelSupersededChecks cancels them once the continuation was sent.
 func cancelSupersededChecks(ids []string) {
 	for _, id := range ids {
-		if _, err := CancelTaskCheck(id, "已续接（send/--again），排队中的复核取消（没有运行）"); err != nil && !errors.Is(err, ErrCheckNotQueued) {
+		if _, err := cancelTaskCheck(id, "已续接（send/--again），排队中的复核取消（没有运行）"); err != nil && !errors.Is(err, ErrCheckNotQueued) {
 			fmt.Fprintln(os.Stderr, "argo task: cancel superseded check:", err)
 		}
 	}
@@ -921,7 +921,14 @@ func checkReusableWorktree(w *TaskWorktree) error {
 // that files matched by .gitignore are deleted with the checkout;
 // o.IgnoreProtection acknowledges the keep reasons a refusal listed.
 func RemoveTaskWorktree(id string, o RemoveOptions) (TaskMeta, error) {
-	return removeTaskWorktree(id, true, o)
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	if _, err := auth.authorizeTaskReadOnly(id); err != nil {
+		return TaskMeta{}, err
+	}
+	return removeTaskWorktreeWithAuth(id, true, o, &auth)
 }
 
 // checkTaskWorktreeRemovable is the refusal list of `task worktree remove`:
@@ -1001,6 +1008,133 @@ func taskUsesWorktreePath(other TaskMeta, target string) bool {
 		return true
 	}
 	return taskAddDirsOverlapWorktree(other, canonTarget, writer)
+}
+
+// TaskWorktreeUse describes one active, queued, or check-in-progress task that
+// overlaps a canonical worktree path via its worktree, workdir, write root, or
+// add-dirs. CheckBusy is true only when the task's own unsettled Argo --check
+// overlaps the target path (never when matched solely through AddDirs).
+type TaskWorktreeUse struct {
+	Task      TaskMeta
+	CheckBusy bool
+}
+
+type taskWorktreeMatcherEntry struct {
+	task          TaskMeta
+	liveOrQueued  bool
+	checking      bool
+	writer        bool
+	worktreeCanon string
+	workdirCanon  string
+	writeRoot     string
+	addDirs       []string
+}
+
+// TaskWorktreeMatcher indexes active, queued, and check-in-progress tasks once
+// with canonicalized paths so callers can evaluate worktree overlap across many
+// worktrees read-only without repeated EvalSymlinks calls.
+type TaskWorktreeMatcher struct {
+	entries []taskWorktreeMatcherEntry
+}
+
+// NewTaskWorktreeMatcher pre-filters and pre-canonicalizes active, queued, and
+// check-in-progress tasks for read-only worktree usage queries.
+func NewTaskWorktreeMatcher(tasks []TaskMeta) *TaskWorktreeMatcher {
+	var entries []taskWorktreeMatcherEntry
+	for _, t := range tasks {
+		liveOrQueued := TaskWorking(t) || t.Status == TaskQueued
+		checking := CheckInProgress(t)
+		if !liveOrQueued && !checking {
+			continue
+		}
+		e := taskWorktreeMatcherEntry{
+			task:         t,
+			liveOrQueued: liveOrQueued,
+			checking:     checking,
+			writer:       t.Autonomy != AutonomyReadonly,
+		}
+		if t.Worktree == nil || t.Worktree.RemovedAt == nil {
+			if t.Worktree != nil && t.Worktree.Path != "" {
+				e.worktreeCanon = paths.Canonical(t.Worktree.Path)
+			}
+			if t.Workdir != "" {
+				e.workdirCanon = paths.Canonical(t.Workdir)
+			}
+			if t.WriteRoot != "" {
+				e.writeRoot = paths.Canonical(t.WriteRoot)
+			}
+		}
+		if liveOrQueued && len(t.AddDirs) > 0 {
+			e.addDirs = make([]string, 0, len(t.AddDirs))
+			for _, d := range t.AddDirs {
+				if canon := paths.Canonical(d); canon != "" {
+					e.addDirs = append(e.addDirs, canon)
+				}
+			}
+		}
+		entries = append(entries, e)
+	}
+	return &TaskWorktreeMatcher{entries: entries}
+}
+
+func (e taskWorktreeMatcherEntry) ownOverlaps(canonTarget string, bidirectional bool) bool {
+	if canonTarget == "" {
+		return false
+	}
+	match := func(canon string) bool {
+		if canon == "" {
+			return false
+		}
+		if within(canonTarget, canon) {
+			return true
+		}
+		return bidirectional && within(canon, canonTarget)
+	}
+	if match(e.worktreeCanon) || match(e.workdirCanon) {
+		return true
+	}
+	return bidirectional && match(e.writeRoot)
+}
+
+func (e taskWorktreeMatcherEntry) addDirsOverlap(canonTarget string, bidirectional bool) bool {
+	if canonTarget == "" {
+		return false
+	}
+	for _, canon := range e.addDirs {
+		if within(canonTarget, canon) {
+			return true
+		}
+		if bidirectional && within(canon, canonTarget) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchCanon returns all indexed active/queued/checking tasks that overlap the
+// already-canonicalized worktree path canonTarget, matching taskUsesWorktreePath
+// and taskCheckOverlapsWorktree semantics read-only.
+func (m *TaskWorktreeMatcher) MatchCanon(canonTarget string) []TaskWorktreeUse {
+	if m == nil || canonTarget == "" || len(m.entries) == 0 {
+		return nil
+	}
+	var out []TaskWorktreeUse
+	for _, e := range m.entries {
+		if e.task.Ended() || !e.liveOrQueued {
+			if e.checking && e.ownOverlaps(canonTarget, true) {
+				out = append(out, TaskWorktreeUse{Task: e.task, CheckBusy: true})
+			}
+			continue
+		}
+		ownMatch := e.ownOverlaps(canonTarget, e.writer)
+		addMatch := !ownMatch && e.addDirsOverlap(canonTarget, e.writer)
+		if !ownMatch && !addMatch {
+			continue
+		}
+		checkBusy := e.checking && e.ownOverlaps(canonTarget, true)
+		out = append(out, TaskWorktreeUse{Task: e.task, CheckBusy: checkBusy})
+	}
+	return out
 }
 
 // checkWorktreeSiblingTasks refuses removing a checkout while any other task
@@ -1165,9 +1299,16 @@ func checkTaskWorktreeRemovableWith(ctx context.Context, t TaskMeta, requireMerg
 }
 
 func removeTaskWorktree(id string, requireMerged bool, o RemoveOptions) (TaskMeta, error) {
+	return removeTaskWorktreeWithAuth(id, requireMerged, o, nil)
+}
+
+func removeTaskWorktreeWithAuth(id string, requireMerged bool, o RemoveOptions, auth *taskTeamAuth) (TaskMeta, error) {
 	var out TaskMeta
 	first, err := ReadTask(id)
 	if err != nil {
+		return out, err
+	}
+	if err := auth.authorizeRun("task", id, first.Run); err != nil {
 		return out, err
 	}
 	if first.Worktree == nil {
@@ -1186,6 +1327,9 @@ func removeTaskWorktree(id string, requireMerged bool, o RemoveOptions) (TaskMet
 	err = withTaskLock(id, func() error {
 		t, err := ReadTask(id)
 		if err != nil {
+			return err
+		}
+		if err := auth.authorizeRun("task", id, t.Run); err != nil {
 			return err
 		}
 		if t.Worktree != nil && t.Worktree.Repo != first.Worktree.Repo {

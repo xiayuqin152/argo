@@ -198,8 +198,30 @@ type TaskMergeResult struct {
 // records the family as merged (UT-09). The family's latest round must have
 // ended and its worktree must hold no uncommitted work.
 func MergeTask(id, into string) (TaskMergeResult, error) {
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return TaskMergeResult{}, err
+	}
+	preTarget, err := auth.authorizeTaskReadOnly(id)
+	if err != nil {
+		return TaskMergeResult{}, err
+	}
+	if auth.scoped {
+		roTasks, err := ListTasksReadOnly()
+		if err != nil {
+			return TaskMergeResult{}, err
+		}
+		for _, r := range familyRounds(roTasks, FamilyID(preTarget)) {
+			if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+				return TaskMergeResult{}, err
+			}
+		}
+	}
 	t, err := ReadTask(id)
 	if err != nil {
+		return TaskMergeResult{}, err
+	}
+	if err := auth.authorizeRun("task", id, t.Run); err != nil {
 		return TaskMergeResult{}, err
 	}
 	family := FamilyID(t)
@@ -209,6 +231,9 @@ func MergeTask(id, into string) (TaskMergeResult, error) {
 	}
 	var repo string
 	for _, r := range familyRounds(tasks, family) {
+		if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+			return TaskMergeResult{}, err
+		}
 		if r.Worktree != nil {
 			repo = r.Worktree.Repo
 		}
@@ -229,6 +254,11 @@ func MergeTask(id, into string) (TaskMergeResult, error) {
 	if len(rounds) == 0 {
 		return TaskMergeResult{}, raceConflict("任务 %s 的记录在合并期间已不存在", family)
 	}
+	for _, r := range rounds {
+		if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+			return TaskMergeResult{}, err
+		}
+	}
 	last := rounds[len(rounds)-1]
 	if !last.Ended() {
 		return TaskMergeResult{}, raceConflict("任务 %s 的最新一轮 %s 还在 %s，结束后再合并", family, last.ID, last.Status)
@@ -248,6 +278,9 @@ func MergeTask(id, into string) (TaskMergeResult, error) {
 					r = fresh
 				}
 			}
+		}
+		if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+			return TaskMergeResult{}, err
 		}
 		if !r.Ended() {
 			return TaskMergeResult{}, raceConflict("任务 %s 的历史轮次 %s 还在 %s，结束后再合并", family, r.ID, r.Status)

@@ -1283,5 +1283,41 @@ final class BrowserEgressTests: XCTestCase {
             XCTAssertEqual(target.port, url.port ?? (url.scheme == "https" ? 443 : 80))
         }
     }
+
+    func testClosedProvisionalsTrackPreAdoptClosesAndGuardEpochAndShutdown() {
+        var tracker = BrowserClosedProvisionals()
+        XCTAssertTrue(tracker.isEmpty)
+
+        // Normal pre-adopt close: consumed once when open and epoch matches.
+        tracker.markClosed("p1")
+        XCTAssertTrue(tracker.contains("p1"))
+        XCTAssertTrue(tracker.consumeForAdopt("p1", closed: false, epochMatches: true))
+        XCTAssertFalse(tracker.contains("p1"))
+        XCTAssertFalse(tracker.consumeForAdopt("p1", closed: false, epochMatches: true))
+
+        // Unknown provisional ID never authorizes a close.
+        XCTAssertFalse(tracker.consumeForAdopt("p99", closed: false, epochMatches: true))
+
+        // Epoch mismatch or shutdown must NOT authorize sending `closed`, and still clears the ID.
+        tracker.markClosed("p2")
+        XCTAssertFalse(tracker.consumeForAdopt("p2", closed: false, epochMatches: false))
+        XCTAssertFalse(tracker.contains("p2"))
+
+        tracker.markClosed("p3")
+        XCTAssertFalse(tracker.consumeForAdopt("p3", closed: true, epochMatches: true))
+        XCTAssertFalse(tracker.contains("p3"))
+
+        // Explicit rejection clears the ID without authorizing close.
+        tracker.markClosed("p4")
+        XCTAssertTrue(tracker.clear("p4"))
+        XCTAssertFalse(tracker.clear("p4"))
+        XCTAssertFalse(tracker.consumeForAdopt("p4", closed: false, epochMatches: true))
+
+        // Disconnect / epoch change / shutdown clears all tracked IDs.
+        tracker.markClosed("p5")
+        tracker.markClosed("p6")
+        tracker.clearAll()
+        XCTAssertTrue(tracker.isEmpty)
+    }
 }
 

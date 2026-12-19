@@ -542,7 +542,7 @@ func rollbackRace(created []TaskMeta, cause error) error {
 			continue
 		}
 		ids = append(ids, t.ID)
-		_ = StopTask(t.ID)
+		_ = stopTask(t.ID)
 	}
 	var waitErr error
 	if len(ids) > 0 {
@@ -1235,13 +1235,46 @@ func PickRace(id, member string, merge bool, o RemoveOptions) (RacePickResult, e
 	return PickRaceInto(id, member, merge, "", o)
 }
 
+func authorizeRaceReadOnly(auth *taskTeamAuth, id string, rec RaceRecord) error {
+	if auth == nil || !auth.scoped {
+		return nil
+	}
+	if rec.Run != "" || len(rec.Members) == 0 {
+		if err := auth.authorizeRun("race", id, rec.Run); err != nil {
+			return err
+		}
+	}
+	for _, m := range rec.Members {
+		if _, err := auth.authorizeTaskReadOnly(m.Task); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // PickRaceInto is PickRace whose --merge goes into the integration checkout
 // into instead of the main checkout (UT-10); empty into is PickRace.
 func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (RacePickResult, error) {
-	var out RacePickResult
-	err := withRaceLock(id, func() error {
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return RacePickResult{}, err
+	}
+	if auth.scoped {
 		rec, err := LoadRace(id)
 		if err != nil {
+			return RacePickResult{}, err
+		}
+		if err := authorizeRaceReadOnly(&auth, id, rec); err != nil {
+			return RacePickResult{}, err
+		}
+	}
+	var out RacePickResult
+	err = withRaceLock(id, func() error {
+		rec, err := LoadRace(id)
+		if err != nil {
+			return err
+		}
+		if err := authorizeRaceReadOnly(&auth, id, rec); err != nil {
 			return err
 		}
 		win, ok := rec.member(member)
@@ -1260,6 +1293,9 @@ func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (
 			t, err := RefreshTask(m.Task)
 			if err != nil {
 				return fmt.Errorf("读取成员 %s 的任务失败：%v", m.Name, err)
+			}
+			if err := auth.authorizeRun("task", m.Task, t.Run); err != nil {
+				return err
 			}
 			if !t.Ended() {
 				return raceConflict("成员 %s 的任务仍为 %s；等它结束或 argo task stop %s 后再选", m.Name, t.Status, t.ID)
@@ -1342,6 +1378,9 @@ func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (
 				winTask, err := RefreshTask(win.Task)
 				if err != nil {
 					return fmt.Errorf("读取成员 %s 的任务失败：%v", win.Name, err)
+				}
+				if err := auth.authorizeRun("task", win.Task, winTask.Run); err != nil {
+					return err
 				}
 				if !winTask.Ended() {
 					return raceConflict("成员 %s 的任务仍为 %s；等它结束或 argo task stop %s 后再选", win.Name, winTask.Status, winTask.ID)

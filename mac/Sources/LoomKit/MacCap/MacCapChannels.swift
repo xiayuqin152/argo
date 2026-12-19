@@ -360,4 +360,65 @@ public final class MacCapChannelService {
         }
         return try saved()
     }
+
+    /// Reconciles `current` against saved consent, closes any saved specs that
+    /// cannot restore under `policy`, and computes the minimal coarse revocation
+    /// scope (if any) to send back to loomd.
+    public func synchronize(_ current: [MacCapChannelSpec], policy: MacCapHostPolicy,
+                            closed: (MacCapChannelSpec, MacCapError?) -> Void = { _, _ in }) throws -> MacCapChannelSyncPlan {
+        let candidates = try reconcile(current, closed: closed)
+        let plan = MacCapChannelSyncPlan.plan(current: current, candidates: candidates, policy: policy)
+        for spec in plan.closeSaved {
+            do {
+                try close(spec.name)
+                closed(spec, nil)
+            } catch {
+                closed(spec, error as? MacCapError ?? MacCapError(.failed, error.localizedDescription))
+                throw error
+            }
+        }
+        return plan
+    }
+}
+
+public enum MacCapChannelRevokeScope: String, Equatable, Sendable {
+    case all
+    case phone
+}
+
+public struct MacCapChannelSyncPlan: Equatable, Sendable {
+    public let restore: [MacCapChannelSpec]
+    public let closeSaved: [MacCapChannelSpec]
+    public let revokeScope: MacCapChannelRevokeScope?
+
+    public init(restore: [MacCapChannelSpec], closeSaved: [MacCapChannelSpec], revokeScope: MacCapChannelRevokeScope?) {
+        self.restore = restore
+        self.closeSaved = closeSaved
+        self.revokeScope = revokeScope
+    }
+
+    /// Computes which channels Mac should restore, which non-restorable local
+    /// saved specs must be cleared, and what coarse `channels-revoked` scope
+    /// (if any) can be sent to loomd without tearing down any restorable live
+    /// channel.
+    public static func plan(current: [MacCapChannelSpec], candidates: [MacCapChannelSpec],
+                            policy: MacCapHostPolicy) -> MacCapChannelSyncPlan {
+        let restorable = candidates.filter { current.contains($0) && $0.canRestore(policy: policy) }
+        let closeSaved = candidates.filter { !$0.canRestore(policy: policy) }
+        guard !current.isEmpty else {
+            return MacCapChannelSyncPlan(restore: [], closeSaved: closeSaved, revokeScope: nil)
+        }
+        let hasUnrestorableNonPhone = current.contains { !$0.needsPhone && !restorable.contains($0) }
+        let hasUnrestorablePhone = current.contains { $0.needsPhone && !restorable.contains($0) }
+        let hasRestorablePhone = current.contains { $0.needsPhone && restorable.contains($0) }
+        let revokeScope: MacCapChannelRevokeScope?
+        if hasUnrestorableNonPhone && restorable.isEmpty {
+            revokeScope = .all
+        } else if hasUnrestorablePhone && !hasRestorablePhone {
+            revokeScope = .phone
+        } else {
+            revokeScope = nil
+        }
+        return MacCapChannelSyncPlan(restore: restorable, closeSaved: closeSaved, revokeScope: revokeScope)
+    }
 }

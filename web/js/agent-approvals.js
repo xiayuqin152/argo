@@ -192,7 +192,7 @@ async function refresh(client) {
   }
 }
 
-function subscribeApprovalClient(client, { core = true } = {}) {
+function subscribeApprovalClient(client, { core = false } = {}) {
   return subscribeFeed('agent-approvals', '', {}, {
     client,
     core,
@@ -227,7 +227,7 @@ function connect() {
   cards.clear();
   const client = activeClient();
   if (floatingApprovalFeed?.client?.hostID === client.hostID) floatingApprovalFeed = null;
-  subscribeApprovalClient(client, { core: true });
+  subscribeApprovalClient(client);
   syncFloatingApprovals();
 }
 
