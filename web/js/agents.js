@@ -280,6 +280,22 @@ export function retireHost(hostID) {
   feed = null;
   feedHost = null;
 }
+const closedAgentHosts = new Set();
+export function closeHost(hostID) {
+  closedAgentHosts.add(hostID);
+  retireHost(hostID);
+  const prefix = workspaceKey(hostID, '');
+  for (const key of [...pendingRuns.keys()]) if (key.startsWith(prefix)) pendingRuns.delete(key);
+  app.agentsByWs?.bound?.(hostID)?.clear();
+  app.agents?.bound?.(hostID)?.clear();
+  for (const m of [followSeen, followSynced, followLoading, modelDrafts, autoLimitNotified]) m?.bound?.(hostID)?.clear();
+}
+if (typeof bus?.on === 'function') {
+  bus.on('hosts', (views) => {
+    if (!Array.isArray(views)) return;
+    for (const v of views) if (v?.id) closedAgentHosts.delete(v.id);
+  });
+}
 const flush = soon(() => {
   for (const [key, { hostID, wsID, runs }] of [...pendingRuns]) { pendingRuns.delete(key); refreshWs(wsID, runs, hostID); }
 }, 200);
@@ -326,6 +342,7 @@ export async function refreshWs(wsId, runs, hostID = activeHostID()) {
   return read.promise;
 }
 function hasAgentWorkspace(hostID, wsId) {
+  if (typeof closedAgentHosts !== 'undefined' && closedAgentHosts.has(hostID)) return false;
   const workspaces = hostFocused(hostID) ? app.workspaces : catalogOf(hostID)?.workspaces;
   return !workspaces || workspaces.some((w) => w.id === wsId);
 }
@@ -531,30 +548,33 @@ export const waitingByWs = (wsId) => (app.agentsByWs.get(wsId) || []).filter((a)
 // ---------- follow ----------
 // loomd needs the switch too: it decides whether an openDiff preview opens
 // (v1.22). Restored localStorage state is re-sent once per run.
-function syncFollow(run) {
-  if (!app.ui.follow?.[run] || followSynced.has(run)) return;
-  followSynced.add(run);
-  api.setFollow(run, true).catch(() => followSynced.delete(run));
+function syncFollow(run, hostID = activeHostID()) {
+  const synced = followSynced.bound(hostID);
+  if (!app.ui.follow?.[run] || synced.has(run)) return;
+  synced.add(run);
+  apiFor(hostID).setFollow(run, true).catch(() => synced.delete(run));
 }
-function follow(run, d) {
-  const seen = followSeen.get(run) || new Map();
-  const first = !followSeen.has(run);
-  followSeen.set(run, seen);
-  syncFollow(run);
+function follow(run, d, hostID = activeHostID()) {
+  const seenMap = followSeen.bound(hostID);
+  const seen = seenMap.get(run) || new Map();
+  const first = !seenMap.has(run);
+  seenMap.set(run, seen);
+  syncFollow(run, hostID);
   const fresh = [];
   for (const c of d.changes || []) {
     const at = c.at || `${c.added}/${c.removed}`;
     if (seen.get(c.path) !== at) { if (!first) fresh.push(c); seen.set(c.path, at); }
   }
-  if (app.ui.follow?.[run] && fresh.length) bus.emit('code-open', { ctx: contextOfRun(run), path: fresh[0].path, preview: true });
+  if (hostFocused(hostID) && app.ui.follow?.[run] && fresh.length) bus.emit('code-open', { ctx: contextOfRun(run), path: fresh[0].path, preview: true });
 }
-function setFollow(run, on, detail) {
+function setFollow(run, on, detail, hostID = activeHostID()) {
   app.ui.follow = { ...(app.ui.follow || {}), [run]: on };
   saveUiNow();
-  if (on) followSynced.add(run); else followSynced.delete(run);
-  api.setFollow(run, on).catch(() => {});
+  const synced = followSynced.bound(hostID);
+  if (on) synced.add(run); else synced.delete(run);
+  apiFor(hostID).setFollow(run, on).catch(() => {});
   renderSessionPanes(run);
-  if (on) { const c = detail?.changes?.[0]; if (c) bus.emit('code-open', { ctx: contextOfRun(run), path: c.path, preview: true }); }
+  if (on && hostFocused(hostID)) { const c = detail?.changes?.[0]; if (c) bus.emit('code-open', { ctx: contextOfRun(run), path: c.path, preview: true }); }
 }
 
 // ---------- v1.22 续跑 ----------
@@ -1699,19 +1719,33 @@ function modelBlock(a) {
     h('button.btn.sm', { type: 'button', title: '在终端里打开 CLI 自己的模型选择，选好后点「续跑」', onclick: () => sendToAgent(a, '/model') }, '打开 /model'));
 }
 async function sendToAgent(a, text) {
+  const hostID = a?.hostID || activeHostID();
+  const wsID = a?.ws || app.wsId;
+  const valid = () => hostFocused(hostID) && app.wsId === wsID;
   const { deliver } = await import('./delivery.js');
-  return deliver({ run: a.run, text, submit: true, source: 'model', when: 'now' });
+  if (!valid()) return false;
+  return deliver({ run: a.run, hostID, valid, text, submit: true, source: 'model', when: 'now' });
 }
 // loomd types `/model X`, waits for Claude Code's own answer (it checks the
 // model first; a paste before that answer is lost), then claims 续跑.
+const switchingModels = new Set();
 async function switchModel(a, model) {
+  const hostID = a?.hostID || activeHostID();
+  const wsID = a?.ws || app.wsId;
+  const key = `${hostID}\0${a.run}`;
+  if (switchingModels.has(key)) return;
+  switchingModels.add(key);
+  const intent = typeof navigationIntent === 'function' ? navigationIntent() : () => true;
   toast(`正在换成 ${model}…`);
   try {
-    const r = await api.switchModel(a.run, model);
+    const r = await apiFor(hostID).switchModel(a.run, model);
     if (!r.switched) toast(r.message || `没有换成 ${model}`, 'warn');
-    else if (r.resume?.sent) { toast(`已换成 ${model} 并发送续跑`, 'ok'); focusTerminal(a.terminal); }
-    else toast(`已换成 ${model}；续跑没有发送${r.resume?.message ? '：' + r.resume.message : ''}`, 'warn');
+    else if (r.resume?.sent) {
+      toast(`已换成 ${model} 并发送续跑`, 'ok');
+      if (intent() && hostFocused(hostID) && app.wsId === wsID) focusTerminal(a.terminal);
+    } else toast(`已换成 ${model}；续跑没有发送${r.resume?.message ? '：' + r.resume.message : ''}`, 'warn');
   } catch (e) { toastError('换模型失败：', e); }
+  finally { switchingModels.delete(key); }
 }
 
 // FT129-01: 「疑似原地打转」 shows what the failures said and puts a sentence
@@ -1754,11 +1788,19 @@ function resumeRow(a) {
     alive ? h('span.hint', auto?.text || (a.quota ? quotaNote(a.usage) : '写明何时、因何中断')) : null);
 }
 async function resumeAfterReset(a, at) {
+  const hostID = a?.hostID || (typeof activeHostID === 'function' ? activeHostID() : 'self');
+  const wsID = a?.ws || (typeof app !== 'undefined' ? app.wsId : undefined);
+  const busy = resumeAfterReset._busy ||= new Set();
+  const key = `${hostID}\0${a.run}`;
+  if (busy.has(key)) return;
+  busy.add(key);
   try {
-    const receipt = await api.enqueue(a.run, { text: a.resumeText || '继续', submit: true, source: 'composer', notBefore: new Date(at).toISOString() });
+    const hostApi = typeof apiFor === 'function' ? apiFor(hostID) : api;
+    const receipt = await hostApi.enqueue(a.run, { text: a.resumeText || '继续', submit: true, source: 'composer', notBefore: new Date(at).toISOString() });
     toast(receipt.item?.native ? nativeLabel(receipt.item) : isDeliveryUnknown(receipt) ? UNKNOWN_DELIVERY_MESSAGE : `已定时：${laterText(at)}续跑`);
-    bus.emit('agents-changed');
+    if (typeof hostFocused !== 'function' || (hostFocused(hostID) && (typeof app === 'undefined' || app.wsId === wsID))) bus.emit('agents-changed');
   } catch (e) { toastError('定时续跑失败：', e); }
+  finally { busy.delete(key); }
 }
 // FT84-01: files in the run's checkout first, the rest under 检出外. A file
 // HEAD has opens as a diff (照旧); a new file or one outside any repository

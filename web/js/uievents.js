@@ -59,6 +59,10 @@ export function reportBack() {
   lastSent = 0;
   markActivity();
 }
+export function syncLeaveState(on) {
+  leaving = !!on;
+  if (leaving) sendFeed('ui', { type: 'leave' });
+}
 function markActivity() {
   lastActivity = Date.now();
   maybePresent();

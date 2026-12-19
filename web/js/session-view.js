@@ -4,8 +4,8 @@
 // full-text hit; scrolling up loads earlier records. Nothing is launched:
 // 「恢复」 and 「分叉」 are explicit buttons.
 import { h, cliLogo, cliLabel, bus, timeTag, soon, isMac } from './util.js';
-import { api } from './api.js';
-import { app } from './state.js';
+import { api, apiFor } from './api.js';
+import { app, hostFocused } from './state.js';
 import { toast, toastError, confirmDialog } from './ui.js';
 import { registerPaneType, addPane, revealPane, notePaneFocus, allPanes, closePane, visiblePane } from './terminals.js';
 import { renderMarkdown, renderPersonaRelay } from './session-markdown.js';
@@ -148,11 +148,13 @@ class SessionPane {
     await this.more('after');
   }
 
+  hostClientApi() { return typeof apiFor === 'function' ? apiFor(this.answerHostID) : api; }
+
   copyResume() {
     const src = { hostID: this.answerHostID, ws: this.ws };
     const pending = (async () => {
       checkAnswerSource(src);
-      const v = await api.sessionResumeCommand(this.sid, this.query({ profile: this.cliEl.value || undefined }));
+      const v = await this.hostClientApi().sessionResumeCommand(this.sid, this.query({ profile: this.cliEl.value || undefined }));
       checkAnswerSource(src);
       return v.command;
     })();
@@ -167,7 +169,7 @@ class SessionPane {
     this.loading = true;
     this.stEl.textContent = '读取中…';
     try {
-      const page = await api.sessionTranscript(this.sid, this.query(jump ? { around: jump.match.offset } : {}));
+      const page = await this.hostClientApi().sessionTranscript(this.sid, this.query(jump ? { around: jump.match.offset } : {}));
       if (this.disposed || seq !== this.seq) return;
       this.apply(page);
       this.relayIds = new Set();
@@ -202,8 +204,8 @@ class SessionPane {
     this.end = page.end;
     this.older = page.older;
     this.newer = page.newer;
-    this.fillCli(cachedProfiles() || []);
-    refreshProfiles().then((p) => { if (p && !this.disposed) this.fillCli(p); }).catch(() => {});
+    this.fillCli(cachedProfiles(this.answerHostID) || []);
+    refreshProfiles(this.answerHostID).then((p) => { if (p && !this.disposed) this.fillCli(p); }).catch(() => {});
   }
 
   fillCli(profiles) {
@@ -259,7 +261,7 @@ class SessionPane {
     edge.hidden = false;
     edge.textContent = dir === 'before' ? '正在加载更早的内容…' : '正在加载后面的内容…';
     try {
-      const page = await api.sessionTranscript(this.sid, this.query(dir === 'before' ? { before: this.start } : { after: this.end }));
+      const page = await this.hostClientApi().sessionTranscript(this.sid, this.query(dir === 'before' ? { before: this.start } : { after: this.end }));
       if (this.disposed || seq !== this.seq) return;
       // The CLI can write the queued copy and delivery in different pages.
       // Only the relay's delivery ID is shared. Keep identical owner prompts.
@@ -355,6 +357,7 @@ class SessionPane {
   async launch(mode, button) {
     if (this.external && !await confirmDialog(mode === 'resume' ? '在 Argo 里续接' : '分叉其他会话',
       `${this.cliEl.value || this.engine} · ${this.session?.cwd || ''}\n${mode === 'resume' ? '会启动 CLI。会话仍被其他进程占用时会拒绝续接，请先在原终端结束。' : '会另开一个会话。'}`, { ok: mode === 'resume' ? '续接' : '分叉' })) return;
+    if (this.disposed || (this.answerHostID && (typeof hostFocused === 'function' ? !hostFocused(this.answerHostID) : this.answerHostID !== activeHostID()))) return;
     const s = { engine: this.engine, id: this.sid, source: this.source, context: this.session?.context || this.ctx };
     const profile = this.cliEl.value;
     if (!profile) {
@@ -368,10 +371,10 @@ class SessionPane {
     const original = button.textContent;
     button.disabled = true;
     button.textContent = mode === 'resume' ? '恢复中…' : '分叉中…';
-    if (this.ws !== app.wsId) {
+    if (this.ws !== app.wsId || (this.answerHostID && (typeof hostFocused === 'function' ? !hostFocused(this.answerHostID) : this.answerHostID !== activeHostID()))) {
       // Another workspace's session (WF-20) starts there: main.js switches
       // first so the terminal never lands in this workspace.
-      bus.emit('session-launch', { session: { ...s, ws: this.ws }, mode, profile: launchProfile });
+      bus.emit('session-launch', { ...(this.answerHostID ? { hostID: this.answerHostID } : {}), session: { ...s, ws: this.ws }, mode, profile: launchProfile });
       button.disabled = false;
       button.textContent = original;
       return;

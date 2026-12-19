@@ -1724,7 +1724,7 @@ class BrowserPane {
     closeHistoryPopover();
     const t = this.cur(), entries = t && histories.get(t.id);
     if (!entries?.length) return;
-    const pop = h('div.menu.bw-history-popover', { 'data-native-overlay': true, role: 'dialog', 'aria-label': 'Agent 操作记录', tabindex: '-1' });
+    const pop = h('div.bw-history-popover', { 'data-native-overlay': true, role: 'dialog', 'aria-label': 'Agent 操作记录', tabindex: '-1' });
     let closed = false;
     let dialog = null;
     const close = (restore = false) => {
@@ -1761,7 +1761,7 @@ class BrowserPane {
       !e.ok ? h('span', e.error) : null, h('span', e.url)));
     }
     pop.append(h('div.bw-history-head', h('strong', 'Agent 操作记录'), h('button.btn.sm', { type:'button', onclick:() => { close(); nativeBrowser('historySave',{tab:t.id,ws:t.ws}); } }, '存为演示')), list);
-    document.body.append(pop);
+    (document.getElementById('overlays') || document.body).append(pop);
     const position = () => {
       const anchor = this.historyBtn.getBoundingClientRect();
       pop.style.left=Math.max(8,Math.min(anchor.right-pop.offsetWidth,innerWidth-pop.offsetWidth-8))+'px';
@@ -1797,7 +1797,7 @@ class BrowserPane {
     const t = this.cur();
     if (!t || t.id !== ev.tab) return;
     const entries = Array.isArray(ev.entries) ? ev.entries.filter((e) => e && (e.kind === 'console' || e.kind === 'network')) : [];
-    const pop = h('div.menu.bw-history-popover.bw-problems-popover', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '网页报错', tabindex: '-1' });
+    const pop = h('div.bw-history-popover.bw-problems-popover', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '网页报错', tabindex: '-1' });
     let closed = false;
     let dialog = null;
     const close = (restore = false) => {
@@ -1838,7 +1838,7 @@ class BrowserPane {
     const more = ev.total > entries.length ? `（共 ${ev.total} 条，显示最近 ${entries.length} 条）` : '';
     pop.append(h('div.bw-history-head', h('strong', `网页报错${more}`), sendBtn),
       entries.length ? list : h('p.bw-problem-empty', '这个网页现在没有记录到报错'));
-    document.body.append(pop);
+    (document.getElementById('overlays') || document.body).append(pop);
     const position = () => {
       const anchor = this.problemsBtn.getBoundingClientRect();
       pop.style.left = Math.max(8, Math.min(anchor.right - pop.offsetWidth, innerWidth - pop.offsetWidth - 8)) + 'px';
@@ -2519,7 +2519,7 @@ function showLiveSteps(pane) {
   if (!recording || recording.pane !== pane.key || (recording.hostID && recording.hostID !== pane.hostID)) return;
   const anchor = pane.demoStepsBtn;
   const list = h('ol.bw-history-list.bw-demo-steps');
-  const pop = h('div.menu.bw-history-popover.bw-demo-live', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '已录的演示步骤', tabindex: '-1' },
+  const pop = h('div.bw-history-popover.bw-demo-live', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '已录的演示步骤', tabindex: '-1' },
     h('div.bw-history-head', h('strong', '已录的演示步骤'), h('span.bw-demo-hint', '删掉点错的步骤；停止后还能再改')), list);
   const position = () => {
     const r = anchor.getBoundingClientRect();
@@ -2563,7 +2563,7 @@ function showLiveSteps(pane) {
     list.scrollTop = list.scrollHeight;
   };
   liveSteps = { pane: pane.key, close, paint };
-  document.body.append(pop);
+  (document.getElementById('overlays') || document.body).append(pop);
   paint(); position(); window.addEventListener('resize', position);
   anchor.setAttribute('aria-expanded', 'true');
   document.addEventListener('pointerdown', outside, true); document.addEventListener('keydown', escape, true);

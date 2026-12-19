@@ -211,6 +211,7 @@ function makeBrowserHarness() {
       hidden: false,
       activeElement: null,
       body: makeEl('body'),
+      getElementById: () => null,
       addEventListener: (t, fn) => addL(docListeners, t, fn),
       removeEventListener: (t, fn) => remL(docListeners, t, fn),
     },

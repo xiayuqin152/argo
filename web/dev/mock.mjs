@@ -1642,7 +1642,7 @@ async function api(req, res, url) {
   // ---- v1.22 #6: agent message queue (GET/POST/PUT/DELETE) ----
   if ((mm = p.match(/^\/api\/agents\/([\w-]+)\/queue$/))) {
     const run = mm[1], a = agents.get(run);
-    if (!a) fail(404, 'Agent 不存在');
+    if (!a) return sendJSON(res, 404, { error: 'Agent 不存在', notSent: true });
     if (m === 'GET') return sendJSON(res, 200, queueView(run));
     if (m === 'DELETE') {
       // Like loomd (BG76-02): only the ids the page confirmed are withdrawn.
@@ -1664,21 +1664,21 @@ async function api(req, res, url) {
     }
     if (m === 'POST') {
       const b = await readBody(req);
-      if (typeof b.text !== 'string') fail(400, '缺少 text');
+      if (typeof b.text !== 'string') return sendJSON(res, 400, { error: '缺少 text', notSent: true });
       const text = queueClean(b.text);
-      if (!text.trim()) fail(400, '消息内容为空');
-      if (Buffer.byteLength(text) > (256 << 10)) fail(400, '消息超过 256 KiB');
-      if (b.when !== undefined && !['auto', 'queue', 'now'].includes(b.when)) fail(400, 'when 只能 auto、queue 或 now');
+      if (!text.trim()) return sendJSON(res, 400, { error: '消息内容为空', notSent: true });
+      if (Buffer.byteLength(text) > (256 << 10)) return sendJSON(res, 400, { error: '消息超过 256 KiB', notSent: true });
+      if (b.when !== undefined && !['auto', 'queue', 'now'].includes(b.when)) return sendJSON(res, 400, { error: 'when 只能 auto、queue 或 now', notSent: true });
       const when = b.when || 'auto', it = queueItem(text, b.submit, b.source), q = queueItems(run);
       if ((when === 'auto' && !q.length && !queueHold(a)) || when === 'now') {
         // "now" overrides the state holds, never a gone terminal (queue.go:
         // only target.hold refuses a direct write).
         const hold = when === 'now' ? terminalHold(a) : queueHold(a);
-        if (hold) fail(409, hold + '，没有写入');
+        if (hold) return sendJSON(res, 409, { error: hold + '，没有写入', notSent: true });
         pasteInto(terminals.get(a.terminal), it);
         return sendJSON(res, 200, { delivered: true, queue: queueView(run) });
       }
-      if (q.length >= 100) fail(400, '排队消息已满（100 条）');
+      if (q.length >= 100) return sendJSON(res, 400, { error: '排队消息已满（100 条）', notSent: true });
       q.push(it);
       agentQueues.set(run, q);
       bumpAgent(run);

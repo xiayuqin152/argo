@@ -356,7 +356,7 @@ test('B34: non-Mac canonicalSpec, specFromEvent, findConflicts, planReassign and
   const loaded = await loadModule('commands.js', {
     stubs: {
       './util.js': { isMac: false },
-      './ui.js': { dialogOpen: () => false, consumeDialogShortcut: () => false },
+      './ui.js': { dialogOpen: () => false, menuOpen: () => false, consumeDialogShortcut: () => false },
       './ime.js': { isImeOwned: () => false },
     },
     globals: { window },

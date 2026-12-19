@@ -213,7 +213,7 @@ const quoteFocusContext = vm.createContext({
   console, QuoteFocusElement, quoteFocusBody, quoteAgent, quoteShell, quoteShellText, quoteFloatingEl,
   document: { body: quoteFocusBody, activeElement: quoteFocusBody, removeEventListener() {}, querySelectorAll() { return []; } },
   window: {}, dialog: { remove() {} }, // 208's close() also owns a dialog handle.
-  isMac: true, dialogOpen: () => false, consumeDialogShortcut: () => false, isImeOwned: () => false, keyName: key => key,
+  isMac: true, dialogOpen: () => false, menuOpen: () => false, consumeDialogShortcut: () => false, isImeOwned: () => false, keyName: key => key,
   withTerminalAlias: specs => specs, displaySpec: specs => specs[0], codeKey: code => code.replace(/^Key/, ''),
   parseKey: () => ({ key: 'L', mod: true, ctrl: false, shift: true, alt: false }),
   h: () => ({}), icon: () => ({}), highlight: text => text,

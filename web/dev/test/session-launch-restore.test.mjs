@@ -132,7 +132,7 @@ test('history panel sends only real profile choices through the workspace event'
   for (const engine of ['claude', 'codex']) for (const choice of [undefined, 'other', 'saved']) {
     const f = launchFixture(), relay = eventRelay(f), picked = new Map();
     const s = { id: 'native', engine, profile: 'saved', ws: 'away' };
-    if (choice !== undefined) picked.set(s.id, choice);
+    if (choice !== undefined) picked.set(`host\0${s.id}`, choice);
     const sandbox = {
       picked, vaultKey: session => session.id, currentHost: () => 'host', hostIsActive: () => false,
       app: f.sandbox.app, bus: relay.bus, toast: () => {}, vaultResumeTarget: () => ({ ws: 'away', context: 'root:/repo' }),
@@ -204,7 +204,7 @@ test('history unknown CLI keeps the existing multiple-candidate picker and forwa
     await f.resumeSession(unknownHistory(engine)); await f.settled();
     assert.equal(f.dialogs.length, 1);
     assert.equal(f.calls.at(-1)[2].profile, 'second');
-    assert.equal(f.picked.get('native'), 'second');
+    assert.equal(f.picked.get('host\0native'), 'second');
     assert.deepEqual(f.dialogs[0].body.children.at(-1).children.map(o => o.value), ['available', 'second']);
   }
 });
@@ -238,7 +238,7 @@ test('history row resume and drop handlers both preserve unknown and known CLI i
     for (const [profile, explicit] of [['', false], ['available', false], ['available', true]]) {
       const f = historyFixture(engine, { profiles: historyProfiles(engine) });
       const s = { ...unknownHistory(engine), profile };
-      if (explicit) f.picked.set(s.id, 'available');
+      if (explicit) f.picked.set(`host\0${s.id}`, 'available');
       const row = f.rowNode(s), drop = { anchor: 'pane', mode: 'tab-before' };
       if (entry === 'drop') await row.ondrop(drop);
       else {
@@ -280,14 +280,14 @@ test('history default automatic and explicit intents survive the real API withou
   for (const engine of ['claude', 'codex']) for (const kind of ['known', 'removed', 'unknown']) for (const explicit of [false, true]) {
     const f = historyFixture(engine, { profiles: historyProfiles(engine) });
     const s = { ...unknownHistory(engine), ...(kind === 'known' ? { profile: 'available' } : kind === 'removed' ? { profileMissing: 'original' } : {}) };
-    if (explicit) f.picked.set(s.id, 'available');
+    if (explicit) f.picked.set(`host\0${s.id}`, 'available');
     const requests = productionAPI(f);
     await f.resumeSession(s); await f.settled();
     const body = requests.at(-1).body;
     assert.equal(body.profile, explicit ? 'available' : undefined, 'automatic candidate must not be an explicit profile override');
     assert.equal(body.autoProfile, !explicit && kind !== 'known' ? 'available' : undefined);
     assert.equal(f.dialogs.length, 0);
-    assert.equal(f.picked.has(s.id), explicit);
+    assert.equal(f.picked.has(`host\0${s.id}`), explicit);
     if (engine === 'codex') {
       const query = new URL(requests[0].path, 'http://fixture').searchParams;
       assert.equal(query.get('profile'), body.profile || null);

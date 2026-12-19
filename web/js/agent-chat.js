@@ -1648,6 +1648,7 @@ export class AgentChat {
       } catch { /* selection still lives in this pane */ }
     }
     this.el.hidden = !active;
+    if (active) this.p.closeHints?.();
     if (this.navigation?.actions) this.navigation.actions.hidden = !active;
     this.p.el.classList.toggle('chat-active', active);
     this.p.placeChatDetails?.(active && this.sessionMode ? this : null);

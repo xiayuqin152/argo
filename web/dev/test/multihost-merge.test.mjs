@@ -162,7 +162,7 @@ test('checkpoints removeFromAll uses dialog-bound hostApi and checkpointCounts i
   const rmEnd = src.indexOf('\n// D73/FT16-04:', rmStart);
   assert.ok(rmStart > 0 && rmEnd > rmStart);
   const rmBody = src.slice(rmStart, rmEnd);
-  assert.match(rmBody, /^async function removeFromAll\(hostApi, repo, rel\)/);
+  assert.match(rmBody, /^async function removeFromAll\(hostApi, repo, rel\b/);
   assert.doesNotMatch(rmBody, /activeHostID\(\)/, 'removeFromAll must never re-read activeHostID()');
   assert.match(rmBody, /hostApi\.removeCheckpointPath\(/);
   assert.match(rmBody, /hostApi\.gcRepo\(/);

@@ -196,10 +196,10 @@ test('removeFromAll routes removeCheckpointPath and gcRepo to dialog hostApi aft
   };
   let dialog;
   try {
+    // Cross-host floating-pane flow: active host is 'other', dialog opens for ws-a on 'self'.
+    await switchHost(host, 'other');
     dialog = openCheckpoints({ id: 'ws-a', hostID: 'self', name: 'A' });
     await settle();
-    // Switch active host to 'other' BEFORE clicking the untracked removal button.
-    await switchHost(host, 'other');
 
     const toggle = all(overlays).find((el) => el.classList.contains('ck-untracked-toggle'));
     assert.ok(toggle, 'untracked toggle button rendered');
@@ -231,6 +231,12 @@ test('removeFromAll routes removeCheckpointPath and gcRepo to dialog hostApi aft
     assert.equal(calls[0].body.preview, true);
     assert.equal(calls[1].body.confirm, true);
     assert.equal(calls[2].body.repo, '/repo-a');
+
+    // Switching host AFTER openCheckpoints opened suppresses stale destructive modals:
+    await switchHost(host, 'self');
+    removeBtn.click();
+    await settle();
+    assert.equal(all(overlays).find((el) => el.tagName === 'BUTTON' && el.textContent === '移除'), undefined, 'stale confirm modal suppressed after host switch');
   } finally {
     for (const btn of all(overlays).filter((el) => el.classList.contains('dlg-close')).reverse()) btn.click();
     if (dialog) await dialog;
