@@ -22,12 +22,12 @@ func rollbacksCommand(args []string, stdout io.Writer) error {
 	if serviceHelpRequested(args, "clear") {
 		return printServiceHelp(stdout, rollbacksUsage, "List versions the supervisor rolled back. The clear action removes their records so argo update can consider them again.")
 	}
-	dir, err := superviseDir()
-	if err != nil {
-		return err
-	}
 	switch {
 	case len(args) == 0:
+		dir, err := superviseDir()
+		if err != nil {
+			return err
+		}
 		list, err := supervise.LoadRolledBack(dir)
 		if err != nil {
 			return err
@@ -42,6 +42,13 @@ func rollbacksCommand(args []string, stdout io.Writer) error {
 		fmt.Fprintln(stdout, "argo update 会跳过这些版本。确认问题解决后，执行 argo rollbacks clear。")
 		return nil
 	case len(args) == 1 && args[0] == "clear":
+		if err := requireOperatorCLI("argo rollbacks clear", false, "清除回滚保护记录属于主机运维操作，仅允许用户交互终端直接执行"); err != nil {
+			return err
+		}
+		dir, err := superviseDir()
+		if err != nil {
+			return err
+		}
 		if err := supervise.ClearRolledBack(dir); err != nil {
 			return err
 		}

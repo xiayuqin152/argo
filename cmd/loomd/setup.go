@@ -41,6 +41,9 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	if f.NArg() != 0 {
 		return usageError(errors.New("usage: argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR] [--rg-tarball PATH] [--confirm-terminals CODE]"))
 	}
+	if err := requireOperatorCLI("argo setup", false, "初始化安装与全局代理配置属于 write-global，仅允许用户交互终端直接执行（修改网络代理请改用 argo-cli settings set network 提交用户审批）"); err != nil {
+		return err
+	}
 	if *rgTarball != "" {
 		if _, err := rgdist.For(runtime.GOARCH); err != nil {
 			return fmt.Errorf("安装 rg：%w", err)

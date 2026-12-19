@@ -183,6 +183,11 @@ func devicesCommand(args []string) error {
 	if !listing && (len(args) != 2 || args[0] != "revoke") {
 		return usageError(errors.New("usage: " + devicesUsage))
 	}
+	if !listing {
+		if err := requireOperatorCLI("argo devices revoke", false, "撤销已配对设备属于破坏性安全操作，仅允许用户交互终端直接执行"); err != nil {
+			return err
+		}
+	}
 	running, err := serveRunning()
 	if err != nil {
 		return err
@@ -346,6 +351,9 @@ func autostartCommand(args []string) error {
 	}
 	if len(args) != 1 || (args[0] != "enable" && args[0] != "disable") {
 		return usageError(errors.New("usage: " + autostartUsage))
+	}
+	if err := requireOperatorCLI("argo autostart "+args[0], false, "管理开机自启属于全局主机操作，仅允许用户交互终端直接执行"); err != nil {
+		return err
 	}
 	if args[0] == "disable" {
 		return autostartDisable(os.Stdout)
