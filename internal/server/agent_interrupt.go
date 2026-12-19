@@ -19,6 +19,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"time"
@@ -57,8 +58,13 @@ func (s *Server) agentInterrupt(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if uncertainInput(err) {
 			keepAttempt(w)
+			queueFail(w, err)
+			return
 		}
-		queueFail(w, err)
+		if errors.Is(err, r.Context().Err()) {
+			return
+		}
+		queueFail(w, markNotSent(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

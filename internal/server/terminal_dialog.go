@@ -155,12 +155,17 @@ func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, withCode(errors.New("终端写入结果未确认，请先在终端核对并手动处理，不要重复发送"), "guard"))
 			return
 		}
+		if errors.Is(err, ctx.Err()) {
+			return
+		}
 		var held errHeld
-		if errors.As(err, &held) || errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) {
+		var remote *ptyd.RemoteError
+		if errors.As(err, &held) || errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) ||
+			errors.As(err, &remote) && remote.Code() == "terminal_exited" {
 			writeError(w, http.StatusConflict, markNotSent(err))
 			return
 		}
-		fail(w, err)
+		fail(w, markNotSent(err))
 		return
 	}
 	s.WakeAgents()
