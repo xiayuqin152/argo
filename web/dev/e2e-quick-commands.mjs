@@ -595,7 +595,7 @@ try {
   ok(true, 'the queued message reaches B once it is done');
 
   // B's request fails once: retry re-sends to B only.
-  await ev(`(() => { window.__plainFetch = window.fetch; window.fetch = (u, o) => { if (o?.method === 'POST' && String(u).includes(${JSON.stringify(`/api/agents/${runB}/queue`)})) { window.fetch = window.__plainFetch; return Promise.reject(new Error('网络断开')); } return window.__plainFetch(u, o); }; })()`);
+  await ev(`(() => { window.__plainFetch = window.fetch; window.fetch = (u, o) => { if (o?.method === 'POST' && String(u).includes(${JSON.stringify(`/api/agents/${runB}/queue`)})) { window.fetch = window.__plainFetch; return Promise.resolve(new Response(JSON.stringify({ error: '服务暂时不可用', notSent: true }), { status: 503, headers: { 'Content-Type': 'application/json' } })); } return window.__plainFetch(u, o); }; })()`);
   await openComposer(A.id);
   await click(inA('.ms-again')); // 再发给同一组: back in the picker for one send
   await until(`${inA('.ms-to')}.textContent.includes('发给 2 个')`, 'group taken again');
@@ -696,8 +696,8 @@ try {
   await ev(`__loom.term.focusTerminal(${JSON.stringify(A.id)})`);
   const errorsBeforeQueue = errors.length;
   await ev(`void (window.__qcQueue = import('/js/quickcommands.js').then(m => m.runQuickCommand(${JSON.stringify(qcCommand)})))`);
-  await until(`document.querySelector('[role=dialog]')?.textContent.includes('当前是 Agent 会话')`, 'Agent session confirmation for A');
-  await click(byText('[role=dialog] footer button', '发送'));
+  await until(`document.querySelector('[role=dialog]:not([hidden])')?.textContent.includes('当前是 Agent 会话')`, 'Agent session confirmation for A');
+  await click(byText('[role=dialog]:not([hidden]) footer button', '发送'));
   ok(await ev(`(async () => await window.__qcQueue)()`) === false && got(runA, qcMark) === 0, 'the guard refused the command: A got nothing');
   const queueToast = byText('.toast', `常用命令「${qcMark}」：`);
   await until(`${queueToast}?.querySelector('.toast-action')?.textContent === '答完后自动发'`, 'the refusal toast offers the queue');
