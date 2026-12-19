@@ -59,7 +59,9 @@ func TestQueueEnterKeyboard(t *testing.T) {
 					return markNotSent(errDialog)
 				}
 				writes = append(writes, string(data))
-				if len(writes) <= len(tc.images) {
+				if string(data) == "\r" {
+					box = ""
+				} else if len(writes) <= len(tc.images) {
 					box += fmt.Sprintf("[Image #%d] ", len(writes))
 				} else {
 					box = tc.box
