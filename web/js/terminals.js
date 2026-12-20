@@ -568,7 +568,7 @@ function toggleUsagePopover(pane, anchor) {
     h('div.up-head', h('b', '用量'), h('span.hint', '上下文占用与累计消耗分开显示'),
       h('button.icon-btn', { type: 'button', title: '关闭', 'aria-label': '关闭用量详情', onclick: () => closeUsagePopover({ focus: true }) }, icon('x'))),
     h('div.up-body'));
-  document.body.append(usagePop);
+  (document.getElementById('overlays') || document.body).append(usagePop);
   usageDialog = typeof registerDialog === 'function' ? registerDialog({
     close: () => closeUsagePopover({ focus: false }),
     onShortcut: (id) => { if (id === 'closeTab') closeUsagePopover({ focus: true }); },
@@ -584,10 +584,24 @@ document.addEventListener('pointerdown', (e) => {
   closeUsagePopover();
 }, true);
 document.addEventListener('keydown', (e) => {
-  if (!usagePop || e.key !== 'Escape' || e.defaultPrevented || isImeOwned(e) || (usageDialog ? !usageDialog.isTop() : dialogOpen()) || menuOpen()) return;
-  e.preventDefault(); e.stopPropagation();
-  closeUsagePopover({ focus: true });
-}, false);
+  if (!usagePop || e.defaultPrevented || isImeOwned(e) || (usageDialog ? !usageDialog.isTop() : dialogOpen()) || menuOpen()) return;
+  if (e.key === 'Escape') {
+    e.preventDefault(); e.stopPropagation();
+    closeUsagePopover({ focus: true });
+    return;
+  }
+  if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault(); e.stopPropagation();
+    const items = [...(usagePop.querySelectorAll?.('button:not([disabled]), [tabindex]:not([tabindex="-1"])') || [])]
+      .filter((el) => !el.hidden && !el.disabled && (el.offsetParent === undefined || el.offsetParent !== null));
+    if (!items.length) { usagePop.focus?.(); return; }
+    const i = items.indexOf(document.activeElement);
+    const next = e.shiftKey
+      ? (i <= 0 ? items[items.length - 1] : items[i - 1])
+      : (i < 0 || i >= items.length - 1 ? items[0] : items[i + 1]);
+    next?.focus?.();
+  }
+}, true);
 window.addEventListener('resize', () => { if (usagePop) positionUsagePop(usageAnchor); });
 bus.on('workspace', () => closeUsagePopover());
 bus.on('host', () => closeUsagePopover());

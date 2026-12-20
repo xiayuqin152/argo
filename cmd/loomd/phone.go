@@ -335,6 +335,9 @@ func AdbMain(args []string) error {
 	if f.NArg() > 0 {
 		return macUsageErr("用法：argo adb install [--zip FILE]")
 	}
+	if err := requireOperatorCLI("argo adb install", false, "安装本地 adb 工具属于 write-global，仅允许用户交互终端直接执行（或改用 argo-cli api POST /api/device-tools/update 提交用户审批）"); err != nil {
+		return err
+	}
 	archive := *zip
 	if archive == "" {
 		art, err := adbtools.Spec().ArtifactFor(adbCurrentPlatform())

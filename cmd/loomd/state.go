@@ -54,6 +54,9 @@ func stateCommand(args []string, stdout io.Writer) error {
 		if len(args) != 1 {
 			return usageError(errors.New(stateUsage))
 		}
+		if err := requireOperatorCLI("argo state backup", false, "备份状态目录属于主机运维操作，仅允许用户交互终端直接执行"); err != nil {
+			return err
+		}
 		s, err := statefile.TakeSnapshot(d, statefile.ReasonManual, buildLabel(), false)
 		if err != nil {
 			return err
@@ -74,6 +77,9 @@ func stateCommand(args []string, stdout io.Writer) error {
 		}
 		if f.NArg() != 0 {
 			return usageError(errors.New(stateUsage))
+		}
+		if err := requireOperatorCLI("argo state restore", false, "恢复状态目录属于破坏性运维操作，仅允许用户交互终端直接执行"); err != nil {
+			return err
 		}
 		// Keep both the direct serve and a supervisor in restart backoff
 		// out until the last restored file is in place.

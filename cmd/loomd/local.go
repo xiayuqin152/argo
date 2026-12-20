@@ -581,6 +581,9 @@ const stopUsage = "argo stop [--if-local PORT PID START [SUPERVISOR_PID SUPERVIS
 
 func stopCLI(args []string) error {
 	if len(args) == 0 {
+		if err := requireOperatorCLI("argo stop", false, "停止本地 Argo 服务属于破坏性运维操作，仅允许用户交互终端直接执行"); err != nil {
+			return err
+		}
 		return stopCommand()
 	}
 	if serviceHelpRequested(args, "--if-local") {
@@ -606,6 +609,9 @@ func stopCLI(args []string) error {
 		if err != nil || supervisor <= 0 || supervisorStart == "" {
 			return usage
 		}
+	}
+	if err := requireOperatorCLI("argo stop", false, "停止本地 Argo 服务属于破坏性运维操作，仅允许用户交互终端直接执行"); err != nil {
+		return err
 	}
 
 	launch, err := lockLaunch()

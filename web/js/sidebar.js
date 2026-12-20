@@ -2399,9 +2399,10 @@ export async function openDirectories(ws, { retired = false } = {}) {
   const offUpdated = bus.on('workspace-updated', () => { ws = app.workspaces.find((w) => w.id === ws.id) || ws; paint(); });
   const offNotes = bus.on('self-notes', paint); // a task note's mark (FT44-04)
   const offPrecheck = bus.on('precheck-changed', paint);
+  const offWs = bus.on('workspace', () => ctl?.close(null, { restoreFocus: false }));
   try {
     await modal({ title: `选择工作目录 · ${ws.name}`, body, buttons: [{ label: '关闭', value: null }], init: (c) => { ctl = c; } });
-  } finally { unbindDirIme?.(); offUpdated(); offNotes(); offPrecheck(); }
+  } finally { unbindDirIme?.(); offUpdated(); offNotes(); offPrecheck(); offWs(); }
 }
 
 // Persist one workspace's focused Project directories. Other workspaces keep

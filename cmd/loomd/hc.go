@@ -223,6 +223,9 @@ func requireOperatorCLI(action string, requireDaemon bool, hint string) error {
 		if !requireDaemon && (errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)) {
 			return nil
 		}
+		if !requireDaemon && isUnknownControlMethod(err, "cli.operator") {
+			return requireLegacyOperatorCLI(ctx, action, hint)
+		}
 		var ce *control.Error
 		if errors.As(err, &ce) && hint != "" && !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ECONNREFUSED) && ce.Code == control.CodeFailed {
 			return &control.Error{Msg: ce.Msg + "；" + hint, Code: ce.Code}
@@ -231,6 +234,43 @@ func requireOperatorCLI(action string, requireDaemon bool, hint string) error {
 	}
 	if !res.Operator {
 		return operatorRefusal(fmt.Sprintf("当前调用方无权直接执行 %s", action), hint)
+	}
+	return nil
+}
+
+func isUnknownControlMethod(err error, method string) bool {
+	var ce *control.Error
+	return errors.As(err, &ce) && ce.Code == control.CodeUsage && strings.HasPrefix(ce.Msg, fmt.Sprintf("未知方法 %q", method))
+}
+
+// requireLegacyOperatorCLI falls back to cli.context when an offline-capable
+// operator CLI runs against a pre-v1.0.136 daemon that does not register
+// cli.operator (e.g., during live upgrades via `argo install`, `argo setup`,
+// `argo stop`, or `argo uninstall`). Local CallerIdentityReadOnly has already
+// enforced task/Agent boundaries; cli.context still blocks reparented
+// tasks/runs and external hosted Agents on v1.0.x daemons while allowing
+// upgrades from pre-cli.context daemons (such as 1.0.9 loomd).
+func requireLegacyOperatorCLI(ctx context.Context, action, hint string) error {
+	var legacy struct {
+		Run      string          `json:"run"`
+		Task     string          `json:"task"`
+		External json.RawMessage `json:"external"`
+	}
+	err := control.Call(ctx, "cli.context", nil, &legacy)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) || isUnknownControlMethod(err, "cli.context") {
+			return nil
+		}
+		return err
+	}
+	if legacy.Task != "" {
+		return operatorRefusal(fmt.Sprintf("后台任务 %s 不能直接执行 %s", legacy.Task, action), hint)
+	}
+	if legacy.Run != "" {
+		return operatorRefusal(fmt.Sprintf("Agent %s 不能直接执行 %s", legacy.Run, action), hint)
+	}
+	if trimmed := strings.TrimSpace(string(legacy.External)); trimmed != "" && trimmed != "null" {
+		return operatorRefusal(fmt.Sprintf("外部托管 Agent 会话不能直接执行 %s", action), hint)
 	}
 	return nil
 }

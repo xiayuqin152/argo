@@ -268,6 +268,33 @@ export class RichMarkdownEditor {
         },
       });
     }
+    if (!this.onMenuKeyDown && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this.onMenuKeyDown = (e) => {
+        if (!this.menu || this.isDead() || (this.menuDialog && !this.menuDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || e?.defaultPrevented) return;
+        const imeOwned = typeof isImeOwned === 'function' ? isImeOwned(e) : (e?.isComposing === true || e?.keyCode === 229);
+        if (imeOwned) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeMenu();
+          if (!this.isDead()) this.view.focus();
+          return;
+        }
+        if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (this.slash) {
+            this.closeMenu();
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          if (this.menuCommands.length) {
+            this.menuIndex = (this.menuIndex + (e.shiftKey ? -1 : 1) + this.menuCommands.length) % this.menuCommands.length;
+            this.highlightMenu();
+          }
+        }
+      };
+      document.addEventListener('keydown', this.onMenuKeyDown, true);
+    }
     this.menu.style.left = Math.max(8, Math.min(rect.left, innerWidth - 240)) + 'px';
     this.menu.style.top = Math.max(8, Math.min(rect.bottom + 4, innerHeight - this.menu.offsetHeight - 8)) + 'px';
     this.highlightMenu();
@@ -295,7 +322,7 @@ export class RichMarkdownEditor {
     } else return false;
     e.preventDefault(); e.stopPropagation(); return true;
   }
-  closeMenu() { clearTimeout(this.slashTimer); this.slashTimer = 0; const d = this.menuDialog; this.menuDialog = null; d?.remove(); this.menu?.remove(); this.menu = null; this.slash = null; }
+  closeMenu() { clearTimeout(this.slashTimer); this.slashTimer = 0; const kd = this.onMenuKeyDown; this.onMenuKeyDown = null; if (kd && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') document.removeEventListener('keydown', kd, true); const d = this.menuDialog; this.menuDialog = null; d?.remove(); this.menu?.remove(); this.menu = null; this.slash = null; }
   highlight(query) { if (this.isDead()) return; this.query = query; this.view.updateState(this.view.state); }
   destroy() {
     if (this.destroyed) return;

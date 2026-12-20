@@ -92,6 +92,11 @@ func uninstallCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	if f.NArg() != 0 {
 		return usageError(errors.New("usage: argo uninstall [--dry-run] [--delete-worktrees]"))
 	}
+	if !*dryRun {
+		if err := requireOperatorCLI("argo uninstall", false, "卸载本地 Argo 及删除状态目录属于破坏性操作，仅允许用户交互终端直接执行"); err != nil {
+			return err
+		}
+	}
 	plan, err := planUninstall()
 	if err != nil {
 		return err

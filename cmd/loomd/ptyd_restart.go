@@ -57,6 +57,9 @@ func ptydCLICommand(args []string, stdout io.Writer) error {
 	if f.NArg() != 0 {
 		return usageError(errors.New("unexpected arguments to argo ptyd restart"))
 	}
+	if err := requireOperatorCLI("argo ptyd restart", false, "重启 ptyd 终端守护进程属于破坏性运维操作，仅允许用户交互终端直接执行"); err != nil {
+		return err
+	}
 	selected := *binary
 	if selected == "" {
 		var err error

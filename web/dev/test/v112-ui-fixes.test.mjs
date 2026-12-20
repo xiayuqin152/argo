@@ -199,6 +199,7 @@ test('terminals.js usagePopover: yields Escape to modals/menus/IME/children, gua
   };
   const doc = {
     activeElement: null,
+    getElementById: () => null,
     body: {
       append(el) { el.isConnected = true; },
     },
@@ -246,9 +247,9 @@ test('terminals.js usagePopover: yields Escape to modals/menus/IME/children, gua
   });
   vm.runInContext(`let usagePop = null, usagePane = null, usageAnchor = null;\n${snippet}\nglobalThis.U = { toggleUsagePopover, closeUsagePopover, isOpen: () => !!usagePop };`, ctx);
 
-  // Verify Escape listener is registered in BUBBLE phase, not capture phase!
-  assert.equal((docCapture.get('keydown') || []).length, 0, 'usagePop must not attach capture-phase keydown listener');
-  assert.equal((docBubble.get('keydown') || []).length, 1, 'usagePop attaches bubble-phase keydown listener');
+  // Verify Escape/Tab listener is registered in CAPTURE phase so Escape/Tab never leak into xterm PTY!
+  assert.equal((docCapture.get('keydown') || []).length, 1, 'usagePop attaches capture-phase keydown listener');
+  assert.equal((docBubble.get('keydown') || []).length, 0, 'usagePop must not rely on bubble-phase keydown listener');
 
   const fireEscape = ({ defaultPrevented = false } = {}) => {
     let prevented = defaultPrevented;
@@ -258,7 +259,7 @@ test('terminals.js usagePopover: yields Escape to modals/menus/IME/children, gua
       preventDefault() { prevented = true; },
       stopPropagation() {},
     };
-    for (const fn of docBubble.get('keydown') || []) fn(ev);
+    for (const fn of docCapture.get('keydown') || []) fn(ev);
     return prevented;
   };
 
