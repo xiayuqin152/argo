@@ -1650,6 +1650,20 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 				return fmt.Errorf("task %s is not the latest execution of its family%s", orig.ID, hint)
 			}
 		}
+		if spec.Again != "" && cap.restricted() {
+			orig, err := ReadTask(spec.Again)
+			if err != nil {
+				return err
+			}
+			if err := cap.checkTargetAutonomy("重跑任务", orig); err != nil {
+				return err
+			}
+			for _, r := range familyRounds(tasks, FamilyID(orig)) {
+				if err := cap.checkTargetAutonomy("重跑任务", r); err != nil {
+					return err
+				}
+			}
+		}
 		// Serialize active --check exclusion inside withQueueLock before
 		// creating the task directory: continuations refuse with
 		// ErrCheckRunning (while superseding same-family queued checks only
@@ -1663,6 +1677,28 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 			}
 			if err := supersededChecksQueued(superseded); err != nil {
 				return err
+			}
+			if cap.restricted() && len(superseded) > 0 {
+				action := "重跑任务"
+				if spec.Again == "" {
+					action = "续跑任务"
+				}
+				byID := make(map[string]TaskMeta, len(tasks))
+				for _, item := range tasks {
+					byID[item.ID] = item
+				}
+				for _, sid := range superseded {
+					st, ok := byID[sid]
+					if !ok {
+						st, err = ReadTask(sid)
+						if err != nil {
+							return err
+						}
+					}
+					if err := cap.checkTargetAutonomy(action, st); err != nil {
+						return err
+					}
+				}
 			}
 		} else {
 			checkHoldID = activeCheckForTask(tasks, t)
@@ -1822,10 +1858,19 @@ func recordTaskParent(next *TaskMeta, tasks []TaskMeta, continuation string) err
 			return fmt.Errorf("parent execution %s not found", continuation)
 		}
 		// Authorize this invocation before retaining the original round's
-		// parent and level. A continuation does not change its ancestry.
+		// parent and level. A continuation does not change its ancestry, and a
+		// delegated worker cannot continue an execution at or above its own
+		// level (or an unlevelled execution), which would reset delegation depth
+		// and bypass the L3 ceiling.
 		for _, owner := range owners {
 			if err := taskRunMatches(*orig, owner.task.Run); err != nil {
 				return err
+			}
+			if owner.task.Level != nil && (orig.Level == nil || *orig.Level <= *owner.task.Level) {
+				if orig.Level == nil {
+					return fmt.Errorf("task %s is L%d: cannot continue unlevelled task %s (would bypass L3 delegation limit)", owner.task.ID, *owner.task.Level, orig.ID)
+				}
+				return fmt.Errorf("task %s is L%d: cannot continue L%d task %s (would bypass L3 delegation limit)", owner.task.ID, *owner.task.Level, *orig.Level, orig.ID)
 			}
 		}
 		if lead != "" {
@@ -2047,9 +2092,36 @@ func sendTaskNamed(id, text, question, roundName, executable string, force bool)
 // AgainTask dispatches an existing task's prompt once more, by default on
 // the same role or CLI, in the same directory and team (--again).
 func AgainTask(id string, spec TaskSpec, executable string) (TaskMeta, error) {
+	cap, err := callerTaskCapReadOnly()
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	preOrig, err := ReadTaskReadOnly(id)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	if cap.restricted() {
+		if err := cap.checkTargetAutonomy("重跑任务", preOrig); err != nil {
+			return TaskMeta{}, err
+		}
+		roTasks, err := ListTasksReadOnly()
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		for _, r := range familyRounds(roTasks, FamilyID(preOrig)) {
+			if err := cap.checkTargetAutonomy("重跑任务", r); err != nil {
+				return TaskMeta{}, err
+			}
+		}
+	}
 	orig, err := ReadTask(id)
 	if err != nil {
 		return TaskMeta{}, err
+	}
+	if cap.restricted() {
+		if err := cap.checkTargetAutonomy("重跑任务", orig); err != nil {
+			return TaskMeta{}, err
+		}
 	}
 	if !spec.Handoff {
 		prompt, err := TaskFile(id, "prompt.md")

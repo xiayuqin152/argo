@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -519,6 +520,11 @@ func agentCommand(args []string) error {
 	if _, err := os.Stat(filepath.Join(dir, "manifest.json")); err != nil {
 		return err
 	}
+	terminalID := os.Getenv("LOOM_TERMINAL_ID")
+	rtTerminalID := strings.TrimSpace(terminalID)
+	if rtTerminalID == "" && os.Getenv("ARGO_GO_TEST_OWNER") == "" {
+		rtTerminalID = providers.PeerTerminalScopeID(os.Getpid())
+	}
 	var m model.Manifest
 	var rt model.Runtime
 	if err := store.WithRunLock(run, func() error {
@@ -538,12 +544,17 @@ func agentCommand(args []string) error {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("读取 Agent %s 的 runtime.json 失败：%w", run, err)
 		}
-		rt = model.Runtime{LaunchID: m.LaunchID, PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid()), Started: time.Now().UTC()}
+		rt = model.Runtime{
+			LaunchID:     m.LaunchID,
+			PID:          os.Getpid(),
+			ProcessStart: providers.ProcessStart(os.Getpid()),
+			TerminalID:   rtTerminalID,
+			Started:      time.Now().UTC(),
+		}
 		return store.Write(run, "runtime.json", rt)
 	}); err != nil {
 		return err
 	}
-	terminalID := os.Getenv("LOOM_TERMINAL_ID")
 	if m.InPlace && terminalID != "" {
 		attachCtx, attachCancel := context.WithTimeout(context.Background(), autoManageCallTimeout)
 		_ = control.Call(attachCtx, "terminal.promote.attach", struct {

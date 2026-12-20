@@ -118,6 +118,8 @@ type Server struct {
 	wakeQueueExecutable string                                                    // test hook for task.wake-queue; empty uses install-resolved daemon executable
 	quickFiles       quickListCache                                               // mode=quick file lists, per workspace root
 	completeCache    completeListCache                                            // @ autocomplete file lists, bounded short-TTL cache
+	replySuggestMu   sync.Mutex
+	replySuggestions *providers.Predictor // Tier 2 model-predicted post-turn reply suggestions
 	uploadSweeper    sync.Once
 	StartupWarnings  []statefile.Warning
 	// RaceUsage reads a race member's session usage (FT56-04); nil leaves
@@ -602,7 +604,7 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	}
 	timing = timing.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{timing: timing, ctx: ctx, cancel: cancel, Token: token, BrowserSessions: auth.MemorySessions(token), WS: ws, PTY: pty, Web: web, Exe: exe, Started: time.Now(), RG: FindRG, index: idx, static: static, extras: extras, Native: NewCodexDeliverer(), quick: quick}
+	s := &Server{timing: timing, ctx: ctx, cancel: cancel, Token: token, BrowserSessions: auth.MemorySessions(token), WS: ws, PTY: pty, Web: web, Exe: exe, Started: time.Now(), RG: FindRG, index: idx, static: static, extras: extras, Native: NewCodexDeliverer(), quick: quick, replySuggestions: providers.NewPredictor(nil)}
 	for _, ex := range extras {
 		if rs, ok := ex.(*restore.Service); ok {
 			s.ReopenAgentFreshModel = rs.ReopenFreshModel

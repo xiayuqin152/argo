@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"loom"
+	"loom/internal/agent/providers"
 	"loom/internal/auth"
 	"loom/internal/binname"
 	"loom/internal/control"
@@ -127,7 +128,19 @@ func serveCommand(args []string) error {
 	if err := requireOperatorCLIWithTargets("argo serve", false, "启动本地 Argo 服务属于高权限运维操作，仅允许用户交互终端直接执行", o.tokenFile); err != nil {
 		return err
 	}
-	o, err = resolveServeOptions(o)
+	return runServeOptions(o)
+}
+
+func runServeArgs(args []string) error {
+	o, err := parseServeArgs(args)
+	if err != nil {
+		return err
+	}
+	return runServeOptions(o)
+}
+
+func runServeOptions(o serveOptions) error {
+	o, err := resolveServeOptions(o)
 	if err != nil {
 		return err
 	}
@@ -268,6 +281,9 @@ func ptydClient(exe string) (*ptyd.Client, error) {
 }
 
 func serve(o serveOptions, token string, parent supervisorInfo) error {
+	// Ignore the daemon's own inherited outer terminal scope (matching
+	// control_gate.go's inheritedDaemonScope) once operator auth has passed.
+	providers.IgnoreInheritedTermScope()
 	supervisor := parent.pid
 	if supervisor != 0 {
 		// Started by the supervisor with loomd.log as stdout/stderr: keep

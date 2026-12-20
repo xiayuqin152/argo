@@ -293,7 +293,11 @@ type Runtime struct {
 	LaunchID     string     `json:"launch_id,omitempty"`
 	PID          int        `json:"pid"`
 	ProcessStart string     `json:"process_start_ticks,omitempty"`
-	Started      time.Time  `json:"started"`
+	// TerminalID records the ptyd terminal hosting this wrapper so terminal
+	// scope checks keep enforcing the run's autonomy cap and team identity
+	// even after _agent exits or execs the fallback shell.
+	TerminalID string     `json:"terminal_id,omitempty"`
+	Started    time.Time  `json:"started"`
 	Exited       *time.Time `json:"exited,omitempty"`
 	ExitCode     *int       `json:"exit_code,omitempty"`
 	Error        string     `json:"error,omitempty"`

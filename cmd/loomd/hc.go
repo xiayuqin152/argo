@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/user"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -17,6 +20,7 @@ import (
 	"loom/internal/control"
 	"loom/internal/herdrcore"
 	"loom/internal/paths"
+	"loom/internal/procid"
 )
 
 const hcHelp = `Usage:
@@ -311,8 +315,20 @@ func resolvePathParentDir(p string) string {
 	return filepath.Dir(canonicalStatePath(abs))
 }
 
+var (
+	operatorGOOS      = runtime.GOOS
+	operatorLookupUID = user.LookupId
+)
+
+func operatorTestIsolated() bool {
+	return os.Getenv("ARGO_GO_TEST_OWNER") != "" ||
+		os.Getenv("ARGO_GO_TEST_SCOPE") != "" ||
+		os.Getenv("LOOM_TEST_HOME") != "" ||
+		os.Getenv("LOOM_TEST_ISOLATED_CHILD") == "1"
+}
+
 func operatorCandidateStateDirs(stateDir string, targetPaths ...string) []string {
-	dirs := make([]string, 0, 2+len(targetPaths))
+	dirs := make([]string, 0, 8+len(targetPaths)*2)
 	seen := make(map[string]bool)
 	add := func(dir string) {
 		if dir == "" {
@@ -326,6 +342,84 @@ func operatorCandidateStateDirs(stateDir string, targetPaths ...string) []string
 		seen[key] = true
 		dirs = append(dirs, clean)
 	}
+	addHome := func(home string) {
+		home = strings.TrimSpace(home)
+		if home == "" || !filepath.IsAbs(home) {
+			return
+		}
+		cleanHome := filepath.Clean(home)
+		add(filepath.Join(cleanHome, ".local", "state", "loom"))
+		if operatorGOOS == "darwin" {
+			add(filepath.Join(cleanHome, "Library", "Application Support", "Argo", "runtime", "state", "loom"))
+		}
+	}
+	const macRuntimeSuffix = "/Library/Application Support/Argo/runtime"
+	addSiblingFromPath := func(raw string, isFile bool) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || !filepath.IsAbs(raw) {
+			return
+		}
+		clean := filepath.Clean(raw)
+		candidates := []string{clean}
+		if resolved := canonicalStatePath(clean); resolved != "" && resolved != clean {
+			candidates = append(candidates, resolved)
+		}
+		if isFile {
+			if link, err := os.Readlink(clean); err == nil && link != "" {
+				if !filepath.IsAbs(link) {
+					link = filepath.Join(filepath.Dir(clean), link)
+				}
+				if c := canonicalStatePath(link); c != "" {
+					candidates = append(candidates, c)
+				}
+			}
+		}
+		for _, cand := range candidates {
+			cur := cand
+			if isFile {
+				cur = filepath.Dir(cand)
+			}
+			for depth := 0; depth < 6 && cur != "" && cur != string(filepath.Separator); depth++ {
+				slash := filepath.ToSlash(cur)
+				if strings.HasSuffix(slash, macRuntimeSuffix) {
+					add(filepath.Join(cur, "state", "loom"))
+					if homePart := strings.TrimSuffix(slash, macRuntimeSuffix); homePart != "" {
+						addHome(filepath.FromSlash(homePart))
+					}
+				}
+				base := filepath.Base(cur)
+				parent := filepath.Dir(cur)
+				switch base {
+				case ".local":
+					add(filepath.Join(cur, "state", "loom"))
+					if parent != cur {
+						addHome(parent)
+					}
+				case ".config", ".cache":
+					if parent != cur {
+						addHome(parent)
+					}
+				case "bin", "config", "data", "cache", "share":
+					if parent != cur {
+						add(filepath.Join(parent, "state", "loom"))
+						add(filepath.Join(parent, ".local", "state", "loom"))
+						if filepath.Base(parent) == ".local" {
+							addHome(filepath.Dir(parent))
+						}
+					}
+				}
+				if depth == 0 && parent != cur {
+					add(filepath.Join(parent, "state", "loom"))
+					add(filepath.Join(parent, ".local", "state", "loom"))
+				}
+				if parent == cur {
+					break
+				}
+				cur = parent
+			}
+		}
+	}
+
 	add(stateDir)
 	for _, name := range []string{"token", "loomd.pid", "ptyd-v1.sock", "workspaces.json", "supervise"} {
 		p := filepath.Join(stateDir, name)
@@ -339,11 +433,76 @@ func operatorCandidateStateDirs(stateDir string, targetPaths ...string) []string
 		}
 		if abs, err := filepath.Abs(tp); err == nil {
 			add(filepath.Dir(abs))
+			addSiblingFromPath(abs, true)
 		}
 		add(resolvePathParentDir(tp))
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" && filepath.IsAbs(home) {
-		add(filepath.Join(home, ".local", "state", "loom"))
+		addHome(home)
+	}
+	for _, key := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" && filepath.IsAbs(v) {
+			addSiblingFromPath(v, false)
+		}
+	}
+
+	// Walk non-boundary ancestor processes to recover the real state directory
+	// even if a caller forged both HOME and XDG_STATE_HOME in its own env.
+	testOwner := os.Getenv("ARGO_GO_TEST_OWNER")
+	testScope := os.Getenv("ARGO_GO_TEST_SCOPE")
+	testHome := os.Getenv("LOOM_TEST_HOME")
+	inTest := operatorTestIsolated()
+	uid := uint32(os.Getuid())
+	pid := os.Getppid()
+	for n := 0; pid > 1 && n < 64; n++ {
+		info, ok := procid.Stat(pid)
+		if !ok || info.UID != uid {
+			break
+		}
+		env, ok := procid.Env(pid, info.Start,
+			"XDG_STATE_HOME", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+			"ARGO_GO_TEST_OWNER", "ARGO_GO_TEST_SCOPE", "LOOM_TEST_HOME",
+		)
+		if !ok {
+			if inTest || info.PPID <= 1 || info.PPID == pid {
+				break
+			}
+			pid = info.PPID
+			continue
+		}
+		if testOwner != "" && env["ARGO_GO_TEST_OWNER"] != testOwner {
+			break
+		}
+		if testScope != "" && env["ARGO_GO_TEST_SCOPE"] != testScope {
+			break
+		}
+		if testHome != "" && env["LOOM_TEST_HOME"] != testHome {
+			break
+		}
+		if inTest && testOwner == "" && testScope == "" && testHome == "" {
+			break
+		}
+		if xdg := strings.TrimSpace(env["XDG_STATE_HOME"]); xdg != "" && filepath.IsAbs(xdg) {
+			add(filepath.Join(xdg, "loom"))
+		}
+		if h := strings.TrimSpace(env["HOME"]); h != "" && filepath.IsAbs(h) {
+			addHome(h)
+		}
+		for _, key := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"} {
+			if v := strings.TrimSpace(env[key]); v != "" && filepath.IsAbs(v) {
+				addSiblingFromPath(v, false)
+			}
+		}
+		if info.PPID <= 1 || info.PPID == pid {
+			break
+		}
+		pid = info.PPID
+	}
+
+	if !inTest {
+		if u, err := operatorLookupUID(strconv.Itoa(os.Getuid())); err == nil && u != nil && u.HomeDir != "" && filepath.IsAbs(u.HomeDir) {
+			addHome(u.HomeDir)
+		}
 	}
 	return dirs
 }

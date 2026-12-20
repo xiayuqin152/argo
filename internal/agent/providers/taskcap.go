@@ -1,6 +1,8 @@
 package providers
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -1772,13 +1774,130 @@ func agentRunFromPeer(peer int, readOnly bool) (string, error) {
 	return runs[0], nil
 }
 
-// agentRunsFromPeer returns all verified live interactive Agent runs in peer's
-// ancestry (and, for reparented interactive Agents, in peer's argo-term-*/
-// loom-term-* systemd scope) ordered nearest-first. Any nested `_agent` wrapper
-// argv is rejected as ambiguous, and any single `_agent` wrapper must match
-// both a readable manifest and a live runtime PID/ProcessStart (preserving
-// two-pass runtime publication recovery and damaged non-wrapper outer run
-// semantics).
+type termScopeManifestInfo struct {
+	found         bool
+	livePlainUser bool
+	runs          []string
+}
+
+func parseTermManifestAgentRun(raw json.RawMessage, label, termID string) (string, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false, nil
+	}
+	var meta struct {
+		Run string `json:"run"`
+	}
+	if err := json.Unmarshal(trimmed, &meta); err != nil {
+		return "", true, fmt.Errorf("解析终端 %s 的 %s 元数据失败：%w", termID, label, err)
+	}
+	run := strings.TrimSpace(meta.Run)
+	if run == "" {
+		return "", true, fmt.Errorf("终端 %s 的 %s 元数据缺少 run 标识", termID, label)
+	}
+	return run, true, nil
+}
+
+// readTermScopeManifest inspects <state>/ptyd-v1-terminals.json for termID to
+// recover any live Agent or released EndedAgent bound to an argo-term-*/
+// loom-term-* scope (even after _agent has exited or exec'd /bin/sh), and to
+// determine whether termID has a live plain-user-terminal record.
+func readTermScopeManifest(termID string) (termScopeManifestInfo, error) {
+	if termID == "" {
+		return termScopeManifestInfo{}, nil
+	}
+	stateDir, err := paths.StateDir()
+	if err != nil {
+		return termScopeManifestInfo{}, fmt.Errorf("读取终端状态目录失败：%w", err)
+	}
+	path := filepath.Join(stateDir, "ptyd-v1-terminals.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return termScopeManifestInfo{}, nil
+		}
+		return termScopeManifestInfo{}, fmt.Errorf("读取终端状态清单失败：%w", err)
+	}
+	var doc struct {
+		PID       int `json:"pid"`
+		Terminals []struct {
+			ID         string          `json:"id"`
+			Agent      json.RawMessage `json:"agent,omitempty"`
+			EndedAgent json.RawMessage `json:"endedAgent,omitempty"`
+		} `json:"terminals"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return termScopeManifestInfo{}, fmt.Errorf("解析终端状态清单失败：%w", err)
+	}
+	for _, entry := range doc.Terminals {
+		if entry.ID != termID {
+			continue
+		}
+		info := termScopeManifestInfo{found: true}
+		agentRun, hasAgent, err := parseTermManifestAgentRun(entry.Agent, "Agent", termID)
+		if err != nil {
+			return termScopeManifestInfo{}, err
+		}
+		if hasAgent {
+			info.runs = appendUniqueStr(info.runs, agentRun)
+		}
+		endedRun, hasEnded, err := parseTermManifestAgentRun(entry.EndedAgent, "EndedAgent", termID)
+		if err != nil {
+			return termScopeManifestInfo{}, err
+		}
+		if hasEnded {
+			info.runs = appendUniqueStr(info.runs, endedRun)
+		}
+		if !hasAgent && !hasEnded && doc.PID > 0 && taskProcessAlive(doc.PID) {
+			info.livePlainUser = true
+		}
+		return info, nil
+	}
+	return termScopeManifestInfo{}, nil
+}
+
+// isVerifiedOwnTaskRunner reports whether peer itself is a kernel-verified live
+// `task _run|_check|_mutate` runner whose PID/Start matches meta.json in this
+// state directory, outside any task worker cgroup and carrying no LOOM_TASK_ID
+// or LOOM_RUN_ID claims. On hosts without systemd-run, detached task runners
+// stay in their originating shell's terminal scope after reparenting; when that
+// scope is not bound to any Agent run, a verified runner must remain operable.
+func isVerifiedOwnTaskRunner(peer int, self procid.Info) bool {
+	if peer <= 1 || self.PID != peer || self.Start == "" {
+		return false
+	}
+	taskID, ok := taskRunnerArgv(self.Argv)
+	if !ok || !validTaskDirID(taskID) {
+		return false
+	}
+	if cgroupTask(peer) != "" {
+		return false
+	}
+	env, ok := procid.Env(peer, self.Start, envTaskID, "LOOM_RUN_ID")
+	if !ok || env[envTaskID] != "" || env["LOOM_RUN_ID"] != "" {
+		return false
+	}
+	meta, err := ReadTaskReadOnly(taskID)
+	if err != nil || meta.ID != taskID {
+		return false
+	}
+	if meta.RunnerPID == peer && meta.RunnerStart != "" && meta.RunnerStart == self.Start {
+		return true
+	}
+	if meta.Mutation != nil && meta.Mutation.RunnerPID == peer && meta.Mutation.RunnerStart != "" && meta.Mutation.RunnerStart == self.Start {
+		return true
+	}
+	return false
+}
+
+// agentRunsFromPeer returns all verified interactive Agent runs bound to peer's
+// ancestry and, when peer is inside an argo-term-<termID>.scope /
+// loom-term-<termID>.scope, any live scope wrapper, <state>/ptyd-v1-terminals.json
+// Agent/EndedAgent record, or sessions/<run>/runtime.json TerminalID bound to
+// <termID> (ordered nearest-first). Any nested `_agent` wrapper argv is rejected
+// as ambiguous, any single `_agent` wrapper must match both a readable manifest
+// and a live runtime PID/ProcessStart, and orphaned peers in a terminal scope
+// without a live plain-user-terminal record fail closed.
 func agentRunsFromPeer(peer int, readOnly bool) ([]string, error) {
 	ancestors, err := callerAncestors(peer)
 	if err != nil {
@@ -1799,6 +1918,8 @@ func agentRunsFromPeer(peer int, readOnly bool) ([]string, error) {
 			wrapperHits = append(wrapperHits, agentWrapperHit{run: run, distance: distance, pid: p.PID, start: p.Start})
 		}
 	}
+	termUnit := cgroupTermUnit(peer)
+	termID, inTermScope := termScopeID(termUnit)
 	scopeCandidates := collectTermScopeCandidates(peer, byPID)
 	var scopeByPID map[int]procid.Info
 	if len(scopeCandidates) > 0 {
@@ -1827,6 +1948,13 @@ func agentRunsFromPeer(peer int, readOnly bool) ([]string, error) {
 		}
 		return nil, fmt.Errorf("ambiguous nested Agent wrappers in caller ancestry: %s", strings.Join(names, ", "))
 	}
+	var termManifest termScopeManifestInfo
+	if inTermScope {
+		termManifest, err = readTermScopeManifest(termID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	list, manifest := store.ListChecked, store.Manifest
 	if readOnly {
 		list, manifest = store.ListReadOnly, store.ManifestReadOnly
@@ -1835,7 +1963,8 @@ func agentRunsFromPeer(peer int, readOnly bool) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取 Agent caller 列表：%w", err)
 	}
-	nearest := maxAncestors + 1
+	const termRecordDistance = maxAncestors + 1
+	nearest := termRecordDistance + 1
 	matchedByRun := map[string]int{}
 	recordMatch := func(run string, distance int) {
 		if prev, ok := matchedByRun[run]; !ok || distance < prev {
@@ -1846,7 +1975,7 @@ func agentRunsFromPeer(peer int, readOnly bool) ([]string, error) {
 		}
 	}
 	var failed error
-	failureDistance := maxAncestors + 1
+	failureDistance := termRecordDistance + 1
 	refuse := func(distance int, err error) {
 		if distance < failureDistance {
 			failed, failureDistance = err, distance
@@ -1854,25 +1983,43 @@ func agentRunsFromPeer(peer int, readOnly bool) ([]string, error) {
 	}
 	for _, c := range broken {
 		rt, err := readWrapperProcessCached(c.Run)
-		if err != nil || !rt.alive() {
+		if err != nil {
 			continue
 		}
-		if distance, owned := byPID[rt.PID]; owned && ancestors[distance].Start == rt.ProcessStart {
-			refuse(distance, c)
-		} else if info, inScope := scopeByPID[rt.PID]; inScope && info.Start == rt.ProcessStart {
-			refuse(maxAncestors, c)
+		if rt.alive() {
+			if distance, owned := byPID[rt.PID]; owned && ancestors[distance].Start == rt.ProcessStart {
+				refuse(distance, c)
+			} else if info, inScope := scopeByPID[rt.PID]; inScope && info.Start == rt.ProcessStart {
+				refuse(maxAncestors, c)
+			}
+		}
+		if inTermScope && rt.TerminalID == termID {
+			refuse(termRecordDistance, c)
 		}
 	}
 	for _, m := range runs {
 		rt, err := readWrapperProcessCached(m.ID)
-		if err != nil || !rt.alive() {
-			continue // checked below if this run is named by an ancestor or scope wrapper
+		if err != nil {
+			continue // checked below if this run is named by an ancestor, scope wrapper, or terminal manifest
 		}
-		if distance, owned := byPID[rt.PID]; owned && ancestors[distance].Start == rt.ProcessStart {
-			recordMatch(m.ID, distance)
-		} else if info, inScope := scopeByPID[rt.PID]; inScope && info.Start == rt.ProcessStart {
-			recordMatch(m.ID, maxAncestors)
+		if rt.alive() {
+			if distance, owned := byPID[rt.PID]; owned && ancestors[distance].Start == rt.ProcessStart {
+				recordMatch(m.ID, distance)
+				continue
+			} else if info, inScope := scopeByPID[rt.PID]; inScope && info.Start == rt.ProcessStart {
+				recordMatch(m.ID, maxAncestors)
+				continue
+			}
 		}
+		if inTermScope && rt.TerminalID == termID {
+			recordMatch(m.ID, termRecordDistance)
+		}
+	}
+	for _, runID := range termManifest.runs {
+		if _, err := manifest(runID); err != nil {
+			return nil, fmt.Errorf("读取终端 %s 关联的 Agent %s：%w", termID, runID, err)
+		}
+		recordMatch(runID, termRecordDistance)
 	}
 	var wrapperFailed error
 	for _, h := range wrapperHits {
@@ -1896,6 +2043,10 @@ func agentRunsFromPeer(peer int, readOnly bool) ([]string, error) {
 		return nil, failed
 	}
 	if len(matchedByRun) == 0 {
+		if inTermScope && isOrphanedChain(ancestors) && !termManifest.livePlainUser &&
+			(len(ancestors) == 0 || !isVerifiedOwnTaskRunner(peer, ancestors[0])) {
+			return nil, fmt.Errorf("孤立终端进程（%s）无法核验所属终端与权限", termUnit)
+		}
 		return nil, nil
 	}
 	matches := make([]peerAgentRun, 0, len(matchedByRun))

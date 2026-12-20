@@ -103,9 +103,9 @@ func TestTaskContinuationAuthorizesCallerBeforePreservingHierarchy(t *testing.T)
 		return
 	}
 	taskTestEnvironment(t)
-	level, originalParent := 2, "original-parent"
-	caller := TaskMeta{ID: "caller", Run: "team-a", Level: &level, Status: TaskRunning, PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid())}
-	original := TaskMeta{ID: "original", Run: "team-b", ParentTaskID: &originalParent, Level: &level}
+	callerLevel, origLevel, originalParent := 1, 2, "original-parent"
+	caller := TaskMeta{ID: "caller", Run: "team-a", Level: &callerLevel, Status: TaskRunning, PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid())}
+	original := TaskMeta{ID: "original", Run: "team-b", ParentTaskID: &originalParent, Level: &origLevel}
 	next := TaskMeta{Run: original.Run}
 	if err := recordTaskParent(&next, []TaskMeta{caller, original}, original.ID); err == nil || !strings.Contains(err.Error(), "belongs to run") {
 		t.Fatalf("cross-team continuation bypassed caller verification: %+v %v", next, err)
@@ -113,6 +113,12 @@ func TestTaskContinuationAuthorizesCallerBeforePreservingHierarchy(t *testing.T)
 	original.Run = caller.Run
 	if err := recordTaskParent(&next, []TaskMeta{caller, original}, original.ID); err != nil || next.ParentTaskID != original.ParentTaskID || next.Level != original.Level || next.Run != original.Run {
 		t.Fatalf("authorized continuation changed recorded hierarchy: %+v %v", next, err)
+	}
+	// Continuing an execution at or above the caller's own level (or unlevelled)
+	// would reset delegation depth and must be rejected.
+	callerLevel = 2
+	if err := recordTaskParent(&next, []TaskMeta{caller, original}, original.ID); err == nil || !strings.Contains(err.Error(), "L3 delegation limit") {
+		t.Fatalf("L2 continuing L2 bypassed L3 delegation ceiling: %+v %v", next, err)
 	}
 	caller.Level = nil
 	next = TaskMeta{}

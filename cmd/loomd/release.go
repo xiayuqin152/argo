@@ -114,7 +114,7 @@ func installCommand(args []string, stdout io.Writer) error {
 	if f.NArg() > 0 {
 		return usageError(errors.New("usage: argo install [--link PATH] [--confirm-terminals CODE] [--json]"))
 	}
-	if err := requireOperatorCLI("argo install", false, "安装或切换本地 Argo 二进制属于全局主机操作，仅允许用户交互终端直接执行"); err != nil {
+	if err := requireOperatorCLIWithTargets("argo install", false, "安装或切换本地 Argo 二进制属于全局主机操作，仅允许用户交互终端直接执行", *link); err != nil {
 		return err
 	}
 	if err := admitUpgrade(localTarget(), *confirm); err != nil {
