@@ -10,8 +10,9 @@
 .tab .plan-chip { margin: 0 2px 0 0; }
 .list-row .plan-chip { margin-left: 4px; }
 
-.plan-pop { position: fixed; z-index: 850; width: min(320px, calc(100vw - 16px)); max-height: min(50vh, 360px); overflow-y: auto; box-sizing: border-box; padding: 6px 4px 6px;
+.plan-pop { position: fixed; z-index: 1000; width: min(320px, calc(100vw - 16px)); max-height: min(50vh, 360px); overflow-y: auto; box-sizing: border-box; padding: 6px 4px 6px;
   background: var(--popover); color: var(--foreground); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-floating); font-size: var(--fs-md); }
+.plan-pop:has(~ .backdrop), .plan-pop:has(~ .usage-backdrop), .plan-pop:has(~ .monitor-backdrop) { z-index: 850; }
 .plan-pop:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -2px; }
 .plan-pop .pp-head { display: flex; align-items: baseline; gap: 8px; padding: 2px 8px 6px; border-bottom: 1px solid var(--border); margin-bottom: 4px; }
 .plan-pop .pp-head b { font-size: var(--fs-md); }
