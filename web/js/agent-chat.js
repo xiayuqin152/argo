@@ -915,7 +915,7 @@ export class AgentChat {
       }, () => {});
     }
     this.onVisibility = () => {
-      if (document.hidden) { this.cancelGhostProbe({ clearState: false }); this.closeSlashMenu?.(); this.closeEffortPopover?.(false); if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      if (document.hidden) { if (this.localQueueTimer && typeof clearTimeout === 'function') { clearTimeout(this.localQueueTimer); this.localQueueTimer = 0; } this.cancelGhostProbe({ clearState: false }); this.closeSlashMenu?.(); this.closeEffortPopover?.(false); if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
       else {
         if (this.active && this.visible) {
           this.p.restoreTerminalFocusReport?.();
@@ -4516,23 +4516,29 @@ export class AgentChat {
       } else {
         pending.boundaryOffset = 0;
       }
-      result = await deliverMessage({
-        terminal: this.p.id,
-        run: runForSend || undefined,
-        hostID,
-        ...(identity ? { target: identity } : {}),
-        text,
-        ...(images.length ? { images } : {}),
-        submit: true,
-        source: 'chat',
-        when: mode,
-        focus: false,
-        notify: false,
-        attempt: pending.id,
-        waitLink: LINK_WAIT_MS,
-        valid: () => this.canRetry(pending),
-        onDispatch: () => { dispatched = true; pending.dispatched = true; if (runForSend) this.cancelQueueRead(); },
-      });
+      const hasEarlierLocalQueued = !runForSend
+        && sendEngine === 'claude'
+        && !this.supportsTerminalSuggestion()
+        && (!!this.localQueueDispatching || this.pending.slice(0, this.pending.indexOf(pending)).some((it) => it?.kind === 'local-queued' && this.canRetry(it)));
+      result = hasEarlierLocalQueued
+        ? { ok: false, notSent: true, code: 'guard', error: '终端输入框里有你还没发出的内容，消息没有发送' }
+        : await deliverMessage({
+          terminal: this.p.id,
+          run: runForSend || undefined,
+          hostID,
+          ...(identity ? { target: identity } : {}),
+          text,
+          ...(images.length ? { images } : {}),
+          submit: true,
+          source: 'chat',
+          when: mode,
+          focus: false,
+          notify: false,
+          attempt: pending.id,
+          waitLink: LINK_WAIT_MS,
+          valid: () => this.canRetry(pending),
+          onDispatch: () => { dispatched = true; pending.dispatched = true; if (runForSend) this.cancelQueueRead(); },
+        });
     } catch (e) {
       result = dispatched && !e.notSent
         ? { ok: true, unknown: true }
@@ -4670,8 +4676,9 @@ export class AgentChat {
     }
     this.reconcilePending(this.windowPage?.items);
     this.renderPending();
+    if (pending.kind === 'local-queued') void this.flushLocalQueuedUnmanaged();
     if (wasHistory) {
-      if (result.ok && this.canRetry(pending)) {
+      if ((result.ok || pending.kind === 'local-queued') && this.canRetry(pending)) {
         this.userScrollUntil = 0;
         this.userScrollAwayUntil = 0;
         this.pendingScrollRestore = null;
@@ -6830,8 +6837,9 @@ export class AgentChat {
       && (it.kind === 'delivered' || it.kind === 'steered' || it.kind === 'local-queued' || it.kind === 'sending')
       && this.canRetry(it));
   }
-  async flushLocalQueuedUnmanaged(card = this.currentCard()) {
+  async flushLocalQueuedUnmanaged(card = this.currentCard(), { fromTimer = false } = {}) {
     if (this.disposed || this.localQueueDispatching || (this.sending?.size > 0) || !Array.isArray(this.pending)) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
     const it = this.pending.find((p) => p?.kind === 'local-queued');
     if (!it) return;
     if (this.isDead() || !this.canRetry(it)) {
@@ -6840,20 +6848,24 @@ export class AgentChat {
       it.failed = this.isDead() ? '当前 CLI 已退出，排队消息未发送' : '当前会话已切换，排队消息未发送';
       delete it.localQueuePayload;
       this.renderPending();
-      return this.flushLocalQueuedUnmanaged(card);
+      return this.flushLocalQueuedUnmanaged(card, { fromTimer });
     }
+    const payload = it.localQueuePayload;
+    if (!payload || typeof deliverMessage !== 'function') return;
+    const targetHost = payload.hostID || this.p?.hostID;
+    if (targetHost && activeHostID() !== targetHost) return;
     const stillWorking = card?.state === 'working';
     if (stillWorking && this.hasEarlierInFlightUnmanaged(it)) {
       if (this.canPoll()) this.schedulePoll();
       return;
     }
+    if (stillWorking && this.localQueueTimer && !fromTimer) return;
     if (this.localQueueTimer && typeof clearTimeout === 'function') {
       clearTimeout(this.localQueueTimer);
       this.localQueueTimer = 0;
     }
-    const payload = it.localQueuePayload;
-    if (!payload || typeof deliverMessage !== 'function') return;
     this.localQueueDispatching = it;
+    this.sending?.add?.(it);
     it.status = '正在发送排队消息…';
     this.renderPending();
     let dispatched = false;
@@ -6863,6 +6875,9 @@ export class AgentChat {
         const boundary = await this.api.terminalChat(this.p.id, { identity: 1 });
         if (!this.pending.includes(it) || !this.canRetry(it)) {
           throw Object.assign(new Error('当前会话已切换，消息未发送'), { notSent: true, code: 'session_changed' });
+        }
+        if (targetHost && activeHostID() !== targetHost) {
+          throw Object.assign(new Error('已切离目标主机'), { notSent: true, code: 'host_switched' });
         }
         this.applyLifecycle(boundary);
         if (this.isDead()) {
@@ -6888,17 +6903,24 @@ export class AgentChat {
         notify: false,
         attempt: it.id,
         waitLink: LINK_WAIT_MS,
-        valid: () => !this.disposed && this.pending.includes(it) && this.canRetry(it),
+        valid: () => !this.disposed && this.pending.includes(it) && this.canRetry(it) && (!targetHost || activeHostID() === targetHost),
         onDispatch: () => { dispatched = true; },
       });
     } catch (e) {
       res = dispatched && !e.notSent
         ? { ok: true, unknown: true }
-        : { ok: false, notSent: true, error: e.message, ...(e.code ? { code: e.code } : {}) };
+        : { ok: false, notSent: true, error: e.message, ...(e.code ? { code: e.code } : {}), ...(e.cancelled ? { cancelled: true } : {}) };
     } finally {
+      this.sending?.delete?.(it);
       if (this.localQueueDispatching === it) this.localQueueDispatching = null;
     }
     if (this.disposed || !this.pending.includes(it)) return;
+    // Defer rather than fail if the user switched hosts mid-flight before dispatch!
+    if (!dispatched && res.notSent && (res.code === 'host_switched' || res.cancelled || (targetHost && activeHostID() !== targetHost))) {
+      it.status = '已排队 · 等待切回该主机后自动发送';
+      this.renderPending();
+      return;
+    }
     if (!res.ok && !res.notSent) res = { ...res, ok: true, unknown: true };
     if (res.ok) {
       delete it.localQueuePayload;
@@ -6912,6 +6934,7 @@ export class AgentChat {
       this.reconcilePending(this.windowPage?.items);
       this.renderPending();
       this.poll();
+      void this.flushLocalQueuedUnmanaged();
       return;
     }
     const errText = typeof normalizeDeliveryError === 'function'
@@ -6925,7 +6948,7 @@ export class AgentChat {
       if (typeof setTimeout === 'function') {
         this.localQueueTimer = setTimeout(() => {
           this.localQueueTimer = 0;
-          void this.flushLocalQueuedUnmanaged();
+          void this.flushLocalQueuedUnmanaged(this.currentCard(), { fromTimer: true });
         }, 1200 * it.localQueueRetries);
       }
       return;

@@ -93,24 +93,32 @@ export function createChatStatusFloat(chat) {
   el.addEventListener?.('pointerup', endDrag);
   el.addEventListener?.('pointercancel', endDrag);
 
+  let unsubFloating = null;
   function syncSubscription() {
     if (activeCount > 0) {
       if (!unsubPanel && typeof bus?.on === 'function') {
         unsubPanel = bus.on('right-panel', () => paint());
       }
-    } else if (unsubPanel) {
-      unsubPanel();
-      unsubPanel = null;
+      if (!unsubFloating && typeof bus?.on === 'function') {
+        unsubFloating = bus.on('floating-terminal', () => paint());
+      }
+    } else {
+      if (unsubPanel) { unsubPanel(); unsubPanel = null; }
+      if (unsubFloating) { unsubFloating(); unsubFloating = null; }
     }
   }
 
-  function paint() {
+  function computeOwnerMode(countOverride = activeCount) {
     const panelMode = typeof rightPanel === 'function' ? rightPanel() : 'none';
-    const owner = resolveStatusOwnerMode(panelMode, {
-      activeCount,
+    return resolveStatusOwnerMode(panelMode, {
+      activeCount: countOverride,
       floatingPane: !!chat?.p?.floating,
       focusReading: !!chat?.navigation?.focusReading,
     });
+  }
+
+  function paint() {
+    const owner = computeOwnerMode(activeCount);
     const show = owner === 'float';
     el.hidden = !show;
     if (!show) return;
@@ -128,6 +136,7 @@ export function createChatStatusFloat(chat) {
 
   return {
     el,
+    ownerMode: computeOwnerMode,
     update({ count = 0, currentTitle = '' } = {}) {
       activeCount = count > 0 ? count : 0;
       headline = String(currentTitle || '').trim();
@@ -139,6 +148,8 @@ export function createChatStatusFloat(chat) {
     dispose() {
       unsubPanel?.();
       unsubPanel = null;
+      unsubFloating?.();
+      unsubFloating = null;
       el.remove?.();
     },
   };

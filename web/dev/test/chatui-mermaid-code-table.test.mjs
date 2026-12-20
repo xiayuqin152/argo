@@ -9,6 +9,7 @@ import {
   resolveTableColumnAlignments,
   isBoldSummaryRow,
   sanitizeMermaidSVG,
+  namespaceMermaidSVGIds,
 } from '../../js/chat-code-model.js';
 import { resolveContextRingModel, resolveEffortBadge, resolveStatusOwnerMode } from '../../js/chat-composer-status-model.js';
 import { webQuote } from '../../js/quote-model.js';
@@ -60,13 +61,23 @@ test('resolveTableColumnAlignments honors explicit GFM alignment first and auto-
   assert.equal(isBoldSummaryRow(tbl.rows, 2), true);
 });
 
-test('sanitizeMermaidSVG strips scripts, inline event handlers, and javascript: hrefs while keeping valid SVG', () => {
-  const dirty = '<svg viewBox="0 0 100 50" onload="evil()"><script>alert(1)</script><a href="javascript:alert(2)"><rect width="10" height="10" onclick="bad()"/></a></svg>';
+test('sanitizeMermaidSVG strips scripts, slash-delimited handlers, foreignObject/links, unsafe hrefs, and trailing HTML while preserving internal #fragment refs', () => {
+  const dirty = '<svg/onload=evil() viewBox="0 0 100 50"><defs><marker id="m1"></marker></defs><script >alert(1)</script ><foreignObject><iframe src="https://evil.example"></iframe></foreignObject><a href="&#106;avascript:alert(2)"><rect width="10" height="10" onclick=bad() style="position:fixed;fill:red"/></a><use href="#m1"/><use href="data:image/svg+xml;base64,PHN2Zz4="/></svg>';
   const clean = sanitizeMermaidSVG(dirty);
   assert.ok(clean.startsWith('<svg'));
-  assert.doesNotMatch(clean, /<script/i);
+  assert.doesNotMatch(clean, /<script|<foreignObject|<iframe|<a\b/i);
   assert.doesNotMatch(clean, /\bonload=|\bonclick=/i);
-  assert.doesNotMatch(clean, /javascript:/i);
+  assert.doesNotMatch(clean, /javascript:|data:image|position\s*:\s*fixed/i);
+  assert.match(clean, /href="#m1"/);
+
+  // Trailing HTML after </svg> is rejected outright.
+  assert.equal(sanitizeMermaidSVG('<svg></svg><img src=x onerror=alert(1)>'), '');
+
+  // namespaceMermaidSVGIds suffixes internal IDs and url(#...)/href="#..." references together.
+  const ns = namespaceMermaidSVGIds('<svg><defs><marker id="arr"></marker></defs><path marker-end="url(#arr)"/><use href="#arr"/></svg>', 'zoom-1');
+  assert.match(ns, /id="arr-zoom-1"/);
+  assert.match(ns, /url\(#arr-zoom-1\)/);
+  assert.match(ns, /href="#arr-zoom-1"/);
 });
 
 test('resolveContextRingModel & resolveEffortBadge use real usage/effort without faking defaults and distinguish standard vs ultra tones', () => {

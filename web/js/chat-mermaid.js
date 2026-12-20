@@ -6,7 +6,7 @@ import { modal } from './ui.js';
 import { copyText } from './clipboard.js';
 import { clientFor, pageHostID } from './host-client.js';
 import { ensureMediaKey, mediaURL } from './page-key.js';
-import { sanitizeMermaidSVG } from './chat-code-model.js';
+import { sanitizeMermaidSVG, namespaceMermaidSVGIds } from './chat-code-model.js';
 
 const SVG_CACHE_MAX = 64;
 const svgCache = new Map(); // "${theme}\0${source}" -> sanitized SVG string
@@ -68,6 +68,28 @@ export function loadMermaidLibrary() {
   return mermaidLoadPromise;
 }
 
+let zoomModalSeq = 0;
+
+function mountSanitizedSVG(container, rawSvg) {
+  const clean = sanitizeMermaidSVG(rawSvg);
+  if (!clean) {
+    container.replaceChildren?.();
+    return false;
+  }
+  if (typeof DOMParser === 'function' && typeof document !== 'undefined' && typeof document.importNode === 'function') {
+    const doc = new DOMParser().parseFromString(clean, 'image/svg+xml');
+    const root = doc?.documentElement;
+    if (!root || root.tagName?.toLowerCase() !== 'svg' || doc.querySelector?.('parsererror')) {
+      container.replaceChildren?.();
+      return false;
+    }
+    container.replaceChildren(document.importNode(root, true));
+    return true;
+  }
+  container.innerHTML = clean;
+  return true;
+}
+
 export async function renderMermaidSVG(text, theme = isDarkTheme() ? 'dark' : 'default') {
   const cached = getCachedSVG(theme, text);
   if (cached) return cached;
@@ -80,8 +102,12 @@ export async function renderMermaidSVG(text, theme = isDarkTheme() ? 'dark' : 'd
       startOnLoad: false,
       securityLevel: 'strict',
       suppressErrorRendering: true,
+      htmlLabels: false,
+      flowchart: { htmlLabels: false },
+      class: { htmlLabels: false },
+      state: { htmlLabels: false },
       theme,
-      secure: ['secure', 'securityLevel', 'startOnLoad', 'suppressErrorRendering', 'maxTextSize', 'maxEdges'],
+      secure: ['secure', 'securityLevel', 'startOnLoad', 'suppressErrorRendering', 'maxTextSize', 'maxEdges', 'htmlLabels'],
     });
     const out = await lib.render(`argo-chat-mmd-${++mermaidSeq}`, text);
     const clean = sanitizeMermaidSVG(out?.svg || '');
@@ -155,7 +181,7 @@ export function openMermaidZoomModal({ text, svg, initialViewState }) {
   };
   const scaleReadout = h('span.sv-mmd-scale', '100%');
   const canvas = h('div.sv-mmd-zoom-canvas');
-  canvas.innerHTML = svg;
+  mountSanitizedSVG(canvas, namespaceMermaidSVGIds(svg, `zoom-${++zoomModalSeq}`));
   const stage = h('div.sv-mmd-zoom-stage', canvas);
   const sourcePre = h('pre.sv-mmd-zoom-source', { hidden: true }, h('code', text));
   const controls = bindPanZoomStage(stage, canvas, viewState, (pct) => { scaleReadout.textContent = `${pct}%`; });
@@ -272,9 +298,8 @@ export function renderChatMermaidBlock(b, { copyValue, flashMdCopied } = {}) {
 
   const theme = isDarkTheme() ? 'dark' : 'default';
   const syncHit = getCachedSVG(theme, text);
-  if (syncHit) {
+  if (syncHit && mountSanitizedSVG(diagramHost, syncHit)) {
     currentSVG = syncHit;
-    diagramHost.innerHTML = syncHit;
     zoomBtn.hidden = false;
     return wrap;
   }
@@ -283,8 +308,8 @@ export function renderChatMermaidBlock(b, { copyValue, flashMdCopied } = {}) {
   diagramHost.hidden = true;
   sourcePre.hidden = false;
   void renderMermaidSVG(text, theme).then((svg) => {
+    if (!mountSanitizedSVG(diagramHost, svg)) throw new Error('图表 SVG 校验未通过');
     currentSVG = svg;
-    diagramHost.innerHTML = svg;
     errNote.hidden = true;
     zoomBtn.hidden = false;
     if (mode === 'diagram') {

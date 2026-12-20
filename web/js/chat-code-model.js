@@ -104,12 +104,137 @@ export function isBoldSummaryRow(rows, rowIndex) {
   return nonEmpty > 0;
 }
 
-// Defense-in-depth sanitizer over Mermaid's strict SVG output.
+const FORBIDDEN_SVG_TAGS = new Set([
+  'script', 'foreignobject', 'iframe', 'frame', 'frameset', 'object', 'embed',
+  'applet', 'form', 'input', 'button', 'select', 'textarea', 'option', 'a',
+  'audio', 'video', 'source', 'link', 'meta', 'base', 'set', 'animate',
+  'animatemotion', 'animatetransform', 'discard', 'handler', 'listener',
+]);
+
+function cleanSvgStyleText(css) {
+  return String(css || '')
+    .replace(/@import\b[^;{}]*(?:;|$)/gi, '')
+    .replace(/expression\s*\([^)]*\)/gi, '')
+    .replace(/javascript\s*:/gi, '')
+    .replace(/url\s*\(\s*(?!['"]?#)[^)]*\)/gi, '')
+    .replace(/position\s*:\s*fixed\b/gi, 'position: static');
+}
+
+function isSafeSvgFragmentRef(val) {
+  const s = String(val || '').trim();
+  return /^#[A-Za-z0-9_.:-]+$/.test(s);
+}
+
+function sanitizeSvgStringFallback(src) {
+  // Enforce a single outer <svg ...>...</svg> root with no trailing markup.
+  const openMatch = /^<svg(?=[\s/>])/i.exec(src);
+  if (!openMatch) return '';
+  const closeMatch = /<\/svg\s*>$/i.exec(src);
+  if (!closeMatch) return '';
+  // Reject multiple </svg> closes that could hide trailing HTML in the middle.
+  const withoutLastClose = src.slice(0, closeMatch.index);
+  if (/<\/svg\b/i.test(withoutLastClose)) return '';
+
+  // Strip forbidden paired and standalone elements.
+  let out = src.replace(/<!--[\s\S]*?-->/g, '');
+  const forbiddenAlt = [...FORBIDDEN_SVG_TAGS].join('|');
+  const pairedRe = new RegExp(`<(${forbiddenAlt})(?=[\\s/>])[\\s\\S]*?<\\/\\1\\s*>`, 'gi');
+  const singleRe = new RegExp(`<(?:${forbiddenAlt})(?=[\\s/>])[^>]*\\/?>`, 'gi');
+  let prev;
+  do {
+    prev = out;
+    out = out.replace(pairedRe, '').replace(singleRe, '');
+  } while (out !== prev);
+
+  // Sanitize <style> contents.
+  out = out.replace(/(<style(?=[\s>])[^>]*>)([\s\S]*?)(<\/style\s*>)/gi, (_, open, css, close) => `${open}${cleanSvgStyleText(css)}${close}`);
+
+  // Sanitize attributes on every remaining opening/self-closing tag.
+  out = out.replace(/<([A-Za-z_:][\w:.-]*)((?:[\s/]+[^>]*)?)>/g, (full, tag, rawAttrs) => {
+    const lowerTag = tag.toLowerCase();
+    if (FORBIDDEN_SVG_TAGS.has(lowerTag)) return '';
+    const selfClosing = /\/\s*$/.test(rawAttrs);
+    const attrBody = selfClosing ? rawAttrs.replace(/\/\s*$/, '') : rawAttrs;
+    const kept = [];
+    const attrRe = /([A-Za-z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+)))?/g;
+    for (const m of attrBody.matchAll(attrRe)) {
+      const name = m[1];
+      const lower = name.toLowerCase();
+      const rawVal = m[2] ?? m[3] ?? m[4] ?? '';
+      if (lower.startsWith('on') || lower === 'srcdoc' || lower === 'formaction' || lower === 'ping' || lower === 'autofocus') continue;
+      if (lower === 'href' || lower === 'xlink:href' || lower === 'src') {
+        if (!isSafeSvgFragmentRef(rawVal)) continue;
+        kept.push(`${name}="${rawVal.trim()}"`);
+        continue;
+      }
+      if (lower === 'style') {
+        const cleaned = cleanSvgStyleText(rawVal).replace(/"/g, "'");
+        kept.push(`style="${cleaned}"`);
+        continue;
+      }
+      const escaped = String(rawVal).replace(/"/g, '&quot;');
+      kept.push(m[2] !== undefined || m[3] !== undefined || m[4] !== undefined ? `${name}="${escaped}"` : name);
+    }
+    return `<${tag}${kept.length ? ' ' + kept.join(' ') : ''}${selfClosing ? '/>' : '>'}`;
+  });
+
+  return out.startsWith('<svg') ? out : '';
+}
+
+// Strict DOM-based + fallback SVG sanitizer for Mermaid output.
 export function sanitizeMermaidSVG(rawSvg) {
   const src = String(rawSvg || '').trim();
-  if (!src.startsWith('<svg')) return '';
-  return src
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(?:href|xlink:href)\s*=\s*(?:"\s*(?:javascript:|data:text\/html)[^"]*"|'\s*(?:javascript:|data:text\/html)[^']*')/gi, '');
+  if (!/^<svg(?=[\s/>])/i.test(src)) return '';
+
+  if (typeof DOMParser === 'function' && typeof XMLSerializer === 'function') {
+    try {
+      const doc = new DOMParser().parseFromString(src, 'image/svg+xml');
+      const root = doc?.documentElement;
+      if (!root || root.tagName?.toLowerCase() !== 'svg' || doc.querySelector?.('parsererror')) return '';
+      const els = [root, ...Array.from(root.querySelectorAll('*'))];
+      for (const el of els) {
+        const tag = (el.localName || el.tagName || '').toLowerCase();
+        if (FORBIDDEN_SVG_TAGS.has(tag)) {
+          el.remove();
+          continue;
+        }
+        if (tag === 'style') {
+          el.textContent = cleanSvgStyleText(el.textContent);
+        }
+        for (const attr of Array.from(el.attributes || [])) {
+          const lower = attr.name.toLowerCase();
+          if (lower.startsWith('on') || lower === 'srcdoc' || lower === 'formaction' || lower === 'ping' || lower === 'autofocus') {
+            el.removeAttribute(attr.name);
+            continue;
+          }
+          if (lower === 'href' || lower === 'xlink:href' || lower === 'src') {
+            if (!isSafeSvgFragmentRef(attr.value)) el.removeAttribute(attr.name);
+            continue;
+          }
+          if (lower === 'style') {
+            el.setAttribute('style', cleanSvgStyleText(attr.value));
+          }
+        }
+      }
+      return new XMLSerializer().serializeToString(root);
+    } catch {
+      return '';
+    }
+  }
+
+  return sanitizeSvgStringFallback(src);
+}
+
+// Suffix internal SVG IDs and #fragment references so enlarged modal clones
+// never collide with inline diagram marker/gradient/clipPath IDs.
+export function namespaceMermaidSVGIds(svg, suffix) {
+  const clean = sanitizeMermaidSVG(svg);
+  if (!clean || !suffix) return clean;
+  const ids = new Set();
+  for (const m of clean.matchAll(/\bid="([A-Za-z0-9_.:-]+)"/g)) ids.add(m[1]);
+  if (!ids.size) return clean;
+  return clean
+    .replace(/\bid="([A-Za-z0-9_.:-]+)"/g, (full, id) => (ids.has(id) ? `id="${id}-${suffix}"` : full))
+    .replace(/url\((['"]?)#([A-Za-z0-9_.:-]+)\1\)/g, (full, q, id) => (ids.has(id) ? `url(${q}#${id}-${suffix}${q})` : full))
+    .replace(/\b(href|xlink:href)="#([A-Za-z0-9_.:-]+)"/g, (full, attr, id) => (ids.has(id) ? `${attr}="#${id}-${suffix}"` : full));
 }

@@ -366,8 +366,19 @@ export class ChatNavigation {
     if (!query) return;
     const root = node.querySelector('.sv-text');
     if (!root) return;
+    const shouldSkipText = (t) => {
+      for (let cur = t?.parentNode; cur && cur !== root; cur = cur.parentNode) {
+        if (cur.hidden) return true;
+        const tag = String(cur.tagName || cur.localName || '').toLowerCase();
+        if (tag === 'svg' || tag === 'style' || tag === 'script') return true;
+        if (cur.classList?.contains?.('sv-mermaid-diagram') || cur.classList?.contains?.('sv-code-head')) return true;
+      }
+      return false;
+    };
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), texts = [];
-    while (walker.nextNode()) texts.push(walker.currentNode);
+    while (walker.nextNode()) {
+      if (!shouldSkipText(walker.currentNode)) texts.push(walker.currentNode);
+    }
     for (const text of texts) if (text.nodeValue.toLowerCase().includes(query.toLowerCase())) {
       const nodes = markedText(text.nodeValue, query);
       for (const el of nodes) if (typeof el !== 'string') el.dataset.chatFind = '';

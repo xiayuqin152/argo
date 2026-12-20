@@ -920,6 +920,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 [data-workspace-mode="session"] .agent-chat:not(.chat-wide) { --chat-width: 900px; }
 [data-chat-width="compact"] .agent-chat:not(.chat-wide) { --chat-width: 780px; }
 [data-chat-width="wide"] .agent-chat:not(.chat-wide) { --chat-width: 1080px; }
+:root .agent-chat.chat-focus-reading { --chat-width: 740px; }
 [data-workspace-mode="session"] .agent-chat { font-size: var(--fs-reading); }
 /* Size the column inside the scrollport. The space a window reserves for
    its scroll bar varies with OS preferences and must not eat into the text. */
@@ -1132,6 +1133,10 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   & .chat-effort:disabled { opacity: 1; cursor: default; }
   & .chat-effort:disabled .i:last-child { display: none; }
   & .chat-access[data-level="full"] { color: var(--status-bad); }
+  & .chat-effort[data-tone="standard"] { color: color-mix(in srgb, var(--data-1) 85%, var(--foreground)); }
+  & .chat-effort[data-tone="ultra"] { color: var(--hl-kw); background: color-mix(in srgb, var(--hl-kw) 10%, transparent); }
+  & .chat-context-ring[data-tone="warn"] { color: var(--status-warn); }
+  & .chat-context-ring[data-tone="danger"] { color: var(--status-bad); }
   & :is(.btn.chat-send, .chat-stop-action) {
     width: 32px;
     height: 32px;
