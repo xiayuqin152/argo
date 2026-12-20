@@ -411,8 +411,10 @@ func dimRowsOf(emu *termvt.Emulator, cols, rows int) []int {
 			}
 			break
 		}
+		hasPrompt := false
 		if x < w {
 			if c := emu.CellAt(x, y); c != nil && (c.Content == "❯" || c.Content == "›") {
+				hasPrompt = true
 				x += max(c.Width, 1)
 				for x < w {
 					sc := emu.CellAt(x, y)
@@ -444,18 +446,28 @@ func dimRowsOf(emu *termvt.Emulator, cols, rows int) []int {
 		}
 		visible := 0
 		allFaint := true
+		firstCellReverse := false
+		remainingAllFaint := true
 		for ; x < endX; x++ {
 			c := emu.CellAt(x, y)
 			if c == nil || c.Width <= 0 || isDimSpaceCell(c.Content) {
 				continue
 			}
 			visible++
-			if c.Style.Attrs&uv.AttrFaint == 0 {
+			faint := c.Style.Attrs&uv.AttrFaint != 0
+			if !faint {
 				allFaint = false
+			}
+			if visible == 1 {
+				firstCellReverse = c.Style.Attrs&uv.AttrReverse != 0
+			} else if !faint {
+				remainingAllFaint = false
+			}
+			if !allFaint && !(hasPrompt && firstCellReverse && remainingAllFaint) {
 				break
 			}
 		}
-		if visible > 0 && allFaint {
+		if visible > 0 && (allFaint || (hasPrompt && visible >= 2 && firstCellReverse && remainingAllFaint)) {
 			dimRows = append(dimRows, y)
 		}
 	}
@@ -507,7 +519,7 @@ func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) 
 	}
 
 	dirty := initModes&altModes != 0 || initModes&modeBit(7) == 0
-	faint := false
+	var dimAttrs uint8
 	// After any resize (minCut > 0) or vertical/erase/scroll op, the cursor may
 	// sit above pre-existing non-blank rows (or be clamped onto an occupied row),
 	// so rows \r\n boundaries only guarantee 1 scroll; 2*rows-1 consecutive
@@ -561,7 +573,7 @@ func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) 
 		if b == '\r' {
 			if i+1 < n && data[i+1] == '\n' {
 				i += 2
-				if !dirty && !faint && i > minCut {
+				if !dirty && dimAttrs == 0 && i > minCut {
 					ring[ringCount%rows] = i
 					ringCount++
 				}
@@ -614,7 +626,7 @@ func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) 
 			// RIS: full terminal reset clears all persistent state and scrollback.
 			i += 2
 			dirty = false
-			faint = false
+			dimAttrs = 0
 			sawRIS = true
 			lastRIS = i
 			ringCount = 0
@@ -667,8 +679,8 @@ func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) 
 			if priv == 0 && !hasInter {
 				switch final {
 				case 'm':
-					// SGR: track AttrFaint so every recorded cut starts with faint off.
-					faint = sgrUpdateFaint(data[paramStart:j], faint)
+					// SGR: track AttrFaint and AttrReverse so every recorded cut starts clean.
+					dimAttrs = sgrUpdateDimAttrs(data[paramStart:j], dimAttrs)
 				case 'C', 'D', 'G', '`', 'a', 'K', 'X', '@', 'P', 'I', 'Z', 'c', 'n':
 					// Horizontal/query-only: no persistent state, no vertical move.
 				case 'A', 'B', 'E', 'F', 'H', 'f', 'd', 'e', 'J', 'L', 'M', 'S', 'T':
@@ -797,23 +809,36 @@ func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) 
 	return finish()
 }
 
+const dimTrackedAttrs = uv.AttrFaint | uv.AttrReverse
+
 // sgrUpdateFaint returns the updated uv.AttrFaint state after applying an SGR
 // CSI sequence with raw parameter bytes (everything between "\x1b[" and "m")
 // to a pen whose current faint state is faint.
+func sgrUpdateFaint(raw []byte, faint bool) bool {
+	var attrs uint8
+	if faint {
+		attrs = uv.AttrFaint
+	}
+	return sgrUpdateDimAttrs(raw, attrs)&uv.AttrFaint != 0
+}
+
+// sgrUpdateDimAttrs returns the updated dimTrackedAttrs (uv.AttrFaint |
+// uv.AttrReverse) after applying an SGR CSI sequence with raw parameter bytes
+// (everything between "\x1b[" and "m").
 //
 // The empty and single-parameter fast paths allocate nothing. Multi-parameter
 // sequences mirror ansi.Parser (MaxParamsSize == 32) into a stack-allocated
 // [32]ansi.Param and delegate to uv.ReadStyle so subparameters (4:0, 4:2,
 // 38:2::r:g:b), extended colors (38;5;n, 38;2;r;g;b), trailing separators, and
 // >32-parameter truncation match vt.Emulator identically.
-func sgrUpdateFaint(raw []byte, faint bool) bool {
+func sgrUpdateDimAttrs(raw []byte, attrs uint8) uint8 {
 	if len(raw) == 0 {
-		return false
+		return 0
 	}
 	val := 0
 	for _, b := range raw {
 		if b < '0' || b > '9' {
-			return sgrUpdateFaintMulti(raw, faint)
+			return sgrUpdateDimAttrsMulti(raw, attrs)
 		}
 		if val == ansiparser.MissingParam {
 			val = 0
@@ -821,16 +846,23 @@ func sgrUpdateFaint(raw []byte, faint bool) bool {
 		val = val*10 + int(b-'0')
 	}
 	p := val & ansiparser.ParamMask
-	if p == 0 || p == 22 || p == ansiparser.MissingParam {
-		return false
+	switch p {
+	case 0, ansiparser.MissingParam:
+		return 0
+	case 2:
+		return attrs | uv.AttrFaint
+	case 7:
+		return attrs | uv.AttrReverse
+	case 22:
+		return attrs &^ uv.AttrFaint
+	case 27:
+		return attrs &^ uv.AttrReverse
+	default:
+		return attrs
 	}
-	if p == 2 {
-		return true
-	}
-	return faint
 }
 
-func sgrUpdateFaintMulti(raw []byte, faint bool) bool {
+func sgrUpdateDimAttrsMulti(raw []byte, attrs uint8) uint8 {
 	var params [ansiparser.MaxParamsSize]ansi.Param
 	params[0] = ansiparser.MissingParam
 	n := 0
@@ -859,11 +891,9 @@ func sgrUpdateFaintMulti(raw []byte, faint bool) bool {
 	}
 
 	var pen uv.Style
-	if faint {
-		pen.Attrs = uv.AttrFaint
-	}
+	pen.Attrs = attrs & dimTrackedAttrs
 	uv.ReadStyle(params[:n], &pen)
-	return pen.Attrs&uv.AttrFaint != 0
+	return pen.Attrs & dimTrackedAttrs
 }
 
 // releaseScreenEmulator drops the live VT emulator (e.g. after readLoop exits)

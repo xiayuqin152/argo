@@ -1492,3 +1492,206 @@ func composerDraft(engine string, lines []string, x, y int, cursorHidden bool, d
 	}
 	return true
 }
+
+const maxPromptSuggestionRunes = 200
+
+var staticPromptPlaceholderPrefixes = []string{
+	`try "`,
+	`try “`,
+	`try '`,
+	`try ‘`,
+	"press up to edit queued messages",
+	"press enter to edit",
+	"taking your message back",
+	"message @",
+	"type your message",
+	"write a message",
+	"ask anything",
+	"ask claude",
+	"ask codex",
+	"? for shortcuts",
+	"tab to accept",
+	"↵ send",
+	"⏎ send",
+	"enter to send",
+	"esc to cancel",
+	"esc to interrupt",
+}
+
+var trailingPromptHints = []string{
+	"tab to accept · ↵ send",
+	"tab to accept · ⏎ send",
+	"tab to accept · enter to send",
+	"tab to accept",
+	"↵ send",
+	"⏎ send",
+	"enter to send",
+}
+
+// PromptSuggestion extracts a dim ghost prompt suggestion from an idle, empty
+// Claude Code or Codex input box, returning "" when no dynamic suggestion is
+// shown, the box contains a user draft, a turn/dialog is active, or the ghost
+// text is a static non-suggestion placeholder.
+func PromptSuggestion(engine string, lines []string, dimRows []int) string {
+	var (
+		resolvedEngine string
+		marker         string
+		prompt, end    int
+		ok             bool
+	)
+	switch engine {
+	case "claude", "":
+		if !ClaudeInputBoxEmptyWithDim(lines, dimRows) {
+			return ""
+		}
+		prompt, end, ok = claudeInputBoxBounds(lines)
+		resolvedEngine, marker = "claude", "❯"
+	case "codex":
+		if !CodexInputBoxEmptyWithDim(lines, dimRows) {
+			return ""
+		}
+		prompt, end, ok = codexInputBoxBounds(lines)
+		resolvedEngine, marker = "codex", "›"
+	default:
+		return ""
+	}
+	if !ok || !slices.Contains(dimRows, prompt) {
+		return ""
+	}
+	if ComposerBusy(resolvedEngine, lines) {
+		return ""
+	}
+	_, afterPrompt, found := strings.Cut(lines[prompt], marker)
+	if !found {
+		return ""
+	}
+	joined := stripTrailingPromptHint(stripSuggestionRowBorders(afterPrompt, false))
+	for i := prompt + 1; i < end; i++ {
+		if !slices.Contains(dimRows, i) {
+			continue
+		}
+		chunk := stripTrailingPromptHint(stripSuggestionRowBorders(lines[i], true))
+		if chunk == "" {
+			continue
+		}
+		joined = joinWrappedSuggestion(joined, chunk)
+	}
+	text := collapseSuggestionWhitespace(joined)
+	if text == "" || utf8.RuneCountInString(text) > maxPromptSuggestionRunes {
+		return ""
+	}
+	if isStaticPromptPlaceholder(text) {
+		return ""
+	}
+	return text
+}
+
+func stripSuggestionRowBorders(s string, stripLeading bool) string {
+	s = strings.TrimSpace(s)
+	if stripLeading {
+		if strings.HasPrefix(s, "│") {
+			s = strings.TrimSpace(strings.TrimPrefix(s, "│"))
+		} else if strings.HasPrefix(s, "┃") {
+			s = strings.TrimSpace(strings.TrimPrefix(s, "┃"))
+		}
+	}
+	if strings.HasSuffix(s, "│") {
+		s = strings.TrimSpace(strings.TrimSuffix(s, "│"))
+	} else if strings.HasSuffix(s, "┃") {
+		s = strings.TrimSpace(strings.TrimSuffix(s, "┃"))
+	}
+	return s
+}
+
+func hasSuffixFoldASCII(s, lowerSuffix string) bool {
+	if len(s) < len(lowerSuffix) {
+		return false
+	}
+	off := len(s) - len(lowerSuffix)
+	for i := 0; i < len(lowerSuffix); i++ {
+		if toLowerASCII(s[off+i]) != lowerSuffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func stripTrailingPromptHint(s string) string {
+	s = strings.TrimSpace(s)
+	for s != "" {
+		matched := ""
+		for _, hint := range trailingPromptHints {
+			if hasSuffixFoldASCII(s, hint) {
+				matched = hint
+				break
+			}
+		}
+		if matched == "" {
+			return s
+		}
+		prefix := s[:len(s)-len(matched)]
+		if prefix == "" {
+			return ""
+		}
+		spaces := 0
+		i := len(prefix)
+		for i > 0 {
+			r, size := utf8.DecodeLastRuneInString(prefix[:i])
+			if r != ' ' && r != ' ' {
+				break
+			}
+			spaces++
+			i -= size
+		}
+		if spaces < 2 {
+			return s
+		}
+		s = strings.TrimSpace(prefix[:i])
+	}
+	return ""
+}
+
+func joinWrappedSuggestion(prev, next string) string {
+	if prev == "" {
+		return next
+	}
+	if next == "" {
+		return prev
+	}
+	lastRune, _ := utf8.DecodeLastRuneInString(prev)
+	firstRune, _ := utf8.DecodeRuneInString(next)
+	if lastRune == '-' || lastRune == '/' || runeVisualWidth(lastRune) == 2 || runeVisualWidth(firstRune) == 2 {
+		return prev + next
+	}
+	return prev + " " + next
+}
+
+func collapseSuggestionWhitespace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := false
+	for _, r := range strings.TrimSpace(s) {
+		if unicode.IsSpace(r) {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		inSpace = false
+	}
+	return b.String()
+}
+
+func isStaticPromptPlaceholder(text string) bool {
+	if isCodexEmptyPlaceholder(text) {
+		return true
+	}
+	for _, prefix := range staticPromptPlaceholderPrefixes {
+		if hasPrefixFoldASCII(text, prefix) {
+			return true
+		}
+	}
+	return false
+}

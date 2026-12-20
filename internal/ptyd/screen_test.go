@@ -808,13 +808,104 @@ func TestSGRUpdateFaintMatchesEmulator(t *testing.T) {
 	}
 
 	// Verify empty and single-parameter fast paths allocate nothing.
-	for _, sample := range [][]byte{nil, []byte("0"), []byte("2"), []byte("22"), []byte("32")} {
+	for _, sample := range [][]byte{nil, []byte("0"), []byte("2"), []byte("7"), []byte("22"), []byte("27"), []byte("32")} {
 		allocs := testing.AllocsPerRun(100, func() {
 			_ = sgrUpdateFaint(sample, false)
 			_ = sgrUpdateFaint(sample, true)
+			_ = sgrUpdateDimAttrs(sample, 0)
+			_ = sgrUpdateDimAttrs(sample, dimTrackedAttrs)
 		})
 		if allocs != 0 {
-			t.Fatalf("sgrUpdateFaint(%q) allocated %.2f times/op, want 0", sample, allocs)
+			t.Fatalf("sgrUpdateFaint/sgrUpdateDimAttrs(%q) allocated %.2f times/op, want 0", sample, allocs)
 		}
 	}
+}
+
+func TestDimRowsFocusedSoftwareCursorGhostSuggestion(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		row         string
+		wantDimRows []int
+	}{
+		{
+			name:        "unfocused_cjk_ghost_text",
+			row:         "❯ \x1b[2m推送并合并 PR\x1b[22m",
+			wantDimRows: []int{0},
+		},
+		{
+			name:        "focused_cjk_software_cursor_ghost_text",
+			row:         "❯ \x1b[7m推\x1b[27m\x1b[2m送并合并 PR\x1b[22m",
+			wantDimRows: []int{0},
+		},
+		{
+			name:        "focused_ascii_software_cursor_ghost_text",
+			row:         "❯ \x1b[7mR\x1b[27m\x1b[2mun tests\x1b[22m",
+			wantDimRows: []int{0},
+		},
+		{
+			name:        "focused_codex_software_cursor_ghost_text",
+			row:         "› \x1b[7mR\x1b[27m\x1b[2mun tests\x1b[22m",
+			wantDimRows: []int{0},
+		},
+		{
+			name:        "focused_bordered_claude_ghost_text",
+			row:         "│ ❯ \x1b[7m推\x1b[27m\x1b[2m送 PR\x1b[22m │",
+			wantDimRows: []int{0},
+		},
+		{
+			name:        "real_user_text_with_block_cursor_not_dim",
+			row:         "❯ \x1b[7mR\x1b[27mun tests",
+			wantDimRows: nil,
+		},
+		{
+			name:        "single_reverse_ascii_cell_not_dim",
+			row:         "❯ \x1b[7ma\x1b[27m",
+			wantDimRows: nil,
+		},
+		{
+			name:        "single_reverse_cjk_cell_not_dim",
+			row:         "❯ \x1b[7m推\x1b[27m",
+			wantDimRows: nil,
+		},
+		{
+			name:        "focused_reverse_plus_mixed_non_faint_tail_not_dim",
+			row:         "❯ \x1b[7mR\x1b[27m\x1b[2mun \x1b[22mtests",
+			wantDimRows: nil,
+		},
+		{
+			name:        "non_prompt_row_with_reverse_plus_faint_not_dim",
+			row:         "  \x1b[7mR\x1b[27m\x1b[2mun tests\x1b[22m",
+			wantDimRows: nil,
+		},
+		{
+			name:        "empty_prompt_with_reverse_space_cursor_not_dim",
+			row:         "❯ \x1b[7m \x1b[27m",
+			wantDimRows: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := RenderScreen([]byte(tc.row), 80, 4)
+			if !slices.Equal(sc.DimRows, tc.wantDimRows) {
+				t.Fatalf("DimRows = %v, want %v (lines=%q)", sc.DimRows, tc.wantDimRows, sc.Lines)
+			}
+		})
+	}
+
+	// Persistent SGR 7 across scrolling lines must preserve full-replay parity.
+	t.Run("persistent_reverse_fast_forward_parity", func(t *testing.T) {
+		payload := []byte("\x1b[7m" + strings.Repeat("scroll\r\n", 20) + "❯ R\x1b[27m\x1b[2mun tests\x1b[22m")
+		cut, _ := fastForwardScrollingTail(payload, defaultModes, 6, 0)
+		if cut != 0 {
+			t.Fatalf("expected persistent SGR 7 not to fast-forward, got cut=%d", cut)
+		}
+		want := renderFullReference(payload, 40, 6)
+		got := RenderScreen(payload, 40, 6)
+		assertScreenEqual(t, "persistent_reverse_fast_forward_parity", got, want)
+		if !slices.Equal(got.DimRows, []int{5}) {
+			t.Fatalf("DimRows = %v, want [5]", got.DimRows)
+		}
+	})
 }
