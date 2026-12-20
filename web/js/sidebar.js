@@ -1869,7 +1869,7 @@ function agentMenu(x, y, ws, item, title) {
     ...(answerable(card) ? answerMenuItems({ run: item.run, hostID: ws.hostID || activeHostID(), ws: ws.id, crossWorkspace: ws.id !== app.wsId, terminal: item.terminalId, ctx: item.context }) : []),
     { label: '重命名…', icon: 'edit', onClick: () => renameAgentRow(item, card, title) },
     // UN-L: the row's plan chip is not a Tab stop; this is its keyboard way in.
-    plan ? { label: `查看计划（${chipText(plan)}）`, icon: 'task', onClick: () => openPlan(['row:' + item.run], () => liveCard(item.run)?.plan) } : null,
+    plan ? { label: `查看计划（${chipText(plan)}）`, icon: 'task', onClick: () => openPlan(['row:' + item.run], () => liveCard(item.run)?.plan, { fallbackAnchor: () => document.querySelector(`.t-row[data-ws="${CSS.escape(ws.id)}"][data-id="${CSS.escape('agent:' + item.terminalId)}"]`) }) } : null,
     { label: '复制标题', icon: 'copy', onClick: () => copy(title, '已复制标题') },
     ...(item.managed ? ['-', ...agentNotifyItems(item.run, ws.id, { hostID: ws.hostID || activeHostID(), card })] : []),
     ...(item.managed ? ['-', ...agentBudgetItems(item.run, { x, y, hostID: ws.hostID || activeHostID(), ws: ws.id, card })] : []),
