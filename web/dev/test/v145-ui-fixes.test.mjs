@@ -256,7 +256,7 @@ test('trackFields dynamically respects [data-draft="off"] toggled on receipt con
 
 test('Round 33 Web fixes (#6-#9) and DECSET 1004 FocusOut suppression contracts', () => {
   assert.match(readJS('api.js'), /terminalSuggestion:\s*\(id,\s*signal\s*=\s*null\)\s*=>\s*req\('GET',\s*`\/api\/terminals\/\$\{enc\(id\)\}\/suggestion`/);
-  assert.match(readJS('terminals.js'), /if\s*\(d\s*===\s*'\\x1b\[O'\s*&&\s*this\.chat\?\.active/);
+  assert.match(readJS('terminals.js'), /if\s*\(d\s*===\s*'\\x1b\[O'[\s\S]{0,160}this\.chat\?\.active/);
   assert.match(readJS('terminals.js'), /bus\.emit\('terminal-disposed',\s*\{\s*hostID:\s*this\.hostID,\s*id:\s*this\.id,\s*closed,\s*dropDraft\s*\}\)/);
   assert.match(readJS('delivery.js'), /bus\.on\('terminal-disposed',\s*\(\{\s*hostID,\s*id,\s*closed\s*=\s*false,\s*dropDraft\s*=\s*false\s*\}\s*=\s*\{\}\)/);
   assert.match(readJS('delivery.js'), /if\s*\(!dropDraft\)\s*\{\s*try\s*\{\s*c\.saveClosedDraft\(\);/);

@@ -418,8 +418,8 @@ export class AgentChat {
     this.stuck = true;
     this.start = this.end = 0;
     this.mode = 'latest';
-    this.terminalBtn = h('button', { type: 'button', 'aria-pressed': 'true', 'aria-label': '终端', title: '终端视图', onclick: () => this.setActive(false, true) }, icon('terminal'));
-    this.chatBtn = h('button', { type: 'button', 'aria-pressed': 'false', 'aria-label': '聊天', title: '聊天视图', onclick: () => this.setActive(true, true) }, icon('chat'));
+    this.terminalBtn = h('button', { type: 'button', 'aria-pressed': 'true', 'aria-label': '终端', title: '终端视图', onmousedown: (e) => e.preventDefault?.(), onclick: () => this.setActive(false, true) }, icon('terminal'));
+    this.chatBtn = h('button', { type: 'button', 'aria-pressed': 'false', 'aria-label': '聊天', title: '聊天视图', onmousedown: (e) => e.preventDefault?.(), onclick: () => this.setActive(true, true) }, icon('chat'));
     this.toggle = h('div.agent-chat-toggle', { role: 'group', 'aria-label': 'Agent 视图', hidden: true }, this.terminalBtn, this.chatBtn);
     const acts = pane.head.querySelector('.acts');
     if (acts?.before) acts.before(this.toggle);
@@ -557,6 +557,7 @@ export class AgentChat {
     this.basePlaceholder = '描述目标，或输入 / 使用命令…';
     this.ghostSuggestion = '';
     this.ghostStintKey = '';
+    this.ghostProbeDoneKey = '';
     this.ghostConsumedKey = '';
     this.ghostProbe = null;
     this.ghostRetryTimer = null;
@@ -907,12 +908,12 @@ export class AgentChat {
       }, () => {});
     }
     this.onVisibility = () => {
-      if (document.hidden) { this.closeSlashMenu?.(); this.closeEffortPopover?.(false); if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      if (document.hidden) { this.cancelGhostProbe({ clearState: false }); this.closeSlashMenu?.(); this.closeEffortPopover?.(false); if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
       else {
         if (this.active && this.visible && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) {
           this.pinToBottomAfterLayout({ immediate: true });
         }
-        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
     };
     document.addEventListener('visibilitychange', this.onVisibility);
@@ -1682,6 +1683,7 @@ export class AgentChat {
     if (active) {
       this.delegations?.sync();
       if (user || (this.visible && this.p.released)) this.p.ensureOpen?.({ refit: false });
+      if (typeof document === 'undefined' || !document.hidden) this.p.restoreTerminalFocusReport?.();
       this.applyLifecycle(null);
       if (user) this.p.markSeen?.();
       const userEnterChat = !!(user && !wasActive);
@@ -1700,6 +1702,7 @@ export class AgentChat {
         this.restoreScrollState(saved);
       }
     } else {
+      this.cancelGhostProbe({ clearState: false });
       this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
       if (this.editingComment) {
         const flushed = this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: false, render: true });
@@ -4405,7 +4408,10 @@ export class AgentChat {
     if (!this.pending.includes(pending)) this.pending.push(pending);
     this.renderPending();
     const wasHistory = this.mode === 'history';
-    this.draftCaret = null; this.input.value = ''; this.attachments = []; this.renderAttachments(); this.resizeInput(); this.saveDraft();
+    if (this.ghostStintKey) this.ghostConsumedKey = this.ghostStintKey;
+    this.ghostSuggestion = '';
+    this.cancelGhostProbe({ clearState: false });
+    this.draftCaret = null; this.input.value = ''; this.attachments = []; this.renderAttachments(); this.resizeInput(); this.syncGhostOverlay(); this.saveDraft();
     if (!wasHistory) { this.userScrollUntil = 0; this.userScrollAwayUntil = 0; this.pendingScrollRestore = null; this.stuck = true; this.bottom(); }
     this.focus();
     // Input remains editable during delivery. A failing older request restores
@@ -6700,7 +6706,7 @@ export class AgentChat {
       this.active && !this.disposed && this.ghostOverlay
       && this.ghostSuggestion && this.ghostStintKey && this.ghostConsumedKey !== this.ghostStintKey
       && this.isComposerReady()
-      && !this.uploading && !this.composerReplying && !this.editingComment
+      && !this.uploading && !this.composerReplying && !this.editingComment && !(this.sending?.size > 0)
       && !this.ime?.composing
       && !this.slashMenuOpen && !this.effortOpen
       && !(this.input?.value?.length > 0) && !(this.attachments?.length > 0)
@@ -6728,7 +6734,11 @@ export class AgentChat {
     if (clearState) {
       this.ghostSuggestion = '';
       this.ghostStintKey = '';
+      this.ghostProbeDoneKey = '';
       this.ghostConsumedKey = '';
+    } else if (this.ghostStintKey && !this.ghostSuggestion && this.ghostConsumedKey !== this.ghostStintKey && this.ghostProbeDoneKey !== this.ghostStintKey) {
+      // Allow probing to resume if eligibility was transiently interrupted before exhausting retries.
+      this.ghostStintKey = '';
     }
   }
   syncGhostSuggestionProbe(card = this.currentCard()) {
@@ -6738,6 +6748,7 @@ export class AgentChat {
     const eligible = this.active && !this.disposed && !this.ghostUnsupported
       && (typeof document === 'undefined' || !document.hidden)
       && this.isComposerReady()
+      && !(this.sending?.size > 0)
       && typeof this.api?.terminalSuggestion === 'function'
       && !!this.p?.id
       && (engine === 'claude' || engine === 'codex')
@@ -6753,6 +6764,7 @@ export class AgentChat {
     if (stintKey === this.ghostStintKey) return;
     this.cancelGhostProbe({ clearState: false });
     this.ghostStintKey = stintKey;
+    if (this.ghostConsumedKey === stintKey || this.ghostProbeDoneKey === stintKey) return;
     this.ghostSuggestion = '';
     const delays = [180, 1100, 2500, 4600];
     let attempt = 0;
@@ -6761,7 +6773,10 @@ export class AgentChat {
       this.ghostRetryTimer = null;
       if (this.disposed || !this.active || this.ghostUnsupported || this.ghostStintKey !== stintKey
         || this.ghostConsumedKey === stintKey || this.ghostSuggestion || !this.sameSession(context)
-        || (typeof document !== 'undefined' && document.hidden)) return;
+        || (typeof document !== 'undefined' && document.hidden)) {
+        if (!this.ghostSuggestion && this.ghostConsumedKey !== stintKey && this.ghostProbeDoneKey !== stintKey) this.ghostStintKey = '';
+        return;
+      }
       const ctl = this.ghostProbe = typeof AbortController === 'function' ? new AbortController() : { signal: null, abort() {} };
       Promise.resolve(this.api.terminalSuggestion(this.p.id, ctl.signal)).then((res) => {
         if (this.ghostProbe !== ctl) return;
@@ -6770,15 +6785,19 @@ export class AgentChat {
         const text = typeof res?.suggestion === 'string' ? res.suggestion.replace(/\s+/g, ' ').trim() : '';
         if (text) {
           this.ghostSuggestion = text;
+          this.ghostProbeDoneKey = stintKey;
           this.syncGhostOverlay();
           return;
         }
         if (attempt < delays.length && typeof setTimeout === 'function') {
           this.ghostRetryTimer = setTimeout(runProbe, delays[attempt++]);
+        } else {
+          this.ghostProbeDoneKey = stintKey;
         }
       }, (err) => {
         if (this.ghostProbe === ctl) this.ghostProbe = null;
-        if (err?.status === 404) this.ghostUnsupported = true;
+        if (err?.status === 404) { this.ghostUnsupported = true; return; }
+        if (!this.ghostSuggestion && this.ghostStintKey === stintKey) this.ghostStintKey = '';
       });
     };
     if (typeof setTimeout === 'function') {
