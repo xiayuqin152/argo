@@ -51,6 +51,11 @@ func tailcatCommand(args []string) error {
 		return usageError(errors.New("usage: " + tailcatUsage))
 	}
 	action := args[0]
+	if action != "status" {
+		if err := requireOperatorCLI("argo tailcat "+action, false, "管理本地 Tailcat 中继或导出连接私钥凭据属于高权限安全操作，仅允许用户交互终端直接执行"); err != nil {
+			return err
+		}
+	}
 	if action == "enable" || action == "code" {
 		if err := ensureServe(); err != nil {
 			return err
