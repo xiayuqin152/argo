@@ -1219,7 +1219,7 @@ export class AgentChat {
       this.attachBtn.setAttribute('aria-busy', attachBusy);
     }
     this.updateDeliveryControls(this.currentCard());
-    this.navigation?.updateReady(!!this.identity && !this.waiting && (this.isDead() || !this.input.disabled) && !this.modelSwitching);
+    this.navigation?.updateReady?.(!!this.identity && !this.waiting && (this.isDead() || !this.input.disabled) && !this.modelSwitching);
     this.selectionBar?.syncBadgeNumber?.();
   }
   currentCard() {
@@ -4408,7 +4408,8 @@ export class AgentChat {
     if (!this.pending.includes(pending)) this.pending.push(pending);
     this.renderPending();
     const wasHistory = this.mode === 'history';
-    if (this.ghostStintKey) this.ghostConsumedKey = this.ghostStintKey;
+    const curGhostStint = this.ghostStintKey || (this.p?.id ? `${this.p.id}|${this.identity?.id || this.p?.agent?.run || ''}|${card?.stateStartedAt || card?.stateAt || ''}|${this.end ?? ''}` : '');
+    if (curGhostStint) this.ghostConsumedKey = curGhostStint;
     this.ghostSuggestion = '';
     this.cancelGhostProbe({ clearState: false });
     this.draftCaret = null; this.input.value = ''; this.attachments = []; this.renderAttachments(); this.resizeInput(); this.syncGhostOverlay(); this.saveDraft();

@@ -1411,6 +1411,14 @@ function composer(p, compact) {
     };
     ghostTimer = setTimeout(probe, delays[attempt++]);
   }
+  function consumeGhostForCurrentStint() {
+    const card = app.agents.get(run);
+    const curStint = ghostStintKey || `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}`;
+    if (curStint) ghostConsumedKey = curStint;
+    ghostSuggestion = '';
+    cancelGhostProbe(false);
+    syncGhost(card);
+  }
   function acceptGhost() {
     if (!isGhostVisible()) return false;
     const text = ghostSuggestion;
@@ -1587,6 +1595,7 @@ function composer(p, compact) {
     // to the next draft and survive this attempt's success or failure.
     owner.generation++;
     if (!cold.hidden) coldUsed.set(run, cold.dataset.stint); // said once; this send goes as it is
+    consumeGhostForCurrentStint();
     state.lastWhen = when;
     state.attempt = null;
     state.lastView = { at: startedAt, text, ref, images: images.length };
@@ -1641,13 +1650,11 @@ function composer(p, compact) {
       for (const x of addons) x.sent?.(a, all);
       // Clear only what was sent: the user may have typed on meanwhile.
       if (ok) {
-        if (ghostStintKey) ghostConsumedKey = ghostStintKey;
-        ghostSuggestion = '';
-        cancelGhostProbe(false);
+        if (typeof consumeGhostForCurrentStint === 'function') consumeGhostForCurrentStint();
         const consumedPins = a.pinsSettled ? null : a.pins;
         a.pinsSettled = true;
         const current = settleOwnedDraft(draftOwner, a.draft, false, consumedPins);
-        if (current?.ta === ta && !ta.value) { drops.length = 0; hideList(); hideRich(); syncGhost(); }
+        if (current?.ta === ta && !ta.value) { drops.length = 0; hideList(); hideRich(); }
         if (a.images.length) saveImages(id, imagesOf(id, hostID).filter((i) => !a.images.includes(i.id)), hostID);
       }
       if (all.length > 1) { a.item = null; showLast(sendSummary(all, agentName)); return; }
