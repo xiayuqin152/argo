@@ -906,18 +906,21 @@ func mrRemote(ctx context.Context, top string, ref MRRef) string {
 	return ""
 }
 
-// fetchMR runs git fetch <remote> <source> <target>: it only updates
-// remote-tracking refs, never the working tree or the index.
+// fetchMR runs git fetch --no-tags -- <remote> +refs/heads/<b>:refs/remotes/<remote>/<b>:
+// it only updates remote-tracking refs for the MR branches, never the working
+// tree or the index, and prevents same-named remote tags from shadowing branches.
 func fetchMR(ctx context.Context, top, remote string, info MRInfo) error {
 	args := []string{"fetch", "--no-tags", "--", remote}
+	seen := make(map[string]bool, 2)
 	for _, b := range []string{info.SourceBranch, info.TargetBranch} {
-		if b == "" {
+		if b == "" || seen[b] {
 			continue
 		}
+		seen[b] = true
 		if !gitx.ValidBranch(b) {
 			return invalid("MR 分支名 %q 不合法", b)
 		}
-		args = append(args, b)
+		args = append(args, fmt.Sprintf("+refs/heads/%s:refs/remotes/%s/%s", b, remote, b))
 	}
 	if len(args) == 4 {
 		return invalid("MR 信息里没有分支，无法拉取")
