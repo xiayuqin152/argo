@@ -63,6 +63,9 @@ func superviseCommand(args []string) error {
 	if v.tokenFile == "" {
 		return usageError(errors.New("usage: argo _supervise --port N --token-file FILE [--local] [--link PATH] [--upgrade-grace 30s]"))
 	}
+	if err := requireOperatorCLI("argo _supervise", false, "启动本地 Argo 看护进程属于高权限运维操作，仅允许服务自身或用户交互终端执行"); err != nil {
+		return err
+	}
 	if err := pinStateHome(); err != nil {
 		return err
 	}

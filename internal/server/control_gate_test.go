@@ -3,12 +3,14 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -3797,5 +3799,408 @@ func TestControlGateUIBusExternalHostedPeerIsolation(t *testing.T) {
 	}
 	if strings.Join(gotOps, ",") != strings.Join(wantOps, ",") {
 		t.Fatalf("pageA ops = %v, want %v", gotOps, wantOps)
+	}
+}
+
+func TestControlGateReviewOpenFetchAutonomyCap(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	for _, key := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+		t.Setenv(key, "")
+	}
+	origScope, origInherited := scopeMembers, inheritedDaemonScope
+	t.Cleanup(func() {
+		scopeMembers = origScope
+		inheritedDaemonScope = origInherited
+	})
+	inheritedDaemonScope = ""
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	child := exec.Command("sleep", "60")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	peer := child.Process.Pid
+
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeTask := func(id, autonomy, ownerRun string, pid int) {
+		t.Helper()
+		meta := providers.TaskMeta{
+			ID: id, TaskID: id, ProtocolVersion: providers.TaskProtocolVersion,
+			Engine: "claude", CLI: "claude", Autonomy: autonomy, Run: ownerRun,
+			Status: providers.TaskRunning, PID: pid,
+			ProcessStart: providers.ProcessStart(pid), Created: time.Now(),
+		}
+		raw, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(tasksDir, id, "meta.json"), string(raw))
+	}
+	writeRun := func(id, autonomy string, pid int) {
+		t.Helper()
+		m := model.Manifest{
+			Version: 1, ID: id, Created: time.Now().UTC(), CWD: e.home,
+			Profile:  model.Profile{Engine: "claude", Command: "claude", Name: "CC"},
+			Autonomy: autonomy,
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		if pid > 0 {
+			if err := store.Write(id, "runtime.json", model.Runtime{
+				PID: pid, ProcessStart: providers.ProcessStart(pid), Started: time.Now(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	removeRun := func(id string) {
+		if d, derr := store.Dir(id); derr == nil {
+			_ = os.RemoveAll(d)
+		}
+	}
+
+	type paramCase struct {
+		name   string
+		params json.RawMessage
+	}
+	deniedParams := []paramCase{
+		{name: "fetch-true", params: json.RawMessage(`{"cwd":"/tmp","mr":"group/repo!1","fetch":true}`)},
+		{name: "fetch-mixed-case", params: json.RawMessage(`{"cwd":"/tmp","mr":"group/repo!1","Fetch":true}`)},
+		{name: "fetch-upper-case", params: json.RawMessage(`{"cwd":"/tmp","mr":"group/repo!1","FETCH":true}`)},
+		{name: "fetch-dup-last-true", params: json.RawMessage(`{"cwd":"/tmp","mr":"group/repo!1","fetch":false,"fetch":true}`)},
+		{name: "fetch-wrong-type", params: json.RawMessage(`{"fetch":"true"}`)},
+		{name: "malformed-json", params: json.RawMessage(`{bad`)},
+		{name: "non-object-json", params: json.RawMessage(`[1,2,3]`)},
+		{name: "whitespace-only", params: json.RawMessage(`   `)},
+	}
+	allowedParams := []paramCase{
+		{name: "empty-params", params: nil},
+		{name: "json-null", params: json.RawMessage(`null`)},
+		{name: "empty-object", params: json.RawMessage(`{}`)},
+		{name: "omitted-fetch", params: json.RawMessage(`{"cwd":"/tmp","mr":"group/repo!1"}`)},
+		{name: "fetch-false", params: json.RawMessage(`{"cwd":"/tmp","mr":"group/repo!1","fetch":false}`)},
+		{name: "fetch-dup-last-false", params: json.RawMessage(`{"cwd":"/tmp","mr":"group/repo!1","fetch":true,"fetch":false}`)},
+	}
+
+	restrictedLevels := []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell}
+
+	// 1. Restricted background tasks (readonly, workspace, workspace-shell).
+	for _, level := range restrictedLevels {
+		t.Run("restricted-task-"+level, func(t *testing.T) {
+			id := "rev-fetch-task-" + level
+			writeTask(id, level, "", peer)
+			t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, id)) })
+
+			wantMsg := "后台任务 " + id + "（自主级别 " + level + "）不能调用 review.open：后台任务只能用 argo ui 显示内容、做只读的 review/扩展/index 查询"
+			for _, tc := range deniedParams {
+				req := control.Request{Method: review.MethodOpen, Params: tc.params}
+				err := e.s.ControlGate(peer, &req)
+				var ce *control.Error
+				if !errors.As(err, &ce) || ce.Code != control.CodeFailed || ce.Msg != wantMsg {
+					t.Errorf("%s: got err=%v, want CodeFailed %q", tc.name, err, wantMsg)
+				}
+			}
+			for _, tc := range allowedParams {
+				req := control.Request{Method: review.MethodOpen, Params: tc.params}
+				if err := e.s.ControlGate(peer, &req); err != nil {
+					t.Errorf("%s: restricted task unexpectedly refused: %v", tc.name, err)
+				}
+			}
+		})
+	}
+
+	// 2. Restricted interactive Agents (with and without LOOM_RUN_ID) and nested full task.
+	for _, level := range restrictedLevels {
+		t.Run("restricted-interactive-"+level, func(t *testing.T) {
+			runID := "rev-fetch-agent-" + level
+			writeRun(runID, level, peer)
+			t.Cleanup(func() { removeRun(runID) })
+
+			wantMsg := "Agent " + runID + "（自主级别 " + level + "）不能调用 review.open：受限自主级别只能用 argo ui 显示内容、做只读的 review/扩展/index 查询"
+			for _, claimRun := range []string{runID, ""} {
+				for _, tc := range deniedParams {
+					req := control.Request{Method: review.MethodOpen, Run: claimRun, Params: tc.params}
+					err := e.s.ControlGate(peer, &req)
+					var ce *control.Error
+					if !errors.As(err, &ce) || ce.Code != control.CodeFailed || ce.Msg != wantMsg {
+						t.Errorf("claim=%q %s: got err=%v, want CodeFailed %q", claimRun, tc.name, err, wantMsg)
+					}
+				}
+				for _, tc := range allowedParams {
+					req := control.Request{Method: review.MethodOpen, Run: claimRun, Params: tc.params}
+					if err := e.s.ControlGate(peer, &req); err != nil {
+						t.Errorf("claim=%q %s: restricted interactive Agent unexpectedly refused: %v", claimRun, tc.name, err)
+					}
+				}
+			}
+
+			// Nested full-autonomy background task on the same peer remains capped.
+			nestedID := "rev-fetch-nested-full-" + level
+			writeTask(nestedID, providers.AutonomyFull, "", peer)
+			t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, nestedID)) })
+			for _, claimRun := range []string{runID, ""} {
+				for _, tc := range deniedParams {
+					req := control.Request{Method: review.MethodOpen, Run: claimRun, Params: tc.params}
+					err := e.s.ControlGate(peer, &req)
+					var ce *control.Error
+					if !errors.As(err, &ce) || ce.Code != control.CodeFailed || ce.Msg != wantMsg {
+						t.Errorf("nested full claim=%q %s: got err=%v, want CodeFailed %q", claimRun, tc.name, err, wantMsg)
+					}
+				}
+				for _, tc := range allowedParams {
+					req := control.Request{Method: review.MethodOpen, Run: claimRun, Params: tc.params}
+					if err := e.s.ControlGate(peer, &req); err != nil {
+						t.Errorf("nested full claim=%q %s: unexpectedly refused: %v", claimRun, tc.name, err)
+					}
+				}
+			}
+		})
+	}
+
+	// 3. Detached full-autonomy background task whose TaskMeta.Run points to a
+	// restricted or corrupt interactive manifest.
+	t.Run("detached-full-task-under-restricted-run", func(t *testing.T) {
+		detached := exec.Command("sleep", "60")
+		detached.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := detached.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = detached.Process.Kill(); _ = detached.Wait() })
+		detachedPID := detached.Process.Pid
+
+		for _, level := range restrictedLevels {
+			runID := "rev-fetch-detached-owner-" + level
+			taskID := "rev-fetch-detached-full-" + level
+			writeRun(runID, level, 0)
+			writeTask(taskID, providers.AutonomyFull, runID, detachedPID)
+
+			wantMsg := "Agent " + runID + "（自主级别 " + level + "）不能调用 review.open：受限自主级别只能用 argo ui 显示内容、做只读的 review/扩展/index 查询"
+			for _, tc := range deniedParams {
+				req := control.Request{Method: review.MethodOpen, Params: tc.params}
+				err := e.s.ControlGate(detachedPID, &req)
+				var ce *control.Error
+				if !errors.As(err, &ce) || ce.Code != control.CodeFailed || ce.Msg != wantMsg {
+					t.Errorf("detached %s %s: got err=%v, want CodeFailed %q", level, tc.name, err, wantMsg)
+				}
+			}
+			for _, tc := range allowedParams {
+				req := control.Request{Method: review.MethodOpen, Params: tc.params}
+				if err := e.s.ControlGate(detachedPID, &req); err != nil {
+					t.Errorf("detached %s %s: unexpectedly refused: %v", level, tc.name, err)
+				}
+			}
+			_ = os.RemoveAll(filepath.Join(tasksDir, taskID))
+			removeRun(runID)
+		}
+
+		// Corrupt owner manifest fails closed on fetch:true.
+		corruptRun := "rev-fetch-detached-corrupt"
+		corruptDir, err := store.Dir(corruptRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(corruptDir, "manifest.json"), "{broken")
+		t.Cleanup(func() { _ = os.RemoveAll(corruptDir) })
+		corruptTask := "rev-fetch-detached-corrupt-task"
+		writeTask(corruptTask, providers.AutonomyFull, corruptRun, detachedPID)
+		t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, corruptTask)) })
+
+		req := control.Request{Method: review.MethodOpen, Params: json.RawMessage(`{"mr":"group/repo!1","fetch":true}`)}
+		if err := e.s.ControlGate(detachedPID, &req); err == nil {
+			t.Fatal("detached full task with corrupt owner manifest bypassed review.open fetch:true")
+		}
+	})
+
+	// 4. Positive controls: full-autonomy tasks, full-autonomy interactive Agents,
+	// and plain human callers remain allowed for fetch:true and still fall through
+	// to review/ctl.go for CodeUsage on malformed JSON.
+	t.Run("full-and-human-callers-allowed", func(t *testing.T) {
+		for _, tc := range append(append([]paramCase(nil), deniedParams...), allowedParams...) {
+			req := control.Request{Method: review.MethodOpen, Params: tc.params}
+			if err := e.s.ControlGate(peer, &req); err != nil {
+				t.Errorf("human caller %s: unexpectedly refused: %v", tc.name, err)
+			}
+		}
+
+		writeTask("rev-fetch-full-task", providers.AutonomyFull, "", peer)
+		for _, tc := range append(append([]paramCase(nil), deniedParams...), allowedParams...) {
+			req := control.Request{Method: review.MethodOpen, Params: tc.params}
+			if err := e.s.ControlGate(peer, &req); err != nil {
+				t.Errorf("full task %s: unexpectedly refused: %v", tc.name, err)
+			}
+		}
+		_ = os.RemoveAll(filepath.Join(tasksDir, "rev-fetch-full-task"))
+
+		writeRun("rev-fetch-full-agent", providers.AutonomyFull, peer)
+		t.Cleanup(func() { removeRun("rev-fetch-full-agent") })
+		for _, claimRun := range []string{"rev-fetch-full-agent", ""} {
+			for _, tc := range append(append([]paramCase(nil), deniedParams...), allowedParams...) {
+				req := control.Request{Method: review.MethodOpen, Run: claimRun, Params: tc.params}
+				if err := e.s.ControlGate(peer, &req); err != nil {
+					t.Errorf("full agent claim=%q %s: unexpectedly refused: %v", claimRun, tc.name, err)
+				}
+			}
+		}
+	})
+
+	// 5. End-to-end check on control.Server with review.Service: human caller sending
+	// malformed JSON still gets CodeUsage (exit 2) from review/ctl.go, while a
+	// restricted task sending fetch:true gets CodeFailed (exit 1) from ControlGate.
+	t.Run("e2e-review-ctl-usage-vs-gate-failed", func(t *testing.T) {
+		rev, err := review.New(e.s.WS, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rev.CallerWorkspaces = e.s.ReviewCallerWorkspaces
+		ctrl := control.NewServer()
+		ctrl.SetGate(e.s.ControlGate)
+		rev.RegisterControl(ctrl)
+		sock, err := control.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.Listen(sock); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ctrl.Close() })
+
+		// Human caller sending invalid JSON type gets CodeUsage from review/ctl.go.
+		err = control.Call(context.Background(), review.MethodOpen, map[string]any{"fetch": "true"}, nil)
+		var ce *control.Error
+		if !errors.As(err, &ce) || ce.Code != control.CodeUsage {
+			t.Fatalf("human malformed fetch type = %v, want CodeUsage", err)
+		}
+
+		// Restricted background task sending fetch:true gets CodeFailed from ControlGate.
+		writeTask("e2e-rev-fetch-ro", providers.AutonomyReadonly, "", os.Getpid())
+		t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-rev-fetch-ro")) })
+		err = control.Call(context.Background(), review.MethodOpen, review.OpenParams{MR: "group/repo!1", Fetch: true}, nil)
+		ce = nil
+		if !errors.As(err, &ce) || ce.Code != control.CodeFailed || !strings.Contains(ce.Msg, "自主级别 readonly") {
+			t.Fatalf("readonly task fetch:true = %v, want CodeFailed with readonly refusal", err)
+		}
+	})
+}
+
+func TestControlGateOperatorDoesNotSpawnOrDeadlockPTYD(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	for _, key := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+		t.Setenv(key, "")
+	}
+	origScope, origInherited := scopeMembers, inheritedDaemonScope
+	t.Cleanup(func() {
+		scopeMembers = origScope
+		inheritedDaemonScope = origInherited
+	})
+	inheritedDaemonScope = ""
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	child := exec.Command("sleep", "60")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	peer := child.Process.Pid
+
+	missingSock := filepath.Join(t.TempDir(), "missing-ptyd.sock")
+	var spawnCalls atomic.Int32
+	spawnEntered := make(chan struct{})
+	releaseSpawn := make(chan struct{})
+
+	srv := &Server{
+		WS: e.s.WS,
+		PTY: &ptyd.Client{
+			Socket: missingSock,
+			Spawn: func() error {
+				if spawnCalls.Add(1) == 1 {
+					close(spawnEntered)
+					<-releaseSpawn
+				}
+				return errors.New("test spawn aborted")
+			},
+		},
+	}
+
+	// Simulate serve holding s.PTY.spawnMu while spawning `argo ptyd` (as in
+	// RestartIfIdle, PrepareObserve, or lazy Create respawn).
+	ensureDone := make(chan error, 1)
+	go func() {
+		ensureDone <- srv.PTY.Ensure()
+	}()
+	select {
+	case <-spawnEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("s.PTY.Ensure did not enter Spawn")
+	}
+	t.Cleanup(func() {
+		close(releaseSpawn)
+		<-ensureDone
+	})
+
+	// While spawnMu is held by Ensure(), cli.operator from the newly spawned ptyd
+	// must complete promptly without deadlocking or triggering another Spawn.
+	gateDone := make(chan error, 1)
+	go func() {
+		req := control.Request{Method: "cli.operator", Params: json.RawMessage(`{"action":"argo ptyd"}`)}
+		gateDone <- srv.ControlGate(peer, &req)
+	}()
+	select {
+	case err := <-gateDone:
+		if err != nil {
+			t.Fatalf("cli.operator while ptyd unavailable/spawning failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cli.operator deadlocked waiting on s.PTY.spawnMu")
+	}
+
+	// cliScopeIdentity for an argo-term-* scope must also fail closed promptly without spawning.
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == peer {
+			return "argo-term-missing.scope", []int{peer}, nil
+		}
+		return "", nil, nil
+	}
+	scopeDone := make(chan cliScopeIdentity, 1)
+	go func() {
+		id, _ := srv.cliScopeIdentity(peer)
+		scopeDone <- id
+	}()
+	select {
+	case id := <-scopeDone:
+		if !id.agent {
+			t.Fatalf("cliScopeIdentity while ptyd down = %+v, want fail-closed agent=true", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cliScopeIdentity deadlocked waiting on s.PTY.spawnMu")
+	}
+
+	// terminalOwns must return false promptly without spawning.
+	ownDone := make(chan bool, 1)
+	go func() {
+		ownDone <- srv.terminalOwns("term-1", map[int]bool{peer: true})
+	}()
+	select {
+	case owned := <-ownDone:
+		if owned {
+			t.Fatal("terminalOwns returned true while ptyd unavailable")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("terminalOwns deadlocked waiting on s.PTY.spawnMu")
+	}
+
+	if got := spawnCalls.Load(); got != 1 {
+		t.Fatalf("Spawn called %d times, want 1 (ControlGate must never spawn ptyd)", got)
 	}
 }

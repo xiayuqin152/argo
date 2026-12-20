@@ -70,7 +70,7 @@ func pinStateHome() error {
 	return os.Setenv("XDG_STATE_HOME", real)
 }
 
-func parseServe(args []string) (serveOptions, error) {
+func parseServeArgs(args []string) (serveOptions, error) {
 	o, err := parseServeFlags("argo serve", args, os.Stdout)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -81,6 +81,10 @@ func parseServe(args []string) (serveOptions, error) {
 	if o.port < 1 || o.port > 65535 {
 		return o, usageError(fmt.Errorf("invalid port %d", o.port))
 	}
+	return o, nil
+}
+
+func resolveServeOptions(o serveOptions) (serveOptions, error) {
 	if err := pinStateHome(); err != nil {
 		return o, err
 	}
@@ -107,8 +111,23 @@ func parseServe(args []string) (serveOptions, error) {
 	return o, nil
 }
 
+func parseServe(args []string) (serveOptions, error) {
+	o, err := parseServeArgs(args)
+	if err != nil {
+		return o, err
+	}
+	return resolveServeOptions(o)
+}
+
 func serveCommand(args []string) error {
-	o, err := parseServe(args)
+	o, err := parseServeArgs(args)
+	if err != nil {
+		return err
+	}
+	if err := requireOperatorCLI("argo serve", false, "启动本地 Argo 服务属于高权限运维操作，仅允许用户交互终端直接执行"); err != nil {
+		return err
+	}
+	o, err = resolveServeOptions(o)
 	if err != nil {
 		return err
 	}
