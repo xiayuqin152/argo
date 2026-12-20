@@ -111,13 +111,91 @@ const FORBIDDEN_SVG_TAGS = new Set([
   'animatemotion', 'animatetransform', 'discard', 'handler', 'listener',
 ]);
 
-function cleanSvgStyleText(css) {
-  return String(css || '')
-    .replace(/@import\b[^;{}]*(?:;|$)/gi, '')
+const SVG_URL_ATTRS = new Set([
+  'fill', 'stroke', 'filter', 'clip-path', 'mask',
+  'marker-start', 'marker-mid', 'marker-end',
+]);
+
+function decodeCssEscapes(raw) {
+  return String(raw || '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[\t\n\r\f ])?|\\([^\n\r\f0-9a-fA-F])/g, (_, hex, ch) => {
+      if (hex) {
+        const cp = parseInt(hex, 16);
+        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '�';
+      }
+      return ch || '';
+    });
+}
+
+function cleanSvgStyleDeclarations(css) {
+  return decodeCssEscapes(css)
+    .replace(/@(?:import|font-face|charset|namespace)\b[^;{}]*(?:\{[^}]*\}|;|$)/gi, '')
     .replace(/expression\s*\([^)]*\)/gi, '')
     .replace(/javascript\s*:/gi, '')
-    .replace(/url\s*\(\s*(?!['"]?#)[^)]*\)/gi, '')
-    .replace(/position\s*:\s*fixed\b/gi, 'position: static');
+    .replace(/(?:url|image-set|-webkit-image-set)\s*\(\s*(?!['"]?#[A-Za-z0-9_.:-]+['"]?\s*\))[^)]*\)/gi, 'none')
+    .replace(/position\s*:\s*(?:fixed|sticky)\b/gi, 'position: static');
+}
+
+function splitTopLevelCssRules(css) {
+  const rules = [];
+  let start = 0, depth = 0, quote = '';
+  for (let i = 0; i < css.length; i++) {
+    const c = css[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '{') depth++;
+    else if (c === '}' && depth > 0) {
+      depth--;
+      if (depth === 0) {
+        rules.push(css.slice(start, i + 1));
+        start = i + 1;
+      }
+    }
+  }
+  return rules;
+}
+
+function isSafeSvgSelectorPart(part, rootId) {
+  const s = part.trim();
+  if (!s || /:has\s*\(/i.test(s)) return false;
+  if (/(?:^|[\s>+~,])(?:html|body|:root)\b/i.test(s)) return false;
+  if (!rootId) return true;
+  if (!s.startsWith(`#${rootId}`)) return false;
+  const next = s.slice(rootId.length + 1);
+  return !next || /^[\s.[:>+~]/.test(next);
+}
+
+function cleanSvgStyleText(css, rootId = '') {
+  const cleaned = cleanSvgStyleDeclarations(css);
+  if (!cleaned.includes('{')) return cleaned;
+  const rules = splitTopLevelCssRules(cleaned);
+  const kept = [];
+  for (const rule of rules) {
+    const brace = rule.indexOf('{');
+    if (brace < 0) continue;
+    const sel = rule.slice(0, brace).trim();
+    const body = rule.slice(brace + 1, -1);
+    if (!sel || /:has\s*\(/i.test(sel)) continue;
+    if (sel.startsWith('@')) {
+      if (/^@(?:-\w+-)?keyframes\b/i.test(sel)) kept.push(`${sel}{${body}}`);
+      continue;
+    }
+    const parts = sel.split(',').map((p) => p.trim()).filter(Boolean);
+    if (!parts.length || !parts.every((p) => isSafeSvgSelectorPart(p, rootId))) continue;
+    kept.push(`${parts.join(', ')}{${body}}`);
+  }
+  return kept.join('\n');
+}
+
+function isSafeSvgPresentationUrl(val) {
+  const decoded = decodeCssEscapes(val).trim();
+  if (!/(?:url|image-set)\s*\(/i.test(decoded)) return true;
+  return /^url\(\s*['"]?#[A-Za-z0-9_.:-]+['"]?\s*\)$/i.test(decoded);
 }
 
 function isSafeSvgFragmentRef(val) {
@@ -147,8 +225,11 @@ function sanitizeSvgStringFallback(src) {
     out = out.replace(pairedRe, '').replace(singleRe, '');
   } while (out !== prev);
 
-  // Sanitize <style> contents.
-  out = out.replace(/(<style(?=[\s>])(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?)(<\/style\s*>)/gi, (_, open, css, close) => `${open}${cleanSvgStyleText(css)}${close}`);
+  // Sanitize <style> contents scoped to root <svg id="..."> when present.
+  const rootOpen = /^<svg(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>/i.exec(out)?.[0] || '';
+  const rootId = /\bid\s*=\s*(?:"([A-Za-z0-9_.:-]+)"|'([A-Za-z0-9_.:-]+)')/i.exec(rootOpen);
+  const svgRootId = rootId?.[1] || rootId?.[2] || '';
+  out = out.replace(/(<style(?=[\s>])(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?)(<\/style\s*>)/gi, (_, open, css, close) => `${open}${cleanSvgStyleText(css, svgRootId)}${close}`);
 
   // Sanitize attributes on every remaining opening/self-closing tag (honoring quoted '>').
   out = out.replace(/<([A-Za-z_:][\w:.-]*)((?:[\s/]+(?:[^>"']|"[^"]*"|'[^']*')*)?)>/g, (full, tag, rawAttrs) => {
@@ -169,8 +250,11 @@ function sanitizeSvgStringFallback(src) {
         kept.push(`href="${rawVal.trim()}"`);
         continue;
       }
+      if (SVG_URL_ATTRS.has(local)) {
+        if (!isSafeSvgPresentationUrl(rawVal)) continue;
+      }
       if (local === 'style') {
-        const cleaned = cleanSvgStyleText(rawVal).replace(/"/g, "'");
+        const cleaned = cleanSvgStyleDeclarations(rawVal).replace(/"/g, "'");
         kept.push(`style="${cleaned}"`);
         continue;
       }
@@ -193,6 +277,7 @@ export function sanitizeMermaidSVG(rawSvg) {
       const doc = new DOMParser().parseFromString(src, 'image/svg+xml');
       const root = doc?.documentElement;
       if (!root || root.tagName?.toLowerCase() !== 'svg' || doc.querySelector?.('parsererror')) return '';
+      const rootSvgId = root.getAttribute('id') || '';
       const els = [root, ...Array.from(root.querySelectorAll('*'))];
       for (const el of els) {
         const tag = (el.localName || el.tagName || '').toLowerCase();
@@ -201,7 +286,7 @@ export function sanitizeMermaidSVG(rawSvg) {
           continue;
         }
         if (tag === 'style') {
-          el.textContent = cleanSvgStyleText(el.textContent);
+          el.textContent = cleanSvgStyleText(el.textContent, rootSvgId);
         }
         for (const attr of Array.from(el.attributes || [])) {
           const lower = attr.name.toLowerCase();
@@ -214,8 +299,12 @@ export function sanitizeMermaidSVG(rawSvg) {
             if (!isSafeSvgFragmentRef(attr.value)) el.removeAttribute(attr.name);
             continue;
           }
+          if (SVG_URL_ATTRS.has(local) && !isSafeSvgPresentationUrl(attr.value)) {
+            el.removeAttribute(attr.name);
+            continue;
+          }
           if (local === 'style') {
-            el.setAttribute('style', cleanSvgStyleText(attr.value));
+            el.setAttribute('style', cleanSvgStyleDeclarations(attr.value));
           }
         }
       }

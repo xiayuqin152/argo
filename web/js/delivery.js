@@ -1389,7 +1389,7 @@ function composer(p, compact) {
     cancelGhostProbe(false);
     syncGhost(card);
   }
-  const isPaneVisible = () => el.isConnected !== false && (typeof visiblePane !== 'function' || !!p?.floating || visiblePane(p.key, hostID));
+  const isPaneVisible = () => el.isConnected !== false && (typeof visiblePane !== 'function' || visiblePane(p.key, hostID));
   function syncGhostProbe(card = app.agents.get(run)) {
     const curEngine = p.agent?.engine || engine;
     const hasHistory = !!(card?.state === 'done' || card?.state === 'seen' || card?.state === 'unread-done' || card?.lastReply || card?.reply);

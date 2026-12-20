@@ -90,6 +90,10 @@ function mountSanitizedSVG(container, rawSvg) {
   return true;
 }
 
+export function mountNamespacedMermaidSVG(container, rawSvg) {
+  return mountSanitizedSVG(container, namespaceMermaidSVGIds(rawSvg, `blk-${++mermaidSeq}`));
+}
+
 export async function renderMermaidSVG(text, theme = isDarkTheme() ? 'dark' : 'default') {
   const cached = getCachedSVG(theme, text);
   if (cached) return cached;
@@ -107,7 +111,11 @@ export async function renderMermaidSVG(text, theme = isDarkTheme() ? 'dark' : 'd
       class: { htmlLabels: false },
       state: { htmlLabels: false },
       theme,
-      secure: ['secure', 'securityLevel', 'startOnLoad', 'suppressErrorRendering', 'maxTextSize', 'maxEdges', 'htmlLabels'],
+      secure: [
+        'secure', 'securityLevel', 'startOnLoad', 'suppressErrorRendering',
+        'maxTextSize', 'maxEdges', 'htmlLabels', 'themeCSS', 'fontFamily',
+        'altFontFamily', 'flowchart', 'class', 'state', 'themeVariables',
+      ],
     });
     const out = await lib.render(`argo-chat-mmd-${++mermaidSeq}`, text);
     const clean = sanitizeMermaidSVG(out?.svg || '');

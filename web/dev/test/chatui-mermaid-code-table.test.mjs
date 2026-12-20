@@ -80,6 +80,13 @@ test('sanitizeMermaidSVG strips scripts, slash-delimited handlers, foreignObject
   assert.match(ns, /id="arr-zoom-1"/);
   assert.match(ns, /url\(#arr-zoom-1\)/);
   assert.match(ns, /href="#arr-zoom-1"/);
+
+  // CSS hex-escape obfuscation, body:has(&) global DOM escape, and external fill=url(...) are stripped!
+  const clickjack = '<svg id="argo-chat-mmd-9"><style>body:has(#argo-chat-mmd-9) .btn{opacity:0;} #argo-chat-mmd-9 .node{p\\6f sition:fixed;background:\\75 rl(https://evil.example/x);fill:#123456;}</style><rect fill="url(https://evil.example/p)" marker-end="url(#m9)"/><defs><marker id="m9"></marker></defs></svg>';
+  const cleanedClickjack = sanitizeMermaidSVG(clickjack);
+  assert.doesNotMatch(cleanedClickjack, /body:has|:has\s*\(|position\s*:\s*fixed|https:\/\/evil\.example/i);
+  assert.match(cleanedClickjack, /#argo-chat-mmd-9 \.node/);
+  assert.match(cleanedClickjack, /marker-end="url\(#m9\)"/);
 });
 
 test('resolveContextRingModel & resolveEffortBadge use real usage/effort without faking defaults and distinguish standard vs ultra tones', () => {
