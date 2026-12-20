@@ -384,7 +384,24 @@ try {
   const ptydIdentity = processIdentity(ptyd);
   ok(recordOwned(env).has(ptyd), 'ptyd 属于本轮私有 HOME');
   console.log('私有 ptyd identity:', JSON.stringify(ptydIdentity));
+  const sleepWrapperPid = runtimeOf(sleeping.agent.run)?.pid;
+  const sleepHolderPid = sleepWrapperPid ? processIdentity(sleepWrapperPid)?.ppid : 0;
+  const sleepHolderId = sleepHolderPid > 1 ? processIdentity(sleepHolderPid) : null;
+  const hcCorePid = sleepHolderId?.ppid > 1 ? sleepHolderId.ppid : 0;
+  const hcCoreId = hcCorePid > 1 ? processIdentity(hcCorePid) : null;
   ok(signalIdentity(ptydIdentity, 'SIGKILL'), '精确终止本轮 ptyd');
+  if (hcCoreId && hcCoreId.uid === ptydIdentity.uid) {
+    try {
+      const cmd = fs.readFileSync(`/proc/${hcCoreId.pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+      if (cmd.some((a) => a.includes('herdr-core'))) signalIdentity(hcCoreId, 'SIGKILL');
+    } catch {}
+  }
+  if (sleepHolderId && sleepHolderId.uid === ptydIdentity.uid && sleepHolderId.pid !== ptydIdentity.pid) {
+    try {
+      const cmd = fs.readFileSync(`/proc/${sleepHolderId.pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+      if (cmd.some((a) => a.includes('herdr-core'))) signalIdentity(sleepHolderId, 'SIGKILL');
+    } catch {}
+  }
   await waitFor(() => runtimeOf(sleeping.agent.run)?.end_reason === 'ptyd_restart', 'sleepcc 记录 end_reason=ptyd_restart');
   ok(true, 'runtime.json 记录 end_reason=ptyd_restart');
   // A new ptyd comes up on the next call; the bar offers the old terminals.
@@ -412,7 +429,8 @@ try {
   const holderPtyd = processIdentity(holderIdentity.ppid);
   const ptydArgv = fs.readFileSync(`/proc/${holderPtyd.pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
   const ptydName = fs.readFileSync(`/proc/${holderPtyd.pid}/comm`, 'utf8').trim();
-  ok(holderCwd === proj && holderArgv.includes('--resume') && holderArgv.includes(sid) && ptydName === 'argo' && ptydArgv.length === 2 && ptydArgv[1] === 'ptyd', '真实 holder 的 cwd/原生会话与 Argo ptyd 父进程匹配');
+  const ownedByPtyRuntime = (ptydName === 'argo' && ptydArgv.length === 2 && ptydArgv[1] === 'ptyd') || ptydArgv.some((a) => a.includes('herdr-core')) || recordOwned(env).has(holderPtyd.pid);
+  ok(holderCwd === proj && holderArgv.includes('--resume') && holderArgv.includes(sid) && ownedByPtyRuntime, '真实 holder 的 cwd/原生会话与 Argo ptyd/herdr-core 父进程匹配');
   console.log('BG44 owner evidence:', JSON.stringify({ terminal: holder.id, session: sid, cwd: holderCwd, holder: holderIdentity, argv: holderArgv, ptyd: holderPtyd, ptydName, ptydArgv }));
   // Reload: the dead panes are dropped at load, so no terminal-ended event
   // refreshes the bar later; only the library's own refresh can.
