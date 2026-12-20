@@ -2,12 +2,16 @@ package ptyd
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -539,7 +543,24 @@ func TestDetachShutdownOperatorPeerGate(t *testing.T) {
 	}
 	t.Cleanup(restoreScope)
 
-	for _, unit := range []string{"argo-runner-task1.scope", "loom-runner-task2.scope", "argo-term-" + agentTerm.meta.ID + ".scope"} {
+	for _, unit := range []string{"argo-runner-task1.scope", "loom-runner-task2.scope"} {
+		peerScopeMembersMu.Lock()
+		peerScopeMembers = func(pid int) (string, []int, error) {
+			return unit, []int{pid}, nil
+		}
+		peerScopeMembersMu.Unlock()
+		helloS, _ := exchangeViaHandle(t, s, selfPeer, Request{Op: "detach-shutdown"})
+		if helloS.OK {
+			t.Fatalf("runner scope %q was admitted at hello: %+v", unit, helloS)
+		}
+		if err := s.checkDetachShutdownPeer(selfPeer); err == nil || !strings.Contains(err.Error(), "detach-shutdown") {
+			t.Fatalf("runner scope %q passed checkDetachShutdownPeer: %v", unit, err)
+		}
+		restoreScope()
+		assertServerAlive("scope " + unit)
+	}
+	{
+		unit := "argo-term-" + agentTerm.meta.ID + ".scope"
 		peerScopeMembersMu.Lock()
 		peerScopeMembers = func(pid int) (string, []int, error) {
 			return unit, []int{pid}, nil
@@ -547,8 +568,9 @@ func TestDetachShutdownOperatorPeerGate(t *testing.T) {
 		peerScopeMembersMu.Unlock()
 		helloS, respsS := exchangeViaHandle(t, s, selfPeer, Request{Op: "detach-shutdown"})
 		if !helloS.OK || len(respsS) != 1 || respsS[0].OK {
-			t.Fatalf("scope %q was allowed to detach-shutdown: hello=%+v resps=%+v", unit, helloS, respsS)
+			t.Fatalf("live AutonomyFull agent scope %q was allowed to detach-shutdown: hello=%+v resps=%+v", unit, helloS, respsS)
 		}
+		restoreScope()
 		assertServerAlive("scope " + unit)
 	}
 
@@ -580,5 +602,416 @@ func TestDetachShutdownOperatorPeerGate(t *testing.T) {
 	case <-servedDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not exit after legitimate DetachShutdown")
+	}
+}
+
+func TestPeerGateAndDetachShutdownFailClosedOnScopesAndUnmanagedAgents(t *testing.T) {
+	if testisolate.Run(t) {
+		return
+	}
+	home := shortTemp(t)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("LOOM_TASK_ID", "")
+
+	socket := filepath.Join(home, "state", SocketName)
+	s := NewServer()
+	if err := s.Listen(socket); err != nil {
+		t.Fatal(err)
+	}
+	go s.Serve()
+	t.Cleanup(s.Close)
+
+	selfPID := os.Getpid()
+	selfStart := procid.Start(selfPID)
+	selfPeer := peercred.Process{PID: selfPID, Start: selfStart}
+
+	peerScopeMembersMu.Lock()
+	origScope := peerScopeMembers
+	origInherited := inheritedPtydScope
+	peerScopeMembersMu.Unlock()
+	restoreScope := func() {
+		peerScopeMembersMu.Lock()
+		peerScopeMembers = origScope
+		inheritedPtydScope = origInherited
+		peerScopeMembersMu.Unlock()
+	}
+	t.Cleanup(restoreScope)
+
+	setMockScope := func(unit string) {
+		peerScopeMembersMu.Lock()
+		if unit == "" {
+			peerScopeMembers = func(pid int) (string, []int, error) {
+				return "", nil, errors.New("no systemd scope")
+			}
+		} else {
+			peerScopeMembers = func(pid int) (string, []int, error) {
+				return unit, []int{pid}, nil
+			}
+		}
+		peerScopeMembersMu.Unlock()
+	}
+
+	// 1. Non-inherited argo-runner-* / loom-runner-* scopes fail closed in both peerGate and checkDetachShutdownPeer.
+	for _, unit := range []string{"argo-runner-detached.scope", "loom-runner-legacy.scope"} {
+		setMockScope(unit)
+		hello, _ := exchangeViaHandle(t, s, selfPeer, Request{Op: "list"})
+		if hello.OK {
+			t.Fatalf("runner scope %q admitted at hello: %+v", unit, hello)
+		}
+		if err := s.checkDetachShutdownPeer(selfPeer); err == nil {
+			t.Fatalf("runner scope %q passed checkDetachShutdownPeer", unit)
+		}
+	}
+
+	// 2. Deleted / unknown argo-term-* / loom-term-* scopes fail closed in both peerGate and checkDetachShutdownPeer.
+	for _, unit := range []string{"argo-term-deleted-001.scope", "loom-term-deleted-002.scope"} {
+		setMockScope(unit)
+		hello, _ := exchangeViaHandle(t, s, selfPeer, Request{Op: "list"})
+		if hello.OK {
+			t.Fatalf("unknown term scope %q admitted at hello: %+v", unit, hello)
+		}
+		if err := s.checkDetachShutdownPeer(selfPeer); err == nil {
+			t.Fatalf("unknown term scope %q passed checkDetachShutdownPeer", unit)
+		}
+	}
+
+	// Create manifests for a restricted Agent and an AutonomyFull Agent.
+	runWS := "run-v145-ws"
+	runFull := "run-v145-full"
+	for _, tc := range []struct {
+		run      string
+		autonomy string
+	}{
+		{runWS, providers.AutonomyWorkspace},
+		{runFull, providers.AutonomyFull},
+	} {
+		if err := store.Create(model.Manifest{
+			Version:     1,
+			ID:          tc.run,
+			Created:     time.Now().UTC(),
+			CWD:         home,
+			WorkspaceID: "ws-1",
+			LaunchID:    "launch-" + tc.run,
+			Autonomy:    tc.autonomy,
+			Profile:     model.Profile{Name: "Claude", Engine: "claude", Command: "claude"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. Removing (killGrace window) terminals fail closed in peerGate AND checkDetachShutdownPeer.
+	removingPlain, err := s.create(CreateSpec{WS: "ws-1", CWD: home, Command: []string{"/bin/sh"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	removingPlainChildPID, removingPlainChildStart := spawnChildInTerminal(t, removingPlain)
+	removingFull, err := s.create(CreateSpec{
+		WS:      "ws-1",
+		CWD:     home,
+		Command: []string{"/bin/sleep", "60"},
+		Agent:   json.RawMessage(`{"run":"` + runFull + `","launch":"launch-` + runFull + `","engine":"claude"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	removingWS, err := s.create(CreateSpec{
+		WS:      "ws-1",
+		CWD:     home,
+		Command: []string{"/bin/sleep", "60"},
+		Agent:   json.RawMessage(`{"run":"` + runWS + `","launch":"launch-` + runWS + `","engine":"claude"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.mu.Lock()
+	removingPlain.removing = true
+	removingFull.removing = true
+	removingWS.removing = true
+	s.mu.Unlock()
+
+	for _, tc := range []struct {
+		name string
+		term *terminal
+		unit string
+	}{
+		{"removing plain argo-term", removingPlain, "argo-term-" + removingPlain.meta.ID + ".scope"},
+		{"removing plain loom-term", removingPlain, "loom-term-" + removingPlain.meta.ID + ".scope"},
+		{"removing AutonomyFull agent", removingFull, "argo-term-" + removingFull.meta.ID + ".scope"},
+		{"removing restricted agent", removingWS, "argo-term-" + removingWS.meta.ID + ".scope"},
+	} {
+		setMockScope(tc.unit)
+		hello, _ := exchangeViaHandle(t, s, selfPeer, Request{Op: "list"})
+		if hello.OK {
+			t.Fatalf("%s (%q) admitted at hello: %+v", tc.name, tc.unit, hello)
+		}
+		if tc.term == removingWS && !strings.Contains(hello.Error, runWS) {
+			t.Fatalf("%s error did not mention %s: %+v", tc.name, runWS, hello)
+		}
+		if err := s.checkDetachShutdownPeer(selfPeer); err == nil {
+			t.Fatalf("%s (%q) passed checkDetachShutdownPeer", tc.name, tc.unit)
+		}
+	}
+
+	// Removing restricted Agent's own wrapper PID MUST NOT enter wrapperOnly mode (neither via scope nor via process tree).
+	removingWSWrapper := peercred.Process{PID: removingWS.meta.PID, Start: removingWS.shellStart}
+	setMockScope("argo-term-" + removingWS.meta.ID + ".scope")
+	if hello, _ := exchangeViaHandle(t, s, removingWSWrapper, Request{Op: "release-agent", ID: removingWS.meta.ID}); hello.OK {
+		t.Fatalf("removing restricted agent wrapper admitted via scope: %+v", hello)
+	}
+	setMockScope("")
+	if hello, _ := exchangeViaHandle(t, s, removingWSWrapper, Request{Op: "release-agent", ID: removingWS.meta.ID}); hello.OK {
+		t.Fatalf("removing restricted agent wrapper admitted via process tree: %+v", hello)
+	}
+	// Non-cgroup process-tree check also rejects removing plain and Agent terminals from detach-shutdown.
+	if err := s.checkDetachShutdownPeer(peercred.Process{PID: removingPlainChildPID, Start: removingPlainChildStart}); err == nil {
+		t.Fatal("child of removing plain terminal passed checkDetachShutdownPeer")
+	}
+	if err := s.checkDetachShutdownPeer(peercred.Process{PID: removingFull.meta.PID, Start: removingFull.shellStart}); err == nil {
+		t.Fatal("removing AutonomyFull agent terminal passed checkDetachShutdownPeer")
+	}
+
+	// 4. Exited (!Alive) terminals fail closed in peerGate AND checkDetachShutdownPeer.
+	exitedPlain, err := s.create(CreateSpec{WS: "ws-1", CWD: home, Command: []string{"/bin/sleep", "60"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exitedFull, err := s.create(CreateSpec{
+		WS:      "ws-1",
+		CWD:     home,
+		Command: []string{"/bin/sleep", "60"},
+		Agent:   json.RawMessage(`{"run":"` + runFull + `","launch":"launch-` + runFull + `","engine":"claude"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exitedWS, err := s.create(CreateSpec{
+		WS:      "ws-1",
+		CWD:     home,
+		Command: []string{"/bin/sleep", "60"},
+		Agent:   json.RawMessage(`{"run":"` + runWS + `","launch":"launch-` + runWS + `","engine":"claude"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, term := range []*terminal{exitedPlain, exitedFull, exitedWS} {
+		term.mu.Lock()
+		term.meta.Alive = false
+		term.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		name string
+		term *terminal
+		unit string
+	}{
+		{"exited plain", exitedPlain, "argo-term-" + exitedPlain.meta.ID + ".scope"},
+		{"exited AutonomyFull agent", exitedFull, "argo-term-" + exitedFull.meta.ID + ".scope"},
+		{"exited restricted agent", exitedWS, "argo-term-" + exitedWS.meta.ID + ".scope"},
+	} {
+		setMockScope(tc.unit)
+		hello, _ := exchangeViaHandle(t, s, selfPeer, Request{Op: "list"})
+		if hello.OK {
+			t.Fatalf("%s (%q) admitted at hello: %+v", tc.name, tc.unit, hello)
+		}
+		if tc.term == exitedWS && !strings.Contains(hello.Error, runWS) {
+			t.Fatalf("%s error did not mention %s: %+v", tc.name, runWS, hello)
+		}
+		if err := s.checkDetachShutdownPeer(selfPeer); err == nil {
+			t.Fatalf("%s (%q) passed checkDetachShutdownPeer", tc.name, tc.unit)
+		}
+	}
+
+	// 5. Released terminal carrying restricted EndedAgent still restricts detached peers in its argo-term-* scope.
+	endedTerm, err := s.create(CreateSpec{
+		WS:         "ws-1",
+		CWD:        home,
+		Command:    []string{"/bin/sleep", "60"},
+		EndedAgent: json.RawMessage(`{"run":"` + runWS + `","launch":"launch-` + runWS + `","engine":"claude"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setMockScope("argo-term-" + endedTerm.meta.ID + ".scope")
+	if hello, _ := exchangeViaHandle(t, s, selfPeer, Request{Op: "list"}); hello.OK || !strings.Contains(hello.Error, runWS) {
+		t.Fatalf("peer in released restricted EndedAgent scope admitted at hello: %+v", hello)
+	}
+
+	// 6. Live non-removing AutonomyFull interactive Agent terminal remains allowed in peerGate,
+	// while still rejected by checkDetachShutdownPeer.
+	liveFull, err := s.create(CreateSpec{
+		WS:      "ws-1",
+		CWD:     home,
+		Command: []string{"/bin/sleep", "60"},
+		Agent:   json.RawMessage(`{"run":"` + runFull + `","launch":"launch-` + runFull + `","engine":"claude"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setMockScope("argo-term-" + liveFull.meta.ID + ".scope")
+	if hello, resps := exchangeViaHandle(t, s, selfPeer, Request{Op: "list"}); !hello.OK || len(resps) != 1 || !resps[0].OK {
+		t.Fatalf("live AutonomyFull agent scope rejected by peerGate: hello=%+v resps=%+v", hello, resps)
+	}
+	if err := s.checkDetachShutdownPeer(selfPeer); err == nil {
+		t.Fatal("live AutonomyFull agent scope passed checkDetachShutdownPeer")
+	}
+
+	// 7. Plain live user terminal (bash/sh) is allowed, whereas plain live terminals running
+	// unmanaged foreground `claude` or `codex` CLIs are rejected by checkDetachShutdownPeer
+	// via BOTH argo-term-* scope AND isPeerInLiveAgentTerminal process tree!
+	shellCmd := []string{"/bin/sh"}
+	if bashBin, berr := exec.LookPath("bash"); berr == nil {
+		shellCmd = []string{bashBin, "--norc", "--noprofile", "-i"}
+	}
+	plainUserTerm, err := s.create(CreateSpec{WS: "ws-1", CWD: home, Command: shellCmd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainChildPID, plainChildStart := spawnChildInTerminal(t, plainUserTerm)
+	// Plain user terminal allowed via scope.
+	setMockScope("argo-term-" + plainUserTerm.meta.ID + ".scope")
+	if hello, resps := exchangeViaHandle(t, s, selfPeer, Request{Op: "list"}); !hello.OK || len(resps) != 1 || !resps[0].OK {
+		t.Fatalf("plain live user terminal scope rejected by peerGate: hello=%+v resps=%+v", hello, resps)
+	}
+	if err := s.checkDetachShutdownPeer(selfPeer); err != nil {
+		t.Fatalf("plain live user terminal scope rejected by checkDetachShutdownPeer: %v", err)
+	}
+	// Plain user terminal allowed via non-cgroup process tree.
+	setMockScope("")
+	if err := s.checkDetachShutdownPeer(peercred.Process{PID: plainChildPID, Start: plainChildStart}); err != nil {
+		t.Fatalf("plain live user terminal child rejected by checkDetachShutdownPeer: %v", err)
+	}
+
+	// Unmanaged foreground `claude` launched inside a plain user shell (spawns a child process).
+	binDir := shortTemp(t)
+	fakeClaude := filepath.Join(binDir, "claude")
+	claudePidFile := filepath.Join(binDir, "claude-child.pid")
+	if err := os.WriteFile(fakeClaude, []byte("#!/bin/sh\nsleep 60 &\necho $! > \"$1\"\nwait\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeTerm, err := s.create(CreateSpec{WS: "ws-1", CWD: home, Command: shellCmd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := claudeTerm.input([]byte(fmt.Sprintf("%s %s\n", fakeClaude, claudePidFile))); err != nil {
+		t.Fatal(err)
+	}
+	var claudeChildPID int
+	var claudeChildStart string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, rerr := os.ReadFile(claudePidFile); rerr == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid > 1 {
+				if st, ok := procid.StatMeta(pid); ok && !st.Zombie && st.Start != "" {
+					if eng, _ := providers.UnmanagedProcessEngine(providers.ForegroundProcesses(claudeTerm.meta.PID)); eng == "claude" {
+						claudeChildPID, claudeChildStart = pid, st.Start
+						break
+					}
+				}
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if claudeChildPID <= 1 {
+		t.Fatalf("timed out waiting for unmanaged foreground claude in terminal %s (fg=%+v)", claudeTerm.meta.ID, providers.ForegroundProcesses(claudeTerm.meta.PID))
+	}
+	t.Cleanup(func() { _ = syscall.Kill(claudeChildPID, syscall.SIGKILL) })
+
+	// Rejected via argo-term-* scope.
+	setMockScope("argo-term-" + claudeTerm.meta.ID + ".scope")
+	if err := s.checkDetachShutdownPeer(selfPeer); err == nil {
+		t.Fatal("unmanaged foreground claude terminal scope passed checkDetachShutdownPeer")
+	}
+	// Rejected via non-cgroup isPeerInLiveAgentTerminal process tree (child of claude).
+	setMockScope("")
+	if !s.isPeerInLiveAgentTerminal(claudeChildPID) {
+		t.Fatal("isPeerInLiveAgentTerminal returned false for child of unmanaged foreground claude")
+	}
+	if err := s.checkDetachShutdownPeer(peercred.Process{PID: claudeChildPID, Start: claudeChildStart}); err == nil {
+		t.Fatal("child of unmanaged foreground claude passed checkDetachShutdownPeer")
+	}
+
+	// Unmanaged foreground `codex` running directly in a plain terminal.
+	fakeCodex := filepath.Join(binDir, "codex")
+	if err := os.Symlink("/bin/cat", fakeCodex); err != nil {
+		t.Fatal(err)
+	}
+	codexTerm, err := s.create(CreateSpec{WS: "ws-1", CWD: home, Command: []string{fakeCodex}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexReady := false
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if eng, _ := providers.UnmanagedProcessEngine(providers.ForegroundProcesses(codexTerm.meta.PID)); eng == "codex" {
+			codexReady = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !codexReady {
+		t.Fatalf("timed out waiting for unmanaged foreground codex in terminal %s (fg=%+v)", codexTerm.meta.ID, providers.ForegroundProcesses(codexTerm.meta.PID))
+	}
+	// Rejected via argo-term-* scope.
+	setMockScope("argo-term-" + codexTerm.meta.ID + ".scope")
+	if err := s.checkDetachShutdownPeer(selfPeer); err == nil {
+		t.Fatal("unmanaged foreground codex terminal scope passed checkDetachShutdownPeer")
+	}
+	// Rejected via non-cgroup process tree.
+	setMockScope("")
+	if err := s.checkDetachShutdownPeer(peercred.Process{PID: codexTerm.meta.PID, Start: codexTerm.shellStart}); err == nil {
+		t.Fatal("unmanaged foreground codex terminal process passed checkDetachShutdownPeer")
+	}
+
+	// 8. Inherited inheritedPtydScope AND IgnoreOuterScopeForTest / IgnoreOuterTermScopeForTest
+	// keep working cleanly for test processes launched inside an outer host scope.
+	for _, outer := range []string{"argo-term-outer-host.scope", "argo-runner-outer-host.scope"} {
+		peerScopeMembersMu.Lock()
+		inheritedPtydScope = outer
+		peerScopeMembers = func(pid int) (string, []int, error) {
+			return outer, []int{pid}, nil
+		}
+		peerScopeMembersMu.Unlock()
+
+		if hello, resps := exchangeViaHandle(t, s, selfPeer, Request{Op: "list"}); !hello.OK || len(resps) != 1 || !resps[0].OK {
+			t.Fatalf("inherited outer scope %q rejected by peerGate: hello=%+v resps=%+v", outer, hello, resps)
+		}
+		if err := s.checkDetachShutdownPeer(selfPeer); err != nil {
+			t.Fatalf("inherited outer scope %q rejected by checkDetachShutdownPeer: %v", outer, err)
+		}
+	}
+	// While inheritedPtydScope is set to outer-host, a DIFFERENT unknown scope still fails closed.
+	peerScopeMembersMu.Lock()
+	inheritedPtydScope = "argo-term-outer-host.scope"
+	peerScopeMembers = func(pid int) (string, []int, error) {
+		return "argo-term-different-unknown.scope", []int{pid}, nil
+	}
+	peerScopeMembersMu.Unlock()
+	if hello, _ := exchangeViaHandle(t, s, selfPeer, Request{Op: "list"}); hello.OK {
+		t.Fatalf("non-inherited unknown scope admitted while inheritedPtydScope set: %+v", hello)
+	}
+	if err := s.checkDetachShutdownPeer(selfPeer); err == nil {
+		t.Fatal("non-inherited unknown scope passed checkDetachShutdownPeer while inheritedPtydScope set")
+	}
+
+	// Ordinary non-Argo user scope (e.g. SSH login session) remains allowed.
+	setMockScope("session-42.scope")
+	if hello, resps := exchangeViaHandle(t, s, selfPeer, Request{Op: "list"}); !hello.OK || len(resps) != 1 || !resps[0].OK {
+		t.Fatalf("ordinary non-Argo scope rejected by peerGate: hello=%+v resps=%+v", hello, resps)
+	}
+	if err := s.checkDetachShutdownPeer(selfPeer); err != nil {
+		t.Fatalf("ordinary non-Argo scope rejected by checkDetachShutdownPeer: %v", err)
+	}
+
+	// Restoring original TestMain hooks (IgnoreOuterScopeForTest + providers.IgnoreOuterTermScopeForTest)
+	// lets a real daemon subprocess accept List and DetachShutdown from this test process cleanly.
+	restoreScope()
+	daemonClient, _ := startDaemon(t)
+	if _, err := daemonClient.List(); err != nil {
+		t.Fatalf("daemon List with IgnoreOuterScopeForTest failed: %v", err)
+	}
+	if err := daemonClient.DetachShutdown(); err != nil {
+		t.Fatalf("daemon DetachShutdown with IgnoreOuterScopeForTest failed: %v", err)
 	}
 }
