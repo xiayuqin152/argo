@@ -1414,8 +1414,12 @@ func ensureQueueWakerReparented(t TaskMeta, caller drainCallerScope) error {
 	sh.ExtraFiles = []*os.File{r}
 	sh.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	origPath, origArgs := sh.Path, slices.Clone(sh.Args)
-	if unit, _ := inScope(sh, runnerScopeUnit("drain")); unit != "" && caller.hasEnclosingEnv && caller.enclosingPath != "" {
-		if realBin := lookExecutableInPath("systemd-run", caller.enclosingPath); realBin != "" {
+	if unit, _ := inScope(sh, runnerScopeUnit("drain")); unit != "" && caller.hasEnclosingEnv {
+		var realBin string
+		if caller.enclosingPath != "" {
+			realBin = lookExecutableInPath("systemd-run", caller.enclosingPath)
+		}
+		if realBin != "" {
 			sh.Path = realBin
 			sh.Args[0] = realBin
 		} else {
@@ -1461,7 +1465,12 @@ func WakeQueueForPeer(peerTask, peerTaskRun, peerRun string, isAgent bool, execu
 			scope.hasTaskTeam = true
 			scope.taskTeam = callerTask.Team
 			scope.taskFamilyID = firstNonEmpty(callerTask.TaskID, callerTask.ID)
-			narrowCap(callerTask.Autonomy)
+			if callerTask.Autonomy != "" {
+				if !ValidAutonomy(callerTask.Autonomy) {
+					return false, fmt.Errorf("任务 %s 自主级别无效：%q", firstNonEmpty(callerTask.ID, peerTask), callerTask.Autonomy)
+				}
+				narrowCap(callerTask.Autonomy)
+			}
 			run := firstNonEmpty(peerTaskRun, callerTask.Run)
 			scope.team = taskTeamAuth{run: run, scoped: true}
 			if run != "" {

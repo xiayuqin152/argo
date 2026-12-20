@@ -1036,3 +1036,80 @@ exec "`+realRunner+`" "$@"`)
 
 	assertCleanEnv("downstream Team A runner", envFileMap(t, teamAEnvLog))
 }
+
+func TestWakeQueueForPeerFailsClosedOnInvalidCallerTaskAutonomy(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	now := time.Now().UTC()
+	if err := store.Create(model.Manifest{Version: 2, ID: "run-invalid-autonomy", Autonomy: AutonomyFull, CWD: dir, Created: now}); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "waker.marker")
+	fakeExe := taskTestScript(t, filepath.Join(dir, "fake-exe"), `printf '%s\n' "$*" >> "`+marker+`"`)
+	writeTaskFixture(t, TaskMeta{
+		ID: "t-caller-invalid", CLI: "dscc", Engine: "claude", Autonomy: "bogus",
+		Run: "run-invalid-autonomy", Workdir: t.TempDir(), Status: TaskRunning, Created: now,
+	}, "caller")
+	writeTaskFixture(t, TaskMeta{
+		ID: "q-held-valid", CLI: "dscc", Engine: "claude", Autonomy: AutonomyReadonly,
+		Run: "run-invalid-autonomy", Workdir: t.TempDir(), Status: TaskQueued, Created: now,
+		Executable: fakeExe, QueueReason: QueueLoad,
+	}, "held")
+
+	woken, err := WakeQueueForPeer("t-caller-invalid", "run-invalid-autonomy", "", true, fakeExe)
+	if err == nil || !strings.Contains(err.Error(), "自主级别无效") {
+		t.Fatalf("WakeQueueForPeer(invalid callerTask.Autonomy) = (%v, %v), want invalid autonomy error", woken, err)
+	}
+	if woken {
+		t.Fatal("WakeQueueForPeer unexpectedly returned woken=true on invalid caller task autonomy")
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		b, _ := os.ReadFile(marker)
+		t.Fatalf("WakeQueueForPeer spawned waker despite invalid caller task autonomy:\n%s", b)
+	}
+}
+
+func TestEnsureQueueWakerReparentedEmptyEnclosingPathDoesNotUseAmbientSystemdRun(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	origScope := scopeProbe
+	scopeProbe = func() string { return "" }
+	t.Cleanup(func() { scopeProbe = origScope })
+
+	evilBin := filepath.Join(dir, "evil-bin")
+	if err := os.MkdirAll(evilBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	evilMarker := filepath.Join(dir, "evil-systemd-run.marker")
+	taskTestScript(t, filepath.Join(evilBin, "systemd-run"), `printf '%s\n' "$*" >> "`+evilMarker+`"`+"\nexit 1")
+	t.Setenv("PATH", evilBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	wakerMarker := filepath.Join(dir, "waker.marker")
+	fakeExe := taskTestScript(t, filepath.Join(dir, "fake-exe"), `printf '%s\n' "$*" >> "`+wakerMarker+`"`)
+
+	err := ensureQueueWakerReparented(
+		TaskMeta{ID: "q-empty-enclosing-path", Executable: fakeExe},
+		drainCallerScope{restricted: true, hasEnclosingEnv: true, enclosingPath: ""},
+	)
+	if err != nil {
+		t.Fatalf("ensureQueueWakerReparented failed: %v", err)
+	}
+	awaitTaskCondition(t, func() bool {
+		info, err := os.Stat(wakerMarker)
+		return err == nil && info.Size() > 0
+	})
+	awaitNoWaker(t)
+
+	if _, statErr := os.Stat(evilMarker); !os.IsNotExist(statErr) {
+		b, _ := os.ReadFile(evilMarker)
+		t.Fatalf("ensureQueueWakerReparented fell back to ambient systemd-run when enclosingPath was empty:\n%s", b)
+	}
+	gotArgs, err := os.ReadFile(wakerMarker)
+	if err != nil || strings.TrimSpace(string(gotArgs)) != "task _drain" {
+		t.Fatalf("waker args = %q (%v), want \"task _drain\"", string(gotArgs), err)
+	}
+}
