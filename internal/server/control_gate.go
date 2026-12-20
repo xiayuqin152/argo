@@ -577,6 +577,11 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 					req.Session = key
 				}
 			}
+		} else if !terminalCreate {
+			if _, ok := providers.PeerDescendsFromAgentCLI(peer); ok {
+				req.Agent = true
+				return &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+			}
 		}
 	}
 	if uiCall && scope.agent && req.Run == "" && req.Terminal == "" && req.TaskRun == "" && req.Method != "ui.notify" {

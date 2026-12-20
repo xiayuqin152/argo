@@ -471,9 +471,11 @@ func TestControlGateNonForegroundAndAncestorUnmanagedAgentHardening(t *testing.T
 		if b, rerr := os.ReadFile(bgPidFile); rerr == nil {
 			if p, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && p > 1 {
 				if st, ok := procid.StatMeta(p); ok && !st.Zombie {
-					if eng, _ := providers.UnmanagedProcessEngine(providers.ForegroundProcesses(bgTerm.PID)); eng == "" {
-						bgPID = p
-						break
+					if eng, aok := providers.AnyAgentProcessInPIDs([]int{p}); aok && eng == "claude" {
+						if fgEng, _ := providers.UnmanagedProcessEngine(providers.ForegroundProcesses(bgTerm.PID)); fgEng == "" {
+							bgPID = p
+							break
+						}
 					}
 				}
 			}
@@ -529,8 +531,10 @@ func TestControlGateNonForegroundAndAncestorUnmanagedAgentHardening(t *testing.T
 		if b, rerr := os.ReadFile(stopPidFile); rerr == nil {
 			if p, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && p > 1 {
 				if st, ok := procid.StatMeta(p); ok && !st.Zombie {
-					stopPID = p
-					break
+					if eng, aok := providers.AnyAgentProcessInPIDs([]int{p}); aok && eng == "codex" {
+						stopPID = p
+						break
+					}
 				}
 			}
 		}
@@ -618,5 +622,78 @@ func TestControlGateNonForegroundAndAncestorUnmanagedAgentHardening(t *testing.T
 	}
 	if _, bound, err := e.s.ReviewCallerWorkspaces(context.Background(), control.Request{Peer: extChildPID}); !bound || control.ExitCode(err) != control.CodeFailed {
 		t.Fatalf("ReviewCallerWorkspaces(unhosted external claude) = (bound=%v, err=%v), want bound=true CodeFailed", bound, err)
+	}
+
+	// Regression: unhosted external Agent CLI children must also fail closed across
+	// non-create ui.*, agent.continue, task.wake-queue, task.stuck,
+	// worktree.protection, and index.def/index.symbols.
+	for _, op := range []string{"ui.open", "ui.terminal.focus"} {
+		uiReq := control.Request{Method: op}
+		err := e.s.ControlGate(extChildPID, &uiReq)
+		if control.ExitCode(err) != control.CodeFailed || !uiReq.Agent || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+			t.Fatalf("external unmanaged claude %s = (%+v, %v), want Agent=true CodeFailed", op, uiReq, err)
+		}
+	}
+
+	contReq := control.Request{Method: "agent.continue", Params: json.RawMessage(`{"run":"v146-unhosted-target","action":"cancel"}`)}
+	if err := e.s.ControlGate(extChildPID, &contReq); err != nil {
+		t.Fatalf("ControlGate(unhosted external claude, agent.continue) = %v, want gate pass to handler fail-closed", err)
+	}
+	contReq.Peer = extChildPID
+	if _, err := e.s.handleContinueControl(context.Background(), contReq); control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+		t.Fatalf("handleContinueControl(unhosted external claude) = %v, want CodeFailed workspace binding error", err)
+	}
+
+	wakeReq := control.Request{Method: "task.wake-queue"}
+	if err := e.s.ControlGate(extChildPID, &wakeReq); err != nil {
+		t.Fatalf("ControlGate(unhosted external claude, task.wake-queue) = %v, want gate pass to handler fail-closed", err)
+	}
+	wakeReq.Peer = extChildPID
+	if _, err := e.s.handleTaskWakeQueueControl(context.Background(), wakeReq); control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "没有可信的任务或团队身份") {
+		t.Fatalf("handleTaskWakeQueueControl(unhosted external claude) = %v, want CodeFailed identity error", err)
+	}
+
+	stuckReq := control.Request{Method: "task.stuck", Params: json.RawMessage(`{"ids":["t-unhosted"]}`)}
+	if err := e.s.ControlGate(extChildPID, &stuckReq); err != nil {
+		t.Fatalf("ControlGate(unhosted external claude, task.stuck) = %v, want gate pass to handler fail-closed", err)
+	}
+	stuckReq.Peer = extChildPID
+	if _, err := e.s.handleTaskStuckControl(context.Background(), stuckReq); control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+		t.Fatalf("handleTaskStuckControl(unhosted external claude) = %v, want CodeFailed workspace binding error", err)
+	}
+
+	wtParams, err := json.Marshal(worktreeProtectionParams{Paths: []string{repo}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtReq := control.Request{Method: "worktree.protection", Params: wtParams}
+	if err := e.s.ControlGate(extChildPID, &wtReq); err != nil {
+		t.Fatalf("ControlGate(unhosted external claude, worktree.protection) = %v, want gate pass to handler fail-closed", err)
+	}
+	wtReq.Peer = extChildPID
+	if _, err := e.s.handleWorktreeProtectionControl(context.Background(), wtReq); control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+		t.Fatalf("handleWorktreeProtectionControl(unhosted external claude) = %v, want CodeFailed workspace binding error", err)
+	}
+
+	for _, tc := range []struct {
+		method string
+		def    bool
+		params indexParams
+	}{
+		{method: "index.def", def: true, params: indexParams{Name: "Foo", WS: ws.ID, Cwd: repo}},
+		{method: "index.symbols", def: false, params: indexParams{Query: "Foo", WS: ws.ID, Cwd: repo}},
+	} {
+		raw, err := json.Marshal(tc.params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idxReq := control.Request{Method: tc.method, Params: raw}
+		if err := e.s.ControlGate(extChildPID, &idxReq); err != nil {
+			t.Fatalf("ControlGate(unhosted external claude, %s) = %v, want gate pass to handler fail-closed", tc.method, err)
+		}
+		idxReq.Peer = extChildPID
+		if _, err := e.s.indexQuery(context.Background(), idxReq, tc.def); control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+			t.Fatalf("indexQuery(unhosted external claude, %s) = %v, want CodeFailed workspace binding error", tc.method, err)
+		}
 	}
 }

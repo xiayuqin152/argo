@@ -196,9 +196,11 @@ func TestV146ReleasedEndedAgentAndNonForegroundUnmanagedAgentHardening(t *testin
 		if b, rerr := os.ReadFile(bgPidFile); rerr == nil {
 			if p, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && p > 1 {
 				if st, ok := procid.StatMeta(p); ok && !st.Zombie {
-					if eng, _ := providers.UnmanagedProcessEngine(providers.ForegroundProcesses(bgTerm.meta.PID)); eng == "" {
-						bgPID = p
-						break
+					if eng, aok := providers.AnyAgentProcessInPIDs([]int{p}); aok && eng == "claude" {
+						if fgEng, _ := providers.UnmanagedProcessEngine(providers.ForegroundProcesses(bgTerm.meta.PID)); fgEng == "" {
+							bgPID = p
+							break
+						}
 					}
 				}
 			}
@@ -241,8 +243,10 @@ func TestV146ReleasedEndedAgentAndNonForegroundUnmanagedAgentHardening(t *testin
 		if b, rerr := os.ReadFile(stopPidFile); rerr == nil {
 			if p, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && p > 1 {
 				if st, ok := procid.StatMeta(p); ok && !st.Zombie {
-					stopPID = p
-					break
+					if eng, aok := providers.AnyAgentProcessInPIDs([]int{p}); aok && eng == "codex" {
+						stopPID = p
+						break
+					}
 				}
 			}
 		}

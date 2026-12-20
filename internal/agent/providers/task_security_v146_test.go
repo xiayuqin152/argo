@@ -79,8 +79,10 @@ func TestAnyAgentProcessInTreeAndPeerDescendsFromAgentCLI(t *testing.T) {
 			return false
 		}
 		if st, ok := procid.StatMeta(p); ok && !st.Zombie {
-			bgPID = p
-			return true
+			if eng, aok := AnyAgentProcessInPIDs([]int{p}); aok && eng == "claude" {
+				bgPID = p
+				return true
+			}
 		}
 		return false
 	})

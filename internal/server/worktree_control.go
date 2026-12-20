@@ -261,6 +261,8 @@ func (s *Server) resolveWorktreeProtectionScope(req control.Request) (worktreePr
 		if ext := s.externalPeer(req.Peer); ext != nil {
 			isAgent = true
 			wsID = ext.Workspace
+		} else if _, ok := providers.PeerDescendsFromAgentCLI(req.Peer); ok {
+			isAgent = true
 		}
 	}
 	if !isAgent {
@@ -274,30 +276,32 @@ func (s *Server) resolveWorktreeProtectionScope(req control.Request) (worktreePr
 
 // RegisterWorktreeControl adds worktree.protection to the control socket.
 func (s *Server) RegisterWorktreeControl(c *control.Server) {
-	c.Handle("worktree.protection", func(ctx context.Context, req control.Request) (any, error) {
-		var p worktreeProtectionParams
-		if err := decodeControl(req, &p); err != nil {
-			return nil, err
+	c.Handle("worktree.protection", s.handleWorktreeProtectionControl)
+}
+
+func (s *Server) handleWorktreeProtectionControl(ctx context.Context, req control.Request) (any, error) {
+	var p worktreeProtectionParams
+	if err := decodeControl(req, &p); err != nil {
+		return nil, err
+	}
+	if len(p.Paths) > maxWorktreeProtectionPaths {
+		return nil, &control.Error{Msg: "参数无效：一次最多查询 64 个工作树", Code: control.CodeUsage}
+	}
+	paths := make([]string, 0, len(p.Paths))
+	for _, path := range p.Paths {
+		if !filepath.IsAbs(path) {
+			return nil, &control.Error{Msg: "参数无效：工作树需要绝对路径", Code: control.CodeUsage}
 		}
-		if len(p.Paths) > maxWorktreeProtectionPaths {
-			return nil, &control.Error{Msg: "参数无效：一次最多查询 64 个工作树", Code: control.CodeUsage}
+		paths = append(paths, filepath.Clean(path))
+	}
+	scope, err := s.resolveWorktreeProtectionScope(req)
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range paths {
+		if !scope.allows(path) {
+			return nil, &control.Error{Msg: fmt.Sprintf("拒绝访问：工作树路径不在调用方工作区内：%s", path), Code: control.CodeFailed}
 		}
-		paths := make([]string, 0, len(p.Paths))
-		for _, path := range p.Paths {
-			if !filepath.IsAbs(path) {
-				return nil, &control.Error{Msg: "参数无效：工作树需要绝对路径", Code: control.CodeUsage}
-			}
-			paths = append(paths, filepath.Clean(path))
-		}
-		scope, err := s.resolveWorktreeProtectionScope(req)
-		if err != nil {
-			return nil, err
-		}
-		for _, path := range paths {
-			if !scope.allows(path) {
-				return nil, &control.Error{Msg: fmt.Sprintf("拒绝访问：工作树路径不在调用方工作区内：%s", path), Code: control.CodeFailed}
-			}
-		}
-		return map[string]any{"worktrees": s.ProtectWorktrees(ctx, paths)}, nil
-	})
+	}
+	return map[string]any{"worktrees": s.ProtectWorktrees(ctx, paths)}, nil
 }
