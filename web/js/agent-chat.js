@@ -554,7 +554,18 @@ export class AgentChat {
     this.effortPopover = h('div.chat-effort-popover', { role: 'dialog', 'aria-label': '选择推理强度', hidden: true });
     this.attachmentList = bindChatImageStrip(h('div.chat-attachments', { 'aria-label': '待发附件' }));
     this.draftWarning = h('div.chat-draft-warning', { role: 'status', hidden: true });
-    this.input = h('textarea.text.chat-input', { rows: '1', 'aria-label': '聊天消息', disabled: true, placeholder: '描述目标，或输入 / 使用命令…', title: 'Enter 发送 · Shift+Enter 换行' });
+    this.basePlaceholder = '描述目标，或输入 / 使用命令…';
+    this.ghostSuggestion = '';
+    this.ghostStintKey = '';
+    this.ghostConsumedKey = '';
+    this.ghostProbe = null;
+    this.ghostRetryTimer = null;
+    this.ghostUnsupported = false;
+    this.input = h('textarea.text.chat-input', { rows: '1', 'aria-label': '聊天消息', disabled: true, placeholder: this.basePlaceholder, title: 'Enter 发送 · Shift+Enter 换行' });
+    this.ghostTextEl = h('span.chat-ghost-text');
+    this.ghostBadgeEl = h('kbd.chat-ghost-badge', '→ / Tab');
+    this.ghostOverlay = h('div.chat-ghost-overlay', { hidden: true, 'aria-hidden': 'true' }, this.ghostTextEl, this.ghostBadgeEl);
+    this.inputWrap = h('div.chat-input-wrap', this.input, this.ghostOverlay);
     this.fileInput = h('input.chat-file-input', { type: 'file', multiple: true, hidden: true, tabindex: '-1', 'aria-label': '选择附件', onchange: () => {
       if (this.disposed) return;
       const files = [...this.fileInput.files]; this.fileInput.value = '';
@@ -582,7 +593,7 @@ export class AgentChat {
       else this.sendImmediate();
     } }, '插话');
     this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, h('span', '发送'), icon('arrowUp'));
-    this.composer = h('div.chat-composer', { tabindex: '-1' }, this.attachmentList, this.draftWarning, this.input,
+    this.composer = h('div.chat-composer', { tabindex: '-1' }, this.attachmentList, this.draftWarning, this.inputWrap,
       h('div.chat-compose-actions', this.extraBtn, this.attachBtn, this.modelBtn, this.effortBtn, this.access,
         this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.stopAction, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
@@ -611,12 +622,19 @@ export class AgentChat {
     pane.host.after(this.el);
     this.ime = createImeGuard();
     this.unbindIme = bindImeGuard(this.input, this.ime);
+    this.input.addEventListener('compositionstart', () => this.syncGhostOverlay());
+    this.input.addEventListener('compositionend', () => this.syncGhostOverlay());
     this.input.addEventListener('keydown', (e) => {
       e.stopPropagation();
       this.restoreDraftCaret();
       this.p.markSeen();
       if (this.ime.ownsKeyDown(e)) return;
       if (this.handleSlashKeyDown(e)) return;
+      if ((e.key === 'Tab' || e.key === 'ArrowRight') && !e.defaultPrevented
+        && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && this.acceptGhostSuggestion()) {
+        e.preventDefault();
+        return;
+      }
       if (e.key === 'Escape' && this.effortOpen && (!this.effortDialog || this.effortDialog.isTop()) && !(typeof menuOpen === 'function' && menuOpen())) {
         e.preventDefault();
         this.closeEffortPopover(true);
@@ -1296,13 +1314,18 @@ export class AgentChat {
         ? decision.enter === 'steer' ? '补充说明，直接加入当前回合…'
           : decision.enter === 'queue' ? '补充说明，当前回合结束后发送…' : '补充说明…'
         : '描述目标，或输入 / 使用命令…';
-      if (this.input.placeholder !== hint) this.input.placeholder = hint;
+      this.basePlaceholder = hint;
       const locked = !ready || hasPayload || !!this.uploading || card?.state === 'working' || card?.compacting === true || card?.engine !== 'claude';
       if (this.effortBtn.disabled !== locked) this.effortBtn.disabled = locked;
       if (locked && this.effortOpen) this.closeEffortPopover(false);
-    } else if (this.effortOpen && (!ready || !!this.uploading || card?.state === 'working' || card?.state === 'waiting' || card?.compacting === true || this.currentEngine() !== 'claude')) {
-      this.closeEffortPopover(false);
+    } else {
+      this.basePlaceholder = '描述目标，或输入 / 使用命令…';
+      if (this.effortOpen && (!ready || !!this.uploading || card?.state === 'working' || card?.state === 'waiting' || card?.compacting === true || this.currentEngine() !== 'claude')) {
+        this.closeEffortPopover(false);
+      }
     }
+    this.syncGhostSuggestionProbe(card);
+    this.syncGhostOverlay(card);
     if (this.interjectBtn) {
       const sec = decision.secondary;
       if (this.interjectBtn.hidden !== !sec.show) this.interjectBtn.hidden = !sec.show;
@@ -5556,6 +5579,7 @@ export class AgentChat {
       this.approvalKey = '[]';
       this.approvalCards = null;
       if (this.approvals.children?.length) this.approvals.replaceChildren();
+      this.syncGhostOverlay();
       return;
     }
     const context = this.sessionContext(), previous = this.approvalContext;
@@ -5581,6 +5605,7 @@ export class AgentChat {
     });
     const key = JSON.stringify([...ids]);
     if (key !== this.approvalKey) { this.approvalKey = key; this.approvals.replaceChildren(...nodes); }
+    this.syncGhostOverlay();
   }
   recordScrollGeom() {
     if (!this.scroller) return;
@@ -6125,6 +6150,7 @@ export class AgentChat {
     this.slashMenu.hidden = false;
     this.renderSlashMenu();
     this.bindPopoverOutsideClose();
+    this.syncGhostOverlay();
   }
   renderSlashMenu() {
     if (!this.slashMenu) return;
@@ -6152,6 +6178,7 @@ export class AgentChat {
     this.slashIndex = 0;
     if (this.slashMenu) { this.slashMenu.hidden = true; this.slashMenu.replaceChildren(); }
     this.unbindPopoverOutsideClose();
+    this.syncGhostOverlay();
   }
   handleSlashKeyDown(e) {
     if (e.key === 'Escape' && (this.slashMenuOpen || this.slashLookupPending)) {
@@ -6505,6 +6532,7 @@ export class AgentChat {
       document.addEventListener('keydown', this.onEffortKeyDown, true);
     }
     this.bindPopoverOutsideClose();
+    this.syncGhostOverlay();
     this.effortPopover.querySelector?.('.chat-effort-option')?.focus?.({ preventScroll: true });
   }
   closeEffortPopover(restoreFocus = false) {
@@ -6524,6 +6552,7 @@ export class AgentChat {
     this.effortBtn?.setAttribute?.('aria-expanded', 'false');
     if (this.effortPopover) { this.effortPopover.hidden = true; this.effortPopover.replaceChildren(); }
     this.unbindPopoverOutsideClose();
+    this.syncGhostOverlay();
     if (restoreFocus && !this.disposed) this.focus();
   }
   dismissInlineCard() {
@@ -6657,8 +6686,126 @@ export class AgentChat {
       this.notice.textContent = `发送 Esc 失败：${e?.message || e}`;
     }
   }
+  hasPendingApproval() {
+    if (!this.approvalItems?.size) return false;
+    const ws = this.p?.ws, run = this.p?.agent?.run || '';
+    for (const raw of this.approvalItems.values()) {
+      const it = typeof this.normalizeApprovalItem === 'function' ? this.normalizeApprovalItem(raw) : raw;
+      if (it?.status === 'pending' && it.workspace === ws && (it.run ? it.run === run : !run && it.terminal === this.p?.id)) return true;
+    }
+    return false;
+  }
+  isGhostVisible(card = this.currentCard()) {
+    return !!(
+      this.active && !this.disposed && this.ghostOverlay
+      && this.ghostSuggestion && this.ghostStintKey && this.ghostConsumedKey !== this.ghostStintKey
+      && this.isComposerReady()
+      && !this.uploading && !this.composerReplying && !this.editingComment
+      && !this.ime?.composing
+      && !this.slashMenuOpen && !this.effortOpen
+      && !(this.input?.value?.length > 0) && !(this.attachments?.length > 0)
+      && card?.state !== 'working' && card?.state !== 'waiting' && card?.state !== 'error'
+      && !card?.compacting && !card?.ask && !this.screenDialog
+      && !this.hasPendingApproval()
+      && (this.runStatus ? this.runStatus.hidden : true)
+    );
+  }
+  syncGhostOverlay(card = this.currentCard()) {
+    if (!this.ghostOverlay || !this.input) return;
+    const show = this.isGhostVisible(card);
+    const text = show ? this.ghostSuggestion : '';
+    if (this.ghostTextEl.textContent !== text) this.ghostTextEl.textContent = text;
+    if (this.ghostOverlay.hidden !== !show) this.ghostOverlay.hidden = !show;
+    const baseHint = this.basePlaceholder || '描述目标，或输入 / 使用命令…';
+    const wantPlaceholder = show ? '' : baseHint;
+    if (this.input.placeholder !== wantPlaceholder) this.input.placeholder = wantPlaceholder;
+  }
+  cancelGhostProbe({ clearState = false } = {}) {
+    this.ghostProbe?.abort();
+    this.ghostProbe = null;
+    if (this.ghostRetryTimer && typeof clearTimeout === 'function') clearTimeout(this.ghostRetryTimer);
+    this.ghostRetryTimer = null;
+    if (clearState) {
+      this.ghostSuggestion = '';
+      this.ghostStintKey = '';
+      this.ghostConsumedKey = '';
+    }
+  }
+  syncGhostSuggestionProbe(card = this.currentCard()) {
+    const engine = this.currentEngine();
+    const hasHistory = !!(this.windowPage?.items?.length || card?.state === 'done' || card?.state === 'seen'
+      || card?.state === 'unread-done' || card?.lastReply || card?.reply);
+    const eligible = this.active && !this.disposed && !this.ghostUnsupported
+      && (typeof document === 'undefined' || !document.hidden)
+      && this.isComposerReady()
+      && typeof this.api?.terminalSuggestion === 'function'
+      && !!this.p?.id
+      && (engine === 'claude' || engine === 'codex')
+      && hasHistory
+      && card?.state !== 'working' && card?.state !== 'waiting' && card?.state !== 'error'
+      && !card?.compacting && !card?.ask && !this.screenDialog
+      && (this.runStatus ? this.runStatus.hidden : true);
+    if (!eligible) {
+      this.cancelGhostProbe({ clearState: card?.state === 'working' || card?.state === 'waiting' || this.isDead() || !this.identity && !this.unboundWritable });
+      return;
+    }
+    const stintKey = `${this.p.id}|${this.identity?.id || this.p?.agent?.run || ''}|${card?.stateStartedAt || card?.stateAt || ''}|${this.end ?? ''}`;
+    if (stintKey === this.ghostStintKey) return;
+    this.cancelGhostProbe({ clearState: false });
+    this.ghostStintKey = stintKey;
+    this.ghostSuggestion = '';
+    const delays = [180, 1100, 2500, 4600];
+    let attempt = 0;
+    const context = this.sessionContext();
+    const runProbe = () => {
+      this.ghostRetryTimer = null;
+      if (this.disposed || !this.active || this.ghostUnsupported || this.ghostStintKey !== stintKey
+        || this.ghostConsumedKey === stintKey || this.ghostSuggestion || !this.sameSession(context)
+        || (typeof document !== 'undefined' && document.hidden)) return;
+      const ctl = this.ghostProbe = typeof AbortController === 'function' ? new AbortController() : { signal: null, abort() {} };
+      Promise.resolve(this.api.terminalSuggestion(this.p.id, ctl.signal)).then((res) => {
+        if (this.ghostProbe !== ctl) return;
+        this.ghostProbe = null;
+        if (this.disposed || this.ghostStintKey !== stintKey || !this.sameSession(context)) return;
+        const text = typeof res?.suggestion === 'string' ? res.suggestion.replace(/\s+/g, ' ').trim() : '';
+        if (text) {
+          this.ghostSuggestion = text;
+          this.syncGhostOverlay();
+          return;
+        }
+        if (attempt < delays.length && typeof setTimeout === 'function') {
+          this.ghostRetryTimer = setTimeout(runProbe, delays[attempt++]);
+        }
+      }, (err) => {
+        if (this.ghostProbe === ctl) this.ghostProbe = null;
+        if (err?.status === 404) this.ghostUnsupported = true;
+      });
+    };
+    if (typeof setTimeout === 'function') {
+      this.ghostRetryTimer = setTimeout(runProbe, delays[attempt++]);
+    } else {
+      runProbe();
+    }
+  }
+  acceptGhostSuggestion() {
+    if (!this.isGhostVisible()) return false;
+    const text = this.ghostSuggestion;
+    this.ghostConsumedKey = this.ghostStintKey;
+    this.cancelGhostProbe({ clearState: false });
+    this.input.value = text;
+    this.input.setSelectionRange?.(text.length, text.length);
+    this.draftCaret = null;
+    this.editDraft();
+    this.syncDraftPresence();
+    this.resizeInput();
+    this.updateComposer();
+    this.saveDraft();
+    this.focus();
+    return true;
+  }
   dispose({ saveDraft = true } = {}) {
     if (!saveDraft) this.dropDraft = true;
+    this.cancelGhostProbe({ clearState: true });
     this.dialogProbe?.abort(); this.dialogProbe = null;
     if (this.dialogRefreshTimer) { clearTimeout(this.dialogRefreshTimer); this.dialogRefreshTimer = null; }
     this.closeSlashMenu?.(); this.closeEffortPopover?.(false); this.unbindPopoverOutsideClose?.();

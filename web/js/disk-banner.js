@@ -31,7 +31,7 @@ function render(hostID, key) {
   const old = nodes.get(key);
   nodes.set(key, node);
   if (activeHostID() === hostID) {
-    if (old?.isConnected) old.replaceWith(node); else host().append(node);
+    if (old?.isConnected) old.replaceWith(node); else host().prepend(node);
   } else {
     old?.remove();
   }
@@ -47,8 +47,8 @@ function syncActiveHost() {
   const activeNodes = nodesByHost.get(current);
   if (!activeNodes) return;
   const container = host();
-  for (const node of activeNodes.values()) {
-    if (!node.isConnected) container.append(node);
+  for (const node of [...activeNodes.values()].reverse()) {
+    if (!node.isConnected) container.prepend(node);
   }
 }
 
