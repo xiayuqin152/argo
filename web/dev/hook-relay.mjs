@@ -30,6 +30,10 @@ function parentAlive() {
   }
 }
 
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  process.on(sig, () => process.exit(0));
+}
+
 function runtimeReady() {
   try {
     const launchID = process.env.LOOM_LAUNCH_ID || '';
@@ -39,7 +43,7 @@ function runtimeReady() {
     }
     const raw = fs.readFileSync(path.join(sessionDir, 'runtime.json'), 'utf8');
     const rt = JSON.parse(raw);
-    return Number.isInteger(rt?.pid) && rt.pid > 0 && rt.ended_at == null;
+    return Number.isInteger(rt?.pid) && rt.pid > 0 && rt.exited == null && (!launchID || !rt.launch_id || rt.launch_id === launchID);
   } catch {
     return false;
   }

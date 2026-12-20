@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { freePort, connectPage, CHROME, killStarted, processStart } from './cdp.mjs';
-import { hookRelayShell, loomdBinary, sendAgentHookSync, trackTestEnv, shotsDir } from './e2e-args.mjs';
+import { hookRelayShell, loomdBinary, recordOwned, sendAgentHookSync, stopOwned, trackTestEnv, shotsDir } from './e2e-args.mjs';
 import { createProjectFixture } from './project-fixture.mjs';
 import { provideRipgrep, safePath } from './safe-path.mjs';
 
@@ -50,19 +50,22 @@ fs.writeFileSync(path.join(BIN, 'fakeclaude'), `#!/bin/sh
 trap 'exit 0' TERM INT HUP
 ${hookRelayShell(bin)}
 echo "FAKE-SESSION-READY $*"
-while :; do sleep 1; done
+while :; do sleep 0.1; done
 `, { mode: 0o755 });
-fs.writeFileSync(path.join(BIN, 'fakecodex'), fs.readFileSync(path.join(BIN, 'fakeclaude')), { mode: 0o755 });
+fs.writeFileSync(path.join(BIN, 'fakecodex'), `#!/bin/sh
+trap 'exit 0' TERM INT HUP
+echo "FAKE-SESSION-READY $*"
+while :; do sleep 0.1; done
+`, { mode: 0o755 });
 // A second Codex CLI too: a Codex session no Loom run owns has no default
 // CLI either, so FT89-02's line asks which one.
-fs.writeFileSync(path.join(BIN, 'fakecodex2'), fs.readFileSync(path.join(BIN, 'fakeclaude')), { mode: 0o755 });
+fs.writeFileSync(path.join(BIN, 'fakecodex2'), fs.readFileSync(path.join(BIN, 'fakecodex')), { mode: 0o755 });
 // A second claude CLI (a wrapper's stand-in): with two, a session no Loom run
 // owns has no default CLI, whatever else the PATH holds (cli_gaps 缺口 1).
 fs.writeFileSync(path.join(BIN, 'fakeclaude2'), `#!/bin/sh
 trap 'exit 0' TERM INT HUP
-${hookRelayShell(bin)}
 echo "FAKE2-SESSION-READY $*"
-while :; do sleep 1; done
+while :; do sleep 0.1; done
 `, { mode: 0o755 });
 fs.writeFileSync(path.join(env.XDG_CONFIG_HOME, 'loom', 'config.json'), JSON.stringify({
   gateway: { listen: '127.0.0.1:0' },
@@ -488,12 +491,14 @@ try {
   page?.close();
   if (chrome) { killStarted(chrome.pid, chromeStart, 'SIGKILL', { group: true }); await sleep(300); }
   if (ws) { try { for (const t of await api('GET', '/api/terminals')) await api('DELETE', '/api/terminals/' + t.id); } catch { /* gone */ } }
-  try { execFileSync(bin, ['stop'], { env, timeout: 10000, stdio: 'pipe' }); } catch { /* already stopped */ }
+  const owned = recordOwned(env);
+  try { execFileSync(bin, ['stop'], { env, timeout: 10000, stdio: 'pipe' }); } catch { /* already stopped or blocked inside agent session */ }
   try {
     const s = execFileSync(bin, ['status'], { env, encoding: 'utf8' });
     const m = s.match(/ptyd:\s*[^\n]*pid\s+(\d+)/);
     if (m) { ownedPIDs.add(+m[1]); process.kill(+m[1], 'SIGTERM'); }
   } catch { /* no ptyd */ }
+  await stopOwned(owned, env);
   await sleep(500);
   const residue = [...ownedPIDs].filter((pid) => { try { return fs.readFileSync('/proc/' + pid + '/stat', 'utf8').split(') ')[1][0] !== 'Z'; } catch { return false; } });
   fs.writeFileSync(path.join(shots, 'cleanup.json'), JSON.stringify({ ownedPIDs: [...ownedPIDs], liveResidualPIDs: residue }, null, 2));

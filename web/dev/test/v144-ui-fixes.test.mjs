@@ -32,7 +32,7 @@ test('e2e-hook-relay forwards hook payloads inside the managed CLI process tree'
     const sessionDir = path.join(tmp, 'loom', 'sessions', 'r-test');
     fs.mkdirSync(sessionDir, { recursive: true });
     fs.writeFileSync(path.join(sessionDir, 'manifest.json'), JSON.stringify({ id: 'r-test', launch_id: 'l-1', root_session_id: 's-1' }));
-    fs.writeFileSync(path.join(sessionDir, 'runtime.json'), JSON.stringify({ pid: process.pid, ended_at: null }));
+    fs.writeFileSync(path.join(sessionDir, 'runtime.json'), JSON.stringify({ pid: process.pid, launch_id: 'l-1', exited: null }));
     const child = spawn(process.execPath, [HOOK_RELAY_SCRIPT, fakeArgo], {
       env: { ...process.env, XDG_STATE_HOME: tmp, LOOM_RUN_ID: 'r-test', LOOM_LAUNCH_ID: 'l-1' },
       stdio: 'ignore',

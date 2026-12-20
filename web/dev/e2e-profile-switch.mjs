@@ -264,7 +264,7 @@ async function scenario(engine) {
     assert.deepEqual([by(working), by(waiting)].map((r) => [r.checked, r.disabled, r.sub]), [['false', null, '正在运行 · Swap A'], ['false', null, '在等你回答 · Swap A']], 'busy ones start unticked, still choosable');
     assert.deepEqual([by(fresh), by(far)].map((r) => [r.checked, r.disabled, r.sub]), [['false', 'true', '不能换 · Swap A'], ['false', 'true', '不能换 · Swap Far']], 'the ones that cannot continue are greyed');
     assert.match(by(fresh).title, /还没有可以续接的原生会话/);
-    assert.match(by(far).title, /Swap B 的会话目录（.*）和这个 Agent 的（.*\.claude-far）不同，换过去找不到原会话/);
+    assert.match(by(far).title, /Swap B 的会话目录（.*）和这个(?: Agent|会话)的（.*\.claude-far）不同，(?:换过去|恢复或分叉后)找不到原会话/);
     assert.match(by(working).title, /正在运行这一轮：重启前要确认/);
     assert.equal(await row('restart').textContent().then((t) => t.replace(/\s+/g, '')), '重启所选（2）');
     await noDialog();
@@ -360,7 +360,7 @@ async function scenario(engine) {
     assert.equal(await row('restart').getAttribute('aria-disabled'), 'true');
     assert.equal((await row('restart').textContent()).trim(), '重启所选');
     const farTitles = (await menu.locator('[role="menuitemcheckbox"]').evaluateAll((els) => els.map((e) => e.title))).join('\n');
-    assert.match(farTitles, /Swap Far 的会话目录（.*\.claude-far）和这个 Agent 的（.*\.claude）不同，换过去找不到原会话/);
+    assert.match(farTitles, /Swap Far 的会话目录（.*\.claude-far）和这个(?: Agent|会话)的（.*\.claude）不同，(?:换过去|恢复或分叉后)找不到原会话/);
     await shot('07-far-refused');
     await row('later').click();
     await menu.waitFor({ state: 'hidden' });
