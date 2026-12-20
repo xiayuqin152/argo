@@ -1,16 +1,81 @@
 package server
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
+	"loom/internal/configfile"
 	"loom/internal/ptyd"
+	"loom/internal/sessions"
 )
 
-// terminalSuggestion is GET /api/terminals/{id}/suggestion: returns the active
-// post-turn dim ghost prompt suggestion inside an idle, empty Claude Code or
-// Codex input box (or {"suggestion": ""} when unavailable/busy/waiting/0-turn).
+func (s *Server) replySuggestionPredictor() *providers.Predictor {
+	s.replySuggestMu.Lock()
+	defer s.replySuggestMu.Unlock()
+	if s.replySuggestions == nil {
+		s.replySuggestions = providers.NewPredictor(nil)
+	}
+	return s.replySuggestions
+}
+
+func replySuggestionSettingsEnabled() bool {
+	cfg, ok, err := configfile.Read()
+	if err != nil || !ok {
+		return true
+	}
+	raw, exists := cfg["replySuggestionEnabled"]
+	if !exists {
+		return true
+	}
+	var enabled bool
+	if err := json.Unmarshal(raw, &enabled); err != nil {
+		return true
+	}
+	return enabled
+}
+
+func suggestionTurnsFromPage(page sessions.Page) []providers.SuggestionTurn {
+	var turns []providers.SuggestionTurn
+	appendTurn := func(role, text string) {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			return
+		}
+		if n := len(turns); n > 0 && turns[n-1].Role == role {
+			turns[n-1].Text += "\n" + text
+			return
+		}
+		turns = append(turns, providers.SuggestionTurn{Role: role, Text: text})
+	}
+	for _, rec := range page.Records {
+		for _, it := range rec.Chat {
+			switch {
+			case it.Type == "message" && (it.Role == "user" || it.Role == "assistant"):
+				text := strings.TrimSpace(it.Text)
+				if text == "" && it.Role == "user" && len(it.Images) > 0 {
+					text = "[image]"
+				}
+				appendTurn(it.Role, text)
+			case it.Type == "tool" && providers.IsUserNoticeToolName(it.Name):
+				if msg, ok := providers.UserNoticeMessage(it.Name, it.Text); ok {
+					appendTurn("assistant", msg)
+				}
+			}
+		}
+	}
+	return turns
+}
+
+// terminalSuggestion is GET /api/terminals/{id}/suggestion: returns a post-turn
+// reply suggestion for an idle, empty Claude Code or Codex input box using two
+// tiers — Tier 1 native dim ghost text on screen (source="native"), falling back
+// to Tier 2 transcript-backed model prediction (source="model") — or
+// {"suggestion": ""} when unavailable/busy/waiting/dialog/draft/0-turn.
 func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	ctx := r.Context()
@@ -23,7 +88,12 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 		return
 	}
-	engine := s.resolveDialogEngine(info, nil)
+	engine := ""
+	if m := agentOf(info); m != nil && m.Engine != "" {
+		engine = m.Engine
+	} else if info.PID > 0 {
+		engine, _ = providers.UnmanagedProcessEngine(s.terminalObservations.foreground(info, chatForegroundProcesses))
+	}
 	if engine != "claude" && engine != "codex" {
 		writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 		return
@@ -38,7 +108,7 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 			return
 		}
-		if v.Status == model.Active || v.Status == model.Waiting || v.Compacting || len(v.Asks) > 0 {
+		if v.State != state.Done || v.Compacting || len(v.Asks) > 0 {
 			writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 			return
 		}
@@ -57,11 +127,79 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if providers.ComposerBusy(engine, screen.Lines) {
+	if len(screen.Lines) > 0 {
+		if terminalDialogOpen(engine, screen) || providers.ComposerBusy(engine, screen.Lines) {
+			writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
+			return
+		}
+		empty := false
+		switch engine {
+		case "claude":
+			empty = providers.ClaudeInputBoxEmptyWithDim(screen.Lines, screen.DimRows)
+		case "codex":
+			empty = providers.CodexInputBoxEmptyWithDim(screen.Lines, screen.DimRows)
+		}
+		if !empty {
+			writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
+			return
+		}
+	}
+	// Tier 1: native dim ghost prompt suggestion extracted directly from screen.
+	if text := providers.PromptSuggestion(engine, screen.Lines, screen.DimRows); text != "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"suggestion": text,
+			"engine":     engine,
+			"source":     "native",
+		})
+		return
+	}
+	// Tier 2: transcript-backed model prediction (works for Claude + Codex,
+	// managed + unmanaged, and even when DimRows is nil).
+	if providers.ReplySuggestionDisabled() || !replySuggestionSettingsEnabled() {
 		writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 		return
 	}
-	text := providers.PromptSuggestion(engine, screen.Lines, screen.DimRows)
+	origin, path, lc, liveEngine, _, cleared, cerr := s.chatSourceFromTerminal(info, "")
+	if cerr != nil || !lc.Alive || cleared || liveEngine == "" || !origin.Valid() || path == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
+		return
+	}
+	page, perr := sessions.ReadChatPage(ctx, origin.Engine, path, 0)
+	if perr != nil {
+		if ctx.Err() != nil {
+			fail(w, ctx.Err())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
+		return
+	}
+	turns := suggestionTurnsFromPage(page)
+	if len(turns) == 0 || turns[len(turns)-1].Role != "assistant" {
+		writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
+		return
+	}
+	profileName := ""
+	nativeHome := providers.TranscriptHome(origin.Engine, path)
+	if m := agentOf(info); m != nil && m.Run != "" && s.agents != nil {
+		if manifest, merr := s.agents.manifest(m.Run); merr == nil {
+			profileName = firstNonEmpty(manifest.Profile.Name, manifest.Profile.Command)
+			if h := firstNonEmpty(manifest.NativeHome, manifest.Profile.NativeHome); h != "" {
+				nativeHome = h
+			}
+		}
+	}
+	cacheKey := fmt.Sprintf("%s|%s|%d", info.ID, origin.Session, page.End)
+	text := s.replySuggestionPredictor().Suggest(ctx, providers.SuggestionRequest{
+		CacheKey:    cacheKey,
+		Engine:      engine,
+		ProfileName: profileName,
+		NativeHome:  nativeHome,
+		Turns:       turns,
+	})
+	if ctx.Err() != nil {
+		fail(w, ctx.Err())
+		return
+	}
 	if text == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 		return
@@ -69,5 +207,6 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"suggestion": text,
 		"engine":     engine,
+		"source":     "model",
 	})
 }

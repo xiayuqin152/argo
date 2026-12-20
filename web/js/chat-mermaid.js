@@ -298,7 +298,7 @@ export function renderChatMermaidBlock(b, { copyValue, flashMdCopied } = {}) {
 
   const theme = isDarkTheme() ? 'dark' : 'default';
   const syncHit = getCachedSVG(theme, text);
-  if (syncHit && mountSanitizedSVG(diagramHost, syncHit)) {
+  if (syncHit && mountSanitizedSVG(diagramHost, namespaceMermaidSVGIds(syncHit, `blk-${++mermaidSeq}`))) {
     currentSVG = syncHit;
     zoomBtn.hidden = false;
     return wrap;
@@ -308,7 +308,7 @@ export function renderChatMermaidBlock(b, { copyValue, flashMdCopied } = {}) {
   diagramHost.hidden = true;
   sourcePre.hidden = false;
   void renderMermaidSVG(text, theme).then((svg) => {
-    if (!mountSanitizedSVG(diagramHost, svg)) throw new Error('图表 SVG 校验未通过');
+    if (!mountSanitizedSVG(diagramHost, namespaceMermaidSVGIds(svg, `blk-${++mermaidSeq}`))) throw new Error('图表 SVG 校验未通过');
     currentSVG = svg;
     errNote.hidden = true;
     zoomBtn.hidden = false;

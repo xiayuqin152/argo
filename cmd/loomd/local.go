@@ -416,6 +416,81 @@ func lockIdleServe() (func(), error) {
 	return func() { sup.Close(); f.Close() }, nil
 }
 
+const (
+	stopLockReleaseWait = 300 * time.Millisecond
+	stopLockReleaseStep = 10 * time.Millisecond
+)
+
+func isLockContended(err error) bool {
+	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+}
+
+func hasLiveServeLockOwner(servePath string) bool {
+	pid, _, _, err := readServeRecord()
+	if err != nil || pid <= 0 {
+		return false
+	}
+	start := procid.Start(pid)
+	return start != "" && paths.LockOwnedBy(servePath, pid, start)
+}
+
+func hasLiveSupervisorLockOwner(dir string) bool {
+	pid, err := supervise.RunningPID(dir)
+	if err != nil || pid <= 0 {
+		return false
+	}
+	start := procid.Start(pid)
+	return start != "" && paths.LockOwnedBy(supervise.PIDFile(dir), pid, start)
+}
+
+// lockIdleServeAfterStop acquires the idle serve and supervisor locks after
+// waitProcessGone reported the stopped process gone. On Linux, /proc/<pid>/stat
+// can enter zombie state microseconds before the kernel finishes closing a dying
+// multi-threaded Go process's file descriptors and releasing its flock, causing
+// transient EWOULDBLOCK/EAGAIN. Retry briefly while no live process owns it.
+func lockIdleServeAfterStop() (func(), error) {
+	dir, err := superviseDir()
+	if err != nil {
+		return nil, err
+	}
+	servePath, err := pidFile()
+	if err != nil {
+		return nil, err
+	}
+	supPath := supervise.PIDFile(dir)
+	deadline := time.Now().Add(stopLockReleaseWait)
+	for {
+		f, err := paths.LockFile(servePath, syscall.LOCK_SH|syscall.LOCK_NB)
+		if err != nil {
+			if isLockContended(err) {
+				if time.Now().Before(deadline) && !hasLiveServeLockOwner(servePath) {
+					time.Sleep(stopLockReleaseStep)
+					continue
+				}
+				pid, p, _, rerr := readServeRecord()
+				if rerr != nil {
+					return nil, rerr
+				}
+				if pid == 0 {
+					return nil, errors.New("argo serve 状态正在变更，请稍后重试")
+				}
+				return nil, fmt.Errorf("argo serve 已在运行（pid %d，端口 %d）", pid, p)
+			}
+			return nil, err
+		}
+		sup, err := paths.LockFile(supPath, syscall.LOCK_SH|syscall.LOCK_NB)
+		if err != nil {
+			f.Close()
+			if isLockContended(err) && time.Now().Before(deadline) && !hasLiveSupervisorLockOwner(dir) {
+				time.Sleep(stopLockReleaseStep)
+				continue
+			}
+			return nil, fmt.Errorf("无法锁定看护进程状态：%w", err)
+		}
+		return func() { sup.Close(); f.Close() }, nil
+	}
+}
+
 type statusServeView struct {
 	Running  bool   `json:"running"`
 	Verified bool   `json:"verified"`
@@ -706,7 +781,7 @@ func stopVerifiedLocal(s localStatus, serveAlive, supAlive bool) error {
 
 // Recheck the original record under the same locks as a cold start.
 func cleanupStoppedLocal(s localStatus) error {
-	unlock, err := lockIdleServe()
+	unlock, err := lockIdleServeAfterStop()
 	if err != nil {
 		return err
 	}

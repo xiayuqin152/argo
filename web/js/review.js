@@ -14,6 +14,7 @@ import { modal, toast, toastError } from './ui.js';
 import { showError } from './error-detail.js';
 import { extendSidebar } from './sidebar.js';
 import { drawerExtras, drawerSections, endedExtras, effectiveCwd, contextOfRun } from './agents.js';
+import * as agentsMod from './agents.js';
 import { contextTerminals, focusTerminal, focusedPane, statusText, paneChips, allPanes } from './terminals.js';
 import { deliverableAgents, targetKey } from './manual-agents.js';
 import { sinceOf } from './agentstate.js';
@@ -420,7 +421,7 @@ function looseSection(a) {
       h('div.agent-list', { role: 'list', 'aria-label': '仓库外新建的文件' }, items.map(({ f, path, label }) =>
         h('div.list-row', { role: 'listitem', style: { cursor: 'default' } },
           h('span.nm', { title: path }, label),
-          h('button.btn.sm', { type: 'button', title: '在文件标签中打开 ' + path, onclick: () => bus.emit('open-path', { ctx: contextOfRun(a.run) || app.ui.ctx, path }) }, '在文件标签中打开'),
+          h('button.btn.sm', { type: 'button', title: '在文件标签中打开 ' + path, onclick: () => { if (typeof agentsMod.closeDrawer === 'function') agentsMod.closeDrawer(false); bus.emit('open-path', { ctx: contextOfRun(a.run) || app.ui.ctx, path }); } }, '在文件标签中打开'),
           h('button.btn.sm', { type: 'button', title: '删除 ' + path, onclick: () => removeLoose(scope, a, list, f) }, '删除…')))));
     box._paintedSig = renderSig;
     stamp(box, 'rv-loose', scope.hostID, scope.wsID, a.run, dir, tuples);

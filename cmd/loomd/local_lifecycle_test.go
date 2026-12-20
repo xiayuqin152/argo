@@ -624,3 +624,57 @@ func TestLocalRecordUsesRealFlagSemantics(t *testing.T) {
 		t.Fatal("accepted flags after -- as parsed flags")
 	}
 }
+
+func TestCleanupStoppedLocalRetriesTransientFlockRelease(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir, err := superviseDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := localStatus{
+		Schema: localStatusSchema, PID: 999991, Start: "dead-start",
+		Port: fakeLocalPort, Bound: fmt.Sprintf("127.0.0.1:%d", fakeLocalPort), Mode: "local",
+	}
+	if err := writeLocalStatus(s); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate kernel flock release lagging ~60ms behind zombie transition (no live owner).
+	supLock, err := supervise.LockIdle(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		supLock.Close()
+	}()
+	if err := cleanupStoppedLocal(s); err != nil {
+		t.Fatalf("cleanupStoppedLocal failed on transient flock release: %v", err)
+	}
+	if _, err := readLocalStatus(); !os.IsNotExist(err) {
+		t.Fatalf("local status remained after cleanupStoppedLocal: %v", err)
+	}
+
+	// When a genuine live supervisor holds the lock, cleanupStoppedLocal must fail fast.
+	if err := writeLocalStatus(s); err != nil {
+		t.Fatal(err)
+	}
+	liveLock, err := supervise.Lock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveLock.Close()
+	start := time.Now()
+	if err := cleanupStoppedLocal(s); err == nil {
+		t.Fatal("cleanupStoppedLocal succeeded while a live supervisor held the lock")
+	}
+	if elapsed := time.Since(start); elapsed >= stopLockReleaseWait/2 {
+		t.Fatalf("cleanupStoppedLocal waited %v despite live supervisor owner, want fast fail", elapsed)
+	}
+	if _, err := readLocalStatus(); err != nil {
+		t.Fatalf("local status removed despite live supervisor lock: %v", err)
+	}
+}

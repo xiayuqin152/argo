@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"loom/internal/agent/providers"
 	"loom/internal/binname"
 	"loom/internal/paths"
 	"loom/internal/preflight"
@@ -40,6 +41,7 @@ func ptydCLICommand(args []string, stdout io.Writer) error {
 		if err := requireOperatorCLI("argo ptyd", false, "启动本地 ptyd 终端守护进程属于高权限运维操作，仅允许服务自身或用户交互终端执行"); err != nil {
 			return err
 		}
+		providers.IgnoreInheritedTermScope()
 		return ptydCommand()
 	}
 	if len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {

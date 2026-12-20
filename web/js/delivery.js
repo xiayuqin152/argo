@@ -28,7 +28,7 @@ import { quotaResetAt, coldSend } from './usage.js';
 import { register, shortcutOf } from './commands.js';
 import { addAgentRowExtra, render as renderSidebar } from './sidebar.js';
 import { drawerExtras } from './agents.js';
-import { allPanes, paneOf, focusedPane, focusTerminal, writeTo, quickTo, quickSend, targetTerminal, setAgentPaste, setAgentDeliver, resumeRun, paneChips, addPaneMenuItem } from './terminals.js';
+import { allPanes, paneOf, visiblePane, focusedPane, focusTerminal, writeTo, quickTo, quickSend, targetTerminal, setAgentPaste, setAgentDeliver, resumeRun, paneChips, addPaneMenuItem } from './terminals.js';
 import { inNativeShell, shellHas, SHELL_CAP, shellUpgradeToast, screenCapture } from './bridge.js';
 import * as M from './delivery-model.js';
 import { htmlToMarkdown, richSummary, RICH_MAX } from './rich-paste-model.js';
@@ -1183,7 +1183,10 @@ function composer(p, compact) {
     'aria-label': `给 ${target} 的消息`, 'aria-autocomplete': 'list', 'aria-controls': lb.id, 'aria-expanded': 'false', spellcheck: 'false',
   });
   const ghostTextEl = h('span.dq-ghost-text');
-  const ghostBadgeEl = h('kbd.dq-ghost-badge', '→ / Tab');
+  const ghostBadgeEl = h('kbd.dq-ghost-badge', {
+    onmousedown: (e) => { e.preventDefault?.(); e.stopPropagation?.(); },
+    onclick: (e) => { e.preventDefault?.(); e.stopPropagation?.(); acceptGhost(); },
+  }, 'Tab');
   const ghostOverlay = h('div.dq-ghost-overlay', { hidden: true, 'aria-hidden': 'true' }, ghostTextEl, ghostBadgeEl);
   // The last sent message stays visible until the next send (or a manual
   // collapse): time, its first lines, whether it carried a reference, and the
@@ -1372,11 +1375,12 @@ function composer(p, compact) {
     const show = isGhostVisible(card);
     const text = show ? ghostSuggestion : '';
     if (ghostTextEl.textContent !== text) ghostTextEl.textContent = text;
+    ghostBadgeEl.title = show ? `点击或按 Tab / → 填入：${text}` : '';
     if (ghostOverlay.hidden !== !show) ghostOverlay.hidden = !show;
     const wantPh = show ? '' : basePlaceholder;
     if (ta.placeholder !== wantPh) ta.placeholder = wantPh;
   }
-  const currentGhostStintKey = (card = app.agents.get(run)) => `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}`;
+  const currentGhostStintKey = (card = app.agents.get(run)) => `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}|${String(card?.lastReply || card?.reply || '').slice(-48)}`;
   function consumeGhostForCurrentStint() {
     const card = app.agents.get(run);
     const curStint = ghostStintKey || currentGhostStintKey(card);
@@ -1385,6 +1389,7 @@ function composer(p, compact) {
     cancelGhostProbe(false);
     syncGhost(card);
   }
+  const isPaneVisible = () => el.isConnected !== false && (typeof visiblePane !== 'function' || !!p?.floating || visiblePane(p.key, hostID));
   function syncGhostProbe(card = app.agents.get(run)) {
     const curEngine = p.agent?.engine || engine;
     const hasHistory = !!(card?.state === 'done' || card?.state === 'seen' || card?.state === 'unread-done' || card?.lastReply || card?.reply);
@@ -1392,7 +1397,7 @@ function composer(p, compact) {
       || (!p?.hostID || p.hostID === activeHostID()
         ? hasCap(CAP.terminalSuggestion)
         : !!hostDirectory?.()?.get?.(p.hostID)?.capabilities?.includes(CAP.terminalSuggestion));
-    const eligible = el.isConnected !== false && agentActive() && !ghostUnsupported && !state.sending
+    const eligible = isPaneVisible() && agentActive() && !ghostUnsupported && !state.sending
       && hasSuggestionCap
       && (typeof document === 'undefined' || !document.hidden)
       && typeof hostApi?.terminalSuggestion === 'function'
@@ -1412,7 +1417,7 @@ function composer(p, compact) {
     let attempt = 0;
     const probe = () => {
       ghostTimer = 0;
-      if (!el.isConnected || !agentActive() || ghostUnsupported || state.sending || ghostStintKey !== stintKey || ghostConsumedKey === stintKey || ghostSuggestion
+      if (!isPaneVisible() || !agentActive() || ghostUnsupported || state.sending || ghostStintKey !== stintKey || ghostConsumedKey === stintKey || ghostSuggestion
         || (typeof document !== 'undefined' && document.hidden)) {
         if (!ghostSuggestion && ghostConsumedKey !== stintKey && ghostProbeDoneKey !== stintKey) ghostStintKey = '';
         return;
@@ -1434,13 +1439,13 @@ function composer(p, compact) {
     };
     ghostTimer = setTimeout(probe, delays[attempt++]);
   }
-  function consumeGhostForCurrentStint() {
-    const card = app.agents.get(run);
-    const curStint = ghostStintKey || `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}`;
-    if (curStint) ghostConsumedKey = curStint;
+  function dismissGhost() {
+    if (!isGhostVisible()) return false;
+    ghostConsumedKey = ghostStintKey;
     ghostSuggestion = '';
     cancelGhostProbe(false);
-    syncGhost(card);
+    syncGhost();
+    return true;
   }
   function acceptGhost() {
     if (!isGhostVisible()) return false;
@@ -2060,7 +2065,7 @@ function composer(p, compact) {
       return;
     }
     const k = M.composerKey(e, { isMac });
-    if (k === 'close') { e.preventDefault(); e.stopPropagation(); closeComposer(id, { hostID }); }
+    if (k === 'close') { e.preventDefault(); e.stopPropagation(); if (!dismissGhost()) closeComposer(id, { hostID }); }
     else if (k === 'send' || k === 'queue') { e.preventDefault(); e.stopPropagation(); send(k === 'queue' ? 'queue' : 'auto'); }
     else if (k === 'steer') { e.preventDefault(); e.stopPropagation(); interject(); }
     else if (k === 'newline') e.stopPropagation();
@@ -2144,10 +2149,11 @@ function composer(p, compact) {
   const offCodeContext = bus.on('code-context-rendered', ({ hostID: hId, id: tId } = {}) => {
     if ((!hId || hId === hostID) && (!tId || tId === id)) syncGhost();
   });
+  const offGhostFocus = bus.on('terminal-focus', () => { if (isPaneVisible() && agentActive()) syncGhostProbe(); });
   const onGhostVis = () => {
     if (typeof document !== 'undefined' && document.hidden) cancelGhostProbe(false);
-    else {
-      if (el.isConnected && agentActive()) p.restoreTerminalFocusReport?.();
+    else if (isPaneVisible()) {
+      if (agentActive()) p.restoreTerminalFocusReport?.();
       sync();
     }
   };
@@ -2156,7 +2162,7 @@ function composer(p, compact) {
   state.view = view;
   view.busy(state.sending);
   if (state.lastView) renderLast();
-  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, syncGhost, unmask: () => { offGhostContext?.(); offCodeContext?.(); if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', onGhostVis); cancelGhostProbe(true); hideList(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
+  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, syncGhost, unmask: () => { offGhostContext?.(); offCodeContext?.(); offGhostFocus?.(); if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', onGhostVis); cancelGhostProbe(true); hideList(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
 }
 
 register('agentComposer', {

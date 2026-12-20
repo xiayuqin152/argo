@@ -708,7 +708,7 @@ func TestAutoManageEndToEndWithControlGate(t *testing.T) {
 	}
 	tmp := t.TempDir()
 	argoBin := filepath.Join(tmp, "argo")
-	build := exec.Command(goBin, "build", "-o", argoBin, "../../cmd/loomd")
+	build := exec.Command(goBin, "build", "-tags=argo_test_bin", "-o", argoBin, "../../cmd/loomd")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/loomd: %v\n%s", err, out)
 	}

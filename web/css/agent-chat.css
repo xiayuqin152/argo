@@ -313,7 +313,8 @@
 .chat-ghost-overlay { position: absolute; inset: 0; display: flex; align-items: flex-start; gap: 6px; min-width: 0; padding: 3px 5px 7px; line-height: 1.65; pointer-events: none; user-select: none; overflow: hidden; }
 .chat-ghost-overlay[hidden] { display: none; }
 .chat-ghost-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); opacity: .72; }
-.chat-ghost-badge { flex: none; display: inline-flex; align-items: center; height: 18px; margin-top: 3px; padding: 0 6px; border-radius: 5px; border: 1px solid var(--border); background: color-mix(in srgb, var(--foreground) 6%, transparent); color: var(--muted-foreground); font-size: var(--fs-xs); font-family: var(--font-mono); line-height: 1; white-space: nowrap; }
+.chat-ghost-badge { flex: none; display: inline-flex; align-items: center; height: 18px; margin-top: 3px; padding: 0 6px; border-radius: 5px; border: 1px solid var(--border); background: color-mix(in srgb, var(--foreground) 6%, transparent); color: var(--muted-foreground); font-size: var(--fs-xs); font-family: var(--font-mono); line-height: 1; white-space: nowrap; pointer-events: auto; cursor: pointer; transition: background-color .12s, color .12s; }
+.chat-ghost-badge:hover { background: var(--secondary); color: var(--foreground); }
 .chat-compose-actions { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
 .chat-compose-actions .btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; flex-shrink: 0; }
 .chat-compose-actions .chat-attach { height: 28px; background: transparent; border-color: transparent; color: var(--muted-foreground); border-radius: var(--radius-sm); transition: background-color .14s, color .14s; }

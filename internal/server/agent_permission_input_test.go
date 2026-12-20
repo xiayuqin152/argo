@@ -3,7 +3,9 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -270,6 +272,121 @@ func TestStalePermissionAskClearedByClaudeIdleComposer(t *testing.T) {
 			if cleared != tc.wantClear {
 				t.Fatalf("%s: state=%s asks=%+v, wantClear=%v", tc.name, view.State, view.Asks, tc.wantClear)
 			}
+			if tc.wantClear && view.Status != model.Done {
+				t.Fatalf("%s: reconciled v.Status = %q, want %q", tc.name, view.Status, model.Done)
+			}
 		})
+	}
+}
+
+// Regression for R37 #7 & #8: when an abandoned Claude PermissionRequest hook
+// is cleared by the live idle composer screen, teamWithEvent reconciles v.Status
+// and v.State to Done, GET /api/terminals/{id}/suggestion uses reconciled v.State,
+// and writeUnlessWaiting applies clearStaleIdlePermissionAsks via a fresh live
+// PTY.GetContext + screenContext read so writes never deadlock.
+func TestAbandonedPermissionWriteUnlessWaitingAndSuggestionV147(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, m, term := managedInputFixture(t)
+	s.loadEvery.Store(int64(time.Nanosecond))
+
+	now := time.Now().UTC()
+	askAt := now.Add(-15 * time.Second)
+	outputAfter := now.Add(-5 * time.Second)
+	inputBefore := now.Add(-time.Minute)
+
+	transcript := filepath.Join(m.NativeHome, "projects", providers.ClaudeProjectPath(m.CWD), m.RootSessionID+".jsonl")
+	write(t, transcript,
+		`{"type":"user","timestamp":"`+now.Add(-30*time.Second).Format(time.RFC3339)+`","uuid":"u1","message":{"role":"user","content":"check status"}}`+"\n"+
+			`{"type":"assistant","timestamp":"`+now.Add(-20*time.Second).Format(time.RFC3339)+`","uuid":"a1","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}`+"\n",
+	)
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startRaw, err := json.Marshal(providers.HookEvent{
+		Received:   now.Add(-40 * time.Second),
+		Event:      "SessionStart",
+		SessionID:  m.RootSessionID,
+		Transcript: transcript,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	permRaw, err := json.Marshal(providers.HookEvent{
+		Received:  askAt,
+		Event:     "PermissionRequest",
+		SessionID: m.RootSessionID,
+		Tool:      "Bash",
+		Message:   "要执行：git status",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "events.jsonl"), string(startRaw)+"\n"+string(permRaw)+"\n")
+
+	idleGhostScreen := renderClaudeSuggestionScreen(t, "❯ \x1b[7m继\x1b[27m\x1b[2m续运行测试\x1b[22m")
+	idleGhostScreen.CursorX = 2
+	idleGhostScreen.CursorY = 2
+
+	var mu sync.Mutex
+	curTerm := term
+	curTerm.PID = 4242
+	curTerm.Alive = true
+	curTerm.InputAt = inputBefore
+	curTerm.OutputAt = outputAfter
+	curScreen := permissionScreen
+
+	s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+		mu.Lock()
+		info := curTerm
+		sc := curScreen
+		mu.Unlock()
+		switch req.Op {
+		case "get":
+			return ptyd.Response{OK: true, Terminal: &info}
+		case "screen":
+			return ptyd.Response{OK: true, Screen: &sc}
+		default:
+			return ptyd.Response{OK: false, Error: "unsupported op"}
+		}
+	})
+
+	mux := http.NewServeMux()
+	s.registerTerminalRoutes(mux)
+
+	// 1) While permission dialog is STILL shown on screen, writeUnlessWaiting blocks
+	//    and terminalSuggestion returns empty.
+	writes := 0
+	writeFn := func() error { writes++; return nil }
+	if err := s.writeUnlessWaiting(t.Context(), m.ID, term.ID, inputBefore, errAgentWaiting, writeFn); !errors.Is(err, errAgentWaiting) || writes != 0 {
+		t.Fatalf("open permission dialog allowed write: err=%v writes=%d", err, writes)
+	}
+	if code, got, _ := getSuggestion(t, mux, term.ID); code != http.StatusOK || got != "" {
+		t.Fatalf("open permission dialog returned suggestion (%d, %q), want empty", code, got)
+	}
+
+	// 2) Once Claude returns to the clean idle prompt (dialog abandoned without user input),
+	//    teamWithEvent reconciles v.Status=Done and v.State=Done, terminalSuggestion
+	//    returns the Tier 1 suggestion, AND writeUnlessWaiting unblocks without deadlocking.
+	mu.Lock()
+	curScreen = idleGhostScreen
+	curTerm.OutputAt = outputAfter.Add(time.Second)
+	infoCopy := curTerm
+	mu.Unlock()
+
+	view, _, err := s.agents.teamWithInfo(m.ID, term.ID, &infoCopy, 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.State != state.Done || view.Status != model.Done || len(view.Asks) != 0 {
+		t.Fatalf("reconciled view = (State=%s Status=%s Asks=%d), want (done, done, 0)", view.State, view.Status, len(view.Asks))
+	}
+	if code, got, eng := getSuggestion(t, mux, term.ID); code != http.StatusOK || got != "继续运行测试" || eng != "claude" {
+		t.Fatalf("reconciled idle suggestion = (%d, %q, %q), want (200, %q, %q)", code, got, eng, "继续运行测试", "claude")
+	}
+	if err := s.writeUnlessWaiting(t.Context(), m.ID, term.ID, inputBefore, errAgentWaiting, writeFn); err != nil || writes != 1 {
+		t.Fatalf("writeUnlessWaiting deadlocked on abandoned permission: err=%v writes=%d", err, writes)
 	}
 }

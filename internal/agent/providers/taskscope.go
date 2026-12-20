@@ -131,7 +131,39 @@ var (
 )
 
 func isTerminalScopeUnit(unit string) bool {
-	return strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-")
+	_, ok := termScopeID(unit)
+	return ok
+}
+
+// termScopeID extracts <termID> from argo-term-<termID>.scope or legacy
+// loom-term-<termID>.scope.
+func termScopeID(unit string) (string, bool) {
+	if !strings.HasSuffix(unit, ".scope") {
+		return "", false
+	}
+	body := strings.TrimSuffix(unit, ".scope")
+	if id, ok := strings.CutPrefix(body, "argo-term-"); ok && id != "" {
+		return id, true
+	}
+	if id, ok := strings.CutPrefix(body, "loom-term-"); ok && id != "" {
+		return id, true
+	}
+	return "", false
+}
+
+// PeerTerminalScopeID returns the terminal ID of pid's argo-term-*/loom-term-*
+// systemd scope, or "".
+func PeerTerminalScopeID(pid int) string {
+	id, _ := termScopeID(cgroupTermUnit(pid))
+	return id
+}
+
+// IgnoreInheritedTermScope ignores this daemon's own inherited argo-term-*/
+// loom-term-* systemd user scope (matching server's inheritedDaemonScope and
+// ptyd's inheritedPtydScope) so peers sharing the daemon's outer launch scope
+// are not mistaken for terminals created by this daemon.
+func IgnoreInheritedTermScope() {
+	IgnoreOuterTermScopeForTest()
 }
 
 // IgnoreOuterTermScopeForTest ignores an inherited test-runner argo-term-*
@@ -146,6 +178,27 @@ func IgnoreOuterTermScopeForTest() {
 			termScopeMembersMu.Unlock()
 		}
 	})
+}
+
+// IgnoredOuterTermScope returns the outer argo-term-*/loom-term-* systemd scope
+// unit ignored by IgnoreOuterTermScopeForTest / IgnoreOuterTermScopeUnitForTest.
+func IgnoredOuterTermScope() string {
+	termScopeMembersMu.RLock()
+	defer termScopeMembersMu.RUnlock()
+	return ignoredOuterTermScope
+}
+
+// IgnoreOuterTermScopeUnitForTest ignores an explicit inherited test-runner
+// argo-term-*/loom-term-* scope unit in -tags=argo_test_bin subprocesses so
+// test binaries stay isolated from the host Argo terminal running `go test`
+// without affecting any test-created scopes.
+func IgnoreOuterTermScopeUnitForTest(unit string) {
+	if !isTerminalScopeUnit(unit) {
+		return
+	}
+	termScopeMembersMu.Lock()
+	ignoredOuterTermScope = unit
+	termScopeMembersMu.Unlock()
 }
 
 func rawCgroupTermUnit(pid int) string {

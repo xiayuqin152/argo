@@ -567,7 +567,10 @@ export class AgentChat {
     this.ghostUnsupported = false;
     this.input = h('textarea.text.chat-input', { rows: '1', 'aria-label': '聊天消息', disabled: true, placeholder: this.basePlaceholder, title: 'Enter 发送 · Shift+Enter 换行' });
     this.ghostTextEl = h('span.chat-ghost-text');
-    this.ghostBadgeEl = h('kbd.chat-ghost-badge', '→ / Tab');
+    this.ghostBadgeEl = h('kbd.chat-ghost-badge', {
+      onmousedown: (e) => { e.preventDefault?.(); e.stopPropagation?.(); },
+      onclick: (e) => { e.preventDefault?.(); e.stopPropagation?.(); this.acceptGhostSuggestion(); },
+    }, 'Tab');
     this.ghostOverlay = h('div.chat-ghost-overlay', { hidden: true, 'aria-hidden': 'true' }, this.ghostTextEl, this.ghostBadgeEl);
     this.inputWrap = h('div.chat-input-wrap', this.input, this.ghostOverlay);
     this.fileInput = h('input.chat-file-input', { type: 'file', multiple: true, hidden: true, tabindex: '-1', 'aria-label': '选择附件', onchange: () => {
@@ -652,6 +655,12 @@ export class AgentChat {
         && !this.editingComment && this.navigation.panel.hidden) {
         e.preventDefault();
         this.stopBtn.click();
+        return;
+      }
+      if (e.key === 'Escape' && !e.repeat && !e.defaultPrevented
+        && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey
+        && !this.editingComment && this.navigation.panel.hidden && this.dismissGhostSuggestion()) {
+        e.preventDefault();
         return;
       }
       const mac = typeof isMac !== 'undefined' && isMac;
@@ -871,8 +880,9 @@ export class AgentChat {
             this.restoreScrollState(saved);
           }
         }
-        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       } else {
+        this.cancelGhostProbe({ clearState: false });
         this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
         this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
@@ -923,7 +933,7 @@ export class AgentChat {
             this.pinToBottomAfterLayout({ immediate: true });
           }
         }
-        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); if (this.visible !== false) this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
     };
     document.addEventListener('visibilitychange', this.onVisibility);
@@ -6802,6 +6812,7 @@ export class AgentChat {
     const show = this.isGhostVisible(card);
     const text = show ? this.ghostSuggestion : '';
     if (this.ghostTextEl.textContent !== text) this.ghostTextEl.textContent = text;
+    if (this.ghostBadgeEl) this.ghostBadgeEl.title = show ? `点击或按 Tab / → 填入：${text}` : '';
     if (this.ghostOverlay.hidden !== !show) this.ghostOverlay.hidden = !show;
     const baseHint = this.basePlaceholder || '描述目标，或输入 / 使用命令…';
     const wantPlaceholder = show ? '' : baseHint;
@@ -6981,7 +6992,7 @@ export class AgentChat {
     const engine = this.currentEngine();
     const hasHistory = !!(this.windowPage?.items?.length || card?.state === 'done' || card?.state === 'seen'
       || card?.state === 'unread-done' || card?.lastReply || card?.reply);
-    const eligible = this.active && !this.disposed && !this.ghostUnsupported
+    const eligible = this.active && this.visible !== false && !this.disposed && !this.ghostUnsupported
       && this.supportsTerminalSuggestion()
       && (typeof document === 'undefined' || !document.hidden)
       && this.isComposerReady()
@@ -7008,7 +7019,7 @@ export class AgentChat {
     const context = this.sessionContext();
     const runProbe = () => {
       this.ghostRetryTimer = null;
-      if (this.disposed || !this.active || this.ghostUnsupported || this.ghostStintKey !== stintKey
+      if (this.disposed || !this.active || this.visible === false || this.ghostUnsupported || this.ghostStintKey !== stintKey
         || this.ghostConsumedKey === stintKey || this.ghostSuggestion || !this.sameSession(context)
         || (this.sending?.size > 0) || (typeof document !== 'undefined' && document.hidden)) {
         if (!this.ghostSuggestion && this.ghostConsumedKey !== stintKey && this.ghostProbeDoneKey !== stintKey) this.ghostStintKey = '';
@@ -7042,6 +7053,14 @@ export class AgentChat {
     } else {
       runProbe();
     }
+  }
+  dismissGhostSuggestion() {
+    if (!this.isGhostVisible()) return false;
+    this.ghostConsumedKey = this.ghostStintKey;
+    this.ghostSuggestion = '';
+    this.cancelGhostProbe({ clearState: false });
+    this.syncGhostOverlay();
+    return true;
   }
   acceptGhostSuggestion() {
     if (!this.isGhostVisible()) return false;

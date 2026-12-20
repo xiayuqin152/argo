@@ -359,7 +359,7 @@ func spawnStackRestart(a stackArgs) error {
 // The steps of `_restart-stack`, vars for failure injection.
 var (
 	stopStack          = stopCommand
-	startStack         = func(a stackArgs) error { return serveCommand(append([]string{"--daemon"}, a.serveFlags()...)) }
+	startStack = func(a stackArgs) error { return runServeArgs(append([]string{"--daemon"}, a.serveFlags()...)) }
 	stackSupervisorUp  = func() bool { return buildSupervisorStatus().Verified }
 	restartStackSettle = 500 * time.Millisecond // let serve answer the request that asked for this
 )
