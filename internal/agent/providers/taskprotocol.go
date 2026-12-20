@@ -507,11 +507,27 @@ func taskRunMatches(t TaskMeta, run string) error {
 // AckTask confirms collection of a message identity, never acceptance of work.
 // Embedding execution identity in through prevents cross-task numeric cursors.
 func AckTask(id, through, run string) (TaskMeta, error) {
+	cap, err := callerTaskCapReadOnly()
+	if err != nil {
+		return TaskMeta{}, err
+	}
 	verified, err := TaskRunIdentity(os.Getpid(), run, "")
 	if err != nil {
 		return TaskMeta{}, err
 	}
 	run = verified
+	if cap.restricted() {
+		preTarget, err := ReadTaskReadOnly(id)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		if err := taskRunMatches(preTarget, run); err != nil {
+			return TaskMeta{}, err
+		}
+		if err := cap.checkTargetAutonomy("确认收集消息", preTarget); err != nil {
+			return TaskMeta{}, err
+		}
+	}
 	var result TaskMeta
 	err = withTaskLock(id, func() error {
 		t, err := ReadTask(id)
@@ -519,6 +535,9 @@ func AckTask(id, through, run string) (TaskMeta, error) {
 			return err
 		}
 		if err := taskRunMatches(t, run); err != nil {
+			return err
+		}
+		if err := cap.checkTargetAutonomy("确认收集消息", t); err != nil {
 			return err
 		}
 		if t.ProtocolVersion != TaskProtocolVersion || t.Coordination == nil {

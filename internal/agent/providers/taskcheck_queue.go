@@ -54,27 +54,49 @@ func CheckInProgress(t TaskMeta) bool { return HasCheck(t) && !CheckSettled(t) }
 // CancelTaskCheck cancels id's check while it waits; why ends up in its
 // error. A check that already runs is ErrCheckNotQueued.
 func CancelTaskCheck(id, why string) (TaskMeta, error) {
+	cap, err := callerTaskCapReadOnly()
+	if err != nil {
+		return TaskMeta{}, err
+	}
 	auth, err := callerTaskTeamAuth()
 	if err != nil {
 		return TaskMeta{}, err
 	}
-	if _, err := auth.authorizeTaskReadOnly(id); err != nil {
-		return TaskMeta{}, err
+	var preTarget TaskMeta
+	if auth.scoped {
+		preTarget, err = auth.authorizeTaskReadOnly(id)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+	} else if cap.restricted() {
+		preTarget, err = ReadTaskReadOnly(id)
+		if err != nil {
+			return TaskMeta{}, err
+		}
 	}
-	return cancelTaskCheckWithAuth(id, why, &auth)
+	if cap.restricted() {
+		if err := cap.checkTargetAutonomy("取消排队中的复核", preTarget); err != nil {
+			return TaskMeta{}, err
+		}
+	}
+	return cancelTaskCheckWithAuth(id, why, &auth, &cap)
 }
 
 // cancelTaskCheck cancels a queued check from already-authorized internal
 // queue/continuation paths holding withQueueLock.
 func cancelTaskCheck(id, why string) (TaskMeta, error) {
-	return cancelTaskCheckWithAuth(id, why, nil)
+	return cancelTaskCheckWithAuth(id, why, nil, nil)
 }
 
-func cancelTaskCheckWithAuth(id, why string, auth *taskTeamAuth) (TaskMeta, error) {
+func cancelTaskCheckWithAuth(id, why string, auth *taskTeamAuth, cap *callerCap) (TaskMeta, error) {
 	cancelled := false
 	var authErr error
 	t, err := updateTask(id, func(m *TaskMeta) bool {
 		if err := auth.authorizeRun("task", id, m.Run); err != nil {
+			authErr = err
+			return false
+		}
+		if err := cap.checkTargetAutonomy("取消排队中的复核", *m); err != nil {
 			authErr = err
 			return false
 		}
@@ -189,6 +211,32 @@ func detachedTaskRunnerEnvForCaller(environ []string, caller drainCallerScope) [
 			env = stripEnvKey(env, "PATH")
 			env = append(env, "PATH="+caller.enclosingPath)
 		}
+	}
+	return env
+}
+
+// detachedWakerEnvForCaller prepares a sanitized environment for an offline
+// queue waker started on behalf of a restricted caller's own in-scope
+// time-held task. In addition to detachedTaskRunnerEnvForCaller, it restores
+// authoritative herdr-core wiring from the enclosing wrapper/runner so a
+// worker whose own ARGO_HC_SOCKET was stripped neither starves nor poisons
+// later AutonomyFull tasks drained by the host waker.
+func detachedWakerEnvForCaller(environ []string, caller drainCallerScope) []string {
+	env := detachedTaskRunnerEnvForCaller(environ, caller)
+	if !caller.restricted || !caller.hasEnclosingEnv {
+		return env
+	}
+	env = stripEnvKey(env, "ARGO_HC_SOCKET")
+	if caller.enclosingHCSocket != "" {
+		env = append(env, "ARGO_HC_SOCKET="+caller.enclosingHCSocket)
+	}
+	env = stripEnvKey(env, "ARGO_HERDR_CORE_SEED")
+	if caller.enclosingHCSeed != "" {
+		env = append(env, "ARGO_HERDR_CORE_SEED="+caller.enclosingHCSeed)
+	}
+	env = stripEnvKey(env, "ARGO_HC_DISABLED")
+	if caller.enclosingHCDisabled != "" {
+		env = append(env, "ARGO_HC_DISABLED="+caller.enclosingHCDisabled)
 	}
 	return env
 }

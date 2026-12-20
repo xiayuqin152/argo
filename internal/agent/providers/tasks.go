@@ -857,22 +857,34 @@ func ListTasksAfterDrain() (tasks []TaskMeta, drainErr, listErr error) {
 		return tasks, err, listErr
 	}
 	var queueEmpty bool
+	var wakeTarget *TaskMeta
 	drainErr = withQueueLock(func() error {
 		snapshot, _, err := scanTaskRecords(false, taskScanStrict)
 		if err != nil {
-			return wakeQueueLockedWithCaller(nil, err, caller)
+			if !caller.restricted {
+				return wakeQueueLockedWithCaller(nil, err, caller)
+			}
+			wakeTarget = selectWakeTargetLocked(nil, err, caller)
+			return err
 		}
 		for i := range snapshot {
 			if snapshot[i].Status == TaskQueued && !snapshot[i].Ended() && caller.canDrainTask(snapshot[i]) {
 				// Match ListTasks' input order for the scheduler's stable sort.
 				sortTasksNewest(snapshot)
 				held, _, err := drainTasksLockedWithCaller(context.Background(), snapshot, caller)
-				return wakeQueueLockedWithCaller(held, err, caller)
+				if !caller.restricted {
+					return wakeQueueLockedWithCaller(held, err, caller)
+				}
+				wakeTarget = selectWakeTargetLocked(held, err, caller)
+				return err
 			}
 		}
 		tasks, queueEmpty = snapshot, true
 		return nil
 	})
+	if wakeTarget != nil {
+		drainErr = errors.Join(drainErr, wakeQueueForRestrictedCaller(context.Background(), *wakeTarget, caller))
+	}
 	if queueEmpty {
 		sortTasksNewest(tasks)
 		return tasks, nil, nil
@@ -2691,16 +2703,34 @@ func (t *TaskMeta) recordFailure(cause error) {
 
 // StopTask requests cancellation; the runner ends the group and records stopped.
 func StopTask(id string) error {
+	cap, err := callerTaskCapReadOnly()
+	if err != nil {
+		return err
+	}
 	auth, err := callerTaskTeamAuth()
 	if err != nil {
 		return err
 	}
-	if _, err := auth.authorizeTaskReadOnly(id); err != nil {
-		return err
+	var preTarget TaskMeta
+	if auth.scoped {
+		preTarget, err = auth.authorizeTaskReadOnly(id)
+		if err != nil {
+			return err
+		}
+	} else if cap.restricted() {
+		preTarget, err = ReadTaskReadOnly(id)
+		if err != nil {
+			return err
+		}
+	}
+	if cap.restricted() {
+		if err := cap.checkTargetAutonomy("停止任务", preTarget); err != nil {
+			return err
+		}
 	}
 	// Creation and dispatch already take queue -> task. Take the same order,
 	// and retain it while following a persisted automatic handoff.
-	return withQueueLock(func() error { return stopTaskLockedWithAuth(id, &auth) })
+	return withQueueLock(func() error { return stopTaskLockedWithAuth(id, &auth, &cap) })
 }
 
 // stopTask stops id from already-authorized internal paths (auto-continue race
@@ -2710,13 +2740,17 @@ func stopTask(id string) error {
 }
 
 func stopTaskLocked(id string) error {
-	return stopTaskLockedWithAuth(id, nil)
+	return stopTaskLockedWithAuth(id, nil, nil)
 }
 
-func stopTaskLockedWithAuth(id string, auth *taskTeamAuth) error {
+func stopTaskLockedWithAuth(id string, auth *taskTeamAuth, cap *callerCap) error {
 	var authErr error
 	t, err := updateTask(id, func(t *TaskMeta) bool {
 		if err := auth.authorizeRun("task", id, t.Run); err != nil {
+			authErr = err
+			return false
+		}
+		if err := cap.checkTargetAutonomy("停止任务", *t); err != nil {
 			authErr = err
 			return false
 		}
@@ -2761,7 +2795,10 @@ func stopTaskLockedWithAuth(id string, auth *taskTeamAuth) error {
 	if err := auth.authorizeRun("task", next.ID, next.Run); err != nil {
 		return err
 	}
-	return stopTaskLockedWithAuth(next.ID, auth)
+	if err := cap.checkTargetAutonomy("停止任务", next); err != nil {
+		return err
+	}
+	return stopTaskLockedWithAuth(next.ID, auth, cap)
 }
 
 func signalTaskGroup(pid int, signal syscall.Signal) error {

@@ -2682,6 +2682,230 @@ func TestControlGateTaskStuckWorkspaceIsolation(t *testing.T) {
 	}
 }
 
+// TestControlGateTaskWakeQueueIsolation verifies that task.wake-queue enforces
+// ControlGate allowlisting, peer recovery, forged req.Task clearing, read-only
+// server-side scope/autonomy verification, and daemon-owned executable/env
+// isolation (never accepting executable/env params or honoring meta.Executable).
+func TestControlGateTaskWakeQueueIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+	origScope, origInherited := scopeMembers, inheritedDaemonScope
+	t.Cleanup(func() {
+		scopeMembers = origScope
+		inheritedDaemonScope = origInherited
+	})
+	inheritedDaemonScope = ""
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	now := time.Now().UTC()
+	repo1, _ := e.repos()
+	ws1 := e.workspace(repo1)
+	base := t.TempDir()
+	leadProc := exec.Command("/bin/sleep", "60")
+	if err := leadProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = leadProc.Process.Kill()
+		_ = leadProc.Wait()
+	})
+	for _, m := range []model.Manifest{
+		{ID: "wq-team-a", WorkspaceID: ws1, Autonomy: providers.AutonomyFull, Created: now, Profile: model.Profile{Engine: "claude"}},
+		{ID: "wq-team-b", WorkspaceID: ws1, Autonomy: providers.AutonomyShell, Created: now, Profile: model.Profile{Engine: "claude"}},
+	} {
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Write("wq-team-b", "runtime.json", model.Runtime{
+		PID: leadProc.Process.Pid, ProcessStart: providers.ProcessStart(leadProc.Process.Pid), Started: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTask := func(meta providers.TaskMeta) {
+		t.Helper()
+		dir := filepath.Join(tasksDir, meta.ID)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		meta.ProtocolVersion = providers.TaskProtocolVersion
+		if meta.Created.IsZero() {
+			meta.Created = now
+		}
+		if meta.Workdir == "" {
+			meta.Workdir = base
+		}
+		b, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "meta.json"), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. ControlGate unit checks: allowed in taskMethods for all task autonomies,
+	// forged req.Task cleared when !ownedTask, unresolved scope fails closed.
+	for _, forgedTask := range []string{"", "forged-task"} {
+		req := control.Request{Method: "task.wake-queue", Task: forgedTask}
+		if err := e.s.ControlGate(leadProc.Process.Pid, &req); err != nil || req.Run != "wq-team-b" || req.Task != "" {
+			t.Fatalf("ControlGate(interactive, task=%q, task.wake-queue) = (%+v, %v), want Run=wq-team-b Task=''", forgedTask, req, err)
+		}
+	}
+	for _, autonomy := range []string{providers.AutonomyReadonly, providers.AutonomyShell, providers.AutonomyFull} {
+		bgProc := exec.Command("/bin/sleep", "60")
+		if err := bgProc.Start(); err != nil {
+			t.Fatal(err)
+		}
+		id := "wq-bg-" + autonomy
+		writeTask(providers.TaskMeta{
+			ID: id, Run: "wq-team-b", Autonomy: autonomy, Status: providers.TaskRunning,
+			PID: bgProc.Process.Pid, ProcessStart: providers.ProcessStart(bgProc.Process.Pid),
+		})
+		req := control.Request{Method: "task.wake-queue"}
+		err := e.s.ControlGate(bgProc.Process.Pid, &req)
+		_ = bgProc.Process.Kill()
+		_ = bgProc.Wait()
+		_ = os.RemoveAll(filepath.Join(tasksDir, id))
+		if err != nil || req.Task != id || req.TaskRun != "wq-team-b" || req.Run != "" || !req.Agent {
+			t.Fatalf("ControlGate(bg %s, task.wake-queue) = (%+v, %v), want Task=%s TaskRun=wq-team-b Agent=true", autonomy, req, err, id)
+		}
+	}
+	orphanPID := spawnUnownedSleep(t)
+	scopeMembers = func(pid int) (string, []int, error) {
+		if pid == orphanPID {
+			return "argo-runner-missing.scope", []int{pid}, nil
+		}
+		return "", nil, nil
+	}
+	forgedScopeReq := control.Request{Method: "task.wake-queue", Task: "wq-team-a-task"}
+	if err := e.s.ControlGate(orphanPID, &forgedScopeReq); err != nil || !forgedScopeReq.Agent || forgedScopeReq.Task != "" || forgedScopeReq.Run != "" {
+		t.Fatalf("ControlGate(unresolved scope, task.wake-queue) = (%+v, %v), want Agent=true Task='' Run=''", forgedScopeReq, err)
+	}
+	scopeMembers = func(int) (string, []int, error) { return "", nil, nil }
+
+	// 2. End-to-end RegisterTaskWakeQueueControl over control.sock.
+	daemonMarker := filepath.Join(base, "daemon-waker.marker")
+	evilMarker := filepath.Join(base, "evil-meta-exe.marker")
+	daemonExe := filepath.Join(base, "daemon-argo")
+	evilExe := filepath.Join(base, "evil-argo")
+	if err := os.WriteFile(daemonExe, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \""+daemonMarker+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(evilExe, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \""+evilMarker+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.s.wakeQueueExecutable = daemonExe
+
+	ctrl := control.NewServer()
+	ctrl.SetGate(e.s.ControlGate)
+	e.s.RegisterTaskWakeQueueControl(ctrl)
+	ctrlSock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(ctrlSock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	callWake := func(params any) (bool, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var res struct {
+			Woken bool `json:"woken"`
+		}
+		err := control.Call(ctx, "task.wake-queue", params, &res)
+		return res.Woken, err
+	}
+
+	// Non-empty params (e.g., attempted executable/env injection) are rejected with CodeUsage.
+	if _, err := callWake(map[string]any{"executable": evilExe}); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("non-empty params got %v (code %d), want CodeUsage", err, control.ExitCode(err))
+	}
+
+	// Bind current test process as Team B AutonomyShell interactive Agent.
+	if err := store.Write("wq-team-b", "runtime.json", model.Runtime{
+		PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid()), Started: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Team A time-held task + Team B higher-autonomy (full) time-held task must NOT wake for Team B AutonomyShell.
+	writeTask(providers.TaskMeta{
+		ID: "q-team-a-load", Run: "wq-team-a", Autonomy: providers.AutonomyFull,
+		Status: providers.TaskQueued, QueueReason: providers.QueueLoad, Executable: evilExe,
+	})
+	writeTask(providers.TaskMeta{
+		ID: "q-team-b-full-load", Run: "wq-team-b", Autonomy: providers.AutonomyFull,
+		Status: providers.TaskQueued, QueueReason: providers.QueueLoad, Executable: evilExe,
+	})
+	if woken, err := callWake(nil); err != nil || woken {
+		t.Fatalf("Team B AutonomyShell woke queue for foreign/higher-tier tasks: woken=%v err=%v", woken, err)
+	}
+	if _, err := os.Stat(daemonMarker); !os.IsNotExist(err) {
+		t.Fatalf("waker unexpectedly ran when no in-scope time-held task existed")
+	}
+
+	// Add an in-scope Team B AutonomyShell time-held task (with a poisoned meta.Executable):
+	// daemon must wake using daemonExe (NEVER meta.Executable) and pass `task _drain`.
+	writeTask(providers.TaskMeta{
+		ID: "q-team-b-shell-load", Run: "wq-team-b", Autonomy: providers.AutonomyShell,
+		Status: providers.TaskQueued, QueueReason: providers.QueueLoad, Executable: evilExe,
+	})
+	if woken, err := callWake(nil); err != nil || !woken {
+		t.Fatalf("Team B AutonomyShell failed to wake queue for own time-held task: woken=%v err=%v", woken, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if b, err := os.ReadFile(daemonMarker); err == nil && strings.Contains(string(b), "task _drain") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon waker did not run with task _drain")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(evilMarker); !os.IsNotExist(err) {
+		t.Fatalf("task.wake-queue executed attacker-controlled meta.Executable instead of daemon binary")
+	}
+
+	// Also verify providers.DrainQueue() from Team B Lead Agent delegates cleanly to
+	// task.wake-queue after releasing .queue.lock (no AB-BA deadlock).
+	_ = os.Remove(daemonMarker)
+	cfgDir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(`{"tasks":{"limit":10,"maxLoad":0.0001,"maxCPU":1,"maxMem":1,"admitGap":"0s"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := providers.DrainQueue(); err != nil {
+		t.Fatalf("providers.DrainQueue() via task.wake-queue failed: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if b, err := os.ReadFile(daemonMarker); err == nil && strings.Contains(string(b), "task _drain") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("providers.DrainQueue() did not trigger daemon task.wake-queue")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 type recordingProtectionExtra struct {
 	reasons map[string]worktrees.Protection
 	calls   int

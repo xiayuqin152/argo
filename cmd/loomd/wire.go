@@ -809,7 +809,8 @@ func (f *features) start(s *server.Server) error {
 	s.RegisterWorktreeControl(f.control)     // worktree.protection (M4)
 	s.RegisterForkControl(f.control)         // agent.fork (v1.20)
 	s.RegisterContinueControl(f.control)     // agent.continue (v1.45)
-	s.RegisterTaskStuckControl(f.control)    // task.stuck (FT129-02)
+	s.RegisterTaskStuckControl(f.control)     // task.stuck (FT129-02)
+	s.RegisterTaskWakeQueueControl(f.control) // task.wake-queue
 	s.RegisterIndexControl(f.control)        // index.def, index.symbols (FT161-01)
 	s.RegisterTerminalReadControl(f.control) // terminal.list/read/wait (FT107-01)
 	s.RegisterAutoManageControl(f.control)   // terminal.promote / terminal.promote.check
