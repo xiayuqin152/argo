@@ -1565,6 +1565,7 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 	if p.Engine == "claude" && t.SessionID == "" {
 		t.SessionID = store.UUID()
 	}
+	var autoContinueOrig *TaskMeta
 	err = withQueueLock(func() error {
 		// Re-verify plain workdir and --add-dir directories inside withQueueLock
 		// so a task that waited behind a winning RemoveTaskWorktree never
@@ -1625,8 +1626,12 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 			if !continuationIdentity(orig, t) {
 				return errors.New("continuation identity/profile/autonomy changed; use the original execution configuration")
 			}
-			if t.AutoReason != "" && (!isAutomaticSuccessor(orig, t) || !orig.AutoPending || autoContinueReason(orig) != t.AutoReason || orig.AutoError == autoCancelled) {
-				return fmt.Errorf("task %s automatic continuation is no longer pending", orig.ID)
+			if t.AutoReason != "" {
+				if !isAutomaticSuccessor(orig, t) || !orig.AutoPending || autoContinueReason(orig) != t.AutoReason || orig.AutoError == autoCancelled {
+					return fmt.Errorf("task %s automatic continuation is no longer pending", orig.ID)
+				}
+				origCopy := orig
+				autoContinueOrig = &origCopy
 			}
 			if q := pendingTaskQuestion(orig); q != nil {
 				if spec.InReplyTo != q.ID {
@@ -1726,8 +1731,14 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 	// A dependency-gated task is written as queued. Drain now so an already
 	// satisfied chain starts without waiting for another command or a runner.
 	if t.Status == TaskQueued {
-		if err := DrainQueue(); err != nil {
-			return t, err
+		var drainErr error
+		if autoContinueOrig != nil {
+			drainErr = drainQueueAfterRunner(*autoContinueOrig)
+		} else {
+			drainErr = DrainQueue()
+		}
+		if drainErr != nil {
+			return t, drainErr
 		}
 		// Report the state after the drain: a satisfied dependency chain may
 		// already be running.

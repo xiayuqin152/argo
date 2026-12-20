@@ -2,14 +2,17 @@ package providers
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
 	"loom/internal/procid"
+	"loom/internal/userscope"
 )
 
 // ProcessStart identifies a process across PID reuse without inspecting its
@@ -126,6 +129,194 @@ func ForegroundProcessesInTree(pid int, tree procid.TreeSnapshot) []ForegroundPr
 		out = out[:64]
 	}
 	return out
+}
+
+var (
+	outerAgentBoundaryMu     sync.RWMutex
+	outerStartupAncestors    = captureSelfAncestorBoundary()
+	outerInheritedScopeProcs = captureInheritedOuterScopeProcs()
+)
+
+func captureSelfAncestorBoundary() map[int]string {
+	out := map[int]string{}
+	pid := os.Getpid()
+	for n := 0; pid > 1 && n < maxAncestors; n++ {
+		if _, seen := out[pid]; seen {
+			break
+		}
+		info, ok := procid.StatMeta(pid)
+		if !ok {
+			break
+		}
+		out[pid] = info.Start
+		if info.PPID <= 1 || info.PPID == pid {
+			break
+		}
+		pid = info.PPID
+	}
+	return out
+}
+
+func captureInheritedOuterScopeProcs() map[int]string {
+	unit, pids, err := userscope.Members(os.Getpid())
+	if err != nil || unit == "" {
+		return nil
+	}
+	if !isTerminalScopeUnit(unit) && !strings.HasPrefix(unit, "argo-runner-") && !strings.HasPrefix(unit, "loom-runner-") {
+		return nil
+	}
+	out := make(map[int]string, len(pids))
+	for _, p := range pids {
+		if p <= 1 {
+			continue
+		}
+		if st, ok := procid.StatMeta(p); ok && !st.Zombie && st.Start != "" {
+			out[p] = st.Start
+		}
+	}
+	return out
+}
+
+func isOuterAgentBoundaryProc(pid int, start string) bool {
+	if pid <= 1 || start == "" {
+		return false
+	}
+	outerAgentBoundaryMu.RLock()
+	defer outerAgentBoundaryMu.RUnlock()
+	if want, ok := outerStartupAncestors[pid]; ok && want == start {
+		return true
+	}
+	if want, ok := outerInheritedScopeProcs[pid]; ok && want == start {
+		return true
+	}
+	return false
+}
+
+func classifyAgentProcess(classify ProcessClassifier, st procid.Info) (string, bool) {
+	if st.Zombie || st.PID <= 1 {
+		return "", false
+	}
+	name := st.Name
+	if name == "" && len(st.Argv) > 0 {
+		name = filepath.Base(st.Argv[0])
+	}
+	eng, _ := classify.Engine(ForegroundProcess{
+		PID:   st.PID,
+		PPID:  st.PPID,
+		Name:  name,
+		Argv:  st.Argv,
+		Start: st.Start,
+	})
+	return eng, eng != ""
+}
+
+// AnyAgentProcessInTree reports whether rootPID or any live (running, stopped,
+// or backgrounded) descendant in its process subtree — or its foreground job
+// leader — classifies as an Agent CLI. Because it scans downward from rootPID,
+// it catches stopped (SIGTSTP/SIGSTOP) and backgrounded (&) CLIs without ever
+// walking above rootPID into an enclosing host session.
+func AnyAgentProcessInTree(rootPID int) (string, bool) {
+	if rootPID <= 1 {
+		return "", false
+	}
+	return AnyAgentProcessInTreeSnapshot(rootPID, procid.TakeTreeSnapshot())
+}
+
+// AnyAgentProcessInTreeSnapshot is AnyAgentProcessInTree reusing one TreeSnapshot.
+func AnyAgentProcessInTreeSnapshot(rootPID int, tree procid.TreeSnapshot) (string, bool) {
+	if rootPID <= 1 {
+		return "", false
+	}
+	classify := NewProcessClassifier()
+	seen := map[int]bool{}
+	checkPID := func(p int) (string, bool) {
+		if p <= 1 || seen[p] {
+			return "", false
+		}
+		seen[p] = true
+		st, ok := procid.Stat(p)
+		if !ok || st.Zombie {
+			return "", false
+		}
+		return classifyAgentProcess(classify, st)
+	}
+	if eng, ok := checkPID(rootPID); ok {
+		return eng, true
+	}
+	for _, p := range tree.Tree(rootPID) {
+		if eng, ok := checkPID(p); ok {
+			return eng, true
+		}
+	}
+	if shell, ok := procid.StatMeta(rootPID); ok && !shell.Zombie && shell.TPGID > 1 && !seen[shell.TPGID] {
+		if meta, mok := procid.StatMeta(shell.TPGID); mok && !meta.Zombie &&
+			(shell.Session == 0 || meta.Session == 0 || meta.Session == shell.Session) &&
+			!isOuterAgentBoundaryProc(shell.TPGID, meta.Start) {
+			if eng, ok := checkPID(shell.TPGID); ok {
+				return eng, true
+			}
+		}
+	}
+	return "", false
+}
+
+// AnyAgentProcessInPIDs reports whether any live process in pids (excluding
+// outer inherited daemon/test boundary processes) classifies as an Agent CLI.
+// Used to catch reparented (setsid) Agent CLIs still residing in a terminal's
+// systemd user scope.
+func AnyAgentProcessInPIDs(pids []int) (string, bool) {
+	if len(pids) == 0 {
+		return "", false
+	}
+	classify := NewProcessClassifier()
+	seen := make(map[int]bool, len(pids))
+	for _, p := range pids {
+		if p <= 1 || seen[p] {
+			continue
+		}
+		seen[p] = true
+		st, ok := procid.Stat(p)
+		if !ok || st.Zombie || isOuterAgentBoundaryProc(st.PID, st.Start) {
+			continue
+		}
+		if eng, ok := classifyAgentProcess(classify, st); ok {
+			return eng, true
+		}
+	}
+	return "", false
+}
+
+// PeerDescendsFromAgentCLI reports whether peerPID or any of its live ancestors
+// (stopping before PID 1 and before any inherited outer daemon/test-runner
+// boundary process captured at startup) classifies as an Agent CLI.
+func PeerDescendsFromAgentCLI(peerPID int) (string, bool) {
+	if peerPID <= 1 {
+		return "", false
+	}
+	classify := NewProcessClassifier()
+	seen := map[int]bool{}
+	pid := peerPID
+	for n := 0; pid > 1 && n < maxAncestors; n++ {
+		if seen[pid] {
+			break
+		}
+		seen[pid] = true
+		st, ok := procid.Stat(pid)
+		if !ok || st.Zombie {
+			break
+		}
+		if isOuterAgentBoundaryProc(st.PID, st.Start) {
+			break
+		}
+		if eng, ok := classifyAgentProcess(classify, st); ok {
+			return eng, true
+		}
+		if st.PPID <= 1 || st.PPID == pid {
+			break
+		}
+		pid = st.PPID
+	}
+	return "", false
 }
 
 // codexRootsOfProcess lists the Codex root rollout files the run's agent

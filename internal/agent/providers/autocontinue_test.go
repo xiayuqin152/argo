@@ -34,7 +34,8 @@ func autoFake(t *testing.T, dir string, rounds ...string) (runner string) {
 	write("gateway.jsonl", line(map[string]any{"type": "result", "is_error": true, "result": "API Error: 503 service unavailable"})+"\n")
 	write("done.jsonl", assistant(done)+"\n"+line(map[string]any{"type": "result", "is_error": false, "result": done})+"\n")
 	t.Setenv("FAKE_DIR", dir)
-	taskTestScript(t, filepath.Join(dir, "claude"), `n=$(( $(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1 ))
+	taskTestScript(t, filepath.Join(dir, "claude"), `FAKE_DIR="`+dir+`"
+n=$(( $(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$FAKE_DIR/count"
 printf "%s\n" "$*" > "$FAKE_DIR/argv.$n"
 cat > "$FAKE_DIR/stdin.$n"
@@ -424,7 +425,8 @@ func TestAutoContinueCodexCapacity(t *testing.T) {
 	dir := taskTestEnvironment(t)
 	t.Setenv("LOOM_TASK_TEST_AUTO_BACKOFF", "1h")
 	t.Setenv("FAKE_DIR", dir)
-	taskTestScript(t, filepath.Join(dir, "codex"), `n=$(( $(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1 ))
+	taskTestScript(t, filepath.Join(dir, "codex"), `FAKE_DIR="`+dir+`"
+n=$(( $(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$FAKE_DIR/count"
 cat > "$FAKE_DIR/stdin.$n"
 if [ "$n" -eq 1 ]; then

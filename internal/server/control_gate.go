@@ -167,6 +167,7 @@ func (s *Server) isVerifiedSupervisor(peer int, params json.RawMessage) bool {
 type cliScopeIdentity struct {
 	run, terminal string
 	agent, user   bool
+	unresolved    bool
 }
 
 // ptydNoSpawnClient returns a read-only, non-spawning ptyd.Client for
@@ -186,12 +187,27 @@ func (s *Server) ptydNoSpawnClient() *ptyd.Client {
 	return nil
 }
 
+func (s *Server) terminalHasAgentCLI(term ptyd.Info, scopeMemberPIDs []int) bool {
+	if !term.Alive || term.PID <= 0 {
+		return false
+	}
+	if _, ok := providers.AnyAgentProcessInTree(term.PID); ok {
+		return true
+	}
+	if _, ok := providers.AnyAgentProcessInPIDs(scopeMemberPIDs); ok {
+		return true
+	}
+	return s.unmanagedOf(term) != nil
+}
+
 // cliScopeIdentity identifies an Agent even after its process is reparented.
 // A scope with missing/stale metadata is not evidence of a user terminal:
-// fail closed as Agent. A live plain-terminal record is a user only while
-// its foreground is not a hand-started Agent CLI.
+// fail closed as an unresolved Agent scope. A live plain-terminal record is a
+// user only while it has neither active nor released (EndedAgent) managed Agent
+// metadata and no unmanaged Agent CLI in its process tree, scope members, or
+// peer ancestry.
 func (s *Server) cliScopeIdentity(peer int) (cliScopeIdentity, error) {
-	unit, _, err := scopeMembers(peer)
+	unit, memberPIDs, err := scopeMembers(peer)
 	if err != nil {
 		return cliScopeIdentity{}, err
 	}
@@ -199,44 +215,54 @@ func (s *Server) cliScopeIdentity(peer int) (cliScopeIdentity, error) {
 		return cliScopeIdentity{}, nil
 	}
 	if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
-		return cliScopeIdentity{agent: true}, nil
+		return cliScopeIdentity{agent: true, unresolved: true}, nil
 	}
 	if !strings.HasPrefix(unit, "argo-term-") && !strings.HasPrefix(unit, "loom-term-") {
 		return cliScopeIdentity{}, nil
 	}
 	client := s.ptydNoSpawnClient()
 	if client == nil {
-		return cliScopeIdentity{agent: true}, nil
+		return cliScopeIdentity{agent: true, unresolved: true}, nil
 	}
 	terms, err := client.List()
 	if err != nil {
-		return cliScopeIdentity{agent: true}, nil
+		return cliScopeIdentity{agent: true, unresolved: true}, nil
 	}
 	for _, term := range terms {
 		if !userscope.IsTerminalUnit(unit, term.ID) {
 			continue
 		}
-		if term.Alive && len(term.Agent) == 0 && s.unmanagedOf(term) == nil {
-			return cliScopeIdentity{terminal: term.ID, user: true}, nil
+		if term.Alive && len(term.Agent) == 0 && len(term.EndedAgent) == 0 && !s.terminalHasAgentCLI(term, memberPIDs) {
+			if _, ok := providers.PeerDescendsFromAgentCLI(peer); !ok {
+				return cliScopeIdentity{terminal: term.ID, user: true}, nil
+			}
+			return cliScopeIdentity{terminal: term.ID, agent: true}, nil
 		}
 		run := AgentRunOf(term)
-		if run == "" && !term.Alive {
+		if run == "" && len(term.EndedAgent) != 0 {
 			if ended := endedAgentOf(term); ended != nil {
 				run = ended.Run
 			}
 		}
 		if !term.Alive {
-			return cliScopeIdentity{run: run, agent: true}, nil
+			return cliScopeIdentity{run: run, agent: true, unresolved: run == ""}, nil
 		}
-		return cliScopeIdentity{run: run, terminal: term.ID, agent: true}, nil
+		if len(term.Agent) != 0 || len(term.EndedAgent) != 0 {
+			if run == "" {
+				return cliScopeIdentity{agent: true, unresolved: true}, nil
+			}
+			return cliScopeIdentity{run: run, terminal: term.ID, agent: true}, nil
+		}
+		return cliScopeIdentity{terminal: term.ID, agent: true}, nil
 	}
-	return cliScopeIdentity{agent: true}, nil
+	return cliScopeIdentity{agent: true, unresolved: true}, nil
 }
 
 // cliPeerTerminal is the same process-ancestry proof used for terminal claims
-// and browser callers, for hosts without cgroups. Foreground CLI recognition
-// is shared with terminal.unmanaged; an Agent in a plain terminal is still an
-// Agent. Caller environment variables cannot turn it into a user.
+// and browser callers, for hosts without cgroups. Process-tree CLI recognition
+// catches foreground, stopped, and backgrounded Agents in a plain terminal as
+// well as released Agent terminals (EndedAgent). Caller environment variables
+// cannot turn an Agent terminal into a user.
 func (s *Server) cliPeerTerminal(peer int) (cliScopeIdentity, error) {
 	client := s.ptydNoSpawnClient()
 	if client == nil {
@@ -258,8 +284,25 @@ func (s *Server) cliPeerTerminal(peer int) (cliScopeIdentity, error) {
 			continue
 		}
 		nearest = distance
-		agent := len(term.Agent) != 0 || s.unmanagedOf(term) != nil
-		identity = cliScopeIdentity{run: AgentRunOf(term), terminal: term.ID, agent: agent, user: !agent}
+		run := AgentRunOf(term)
+		if run == "" && len(term.EndedAgent) != 0 {
+			if ended := endedAgentOf(term); ended != nil {
+				run = ended.Run
+			}
+		}
+		if len(term.Agent) != 0 || len(term.EndedAgent) != 0 {
+			if run == "" {
+				identity = cliScopeIdentity{agent: true, unresolved: true}
+			} else {
+				identity = cliScopeIdentity{run: run, terminal: term.ID, agent: true}
+			}
+			continue
+		}
+		agent := s.terminalHasAgentCLI(term, nil)
+		if !agent {
+			_, agent = providers.PeerDescendsFromAgentCLI(peer)
+		}
+		identity = cliScopeIdentity{terminal: term.ID, agent: agent, user: !agent}
 	}
 	return identity, nil
 }
@@ -421,6 +464,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		}
 	}
 	interactiveCap := false
+	verifiedFullRun := false
 	if !isTaskRequestAllowed(req) {
 		if interactiveRun == "" {
 			if !recoverPeer {
@@ -431,6 +475,9 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 					if scopeErr != nil {
 						return scopeErr
 					}
+				}
+				if scope.agent {
+					req.Agent = true
 				}
 				if scope.run != "" {
 					interactiveRun = scope.run
@@ -472,6 +519,8 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 						level = combined
 					}
 				}
+			} else if runID == interactiveRun {
+				verifiedFullRun = true
 			}
 			return nil
 		}
@@ -511,6 +560,10 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		// ordinary user dispatch. A task was refused above even with outer claims.
 		if req.Run != "" || getExtPeer() != nil {
 			req.Agent = true
+		} else if !req.Agent {
+			if _, ok := providers.PeerDescendsFromAgentCLI(peer); ok {
+				req.Agent = true
+			}
 		}
 	}
 	if uiCall && req.Method != "ui.notify" && req.Method != "ui.terminal.diagnostics" && req.Run == "" && req.Terminal == "" && req.TaskRun == "" && req.Task == "" && !ownedTask && !scope.agent && !scope.user {
@@ -529,6 +582,15 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	if uiCall && scope.agent && req.Run == "" && req.Terminal == "" && req.TaskRun == "" && req.Method != "ui.notify" {
 		return &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
 	}
+	if scope.unresolved && !isTaskRequestAllowed(req) && !verifiedFullRun {
+		req.Agent = true
+		return &control.Error{Msg: fmt.Sprintf("Agent 调用方（未核实 scope）没有可信的身份与自主级别，不能调用 %s", req.Method), Code: control.CodeFailed}
+	}
+	if cli && !req.Agent && !ownedTask && req.Run == "" && req.Terminal == "" && !scope.user {
+		if _, ok := providers.PeerDescendsFromAgentCLI(peer); ok {
+			req.Agent = true
+		}
+	}
 	if promote {
 		if !scope.user || scope.agent || ownedTask || req.Agent || req.Run != "" || req.Task != "" || req.Terminal == "" || level != "" {
 			return &control.Error{Msg: "仅允许在普通终端的用户交互 shell 中执行自动托管", Code: control.CodeFailed}
@@ -539,6 +601,9 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			return &control.Error{Msg: "仅允许在普通终端的用户交互 shell 中执行自动托管", Code: control.CodeFailed}
 		}
 		if getExtPeer() != nil {
+			return &control.Error{Msg: "仅允许在普通终端的用户交互 shell 中执行自动托管", Code: control.CodeFailed}
+		}
+		if _, ok := providers.PeerDescendsFromAgentCLI(peer); ok {
 			return &control.Error{Msg: "仅允许在普通终端的用户交互 shell 中执行自动托管", Code: control.CodeFailed}
 		}
 	}
@@ -651,6 +716,10 @@ func (s *Server) controlGateOperator(peer int, req *control.Request) error {
 		req.Agent = true
 		return &control.Error{Msg: fmt.Sprintf("外部托管 Agent 会话（%s）不能直接执行 %s", ext.Session, action), Code: control.CodeFailed}
 	}
+	if engine, ok := providers.PeerDescendsFromAgentCLI(peer); ok {
+		req.Agent = true
+		return &control.Error{Msg: fmt.Sprintf("Agent 进程（%s）不能直接执行 %s", engine, action), Code: control.CodeFailed}
+	}
 	if scope.terminal != "" && req.Terminal == "" {
 		req.Terminal = scope.terminal
 	}
@@ -728,6 +797,8 @@ func (s *Server) ReviewCallerWorkspaces(_ context.Context, req control.Request) 
 		if ext := s.externalPeer(req.Peer); ext != nil {
 			isAgent = true
 			wsID = ext.Workspace
+		} else if _, ok := providers.PeerDescendsFromAgentCLI(req.Peer); ok {
+			isAgent = true
 		}
 	}
 	if !isAgent {
