@@ -413,6 +413,145 @@ final class BrowserDarkModeTests: XCTestCase {
         }
         XCTAssertFalse(BrowserDarkFetchPolicy.isAllowedContentType("text/css", responseType: "other"))
     }
+
+    func testIPv6LiteralSitesNormalizeForceAndExcludeProperly() throws {
+        let ipv6Loopback = try XCTUnwrap(URL(string: "http://[::1]:3000/"))
+        let ipv6Public = try XCTUnwrap(URL(string: "https://[2001:db8::1]/"))
+        let ipv6Uppercase = try XCTUnwrap(URL(string: "https://[2001:0DB8:0000:0000:0000:0000:0000:0001]:8443/app?v=1"))
+        let ipv6ExpandedLoopback = try XCTUnwrap(URL(string: "http://[0:0:0:0:0:0:0:1]:3000/"))
+
+        // Canonical bracketed normalization across URLs and both bracketed/unbracketed host forms.
+        XCTAssertEqual(BrowserDarkMode.site(of: ipv6Loopback), "[::1]")
+        XCTAssertEqual(BrowserDarkMode.site(of: ipv6ExpandedLoopback), "[::1]")
+        XCTAssertEqual(BrowserDarkMode.site(of: ipv6Public), "[2001:db8::1]")
+        XCTAssertEqual(BrowserDarkMode.site(of: ipv6Uppercase), "[2001:db8::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "[::1]"), "[::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "::1"), "[::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "[2001:db8::1]"), "[2001:db8::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "2001:db8::1"), "[2001:db8::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "[0:0:0:0:0:0:0:1]"), "[::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "::ffff:127.0.0.1"), "[::ffff:7f00:1]")
+
+        // Malformed IPv6, uppercase raw hosts, zone IDs, ports, and bracketed non-IPv6 are rejected.
+        for invalid in ["[2001:DB8::1]", "2001:DB8::1", "[::1]:3000", "[::1]/a", "[::1", "::1]",
+                        "[]", "[127.0.0.1]", "[coral.corp.example]", "[::1%lo0]", "[::1%25lo0]",
+                        "127.0.0.1:8080", "coral.corp.example:443", ":::"] {
+            XCTAssertNil(BrowserDarkMode.site(host: invalid), invalid)
+        }
+        XCTAssertNil(BrowserDarkMode.site(of: URL(string: "http://[::1%25lo0]:3000/")))
+
+        // Enabled dark mode configurations force IPv6 literal pages.
+        let appDark = BrowserDarkModeConfiguration(mode: .app, appearance: .dark)
+        let alwaysDarkLight = BrowserDarkModeConfiguration(mode: .dark, appearance: .light)
+        XCTAssertTrue(appDark.forces(ipv6Loopback))
+        XCTAssertTrue(appDark.forces(ipv6Public))
+        XCTAssertTrue(alwaysDarkLight.forces(ipv6Loopback))
+        XCTAssertTrue(alwaysDarkLight.forces(ipv6Public))
+
+        // Disabled modes never force IPv6 literal pages.
+        let appLight = BrowserDarkModeConfiguration(mode: .app, appearance: .light)
+        let siteDark = BrowserDarkModeConfiguration(mode: .site, appearance: .dark)
+        XCTAssertFalse(appLight.forces(ipv6Loopback))
+        XCTAssertFalse(appLight.forces(ipv6Public))
+        XCTAssertFalse(siteDark.forces(ipv6Loopback))
+        XCTAssertFalse(siteDark.forces(ipv6Public))
+
+        // Per-site exclusion works with both canonical bracketed and unbracketed entries.
+        for excluded in [Set(["[::1]"]), Set(["::1"]), Set(["0:0:0:0:0:0:0:1"])] {
+            let cfg = BrowserDarkModeConfiguration(mode: .dark, appearance: .dark, excludedSites: excluded)
+            XCTAssertFalse(cfg.forces(ipv6Loopback), "excluded=\(excluded)")
+            XCTAssertFalse(cfg.forces(ipv6ExpandedLoopback), "excluded=\(excluded)")
+            XCTAssertTrue(cfg.forces(ipv6Public), "excluded=\(excluded)")
+        }
+
+        // Page messages and settings persistence normalize IPv6 exceptions.
+        let requested = try XCTUnwrap(BrowserDarkModeConfiguration.requested([
+            "mode": "app",
+            "appearance": "dark",
+            "exceptions": ["[::1]", "2001:db8::1"],
+        ]))
+        XCTAssertEqual(requested.excludedSites, ["[::1]", "[2001:db8::1]"])
+        XCTAssertFalse(requested.forces(ipv6Loopback))
+        XCTAssertFalse(requested.forces(ipv6Public))
+        XCTAssertTrue(requested.needsApply(for: ipv6Loopback, after: appDark))
+        XCTAssertNil(BrowserDarkModeConfiguration.requested([
+            "mode": "app", "appearance": "dark", "exceptions": ["[::1]:3000"],
+        ]))
+
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "browser-dark-ipv6-\(UUID().uuidString)"))
+        let settings = BrowserDarkModeSettings(defaults: defaults)
+        settings.configuration = requested
+        XCTAssertEqual(BrowserDarkModeSettings(defaults: defaults).configuration, requested)
+    }
+
+    func testEndToEndDarkFetchPolicyAndConfigurationForIPv6LocalTabs() throws {
+        let enabled = BrowserDarkModeConfiguration(mode: .app, appearance: .dark)
+        let disabled = BrowserDarkModeConfiguration(mode: .site, appearance: .dark)
+        let excludedLoopback = BrowserDarkModeConfiguration(mode: .app, appearance: .dark, excludedSites: ["[::1]"])
+
+        // Both direct frameURL and early-load securityOrigin resolution produce a forced IPv6 loopback pageURL.
+        let directPage = try XCTUnwrap(BrowserDarkFetchPolicy.resolvePageURL(
+            frameURL: URL(string: "http://[::1]:3000/"),
+            originScheme: nil, originHost: nil, originPort: 0, webViewURL: nil
+        ))
+        let originPage = try XCTUnwrap(BrowserDarkFetchPolicy.resolvePageURL(
+            frameURL: nil,
+            originScheme: "http", originHost: "::1", originPort: 3000, webViewURL: nil
+        ))
+        XCTAssertEqual(directPage, originPage)
+
+        for pageURL in [directPage, originPage] {
+            // Mirrors BrowserDarkModeController.fetchCrossOriginResource gate chain on local tabs.
+            XCTAssertTrue(enabled.darkens)
+            XCTAssertTrue(enabled.forces(pageURL))
+            XCTAssertFalse(disabled.forces(pageURL))
+            XCTAssertFalse(excludedLoopback.forces(pageURL))
+
+            XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL(
+                "http://[::1]:3001/styles.css",
+                remote: false, viaDevMachine: false, pageURL: pageURL, isMainFrame: true
+            ))
+            XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL(
+                "http://127.0.0.1:3001/styles.css",
+                remote: false, viaDevMachine: false, pageURL: pageURL, isMainFrame: true
+            ))
+            XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL(
+                "https://cdn.example.com/styles.css",
+                remote: false, viaDevMachine: false, pageURL: pageURL, isMainFrame: true
+            ))
+            // Subframes and remote loopback fetches remain blocked.
+            XCTAssertNil(BrowserDarkFetchPolicy.validatedURL(
+                "http://[::1]:3001/styles.css",
+                remote: false, viaDevMachine: false, pageURL: pageURL, isMainFrame: false
+            ))
+            XCTAssertNil(BrowserDarkFetchPolicy.validatedURL(
+                "http://[::1]:3001/styles.css",
+                remote: true, viaDevMachine: false, pageURL: pageURL, isMainFrame: true
+            ))
+        }
+
+        // Public IPv6 HTTPS tab is forced and allowed to fetch HTTPS CDN assets,
+        // while loopback probing, mixed-content downgrade, and cache-key sharing with loopback stay blocked.
+        let publicIPv6 = try XCTUnwrap(URL(string: "https://[2001:db8::1]/"))
+        XCTAssertTrue(enabled.forces(publicIPv6))
+        XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL(
+            "https://cdn.example.com/styles.css",
+            remote: false, viaDevMachine: false, pageURL: publicIPv6, isMainFrame: true
+        ))
+        XCTAssertNil(BrowserDarkFetchPolicy.validatedURL(
+            "http://[::1]:3001/secret.css",
+            remote: false, viaDevMachine: false, pageURL: publicIPv6, isMainFrame: true
+        ))
+        XCTAssertNil(BrowserDarkFetchPolicy.validatedURL(
+            "http://cdn.example.com/styles.css",
+            remote: false, viaDevMachine: false, pageURL: publicIPv6, isMainFrame: true
+        ))
+
+        let asset = try XCTUnwrap(URL(string: "https://cdn.example.com/styles.css"))
+        let loopKey = BrowserDarkFetchPolicy.cacheKey(url: asset, responseType: "text", pageURL: directPage)
+        let publicKey = BrowserDarkFetchPolicy.cacheKey(url: asset, responseType: "text", pageURL: publicIPv6)
+        XCTAssertNotEqual(loopKey, publicKey)
+    }
 }
 
 /// AppKit call sites are source-checked on Linux and cross-compiled by tc.sh.

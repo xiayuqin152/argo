@@ -22,11 +22,14 @@ public enum BrowserDarkMode: String, Equatable, Sendable {
         return BrowserDarkMode(rawValue: raw == "force" ? "app" : raw)
     }
 
-    /// A site exception is a hostname, not a URL, port, path or wildcard.
+    /// A site exception is a hostname (or IPv6 literal), not a URL, port, path or wildcard.
     public static func site(host raw: String) -> String? {
         let host = raw.lowercased()
-        guard !host.isEmpty, host.count <= 253, host == raw,
-              host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }),
+        guard !host.isEmpty, host.count <= 253, host == raw else { return nil }
+        if host.contains(":") {
+            return canonicalIPv6Site(host)
+        }
+        guard host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }),
               let url = URL(string: "https://\(host)"),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.host?.lowercased() == host, components.port == nil,
@@ -39,6 +42,64 @@ public enum BrowserDarkMode: String, Equatable, Sendable {
         guard let url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = url.host else { return nil }
         return site(host: host.lowercased())
+    }
+
+    /// Normalizes a bracketed or unbracketed lowercase IPv6 literal into its
+    /// canonical WHATWG/RFC 5952 bracketed form (matching `location.hostname`).
+    private static func canonicalIPv6Site(_ host: String) -> String? {
+        let bare: String
+        if host.hasPrefix("[") || host.hasSuffix("]") {
+            guard host.hasPrefix("["), host.hasSuffix("]") else { return nil }
+            bare = String(host.dropFirst().dropLast())
+        } else {
+            bare = host
+        }
+        guard !bare.isEmpty, bare.contains(":"),
+              bare.allSatisfy({ ch in
+                  ch.isASCII && ((ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f") || ch == ":" || ch == ".")
+              }) else {
+            return nil
+        }
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, bare, &address) == 1 else { return nil }
+        let bytes = withUnsafeBytes(of: &address) { Array($0) }
+        guard bytes.count == 16 else { return nil }
+        var pieces: [UInt16] = []
+        pieces.reserveCapacity(8)
+        for i in stride(from: 0, to: 16, by: 2) {
+            pieces.append((UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1]))
+        }
+        var bestStart: Int?
+        var bestLen = 1
+        var i = 0
+        while i < 8 {
+            if pieces[i] == 0 {
+                let start = i
+                while i < 8 && pieces[i] == 0 { i += 1 }
+                let len = i - start
+                if len > bestLen {
+                    bestLen = len
+                    bestStart = start
+                }
+            } else {
+                i += 1
+            }
+        }
+        var out = "["
+        var ignore0 = false
+        for idx in 0..<8 {
+            if ignore0 && pieces[idx] == 0 { continue }
+            if ignore0 { ignore0 = false }
+            if bestStart == idx {
+                out += (idx == 0) ? "::" : ":"
+                ignore0 = true
+                continue
+            }
+            out += String(pieces[idx], radix: 16)
+            if idx != 7 { out += ":" }
+        }
+        out += "]"
+        return out
     }
 }
 
@@ -65,7 +126,15 @@ public struct BrowserDarkModeConfiguration: Equatable, Sendable {
 
     public func forces(_ url: URL?) -> Bool {
         guard darkens, let site = BrowserDarkMode.site(of: url) else { return false }
-        return !excludedSites.contains(site)
+        if excludedSites.contains(site) { return false }
+        if site.hasPrefix("["), site.hasSuffix("]") {
+            let bare = String(site.dropFirst().dropLast())
+            if excludedSites.contains(bare) { return false }
+            if excludedSites.contains(where: { $0.contains(":") && BrowserDarkMode.site(host: $0) == site }) {
+                return false
+            }
+        }
+        return true
     }
 
     /// True when pages already show what `other` would make them show: a change
