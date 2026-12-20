@@ -53,3 +53,12 @@ export function resolveEffortBadge(effort, engine = '') {
     ariaLabel: `推理强度 · ${label}`,
   };
 }
+
+export function resolveStatusOwnerMode(panelMode, { activeCount = 0, floatingPane = false, focusReading = false } = {}) {
+  if (!(activeCount > 0)) return 'none';
+  if (floatingPane || focusReading) return 'dock';
+  if (panelMode === 'delegates') return 'panel';
+  if (panelMode && panelMode !== 'none') return 'float';
+  return 'dock';
+}
+

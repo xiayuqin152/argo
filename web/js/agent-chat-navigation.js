@@ -155,6 +155,8 @@ export class ChatNavigation {
       this.applyingFocusPanel = true;
       try { setRightPanel('none'); } finally { this.applyingFocusPanel = false; }
     }
+    this.chat?.statusFloat?.refresh?.();
+    this.chat?.delegations?.applyDockVisibility?.();
     this.chat?.scheduleResizeInput?.();
   }
   exitFocusReading({ restorePanel = true } = {}) {
@@ -169,6 +171,8 @@ export class ChatNavigation {
       this.applyingFocusPanel = true;
       try { setRightPanel(saved); } finally { this.applyingFocusPanel = false; }
     }
+    this.chat?.statusFloat?.refresh?.();
+    this.chat?.delegations?.applyDockVisibility?.();
     this.chat?.scheduleResizeInput?.();
   }
   toggleWide() {

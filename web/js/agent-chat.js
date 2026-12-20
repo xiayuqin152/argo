@@ -40,6 +40,7 @@ import { permissionMark } from './panehead-model.js';
 import { messageQuote, messageComment, commentPreviewParts, formatChatPayload, MAX_INLINE_COMMENTS } from './quote-model.js';
 import { resolveEffortBadge } from './chat-composer-status-model.js';
 import { createContextRingControl } from './chat-composer-status.js';
+import { createChatStatusFloat } from './chat-status-float.js';
 import { MAX_CODE_CONTEXTS } from './code-context-model.js';
 import { bindMessageQuote, quoteDraftFits } from './agent-chat-quote.js';
 import { ChatSelectionBar } from './agent-chat-selection.js';
@@ -620,7 +621,8 @@ export class AgentChat {
     }
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
     this.selectionBar = typeof ChatSelectionBar === 'function' ? new ChatSelectionBar(this) : null;
-    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
+    this.statusFloat = typeof createChatStatusFloat === 'function' ? createChatStatusFloat(this) : null;
+    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), ...(this.statusFloat ? [this.statusFloat.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
     this.el = h('section.agent-chat', { hidden: true, 'aria-label': 'Agent 聊天' }, this.navigation.el, this.stage,
       this.attention, this.dock);
     if (this.navigation?.wide) this.el.classList?.toggle?.('chat-wide', true);
@@ -6863,6 +6865,7 @@ export class AgentChat {
     this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval();
     this.promptObserver?.disconnect();
     this.delegations?.dispose();
+    this.statusFloat?.dispose?.();
     this.navigation.dispose();
     this.rail?.dispose?.();
     this.selectionBar?.dispose?.();

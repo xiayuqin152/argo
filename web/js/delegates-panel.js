@@ -163,7 +163,7 @@ export function initDelegatesPanel(panel) {
     list.setAttribute('aria-busy', String(!!request));
     tabs.hidden = rounds || !rows.length && !card?.run;
     back.hidden = !rounds;
-    search.hidden = rounds || !(pool.length > PAGE || page.next || search.value);
+    search.hidden = rounds || !(pool.length > 10 || page.next || search.value);
     running.textContent = `进行中 ${live.length}`;
     all.textContent = filter === 'all' && page.loaded && !page.next && !page.error && !query ? `全部 ${rows.length}` : '全部';
     running.setAttribute('aria-pressed', String(filter === 'running'));

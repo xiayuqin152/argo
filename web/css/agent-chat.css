@@ -273,6 +273,16 @@
 .chat-page[aria-busy="true"]::before, .chat-page[aria-busy="true"]::after { background: currentColor; }
 .chat-next { margin-block: 14px 0; }
 .chat-jump { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 8; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 13px; border-radius: 9999px; background: var(--popover); box-shadow: var(--shadow-floating); transition: transform .14s ease, background-color .14s, border-color .14s; }
+.chat-status-float { position: absolute; top: 10px; right: 14px; z-index: 9; display: inline-flex; align-items: center; gap: 6px; max-width: min(320px, calc(100% - 28px)); height: 30px; padding: 0 6px 0 10px; border: 1px solid var(--border); border-radius: 9999px; background: color-mix(in srgb, var(--popover) 92%, transparent); backdrop-filter: blur(8px); box-shadow: var(--shadow-floating); font-size: var(--fs-sm); color: var(--foreground); cursor: grab; user-select: none; touch-action: none; }
+.chat-status-float[hidden] { display: none; }
+.chat-status-float[data-edge="left"] { right: auto; left: 14px; }
+.chat-status-float[data-mode="edge"] { padding: 0 9px; cursor: pointer; }
+.agent-chat .chat-status-float-dot { width: 7px; height: 7px; border-radius: 9999px; background: var(--agent-working); flex: none; }
+.chat-status-float-count { flex: none; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.chat-status-float-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); }
+.chat-status-float-open { height: 20px; padding: 0 6px; font-size: var(--fs-xs); }
+.chat-status-float-collapse { width: 20px; height: 20px; flex: none; }
+.chat-status-float-collapse svg { width: 12px; height: 12px; }
 .chat-jump:hover { transform: translateX(-50%) translateY(-1px); background: var(--popover); }
 .chat-jump .i { width: 13px; height: 13px; }
 .chat-dock { flex: 0 0 auto; min-height: 0; min-width: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 0 max(var(--chat-gutter), calc((100% - var(--chat-width)) / 2)) 12px max(var(--chat-rail-gutter), calc((100% - var(--chat-width)) / 2)); background: var(--chat-surface); }

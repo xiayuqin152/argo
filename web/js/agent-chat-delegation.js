@@ -161,6 +161,8 @@ export class ChatDelegations {
     this.groups = new Set();
     this.standalone = new Map();
     this.calls = [];
+    this.activeCount = 0;
+    this.unsubPanel = null;
     this.timing = false;
     this.off = bus.on('bgtasks', () => this.sync());
     // Active delegations stay pinned at the bottom above the composer so the
@@ -386,11 +388,38 @@ export class ChatDelegations {
     if (!sameDock) {
       for (const group of activeGroups) this.dock.append(group);
     }
-    this.dock.hidden = activeGroups.length === 0;
+    const totalActive = activeGroups.reduce((sum, g) => sum + (g.progress?.active || 0), 0);
+    const firstActiveTitle = activeGroups.find(g => g.activeTitle)?.activeTitle || '';
+    this.activeCount = activeGroups.length;
+    if (this.activeCount > 0) {
+      if (!this.unsubPanel && typeof bus?.on === 'function') {
+        this.unsubPanel = bus.on('right-panel', () => this.applyDockVisibility());
+      }
+    } else if (this.unsubPanel) {
+      this.unsubPanel();
+      this.unsubPanel = null;
+    }
+    this.chat.statusFloat?.update?.({ count: totalActive, currentTitle: firstActiveTitle });
+    this.applyDockVisibility();
     this.groups = groups;
     this.timing = activeGroups.some(g => !!g.progress?.since);
     this.tick();
     if (this.timing) this.chat.syncRunTick(true);
+  }
+  applyDockVisibility() {
+    if (!this.activeCount) {
+      this.dock.hidden = true;
+      return;
+    }
+    const floating = !!this.chat?.p?.floating;
+    const focusReading = !!this.chat?.navigation?.focusReading;
+    const rawPanel = app?.settings?.rightPanel;
+    // When right-hand Status ('delegates') or a tool panel (with statusFloat) owns active progress, avoid duplicating in bottom dock.
+    const suppressedByPanel = !floating && !focusReading && (
+      rawPanel === 'delegates'
+      || (!!this.chat?.statusFloat && !!rawPanel && rawPanel !== 'none')
+    );
+    this.dock.hidden = suppressedByPanel;
   }
   pause() {
     this.timing = false;
@@ -410,6 +439,10 @@ export class ChatDelegations {
       else child.remove();
     }
     this.dock.hidden = true;
+    this.activeCount = 0;
+    this.unsubPanel?.();
+    this.unsubPanel = null;
+    this.chat?.statusFloat?.update?.({ count: 0, currentTitle: '' });
     this.calls = [];
   }
   dispose() { this.off(); this.reset(); }
