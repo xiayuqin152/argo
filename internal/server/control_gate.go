@@ -113,8 +113,11 @@ var inheritedDaemonScope = func() string {
 var supervisorParentPID = os.Getppid
 
 // isVerifiedSupervisor verifies that peer is the live supervisor process that
-// spawned this serve (same parent PID, held flock on supervisor.pid, matching
-// kernel start token and reported Supervisor PID).
+// spawned this serve (same parent PID, matching supervise.Service PID, held
+// flock on supervisor.pid, matching kernel start token and reported Supervisor
+// PID). Pre-identity-file legacy supervisors remain accepted only when both
+// supervisor.start and supervisor.exec are absent and peer still holds the
+// supervisor.pid flock.
 func (s *Server) isVerifiedSupervisor(peer int, params json.RawMessage) bool {
 	if peer <= 1 || peer != supervisorParentPID() {
 		return false
@@ -122,7 +125,7 @@ func (s *Server) isVerifiedSupervisor(peer int, params json.RawMessage) bool {
 	supervised := false
 	for _, extra := range s.extras {
 		if sv, ok := extra.(*supervise.Service); ok {
-			supervised = sv.View().Supervised
+			supervised = sv.Supervisor() == peer
 			break
 		}
 	}
@@ -142,8 +145,20 @@ func (s *Server) isVerifiedSupervisor(peer int, params json.RawMessage) bool {
 	if err != nil || pid != peer {
 		return false
 	}
-	wantStart, err := supervise.Start(sdir)
-	if err != nil {
+	wantStart, startErr := supervise.Start(sdir)
+	if startErr != nil && !errors.Is(startErr, os.ErrNotExist) {
+		return false
+	}
+	_, execErr := supervise.Exec(sdir)
+	if startErr != nil {
+		if !errors.Is(execErr, os.ErrNotExist) {
+			return false
+		}
+		wantStart = procid.Start(peer)
+		if wantStart == "" {
+			return false
+		}
+	} else if execErr != nil {
 		return false
 	}
 	return paths.LockOwnedBy(supervise.PIDFile(sdir), peer, wantStart)
@@ -242,8 +257,11 @@ func (s *Server) cliPeerTerminal(peer int) (cliScopeIdentity, error) {
 
 // ControlGate is the control.Gate of serve's socket.
 func (s *Server) ControlGate(peer int, req *control.Request) error {
-	if req.Method == supervise.MethodReport && req.Run == "" && req.Terminal == "" && req.Task == "" && s.isVerifiedSupervisor(peer, req.Params) {
-		return nil
+	if req.Method == supervise.MethodReport {
+		if req.Run == "" && req.Terminal == "" && req.Task == "" && s.isVerifiedSupervisor(peer, req.Params) {
+			return nil
+		}
+		return &control.Error{Msg: "supervise.report 仅允许当前 serve 的看护进程调用", Code: control.CodeFailed}
 	}
 	if req.Method == "cli.operator" {
 		return s.controlGateOperator(peer, req)
