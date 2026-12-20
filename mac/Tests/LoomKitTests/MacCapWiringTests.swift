@@ -453,4 +453,21 @@ final class MacCapWiringTests: XCTestCase {
         let outerLog = try XCTUnwrap(outerCatch.range(of: "NSLog(\"Argo 通道恢复失败")).lowerBound
         XCTAssertLessThan(outerGuard, outerLog, "cancelled/superseded restore must not log or read hostName()")
     }
+
+    func testMacCapAskWithdrawsDeterministicNotificationAndOnboardingRespectsCloseAndPermissions() throws {
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        let ask = try LoomSource.slice(bridge, from: "private func ask(", to: "private struct Box")
+        XCTAssertTrue(ask.contains(#"let noticeID = "loom.maccap.ask.\(hostID.uuidString).\(r.id)""#), ask)
+        XCTAssertTrue(ask.contains("Notifier.post(title: title, body: detail, hostName: hostName, hostID: hostID, identifier: noticeID)"), ask)
+        XCTAssertTrue(ask.contains("defer { Notifier.withdraw([noticeID]) }"), ask)
+
+        let onboarding = try LoomSource.read("MacCap/MacCapOnboarding.swift")
+        let teardown = try LoomSource.slice(onboarding, from: "private static func teardown(closing: NSWindow)", to: "\n}\n")
+        XCTAssertTrue(teardown.contains("UserDefaults.standard.set(true, forKey: doneKey)"), teardown)
+
+        let center = try LoomSource.read("MacCap/MacCapCenter.swift")
+        let connect = try LoomSource.slice(center, from: "func connect(host: LoomHost, port: Int, token: String, transport:", to: "func connect(host: LoomHost, port: Int, token: String, tunnel:")
+        XCTAssertTrue(connect.contains("!(MacCapPermissions.accessibility && MacCapPermissions.screenRecording)"), connect)
+        XCTAssertTrue(connect.contains("MacCapOnboarding.showIfNeeded()"), connect)
+    }
 }

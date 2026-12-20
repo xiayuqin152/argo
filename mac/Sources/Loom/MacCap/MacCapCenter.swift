@@ -194,7 +194,10 @@ final class MacCapCenter: NSObject, ObservableObject, NSMenuDelegate {
                                       token: token, transport: transport, recovery: recovery, center: self)
         bridges[host.id] = bridge
         bridge.start()
-        if policy(host.id).enabled && !MacCapOnboarding.done { MacCapOnboarding.showIfNeeded() }
+        if policy(host.id).enabled && !MacCapOnboarding.done
+            && !(MacCapPermissions.accessibility && MacCapPermissions.screenRecording) {
+            MacCapOnboarding.showIfNeeded()
+        }
     }
 
     func connect(host: LoomHost, port: Int, token: String, tunnel: Tunnel, recovery: HostStreamRecovery) {

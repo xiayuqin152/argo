@@ -1255,4 +1255,196 @@ final class AgentNotificationsTests: XCTestCase {
         update(&n, [emptyDone], now: t0.addingTimeInterval(6), visibleTerminals: [""])
         XCTAssertEqual(posts(n.tick(now: t0.addingTimeInterval(8))).count, 1)
     }
+
+    // MARK: Update & relaunch stale/duplicate permission prompt suppression
+
+    func testIncompleteStartupSnapshotsDoNotLatchBaselineOrBlastPreExistingPermissions() throws {
+        var center = AgentNotificationCenter()
+        let perm1 = AttentionQuestion(run: "run-1", terminal: "term-1", ws: "ws-1", workspace: "支付",
+                                      title: "修复登录", kind: "permission", question: "运行 go test", questionID: "perm-1")
+        let perm2 = AttentionQuestion(run: "run-2", terminal: "term-2", ws: "ws-1", workspace: "支付",
+                                      title: "审阅", kind: "permission", question: "允许写入文件", questionID: "perm-2")
+        let perm3 = AttentionQuestion(run: "run-3", terminal: "term-3", ws: "ws-1", workspace: "支付",
+                                      title: "新任务", kind: "permission", question: "运行 swift test", questionID: "perm-3")
+        let waitingRun1 = AttentionAgent(run: "run-1", terminal: "term-1", ws: "ws-1", workspace: "支付",
+                                         title: "修复登录", label: "Claude Code", state: "waiting", notifyNewWaiting: true)
+        let waitingRun2 = AttentionAgent(run: "run-2", terminal: "term-2", ws: "ws-1", workspace: "支付",
+                                         title: "审阅", label: "Claude Code", state: "waiting", notifyNewWaiting: true)
+        let waitingRun3 = AttentionAgent(run: "run-3", terminal: "term-3", ws: "ws-1", workspace: "支付",
+                                         title: "新任务", label: "Claude Code", state: "waiting", notifyNewWaiting: true)
+
+        // Snapshot #1: loading > 0 (incomplete) with empty agents must not latch baseline.
+        let snap1 = AttentionSnapshot(waiting: [], errors: 0, agents: [], loading: 2, unreadable: [], races: nil, scanning: false, working: 0)
+        XCTAssertFalse(snap1.isComplete)
+        XCTAssertTrue(center.update(host: host, snapshot: snap1, visible: [], settings: .init(), now: t0).isEmpty)
+
+        // Snapshot #2: scanning == true (still incomplete) introduces waitingRun1 without questions yet, and waitingRun2 with perm2.
+        let snap2 = AttentionSnapshot(waiting: [perm2], errors: 0, agents: [waitingRun1, waitingRun2],
+                                      loading: 0, unreadable: [], races: nil, scanning: true, working: 0)
+        XCTAssertFalse(snap2.isComplete)
+        XCTAssertTrue(center.update(host: host, snapshot: snap2, visible: [], settings: .init(), now: t0.addingTimeInterval(1)).isEmpty)
+
+        // Snapshot #3: first fresh && complete snapshot finishes baseline seeding; pre-existing asks stay silent.
+        let snap3 = AttentionSnapshot(waiting: [perm1, perm2], errors: 0, agents: [waitingRun1, waitingRun2],
+                                      loading: 0, unreadable: [], races: nil, scanning: false, working: 0)
+        XCTAssertTrue(snap3.isComplete)
+        XCTAssertTrue(center.update(host: host, snapshot: snap3, visible: [], settings: .init(), now: t0.addingTimeInterval(2)).isEmpty)
+
+        // Snapshot #4: after baseline latched, a genuinely new notifyNewWaiting permission ask notifies once.
+        let snap4 = AttentionSnapshot(waiting: [perm1, perm2, perm3], errors: 0, agents: [waitingRun1, waitingRun2, waitingRun3],
+                                      loading: 0, unreadable: [], races: nil, scanning: false, working: 0)
+        let posted = posts(center.update(host: host, snapshot: snap4, visible: [], settings: .init(), now: t0.addingTimeInterval(3)))
+        XCTAssertEqual(posted.map(\.title), ["Claude Code 要你批准"])
+        XCTAssertEqual(posted.map { $0.question?.questionID }, ["perm-3"])
+        XCTAssertTrue(center.update(host: host, snapshot: snap4, visible: [], settings: .init(), now: t0.addingTimeInterval(4)).isEmpty)
+    }
+
+    func testStaleWaitingAsksOlderThan30MinutesAreSuppressed() {
+        let iso = ISO8601DateFormatter()
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let staleAt = iso.string(from: now.addingTimeInterval(-1801))
+        let staleFracAt = iso.string(from: now.addingTimeInterval(-3600)).replacingOccurrences(of: "Z", with: ".123456789Z")
+        let boundaryAt = iso.string(from: now.addingTimeInterval(-1800))
+        let freshAt = iso.string(from: now.addingTimeInterval(-60))
+
+        var n = AgentNotifier(host: host)
+        // Complete baseline.
+        XCTAssertTrue(update(&n, [agent("working", run: "run-work")], now: now).isEmpty)
+
+        // 1) Stale notifyNewWaiting ask (> 1800s old, plain and fractional RFC 3339) is suppressed.
+        let staleDecision = AttentionAgent(run: "debate:stale", terminal: "term-s", ws: "ws-1", workspace: "支付",
+                                           title: "旧审批", label: "Claude Code", state: "waiting", notifyNewWaiting: true)
+        let staleQ = AttentionQuestion(run: staleDecision.run, terminal: "term-s", ws: "ws-1", workspace: "支付",
+                                       title: "旧审批", kind: "permission", question: "运行 rm", questionID: "stale-1", at: staleAt)
+        XCTAssertTrue(posts(update(&n, [agent("working", run: "run-work"), staleDecision],
+                                   questions: [staleQ], now: now)).isEmpty)
+
+        // 2) Stale working -> waiting ask (> 1800s old with fractional seconds) is also suppressed.
+        let staleWorkQ = AttentionQuestion(run: "run-work", terminal: "term-1", ws: "ws-1", workspace: "支付",
+                                           title: "修复登录", kind: "permission", question: "旧权限", questionID: "stale-2", at: staleFracAt)
+        XCTAssertTrue(posts(update(&n, [agent("waiting", run: "run-work"), staleDecision],
+                                   questions: [staleWorkQ, staleQ], now: now)).isEmpty)
+
+        // 3) Exactly 1800s (30 minutes) old is not older than 30 minutes and still notifies.
+        let boundaryDecision = AttentionAgent(run: "debate:edge", terminal: "term-e", ws: "ws-1", workspace: "支付",
+                                              title: "边界审批", label: "Claude Code", state: "waiting", notifyNewWaiting: true)
+        let boundaryQ = AttentionQuestion(run: boundaryDecision.run, terminal: "term-e", ws: "ws-1", workspace: "支付",
+                                          title: "边界审批", kind: "permission", question: "边界", questionID: "edge-1", at: boundaryAt)
+        XCTAssertEqual(posts(update(&n, [agent("waiting", run: "run-work"), staleDecision, boundaryDecision],
+                                    questions: [staleWorkQ, staleQ, boundaryQ], now: now)).map { $0.question?.questionID }, ["edge-1"])
+
+        // 4) Fresh ask (60s old) and nil / Go-zero-time asks still notify.
+        let freshDecision = AttentionAgent(run: "debate:fresh", terminal: "term-f", ws: "ws-1", workspace: "支付",
+                                           title: "新审批", label: "Claude Code", state: "waiting", notifyNewWaiting: true)
+        let freshQ = AttentionQuestion(run: freshDecision.run, terminal: "term-f", ws: "ws-1", workspace: "支付",
+                                       title: "新审批", kind: "permission", question: "新权限", questionID: "fresh-1", at: freshAt)
+        let zeroDecision = AttentionAgent(run: "debate:zero", terminal: "term-z", ws: "ws-1", workspace: "支付",
+                                          title: "零时间", label: "Claude Code", state: "waiting", notifyNewWaiting: true)
+        let zeroQ = AttentionQuestion(run: zeroDecision.run, terminal: "term-z", ws: "ws-1", workspace: "支付",
+                                      title: "零时间", kind: "permission", question: "无时间戳", questionID: "zero-1",
+                                      at: "0001-01-01T00:00:00Z")
+        let freshPosted = posts(update(&n, [agent("waiting", run: "run-work"), staleDecision, boundaryDecision, freshDecision, zeroDecision],
+                                       questions: [staleWorkQ, staleQ, boundaryQ, freshQ, zeroQ], now: now))
+        XCTAssertEqual(Set(freshPosted.compactMap { $0.question?.questionID }), ["fresh-1", "zero-1"])
+    }
+
+    func testNotifiedWaitingQuestionStorePersistsBoundedPerHostLRUAndPreventsRePostAfterRelaunch() throws {
+        let suite = "loom.tests.notified.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let hostA = host
+        let hostB = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+        let store = NotifiedWaitingQuestionStore(defaults: defaults, prefix: "t.notified", limit: 3)
+
+        // LRU eviction + MRU touch + caching + per-host isolation.
+        XCTAssertEqual(store.defaultsReads, 0)
+        XCTAssertFalse(store.contains("q1", for: hostA))
+        XCTAssertEqual(store.defaultsReads, 1)
+        store.record(["q1", "q2", "q3"], for: hostA)
+        store.record("q1", for: hostA) // touch q1 -> MRU order becomes [q2, q3, q1]
+        store.record("q4", for: hostA) // evicts q2 -> [q3, q1, q4]
+        XCTAssertEqual(store.defaultsReads, 1, "cached after initial read")
+
+        XCTAssertFalse(store.contains("q2", for: hostA))
+        XCTAssertTrue(store.contains("q1", for: hostA))
+        XCTAssertTrue(store.contains("q3", for: hostA))
+        XCTAssertTrue(store.contains("q4", for: hostA))
+        XCTAssertFalse(store.contains("q1", for: hostB), "hosts are isolated")
+        store.record("q1", for: hostB)
+
+        // Fresh store instance simulates app restart reading from UserDefaults.
+        let reloaded = NotifiedWaitingQuestionStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)), prefix: "t.notified", limit: 3)
+        XCTAssertFalse(reloaded.contains("q2", for: hostA))
+        XCTAssertTrue(reloaded.contains("q1", for: hostA))
+        XCTAssertTrue(reloaded.contains("q3", for: hostA))
+        XCTAssertTrue(reloaded.contains("q4", for: hostA))
+        XCTAssertTrue(reloaded.contains("q1", for: hostB))
+
+        reloaded.remove(host: hostA)
+        XCTAssertFalse(reloaded.contains("q1", for: hostA))
+        XCTAssertTrue(reloaded.contains("q1", for: hostB), "removing hostA keeps hostB")
+
+        // Full update & relaunch flow: a permission prompt posted before update is never re-posted after relaunch.
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let recentAt = ISO8601DateFormatter().string(from: now.addingTimeInterval(-30))
+        let prodStore = NotifiedWaitingQuestionStore(defaults: defaults, prefix: "t.relaunch")
+        let perm1 = AttentionQuestion(run: "run-1", terminal: "term-1", ws: "ws-1", workspace: "支付",
+                                      title: "修复登录", kind: "permission", question: "允许执行命令",
+                                      questionID: "perm-relaunch-1", at: recentAt)
+        var beforeUpdate = AgentNotificationCenter()
+        XCTAssertTrue(beforeUpdate.update(host: hostA, agents: [agent("working")], questions: [],
+                                          visible: [], settings: .init(), now: now, notifiedStore: prodStore).isEmpty)
+        let initialPost = posts(beforeUpdate.update(host: hostA, agents: [agent("waiting")], questions: [perm1],
+                                                    visible: [], settings: .init(), now: now, notifiedStore: prodStore))
+        XCTAssertEqual(initialPost.map(\.title), ["测试 CLI 要你批准"])
+
+        // Relaunch with a new center and a new store instance backed by the same UserDefaults.
+        let afterStore = NotifiedWaitingQuestionStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)), prefix: "t.relaunch")
+        var afterUpdate = AgentNotificationCenter()
+        // Baseline empty snapshot followed by a late notifyNewWaiting run carrying the already-posted questionID.
+        XCTAssertTrue(afterUpdate.update(host: hostA, agents: [], questions: [],
+                                         visible: [], settings: .init(), now: now.addingTimeInterval(10),
+                                         notifiedStore: afterStore).isEmpty)
+        let relaunchedAgent = AttentionAgent(run: "run-1", terminal: "term-1", ws: "ws-1", workspace: "支付",
+                                             title: "修复登录", label: "测试 CLI", state: "waiting", notifyNewWaiting: true)
+        XCTAssertTrue(posts(afterUpdate.update(host: hostA, agents: [relaunchedAgent], questions: [perm1],
+                                               visible: [], settings: .init(), now: now.addingTimeInterval(11),
+                                               notifiedStore: afterStore)).isEmpty,
+                      "already-notified questionID must never re-post after app update & relaunch")
+
+        // A genuinely brand-new questionID after relaunch still notifies.
+        let perm2 = AttentionQuestion(run: "run-1", terminal: "term-1", ws: "ws-1", workspace: "支付",
+                                      title: "修复登录", kind: "permission", question: "新的权限请求",
+                                      questionID: "perm-relaunch-2", at: recentAt)
+        let freshPost = posts(afterUpdate.update(host: hostA, agents: [relaunchedAgent], questions: [perm1, perm2],
+                                                 visible: [], settings: .init(), now: now.addingTimeInterval(12),
+                                                 notifiedStore: afterStore))
+        XCTAssertEqual(freshPost.map { $0.question?.questionID }, ["perm-relaunch-2"])
+    }
+
+    func testDeliveredNotificationReconciliationIdentifiesStaleMacCapAsksAndHostWaiting() {
+        let otherHost = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+        let activeQ = AttentionQuestion(run: "run-1", terminal: "term-1", ws: "ws-1", workspace: "支付",
+                                        title: "修复登录", agent: "", kind: "permission", question: "批准？",
+                                        questionID: "q-active", unread: true)
+        let readQ = AttentionQuestion(run: "run-2", terminal: "term-2", ws: "ws-1", workspace: "支付",
+                                      title: "已读", agent: "", kind: "permission", question: "已读",
+                                      questionID: "q-read", unread: false)
+
+        let activeID = AttentionNotice.waitingIdentifier(host: host, run: "run-1", agent: "", questionID: "q-active")
+        let readID = AttentionNotice.waitingIdentifier(host: host, run: "run-2", agent: "", questionID: "q-read")
+        let goneID = AttentionNotice.waitingIdentifier(host: host, run: "run-3", agent: "", questionID: "q-gone")
+        let otherHostID = AttentionNotice.waitingIdentifier(host: otherHost, run: "run-9", agent: "", questionID: "q-other")
+        let doneID = AttentionNotice.doneIdentifier(host: host, run: "run-1")
+        let macAsk1 = "loom.maccap.ask.\(host.uuidString).42"
+        let macAsk2 = "loom.maccap.ask.\(otherHost.uuidString).7"
+        let delivered = [activeID, readID, goneID, otherHostID, doneID, macAsk1, macAsk2]
+
+        XCTAssertEqual(AttentionNotice.staleDeliveredMacCapAskIdentifiers(delivered: delivered), [macAsk1, macAsk2])
+        XCTAssertEqual(
+            AttentionNotice.staleDeliveredWaitingIdentifiers(delivered: delivered, host: host, activeQuestions: [activeQ, readQ]),
+            [readID, goneID]
+        )
+    }
 }

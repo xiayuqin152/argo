@@ -317,6 +317,9 @@ public enum AgentExternalNoticeKind: String, Equatable, Sendable {
 /// effects and schedule `tick` at `nextDeadline`.
 public struct AgentNotifier: Sendable {
     public static let doneDelay: TimeInterval = 1.5
+    /// Waiting asks older than 30 minutes before `now` are stale history and
+    /// must not fire a new waiting notification on post-launch hydration.
+    public static let staleWaitingAge: TimeInterval = 30 * 60
     /// FT47-03: errors with the same first line on this many runs within
     /// `errorGroupWindow` are one upstream problem and get one notice.
     public static let errorGroupMin = 3
@@ -391,10 +394,11 @@ public struct AgentNotifier: Sendable {
     public mutating func update(_ agents: [AttentionAgent], questions: [AttentionQuestion],
                                 visible: Set<String>, settings: AgentNotificationSettings,
                                 now: Date, complete: Bool = true, unreadable: Set<String> = [],
-                                fresh: Bool = true, visibleTerminals: Set<String> = []) -> [AgentNotificationEffect] {
+                                fresh: Bool = true, visibleTerminals: Set<String> = [],
+                                notifiedStore: NotifiedWaitingQuestionStore? = nil) -> [AgentNotificationEffect] {
         var effects: [AgentNotificationEffect] = []
         let firstSnapshot = !receivedSnapshot
-        if fresh { receivedSnapshot = true }
+        if fresh && complete { receivedSnapshot = true }
         self.visible = visible
         self.visibleTerminals = visibleTerminals
         lastAgents = agents
@@ -438,14 +442,13 @@ public struct AgentNotifier: Sendable {
                 if let at = agent.budgetAt, !at.isEmpty { budgetPosted[run] = at }
                 if agent.state == "waiting", agent.notifyNewWaiting == true, !firstSnapshot {
                     if fresh || watching {
-                        effects += waitingEffects(agent, questions: runQuestions, watching: watching, settings: settings)
+                        effects += waitingEffects(agent, questions: runQuestions, watching: watching,
+                                                  settings: settings, now: now, notifiedStore: notifiedStore)
                     }
                     continue
                 }
                 if agent.state == "waiting" {
-                    for question in runQuestions {
-                        handledWaiting[run, default: []].insert(waitingIdentifier(agent, question))
-                    }
+                    recordBaselineWaiting(agent, questions: runQuestions, notifiedStore: notifiedStore)
                 }
                 continue
             }
@@ -493,7 +496,12 @@ public struct AgentNotifier: Sendable {
                 }
                 if agent.state == "waiting", fresh || watching { // another member may have asked
                     effects += withdrawAnswered(agent, questions: runQuestions)
-                    effects += waitingEffects(agent, questions: runQuestions, watching: watching, settings: settings)
+                    if firstSnapshot {
+                        recordBaselineWaiting(agent, questions: runQuestions, notifiedStore: notifiedStore)
+                    } else {
+                        effects += waitingEffects(agent, questions: runQuestions, watching: watching,
+                                                  settings: settings, now: now, notifiedStore: notifiedStore)
+                    }
                 }
                 if agent.state == "error", fresh, settings.needsYou, !watching, !agent.unexpectedEnd {
                     // R2-6: an error that arrived while watched is delivered
@@ -515,7 +523,12 @@ public struct AgentNotifier: Sendable {
 
             switch agent.state {
             case "waiting":
-                effects += waitingEffects(agent, questions: runQuestions, watching: watching, settings: settings)
+                if firstSnapshot && before == "unknown" {
+                    recordBaselineWaiting(agent, questions: runQuestions, notifiedStore: notifiedStore)
+                } else {
+                    effects += waitingEffects(agent, questions: runQuestions, watching: watching,
+                                              settings: settings, now: now, notifiedStore: notifiedStore)
+                }
             case "error":
                 // An error because the CLI ended is told as that end (FT74-01).
                 if settings.needsYou, !agent.unexpectedEnd {
@@ -843,9 +856,27 @@ public struct AgentNotifier: Sendable {
 
     // MARK: Notices
 
+    private static func isStaleWaiting(_ question: AttentionQuestion, now: Date) -> Bool {
+        guard let raw = question.at, !raw.isEmpty, !raw.hasPrefix("0001-"),
+              let askedAt = WhenText.parse(raw) else { return false }
+        return now.timeIntervalSince(askedAt) > Self.staleWaitingAge
+    }
+
+    private mutating func recordBaselineWaiting(_ agent: AttentionAgent, questions: [AttentionQuestion],
+                                                notifiedStore: NotifiedWaitingQuestionStore?) {
+        var seenIDs: [String] = []
+        for question in questions {
+            handledWaiting[agent.run, default: []].insert(waitingIdentifier(agent, question))
+            if let qid = question.questionID, !qid.isEmpty { seenIDs.append(qid) }
+        }
+        if !seenIDs.isEmpty { notifiedStore?.record(seenIDs, for: host) }
+    }
+
     private mutating func waitingEffects(_ agent: AttentionAgent, questions: [AttentionQuestion],
                                          watching: Bool,
-                                         settings: AgentNotificationSettings) -> [AgentNotificationEffect] {
+                                         settings: AgentNotificationSettings,
+                                         now: Date,
+                                         notifiedStore: NotifiedWaitingQuestionStore?) -> [AgentNotificationEffect] {
         guard settings.needsYou else {
             for question in questions {
                 handledWaiting[agent.run, default: []].insert(waitingIdentifier(agent, question))
@@ -853,15 +884,28 @@ public struct AgentNotifier: Sendable {
             return []
         }
         var effects: [AgentNotificationEffect] = []
+        var recordedIDs: [String] = []
         for question in questions {
             let id = waitingIdentifier(agent, question)
             if watching || !question.needsReminder {
                 handledWaiting[agent.run, default: []].insert(id)
+                if let qid = question.questionID, !qid.isEmpty { recordedIDs.append(qid) }
                 effects += withdrawID(id, run: agent.run)
                 continue
             }
             if handledWaiting[agent.run, default: []].contains(id) { continue }
+            if Self.isStaleWaiting(question, now: now) {
+                handledWaiting[agent.run, default: []].insert(id)
+                if let qid = question.questionID, !qid.isEmpty { recordedIDs.append(qid) }
+                continue
+            }
+            if let qid = question.questionID, !qid.isEmpty,
+               notifiedStore?.contains(qid, for: host) == true {
+                handledWaiting[agent.run, default: []].insert(id)
+                continue
+            }
             handledWaiting[agent.run, default: []].insert(id)
+            if let qid = question.questionID, !qid.isEmpty { recordedIDs.append(qid) }
             let place = place(agent)
             let body = ([place, question.question].filter { !$0.isEmpty }).joined(separator: "\n")
             delivered[agent.run, default: []].insert(id)
@@ -874,6 +918,7 @@ public struct AgentNotifier: Sendable {
                 body: body, host: host, target: question.target(host: host),
                 threadIdentifier: "\(host.uuidString).\(agent.run)", question: question)))
         }
+        if !recordedIDs.isEmpty { notifiedStore?.record(recordedIDs, for: host) }
         return effects
     }
 
@@ -1150,6 +1195,120 @@ public struct AgentNotificationSettingsStore {
     }
 }
 
+/// Bounded per-host LRU of waiting `questionID`s already handled (posted,
+/// acknowledged, or seen on startup), persisted in `UserDefaults` so updating
+/// and relaunching the Mac app never re-posts a 「要你批准」 / 「在等你回答」
+/// system notification that was already posted before the update.
+public struct NotifiedWaitingQuestionStore {
+    public static let defaultLimit = 512
+
+    private struct Entry {
+        var order: [String]
+        var set: Set<String>
+    }
+
+    private final class Cache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [UUID: Entry] = [:]
+        private(set) var reads = 0
+
+        func withLock<T>(_ body: (inout [UUID: Entry], inout Int) -> T) -> T {
+            lock.lock(); defer { lock.unlock() }
+            return body(&values, &reads)
+        }
+
+        var defaultsReads: Int {
+            lock.lock(); defer { lock.unlock() }
+            return reads
+        }
+    }
+
+    private let defaults: UserDefaults
+    private let prefix: String
+    public let limit: Int
+    private let cache = Cache()
+
+    public init(defaults: UserDefaults = .standard,
+                prefix: String = "loom.agentNotify.notifiedWaiting",
+                limit: Int = defaultLimit) {
+        self.defaults = defaults
+        self.prefix = prefix
+        self.limit = max(1, limit)
+    }
+
+    var defaultsReads: Int { cache.defaultsReads }
+
+    public func contains(_ questionID: String, for host: UUID) -> Bool {
+        guard !questionID.isEmpty else { return false }
+        return cache.withLock { values, reads in
+            loadLocked(host, values: &values, reads: &reads).set.contains(questionID)
+        }
+    }
+
+    public func record(_ questionID: String, for host: UUID) {
+        record([questionID], for: host)
+    }
+
+    public func record(_ questionIDs: [String], for host: UUID) {
+        let valid = questionIDs.filter { !$0.isEmpty }
+        guard !valid.isEmpty else { return }
+        cache.withLock { values, reads in
+            var entry = loadLocked(host, values: &values, reads: &reads)
+            let before = entry.order
+            for id in valid {
+                if entry.set.contains(id) {
+                    if entry.order.last != id, let idx = entry.order.firstIndex(of: id) {
+                        entry.order.remove(at: idx)
+                        entry.order.append(id)
+                    }
+                } else {
+                    entry.order.append(id)
+                    entry.set.insert(id)
+                }
+            }
+            if entry.order.count > limit {
+                let dropCount = entry.order.count - limit
+                for dropped in entry.order.prefix(dropCount) {
+                    entry.set.remove(dropped)
+                }
+                entry.order.removeFirst(dropCount)
+            }
+            values[host] = entry
+            if entry.order != before {
+                defaults.set(entry.order, forKey: key(host))
+            }
+        }
+    }
+
+    public func remove(host: UUID) {
+        cache.withLock { values, _ in
+            values.removeValue(forKey: host)
+            defaults.removeObject(forKey: key(host))
+        }
+    }
+
+    private func loadLocked(_ host: UUID, values: inout [UUID: Entry], reads: inout Int) -> Entry {
+        if let cached = values[host] { return cached }
+        reads += 1
+        let raw = defaults.stringArray(forKey: key(host)) ?? []
+        var seen = Set<String>()
+        var dedupedReversed: [String] = []
+        dedupedReversed.reserveCapacity(min(raw.count, limit))
+        for id in raw.reversed() where !id.isEmpty && seen.insert(id).inserted {
+            dedupedReversed.append(id)
+            if dedupedReversed.count == limit { break }
+        }
+        let order = Array(dedupedReversed.reversed())
+        let entry = Entry(order: order, set: seen)
+        values[host] = entry
+        return entry
+    }
+
+    private func key(_ host: UUID) -> String {
+        "\(prefix).\(host.uuidString)"
+    }
+}
+
 /// Per-host notification state. It lives in the shell, not in an
 /// `AttentionHost`: reconnecting, a loomd restart and an exhausted 3/3 stream
 /// rebuild the host monitor but must not make unanswered questions look like a
@@ -1163,12 +1322,14 @@ public struct AgentNotificationCenter: Sendable {
     public mutating func update(host: UUID, agents: [AttentionAgent], questions: [AttentionQuestion],
                                 visible: Set<String>, settings: AgentNotificationSettings,
                                 now: Date, complete: Bool = true, unreadable: Set<String> = [],
-                                fresh: Bool = true, visibleTerminals: Set<String> = []) -> [AgentNotificationEffect] {
+                                fresh: Bool = true, visibleTerminals: Set<String> = [],
+                                notifiedStore: NotifiedWaitingQuestionStore? = nil) -> [AgentNotificationEffect] {
         notifiers[host, default: AgentNotifier(host: host)].update(
             agents, questions: questions, visible: visible,
             settings: settings, now: now, complete: complete,
             unreadable: unreadable, fresh: fresh,
-            visibleTerminals: visibleTerminals)
+            visibleTerminals: visibleTerminals,
+            notifiedStore: notifiedStore)
     }
 
     /// One fresh `/api/attention` snapshot, as AttentionCenter receives it. A
@@ -1179,12 +1340,14 @@ public struct AgentNotificationCenter: Sendable {
     /// the latest visibility or switch change does not release (O1).
     public mutating func update(host: UUID, snapshot: AttentionSnapshot, visible: Set<String>,
                                 settings: AgentNotificationSettings, now: Date, fresh: Bool = true,
-                                visibleTerminals: Set<String> = []) -> [AgentNotificationEffect] {
+                                visibleTerminals: Set<String> = [],
+                                notifiedStore: NotifiedWaitingQuestionStore? = nil) -> [AgentNotificationEffect] {
         guard let agents = snapshot.agents else { return [] }
         var effects = update(host: host, agents: agents, questions: snapshot.waiting, visible: visible,
-                             settings: settings, now: now, complete: (snapshot.loading ?? 0) == 0 && snapshot.scanning != true,
+                             settings: settings, now: now, complete: snapshot.isComplete,
                              unreadable: Set(snapshot.unreadable ?? []), fresh: fresh,
-                             visibleTerminals: visibleTerminals)
+                             visibleTerminals: visibleTerminals,
+                             notifiedStore: notifiedStore)
         if let races = snapshot.races, fresh {
             effects += notifiers[host, default: AgentNotifier(host: host)].updateRaces(races, settings: settings)
         }

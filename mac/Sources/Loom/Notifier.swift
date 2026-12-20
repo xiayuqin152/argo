@@ -51,6 +51,13 @@ enum Notifier {
     /// Notifications posted while the permission prompt is open, one per
     /// identifier (BH-NEXT-13).
     private static var pending = PendingNotifications<UNMutableNotificationContent>()
+    /// Transient MacCap ask notifications posted during this launch so the
+    /// startup stale-ask sweep never removes a live card's notice.
+    private static var activeMacCapAsks: Set<String> = []
+    /// Last reconciled active waiting set per host and generation counter to
+    /// drop stale async `getDeliveredNotifications` callbacks and avoid XPC churn.
+    private static var reconciledWaiting: [UUID: Set<String>] = [:]
+    private static var reconcileGen: [UUID: UInt64] = [:]
 
     static var available: Bool { Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app" }
 
@@ -58,6 +65,7 @@ enum Notifier {
         guard available else { return }
         UNUserNotificationCenter.current().delegate = delegate
         refreshPermission()
+        reconcileDeliveredOnLaunch()
     }
 
     /// Reads what macOS allows now (System Settings may have changed it while
@@ -130,6 +138,7 @@ enum Notifier {
             content.userInfo[targetKey] = String(decoding: data, as: UTF8.self)
         }
         let id = identifier ?? (content.categoryIdentifier.isEmpty ? UUID().uuidString : content.categoryIdentifier)
+        if id.hasPrefix(AttentionNotice.macCapAskPrefix) { activeMacCapAsks.insert(id) }
         switch gate.post(needsYou: needsYou) {
         case .add:
             add(content, identifier: id)
@@ -175,8 +184,69 @@ enum Notifier {
     static func withdraw(_ identifiers: [String]) {
         guard available, !identifiers.isEmpty else { return }
         let ids = Set(identifiers)
+        activeMacCapAsks.subtract(ids)
         pending.remove(ids)
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: identifiers)
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+
+    /// Removes leftover transient `loom.maccap.ask.*` notifications left in
+    /// Notification Center by prior app runs (e.g. an update or crash while a
+    /// 60 s approval card was open).
+    static func reconcileDeliveredOnLaunch() {
+        guard available else { return }
+        UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
+            let delivered = notifications.map(\.request.identifier)
+            let stale = AttentionNotice.staleDeliveredMacCapAskIdentifiers(delivered: delivered)
+            guard !stale.isEmpty else { return }
+            Task { @MainActor in
+                let toRemove = stale.filter { !activeMacCapAsks.contains($0) }
+                guard !toRemove.isEmpty else { return }
+                withdraw(toRemove)
+            }
+        }
+    }
+
+    /// Removes any delivered `loom.waiting.<host>.*` notifications that do not
+    /// match an active waiting question in the host's complete snapshot
+    /// (including leftovers delivered before an app update & relaunch).
+    static func reconcileDeliveredWaiting(hostID: UUID, activeQuestions: [AttentionQuestion]) {
+        guard available else { return }
+        let active = AttentionNotice.activeWaitingIdentifiers(host: hostID, questions: activeQuestions)
+        guard reconciledWaiting[hostID] != active else { return }
+        reconciledWaiting[hostID] = active
+        let gen = (reconcileGen[hostID] ?? 0) &+ 1
+        reconcileGen[hostID] = gen
+        UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
+            let delivered = notifications.map(\.request.identifier)
+            let stale = AttentionNotice.staleDeliveredWaitingIdentifiers(
+                delivered: delivered, host: hostID, activeIdentifiers: active)
+            guard !stale.isEmpty else { return }
+            Task { @MainActor in
+                guard reconcileGen[hostID] == gen else { return }
+                withdraw(stale)
+            }
+        }
+    }
+
+    /// Clears delivered waiting notifications and reconciliation state when a
+    /// host is deleted.
+    static func forgetHost(_ hostID: UUID) {
+        reconciledWaiting.removeValue(forKey: hostID)
+        let gen = (reconcileGen[hostID] ?? 0) &+ 1
+        reconcileGen[hostID] = gen
+        guard available else { return }
+        UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
+            let delivered = notifications.map(\.request.identifier)
+            let stale = AttentionNotice.staleDeliveredWaitingIdentifiers(
+                delivered: delivered, host: hostID, activeIdentifiers: [])
+            Task { @MainActor in
+                guard reconcileGen[hostID] == gen else { return }
+                reconcileGen.removeValue(forKey: hostID)
+                guard !stale.isEmpty else { return }
+                withdraw(stale)
+            }
+        }
     }
 
     static func post(_ notice: AgentNotification, hostName: String, settings: AgentNotificationSettings) {
