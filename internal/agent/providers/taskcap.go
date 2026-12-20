@@ -797,19 +797,24 @@ func callerTaskCap() (level, from string, fromAgent bool, err error) {
 		}
 		return nil
 	}
-	peerRun, err := AgentRunFromPeer(os.Getpid())
+	peerRuns, err := agentRunsFromPeer(os.Getpid(), false)
 	if err != nil {
 		return "", "", false, err
 	}
-	if err := applyRun(peerRun, false); err != nil {
-		return "", "", false, err
+	seenRuns := make(map[string]bool, len(peerRuns))
+	for _, peerRun := range peerRuns {
+		seenRuns[peerRun] = true
+		if err := applyRun(peerRun, false); err != nil {
+			return "", "", false, err
+		}
 	}
-	if peerTask.CallerRun != "" && peerTask.CallerRun != peerRun {
+	if peerTask.CallerRun != "" && !seenRuns[peerTask.CallerRun] {
+		seenRuns[peerTask.CallerRun] = true
 		if err := applyRun(peerTask.CallerRun, true); err != nil {
 			return "", "", false, err
 		}
 	}
-	if claimedRun := os.Getenv("LOOM_RUN_ID"); claimedRun != "" && claimedRun != peerRun && claimedRun != peerTask.CallerRun {
+	if claimedRun := os.Getenv("LOOM_RUN_ID"); claimedRun != "" && !seenRuns[claimedRun] {
 		if err := applyRun(claimedRun, true); err != nil {
 			return "", "", false, err
 		}
@@ -897,19 +902,19 @@ func callerIdentityReadOnly(pid int, claimedTask, claimedRun string) (CallerIden
 		}
 		return true, nil
 	}
-	peerRun, err := AgentRunFromPeerReadOnly(pid)
+	peerRuns, err := agentRunsFromPeer(pid, true)
 	if err != nil {
 		return CallerIdentity{}, err
 	}
-	if peerRun != "" {
-		out.RunID = peerRun
+	seenRuns := make(map[string]bool, len(peerRuns))
+	if len(peerRuns) > 0 {
+		out.RunID = peerRuns[0]
 	}
-	if _, err := applyRun(peerRun, false); err != nil {
-		return CallerIdentity{}, err
-	}
-	seenRuns := map[string]bool{}
-	if peerRun != "" {
+	for _, peerRun := range peerRuns {
 		seenRuns[peerRun] = true
+		if _, err := applyRun(peerRun, false); err != nil {
+			return CallerIdentity{}, err
+		}
 	}
 	for _, owner := range owners {
 		if r := owner.entry.run; r != "" && !seenRuns[r] {
@@ -1193,22 +1198,129 @@ func agentWrapperRun(argv []string) (string, bool) {
 	return "", false
 }
 
-func agentRunFromPeer(peer int, readOnly bool) (string, error) {
-	ancestors, err := callerAncestors(peer)
+func taskRunnerArgv(argv []string) (string, bool) {
+	if len(argv) >= 4 && argv[1] == "task" && (argv[2] == "_run" || argv[2] == "_check" || argv[2] == "_mutate") && argv[3] != "" {
+		return argv[3], true
+	}
+	if len(argv) >= 3 && argv[1] == taskProcessOwnerArg && argv[2] != "" {
+		return argv[2], true
+	}
+	return "", false
+}
+
+func isSystemdUserManager(info procid.Info) bool {
+	if info.PPID > 1 || len(info.Argv) < 2 {
+		return false
+	}
+	if filepath.Base(info.Argv[0]) != "systemd" {
+		return false
+	}
+	for _, a := range info.Argv[1:] {
+		if a == "--user" {
+			return true
+		}
+	}
+	return false
+}
+
+func isShellExecutable(argv []string) bool {
+	if len(argv) == 0 || argv[0] == "" {
+		return false
+	}
+	base := strings.TrimPrefix(filepath.Base(argv[0]), "-")
+	switch base {
+	case "sh", "bash", "dash", "zsh", "fish", "ash", "ksh", "csh", "tcsh":
+		return true
+	}
+	return false
+}
+
+// isOrphanedChain reports whether ancestors looks like a double-forked /
+// reparented process: direct parent is init (PPID <= 1) or systemd --user, or
+// a shell sits directly under systemd --user (systemd --user never spawns
+// interactive user shells directly).
+func isOrphanedChain(ancestors []procid.Info) bool {
+	if len(ancestors) == 0 {
+		return true
+	}
+	if ancestors[0].PPID <= 1 {
+		return true
+	}
+	if len(ancestors) >= 2 && isSystemdUserManager(ancestors[1]) {
+		return true
+	}
+	if n := len(ancestors); n >= 3 && isSystemdUserManager(ancestors[n-1]) && isShellExecutable(ancestors[n-2].Argv) {
+		return true
+	}
+	return false
+}
+
+// IsOrphanedParent reports whether parent is init (PID <= 1), a systemd --user
+// subreaper, or a shell reparented directly under systemd --user.
+func IsOrphanedParent(parent int) bool {
+	if parent <= 1 {
+		return true
+	}
+	ancestors, err := callerAncestors(parent)
 	if err != nil {
+		return false
+	}
+	if len(ancestors) == 0 {
+		return true
+	}
+	if isSystemdUserManager(ancestors[0]) {
+		return true
+	}
+	if n := len(ancestors); n >= 2 && isSystemdUserManager(ancestors[n-1]) && isShellExecutable(ancestors[n-2].Argv) {
+		return true
+	}
+	return false
+}
+
+type peerAgentRun struct {
+	run      string
+	distance int
+}
+
+type agentWrapperHit struct {
+	run      string
+	distance int
+}
+
+func agentRunFromPeer(peer int, readOnly bool) (string, error) {
+	runs, err := agentRunsFromPeer(peer, readOnly)
+	if err != nil || len(runs) == 0 {
 		return "", err
 	}
-	byPID := map[int]int{}
-	wrappers := map[string]int{}
+	return runs[0], nil
+}
+
+// agentRunsFromPeer returns all verified live interactive Agent runs in peer's
+// ancestry ordered nearest-first. Any nested `_agent` wrapper argv in ancestry
+// is rejected as ambiguous, and any single `_agent` wrapper must match both a
+// readable manifest and a live runtime PID/ProcessStart (preserving two-pass
+// runtime publication recovery and damaged non-wrapper outer run semantics).
+func agentRunsFromPeer(peer int, readOnly bool) ([]string, error) {
+	ancestors, err := callerAncestors(peer)
+	if err != nil {
+		return nil, err
+	}
+	byPID := make(map[int]int, len(ancestors))
+	var wrapperHits []agentWrapperHit
 	for distance, p := range ancestors {
 		byPID[p.PID] = distance
 		// argv is restrictive evidence only. It cannot grant a run: a
 		// readable manifest and matching runtime PID/start are still required.
 		if run, ok := agentWrapperRun(p.Argv); ok {
-			if _, seen := wrappers[run]; !seen {
-				wrappers[run] = distance
-			}
+			wrapperHits = append(wrapperHits, agentWrapperHit{run: run, distance: distance})
 		}
+	}
+	if len(wrapperHits) > 1 {
+		names := make([]string, len(wrapperHits))
+		for i, h := range wrapperHits {
+			names[i] = h.run
+		}
+		return nil, fmt.Errorf("ambiguous nested Agent wrappers in caller ancestry: %s", strings.Join(names, ", "))
 	}
 	list, manifest := store.ListChecked, store.Manifest
 	if readOnly {
@@ -1216,9 +1328,18 @@ func agentRunFromPeer(peer int, readOnly bool) (string, error) {
 	}
 	runs, broken, err := list()
 	if err != nil {
-		return "", fmt.Errorf("读取 Agent caller 列表：%w", err)
+		return nil, fmt.Errorf("读取 Agent caller 列表：%w", err)
 	}
-	matched, nearest := "", maxAncestors+1
+	nearest := maxAncestors + 1
+	matchedByRun := map[string]int{}
+	recordMatch := func(run string, distance int) {
+		if prev, ok := matchedByRun[run]; !ok || distance < prev {
+			matchedByRun[run] = distance
+		}
+		if distance < nearest {
+			nearest = distance
+		}
+	}
 	var failed error
 	failureDistance := maxAncestors + 1
 	refuse := func(distance int, err error) {
@@ -1241,31 +1362,108 @@ func agentRunFromPeer(peer int, readOnly bool) (string, error) {
 		if !owned || !rt.alive() || ancestors[distance].Start != rt.ProcessStart {
 			continue
 		}
-		if distance < nearest {
-			matched, nearest = m.ID, distance
-		}
+		recordMatch(m.ID, distance)
 	}
-	for run, distance := range wrappers {
-		if distance > nearest {
-			continue // the nearer verified caller already establishes identity
-		}
-		if _, err := manifest(run); err != nil {
-			refuse(distance, fmt.Errorf("读取 Agent caller %s：%w", run, err))
+	var wrapperFailed error
+	for _, h := range wrapperHits {
+		if _, err := manifest(h.run); err != nil {
+			wrapperFailed = fmt.Errorf("读取 Agent caller %s：%w", h.run, err)
 			continue
 		}
-		rt, err := readWrapperProcessCached(run)
+		rt, err := readWrapperProcessCached(h.run)
 		if err != nil {
-			refuse(distance, fmt.Errorf("读取 Agent caller %s：%w", run, err))
-		} else if rt.PID != ancestors[distance].PID || rt.ProcessStart != ancestors[distance].Start || !rt.alive() {
-			refuse(distance, fmt.Errorf("Agent caller %s 的进程身份无法确认", run))
-		} else if distance < nearest {
-			matched, nearest = run, distance
+			wrapperFailed = fmt.Errorf("读取 Agent caller %s：%w", h.run, err)
+		} else if rt.PID != ancestors[h.distance].PID || rt.ProcessStart != ancestors[h.distance].Start || !rt.alive() {
+			wrapperFailed = fmt.Errorf("Agent caller %s 的进程身份无法确认", h.run)
+		} else {
+			recordMatch(h.run, h.distance)
 		}
 	}
-	if failed != nil && failureDistance <= nearest {
-		return "", failed
+	if wrapperFailed != nil {
+		return nil, wrapperFailed
 	}
-	return matched, nil
+	if failed != nil && failureDistance <= nearest {
+		return nil, failed
+	}
+	if len(matchedByRun) == 0 {
+		return nil, nil
+	}
+	matches := make([]peerAgentRun, 0, len(matchedByRun))
+	for run, dist := range matchedByRun {
+		matches = append(matches, peerAgentRun{run: run, distance: dist})
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].distance != matches[j].distance {
+			return matches[i].distance < matches[j].distance
+		}
+		return matches[i].run < matches[j].run
+	})
+	out := make([]string, len(matches))
+	for i, m := range matches {
+		out[i] = m.run
+	}
+	return out, nil
+}
+
+// VerifyAgentRunCaller performs a fast O(ancestor-depth), zero-fork, zero-fsync
+// kernel caller check for `argo hook` and `argo statusline` targeting targetRun.
+// It rejects background tasks (env, cgroup, or runner/owner argv), orphaned or
+// reparented processes, nested or foreign `_agent` wrappers, and unverified
+// `_agent <targetRun>` wrappers, while keeping unaffiliated test harnesses
+// working without scanning sessions/ or tasks/.
+func VerifyAgentRunCaller(peer int, targetRun, claimedTask string) error {
+	if claimedTask != "" {
+		return fmt.Errorf("后台任务 %s 不能向 Agent %s 写入事件", claimedTask, targetRun)
+	}
+	if peer <= 1 {
+		return fmt.Errorf("无法确认 caller 进程 %d 的身份", peer)
+	}
+	ancestors, err := callerAncestors(peer)
+	if err != nil {
+		return err
+	}
+	if len(ancestors) == 0 {
+		return fmt.Errorf("无法确认 caller 进程 %d 的身份", peer)
+	}
+	if isOrphanedChain(ancestors) {
+		return fmt.Errorf("孤儿进程不能向 Agent %s 写入事件", targetRun)
+	}
+	var matchedWrapper *procid.Info
+	wrapperCount := 0
+	for i := range ancestors {
+		p := ancestors[i]
+		if taskID, runnerUnit := cgroupTaskOrRunner(p.PID); taskID != "" {
+			return fmt.Errorf("后台任务 %s 不能向 Agent %s 写入事件", taskID, targetRun)
+		} else if runnerUnit != "" {
+			return fmt.Errorf("后台任务执行器（%s）不能向 Agent %s 写入事件", runnerUnit, targetRun)
+		}
+		if taskID, ok := taskRunnerArgv(p.Argv); ok {
+			return fmt.Errorf("后台任务 %s 不能向 Agent %s 写入事件", taskID, targetRun)
+		}
+		if run, ok := agentWrapperRun(p.Argv); ok {
+			wrapperCount++
+			if wrapperCount > 1 {
+				return fmt.Errorf("检测到嵌套的 Agent 包装进程，拒绝向 Agent %s 写入事件", targetRun)
+			}
+			if run != targetRun {
+				return fmt.Errorf("Agent %s 不能向另一个 Agent %s 写入事件", run, targetRun)
+			}
+			matchedWrapper = &ancestors[i]
+		}
+	}
+	if matchedWrapper != nil {
+		if targetRun == "" {
+			return errors.New("LOOM_RUN_ID is missing")
+		}
+		rt, err := readWrapperProcessCached(targetRun)
+		if err != nil {
+			return fmt.Errorf("读取 Agent %s 的运行状态失败：%w", targetRun, err)
+		}
+		if !rt.alive() || rt.PID != matchedWrapper.PID || rt.ProcessStart != matchedWrapper.Start {
+			return fmt.Errorf("Agent %s 的包装进程身份无法确认", targetRun)
+		}
+	}
+	return nil
 }
 
 func brokenCallerError(peer int, broken []taskReadProblem) error {
@@ -1277,13 +1475,8 @@ func brokenCallerError(peer int, broken []taskReadProblem) error {
 		return err
 	}
 	for _, p := range ancestors {
-		scoped, runner := cgroupTask(p.PID), ""
-		if len(p.Argv) >= 4 && p.Argv[1] == "task" && (p.Argv[2] == "_run" || p.Argv[2] == "_check" || p.Argv[2] == "_mutate") {
-			runner = p.Argv[3] // restrictive evidence only, as for _agent above
-		}
-		if len(p.Argv) == 3 && p.Argv[1] == taskProcessOwnerArg {
-			runner = p.Argv[2]
-		}
+		scoped := cgroupTask(p.PID)
+		runner, _ := taskRunnerArgv(p.Argv)
 		for _, problem := range broken {
 			if problem.id == scoped || problem.id == runner {
 				return problem.err

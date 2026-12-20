@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -86,16 +87,37 @@ var procCgroup = func(pid int) ([]byte, error) {
 	return os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
 }
 
-// cgroupTask returns the task whose scope pid is in, or "".
-func cgroupTask(pid int) string {
+// cgroupTaskOrRunner reports whether pid is inside a task scope
+// (argo-task-*/loom-task-*) or a task runner scope (argo-runner-*/loom-runner-*).
+func cgroupTaskOrRunner(pid int) (taskID, runnerUnit string) {
 	b, err := procCgroup(pid)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	if _, cg, ok := userscope.SystemdCgroup(b); ok {
-		if m := taskScopePattern.FindStringSubmatch(userscope.Unit(cg)); m != nil {
-			return m[1]
+		unit := userscope.Unit(cg)
+		if m := taskScopePattern.FindStringSubmatch(unit); m != nil {
+			return m[1], ""
+		}
+		if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
+			return "", unit
 		}
 	}
-	return ""
+	return "", ""
+}
+
+// cgroupTask returns the task whose scope pid is in, or "".
+func cgroupTask(pid int) string {
+	taskID, _ := cgroupTaskOrRunner(pid)
+	return taskID
+}
+
+// PeerTaskScope returns the task ID or runner scope unit if pid itself is
+// inside a background task or task runner systemd scope, or "".
+func PeerTaskScope(pid int) string {
+	taskID, runnerUnit := cgroupTaskOrRunner(pid)
+	if taskID != "" {
+		return taskID
+	}
+	return runnerUnit
 }

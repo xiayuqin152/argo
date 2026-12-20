@@ -746,20 +746,27 @@ func hookPermissionWire(name string, raw claudeRawJSON, cwd string) (string, str
 }
 
 func ReceiveHook(input io.Reader) error {
-	id := os.Getenv("LOOM_RUN_ID")
+	_, err := ReceiveHookForRun(os.Getenv("LOOM_RUN_ID"), os.Getenv("LOOM_LAUNCH_ID"), input)
+	return err
+}
+
+// ReceiveHookForRun records a native hook payload for run id when launchID
+// matches the run's current launch. accepted is false with err == nil when a
+// stale launch event is silently dropped.
+func ReceiveHookForRun(id, launchID string, input io.Reader) (bool, error) {
 	if id == "" {
-		return errors.New("LOOM_RUN_ID is missing")
+		return false, errors.New("LOOM_RUN_ID is missing")
 	}
 	m, err := store.Manifest(id)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if m.LaunchID != "" && os.Getenv("LOOM_LAUNCH_ID") != m.LaunchID {
-		return nil // a late event of an earlier launch: dropped, not an error the CLI shows
+	if m.LaunchID != "" && launchID != m.LaunchID {
+		return false, nil // a late event of an earlier launch: dropped, not an error the CLI shows
 	}
 	dir, err := store.Dir(id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// PostToolUse carries the tool's whole response (a large file or command
 	// output), and it is registered for every tool so Loom can close the call
@@ -767,10 +774,10 @@ func ReceiveHook(input io.Reader) error {
 	const maxHookInput = 16 << 20
 	b, err := io.ReadAll(io.LimitReader(input, maxHookInput+1))
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(b) > maxHookInput {
-		return errors.New("hook payload exceeds 16 MiB")
+		return false, errors.New("hook payload exceeds 16 MiB")
 	}
 	var w hookInputWire
 	if err := json.Unmarshal(b, &w); err != nil {
@@ -778,13 +785,19 @@ func ReceiveHook(input io.Reader) error {
 		if errors.As(err, &te) {
 			var raw object
 			if err := json.Unmarshal(b, &raw); err != nil {
-				return fmt.Errorf("invalid native hook JSON: %w", err)
+				return false, fmt.Errorf("invalid native hook JSON: %w", err)
 			}
-			return store.WithRunLock(id, func() error { return recordHook(m, dir, raw) })
+			if err := store.WithRunLock(id, func() error { return recordHook(m, dir, raw) }); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
-		return fmt.Errorf("invalid native hook JSON: %w", err)
+		return false, fmt.Errorf("invalid native hook JSON: %w", err)
 	}
-	return store.WithRunLock(id, func() error { return recordHookWire(m, dir, &w) })
+	if err := store.WithRunLock(id, func() error { return recordHookWire(m, dir, &w) }); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func recordHookWire(m model.Manifest, dir string, w *hookInputWire) error {
