@@ -5,7 +5,11 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+
+	"loom/internal/userscope"
 )
+
+var spawnLeaveTermScope = userscope.LeaveTerminalScope
 
 // stripLoomCallerEnv removes outer Argo task/run/terminal caller identity
 // variables so a daemon-spawned `argo ptyd` does not forward stale launcher
@@ -42,6 +46,7 @@ func SpawnDaemon(exe, logPath string) error {
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
 	}
+	spawnLeaveTermScope(cmd, "ptyd")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return err

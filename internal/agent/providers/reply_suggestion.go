@@ -143,7 +143,11 @@ func findSuggestionProfile(engine, profileName string) (model.Profile, bool) {
 }
 
 // wrapperEnvVars reads static environment assignments from a shell wrapper
-// script using the same non-executing parser as GatewayHosts.
+// script using the same non-executing parser as wrapper detection. Only pure
+// script variable assignments and command-prefix assignments on actual CLI
+// handoff invocations are collected; conflicting, unset, or unexpandable
+// assignments are marked unknown and excluded so values from different branches
+// or helper commands can never leak across origins.
 func wrapperEnvVars(path string) map[string]string {
 	f, err := os.Open(path)
 	if err != nil {
@@ -161,18 +165,72 @@ func wrapperEnvVars(path string) map[string]string {
 	if !shellOrNodeShebang(shebang) || nodeShebang(shebang) {
 		return nil
 	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		real = path
+	}
+	dirs := filepath.SplitList(os.Getenv("PATH"))
+	seen := map[string]bool{real: true}
+	nonWrapper := map[string]bool{}
+
 	vars := newScriptVars()
 	cmdEnv := map[string]string{}
-	for _, line := range shellLines(string(text)) {
-		vars.assign(line)
-		for _, t := range shellTokens(line) {
+	recordCmdEnv := func(assignments []string) {
+		for _, t := range assignments {
 			if !assignmentWord(t) {
-				break
+				continue
 			}
-			if name, raw, ok := strings.Cut(t, "="); ok {
-				if v, expanded := vars.expand(raw); expanded {
-					cmdEnv[name] = v
+			name, raw, _ := strings.Cut(t, "=")
+			val, expanded := vars.expand(raw)
+			if !expanded || vars.unknown[name] {
+				delete(cmdEnv, name)
+				vars.unknown[name] = true
+				continue
+			}
+			if prev, exists := cmdEnv[name]; exists && prev != val {
+				delete(cmdEnv, name)
+				vars.unknown[name] = true
+				continue
+			}
+			cmdEnv[name] = val
+		}
+	}
+
+	for _, line := range shellLines(string(text)) {
+		for _, inv := range lineCommands(line) {
+			if inv.word == "" {
+				vars.assignWords(inv.env)
+				continue
+			}
+			switch inv.word {
+			case "export", "readonly", "declare", "typeset", "local":
+				args := inv.args
+				for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+					args = args[1:]
 				}
+				for _, a := range args {
+					if assignmentWord(a) {
+						vars.assignWords([]string{a})
+					}
+				}
+				continue
+			case "unset":
+				for _, a := range inv.args {
+					if strings.HasPrefix(a, "-") || !shellName(a) {
+						continue
+					}
+					delete(vars.vals, a)
+					delete(cmdEnv, a)
+					vars.unknown[a] = true
+				}
+				continue
+			}
+			if len(inv.env) == 0 {
+				continue
+			}
+			expanded := vars.invocation(inv)
+			if _, _, ok := invocationEngine(expanded, path, dirs, 0, seen, nonWrapper); ok {
+				recordCmdEnv(inv.env)
 			}
 		}
 	}
@@ -181,10 +239,25 @@ func wrapperEnvVars(path string) map[string]string {
 	}
 	out := make(map[string]string, len(vars.vals)+len(cmdEnv))
 	for k, v := range vars.vals {
+		if vars.unknown[k] {
+			continue
+		}
+		if cv, inCmd := cmdEnv[k]; inCmd && cv != v {
+			continue
+		}
 		out[k] = v
 	}
 	for k, v := range cmdEnv {
+		if vars.unknown[k] {
+			continue
+		}
+		if sv, inVars := vars.vals[k]; inVars && sv != v {
+			continue
+		}
 		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

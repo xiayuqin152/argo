@@ -867,3 +867,112 @@ base_url = "http://127.0.0.1:9111/v1"
 		}
 	})
 }
+
+// Regression for providers-reply-suggestion-wrapper-env-cmdenv-cross-origin-leak:
+// wrapperEnvVars must not resurrect conflicting/dynamic pure assignments via
+// cmdEnv, must ignore helper-command prefixes, must invalidate conflicting or
+// unexpandable CLI handoff prefixes, and must exclude variables conflicting
+// between vars.vals and cmdEnv.
+func TestWrapperEnvVarsCrossOriginHardening(t *testing.T) {
+	writeScript := func(t *testing.T, name, body string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("conflicting pure assignments do not leak via cmdEnv", func(t *testing.T) {
+		p := writeScript(t, "branch-assign", `#!/bin/sh
+if [ "$MODE" = "prod" ]; then
+  ANTHROPIC_BASE_URL="http://127.0.0.1:8101"
+  ANTHROPIC_AUTH_TOKEN="tok-prod-123456"
+else
+  ANTHROPIC_BASE_URL="http://127.0.0.1:8102"
+  ANTHROPIC_AUTH_TOKEN="tok-staging-123456"
+fi
+export ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN
+exec claude "$@"
+`)
+		got := wrapperEnvVars(p)
+		if got["ANTHROPIC_BASE_URL"] != "" || got["ANTHROPIC_AUTH_TOKEN"] != "" {
+			t.Fatalf("conflicting pure assignments leaked: %+v", got)
+		}
+	})
+
+	t.Run("dynamic reassignment invalidates earlier pure assignment", func(t *testing.T) {
+		p := writeScript(t, "dyn-assign", `#!/bin/sh
+ANTHROPIC_BASE_URL="http://127.0.0.1:8103"
+ANTHROPIC_BASE_URL="$(choose-gw)"
+export ANTHROPIC_BASE_URL
+export ANTHROPIC_AUTH_TOKEN="tok-static-123456"
+exec claude "$@"
+`)
+		got := wrapperEnvVars(p)
+		if got["ANTHROPIC_BASE_URL"] != "" {
+			t.Fatalf("dynamic pure assignment resurrected old value: %+v", got)
+		}
+		if got["ANTHROPIC_AUTH_TOKEN"] != "tok-static-123456" {
+			t.Fatalf("static token dropped unexpectedly: %+v", got)
+		}
+	})
+
+	t.Run("helper command env prefixes are ignored while CLI handoff prefixes are kept", func(t *testing.T) {
+		p := writeScript(t, "helper-prefix", `#!/bin/sh
+ANTHROPIC_BASE_URL="http://127.0.0.1:8104" ANTHROPIC_API_KEY="sk-helper-only-123456" curl -fsS http://127.0.0.1:8104/health
+OPENAI_API_KEY="sk-helper-openai-123456" /usr/bin/env true
+ANTHROPIC_BASE_URL="http://127.0.0.1:8105" ANTHROPIC_AUTH_TOKEN="tok-cli-123456" exec claude "$@"
+`)
+		got := wrapperEnvVars(p)
+		if got["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8105" || got["ANTHROPIC_AUTH_TOKEN"] != "tok-cli-123456" {
+			t.Fatalf("CLI handoff prefix not preserved: %+v", got)
+		}
+		if got["ANTHROPIC_API_KEY"] != "" || got["OPENAI_API_KEY"] != "" {
+			t.Fatalf("helper command env prefixes leaked: %+v", got)
+		}
+	})
+
+	t.Run("conflicting or unexpandable CLI handoff prefixes are invalidated", func(t *testing.T) {
+		p := writeScript(t, "handoff-conflict", `#!/bin/sh
+if [ "$1" = "a" ]; then
+  ANTHROPIC_BASE_URL="http://127.0.0.1:8106" ANTHROPIC_AUTH_TOKEN="tok-a" exec claude "$@"
+else
+  ANTHROPIC_BASE_URL="http://127.0.0.1:8107" ANTHROPIC_AUTH_TOKEN="$(fetch-tok)" exec claude "$@"
+fi
+`)
+		got := wrapperEnvVars(p)
+		if got["ANTHROPIC_BASE_URL"] != "" || got["ANTHROPIC_AUTH_TOKEN"] != "" {
+			t.Fatalf("conflicting/unexpandable CLI handoff prefixes leaked: %+v", got)
+		}
+	})
+
+	t.Run("conflict between vars.vals and cmdEnv excludes variable", func(t *testing.T) {
+		p := writeScript(t, "vars-vs-cmdenv", `#!/bin/sh
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8108"
+export ANTHROPIC_AUTH_TOKEN="tok-origin-a-123456"
+if [ "$USE_ALT" = "1" ]; then
+  ANTHROPIC_BASE_URL="http://127.0.0.1:8109" exec claude "$@"
+fi
+exec claude "$@"
+`)
+		got := wrapperEnvVars(p)
+		if got["ANTHROPIC_BASE_URL"] != "" {
+			t.Fatalf("vars.vals vs cmdEnv conflict leaked ANTHROPIC_BASE_URL: %+v", got)
+		}
+		if got["ANTHROPIC_AUTH_TOKEN"] != "tok-origin-a-123456" {
+			t.Fatalf("non-conflicting var dropped: %+v", got)
+		}
+	})
+
+	t.Run("exec env CLI handoff expands script variables", func(t *testing.T) {
+		p := writeScript(t, "exec-env-handoff", `#!/bin/sh
+GW="http://127.0.0.1:8110"
+exec env ANTHROPIC_BASE_URL="$GW/v1" ANTHROPIC_AUTH_TOKEN="tok-env-123456" claude "$@"
+`)
+		got := wrapperEnvVars(p)
+		if got["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8110/v1" || got["ANTHROPIC_AUTH_TOKEN"] != "tok-env-123456" {
+			t.Fatalf("exec env handoff vars = %+v", got)
+		}
+	})
+}

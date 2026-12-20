@@ -350,6 +350,7 @@ func spawnStackRestart(a stackArgs) error {
 	cmd := exec.Command(exe, append([]string{"_restart-stack"}, a.serveFlags()...)...)
 	cmd.Env = stripLoomCallerEnv(os.Environ())
 	cmd.Stdout, cmd.Stderr = log, log
+	daemonLeaveTermScope(cmd, "restart-stack")
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -380,6 +381,7 @@ func restartStackCommand(args []string) error {
 	if f.NArg() != 0 || a.port <= 0 || a.port > 65535 || a.tokenFile == "" {
 		return usageError(errors.New("usage: argo _restart-stack --port N --token-file FILE [--local] [--link PATH]"))
 	}
+	ignoreInheritedTermScopeIfVerifiedServeParent()
 	if err := requireOperatorCLIWithTargets("argo _restart-stack", false, "重启本地 Argo 服务与看护进程属于破坏性运维操作，仅允许服务自身或用户交互终端执行", a.tokenFile); err != nil {
 		return err
 	}

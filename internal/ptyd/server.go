@@ -122,6 +122,7 @@ var (
 		}
 		return unit
 	}()
+	extraInheritedPtydScopes map[string]bool
 )
 
 func callPeerScopeMembers(pid int) (string, []int, error) {
@@ -131,11 +132,48 @@ func callPeerScopeMembers(pid int) (string, []int, error) {
 	return fn(pid)
 }
 
-func currentInheritedPtydScope() string {
+func isInheritedPtydScope(unit string) bool {
+	if unit == "" {
+		return false
+	}
 	peerScopeMembersMu.RLock()
-	unit := inheritedPtydScope
+	matched := unit == inheritedPtydScope || extraInheritedPtydScopes[unit]
 	peerScopeMembersMu.RUnlock()
-	return unit
+	return matched
+}
+
+// IgnoreInheritedTermScopeOfPID records pid's argo-term-*/loom-term-* systemd
+// user scope as an inherited outer scope of this ptyd daemon. Used when ptyd
+// moves into a dedicated non-terminal daemon scope while its verified `argo serve`
+// parent still sits inside a pre-upgrade inherited terminal scope.
+func IgnoreInheritedTermScopeOfPID(pid int) {
+	if pid <= 0 {
+		return
+	}
+	unit, _, err := userscope.Members(pid)
+	if err != nil || !userscope.IsTerminalScopeUnit(unit) {
+		return
+	}
+	peerScopeMembersMu.Lock()
+	if extraInheritedPtydScopes == nil {
+		extraInheritedPtydScopes = map[string]bool{}
+	}
+	extraInheritedPtydScopes[unit] = true
+	peerScopeMembersMu.Unlock()
+}
+
+// IgnoreOuterScopeUnitForTest ignores an explicit inherited test-runner
+// argo-term-*/loom-term-* scope unit in -tags=argo_test_bin subprocesses.
+func IgnoreOuterScopeUnitForTest(unit string) {
+	if !userscope.IsTerminalScopeUnit(unit) {
+		return
+	}
+	peerScopeMembersMu.Lock()
+	if extraInheritedPtydScopes == nil {
+		extraInheritedPtydScopes = map[string]bool{}
+	}
+	extraInheritedPtydScopes[unit] = true
+	peerScopeMembersMu.Unlock()
 }
 
 // IgnoreOuterScopeForTest ignores an inherited test-runner systemd user scope
@@ -577,8 +615,7 @@ func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
 		}
 	}
 	unmatchedTermScope := ""
-	inherited := currentInheritedPtydScope()
-	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && unit != inherited {
+	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && !isInheritedPtydScope(unit) {
 		if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
 			return peerRestriction{}, fmt.Errorf("任务 scope %s 内的进程不能直接连接 ptyd 操作终端", unit)
 		}
@@ -801,7 +838,7 @@ func (s *Server) checkDetachShutdownPeer(peer peercred.Process) error {
 	if peerTask.HasCaller || peerTask.CapLevel != "" {
 		return errors.New("后台任务不能执行 detach-shutdown")
 	}
-	if unit, memberPIDs, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && unit != currentInheritedPtydScope() {
+	if unit, memberPIDs, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && !isInheritedPtydScope(unit) {
 		if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
 			return errors.New("任务 scope 内的进程不能执行 detach-shutdown")
 		}
@@ -1663,7 +1700,7 @@ func (s *Server) attachAgent(req Request, peer peercred.Process) Response {
 	if peerTask.HasCaller || peerTask.CapLevel != "" {
 		return errResponse(errors.New("后台任务不能执行原位托管"))
 	}
-	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && isManagedScopeUnit(unit) && unit != currentInheritedPtydScope() {
+	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && isManagedScopeUnit(unit) && !isInheritedPtydScope(unit) {
 		return errResponse(errors.New("终端或任务 scope 内的进程不能执行原位托管"))
 	}
 	if peerRun, err := providers.AgentRunFromPeer(peer.PID); err != nil {

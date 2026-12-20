@@ -100,13 +100,41 @@ var scopeMembers = userscope.Members
 // outer Argo terminal or runner scope, peers sharing that inherited outer
 // scope are not inside a scope created by this daemon and fall through to
 // cliPeerTerminal and agentRunFromPeer.
-var inheritedDaemonScope = func() string {
-	unit, _, err := userscope.Members(os.Getpid())
-	if err != nil {
-		return ""
+var (
+	inheritedDaemonScopeMu sync.RWMutex
+	inheritedDaemonScope   = func() string {
+		unit, _, err := userscope.Members(os.Getpid())
+		if err != nil {
+			return ""
+		}
+		return unit
+	}()
+	extraInheritedDaemonScopes map[string]bool
+)
+
+// IgnoreOuterScopeUnitForTest ignores an explicit inherited test-runner
+// argo-term-*/loom-term-* scope unit in -tags=argo_test_bin subprocesses.
+func IgnoreOuterScopeUnitForTest(unit string) {
+	if !userscope.IsTerminalScopeUnit(unit) {
+		return
 	}
-	return unit
-}()
+	inheritedDaemonScopeMu.Lock()
+	if extraInheritedDaemonScopes == nil {
+		extraInheritedDaemonScopes = map[string]bool{}
+	}
+	extraInheritedDaemonScopes[unit] = true
+	inheritedDaemonScopeMu.Unlock()
+}
+
+func isInheritedDaemonScope(unit string) bool {
+	if unit == "" {
+		return false
+	}
+	inheritedDaemonScopeMu.RLock()
+	matched := unit == inheritedDaemonScope || extraInheritedDaemonScopes[unit]
+	inheritedDaemonScopeMu.RUnlock()
+	return matched
+}
 
 // supervisorParentPID is the parent PID of this serve process; a variable so
 // tests can stand in a verified supervisor peer without spawning a parent.
@@ -211,7 +239,7 @@ func (s *Server) cliScopeIdentity(peer int) (cliScopeIdentity, error) {
 	if err != nil {
 		return cliScopeIdentity{}, err
 	}
-	if unit != "" && unit == inheritedDaemonScope {
+	if isInheritedDaemonScope(unit) {
 		return cliScopeIdentity{}, nil
 	}
 	if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {

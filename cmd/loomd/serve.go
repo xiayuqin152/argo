@@ -34,6 +34,7 @@ import (
 	"loom/internal/ptyd"
 	"loom/internal/server"
 	"loom/internal/supervise"
+	"loom/internal/userscope"
 	"loom/internal/workspace"
 )
 
@@ -120,10 +121,67 @@ func parseServe(args []string) (serveOptions, error) {
 	return resolveServeOptions(o)
 }
 
+var (
+	daemonLeaveTermScope     = userscope.LeaveTerminalScope
+	daemonParentPID          = os.Getppid
+	hasAgentOrTaskInAncestry = providers.HasAgentOrTaskInAncestry
+)
+
+// ignoreInheritedTermScopeIfVerifiedSupervisor permits an already-running
+// pre-upgrade `_supervise` sitting inside an inherited argo-term-*/loom-term-*
+// scope to restart `argo serve` after kernel verification of supervisor.pid's
+// exclusive flock, UID, start ticks, `_supervise` argv, and clean ancestry.
+func ignoreInheritedTermScopeIfVerifiedSupervisor() bool {
+	sup := peekSupervisedBy()
+	if sup.pid <= 1 || sup.pid != daemonParentPID() {
+		return false
+	}
+	sdir, err := superviseDir()
+	if err != nil {
+		return false
+	}
+	runningPID, err := supervise.RunningPID(sdir)
+	if err != nil || runningPID != sup.pid {
+		return false
+	}
+	if _, err := verifySupervisorPID(sup.pid, sdir); err != nil {
+		return false
+	}
+	if hasAgentOrTaskInAncestry(os.Getpid()) {
+		return false
+	}
+	providers.IgnoreInheritedTermScope()
+	return true
+}
+
+// ignoreInheritedTermScopeIfVerifiedServeParent permits an already-running
+// pre-upgrade `argo serve` sitting inside an inherited argo-term-*/loom-term-*
+// scope to launch on-demand `argo ptyd` or `argo _restart-stack` after kernel
+// verification of loomd.pid's exclusive flock, `argo serve` identity, and clean
+// ancestry.
+func ignoreInheritedTermScopeIfVerifiedServeParent() bool {
+	ppid := daemonParentPID()
+	if ppid <= 1 {
+		return false
+	}
+	live, err := lockedServe()
+	if err != nil || live.pid != ppid {
+		return false
+	}
+	if hasAgentOrTaskInAncestry(os.Getpid()) {
+		return false
+	}
+	providers.IgnoreInheritedTermScope()
+	return true
+}
+
 func serveCommand(args []string) error {
 	o, err := parseServeArgs(args)
 	if err != nil {
 		return err
+	}
+	if !o.daemon {
+		ignoreInheritedTermScopeIfVerifiedSupervisor()
 	}
 	if err := requireOperatorCLIWithTargets("argo serve", false, "启动本地 Argo 服务属于高权限运维操作，仅允许用户交互终端直接执行", o.tokenFile); err != nil {
 		return err
@@ -620,6 +678,7 @@ func spawnSupervisor(o serveOptions, token string) error {
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
 	}
+	daemonLeaveTermScope(cmd, "supervise")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return err

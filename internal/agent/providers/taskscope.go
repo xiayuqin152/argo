@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"loom/internal/userscope"
@@ -88,10 +89,17 @@ var procCgroup = func(pid int) ([]byte, error) {
 	return os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
 }
 
+func readProcCgroup(pid int) ([]byte, error) {
+	termScopeMembersMu.RLock()
+	fn := procCgroup
+	termScopeMembersMu.RUnlock()
+	return fn(pid)
+}
+
 // cgroupTaskOrRunner reports whether pid is inside a task scope
 // (argo-task-*/loom-task-*) or a task runner scope (argo-runner-*/loom-runner-*).
 func cgroupTaskOrRunner(pid int) (taskID, runnerUnit string) {
-	b, err := procCgroup(pid)
+	b, err := readProcCgroup(pid)
 	if err != nil {
 		return "", ""
 	}
@@ -128,6 +136,7 @@ var (
 	termScopeMembers         = userscope.Members
 	ignoreOuterTermScopeOnce sync.Once
 	ignoredOuterTermScope    string
+	ignoredOuterTermScopes   map[string]bool
 )
 
 func isTerminalScopeUnit(unit string) bool {
@@ -163,7 +172,28 @@ func PeerTerminalScopeID(pid int) string {
 // ptyd's inheritedPtydScope) so peers sharing the daemon's outer launch scope
 // are not mistaken for terminals created by this daemon.
 func IgnoreInheritedTermScope() {
-	IgnoreOuterTermScopeForTest()
+	IgnoreInheritedTermScopeOfPID(os.Getpid())
+}
+
+// IgnoreInheritedTermScopeOfPID ignores pid's inherited argo-term-*/loom-term-*
+// systemd user scope. Used when a newly spawned daemon (such as ptyd) moves
+// into its own non-terminal daemon scope while its verified parent (`argo serve`)
+// still sits in an inherited pre-upgrade terminal scope.
+func IgnoreInheritedTermScopeOfPID(pid int) {
+	if pid <= 0 {
+		return
+	}
+	if unit := rawCgroupTermUnit(pid); unit != "" {
+		termScopeMembersMu.Lock()
+		if ignoredOuterTermScope == "" {
+			ignoredOuterTermScope = unit
+		}
+		if ignoredOuterTermScopes == nil {
+			ignoredOuterTermScopes = map[string]bool{}
+		}
+		ignoredOuterTermScopes[unit] = true
+		termScopeMembersMu.Unlock()
+	}
 }
 
 // IgnoreOuterTermScopeForTest ignores an inherited test-runner argo-term-*
@@ -201,8 +231,38 @@ func IgnoreOuterTermScopeUnitForTest(unit string) {
 	termScopeMembersMu.Unlock()
 }
 
+// StandInProcCgroupForTest replaces procCgroup and clears ignoredOuterTermScope
+// for Go tests outside package providers, returning a restore function.
+func StandInProcCgroupForTest(fn func(pid int) ([]byte, error)) func() {
+	if !testing.Testing() {
+		panic("StandInProcCgroupForTest called outside go test")
+	}
+	termScopeMembersMu.Lock()
+	origProcCgroup := procCgroup
+	origIgnored := ignoredOuterTermScope
+	origIgnoredSet := ignoredOuterTermScopes
+	procCgroup = fn
+	ignoredOuterTermScope = ""
+	ignoredOuterTermScopes = nil
+	termScopeMembersMu.Unlock()
+	return func() {
+		termScopeMembersMu.Lock()
+		procCgroup = origProcCgroup
+		ignoredOuterTermScope = origIgnored
+		ignoredOuterTermScopes = origIgnoredSet
+		termScopeMembersMu.Unlock()
+	}
+}
+
+func isIgnoredOuterTermScopeLocked(unit string) bool {
+	if unit == "" {
+		return false
+	}
+	return unit == ignoredOuterTermScope || ignoredOuterTermScopes[unit]
+}
+
 func rawCgroupTermUnit(pid int) string {
-	b, err := procCgroup(pid)
+	b, err := readProcCgroup(pid)
 	if err != nil {
 		return ""
 	}
@@ -224,9 +284,9 @@ func cgroupTermUnit(pid int) string {
 		return ""
 	}
 	termScopeMembersMu.RLock()
-	ignored := ignoredOuterTermScope
+	ignored := isIgnoredOuterTermScopeLocked(unit)
 	termScopeMembersMu.RUnlock()
-	if ignored != "" && unit == ignored {
+	if ignored {
 		return ""
 	}
 	return unit
@@ -235,11 +295,15 @@ func cgroupTermUnit(pid int) string {
 func callTermScopeMembers(pid int) (string, []int, error) {
 	termScopeMembersMu.RLock()
 	fn := termScopeMembers
-	ignored := ignoredOuterTermScope
 	termScopeMembersMu.RUnlock()
 	unit, pids, err := fn(pid)
-	if err == nil && ignored != "" && unit == ignored {
-		return "", nil, errors.New("inherited outer test-runner scope")
+	if err == nil && unit != "" {
+		termScopeMembersMu.RLock()
+		ignored := isIgnoredOuterTermScopeLocked(unit)
+		termScopeMembersMu.RUnlock()
+		if ignored {
+			return "", nil, errors.New("inherited outer test-runner scope")
+		}
 	}
 	return unit, pids, err
 }
