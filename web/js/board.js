@@ -168,7 +168,7 @@ export function openBoard(p) {
       tbody));
   const emptyFilterMsg = h('p.team-msg', { key: 'empty-filter', role: 'status' }, '没有匹配的 LD 审查记录。');
   const statusMsg = h('div.team-msg', { key: 'msg' }, '正在读取…');
-  const body = h('div.race-body', statusMsg);
+  const body = h('div.race-body', { dataset: { draft: 'off' } }, statusMsg);
   const actions = (row) => [
     h('button.btn.sm', { key: 'report', type: 'button', title: '在团队里打开最新一轮的状态与汇报', 'aria-label': `${row.name} 的汇报`,
       onclick: () => { ctl?.close(null); p.openMember('task:' + row.latest); } }, '汇报'),

@@ -68,14 +68,14 @@ export class TeamReportSearch {
       if (!this.pane.teamSearchComposing && !e.isComposing) this.update();
     };
     return h('input.text.team-search', { key: 'team-report-query', type: 'search', value: this.query, maxlength: '200',
-      placeholder: '结论词或文件路径，按 Enter 搜索', 'aria-label': '搜索团队汇报与文件', dataset: { key: 'team-report-query' },
+      placeholder: '结论词或文件路径，按 Enter 搜索', 'aria-label': '搜索团队汇报与文件', dataset: { key: 'team-report-query', localEscape: '1' },
       oninput: change, oncompositionstart: () => { this.pane.teamSearchComposing = true; },
       oncompositionend: (e) => { this.pane.teamSearchComposing = false; change(e); },
       onkeydown: (e) => {
         if (e.isComposing || e.keyCode === 229 || this.pane.teamSearchComposing) return;
         if (e.key === 'Enter') { e.preventDefault(); this.search(); }
         else if (e.key === 'Escape') {
-          e.preventDefault(); this.close();
+          e.preventDefault(); e.stopPropagation(); this.close();
           this.pane.reportControl.toggle.focus();
         }
       } });
@@ -148,7 +148,7 @@ export function reportControl(pane) {
     input.focus();
   } });
   const row = h('div.team-report-actions');
-  const el = h('div.session-reports', row, results);
+  const el = h('div.session-reports', { dataset: { draft: 'off' } }, row, results);
   function reset() {
     toggle.textContent = '查找汇报与文件';
     toggle.setAttribute('aria-expanded', 'false');

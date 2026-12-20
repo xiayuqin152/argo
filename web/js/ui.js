@@ -238,6 +238,7 @@ export function modal({ title, body, buttons = [], center = false, init, labelId
       // menu own Escape/arrows/Tab before the dialog handles its own keys.
       if (menuOpen()) return;
       if (e.key === 'Escape') {
+        if (!pending && box.contains(e.target) && e.target?.dataset?.localEscape) return;
         e.preventDefault(); e.stopPropagation();
         if (pending) shake(); else request('close');
         return;

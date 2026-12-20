@@ -535,6 +535,7 @@ function usageRows(u) {
 // null, called on every refill (FT7-02 「现在压缩」).
 export const usagePopActions = [];
 let usageDialog = null;
+let usageFloated = false;
 function fillUsagePopover(pane) {
   if (!usagePop) return;
   const body = usagePop.querySelector('.up-body');
@@ -557,13 +558,13 @@ export function closeUsagePopover({ focus = false } = {}) {
   d?.remove();
   if (!usagePop) return;
   const anchor = usageAnchor;
-  usagePop.remove(); usagePop = null; usagePane = null; usageAnchor = null;
+  usagePop.remove(); usagePop = null; usagePane = null; usageAnchor = null; usageFloated = false;
   if (anchor) { anchor.setAttribute('aria-expanded', 'false'); if (focus && document.contains(anchor)) anchor.focus(); }
 }
 function toggleUsagePopover(pane, anchor) {
   if (usagePop && usagePane === pane && usageAnchor === anchor) { closeUsagePopover(); return; }
   closeUsagePopover();
-  usagePane = pane; usageAnchor = anchor;
+  usagePane = pane; usageAnchor = anchor; usageFloated = Boolean(pane?.floating);
   usagePop = h('div.usage-pop', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '用量详情', tabindex: '-1' },
     h('div.up-head', h('b', '用量'), h('span.hint', '上下文占用与累计消耗分开显示'),
       h('button.icon-btn', { type: 'button', title: '关闭', 'aria-label': '关闭用量详情', onclick: () => closeUsagePopover({ focus: true }) }, icon('x'))),
@@ -608,6 +609,13 @@ bus.on('host', () => closeUsagePopover());
 bus.on('context', () => closeUsagePopover());
 bus.on('terminal-disposed', ({ id, hostID } = {}) => {
   if (usagePane && usagePane.id === id && sameHostID(usagePane.hostID, hostID)) closeUsagePopover();
+});
+bus.on('settings-visibility', (open) => { if (open) closeUsagePopover(); });
+bus.on('overview-visibility', (open) => { if (open) closeUsagePopover(); });
+bus.on('floating-terminal', (st) => {
+  if (!usagePop) return;
+  if (usageFloated && (!st || st.collapsed || st.id !== usagePane?.id || !sameHostID(st.hostID, usagePane?.hostID))) closeUsagePopover();
+  else if (!usageFloated && st && st.id === usagePane?.id && sameHostID(st.hostID, usagePane?.hostID)) closeUsagePopover();
 });
 
 // FT81-01: hand a CLI typed into a plain terminal to Argo. The menu offers

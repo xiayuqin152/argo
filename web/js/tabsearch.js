@@ -38,7 +38,7 @@ export function openTabSearch(anchor, rows) {
   bindImeGuard(input, ime);
   const status = h('span.tbs-status', { role: 'status', 'aria-live': 'polite' });
   const ul = h('ul', { id: listId, role: 'listbox', 'aria-label': '标签' });
-  const box = h('div.tbs', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '搜索标签' },
+  const box = h('div.tbs', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '搜索标签', tabindex: '-1' },
     h('div.tbs-head', icon('search'), input, status),
     ul);
 
@@ -188,6 +188,7 @@ export function openTabSearch(anchor, rows) {
     }
     if (sel < 0) {
       input.removeAttribute('aria-activedescendant');
+      if (restoreRowFocusId && dialog.isTop() && !menuOpen()) input.focus();
       return;
     }
     input.setAttribute('aria-activedescendant', 'tbs-opt-' + sel);
@@ -231,18 +232,20 @@ export function openTabSearch(anchor, rows) {
   // An IME-owned keydown only moves the focus: the native IME then composes
   // into the input. A plain character is inserted explicitly.
   function redirectTyping(e) {
-    if (e.target === input || isImeOwned(e)) {
-      if (e.target !== input) input.focus();
+    if (e.target === input) return;
+    if (isImeOwned(e)) {
+      input.focus();
       return;
     }
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
+      e.stopPropagation();
       input.focus();
       input.value += e.key;
       input.setSelectionRange(input.value.length, input.value.length);
       query = input.value.trim();
       paint({ resetSel: true });
-    } else if (e.target !== input) input.focus();
+    }
   }
 
   input.addEventListener('input', (e) => {
@@ -288,46 +291,63 @@ export function openTabSearch(anchor, rows) {
       mark();
     }
   });
-  box.addEventListener('keydown', (e) => {
-    if (!dialog.isTop() || menuOpen()) return;
-    // The guard tracks the input's composition only; a row is not editable.
-    if (e.target === input && ime.ownsKeyDown(e)) return;
+  box.addEventListener('mousedown', (e) => {
+    const target = eventTargetEl(e.target);
+    if (!target || target === input || target.closest?.('input, li[role="option"], button')) return;
+    if (target === ul && typeof e.offsetX === 'number' && typeof ul.clientWidth === 'number' && ul.clientWidth > 0 && e.offsetX >= ul.clientWidth) return;
+    e.preventDefault();
+  });
+  const onKey = (e) => {
+    if (closed || !dialog.isTop() || menuOpen() || e.defaultPrevented) return;
     const inInput = e.target === input;
+    // The guard tracks the input's composition only; a row is not editable.
+    if (inInput ? ime.ownsKeyDown(e) : isImeOwned(e)) return;
+    const targetEl = eventTargetEl(e.target);
+    const inRow = !inInput && box.contains(targetEl) && !!targetEl?.closest?.('li[role="option"]');
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
       close(true);
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
+      e.stopPropagation();
       if (!items.length) return;
       setSel(Math.min((inInput ? -1 : sel) + 1, items.length - 1));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
+      e.stopPropagation();
       if (!items.length) return;
       if (!inInput && sel === 0) { sel = 0; mark(); input.focus(); return; }
       setSel(Math.max((inInput ? 0 : sel) - 1, 0));
     } else if (e.key === 'Home' && !inInput) {
       e.preventDefault();
+      e.stopPropagation();
       setSel(0);
     } else if (e.key === 'End' && !inInput) {
       e.preventDefault();
+      e.stopPropagation();
       setSel(items.length - 1);
     } else if (e.key === 'Enter') {
       e.preventDefault();
       e.stopPropagation();
       choose(items[sel]?.row);
-    } else if ((e.key === 'Delete' || e.key === 'Backspace') && !inInput) {
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && inRow) {
       // The input owns these keys while it has focus: they only edit the
       // query and must never close a tab. On a focused row they keep the
       // context menu's delete gesture (ST-12).
       e.preventDefault();
+      e.stopPropagation();
       items[sel]?.row.onDelete();
-    } else if (e.key === 'Tab') {
+    } else if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
+      e.stopPropagation();
+      if (!box.contains(document.activeElement)) input.focus();
     } else {
       redirectTyping(e);
     }
-  });
+  };
+  document.addEventListener('keydown', onKey, true);
+  offEvents.push(() => document.removeEventListener('keydown', onKey, true));
   // A press outside the overlay (including another strip control) closes it
   // and hands the keyboard back to the anchor, mirroring contextMenu.
   const dialog = registerDialog({
