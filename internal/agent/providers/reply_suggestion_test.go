@@ -896,8 +896,11 @@ export ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN
 exec claude "$@"
 `)
 		got := wrapperEnvVars(p)
-		if got["ANTHROPIC_BASE_URL"] != "" || got["ANTHROPIC_AUTH_TOKEN"] != "" {
+		if got.vals["ANTHROPIC_BASE_URL"] != "" || got.vals["ANTHROPIC_AUTH_TOKEN"] != "" {
 			t.Fatalf("conflicting pure assignments leaked: %+v", got)
+		}
+		if !got.unknown["ANTHROPIC_BASE_URL"] || !got.unknown["ANTHROPIC_AUTH_TOKEN"] {
+			t.Fatalf("conflicting pure assignments not marked unknown: %+v", got)
 		}
 	})
 
@@ -910,10 +913,10 @@ export ANTHROPIC_AUTH_TOKEN="tok-static-123456"
 exec claude "$@"
 `)
 		got := wrapperEnvVars(p)
-		if got["ANTHROPIC_BASE_URL"] != "" {
-			t.Fatalf("dynamic pure assignment resurrected old value: %+v", got)
+		if got.vals["ANTHROPIC_BASE_URL"] != "" || !got.unknown["ANTHROPIC_BASE_URL"] {
+			t.Fatalf("dynamic pure assignment resurrected old value or omitted unknown: %+v", got)
 		}
-		if got["ANTHROPIC_AUTH_TOKEN"] != "tok-static-123456" {
+		if got.vals["ANTHROPIC_AUTH_TOKEN"] != "tok-static-123456" {
 			t.Fatalf("static token dropped unexpectedly: %+v", got)
 		}
 	})
@@ -925,10 +928,10 @@ OPENAI_API_KEY="sk-helper-openai-123456" /usr/bin/env true
 ANTHROPIC_BASE_URL="http://127.0.0.1:8105" ANTHROPIC_AUTH_TOKEN="tok-cli-123456" exec claude "$@"
 `)
 		got := wrapperEnvVars(p)
-		if got["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8105" || got["ANTHROPIC_AUTH_TOKEN"] != "tok-cli-123456" {
+		if got.vals["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8105" || got.vals["ANTHROPIC_AUTH_TOKEN"] != "tok-cli-123456" {
 			t.Fatalf("CLI handoff prefix not preserved: %+v", got)
 		}
-		if got["ANTHROPIC_API_KEY"] != "" || got["OPENAI_API_KEY"] != "" {
+		if got.vals["ANTHROPIC_API_KEY"] != "" || got.vals["OPENAI_API_KEY"] != "" {
 			t.Fatalf("helper command env prefixes leaked: %+v", got)
 		}
 	})
@@ -942,8 +945,11 @@ else
 fi
 `)
 		got := wrapperEnvVars(p)
-		if got["ANTHROPIC_BASE_URL"] != "" || got["ANTHROPIC_AUTH_TOKEN"] != "" {
+		if got.vals["ANTHROPIC_BASE_URL"] != "" || got.vals["ANTHROPIC_AUTH_TOKEN"] != "" {
 			t.Fatalf("conflicting/unexpandable CLI handoff prefixes leaked: %+v", got)
+		}
+		if !got.unknown["ANTHROPIC_BASE_URL"] || !got.unknown["ANTHROPIC_AUTH_TOKEN"] {
+			t.Fatalf("conflicting/unexpandable CLI handoff prefixes not marked unknown: %+v", got)
 		}
 	})
 
@@ -957,10 +963,10 @@ fi
 exec claude "$@"
 `)
 		got := wrapperEnvVars(p)
-		if got["ANTHROPIC_BASE_URL"] != "" {
-			t.Fatalf("vars.vals vs cmdEnv conflict leaked ANTHROPIC_BASE_URL: %+v", got)
+		if got.vals["ANTHROPIC_BASE_URL"] != "" || !got.unknown["ANTHROPIC_BASE_URL"] {
+			t.Fatalf("vars.vals vs cmdEnv conflict leaked or omitted unknown ANTHROPIC_BASE_URL: %+v", got)
 		}
-		if got["ANTHROPIC_AUTH_TOKEN"] != "tok-origin-a-123456" {
+		if got.vals["ANTHROPIC_AUTH_TOKEN"] != "tok-origin-a-123456" {
 			t.Fatalf("non-conflicting var dropped: %+v", got)
 		}
 	})
@@ -971,8 +977,114 @@ GW="http://127.0.0.1:8110"
 exec env ANTHROPIC_BASE_URL="$GW/v1" ANTHROPIC_AUTH_TOKEN="tok-env-123456" claude "$@"
 `)
 		got := wrapperEnvVars(p)
-		if got["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8110/v1" || got["ANTHROPIC_AUTH_TOKEN"] != "tok-env-123456" {
+		if got.vals["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8110/v1" || got.vals["ANTHROPIC_AUTH_TOKEN"] != "tok-env-123456" {
 			t.Fatalf("exec env handoff vars = %+v", got)
+		}
+	})
+
+	t.Run("dynamic or conflicting BASE_URL never defaults static API key to official public endpoints", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		home := os.Getenv("HOME")
+		binDir := filepath.Join(home, "bin")
+		cfgDir := filepath.Join(home, ".config", "loom")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		dynAnthropic := filepath.Join(binDir, "dyn-anthropic")
+		if err := os.WriteFile(dynAnthropic, []byte("#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"$(choose-gw)\"\nexport ANTHROPIC_API_KEY=\"sk-priv-ant-1234567890\"\nexec claude \"$@\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		conflictAnthropic := filepath.Join(binDir, "conflict-anthropic")
+		if err := os.WriteFile(conflictAnthropic, []byte("#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8121\"\nexport ANTHROPIC_API_KEY=\"sk-priv-ant-conflict\"\nif [ \"$ALT\" = \"1\" ]; then\n  ANTHROPIC_BASE_URL=\"http://127.0.0.1:8122\" exec claude \"$@\"\nfi\nexec claude \"$@\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dynOpenAI := filepath.Join(binDir, "dyn-openai")
+		if err := os.WriteFile(dynOpenAI, []byte("#!/bin/sh\nexport OPENAI_BASE_URL=\"$(choose-gw)\"\nexport OPENAI_API_KEY=\"sk-priv-oai-1234567890\"\nexec codex \"$@\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		conflictOpenAI := filepath.Join(binDir, "conflict-openai")
+		if err := os.WriteFile(conflictOpenAI, []byte("#!/bin/sh\nif [ \"$ALT\" = \"1\" ]; then\n  export OPENAI_BASE_URL=\"http://127.0.0.1:8131/v1\"\nelse\n  export OPENAI_BASE_URL=\"http://127.0.0.1:8132/v1\"\nfi\nexport OPENAI_API_KEY=\"sk-priv-oai-conflict\"\nexec codex \"$@\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dynOpenAICustomKey := filepath.Join(binDir, "dyn-openai-custom-key")
+		if err := os.WriteFile(dynOpenAICustomKey, []byte("#!/bin/sh\nexport OPENAI_BASE_URL=\"$(choose-gw)\"\nexport CUSTOM_CODEX_KEY=\"sk-priv-custom-123456\"\nexec codex \"$@\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dynCodexHome := filepath.Join(binDir, "dyn-codex-home")
+		if err := os.WriteFile(dynCodexHome, []byte("#!/bin/sh\nexport CODEX_HOME=\"$(choose-codex-home)\"\nexport CUSTOM_CODEX_KEY=\"sk-priv-other-home-123\"\nexec codex \"$@\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dynClaudeHome := filepath.Join(binDir, "dyn-claude-home")
+		if err := os.WriteFile(dynClaudeHome, []byte("#!/bin/sh\nexport CLAUDE_CONFIG_DIR=\"$(choose-claude-dir)\"\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8140\"\nexport ANTHROPIC_SMALL_FAST_MODEL=\"wrap-only-model\"\nexec claude \"$@\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgJSON := fmt.Sprintf(`{"version":1,"profiles":[
+			{"name":"DynAnthropic","command":%q,"engine":"claude"},
+			{"name":"ConflictAnthropic","command":%q,"engine":"claude"},
+			{"name":"DynOpenAI","command":%q,"engine":"codex"},
+			{"name":"ConflictOpenAI","command":%q,"engine":"codex"},
+			{"name":"DynOpenAICustom","command":%q,"engine":"codex"},
+			{"name":"DynCodexHome","command":%q,"engine":"codex"},
+			{"name":"DynClaudeHome","command":%q,"engine":"claude"}
+		]}`, dynAnthropic, conflictAnthropic, dynOpenAI, conflictOpenAI, dynOpenAICustomKey, dynCodexHome, dynClaudeHome)
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(cfgJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		profileClearConfiguredCache(filepath.Join(cfgDir, "config.json"))
+
+		if ep, ok := ResolveSuggestionEndpoint("claude", "DynAnthropic", ""); ok {
+			t.Fatalf("dynamic ANTHROPIC_BASE_URL leaked static key to %+v, want ok=false", ep)
+		}
+		if ep, ok := ResolveSuggestionEndpoint("claude", "ConflictAnthropic", ""); ok {
+			t.Fatalf("conflicting ANTHROPIC_BASE_URL leaked static key to %+v, want ok=false", ep)
+		}
+		if ep, ok := ResolveSuggestionEndpoint("codex", "DynOpenAI", ""); ok {
+			t.Fatalf("dynamic OPENAI_BASE_URL leaked static key to %+v, want ok=false", ep)
+		}
+		if ep, ok := ResolveSuggestionEndpoint("codex", "ConflictOpenAI", ""); ok {
+			t.Fatalf("conflicting OPENAI_BASE_URL leaked static key to %+v, want ok=false", ep)
+		}
+
+		// Dynamic OPENAI_BASE_URL and dynamic CODEX_HOME must both refuse to inject
+		// wrapper CUSTOM_CODEX_KEY into a config.toml provider.
+		codexHome := filepath.Join(t.TempDir(), "codex-custom-home")
+		if err := os.MkdirAll(codexHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tomlBody := `
+model = "codex-gw"
+model_provider = "gw"
+
+[model_providers.gw]
+base_url = "http://127.0.0.1:9141/v1"
+env_key = "CUSTOM_CODEX_KEY"
+`
+		if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(tomlBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ep, ok := ResolveSuggestionEndpoint("codex", "DynOpenAICustom", codexHome); ok {
+			t.Fatalf("dynamic OPENAI_BASE_URL allowed custom env_key merge: %+v", ep)
+		}
+		if ep, ok := ResolveSuggestionEndpoint("codex", "DynCodexHome", codexHome); ok {
+			t.Fatalf("dynamic CODEX_HOME matched unrelated codexHome: %+v", ep)
+		}
+
+		// Dynamic CLAUDE_CONFIG_DIR must not merge wrapper fields onto another Claude home.
+		claudeHome := filepath.Join(t.TempDir(), "claude-other-home")
+		if err := os.MkdirAll(claudeHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(claudeHome, "settings.json"), []byte(`{"model":"home-model","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8140","ANTHROPIC_AUTH_TOKEN":"tok-home-123456"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ep, ok := ResolveSuggestionEndpoint("claude", "DynClaudeHome", claudeHome)
+		if !ok || ep.Model != "home-model" || ep.AuthToken != "tok-home-123456" {
+			t.Fatalf("dynamic CLAUDE_CONFIG_DIR merged wrapper into unrelated Claude home: (%v, %+v)", ok, ep)
 		}
 	})
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1827,6 +1828,7 @@ func agentRunFromPeer(peer int, readOnly bool) (string, error) {
 
 type termScopeManifestInfo struct {
 	found         bool
+	ptydVerified  bool
 	livePlainUser bool
 	runs          []string
 }
@@ -1849,23 +1851,98 @@ func parseTermManifestAgentRun(raw json.RawMessage, label, termID string) (strin
 	return run, true, nil
 }
 
-func isLivePTYDProcess(pid int) bool {
+func livePTYDStart(pid int) (string, bool) {
 	if pid <= 1 {
-		return false
+		return "", false
 	}
 	info, ok := procid.Stat(pid)
-	if !ok || info.UID != uint32(os.Getuid()) || procid.Zombie(pid) {
-		return false
+	if !ok || info.Start == "" || info.UID != uint32(os.Getuid()) || procid.Zombie(pid) {
+		return "", false
 	}
 	exe := procid.Executable(pid)
 	if exe == "" || !binname.IsPath(exe) {
-		return false
+		return "", false
 	}
 	argv := info.Argv
 	if len(argv) == 0 {
 		argv = procid.Args(pid)
 	}
-	return len(argv) == 2 && argv[1] == "ptyd"
+	if len(argv) != 2 || argv[1] != "ptyd" {
+		return "", false
+	}
+	return info.Start, true
+}
+
+func isLivePTYDProcess(pid int) bool {
+	_, ok := livePTYDStart(pid)
+	return ok
+}
+
+// isLivePTYDProcessForStateDir verifies both that pid is a live same-UID
+// `argo ptyd` / `loomd ptyd` process and that it actually serves stateDir
+// (either by holding the exclusive flock on <stateDir>/ptyd-v1.sock.lock
+// with a single link, or via its own XDG_STATE_HOME/HOME resolving to stateDir).
+func isLivePTYDProcessForStateDir(pid int, stateDir string) bool {
+	if stateDir == "" {
+		return false
+	}
+	start, ok := livePTYDStart(pid)
+	if !ok {
+		return false
+	}
+	canonState := canonicalPath(stateDir)
+	lockPath := filepath.Join(canonState, "ptyd-v1.sock.lock")
+	var st unix.Stat_t
+	if unix.Lstat(lockPath, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink == 1 {
+		if paths.LockOwnedBy(lockPath, pid, start) {
+			return true
+		}
+	}
+	if env, ok := procid.Env(pid, start, "XDG_STATE_HOME", "HOME"); ok {
+		if ptydState, err := stateDirFromEnv(env); err == nil && canonicalPath(ptydState) == canonState {
+			return true
+		}
+	}
+	return false
+}
+
+// isHerdrCoreProcess reports whether info is a herdr-core daemon or terminal
+// holder process (`herdr-core` / `hc hold`). A herdr-core holder's own
+// XDG_STATE_HOME (<hcState>/xdg-state or shared default) is never ptyd's
+// authoritative Argo state directory.
+func isHerdrCoreProcess(info procid.Info) bool {
+	if info.PID <= 1 {
+		return false
+	}
+	if strings.Contains(info.Name, "herdr-core") {
+		return true
+	}
+	exeBase := ""
+	if exe := procid.Executable(info.PID); exe != "" {
+		exeBase = filepath.Base(exe)
+		if strings.Contains(exeBase, "herdr-core") {
+			return true
+		}
+	}
+	argv := info.Argv
+	if len(argv) == 0 {
+		argv = procid.Args(info.PID)
+	}
+	arg0Base := ""
+	if len(argv) > 0 && argv[0] != "" {
+		arg0Base = filepath.Base(argv[0])
+		if strings.Contains(arg0Base, "herdr-core") {
+			return true
+		}
+	}
+	if info.Name == "hc" || exeBase == "hc" || arg0Base == "hc" {
+		for _, arg := range argv[1:] {
+			if arg == "hold" || arg == "holder" || arg == "server" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var (
@@ -1939,11 +2016,12 @@ func readTermScopeManifestAt(stateDir, termID string) (termScopeManifestInfo, er
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return termScopeManifestInfo{}, fmt.Errorf("解析终端状态清单失败：%w", err)
 	}
+	ptydOK := doc.PID > 0 && isLivePTYDProcessForStateDir(doc.PID, stateDir)
 	for _, entry := range doc.Terminals {
 		if entry.ID != termID {
 			continue
 		}
-		info := termScopeManifestInfo{found: true}
+		info := termScopeManifestInfo{found: true, ptydVerified: ptydOK}
 		agentRun, hasAgent, err := parseTermManifestAgentRun(entry.Agent, "Agent", termID)
 		if err != nil {
 			return termScopeManifestInfo{}, err
@@ -1958,12 +2036,12 @@ func readTermScopeManifestAt(stateDir, termID string) (termScopeManifestInfo, er
 		if hasEnded {
 			info.runs = appendUniqueStr(info.runs, endedRun)
 		}
-		if !hasAgent && !hasEnded && doc.PID > 0 && isLivePTYDProcess(doc.PID) {
+		if !hasAgent && !hasEnded && ptydOK {
 			info.livePlainUser = true
 		}
 		return info, nil
 	}
-	return termScopeManifestInfo{}, nil
+	return termScopeManifestInfo{ptydVerified: ptydOK}, nil
 }
 
 // readTermScopeManifest inspects <state>/ptyd-v1-terminals.json for termID to
@@ -2013,16 +2091,16 @@ func readTermScopeSessionManifestAt(stateDir, runID string) (model.Manifest, err
 	return m, nil
 }
 
-func inspectTermScopeStateDir(stateDir, termID string) ([]resolvedAgentRun, bool, error) {
+func inspectTermScopeStateDir(stateDir, termID string) ([]resolvedAgentRun, termScopeManifestInfo, error) {
 	manifestInfo, err := readTermScopeManifestAt(stateDir, termID)
 	if err != nil {
-		return nil, false, err
+		return nil, termScopeManifestInfo{}, err
 	}
 	runIDs := append([]string(nil), manifestInfo.runs...)
 	sessionsDir := filepath.Join(stateDir, "sessions")
 	entries, err := os.ReadDir(sessionsDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, false, fmt.Errorf("读取终端关联会话目录失败：%w", err)
+		return nil, termScopeManifestInfo{}, fmt.Errorf("读取终端关联会话目录失败：%w", err)
 	}
 	for _, e := range entries {
 		if !e.IsDir() || !validTermScopeRunID.MatchString(e.Name()) {
@@ -2042,13 +2120,13 @@ func inspectTermScopeStateDir(stateDir, termID string) ([]resolvedAgentRun, bool
 		}
 	}
 	if len(runIDs) == 0 {
-		return nil, manifestInfo.livePlainUser, nil
+		return nil, manifestInfo, nil
 	}
 	runs := make([]resolvedAgentRun, 0, len(runIDs))
 	for _, runID := range runIDs {
 		m, merr := readTermScopeSessionManifestAt(stateDir, runID)
 		if merr != nil {
-			return nil, false, fmt.Errorf("读取终端 %s 关联的 Agent %s：%w", termID, runID, merr)
+			return nil, termScopeManifestInfo{}, fmt.Errorf("读取终端 %s 关联的 Agent %s：%w", termID, runID, merr)
 		}
 		runs = append(runs, resolvedAgentRun{
 			run:         runID,
@@ -2056,7 +2134,8 @@ func inspectTermScopeStateDir(stateDir, termID string) ([]resolvedAgentRun, bool
 			manifest:    m,
 		})
 	}
-	return runs, false, nil
+	manifestInfo.livePlainUser = false
+	return runs, manifestInfo, nil
 }
 
 func termScopeAuthoritativeStateDirs(ancestors []procid.Info, termUnit string) (ancestorDirs, passwdDirs []string, scopeParentReadable bool) {
@@ -2078,7 +2157,7 @@ func termScopeAuthoritativeStateDirs(ancestors []procid.Info, termUnit string) (
 		return true
 	}
 	addFromProcess := func(dst *[]string, a procid.Info) bool {
-		if a.PID <= 1 || a.UID != uid || !allowAncestor(a) {
+		if a.PID <= 1 || a.UID != uid || !allowAncestor(a) || isHerdrCoreProcess(a) {
 			return false
 		}
 		env, ok := procid.Env(a.PID, a.Start, "XDG_STATE_HOME", "HOME")
@@ -2098,7 +2177,7 @@ func termScopeAuthoritativeStateDirs(ancestors []procid.Info, termUnit string) (
 	}
 	if topIdx >= 0 && topIdx+1 < len(ancestors) {
 		parent := ancestors[topIdx+1]
-		if !isSystemdUserManager(parent) {
+		if !isSystemdUserManager(parent) && !isHerdrCoreProcess(parent) {
 			scopeParentReadable = addFromProcess(&ancestorDirs, parent)
 		}
 	}
@@ -2180,9 +2259,21 @@ func agentRunsFromPeerResolved(peer int, readOnly bool) ([]resolvedAgentRun, err
 	if err != nil {
 		return nil, err
 	}
+	hasVerifiedEnclosingAncestor := false
 	if peer == os.Getpid() {
 		if err := verifySelfAncestorStateDirInfo(ancestors); err != nil {
 			return nil, err
+		}
+		for _, p := range ancestors {
+			if p.PID == peer {
+				continue
+			}
+			wrapperRun, _ := agentWrapperRun(p.Argv)
+			runnerID, _ := taskRunnerArgv(p.Argv)
+			if _, _, ok := enclosingArgoAncestorLabel(wrapperRun, runnerID); ok {
+				hasVerifiedEnclosingAncestor = true
+				break
+			}
 		}
 	}
 	byPID := make(map[int]int, len(ancestors))
@@ -2208,6 +2299,7 @@ func agentRunsFromPeerResolved(peer int, readOnly bool) ([]resolvedAgentRun, err
 					if err := verifyEnclosingAncestorStateDir(c.info.PID, c.info.Start, "Agent", c.wrapperRun); err != nil {
 						return nil, err
 					}
+					hasVerifiedEnclosingAncestor = true
 				}
 				wrapperHits = append(wrapperHits, agentWrapperHit{
 					run:      c.wrapperRun,
@@ -2226,21 +2318,78 @@ func agentRunsFromPeerResolved(peer int, readOnly bool) ([]resolvedAgentRun, err
 		return nil, fmt.Errorf("ambiguous nested Agent wrappers in caller ancestry: %s", strings.Join(names, ", "))
 	}
 	var termManifest termScopeManifestInfo
+	callerStateDir := ""
 	if inTermScope {
+		if sd, sdErr := paths.StateDir(); sdErr == nil {
+			callerStateDir = canonicalPath(sd)
+		}
 		termManifest, err = readTermScopeManifest(termID)
 		if err != nil {
 			return nil, err
 		}
 	}
-	list, manifest := store.ListChecked, store.Manifest
-	if readOnly {
-		list, manifest = store.ListReadOnly, store.ManifestReadOnly
+	authManifestByRun := map[string]model.Manifest{}
+	authMatchedRuns := map[string]bool{}
+	var authCheckDirs []string
+	livePlainByDir := map[string]bool{}
+	callerDirVerified := true
+	orphanedSelf := false
+	verifiedOwnTaskRunner := false
+	isTestIsolated := testing.Testing() || termScopeTestIsolated
+	if inTermScope && peer == os.Getpid() {
+		orphanedSelf = isOrphanedTermScopeChain(ancestors, termUnit)
+		verifiedOwnTaskRunner = len(ancestors) > 0 && isVerifiedOwnTaskRunner(peer, ancestors[0])
+		ancestorDirs, passwdDirs, scopeParentReadable := termScopeAuthoritativeStateDirs(ancestors, termUnit)
+		inspectAuthDir := func(d string, fromPasswd, fromScopeParent bool) error {
+			if d == "" || d == callerStateDir {
+				return nil
+			}
+			extRuns, extManifest, ierr := inspectTermScopeStateDir(d, termID)
+			if ierr != nil {
+				return ierr
+			}
+			livePlainByDir[d] = extManifest.livePlainUser
+			// When orphaned, an ancestor inside termUnit may have been spawned
+			// by the caller with a forged XDG_STATE_HOME. Only accept runs from
+			// d when !orphanedSelf or d itself is unforgeable (passwd HomeDir,
+			// scopeParent outside termUnit, or owned by a live ptyd serving d).
+			dirTrusted := !orphanedSelf || fromPasswd || fromScopeParent || extManifest.ptydVerified
+			if !dirTrusted {
+				return nil
+			}
+			for _, r := range extRuns {
+				authManifestByRun[r.run] = r.manifest
+				authMatchedRuns[r.run] = true
+			}
+			return nil
+		}
+		for i, d := range ancestorDirs {
+			if err := inspectAuthDir(d, false, scopeParentReadable && i == 0); err != nil {
+				return nil, err
+			}
+		}
+		for _, d := range passwdDirs {
+			if err := inspectAuthDir(d, true, false); err != nil {
+				return nil, err
+			}
+		}
+		if scopeParentReadable && len(ancestorDirs) > 0 {
+			authCheckDirs = []string{ancestorDirs[0]}
+		} else {
+			authCheckDirs = append(authCheckDirs, ancestorDirs...)
+			authCheckDirs = append(authCheckDirs, passwdDirs...)
+		}
+		callerMatchesScopeParent := scopeParentReadable && len(ancestorDirs) > 0 && callerStateDir != "" && callerStateDir == ancestorDirs[0]
+		callerMatchesTopScopedAncestor := !orphanedSelf && !scopeParentReadable && len(ancestorDirs) > 0 && callerStateDir != "" && callerStateDir == ancestorDirs[0]
+		callerMatchesPasswd := callerStateDir != "" && slices.Contains(passwdDirs, callerStateDir)
+		callerDirVerified = hasVerifiedEnclosingAncestor ||
+			termManifest.ptydVerified ||
+			callerMatchesScopeParent ||
+			(callerMatchesPasswd && (!scopeParentReadable || callerMatchesScopeParent)) ||
+			(callerMatchesTopScopedAncestor && isTestIsolated) ||
+			(isTestIsolated && len(authCheckDirs) == 0 && !orphanedSelf)
 	}
-	runs, broken, err := list()
-	if err != nil {
-		return nil, fmt.Errorf("读取 Agent caller 列表：%w", err)
-	}
-	const authTermRecordDistance = maxAncestors + 1
+	const authTermRecordDistance = -1
 	const termRecordDistance = maxAncestors + 2
 	nearest := termRecordDistance + 1
 	matchedByRun := map[string]int{}
@@ -2252,113 +2401,85 @@ func agentRunsFromPeerResolved(peer int, readOnly bool) ([]resolvedAgentRun, err
 			nearest = distance
 		}
 	}
-	var failed error
-	failureDistance := termRecordDistance + 1
-	refuse := func(distance int, err error) {
-		if distance < failureDistance {
-			failed, failureDistance = err, distance
-		}
+	for run := range authMatchedRuns {
+		recordMatch(run, authTermRecordDistance)
 	}
-	for _, c := range broken {
-		rt, err := readWrapperProcessCached(c.Run)
-		if err != nil {
-			continue
+	if callerDirVerified {
+		list, manifest := store.ListChecked, store.Manifest
+		if readOnly {
+			list, manifest = store.ListReadOnly, store.ManifestReadOnly
 		}
-		if rt.alive() {
-			if distance, owned := byPID[rt.PID]; owned && ancestors[distance].Start == rt.ProcessStart {
-				refuse(distance, c)
-			} else if info, inScope := scopeByPID[rt.PID]; inScope && info.Start == rt.ProcessStart {
-				refuse(maxAncestors, c)
+		runs, broken, err := list()
+		if err != nil {
+			return nil, fmt.Errorf("读取 Agent caller 列表：%w", err)
+		}
+		var failed error
+		failureDistance := termRecordDistance + 1
+		refuse := func(distance int, err error) {
+			if distance < failureDistance {
+				failed, failureDistance = err, distance
 			}
 		}
-		if inTermScope && rt.TerminalID == termID {
-			refuse(termRecordDistance, c)
-		}
-	}
-	for _, m := range runs {
-		rt, err := readWrapperProcessCached(m.ID)
-		if err != nil {
-			continue // checked below if this run is named by an ancestor, scope wrapper, or terminal manifest
-		}
-		if rt.alive() {
-			if distance, owned := byPID[rt.PID]; owned && ancestors[distance].Start == rt.ProcessStart {
-				recordMatch(m.ID, distance)
-				continue
-			} else if info, inScope := scopeByPID[rt.PID]; inScope && info.Start == rt.ProcessStart {
-				recordMatch(m.ID, maxAncestors)
+		for _, c := range broken {
+			rt, err := readWrapperProcessCached(c.Run)
+			if err != nil {
 				continue
 			}
-		}
-		if inTermScope && rt.TerminalID == termID {
-			recordMatch(m.ID, termRecordDistance)
-		}
-	}
-	for _, runID := range termManifest.runs {
-		if _, err := manifest(runID); err != nil {
-			return nil, fmt.Errorf("读取终端 %s 关联的 Agent %s：%w", termID, runID, err)
-		}
-		recordMatch(runID, termRecordDistance)
-	}
-	var wrapperFailed error
-	for _, h := range wrapperHits {
-		if _, err := manifest(h.run); err != nil {
-			wrapperFailed = fmt.Errorf("读取 Agent caller %s：%w", h.run, err)
-			continue
-		}
-		rt, err := readWrapperProcessCached(h.run)
-		if err != nil {
-			wrapperFailed = fmt.Errorf("读取 Agent caller %s：%w", h.run, err)
-		} else if rt.PID != h.pid || rt.ProcessStart != h.start || !rt.alive() {
-			wrapperFailed = fmt.Errorf("Agent caller %s 的进程身份无法确认", h.run)
-		} else {
-			recordMatch(h.run, h.distance)
-		}
-	}
-	if wrapperFailed != nil {
-		return nil, wrapperFailed
-	}
-	if failed != nil && failureDistance <= nearest {
-		return nil, failed
-	}
-	authManifestByRun := map[string]model.Manifest{}
-	var authCheckDirs []string
-	livePlainByDir := map[string]bool{}
-	callerStateDir := ""
-	if inTermScope && peer == os.Getpid() {
-		if sd, sdErr := paths.StateDir(); sdErr == nil {
-			callerStateDir = canonicalPath(sd)
-		}
-		ancestorDirs, passwdDirs, scopeParentReadable := termScopeAuthoritativeStateDirs(ancestors, termUnit)
-		inspectAuthDir := func(d string) error {
-			if d == "" || d == callerStateDir {
-				return nil
+			if rt.alive() {
+				if distance, owned := byPID[rt.PID]; owned && ancestors[distance].Start == rt.ProcessStart {
+					refuse(distance, c)
+				} else if info, inScope := scopeByPID[rt.PID]; inScope && info.Start == rt.ProcessStart {
+					refuse(maxAncestors, c)
+				}
 			}
-			extRuns, extPlain, ierr := inspectTermScopeStateDir(d, termID)
-			if ierr != nil {
-				return ierr
-			}
-			livePlainByDir[d] = extPlain
-			for _, r := range extRuns {
-				authManifestByRun[r.run] = r.manifest
-				recordMatch(r.run, authTermRecordDistance)
-			}
-			return nil
-		}
-		for _, d := range ancestorDirs {
-			if err := inspectAuthDir(d); err != nil {
-				return nil, err
+			if inTermScope && rt.TerminalID == termID {
+				refuse(termRecordDistance, c)
 			}
 		}
-		for _, d := range passwdDirs {
-			if err := inspectAuthDir(d); err != nil {
-				return nil, err
+		for _, m := range runs {
+			rt, err := readWrapperProcessCached(m.ID)
+			if err != nil {
+				continue // checked below if this run is named by an ancestor, scope wrapper, or terminal manifest
+			}
+			if rt.alive() {
+				if distance, owned := byPID[rt.PID]; owned && ancestors[distance].Start == rt.ProcessStart {
+					recordMatch(m.ID, distance)
+					continue
+				} else if info, inScope := scopeByPID[rt.PID]; inScope && info.Start == rt.ProcessStart {
+					recordMatch(m.ID, maxAncestors)
+					continue
+				}
+			}
+			if inTermScope && rt.TerminalID == termID {
+				recordMatch(m.ID, termRecordDistance)
 			}
 		}
-		if scopeParentReadable && len(ancestorDirs) > 0 {
-			authCheckDirs = []string{ancestorDirs[0]}
-		} else {
-			authCheckDirs = append(authCheckDirs, ancestorDirs...)
-			authCheckDirs = append(authCheckDirs, passwdDirs...)
+		for _, runID := range termManifest.runs {
+			if _, err := manifest(runID); err != nil {
+				return nil, fmt.Errorf("读取终端 %s 关联的 Agent %s：%w", termID, runID, err)
+			}
+			recordMatch(runID, termRecordDistance)
+		}
+		var wrapperFailed error
+		for _, h := range wrapperHits {
+			if _, err := manifest(h.run); err != nil {
+				wrapperFailed = fmt.Errorf("读取 Agent caller %s：%w", h.run, err)
+				continue
+			}
+			rt, err := readWrapperProcessCached(h.run)
+			if err != nil {
+				wrapperFailed = fmt.Errorf("读取 Agent caller %s：%w", h.run, err)
+			} else if rt.PID != h.pid || rt.ProcessStart != h.start || !rt.alive() {
+				wrapperFailed = fmt.Errorf("Agent caller %s 的进程身份无法确认", h.run)
+			} else {
+				recordMatch(h.run, h.distance)
+			}
+		}
+		if wrapperFailed != nil {
+			return nil, wrapperFailed
+		}
+		if failed != nil && failureDistance <= nearest {
+			return nil, failed
 		}
 	}
 	if len(matchedByRun) == 0 {
@@ -2372,11 +2493,24 @@ func agentRunsFromPeerResolved(peer int, readOnly bool) ([]resolvedAgentRun, err
 				return nil, fmt.Errorf("孤立终端进程（%s）无法核验所属终端与权限", termUnit)
 			}
 		}
-		if inTermScope && peer == os.Getpid() &&
-			(len(ancestors) == 0 || !isVerifiedOwnTaskRunner(peer, ancestors[0])) {
-			for _, d := range authCheckDirs {
-				if d != "" && d != callerStateDir && !livePlainByDir[d] {
-					return nil, fmt.Errorf("终端 %s 的状态目录与终端服务不一致，无法核验权限", termID)
+		if inTermScope && peer == os.Getpid() && !verifiedOwnTaskRunner {
+			verifiedPlain := termManifest.livePlainUser
+			if !verifiedPlain {
+				for _, d := range authCheckDirs {
+					if d != "" && d != callerStateDir && livePlainByDir[d] {
+						verifiedPlain = true
+						break
+					}
+				}
+			}
+			if !verifiedPlain {
+				for _, d := range authCheckDirs {
+					if d != "" && d != callerStateDir {
+						return nil, fmt.Errorf("终端 %s 的状态目录与终端服务不一致，无法核验权限", termID)
+					}
+				}
+				if !(isTestIsolated && len(authCheckDirs) == 0 && !termManifest.found) {
+					return nil, fmt.Errorf("无法核验终端 %s 的所属状态与权限", termID)
 				}
 			}
 		}

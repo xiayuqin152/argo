@@ -204,16 +204,48 @@ func TestCloseDetachFlushesConcurrentCreateAndRenameAfterFreeze(t *testing.T) {
 	}
 
 	// While detach-shutdown is paused in flushPersist() (s.closed is still false),
-	// commit a new terminal and rename t1 through live RPCs.
-	t2, err := cl.Create(CreateSpec{WS: "w1", CWD: dir, Title: "created-during-detach", Command: []string{"/bin/sh"}})
-	if err != nil {
-		t.Fatalf("concurrent create t2: %v", err)
+	// commit a new terminal and rename t1 through live RPCs. Create now flushes
+	// ptyd-v1-terminals.json synchronously, so start t2 concurrently and wait until
+	// it is committed in srv.terms before releasing the pre-flight flush gate.
+	type createResult struct {
+		info Info
+		err  error
+	}
+	create2Ch := make(chan createResult, 1)
+	go func() {
+		info, err := cl.Create(CreateSpec{WS: "w1", CWD: dir, Title: "created-during-detach", Command: []string{"/bin/sh"}})
+		create2Ch <- createResult{info: info, err: err}
+	}()
+	var t2ID string
+	deadline := time.Now().Add(5 * time.Second)
+	for t2ID == "" {
+		srv.mu.Lock()
+		for id := range srv.terms {
+			if id != t1.ID {
+				t2ID = id
+				break
+			}
+		}
+		srv.mu.Unlock()
+		if t2ID != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("concurrent create t2 was not registered while detach-shutdown was paused in flushPersist")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if err := cl.Rename(t1.ID, "renamed-during-detach"); err != nil {
 		t.Fatalf("concurrent rename t1: %v", err)
 	}
 
 	close(releaseFlush)
+
+	select {
+	case <-create2Ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent create t2 did not finish after releasing flush gate")
+	}
 
 	select {
 	case err := <-detachErrCh:
@@ -236,7 +268,7 @@ func TestCloseDetachFlushesConcurrentCreateAndRenameAfterFreeze(t *testing.T) {
 	if !backend.closeDetachCalled.Load() {
 		t.Fatal("backend.CloseDetach was not called")
 	}
-	for _, id := range []string{t1.ID, t2.ID} {
+	for _, id := range []string{t1.ID, t2ID} {
 		backend.mu.Lock()
 		sess := backend.sessions[id]
 		backend.mu.Unlock()
@@ -266,7 +298,7 @@ func TestCloseDetachFlushesConcurrentCreateAndRenameAfterFreeze(t *testing.T) {
 	if got1.Title != "renamed-during-detach" || !got1.Pinned {
 		t.Fatalf("t1 rename lost in detach manifest: got title=%q pinned=%v", got1.Title, got1.Pinned)
 	}
-	got2, ok := byID[t2.ID]
+	got2, ok := byID[t2ID]
 	if !ok {
 		t.Fatalf("concurrently created t2 missing from detach manifest (orphaned): %+v", f.Terminals)
 	}

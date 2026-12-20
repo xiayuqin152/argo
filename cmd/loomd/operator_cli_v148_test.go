@@ -24,15 +24,20 @@ func TestDetachedDaemonSpawnCallsLeaveTerminalScopeV148(t *testing.T) {
 
 	t.Run("spawnSupervisor invokes daemonLeaveTermScope with supervise role", func(t *testing.T) {
 		base, _, _, _ := seedOperatorCLITestEnv(t)
+		t.Setenv("LOOM_RUN_ID", "outer-run")
+		t.Setenv("LOOM_TERMINAL_ID", "outer-term")
+		t.Setenv("LOOM_TASK_ID", "outer-task")
 		tokenFile := filepath.Join(base, "state", "loom", "token")
 		orig := daemonLeaveTermScope
 		t.Cleanup(func() { daemonLeaveTermScope = orig })
 		sentinel := errors.New("stop-before-start")
 		var gotRole string
 		var gotArgs []string
+		var gotEnv []string
 		daemonLeaveTermScope = func(cmd *exec.Cmd, role string) (string, string) {
 			gotRole = role
 			gotArgs = append([]string(nil), cmd.Args...)
+			gotEnv = append([]string(nil), cmd.Env...)
 			cmd.Err = sentinel
 			return "", ""
 		}
@@ -43,12 +48,42 @@ func TestDetachedDaemonSpawnCallsLeaveTerminalScopeV148(t *testing.T) {
 		if gotRole != "supervise" || len(gotArgs) < 2 || gotArgs[1] != "_supervise" {
 			t.Fatalf("daemonLeaveTermScope called with role=%q args=%v, want role=\"supervise\" args[1]=\"_supervise\"", gotRole, gotArgs)
 		}
+		if len(gotEnv) == 0 {
+			t.Fatal("spawnSupervisor did not set stripped cmd.Env")
+		}
+		for _, kv := range gotEnv {
+			key, _, _ := strings.Cut(kv, "=")
+			if key == "LOOM_RUN_ID" || key == "LOOM_TERMINAL_ID" || key == "LOOM_TASK_ID" {
+				t.Fatalf("spawnSupervisor leaked %q in cmd.Env", kv)
+			}
+		}
+	})
+
+	t.Run("runServeOptions unsets inherited LOOM caller claims", func(t *testing.T) {
+		base, _, _, _ := seedOperatorCLITestEnv(t)
+		t.Setenv("LOOM_RUN_ID", "outer-run")
+		t.Setenv("LOOM_TERMINAL_ID", "outer-term")
+		t.Setenv("LOOM_TASK_ID", "outer-task")
+		// Pass a directory as tokenFile so auth.LoadToken fails right after
+		// runServeOptions scrubs the environment without starting a server.
+		err := runServeOptions(serveOptions{port: 34398, tokenFile: base})
+		if err == nil {
+			t.Fatal("expected runServeOptions to fail on directory tokenFile")
+		}
+		for _, key := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+			if _, ok := os.LookupEnv(key); ok {
+				t.Fatalf("runServeOptions left %s set in process env", key)
+			}
+		}
 	})
 
 	t.Run("spawnStackRestart invokes daemonLeaveTermScope with restart-stack role", func(t *testing.T) {
 		e := newE2E(t)
 		e.startDaemon()
 		t.Setenv("XDG_STATE_HOME", e.state)
+		t.Setenv("LOOM_RUN_ID", "outer-run")
+		t.Setenv("LOOM_TERMINAL_ID", "outer-term")
+		t.Setenv("LOOM_TASK_ID", "outer-task")
 		sdir, err := superviseDir()
 		if err != nil {
 			t.Fatal(err)
@@ -62,9 +97,11 @@ func TestDetachedDaemonSpawnCallsLeaveTerminalScopeV148(t *testing.T) {
 		sentinel := errors.New("stop-before-start")
 		var gotRole string
 		var gotArgs []string
+		var gotEnv []string
 		daemonLeaveTermScope = func(cmd *exec.Cmd, role string) (string, string) {
 			gotRole = role
 			gotArgs = append([]string(nil), cmd.Args...)
+			gotEnv = append([]string(nil), cmd.Env...)
 			cmd.Err = sentinel
 			return "", ""
 		}
@@ -78,6 +115,12 @@ func TestDetachedDaemonSpawnCallsLeaveTerminalScopeV148(t *testing.T) {
 		}
 		if gotRole != "restart-stack" || len(gotArgs) < 2 || gotArgs[1] != "_restart-stack" {
 			t.Fatalf("daemonLeaveTermScope called with role=%q args=%v, want role=\"restart-stack\" args[1]=\"_restart-stack\"", gotRole, gotArgs)
+		}
+		for _, kv := range gotEnv {
+			key, _, _ := strings.Cut(kv, "=")
+			if key == "LOOM_RUN_ID" || key == "LOOM_TERMINAL_ID" || key == "LOOM_TASK_ID" {
+				t.Fatalf("spawnStackRestart leaked %q in cmd.Env", kv)
+			}
 		}
 	})
 }

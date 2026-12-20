@@ -142,28 +142,45 @@ func findSuggestionProfile(engine, profileName string) (model.Profile, bool) {
 	return model.Profile{}, false
 }
 
+type wrapperEnv struct {
+	vals    map[string]string
+	unknown map[string]bool
+}
+
+func (w wrapperEnv) get(k string) string {
+	if w.vals == nil {
+		return ""
+	}
+	return w.vals[k]
+}
+
+func (w wrapperEnv) isUnknown(k string) bool {
+	return w.unknown[k]
+}
+
 // wrapperEnvVars reads static environment assignments from a shell wrapper
 // script using the same non-executing parser as wrapper detection. Only pure
 // script variable assignments and command-prefix assignments on actual CLI
 // handoff invocations are collected; conflicting, unset, or unexpandable
 // assignments are marked unknown and excluded so values from different branches
-// or helper commands can never leak across origins.
-func wrapperEnvVars(path string) map[string]string {
+// or helper commands can never leak across origins or fall back to public
+// official defaults.
+func wrapperEnvVars(path string) wrapperEnv {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return wrapperEnv{}
 	}
 	defer f.Close()
 	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() > scriptMax {
-		return nil
+		return wrapperEnv{}
 	}
 	body, err := io.ReadAll(io.LimitReader(f, scriptMax+1))
 	if err != nil || len(body) > scriptMax || !bytes.HasPrefix(body, []byte("#!")) {
-		return nil
+		return wrapperEnv{}
 	}
 	shebang, text, _ := bytes.Cut(body, []byte("\n"))
 	if !shellOrNodeShebang(shebang) || nodeShebang(shebang) {
-		return nil
+		return wrapperEnv{}
 	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
@@ -234,32 +251,43 @@ func wrapperEnvVars(path string) map[string]string {
 			}
 		}
 	}
-	if len(vars.vals) == 0 && len(cmdEnv) == 0 {
-		return nil
+	if len(vars.vals) == 0 && len(cmdEnv) == 0 && len(vars.unknown) == 0 {
+		return wrapperEnv{}
 	}
-	out := make(map[string]string, len(vars.vals)+len(cmdEnv))
+	unknown := make(map[string]bool, len(vars.unknown))
+	for k, u := range vars.unknown {
+		if u {
+			unknown[k] = true
+		}
+	}
+	vals := make(map[string]string, len(vars.vals)+len(cmdEnv))
 	for k, v := range vars.vals {
-		if vars.unknown[k] {
+		if unknown[k] {
 			continue
 		}
 		if cv, inCmd := cmdEnv[k]; inCmd && cv != v {
+			unknown[k] = true
 			continue
 		}
-		out[k] = v
+		vals[k] = v
 	}
 	for k, v := range cmdEnv {
-		if vars.unknown[k] {
+		if unknown[k] {
 			continue
 		}
 		if sv, inVars := vars.vals[k]; inVars && sv != v {
+			unknown[k] = true
 			continue
 		}
-		out[k] = v
+		vals[k] = v
 	}
-	if len(out) == 0 {
-		return nil
+	if len(vals) == 0 {
+		vals = nil
 	}
-	return out
+	if len(unknown) == 0 {
+		unknown = nil
+	}
+	return wrapperEnv{vals: vals, unknown: unknown}
 }
 
 func appendUniqueHome(homes []string, raw string) []string {
@@ -421,13 +449,13 @@ func mergeAnthropicSources(primary, secondary func(string) string, topModel stri
 }
 
 func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (SuggestionEndpoint, bool) {
-	var wrapperEnv map[string]string
+	var wenv wrapperEnv
 	var profileHome string
 	if p, ok := findSuggestionProfile("claude", profileName); ok {
 		profileHome = p.NativeHome
 		if !p.Alias {
 			if path, err := Executable(p); err == nil {
-				wrapperEnv = wrapperEnvVars(path)
+				wenv = wrapperEnvVars(path)
 			}
 		}
 	}
@@ -435,15 +463,28 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 	var homes []string
 	homes = appendUniqueHome(homes, nativeHome)
 	homes = appendUniqueHome(homes, profileHome)
-	if wrapperEnv != nil {
-		homes = appendUniqueHome(homes, wrapperEnv["CLAUDE_CONFIG_DIR"])
+	if !wenv.isUnknown("CLAUDE_CONFIG_DIR") {
+		homes = appendUniqueHome(homes, wenv.get("CLAUDE_CONFIG_DIR"))
 	}
 	if defHome, _ := defaultNativeHome("claude", os.Getenv); defHome != "" {
 		homes = appendUniqueHome(homes, defHome)
 	}
 
+	wrapperMatchesClaudeHome := func(home string) bool {
+		if wenv.isUnknown("CLAUDE_CONFIG_DIR") {
+			return false
+		}
+		if wh := strings.TrimSpace(wenv.get("CLAUDE_CONFIG_DIR")); wh != "" {
+			whHomes := appendUniqueHome(nil, wh)
+			return len(whHomes) == 1 && whHomes[0] == home
+		}
+		return true
+	}
+
 	var firstTopModel string
+	var wrapTopModel string
 	type homeSettings struct {
+		home     string
 		env      map[string]string
 		topModel string
 	}
@@ -453,25 +494,31 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 		if firstTopModel == "" && top != "" {
 			firstTopModel = top
 		}
-		loaded = append(loaded, homeSettings{env: env, topModel: top})
+		if wrapTopModel == "" && top != "" && wrapperMatchesClaudeHome(h) {
+			wrapTopModel = top
+		}
+		loaded = append(loaded, homeSettings{home: h, env: env, topModel: top})
 	}
 
 	// 1. Wrapper script environment (highest priority for wrapper-configured profiles).
-	if len(wrapperEnv) > 0 {
-		wrapGet := func(k string) string { return wrapperEnv[k] }
-		if ep, ok := buildAnthropicEndpoint(wrapGet, firstTopModel); ok {
+	// If ANTHROPIC_BASE_URL is dynamic/conflicting, refuse to build or merge any
+	// endpoint from the wrapper's credentials so a private key can never default
+	// to https://api.anthropic.com.
+	if len(wenv.vals) > 0 && !wenv.isUnknown("ANTHROPIC_BASE_URL") {
+		wrapGet := wenv.get
+		if ep, ok := buildAnthropicEndpoint(wrapGet, wrapTopModel); ok {
 			return ep, true
 		}
 		for _, hs := range loaded {
-			if len(hs.env) == 0 {
+			if len(hs.env) == 0 || !wrapperMatchesClaudeHome(hs.home) {
 				continue
 			}
 			settingsGet := func(k string) string { return hs.env[k] }
-			if ep, ok := mergeAnthropicSources(wrapGet, settingsGet, firstNonEmpty(hs.topModel, firstTopModel)); ok {
+			if ep, ok := mergeAnthropicSources(wrapGet, settingsGet, firstNonEmpty(hs.topModel, wrapTopModel)); ok {
 				return ep, true
 			}
 		}
-		if ep, ok := mergeAnthropicSources(wrapGet, os.Getenv, firstTopModel); ok {
+		if ep, ok := mergeAnthropicSources(wrapGet, os.Getenv, wrapTopModel); ok {
 			return ep, true
 		}
 	}
@@ -619,25 +666,20 @@ func mergeOpenAISources(primary, secondary func(string) string, modelOverride st
 	return buildOpenAIEndpoint(merged, modelOverride)
 }
 
-func resolveOpenAIFromCodexHome(home string, wrapperEnv map[string]string) (SuggestionEndpoint, bool) {
+func resolveOpenAIFromCodexHome(home string, wenv wrapperEnv) (SuggestionEndpoint, bool) {
 	cfg, hasCfg := readCodexConfigForSuggestion(home)
 	authVars := readCodexAuthForSuggestion(home)
 	if !hasCfg && len(authVars) == 0 {
 		return SuggestionEndpoint{}, false
 	}
-	wrapGet := func(k string) string {
-		if wrapperEnv == nil {
-			return ""
-		}
-		return wrapperEnv[k]
-	}
-	wrapperMatchesHome := true
-	if wrapperEnv != nil {
-		if wh := strings.TrimSpace(wrapperEnv["CODEX_HOME"]); wh != "" {
+	wrapperMatchesHome := !wenv.isUnknown("CODEX_HOME")
+	if wrapperMatchesHome {
+		if wh := strings.TrimSpace(wenv.get("CODEX_HOME")); wh != "" {
 			whHomes := appendUniqueHome(nil, wh)
 			wrapperMatchesHome = len(whHomes) == 1 && whHomes[0] == home
 		}
 	}
+	wrapperAllowsBaseURL := !wenv.isUnknown("OPENAI_BASE_URL")
 
 	modelName := strings.TrimSpace(cfg.Model)
 	providerID := strings.TrimSpace(cfg.ModelProvider)
@@ -660,8 +702,8 @@ func resolveOpenAIFromCodexHome(home string, wrapperEnv map[string]string) (Sugg
 			var apiKey string
 			if envKey != "" && envKey != "OPENAI_API_KEY" {
 				// Provider-specific custom env_key declared in config.toml.
-				if wrapperMatchesHome && wrapperEnv != nil && openAISourceAllowsCustomEnvKey(wrapGet, endpointURL) {
-					apiKey = strings.TrimSpace(wrapperEnv[envKey])
+				if wrapperMatchesHome && wrapperAllowsBaseURL && len(wenv.vals) > 0 && openAISourceAllowsCustomEnvKey(wenv.get, endpointURL) {
+					apiKey = strings.TrimSpace(wenv.get(envKey))
 				}
 				if apiKey == "" && authVars != nil {
 					apiKey = strings.TrimSpace(authVars[envKey])
@@ -672,9 +714,9 @@ func resolveOpenAIFromCodexHome(home string, wrapperEnv map[string]string) (Sugg
 			} else {
 				// Standard OPENAI_API_KEY requires strict origin affinity so official or
 				// other-origin keys never leak to a custom config.toml base_url.
-				if wrapperMatchesHome && wrapperEnv != nil {
-					if wt, wok := openAISourceTarget(wrapGet); wok && wt == endpointURL {
-						apiKey = strings.TrimSpace(wrapperEnv["OPENAI_API_KEY"])
+				if wrapperMatchesHome && wrapperAllowsBaseURL && len(wenv.vals) > 0 {
+					if wt, wok := openAISourceTarget(wenv.get); wok && wt == endpointURL {
+						apiKey = strings.TrimSpace(wenv.get("OPENAI_API_KEY"))
 					}
 				}
 				if apiKey == "" && isOfficial && authVars != nil {
@@ -715,13 +757,13 @@ func resolveOpenAIFromCodexHome(home string, wrapperEnv map[string]string) (Sugg
 }
 
 func resolveOpenAISuggestionEndpoint(profileName, nativeHome string) (SuggestionEndpoint, bool) {
-	var wrapperEnv map[string]string
+	var wenv wrapperEnv
 	var profileHome string
 	if p, ok := findSuggestionProfile("codex", profileName); ok {
 		profileHome = p.NativeHome
 		if !p.Alias {
 			if path, err := Executable(p); err == nil {
-				wrapperEnv = wrapperEnvVars(path)
+				wenv = wrapperEnvVars(path)
 			}
 		}
 	}
@@ -729,16 +771,18 @@ func resolveOpenAISuggestionEndpoint(profileName, nativeHome string) (Suggestion
 	var homes []string
 	homes = appendUniqueHome(homes, nativeHome)
 	homes = appendUniqueHome(homes, profileHome)
-	if wrapperEnv != nil {
-		homes = appendUniqueHome(homes, wrapperEnv["CODEX_HOME"])
+	if !wenv.isUnknown("CODEX_HOME") {
+		homes = appendUniqueHome(homes, wenv.get("CODEX_HOME"))
 	}
 	if defHome, _ := defaultNativeHome("codex", os.Getenv); defHome != "" {
 		homes = appendUniqueHome(homes, defHome)
 	}
 
 	// 1. Wrapper script environment (strictly self-contained or exact-origin match).
-	if len(wrapperEnv) > 0 {
-		wrapGet := func(k string) string { return wrapperEnv[k] }
+	// If OPENAI_BASE_URL is dynamic/conflicting, refuse wrapper credentials so a
+	// private key can never default to https://api.openai.com.
+	if len(wenv.vals) > 0 && !wenv.isUnknown("OPENAI_BASE_URL") {
+		wrapGet := wenv.get
 		if ep, ok := buildOpenAIEndpoint(wrapGet, ""); ok {
 			return ep, true
 		}
@@ -749,7 +793,7 @@ func resolveOpenAISuggestionEndpoint(profileName, nativeHome string) (Suggestion
 
 	// 2. Candidate Codex homes (config.toml / auth.json) with strict origin affinity.
 	for _, h := range homes {
-		if ep, ok := resolveOpenAIFromCodexHome(h, wrapperEnv); ok {
+		if ep, ok := resolveOpenAIFromCodexHome(h, wenv); ok {
 			return ep, true
 		}
 	}

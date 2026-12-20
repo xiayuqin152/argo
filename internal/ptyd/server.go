@@ -1460,6 +1460,9 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		delete(s.creating, id)
 	}
 	s.mu.Unlock()
+	if err := s.flushPersist(); err != nil {
+		log.Printf("ptyd: flush created terminal %s manifest: %v", t.meta.ID, err)
+	}
 	go t.readLoop()
 	go t.waitLoop()
 	go t.inputLoop()
