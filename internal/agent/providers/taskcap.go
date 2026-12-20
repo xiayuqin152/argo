@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/store"
 	"loom/internal/paths"
 	"loom/internal/procid"
@@ -1929,6 +1930,43 @@ type callerCap struct {
 	limit     string
 	from      string
 	fromAgent bool
+}
+
+func (c callerCap) restricted() bool {
+	return c.limit != "" && c.limit != AutonomyFull
+}
+
+// checkTargetAutonomy enforces BG1-04 for task-level mutations (review, stop,
+// check cancel, ack): unaffiliated callers and full-autonomy callers
+// (limit == "" or limit == AutonomyFull) short-circuit so legacy/empty-autonomy
+// records remain operable; restricted callers must satisfy
+// autonomyWithin(target.Autonomy, c.limit) and fail closed on empty/invalid
+// target autonomy.
+func (c *callerCap) checkTargetAutonomy(action string, target TaskMeta) error {
+	if c == nil || !c.restricted() {
+		return nil
+	}
+	if autonomyWithin(target.Autonomy, c.limit) {
+		return nil
+	}
+	targetLevel := target.Autonomy
+	if !ValidAutonomy(targetLevel) {
+		targetLevel = "未知/未声明"
+	}
+	if c.fromAgent {
+		return fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能%s（目标任务 %s 的自主级别为 %s）", c.from, c.limit, action, model.OneLine(target.ID), targetLevel)
+	}
+	return fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能%s（目标任务 %s 的自主级别为 %s）", c.from, c.limit, action, model.OneLine(target.ID), targetLevel)
+}
+
+func (c *callerCap) checkReadonlyMutation(action string) error {
+	if c == nil || c.limit != AutonomyReadonly {
+		return nil
+	}
+	if c.fromAgent {
+		return fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能%s（readonly 不能修改任务审查状态）", c.from, c.limit, action)
+	}
+	return fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能%s（readonly 不能修改任务审查状态）", c.from, c.limit, action)
 }
 
 // capTaskAutonomyWithCap applies callerTaskCap to a requested level and returns

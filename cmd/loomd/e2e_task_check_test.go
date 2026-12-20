@@ -268,16 +268,24 @@ func TestTaskCheckCLIEnforcesCapAndTeamAuthBeforeRefresh(t *testing.T) {
 		Coordination: &providers.TaskCoordination{Messages: []providers.TaskMessage{}, NativeComplete: true},
 		Report:       &providers.TaskReport{Status: "done", Summary: "ok", Verified: []providers.VerifiedStep{{Cmd: "true", OK: true}}},
 	})
-	// Queued check on same team A to verify `task check cancel` keeps team-auth-only contract.
-	writeTask("ta-cancel", providers.TaskMeta{
-		ID: "ta-cancel", Run: teamA.ID, CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyFull,
+	// Queued checks on same team A: workspace-shell cancels same-tier checks,
+	// and is refused on higher-autonomy (full) checks (BG1-04).
+	writeTask("ta-cancel-shell", providers.TaskMeta{
+		ID: "ta-cancel-shell", Run: teamA.ID, CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyShell,
+		Workdir: base, WriteRoot: base, Status: providers.TaskDone, Created: now, Finished: &now,
+		CheckSpec: &providers.TaskCheckSpec{Command: "true", Source: providers.CheckSourceTask},
+		Check:     &providers.TaskCheck{Command: "true", State: providers.CheckStateRunning, Queued: &now},
+	})
+	writeTask("ta-cancel-full", providers.TaskMeta{
+		ID: "ta-cancel-full", Run: teamA.ID, CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyFull,
 		Workdir: base, WriteRoot: base, Status: providers.TaskDone, Created: now, Finished: &now,
 		CheckSpec: &providers.TaskCheckSpec{Command: "true", Source: providers.CheckSourceTask},
 		Check:     &providers.TaskCheck{Command: "true", State: providers.CheckStateRunning, Queued: &now},
 	})
 
 	// 1) Capped workspace-shell worker on Team A cannot preview or confirm ta-done,
-	// yet `task check cancel ta-cancel` still works for same-team callers.
+	// cannot cancel a higher-autonomy queued check (ta-cancel-full), and CAN cancel
+	// a same-tier queued check (ta-cancel-shell).
 	pid := os.Getpid()
 	start := providers.ProcessStart(pid)
 	writeTask("caller-shell", providers.TaskMeta{
@@ -290,16 +298,26 @@ func TestTaskCheckCLIEnforcesCapAndTeamAuthBeforeRefresh(t *testing.T) {
 			t.Fatalf("capped worker taskCheck(%v) = %v (code=%d), want cap refusal", args, err, control.ExitCode(err))
 		}
 	}
-	if err := taskCheck([]string{"cancel", "ta-cancel"}); err != nil {
-		t.Fatalf("same-team capped worker task check cancel failed: %v", err)
+	if err := taskCheck([]string{"cancel", "ta-cancel-full"}); err == nil || control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "取消排队中的复核") {
+		t.Fatalf("capped worker task check cancel on AutonomyFull target = %v (code=%d), want autonomy cap refusal", err, control.ExitCode(err))
+	}
+	if got, err := providers.ReadTaskReadOnly("ta-cancel-full"); err != nil || got.Check == nil || got.Check.State != providers.CheckStateRunning {
+		t.Fatalf("refused cancel mutated ta-cancel-full: %+v %v", got.Check, err)
+	}
+	if err := taskCheck([]string{"cancel", "ta-cancel-shell"}); err != nil {
+		t.Fatalf("same-team capped worker task check cancel on same-tier target failed: %v", err)
 	}
 
 	// 2) Full-autonomy Team A worker cannot preview, converge, or confirm Team B tasks,
-	// while previewing Team A's own task without --yes still exits with usage code 2.
+	// can cancel Team A's AutonomyFull queued check, and previewing Team A's own task
+	// without --yes still exits with usage code 2.
 	writeTask("caller-shell", providers.TaskMeta{
 		ID: "caller-shell", Run: teamA.ID, CLI: "codex", Engine: "codex", Autonomy: providers.AutonomyFull,
 		Workdir: base, Status: providers.TaskRunning, PID: pid, ProcessStart: start, Created: now,
 	})
+	if err := taskCheck([]string{"cancel", "ta-cancel-full"}); err != nil {
+		t.Fatalf("full-autonomy Team A worker task check cancel on ta-cancel-full failed: %v", err)
+	}
 	for _, args := range [][]string{{"tb-stale"}, {"tb-done"}, {"tb-done", "--yes"}} {
 		err := taskCheck(args)
 		if err == nil || control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "caller's team") {

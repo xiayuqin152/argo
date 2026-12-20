@@ -114,7 +114,8 @@ type Server struct {
 	retiredMu           sync.Mutex // serializes retired task name file access (tasks.go)
 	tasks            taskIndex                                                    // GET /api/tasks record cache
 	races            raceWatch                                                    // FT56-03: race settle state for /api/attention
-	taskAgents       providers.TaskAgents                                         // task.stuck transcripts (FT129-02)
+	taskAgents          providers.TaskAgents                                      // task.stuck transcripts (FT129-02)
+	wakeQueueExecutable string                                                    // test hook for task.wake-queue; empty uses install-resolved daemon executable
 	quickFiles       quickListCache                                               // mode=quick file lists, per workspace root
 	completeCache    completeListCache                                            // @ autocomplete file lists, bounded short-TTL cache
 	uploadSweeper    sync.Once

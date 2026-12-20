@@ -28,7 +28,7 @@ export function snapshotPicker(onCompare) {
   const update = () => { go.disabled = !a.value || !b.value || a.value === b.value; };
   a.onchange = b.onchange = update;
   const go = h('button.btn.sm.primary', { type: 'button', disabled: true, onclick: () => onCompare(a.value, b.value) }, icon('diff'), '对比快照');
-  const el = h('div.ck-snapshot-picker', h('label', 'A', a), h('span', { 'aria-hidden': 'true' }, '→'), h('label', 'B', b), go);
+  const el = h('div.ck-snapshot-picker', { dataset: { draft: 'off' } }, h('label', 'A', a), h('span', { 'aria-hidden': 'true' }, '→'), h('label', 'B', b), go);
   return { el, a, b, go, set(list, base = a.value, head = b.value) {
     for (const [sel, id, fallback] of [[a, base, list[1]?.id], [b, head, list[0]?.id]]) {
       sel.replaceChildren(h('option', { value: '' }, '选择快照'), ...list.map((cp) => h('option', { value: cp.id }, snapshotLabel(cp))));

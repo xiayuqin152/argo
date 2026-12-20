@@ -1,4 +1,5 @@
 import { h, bus, icon } from './util.js';
+import { createImeGuard, bindImeGuard } from './ime.js';
 import { app } from './state.js';
 import { apiFor } from './api.js';
 import { CAP, hasCap } from './caps.js';
@@ -34,8 +35,26 @@ export function initDelegatesPanel(panel) {
     paint();
     (more.isConnected ? more : list).focus({ preventScroll: true });
   } });
-  const search = h('input.text.delegates-search', { type: 'search', placeholder: '搜索任务、模型或阶段',
-    'aria-label': '筛选子代理和任务', oninput: e => resetSearch(e.isComposing), oncompositionend: () => resetSearch(false) });
+  const searchIme = createImeGuard();
+  const search = h('input.text.delegates-search', {
+    type: 'search', placeholder: '搜索任务、模型或阶段',
+    'aria-label': '筛选子代理和任务',
+    oninput: e => resetSearch(Boolean(e?.isComposing || searchIme.composing)),
+    onkeydown: (e) => {
+      if (searchIme.ownsKeyDown(e)) {
+        if (e.key === 'Escape') e.stopPropagation?.();
+        return;
+      }
+      if (e.key === 'Escape' && search.value) {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        search.value = '';
+        resetSearch(false);
+      }
+    },
+  });
+  bindImeGuard(search, searchIme);
+  search.addEventListener('compositionend', () => resetSearch(false));
   const note = h('div.delegates-coverage', { role: 'status' });
   panel.append(tabs, back, search, list, note);
 
@@ -56,6 +75,7 @@ export function initDelegatesPanel(panel) {
     if (filter === next && !search.value && !page.error) return;
     filter = next;
     search.value = '';
+    searchIme.reset();
     resetSearch(false);
   }
   function wantsHistory() {
@@ -203,6 +223,7 @@ export function initDelegatesPanel(panel) {
       if (document.hidden && rightPanel() === 'delegates' && app.wsId) return;
       scope = card = previous = null;
       page = fresh();
+      searchIme.reset();
       list.replaceChildren();
       return;
     }
@@ -222,6 +243,7 @@ export function initDelegatesPanel(panel) {
       page = fresh();
       filter = null;
       search.value = '';
+      searchIme.reset();
     }
     coverage = hint;
     card = nextCard;

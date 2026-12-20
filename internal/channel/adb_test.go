@@ -467,7 +467,10 @@ func TestPhoneStreamCancelUnblocksCloseDisableAndShutdown(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s returned error: %v", op, err)
 				}
-			case <-time.After(500 * time.Millisecond):
+			// Well below phoneStream's 30s requestWait handshake deadline (and
+			// proxyADB's 5s half-close wait), while leaving headroom for
+			// m.save()'s disk fsync under -p 8 -race load.
+			case <-time.After(2 * time.Second):
 				t.Fatalf("%s stalled waiting on phoneStream handshake", op)
 			}
 		})

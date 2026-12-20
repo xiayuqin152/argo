@@ -500,7 +500,7 @@ export function openDigest({ range = 'today', custom = null, hostID = activeHost
 
   modal({
     title: '每日回顾',
-    body: h('div.dg-wrap', h('div.dg-head', toolbar, actions), status, body),
+    body: h('div.dg-wrap', { dataset: { draft: 'off' } }, h('div.dg-head', toolbar, actions), status, body),
     buttons: [{ label: '关闭', value: null }],
     init: (ctl) => { ctl.box.classList.add('dg-dialog'); closeDialog = () => ctl.close(null); },
     onDispose: () => { closed = true; loadSeq++; },

@@ -222,6 +222,10 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 	if err := auth.authorizeRun("task", id, first.Run); err != nil {
 		return TaskMeta{}, err
 	}
+	drainCaller, err := resolveDrainCaller()
+	if err != nil {
+		return TaskMeta{}, err
+	}
 	// Follow the global lock hierarchy (LockWorktreeMutation -> withQueueLock
 	// -> withTaskLock) so check confirmation cannot race worktree deletion,
 	// merge, task launch, queue draining, or another check confirmation.
@@ -340,7 +344,7 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 			now := time.Now().UTC()
 			t.CheckSpec.ConfirmedAt, t.Check = &now, nil // a retry drops the interrupted claim
 			runner := exec.Command(executable, "task", "_check", t.ID)
-			runner.Env = detachedTaskRunnerEnv(os.Environ())
+			runner.Env = detachedTaskRunnerEnvForCaller(os.Environ(), drainCaller)
 			runner.Dir = t.Workdir
 			runner.Stdout, runner.Stderr = log, log
 			runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

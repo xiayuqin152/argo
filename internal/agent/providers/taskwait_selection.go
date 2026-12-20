@@ -28,17 +28,36 @@ func StopActiveTasks(explicitRun string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	cap, err := callerTaskCapReadOnly()
+	if err != nil {
+		return nil, err
+	}
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return nil, err
+	}
 	release, err := lockQueue()
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	ids, err := activeTaskIDs(runs, false)
+	selected, err := activeTasksForRuns(runs, false)
 	if err != nil {
 		return nil, err
 	}
+	if cap.restricted() {
+		for _, task := range selected {
+			if err := cap.checkTargetAutonomy("停止任务", task); err != nil {
+				return nil, err
+			}
+		}
+	}
+	ids := make([]string, len(selected))
+	for i, task := range selected {
+		ids[i] = task.ID
+	}
 	for i, id := range ids {
-		if err := stopTaskLocked(id); err != nil {
+		if err := stopTaskLockedWithAuth(id, &auth, &cap); err != nil {
 			return ids[:i], err
 		}
 	}
@@ -56,7 +75,7 @@ func activeTaskRuns(explicitRun string) (map[string]bool, error) {
 	return TeamRuns(run)
 }
 
-func activeTaskIDs(runs map[string]bool, processOnly bool) ([]string, error) {
+func activeTasksForRuns(runs map[string]bool, processOnly bool) ([]TaskMeta, error) {
 	tasks, broken, err := scanTaskRecords(true, taskScanLenient)
 	if err != nil {
 		return nil, err
@@ -66,13 +85,25 @@ func activeTaskIDs(runs map[string]bool, processOnly bool) ([]string, error) {
 		// silently claim that the selected team has been fully observed.
 		return nil, fmt.Errorf("--active: %d unreadable task records; cannot select a complete execution set", len(broken))
 	}
-	ids := []string{}
+	selected := []TaskMeta{}
 	for _, task := range tasks {
 		if runs[task.Run] && (!task.Ended() || !TaskExecutionReady(task, processOnly)) {
-			ids = append(ids, task.ID)
+			selected = append(selected, task)
 		}
 	}
-	sort.Strings(ids)
+	sort.Slice(selected, func(i, j int) bool { return selected[i].ID < selected[j].ID })
+	return selected, nil
+}
+
+func activeTaskIDs(runs map[string]bool, processOnly bool) ([]string, error) {
+	selected, err := activeTasksForRuns(runs, processOnly)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, len(selected))
+	for i, task := range selected {
+		ids[i] = task.ID
+	}
 	return ids, nil
 }
 

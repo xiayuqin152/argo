@@ -287,7 +287,7 @@ class GitChanges extends ChangeView {
     this.roots = roots;
     this.preferred = preferred;
     this.kind = source.review?.mode || (source.commit ? 'refs' : source.run ? 'agent' : 'worktree');
-    this.picker = h('select.text.change-repo', { 'aria-label': '选择 Git 仓库', onchange: () => this.load() });
+    this.picker = h('select.text.change-repo', { 'aria-label': '选择 Git 仓库', dataset: { draft: 'off' }, onchange: () => this.load() });
     this.modes = h('div.change-modes', { role: 'group', 'aria-label': '比较范围' });
     if (source.run) {
       for (const [kind, label] of [['agent','本会话涉及'], ['worktree','工作区未提交']]) {

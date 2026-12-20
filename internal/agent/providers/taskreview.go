@@ -174,22 +174,45 @@ type ReviewChange struct {
 // to. accepted without a head takes the family branch's tip; a notes file is
 // copied and replaces notes that were not sent yet.
 func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
+	cap, err := callerTaskCapReadOnly()
+	if err != nil {
+		return TaskReview{}, err
+	}
+	if err := cap.checkReadonlyMutation("修改审查记录"); err != nil {
+		return TaskReview{}, err
+	}
 	auth, err := callerTaskTeamAuth()
 	if err != nil {
 		return TaskReview{}, err
 	}
-	preTarget, err := auth.authorizeTaskReadOnly(id)
-	if err != nil {
-		return TaskReview{}, err
+	var preTarget TaskMeta
+	if auth.scoped {
+		preTarget, err = auth.authorizeTaskReadOnly(id)
+		if err != nil {
+			return TaskReview{}, err
+		}
+	} else if cap.restricted() {
+		preTarget, err = ReadTaskReadOnly(id)
+		if err != nil {
+			return TaskReview{}, err
+		}
+	}
+	if cap.restricted() {
+		if err := cap.checkTargetAutonomy("修改审查记录", preTarget); err != nil {
+			return TaskReview{}, err
+		}
 	}
 	var roTasks []TaskMeta
-	if auth.scoped {
+	if auth.scoped || cap.restricted() {
 		roTasks, err = ListTasksReadOnly()
 		if err != nil {
 			return TaskReview{}, err
 		}
 		for _, r := range familyRounds(roTasks, FamilyID(preTarget)) {
 			if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+				return TaskReview{}, err
+			}
+			if err := cap.checkTargetAutonomy("修改审查记录", r); err != nil {
 				return TaskReview{}, err
 			}
 		}
@@ -201,6 +224,9 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 	if err := auth.authorizeRun("task", id, t.Run); err != nil {
 		return TaskReview{}, err
 	}
+	if err := cap.checkTargetAutonomy("修改审查记录", t); err != nil {
+		return TaskReview{}, err
+	}
 	family := FamilyID(t)
 	switch c.State {
 	case ReviewPending, ReviewChanges, ReviewAccepted, ReviewMerged:
@@ -210,7 +236,7 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 	var w *TaskWorktree
 	if c.Head != "" || c.Merge != "" || c.State == ReviewAccepted {
 		tasks := roTasks
-		if !auth.scoped {
+		if !auth.scoped && !cap.restricted() {
 			tasks, err = ListTasks()
 			if err != nil {
 				return TaskReview{}, err
@@ -218,6 +244,9 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 		}
 		for _, r := range familyRounds(tasks, family) {
 			if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+				return TaskReview{}, err
+			}
+			if err := cap.checkTargetAutonomy("修改审查记录", r); err != nil {
 				return TaskReview{}, err
 			}
 			if r.Worktree != nil {
@@ -240,7 +269,7 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 	}
 	var out taskReviewFile
 	err = withTaskLock(family, func() error {
-		if auth.scoped {
+		if auth.scoped || cap.restricted() {
 			curTask, err := ReadTaskReadOnly(id)
 			if err != nil {
 				return err
@@ -248,13 +277,33 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 			if err := auth.authorizeRun("task", id, curTask.Run); err != nil {
 				return err
 			}
+			if err := cap.checkTargetAutonomy("修改审查记录", curTask); err != nil {
+				return err
+			}
 			if family != id {
 				if famTask, err := ReadTaskReadOnly(family); err == nil {
 					if err := auth.authorizeRun("task", family, famTask.Run); err != nil {
 						return err
 					}
+					if err := cap.checkTargetAutonomy("修改审查记录", famTask); err != nil {
+						return err
+					}
 				} else if !errors.Is(err, os.ErrNotExist) {
 					return err
+				}
+			}
+			if cap.restricted() {
+				lockedTasks, err := ListTasksReadOnly()
+				if err != nil {
+					return err
+				}
+				for _, r := range familyRounds(lockedTasks, family) {
+					if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+						return err
+					}
+					if err := cap.checkTargetAutonomy("修改审查记录", r); err != nil {
+						return err
+					}
 				}
 			}
 		}
