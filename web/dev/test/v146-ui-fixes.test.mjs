@@ -347,16 +347,26 @@ test('Unmanaged working Claude session on legacy remote host queues follow-up me
   assert.equal(chat.pending[1].kind, 'local-queued', 'second message is held in local queue instead of failing');
   assert.equal(chat.input.value, '', 'composer stays clean while message 2 waits');
 
-  // Once the working turn finishes (or earlier item confirms) and terminal queue clears, Message 2 auto-dispatches!
+  // Once the working turn finishes (or earlier item confirms) and terminal queue clears,
+  // sending Message 3 while Message 2 is mid-flush queues M3 behind M2 in strict FIFO order!
   rejectWithGuard = false;
   unmanagedCard.state = 'done';
   chat.updateComposer();
+  // While M2 is mid-flush (state === 'done'), send M3 -> must FIFO-queue behind M2, NOT fail!
+  chat.input.value = '紧跟在第二条后面的第三条';
+  chat.updateComposer();
+  const sendM3 = chat.send();
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
-  assert.equal(calls.length, 3, 'queued message 2 automatically dispatches when turn clears');
+  await sendM3;
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.length, 4, 'queued M2 and FIFO-chained M3 both dispatch in order');
   assert.equal(calls[2].text, '继续补充第二条');
   assert.deepEqual(Array.from(calls[2].images || []), ['/tmp/paste-1.png']);
+  assert.equal(calls[3].text, '紧跟在第二条后面的第三条');
   assert.equal(chat.pending[1].kind, 'delivered');
+  assert.equal(chat.pending[2].kind, 'delivered');
 
   // On an upgraded v1.0.146+ host (legacyServerHasCap = true), a real user draft guard surfaces normalized error + terminal button.
   legacyServerHasCap = true;

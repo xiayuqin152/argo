@@ -4464,6 +4464,7 @@ export class AgentChat {
     // Input remains editable during delivery. A failing older request restores
     // its text only if no newer draft/send has taken its place.
     const runForSend = identity?.run || unbound?.run || this.p?.agent?.run || '';
+    let heldBehindLocalQueue = false;
     let result, dispatched = false;
     let boundarySessionChanged = false;
     let boundaryDead = false;
@@ -4516,11 +4517,11 @@ export class AgentChat {
       } else {
         pending.boundaryOffset = 0;
       }
-      const hasEarlierLocalQueued = !runForSend
+      heldBehindLocalQueue = !runForSend
         && sendEngine === 'claude'
         && !this.supportsTerminalSuggestion()
         && (!!this.localQueueDispatching || this.pending.slice(0, this.pending.indexOf(pending)).some((it) => it?.kind === 'local-queued' && this.canRetry(it)));
-      result = hasEarlierLocalQueued
+      result = heldBehindLocalQueue
         ? { ok: false, notSent: true, code: 'guard', error: '终端输入框里有你还没发出的内容，消息没有发送' }
         : await deliverMessage({
           terminal: this.p.id,
@@ -4633,11 +4634,13 @@ export class AgentChat {
       const canHoldLegacyQueued = !runForSend
         && sendEngineNow === 'claude'
         && !this.supportsTerminalSuggestion()
-        && this.currentCard()?.state === 'working'
         && result.notSent
         && result.code === 'guard'
-        && /终端输入框里有你还没发出的内容/.test(errMsg)
-        && this.hasEarlierInFlightUnmanaged(pending);
+        && (heldBehindLocalQueue || (
+          this.currentCard()?.state === 'working'
+          && /终端输入框里有你还没发出的内容/.test(errMsg)
+          && this.hasEarlierInFlightUnmanaged(pending)
+        ));
       if (canHoldLegacyQueued) {
         pending.notSent = false;
         pending.unknown = false;
@@ -6916,7 +6919,8 @@ export class AgentChat {
     }
     if (this.disposed || !this.pending.includes(it)) return;
     // Defer rather than fail if the user switched hosts mid-flight before dispatch!
-    if (!dispatched && res.notSent && (res.code === 'host_switched' || res.cancelled || (targetHost && activeHostID() !== targetHost))) {
+    if (!dispatched && res.notSent && this.canRetry(it) && !this.isDead()
+      && (res.code === 'host_switched' || (targetHost && activeHostID() !== targetHost))) {
       it.status = '已排队 · 等待切回该主机后自动发送';
       this.renderPending();
       return;

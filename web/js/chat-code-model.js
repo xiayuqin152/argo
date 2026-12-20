@@ -138,8 +138,9 @@ function sanitizeSvgStringFallback(src) {
   // Strip forbidden paired and standalone elements.
   let out = src.replace(/<!--[\s\S]*?-->/g, '');
   const forbiddenAlt = [...FORBIDDEN_SVG_TAGS].join('|');
-  const pairedRe = new RegExp(`<(${forbiddenAlt})(?=[\\s/>])[\\s\\S]*?<\\/\\1\\s*>`, 'gi');
-  const singleRe = new RegExp(`<(?:${forbiddenAlt})(?=[\\s/>])[^>]*\\/?>`, 'gi');
+  const tagRest = `(?:[^>"']|"[^"]*"|'[^']*')*`;
+  const pairedRe = new RegExp(`<(${forbiddenAlt})(?=[\\s/>])${tagRest}>[\\s\\S]*?<\\/\\1\\s*>`, 'gi');
+  const singleRe = new RegExp(`<(?:${forbiddenAlt})(?=[\\s/>])${tagRest}\\/?>`, 'gi');
   let prev;
   do {
     prev = out;
@@ -147,10 +148,10 @@ function sanitizeSvgStringFallback(src) {
   } while (out !== prev);
 
   // Sanitize <style> contents.
-  out = out.replace(/(<style(?=[\s>])[^>]*>)([\s\S]*?)(<\/style\s*>)/gi, (_, open, css, close) => `${open}${cleanSvgStyleText(css)}${close}`);
+  out = out.replace(/(<style(?=[\s>])(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?)(<\/style\s*>)/gi, (_, open, css, close) => `${open}${cleanSvgStyleText(css)}${close}`);
 
-  // Sanitize attributes on every remaining opening/self-closing tag.
-  out = out.replace(/<([A-Za-z_:][\w:.-]*)((?:[\s/]+[^>]*)?)>/g, (full, tag, rawAttrs) => {
+  // Sanitize attributes on every remaining opening/self-closing tag (honoring quoted '>').
+  out = out.replace(/<([A-Za-z_:][\w:.-]*)((?:[\s/]+(?:[^>"']|"[^"]*"|'[^']*')*)?)>/g, (full, tag, rawAttrs) => {
     const lowerTag = tag.toLowerCase();
     if (FORBIDDEN_SVG_TAGS.has(lowerTag)) return '';
     const selfClosing = /\/\s*$/.test(rawAttrs);
@@ -160,19 +161,20 @@ function sanitizeSvgStringFallback(src) {
     for (const m of attrBody.matchAll(attrRe)) {
       const name = m[1];
       const lower = name.toLowerCase();
+      const local = lower.split(':').pop() || lower;
       const rawVal = m[2] ?? m[3] ?? m[4] ?? '';
-      if (lower.startsWith('on') || lower === 'srcdoc' || lower === 'formaction' || lower === 'ping' || lower === 'autofocus') continue;
-      if (lower === 'href' || lower === 'xlink:href' || lower === 'src') {
+      if (lower.startsWith('on') || local.startsWith('on') || local === 'srcdoc' || local === 'formaction' || local === 'ping' || local === 'autofocus') continue;
+      if (local === 'href' || local === 'src') {
         if (!isSafeSvgFragmentRef(rawVal)) continue;
-        kept.push(`${name}="${rawVal.trim()}"`);
+        kept.push(`href="${rawVal.trim()}"`);
         continue;
       }
-      if (lower === 'style') {
+      if (local === 'style') {
         const cleaned = cleanSvgStyleText(rawVal).replace(/"/g, "'");
         kept.push(`style="${cleaned}"`);
         continue;
       }
-      const escaped = String(rawVal).replace(/"/g, '&quot;');
+      const escaped = String(rawVal).replace(/"/g, '&quot;').replace(/>/g, '&gt;').replace(/</g, '&lt;');
       kept.push(m[2] !== undefined || m[3] !== undefined || m[4] !== undefined ? `${name}="${escaped}"` : name);
     }
     return `<${tag}${kept.length ? ' ' + kept.join(' ') : ''}${selfClosing ? '/>' : '>'}`;
@@ -203,15 +205,16 @@ export function sanitizeMermaidSVG(rawSvg) {
         }
         for (const attr of Array.from(el.attributes || [])) {
           const lower = attr.name.toLowerCase();
-          if (lower.startsWith('on') || lower === 'srcdoc' || lower === 'formaction' || lower === 'ping' || lower === 'autofocus') {
+          const local = (attr.localName || lower.split(':').pop() || lower).toLowerCase();
+          if (lower.startsWith('on') || local.startsWith('on') || local === 'srcdoc' || local === 'formaction' || local === 'ping' || local === 'autofocus') {
             el.removeAttribute(attr.name);
             continue;
           }
-          if (lower === 'href' || lower === 'xlink:href' || lower === 'src') {
+          if (local === 'href' || local === 'src') {
             if (!isSafeSvgFragmentRef(attr.value)) el.removeAttribute(attr.name);
             continue;
           }
-          if (lower === 'style') {
+          if (local === 'style') {
             el.setAttribute('style', cleanSvgStyleText(attr.value));
           }
         }
@@ -225,8 +228,8 @@ export function sanitizeMermaidSVG(rawSvg) {
   return sanitizeSvgStringFallback(src);
 }
 
-// Suffix internal SVG IDs and #fragment references so enlarged modal clones
-// never collide with inline diagram marker/gradient/clipPath IDs.
+// Suffix internal SVG IDs, scoped <style> #id selectors, and #fragment references
+// so enlarged modal clones preserve Mermaid styles without colliding with inline IDs.
 export function namespaceMermaidSVGIds(svg, suffix) {
   const clean = sanitizeMermaidSVG(svg);
   if (!clean || !suffix) return clean;
@@ -234,7 +237,11 @@ export function namespaceMermaidSVGIds(svg, suffix) {
   for (const m of clean.matchAll(/\bid="([A-Za-z0-9_.:-]+)"/g)) ids.add(m[1]);
   if (!ids.size) return clean;
   return clean
+    .replace(/(<style(?=[\s>])[^>]*>)([\s\S]*?)(<\/style\s*>)/gi, (_, open, css, close) => {
+      const nextCss = css.replace(/(^|[^A-Za-z0-9_.:-])#([A-Za-z0-9_.:-]+)(?![A-Za-z0-9_.:-])/g, (m, pre, id) => (ids.has(id) ? `${pre}#${id}-${suffix}` : m));
+      return `${open}${nextCss}${close}`;
+    })
     .replace(/\bid="([A-Za-z0-9_.:-]+)"/g, (full, id) => (ids.has(id) ? `id="${id}-${suffix}"` : full))
     .replace(/url\((['"]?)#([A-Za-z0-9_.:-]+)\1\)/g, (full, q, id) => (ids.has(id) ? `url(${q}#${id}-${suffix}${q})` : full))
-    .replace(/\b(href|xlink:href)="#([A-Za-z0-9_.:-]+)"/g, (full, attr, id) => (ids.has(id) ? `${attr}="#${id}-${suffix}"` : full));
+    .replace(/\b((?:[A-Za-z_:][\w:.-]*:)?href)="#([A-Za-z0-9_.:-]+)"/gi, (full, attr, id) => (ids.has(id) ? `${attr}="#${id}-${suffix}"` : full));
 }

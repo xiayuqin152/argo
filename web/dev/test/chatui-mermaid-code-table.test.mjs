@@ -62,7 +62,7 @@ test('resolveTableColumnAlignments honors explicit GFM alignment first and auto-
 });
 
 test('sanitizeMermaidSVG strips scripts, slash-delimited handlers, foreignObject/links, unsafe hrefs, and trailing HTML while preserving internal #fragment refs', () => {
-  const dirty = '<svg/onload=evil() viewBox="0 0 100 50"><defs><marker id="m1"></marker></defs><script >alert(1)</script ><foreignObject><iframe src="https://evil.example"></iframe></foreignObject><a href="&#106;avascript:alert(2)"><rect width="10" height="10" onclick=bad() style="position:fixed;fill:red"/></a><use href="#m1"/><use href="data:image/svg+xml;base64,PHN2Zz4="/></svg>';
+  const dirty = '<svg/onload=evil() xmlns:x="http://www.w3.org/1999/xlink" viewBox="0 0 100 50"><defs><marker id="m1"></marker></defs><script >alert(1)</script ><foreignObject><iframe src="https://evil.example"></iframe></foreignObject><a href="&#106;avascript:alert(2)"><rect title="a>b" width="10" height="10" onclick=bad() style="position:fixed;fill:red"/></a><use href="#m1"/><use x:href="javascript:alert(3)"/><use href="data:image/svg+xml;base64,PHN2Zz4="/></svg>';
   const clean = sanitizeMermaidSVG(dirty);
   assert.ok(clean.startsWith('<svg'));
   assert.doesNotMatch(clean, /<script|<foreignObject|<iframe|<a\b/i);
@@ -73,8 +73,10 @@ test('sanitizeMermaidSVG strips scripts, slash-delimited handlers, foreignObject
   // Trailing HTML after </svg> is rejected outright.
   assert.equal(sanitizeMermaidSVG('<svg></svg><img src=x onerror=alert(1)>'), '');
 
-  // namespaceMermaidSVGIds suffixes internal IDs and url(#...)/href="#..." references together.
-  const ns = namespaceMermaidSVGIds('<svg><defs><marker id="arr"></marker></defs><path marker-end="url(#arr)"/><use href="#arr"/></svg>', 'zoom-1');
+  // namespaceMermaidSVGIds suffixes root/internal IDs, scoped <style> #id selectors, and url(#...)/href="#..." refs together.
+  const ns = namespaceMermaidSVGIds('<svg id="argo-chat-mmd-1"><style>#argo-chat-mmd-1 .node rect{fill:#112233;}</style><defs><marker id="arr"></marker></defs><path marker-end="url(#arr)"/><use href="#arr"/></svg>', 'zoom-1');
+  assert.match(ns, /id="argo-chat-mmd-1-zoom-1"/);
+  assert.match(ns, /#argo-chat-mmd-1-zoom-1 \.node rect/);
   assert.match(ns, /id="arr-zoom-1"/);
   assert.match(ns, /url\(#arr-zoom-1\)/);
   assert.match(ns, /href="#arr-zoom-1"/);
