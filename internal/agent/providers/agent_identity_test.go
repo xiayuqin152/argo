@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -289,5 +290,17 @@ func TestVerifyAgentRunCaller(t *testing.T) {
 			t.Fatalf("orphaned double-forked process %d was accepted", orphanPID)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestIsOrphanedParentFailClosed(t *testing.T) {
+	if !IsOrphanedParent(0) || !IsOrphanedParent(1) {
+		t.Fatal("init/non-positive parent must be treated as orphaned")
+	}
+	if !IsOrphanedParent(math.MaxInt32) {
+		t.Fatal("unreadable/missing parent must fail closed as orphaned")
+	}
+	if IsOrphanedParent(os.Getpid()) {
+		t.Fatalf("live test process %d unexpectedly marked orphaned", os.Getpid())
 	}
 }

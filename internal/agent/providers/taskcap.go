@@ -1256,14 +1256,15 @@ func isOrphanedChain(ancestors []procid.Info) bool {
 }
 
 // IsOrphanedParent reports whether parent is init (PID <= 1), a systemd --user
-// subreaper, or a shell reparented directly under systemd --user.
+// subreaper, a shell reparented directly under systemd --user, or an unreadable
+// parent chain (fail-closed, matching isOrphanedChain).
 func IsOrphanedParent(parent int) bool {
 	if parent <= 1 {
 		return true
 	}
 	ancestors, err := callerAncestors(parent)
 	if err != nil {
-		return false
+		return true
 	}
 	if len(ancestors) == 0 {
 		return true

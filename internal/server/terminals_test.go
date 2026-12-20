@@ -686,6 +686,9 @@ func TestAgentEventsDoNotRepeatAnUnchangedRevision(t *testing.T) {
 	if term.Agent == nil {
 		t.Fatalf("agent: %+v", term)
 	}
+	waitExec(t, e, term.ID)
+	cardOf(t, e, id, term.Agent.Run)
+	passes := e.s.agents.pollPasses.Load()
 	events, _, err := e.dial("/api/agents/events?ws="+id, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -696,6 +699,13 @@ func TestAgentEventsDoNotRepeatAnUnchangedRevision(t *testing.T) {
 	if first.Run != term.Agent.Run || first.Revision == "" {
 		t.Fatalf("initial event: %+v", first)
 	}
+	// Let the initial poll cycle seed its last map (and deduplicate against the
+	// initial snapshot) before injecting synthetic revisions; otherwise under
+	// CPU load the initial poll pass can publish the real on-disk revision
+	// after the subscriber already advanced to "next-revision".
+	eventually(t, "agent poll initial pass", func() bool {
+		return e.s.agents.pollPasses.Load() > passes
+	})
 	// The wire does not carry the launch. A poll for the same launch
 	// must not repeat the snapshot, even if it races with subscription.
 	m, err := e.s.agents.manifest(first.Run)
