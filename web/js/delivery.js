@@ -21,7 +21,8 @@ import { whenText } from './time-text.js';
 import { api, writesPaused } from './api.js';
 import { LINK_WAIT_MS, newAttemptID } from './link.js';
 import { app, hostIdentity } from './state.js';
-import { activeHostID, HostScopedMap, resourceKey } from './host-client.js';
+import { CAP, hasCap } from './caps.js';
+import { activeHostID, hostDirectory, HostScopedMap, resourceKey } from './host-client.js';
 import { modal, toast, toastError, contextMenu, promptDialog, confirmDialog } from './ui.js';
 import { quotaResetAt, coldSend } from './usage.js';
 import { register, shortcutOf } from './commands.js';
@@ -127,7 +128,8 @@ export async function deliver({ terminal, run, ctx, text, images = [], submit = 
     // Check the caller now and again in the queued callback immediately before its HTTP write.
     if (!valid() || activeHostID() !== hostID) return { ok: false, notSent: true, error: '已取消', terminal: t.terminal, run: null, name };
     const payload = textBody ? M.directPayload(textBody, { agent: true }) : '';
-    const sent = manual ? await quickSend(t.terminal, payload, submit, { hostID, target, ...(imageList.length ? { images: imageList } : {}), attempt, waitLink, onDispatch: dispatch, valid: () => valid() && activeHostID() === hostID }) : null;
+    const sent = manual ? await quickSend(t.terminal, payload, submit, { hostID, target, ...(source ? { source } : {}), ...(imageList.length ? { images: imageList } : {}), attempt, waitLink, onDispatch: dispatch, valid: () => valid() && activeHostID() === hostID }) : null;
+    const sentMsg = sent?.message ? M.normalizeDeliveryError(sent.message, source) : '';
     const plainText = imageList.length ? (textBody ? `${imageList.join(' ')} ${textBody}` : imageList.join(' ')) : textBody;
     let plainCancelled = false;
     const plainValid = () => {
@@ -139,9 +141,9 @@ export async function deliver({ terminal, run, ctx, text, images = [], submit = 
     const cancelled = manual ? !!sent?.cancelled : plainCancelled;
     const unknown = manual ? M.isDeliveryUnknown(sent) : (!ok && !plainCancelled);
     if (unknown && notify) toast(M.UNKNOWN_DELIVERY_MESSAGE, 'warn');
-    else if (!ok && sent?.message && notify) toast(sent.message, 'warn');
+    else if (!ok && sentMsg && notify) toast(sentMsg, 'warn');
     if (ok && focus && valid() && activeHostID() === hostID) focusTerminal(t.terminal);
-    return { ok: ok || unknown, delivered: ok, queued: false, unknown, notSent: manual ? !!sent?.notSent : plainCancelled, status: sent?.status, code: sent?.code, attempt, hostID, target, error: unknown ? '' : cancelled ? '已取消' : sent?.message || '', note: sent?.message || '', ...(cancelled ? { cancelled: true } : {}), terminal: t.terminal, run: null, name };
+    return { ok: ok || unknown, delivered: ok, queued: false, unknown, notSent: manual ? !!sent?.notSent : plainCancelled, status: sent?.status, code: sent?.code, attempt, hostID, target, error: unknown ? '' : cancelled ? '已取消' : sentMsg, note: sentMsg, ...(cancelled ? { cancelled: true } : {}), terminal: t.terminal, run: null, name };
   }
   // FT34-04: an Agent handed to a fork asks once before taking a message.
   const name = agentName(t.run);
@@ -1386,7 +1388,12 @@ function composer(p, compact) {
   function syncGhostProbe(card = app.agents.get(run)) {
     const curEngine = p.agent?.engine || engine;
     const hasHistory = !!(card?.state === 'done' || card?.state === 'seen' || card?.state === 'unread-done' || card?.lastReply || card?.reply);
+    const hasSuggestionCap = typeof hasCap !== 'function'
+      || (!p?.hostID || p.hostID === activeHostID()
+        ? hasCap(CAP.terminalSuggestion)
+        : !!hostDirectory?.()?.get?.(p.hostID)?.capabilities?.includes(CAP.terminalSuggestion));
     const eligible = el.isConnected !== false && agentActive() && !ghostUnsupported && !state.sending
+      && hasSuggestionCap
       && (typeof document === 'undefined' || !document.hidden)
       && typeof hostApi?.terminalSuggestion === 'function'
       && (curEngine === 'claude' || curEngine === 'codex')

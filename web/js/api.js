@@ -678,11 +678,11 @@ export function createApi(hostClient) {
   // Text the page writes on its own (writeTo). loomd refuses it for an Agent
   // terminal: messages to an Agent go through deliver (BG196-03).
   terminalWrite: (id, data, { signal = null, ...opts } = {}) => req('POST', `/api/terminals/${enc(id)}/input`, { data, program: true }, { ...opts, signal }),
-  terminalQuick: async (id, data, submit, { target, images, ...opts } = {}) => {
-    const receipt = await req('POST', `/api/terminals/${enc(id)}/input`, { data, ...(images?.length ? { images } : {}), submit, guard: true, ...(target ? { target } : {}) }, opts);
+  terminalQuick: async (id, data, submit, { target, images, source, ...opts } = {}) => {
+    const receipt = await req('POST', `/api/terminals/${enc(id)}/input`, { data, ...(images?.length ? { images } : {}), submit, guard: true, ...(target ? { target } : {}), ...(source ? { source } : {}) }, opts);
     if (receipt?.ok !== true) throw Object.assign(new ApiError(200, '未收到有效投递回执', null), { mayHaveBeenDelivered: true });
     return receipt;
-  }, // opts: {attempt, waitLink, signal, target, images}
+  }, // opts: {attempt, waitLink, signal, target, images, source}
   // 「现在压缩」 of a hand-started Claude Code / Codex: loomd re-checks idle, context, input box and dialog (409 + reason).
   compactTerminal: (id) => req('POST', `/api/terminals/${enc(id)}/compact`, {}),
   profiles: ({ rescan = false } = {}) => req('GET', rescan ? '/api/agents/profiles?rescan=1' : '/api/agents/profiles'),

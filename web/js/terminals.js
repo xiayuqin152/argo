@@ -31,7 +31,7 @@ import { cachedProfiles, refreshProfiles } from './profiles-cache.js';
 import { closePaneText, closeTabText, closeNeedsConfirm, queueNote } from './close-text.js';
 import { earlyEnd, endReason } from './end-reason-model.js';
 import { api, apiFor, LiveSocket, ApiError, REQUEST_TIMEOUT_MS, terminalIoPath } from './api.js';
-import { activeHostID, clientFor, HostScopedMap, HostScopedSet, resourceKey, sameHostID } from './host-client.js';
+import { activeHostID, clientFor, hostDirectory, HostScopedMap, HostScopedSet, resourceKey, sameHostID } from './host-client.js';
 import { activeSlot, storageSlot } from './host-storage.js';
 import { CHAT_WIDTHS, CHAT_SIZES } from './appearance-model.js';
 import { app, saveUi, saveUiNow, ctxUi, saveSettings, focusRef, stillFocused, hostFocused } from './state.js';
@@ -1175,10 +1175,12 @@ class TerminalPane {
       // still owned by xterm for non-link areas.
       if (this.suppressMouseReports && isXtermMouseReport(d)) return;
       // Keep the underlying CLI focused while its Chat view or quick-composer
-      // owns focus inside this pane so DECSET 1004 FocusOut does not abort
-      // post-turn prompt suggestions.
+      // owns focus inside this pane ONLY on hosts that advertise
+      // terminal.suggestion (older ptyd builds cannot classify reverse-video
+      // first-cell dim placeholders when terminalFocus stays true).
       if (d === '\x1b[O' && (typeof document === 'undefined' || !document.hidden)
-        && (this.chat?.active || this.el?.querySelector?.('.dq-composer') || (typeof document !== 'undefined' && this.el?.contains?.(document.activeElement)))) {
+        && (this.chat?.active || this.el?.querySelector?.('.dq-composer') || (typeof document !== 'undefined' && this.el?.contains?.(document.activeElement)))
+        && this.supportsSuggestionFocus()) {
         if (this.focusOutSent) this.restoreTerminalFocusReport();
         return;
       }
@@ -1443,7 +1445,14 @@ class TerminalPane {
     if (user && this.agent && !isXtermMouseReport(d) && inputHold?.(this, d)) return;
     this.userInput(d, user, source);
   }
+  supportsSuggestionFocus() {
+    if (typeof hasCap !== 'function' || !CAP?.terminalSuggestion) return true;
+    return !this.hostID || this.hostID === activeHostID()
+      ? hasCap(CAP.terminalSuggestion)
+      : !!hostDirectory?.()?.get?.(this.hostID)?.capabilities?.includes(CAP.terminalSuggestion);
+  }
   restoreTerminalFocusReport() {
+    if (!this.supportsSuggestionFocus()) return;
     if (!this.focusOutSent || !this.info?.alive) return;
     // Wait until the xterm instance exists and replay has completed before clearing focusOutSent.
     if (!this.term || this.syncing) return;

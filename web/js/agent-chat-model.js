@@ -468,7 +468,7 @@ function sameReceiptIdentity(a, b) {
 function receiptEligible(it, identity, source) {
   if (!it || typeof it !== 'object') return false;
   if (it.failed || it.notSent === true || it.unknown === true) return false;
-  if (it.kind === 'sending' || it.kind === 'failed' || it.kind === 'unknown' || it.kind === 'pasted') return false;
+  if (it.kind === 'sending' || it.kind === 'local-queued' || it.kind === 'failed' || it.kind === 'unknown' || it.kind === 'pasted') return false;
   if (it.kind === 'queued' && !it.queueDelivered) return false;
   if (!it.kind && !it.status) return false;
   if (!sameReceiptIdentity(it.context?.identity, identity)) return false;

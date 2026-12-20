@@ -63,7 +63,7 @@ test('fixed capabilities only gate features introduced across independent host u
   const constant = [...pageGates().names].filter((n) => always.has(n));
   // The local page can be newer than the paired host. Older hosts
   // poll native chat logs, preview files and show tasks for one exact run.
-  assert.deepEqual(constant.sort(), ['chat.changes', 'files.source', 'tasks.scoped-history', 'terminal.dialog']);
+  assert.deepEqual(constant.sort(), ['chat.changes', 'files.source', 'tasks.scoped-history', 'terminal.dialog', 'terminal.suggestion']);
 });
 
 test('every gated name is reported by some argo code path', () => {

@@ -8,6 +8,7 @@
 |-|-|-|
 | `chat.changes` | 只有可见且正在跟随最新记录的会话订阅文件变化，旧版主机沿用定时读取 | 当前终端的原生会话记录 |
 | `terminal.dialog` | 会话模式可读取并直接确认终端画面上的 Claude Yes/No 选项菜单 | 终端画面指纹与按键序号校验 |
+| `terminal.suggestion` | 会话模式可读取回合结束后的推荐回复（`Tab` / `→` 一键填入）并保持焦点态提示词绘制 | `GET /api/terminals/{id}/suggestion` 与首字符反显属性识别 |
 | `tasks.scoped-history` | 会话右栏可以查看已接续的任务、历史分页与执行轮次。旧版主机沿用单次会话范围 | 主机的后台任务记录 |
 | `files.source` | 代码区的大纲、定义、符号和引用导航。旧版远程服务仍可浏览和保存文件 | 主机的源码索引 |
 | `ext` / `ext.tracker` | 字节内部适配（web/docs/ext.md） | ext（开关打开时注册） |
