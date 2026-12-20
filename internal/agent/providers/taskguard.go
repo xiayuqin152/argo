@@ -151,7 +151,7 @@ func taskGuard(w *TaskWorktree) TaskGuard {
 	ctx, cancel := context.WithTimeout(context.Background(), guardTimeout)
 	defer cancel()
 	runIn := func(dir string, args ...string) (string, error) {
-		out, err := gitx.Run(ctx, dir, nil, append([]string{"-c", "core.quotePath=false"}, args...)...)
+		out, err := gitx.Run(ctx, dir, nil, gitx.WithoutHooks(append([]string{"-c", "core.quotePath=false"}, args...)...)...)
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("扫描超过 %s，没有扫完", guardTimeout)
 		}

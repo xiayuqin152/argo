@@ -179,7 +179,7 @@ func digestCommand(args []string) error {
 	if *days > 31 {
 		return usageError(errors.New("--days 必须在 1–31 之间"))
 	}
-	if err := requireOperatorCLI("argo digest", true, "每日复盘聚合全机跨工作区数据，仅允许用户交互终端直接执行"); err != nil {
+	if err := requireOperatorCLIWithTargets("argo digest", true, "每日复盘聚合全机跨工作区数据，仅允许用户交互终端直接执行", *tokenFile); err != nil {
 		return err
 	}
 	loc, err := serverZone(*port, *tokenFile)
@@ -249,7 +249,7 @@ func digestSend(args []string) error {
 	if *days > 31 {
 		return usageError(errors.New("--days 必须在 1–31 之间"))
 	}
-	if err := requireOperatorCLI("argo digest send", true, "外发每日复盘通知属于 write-global，仅允许用户交互终端直接执行"); err != nil {
+	if err := requireOperatorCLIWithTargets("argo digest send", true, "外发每日复盘通知属于 write-global，仅允许用户交互终端直接执行", *tokenFile); err != nil {
 		return err
 	}
 	loc, err := serverZone(*port, *tokenFile)

@@ -341,10 +341,15 @@ func ConfirmTaskCheck(id, command, executable string) (TaskMeta, error) {
 				return err
 			}
 			defer log.Close()
+			resolvedExe, err := resolveExecutableForCaller(executable, drainCaller)
+			if err != nil {
+				return err
+			}
 			now := time.Now().UTC()
 			t.CheckSpec.ConfirmedAt, t.Check = &now, nil // a retry drops the interrupted claim
-			runner := exec.Command(executable, "task", "_check", t.ID)
+			runner := exec.Command(resolvedExe, "task", "_check", t.ID)
 			runner.Env = detachedTaskRunnerEnvForCaller(os.Environ(), drainCaller)
+			inScopeForCaller(runner, runnerScopeUnit("check-"+t.ID), drainCaller)
 			runner.Dir = t.Workdir
 			runner.Stdout, runner.Stderr = log, log
 			runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -405,7 +410,7 @@ func RunConfirmedCheck(id string) error {
 	}
 	// Tasks for this checkout waited for the check (QueueCheck).
 	defer func() {
-		if err := DrainQueue(); err != nil {
+		if err := drainQueueAfterRunner(t); err != nil {
 			fmt.Fprintln(os.Stderr, "argo task: drain queue:", err)
 		}
 	}()

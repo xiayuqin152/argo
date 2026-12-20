@@ -44,7 +44,7 @@ var (
 	taskMethodsMu sync.RWMutex
 	taskMethods   = map[string]bool{
 		"ui.open": true, "ui.diff": true, "ui.changed": true, "ui.notify": true, "ui.status": true, "ui.preview": true,
-		"review.list": true, "review.open": true, "task.stuck": true, "task.wake-queue": true, "index.def": true, "index.symbols": true,
+		"review.list": true, "review.open": true, "task.stuck": true, "task.wake-queue": true, "task.upstream-gate": true, "index.def": true, "index.symbols": true,
 		// M4: read-only; a task below full autonomy may learn what a removal
 		// would lose, but the removal itself is not a control method.
 		"worktree.protection": true,
@@ -278,14 +278,15 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	agentContinue := req.Method == "agent.continue"
 	taskStuckCall := req.Method == "task.stuck"
 	taskWakeQueueCall := req.Method == "task.wake-queue"
+	taskUpstreamGateCall := req.Method == "task.upstream-gate"
 	worktreeProtectCall := req.Method == "worktree.protection"
-	recoverPeer := cli || uiCall || promote || reviewCall || indexCall || browserCall || agentContinue || taskStuckCall || taskWakeQueueCall || worktreeProtectCall
+	recoverPeer := cli || uiCall || promote || reviewCall || indexCall || browserCall || agentContinue || taskStuckCall || taskWakeQueueCall || taskUpstreamGateCall || worktreeProtectCall
 	claimedTask := req.Task
 	ownedTask := false
 	var target struct{ Method, Path string }
 	reportRead := req.Method == "cli.request" && json.Unmarshal(req.Params, &target) == nil && isTaskReportComparison(target.Method, target.Path)
-	readOnlyCap := reportRead || req.Method == "ui.terminal.diagnostics" || taskStuckCall || taskWakeQueueCall || worktreeProtectCall
-	needCaller := cli || uiCall || reviewCall || indexCall || browserCall || agentContinue || taskStuckCall || taskWakeQueueCall || worktreeProtectCall || strings.HasPrefix(req.Method, "terminal.")
+	readOnlyCap := reportRead || req.Method == "ui.terminal.diagnostics" || taskStuckCall || taskWakeQueueCall || taskUpstreamGateCall || worktreeProtectCall
+	needCaller := cli || uiCall || reviewCall || indexCall || browserCall || agentContinue || taskStuckCall || taskWakeQueueCall || taskUpstreamGateCall || worktreeProtectCall || strings.HasPrefix(req.Method, "terminal.")
 	var peerTask providers.TaskPeerCap
 	if needCaller {
 		peerTask = providers.ResolveTaskPeer(peer, claimedTask, readOnlyCap)
@@ -337,7 +338,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		if scope.agent {
 			req.Agent = true
 		}
-		if req.Run == "" && !ownedTask && !scope.user && (req.Task == "" || reviewCall || indexCall || uiCall || browserCall || agentContinue || taskStuckCall || taskWakeQueueCall || worktreeProtectCall) {
+		if req.Run == "" && !ownedTask && !scope.user && (req.Task == "" || reviewCall || indexCall || uiCall || browserCall || agentContinue || taskStuckCall || taskWakeQueueCall || taskUpstreamGateCall || worktreeProtectCall) {
 			// An Agent can unset LOOM_RUN_ID. Recover the live wrapper from the
 			// connecting process as a fallback when no scope is available.
 			peerRunChecked = true
@@ -531,11 +532,11 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	// Only a successful caller and capability check can authorize skipping
 	// the terminal creation check. A broken record can hide the owner.
 	req.TaskUnowned = needCaller && !ownedTask && req.Task == ""
-	if (taskStuckCall || taskWakeQueueCall || worktreeProtectCall || reviewCall || indexCall) && !ownedTask {
+	if (taskStuckCall || taskWakeQueueCall || taskUpstreamGateCall || worktreeProtectCall || reviewCall || indexCall) && !ownedTask {
 		// Only a peer proven to belong to a task may scope task.stuck,
-		// task.wake-queue, worktree.protection, review.*, or index.* via
-		// req.Task; an unverified LOOM_TASK_ID env var must never grant that
-		// task's workspace or team scope.
+		// task.wake-queue, task.upstream-gate, worktree.protection, review.*,
+		// or index.* via req.Task; an unverified LOOM_TASK_ID env var must
+		// never grant that task's workspace or team scope.
 		req.Task = ""
 	}
 	return nil

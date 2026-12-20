@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,60 @@ import (
 
 func TestMain(m *testing.M) {
 	IgnoreOuterTermScopeForTest()
+	extraEnclosingWakerEnvKeys = []string{
+		"LOOM_TASK_TEST_RUNNER",
+		"TASK_TEST_EXECUTABLE",
+		"LOOM_TASK_TEST_LOAD",
+		"LOOM_TASK_TEST_USAGE",
+		"LOOM_TASK_TEST_AUTO_BACKOFF",
+		"LOOM_TASK_TEST_SLOW_DRAIN",
+		"LOOM_TASK_TEST_MUTATION_FAULT",
+		"LOOM_TEST_HOME",
+		"LOOM_TEST_TOOLS",
+		"LOOM_TEST_CLIS",
+		"LOOM_TEST_TASK_RETRY_BASE",
+	}
+	testFallbackRunnerEnvHook = func(environ []string, env []string) []string {
+		if lookupEnvValue(environ, "LOOM_TASK_TEST_RUNNER") != "1" {
+			return env
+		}
+		mainHome := lookupEnvValue(environ, "LOOM_TEST_HOME")
+		if mainHome == "" || !filepath.IsAbs(mainHome) {
+			return env
+		}
+		canonMain := canonicalPath(mainHome)
+		inRoot := func(root, p string) bool {
+			if p == "" || !filepath.IsAbs(p) {
+				return false
+			}
+			rel, err := filepath.Rel(root, canonicalPath(p))
+			return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+		}
+		for _, key := range []string{"XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"} {
+			if lookupEnvValue(env, key) != "" {
+				continue
+			}
+			if val := lookupEnvValue(environ, key); inRoot(canonMain, val) {
+				env = append(env, key+"="+val)
+			}
+		}
+		if rawPath := lookupEnvValue(environ, "PATH"); rawPath != "" {
+			canonTmp := canonicalPath(os.TempDir())
+			parts := filepath.SplitList(rawPath)
+			allPrivate := len(parts) > 0
+			for _, d := range parts {
+				if !inRoot(canonTmp, d) {
+					allPrivate = false
+					break
+				}
+			}
+			if allPrivate {
+				env = stripEnvKey(env, "PATH")
+				env = append(env, "PATH="+rawPath)
+			}
+		}
+		return env
+	}
 	if len(os.Args) > 1 && os.Args[1] == taskGroupAnchorArg {
 		if dir := os.Getenv("LOOM_TEST_OWNER_ANCHOR_WAIT"); dir != "" {
 			if err := os.WriteFile(dir+"/anchor-ready", nil, 0600); err != nil {
