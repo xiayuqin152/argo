@@ -377,15 +377,37 @@ func (s *Server) peekManualScreen(info ptyd.Info) (ptyd.Screen, bool) {
 }
 
 // Tests can supply a synthetic screen for both requests and background reads.
-var resumeScreen func(*Server, string) (ptyd.Screen, error)
+var (
+	resumeScreenMu sync.RWMutex
+	resumeScreen   func(*Server, string) (ptyd.Screen, error)
+)
+
+func currentResumeScreen() func(*Server, string) (ptyd.Screen, error) {
+	resumeScreenMu.RLock()
+	fn := resumeScreen
+	resumeScreenMu.RUnlock()
+	return fn
+}
+
+func swapResumeScreen(fn func(*Server, string) (ptyd.Screen, error)) func() {
+	resumeScreenMu.Lock()
+	prev := resumeScreen
+	resumeScreen = fn
+	resumeScreenMu.Unlock()
+	return func() {
+		resumeScreenMu.Lock()
+		resumeScreen = prev
+		resumeScreenMu.Unlock()
+	}
+}
 
 func (s *Server) screen(id string) (ptyd.Screen, error) {
 	return s.screenContext(context.Background(), id)
 }
 
 func (s *Server) screenContext(ctx context.Context, id string) (ptyd.Screen, error) {
-	if resumeScreen != nil {
-		return resumeScreen(s, id)
+	if fn := currentResumeScreen(); fn != nil {
+		return fn(s, id)
 	}
 	return s.PTY.ScreenContext(ctx, id)
 }

@@ -153,10 +153,10 @@ func TestQueueCancelReacquiringPastedHead(t *testing.T) {
 	appendQueueTranscript(t, m.Transcript, queuePromptRecords(it.Text, "typed", time.Time{}))
 	started, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		once.Do(func() { close(started); <-release })
 		return ptyd.Screen{Lines: []string{"› ", "", "  ? for shortcuts"}, CursorX: 2}, nil
-	}
+	}))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	mux := http.NewServeMux()
@@ -205,16 +205,16 @@ func TestQueueWithdrawDuringPasteScan(t *testing.T) {
 	appendQueueTranscript(t, m.Transcript, queuePromptRecords("same", "manual", time.Time{}))
 	mux := http.NewServeMux()
 	s.registerQueue(mux)
-	idle := resumeScreen
+	idle := currentResumeScreen()
 	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var scanning atomic.Bool
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		if scanning.CompareAndSwap(false, true) {
 			close(started)
 			<-release
 		}
 		return idle(s, id)
-	}
+	}))
 	var n int
 	go func() {
 		defer close(done)
@@ -248,7 +248,7 @@ func TestQueueInterruptReceipt(t *testing.T) {
 			s, m, _, writes := queueScopeFixture(t)
 			s.ctx = t.Context()
 			(&codexAgent{e: &env{t: t}, transcript: m.Transcript}).working()
-			idle, send := resumeScreen, queueWriteAgentInput
+			idle, send := currentResumeScreen(), queueWriteAgentInput
 			stubScreen(t, ptyd.Screen{Lines: []string{"Working (esc to interrupt)"}}, nil)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -263,7 +263,7 @@ func TestQueueInterruptReceipt(t *testing.T) {
 				}
 				switch stage {
 				case "idle-before-esc":
-					resumeScreen = idle
+					swapResumeScreen(idle)
 				case "question-before-esc":
 					(&codexAgent{e: &env{t: t}, transcript: m.Transcript}).askSync()
 				}
@@ -277,19 +277,19 @@ func TestQueueInterruptReceipt(t *testing.T) {
 				if stage == "lost-esc" {
 					return errAgentInputUnknown
 				}
-				resumeScreen = idle
+				swapResumeScreen(idle)
 				appendQueueTranscript(t, m.Transcript, queueTurnRecord("turn_aborted", "t1"))
 				if stage == "accepted" {
 					// Esc landed. A retry during the unlocked wait must see the
 					// in-flight claim and leave the follow-up to the first writer.
-					resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
-						resumeScreen = idle
+					swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
+						swapResumeScreen(idle)
 						wait, stop := context.WithTimeout(t.Context(), time.Second)
 						defer stop()
 						replay, err := s.deliverContext(wait, m.ID, "follow", opt)
 						observed = err == nil && !replay.Delivered && replay.Item != nil && replay.Item.DeliveryUnknown != ""
 						return idle(s, id)
-					}
+					})
 				}
 				if stage == "new-turn" {
 					appendQueueTranscript(t, m.Transcript, queueTurnRecord("task_started", "t2"))

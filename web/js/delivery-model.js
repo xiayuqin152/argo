@@ -108,6 +108,13 @@ export function resolveTarget(want, { terms, agents, pick }) {
 export const queueLabel = (n, history = 0, error = '') => [n > 0 ? `排队 ${n} 条` : '', history > 0 ? `交接 ${history} 条` : '', error ? '历史读取异常' : ''].filter(Boolean).join(' · ');
 export const nativeLabel = (it) => it?.native?.state === 'accepted' ? 'Codex 已接收' : '接收结果未知';
 export const UNKNOWN_DELIVERY_MESSAGE = '接收结果未知 · 请查看原会话';
+// Normalize refusal copy from older daemons that phrased all /input guard errors
+// as quick-command refusals when the caller was actually ChatUI or composer.
+export function normalizeDeliveryError(message, source = '') {
+  const s = typeof message === 'string' ? message : '';
+  if (!s || !source || source === 'quick-command') return s;
+  return s.replaceAll('常用命令没有发送', '消息没有发送');
+}
 // Both raw queue receipts and deliver() results use this classification.
 // Native handoff receipts retain their own accepted/unknown semantics.
 export const isDeliveryUnknown = (res) => !res?.item?.native && !!(res?.unknown || res?.item?.deliveryUnknown || res?.mayHaveBeenDelivered || res?.ok === false && !res.notSent);

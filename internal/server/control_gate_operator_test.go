@@ -407,7 +407,7 @@ func TestControlGateGatewayOperatorEnforcement(t *testing.T) {
 		_ = os.RemoveAll(d)
 	}
 
-	// 7. Reparented cgroup scopes fail closed on operator gateway methods, stay allowed on read-only ones.
+	// 7. Reparented unresolved cgroup scopes fail closed on all non-taskMethods (including operator and read-only gateway methods).
 	origScope := scopeMembers
 	t.Cleanup(func() { scopeMembers = origScope })
 	for _, unit := range []string{"argo-runner-task2.scope", "argo-term-stale2.scope"} {
@@ -421,10 +421,7 @@ func TestControlGateGatewayOperatorEnforcement(t *testing.T) {
 			assertDenied(t, peer, control.Request{}, tc, "Agent 终端不能直接执行 "+tc.method)
 		}
 		for _, tc := range readOnlyCases {
-			req := control.Request{Method: tc.method, Params: tc.params}
-			if err := e.s.ControlGate(peer, &req); err != nil {
-				t.Fatalf("scope %s refused on read-only %s: %v", unit, tc.name, err)
-			}
+			assertDenied(t, peer, control.Request{}, tc, "未核实 scope")
 		}
 	}
 	scopeMembers = origScope

@@ -1,0 +1,247 @@
+// Pure, Node-testable helpers for ChatUI code blocks, unified diffs, Mermaid
+// SVG sanitization, and Markdown table alignment / summary-row detection.
+import { numericColumns } from './table-model.js';
+
+const DIFF_LANGS = new Set(['diff', 'patch', 'udiff', 'git-diff']);
+
+export function isDiffLanguage(lang) {
+  return DIFF_LANGS.has(String(lang || '').trim().toLowerCase());
+}
+
+export function isMermaidLanguage(lang) {
+  return String(lang || '').trim().toLowerCase() === 'mermaid';
+}
+
+// Classifies each line of a unified diff / patch block:
+//   'meta' -> diff --git, index, --- a/..., +++ b/..., similarity, rename
+//   'hunk' -> @@ -l,s +l,s @@
+//   'add'  -> +... (excluding +++ header)
+//   'del'  -> -... (excluding --- header)
+//   'ctx'  -> unchanged context line
+export function parseDiffLines(text) {
+  const lines = String(text ?? '').split('\n');
+  return lines.map((line) => {
+    if (/^(?:diff --git\b|index [0-9a-f]+\.\.[0-9a-f]+|---\s|\+\+\+\s|new file mode\b|deleted file mode\b|similarity index\b|rename (?:from|to)\b)/i.test(line)) {
+      return { kind: 'meta', text: line };
+    }
+    if (/^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/.test(line)) {
+      return { kind: 'hunk', text: line };
+    }
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      return { kind: 'add', text: line };
+    }
+    if (line.startsWith('-') && !line.startsWith('---')) {
+      return { kind: 'del', text: line };
+    }
+    return { kind: 'ctx', text: line };
+  });
+}
+
+// Parses the GFM separator line (line 2 of table.source) into per-column
+// explicit alignments: 'left' | 'center' | 'right' | '' (unspecified).
+export function parseTableRuleAlignments(source) {
+  const lines = String(source || '').split('\n');
+  if (lines.length < 2) return [];
+  let rule = lines[1].trim();
+  if (rule.startsWith('|')) rule = rule.slice(1);
+  if (rule.endsWith('|') && !rule.endsWith('\\|')) rule = rule.slice(0, -1);
+  return rule.split('|').map((raw) => {
+    const c = raw.trim();
+    const left = c.startsWith(':');
+    const right = c.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    if (left) return 'left';
+    return '';
+  });
+}
+
+// Author's explicit GFM alignment wins; unspecified columns auto-right-align
+// only when all non-placeholder data cells are unambiguous numbers/units.
+export function resolveTableColumnAlignments(table) {
+  if (!table?.head?.length) return [];
+  const explicit = parseTableRuleAlignments(table.source);
+  const numeric = numericColumns(table);
+  return table.head.map((_, i) => {
+    const exp = explicit[i] || '';
+    if (exp) return exp;
+    return numeric[i] ? 'right' : '';
+  });
+}
+
+function cellHasContent(nodes) {
+  if (!Array.isArray(nodes) || !nodes.length) return false;
+  return nodes.some((n) => (n.children ? cellHasContent(n.children) : Boolean(String(n.text || '').trim())));
+}
+
+function cellIsAllStrong(nodes) {
+  if (!Array.isArray(nodes) || !nodes.length) return false;
+  let sawStrong = false;
+  for (const n of nodes) {
+    if (!n) continue;
+    if (n.type === 'strong' && cellHasContent(n.children)) {
+      sawStrong = true;
+      continue;
+    }
+    if (n.type === 'text' && !String(n.text || '').trim()) continue;
+    return false;
+  }
+  return sawStrong;
+}
+
+// Detects a bold summary footer row (when a table has >= 2 rows and every
+// non-empty cell in the last row is wrapped in **bold**).
+export function isBoldSummaryRow(rows, rowIndex) {
+  if (!Array.isArray(rows) || rows.length < 2 || rowIndex !== rows.length - 1) return false;
+  const row = rows[rowIndex];
+  if (!Array.isArray(row) || !row.length) return false;
+  let nonEmpty = 0;
+  for (const cell of row) {
+    if (!cellHasContent(cell)) continue;
+    nonEmpty++;
+    if (!cellIsAllStrong(cell)) return false;
+  }
+  return nonEmpty > 0;
+}
+
+const FORBIDDEN_SVG_TAGS = new Set([
+  'script', 'foreignobject', 'iframe', 'frame', 'frameset', 'object', 'embed',
+  'applet', 'form', 'input', 'button', 'select', 'textarea', 'option', 'a',
+  'audio', 'video', 'source', 'link', 'meta', 'base', 'set', 'animate',
+  'animatemotion', 'animatetransform', 'discard', 'handler', 'listener',
+]);
+
+function cleanSvgStyleText(css) {
+  return String(css || '')
+    .replace(/@import\b[^;{}]*(?:;|$)/gi, '')
+    .replace(/expression\s*\([^)]*\)/gi, '')
+    .replace(/javascript\s*:/gi, '')
+    .replace(/url\s*\(\s*(?!['"]?#)[^)]*\)/gi, '')
+    .replace(/position\s*:\s*fixed\b/gi, 'position: static');
+}
+
+function isSafeSvgFragmentRef(val) {
+  const s = String(val || '').trim();
+  return /^#[A-Za-z0-9_.:-]+$/.test(s);
+}
+
+function sanitizeSvgStringFallback(src) {
+  // Enforce a single outer <svg ...>...</svg> root with no trailing markup.
+  const openMatch = /^<svg(?=[\s/>])/i.exec(src);
+  if (!openMatch) return '';
+  const closeMatch = /<\/svg\s*>$/i.exec(src);
+  if (!closeMatch) return '';
+  // Reject multiple </svg> closes that could hide trailing HTML in the middle.
+  const withoutLastClose = src.slice(0, closeMatch.index);
+  if (/<\/svg\b/i.test(withoutLastClose)) return '';
+
+  // Strip forbidden paired and standalone elements.
+  let out = src.replace(/<!--[\s\S]*?-->/g, '');
+  const forbiddenAlt = [...FORBIDDEN_SVG_TAGS].join('|');
+  const tagRest = `(?:[^>"']|"[^"]*"|'[^']*')*`;
+  const pairedRe = new RegExp(`<(${forbiddenAlt})(?=[\\s/>])${tagRest}>[\\s\\S]*?<\\/\\1\\s*>`, 'gi');
+  const singleRe = new RegExp(`<(?:${forbiddenAlt})(?=[\\s/>])${tagRest}\\/?>`, 'gi');
+  let prev;
+  do {
+    prev = out;
+    out = out.replace(pairedRe, '').replace(singleRe, '');
+  } while (out !== prev);
+
+  // Sanitize <style> contents.
+  out = out.replace(/(<style(?=[\s>])(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?)(<\/style\s*>)/gi, (_, open, css, close) => `${open}${cleanSvgStyleText(css)}${close}`);
+
+  // Sanitize attributes on every remaining opening/self-closing tag (honoring quoted '>').
+  out = out.replace(/<([A-Za-z_:][\w:.-]*)((?:[\s/]+(?:[^>"']|"[^"]*"|'[^']*')*)?)>/g, (full, tag, rawAttrs) => {
+    const lowerTag = tag.toLowerCase();
+    if (FORBIDDEN_SVG_TAGS.has(lowerTag)) return '';
+    const selfClosing = /\/\s*$/.test(rawAttrs);
+    const attrBody = selfClosing ? rawAttrs.replace(/\/\s*$/, '') : rawAttrs;
+    const kept = [];
+    const attrRe = /([A-Za-z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+)))?/g;
+    for (const m of attrBody.matchAll(attrRe)) {
+      const name = m[1];
+      const lower = name.toLowerCase();
+      const local = lower.split(':').pop() || lower;
+      const rawVal = m[2] ?? m[3] ?? m[4] ?? '';
+      if (lower.startsWith('on') || local.startsWith('on') || local === 'srcdoc' || local === 'formaction' || local === 'ping' || local === 'autofocus') continue;
+      if (local === 'href' || local === 'src') {
+        if (!isSafeSvgFragmentRef(rawVal)) continue;
+        kept.push(`href="${rawVal.trim()}"`);
+        continue;
+      }
+      if (local === 'style') {
+        const cleaned = cleanSvgStyleText(rawVal).replace(/"/g, "'");
+        kept.push(`style="${cleaned}"`);
+        continue;
+      }
+      const escaped = String(rawVal).replace(/"/g, '&quot;').replace(/>/g, '&gt;').replace(/</g, '&lt;');
+      kept.push(m[2] !== undefined || m[3] !== undefined || m[4] !== undefined ? `${name}="${escaped}"` : name);
+    }
+    return `<${tag}${kept.length ? ' ' + kept.join(' ') : ''}${selfClosing ? '/>' : '>'}`;
+  });
+
+  return out.startsWith('<svg') ? out : '';
+}
+
+// Strict DOM-based + fallback SVG sanitizer for Mermaid output.
+export function sanitizeMermaidSVG(rawSvg) {
+  const src = String(rawSvg || '').trim();
+  if (!/^<svg(?=[\s/>])/i.test(src)) return '';
+
+  if (typeof DOMParser === 'function' && typeof XMLSerializer === 'function') {
+    try {
+      const doc = new DOMParser().parseFromString(src, 'image/svg+xml');
+      const root = doc?.documentElement;
+      if (!root || root.tagName?.toLowerCase() !== 'svg' || doc.querySelector?.('parsererror')) return '';
+      const els = [root, ...Array.from(root.querySelectorAll('*'))];
+      for (const el of els) {
+        const tag = (el.localName || el.tagName || '').toLowerCase();
+        if (FORBIDDEN_SVG_TAGS.has(tag)) {
+          el.remove();
+          continue;
+        }
+        if (tag === 'style') {
+          el.textContent = cleanSvgStyleText(el.textContent);
+        }
+        for (const attr of Array.from(el.attributes || [])) {
+          const lower = attr.name.toLowerCase();
+          const local = (attr.localName || lower.split(':').pop() || lower).toLowerCase();
+          if (lower.startsWith('on') || local.startsWith('on') || local === 'srcdoc' || local === 'formaction' || local === 'ping' || local === 'autofocus') {
+            el.removeAttribute(attr.name);
+            continue;
+          }
+          if (local === 'href' || local === 'src') {
+            if (!isSafeSvgFragmentRef(attr.value)) el.removeAttribute(attr.name);
+            continue;
+          }
+          if (local === 'style') {
+            el.setAttribute('style', cleanSvgStyleText(attr.value));
+          }
+        }
+      }
+      return new XMLSerializer().serializeToString(root);
+    } catch {
+      return '';
+    }
+  }
+
+  return sanitizeSvgStringFallback(src);
+}
+
+// Suffix internal SVG IDs, scoped <style> #id selectors, and #fragment references
+// so enlarged modal clones preserve Mermaid styles without colliding with inline IDs.
+export function namespaceMermaidSVGIds(svg, suffix) {
+  const clean = sanitizeMermaidSVG(svg);
+  if (!clean || !suffix) return clean;
+  const ids = new Set();
+  for (const m of clean.matchAll(/\bid="([A-Za-z0-9_.:-]+)"/g)) ids.add(m[1]);
+  if (!ids.size) return clean;
+  return clean
+    .replace(/(<style(?=[\s>])[^>]*>)([\s\S]*?)(<\/style\s*>)/gi, (_, open, css, close) => {
+      const nextCss = css.replace(/(^|[^A-Za-z0-9_.:-])#([A-Za-z0-9_.:-]+)(?![A-Za-z0-9_.:-])/g, (m, pre, id) => (ids.has(id) ? `${pre}#${id}-${suffix}` : m));
+      return `${open}${nextCss}${close}`;
+    })
+    .replace(/\bid="([A-Za-z0-9_.:-]+)"/g, (full, id) => (ids.has(id) ? `id="${id}-${suffix}"` : full))
+    .replace(/url\((['"]?)#([A-Za-z0-9_.:-]+)\1\)/g, (full, q, id) => (ids.has(id) ? `url(${q}#${id}-${suffix}${q})` : full))
+    .replace(/\b((?:[A-Za-z_:][\w:.-]*:)?href)="#([A-Za-z0-9_.:-]+)"/gi, (full, attr, id) => (ids.has(id) ? `${attr}="#${id}-${suffix}"` : full));
+}

@@ -114,17 +114,15 @@ func TestQueuedResumeAndDesktopSubmitComplete(t *testing.T) {
 		return
 	}
 	e, term, m, card := queuedResumeFixture(t)
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
 	atScreen, releaseScreen := make(chan struct{}), make(chan struct{})
 	var first atomic.Bool
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		if first.CompareAndSwap(false, true) {
 			close(atScreen)
 			<-releaseScreen
 		}
 		return idleScreen, nil
-	}
+	}))
 	resumed := startQueuedResume(e, m, card, true)
 	select {
 	case <-atScreen:
@@ -276,9 +274,7 @@ func TestQueuedResumeRechecksAfterWaitingForSubmit(t *testing.T) {
 			e, term, m, card := queuedResumeFixture(t)
 			var screen atomic.Value
 			screen.Store(idleScreen)
-			old := resumeScreen
-			t.Cleanup(func() { resumeScreen = old })
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return screen.Load().(ptyd.Screen), nil }
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return screen.Load().(ptyd.Screen), nil }))
 			before := getQueue(t, e, m.ID)
 			resumed, release := pauseQueuedResume(t, e, term, m, card)
 			switch name {

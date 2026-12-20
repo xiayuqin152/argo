@@ -210,9 +210,7 @@ func TestManualInputState(t *testing.T) {
 		{"claude permission navigation", "claude", waiting, permission, ptyd.Screen{Lines: []string{"Do you want to proceed?", "❯ 1. Yes", "  2. No", "Esc to cancel"}, CursorY: 1}, now, nil, state.Waiting, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prev := resumeScreen
-			defer func() { resumeScreen = prev }()
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return tc.screen, tc.err }
+			defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return tc.screen, tc.err })()
 			got, ask := new(Server).manualInputState(context.Background(), tc.engine, ptyd.Info{InputAt: tc.input, OutputAt: now}, tc.current, tc.ask, true)
 			if got.State != tc.want || (ask != nil) != tc.keepAsk {
 				t.Fatalf("state = %+v ask = %+v, want %s keepAsk=%v", got, ask, tc.want, tc.keepAsk)
@@ -223,9 +221,7 @@ func TestManualInputState(t *testing.T) {
 		})
 	}
 	t.Run("quiet notification-only CLI is still running", func(t *testing.T) {
-		prev := resumeScreen
-		defer func() { resumeScreen = prev }()
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) { return busy, nil }
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return busy, nil })()
 		info := ptyd.Info{InputAt: old, OutputAt: old.Add(time.Second)}
 		gs := genericTerminalState(info, termSignals{}, now)
 		got, _ := new(Server).manualInputState(context.Background(), "codex", info, gs, nil, false)

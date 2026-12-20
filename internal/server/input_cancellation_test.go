@@ -508,9 +508,9 @@ func TestManagedModelAttemptAfterInput(t *testing.T) {
 			notificationHook(t, m, "UserPromptSubmit", map[string]any{"prompt": "fixture"})
 			notificationHook(t, m, "Stop", nil)
 
-			oldWait, oldModelScreen, oldResumeScreen, oldResumeTerminal := modelSwitchWait, modelSwitchScreen, resumeScreen, resumeTerminal
+			oldWait, oldModelScreen, oldResumeTerminal := modelSwitchWait, modelSwitchScreen, resumeTerminal
 			t.Cleanup(func() {
-				modelSwitchWait, modelSwitchScreen, resumeScreen, resumeTerminal = oldWait, oldModelScreen, oldResumeScreen, oldResumeTerminal
+				modelSwitchWait, modelSwitchScreen, resumeTerminal = oldWait, oldModelScreen, oldResumeTerminal
 			})
 			modelSwitchWait = 5 * time.Second
 
@@ -526,13 +526,13 @@ func TestManagedModelAttemptAfterInput(t *testing.T) {
 				}
 			}
 			if tc.name == "no-enter-canceled" {
-				resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+				t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 					if writes.Load() == 1 {
 						cancel()
 						return nonPermDialog, nil
 					}
 					return idleScreen, nil
-				}
+				}))
 			}
 			if tc.name == "post-ack-claim-error" {
 				resumeTerminal = func(*Server, string) (ptyd.Info, error) {
@@ -1058,14 +1058,13 @@ func testControlDuringHello(t *testing.T, rebind bool) {
 				s.attempts = newAttemptCache()
 				mux.HandleFunc("POST /{run}", s.idempotent(s.replyToQuestion))
 			}
-			stubScreen(t, screen, nil)
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 				if writes.Load() > 0 {
 					return idleScreen, nil
 				}
 				armed.Store(true)
 				return screen, nil
-			}
+			}))
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {

@@ -1849,6 +1849,7 @@ var errSubmitRetrySkip = errors.New("submit retry no longer needed")
 
 type terminalInput struct {
 	Target      *terminalAgentIdentity `json:"target,omitempty"`
+	Source      string                 `json:"source,omitempty"`
 	Data        *string                `json:"data"`
 	Images      []string               `json:"images,omitempty"`
 	User        *bool                  `json:"user"`
@@ -1980,7 +1981,8 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 }
 
 // rewriteChatRefusal adapts shared quick-command refusal wording ("常用命令没有发送")
-// when /api/terminals/{id}/input is carrying an ordinary Chat message (body.Target != nil).
+// when /api/terminals/{id}/input is carrying an ordinary Chat message rather than
+// a quick command.
 func rewriteChatRefusal(err error) error {
 	if err == nil {
 		return nil
@@ -1993,8 +1995,8 @@ func rewriteChatRefusal(err error) error {
 		return err
 	}
 	var refused refusal
-	if errors.As(err, &refused) && strings.Contains(refused.msg, "常用命令没有发送；") {
-		refused.msg = strings.ReplaceAll(refused.msg, "常用命令没有发送；", "消息没有发送；")
+	if errors.As(err, &refused) && strings.Contains(refused.msg, "常用命令没有发送") {
+		refused.msg = strings.ReplaceAll(refused.msg, "常用命令没有发送", "消息没有发送")
 		return refused
 	}
 	return err
@@ -2002,7 +2004,7 @@ func rewriteChatRefusal(err error) error {
 
 // The submit lock covers both the state check and the existing read-before-write guards.
 func (s *Server) writeTerminalInputContext(ctx context.Context, id string, body terminalInput) (retErr error) {
-	if body.Target != nil {
+	if body.Target != nil || (body.Source != "" && body.Source != "quick-command") {
 		defer func() {
 			retErr = rewriteChatRefusal(retErr)
 		}()
@@ -2390,6 +2392,11 @@ func (s *Server) writeTerminalParts(ctx context.Context, id, engine string, body
 	}
 	unwrappedText := strings.TrimSuffix(strings.TrimPrefix(raw, pasteStart), pasteEnd)
 	hasText := writeText && strings.TrimSpace(unwrappedText) != ""
+	if len(body.Images) > 0 && hasText && len(preTextLines) == 0 && (engine == "claude" || engine == "codex") {
+		if snap, serr := s.screenContext(ctx, id); serr == nil {
+			preTextLines = snap.Lines
+		}
+	}
 	if writeText {
 		if err := write([]byte(raw), stage()); err != nil {
 			return wrapErr(err)

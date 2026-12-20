@@ -28,11 +28,9 @@ import (
 func stubContinue(t *testing.T, info ptyd.Info, infoErr error, team teamView, teamErr error) *[]string {
 	t.Helper()
 	oldTerm, oldTeam, oldInput := continueTerminal, continueTeamView, continueInput
-	oldScreen := resumeScreen
 	var writes []string
 	t.Cleanup(func() {
 		continueTerminal, continueTeamView, continueInput = oldTerm, oldTeam, oldInput
-		resumeScreen = oldScreen
 	})
 	continueTerminal = func(*Server, string) (ptyd.Info, error) { return info, infoErr }
 	continueTeamView = func(*Server, string, string) (teamView, error) { return team, teamErr }
@@ -158,14 +156,12 @@ func TestPersonaStopAutoContinue(t *testing.T) {
 			var stopped bool
 			if tc.lateStop {
 				// The phone can stop Claude while the idle screen is being read.
-				oldScreen := resumeScreen
-				t.Cleanup(func() { resumeScreen = oldScreen })
-				resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+				t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 					stop := strings.NewReplacer("10:00:01", "10:00:05", `"uuid":"s"`, `"uuid":"late"`).Replace(personaStopRecord)
 					writeNativeTranscript(t, m.Transcript, start+tc.end, stop)
 					stopped = true
 					return idleScreen, nil
-				}
+				}))
 			}
 			if tc.queued {
 				// An automatic error claim can also try the user's queued
@@ -821,10 +817,8 @@ func TestAgentContinueFastPathSkipsIPCAndPreservesErrorRetry(t *testing.T) {
 	t0 := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
 
 	oldTerm, oldTeam, oldInput := continueTerminal, continueTeamView, continueInput
-	oldScreen := resumeScreen
 	t.Cleanup(func() {
 		continueTerminal, continueTeamView, continueInput = oldTerm, oldTeam, oldInput
-		resumeScreen = oldScreen
 	})
 	stubScreen(t, idleScreen, nil)
 

@@ -89,10 +89,8 @@ func checkMobileDraftRebind(t *testing.T, changeHome bool) {
 		q.mu.Unlock()
 		e.s.queue.release(m.ID, q)
 	}
-	oldScreen := resumeScreen
-	t.Cleanup(func() { resumeScreen = oldScreen })
 	var switched sync.Once
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		// Change the native binding during the automatic resume's idle check,
 		// after the phone message was accepted for the original conversation.
 		switched.Do(func() {
@@ -101,7 +99,7 @@ func checkMobileDraftRebind(t *testing.T, changeHome bool) {
 			}
 		})
 		return idleScreen, nil
-	}
+	}))
 	var result resumeResult
 	e.api(http.MethodPost, "/api/agents/"+m.ID+"/resume", map[string]any{"auto": true, "error": card.ErrorAt}, &result)
 	if result.Sent || result.Reason != "failed" || !strings.Contains(result.Message, errWakeOrigin.Error()) {

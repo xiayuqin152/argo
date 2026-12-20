@@ -161,6 +161,8 @@ export class ChatDelegations {
     this.groups = new Set();
     this.standalone = new Map();
     this.calls = [];
+    this.activeCount = 0;
+    this.unsubPanel = null;
     this.timing = false;
     this.off = bus.on('bgtasks', () => this.sync());
     // Active delegations stay pinned at the bottom above the composer so the
@@ -346,51 +348,107 @@ export class ChatDelegations {
     const activeGroups = [];
     for (const group of orderedGroups) {
       const rows = Array.from(group.roster.children, el => el.entry.row).concat(group.additional);
-      const progress = delegationProgress(rows);
-      const { active, done, failed, blocked, stopped, total } = progress;
-      if (group.progress?.done !== done || group.progress?.total !== total) {
-        group.style.setProperty('--delegate-progress', `${100 * done / total}%`);
-      }
-      group.progress = progress;
-      const tone = active ? 'active' : failed ? 'error' : 'idle';
-      if (group.dataset.tone !== tone) group.dataset.tone = tone;
-      const focus = rows.find(row => row.preview) || rows.find(isOngoing);
-      group.activeTitle = focus?.title;
-      const sharedState = rows.every(row => row.tone === rows[0].tone) ? rows[0].state : '';
-      setText(group.heading, total === 1 ? rows[0].title : active > 0 ? '运行中的子代理' : '子代理');
-      setText(group.fraction, total === 1 ? '' : sharedState ? `${total} 项${sharedState}` : `${done}/${total} 完成`);
-      const current = [total > 1 && focus?.title, focus?.preview].filter(Boolean).join(' · ');
-      setText(group.current, current);
-      if (!progress.since) setText(group.duration, '');
-      const counts = [];
-      if (!sharedState) {
-        if (active) counts.push(`${active} 进行中`);
-        if (blocked) counts.push(`${blocked} 受阻`);
-        if (failed) counts.push(`${failed} 失败`);
-        if (stopped) counts.push(`${stopped} 停止`);
-      }
-      setText(group.count, total === 1 ? sharedState : counts.join(' · '));
-      // One model repeated on every row adds no distinction.
-      const model = rows.find(row => row.model)?.model;
-      group.classList.toggle('delegate-mixed', rows.some(row => row.model && row.model !== model));
+      const { active } = this.renderGroupSummary(group, rows);
       if (live && active > 0) activeGroups.push(group);
       else this.placeHome(group);
       if (group.open) this.showExtra(group);
     }
-    let sameDock = this.dock.children.length === activeGroups.length;
+    let dockGroups = activeGroups;
+    if (activeGroups.length > 1) {
+      for (const g of activeGroups) {
+        if (g.parentNode) g.remove();
+      }
+      const merged = this.mergedDockGroup ||= (() => {
+        const g = this.makeGroup();
+        g.classList.add('delegate-batch');
+        return g;
+      })();
+      const mergedRows = activeGroups
+        .flatMap(g => Array.from(g.roster.children, el => el.entry.row).concat(g.additional || []))
+        .sort((a, b) => Number(isOngoing(b)) - Number(isOngoing(a)));
+      merged.additional = mergedRows;
+      this.renderGroupSummary(merged, mergedRows);
+      if (merged.open) this.showExtra(merged);
+      groups.add(merged);
+      dockGroups = [merged];
+    } else if (this.mergedDockGroup?.parentNode) {
+      this.mergedDockGroup.remove();
+    }
+    let sameDock = this.dock.children.length === dockGroups.length;
     if (sameDock) {
-      for (let i = 0; i < activeGroups.length; i++) {
-        if (this.dock.children[i] !== activeGroups[i]) { sameDock = false; break; }
+      for (let i = 0; i < dockGroups.length; i++) {
+        if (this.dock.children[i] !== dockGroups[i]) { sameDock = false; break; }
       }
     }
     if (!sameDock) {
-      for (const group of activeGroups) this.dock.append(group);
+      for (const child of [...this.dock.children]) {
+        if (!dockGroups.includes(child)) child.remove();
+      }
+      for (const group of dockGroups) this.dock.append(group);
     }
-    this.dock.hidden = activeGroups.length === 0;
+    const totalActive = activeGroups.reduce((sum, g) => sum + (g.progress?.active || 0), 0);
+    const firstActiveTitle = activeGroups.find(g => g.activeTitle)?.activeTitle || '';
+    this.activeCount = activeGroups.length;
+    if (this.activeCount > 0) {
+      if (!this.unsubPanel && typeof bus?.on === 'function') {
+        this.unsubPanel = bus.on('right-panel', () => this.applyDockVisibility());
+      }
+      if (!this.unsubFloating && typeof bus?.on === 'function') {
+        this.unsubFloating = bus.on('floating-terminal', () => this.applyDockVisibility());
+      }
+    } else {
+      if (this.unsubPanel) { this.unsubPanel(); this.unsubPanel = null; }
+      if (this.unsubFloating) { this.unsubFloating(); this.unsubFloating = null; }
+    }
+    this.chat.statusFloat?.update?.({ count: totalActive, currentTitle: firstActiveTitle });
+    this.applyDockVisibility();
     this.groups = groups;
     this.timing = activeGroups.some(g => !!g.progress?.since);
     this.tick();
     if (this.timing) this.chat.syncRunTick(true);
+  }
+  renderGroupSummary(group, rows) {
+    const progress = delegationProgress(rows);
+    const { active, done, failed, blocked, stopped, total } = progress;
+    if (group.progress?.done !== done || group.progress?.total !== total) {
+      group.style.setProperty('--delegate-progress', `${100 * done / total}%`);
+    }
+    group.progress = progress;
+    const tone = active ? 'active' : failed ? 'error' : 'idle';
+    if (group.dataset.tone !== tone) group.dataset.tone = tone;
+    const focus = rows.find(row => row.preview) || rows.find(isOngoing);
+    group.activeTitle = focus?.title;
+    const sharedState = rows.length > 0 && rows.every(row => row.tone === rows[0].tone) ? rows[0].state : '';
+    setText(group.heading, total === 1 ? rows[0].title : active > 0 ? '运行中的子代理' : '子代理');
+    setText(group.fraction, total === 1 ? '' : sharedState ? `${total} 项${sharedState}` : `${done}/${total} 完成`);
+    const current = [total > 1 && focus?.title, focus?.preview].filter(Boolean).join(' · ');
+    setText(group.current, current);
+    if (!progress.since) setText(group.duration, '');
+    const counts = [];
+    if (!sharedState) {
+      if (active) counts.push(`${active} 进行中`);
+      if (blocked) counts.push(`${blocked} 受阻`);
+      if (failed) counts.push(`${failed} 失败`);
+      if (stopped) counts.push(`${stopped} 停止`);
+    }
+    setText(group.count, total === 1 ? sharedState : counts.join(' · '));
+    // One model repeated on every row adds no distinction.
+    const model = rows.find(row => row.model)?.model;
+    group.classList.toggle('delegate-mixed', rows.some(row => row.model && row.model !== model));
+    return progress;
+  }
+  applyDockVisibility() {
+    if (!this.activeCount) {
+      this.dock.hidden = true;
+      return;
+    }
+    const rawPanel = app?.settings?.rightPanel;
+    const owner = typeof this.chat?.statusFloat?.ownerMode === 'function'
+      ? this.chat.statusFloat.ownerMode(this.activeCount)
+      : (this.chat?.p?.floating || this.chat?.navigation?.focusReading || !rawPanel || rawPanel === 'none')
+        ? 'dock'
+        : rawPanel === 'delegates' ? 'panel' : 'float';
+    this.dock.hidden = owner === 'panel' || (owner === 'float' && !!this.chat?.statusFloat);
   }
   pause() {
     this.timing = false;
@@ -410,6 +468,14 @@ export class ChatDelegations {
       else child.remove();
     }
     this.dock.hidden = true;
+    this.mergedDockGroup?.remove();
+    this.mergedDockGroup = null;
+    this.activeCount = 0;
+    this.unsubPanel?.();
+    this.unsubPanel = null;
+    this.unsubFloating?.();
+    this.unsubFloating = null;
+    this.chat?.statusFloat?.update?.({ count: 0, currentTitle: '' });
     this.calls = [];
   }
   dispose() { this.off(); this.reset(); }

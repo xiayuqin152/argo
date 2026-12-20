@@ -459,12 +459,10 @@ func TestManagedClaudeModelRefusesWorkingDraftAndPreservesHold(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	oldResume := resumeScreen
 	oldModelScreen := modelSwitchScreen
 	oldWait := modelSwitchWait
 	modelSwitchWait = 5 * time.Second
 	t.Cleanup(func() {
-		resumeScreen = oldResume
 		modelSwitchScreen = oldModelScreen
 		modelSwitchWait = oldWait
 	})
@@ -488,7 +486,7 @@ done
 	var currentScreen atomic.Pointer[ptyd.Screen]
 	idle := idleScreen
 	currentScreen.Store(&idle)
-	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
+	t.Cleanup(swapResumeScreen(func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }))
 	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
 
 	root, _ := e.repos()
@@ -586,12 +584,10 @@ func TestAgentModelRefusesHiddenDraftStartingJustSubmittedAndLiveRunning(t *test
 	if isolate(t) {
 		return
 	}
-	oldResume := resumeScreen
 	oldModelScreen := modelSwitchScreen
 	oldWait := modelSwitchWait
 	modelSwitchWait = 5 * time.Second
 	t.Cleanup(func() {
-		resumeScreen = oldResume
 		modelSwitchScreen = oldModelScreen
 		modelSwitchWait = oldWait
 	})
@@ -616,7 +612,7 @@ done
 	var currentScreen atomic.Pointer[ptyd.Screen]
 	idle := idleScreen
 	currentScreen.Store(&idle)
-	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
+	t.Cleanup(swapResumeScreen(func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }))
 	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
 
 	root, _ := e.repos()

@@ -204,8 +204,8 @@ func TestControlGateKeepsAgentIdentityAfterReparent(t *testing.T) {
 		t.Fatalf("ordinary user terminal became Agent: %+v, %v", userCall, err)
 	}
 	runnerCall := control.Request{Method: "cli.request"}
-	if err := e.s.ControlGate(orphan, &runnerCall); err != nil || !runnerCall.Agent {
-		t.Fatalf("runner scope was not kept as Agent: %+v, %v", runnerCall, err)
+	if err := e.s.ControlGate(orphan, &runnerCall); control.ExitCode(err) != control.CodeFailed || !runnerCall.Agent {
+		t.Fatalf("unresolved runner scope cli.request = (%+v, %v), want CodeFailed Agent=true", runnerCall, err)
 	}
 }
 
@@ -260,8 +260,8 @@ func TestAgentScopeFailClosedStillUsesApprovals(t *testing.T) {
 	scopeMembers = func(int) (string, []int, error) { return "argo-runner-detached.scope", []int{os.Getpid()}, nil }
 	t.Cleanup(func() { scopeMembers = realMembers })
 	req := control.Request{Method: "cli.request"}
-	if err := e.s.ControlGate(os.Getpid(), &req); err != nil || !req.Agent {
-		t.Fatalf("runner identity: %+v, %v", req, err)
+	if err := e.s.ControlGate(os.Getpid(), &req); control.ExitCode(err) != control.CodeFailed || !req.Agent {
+		t.Fatalf("unresolved runner scope cli.request = (%+v, %v), want CodeFailed Agent=true", req, err)
 	}
 	caller := cliCaller{Run: req.Run, Terminal: req.Terminal, Agent: req.Run != "" || req.Agent}
 	e.s.Handler()

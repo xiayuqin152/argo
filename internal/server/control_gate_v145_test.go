@@ -689,8 +689,8 @@ func TestCLIScopeIdentityDeadTerminalFailClosed(t *testing.T) {
 		t.Fatalf("exited plain terminal bypassed ui.open workspace gate: err=%v req=%+v", err, uiReq)
 	}
 	cliReq := control.Request{Method: "cli.request", Params: json.RawMessage(`{"method":"GET","path":"/api/workspaces"}`)}
-	if err := e.s.ControlGate(peer, &cliReq); err != nil || !cliReq.Agent || cliReq.Terminal != "" {
-		t.Fatalf("exited plain terminal cli.request = (%+v, %v), want Agent=true Terminal=''", cliReq, err)
+	if err := e.s.ControlGate(peer, &cliReq); control.ExitCode(err) != control.CodeFailed || !cliReq.Agent || cliReq.Terminal != "" {
+		t.Fatalf("exited plain terminal cli.request = (%+v, %v), want CodeFailed Agent=true Terminal=''", cliReq, err)
 	}
 
 	// 2. Exited terminal with EndedAgent preserves endedAgentOf(term).Run for autonomy caps.

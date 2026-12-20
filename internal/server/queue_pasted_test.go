@@ -42,11 +42,9 @@ func TestPastedMessageHoldsTheQueue(t *testing.T) {
 	// The screen: the prompt until the next input after dialogOn reached
 	// ptyd (the paste; ptyd stamps it on write, the Enter waits 300 ms),
 	// then the dialog.
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
 	var dialogSince atomic.Pointer[time.Time]
 	var after atomic.Pointer[ptyd.Screen] // the screen once the dialog is answered
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		if s := after.Load(); s != nil {
 			return *s, nil
 		}
@@ -56,7 +54,7 @@ func TestPastedMessageHoldsTheQueue(t *testing.T) {
 			}
 		}
 		return promptScreen, nil
-	}
+	}))
 	dialogOn := func() { now := time.Now(); dialogSince.Store(&now) }
 	queue := "/api/agents/" + run + "/queue"
 	pasted := func(first string) queueView {
@@ -224,9 +222,7 @@ func TestPastedFoldedPasteNeedsItsNumber(t *testing.T) {
 	box := func(n string) {
 		screen.Store(&ptyd.Screen{Lines: []string{rule, "❯ [Pasted text #" + n + " +39 lines]", rule}, CursorX: 28, CursorY: 1})
 	}
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return *screen.Load(), nil }
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return *screen.Load(), nil }))
 	box("1")
 	var item DeliverResult
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": text, "submit": true, "when": "queue"}, &item)
@@ -280,17 +276,15 @@ func TestPastedDeliverReadyNotifiesSkipsRedundantSavesAndResolvesTranscript(t *t
 
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "single line pasted", "submit": true, "when": "queue"}, nil)
 
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
 	var dialogSince atomic.Pointer[time.Time]
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		if since := dialogSince.Load(); since != nil {
 			if info, err := s.PTY.Get(id); err == nil && info.InputAt.After(*since) {
 				return permissionScreen, nil
 			}
 		}
 		return promptScreen, nil
-	}
+	}))
 	sendHook(t, map[string]any{"hook_event_name": "Stop", "session_id": session})
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Done })
 
@@ -390,9 +384,7 @@ func TestCodexPastedDraftSurvivesAsyncQuestionReply(t *testing.T) {
 	c := startCodexAgent(t, true, func(tm *Timing) { tm.QueueEvery = time.Hour })
 	var composer atomic.Pointer[ptyd.Screen]
 	composer.Store(&ptyd.Screen{Lines: []string{"› synthetic queued draft", "", "  ? for shortcuts"}, CursorX: 24})
-	oldScreen := resumeScreen
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return *composer.Load(), nil }
-	t.Cleanup(func() { resumeScreen = oldScreen })
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return *composer.Load(), nil }))
 
 	fixturePath := filepath.Join("..", "agent", "providers", "testdata", "codex-async-ask.jsonl")
 	raw, err := os.ReadFile(fixturePath)

@@ -21,7 +21,8 @@ import { whenText } from './time-text.js';
 import { api, writesPaused } from './api.js';
 import { LINK_WAIT_MS, newAttemptID } from './link.js';
 import { app, hostIdentity } from './state.js';
-import { activeHostID, HostScopedMap, resourceKey } from './host-client.js';
+import { CAP, hasCap } from './caps.js';
+import { activeHostID, hostDirectory, HostScopedMap, resourceKey } from './host-client.js';
 import { modal, toast, toastError, contextMenu, promptDialog, confirmDialog } from './ui.js';
 import { quotaResetAt, coldSend } from './usage.js';
 import { register, shortcutOf } from './commands.js';
@@ -127,7 +128,8 @@ export async function deliver({ terminal, run, ctx, text, images = [], submit = 
     // Check the caller now and again in the queued callback immediately before its HTTP write.
     if (!valid() || activeHostID() !== hostID) return { ok: false, notSent: true, error: '已取消', terminal: t.terminal, run: null, name };
     const payload = textBody ? M.directPayload(textBody, { agent: true }) : '';
-    const sent = manual ? await quickSend(t.terminal, payload, submit, { hostID, target, ...(imageList.length ? { images: imageList } : {}), attempt, waitLink, onDispatch: dispatch, valid: () => valid() && activeHostID() === hostID }) : null;
+    const sent = manual ? await quickSend(t.terminal, payload, submit, { hostID, target, ...(source ? { source } : {}), ...(imageList.length ? { images: imageList } : {}), attempt, waitLink, onDispatch: dispatch, valid: () => valid() && activeHostID() === hostID }) : null;
+    const sentMsg = sent?.message ? M.normalizeDeliveryError(sent.message, source) : '';
     const plainText = imageList.length ? (textBody ? `${imageList.join(' ')} ${textBody}` : imageList.join(' ')) : textBody;
     let plainCancelled = false;
     const plainValid = () => {
@@ -139,9 +141,9 @@ export async function deliver({ terminal, run, ctx, text, images = [], submit = 
     const cancelled = manual ? !!sent?.cancelled : plainCancelled;
     const unknown = manual ? M.isDeliveryUnknown(sent) : (!ok && !plainCancelled);
     if (unknown && notify) toast(M.UNKNOWN_DELIVERY_MESSAGE, 'warn');
-    else if (!ok && sent?.message && notify) toast(sent.message, 'warn');
+    else if (!ok && sentMsg && notify) toast(sentMsg, 'warn');
     if (ok && focus && valid() && activeHostID() === hostID) focusTerminal(t.terminal);
-    return { ok: ok || unknown, delivered: ok, queued: false, unknown, notSent: manual ? !!sent?.notSent : plainCancelled, status: sent?.status, code: sent?.code, attempt, hostID, target, error: unknown ? '' : cancelled ? '已取消' : sent?.message || '', note: sent?.message || '', ...(cancelled ? { cancelled: true } : {}), terminal: t.terminal, run: null, name };
+    return { ok: ok || unknown, delivered: ok, queued: false, unknown, notSent: manual ? !!sent?.notSent : plainCancelled, status: sent?.status, code: sent?.code, attempt, hostID, target, error: unknown ? '' : cancelled ? '已取消' : sentMsg, note: sentMsg, ...(cancelled ? { cancelled: true } : {}), terminal: t.terminal, run: null, name };
   }
   // FT34-04: an Agent handed to a fork asks once before taking a message.
   const name = agentName(t.run);
@@ -1047,7 +1049,13 @@ export function toggleComposer(termId, open, { focus = true, compact = true, hos
   const own = hostID && typeof composers.bound === 'function' ? composers.bound(hostID) : composers;
   const have = own.get(termId);
   if (have && document.contains(have.el) && open !== true) { closeComposer(termId, hostID ? { hostID } : undefined); return true; }
-  if (have && document.contains(have.el)) { if (focus) have.ta.focus(); return true; }
+  if (have && document.contains(have.el)) {
+    if (focus) {
+      if (typeof document === 'undefined' || !document.hidden) p.restoreTerminalFocusReport?.();
+      have.ta.focus();
+    }
+    return true;
+  }
   if (hostID && typeof activeHostID === 'function' && hostID !== activeHostID()) {
     toast('请切到该终端所属主机再打开消息输入框', 'warn');
     return false;
@@ -1080,6 +1088,7 @@ export function toggleComposer(termId, open, { focus = true, compact = true, hos
   }
   renderImages(termId);
   renderCodeContexts();
+  if (typeof document === 'undefined' || !document.hidden) p.restoreTerminalFocusReport?.();
   c.sync();
   p.refit?.();
   c.grow();
@@ -1367,10 +1376,24 @@ function composer(p, compact) {
     const wantPh = show ? '' : basePlaceholder;
     if (ta.placeholder !== wantPh) ta.placeholder = wantPh;
   }
+  const currentGhostStintKey = (card = app.agents.get(run)) => `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}`;
+  function consumeGhostForCurrentStint() {
+    const card = app.agents.get(run);
+    const curStint = ghostStintKey || currentGhostStintKey(card);
+    if (curStint) ghostConsumedKey = curStint;
+    ghostSuggestion = '';
+    cancelGhostProbe(false);
+    syncGhost(card);
+  }
   function syncGhostProbe(card = app.agents.get(run)) {
     const curEngine = p.agent?.engine || engine;
     const hasHistory = !!(card?.state === 'done' || card?.state === 'seen' || card?.state === 'unread-done' || card?.lastReply || card?.reply);
+    const hasSuggestionCap = typeof hasCap !== 'function'
+      || (!p?.hostID || p.hostID === activeHostID()
+        ? hasCap(CAP.terminalSuggestion)
+        : !!hostDirectory?.()?.get?.(p.hostID)?.capabilities?.includes(CAP.terminalSuggestion));
     const eligible = el.isConnected !== false && agentActive() && !ghostUnsupported && !state.sending
+      && hasSuggestionCap
       && (typeof document === 'undefined' || !document.hidden)
       && typeof hostApi?.terminalSuggestion === 'function'
       && (curEngine === 'claude' || curEngine === 'codex')
@@ -1379,7 +1402,7 @@ function composer(p, compact) {
       cancelGhostProbe(card?.state === 'working' || card?.state === 'waiting' || !agentActive());
       return;
     }
-    const stintKey = `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}`;
+    const stintKey = currentGhostStintKey(card);
     if (stintKey === ghostStintKey) return;
     cancelGhostProbe(false);
     ghostStintKey = stintKey;
@@ -1389,7 +1412,7 @@ function composer(p, compact) {
     let attempt = 0;
     const probe = () => {
       ghostTimer = 0;
-      if (!el.isConnected || !agentActive() || ghostUnsupported || ghostStintKey !== stintKey || ghostConsumedKey === stintKey || ghostSuggestion
+      if (!el.isConnected || !agentActive() || ghostUnsupported || state.sending || ghostStintKey !== stintKey || ghostConsumedKey === stintKey || ghostSuggestion
         || (typeof document !== 'undefined' && document.hidden)) {
         if (!ghostSuggestion && ghostConsumedKey !== stintKey && ghostProbeDoneKey !== stintKey) ghostStintKey = '';
         return;
@@ -2013,7 +2036,11 @@ function composer(p, compact) {
   ta.addEventListener('compositionstart', () => syncGhost());
   ta.addEventListener('compositionend', () => syncGhost());
   ta.addEventListener('input', (e) => { grow(e); if (notice.textContent) notice.textContent = ''; if (notice.dataset.kind) notice.dataset.kind = ''; slashNote = ''; lookup(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); resumeTyped(); syncGhost(); });
-  ta.addEventListener('focus', () => { if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } syncGhost(); });
+  ta.addEventListener('focus', () => {
+    if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; }
+    if (typeof document === 'undefined' || !document.hidden) p.restoreTerminalFocusReport?.();
+    syncGhost();
+  });
   ta.addEventListener('blur', () => { if (blurTimer) clearTimeout(blurTimer); blurTimer = setTimeout(() => { blurTimer = 0; hideList(); }, 100); });
   ta.addEventListener('keydown', (e) => {
     // The IME owns its candidate keys: no completion pick, send, close or
@@ -2119,7 +2146,10 @@ function composer(p, compact) {
   });
   const onGhostVis = () => {
     if (typeof document !== 'undefined' && document.hidden) cancelGhostProbe(false);
-    else sync();
+    else {
+      if (el.isConnected && agentActive()) p.restoreTerminalFocusReport?.();
+      sync();
+    }
   };
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', onGhostVis);
   const view = { busy(busy) { el.setAttribute('aria-busy', String(busy)); sendBtn.disabled = busy; queueBtn.disabled = busy; laterBtn.disabled = busy; sync(); }, last: renderLast };

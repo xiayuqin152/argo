@@ -4,6 +4,9 @@ import { openExternal } from './bridge.js';
 import { toast } from './ui.js';
 import { copyText } from './clipboard.js';
 import { parseMarkdown, safeCodeHttpUrl } from './markdown-model.js';
+import { highlight } from './highlight-model.js';
+import { isDiffLanguage, isMermaidLanguage, parseDiffLines, resolveTableColumnAlignments, isBoldSummaryRow } from './chat-code-model.js';
+import { renderChatMermaidBlock, openCodeZoomModal } from './chat-mermaid.js';
 import { chatSourceFile } from './chat-source-links-model.js';
 import { viewImage } from './images.js';
 import { mediaURL, retryImageWithMediaKey } from './page-key.js';
@@ -254,11 +257,22 @@ function inlineNodes(nodes, options) {
   });
 }
 
+const HL_CLASS = { kw: 'hl-kw', str: 'hl-str', num: 'hl-num', com: 'hl-com', tag: 'hl-tag', attr: 'hl-attr' };
+
 function tableBlock(b, inline) {
-  const cell = (tag, nodes, maxEm) => h(tag, inlineEmWidth(nodes, maxEm) <= maxEm ? { dataset: { fit: '' } } : null, ...inline(nodes));
+  const aligns = typeof resolveTableColumnAlignments === 'function' ? resolveTableColumnAlignments(b) : [];
+  const cell = (tag, nodes, maxEm, colIdx) => {
+    const fit = inlineEmWidth(nodes, maxEm) <= maxEm;
+    const align = aligns[colIdx] || '';
+    const ds = fit || align ? { ...(fit ? { fit: '' } : {}), ...(align ? { align } : {}) } : null;
+    return h(tag, ds ? { dataset: ds } : null, ...inline(nodes));
+  };
   const table = h('table.sv-table',
-    h('thead', h('tr', ...b.head.map((c) => cell('th', c, 9)))),
-    h('tbody', ...b.rows.map((r) => h('tr', ...r.map((c) => cell('td', c, 6))))));
+    h('thead', h('tr', ...b.head.map((c, i) => cell('th', c, 9, i)))),
+    h('tbody', ...b.rows.map((r, rIdx) => {
+      const summary = typeof isBoldSummaryRow === 'function' && isBoldSummaryRow(b.rows, rIdx);
+      return h('tr', summary ? { dataset: { summary: 'true' } } : null, ...r.map((c, i) => cell('td', c, 6, i)));
+    })));
   const copy = h('button.icon-btn.sv-table-copy', {
     type: 'button',
     title: '复制表格 (TSV)',
@@ -268,14 +282,49 @@ function tableBlock(b, inline) {
   return h('div.sv-table-wrap', h('div.sv-table-scroll', table), copy);
 }
 
+function buildHighlightedCodeNode(text, lang) {
+  const src = String(text ?? '');
+  if (typeof isDiffLanguage === 'function' && isDiffLanguage(lang) && typeof parseDiffLines === 'function') {
+    const rows = parseDiffLines(src);
+    return h('code.sv-diff-code', ...rows.map((row) => h(`span.sv-diff-line.sv-diff-${row.kind}`, row.text + '\n')));
+  }
+  if (typeof highlight === 'function' && lang) {
+    const tokens = highlight(src, lang);
+    if (tokens.length > 1 || (tokens.length === 1 && tokens[0].c)) {
+      const code = h('code');
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok.c) code.append(h(`span.${HL_CLASS[tok.c] || ('hl-' + tok.c)}`, tok.t));
+        else code.append(document.createTextNode(tok.t));
+      }
+      return code;
+    }
+  }
+  return h('code', src);
+}
+
 function codeBlock(b) {
+  const lang = String(b.lang || '').trim();
+  if (typeof isMermaidLanguage === 'function' && isMermaidLanguage(lang) && typeof renderChatMermaidBlock === 'function') {
+    return renderChatMermaidBlock(b, { copyValue, flashMdCopied });
+  }
+  const text = String(b.text ?? '');
   const copy = h('button.icon-btn.sv-copy', {
     type: 'button',
     title: '复制代码',
     'aria-label': '复制代码',
-    onclick: () => Promise.resolve(copyValue(b.text, '已复制代码')).then((ok) => { if (ok !== false) flashMdCopied(copy); }),
+    onclick: () => Promise.resolve(copyValue(text, '已复制代码')).then((ok) => { if (ok !== false) flashMdCopied(copy); }),
   }, icon('copy', 'copy-glyph'), icon('check', 'copied-glyph'));
-  return h('div.sv-code', h('div.sv-code-head', h('span', b.lang || '代码'), copy), h('pre', h('code', b.text)));
+  const canZoom = !b.unclosed && typeof openCodeZoomModal === 'function' && (text.split('\n').length >= 8 || text.length >= 360);
+  const zoom = canZoom ? h('button.btn.sm.sv-code-act', {
+    type: 'button',
+    title: '放大查看完整代码',
+    onclick: () => openCodeZoomModal({ lang: lang || '代码', text, buildCodeNode: () => buildHighlightedCodeNode(text, lang), copyValue }),
+  }, '放大') : null;
+  const isDiff = typeof isDiffLanguage === 'function' && isDiffLanguage(lang);
+  return h(isDiff ? 'div.sv-code.sv-code-diff' : 'div.sv-code',
+    h('div.sv-code-head', h('span', lang || '代码'), zoom ? h('div.sv-code-actions', zoom, copy) : copy),
+    h('pre', buildHighlightedCodeNode(text, lang)));
 }
 
 const GFM_TASK_RE = /^\[([ xX])\]\s+/;

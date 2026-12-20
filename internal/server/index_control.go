@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"loom/internal/agent/providers"
 	"loom/internal/control"
 	"loom/internal/index"
 )
@@ -135,6 +136,8 @@ func (s *Server) indexRoots(ctx context.Context, req control.Request, p indexPar
 				}
 				ws = ext.Workspace
 				break
+			} else if _, ok := providers.PeerDescendsFromAgentCLI(req.Peer); ok {
+				return nil, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
 			}
 		}
 		if p.WS == "" {

@@ -1,7 +1,8 @@
-import { h, icon } from './util.js';
+import { h, icon, bus } from './util.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { ChatWindow } from './agent-chat-window.js';
 import { plainMarkdownExcerpt } from './agent-chat-rail.js';
+import { rightPanel, setRightPanel } from './file-explorer.js';
 
 import { app, saveSettings } from './state.js';
 
@@ -61,6 +62,10 @@ export class ChatNavigation {
     const wideTitle = wide ? '恢复自适应适中页宽' : '铺满当前窗格宽度';
     this.wideBtn = h('button.btn.sm.chat-wide-toggle', { type: 'button', 'aria-pressed': String(wide), 'aria-label': '铺满', title: wideTitle, onclick: () => this.toggleWide() }, this.wideIcon);
     this.wideBtn.title = wideTitle;
+    this.focusReading = false;
+    this.savedRightPanel = null;
+    this.applyingFocusPanel = false;
+    this.unsubRightPanel = null;
     this.query = h('input.text.chat-find-query', { type: 'search', 'aria-label': '查找本会话消息', placeholder: '查找本会话消息…', autocomplete: 'off' });
     this.prev = h('button.icon-btn.chat-find-prev', { type: 'button', 'aria-label': '上一条', onclick: () => this.step(-1) }, icon('chevronDown'));
     this.next = h('button.icon-btn', { type: 'button', 'aria-label': '下一条', onclick: () => this.step(1) }, icon('chevronDown'));
@@ -129,7 +134,49 @@ export class ChatNavigation {
     this.actions.addEventListener('keydown', onEscape);
   }
   updateReady(ready) { this.searchBtn.disabled = this.outlineBtn.disabled = !ready; if (ready) this.resume(); }
+  toggleFocusReading() {
+    if (this.focusReading) this.exitFocusReading({ restorePanel: true });
+    else this.enterFocusReading();
+  }
+  enterFocusReading() {
+    if (this.focusReading) return;
+    const prev = typeof rightPanel === 'function' ? rightPanel() : 'none';
+    this.savedRightPanel = prev && prev !== 'none' ? prev : null;
+    this.focusReading = true;
+    this.chat?.el?.classList?.toggle?.('chat-focus-reading', true);
+    if (!this.unsubRightPanel && typeof bus !== 'undefined' && typeof bus?.on === 'function') {
+      this.unsubRightPanel = bus.on('right-panel', (mode) => {
+        if (!this.applyingFocusPanel && this.focusReading && mode && mode !== 'none') {
+          this.exitFocusReading({ restorePanel: false });
+        }
+      });
+    }
+    if (this.savedRightPanel && typeof setRightPanel === 'function') {
+      this.applyingFocusPanel = true;
+      try { setRightPanel('none'); } finally { this.applyingFocusPanel = false; }
+    }
+    this.chat?.statusFloat?.refresh?.();
+    this.chat?.delegations?.applyDockVisibility?.();
+    this.chat?.scheduleResizeInput?.();
+  }
+  exitFocusReading({ restorePanel = true } = {}) {
+    if (!this.focusReading) return;
+    this.focusReading = false;
+    this.unsubRightPanel?.();
+    this.unsubRightPanel = null;
+    this.chat?.el?.classList?.toggle?.('chat-focus-reading', false);
+    const saved = this.savedRightPanel;
+    this.savedRightPanel = null;
+    if (restorePanel && saved && typeof setRightPanel === 'function') {
+      this.applyingFocusPanel = true;
+      try { setRightPanel(saved); } finally { this.applyingFocusPanel = false; }
+    }
+    this.chat?.statusFloat?.refresh?.();
+    this.chat?.delegations?.applyDockVisibility?.();
+    this.chat?.scheduleResizeInput?.();
+  }
   toggleWide() {
+    if (this.focusReading) this.exitFocusReading({ restorePanel: false });
     app.settings.chatWidth = this.wide ? 'comfortable' : 'full';
     saveSettings();
   }
@@ -319,13 +366,31 @@ export class ChatNavigation {
     if (!query) return;
     const root = node.querySelector('.sv-text');
     if (!root) return;
+    const shouldSkipText = (t) => {
+      for (let cur = t?.parentNode; cur && cur !== root; cur = cur.parentNode) {
+        if (cur.hidden) return true;
+        const tag = String(cur.tagName || cur.localName || '').toLowerCase();
+        if (tag === 'svg' || tag === 'style' || tag === 'script') return true;
+        if (cur.classList?.contains?.('sv-mermaid-diagram') || cur.classList?.contains?.('sv-code-head')) return true;
+      }
+      return false;
+    };
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), texts = [];
-    while (walker.nextNode()) texts.push(walker.currentNode);
+    while (walker.nextNode()) {
+      if (!shouldSkipText(walker.currentNode)) texts.push(walker.currentNode);
+    }
     for (const text of texts) if (text.nodeValue.toLowerCase().includes(query.toLowerCase())) {
       const nodes = markedText(text.nodeValue, query);
       for (const el of nodes) if (typeof el !== 'string') el.dataset.chatFind = '';
       text.replaceWith(...nodes);
     }
   }
-  dispose() { liveNavs.delete(this); this.cancel(); this.unbindIme(); this.actions?.remove?.(); }
+  dispose() {
+    liveNavs.delete(this);
+    this.unsubRightPanel?.();
+    this.unsubRightPanel = null;
+    this.cancel();
+    this.unbindIme();
+    this.actions?.remove?.();
+  }
 }

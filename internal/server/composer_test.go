@@ -289,10 +289,8 @@ func TestInterruptAndSend(t *testing.T) {
 	// The fake CLI: busy until it reads Esc; then its interrupted turn ends
 	// (done at once) and the prompt comes back a little later.
 	var escAt time.Time
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
 	gapDone := false
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		b, _ := os.ReadFile(log)
 		if !strings.Contains(string(b), "\x1b") {
 			return busy, nil
@@ -314,7 +312,7 @@ func TestInterruptAndSend(t *testing.T) {
 			return busy, nil
 		}
 		return idleScreen, nil
-	}
+	}))
 	post := func(body map[string]any) *httptest.ResponseRecorder {
 		t.Helper()
 		return e.do(http.MethodPost, "/api/agents/"+run+"/queue", body, bearer)
@@ -411,11 +409,11 @@ func TestQueueWaitsForTheUsersDraft(t *testing.T) {
 	draft := ptyd.Screen{Lines: []string{"", "❯ 我还没写完"}, CursorX: 10, CursorY: 1}
 	var screen atomic.Value
 	screen.Store(draft)
-	oldScreen, send := resumeScreen, queueWriteAgentInput
-	t.Cleanup(func() { resumeScreen, queueWriteAgentInput = oldScreen, send })
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	send := queueWriteAgentInput
+	t.Cleanup(func() { queueWriteAgentInput = send })
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return screen.Load().(ptyd.Screen), nil
-	}
+	}))
 	// A draft can appear after the first paste, regardless of how many
 	// checks the daemon handshake needed before writing it.
 	queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {

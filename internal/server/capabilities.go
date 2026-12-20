@@ -15,6 +15,7 @@ var Capabilities = []string{
 	"agents.replies",        // Mac: replies from a notification
 	"chat.changes",          // chat feed on /api/events, wake visible terminals on native transcript writes
 	"terminal.dialog",       // GET/POST /api/terminals/{id}/dialog for screen-verified Claude Yes/No menus
+	"terminal.suggestion",   // GET /api/terminals/{id}/suggestion and focus-retained dim prompt suggestion rows
 	"tasks.scoped-history",  // GET /api/tasks accepts teamRun and parentTaskId on both lists
 	"app.update",            // Mac: 2026-11-04 /api/app/latest and /api/app/download
 }

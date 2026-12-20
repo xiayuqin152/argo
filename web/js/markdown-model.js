@@ -150,6 +150,7 @@ export function parseMarkdown(text, options = {}) {
       const endLine = closed ? i : lines.length - 1;
       if (includeRaw && tryReuse('code', startLine, endLine, closed)) continue;
       const block = { type: 'code', lang: fence[2] || '', text: body.join('\n') };
+      if (!closed) block.unclosed = true;
       if (includeRaw) attachMeta(block, startLine, endLine, closed);
       blocks.push(block);
       continue;

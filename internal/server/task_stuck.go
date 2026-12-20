@@ -134,6 +134,8 @@ func (s *Server) resolveTaskStuckScope(req control.Request) (taskStuckScope, err
 		if ext := s.externalPeer(req.Peer); ext != nil {
 			isAgent = true
 			wsID = ext.Workspace
+		} else if _, ok := providers.PeerDescendsFromAgentCLI(req.Peer); ok {
+			isAgent = true
 		}
 	}
 	if !isAgent {
@@ -151,24 +153,26 @@ func (s *Server) resolveTaskStuckScope(req control.Request) (taskStuckScope, err
 
 // RegisterTaskStuckControl adds task.stuck to the control socket.
 func (s *Server) RegisterTaskStuckControl(c *control.Server) {
-	c.Handle("task.stuck", func(ctx context.Context, req control.Request) (any, error) {
-		var p taskStuckParams
-		if err := json.Unmarshal(req.Params, &p); err != nil || len(p.IDs) > maxStuckIDs {
-			return nil, &control.Error{Msg: "参数无效：需要最多 64 个任务 id", Code: control.CodeUsage}
+	c.Handle("task.stuck", s.handleTaskStuckControl)
+}
+
+func (s *Server) handleTaskStuckControl(ctx context.Context, req control.Request) (any, error) {
+	var p taskStuckParams
+	if err := json.Unmarshal(req.Params, &p); err != nil || len(p.IDs) > maxStuckIDs {
+		return nil, &control.Error{Msg: "参数无效：需要最多 64 个任务 id", Code: control.CodeUsage}
+	}
+	scope, err := s.resolveTaskStuckScope(req)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]*providers.TaskStuck{}
+	for _, id := range p.IDs {
+		if !scope.allows(id) {
+			continue
 		}
-		scope, err := s.resolveTaskStuckScope(req)
-		if err != nil {
-			return nil, err
+		if st, err := s.taskAgents.Stuck(id); err == nil && st != nil {
+			out[id] = st
 		}
-		out := map[string]*providers.TaskStuck{}
-		for _, id := range p.IDs {
-			if !scope.allows(id) {
-				continue
-			}
-			if st, err := s.taskAgents.Stuck(id); err == nil && st != nil {
-				out[id] = st
-			}
-		}
-		return map[string]any{"stuck": out}, nil
-	})
+	}
+	return map[string]any{"stuck": out}, nil
 }

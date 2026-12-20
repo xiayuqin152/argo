@@ -259,11 +259,8 @@ func TestTerminalSuggestionUnmanagedClaudeEndToEnd(t *testing.T) {
 	e.api(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{"data": cli + "\n"}, nil)
 	waitUnmanaged(t, e, term.ID, func(u *terminalUnmanaged) bool { return u.Engine == "claude" })
 
-	origScreen := resumeScreen
-	defer func() { resumeScreen = origScreen }()
-
 	focusedScreen := renderClaudeSuggestionScreen(t, "❯ \x1b[7m推\x1b[27m\x1b[2m送并合并 PR\x1b[22m")
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return focusedScreen, nil }
+	defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return focusedScreen, nil })()
 
 	var view struct {
 		Suggestion string `json:"suggestion"`
@@ -276,7 +273,7 @@ func TestTerminalSuggestionUnmanagedClaudeEndToEnd(t *testing.T) {
 
 	// Non-dim user draft must return empty suggestion.
 	draftScreen := renderClaudeSuggestionScreen(t, "❯ \x1b[7m推\x1b[27m送并合并 PR")
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return draftScreen, nil }
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return draftScreen, nil })
 	view = struct {
 		Suggestion string `json:"suggestion"`
 		Engine     string `json:"engine"`

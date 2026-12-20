@@ -331,9 +331,7 @@ func TestTerminalQuickInputReadsTheScreen(t *testing.T) {
 	// The screen cannot be read: refused with that reason, not as a dialog.
 	t.Run("screen unreadable", func(t *testing.T) {
 		term, log := cli(t, "claude", prompt, 1, "")
-		read := resumeScreen
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) { return ptyd.Screen{}, errors.New("screen op failed") }
-		defer func() { resumeScreen = read }()
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return ptyd.Screen{}, errors.New("screen op failed") })()
 		w := send(term, submit)
 		refused(t, w, "guard")
 		if !strings.Contains(w.Body.String(), "screen op failed") {

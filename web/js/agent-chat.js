@@ -4,7 +4,7 @@ import { h, bus, asset, icon, isMac } from './util.js';
 import { apiFor } from './api.js';
 import { approvalSnapshotVersion, agentApprovalCard } from './agent-approvals.js';
 import { app } from './state.js';
-import { activeHostID } from './host-client.js';
+import { activeHostID, hostDirectory } from './host-client.js';
 import { registerDialog, menuOpen } from './ui.js';
 import { visiblePane } from './terminals.js';
 import { renderMarkdown, renderPersonaRelay } from './session-markdown.js';
@@ -14,7 +14,7 @@ import { askChoices, askLabels } from './ask-model.js';
 import { CAP, hasCap } from './caps.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { newAttemptID, LINK_WAIT_MS } from './link.js';
-import { cleanText, loadDrafts, setDraft, draftKey, pasteImageHint, isImageType, interjectActions, WAITING_REFUSAL, sendNowBlocked, queuedActions, queueCounts, preview, sourceLabel, laterText, withdrawFailure, nativeLabel, isDeliveryUnknown, UNKNOWN_DELIVERY_MESSAGE, slashQuery, applySlash, replyText } from './delivery-model.js';
+import { cleanText, loadDrafts, setDraft, draftKey, pasteImageHint, isImageType, interjectActions, WAITING_REFUSAL, sendNowBlocked, queuedActions, queueCounts, preview, sourceLabel, laterText, withdrawFailure, nativeLabel, isDeliveryUnknown, UNKNOWN_DELIVERY_MESSAGE, normalizeDeliveryError, slashQuery, applySlash, replyText } from './delivery-model.js';
 import { resolveTermPath } from './linkage.js';
 import { checkFiles, safeForTerminal, mention, hasFiles, isVscodeDrag, vscodePaths } from './drop-format.js';
 import { pastedImages, unsupportedImagesText } from './clip-model.js';
@@ -38,6 +38,9 @@ import { questionAnswered } from './agent-seen.js';
 import { toast, contextMenu } from './ui.js';
 import { permissionMark } from './panehead-model.js';
 import { messageQuote, messageComment, commentPreviewParts, formatChatPayload, MAX_INLINE_COMMENTS } from './quote-model.js';
+import { resolveEffortBadge } from './chat-composer-status-model.js';
+import { createContextRingControl } from './chat-composer-status.js';
+import { createChatStatusFloat } from './chat-status-float.js';
 import { MAX_CODE_CONTEXTS } from './code-context-model.js';
 import { bindMessageQuote, quoteDraftFits } from './agent-chat-quote.js';
 import { ChatSelectionBar } from './agent-chat-selection.js';
@@ -586,6 +589,8 @@ export class AgentChat {
     }, icon('tune'), this.effortLabel, icon('chevronDown'));
     this.accessLabel = h('span');
     this.access = h('button.chat-access', { type: 'button', 'aria-label': '启动权限', hidden: true, onclick: () => this.showStatusCard() }, icon('shield'), this.accessLabel);
+    this.contextRingCtl = typeof createContextRingControl === 'function' ? createContextRingControl({ onActivate: () => this.showUsageCard() }) : null;
+    this.contextRing = this.contextRingCtl?.el || null;
     this.stopAction = h('button.chat-stop-action', { type: 'button', hidden: true, 'aria-label': '停止生成', title: '中断当前回复 · Esc', onclick: () => this.stopBtn.click() }, icon('stop'));
     this.keyboardHint = h('small.chat-keyboard-hint', 'Enter 发送 · Shift+Enter 换行');
     this.interruptSendBtn = h('button.btn.sm.chat-interrupt-send', { type: 'button', hidden: true, disabled: true, onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send('interrupt') }, '打断并发送');
@@ -595,7 +600,7 @@ export class AgentChat {
     } }, '插话');
     this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, h('span', '发送'), icon('arrowUp'));
     this.composer = h('div.chat-composer', { tabindex: '-1' }, this.attachmentList, this.draftWarning, this.inputWrap,
-      h('div.chat-compose-actions', this.extraBtn, this.attachBtn, this.modelBtn, this.effortBtn, this.access,
+      h('div.chat-compose-actions', this.extraBtn, this.attachBtn, this.access, ...(this.contextRing ? [this.contextRing] : []), this.modelBtn, this.effortBtn,
         this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.stopAction, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
     this.delegations = typeof ChatDelegations === 'function' ? new ChatDelegations(this) : null;
@@ -616,7 +621,8 @@ export class AgentChat {
     }
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
     this.selectionBar = typeof ChatSelectionBar === 'function' ? new ChatSelectionBar(this) : null;
-    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
+    this.statusFloat = typeof createChatStatusFloat === 'function' ? createChatStatusFloat(this) : null;
+    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), ...(this.statusFloat ? [this.statusFloat.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
     this.el = h('section.agent-chat', { hidden: true, 'aria-label': 'Agent 聊天' }, this.navigation.el, this.stage,
       this.attention, this.dock);
     if (this.navigation?.wide) this.el.classList?.toggle?.('chat-wide', true);
@@ -663,6 +669,7 @@ export class AgentChat {
     this.input.addEventListener('pointerdown', () => { this.draftCaret = null; });
     this.input.addEventListener('focus', () => {
       this.p.markSeen();
+      if (typeof document === 'undefined' || !document.hidden) this.p.restoreTerminalFocusReport?.();
       // WebKit applies its Tab caret after the focus event's default action.
       if (this.draftCaret != null) requestAnimationFrame(() => this.restoreDraftCaret());
     });
@@ -908,10 +915,13 @@ export class AgentChat {
       }, () => {});
     }
     this.onVisibility = () => {
-      if (document.hidden) { this.cancelGhostProbe({ clearState: false }); this.closeSlashMenu?.(); this.closeEffortPopover?.(false); if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      if (document.hidden) { if (this.localQueueTimer && typeof clearTimeout === 'function') { clearTimeout(this.localQueueTimer); this.localQueueTimer = 0; } this.cancelGhostProbe({ clearState: false }); this.closeSlashMenu?.(); this.closeEffortPopover?.(false); if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
       else {
-        if (this.active && this.visible && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) {
-          this.pinToBottomAfterLayout({ immediate: true });
+        if (this.active && this.visible) {
+          this.p.restoreTerminalFocusReport?.();
+          if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) {
+            this.pinToBottomAfterLayout({ immediate: true });
+          }
         }
         this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
@@ -1276,6 +1286,11 @@ export class AgentChat {
         } },
       { label: '会话状态', icon: 'signal', onClick: () => this.showStatusCard() },
       { label: '用量详情', icon: 'chart', onClick: () => this.showUsageCard() },
+      typeof this.navigation?.toggleFocusReading === 'function' && {
+        label: this.navigation.focusReading ? '退出专注阅读' : '专注阅读',
+        icon: 'eye',
+        onClick: () => this.navigation.toggleFocusReading(),
+      },
       !this.interruptSendBtn.hidden && { label: '打断并发送', disabled: this.interruptSendBtn.disabled,
         onClick: () => this.interruptSendBtn.click() },
       !this.interjectBtn.hidden && { label: this.interjectBtn.textContent, disabled: this.interjectBtn.disabled,
@@ -1310,6 +1325,7 @@ export class AgentChat {
     const canSend = ready && !this.uploading && hasPayload;
     const decision = this.currentSendDecision(card);
     this.syncStopControl();
+    this.contextRingCtl?.update(card?.usage || null);
     if (this.sessionMode) {
       const hint = card?.state === 'working'
         ? decision.enter === 'steer' ? '补充说明，直接加入当前回合…'
@@ -1326,6 +1342,7 @@ export class AgentChat {
       }
     }
     this.syncGhostSuggestionProbe(card);
+    if (this.pending?.some?.((it) => it?.kind === 'local-queued')) void this.flushLocalQueuedUnmanaged(card);
     this.syncGhostOverlay(card);
     if (this.interjectBtn) {
       const sec = decision.secondary;
@@ -3745,6 +3762,7 @@ export class AgentChat {
     if (!changed) return false;
     this.pending = remaining;
     this.pruneAttachmentPreviews();
+    if (this.pending.some((it) => it?.kind === 'local-queued')) void this.flushLocalQueuedUnmanaged();
     return true;
   }
   renderPending() {
@@ -3809,9 +3827,11 @@ export class AgentChat {
     this.failedReceipts = new Set(failed.map((it) => it.id));
     this.attentionReceipts = new Set(attention.map((it) => it.id));
     this.syncNodes(this.receiptList, visible, (it) => {
+      const localQueued = it.kind === 'local-queued' && !it.failed;
       const recoverable = !!(it.failed && it.notSent && !it.unknown);
       const canRetry = recoverable && canRetryRow(it);
       const canCopy = recoverable && !canRetry && this.canCopyDraft(it);
+      const canOpenTerm = !!(it.failed && (it.code === 'guard' || /请先在终端|终端输入框里/.test(it.failed)));
       const warn = !it.failed && (!!it.unknown || it.kind === 'pasted');
       const statusText = it.failed
         || (it.note && it.status && !it.status.includes(it.note) ? `${it.status}（${it.note}）` : it.status)
@@ -3823,6 +3843,17 @@ export class AgentChat {
         h('details.chat-receipt-message', h('summary', summaryText), h('pre', preText)),
         h('small', statusText, ...(imgCount ? [' · ', h('span.chat-queue-badge', `附图 ${imgCount} 张`)] : [])),
         h('div.chat-receipt-actions',
+          localQueued && canRetryRow(it) ? h('button.btn.sm', { type: 'button', onclick: () => {
+            if (it.kind !== 'local-queued' || this.localQueueDispatching === it) return;
+            const text = it.draft ?? it.text, refs = it.attachments || [];
+            if ((this.input.value || this.attachments.length) && (this.input.value !== text || JSON.stringify(this.attachments) !== JSON.stringify(refs))) {
+              this.notice.textContent = '输入框已有新草稿；请先发送或清空，再取回这条排队消息'; this.focus(); return;
+            }
+            this.pending = this.pending.filter((p) => p !== it);
+            this.editDraft(); this.retryIntent = null;
+            this.draftCaret = null; this.input.value = text; this.attachments = [...refs]; this.renderAttachments(); this.resizeInput(); this.saveDraft(); this.renderPending(); this.focus();
+            this.notice.textContent = '已取消排队并放回输入框';
+          } }, '放回输入框') : null,
           canRetry ? h('button.btn.sm', { type: 'button', onclick: () => {
             if (!it.failed || !it.notSent || it.unknown) return;
             if (!canRetryRow(it) || activeHostID() !== this.p.hostID) {
@@ -3836,6 +3867,7 @@ export class AgentChat {
             this.draftCaret = null; this.input.value = text; this.attachments = [...refs]; this.renderAttachments(); this.resizeInput(); this.saveDraft(); this.focus();
             this.notice.textContent = '已恢复原消息；直接发送重试，编辑后作为新消息发送';
           } }, '放回输入框') : null,
+          canOpenTerm ? h('button.btn.sm', { type: 'button', onclick: () => this.setActive(false, true) }, '切到终端查看') : null,
           canCopy ? h('button.btn.sm', { type: 'button', onclick: () => {
             if (!it.failed || !it.notSent || it.unknown) return;
             if (!this.canCopyDraft(it)) {
@@ -3853,7 +3885,11 @@ export class AgentChat {
             if (!it.failed || !it.notSent || it.unknown) return;
             copyText(it.text || (imgCount ? it.images.join('\n') : ''), '已复制待发内容');
           } }, '复制待发内容') : null,
-          h('button.btn.sm', { type: 'button', onclick: () => { this.pending = this.pending.filter((p) => p !== it); this.renderPending(); } }, '移除提示')));
+          h('button.btn.sm', { type: 'button', onclick: () => {
+            if (this.localQueueDispatching === it) return;
+            this.pending = this.pending.filter((p) => p !== it);
+            this.renderPending();
+          } }, localQueued ? '取消排队' : '移除提示')));
     }, null, false, (it) => [it, canRetryRow(it), this.canCopyDraft(it)]);
   }
   optionTone(label, idx) {
@@ -4198,10 +4234,15 @@ export class AgentChat {
     const model = observed || (selected ? `预选 ${selected}` : '选择模型');
     (this.modelLabel || this.modelBtn).textContent = model;
     if (this.effortBtn) {
-      this.effortBtn.hidden = !effort;
-      this.effortLabel.textContent = EFFORT_LABELS[effort] || effort;
-      this.effortBtn.title = `当前推理强度 · ${effort}`;
-      this.effortBtn.setAttribute('aria-label', `推理强度 · ${this.effortLabel.textContent}`);
+      const badge = typeof resolveEffortBadge === 'function' ? resolveEffortBadge(effort, this.currentEngine()) : (effort ? { label: EFFORT_LABELS[effort] || effort, tone: effort === 'xhigh' || effort === 'max' ? 'ultra' : 'standard', title: `当前推理强度 · ${effort}`, ariaLabel: `推理强度 · ${EFFORT_LABELS[effort] || effort}` } : null);
+      this.effortBtn.hidden = !badge;
+      this.effortLabel.textContent = badge ? badge.label : '';
+      this.effortBtn.title = badge ? badge.title : '';
+      this.effortBtn.setAttribute('aria-label', badge ? badge.ariaLabel : '推理强度');
+      if (this.effortBtn.dataset) {
+        if (badge?.tone) this.effortBtn.dataset.tone = badge.tone;
+        else delete this.effortBtn.dataset.tone;
+      }
       const access = permission && permissionMark(card, true);
       this.access.hidden = !access;
       this.accessLabel.textContent = access?.text || '';
@@ -4408,7 +4449,12 @@ export class AgentChat {
     if (!this.pending.includes(pending)) this.pending.push(pending);
     this.renderPending();
     const wasHistory = this.mode === 'history';
-    const curGhostStint = this.ghostStintKey || (this.p?.id ? `${this.p.id}|${this.identity?.id || this.p?.agent?.run || ''}|${card?.stateStartedAt || card?.stateAt || ''}|${this.end ?? ''}` : '');
+    // Receipts can be dismissed or capped while the native boundary read is
+    // pending. Model switching and ghost-suggestion suppression must see the
+    // actual in-flight delivery BEFORE renderAttachments() -> updateComposer() runs.
+    const sending = this.sending ||= new Set();
+    sending.add(pending);
+    const curGhostStint = this.ghostStintKey || this.computeGhostStintKey(card);
     if (curGhostStint) this.ghostConsumedKey = curGhostStint;
     this.ghostSuggestion = '';
     this.cancelGhostProbe({ clearState: false });
@@ -4417,13 +4463,11 @@ export class AgentChat {
     this.focus();
     // Input remains editable during delivery. A failing older request restores
     // its text only if no newer draft/send has taken its place.
+    const runForSend = identity?.run || unbound?.run || this.p?.agent?.run || '';
+    let heldBehindLocalQueue = false;
     let result, dispatched = false;
     let boundarySessionChanged = false;
     let boundaryDead = false;
-    // Receipts can be dismissed or capped while the native boundary read is
-    // pending. Model switching must still see the actual in-flight delivery.
-    const sending = this.sending ||= new Set();
-    sending.add(pending);
     try {
       // A clean quote names a location on disk. Reject a stale range
       // before submitting it, including after a draft or file was reopened.
@@ -4439,7 +4483,6 @@ export class AgentChat {
         }
         if (!this.canRetry(pending)) throw new Error('当前会话已切换，消息未发送');
       }
-      const runForSend = identity?.run || unbound?.run || this.p?.agent?.run || '';
       const sendEngine = identity?.engine || unbound?.engine || this.currentEngine();
       const sendCmdWord = isSlash ? draft.split(/\s+/)[0].toLowerCase() : '';
       const isCodexClear = sendEngine === 'codex' && (sendCmdWord === '/new' || sendCmdWord === '/clear');
@@ -4474,23 +4517,29 @@ export class AgentChat {
       } else {
         pending.boundaryOffset = 0;
       }
-      result = await deliverMessage({
-        terminal: this.p.id,
-        run: runForSend || undefined,
-        hostID,
-        ...(identity ? { target: identity } : {}),
-        text,
-        ...(images.length ? { images } : {}),
-        submit: true,
-        source: 'chat',
-        when: mode,
-        focus: false,
-        notify: false,
-        attempt: pending.id,
-        waitLink: LINK_WAIT_MS,
-        valid: () => this.canRetry(pending),
-        onDispatch: () => { dispatched = true; pending.dispatched = true; if (runForSend) this.cancelQueueRead(); },
-      });
+      heldBehindLocalQueue = !runForSend
+        && sendEngine === 'claude'
+        && !this.supportsTerminalSuggestion()
+        && (!!this.localQueueDispatching || this.pending.slice(0, this.pending.indexOf(pending)).some((it) => it?.kind === 'local-queued' && this.canRetry(it)));
+      result = heldBehindLocalQueue
+        ? { ok: false, notSent: true, code: 'guard', error: '终端输入框里有你还没发出的内容，消息没有发送' }
+        : await deliverMessage({
+          terminal: this.p.id,
+          run: runForSend || undefined,
+          hostID,
+          ...(identity ? { target: identity } : {}),
+          text,
+          ...(images.length ? { images } : {}),
+          submit: true,
+          source: 'chat',
+          when: mode,
+          focus: false,
+          notify: false,
+          attempt: pending.id,
+          waitLink: LINK_WAIT_MS,
+          valid: () => this.canRetry(pending),
+          onDispatch: () => { dispatched = true; pending.dispatched = true; if (runForSend) this.cancelQueueRead(); },
+        });
     } catch (e) {
       result = dispatched && !e.notSent
         ? { ok: true, unknown: true }
@@ -4578,30 +4627,61 @@ export class AgentChat {
         if (!boundaryDead && this.canPoll()) this.schedulePoll(0);
         return;
       }
-      pending.kind = 'failed';
-      pending.failed = result.error || '发送未完成，请检查终端';
-      if (result.code === 'dialog' || result.code === 'dialog_enter') {
-        this.showTerminalDialogCard?.({ message: result.error || '终端当前存在待确认的对话框，本次消息未发送。' });
-      }
-      // Only the latest send may restore this slot, even if its receipt was
-      // removed. A complete user draft saved during delivery still wins.
-      if (!draftSend.supersededBy && !draftSend.edited) {
-        const drafts = loadDrafts(store, draftStoreKey), hasNewDraft = drafts.has(draftID);
-        if (savedDraft && !hasNewDraft) setDraft(drafts, store, draftStoreKey, draftID, savedDraft, savedDraft.at);
-        if (!hasNewDraft && this.canRetry(pending) && this.draftID === draftID && !this.input.value && !this.attachments.length) {
-          this.retryIntent = pending;
-          this.draftCaret = null; this.input.value = draft; this.attachments = attachments; this.renderAttachments(); this.resizeInput();
-          this.saveDraft();
-          this.notice.textContent = result.error
-            ? `${result.error}；原消息已放回输入框，直接发送重试，编辑后作为新消息发送`
-            : '原消息已放回输入框；直接发送重试，编辑后作为新消息发送';
+      const sendEngineNow = identity?.engine || unbound?.engine || this.currentEngine();
+      const errMsg = typeof normalizeDeliveryError === 'function'
+        ? normalizeDeliveryError(result.error || '', 'chat')
+        : String(result.error || '').replaceAll('常用命令没有发送', '消息没有发送');
+      const canHoldLegacyQueued = !runForSend
+        && sendEngineNow === 'claude'
+        && !this.supportsTerminalSuggestion()
+        && result.notSent
+        && result.code === 'guard'
+        && (heldBehindLocalQueue || (
+          this.currentCard()?.state === 'working'
+          && /终端输入框里有你还没发出的内容/.test(errMsg)
+          && this.hasEarlierInFlightUnmanaged(pending)
+        ));
+      if (canHoldLegacyQueued) {
+        pending.notSent = false;
+        pending.unknown = false;
+        delete pending.failed;
+        pending.kind = 'local-queued';
+        pending.localQueuePayload = { text, images: [...images], identity, hostID };
+        pending.status = '已排队 · 等待上一条消息处理后自动发送';
+        if (this.canRetry(pending)) {
+          const owned = new Set(ownedFailures);
+          this.uploadFailures = (this.uploadFailures || []).filter((failure) => !owned.has(failure));
+          if (this.uploadReadyVersion === ownedReadyVersion) this.uploadReady = '';
+          this.notice.textContent = '上一条消息仍在终端排队中，本条已暂存，将在上一条处理后自动发送';
+        }
+      } else {
+        pending.kind = 'failed';
+        pending.code = result.code || '';
+        pending.failed = errMsg || '发送未完成，请检查终端';
+        if (result.code === 'dialog' || result.code === 'dialog_enter') {
+          this.showTerminalDialogCard?.({ message: errMsg || '终端当前存在待确认的对话框，本次消息未发送。' });
+        }
+        // Only the latest send may restore this slot, even if its receipt was
+        // removed. A complete user draft saved during delivery still wins.
+        if (!draftSend.supersededBy && !draftSend.edited) {
+          const drafts = loadDrafts(store, draftStoreKey), hasNewDraft = drafts.has(draftID);
+          if (savedDraft && !hasNewDraft) setDraft(drafts, store, draftStoreKey, draftID, savedDraft, savedDraft.at);
+          if (!hasNewDraft && this.canRetry(pending) && this.draftID === draftID && !this.input.value && !this.attachments.length) {
+            this.retryIntent = pending;
+            this.draftCaret = null; this.input.value = draft; this.attachments = attachments; this.renderAttachments(); this.resizeInput();
+            this.saveDraft();
+            this.notice.textContent = errMsg
+              ? `${errMsg}；原消息已放回输入框，直接发送重试，编辑后作为新消息发送`
+              : '原消息已放回输入框；直接发送重试，编辑后作为新消息发送';
+          }
         }
       }
     }
     this.reconcilePending(this.windowPage?.items);
     this.renderPending();
+    if (pending.kind === 'local-queued') void this.flushLocalQueuedUnmanaged();
     if (wasHistory) {
-      if (result.ok && this.canRetry(pending)) {
+      if ((result.ok || pending.kind === 'local-queued') && this.canRetry(pending)) {
         this.userScrollUntil = 0;
         this.userScrollAwayUntil = 0;
         this.pendingScrollRestore = null;
@@ -6742,11 +6822,167 @@ export class AgentChat {
       this.ghostStintKey = '';
     }
   }
+  computeGhostStintKey(card = this.currentCard()) {
+    return this.p?.id ? `${this.p.id}|${this.identity?.id || this.p?.agent?.run || ''}|${card?.stateStartedAt || card?.stateAt || ''}|${this.end ?? ''}` : '';
+  }
+  supportsTerminalSuggestion() {
+    if (typeof hasCap !== 'function' || typeof CAP !== 'object' || !CAP?.terminalSuggestion) return true;
+    const hostID = this.p?.hostID;
+    return !hostID || hostID === activeHostID()
+      ? hasCap(CAP.terminalSuggestion)
+      : !!hostDirectory?.()?.get?.(hostID)?.capabilities?.includes(CAP.terminalSuggestion);
+  }
+  hasEarlierInFlightUnmanaged(target) {
+    if (!Array.isArray(this.pending)) return false;
+    const idx = this.pending.indexOf(target);
+    const list = idx >= 0 ? this.pending.slice(0, idx) : this.pending;
+    return list.some((it) => it && it !== target && !it.failed && !it.notSent && !it.confirmed
+      && (it.kind === 'delivered' || it.kind === 'steered' || it.kind === 'local-queued' || it.kind === 'sending')
+      && this.canRetry(it));
+  }
+  async flushLocalQueuedUnmanaged(card = this.currentCard(), { fromTimer = false } = {}) {
+    if (this.disposed || this.localQueueDispatching || (this.sending?.size > 0) || !Array.isArray(this.pending)) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const it = this.pending.find((p) => p?.kind === 'local-queued');
+    if (!it) return;
+    if (this.isDead() || !this.canRetry(it)) {
+      it.kind = 'failed';
+      it.notSent = true;
+      it.failed = this.isDead() ? '当前 CLI 已退出，排队消息未发送' : '当前会话已切换，排队消息未发送';
+      delete it.localQueuePayload;
+      this.renderPending();
+      return this.flushLocalQueuedUnmanaged(card, { fromTimer });
+    }
+    const payload = it.localQueuePayload;
+    if (!payload || typeof deliverMessage !== 'function') return;
+    const targetHost = payload.hostID || this.p?.hostID;
+    if (targetHost && activeHostID() !== targetHost) return;
+    const stillWorking = card?.state === 'working';
+    if (stillWorking && this.hasEarlierInFlightUnmanaged(it)) {
+      if (this.canPoll()) this.schedulePoll();
+      return;
+    }
+    if (stillWorking && this.localQueueTimer && !fromTimer) return;
+    if (this.localQueueTimer && typeof clearTimeout === 'function') {
+      clearTimeout(this.localQueueTimer);
+      this.localQueueTimer = 0;
+    }
+    this.localQueueDispatching = it;
+    this.sending?.add?.(it);
+    it.status = '正在发送排队消息…';
+    this.renderPending();
+    let dispatched = false;
+    let res;
+    try {
+      if (payload.identity && typeof this.api?.terminalChat === 'function') {
+        const boundary = await this.api.terminalChat(this.p.id, { identity: 1 });
+        if (!this.pending.includes(it) || !this.canRetry(it)) {
+          throw Object.assign(new Error('当前会话已切换，消息未发送'), { notSent: true, code: 'session_changed' });
+        }
+        if (targetHost && activeHostID() !== targetHost) {
+          throw Object.assign(new Error('已切离目标主机'), { notSent: true, code: 'host_switched' });
+        }
+        this.applyLifecycle(boundary);
+        if (this.isDead()) {
+          throw Object.assign(new Error(boundary?.released ? '原 Agent 已退出并返回终端 shell，消息未发送' : '当前 CLI 已退出，消息未发送'), { notSent: true, code: 'terminal_exited' });
+        }
+        const expectedSource = it.context?.source || '';
+        if (!boundary?.identity || boundary.waiting || JSON.stringify(boundary.identity) !== JSON.stringify(payload.identity)
+          || (expectedSource && boundary.source && boundary.source !== expectedSource)) {
+          throw Object.assign(new Error('当前会话已切换，消息未发送'), { notSent: true, code: 'session_changed' });
+        }
+        it.boundaryOffset = Number.isFinite(boundary?.end) ? boundary.end : Math.max(this.tailEnd ?? 0, this.end || 0);
+      }
+      res = await deliverMessage({
+        terminal: this.p.id,
+        hostID: payload.hostID,
+        ...(payload.identity ? { target: payload.identity } : {}),
+        text: payload.text,
+        ...(payload.images?.length ? { images: payload.images } : {}),
+        submit: true,
+        source: 'chat',
+        when: 'auto',
+        focus: false,
+        notify: false,
+        attempt: it.id,
+        waitLink: LINK_WAIT_MS,
+        valid: () => !this.disposed && this.pending.includes(it) && this.canRetry(it) && (!targetHost || activeHostID() === targetHost),
+        onDispatch: () => { dispatched = true; },
+      });
+    } catch (e) {
+      res = dispatched && !e.notSent
+        ? { ok: true, unknown: true }
+        : { ok: false, notSent: true, error: e.message, ...(e.code ? { code: e.code } : {}), ...(e.cancelled ? { cancelled: true } : {}) };
+    } finally {
+      this.sending?.delete?.(it);
+      if (this.localQueueDispatching === it) this.localQueueDispatching = null;
+    }
+    if (this.disposed || !this.pending.includes(it)) return;
+    // Defer rather than fail if the user switched hosts mid-flight before dispatch!
+    if (!dispatched && res.notSent && this.canRetry(it) && !this.isDead()
+      && (res.code === 'host_switched' || (targetHost && activeHostID() !== targetHost))) {
+      it.status = '已排队 · 等待切回该主机后自动发送';
+      this.renderPending();
+      return;
+    }
+    if (!res.ok && !res.notSent) res = { ...res, ok: true, unknown: true };
+    if (res.ok) {
+      delete it.localQueuePayload;
+      delete it.failed;
+      it.notSent = false;
+      it.unknown = !!res.unknown;
+      it.kind = it.unknown ? 'unknown' : 'delivered';
+      it.deliveredAt = Date.now();
+      it.status = chatReceiptStatus(res);
+      if (this.notice?.textContent?.includes('上一条消息仍在终端排队中')) this.notice.textContent = '';
+      this.reconcilePending(this.windowPage?.items);
+      this.renderPending();
+      this.poll();
+      void this.flushLocalQueuedUnmanaged();
+      return;
+    }
+    const errText = typeof normalizeDeliveryError === 'function'
+      ? normalizeDeliveryError(res.error || '', 'chat')
+      : String(res.error || '').replaceAll('常用命令没有发送', '消息没有发送');
+    if (res.notSent && res.code === 'guard' && /终端输入框里有你还没发出的内容/.test(errText)
+      && this.currentCard()?.state === 'working' && (it.localQueueRetries || 0) < 4) {
+      it.localQueueRetries = (it.localQueueRetries || 0) + 1;
+      it.status = '已排队 · 等待当前回合空闲后自动发送';
+      this.renderPending();
+      if (typeof setTimeout === 'function') {
+        this.localQueueTimer = setTimeout(() => {
+          this.localQueueTimer = 0;
+          void this.flushLocalQueuedUnmanaged(this.currentCard(), { fromTimer: true });
+        }, 1200 * it.localQueueRetries);
+      }
+      return;
+    }
+    delete it.localQueuePayload;
+    it.kind = 'failed';
+    it.notSent = true;
+    it.code = res.code || '';
+    it.failed = errText || '发送未完成，请检查终端';
+    if (this.canRetry(it) && !this.input?.value && !this.attachments?.length) {
+      this.retryIntent = it;
+      this.draftCaret = null;
+      this.input.value = it.draft ?? it.text;
+      this.attachments = [...(it.attachments || [])];
+      this.renderAttachments();
+      this.resizeInput();
+      this.saveDraft?.();
+      this.notice.textContent = `${it.failed}；原消息已放回输入框`;
+    } else if (this.notice) {
+      this.notice.textContent = it.failed;
+    }
+    this.renderPending();
+    void this.flushLocalQueuedUnmanaged();
+  }
   syncGhostSuggestionProbe(card = this.currentCard()) {
     const engine = this.currentEngine();
     const hasHistory = !!(this.windowPage?.items?.length || card?.state === 'done' || card?.state === 'seen'
       || card?.state === 'unread-done' || card?.lastReply || card?.reply);
     const eligible = this.active && !this.disposed && !this.ghostUnsupported
+      && this.supportsTerminalSuggestion()
       && (typeof document === 'undefined' || !document.hidden)
       && this.isComposerReady()
       && !(this.sending?.size > 0)
@@ -6761,7 +6997,7 @@ export class AgentChat {
       this.cancelGhostProbe({ clearState: card?.state === 'working' || card?.state === 'waiting' || this.isDead() || !this.identity && !this.unboundWritable });
       return;
     }
-    const stintKey = `${this.p.id}|${this.identity?.id || this.p?.agent?.run || ''}|${card?.stateStartedAt || card?.stateAt || ''}|${this.end ?? ''}`;
+    const stintKey = this.computeGhostStintKey(card);
     if (stintKey === this.ghostStintKey) return;
     this.cancelGhostProbe({ clearState: false });
     this.ghostStintKey = stintKey;
@@ -6774,7 +7010,7 @@ export class AgentChat {
       this.ghostRetryTimer = null;
       if (this.disposed || !this.active || this.ghostUnsupported || this.ghostStintKey !== stintKey
         || this.ghostConsumedKey === stintKey || this.ghostSuggestion || !this.sameSession(context)
-        || (typeof document !== 'undefined' && document.hidden)) {
+        || (this.sending?.size > 0) || (typeof document !== 'undefined' && document.hidden)) {
         if (!this.ghostSuggestion && this.ghostConsumedKey !== stintKey && this.ghostProbeDoneKey !== stintKey) this.ghostStintKey = '';
         return;
       }
@@ -6828,6 +7064,7 @@ export class AgentChat {
     this.cancelGhostProbe({ clearState: true });
     this.dialogProbe?.abort(); this.dialogProbe = null;
     if (this.dialogRefreshTimer) { clearTimeout(this.dialogRefreshTimer); this.dialogRefreshTimer = null; }
+    if (this.localQueueTimer) { clearTimeout(this.localQueueTimer); this.localQueueTimer = 0; }
     this.closeSlashMenu?.(); this.closeEffortPopover?.(false); this.unbindPopoverOutsideClose?.();
     this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
     this.editingComment = null; this.flushCommentEdit = null; this.unbindCommentEditIme?.(); this.unbindCommentEditIme = null;
@@ -6840,6 +7077,7 @@ export class AgentChat {
     this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval();
     this.promptObserver?.disconnect();
     this.delegations?.dispose();
+    this.statusFloat?.dispose?.();
     this.navigation.dispose();
     this.rail?.dispose?.();
     this.selectionBar?.dispose?.();

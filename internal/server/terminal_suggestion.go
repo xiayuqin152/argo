@@ -48,8 +48,8 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var screen ptyd.Screen
-	if resumeScreen != nil {
-		screen, err = s.screenContext(ctx, id)
+	if fn := currentResumeScreen(); fn != nil {
+		screen, err = fn(s, id)
 	} else {
 		screen, err = s.manualScreenContext(ctx, info)
 	}

@@ -272,9 +272,7 @@ func TestTerminalContinueDelivery(t *testing.T) {
 					}
 					sc.Lines[sc.CursorY] += "user draft"
 					sc.CursorX += 10
-					saved := resumeScreen
-					resumeScreen = func(*Server, string) (ptyd.Screen, error) { return sc, nil }
-					defer func() { resumeScreen = saved }()
+					defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return sc, nil })()
 				case "page-draft":
 					pageDraft(t, e.s, term.ID)
 				case "dialog":

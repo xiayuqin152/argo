@@ -869,15 +869,13 @@ func TestWaitSteerDraftClearsTransientAndBlocksPermission(t *testing.T) {
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Working })
 
 	// 1. Transient draft clears on 2nd poll within steerDraftWait -> steer succeeds!
-	origScreen := resumeScreen
-	t.Cleanup(func() { resumeScreen = origScreen })
 	var reads atomic.Int32
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		if reads.Add(1) == 1 {
 			return ptyd.Screen{Lines: []string{"", "❯ previous line still clearing"}, CursorX: 30, CursorY: 1}, nil
 		}
 		return idleScreen, nil
-	}
+	}))
 	var res DeliverResult
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "follow up immediately", "submit": true, "source": "composer", "when": "steer"}, &res)
 	if !res.Delivered || !res.Steered {
@@ -886,9 +884,9 @@ func TestWaitSteerDraftClearsTransientAndBlocksPermission(t *testing.T) {
 	waitLog(t, logPath, ps+"follow up immediately"+pe+"\r")
 
 	// 2. Permission dialog on screen -> steer falls back to queue immediately without writing.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"Bash command", "Do you want to proceed?", "❯ 1. Yes"}, CursorX: 0, CursorY: 2}, nil
-	}
+	})
 	res = DeliverResult{}
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "must queue on dialog", "submit": true, "source": "composer", "when": "steer"}, &res)
 	if res.Delivered || res.Steered || res.Item == nil || !strings.Contains(res.Note, "没有插话") {

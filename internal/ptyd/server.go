@@ -519,10 +519,10 @@ func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
 		}
 	}
 	for _, lt := range terms {
-		if !lt.isAgent {
+		if !lt.isAgent && !lt.hasEndedAgent {
 			continue
 		}
-		if lt.ownerPID > 0 && (lt.alive || lt.ownerStart != "") {
+		if lt.isAgent && lt.ownerPID > 0 && (lt.alive || lt.ownerStart != "") {
 			if peer.PID == lt.ownerPID && lt.ownerStart != "" && peer.Start == lt.ownerStart {
 				if lt.alive && !lt.removing {
 					isOwnWrapper = true
@@ -543,20 +543,36 @@ func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
 		}
 		if lt.pid > 1 && (lt.alive || lt.start != "") {
 			if peer.PID == lt.pid && lt.start != "" && peer.Start == lt.start {
-				if lt.alive && !lt.removing {
-					isOwnWrapper = true
+				if lt.isAgent {
+					if lt.alive && !lt.removing {
+						isOwnWrapper = true
+					}
+					if lt.run == "" {
+						return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+					}
+					addRun(lt.run)
 				}
-				if lt.run == "" {
-					return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+				if lt.hasEndedAgent {
+					if lt.endedRun == "" {
+						return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+					}
+					addRun(lt.endedRun)
 				}
-				addRun(lt.run)
 				continue
 			}
 			if isDescendantOf(peer.PID, lt.pid, lt.start) {
-				if lt.run == "" {
-					return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+				if lt.isAgent {
+					if lt.run == "" {
+						return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+					}
+					addRun(lt.run)
 				}
-				addRun(lt.run)
+				if lt.hasEndedAgent {
+					if lt.endedRun == "" {
+						return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+					}
+					addRun(lt.endedRun)
+				}
 			}
 		}
 	}
@@ -657,10 +673,12 @@ func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
 }
 
 // isScopePlainLiveUserTerminal returns true only when unit matches a live,
-// non-removing plain terminal in s.terms with no managed Agent ownership and no
-// unmanaged Agent CLI running in its foreground. Removing, exited, deleted,
-// unknown, managed-Agent, and unmanaged-Agent terminal scopes all fail closed.
-func (s *Server) isScopePlainLiveUserTerminal(unit string) bool {
+// non-removing plain terminal in s.terms with no managed Agent ownership (live
+// or released EndedAgent) and no unmanaged Agent CLI anywhere in its process
+// tree or scope members (foreground, stopped, backgrounded, or reparented).
+// Removing, exited, deleted, unknown, managed-Agent, released-Agent, and
+// unmanaged-Agent terminal scopes all fail closed.
+func (s *Server) isScopePlainLiveUserTerminal(unit string, memberPIDs []int) bool {
 	type rawTerm struct {
 		t        *terminal
 		removing bool
@@ -677,7 +695,7 @@ func (s *Server) isScopePlainLiveUserTerminal(unit string) bool {
 		rt.t.mu.Lock()
 		isUnit := userscope.IsTerminalUnit(unit, rt.t.meta.ID)
 		alive := rt.t.meta.Alive
-		isAgent := len(rt.t.meta.Agent) != 0 || rt.t.agentOwnerPID > 0
+		isAgent := len(rt.t.meta.Agent) != 0 || len(rt.t.meta.EndedAgent) != 0 || rt.t.agentOwnerPID > 0
 		pid := rt.t.meta.PID
 		rt.t.mu.Unlock()
 		if !isUnit {
@@ -694,8 +712,11 @@ func (s *Server) isScopePlainLiveUserTerminal(unit string) bool {
 	if !matched {
 		return false
 	}
+	if _, ok := providers.AnyAgentProcessInPIDs(memberPIDs); ok {
+		return false
+	}
 	for _, pid := range matchedPIDs {
-		if eng, _ := providers.UnmanagedProcessEngine(providers.ForegroundProcesses(pid)); eng != "" {
+		if _, ok := providers.AnyAgentProcessInTree(pid); ok {
 			return false
 		}
 	}
@@ -733,7 +754,7 @@ func (s *Server) isPeerInLiveAgentTerminal(pid int) bool {
 			start:      rt.t.shellStart,
 			ownerPID:   rt.t.agentOwnerPID,
 			ownerStart: rt.t.agentOwnerStart,
-			isAgent:    len(rt.t.meta.Agent) != 0 || rt.t.agentOwnerPID > 0,
+			isAgent:    len(rt.t.meta.Agent) != 0 || len(rt.t.meta.EndedAgent) != 0 || rt.t.agentOwnerPID > 0,
 			alive:      rt.t.meta.Alive,
 			removing:   rt.removing,
 		})
@@ -758,7 +779,7 @@ func (s *Server) isPeerInLiveAgentTerminal(pid int) bool {
 			return true
 		}
 		if tp.pid > 1 {
-			if eng, _ := providers.UnmanagedProcessEngine(providers.ForegroundProcesses(tp.pid)); eng != "" {
+			if _, ok := providers.AnyAgentProcessInTree(tp.pid); ok {
 				return true
 			}
 		}
@@ -780,11 +801,11 @@ func (s *Server) checkDetachShutdownPeer(peer peercred.Process) error {
 	if peerTask.HasCaller || peerTask.CapLevel != "" {
 		return errors.New("后台任务不能执行 detach-shutdown")
 	}
-	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && unit != currentInheritedPtydScope() {
+	if unit, memberPIDs, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && unit != currentInheritedPtydScope() {
 		if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
 			return errors.New("任务 scope 内的进程不能执行 detach-shutdown")
 		}
-		if (strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-")) && !s.isScopePlainLiveUserTerminal(unit) {
+		if (strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-")) && !s.isScopePlainLiveUserTerminal(unit, memberPIDs) {
 			return errors.New("Agent 或非存活终端 scope 内的进程不能执行 detach-shutdown")
 		}
 	}
@@ -795,6 +816,9 @@ func (s *Server) checkDetachShutdownPeer(peer peercred.Process) error {
 	}
 	if s.isPeerInLiveAgentTerminal(peer.PID) {
 		return errors.New("Agent 或非存活终端进程树内的进程不能执行 detach-shutdown")
+	}
+	if _, ok := providers.PeerDescendsFromAgentCLI(peer.PID); ok {
+		return errors.New("Agent 进程树内的进程不能执行 detach-shutdown")
 	}
 	if !peer.Alive() {
 		return errors.New("发起连接的进程已退出或无法核实，拒绝 detach-shutdown")

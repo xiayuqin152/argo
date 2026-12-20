@@ -206,8 +206,8 @@ export function formatChatPayload(draft, attachments = []) {
 // the text: a chip moved to another Agent grants that Agent the page too.
 // → {quote} | {error}
 export function webQuote({ kind, text = '', title = '', url = '', tab = '', ws = '' } = {}) {
-  title = redactText(title);
-  url = redactText(url);
+  title = redactText(title).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 200);
+  url = redactText(url).replace(/[\r\n\t]+/g, '').trim();
   const name = title ? `「${title}」` : '';
   const where = [url, tab ? `Argo 浏览器标签 ${tab}` : ''].filter(Boolean).join('，');
   if (kind === 'page') {

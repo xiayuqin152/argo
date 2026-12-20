@@ -286,12 +286,10 @@ func TestAdoptRechecksForeground(t *testing.T) {
 					tc.change(&fg)
 				}
 			}
-			old := resumeScreen
-			t.Cleanup(func() { resumeScreen = old })
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 				change("screen")
 				return ptyd.Screen{Lines: []string{"", prompt}, CursorX: 2, CursorY: 1}, nil
-			}
+			}))
 			read := func(context.Context, ptyd.Info) (takeoverForeground, error) { return fg, nil }
 			var keys []string
 			write := func(_ context.Context, id string, data []byte, check func() error) (bool, error) {
