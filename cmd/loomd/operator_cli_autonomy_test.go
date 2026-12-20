@@ -19,6 +19,7 @@ import (
 	"loom/internal/control"
 	"loom/internal/gateway"
 	"loom/internal/supervise"
+	"loom/internal/tailtransport"
 	"loom/internal/testisolate"
 )
 
@@ -885,6 +886,652 @@ func TestRequireOperatorCLILegacyDaemonFallback(t *testing.T) {
 		err := requireOperatorCLI("argo install", false, "")
 		if err == nil || !strings.Contains(err.Error(), "LOOM_RUN_ID=forged") {
 			t.Fatalf("genuine cli.operator usage error was swallowed: %v", err)
+		}
+	})
+}
+
+func TestStripLoomCallerEnv(t *testing.T) {
+	in := []string{
+		"PATH=/usr/bin",
+		"LOOM_RUN_ID=outer-run",
+		"LOOM_TERMINAL_ID=outer-term",
+		"LOOM_TASK_ID=outer-task",
+		"LOOM_CONTEXT=root:/tmp/ws",
+		"XDG_STATE_HOME=/tmp/state",
+		"LOOM_RUN_ID=",
+	}
+	got := stripLoomCallerEnv(in)
+	want := []string{
+		"PATH=/usr/bin",
+		"LOOM_CONTEXT=root:/tmp/ws",
+		"XDG_STATE_HOME=/tmp/state",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("stripLoomCallerEnv = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("stripLoomCallerEnv[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestRestartStackEnforcesOperatorAndAutonomyBoundary(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base, writeTaskMeta, writeInteractiveRun, removeRun := seedOperatorCLITestEnv(t)
+
+	origStop, origStart, origUp, origSettle := stopStack, startStack, stackSupervisorUp, restartStackSettle
+	t.Cleanup(func() {
+		stopStack, startStack, stackSupervisorUp, restartStackSettle = origStop, origStart, origUp, origSettle
+	})
+
+	var stopCalls, startCalls int
+	stopStack = func() error {
+		stopCalls++
+		return nil
+	}
+	startStack = func(stackArgs) error {
+		startCalls++
+		return nil
+	}
+	stackSupervisorUp = func() bool { return false }
+	// Use a noticeable settle delay so any refusal that accidentally sleeps is caught.
+	restartStackSettle = 5 * time.Second
+
+	evilToken := filepath.Join(base, "evil-token")
+	restartArgs := []string{"--port", "3430", "--token-file", evilToken, "--local"}
+	restartRecordPath := filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom", "restart-stack-failed.json")
+	launchLockPath := filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom", "loomd.launch.lock")
+	const restartHint = "重启本地 Argo 服务与看护进程属于破坏性运维操作，仅允许服务自身或用户交互终端执行"
+
+	assertRefused := func(t *testing.T, wantSubstr string) {
+		t.Helper()
+		stopBefore, startBefore := stopCalls, startCalls
+		started := time.Now()
+		err := restartStackCommand(restartArgs)
+		elapsed := time.Since(started)
+		if err == nil || !strings.Contains(err.Error(), wantSubstr) {
+			t.Fatalf("restartStackCommand: got %v, want %q", err, wantSubstr)
+		}
+		if code := commandExitCode(err); code != control.CodeFailed {
+			t.Fatalf("restartStackCommand exit = %d, want %d (err=%v)", code, control.CodeFailed, err)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("refused restartStackCommand slept before auth: elapsed=%v", elapsed)
+		}
+
+		// Also verify through top-level run().
+		started = time.Now()
+		err = run(append([]string{"_restart-stack"}, restartArgs...))
+		elapsed = time.Since(started)
+		if err == nil || !strings.Contains(err.Error(), wantSubstr) {
+			t.Fatalf("run(_restart-stack): got %v, want %q", err, wantSubstr)
+		}
+		if code := commandExitCode(err); code != control.CodeFailed {
+			t.Fatalf("run(_restart-stack) exit = %d, want %d (err=%v)", code, control.CodeFailed, err)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("refused run(_restart-stack) slept before auth: elapsed=%v", elapsed)
+		}
+
+		if stopCalls != stopBefore || startCalls != startBefore {
+			t.Fatalf("refused restartStackCommand ran stop/start: stop=%d->%d start=%d->%d", stopBefore, stopCalls, startBefore, startCalls)
+		}
+		if _, statErr := os.Stat(restartRecordPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("refused restartStackCommand wrote restart-stack-failed.json: %v", statErr)
+		}
+		if _, statErr := os.Stat(launchLockPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("refused restartStackCommand touched loomd.launch.lock: %v", statErr)
+		}
+		if _, statErr := os.Stat(evilToken); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("refused restartStackCommand created token file: %v", statErr)
+		}
+	}
+
+	// Case A: Restricted background tasks (readonly, workspace, workspace-shell).
+	for _, level := range []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell} {
+		t.Run("restricted-task-"+level, func(t *testing.T) {
+			id := "restart-task-" + level
+			writeTaskMeta(id, level)
+			t.Setenv("LOOM_TASK_ID", id)
+			assertRefused(t, "后台任务 "+id+"（自主级别 "+level+"）无权执行 argo _restart-stack")
+
+			// --help/-h exit 0 and bad usage exits 2 BEFORE auth.
+			for _, helpArgs := range [][]string{
+				{"_restart-stack", "--help"},
+				{"_restart-stack", "-h"},
+			} {
+				err := run(helpArgs)
+				if !errors.Is(err, flag.ErrHelp) {
+					t.Fatalf("help %v under restricted task: got %v, want flag.ErrHelp", helpArgs, err)
+				}
+				if code := commandExitCode(err); code != 0 {
+					t.Fatalf("help %v exit %d, want 0", helpArgs, code)
+				}
+			}
+			for _, badArgs := range [][]string{
+				{"_restart-stack"},
+				{"_restart-stack", "--no-such-flag"},
+				{"_restart-stack", "--port", "0", "--token-file", evilToken},
+				{"_restart-stack", "--port", "70000", "--token-file", evilToken},
+				{"_restart-stack", "--port", "3430"},
+				{"_restart-stack", "--port", "3430", "--token-file", evilToken, "extra"},
+			} {
+				err := run(badArgs)
+				if code := commandExitCode(err); code != control.CodeUsage {
+					t.Fatalf("bad usage %v under restricted task: exit %d (err=%v), want 2", badArgs, code, err)
+				}
+			}
+		})
+	}
+
+	// Case B: Restricted interactive Agents.
+	for _, level := range []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell} {
+		t.Run("restricted-agent-"+level, func(t *testing.T) {
+			runID := "restart-agent-" + level
+			writeInteractiveRun(runID, level, os.Getpid())
+			t.Cleanup(func() { removeRun(runID) })
+			assertRefused(t, "Agent "+runID+"（自主级别 "+level+"）无权执行 argo _restart-stack")
+		})
+	}
+
+	// Case C: Full-autonomy interactive Agent & full-autonomy background task.
+	t.Run("full-agent-and-full-task-refused", func(t *testing.T) {
+		writeInteractiveRun("restart-agent-full", providers.AutonomyFull, os.Getpid())
+		t.Cleanup(func() { removeRun("restart-agent-full") })
+		assertRefused(t, "Agent restart-agent-full 不能直接执行 argo _restart-stack；"+restartHint)
+		removeRun("restart-agent-full")
+
+		writeTaskMeta("restart-task-full", providers.AutonomyFull)
+		t.Setenv("LOOM_TASK_ID", "restart-task-full")
+		assertRefused(t, "后台任务 restart-task-full 不能直接执行 argo _restart-stack；"+restartHint)
+	})
+
+	// Case D: Live daemon ControlGate cli.operator refusal.
+	t.Run("daemon-controlgate-refused", func(t *testing.T) {
+		var gotAction string
+		startMockControlServer(t, func(srv *control.Server) {
+			srv.Handle("cli.operator", func(_ context.Context, req control.Request) (any, error) {
+				var p struct {
+					Action string `json:"action"`
+				}
+				_ = json.Unmarshal(req.Params, &p)
+				gotAction = p.Action
+				return nil, &control.Error{Msg: "Agent 终端不能直接执行该操作", Code: control.CodeFailed}
+			})
+		})
+		assertRefused(t, "Agent 终端不能直接执行该操作；"+restartHint)
+		if gotAction != "argo _restart-stack" {
+			t.Fatalf("cli.operator action = %q, want %q", gotAction, "argo _restart-stack")
+		}
+	})
+
+	// Case E: Claiming corrupt task fails closed (BG55-02).
+	t.Run("corrupt-claimed-task-fails-closed", func(t *testing.T) {
+		t.Setenv("LOOM_TASK_ID", "unrelated-corrupt")
+		assertRefused(t, "无法校验任务权限（argo _restart-stack）")
+	})
+
+	// Case F: Legacy pre-v1.0.136 daemon fallback (cli.context).
+	t.Run("legacy-pre-v1.0.136-fallback", func(t *testing.T) {
+		startMockControlServer(t, func(srv *control.Server) {
+			srv.Handle("cli.context", func(_ context.Context, _ control.Request) (any, error) {
+				return map[string]any{"run": "", "terminal": "", "task": "", "external": map[string]any{"session": "tmux-ext"}}, nil
+			})
+		})
+		assertRefused(t, "外部托管 Agent 会话不能直接执行 argo _restart-stack；"+restartHint)
+	})
+
+	// Case G: Unaffiliated operator / daemon-spawned restart succeeds offline and
+	// against legacy cli.context (even with unrelated corrupt task present), and
+	// help/usage never creates an absent XDG_STATE_HOME.
+	t.Run("unaffiliated-operator-succeeds-and-absent-state-untouched-on-help", func(t *testing.T) {
+		absentState := filepath.Join(base, "absent-restart-state")
+		t.Setenv("XDG_STATE_HOME", absentState)
+		if err := run([]string{"_restart-stack", "--help"}); !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("absent-state help = %v, want flag.ErrHelp", err)
+		}
+		if code := commandExitCode(run([]string{"_restart-stack", "--port", "0"})); code != control.CodeUsage {
+			t.Fatalf("absent-state bad usage exit = %d, want 2", code)
+		}
+		if _, statErr := os.Stat(absentState); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("help/usage created absent XDG_STATE_HOME: %v", statErr)
+		}
+
+		// Restore seeded state with unrelated-corrupt task and verify offline operator succeeds.
+		t.Setenv("XDG_STATE_HOME", filepath.Join(base, "XDG_STATE_HOME"))
+		restartStackSettle = 0
+		stopBefore, startBefore := stopCalls, startCalls
+		if err := restartStackCommand(restartArgs); err != nil {
+			t.Fatalf("offline unaffiliated restartStackCommand failed: %v", err)
+		}
+		if stopCalls != stopBefore+1 || startCalls != startBefore+1 {
+			t.Fatalf("offline restartStackCommand stop/start calls = (%d,%d), want (%d,%d)", stopCalls, startCalls, stopBefore+1, startBefore+1)
+		}
+
+		// Legacy pre-v1.0.136 daemon allowing unaffiliated caller.
+		startMockControlServer(t, func(srv *control.Server) {
+			srv.Handle("cli.context", func(_ context.Context, _ control.Request) (any, error) {
+				return map[string]any{"run": "", "terminal": "", "task": ""}, nil
+			})
+		})
+		if err := restartStackCommand(restartArgs); err != nil {
+			t.Fatalf("legacy daemon unaffiliated restartStackCommand failed: %v", err)
+		}
+		if stopCalls != stopBefore+2 || startCalls != startBefore+2 {
+			t.Fatalf("legacy restartStackCommand stop/start calls = (%d,%d), want (%d,%d)", stopCalls, startCalls, stopBefore+2, startBefore+2)
+		}
+	})
+}
+
+func TestPairAndTailcatEnforceOperatorAndAutonomyBoundary(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base, writeTaskMeta, writeInteractiveRun, removeRun := seedOperatorCLITestEnv(t)
+
+	stateLoom := filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom")
+	tokenPath := filepath.Join(stateLoom, "token")
+	pidPath := filepath.Join(stateLoom, "loomd.pid")
+	launchLockPath := filepath.Join(stateLoom, "loomd.launch.lock")
+
+	const pairHint = "生成远程配对码或 Tailcat 凭据属于高权限安全操作，仅允许用户交互终端直接执行"
+	const tailcatHint = "管理本地 Tailcat 中继或导出连接私钥凭据属于高权限安全操作，仅允许用户交互终端直接执行"
+
+	assertNoDaemonSideEffects := func(t *testing.T, checkPID bool) {
+		t.Helper()
+		if _, statErr := os.Stat(tokenPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("refused pair/tailcat created token file %s: %v", tokenPath, statErr)
+		}
+		if checkPID {
+			if _, statErr := os.Stat(pidPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("refused pair/tailcat created loomd.pid %s: %v", pidPath, statErr)
+			}
+		}
+		if _, statErr := os.Stat(launchLockPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("refused pair/tailcat created loomd.launch.lock %s: %v", launchLockPath, statErr)
+		}
+	}
+
+	assertAllRefused := func(t *testing.T, wantPrefix func(action string) string, checkPID bool) {
+		t.Helper()
+		var pairSpyCalls int
+		spyCall := func(_ context.Context, method string, _ any, _ any) error {
+			pairSpyCalls++
+			t.Errorf("refused pairWithControl unexpectedly invoked control method %q", method)
+			return errors.New("unexpected control call")
+		}
+
+		// 1. argo pair (direct & tailcat transport, direct helper & top-level run)
+		for _, pairArgs := range [][]string{
+			{"--no-qr"},
+			{"--transport", "tailcat", "--no-qr"},
+		} {
+			err := pairWithControl(pairArgs, spyCall)
+			if err == nil || !strings.Contains(err.Error(), wantPrefix("argo pair")) {
+				t.Fatalf("pairWithControl(%v): got %v, want %q", pairArgs, err, wantPrefix("argo pair"))
+			}
+			if code := commandExitCode(err); code != control.CodeFailed {
+				t.Fatalf("pairWithControl(%v) exit = %d, want 1 (err=%v)", pairArgs, code, err)
+			}
+		}
+		if err := run([]string{"pair", "--no-qr"}); err == nil || !strings.Contains(err.Error(), wantPrefix("argo pair")) {
+			t.Fatalf("run(pair): got %v, want %q", err, wantPrefix("argo pair"))
+		} else if code := commandExitCode(err); code != control.CodeFailed {
+			t.Fatalf("run(pair) exit = %d, want 1 (err=%v)", code, err)
+		}
+		if pairSpyCalls != 0 {
+			t.Fatalf("refused pair invoked control %d times, want 0", pairSpyCalls)
+		}
+
+		// 2. argo tailcat enable | disable | code
+		for _, verb := range []string{"enable", "disable", "code"} {
+			action := "argo tailcat " + verb
+			err := tailcatCommand([]string{verb})
+			if err == nil || !strings.Contains(err.Error(), wantPrefix(action)) {
+				t.Fatalf("tailcatCommand(%s): got %v, want %q", verb, err, wantPrefix(action))
+			}
+			if code := commandExitCode(err); code != control.CodeFailed {
+				t.Fatalf("tailcatCommand(%s) exit = %d, want 1 (err=%v)", verb, code, err)
+			}
+			err = run([]string{"tailcat", verb})
+			if err == nil || !strings.Contains(err.Error(), wantPrefix(action)) {
+				t.Fatalf("run(tailcat %s): got %v, want %q", verb, err, wantPrefix(action))
+			}
+			if code := commandExitCode(err); code != control.CodeFailed {
+				t.Fatalf("run(tailcat %s) exit = %d, want 1 (err=%v)", verb, code, err)
+			}
+		}
+
+		assertNoDaemonSideEffects(t, checkPID)
+	}
+
+	// Case A: Restricted background tasks (readonly, workspace, workspace-shell).
+	for _, level := range []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell} {
+		t.Run("restricted-task-"+level, func(t *testing.T) {
+			id := "pair-task-" + level
+			writeTaskMeta(id, level)
+			t.Setenv("LOOM_TASK_ID", id)
+			assertAllRefused(t, func(action string) string {
+				return "后台任务 " + id + "（自主级别 " + level + "）无权执行 " + action
+			}, true)
+
+			// Help exits 0 and bad usage exits 2 BEFORE auth.
+			for _, helpArgs := range [][]string{
+				{"pair", "--help"},
+				{"pair", "-h"},
+				{"pair", "--transport", "tailcat", "--help"},
+				{"tailcat", "--help"},
+				{"tailcat", "-h"},
+				{"tailcat", "enable", "--help"},
+				{"tailcat", "disable", "--help"},
+				{"tailcat", "status", "--help"},
+				{"tailcat", "code", "--help"},
+			} {
+				err := run(helpArgs)
+				if err != nil && !errors.Is(err, flag.ErrHelp) {
+					t.Fatalf("help %v under restricted task: %v", helpArgs, err)
+				}
+				if code := commandExitCode(err); code != 0 {
+					t.Fatalf("help %v exit %d, want 0", helpArgs, code)
+				}
+			}
+			for _, badArgs := range [][]string{
+				{"pair", "--transport", "bogus"},
+				{"pair", "--no-such-flag"},
+				{"pair", "extra"},
+				{"tailcat"},
+				{"tailcat", "nope"},
+				{"tailcat", "typo"},
+				{"tailcat", "typo", "--help"},
+				{"tailcat", "enable", "extra"},
+				{"tailcat", "status", "extra"},
+			} {
+				err := run(badArgs)
+				if code := commandExitCode(err); code != control.CodeUsage {
+					t.Fatalf("bad usage %v under restricted task: exit %d (err=%v), want 2", badArgs, code, err)
+				}
+			}
+
+			// Read-only `argo tailcat status` stays ungated by requireOperatorCLI.
+			var statusCalls int
+			startMockControlServer(t, func(srv *control.Server) {
+				srv.Handle("cli.operator", func(_ context.Context, _ control.Request) (any, error) {
+					t.Error("tailcat status must not call cli.operator")
+					return nil, &control.Error{Msg: "refused", Code: control.CodeFailed}
+				})
+				srv.Handle("gateway.tailcat", func(_ context.Context, req control.Request) (any, error) {
+					var p struct {
+						Action string `json:"action"`
+					}
+					if err := json.Unmarshal(req.Params, &p); err != nil || p.Action != "status" {
+						t.Errorf("unexpected gateway.tailcat params: %s", req.Params)
+						return nil, &control.Error{Msg: "unexpected action", Code: control.CodeFailed}
+					}
+					statusCalls++
+					return tailtransport.Status{Enabled: false, Running: false}, nil
+				})
+			})
+			if err := tailcatCommand([]string{"status"}); err != nil {
+				t.Fatalf("read-only tailcat status refused restricted task: %v", err)
+			}
+			if statusCalls != 1 {
+				t.Fatalf("tailcat status calls = %d, want 1", statusCalls)
+			}
+			assertNoDaemonSideEffects(t, true)
+		})
+	}
+
+	// Case B: Restricted interactive Agents.
+	for _, level := range []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell} {
+		t.Run("restricted-agent-"+level, func(t *testing.T) {
+			runID := "pair-agent-" + level
+			writeInteractiveRun(runID, level, os.Getpid())
+			t.Cleanup(func() { removeRun(runID) })
+			assertAllRefused(t, func(action string) string {
+				return "Agent " + runID + "（自主级别 " + level + "）无权执行 " + action
+			}, true)
+		})
+	}
+
+	// Case C: Full-autonomy interactive Agent & full-autonomy background task.
+	t.Run("full-agent-and-full-task-refused", func(t *testing.T) {
+		hintFor := func(action string) string {
+			if action == "argo pair" {
+				return pairHint
+			}
+			return tailcatHint
+		}
+		writeInteractiveRun("pair-agent-full", providers.AutonomyFull, os.Getpid())
+		t.Cleanup(func() { removeRun("pair-agent-full") })
+		assertAllRefused(t, func(action string) string {
+			return "Agent pair-agent-full 不能直接执行 " + action + "；" + hintFor(action)
+		}, true)
+		removeRun("pair-agent-full")
+
+		writeTaskMeta("pair-task-full", providers.AutonomyFull)
+		t.Setenv("LOOM_TASK_ID", "pair-task-full")
+		assertAllRefused(t, func(action string) string {
+			return "后台任务 pair-task-full 不能直接执行 " + action + "；" + hintFor(action)
+		}, true)
+	})
+
+	// Case D: Live daemon ControlGate cli.operator refusal (unmanaged/external Agent).
+	t.Run("daemon-controlgate-refused", func(t *testing.T) {
+		var seenActions []string
+		var statusCalls int
+		startMockControlServer(t, func(srv *control.Server) {
+			srv.Handle("cli.operator", func(_ context.Context, req control.Request) (any, error) {
+				var p struct {
+					Action string `json:"action"`
+				}
+				_ = json.Unmarshal(req.Params, &p)
+				seenActions = append(seenActions, p.Action)
+				return nil, &control.Error{Msg: "Agent 终端不能直接执行该操作", Code: control.CodeFailed}
+			})
+			srv.Handle("gateway.pair", func(_ context.Context, _ control.Request) (any, error) {
+				t.Error("refused pair reached gateway.pair")
+				return nil, errors.New("unexpected")
+			})
+			srv.Handle("gateway.tailcat.info", func(_ context.Context, _ control.Request) (any, error) {
+				t.Error("refused tailcat code reached gateway.tailcat.info")
+				return nil, errors.New("unexpected")
+			})
+			srv.Handle("gateway.tailcat", func(_ context.Context, req control.Request) (any, error) {
+				var p struct {
+					Action string `json:"action"`
+				}
+				if err := json.Unmarshal(req.Params, &p); err != nil || p.Action != "status" {
+					t.Errorf("refused tailcat reached gateway.tailcat with %s", req.Params)
+					return nil, errors.New("unexpected")
+				}
+				statusCalls++
+				return tailtransport.Status{Enabled: true, Running: true}, nil
+			})
+		})
+		hintFor := func(action string) string {
+			if action == "argo pair" {
+				return pairHint
+			}
+			return tailcatHint
+		}
+		assertAllRefused(t, func(action string) string {
+			return "Agent 终端不能直接执行该操作；" + hintFor(action)
+		}, true)
+		seenSet := map[string]bool{}
+		for _, a := range seenActions {
+			seenSet[a] = true
+		}
+		for _, want := range []string{"argo pair", "argo tailcat enable", "argo tailcat disable", "argo tailcat code"} {
+			if !seenSet[want] {
+				t.Fatalf("cli.operator did not receive action %q (seen=%v)", want, seenActions)
+			}
+		}
+		if seenSet["argo tailcat status"] {
+			t.Fatalf("cli.operator unexpectedly received read-only status action: %v", seenActions)
+		}
+		// Read-only status still succeeds even when cli.operator refuses mutating commands.
+		if err := tailcatCommand([]string{"status"}); err != nil {
+			t.Fatalf("tailcat status failed under cli.operator refusal: %v", err)
+		}
+		if statusCalls != 1 {
+			t.Fatalf("tailcat status calls = %d, want 1", statusCalls)
+		}
+	})
+
+	// Case E: Claiming corrupt task fails closed (BG55-02).
+	t.Run("corrupt-claimed-task-fails-closed", func(t *testing.T) {
+		t.Setenv("LOOM_TASK_ID", "unrelated-corrupt")
+		assertAllRefused(t, func(action string) string {
+			return "无法校验任务权限（" + action + "）"
+		}, true)
+	})
+
+	// Case F: Legacy pre-v1.0.136 daemon fallback blocks external/reparented Agents
+	// and allows unaffiliated human operators.
+	t.Run("legacy-pre-v1.0.136-fallback", func(t *testing.T) {
+		startMockControlServer(t, func(srv *control.Server) {
+			srv.Handle("cli.context", func(_ context.Context, _ control.Request) (any, error) {
+				return map[string]any{"run": "", "terminal": "", "task": "", "external": map[string]any{"session": "tmux-ext"}}, nil
+			})
+			srv.Handle("gateway.pair", func(_ context.Context, _ control.Request) (any, error) {
+				t.Error("legacy external Agent reached gateway.pair")
+				return nil, errors.New("unexpected")
+			})
+			srv.Handle("gateway.tailcat", func(_ context.Context, _ control.Request) (any, error) {
+				t.Error("legacy external Agent reached gateway.tailcat")
+				return nil, errors.New("unexpected")
+			})
+			srv.Handle("gateway.tailcat.info", func(_ context.Context, _ control.Request) (any, error) {
+				t.Error("legacy external Agent reached gateway.tailcat.info")
+				return nil, errors.New("unexpected")
+			})
+		})
+		hintFor := func(action string) string {
+			if action == "argo pair" {
+				return pairHint
+			}
+			return tailcatHint
+		}
+		assertAllRefused(t, func(action string) string {
+			return "外部托管 Agent 会话不能直接执行 " + action + "；" + hintFor(action)
+		}, true)
+	})
+
+	// Case G: Unaffiliated human operator succeeds against live cli.operator and
+	// legacy cli.context (with unrelated corrupt task present for BG55-02), and
+	// absent XDG_STATE_HOME stays untouched on help/usage.
+	t.Run("unaffiliated-human-operator-succeeds", func(t *testing.T) {
+		absentState := filepath.Join(base, "absent-pair-state")
+		t.Setenv("XDG_STATE_HOME", absentState)
+		if err := run([]string{"pair", "--help"}); !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("absent-state pair --help = %v, want flag.ErrHelp", err)
+		}
+		if err := run([]string{"tailcat", "--help"}); !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("absent-state tailcat --help = %v, want flag.ErrHelp", err)
+		}
+		if code := commandExitCode(run([]string{"pair", "--transport", "bogus"})); code != control.CodeUsage {
+			t.Fatalf("absent-state pair bad usage exit = %d, want 2", code)
+		}
+		if code := commandExitCode(run([]string{"tailcat", "nope"})); code != control.CodeUsage {
+			t.Fatalf("absent-state tailcat bad usage exit = %d, want 2", code)
+		}
+		if _, statErr := os.Stat(absentState); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("help/usage created absent XDG_STATE_HOME: %v", statErr)
+		}
+
+		// Restore seeded state (with unrelated-corrupt task present), hold PID lock
+		// so ensureServe() reuses the mock daemon instead of spawning a real serve.
+		t.Setenv("XDG_STATE_HOME", filepath.Join(base, "XDG_STATE_HOME"))
+		lock, err := lockPID(defaultPort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { lock.Close() })
+
+		var operatorCalls, pairCalls, infoCalls int
+		var tailcatActions []string
+		registerHandlers := func(srv *control.Server, withOperator bool) {
+			if withOperator {
+				srv.Handle("cli.operator", func(_ context.Context, _ control.Request) (any, error) {
+					operatorCalls++
+					return map[string]any{"operator": true}, nil
+				})
+			} else {
+				srv.Handle("cli.context", func(_ context.Context, _ control.Request) (any, error) {
+					return map[string]any{"run": "", "terminal": "", "task": ""}, nil
+				})
+			}
+			srv.Handle("gateway.pair", func(_ context.Context, _ control.Request) (any, error) {
+				pairCalls++
+				return gateway.PairInfo{Host: "127.0.0.1", Port: 6779, Fingerprint: "fp", Code: "argo1:fixture", Expires: time.Now().Add(time.Minute)}, nil
+			})
+			srv.Handle("gateway.tailcat.info", func(_ context.Context, _ control.Request) (any, error) {
+				infoCalls++
+				return tailtransport.Code{Host: "127.0.0.1", Port: 6779, Fingerprint: "fp"}, nil
+			})
+			srv.Handle("gateway.tailcat", func(_ context.Context, req control.Request) (any, error) {
+				var p struct {
+					Action string `json:"action"`
+				}
+				if err := json.Unmarshal(req.Params, &p); err != nil {
+					return nil, err
+				}
+				tailcatActions = append(tailcatActions, p.Action)
+				if p.Action == "address" {
+					return map[string]string{"address": "fixture-relay"}, nil
+				}
+				return tailtransport.Status{Enabled: p.Action != "disable", Running: p.Action != "disable"}, nil
+			})
+		}
+
+		for _, withOperator := range []bool{true, false} {
+			name := "modern-cli-operator"
+			if !withOperator {
+				name = "legacy-cli-context"
+			}
+			t.Run(name, func(t *testing.T) {
+				operatorCalls, pairCalls, infoCalls = 0, 0, 0
+				tailcatActions = nil
+				startMockControlServer(t, func(srv *control.Server) {
+					registerHandlers(srv, withOperator)
+				})
+				if err := pairCommand([]string{"--no-qr", "--host", "127.0.0.1"}); err != nil {
+					t.Fatalf("human pairCommand failed: %v", err)
+				}
+				if err := pairCommand([]string{"--transport", "tailcat", "--no-qr", "--host", "127.0.0.1"}); err != nil {
+					t.Fatalf("human pairCommand --transport tailcat failed: %v", err)
+				}
+				if err := tailcatCommand([]string{"enable"}); err != nil {
+					t.Fatalf("human tailcat enable failed: %v", err)
+				}
+				if err := tailcatCommand([]string{"code"}); err != nil {
+					t.Fatalf("human tailcat code failed: %v", err)
+				}
+				if err := tailcatCommand([]string{"disable"}); err != nil {
+					t.Fatalf("human tailcat disable failed: %v", err)
+				}
+				if err := tailcatCommand([]string{"status"}); err != nil {
+					t.Fatalf("human tailcat status failed: %v", err)
+				}
+				if pairCalls != 2 || infoCalls != 1 {
+					t.Fatalf("pairCalls=%d infoCalls=%d, want (2,1)", pairCalls, infoCalls)
+				}
+				if withOperator && operatorCalls != 5 {
+					t.Fatalf("operatorCalls=%d, want 5 (pair direct/tailcat + tailcat enable/code/disable; status ungated)", operatorCalls)
+				}
+				wantActions := []string{"enable", "address", "enable", "enable", "address", "disable", "status"}
+				if len(tailcatActions) != len(wantActions) {
+					t.Fatalf("tailcatActions = %v, want %v", tailcatActions, wantActions)
+				}
+				for i := range wantActions {
+					if tailcatActions[i] != wantActions[i] {
+						t.Fatalf("tailcatActions = %v, want %v", tailcatActions, wantActions)
+					}
+				}
+			})
 		}
 	})
 }

@@ -26,16 +26,18 @@ import (
 // fakeMR is an in-memory MRBackend: refs are "g/r!<n>", the head is set by
 // the test, every call is logged.
 type fakeMR struct {
-	mu        sync.Mutex
-	on        bool
-	head      string
-	calls     []string
-	drafts    []MRDraft // the account's drafts on the MR
-	posted    []MRPosted
-	pubErr    error
-	onDraft   func()
-	onPublish func()
-	seq       int
+	mu           sync.Mutex
+	on           bool
+	head         string
+	sourceBranch string
+	targetBranch string
+	calls        []string
+	drafts       []MRDraft // the account's drafts on the MR
+	posted       []MRPosted
+	pubErr       error
+	onDraft      func()
+	onPublish    func()
+	seq          int
 }
 
 func (f *fakeMR) log(s string)  { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
@@ -51,7 +53,15 @@ func (f *fakeMR) ParseMR(s string) (MRRef, error) {
 }
 func (f *fakeMR) Get(ctx context.Context, r MRRef) (json.RawMessage, MRInfo, error) {
 	f.log("get")
-	return json.RawMessage(`{}`), MRInfo{Title: "T", SourceBranch: "feature", TargetBranch: "main", HeadCommit: f.head}, nil
+	src := f.sourceBranch
+	if src == "" {
+		src = "feature"
+	}
+	dst := f.targetBranch
+	if dst == "" {
+		dst = "main"
+	}
+	return json.RawMessage(`{}`), MRInfo{Title: "T", SourceBranch: src, TargetBranch: dst, HeadCommit: f.head}, nil
 }
 func (f *fakeMR) Files(ctx context.Context, r MRRef) (json.RawMessage, error) {
 	f.log("files")
@@ -1161,5 +1171,279 @@ func TestControlCallerWorkspacesIsolation(t *testing.T) {
 	}
 	if _, err := e.svc.ctlOpen(ctx, control.Request{Agent: true}, OpenParams{CWD: e.repo}); control.ExitCode(err) != control.CodeFailed {
 		t.Fatalf("unwired Agent ctlOpen = %v, want CodeFailed", err)
+	}
+}
+
+func initBareRemote(t *testing.T, base string) (bare, seed, c1 string) {
+	t.Helper()
+	bare = filepath.Join(base, "remote.git")
+	if err := os.MkdirAll(bare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run(t, bare, "init", "-q", "--bare", "-b", "main")
+	seed = newRepo(t, filepath.Join(base, "seed"))
+	c1 = run(t, seed, "rev-parse", "HEAD")
+	run(t, seed, "remote", "add", "origin", bare)
+	run(t, seed, "push", "-q", "origin", "main")
+	run(t, seed, "checkout", "-q", "-b", "feature")
+	run(t, seed, "push", "-q", "origin", "feature")
+	run(t, seed, "checkout", "-q", "main")
+	return bare, seed, c1
+}
+
+// Regression for review-fetchmr-unqualified-branch-tag-shadow:
+// when the remote has tags with the same name as the MR source and target
+// branches, fetchMR must use explicit +refs/heads/<b>:refs/remotes/<remote>/<b>
+// refspecs so remote tags cannot shadow branch heads or leave NeedFetch stuck.
+func TestFetchMRAndOpenMRIgnoreSameNamedRemoteTags(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	bare, seed, c1 := initBareRemote(t, e.base)
+
+	local := filepath.Join(e.base, "home/repos/fetch-tag/main")
+	run(t, e.base, "clone", "-q", bare, local)
+	run(t, local, "remote", "set-url", "origin", "git@git.example.com:g/r.git")
+	run(t, local, "config", "url."+bare+".insteadOf", "git@git.example.com:g/r.git")
+
+	root, err := workspace.MakeRoot(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := workspacetest.Create(e.svc.WS, "ws-fetch-tag", []workspace.Root{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create remote tags refs/tags/main and refs/tags/feature pinned at stale C1,
+	// then advance refs/heads/main -> C2 and refs/heads/feature -> C3.
+	run(t, seed, "tag", "main", c1)
+	run(t, seed, "tag", "feature", c1)
+	run(t, seed, "push", "-q", "origin", "refs/tags/main", "refs/tags/feature")
+
+	write(t, filepath.Join(seed, "README.md"), "target v2\n")
+	run(t, seed, "commit", "-q", "-am", "advance target main")
+	c2 := run(t, seed, "rev-parse", "HEAD")
+	run(t, seed, "push", "-q", "origin", "refs/heads/main:refs/heads/main")
+
+	run(t, seed, "checkout", "-q", "-B", "feature", "refs/heads/feature")
+	run(t, seed, "merge", "-q", "--ff-only", "refs/heads/main")
+	write(t, filepath.Join(seed, "src/app.go"), "package app\n\nfunc A() {}\nfunc NewMR() {}\n")
+	run(t, seed, "commit", "-q", "-am", "advance source feature")
+	c3 := run(t, seed, "rev-parse", "HEAD")
+	run(t, seed, "push", "-q", "origin", "refs/heads/feature:refs/heads/feature")
+
+	f := &fakeMR{on: true, head: c3, sourceBranch: "feature", targetBranch: "main"}
+	e.svc.MR = f
+	ref := MRRef{Repo: "g/r", Number: 21, URL: "mr:g/r!21"}
+
+	// Before fetch, C3 is absent locally so openMR reports NeedFetch.
+	before, err := e.svc.openMR(ctx, ws, ref, local, false)
+	if err != nil {
+		t.Fatalf("openMR(fetch=false): %v", err)
+	}
+	if !before.NeedFetch || before.Spec != nil {
+		t.Fatalf("openMR(fetch=false) = %+v, want NeedFetch=true Spec=nil", before)
+	}
+
+	// With fetch=true, fetchMR must fetch C2/C3 and update refs/remotes/origin/{main,feature}
+	// despite the same-named remote tags at C1.
+	opened, err := e.svc.openMR(ctx, ws, ref, local, true)
+	if err != nil {
+		t.Fatalf("openMR(fetch=true): %v", err)
+	}
+	if !opened.Fetched || opened.NeedFetch || opened.Spec == nil {
+		t.Fatalf("openMR(fetch=true) = %+v, want Fetched=true NeedFetch=false Spec!=nil", opened)
+	}
+	if opened.Spec.Base != "refs/remotes/origin/main" || opened.Spec.Head != c3 {
+		t.Fatalf("openMR Spec = %+v, want Base=refs/remotes/origin/main Head=%s", opened.Spec, c3)
+	}
+	if got := run(t, local, "rev-parse", "refs/remotes/origin/main"); got != c2 {
+		t.Fatalf("refs/remotes/origin/main = %s, want %s (stale tag=%s)", got, c2, c1)
+	}
+	if got := run(t, local, "rev-parse", "refs/remotes/origin/feature"); got != c3 {
+		t.Fatalf("refs/remotes/origin/feature = %s, want %s (stale tag=%s)", got, c3, c1)
+	}
+	if got := run(t, local, "rev-parse", "refs/heads/main"); got != c1 {
+		t.Fatalf("local refs/heads/main mutated to %s, want untouched %s", got, c1)
+	}
+	if tags := run(t, local, "tag", "-l"); tags != "" {
+		t.Fatalf("fetchMR unexpectedly imported tags: %q", tags)
+	}
+
+	resolved, err := Resolve(ctx, local, *opened.Spec)
+	if err != nil || resolved.Base != c2 || resolved.Head != c3 {
+		t.Fatalf("Resolve(Spec) = %+v err=%v, want Base=%s Head=%s", resolved, err, c2, c3)
+	}
+
+	// checkNoteOnMR must validate old-side notes against C2 (fetched target branch), not C1 (stale tag).
+	info := MRInfo{SourceBranch: "feature", TargetBranch: "main", HeadCommit: c3}
+	pos, err := checkNoteOnMR(ctx, Note{
+		Repo: local, Path: "src/app.go", Side: SideOld, StartLine: 1, EndLine: 1,
+		Ref: c2, MR: &MRLink{URL: ref.URL},
+	}, ref, info)
+	if err != nil || pos.OldCommit != c2 || pos.NewCommit != c3 {
+		t.Fatalf("checkNoteOnMR on C2 = (%+v, %v), want Old=%s New=%s", pos, err, c2, c3)
+	}
+	if _, err := checkNoteOnMR(ctx, Note{
+		Repo: local, Path: "src/app.go", Side: SideOld, StartLine: 1, EndLine: 1,
+		Ref: c1, MR: &MRLink{URL: ref.URL},
+	}, ref, info); err == nil {
+		t.Fatalf("checkNoteOnMR unexpectedly accepted note on stale tag commit %s", c1)
+	}
+}
+
+func TestFetchMRForcePushedSourceBranch(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	bare, seed, c1 := initBareRemote(t, e.base)
+
+	// Push an initial commit C_old onto feature so the local clone already tracks it.
+	run(t, seed, "checkout", "-q", "feature")
+	write(t, filepath.Join(seed, "src/app.go"), "package app\n\nfunc Old() {}\n")
+	run(t, seed, "commit", "-q", "-am", "feature v1")
+	cOld := run(t, seed, "rev-parse", "HEAD")
+	run(t, seed, "push", "-q", "origin", "feature")
+
+	local := filepath.Join(e.base, "home/repos/fetch-force/main")
+	run(t, e.base, "clone", "-q", bare, local)
+	run(t, local, "fetch", "-q", "origin", "feature")
+	run(t, local, "remote", "set-url", "origin", "git@git.example.com:g/r.git")
+	run(t, local, "config", "url."+bare+".insteadOf", "git@git.example.com:g/r.git")
+	if got := run(t, local, "rev-parse", "refs/remotes/origin/feature"); got != cOld {
+		t.Fatalf("initial refs/remotes/origin/feature = %s, want %s", got, cOld)
+	}
+
+	root, err := workspace.MakeRoot(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := workspacetest.Create(e.svc.WS, "ws-fetch-force", []workspace.Root{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Force-push rewritten non-fast-forward history onto feature (and add a same-named tag at cOld).
+	run(t, seed, "tag", "feature", cOld)
+	run(t, seed, "push", "-q", "origin", "refs/tags/feature")
+	run(t, seed, "reset", "-q", "--hard", c1)
+	write(t, filepath.Join(seed, "src/app.go"), "package app\n\nfunc Rewritten() {}\n")
+	run(t, seed, "commit", "-q", "-am", "feature rewritten")
+	cForce := run(t, seed, "rev-parse", "HEAD")
+	run(t, seed, "push", "-q", "--force", "origin", "refs/heads/feature:refs/heads/feature")
+
+	f := &fakeMR{on: true, head: cForce, sourceBranch: "feature", targetBranch: "main"}
+	e.svc.MR = f
+	ref := MRRef{Repo: "g/r", Number: 22, URL: "mr:g/r!22"}
+
+	opened, err := e.svc.openMR(ctx, ws, ref, local, true)
+	if err != nil {
+		t.Fatalf("openMR(fetch=true) on force-pushed branch failed: %v", err)
+	}
+	if !opened.Fetched || opened.NeedFetch || opened.Spec == nil || opened.Spec.Head != cForce {
+		t.Fatalf("openMR(fetch=true) = %+v, want Fetched=true NeedFetch=false Head=%s", opened, cForce)
+	}
+	if got := run(t, local, "rev-parse", "refs/remotes/origin/feature"); got != cForce {
+		t.Fatalf("refs/remotes/origin/feature = %s, want force-updated %s", got, cForce)
+	}
+}
+
+func TestFetchMRSingleBranchCloneAndNonOriginRemote(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	bare, seed, c1 := initBareRemote(t, e.base)
+
+	// Add a third branch "other" so a --single-branch clone tracks only "other",
+	// with neither refs/remotes/<remote>/main nor refs/remotes/<remote>/feature.
+	run(t, seed, "checkout", "-q", "-b", "other", c1)
+	write(t, filepath.Join(seed, "other.txt"), "other\n")
+	run(t, seed, "add", "other.txt")
+	run(t, seed, "commit", "-q", "-m", "other branch")
+	cOther := run(t, seed, "rev-parse", "HEAD")
+	run(t, seed, "push", "-q", "origin", "other")
+
+	run(t, seed, "checkout", "-q", "main")
+	write(t, filepath.Join(seed, "README.md"), "main v2\n")
+	run(t, seed, "commit", "-q", "-am", "main v2")
+	cMain := run(t, seed, "rev-parse", "HEAD")
+	run(t, seed, "push", "-q", "origin", "main")
+
+	run(t, seed, "checkout", "-q", "feature")
+	run(t, seed, "merge", "-q", "--ff-only", "main")
+	write(t, filepath.Join(seed, "src/app.go"), "package app\n\nfunc SingleBranch() {}\n")
+	run(t, seed, "commit", "-q", "-am", "feature v2")
+	cFeat := run(t, seed, "rev-parse", "HEAD")
+	run(t, seed, "push", "-q", "origin", "feature")
+
+	local := filepath.Join(e.base, "home/repos/fetch-single/main")
+	run(t, e.base, "clone", "-q", "--single-branch", "--branch", "other", bare, local)
+	run(t, local, "remote", "rename", "origin", "upstream")
+	run(t, local, "remote", "set-url", "upstream", "git@git.example.com:g/r.git")
+	run(t, local, "config", "url."+bare+".insteadOf", "git@git.example.com:g/r.git")
+
+	root, err := workspace.MakeRoot(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := workspacetest.Create(e.svc.WS, "ws-fetch-single", []workspace.Root{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := &fakeMR{on: true, head: cFeat, sourceBranch: "feature", targetBranch: "main"}
+	e.svc.MR = f
+	ref := MRRef{Repo: "g/r", Number: 23, URL: "mr:g/r!23"}
+
+	opened, err := e.svc.openMR(ctx, ws, ref, local, true)
+	if err != nil {
+		t.Fatalf("openMR(fetch=true) on --single-branch clone failed: %v", err)
+	}
+	if !opened.Fetched || opened.NeedFetch || opened.Remote != "upstream" || opened.Spec == nil {
+		t.Fatalf("openMR(fetch=true) = %+v, want Fetched=true NeedFetch=false Remote=upstream Spec!=nil", opened)
+	}
+	if opened.Spec.Base != "refs/remotes/upstream/main" || opened.Spec.Head != cFeat {
+		t.Fatalf("openMR Spec = %+v, want Base=refs/remotes/upstream/main Head=%s", opened.Spec, cFeat)
+	}
+	if got := run(t, local, "rev-parse", "refs/remotes/upstream/main"); got != cMain {
+		t.Fatalf("refs/remotes/upstream/main = %s, want %s", got, cMain)
+	}
+	if got := run(t, local, "rev-parse", "refs/remotes/upstream/feature"); got != cFeat {
+		t.Fatalf("refs/remotes/upstream/feature = %s, want %s", got, cFeat)
+	}
+	if got := run(t, local, "rev-parse", "refs/remotes/upstream/other"); got != cOther {
+		t.Fatalf("refs/remotes/upstream/other = %s, want untouched %s", got, cOther)
+	}
+}
+
+func TestFetchMRDeduplicatesIdenticalBranchesAndRejectsInvalid(t *testing.T) {
+	base := isolate(t)
+	ctx := context.Background()
+	bare, seed, _ := initBareRemote(t, base)
+
+	local := filepath.Join(base, "home/repos/fetch-dedup/main")
+	run(t, base, "clone", "-q", bare, local)
+
+	write(t, filepath.Join(seed, "README.md"), "dedup v2\n")
+	run(t, seed, "commit", "-q", "-am", "main v2")
+	c2 := run(t, seed, "rev-parse", "HEAD")
+	run(t, seed, "push", "-q", "origin", "main")
+
+	// Identical source and target branches are deduplicated into a single refspec.
+	if err := fetchMR(ctx, local, "origin", MRInfo{SourceBranch: "main", TargetBranch: "main"}); err != nil {
+		t.Fatalf("fetchMR with identical source/target failed: %v", err)
+	}
+	if got := run(t, local, "rev-parse", "refs/remotes/origin/main"); got != c2 {
+		t.Fatalf("refs/remotes/origin/main = %s, want %s", got, c2)
+	}
+
+	// Empty branches return ErrInvalid.
+	if err := fetchMR(ctx, local, "origin", MRInfo{}); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "没有分支") {
+		t.Fatalf("fetchMR empty branches = %v, want ErrInvalid mentioning 没有分支", err)
+	}
+
+	// Invalid branch names (option injection, refspec separator, range) are rejected before git fetch.
+	for _, bad := range []string{"-bad", "a:b", "a..b"} {
+		if err := fetchMR(ctx, local, "origin", MRInfo{SourceBranch: bad, TargetBranch: "main"}); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "不合法") {
+			t.Fatalf("fetchMR bad branch %q = %v, want ErrInvalid mentioning 不合法", bad, err)
+		}
 	}
 }

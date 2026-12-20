@@ -1754,7 +1754,7 @@ button.sb-item:hover { background: color-mix(in oklab, var(--accent) 50%, transp
 .sb-item.hostres .warn { color: var(--status-warn); }
 .sb-item.hostres, .sb-item.localres { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 20px; }
 .conn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--status-ok); }
-.sb-item.retry, .sb-item.warn { color: var(--status-warn); }
+.sb-item.retry, .sb-item.warn, button.sb-item.retry:hover, button.sb-item.warn:hover { color: var(--status-warn); }
 /* FT124-02 「演示中」: the one item that must be seen while sharing the screen. */
 .sb-item.presenting { color: var(--status-warn); font-weight: 600; }
 .sb-item.retry .conn-dot { background: var(--status-warn); }

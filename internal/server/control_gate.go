@@ -414,6 +414,9 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		}
 		return &control.Error{Msg: fmt.Sprintf("后台任务 %s（自主级别 %s）不能调用 %s：后台任务只能用 argo ui 显示内容、做只读的 review/扩展/index 查询", from, level, req.Method), Code: control.CodeFailed}
 	}
+	if isGatewayOperatorMethod(req) {
+		return s.controlGateOperator(peer, req)
+	}
 	var extPeer *hostedCaller
 	extChecked := false
 	getExtPeer := func() *hostedCaller {
@@ -474,6 +477,24 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	return nil
 }
 
+// isGatewayOperatorMethod reports whether req invokes an operator-only gateway
+// control method. gateway.devices and gateway.tailcat.info remain read-only;
+// gateway.tailcat is exempt only for an exact JSON {"action":"status"} request
+// matching tailtransport.Manager.Register.
+func isGatewayOperatorMethod(req *control.Request) bool {
+	switch req.Method {
+	case "gateway.pair", "gateway.revoke":
+		return true
+	case "gateway.tailcat":
+		var p struct {
+			Action string `json:"action"`
+		}
+		return !(len(req.Params) > 0 && json.Unmarshal(req.Params, &p) == nil && p.Action == "status")
+	default:
+		return false
+	}
+}
+
 // controlGateOperator verifies that peer is an unaffiliated human operator
 // (not a background task, managed interactive Agent, reparented runner/term
 // Agent scope, unmanaged Agent CLI in a plain terminal, or external hosted
@@ -521,11 +542,13 @@ func (s *Server) controlGateOperator(peer int, req *control.Request) error {
 		}
 	}
 	action := req.Method
-	var p struct {
-		Action string `json:"action"`
-	}
-	if len(req.Params) > 0 && json.Unmarshal(req.Params, &p) == nil && strings.TrimSpace(p.Action) != "" {
-		action = strings.TrimSpace(p.Action)
+	if req.Method == "cli.operator" {
+		var p struct {
+			Action string `json:"action"`
+		}
+		if len(req.Params) > 0 && json.Unmarshal(req.Params, &p) == nil && strings.TrimSpace(p.Action) != "" {
+			action = strings.TrimSpace(p.Action)
+		}
 	}
 	if level != "" && level != providers.AutonomyFull {
 		req.Agent = true

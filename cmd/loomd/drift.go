@@ -309,6 +309,22 @@ func liveWrapperPIDs() []int {
 	return out
 }
 
+// stripLoomCallerEnv removes outer Argo task/run/terminal caller identity
+// variables so daemon-spawned helpers like `_restart-stack` do not forward a
+// stale launcher identity to `cli.operator`.
+func stripLoomCallerEnv(env []string) []string {
+	kept := make([]string, 0, len(env))
+	for _, e := range env {
+		key, _, _ := strings.Cut(e, "=")
+		switch key {
+		case "LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID":
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept
+}
+
 // spawnStackRestart starts `loomd _restart-stack` detached. The supervisor
 // and `loomd stop` signal serve's pid only, so the helper outlives serve.
 func spawnStackRestart(a stackArgs) error {
@@ -332,6 +348,7 @@ func spawnStackRestart(a stackArgs) error {
 	}
 	defer log.Close()
 	cmd := exec.Command(exe, append([]string{"_restart-stack"}, a.serveFlags()...)...)
+	cmd.Env = stripLoomCallerEnv(os.Environ())
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
 		return err
@@ -357,8 +374,14 @@ func restartStackCommand(args []string) error {
 	f := flag.NewFlagSet("argo _restart-stack", flag.ContinueOnError)
 	var a stackArgs
 	a.bindServeFlags(f, 0)
-	if err := parseCommand(f, args); err != nil || f.NArg() != 0 || a.port <= 0 || a.port > 65535 || a.tokenFile == "" {
+	if err := parseCommand(f, args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || a.port <= 0 || a.port > 65535 || a.tokenFile == "" {
 		return usageError(errors.New("usage: argo _restart-stack --port N --token-file FILE [--local] [--link PATH]"))
+	}
+	if err := requireOperatorCLI("argo _restart-stack", false, "重启本地 Argo 服务与看护进程属于破坏性运维操作，仅允许服务自身或用户交互终端执行"); err != nil {
+		return err
 	}
 	time.Sleep(restartStackSettle)
 	fmt.Fprintf(os.Stderr, "%s restart-stack: 重启看护进程与 Argo 服务（UD-03）\n", time.Now().Format(time.RFC3339))

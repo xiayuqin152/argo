@@ -17,7 +17,7 @@ import { app, hostIdentity, focusRef, stillFocused } from './state.js';
 import { refreshProfiles as loadProfiles } from './profiles-cache.js';
 import { LINK_WAIT_MS, newAttemptID } from './link.js';
 import { register } from './commands.js';
-import { modal, toast, toastError, confirmDialog, pickFolder, keyboardFocusIn, registerDialog } from './ui.js';
+import { modal, toast, toastError, confirmDialog, pickFolder, keyboardFocusIn, registerDialog, menuOpen } from './ui.js';
 import { showError, errorView } from './error-detail.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { captureFocusTarget, restoreFocus } from './focus.js';
@@ -462,7 +462,7 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
   bindImeGuard(input, ime);
   const ul = h('ul', { id: listId, role: 'listbox', 'aria-label': recipesOnly ? 'Agent 配方' : '常用命令' });
   const foot = h('div.p-foot', h('span', h('kbd', '↑↓'), ' 选择'), h('span', h('kbd', '↵'), ' 运行'), h('span', h('kbd', 'Esc'), ' 关闭'));
-  const back = h('div.backdrop', { 'data-native-overlay': true, onmousedown: (e) => { if (e.target === back) close(); } },
+  const back = h('div.backdrop', { 'data-native-overlay': true, onmousedown: (e) => { if (e.target === back && dialog.isTop() && !(typeof menuOpen === 'function' && menuOpen())) close(); } },
     h('div.palette', { role: 'dialog', 'aria-modal': 'true', 'aria-label': recipesOnly ? '运行 Agent 配方' : '运行常用命令' }, h('div.pinput', icon('terminal'), input), ul, foot));
   const prev = document.activeElement;
   const prevTarget = captureFocusTarget(prev);
@@ -575,7 +575,7 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
     paint();
   }
   function onKey(e) {
-    if (!dialog.isTop()) return;
+    if (!dialog.isTop() || (typeof menuOpen === 'function' && menuOpen())) return;
     // The IME owns candidate keys, including WebKit's final unmarked Enter
     // redispatch after compositionend.
     if (ime.ownsKeyDown(e)) return;
@@ -583,6 +583,7 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
     else if (e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); me.sel = me.items.length ? (me.sel - 1 + me.items.length) % me.items.length : 0; mark(); }
     else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); choose(me.sel); }
     else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+    else if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); e.stopPropagation(); if (document.activeElement !== input) input.focus(); }
   }
   input.addEventListener('input', (e) => { if (!e.isComposing && !ime.composing) filter(); });
   input.addEventListener('compositionend', () => filter());

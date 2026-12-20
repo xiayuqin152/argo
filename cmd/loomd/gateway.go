@@ -137,6 +137,9 @@ func pairWithControl(args []string, call controlCall) error {
 	if f.NArg() > 0 {
 		return usageError(errors.New("usage: argo pair [--transport direct|tailcat] [--host ADDR] [--no-qr]"))
 	}
+	if err := requireOperatorCLI("argo pair", false, "生成远程配对码或 Tailcat 凭据属于高权限安全操作，仅允许用户交互终端直接执行"); err != nil {
+		return err
+	}
 	if err := ensureServe(); err != nil {
 		return err
 	}
