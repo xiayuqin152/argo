@@ -547,6 +547,34 @@ func TestClientCancellationReachesHandler(t *testing.T) {
 	}
 }
 
+func TestCallWithoutClaims(t *testing.T) {
+	s := startServer(t)
+	var got []Request
+	s.Handle("claims.check", func(_ context.Context, req Request) (any, error) {
+		got = append(got, req)
+		return map[string]bool{"ok": true}, nil
+	})
+	t.Setenv("LOOM_RUN_ID", "outer-run")
+	t.Setenv("LOOM_TERMINAL_ID", "outer-term")
+	t.Setenv("LOOM_TASK_ID", "outer-task")
+
+	if err := CallWithoutClaims(context.Background(), "claims.check", map[string]int{"n": 1}, nil); err != nil {
+		t.Fatalf("CallWithoutClaims: %v", err)
+	}
+	if err := Call(context.Background(), "claims.check", map[string]int{"n": 2}, nil); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d requests, want 2", len(got))
+	}
+	if got[0].Run != "" || got[0].Terminal != "" || got[0].Task != "" {
+		t.Fatalf("CallWithoutClaims attached caller env claims: %+v", got[0])
+	}
+	if got[1].Run != "outer-run" || got[1].Terminal != "outer-term" || got[1].Task != "outer-task" {
+		t.Fatalf("Call did not preserve caller env claims: %+v", got[1])
+	}
+}
+
 // BG9-01: the Gate sees the connecting process as the kernel reports it and
 // runs before the handler; it can refuse a request or change its caller.
 func TestGateSeesThePeerBeforeTheHandler(t *testing.T) {

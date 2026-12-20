@@ -177,9 +177,6 @@ func TestControlGateSuperviseReportFastPath(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	if os.Geteuid() == 0 {
-		t.Skip("chmod 0 test requires non-root user")
-	}
 	base := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
@@ -200,15 +197,11 @@ func TestControlGateSuperviseReportFastPath(t *testing.T) {
 	supervisorParentPID = func() int { return me }
 	t.Cleanup(func() { supervisorParentPID = origPPID })
 
-	// Make TasksDir unreadable so any TaskCapOf call MUST fail closed.
 	tasksRoot, err := providers.TasksDir()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(tasksRoot, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(tasksRoot, 0); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(tasksRoot, 0700) })
@@ -217,19 +210,23 @@ func TestControlGateSuperviseReportFastPath(t *testing.T) {
 	s := &Server{extras: []Registrar{sv}}
 	params, _ := json.Marshal(supervise.Status{Supervisor: me, Serve: me})
 
-	// Verified supervisor peer takes the fast path without touching TasksDir.
-	if err := s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}); err != nil {
-		t.Fatalf("verified supervisor supervise.report did not fast-path: %v", err)
-	}
-
-	// Forged or non-matching peers must NOT fast-path and must fail closed on unreadable TasksDir.
 	child := exec.Command("sleep", "60")
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { child.Process.Kill(); child.Wait() })
 
-	for name, tc := range map[string]struct {
+	assertRejectedReport := func(label string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s unexpectedly bypassed ControlGate", label)
+		}
+		if control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "仅允许当前 serve 的看护进程调用") {
+			t.Fatalf("%s: got err=%v (code %d), want supervisor-only CodeFailed", label, err, control.ExitCode(err))
+		}
+	}
+
+	negativeCases := map[string]struct {
 		srv  *Server
 		peer int
 		req  control.Request
@@ -244,6 +241,16 @@ func TestControlGateSuperviseReportFastPath(t *testing.T) {
 			peer: me,
 			req:  control.Request{Method: supervise.MethodReport, Task: "worker", Params: params},
 		},
+		"non-empty-run-claim": {
+			srv:  s,
+			peer: me,
+			req:  control.Request{Method: supervise.MethodReport, Run: "lead", Params: params},
+		},
+		"non-empty-terminal-claim": {
+			srv:  s,
+			peer: me,
+			req:  control.Request{Method: supervise.MethodReport, Terminal: "term-1", Params: params},
+		},
 		"mismatched-status-supervisor": {
 			srv:  s,
 			peer: me,
@@ -254,36 +261,174 @@ func TestControlGateSuperviseReportFastPath(t *testing.T) {
 			peer: me,
 			req:  control.Request{Method: supervise.MethodReport, Params: params},
 		},
-		"other-method": {
-			srv:  s,
+		"missing-supervise-service": {
+			srv:  &Server{},
 			peer: me,
-			req:  control.Request{Method: "browser"},
+			req:  control.Request{Method: supervise.MethodReport, Params: params},
 		},
-	} {
-		req := tc.req
-		if err := tc.srv.ControlGate(tc.peer, &req); err == nil {
-			t.Fatalf("%s unexpectedly bypassed ControlGate", name)
+		"mismatched-service-supervisor": {
+			srv:  &Server{extras: []Registrar{supervise.NewService(sdir, child.Process.Pid)}},
+			peer: me,
+			req:  control.Request{Method: supervise.MethodReport, Params: params},
+		},
+	}
+
+	// Phase 1: Make TasksDir unreadable so any TaskCapOf call MUST fail closed,
+	// verifying that a real supervisor fast-paths around TasksDir scanning while
+	// non-supervise methods still hit TaskCapOf.
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(tasksRoot, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}); err != nil {
+			t.Fatalf("verified supervisor supervise.report did not fast-path: %v", err)
+		}
+		for name, tc := range negativeCases {
+			req := tc.req
+			assertRejectedReport("unreadable-tasks/"+name, tc.srv.ControlGate(tc.peer, &req))
+		}
+		if err := s.ControlGate(me, &control.Request{Method: "browser"}); err == nil {
+			t.Fatal("other-method unexpectedly bypassed ControlGate on unreadable TasksDir")
+		}
+		if err := os.Chmod(tasksRoot, 0700); err != nil {
+			t.Fatal(err)
 		}
 	}
 
-	// Tampered supervisor.start must also disable the fast path and fail closed.
-	if err := os.WriteFile(filepath.Join(sdir, "supervisor.start"), []byte("stale-token\n"), 0600); err != nil {
+	// Phase 2: With a normal readable tasks/ directory, supervise.report must
+	// still fail closed for every non-supervisor or claim-bearing caller
+	// (never falling through to ordinary ControlGate checks).
+	if err := s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}); err != nil {
+		t.Fatalf("verified supervisor supervise.report rejected with readable TasksDir: %v", err)
+	}
+	for name, tc := range negativeCases {
+		req := tc.req
+		assertRejectedReport("readable-tasks/"+name, tc.srv.ControlGate(tc.peer, &req))
+	}
+
+	// End-to-end socket check with readable tasks/: supervise.Report succeeds
+	// even when outer LOOM_* env vars were inherited, whereas control.Call
+	// carrying those ambient claims and spoofed non-supervisor peers both fail
+	// closed without mutating sv.View().
+	ctrl := control.NewServer()
+	ctrl.SetGate(s.ControlGate)
+	sv.RegisterControl(ctrl)
+	ctrlSock, err := control.SocketPath()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}); err == nil {
-		t.Fatal("mismatched supervisor.start unexpectedly fast-pathed")
+	if err := ctrl.Listen(ctrlSock); err != nil {
+		t.Fatal(err)
 	}
-	// All the PID fields can agree while this directory's lock still
-	// belongs to the original parent.
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	t.Setenv("LOOM_RUN_ID", "outer-run")
+	t.Setenv("LOOM_TERMINAL_ID", "outer-terminal")
+	t.Setenv("LOOM_TASK_ID", "outer-task")
+	if err := supervise.Report(context.Background(), supervise.Status{Supervisor: me, Serve: me, Restarts: 3}); err != nil {
+		t.Fatalf("supervise.Report with inherited outer LOOM_* env failed: %v", err)
+	}
+	if v := sv.View(); v.Status == nil || v.Status.Restarts != 3 {
+		t.Fatalf("view after legitimate supervise.Report: %+v", v)
+	}
+	err = control.Call(context.Background(), supervise.MethodReport, supervise.Status{Supervisor: me, Serve: me, Restarts: 99}, nil)
+	assertRejectedReport("socket/ambient-claims", err)
+	if v := sv.View(); v.Status == nil || v.Status.Restarts != 3 {
+		t.Fatalf("ambient-claim call mutated view: %+v", v)
+	}
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	supervisorParentPID = func() int { return child.Process.Pid }
+	err = control.Call(context.Background(), supervise.MethodReport, supervise.Status{Supervisor: me, Serve: me, Restarts: 88}, nil)
+	assertRejectedReport("socket/non-supervisor-spoof", err)
+	if v := sv.View(); v.Status == nil || v.Status.Restarts != 3 {
+		t.Fatalf("spoofed non-supervisor socket call mutated view: %+v", v)
+	}
+	supervisorParentPID = func() int { return me }
+
+	// Identity file checks with normal readable tasks/: tampered or partial
+	// identity files must fail closed, while legacy pre-identity-file
+	// supervisors (both supervisor.start and supervisor.exec absent) remain
+	// accepted only for the verified lock-holding parent PID.
+	startPath := filepath.Join(sdir, "supervisor.start")
+	execPath := filepath.Join(sdir, "supervisor.exec")
+	origStart, err := os.ReadFile(startPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origExec, err := os.ReadFile(execPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tampered supervisor.start fails closed.
+	if err := os.WriteFile(startPath, []byte("stale-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertRejectedReport("tampered-supervisor.start", s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}))
+
+	// Partial identity: missing supervisor.start with supervisor.exec present fails closed.
+	if err := os.Remove(startPath); err != nil {
+		t.Fatal(err)
+	}
+	assertRejectedReport("partial-missing-start", s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}))
+
+	// Partial identity: missing supervisor.start with empty supervisor.exec fails closed.
+	if err := os.WriteFile(execPath, []byte("   \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertRejectedReport("partial-missing-start-empty-exec", s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}))
+
+	// Partial identity: valid supervisor.start with missing supervisor.exec fails closed.
+	if err := os.WriteFile(startPath, origStart, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(execPath); err != nil {
+		t.Fatal(err)
+	}
+	assertRejectedReport("partial-missing-exec", s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}))
+
+	// Partial identity: valid supervisor.start with empty supervisor.exec fails closed.
+	if err := os.WriteFile(execPath, []byte(""), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertRejectedReport("partial-empty-exec", s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}))
+
+	// Legacy 1.0.9 supervisor (both supervisor.start and supervisor.exec absent):
+	// verified lock-holding parent passes, while wrong peers, non-empty claims,
+	// and non-lock-holders still fail closed.
+	if err := os.Remove(startPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(execPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}); err != nil {
+		t.Fatalf("legacy supervisor (no start/exec files) unexpectedly rejected: %v", err)
+	}
+	assertRejectedReport("legacy/wrong-peer", s.ControlGate(child.Process.Pid, &control.Request{Method: supervise.MethodReport, Params: params}))
+	assertRejectedReport("legacy/non-empty-task", s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Task: "worker", Params: params}))
+
+	// All PID fields can agree while this directory's lock still belongs to the
+	// original parent — both in legacy mode and with populated identity files.
 	other := child.Process.Pid
 	supervisorParentPID = func() int { return other }
 	write(t, supervise.PIDFile(sdir), strconv.Itoa(other))
-	write(t, filepath.Join(sdir, "supervisor.start"), procid.Start(other))
 	otherServer := &Server{extras: []Registrar{supervise.NewService(sdir, other)}}
-	params, _ = json.Marshal(supervise.Status{Supervisor: other, Serve: me})
-	if otherServer.isVerifiedSupervisor(other, params) {
+	otherParams, _ := json.Marshal(supervise.Status{Supervisor: other, Serve: me})
+	if otherServer.isVerifiedSupervisor(other, otherParams) {
+		t.Fatal("accepted a legacy supervisor without this state's lock")
+	}
+	assertRejectedReport("legacy/unheld-lock", otherServer.ControlGate(other, &control.Request{Method: supervise.MethodReport, Params: otherParams}))
+
+	write(t, startPath, procid.Start(other))
+	write(t, execPath, string(origExec))
+	if otherServer.isVerifiedSupervisor(other, otherParams) {
 		t.Fatal("accepted a supervisor without this state's lock")
 	}
+	assertRejectedReport("unheld-lock", otherServer.ControlGate(other, &control.Request{Method: supervise.MethodReport, Params: otherParams}))
 }
 
 func TestControlGateDeduplicatesTaskCallerAndCapPrecedence(t *testing.T) {

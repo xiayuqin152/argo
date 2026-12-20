@@ -1273,8 +1273,9 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .ppe-row .sub { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ppe-row .ppe-copy { flex: none; }
 .ppe-hint { padding: 0 8px 4px; color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 16px; }
-.usage-pop { position: fixed; z-index: 60; width: min(340px, calc(100vw - 16px)); max-height: min(70vh, 440px); overflow: auto;
+.usage-pop { position: fixed; z-index: 1000; width: min(340px, calc(100vw - 16px)); max-height: min(70vh, 440px); overflow: auto;
   background: var(--popover); color: var(--foreground); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-floating); }
+.usage-pop:has(~ .backdrop), .usage-pop:has(~ .usage-backdrop), .usage-pop:has(~ .monitor-backdrop) { z-index: 850; }
 .usage-pop:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -2px; }
 .usage-pop .up-head { display: flex; align-items: center; gap: 6px; padding: 8px 8px 6px 12px; border-bottom: 1px solid var(--border); }
 .usage-pop .up-head b { flex: none; font-size: var(--fs-md); }

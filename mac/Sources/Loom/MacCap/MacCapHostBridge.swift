@@ -644,7 +644,9 @@ final class MacCapHostBridge {
         let (title, detail) = MacCapAskText.card(caller: r.caller, caps: caps, action: "\(Self.describe(r.op.name)) \(target)",
                                                  hostName: hostName, opensChannel: r.op.name == "channel.open")
         let names = caps.map(\.title).joined(separator: "、")
-        Notifier.post(title: title, body: detail, hostName: hostName, hostID: hostID)
+        let noticeID = "loom.maccap.ask.\(hostID.uuidString).\(r.id)"
+        Notifier.post(title: title, body: detail, hostName: hostName, hostID: hostID, identifier: noticeID)
+        defer { Notifier.withdraw([noticeID]) }
         let card = MacCapCard(title: title, detail: detail, choices: [
             .init(title: "拒绝", value: "deny", isDestructive: true),
             .init(title: "本次会话允许", value: "session"),

@@ -15,6 +15,7 @@ import { register } from './commands.js';
 import { AUTONOMY, AUTONOMY_FIELD, LAST_AUTONOMY_KEY, autonomyLabel, initialAutonomy, rememberAutonomy } from './autonomy.js';
 import { showError, errorView } from './error-detail.js';
 import { levelBlocked } from './clis.js';
+import { beginNavigation } from './navigation.js';
 import {
   CONTINUE_LABEL, CRON_PRESETS, MODE_OPTIONS, NOTIFY_OPTIONS, ScheduledNotices,
   continueOffer, cronLabel, demoReplayItem, formProblem, hostPrecheckFailure, itemTags, precheckSummary, readOnlyText, modeLabel, nextRunText, runLabel, runTarget, runText, runTone, targetLabel, scheduleProfile,
@@ -726,37 +727,73 @@ async function focusScheduledTerminal(terminalId, ws, hostID = activeHostID()) {
   }
 }
 
+let noticeOpenSeq = 0;
+const removedHostEpoch = new Map();
+const inFlightNotices = new Map();
+
 async function openNotice(n) {
+  if (!n) return;
   const hostID = n?.hostID || activeHostID();
+  const originHost = activeHostID();
+  const epoch = removedHostEpoch.get(hostID) || 0;
   const hostApi = apiFor(hostID);
   if (n.taskId) {
+    const dedupeKey = `${hostID}\0${n.runId || ''}\0${n.taskId}`;
+    const existing = inFlightNotices.get(dedupeKey);
+    if (existing && existing()) return;
+    const seq = ++noticeOpenSeq;
+    const intent = typeof beginNavigation === 'function' ? beginNavigation() : () => true;
+    const stillValid = () => seq === noticeOpenSeq && intent()
+      && (typeof hostFocused !== 'function' || hostFocused(originHost))
+      && (removedHostEpoch.get(hostID) || 0) === epoch;
+    inFlightNotices.set(dedupeKey, stillValid);
     ensureStylesheet('scheduled', asset('/css/scheduled.css'));
     try {
       const run = n.runId ? await hostApi.scheduledRun(n.runId) : null;
-      return openRunFromNotice(run || { taskId: n.taskId, status: 'done' }, n, hostID);
-    } catch (e) { toastError('读取任务失败：', e); return; }
+      if (!stillValid()) return;
+      return await openRunFromNotice(run || { taskId: n.taskId, status: 'done' }, n, hostID, { intent, stillValid });
+    } catch (e) {
+      if (stillValid()) toastError('读取任务失败：', e);
+      return;
+    } finally {
+      if (inFlightNotices.get(dedupeKey) === stillValid) inFlightNotices.delete(dedupeKey);
+    }
   }
   if (n.terminalId) {
     return focusScheduledTerminal(n.terminalId, n.ws, hostID);
   }
+  const intent = typeof beginNavigation === 'function' ? beginNavigation() : () => true;
   if (hostID !== activeHostID()) {
     try {
       const main = await import('./main.js');
-      await main._debug.focusHost(hostID);
-      if (!hostFocused(hostID)) return;
-    } catch (e) { toastError('切换主机失败：', e); return; }
+      await main._debug.focusHost(hostID, { intent });
+      if (!intent() || !hostFocused(hostID) || (removedHostEpoch.get(hostID) || 0) !== epoch) return;
+    } catch (e) {
+      if (intent() && (removedHostEpoch.get(hostID) || 0) === epoch) toastError('切换主机失败：', e);
+      return;
+    }
+  } else if (!intent() || (removedHostEpoch.get(hostID) || 0) !== epoch) {
+    return;
   }
   openSettings('schedule');
 }
 
-async function openRunFromNotice(run, n, hostID = n?.hostID || activeHostID()) {
+async function openRunFromNotice(run, n, hostID = n?.hostID || activeHostID(), guard = null) {
   ensureStylesheet('scheduled', asset('/css/scheduled.css'));
+  const originHost = activeHostID();
+  const epoch = removedHostEpoch.get(hostID) || 0;
+  const intent = guard?.intent || (typeof beginNavigation === 'function' ? beginNavigation() : () => true);
+  const stillValid = guard?.stillValid || (() => intent()
+    && (typeof hostFocused !== 'function' || hostFocused(originHost))
+    && (removedHostEpoch.get(hostID) || 0) === epoch);
   const hostApi = apiFor(hostID);
   try {
     const t = await hostApi.taskTranscript(n.taskId, 0, 0);
+    if (!stillValid()) return;
     const offer = continueOffer(t);
     const picked = await modal({
       title: n.title,
+      navigationIntent: intent,
       body: h('div.sched-task',
         h('div.sched-task-head', h('span.sched-run-state', { dataset: { tone: runTone(run.status) } }, runLabel(run)),
           h('span', t.status || ''), h('span.sched-run-sum', n.body)),
@@ -764,9 +801,9 @@ async function openRunFromNotice(run, n, hostID = n?.hostID || activeHostID()) {
         offer.hint ? h('p.hint', offer.hint) : null),
       buttons: taskButtons(offer),
     });
-    if (picked === 'continue') await continueTask(n.taskId, n.ws || run?.ws, hostID);
+    if (picked === 'continue' && stillValid()) await continueTask(n.taskId, n.ws || run?.ws, hostID);
   } catch (e) {
-    toastError('读取任务失败：', e);
+    if (stillValid()) toastError('读取任务失败：', e);
   }
 }
 
@@ -839,5 +876,16 @@ function connectNotices() {
 }
 onCapsReady(connectNotices);
 bus.on('host', connectNotices);
+bus.on('hosts-removed', (ids) => {
+  for (const id of ids || []) {
+    removedHostEpoch.set(id, (removedHostEpoch.get(id) || 0) + 1);
+    noticesByHost.delete(id);
+    if (lastNotice?.hostID === id) lastNotice = null;
+    if (socket && socketHost === id) { socket.close(); socket = null; socketHost = null; }
+    for (const k of [...inFlightNotices.keys()]) {
+      if (k.startsWith(id + '\0')) inFlightNotices.delete(k);
+    }
+  }
+});
 window.addEventListener('pagehide', () => { socket?.close(); socket = null; });
 window.addEventListener('pageshow', (e) => { if (e.persisted) connectNotices(); });

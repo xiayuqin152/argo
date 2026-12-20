@@ -389,12 +389,6 @@ func checkConfirmLockTarget(t TaskMeta) string {
 // It reads the task under the task lock: ConfirmTaskCheck starts this
 // process while it still holds that lock and writes the confirmation after.
 func RunConfirmedCheck(id string) error {
-	// Tasks for this checkout waited for the check (QueueCheck).
-	defer func() {
-		if err := DrainQueue(); err != nil {
-			fmt.Fprintln(os.Stderr, "argo task: drain queue:", err)
-		}
-	}()
 	var t TaskMeta
 	if err := withTaskLock(id, func() (err error) { t, err = ReadTask(id); return err }); err != nil {
 		return err
@@ -402,6 +396,15 @@ func RunConfirmedCheck(id string) error {
 	if t.CheckSpec == nil || t.CheckSpec.ConfirmedAt == nil {
 		return fmt.Errorf("task %s has no confirmed check", id)
 	}
+	if !matchesCurrentRunner(t.RunnerPID, t.RunnerStart) {
+		return fmt.Errorf("task %s confirmed check is not assigned to runner process %d", id, os.Getpid())
+	}
+	// Tasks for this checkout waited for the check (QueueCheck).
+	defer func() {
+		if err := DrainQueue(); err != nil {
+			fmt.Fprintln(os.Stderr, "argo task: drain queue:", err)
+		}
+	}()
 	runTaskCheck(t)
 	return nil
 }

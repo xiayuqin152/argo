@@ -380,10 +380,10 @@ func laterTime(a, b time.Time) time.Time {
 }
 
 // reconcileMember aligns a native non-runner member's status with state.Of:
-// non-askLive Active/Waiting members settle to model.Stopped when the lead
-// stopped, when they precede a user reset, or when an Active non-workflow
-// member exceeded state.ChildTTL. Ended timestamps are deterministic so cached
-// JSON responses stay stable.
+// Active/Waiting members settle to model.Stopped when the lead stopped, when
+// they precede a user reset, or when an Active non-workflow member exceeded
+// state.ChildTTL. Ended timestamps are deterministic so cached JSON responses
+// stay stable.
 func reconcileMember(snap model.Snapshot, a model.Agent, activeWfs map[string]bool, reset, now time.Time) (model.Agent, bool) {
 	if a.ParentID == "" || a.OwnsRunner() || a.Status.Ended() {
 		return a, false
@@ -393,8 +393,8 @@ func reconcileMember(snap model.Snapshot, a model.Agent, activeWfs map[string]bo
 	last := memberLastActivity(a)
 	preReset := !reset.IsZero() && !last.After(reset)
 	inActiveWf := a.Workflow != "" && activeWfs[a.Workflow]
-	expired := !now.IsZero() && a.Status == model.Active && !inActiveWf && !askLive && !last.IsZero() && now.Sub(last) >= state.ChildTTL
-	if (a.Status == model.Active || a.Status == model.Waiting) && !askLive && (leadStopped || preReset || expired) {
+	expired := !now.IsZero() && a.Status == model.Active && !inActiveWf && !last.IsZero() && now.Sub(last) >= state.ChildTTL
+	if (a.Status == model.Active || a.Status == model.Waiting) && (leadStopped || preReset || expired) {
 		var endAt time.Time
 		switch {
 		case preReset:
@@ -414,16 +414,22 @@ func reconcileMember(snap model.Snapshot, a model.Agent, activeWfs map[string]bo
 		a.Status = model.Stopped
 		a.StatusAt = endAt
 		a.Ask = nil
+		a.Permission = nil
 		a.Compacting = false
 		a.CompactingAt = time.Time{}
 		a.Open = nil
 		return a, true
 	}
+	changed := false
 	if a.Ask != nil && !askLive {
 		a.Ask = nil
-		return a, true
+		changed = true
 	}
-	return a, false
+	if a.Permission != nil && !a.Permission.At.After(reset) {
+		a.Permission = nil
+		changed = true
+	}
+	return a, changed
 }
 
 // currentMembers reconciles cached memberView Ask/Active/Waiting flags against

@@ -113,9 +113,10 @@ type View struct {
 }
 
 // Service is serve's side: it keeps the supervisor's reports and answers
-// GET /api/supervise. The report arrives over the control socket, which
-// only processes of the same uid reach (the same boundary as every agent
-// CLI); a report is display data only and changes nothing in serve.
+// GET /api/supervise. Reports arrive over the control socket and are restricted
+// to this serve's verified supervisor process (enforced fail-closed by
+// server.ControlGate and checked again here against both req.Peer and
+// Status.Supervisor).
 type Service struct {
 	stateDir   string
 	supervisor int // pid from LOOM_SUPERVISED, 0 when not supervised
@@ -130,6 +131,9 @@ func NewService(stateDir string, supervisor int) *Service {
 	return &Service{stateDir: stateDir, supervisor: supervisor}
 }
 
+// Supervisor returns the PID of this serve's supervisor, or 0 when unsupervised.
+func (s *Service) Supervisor() int { return s.supervisor }
+
 // RegisterControl adds supervise.report.
 func (s *Service) RegisterControl(c *control.Server) {
 	c.Handle(MethodReport, s.report)
@@ -140,8 +144,12 @@ func (s *Service) report(_ context.Context, req control.Request) (any, error) {
 	if err := json.Unmarshal(req.Params, &st); err != nil {
 		return nil, &control.Error{Msg: "supervise.report：" + err.Error(), Code: control.CodeUsage}
 	}
-	if s.supervisor == 0 || st.Supervisor != s.supervisor {
-		return nil, &control.Error{Msg: fmt.Sprintf("supervise.report 来自 pid %d，不是这个 serve 的看护进程", st.Supervisor), Code: control.CodeFailed}
+	if s.supervisor == 0 || st.Supervisor != s.supervisor || (req.Peer != 0 && req.Peer != s.supervisor) {
+		caller := st.Supervisor
+		if req.Peer != 0 && req.Peer != s.supervisor {
+			caller = req.Peer
+		}
+		return nil, &control.Error{Msg: fmt.Sprintf("supervise.report 来自 pid %d，不是这个 serve 的看护进程", caller), Code: control.CodeFailed}
 	}
 	if len(st.Events) > MaxEvents {
 		st.Events = st.Events[len(st.Events)-MaxEvents:]
@@ -198,7 +206,8 @@ func Notify(ctx context.Context, e Event) error {
 	return control.Call(ctx, "ui.notify", map[string]string{"title": title, "body": body, "id": e.ID}, nil)
 }
 
-// Report sends the status to serve.
+// Report sends the status to serve without attaching ambient LOOM_* caller
+// claims that the supervisor may have inherited from the launching shell.
 func Report(ctx context.Context, st Status) error {
-	return control.Call(ctx, MethodReport, st, nil)
+	return control.CallWithoutClaims(ctx, MethodReport, st, nil)
 }

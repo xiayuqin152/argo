@@ -560,6 +560,15 @@ func Call(ctx context.Context, method string, params, out any) error {
 	return CallStream(ctx, method, params, out, nil)
 }
 
+// CallWithoutClaims sends one request without attaching ambient LOOM_RUN_ID,
+// LOOM_TERMINAL_ID, or LOOM_TASK_ID environment variables. Daemon-internal
+// callers authorized solely by kernel peer identity (such as supervise.Report)
+// use this so inherited outer Argo environment variables do not attach
+// unrelated caller claims.
+func CallWithoutClaims(ctx context.Context, method string, params, out any) error {
+	return callStreamContext(ctx, method, params, out, nil, false)
+}
+
 // CallStream acknowledges each chunk only after the consumer returns successfully.
 // Consumers that wait on I/O should use CallStreamContext to observe cancellation.
 func CallStream(ctx context.Context, method string, params, out any, chunk func(Chunk) error) error {
@@ -573,6 +582,10 @@ func CallStream(ctx context.Context, method string, params, out any, chunk func(
 // including when the server stops waiting for an ACK. A blocking consumer must
 // honor that context. The call waits for it to finish before returning.
 func CallStreamContext(ctx context.Context, method string, params, out any, chunk func(context.Context, Chunk) error) error {
+	return callStreamContext(ctx, method, params, out, chunk, true)
+}
+
+func callStreamContext(ctx context.Context, method string, params, out any, chunk func(context.Context, Chunk) error, includeClaims bool) error {
 	path, err := SocketPath()
 	if err != nil {
 		return err
@@ -582,10 +595,14 @@ func CallStreamContext(ctx context.Context, method string, params, out any, chun
 	if err != nil {
 		return dialError(err)
 	}
-	return callStream(ctx, conn, method, params, out, chunk)
+	return callStreamWithClaims(ctx, conn, method, params, out, chunk, includeClaims)
 }
 
 func callStream(ctx context.Context, conn net.Conn, method string, params, out any, chunk func(context.Context, Chunk) error) error {
+	return callStreamWithClaims(ctx, conn, method, params, out, chunk, true)
+}
+
+func callStreamWithClaims(ctx context.Context, conn net.Conn, method string, params, out any, chunk func(context.Context, Chunk) error, includeClaims bool) error {
 	// The server waits for each ACK, but can still send a final error while
 	// output is blocked. Keep reading and let one consumer own all ACKs.
 	var chunks chan Chunk
@@ -617,9 +634,12 @@ func callStream(ctx context.Context, conn net.Conn, method string, params, out a
 	} else {
 		conn.SetDeadline(time.Now().Add(10 * time.Minute))
 	}
-	run := os.Getenv("LOOM_RUN_ID")
-	terminal := os.Getenv("LOOM_TERMINAL_ID")
-	task := os.Getenv("LOOM_TASK_ID")
+	var run, terminal, task string
+	if includeClaims {
+		run = os.Getenv("LOOM_RUN_ID")
+		terminal = os.Getenv("LOOM_TERMINAL_ID")
+		task = os.Getenv("LOOM_TASK_ID")
+	}
 	var err error
 	if params != nil {
 		err = json.NewEncoder(conn).Encode(wireRequestWithParams{

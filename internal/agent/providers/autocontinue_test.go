@@ -445,6 +445,7 @@ EOF`)
 	runner := testRunner(t, dir)
 	first := TaskMeta{ID: "codex-capacity-auto", CLI: "codex", Engine: "codex", Autonomy: AutonomyReadonly,
 		Workdir: dir, Status: TaskStarting, Created: time.Now(), Executable: runner,
+		RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid()),
 		AutoLimit: 1, AutoContinue: 1, Attempts: maxTaskRetries}
 	writeTaskFixture(t, first, "prompt")
 	if err := RunTask(first.ID); err != nil {

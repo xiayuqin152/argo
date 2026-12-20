@@ -40,8 +40,11 @@ func TestApprovalReadFollowsOriginalWorkspaceAndSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	read(owner, http.StatusForbidden)
-	if _, err := s.approvals.decide(item.ID, false); err != nil || item.FeedbackError == "" {
-		t.Fatalf("approval feedback followed a workspace move: %+v, %v", item, err)
+	if _, err := s.approvals.decide(item.ID, false); err == nil || !strings.Contains(err.Error(), "已过期") || item.Status != approvalExpired {
+		t.Fatalf("approval survived a workspace move: %+v, %v", item, err)
+	}
+	if pending := s.approvals.pending(); len(pending) != 0 {
+		t.Fatalf("expired approval still pending: %+v", pending)
 	}
 	m.WorkspaceID = owner.Workspace
 	if err := store.Promote(m); err != nil {
@@ -356,14 +359,24 @@ func TestApprovalFeedbackSessionBinding(t *testing.T) {
 			waitNotUnmanaged(t, e, term.ID)
 			startWakeCLI(t, e, term.ID, root, "claude", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
 			w := e.do("POST", "/api/agent-approvals/"+receipt.ID+"/"+decision, nil, e.pageCookie(), origin("http://"+e.host))
-			if w.Code != http.StatusOK {
-				t.Fatalf("decision: %d %s", w.Code, w.Body)
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "已过期") {
+				t.Fatalf("stale approval after session swap must expire: %d %s", w.Code, w.Body)
+			}
+			item, err := e.s.approvals.get(receipt.ID)
+			if err != nil || item.Status != approvalExpired || item.FinishedAt.IsZero() {
+				t.Fatalf("expired audit missing after session swap: %+v %v", item, err)
+			}
+			if pending := e.s.approvals.pending(); len(pending) != 0 {
+				t.Fatalf("expired approval still pending: %+v", pending)
+			}
+			var lp struct{ Text string }
+			e.api("GET", "/api/agents/lead-prompt", nil, &lp)
+			if lp.Text == "fixture approval" {
+				t.Fatalf("expired approval executed stale side effect: %+v", lp)
 			}
 			e.s.wakes.deliverDue(time.Now())
-			for _, item := range e.s.wakes.list(term.ID) {
-				if item.Status != "discarded" || item.Reason == "" {
-					t.Fatalf("late feedback must be discarded: %+v", item)
-				}
+			if wakes := e.s.wakes.list(term.ID); len(wakes) != 0 {
+				t.Fatalf("expired approval queued feedback: %+v", wakes)
 			}
 			assertWakeAbsent(t, log, "审批 "+receipt.ID)
 		})

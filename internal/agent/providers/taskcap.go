@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"loom/internal/agent/store"
+	"loom/internal/paths"
 	"loom/internal/procid"
 	"loom/internal/worktreesetup"
 )
@@ -147,9 +149,13 @@ type taskCapOwner struct {
 }
 
 type peerAncestor struct {
-	pid    int
-	start  string
-	cgroup string
+	pid        int
+	ppid       int
+	start      string
+	cgroup     string
+	argv       []string
+	runnerID   string
+	wrapperRun string
 }
 
 type taskCapProbeResult struct {
@@ -332,16 +338,244 @@ func collectPeerAncestors(pid int) []peerAncestor {
 		cg := cgroupTask(pid)
 		info, ok := procid.StatMeta(pid)
 		start := ""
+		ppid := 0
+		var argv []string
+		runnerID := ""
+		wrapperRun := ""
 		if ok {
 			start = info.Start
+			ppid = info.PPID
+			argv = procid.Args(pid)
+			if len(argv) > 0 {
+				if id, matched := taskRunnerArgv(argv); matched {
+					runnerID = id
+				}
+				if run, matched := agentWrapperRun(argv); matched {
+					wrapperRun = run
+				}
+			}
 		}
-		out = append(out, peerAncestor{pid: pid, start: start, cgroup: cg})
+		out = append(out, peerAncestor{
+			pid:        pid,
+			ppid:       ppid,
+			start:      start,
+			cgroup:     cg,
+			argv:       argv,
+			runnerID:   runnerID,
+			wrapperRun: wrapperRun,
+		})
 		if !ok || info.PPID == pid {
 			break
 		}
 		pid = info.PPID
 	}
 	return out
+}
+
+// canonicalPath resolves symlinks across the longest existing prefix of p
+// without creating missing directories, so symlinked XDG_STATE_HOME aliases
+// match their target even when loom/ has not been created yet.
+func canonicalPath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
+
+func stateDirFromEnv(env map[string]string) (string, error) {
+	if base := env["XDG_STATE_HOME"]; base != "" {
+		if !filepath.IsAbs(base) {
+			return "", errors.New("XDG_STATE_HOME must be an absolute path")
+		}
+		return filepath.Join(base, "loom"), nil
+	}
+	if home := env["HOME"]; home != "" {
+		if !filepath.IsAbs(home) {
+			return "", errors.New("HOME must be an absolute path")
+		}
+		return filepath.Join(home, ".local", "state", "loom"), nil
+	}
+	return "", errors.New("缺少 XDG_STATE_HOME 与 HOME")
+}
+
+func configPathFromEnv(xdgConfigHome, home string) (string, error) {
+	if xdgConfigHome != "" {
+		if !filepath.IsAbs(xdgConfigHome) {
+			return "", errors.New("XDG_CONFIG_HOME must be an absolute path")
+		}
+		return filepath.Join(xdgConfigHome, "loom", "config.json"), nil
+	}
+	if home != "" {
+		if !filepath.IsAbs(home) {
+			return "", errors.New("HOME must be an absolute path")
+		}
+		if runtime.GOOS == "darwin" {
+			return filepath.Join(home, "Library", "Application Support", "loom", "config.json"), nil
+		}
+		return filepath.Join(home, ".config", "loom", "config.json"), nil
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "loom", "config.json"), nil
+}
+
+func enclosingArgoAncestorLabel(wrapperRun, runnerID string) (kind, id string, ok bool) {
+	if wrapperRun != "" {
+		return "Agent", wrapperRun, true
+	}
+	if runnerID != "" {
+		return "后台任务", runnerID, true
+	}
+	return "", "", false
+}
+
+func verifyEnclosingAncestorStateDir(pid int, start, kind, id string) error {
+	callerState, err := paths.StateDir()
+	if err != nil {
+		return err
+	}
+	sessionsRoot, err := store.Root()
+	if err != nil {
+		return err
+	}
+	env, ok := procid.Env(pid, start, "XDG_STATE_HOME", "HOME")
+	if !ok {
+		return fmt.Errorf("无法读取上层%s %s（PID %d）的状态目录环境", kind, id, pid)
+	}
+	ancestorState, err := stateDirFromEnv(env)
+	if err != nil {
+		return fmt.Errorf("无法解析上层%s %s（PID %d）的状态目录：%w", kind, id, pid, err)
+	}
+	want := canonicalPath(ancestorState)
+	if canonicalPath(callerState) != want || canonicalPath(filepath.Dir(sessionsRoot)) != want {
+		return fmt.Errorf("当前状态目录与上层%s %s 的状态目录不一致，拒绝校验权限", kind, id)
+	}
+	return nil
+}
+
+// verifySelfAncestorStateDir ensures a process running inside an enclosing
+// `_agent`, `task _run|_check|_mutate`, or `_task-process-owner` ancestor
+// cannot forge XDG_STATE_HOME or HOME to hide or replace manifest.json,
+// meta.json, or control.sock. Unaffiliated callers have no such ancestor and
+// remain completely unaffected (preserving testisolate and absent-state tests).
+func verifySelfAncestorStateDir(ancestors []peerAncestor) error {
+	self := os.Getpid()
+	for _, a := range ancestors {
+		if a.pid == self {
+			continue
+		}
+		if kind, id, ok := enclosingArgoAncestorLabel(a.wrapperRun, a.runnerID); ok {
+			if err := verifyEnclosingAncestorStateDir(a.pid, a.start, kind, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func verifySelfAncestorStateDirInfo(ancestors []procid.Info) error {
+	self := os.Getpid()
+	for _, p := range ancestors {
+		if p.PID == self {
+			continue
+		}
+		wrapperRun, _ := agentWrapperRun(p.Argv)
+		runnerID, _ := taskRunnerArgv(p.Argv)
+		if kind, id, ok := enclosingArgoAncestorLabel(wrapperRun, runnerID); ok {
+			if err := verifyEnclosingAncestorStateDir(p.PID, p.Start, kind, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkOrphanedSelfTaskCgroup fails closed when the current process is inside
+// an argo-task-*/loom-task-* cgroup whose topmost scoped ancestor was detached
+// from its task runner and adopted by init or systemd --user (so no enclosing
+// runner ancestor exists to verify XDG_STATE_HOME against).
+func checkOrphanedSelfTaskCgroup(ancestors []peerAncestor) error {
+	topIdx := -1
+	for i, a := range ancestors {
+		if a.cgroup != "" {
+			topIdx = i
+		}
+	}
+	if topIdx < 0 {
+		return nil
+	}
+	top := ancestors[topIdx]
+	if top.ppid <= 1 {
+		return fmt.Errorf("孤立后台任务进程（%s）无法核验状态目录与权限", top.cgroup)
+	}
+	if topIdx+1 < len(ancestors) {
+		parent := ancestors[topIdx+1]
+		if isSystemdUserManager(procid.Info{PID: parent.pid, PPID: parent.ppid, Argv: parent.argv}) {
+			return fmt.Errorf("孤立后台任务进程（%s）无法核验状态目录与权限", top.cgroup)
+		}
+	}
+	return nil
+}
+
+func checkUnmatchedTaskAncestors(peer int, ancestors []peerAncestor, owners []taskCapOwner, matchedPID map[int]bool, broken []taskReadProblem, idx *taskCapIndex) error {
+	matchedID := make(map[string]bool, len(owners)*2)
+	for _, o := range owners {
+		if o.entry.id != "" {
+			matchedID[o.entry.id] = true
+		}
+		if o.entry.dirID != "" {
+			matchedID[o.entry.dirID] = true
+		}
+	}
+	brokenID := make(map[string]bool, len(broken))
+	for _, b := range broken {
+		brokenID[b.id] = true
+	}
+	for _, a := range ancestors {
+		if a.cgroup != "" && !matchedID[a.cgroup] && !brokenID[a.cgroup] {
+			return fmt.Errorf("后台任务 %s 的记录不存在或无法核验", a.cgroup)
+		}
+		if a.runnerID != "" && !matchedPID[a.pid] && !brokenID[a.runnerID] {
+			// A trusted finishing runner (`task _run`/`_check`/`_mutate`) calling
+			// DrainQueue after its task already ended matches its own ended record.
+			if idx != nil && a.pid == peer && a.start != "" {
+				verifiedEndedRunner := false
+				for _, dirID := range idx.byMetaID[a.runnerID] {
+					if e, ok := idx.entries[dirID]; ok && e.ended && !e.absent && e.brokenErr == nil &&
+						((e.runnerPID == a.pid && e.runnerStart == a.start) ||
+							(e.mutationRunnerPID == a.pid && e.mutationRunnerStart == a.start)) {
+						verifiedEndedRunner = true
+						break
+					}
+				}
+				if verifiedEndedRunner {
+					continue
+				}
+			}
+			return fmt.Errorf("后台任务 %s 的执行器身份无法核验", a.runnerID)
+		}
+	}
+	return nil
 }
 
 func validTaskDirID(id string) bool {
@@ -451,11 +685,9 @@ func probeTaskCapEntry(dir, dirID string, prev taskCapEntry, hasPrev, readOnly b
 		entry.processOwnerPID = t.ProcessOwnerPID
 		entry.processOwnerStart = t.ProcessOwnerStart
 	} else {
-		if checkActive {
-			entry.runnerPID = t.RunnerPID
-			entry.runnerStart = t.RunnerStart
-		}
-		if mutationActive {
+		entry.runnerPID = t.RunnerPID
+		entry.runnerStart = t.RunnerStart
+		if t.Mutation != nil {
 			entry.mutationRunnerPID = t.Mutation.RunnerPID
 			entry.mutationRunnerStart = t.Mutation.RunnerStart
 		}
@@ -475,6 +707,14 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 	// Walk peer ancestors via StatMeta and cgroupTask first so any matched
 	// cgroup task IDs can be loaded directly without waiting for full scans.
 	ancestors := collectPeerAncestors(peer)
+	if peer == os.Getpid() {
+		if err := verifySelfAncestorStateDir(ancestors); err != nil {
+			return nil, nil, err
+		}
+		if err := checkOrphanedSelfTaskCgroup(ancestors); err != nil {
+			return nil, nil, err
+		}
+	}
 
 	dir, err := TasksDir()
 	if err != nil {
@@ -489,6 +729,9 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 			idx.resetLocked(dir)
 		}
 		idx.mu.Unlock()
+		if err := checkUnmatchedTaskAncestors(peer, ancestors, nil, nil, nil, nil); err != nil {
+			return nil, nil, err
+		}
 		return nil, nil, nil
 	}
 	if err != nil {
@@ -523,24 +766,28 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 			prevEntries[id] = e
 		}
 	}
-	for _, a := range ancestors {
-		if a.cgroup == "" {
-			continue
+	addProbeID := func(taskID string) {
+		if taskID == "" {
+			return
 		}
 		matched := false
-		for _, dirID := range idx.byMetaID[a.cgroup] {
+		for _, dirID := range idx.byMetaID[taskID] {
 			probeSet[dirID] = struct{}{}
 			if e, ok := idx.entries[dirID]; ok {
 				prevEntries[dirID] = e
 			}
 			matched = true
 		}
-		if !matched && validTaskDirID(a.cgroup) {
-			probeSet[a.cgroup] = struct{}{}
-			if e, ok := idx.entries[a.cgroup]; ok {
-				prevEntries[a.cgroup] = e
+		if !matched && validTaskDirID(taskID) {
+			probeSet[taskID] = struct{}{}
+			if e, ok := idx.entries[taskID]; ok {
+				prevEntries[taskID] = e
 			}
 		}
+	}
+	for _, a := range ancestors {
+		addProbeID(a.cgroup)
+		addProbeID(a.runnerID)
 	}
 	var knownIDs map[string]struct{}
 	if needReadDir {
@@ -566,6 +813,9 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 				idx.resetLocked(dir)
 			}
 			idx.mu.Unlock()
+			if err := checkUnmatchedTaskAncestors(peer, ancestors, nil, nil, nil, nil); err != nil {
+				return nil, nil, err
+			}
 			return nil, nil, nil
 		}
 		if err != nil {
@@ -718,7 +968,9 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 
 	var owners []taskCapOwner
 	seen := map[string]bool{}
+	matchedPID := map[int]bool{}
 	add := func(e taskCapEntry, pid int) {
+		matchedPID[pid] = true
 		key := e.id
 		if key == "" {
 			key = "\x00" + e.dirID
@@ -751,6 +1003,9 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 				}
 			}
 		}
+	}
+	if err := checkUnmatchedTaskAncestors(peer, ancestors, owners, matchedPID, broken, idx); err != nil {
+		return nil, nil, err
 	}
 	return owners, broken, nil
 }
@@ -1144,6 +1399,58 @@ func taskProcessOwners(pid int, tasks []TaskMeta) []taskProcessOwner {
 	return owners
 }
 
+// taskProcessOwnersChecked enforces the same state-dir and unmatched-ancestor
+// fail-closed boundaries as taskCapIndex.lookup before recording task parent
+// hierarchy and L3 delegation limits.
+func taskProcessOwnersChecked(pid int, tasks []TaskMeta) ([]taskProcessOwner, error) {
+	ancestors := collectPeerAncestors(pid)
+	if pid == os.Getpid() {
+		if err := verifySelfAncestorStateDir(ancestors); err != nil {
+			return nil, err
+		}
+		if err := checkOrphanedSelfTaskCgroup(ancestors); err != nil {
+			return nil, err
+		}
+	}
+	owners := taskProcessOwners(pid, tasks)
+	byID := make(map[string]TaskMeta, len(tasks))
+	for _, task := range tasks {
+		if task.ID != "" {
+			byID[task.ID] = task
+		}
+	}
+	matchedID := make(map[string]bool, len(owners))
+	matchedPID := make(map[int]bool, len(owners))
+	for _, o := range owners {
+		matchedID[o.task.ID] = true
+		matchedPID[o.pid] = true
+	}
+	for _, a := range ancestors {
+		if a.cgroup != "" && !matchedID[a.cgroup] {
+			return nil, fmt.Errorf("后台任务 %s 的记录不存在或无法核验", a.cgroup)
+		}
+		if a.runnerID != "" && !matchedPID[a.pid] {
+			if a.start != "" {
+				if t, ok := byID[a.runnerID]; ok {
+					activeMatch := (!t.Ended() && (t.PID == a.pid && t.ProcessStart == a.start ||
+						t.RunnerPID == a.pid && t.RunnerStart == a.start ||
+						t.ProcessOwnerPID == a.pid && t.ProcessOwnerStart == a.start)) ||
+						(taskCheckPIDAncestryActive(t) && t.RunnerPID == a.pid && t.RunnerStart == a.start) ||
+						(taskMutationPIDAncestryActive(t) && t.Mutation.RunnerPID == a.pid && t.Mutation.RunnerStart == a.start)
+					endedSelfRunner := a.pid == pid && t.Ended() &&
+						((t.RunnerPID == a.pid && t.RunnerStart == a.start) ||
+							(t.Mutation != nil && t.Mutation.RunnerPID == a.pid && t.Mutation.RunnerStart == a.start))
+					if activeMatch || endedSelfRunner {
+						continue
+					}
+				}
+			}
+			return nil, fmt.Errorf("后台任务 %s 的执行器身份无法核验", a.runnerID)
+		}
+	}
+	return owners, nil
+}
+
 func checkTaskDelegation(owners []taskProcessOwner) error {
 	for _, owner := range owners {
 		if owner.task.Level != nil && *owner.task.Level >= 3 {
@@ -1306,6 +1613,11 @@ func agentRunsFromPeer(peer int, readOnly bool) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if peer == os.Getpid() {
+		if err := verifySelfAncestorStateDirInfo(ancestors); err != nil {
+			return nil, err
+		}
+	}
 	byPID := make(map[int]int, len(ancestors))
 	var wrapperHits []agentWrapperHit
 	for distance, p := range ancestors {
@@ -1428,6 +1740,11 @@ func VerifyAgentRunCaller(peer int, targetRun, claimedTask string) error {
 	}
 	if isOrphanedChain(ancestors) {
 		return fmt.Errorf("孤儿进程不能向 Agent %s 写入事件", targetRun)
+	}
+	if peer == os.Getpid() {
+		if err := verifySelfAncestorStateDirInfo(ancestors); err != nil {
+			return err
+		}
 	}
 	var matchedWrapper *procid.Info
 	wrapperCount := 0

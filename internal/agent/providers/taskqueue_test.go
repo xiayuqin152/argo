@@ -383,7 +383,7 @@ if [ "$n" -le 1 ]; then
 fi
 echo "recovered"`)
 	t.Setenv("COUNTER", counter)
-	meta := TaskMeta{ID: "retry", CLI: "dscc", Engine: "claude", Autonomy: AutonomyReadonly, SessionID: "old-session", Workdir: dir, Status: TaskStarting, Created: time.Now()}
+	meta := TaskMeta{ID: "retry", CLI: "dscc", Engine: "claude", Autonomy: AutonomyReadonly, SessionID: "old-session", Workdir: dir, Status: TaskStarting, Created: time.Now(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid())}
 	writeTaskFixture(t, meta, "prompt")
 	if err := RunTask(meta.ID); err != nil {
 		t.Fatal(err)
@@ -419,7 +419,7 @@ func TestTaskRetryBudgetAndNonRetryable(t *testing.T) {
 			t.Cleanup(func() { taskRetryBase = old })
 			dir := taskTestEnvironment(t)
 			taskTestScript(t, filepath.Join(dir, "dscc"), tc.body)
-			meta := TaskMeta{ID: "retry", CLI: "dscc", Engine: "claude", Autonomy: AutonomyReadonly, SessionID: "s", Workdir: dir, Status: TaskStarting, Created: time.Now()}
+			meta := TaskMeta{ID: "retry", CLI: "dscc", Engine: "claude", Autonomy: AutonomyReadonly, SessionID: "s", Workdir: dir, Status: TaskStarting, Created: time.Now(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid())}
 			writeTaskFixture(t, meta, "prompt")
 			if err := RunTask(meta.ID); err != nil {
 				t.Fatal(err)
@@ -478,7 +478,7 @@ if [ "$n" -le 2 ]; then
   exit 1
 fi
 echo "recovered"`)
-	meta := TaskMeta{ID: "noflap", CLI: "dscc", Engine: "claude", Autonomy: AutonomyReadonly, SessionID: "s", Workdir: dir, Status: TaskStarting, Created: time.Now()}
+	meta := TaskMeta{ID: "noflap", CLI: "dscc", Engine: "claude", Autonomy: AutonomyReadonly, SessionID: "s", Workdir: dir, Status: TaskStarting, Created: time.Now(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid())}
 	writeTaskFixture(t, meta, "prompt")
 	done := make(chan error, 1)
 	go func() { done <- RunTask(meta.ID) }()
@@ -535,7 +535,7 @@ cat <<'EOF'
 {"type":"thread.started","thread_id":"capacity-thread"}
 `+jsonLines(t, evidenceText("codex", "result", result))+`{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
 EOF`)
-	meta := TaskMeta{ID: "codex-capacity-retry", CLI: "codex", Engine: "codex", Autonomy: AutonomyReadonly, SessionID: "capacity-thread", Workdir: dir, Status: TaskStarting, Created: time.Now()}
+	meta := TaskMeta{ID: "codex-capacity-retry", CLI: "codex", Engine: "codex", Autonomy: AutonomyReadonly, SessionID: "capacity-thread", Workdir: dir, Status: TaskStarting, Created: time.Now(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid())}
 	writeTaskFixture(t, meta, "prompt")
 	done := make(chan error, 1)
 	go func() { done <- RunTask(meta.ID) }()

@@ -1,11 +1,14 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
@@ -169,5 +172,104 @@ func TestPermissionWorkingReplayKeepsNotificationAndBlocksWrite(t *testing.T) {
 	showScreen(t, promptScreen)
 	if err := s.writeUnlessWaiting(t.Context(), m.ID, info.ID, time.Now(), errAgentWaiting, write); err != nil || writes != 1 {
 		t.Fatalf("fresh input did not release the write: err=%v writes=%d", err, writes)
+	}
+}
+
+func TestStalePermissionAskClearedByClaudeIdleComposer(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	now := time.Now().UTC()
+	askAt := now.Add(-15 * time.Second)
+	outputAfter := now.Add(-5 * time.Second)
+	outputBefore := askAt.Add(-time.Second)
+	inputBefore := now.Add(-time.Minute)
+
+	idleClaudeScreen := ptyd.Screen{
+		Lines: []string{
+			"────────────────────────────────────────",
+			"❯ ",
+			"────────────────────────────────────────",
+			"  ⏸ manual mode on · ? for shortcuts",
+		},
+		CursorX: 2,
+		CursorY: 1,
+	}
+	if !providers.ComposerIdle("claude", idleClaudeScreen.Lines, idleClaudeScreen.CursorX, idleClaudeScreen.CursorY) {
+		t.Fatal("fixture idleClaudeScreen must satisfy providers.ComposerIdle")
+	}
+	hiddenCursorPrompt := ptyd.Screen{
+		Lines: []string{
+			"────────────────────────────────────────",
+			"❯ Try \"fix typecheck errors\"",
+			"────────────────────────────────────────",
+			"  ? for shortcuts",
+		},
+		CursorX:      0,
+		CursorY:      3,
+		CursorHidden: true,
+		DimRows:      []int{1},
+	}
+	busyPrompt := ptyd.Screen{
+		Lines:   []string{"✽ Working… (esc to interrupt)", "────────────────────────────────────────", "❯ ", "────────────────────────────────────────"},
+		CursorX: 2,
+		CursorY: 2,
+	}
+	fakeCLIScreen := ptyd.Screen{Lines: []string{"notify-ready"}, CursorX: 12, CursorY: 0}
+
+	cases := []struct {
+		name      string
+		screen    ptyd.Screen
+		askAt     time.Time
+		outputAt  time.Time
+		wantClear bool
+	}{
+		{"idle composer clears replayed stale permission", idleClaudeScreen, askAt, outputAfter, true},
+		{"hidden-cursor empty bordered box clears stale permission", hiddenCursorPrompt, askAt, outputAfter, true},
+		{"brand-new permission within render grace keeps waiting", idleClaudeScreen, now.Add(-500 * time.Millisecond), now, false},
+		{"active permission dialog keeps waiting", permissionScreen, askAt, outputAfter, false},
+		{"non-Claude fake CLI screen keeps waiting", fakeCLIScreen, askAt, outputAfter, false},
+		{"busy screen with esc to interrupt keeps waiting", busyPrompt, askAt, outputAfter, false},
+		{"output before ask keeps waiting", idleClaudeScreen, askAt, outputBefore, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := model.Manifest{ID: store.NewID(), LaunchID: "launch", RootSessionID: "root", Profile: model.Profile{Engine: "claude"}}
+			if err := store.Create(m); err != nil {
+				t.Fatal(err)
+			}
+			dir, err := store.Dir(m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(providers.HookEvent{
+				Received:  tc.askAt,
+				Event:     "PermissionRequest",
+				SessionID: m.RootSessionID,
+				Tool:      "Bash",
+				Message:   "要执行：git status",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(dir, "events.jsonl"), string(raw)+"\n")
+
+			info := ptyd.Info{ID: "term", Alive: true, InputAt: inputBefore, OutputAt: tc.outputAt}
+			history := []byte(capWorking + "redraw")
+			end := int64(len(history))
+			s := readSignalFrames(info, fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", End: &end}}, fakeStreamFrame{data: history})
+			s.continues, s.trust = newContinueEngine(s), newTrustNotices()
+			showScreen(t, tc.screen)
+
+			view, _, err := s.agents.teamWithInfo(m.ID, info.ID, &info, 1, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cleared := len(view.Asks) == 0 && view.State != state.Waiting
+			if cleared != tc.wantClear {
+				t.Fatalf("%s: state=%s asks=%+v, wantClear=%v", tc.name, view.State, view.Asks, tc.wantClear)
+			}
+		})
 	}
 }

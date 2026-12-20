@@ -183,6 +183,9 @@ public struct AttentionSnapshot: Decodable, Equatable, Sendable {
     /// missing run may be one of them, so the snapshot is incomplete too.
     public var scanning: Bool? = nil
 
+    /// True once no initial transcript read or lost-run scan is in flight.
+    public var isComplete: Bool { (loading ?? 0) == 0 && scanning != true }
+
     /// Runs that need the user, for the Dock badge next to `errors`: a
     /// question, a turn that ended with one (FT79-01, when `asking` is on) or
     /// an unexpected end not looked at yet (FT74-01). An error run is
@@ -515,6 +518,8 @@ public struct AttentionNotice: Codable, Sendable {
 
     /// Stable notification identities. The shell replaces or withdraws exactly
     /// the notification it posted; one run keeps one completion and one error.
+    public static let macCapAskPrefix = "loom.maccap.ask."
+
     public static func waitingIdentifier(host: UUID, run: String, agent: String, questionID: String?) -> String {
         "loom.waiting.\(host.uuidString).\(run).\(agent).\(questionID ?? "unidentified")"
     }
@@ -534,6 +539,34 @@ public struct AttentionNotice: Codable, Sendable {
     /// One notice for many runs failing for the same reason (FT47-03).
     public static func errorGroupIdentifier(host: UUID, key: String?) -> String {
         "loom.errors.\(host.uuidString).\(stableHash(key ?? ""))"
+    }
+
+    /// Delivered notification identifiers left over from transient MacCap ask
+    /// cards (`loom.maccap.ask.*`) of prior app runs.
+    public static func staleDeliveredMacCapAskIdentifiers(delivered: [String]) -> [String] {
+        delivered.filter { $0.hasPrefix(macCapAskPrefix) }
+    }
+
+    /// Active waiting notification identifiers for a host's complete snapshot
+    /// (read-acknowledged questions with `needsReminder == false` are excluded).
+    public static func activeWaitingIdentifiers(host: UUID, questions: [AttentionQuestion]) -> Set<String> {
+        Set(questions.lazy.filter(\.needsReminder).map {
+            waitingIdentifier(host: host, run: $0.run, agent: $0.agent, questionID: $0.questionID)
+        })
+    }
+
+    /// Delivered `loom.waiting.<host>.*` notifications that no longer match an
+    /// active waiting question on `host`.
+    public static func staleDeliveredWaitingIdentifiers(delivered: [String], host: UUID,
+                                                        activeIdentifiers: Set<String>) -> [String] {
+        let prefix = "loom.waiting.\(host.uuidString)."
+        return delivered.filter { $0.hasPrefix(prefix) && !activeIdentifiers.contains($0) }
+    }
+
+    public static func staleDeliveredWaitingIdentifiers(delivered: [String], host: UUID,
+                                                        activeQuestions: [AttentionQuestion]) -> [String] {
+        staleDeliveredWaitingIdentifiers(delivered: delivered, host: host,
+                                         activeIdentifiers: activeWaitingIdentifiers(host: host, questions: activeQuestions))
     }
 
     /// FNV-1a: identifiers must not change between launches (Hasher does).

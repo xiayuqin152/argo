@@ -404,4 +404,32 @@ final class AgentNotificationWiringTests: XCTestCase {
         XCTAssertTrue(row.contains(".onChange(of: initialText)"), "initialText changes from failed replies must prefill draftText when no explicit draft exists")
         XCTAssertTrue(row.contains("if center.drafts[entry.id] == nil, draftText != next { draftText = next }"))
     }
+
+    func testDeliveredNotificationCleanupAndPersistedNotifiedStoreAreWired() throws {
+        let notifier = try LoomSource.read("Notifier.swift")
+        let setUp = try LoomSource.slice(notifier, from: "static func setUp(", to: "static func refreshPermission()")
+        XCTAssertTrue(setUp.contains("reconcileDeliveredOnLaunch()"), "launch sweeps leftover MacCap ask notices")
+
+        let launchCleanup = try LoomSource.slice(notifier, from: "static func reconcileDeliveredOnLaunch()", to: "static func reconcileDeliveredWaiting(")
+        XCTAssertTrue(launchCleanup.contains("UNUserNotificationCenter.current().getDeliveredNotifications"))
+        XCTAssertTrue(launchCleanup.contains("AttentionNotice.staleDeliveredMacCapAskIdentifiers(delivered: delivered)"))
+        XCTAssertTrue(launchCleanup.contains("withdraw(toRemove)"))
+
+        let waitingCleanup = try LoomSource.slice(notifier, from: "static func reconcileDeliveredWaiting(", to: "static func forgetHost(")
+        XCTAssertTrue(waitingCleanup.contains("UNUserNotificationCenter.current().getDeliveredNotifications"))
+        XCTAssertTrue(waitingCleanup.contains("AttentionNotice.activeWaitingIdentifiers(host: hostID, questions: activeQuestions)"))
+        XCTAssertTrue(waitingCleanup.contains("AttentionNotice.staleDeliveredWaitingIdentifiers("))
+        XCTAssertTrue(waitingCleanup.contains("guard reconcileGen[hostID] == gen else { return }"))
+        XCTAssertTrue(waitingCleanup.contains("withdraw(stale)"))
+
+        let center = try LoomSource.read("AttentionCenter.swift")
+        XCTAssertTrue(center.contains("private let notifiedStore = NotifiedWaitingQuestionStore()"))
+        let reevaluate = try LoomSource.slice(center, from: "private func reevaluate(host: UUID, fresh: Bool)", to: "private func scheduleTick")
+        XCTAssertTrue(reevaluate.contains("notifiedStore: notifiedStore"))
+        XCTAssertTrue(reevaluate.contains("if snapshot.isComplete {"))
+        XCTAssertTrue(reevaluate.contains("Notifier.reconcileDeliveredWaiting(hostID: host, activeQuestions: snapshot.waiting)"))
+        let remove = try LoomSource.slice(center, from: "func removeHost(_ host: UUID)", to: "func disconnect(")
+        XCTAssertTrue(remove.contains("notifiedStore.remove(host: host)"))
+        XCTAssertTrue(remove.contains("Notifier.forgetHost(host)"))
+    }
 }

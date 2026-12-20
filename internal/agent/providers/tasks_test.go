@@ -449,7 +449,7 @@ func TestRunTask(t *testing.T) {
 				body = "printf started > started"
 			}
 			taskTestScript(t, filepath.Join(dir, "dscc"), body)
-			meta := TaskMeta{ID: "run", CLI: "dscc", Engine: "claude", Workdir: dir, Status: TaskStarting, Created: time.Now()}
+			meta := TaskMeta{ID: "run", CLI: "dscc", Engine: "claude", Workdir: dir, Status: TaskStarting, Created: time.Now(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid())}
 			writeTaskFixture(t, meta, "test prompt")
 			config := filepath.Join(dir, "config", "loom", "config.json")
 			if name == "setupStop" {
@@ -488,7 +488,7 @@ func TestRunTask(t *testing.T) {
 				}
 			})
 			if name == "setupStop" {
-				awaitTaskCondition(t, func() bool { current, _ := ReadTask(meta.ID); return current.RunnerPID > 0 })
+				awaitTaskCondition(t, func() bool { current, _ := ReadTask(meta.ID); return current.ProcessOwnerPID > 0 })
 				if err := StopTask(meta.ID); err != nil {
 					t.Fatal(err)
 				}

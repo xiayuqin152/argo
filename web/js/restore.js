@@ -321,7 +321,7 @@ async function restore(ws, { ids, andEnded = false } = {}) {
     if (!applyResult(r, focus, res?.restored, res?.skipped)) return;
     if (!stillFocused(focus)) return;
     toastError('', { message: M.resultText(res), detail: M.resultDetail(res) }, { kind: Array.isArray(res?.failed) && res.failed.length ? 'warn' : '' });
-    if (M.heldTerminal(res) && !r.edits.size) focusTerminal(M.heldTerminal(res));
+    if (M.heldTerminal(res) && (!r.edits.size || !res?.restored?.length)) focusTerminal(M.heldTerminal(res));
     hide();
     bus.emit('restore-done', res);
     busy = false;
@@ -409,7 +409,7 @@ async function resumeEnded(ws) {
     if (!applyResult(r, focus, restored)) return;
     if (!stillFocused(focus)) return;
     toast(M.resultText(res), Array.isArray(res?.failed) && res.failed.length ? 'warn' : '');
-    if (M.heldTerminal(res) && !r.edits.size) focusTerminal(M.heldTerminal(res));
+    if (M.heldTerminal(res) && (!r.edits.size || !res?.restored?.length)) focusTerminal(M.heldTerminal(res));
     bus.emit('restore-done', res);
     busy = false;
     await refresh(ws); // a refused Agent stays offered

@@ -66,6 +66,33 @@ func TestManagedApprovalSessionIdentity(t *testing.T) {
 					}
 					if when == "before-decision" {
 						switchApprovalSession(t, e, m, change)
+						if pending := e.s.approvals.pending(); len(pending) != 0 {
+							t.Fatalf("pending approval survived %s session switch: %+v", change, pending)
+						}
+						w := e.do("POST", "/api/agent-approvals/"+receipt.ID+"/"+action, nil, e.pageCookie(), origin("http://"+e.host))
+						if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "已过期") {
+							t.Fatalf("decision after %s session switch must refuse expired approval: %d %s", change, w.Code, w.Body)
+						}
+						var lp struct{ Text string }
+						e.api("GET", "/api/agents/lead-prompt", nil, &lp)
+						if lp.Text == "fixture operation" {
+							t.Fatalf("expired approval executed stale side effect after %s", change)
+						}
+						item, err = e.s.approvals.get(receipt.ID)
+						if err != nil || item.Status != approvalExpired || item.FinishedAt.IsZero() {
+							t.Fatalf("expired approval audit: %+v %v", item, err)
+						}
+						if len(getQueue(t, e, m.ID).Items) != 0 {
+							t.Error("expired approval queued feedback")
+						}
+						input := filepath.Join(e.home, "input-"+m.ID)
+						assertWakeAbsent(t, input, receipt.ID)
+						var audit agentApprovalView
+						e.api("GET", "/api/agent-approvals/"+receipt.ID, nil, &audit)
+						if audit.Status != approvalExpired || audit.ID != receipt.ID {
+							t.Fatalf("audit view lost expired status: %+v", audit)
+						}
+						return
 					}
 					w := e.do("POST", "/api/agent-approvals/"+receipt.ID+"/"+action, nil, e.pageCookie(), origin("http://"+e.host))
 					if w.Code != http.StatusOK {
