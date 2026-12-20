@@ -443,7 +443,14 @@ export function renderCodeContexts() {
     if (!box) { for (const c of p.el.querySelectorAll('.ac-chip')) c.remove(); continue; }
     const pinsChanged = renderPins(p, box);
     let chip = box.querySelector(':scope > .ac-chip:not(.ac-pin)');
-    if (!entry) { if (chip) chip.remove(); if (chip || pinsChanged) p.refit?.(); continue; }
+    if (!entry) {
+      if (chip) chip.remove();
+      if (chip || pinsChanged) {
+        p.refit?.();
+        bus.emit('code-context-rendered', { hostID: p.hostID, id: p.id });
+      }
+      continue;
+    }
     const fresh = !chip;
     if (!chip) chip = makeChip(p);
     paintChip(chip, p, entry, busy.has(p.id));
@@ -451,6 +458,7 @@ export function renderCodeContexts() {
     const input = box.querySelector(':scope > .dq-input');
     if (chip.nextSibling !== input) box.insertBefore(chip, input);
     if (fresh || pinsChanged) p.refit?.();
+    bus.emit('code-context-rendered', { hostID: p.hostID, id: p.id });
   }
 }
 

@@ -681,6 +681,9 @@ func (c *Client) GetWithPIDContext(ctx context.Context, id string) (Info, int, e
 	if err != nil {
 		return Info{}, 0, err
 	}
+	if resp.Terminal == nil {
+		return Info{}, 0, errors.New("ptyd 没有返回终端信息")
+	}
 	return *resp.Terminal, resp.PID, nil
 }
 
@@ -802,6 +805,9 @@ func (c *Client) CreateContext(ctx context.Context, spec CreateSpec) (Info, erro
 			return Info{}, ErrViewerUnsupported
 		}
 		return Info{}, err
+	}
+	if resp.Terminal == nil {
+		return Info{}, errors.New("ptyd 没有返回终端信息")
 	}
 	return *resp.Terminal, nil
 }
@@ -1145,6 +1151,9 @@ func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOp
 	conn.SetDeadline(time.Time{})
 	if !resp.OK {
 		return fail(&RemoteError{Msg: resp.Error})
+	}
+	if resp.Terminal == nil {
+		return fail(errors.New("ptyd 没有返回终端信息"))
 	}
 	if ctx.Err() != nil {
 		return fail(ctx.Err())

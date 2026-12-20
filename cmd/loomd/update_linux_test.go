@@ -740,7 +740,7 @@ func TestUpdateCLIUsageAndTaskCap(t *testing.T) {
 	}
 }
 
-func TestRequireFullTaskAutonomyInteractiveAgentAndCorruptTask(t *testing.T) {
+func TestUpdateAndHCOperatorGateInteractiveAgentAndCorruptTask(t *testing.T) {
 	if isolate(t) {
 		return
 	}
@@ -749,7 +749,7 @@ func TestRequireFullTaskAutonomyInteractiveAgentAndCorruptTask(t *testing.T) {
 	t.Setenv("LOOM_RUN_ID", "")
 
 	// Clean home: strictly read-only, creates nothing and reports no warnings.
-	if err := requireFullTaskAutonomy("argo update"); err != nil {
+	if err := requireOperatorCLI("argo update", false, ""); err != nil {
 		t.Fatalf("clean unaffiliated caller: %v", err)
 	}
 	requireEmptyHome(t, home)
@@ -766,13 +766,13 @@ func TestRequireFullTaskAutonomyInteractiveAgentAndCorruptTask(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(corruptDir, "meta.json"), []byte("{broken"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := requireFullTaskAutonomy("argo hc restart"); err != nil {
+	if err := requireOperatorCLI("argo hc restart", false, ""); err != nil {
 		t.Fatalf("unaffiliated caller blocked by unrelated corrupt task: %v", err)
 	}
 
 	// Claiming the corrupt task fails closed.
 	t.Setenv("LOOM_TASK_ID", "unrelated-corrupt")
-	if err := requireFullTaskAutonomy("argo update"); err == nil {
+	if err := requireOperatorCLI("argo update", false, ""); err == nil {
 		t.Fatal("claimed corrupt LOOM_TASK_ID must fail closed")
 	}
 	t.Setenv("LOOM_TASK_ID", "")
@@ -818,6 +818,10 @@ func TestRequireFullTaskAutonomyInteractiveAgentAndCorruptTask(t *testing.T) {
 			removeRun(runID)
 			t.Fatalf("updateCommand under interactive Agent %s: %v", level, err)
 		}
+		if err := updateCommand([]string{"--check", "--binary", sentinel}, io.Discard); err == nil || !strings.Contains(err.Error(), wantPrefix+"argo update") {
+			removeRun(runID)
+			t.Fatalf("updateCommand --check --binary under interactive Agent %s: %v", level, err)
+		}
 		if _, err := os.Stat(marker); !os.IsNotExist(err) {
 			removeRun(runID)
 			t.Fatalf("probeUpdate executed --binary under restricted interactive Agent %s", level)
@@ -833,19 +837,47 @@ func TestRequireFullTaskAutonomyInteractiveAgentAndCorruptTask(t *testing.T) {
 		removeRun(runID)
 	}
 
-	// Full-autonomy interactive Agent is allowed.
+	// Full-autonomy interactive Agent is ALSO refused by operator gate on argo update / hc update / hc restart.
 	writeInteractiveRun("agent-full", providers.AutonomyFull, os.Getpid())
 	defer removeRun("agent-full")
-	if err := requireFullTaskAutonomy("argo hc restart"); err != nil {
-		t.Fatalf("full interactive Agent refused: %v", err)
+	if err := updateCommand([]string{"--binary", sentinel}, io.Discard); err == nil || !strings.Contains(err.Error(), "Agent agent-full 不能直接执行 argo update") || !strings.Contains(err.Error(), "POST /api/runtime/argo/update") {
+		t.Fatalf("full interactive Agent updateCommand = %v", err)
+	}
+	if err := updateCommand([]string{"--check", "--binary", sentinel}, io.Discard); err == nil || !strings.Contains(err.Error(), "Agent agent-full 不能直接执行 argo update") {
+		t.Fatalf("full interactive Agent updateCommand --check --binary = %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("probeUpdate executed --binary under full interactive Agent")
+	}
+	if err := hcUpdateCommand([]string{"--from", sentinel}, io.Discard); err == nil || !strings.Contains(err.Error(), "Agent agent-full 不能直接执行 argo hc update") || !strings.Contains(err.Error(), "POST /api/runtime/herdr-core/update") {
+		t.Fatalf("full interactive Agent hcUpdateCommand = %v", err)
+	}
+	if err := hcRestartCommand(nil, io.Discard); err == nil || !strings.Contains(err.Error(), "Agent agent-full 不能直接执行 argo hc restart") {
+		t.Fatalf("full interactive Agent hcRestartCommand = %v", err)
 	}
 	removeRun("agent-full")
 
 	// Restricted background task keeps "后台任务 <id>（自主级别 <level>）无权执行 <action>".
 	writeTeamTask(t, providers.TaskMeta{ID: "bg-limited", Autonomy: providers.AutonomyShell, Status: providers.TaskRunning, Created: time.Now()})
 	t.Setenv("LOOM_TASK_ID", "bg-limited")
-	if err := requireFullTaskAutonomy("argo hc update"); err == nil || !strings.Contains(err.Error(), "后台任务 bg-limited（自主级别 workspace-shell）无权执行 argo hc update") {
+	if err := hcUpdateCommand([]string{"--from", sentinel}, io.Discard); err == nil || !strings.Contains(err.Error(), "后台任务 bg-limited（自主级别 workspace-shell）无权执行 argo hc update") {
 		t.Fatalf("restricted background task error = %v", err)
+	}
+
+	// Full-autonomy background task is ALSO refused by operator gate on argo update / hc update / hc restart.
+	writeTeamTask(t, providers.TaskMeta{ID: "bg-full", Autonomy: providers.AutonomyFull, Status: providers.TaskRunning, Created: time.Now()})
+	t.Setenv("LOOM_TASK_ID", "bg-full")
+	if err := updateCommand([]string{"--binary", sentinel}, io.Discard); err == nil || !strings.Contains(err.Error(), "后台任务 bg-full 不能直接执行 argo update") {
+		t.Fatalf("full background task updateCommand = %v", err)
+	}
+	if err := hcUpdateCommand([]string{"--from", sentinel}, io.Discard); err == nil || !strings.Contains(err.Error(), "后台任务 bg-full 不能直接执行 argo hc update") {
+		t.Fatalf("full background task hcUpdateCommand = %v", err)
+	}
+	if err := hcRestartCommand(nil, io.Discard); err == nil || !strings.Contains(err.Error(), "后台任务 bg-full 不能直接执行 argo hc restart") {
+		t.Fatalf("full background task hcRestartCommand = %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("probeUpdate executed --binary under full background task")
 	}
 }
 

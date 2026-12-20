@@ -239,6 +239,7 @@ function render() {
     }
     if (acts && !tg) {
       tg = h('button.icon-btn.dq-toggle', { type: 'button', title: `消息输入框 (${shortcutOf('agentComposer')})：Enter 发送，Shift+Enter 换行`, 'aria-label': '打开消息输入框',
+        onmousedown: (e) => e.preventDefault?.(),
         onclick: () => toggleComposer(p.id, undefined, { hostID: p.hostID }) }, icon('edit'));
       acts.prepend(tg);
       markDraft(p.id);
@@ -1079,6 +1080,7 @@ export function toggleComposer(termId, open, { focus = true, compact = true, hos
   }
   renderImages(termId);
   renderCodeContexts();
+  c.sync();
   p.refit?.();
   c.grow();
   // A pane re-render while the user is typing must keep the caret in place.
@@ -1338,12 +1340,16 @@ function composer(p, compact) {
     }
   }
   const steerKey = isMac ? '⌘⇧Enter' : 'Ctrl+Shift+Enter';
-  let ghostSuggestion = '', ghostStintKey = '', ghostConsumedKey = '', ghostProbe = null, ghostTimer = 0, ghostUnsupported = false;
+  let ghostSuggestion = '', ghostStintKey = '', ghostProbeDoneKey = '', ghostConsumedKey = '', ghostProbe = null, ghostTimer = 0, ghostUnsupported = false;
   function cancelGhostProbe(clear = false) {
     ghostProbe?.abort();
     ghostProbe = null;
     if (ghostTimer) { clearTimeout(ghostTimer); ghostTimer = 0; }
-    if (clear) { ghostSuggestion = ''; ghostStintKey = ''; ghostConsumedKey = ''; }
+    if (clear) {
+      ghostSuggestion = ''; ghostStintKey = ''; ghostProbeDoneKey = ''; ghostConsumedKey = '';
+    } else if (ghostStintKey && !ghostSuggestion && ghostConsumedKey !== ghostStintKey && ghostProbeDoneKey !== ghostStintKey) {
+      ghostStintKey = '';
+    }
   }
   function isGhostVisible(card = app.agents.get(run)) {
     return !!(
@@ -1377,26 +1383,41 @@ function composer(p, compact) {
     if (stintKey === ghostStintKey) return;
     cancelGhostProbe(false);
     ghostStintKey = stintKey;
+    if (ghostConsumedKey === stintKey || ghostProbeDoneKey === stintKey) return;
     ghostSuggestion = '';
     const delays = [180, 1100, 2500, 4600];
     let attempt = 0;
     const probe = () => {
       ghostTimer = 0;
-      if (!el.isConnected || !agentActive() || ghostUnsupported || ghostStintKey !== stintKey || ghostConsumedKey === stintKey || ghostSuggestion) return;
+      if (!el.isConnected || !agentActive() || ghostUnsupported || ghostStintKey !== stintKey || ghostConsumedKey === stintKey || ghostSuggestion
+        || (typeof document !== 'undefined' && document.hidden)) {
+        if (!ghostSuggestion && ghostConsumedKey !== stintKey && ghostProbeDoneKey !== stintKey) ghostStintKey = '';
+        return;
+      }
       const ctl = ghostProbe = typeof AbortController === 'function' ? new AbortController() : { signal: null, abort() {} };
       Promise.resolve(hostApi.terminalSuggestion(id, ctl.signal)).then((res) => {
         if (ghostProbe !== ctl) return;
         ghostProbe = null;
         if (!el.isConnected || !agentActive() || ghostStintKey !== stintKey) return;
         const text = typeof res?.suggestion === 'string' ? res.suggestion.replace(/\s+/g, ' ').trim() : '';
-        if (text) { ghostSuggestion = text; syncGhost(); return; }
+        if (text) { ghostSuggestion = text; ghostProbeDoneKey = stintKey; syncGhost(); return; }
         if (attempt < delays.length) ghostTimer = setTimeout(probe, delays[attempt++]);
+        else ghostProbeDoneKey = stintKey;
       }, (err) => {
         if (ghostProbe === ctl) ghostProbe = null;
-        if (err?.status === 404) ghostUnsupported = true;
+        if (err?.status === 404) { ghostUnsupported = true; return; }
+        if (!ghostSuggestion && ghostStintKey === stintKey) ghostStintKey = '';
       });
     };
     ghostTimer = setTimeout(probe, delays[attempt++]);
+  }
+  function consumeGhostForCurrentStint() {
+    const card = app.agents.get(run);
+    const curStint = ghostStintKey || `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}`;
+    if (curStint) ghostConsumedKey = curStint;
+    ghostSuggestion = '';
+    cancelGhostProbe(false);
+    syncGhost(card);
   }
   function acceptGhost() {
     if (!isGhostVisible()) return false;
@@ -1574,6 +1595,7 @@ function composer(p, compact) {
     // to the next draft and survive this attempt's success or failure.
     owner.generation++;
     if (!cold.hidden) coldUsed.set(run, cold.dataset.stint); // said once; this send goes as it is
+    consumeGhostForCurrentStint();
     state.lastWhen = when;
     state.attempt = null;
     state.lastView = { at: startedAt, text, ref, images: images.length };
@@ -1628,6 +1650,7 @@ function composer(p, compact) {
       for (const x of addons) x.sent?.(a, all);
       // Clear only what was sent: the user may have typed on meanwhile.
       if (ok) {
+        if (typeof consumeGhostForCurrentStint === 'function') consumeGhostForCurrentStint();
         const consumedPins = a.pinsSettled ? null : a.pins;
         a.pinsSettled = true;
         const current = settleOwnedDraft(draftOwner, a.draft, false, consumedPins);
@@ -2091,11 +2114,19 @@ function composer(p, compact) {
     notice.dataset.kind = '';
   }
   const offGhostContext = bus.on('context', () => { queueMicrotask(() => syncGhost()); });
+  const offCodeContext = bus.on('code-context-rendered', ({ hostID: hId, id: tId } = {}) => {
+    if ((!hId || hId === hostID) && (!tId || tId === id)) syncGhost();
+  });
+  const onGhostVis = () => {
+    if (typeof document !== 'undefined' && document.hidden) cancelGhostProbe(false);
+    else sync();
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', onGhostVis);
   const view = { busy(busy) { el.setAttribute('aria-busy', String(busy)); sendBtn.disabled = busy; queueBtn.disabled = busy; laterBtn.disabled = busy; sync(); }, last: renderLast };
   state.view = view;
   view.busy(state.sending);
   if (state.lastView) renderLast();
-  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, syncGhost, unmask: () => { offGhostContext?.(); cancelGhostProbe(true); hideList(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
+  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, syncGhost, unmask: () => { offGhostContext?.(); offCodeContext?.(); if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', onGhostVis); cancelGhostProbe(true); hideList(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
 }
 
 register('agentComposer', {

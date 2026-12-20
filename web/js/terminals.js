@@ -1065,6 +1065,7 @@ class TerminalPane {
     this.setupText = '';
     this.setupTitle = '';
     this.setupUnwatch = null;
+    this.focusOutSent = false;
     this.chat = null;
     // W1: do not connect here. A workspace switch creates a pane for every
     // terminal it lists; the visible ones connect first (connectShown, or
@@ -1173,9 +1174,15 @@ class TerminalPane {
       // only xterm's mouse reports for that gesture; coordinates and mode are
       // still owned by xterm for non-link areas.
       if (this.suppressMouseReports && isXtermMouseReport(d)) return;
-      // Keep the underlying CLI focused while its Chat view is active on screen
-      // so DECSET 1004 FocusOut does not abort post-turn prompt suggestions.
-      if (d === '\x1b[O' && this.chat?.active && (typeof document === 'undefined' || !document.hidden)) return;
+      // Keep the underlying CLI focused while its Chat view or quick-composer
+      // owns focus inside this pane so DECSET 1004 FocusOut does not abort
+      // post-turn prompt suggestions.
+      if (d === '\x1b[O' && (typeof document === 'undefined' || !document.hidden)
+        && (this.chat?.active || this.el?.querySelector?.('.dq-composer') || (typeof document !== 'undefined' && this.el?.contains?.(document.activeElement)))) {
+        return;
+      }
+      if (d === '\x1b[O') this.focusOutSent = true;
+      else if (d === '\x1b[I') this.focusOutSent = false;
       if (user && this.inputHold.push({ d, user, source })) return;
       this.takeInput(d, user, source);
     });
@@ -1434,6 +1441,15 @@ class TerminalPane {
   takeInput(d, user, source) {
     if (user && this.agent && !isXtermMouseReport(d) && inputHold?.(this, d)) return;
     this.userInput(d, user, source);
+  }
+  restoreTerminalFocusReport() {
+    if (!this.focusOutSent || !this.info?.alive) return;
+    if (!this.term?._core?.coreService?.decPrivateModes?.sendFocus) {
+      this.focusOutSent = false;
+      return;
+    }
+    this.focusOutSent = false;
+    this.takeInput('\x1b[I', false, 'focus');
   }
   // MAC-02: in an Agent terminal inside the Mac shell, ⌃V first asks the
   // shell whether the Mac clipboard holds an image (Claude Code's image paste

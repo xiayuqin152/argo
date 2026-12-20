@@ -68,7 +68,7 @@ func TestTerminalSuggestionManagedClaudeLifecycleAndCache(t *testing.T) {
 			screenCalls.Add(1)
 			return ptyd.Response{OK: true, Screen: &sc}
 		default:
-			return ptyd.Response{OK: true}
+			return ptyd.Response{OK: false, Error: "unsupported op"}
 		}
 	})
 
@@ -229,7 +229,7 @@ func TestTerminalSuggestionCodexAndUnsupportedEngine(t *testing.T) {
 		case "screen":
 			return ptyd.Response{OK: true, Screen: &codexScreen}
 		default:
-			return ptyd.Response{OK: true}
+			return ptyd.Response{OK: false, Error: "unsupported op"}
 		}
 	})
 

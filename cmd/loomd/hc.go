@@ -160,20 +160,6 @@ func hcStatusCommand(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func requireFullTaskAutonomy(action string) error {
-	level, from, fromAgent, err := providers.CallerAutonomyCapReadOnly()
-	if err != nil {
-		return fmt.Errorf("无法校验任务权限（%s）：%w", action, err)
-	}
-	if level != "" && level != providers.AutonomyFull {
-		if fromAgent {
-			return fmt.Errorf("Agent %s（自主级别 %s）无权执行 %s", from, level, action)
-		}
-		return fmt.Errorf("后台任务 %s（自主级别 %s）无权执行 %s", from, level, action)
-	}
-	return nil
-}
-
 // requireOperatorCLI enforces that the calling process is an unaffiliated human
 // operator rather than a background task or Agent (managed, unmanaged-terminal,
 // reparented cgroup, or external hosted session).
@@ -486,7 +472,7 @@ func hcUpdateCommand(args []string, stdout io.Writer) error {
 	if strings.TrimSpace(*version) != "" && strings.TrimSpace(*from) != "" {
 		return usageError(errors.New("cannot specify both --version and --from"))
 	}
-	if err := requireFullTaskAutonomy("argo hc update"); err != nil {
+	if err := requireOperatorCLIWithTargets("argo hc update", false, "更新本地 herdr-core 属于 write-global，仅允许用户交互终端直接执行（Agent 请改用 argo-cli api POST /api/runtime/herdr-core/update 发起用户审批）", strings.TrimSpace(*from)); err != nil {
 		return err
 	}
 
@@ -523,7 +509,7 @@ func hcRestartCommand(args []string, stdout io.Writer) error {
 	if f.NArg() != 0 {
 		return usageError(errors.New("usage: argo hc restart [--json]"))
 	}
-	if err := requireFullTaskAutonomy("argo hc restart"); err != nil {
+	if err := requireOperatorCLI("argo hc restart", false, "重启本地 herdr-core 终端守护进程属于破坏性运维操作，仅允许用户交互终端直接执行"); err != nil {
 		return err
 	}
 

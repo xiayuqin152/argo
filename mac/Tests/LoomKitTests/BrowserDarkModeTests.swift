@@ -174,6 +174,384 @@ final class BrowserDarkModeTests: XCTestCase {
         XCTAssertEqual(BrowserDarkFetchCache<String>.defaultMaxEntries, 512)
         XCTAssertEqual(BrowserDarkFetchCache<String>.defaultMaxBytes, 128 * 1024 * 1024)
     }
+
+    func testDarkFetchPolicyBlocksRemoteLoopbackAcrossAllSpellings() {
+        let localLoopbackPage = URL(string: "http://localhost:3000/")!
+        let publicHTTPSPage = URL(string: "https://app.example.com/dashboard")!
+        let loopbackTargets = [
+            "http://127.0.0.1:8080/a.css",
+            "https://127.255.255.254:8443/a.css",
+            "http://localhost:3001/a.css",
+            "https://LOCALHOST./a.css",
+            "http://sub.localhost:3001/a.css",
+            "http://0.0.0.0:8080/a.css",
+            "http://0.1.2.3:8080/a.css",
+            "http://[::1]:8080/a.css",
+            "http://[::]:8080/a.css",
+            "http://[::ffff:127.0.0.1]:8080/a.css",
+            "http://[::ffff:7f00:1]:8080/a.css",
+            "http://[::127.0.0.1]:8080/a.css",
+            "http://[64:ff9b::127.0.0.1]:8080/a.css",
+            "http://2130706433:8080/a.css",
+            "http://0x7f.0.0.1:8080/a.css",
+            "http://0177.0.0.1:8080/a.css",
+            "http://127.1:8080/a.css",
+        ]
+        // Remote host tabs must never reach loopback via argoDarkFetch regardless
+        // of viaDevMachine or page origin (prevents hitting the local Mac's loopback).
+        for viaDev in [true, false] {
+            for page in [localLoopbackPage, publicHTTPSPage] {
+                for target in loopbackTargets {
+                    XCTAssertNil(
+                        BrowserDarkFetchPolicy.validatedURL(target, remote: true, viaDevMachine: viaDev, pageURL: page),
+                        "remote=\(true) viaDev=\(viaDev) page=\(page) target=\(target)"
+                    )
+                }
+            }
+            // Public CDN assets remain allowed on remote hosts.
+            XCTAssertNotNil(
+                BrowserDarkFetchPolicy.validatedURL("https://cdn.example.com/theme.css", remote: true, viaDevMachine: viaDev, pageURL: localLoopbackPage)
+            )
+            XCTAssertNotNil(
+                BrowserDarkFetchPolicy.validatedURL("https://198.51.100.5/theme.css", remote: true, viaDevMachine: viaDev, pageURL: publicHTTPSPage)
+            )
+        }
+    }
+
+    func testDarkFetchPolicyEnforcesOriginScopeMainFrameAndMixedContent() {
+        let publicHTTPS = URL(string: "https://evil.example/page")!
+        let publicHTTP = URL(string: "http://evil.example/page")!
+        let localLoopbackHTTP = URL(string: "http://localhost:3000/")!
+        let localLoopbackHTTPS = URL(string: "https://localhost:3000/")!
+        let localLoopbackIPv6 = URL(string: "http://[::1]:3000/")!
+
+        // Missing or non-http(s) pageURL, and non-main-frame calls, are always rejected.
+        XCTAssertNil(BrowserDarkFetchPolicy.validatedURL("https://cdn.example.com/a.css", remote: false, viaDevMachine: false, pageURL: nil))
+        for badPage in ["about:blank", "file:///tmp/index.html", "data:text/html,hi", "javascript:alert(1)"] {
+            XCTAssertNil(
+                BrowserDarkFetchPolicy.validatedURL("https://cdn.example.com/a.css", remote: false, viaDevMachine: false, pageURL: URL(string: badPage)),
+                badPage
+            )
+        }
+        XCTAssertNil(
+            BrowserDarkFetchPolicy.validatedURL("https://cdn.example.com/a.css", remote: false, viaDevMachine: false, pageURL: publicHTTPS, isMainFrame: false)
+        )
+
+        // Public pages cannot probe local loopback services (even on local host).
+        for target in [
+            "http://127.0.0.1:8080/secret",
+            "https://127.0.0.1:8443/secret",
+            "http://localhost:8080/secret",
+            "https://app.localhost/secret",
+            "http://0.0.0.0:8080/secret",
+            "http://[::1]:8080/secret",
+            "http://[::]:8080/secret",
+            "http://[::ffff:127.0.0.1]:8080/secret",
+            "http://2130706433:8080/secret",
+            "http://%31%32%37.0.0.1:8080/secret",
+            "http://[::1%25lo0]:8080/secret",
+        ] {
+            XCTAssertNil(
+                BrowserDarkFetchPolicy.validatedURL(target, remote: false, viaDevMachine: false, pageURL: publicHTTP),
+                "public http -> \(target)"
+            )
+            XCTAssertNil(
+                BrowserDarkFetchPolicy.validatedURL(target, remote: false, viaDevMachine: false, pageURL: publicHTTPS),
+                "public https -> \(target)"
+            )
+        }
+
+        // Local host loopback pages may fetch local loopback assets (including cross-port).
+        XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL("http://127.0.0.1:3001/a.css", remote: false, viaDevMachine: false, pageURL: localLoopbackHTTP))
+        XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL("http://localhost:3001/a.css", remote: false, viaDevMachine: false, pageURL: localLoopbackHTTP))
+        XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL("http://[::1]:3001/a.css", remote: false, viaDevMachine: false, pageURL: localLoopbackIPv6))
+        XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL("http://127.0.0.1:3001/a.css", remote: false, viaDevMachine: false, pageURL: localLoopbackHTTPS))
+
+        // Mixed-content downgrade (https page -> non-loopback http target) is rejected.
+        XCTAssertNil(BrowserDarkFetchPolicy.validatedURL("http://cdn.example.com/a.css", remote: false, viaDevMachine: false, pageURL: publicHTTPS))
+        XCTAssertNil(BrowserDarkFetchPolicy.validatedURL("http://cdn.example.com/a.css", remote: true, viaDevMachine: true, pageURL: publicHTTPS))
+        XCTAssertNil(BrowserDarkFetchPolicy.validatedURL("http://cdn.example.com/a.css", remote: false, viaDevMachine: false, pageURL: localLoopbackHTTPS))
+        // Non-downgrade fetches remain allowed.
+        XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL("https://cdn.example.com/a.css", remote: false, viaDevMachine: false, pageURL: publicHTTPS))
+        XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL("http://cdn.example.com/a.css", remote: false, viaDevMachine: false, pageURL: publicHTTP))
+    }
+
+    func testDarkFetchPolicyAlwaysBlocksLinkLocalAndCloudMetadata() {
+        let metaIP = ["169", "254", "169", "254"].joined(separator: ".")
+        let linkLocalStart = ["169", "254", "0", "1"].joined(separator: ".")
+        let linkLocalEnd = ["169", "254", "255", "254"].joined(separator: ".")
+        let blockedTargets = [
+            "http://\(metaIP)/latest/meta-data/",
+            "https://\(metaIP)/a.css",
+            "http://\(linkLocalStart)/a.css",
+            "http://\(linkLocalEnd)/a.css",
+            "http://\(metaIP)./a.css",
+            "http://2852039166/latest/meta-data/",
+            "http://0xa9.0xfe.0xa9.0xfe/a.css",
+            "http://0251.0376.0251.0376/a.css",
+            "http://169.254.43518/a.css",
+            "http://[::ffff:\(metaIP)]/a.css",
+            "http://[::ffff:a9fe:a9fe]/a.css",
+            "http://[0:0:0:0:0:ffff:a9fe:a9fe]/a.css",
+            "http://[::a9fe:a9fe]/a.css",
+            "http://[64:ff9b::a9fe:a9fe]/a.css",
+            "http://[fe80::1]/a.css",
+            "http://[febf::1234]/a.css",
+            "http://[fe80::1%25en0]/a.css",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.goog/computeMetadata/v1/",
+        ]
+        let pages = [
+            URL(string: "http://localhost:3000/")!,
+            URL(string: "https://example.com/")!,
+            URL(string: "http://example.com/")!,
+        ]
+        for target in blockedTargets {
+            XCTAssertNil(BrowserDarkFetchPolicy.validatedURL(target, remote: false, viaDevMachine: false), "legacy -> \(target)")
+            for page in pages {
+                XCTAssertNil(
+                    BrowserDarkFetchPolicy.validatedURL(target, remote: false, viaDevMachine: false, pageURL: page),
+                    "local page=\(page) -> \(target)"
+                )
+                XCTAssertNil(
+                    BrowserDarkFetchPolicy.validatedURL(target, remote: true, viaDevMachine: true, pageURL: page),
+                    "remote page=\(page) -> \(target)"
+                )
+            }
+        }
+        // Global/documentation IPv6 and public IPv4 are not misclassified as link-local.
+        XCTAssertFalse(BrowserDarkFetchPolicy.isLinkLocalOrMetadataHost("2001:db8::1"))
+        XCTAssertFalse(BrowserDarkFetchPolicy.isLinkLocalOrMetadataHost("fec0::1"))
+        XCTAssertFalse(BrowserDarkFetchPolicy.isLinkLocalOrMetadataHost("198.51.100.1"))
+    }
+
+    func testDarkFetchPolicyResolvesPageURLAndScopesCacheKeys() {
+        let frameURL = URL(string: "https://frame.example.com/a")!
+        let webViewURL = URL(string: "http://localhost:3000/")!
+        let blankURL = URL(string: "about:blank")!
+
+        XCTAssertEqual(
+            BrowserDarkFetchPolicy.resolvePageURL(
+                frameURL: frameURL, originScheme: "http", originHost: "other.example", originPort: 0, webViewURL: webViewURL
+            ),
+            frameURL
+        )
+        // Non-nil non-http(s) frameURL must not fall back to webViewURL.
+        XCTAssertEqual(
+            BrowserDarkFetchPolicy.resolvePageURL(
+                frameURL: blankURL, originScheme: "", originHost: "", originPort: 0, webViewURL: webViewURL
+            ),
+            blankURL
+        )
+        // Nil frameURL derives origin from securityOrigin when present.
+        XCTAssertEqual(
+            BrowserDarkFetchPolicy.resolvePageURL(
+                frameURL: nil, originScheme: "https", originHost: "app.example.com", originPort: 8443, webViewURL: webViewURL
+            )?.absoluteString,
+            "https://app.example.com:8443/"
+        )
+        XCTAssertEqual(
+            BrowserDarkFetchPolicy.resolvePageURL(
+                frameURL: nil, originScheme: "http", originHost: "::1", originPort: 3000, webViewURL: webViewURL
+            )?.absoluteString,
+            "http://[::1]:3000/"
+        )
+        // Non-http(s) securityOrigin must not inherit webViewURL.
+        XCTAssertNil(
+            BrowserDarkFetchPolicy.resolvePageURL(
+                frameURL: nil, originScheme: "file", originHost: "", originPort: 0, webViewURL: webViewURL
+            )
+        )
+        // Initial load fallback when both frameURL and securityOrigin are absent.
+        XCTAssertEqual(
+            BrowserDarkFetchPolicy.resolvePageURL(
+                frameURL: nil, originScheme: "", originHost: "", originPort: 0, webViewURL: webViewURL
+            ),
+            webViewURL
+        )
+
+        // Cache keys isolate loopback vs public and http vs https page scopes.
+        let asset = URL(string: "https://cdn.example.com/app.css")!
+        let kPubHTTPS1 = BrowserDarkFetchPolicy.cacheKey(url: asset, responseType: "text", pageURL: URL(string: "https://a.example/")!)
+        let kPubHTTPS2 = BrowserDarkFetchPolicy.cacheKey(url: asset, responseType: "text", pageURL: URL(string: "https://b.example/")!)
+        let kPubHTTP = BrowserDarkFetchPolicy.cacheKey(url: asset, responseType: "text", pageURL: URL(string: "http://a.example/")!)
+        let kLoopHTTP = BrowserDarkFetchPolicy.cacheKey(url: asset, responseType: "text", pageURL: URL(string: "http://localhost:3000/")!)
+        XCTAssertEqual(kPubHTTPS1, kPubHTTPS2)
+        XCTAssertNotEqual(kPubHTTPS1, kPubHTTP)
+        XCTAssertNotEqual(kPubHTTP, kLoopHTTP)
+    }
+
+    func testDarkFetchPolicyTightensAllowedContentTypes() {
+        // Stylesheet text mode: strictly text/css only.
+        XCTAssertTrue(BrowserDarkFetchPolicy.isAllowedContentType("text/css", responseType: "text"))
+        XCTAssertTrue(BrowserDarkFetchPolicy.isAllowedContentType("TEXT/CSS ; charset=UTF-8", responseType: "text"))
+        for rejected in [nil, "", "   ", "; charset=utf-8", "; text/css", "text/plain", "text/plain; charset=utf-8",
+                         "application/octet-stream", "text/html", "application/json", "image/png", "font/woff2"] {
+            XCTAssertFalse(
+                BrowserDarkFetchPolicy.isAllowedContentType(rejected, responseType: "text"),
+                "text mode must reject \(String(describing: rejected))"
+            )
+        }
+
+        // Data-URL mode: images and fonts only.
+        for allowed in ["image/png", "image/jpeg", "image/webp", "image/svg+xml; charset=utf-8", "image/x-icon",
+                        "font/woff2", "font/ttf", "application/font-woff", "application/font-woff2",
+                        "application/x-font-ttf", "application/vnd.ms-fontobject"] {
+            XCTAssertTrue(
+                BrowserDarkFetchPolicy.isAllowedContentType(allowed, responseType: "data-url"),
+                "data-url mode must allow \(allowed)"
+            )
+        }
+        for rejected in [nil, "", "   ", "; image/png", "text/plain", "application/octet-stream",
+                         "text/css", "text/html", "application/javascript", "application/json",
+                         "image/", "font/", "application/font-", "image/png bad"] {
+            XCTAssertFalse(
+                BrowserDarkFetchPolicy.isAllowedContentType(rejected, responseType: "data-url"),
+                "data-url mode must reject \(String(describing: rejected))"
+            )
+        }
+        XCTAssertFalse(BrowserDarkFetchPolicy.isAllowedContentType("text/css", responseType: "other"))
+    }
+
+    func testIPv6LiteralSitesNormalizeForceAndExcludeProperly() throws {
+        let ipv6Loopback = try XCTUnwrap(URL(string: "http://[::1]:3000/"))
+        let ipv6Public = try XCTUnwrap(URL(string: "https://[2001:db8::1]/"))
+        let ipv6Uppercase = try XCTUnwrap(URL(string: "https://[2001:0DB8:0000:0000:0000:0000:0000:0001]:8443/app?v=1"))
+        let ipv6ExpandedLoopback = try XCTUnwrap(URL(string: "http://[0:0:0:0:0:0:0:1]:3000/"))
+
+        // Canonical bracketed normalization across URLs and both bracketed/unbracketed host forms.
+        XCTAssertEqual(BrowserDarkMode.site(of: ipv6Loopback), "[::1]")
+        XCTAssertEqual(BrowserDarkMode.site(of: ipv6ExpandedLoopback), "[::1]")
+        XCTAssertEqual(BrowserDarkMode.site(of: ipv6Public), "[2001:db8::1]")
+        XCTAssertEqual(BrowserDarkMode.site(of: ipv6Uppercase), "[2001:db8::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "[::1]"), "[::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "::1"), "[::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "[2001:db8::1]"), "[2001:db8::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "2001:db8::1"), "[2001:db8::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "[0:0:0:0:0:0:0:1]"), "[::1]")
+        XCTAssertEqual(BrowserDarkMode.site(host: "::ffff:127.0.0.1"), "[::ffff:7f00:1]")
+
+        // Malformed IPv6, uppercase raw hosts, zone IDs, ports, and bracketed non-IPv6 are rejected.
+        for invalid in ["[2001:DB8::1]", "2001:DB8::1", "[::1]:3000", "[::1]/a", "[::1", "::1]",
+                        "[]", "[127.0.0.1]", "[coral.corp.example]", "[::1%lo0]", "[::1%25lo0]",
+                        "127.0.0.1:8080", "coral.corp.example:443", ":::"] {
+            XCTAssertNil(BrowserDarkMode.site(host: invalid), invalid)
+        }
+        XCTAssertNil(BrowserDarkMode.site(of: URL(string: "http://[::1%25lo0]:3000/")))
+
+        // Enabled dark mode configurations force IPv6 literal pages.
+        let appDark = BrowserDarkModeConfiguration(mode: .app, appearance: .dark)
+        let alwaysDarkLight = BrowserDarkModeConfiguration(mode: .dark, appearance: .light)
+        XCTAssertTrue(appDark.forces(ipv6Loopback))
+        XCTAssertTrue(appDark.forces(ipv6Public))
+        XCTAssertTrue(alwaysDarkLight.forces(ipv6Loopback))
+        XCTAssertTrue(alwaysDarkLight.forces(ipv6Public))
+
+        // Disabled modes never force IPv6 literal pages.
+        let appLight = BrowserDarkModeConfiguration(mode: .app, appearance: .light)
+        let siteDark = BrowserDarkModeConfiguration(mode: .site, appearance: .dark)
+        XCTAssertFalse(appLight.forces(ipv6Loopback))
+        XCTAssertFalse(appLight.forces(ipv6Public))
+        XCTAssertFalse(siteDark.forces(ipv6Loopback))
+        XCTAssertFalse(siteDark.forces(ipv6Public))
+
+        // Per-site exclusion works with both canonical bracketed and unbracketed entries.
+        for excluded in [Set(["[::1]"]), Set(["::1"]), Set(["0:0:0:0:0:0:0:1"])] {
+            let cfg = BrowserDarkModeConfiguration(mode: .dark, appearance: .dark, excludedSites: excluded)
+            XCTAssertFalse(cfg.forces(ipv6Loopback), "excluded=\(excluded)")
+            XCTAssertFalse(cfg.forces(ipv6ExpandedLoopback), "excluded=\(excluded)")
+            XCTAssertTrue(cfg.forces(ipv6Public), "excluded=\(excluded)")
+        }
+
+        // Page messages and settings persistence normalize IPv6 exceptions.
+        let requested = try XCTUnwrap(BrowserDarkModeConfiguration.requested([
+            "mode": "app",
+            "appearance": "dark",
+            "exceptions": ["[::1]", "2001:db8::1"],
+        ]))
+        XCTAssertEqual(requested.excludedSites, ["[::1]", "[2001:db8::1]"])
+        XCTAssertFalse(requested.forces(ipv6Loopback))
+        XCTAssertFalse(requested.forces(ipv6Public))
+        XCTAssertTrue(requested.needsApply(for: ipv6Loopback, after: appDark))
+        XCTAssertNil(BrowserDarkModeConfiguration.requested([
+            "mode": "app", "appearance": "dark", "exceptions": ["[::1]:3000"],
+        ]))
+
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "browser-dark-ipv6-\(UUID().uuidString)"))
+        let settings = BrowserDarkModeSettings(defaults: defaults)
+        settings.configuration = requested
+        XCTAssertEqual(BrowserDarkModeSettings(defaults: defaults).configuration, requested)
+    }
+
+    func testEndToEndDarkFetchPolicyAndConfigurationForIPv6LocalTabs() throws {
+        let enabled = BrowserDarkModeConfiguration(mode: .app, appearance: .dark)
+        let disabled = BrowserDarkModeConfiguration(mode: .site, appearance: .dark)
+        let excludedLoopback = BrowserDarkModeConfiguration(mode: .app, appearance: .dark, excludedSites: ["[::1]"])
+
+        // Both direct frameURL and early-load securityOrigin resolution produce a forced IPv6 loopback pageURL.
+        let directPage = try XCTUnwrap(BrowserDarkFetchPolicy.resolvePageURL(
+            frameURL: URL(string: "http://[::1]:3000/"),
+            originScheme: nil, originHost: nil, originPort: 0, webViewURL: nil
+        ))
+        let originPage = try XCTUnwrap(BrowserDarkFetchPolicy.resolvePageURL(
+            frameURL: nil,
+            originScheme: "http", originHost: "::1", originPort: 3000, webViewURL: nil
+        ))
+        XCTAssertEqual(directPage, originPage)
+
+        for pageURL in [directPage, originPage] {
+            // Mirrors BrowserDarkModeController.fetchCrossOriginResource gate chain on local tabs.
+            XCTAssertTrue(enabled.darkens)
+            XCTAssertTrue(enabled.forces(pageURL))
+            XCTAssertFalse(disabled.forces(pageURL))
+            XCTAssertFalse(excludedLoopback.forces(pageURL))
+
+            XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL(
+                "http://[::1]:3001/styles.css",
+                remote: false, viaDevMachine: false, pageURL: pageURL, isMainFrame: true
+            ))
+            XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL(
+                "http://127.0.0.1:3001/styles.css",
+                remote: false, viaDevMachine: false, pageURL: pageURL, isMainFrame: true
+            ))
+            XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL(
+                "https://cdn.example.com/styles.css",
+                remote: false, viaDevMachine: false, pageURL: pageURL, isMainFrame: true
+            ))
+            // Subframes and remote loopback fetches remain blocked.
+            XCTAssertNil(BrowserDarkFetchPolicy.validatedURL(
+                "http://[::1]:3001/styles.css",
+                remote: false, viaDevMachine: false, pageURL: pageURL, isMainFrame: false
+            ))
+            XCTAssertNil(BrowserDarkFetchPolicy.validatedURL(
+                "http://[::1]:3001/styles.css",
+                remote: true, viaDevMachine: false, pageURL: pageURL, isMainFrame: true
+            ))
+        }
+
+        // Public IPv6 HTTPS tab is forced and allowed to fetch HTTPS CDN assets,
+        // while loopback probing, mixed-content downgrade, and cache-key sharing with loopback stay blocked.
+        let publicIPv6 = try XCTUnwrap(URL(string: "https://[2001:db8::1]/"))
+        XCTAssertTrue(enabled.forces(publicIPv6))
+        XCTAssertNotNil(BrowserDarkFetchPolicy.validatedURL(
+            "https://cdn.example.com/styles.css",
+            remote: false, viaDevMachine: false, pageURL: publicIPv6, isMainFrame: true
+        ))
+        XCTAssertNil(BrowserDarkFetchPolicy.validatedURL(
+            "http://[::1]:3001/secret.css",
+            remote: false, viaDevMachine: false, pageURL: publicIPv6, isMainFrame: true
+        ))
+        XCTAssertNil(BrowserDarkFetchPolicy.validatedURL(
+            "http://cdn.example.com/styles.css",
+            remote: false, viaDevMachine: false, pageURL: publicIPv6, isMainFrame: true
+        ))
+
+        let asset = try XCTUnwrap(URL(string: "https://cdn.example.com/styles.css"))
+        let loopKey = BrowserDarkFetchPolicy.cacheKey(url: asset, responseType: "text", pageURL: directPage)
+        let publicKey = BrowserDarkFetchPolicy.cacheKey(url: asset, responseType: "text", pageURL: publicIPv6)
+        XCTAssertNotEqual(loopKey, publicKey)
+    }
 }
 
 /// AppKit call sites are source-checked on Linux and cross-compiled by tc.sh.
@@ -248,5 +626,47 @@ final class BrowserDarkModeWiringTests: XCTestCase {
         let version = try String(contentsOf: resources.appendingPathComponent("DARKREADER_VERSION"), encoding: .utf8)
         XCTAssertTrue(version.contains("4.9.134"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: resources.appendingPathComponent("darkreader-LICENSE.txt").path))
+    }
+
+    func testDarkFetchRelayEnforcesMainFrameOriginScopeProxyConfigAndRedirectValidation() throws {
+        let dark = try LoomSource.read("BrowserDarkMode.swift")
+
+        // Relay captures frameInfo (isMainFrame, request.url, securityOrigin) and webView URL.
+        let relay = try LoomSource.slice(dark, from: "private final class BrowserDarkFetchRelay", to: "private struct DarkFetchResult")
+        XCTAssertTrue(relay.contains("message.name == BrowserDarkModeController.fetchHandlerName"))
+        XCTAssertTrue(relay.contains("let frameInfo = message.frameInfo"))
+        XCTAssertTrue(relay.contains("let isMainFrame = frameInfo.isMainFrame"))
+        XCTAssertTrue(relay.contains("let origin = frameInfo.securityOrigin"))
+        XCTAssertTrue(relay.contains("BrowserDarkFetchPolicy.resolvePageURL("))
+        XCTAssertTrue(relay.contains("pageURL: pageURL"))
+        XCTAssertTrue(relay.contains("isMainFrame: isMainFrame"))
+
+        // fetchCrossOriginResource enforces main frame, site exception via forces(pageURL),
+        // origin-scoped validatedURL, and scoped cacheKey.
+        let fetch = try LoomSource.slice(dark, from: "func fetchCrossOriginResource(", to: "private func storeCache(")
+        XCTAssertTrue(fetch.contains("guard isMainFrame else"))
+        XCTAssertTrue(fetch.contains("guard let pageURL, configuration.forces(pageURL) else"))
+        XCTAssertTrue(fetch.contains("BrowserDarkFetchPolicy.validatedURL("))
+        XCTAssertTrue(fetch.contains("pageURL: pageURL"))
+        XCTAssertTrue(fetch.contains("isMainFrame: isMainFrame"))
+        XCTAssertTrue(fetch.contains("BrowserDarkFetchPolicy.cacheKey(url: url, responseType: responseType, pageURL: pageURL)"))
+
+        // activeFetchSession uses Network.ProxyConfiguration (never legacy CFNetwork SOCKS dict).
+        let session = try LoomSource.slice(dark, from: "private func activeFetchSession(", to: "private func apply(")
+        XCTAssertTrue(session.contains("ProxyConfiguration(socksv5Proxy:"))
+        XCTAssertTrue(session.contains("proxy.allowFailover = false"))
+        XCTAssertTrue(session.contains("config.proxyConfigurations = [proxy]"))
+        XCTAssertFalse(session.contains("kCFNetworkProxiesSOCKS"))
+
+        // Redirect validation re-checks pageURL and isMainFrame.
+        let redirect = try LoomSource.slice(dark, from: "willPerformHTTPRedirection response: HTTPURLResponse", to: "didReceive response: URLResponse")
+        XCTAssertTrue(redirect.contains("BrowserDarkFetchPolicy.validatedURL("))
+        XCTAssertTrue(redirect.contains("pageURL: pageURL"))
+        XCTAssertTrue(redirect.contains("isMainFrame: isMainFrame"))
+
+        // Completion fails closed instead of substituting empty MIME with application/octet-stream.
+        let complete = try LoomSource.slice(dark, from: "didCompleteWithError error: Error?", to: "\n}\n")
+        XCTAssertTrue(complete.contains("BrowserDarkFetchPolicy.isAllowedContentType(ct, responseType: responseType)"))
+        XCTAssertFalse(complete.contains("application/octet-stream"))
     }
 }

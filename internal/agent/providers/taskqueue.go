@@ -1408,6 +1408,29 @@ func ensureQueueWakerWithExecutable(executable string, t TaskMeta, env []string)
 	return true, nil
 }
 
+func spawnQueueDrainOnceWithExecutable(executable string, env []string) error {
+	dir, err := TasksDir()
+	if err != nil {
+		return err
+	}
+	log, err := os.OpenFile(filepath.Join(dir, ".drain.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	drain := exec.Command(executable, "task", "_drain", "--once")
+	drain.Env = env
+	inScope(drain, runnerScopeUnit("drain-once"))
+	drain.Dir = dir
+	drain.Stdout, drain.Stderr = log, log
+	drain.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := drain.Start(); err != nil {
+		return fmt.Errorf("启动单次队列排空进程失败：%w", err)
+	}
+	go func() { _ = drain.Wait() }() // see spawnTaskRunner
+	return nil
+}
+
 func wakeQueueIPCContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	const defaultTimeout = 2 * time.Second
 	const interruptedTimeout = 200 * time.Millisecond
@@ -1750,7 +1773,25 @@ func WakeQueueForPeer(peerTask, peerTaskRun, peerRun string, isAgent bool, execu
 			return false, err
 		}
 	}
-	return ensureQueueWakerWithExecutable(exe, *held, detachedTaskRunnerEnv(os.Environ()))
+	env := detachedTaskRunnerEnv(os.Environ())
+	woken, err := ensureQueueWakerWithExecutable(exe, *held, env)
+	if err != nil {
+		return false, err
+	}
+	if woken {
+		return true, nil
+	}
+	if !scope.restricted {
+		// .drain.lock is already held by a sleeping global waker (up to 30s).
+		// Spawn a detached daemon-env one-shot drain so slot-waiting and
+		// unrelated queued tasks start immediately under the daemon's clean
+		// operator environment without falling back to a stripped runner env.
+		if err := spawnQueueDrainOnceWithExecutable(exe, env); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // RunQueueWaker is `loomd task _drain`: while the load, a CPU/memory sample
