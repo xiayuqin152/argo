@@ -99,6 +99,7 @@ test('BUG-02: destroyed RichMarkdownEditor ignores late promptDialog confirmatio
 });
 
 test('F06: shared loadMermaidLibrary awaits ensureMediaKey before creating script, cleans failed script, and retries after error', async () => {
+  assert.match(source, /import \{ mediaURL, retryImageWithMediaKey \} from '\.\/page-key\.js'/);
   assert.match(source, /import \{ renderMermaidSVG, mountNamespacedMermaidSVG \} from '\.\/chat-mermaid\.js'/);
   const mermaidSrc = fs.readFileSync(new URL('../../js/chat-mermaid.js', import.meta.url), 'utf8');
   const fnStart = mermaidSrc.indexOf('let mermaidLoadPromise = null;');

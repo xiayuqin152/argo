@@ -202,6 +202,10 @@ export class MarkdownDocument {
         case 'heading': return this.remember(a, 'heading', { level: a.depth }, this.inline(a.children));
         case 'blockquote': return this.remember(a, 'blockquote', {}, blocks());
         case 'list': {
+          const leadPrefix = a.position.start.column > 1
+            ? this.source.slice(a.position.start.offset - (a.position.start.column - 1), a.position.start.offset)
+            : '';
+          if (leadPrefix.includes('>')) return raw();
           const content = blocks();
           const unsupported = content.some((n) => this._hasSourceBlock.has(n));
           return unsupported ? raw() : this.remember(a, a.ordered ? 'ordered_list' : 'bullet_list', a.ordered ? { order: a.start || 1 } : {}, content);
@@ -212,16 +216,22 @@ export class MarkdownDocument {
           return this.remember(a, 'list_item', { checked: a.checked ?? null }, content);
         }
         case 'code': {
-          // Indented code, info-string metadata and open fences remain source
-          // blocks: editing them as ordinary code would discard their syntax.
+          // Indented code, container-prefixed multi-line fences, info-string
+          // metadata and open fences remain source blocks so editing preserves
+          // container continuation prefixes and syntax.
+          if (a.position.start.column > 1 && a.position.start.line !== a.position.end.line) return raw();
           const source = this.source.slice(a.position.start.offset, a.position.end.offset);
           const fence = /^( {0,3})(`{3,}|~{3,})[^\r\n]*\r?\n/.exec(source);
           if (!fence || a.meta || !new RegExp(`(?:^|\\n) {0,3}${fence[2][0]}{${fence[2].length},}[ \\t]*$`).test(source)) return raw();
           return this.remember(a, 'code_block', { language: a.lang || '' }, a.value ? richSchema.text(a.value) : null);
         }
-        case 'math': return this.remember(a, 'math_block', {}, a.value ? richSchema.text(a.value) : null);
+        case 'math': {
+          if (a.position.start.column > 1 && a.position.start.line !== a.position.end.line) return raw();
+          return this.remember(a, 'math_block', {}, a.value ? richSchema.text(a.value) : null);
+        }
         case 'thematicBreak': return this.remember(a, 'horizontal_rule');
         case 'table': {
+          if (a.position.start.column > 1 && a.position.start.line !== a.position.end.line) return raw();
           const width = a.children[0].children.length;
           if (a.children.some((r) => r.children.length !== width)) return raw();
           const rows = a.children.map((row, i) => this.remember(row, 'table_row', {}, row.children.map((cell, j) => {

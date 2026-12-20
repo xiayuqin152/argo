@@ -337,13 +337,38 @@ function ensureLifecycle() {
   return state;
 }
 
-export function testRunMarker() { const state = ensureLifecycle(); return { ARGO_E2E_RUN: state.run, ARGO_E2E_REGISTRY: state.registry }; }
+function detectOuterTermScope() {
+  if (process.env.ARGO_GO_TEST_OUTER_TERM_SCOPE) return process.env.ARGO_GO_TEST_OUTER_TERM_SCOPE;
+  try {
+    const cg = fs.readFileSync('/proc/self/cgroup', 'utf8');
+    const m = /\/((?:argo|loom)-term-[^/\s]+\.scope)(?:\/|\s|$)/.exec(cg);
+    return m ? m[1] : '';
+  } catch {
+    return '';
+  }
+}
+const OUTER_TERM_SCOPE = detectOuterTermScope();
+if (OUTER_TERM_SCOPE && !process.env.ARGO_GO_TEST_OUTER_TERM_SCOPE) {
+  process.env.ARGO_GO_TEST_OUTER_TERM_SCOPE = OUTER_TERM_SCOPE;
+}
+
+export function testRunMarker() {
+  const state = ensureLifecycle();
+  return {
+    ARGO_E2E_RUN: state.run,
+    ARGO_E2E_REGISTRY: state.registry,
+    ...(OUTER_TERM_SCOPE ? { ARGO_GO_TEST_OUTER_TERM_SCOPE: OUTER_TERM_SCOPE } : {}),
+  };
+}
 
 export function trackTestEnv(env, { root } = {}) {
   const mark = selector(env), state = ensureLifecycle();
   env.ARGO_E2E_RUN = state.run;
   env.ARGO_E2E_REGISTRY = state.registry;
   env.HC_LAUNCHD_DIRECT = '1';
+  if (OUTER_TERM_SCOPE && !env.ARGO_GO_TEST_OUTER_TERM_SCOPE) {
+    env.ARGO_GO_TEST_OUTER_TERM_SCOPE = OUTER_TERM_SCOPE;
+  }
   if (!env.ARGO_HERDR_CORE_SEED && process.env.ARGO_HERDR_CORE_SEED) {
     env.ARGO_HERDR_CORE_SEED = process.env.ARGO_HERDR_CORE_SEED;
   }

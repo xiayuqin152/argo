@@ -302,5 +302,15 @@ test('Markdown round trips and local editing', async (t) => {
     const filledHeadingDoc = emptyHeadingModel.doc.copy(Fragment.fromArray([filledHeading, emptyHeadingModel.doc.lastChild]));
     const serializedHeading = emptyHeadingModel.serialize(filledHeadingDoc);
     assert.equal(serializedHeading, '## Section Title\n\nParagraph\n');
+
+    // Container-prefixed multi-line code blocks, tables, math blocks, and blockquoted lists remain intact source_blocks so quote/list prefixes are never dropped.
+    for (const src of [
+      '> ```js\n> const a = 1;\n> ```\n',
+      '> | A | B |\n> | - | - |\n> | 1 | 2 |\n',
+      '> - quoted a\n> - quoted b\n',
+    ]) {
+      const m = parseRichMarkdown(src);
+      assert.equal(m.serialize(), src);
+    }
   });
 });

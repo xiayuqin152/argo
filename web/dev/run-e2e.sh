@@ -526,7 +526,7 @@ fi
 if [[ -z "$LOOMD" ]]; then
   LOOMD="$LOGDIR/argo"
   echo "building loomd -> $LOOMD" >&2
-  (cd "$REPO" && go build -o "$LOOMD" ./cmd/loomd) || { echo "go build ./cmd/loomd failed" >&2; exit 2; }
+  (cd "$REPO" && go build -tags=argo_test_bin -o "$LOOMD" ./cmd/loomd) || { echo "go build ./cmd/loomd failed" >&2; exit 2; }
 fi
 LOOMD="$(cd "$(dirname "$LOOMD")" && pwd)/$(basename "$LOOMD")"
 

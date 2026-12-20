@@ -2,7 +2,7 @@ import { EditorState, EditorView, TextSelection, Plugin, Decoration, DecorationS
 import { parseRichMarkdown, richSchema as schema, safeDestination } from './rich-markdown-model.js';
 import { bus, h } from './util.js';
 import { promptDialog, toast, registerDialog, menuOpen } from './ui.js';
-import { retryImageWithMediaKey } from './page-key.js';
+import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 import { renderMermaidSVG, mountNamespacedMermaidSVG } from './chat-mermaid.js';
 
 const darkTheme = () => getComputedStyle(document.documentElement).colorScheme.includes('dark');
