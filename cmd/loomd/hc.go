@@ -183,10 +183,18 @@ func requireFullTaskAutonomy(action string) error {
 // XDG_STATE_HOME cannot skip daemon-side ControlGate verification.
 //
 // When requireDaemon is false (for offline-capable commands such as
-// `argo worktree` mutators), local read-only identity checks still run offline
-// without creating state files, and ControlGate is queried whenever control.sock
-// is present.
+// `argo worktree` mutators or `argo token`), local read-only identity checks
+// still run offline without creating state files, and ControlGate is queried on
+// every unique live control.sock discovered across paths.StateDir(), symlinked
+// state files inside paths.StateDir(), any explicit target paths (such as
+// `--token-file`), and `$HOME/.local/state/loom`.
+var peerTaskScope = providers.PeerTaskScope
+
 func requireOperatorCLI(action string, requireDaemon bool, hint string) error {
+	return requireOperatorCLIWithTargets(action, requireDaemon, hint)
+}
+
+func requireOperatorCLIWithTargets(action string, requireDaemon bool, hint string, targetPaths ...string) error {
 	id, err := providers.CallerIdentityReadOnly()
 	if err != nil {
 		return fmt.Errorf("无法校验任务权限（%s）：%w", action, err)
@@ -203,28 +211,163 @@ func requireOperatorCLI(action string, requireDaemon bool, hint string) error {
 	if id.RunID != "" {
 		return operatorRefusal(fmt.Sprintf("Agent %s 不能直接执行 %s", id.RunID, action), hint)
 	}
+	if scope := peerTaskScope(os.Getpid()); strings.HasPrefix(scope, "argo-runner-") || strings.HasPrefix(scope, "loom-runner-") {
+		return operatorRefusal(fmt.Sprintf("后台任务执行器（%s）不能直接执行 %s", scope, action), hint)
+	}
 	stateDir, err := paths.StateDir()
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, "control.sock")); errors.Is(err, os.ErrNotExist) {
-		if !requireDaemon {
-			return nil
+	if requireDaemon {
+		dialPath, _, ok, err := resolveExistingControlSocket(stateDir)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("当前 Argo 控制服务未运行，无法校验 %s 权限（请先启动 Argo）", action)
+		if !ok {
+			return fmt.Errorf("当前 Argo 控制服务未运行，无法校验 %s 权限（请先启动 Argo）", action)
+		}
+		return callOperatorSocket(dialPath, action, true, hint)
 	}
+	seen := make(map[string]bool)
+	for _, dir := range operatorCandidateStateDirs(stateDir, targetPaths...) {
+		dialPath, canonicalSock, ok, err := resolveExistingControlSocket(dir)
+		if err != nil {
+			return err
+		}
+		if !ok || seen[canonicalSock] {
+			continue
+		}
+		seen[canonicalSock] = true
+		if err := callOperatorSocket(dialPath, action, false, hint); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func canonicalStatePath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
+
+func resolvePathParentDir(p string) string {
+	if strings.TrimSpace(p) == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil && resolved != "" {
+		return filepath.Dir(filepath.Clean(resolved))
+	}
+	if link, err := os.Readlink(abs); err == nil && link != "" {
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(abs), link)
+		}
+		return filepath.Dir(canonicalStatePath(link))
+	}
+	return filepath.Dir(canonicalStatePath(abs))
+}
+
+func operatorCandidateStateDirs(stateDir string, targetPaths ...string) []string {
+	dirs := make([]string, 0, 2+len(targetPaths))
+	seen := make(map[string]bool)
+	add := func(dir string) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		key := canonicalStatePath(clean)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		dirs = append(dirs, clean)
+	}
+	add(stateDir)
+	for _, name := range []string{"token", "loomd.pid", "ptyd-v1.sock", "workspaces.json", "supervise"} {
+		p := filepath.Join(stateDir, name)
+		if info, err := os.Lstat(p); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			add(resolvePathParentDir(p))
+		}
+	}
+	for _, tp := range targetPaths {
+		if strings.TrimSpace(tp) == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(tp); err == nil {
+			add(filepath.Dir(abs))
+		}
+		add(resolvePathParentDir(tp))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && filepath.IsAbs(home) {
+		add(filepath.Join(home, ".local", "state", "loom"))
+	}
+	return dirs
+}
+
+func resolveExistingControlSocket(dir string) (dialPath, canonicalSock string, ok bool, err error) {
+	if dir == "" {
+		return "", "", false, nil
+	}
+	rawSock := filepath.Join(filepath.Clean(dir), "control.sock")
+	if _, statErr := os.Stat(rawSock); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, syscall.ENOTDIR) {
+			return "", "", false, nil
+		}
+		return "", "", false, statErr
+	}
+	canonicalSock = canonicalStatePath(rawSock)
+	dialPath, err = paths.ResolveSocketPath(rawSock)
+	if err != nil {
+		return "", "", false, err
+	}
+	if dialPath != rawSock {
+		if _, statErr := os.Stat(dialPath); errors.Is(statErr, os.ErrNotExist) {
+			if alt, altErr := paths.ResolveSocketPath(canonicalSock); altErr == nil {
+				if _, altStat := os.Stat(alt); altStat == nil {
+					dialPath = alt
+				}
+			}
+		}
+	}
+	return dialPath, canonicalSock, true, nil
+}
+
+func callOperatorSocket(sockPath, action string, requireDaemon bool, hint string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var res struct {
 		Operator bool `json:"operator"`
 	}
-	err = control.Call(ctx, "cli.operator", map[string]string{"action": action}, &res)
+	err := control.CallAt(ctx, sockPath, "cli.operator", map[string]string{"action": action}, &res)
 	if err != nil {
 		if !requireDaemon && (errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)) {
 			return nil
 		}
 		if !requireDaemon && isUnknownControlMethod(err, "cli.operator") {
-			return requireLegacyOperatorCLI(ctx, action, hint)
+			return requireLegacyOperatorCLI(ctx, sockPath, action, hint)
 		}
 		var ce *control.Error
 		if errors.As(err, &ce) && hint != "" && !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ECONNREFUSED) && ce.Code == control.CodeFailed {
@@ -250,13 +393,13 @@ func isUnknownControlMethod(err error, method string) bool {
 // enforced task/Agent boundaries; cli.context still blocks reparented
 // tasks/runs and external hosted Agents on v1.0.x daemons while allowing
 // upgrades from pre-cli.context daemons (such as 1.0.9 loomd).
-func requireLegacyOperatorCLI(ctx context.Context, action, hint string) error {
+func requireLegacyOperatorCLI(ctx context.Context, sockPath, action, hint string) error {
 	var legacy struct {
 		Run      string          `json:"run"`
 		Task     string          `json:"task"`
 		External json.RawMessage `json:"external"`
 	}
-	err := control.Call(ctx, "cli.context", nil, &legacy)
+	err := control.CallAt(ctx, sockPath, "cli.context", nil, &legacy)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) || isUnknownControlMethod(err, "cli.context") {
 			return nil

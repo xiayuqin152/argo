@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"loom/internal/agent/providers"
 	"loom/internal/testisolate"
 	"loom/internal/userscope"
 )
@@ -14,6 +15,7 @@ import (
 // a CLI from the real PATH. A test binary re-run as a helper process keeps
 // its parent's context.
 func TestMain(m *testing.M) {
+	providers.IgnoreOuterTermScopeForTest()
 	if outerUnit, _, err := userscope.Members(os.Getpid()); err == nil && outerUnit != "" {
 		origScopeMembers := scopeMembers
 		scopeMembers = func(pid int) (string, []int, error) {

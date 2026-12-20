@@ -380,7 +380,7 @@ func restartStackCommand(args []string) error {
 	if f.NArg() != 0 || a.port <= 0 || a.port > 65535 || a.tokenFile == "" {
 		return usageError(errors.New("usage: argo _restart-stack --port N --token-file FILE [--local] [--link PATH]"))
 	}
-	if err := requireOperatorCLI("argo _restart-stack", false, "重启本地 Argo 服务与看护进程属于破坏性运维操作，仅允许服务自身或用户交互终端执行"); err != nil {
+	if err := requireOperatorCLIWithTargets("argo _restart-stack", false, "重启本地 Argo 服务与看护进程属于破坏性运维操作，仅允许服务自身或用户交互终端执行", a.tokenFile); err != nil {
 		return err
 	}
 	time.Sleep(restartStackSettle)

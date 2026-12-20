@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -600,5 +601,97 @@ fi
 	}
 	if _, err := os.Stat(chainMarker); err != nil {
 		t.Fatalf("legitimate run-A chain did not execute: %v", err)
+	}
+
+	// 4. Unmanaged / external non-_agent caller (no _agent wrapper, no LOOM_TASK_ID)
+	// cannot spoof hook or statusline against either exited run-A or a live run.
+	chainBefore, err := os.ReadFile(chainMarker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extHook := exec.Command(bin, "hook")
+	extHook.Stdin = strings.NewReader(string(sessionStartPayload))
+	extHook.Env = append(os.Environ(), "LOOM_RUN_ID=run-A", "LOOM_LAUNCH_ID=launch-A", "LOOM_TASK_ID=")
+	if out, err := extHook.CombinedOutput(); err == nil {
+		t.Fatalf("external non-_agent hook succeeded against exited run-A: %s", out)
+	}
+	extSL := exec.Command(bin, "statusline")
+	extSL.Stdin = strings.NewReader(forgedStatus)
+	extSL.Env = append(os.Environ(), "LOOM_RUN_ID=run-A", "LOOM_LAUNCH_ID=launch-A", "LOOM_TASK_ID=")
+	if out, err := extSL.CombinedOutput(); err != nil || !strings.HasPrefix(string(out), "Argo") {
+		t.Fatalf("external non-_agent statusline against exited run-A = (%q, %v), want exit-0 fallback", out, err)
+	}
+	var afterExitedSt usage.Status
+	if err := store.Read("run-A", usage.StatusFile, &afterExitedSt); err != nil || afterExitedSt.Context != 500 {
+		t.Fatalf("exited run-A statusline mutated by external caller: %+v %v", afterExitedSt, err)
+	}
+	if chainAfter, err := os.ReadFile(chainMarker); err != nil || string(chainAfter) != string(chainBefore) {
+		t.Fatalf("exited run-A chain executed by external caller: %q -> %q", chainBefore, chainAfter)
+	}
+
+	// Live managed run targeted by an external non-_agent caller.
+	if err := store.Create(model.Manifest{
+		Version: 1, ID: "run-A-live", LaunchID: "launch-live", RootSessionID: "orig-sess-A",
+		Autonomy: providers.AutonomyFull, NativeHome: claudeHome, CWD: filepath.Join(base, "ws"),
+		Created: time.Now().UTC(), Profile: model.Profile{Engine: "claude", Command: "/bin/sh"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write("run-A-live", "binding.json", providers.Binding{SessionID: "orig-sess-A"}); err != nil {
+		t.Fatal(err)
+	}
+	liveChainMarker := filepath.Join(base, "live-chain.ran")
+	if err := store.Write("run-A-live", usage.StatusFile, origStatus); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write("run-A-live", "statusline-chain.json", map[string]any{
+		"type":    "command",
+		"command": fmt.Sprintf("printf 'ran\\n' >> %q; printf 'victim-live\\n'", liveChainMarker),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	liveReady := filepath.Join(base, "live-ready")
+	liveCmd := exec.Command(bin, "_agent", "run-A-live", "--", "/bin/sh", "-c", fmt.Sprintf("printf 'ready\\n' > %q; exec sleep 30", liveReady))
+	liveCmd.Env = append(os.Environ(), "LOOM_RUN_ID=run-A-live", "LOOM_LAUNCH_ID=launch-live", "LOOM_TERMINAL_ID=", "HC_TERMINAL_ID=")
+	if err := liveCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = liveCmd.Process.Kill()
+		_ = liveCmd.Wait()
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(liveReady); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("live _agent fixture never started")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	extLiveHook := exec.Command(bin, "hook")
+	extLiveHook.Stdin = strings.NewReader(string(permPayload))
+	extLiveHook.Env = append(os.Environ(), "LOOM_RUN_ID=run-A-live", "LOOM_LAUNCH_ID=launch-live", "LOOM_TASK_ID=")
+	if out, err := extLiveHook.CombinedOutput(); err == nil {
+		t.Fatalf("external non-_agent hook succeeded against live run-A-live: %s", out)
+	}
+	extLiveSL := exec.Command(bin, "statusline")
+	extLiveSL.Stdin = strings.NewReader(forgedStatus)
+	extLiveSL.Env = append(os.Environ(), "LOOM_RUN_ID=run-A-live", "LOOM_LAUNCH_ID=launch-live", "LOOM_TASK_ID=")
+	if out, err := extLiveSL.CombinedOutput(); err != nil || !strings.HasPrefix(string(out), "Argo") {
+		t.Fatalf("external non-_agent statusline against live run-A-live = (%q, %v), want exit-0 fallback", out, err)
+	}
+	if dirLive, err := store.Dir("run-A-live"); err == nil {
+		if _, statErr := os.Stat(filepath.Join(dirLive, "events.jsonl")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("live run-A-live events.jsonl created by external caller: %v", statErr)
+		}
+	}
+	var liveSt usage.Status
+	if err := store.Read("run-A-live", usage.StatusFile, &liveSt); err != nil || liveSt.Context != 100 {
+		t.Fatalf("live run-A-live statusline mutated by external caller: %+v %v", liveSt, err)
+	}
+	if _, statErr := os.Stat(liveChainMarker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("live run-A-live statusline-chain executed by external caller: %v", statErr)
 	}
 }

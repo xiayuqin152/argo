@@ -732,21 +732,19 @@ func activeTasks(tasks []TaskMeta, now time.Time) []TaskMeta {
 // dangerous hijack env vars stripped plus enclosing XDG_CONFIG_HOME/HOME/PATH
 // restored from procid.Env.
 type drainCallerScope struct {
-	restricted          bool
-	kernelVerified      bool
-	capLevel            string
-	team                taskTeamAuth
-	taskID              string
-	taskFamilyID        string
-	hasTaskTeam         bool
-	taskTeam            string
-	hasEnclosingEnv     bool
-	enclosingConfig     string
-	enclosingHome       string
-	enclosingPath       string
-	enclosingHCSocket   string
-	enclosingHCSeed     string
-	enclosingHCDisabled string
+	restricted      bool
+	kernelVerified  bool
+	capLevel        string
+	team            taskTeamAuth
+	taskID          string
+	taskFamilyID    string
+	hasTaskTeam     bool
+	taskTeam        string
+	hasEnclosingEnv bool
+	enclosingEnv    map[string]string
+	enclosingConfig string
+	enclosingHome   string
+	enclosingPath   string
 }
 
 func isTrustedActiveEndedRunnerSelf(self int) (bool, error) {
@@ -828,18 +826,13 @@ func resolveDrainCaller() (drainCallerScope, error) {
 		scope.team = taskTeamAuth{run: id.RunID, scoped: true}
 	}
 
-	enclosingKeys := []string{
-		"XDG_CONFIG_HOME", "HOME", "PATH",
-		"ARGO_HC_SOCKET", "ARGO_HERDR_CORE_SEED", "ARGO_HC_DISABLED",
-	}
+	enclosingKeys := enclosingWakerKeys()
 	applyEnclosingEnv := func(env map[string]string) {
 		scope.hasEnclosingEnv = true
+		scope.enclosingEnv = env
 		scope.enclosingConfig = env["XDG_CONFIG_HOME"]
 		scope.enclosingHome = env["HOME"]
 		scope.enclosingPath = env["PATH"]
-		scope.enclosingHCSocket = env["ARGO_HC_SOCKET"]
-		scope.enclosingHCSeed = env["ARGO_HERDR_CORE_SEED"]
-		scope.enclosingHCDisabled = env["ARGO_HC_DISABLED"]
 	}
 	self := os.Getpid()
 	ancestors := collectPeerAncestors(self)
@@ -870,6 +863,38 @@ func resolveDrainCaller() (drainCallerScope, error) {
 				if env, ok := procid.Env(o.pid, start, enclosingKeys...); ok {
 					applyEnclosingEnv(env)
 					break
+				}
+			}
+		}
+	}
+	if !scope.hasEnclosingEnv {
+		if ancInfo, cerr := callerAncestors(self); cerr == nil {
+			ancByPID := make(map[int]int, len(ancInfo))
+			for i, p := range ancInfo {
+				ancByPID[p.PID] = i
+			}
+			scopeCandidates := collectTermScopeCandidates(self, ancByPID)
+			for _, c := range scopeCandidates {
+				if c.wrapperRun == "" {
+					continue
+				}
+				env, ok := procid.Env(c.info.PID, c.info.Start, enclosingKeys...)
+				if !ok {
+					return drainCallerScope{}, fmt.Errorf("无法读取上层进程 %d 的配置环境", c.info.PID)
+				}
+				applyEnclosingEnv(env)
+				break
+			}
+			if !scope.hasEnclosingEnv && id.RunID != "" {
+				if rt, rerr := readWrapperProcessCached(id.RunID); rerr == nil && rt.alive() {
+					for _, c := range scopeCandidates {
+						if c.info.PID == rt.PID && c.info.Start == rt.ProcessStart {
+							if env, ok := procid.Env(c.info.PID, c.info.Start, enclosingKeys...); ok {
+								applyEnclosingEnv(env)
+							}
+							break
+						}
+					}
 				}
 			}
 		}
@@ -1367,6 +1392,9 @@ func lookExecutableInPath(name, pathList string) string {
 }
 
 func ensureQueueWakerReparented(t TaskMeta, caller drainCallerScope) error {
+	if caller.restricted && !caller.hasEnclosingEnv {
+		return nil
+	}
 	f, ok, err := tryQueueFile(".drain.lock")
 	if err != nil || !ok {
 		return err

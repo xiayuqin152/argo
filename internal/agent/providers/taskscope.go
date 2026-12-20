@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -120,4 +121,72 @@ func PeerTaskScope(pid int) string {
 		return taskID
 	}
 	return runnerUnit
+}
+
+var (
+	termScopeMembersMu       sync.RWMutex
+	termScopeMembers         = userscope.Members
+	ignoreOuterTermScopeOnce sync.Once
+	ignoredOuterTermScope    string
+)
+
+func isTerminalScopeUnit(unit string) bool {
+	return strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-")
+}
+
+// IgnoreOuterTermScopeForTest ignores an inherited test-runner argo-term-*
+// systemd user scope (matching internal/server/private_main_test.go and
+// internal/ptyd/server.go) so `go test` running inside an Argo terminal stays
+// isolated from host or parallel test-runner scopes.
+func IgnoreOuterTermScopeForTest() {
+	ignoreOuterTermScopeOnce.Do(func() {
+		if unit := rawCgroupTermUnit(os.Getpid()); unit != "" {
+			termScopeMembersMu.Lock()
+			ignoredOuterTermScope = unit
+			termScopeMembersMu.Unlock()
+		}
+	})
+}
+
+func rawCgroupTermUnit(pid int) string {
+	b, err := procCgroup(pid)
+	if err != nil {
+		return ""
+	}
+	if _, cg, ok := userscope.SystemdCgroup(b); ok {
+		if unit := userscope.Unit(cg); isTerminalScopeUnit(unit) {
+			return unit
+		}
+	}
+	return ""
+}
+
+// cgroupTermUnit returns the argo-term-*/loom-term-* systemd scope unit of pid,
+// or "" if pid is not in a terminal scope (or is in an ignored outer test-runner
+// scope). Checking procCgroup before userscope.Members avoids mountinfo and
+// cgroup.procs reads for non-terminal callers.
+func cgroupTermUnit(pid int) string {
+	unit := rawCgroupTermUnit(pid)
+	if unit == "" {
+		return ""
+	}
+	termScopeMembersMu.RLock()
+	ignored := ignoredOuterTermScope
+	termScopeMembersMu.RUnlock()
+	if ignored != "" && unit == ignored {
+		return ""
+	}
+	return unit
+}
+
+func callTermScopeMembers(pid int) (string, []int, error) {
+	termScopeMembersMu.RLock()
+	fn := termScopeMembers
+	ignored := ignoredOuterTermScope
+	termScopeMembersMu.RUnlock()
+	unit, pids, err := fn(pid)
+	if err == nil && ignored != "" && unit == ignored {
+		return "", nil, errors.New("inherited outer test-runner scope")
+	}
+	return unit, pids, err
 }
