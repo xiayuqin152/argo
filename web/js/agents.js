@@ -1836,6 +1836,7 @@ export function openChange(ch, ctx, terminal) {
   // menu choice on the path, never the default for a conversation's file.
   else if (action === 'markdown') {
     const intent = navigationIntent();
+    closeDrawer(false);
     const file = { hostID: activeHostID(), ws: app.wsId, ctx: agentContext(app.ws, ch.path, ctx), path: ch.path, terminal };
     import('./file-links.js').then((m) => m.openLocalPath(file, { intent }), (e) => toastError('打开文件失败：', e));
   }

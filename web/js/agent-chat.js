@@ -880,8 +880,9 @@ export class AgentChat {
             this.restoreScrollState(saved);
           }
         }
-        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       } else {
+        this.cancelGhostProbe({ clearState: false });
         this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
         this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
@@ -932,7 +933,7 @@ export class AgentChat {
             this.pinToBottomAfterLayout({ immediate: true });
           }
         }
-        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); if (this.visible !== false) this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
     };
     document.addEventListener('visibilitychange', this.onVisibility);
@@ -6991,7 +6992,7 @@ export class AgentChat {
     const engine = this.currentEngine();
     const hasHistory = !!(this.windowPage?.items?.length || card?.state === 'done' || card?.state === 'seen'
       || card?.state === 'unread-done' || card?.lastReply || card?.reply);
-    const eligible = this.active && !this.disposed && !this.ghostUnsupported
+    const eligible = this.active && this.visible !== false && !this.disposed && !this.ghostUnsupported
       && this.supportsTerminalSuggestion()
       && (typeof document === 'undefined' || !document.hidden)
       && this.isComposerReady()
@@ -7018,7 +7019,7 @@ export class AgentChat {
     const context = this.sessionContext();
     const runProbe = () => {
       this.ghostRetryTimer = null;
-      if (this.disposed || !this.active || this.ghostUnsupported || this.ghostStintKey !== stintKey
+      if (this.disposed || !this.active || this.visible === false || this.ghostUnsupported || this.ghostStintKey !== stintKey
         || this.ghostConsumedKey === stintKey || this.ghostSuggestion || !this.sameSession(context)
         || (this.sending?.size > 0) || (typeof document !== 'undefined' && document.hidden)) {
         if (!this.ghostSuggestion && this.ghostConsumedKey !== stintKey && this.ghostProbeDoneKey !== stintKey) this.ghostStintKey = '';

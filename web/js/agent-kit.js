@@ -11,6 +11,7 @@ import { app, focusRef, stillFocused } from './state.js';
 import { toast, toastError } from './ui.js';
 import { viewText } from './data-viewer.js';
 import { drawerSections, contextOfRun } from './agents.js';
+import * as agentsMod from './agents.js';
 import { openSettings } from './settings.js';
 import { deliver } from './delivery.js';
 import { shortPath } from './terminals.js';
@@ -31,7 +32,7 @@ function toolsGroup(kit, a) {
       parts.push(h('span.kit-tool', { dataset: { tool: t.name, state: t.state }, title: s.note || undefined },
         `${s.label} ${s.text}${s.extra}`));
       if (s.off && !s.settingOn) {
-        parts.push(h('button.btn.sm.kit-enable', { type: 'button', title: `打开设置 › ${s.label}`, onclick: () => openSettings(TOOL_SETTINGS[t.name]) }, '在设置中开启'));
+        parts.push(h('button.btn.sm.kit-enable', { type: 'button', title: `打开设置 › ${s.label}`, onclick: () => { if (typeof agentsMod.closeDrawer === 'function') agentsMod.closeDrawer(false); openSettings(TOOL_SETTINGS[t.name]); } }, '在设置中开启'));
       }
       // FT52-02: started before the switch went on; the same restart as 「重启（接着当前会话）」.
       if (s.off && s.settingOn && a && !restartLink) {
@@ -47,7 +48,7 @@ function toolsGroup(kit, a) {
   if (perm) rows.push(row('权限', h('span.kit-perm', { title: perm.title }, perm.text)));
   if (kit.lead) {
     rows.push(row('提示词', h('span.kit-tools', h('span.kit-lead', { title: '启动时 Argo 加给主 Agent 的提示词；之后改设置不影响这个 Agent' }, kitLeadText(kit.lead)),
-      h('button.btn.sm.kit-lead-open', { type: 'button', title: '打开 设置 › Agent › 主 Agent 提示词', onclick: () => openSettings('agent') }, '查看/编辑'))));
+      h('button.btn.sm.kit-lead-open', { type: 'button', title: '打开 设置 › Agent › 主 Agent 提示词', onclick: () => { if (typeof agentsMod.closeDrawer === 'function') agentsMod.closeDrawer(false); openSettings('agent'); } }, '查看/编辑'))));
   }
   if (kit.error) rows.push(row('记录', h('span.err-text', { role: 'status' }, '读取失败：' + kit.error)));
   if (!rows.length) return null;
@@ -63,7 +64,7 @@ function rulesGroup(a, kit) {
     const mark = ruleMark(r);
     const name = shortPath(r.path);
     const inside = inWorkspace(app.ws?.roots, r.path);
-    const open = inside ? () => bus.emit('open-path', { ctx: contextOfRun(a.run), path: r.path }) : () => previewRule(a.run, r.path, name, hostID, box);
+    const open = inside ? () => { if (typeof agentsMod.closeDrawer === 'function') agentsMod.closeDrawer(false); bus.emit('open-path', { ctx: contextOfRun(a.run), path: r.path }); } : () => previewRule(a.run, r.path, name, hostID, box);
     list.append(h('div.list-row.kit-rule', {
       role: 'listitem', tabindex: '0', title: `${r.path}\n${inside ? '在代码区打开' : '不在工作区内：点击只读预览'}`,
       'aria-label': `${inside ? '打开' : '预览'}规则文件 ${name}${mark ? '，' + mark.text : ''}`,
